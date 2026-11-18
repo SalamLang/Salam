@@ -1,0 +1,1087 @@
+/*
+ * Salam Programming Language (2024-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ * Born from a decade of language design experience (since 2018)
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package markdown
+
+import str
+
+const MAXNEST := 100
+
+struct I:
+    pub s: str = ""
+    pub n: int = 0
+    pub pos: int = 0
+    pub blk: int = 0
+    pub dl_node: Vector<int>
+    pub dl_ch: Vector<int>
+    pub dl_orig: Vector<int>
+    pub dl_cnt: Vector<int>
+    pub dl_open: Vector<int>
+    pub dl_close: Vector<int>
+    pub dl_prev: Vector<int>
+    pub dl_next: Vector<int>
+    pub dl_top: int = -1
+    pub br_node: Vector<int>
+    pub br_img: Vector<int>
+    pub br_idx: Vector<int>
+    pub br_pdl: Vector<int>
+    pub br_act: Vector<int>
+    pub br_after: Vector<int>
+    pub br_prev: Vector<int>
+    pub br_top: int = -1
+    pub ob: Vector<int>
+    pub pend: Vector<int>
+    pub sp_smart: bool = false
+    pub sp_tilde: bool = false
+    pub sp_eq: bool = false
+    pub sp_plus: bool = false
+    pub sp_caret: bool = false
+    pub sp_dollar: bool = false
+    pub sp_colon: bool = false
+    pub sp_wiki: bool = false
+end
+
+func _newi(o: Options): I:
+    ret I {
+        dl_node = Vector {} as Vector<int>, dl_ch = Vector {} as Vector<int>, dl_orig = Vector {} as Vector<int>,
+        dl_cnt = Vector {} as Vector<int>, dl_open = Vector {} as Vector<int>, dl_close = Vector {} as Vector<int>,
+        dl_prev = Vector {} as Vector<int>, dl_next = Vector {} as Vector<int>, br_node = Vector {} as Vector<int>,
+        br_img = Vector {} as Vector<int>, br_idx = Vector {} as Vector<int>, br_pdl = Vector {} as Vector<int>,
+        br_act = Vector {} as Vector<int>, br_after = Vector {} as Vector<int>, br_prev = Vector {} as Vector<int>,
+        ob = Vector {} as Vector<int>, pend = Vector {} as Vector<int>, sp_smart = o.smart,
+        sp_tilde = o.strikethrough or o.subscript, sp_eq = o.highlight, sp_plus = o.insert,
+        sp_caret = o.superscript or o.footnotes, sp_dollar = o.math, sp_colon = o.emoji, sp_wiki = o.wikilinks
+    }
+end
+
+func _freei(i &: I):
+    i.dl_node.Free()
+    i.dl_ch.Free()
+    i.dl_orig.Free()
+    i.dl_cnt.Free()
+    i.dl_open.Free()
+    i.dl_close.Free()
+    i.dl_prev.Free()
+    i.dl_next.Free()
+    i.br_node.Free()
+    i.br_img.Free()
+    i.br_idx.Free()
+    i.br_pdl.Free()
+    i.br_act.Free()
+    i.br_after.Free()
+    i.br_prev.Free()
+    i.ob.Free()
+    i.pend.Free()
+end
+
+func _txt(d &: Document, s: str): int:
+    nd := _node(d, K_TEXT)
+    _sets1(d, nd, s)
+    ret nd
+end
+
+func _txtlit(d &: Document, s: str): int:
+    nd := _node(d, K_TEXT)
+    d.s1.Set(nd, s)
+    ret nd
+end
+
+func _repch(ch: int, cnt: int): str:
+    mut sb := str.NewBuilder()
+    repeat cnt:
+        str.BufAppendChar(sb, ch)
+    end
+    out := str.BufStr(sb)
+    str.BufFree(sb)
+    ret out
+end
+
+func _special(i: I, c: int): bool:
+    if c == 10 or c == 92 or c == 96 or c == 42 or c == 95 or c == 91 or c == 93 or c == 33 or c == 60 or c == 38: ret true end
+    if i.sp_smart and (c == 39 or c == 34 or c == 46 or c == 45): ret true end
+    if c == 126 and i.sp_tilde: ret true end
+    if c == 61 and i.sp_eq: ret true end
+    if c == 43 and i.sp_plus: ret true end
+    if c == 94 and i.sp_caret: ret true end
+    if c == 36 and i.sp_dollar: ret true end
+    if c == 58 and i.sp_colon: ret true end
+    ret false
+end
+
+func _push_delim(i &: I, node: int, ch: int, cnt: int, co: bool, cc: bool):
+    idx := i.dl_node.Len()
+    i.dl_node.Push(node)
+    i.dl_ch.Push(ch)
+    i.dl_orig.Push(cnt)
+    i.dl_cnt.Push(cnt)
+    i.dl_open.Push(co ? 1 : 0)
+    i.dl_close.Push(cc ? 1 : 0)
+    i.dl_prev.Push(i.dl_top)
+    i.dl_next.Push(-1)
+    if i.dl_top >= 0:
+        i.dl_next.Set(i.dl_top, idx)
+    end
+    i.dl_top = idx
+end
+
+func _rm_delim(i &: I, x: int):
+    pv := i.dl_prev.Get(x)
+    nx := i.dl_next.Get(x)
+    if pv >= 0:
+        i.dl_next.Set(pv, nx)
+    end
+    if nx < 0:
+        i.dl_top = pv
+    else:
+        i.dl_prev.Set(nx, pv)
+    end
+end
+
+func _chidx(ch: int): int:
+    if ch == 42: ret 0 end
+    if ch == 95: ret 1 end
+    if ch == 39: ret 2 end
+    if ch == 34: ret 3 end
+    if ch == 126: ret 4 end
+    if ch == 61: ret 5 end
+    if ch == 43: ret 6 end
+    ret 7
+end
+
+func _nospace_between(d &: Document, a: int, b: int): bool:
+    mut x := d.nxt.Get(a)
+    until x >= 0 and x != b:
+        if d.kind.Get(x) == K_TEXT:
+            s := d.s1.Get(x)
+            bp := s as u8*
+            n := s.Len()
+            mut q := 0
+            until q < n:
+                if _isspace(bp[q] as int): ret false end
+                q++
+            end
+        end
+        x = d.nxt.Get(x)
+    end
+    ret true
+end
+
+func _span_height(d: Document, a: int, b: int): int:
+    mut x := d.nxt.Get(a)
+    mut hm := 0
+    until x >= 0 and x != b:
+        if d.hgt.Get(x) > hm: hm = d.hgt.Get(x) end
+        x = d.nxt.Get(x)
+    end
+    ret hm
+end
+
+func _process_emph(d &: Document, i &: I, bottom: int):
+    i.ob.Clear()
+    repeat 48:
+        i.ob.Push(bottom)
+    end
+    mut closer := i.dl_top
+    until closer >= 0 and i.dl_prev.Get(closer) != bottom:
+        closer = i.dl_prev.Get(closer)
+    end
+    until closer >= 0:
+        if i.dl_close.Get(closer) == 0:
+            closer = i.dl_next.Get(closer)
+            continue
+        end
+        ch := i.dl_ch.Get(closer)
+        mut opener := i.dl_prev.Get(closer)
+        mut found := false
+        oi := _chidx(ch) * 6 + (i.dl_orig.Get(closer) % 3) * 2 + i.dl_open.Get(closer)
+        lim := i.ob.Get(oi)
+        until opener >= 0 and opener != bottom and opener != lim:
+            if i.dl_ch.Get(opener) == ch and i.dl_open.Get(opener) == 1:
+                if ch == 42 or ch == 95:
+                    odd := (i.dl_open.Get(closer) == 1 or i.dl_close.Get(opener) == 1) and i.dl_orig.Get(closer) % 3 != 0 and (i.dl_orig.Get(opener) + i.dl_orig.Get(closer)) % 3 == 0
+                    if not odd:
+                        found = true
+                        break
+                    end
+                else ch == 39 or ch == 34:
+                    found = true
+                    break
+                else i.dl_cnt.Get(opener) == i.dl_cnt.Get(closer):
+                    if (ch != 94 and ch != 126) or _nospace_between(d, i.dl_node.Get(opener), i.dl_node.Get(closer)) or (ch == 126 and i.dl_cnt.Get(closer) == 2):
+                        found = true
+                        break
+                    end
+                end
+            end
+            opener = i.dl_prev.Get(opener)
+        end
+        if found and _span_height(d, i.dl_node.Get(opener), i.dl_node.Get(closer)) >= MAXNEST: found = false end
+        old := closer
+        if ch == 42 or ch == 95:
+            if not found:
+                closer = i.dl_next.Get(closer)
+            else:
+                mut use := 1
+                if i.dl_cnt.Get(closer) >= 2 and i.dl_cnt.Get(opener) >= 2: use = 2 end
+                onode := i.dl_node.Get(opener)
+                cnode := i.dl_node.Get(closer)
+                i.dl_cnt.Set(opener, i.dl_cnt.Get(opener) - use)
+                i.dl_cnt.Set(closer, i.dl_cnt.Get(closer) - use)
+                _sets1(d, onode, _repch(ch, i.dl_cnt.Get(opener)))
+                _sets1(d, cnode, _repch(ch, i.dl_cnt.Get(closer)))
+                mut kk := K_EMPH
+                if use == 2: kk = K_STRONG end
+                em := _node(d, kk)
+                mut tmp := d.nxt.Get(onode)
+                mut hm := 0
+                until tmp >= 0 and tmp != cnode:
+                    nx := d.nxt.Get(tmp)
+                    if d.hgt.Get(tmp) > hm: hm = d.hgt.Get(tmp) end
+                    _unlink(d, tmp)
+                    _append(d, em, tmp)
+                    tmp = nx
+                end
+                d.hgt.Set(em, hm + 1)
+                _insert_after(d, onode, em)
+                i.dl_next.Set(opener, closer)
+                i.dl_prev.Set(closer, opener)
+                if i.dl_cnt.Get(opener) == 0:
+                    _unlink(d, onode)
+                    _rm_delim(i, opener)
+                end
+                if i.dl_cnt.Get(closer) == 0:
+                    _unlink(d, cnode)
+                    tstack := i.dl_next.Get(closer)
+                    _rm_delim(i, closer)
+                    closer = tstack
+                end
+            end
+        else ch == 39 or ch == 34:
+            if ch == 39:
+                d.s1.Set(i.dl_node.Get(closer), "’")
+                if found: d.s1.Set(i.dl_node.Get(opener), "‘") end
+            else:
+                d.s1.Set(i.dl_node.Get(closer), "”")
+                if found: d.s1.Set(i.dl_node.Get(opener), "“") end
+            end
+            closer = i.dl_next.Get(closer)
+        else:
+            if not found:
+                closer = i.dl_next.Get(closer)
+            else:
+                onode := i.dl_node.Get(opener)
+                cnode := i.dl_node.Get(closer)
+                cnt := i.dl_cnt.Get(closer)
+                mut kk := K_STRIKE
+                if ch == 61: kk = K_HIGHLIGHT end
+                if ch == 43: kk = K_INSERT end
+                if ch == 94: kk = K_SUP end
+                if ch == 126:
+                    if cnt == 1 and d.opts.subscript: kk = K_SUB end
+                end
+                em := _node(d, kk)
+                mut tmp := d.nxt.Get(onode)
+                mut hm := 0
+                until tmp >= 0 and tmp != cnode:
+                    nx := d.nxt.Get(tmp)
+                    if d.hgt.Get(tmp) > hm: hm = d.hgt.Get(tmp) end
+                    _unlink(d, tmp)
+                    _append(d, em, tmp)
+                    tmp = nx
+                end
+                d.hgt.Set(em, hm + 1)
+                _insert_after(d, onode, em)
+                _unlink(d, onode)
+                tstack := i.dl_next.Get(closer)
+                _unlink(d, cnode)
+                i.dl_next.Set(opener, closer)
+                i.dl_prev.Set(closer, opener)
+                _rm_delim(i, opener)
+                _rm_delim(i, closer)
+                closer = tstack
+            end
+        end
+        if not found:
+            i.ob.Set(oi, i.dl_prev.Get(old))
+            if i.dl_open.Get(old) == 0:
+                _rm_delim(i, old)
+            end
+        end
+    end
+    until i.dl_top >= 0 and i.dl_top != bottom:
+        _rm_delim(i, i.dl_top)
+    end
+end
+
+func _scan_delims(i: I, ch: int, outcnt &: int, co &: bool, cc &: bool):
+    bp := i.s as u8*
+    mut cnt := 0
+    if ch == 39 or ch == 34:
+        cnt = 1
+    else:
+        mut j := i.pos
+        until j < i.n and (bp[j] as int) == ch:
+            j++
+        end
+        cnt = j - i.pos
+    end
+    before := _prevcp(bp, i.n, i.pos)
+    mut after := -1
+    if i.pos + cnt < i.n: after = _cpat(bp, i.n, i.pos + cnt) end
+    aws := after < 0 or _uspace(after)
+    ap := after >= 0 and _upunct(after)
+    bws := before < 0 or _uspace(before)
+    bpn := before >= 0 and _upunct(before)
+    left := (not aws) and ((not ap) or bws or bpn)
+    right := (not bws) and ((not bpn) or aws or ap)
+    outcnt = cnt
+    if ch == 95:
+        co = left and ((not right) or bpn)
+        cc = right and ((not left) or ap)
+    else ch == 39 or ch == 34:
+        co = left and not right
+        cc = right
+    else:
+        co = left
+        cc = right
+    end
+end
+
+func _handle_delim(d &: Document, i &: I, ch: int): bool:
+    mut cnt := 0
+    mut co := false
+    mut cc := false
+    _scan_delims(i, ch, cnt, co, cc)
+    if ch == 126:
+        ok2 := d.opts.strikethrough
+        ok1 := d.opts.strikethrough or d.opts.subscript
+        if not ((cnt == 1 and ok1) or (cnt == 2 and ok2)): cnt = 0 end
+    else ch == 61 or ch == 43:
+        if cnt != 2: cnt = 0 end
+    else ch == 94:
+        if cnt != 1: cnt = 0 end
+    end
+    mut nd := -1
+    if cnt == 0:
+        mut j := i.pos
+        bp := i.s as u8*
+        until j < i.n and (bp[j] as int) == ch:
+            j++
+        end
+        nd = _txt(d, _sub(i.s, i.pos, j - i.pos))
+        _append(d, i.blk, nd)
+        i.pos = j
+        ret true
+    end
+    if ch == 39:
+        nd = _txtlit(d, "’")
+    else ch == 34:
+        nd = _txtlit(d, "“")
+    else:
+        nd = _txt(d, _repch(ch, cnt))
+    end
+    _append(d, i.blk, nd)
+    i.pos += cnt
+    if co or cc or ch == 39 or ch == 34:
+        _push_delim(i, nd, ch, cnt, co, cc)
+    end
+    ret true
+end
+
+func _add_bracket(i &: I, nd: int, idx: int, img: bool):
+    if i.br_top >= 0:
+        i.br_after.Set(i.br_top, 1)
+    end
+    k := i.br_node.Len()
+    i.br_node.Push(nd)
+    i.br_img.Push(img ? 1 : 0)
+    i.br_idx.Push(idx)
+    i.br_pdl.Push(i.dl_top)
+    i.br_act.Push(1)
+    i.br_after.Push(0)
+    i.br_prev.Push(i.br_top)
+    i.br_top = k
+end
+
+func _rm_bracket(i &: I):
+    if i.br_top >= 0:
+        i.br_top = i.br_prev.Get(i.br_top)
+    end
+end
+
+func _parse_attrs(s: str, bp: u8*, n: int, pos: int, outend &: int): str:
+    if _at(bp, n, pos) != 123: ret "" end
+    mut j := pos + 1
+    until j < n and (bp[j] as int) != 125 and (bp[j] as int) != 10:
+        j++
+    end
+    if _at(bp, n, j) != 125: ret "" end
+    raw := _sub(s, pos + 1, j - pos - 1)
+    t := raw.Trim()
+    _fs(raw)
+    outend = j + 1
+    mut ok := t.Len() > 0
+    mut q := 0
+    tp := t as u8*
+    if ok:
+        c := tp[0] as int
+        ok = c == 35 or c == 46 or c == 58 or _isalpha(c)
+        if c == 58:
+            q = 1
+        end
+    end
+    if not ok:
+        _fs(t)
+        ret ""
+    end
+    if q == 1:
+        r := _sub(t, 1, t.Len() - 1)
+        _fs(t)
+        ret r.Trim()
+    end
+    ret t
+end
+
+func _parse_close_bracket(d &: Document, i &: I): bool:
+    bp := i.s as u8*
+    startpos := i.pos
+    i.pos++
+    op := i.br_top
+    if op < 0:
+        _append(d, i.blk, _txtlit(d, "]"))
+        ret true
+    end
+    if i.br_act.Get(op) == 0:
+        _append(d, i.blk, _txtlit(d, "]"))
+        _rm_bracket(i)
+        ret true
+    end
+    is_img := i.br_img.Get(op) == 1
+    savepos := i.pos
+    mut matched := false
+    mut dest := ""
+    mut title := ""
+    mut owned := true
+    if _at(bp, i.n, i.pos) == 40:
+        mut q := i.pos + 1
+        _spnl(bp, i.n, q)
+        mut ok := false
+        dd := _parse_dest(i.s, bp, i.n, q, ok)
+        if ok:
+            _spnl(bp, i.n, q)
+            mut t := ""
+            mut tok := false
+            if q > 0 and _isspace(bp[q - 1] as int) and q < i.n:
+                t = _parse_title(i.s, bp, i.n, q, tok)
+            end
+            _spnl(bp, i.n, q)
+            if _at(bp, i.n, q) == 41:
+                matched = true
+                dest = _own(d, dd)
+                if tok:
+                    title = _own(d, t)
+                end
+                i.pos = q + 1
+            else:
+                _fs(dd)
+                if tok: _fs(t) end
+            end
+        end
+    end
+    if not matched:
+        beforelabel := i.pos
+        ln := _label_len(bp, i.n, i.pos)
+        mut reflabel := ""
+        mut have := false
+        if ln > 2:
+            reflabel = _sub(i.s, beforelabel + 1, ln - 2)
+            have = true
+            i.pos += ln
+        else i.br_after.Get(op) == 0:
+            reflabel = _sub(i.s, i.br_idx.Get(op) + (is_img ? 2 : 1), startpos - i.br_idx.Get(op) - (is_img ? 2 : 1))
+            have = true
+            if ln == 2: i.pos += 2 end
+        end
+        if ln == 0 or (ln == 2 and not have):
+            i.pos = savepos
+        end
+        if have:
+            nl := _normlabel(reflabel)
+            _fs(reflabel)
+            if nl != "" and d.ref_dest.Has(nl):
+                dest = d.ref_dest.Get(nl)
+                title = d.ref_title.Get(nl)
+                owned = false
+                matched = true
+            else:
+                if ln > 2: i.pos = savepos end
+            end
+            _fs(nl)
+        end
+    end
+    if matched:
+        mut kk := K_LINK
+        if is_img: kk = K_IMAGE end
+        nd := _node(d, kk)
+        if owned:
+            d.s1.Set(nd, dest)
+            d.s2.Set(nd, title)
+        else:
+            d.s1.Set(nd, dest)
+            d.s2.Set(nd, title)
+        end
+        onode := i.br_node.Get(op)
+        mut tmp := d.nxt.Get(onode)
+        mut hm := 0
+        until tmp >= 0:
+            nx := d.nxt.Get(tmp)
+            if d.hgt.Get(tmp) > hm: hm = d.hgt.Get(tmp) end
+            _unlink(d, tmp)
+            _append(d, nd, tmp)
+            tmp = nx
+        end
+        d.hgt.Set(nd, hm + 1)
+        _append(d, i.blk, nd)
+        _process_emph(d, i, i.br_pdl.Get(op))
+        _rm_bracket(i)
+        _unlink(d, onode)
+        if d.opts.attributes and _at(bp, i.n, i.pos) == 123:
+            mut e := 0
+            at := _parse_attrs(i.s, bp, i.n, i.pos, e)
+            if at != "":
+                _sets3(d, nd, at)
+                i.pos = e
+            end
+        end
+        if not is_img:
+            mut o2 := i.br_top
+            until o2 >= 0:
+                if i.br_img.Get(o2) == 0:
+                    i.br_act.Set(o2, 0)
+                end
+                o2 = i.br_prev.Get(o2)
+            end
+        end
+        ret true
+    end
+    _rm_bracket(i)
+    i.pos = startpos + 1
+    _append(d, i.blk, _txtlit(d, "]"))
+    ret true
+end
+
+func _fn_ref(d &: Document, label: str): int:
+    if d.fn_num.Has(label):
+        d.fn_uses.Put(label, d.fn_uses.Get(label) + 1)
+        ret d.fn_num.Get(label)
+    end
+    num := d.fn_order.Len() + 1
+    d.fn_order.Push(label)
+    d.fn_num.Put(label, num)
+    d.fn_uses.Put(label, 1)
+    ret num
+end
+
+func _open_bracket(d &: Document, i &: I): bool:
+    bp := i.s as u8*
+    st := i.pos
+    if d.opts.footnotes and _at(bp, i.n, st + 1) == 94:
+        mut j := st + 2
+        until j < i.n and (bp[j] as int) != 93 and not _isspace(bp[j] as int) and (bp[j] as int) != 91:
+            j++
+        end
+        if j > st + 2 and _at(bp, i.n, j) == 93:
+            raw := _sub(i.s, st + 2, j - st - 2)
+            lab := _normlabel(raw)
+            _fs(raw)
+            if d.fn_def.Has(lab):
+                nd := _node(d, K_FOOTREF)
+                lo := _own(d, lab)
+                d.s1.Set(nd, lo)
+                d.num.Set(nd, _fn_ref(d, lo))
+                d.n2.Set(nd, d.fn_uses.Get(lo))
+                _append(d, i.blk, nd)
+                i.pos = j + 1
+                ret true
+            end
+            _fs(lab)
+        end
+    end
+    if i.sp_wiki and _at(bp, i.n, st + 1) == 91:
+        e := _find_seq(bp, i.n, st + 2, "]]")
+        if e > st + 2:
+            mut ok := true
+            mut q := st + 2
+            until q < e:
+                if (bp[q] as int) == 10 or (bp[q] as int) == 91: ok = false end
+                q++
+            end
+            if ok:
+                raw := _sub(i.s, st + 2, e - st - 2)
+                nd := _node(d, K_WIKILINK)
+                pipe := _find_seq(raw as u8*, raw.Len(), 0, "|")
+                if pipe >= 0:
+                    a := _sub(raw, 0, pipe)
+                    b := _sub(raw, pipe + 1, raw.Len() - pipe - 1)
+                    _sets1(d, nd, a.Trim())
+                    _sets2(d, nd, b.Trim())
+                    _fs(a)
+                    _fs(b)
+                else:
+                    _sets1(d, nd, raw.Trim())
+                    _sets2(d, nd, raw.Trim())
+                end
+                _fs(raw)
+                _append(d, i.blk, nd)
+                i.pos = e + 2
+                ret true
+            end
+        end
+    end
+    i.pos++
+    nd := _txtlit(d, "[")
+    _append(d, i.blk, nd)
+    _add_bracket(i, nd, st, false)
+    ret true
+end
+
+func _inline_note(d &: Document, i &: I): bool:
+    bp := i.s as u8*
+    st := i.pos
+    mut depth := 0
+    mut j := st + 1
+    until j < i.n:
+        c := bp[j] as int
+        if c == 92:
+            j += 2
+            continue
+        end
+        if c == 91: depth++ end
+        if c == 93:
+            depth--
+            if depth == 0: break end
+        end
+        j++
+    end
+    if j >= i.n or j == st + 2: ret false end
+    nd := _node(d, K_INLINENOTE)
+    _sets1(d, nd, _sub(i.s, st + 2, j - st - 2))
+    lab := "^inline" + str.FromInt(nd as i64)
+    lo := _own(d, lab)
+    d.s3.Set(nd, lo)
+    d.fn_def.Put(lo, nd)
+    d.num.Set(nd, _fn_ref(d, lo))
+    d.n2.Set(nd, 1)
+    _append(d, i.blk, nd)
+    i.pend.Push(nd)
+    i.pos = j + 1
+    ret true
+end
+
+func _parse_ticks(d &: Document, i &: I): bool:
+    bp := i.s as u8*
+    st := i.pos
+    mut j := st
+    until j < i.n and (bp[j] as int) == 96:
+        j++
+    end
+    k := j - st
+    mut q := j
+    until q < i.n:
+        if (bp[q] as int) == 96:
+            mut r := q
+            until r < i.n and (bp[r] as int) == 96:
+                r++
+            end
+            if r - q == k:
+                mut sb := str.NewBuilder()
+                mut x := j
+                until x < q:
+                    mut c := bp[x] as int
+                    if c == 10: c = 32 end
+                    str.BufAppendChar(sb, c)
+                    x++
+                end
+                body := str.BufStr(sb)
+                str.BufFree(sb)
+                bn := body.Len()
+                bb := body as u8*
+                mut res := body
+                if bn >= 2 and (bb[0] as int) == 32 and (bb[bn - 1] as int) == 32 and not _allblank(body, 0, bn):
+                    res = _sub(body, 1, bn - 2)
+                    _fs(body)
+                end
+                nd := _node(d, K_CODE)
+                _sets1(d, nd, res)
+                _append(d, i.blk, nd)
+                i.pos = r
+                ret true
+            end
+            q = r
+        else:
+            q++
+        end
+    end
+    _append(d, i.blk, _txt(d, _sub(i.s, st, k)))
+    i.pos = j
+    ret true
+end
+
+func _skip_spaces(i &: I):
+    bp := i.s as u8*
+    until i.pos < i.n and (bp[i.pos] as int) == 32:
+        i.pos++
+    end
+end
+
+func _parse_newline(d &: Document, i &: I): bool:
+    i.pos++
+    last := d.lst.Get(i.blk)
+    mut hard := false
+    if last >= 0 and d.kind.Get(last) == K_TEXT:
+        s := d.s1.Get(last)
+        n := s.Len()
+        bp := s as u8*
+        if n > 0 and (bp[n - 1] as int) == 32:
+            hard = n > 1 and (bp[n - 2] as int) == 32
+            mut e := n
+            until e > 0 and (bp[e - 1] as int) == 32:
+                e--
+            end
+            _sets1(d, last, _sub(s, 0, e))
+        end
+    end
+    nd := _node(d, hard ? K_LINEBREAK : K_SOFTBREAK)
+    _append(d, i.blk, nd)
+    _skip_spaces(i)
+    ret true
+end
+
+func _parse_backslash(d &: Document, i &: I): bool:
+    bp := i.s as u8*
+    nc := _at(bp, i.n, i.pos + 1)
+    if nc == 10:
+        i.pos += 2
+        _append(d, i.blk, _node(d, K_LINEBREAK))
+        _skip_spaces(i)
+    else nc >= 0 and _ispunct(nc):
+        _append(d, i.blk, _txt(d, _sub(i.s, i.pos + 1, 1)))
+        i.pos += 2
+    else:
+        _append(d, i.blk, _txtlit(d, "\\"))
+        i.pos++
+    end
+    ret true
+end
+
+func _parse_lt(d &: Document, i &: I): bool:
+    bp := i.s as u8*
+    e := _scan_uri_autolink(bp, i.n, i.pos)
+    mut email := false
+    mut en := e
+    if en < 0:
+        en = _scan_email_autolink(bp, i.n, i.pos)
+        email = en > 0
+    end
+    if en > 0:
+        inner := _sub(i.s, i.pos + 1, en - i.pos - 2)
+        nd := _node(d, K_LINK)
+        mut dest := inner
+        if email:
+            dest = "mailto:" + inner
+        end
+        _sets1(d, nd, str.Clone(dest))
+        if email: _fs(dest) end
+        _append(d, nd, _txt(d, inner))
+        d.n3.Set(nd, 1)
+        _append(d, i.blk, nd)
+        i.pos = en
+        ret true
+    end
+    h := _scan_html_inline(bp, i.n, i.pos)
+    if h > 0:
+        nd := _node(d, K_HTMLINLINE)
+        _sets1(d, nd, _sub(i.s, i.pos, h - i.pos))
+        _append(d, i.blk, nd)
+        i.pos = h
+        ret true
+    end
+    _append(d, i.blk, _txtlit(d, "<"))
+    i.pos++
+    ret true
+end
+
+func _parse_amp(d &: Document, i &: I): bool:
+    bp := i.s as u8*
+    mut sb := str.NewBuilder()
+    e := _entity(i.s, bp, i.n, i.pos, sb)
+    if e < 0:
+        str.BufFree(sb)
+        _append(d, i.blk, _txtlit(d, "&"))
+        i.pos++
+        ret true
+    end
+    out := str.BufStr(sb)
+    str.BufFree(sb)
+    _append(d, i.blk, _txt(d, out))
+    i.pos = e
+    ret true
+end
+
+func _parse_math(d &: Document, i &: I): bool:
+    bp := i.s as u8*
+    st := i.pos
+    if _at(bp, i.n, st + 1) == 36:
+        e := _find_seq(bp, i.n, st + 2, "$$")
+        if e > st + 2:
+            nd := _node(d, K_MATHINLINE)
+            _setbit(d, nd, ST_DISPLAY, true)
+            raw := _sub(i.s, st + 2, e - st - 2)
+            _sets1(d, nd, raw.Trim())
+            _fs(raw)
+            _append(d, i.blk, nd)
+            i.pos = e + 2
+            ret true
+        end
+        _append(d, i.blk, _txtlit(d, "$$"))
+        i.pos += 2
+        ret true
+    end
+    nc := _at(bp, i.n, st + 1)
+    if nc >= 0 and not _isspace(nc):
+        mut j := st + 1
+        until j < i.n:
+            c := bp[j] as int
+            if c == 92:
+                j += 2
+                continue
+            end
+            if c == 36:
+                prev := _at(bp, i.n, j - 1)
+                after := _at(bp, i.n, j + 1)
+                if j > st + 1 and not _isspace(prev) and not _isdigit(after):
+                    nd := _node(d, K_MATHINLINE)
+                    _sets1(d, nd, _sub(i.s, st + 1, j - st - 1))
+                    _append(d, i.blk, nd)
+                    i.pos = j + 1
+                    ret true
+                end
+                break
+            end
+            j++
+        end
+    end
+    _append(d, i.blk, _txtlit(d, "$"))
+    i.pos++
+    ret true
+end
+
+func _parse_colon(d &: Document, i &: I): bool:
+    bp := i.s as u8*
+    mut j := i.pos + 1
+    until j < i.n and j - i.pos < 40:
+        c := bp[j] as int
+        if (c >= 97 and c <= 122) or _isdigit(c) or c == 95 or c == 43 or c == 45:
+            j++
+        else:
+            break
+        end
+    end
+    if j > i.pos + 1 and _at(bp, i.n, j) == 58:
+        nm := _sub(i.s, i.pos + 1, j - i.pos - 1)
+        em := _emoji(nm)
+        _fs(nm)
+        if em != "":
+            _append(d, i.blk, _txt(d, em))
+            i.pos = j + 1
+            ret true
+        end
+    end
+    _append(d, i.blk, _txtlit(d, ":"))
+    i.pos++
+    ret true
+end
+
+func _parse_dots_dashes(d &: Document, i &: I, c: int): bool:
+    bp := i.s as u8*
+    mut j := i.pos
+    until j < i.n and (bp[j] as int) == c:
+        j++
+    end
+    cnt := j - i.pos
+    mut sb := str.NewBuilder()
+    if c == 46:
+        mut r := cnt
+        until r >= 3:
+            str.BufAppend(sb, "…")
+            r -= 3
+        end
+        repeat r:
+            str.BufAppendChar(sb, 46)
+        end
+    else:
+        mut em := 0
+        mut en := 0
+        if cnt == 1:
+            str.BufAppendChar(sb, 45)
+        else:
+            if cnt % 3 == 0:
+                em = cnt / 3
+            else cnt % 2 == 0:
+                en = cnt / 2
+            else cnt % 3 == 2:
+                em = (cnt - 2) / 3
+                en = 1
+            else:
+                em = (cnt - 4) / 3
+                en = 2
+            end
+            repeat em:
+                str.BufAppend(sb, "—")
+            end
+            repeat en:
+                str.BufAppend(sb, "–")
+            end
+        end
+    end
+    out := str.BufStr(sb)
+    str.BufFree(sb)
+    _append(d, i.blk, _txt(d, out))
+    i.pos = j
+    ret true
+end
+
+func _parse_one(d &: Document, i &: I):
+    bp := i.s as u8*
+    c := bp[i.pos] as int
+    mut ok := false
+    if c == 10:
+        ok = _parse_newline(d, i)
+    else c == 92:
+        ok = _parse_backslash(d, i)
+    else c == 96:
+        ok = _parse_ticks(d, i)
+    else c == 42 or c == 95 or c == 126 or c == 61 or c == 43:
+        if c == 95 or c == 42 or (c == 126 and i.sp_tilde) or (c == 61 and i.sp_eq) or (c == 43 and i.sp_plus):
+            ok = _handle_delim(d, i, c)
+        end
+    else c == 94:
+        if i.sp_caret:
+            if d.opts.footnotes and _at(bp, i.n, i.pos + 1) == 91:
+                ok = _inline_note(d, i)
+            end
+            if not ok and d.opts.superscript:
+                ok = _handle_delim(d, i, 94)
+            end
+        end
+    else (c == 39 or c == 34) and i.sp_smart:
+        ok = _handle_delim(d, i, c)
+    else (c == 46 or c == 45) and i.sp_smart:
+        ok = _parse_dots_dashes(d, i, c)
+    else c == 91:
+        ok = _open_bracket(d, i)
+    else c == 33:
+        st := i.pos
+        i.pos++
+        if _at(bp, i.n, i.pos) == 91:
+            i.pos++
+            nd := _txtlit(d, "![")
+            _append(d, i.blk, nd)
+            _add_bracket(i, nd, st, true)
+        else:
+            _append(d, i.blk, _txtlit(d, "!"))
+        end
+        ok = true
+    else c == 93:
+        ok = _parse_close_bracket(d, i)
+    else c == 60:
+        ok = _parse_lt(d, i)
+    else c == 38:
+        ok = _parse_amp(d, i)
+    else c == 36 and i.sp_dollar:
+        ok = _parse_math(d, i)
+    else c == 58 and i.sp_colon:
+        ok = _parse_colon(d, i)
+    end
+    if not ok:
+        mut j := i.pos + 1
+        until j < i.n and not _special(i, bp[j] as int):
+            j++
+        end
+        _append(d, i.blk, _txt(d, _sub(i.s, i.pos, j - i.pos)))
+        i.pos = j
+    end
+end
+
+func _consolidate(d &: Document, par: int):
+    mut c := d.fst.Get(par)
+    until c >= 0:
+        if d.kind.Get(c) == K_TEXT:
+            mut nx := d.nxt.Get(c)
+            if nx >= 0 and d.kind.Get(nx) == K_TEXT:
+                mut sb := str.NewBuilder()
+                str.BufAppend(sb, d.s1.Get(c))
+                until nx >= 0 and d.kind.Get(nx) == K_TEXT:
+                    str.BufAppend(sb, d.s1.Get(nx))
+                    dead := nx
+                    nx = d.nxt.Get(nx)
+                    _unlink(d, dead)
+                end
+                _sets1(d, c, str.BufStr(sb))
+                str.BufFree(sb)
+            end
+        else d.fst.Get(c) >= 0:
+            _consolidate(d, c)
+        end
+        c = d.nxt.Get(c)
+    end
+end
+
+func _inline_block(d &: Document, i &: I, nd: int):
+    raw := d.s1.Get(nd)
+    t := raw.Trim()
+    own := _own(d, t)
+    i.s = own
+    i.n = own.Len()
+    i.pos = 0
+    i.blk = nd
+    i.dl_node.Clear()
+    i.dl_ch.Clear()
+    i.dl_orig.Clear()
+    i.dl_cnt.Clear()
+    i.dl_open.Clear()
+    i.dl_close.Clear()
+    i.dl_prev.Clear()
+    i.dl_next.Clear()
+    i.dl_top = -1
+    i.br_node.Clear()
+    i.br_img.Clear()
+    i.br_idx.Clear()
+    i.br_pdl.Clear()
+    i.br_act.Clear()
+    i.br_after.Clear()
+    i.br_prev.Clear()
+    i.br_top = -1
+    until i.pos < i.n:
+        _parse_one(d, i)
+    end
+    _process_emph(d, i, -1)
+    _consolidate(d, nd)
+    if d.opts.autolinks: _autolink_pass(d, nd) end
+    if d.opts.abbreviations and d.abbr_key.Len() > 0: _abbr_pass(d, nd) end
+    until i.pend.Len() > 0:
+        pn := i.pend.Pop()
+        _inline_block(d, i, pn)
+    end
+end

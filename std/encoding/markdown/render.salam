@@ -1,0 +1,693 @@
+/*
+ * Salam Programming Language (2024-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ * Born from a decade of language design experience (since 2018)
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package markdown
+
+import str
+
+struct R:
+    pub sb: str.StringBuilder
+    pub last: int = 10
+    pub back_node: int = -1
+    pub back_done: bool = false
+    pub back_html: str = ""
+    pub cb: str = ""
+    pub ids: HashMap<str, int>
+end
+
+func _o(r &: R, s: str):
+    n := s.Len()
+    if n == 0: ret end
+    str.BufAppend(r.sb, s)
+    bp := s as u8*
+    r.last = bp[n - 1] as int
+end
+
+func _cr(r &: R):
+    if r.last != 10:
+        str.BufAppendChar(r.sb, 10)
+        r.last = 10
+    end
+end
+
+func _oesc(r &: R, s: str):
+    if s.Len() == 0: ret end
+    _esc(r.sb, s)
+    r.last = 0
+end
+
+func _unsafe_url(s: str): bool:
+    n := s.Len()
+    bp := s as u8*
+    if _ieq(bp, n, 0, "javascript:") or _ieq(bp, n, 0, "vbscript:") or _ieq(bp, n, 0, "file:"): ret true end
+    if _ieq(bp, n, 0, "data:"):
+        if _ieq(bp, n, 5, "image/png") or _ieq(bp, n, 5, "image/gif") or _ieq(bp, n, 5, "image/jpeg") or _ieq(bp, n, 5, "image/webp"):
+            ret false
+        end
+        ret true
+    end
+    ret false
+end
+
+func _ohref(d: Document, r &: R, dest: str):
+    mut sb := str.NewBuilder()
+    if d.opts.unsafe_html or not _unsafe_url(dest):
+        _urlesc(sb, dest)
+    end
+    u := str.BufStr(sb)
+    str.BufFree(sb)
+    _oesc(r, u)
+    _fs(u)
+end
+
+func _tagfilter(s: str): str:
+    n := s.Len()
+    bp := s as u8*
+    mut sb := str.NewBuilder()
+    mut i := 0
+    until i < n:
+        c := bp[i] as int
+        if c == 60:
+            mut j := i + 1
+            if _at(bp, n, j) == 47: j++ end
+            mut hit := false
+            if _ieq(bp, n, j, "title") or _ieq(bp, n, j, "textarea") or _ieq(bp, n, j, "style") or _ieq(bp, n, j, "xmp") or _ieq(bp, n, j, "iframe") or _ieq(bp, n, j, "noembed") or _ieq(bp, n, j, "noframes") or _ieq(bp, n, j, "script") or _ieq(bp, n, j, "plaintext"):
+                hit = true
+            end
+            if hit:
+                str.BufAppend(sb, "&lt;")
+            else:
+                str.BufAppendChar(sb, 60)
+            end
+        else:
+            str.BufAppendChar(sb, c)
+        end
+        i++
+    end
+    out := str.BufStr(sb)
+    str.BufFree(sb)
+    ret out
+end
+
+func _oraw(d: Document, r &: R, s: str):
+    if not d.opts.unsafe_html:
+        _o(r, "<!-- raw HTML omitted -->")
+        ret
+    end
+    if d.opts.tagfilter:
+        t := _tagfilter(s)
+        _o(r, t)
+        _fs(t)
+    else:
+        _o(r, s)
+    end
+end
+
+func _plain(d: Document, nd: int, sb &: str.StringBuilder):
+    mut c := d.fst.Get(nd)
+    until c >= 0:
+        k := d.kind.Get(c)
+        if k == K_TEXT or k == K_CODE or k == K_MATHINLINE:
+            str.BufAppend(sb, d.s1.Get(c))
+        else k == K_SOFTBREAK or k == K_LINEBREAK:
+            str.BufAppendChar(sb, 10)
+        else k == K_FOOTREF:
+            str.BufAppend(sb, "")
+        else:
+            _plain(d, c, sb)
+        end
+        c = d.nxt.Get(c)
+    end
+end
+
+func _slug(s: str): str:
+    n := s.Len()
+    bp := s as u8*
+    mut sb := str.NewBuilder()
+    mut i := 0
+    until i < n:
+        c := bp[i] as int
+        if c >= 65 and c <= 90:
+            str.BufAppendChar(sb, c + 32)
+            i++
+        else _isalnum(c) or c == 95 or c == 45:
+            str.BufAppendChar(sb, c)
+            i++
+        else c == 32 or c == 9 or c == 10:
+            str.BufAppendChar(sb, 45)
+            i++
+        else c >= 128:
+            cp := _cpat(bp, n, i)
+            ln := _cplen(c)
+            if not _upunct(cp) and not _uspace(cp) and cp != 0x200C and cp != 0x200D:
+                str.BufAppend(sb, s.Substr(i, ln))
+            else _uspace(cp):
+                str.BufAppendChar(sb, 45)
+            end
+            i += ln
+        else:
+            i++
+        end
+    end
+    out := str.BufStr(sb)
+    str.BufFree(sb)
+    ret out
+end
+
+func _attr_id(a: str): str:
+    parts := str.Split(a, " ")
+    mut out := ""
+    repeat parts.Len() in k:
+        t := parts.Get(k)
+        if t.Len() > 1 and (t as u8*)[0] == 35 and out == "":
+            out = t.Substr(1, t.Len() - 1)
+        end
+    end
+    parts.Free()
+    ret out
+end
+
+func _oattrs(r &: R, a: str, id: str):
+    if a == "" and id == "": ret end
+    parts := str.Split(a, " ")
+    mut ident := id
+    mut classes := ""
+    mut extra := ""
+    repeat parts.Len() in k:
+        t := parts.Get(k)
+        n := t.Len()
+        if n == 0: continue end
+        c := (t as u8*)[0] as int
+        if c == 35 and n > 1:
+            ident = t.Substr(1, n - 1)
+        else c == 46 and n > 1:
+            if classes != "": classes += " " end
+            classes += t.Substr(1, n - 1)
+        else:
+            at := str.IndexOf(t, "=")
+            if at > 0:
+                key := t.Substr(0, at)
+                mut val := t.Substr(at + 1, n - at - 1)
+                vn := val.Len()
+                if vn >= 2 and ((val as u8*)[0] == 34 or (val as u8*)[0] == 39):
+                    val = val.Substr(1, vn - 2)
+                end
+                mut sb := str.NewBuilder()
+                _esc(sb, val)
+                extra += " " + key + `="` + str.BufStr(sb) + `"`
+                str.BufFree(sb)
+            end
+        end
+    end
+    parts.Free()
+    if ident != "":
+        _o(r, ` id="`)
+        _oesc(r, ident)
+        _o(r, `"`)
+    end
+    if classes != "":
+        _o(r, ` class="`)
+        _oesc(r, classes)
+        _o(r, `"`)
+    end
+    _o(r, extra)
+end
+
+func _first_word(s: str): str:
+    n := s.Len()
+    bp := s as u8*
+    mut e := 0
+    until e < n and not _issp(bp[e] as int):
+        e++
+    end
+    ret _sub(s, 0, e)
+end
+
+func _lang_of(info: str): str:
+    if info == "": ret str.Clone("") end
+    un := _unescape(info)
+    w := _first_word(un)
+    _fs(un)
+    ret w
+end
+
+func _is_tight(d: Document, nd: int): bool:
+    par := d.parent.Get(nd)
+    if par < 0: ret false end
+    pk := d.kind.Get(par)
+    if pk != K_ITEM and pk != K_DEFDESC: ret false end
+    gp := d.parent.Get(par)
+    if gp < 0: ret false end
+    ret _has(d, gp, ST_TIGHT)
+end
+
+func _inlines(d: Document, r &: R, nd: int):
+    mut c := d.fst.Get(nd)
+    until c >= 0:
+        _render(d, r, c)
+        c = d.nxt.Get(c)
+    end
+end
+
+func _children(d: Document, r &: R, nd: int):
+    _inlines(d, r, nd)
+end
+
+func _heading_ids(d &: Document):
+    if not d.opts.heading_ids and not d.opts.attributes: ret end
+    mut seen := HashMap {} as HashMap<str, int>
+    defer seen.Free()
+    repeat d.kind.Len() in nd:
+        if d.kind.Get(nd) != K_HEADING or (d.parent.Get(nd) < 0 and nd != d.root): continue end
+        a := d.s3.Get(nd)
+        mut id := _attr_id(a)
+        if id == "" and d.opts.heading_ids:
+            mut sb := str.NewBuilder()
+            _plain(d, nd, sb)
+            txt := str.BufStr(sb)
+            str.BufFree(sb)
+            base := _slug(txt)
+            _fs(txt)
+            mut cand := base
+            mut k := 0
+            until seen.Has(cand):
+                k++
+                cand = base + "-" + str.FromInt(k as i64)
+            end
+            seen.Put(str.Clone(cand), 1)
+            id = d.opts.id_prefix + cand
+            if cand != base: _fs(base) end
+            d.s2.Set(nd, _own(d, id))
+        else:
+            if id != "": seen.Put(str.Clone(id), 1) end
+        end
+    end
+end
+
+func _fn_backs(d: Document, label: str): str:
+    num := d.fn_num.Get(label)
+    uses := d.fn_uses.Get(label)
+    mut sb := str.NewBuilder()
+    repeat uses in u:
+        mut suffix := ""
+        if u > 0: suffix = "-" + str.FromInt((u + 1) as i64) end
+        if u > 0: str.BufAppend(sb, " ") end
+        str.BufAppend(sb, `<a href="#fnref-` + str.FromInt(num as i64) + suffix + `" class="footnote-backref" data-footnote-backref data-footnote-backref-idx="` + str.FromInt(num as i64) + `" aria-label="Back to reference ` + str.FromInt(num as i64) + `">`)
+        str.BufAppend(sb, "↩")
+        if u > 0: str.BufAppend(sb, "<sup>" + str.FromInt((u + 1) as i64) + "</sup>") end
+        str.BufAppend(sb, "</a>")
+    end
+    out := str.BufStr(sb)
+    str.BufFree(sb)
+    ret out
+end
+
+func _render_footnotes(d: Document, r &: R):
+    if d.fn_order.Len() == 0: ret end
+    _cr(r)
+    _o(r, "<section class=\"footnotes\" data-footnotes>\n<ol>\n")
+    repeat d.fn_order.Len() in k:
+        label := d.fn_order.Get(k)
+        def := d.fn_def.Get(label)
+        _o(r, `<li id="fn-` + str.FromInt((k + 1) as i64) + "\">\n")
+        back := _fn_backs(d, label)
+        r.back_html = back
+        lc := d.lst.Get(def)
+        if d.kind.Get(def) == K_INLINENOTE:
+            _o(r, "<p>")
+            _inlines(d, r, def)
+            _o(r, " " + back + "</p>\n")
+        else:
+            if lc >= 0 and d.kind.Get(lc) == K_PARAGRAPH:
+                r.back_node = lc
+            end
+            r.back_done = false
+            _children_blocks(d, r, def)
+            r.back_node = -1
+            if not r.back_done:
+                _o(r, "<p>" + back + "</p>\n")
+            end
+        end
+        _fs(back)
+        _o(r, "</li>\n")
+    end
+    _o(r, "</ol>\n</section>\n")
+end
+
+func _children_blocks(d: Document, r &: R, nd: int):
+    mut c := d.fst.Get(nd)
+    until c >= 0:
+        _render(d, r, c)
+        c = d.nxt.Get(c)
+    end
+end
+
+func _alert_title(t: str): str:
+    if t == "note": ret "Note" end
+    if t == "tip": ret "Tip" end
+    if t == "important": ret "Important" end
+    if t == "warning": ret "Warning" end
+    if t == "caution": ret "Caution" end
+    ret t
+end
+
+func _render(d: Document, r &: R, nd: int):
+    k := d.kind.Get(nd)
+    if k == K_DOCUMENT:
+        _children_blocks(d, r, nd)
+    else k == K_TEXT:
+        _oesc(r, d.s1.Get(nd))
+    else k == K_SOFTBREAK:
+        if d.opts.hardbreaks:
+            _o(r, "<br />\n")
+        else d.opts.nobreaks:
+            _o(r, " ")
+        else:
+            _o(r, "\n")
+        end
+    else k == K_LINEBREAK:
+        _o(r, "<br />\n")
+    else k == K_CODE:
+        _o(r, "<code>")
+        _oesc(r, d.s1.Get(nd))
+        _o(r, "</code>")
+    else k == K_HTMLINLINE:
+        _oraw(d, r, d.s1.Get(nd))
+    else k == K_EMPH:
+        _o(r, "<em>")
+        _inlines(d, r, nd)
+        _o(r, "</em>")
+    else k == K_STRONG:
+        _o(r, "<strong>")
+        _inlines(d, r, nd)
+        _o(r, "</strong>")
+    else k == K_STRIKE:
+        _o(r, "<del>")
+        _inlines(d, r, nd)
+        _o(r, "</del>")
+    else k == K_HIGHLIGHT:
+        _o(r, "<mark>")
+        _inlines(d, r, nd)
+        _o(r, "</mark>")
+    else k == K_INSERT:
+        _o(r, "<ins>")
+        _inlines(d, r, nd)
+        _o(r, "</ins>")
+    else k == K_SUB:
+        _o(r, "<sub>")
+        _inlines(d, r, nd)
+        _o(r, "</sub>")
+    else k == K_SUP:
+        _o(r, "<sup>")
+        _inlines(d, r, nd)
+        _o(r, "</sup>")
+    else k == K_ABBR:
+        _o(r, `<abbr title="`)
+        _oesc(r, d.s2.Get(nd))
+        _o(r, `">`)
+        _inlines(d, r, nd)
+        _o(r, "</abbr>")
+    else k == K_LINK:
+        _o(r, `<a href="`)
+        _ohref(d, r, d.s1.Get(nd))
+        _o(r, `"`)
+        if d.s2.Get(nd) != "":
+            _o(r, ` title="`)
+            _oesc(r, d.s2.Get(nd))
+            _o(r, `"`)
+        end
+        _oattrs(r, d.s3.Get(nd), "")
+        _o(r, ">")
+        _inlines(d, r, nd)
+        _o(r, "</a>")
+    else k == K_WIKILINK:
+        _o(r, `<a href="`)
+        _ohref(d, r, d.s1.Get(nd))
+        _o(r, `">`)
+        _oesc(r, d.s2.Get(nd))
+        _o(r, "</a>")
+    else k == K_IMAGE:
+        _o(r, `<img src="`)
+        _ohref(d, r, d.s1.Get(nd))
+        _o(r, `" alt="`)
+        mut sb := str.NewBuilder()
+        _plain(d, nd, sb)
+        alt := str.BufStr(sb)
+        str.BufFree(sb)
+        _oesc(r, alt)
+        _fs(alt)
+        _o(r, `"`)
+        if d.s2.Get(nd) != "":
+            _o(r, ` title="`)
+            _oesc(r, d.s2.Get(nd))
+            _o(r, `"`)
+        end
+        _oattrs(r, d.s3.Get(nd), "")
+        _o(r, " />")
+    else k == K_FOOTREF:
+        num := str.FromInt(d.num.Get(nd) as i64)
+        mut suffix := ""
+        if d.n2.Get(nd) > 1: suffix = "-" + str.FromInt(d.n2.Get(nd) as i64) end
+        _o(r, `<sup class="footnote-ref"><a href="#fn-` + num + `" id="fnref-` + num + suffix + `" data-footnote-ref>` + num + "</a></sup>")
+    else k == K_INLINENOTE:
+        num := str.FromInt(d.num.Get(nd) as i64)
+        _o(r, `<sup class="footnote-ref"><a href="#fn-` + num + `" id="fnref-` + num + `" data-footnote-ref>` + num + "</a></sup>")
+    else k == K_MATHINLINE:
+        if _has(d, nd, ST_DISPLAY):
+            _o(r, `<span class="math display">\[`)
+            _oesc(r, d.s1.Get(nd))
+            _o(r, `\]</span>`)
+        else:
+            _o(r, `<span class="math inline">\(`)
+            _oesc(r, d.s1.Get(nd))
+            _o(r, `\)</span>`)
+        end
+    else k == K_PARAGRAPH:
+        tight := _is_tight(d, nd)
+        if not tight:
+            _cr(r)
+            _o(r, "<p>")
+        end
+        if r.cb != "":
+            _o(r, r.cb)
+            r.cb = ""
+        end
+        _inlines(d, r, nd)
+        if r.back_node == nd:
+            _o(r, " " + r.back_html)
+            r.back_done = true
+        end
+        if not tight:
+            _o(r, "</p>")
+            _cr(r)
+        end
+    else k == K_HEADING:
+        lv := str.FromInt(d.num.Get(nd) as i64)
+        _cr(r)
+        _o(r, "<h" + lv)
+        _oattrs(r, d.s3.Get(nd), d.s2.Get(nd))
+        _o(r, ">")
+        _inlines(d, r, nd)
+        _o(r, "</h" + lv + ">")
+        _cr(r)
+    else k == K_BLOCKQUOTE:
+        _cr(r)
+        _o(r, "<blockquote>")
+        _cr(r)
+        _children_blocks(d, r, nd)
+        _cr(r)
+        _o(r, "</blockquote>")
+        _cr(r)
+    else k == K_ALERT:
+        t := d.s2.Get(nd)
+        _cr(r)
+        _o(r, `<div class="markdown-alert markdown-alert-` + t + `">`)
+        _cr(r)
+        _o(r, `<p class="markdown-alert-title">` + _alert_title(t) + "</p>")
+        _cr(r)
+        _children_blocks(d, r, nd)
+        _cr(r)
+        _o(r, "</div>")
+        _cr(r)
+    else k == K_LIST:
+        _cr(r)
+        mut tag := "ul"
+        if _has(d, nd, ST_ORDERED): tag = "ol" end
+        _o(r, "<" + tag)
+        if tag == "ol" and d.num.Get(nd) != 1:
+            _o(r, ` start="` + str.FromInt(d.num.Get(nd) as i64) + `"`)
+        end
+        _o(r, ">")
+        _cr(r)
+        _children_blocks(d, r, nd)
+        _cr(r)
+        _o(r, "</" + tag + ">")
+        _cr(r)
+    else k == K_ITEM:
+        _o(r, "<li>")
+        if _has(d, nd, ST_TASK):
+            mut cb := `<input disabled="" type="checkbox">`
+            if _has(d, nd, ST_DONE): cb = `<input checked="" disabled="" type="checkbox">` end
+            r.cb = cb + " "
+            fc := d.fst.Get(nd)
+            if fc >= 0 and d.kind.Get(fc) != K_PARAGRAPH:
+                _o(r, r.cb)
+                r.cb = ""
+            end
+        end
+        _children_blocks(d, r, nd)
+        _o(r, "</li>")
+        _cr(r)
+    else k == K_THEMATIC:
+        _cr(r)
+        _o(r, "<hr />")
+        _cr(r)
+    else k == K_CODEBLOCK:
+        _cr(r)
+        lang := _lang_of(d.s2.Get(nd))
+        mut lg := lang
+        mut battrs := ""
+        if lang != "" and (lang as u8*)[0] == 123:
+            bp2 := d.s2.Get(nd) as u8*
+            mut e := 0
+            at := _parse_attrs(d.s2.Get(nd), bp2, d.s2.Get(nd).Len(), 0, e)
+            lg = ""
+            if at != "":
+                parts := str.Split(at, " ")
+                repeat parts.Len() in q:
+                    t := parts.Get(q)
+                    if t.Len() > 1 and (t as u8*)[0] == 46 and lg == "":
+                        lg = t.Substr(1, t.Len() - 1)
+                    end
+                end
+                parts.Free()
+                battrs = at
+            end
+        end
+        _o(r, "<pre")
+        if battrs != "":
+            _oattrs(r, battrs, "")
+        end
+        _o(r, "><code")
+        if lg != "":
+            _o(r, ` class="` + d.opts.code_class_prefix)
+            _oesc(r, lg)
+            _o(r, `"`)
+        end
+        _o(r, ">")
+        _oesc(r, d.s1.Get(nd))
+        _o(r, "</code></pre>")
+        _cr(r)
+    else k == K_HTMLBLOCK:
+        _cr(r)
+        _oraw(d, r, d.s1.Get(nd))
+        _cr(r)
+    else k == K_MATHBLOCK:
+        _cr(r)
+        _o(r, `<div class="math display">\[`)
+        _oesc(r, d.s1.Get(nd))
+        _o(r, `\]</div>`)
+        _cr(r)
+    else k == K_CONTAINER:
+        _cr(r)
+        info := d.s2.Get(nd)
+        _o(r, "<div")
+        if info != "":
+            if (info as u8*)[0] == 123:
+                mut e := 0
+                at := _parse_attrs(info, info as u8*, info.Len(), 0, e)
+                _oattrs(r, at, "")
+            else:
+                w := _first_word(info)
+                _o(r, ` class="`)
+                _oesc(r, w)
+                _o(r, `"`)
+                _fs(w)
+            end
+        end
+        _o(r, ">")
+        _cr(r)
+        _children_blocks(d, r, nd)
+        _cr(r)
+        _o(r, "</div>")
+        _cr(r)
+    else k == K_TABLE:
+        _cr(r)
+        _o(r, "<table>")
+        _cr(r)
+        _render_table(d, r, nd)
+        _o(r, "</table>")
+        _cr(r)
+    else k == K_DEFLIST:
+        _cr(r)
+        _o(r, "<dl>")
+        _cr(r)
+        _children_blocks(d, r, nd)
+        _o(r, "</dl>")
+        _cr(r)
+    else k == K_DEFTERM:
+        _o(r, "<dt>")
+        _inlines(d, r, nd)
+        _o(r, "</dt>")
+        _cr(r)
+    else k == K_DEFDESC:
+        _o(r, "<dd>")
+        _children_blocks(d, r, nd)
+        _o(r, "</dd>")
+        _cr(r)
+    end
+end
+
+func _render_table(d: Document, r &: R, tb: int):
+    mut row := d.fst.Get(tb)
+    mut inbody := false
+    until row >= 0:
+        head := _has(d, row, ST_HEAD)
+        if head:
+            _o(r, "<thead>")
+            _cr(r)
+        else not inbody:
+            _o(r, "<tbody>")
+            _cr(r)
+            inbody = true
+        end
+        _o(r, "<tr>")
+        _cr(r)
+        mut cell := d.fst.Get(row)
+        until cell >= 0:
+            tag := head ? "th" : "td"
+            _o(r, "<" + tag)
+            a := d.num.Get(cell)
+            if a == 1: _o(r, ` align="left"`) end
+            if a == 2: _o(r, ` align="center"`) end
+            if a == 3: _o(r, ` align="right"`) end
+            _o(r, ">")
+            _inlines(d, r, cell)
+            _o(r, "</" + tag + ">")
+            _cr(r)
+            cell = d.nxt.Get(cell)
+        end
+        _o(r, "</tr>")
+        _cr(r)
+        if head:
+            _o(r, "</thead>")
+            _cr(r)
+        end
+        row = d.nxt.Get(row)
+    end
+    if inbody:
+        _o(r, "</tbody>")
+        _cr(r)
+    end
+end

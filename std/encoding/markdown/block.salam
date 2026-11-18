@@ -1,0 +1,1161 @@
+/*
+ * Salam Programming Language (2024-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ * Born from a decade of language design experience (since 2018)
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package markdown
+
+import str
+
+const BLOCKTAGS := " address article aside base basefont blockquote body caption center col colgroup dd details dialog dir div dl dt fieldset figcaption figure footer form frame frameset h1 h2 h3 h4 h5 h6 head header hr html iframe legend li link main menu menuitem nav noframes ol optgroup option p param search section summary table tbody td tfoot th thead title tr track ul "
+
+const NSTARTS := 13
+
+const MAXDEPTH := 100
+
+struct P:
+    pub tip: int = 0
+    pub oldtip: int = 0
+    pub lastm: int = 0
+    pub allclosed: bool = true
+    pub line: str = ""
+    pub n: int = 0
+    pub offset: int = 0
+    pub column: int = 0
+    pub nextns: int = 0
+    pub nextnscol: int = 0
+    pub indent: int = 0
+    pub indented: bool = false
+    pub blank: bool = false
+    pub ptab: bool = false
+    pub lineno: int = 0
+    pub ld_ordered: bool = false
+    pub ld_ch: int = 0
+    pub ld_start: int = 0
+    pub ld_pad: int = 0
+    pub ld_moff: int = 0
+end
+
+func _content(d &: Document, nd: int): str:
+    if d.n4.Get(nd) == 1:
+        ret str.Clone(d.s1.Get(nd))
+    end
+    cnt := d.lc.Get(nd)
+    if cnt == 0: ret str.Clone("") end
+    st := d.ls.Get(nd)
+    mut sb := str.NewBuilder()
+    repeat cnt in i:
+        if i > 0: str.BufAppendChar(sb, 10) end
+        str.BufAppend(sb, d.pieces.Get(st + i))
+    end
+    out := str.BufStr(sb)
+    str.BufFree(sb)
+    ret out
+end
+
+func _content_nl(d &: Document, nd: int, skip: int, upto: int): str:
+    st := d.ls.Get(nd) + skip
+    mut sb := str.NewBuilder()
+    repeat upto - skip in i:
+        str.BufAppend(sb, d.pieces.Get(st + i))
+        str.BufAppendChar(sb, 10)
+    end
+    out := str.BufStr(sb)
+    str.BufFree(sb)
+    ret out
+end
+
+func _accepts(k: int): bool:
+    ret k == K_PARAGRAPH or k == K_CODEBLOCK or k == K_HTMLBLOCK or k == K_MATHBLOCK or k == K_TABLE
+end
+
+func _cancontain(k: int, child: int): bool:
+    if k == K_DOCUMENT or k == K_BLOCKQUOTE or k == K_ITEM or k == K_FOOTNOTEDEF or k == K_CONTAINER or k == K_DEFDESC or k == K_ALERT:
+        ret child != K_ITEM and child != K_DEFDESC
+    end
+    if k == K_LIST: ret child == K_ITEM end
+    if k == K_DEFLIST: ret child == K_DEFDESC end
+    ret false
+end
+
+func _peek(p: P, i: int): int:
+    if i < 0 or i >= p.n: ret -1 end
+    bp := p.line as u8*
+    ret bp[i] as int
+end
+
+func _findnext(p &: P):
+    bp := p.line as u8*
+    mut i := p.offset
+    mut cols := p.column
+    until i < p.n:
+        c := bp[i] as int
+        if c == 32:
+            i++
+            cols++
+        else c == 9:
+            i++
+            cols += 4 - (cols % 4)
+        else:
+            break
+        end
+    end
+    p.blank = i >= p.n
+    p.nextns = i
+    p.nextnscol = cols
+    p.indent = cols - p.column
+    p.indented = p.indent >= 4
+end
+
+func _advnext(p &: P):
+    p.offset = p.nextns
+    p.column = p.nextnscol
+    p.ptab = false
+end
+
+func _adv(p &: P, cnt: int, columns: bool):
+    mut count := cnt
+    bp := p.line as u8*
+    until count > 0 and p.offset < p.n:
+        c := bp[p.offset] as int
+        if c == 9:
+            tt := 4 - (p.column % 4)
+            if columns:
+                p.ptab = tt > count
+                adv := tt > count ? count : tt
+                p.column += adv
+                if not p.ptab: p.offset++ end
+                count -= adv
+            else:
+                p.ptab = false
+                p.column += tt
+                p.offset++
+                count--
+            end
+        else:
+            p.ptab = false
+            p.offset++
+            p.column++
+            count--
+        end
+    end
+end
+
+func _addline(d &: Document, p &: P):
+    if d.kind.Get(p.tip) == K_TABLE and d.n3.Get(p.tip) == 1:
+        d.n3.Set(p.tip, 0)
+        ret
+    end
+    mut start := p.offset
+    mut text := ""
+    if p.ptab:
+        start++
+        tt := 4 - (p.column % 4)
+        mut sb := str.NewBuilder()
+        repeat tt:
+            str.BufAppendChar(sb, 32)
+        end
+        if start < p.n:
+            seg := _sub(p.line, start, p.n - start)
+            str.BufAppend(sb, seg)
+            _fs(seg)
+        end
+        text = str.BufStr(sb)
+        str.BufFree(sb)
+    else:
+        text = _sub(p.line, start, p.n - start)
+    end
+    t := p.tip
+    if d.lc.Get(t) == 0:
+        d.ls.Set(t, d.pieces.Len())
+    end
+    d.lc.Set(t, d.lc.Get(t) + 1)
+    d.pieces.Push(text)
+end
+
+func _addchild(d &: Document, p &: P, kind: int): int:
+    until not _cancontain(d.kind.Get(p.tip), kind):
+        _finalize(d, p, p.tip)
+    end
+    nd := _node(d, kind)
+    _setbit(d, nd, ST_OPEN, true)
+    d.ls.Set(nd, p.lineno)
+    _append(d, p.tip, nd)
+    p.tip = nd
+    ret nd
+end
+
+func _closeunmatched(d &: Document, p &: P):
+    if not p.allclosed:
+        until p.oldtip != p.lastm:
+            par := d.parent.Get(p.oldtip)
+            _finalize(d, p, p.oldtip)
+            p.oldtip = par
+        end
+        p.allclosed = true
+    end
+end
+
+func _endsblank(d &: Document, nd: int): bool:
+    mut b := nd
+    until b >= 0:
+        if _has(d, b, ST_LLB): ret true end
+        k := d.kind.Get(b)
+        if (k == K_LIST or k == K_ITEM or k == K_DEFLIST or k == K_DEFDESC) and not _has(d, b, ST_CHK):
+            _setbit(d, b, ST_CHK, true)
+            b = d.lst.Get(b)
+        else:
+            _setbit(d, b, ST_CHK, true)
+            break
+        end
+    end
+    ret false
+end
+
+func _finalize(d &: Document, p &: P, b: int):
+    _setbit(d, b, ST_OPEN, false)
+    p.tip = d.parent.Get(b)
+    k := d.kind.Get(b)
+    if k == K_PARAGRAPH:
+        s := _content(d, b)
+        n := s.Len()
+        pos := _strip_defs(d, s, n)
+        if pos >= n or _allblank(s, pos, n):
+            _unlink(d, b)
+            _fs(s)
+        else:
+            rest := _sub(s, pos, n - pos)
+            _fs(s)
+            _sets1(d, b, rest)
+            d.n4.Set(b, 1)
+        end
+    else k == K_CODEBLOCK or k == K_MATHBLOCK:
+        cnt := d.lc.Get(b)
+        mut upto := cnt
+        mut skip := 0
+        if _has(d, b, ST_FENCED) and cnt > 0: skip = 1 end
+        if not _has(d, b, ST_FENCED):
+            until upto > 0 and _allblank(d.pieces.Get(d.ls.Get(b) + upto - 1), 0, d.pieces.Get(d.ls.Get(b) + upto - 1).Len()):
+                upto--
+            end
+        end
+        if k == K_MATHBLOCK:
+            raw := _content_nl(d, b, skip, upto)
+            _sets1(d, b, raw.Trim())
+            _fs(raw)
+        else:
+            _sets1(d, b, _content_nl(d, b, skip, upto))
+        end
+    else k == K_HTMLBLOCK:
+        _sets1(d, b, _content(d, b))
+    else k == K_LIST or k == K_DEFLIST:
+        _setbit(d, b, ST_TIGHT, not (k == K_DEFLIST and d.n2.Get(b) == 1))
+        mut it := d.fst.Get(b)
+        until it >= 0:
+            nx := d.nxt.Get(it)
+            if _endsblank(d, it) and nx >= 0:
+                _setbit(d, b, ST_TIGHT, false)
+                break
+            end
+            mut sub := d.fst.Get(it)
+            until sub >= 0:
+                if _endsblank(d, sub) and (nx >= 0 or d.nxt.Get(sub) >= 0):
+                    _setbit(d, b, ST_TIGHT, false)
+                    break
+                end
+                sub = d.nxt.Get(sub)
+            end
+            if not _has(d, b, ST_TIGHT): break end
+            it = nx
+        end
+    else k == K_TABLE:
+        _finalize_table(d, b)
+    end
+end
+
+func _allblank(s: str, from_: int, n: int): bool:
+    bp := s as u8*
+    mut i := from_
+    until i < n:
+        if not _isspace(bp[i] as int): ret false end
+        i++
+    end
+    ret true
+end
+
+func _maybespecial(p: P): bool:
+    c := _peek(p, p.nextns)
+    ret c == 62 or c == 35 or c == 96 or c == 126 or c == 60 or c == 61 or c == 45 or c == 43 or c == 42 or c == 95 or _isdigit(c) or c == 124 or c == 58 or c == 36 or c == 91
+end
+
+func _scan_fence(p: P, ch: int): int:
+    bp := p.line as u8*
+    mut j := p.nextns
+    until j < p.n and (bp[j] as int) == ch:
+        j++
+    end
+    ret j - p.nextns
+end
+
+func _only_ws_from(p: P, i: int): bool:
+    bp := p.line as u8*
+    mut j := i
+    until j < p.n:
+        if not _issp(bp[j] as int): ret false end
+        j++
+    end
+    ret true
+end
+
+func _cont(d &: Document, p &: P, c: int): int:
+    k := d.kind.Get(c)
+    if k == K_DOCUMENT or k == K_LIST or k == K_DEFLIST: ret 0 end
+    if k == K_BLOCKQUOTE or k == K_ALERT:
+        if not p.indented and _peek(p, p.nextns) == 62:
+            _advnext(p)
+            _adv(p, 1, false)
+            if _issp(_peek(p, p.offset)): _adv(p, 1, true) end
+            ret 0
+        end
+        ret 1
+    end
+    if k == K_ITEM or k == K_DEFDESC:
+        if p.blank:
+            if d.fst.Get(c) < 0: ret 1 end
+            _advnext(p)
+        else p.indent >= d.n3.Get(c) + d.n2.Get(c):
+            _adv(p, d.n3.Get(c) + d.n2.Get(c), true)
+        else:
+            ret 1
+        end
+        ret 0
+    end
+    if k == K_FOOTNOTEDEF:
+        if p.blank:
+            _advnext(p)
+        else p.indent >= 4:
+            _adv(p, 4, true)
+        else:
+            ret 1
+        end
+        ret 0
+    end
+    if k == K_CONTAINER:
+        if not p.indented and _peek(p, p.nextns) == 58:
+            cnt := _scan_fence(p, 58)
+            if cnt >= d.n2.Get(c) and _only_ws_from(p, p.nextns + cnt):
+                _advnext(p)
+                _adv(p, p.n - p.offset, false)
+                until p.tip != c:
+                    _finalize(d, p, p.tip)
+                end
+                _finalize(d, p, c)
+                ret 2
+            end
+        end
+        ret 0
+    end
+    if k == K_HEADING or k == K_THEMATIC: ret 1 end
+    if k == K_CODEBLOCK or k == K_MATHBLOCK:
+        if _has(d, c, ST_FENCED):
+            fc := d.n3.Get(c)
+            if p.indent <= 3 and _peek(p, p.nextns) == fc:
+                cnt := _scan_fence(p, fc)
+                if cnt >= d.n2.Get(c) and _only_ws_from(p, p.nextns + cnt):
+                    _adv(p, p.n - p.offset, false)
+                    _finalize(d, p, c)
+                    ret 2
+                end
+            end
+            mut i := d.n4.Get(c)
+            until i > 0 and _issp(_peek(p, p.offset)):
+                _adv(p, 1, true)
+                i--
+            end
+            ret 0
+        end
+        if p.indent >= 4:
+            _adv(p, 4, true)
+        else p.blank:
+            _advnext(p)
+        else:
+            ret 1
+        end
+        ret 0
+    end
+    if k == K_HTMLBLOCK:
+        t := d.n2.Get(c)
+        if p.blank and (t == 6 or t == 7): ret 1 end
+        ret 0
+    end
+    if k == K_PARAGRAPH or k == K_TABLE:
+        if p.blank: ret 1 end
+        ret 0
+    end
+    ret 0
+end
+
+func _html_end(p: P, t: int): bool:
+    bp := p.line as u8*
+    n := p.n
+    i := p.offset
+    if t == 1:
+        mut j := i
+        until j < n:
+            if (bp[j] as int) == 60 and _at(bp, n, j + 1) == 47:
+                if _ieq(bp, n, j + 2, "script>") or _ieq(bp, n, j + 2, "pre>") or _ieq(bp, n, j + 2, "style>") or _ieq(bp, n, j + 2, "textarea>"):
+                    ret true
+                end
+            end
+            j++
+        end
+        ret false
+    end
+    if t == 2: ret _find_seq(bp, n, i, "-->") >= 0 end
+    if t == 3: ret _find_seq(bp, n, i, "?>") >= 0 end
+    if t == 4: ret _find_seq(bp, n, i, ">") >= 0 end
+    if t == 5: ret _find_seq(bp, n, i, "]]>") >= 0 end
+    ret false
+end
+
+func _html_type(p: P, can7: bool): int:
+    bp := p.line as u8*
+    n := p.n
+    i := p.nextns
+    if _at(bp, n, i) != 60: ret 0 end
+    c1 := _at(bp, n, i + 1)
+    if _ieq(bp, n, i + 1, "script") or _ieq(bp, n, i + 1, "pre") or _ieq(bp, n, i + 1, "style") or _ieq(bp, n, i + 1, "textarea"):
+        mut e := i + 2
+        until e < n and _isalpha(bp[e] as int):
+            e++
+        end
+        c := _at(bp, n, e)
+        if c < 0 or _isspace(c) or c == 62: ret 1 end
+    end
+    if c1 == 33 and _at(bp, n, i + 2) == 45 and _at(bp, n, i + 3) == 45: ret 2 end
+    if c1 == 63: ret 3 end
+    if c1 == 33 and _at(bp, n, i + 2) == 91 and _ieq(bp, n, i + 3, "cdata["): ret 5 end
+    if c1 == 33 and _isalpha(_at(bp, n, i + 2)): ret 4 end
+    mut ts := i + 1
+    if c1 == 47: ts = i + 2 end
+    te := _tagname_end(bp, n, ts)
+    if te > ts:
+        raw := p.line.Substr(ts, te - ts)
+        low := raw.Lower()
+        probe := " " + low + " "
+        known := str.Contains(BLOCKTAGS, probe)
+        _fs(raw)
+        _fs(low)
+        _fs(probe)
+        if known:
+            c := _at(bp, n, te)
+            if c < 0 or _isspace(c) or c == 62 or (c == 47 and _at(bp, n, te + 1) == 62): ret 6 end
+        end
+    end
+    if can7:
+        mut e := -1
+        if c1 == 47:
+            e = _scan_close_tag(bp, n, i)
+        else:
+            e = _scan_open_tag(bp, n, i)
+        end
+        if e > 0 and _allblank(p.line, e, n): ret 7 end
+    end
+    ret 0
+end
+
+func _is_setext(p: P): int:
+    bp := p.line as u8*
+    c := _peek(p, p.nextns)
+    if c != 61 and c != 45: ret 0 end
+    mut j := p.nextns
+    until j < p.n and (bp[j] as int) == c:
+        j++
+    end
+    if not _only_ws_from(p, j): ret 0 end
+    if c == 61: ret 1 end
+    ret 2
+end
+
+func _is_thematic(p: P): bool:
+    bp := p.line as u8*
+    c := _peek(p, p.nextns)
+    if c != 42 and c != 45 and c != 95: ret false end
+    mut cnt := 0
+    mut j := p.nextns
+    until j < p.n:
+        e := bp[j] as int
+        if e == c:
+            cnt++
+        else not _issp(e):
+            ret false
+        end
+        j++
+    end
+    ret cnt >= 3
+end
+
+func _marker_padding(p &: P, mlen: int):
+    spstart := p.column
+    spoff := p.offset
+    until true:
+        _adv(p, 1, true)
+        nc := _peek(p, p.offset)
+        if not (p.column - spstart < 5 and _issp(nc)): break end
+    end
+    blank_item := _peek(p, p.offset) == -1
+    after := p.column - spstart
+    if after >= 5 or after < 1 or blank_item:
+        p.ld_pad = mlen + 1
+        p.column = spstart
+        p.offset = spoff
+        if _issp(_peek(p, p.offset)): _adv(p, 1, true) end
+    else:
+        p.ld_pad = mlen + after
+    end
+end
+
+func _listmarker(d &: Document, p &: P, container: int): bool:
+    if p.indent >= 4: ret false end
+    bp := p.line as u8*
+    st := p.nextns
+    c := _at(bp, p.n, st)
+    ck := d.kind.Get(container)
+    isp := ck == K_PARAGRAPH or ck == K_TABLE
+    mut mlen := 0
+    mut ordered := false
+    mut ch := 0
+    mut startv := 1
+    if c == 42 or c == 43 or c == 45:
+        ch = c
+        mlen = 1
+    else _isdigit(c):
+        mut j := st
+        until j < p.n and _isdigit(bp[j] as int) and j - st < 10:
+            j++
+        end
+        if j - st > 9: ret false end
+        dl := _at(bp, p.n, j)
+        if dl != 46 and dl != 41: ret false end
+        startv = 0
+        mut q := st
+        until q < j:
+            startv = startv * 10 + ((bp[q] as int) - 48)
+            q++
+        end
+        if isp and startv != 1: ret false end
+        ordered = true
+        ch = dl
+        mlen = j - st + 1
+    else:
+        ret false
+    end
+    nc := _at(bp, p.n, st + mlen)
+    if not (nc == -1 or nc == 9 or nc == 32): ret false end
+    if isp and _allblank(p.line, st + mlen, p.n): ret false end
+    _advnext(p)
+    _adv(p, mlen, true)
+    _marker_padding(p, mlen)
+    p.ld_ordered = ordered
+    p.ld_ch = ch
+    p.ld_start = startv
+    p.ld_moff = p.indent
+    ret true
+end
+
+func _split_row(s: str): Vector<str>:
+    n := s.Len()
+    bp := s as u8*
+    mut out := Vector {} as Vector<str>
+    mut i := 0
+    until i < n and _issp(bp[i] as int):
+        i++
+    end
+    if _at(bp, n, i) == 124: i++ end
+    mut sb := str.NewBuilder()
+    mut trailing := false
+    mut any := false
+    until i < n:
+        c := bp[i] as int
+        if c == 92 and _at(bp, n, i + 1) == 124:
+            str.BufAppendChar(sb, 124)
+            i += 2
+            any = true
+            trailing = false
+        else c == 124:
+            raw := str.BufStr(sb)
+            out.Push(raw.Trim())
+            _fs(raw)
+            str.BufFree(sb)
+            sb = str.NewBuilder()
+            i++
+            trailing = true
+            any = false
+        else:
+            str.BufAppendChar(sb, c)
+            if not _issp(c):
+                trailing = false
+                any = true
+            end
+            i++
+        end
+    end
+    raw := str.BufStr(sb)
+    str.BufFree(sb)
+    t := raw.Trim()
+    _fs(raw)
+    if t != "" or not trailing:
+        if t != "" or any or out.Len() == 0:
+            out.Push(t)
+        else:
+            _fs(t)
+        end
+    else:
+        _fs(t)
+    end
+    ret out
+end
+
+func _free_row(v: Vector<str>):
+    repeat v.Len() in i:
+        _fs(v.Get(i))
+    end
+    v.Free()
+end
+
+func _delim_row(s: str): str:
+    n := s.Len()
+    bp := s as u8*
+    mut haspipe := false
+    mut i := 0
+    until i < n:
+        if (bp[i] as int) == 124:
+            haspipe = true
+            break
+        end
+        i++
+    end
+    if not haspipe: ret str.Clone("") end
+    cells := _split_row(s)
+    mut sb := str.NewBuilder()
+    mut ok := cells.Len() > 0
+    repeat cells.Len() in k:
+        c := cells.Get(k)
+        cn := c.Len()
+        cp := c as u8*
+        mut a := 0
+        mut e := cn
+        left := cn > 0 and (cp[0] as int) == 58
+        if left: a = 1 end
+        right := cn > a and (cp[cn - 1] as int) == 58
+        if right: e = cn - 1 end
+        if e - a < 1:
+            ok = false
+        else:
+            mut q := a
+            until q < e:
+                if (cp[q] as int) != 45: ok = false end
+                q++
+            end
+        end
+        if left and right:
+            str.BufAppendChar(sb, 99)
+        else left:
+            str.BufAppendChar(sb, 108)
+        else right:
+            str.BufAppendChar(sb, 114)
+        else:
+            str.BufAppendChar(sb, 110)
+        end
+    end
+    _free_row(cells)
+    res := str.BufStr(sb)
+    str.BufFree(sb)
+    if not ok:
+        _fs(res)
+        ret str.Clone("")
+    end
+    ret res
+end
+
+func _finalize_table(d &: Document, b: int):
+    cols := d.n2.Get(b)
+    al := d.s2.Get(b)
+    ap := al as u8*
+    st := d.ls.Get(b)
+    cnt := d.lc.Get(b)
+    repeat cnt in r:
+        row := _node(d, K_TABLEROW)
+        _append(d, b, row)
+        if r == 0: _setbit(d, row, ST_HEAD, true) end
+        cells := _split_row(d.pieces.Get(st + r))
+        repeat cols in c:
+            cell := _node(d, K_TABLECELL)
+            _append(d, row, cell)
+            if r == 0: _setbit(d, cell, ST_HEAD, true) end
+            a := ap[c] as int
+            mut av := 0
+            if a == 108: av = 1 end
+            if a == 99: av = 2 end
+            if a == 114: av = 3 end
+            d.num.Set(cell, av)
+            if c < cells.Len():
+                d.s1.Set(cell, _own(d, cells.Get(c)))
+            end
+        end
+        repeat cells.Len() in c:
+            if c >= cols: _fs(cells.Get(c)) end
+        end
+        cells.Free()
+    end
+end
+
+func _last_piece_of(d &: Document, nd: int): str:
+    ret d.pieces.Get(d.ls.Get(nd) + d.lc.Get(nd) - 1)
+end
+
+func _start(d &: Document, p &: P, container: int, k: int): int:
+    ck := d.kind.Get(container)
+    bp := p.line as u8*
+    c := _peek(p, p.nextns)
+    if k == 0:
+        if not p.indented and c == 62 and d.dep.Get(p.tip) < MAXDEPTH:
+            _advnext(p)
+            _adv(p, 1, false)
+            if _issp(_peek(p, p.offset)): _adv(p, 1, true) end
+            _closeunmatched(d, p)
+            _addchild(d, p, K_BLOCKQUOTE)
+            ret 1
+        end
+        ret 0
+    end
+    if k == 1:
+        if not p.indented and c == 35:
+            mut j := p.nextns
+            until j < p.n and (bp[j] as int) == 35:
+                j++
+            end
+            lv := j - p.nextns
+            e := _at(bp, p.n, j)
+            if lv <= 6 and (e == -1 or e == 32 or e == 9):
+                _advnext(p)
+                _adv(p, lv, false)
+                _closeunmatched(d, p)
+                h := _addchild(d, p, K_HEADING)
+                d.num.Set(h, lv)
+                raw := _sub(p.line, p.offset, p.n - p.offset)
+                _sets1(d, h, _atx_content(raw))
+                _fs(raw)
+                _adv(p, p.n - p.offset, false)
+                ret 2
+            end
+        end
+        ret 0
+    end
+    if k == 2:
+        if not p.indented and (c == 96 or c == 126):
+            cnt := _scan_fence(p, c)
+            if cnt >= 3:
+                mut bad := false
+                if c == 96:
+                    mut q := p.nextns + cnt
+                    until q < p.n:
+                        if (bp[q] as int) == 96: bad = true end
+                        q++
+                    end
+                end
+                if not bad:
+                    _advnext(p)
+                    _closeunmatched(d, p)
+                    cb := _addchild(d, p, K_CODEBLOCK)
+                    _setbit(d, cb, ST_FENCED, true)
+                    d.n2.Set(cb, cnt)
+                    d.n3.Set(cb, c)
+                    d.n4.Set(cb, p.indent)
+                    raw := _sub(p.line, p.nextns + cnt, p.n - p.nextns - cnt)
+                    t := raw.Trim()
+                    _fs(raw)
+                    _sets2(d, cb, t)
+                    _adv(p, p.n - p.offset, false)
+                    ret 2
+                end
+            end
+        end
+        ret 0
+    end
+    if k == 3:
+        if d.opts.math and not p.indented and c == 36 and _scan_fence(p, 36) == 2 and _only_ws_from(p, p.nextns + 2):
+            _advnext(p)
+            _closeunmatched(d, p)
+            mb := _addchild(d, p, K_MATHBLOCK)
+            _setbit(d, mb, ST_FENCED, true)
+            d.n2.Set(mb, 2)
+            d.n3.Set(mb, 36)
+            d.n4.Set(mb, p.indent)
+            _adv(p, p.n - p.offset, false)
+            ret 2
+        end
+        ret 0
+    end
+    if k == 4:
+        if not p.indented and c == 60:
+            lazy := (not p.allclosed) and (not p.blank) and d.kind.Get(p.tip) == K_PARAGRAPH
+            can7 := ck != K_PARAGRAPH and ck != K_TABLE and not lazy
+            t := _html_type(p, can7)
+            if t > 0:
+                _closeunmatched(d, p)
+                hb := _addchild(d, p, K_HTMLBLOCK)
+                d.n2.Set(hb, t)
+                ret 2
+            end
+        end
+        ret 0
+    end
+    if k == 5:
+        if d.opts.footnotes and not p.indented and c == 91 and _at(bp, p.n, p.nextns + 1) == 94:
+            mut j := p.nextns + 2
+            until j < p.n and (bp[j] as int) != 93 and not _isspace(bp[j] as int):
+                j++
+            end
+            if j > p.nextns + 2 and _at(bp, p.n, j) == 93 and _at(bp, p.n, j + 1) == 58:
+                raw := _sub(p.line, p.nextns + 2, j - p.nextns - 2)
+                lab := _normlabel(raw)
+                _fs(raw)
+                _advnext(p)
+                _adv(p, j + 2 - p.nextns, false)
+                _closeunmatched(d, p)
+                fd := _addchild(d, p, K_FOOTNOTEDEF)
+                d.n2.Set(fd, 4)
+                _sets1(d, fd, lab)
+                if not d.fn_def.Has(lab): d.fn_def.Put(lab, fd) end
+                _findnext(p)
+                _advnext(p)
+                ret 1
+            end
+        end
+        ret 0
+    end
+    if k == 6:
+        if d.opts.containers and not p.indented and c == 58:
+            cnt := _scan_fence(p, 58)
+            if cnt >= 3 and not _only_ws_from(p, p.nextns + cnt):
+                raw := _sub(p.line, p.nextns + cnt, p.n - p.nextns - cnt)
+                t := raw.Trim()
+                _fs(raw)
+                _closeunmatched(d, p)
+                cb := _addchild(d, p, K_CONTAINER)
+                d.n2.Set(cb, cnt)
+                _sets2(d, cb, _strip_colons(t))
+                _fs(t)
+                _advnext(p)
+                _adv(p, p.n - p.offset, false)
+                ret 1
+            end
+        end
+        ret 0
+    end
+    if k == 7:
+        if d.opts.tables and not p.indented and ck == K_PARAGRAPH and d.n4.Get(container) == 0 and (c == 124 or c == 58 or c == 45) and d.lc.Get(container) >= 1:
+            rest := _sub(p.line, p.nextns, p.n - p.nextns)
+            al := _delim_row(rest)
+            _fs(rest)
+            if al != "":
+                hdr := _last_piece_of(d, container)
+                hc := _split_row(hdr)
+                same := hc.Len() == al.Len()
+                _free_row(hc)
+                if same:
+                    _closeunmatched(d, p)
+                    h := d.pieces.Pop()
+                    d.lc.Set(container, d.lc.Get(container) - 1)
+                    if d.lc.Get(container) == 0:
+                        _unlink(d, container)
+                        _setbit(d, container, ST_OPEN, false)
+                        p.tip = d.parent.Get(container)
+                        if p.tip < 0: p.tip = d.root end
+                    end
+                    tb := _addchild(d, p, K_TABLE)
+                    d.n2.Set(tb, al.Len())
+                    _sets2(d, tb, al)
+                    d.ls.Set(tb, d.pieces.Len())
+                    d.lc.Set(tb, 1)
+                    d.n3.Set(tb, 1)
+                    d.pieces.Push(h)
+                    _adv(p, p.n - p.offset, false)
+                    ret 2
+                end
+            end
+            _fs(al)
+        end
+        ret 0
+    end
+    if k == 8:
+        if not p.indented and ck == K_PARAGRAPH and d.n4.Get(container) == 0:
+            lv := _is_setext(p)
+            if lv > 0:
+                _closeunmatched(d, p)
+                s := _content(d, container)
+                n := s.Len()
+                pos := _strip_defs(d, s, n)
+                if pos < n and not _allblank(s, pos, n):
+                    rest := _sub(s, pos, n - pos)
+                    hd := _node(d, K_HEADING)
+                    d.num.Set(hd, lv)
+                    _sets1(d, hd, rest.Trim())
+                    _fs(rest)
+                    _insert_after(d, container, hd)
+                    _unlink(d, container)
+                    _setbit(d, container, ST_OPEN, false)
+                    _setbit(d, hd, ST_OPEN, true)
+                    p.tip = hd
+                    _fs(s)
+                    _adv(p, p.n - p.offset, false)
+                    ret 2
+                end
+                _fs(s)
+            end
+        end
+        ret 0
+    end
+    if k == 9:
+        if d.opts.deflists and not p.indented and (c == 58 or c == 126) and _issp(_at(bp, p.n, p.nextns + 1)):
+            ret _try_deflist(d, p, container)
+        end
+        ret 0
+    end
+    if k == 10:
+        if not p.indented and _is_thematic(p):
+            _closeunmatched(d, p)
+            _addchild(d, p, K_THEMATIC)
+            _adv(p, p.n - p.offset, false)
+            ret 2
+        end
+        ret 0
+    end
+    if k == 11:
+        if d.dep.Get(p.tip) < MAXDEPTH and (not p.indented or ck == K_LIST) and _listmarker(d, p, container):
+            _closeunmatched(d, p)
+            tk := d.kind.Get(p.tip)
+            mut same := false
+            if tk == K_LIST:
+                same = _has(d, p.tip, ST_ORDERED) == p.ld_ordered and d.n4.Get(p.tip) == p.ld_ch
+            end
+            if not same:
+                ls := _addchild(d, p, K_LIST)
+                _setbit(d, ls, ST_ORDERED, p.ld_ordered)
+                d.n4.Set(ls, p.ld_ch)
+                d.num.Set(ls, p.ld_start)
+            end
+            it := _addchild(d, p, K_ITEM)
+            d.n2.Set(it, p.ld_pad)
+            d.n3.Set(it, p.ld_moff)
+            ret 1
+        end
+        ret 0
+    end
+    if k == 12:
+        if p.indented and d.kind.Get(p.tip) != K_PARAGRAPH and d.kind.Get(p.tip) != K_TABLE and not p.blank:
+            _adv(p, 4, true)
+            _closeunmatched(d, p)
+            _addchild(d, p, K_CODEBLOCK)
+            ret 2
+        end
+        ret 0
+    end
+    ret 0
+end
+
+func _strip_colons(s: str): str:
+    mut n := s.Len()
+    bp := s as u8*
+    until n > 0 and (bp[n - 1] as int) == 58:
+        n--
+    end
+    raw := _sub(s, 0, n)
+    out := raw.Trim()
+    _fs(raw)
+    ret out
+end
+
+func _atx_content(raw: str): str:
+    n := raw.Len()
+    bp := raw as u8*
+    mut e := n
+    until e > 0 and _issp(bp[e - 1] as int):
+        e--
+    end
+    mut h := e
+    until h > 0 and (bp[h - 1] as int) == 35:
+        h--
+    end
+    if h < e:
+        if h == 0:
+            e = 0
+        else _issp(bp[h - 1] as int):
+            e = h
+            until e > 0 and _issp(bp[e - 1] as int):
+                e--
+            end
+        end
+    end
+    mut st := 0
+    until st < e and _issp(bp[st] as int):
+        st++
+    end
+    ret _sub(raw, st, e - st)
+end
+
+func _try_deflist(d &: Document, p &: P, container: int): int:
+    ck := d.kind.Get(container)
+    mut para := -1
+    mut loose := false
+    if ck == K_PARAGRAPH and d.n4.Get(container) == 0 and d.lc.Get(container) >= 1:
+        para = container
+    else ck != K_PARAGRAPH and d.lst.Get(container) >= 0:
+        lc := d.lst.Get(container)
+        if d.kind.Get(lc) == K_PARAGRAPH and _has(d, lc, ST_LLB) and not _has(d, lc, ST_OPEN) and p.allclosed:
+            para = lc
+            loose = true
+        end
+    end
+    mut dl := -1
+    if para >= 0:
+        _closeunmatched(d, p)
+        pv := d.prv.Get(para)
+        if pv >= 0 and d.kind.Get(pv) == K_DEFLIST:
+            dl = pv
+            _setbit(d, dl, ST_OPEN, true)
+        else:
+            dl = _node(d, K_DEFLIST)
+            _setbit(d, dl, ST_OPEN, true)
+            _setbit(d, dl, ST_TIGHT, true)
+            _insert_before(d, para, dl)
+        end
+        if loose: d.n2.Set(dl, 1) end
+        st := d.ls.Get(para)
+        cnt := d.lc.Get(para)
+        repeat cnt in i:
+            tm := _node(d, K_DEFTERM)
+            _sets1(d, tm, str.Clone(d.pieces.Get(st + i)))
+            _append(d, dl, tm)
+        end
+        _unlink(d, para)
+        _setbit(d, para, ST_OPEN, false)
+        p.tip = dl
+    else ck == K_DEFLIST:
+        dl = container
+        _closeunmatched(d, p)
+        if _has(d, d.lst.Get(dl), ST_LLB): d.n2.Set(dl, 1) end
+        _setbit(d, dl, ST_OPEN, true)
+        p.tip = dl
+    else:
+        ret 0
+    end
+    _advnext(p)
+    _adv(p, 1, true)
+    _marker_padding(p, 1)
+    dd := _addchild(d, p, K_DEFDESC)
+    d.n2.Set(dd, p.ld_pad)
+    d.n3.Set(dd, 0)
+    ret 1
+end
+
+func _incorporate(d &: Document, p &: P):
+    p.lineno++
+    mut allm := true
+    mut container := d.root
+    p.oldtip = p.tip
+    p.offset = 0
+    p.column = 0
+    p.blank = false
+    p.ptab = false
+    until true:
+        last := d.lst.Get(container)
+        if last < 0 or not _has(d, last, ST_OPEN): break end
+        container = last
+        _findnext(p)
+        r := _cont(d, p, container)
+        if r == 1:
+            container = d.parent.Get(container)
+            allm = false
+            break
+        else r == 2:
+            ret
+        end
+    end
+    p.allclosed = container == p.oldtip
+    p.lastm = container
+    ck := d.kind.Get(container)
+    mut matchedleaf := ck == K_CODEBLOCK or ck == K_HTMLBLOCK or ck == K_MATHBLOCK
+    until not matchedleaf:
+        _findnext(p)
+        if not p.indented and not _maybespecial(p):
+            _advnext(p)
+            break
+        end
+        mut k := 0
+        until k < NSTARTS:
+            res := _start(d, p, container, k)
+            if res == 1:
+                container = p.tip
+                break
+            else res == 2:
+                container = p.tip
+                matchedleaf = true
+                break
+            end
+            k++
+        end
+        if k == NSTARTS:
+            _advnext(p)
+            break
+        end
+    end
+    if allm and false:
+        ret
+    end
+    if (not p.allclosed) and (not p.blank) and d.kind.Get(p.tip) == K_PARAGRAPH:
+        _addline(d, p)
+    else:
+        _closeunmatched(d, p)
+        lastc := d.lst.Get(container)
+        if p.blank and lastc >= 0:
+            _setbit(d, lastc, ST_LLB, true)
+        end
+        t := d.kind.Get(container)
+        mut llb := p.blank
+        if t == K_BLOCKQUOTE or t == K_ALERT or t == K_CONTAINER or ((t == K_CODEBLOCK or t == K_MATHBLOCK) and _has(d, container, ST_FENCED)):
+            llb = false
+        end
+        if t == K_ITEM and d.fst.Get(container) < 0 and d.ls.Get(container) == p.lineno:
+            llb = false
+        end
+        mut cont := container
+        until cont >= 0:
+            _setbit(d, cont, ST_LLB, llb)
+            cont = d.parent.Get(cont)
+        end
+        if _accepts(t):
+            _addline(d, p)
+            if t == K_HTMLBLOCK:
+                ht := d.n2.Get(container)
+                if ht >= 1 and ht <= 5 and _html_end(p, ht):
+                    _finalize(d, p, container)
+                end
+            end
+        else p.offset < p.n and not p.blank:
+            container = _addchild(d, p, K_PARAGRAPH)
+            _advnext(p)
+            _addline(d, p)
+        end
+    end
+end

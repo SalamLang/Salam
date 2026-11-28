@@ -388649,6 +388649,220 @@ r := str.Replace(s, find, with)
 mem.Free(s as void*)
 ret r
 end
+func _pg_attr(tag: str, lead: str): str:
+from := tag.Find(lead)
+if from < 0: ret str.Clone("") end
+start := from + lead.Len()
+rest := tag.Substr(start, tag.Len() - start)
+stop := rest.Find("\"")
+out := rest.Substr(0, stop >= 0 ? stop : 0)
+mem.Free(rest as void*)
+ret out
+end
+func _pg_join(parts: Vector<str>): str:
+mut sb := str.NewBuilder()
+each part in parts:
+str.BufAppend(sb, part)
+end
+out := str.BufStr(sb)
+str.BufFree(sb)
+ret out
+end
+func _pg_head_put(head: str, kind: str, value: str): str:
+link := kind.StartsWith("link:")
+name := kind.Substr(5, kind.Len() - 5)
+keyed := link ? "rel" : (kind.StartsWith("prop:") ? "property" : "name")
+holds := link ? " href=\"" : " content=\""
+mut pieces := Vector {} as Vector<str>
+defer pieces.Free()
+pieces.Push(link ? "<link " : "<meta ")
+pieces.Push(keyed)
+pieces.Push("=\"")
+pieces.Push(name)
+pieces.Push("\" ")
+lead := _pg_join(pieces)
+from := head.Find(lead)
+mut stop := -1
+mut old := str.Clone("")
+if from >= 0:
+rest := head.Substr(from, head.Len() - from)
+k := rest.Find("\">")
+if k >= 0:
+stop = from + k
+tag := rest.Substr(0, k + 1)
+mem.Free(old as void*)
+old = _pg_attr(tag, holds)
+mem.Free(tag as void*)
+end
+mem.Free(rest as void*)
+end
+mut front := ""
+mut back := ""
+if stop >= 0:
+front = head.Substr(0, from)
+back = head.Substr(stop + 2, head.Len() - stop - 2)
+end
+mut sb := str.NewBuilder()
+str.BufAppend(sb, stop >= 0 ? front : head)
+str.BufAppend(sb, lead)
+str.BufAppend(sb, link ? "href=\"" : "content=\"")
+str.BufAppend(sb, value)
+str.BufAppend(sb, "\" data-salam-head=\"")
+str.BufAppend(sb, kind)
+str.BufAppend(sb, "\"")
+if stop >= 0:
+str.BufAppend(sb, " data-salam-default=\"")
+str.BufAppend(sb, old)
+str.BufAppend(sb, "\">")
+str.BufAppend(sb, back)
+else:
+str.BufAppend(sb, ">")
+end
+out := str.BufStr(sb)
+str.BufFree(sb)
+mem.Free(lead as void*)
+mem.Free(name as void*)
+mem.Free(old as void*)
+if stop >= 0:
+mem.Free(front as void*)
+mem.Free(back as void*)
+end
+ret out
+end
+func _pg_head_title(head: str, title: str): str:
+a := head.Find("<title>")
+b := head.Find("</title>")
+if a < 0 or b < a: ret str.Clone(head) end
+front := head.Substr(0, a + 7)
+old := head.Substr(a + 7, b - a - 7)
+safe := str.Replace(old, "\"", "&quot;")
+back := head.Substr(b + 8, head.Len() - b - 8)
+mut sb := str.NewBuilder()
+str.BufAppend(sb, front)
+str.BufAppend(sb, title)
+str.BufAppend(sb, "</title>")
+if back.Find("<meta name=\"salam-title\" ") < 0:
+str.BufAppend(sb, "<meta name=\"salam-title\" content=\"")
+str.BufAppend(sb, safe)
+str.BufAppend(sb, "\">")
+end
+str.BufAppend(sb, back)
+out := str.BufStr(sb)
+str.BufFree(sb)
+mem.Free(safe as void*)
+mem.Free(front as void*)
+mem.Free(old as void*)
+mem.Free(back as void*)
+ret out
+end
+func _pg_head_apply(doc: str): str:
+body := doc.Find("<body")
+cut := doc.Find("</head>")
+if body < 0 or cut < 0 or doc.Find(" data-salam-meta=\"") < 0: ret "" end
+mut head := doc.Substr(0, cut)
+mut markup := doc.Substr(body, doc.Len() - body)
+end_at := markup.Find("<script")
+if end_at >= 0:
+shorter := markup.Substr(0, end_at)
+mem.Free(markup as void*)
+markup = shorter
+end
+mut parts := markup.Split("<")
+mut kinds := Vector {} as Vector<str>
+mut values := Vector {} as Vector<str>
+mut others := str.NewBuilder()
+each part in parts:
+tag_end := part.Find(">")
+if tag_end < 0: continue end
+tag := part.Substr(0, tag_end)
+kind := _pg_attr(tag, " data-salam-meta=\"")
+value := _pg_attr(tag, " data-salam-text=\"")
+mem.Free(tag as void*)
+if kind.Len() == 0 or value.Len() == 0 or kind == "status":
+mem.Free(kind as void*)
+mem.Free(value as void*)
+continue
+end
+if kind == "alt":
+space := value.Find(" ")
+if space > 0:
+code := value.Substr(0, space)
+address := value.Substr(space + 1, value.Len() - space - 1)
+str.BufAppend(others, "<link rel=\"alternate\" hreflang=\"")
+str.BufAppend(others, code)
+str.BufAppend(others, "\" href=\"")
+str.BufAppend(others, address)
+str.BufAppend(others, "\" data-salam-head=\"alt\">")
+mem.Free(code as void*)
+mem.Free(address as void*)
+end
+mem.Free(value as void*)
+mem.Free(kind as void*)
+continue
+end
+mut known := false
+repeat kinds.Len() in k:
+if not known and kinds.Get(k) == kind:
+stale := values.Get(k)
+mem.Free(stale as void*)
+values.Set(k, value)
+known = true
+end
+end
+if known:
+mem.Free(kind as void*)
+else:
+kinds.Push(kind)
+values.Push(value)
+end
+end
+repeat kinds.Len() in k:
+kind := kinds.Get(k)
+next := kind == "title" ? _pg_head_title(head, values.Get(k)) : _pg_head_put(head, kind, values.Get(k))
+mem.Free(head as void*)
+head = next
+end
+added := str.BufStr(others)
+str.BufFree(others)
+rest := doc.Substr(cut, doc.Len() - cut)
+mut sb := str.NewBuilder()
+str.BufAppend(sb, head)
+str.BufAppend(sb, added)
+str.BufAppend(sb, rest)
+out := str.BufStr(sb)
+str.BufFree(sb)
+each part in parts:
+mem.Free(part as void*)
+end
+parts.Free()
+each used in kinds:
+mem.Free(used as void*)
+end
+each used_value in values:
+mem.Free(used_value as void*)
+end
+kinds.Free()
+values.Free()
+mem.Free(head as void*)
+mem.Free(markup as void*)
+mem.Free(added as void*)
+mem.Free(rest as void*)
+ret out
+end
+func _pg_status(doc: str, usual: int): int:
+lead := " data-salam-meta=\"status\" data-salam-text=\""
+from := doc.Find(lead)
+if from < 0: ret usual end
+start := from + lead.Len()
+mut value := 0
+mut i := start
+until i < doc.Len() and i < start + 3 and _pg_byte(doc, i) >= 48 and _pg_byte(doc, i) <= 57:
+value = value * 10 + _pg_byte(doc, i) - 48
+i++
+end
+if value < 200 or value > 599 or (value >= 300 and value < 400): ret usual end
+ret value
+end
 func _pg_json_text(s: str): str:
 mut t := json.Escape(s)
 t = _pg_swap(t, "<", "\\u003c")
@@ -389033,6 +389247,7 @@ ret
 end
 mut status := 200
 if pattern == "" or pattern == "*": status = 404 end
+status = _pg_status(doc, status)
 mut cj := calls
 if cj.Len() == 0 or not json.Valid(cj): cj = "{}" end
 pj := _pg_json_text(path)
@@ -389058,29 +389273,18 @@ mem.Free(cs as void*)
 mem.Free(st as void*)
 mut head := doc
 mut head_own := ""
-if _pg_title.Len() > 0:
-a := doc.Find("<title>")
-b := doc.Find("</title>")
-if a >= 0 and b > a:
+if _pg_title.Len() > 0 and doc.Find("</title>") > 0:
 ht := PageHtml(_pg_title)
-h1 := doc.Substr(0, a + 7)
-h2 := doc.Substr(b, doc.Len() - b)
-mut tb := str.NewBuilder()
-str.BufAppend(tb, h1)
-str.BufAppend(tb, ht)
-str.BufAppend(tb, h2)
-head_own = str.BufStr(tb)
+head_own = _pg_head_title(doc, ht)
 head = head_own
-str.BufFree(tb)
 mem.Free(ht as void*)
-mem.Free(h1 as void*)
-mem.Free(h2 as void*)
-end
 end
 styled := _pg_style_head(head)
 if styled.Len() > 0:
 head = styled
 end
+tagged := _pg_head_apply(head)
+if tagged.Len() > 0: head = tagged end
 mut at := head.Find("<script src=")
 if at < 0: at = head.Find("</body>") end
 mut out := ""
@@ -389107,6 +389311,7 @@ mem.Free(out as void*)
 mem.Free(script as void*)
 if head_own.Len() > 0: mem.Free(head_own as void*) end
 if styled.Len() > 0: mem.Free(styled as void*) end
+if tagged.Len() > 0: mem.Free(tagged as void*) end
 end
 @en "PageServe"
 @fa "اجرای سرور صفحه"

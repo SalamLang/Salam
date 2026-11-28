@@ -1,0 +1,251 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package highlight
+
+import encoding.json
+import env
+import io
+import str
+import sync
+
+mut LOCK := sync.NewMutex()
+mut READY := false
+mut CLASSES := HashMap {} as HashMap<str, str>
+
+pub struct Token:
+    pub key: int = 0
+    pub kind: str = ""
+    pub text: str = ""
+end
+
+func add(words: str, kind: str, prefix: str):
+    each item in json.Items(words):
+        word := json.Unquote(item)
+        if not str.Contains(word, " "):
+            CLASSES.Put(prefix + word, kind)
+        end
+    end
+end
+
+func load(path: str):
+    table := io.ReadFile(path)
+    if table.Len() == 0:
+        ret
+    end
+    each key in json.Keys(table):
+        raw := json.Get(table, key)
+        if key == "func":
+            add(raw, "f", "decl:")
+        else key == "struct" or key == "enum" or key == "interface" or key == "type" or
+            key == "package" or key == "component" or key == "impl":
+            add(raw, "t", "decl:")
+        end
+        if key == "types" or key == "intrinsic_types":
+            add(raw, "t", "")
+        else key == "print" or key == "println" or key == "printerr" or key == "printerrln" or
+            key == "input":
+            add(raw, "b", "")
+        else key != "contextual":
+            add(raw, "k", "")
+        end
+    end
+end
+
+func open_words():
+    _l := sync.Lock(LOCK)
+    if not READY:
+        given := env.Get("SITE_KEYWORDS")
+        content := env.Get("SITE_CONTENT")
+        root := content.Len() > 0 ? content : "content"
+        load(given.Len() > 0 ? given : root + "/../../extensions/tree-sitter-salam/keywords.json")
+        READY = true
+    end
+    _u := sync.Unlock(LOCK)
+end
+
+func is_ident(cp: int): bool:
+    if cp == 95 or cp == 8204:
+        ret true
+    end
+    if cp < 128:
+        ret str.IsAsciiAlnum(cp)
+    end
+    ret cp != 1548 and cp != 1563 and cp != 1567 and cp != 171 and cp != 187 and cp != 160
+end
+
+func next_visible(cps: Vector<int>, start: int): int:
+    mut k := start
+    until k < cps.Len():
+        cp := cps.Get(k)
+        if cp != 32 and cp != 9:
+            ret cp
+        end
+        k++
+    end
+    ret -1
+end
+
+func closes_triple(cps: Vector<int>, at: int, quote: int): bool:
+    ret at + 2 < cps.Len() and cps.Get(at) == quote and cps.Get(at + 1) == quote and
+        cps.Get(at + 2) == quote
+end
+
+func name_run_end(cps: Vector<int>, start: int): int:
+    n := cps.Len()
+    mut k := start
+    until k < n:
+        mut m := k
+        until m < n and (cps.Get(m) == 32 or cps.Get(m) == 9):
+            m++
+        end
+        if m == k or m >= n or not is_ident(cps.Get(m)) or str.IsAnyDigit(cps.Get(m)):
+            break
+        end
+        mut e := m + 1
+        until e < n and is_ident(cps.Get(e)):
+            e++
+        end
+        k = e
+    end
+    if k == start:
+        ret start
+    end
+    after := next_visible(cps, k)
+    if after == 40 or after == 58 or after == 61 or after == 60 or after == 91:
+        ret k
+    end
+    ret start
+end
+
+func text_of(cps: Vector<int>, start: int, stop: int): str:
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    mut k := start
+    until k < stop:
+        str.BufAppendCp(b, cps.Get(k))
+        k++
+    end
+    ret str.Clone(str.BufStr(b))
+end
+
+func push(out &: Vector<Token>, kind: str, text: str):
+    if out.Len() > 0:
+        mut last := out.Get(out.Len() - 1)
+        if last.kind == kind:
+            last.text += text
+            out.Set(out.Len() - 1, last)
+            ret
+        end
+    end
+    out.Push(Token { key = out.Len(), kind = kind, text = text })
+end
+
+func scan(code: str): Vector<Token>:
+    cps := str.CodePoints(code)
+    n := cps.Len()
+    mut out := Vector {} as Vector<Token>
+    mut i := 0
+    mut pending := ""
+    until i < n:
+        cp := cps.Get(i)
+        nx := i + 1 < n ? cps.Get(i + 1) : -1
+        mut j := i + 1
+        mut kind := ""
+        if not is_ident(cp) and cp != 32 and cp != 9:
+            pending = ""
+        end
+        if cp == 47 and nx == 47:
+            until j < n and cps.Get(j) != 10:
+                j++
+            end
+            kind = "c"
+        else cp == 47 and nx == 42:
+            j = i + 2
+            until j < n and not (cps.Get(j) == 42 and j + 1 < n and cps.Get(j + 1) == 47):
+                j++
+            end
+            j = j + 2 > n ? n : j + 2
+            kind = "c"
+        else cp == 34 and closes_triple(cps, i, cp):
+            j = i + 3
+            until j < n and not closes_triple(cps, j, cp):
+                j++
+            end
+            j = j < n ? j + 3 : n
+            kind = "s"
+        else cp == 34:
+            until j < n and cps.Get(j) != cp and cps.Get(j) != 10:
+                if cps.Get(j) == 92:
+                    j++
+                end
+                j++
+            end
+            j = j < n ? j + 1 : n
+            kind = "s"
+        else cp == 171:
+            until j < n and cps.Get(j) != 187 and cps.Get(j) != 10:
+                j++
+            end
+            j = j < n ? j + 1 : n
+            kind = "s"
+        else cp == 96:
+            until j < n and cps.Get(j) != 96:
+                j++
+            end
+            j = j < n ? j + 1 : n
+            kind = "s"
+        else str.IsAnyDigit(cp):
+            until j < n and (str.IsAnyDigit(cps.Get(j)) or cps.Get(j) == 46 or cps.Get(j) == 95):
+                j++
+            end
+            kind = "n"
+        else is_ident(cp):
+            until j < n and is_ident(cps.Get(j)):
+                j++
+            end
+            word := text_of(cps, i, j)
+            if pending != "":
+                j = name_run_end(cps, j)
+                kind = str.Clone(pending)
+                pending = ""
+            else CLASSES.Has(word):
+                kind = str.Clone(CLASSES.Get(word))
+                pending = CLASSES.Has("decl:" + word) ? str.Clone(CLASSES.Get("decl:" + word)) : ""
+            else next_visible(cps, j) == 40:
+                kind = "f"
+            end
+        end
+        push(out, kind, text_of(cps, i, j))
+        i = j
+    end
+    ret out
+end
+
+pub func RightToLeft(code: str): bool:
+    each token in scan(code):
+        if token.kind != "s" and token.kind != "c":
+            each cp in str.CodePoints(token.text):
+                if cp >= 1424 and cp <= 2303 and cp != 1548:
+                    ret true
+                end
+            end
+        end
+    end
+    ret false
+end
+
+pub func Tokens(code: str): Vector<Token>:
+    open_words()
+    ret scan(code)
+end

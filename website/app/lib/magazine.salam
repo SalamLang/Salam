@@ -19,6 +19,7 @@ import str
 import encoding.markdown
 
 include words "words.salam"
+include highlight "highlight.salam"
 
 pub struct Summary:
     pub slug: str = ""
@@ -66,6 +67,16 @@ pub struct Piece:
     pub marker: str = ""
     pub indent: int = 0
     pub quoted: bool = false
+    pub note: bool = false
+    pub first: bool = false
+    pub last: bool = false
+    pub side: str = ""
+    pub name: str = ""
+    pub output: str = ""
+    pub output_label: str = ""
+    pub copy_label: str = ""
+    pub copied_label: str = ""
+    pub tokens: Vector<highlight.Token> = Vector {} as Vector<highlight.Token>
     pub spans: Vector<markdown.Span> = Vector {} as Vector<markdown.Span>
     pub rows: Vector<Row> = Vector {} as Vector<Row>
 end
@@ -160,10 +171,53 @@ func is_list(lists: Vector<List>, depth: int): int:
     ret found
 end
 
-func pieces_of(blocks: Vector<markdown.Block>): Vector<Piece>:
+func soften(spans: Vector<markdown.Span>):
+    repeat spans.Len() in i:
+        mut span := spans.Get(i)
+        if span.emph:
+            span.kind = "soft"
+            spans.Set(i, span)
+        end
+    end
+end
+
+
+func category_label(category: str): str:
+    ret T("blog.cat." + category)
+end
+
+pub func CodePiece(key: int, code: str, language: str): Piece:
+    mut piece := Piece {
+        key = key,
+        kind = "code",
+        text = str.Clone(code),
+        language = str.Clone(language),
+        copy_label = T("code.copy"),
+        copied_label = T("code.copied")
+    }
+    piece.side = highlight.RightToLeft(code) ? "rtl" : "ltr"
+    if language == "salam":
+        piece.tokens = highlight.Tokens(code)
+    end
+    ret piece
+end
+
+pub func MarkQuotes(pieces &: Vector<Piece>):
+    repeat pieces.Len() in i:
+        mut piece := pieces.Get(i)
+        if piece.quoted:
+            piece.first = i == 0 or not pieces.Get(i - 1).quoted
+            piece.last = i + 1 == pieces.Len() or not pieces.Get(i + 1).quoted
+            pieces.Set(i, piece)
+        end
+    end
+end
+
+pub func PiecesOf(blocks: Vector<markdown.Block>): Vector<Piece>:
     mut out := Vector {} as Vector<Piece>
     mut lists := Vector {} as Vector<List>
     mut quote_depth := -1
+    mut note := false
     mut marker := ""
     mut indent := 0
     mut table := -1
@@ -181,6 +235,7 @@ func pieces_of(blocks: Vector<markdown.Block>): Vector<Piece>:
         end
         if kind == "quote" or kind == "alert":
             quote_depth = block.depth
+            note = kind == "alert"
             continue
         end
         if kind == "list":
@@ -225,6 +280,7 @@ func pieces_of(blocks: Vector<markdown.Block>): Vector<Piece>:
             if table >= 0 and row >= 0:
                 mut holder := out.Get(table)
                 mut line := holder.rows.Get(row)
+                soften(block.spans)
                 line.cells.Push(Cell { spans = block.spans })
                 holder.rows.Set(row, line)
                 out.Set(table, holder)
@@ -239,8 +295,18 @@ func pieces_of(blocks: Vector<markdown.Block>): Vector<Piece>:
             text = str.Clone(block.text),
             language = str.Clone(block.language),
             quoted = quote_depth >= 0,
+            note = quote_depth >= 0 and note,
             spans = block.spans
         }
+        if kind == "heading":
+            soften(piece.spans)
+        end
+        if kind == "code":
+            mut code := CodePiece(out.Len(), str.TrimRight(block.text), block.language)
+            code.quoted = piece.quoted
+            code.note = piece.note
+            piece = code
+        end
         if lists.Len() > 0:
             piece.indent = lists.Len()
             if marker.Len() > 0:
@@ -251,11 +317,8 @@ func pieces_of(blocks: Vector<markdown.Block>): Vector<Piece>:
         end
         out.Push(piece)
     end
+    MarkQuotes(out)
     ret out
-end
-
-func category_label(category: str): str:
-    ret T("blog.cat." + category)
 end
 
 pub func LoadIndex(root: str): Index:
@@ -271,9 +334,7 @@ pub func LoadIndex(root: str): Index:
     posts := all_posts(root)
     each id in str.Split(T("blog.categories"), " "):
         mut group := Group {
-            id = str.Clone(id),
-            title = category_label(id),
-            lead = T("blog.cat." + id + "_lead")
+            id = str.Clone(id), title = category_label(id), lead = T("blog.cat." + id + "_lead")
         }
         each post in posts:
             if post.category == id:
@@ -313,7 +374,7 @@ pub func LoadArticle(root: str, slug: str): Article:
     article.summary = head_value(source, "summary")
     article.category = category_label(head_value(source, "category"))
     article.date = head_value(source, "date")
-    article.pieces = pieces_of(blocks)
+    article.pieces = PiecesOf(blocks)
     each block in blocks:
         if block.kind == "heading" and block.level == 2:
             article.toc.Push(

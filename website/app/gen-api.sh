@@ -38,5 +38,4 @@ done
 jobs=$(nproc 2>/dev/null || echo 4)
 tr '\n' '\0' <"$work/docs" |
     xargs -0 -n 3 -P "$jobs" sh -c '"$SALAM" doc "$1" --output="$2" >/dev/null || echo "website: salam doc failed for std/$3 (continuing)" >&2' sh || true
-cp extensions/tree-sitter-salam/keywords.json "$out/keywords.json"
 echo "website: API files for $(wc -l <"$work/seen" | tr -d ' ') packages are in $out"

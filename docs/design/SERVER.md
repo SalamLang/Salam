@@ -156,6 +156,11 @@ only, so clone one that must outlive it. A function call endpoint frees the raw
 argument text, and a `str` argument unless the server function keeps or returns
 it. `ssrpage.PageDrop` frees a non empty string and ignores literals.
 
+A component variable that holds a server function result
+(`post := Article(slug) as Article`) is evaluated once per component instance
+each time the component renders, in the server and in the browser, so the result
+is fetched and put in the page state once however often the view reads it.
+
 The style cache keeps at most 512 distinct runtime values (valid or not) and
 is emptied when it is full.
 
@@ -168,8 +173,6 @@ Not freed:
   data that is still in use. A page that builds four rows with two short
   strings and a small vector each grows by about 400 bytes per request. Build
   such data once and return the stored value when memory has to stay flat.
-- A never written component variable that holds a server function result is
-  evaluated at every place it is used.
 - `std/gui/style` keeps some memory each time it parses a runtime style value
   that is not in the cache: about 80 bytes for a valid value and 600 bytes for
   an invalid one. A style value taken from request data therefore still grows

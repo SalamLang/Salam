@@ -1,0 +1,390 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package course
+
+import encoding.markdown
+import fs
+import fs.dir
+import io
+import str
+import sync
+
+include words "words.salam"
+include magazine "magazine.salam"
+include highlight "highlight.salam"
+
+mut LOCK := sync.NewMutex()
+mut ITEMS := Vector {} as Vector<Item>
+mut FILES := Vector {} as Vector<str>
+mut OUTLINES := Vector {} as Vector<Outline>
+mut LESSONS := HashMap {} as HashMap<str, Lesson>
+
+pub struct Item:
+    pub slug: str = ""
+    pub legacy: str = ""
+    pub href: str = ""
+    pub number: str = ""
+    pub title: str = ""
+    pub summary: str = ""
+    pub part: str = ""
+end
+
+pub struct Part:
+    pub title: str = ""
+    pub lessons: Vector<Item> = Vector {} as Vector<Item>
+end
+
+pub struct Outline:
+    pub title: str = ""
+    pub description: str = ""
+    pub keywords: str = ""
+    pub canonical: str = ""
+    pub persian: str = ""
+    pub english: str = ""
+    pub fallback: str = ""
+    pub eyebrow: str = ""
+    pub heading: str = ""
+    pub lead: str = ""
+    pub start_label: str = ""
+    pub start_href: str = ""
+    pub next_text: str = ""
+    pub library_label: str = ""
+    pub nav_label: str = ""
+    pub count: str = ""
+    pub parts: Vector<Part> = Vector {} as Vector<Part>
+end
+
+pub struct Anchor:
+    pub href: str = ""
+    pub title: str = ""
+end
+
+pub struct Lesson:
+    pub found: bool = false
+    pub title: str = ""
+    pub seo_title: str = ""
+    pub description: str = ""
+    pub keywords: str = ""
+    pub canonical: str = ""
+    pub persian: str = ""
+    pub english: str = ""
+    pub fallback: str = ""
+    pub home_label: str = ""
+    pub learn_label: str = ""
+    pub breadcrumb_label: str = ""
+    pub meta: str = ""
+    pub lead: Vector<markdown.Span> = Vector {} as Vector<markdown.Span>
+    pub toc_title: str = ""
+    pub toc: Vector<Anchor> = Vector {} as Vector<Anchor>
+    pub pieces: Vector<magazine.Piece> = Vector {} as Vector<magazine.Piece>
+    pub steps_label: str = ""
+    pub previous_label: str = ""
+    pub next_label: str = ""
+    pub previous: Item = Item {}
+    pub next: Item = Item {}
+    pub missing_heading: str = ""
+    pub missing_text: str = ""
+    pub back_label: str = ""
+end
+
+func T(key: str): str:
+    ret words.Get(key)
+end
+
+func head_of(source: str): HashMap<str, str>:
+    mut head := HashMap {} as HashMap<str, str>
+    mut open := 0
+    each line in str.Split(source, "\n"):
+        if line == "---":
+            open++
+            if open == 2:
+                break
+            end
+            continue
+        end
+        at := line.Find(": ")
+        if open == 1 and at > 0:
+            head.Put(
+                str.Clone(line.Substr(0, at)),
+                str.Clone(str.Trim(line.Substr(at + 2, line.Len() - at - 2)))
+            )
+        end
+    end
+    ret head
+end
+
+func value(head: HashMap<str, str>, key: str): str:
+    ret head.Has(key) ? str.Clone(head.Get(key)) : ""
+end
+
+func digits(n: int): str:
+    text := str.FromInt(n as i64)
+    ret T("site.digits") == "fa" ? str.ToPersianDigits(text) : text
+end
+
+func slug_of(base: str): str:
+    mut slug := str.Clone(base)
+    each group in ["layout-", "page-", "css-", "events-"]:
+        if str.StartsWith(base, group):
+            at := base.Find("-")
+            slug = base.Substr(0, at) + "/" + base.Substr(at + 1, base.Len() - at - 1)
+        end
+    end
+    ret slug
+end
+
+func sorted(names: Vector<str>): Vector<str>:
+    mut out := Vector {} as Vector<str>
+    each name in names:
+        mut at := 0
+        until at < out.Len() and out.Get(at) < name:
+            at++
+        end
+        out.Insert(at, name)
+    end
+    ret out
+end
+
+func read_items(root: str):
+    folder := root + "/learn"
+    mut names := Vector {} as Vector<str>
+    each name in dir.ListFiles(folder):
+        if str.EndsWith(name, ".md"):
+            names.Push(str.Clone(name))
+        end
+    end
+    each name in sorted(names):
+        stem := str.TrimSuffix(name, ".md")
+        at := stem.Find("-")
+        base := stem.Substr(at + 1, stem.Len() - at - 1)
+        slug := slug_of(base)
+        head := head_of(io.ReadFile(folder + "/" + name))
+        FILES.Push(folder + "/" + name)
+        ITEMS.Push(
+            Item {
+                slug = str.Clone(slug),
+                legacy = str.Clone(base),
+                href = "/learn/" + slug + "/",
+                number = digits(ITEMS.Len() + 1),
+                title = value(head, "title"),
+                summary = value(head, "summary"),
+                part = value(head, "part")
+            }
+        )
+    end
+end
+
+func other_site(root: str, other: str): str:
+    source := io.ReadFile(root + "/../" + other + "/site.txt")
+    each line in str.Split(source, "\n"):
+        if str.StartsWith(line, "site.url = "):
+            ret str.Clone(str.Trim(line.Substr(11, line.Len() - 11)))
+        end
+    end
+    ret ""
+end
+
+func site_of(root: str, lang: str, wanted: str): str:
+    ret lang == wanted ? T("site.url") : other_site(root, wanted)
+end
+
+func build_outline(root: str, lang: str): Outline:
+    mut outline := Outline {
+        title = T("learn.title"),
+        description = T("learn.description"),
+        keywords = T("learn.keywords"),
+        canonical = T("site.url") + "/learn/",
+        persian = "fa-IR " + site_of(root, lang, "fa") + "/learn/",
+        english = "en " + site_of(root, lang, "en") + "/learn/",
+        fallback = "x-default " + site_of(root, lang, "fa") + "/learn/",
+        eyebrow = T("learn.eyebrow"),
+        heading = T("learn.heading"),
+        lead = T("learn.lead"),
+        start_label = T("learn.start"),
+        start_href = T("learn.first_url"),
+        next_text = T("learn.next"),
+        library_label = T("nav.std"),
+        nav_label = T("learn.course_nav"),
+        count = digits(ITEMS.Len())
+    }
+    mut part := Part {}
+    each item in ITEMS:
+        if item.part != part.title:
+            if part.lessons.Len() > 0:
+                outline.parts.Push(part)
+            end
+            part = Part { title = str.Clone(item.part) }
+        end
+        part.lessons.Push(item)
+    end
+    if part.lessons.Len() > 0:
+        outline.parts.Push(part)
+    end
+    ret outline
+end
+
+func open_course(root: str, lang: str):
+    words.Open(root)
+    if OUTLINES.Len() == 0:
+        read_items(root)
+        OUTLINES.Push(build_outline(root, lang))
+    end
+end
+
+func find(slug: str): int:
+    repeat ITEMS.Len() in i:
+        item := ITEMS.Get(i)
+        if item.slug == slug or item.legacy == slug:
+            ret i
+        end
+    end
+    ret -1
+end
+
+func meta_piece(key: int, text: str): magazine.Piece:
+    mut piece := magazine.Piece { key = key, kind = "meta" }
+    each line in str.Split(text, "\n"):
+        at := line.Find(": ")
+        if at > 0:
+            piece.spans.Push(
+                markdown.Span {
+                    kind = str.Clone(line.Substr(0, at)),
+                    text = str.Clone(line.Substr(at + 2, line.Len() - at - 2))
+                }
+            )
+        end
+    end
+    ret piece
+end
+
+func example_piece(root: str, key: int, name: str): magazine.Piece:
+    base := root + "/examples/" + name
+    mut piece := magazine.CodePiece(key, str.TrimRight(io.ReadFile(base + ".salam")), "salam")
+    piece.name = name + ".salam"
+    if fs.Exists(base + ".out"):
+        piece.output = str.TrimRight(io.ReadFile(base + ".out"))
+    else fs.Exists(base + ".sample"):
+        piece.output = str.TrimRight(io.ReadFile(base + ".sample"))
+    end
+    piece.output_label = T("code.output")
+    ret piece
+end
+
+func lesson_pieces(root: str, blocks: Vector<markdown.Block>): Vector<magazine.Piece>:
+    mut out := magazine.PiecesOf(blocks)
+    repeat out.Len() in i:
+        piece := out.Get(i)
+        if piece.kind == "code" and piece.language == "ref":
+            out.Set(i, meta_piece(piece.key, piece.text))
+        else piece.kind == "paragraph" and str.StartsWith(piece.text, "{{example.") and
+            str.EndsWith(piece.text, "}}"):
+            name := piece.text.Substr(10, piece.text.Len() - 12)
+            out.Set(i, example_piece(root, piece.key, name))
+        end
+    end
+    ret out
+end
+
+func inline_spans(text: str): Vector<markdown.Span>:
+    blocks := markdown.ToBlocks(text)
+    if blocks.Len() == 0:
+        ret Vector {}
+    end
+    ret blocks.Get(0).spans
+end
+
+func missing(): Lesson:
+    ret Lesson {
+        title = T("404.title"),
+        missing_heading = T("404.heading"),
+        missing_text = T("404.text"),
+        back_label = T("learn.course_nav")
+    }
+end
+
+func build_lesson(root: str, lang: str, at: int): Lesson:
+    item := ITEMS.Get(at)
+    source := io.ReadFile(FILES.Get(at))
+    head := head_of(source)
+    blocks := markdown.ToBlocks(source)
+    mut lesson := Lesson {
+        found = true,
+        title = str.Clone(item.title),
+        seo_title = value(head, "seo_title"),
+        description = value(head, "description"),
+        keywords = value(head, "keywords"),
+        canonical = T("site.url") + item.href,
+        persian = "fa-IR " + site_of(root, lang, "fa") + item.href,
+        english = "en " + site_of(root, lang, "en") + item.href,
+        fallback = "x-default " + site_of(root, lang, "fa") + item.href,
+        home_label = T("nav.home"),
+        learn_label = T("nav.learn"),
+        breadcrumb_label = T("learn.breadcrumb"),
+        meta = T("learn.lesson_word") + " " + item.number + " " + T("learn.of_word") + " " +
+            digits(ITEMS.Len()) + " · " + item.part,
+        lead = inline_spans(value(head, "lead")),
+        toc_title = T("learn.toc"),
+        pieces = lesson_pieces(root, blocks),
+        steps_label = T("learn.steps_label"),
+        previous_label = T("learn.prev_label"),
+        next_label = T("learn.next_label")
+    }
+    if at > 0:
+        lesson.previous = ITEMS.Get(at - 1)
+    end
+    if at + 1 < ITEMS.Len():
+        lesson.next = ITEMS.Get(at + 1)
+    end
+    each block in blocks:
+        if block.kind == "heading" and block.level == 2:
+            lesson.toc.Push(Anchor { href = "#" + block.id, title = str.Clone(block.text) })
+        end
+    end
+    ret lesson
+end
+
+pub func LoadOutline(root: str, lang: str): Outline:
+    _l := sync.Lock(LOCK)
+    open_course(root, lang)
+    outline := OUTLINES.Get(0)
+    _u := sync.Unlock(LOCK)
+    ret outline
+end
+
+pub func LoadLesson(root: str, lang: str, path: str): Lesson:
+    _l := sync.Lock(LOCK)
+    open_course(root, lang)
+    at := find(str.Trim(str.TrimSuffix(path, "/")))
+    mut lesson := Lesson {}
+    if at < 0:
+        lesson = missing()
+    else:
+        slug := ITEMS.Get(at).slug
+        if not LESSONS.Has(slug):
+            LESSONS.Put(str.Clone(slug), build_lesson(root, lang, at))
+        end
+        lesson = LESSONS.Get(slug)
+    end
+    _u := sync.Unlock(LOCK)
+    ret lesson
+end
+
+pub func IsIndex(path: str): bool:
+    ret str.TrimSuffix(path, "/") == "/learn"
+end
+
+pub func IsCurrent(path: str, item: Item): bool:
+    here := str.TrimSuffix(path, "/") + "/"
+    ret here == item.href or here == "/learn/" + item.legacy + "/"
+end

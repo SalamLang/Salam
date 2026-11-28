@@ -235,9 +235,23 @@ and a native app ignores them.
 ### An unknown path parameter
 
 A path that matches no route is `_404`, with status 404 from the generated
-server. A route with a parameter matches every value, and a `page.Guard` cannot
-see the parameters. A page that finds nothing for its parameter says so with
-`status` (Persian `کد وضعیت`) and draws its own text:
+server. A page can refuse a parameter with its guard, which may name the path
+parameters and call a server func, as `title` may:
+
+```salam
+pub component Article(slug: str):
+    page.Guard(Known(slug))
+    title = TitleFor(slug)
+    heading: content = slug end
+end
+```
+
+A refused path shows `_404` with status 404. In the browser the guard runs again
+after changes to the page, and each run of a server func is a request, so keep
+such a guard cheap. A guard in a `_layout` has no parameters.
+
+A page that loads its data anyway can instead say that it found nothing with
+`status` (Persian `کد وضعیت`) and draw its own text:
 
 ```salam
 pub component Article(slug: str):

@@ -1,0 +1,215 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package directory
+
+import fs.dir
+import io
+import str
+import sync
+
+include kit "kit.salam"
+include magazine "magazine.salam"
+include content "content.salam"
+
+mut LOCK := sync.NewMutex()
+mut READY := false
+mut CACHE := Page {}
+
+pub struct Group:
+    pub key: int = 0
+    pub title: str = ""
+    pub links: Vector<content.Link> = Vector {} as Vector<content.Link>
+end
+
+pub struct Part:
+    pub key: int = 0
+    pub title: str = ""
+    pub wide: bool = false
+    pub groups: Vector<Group> = Vector {} as Vector<Group>
+end
+
+pub struct Page:
+    pub meta: kit.Meta = kit.Meta {}
+    pub heading: str = ""
+    pub lead: str = ""
+    pub parts: Vector<Part> = Vector {} as Vector<Part>
+end
+
+struct Entry:
+    pub number: int = 0
+    pub name: str = ""
+end
+
+func leading(name: str): int:
+    at := name.Find("-")
+    ret at > 0 ? name.Substr(0, at).ToInt() : 0
+end
+
+func numbered(folder: str): Vector<str>:
+    mut sorted := Vector {} as Vector<Entry>
+    each name in dir.ListFiles(folder):
+        if not str.EndsWith(name, ".txt"):
+            continue
+        end
+        entry := Entry { number = leading(name), name = str.Clone(name) }
+        sorted.Push(entry)
+        mut at := sorted.Len() - 1
+        until at > 0 and sorted.Get(at - 1).number > entry.number:
+            sorted.Set(at, sorted.Get(at - 1))
+            at--
+        end
+        sorted.Set(at, entry)
+    end
+    mut out := Vector {} as Vector<str>
+    each entry in sorted:
+        out.Push(entry.name)
+    end
+    ret out
+end
+
+func value_of(source: str, key: str): str:
+    mark := "\n" + key + " = "
+    text := "\n" + source
+    at := text.Find(mark)
+    if at < 0:
+        ret ""
+    end
+    rest := text.Substr(at + mark.Len(), text.Len() - at - mark.Len())
+    stop := rest.Find("\n")
+    ret str.Clone(str.Trim(stop < 0 ? rest : rest.Substr(0, stop)))
+end
+
+func lesson_address(name: str): str:
+    base := str.TrimSuffix(name, ".txt")
+    at := base.Find("-")
+    mut slug := at > 0 ? base.Substr(at + 1, base.Len() - at - 1) : base
+    each family in ["layout-", "page-", "css-", "events-"]:
+        if str.StartsWith(slug, family):
+            cut := slug.Find("-")
+            slug = slug.Substr(0, cut) + "/" + slug.Substr(cut + 1, slug.Len() - cut - 1)
+            break
+        end
+    end
+    ret "/learn/" + slug + "/"
+end
+
+func grouped(part &: Part, title: str, link: content.Link):
+    repeat part.groups.Len() in i:
+        if part.groups.Get(i).title == title:
+            mut group := part.groups.Get(i)
+            group.links.Push(link)
+            part.groups.Set(i, group)
+            ret
+        end
+    end
+    mut fresh := Group { key = part.groups.Len(), title = str.Clone(title) }
+    fresh.links.Push(link)
+    part.groups.Push(fresh)
+end
+
+func main_pages(): Part:
+    mut group := Group {}
+    group.links.Push(kit.Link("/", kit.T("sitemap.home")))
+    each name in [
+        "learn", "std", "speed", "install", "tools", "packages", "blog", "community", "ai", "agent",
+        "brand"
+    ]:
+        group.links.Push(kit.Link("/" + name + "/", kit.T("nav." + name)))
+    end
+    group.links.Push(kit.Link("/register/", kit.T("footer.register")))
+    mut part := Part { key = 0, title = kit.T("sitemap.pages"), wide = true }
+    part.groups.Push(group)
+    ret part
+end
+
+func course(root: str): Part:
+    mut part := Part { key = 1, title = kit.T("sitemap.course") }
+    each name in numbered(root + "/learn"):
+        source := io.ReadFile(root + "/learn/" + name)
+        grouped(
+            part,
+            value_of(source, "lesson.part"),
+            kit.Link(lesson_address(name), value_of(source, "lesson.title"))
+        )
+    end
+    ret part
+end
+
+func library(root: str): Part:
+    mut part := Part { key = 2, title = kit.T("sitemap.std") }
+    each name in numbered(root + "/std"):
+        source := io.ReadFile(root + "/std/" + name)
+        package_path := value_of(source, "pkg.en")
+        dotted := str.Replace(package_path, "/", ".")
+        shown := value_of(source, "pkg.name")
+        label := shown == dotted ? str.Clone(shown) : shown + " (" + dotted + ")"
+        grouped(part, value_of(source, "pkg.group"), kit.Link("/std/" + package_path + "/", label))
+    end
+    ret part
+end
+
+func magazine_part(root: str): Part:
+    mut part := Part { key = 3, title = kit.T("nav.blog") }
+    each group in magazine.LoadIndex(root).groups:
+        each post in group.posts:
+            grouped(part, group.title, kit.Link(post.href, post.title))
+        end
+    end
+    ret part
+end
+
+func elsewhere(): Part:
+    mut group := Group {}
+    names := [
+        "editor nav.editor", "ai sitemap.ai", "telegram_bot sitemap.bot", "github footer.source",
+        "releases footer.releases", "mcp sitemap.mcp", "telegram_channel footer.telegram_channel",
+        "telegram footer.telegram", "discord footer.discord", "eitaa footer.eitaa",
+        "bale footer.bale", "issues footer.issues"
+    ]
+    each pair in names:
+        fields := str.Split(pair, " ")
+        group.links.Push(kit.Link(kit.T("link." + fields.Get(0)), kit.T(fields.Get(1))))
+    end
+    group.links.Push(kit.Link("/sitemap.xml", kit.T("sitemap.xml")))
+    group.links.Push(kit.Link("/llms.txt", "llms.txt"))
+    mut part := Part { key = 4, title = kit.T("sitemap.external"), wide = true }
+    part.groups.Push(group)
+    ret part
+end
+
+func build(lang: str, other_site: str): Page:
+    kit.Open(lang)
+    root := content.Root() + "/" + lang
+    mut page := Page {
+        meta = kit.PageMeta(lang, other_site, "/sitemap/", "sitemap"),
+        heading = kit.T("sitemap.heading"),
+        lead = kit.T("sitemap.lead")
+    }
+    page.parts.Push(main_pages())
+    page.parts.Push(course(root))
+    page.parts.Push(library(root))
+    page.parts.Push(magazine_part(root))
+    page.parts.Push(elsewhere())
+    ret page
+end
+
+pub func Load(lang: str, other_site: str): Page:
+    _l := sync.Lock(LOCK)
+    if not READY:
+        CACHE = build(lang, other_site)
+        READY = true
+    end
+    _u := sync.Unlock(LOCK)
+    ret CACHE
+end

@@ -3,7 +3,7 @@ title: Structs
 part: Data and types
 summary: Related data together, methods and this, pub and private, printing, copying, static members and embedding
 seo_title: Structs and methods in Salam | Lesson 14 of the Salam course
-description: Structs in Salam: fields and default values, methods and this, pub and private fields, printing and to_str, mutating methods, static members and constructors, value copies and &amp;: parameters, and composition with use.
+description: Structs in Salam: fields and default values, methods and this, pub and private fields, printing and to_str, mutating methods, static members and constructors, value copies and &: parameters, and composition with use.
 keywords: 
 lead: A struct gathers several related pieces of data under one name, along with the functions, called methods, that work on them. It is how a Salam program describes the things it deals with: an account, an order, a point on a map.
 ---

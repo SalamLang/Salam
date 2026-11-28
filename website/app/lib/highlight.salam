@@ -1,0 +1,258 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package highlight
+
+import str
+import encoding.json
+
+pub struct Token:
+    pub key: int = 0
+    pub kind: str = ""
+    pub text: str = ""
+end
+
+pub struct Words:
+    pub classes: HashMap<str, str> = HashMap {} as HashMap<str, str>
+end
+
+func identifier(cp: int): bool:
+    if cp == 95:
+        ret true
+    end
+    if cp < 128:
+        ret str.IsAsciiAlnum(cp)
+    end
+    ret cp != 1548 and cp != 1563 and cp != 1567 and cp != 171 and cp != 187 and cp != 160
+end
+
+func text_of(cps: Vector<int>, start: int, stop: int): str:
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    mut i := start
+    until i < stop:
+        str.BufAppendCp(b, cps.Get(i))
+        i++
+    end
+    ret str.BufStr(b)
+end
+
+func next_visible(cps: Vector<int>, start: int): int:
+    mut k := start
+    until k < cps.Len():
+        cp := cps.Get(k)
+        if cp != 32 and cp != 9:
+            ret cp
+        end
+        k++
+    end
+    ret -1
+end
+
+func closes_triple(cps: Vector<int>, at: int, quote: int): bool:
+    ret at + 2 < cps.Len() and cps.Get(at) == quote and cps.Get(at + 1) == quote and
+        cps.Get(at + 2) == quote
+end
+
+func name_run_end(cps: Vector<int>, start: int): int:
+    n := cps.Len()
+    mut k := start
+    until k < n:
+        mut m := k
+        until m < n and (cps.Get(m) == 32 or cps.Get(m) == 9):
+            m++
+        end
+        if m == k or m >= n or not identifier(cps.Get(m)) or str.IsAnyDigit(cps.Get(m)):
+            break
+        end
+        mut e := m + 1
+        until e < n and identifier(cps.Get(e)):
+            e++
+        end
+        k = e
+    end
+    if k == start:
+        ret start
+    end
+    after := next_visible(cps, k)
+    if after == 40 or after == 58 or after == 61 or after == 60 or after == 91:
+        ret k
+    end
+    ret start
+end
+
+func push(out &: Vector<Token>, kind: str, text: str):
+    if out.Len() > 0:
+        mut last := out.Get(out.Len() - 1)
+        if last.kind == kind or str.Trim(text).Len() == 0:
+            last.text += text
+            out.Set(out.Len() - 1, last)
+            ret
+        end
+    end
+    out.Push(Token { key = out.Len(), kind = str.Clone(kind), text = str.Clone(text) })
+end
+
+func add_words(w &: Words, raw: str, kind: str):
+    each item in json.Items(raw):
+        word := json.Unquote(item)
+        if not str.Contains(word, " "):
+            w.classes.Put(str.Clone(word), str.Clone(kind))
+        end
+    end
+end
+
+pub func LoadWords(table: str): Words:
+    mut w := Words {}
+    each key in json.Keys(table):
+        raw := json.Get(table, key)
+        if key == "types" or key == "intrinsic_types":
+            add_words(w, raw, "t")
+        else key == "print" or key == "println" or key == "printerr" or key == "printerrln" or
+            key == "input":
+            add_words(w, raw, "b")
+        else key != "contextual":
+            add_words(w, raw, "k")
+        end
+        mut declares := ""
+        if key == "func":
+            declares = "f"
+        else key == "struct" or key == "enum" or key == "interface" or key == "type" or
+            key == "package" or key == "component" or key == "impl":
+            declares = "t"
+        end
+        if declares != "":
+            each item in json.Items(raw):
+                w.classes.Put("decl:" + json.Unquote(item), str.Clone(declares))
+            end
+        end
+    end
+    ret w
+end
+
+pub func RightToLeft(code: str): bool:
+    mut quote := 0
+    mut prev := 0
+    mut escaped := false
+    mut line_note := false
+    mut block_note := false
+    each cp in str.CodePoints(code):
+        if line_note:
+            line_note = cp != 10
+        else block_note:
+            block_note = not (prev == 42 and cp == 47)
+            prev = block_note ? cp : 0
+        else quote != 0:
+            if escaped:
+                escaped = false
+            else cp == 92 and quote != 96:
+                escaped = true
+            else cp == quote:
+                quote = 0
+                prev = 0
+            end
+        else prev == 47 and (cp == 47 or cp == 42):
+            line_note = cp == 47
+            block_note = cp == 42
+            prev = 0
+        else cp == 34 or cp == 96 or cp == 39 or cp == 171:
+            quote = cp == 171 ? 187 : cp
+            prev = 0
+        else cp >= 1424 and cp <= 2303:
+            ret true
+        else:
+            prev = cp
+        end
+    end
+    ret false
+end
+
+pub func Plain(code: str): Vector<Token>:
+    mut out := Vector {} as Vector<Token>
+    push(out, "", code)
+    ret out
+end
+
+pub func Tokens(code: str, w: Words): Vector<Token>:
+    cps := str.CodePoints(code)
+    n := cps.Len()
+    mut out := Vector {} as Vector<Token>
+    mut i := 0
+    mut pending := ""
+    until i < n:
+        cp := cps.Get(i)
+        nx := i + 1 < n ? cps.Get(i + 1) : -1
+        mut j := i + 1
+        mut kind := ""
+        if not identifier(cp) and cp != 32 and cp != 9:
+            pending = ""
+        end
+        if cp == 47 and nx == 47:
+            until j < n and cps.Get(j) != 10:
+                j++
+            end
+            kind = "c"
+        else cp == 47 and nx == 42:
+            j = i + 2
+            until j < n and not (cps.Get(j) == 42 and j + 1 < n and cps.Get(j + 1) == 47):
+                j++
+            end
+            j = j + 2 > n ? n : j + 2
+            kind = "c"
+        else cp == 34 and closes_triple(cps, i, cp):
+            j = i + 3
+            until j < n and not closes_triple(cps, j, cp):
+                j++
+            end
+            j = j < n ? j + 3 : n
+            kind = "s"
+        else cp == 34 or cp == 96:
+            until j < n and cps.Get(j) != cp and cps.Get(j) != 10:
+                if cps.Get(j) == 92 and cp == 34:
+                    j++
+                end
+                j++
+            end
+            j = j < n ? j + 1 : n
+            kind = "s"
+        else str.IsAnyDigit(cp):
+            until j < n and (str.IsAnyDigit(cps.Get(j)) or cps.Get(j) == 46 or cps.Get(j) == 95):
+                j++
+            end
+            kind = "n"
+        else identifier(cp):
+            until j < n and identifier(cps.Get(j)):
+                j++
+            end
+            word := text_of(cps, i, j)
+            if pending != "":
+                j = name_run_end(cps, j)
+                kind = str.Clone(pending)
+                pending = ""
+            else w.classes.Has(word):
+                kind = str.Clone(w.classes.Get(word))
+                if w.classes.Has("decl:" + word):
+                    pending = str.Clone(w.classes.Get("decl:" + word))
+                end
+            else next_visible(cps, j) == 40:
+                kind = "f"
+            end
+        end
+        if j > n:
+            j = n
+        end
+        push(out, kind, text_of(cps, i, j))
+        i = j
+    end
+    ret out
+end

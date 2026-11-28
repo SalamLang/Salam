@@ -1,0 +1,380 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package fragment
+
+import str
+import encoding.markdown
+
+include magazine "magazine.salam"
+
+pub struct Chunk:
+    pub pieces: Vector<magazine.Piece> = Vector {} as Vector<magazine.Piece>
+    pub example: str = ""
+    pub code: str = ""
+end
+
+struct State:
+    pub chunks: Vector<Chunk> = Vector {} as Vector<Chunk>
+    pub pieces: Vector<magazine.Piece> = Vector {} as Vector<magazine.Piece>
+    pub spans: Vector<markdown.Span> = Vector {} as Vector<markdown.Span>
+    pub table: magazine.Piece = magazine.Piece {}
+    pub line: magazine.Row = magazine.Row {}
+    pub notes: Vector<bool> = Vector {} as Vector<bool>
+    pub numbers: Vector<int> = Vector {} as Vector<int>
+    pub marker: str = ""
+    pub href: str = ""
+    pub anchor: str = ""
+    pub level: int = 0
+    pub tabled: bool = false
+    pub code: int = 0
+    pub strong: int = 0
+    pub emph: int = 0
+    pub raised: int = 0
+end
+
+func known(name: str): bool:
+    each tag in [
+        "p", "h2", "h3", "ul", "ol", "li", "table", "thead", "tbody", "tr", "th", "td", "div",
+        "pre", "code", "a", "strong", "em", "sup"
+    ]:
+        if name == tag:
+            ret true
+        end
+    end
+    ret false
+end
+
+func decode(text: str): str:
+    if text.Find("&") < 0:
+        ret str.Clone(text)
+    end
+    mut out := str.NewBuilder()
+    defer str.BufFree(out)
+    mut rest := str.Clone(text)
+    until rest.Find("&") >= 0:
+        at := rest.Find("&")
+        str.BufAppend(out, rest.Substr(0, at))
+        rest = rest.Substr(at, rest.Len() - at)
+        stop := rest.Find(";")
+        mut done := false
+        if stop > 1 and stop < 10:
+            name := rest.Substr(1, stop - 1)
+            done = true
+            if name == "amp":
+                str.BufAppend(out, "&")
+            else name == "lt":
+                str.BufAppend(out, "<")
+            else name == "gt":
+                str.BufAppend(out, ">")
+            else name == "quot":
+                str.BufAppend(out, "\"")
+            else name == "nbsp":
+                str.BufAppendCp(out, 160)
+            else str.StartsWith(name, "#"):
+                str.BufAppendCp(out, number_of(name.Substr(1, name.Len() - 1)))
+            else:
+                done = false
+            end
+        end
+        if done:
+            rest = rest.Substr(stop + 1, rest.Len() - stop - 1)
+        else:
+            str.BufAppend(out, "&")
+            rest = rest.Substr(1, rest.Len() - 1)
+        end
+    end
+    str.BufAppend(out, rest)
+    ret str.BufStr(out)
+end
+
+func number_of(digits: str): int:
+    mut n := 0
+    each cp in str.CodePoints(digits):
+        if cp >= 48 and cp <= 57:
+            n = n * 10 + cp - 48
+        end
+    end
+    ret n
+end
+
+func attribute(tag: str, name: str): str:
+    at := tag.Find(" " + name + "=\"")
+    if at < 0:
+        ret ""
+    end
+    start := at + name.Len() + 3
+    tail := tag.Substr(start, tag.Len() - start)
+    stop := tail.Find("\"")
+    ret stop < 0 ? "" : decode(tail.Substr(0, stop))
+end
+
+func superscript(text: str): str:
+    digits := ["⁰", "¹", "²", "³", "⁴", "⁵", "⁶", "⁷", "⁸", "⁹"]
+    mut out := str.Clone(text)
+    repeat 10 in i:
+        out = str.Replace(out, str.FromInt(i as i64), digits[i])
+    end
+    ret out == text ? "^" + text : out
+end
+
+func add_text(s &: State, raw: str):
+    if raw.Len() == 0:
+        ret
+    end
+    mut text := decode(str.Replace(raw, "\n", " "))
+    if s.raised > 0:
+        text = superscript(text)
+    end
+    if s.spans.Len() == 0 and str.Trim(text).Len() == 0:
+        ret
+    end
+    s.spans.Push(
+        markdown.Span {
+            kind = "text",
+            text = text,
+            address = str.Clone(s.href),
+            code = s.code > 0,
+            strong = s.strong > 0,
+            emph = s.emph > 0
+        }
+    )
+end
+
+func take(s &: State): Vector<markdown.Span>:
+    mut out := s.spans
+    s.spans = Vector {} as Vector<markdown.Span>
+    if out.Len() > 0:
+        mut first := out.Get(0)
+        first.text = str.TrimLeft(first.text)
+        out.Set(0, first)
+        mut last := out.Get(out.Len() - 1)
+        last.text = str.TrimRight(last.text)
+        out.Set(out.Len() - 1, last)
+    end
+    ret out
+end
+
+func joined(spans: Vector<markdown.Span>): str:
+    mut out := ""
+    each part in spans:
+        out += part.text
+    end
+    ret out
+end
+
+func quoted(s: State): bool:
+    each note in s.notes:
+        if note:
+            ret true
+        end
+    end
+    ret false
+end
+
+func flush(s &: State):
+    if s.spans.Len() == 0 or s.tabled:
+        ret
+    end
+    spans := take(s)
+    s.pieces.Push(
+        magazine.Piece {
+            key = s.pieces.Len(),
+            kind = s.level > 0 ? "heading" : "paragraph",
+            level = s.level,
+            anchor = str.Clone(s.anchor),
+            text = s.level > 0 ? joined(spans) : "",
+            marker = str.Clone(s.marker),
+            indent = s.numbers.Len(),
+            quoted = quoted(s),
+            spans = spans
+        }
+    )
+    s.marker = ""
+end
+
+func cut(s &: State, example: str, code: str):
+    flush(s)
+    s.chunks.Push(
+        Chunk { pieces = s.pieces, example = str.Clone(example), code = str.Clone(code) }
+    )
+    s.pieces = Vector {} as Vector<magazine.Piece>
+end
+
+func open_tag(s &: State, name: str, tag: str):
+    if name == "code":
+        s.code++
+    else name == "strong":
+        s.strong++
+    else name == "em":
+        s.emph++
+    else name == "sup":
+        s.raised++
+    else name == "a":
+        s.href = attribute(tag, "href")
+    else name == "p":
+        flush(s)
+    else name == "h2" or name == "h3":
+        flush(s)
+        s.level = name == "h2" ? 2 : 3
+        s.anchor = attribute(tag, "id")
+    else name == "ul" or name == "ol":
+        flush(s)
+        s.numbers.Push(name == "ol" ? 1 : 0)
+    else name == "li":
+        flush(s)
+        s.marker = "•"
+        if s.numbers.Len() > 0:
+            n := s.numbers.Get(s.numbers.Len() - 1)
+            if n > 0:
+                s.marker = str.FromInt(n as i64) + "."
+                s.numbers.Set(s.numbers.Len() - 1, n + 1)
+            end
+        end
+    else name == "div":
+        flush(s)
+        s.notes.Push(attribute(tag, "class") == "note")
+    else name == "table":
+        flush(s)
+        s.tabled = true
+        s.table = magazine.Piece { kind = "table", rows = Vector {} as Vector<magazine.Row> }
+    else name == "tr":
+        s.line = magazine.Row { cells = Vector {} as Vector<magazine.Cell> }
+    else name == "th" or name == "td":
+        _old := take(s)
+        if name == "th":
+            s.line.header = true
+        end
+    end
+end
+
+func close_tag(s &: State, name: str):
+    if name == "code":
+        s.code--
+    else name == "strong":
+        s.strong--
+    else name == "em":
+        s.emph--
+    else name == "sup":
+        s.raised--
+    else name == "a":
+        s.href = ""
+    else name == "p" or name == "li":
+        flush(s)
+    else name == "h2" or name == "h3":
+        flush(s)
+        s.level = 0
+        s.anchor = ""
+    else name == "ul" or name == "ol":
+        flush(s)
+        if s.numbers.Len() > 0:
+            _depth := s.numbers.Pop()
+        end
+    else name == "div":
+        flush(s)
+        if s.notes.Len() > 0:
+            _note := s.notes.Pop()
+        end
+    else name == "th" or name == "td":
+        s.line.cells.Push(magazine.Cell { spans = take(s) })
+    else name == "tr":
+        s.table.rows.Push(s.line)
+    else name == "table":
+        s.tabled = false
+        mut table := s.table
+        table.key = s.pieces.Len()
+        table.quoted = quoted(s)
+        s.pieces.Push(table)
+    end
+end
+
+func unwrapped(body: str): str:
+    mut text := str.Clone(body)
+    if str.StartsWith(text, "<code"):
+        at := text.Find(">")
+        text = text.Substr(at + 1, text.Len() - at - 1)
+    end
+    ret decode(str.TrimRight(str.TrimSuffix(str.TrimRight(text), "</code>")))
+end
+
+func tag_name(inner: str): str:
+    mut body := str.TrimPrefix(inner, "/")
+    space := body.Find(" ")
+    if space >= 0:
+        body = body.Substr(0, space)
+    end
+    ret body
+end
+
+pub func Parse(source: str): Vector<Chunk>:
+    mut s := State {}
+    mut rest := str.Clone(source)
+    until rest.Len() > 0:
+        mut tag_at := rest.Find("<")
+        brace_at := rest.Find("{{example.")
+        if tag_at < 0:
+            tag_at = rest.Len()
+        end
+        if brace_at >= 0 and brace_at < tag_at:
+            stop := str.IndexFrom(rest, "}}", brace_at)
+            if stop >= 0:
+                add_text(s, rest.Substr(0, brace_at))
+                cut(s, rest.Substr(brace_at + 10, stop - brace_at - 10), "")
+                rest = rest.Substr(stop + 2, rest.Len() - stop - 2)
+                continue
+            end
+        end
+        add_text(s, rest.Substr(0, tag_at))
+        if tag_at >= rest.Len():
+            break
+        end
+        rest = rest.Substr(tag_at, rest.Len() - tag_at)
+        stop := rest.Find(">")
+        inner := stop < 0 ? "" : rest.Substr(1, stop - 1)
+        name := tag_name(inner)
+        if stop < 0 or not known(name):
+            add_text(s, "&lt;")
+            rest = rest.Substr(1, rest.Len() - 1)
+            continue
+        end
+        rest = rest.Substr(stop + 1, rest.Len() - stop - 1)
+        if str.StartsWith(inner, "/"):
+            close_tag(s, name)
+        else name == "pre":
+            end_at := rest.Find("</pre>")
+            if end_at >= 0:
+                cut(s, "", unwrapped(rest.Substr(0, end_at)))
+                rest = rest.Substr(end_at + 6, rest.Len() - end_at - 6)
+            end
+        else:
+            open_tag(s, name, inner)
+        end
+    end
+    cut(s, "", "")
+    ret s.chunks
+end
+
+pub func Inline(source: str): Vector<markdown.Span>:
+    mut out := Vector {} as Vector<markdown.Span>
+    each chunk in Parse(source):
+        each piece in chunk.pieces:
+            if out.Len() > 0:
+                out.Push(markdown.Span { kind = "text", text = " " })
+            end
+            each part in piece.spans:
+                out.Push(part)
+            end
+        end
+    end
+    ret out
+end

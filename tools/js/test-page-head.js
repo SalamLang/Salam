@@ -23,6 +23,9 @@ const words = {
     siteTitle: "Head site",
     post: 'Hello "post" & <more>',
     summary: "A first post",
+    note: "note ",
+    noteTitle: "Note ",
+    missing: "missing words",
   },
   fa: {
     site: "واژه‌های سایت",
@@ -33,6 +36,9 @@ const words = {
     siteTitle: "سایت سرصفحه",
     post: 'سلام "نوشته" & <بیشتر>',
     summary: "نخستین نوشته",
+    note: "یادداشت ",
+    noteTitle: "یادداشت ",
+    missing: "واژه‌های گمشده",
   },
 }[lang];
 
@@ -227,6 +233,30 @@ const lost = {
     await titled("back restores the title from the server func", words.post);
     await page.click("#to-plain");
     await titled("leaving it restores the site title", words.siteTitle);
+    const heading = async (name, want) => {
+      const stop = Date.now() + 4000;
+      for (;;) {
+        const v = await page.textContent("h1").catch(() => "");
+        if (v === want || Date.now() > stop) {
+          check(name, v === want, v);
+          return;
+        }
+        await new Promise((r) => setTimeout(r, 20));
+      }
+    };
+    await page.goto(origin + "/note/first");
+    await heading("a guarded page stays after hydration", words.note + "first");
+    await titled(
+      "its title comes from a server func",
+      words.noteTitle + "first",
+    );
+    await page.click("#to-next-note");
+    await heading("the guard passes another parameter", words.note + "other");
+    await titled("the title follows the parameter", words.noteTitle + "other");
+    await page.click("#to-no-note");
+    await heading("a refused parameter shows the fallback page", words.missing);
+    await page.click("#to-note");
+    await heading("and an accepted one comes back", words.note + "first");
     await page.goto(origin + "/post/hello");
     await has("a direct visit has the server settings once", post);
     await page.click("#to-home");

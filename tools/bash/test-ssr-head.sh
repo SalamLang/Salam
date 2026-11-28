@@ -62,7 +62,7 @@ while [ -z "$url" ] && [ "$tries" -lt 100 ]; do
     url=$(sed -n 's/^listening on \(http[^ ]*\).*/\1/p' server.log)
     tries=$((tries + 1))
 done
-for path in / /about /plain /article/three /post/hello /post/lost /nowhere; do
+for path in / /about /plain /article/three /post/hello /post/lost /nowhere /note/first /note/none; do
     echo "== server $path"
     curl -s -o served.html -w '%{http_code}\n' "$url$path"
     head_of served.html

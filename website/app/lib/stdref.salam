@@ -23,6 +23,7 @@ import encoding.markdown
 
 include strings "strings.salam"
 include highlight "highlight.salam"
+include find "find.salam"
 include fragment "fragment.salam"
 include signature "signature.salam"
 include magazine "magazine.salam"
@@ -31,12 +32,12 @@ mut LOCK := sync.NewMutex()
 mut READY := false
 mut BASE := HashMap {} as HashMap<str, str>
 mut SOURCES := Vector {} as Vector<Source>
-mut ITEMS := Vector {} as Vector<Item>
-mut GROUPS := Vector {} as Vector<Group>
+mut ITEMS := Vector {} as Vector<find.Item>
+mut GROUPS := Vector {} as Vector<find.Group>
 mut KNOWN := HashMap {} as HashMap<str, int>
 mut SHARED := HashMap {} as HashMap<str, str>
 mut KEYWORDS := highlight.Words {}
-mut PAGES := HashMap {} as HashMap<str, Package>
+mut PAGES := HashMap {} as HashMap<str, Page>
 
 pub struct Labels:
     pub all: str = ""
@@ -55,25 +56,9 @@ pub struct Labels:
     pub library: str = ""
 end
 
-pub struct Item:
-    pub en: str = ""
-    pub href: str = ""
-    pub name: str = ""
-    pub dotted: str = ""
-    pub summary: str = ""
-    pub haystack: str = ""
-end
-
-pub struct Group:
-    pub key: int = 0
-    pub title: str = ""
-    pub haystack: str = ""
-    pub items: Vector<Item> = Vector {} as Vector<Item>
-end
-
 pub struct Snippet:
     pub name: str = ""
-    pub tokens: Vector<highlight.Token> = Vector {} as Vector<highlight.Token>
+    pub tokens: Vector<str> = Vector {} as Vector<str>
     pub output: str = ""
     pub side: str = "ltr"
 end
@@ -101,10 +86,17 @@ pub struct Decl:
     pub see_href: str = ""
 end
 
+pub struct Brief:
+    pub at: int = 0
+    pub anchor: str = ""
+    pub name: str = ""
+    pub method: bool = false
+end
+
 pub struct Section:
     pub id: str = ""
     pub title: str = ""
-    pub decls: Vector<Decl> = Vector {} as Vector<Decl>
+    pub decls: Vector<Brief> = Vector {} as Vector<Brief>
 end
 
 pub struct Entry:
@@ -127,9 +119,9 @@ pub struct Index:
     pub heading: str = ""
     pub lead: str = ""
     pub total: str = ""
-    pub haystack: str = ""
     pub note: Vector<Block> = Vector {} as Vector<Block>
-    pub groups: Vector<Group> = Vector {} as Vector<Group>
+    pub haystack: str = ""
+    pub groups: Vector<int> = Vector {} as Vector<int>
 end
 
 pub struct Package:
@@ -144,12 +136,12 @@ pub struct Package:
     pub import_line: Snippet = Snippet {}
     pub param_note: str = ""
     pub toc: Vector<Entry> = Vector {} as Vector<Entry>
-    pub intro: Vector<Block> = Vector {} as Vector<Block>
+    pub intro: Vector<int> = Vector {} as Vector<int>
     pub sections: Vector<Section> = Vector {} as Vector<Section>
     pub has_previous: bool = false
-    pub previous: Item = Item {}
+    pub previous: find.Item = find.Item {}
     pub has_next: bool = false
-    pub next: Item = Item {}
+    pub next: find.Item = find.Item {}
     pub missing_heading: str = ""
     pub missing_text: str = ""
 end
@@ -159,6 +151,18 @@ pub struct Site:
     pub api: str = ""
     pub lang: str = ""
     pub other: str = ""
+end
+
+struct Page:
+    pub outline: Package = Package {}
+    pub intro: Vector<Block> = Vector {} as Vector<Block>
+    pub decls: Vector<Decl> = Vector {} as Vector<Decl>
+end
+
+struct Part:
+    pub id: str = ""
+    pub title: str = ""
+    pub decls: Vector<Decl> = Vector {} as Vector<Decl>
 end
 
 struct Source:
@@ -228,18 +232,17 @@ func sorted_files(folder: str): Vector<str>:
     ret names
 end
 
-func item_of(pkg: Source): Item:
+func item_of(pkg: Source): find.Item:
     en := own(pkg, "pkg.en")
     dotted := str.Replace(en, "/", ".")
     name := own(pkg, "pkg.name")
     summary := own(pkg, "pkg.summary")
-    ret Item {
+    ret find.Item {
         en = en,
         href = "/std/" + en + "/",
         name = name,
         dotted = dotted,
-        summary = summary,
-        haystack = str.Lower(en + " " + dotted + " " + name + " " + pkg.group + " " + summary)
+        summary = summary
     }
 end
 
@@ -263,7 +266,7 @@ func load_sources(folder: str):
         all.Push(pkg)
     end
     repeat order.Len() in g:
-        mut group := Group { key = g, title = str.Clone(order.Get(g)) }
+        mut group := find.Group { key = g, title = str.Clone(order.Get(g)) }
         each pkg in all:
             if pkg.group == group.title:
                 item := item_of(pkg)
@@ -271,7 +274,6 @@ func load_sources(folder: str):
                 SOURCES.Push(pkg)
                 ITEMS.Push(item)
                 group.items.Push(item)
-                group.haystack += item.haystack + "\n"
             end
         end
         GROUPS.Push(group)
@@ -365,7 +367,7 @@ func head_of(site: Site, path: str, title: str, description: str, keywords: str)
     }
 end
 
-func snippet(name: str, code: str, tokens: Vector<highlight.Token>, output: str): Snippet:
+func snippet(name: str, code: str, tokens: Vector<str>, output: str): Snippet:
     ret Snippet {
         name = str.Clone(name),
         tokens = tokens,
@@ -403,7 +405,15 @@ end
 func blocks_of(w: Work, source: str): Vector<Block>:
     mut out := Vector {} as Vector<Block>
     each chunk in fragment.Parse(source):
-        mut block := Block { key = out.Len(), pieces = chunk.pieces }
+        mut rest := Vector {} as Vector<magazine.Piece>
+        each piece in chunk.pieces:
+            if rest.Len() == 3:
+                out.Push(Block { key = out.Len(), pieces = rest })
+                rest = Vector {} as Vector<magazine.Piece>
+            end
+            rest.Push(piece)
+        end
+        mut block := Block { key = out.Len(), pieces = rest }
         if chunk.example.Len() > 0 and has_example(w, chunk.example):
             block.has_snippet = true
             block.snippet = example_of(w, chunk.example)
@@ -551,7 +561,7 @@ func variant_decl(w: Work, d: signature.Decl, out &: Decl, local: str):
     end
 end
 
-func item_decls(w &: Work, d: signature.Decl, into &: Section):
+func item_decls(w &: Work, d: signature.Decl, into &: Part):
     key := str.Clone(d.n)
     persian := T("stdref.alias").Len() > 0
     local := local_name(d, key)
@@ -618,7 +628,7 @@ func group_of(w: Work, d: signature.Decl): str:
     ret best
 end
 
-func group_decl(w &: Work, prefix: str, into &: Section):
+func group_decl(w &: Work, prefix: str, into &: Part):
     key := "group." + prefix
     persian := T("stdref.alias").Len() > 0
     title := own(w.pkg, key + ".title")
@@ -660,13 +670,13 @@ func rank(kind: str): int:
     ret kind == "func" ? 2 : -1
 end
 
-func sections_of(w &: Work): Vector<Section>:
+func parts_of(w &: Work): Vector<Part>:
     heads := ["stdref.h_types", "stdref.h_values", "stdref.h_funcs"]
     ids := ["types", "values", "funcs"]
-    mut out := Vector {} as Vector<Section>
+    mut out := Vector {} as Vector<Part>
     mut done := HashMap {} as HashMap<str, bool>
     repeat 3 in g:
-        mut section := Section { id = ids[g], title = T(heads[g]) }
+        mut section := Part { id = ids[g], title = T(heads[g]) }
         each d in w.api.decls:
             if d.par >= 0 or not d.p or str.StartsWith(d.n, "_") or rank(d.k) != g:
                 continue
@@ -717,7 +727,7 @@ func aliases_for(api: signature.Api): HashMap<str, str>:
     ret out
 end
 
-func build(site: Site, at: int): Package:
+func build(site: Site, at: int): Page:
     pkg := SOURCES.Get(at)
     item := ITEMS.Get(at)
     api := api_of(site, pkg)
@@ -758,9 +768,9 @@ func build(site: Site, at: int): Package:
         import_line = code_of(w, line),
         param_note = T("stdref.param_note")
     }
-    out.intro = blocks_of(w, own(pkg, "pkg.intro"))
-    out.sections = sections_of(w)
-    each block in out.intro:
+    mut page := Page { intro = blocks_of(w, own(pkg, "pkg.intro")) }
+    each block in page.intro:
+        out.intro.Push(block.key)
         each piece in block.pieces:
             if piece.kind == "heading" and piece.level == 2 and piece.anchor.Len() > 0:
                 out.toc.Push(
@@ -769,8 +779,21 @@ func build(site: Site, at: int): Package:
             end
         end
     end
-    each section in out.sections:
+    each part in parts_of(w):
+        mut section := Section { id = str.Clone(part.id), title = str.Clone(part.title) }
+        each decl in part.decls:
+            section.decls.Push(
+                Brief {
+                    at = page.decls.Len(),
+                    anchor = str.Clone(decl.anchor),
+                    name = str.Clone(decl.name),
+                    method = decl.method
+                }
+            )
+            page.decls.Push(decl)
+        end
         out.toc.Push(Entry { href = "#" + section.id, title = str.Clone(section.title) })
+        out.sections.Push(section)
     end
     if at > 0:
         out.has_previous = true
@@ -780,7 +803,19 @@ func build(site: Site, at: int): Package:
         out.has_next = true
         out.next = ITEMS.Get(at + 1)
     end
-    ret out
+    page.outline = out
+    ret page
+end
+
+func open_page(site: Site, name: str): bool:
+    _l := sync.Lock(LOCK)
+    prepare(site)
+    known := KNOWN.Has(name)
+    if known and not PAGES.Has(name):
+        PAGES.Put(str.Clone(name), build(site, KNOWN.Get(name)))
+    end
+    _u := sync.Unlock(LOCK)
+    ret known
 end
 
 func missing(site: Site): Package:
@@ -817,13 +852,18 @@ pub func LoadIndex(site: Site): Index:
         labels = labels(),
         heading = T("std.heading"),
         lead = T("std.lead"),
-        total = digits(site, ITEMS.Len()) + " " + T("stdref.packages"),
-        groups = GROUPS
+        total = digits(site, ITEMS.Len()) + " " + T("stdref.packages")
     }
     w := Work { site = site }
+    mut all := str.NewBuilder()
     each group in GROUPS:
-        out.haystack += group.haystack
+        out.groups.Push(group.key)
+        each item in group.items:
+            str.BufAppend(all, item.dotted + " " + item.name + " " + item.summary + "\n")
+        end
     end
+    out.haystack = str.BufStr(all)
+    str.BufFree(all)
     out.note = blocks_of(w, T("std.note"))
     _u := sync.Unlock(LOCK)
     ret out
@@ -831,16 +871,40 @@ end
 
 pub func LoadPackage(site: Site, path: str): Package:
     name := str.TrimSuffix(path, "/")
+    if not open_page(site, name):
+        ret missing(site)
+    end
+    ret PAGES.Get(name).outline
+end
+
+pub func LoadBlock(site: Site, path: str, at: int): Block:
+    name := str.TrimSuffix(path, "/")
+    if open_page(site, name):
+        page := PAGES.Get(name)
+        if at >= 0 and at < page.intro.Len():
+            ret page.intro.Get(at)
+        end
+    end
+    ret Block {}
+end
+
+pub func LoadDecl(site: Site, path: str, at: int): Decl:
+    name := str.TrimSuffix(path, "/")
+    if open_page(site, name):
+        page := PAGES.Get(name)
+        if at >= 0 and at < page.decls.Len():
+            ret page.decls.Get(at)
+        end
+    end
+    ret Decl {}
+end
+
+pub func LoadGroup(site: Site, at: int): find.Group:
     _l := sync.Lock(LOCK)
     prepare(site)
-    mut out := Package {}
-    if PAGES.Has(name):
-        out = PAGES.Get(name)
-    else KNOWN.Has(name):
-        out = build(site, KNOWN.Get(name))
-        PAGES.Put(str.Clone(name), out)
-    else:
-        out = missing(site)
+    mut out := find.Group {}
+    if at >= 0 and at < GROUPS.Len():
+        out = GROUPS.Get(at)
     end
     _u := sync.Unlock(LOCK)
     ret out

@@ -93,7 +93,7 @@ for name in SITE_RELEASE_VERSION SITE_AGENT_TAG SITE_AGENT_VERSION SITE_ANDROID_
 done
 
 (cd "$tree/website/app/pages" && find . -name '*.salam' ! -name '_*' ! -path '*\[*') |
-    sed -e 's|^\./|/|' -e 's|\.salam$||' -e 's|/index$|/|' -e 's|\(.\)/$|\1|' |
+    sed -e 's|^\./|/|' -e 's|\.salam$||' -e 's|/index$|/|' -e 's|\([^/]\)$|\1/|' |
     LC_ALL=C sort >"$out/routes"
 grep -qx / "$out/routes" || {
     echo "deploy build: no home page among the routes" >&2

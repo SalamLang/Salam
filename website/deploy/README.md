@@ -49,9 +49,9 @@ compiler without the server func memory fixes of #4381 and #4382 uses about
 
 Every route file sets its own `canonical`, `alternate`, `og` values through
 `lib/seo.salam` or `lib/kit.salam`. A new page must set them too, otherwise it
-has none. Canonical addresses end with a slash. The app itself redirects
-`/page/` to `/page`, and the nginx files strip the slash before the app sees
-it, so visitors keep the address with the slash.
+has none. Canonical addresses end with a slash. The app sets
+`trailing slash = true`, so it serves `/page/` and answers `/page` with a 302
+to it. nginx passes the path on unchanged.
 
 Structured data (JSON-LD) is not on the ported pages: the page language escapes
 the text of a `script` element. The static fallback pages still carry it.

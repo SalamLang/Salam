@@ -691,7 +691,9 @@ EOF_LNOTS
         page)
             html="$WORK/page_${jobid}_$$.html"
             buildlog="$WORK/page_${jobid}_$$.log"
-            "$SALAM_ABS" build "$f" --platform=web --inline --no-minify --output="$html" --no-color --log-level=error --lang="$lang" >"$buildlog" 2>&1
+            pflags=$(grep -oE '(FLAGS|پرچم): .*' "$f" | head -1 | sed -E 's/^(FLAGS|پرچم): //' | tr -d '\r')
+            # shellcheck disable=SC2086
+            "$SALAM_ABS" build "$f" --platform=web --inline --no-minify --output="$html" --no-color --log-level=error --lang="$lang" $pflags >"$buildlog" 2>&1
             lmiss=""
             lbad=""
             lfirst=""

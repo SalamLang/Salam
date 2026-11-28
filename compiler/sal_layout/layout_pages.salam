@@ -239,7 +239,129 @@ func lo_pg_word(n: str): str:
     if str.Equals(n, "prerender") or lp.IdentEqual(n, "پیش ساخت"):
         ret "prerender"
     end
+    if str.Equals(n, "alternate") or lp.IdentEqual(n, "زبان جایگزین"):
+        ret "alternate"
+    end
+    if str.Equals(n, "status") or lp.IdentEqual(n, "کد وضعیت"):
+        ret "status"
+    end
+    if lo_pg_head_kind(n).Len() > 0:
+        ret "head"
+    end
     ret ""
+end
+
+func lo_pg_head_kind(n: str): str:
+    mut key := sm.LayoutAttrKey(n)
+    if str.Len(key) == 0:
+        key = n
+    end
+    spec := lo_page_meta_spec(key)
+    if str.Equals(spec, "name:salam-server"):
+        ret ""
+    end
+    if str.StartsWith(spec, "name:") or str.StartsWith(spec, "prop:") or
+        str.Equals(spec, "link:canonical"):
+        ret spec
+    end
+    ret ""
+end
+
+func lo_pg_attr(a &: at.Ast, el: int, name: str, value: int, from: int):
+    n := at.NewNode(a, at.AST_LAYOUT_ATTR)
+    copy_span(a, n, from)
+    at.SetName(a, n, name)
+    mut m := at.Get(a, n)
+    m.a = value
+    at.Put(a, n, m)
+    at.AddChild(a, el, n)
+end
+
+func lo_pg_marker(a &: at.Ast, kind: str, value: int, from: int): int:
+    el := at.NewNode(a, at.AST_LAYOUT_ELEMENT)
+    copy_span(a, el, from)
+    at.SetName(a, el, "span")
+    lo_pg_attr(a, el, "hidden", mk_str(a, "true", from), from)
+    lo_pg_attr(a, el, "data salam meta", mk_str(a, kind, from), from)
+    lo_pg_attr(a, el, "data salam text", value, from)
+    g_lo_routes_head = true
+    ret el
+end
+
+func lo_pg_locals(a &: at.Ast, nid: int, names &: Vector<str>):
+    if nid == 0:
+        ret
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_VAR_DECL:
+        names.Push(n.name)
+    end
+    lo_pg_locals(a, n.a, names)
+    lo_pg_locals(a, n.b, names)
+    lo_pg_locals(a, n.c, names)
+    repeat n.list.Len() in i:
+        lo_pg_locals(a, n.list.Get(i), names)
+    end
+end
+
+func lo_pg_calls(a &: at.Ast, nid: int): bool:
+    if nid == 0:
+        ret false
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_CALL:
+        ret true
+    end
+    if lo_pg_calls(a, n.a) or lo_pg_calls(a, n.b) or lo_pg_calls(a, n.c):
+        ret true
+    end
+    repeat n.list.Len() in i:
+        if lo_pg_calls(a, n.list.Get(i)):
+            ret true
+        end
+    end
+    ret false
+end
+
+func lo_pg_local_use(a &: at.Ast, body: int, value: int): bool:
+    mut names := Vector {} as Vector<str>
+    defer names.Free()
+    lo_pg_locals(a, body, names)
+    each name in names:
+        if lo_rt_uses(a, value, name):
+            ret true
+        end
+    end
+    ret false
+end
+
+func lo_pg_alternates(log: lg.Logger, a &: at.Ast, id: int, markers &: Vector<int>): int:
+    an := at.Get(a, id)
+    mut ok := an.a != 0 and at.KindOf(a, an.a) == at.AST_ARRAY_LIT and at.ChildCount(a, an.a) > 0
+    if ok:
+        repeat at.ChildCount(a, an.a) in k:
+            item := at.Child(a, an.a, k)
+            text := lo_rt_str_lit(a, item)
+            if at.KindOf(a, item) == at.AST_LITERAL and str.IndexOf(str.Trim(text), " ") <= 0:
+                ok = false
+            else g_lo_routes_web:
+                markers.Push(lo_pg_marker(a, "alt", item, id))
+            end
+        end
+    end
+    if ok:
+        ret 0
+    end
+    lo_rt_error(
+        log,
+        a,
+        id,
+        i18.Tr("each item is a language code, a space and an address"),
+        i18.Tr(
+            "E264: write alternate = [\"fa https://example.com/fa/\"] with a list of languages and addresses"
+        )
+    )
+    ret 1
 end
 
 func lo_pg_pub(a &: at.Ast, fprog: int, count &: int): int:
@@ -283,6 +405,8 @@ func lo_pg_take(
     end
     mut bn := at.Get(a, body)
     mut keep := Vector {} as Vector<int>
+    mut markers := Vector {} as Vector<int>
+    defer markers.Free()
     repeat bn.list.Len() in pos:
         id := bn.list.Get(pos)
         an := at.Get(a, id)
@@ -336,9 +460,33 @@ func lo_pg_take(
                 co.Format1(i18.Tr("E264: unknown routes setting '%s'"), co.ArgStr(an.name))
             )
             errs++
+        else str.Equals(w, "title") and g_lo_routes_web and
+            (lo_pg_calls(a, an.a) or lo_pg_local_use(a, body, an.a)):
+            markers.Push(lo_pg_marker(a, "title", an.a, id))
+        else str.Equals(w, "title") and lo_pg_local_use(a, body, an.a):
+            continue
         else str.Equals(w, "title"):
             r.title = exprs.Len()
             exprs.Push(an.a)
+        else str.Equals(w, "head"):
+            if an.a == 0:
+                lo_rt_error(
+                    log,
+                    a,
+                    id,
+                    i18.Tr("write the setting with a text value"),
+                    i18.Tr("E264: unknown routes setting value")
+                )
+                errs++
+            else g_lo_routes_web:
+                markers.Push(lo_pg_marker(a, lo_pg_head_kind(an.name), an.a, id))
+            end
+        else str.Equals(w, "status") and an.a != 0:
+            if g_lo_routes_web:
+                markers.Push(lo_pg_marker(a, "status", an.a, id))
+            end
+        else str.Equals(w, "alternate"):
+            errs += lo_pg_alternates(log, a, id, markers)
         else str.Equals(w, "prerender"):
             mut ok := an.a != 0 and at.KindOf(a, an.a) == at.AST_ARRAY_LIT and at.ChildCount(a, an.a) > 0
             if ok:
@@ -371,6 +519,9 @@ func lo_pg_take(
                 over = ov
             end
         end
+    end
+    each marker in markers:
+        keep.Push(marker)
     end
     bn.list = keep
     at.Put(a, body, bn)
@@ -600,6 +751,7 @@ func lo_pg_file(
     lo_pg_chain(rel, r)
     if gi >= 0:
         r.gs.Push(gi)
+        r.own = gi
     end
     errs += lo_rt_check_comp(log, a, cdef, r, cdef)
     r.rank = nav.Rank(r.pattern)

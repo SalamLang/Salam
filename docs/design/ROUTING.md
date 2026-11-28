@@ -197,6 +197,94 @@ pages that used the block were converted to folders.
   `page.route.Back` and `page.route.Redirect` use the screen stack. There is no folder at
   run time.
 
+## Constants in the page block
+
+`lang`, `dir`, `base`, `title`, `description` and the other head settings of
+the `page:` block take a constant as well as a literal: a `const` of the
+program, a `pub const` of an included package (`site.HOME`), a `-dNAME=VALUE`
+of the command line, and texts joined with `+`. One source then builds one site
+per language:
+
+```salam
+page:
+    lang = SITE_LANG
+    dir = SITE_DIR
+    Outlet: end
+end
+```
+
+```sh
+salam build --platform=web --ssr -dSITE_LANG="fa" -dSITE_DIR="rtl"
+```
+
+## Head settings of a route
+
+A route file may set the head of its page, with the names the `page:` block
+accepts (Persian names in the same way): `description`, `keywords`, `author`,
+`robots`, `canonical`, `theme color`, `og title`, `og description`, `og image`,
+`og url`, `og type`, `og site name`, `og locale`, `twitter card`,
+`twitter site` and `twitter creator`. `alternate` (Persian `زبان جایگزین`)
+lists links to the same page in other languages, each item a language code, a
+space and an address. A value, like `title`, may use the path parameters,
+the values of the component and what a server func returned.
+
+```salam
+pub component Article(slug: str):
+    post := LoadPost(slug) as Post
+    title = post.title
+    description = post.summary
+    canonical = "https://example.com/article/" + slug
+    og title = post.title
+    og image = post.image
+    alternate = [
+        "fa https://example.com/fa/article/" + slug,
+        "x-default https://example.com/article/" + slug
+    ]
+    heading: content = post.title end
+end
+```
+
+Each setting is drawn with the page as a hidden `span`, so it changes with the
+values it uses. The generated server, both writers of pre-rendered pages and
+the script in the browser copy it into the head. A route setting replaces the
+same tag of the `page:` block. A route without it, or an empty value, shows the
+tag of the `page:` block again, or none. `404.html` carries the tags of the
+`page:` block until the script runs. A `_layout` takes none of these settings,
+and a native app ignores them.
+
+### An unknown path parameter
+
+A path that matches no route is `_404`, with status 404 from the generated
+server. A page can refuse a parameter with its guard, which may name the path
+parameters and call a server func, as `title` may:
+
+```salam
+pub component Article(slug: str):
+    page.Guard(Known(slug))
+    title = TitleFor(slug)
+    heading: content = slug end
+end
+```
+
+A refused path shows `_404` with status 404. In the browser the guard runs again
+after changes to the page, and each run of a server func is a request, so keep
+such a guard cheap. A guard in a `_layout` has no parameters.
+
+A page that loads its data anyway can instead say that it found nothing with
+`status` (Persian `کد وضعیت`) and draw its own text:
+
+```salam
+pub component Article(slug: str):
+    post := LoadPost(slug) as Post
+    status = post.found ? 200 : 404
+    robots = post.found ? "index" : "noindex"
+    heading: content = post.found ? post.title : "Not found" end
+end
+```
+
+The generated server answers with that status (200 to 299 or 400 to 599).
+A static host cannot, so pre-rendered pages and client navigation ignore it.
+
 ## Static pages stay out of the script
 
 A `--ssr` web build in history mode leaves the markup of a static route out of

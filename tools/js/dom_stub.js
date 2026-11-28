@@ -297,6 +297,8 @@ global.__salam_call_key = (name, args) => {
 };
 global.__salam_call_cache_get = (key) =>
   Object.hasOwn(callCache, key) ? callCache[key] : undefined;
+global.__salam_call_cache_text = (key) =>
+  Object.hasOwn(callCache, key) ? JSON.stringify(callCache[key]) : undefined;
 global.XMLHttpRequest = class {
   open(method, url, isAsync) {
     this.method = method;

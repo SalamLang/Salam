@@ -28,6 +28,7 @@ include cc "../condcomp.salam"
 include sm "../semantic/semantic.salam"
 
 mut g_lo_routes_on := false
+mut g_lo_routes_head := false
 mut g_lo_routes_hash := false
 mut g_lo_routes_base := ""
 mut g_lo_routes_web := false
@@ -44,6 +45,7 @@ struct LoRoute:
     pub comp: str = ""
     pub node: int = 0
     pub gs: Vector<int> = Vector {}
+    pub own: int = -1
     pub lay: str = ""
     pub title: int = -1
     pub rank: int = 0
@@ -531,7 +533,28 @@ func lo_rt_keep(expr: str): str:
     ret expr
 end
 
-func lo_rt_pick_source(nm: LoRouteNames, routes: Vector<LoRoute>, a &: at.Ast, prog: int): str:
+func lo_rt_guard_params(r: LoRoute, a &: at.Ast, prog: int, exprs: Vector<int>): Vector<int>:
+    mut found := Vector {} as Vector<int>
+    cdef := lo_rt_find_comp(a, prog, r.comp)
+    if cdef == 0 or r.own < 0:
+        ret found
+    end
+    names := lo_rt_pattern_params(r.pattern)
+    repeat at.ChildCount(a, cdef) in pi:
+        pid := at.Child(a, cdef, pi)
+        pn := at.Get(a, pid)
+        if pn.kind == at.AST_PARAM and lo_rt_has(names, pn.name) and lo_rt_uses(
+            a, exprs.Get(r.own), pn.name
+        ):
+            found.Push(pid)
+        end
+    end
+    ret found
+end
+
+func lo_rt_pick_source(
+    nm: LoRouteNames, routes: Vector<LoRoute>, a &: at.Ast, prog: int, exprs: Vector<int>
+): str:
     s := nm.t_str
     mut t := "func __salam_route_pick(__salam_p: " + s + "): " + s + ":\n"
     each r in routes:
@@ -565,6 +588,20 @@ func lo_rt_pick_source(nm: LoRouteNames, routes: Vector<LoRoute>, a &: at.Ast, p
         mut ind := "        "
         mut opened := 0
         each gi in r.gs:
+            if gi == r.own:
+                used := lo_rt_guard_params(r, a, prog, exprs)
+                q2 := lo_rt_quote(r.pattern)
+                each pid in used:
+                    pn := at.Get(a, pid)
+                    tn := pn.ty != 0 ? at.Get(a, pn.ty).name : ""
+                    pf := lo_rt_is_int_type(tn) ? nm.param_int_f : nm.param_f
+                    pc := nm.pkg + "." + pf + "(" + q2 + nm.sep + "__salam_p" + nm.sep +
+                        lo_rt_quote(pn.name) + ")"
+                    t += ind + pn.name + " := " + (
+                        str.Equals(pf, nm.param_f) ? lo_rt_keep(pc) : pc
+                    ) + "\n"
+                end
+            end
             t += ind + "if __salam_rx_" + co.I64Toa(gi as i64) + ":\n"
             ind += "    "
             opened++
@@ -637,14 +674,17 @@ func lo_rt_title_source(
     ret t
 end
 
-func lo_rt_outlet_source(nm: LoRouteNames, routes: Vector<LoRoute>, a &: at.Ast, prog: int): str:
+func lo_rt_outlet_source(
+    nm: LoRouteNames, routes: Vector<LoRoute>, a &: at.Ast, prog: int, exprs: Vector<int>
+): str:
     mut t := "component __salam_outlet:\n"
     mut first := true
     each r in routes:
         q := lo_rt_quote(r.pattern)
         mut base_cond := nm.route + "." + nm.pattern + " == " + q
+        bound := lo_rt_guard_params(r, a, prog, exprs)
         each gi in r.gs:
-            if gi >= 0:
+            if gi >= 0 and not (gi == r.own and bound.Len() > 0):
                 base_cond += " and (__salam_rx_" + co.I64Toa(gi as i64) + ")"
             end
         end
@@ -1263,6 +1303,91 @@ func lo_rt_pre_ints_ok(a &: at.Ast, prog: int, r: LoRoute, path: str): bool:
     ret true
 end
 
+func lo_rt_head_runtime(): str:
+    ret `var __salam_head_titled = false;
+function __salam_head_restore(el) {
+    var old = el.getAttribute("data-salam-default");
+    if (old === null) {
+        el.parentNode.removeChild(el);
+        return;
+    }
+    el.setAttribute(el.tagName === "LINK" ? "href" : "content", old);
+    el.removeAttribute("data-salam-default");
+    el.removeAttribute("data-salam-head");
+}
+function __salam_head_apply() {
+    if (typeof document === "undefined" || !document.head || !document.body) {
+        return;
+    }
+    var want = {}, other = [], title = "", i, el;
+    var marks = document.body.querySelectorAll("[data-salam-meta]");
+    for (i = 0; i < marks.length; i++) {
+        var kind = marks[i].getAttribute("data-salam-meta"), value = marks[i].getAttribute("data-salam-text") || "";
+        if (!value || kind === "status") {
+            continue;
+        }
+        if (kind === "title") {
+            title = value;
+        } else if (kind === "alt") {
+            other.push(value.trim());
+        } else {
+            want[kind] = value;
+        }
+    }
+    if (title) {
+        document.title = title;
+        __salam_head_titled = true;
+    } else if (__salam_head_titled) {
+        __salam_head_titled = false;
+        if (__salam_rt_title_now !== null) {
+            document.title = __salam_rt_title_now;
+        }
+    }
+    var old = document.head.querySelectorAll("[data-salam-head]");
+    for (i = 0; i < old.length; i++) {
+        var key = old[i].getAttribute("data-salam-head");
+        if (key === "alt") {
+            old[i].parentNode.removeChild(old[i]);
+        } else if (!Object.prototype.hasOwnProperty.call(want, key)) {
+            __salam_head_restore(old[i]);
+        }
+    }
+    Object.keys(want).forEach(function (kind) {
+        var type = kind.slice(0, 4), name = kind.slice(5), tag = type === "link" ? "link" : "meta";
+        var by = type === "link" ? "rel" : type === "prop" ? "property" : "name";
+        var attr = type === "link" ? "href" : "content";
+        var found = document.head.querySelector(tag + "[" + by + "=\"" + name + "\"]");
+        if (!found) {
+            found = document.createElement(tag);
+            found.setAttribute(by, name);
+            document.head.appendChild(found);
+        } else if (!found.hasAttribute("data-salam-head")) {
+            found.setAttribute("data-salam-default", found.getAttribute(attr) || "");
+        }
+        found.setAttribute("data-salam-head", kind);
+        if (found.getAttribute(attr) !== want[kind]) {
+            found.setAttribute(attr, want[kind]);
+        }
+    });
+    other.forEach(function (pair) {
+        var space = pair.indexOf(" ");
+        if (space < 0) {
+            return;
+        }
+        el = document.createElement("link");
+        el.setAttribute("rel", "alternate");
+        el.setAttribute("hreflang", pair.slice(0, space));
+        el.setAttribute("href", pair.slice(space + 1).trim());
+        el.setAttribute("data-salam-head", "alt");
+        document.head.appendChild(el);
+    });
+}
+if (typeof window !== "undefined") {
+    setTimeout(__salam_head_apply, 0);
+}
+`
+end
+
 pub func RoutesActive(): bool:
     ret g_lo_routes_on and g_lo_routes_web
 end
@@ -1318,6 +1443,7 @@ pub func LowerRoutes(
     base_dir: str
 ): int:
     g_lo_routes_on = false
+    g_lo_routes_head = false
     g_lo_routes_hash = false
     g_lo_routes_base = ""
     g_lo_routes_web = web
@@ -1417,10 +1543,10 @@ pub func LowerRoutes(
     end
     g_lo_routes_home_static = str.Equals(home, "/")
     mut text := lo_rt_header_source(nm, not lo_rt_imports_nav(a, prog, nm), home)
-    text += lo_rt_pick_source(nm, routes, a, prog)
+    text += lo_rt_pick_source(nm, routes, a, prog, exprs)
     text += lo_rt_title_source(nm, routes, a, prog, exprs)
     text += lo_rt_glue_source(nm)
-    text += lo_rt_outlet_source(nm, routes, a, prog)
+    text += lo_rt_outlet_source(nm, routes, a, prog, exprs)
     if nm.fa:
         text = ln_to_fa(text, pack)
     end
@@ -1518,15 +1644,17 @@ function salamRouteWrite(u, how) {
 function salamRouteMove(d) {
     history.go(d);
 }
-var __salam_rt_title0 = null;
+var __salam_rt_title0 = null, __salam_rt_title_now = null;
 function salamRouteTitle(t) {
     if (typeof document === "undefined") {
         return;
     }
     if (__salam_rt_title0 === null) {
-        __salam_rt_title0 = document.title;
+        var kept = document.querySelector ? document.querySelector("meta[name=\"salam-title\"]") : null;
+        __salam_rt_title0 = kept ? kept.getAttribute("content") : document.title;
     }
-    document.title = t ? t : __salam_rt_title0;
+    __salam_rt_title_now = t ? t : __salam_rt_title0;
+    document.title = __salam_rt_title_now;
 }
 function __salam_rt_arrive(e) {
     var u = __salam_rt_here();
@@ -1571,6 +1699,9 @@ function __salam_rt_mark() {
 function __salam_after_flush() {
     CHECKFN();
     __salam_rt_mark();
+    if (typeof __salam_head_apply === "function") {
+        __salam_head_apply();
+    }
 }
 if (typeof window !== "undefined") {
     window.addEventListener("popstate", __salam_rt_arrive);
@@ -1619,5 +1750,8 @@ if (typeof window !== "undefined") {
     }, 0);
 }
 `
+    if g_lo_routes_head:
+        t += lo_rt_head_runtime()
+    end
     ret str.Replace(str.Replace(t, "SETFN", set_fn), "CHECKFN", check_fn)
 end

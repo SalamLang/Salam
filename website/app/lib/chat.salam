@@ -1,0 +1,316 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package chat
+
+import str
+import sync
+import encoding.json
+import web.browser
+
+include kit "kit.salam"
+include client "client.salam"
+include content "content.salam"
+
+const STORE := "salamat-chat"
+const KEPT := 40
+const WAIT := 1200
+const TRIES := 500
+const TIMEOUT := 20000
+
+mut LOCK := sync.NewMutex()
+mut WIDGETS := HashMap {} as HashMap<str, Widget>
+
+pub struct Widget:
+    pub lang: str = ""
+    pub api: str = ""
+    pub assistant: str = ""
+    pub name: str = ""
+    pub status: str = ""
+    pub lines: Vector<str> = Vector {} as Vector<str>
+    pub chips: Vector<str> = Vector {} as Vector<str>
+    pub placeholder: str = ""
+    pub send: str = ""
+    pub open: str = ""
+    pub launcher: str = ""
+    pub close: str = ""
+    pub note: str = ""
+    pub error: str = ""
+    pub offline: str = ""
+    pub thinking: str = ""
+    pub searching: str = ""
+    pub writing: str = ""
+    pub checking: str = ""
+    pub count: str = ""
+    pub login: content.Link = content.Link {}
+    pub signup: content.Link = content.Link {}
+    pub limit: str = ""
+    pub labels: kit.Copy = kit.Copy {}
+end
+
+pub struct Message:
+    pub key: int = 0
+    pub mine: bool = false
+    pub text: str = ""
+end
+
+pub struct Session:
+    pub guest: str = ""
+    pub used: int = 0
+    pub limit: int = 15
+    pub blocked: bool = false
+    pub messages: Vector<Message> = Vector {} as Vector<Message>
+end
+
+struct Reply:
+    pub error: str = ""
+    pub message: str = ""
+    pub guest: str = ""
+    pub id: int = 0
+    pub used: int = 0
+    pub limit: int = 0
+    pub status: str = ""
+    pub body: str = ""
+    pub phase: str = ""
+end
+
+pub struct Update:
+    pub guest: str = ""
+    pub used: int = 0
+    pub limit: int = 0
+    pub text: str = ""
+    pub phase: str = ""
+    pub finished: bool = false
+    pub blocked: bool = false
+    pub failed: str = ""
+end
+
+pub struct Segment:
+    pub key: int = 0
+    pub code: bool = false
+    pub text: str = ""
+end
+
+func build(lang: str): Widget:
+    kit.Open(lang)
+    home := kit.T("link.ai") + "/?lang=" + lang
+    mut widget := Widget {
+        lang = str.Clone(lang),
+        api = kit.ApiAddress(),
+        assistant = kit.T("link.ai"),
+        name = kit.T("widget.name"),
+        status = kit.T("widget.status"),
+        placeholder = kit.T("widget.placeholder"),
+        send = kit.T("widget.send"),
+        open = kit.T("widget.open"),
+        launcher = kit.T("widget.launcher"),
+        close = kit.T("widget.close"),
+        note = kit.T("widget.note"),
+        error = kit.T("widget.error"),
+        offline = kit.T("widget.offline"),
+        thinking = kit.T("widget.phase_thinking"),
+        searching = kit.T("widget.phase_searching"),
+        writing = kit.T("widget.phase_writing"),
+        checking = kit.T("widget.phase_checking"),
+        count = kit.T("widget.count"),
+        login = kit.Link(home, kit.T("widget.login")),
+        signup = kit.Link(home + "&signup=1", kit.T("widget.signup")),
+        limit = kit.T("widget.limit"),
+        labels = kit.CopyLabels()
+    }
+    repeat 1 to 4 in i:
+        widget.lines.Push(kit.T("widget.line" + str.FromInt(i as i64)))
+        widget.chips.Push(kit.T("widget.chip" + str.FromInt(i as i64)))
+    end
+    ret widget
+end
+
+func parsed(text: str): Reply:
+    mut reply := Reply {}
+    if text.Len() > 0:
+        try:
+            json.UnmarshalLenient(text, reply)
+        catch _broken:
+            reply = Reply {}
+        end
+    end
+    ret reply
+end
+
+func answered(status: int, text: str): Update:
+    reply := parsed(text)
+    mut update := Update { text = reply.body, phase = reply.phase }
+    update.finished = status == 200 and reply.status != "pending"
+    ret update
+end
+
+func follow(address: str, tries: int, bad: int, update: func (Update)):
+    client.After(
+        WAIT,
+        ():
+        browser.Get(
+            address,
+            TIMEOUT,
+            (status: int, reply: str):
+            next := answered(status, reply)
+            failures := status == 200 ? 0 : bad + 1
+            if tries <= 0 or failures >= 8:
+            update(Update { finished = true, failed = status == 0 ? "offline" : "error" })
+            else:
+            if status == 200:
+            update(next)
+            end
+            if not next.finished:
+            follow(address, tries - 1, failures, update)
+            end
+            end
+            end
+        )
+        end
+    )
+end
+
+pub func Ask(api: str, lang: str, guest: str, text: str, update: func (Update)):
+    mut body := Vector {} as Vector<str>
+    body.Push(json.Member("guest", guest))
+    body.Push(json.Member("text", text))
+    browser.PostJson(
+        api + "/guest/messages?lang=" + lang,
+        json.Object(body),
+        TIMEOUT,
+        (status: int, answer: str):
+        reply := parsed(answer)
+        kept := reply.guest == "" ? guest : reply.guest
+        if reply.error == "guest_limit":
+        update(Update { guest = kept, text = reply.message, finished = true, blocked = true })
+        else status == 201:
+        update(Update { guest = kept, used = reply.used, limit = reply.limit, phase = "thinking" })
+        address := api + "/guest/messages/" + str.FromInt(reply.id as i64) + "?guest=" + kept + "&lang=" + lang
+        follow(address, TRIES, 0, update)
+        else:
+        update(
+            Update {
+                text = reply.message, finished = true, failed = status == 0 ? "offline" : "error"
+            }
+        )
+        end
+        end
+    )
+end
+
+pub func PhaseText(widget: Widget, phase: str): str:
+    if phase == "searching":
+        ret widget.searching
+    end
+    if phase == "writing":
+        ret widget.writing
+    end
+    if phase == "checking":
+        ret widget.checking
+    end
+    ret widget.thinking
+end
+
+pub func Put(messages: Vector<Message>, key: int, mine: bool, text: str): Vector<Message>:
+    mut out := Vector {} as Vector<Message>
+    mut found := false
+    each message in messages:
+        if message.key == key:
+            out.Push(Message { key = key, mine = mine, text = text })
+            found = true
+        else:
+            out.Push(message)
+        end
+    end
+    if not found:
+        out.Push(Message { key = key, mine = mine, text = text })
+    end
+    ret out
+end
+
+pub func NextKey(messages: Vector<Message>): int:
+    mut last := 0
+    each message in messages:
+        if message.key > last:
+            last = message.key
+        end
+    end
+    ret last + 1
+end
+
+pub func Segments(text: str): Vector<Segment>:
+    mut out := Vector {} as Vector<Segment>
+    parts := str.Split(text, "```")
+    repeat parts.Len() in i:
+        mut piece := parts.Get(i)
+        code := i % 2 == 1
+        if code:
+            end_of_line := piece.Find("\n")
+            if end_of_line >= 0:
+                piece = piece.Substr(end_of_line + 1, piece.Len() - end_of_line - 1)
+            end
+        end
+        if code:
+            piece = str.Trim(piece)
+            if piece.Len() > 0:
+                out.Push(Segment { key = out.Len(), code = true, text = piece })
+            end
+        else:
+            each line in str.Split(piece, "\n"):
+                if str.Trim(line).Len() > 0:
+                    out.Push(Segment { key = out.Len(), text = str.Trim(line) })
+                end
+            end
+        end
+    end
+    ret out
+end
+
+pub func Restore(): Session:
+    mut session := Session {}
+    saved := client.Stored(STORE)
+    if saved.Len() > 0:
+        try:
+            json.UnmarshalLenient(saved, session)
+        catch _broken:
+            session = Session {}
+        end
+    end
+    ret session
+end
+
+pub func Save(guest: str, used: int, limit: int, blocked: bool, messages: Vector<Message>):
+    mut session := Session {
+        guest = guest,
+        used = used,
+        limit = limit,
+        blocked = blocked
+    }
+    repeat messages.Len() in i:
+        if i >= messages.Len() - KEPT:
+            session.messages.Push(messages.Get(i))
+        end
+    end
+    client.Store(STORE, json.Marshal(session))
+end
+
+pub func Load(lang: str): Widget:
+    _l := sync.Lock(LOCK)
+    defer sync.Unlock(LOCK)
+    if WIDGETS.Has(lang):
+        ret WIDGETS.Get(lang)
+    end
+    widget := build(lang)
+    WIDGETS.Put(str.Clone(lang), widget)
+    ret widget
+end

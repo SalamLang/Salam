@@ -81,6 +81,13 @@ check() {
     port=$(sed -n 's/.*127.0.0.1:\([0-9]*\).*/\1/p' srv.log | head -1)
     base="http://127.0.0.1:$port"
     token=$(curl -s -m 20 "$base/_salam/session" | sed 's/.*"token":"\([^"]*\)".*/\1/')
+    if [ -n "$call" ]; then
+        calls=$(curl -s -m 20 "$base/" | grep -o '"Items:[0-9a-f]*:[0-9]*":' | wc -l)
+        [ "$calls" -eq 1 ] || {
+            echo "$name: a server value used twice was fetched $calls times"
+            exit 1
+        }
+    fi
     burst 1000
     before=$(rss)
     burst "$requests"

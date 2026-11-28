@@ -197,6 +197,26 @@ pages that used the block were converted to folders.
   `page.route.Back` and `page.route.Redirect` use the screen stack. There is no folder at
   run time.
 
+## Constants in the page block
+
+`lang`, `dir`, `base`, `title`, `description` and the other head settings of
+the `page:` block take a constant as well as a literal: a `const` of the
+program, a `pub const` of an included package (`site.HOME`), a `-dNAME=VALUE`
+of the command line, and texts joined with `+`. One source then builds one site
+per language:
+
+```salam
+page:
+    lang = SITE_LANG
+    dir = SITE_DIR
+    Outlet: end
+end
+```
+
+```sh
+salam build --platform=web --ssr -dSITE_LANG="fa" -dSITE_DIR="rtl"
+```
+
 ## Head settings of a route
 
 A route file may set the head of its page, with the names the `page:` block

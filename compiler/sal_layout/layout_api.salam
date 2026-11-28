@@ -4,6 +4,7 @@ import str
 import mem
 import gui.style
 
+include pth "../sal_path.salam"
 include co "../sal_core.salam"
 include tok "../token.salam"
 include lg "../logger.salam"
@@ -168,6 +169,58 @@ func lo_is_page_meta(name: str): bool:
     ) > 0
 end
 
+func lo_keep_imports(a &: at.Ast, program: int, nid: int):
+    if nid == 0:
+        ret
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_MEMBER and n.a != 0 and at.KindOf(a, n.a) == at.AST_IDENTIFIER:
+        pkg := at.Get(a, n.a).name
+        repeat at.ChildCount(a, program) in i:
+            id := at.Child(a, program, i)
+            mut item := at.Get(a, id)
+            if item.kind != at.AST_IMPORT or item.value_kind != tok.TV_STRING:
+                continue
+            end
+            local := str.Len(item.name) > 0 ? item.name : pth.PathStem(item.value_str)
+            if str.Equals(local, pkg):
+                item.synthetic = true
+                at.Put(a, id, item)
+            end
+        end
+    end
+    lo_keep_imports(a, program, n.a)
+    lo_keep_imports(a, program, n.b)
+    lo_keep_imports(a, program, n.c)
+end
+
+func lo_fold_page_settings(a &: at.Ast, program: int):
+    lb := find_layout_block(a, program)
+    if lb == 0:
+        ret
+    end
+    mut none := Vector {} as Vector<str>
+    defer none.Free()
+    repeat at.ChildCount(a, lb) in i:
+        id := at.Child(a, lb, i)
+        item := at.Get(a, id)
+        if item.kind != at.AST_LAYOUT_ATTR or item.a == 0 or at.KindOf(a, item.a) == at.AST_LITERAL:
+            continue
+        end
+        if not lo_is_page_meta(item.name) and not str.Equals(item.name, "base") and
+            not str.Equals(item.name, "پایه"):
+            continue
+        end
+        value := sm.LayoutFoldLiteral(a, program, item.a, none)
+        if value != 0:
+            lo_keep_imports(a, program, item.a)
+            mut m := at.Get(a, id)
+            m.a = value
+            at.Put(a, id, m)
+        end
+    end
+end
+
 func lo_head_add(cx &: LoCtx, s: str):
     if cx.compact:
         cx.head += s
@@ -259,6 +312,7 @@ pub func Expand(
     ex.cctab = ct
     lo_em_reset()
     lo_register_packages(ex, a, program, base_dir)
+    lo_fold_page_settings(a, program)
     rerr := LowerRoutes(log, pack, ct, a, program, g_lo_web_state, base_dir)
     lb := find_layout_block(a, program)
     if lb == 0:

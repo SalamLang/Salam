@@ -155,7 +155,7 @@ Run these as an administrator. Nothing here is done by the workflow.
    service from a branch that has the change.
 6. Watch memory for the first days: `docker stats salam-site-en` and
    `docker inspect -f '{{.RestartCount}}' salam-site-en`. A local run of both
-   containers stayed under 50 MB after about 170 requests. The app does not free
+   containers stayed under 100 MB after about 200 requests. The app does not free
    everything a server function returns (`docs/design/SERVER.md`), search in
    particular, so memory can grow with traffic. The limit restarts the
    container when it is reached.

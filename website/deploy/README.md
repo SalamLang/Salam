@@ -6,28 +6,28 @@ nginx asks the app first. When the app answers 404 or an error, or is down,
 nginx serves the same address from the current static site, so a page that is
 not ported yet still works.
 
-| Phase | Address                             | Served by                         |
-| ----- | ----------------------------------- | --------------------------------- |
-| 1     | https://en.salamlang.ir/            | `salam-site-en`, then static      |
-| 2     | https://salamlang.github.io/Salam/  | redirect pages to en.salamlang.ir |
-| 3     | https://www.salamlang.ir/           | `salam-site-fa`, then static      |
+| Phase | Address                              | Served by                         |
+| ----- | ------------------------------------ | --------------------------------- |
+| 1     | <https://en.salamlang.ir/>           | `salam-site-en`, then static      |
+| 2     | <https://salamlang.github.io/Salam/> | redirect pages to en.salamlang.ir |
+| 3     | <https://www.salamlang.ir/>          | `salam-site-fa`, then static      |
 
 Until a phase is done, the current static sites stay live and the existing
 workflow jobs keep publishing them.
 
 ## Files
 
-| File                      | What it does                                              |
-| ------------------------- | --------------------------------------------------------- |
-| `build.sh`                | Builds one release directory from the committed HEAD      |
-| `Dockerfile`              | Runtime image of one language, no compiling on the server |
-| `compose.yml`             | The two containers, memory limit, restart policy          |
-| `server-deploy.sh`        | Runs on the server: build, start, check, roll back        |
-| `nginx/*.conf`            | The two virtual hosts                                     |
-| `redirects.salam`         | Writes the redirect pages for GitHub Pages                |
+| File               | What it does                                              |
+| ------------------ | --------------------------------------------------------- |
+| `build.sh`         | Builds one release directory from the committed HEAD      |
+| `Dockerfile`       | Runtime image of one language, no compiling on the server |
+| `compose.yml`      | The two containers, memory limit, restart policy          |
+| `server-deploy.sh` | Runs on the server: build, start, check, roll back        |
+| `nginx/*.conf`     | The two virtual hosts                                     |
+| `redirects.salam`  | Writes the redirect pages for GitHub Pages                |
 
 `build.sh` also builds the static sites with `website/build.sh`, with the
-English one at the root of https://en.salamlang.ir. The sitemap, robots.txt,
+English one at the root of <https://en.salamlang.ir>. The sitemap, robots.txt,
 `blog/atom.xml`, `llms.txt`, `llms-full.txt`, `site.webmanifest`, the icons,
 the social images and the search index come from that build and are copied into
 the app's `public/` folder. Nothing generated is committed.
@@ -84,6 +84,7 @@ Run these as an administrator. Nothing here is done by the workflow.
    If `/hosts` or the certificate folder is mounted under another path, change
    `root` and `ssl_certificate` in the nginx files. If the include pattern
    needs another file name than `en.salamlang.ir.conf`, rename the copy.
+
 4. The user in the `SSH_USERNAME` secret must be able to run `docker` and
    `docker compose`, have `rsync`, and write these folders:
 
@@ -102,6 +103,7 @@ Run these as an administrator. Nothing here is done by the workflow.
    Without a secret each restart makes a new one, and a page that was open
    before the restart must be reloaded before it can call the server again.
    Other keys are listed at the top of `server-deploy.sh`.
+
 6. Repository secrets used by the new jobs: `SSH_HOST`, `SSH_PORT`,
    `SSH_USERNAME`, `SSH_PRIVATEKEY` or `SSH_PASSWORD`, and preferably
    `SSH_KNOWN_HOSTS` (it is not set today, so the host key is trusted on first
@@ -123,6 +125,7 @@ Run these as an administrator. Nothing here is done by the workflow.
    ```
 
    By hand on the server it is `SITES=en bash /opt/salam-site/incoming/server-deploy.sh`.
+
 3. First time only, enable the virtual host after the containers run:
 
    ```sh
@@ -132,6 +135,7 @@ Run these as an administrator. Nothing here is done by the workflow.
    ```
 
    If `nginx -t` fails, delete the copied file. Do not reload.
+
 4. Check:
 
    ```sh
@@ -144,6 +148,7 @@ Run these as an administrator. Nothing here is done by the workflow.
    Everything answers 200 except `/no-such-page/` (404). The last command
    prints 1: the page came from the app. A ported page that silently falls back
    to the static site answers 200 too, so watch for this marker.
+
 5. The AI service must accept the new origin. The defaults in
    `ai/backend/main.salam` include it, but values set on the server win:
 
@@ -153,12 +158,14 @@ Run these as an administrator. Nothing here is done by the workflow.
 
    If either is set, append `,https://en.salamlang.ir`. Then deploy the AI
    service from a branch that has the change.
+
 6. Watch memory for the first days: `docker stats salam-site-en` and
-   `docker inspect -f '{{.RestartCount}}' salam-site-en`. A local run of both
-   containers stayed under 100 MB after about 200 requests. The app does not free
-   everything a server function returns (`docs/design/SERVER.md`), search in
-   particular, so memory can grow with traffic. The limit restarts the
-   container when it is reached.
+   `docker inspect -f '{{.RestartCount}}' salam-site-en`. In a local run the
+   English app used 48 MB after one visit to six kinds of page, 94 MB after 300
+   more visits to the largest package page, and then stayed at 94 MB through 300
+   home page visits and 300 different searches. `docs/design/SERVER.md` lists
+   what the app does not free. The 768 MB limit restarts the container if it is
+   ever reached.
 
 ## Phase 2: move the English address
 
@@ -176,7 +183,7 @@ Only when phase 1 is checked.
    static site then points its language links at the new address. Remove the
    matching `sed` lines from `website/deploy.sh`, which expects the old values.
 3. Publish the redirect pages. The job first checks that
-   https://en.salamlang.ir/ answers:
+   <https://en.salamlang.ir/> answers:
 
    ```sh
    gh workflow run website-deploy.yml --ref website/dsl-redesign -f target=redirects
@@ -186,6 +193,7 @@ Only when phase 1 is checked.
    with a meta refresh and a canonical link to the same path on the new host.
    GitHub Pages cannot send a 301. An unknown old address goes to the new home
    page.
+
 4. `https://salamlang.github.io/` itself has no repository today. To redirect
    it, create the public repository `SalamLang/salamlang.github.io`, write the
    pages and push them to its default branch:
@@ -199,7 +207,7 @@ Only when phase 1 is checked.
 6. Add the new property in the search consoles and submit
    `https://en.salamlang.ir/sitemap.xml`.
 
-## Phase 3: www.salamlang.ir
+## Phase 3: `www.salamlang.ir`
 
 1. Create the static folder and publish both containers:
 
@@ -222,6 +230,7 @@ Only when phase 1 is checked.
    ```
 
    Keep the backup outside the configuration folder.
+
 4. Check the Persian pages as in phase 1.
 5. Remove the old `deploy-fa` and `deploy-en` jobs from the workflow, make the
    `new-site` jobs run on pushes to `main`, and retire `website/deploy.sh`.

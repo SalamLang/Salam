@@ -64,6 +64,10 @@ grep -qx "site.url = $EN_URL" "$en_site" || {
     exit 1
 }
 
+fa_site=$tree/website/content/fa/site.txt
+sed -e 's|^site\.lang_tag = .*$|site.lang_tag = fa|' "$fa_site" >"$work/fa-site.txt"
+cp "$work/fa-site.txt" "$fa_site"
+
 echo "==> static site"
 (cd "$tree" && SALAM_STD="$tree/std" WEBSITE_EXAMPLES=${WEBSITE_EXAMPLES:-skip} sh website/build.sh)
 mkdir -p "$out/static" "$out/website/assets" "$out/website/dist"

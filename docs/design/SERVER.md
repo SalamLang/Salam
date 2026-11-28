@@ -158,8 +158,13 @@ it. `ssrpage.PageDrop` frees a non empty string and ignores literals.
 
 A component variable that holds a server function result
 (`post := Article(slug) as Article`) is evaluated once per component instance
-each time the component renders, in the server and in the browser, so the result
-is fetched and put in the page state once however often the view reads it.
+each time the component renders on the server, so the result is fetched and put
+in the page state once however often the view reads it. In the browser the value
+is kept for as long as the instance lives: the function is called again only when
+one of its arguments or the page address changes, or after a server function has
+been called from an event handler or a timer, which may have changed the data.
+Unrelated state changes reuse the value, including the one that came with the
+page. To fetch again on demand, pass a counter as an argument.
 
 The style cache keeps at most 512 distinct runtime values (valid or not) and
 is emptied when it is full.

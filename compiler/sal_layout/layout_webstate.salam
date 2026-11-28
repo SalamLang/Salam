@@ -891,6 +891,42 @@ func ws_is_render(n: int): bool:
     ret n < g_lo_ws_kind.Len() and g_lo_ws_kind.Get(n) == LI_RENDER
 end
 
+func ws_is_bound(a &: at.Ast, n: int): bool:
+    ret not g_lo_ssr and ws_is_render(n) and
+        li_server_type(a, at.Get(a, g_lo_ws_decl.Get(n)).a) != 0
+end
+
+func ws_has_bound(a &: at.Ast): bool:
+    repeat g_lo_ws_decl.Len() in n:
+        if ws_is_bound(a, n):
+            ret true
+        end
+    end
+    ret false
+end
+
+func ws_stale(lw &: LoLower, a &: at.Ast, inst: int, n: int, slot: str): str:
+    mut call := at.Get(a, at.Get(a, g_lo_ws_decl.Get(n)).a)
+    if call.kind == at.AST_CAST:
+        call = at.Get(a, call.a)
+    end
+    mut s := "salamWsStale(" + co.U64Toa(inst as u64) + ", " + co.U64Toa(n as u64) + ", " + slot
+    repeat call.list.Len() in i:
+        s += ", " + ws_slot(lw, at.Clone(a, call.list.Get(i)))
+    end
+    ret s + ")"
+end
+
+func ws_assign(lw &: LoLower, a &: at.Ast, inst: int, n: int): str:
+    s := ws_name(n) + " = " + ws_slot(
+        lw, at.Clone(a, at.Get(a, g_lo_ws_decl.Get(n)).a)
+    ) + "\n"
+    if not ws_is_bound(a, n):
+        ret s
+    end
+    ret "if " + ws_stale(lw, a, inst, n, "0") + ":\n" + s + "salamWsKept()\nend\n"
+end
+
 func ws_inst_has(inst: int, render: bool): bool:
     repeat g_lo_ws_inst.Len() in n:
         if g_lo_ws_inst.Get(n) == inst and ws_is_render(n) == render:
@@ -909,12 +945,19 @@ func ws_stores(lw &: LoLower, a &: at.Ast, nm: LnNames, inst: int, tn: str, rend
         decl := g_lo_ws_decl.Get(n)
         wn := ws_name(n)
         tmp := "__salam_i_" + co.U64Toa(n as u64)
+        bound := ws_is_bound(a, n)
+        if bound:
+            s += "if " + ws_stale(lw, a, inst, n, tn) + ":\n"
+        end
         s += tmp + " := " + ws_slot(lw, at.Clone(a, at.Get(a, decl).a)) + "\n"
         s += "if " + tn + " < " + wn + "." + nm.len + "():\n"
         s += wn + "[" + tn + "] = " + tmp + "\n"
         s += "else:\n"
         s += wn + "." + nm.push + "(" + tmp + ")\n"
         s += "end\n"
+        if bound:
+            s += "salamWsKept()\nend\n"
+        end
     end
     ret s
 end
@@ -1200,20 +1243,10 @@ func ws_view_source(
     wc.rm_cur.Clear()
     wc.rm_pm.Clear()
     mut body := "mut __salam_h := \"\"\n"
-    if ws_kind(i) == WS_SINGLE:
+    if ws_kind(i) == WS_SINGLE or ws_kind(i) == WS_REGION:
         repeat g_lo_ws_inst.Len() in rn:
             if g_lo_ws_inst.Get(rn) == i and ws_is_render(rn):
-                body += ws_name(rn) + " = " + ws_slot(
-                    lw, at.Clone(a, at.Get(a, g_lo_ws_decl.Get(rn)).a)
-                ) + "\n"
-            end
-        end
-    else ws_kind(i) == WS_REGION:
-        repeat g_lo_ws_inst.Len() in rn:
-            if g_lo_ws_inst.Get(rn) == i and ws_is_render(rn):
-                body += ws_name(rn) + " = " + ws_slot(
-                    lw, at.Clone(a, at.Get(a, g_lo_ws_decl.Get(rn)).a)
-                ) + "\n"
+                body += ws_assign(lw, a, i, rn)
             end
         end
     end
@@ -1527,6 +1560,11 @@ func ws_header(lw &: LoLower, a &: at.Ast, nm: LnNames, count: int, wu: WsUse): 
             t += "    func salamWsSlot(__salam_i: " + nm.t_int + ", __salam_k: " + s + ")\n"
             t += "    func salamWsFresh(): " + nm.t_bool + "\n"
         end
+        if ws_has_bound(a):
+            t += "    func salamWsStale(__salam_i: " + nm.t_int + ", __salam_n: " + nm.t_int +
+                ", __salam_s: " + nm.t_int + ", ...): " + nm.t_bool + "\n"
+            t += "    func salamWsKept()\n"
+        end
         t += "end\n\n"
     end
     if wu.opt:
@@ -1557,10 +1595,7 @@ func ws_header(lw &: LoLower, a &: at.Ast, nm: LnNames, count: int, wu: WsUse): 
         t += "func __salam_init_" + co.U64Toa(i as u64) + "():\n"
         repeat g_lo_ws_inst.Len() in n2:
             if g_lo_ws_inst.Get(n2) == i and ws_init_needs(a, i, n2):
-                decl2 := g_lo_ws_decl.Get(n2)
-                t += "    " + ws_name(n2) + " = " + ws_slot(
-                    lw, at.Clone(a, at.Get(a, decl2).a)
-                ) + "\n"
+                t += ws_assign(lw, a, i, n2)
             end
         end
         t += "end\n\n"
@@ -1963,6 +1998,53 @@ var __salam_pfx_i = -1;
 var __salam_pfx_r = null;
 var __salam_scnt = {};
 var __salam_seen_n = 0;
+var __salam_bound = new Map();
+var __salam_binding = null;
+var __salam_srv = 0;
+function __salam_json(k, v) {
+    if (typeof v === "bigint") {
+        return v.toString() + "n";
+    }
+    return v instanceof Map ? Array.from(v) : v;
+}
+function salamWsStale(i, n, s) {
+    var args = Array.prototype.slice.call(arguments, 3);
+    var here = typeof location === "undefined" ? "" : location.pathname + location.search;
+    var key = here + "\n" + JSON.stringify(args, __salam_json);
+    var id = i + ":" + s, u = __salam_bound.get(id), e = u && u[n];
+    if (e && e.k === key && e.g === __salam_srv) {
+        return false;
+    }
+    if (u) {
+        delete u[n];
+    }
+    __salam_binding = { id: id, n: n, k: key, failed: false };
+    return true;
+}
+function salamWsKept() {
+    var b = __salam_binding;
+    __salam_binding = null;
+    if (!b || b.failed) {
+        return;
+    }
+    var u = __salam_bound.get(b.id);
+    if (!u) {
+        u = {};
+        __salam_bound.set(b.id, u);
+    }
+    u[b.n] = { k: b.k, g: __salam_srv };
+}
+window.__salam_server_called = function () {
+    if (!__salam_binding && !__salam_busy) {
+        __salam_srv++;
+    }
+};
+window.__salam_server_failed = function () {
+    if (__salam_binding) {
+        __salam_binding.failed = true;
+    }
+};
+var __salam_busy = 0;
 function __salam_strip(list) {
     var box = document.createElement("div");
     for (var a = 0; a < list.length; a++) {
@@ -2145,6 +2227,7 @@ function __salam_sweep(r) {
         t.m.forEach(function (e, k) {
             if (t.g !== __salam_gen || e.g !== __salam_gen) {
                 fl.push(e.s);
+                __salam_bound.delete(t.i + ":" + e.s);
                 t.m.delete(k);
             }
         });
@@ -2160,6 +2243,7 @@ function __salam_untab(r) {
         fl = __salam_free[t.i] || (__salam_free[t.i] = []);
         t.m.forEach(function (e) {
             fl.push(e.s);
+            __salam_bound.delete(t.i + ":" + e.s);
         });
     }
     delete __salam_tabs[r];
@@ -2175,6 +2259,7 @@ function __salam_drop(prefix, keep) {
     for (var g = 0; g < gone.length; g++) {
         var fk = gone[g], e = __salam_slots.get(fk), dk = fk.slice(0, fk.indexOf("/"));
         (__salam_free[e.i] || (__salam_free[e.i] = [])).push(e.s);
+        __salam_bound.delete(e.i + ":" + e.s);
         __salam_slots.delete(fk);
         if (__salam_scnt[dk]) {
             __salam_scnt[dk]--;
@@ -2188,6 +2273,7 @@ function __salam_release(j) {
     delete __salam_rows[j];
     delete __salam_marks[j];
     delete __salam_cur[j];
+    __salam_bound.delete(j + ":0");
 }
 function __salam_cleanup(n) {
     // lifecycle:unmount/cleanup placeholder for removed DOM regions keyed by salam markers.
@@ -3341,6 +3427,7 @@ function __salam_render(i, fresh) {
     __salam_rowbuf = [];
     __salam_rowdep = 0;
     __salam_gen++;
+    __salam_busy++;
     try {
         html = String(__salam_views[i]() || "");
         __salam_sweep(__salam_rendering);
@@ -3350,6 +3437,8 @@ function __salam_render(i, fresh) {
         }
         html = "";
     } finally {
+        __salam_busy--;
+        __salam_binding = null;
         if (__salam_seen_n !== (__salam_scnt[__salam_rendering] || 0)) {
             __salam_drop(__salam_rendering + "/", __salam_seen);
         }

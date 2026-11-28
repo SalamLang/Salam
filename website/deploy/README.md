@@ -30,7 +30,9 @@ workflow jobs keep publishing them.
 English one at the root of <https://en.salamlang.ir>. The sitemap, robots.txt,
 `blog/atom.xml`, `llms.txt`, `llms-full.txt`, `site.webmanifest`, the icons,
 the social images and the search index come from that build and are copied into
-the app's `public/` folder. Nothing generated is committed.
+the app's `public/` folder. The live previews of the lessons are built there by
+`website/app/previews.sh`, a few minutes per language. Nothing generated is
+committed.
 
 Build a release on your own machine (Linux, with a C compiler):
 

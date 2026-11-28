@@ -31,6 +31,7 @@ mut g_lo_routes_on := false
 mut g_lo_routes_head := false
 mut g_lo_routes_hash := false
 mut g_lo_routes_base := ""
+mut g_lo_routes_slash := false
 mut g_lo_routes_web := false
 mut g_lo_routes_home_static := false
 mut g_lo_routes_static := Vector {} as Vector<str>
@@ -67,6 +68,7 @@ struct LoRouteNames:
     pub is_int_f: str = "IsInt"
     pub split_f: str = "SplitUrl"
     pub norm_f: str = "Normalize"
+    pub slash_f: str = "Slash"
     pub resolve_f: str = "Resolve"
     pub query_f: str = "Query"
     pub new_hist_f: str = "NewHistory"
@@ -105,6 +107,7 @@ func lo_rt_names(pack: lp.Langpack): LoRouteNames:
     n.is_int_f = "عدد صحیح است"
     n.split_f = "جداسازی نشانی"
     n.norm_f = "یکسان سازی"
+    n.slash_f = "اسلش پایانی"
     n.resolve_f = "حل نشانی"
     n.query_f = "مقدار پرسمان"
     n.new_hist_f = "تاریخچه جدید"
@@ -292,6 +295,21 @@ func lo_rt_is_outlet(name: str): bool:
     ret str.Equals(name, "Outlet") or str.Equals(name, "outlet") or str.Equals(name, "نمای مسیر")
 end
 
+func lo_rt_call1(a &: at.Ast, fname: str, arg: int): int:
+    callee := at.NewNode(a, at.AST_IDENTIFIER)
+    copy_span(a, callee, arg)
+    at.SetName(a, callee, fname)
+    call := at.NewNode(a, at.AST_CALL)
+    copy_span(a, call, arg)
+    mut args := Vector {} as Vector<int>
+    args.Push(arg)
+    mut n := at.Get(a, call)
+    n.a = callee
+    n.list = args
+    at.Put(a, call, n)
+    ret call
+end
+
 func lo_rt_href_expr(a &: at.Ast, val: int): int:
     if not g_lo_routes_web:
         ret val
@@ -300,21 +318,26 @@ func lo_rt_href_expr(a &: at.Ast, val: int): int:
     if lit.kind == at.AST_LITERAL and lit.value_kind == tok.TV_STRING:
         target := lit.value_str
         if str.StartsWith(target, "/") or str.StartsWith(target, "?"):
-            ret mk_str(a, nav.Href(g_lo_routes_hash, g_lo_routes_base, target), val)
+            slashed := g_lo_routes_slash ? nav.Slash(target) : target
+            ret mk_str(a, nav.Href(g_lo_routes_hash, g_lo_routes_base, slashed), val)
         end
         ret val
     end
     if g_lo_routes_hash:
         ret lo_cat(a, mk_str(a, "#", val), val, val)
     end
+    mut path := val
+    if g_lo_routes_slash:
+        path = lo_rt_call1(a, "__salam_route_href", val)
+    end
     if g_lo_routes_base.Len() > 0:
         mut b := g_lo_routes_base
         if str.EndsWith(b, "/"):
             b = str.Substr(b, 0, b.Len() - 1)
         end
-        ret lo_cat(a, mk_str(a, b, val), val, val)
+        ret lo_cat(a, mk_str(a, b, val), path, val)
     end
-    ret val
+    ret path
 end
 
 func lo_rt_nav_member(name: str): str:
@@ -811,8 +834,16 @@ func lo_rt_glue_source(nm: LoRouteNames): str:
     t += "    " + r + " = " + rt + " { " + nm.path + " = __salam_p" + nm.sep + nm.query +
         " = __salam_q" + nm.sep + nm.pattern + " = " + r + "." + nm.pattern + " }\n"
     t += "    __salam_pat := __salam_route_pick(__salam_p)\n"
-    t += "    __salam_out = __salam_q." + nm.len +
-        "() > 0 ? __salam_p + \"?\" + __salam_q : __salam_p\n"
+    mut shown := "__salam_p"
+    if g_lo_routes_slash:
+        shown = "__salam_sp"
+        t += "    __salam_sp := " + nm.pkg + "." + nm.slash_f + "(__salam_p)\n"
+    end
+    t += "    __salam_out = __salam_q." + nm.len + "() > 0 ? " + shown + " + \"?\" + __salam_q : " +
+        shown + "\n"
+    if g_lo_routes_slash and g_lo_ssr:
+        t += "    if __salam_q." + nm.len + "() > 0:\n        salamWsDrop(__salam_sp)\n    end\n"
+    end
     t += "    ret " + rt + " { " + nm.path + " = __salam_p" + nm.sep + nm.query + " = __salam_q" +
         nm.sep + nm.pattern + " = __salam_pat }\n"
     t += "end\n\n"
@@ -833,8 +864,12 @@ func lo_rt_glue_source(nm: LoRouteNames): str:
         t += "    salamRouteTitle(__salam_route_title(" + r + "." + nm.pattern + nm.sep + r + "." +
             nm.path + "))\n"
         if g_lo_ssr:
-            t += "    if __salam_next." + nm.query + "." + nm.len + "() > 0:\n"
-            t += "        salamWsDrop(__salam_url)\n    end\n"
+            if g_lo_routes_slash:
+                t += "    salamWsDrop(__salam_url)\n"
+            else:
+                t += "    if __salam_next." + nm.query + "." + nm.len + "() > 0:\n"
+                t += "        salamWsDrop(__salam_url)\n    end\n"
+            end
         end
     else:
         t += "    if __salam_how == 0:\n"
@@ -877,6 +912,11 @@ func lo_rt_glue_source(nm: LoRouteNames): str:
         t += "        __salam_route_set(" + nm.pkg + "." + nm.current_f + "(__salam_hist)" +
             nm.sep + "2)\n"
         t += "    end\nend\n\n"
+    end
+    if g_lo_routes_slash:
+        t += "func __salam_route_href(__salam_h: " + s + "): " + s + ":\n"
+        t += "    ret " + lo_rt_keep(nm.pkg + "." + nm.slash_f + "(__salam_h)") + "\n"
+        t += "end\n\n"
     end
     t += "func " + nm.route_param + "(__salam_n: " + s + "): " + s + ":\n"
     t += "    __salam_pt := " + r + "." + nm.pattern + "\n"
@@ -1049,7 +1089,7 @@ func lo_rt_imports_nav(a &: at.Ast, prog: int, nm: LoRouteNames): bool:
     ret false
 end
 
-func lo_rt_setting(log: lg.Logger, a &: at.Ast, c: int): int:
+func lo_rt_setting(log: lg.Logger, a &: at.Ast, prog: int, c: int): int:
     cn := at.Get(a, c)
     v := lo_rt_lit(a, cn.a)
     if str.Equals(cn.name, "mode"):
@@ -1085,12 +1125,25 @@ func lo_rt_setting(log: lg.Logger, a &: at.Ast, c: int): int:
         if str.Equals(g_lo_routes_base, "/"):
             g_lo_routes_base = ""
         end
+    else str.Equals(cn.name, "slash"):
+        mut slashed := false
+        if not lo_rt_const_bool(a, prog, cn.a, slashed, 0):
+            lo_rt_error(
+                log,
+                a,
+                c,
+                i18.Tr("write trailing slash = true or trailing slash = false"),
+                i18.Tr("E264: unknown routes setting value")
+            )
+            ret 1
+        end
+        g_lo_routes_slash = slashed
     else:
         lo_rt_error(
             log,
             a,
             c,
-            i18.Tr("the page block takes mode and base"),
+            i18.Tr("the page block takes mode, base and trailing slash"),
             co.Format1(i18.Tr("E264: unknown routes setting '%s'"), co.ArgStr(cn.name))
         )
         ret 1
@@ -1462,6 +1515,7 @@ pub func LowerRoutes(
     g_lo_routes_head = false
     g_lo_routes_hash = false
     g_lo_routes_base = ""
+    g_lo_routes_slash = false
     g_lo_routes_web = web
     g_lo_routes_home_static = false
     g_lo_routes_static.Clear()
@@ -1482,7 +1536,7 @@ pub func LowerRoutes(
         g_lo_routes_on = true
         anchor = lb
         errs += lo_pg_collect(log, pack, ct, a, lb, base_dir, pdir, routes, exprs)
-        errs += lo_pg_page_settings(log, a, lb)
+        errs += lo_pg_page_settings(log, a, prog, lb)
         mut known := Vector {} as Vector<str>
         defer known.Free()
         each fp in g_lo_pg_prog:
@@ -1600,9 +1654,10 @@ pub func RouteRuntime(set_fn: str, check_fn: str): str:
         b = str.Substr(b, 0, b.Len() - 1)
     end
     hash := g_lo_routes_hash ? "true" : "false"
+    slash := g_lo_routes_slash and not g_lo_routes_hash ? "true" : "false"
     quoted := str.Replace(lo_rt_quote(b), "<", "\\u003c")
     mut t := "var __salam_rt_hash = " + hash + ", __salam_rt_base = " + quoted +
-        ", __salam_rt_last = null;\n"
+        ", __salam_rt_slash = " + slash + ", __salam_rt_last = null;\n"
     t += `function __salam_rt_dec(s) {
     return String(s).split(/(%(?:2[fF]|25|26|3[dD]|23|3[fF]|2[bB]))/).map(function (part, i) {
         if (i % 2) {
@@ -1689,11 +1744,15 @@ function __salam_rt_arrive(e) {
 function __salam_rt_doc(u) {
     return !__salam_rt_hash || (u.pathname === location.pathname && u.search === location.search);
 }
-function __salam_rt_mark() {
-    var cur = __salam_rt_here(), q = cur.indexOf("?");
+function __salam_rt_bare(p) {
+    var q = p.indexOf("?");
     if (q >= 0) {
-        cur = cur.slice(0, q);
+        p = p.slice(0, q);
     }
+    return __salam_rt_slash && p.length > 1 && p.charAt(p.length - 1) === "/" ? p.slice(0, -1) : p;
+}
+function __salam_rt_mark() {
+    var cur = __salam_rt_bare(__salam_rt_here());
     var links = document.querySelectorAll("a[href]");
     for (var i = 0; i < links.length; i++) {
         var a = links[i], u = null;
@@ -1702,10 +1761,7 @@ function __salam_rt_mark() {
         } catch (x) {
         }
         var p = u && u.origin === location.origin && __salam_rt_doc(u) ? __salam_rt_app(u.pathname, "", u.hash) : null;
-        if (p !== null && p.indexOf("?") >= 0) {
-            p = p.slice(0, p.indexOf("?"));
-        }
-        if (p !== null && __salam_rt_dec(p) === cur && (__salam_rt_hash ? u.hash.length > 1 : true)) {
+        if (p !== null && (__salam_rt_hash ? u.hash.length > 1 : !u.hash) && __salam_rt_bare(__salam_rt_dec(p)) === cur) {
             a.setAttribute("aria-current", "page");
         } else if (a.getAttribute("aria-current") === "page") {
             a.removeAttribute("aria-current");

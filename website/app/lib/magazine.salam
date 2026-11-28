@@ -1,0 +1,330 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package magazine
+
+import fs.dir
+import io
+import str
+import encoding.markdown
+
+include words "words.salam"
+
+pub struct Summary:
+    pub slug: str = ""
+    pub href: str = ""
+    pub title: str = ""
+    pub summary: str = ""
+    pub category: str = ""
+    pub date: str = ""
+end
+
+pub struct Group:
+    pub id: str = ""
+    pub title: str = ""
+    pub lead: str = ""
+    pub posts: Vector<Summary> = Vector {} as Vector<Summary>
+end
+
+pub struct Index:
+    pub title: str = ""
+    pub description: str = ""
+    pub eyebrow: str = ""
+    pub heading: str = ""
+    pub lead: str = ""
+    pub more: str = ""
+    pub groups: Vector<Group> = Vector {} as Vector<Group>
+end
+
+pub struct Cell:
+    pub spans: Vector<markdown.Span> = Vector {} as Vector<markdown.Span>
+end
+
+pub struct Row:
+    pub header: bool = false
+    pub cells: Vector<Cell> = Vector {} as Vector<Cell>
+end
+
+pub struct Piece:
+    pub key: int = 0
+    pub kind: str = ""
+    pub level: int = 0
+    pub anchor: str = ""
+    pub text: str = ""
+    pub language: str = ""
+    pub marker: str = ""
+    pub indent: int = 0
+    pub quoted: bool = false
+    pub spans: Vector<markdown.Span> = Vector {} as Vector<markdown.Span>
+    pub rows: Vector<Row> = Vector {} as Vector<Row>
+end
+
+pub struct Article:
+    pub found: bool = false
+    pub title: str = ""
+    pub description: str = ""
+    pub summary: str = ""
+    pub category: str = ""
+    pub date: str = ""
+    pub author: str = ""
+    pub home_label: str = ""
+    pub magazine_label: str = ""
+    pub toc_title: str = ""
+    pub toc: Vector<Summary> = Vector {} as Vector<Summary>
+    pub pieces: Vector<Piece> = Vector {} as Vector<Piece>
+    pub related_title: str = ""
+    pub related: Vector<Summary> = Vector {} as Vector<Summary>
+    pub missing_heading: str = ""
+    pub missing_text: str = ""
+end
+
+struct List:
+    pub marker: bool = false
+    pub depth: int = 0
+    pub next: int = 1
+end
+
+func T(key: str): str:
+    ret words.Get(key)
+end
+
+func blog_folder(root: str): str:
+    ret root + "/blog"
+end
+
+func slug_of(name: str): str:
+    base := str.TrimSuffix(name, ".md")
+    at := base.Find("-")
+    ret at < 0 ? base : base.Substr(at + 1, base.Len() - at - 1)
+end
+
+func file_of(root: str, slug: str): str:
+    each name in dir.ListFiles(blog_folder(root)):
+        if str.EndsWith(name, ".md") and slug_of(name) == slug:
+            ret blog_folder(root) + "/" + name
+        end
+    end
+    ret ""
+end
+
+func head_value(source: str, key: str): str:
+    each line in str.Split(source, "\n"):
+        if str.StartsWith(line, key + ": "):
+            ret str.Clone(str.Trim(line.Substr(key.Len() + 2, line.Len() - key.Len() - 2)))
+        end
+    end
+    ret ""
+end
+
+func summary_of(source: str, slug: str): Summary:
+    ret Summary {
+        slug = str.Clone(slug),
+        href = "/blog/" + slug + "/",
+        title = head_value(source, "title"),
+        summary = head_value(source, "summary"),
+        category = head_value(source, "category"),
+        date = head_value(source, "date")
+    }
+end
+
+func all_posts(root: str): Vector<Summary>:
+    mut names := dir.ListFiles(blog_folder(root))
+    mut out := Vector {} as Vector<Summary>
+    each name in names:
+        if str.EndsWith(name, ".md"):
+            source := io.ReadFile(blog_folder(root) + "/" + name)
+            out.Push(summary_of(source, slug_of(name)))
+        end
+    end
+    ret out
+end
+
+func is_list(lists: Vector<List>, depth: int): int:
+    mut found := -1
+    repeat lists.Len() in i:
+        if lists.Get(i).depth < depth:
+            found = i
+        end
+    end
+    ret found
+end
+
+func pieces_of(blocks: Vector<markdown.Block>): Vector<Piece>:
+    mut out := Vector {} as Vector<Piece>
+    mut lists := Vector {} as Vector<List>
+    mut quote_depth := -1
+    mut marker := ""
+    mut indent := 0
+    mut table := -1
+    mut row := -1
+    each block in blocks:
+        until lists.Len() > 0 and lists.Get(lists.Len() - 1).depth >= block.depth:
+            _gone := lists.Pop()
+        end
+        if quote_depth >= 0 and block.depth <= quote_depth:
+            quote_depth = -1
+        end
+        kind := block.kind
+        if kind == "front_matter" or kind == "html":
+            continue
+        end
+        if kind == "quote" or kind == "alert":
+            quote_depth = block.depth
+            continue
+        end
+        if kind == "list":
+            lists.Push(
+                List {
+                    marker = block.ordered,
+                    depth = block.depth,
+                    next = block.number > 0 ? block.number : 1
+                }
+            )
+            continue
+        end
+        if kind == "item":
+            at := is_list(lists, block.depth)
+            marker = "•"
+            indent = lists.Len() - 1
+            if at >= 0:
+                mut holder := lists.Get(at)
+                if holder.marker:
+                    marker = str.FromInt(holder.next as i64) + "."
+                    holder.next++
+                    lists.Set(at, holder)
+                end
+            end
+            continue
+        end
+        if kind == "table":
+            out.Push(Piece { key = out.Len(), kind = "table" })
+            table = out.Len() - 1
+            continue
+        end
+        if kind == "row":
+            if table >= 0:
+                mut holder := out.Get(table)
+                holder.rows.Push(Row { header = block.header })
+                out.Set(table, holder)
+                row = holder.rows.Len() - 1
+            end
+            continue
+        end
+        if kind == "cell":
+            if table >= 0 and row >= 0:
+                mut holder := out.Get(table)
+                mut line := holder.rows.Get(row)
+                line.cells.Push(Cell { spans = block.spans })
+                holder.rows.Set(row, line)
+                out.Set(table, holder)
+            end
+            continue
+        end
+        mut piece := Piece {
+            key = out.Len(),
+            kind = str.Clone(kind),
+            level = block.level,
+            anchor = str.Clone(block.id),
+            text = str.Clone(block.text),
+            language = str.Clone(block.language),
+            quoted = quote_depth >= 0,
+            spans = block.spans
+        }
+        if lists.Len() > 0:
+            piece.indent = lists.Len()
+            if marker.Len() > 0:
+                piece.marker = str.Clone(marker)
+                piece.indent = indent + 1
+                marker = ""
+            end
+        end
+        out.Push(piece)
+    end
+    ret out
+end
+
+func category_label(category: str): str:
+    ret T("blog.cat." + category)
+end
+
+pub func LoadIndex(root: str): Index:
+    words.Open(root)
+    mut index := Index {
+        title = T("blog.title"),
+        description = T("blog.description"),
+        eyebrow = T("blog.eyebrow"),
+        heading = T("blog.heading"),
+        lead = T("blog.lead"),
+        more = T("blog.read_more")
+    }
+    posts := all_posts(root)
+    each id in str.Split(T("blog.categories"), " "):
+        mut group := Group {
+            id = str.Clone(id),
+            title = category_label(id),
+            lead = T("blog.cat." + id + "_lead")
+        }
+        each post in posts:
+            if post.category == id:
+                group.posts.Push(post)
+            end
+        end
+        index.groups.Push(group)
+    end
+    ret index
+end
+
+pub func Known(root: str, slug: str): bool:
+    ret file_of(root, slug).Len() > 0
+end
+
+pub func LoadArticle(root: str, slug: str): Article:
+    words.Open(root)
+    mut article := Article {
+        home_label = T("nav.home"),
+        magazine_label = T("nav.blog"),
+        author = T("blog.by"),
+        toc_title = T("blog.toc"),
+        related_title = T("blog.related"),
+        missing_heading = T("404.heading"),
+        missing_text = T("404.text")
+    }
+    path := file_of(root, slug)
+    if path.Len() == 0:
+        article.title = T("404.title")
+        ret article
+    end
+    source := io.ReadFile(path)
+    blocks := markdown.ToBlocks(source)
+    article.found = true
+    article.title = head_value(source, "title")
+    article.description = head_value(source, "description")
+    article.summary = head_value(source, "summary")
+    article.category = category_label(head_value(source, "category"))
+    article.date = head_value(source, "date")
+    article.pieces = pieces_of(blocks)
+    each block in blocks:
+        if block.kind == "heading" and block.level == 2:
+            article.toc.Push(
+                Summary { href = "#" + block.id, title = str.Clone(block.text) }
+            )
+        end
+    end
+    wanted := head_value(source, "category")
+    each post in all_posts(root):
+        if post.category == wanted and post.slug != slug and article.related.Len() < 3:
+            article.related.Push(post)
+        end
+    end
+    ret article
+end

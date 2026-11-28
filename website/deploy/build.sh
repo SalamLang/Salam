@@ -73,6 +73,8 @@ cp -R "$tree/website/dist/api" "$out/website/dist/api"
 cp -R "$tree/website/content" "$out/website/content"
 cp -R "$tree/website/assets/img" "$out/website/assets/img"
 cp "$tree/VERSION" "$out/VERSION"
+mkdir -p "$out/extensions/tree-sitter-salam"
+cp "$tree/extensions/tree-sitter-salam/keywords.json" "$out/extensions/tree-sitter-salam/"
 
 : >"$out/site.env"
 for name in SITE_RELEASE_VERSION SITE_AGENT_TAG SITE_AGENT_VERSION SITE_ANDROID_TAG SITE_ANDROID_VERSION; do
@@ -114,8 +116,8 @@ app() {
         mkdir -p "$(dirname "$public/$file")"
         cp "$static/$file" "$public/$file"
     done
-    mkdir -p "$public/assets"
-    cp -R "$static/assets/img" "$public/assets/img"
+    rm -rf "$public/assets"
+    cp -R "$static/assets" "$public/assets"
 }
 
 app en ltr "$FA_URL/" "فارسی"

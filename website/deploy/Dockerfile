@@ -5,6 +5,7 @@ WORKDIR /srv/site
 COPY ${SITE_LANG}/server ./server
 COPY ${SITE_LANG}/public ./public
 COPY website ./website
+COPY extensions ./extensions
 COPY VERSION site.env ./
 RUN chmod 755 server
 USER salam

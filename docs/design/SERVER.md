@@ -156,7 +156,7 @@ only, so clone one that must outlive it. A function call endpoint frees the raw
 argument text, and a `str` argument unless the server function keeps or returns
 it. `ssrpage.PageDrop` frees a non empty string and ignores literals.
 
-The style cache keeps at most 512 distinct run time values (valid or not) and
+The style cache keeps at most 512 distinct runtime values (valid or not) and
 is emptied when it is full.
 
 Not freed:
@@ -170,7 +170,7 @@ Not freed:
   such data once and return the stored value when memory has to stay flat.
 - A never written component variable that holds a server function result is
   evaluated at every place it is used.
-- `std/gui/style` keeps some memory each time it parses a run time style value
+- `std/gui/style` keeps some memory each time it parses a runtime style value
   that is not in the cache: about 80 bytes for a valid value and 600 bytes for
   an invalid one. A style value taken from request data therefore still grows
   memory with the number of distinct values seen.

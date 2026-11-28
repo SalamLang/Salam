@@ -14,9 +14,11 @@
 package course
 
 import encoding.markdown
+import env
 import fs
 import fs.dir
 import io
+import os
 import str
 import sync
 
@@ -29,6 +31,7 @@ mut ITEMS := Vector {} as Vector<Item>
 mut FILES := Vector {} as Vector<str>
 mut OUTLINES := Vector {} as Vector<Outline>
 mut LESSONS := HashMap {} as HashMap<str, Lesson>
+mut ABSENT := Vector {} as Vector<Lesson>
 
 pub struct Item:
     pub slug: str = ""
@@ -268,7 +271,28 @@ func meta_piece(key: int, text: str): magazine.Piece:
     ret piece
 end
 
-func example_piece(root: str, key: int, name: str): magazine.Piece:
+func preview_folder(): str:
+    given := env.Get("SITE_PREVIEWS")
+    if given.Len() > 0:
+        ret given
+    end
+    program := os.Args().Get(0)
+    at := str.LastIndex(program, "/")
+    ret (at < 0 ? "." : program.Substr(0, at)) + "/public/previews"
+end
+
+func add_preview(piece &: magazine.Piece, lang: str, name: str):
+    file := lang + "-" + name + ".html"
+    path := preview_folder() + "/" + file
+    if not fs.Exists(path):
+        ret
+    end
+    piece.preview = "/previews/" + file
+    piece.preview_label = T("code.preview")
+    piece.preview_height = str.Contains(io.ReadFile(path), "<dialog") ? 440 : 320
+end
+
+func example_piece(root: str, lang: str, key: int, name: str): magazine.Piece:
     base := root + "/examples/" + name
     mut piece := magazine.CodePiece(key, str.TrimRight(io.ReadFile(base + ".salam")), "salam")
     piece.name = name + ".salam"
@@ -278,10 +302,13 @@ func example_piece(root: str, key: int, name: str): magazine.Piece:
         piece.output = str.TrimRight(io.ReadFile(base + ".sample"))
     end
     piece.output_label = T("code.output")
+    if piece.output == "":
+        add_preview(piece, lang, name)
+    end
     ret piece
 end
 
-func lesson_pieces(root: str, blocks: Vector<markdown.Block>): Vector<magazine.Piece>:
+func lesson_pieces(root: str, lang: str, blocks: Vector<markdown.Block>): Vector<magazine.Piece>:
     mut out := magazine.PiecesOf(blocks)
     repeat out.Len() in i:
         piece := out.Get(i)
@@ -290,7 +317,7 @@ func lesson_pieces(root: str, blocks: Vector<markdown.Block>): Vector<magazine.P
         else piece.kind == "paragraph" and str.StartsWith(piece.text, "{{example.") and
             str.EndsWith(piece.text, "}}"):
             name := piece.text.Substr(10, piece.text.Len() - 12)
-            out.Set(i, example_piece(root, piece.key, name))
+            out.Set(i, example_piece(root, lang, piece.key, name))
         end
     end
     ret out
@@ -335,7 +362,7 @@ func build_lesson(root: str, lang: str, at: int): Lesson:
             digits(ITEMS.Len()) + " · " + item.part,
         lead = inline_spans(value(head, "lead")),
         toc_title = T("learn.toc"),
-        pieces = lesson_pieces(root, blocks),
+        pieces = lesson_pieces(root, lang, blocks),
         steps_label = T("learn.steps_label"),
         previous_label = T("learn.prev_label"),
         next_label = T("learn.next_label")
@@ -368,7 +395,10 @@ pub func LoadLesson(root: str, lang: str, path: str): Lesson:
     at := find(str.Trim(str.TrimSuffix(path, "/")))
     mut lesson := Lesson {}
     if at < 0:
-        lesson = missing()
+        if ABSENT.Len() == 0:
+            ABSENT.Push(missing())
+        end
+        lesson = ABSENT.Get(0)
     else:
         slug := ITEMS.Get(at).slug
         if not LESSONS.Has(slug):

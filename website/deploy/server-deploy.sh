@@ -38,17 +38,17 @@ die() {
     exit 1
 }
 
-[ -f "$here/VERSION" ] || die "no release next to this script"
-tag=$(cat "$here/VERSION")
+[ -f "$here/RELEASE" ] || die "no release next to this script"
+tag=$(cat "$here/RELEASE")
 command -v docker >/dev/null 2>&1 || die "docker is not available to this user"
 command -v rsync >/dev/null 2>&1 || die "rsync is not installed"
 docker network inspect "${SITE_NETWORK:-nginx_default}" >/dev/null 2>&1 ||
     die "Docker network '${SITE_NETWORK:-nginx_default}' does not exist"
 
+mkdir -p "$base"
 exec 9>"$base/deploy.lock"
 flock 9
 
-mkdir -p "$base"
 cp "$here/compose.yml" "$base/compose.yml"
 
 compose() {
@@ -80,12 +80,12 @@ check() {
         echo "site deploy: $1 did not become healthy" >&2
         return 1
     }
-    for path in / /community /blog /search; do
-        renders "$1" "$path" || {
+    while read -r path; do
+        renders "$1" "$path" </dev/null || {
             echo "site deploy: $1 does not render $path" >&2
             return 1
         }
-    done
+    done <"$here/routes"
 }
 
 for lang in $sites; do

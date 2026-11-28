@@ -5,7 +5,10 @@
 #
 #   OUT_DIR/en, OUT_DIR/fa   the server rendered app (server and public/)
 #   OUT_DIR/static/en, fa    the static site nginx falls back to
-#   OUT_DIR/content, api     what the app reads at run time
+#   OUT_DIR/website, VERSION what the app reads at run time, laid out as in
+#                            the repository (content, images, API JSON)
+#   OUT_DIR/site.env         the release numbers the pages show
+#   OUT_DIR/routes           the pages server-deploy.sh checks
 #   OUT_DIR/Dockerfile ...   everything server-deploy.sh needs
 #
 # It builds the committed HEAD, so the working tree is never touched.
@@ -13,6 +16,9 @@
 # Env:
 #   SALAM     compiler built from this checkout (default ./salam)
 #   EN_URL    public address of the English site (default https://en.salamlang.ir)
+#   SITE_RELEASE_VERSION, SITE_AGENT_TAG, SITE_AGENT_VERSION,
+#   SITE_ANDROID_TAG, SITE_ANDROID_VERSION
+#             the published releases the download links point at
 
 set -eu
 
@@ -60,11 +66,33 @@ grep -qx "site.url = $EN_URL" "$en_site" || {
 
 echo "==> static site"
 (cd "$tree" && SALAM_STD="$tree/std" WEBSITE_EXAMPLES=${WEBSITE_EXAMPLES:-skip} sh website/build.sh)
-mkdir -p "$out/static" "$out/api"
+mkdir -p "$out/static" "$out/website/assets" "$out/website/dist"
 cp -R "$tree/website/dist/en" "$out/static/en"
 cp -R "$tree/website/dist/fa" "$out/static/fa"
-cp -R "$tree/website/dist/api/." "$out/api/"
-cp -R "$tree/website/content" "$out/content"
+cp -R "$tree/website/dist/api" "$out/website/dist/api"
+cp -R "$tree/website/content" "$out/website/content"
+cp -R "$tree/website/assets/img" "$out/website/assets/img"
+cp "$tree/VERSION" "$out/VERSION"
+
+: >"$out/site.env"
+for name in SITE_RELEASE_VERSION SITE_AGENT_TAG SITE_AGENT_VERSION SITE_ANDROID_TAG SITE_ANDROID_VERSION; do
+    eval "value=\${$name:-}"
+    case $value in
+    *[!A-Za-z0-9._-]*)
+        echo "deploy build: $name has an unexpected value" >&2
+        exit 1
+        ;;
+    esac
+    [ -z "$value" ] || printf '%s=%s\n' "$name" "$value" >>"$out/site.env"
+done
+
+(cd "$tree/website/app/pages" && find . -name '*.salam' ! -name '_*' ! -path '*\[*') |
+    sed -e 's|^\./|/|' -e 's|\.salam$||' -e 's|/index$|/|' -e 's|\(.\)/$|\1|' |
+    LC_ALL=C sort >"$out/routes"
+grep -qx / "$out/routes" || {
+    echo "deploy build: no home page among the routes" >&2
+    exit 1
+}
 
 app() {
     lang=$1
@@ -96,6 +124,6 @@ app fa rtl "$EN_URL/" "English"
 deploy=$tree/website/deploy
 cp "$deploy/Dockerfile" "$deploy/compose.yml" "$deploy/server-deploy.sh" "$out/"
 cp -R "$deploy/nginx" "$out/nginx"
-git -C "$root" rev-parse --short=12 HEAD >"$out/VERSION"
+git -C "$root" rev-parse --short=12 HEAD >"$out/RELEASE"
 
-echo "==> release $(cat "$out/VERSION") is in $out"
+echo "==> release $(cat "$out/RELEASE") is in $out"

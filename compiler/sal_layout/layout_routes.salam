@@ -45,6 +45,7 @@ struct LoRoute:
     pub comp: str = ""
     pub node: int = 0
     pub gs: Vector<int> = Vector {}
+    pub own: int = -1
     pub lay: str = ""
     pub title: int = -1
     pub rank: int = 0
@@ -532,7 +533,28 @@ func lo_rt_keep(expr: str): str:
     ret expr
 end
 
-func lo_rt_pick_source(nm: LoRouteNames, routes: Vector<LoRoute>, a &: at.Ast, prog: int): str:
+func lo_rt_guard_params(r: LoRoute, a &: at.Ast, prog: int, exprs: Vector<int>): Vector<int>:
+    mut found := Vector {} as Vector<int>
+    cdef := lo_rt_find_comp(a, prog, r.comp)
+    if cdef == 0 or r.own < 0:
+        ret found
+    end
+    names := lo_rt_pattern_params(r.pattern)
+    repeat at.ChildCount(a, cdef) in pi:
+        pid := at.Child(a, cdef, pi)
+        pn := at.Get(a, pid)
+        if pn.kind == at.AST_PARAM and lo_rt_has(names, pn.name) and lo_rt_uses(
+            a, exprs.Get(r.own), pn.name
+        ):
+            found.Push(pid)
+        end
+    end
+    ret found
+end
+
+func lo_rt_pick_source(
+    nm: LoRouteNames, routes: Vector<LoRoute>, a &: at.Ast, prog: int, exprs: Vector<int>
+): str:
     s := nm.t_str
     mut t := "func __salam_route_pick(__salam_p: " + s + "): " + s + ":\n"
     each r in routes:
@@ -566,6 +588,20 @@ func lo_rt_pick_source(nm: LoRouteNames, routes: Vector<LoRoute>, a &: at.Ast, p
         mut ind := "        "
         mut opened := 0
         each gi in r.gs:
+            if gi == r.own:
+                used := lo_rt_guard_params(r, a, prog, exprs)
+                q2 := lo_rt_quote(r.pattern)
+                each pid in used:
+                    pn := at.Get(a, pid)
+                    tn := pn.ty != 0 ? at.Get(a, pn.ty).name : ""
+                    pf := lo_rt_is_int_type(tn) ? nm.param_int_f : nm.param_f
+                    pc := nm.pkg + "." + pf + "(" + q2 + nm.sep + "__salam_p" + nm.sep +
+                        lo_rt_quote(pn.name) + ")"
+                    t += ind + pn.name + " := " + (
+                        str.Equals(pf, nm.param_f) ? lo_rt_keep(pc) : pc
+                    ) + "\n"
+                end
+            end
             t += ind + "if __salam_rx_" + co.I64Toa(gi as i64) + ":\n"
             ind += "    "
             opened++
@@ -638,14 +674,17 @@ func lo_rt_title_source(
     ret t
 end
 
-func lo_rt_outlet_source(nm: LoRouteNames, routes: Vector<LoRoute>, a &: at.Ast, prog: int): str:
+func lo_rt_outlet_source(
+    nm: LoRouteNames, routes: Vector<LoRoute>, a &: at.Ast, prog: int, exprs: Vector<int>
+): str:
     mut t := "component __salam_outlet:\n"
     mut first := true
     each r in routes:
         q := lo_rt_quote(r.pattern)
         mut base_cond := nm.route + "." + nm.pattern + " == " + q
+        bound := lo_rt_guard_params(r, a, prog, exprs)
         each gi in r.gs:
-            if gi >= 0:
+            if gi >= 0 and not (gi == r.own and bound.Len() > 0):
                 base_cond += " and (__salam_rx_" + co.I64Toa(gi as i64) + ")"
             end
         end
@@ -1504,10 +1543,10 @@ pub func LowerRoutes(
     end
     g_lo_routes_home_static = str.Equals(home, "/")
     mut text := lo_rt_header_source(nm, not lo_rt_imports_nav(a, prog, nm), home)
-    text += lo_rt_pick_source(nm, routes, a, prog)
+    text += lo_rt_pick_source(nm, routes, a, prog, exprs)
     text += lo_rt_title_source(nm, routes, a, prog, exprs)
     text += lo_rt_glue_source(nm)
-    text += lo_rt_outlet_source(nm, routes, a, prog)
+    text += lo_rt_outlet_source(nm, routes, a, prog, exprs)
     if nm.fa:
         text = ln_to_fa(text, pack)
     end

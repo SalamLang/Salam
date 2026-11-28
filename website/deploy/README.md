@@ -39,7 +39,9 @@ sh tools/bash/build-selfhost.sh
 sh website/deploy/build.sh /tmp/site-release
 ```
 
-The app needs a compiler built from this branch. Release 0.7.3 is too old.
+The app needs a compiler built from this branch. Release 0.7.3 is too old, and a
+compiler without the server func memory fixes of #4381 and #4382 uses about
+1 GB for one visit to `/blog`.
 
 ## Page head, search and adding pages
 
@@ -152,9 +154,11 @@ Run these as an administrator. Nothing here is done by the workflow.
    If either is set, append `,https://en.salamlang.ir`. Then deploy the AI
    service from a branch that has the change.
 6. Watch memory for the first days: `docker stats salam-site-en` and
-   `docker inspect -f '{{.RestartCount}}' salam-site-en`. The app does not free
-   what a server function returns (`docs/design/SERVER.md`), so memory grows
-   with traffic and the limit restarts the container when it is reached.
+   `docker inspect -f '{{.RestartCount}}' salam-site-en`. A local run of both
+   containers stayed under 50 MB after about 170 requests. The app does not free
+   everything a server function returns (`docs/design/SERVER.md`), search in
+   particular, so memory can grow with traffic. The limit restarts the
+   container when it is reached.
 
 ## Phase 2: move the English address
 

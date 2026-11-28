@@ -2,6 +2,7 @@ package interp
 
 import str
 import mem
+import gui.style
 
 include co "../sal_core.salam"
 include at "../ast.salam"
@@ -752,6 +753,79 @@ func prerender_css(s: str): str:
     ret prerender_html(str.Replace(t, "\n", ""))
 end
 
+func web_style_hash(text: str): str:
+    mut h := 2166136261 as u64
+    n := str.ByteLen(text)
+    mut i := 0
+    until i < n:
+        lead := co.ByteAt(text, i)
+        mut cp := lead
+        mut width := 1
+        if lead >= 240:
+            cp = lead & 7
+            width = 4
+        else lead >= 224:
+            cp = lead & 15
+            width = 3
+        else lead >= 192:
+            cp = lead & 31
+            width = 2
+        end
+        repeat width - 1 in k:
+            cp = (cp << 6) | (co.ByteAt(text, i + k + 1) & 63)
+        end
+        i += width
+        if cp > 65535:
+            cp -= 65536
+            h = ((h ^ ((55296 + (cp >> 10)) as u64)) * 16777619) & 4294967295
+            cp = 56320 + (cp & 1023)
+        end
+        h = ((h ^ (cp as u64)) * 16777619) & 4294967295
+    end
+    ret co.U64Toa(h)
+end
+
+func web_style(prop: int, state: int, text: str): str:
+    mut v := style.Value {}
+    if str.Len(text) == 0 or not style.Parse(prop, text, v):
+        ret ""
+    end
+    css := style.Css(prop, v)
+    if str.Len(css) == 0:
+        ret ""
+    end
+    suffixes := [
+        "", ":hover", ":focus", ":focus-within", ":active", ":disabled", ":checked", ":invalid",
+        "::placeholder", "::selection"
+    ]
+    suffix := state >= 0 and state < len(suffixes) ? suffixes[state] : ""
+    name := "s" + web_style_hash(co.I64Toa(prop as i64) + "/" + co.I64Toa(state as i64) + "/" + css)
+    each seen in g_web_style_seen:
+        if str.Equals(seen, name):
+            ret name
+        end
+    end
+    g_web_style_seen.Push(name)
+    g_web_style_rules.Push("." + name + suffix + "{" + css + "}")
+    ret name
+end
+
+func web_row_slot(i: int):
+    if i < 0:
+        ret
+    end
+    until i >= g_web_row_next.Len():
+        g_web_row_next.Push(0)
+        g_web_row_cur.Push(0)
+    end
+    g_web_row_cur[i] = g_web_row_next.Get(i)
+    g_web_row_next[i] = g_web_row_next.Get(i) + 1
+end
+
+func web_row_cur(i: int): int:
+    ret i >= 0 and i < g_web_row_cur.Len() ? g_web_row_cur.Get(i) : 0
+end
+
 func web_extern(ip &: Interp, a &: at.Ast, call: int, name: str, args: Vector<Value>, done &: bool): Value:
     done = true
     arg0 := args.Len() > 0 ? to_str(ip, args.Get(0)) : ""
@@ -779,11 +853,30 @@ func web_extern(ip &: Interp, a &: at.Ast, call: int, name: str, args: Vector<Va
     if str.Equals(name, "salamWsSame"):
         ret val_bool(false)
     end
-    if str.Equals(name, "salamWsMemo") or str.StartsWith(name, "salamWsArg") or str.Equals(name, "salamWsSave"):
+    if str.Equals(name, "salamWsSlot") or str.Equals(name, "salamWsMemo"):
+        if args.Len() > 0:
+            web_row_slot(to_int(args.Get(0)) as int)
+        end
+        ret val_null()
+    end
+    if str.Equals(name, "salamWsCur") and args.Len() == 1:
+        ret val_int(web_row_cur(to_int(args.Get(0)) as int) as i64)
+    end
+    if str.Equals(name, "salamWsFresh"):
+        ret val_bool(true)
+    end
+    if str.StartsWith(name, "salamWsArg") or str.Equals(name, "salamWsSave"):
         ret val_null()
     end
     if str.Equals(name, "salamWsRowIn") or str.Equals(name, "salamWsPut"):
         ret val_null()
+    end
+    if str.Equals(name, "salamWsStyle") and args.Len() == 3:
+        ret val_str(
+            web_style(
+                to_int(args.Get(0)) as int, to_int(args.Get(1)) as int, to_str(ip, args.Get(2))
+            )
+        )
     end
     if str.Equals(name, "salamRouteTitle"):
         g_web_title = str.Clone(arg0)
@@ -791,6 +884,13 @@ func web_extern(ip &: Interp, a &: at.Ast, call: int, name: str, args: Vector<Va
     end
     if str.Equals(name, "salamWsTouch") or str.Equals(name, "salamRouteWrite") or str.Equals(name, "salamRouteMove"):
         ret val_null()
+    end
+    if str.Equals(name, "salam_js_request") or str.Equals(name, "salam_js_copy_text") or
+        str.Equals(name, "salam_js_copy_text_then"):
+        ret val_null()
+    end
+    if str.Equals(name, "salam_js_query_param"):
+        ret val_str("")
     end
     if str.StartsWith(name, "salamWs") or str.StartsWith(name, "salam_js_"):
         rt_error(ip, a, call, "'" + name + "' runs only in the browser")

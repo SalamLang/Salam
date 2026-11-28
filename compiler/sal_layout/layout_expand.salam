@@ -941,6 +941,33 @@ func collect(ex &: LoExpand, a &: at.Ast, program: int, dir: str, file: str, dep
     end
 end
 
+func lo_register_packages(ex &: LoExpand, a &: at.Ast, program: int, base_dir: str):
+    sm.LayoutClearPackages()
+    quiet := lg.New(lg.LOG_OFF, false)
+    repeat at.ChildCount(a, program) in i:
+        item := at.Get(a, at.Child(a, program, i))
+        if item.kind != at.AST_IMPORT or item.is_extern or item.value_kind != tok.TV_STRING:
+            continue
+        end
+        mut sf := src.New()
+        path := sm.ResolveImport(base_dir, item.value_str)
+        if not src.LoadShared(path, sf):
+            continue
+        end
+        mut toks := tok.StreamNew(path)
+        mut prog := 0
+        if lx.Run(quiet, ex.pack, sf, toks):
+            _ok := ps.Run(quiet, toks, a, prog)
+        end
+        tok.StreamFree(toks)
+        if prog == 0 or at.Get(a, prog).name.Len() == 0:
+            continue
+        end
+        _c := cc.PruneProgram(a, quiet, path, ex.cctab, prog)
+        sm.LayoutAddPackage(str.Len(item.name) > 0 ? item.name : at.Get(a, prog).name, prog)
+    end
+end
+
 func scan_includes(
     ex &: LoExpand, a &: at.Ast, container: int, dir: str, file: str, depth: int
 ):
@@ -1598,6 +1625,11 @@ func expand_component(
         )
         ex.errors++
     end
+    outlet := str.Equals(comp_name, "__salam_outlet")
+    if outlet:
+        g_lo_outlet_depth++
+    end
+    defer lo_leave_outlet(outlet)
     body := at.Get(a, comp_def).a
     first_out := out.Len()
     web := g_lo_web_state and not g_lo_native_scopes
@@ -1626,8 +1658,21 @@ func expand_component(
         hparams = lo_handler_params(a, ex.comp_def.Get(ci), body)
     end
     if web and not li_has_storage(a, body) and hparams.Len() == 0:
+        wrap := not outlet and g_lo_outlet_depth == 0 and g_lo_each_depth == 0 and lo_needs_view(
+            ex, a, body, ci
+        )
         frame_derive(a, fr, body)
         expand_comp_body(ex, a, out, body, fr, ci, depth + 1)
+        if wrap:
+            repeat out.Len() - first_out in oi:
+                made := out.Get(first_out + oi)
+                kd := at.KindOf(a, made)
+                if kd == at.AST_LAYOUT_ELEMENT or kd == at.AST_EACH or
+                    (kd == at.AST_IF and not ln_rx_is_comp(a, made)):
+                    out.Set(first_out + oi, ws_region(a, made))
+                end
+            end
+        end
         lo_row_key_from(a, out, first_out, row_key)
         ret
     end
@@ -1723,6 +1768,126 @@ func expand_component(
     end
     out.Push(mark)
     lo_row_key_from(a, out, first_out, row_key)
+end
+
+func lo_adopt_state(a &: at.Ast, old: int, made: int):
+    if old == 0 or made == 0:
+        ret
+    end
+    repeat g_lo_wi_mark.Len() in i:
+        if g_lo_wi_mark.Get(i) == old:
+            g_lo_wi_mark.Set(i, made)
+        end
+    end
+    repeat g_lo_ws_decl.Len() in j:
+        if g_lo_ws_decl.Get(j) == old:
+            g_lo_ws_decl.Set(j, made)
+        end
+    end
+    f := at.Get(a, old)
+    t := at.Get(a, made)
+    lo_adopt_state(a, f.a, t.a)
+    lo_adopt_state(a, f.b, t.b)
+    lo_adopt_state(a, f.c, t.c)
+    lo_adopt_state(a, f.d, t.d)
+    repeat f.list.Len() in k:
+        lo_adopt_state(a, f.list.Get(k), t.list.Get(k))
+    end
+end
+
+func lo_slot_copy(a &: at.Ast, id: int): int:
+    copy := at.Clone(a, id)
+    if g_lo_wi_mark.Len() > 0:
+        lo_adopt_state(a, id, copy)
+    end
+    ret copy
+end
+
+func lo_leave_outlet(outlet: bool):
+    if outlet:
+        g_lo_outlet_depth--
+    end
+end
+
+func lo_program_calls(a &: at.Ast, prog: int, callee: int): bool:
+    if prog == 0 or callee == 0:
+        ret false
+    end
+    c := at.Get(a, callee)
+    mut name := c.name
+    mut member := false
+    if c.kind == at.AST_MEMBER and c.a != 0 and at.KindOf(a, c.a) == at.AST_IDENTIFIER:
+        name = at.Get(a, c.a).name
+        member = true
+    else c.kind != at.AST_IDENTIFIER:
+        ret false
+    end
+    repeat at.ChildCount(a, prog) in i:
+        d := at.Get(a, at.Child(a, prog, i))
+        if member and d.kind == at.AST_IMPORT:
+            if str.Equals(d.name, name) or (d.value_kind == tok.TV_STRING and d.name.Len() == 0):
+                ret true
+            end
+        else not member and d.kind == at.AST_FUNC_DEF and str.Equals(d.name, name):
+            ret true
+        end
+    end
+    ret false
+end
+
+func lo_calls_program(ex &: LoExpand, a &: at.Ast, nid: int, ci: int): bool:
+    if nid == 0:
+        ret false
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_LAMBDA:
+        ret false
+    end
+    if n.kind == at.AST_CALL and (lo_program_calls(a, ex.cur_prog, n.a) or lo_program_calls(
+        a, ex.comp_prog.Get(ci), n.a
+    )):
+        ret true
+    end
+    if lo_calls_program(ex, a, n.a, ci) or lo_calls_program(ex, a, n.b, ci) or lo_calls_program(
+        ex, a, n.c, ci
+    ) or lo_calls_program(ex, a, n.d, ci):
+        ret true
+    end
+    each c in n.list:
+        if lo_calls_program(ex, a, c, ci):
+            ret true
+        end
+    end
+    ret false
+end
+
+func lo_each_over_local(a &: at.Ast, nid: int, body: int): bool:
+    if nid == 0:
+        ret false
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_EACH and n.a != 0 and at.KindOf(a, n.a) == at.AST_IDENTIFIER:
+        over := at.Get(a, n.a).name
+        repeat at.ChildCount(a, body) in i:
+            d := at.Get(a, at.Child(a, body, i))
+            if d.kind == at.AST_VAR_DECL and str.Equals(d.name, over):
+                ret true
+            end
+        end
+    end
+    if lo_each_over_local(a, n.b, body) or lo_each_over_local(a, n.c, body):
+        ret true
+    end
+    each c in n.list:
+        if lo_each_over_local(a, c, body):
+            ret true
+        end
+    end
+    ret false
+end
+
+func lo_needs_view(ex &: LoExpand, a &: at.Ast, body: int, ci: int): bool:
+    ret lo_calls_program(ex, a, body, ci) or lo_each_over_local(a, body, body)
 end
 
 func lo_hr_walk(a &: at.Ast, nid: int, out &: Vector<str>):
@@ -2145,7 +2310,7 @@ func expand_item(
                     fr, "children", tmpd
                 ) or frame_slot_items(fr, "محتوا", tmpd):
                     repeat tmpd.Len() in ti:
-                        out.Push(at.Clone(a, tmpd.Get(ti)))
+                        out.Push(lo_slot_copy(a, tmpd.Get(ti)))
                     end
                     tmpd.Free()
                     ret
@@ -2153,7 +2318,7 @@ func expand_item(
                 tmpd.Free()
                 if fr.content.Len() > 0:
                     repeat fr.content.Len() in i:
-                        out.Push(at.Clone(a, fr.content.Get(i)))
+                        out.Push(lo_slot_copy(a, fr.content.Get(i)))
                     end
                     ret
                 end
@@ -2161,7 +2326,7 @@ func expand_item(
                 mut named := Vector {} as Vector<int>
                 if frame_slot_items(fr, sname, named):
                     repeat named.Len() in ni:
-                        out.Push(at.Clone(a, named.Get(ni)))
+                        out.Push(lo_slot_copy(a, named.Get(ni)))
                     end
                     named.Free()
                     ret

@@ -102,6 +102,16 @@ Two files that can match the same path with the same rank are E280. A route that
 is fully shadowed by a more specific one (same match set) is reported as E280 too,
 so every file in the tree is reachable.
 
+## Trailing slashes
+
+`trailing slash = true` in the entry page block (Persian `اسلش پایانی = درست`)
+keeps addresses such as `/std/` and `/learn/loops/`. The server answers them
+with 200 and redirects the slashless form to them, and links, `page.route.GoTo`,
+`page.route.Redirect` and the browser history use them. A path whose last part
+contains a dot, such as `/logo.svg`, never gets a slash. `page.route.path` and
+the route patterns stay slashless. The default is `false`, which redirects a
+trailing slash address to the slashless one. Hash routes ignore the setting.
+
 ## Diagnostics
 
 | code | kind | message |

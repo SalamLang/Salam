@@ -122,6 +122,7 @@ app() {
     done
     rm -rf "$public/assets"
     cp -R "$static/assets" "$public/assets"
+    (cd "$tree" && SALAM_STD="$tree/std" sh website/app/previews.sh "$lang" "$out/$lang")
 }
 
 app en ltr "$FA_URL/" "فارسی"

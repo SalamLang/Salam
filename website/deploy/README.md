@@ -4,7 +4,8 @@ The new site (`website/app/`) is a server rendered Salam app. It runs as one
 container per language behind the nginx that already serves the Salam server.
 nginx asks the app first. When the app answers 404 or an error, or is down,
 nginx serves the same address from the current static site, so a page that is
-not ported yet still works.
+not ported yet still works. An address that neither of them has gets the not
+found page of the app, or the static one while the app is down.
 
 | Phase | Address                              | Served by                         |
 | ----- | ------------------------------------ | --------------------------------- |
@@ -53,8 +54,8 @@ has none. Canonical addresses end with a slash. The app sets
 `trailing slash = true`, so it serves `/page/` and answers `/page` with a 302
 to it. nginx passes the path on unchanged.
 
-Structured data (JSON-LD) is not on the ported pages: the page language escapes
-the text of a `script` element. The static fallback pages still carry it.
+The home page, lessons, packages and articles carry structured data (JSON-LD)
+built in `lib/seo.salam`.
 
 `/search/` is rendered by the server from `search-index.json`. It is linked
 from the footer.

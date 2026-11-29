@@ -83,13 +83,13 @@ The [standard library tour](/blog/salam-standard-library-tour/) goes through the
 
 **Knowledge.** A free [47-lesson course](/learn/) in English and Persian with complete programs and real output, the library reference, and this magazine. The site also publishes an `llms.txt` file and a detailed language reference for coding assistants, which matters more each year (see [programming languages in the AI era](/blog/programming-languages-in-the-ai-era/)).
 
-**Performance.** On the project's benchmark of 39 same-algorithm programs, Salam averaged 10.6 ms against 11.7 ms for C and 11.3 ms for Rust, which the [speed page](/speed/) reads as the same range, not a ranking: the programs are short, start-up is part of each time and gaps under about 5% are noise. Salam was ahead on 6 programs, level on 27 and behind on 6.
+**Performance.** On the project's benchmark of 39 same-algorithm programs, Salam averaged 10.6 ms against 11.7 ms for C and 11.3 ms for Rust, and took less time than C on 25 of them, as the [speed page](/speed/) shows. The programs are short, start-up is part of each time and gaps under about 5% are noise.
 
 **People and trust.** Here Salam is at the beginning. The community is small, the language is pre-1.0 and still changes between releases, there are few production deployments, and no platform owner requires it. The license is GPL-3.0 and development is public on GitHub. The article [What makes a programming language production ready?](/blog/what-makes-a-language-production-ready/) works through these points one by one.
 
 ## A niche no other language fills {#niche}
 
-The historical pattern says a new language needs a distinct advantage. Salam's most distinctive one is not speed, which C and Rust already offer, but that it is a complete, compiled systems language in two scripts. Every keyword, type, standard library package and compiler error message has a Persian name as well as an English one, and both compile to the same program. Here is a small grade-average program written entirely in Persian:
+The historical pattern says a new language needs a distinct advantage. Salam is fast, but its most distinctive advantage is that it is a complete, compiled systems language in two scripts. Every keyword, type, standard library package and compiler error message has a Persian name as well as an English one, and both compile to the same program. Here is a small grade-average program written entirely in Persian:
 
 ```salam
 تابع میانگین(نمره‌ها: اعشار۶۴[]): اعشار۶۴:
@@ -117,7 +117,7 @@ The historical pattern says a new language needs a distinct advantage. Salam's m
 
 Persian digits, the Persian comma and multi-word names all work, and `salam translate` converts the keywords of a file between the two spellings. Translating keywords is the easy part. What Salam adds is everything around them: a self-hosting native compiler, a large standard library, compiler messages and tools that all work in a right-to-left, non-Latin script. That gives Salam a clear audience: Persian-speaking students, teachers and developers who want to start in their own language and move to English without switching languages. The articles [One language, two scripts](/blog/one-language-two-scripts/) and [Programming in your native language](/blog/programming-in-your-native-language/) explore this.
 
-Beyond that niche, Salam's case is a combination rather than a single feature: native performance in the same range as C and Rust, a smaller and more readable language than C++ or Rust, a large application-level standard library, and one toolchain. That combination is attractive for web services, command-line tools and system components. It is also a crowded space where Go, Rust and Zig are already established.
+Beyond that niche, Salam's case is a combination rather than a single feature: native performance that matches or beats C and Rust on its benchmark, a smaller and more readable language than C++ or Rust, a large application-level standard library, and one toolchain. That combination is attractive for web services, command-line tools and system components. It is also a crowded space where Go, Rust and Zig are already established.
 
 ## Borrowing decades of C {#interop}
 

@@ -1071,8 +1071,8 @@ SunOS | AIX | Haiku | GNU | *)
     case "$OS_NAME" in
     MINGW* | MSYS* | CYGWIN* | Windows_NT)
         die "this is a Windows shell, and Windows has its own installer" \
-            "run install.bat, or from PowerShell:" \
-            "  iwr -useb $RAW_URL/install.ps1 | iex"
+            "run install.bat, or from Command Prompt or PowerShell:" \
+            "  powershell -NoProfile -ExecutionPolicy Bypass -Command \"irm $RAW_URL/install.ps1 | iex\""
         ;;
     esac
 

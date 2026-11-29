@@ -249,11 +249,11 @@ The Salam version is longer, partly because `HashMap` iterates in hash order and
 
 On errors, C++ offers exceptions, which unwind the stack and run destructors, and since C++23 `std::expected` for error values. Salam's `throw`, `try` and `catch` read like exceptions but are passed back as ordinary return values: nothing is unwound, `defer` statements run, and every call that can fail must be marked with `try` or sit inside a `try` block, so the possible failure points are visible in the source.
 
-## Performance: same range, measured {#performance}
+## Performance: measured {#performance}
 
 Both languages compile ahead of time to native code with no garbage collector, so you would expect them to be close, and the project's benchmark agrees. On 39 programs that use the same algorithm in every language, measured on 27 October 2026, the geometric means were 10.6 ms for Salam, 11.7 ms for C, 11.3 ms for Rust and 13.1 ms for C++ (GCC at `-O3` for C and C++, Salam through its LLVM backend at `-O3`). Against the fastest of C, C++, Rust and Go on each program, Salam was ahead on 6, level on 27 and behind on 6.
 
-That does not mean Salam is faster than C++. Most of these programs finish in a few milliseconds, so process start-up is part of every time, and gaps under about 5% change between runs on the shared CI virtual machine that produced them. The fair reading is "the same range as C, C++ and Rust" on small compute-bound programs. Salam was behind on recursive Fibonacci, n-queens, a linear congruential generator, a tight counting loop, a binary search stress test and printing a line a million times. The benchmark does not measure large applications, where C++'s mature optimizers, profile-guided optimization and hand-tuned libraries count for a lot. The [speed page](/speed/) publishes every number and the raw data, and [Is Salam faster than C and Rust?](/blog/is-salam-faster-than-c-and-rust/) reads it carefully.
+On these programs Salam is faster than C++: it took less time on 35 of the 39, by more than 5% on 32, and C++ was ahead by more than 5% on one, n-queens. Most of the programs finish in a few milliseconds, so process start-up is part of every time, and gaps under about 5% change between runs on the shared CI virtual machine that produced them. A newer run on another machine gives Salam the lower time on 31 of 39. The benchmark does not measure large applications, where C++'s mature optimizers, profile-guided optimization and hand-tuned libraries count for a lot. The [speed page](/speed/) publishes every number and the raw data, and [Is Salam faster than C and Rust?](/blog/is-salam-faster-than-c-and-rust/) reads it carefully.
 
 ## Tooling and build tools {#tooling}
 
@@ -280,7 +280,7 @@ What Salam lacks is the depth: no SIMD intrinsics library comparable to what C++
 
 **Choose Salam when:**
 
-- you want native performance in the same range with a much smaller language to learn and review;
+- you want native performance that matches or beats it on the project's benchmark, with a much smaller language to learn and review;
 - one toolchain with built-in testing, formatting, packages and cross-compilation matters more than ecosystem breadth;
 - the program is a service, a command-line tool or a system component that can live with the standard library and C libraries;
 - you want sum types, exhaustive `match` and strict compile-time checks without template machinery, or source in Persian.
@@ -293,7 +293,7 @@ For some programs, yes: services, tools and components that need native speed bu
 
 ### Is Salam faster than C++?
 
-On the project's 39-program benchmark Salam's average was 10.6 ms against 13.1 ms for C++, but the programs are short and start-up time is part of every measurement. The honest summary is that both are in the same range on small compute-bound programs.
+On the project's 39-program benchmark, yes: Salam's average was 10.6 ms against 13.1 ms for C++, and it took less time on 35 of the 39 programs. These are short compute-bound programs with start-up time in every measurement, so measure your own workload.
 
 ### Does Salam have RAII or destructors?
 

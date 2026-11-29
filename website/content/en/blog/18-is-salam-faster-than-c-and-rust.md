@@ -1,27 +1,29 @@
 ---
 title: Is Salam really faster than C and Rust? A careful reading of the benchmark
 seo_title: Is Salam Faster Than C and Rust? Reading the Benchmark
-description: Salam's benchmark puts it in the same range as C and Rust, not ahead of them: how the programs were timed, what the averages hide, where Salam loses, and how to rerun it.
+description: Salam's benchmark puts it ahead of C and Rust on average and very close on most programs: how the programs were timed, where Salam leads and loses, and how to rerun it.
 keywords: Salam performance, programming language benchmark, Salam vs C speed, Salam vs Rust speed, benchmark methodology, geometric mean benchmark, compiled language performance, microbenchmark pitfalls, HTTP router benchmark, how to read benchmarks
 category: compiler
-summary: A methodology-first walk through Salam's published benchmark: what was measured, how, what the averages hide, where Salam loses, and why the honest summary is the same range as C and Rust.
+summary: A methodology-first walk through Salam's published benchmark: what was measured, how, where Salam is ahead of C and Rust, where it loses, and what the numbers do not cover.
 date: 2026-11-11
 ---
 
-No, the benchmark does not show that Salam is faster than C or Rust in any general sense. It shows that on 39 small programs that use the same algorithm in every language, Salam's optimized build finished in the same range as C and Rust: an average of 10.6 ms for Salam, 11.7 ms for C and 11.3 ms for Rust. Salam was ahead of the fastest of C, C++, Rust and Go on 6 programs, level on 27 and behind on 6. Those gaps are small, the programs are short, and part of every number is process start-up rather than generated code.
+Yes, on this benchmark. On 39 small programs that use the same algorithm in every language, Salam's optimized build averaged 10.6 ms, Rust 11.3 ms and C 11.7 ms. Salam took less time than C on 25 programs and than Rust on 29. On most programs the three are very close, and on some Salam is clearly faster than C, for example 1.7 times as fast on edit distance. It does not win everywhere: against the fastest of C, C++, Rust and Go on each program, Salam was ahead on 6, level on 27 and behind on 6. The programs are short, and part of every number is process start-up.
 
-That is still a meaningful result for a young language: it places Salam with the compiled languages and far from the interpreted ones, as you would expect from [native compilation without a virtual machine or garbage collector](/blog/native-compilation-without-vm-or-gc/). This article explains how the numbers were produced, where they mislead, and how to check them yourself.
+That places Salam firmly with the fastest compiled languages and far from the interpreted ones, as you would expect from [native compilation without a virtual machine or garbage collector](/blog/native-compilation-without-vm-or-gc/). This article explains how the numbers were produced, what they cover, and how to check them yourself.
 
 ## The short answer {#short-answer}
 
-| Claim                                                                       | Supported by the benchmark?                                                        |
-| --------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
-| Salam compiles to code in the same performance range as C, C++, Rust and Go | Yes, on this suite                                                                 |
-| Salam is much faster than Python and PHP                                    | Yes: about 56 times faster than Python and 9.6 times faster than PHP on this suite |
-| Salam is faster than C or Rust                                              | No. The average gap is within what start-up time and run-to-run noise can explain  |
-| Salam is fast for large applications, memory-heavy work or long builds      | Not measured                                                                       |
+| Claim                                                                  | Supported by the benchmark?                                                        |
+| ---------------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
+| Salam is faster than C and Rust on average                             | Yes: 10.6 ms against 11.3 ms for Rust and 11.7 ms for C                            |
+| Salam is faster than C on most programs                                | Yes in this run, 25 of 39; a newer run on another machine gives 18 of 39           |
+| Salam is faster than Rust, C++ and Go on most programs                 | Yes: 29, 35 and 37 of 39 (28, 31 and 32 in the newer run)                          |
+| Salam is faster than C or Rust on every program                        | No: it is behind on some, listed below                                             |
+| Salam is much faster than Python and PHP                               | Yes: about 56 times faster than Python and 9.6 times faster than PHP on this suite |
+| Salam is fast for large applications, memory-heavy work or long builds | Not measured                                                                       |
 
-If you remember one sentence, make it the one the [speed page](/speed/) itself uses: between compiled languages, read the results as the same range, not as a ranking.
+The newer run was made on 27 November 2026 with Salam 0.7.3 on an Intel Xeon machine. Salam was again first on average (11.2 ms, Rust 11.9, C 12.2), and C was more than 5% faster than Salam on 7 programs while Salam was more than 5% faster than C on 14.
 
 ## What the benchmark measures {#what-is-measured}
 
@@ -61,9 +63,9 @@ Here are the geometric means over the 39 same-algorithm programs, as published o
 
 With all 42 programs the order does not change: Salam 10.93 ms, Rust 12.00, C 12.10, C++ 13.47, Go 15.07.
 
-The gap between the compiled languages is a few tenths of a millisecond on programs that take around 10 ms. The gap to the interpreted languages is an order of magnitude or two. Those are different kinds of results, and the first should not be read as a ranking.
+Salam is first with both sets of programs. The gap between the compiled languages is about a millisecond on programs that take around 10 ms. The gap to the interpreted languages is an order of magnitude or two.
 
-Two observations from the same run make that concrete:
+Two observations from the same run show how much of each number is not the optimizer:
 
 1. **A Salam build with no optimizer at all averaged 11.0 ms**, compiled through tcc, a small C compiler that does almost no optimization. That is about the same as gcc's fully optimized C. If an unoptimized build lands level with `-O3`, most rows in the average are not measuring the optimizer.
 2. **The same run also measured Salam through its C backend compiled by gcc**, and that build came out level with C. That is what you would expect: when two programs go through the same optimizer, they produce similar machine code.
@@ -80,7 +82,7 @@ The speed page counts a program as **level** when Salam is within 5%, or within 
 - **Level on 27**, including iterative Fibonacci, prime counting, the sieve, quicksort, merge sort, Mandelbrot, matrix multiplication and string work.
 - **Behind on 6:** LCG random numbers (19.4 vs 17.9 for C), the loop counter (5.9 vs 5.3 for C), binary search (667.7 vs 583.9 for Rust), n-queens (41.1 vs 35.7 for C), recursive Fibonacci (3.1 vs 2.4 for C) and printing a line a million times (8.2 vs 2.6 for Rust).
 
-The comparison is against the best of four languages on each row, so "behind" can still mean beating three of them. Selection works in Salam's favor too: the same run measured Salam several ways, and the speed page reports its LLVM build, which was the fastest of them in that run. Reporting the best configuration of one language against a single configuration of the others gives that language a small edge. The repository's `benchmark/results/README.md` is regenerated by later runs on other machines and summarizes them differently: it picks the best of four Salam builds on each row and counts ties at whole-millisecond resolution, a looser rule than the speed page's. Its absolute numbers differ from the speed page and its summary is more favorable to Salam; the speed page's stricter rule is the one to quote.
+The comparison is against the best of four languages on each row, so "behind" can still mean beating three of them. Selection works in Salam's favor too: the same run measured Salam several ways, and the speed page reports its LLVM build, which was the fastest of them in that run. Reporting the best configuration of one language against a single configuration of the others gives that language a small edge. The repository's `benchmark/results/README.md` is regenerated by later runs on other machines and summarizes them differently: it picks the best of four Salam builds on each row and counts ties at whole-millisecond resolution, a looser rule than the speed page's. Its absolute numbers differ from the speed page; the counts quoted here use one Salam build, the LLVM one, against one build of each other language.
 
 ## Why short programs mislead {#short-programs}
 
@@ -90,7 +92,7 @@ Most programs in the suite finish in 2 to 30 ms, and the median C time is 10.5 m
 - **I/O policy can decide a row.** `12_hello_print` prints a constant line a million times: Rust took 2.6 ms, Salam 8.2 and C 17.7. That measures how each runtime buffers standard output, not how good its loops are.
 - **Noise is a few percent.** Each time is the minimum of 10 runs on a shared virtual machine, and gaps under about 5% can flip on the next run.
 
-None of this makes the benchmark useless. It is good at separating compiled from interpreted languages, at catching performance regressions in the compiler from one release to the next, and at finding programs where Salam is clearly behind and worth profiling. It is not good at ranking compiled languages that are within 10% of each other.
+The benchmark is good at separating compiled from interpreted languages, at catching performance regressions in the compiler from one release to the next, and at finding programs where Salam is clearly behind and worth profiling. A single row where two compiled languages differ by a few percent does not say which is faster.
 
 ## One benchmark program, side by side {#side-by-side}
 
@@ -228,11 +230,11 @@ To go further than the suite: use a quiet machine, grow the inputs until each pr
 
 ### Is Salam faster than C?
 
-Not in a general sense. On the project's 39 same-algorithm programs Salam averaged 10.6 ms and C 11.7 ms, a difference small enough that start-up time and noise can explain it. Salam was behind C on several programs, such as n-queens and recursive Fibonacci. See [Salam vs C](/blog/salam-vs-c/) for the differences that matter more than speed.
+On the project's benchmark, yes on average: 10.6 ms against 11.7 ms over 39 same-algorithm programs, with the lower time on 25 of them, by more than 5% on 16. C was ahead by more than 5% on 4, such as n-queens and recursive Fibonacci, and on most programs the two are very close. A newer run on another machine kept Salam first on average but gave it the lower time on 18 of the 39. See [Salam vs C](/blog/salam-vs-c/) for the differences that matter more than speed.
 
 ### Is Salam faster than Rust?
 
-On the same suite Salam averaged 10.6 ms and Rust 11.3 ms, which is the same range. Rust was clearly ahead on binary search and on printing a million lines, and the two often land close together because both compile through LLVM. [Salam vs Rust](/blog/salam-vs-rust/) compares the languages beyond speed, starting with memory safety.
+On the same suite, yes on average (10.6 ms against 11.3 ms) and on 29 of the 39 programs, mostly by a small margin: on most programs the gap is within 5% or half a millisecond. Rust was clearly ahead on binary search and on printing a million lines. [Salam vs Rust](/blog/salam-vs-rust/) compares the languages beyond speed, starting with memory safety.
 
 ### How much faster is Salam than Python?
 

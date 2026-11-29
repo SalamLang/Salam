@@ -49,7 +49,7 @@ server rendering gives a 500 page, and over the wire becomes `{"ok": false}`.
 ```salam
 pub component ProductPage(id: int):
     p := GetProduct(id)
-    heading: content = p.name end
+    heading: size = 1 content = p.name end
 end
 ```
 

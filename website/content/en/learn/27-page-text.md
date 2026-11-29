@@ -20,7 +20,7 @@ The preview above is the real page the compiler built. The `global` line is a st
 
 ## Headings {#headings}
 
-Headings give a page its outline. `heading` takes a `size` from 1 to 6, and `h1` to `h6` are the same thing under their HTML names. Use a single level 1 for the title of the page and then go down one level at a time: a level 3 belongs under a level 2, not directly under a level 1. Browsers draw the levels in decreasing sizes, but choose the level for its meaning and change the size with CSS. When a heading has a subtitle, wrap both in a `heading group` as the example above does.
+Headings give a page its outline. `heading` takes a `size` from 1 to 6, and you always write it. Use a single level 1 for the title of the page and then go down one level at a time: a level 3 belongs under a level 2, not directly under a level 1. Browsers draw the levels in decreasing sizes, but choose the level for its meaning and change the size with CSS. When a heading has a subtitle, wrap both in a `heading group` as the example above does.
 
 ## Paragraphs, breaks and rules {#paragraphs}
 
@@ -74,58 +74,10 @@ alt: اندازه
 accepts: [int]
 ```
 
-The heading level as a whole number from 1 to 6. Without it the heading is level 1, and a number outside the range is cut to the nearest level, so 7 gives a level 6.
+The heading level as a whole number from 1 to 6. Every heading needs it, and a number outside the range is an error. The value must be known when the program is compiled, so choose between fixed levels with `if` when the level depends on something.
 
 ```salam
 heading: size = 3 content = "Opening hours" end
-```
-
-### `h1` _(HTML: `<h1>`)_ {#el-h1}
-
-A level 1 heading written with its HTML name. `heading` with `size = 1` produces exactly the same tag.
-
-```salam
-h1: content = "Welcome" end
-```
-
-### `h2` _(HTML: `<h2>`)_ {#el-h2}
-
-A level 2 heading, used for the main sections under the page title.
-
-```salam
-h2: content = "Features" end
-```
-
-### `h3` _(HTML: `<h3>`)_ {#el-h3}
-
-A level 3 heading, used for subsections of a level 2 section.
-
-```salam
-h3: content = "Speed" end
-```
-
-### `h4` _(HTML: `<h4>`)_ {#el-h4}
-
-A level 4 heading.
-
-```salam
-h4: content = "Benchmarks" end
-```
-
-### `h5` _(HTML: `<h5>`)_ {#el-h5}
-
-A level 5 heading.
-
-```salam
-h5: content = "Method" end
-```
-
-### `h6` _(HTML: `<h6>`)_ {#el-h6}
-
-A level 6 heading, the smallest of the six.
-
-```salam
-h6: content = "Footnote" end
 ```
 
 ### `heading group` _(Persian: `گروه سرتیتر`; HTML: `<hgroup>`)_ {#el-heading-group}
@@ -134,7 +86,7 @@ Groups a heading with its subtitle or tagline so they count as one heading in th
 
 ```salam
 heading group:
-    h1: content = "Salam" end
+    heading: size = 1 content = "Salam" end
     paragraph: content = "A language for the web and beyond" end
 end
 ```

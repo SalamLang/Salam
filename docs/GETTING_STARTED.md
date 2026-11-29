@@ -566,6 +566,7 @@ pub component Counter:
     title = "Counter"
     n := 0
     heading:
+        size = 1
         content = "Counter"
     end
     button:

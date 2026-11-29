@@ -131,7 +131,7 @@ end
 ```
 pub component User(id: int):
     title = "User " + id
-    heading: content = "User " + id end
+    heading: size = 1 content = "User " + id end
     button: click = (): page.route.GoTo("/users/" + (id + 1)) end content = "Next" end
 end
 ```

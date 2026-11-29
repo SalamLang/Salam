@@ -99,11 +99,6 @@ fi
 }
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
-case $OUT in
-/* | [A-Za-z]:*) ;;
-*) OUT=$(pwd)/$OUT ;;
-esac
-STAGE1=
 
 export SALAM_STD="$ROOT/std"
 
@@ -137,11 +132,10 @@ fi
 echo "seed   : $SEED ($("$SEED" version 2>/dev/null | head -1))"
 echo "output : $OUT"
 
-if [ "$SEED_IS_BUILDER" = 0 ] && { [ -n "$EMBED_DIR" ] || [ -z "$OWN" ]; }; then
-    echo "stage 1: a plain compiler from this checkout, to build the final one with"
-    STAGE1=$OUT.stage1.exe
-    "$SEED" build --backend=c "$ROOT/compiler/main.salam" --output="$STAGE1" --spelling=off $OWN
-    BUILDER=$STAGE1
+if [ -n "$EMBED_DIR" ] && [ "$SEED_IS_BUILDER" = 0 ]; then
+    echo "stage 1: a plain compiler, to build the embedded one with"
+    "$SEED" build --backend=c "$ROOT/compiler/main.salam" --output="$OUT.stage1" --spelling=off $OWN
+    BUILDER=$OUT.stage1
 else
     if [ "$SEED_IS_BUILDER" = 1 ]; then
         echo "seed   : already built from this checkout; skipping stage 1"
@@ -153,7 +147,7 @@ if [ -n "$EMBED_DIR" ] && [ "$(getconf LONG_BIT 2>/dev/null)" != 32 ]; then
     OWN=
 fi
 "$BUILDER" build "$ROOT/compiler/main.salam" --output="$OUT" "$@" --spelling=off $OWN
-[ -z "$STAGE1" ] || rm -f "$STAGE1"
+rm -f "$OUT.stage1"
 
 [ -x "$OUT" ] || {
     echo "error: no binary at $OUT after the build" >&2

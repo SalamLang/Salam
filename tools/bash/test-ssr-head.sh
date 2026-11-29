@@ -39,7 +39,7 @@ mkdir single
 }
 
 head_of() {
-    sed 's#</head>.*##' "$1" | grep -oE '<title>[^<]*</title>|<meta (name|property)="[^>]*>|<link rel="(canonical|alternate)"[^>]*>' |
+    sed 's#</head>.*##' "$1" | grep -oE '<title>[^<]*</title>|<meta (name|property)="[^>]*>|<link rel="(canonical|alternate|prev|next)"[^>]*>' |
         grep -vE 'name="(viewport|generator|salam-router)"'
 }
 

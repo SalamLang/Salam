@@ -13,12 +13,152 @@
 
 package excel
 
+import mem
 import str
+
+const _XML_NO_LIMIT := 2147483647
 
 func _is_name_boundary(code: int): bool:
     if code == 32 or code == 9 or code == 10 or code == 13: ret true end
     if code == 62 or code == 47: ret true end
     ret false
+end
+
+func _xml_slice(s: str, from: int, to_pos: int): str:
+    n := to_pos > from ? to_pos - from : 0
+    r := mem.MustAllocateZeroed((n + 1) as u64)
+    if n > 0: mem.Copy(r, ((s as void*) as i64 + (from as i64)) as void*, n as u64) end
+    ret r as str
+end
+
+func _xml_name_at(bp: i8*, at: int, name: str): bool:
+    np := _bp(name)
+    mut k := 0
+    until _ub(np, k) != 0:
+        if _ub(bp, at + k) != _ub(np, k): ret false end
+        k++
+    end
+    after := _ub(bp, at + k)
+    ret after == 0 or _is_name_boundary(after)
+end
+
+func _xml_find(xml: str, tag: str, from: int, limit: int): int:
+    bp := _bp(xml)
+    mut i := from
+    until i < limit:
+        code := _ub(bp, i)
+        if code == 0: break end
+        if code == 60 and _xml_name_at(bp, i + 1, tag): ret i end
+        i++
+    end
+    ret -1
+end
+
+func _xml_tag_end(xml: str, start: int): int:
+    bp := _bp(xml)
+    mut i := start
+    mut quote := 0
+    until _ub(bp, i) != 0:
+        code := _ub(bp, i)
+        if quote != 0:
+            if code == quote: quote = 0 end
+        else code == 34 or code == 39:
+            quote = code
+        else code == 62:
+            ret i + 1
+        end
+        i++
+    end
+    ret i
+end
+
+func _xml_self_closing(xml: str, start: int): bool:
+    e := _xml_tag_end(xml, start)
+    if e < start + 2: ret false end
+    bp := _bp(xml)
+    ret _ub(bp, e - 2) == 47
+end
+
+func _xml_attr(xml: str, start: int, attr: str): str:
+    e := _xml_tag_end(xml, start)
+    bp := _bp(xml)
+    ap := _bp(attr)
+    attr_len := attr.Len()
+    mut i := start
+    until i < e:
+        if _is_name_boundary(_ub(bp, i)): break end
+        i++
+    end
+    until i < e:
+        until i < e:
+            code := _ub(bp, i)
+            if code != 32 and code != 9 and code != 10 and code != 13: break end
+            i++
+        end
+        if i >= e: break end
+        c0 := _ub(bp, i)
+        if c0 == 62 or c0 == 47: break end
+        name_start := i
+        until i < e:
+            code := _ub(bp, i)
+            if code == 61 or code == 32 or code == 62 or code == 47: break end
+            i++
+        end
+        mut hit := i - name_start == attr_len
+        mut k := 0
+        until hit and k < attr_len:
+            hit = _ub(bp, name_start + k) == _ub(ap, k)
+            k++
+        end
+        if i < e and _ub(bp, i) == 61:
+            i++
+            if i < e:
+                q := _ub(bp, i)
+                if q == 34 or q == 39:
+                    i++
+                    val_start := i
+                    until i < e:
+                        if _ub(bp, i) == q: break end
+                        i++
+                    end
+                    if hit: ret XmlUnescape(_xml_slice(xml, val_start, i)) end
+                    if i < e: i++ end
+                end
+            end
+        end
+    end
+    ret ""
+end
+
+func _xml_find_close(xml: str, tag: str, content_start: int): int:
+    bp := _bp(xml)
+    mut depth := 1
+    mut i := content_start
+    until _ub(bp, i) != 0:
+        if _ub(bp, i) != 60:
+            i++
+        else _ub(bp, i + 1) == 47 and _xml_name_at(bp, i + 2, tag):
+            depth--
+            if depth <= 0: ret i end
+            i = _xml_tag_end(xml, i)
+        else _xml_name_at(bp, i + 1, tag):
+            if not _xml_self_closing(xml, i): depth++ end
+            i = _xml_tag_end(xml, i)
+        else:
+            i++
+        end
+    end
+    ret -1
+end
+
+func _xml_inner(xml: str, tag: str, from: int): str:
+    open_idx := _xml_find(xml, tag, from, _XML_NO_LIMIT)
+    if open_idx < 0: ret "" end
+    if _xml_self_closing(xml, open_idx): ret "" end
+    content_start := _xml_tag_end(xml, open_idx)
+    close_idx := _xml_find_close(xml, tag, content_start)
+    if close_idx < 0: ret "" end
+    ret _xml_slice(xml, content_start, close_idx)
 end
 
 @en "XmlEscape"
@@ -48,144 +188,44 @@ end
 @en "XmlFind"
 @fa "یافتن ایکس‌ام‌ال"
 pub func XmlFind(xml: str, tag: str, from: int): int:
-    needle := "<".Concat(tag)
-    n := xml.Len()
-    bp := _bp(xml)
-    mut pos := from
-    if pos < 0: pos = 0 end
-    until pos <= n:
-        idx := str.IndexFrom(xml, needle, pos)
-        if idx < 0: ret -1 end
-        after := idx + needle.Len()
-        if after >= n:
-            ret idx
-        end
-        if _is_name_boundary(_ub(bp, after)):
-            ret idx
-        end
-        pos = idx + 1
-    end
-    ret -1
+    start := from < 0 ? 0 : from
+    if start > xml.Len(): ret -1 end
+    ret _xml_find(xml, tag, start, _XML_NO_LIMIT)
 end
 
 @en "XmlTagEnd"
 @fa "پایان برچسب ایکس‌ام‌ال"
 pub func XmlTagEnd(xml: str, start: int): int:
     n := xml.Len()
-    bp := _bp(xml)
-    mut i := start
-    mut in_quote := false
-    mut quote := 34
-    until i < n:
-        code := _ub(bp, i)
-        if in_quote:
-            if code == quote: in_quote = false end
-        else code == 34 or code == 39:
-            in_quote = true
-            quote = code
-        else code == 62:
-            ret i + 1
-        end
-        i++
-    end
-    ret n
+    if start < 0 or start > n: ret n end
+    ret _xml_tag_end(xml, start)
 end
 
 @en "XmlSelfClosing"
 @fa "بستن خودکار ایکس‌ام‌ال"
 pub func XmlSelfClosing(xml: str, start: int): bool:
-    e := XmlTagEnd(xml, start)
-    if e < start + 2: ret false end
-    bp := _bp(xml)
-    ret _ub(bp, e - 2) == 47
+    if start < 0 or start > xml.Len(): ret false end
+    ret _xml_self_closing(xml, start)
 end
 
 @en "XmlAttr"
 @fa "ویژگی ایکس‌ام‌ال"
 pub func XmlAttr(xml: str, start: int, attr: str): str:
-    e := XmlTagEnd(xml, start)
-    bp := _bp(xml)
-    mut i := start
-    until i < e:
-        if _is_name_boundary(_ub(bp, i)): break end
-        i++
-    end
-    until i < e:
-        until i < e:
-            code := _ub(bp, i)
-            if code != 32 and code != 9 and code != 10 and code != 13: break end
-            i++
-        end
-        if i >= e: break end
-        c0 := _ub(bp, i)
-        if c0 == 62 or c0 == 47: break end
-        name_start := i
-        until i < e:
-            code := _ub(bp, i)
-            if code == 61 or code == 32 or code == 62 or code == 47: break end
-            i++
-        end
-        name := xml.Substr(name_start, i - name_start)
-        mut val := ""
-        mut has_val := false
-        if i < e and _ub(bp, i) == 61:
-            i++
-            if i < e:
-                q := _ub(bp, i)
-                if q == 34 or q == 39:
-                    i++
-                    val_start := i
-                    until i < e:
-                        if _ub(bp, i) == q: break end
-                        i++
-                    end
-                    val = xml.Substr(val_start, i - val_start)
-                    has_val = true
-                    if i < e: i++ end
-                end
-            end
-        end
-        if has_val and name == attr:
-            ret XmlUnescape(val)
-        end
-    end
-    ret ""
+    if start < 0 or start > xml.Len(): ret "" end
+    ret _xml_attr(xml, start, attr)
 end
 
 @en "XmlFindClose"
 @fa "یافتن بستن ایکس‌ام‌ال"
 pub func XmlFindClose(xml: str, tag: str, content_start: int): int:
-    close_tag := "/".Concat(tag)
-    mut depth := 1
-    mut pos := content_start
-    until depth > 0:
-        open_idx := XmlFind(xml, tag, pos)
-        close_idx := XmlFind(xml, close_tag, pos)
-        if close_idx < 0: ret -1 end
-        if open_idx >= 0 and open_idx < close_idx:
-            if XmlSelfClosing(xml, open_idx):
-                pos = XmlTagEnd(xml, open_idx)
-            else:
-                depth++
-                pos = XmlTagEnd(xml, open_idx)
-            end
-        else:
-            depth--
-            if depth <= 0: ret close_idx end
-            pos = XmlTagEnd(xml, close_idx)
-        end
-    end
-    ret -1
+    if content_start < 0 or content_start > xml.Len(): ret -1 end
+    ret _xml_find_close(xml, tag, content_start)
 end
 
 @en "XmlInner"
 @fa "درون ایکس‌ام‌ال"
 pub func XmlInner(xml: str, tag: str, from: int): str:
-    open_idx := XmlFind(xml, tag, from)
-    if open_idx < 0: ret "" end
-    if XmlSelfClosing(xml, open_idx): ret "" end
-    content_start := XmlTagEnd(xml, open_idx)
-    close_idx := XmlFindClose(xml, tag, content_start)
-    if close_idx < 0: ret "" end
-    ret xml.Substr(content_start, close_idx - content_start)
+    start := from < 0 ? 0 : from
+    if start > xml.Len(): ret "" end
+    ret _xml_inner(xml, tag, start)
 end

@@ -1,6 +1,7 @@
 #!/bin/sh
 
 set -u
+unset SALAM_EXEC_TIMEOUT_MS
 SALAM="${1:-${SALAM:-salam}}"
 PORT=$((49400 + $$ % 400))
 T=$(mktemp -d)

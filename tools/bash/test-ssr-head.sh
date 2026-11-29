@@ -66,6 +66,7 @@ for path in / /about /plain /article/three /post/hello /post/lost /nowhere /note
     echo "== server $path"
     curl -s -o served.html -w '%{http_code}\n' "$url$path"
     head_of served.html
+    grep -oE '<script type="application/ld\+json">[^<]*</script>' served.html
 done
 
 if [ "${SALAM_TEST_BROWSER:-}" = 1 ]; then

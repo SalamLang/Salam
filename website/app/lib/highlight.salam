@@ -19,16 +19,35 @@ import io
 import str
 import sync
 
+include scrap "scrap.salam"
+
+const PLAIN := 0
+const COMMENT := 1
+const TEXT := 2
+const NUMBER := 3
+const KEYWORD := 4
+const TYPE := 5
+const BUILTIN := 6
+const NAME := 7
+const SHORT := 24
+
 mut LOCK := sync.NewMutex()
 mut READY := false
-mut CLASSES := HashMap {} as HashMap<str, str>
+mut CLASSES := HashMap {} as HashMap<str, int>
+mut SEEN := HashMap {} as HashMap<str, str>
 
 pub struct Token:
     pub kind: str = ""
     pub text: str = ""
 end
 
-func add(words: str, kind: str, prefix: str):
+struct Mark:
+    pub kind: int = 0
+    pub start: int = 0
+    pub stop: int = 0
+end
+
+func add(words: str, kind: int, prefix: str):
     each item in json.Items(words):
         word := json.Unquote(item)
         if not str.Contains(word, " "):
@@ -45,18 +64,18 @@ func load(path: str):
     each key in json.Keys(table):
         raw := json.Get(table, key)
         if key == "func":
-            add(raw, "f", "decl:")
+            add(raw, NAME, "decl:")
         else key == "struct" or key == "enum" or key == "interface" or key == "type" or
             key == "package" or key == "component" or key == "impl":
-            add(raw, "t", "decl:")
+            add(raw, TYPE, "decl:")
         end
         if key == "types" or key == "intrinsic_types":
-            add(raw, "t", "")
+            add(raw, TYPE, "")
         else key == "print" or key == "println" or key == "printerr" or key == "printerrln" or
             key == "input":
-            add(raw, "b", "")
+            add(raw, BUILTIN, "")
         else key != "contextual":
-            add(raw, "k", "")
+            add(raw, KEYWORD, "")
         end
     end
 end
@@ -135,54 +154,72 @@ func text_of(cps: Vector<int>, start: int, stop: int): str:
         str.BufAppendCp(b, cps.Get(k))
         k++
     end
-    ret str.Clone(str.BufStr(b))
+    ret str.BufStr(b)
 end
 
-func push(out &: Vector<Token>, kind: str, text: str):
+func label(kind: int): str:
+    if kind == COMMENT:
+        ret "c"
+    else kind == TEXT:
+        ret "s"
+    else kind == NUMBER:
+        ret "n"
+    else kind == KEYWORD:
+        ret "k"
+    else kind == TYPE:
+        ret "t"
+    else kind == BUILTIN:
+        ret "b"
+    else kind == NAME:
+        ret "f"
+    end
+    ret ""
+end
+
+func push(out &: Vector<Mark>, kind: int, start: int, stop: int):
     if out.Len() > 0:
         mut last := out.Get(out.Len() - 1)
         if last.kind == kind:
-            last.text += text
+            last.stop = stop
             out.Set(out.Len() - 1, last)
             ret
         end
     end
-    out.Push(Token { kind = kind, text = text })
+    out.Push(Mark { kind = kind, start = start, stop = stop })
 end
 
-func scan(code: str): Vector<Token>:
-    cps := str.CodePoints(code)
+func scan(cps: Vector<int>): Vector<Mark>:
     n := cps.Len()
-    mut out := Vector {} as Vector<Token>
+    mut out := Vector {} as Vector<Mark>
     mut i := 0
-    mut pending := ""
+    mut pending := PLAIN
     until i < n:
         cp := cps.Get(i)
         nx := i + 1 < n ? cps.Get(i + 1) : -1
         mut j := i + 1
-        mut kind := ""
+        mut kind := PLAIN
         if not is_ident(cp) and cp != 32 and cp != 9:
-            pending = ""
+            pending = PLAIN
         end
         if cp == 47 and nx == 47:
             until j < n and cps.Get(j) != 10:
                 j++
             end
-            kind = "c"
+            kind = COMMENT
         else cp == 47 and nx == 42:
             j = i + 2
             until j < n and not (cps.Get(j) == 42 and j + 1 < n and cps.Get(j + 1) == 47):
                 j++
             end
             j = j + 2 > n ? n : j + 2
-            kind = "c"
+            kind = COMMENT
         else cp == 34 and closes_triple(cps, i, cp):
             j = i + 3
             until j < n and not closes_triple(cps, j, cp):
                 j++
             end
             j = j < n ? j + 3 : n
-            kind = "s"
+            kind = TEXT
         else cp == 34:
             until j < n and cps.Get(j) != cp and cps.Get(j) != 10:
                 if cps.Get(j) == 92:
@@ -191,61 +228,96 @@ func scan(code: str): Vector<Token>:
                 j++
             end
             j = j < n ? j + 1 : n
-            kind = "s"
+            kind = TEXT
         else cp == 171:
             until j < n and cps.Get(j) != 187 and cps.Get(j) != 10:
                 j++
             end
             j = j < n ? j + 1 : n
-            kind = "s"
+            kind = TEXT
         else cp == 96:
             until j < n and cps.Get(j) != 96:
                 j++
             end
             j = j < n ? j + 1 : n
-            kind = "s"
+            kind = TEXT
         else str.IsAnyDigit(cp):
             until j < n and (str.IsAnyDigit(cps.Get(j)) or cps.Get(j) == 46 or cps.Get(j) == 95):
                 j++
             end
-            kind = "n"
+            kind = NUMBER
         else is_ident(cp):
             until j < n and is_ident(cps.Get(j)):
                 j++
             end
             word := text_of(cps, i, j)
-            if pending != "":
+            if pending != PLAIN:
                 j = name_run_end(cps, j)
-                kind = str.Clone(pending)
-                pending = ""
+                kind = pending
+                pending = PLAIN
             else CLASSES.Has(word):
-                kind = str.Clone(CLASSES.Get(word))
-                pending = CLASSES.Has("decl:" + word) ? str.Clone(CLASSES.Get("decl:" + word)) : ""
+                kind = CLASSES.Get(word)
+                opener := "decl:" + word
+                pending = CLASSES.Has(opener) ? CLASSES.Get(opener) : PLAIN
+                scrap.Text(opener)
             else next_visible(cps, j) == 40:
-                kind = "f"
+                kind = NAME
             end
+            scrap.Text(word)
         end
-        push(out, kind, text_of(cps, i, j))
+        push(out, kind, i, j)
         i = j
     end
     ret out
 end
 
+func shared(text: str): str:
+    if text.Len() > SHORT:
+        ret str.Clone(text)
+    end
+    _l := sync.Lock(LOCK)
+    if not SEEN.Has(text):
+        SEEN.Put(str.Clone(text), str.Clone(text))
+    end
+    kept := SEEN.Get(text)
+    _u := sync.Unlock(LOCK)
+    ret kept
+end
+
 pub func RightToLeft(code: str): bool:
     open_words()
-    each token in scan(code):
-        if token.kind != "s" and token.kind != "c":
-            each cp in str.CodePoints(token.text):
+    cps := str.CodePoints(code)
+    marks := scan(cps)
+    mut found := false
+    each mark in marks:
+        if mark.kind != TEXT and mark.kind != COMMENT:
+            mut at := mark.start
+            until at < mark.stop:
+                cp := cps.Get(at)
                 if cp >= 1424 and cp <= 2303 and cp != 1548:
-                    ret true
+                    found = true
                 end
+                at++
             end
         end
     end
-    ret false
+    marks.Free()
+    cps.Free()
+    ret found
 end
 
 pub func Tokens(code: str): Vector<Token>:
     open_words()
-    ret scan(code)
+    cps := str.CodePoints(code)
+    marks := scan(cps)
+    mut out := Vector {} as Vector<Token>
+    out.Reserve(marks.Len())
+    each mark in marks:
+        piece := text_of(cps, mark.start, mark.stop)
+        out.Push(Token { kind = label(mark.kind), text = shared(piece) })
+        scrap.Text(piece)
+    end
+    marks.Free()
+    cps.Free()
+    ret out
 end

@@ -370,12 +370,51 @@ func build_unsigned(opt &: Dr): int:
 
     scratch := scratch_for(opt)
     lk := lock_scratch(scratch)
-    brc := build_c(opt, scratch, lib_stem, lib_export_pub)
+    brc := build_c_with_fallback(opt, scratch, lib_stem, lib_export_pub)
     unlock_scratch(lk)
     if brc != 0 and link_failed:
         report_gap_if_any(opt)
     end
     ret brc
+end
+
+func build_c_with_fallback(opt &: Dr, scratch: str, lib_stem: str, lib_export_pub: bool): int:
+    cc_asked := opt.cc
+    nlibs := opt.lib_paths.Len()
+    cache_asked := opt.pkg_cache
+    opt.pkg_cache_failed = false
+    rc := build_c(opt, scratch, lib_stem, lib_export_pub)
+    if rc == 0 or not opt.pkg_cache_failed:
+        ret rc
+    end
+    io.EPrintln(
+        i18.Tr("salam: the build with the package cache failed; building again without it")
+    )
+    opt.cc = cc_asked
+    until opt.lib_paths.Len() > nlibs:
+        _dropped := opt.lib_paths.Pop()
+    end
+    opt.pkg_cache = false
+    again := build_c(opt, scratch, lib_stem, lib_export_pub)
+    opt.pkg_cache = cache_asked
+    ret again
+end
+
+func cc_unit_cmd(
+    cc: str, mode: str, scratch: str, flags: str, unit: str, output: str
+): str:
+    mut sb := str.NewBuilder()
+    defer str.BufFree(sb)
+    str.BufAppend(sb, cc)
+    str.BufAppend(sb, mode)
+    str.BufAppend(sb, " -I. -I")
+    str.BufAppend(sb, shell_arg(scratch))
+    str.BufAppend(sb, flags)
+    str.BufAppendChar(sb, 32)
+    str.BufAppend(sb, shell_arg(unit))
+    str.BufAppend(sb, " -o ")
+    str.BufAppend(sb, shell_arg(output))
+    ret str.BufStr(sb)
 end
 
 func report_gap_if_any(opt &: Dr):
@@ -440,6 +479,7 @@ func build_c(opt &: Dr, scratch: str, lib_stem0: str, lib_export_pub: bool): int
         export_cnames.Push(cname)
     end
 
+    cc_asked := opt.cc
     mut musl_tcc := MuslTcc {}
     mut resolved := ""
     mut bundled := false
@@ -501,8 +541,12 @@ func build_c(opt &: Dr, scratch: str, lib_stem0: str, lib_export_pub: bool): int
         end
     end
 
+    pkgc := pkg_cache_open(lgr, opt, cc_asked, musl_tcc.active)
+
     mut cfiles := Vector {} as Vector<str>
+    mut cfile_lib := Vector {} as Vector<bool>
     mut generated := Vector {} as Vector<str>
+    defer cfile_lib.Free()
     defer cfiles.Free()
     defer generated.Free()
     mut first_module := ""
@@ -777,9 +821,28 @@ func build_c(opt &: Dr, scratch: str, lib_stem0: str, lib_export_pub: bool): int
     end
     defer win_res_drop(res)
 
+    mut w_lib := Vector {} as Vector<bool>
+    defer w_lib.Free()
+    each wp in w_path:
+        w_lib.Push(pkgc.active and pkg_is_library(opt, wp))
+    end
+    cg.SetUniformPrelude(pkgc.active)
+
     mut cg_status := Vector {} as Vector<int>
     emit_modules(
-        lgr, s, a, opt, scratch, w_global, w_prog, w_module, w_entry, w_pkg, w_path, cg_status
+        lgr,
+        s,
+        a,
+        opt,
+        scratch,
+        w_global,
+        w_prog,
+        w_module,
+        w_entry,
+        w_pkg,
+        w_path,
+        w_lib,
+        cg_status
     )
     repeat w_prog.Len() in bi:
         cpath := mod_c_path(scratch, w_module.Get(bi))
@@ -788,8 +851,10 @@ func build_c(opt &: Dr, scratch: str, lib_stem0: str, lib_export_pub: bool): int
         if st < 0:
             all_ok = false
             failed_files.Push(w_path.Get(bi))
+            opt.pkg_cache_failed = pkgc.active
         else:
             cfiles.Push(cpath)
+            cfile_lib.Push(w_lib.Get(bi))
             generated.Push(cpath)
             generated.Push(hpath)
         end
@@ -1006,12 +1071,20 @@ func build_c(opt &: Dr, scratch: str, lib_stem0: str, lib_export_pub: bool): int
             mut job_sizes := Vector {} as Vector<i64>
             mut key_paths := Vector {} as Vector<str>
             mut key_texts := Vector {} as Vector<str>
+            section_flags := pkgc.active ? " -ffunction-sections -fdata-sections" : ""
+            code_flags := opt_flag + pic_flag + alias_flag + werror_flag + dbg_flag2 + asan_flag +
+                section_flags
+            unit_flags := code_flags + link_defines
             key_base := obj_key_base(
-                cfiles,
-                opt.cc + " -c -I. -I" + shell_arg(
-                    scratch
-                ) + opt_flag + pic_flag + alias_flag + werror_flag + dbg_flag2 + asan_flag + link_defines
+                cfiles, opt.cc + " -c -I. -I" + shell_arg(scratch) + unit_flags
             )
+            mut lib_units := Vector {} as Vector<int>
+            mut pre_jobs := Vector {} as Vector<str>
+            mut pre_sizes := Vector {} as Vector<i64>
+            mut store_units := Vector {} as Vector<str>
+            mut store_keys := Vector {} as Vector<str>
+            mut store_objs := Vector {} as Vector<str>
+            mut cache_hits := 0
             repeat cfiles.Len() in ci2:
                 cf2 := cfiles.Get(ci2)
                 obj2 := str.Substr(cf2, 0, str.Len(cf2) - 2) + ".o"
@@ -1024,24 +1097,52 @@ func build_c(opt &: Dr, scratch: str, lib_stem0: str, lib_export_pub: bool): int
                 _rmk2 := os.Remove(kpath)
                 key_paths.Push(kpath)
                 key_texts.Push(ktext)
-                mut jb := str.NewBuilder()
-                str.BufAppend(jb, opt.cc)
-                str.BufAppend(jb, " -c -I. -I")
-                str.BufAppend(jb, shell_arg(scratch))
-                str.BufAppend(jb, opt_flag)
-                str.BufAppend(jb, pic_flag)
-                str.BufAppend(jb, alias_flag)
-                str.BufAppend(jb, werror_flag)
-                str.BufAppend(jb, dbg_flag2)
-                str.BufAppend(jb, asan_flag)
-                str.BufAppend(jb, link_defines)
-                str.BufAppendChar(jb, 32)
-                str.BufAppend(jb, shell_arg(cf2))
-                str.BufAppend(jb, " -o ")
-                str.BufAppend(jb, shell_arg(obj2))
-                jobs.Push(str.BufStr(jb))
+                if pkgc.active and cfile_lib.Get(ci2):
+                    lib_units.Push(ci2)
+                    pre_jobs.Push(
+                        cc_unit_cmd(opt.cc, " -E -P", scratch, unit_flags, cf2, cf2 + ".i")
+                    )
+                    pre_sizes.Push(os.FileSize(cf2))
+                    continue
+                end
+                jobs.Push(cc_unit_cmd(opt.cc, " -c", scratch, unit_flags, cf2, obj2))
                 job_sizes.Push(os.FileSize(cf2))
-                str.BufFree(jb)
+            end
+            _pt_cc := pf.Begin(pf.TP_CC, "")
+            crc = compile_parallel(pre_jobs, pre_sizes)
+            each li in lib_units:
+                lib_c := cfiles.Get(li)
+                lib_obj := objs.Get(li)
+                expanded := lib_c + ".i"
+                if crc == 0:
+                    okey := pkg_object_key(pkgc, opt.cc + code_flags, expanded)
+                    if not opt.force and pkg_fetch(pkgc, okey, lib_obj):
+                        cache_hits++
+                    else:
+                        jobs.Push(
+                            cc_unit_cmd(opt.cc, " -c", scratch, unit_flags, lib_c, lib_obj)
+                        )
+                        job_sizes.Push(os.FileSize(lib_c))
+                        store_units.Push(lib_c)
+                        store_keys.Push(okey)
+                        store_objs.Push(lib_obj)
+                    end
+                end
+                if not opt.keep_temp:
+                    _rmi := os.Remove(expanded)
+                end
+            end
+            if pkgc.active:
+                lg.Log(
+                    lgr,
+                    lg.PH_DRIVER,
+                    lg.LOG_INFO,
+                    "package cache: reused " + str.FromInt(
+                        cache_hits as i64
+                    ) + ", compiled " + str.FromInt(
+                        store_objs.Len() as i64
+                    ) + " (" + pkgc.dir + ")"
+                )
             end
             lg.Log(
                 lgr,
@@ -1054,13 +1155,31 @@ func build_c(opt &: Dr, scratch: str, lib_stem0: str, lib_export_pub: bool): int
                         (cfiles.Len() - jobs.Len()) as i64
                 ) + " cached object" + plural_suffix(cfiles.Len() - jobs.Len())
             )
-            _pt_cc := pf.Begin(pf.TP_CC, "")
-            crc = compile_parallel(jobs, job_sizes)
+            if crc == 0:
+                crc = compile_parallel(jobs, job_sizes)
+            end
             pf.End(pf.TP_CC, _pt_cc)
             pf.Count(pf.TC_MODULES_BUILT, jobs.Len() as i64)
             pf.Count(pf.TC_MODULES_CACHED, (cfiles.Len() - jobs.Len()) as i64)
+            if crc == 0:
+                pkg_publish_units(
+                    pkgc,
+                    opt,
+                    scratch,
+                    unit_flags,
+                    code_flags,
+                    store_units,
+                    store_keys,
+                    store_objs
+                )
+            end
             jobs.Free()
             job_sizes.Free()
+            lib_units.Free()
+            pre_sizes.Free()
+            store_units.Free()
+            store_keys.Free()
+            store_objs.Free()
             if crc != 0:
                 lg.Log(
                     lgr,
@@ -1085,6 +1204,9 @@ func build_c(opt &: Dr, scratch: str, lib_stem0: str, lib_export_pub: bool): int
                     mut cmdb2 := str.NewBuilder()
                     str.BufAppend(cmdb2, is_lib ? lib_linker(opt) : opt.cc)
                     str.BufAppend(cmdb2, asan_flag)
+                    if pkgc.active:
+                        str.BufAppend(cmdb2, " -Wl,--gc-sections")
+                    end
                     if is_lib:
                         str.BufAppend(cmdb2, lib_link_flags(opt, output, lib_stem))
                     end
@@ -1209,6 +1331,7 @@ func build_c(opt &: Dr, scratch: str, lib_stem0: str, lib_export_pub: bool): int
                     end
                 end
             end
+            opt.pkg_cache_failed = pkgc.active and crc != 0
             objs.Free()
             key_paths.Free()
             key_texts.Free()

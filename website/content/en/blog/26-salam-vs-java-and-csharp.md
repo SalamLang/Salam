@@ -121,7 +121,7 @@ Both platforms have answers. GraalVM Native Image compiles a Java application ah
 
 Salam starts from the other end. `salam build` produces one native executable; there is no runtime to install and nothing to warm up, and memory is what the program allocates, with no collector heap on top. The flip side is that there is no JIT either: the code is optimized once, at build time, and cannot adapt to the workload the way HotSpot or RyuJIT can.
 
-Neither Java nor C# is part of Salam's published [benchmark](/speed/), so there are no measured numbers for this comparison. The benchmark does compare Salam with C, C++, Rust and Go on 39 short programs (Salam averaged 10.6 ms, C 11.7 ms and Rust 11.3 ms, with the caveat that start-up is part of each time and gaps under about 5% are noise). Short programs like those flatter AOT languages against JIT ones, so they would not be a fair test of a JVM's steady state anyway.
+Neither Java nor C# is part of Salam's published [benchmark](/speed/), so there are no measured numbers for this comparison. The benchmark does compare Salam with C, C++, Rust and Go on 39 short programs (Salam was fastest on average, 10.6 ms against 11.3 ms for Rust and 11.7 ms for C, with the caveat that start-up is part of each time and gaps under about 5% are noise). Short programs like those flatter AOT languages against JIT ones, so they would not be a fair test of a JVM's steady state anyway.
 
 ## Garbage collection vs explicit freeing {#gc}
 

@@ -158,7 +158,7 @@ The C build is larger because it links whole precompiled standard library module
 | Special abilities   | `--asan`, `memcheck`, `--protect`, choice of C compiler | cross-compiling, Wasm, bare metal                                        | `--cpu` levels, built-in linker, `--icf`                                                                   |
 | Main cost           | depends on an external toolchain                        | large compiler binary                                                    | newest backend, library code still behind LLVM                                                             |
 
-On the project's [speed page](/speed/), Salam was measured with its LLVM backend at `-O3`: 10.6 ms on average over 39 programs, against 11.7 ms for C and 11.3 ms for Rust, which is the same range rather than a ranking. The same page notes that a plain C-backend build with tcc and no optimizer averaged 11.0 ms on those programs, because most of them finish in a few milliseconds and process start-up is a large share of each time. Backend choice matters most for long-running, compute-heavy code, and much less for short command-line tools.
+On the project's [speed page](/speed/), Salam was measured with its LLVM backend at `-O3`: 10.6 ms on average over 39 programs, against 11.7 ms for C and 11.3 ms for Rust, so Salam was ahead of both on average. The same page notes that a plain C-backend build with tcc and no optimizer averaged 11.0 ms on those programs, because most of them finish in a few milliseconds and process start-up is a large share of each time. Backend choice matters most for long-running, compute-heavy code, and much less for short command-line tools.
 
 ## Which Salam backend should you use? {#when-to-use}
 

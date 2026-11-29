@@ -1,0 +1,499 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+package driver
+
+import os
+import str
+import mem
+import time
+import crypto
+import os.shell
+
+include pth "../sal_path.salam"
+include lg "../logger.salam"
+include sm "../semantic/semantic.salam"
+include co "../sal_core.salam"
+include pm "../pkgmgr/pkgmgr.salam"
+
+const PKG_CACHE_FORMAT := "salam-pkgcache-1"
+
+mut g_pkg_tmp_seq := 0
+
+struct PkgCache:
+    pub active: bool = false
+    pub dir: str = ""
+    pub seed: str = ""
+end
+
+if SALAM_OS_LINUX:
+    func pkg_cache_host(): bool: ret true end
+else:
+    func pkg_cache_host(): bool: ret false end
+end
+
+func pkg_cache_wanted(opt &: Dr): bool:
+    e := str.Lower(os.Env("SALAM_PKG_CACHE"))
+    if str.Equals(e, "0") or str.Equals(e, "off") or str.Equals(e, "false"):
+        ret false
+    end
+    ret opt.pkg_cache
+end
+
+func pkg_cache_applies(opt &: Dr, cc_asked: str, musl: bool): bool:
+    if not pkg_cache_host() or not pkg_cache_wanted(opt) or musl:
+        ret false
+    end
+    if opt.command != CMD_BUILD and opt.command != CMD_RUN:
+        ret false
+    end
+    if not opt.safe or opt.lto or opt.debug_info or opt.asan or opt.protect or opt.emit_c:
+        ret false
+    end
+    if opt.llvm_opt_set or opt.ui_target != 0 or opt.ssr_server or opt.exports.Len() > 0:
+        ret false
+    end
+    if str.Len(opt.lib_kind) > 0 or str.Len(opt.llvm_target) > 0:
+        ret false
+    end
+    ret not str.Contains(opt.cc, "tcc") and not str.Contains(
+        cc_asked, " -"
+    ) and not str.Contains(
+        cc_asked, "native"
+    )
+end
+
+func pkg_cache_dir(): str:
+    if str.Len(os.Env("SALAM_CACHE")) == 0 and str.Len(
+        os.Env("XDG_CACHE_HOME")
+    ) == 0 and str.Len(os.Env("HOME")) == 0:
+        ret ""
+    end
+    ret abs_of(cache_root() + "/salam/pkgcache")
+end
+
+func pkg_temp_suffix(): str:
+    g_pkg_tmp_seq++
+    ret ".tmp-" + driver_pid() + "-" + time.NowMicros() + "-" + str.FromInt(g_pkg_tmp_seq as i64)
+end
+
+func pkg_dir_writable(dir: str): bool:
+    if str.Len(dir) == 0 or os.MkdirAll(dir) != 0:
+        ret false
+    end
+    probe := pth.PathJoin(dir, "probe" + pkg_temp_suffix())
+    if os.WriteFile(probe, PKG_CACHE_FORMAT) < 0:
+        ret false
+    end
+    ret os.Remove(probe) == 0
+end
+
+func pkg_cc_identity(cc: str): str:
+    mut tool := unquote_tool(cc)
+    if str.Len(tool) == 0:
+        ret ""
+    end
+    if not pth.PathIsAbs(tool):
+        mut found := ""
+        if not sm.FindPathTool(tool, found):
+            ret ""
+        end
+        tool = found
+    end
+    mut out := tool_identity(tool)
+    each flag in ["--version", "-dumpmachine"]:
+        mut args := Vector {} as Vector<str>
+        args.Push(flag)
+        r := shell.Run(tool, args)
+        args.Free()
+        if r.code != 0 or str.Len(r.out) == 0:
+            ret ""
+        end
+        out = out + "\n" + r.out
+    end
+    ret out
+end
+
+func pkg_cache_open(lgr: lg.Logger, opt &: Dr, cc_asked: str, musl: bool): PkgCache:
+    mut pc := PkgCache {}
+    if not pkg_cache_applies(opt, cc_asked, musl):
+        ret pc
+    end
+    self_id := compiler_identity()
+    cc_id := pkg_cc_identity(opt.cc)
+    dir := pkg_cache_dir()
+    if str.Len(self_id) == 0 or str.Len(cc_id) == 0 or not pkg_dir_writable(dir):
+        lg.Log(
+            lgr,
+            lg.PH_DRIVER,
+            lg.LOG_INFO,
+            "package cache: not usable here, building the whole program"
+        )
+        ret pc
+    end
+    pc.active = true
+    pc.dir = dir
+    pc.seed = PKG_CACHE_FORMAT + "\n" + co.VERSION + "|" + co.GIT_COMMIT + co.GIT_DIRTY + "|" +
+        self_id + "\n" + cc_id + "\n"
+    ret pc
+end
+
+func pkg_path_under(path: str, root: str): bool:
+    if str.Len(root) == 0 or str.Len(path) == 0:
+        ret false
+    end
+    rroot := os.RealPath(root)
+    rpath := os.RealPath(path)
+    if str.Len(rroot) == 0 or str.Len(rpath) == 0:
+        ret false
+    end
+    ret str.StartsWith(rpath, rroot + "/")
+end
+
+func pkg_is_library(opt &: Dr, path: str): bool:
+    each own in opt.inputs:
+        if str.Equals(os.RealPath(own), os.RealPath(path)):
+            ret false
+        end
+    end
+    sroot := sm.GetStdlibRoot()
+    if str.Len(sroot) > 0 and pkg_path_under(path, pth.PathJoin(sroot, "std")):
+        ret true
+    end
+    ret pkg_path_under(path, pm.PkgRoot())
+end
+
+func pkg_ident_byte(c: int): bool:
+    ret (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or (c >= 48 and c <= 57) or c == 95
+end
+
+func pkg_temp_stem(stem: str): bool:
+    each known in [
+        "ac", "discard", "ea", "eb", "ec", "ei", "el", "ew", "lam", "own", "pb", "te", "tf", "th",
+        "tmp", "tr", "try", "tryerr", "tryval", "tt", "tup", "tv"
+    ]:
+        if str.Equals(stem, known):
+            ret true
+        end
+    end
+    ret false
+end
+
+func pkg_temp_digits(bp: u8*, from: int, stop: int): int:
+    if stop - from < 7:
+        ret -1
+    end
+    if bp[from] as int != 95 or bp[from + 1] as int != 117 or bp[from + 2] as int != 95 or
+        bp[from + 3] as int != 95 or bp[from + 4] as int != 95:
+        ret -1
+    end
+    mut j := from + 5
+    until j < stop and bp[j] as int >= 97 and bp[j] as int <= 122:
+        j++
+    end
+    if j == from + 5 or j >= stop:
+        ret -1
+    end
+    digits := j
+    until j < stop and bp[j] as int >= 48 and bp[j] as int <= 57:
+        j++
+    end
+    if j != stop or not pkg_temp_stem(bytes_str(bp, from + 5, digits - from - 5)):
+        ret -1
+    end
+    ret digits
+end
+
+func pkg_forward_typedef(bp: u8*, from: int, stop: int): int:
+    head := "typedef struct "
+    hp := (head as void*) as u8*
+    hn := str.Len(head)
+    if from + hn >= stop:
+        ret -1
+    end
+    repeat hn in k:
+        if bp[from + k] != hp[k]:
+            ret -1
+        end
+    end
+    first := from + hn
+    mut j := first
+    until j < stop and pkg_ident_byte(bp[j] as int):
+        j++
+    end
+    size := j - first
+    if size == 0 or j + size + 2 > stop or bp[j] as int != 32:
+        ret -1
+    end
+    second := j + 1
+    repeat size in k2:
+        if bp[first + k2] != bp[second + k2]:
+            ret -1
+        end
+    end
+    semi := second + size
+    if bp[semi] as int != 59:
+        ret -1
+    end
+    if semi + 1 == stop:
+        ret stop
+    end
+    ret bp[semi + 1] as int == 10 ? semi + 2 : -1
+end
+
+func pkg_feed(h &: crypto.Sha256, text: str, from: int, n: int):
+    if n > 0:
+        base := (text as void*) as i64
+        crypto.Sha256Update(h, (base + (from as i64)) as void*, n)
+    end
+end
+
+func pkg_hex(h: crypto.Sha256): str:
+    raw := mem.MustAllocateZeroed(32 as u64)
+    defer mem.Free(raw)
+    crypto.Sha256Final(h, raw)
+    bp := raw as u8*
+    digits := "0123456789abcdef"
+    dp := (digits as void*) as u8*
+    mut sb := str.NewBuilder()
+    defer str.BufFree(sb)
+    repeat 32 in i:
+        v := bp[i] as int
+        str.BufAppendChar(sb, dp[(v >> 4) & 15] as int)
+        str.BufAppendChar(sb, dp[v & 15] as int)
+    end
+    ret str.BufStr(sb)
+end
+
+func pkg_literal_end(bp: u8*, from: int, n: int): int:
+    quote := bp[from] as int
+    mut i := from + 1
+    until i < n and bp[i] as int != quote:
+        if bp[i] as int == 92:
+            i++
+        end
+        i++
+    end
+    ret i + 1
+end
+
+func pkg_ident_end(bp: u8*, from: int, n: int): int:
+    mut j := from
+    until j < n and pkg_ident_byte(bp[j] as int):
+        j++
+    end
+    ret j
+end
+
+func pkg_file_scope_temps(bp: u8*, n: int, pinned &: HashMap<str, bool>):
+    mut depth := 0
+    mut i := 0
+    until i < n:
+        if i == 0 or bp[i - 1] as int == 10:
+            past := pkg_forward_typedef(bp, i, n)
+            if past >= 0:
+                i = past
+                continue
+            end
+        end
+        c := bp[i] as int
+        if c == 34 or c == 39:
+            i = pkg_literal_end(bp, i, n)
+            continue
+        end
+        if c == 123:
+            depth++
+        else c == 125:
+            depth--
+        end
+        if not pkg_ident_byte(c):
+            i++
+            continue
+        end
+        j := pkg_ident_end(bp, i, n)
+        if depth <= 0 and pkg_temp_digits(bp, i, j) >= 0:
+            pinned.Put(bytes_str(bp, i, j - i), true)
+        end
+        i = j
+    end
+end
+
+func pkg_source_digest(seed: str, flags: str, text: str): str:
+    mut h := crypto.Sha256New()
+    pkg_feed(h, seed, 0, str.Len(seed))
+    pkg_feed(h, flags, 0, str.Len(flags))
+    pkg_feed(h, "\n", 0, 1)
+    n := str.Len(text)
+    bp := (text as void*) as u8*
+    mut seen := HashMap {} as HashMap<str, int>
+    defer seen.Free()
+    mut pinned := HashMap {} as HashMap<str, bool>
+    defer pinned.Free()
+    pkg_file_scope_temps(bp, n, pinned)
+    mut done := 0
+    mut i := 0
+    until i < n:
+        if i == 0 or bp[i - 1] as int == 10:
+            past := pkg_forward_typedef(bp, i, n)
+            if past >= 0:
+                pkg_feed(h, text, done, i - done)
+                done = past
+                i = past
+                continue
+            end
+        end
+        c := bp[i] as int
+        if c == 34 or c == 39:
+            i = pkg_literal_end(bp, i, n)
+            continue
+        end
+        if not pkg_ident_byte(c):
+            i++
+            continue
+        end
+        j := pkg_ident_end(bp, i, n)
+        digits := pkg_temp_digits(bp, i, j)
+        name := digits >= 0 ? bytes_str(bp, i, j - i) : ""
+        if digits >= 0 and not pinned.Has(name):
+            if not seen.Has(name):
+                seen.Put(name, seen.Size())
+            end
+            pkg_feed(h, text, done, digits - done)
+            tag := "#" + str.FromInt(seen.Get(name) as i64)
+            pkg_feed(h, tag, 0, str.Len(tag))
+            done = j
+        end
+        i = j
+    end
+    pkg_feed(h, text, done, n - done)
+    ret pkg_hex(h)
+end
+
+func pkg_object_key(pc: PkgCache, flags: str, preprocessed: str): str:
+    if os.FileSize(preprocessed) <= (0 as i64):
+        ret ""
+    end
+    ret pkg_source_digest(pc.seed, flags, os.ReadFile(preprocessed))
+end
+
+func pkg_entry_path(pc: PkgCache, key: str): str:
+    ret pth.PathJoin(pth.PathJoin(pc.dir, str.Substr(key, 0, 2)), key)
+end
+
+func pkg_fetch(pc: PkgCache, key: str, obj: str): bool:
+    if str.Len(key) == 0:
+        ret false
+    end
+    entry := pkg_entry_path(pc, key)
+    if not os.Exists(entry + ".o") or not os.Exists(entry + ".sum"):
+        ret false
+    end
+    want := os.ReadFile(entry + ".sum")
+    _gone := os.Remove(obj)
+    if os.Copy(entry + ".o", obj) != 0 or not str.Equals(digest_file(obj), want):
+        _bad := os.Remove(obj)
+        ret false
+    end
+    ret true
+end
+
+func pkg_publish(tmp: str, final: str, wrote: bool):
+    if not wrote or os.Move(tmp, final) != 0:
+        _rm := os.Remove(tmp)
+    end
+end
+
+func pkg_store(pc: PkgCache, key: str, obj: str):
+    if str.Len(key) == 0 or os.FileSize(obj) <= (0 as i64):
+        ret
+    end
+    entry := pkg_entry_path(pc, key)
+    if os.MkdirAll(pth.PathDir(entry)) != 0:
+        ret
+    end
+    sum := digest_file(obj)
+    otmp := entry + ".o" + pkg_temp_suffix()
+    copied := os.Copy(obj, otmp) == 0 and str.Equals(digest_file(otmp), sum)
+    pkg_publish(otmp, entry + ".o", copied)
+    if copied:
+        stmp := entry + ".sum" + pkg_temp_suffix()
+        wrote := os.WriteFile(stmp, sum) >= 0
+        pkg_publish(stmp, entry + ".sum", wrote)
+    end
+end
+
+func pkg_publish_units(
+    pc: PkgCache,
+    opt &: Dr,
+    scratch: str,
+    unit_flags: str,
+    code_flags: str,
+    units: Vector<str>,
+    keys: Vector<str>,
+    objs: Vector<str>
+):
+    mut jobs := Vector {} as Vector<str>
+    defer jobs.Free()
+    mut sizes := Vector {} as Vector<i64>
+    defer sizes.Free()
+    each unit in units:
+        jobs.Push(cc_unit_cmd(opt.cc, " -E -P", scratch, unit_flags, unit, unit + ".i"))
+        sizes.Push(os.FileSize(unit))
+    end
+    expanded_ok := compile_parallel(jobs, sizes) == 0
+    repeat units.Len() in i:
+        again := units.Get(i) + ".i"
+        if expanded_ok and str.Equals(
+            pkg_object_key(pc, opt.cc + code_flags, again), keys.Get(i)
+        ):
+            pkg_store(pc, keys.Get(i), objs.Get(i))
+        end
+        if not opt.keep_temp:
+            _rm := os.Remove(again)
+        end
+    end
+end
+
+func pkg_count_objects(dir: str): int:
+    if not os.IsDir(dir):
+        ret 0
+    end
+    entries := os.ListDir(dir)
+    defer entries.Free()
+    mut n := 0
+    each e in entries:
+        if str.Equals(e, ".") or str.Equals(e, ".."):
+            continue
+        end
+        full := pth.PathJoin(dir, e)
+        if os.IsDir(full):
+            n += pkg_count_objects(full)
+        else str.EndsWith(e, ".o"):
+            n++
+        end
+    end
+    ret n
+end
+
+pub func BuildCacheDir(): str:
+    ret pkg_cache_dir()
+end
+
+pub func CleanBuildCache(removed &: int): bool:
+    removed = 0
+    dir := pkg_cache_dir()
+    if str.Len(dir) == 0 or not os.IsDir(dir):
+        ret true
+    end
+    removed = pkg_count_objects(dir)
+    ret os.RemoveAll(dir) == 0
+end

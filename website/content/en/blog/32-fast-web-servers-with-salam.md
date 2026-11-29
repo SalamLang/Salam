@@ -185,7 +185,7 @@ Read these numbers with the caveats the [speed page](/speed/) itself gives:
 - The static file row partly measures caching: Salam keeps static files in memory after the first request, while nginx was configured without `open_file_cache`.
 - The repository's [BENCHMARK.md](https://github.com/SalamLang/Salam/blob/main/tests/en/apps/httpbench/bench/BENCHMARK.md), regenerated later on a 4-vCPU GitHub-hosted runner, shows a narrower picture: Salam and Fiber close on the overall mean, and Fiber and nginx slightly ahead on the routes nginx serves itself. Hardware and load change the ranking.
 
-The honest summary: Salam's server is in the same class as the fastest Go frameworks and well ahead of Express and PHP's built-in server in these tests. Rerun the [harness](https://github.com/SalamLang/Salam/tree/main/tests/en/apps/httpbench) on your own hardware before you plan capacity with it. For the language-level benchmark, where Salam lands in the same range as C and Rust, see [Is Salam faster than C and Rust?](/blog/is-salam-faster-than-c-and-rust/)
+The honest summary: Salam's server is in the same class as the fastest Go frameworks and well ahead of Express and PHP's built-in server in these tests. Rerun the [harness](https://github.com/SalamLang/Salam/tree/main/tests/en/apps/httpbench) on your own hardware before you plan capacity with it. For the language-level benchmark, where Salam comes out ahead of C and Rust on average, see [Is Salam faster than C and Rust?](/blog/is-salam-faster-than-c-and-rust/)
 
 ## WebSocket servers and broadcast rooms {#websocket}
 

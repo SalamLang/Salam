@@ -68,13 +68,13 @@ A `dyn` value lives in a small box on the heap. Storing a value copies it into t
 
 ## Generic or dyn? {#choose}
 
-|                                   | `<T: Shape>`                                        | `dyn Shape`                                          |
-| --------------------------------- | --------------------------------------------------- | ---------------------------------------------------- |
+|                                   | `<T: Shape>`                                        | `dyn Shape`                                         |
+| --------------------------------- | --------------------------------------------------- | --------------------------------------------------- |
 | The type is chosen                | While compiling, with one copy of the code per type | At runtime, with one copy of the code for all types |
-| Calls                             | Direct, as fast as hand-written code                | Through a small dispatch step                        |
-| Different types in one collection | No, one type per instance                           | Yes, `Vector<dyn Shape>`                             |
-| Memory                            | Values are stored directly                          | Each value is boxed, and the box has to be freed     |
-| Good for                          | Containers and algorithms                           | Handlers, plugins, lists of different things         |
+| Calls                             | Direct, as fast as hand-written code                | Through a small dispatch step                       |
+| Different types in one collection | No, one type per instance                           | Yes, `Vector<dyn Shape>`                            |
+| Memory                            | Values are stored directly                          | Each value is boxed, and the box has to be freed    |
+| Good for                          | Containers and algorithms                           | Handlers, plugins, lists of different things        |
 
 ## Rules of thumb {#rules}
 

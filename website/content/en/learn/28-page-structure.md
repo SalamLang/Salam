@@ -123,7 +123,7 @@ The introduction of the page or of a section: a title, a logo, a menu. Directly 
 
 ```salam
 header: background = "#0f766e" color = "white" padding = 12
-    h1: content = "Garden Notes" margin = 0 end
+    heading: size = 1 content = "Garden Notes" margin = 0 end
 end
 ```
 

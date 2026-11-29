@@ -2747,13 +2747,16 @@ like `SALAM_OS_LINUX`.
 **Elements** (`std/layout/elements/`, one `LayoutElement` const per element or
 context variant): every current HTML element, with the full list, Persian
 names and placement rules in `docs/LAYOUT_ELEMENTS.md`. Common ones: `box`
-(div), `paragraph`, `heading` (`size = 1..6`), `span`, `link` (a), `image`
+(div), `paragraph`, `heading` (`size = 1..6`, required), `span`, `link`, `image`
 (img), `list`/`ordered list`/`item`, `table`/`row`/`column`, `form`, `input`,
 `select`/`option`, `input` (`type = "textarea"` is the multi-line box), `button`, `label`, `video`/`audio`/`source`,
-`figure`, `details`/`summary`, `dialog`. Every element also accepts its HTML tag
-name (`div`, `a`, `img`, `li`, ...), except the table parts that come from
+`figure`, `details`/`summary`, `dialog`. Many elements also accept their HTML tag
+name (`div`, `img`, `li`, ...), except the table parts that come from
 context: write `header`/`main`/`footer` and `column` inside `table`, never
-`thead`/`tbody`/`tfoot`/`th`/`td`.
+`thead`/`tbody`/`tfoot`/`th`/`td`. Headings and links have exactly one name
+each: `heading` (`سرتیتر`) with `size` (`اندازه`) from 1 to 6, and `link`
+(`پیوند`). `h1` to `h6` and `a` are error E305, a heading without `size` is an
+error, and a size outside 1 to 6 is E306.
 
 The same name can mean different tags by context. Inside `table`, `header`,
 `main` and `footer` become `<thead>`, `<tbody>` and `<tfoot>`. `column` is `<th>`

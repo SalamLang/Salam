@@ -78,7 +78,7 @@ end
 
 pub component ProductPage(id: int):
     p := GetProduct(id)
-    heading: content = p.name end
+    heading: size = 1 content = p.name end
     paragraph: content = "Price: " + p.price end
 end
 ```

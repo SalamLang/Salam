@@ -14,7 +14,6 @@
 package http
 
 import encoding
-import conv
 import time
 
 @en "Cookie"
@@ -50,32 +49,44 @@ pub struct Cookie:
 end
 
 func _cookie_string(c: Cookie): str:
-    mut out := c.name.Concat("=").Concat(encoding.URLEncode(c.value))
+    mut sb := str.NewBuilder()
+    defer str.BufFree(sb)
+    str.BufAppend(sb, c.name)
+    str.BufAppend(sb, "=")
+    value := encoding.URLEncode(c.value)
+    str.BufAppend(sb, value)
+    mem.Free(value as void *)
     if c.path.Len() > 0:
-        out = out.Concat("; Path=").Concat(c.path)
+        str.BufAppend(sb, "; Path=")
+        str.BufAppend(sb, c.path)
     end
     if c.domain.Len() > 0:
-        out = out.Concat("; Domain=").Concat(c.domain)
+        str.BufAppend(sb, "; Domain=")
+        str.BufAppend(sb, c.domain)
     end
     if c.has_max_age:
-        out = out.Concat("; Max-Age=").Concat(conv.FormatInt(c.max_age as i64))
-        expires_at := time.Now() + (c.max_age as i64)
-        out = out.Concat("; Expires=").Concat(time.FormatHTTPDate(expires_at))
+        str.BufAppend(sb, "; Max-Age=")
+        str.BufAppendInt(sb, c.max_age as i64)
+        expires := time.FormatHTTPDate(time.Now() + (c.max_age as i64))
+        str.BufAppend(sb, "; Expires=")
+        str.BufAppend(sb, expires)
+        mem.Free(expires as void *)
     end
     mut force_secure := c.secure
     if c.same_site.Len() > 0:
         if c.same_site == "None":
             force_secure = true
         end
-        out = out.Concat("; SameSite=").Concat(c.same_site)
+        str.BufAppend(sb, "; SameSite=")
+        str.BufAppend(sb, c.same_site)
     end
     if force_secure:
-        out = out.Concat("; Secure")
+        str.BufAppend(sb, "; Secure")
     end
     if c.http_only:
-        out = out.Concat("; HttpOnly")
+        str.BufAppend(sb, "; HttpOnly")
     end
-    ret out
+    ret str.BufStr(sb)
 end
 
 func _parse_cookie_header(raw: str): HashMap<str, str>:
@@ -108,18 +119,46 @@ func _ctx_cookies(h: i64): HashMap<str, str>:
     ret _parse_cookie_header(salam_ctx_kv_get(h, 0, "Cookie"))
 end
 
+func _cookie_span(raw: str, name: str, from &: int, count &: int): bool:
+    bp := (raw as void *) as i8 *
+    n := raw.Len()
+    mut found := false
+    mut start := 0
+    until start < n:
+        mut stop := start
+        until stop < n and (bp[stop] as int) != 59: stop++ end
+        pair := raw.Substr(start, stop - start)
+        eq_at := pair.Find("=")
+        if eq_at >= 0:
+            nm := pair.Substr(0, eq_at).Trim()
+            if nm.Len() > 0 and nm == name:
+                from = start + eq_at + 1
+                count = stop - from
+                found = true
+            end
+        end
+        start = stop + 1
+    end
+    ret found
+end
+
 func _ctx_cookie(h: i64, name: str): str:
-    m := _ctx_cookies(h)
-    if m.Has(name): ret m.Get(name) end
-    ret ""
+    raw := salam_ctx_kv_get(h, 0, "Cookie")
+    mut from := 0
+    mut count := 0
+    if not _cookie_span(raw, name, from, count): ret str.Clone("") end
+    value := raw.Substr(from, count).Trim()
+    ret UrlDecode(value)
 end
 
 func _ctx_has_cookie(h: i64, name: str): bool:
-    ret _ctx_cookies(h).Has(name)
+    mut from := 0
+    mut count := 0
+    ret _cookie_span(salam_ctx_kv_get(h, 0, "Cookie"), name, from, count)
 end
 
 func _ctx_set_cookie(h: i64, c: Cookie):
-    salam_ctx_kv_set_cookie(h, c.name, _cookie_string(c))
+    salam_ctx_kv_set_cookie(h, c.name, _ctx_own(h, _cookie_string(c)))
 end
 
 @en "NewCookie"

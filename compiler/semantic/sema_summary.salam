@@ -149,6 +149,29 @@ func su_prim_ts(ts: str): bool:
         str.Equals(ts, "f32") or str.Equals(ts, "f64")
 end
 
+func su_lit_of_str(a &: at.Ast, holder: int, id: int): bool:
+    ret at.KindOf(a, holder) == at.AST_STRUCT_LIT and str.Equals(at.At(a, id).type_str, "str")
+end
+
+func su_may_take_held(s &: Sema, a &: at.Ast, call: int): bool:
+    ts := at.At(a, call).type_str
+    ret not ow_reader_call(s, a, call) and not su_prim_ts(ts)
+end
+
+func su_held_escapes(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, r: int): bool:
+    value := su_field_value(a, pm, r)
+    p := su_parent(pm, value)
+    if p == 0:
+        ret false
+    end
+    if at.KindOf(a, p) == at.AST_CALL:
+        ret at.At(a, p).a != value and su_may_take_held(s, a, p)
+    end
+    q := su_parent(pm, p)
+    ret at.KindOf(a, p) == at.AST_MEMBER and q != 0 and at.KindOf(a, q) == at.AST_CALL and
+        at.At(a, q).a == p and su_may_take_held(s, a, q)
+end
+
 func su_field_value(a &: at.Ast, pm &: HashMap<int, int>, r: int): int:
     mut cur := r
     until true:
@@ -283,6 +306,9 @@ func su_classify0(
                 if str.Equals(rts, "str") or str.Equals(rts, "uchar"):
                     ret SU_READ
                 end
+                if su_lit_of_str(a, cur, id) and su_may_take_held(s, a, q2):
+                    ret SU_KEEP
+                end
                 me := su_arg_effect(s, a, q2, 0)
                 if me == SU_KEEP and deep:
                     ret SU_READ
@@ -333,6 +359,9 @@ func su_classify0(
                     cur = p
                     continue
                 end
+            end
+            if su_lit_of_str(a, cur, id) and su_may_take_held(s, a, p):
+                ret SU_KEEP
             end
             ret su_arg_effect(s, a, p, ai + 1)
         end
@@ -391,6 +420,10 @@ func su_classify_d(
             break
         end
         if str.Len(inside) > 0:
+            if str.Equals(inside, "str") and su_held_escapes(s, a, pm, r):
+                worst = SU_KEEP
+                break
+            end
             value := su_field_value(a, pm, r)
             if value != r and str.Equals(at.At(a, value).type_str, inside):
                 out := su_classify_d(s, a, pm, value, depth + 1, "")

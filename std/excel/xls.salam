@@ -78,20 +78,42 @@ func _xl_bits_f64(bits: i64): f64:
     ret v
 end
 
+func _xl_push_unit(sb &: str.StringBuilder, unit: int, high &: int):
+    if high != 0:
+        if unit >= 0xdc00 and unit <= 0xdfff:
+            str.BufAppendCp(sb, 0x10000 + ((high - 0xd800) << 10) + (unit - 0xdc00))
+            high = 0
+            ret
+        end
+        str.BufAppendCp(sb, 0xfffd)
+        high = 0
+    end
+    if unit >= 0xd800 and unit <= 0xdbff:
+        high = unit
+    else unit >= 0xdc00 and unit <= 0xdfff:
+        str.BufAppendCp(sb, 0xfffd)
+    else:
+        str.BufAppendCp(sb, unit)
+    end
+end
+
+func _xl_flush_unit(sb &: str.StringBuilder, high &: int):
+    if high != 0: str.BufAppendCp(sb, 0xfffd) end
+    high = 0
+end
+
 func _xl_utf16_name(p: void*, off: int, chars: int): str:
     mut sb := str.NewBuilder()
     defer str.BufFree(sb)
+    mut high := 0
     mut i := 0
     until i < chars:
-        cp := _xl_u16(p, off + i * 2)
-        if cp == 0: break end
-        if cp < 128:
-            str.BufAppendChar(sb, cp)
-        else:
-            str.BufAppendChar(sb, 63)
-        end
+        unit := _xl_u16(p, off + i * 2)
+        if unit == 0: break end
+        _xl_push_unit(sb, unit, high)
         i++
     end
+    _xl_flush_unit(sb, high)
     ret str.BufStr(sb)
 end
 
@@ -290,19 +312,21 @@ func _xl_biff_string(p: void*, n: int, off: int, next &: int): str:
     wide := (flags & 1) != 0
     mut sb := str.NewBuilder()
     defer str.BufFree(sb)
+    mut high := 0
     mut i := 0
     until i < cch:
         if wide:
             if o + 2 > n: break end
-            str.BufAppendCp(sb, _xl_u16(p, o))
+            _xl_push_unit(sb, _xl_u16(p, o), high)
             o += 2
         else:
             if o + 1 > n: break end
-            str.BufAppendChar(sb, _xl_u8(p, o))
+            _xl_push_unit(sb, _xl_u8(p, o), high)
             o++
         end
         i++
     end
+    _xl_flush_unit(sb, high)
     next = o + runs * 4 + ext
     ret str.BufStr(sb)
 end
@@ -359,6 +383,7 @@ func _sst_string(s &: _SstReader): str:
     if (flags & 4) != 0: ext = _sst_u32(s) end
     mut sb := str.NewBuilder()
     defer str.BufFree(sb)
+    mut high := 0
     mut i := 0
     until i < cch:
         if s.seg >= s.starts.Len(): break end
@@ -371,16 +396,16 @@ func _sst_string(s &: _SstReader): str:
         end
         if wide:
             if s.pos + 2 > s.lens.Get(s.seg):
-                cp := _sst_u8(s)
-                str.BufAppendChar(sb, cp)
+                _xl_push_unit(sb, _sst_u8(s), high)
             else:
-                str.BufAppendCp(sb, _sst_u16(s))
+                _xl_push_unit(sb, _sst_u16(s), high)
             end
         else:
-            str.BufAppendChar(sb, _sst_u8(s))
+            _xl_push_unit(sb, _sst_u8(s), high)
         end
         i++
     end
+    _xl_flush_unit(sb, high)
     _sst_skip(s, runs * 4 + ext)
     ret str.BufStr(sb)
 end
@@ -640,7 +665,7 @@ func _xl_bound_sheet_name(p: void*, body: int, len: int): str:
     defer str.BufFree(sb)
     mut i := 0
     until i < cch and 8 + i < len:
-        str.BufAppendChar(sb, _xl_u8(p, body + 8 + i))
+        str.BufAppendCp(sb, _xl_u8(p, body + 8 + i))
         i++
     end
     ret str.BufStr(sb)

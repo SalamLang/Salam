@@ -16,7 +16,7 @@ The text of an element is its `content` attribute. It is always plain text: a `<
 
 {{example.web-text-article}}
 
-The preview above is the real page the compiler built. The `global` line is a style rule for the whole page, and you will meet it again in the CSS lessons; here it only gives the page a readable font and a comfortable width.
+The preview above is the real page the compiler built. The `global` line is a style rule for the whole page, and you will meet it again in the style lessons; here it only gives the page a readable font and a comfortable width.
 
 ## Headings {#headings}
 
@@ -57,7 +57,7 @@ A page in English often contains a Persian name, and a Persian page often contai
 
 ## Reference: every text element {#reference}
 
-Each element below is shown with a short example. Wherever an element has attributes of its own they are listed under it, and the attributes that every element has are in [the lesson on the head and global attributes](/learn/page/head/). The examples are checked by the compiler, so you can paste any of them inside a `page:` block. Persian names work in any file, and the Persian lessons use them.
+Each element below is shown with a short example. Wherever an element has attributes of its own they are listed under it, and the attributes that every element has are in [the lesson on the head and global attributes](/learn/layout/page/head/). The examples are checked by the compiler, so you can paste any of them inside a `page:` block. Persian names work in any file, and the Persian lessons use them.
 
 ### `heading` _(Persian: `سرتیتر`; HTML: `<h1>`)_ {#el-heading}
 

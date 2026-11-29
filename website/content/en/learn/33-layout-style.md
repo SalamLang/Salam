@@ -10,7 +10,7 @@ lead: Every element in a Salam page is a box, and you style it with properties w
 
 ## Properties are attributes {#properties}
 
-A style property is written like any attribute: `name = value` inside the element. Names may have spaces, such as `min width` or `font size`. A misspelled name or a value of the wrong kind is a compile error, and the message tells you what was expected. Every property of the language is listed in the [style vocabulary reference](/learn/style-reference/).
+A style property is written like any attribute: `name = value` inside the element. Names may have spaces, such as `min width` or `font size`. A misspelled name or a value of the wrong kind is a compile error, and the message tells you what was expected. Every property of the language is listed in the [style vocabulary reference](/learn/layout/style/reference/).
 
 ## Numbers, percent and units {#values}
 
@@ -20,7 +20,7 @@ A bare number uses the natural unit of the property: pixels for lengths, millise
 
 ## Colours {#colors}
 
-A colour is written in quotes: a name such as `"red"`, or a hex colour with 3, 4, 6 or 8 digits (`"#rgb"`, `"#rrggbb"`, `"#rrggbbaa"`), where the last pair is the transparency. The [reference](/learn/style-reference/) lists the other colour forms of the standard.
+A colour is written in quotes: a name such as `"red"`, or a hex colour with 3, 4, 6 or 8 digits (`"#rgb"`, `"#rrggbb"`, `"#rrggbbaa"`), where the last pair is the transparency. The [reference](/learn/layout/style/reference/) lists the other colour forms of the standard.
 
 {{example.dsl-colors}}
 
@@ -49,4 +49,4 @@ A `component` packages a piece of page with parameters, and `content: end` marks
 {{example.dsl-components}}
 
 > [!NOTE]
-> Next: [text and fonts](/learn/css/text/).
+> Next: [text and fonts](/learn/layout/style/text/).

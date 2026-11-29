@@ -121,7 +121,7 @@ A new design is a new name in the `design` list plus its own styles, one set per
 
 ## The component lessons {#next}
 
-- [Form components](/learn/design-forms/): button, input, checkbox, switch, select and the rest.
-- [Display components](/learn/design-display/): card, badge, alert, table, avatar and more.
-- [Overlays and navigation](/learn/design-overlays/): tabs, dialog, menus, tooltip.
-- [More components](/learn/design-extras/): toast, command, calendar, carousel, sidebar and charts.
+- [Form components](/learn/layout/design/forms/): button, input, checkbox, switch, select and the rest.
+- [Display components](/learn/layout/design/display/): card, badge, alert, table, avatar and more.
+- [Overlays and navigation](/learn/layout/design/overlays/): tabs, dialog, menus, tooltip.
+- [More components](/learn/layout/design/extras/): toast, command, calendar, carousel, sidebar and charts.

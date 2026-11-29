@@ -16,7 +16,7 @@ lead: Text properties are inherited: set them once on an outer box and every tex
 
 ## Inheritance {#inherit}
 
-Properties of text are passed down to children: `color`, `font`, `font size`, `font weight`, `italic`, `line height`, `letter spacing`, `text align` and the others in the text part of the [reference](/learn/style-reference/#text). Box properties such as `padding` are not inherited.
+Properties of text are passed down to children: `color`, `font`, `font size`, `font weight`, `italic`, `line height`, `letter spacing`, `text align` and the others in the text part of the [reference](/learn/layout/style/reference/#text). Box properties such as `padding` are not inherited.
 
 ## Alignment and direction {#align}
 
@@ -31,4 +31,4 @@ Without a setting the page is right to left when its `lang` is a right to left l
 {{example.dsl-text-clip}}
 
 > [!NOTE]
-> Next: [colours and backgrounds](/learn/css/backgrounds/).
+> Next: [colours and backgrounds](/learn/layout/style/backgrounds/).

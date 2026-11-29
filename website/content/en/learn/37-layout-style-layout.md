@@ -53,4 +53,4 @@ A `stack` centres its children with `align` and `justify`. `wrap = true` lets a 
 `position = "absolute"` with `top`, `start`, `end` or `bottom` places a child against its parent, and `layer` orders overlapping elements.
 
 > [!NOTE]
-> Next: [fluid layouts](/learn/css/responsive/).
+> Next: [fluid layouts](/learn/layout/style/responsive/).

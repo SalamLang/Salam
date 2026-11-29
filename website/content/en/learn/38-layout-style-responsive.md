@@ -60,4 +60,4 @@ An `if` can change style attributes, as on `nav`, or show and hide elements, as 
 Because `page` names the window, it cannot be a variable, parameter or loop name inside a page or a component (E253), and an unknown property such as `page.size` is reported as E254. The short words `compact`, `wide`, `dark`, `screen width` and the others still work in a style `if`.
 
 > [!NOTE]
-> Next: [states and transitions](/learn/css/motion/).
+> Next: [states and transitions](/learn/layout/style/motion/).

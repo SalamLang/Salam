@@ -110,13 +110,13 @@ This game uses what you have seen. The red square has a handler for `click` that
 
 {{example.web-mouse-game}}
 
-## When CSS is the better tool {#css-hover}
+## When a style is the better tool {#style-hover}
 
-Before you write `mouse over` and `mouse out` to change how something looks, remember that CSS can do it alone. A style with the prefix `hover` applies while the pointer is over the element, and the browser takes it away again, with no code that can forget a case. The two buttons below look the same. The first uses `hover background` and states each colour once. The second needs two handlers, repeats the colours in the script, and does nothing when the script fails to load. CSS also takes the hover style away by itself in every case, while a script has to remember each way the pointer can leave.
+Before you write `mouse over` and `mouse out` to change how something looks, remember that a style can do it alone. A style with the prefix `hover` applies while the pointer is over the element, and the browser takes it away again, with no code that can forget a case. The two buttons below look the same. The first uses `hover background` and states each colour once. The second needs two handlers, repeats the colours in the script, and does nothing when the script fails to load. A style also takes the hover look away by itself in every case, while a script has to remember each way the pointer can leave.
 
 {{example.web-mouse-hover}}
 
-Use a mouse event when something must happen, such as a number that changes, a box that appears, a request that is sent. Use CSS when the page only has to look different. The CSS lessons come back to `hover`, `focus` and `active` in detail.
+Use a mouse event when something must happen, such as a number that changes, a box that appears, a request that is sent. Use a style when the page only has to look different. The style lessons come back to `hover`, `focus` and `active` in detail.
 
 > [!NOTE]
 > Touch screens have no pointer to hover with. A tooltip or a menu that appears only on hover is out of reach for a phone, so also offer a click or a tap.

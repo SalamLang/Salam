@@ -41,4 +41,4 @@ When the field should simply show a variable and write it back, say so once with
 Build for the web with `salam build --platform=web` and run as a desktop program with `--ui=native`. The code above does not change. See [native apps](/learn/layout/native/).
 
 > [!NOTE]
-> Next: [events in the browser](/learn/events/mouse/).
+> Next: [events in the browser](/learn/layout/events/mouse/).

@@ -175,7 +175,7 @@ page:
 end
 ```
 
-`salam build notes.salam --platform=web` compiles `check` and `title_problem` with Salam's JavaScript backend into the page's script. The check in the browser is a convenience for the visitor; the server still validates, because anything that runs in the browser can be changed by the person using it. The lesson on [state, the DOM and timers](/learn/events/dom/) ends with the same warning.
+`salam build notes.salam --platform=web` compiles `check` and `title_problem` with Salam's JavaScript backend into the page's script. The check in the browser is a convenience for the visitor; the server still validates, because anything that runs in the browser can be changed by the person using it. The lesson on [state, the DOM and timers](/learn/layout/events/dom/) ends with the same warning.
 
 Beyond single handlers there are three tools for the client-side:
 
@@ -263,4 +263,4 @@ Values passed to a runtime layout are always HTML-escaped, URLs and CSS values m
 
 ### How do I start a full-stack Salam project?
 
-Install the compiler from the [install page](/install/), work through [the layout lesson](/learn/layout/) and the [web projects lesson](/learn/web-projects/), then add a server with the examples on the [net.http page](/std/net/http/).
+Install the compiler from the [install page](/install/), work through [the layout lesson](/learn/layout/) and the [web projects lesson](/learn/layout/projects/), then add a server with the examples on the [net.http page](/std/net/http/).

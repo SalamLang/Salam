@@ -10,7 +10,7 @@ lead: A page often has to follow something that moves: a card carried across the
 
 ## Events that move {#model}
 
-An event attribute takes a function. You can give it the name of a function declared above the `page:` block, a short lambda such as `(): dom.SetText(dom.ById("out"), "hi") end`, or a plain JavaScript string. A function that needs the event itself takes one parameter, `e: i64`, and passes it to the helpers of [the dom package](/std/dom/): `dom.EventX(e)`, `dom.PreventDefault(e)`, `dom.GetProp(e, "dataTransfer")` and so on. [The lesson on mouse events](/learn/events/mouse/) explains the model in full. Here you will use it for events that carry more data than a click: where the finger is, what is being dragged, how far the page has scrolled.
+An event attribute takes a function. You can give it the name of a function declared above the `page:` block, a short lambda such as `(): dom.SetText(dom.ById("out"), "hi") end`, or a plain JavaScript string. A function that needs the event itself takes one parameter, `e: i64`, and passes it to the helpers of [the dom package](/std/dom/): `dom.EventX(e)`, `dom.PreventDefault(e)`, `dom.GetProp(e, "dataTransfer")` and so on. [The lesson on mouse events](/learn/layout/events/mouse/) explains the model in full. Here you will use it for events that carry more data than a click: where the finger is, what is being dragged, how far the page has scrolled.
 
 ## Drag and drop {#drag-drop}
 

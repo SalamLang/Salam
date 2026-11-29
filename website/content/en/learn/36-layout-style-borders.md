@@ -25,4 +25,4 @@ lead: A border is part of the box and takes space. An outline and a shadow do no
 {{example.dsl-shadow}}
 
 > [!NOTE]
-> Next: [layout](/learn/css/layout/).
+> Next: [layout](/learn/layout/style/layout/).

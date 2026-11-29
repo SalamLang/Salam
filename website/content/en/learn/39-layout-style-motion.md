@@ -39,4 +39,4 @@ An `if` inside an element, holding only style properties, applies them while its
 {{example.dsl-if-style}}
 
 > [!NOTE]
-> Next: [state, lists and components](/learn/css/more/).
+> Next: [state, lists and components](/learn/layout/state/).

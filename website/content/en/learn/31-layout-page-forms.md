@@ -140,7 +140,7 @@ Salam has an input type of its own for Persian dates, `jalali date` (in Persian 
 
 ## Reference: every form element {#reference}
 
-Each element is shown with an example, and the attributes that belong only to that element are listed under it. The attributes that every element has are in [the lesson on the head and global attributes](/learn/page/head/), and the events, such as `submit`, `input` and `change`, are in [the lesson on keys and form events](/learn/events/keys-forms/). The examples are checked by the compiler, so you can paste any of them into a `page:` block. Persian names work in any file, and the Persian lessons use them.
+Each element is shown with an example, and the attributes that belong only to that element are listed under it. The attributes that every element has are in [the lesson on the head and global attributes](/learn/layout/page/head/), and the events, such as `submit`, `input` and `change`, are in [the lesson on keys and form events](/learn/layout/events/keys-forms/). The examples are checked by the compiler, so you can paste any of them into a `page:` block. Persian names work in any file, and the Persian lessons use them.
 
 ### `form` _(Persian: `فرم`; HTML: `<form>`)_ {#el-form}
 

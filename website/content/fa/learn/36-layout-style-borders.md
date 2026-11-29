@@ -25,4 +25,4 @@ lead: کادر بخشی از جعبه است و جا می‌گیرد. دورخط
 {{example.dsl-shadow}}
 
 > [!NOTE]
-> درس بعد: [چیدمان](/learn/css/layout/).
+> درس بعد: [چیدمان](/learn/layout/style/layout/).

@@ -10,7 +10,7 @@ lead: A table is the right element when your data has rows and columns: prices, 
 
 ## When to use a table {#when}
 
-Use a table for data that you would also put in a spreadsheet: every cell means something because of its row and its column. A list of prices, a school timetable and a table of results are all tables. A page that has a menu on the left and text on the right is not: that is a job for layout with CSS, which the [layout lesson](/learn/css/layout/) teaches. Screen readers announce a table as a table and read each cell together with its headings, so a table used for layout makes the page harder to understand for the people who depend on them.
+Use a table for data that you would also put in a spreadsheet: every cell means something because of its row and its column. A list of prices, a school timetable and a table of results are all tables. A page that has a menu on the left and text on the right is not: that is a job for layout with CSS, which the [layout lesson](/learn/layout/style/layout/) teaches. Screen readers announce a table as a table and read each cell together with its headings, so a table used for layout makes the page harder to understand for the people who depend on them.
 
 ## The parts of a table {#structure}
 
@@ -87,7 +87,7 @@ Scroll the preview above to see the heading stay in place. The box has a `max wi
 
 ## Reference: every table element {#reference}
 
-Each element is shown with an example, and the attributes that belong only to that element are listed under it. The attributes that every element has are in [the lesson on the head and global attributes](/learn/page/head/). The examples are checked by the compiler, so you can paste any of them into a `page:` block. Persian names work in any file, and the Persian lessons use them.
+Each element is shown with an example, and the attributes that belong only to that element are listed under it. The attributes that every element has are in [the lesson on the head and global attributes](/learn/layout/page/head/). The examples are checked by the compiler, so you can paste any of them into a `page:` block. Persian names work in any file, and the Persian lessons use them.
 
 ### `table` _(Persian: `جدول`; HTML: `<table>`)_ {#el-table}
 

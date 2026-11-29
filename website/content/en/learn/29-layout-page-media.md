@@ -85,7 +85,7 @@ Text inside the canvas element, if you add some, is shown only when the browser 
 
 ## Reference: links, images and media {#reference}
 
-Every element of this lesson is below, with its attributes and a short example. The examples are checked by the compiler, so you can paste any of them inside a `page:` block. Files such as `photo.jpg` in the examples are only names, you need your own files to see them. The attributes that every element has, such as `id` and `title`, are in [the lesson on the head and global attributes](/learn/page/head/).
+Every element of this lesson is below, with its attributes and a short example. The examples are checked by the compiler, so you can paste any of them inside a `page:` block. Files such as `photo.jpg` in the examples are only names, you need your own files to see them. The attributes that every element has, such as `id` and `title`, are in [the lesson on the head and global attributes](/learn/layout/page/head/).
 
 ### Links {#ref-links}
 

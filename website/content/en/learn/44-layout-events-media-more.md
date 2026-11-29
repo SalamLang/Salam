@@ -10,7 +10,7 @@ lead: Sound, video, animations and transitions all report what they are doing th
 
 ## Media elements and a sound to play {#media-intro}
 
-The `audio` and `video` elements play a file and report what happens to it. Their attributes are `source` (the file), `controls` (the browser's own buttons), `preload` (how much to fetch before the user presses play: `none`, `metadata` or `auto`), `loop` and `muted`. Their events follow the life of the file: it starts loading, it knows its length, it can play, it plays, it ends. Event attributes work as in [the previous lesson](/learn/events/drag-touch/): a function name, a short lambda, or a JavaScript string.
+The `audio` and `video` elements play a file and report what happens to it. Their attributes are `source` (the file), `controls` (the browser's own buttons), `preload` (how much to fetch before the user presses play: `none`, `metadata` or `auto`), `loop` and `muted`. Their events follow the life of the file: it starts loading, it knows its length, it can play, it plays, it ends. Event attributes work as in [the previous lesson](/learn/layout/events/drag-touch/): a function name, a short lambda, or a JavaScript string.
 
 The examples of this lesson have no network, so they make their own sound. The function `clip` returns a WAV file as a `data:` address: a 54 byte header, written in base64, and a short square wave tone that is added 400 times, which makes three seconds of beeping. Every example sets the `src` of the audio element from a button, so you see the load events in their real order. Browsers only play sound after the user clicked something on the page, so the Play buttons are real clicks, not code that runs on load.
 

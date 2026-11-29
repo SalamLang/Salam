@@ -1,16 +1,16 @@
 ---
 title: Whole pages: six projects
 part: Web pages
-summary: Six complete pages that bring the lessons together: a landing page, a blog post with a sidebar, a sign up form with live checks, a dashboard with a CSS bar chart, a task list that remembers, and a photo gallery with a lightbox, plus how a Salam program serves a page
+summary: Six complete pages that bring the lessons together: a landing page, a blog post with a sidebar, a sign up form with live checks, a dashboard with a style only bar chart, a task list that remembers, and a photo gallery with a lightbox, plus how a Salam program serves a page
 seo_title: Web page projects in Salam: landing page, blog, form, dashboard, to-do app and gallery | Lesson 44
-description: Six complete web pages written in Salam's page language: a landing page with a pricing component, a responsive blog post with a sidebar, a sign up form with live validation, a dashboard with a CSS only bar chart, a to-do app that saves its tasks and a photo gallery with a dialog lightbox. Each one comes with a walkthrough and ideas for what to change next.
+description: Six complete web pages written in Salam's page language: a landing page with a pricing component, a responsive blog post with a sidebar, a sign up form with live validation, a dashboard with a style only bar chart, a to-do app that saves its tasks and a photo gallery with a dialog lightbox. Each one comes with a walkthrough and ideas for what to change next.
 keywords:
 lead: Elements, styles and events are easier to learn one at a time and easier to use together. This lesson builds six whole pages, each the size of something you might really publish. For every project you get the goal, the code running in the preview, the decisions that matter and a few ideas for taking it further.
 ---
 
 ## How to build a page {#plan}
 
-Every project below was built-in the same order, and the order is a good habit. First the **content**: write the headings and the text in plain elements, with no styling, and check that the page makes sense. Second the **structure**: put the parts in landmarks such as `header`, `main`, `section` and `footer` ([page structure](/learn/page/structure/)), because they give the page its outline. Third the **look**: colours, spacing and layout ([styles](/learn/css/basics/), [layout](/learn/css/layout/), [responsive pages](/learn/css/responsive/)). Last the **behaviour**: state, handlers and the `dom` helpers ([state, the DOM and timers](/learn/events/dom/)). A page that works at each step is easy to repair. A page that was styled before it had content is not.
+Every project below was built-in the same order, and the order is a good habit. First the **content**: write the headings and the text in plain elements, with no styling, and check that the page makes sense. Second the **structure**: put the parts in landmarks such as `header`, `main`, `section` and `footer` ([page structure](/learn/layout/page/structure/)), because they give the page its outline. Third the **look**: colours, spacing and layout ([styles](/learn/layout/style/), [layout](/learn/layout/style/layout/), [responsive pages](/learn/layout/style/responsive/)). Last the **behaviour**: state, handlers and the `dom` helpers ([state, the DOM and timers](/learn/layout/events/dom/)). A page that works at each step is easy to repair. A page that was styled before it had content is not.
 
 Two habits keep the code short. Values used in many places, such as a brand colour, go into a constant above the page. A piece that appears more than once, such as a price card or a statistic, becomes a component. All the previews are live: click, type and resize your browser window to see how the pages react.
 
@@ -53,7 +53,7 @@ The password score counts three things, length, a capital letter and a digit, an
 
 **Change it next.** Add a checkbox "I accept the rules" that must be ticked before the button turns on. Check the name for letters only. Replace the strength bar with a `meter` element. Send the form to a real address with `action` and `method` and validate it on the server (see [the last section](#serving)).
 
-## Project 4: a dashboard with a CSS bar chart {#dashboard}
+## Project 4: a dashboard with a style only bar chart {#dashboard}
 
 **Goal.** A page for looking at numbers: four statistic cards, a bar chart, and a table of the latest orders. No script at all.
 
@@ -63,7 +63,7 @@ The password score counts three things, length, a capital letter and a digit, an
 
 The layout is two nested grids. The cards use `auto-fit` with a minimum of 180 pixels, and the lower row uses a minimum of 300, so the chart and the table sit side by side when there is room and stack when there is not. The table is a real `table` with a `header` and a `main` section, and its card has `overflow = "auto"`, so on a narrow screen the table scrolls inside its card instead of breaking the page. The global rule for `td, th` gives all cells the same padding and a thin line below. Colour carries meaning here, green for good and red for bad, so every figure also has a sign or a word: never let colour be the only message.
 
-**Change it next.** Make the bars grow when the page opens, with a CSS animation ([transitions and animations](/learn/css/motion/)). Add a column of buttons that filter the table, using the pattern of project 5. Fill the numbers from the server instead of the source, as in the last section.
+**Change it next.** Make the bars grow when the page opens, with a style animation ([transitions and animations](/learn/layout/style/motion/)). Add a column of buttons that filter the table, using the pattern of project 5. Fill the numbers from the server instead of the source, as in the last section.
 
 ## Project 5: a task list that remembers {#todo}
 
@@ -89,7 +89,7 @@ The preview runs in a frame that does not allow storage, so there the list works
 
 Each tile is a `button` from the component `Shot`, which gets its title and its colours from the page. The page keeps the data in small functions (`title_of`, `light_of`, `deep_of`) and builds the gradient with `shade`, so the tile and the big picture use the same colours. Previous and Next move `current` by one, and the `%` wraps around from the last picture to the first and back. The arrow keys are read by a `key down` handler with `dom.EventKey`.
 
-**Change it next.** Put real images in the tiles ([links, images and media](/learn/page/media/)) and keep a small and a large version of each. Close the window when the user swipes down. Move the focus back to the tile that opened it.
+**Change it next.** Put real images in the tiles ([links, images and media](/learn/layout/page/media/)) and keep a small and a large version of each. Close the window when the user swipes down. Move the focus back to the tile that opened it.
 
 ## Serving a page from a Salam program {#serving}
 
@@ -178,7 +178,7 @@ end
 
 There are two modes. The default, `mode = "history"` (a setting of the `page:` block), uses clean paths such as `/users/3`. A visitor can open such a path directly, so the server must answer every page path with the app: `salam serve` does that on its own for a page built-in this mode, `salam build --platform=web` writes an `.htaccess` file for Apache next to the page, and nginx needs `try_files $uri /index.html;` (see [serving a single-page app](/learn/serve/#spa)). `mode = "hash"` keeps the route after a `#`, as in `/#/users/3`, and works on any static host with no server setting at all. `base = "/app"` serves the app under a sub path.
 
-A page project with a `pages/` folder can also be served as finished HTML. `salam build --platform=web --ssr=dist` writes `dist/server`, a native program, and `dist/public` with the script, the style sheet and a copy of every page that needs no parameter. Start it with `PORT=8080 dist/server` (`HOST` defaults to `127.0.0.1`, `PORT=0` picks a free port). For each request the server finds the route, checks the guards (a page whose guard fails is skipped like an unknown path), builds the layouts and the page into HTML with the same code the browser would run, and answers `404` with your `_404` page for an unknown path. Text that comes from the address is escaped in the page and in the state block `<script type="application/json" id="__salam">`. `salam serve --render` does the build, runs the server and rebuilds when you save a file. The [server rendering lesson](/learn/server-rendering/) has the details and explains hydration.
+A page project with a `pages/` folder can also be served as finished HTML. `salam build --platform=web --ssr=dist` writes `dist/server`, a native program, and `dist/public` with the script, the style sheet and a copy of every page that needs no parameter. Start it with `PORT=8080 dist/server` (`HOST` defaults to `127.0.0.1`, `PORT=0` picks a free port). For each request the server finds the route, checks the guards (a page whose guard fails is skipped like an unknown path), builds the layouts and the page into HTML with the same code the browser would run, and answers `404` with your `_404` page for an unknown path. Text that comes from the address is escaped in the page and in the state block `<script type="application/json" id="__salam">`. `salam serve --render` does the build, runs the server and rebuilds when you save a file. The [server rendering lesson](/learn/layout/server-rendering/) has the details and explains hydration.
 
 ## Several files: the components folder {#folders}
 

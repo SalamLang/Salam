@@ -14,7 +14,7 @@ Pressing a key sends `key down`. If you keep it pressed the browser sends `key d
 
 Key events go to the element that has focus: a text field the user clicked, a button reached with Tab, or an element with `tab index = 0`. They then bubble up to its ancestors, as clicks do, so a handler on a wrapper box hears the keys typed into everything inside it. You cannot put a handler on the page itself, so a shortcut works only while the focus is somewhere inside the element that carries the handler.
 
-A handler that wants the event is a named function with one `i64` parameter, exactly as in the lesson on [mouse events](/learn/events/mouse/). `dom.EventKey(e)` returns the key as text. Other properties are read from the event with `dom.GetStr` and `dom.GetBool`. The example shows the two most useful: `code` and `repeat`. Click the field and press different keys, hold one down, and watch the lines change.
+A handler that wants the event is a named function with one `i64` parameter, exactly as in the lesson on [mouse events](/learn/layout/events/mouse/). `dom.EventKey(e)` returns the key as text. Other properties are read from the event with `dom.GetStr` and `dom.GetBool`. The example shows the two most useful: `code` and `repeat`. Click the field and press different keys, hold one down, and watch the lines change.
 
 {{example.web-keys-echo}}
 

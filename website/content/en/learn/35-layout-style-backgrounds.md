@@ -10,7 +10,7 @@ lead: A background is a paint: a colour, a gradient or an image. This lesson sho
 
 ## Paints {#paint}
 
-`background` takes a colour, and a hex colour with an alpha pair is partly transparent. The standard also has gradients and images as paints; see the [reference](/learn/style-reference/#look).
+`background` takes a colour, and a hex colour with an alpha pair is partly transparent. The standard also has gradients and images as paints; see the [reference](/learn/layout/style/reference/#look).
 
 {{example.dsl-background}}
 
@@ -25,4 +25,4 @@ lead: A background is a paint: a colour, a gradient or an image. This lesson sho
 {{example.dsl-filters}}
 
 > [!NOTE]
-> Next: [borders, radius and shadows](/learn/css/borders/).
+> Next: [borders, radius and shadows](/learn/layout/style/borders/).

@@ -18,7 +18,7 @@ Styles are extracted into generated classes/rules in the style sheet so HTML sta
 
 Event attributes such as `click`, `submit`, `input`, `change`, etc. become interactive behavior in the browser. Salam handlers attached to events are compiled into the page script for web builds. In handlers you can work with the DOM (e.g. `dom.ById`/`dom.Query`) as covered in the events lessons.
 
-See [Mouse events](/learn/events/mouse/) through [State, the DOM and timers](/learn/events/dom/) for the full browser event/DOM model.
+See [Mouse events](/learn/layout/events/mouse/) through [State, the DOM and timers](/learn/layout/events/dom/) for the full browser event/DOM model.
 
 ## Parameterized layouts and runtime rendering {#runtime}
 

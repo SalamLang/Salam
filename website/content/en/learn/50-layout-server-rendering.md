@@ -10,7 +10,7 @@ lead: A page project is a static site by default: the browser downloads a script
 
 ## Static or rendered {#why}
 
-The default build, `salam build --platform=web`, writes files that any web host can serve. Use it when the pages do not depend on the visitor. Server rendering is opt in and needs a program that runs: it answers each request with HTML built from the route, the guards and the state, so a page with a path like `/users/7` has real content the moment it arrives. The project is the same one the [web projects lesson](/learn/web-projects/#routes) describes: a `main.salam`, a `pages/` folder for the routes and a `components/` folder for the shared `pub component`s. Nothing in the source changes.
+The default build, `salam build --platform=web`, writes files that any web host can serve. Use it when the pages do not depend on the visitor. Server rendering is opt in and needs a program that runs: it answers each request with HTML built from the route, the guards and the state, so a page with a path like `/users/7` has real content the moment it arrives. The project is the same one the [web projects lesson](/learn/layout/projects/#routes) describes: a `main.salam`, a `pages/` folder for the routes and a `components/` folder for the shared `pub component`s. Nothing in the source changes.
 
 ## Building the server {#build}
 

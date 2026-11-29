@@ -108,7 +108,18 @@ whatever the page direction.
 
 Each file in `content/<lang>/learn/` is one lesson, published at
 `/learn/<name>/` (the file `07-loops.txt` becomes `/learn/loops/`; the number
-only sets the order). A lesson defines `lesson.part`, `lesson.title`,
+only sets the order). Lessons about the page language have names that start
+with `layout-` and live under `/learn/layout/`. After that prefix, `page-`,
+`style-`, `events-` and `design-` open one more level, so
+`34-layout-style-text.txt` becomes `/learn/layout/style/text/` and
+`40-layout-state.txt` becomes `/learn/layout/state/`. Each lesson has a `.txt`
+file for this generator and a `.md` file of the same name for the app.
+
+When a lesson changes its address, add the old and the new one to
+`content/moved.tsv` and to the address maps in `deploy/nginx/`, which answer
+the old address with a permanent redirect. The generator also writes a redirect
+page at every old address, for the time before nginx is updated. A lesson
+defines `lesson.part`, `lesson.title`,
 `lesson.summary`, `lesson.seo_title`, `lesson.description`, `lesson.lead` and a
 `lesson.body` block. The body is HTML: every `<h2 id="...">` becomes an entry
 in the lesson's contents list, and `{{example.name}}` inserts a checked
@@ -127,7 +138,7 @@ is taken from `SALAM`, which `build.sh` always exports.
 
 ### Reference snippets
 
-The web lessons (`page-*`, `css-*`, `events-*`) end with a reference of every
+The web lessons (under `/learn/layout/`: `page`, `style` and `events`) end with a reference of every
 element, attribute, CSS property and event. Each row has a short example in an
 element with `class="snip"` (`<code class="snip">` in a table cell,
 `<pre class="code snip">` for a block). `tools/salam/check-snippets.salam` compiles all of

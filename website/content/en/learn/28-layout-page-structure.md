@@ -69,7 +69,7 @@ Here is a blog post that uses most of the elements above. The page `header` hold
 
 ## Reference: structure and list elements {#reference}
 
-Every element of this lesson is below, with its attributes and a short example. The examples are checked by the compiler, so you can paste any of them inside a `page:` block. The attributes that every element has, such as `id` and `title`, are in [the lesson on the head and global attributes](/learn/page/head/).
+Every element of this lesson is below, with its attributes and a short example. The examples are checked by the compiler, so you can paste any of them inside a `page:` block. The attributes that every element has, such as `id` and `title`, are in [the lesson on the head and global attributes](/learn/layout/page/head/).
 
 ### Containers and landmarks {#ref-landmarks}
 

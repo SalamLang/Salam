@@ -71,7 +71,7 @@ Third, **attributes**: `dom.SetAttr(el, "aria-expanded", "true")` and `dom.GetAt
 
 {{example.web-dom-accordion}}
 
-The accordion is a component, and every fold keeps its own `open`. [The section on reuse](#reuse) comes back to that. The browser also has the `details` element for exactly this job, with no script at all (see [the lesson on page structure](/learn/page/structure/)). The accordion is here because it shows state, styles and attributes working together.
+The accordion is a component, and every fold keeps its own `open`. [The section on reuse](#reuse) comes back to that. The browser also has the `details` element for exactly this job, with no script at all (see [the lesson on page structure](/learn/layout/page/structure/)). The accordion is here because it shows state, styles and attributes working together.
 
 Some things are not attributes but properties of the element: `checked`, `disabled`, `value`. The attribute only gives the starting value, and the property is the live one. Read and write those with `dom.GetBool` and `dom.SetBool`:
 
@@ -112,7 +112,7 @@ The form of the example matters too. The field and the button sit in a form with
 
 ## What an event tells you {#eventobj}
 
-A handler declared with an `i64` parameter receives the event, and a few helpers read it. `dom.EventTarget(e)` is the element that was hit, `dom.EventX(e)` and `dom.EventY(e)` the position of the pointer, `dom.EventKey(e)` the key, `dom.PreventDefault(e)` cancels what the browser would do next and `dom.StopPropagation(e)` stops the event reaching the elements above. Each has its lesson: [mouse events](/learn/events/mouse/), [keyboard and forms](/learn/events/keys-forms/), [drag, drop and touch](/learn/events/drag-touch/) and [media and the rest](/learn/events/media-more/).
+A handler declared with an `i64` parameter receives the event, and a few helpers read it. `dom.EventTarget(e)` is the element that was hit, `dom.EventX(e)` and `dom.EventY(e)` the position of the pointer, `dom.EventKey(e)` the key, `dom.PreventDefault(e)` cancels what the browser would do next and `dom.StopPropagation(e)` stops the event reaching the elements above. Each has its lesson: [mouse events](/learn/layout/events/mouse/), [keyboard and forms](/learn/layout/events/keys-forms/), [drag, drop and touch](/learn/layout/events/drag-touch/) and [media and the rest](/learn/layout/events/media-more/).
 
 `EventTarget` is what lets one handler serve many elements that have no state of their own, for example rows made with `dom.Create`. When each element can be a component, give it its own state instead, as the seat picker below does: eight seats, each with its own `taken`, and a function that the page passes down so that every seat can say whether it was taken or given up. The page adds the answers up.
 
@@ -134,7 +134,7 @@ For movement use `dom.RequestFrame(fn)`. It runs the function once, just before 
 
 {{example.web-dom-slide}}
 
-If you want a loop that never stops, such as a game, `dom.EveryFrame` does the asking for you. The CSS lesson on [transitions and animations](/learn/css/motion/) comes first, though: when CSS can do the movement, let it.
+If you want a loop that never stops, such as a game, `dom.EveryFrame` does the asking for you. The style lesson on [transitions and animations](/learn/layout/style/motion/) comes first, though: when a style can do the movement, let it.
 
 ## Remembering after the page closes {#storage}
 
@@ -163,7 +163,7 @@ page:
 end
 ```
 
-They are quick to write and poor to live with. The page freezes until the reader answers, you cannot style them, the browser may offer to block them, and a page embedded in another page is often not allowed to show them, in which case `Confirm` quietly answers `false`. Use them for a first test of an idea, and in a finished page use a `dialog` element ([page structure](/learn/page/structure/)) or a message inside the page like the toast above.
+They are quick to write and poor to live with. The page freezes until the reader answers, you cannot style them, the browser may offer to block them, and a page embedded in another page is often not allowed to show them, in which case `Confirm` quietly answers `false`. Use them for a first test of an idea, and in a finished page use a `dialog` element ([page structure](/learn/layout/page/structure/)) or a message inside the page like the toast above.
 
 ## Components, repeat and handlers {#reuse}
 
@@ -232,7 +232,7 @@ The pattern for every page in this lesson is the same. Decide what the page must
 
 - **Open the browser console** (F12, then Console). An error in a handler appears there with its line, and nothing appears on the page. Most of the problems below are visible in it.
 - **Print what you want to know.** `println "count is", count` in a handler writes to the console, as `console.log` would. It is the simplest way to see whether a handler runs at all and what the state is.
-- **Nothing happens on click.** Check that the function name is not a name the browser already owns (`reset`, `open`, `close`, `focus`; see the note in [the mouse lesson](/learn/events/mouse/)), and that there is no `main` in the file. A call written with parentheses, `click = more()`, is not a silent failure: the compiler rejects it with error E137, because the attribute wants the function itself.
+- **Nothing happens on click.** Check that the function name is not a name the browser already owns (`reset`, `open`, `close`, `focus`; see the note in [the mouse lesson](/learn/layout/events/mouse/)), and that there is no `main` in the file. A call written with parentheses, `click = more()`, is not a silent failure: the compiler rejects it with error E137, because the attribute wants the function itself.
 - **"Cannot read properties of null".** An id or selector matched nothing. Compare it with the page, and remember that IDs built at runtime are not checked by the compiler.
 - **The page changes, then changes back.** A form was sent. Call `dom.PreventDefault(e)` in its `submit` handler.
 - **A list is out of date.** A `QueryAll` result is a snapshot. Ask again after you add or remove elements.

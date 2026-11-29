@@ -54,7 +54,7 @@ The default is `127.0.0.1:8000`, so only the same computer can see it. To open i
 
 ## Serving a single-page app {#spa}
 
-A page with a [routes block](/learn/web-projects/#routes) in history mode changes the address to paths such as `/users/3` without loading a new file. When someone opens that address directly, or reloads it, the server is asked for `/users/3`, a file that does not exist. The server has to answer it with the app's HTML file instead of a 404, while real files (`/app.js`, images) are still served as files and a missing one is still a 404.
+A page with a [routes block](/learn/layout/projects/#routes) in history mode changes the address to paths such as `/users/3` without loading a new file. When someone opens that address directly, or reloads it, the server is asked for `/users/3`, a file that does not exist. The server has to answer it with the app's HTML file instead of a 404, while real files (`/app.js`, images) are still served as files and a missing one is still a 404.
 
 - `salam serve dist` does it by itself when `dist/index.html` was built with a router in history mode, and `salam serve dist --spa` forces it for any app. A path counts as a page when its last segment has no extension, or when the browser asks for HTML.
 - The config server takes `fallback = "/index.html"` in a site or location (see the [settings table](#reference)).
@@ -87,7 +87,7 @@ salam serve . --port=8080
 - Several pages: `salam serve a.salam b.salam` (all in one folder) builds a multi page site, serves `/a` and `/b` and reloads on every save. A project with `web = "ssr"` in `salam.toml` runs its real server under `salam run` (or `salam serve app --render`; this is not available on Windows, where `salam run` serves the page build instead); open tabs reload after each rebuild, and a failed build shows over the old server's pages.
 - Changes are noticed through the operating system (inotify on Linux, kqueue on macOS and BSD, change notifications on Windows) and fall back to scanning the folder when that is not available; `SALAM_WATCH_POLL=1` forces scanning.
 - Other files in the page's folder (images, fonts, data) are served as they are, so `image: url = "/logo.png" end` works. Write such URLs starting with a slash: a relative `logo.png` would be looked up under `/users/` at a route like `/users/3`. `--spa` is not used in this mode and is rejected with an error.
-- Every page path gets the app, so a page with a [routes block](/learn/web-projects/#routes) works at any address in both modes.
+- Every page path gets the app, so a page with a [routes block](/learn/layout/projects/#routes) works at any address in both modes.
 - The build goes to a temporary folder; nothing is written next to your sources. For a deployable copy use `salam build --platform=web`.
 
 ## Building a site with Salam and serving it {#build}

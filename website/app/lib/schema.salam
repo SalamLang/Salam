@@ -1,0 +1,316 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package schema
+
+import str
+import sync
+import encoding.json
+
+include words "words.salam"
+include seo "seo.salam"
+include content "content.salam"
+include course "course.salam"
+include stdref "stdref.salam"
+include magazine "magazine.salam"
+include kit "kit.salam"
+
+mut LOCK := sync.NewMutex()
+mut GRAPHS := HashMap {} as HashMap<str, str>
+
+func text(name: str, value: str): str:
+    ret json.Member(name, value)
+end
+
+func object(members: Vector<str>): str:
+    ret json.Object(members)
+end
+
+func node(kind: str, members: Vector<str>): str:
+    mut all := Vector {} as Vector<str>
+    all.Push(text("@type", kind))
+    each member in members:
+        all.Push(member)
+    end
+    ret object(all)
+end
+
+func list(items: Vector<str>): str:
+    ret "[" + str.Join(items, ", ") + "]"
+end
+
+func reference(name: str, address: str): str:
+    mut members := Vector {} as Vector<str>
+    members.Push(text("@id", address))
+    ret json.MemberRaw(name, object(members))
+end
+
+func many(name: str, value: str): str:
+    mut items := Vector {} as Vector<str>
+    each item in str.Split(value, "|"):
+        if item.Len() > 0:
+            items.Push(json.Str(item))
+        end
+    end
+    ret json.MemberRaw(name, list(items))
+end
+
+func word(key: str): str:
+    ret words.Get(key)
+end
+
+func site_nodes(lang: str, base: str, graph &: Vector<str>):
+    organization := base + "/#organization"
+    language := base + "/#language"
+    mut logo := Vector {} as Vector<str>
+    logo.Push(text("url", base + "/assets/img/icon-512.png"))
+    mut org := Vector {} as Vector<str>
+    org.Push(text("@id", organization))
+    org.Push(text("name", word("site.org_name")))
+    org.Push(text("url", base + "/"))
+    org.Push(json.MemberRaw("logo", node("ImageObject", logo)))
+    org.Push(many("sameAs", word("site.same_as")))
+    graph.Push(node("Organization", org))
+    mut site := Vector {} as Vector<str>
+    site.Push(text("@id", base + "/#website"))
+    site.Push(text("name", word("site.name")))
+    site.Push(many("alternateName", word("site.alternate_names")))
+    site.Push(text("url", base + "/"))
+    site.Push(text("inLanguage", lang))
+    site.Push(reference("publisher", organization))
+    graph.Push(node("WebSite", site))
+    mut tongue := Vector {} as Vector<str>
+    tongue.Push(text("@id", language))
+    tongue.Push(text("name", word("site.short_name")))
+    tongue.Push(many("alternateName", word("site.alternate_names")))
+    tongue.Push(text("description", word("site.description")))
+    tongue.Push(text("url", base + "/"))
+    tongue.Push(many("sameAs", word("link.github")))
+    graph.Push(node("ComputerLanguage", tongue))
+    mut source := Vector {} as Vector<str>
+    source.Push(text("@id", base + "/#source"))
+    source.Push(text("name", word("site.app_name")))
+    source.Push(text("codeRepository", word("link.github")))
+    source.Push(reference("programmingLanguage", language))
+    source.Push(text("license", word("link.license")))
+    source.Push(reference("author", organization))
+    graph.Push(node("SoftwareSourceCode", source))
+    mut offer := Vector {} as Vector<str>
+    offer.Push(text("price", "0"))
+    offer.Push(text("priceCurrency", "USD"))
+    mut compiler := Vector {} as Vector<str>
+    compiler.Push(text("@id", base + "/#compiler"))
+    compiler.Push(text("name", word("site.app_name")))
+    compiler.Push(text("applicationCategory", "DeveloperApplication"))
+    compiler.Push(text("operatingSystem", "Linux, macOS, Windows"))
+    compiler.Push(text("softwareVersion", kit.Version()))
+    compiler.Push(text("license", word("link.license")))
+    compiler.Push(text("downloadUrl", word("link.releases")))
+    compiler.Push(text("inLanguage", lang))
+    compiler.Push(json.MemberRaw("offers", node("Offer", offer)))
+    compiler.Push(reference("publisher", organization))
+    graph.Push(node("SoftwareApplication", compiler))
+end
+
+func entry(position: int, name: str, key: str, address: str): str:
+    mut members := Vector {} as Vector<str>
+    members.Push(json.MemberInt("position", position as i64))
+    members.Push(text("name", name))
+    members.Push(text(key, address))
+    ret node("ListItem", members)
+end
+
+func item_list(address: str, name: str, items: Vector<str>): str:
+    mut members := Vector {} as Vector<str>
+    members.Push(text("@id", address))
+    members.Push(text("name", name))
+    members.Push(json.MemberRaw("itemListElement", list(items)))
+    ret node("ItemList", members)
+end
+
+func questions(): str:
+    mut items := Vector {} as Vector<str>
+    mut i := 1
+    until words.Source("faq." + str.FromInt(i as i64) + ".q").Len() > 0:
+        key := "faq." + str.FromInt(i as i64)
+        mut reply := Vector {} as Vector<str>
+        reply.Push(text("text", plain(words.Source(key + ".a"))))
+        mut members := Vector {} as Vector<str>
+        members.Push(text("name", plain(words.Source(key + ".q"))))
+        members.Push(json.MemberRaw("acceptedAnswer", node("Answer", reply)))
+        items.Push(node("Question", members))
+        i++
+    end
+    mut page := Vector {} as Vector<str>
+    page.Push(json.MemberRaw("mainEntity", list(items)))
+    ret node("FAQPage", page)
+end
+
+func plain(source: str): str:
+    mut out := str.NewBuilder()
+    defer str.BufFree(out)
+    mut rest := source
+    until rest.Len() > 0:
+        open_at := rest.Find("<")
+        if open_at < 0:
+            str.BufAppend(out, rest)
+            break
+        end
+        str.BufAppend(out, rest.Substr(0, open_at))
+        tail := rest.Substr(open_at, rest.Len() - open_at)
+        close_at := tail.Find(">")
+        if close_at < 0:
+            break
+        end
+        rest = tail.Substr(close_at + 1, tail.Len() - close_at - 1)
+    end
+    mut done := str.Replace(str.Replace(str.BufStr(out), "&lt;", "<"), "&gt;", ">")
+    done = str.Replace(str.Replace(done, "&quot;", "\""), "&amp;", "&")
+    ret str.Clone(done)
+end
+
+func lessons(root: str, lang: str, base: str): str:
+    mut items := Vector {} as Vector<str>
+    each part in course.LoadOutline(root, lang).parts:
+        each lesson in part.lessons:
+            items.Push(entry(items.Len() + 1, lesson.title, "url", base + lesson.href))
+        end
+    end
+    ret item_list(base + "/learn/#lessons", word("nav.learn"), items)
+end
+
+func packages(lang: str, other: str, base: str): str:
+    mut items := Vector {} as Vector<str>
+    each at in stdref.LoadIndex(lang, other).groups:
+        each package_item in stdref.LoadGroup(lang, other, at).items:
+            items.Push(entry(items.Len() + 1, package_item.name, "url", base + package_item.href))
+        end
+    end
+    ret item_list(base + "/std/#packages", word("nav.std"), items)
+end
+
+func magazine_nodes(root: str, lang: str, base: str, graph &: Vector<str>):
+    index := magazine.LoadIndex(root)
+    mut refs := Vector {} as Vector<str>
+    mut items := Vector {} as Vector<str>
+    each group in index.groups:
+        each post in group.posts:
+            mut members := Vector {} as Vector<str>
+            members.Push(text("@id", base + post.href + "#article"))
+            refs.Push(object(members))
+            items.Push(entry(items.Len() + 1, post.title, "url", base + post.href))
+        end
+    end
+    mut blog := Vector {} as Vector<str>
+    blog.Push(text("@id", base + "/blog/#blog"))
+    blog.Push(text("name", index.heading))
+    blog.Push(text("description", index.description))
+    blog.Push(text("url", base + "/blog/"))
+    blog.Push(text("inLanguage", lang))
+    blog.Push(reference("publisher", base + "/#organization"))
+    blog.Push(json.MemberRaw("blogPost", list(refs)))
+    graph.Push(node("Blog", blog))
+    graph.Push(item_list(base + "/blog/#articles", index.heading, items))
+end
+
+func article(lang: str, kind: str, base: str, address: str, title: str, description: str): str:
+    mut members := Vector {} as Vector<str>
+    members.Push(text("@id", address + "#article"))
+    members.Push(text("headline", title))
+    members.Push(text("description", description))
+    members.Push(text("url", address))
+    members.Push(text("inLanguage", lang))
+    members.Push(reference("about", base + "/#language"))
+    members.Push(reference("author", base + "/#organization"))
+    members.Push(reference("publisher", base + "/#organization"))
+    if kind == "lesson":
+        members.Push(text("learningResourceType", "lesson"))
+        ret node("LearningResource", members)
+    end
+    ret node(kind == "post" ? "BlogPosting" : "TechArticle", members)
+end
+
+func section_of(kind: str): str:
+    if kind == "lesson":
+        ret "learn"
+    end
+    if kind == "package":
+        ret "std"
+    end
+    ret kind == "post" ? "blog" : ""
+end
+
+func trail(base: str, kind: str, address: str, title: str): str:
+    mut items := Vector {} as Vector<str>
+    items.Push(entry(1, word("nav.home"), "item", base + "/"))
+    section := section_of(kind)
+    if section.Len() > 0:
+        items.Push(entry(2, word("nav." + section), "item", base + "/" + section + "/"))
+    end
+    items.Push(entry(items.Len() + 1, title, "item", address))
+    mut members := Vector {} as Vector<str>
+    members.Push(text("@id", address + "#breadcrumb"))
+    members.Push(json.MemberRaw("itemListElement", list(items)))
+    ret node("BreadcrumbList", members)
+end
+
+func build(
+    root: str, lang: str, other: str, kind: str, path: str, title: str, description: str
+): str:
+    words.Open(root)
+    home := seo.Url(lang, "/")
+    base := home.Substr(0, home.Len() - 1)
+    address := base + path
+    mut graph := Vector {} as Vector<str>
+    site_nodes(lang, base, graph)
+    mut web := Vector {} as Vector<str>
+    web.Push(text("@id", address + "#webpage"))
+    web.Push(text("url", address))
+    web.Push(text("name", title))
+    web.Push(text("description", description))
+    web.Push(text("inLanguage", lang))
+    web.Push(reference("isPartOf", base + "/#website"))
+    web.Push(reference("about", base + "/#language"))
+    graph.Push(node("WebPage", web))
+    if path != "/":
+        graph.Push(trail(base, kind, address, title))
+    end
+    if kind == "home":
+        graph.Push(questions())
+    else kind == "learn":
+        graph.Push(lessons(root, lang, base))
+    else kind == "std":
+        graph.Push(packages(lang, other, base))
+    else kind == "blog":
+        magazine_nodes(root, lang, base, graph)
+    else kind != "page":
+        graph.Push(article(lang, kind, base, address, title, description))
+    end
+    mut document := Vector {} as Vector<str>
+    document.Push(text("@context", "https://schema.org"))
+    document.Push(json.MemberRaw("@graph", list(graph)))
+    ret object(document)
+end
+
+pub func Graph(
+    root: str, lang: str, other: str, kind: str, path: str, title: str, description: str
+): str:
+    _l := sync.Lock(LOCK)
+    defer sync.Unlock(LOCK)
+    if GRAPHS.Has(path):
+        ret GRAPHS.Get(path)
+    end
+    made := build(root, lang, other, kind, path, title, description)
+    GRAPHS.Put(str.Clone(path), made)
+    ret made
+end

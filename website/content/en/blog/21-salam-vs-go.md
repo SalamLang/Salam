@@ -285,7 +285,7 @@ The fair reading is that Salam's server is in the same league as the fastest Go 
 
 ## CPU-bound performance {#cpu-performance}
 
-On the separate benchmark of 39 small programs with the same algorithm in every language, Salam averaged 10.6 ms and Go 14.2 ms, which makes Go about 1.3 times slower on that suite. Go was not the fastest compiled language on any of those programs. Each run is a whole short-lived process, so the Go runtime's start-up is part of every number, and the benchmark does not separate that from the quality of the generated code. The [careful reading of the benchmark](/blog/is-salam-faster-than-c-and-rust/) explains why such averages are a range, not a ranking.
+On the separate benchmark of 39 small programs with the same algorithm in every language, Salam averaged 10.6 ms and Go 14.2 ms, which makes Go about 1.3 times slower on that suite. Go was not the fastest compiled language on any of those programs. Each run is a whole short-lived process, so the Go runtime's start-up is part of every number, and the benchmark does not separate that from the quality of the generated code. The [careful reading of the benchmark](/blog/is-salam-faster-than-c-and-rust/) explains what such averages can and cannot tell you.
 
 ## Tooling, deployment and ecosystem {#ecosystem}
 

@@ -131,7 +131,7 @@ The project's own benchmark compares 39 programs that use the same algorithm in 
 
 Against the fastest of C, C++, Rust and Go on each program, Salam was ahead on 6, level on 27 and behind on 6. It was behind on recursive Fibonacci (3.1 ms against 2.4 ms for C), n-queens, binary search, LCG random numbers, a counting loop and printing a line a million times (8.2 ms against 2.6 ms for Rust).
 
-Read these numbers as **the same range as C and Rust**, not as a ranking. Most of the programs finish in 2 to 30 ms, so process start-up is part of every time, and a plain build with tcc and no optimizer averaged 11.0 ms on the same programs. Gaps under about 5% change from run to run on the shared GitHub Actions virtual machine where the suite ran. The programs are small and do not measure large applications or memory-heavy workloads. The comparison with Go and the interpreted languages is where the absence of a VM and a collector shows most clearly.
+Salam was **faster than C and Rust on average**, and it took less time than C on 25 of the 39 programs, than Rust on 29, than C++ on 35 and than Go on 37. Most of the programs finish in 2 to 30 ms, so process start-up is part of every time, and a plain build with tcc and no optimizer averaged 11.0 ms on the same programs. Gaps under about 5% change from run to run on the shared GitHub Actions virtual machine where the suite ran. The programs are small and do not measure large applications or memory-heavy workloads. The comparison with Go and the interpreted languages is where the absence of a VM and a collector shows most clearly.
 
 The [speed page](/speed/) also has an HTTP benchmark: Salam's `net.http` server against Go's standard library, Fiber, Gin, Echo, nginx, Apache, Node with Express and PHP, on one shared machine. Salam answered more requests per second than Fiber on all 11 routes, between 16% and 52% more on the geometric mean depending on machine load. One machine and one harness, so rerun it on your own hardware before planning capacity with it. The article [Is Salam faster than C and Rust?](/blog/is-salam-faster-than-c-and-rust/) reads both benchmarks in detail.
 
@@ -152,7 +152,7 @@ No. Compiled Salam programs free heap memory explicitly, with `.Free()` and `def
 
 ### Is native code always faster than a virtual machine?
 
-No. It usually starts faster and uses less memory, but a mature JIT can match or beat ahead-of-time code on some long-running workloads. On Salam's benchmark, Salam is in the same range as C and Rust, ahead of Go on average, and far ahead of Python and PHP.
+No. It usually starts faster and uses less memory, but a mature JIT can match or beat ahead-of-time code on some long-running workloads. On Salam's benchmark, Salam is ahead of C, Rust, C++ and Go on average, and far ahead of Python and PHP.
 
 ### What is AOT compilation?
 

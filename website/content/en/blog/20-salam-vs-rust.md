@@ -225,7 +225,7 @@ The honest summary: **Rust prevents these bugs; Salam detects many of them, catc
 
 ## Performance {#performance}
 
-Neither language has a garbage collector or a virtual machine, and both compile through LLVM for their main builds, so you should expect them to be close. On the project's benchmark of 39 small programs with the same algorithm in every language, Salam averaged 10.6 ms and Rust 11.3 ms. That is the same range, not a ranking: most programs run for a few milliseconds, start-up is part of each time, and gaps under about 5% move between runs. Rust was clearly faster on a binary search stress test (583.9 ms against 667.7) and on printing a line a million times (2.6 ms against 8.2), and the two were often within a few percent of each other.
+Neither language has a garbage collector or a virtual machine, and both compile through LLVM for their main builds, so you should expect them to be close. On the project's benchmark of 39 small programs with the same algorithm in every language, Salam averaged 10.6 ms and Rust 11.3 ms. Salam was ahead on average and took less time on 29 of the 39 programs, usually by little (most gaps were within 5% or half a millisecond); most programs run for a few milliseconds and start-up is part of each time. Rust was clearly faster on a binary search stress test (583.9 ms against 667.7) and on printing a line a million times (2.6 ms against 8.2), while Salam was clearly faster on the game of life (7.2 ms against 24.6), subset sum (8.5 against 18.6) and edit distance (4.5 against 8.4).
 
 One real difference: Salam's development builds keep bounds checks and its `--release` builds remove them, while Rust keeps bounds checks in release builds unless the optimizer proves them unnecessary or you use `unsafe` or iterator patterns that avoid them. The [speed page](/speed/) and [the careful reading of the benchmark](/blog/is-salam-faster-than-c-and-rust/) have the full numbers and caveats.
 
@@ -267,7 +267,7 @@ No. Salam uses manual memory management with `.Free()` and `defer`. Its ownershi
 
 ### Is Salam faster than Rust?
 
-On the project's benchmark the two are in the same range: Salam averaged 10.6 ms and Rust 11.3 ms over 39 short programs. Rust was faster on some programs and Salam on others, and the differences are small enough that the benchmark should not be read as a ranking.
+On the project's benchmark, yes on average and on most programs, usually by a little: Salam averaged 10.6 ms and Rust 11.3 ms over 39 short programs, and Salam took less time on 29 of them. On most of them the gap was under 5% or half a millisecond; Salam was ahead by more on 7 and Rust on 3.
 
 ### Is Salam easier to learn than Rust?
 

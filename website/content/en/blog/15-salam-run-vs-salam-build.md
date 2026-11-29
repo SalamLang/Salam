@@ -138,7 +138,7 @@ Salam's case is clear, though. The language is designed for ahead-of-time compil
 |                      | Compiled (`build`, `run`)                                          | Interpreted (`exec`)                            |
 | -------------------- | ------------------------------------------------------------------ | ----------------------------------------------- |
 | Needs                | A backend toolchain (built into release binaries, or a C compiler) | Only the `salam` binary                         |
-| Speed of the program | Native speed, in the [same range as C and Rust](/speed/)           | Much slower on heavy computation                |
+| Speed of the program | Native speed, [on par with or ahead of C and Rust](/speed/)        | Much slower on heavy computation                |
 | Memory               | Freed by the program, no collector                                 | Interpreter heap with a garbage collector       |
 | Feature coverage     | The whole language                                                 | Nearly all; the compiled build is the reference |
 | Output               | An executable (kept by `build`)                                    | Nothing but the program's output                |

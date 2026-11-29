@@ -11,6 +11,7 @@ pub const SF_MARK := "__own_free"
 pub const SF_MARK_VEC := "__own_free_vec"
 pub const SF_MARK_MAP := "__own_free_map"
 pub const SF_MARK_LAM := "__own_free_lam"
+pub const SF_MARK_SPLIT := "__own_free_split"
 
 pub struct SfCand:
     pub name: str = ""
@@ -108,9 +109,205 @@ func sf_fresh_init(s &: Sema, a &: at.Ast, init: int): bool:
     ret at.KindOf(a, init) == at.AST_CALL and str.Equals(ts, "str") and su_call_fresh(s, a, init)
 end
 
+func sf_std_decl(s &: Sema, a &: at.Ast, call: int, name: str, file: str): bool:
+    d := su_call_decl(s, call)
+    fi := su_fn_idx(s, d)
+    if fi < 0 or not str.Equals(at.At(a, d).name, name):
+        ret false
+    end
+    path := s.own_file.Get(fi)
+    ret pkg_in_stdlib(path) and str.EndsWith(path, file) and str.Contains(path, "str")
+end
+
+func sf_split_call(s &: Sema, a &: at.Ast, e: int): bool:
+    if not s.sum_ready or e == 0 or at.KindOf(a, e) != at.AST_CALL or not ow_is_vec(
+        at.At(a, e).type_str
+    ):
+        ret false
+    end
+    if sf_std_decl(s, a, e, "Split", "basic.salam"):
+        ret true
+    end
+    callee := at.At(a, e).a
+    if callee == 0 or at.KindOf(a, callee) != at.AST_MEMBER or su_call_decl(s, e) != 0:
+        ret false
+    end
+    recv := at.At(a, callee).a
+    ret recv != 0 and str.Equals(at.At(a, recv).type_str, "str") and str.Equals(
+        su_method_key(at.At(a, callee).name), "split"
+    )
+end
+
+func sf_str_builtin(s &: Sema, a &: at.Ast, call: int): bool:
+    callee := at.At(a, call).a
+    if callee == 0 or at.KindOf(a, callee) != at.AST_MEMBER or su_call_decl(s, call) != 0:
+        ret false
+    end
+    recv := at.At(a, callee).a
+    ret recv != 0 and str.Equals(at.At(a, recv).type_str, "str") and sf_recv_read_key(
+        su_method_key(at.At(a, callee).name)
+    )
+end
+
 func sf_compare_op(op: int): bool:
     ret op == tok.TK_EQ or op == tok.TK_NE or op == tok.TK_LT or op == tok.TK_GT or
         op == tok.TK_LE or op == tok.TK_GE
+end
+
+func sf_elem_ok(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, e: int, depth: int): bool:
+    if depth > 4 or at.At(a, e).ref_arg or at.At(a, e).ref_arg_ptr:
+        ret false
+    end
+    mut cur := e
+    mut steps := 0
+    until steps < 64:
+        steps++
+        p := su_parent(pm, cur)
+        if p == 0:
+            ret false
+        end
+        pn := at.At(a, p)
+        k := pn.kind
+        if k == at.AST_CAST:
+            if not str.Equals(pn.type_str, "str"):
+                ret false
+            end
+            cur = p
+            continue
+        end
+        if k == at.AST_TERNARY:
+            if pn.a == cur:
+                ret false
+            end
+            cur = p
+            continue
+        end
+        if k == at.AST_INDEX:
+            ret pn.a == cur
+        end
+        if k == at.AST_SWITCH or k == at.AST_CASE_ITEM:
+            ret true
+        end
+        if k == at.AST_BINARY:
+            ret sf_compare_op(pn.op) or (pn.op == tok.TK_PLUS and str.Equals(pn.type_str, "str"))
+        end
+        if k == at.AST_ASSIGN:
+            ret pn.b == cur and pn.op == tok.TK_PLUS_EQ and pn.a != 0 and str.Equals(
+                at.At(a, pn.a).type_str, "str"
+            )
+        end
+        if k == at.AST_EXPR_STMT:
+            blk := su_parent(pm, p)
+            up := blk == 0 ? 0 : su_parent(pm, blk)
+            ret up == 0 or at.KindOf(a, up) != at.AST_MATCH_ARM
+        end
+        if k == at.AST_MEMBER:
+            q := su_parent(pm, p)
+            ret pn.a == cur and q != 0 and at.KindOf(a, q) == at.AST_CALL and at.At(a, q).a == p and
+                su_call_decl(s, q) == 0 and sf_recv_read_key(
+                    su_method_key(pn.name)
+                )
+        end
+        if k == at.AST_CALL:
+            if pn.a == cur:
+                ret false
+            end
+            mut ai := -1
+            repeat at.ChildCount(a, p) in i:
+                if at.Child(a, p, i) == cur:
+                    ai = i
+                end
+            end
+            if ai < 0:
+                ret false
+            end
+            if ow_reader_call(s, a, p):
+                ret true
+            end
+            d := su_call_decl(s, p)
+            if d == 0 and sf_str_builtin(s, a, p):
+                ret true
+            end
+            if su_is_mem_call(s, a, p, "Free") or d == 0 or at.At(a, d).a == 0:
+                ret false
+            end
+            ret su_arg_effect(s, a, p, ai + 1) == SU_READ
+        end
+        if (k == at.AST_VAR_DECL or k == at.AST_CONST_DECL) and pn.a == cur:
+            blk := su_parent(pm, p)
+            if blk == 0 or at.KindOf(a, blk) != at.AST_BLOCK or str.Len(pn.name) == 0:
+                ret false
+            end
+            mut refs := Vector {} as Vector<int>
+            su_collect_refs(a, blk, pn.name, refs)
+            mut ok := true
+            repeat refs.Len() in ri:
+                r := refs.Get(ri)
+                if su_in_lambda(a, pm, r):
+                    ok = false
+                    break
+                end
+                rp := su_parent(pm, r)
+                if rp != 0 and at.KindOf(a, rp) == at.AST_ASSIGN and at.At(a, rp).a == r:
+                    continue
+                end
+                if not sf_elem_ok(s, a, pm, r, depth + 1):
+                    ok = false
+                    break
+                end
+            end
+            refs.Free()
+            ret ok
+        end
+        ret false
+    end
+    ret false
+end
+
+func sf_split_use_ok(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, r: int): bool:
+    p := su_parent(pm, r)
+    if p == 0 or su_in_lambda(a, pm, r) or at.At(a, r).ref_arg or at.At(a, r).ref_arg_ptr:
+        ret false
+    end
+    pn := at.At(a, p)
+    k := pn.kind
+    if k == at.AST_MEMBER:
+        q := su_parent(pm, p)
+        if pn.a != r or q == 0 or at.KindOf(a, q) != at.AST_CALL or at.At(a, q).a != p:
+            ret false
+        end
+        key := su_method_key(pn.name)
+        if str.Equals(key, "len"):
+            ret true
+        end
+        ret str.Equals(key, "get") and sf_elem_ok(s, a, pm, q, 0)
+    end
+    if k == at.AST_INDEX:
+        ret pn.a == r and sf_elem_ok(s, a, pm, p, 0)
+    end
+    if k == at.AST_CALL and pn.a != r:
+        if ow_reader_call(s, a, p):
+            ret true
+        end
+        ret at.ChildCount(a, p) > 0 and at.Child(a, p, 0) == r and sf_std_decl(
+            s, a, p, "Join", "basic.salam"
+        )
+    end
+    ret false
+end
+
+func sf_split_strict(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, name: str): bool:
+    mut refs := Vector {} as Vector<int>
+    su_collect_refs(a, body, name, refs)
+    mut ok := true
+    repeat refs.Len() in i:
+        if not sf_split_use_ok(s, a, pm, refs.Get(i)):
+            ok = false
+            break
+        end
+    end
+    refs.Free()
+    ret ok
 end
 
 func sf_wrapped_leaks(
@@ -254,6 +451,14 @@ func sf_collect(
                         kind = 3,
                         acc = true,
                         fresh = sf_fresh_init(s, a, ci0)
+                    })
+                else sf_split_call(s, a, ci0):
+                    cs.Push(SfCand {
+                        name = at.At(a, c).name,
+                        decl = c,
+                        blk = nid,
+                        idx = j,
+                        kind = 4
                     })
                 else sf_fresh_init(s, a, ci0):
                     ck := sf_cont_kind(at.At(a, ci0).type_str)
@@ -596,6 +801,9 @@ func sf_tmp_arg_ok(s &: Sema, a &: at.Ast, call: int, ai: int): bool:
     if t == 0:
         ret false
     end
+    if sf_split_call(s, a, t):
+        ret ai == 0 and sf_std_decl(s, a, call, "Join", "basic.salam")
+    end
     if not sf_is_concat(a, t):
         if at.KindOf(a, t) != at.AST_CALL or not str.Equals(
             at.At(a, t).type_str, "str"
@@ -610,7 +818,9 @@ func sf_tmp_arg_ok(s &: Sema, a &: at.Ast, call: int, ai: int): bool:
 end
 
 func sf_recv_read_key(key: str): bool:
-    ret sf_fresh_str_method(key) or str.Equals(key, "len") or str.Equals(key, "find") or str.Equals(
+    ret sf_fresh_str_method(key) or str.Equals(
+        key, "split"
+    ) or str.Equals(key, "len") or str.Equals(key, "find") or str.Equals(
         key, "starts_with"
     ) or str.Equals(
         key, "ends_with"
@@ -627,6 +837,10 @@ func sf_tmp_recv_ok(s &: Sema, a &: at.Ast, call: int): bool:
         ret false
     end
     obj := at.At(a, callee).a
+    if sf_split_call(s, a, obj):
+        key := su_method_key(at.At(a, callee).name)
+        ret str.Equals(key, "len") or str.Equals(key, "get")
+    end
     if obj == 0 or not str.Equals(at.At(a, obj).type_str, "str"):
         ret false
     end
@@ -901,7 +1115,15 @@ func sf_insert(a &: at.Ast, c: SfCand):
     mut ev := at.Get(a, c.decl)
     ev.kind = at.AST_EXPR_STMT
     is_lam := at.At(a, c.decl).a != 0 and at.KindOf(a, at.At(a, c.decl).a) == at.AST_LAMBDA
-    ev.name = c.kind == 1 ? SF_MARK_VEC : (c.kind == 2 ? SF_MARK_MAP : (is_lam ? SF_MARK_LAM : SF_MARK))
+    mut mark := is_lam ? SF_MARK_LAM : SF_MARK
+    if c.kind == 1:
+        mark = SF_MARK_VEC
+    else c.kind == 2:
+        mark = SF_MARK_MAP
+    else c.kind == 4:
+        mark = SF_MARK_SPLIT
+    end
+    ev.name = mark
     ev.synthetic = true
     ev.a = idn
     ev.b = 0
@@ -1348,6 +1570,9 @@ pub func SemaAutoFreeStrings(s &: Sema, a &: at.Ast, fnid: int):
                     ):
                     c.ok = false
                 end
+            end
+            if c.ok and c.kind == 4 and not sf_split_strict(s, a, pm, body, c.name):
+                c.kind = 1
             end
             if refs.Len() == 0 and c.use == 0:
                 init0 := at.At(a, c.decl).a

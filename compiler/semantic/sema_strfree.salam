@@ -108,6 +108,96 @@ func sf_fresh_init(s &: Sema, a &: at.Ast, init: int): bool:
     ret at.KindOf(a, init) == at.AST_CALL and str.Equals(ts, "str") and su_call_fresh(s, a, init)
 end
 
+func sf_wrapped_leaks(
+    s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, r: int, depth: int, inside: bool
+): bool:
+    if depth > 4:
+        ret true
+    end
+    mut cur := r
+    mut wrapped := inside
+    mut p := su_parent(pm, cur)
+    until p != 0:
+        k := at.KindOf(a, p)
+        if k == at.AST_STRUCT_LIT:
+            wrapped = true
+        else not (
+            k == at.AST_CAST or (k == at.AST_FIELD_INIT and at.At(a, p).a == cur) or
+                (k == at.AST_TERNARY and at.At(a, p).a != cur)
+        ):
+            break
+        end
+        cur = p
+        p = su_parent(pm, cur)
+    end
+    if p == 0:
+        ret false
+    end
+    pk := at.KindOf(a, p)
+    declares := (pk == at.AST_VAR_DECL or pk == at.AST_CONST_DECL) and at.At(a, p).a == cur
+    if not wrapped:
+        if not declares:
+            ret false
+        end
+    else pk == at.AST_CALL and at.At(a, p).a != cur:
+        ret not ow_reader_call(s, a, p)
+    else pk == at.AST_MEMBER and at.At(a, p).a == cur:
+        value := su_field_value(a, pm, cur)
+        ret not su_prim_ts(at.At(a, value).type_str) and su_classify(s, a, pm, value) != SU_READ
+    else not declares:
+        ret pk == at.AST_RETURN
+    end
+    mut refs := Vector {} as Vector<int>
+    su_collect_refs(a, body, at.At(a, p).name, refs)
+    mut leaks := false
+    repeat refs.Len() in i:
+        x := refs.Get(i)
+        if su_in_lambda(a, pm, x):
+            leaks = true
+            break
+        end
+        if not wrapped:
+            if sf_wrapped_leaks(s, a, pm, body, x, depth + 1, false):
+                leaks = true
+                break
+            end
+            continue
+        end
+        xp := su_parent(pm, x)
+        if xp == 0:
+            continue
+        end
+        xk := at.KindOf(a, xp)
+        if xk == at.AST_ASSIGN and at.At(a, xp).a == x:
+            continue
+        end
+        if xk == at.AST_MEMBER and at.At(a, xp).a == x:
+            value := su_field_value(a, pm, x)
+            if value == x:
+                leaks = true
+                break
+            end
+            if not su_prim_ts(at.At(a, value).type_str) and su_classify(s, a, pm, value) != SU_READ:
+                leaks = true
+                break
+            end
+            continue
+        end
+        if xk == at.AST_CALL and at.At(a, xp).a != x and ow_reader_call(s, a, xp):
+            continue
+        end
+        if (xk == at.AST_VAR_DECL or xk == at.AST_CONST_DECL) and not sf_wrapped_leaks(
+            s, a, pm, body, x, depth + 1, true
+        ):
+            continue
+        end
+        leaks = true
+        break
+    end
+    refs.Free()
+    ret leaks
+end
+
 func sf_collect(
     s &: Sema,
     a &: at.Ast,
@@ -942,7 +1032,10 @@ func sf_acc_eval(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, c: 
             continue
         end
         mut alias_decl := 0
-        if su_classify0(s, a, pm, r, alias_decl) == SU_ALIAS:
+        mut via := false
+        if su_classify0(
+            s, a, pm, r, alias_decl, via
+        ) == SU_ALIAS or sf_wrapped_leaks(s, a, pm, body, r, 0, false):
             r2.ok = false
             continue
         end
@@ -1211,7 +1304,10 @@ pub func SemaAutoFreeStrings(s &: Sema, a &: at.Ast, fnid: int):
                 end
                 cl := su_classify(s, a, pm, r)
                 if su_in_lambda(a, pm, r) or
-                    not (cl == SU_READ or (c.kind != 0 and cl == SU_GROW)) or sf_assigned(a, pm, r):
+                    not (cl == SU_READ or (c.kind != 0 and cl == SU_GROW)) or
+                    sf_assigned(a, pm, r) or sf_wrapped_leaks(
+                        s, a, pm, body, r, 0, false
+                    ):
                     c.ok = false
                 end
             end

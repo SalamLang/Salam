@@ -141,7 +141,46 @@ func su_arg_effect(s &: Sema, a &: at.Ast, call: int, slot: int): int:
     ret SU_READ
 end
 
-func su_classify0(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, id: int, decl_out &: int): int:
+func su_prim_ts(ts: str): bool:
+    ret str.Equals(ts, "bool") or str.Equals(ts, "int") or str.Equals(ts, "i8") or
+        str.Equals(ts, "i16") or str.Equals(ts, "i32") or str.Equals(ts, "i64") or
+        str.Equals(ts, "u8") or str.Equals(ts, "u16") or str.Equals(ts, "u32") or
+        str.Equals(ts, "u64") or str.Equals(ts, "usize") or str.Equals(ts, "size") or
+        str.Equals(ts, "f32") or str.Equals(ts, "f64")
+end
+
+func su_field_value(a &: at.Ast, pm &: HashMap<int, int>, r: int): int:
+    mut cur := r
+    until true:
+        p := su_parent(pm, cur)
+        if p == 0 or at.KindOf(a, p) != at.AST_MEMBER or at.At(a, p).a != cur:
+            ret cur
+        end
+        q := su_parent(pm, p)
+        if q != 0 and at.KindOf(a, q) == at.AST_CALL and at.At(a, q).a == p:
+            ret cur
+        end
+        cur = p
+    end
+end
+
+func su_in_value_match(a &: at.Ast, pm &: HashMap<int, int>, nid: int): bool:
+    mut cur := su_parent(pm, nid)
+    until cur != 0:
+        if at.KindOf(a, cur) == at.AST_MATCH:
+            q := su_parent(pm, cur)
+            if q != 0 and at.KindOf(a, q) != at.AST_EXPR_STMT and at.KindOf(a, q) != at.AST_BLOCK:
+                ret true
+            end
+        end
+        cur = su_parent(pm, cur)
+    end
+    ret false
+end
+
+func su_classify0(
+    s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, id: int, decl_out &: int, via &: bool
+): int:
     mut cur := id
     mut steps := 0
     until steps < 64:
@@ -156,6 +195,7 @@ func su_classify0(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, id: int, decl
             continue
         end
         if (k == at.AST_FIELD_INIT and at.At(a, p).a == cur) or k == at.AST_STRUCT_LIT:
+            via = true
             cur = p
             continue
         end
@@ -175,6 +215,9 @@ func su_classify0(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, id: int, decl
             end
             cur = p
             continue
+        end
+        if (k == at.AST_EXPR_STMT or k == at.AST_RETURN) and su_in_value_match(a, pm, p):
+            ret SU_KEEP
         end
         if k == at.AST_INDEX or k == at.AST_EXPR_STMT or k == at.AST_IF or k == at.AST_UNTIL or
             k == at.AST_FOR or k == at.AST_SWITCH or k == at.AST_CASE_ITEM or k == at.AST_REPEAT:
@@ -256,6 +299,10 @@ func su_classify0(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, id: int, decl
                     continue
                 end
             end
+            if at.KindOf(a, cur) == at.AST_STRUCT_LIT and not su_prim_ts(at.At(a, top).type_str):
+                cur = top
+                continue
+            end
             ret SU_READ
         end
         if k == at.AST_CALL:
@@ -304,9 +351,12 @@ func su_root(pm &: HashMap<int, int>, id: int): int:
     ret cur
 end
 
-func su_classify_d(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, id: int, depth: int): int:
+func su_classify_d(
+    s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, id: int, depth: int, held: str
+): int:
     mut d := 0
-    c := su_classify0(s, a, pm, id, d)
+    mut via := false
+    c := su_classify0(s, a, pm, id, d, via)
     if c != SU_ALIAS:
         ret c
     end
@@ -332,6 +382,7 @@ func su_classify_d(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, id: int, dep
     end
     mut refs := Vector {} as Vector<int>
     su_collect_refs(a, body, name, refs)
+    inside := str.Len(held) > 0 or not via ? held : at.At(a, id).type_str
     mut worst := SU_READ
     repeat refs.Len() in j:
         r := refs.Get(j)
@@ -339,7 +390,17 @@ func su_classify_d(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, id: int, dep
             worst = SU_KEEP
             break
         end
-        c2 := su_classify_d(s, a, pm, r, depth + 1)
+        if str.Len(inside) > 0:
+            value := su_field_value(a, pm, r)
+            if value != r and str.Equals(at.At(a, value).type_str, inside):
+                out := su_classify_d(s, a, pm, value, depth + 1, "")
+                if out == SU_KEEP or out == SU_RET:
+                    worst = SU_KEEP
+                    break
+                end
+            end
+        end
+        c2 := su_classify_d(s, a, pm, r, depth + 1, inside)
         if c2 == SU_KEEP or c2 == SU_RET:
             worst = SU_KEEP
             break
@@ -357,7 +418,7 @@ func su_classify_d(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, id: int, dep
 end
 
 func su_classify(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, id: int): int:
-    ret su_classify_d(s, a, pm, id, 0)
+    ret su_classify_d(s, a, pm, id, 0, "")
 end
 
 func su_collect_refs_in(a &: at.Ast, nid: int, name: str, want_this: bool, out &: Vector<int>):

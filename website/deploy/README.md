@@ -55,7 +55,7 @@ has none. Canonical addresses end with a slash. The app sets
 to it. nginx passes the path on unchanged.
 
 The home page, lessons, packages and articles carry structured data (JSON-LD)
-built in `lib/seo.salam`.
+built-in `lib/seo.salam`.
 
 `/search/` is rendered by the server from `search-index.json`. It is linked
 from the footer.
@@ -86,7 +86,7 @@ Run these as an administrator. Nothing here is done by the workflow.
 
    If `/hosts` or the certificate folder is mounted under another path, change
    `root` and `ssl_certificate` in the nginx files. If the include pattern
-   needs another file name than `en.salamlang.ir.conf`, rename the copy.
+   needs another filename than `en.salamlang.ir.conf`, rename the copy.
 
 4. The user in the `SSH_USERNAME` secret must be able to run `docker` and
    `docker compose`, have `rsync`, and write these folders:

@@ -4,7 +4,7 @@ part: Getting started
 summary: String literals and escapes, joining text, bytes and characters, the str package, comparing text and reading numbers from text
 seo_title: Strings and text in Salam | Lesson 5 of the Salam course
 description: Strings in Salam: escapes, raw and multi-line strings, joining with +, bytes versus characters, string methods, the str package and StringBuilder, comparing text, and reading numbers written with Persian digits.
-keywords: 
+keywords:
 lead: Strings hold text, and Salam is Unicode from the ground up, so text in any script behaves like any other text. The one thing to keep in mind is that a string is stored as UTF-8 bytes, and some operations count bytes while others count characters.
 ---
 
@@ -49,19 +49,19 @@ These methods are built into every string. None of them changes the string it is
 
 {{example.str-methods}}
 
-| Method | What it does |
-| --- | --- |
-| `len()` | The length of the string in bytes |
-| `char_count()` | The number of characters, which differs from the byte count outside ASCII |
-| `substr(start, count)` | Cut a piece out of the string, counted in bytes |
-| `char_substr(start, count)`, `char_at(i)` | The same, counted in characters |
-| `find(text)`, `char_find(text)` | Where some text starts (in bytes or in characters), or `-1` |
-| `starts_with(text)`, `ends_with(text)`, `includes(text)` | Test the start, the end, or anywhere in the string |
-| `split(separator)` | Break the string into a `Vector<str>` of pieces |
-| `trim()` | Remove the spaces at both ends |
-| `concat(text)` | Join text onto the end |
-| `upper()`, `lower()`, `repeat(n)` | Change the case, or repeat the text `n` times |
-| `to_int()`, `to_float()` | Turn text into a number |
+| Method                                                   | What it does                                                              |
+| -------------------------------------------------------- | ------------------------------------------------------------------------- |
+| `len()`                                                  | The length of the string in bytes                                         |
+| `char_count()`                                           | The number of characters, which differs from the byte count outside ASCII |
+| `substr(start, count)`                                   | Cut a piece out of the string, counted in bytes                           |
+| `char_substr(start, count)`, `char_at(i)`                | The same, counted in characters                                           |
+| `find(text)`, `char_find(text)`                          | Where some text starts (in bytes or in characters), or `-1`               |
+| `starts_with(text)`, `ends_with(text)`, `includes(text)` | Test the start, the end, or anywhere in the string                        |
+| `split(separator)`                                       | Break the string into a `Vector<str>` of pieces                           |
+| `trim()`                                                 | Remove the spaces at both ends                                            |
+| `concat(text)`                                           | Join text onto the end                                                    |
+| `upper()`, `lower()`, `repeat(n)`                        | Change the case, or repeat the text `n` times                             |
+| `to_int()`, `to_float()`                                 | Turn text into a number                                                   |
 
 A string can never be changed in place: `s[0] = 'x'` is a compile error. Build a new string instead.
 
@@ -81,7 +81,7 @@ Every `+` makes a new string. That is fine for a line or two, but text built up 
 
 ## Comparing strings {#compare}
 
-`==` and `!=` compare the contents of two strings, and `<` and `>` put them in order. `str.Compare` gives `-1`, `0` or `1`, the shape a sort function wants. `str.EqualFold` compares without caring about upper and lower case, which is what you want for user names and email addresses.
+`==` and `!=` compare the contents of two strings, and `<` and `>` put them in order. `str.Compare` gives `-1`, `0` or `1`, the shape a sort function wants. `str.EqualFold` compares without caring about upper and lower case, which is what you want for usernames and email addresses.
 
 {{example.str-compare}}
 

@@ -4,7 +4,7 @@ part: Data and types
 summary: Generic functions and containers, interfaces, impl, bounds and dyn collections
 seo_title: Generics and interfaces in Salam | Lesson 17 of the Salam course
 description: Generic functions and structs in Salam, a reusable generic container, several type parameters, interfaces with default methods, impl on built-in types, bounds like T: Shape, and mixed collections with dyn.
-keywords: 
+keywords:
 lead: Generics let you write a function or a container once and use it with any type. Interfaces describe what a type can do, so that different types can be handled by the same code.
 ---
 
@@ -60,7 +60,7 @@ Each `Board` holds a single type: a `Board<Player>` cannot also hold a `Bid`. Th
 
 ## Mixed collections with dyn {#dyn}
 
-`dyn Notifier` is a value of any type that implements `Notifier`, decided at run time. With it, one list can hold different types: the `Vector<dyn Notifier>` below holds an email sender and two SMS senders, and one loop sends through all of them. A struct field can be `dyn` as well, so an alert can be wired to whichever channel you choose.
+`dyn Notifier` is a value of any type that implements `Notifier`, decided at runtime. With it, one list can hold different types: the `Vector<dyn Notifier>` below holds an email sender and two SMS senders, and one loop sends through all of them. A struct field can be `dyn` as well, so an alert can be wired to whichever channel you choose.
 
 {{example.interface-dyn}}
 
@@ -68,13 +68,13 @@ A `dyn` value lives in a small box on the heap. Storing a value copies it into t
 
 ## Generic or dyn? {#choose}
 
-|  | `<T: Shape>` | `dyn Shape` |
-| --- | --- | --- |
-| The type is chosen | While compiling, with one copy of the code per type | At run time, with one copy of the code for all types |
-| Calls | Direct, as fast as hand-written code | Through a small dispatch step |
-| Different types in one collection | No, one type per instance | Yes, `Vector<dyn Shape>` |
-| Memory | Values are stored directly | Each value is boxed, and the box has to be freed |
-| Good for | Containers and algorithms | Handlers, plugins, lists of different things |
+|                                   | `<T: Shape>`                                        | `dyn Shape`                                         |
+| --------------------------------- | --------------------------------------------------- | --------------------------------------------------- |
+| The type is chosen                | While compiling, with one copy of the code per type | At runtime, with one copy of the code for all types |
+| Calls                             | Direct, as fast as hand-written code                | Through a small dispatch step                       |
+| Different types in one collection | No, one type per instance                           | Yes, `Vector<dyn Shape>`                            |
+| Memory                            | Values are stored directly                          | Each value is boxed, and the box has to be freed    |
+| Good for                          | Containers and algorithms                           | Handlers, plugins, lists of different things        |
 
 ## Rules of thumb {#rules}
 

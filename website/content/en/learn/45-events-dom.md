@@ -4,13 +4,13 @@ part: Web pages
 summary: How the pieces of an interactive page fit: state in variables, reading and changing elements, classes and styles, creating and removing elements, timers, storage, dialogs, components with handlers and how to debug
 seo_title: Interactive pages in Salam: state, the DOM, timers and storage | Lesson 43
 description: How to make a Salam web page interactive: keeping state in variables, finding and changing elements with the dom package, classes, styles and attributes, creating and removing elements, timeouts, intervals and animation frames, local storage, dialogs, components with handlers, organising the code and debugging, with thirteen working examples.
-keywords: 
+keywords:
 lead: The last three lessons showed single events. A real page puts them together: it remembers something, reacts to a click or a key, and then updates what the reader sees. This lesson teaches that loop with small complete pages, a counter, a todo list, tabs, a stopwatch, a quiz, and the dom functions each one needs.
 ---
 
 ## State lives in variables {#state}
 
-An interactive page is a loop of three steps: something happens, the program changes what it remembers, and the page is redrawn from what the program remembers. What the program remembers is its *state*. In Salam the state of a page is a handful of top level `mut` variables above the `page:` block. Handlers change them, and one function, usually called `draw` or `show`, copies them into the page.
+An interactive page is a loop of three steps: something happens, the program changes what it remembers, and the page is redrawn from what the program remembers. What the program remembers is its _state_. In Salam the state of a page is a handful of top level `mut` variables above the `page:` block. Handlers change them, and one function, usually called `draw` or `show`, copies them into the page.
 
 {{example.web-dom-counter}}
 
@@ -29,7 +29,7 @@ To change an element you first need a handle on it. `dom.ById("value")` returns 
 E138: no element with id 'result2' in this file's layout
 ```
 
-The check only sees ids written as plain text. An id built while the page runs, such as `dom.ById("votes-" + name)`, is not checked, so a typing mistake there shows up as an error in the browser console instead. When there is no id to use, `dom.Query(".note")` returns the first element that matches a CSS selector, and `dom.QueryAll("#books li")` returns all of them as a list. Read a list with `dom.CountOf(list)` and `dom.ItemAt(list, i)`, counting from 0.
+The check only sees IDs written as plain text. An id built while the page runs, such as `dom.ById("votes-" + name)`, is not checked, so a typing mistake there shows up as an error in the browser console instead. When there is no id to use, `dom.Query(".note")` returns the first element that matches a CSS selector, and `dom.QueryAll("#books li")` returns all of them as a list. Read a list with `dom.CountOf(list)` and `dom.ItemAt(list, i)`, counting from 0.
 
 With a handle you can read and write. `dom.SetText(el, "...")` and `dom.GetText(el)` deal with text, and `dom.SetValue(el, "...")` and `dom.GetValue(el)` with what is typed in a field. The character counter below reads the box on every `input` event, shows the count and the share of the limit, and switches the button off while the note is empty or too long.
 
@@ -171,15 +171,15 @@ A `component` is a piece of page you can use more than once, and its handlers ca
 
 {{example.web-dom-poll}}
 
-Two limits are worth knowing. A lambda in a page attribute takes no event parameter, so when a handler needs the event, name a function that has one, as the seat picker does. And a plain page is fixed: `repeat = 8` makes eight identical copies, but `each` and `if` need runtime values and work only in a page with parameters, which the server fills in, inside a component that keeps [variables](#state), or when they read a `mut` variable (error E133 otherwise). That kind of page is covered in [the first lesson of this part](/learn/layout/), and its ids must be different in every copy, so use a class or `EventTarget` there.
+Two limits are worth knowing. A lambda in a page attribute takes no event parameter, so when a handler needs the event, name a function that has one, as the seat picker does. And a plain page is fixed: `repeat = 8` makes eight identical copies, but `each` and `if` need runtime values and work only in a page with parameters, which the server fills in, inside a component that keeps [variables](#state), or when they read a `mut` variable (error E133 otherwise). That kind of page is covered in [the first lesson of this part](/learn/layout/), and its IDs must be different in every copy, so use a class or `EventTarget` there.
 
 ## Components that remember: variables and state {#state}
 
 The poll above keeps its numbers in the page and reads them back with `dom`. A component can instead keep a value of its own: a line `votes := 0` at the top of its body gives every copy its own `votes`. There is no keyword to learn. The compiler looks at how each variable is used and decides what it is:
 
 - A variable that some code **changes** (an assignment, `++`, a method such as `push`, a handler, a callback) is kept by each copy: it starts from its value once, when the copy is made, and keeps what the handlers did to it.
-- When the view also **shows** it (in an attribute, a text, an `if` or `each`, or a value passed to another component), it is *state*: after a handler changes it, the page redraws that copy by itself, its text, its attributes, and the `if` and `each` inside it. When nothing in the view reads it (a click counter only a handler looks at, a timer id), changing it redraws nothing.
-- A variable that nothing changes, such as `label := "Votes for " + name`, is *derived*: it is worked out again every time the copy is drawn, so it always follows the parameters and the state it is made from.
+- When the view also **shows** it (in an attribute, a text, an `if` or `each`, or a value passed to another component), it is _state_: after a handler changes it, the page redraws that copy by itself, its text, its attributes, and the `if` and `each` inside it. When nothing in the view reads it (a click counter only a handler looks at, a timer id), changing it redraws nothing.
+- A variable that nothing changes, such as `label := "Votes for " + name`, is _derived_: it is worked out again every time the copy is drawn, so it always follows the parameters and the state it is made from.
 
 Nothing else on the page is touched, so the button keeps the focus and text typed into an input of the same copy stays where it is.
 
@@ -233,7 +233,7 @@ The pattern for every page in this lesson is the same. Decide what the page must
 - **Open the browser console** (F12, then Console). An error in a handler appears there with its line, and nothing appears on the page. Most of the problems below are visible in it.
 - **Print what you want to know.** `println "count is", count` in a handler writes to the console, as `console.log` would. It is the simplest way to see whether a handler runs at all and what the state is.
 - **Nothing happens on click.** Check that the function name is not a name the browser already owns (`reset`, `open`, `close`, `focus`; see the note in [the mouse lesson](/learn/events/mouse/)), and that there is no `main` in the file. A call written with parentheses, `click = more()`, is not a silent failure: the compiler rejects it with error E137, because the attribute wants the function itself.
-- **"Cannot read properties of null".** An id or selector matched nothing. Compare it with the page, and remember that ids built at run time are not checked by the compiler.
+- **"Cannot read properties of null".** An id or selector matched nothing. Compare it with the page, and remember that IDs built at runtime are not checked by the compiler.
 - **The page changes, then changes back.** A form was sent. Call `dom.PreventDefault(e)` in its `submit` handler.
 - **A list is out of date.** A `QueryAll` result is a snapshot. Ask again after you add or remove elements.
 - **Persian text is counted wrong.** `str.len()` counts bytes in the browser. For what the reader sees use `textLength` as above.

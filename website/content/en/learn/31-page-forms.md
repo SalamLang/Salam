@@ -4,7 +4,7 @@ part: Web pages
 summary: Forms and every form control: labels, all the input types, validation, text areas, checkboxes, radio buttons, lists, buttons, output, progress and meters, files, and handling a submit in code
 seo_title: HTML forms in Salam: inputs, labels, validation, buttons and lists | Lesson 29
 description: Building forms in Salam's page language: form, label, every input type (text, email, number, date, color, range, file, checkbox, radio and the Jalali date), validation attributes, text area, select, option group, data list, field set, buttons, output, progress and meter, with a live example for each and a reference of every attribute.
-keywords: 
+keywords:
 lead: A form is how a page listens. This lesson covers every form element and every input type, the attributes that make the browser check what was typed, and how to read the values in your own code. Each idea has a live example, and the examples that react to the visitor really work in the preview.
 ---
 
@@ -33,28 +33,28 @@ The `placeholder` attribute is not a label. It is a hint in the empty box, it va
 
 `input` is one element with many faces. Its `type` decides the face, the keyboard a phone shows, and what the browser checks. Without a type it is a text box. The table lists every type that Salam names, with its Persian name, which you use in Persian files.
 
-| Type | Persian | What the visitor gets | What the browser checks |
-| --- | --- | --- | --- |
-| `text` | متن | A one line box. | Only `minlength`, `maxlength` and `pattern`. |
-| `password` | گذرواژه | A box that hides the characters. | The same as text. Set `autocomplete` to `current-password` or `new-password`. |
-| `email` | ایمیل | A box and a phone keyboard with the @ key. | The value looks like `name@host`. With `multiple` it is a comma separated list. |
-| `number` | عدد | A box with up and down arrows and a number keyboard. | It is a number, within `min` and `max`, on the `step` grid. |
-| `tel` | تلفن | A box and the phone keypad. | Nothing, because numbers differ so much. Add a `pattern`. |
-| `url` | نشانی | A box and a keyboard with slash and dot. | A full address with a scheme, such as `https://`. |
-| `search` | جستجو | A box, often with a clear button and a search key on the keyboard. | Nothing. |
-| `checkbox` | تیک | A square that is on or off. | With `required` it has to be ticked. Sent only when ticked. |
-| `radio` | رادیویی | A round dot. Controls with the same `name` form a group of which one is chosen. | With `required` one of the group must be chosen. |
-| `submit` | ارسال | A button that sends the form. `value` is its label. | Runs the checks of all the other fields. |
-| `button` | دکمه | A button that does nothing until you give it a `click` handler. | Nothing. |
-| `reset` | بازنشانی | A button that puts every field back to its starting value. | Nothing. |
-| `date` | تاریخ | A calendar picker. The value is written `2026-10-26`. | A real date, within `min` and `max`. |
-| `time` | زمان | A time picker. The value is written `14:30`. | A real time, within `min` and `max`. |
-| `color` | رنگ ورودی | A colour picker. The value is written `#ff8800`. | Nothing. It always has a colour. |
-| `range` | بازه | A slider between `min` and `max`. | Nothing. It always has a value. |
-| `file` | پرونده | A button that opens the file chooser. `accept` and `multiple` shape it. | With `required` a file must be chosen. |
-| `hidden` | پنهان | Nothing. It sends a value the visitor does not see. | Nothing. Do not trust the value: the visitor can change it. |
-| `textarea` | ناحیه متن | A multi line box. It makes a `<textarea>`; see the section on longer text. | The attributes of a input: type = "textarea" `rows`, `cols`, `wrap`. |
-| `jalali date` | تاریخ شمسی | A box that writes Persian digits and slashes by itself. | A real Jalali date. See the section on it below. |
+| Type          | Persian    | What the visitor gets                                                           | What the browser checks                                                         |
+| ------------- | ---------- | ------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- |
+| `text`        | متن        | A one line box.                                                                 | Only `minlength`, `maxlength` and `pattern`.                                    |
+| `password`    | گذرواژه    | A box that hides the characters.                                                | The same as text. Set `autocomplete` to `current-password` or `new-password`.   |
+| `email`       | ایمیل      | A box and a phone keyboard with the @ key.                                      | The value looks like `name@host`. With `multiple` it is a comma separated list. |
+| `number`      | عدد        | A box with up and down arrows and a number keyboard.                            | It is a number, within `min` and `max`, on the `step` grid.                     |
+| `tel`         | تلفن       | A box and the phone keypad.                                                     | Nothing, because numbers differ so much. Add a `pattern`.                       |
+| `url`         | نشانی      | A box and a keyboard with slash and dot.                                        | A full address with a scheme, such as `https://`.                               |
+| `search`      | جستجو      | A box, often with a clear button and a search key on the keyboard.              | Nothing.                                                                        |
+| `checkbox`    | تیک        | A square that is on or off.                                                     | With `required` it has to be ticked. Sent only when ticked.                     |
+| `radio`       | رادیویی    | A round dot. Controls with the same `name` form a group of which one is chosen. | With `required` one of the group must be chosen.                                |
+| `submit`      | ارسال      | A button that sends the form. `value` is its label.                             | Runs the checks of all the other fields.                                        |
+| `button`      | دکمه       | A button that does nothing until you give it a `click` handler.                 | Nothing.                                                                        |
+| `reset`       | بازنشانی   | A button that puts every field back to its starting value.                      | Nothing.                                                                        |
+| `date`        | تاریخ      | A calendar picker. The value is written `2026-10-26`.                           | A real date, within `min` and `max`.                                            |
+| `time`        | زمان       | A time picker. The value is written `14:30`.                                    | A real time, within `min` and `max`.                                            |
+| `color`       | رنگ ورودی  | A colour picker. The value is written `#ff8800`.                                | Nothing. It always has a colour.                                                |
+| `range`       | بازه       | A slider between `min` and `max`.                                               | Nothing. It always has a value.                                                 |
+| `file`        | پرونده     | A button that opens the file chooser. `accept` and `multiple` shape it.         | With `required` a file must be chosen.                                          |
+| `hidden`      | پنهان      | Nothing. It sends a value the visitor does not see.                             | Nothing. Do not trust the value: the visitor can change it.                     |
+| `textarea`    | ناحیه متن  | A multi line box. It makes a `<textarea>`; see the section on longer text.      | The attributes of a input: type = "textarea" `rows`, `cols`, `wrap`.            |
+| `jalali date` | تاریخ شمسی | A box that writes Persian digits and slashes by itself.                         | A real Jalali date. See the section on it below.                                |
 
 Other HTML types, such as `datetime-local`, `month`, `week` and `image`, are not in Salam's list but you can write them as quoted strings, for example `type = "month"`. The `image` type is a submit button drawn as a picture, and it uses `url` for the picture, `alt` for its text and `width` and `height`.
 
@@ -117,7 +117,7 @@ Two more groups of attributes belong to buttons. `popover target` and `popover t
 
 ## Showing results {#feedback}
 
-Three elements show values instead of asking for them. `output` holds a result, like the number beside a slider; its `for` lists the controls it is calculated from, and Salam checks the ids. `progress` is a bar for how much of a job is done, with `value` out of `max`. `meter` shows a value on a known scale, and `low`, `high` and `optimum` tell the browser which part of the scale is good: the bar turns green, yellow or red.
+Three elements show values instead of asking for them. `output` holds a result, like the number beside a slider; its `for` lists the controls it is calculated from, and Salam checks the IDs. `progress` is a bar for how much of a job is done, with `value` out of `max`. `meter` shows a value on a known scale, and `low`, `high` and `optimum` tell the browser which part of the scale is good: the bar turns green, yellow or red.
 
 {{example.web-forms-gauges}}
 
@@ -142,7 +142,7 @@ Salam has an input type of its own for Persian dates, `jalali date` (in Persian 
 
 Each element is shown with an example, and the attributes that belong only to that element are listed under it. The attributes that every element has are in [the lesson on the head and global attributes](/learn/page/head/), and the events, such as `submit`, `input` and `change`, are in [the lesson on keys and form events](/learn/events/keys-forms/). The examples are checked by the compiler, so you can paste any of them into a `page:` block. Persian names work in any file, and the Persian lessons use them.
 
-### `form` *(Persian: `فرم`; HTML: `<form>`)* {#el-form}
+### `form` _(Persian: `فرم`; HTML: `<form>`)_ {#el-form}
 
 A form collects what the visitor types or picks and sends it to an address. Inputs, buttons and the other form controls go inside it. A form can also run code instead of sending: write a `submit` handler that calls `dom.PreventDefault` and reads the fields yourself, as the examples in this lesson do. Forms cannot be nested.
 
@@ -293,7 +293,7 @@ form: accept charset = "UTF-8"
 end
 ```
 
-### `input` *(Persian: `ورودی`; HTML: `<input>`)* {#el-input}
+### `input` _(Persian: `ورودی`; HTML: `<input>`)_ {#el-input}
 
 A single form control. Its `type` decides what it is: a text box, a checkbox, a colour picker, a button and so on, 20 kinds in all that Salam names (see the table in the lesson). It has no content and no children. Give it a `name`, because a control without a name is not sent, and a `label`, because a control without a label is a puzzle for a screen reader.
 
@@ -791,7 +791,7 @@ Another way to write the starting text of the field: it becomes the `value`. Han
 input: name = "greeting" content = "Hello" end
 ```
 
-### `input` with `type = "textarea"` *(Persian: `ورودی` with `نوع = "ناحیه متن"`; HTML: `<textarea>`)* {#el-textarea-input}
+### `input` with `type = "textarea"` _(Persian: `ورودی` with `نوع = "ناحیه متن"`; HTML: `<textarea>`)_ {#el-textarea-input}
 
 A box for text with several lines: a comment, a message, an address. The text inside is its starting content, written as `content` or `value`. The visitor can drag the corner to resize it unless CSS `resize` says otherwise. Line breaks the visitor types are sent as they are. In a native window it is the multi-line editor. The old `text area` element (Persian `متن بلند`) is a deprecated spelling of the same thing and will be removed.
 
@@ -982,7 +982,7 @@ The name of an extra field that carries the text direction of what was typed, li
 input: type = "textarea" name = "note" dirname = "note.dir" end
 ```
 
-### `label` *(Persian: `برچسب`; HTML: `<label>`)* {#el-label}
+### `label` _(Persian: `برچسب`; HTML: `<label>`)_ {#el-label}
 
 The caption of a form control. A click on the label focuses or toggles its control, which makes small checkboxes much easier to hit, and screen readers read it when the control is focused. Connect them with `for` (the id of the control) or by putting the control inside the label.
 
@@ -1005,7 +1005,7 @@ label: for = "pw" content = "Password" end
 input: id = "pw" type = "password" end
 ```
 
-### `button` *(Persian: `دکمه`; HTML: `<button>`)* {#el-button}
+### `button` _(Persian: `دکمه`; HTML: `<button>`)_ {#el-button}
 
 A button with any content: text, or an image next to text. Inside a form its default `type` is `submit`, which sends the form. For a button that only runs code, say `type = "button"` or the form is sent by accident.
 
@@ -1226,7 +1226,7 @@ button: command = "close" commandfor = "box" content = "Close" end
 dialog: id = "box" open = true content = "Hello" end
 ```
 
-### `select` *(Persian: `انتخاب`; HTML: `<select>`)* {#el-select}
+### `select` _(Persian: `انتخاب`; HTML: `<select>`)_ {#el-select}
 
 A drop-down list: the visitor picks one of the options, or several with `multiple`. The value that is sent is the `value` of the chosen option, or its text when it has none. Use it for four or more choices; for two or three, radio buttons show the options without a click.
 
@@ -1365,7 +1365,7 @@ select: name = "country" autocomplete = "country"
 end
 ```
 
-### `option` *(Persian: `گزینه`; HTML: `<option>`)* {#el-option}
+### `option` _(Persian: `گزینه`; HTML: `<option>`)_ {#el-option}
 
 One choice in a `select`, an `option group` or a `data list`. Its text is what the visitor sees, and its `value` is what is sent. In a `data list` the `value` is the suggestion.
 
@@ -1439,7 +1439,7 @@ select: name = "size"
 end
 ```
 
-### `option group` *(Persian: `گروه گزینه`; HTML: `<optgroup>`)* {#el-option-group}
+### `option group` _(Persian: `گروه گزینه`; HTML: `<optgroup>`)_ {#el-option-group}
 
 A named group of options inside a `select`. The visitor sees the name as a bold line that cannot be chosen. It must have a `label`, and the compiler stops without one.
 
@@ -1488,7 +1488,7 @@ select: name = "city"
 end
 ```
 
-### `data list` *(Persian: `فهرست پیشنهاد`; HTML: `<datalist>`)* {#el-data-list}
+### `data list` _(Persian: `فهرست پیشنهاد`; HTML: `<datalist>`)_ {#el-data-list}
 
 A list of suggestions for a text input. Link it with the input's `list` attribute. Unlike `select` it does not force a choice: the visitor may type something that is not in the list. It is invisible by itself.
 
@@ -1500,7 +1500,7 @@ data list: id = "browsers"
 end
 ```
 
-### `field set` *(Persian: `گروه فیلد`; HTML: `<fieldset>`)* {#el-field-set}
+### `field set` _(Persian: `گروه فیلد`; HTML: `<fieldset>`)_ {#el-field-set}
 
 Groups related controls in a box, such as the lines of an address or a set of radio buttons. A screen reader announces the `legend` when the visitor enters the group, which is how a bare list of radio buttons gets its question.
 
@@ -1561,7 +1561,7 @@ field set: disabled = true
 end
 ```
 
-### `legend` *(Persian: `عنوان گروه`; HTML: `<legend>`)* {#el-legend}
+### `legend` _(Persian: `عنوان گروه`; HTML: `<legend>`)_ {#el-legend}
 
 The title of a `field set`. It must be the first child of the group and is drawn on its border.
 
@@ -1574,7 +1574,7 @@ end
 
 Only inside: `field set`
 
-### `output` *(Persian: `خروجی`; HTML: `<output>`)* {#el-output}
+### `output` _(Persian: `خروجی`; HTML: `<output>`)_ {#el-output}
 
 The result of a calculation or of the visitor's action, such as the value next to a slider. Screen readers announce changes in it politely. Set its text from a script with `dom.SetText`.
 
@@ -1617,7 +1617,7 @@ alt: برای
 accepts: [idref (list)]
 ```
 
-The ids of the controls that the result is calculated from, separated by spaces. It only documents the link for assistive technology. Salam checks that every id exists.
+The IDs of the controls that the result is calculated from, separated by spaces. It only documents the link for assistive technology. Salam checks that every id exists.
 
 ```salam
 input: id = "w" type = "number" end
@@ -1625,7 +1625,7 @@ input: id = "h" type = "number" end
 output: for = "w h" content = "0" end
 ```
 
-### `progress` *(Persian: `پیشرفت`; HTML: `<progress>`)* {#el-progress}
+### `progress` _(Persian: `پیشرفت`; HTML: `<progress>`)_ {#el-progress}
 
 A bar for how far a task has got, such as an upload. Without `value` it shows an endless busy animation. For a measurement that is not progress, such as disk use, take `meter`. Put a text next to it as well, since the bar alone says little to a screen reader.
 
@@ -1659,7 +1659,7 @@ The number that means finished. The default is 1, so a `value` of 0.3 is thirty 
 progress: value = 3 max = 5 end
 ```
 
-### `meter` *(Persian: `سنجه`; HTML: `<meter>`)* {#el-meter}
+### `meter` _(Persian: `سنجه`; HTML: `<meter>`)_ {#el-meter}
 
 A gauge for a value inside a known range: battery level, a score, how full a disk is. Browsers colour it green, yellow or red from `low`, `high` and `optimum`. It is not for progress: use `progress` for that.
 

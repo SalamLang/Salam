@@ -4,7 +4,7 @@ part: Larger programs
 summary: The strict rules of Salam, the error code for each, and how to fix them
 seo_title: Compiler rules and error messages in Salam | Lesson 19 of the Salam course
 description: The strict rules of the Salam compiler and the errors it reports: how to read a diagnostic, unused names, mutability, types and casts, missing returns and incomplete matches, dead code, the order of definitions, exit codes, and a table of the common error codes.
-keywords: 
+keywords:
 lead: The Salam compiler catches a great many mistakes before the program ever runs. Every message says what is wrong, where, and usually how to fix it. This lesson goes through the rules behind the messages you will meet most.
 ---
 
@@ -70,34 +70,34 @@ The value `main` returns is the program's exit code: `ret 1` reports failure to 
 
 ## The errors you will meet most {#common}
 
-| Code | What you wrote | What the compiler says | The fix |
-| --- | --- | --- | --- |
-| `E001` | A misspelled name | unknown identifier 'cuont' | Correct the spelling |
-| `E002` | `number = "five"` | cannot assign 'str' to 'i32' | Use the right type, or convert with `as` |
-| `E012` | `twice("4")`, `add(1)` | argument 1: cannot pass 'str' to 'i32'; 'add' expects 2 arguments, got 1 | Match the function's parameters |
-| `E013` | `total := 0` then `total = 5` | cannot reassign immutable variable 'total' | Declare it with `mut` |
-| `E017` | `name.shout()`, `a.balance` | str has no method 'shout'; field 'balance' is private in struct 'Account' | Call a method that exists, or make the member `pub` |
-| `E021` | `if items:` | if condition must be bool, got 'i32' | Write a comparison: `if items > 0:` |
-| `E059` | `number := 5`, never read | unused variable 'number' | Use it or remove it |
-| `E060` | An `if` with an empty body | the 'if' branch is empty | Fill it, or negate the condition with `not` |
-| `E062` | A parameter the body never reads | unused parameter 'h' | Remove it, or use `_` for a fixed signature |
-| `E066` | A private function nothing calls | unused function 'helper' | Call it or remove it |
-| `E068` | `if false:` | 'if' condition is always false: its body can never run | Remove the dead branch |
-| `E069` | `mut number := 5`, never changed | variable 'number' is declared 'mut' but never mutated | Remove `mut` |
-| `E070` | A statement after `ret` | unreachable code | Remove it or move it up |
-| `E071` | A path with no `ret` | function 'sign' can fall off its end without returning a 'str' value | Add a final `ret` |
-| `E080` | A `match` that skips a member | non-exhaustive match on enum 'Light': missing member Yellow | Add the member, or an `else` arm |
-| `E082` | `import math`, never used | unused import 'math' | Remove the import |
-| `E084` | A `const` after a function | constant 'RATE' must be declared before any function or type definition | Move it to the top |
-| `E087` | A struct after a function | 'P' must be declared before any function definition | Move the types above the functions |
-| `E090` | A variable with a function's name | 'total' is already the name of a function in this file | Rename one of them |
-| `E093` | `n as int` on an `int` | useless cast | Remove the cast |
-| `E108` | An `import` after an `include` | 'import str' must come before every include | Put the imports first |
-| `E109` | `os.Exit(1)` in `main` | do not call os.Exit in main | Write `ret 1` |
-| `E110` | `n + 1` alone on a line | this statement has no effect | Assign the result, or remove the line |
-| `E162` | `n = n + 1`, `n += 1`, `n = n + 5`, `n = n` | 'n = n + 1' is not allowed: write 'n++'; 'n = n + 5' is not allowed: write 'n += 5'; 'n = n' does nothing: remove this statement | Write `n++` to step by one, `n += 5` for any other amount, and remove statements that change nothing |
-| `E251` | `done := true`, then `until not done:` | the condition of this loop is always false, so its body never runs | Remove the loop, or fix the condition |
-| `E252` | `running := true`, then `until running:` with no `break` and no call in the body | the condition of this loop is always true and nothing in its body can end it, so it never stops | Change a value the condition reads inside the loop, or leave it with `break` or `ret` |
+| Code   | What you wrote                                                                   | What the compiler says                                                                                                           | The fix                                                                                              |
+| ------ | -------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
+| `E001` | A misspelled name                                                                | unknown identifier 'cuont'                                                                                                       | Correct the spelling                                                                                 |
+| `E002` | `number = "five"`                                                                | cannot assign 'str' to 'i32'                                                                                                     | Use the right type, or convert with `as`                                                             |
+| `E012` | `twice("4")`, `add(1)`                                                           | argument 1: cannot pass 'str' to 'i32'; 'add' expects 2 arguments, got 1                                                         | Match the function's parameters                                                                      |
+| `E013` | `total := 0` then `total = 5`                                                    | cannot reassign immutable variable 'total'                                                                                       | Declare it with `mut`                                                                                |
+| `E017` | `name.shout()`, `a.balance`                                                      | str has no method 'shout'; field 'balance' is private in struct 'Account'                                                        | Call a method that exists, or make the member `pub`                                                  |
+| `E021` | `if items:`                                                                      | if condition must be bool, got 'i32'                                                                                             | Write a comparison: `if items > 0:`                                                                  |
+| `E059` | `number := 5`, never read                                                        | unused variable 'number'                                                                                                         | Use it or remove it                                                                                  |
+| `E060` | An `if` with an empty body                                                       | the 'if' branch is empty                                                                                                         | Fill it, or negate the condition with `not`                                                          |
+| `E062` | A parameter the body never reads                                                 | unused parameter 'h'                                                                                                             | Remove it, or use `_` for a fixed signature                                                          |
+| `E066` | A private function nothing calls                                                 | unused function 'helper'                                                                                                         | Call it or remove it                                                                                 |
+| `E068` | `if false:`                                                                      | 'if' condition is always false: its body can never run                                                                           | Remove the dead branch                                                                               |
+| `E069` | `mut number := 5`, never changed                                                 | variable 'number' is declared 'mut' but never mutated                                                                            | Remove `mut`                                                                                         |
+| `E070` | A statement after `ret`                                                          | unreachable code                                                                                                                 | Remove it or move it up                                                                              |
+| `E071` | A path with no `ret`                                                             | function 'sign' can fall off its end without returning a 'str' value                                                             | Add a final `ret`                                                                                    |
+| `E080` | A `match` that skips a member                                                    | non-exhaustive match on enum 'Light': missing member Yellow                                                                      | Add the member, or an `else` arm                                                                     |
+| `E082` | `import math`, never used                                                        | unused import 'math'                                                                                                             | Remove the import                                                                                    |
+| `E084` | A `const` after a function                                                       | constant 'RATE' must be declared before any function or type definition                                                          | Move it to the top                                                                                   |
+| `E087` | A struct after a function                                                        | 'P' must be declared before any function definition                                                                              | Move the types above the functions                                                                   |
+| `E090` | A variable with a function's name                                                | 'total' is already the name of a function in this file                                                                           | Rename one of them                                                                                   |
+| `E093` | `n as int` on an `int`                                                           | useless cast                                                                                                                     | Remove the cast                                                                                      |
+| `E108` | An `import` after an `include`                                                   | 'import str' must come before every include                                                                                      | Put the imports first                                                                                |
+| `E109` | `os.Exit(1)` in `main`                                                           | do not call os.Exit in main                                                                                                      | Write `ret 1`                                                                                        |
+| `E110` | `n + 1` alone on a line                                                          | this statement has no effect                                                                                                     | Assign the result, or remove the line                                                                |
+| `E162` | `n = n + 1`, `n += 1`, `n = n + 5`, `n = n`                                      | 'n = n + 1' is not allowed: write 'n++'; 'n = n + 5' is not allowed: write 'n += 5'; 'n = n' does nothing: remove this statement | Write `n++` to step by one, `n += 5` for any other amount, and remove statements that change nothing |
+| `E251` | `done := true`, then `until not done:`                                           | the condition of this loop is always false, so its body never runs                                                               | Remove the loop, or fix the condition                                                                |
+| `E252` | `running := true`, then `until running:` with no `break` and no call in the body | the condition of this loop is always true and nothing in its body can end it, so it never stops                                  | Change a value the condition reads inside the loop, or leave it with `break` or `ret`                |
 
 A few mistakes are caught by the parser and have no code: `while` (the loop is `until`, see the [loops lesson](/learn/loops/)), `&&` and `||` (write `and` and `or`), a typed declaration like `n: int = 2` (write `n := 2`), and a reserved word used as a name, such as a parameter called `to`.
 

@@ -4,7 +4,7 @@ part: Web pages
 summary: The shape of a page, headings, paragraphs, line breaks and every text level element: emphasis, quotes, code, edits, dates, abbreviations and mixed direction text
 seo_title: HTML text elements in Salam: headings, paragraphs, emphasis and quotes | Lesson 25
 description: Writing the text of a web page in Salam's page language: the page block and its settings, headings, paragraphs, line breaks, bold, strong, italic, emphasis, mark, code, keyboard, quotes, block quotes, preformatted text, time, edits, abbreviations, ruby and bidirectional text, with every element, attribute and an example for each.
-keywords: 
+keywords:
 lead: Most of a web page is text, and HTML has an element for every kind of text: a heading, a paragraph, a quotation, a piece of code, a date. In Salam you write them with plain readable names and the compiler turns them into the HTML tags. This lesson shows each one with an example you can run.
 ---
 
@@ -35,7 +35,7 @@ Inline elements live inside a line of text. Several of them look alike in the br
 {{example.web-text-inline}}
 
 > [!NOTE]
-> Pick the element for what the text *is*, not for how it looks. Looks change in CSS in one place, but the meaning stays with the text, and a reader that cannot see your page, such as a screen reader, depends on it.
+> Pick the element for what the text _is_, not for how it looks. Looks change in CSS in one place, but the meaning stays with the text, and a reader that cannot see your page, such as a screen reader, depends on it.
 
 ## Quotations, code and preformatted text {#quotes}
 
@@ -59,7 +59,7 @@ A page in English often contains a Persian name, and a Persian page often contai
 
 Each element below is shown with a short example. Wherever an element has attributes of its own they are listed under it, and the attributes that every element has are in [the lesson on the head and global attributes](/learn/page/head/). The examples are checked by the compiler, so you can paste any of them inside a `page:` block. Persian names work in any file, and the Persian lessons use them.
 
-### `heading` *(Persian: `سرتیتر`; HTML: `<h1>`)* {#el-heading}
+### `heading` _(Persian: `سرتیتر`; HTML: `<h1>`)_ {#el-heading}
 
 A heading. The `size` attribute chooses the level, from 1 (the largest and most important) to 6. Search engines and screen readers build the outline of your page from its headings, so use one level 1 per page and do not skip levels.
 
@@ -80,7 +80,7 @@ The heading level as a whole number from 1 to 6. Without it the heading is level
 heading: size = 3 content = "Opening hours" end
 ```
 
-### `h1` *(HTML: `<h1>`)* {#el-h1}
+### `h1` _(HTML: `<h1>`)_ {#el-h1}
 
 A level 1 heading written with its HTML name. `heading` with `size = 1` produces exactly the same tag.
 
@@ -88,7 +88,7 @@ A level 1 heading written with its HTML name. `heading` with `size = 1` produces
 h1: content = "Welcome" end
 ```
 
-### `h2` *(HTML: `<h2>`)* {#el-h2}
+### `h2` _(HTML: `<h2>`)_ {#el-h2}
 
 A level 2 heading, used for the main sections under the page title.
 
@@ -96,7 +96,7 @@ A level 2 heading, used for the main sections under the page title.
 h2: content = "Features" end
 ```
 
-### `h3` *(HTML: `<h3>`)* {#el-h3}
+### `h3` _(HTML: `<h3>`)_ {#el-h3}
 
 A level 3 heading, used for subsections of a level 2 section.
 
@@ -104,7 +104,7 @@ A level 3 heading, used for subsections of a level 2 section.
 h3: content = "Speed" end
 ```
 
-### `h4` *(HTML: `<h4>`)* {#el-h4}
+### `h4` _(HTML: `<h4>`)_ {#el-h4}
 
 A level 4 heading.
 
@@ -112,7 +112,7 @@ A level 4 heading.
 h4: content = "Benchmarks" end
 ```
 
-### `h5` *(HTML: `<h5>`)* {#el-h5}
+### `h5` _(HTML: `<h5>`)_ {#el-h5}
 
 A level 5 heading.
 
@@ -120,7 +120,7 @@ A level 5 heading.
 h5: content = "Method" end
 ```
 
-### `h6` *(HTML: `<h6>`)* {#el-h6}
+### `h6` _(HTML: `<h6>`)_ {#el-h6}
 
 A level 6 heading, the smallest of the six.
 
@@ -128,7 +128,7 @@ A level 6 heading, the smallest of the six.
 h6: content = "Footnote" end
 ```
 
-### `heading group` *(Persian: `گروه سرتیتر`; HTML: `<hgroup>`)* {#el-heading-group}
+### `heading group` _(Persian: `گروه سرتیتر`; HTML: `<hgroup>`)_ {#el-heading-group}
 
 Groups a heading with its subtitle or tagline so they count as one heading in the outline.
 
@@ -139,7 +139,7 @@ heading group:
 end
 ```
 
-### `paragraph` *(Persian: `پاراگراف`; HTML: `<p>`)* {#el-paragraph}
+### `paragraph` _(Persian: `پاراگراف`; HTML: `<p>`)_ {#el-paragraph}
 
 A paragraph of text. It is the element you will use most. Browsers put space above and below it.
 
@@ -147,7 +147,7 @@ A paragraph of text. It is the element you will use most. Browsers put space abo
 paragraph: content = "Salam compiles to fast native code." end
 ```
 
-### `span` *(Persian: `تکه`; HTML: `<span>`)* {#el-span}
+### `span` _(Persian: `تکه`; HTML: `<span>`)_ {#el-span}
 
 A neutral inline container with no meaning of its own. Use it to style or script a few words inside a line of text.
 
@@ -158,7 +158,7 @@ paragraph:
 end
 ```
 
-### `break` *(Persian: `شکست`; HTML: `<br>`)* {#el-break}
+### `break` _(Persian: `شکست`; HTML: `<br>`)_ {#el-break}
 
 A line break inside a paragraph. It is a void element, so it takes no content. Use it for poems and addresses, not to add vertical space.
 
@@ -172,7 +172,7 @@ end
 
 Void element, it cannot have children
 
-### `line` *(Persian: `خط`; HTML: `<hr>`)* {#el-line}
+### `line` _(Persian: `خط`; HTML: `<hr>`)_ {#el-line}
 
 A thematic break, drawn as a horizontal rule. It marks a change of topic between paragraphs.
 
@@ -182,7 +182,7 @@ line: end
 
 Void element, it cannot have children
 
-### `word break` *(Persian: `شکست واژه`; HTML: `<wbr>`)* {#el-word-break}
+### `word break` _(Persian: `شکست واژه`; HTML: `<wbr>`)_ {#el-word-break}
 
 Marks a place where the browser may break a very long word if it needs to. It is invisible otherwise.
 
@@ -198,7 +198,7 @@ end
 
 Void element, it cannot have children
 
-### `bold` *(Persian: `پررنگ`; HTML: `<b>`)* {#el-bold}
+### `bold` _(Persian: `پررنگ`; HTML: `<b>`)_ {#el-bold}
 
 Draws attention to text with bold type without saying it is important, such as a product name in a review.
 
@@ -210,7 +210,7 @@ paragraph:
 end
 ```
 
-### `strong` *(Persian: `قوی`; HTML: `<strong>`)* {#el-strong}
+### `strong` _(Persian: `قوی`; HTML: `<strong>`)_ {#el-strong}
 
 Text of strong importance. Browsers show it in bold and screen readers may stress it.
 
@@ -221,7 +221,7 @@ paragraph:
 end
 ```
 
-### `italic` *(Persian: `کج`; HTML: `<i>`)* {#el-italic}
+### `italic` _(Persian: `کج`; HTML: `<i>`)_ {#el-italic}
 
 Text set apart from its surroundings in tone or voice, such as a technical term or a thought. Browsers show it in italics.
 
@@ -233,7 +233,7 @@ paragraph:
 end
 ```
 
-### `emphasis` *(Persian: `تاکید`; HTML: `<em>`)* {#el-emphasis}
+### `emphasis` _(Persian: `تاکید`; HTML: `<em>`)_ {#el-emphasis}
 
 Stress emphasis, the word you would say louder. Browsers show it in italics and screen readers stress it.
 
@@ -245,7 +245,7 @@ paragraph:
 end
 ```
 
-### `underline` *(Persian: `زیرخط`; HTML: `<u>`)* {#el-underline}
+### `underline` _(Persian: `زیرخط`; HTML: `<u>`)_ {#el-underline}
 
 Text with an unarticulated annotation, such as a misspelling mark. Do not use it for links, because readers expect underlined text to be clickable.
 
@@ -257,7 +257,7 @@ paragraph:
 end
 ```
 
-### `strikethrough` *(Persian: `خط خورده`; HTML: `<s>`)* {#el-strikethrough}
+### `strikethrough` _(Persian: `خط خورده`; HTML: `<s>`)_ {#el-strikethrough}
 
 Text that is no longer accurate or relevant, drawn with a line through it, such as an old price.
 
@@ -268,7 +268,7 @@ paragraph:
 end
 ```
 
-### `small` *(Persian: `ریز`; HTML: `<small>`)* {#el-small}
+### `small` _(Persian: `ریز`; HTML: `<small>`)_ {#el-small}
 
 Side comments and small print, such as copyright lines and legal notes. Browsers show it one size smaller.
 
@@ -276,7 +276,7 @@ Side comments and small print, such as copyright lines and legal notes. Browsers
 small: content = "Prices include VAT." end
 ```
 
-### `mark` *(Persian: `برجسته`; HTML: `<mark>`)* {#el-mark}
+### `mark` _(Persian: `برجسته`; HTML: `<mark>`)_ {#el-mark}
 
 Highlights text because it is relevant right now, like a search match. Browsers paint it with a yellow background.
 
@@ -288,7 +288,7 @@ paragraph:
 end
 ```
 
-### `subscript` *(Persian: `زیرنویس`; HTML: `<sub>`)* {#el-subscript}
+### `subscript` _(Persian: `زیرنویس`; HTML: `<sub>`)_ {#el-subscript}
 
 Text set lower than the line, as in chemical formulas.
 
@@ -300,7 +300,7 @@ paragraph:
 end
 ```
 
-### `superscript` *(Persian: `بالانویس`; HTML: `<sup>`)* {#el-superscript}
+### `superscript` _(Persian: `بالانویس`; HTML: `<sup>`)_ {#el-superscript}
 
 Text set higher than the line, as in exponents and footnote marks.
 
@@ -311,7 +311,7 @@ paragraph:
 end
 ```
 
-### `code` *(Persian: `کد`; HTML: `<code>`)* {#el-code}
+### `code` _(Persian: `کد`; HTML: `<code>`)_ {#el-code}
 
 A short piece of computer code inside text. Browsers use a monospace font.
 
@@ -323,7 +323,7 @@ paragraph:
 end
 ```
 
-### `keyboard` *(Persian: `صفحه کلید`; HTML: `<kbd>`)* {#el-keyboard}
+### `keyboard` _(Persian: `صفحه کلید`; HTML: `<kbd>`)_ {#el-keyboard}
 
 Text the user types, usually a key or a shortcut.
 
@@ -335,7 +335,7 @@ paragraph:
 end
 ```
 
-### `sample` *(Persian: `نمونه خروجی`; HTML: `<samp>`)* {#el-sample}
+### `sample` _(Persian: `نمونه خروجی`; HTML: `<samp>`)_ {#el-sample}
 
 Sample output from a program, shown in a monospace font.
 
@@ -346,7 +346,7 @@ paragraph:
 end
 ```
 
-### `variable` *(Persian: `متغیر`; HTML: `<var>`)* {#el-variable}
+### `variable` _(Persian: `متغیر`; HTML: `<var>`)_ {#el-variable}
 
 The name of a variable in a formula or in programming text. Browsers show it in italics.
 
@@ -359,7 +359,7 @@ paragraph:
 end
 ```
 
-### `abbreviation` *(Persian: `کوته‌نوشت`; HTML: `<abbr>`)* {#el-abbreviation}
+### `abbreviation` _(Persian: `کوته‌نوشت`; HTML: `<abbr>`)_ {#el-abbreviation}
 
 An abbreviation or acronym. Put the full form in `title` so it shows when the pointer rests on it.
 
@@ -367,7 +367,7 @@ An abbreviation or acronym. Put the full form in `title` so it shows when the po
 abbreviation: title = "HyperText Markup Language" content = "HTML" end
 ```
 
-### `definition` *(Persian: `تعریف`; HTML: `<dfn>`)* {#el-definition}
+### `definition` _(Persian: `تعریف`; HTML: `<dfn>`)_ {#el-definition}
 
 The term being defined in a sentence that defines it.
 
@@ -378,7 +378,7 @@ paragraph:
 end
 ```
 
-### `cite` *(Persian: `نام اثر`; HTML: `<cite>`)* {#el-cite}
+### `cite` _(Persian: `نام اثر`; HTML: `<cite>`)_ {#el-cite}
 
 The title of a creative work, such as a book, a film or a paper. It is not for the name of a person.
 
@@ -390,7 +390,7 @@ paragraph:
 end
 ```
 
-### `quote` *(Persian: `نقل قول`; HTML: `<q>`)* {#el-quote}
+### `quote` _(Persian: `نقل قول`; HTML: `<q>`)_ {#el-quote}
 
 A short quotation that stays inside a paragraph. Browsers put quotation marks around it.
 
@@ -415,7 +415,7 @@ The address of the page the quotation comes from. It is not shown, but tools can
 quote: cite = "https://example.com/talk" content = "less is more" end
 ```
 
-### `block quote` *(Persian: `نقل قول بلند`; HTML: `<blockquote>`)* {#el-block-quote}
+### `block quote` _(Persian: `نقل قول بلند`; HTML: `<blockquote>`)_ {#el-block-quote}
 
 A longer quotation set apart from the text around it, usually indented.
 
@@ -438,7 +438,7 @@ The address of the source of the quotation.
 block quote: cite = "https://example.com/essay" content = "Make it simple." end
 ```
 
-### `preformatted` *(Persian: `پیش‌قالب`; HTML: `<pre>`)* {#el-preformatted}
+### `preformatted` _(Persian: `پیش‌قالب`; HTML: `<pre>`)_ {#el-preformatted}
 
 Text that keeps its spaces and line breaks exactly, shown in a monospace font. It is the right choice for code listings and ASCII art.
 
@@ -446,7 +446,7 @@ Text that keeps its spaces and line breaks exactly, shown in a monospace font. I
 preformatted: content = "line one\n    line two" end
 ```
 
-### `time` *(Persian: `زمان`; HTML: `<time>`)* {#el-time}
+### `time` _(Persian: `زمان`; HTML: `<time>`)_ {#el-time}
 
 A date or a time. The readable text can be anything, and `datetime` gives the exact value for programs.
 
@@ -467,7 +467,7 @@ The machine readable date or time, such as `2026-10-26` or `2026-10-26T09:30`.
 time: datetime = "2026-10-26T09:30" content = "9:30 in the morning" end
 ```
 
-### `data` *(Persian: `داده`; HTML: `<data>`)* {#el-data}
+### `data` _(Persian: `داده`; HTML: `<data>`)_ {#el-data}
 
 Links readable text to a value a program can use, such as a product number. `value` is required.
 
@@ -490,7 +490,7 @@ The machine readable value. It is required.
 data: value = "7" content = "seven" end
 ```
 
-### `deleted` *(Persian: `حذف شده`; HTML: `<del>`)* {#el-deleted}
+### `deleted` _(Persian: `حذف شده`; HTML: `<del>`)_ {#el-deleted}
 
 Text that was removed from a document. Browsers draw it with a line through it.
 
@@ -528,7 +528,7 @@ When the text was removed, as a date or a date and time.
 deleted: datetime = "2026-10-26" content = "old text" end
 ```
 
-### `inserted` *(Persian: `افزوده`; HTML: `<ins>`)* {#el-inserted}
+### `inserted` _(Persian: `افزوده`; HTML: `<ins>`)_ {#el-inserted}
 
 Text that was added to a document. Browsers underline it.
 
@@ -562,7 +562,7 @@ When the text was added, as a date or a date and time.
 inserted: datetime = "2026-10-26T09:30" content = "new text" end
 ```
 
-### `ruby` *(Persian: `آوانما`; HTML: `<ruby>`)* {#el-ruby}
+### `ruby` _(Persian: `آوانما`; HTML: `<ruby>`)_ {#el-ruby}
 
 Annotation for East Asian and other scripts, a small pronunciation guide shown above or beside the base text. It holds the base text plus `ruby text` elements.
 
@@ -573,7 +573,7 @@ ruby:
 end
 ```
 
-### `ruby text` *(Persian: `متن آوانما`; HTML: `<rt>`)* {#el-ruby-text}
+### `ruby text` _(Persian: `متن آوانما`; HTML: `<rt>`)_ {#el-ruby-text}
 
 The small annotation text of a `ruby`.
 
@@ -586,7 +586,7 @@ end
 
 Only inside: `ruby`
 
-### `ruby parenthesis` *(Persian: `پرانتز آوانما`; HTML: `<rp>`)* {#el-ruby-parenthesis}
+### `ruby parenthesis` _(Persian: `پرانتز آوانما`; HTML: `<rp>`)_ {#el-ruby-parenthesis}
 
 Parentheses shown only by browsers that cannot draw ruby, so the annotation still reads as `漢(han)`.
 
@@ -601,9 +601,9 @@ end
 
 Only inside: `ruby`
 
-### `isolate` *(Persian: `جداساز جهت`; HTML: `<bdi>`)* {#el-isolate}
+### `isolate` _(Persian: `جداساز جهت`; HTML: `<bdi>`)_ {#el-isolate}
 
-Isolates a piece of text from the direction of the text around it. It is the safe way to put a name of unknown direction, such as a user name, inside a sentence.
+Isolates a piece of text from the direction of the text around it. It is the safe way to put a name of unknown direction, such as a username, inside a sentence.
 
 ```salam
 paragraph:
@@ -613,7 +613,7 @@ paragraph:
 end
 ```
 
-### `direction override` *(Persian: `جهت اجباری`; HTML: `<bdo>`)* {#el-direction-override}
+### `direction override` _(Persian: `جهت اجباری`; HTML: `<bdo>`)_ {#el-direction-override}
 
 Forces the direction of its text, ignoring what the characters say. `dir` is required.
 

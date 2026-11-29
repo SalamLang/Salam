@@ -4,13 +4,13 @@ part: Web pages
 summary: Six complete pages that bring the lessons together: a landing page, a blog post with a sidebar, a sign up form with live checks, a dashboard with a CSS bar chart, a task list that remembers, and a photo gallery with a lightbox, plus how a Salam program serves a page
 seo_title: Web page projects in Salam: landing page, blog, form, dashboard, to-do app and gallery | Lesson 44
 description: Six complete web pages written in Salam's page language: a landing page with a pricing component, a responsive blog post with a sidebar, a sign up form with live validation, a dashboard with a CSS only bar chart, a to-do app that saves its tasks and a photo gallery with a dialog lightbox. Each one comes with a walkthrough and ideas for what to change next.
-keywords: 
+keywords:
 lead: Elements, styles and events are easier to learn one at a time and easier to use together. This lesson builds six whole pages, each the size of something you might really publish. For every project you get the goal, the code running in the preview, the decisions that matter and a few ideas for taking it further.
 ---
 
 ## How to build a page {#plan}
 
-Every project below was built in the same order, and the order is a good habit. First the **content**: write the headings and the text in plain elements, with no styling, and check that the page makes sense. Second the **structure**: put the parts in landmarks such as `header`, `main`, `section` and `footer` ([page structure](/learn/page/structure/)), because they give the page its outline. Third the **look**: colours, spacing and layout ([styles](/learn/css/basics/), [layout](/learn/css/layout/), [responsive pages](/learn/css/responsive/)). Last the **behaviour**: state, handlers and the `dom` helpers ([state, the DOM and timers](/learn/events/dom/)). A page that works at each step is easy to repair. A page that was styled before it had content is not.
+Every project below was built-in the same order, and the order is a good habit. First the **content**: write the headings and the text in plain elements, with no styling, and check that the page makes sense. Second the **structure**: put the parts in landmarks such as `header`, `main`, `section` and `footer` ([page structure](/learn/page/structure/)), because they give the page its outline. Third the **look**: colours, spacing and layout ([styles](/learn/css/basics/), [layout](/learn/css/layout/), [responsive pages](/learn/css/responsive/)). Last the **behaviour**: state, handlers and the `dom` helpers ([state, the DOM and timers](/learn/events/dom/)). A page that works at each step is easy to repair. A page that was styled before it had content is not.
 
 Two habits keep the code short. Values used in many places, such as a brand colour, go into a constant above the page. A piece that appears more than once, such as a price card or a statistic, becomes a component. All the previews are live: click, type and resize your browser window to see how the pages react.
 
@@ -36,7 +36,7 @@ The columns need no media query. `repeat(auto-fit, minmax(220px, 1fr))` says: ma
 
 The responsive part is the `media:` child of the grid. Below 760 pixels it replaces the two columns with one, and since the sidebar comes second in the source, it lands under the article. Order in the source is order on a phone, so write the parts in the order a phone reader should meet them. The meta line uses `time` with a machine readable `datetime`, the picture sits in a `figure` with a `figure caption`, and the quotation is a `block quote` whose bar is `border inline start`. Start and end are logical sides: in a right to left page the bar moves to the right edge by itself. `Tag` is a small component for the topic pills.
 
-**Change it next.** Add a table of contents as a `nav` with links to the headings (give the headings ids). Add a `dark` version with a `style` element and `prefers-color-scheme`. Print it: a `media = "print"` rule that hides the sidebar.
+**Change it next.** Add a table of contents as a `nav` with links to the headings (give the headings IDs). Add a `dark` version with a `style` element and `prefers-color-scheme`. Print it: a `media = "print"` rule that hides the sidebar.
 
 ## Project 3: a sign up form with live checks {#signup}
 
@@ -77,7 +77,7 @@ A row copies its entry into its own variable (`held := entry`) because a handler
 
 The preview runs in a frame that does not allow storage, so there the list works but does not survive a reload. On a real page it does. Task text is always put in with `SetText`, never `SetHtml`.
 
-**Change it next.** Let a double click edit a task. Add a "clear done" button. Store the creation time and sort by it. Move the saving to a server, so the list follows the person to another device.
+**Change it next.** Let a double-click edit a task. Add a "clear done" button. Store the creation time and sort by it. Move the saving to a server, so the list follows the person to another device.
 
 ## Project 6: a gallery with a lightbox {#gallery}
 
@@ -97,11 +97,11 @@ Everything above is a fixed page: its structure is decided when you compile it, 
 
 {{example.web-project-serve}}
 
-The program starts a server and has no output, so it is only checked here. Run it, open `http://localhost:8080/?name=Ada&plan=Duo` and you get the page. Text that arrives in a parameter is escaped for you, so a visitor who sends `?name=<b>` sees the characters and no markup. For the server side, the `net.http` and `net.router` packages handle requests, query strings and answers, and [net.http.validate](/std/net/http/validate/) checks the form data that project 3 collected in the browser. A static page like projects 1 to 6 is also complete as it is: `salam build page.salam --platform=web --inline` writes it to a single HTML file that any web host will serve. To serve the site, run several domains, connect PHP and deploy, the [salam serve web server lesson](/learn/serve/) covers all of it.
+The program starts a server and has no output, so it is only checked here. Run it, open `http://localhost:8080/?name=Ada&plan=Duo` and you get the page. Text that arrives in a parameter is escaped for you, so a visitor who sends `?name=<b>` sees the characters and no markup. For the server-side, the `net.http` and `net.router` packages handle requests, query strings and answers, and [net.http.validate](/std/net/http/validate/) checks the form data that project 3 collected in the browser. A static page like projects 1 to 6 is also complete as it is: `salam build page.salam --platform=web --inline` writes it to a single HTML file that any web host will serve. To serve the site, run several domains, connect PHP and deploy, the [salam serve web server lesson](/learn/serve/) covers all of it.
 
 ## Routes: one page, many screens {#routes}
 
-A single-page app has one HTML file and many screens: `/`, `/users/3`, `/settings`. The `pages/` folder next to `main.salam` is the route table: one file per screen, and the file name is the path. An `Outlet` element shows the component of the current path. Changing the route does not reload the page; it is a state change that redraws only the outlet.
+A single-page app has one HTML file and many screens: `/`, `/users/3`, `/settings`. The `pages/` folder next to `main.salam` is the route table: one file per screen, and the filename is the path. An `Outlet` element shows the component of the current path. Changing the route does not reload the page; it is a state change that redraws only the outlet.
 
 ```
 main.salam
@@ -158,7 +158,7 @@ end
 - A file or folder name is a literal segment, `[id]` is one segment that fills the parameter `id`, `[[id]]` is one that may be missing, and `[...rest]` takes the rest of the path. The most specific path wins, so `users/new.salam` beats `users/[id].salam`. `_404.salam` catches every other path, and `index.salam` is its folder itself.
 - A `:name` segment fills the component parameter with the same name. An `int` parameter only matches a whole number that fits in an `int` (digits with an optional minus sign), so `/users/abc` falls to `_404.salam`.
 - `page.Guard(condition)` lets the route match only while the condition is true. It must be the first line of the component, above every setting, style and element, and never inside an `if`. A `_layout.salam` in a folder gives the same guard to every page below it. When it is false the route is skipped and the next one that matches is shown, usually `_404.salam`, while the address stays the same. Guards are checked again after every state change, so signing out leaves a guarded screen at once. To send the visitor somewhere else, call `page.route.Redirect(path)` in code, as `Login` does after signing in. `title` sets the document title.
-- A file name uses ASCII letters, digits, `-` and `_`. For a path in another script, set `route = "/users/:id"` (any text, here a Persian one is the usual case) at the top of the component body: it replaces the path taken from the file name. The Persian names are `عنوان`, `مسیر` and `پیش ساخت` (for `prerender`, see [serving](/learn/serve/)) for the settings and `صفحه.نگهبان` for `page.Guard`.
+- A filename uses ASCII letters, digits, `-` and `_`. For a path in another script, set `route = "/users/:id"` (any text, here a Persian one is the usual case) at the top of the component body: it replaces the path taken from the filename. The Persian names are `عنوان`, `مسیر` and `پیش ساخت` (for `prerender`, see [serving](/learn/serve/)) for the settings and `صفحه.نگهبان` for `page.Guard`.
 - A `_layout.salam` is not a route. It declares one `pub component` with an `Outlet`, and it wraps every page in its folder and below, from the outside in. Its `page.Guard` protects the whole folder once. Put the shared navigation in it:
 
 ```
@@ -171,12 +171,12 @@ pub component AdminLayout:
 end
 ```
 
-- A mistake in the folder is an error that names the file: E280 when two files give the same route (`a.salam` and `a/index.salam`), E281 when `[id]` has no parameter `id` in its component, E282 when a route file has no `pub component` or more than one, E283 when a layout has no `Outlet` and E284 for a file name that is not valid.
+- A mistake in the folder is an error that names the file: E280 when two files give the same route (`a.salam` and `a/index.salam`), E281 when `[id]` has no parameter `id` in its component, E282 when a route file has no `pub component` or more than one, E283 when a layout has no `Outlet` and E284 for a filename that is not valid.
 - `link: to = "/path"` is a normal link: middle click, open in a new tab and crawlers work, and a plain click changes the route without a reload. The link of the current route gets `aria-current="page"`. A link with `url` instead of `to` always loads the page from the server.
 - In code, `page.route.GoTo(path)` opens a screen, `page.route.Redirect(path)` opens one in place of the current screen, so Back skips it (good after a sign in), and `page.route.Back()` and `page.route.Forward()` move through the history like the browser buttons. `page.route.path`, `page.route.query` and `page.route.pattern` are state you can read anywhere, and `page.route.Param("id")` and `page.route.Query("q")` read single values. A relative path in `page.route.GoTo` is resolved under the current one, so `page.route.GoTo("edit")` from `/users/3` opens `/users/3/edit`.
 - The Persian names are `نمای مسیر`, `مقصد`, `صفحه.مسیر.برو`, `صفحه.مسیر.هدایت`, `صفحه.مسیر.عقب`, `صفحه.مسیر.جلو`, `صفحه.مسیر`, `صفحه.مسیر.پارامتر` and `صفحه.مسیر.مقدار پرسمان`.
 
-There are two modes. The default, `mode = "history"` (a setting of the `page:` block), uses clean paths such as `/users/3`. A visitor can open such a path directly, so the server must answer every page path with the app: `salam serve` does that on its own for a page built in this mode, `salam build --platform=web` writes an `.htaccess` file for Apache next to the page, and nginx needs `try_files $uri /index.html;` (see [serving a single-page app](/learn/serve/#spa)). `mode = "hash"` keeps the route after a `#`, as in `/#/users/3`, and works on any static host with no server setting at all. `base = "/app"` serves the app under a sub path.
+There are two modes. The default, `mode = "history"` (a setting of the `page:` block), uses clean paths such as `/users/3`. A visitor can open such a path directly, so the server must answer every page path with the app: `salam serve` does that on its own for a page built-in this mode, `salam build --platform=web` writes an `.htaccess` file for Apache next to the page, and nginx needs `try_files $uri /index.html;` (see [serving a single-page app](/learn/serve/#spa)). `mode = "hash"` keeps the route after a `#`, as in `/#/users/3`, and works on any static host with no server setting at all. `base = "/app"` serves the app under a sub path.
 
 A page project with a `pages/` folder can also be served as finished HTML. `salam build --platform=web --ssr=dist` writes `dist/server`, a native program, and `dist/public` with the script, the style sheet and a copy of every page that needs no parameter. Start it with `PORT=8080 dist/server` (`HOST` defaults to `127.0.0.1`, `PORT=0` picks a free port). For each request the server finds the route, checks the guards (a page whose guard fails is skipped like an unknown path), builds the layouts and the page into HTML with the same code the browser would run, and answers `404` with your `_404` page for an unknown path. Text that comes from the address is escaped in the page and in the state block `<script type="application/json" id="__salam">`. `salam serve --render` does the build, runs the server and rebuilds when you save a file. The [server rendering lesson](/learn/server-rendering/) has the details and explains hydration.
 
@@ -196,7 +196,7 @@ lib/format.salam            reached with include "lib/format.salam"
 Two `pub component` with the same name among `components/`, `main.salam` and the route files in `pages/` are error E291, and the message names both files and lines. Because the names are shared, an English name must be written in PascalCase: a capital first letter and no `_`, as in `PriceCard`. `price_card` or `priceCard` is error E290 and the message shows the spelling it wants. Persian names are exempt from the rule.
 
 - Without a `components/` folder nothing is imported by name. A component in any other file, for example `PriceCard` in `ui/price_card.salam`, is used only after the line `include = "ui/price_card.salam"` inside the `page:` block or a component body (the path is relative to that file). If you use it without that line, the unknown element error says that a `pub component` with that name exists outside `components/`: move it there or include it. A name that the standard kit also has, such as `Card`, means the kit element instead.
-- Functions are loaded differently: write `include "lib/format.salam"`, without `=`, at the top of `main.salam`. That file starts with `package format` (the file name), only its `pub` names are visible, and pages and components call them as `format.Money(n)`. The `=` form does not load functions, and this form does not import components.
+- Functions are loaded differently: write `include "lib/format.salam"`, without `=`, at the top of `main.salam`. That file starts with `package format` (the filename), only its `pub` names are visible, and pages and components call them as `format.Money(n)`. The `=` form does not load functions, and this form does not import components.
 - Not read inside `components/`: hidden folders, `node_modules`, `build`, `dist`, `out`, `target`, `vendor`, `tests`, `test` and `__tests__`, any folder that has its own `main.salam` (another project), and files ending in `_test.salam` or `.test.salam`. The `pages/` folder is route files only.
 - Building one file that is not named `main.salam` (`salam build card.salam --platform=web`), the playground and layouts used from a Salam program work as before: nothing is imported unless you write `include`, and a repeated `pub` name only gives a warning.
 

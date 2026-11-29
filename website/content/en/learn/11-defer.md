@@ -4,7 +4,7 @@ part: Functions
 summary: Running cleanup at the end of a block with defer, in what order and when, plus the pure, inline, noinline, noret and deprecated modifiers
 seo_title: defer and function modifiers in Salam | Lesson 11 of the Salam course
 description: The defer statement in Salam: cleanup order, defer on every return path, defer inside loops and blocks, when a deferred statement reads its values, freeing collections and closing files, and the pure, inline, noinline, noret and deprecated modifiers.
-keywords: 
+keywords:
 lead: defer keeps cleanup next to the code that needs it, so it cannot be forgotten on an early return. The function modifiers tell the compiler how a function behaves, and some of them it checks for you.
 ---
 
@@ -56,14 +56,14 @@ A defer may call a function that returns a value, as `os.Remove` does; the value
 
 These words go before `func` and say something about the function. Some are promises the compiler checks, others are hints:
 
-| Modifier | Meaning | What the compiler does |
-| --- | --- | --- |
-| `pure` | No side effects: the result depends only on the arguments | Rejects printing, writing a global or calling an impure function inside it |
-| `inline` | Place the body at the call site | Takes it as a hint, useful for small functions called very often |
-| `noinline` | Keep it a real call | Takes it as a hint, handy when profiling or debugging |
-| `noret` | The function never returns, for example it ends the program | Treats code after a call to it as unreachable |
-| `deprecated` | The function is obsolete | Warns at every call (W013) |
-| `pub` | Visible outside its package | See the [packages lesson](/learn/packages/) |
+| Modifier     | Meaning                                                     | What the compiler does                                                     |
+| ------------ | ----------------------------------------------------------- | -------------------------------------------------------------------------- |
+| `pure`       | No side effects: the result depends only on the arguments   | Rejects printing, writing a global or calling an impure function inside it |
+| `inline`     | Place the body at the call site                             | Takes it as a hint, useful for small functions called very often           |
+| `noinline`   | Keep it a real call                                         | Takes it as a hint, handy when profiling or debugging                      |
+| `noret`      | The function never returns, for example it ends the program | Treats code after a call to it as unreachable                              |
+| `deprecated` | The function is obsolete                                    | Warns at every call (W013)                                                 |
+| `pub`        | Visible outside its package                                 | See the [packages lesson](/learn/packages/)                                |
 
 {{example.fn-mods}}
 

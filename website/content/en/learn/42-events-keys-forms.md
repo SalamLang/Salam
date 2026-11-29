@@ -4,7 +4,7 @@ part: Web pages
 summary: Keys, focus, typing, text selection, form submit, reset and validation, the clipboard, details, popovers and dialogs: the events of every part of a page that people type into
 seo_title: Keyboard, focus, form and clipboard events in Salam | Lesson 40
 description: How to react to the keyboard and to forms on a web page written in Salam: key down and key up, key and code, focus and blur, input and change, text selection, submit, reset, invalid, form data, copy, cut and paste, toggle, dialog cancel and close and before match, with a working example for each.
-keywords: 
+keywords:
 lead: Mouse events start things. Keyboard and form events finish them: a search that filters as you type, a shortcut that saves, a message that says what is wrong with a field. This lesson goes through the events of keys, focus, text fields, forms, the clipboard and the elements that open and close, with an example you can try under each.
 ---
 

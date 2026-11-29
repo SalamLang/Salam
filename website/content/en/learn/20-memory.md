@@ -4,7 +4,7 @@ part: Larger programs
 summary: Copies and sharing, copy and deep_copy, freeing memory, who frees a string, pointers and memcheck
 seo_title: Values, references and memory management in Salam | Lesson 20
 description: How memory works in Salam: structs and arrays are copied, a Vector or HashMap shares its storage, copy() and deep_copy(), reference parameters with &:, freeing with free and defer, who frees a returned string, pointers with mem.Allocate, and finding leaks with salam memcheck.
-keywords: 
+keywords:
 lead: Salam runs without a garbage collector. Nothing is freed behind your back, and nothing is shared unless you can see why. This lesson shows when a value is copied, when it is shared, and who is responsible for giving memory back.
 ---
 
@@ -28,7 +28,7 @@ A Vector or a HashMap is a small header (where the items are, how many there are
 
 A HashMap behaves the same way, and so does a Vector inside a struct: copying the struct copies the header of its Vector, not the items.
 
-## copy and deep\_copy {#deep}
+## copy and deep_copy {#deep}
 
 `copy()` gives new storage only for the outer container. When the items are containers themselves, as in a Vector of rows, the copy still shares every row. `deep_copy()` goes all the way down and copies the rows too. Change one seat in the original below: the shallow copy sees it, the deep copy does not.
 
@@ -53,7 +53,7 @@ A string literal such as `"hello"` is part of the program and is never freed. A 
 {{example.mem-str}}
 
 - `tag` frees the result of `slug` after using it. Writing `ret "#" + slug(title)` instead would leave that string with no owner, and it would never be freed.
-- Every `+` on strings makes a new heap string, so a chain like `a + b + c` leaves the middle result behind. Short-lived programs do not mind; a loop or a server that runs for days does. For text built in pieces, use a `str.NewBuilder()`, take the result with `BufStr` and release the builder with `BufFree`.
+- Every `+` on strings makes a new heap string, so a chain like `a + b + c` leaves the middle result behind. Short-lived programs do not mind; a loop or a server that runs for days does. For text built-in pieces, use a `str.NewBuilder()`, take the result with `BufStr` and release the builder with `BufFree`.
 
 ## Pointers and mem {#pointers}
 

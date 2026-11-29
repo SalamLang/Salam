@@ -4,7 +4,7 @@ part: Reference
 summary: Every property of the standard page language: values, defaults, states and examples
 seo_title: Salam style properties: values, defaults and examples | Salam course
 description: A table of all 139 standard properties of the Salam page language for web and native apps, with allowed values, defaults, animation, inheritance and an example. Generated from the property table in the repository.
-keywords: 
+keywords:
 lead: Every property you can write in the page language is in this table, and every one works on both targets, web and native. Persian names are shown under the English ones.
 ---
 

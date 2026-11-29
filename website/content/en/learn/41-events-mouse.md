@@ -4,7 +4,7 @@ part: Web pages
 summary: Making a page react to the mouse: handlers, click, double click, other buttons, the context menu, pointer position, drawing, enter and leave, bubbling and the wheel
 seo_title: Mouse events in Salam: click, double click, hover and wheel | Lesson 39
 description: How to react to the mouse on a web page written in Salam: the four ways to write a handler, click, double click, aux click, context menu, mouse down, up and move, enter and leave against over and out, the wheel, the event target and stopping bubbling, with a working example for each.
-keywords: 
+keywords:
 lead: A page that only shows things is a document. A page that answers a click is a program. This lesson shows how to attach a Salam function to a mouse event, how to read where the pointer is, and how the twelve mouse events differ. Every example runs in the preview under it.
 ---
 
@@ -42,13 +42,13 @@ The second example keeps its state in a variable, `lit`. The click flips it, and
 
 {{example.web-mouse-toggle}}
 
-## Double click, other buttons and the context menu {#kinds}
+## Double-click, other buttons and the context menu {#kinds}
 
-`double click` fires after two quick clicks on the same element. The browser still sends the two ordinary `click` events first, so a handler on `click` runs twice before the double click arrives. Do not put two different actions on `click` and `double click` of the same element. `aux click` is the click of every button except the main one. The event's `button` number tells which: 0 is the main button, 1 the middle one, 2 the right one, and 3 and 4 are the back and forward buttons of some mice. `context menu` fires when the user asks for the context menu, which is a right click, the menu key or Shift and F10. Calling `dom.PreventDefault(e)` stops the browser's own menu.
+`double click` fires after two quick clicks on the same element. The browser still sends the two ordinary `click` events first, so a handler on `click` runs twice before the double-click arrives. Do not put two different actions on `click` and `double click` of the same element. `aux click` is the click of every button except the main one. The event's `button` number tells which: 0 is the main button, 1 the middle one, 2 the right one, and 3 and 4 are the back and forward buttons of some mice. `context menu` fires when the user asks for the context menu, which is a right click, the menu key or Shift and F10. Calling `dom.PreventDefault(e)` stops the browser's own menu.
 
 {{example.web-mouse-buttons}}
 
-The example reads the button number with `dom.GetNum(e, "button")`, which reads any number property of the event object. The log holds the last seven events, and `white space = "keep"` keeps each `\n` in the text into a new line. `selectable = false` stops a double click from selecting the words of the box.
+The example reads the button number with `dom.GetNum(e, "button")`, which reads any number property of the event object. The log holds the last seven events, and `white space = "keep"` keeps each `\n` in the text into a new line. `selectable = false` stops a double-click from selecting the words of the box.
 
 That is enough to build your own menu. On `context menu` the handler prevents the default, moves a hidden box to the pointer and shows it. Any click on the area closes it again, and each item closes it as well.
 
@@ -292,7 +292,7 @@ box: wheel = "event.preventDefault(); this.textContent = event.deltaY < 0 ? 'Up'
 
 ## Try it yourself {#practice}
 
-- Change the counter so that a double click adds ten and a click adds one. Watch the counter on a double click: what does it show? Why?
+- Change the counter so that a double-click adds ten and a click adds one. Watch the counter on a double-click: what does it show? Why?
 - Make the drawing board paint in a colour that depends on the button: left button purple, middle button green. Use `mouse down` and the `button` number.
 - Add a "score" for the click game that counts how many hits in a row you made without a miss, and show it in the paragraph.
 - Give the lamp example a second button and make both buttons control the same lamp with one named function.

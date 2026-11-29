@@ -4,7 +4,7 @@ part: Web pages
 summary: Text properties of the page language: font, size, weight, colour, alignment, line height, decoration, clipping and shadows
 seo_title: Salam page language: text and fonts | Salam course
 description: Style text in the Salam page language: font family, font size and weight, colour, text align, line height, decoration, transform text, max lines, ellipsis and text shadow. Text properties are inherited and work on web and native.
-keywords: 
+keywords:
 lead: Text properties are inherited: set them once on an outer box and every text inside takes them. This lesson covers the properties that change how text looks and how it is cut.
 ---
 

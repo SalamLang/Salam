@@ -4,7 +4,7 @@ part: Data and types
 summary: A closed set of cases, chosen values, enums in structs, enums that carry data, generic enums, and keeping a result as a value
 seo_title: Enums in Salam | Lesson 15 of the Salam course
 description: Enums in Salam: cases and their values, name() and Count(), exhaustive match, enums as struct fields and converting from int safely, enums that carry data, generic enums, and keeping a result as a value with the ? operator.
-keywords: 
+keywords:
 lead: An enum is a type with a closed set of cases: a traffic light is red, green or yellow and nothing else. Because the compiler knows every case, it can tell you when your code forgets one. A case can also carry data of its own, which makes enums the natural way to say "one of these kinds, with these details".
 ---
 

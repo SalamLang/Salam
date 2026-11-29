@@ -4,7 +4,7 @@ part: Data and types
 summary: Type aliases, distinct types with their own methods and operators, operator overloading in structs, and or types
 seo_title: Custom types, operator overloading, and or types in Salam | Lesson 16
 description: Building new types in Salam: another name for a type, distinct types that cannot be mixed up (money, units, email addresses) with their own methods and operators, operator overloading in a struct including indexing and unary minus, and or types such as int or str.
-keywords: 
+keywords:
 lead: An int can be a price, a distance or a user id, and the compiler cannot tell them apart. Salam lets you build new types so that code says what a value means, and so that mixing up two kinds of value becomes a compile error instead of a bug.
 ---
 
@@ -60,6 +60,7 @@ A value of an `or` type cannot be printed as it is (`E002: cannot print value of
 {{example.enum-or-types}}
 
 > [!NOTE]
+>
 > - In a type position, a parameter, a return type, a struct field or a local's declared type, no parentheses are needed: `func f(v: int or str): ...` is fine as it stands.
 > - After `as`, parenthesize the union: `x as (int or str)`. Without the parentheses, `x as int or str` parses as `(x as int) or str`, a boolean expression built from a cast and a type name, which is not an error and silently does the wrong thing.
 > - An `or` type needs the compiled backend: `salam exec`, the tree-walking interpreter, does not support matching on one yet.
@@ -67,18 +68,18 @@ A value of an `or` type cannot be printed as it is (`E002: cannot print value of
 
 ## Which one to use {#choose}
 
-| You want | Use |
-| --- | --- |
-| A shorter or clearer name for an existing type | `type Name = T` |
-| A number or string that must not be mixed up with others | `type Name: T ... end` |
-| Several named fields together | [a struct](/learn/structs/) |
-| One of a fixed list of cases, perhaps with data | [an enum](/learn/enums/) |
-| A value of one of a few existing types | `A or B` |
-| One function or struct that works for many types | [generics](/learn/generics/) |
+| You want                                                 | Use                          |
+| -------------------------------------------------------- | ---------------------------- |
+| A shorter or clearer name for an existing type           | `type Name = T`              |
+| A number or string that must not be mixed up with others | `type Name: T ... end`       |
+| Several named fields together                            | [a struct](/learn/structs/)  |
+| One of a fixed list of cases, perhaps with data          | [an enum](/learn/enums/)     |
+| A value of one of a few existing types                   | `A or B`                     |
+| One function or struct that works for many types         | [generics](/learn/generics/) |
 
 ## Rules of thumb {#rules}
 
-- Give a distinct type to values that are easy to confuse: money, units, ids, already-escaped text.
+- Give a distinct type to values that are easy to confuse: money, units, IDs, already-escaped text.
 - Convert in and out with `as` at the edges of the program, and keep the distinct type everywhere in between.
 - Overload operators only where they read naturally, and keep them free of side effects.
 - Prefer an enum with data to `A or B` when the cases have meanings beyond their types.

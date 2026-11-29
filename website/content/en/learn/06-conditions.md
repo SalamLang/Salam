@@ -4,7 +4,7 @@ part: Control flow
 summary: if, else if and else, the short else form, and and or, early returns, comparing floats and the rules a condition follows
 seo_title: if and else in Salam | Lesson 6 of the Salam course
 description: Conditions in Salam: if, else if and else, one line conditions, the short else form, short-circuit and and or, choosing a value, early returns, comparing floats safely and the rules a condition has to follow.
-keywords: 
+keywords:
 lead: Conditions are how a program decides, from its data, which way to go. Salam keeps them strict: a condition is always a real bool, and the compiler points out branches that could never run.
 ---
 

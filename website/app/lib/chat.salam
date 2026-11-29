@@ -27,6 +27,8 @@ const KEPT := 40
 const WAIT := 1200
 const TRIES := 500
 const TIMEOUT := 20000
+const MARKS := "` ** [ http:// https://"
+const ADDRESS := "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~:/?#[]@!$&'()*+,;=%"
 
 mut LOCK := sync.NewMutex()
 mut WIDGETS := HashMap {} as HashMap<str, Widget>
@@ -95,10 +97,18 @@ pub struct Update:
     pub failed: str = ""
 end
 
+pub struct Span:
+    pub key: int = 0
+    pub kind: str = ""
+    pub text: str = ""
+    pub href: str = ""
+end
+
 pub struct Segment:
     pub key: int = 0
     pub code: bool = false
     pub text: str = ""
+    pub spans: Vector<Span> = Vector {} as Vector<Span>
 end
 
 func build(lang: str): Widget:
@@ -133,6 +143,101 @@ func build(lang: str): Widget:
         widget.chips.Push(kit.T("widget.chip" + str.FromInt(i as i64)))
     end
     ret widget
+end
+
+func tail(text: str, from: int): str:
+    ret text.Substr(from, text.Len() - from)
+end
+
+func add(spans &: Vector<Span>, kind: str, text: str, href: str):
+    if text.Len() > 0:
+        spans.Push(Span {
+            key = spans.Len(),
+            kind = kind,
+            text = text,
+            href = href
+        })
+    end
+end
+
+func safe(address: str): bool:
+    ret address.Find(" ") < 0 and (str.StartsWith(
+        address, "https://"
+    ) or str.StartsWith(address, "http://") or str.StartsWith(address, "mailto:"))
+end
+
+func address_length(text: str): int:
+    mut stop := 0
+    until stop < text.Len() and ADDRESS.Find(text.Substr(stop, 1)) >= 0:
+        stop++
+    end
+    until stop > 0 and ".,;:!?')]".Find(text.Substr(stop - 1, 1)) >= 0:
+        stop--
+    end
+    ret stop
+end
+
+func spans_before(spans: Vector<Span>, count: int): Vector<Span>:
+    mut out := Vector {} as Vector<Span>
+    repeat count in i:
+        out.Push(spans.Get(i))
+    end
+    ret out
+end
+
+func marked(spans &: Vector<Span>, text: str): int:
+    if str.StartsWith(text, "`"):
+        close := tail(text, 1).Find("`")
+        if close > 0:
+            add(spans, "code", text.Substr(1, close), "")
+            ret close + 2
+        end
+    else str.StartsWith(text, "**"):
+        close := tail(text, 2).Find("**")
+        if close > 0:
+            add(spans, "bold", text.Substr(2, close), "")
+            ret close + 4
+        end
+    else str.StartsWith(text, "["):
+        middle := text.Find("](")
+        if middle > 1:
+            rest := tail(text, middle + 2)
+            close := rest.Find(")")
+            if close > 0 and safe(
+                rest.Substr(0, close)
+            ) and text.Substr(1, middle - 1).Find("[") < 0:
+                add(spans, "link", text.Substr(1, middle - 1), rest.Substr(0, close))
+                ret middle + close + 3
+            end
+        end
+    else:
+        length := address_length(text)
+        if length > 8:
+            add(spans, "link", text.Substr(0, length), text.Substr(0, length))
+            ret length
+        end
+    end
+    ret 0
+end
+
+func line_segment(key: int, line: str): Segment:
+    mut text := line
+    mut heading := false
+    until str.StartsWith(text, "#"):
+        text = tail(text, 1)
+        heading = true
+    end
+    text = str.Trim(text)
+    if str.StartsWith(text, "- ") or str.StartsWith(text, "* "):
+        text = "• " + tail(text, 2)
+    end
+    mut spans := Vector {} as Vector<Span>
+    if heading:
+        add(spans, "bold", str.Replace(text, "**", ""), "")
+    else:
+        spans = Inline(text)
+    end
+    ret Segment { key = key, text = text, spans = spans }
 end
 
 func parsed(text: str): Reply:
@@ -248,6 +353,42 @@ pub func NextKey(messages: Vector<Message>): int:
     ret last + 1
 end
 
+pub func Inline(text: str): Vector<Span>:
+    mut spans := Vector {} as Vector<Span>
+    marks := str.Split(MARKS, " ")
+    mut rest := text
+    mut plain := ""
+    until rest.Len() > 0:
+        mut at := rest.Len()
+        each mark in marks:
+            found := rest.Find(mark)
+            if found >= 0 and found < at:
+                at = found
+            end
+        end
+        plain += rest.Substr(0, at)
+        rest = tail(rest, at)
+        if rest.Len() == 0:
+            break
+        end
+        before := spans.Len()
+        mut taken := marked(spans, rest)
+        if taken == 0:
+            taken = str.StartsWith(rest, "**") ? 2 : 1
+            plain += rest.Substr(0, taken)
+        else plain.Len() > 0:
+            found := spans.Get(before)
+            spans = spans_before(spans, before)
+            add(spans, "", plain, "")
+            add(spans, found.kind, found.text, found.href)
+            plain = ""
+        end
+        rest = tail(rest, taken)
+    end
+    add(spans, "", plain, "")
+    ret spans
+end
+
 pub func Segments(text: str): Vector<Segment>:
     mut out := Vector {} as Vector<Segment>
     parts := str.Split(text, "```")
@@ -268,7 +409,7 @@ pub func Segments(text: str): Vector<Segment>:
         else:
             each line in str.Split(piece, "\n"):
                 if str.Trim(line).Len() > 0:
-                    out.Push(Segment { key = out.Len(), text = str.Trim(line) })
+                    out.Push(line_segment(out.Len(), str.Trim(line)))
                 end
             end
         end

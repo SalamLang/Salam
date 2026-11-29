@@ -129,6 +129,35 @@ check("the admin sees Telegram sessions", tg.res.status === 200 && Array.isArray
 const tgDenied = await api("GET", "/admin/telegram", user);
 check("only admins see Telegram sessions", tgDenied.res.status === 403);
 
+const person = `Reg${Date.now()}`;
+const agent = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36";
+const signed = await fetch(`${API}/registrations`, {
+  method: "POST",
+  headers: { "Content-Type": "application/json", "User-Agent": agent, "Accept-Language": "fa-IR,fa;q=0.9", "X-Real-IP": "10.77.0.9" },
+  body: JSON.stringify({
+    role: "teacher", first_name: person, last_name: "100%_x", province: "تهران", city: "تهران", mobile: "09120000001",
+    calendar: "jalali", birth_year: "1370", email: "reg@example.com", teaching_experience: "1to3", coding_experience: "3to5",
+    lang: "fa", client_info: JSON.stringify({ screen: "412x915", timezone: "Asia/Tehran", extra: "dropped" }),
+  }),
+});
+check("a registration is stored for the admin list", signed.status === 201, signed.status);
+const regs = await api("GET", `/admin/registrations?q=${person}`, admin);
+const reg = regs.json.registrations?.[0];
+check("the admin finds a registration by name", regs.res.status === 200 && regs.json.total === 1 && reg?.first_name === person && reg?.mobile === "09120000001", regs.json);
+check("the admin sees the device of a registration", reg?.agent === agent && reg?.os_label.includes("Android") && reg?.browser_label.includes("Chrome") && reg?.accept_language.startsWith("fa-IR"), reg);
+check("only known client details are kept", reg?.client.screen === "412x915" && reg?.client.timezone === "Asia/Tehran" && reg?.client.extra === undefined, reg?.client);
+check("the admin list counts registrations", regs.json.stats.teachers >= 1 && regs.json.stats.all >= 1 && regs.json.stats.week >= 1 && regs.json.provinces.some((p) => p.name === "تهران"), regs.json.stats);
+const literal = await api("GET", `/admin/registrations?q=${encodeURIComponent("100%_x")}&role=teacher&province=${encodeURIComponent("تهران")}&all=1`, admin);
+check("search treats percent and underscore as text", literal.json.total >= 1 && literal.json.registrations.every((r) => r.last_name === "100%_x"), literal.json.total);
+const none = await api("GET", `/admin/registrations?q=${person}&role=student`, admin);
+check("the role filter applies", none.json.total === 0, none.json);
+const quoted = await api("GET", `/admin/registrations?q=${encodeURIComponent("' OR 1=1 --")}`, admin);
+check("search text cannot change the query", quoted.res.status === 200 && quoted.json.total === 0, quoted.json);
+const regDenied = await api("GET", "/admin/registrations", user);
+check("only admins see registrations", regDenied.res.status === 403, regDenied.res.status);
+const regAnon = await api("GET", "/admin/registrations");
+check("registrations need a sign in", regAnon.res.status === 401, regAnon.res.status);
+
 console.log(`\n${passed} passed, ${failures.length} failed`);
 if (failures.length) {
   console.log(failures.join("\n"));

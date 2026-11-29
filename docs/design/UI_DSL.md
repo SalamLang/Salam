@@ -250,7 +250,7 @@ component Counter(name: str):
 end
 
 page:
-    heading: content = "Counter demo" end
+    heading: size = 1 content = "Counter demo" end
     Counter: name = "a" end
     Counter: name = "b" end
 end

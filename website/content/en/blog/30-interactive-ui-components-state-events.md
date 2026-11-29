@@ -51,7 +51,7 @@ end
 page:
     title = "Counter"
     box:
-        heading: id = "value" content = "0" end
+        heading: size = 1 id = "value" content = "0" end
         button: click = more content = "+1" end
         button: click = start_over content = "Reset" end
     end

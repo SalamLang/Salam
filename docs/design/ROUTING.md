@@ -56,7 +56,7 @@ a parameter optional).
 pub component User(id: int):
     page.Guard(signed_in())
     title = "User " + id
-    heading: content = "User " + id end
+    heading: size = 1 content = "User " + id end
     Link: to = "/" content = "Back" end
 end
 ```
@@ -250,7 +250,7 @@ pub component Article(slug: str):
         "fa https://example.com/fa/article/" + slug,
         "x-default https://example.com/article/" + slug
     ]
-    heading: content = post.title end
+    heading: size = 1 content = post.title end
 end
 ```
 
@@ -272,7 +272,7 @@ parameters and call a server func, as `title` may:
 pub component Article(slug: str):
     page.Guard(Known(slug))
     title = TitleFor(slug)
-    heading: content = slug end
+    heading: size = 1 content = slug end
 end
 ```
 
@@ -288,7 +288,7 @@ pub component Article(slug: str):
     post := LoadPost(slug) as Post
     status = post.found ? 200 : 404
     robots = post.found ? "index" : "noindex"
-    heading: content = post.found ? post.title : "Not found" end
+    heading: size = 1 content = post.found ? post.title : "Not found" end
 end
 ```
 

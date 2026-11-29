@@ -18,7 +18,7 @@ mut count := 0
 page:
     title = "Counter"
     box:
-        heading: content = "Count: " + count end
+        heading: size = 1 content = "Count: " + count end
         button: content = "+1" click = (): count++ end end
     end
 end
@@ -172,7 +172,7 @@ page:
         meta: name = "description" content = "A small notes app" end
     end
     box:
-        heading: content = "Notes" end
+        heading: size = 1 content = "Notes" end
     end
 end
 ```
@@ -422,7 +422,7 @@ end
 
 page:
     title = "Counter"
-    heading: content = "Total: " + total end
+    heading: size = 1 content = "Total: " + total end
     Counter: name = "a" start = 0 end
     Counter: name = "b" start = 10 end
 end

@@ -47,6 +47,7 @@ component App:
     count := 0
     box:
         heading:
+            size = 1
             content = "My Window"
         end
         button:
@@ -69,6 +70,7 @@ cat >"$T/fa.salam" <<'SAL'
     شمار := 0
     جعبه:
         سرتیتر:
+            اندازه = ۱
             محتوا = "پنجره‌ی من"
         پایان
         دکمه:

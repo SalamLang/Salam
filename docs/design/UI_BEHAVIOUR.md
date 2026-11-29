@@ -153,7 +153,7 @@ pages/
 ```salam
 pub component User(id: int):
     title = "User " + id
-    heading: content = "User " + id end
+    heading: size = 1 content = "User " + id end
     Link: to = "/" content = "Back" end
 end
 ```
@@ -208,7 +208,7 @@ window Inspector(node: str):
     height = 600
     min width = 300
     resizable = true
-    box: heading: content = node end end
+    box: heading: size = 1 content = node end end
 end
 
 page:

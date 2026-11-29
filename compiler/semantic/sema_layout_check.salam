@@ -1394,8 +1394,9 @@ func lay_check_attrs(s &: Sema, a &: at.Ast, el: int, ei: int, ck &: LayCheck):
             continue
         end
         if str.IndexOf(v, char_from_code(2)) >= 0:
-            if str.IndexOf(v, "salam-bad-") >= 0 or
-                (str.Equals(e.key, "heading") and str.Equals(key, "size")):
+            if str.IndexOf(
+                v, "salam-bad-"
+            ) >= 0 or (str.Equals(e.key, "heading") and str.Equals(key, "size")):
                 serr(
                     s,
                     132,
@@ -1411,6 +1412,21 @@ func lay_check_attrs(s &: Sema, a &: at.Ast, el: int, ei: int, ck &: LayCheck):
             else str.Equals(key, "id") and ck.in_each > 0:
                 ck.ids.Push(v)
             end
+            continue
+        end
+        if str.Equals(
+            e.key, "heading"
+        ) and str.Equals(key, "size") and lay_is_number_text(v) and not lay_is_heading_size(v):
+            serr(
+                s,
+                LAYOUT_HEADING_SIZE_CODE,
+                span_of(a, aid),
+                co.Format2(
+                    i18.Tr("'%s' on '%s' must be a whole number from 1 to 6"),
+                    co.ArgStr(lay_attr_display(key)),
+                    co.ArgStr(lay_elem_display(ei))
+                )
+            )
             continue
         end
         if str.Equals(key, "id") and ck.in_each > 0:
@@ -1844,7 +1860,7 @@ func lay_check_children(s &: Sema, a &: at.Ast, nid: int, ck &: LayCheck):
         end
         ei := cn.op - 1
         if ei < 0:
-            if ck.unexpanded and not lay_is_removed_textarea(cn.name):
+            if ck.unexpanded and not lay_is_removed_element(cn.name):
                 swarn(
                     s,
                     2,
@@ -1938,11 +1954,95 @@ func lay_check_children(s &: Sema, a &: at.Ast, nid: int, ck &: LayCheck):
 end
 
 func lay_is_removed_textarea(name: str): bool:
-    ret str.Equals(name, "text area") or str.Equals(name, "textarea") or lp.IdentEqual(name, "متن بلند")
+    ret str.Equals(
+        name, "text area"
+    ) or str.Equals(name, "textarea") or lp.IdentEqual(name, "متن بلند")
+end
+
+func lay_is_number_text(v: str): bool:
+    n := str.Len(v)
+    first := n > 1 and byte_at(v, 0) == 45 ? 1 : 0
+    if n == first:
+        ret false
+    end
+    repeat first to n - 1 in i:
+        b := byte_at(v, i)
+        if b != 46 and (b < 48 or b > 57):
+            ret false
+        end
+    end
+    ret true
+end
+
+func lay_is_heading_size(v: str): bool:
+    if str.Len(v) != 1:
+        ret false
+    end
+    d := byte_at(v, 0) - 48
+    ret d >= 1 and d <= 6
+end
+
+func lay_removed_heading_level(name: str): int:
+    l := lay_loose(name)
+    if str.Len(l) != 2 or byte_at(l, 0) != 104:
+        ret 0
+    end
+    d := byte_at(l, 1) - 48
+    if d < 1 or d > 6:
+        ret 0
+    end
+    ret d
+end
+
+func lay_is_removed_link(name: str): bool:
+    ret str.Equals(lay_loose(name), "a")
+end
+
+func lay_is_removed_element(name: str): bool:
+    ret lay_is_removed_textarea(
+        name
+    ) or lay_removed_heading_level(name) > 0 or lay_is_removed_link(name)
+end
+
+func lay_report_removed(s &: Sema, sp: co.SrcSpan, name: str, help: str):
+    serr_help(
+        s,
+        LAYOUT_REMOVED_ELEMENT_CODE,
+        sp,
+        co.Format1(i18.Tr("the '%s' element was removed"), co.ArgStr(name)),
+        help
+    )
 end
 
 func lay_report_unknown(s &: Sema, a &: at.Ast, cid: int, name: str):
     sp := span_of(a, cid)
+    repeat dg.Count(s.diag) in i:
+        d := dg.ItemAt(s.diag, i)
+        if (d.code == 111 or d.code == LAYOUT_REMOVED_ELEMENT_CODE) and d.sev == dg.SEV_ERROR and
+            str.Equals(
+                d.file, s.file
+            ) and d.span.begin.line == sp.begin.line and d.span.begin.col == sp.begin.col:
+            ret
+        end
+    end
+    level := lay_removed_heading_level(name)
+    if level > 0:
+        digits := str.FromInt(level as i64)
+        lay_report_removed(
+            s,
+            sp,
+            name,
+            co.Format1(
+                i18.Tr("write 'heading' with size = %s instead"),
+                co.ArgStr(str.Equals(i18.Lang(), "fa") ? str.ToPersianDigits(digits) : digits)
+            )
+        )
+        ret
+    end
+    if lay_is_removed_link(name):
+        lay_report_removed(s, sp, name, i18.Tr("write 'link' instead"))
+        ret
+    end
     if lay_is_removed_textarea(name):
         serr_help(
             s,
@@ -1952,14 +2052,6 @@ func lay_report_unknown(s &: Sema, a &: at.Ast, cid: int, name: str):
             i18.Tr("write an 'input' with type = \"textarea\" instead")
         )
         ret
-    end
-    repeat dg.Count(s.diag) in i:
-        d := dg.ItemAt(s.diag, i)
-        if d.code == 111 and d.sev == dg.SEV_ERROR and str.Equals(
-            d.file, s.file
-        ) and d.span.begin.line == sp.begin.line and d.span.begin.col == sp.begin.col:
-            ret
-        end
     end
     mut names := lay_elem_names()
     mut hint := lay_suggest_from(name, names)
@@ -2085,8 +2177,7 @@ func lay_comp_check_items(s &: Sema, a &: at.Ast, nid: int, ck &: LayCheck):
         end
         if k == at.AST_LAYOUT_ATTR:
             name := at.Get(a, cid).name
-            if not lay_is_handler(name) and not StyleAttrIsEvent(a, cid) and
-                str.Len(name) > 0:
+            if not lay_is_handler(name) and not StyleAttrIsEvent(a, cid) and str.Len(name) > 0:
                 lay_bare_value_walk(s, a, at.Get(a, cid).a)
             end
             if lay_is_handler(name):
@@ -2341,7 +2432,7 @@ func lay_comp_check_items(s &: Sema, a &: at.Ast, nid: int, ck &: LayCheck):
         if not lay_is_component(ck, cn.name) and not lay_state_name(cn.name) and lay_resolve_elem(
             a, cid, ck.stack
         ) < 0:
-            if ck.unexpanded and not lay_is_removed_textarea(cn.name):
+            if ck.unexpanded and not lay_is_removed_element(cn.name):
                 swarn(
                     s,
                     2,

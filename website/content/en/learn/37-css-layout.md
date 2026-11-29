@@ -4,7 +4,7 @@ part: Web pages
 summary: Placing children with layout, gap, align, justify, grow, wrap, grid columns and stack
 seo_title: Salam page language layout: row, column, grid, stack and flow | Salam course
 description: Lay out children in the Salam page language with layout = row, column, grid, stack or flow, plus gap, align, justify, wrap, grow, columns and spans. One layout model for web and native apps.
-keywords: 
+keywords:
 lead: One property decides how an element places its children: `layout`. It has five values, and a few more properties tune them. The same description runs in a browser and in a native window.
 ---
 

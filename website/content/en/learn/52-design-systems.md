@@ -4,7 +4,7 @@ part: Design system
 summary: Turn on the shadcn look for a page or a whole project: light and dark themes, palettes, tokens, and how the setting is chosen
 seo_title: Design systems in Salam: shadcn themes, palettes and tokens | Salam course
 description: How the Salam page language can style every element with a design system (shadcn/ui) when you ask for it, how to choose light, dark or automatic themes, a palette, your own tokens and fonts from one place, and how variants work.
-keywords: 
+keywords:
 lead: Turn on a design system and a page written with the standard elements looks finished. Buttons, inputs, tables, dialogs and the rest are drawn by a design system, today shadcn/ui, and every example in the next lessons is a live page that sets it. This lesson explains the settings; the following lessons show each component with all its variants.
 ---
 
@@ -22,12 +22,12 @@ The behaviour The behaviour (open and close, keyboard, focus, ARIA) is generated
 
 Four settings in the `page` block control the design for the whole page. Write enum values in quotes.
 
-| Setting | Values | Default |
-| --- | --- | --- |
-| `design` *طراحی* | `"shadcn"` `"none"` | `"none"` |
-| `theme` *پوسته* | `"auto"` `"light"` `"dark"` | `"auto"` |
-| `palette` *پالت* | `"neutral"` `"zinc"` `"stone"` `"slate"` `"gray"` `"mauve"` `"olive"` `"mist"` `"taupe"` or your own | `"neutral"` |
-| `design tokens` *توکن های طراحی* | text such as `"primary: #2563eb; radius: 1rem"` | none |
+| Setting                          | Values                                                                                               | Default     |
+| -------------------------------- | ---------------------------------------------------------------------------------------------------- | ----------- |
+| `design` _طراحی_                 | `"shadcn"` `"none"`                                                                                  | `"none"`    |
+| `theme` _پوسته_                  | `"auto"` `"light"` `"dark"`                                                                          | `"auto"`    |
+| `palette` _پالت_                 | `"neutral"` `"zinc"` `"stone"` `"slate"` `"gray"` `"mauve"` `"olive"` `"mist"` `"taupe"` or your own | `"neutral"` |
+| `design tokens` _توکن های طراحی_ | text such as `"primary: #2563eb; radius: 1rem"`                                                      | none        |
 
 `auto` follows the system setting of the visitor, `light` and `dark` force one. The example below is dark with the zinc palette.
 
@@ -63,7 +63,7 @@ With `theme = "auto"` a page that has a `theme toggle` also reads the saved choi
 
 ## Fonts from one place {#fonts}
 
-Set the families with `font-sans` and `font-mono`, then say where the files come from. `font-url` is a stylesheet address such as a Google Fonts link; `font-face` lists your own files as `Family url weight`, separated by commas (write `+` for a space in the family, add `italic` for an italic file). The page gets the `link` and `@font-face` rules for you.
+Set the families with `font-sans` and `font-mono`, then say where the files come from. `font-url` is a style sheet address such as a Google Fonts link; `font-face` lists your own files as `Family url weight`, separated by commas (write `+` for a space in the family, add `italic` for an italic file). The page gets the `link` and `@font-face` rules for you.
 
 ```salam
 design tokens = "font-sans: Inter, sans-serif; font-face: Inter /fonts/inter.woff2 400 700"
@@ -93,7 +93,7 @@ primary = "oklch(0.6 0.2 260)"
 dark-primary = "oklch(0.7 0.15 260)"
 ```
 
-In `design.toml` the same keys are written without the `design.` prefix (`[tokens]`, `[palette.brand]`). A `[design.palette.NAME]` table is your own palette: `base` is the built in palette it starts from, and every other key is a token, with `dark-` or `light-` in front for one side only. Then `palette = "brand"` in the file or on a page uses it.
+In `design.toml` the same keys are written without the `design.` prefix (`[tokens]`, `[palette.brand]`). A `[design.palette.NAME]` table is your own palette: `base` is the built-in palette it starts from, and every other key is a token, with `dark-` or `light-` in front for one side only. Then `palette = "brand"` in the file or on a page uses it.
 
 ## Mistakes are reported {#typos}
 

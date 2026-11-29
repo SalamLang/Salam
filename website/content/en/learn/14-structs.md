@@ -4,7 +4,7 @@ part: Data and types
 summary: Related data together, methods and this, pub and private, printing, copying, static members and embedding
 seo_title: Structs and methods in Salam | Lesson 14 of the Salam course
 description: Structs in Salam: fields and default values, methods and this, pub and private fields, printing and to_str, mutating methods, static members and constructors, value copies and &: parameters, and composition with use.
-keywords: 
+keywords:
 lead: A struct gathers several related pieces of data under one name, along with the functions, called methods, that work on them. It is how a Salam program describes the things it deals with: an account, an order, a point on a map.
 ---
 
@@ -30,7 +30,7 @@ A field with a default always has a value, so the code that reads it cannot tell
 
 ## Fields that depend on each other {#conditional}
 
-Sometimes a field is optional until another one is given: a user name is fine alone only if there is a password too. Write that as a `rule` inside the struct, and the compiler checks every struct literal against it:
+Sometimes a field is optional until another one is given: a username is fine alone only if there is a password too. Write that as a `rule` inside the struct, and the compiler checks every struct literal against it:
 
 {{example.struct-rules}}
 
@@ -40,7 +40,7 @@ A `needs` rule can also test a value: `rule use_key == true needs key_pem` appli
 
 Otherwise a rule looks at what the literal writes, not at the values, so `user = ""` counts as given. It also checks only the literal: changing a field later is not checked. When a guarantee must always hold, use an [enum with data](/learn/enums/) or a constructor.
 
-## Your own text with to\_str {#to-str}
+## Your own text with to_str {#to-str}
 
 The printed form shows every field, which is handy while you write a program but not always what a user should see. Give the struct a method `pub func to_str(): str` and `println` uses it instead. It is also used when the struct sits inside another struct, a Vector or an array.
 

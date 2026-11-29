@@ -4,7 +4,7 @@ part: Larger programs
 summary: Threads with spawn and join, sharing data safely, channels and parallel loops
 seo_title: Threads and concurrency in Salam | Lesson 23 of the Salam course
 description: Concurrency in Salam: starting threads with spawn and join, passing data to a thread, protecting shared data with a mutex or an atomic counter, wait groups, channels and parallel loops with pool.
-keywords: 
+keywords:
 lead: A Salam program can do several things at once, across the cores of the processor. This lesson starts a thread, hands it data, and then shows the tools that keep threads from stepping on each other.
 ---
 
@@ -54,7 +54,7 @@ The two workers take jobs in whatever order they happen to get them, but the sum
 
 ## Parallel loops {#pool}
 
-Often all you want is to run the same loop body over many indexes on all the cores. `pool.ParallelFor(n, workers, body)` calls `body(i)` for every `i` from 0 to `n - 1` on `workers` threads and returns when all of them are done. `pool.ParallelForAuto` uses one worker per core, and `pool.CPUCount()` tells you how many cores there are.
+Often all you want is to run the same loop body over many indices on all the cores. `pool.ParallelFor(n, workers, body)` calls `body(i)` for every `i` from 0 to `n - 1` on `workers` threads and returns when all of them are done. `pool.ParallelForAuto` uses one worker per core, and `pool.CPUCount()` tells you how many cores there are.
 
 {{example.threads-pool}}
 
@@ -79,15 +79,15 @@ The arguments are worked out when the `go` line runs, not when the task starts, 
 
 ## More tools {#more}
 
-| Need | Reach for |
-| --- | --- |
-| Many readers, an occasional writer | `sync.RWMutex` with `RLock` and `WLock` |
-| Sleeping until a condition holds | `sync.CondVar` with `WaitCond`, `Signal` and `Broadcast` |
-| At most N threads at once | `sync.Semaphore` with `Acquire` and `Release` |
-| Setup that must run only once | `sync.Once` with `sync.Do` |
-| A one-time stop signal | `atomic.Flag` with `TestAndSet` |
-| Cancelling work, or giving it a deadline | `ctx.WithCancel`, `ctx.WithTimeout` and `ctx.IsDone` |
-| A thread with deep recursion | `thread.SpawnStack`, which sets the stack size |
+| Need                                     | Reach for                                                |
+| ---------------------------------------- | -------------------------------------------------------- |
+| Many readers, an occasional writer       | `sync.RWMutex` with `RLock` and `WLock`                  |
+| Sleeping until a condition holds         | `sync.CondVar` with `WaitCond`, `Signal` and `Broadcast` |
+| At most N threads at once                | `sync.Semaphore` with `Acquire` and `Release`            |
+| Setup that must run only once            | `sync.Once` with `sync.Do`                               |
+| A one-time stop signal                   | `atomic.Flag` with `TestAndSet`                          |
+| Cancelling work, or giving it a deadline | `ctx.WithCancel`, `ctx.WithTimeout` and `ctx.IsDone`     |
+| A thread with deep recursion             | `thread.SpawnStack`, which sets the stack size           |
 
 ## Rules of thumb {#rules}
 

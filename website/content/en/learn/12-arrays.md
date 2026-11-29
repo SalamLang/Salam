@@ -4,7 +4,7 @@ part: Data and types
 summary: Arrays, indexing, arrays of a given size, searching and totals, two dimensional arrays, copies and slices that write through
 seo_title: Arrays and slices in Salam | Lesson 12 of the Salam course
 description: Arrays in Salam: building one, indexing and length, zero-filled arrays of a given size, walking, searching and adding up, two dimensional arrays, arrays as values that are copied, slices and passing them to functions, and index errors.
-keywords: 
+keywords:
 lead: An array holds a fixed number of values of the same type one after another, and you reach each of them by its position. Arrays are the simplest and fastest way to keep a list whose length you know in advance.
 ---
 
@@ -41,7 +41,7 @@ Two arrays of the same element type and length compare with `==` and `!=`: they 
 
 ## Two dimensional arrays {#grid}
 
-An array of arrays is a table: `sales[r][c]` is row `r`, column `c`. `len(sales)` is the number of rows and `len(sales[0])` the number of columns. An array literal may span several lines, which keeps a table readable. `each` does not walk a two dimensional array (E065), so use `repeat` with indexes. A single row, `sales[r]`, is an ordinary array and can be handed to a function.
+An array of arrays is a table: `sales[r][c]` is row `r`, column `c`. `len(sales)` is the number of rows and `len(sales[0])` the number of columns. An array literal may span several lines, which keeps a table readable. `each` does not walk a two dimensional array (E065), so use `repeat` with indices. A single row, `sales[r]`, is an ordinary array and can be handed to a function.
 
 {{example.arr-grid}}
 
@@ -71,7 +71,7 @@ A function that returns a slice must not return one that points into its own loc
 
 ## Index errors {#bounds}
 
-Reading or writing past the end of an array is always a mistake, and Salam catches it. When the index is a constant, the build stops: `a[3]` on a three element array gives "index 3 is out of bounds for an array of length 3" (E168). When the index is only known at run time, the program stops with "array index 5 out of bounds \[0,3)" instead of reading memory that is not part of the array.
+Reading or writing past the end of an array is always a mistake, and Salam catches it. When the index is a constant, the build stops: `a[3]` on a three element array gives "index 3 is out of bounds for an array of length 3" (E168). When the index is only known at runtime, the program stops with "array index 5 out of bounds \[0,3)" instead of reading memory that is not part of the array.
 
 > [!NOTE]
 > A build with `--release` leaves out these run time checks to save time, so an index error there is no longer caught. Test without `--release` first.
@@ -81,5 +81,5 @@ Reading or writing past the end of an array is always a mistake, and Salam catch
 - Use an array when the length is known and fixed, and a `Vector` when it is not.
 - Take an array parameter as `int[]` (a slice) unless the function needs its own copy.
 - Remember that a slice writes through to the array it came from.
-- Walk a two dimensional array with `repeat` and two indexes.
+- Walk a two dimensional array with `repeat` and two indices.
 - Return `-1` from a search that finds nothing, and check for it.

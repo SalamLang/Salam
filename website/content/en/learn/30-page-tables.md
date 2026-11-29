@@ -4,7 +4,7 @@ part: Web pages
 summary: Tables for data: caption, header, body and footer sections, heading cells with scope, spanning cells, column groups, and how to style and scroll a table
 seo_title: HTML tables in Salam: rows, headings, spans and column groups | Lesson 28
 description: Building data tables in Salam's page language: table, caption, header, main and footer sections, rows and cells, heading cells with scope and abbr, colspan, rowspan and the headers attribute, column groups, border collapse, zebra stripes, sticky headings and scrolling on small screens.
-keywords: 
+keywords:
 lead: A table is the right element when your data has rows and columns: prices, timetables, scores. This lesson shows how to build one that screen readers can follow, how to join cells, how to style whole columns, and how to keep a wide table usable on a small screen.
 ---
 
@@ -47,7 +47,7 @@ In the timetable the Maths cell has `rowspan = 2`, so the second row lists only 
 
 ## Complex tables and headers {#complex}
 
-Sometimes one heading is not enough to explain a cell. In a table with two levels of headings, or with spanning cells, a data cell may belong to several headings. Give each heading cell an `id` and list those ids in the `headers` attribute of the data cell, separated by spaces. Salam checks that every id exists. The example below gives every data cell both of its headings, the row heading and the column heading, so you can see the shape. Do not write `headers` on a simple table: `scope` is enough there and is much less work.
+Sometimes one heading is not enough to explain a cell. In a table with two levels of headings, or with spanning cells, a data cell may belong to several headings. Give each heading cell an `id` and list those IDs in the `headers` attribute of the data cell, separated by spaces. Salam checks that every id exists. The example below gives every data cell both of its headings, the row heading and the column heading, so you can see the shape. Do not write `headers` on a simple table: `scope` is enough there and is much less work.
 
 {{example.web-tables-headers}}
 
@@ -89,7 +89,7 @@ Scroll the preview above to see the heading stay in place. The box has a `max wi
 
 Each element is shown with an example, and the attributes that belong only to that element are listed under it. The attributes that every element has are in [the lesson on the head and global attributes](/learn/page/head/). The examples are checked by the compiler, so you can paste any of them into a `page:` block. Persian names work in any file, and the Persian lessons use them.
 
-### `table` *(Persian: `جدول`; HTML: `<table>`)* {#el-table}
+### `table` _(Persian: `جدول`; HTML: `<table>`)_ {#el-table}
 
 A table of data in rows and columns. Use it for information that has a natural grid, such as prices, schedules or results, and never to lay out a page. Browsers draw no borders by default, so style it with CSS. Its children are, in this order: an optional `caption`, optional `column group`s, the sections `header`, `main` and `footer` (or plain `row`s), and cells go inside rows.
 
@@ -103,7 +103,7 @@ table:
 end
 ```
 
-### `caption` *(Persian: `عنوان جدول`; HTML: `<caption>`)* {#el-caption}
+### `caption` _(Persian: `عنوان جدول`; HTML: `<caption>`)_ {#el-caption}
 
 The title of the table. It must be the first child of the table, and the compiler reports an error when it is not. Screen readers announce it before the cells, so it is better than a heading placed above the table. `caption side` moves it below.
 
@@ -116,7 +116,7 @@ end
 
 Only inside: `table`
 
-### `column group` *(Persian: `گروه ستون`; HTML: `<colgroup>`)* {#el-column-group}
+### `column group` _(Persian: `گروه ستون`; HTML: `<colgroup>`)_ {#el-column-group}
 
 A group of column definitions that describe whole columns, so that you can style a column without touching every cell. It goes before the sections of the table. Without children it covers as many columns as its `span` says.
 
@@ -154,7 +154,7 @@ table:
 end
 ```
 
-### `column definition` *(Persian: `تعریف ستون`; HTML: `<col>`)* {#el-column-definition}
+### `column definition` _(Persian: `تعریف ستون`; HTML: `<col>`)_ {#el-column-definition}
 
 Describes one column, or several with `span`, inside a `column group`. It has no content and no children. Only a few properties work on it: `background`, `border`, `width` and `visibility`. Text properties on it do nothing.
 
@@ -191,7 +191,7 @@ table:
 end
 ```
 
-### `table header` *(Persian: `سرصفحه`; HTML: `<thead>`)* {#el-table-header}
+### `table header` _(Persian: `سرصفحه`; HTML: `<thead>`)_ {#el-table-header}
 
 Written as `header` inside a table. It becomes the `thead` section, which holds the heading rows and repeats on every page when the table is printed. A table has at most one. The same word outside a table is the page `header` element, the compiler decides by where it stands. Cells in its rows turn into heading cells.
 
@@ -214,7 +214,7 @@ end
 
 Only inside: `table`
 
-### `table body` *(Persian: `اصلی`; HTML: `<tbody>`)* {#el-table-body}
+### `table body` _(Persian: `اصلی`; HTML: `<tbody>`)_ {#el-table-body}
 
 Written as `main` inside a table. It becomes `tbody`, the section with the data rows. You may have several of them to group rows. Rows written directly inside the table, with no section, work too, and then the browser adds an implicit body.
 
@@ -231,7 +231,7 @@ end
 
 Only inside: `table`
 
-### `table footer` *(Persian: `پاورقی`; HTML: `<tfoot>`)* {#el-table-footer}
+### `table footer` _(Persian: `پاورقی`; HTML: `<tfoot>`)_ {#el-table-footer}
 
 Written as `footer` inside a table. It becomes `tfoot`, the place for a totals row. A table has at most one. Browsers draw it at the bottom even though it can be written before the body.
 
@@ -254,7 +254,7 @@ end
 
 Only inside: `table`
 
-### `row` *(Persian: `ردیف`; HTML: `<tr>`)* {#el-row}
+### `row` _(Persian: `ردیف`; HTML: `<tr>`)_ {#el-row}
 
 One row of cells. It goes inside the table or inside `header`, `main` or `footer`, and its children are cells.
 
@@ -269,7 +269,7 @@ end
 
 Only inside: `table`, `table header`, `table body`, `table footer`
 
-### `column` *(Persian: `ستون`; HTML: `<td>`)* {#el-column}
+### `column` _(Persian: `ستون`; HTML: `<td>`)_ {#el-column}
 
 A data cell, the `td` element. Despite its name it is one cell, not a whole column. Inside a `header` row it becomes a heading cell automatically, and anywhere else you ask for a heading cell with `heading = true`.
 
@@ -333,7 +333,7 @@ alt: سرستون‌ها
 accepts: [idref (list)]
 ```
 
-A list of ids, separated by spaces, of the heading cells that describe this data cell. It is for tables so complex that `scope` is not enough. Every id must exist in the same page, and the compiler checks that.
+A list of IDs, separated by spaces, of the heading cells that describe this data cell. It is for tables so complex that `scope` is not enough. Every id must exist in the same page, and the compiler checks that.
 
 ```salam
 table:
@@ -348,7 +348,7 @@ table:
 end
 ```
 
-### `header column` *(Persian: `ستون`; HTML: `<th>`)* {#el-header-column}
+### `header column` _(Persian: `ستون`; HTML: `<th>`)_ {#el-header-column}
 
 The name of a `column` when it stands in a `header` row: the compiler writes `th` for it, with no extra work from you. It takes `scope` (`col` or `row`, `colgroup` or `rowgroup`), `abbr` (a short form that screen readers read instead of a long heading), and also `colspan`, `rowspan` and `headers`.
 
@@ -363,7 +363,7 @@ table:
 end
 ```
 
-### `heading column` *(Persian: `ستون`; HTML: `<th>`)* {#el-heading-column}
+### `heading column` _(Persian: `ستون`; HTML: `<th>`)_ {#el-heading-column}
 
 A heading cell outside the header, made by writing `heading = true` on a `column`. Use it for the first cell of every row (a row heading) with `scope = "row"`, or in a footer for the word Total. It takes the same attributes as the header cell, `scope` and `abbr` among them.
 

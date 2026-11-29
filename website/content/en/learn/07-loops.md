@@ -4,7 +4,7 @@ part: Control flow
 summary: repeat with a count, a range and a step, the until loop and its traps, loops that end with break, each over arrays, vectors, maps and strings, nested loops, break N and continue
 seo_title: Loops in Salam: repeat, until and each | Lesson 7 of the Salam course
 description: Loops in Salam: repeat with a count, a range and a step, counting down and the empty-range trap, the until loop, do-while style loops with break, each over arrays, vectors, maps, the characters of a string and its bytes, nested loops, and break, break N and continue.
-keywords: 
+keywords:
 lead: A loop does something several times: a fixed number of times, over a range, while a condition holds, or once for every item in a list. Salam has three loop words, repeat, until and each, and each one fits a different job.
 ---
 
@@ -18,11 +18,11 @@ The counter belongs to the loop: assigning to `i` inside the body is a compile e
 
 ## Ranges and steps {#range}
 
-The step after `by` is always written as a positive number, even when the loop counts down: the bounds alone decide the direction, so `repeat 10 to 1 by 3` gives 10, 7, 4 and 1. The step may be a variable. A step of `0`, or a negative number written in the code such as `by -2`, is a compile error (E063). A step held in a variable is only known at run time and is not checked: if it turns out negative, the loop quietly runs zero times.
+The step after `by` is always written as a positive number, even when the loop counts down: the bounds alone decide the direction, so `repeat 10 to 1 by 3` gives 10, 7, 4 and 1. The step may be a variable. A step of `0`, or a negative number written in the code such as `by -2`, is a compile error (E063). A step held in a variable is only known at runtime and is not checked: if it turns out negative, the loop quietly runs zero times.
 
 {{example.loops}}
 
-The direction is decided when the loop starts, from the values the bounds have at that moment. That leads to a trap when a bound is a variable. `repeat from to 1` counts down from 3 as expected, but when `from` is 0 the start is below the end, so the loop counts *up* and prints `0 1` instead of nothing:
+The direction is decided when the loop starts, from the values the bounds have at that moment. That leads to a trap when a bound is a variable. `repeat from to 1` counts down from 3 as expected, but when `from` is 0 the start is below the end, so the loop counts _up_ and prints `0 1` instead of nothing:
 
 {{example.loop-range-trap}}
 
@@ -60,13 +60,13 @@ A map is walked in its own internal order, not the order the keys were added, so
 
 `each` works the same way on every kind of sequence. The first name is optional and gives the position (or the key, for a map); the last name is the item.
 
-| Walk | Write | The item is | The first name is |
-| --- | --- | --- | --- |
-| An array or a slice | `each x in xs:`, `each i, x in xs:` | the element | the index, from 0 |
-| A vector | `each x in v:`, `each i, x in v:` | the element | the index, from 0 |
-| A map | `each k, v in m:` (both names required) | the value | the key |
-| The characters of a string | `each ch in s:`, `each i, ch in s:` | one character, as a `str` | the character number, from 0 |
-| The bytes of a string | `each b in s.bytes():`, `each i, b in s.bytes():` | one byte, as a `char` | the byte position, from 0 |
+| Walk                       | Write                                             | The item is               | The first name is            |
+| -------------------------- | ------------------------------------------------- | ------------------------- | ---------------------------- |
+| An array or a slice        | `each x in xs:`, `each i, x in xs:`               | the element               | the index, from 0            |
+| A vector                   | `each x in v:`, `each i, x in v:`                 | the element               | the index, from 0            |
+| A map                      | `each k, v in m:` (both names required)           | the value                 | the key                      |
+| The characters of a string | `each ch in s:`, `each i, ch in s:`               | one character, as a `str` | the character number, from 0 |
+| The bytes of a string      | `each b in s.bytes():`, `each i, b in s.bytes():` | one byte, as a `char`     | the byte position, from 0    |
 
 {{example.loop-each-all}}
 
@@ -88,15 +88,15 @@ In an `until` loop, be careful with `continue`: it jumps straight back to the co
 
 ## Which loop to use {#choose}
 
-| You want to | Write |
-| --- | --- |
-| Do something a known number of times | `repeat n:` or `repeat n in i:` |
-| Walk a range of numbers | `repeat a to b by step in i:` |
-| Visit every element of a collection | `each x in xs:` or `each i, x in xs:` |
-| Visit every character of a string | `each ch in s:` or `each i, ch in s:` |
-| Visit every byte of a string | `each b in s.bytes():` |
-| Keep going while something is true | `until condition:` |
-| Decide in the middle of the body, or run at least once | `until true:` with `break` |
+| You want to                                            | Write                                 |
+| ------------------------------------------------------ | ------------------------------------- |
+| Do something a known number of times                   | `repeat n:` or `repeat n in i:`       |
+| Walk a range of numbers                                | `repeat a to b by step in i:`         |
+| Visit every element of a collection                    | `each x in xs:` or `each i, x in xs:` |
+| Visit every character of a string                      | `each ch in s:` or `each i, ch in s:` |
+| Visit every byte of a string                           | `each b in s.bytes():`                |
+| Keep going while something is true                     | `until condition:`                    |
+| Decide in the middle of the body, or run at least once | `until true:` with `break`            |
 
 ## Rules worth remembering {#rules}
 

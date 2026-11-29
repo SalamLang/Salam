@@ -4,7 +4,7 @@ part: Web pages
 summary: Pages that adapt to the room they get: percent, fill, wrap, min and max sizes and grids that count their columns
 seo_title: Salam page language: fluid layouts | Salam course
 description: Build layouts that adapt to the available size in the Salam page language: percent widths, fill and fit, min and max sizes, wrapping rows and grids with repeat(fill, minmax(...)). Same on web and native.
-keywords: 
+keywords:
 lead: A good page works in a narrow window and in a wide one. In the page language you get there with sizes that are relative and layouts that count how much fits, not with separate rules per screen.
 ---
 

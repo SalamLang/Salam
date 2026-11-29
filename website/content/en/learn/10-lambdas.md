@@ -4,7 +4,7 @@ part: Functions
 summary: Functions as values: anonymous functions, the function type, sorting with a comparator, functions that return functions and what a lambda captures
 seo_title: Anonymous functions (lambdas) in Salam | Lesson 10 of the Salam course
 description: Anonymous functions (lambdas) in Salam: short and block bodies, the function type and type aliases, passing a named function, sorting with a comparator, returning a function, capture by value and keeping functions in a Vector.
-keywords: 
+keywords:
 lead: In Salam functions are values too: you can build one without a name, keep it in a variable, hand it to another function or get one back as a result. That is how you tell a sort how to order things or a loop what to do with each item.
 ---
 
@@ -60,7 +60,7 @@ Notice that a lambda can be the last argument of a call and still span several l
 
 ## Keeping functions in a Vector {#store}
 
-A function type can be the element type of a `Vector`, so a list of steps can be built at run time and then applied in order. Here each step changes the value and passes it on to the next.
+A function type can be the element type of a `Vector`, so a list of steps can be built at runtime and then applied in order. Here each step changes the value and passes it on to the next.
 
 {{example.lambda-pipeline}}
 

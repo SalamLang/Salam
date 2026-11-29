@@ -4,7 +4,7 @@ part: Web pages
 summary: Borders, rounded corners, outlines and shadows in the page language
 seo_title: Salam page language: borders, radius, outline and shadow | Salam course
 description: Draw borders, rounded corners, outlines and shadows in the Salam page language with border, radius, outline and shadow, including one side only, per corner radius and layered shadows. Works on web and native.
-keywords: 
+keywords:
 lead: A border is part of the box and takes space. An outline and a shadow do not. This lesson shows each with the same three-part form: width, style, colour.
 ---
 

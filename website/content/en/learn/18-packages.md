@@ -4,7 +4,7 @@ part: Larger programs
 summary: Packages, include and import, pub and privacy, folder packages and project layout
 seo_title: Packages and includes in Salam | Lesson 18 of the Salam course
 description: Splitting a Salam program across files: packages, include with aliases and project-root paths, importing standard library packages, pub and private members, packages that span a folder, bilingual names, the order of definitions and the layout of a project.
-keywords: 
+keywords:
 lead: Larger programs are written across several files. Each file belongs to a package, and a package shares with the rest of the program only what it marks pub.
 ---
 
@@ -22,7 +22,7 @@ This file has no `main` of its own, so on its own it does not run; it is meant t
 
 {{example.pkg-include}}
 
-- The name is optional: `include "lib/money.salam"` is reached as `money.Format(...)`, after the file name. Give it a name whenever the file name is long or unclear.
+- The name is optional: `include "lib/money.salam"` is reached as `money.Format(...)`, after the filename. Give it a name whenever the filename is long or unclear.
 - A path that starts with `@/` starts at the project root instead of at the current file, so `include "@/lib/money.salam"` means the same file from every folder of the project. Build from the project's folder so the root is where you expect it.
 - Do not start a path with `./`. The compiler stops with `E008: include path './lib/money.salam' must not start with './'` and tells you the two spellings it does accept.
 - A file that cannot be found is an error too (`E008: included file not found`), never something skipped quietly.
@@ -51,11 +51,11 @@ From the program, `acc.balance` would be refused with `E017: field 'balance' is 
 
 When a package grows, split it across several files in one folder. Name the folder after the package and give it a file of the same name: `shop/shop.salam`. Including that file brings in every other `.salam` file in the folder as part of the same package.
 
-| File | What it holds |
-| --- | --- |
-| `pkg-folder.salam` | The program; it includes `shop/shop.salam` |
-| `shop/shop.salam` | `package shop`, `import str`, the private `price_label` and the public `Welcome` |
-| `shop/cart.salam` | `package shop` and the public `Total` |
+| File               | What it holds                                                                    |
+| ------------------ | -------------------------------------------------------------------------------- |
+| `pkg-folder.salam` | The program; it includes `shop/shop.salam`                                       |
+| `shop/shop.salam`  | `package shop`, `import str`, the private `price_label` and the public `Welcome` |
+| `shop/cart.salam`  | `package shop` and the public `Total`                                            |
 
 {{example.pkg-folder}}
 
@@ -98,17 +98,17 @@ The whole library is installed with the compiler, including the database clients
 
 Packages written by other people live in their own repositories. A package that is not in the standard library is named by its repository and imported with a string: `import "github.com/owner/repo"` binds `repo`, and `import "github.com/owner/repo/sub"` reaches the package in that repository's `sub` folder. Such an import only works inside a project, because the project's `salam.toml` says which version to use and `salam.lock` records exactly what was downloaded, so every machine builds the same code.
 
-| Command | What it does |
-| --- | --- |
-| `salam add github.com/owner/repo` | Adds the newest release (or `@v1.2.0`) to `salam.toml`, downloads it and updates `salam.lock` |
-| `salam remove github.com/owner/repo` | Takes it out of both files |
-| `salam update` | Moves every package, or the ones named, to its newest release with the same major version; `salam update pkg@latest` crosses to a new major |
-| `salam deps` | Downloads whatever `salam.lock` lists and checks each checksum; run it after cloning a project |
-| `salam install github.com/owner/tool` | Builds a program's `main.salam` and puts it in `~/.salam/bin`; with no name it installs the project you are in |
-| `salam uninstall hello` | Removes a program `salam install` put there; with no name it lists them |
-| `salam search websocket` | Finds packages in the standard library and in the package registry |
+| Command                               | What it does                                                                                                                                |
+| ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| `salam add github.com/owner/repo`     | Adds the newest release (or `@v1.2.0`) to `salam.toml`, downloads it and updates `salam.lock`                                               |
+| `salam remove github.com/owner/repo`  | Takes it out of both files                                                                                                                  |
+| `salam update`                        | Moves every package, or the ones named, to its newest release with the same major version; `salam update pkg@latest` crosses to a new major |
+| `salam deps`                          | Downloads whatever `salam.lock` lists and checks each checksum; run it after cloning a project                                              |
+| `salam install github.com/owner/tool` | Builds a program's `main.salam` and puts it in `~/.salam/bin`; with no name it installs the project you are in                              |
+| `salam uninstall hello`               | Removes a program `salam install` put there; with no name it lists them                                                                     |
+| `salam search websocket`              | Finds packages in the standard library and in the package registry                                                                          |
 
-Packages are kept once per version under `~/.salam/pkg`. Downloading uses git when it is installed; without git, packages on GitHub are fetched as an archive and unpacked by Salam itself. A dependency of a dependency is found from that package's own `salam.toml`, and when two of them ask for different versions the newer one is used.
+Packages are kept once per version under `~/.salam/pkg`. Downloading uses Git when it is installed; without Git, packages on GitHub are fetched as an archive and unpacked by Salam itself. A dependency of a dependency is found from that package's own `salam.toml`, and when two of them ask for different versions the newer one is used.
 
 > [!NOTE]
 > Adding, updating, writing and publishing packages has a page of its own: [the package manager](/packages/).

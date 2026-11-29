@@ -4,7 +4,7 @@ part: Web pages
 summary: Drag and drop between lists, pointer and touch events, scroll and window events, and the load, error and abort events of images
 seo_title: Drag and drop, pointer, touch and scroll events in Salam pages | Lesson 41
 description: Drag and drop with drag start, drag over and drop, sortable lists and boards, pointer events with pointer capture, touch events and touch action, scroll and scroll end, window resize and the load, error and abort events of images, with a tested example for each.
-keywords: 
+keywords:
 lead: A page often has to follow something that moves: a card carried across the screen, a finger on a phone, the scroll bar, the size of the window. This lesson covers the 27 events for that, shows each idea in a page you can run, and explains the traps that make drag and drop fail on the first try.
 ---
 
@@ -92,7 +92,7 @@ The `load` event also does its normal job on images, and so do `error` and `abor
 
 ## Reference: every event of this lesson {#reference}
 
-Each event is a global attribute, so it can go on any element, although some only make sense on certain ones. The examples are checked by the compiler. They use lambdas or short JavaScript strings; in a real page a function declared above the page is easier to read. Four events of this lesson end in *end*: `drag end`, `pointer capture end`, `touch end` and `scroll end`. In Persian their names start with `اتمام` and not `پایان`, because `پایان` on its own would end the element.
+Each event is a global attribute, so it can go on any element, although some only make sense on certain ones. The examples are checked by the compiler. They use lambdas or short JavaScript strings; in a real page a function declared above the page is easier to read. Four events of this lesson end in _end_: `drag end`, `pointer capture end`, `touch end` and `scroll end`. In Persian their names start with `اتمام` and not `پایان`, because `پایان` on its own would end the element.
 
 ### Drag and drop {#ref-drag}
 
@@ -481,7 +481,7 @@ paragraph: id = "out" content = "-" end
 
 ## Try it yourself {#practice}
 
-- Turn the sortable list into a to-do list: a second list called Done, and a drop on it moves the row there and strikes the text through.
+- Turn the sortable list into a todo list: a second list called Done, and a drop on it moves the row there and strikes the text through.
 - Add a slider to the pointer example: a track and a handle that you drag only sideways, and a paragraph that shows the value from 0 to 100.
-- Make a gallery of three images in which the second one has a wrong file name. Show a grey spare for it with the `error` event.
+- Make a gallery of three images in which the second one has a wrong filename. Show a grey spare for it with the `error` event.
 - Combine the scroll progress bar with `scroll end` so that the position of the text is saved in `dom.StoreSetInt` when the reader stops.

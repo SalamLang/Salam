@@ -21,12 +21,14 @@ import web.browser
 include kit "kit.salam"
 include client "client.salam"
 include content "content.salam"
+include highlight "highlight.salam"
 
 const STORE := "salamat-chat"
 const KEPT := 40
 const WAIT := 1200
 const TRIES := 500
 const TIMEOUT := 20000
+const QUIET := 120000
 const MARKS := "` ** [ http:// https://"
 const ADDRESS := "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~:/?#[]@!$&'()*+,;=%"
 
@@ -46,6 +48,8 @@ pub struct Widget:
     pub open: str = ""
     pub launcher: str = ""
     pub badge: str = ""
+    pub teaser: str = ""
+    pub words: str = ""
     pub close: str = ""
     pub note: str = ""
     pub error: str = ""
@@ -75,6 +79,15 @@ pub struct Session:
     pub messages: Vector<Message> = Vector {} as Vector<Message>
 end
 
+struct Saved:
+    pub role: str = ""
+    pub text: str = ""
+end
+
+struct Earlier:
+    pub msgs: Vector<Saved> = Vector {} as Vector<Saved>
+end
+
 struct Reply:
     pub error: str = ""
     pub message: str = ""
@@ -85,6 +98,7 @@ struct Reply:
     pub status: str = ""
     pub body: str = ""
     pub phase: str = ""
+    pub t: str = ""
 end
 
 pub struct Update:
@@ -109,6 +123,8 @@ pub struct Segment:
     pub key: int = 0
     pub code: bool = false
     pub text: str = ""
+    pub side: str = "ltr"
+    pub tokens: Vector<highlight.Token> = Vector {} as Vector<highlight.Token>
     pub spans: Vector<Span> = Vector {} as Vector<Span>
 end
 
@@ -126,6 +142,8 @@ func build(lang: str): Widget:
         open = kit.T("widget.open"),
         launcher = kit.T("widget.launcher"),
         badge = kit.T("widget.badge"),
+        teaser = kit.T("widget.teaser"),
+        words = highlight.Table(),
         close = kit.T("widget.close"),
         note = kit.T("widget.note"),
         error = kit.T("widget.error"),
@@ -222,6 +240,34 @@ func marked(spans &: Vector<Span>, text: str): int:
     ret 0
 end
 
+func strong_side(text: str): str:
+    each cp in str.CodePoints(text):
+        if cp >= 1424 and cp <= 2303:
+            ret "rtl"
+        end
+        if (cp >= 65 and cp <= 90) or (cp >= 97 and cp <= 122):
+            ret "ltr"
+        end
+    end
+    ret "ltr"
+end
+
+func code_segment(key: int, lang: str, code: str, table: str): Segment:
+    shell := str.Contains(" sh bash zsh fish shell console terminal powershell pwsh ps1 cmd bat ", " " + lang + " ") and lang.Len() > 0
+    mut part := Segment { key = key, code = true, text = code }
+    if not shell:
+        part.side = strong_side(code)
+    end
+    if lang == "salam" or lang == "slm" or lang == "سلام" or lang == "":
+        part.tokens = highlight.Paint(code, table)
+    else lang == "python" or lang == "py":
+        part.tokens = highlight.Foreign(code, "python")
+    else shell:
+        part.tokens = highlight.Foreign(code, "bash")
+    end
+    ret part
+end
+
 func line_segment(key: int, line: str): Segment:
     mut text := line
     mut heading := false
@@ -287,6 +333,37 @@ func follow(address: str, tries: int, bad: int, update: func (Update)):
     )
 end
 
+func listen(stream: str, poll: str, update: func (Update)):
+    mut held := Vector {} as Vector<str>
+    held.Push("")
+    held.Push("")
+    browser.Stream(
+        stream,
+        QUIET,
+        (name: str, data: str):
+        piece := parsed(data)
+        if name == "delta":
+        held.Set(0, held.Get(0) + piece.t)
+        update(Update { text = held.Get(0), phase = "writing" })
+        else name == "reset":
+        held.Set(0, piece.t)
+        update(Update { text = held.Get(0), phase = "writing" })
+        else name == "phase":
+        update(Update { text = held.Get(0), phase = piece.phase })
+        else name == "done" and held.Get(1) == "":
+        held.Set(1, "done")
+        update(Update { text = piece.body == "" ? held.Get(0) : piece.body, finished = true })
+        end
+        end,
+        (status: int):
+        if held.Get(1) == "":
+        held.Set(1, status == 200 ? "cut" : "refused")
+        follow(poll, TRIES, 0, update)
+        end
+        end
+    )
+end
+
 pub func Ask(api: str, lang: str, guest: str, text: str, update: func (Update)):
     mut body := Vector {} as Vector<str>
     body.Push(json.Member("guest", guest))
@@ -302,8 +379,9 @@ pub func Ask(api: str, lang: str, guest: str, text: str, update: func (Update)):
         update(Update { guest = kept, text = reply.message, finished = true, blocked = true })
         else status == 201:
         update(Update { guest = kept, used = reply.used, limit = reply.limit, phase = "thinking" })
-        address := api + "/guest/messages/" + str.FromInt(reply.id as i64) + "?guest=" + kept + "&lang=" + lang
-        follow(address, TRIES, 0, update)
+        address := api + "/guest/messages/" + str.FromInt(reply.id as i64)
+        asked := "?guest=" + kept + "&lang=" + lang
+        listen(address + "/stream" + asked, address + asked, update)
         else:
         update(
             Update {
@@ -391,22 +469,24 @@ pub func Inline(text: str): Vector<Span>:
     ret spans
 end
 
-pub func Segments(text: str): Vector<Segment>:
+pub func Segments(text: str, table: str): Vector<Segment>:
     mut out := Vector {} as Vector<Segment>
     parts := str.Split(text, "```")
     repeat parts.Len() in i:
         mut piece := parts.Get(i)
         code := i % 2 == 1
+        mut lang := ""
         if code:
             end_of_line := piece.Find("\n")
             if end_of_line >= 0:
+                lang = str.Lower(str.Trim(piece.Substr(0, end_of_line)))
                 piece = piece.Substr(end_of_line + 1, piece.Len() - end_of_line - 1)
             end
         end
         if code:
             piece = str.Trim(piece)
             if piece.Len() > 0:
-                out.Push(Segment { key = out.Len(), code = true, text = piece })
+                out.Push(code_segment(out.Len(), lang, piece, table))
             end
         else:
             each line in str.Split(piece, "\n"):
@@ -427,6 +507,19 @@ pub func Restore(): Session:
             json.UnmarshalLenient(saved, session)
         catch _broken:
             session = Session {}
+        end
+    end
+    if session.messages.Len() == 0 and saved.Find("\"msgs\"") >= 0:
+        mut earlier := Earlier {}
+        try:
+            json.UnmarshalLenient(saved, earlier)
+        catch _unreadable:
+            earlier = Earlier {}
+        end
+        each i, old in earlier.msgs:
+            session.messages.Push(
+                Message { key = i + 1, mine = old.role == "user", text = str.Clone(old.text) }
+            )
         end
     end
     ret session

@@ -102,6 +102,25 @@ build two
 summary two
 run two
 
+mkdir -p wider
+cat >wider/main.salam <<'EOF2'
+import str
+import encoding.json
+import cachedemo
+
+struct Local:
+    pub n: int = 7
+end
+
+func main:
+    local := Local {}
+    println "wider", str.Upper("ok"), cachedemo.Greeting(), cachedemo.Flavor(), local.n, json.Minify("[ 1 ]")
+end
+EOF2
+build wider
+summary wider
+run wider
+
 echo "== a changed package source"
 pkg v2
 prog three

@@ -15,6 +15,7 @@ package ui
 
 import str
 import math
+import mem
 import image
 import os
 import gui.paint
@@ -112,6 +113,19 @@ func _option_value(opt: int): str:
     ret r
 end
 
+func _intern(s: str): str:
+    if s.Len() == 0:
+        ret ""
+    end
+    if _e.interned.Has(s):
+        r := _e.interned.Get(s)
+        _sfree(s)
+        ret r
+    end
+    _e.interned.Put(s, s)
+    ret s
+end
+
 func _control_value(node: int): str:
     c := _e.ctl[node]
     if c.has_value:
@@ -130,7 +144,10 @@ func _control_value(node: int): str:
         _option_nodes(node, opts)
         i := _select_index(node)
         if i >= 0 and i < opts.Len():
-            ret _option_value(opts[i])
+            if _has_attr(_e.dom, opts[i], "value"):
+                ret _attr(_e.dom, opts[i], "value")
+            end
+            ret _intern(_option_value(opts[i]))
         end
         ret ""
     end
@@ -458,11 +475,25 @@ func _line_move(node: int, off: int, dir: int, edge: bool): int:
 end
 
 func _set_value(node: int, v: str):
+    _adopt_value(node, str.Clone(v))
+end
+
+func _adopt_value(node: int, v: str):
     mut c := _e.ctl.Ref(node)
     old := c.value
-    c.value = str.Clone(v)
+    c.value = v
     c.has_value = true
     _sfree(old)
+end
+
+func _splice(v: str, a: int, b: int, ins: str): str:
+    n := ins.Len()
+    rest := v.Len() - b
+    out := mem.MustAllocateZeroed((a + n + rest + 1) as u64)
+    mem.Copy(out, v as void*, a as u64)
+    mem.Copy(((out as i64) + (a as i64)) as void*, ins as void*, n as u64)
+    mem.Copy(((out as i64) + ((a + n) as i64)) as void*, (((v as void*) as i64) + (b as i64)) as void*, rest as u64)
+    ret out as str
 end
 
 func _push_undo(node: int):
@@ -511,16 +542,21 @@ func _grapheme_step(node: int, off: int, forward: bool, word: bool): int:
 end
 
 func _replace_selection(node: int, text: str):
+    if _e.dom.nodes[node].k == _K_INPUT:
+        one := str.Replace(text, "\n", "")
+        _insert_selection(node, one)
+        mem.Free(one as void*)
+    else:
+        _insert_selection(node, text)
+    end
+end
+
+func _insert_selection(node: int, ins: str):
     v := _control_value(node)
     c := _e.ctl[node]
     a := math.MaxI(0, math.MinI(math.MinI(c.caret, c.anchor), v.Len()))
     b := math.MinI(v.Len(), math.MaxI(c.caret, c.anchor))
-    mut ins := text
-    if _e.dom.nodes[node].k == _K_INPUT:
-        ins = str.Replace(text, "\n", "")
-    end
-    nv := v.Substr(0, a) + ins + v.Substr(b, v.Len() - b)
-    _set_value(node, nv)
+    _adopt_value(node, _splice(v, a, b, ins))
     mut cc := _e.ctl.Ref(node)
     cc.caret = a + ins.Len()
     cc.anchor = cc.caret

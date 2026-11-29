@@ -22,6 +22,7 @@ import sync
 import encoding.markdown
 
 include strings "strings.salam"
+include scrap "scrap.salam"
 include highlight "highlight.salam"
 include find "find.salam"
 include markup "markup.salam"
@@ -264,12 +265,24 @@ func load_sources(folder: str):
 end
 
 func api_of(site: Site, pkg: Source): signature.Api:
-    ret signature.Load(site.api + "/" + pkg.slug + ".json")
+    path := site.api + "/" + pkg.slug + ".json"
+    ret signature.Load(path)
+end
+
+func localized(): bool:
+    alias := T("stdref.alias")
+    ret alias.Len() > 0
 end
 
 func leaf_of(dotted: str): str:
     parts := str.Split(dotted, ".")
     ret str.Clone(parts.Get(parts.Len() - 1))
+end
+
+func put_shared(owner: str, name: str, shown: str, local: str):
+    key := owner + "." + name
+    value := shown + "." + local
+    SHARED.Put(str.Clone(key), str.Clone(value))
 end
 
 func load_shared(site: Site, alias: str):
@@ -290,11 +303,12 @@ func load_shared(site: Site, alias: str):
             if local.Len() == 0:
                 continue
             end
-            SHARED.Put(leaf + "." + d.n, name + "." + local)
+            put_shared(leaf, d.n, name, local)
             if full != leaf and imported.Len() > 0:
-                SHARED.Put(full + "." + d.n, imported + "." + local)
+                put_shared(full, d.n, imported, local)
             end
         end
+        signature.Drop(api)
     end
 end
 
@@ -363,26 +377,45 @@ end
 func example_folder(w: Work, stem: str): str:
     root := w.site.content + "/" + w.site.lang
     shared := root + "/examples"
-    if fs.Exists(shared + "/" + stem + ".salam"):
-        ret shared
+    if has_file(shared, stem, ".salam"):
+        ret str.Clone(shared)
     end
     ret root + "/std-examples/" + w.pkg.slug
 end
 
+func has_file(folder: str, stem: str, suffix: str): bool:
+    path := folder + "/" + stem + suffix
+    found := fs.Exists(path)
+    scrap.Text(path)
+    ret found
+end
+
 func has_example(w: Work, stem: str): bool:
-    ret stem.Len() > 0 and stem.Find("/") < 0 and
-        fs.Exists(example_folder(w, stem) + "/" + stem + ".salam")
+    if stem.Len() == 0 or stem.Find("/") >= 0:
+        ret false
+    end
+    folder := example_folder(w, stem)
+    ret has_file(folder, stem, ".salam")
+end
+
+func text_of_file(folder: str, stem: str, suffix: str): str:
+    path := folder + "/" + stem + suffix
+    source := io.ReadFile(path)
+    trimmed := str.TrimRight(source)
+    scrap.Text(source)
+    scrap.Text(path)
+    ret str.Clone(trimmed)
 end
 
 func example_of(w: Work, stem: str): magazine.Piece:
-    base := example_folder(w, stem) + "/" + stem
-    code := str.TrimRight(io.ReadFile(base + ".salam"))
+    folder := example_folder(w, stem)
+    code := text_of_file(folder, stem, ".salam")
     mut piece := magazine.CodePiece(0, code, "salam")
     piece.name = stem + ".salam"
-    if fs.Exists(base + ".out"):
-        piece.output = str.TrimRight(io.ReadFile(base + ".out"))
-    else fs.Exists(base + ".sample"):
-        piece.output = str.TrimRight(io.ReadFile(base + ".sample"))
+    if has_file(folder, stem, ".out"):
+        piece.output = text_of_file(folder, stem, ".out")
+    else has_file(folder, stem, ".sample"):
+        piece.output = text_of_file(folder, stem, ".sample")
     end
     piece.output_label = T("code.output")
     ret piece
@@ -400,17 +433,24 @@ func title_of(spans: Vector<markdown.Span>): str:
     ret out
 end
 
+func plain_code(text: str): magazine.Piece:
+    trimmed := str.TrimRight(text)
+    ret magazine.CodePiece(0, trimmed, "")
+end
+
 func text_pieces(source: str, into &: Vector<magazine.Piece>):
     if source.Find("<p") < 0 and source.Find("<ul") < 0 and source.Find("<pre") < 0:
-        spans := markup.Spans(source)
+        mut spans := markup.Spans(source)
         if spans.Len() > 0:
             into.Push(paragraph(spans))
+        else:
+            spans.Free()
         end
         ret
     end
     each piece in markup.Pieces(source):
         if piece.kind == "code":
-            into.Push(magazine.CodePiece(0, str.TrimRight(piece.text), ""))
+            into.Push(plain_code(piece.text))
         else piece.kind == "heading":
             mut heading := piece
             heading.text = title_of(piece.spans)
@@ -421,23 +461,37 @@ func text_pieces(source: str, into &: Vector<magazine.Piece>):
     end
 end
 
+func add_text(source: str, from: int, stop: int, into &: Vector<magazine.Piece>):
+    part := source.Substr(from, stop - from)
+    text_pieces(part, into)
+end
+
+func add_example(w: Work, source: str, from: int, stop: int, into &: Vector<magazine.Piece>):
+    stem := source.Substr(from, stop - from)
+    if has_example(w, stem):
+        into.Push(example_of(w, stem))
+    end
+end
+
 func pieces_of(w: Work, source: str): Vector<magazine.Piece>:
     mut out := Vector {} as Vector<magazine.Piece>
-    mut rest := str.Clone(source)
-    until rest.Find("{{example.") >= 0:
-        at := rest.Find("{{example.")
-        stop := str.IndexFrom(rest, "}}", at)
+    mut done := 0
+    until done < source.Len():
+        at := str.IndexFrom(source, "{{example.", done)
+        if at < 0:
+            break
+        end
+        stop := str.IndexFrom(source, "}}", at)
         if stop < 0:
             break
         end
-        text_pieces(rest.Substr(0, at), out)
-        stem := rest.Substr(at + 10, stop - at - 10)
-        if has_example(w, stem):
-            out.Push(example_of(w, stem))
-        end
-        rest = rest.Substr(stop + 2, rest.Len() - stop - 2)
+        add_text(source, done, at, out)
+        add_example(w, source, at + 10, stop, out)
+        done = stop + 2
     end
-    text_pieces(rest, out)
+    if done < source.Len():
+        add_text(source, done, source.Len(), out)
+    end
     ret out
 end
 
@@ -445,6 +499,20 @@ func append(into &: Vector<magazine.Piece>, more: Vector<magazine.Piece>):
     each piece in more:
         into.Push(piece)
     end
+    mut spent := more
+    spent.Free()
+end
+
+func add_own(w: Work, key: str, into &: Vector<magazine.Piece>):
+    source := own(w.pkg, key)
+    append(into, pieces_of(w, source))
+    scrap.Text(source)
+end
+
+func add_doc(w: Work, name: str, into &: Vector<magazine.Piece>):
+    key := "doc." + name
+    add_own(w, key, into)
+    scrap.Text(key)
 end
 
 func show_example(w &: Work, key: str, anchor: str, into &: Draft):
@@ -474,7 +542,7 @@ func local_name(d: signature.Decl, fallback: str): str:
 end
 
 func translate(w: Work, text: str, name: str, local: str): str:
-    if T("stdref.alias").Len() == 0:
+    if not localized():
         ret str.Clone(text)
     end
     ret signature.Localize(text, name, local, w.aliases)
@@ -482,7 +550,8 @@ end
 
 func signature_of(text: str): magazine.Piece:
     mut piece := magazine.CodePiece(0, text, "salam")
-    piece.side = T("site.dir") == "rtl" ? "rtl" : "ltr"
+    side := T("site.dir")
+    piece.side = side == "rtl" ? "rtl" : "ltr"
     piece.language = ""
     piece.copy_label = ""
     ret piece
@@ -497,7 +566,7 @@ end
 func header_row(keys: str[]): magazine.Row:
     mut line := magazine.Row { header = true }
     each key in keys:
-        if key != "stdref.col_name" or T("stdref.alias").Len() > 0:
+        if key != "stdref.col_name" or localized():
             line.cells.Push(span(T(key), false))
         end
     end
@@ -512,14 +581,23 @@ func member_table(): magazine.Piece:
     ret table
 end
 
+func doc_cell(w: Work, name: str): magazine.Cell:
+    key := "doc." + name
+    source := own(w.pkg, key)
+    spans := markup.Spans(source)
+    scrap.Text(source)
+    scrap.Text(key)
+    ret magazine.Cell { spans = spans }
+end
+
 func member_row(w: Work, local: str, english: str, kind: str, key: str): magazine.Row:
     mut line := magazine.Row {}
-    if T("stdref.alias").Len() > 0:
+    if localized():
         line.cells.Push(span(local, false))
     end
     line.cells.Push(span(english, true))
     line.cells.Push(span(kind, true))
-    line.cells.Push(magazine.Cell { spans = markup.Spans(own(w.pkg, "doc." + key)) })
+    line.cells.Push(doc_cell(w, key))
     ret line
 end
 
@@ -534,13 +612,33 @@ func named(anchor: str, local: str, english: str, method: bool): Draft:
     ret Draft { head = head }
 end
 
+func keep_table(table: magazine.Piece, into &: Vector<magazine.Piece>):
+    if table.rows.Len() > 1:
+        into.Push(table)
+        ret
+    end
+    mut rows := table.rows
+    each row in rows:
+        mut cells := row.cells
+        each cell in cells:
+            mut spans := cell.spans
+            each one in spans:
+                scrap.Text(one.text)
+            end
+            spans.Free()
+        end
+        cells.Free()
+    end
+    rows.Free()
+end
+
 func is_variant(d: signature.Decl): bool:
     ret d.k == "type" and str.Contains(d.s, "Variant<__")
 end
 
 func variant_decl(w: Work, d: signature.Decl, out &: Draft, local: str):
     prefix := "__" + d.n + "__"
-    persian := T("stdref.alias").Len() > 0
+    persian := localized()
     mut parameters := ""
     mut lines := ""
     mut table := member_table()
@@ -572,15 +670,13 @@ func variant_decl(w: Work, d: signature.Decl, out &: Draft, local: str):
                 lines + "\n" + closing
         )
     )
-    append(out.pieces, pieces_of(w, own(w.pkg, "doc." + d.n)))
-    if table.rows.Len() > 1:
-        out.pieces.Push(table)
-    end
+    add_doc(w, d.n, out.pieces)
+    keep_table(table, out.pieces)
 end
 
 func item_decls(w &: Work, d: signature.Decl, into &: Part):
     key := str.Clone(d.n)
-    persian := T("stdref.alias").Len() > 0
+    persian := localized()
     local := local_name(d, key)
     mut out := named(key, local, key, false)
     mut methods := Vector {} as Vector<int>
@@ -610,10 +706,8 @@ func item_decls(w &: Work, d: signature.Decl, into &: Part):
             end
             table.rows.Push(member_row(w, shown, member.n, kind, key + "." + member.n))
         end
-        append(out.pieces, pieces_of(w, own(w.pkg, "doc." + key)))
-        if table.rows.Len() > 1:
-            out.pieces.Push(table)
-        end
+        add_doc(w, key, out.pieces)
+        keep_table(table, out.pieces)
     end
     show_example(w, key, key, out)
     into.decls.Push(out)
@@ -623,7 +717,7 @@ func item_decls(w &: Work, d: signature.Decl, into &: Part):
         shown := local_name(member, member.n)
         mut method := named(full, shown, member.n, true)
         method.pieces.Push(signature_of(translate(w, member.s, member.n, shown)))
-        append(method.pieces, pieces_of(w, own(w.pkg, "doc." + full)))
+        add_doc(w, full, method.pieces)
         show_example(w, full, full, method)
         into.decls.Push(method)
     end
@@ -644,7 +738,7 @@ end
 
 func group_decl(w &: Work, prefix: str, into &: Part):
     key := "group." + prefix
-    persian := T("stdref.alias").Len() > 0
+    persian := localized()
     title := own(w.pkg, key + ".title")
     head := Decl {
         anchor = str.Clone(prefix),
@@ -652,7 +746,7 @@ func group_decl(w &: Work, prefix: str, into &: Part):
         english = title.Len() > 0 ? prefix + "…" : ""
     }
     mut out := Draft { head = head }
-    append(out.pieces, pieces_of(w, own(w.pkg, key)))
+    add_own(w, key, out.pieces)
     mut table := magazine.Piece { kind = "table" }
     table.rows.Push(header_row(["stdref.col_name", "stdref.col_en", "stdref.col_value"]))
     each d in w.api.decls:
@@ -755,6 +849,13 @@ func import_of(line: str): magazine.Piece:
     ret piece
 end
 
+func release(w &: Work):
+    w.aliases.Free()
+    w.shown.Free()
+    w.groups.Free()
+    signature.Drop(w.api)
+end
+
 func build(site: Site, at: int): Page:
     pkg := SOURCES.Get(at)
     item := ITEMS.Get(at)
@@ -796,13 +897,18 @@ func build(site: Site, at: int): Page:
         param_note = T("stdref.param_note")
     }
     mut page := Page {}
-    each piece in pieces_of(w, own(pkg, "pkg.intro")):
+    intro_source := own(pkg, "pkg.intro")
+    mut intro := pieces_of(w, intro_source)
+    each piece in intro:
         out.intro.Push(keep(page, piece))
         if piece.kind == "heading" and piece.level == 2 and piece.anchor.Len() > 0:
             out.toc.Push(Entry { href = "#" + piece.anchor, title = str.Clone(piece.text) })
         end
     end
-    each part in parts_of(w):
+    intro.Free()
+    scrap.Text(intro_source)
+    mut parts := parts_of(w)
+    each part in parts:
         mut section := Section { id = str.Clone(part.id), title = str.Clone(part.title) }
         each draft in part.decls:
             mut head := draft.head
@@ -810,10 +916,16 @@ func build(site: Site, at: int): Page:
                 head.parts.Push(keep(page, piece))
             end
             section.decls.Push(head)
+            mut spent := draft.pieces
+            spent.Free()
         end
         out.toc.Push(Entry { href = "#" + section.id, title = str.Clone(section.title) })
         out.sections.Push(section)
+        mut drafts := part.decls
+        drafts.Free()
     end
+    parts.Free()
+    release(w)
     if at > 0:
         out.has_previous = true
         out.previous = ITEMS.Get(at - 1)

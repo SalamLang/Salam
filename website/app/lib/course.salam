@@ -25,6 +25,7 @@ import sync
 include words "words.salam"
 include magazine "magazine.salam"
 include highlight "highlight.salam"
+include scrap "scrap.salam"
 
 mut LOCK := sync.NewMutex()
 mut ITEMS := Vector {} as Vector<Item>
@@ -105,10 +106,21 @@ func T(key: str): str:
     ret words.Get(key)
 end
 
+func keep_head(head &: HashMap<str, str>, line: str):
+    at := line.Find(": ")
+    if at > 0:
+        key := line.Substr(0, at)
+        rest := line.Substr(at + 2, line.Len() - at - 2)
+        trimmed := str.Trim(rest)
+        head.Put(str.Clone(key), str.Clone(trimmed))
+    end
+end
+
 func head_of(source: str): HashMap<str, str>:
     mut head := HashMap {} as HashMap<str, str>
     mut open := 0
-    each line in str.Split(source, "\n"):
+    lines := str.Split(source, "\n")
+    each line in lines:
         if line == "---":
             open++
             if open == 2:
@@ -116,14 +128,14 @@ func head_of(source: str): HashMap<str, str>:
             end
             continue
         end
-        at := line.Find(": ")
-        if open == 1 and at > 0:
-            head.Put(
-                str.Clone(line.Substr(0, at)),
-                str.Clone(str.Trim(line.Substr(at + 2, line.Len() - at - 2)))
-            )
+        if open == 1:
+            keep_head(head, line)
         end
     end
+    each one in lines:
+        scrap.Text(one)
+    end
+    lines.Free()
     ret head
 end
 
@@ -159,6 +171,28 @@ func sorted(names: Vector<str>): Vector<str>:
     ret out
 end
 
+func read_item(folder: str, name: str):
+    stem := str.TrimSuffix(name, ".md")
+    at := stem.Find("-")
+    base := stem.Substr(at + 1, stem.Len() - at - 1)
+    slug := slug_of(base)
+    path := folder + "/" + name
+    source := io.ReadFile(path)
+    head := head_of(source)
+    FILES.Push(str.Clone(path))
+    ITEMS.Push(
+        Item {
+            slug = str.Clone(slug),
+            legacy = str.Clone(base),
+            href = "/learn/" + slug + "/",
+            number = digits(ITEMS.Len() + 1),
+            title = value(head, "title"),
+            summary = value(head, "summary"),
+            part = value(head, "part")
+        }
+    )
+end
+
 func read_items(root: str):
     folder := root + "/learn"
     mut names := Vector {} as Vector<str>
@@ -168,23 +202,7 @@ func read_items(root: str):
         end
     end
     each name in sorted(names):
-        stem := str.TrimSuffix(name, ".md")
-        at := stem.Find("-")
-        base := stem.Substr(at + 1, stem.Len() - at - 1)
-        slug := slug_of(base)
-        head := head_of(io.ReadFile(folder + "/" + name))
-        FILES.Push(folder + "/" + name)
-        ITEMS.Push(
-            Item {
-                slug = str.Clone(slug),
-                legacy = str.Clone(base),
-                href = "/learn/" + slug + "/",
-                number = digits(ITEMS.Len() + 1),
-                title = value(head, "title"),
-                summary = value(head, "summary"),
-                part = value(head, "part")
-            }
-        )
+        read_item(folder, name)
     end
 end
 
@@ -283,23 +301,38 @@ end
 
 func add_preview(piece &: magazine.Piece, lang: str, name: str):
     file := lang + "-" + name + ".html"
-    path := preview_folder() + "/" + file
+    folder := preview_folder()
+    path := folder + "/" + file
     if not fs.Exists(path):
         ret
     end
+    page := io.ReadFile(path)
     piece.preview = "/previews/" + file
     piece.preview_label = T("code.preview")
-    piece.preview_height = str.Contains(io.ReadFile(path), "<dialog") ? 440 : 320
+    piece.preview_height = str.Contains(page, "<dialog") ? 440 : 320
+end
+
+func text_of_file(base: str, suffix: str): str:
+    path := base + suffix
+    source := io.ReadFile(path)
+    trimmed := str.TrimRight(source)
+    ret str.Clone(trimmed)
+end
+
+func has_file(base: str, suffix: str): bool:
+    path := base + suffix
+    ret fs.Exists(path)
 end
 
 func example_piece(root: str, lang: str, key: int, name: str): magazine.Piece:
     base := root + "/examples/" + name
-    mut piece := magazine.CodePiece(key, str.TrimRight(io.ReadFile(base + ".salam")), "salam")
+    code := text_of_file(base, ".salam")
+    mut piece := magazine.CodePiece(key, code, "salam")
     piece.name = name + ".salam"
-    if fs.Exists(base + ".out"):
-        piece.output = str.TrimRight(io.ReadFile(base + ".out"))
-    else fs.Exists(base + ".sample"):
-        piece.output = str.TrimRight(io.ReadFile(base + ".sample"))
+    if has_file(base, ".out"):
+        piece.output = text_of_file(base, ".out")
+    else has_file(base, ".sample"):
+        piece.output = text_of_file(base, ".sample")
     end
     piece.output_label = T("code.output")
     if piece.output == "":
@@ -340,11 +373,19 @@ func missing(): Lesson:
     }
 end
 
+func meta_line(item: Item): str:
+    word := T("learn.lesson_word")
+    of_word := T("learn.of_word")
+    total := digits(ITEMS.Len())
+    ret word + " " + item.number + " " + of_word + " " + total + " · " + item.part
+end
+
 func build_lesson(root: str, lang: str, at: int): Lesson:
     item := ITEMS.Get(at)
     source := io.ReadFile(FILES.Get(at))
     head := head_of(source)
     blocks := markdown.ToBlocks(source)
+    lead := value(head, "lead")
     mut lesson := Lesson {
         found = true,
         title = str.Clone(item.title),
@@ -358,9 +399,8 @@ func build_lesson(root: str, lang: str, at: int): Lesson:
         home_label = T("nav.home"),
         learn_label = T("nav.learn"),
         breadcrumb_label = T("learn.breadcrumb"),
-        meta = T("learn.lesson_word") + " " + item.number + " " + T("learn.of_word") + " " +
-            digits(ITEMS.Len()) + " · " + item.part,
-        lead = inline_spans(value(head, "lead")),
+        meta = meta_line(item),
+        lead = inline_spans(lead),
         toc_title = T("learn.toc"),
         pieces = lesson_pieces(root, lang, blocks),
         steps_label = T("learn.steps_label"),
@@ -378,6 +418,11 @@ func build_lesson(root: str, lang: str, at: int): Lesson:
             lesson.toc.Push(Anchor { href = "#" + block.id, title = str.Clone(block.text) })
         end
     end
+    each block in blocks:
+        scrap.Text(block.text)
+    end
+    blocks.Free()
+    head.Free()
     ret lesson
 end
 
@@ -411,10 +456,16 @@ pub func LoadLesson(root: str, lang: str, path: str): Lesson:
 end
 
 pub func IsIndex(path: str): bool:
-    ret str.TrimSuffix(path, "/") == "/learn"
+    trimmed := str.TrimSuffix(path, "/")
+    ret trimmed == "/learn"
 end
 
 pub func IsCurrent(path: str, item: Item): bool:
-    here := str.TrimSuffix(path, "/") + "/"
-    ret here == item.href or here == "/learn/" + item.legacy + "/"
+    trimmed := str.TrimSuffix(path, "/")
+    here := trimmed + "/"
+    if here == item.href:
+        ret true
+    end
+    legacy := "/learn/" + item.legacy + "/"
+    ret here == legacy
 end

@@ -56,8 +56,8 @@ that is not listed here is not published, even when an older release had it.
 
 Installing needs no download page: Linux and macOS
 `{ curl -fsSL https://raw.githubusercontent.com/SalamLang/Salam/refs/heads/main/install.sh || wget -qO- https://raw.githubusercontent.com/SalamLang/Salam/refs/heads/main/install.sh; } | sh`,
-Windows PowerShell
-`irm https://raw.githubusercontent.com/SalamLang/Salam/refs/heads/main/install.ps1 | iex`.
+Windows, in Command Prompt or PowerShell:
+`powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/SalamLang/Salam/refs/heads/main/install.ps1 | iex"`.
 
 ## What Salam can do, and where to look
 

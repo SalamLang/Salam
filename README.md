@@ -114,38 +114,35 @@ installer script itself on the first line above, which is fetched from
 raw.githubusercontent.com. Where that is blocked too, fetch
 `https://cdn.salamlang.ir/install.sh` (or `install.ps1`) instead.
 
-**Windows** (PowerShell):
+**Windows** (Command Prompt or PowerShell, the same line works in both):
 
-```powershell
-irm https://raw.githubusercontent.com/SalamLang/Salam/refs/heads/main/install.ps1 | iex
+```bat
+powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/SalamLang/Salam/refs/heads/main/install.ps1 | iex"
 ```
 
 > Got `Could not create SSL/TLS secure channel`? That's PowerShell's default
 > protocol list missing TLS 1.2, common on older Windows Server builds.
-> Enable it for the session first, then retry:
+> Enable it as part of the command:
 >
-> ```powershell
-> [Net.ServicePointManager]::SecurityProtocol = 3072 -bor [Net.ServicePointManager]::SecurityProtocol
-> irm https://raw.githubusercontent.com/SalamLang/Salam/refs/heads/main/install.ps1 | iex
+> ```bat
+> powershell -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol = 3072; irm https://raw.githubusercontent.com/SalamLang/Salam/refs/heads/main/install.ps1 | iex"
 > ```
 >
-> Still failing? Skip PowerShell entirely and use the `cmd.exe` installer
+> Still failing? Skip PowerShell's downloader and use the `cmd.exe` installer
 > below - it goes through Windows' own `curl.exe`/`certutil`, which
 > negotiate TLS independently of .NET.
 
-To pass options, wrap the fetched script instead of piping it - a bare
-`irm ... 0.7.1 | iex` does not work, since that "0.7.1" is parsed as an
+To pass options, run the fetched script as a script block instead of piping it -
+a bare `irm ... 0.7.1 | iex` does not work, since that "0.7.1" is parsed as an
 argument to `Invoke-RestMethod`, not to the installer:
 
-```powershell
-iex "& { $(irm https://raw.githubusercontent.com/SalamLang/Salam/refs/heads/main/install.ps1) } --dir C:\Tools\Salam --version 0.7.1"
+```bat
+powershell -NoProfile -ExecutionPolicy Bypass -Command "& ([scriptblock]::Create((irm https://raw.githubusercontent.com/SalamLang/Salam/refs/heads/main/install.ps1))) --dir C:\Tools\Salam --version 0.7.1"
 ```
 
-Or set the matching environment variable before the plain piped form instead:
-
-```powershell
-$env:SALAM_VERSION = "0.7.1"; irm https://raw.githubusercontent.com/SalamLang/Salam/refs/heads/main/install.ps1 | iex
-```
+Or set the matching environment variable first, in PowerShell with
+`$env:SALAM_VERSION = "0.7.1"` or in Command Prompt with
+`set SALAM_VERSION=0.7.1`, and then run the plain command above.
 
 Or from `cmd.exe`:
 

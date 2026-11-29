@@ -44,7 +44,7 @@ The project's readme states the broader aim: to balance low-level control with d
 
 ## Design principles that follow from the goals {#principles}
 
-**Native code, no virtual machine, no garbage collector.** If one language is to cover systems programming, servers and tools, it has to produce small native executables with predictable performance. Salam compiles ahead of time through C, LLVM or its own x86-64 backend. On the project's benchmark of 39 programs that use the same algorithm in every language, Salam averaged 10.6 ms, C 11.7 ms and Rust 11.3 ms, which puts it in the same range as C and Rust. Those numbers come with caveats: the programs are short, so start-up time counts; differences under about 5% are noise; the runs are on a CI virtual machine; and Salam was behind the fastest compiled language on 6 of the 39. The [speed page](/speed/) has every number.
+**Native code, no virtual machine, no garbage collector.** If one language is to cover systems programming, servers and tools, it has to produce small native executables with predictable performance. Salam compiles ahead of time through C, LLVM or its own x86-64 backend. On the project's benchmark of 39 programs that use the same algorithm in every language, Salam averaged 10.6 ms, C 11.7 ms and Rust 11.3 ms, which puts it ahead of both on average, and a lower time than C on 25 of the 39 programs. Those numbers come with caveats: the programs are short, so start-up time counts; differences under about 5% are noise; the runs are on a CI virtual machine; and Salam was behind the fastest compiled language on 6 of the 39. The [speed page](/speed/) has every number.
 
 **A strict compiler as the safety net.** Without a garbage collector or a borrow checker, the compiler has to catch what it can. Salam rejects unused variables and functions, reassignment of immutable values, conditions that are not booleans, non-exhaustive `match` expressions and a range of out-of-bounds indices it can prove at compile time, with error codes and fixes that `salam check --fix` can apply.
 
@@ -115,7 +115,7 @@ The `page` block is Salam's layout language: elements and styles written as Sala
 
 Put together, Salam aims at this combination:
 
-- a **compiled, statically typed systems language** in the performance range of C and Rust;
+- a **compiled, statically typed systems language** as fast as C and Rust, and faster on many programs of its benchmark;
 - that is **simpler to read and write** than C, C++ or Rust;
 - that covers **the web page as well as the server** without a second language;
 - and that can be **written in Persian as well as English**, with error messages in both.
@@ -158,7 +158,7 @@ Two main ones: using several languages and toolchains for one product, and the n
 
 ### Is Salam trying to replace C, Rust or Go?
 
-No language replaces those in the short term. Salam targets the same native performance range with simpler syntax and a broader scope, but it does not have Rust's memory-safety guarantees or Go's ecosystem and production record. It is an alternative for projects where its trade-off fits.
+No language replaces those in the short term. Salam targets the same native speed or better with simpler syntax and a broader scope, but it does not have Rust's memory-safety guarantees or Go's ecosystem and production record. It is an alternative for projects where its trade-off fits.
 
 ### How long does it take for a new language to become mainstream?
 

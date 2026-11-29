@@ -60,20 +60,19 @@ installer script itself on the first line above, which is fetched from
 raw.githubusercontent.com. Where that is blocked too, fetch
 `https://cdn.salamlang.ir/install.sh` (or `install.ps1`) instead.
 
-**Windows** (PowerShell):
+**Windows** (Command Prompt or PowerShell, the same line works in both):
 
-```powershell
-irm https://raw.githubusercontent.com/SalamLang/Salam/refs/heads/main/install.ps1 -OutFile "$env:TEMP\salam-install.ps1"; powershell -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\salam-install.ps1"
+```bat
+powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/SalamLang/Salam/refs/heads/main/install.ps1 | iex"
 ```
 
 Getting `Could not create SSL/TLS secure channel` from that `irm` call? That
 happens when PowerShell's default protocol list doesn't include TLS 1.2,
 which is common on older Windows Server builds even though the OS itself
-supports it. Enable it for the session first, then retry:
+supports it. Enable it as part of the command:
 
-```powershell
-[Net.ServicePointManager]::SecurityProtocol = 3072 -bor [Net.ServicePointManager]::SecurityProtocol
-irm https://raw.githubusercontent.com/SalamLang/Salam/refs/heads/main/install.ps1 -OutFile "$env:TEMP\salam-install.ps1"; powershell -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\salam-install.ps1"
+```bat
+powershell -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol = 3072; irm https://raw.githubusercontent.com/SalamLang/Salam/refs/heads/main/install.ps1 | iex"
 ```
 
 If that still fails, use the `cmd.exe` installer below instead - `curl.exe`
@@ -94,7 +93,13 @@ installs somewhere else, `--version X.Y.Z` picks an exact release, and
 (Linux, macOS and the BSDs use `install.sh`, and the error prints the command), and
 `--platform` names the exact release file (`windows-x86_64`, `windows-i686`,
 `windows-arm64`). `SALAM_OS`, `SALAM_ARCH` and `SALAM_PLATFORM` do the same for the
-piped form, for example `$env:SALAM_ARCH = "i686"` before `irm ... | iex`.
+command above: set one first, with `$env:SALAM_ARCH = "i686"` in PowerShell or
+`set SALAM_ARCH=i686` in Command Prompt. Options go to the PowerShell installer
+like this:
+
+```bat
+powershell -NoProfile -ExecutionPolicy Bypass -Command "& ([scriptblock]::Create((irm https://raw.githubusercontent.com/SalamLang/Salam/refs/heads/main/install.ps1))) --arch i686"
+```
 
 On Windows 7 and 8, where `curl.exe` and `irm` do not exist yet, bootstrap
 with `certutil` instead:

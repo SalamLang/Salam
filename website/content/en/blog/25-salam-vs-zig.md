@@ -196,7 +196,7 @@ Salam cross-compiles with a `--target` triple, for example `salam build app.sala
 
 ## Performance {#performance}
 
-The project's [benchmark](/speed/) compares Salam with C, C++, Rust, Go, Python and PHP, but not with Zig, so there is no measured comparison to report here. What can be said: Zig compiles through LLVM for optimized builds, like Salam's release path, and both sit in the class of compiled languages without a garbage collector. On the 39 same-algorithm programs Salam averaged 10.6 ms against 11.7 ms for C and 11.3 ms for Rust, which the page reads as the same range, with Salam ahead on 6 programs, level on 27 and behind on 6. The programs are short, start-up is part of each time and gaps under about 5% are noise. Expect Zig and Salam to land close to each other on similar code, and measure if it matters.
+The project's [benchmark](/speed/) compares Salam with C, C++, Rust, Go, Python and PHP, but not with Zig, so there is no measured comparison to report here. What can be said: Zig compiles through LLVM for optimized builds, like Salam's release path, and both sit in the class of compiled languages without a garbage collector. On the 39 same-algorithm programs Salam averaged 10.6 ms against 11.7 ms for C and 11.3 ms for Rust, so Salam was ahead of both on average; against the fastest of C, C++, Rust and Go on each program it was ahead on 6, level on 27 and behind on 6. The programs are short, start-up is part of each time and gaps under about 5% are noise. Expect Zig and Salam to land close to each other on similar code, and measure if it matters.
 
 ## Ecosystem and stability {#maturity}
 

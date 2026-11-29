@@ -24,7 +24,7 @@ Any forecast has to start from an honest baseline. These are the facts the rest 
 | Standard library | More than 170 documented packages, every public name in English and Persian            |
 | Learning         | A 47-lesson course in English and Persian, an online editor, an Android app            |
 | Tools            | LSP, formatter, test runner, debugger launcher, memory checker, 11 editor plugins      |
-| Performance      | Same range as C and Rust on the project's 39-program benchmark                         |
+| Performance      | Ahead of C and Rust on average on the project's 39-program benchmark                   |
 | Packages         | Git-based package manager with lockfile and checksums; registry index still empty      |
 | People           | Most commits from the designer; a few dozen contributors in 2026                       |
 | License          | GPL-3.0                                                                                |

@@ -170,12 +170,34 @@ setTimeout(() => {
   gutter.setPointerCapture = () => {
     captured = true;
   };
-  const cols = () => split.style.gridTemplateColumns;
+  for (const [name, value] of [
+    ["offsetLeft", 0],
+    ["offsetTop", 0],
+    ["offsetWidth", 1006],
+    ["offsetHeight", 600],
+  ])
+    Object.defineProperty(split, name, { configurable: true, value });
+  Object.defineProperty(gutter, "offsetWidth", {
+    configurable: true,
+    value: 6,
+  });
+  Object.defineProperty(gutter, "offsetHeight", {
+    configurable: true,
+    value: 600,
+  });
+  const cols = () =>
+    split.style.getPropertyValue("--pane-a") +
+    " " +
+    split.style.getPropertyValue("--pane-b");
+  const reset = () => {
+    split.style.removeProperty("--pane-a");
+    split.style.removeProperty("--pane-b");
+  };
   const cleared = () =>
     !gutter.classList.contains("dragging") &&
     !split.classList.contains("resizing");
   const drag = (endWith) => {
-    split.style.gridTemplateColumns = "";
+    reset();
     ptr(gutter, "pointerdown", 500, 1);
     ptr(gutter, "pointermove", 420, 1);
     const during = cols();
@@ -200,7 +222,7 @@ setTimeout(() => {
     const r = drag(end);
     check(
       "the gutter resizes while dragged (" + what + ")",
-      r.during === "420px 6px 1fr",
+      r.during === "417fr 583fr",
       r.during,
     );
     check("the drag classes clear on " + what, r.ended);
@@ -211,23 +233,33 @@ setTimeout(() => {
     );
   }
 
-  split.style.gridTemplateColumns = "";
+  reset();
   ptr(gutter, "pointerdown", 500, 1);
   ptr(gutter, "pointermove", 420, 1);
   ptr(d.body, "pointermove", 250, 1, 2);
   check(
     "a second pointer does not move the split",
-    cols() === "420px 6px 1fr",
+    cols() === "417fr 583fr",
     cols(),
   );
   ptr(d.body, "pointerup", 250, 0, 2);
   ptr(d.body, "pointercancel", 250, 0, 2);
   check("a second pointer does not end the drag", !cleared());
   ptr(gutter, "pointermove", 400, 1);
-  check("the first pointer still drags", cols() === "400px 6px 1fr", cols());
+  check("the first pointer still drags", cols() === "397fr 603fr", cols());
   ptr(gutter, "pointerup", 400, 0);
   check("the first pointer ends the drag", cleared());
   check("the gutter captures the pointer", captured);
+  check(
+    "the drag sets no inline grid template",
+    split.style.gridTemplateColumns === "" &&
+      split.style.gridTemplateRows === "",
+    split.getAttribute("style"),
+  );
+  gutter.dispatchEvent(
+    new dom.window.MouseEvent("dblclick", { bubbles: true }),
+  );
+  check("a double click resets the split", cols() === " ", cols());
 
   check(
     "no script errors after clicks",

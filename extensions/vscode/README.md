@@ -27,8 +27,8 @@ The extension calls the `salam` compiler for its run and build commands. Install
 # Linux / macOS
 curl -fsSL https://raw.githubusercontent.com/SalamLang/Salam/main/install.sh | sh
 
-# Windows (PowerShell)
-irm https://raw.githubusercontent.com/SalamLang/Salam/main/install.ps1 | iex
+# Windows (Command Prompt or PowerShell)
+powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/SalamLang/Salam/main/install.ps1 | iex"
 ```
 
 If `salam` is not on your `PATH`, set `salam.compilerPath` to its absolute location.

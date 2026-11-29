@@ -19,9 +19,11 @@ import encoding.json
 import calendar
 import str
 import time
+import db.mysql
 
 include aistore "store.salam"
 include aiweb "web.salam"
+include aiua "ua.salam"
 
 const BODY_MAX := 16000
 const NAME_MIN := 2
@@ -33,6 +35,14 @@ const MIN_AGE := 4
 const MAX_AGE := 100
 const YEAR_SECONDS := 31556952
 const JALALI_SHIFT := 621
+const AGENT_MAX := 512
+const ACCEPT_MAX := 200
+const CLIENT_MAX := 4000
+const CLIENT_VALUE_MAX := 200
+const CLIENT_KEYS := "screen|viewport|pixel_ratio|language|languages|timezone|platform|cores|memory|touch_points|referrer"
+const PAGE_ROWS := 50
+const EXPORT_ROWS := 20000
+const COLUMNS := "id, role, first_name, last_name, province, city, mobile, calendar, birth_year, birth_month, birth_day, birth_year_gregorian, email, teaching_experience, coding_experience, intro, lang, ip, created, agent, accept_language, hints, device, client_info"
 const PROVINCES := "|تهران|اصفهان|آذربایجان شرقی|آذربایجان غربی|اردبیل|البرز|ایلام|بوشهر|چهارمحال و بختیاری|خراسان جنوبی|خراسان رضوی|خراسان شمالی|خوزستان|زنجان|سمنان|سیستان و بلوچستان|فارس|قزوین|قم|کردستان|کرمان|کرمانشاه|کهگیلویه و بویراحمد|گلستان|گیلان|لرستان|مازندران|مرکزی|هرمزگان|همدان|یزد|"
 const LEVELS := "|none|under1|1to3|3to5|over5|"
 
@@ -55,6 +65,11 @@ struct Entry:
     pub coding: str = ""
     pub intro: str = ""
     pub lang: str = ""
+    pub agent: str = ""
+    pub accept: str = ""
+    pub hints: str = ""
+    pub device: str = ""
+    pub client: str = ""
 end
 
 func one(v: str): Vector<str>:
@@ -232,6 +247,30 @@ func read_entry(body: str, e &: Entry): str:
     ret ""
 end
 
+func client_details(raw: str): str:
+    if raw.Len() == 0 or raw.Len() > CLIENT_MAX:
+        ret ""
+    end
+    mut m := Vector {} as Vector<str>
+    each name in str.Split(CLIENT_KEYS, "|"):
+        value := str.CharSubstr(one_line(json.Get(raw, name)), 0, CLIENT_VALUE_MAX)
+        if value.Len() > 0:
+            m.Push(json.Member(name, value))
+        end
+    end
+    ret m.Len() > 0 ? json.Object(m) : ""
+end
+
+func read_device(ctx: i64, body: str, e &: Entry):
+    ua := str.Trim(http.Header(ctx, "User-Agent"))
+    e.agent = str.CharSubstr(ua, 0, AGENT_MAX)
+    e.accept = str.CharSubstr(str.Trim(http.Header(ctx, "Accept-Language")), 0, ACCEPT_MAX)
+    found := aiweb.ClientDevice(ctx, ua)
+    e.hints = found.Get(0)
+    e.device = found.Get(1)
+    e.client = client_details(json.Get(body, "client_info"))
+end
+
 func allow(ctx: i64):
     origin := http.Header(ctx, "Origin")
     if origin.Len() > 0 and ORIGINS.Find("," + origin + ",") >= 0:
@@ -289,6 +328,11 @@ func save(e: Entry, ip: str): int:
     row.Push(e.lang)
     row.Push(ip)
     row.Push(str.FromInt(aistore.Now() as int))
+    row.Push(e.agent)
+    row.Push(e.accept)
+    row.Push(e.hints)
+    row.Push(e.device)
+    row.Push(e.client)
     aistore.Lock()
     defer aistore.Unlock()
     recent := aistore.OneText(
@@ -305,7 +349,7 @@ func save(e: Entry, ip: str): int:
         ret 409
     end
     ok := aistore.Run(
-        "INSERT INTO registrations (role, first_name, last_name, province, city, mobile, calendar, birth_year, birth_month, birth_day, birth_year_gregorian, email, teaching_experience, coding_experience, intro, lang, ip, created) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+        "INSERT INTO registrations (role, first_name, last_name, province, city, mobile, calendar, birth_year, birth_month, birth_day, birth_year_gregorian, email, teaching_experience, coding_experience, intro, lang, ip, created, agent, accept_language, hints, device, client_info) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
         row
     )
     ret ok ? 201 : 500
@@ -327,6 +371,7 @@ func register(ctx: i64):
         refuse(ctx, 400, "invalid", bad)
         ret
     end
+    read_device(ctx, body, e)
     status := save(e, str.CharSubstr(aiweb.ClientIp(ctx), 0, 64))
     if status == 201:
         answer(ctx, 201, `{"ok": true}`)
@@ -339,6 +384,141 @@ func register(ctx: i64):
     end
 end
 
+func number(text: str): str:
+    ret text.Len() == 0 ? "0" : text
+end
+
+func row_json(rows: mysql.Result): str:
+    mut m := Vector {} as Vector<str>
+    names := str.Split(COLUMNS, ", ")
+    repeat 19 in i:
+        name := names.Get(i)
+        value := aistore.Text(rows, i)
+        if name == "id" or name == "created" or str.StartsWith(name, "birth_"):
+            m.Push(json.MemberRaw(name, number(value)))
+        else:
+            m.Push(json.Member(name, value))
+        end
+    end
+    agent := aistore.Text(rows, 19)
+    info := aiua.Resolve(aistore.Text(rows, 22), agent, aiua.HintsFrom(aistore.Text(rows, 21)))
+    m.Push(json.Member("agent", agent))
+    m.Push(json.Member("accept_language", aistore.Text(rows, 20)))
+    m.Push(json.Member("os_label", aiua.OsLabel(info)))
+    m.Push(json.Member("browser_label", aiua.BrowserLabel(info)))
+    m.Push(json.Member("device_kind", info.kind))
+    m.Push(json.Member("device_model", info.model))
+    m.Push(json.Member("engine", info.engine))
+    m.Push(json.Member("arch", info.arch))
+    client := aistore.Text(rows, 23)
+    m.Push(json.MemberRaw("client", str.StartsWith(client, "{") ? client : "{}"))
+    ret json.Object(m)
+end
+
+func escape_like(text: str): str:
+    mut s := str.Replace(text, "\\", "\\\\")
+    s = str.Replace(str.Replace(s, "%", "\\%"), "_", "\\_")
+    ret "%" + s + "%"
+end
+
+func provinces_json(): str:
+    mut items := Vector {} as Vector<str>
+    mut rows := aistore.Stmt(
+        "SELECT province, COUNT(*) FROM registrations GROUP BY province ORDER BY COUNT(*) DESC, province",
+        Vector {} as Vector<str>
+    )
+    until aistore.Next(rows):
+        mut m := Vector {} as Vector<str>
+        m.Push(json.Member("name", aistore.Text(rows, 0)))
+        m.Push(json.MemberRaw("count", aistore.Text(rows, 1)))
+        items.Push(json.Object(m))
+    end
+    aistore.Finish(rows)
+    ret json.Array(items)
+end
+
+func list_registrations(ctx: i64):
+    if aiweb.NeedAdmin(ctx) == 0:
+        ret
+    end
+    mut offset := http.Query(ctx, "offset").ToInt()
+    if offset < 0:
+        offset = 0
+    end
+    all := http.Query(ctx, "all") == "1"
+    role := http.Query(ctx, "role")
+    province := http.Query(ctx, "province")
+    search := str.CharSubstr(ascii_digits(one_line(http.Query(ctx, "q"))), 0, NAME_MAX)
+    mut where := "1 = 1"
+    if role == "student" or role == "teacher":
+        where += " AND role = ?1"
+    end
+    if province.Len() > 0:
+        where += " AND province = ?2"
+    end
+    if search.Len() > 0:
+        where += " AND (CONCAT(first_name, ' ', last_name) LIKE ?3 OR mobile LIKE ?3 OR email LIKE ?3 OR city LIKE ?3)"
+    end
+    mut args := one(role)
+    args.Push(province)
+    args.Push(escape_like(search))
+    args.Push(str.FromInt((aistore.Now() - 604800) as int))
+    limit := all ? " LIMIT " + str.FromInt(EXPORT_ROWS) : " LIMIT " + str.FromInt(PAGE_ROWS) +
+        " OFFSET " + str.FromInt(offset)
+    empty := Vector {} as Vector<str>
+    mut items := Vector {} as Vector<str>
+    aistore.Lock()
+    total := number(aistore.OneText("SELECT COUNT(*) FROM registrations WHERE " + where, args))
+    mut stats := Vector {} as Vector<str>
+    stats.Push(
+        json.MemberRaw("all", number(aistore.OneText("SELECT COUNT(*) FROM registrations", empty)))
+    )
+    stats.Push(
+        json.MemberRaw(
+            "students",
+            number(
+                aistore.OneText(
+                    "SELECT COUNT(*) FROM registrations WHERE role = 'student'", empty
+                )
+            )
+        )
+    )
+    stats.Push(
+        json.MemberRaw(
+            "teachers",
+            number(
+                aistore.OneText(
+                    "SELECT COUNT(*) FROM registrations WHERE role = 'teacher'", empty
+                )
+            )
+        )
+    )
+    stats.Push(
+        json.MemberRaw(
+            "week",
+            number(
+                aistore.OneText("SELECT COUNT(*) FROM registrations WHERE created > ?4", args)
+            )
+        )
+    )
+    provinces := provinces_json()
+    mut rows := aistore.Stmt(
+        "SELECT " + COLUMNS + " FROM registrations WHERE " + where + " ORDER BY id DESC" + limit,
+        args
+    )
+    until aistore.Next(rows):
+        items.Push(row_json(rows))
+    end
+    aistore.Finish(rows)
+    aistore.Unlock()
+    mut out := Vector {} as Vector<str>
+    out.Push(json.MemberRaw("registrations", json.Array(items)))
+    out.Push(json.MemberRaw("total", total))
+    out.Push(json.MemberRaw("stats", json.Object(stats)))
+    out.Push(json.MemberRaw("provinces", provinces))
+    aiweb.Reply(ctx, 200, json.Object(out))
+end
+
 pub func Configure(origins: str, per_ip: int):
     ORIGINS = "," + str.Replace(origins, " ", "") + ","
     if per_ip > 0:
@@ -349,4 +529,6 @@ end
 pub func Routes(r &: router.Router):
     router.Post(r, "/registrations", register)
     router.Options(r, "/registrations", preflight)
+    router.Get(r, "/admin/registrations", list_registrations)
+    router.Options(r, "/admin/registrations", aiweb.Preflight)
 end

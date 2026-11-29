@@ -98,7 +98,7 @@ Run these as an administrator. Nothing here is done by the workflow.
 5. Optional: `/opt/salam-site/env`, read by `server-deploy.sh`.
 
    ```sh
-   SITE_MEMORY=768m
+   SITE_MEMORY=2g
    SALAM_SERVER_SECRET=at-least-16-random-characters
    ```
 
@@ -162,12 +162,11 @@ Run these as an administrator. Nothing here is done by the workflow.
    service from a branch that has the change.
 
 6. Watch memory for the first days: `docker stats salam-site-en` and
-   `docker inspect -f '{{.RestartCount}}' salam-site-en`. In a local run the
-   English app used 48 MB after one visit to six kinds of page, 94 MB after 300
-   more visits to the largest package page, and then stayed at 94 MB through 300
-   home page visits and 300 different searches. `docs/design/SERVER.md` lists
-   what the app does not free. The 768 MB limit restarts the container if it is
-   ever reached.
+   `docker inspect -f '{{.RestartCount}}' salam-site-en`. The app keeps every
+   page it has parsed. In a local run, one visit to each of the 338 old English
+   addresses used 690 MB, and two more rounds raised it to 762 MB. A 768 MB
+   limit restarted the live container during such a crawl, so the default limit
+   is now 2 GB. `docs/design/SERVER.md` lists what the app does not free.
 
 ## Phase 2: move the English address
 

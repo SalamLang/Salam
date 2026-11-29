@@ -14,7 +14,7 @@
 #   SITE_EN_ROOT     static fallback of English (default /hosts/en.salamlang.ir)
 #   SITE_FA_ROOT     static fallback of Persian (default /hosts/www.salamlang.ir-site)
 #   SITE_NETWORK     Docker network of nginx (default nginx_default)
-#   SITE_MEMORY      memory limit of each container (default 768m)
+#   SITE_MEMORY      memory limit of each container (default 2g)
 
 set -euo pipefail
 

@@ -176,6 +176,18 @@ func pkg_ident_byte(c: int): bool:
     ret (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or (c >= 48 and c <= 57) or c == 95
 end
 
+func pkg_temp_stem(stem: str): bool:
+    each known in [
+        "ac", "discard", "ea", "eb", "ec", "ei", "el", "ew", "lam", "own", "pb", "te", "tf", "th",
+        "tmp", "tr", "try", "tryerr", "tryval", "tt", "tup", "tv"
+    ]:
+        if str.Equals(stem, known):
+            ret true
+        end
+    end
+    ret false
+end
+
 func pkg_temp_digits(bp: u8*, from: int, stop: int): int:
     if stop - from < 7:
         ret -1
@@ -195,7 +207,10 @@ func pkg_temp_digits(bp: u8*, from: int, stop: int): int:
     until j < stop and bp[j] as int >= 48 and bp[j] as int <= 57:
         j++
     end
-    ret j == stop ? digits : -1
+    if j != stop or not pkg_temp_stem(bytes_str(bp, from + 5, digits - from - 5)):
+        ret -1
+    end
+    ret digits
 end
 
 func pkg_forward_typedef(bp: u8*, from: int, stop: int): int:
@@ -259,6 +274,59 @@ func pkg_hex(h: crypto.Sha256): str:
     ret str.BufStr(sb)
 end
 
+func pkg_literal_end(bp: u8*, from: int, n: int): int:
+    quote := bp[from] as int
+    mut i := from + 1
+    until i < n and bp[i] as int != quote:
+        if bp[i] as int == 92:
+            i++
+        end
+        i++
+    end
+    ret i + 1
+end
+
+func pkg_ident_end(bp: u8*, from: int, n: int): int:
+    mut j := from
+    until j < n and pkg_ident_byte(bp[j] as int):
+        j++
+    end
+    ret j
+end
+
+func pkg_file_scope_temps(bp: u8*, n: int, pinned &: HashMap<str, bool>):
+    mut depth := 0
+    mut i := 0
+    until i < n:
+        if i == 0 or bp[i - 1] as int == 10:
+            past := pkg_forward_typedef(bp, i, n)
+            if past >= 0:
+                i = past
+                continue
+            end
+        end
+        c := bp[i] as int
+        if c == 34 or c == 39:
+            i = pkg_literal_end(bp, i, n)
+            continue
+        end
+        if c == 123:
+            depth++
+        else c == 125:
+            depth--
+        end
+        if not pkg_ident_byte(c):
+            i++
+            continue
+        end
+        j := pkg_ident_end(bp, i, n)
+        if depth <= 0 and pkg_temp_digits(bp, i, j) >= 0:
+            pinned.Put(bytes_str(bp, i, j - i), true)
+        end
+        i = j
+    end
+end
+
 func pkg_source_digest(seed: str, flags: str, text: str): str:
     mut h := crypto.Sha256New()
     pkg_feed(h, seed, 0, str.Len(seed))
@@ -268,6 +336,9 @@ func pkg_source_digest(seed: str, flags: str, text: str): str:
     bp := (text as void*) as u8*
     mut seen := HashMap {} as HashMap<str, int>
     defer seen.Free()
+    mut pinned := HashMap {} as HashMap<str, bool>
+    defer pinned.Free()
+    pkg_file_scope_temps(bp, n, pinned)
     mut done := 0
     mut i := 0
     until i < n:
@@ -282,27 +353,17 @@ func pkg_source_digest(seed: str, flags: str, text: str): str:
         end
         c := bp[i] as int
         if c == 34 or c == 39:
-            i++
-            until i < n and bp[i] as int != c:
-                if bp[i] as int == 92:
-                    i++
-                end
-                i++
-            end
-            i++
+            i = pkg_literal_end(bp, i, n)
             continue
         end
         if not pkg_ident_byte(c):
             i++
             continue
         end
-        mut j := i
-        until j < n and pkg_ident_byte(bp[j] as int):
-            j++
-        end
+        j := pkg_ident_end(bp, i, n)
         digits := pkg_temp_digits(bp, i, j)
-        if digits >= 0:
-            name := bytes_str(bp, i, j - i)
+        name := digits >= 0 ? bytes_str(bp, i, j - i) : ""
+        if digits >= 0 and not pinned.Has(name):
             if not seen.Has(name):
                 seen.Put(name, seen.Size())
             end
@@ -367,6 +428,38 @@ func pkg_store(pc: PkgCache, key: str, obj: str):
         stmp := entry + ".sum" + pkg_temp_suffix()
         wrote := os.WriteFile(stmp, sum) >= 0
         pkg_publish(stmp, entry + ".sum", wrote)
+    end
+end
+
+func pkg_publish_units(
+    pc: PkgCache,
+    opt &: Dr,
+    scratch: str,
+    unit_flags: str,
+    code_flags: str,
+    units: Vector<str>,
+    keys: Vector<str>,
+    objs: Vector<str>
+):
+    mut jobs := Vector {} as Vector<str>
+    defer jobs.Free()
+    mut sizes := Vector {} as Vector<i64>
+    defer sizes.Free()
+    each unit in units:
+        jobs.Push(cc_unit_cmd(opt.cc, " -E -P", scratch, unit_flags, unit, unit + ".i"))
+        sizes.Push(os.FileSize(unit))
+    end
+    expanded_ok := compile_parallel(jobs, sizes) == 0
+    repeat units.Len() in i:
+        again := units.Get(i) + ".i"
+        if expanded_ok and str.Equals(
+            pkg_object_key(pc, opt.cc + code_flags, again), keys.Get(i)
+        ):
+            pkg_store(pc, keys.Get(i), objs.Get(i))
+        end
+        if not opt.keep_temp:
+            _rm := os.Remove(again)
+        end
     end
 end
 

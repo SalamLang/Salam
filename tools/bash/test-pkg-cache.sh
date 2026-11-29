@@ -1,7 +1,8 @@
 #!/bin/sh
 # Tests the user wide package build cache of development builds: reuse across
 # programs, invalidation, the cases that must not use it, damaged and
-# unwritable caches, concurrent builds, the fallback build and cleaning.
+# unwritable caches, concurrent builds, names that look generated, sources
+# that change during a build, the fallback builds and cleaning.
 
 set -u
 
@@ -12,8 +13,8 @@ case "$salam" in /* | [A-Za-z]:*) ;; *) salam="$root/$salam" ;; esac
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT INT TERM
-mkdir -p "$work/lib"
-cp -R "$root/std" "$work/lib/std"
+mkdir -p "$work/lib/std"
+cp -R "$root/std/." "$work/lib/std"
 export SALAM_STD="$work/lib/std"
 export SALAM_CACHE="$work/cache"
 unset SALAM_PKG_CACHE SALAM_BUILD_DIR
@@ -187,9 +188,94 @@ prog c5
 build c5
 summary c5
 
-echo "== a failing cached build falls back"
+recompiled() {
+    # shellcheck disable=SC2046
+    set -- "$1" $(counts "$1")
+    echo "$1: recompiled $3"
+}
+
+echo "== names that only look generated stay apart"
+named() {
+    mkdir -p "$SALAM_STD/namedemo"
+    cat >"$SALAM_STD/namedemo/namedemo.salam" <<EOF
+package namedemo
+
+pub func Doubled(n: int): int:
+    $1 := n * 2
+    ret $1
+end
+EOF
+    mkdir -p "$2"
+    cat >"$2/main.salam" <<EOF
+import namedemo
+
+func main:
+    println "$2", namedemo.Doubled(21)
+end
+EOF
+}
+named __item12 n1
+build n1
+run n1
+named __item34 n2
+build n2
+recompiled n2
+run n2
+
 real_cc=$(command -v "$cc")
 mkdir shim
+{
+    echo '#!/bin/sh'
+    echo 'if [ -n "${CACHE_DEMO_EDIT:-}" ]; then'
+    echo '    case " $* " in *" -c "*)'
+    echo '        for a in "$@"; do'
+    echo '            case "$a" in *salam_mod_cachedemo.c) echo "extern int cachedemo_edited;" >>"${a%.c}.h" ;; esac'
+    echo '        done ;;'
+    echo '    esac'
+    echo 'fi'
+    echo "exec '$real_cc' \"\$@\""
+} >shim/swapcc
+chmod +x shim/swapcc
+
+echo "== a source that changes while it is compiled is not published"
+prog e1
+(
+    CACHE_DEMO_EDIT=1
+    export CACHE_DEMO_EDIT
+    PATH="$work/shim:$PATH" build e1 --cc=swapcc
+) || exit 1
+run e1
+prog e2
+PATH="$work/shim:$PATH" build e2 --cc=swapcc
+recompiled e2
+run e2
+prog e3
+PATH="$work/shim:$PATH" build e3 --cc=swapcc
+recompiled e3
+
+{
+    echo '#!/bin/sh'
+    echo 'case " $* " in *" -ffunction-sections "*)'
+    echo '    for a in "$@"; do'
+    echo '        case "$a" in *salam_mod_cachedemo.c)'
+    echo '            case " $* " in *" -c "*)'
+    echo '                while [ "$1" != -o ]; do shift; done'
+    echo "                exec '$real_cc' -x c -c /dev/null -o \"\$2\" ;;"
+    echo '            esac ;;'
+    echo '        esac'
+    echo '    done ;;'
+    echo 'esac'
+    echo "exec '$real_cc' \"\$@\""
+} >shim/linkcc
+chmod +x shim/linkcc
+
+echo "== a failing cached link falls back"
+prog l1
+(cd l1 && PATH="$work/shim:$PATH" SALAM_CACHE="$work/linkcache" "$salam" build main.salam --output=app --backend=c --cc=linkcc --no-color) >l1.log 2>&1 || echo "fallback build failed"
+grep -c "building again without it" l1.log
+run l1
+
+echo "== a failing cached build falls back"
 {
     echo '#!/bin/sh'
     echo 'for a in "$@"; do [ "$a" = -ffunction-sections ] && exit 1; done'

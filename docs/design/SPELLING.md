@@ -20,7 +20,7 @@ Only call positions are resolved, and only when the exact name is missing:
 | `pkg.ParseHeader(x)`  | `pkg.parse_header` if only that one exists |
 
 The exact name always wins. If both `total` and `Total` exist, each call
-reaches the one it names. Builtins (`len`, `char_code`, `print`, ...) are never
+reaches the one it names. Built-ins (`len`, `char_code`, `print`, ...) are never
 redirected, and neither are local variables: a variable named `count` does not
 turn `count(...)` into a call of `Count`. Private names (leading underscore)
 are not rewritten.
@@ -38,6 +38,10 @@ warning[W175]: 'parse_header' is the old snake_case spelling; write 'ParseHeader
 
 The call still compiles. Writing the PascalCase name, or calling a snake_case
 function that really is defined that way, reports nothing.
+`salam check --fix` renames the reported calls in place.
+
+Methods the compiler builds in, such as `len` and `trim` on a `str`, keep their
+own lowercase names and are not reported.
 
 `--spelling=MODE` controls it:
 

@@ -17,7 +17,7 @@ for src in "$content/$lang/examples"/*.salam; do
     grep -Eq '^(page|صفحه):[[:space:]]*$' "$src" || continue
     mkdir -p "$work/$name"
     cp "$src" "$work/$name/$name.salam"
-    if (cd "$work/$name" && "$salam" build "$name.salam" --platform=web --inline --no-color --log-level=error) > "$work/$name.log" 2>&1; then
+    if (cd "$work/$name" && "$salam" build "$name.salam" --platform=web --inline --embed-font=/Vazirmatn.woff2 --no-color --log-level=error) > "$work/$name.log" 2>&1; then
         cp "$work/$name/$name.html" "$out/public/previews/$lang-$name.html"
     else
         echo "preview failed: $lang $name" >&2

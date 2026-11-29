@@ -468,6 +468,7 @@ pub struct Client:
         catch e:
             ret _Reply { err = e.ToStr(), url = url_str }
         end
+        defer _free_url(first)
         orig_host := str.Lower(first.host)
         defer mem.Free(orig_host as void*)
         mut hops := 0
@@ -480,6 +481,9 @@ pub struct Client:
                     ret _Reply { err = e.ToStr(), url = cur_url }
                 end
             end
+            hop_url := u
+            reparsed := hops > 0
+            defer _free_hop(hop_url, reparsed)
             se := _scheme_ok(u)
             if se.Len() > 0: ret _Reply { err = se, url = cur_url } end
             mut total_ms := 0
@@ -515,6 +519,7 @@ pub struct Client:
             if rep.err.Len() == 0: this._jar_absorb(low_host, rep.head) end
             loc := _redirect_target(rep)
             if rep.err.Len() > 0 or loc.Len() == 0 or o.max_redirects <= 0:
+                _free_text(loc)
                 ret _finish(rep, o, cur_url)
             end
             compress.BufFree(rep.body)
@@ -562,14 +567,23 @@ pub struct Client:
                     url = cur_url
                 }
             end
-            if _origin_of(u) != _origin_of(next): cur_block = _strip_sensitive(cur_block) end
+            from_origin := _origin_of(u)
+            to_origin := _origin_of(next)
+            if from_origin != to_origin:
+                cur_block = _strip_sensitive(cur_block)
+            end
+            mem.Free(from_origin as void*)
+            mem.Free(to_origin as void*)
             s := rep.status
             if s == 303 or ((s == 301 or s == 302) and cur_method == "POST"):
                 if cur_method != "HEAD": cur_method = "GET" end
                 cur_body = ""
                 cur_block = _strip_body_headers(cur_block)
             end
+            stale_url := cur_url
             cur_url = url.String(next)
+            _free_joined(next, u)
+            if hops > 0: _free_text(stale_url) end
             if rep.head.Len() > 0: mem.Free(rep.head as void*) end
             mem.Free(loc as void*)
             hops++
@@ -641,6 +655,46 @@ pub struct Client:
     @en "Head"
     @fa "درخواست هد"
     pub func Head(url: str): Response: ret this.Request("HEAD", url, "") end
+end
+
+func _free_text(s: str):
+    if s.Len() > 0: mem.Free(s as void*) end
+end
+
+func _free_url(u: url.URL):
+    _free_text(u.scheme)
+    _free_text(u.userinfo)
+    _free_text(u.host)
+    _free_text(u.path)
+    _free_text(u.raw_query)
+    _free_text(u.fragment)
+end
+
+func _free_unshared(s: str, kept: str):
+    if (s as void*) != (kept as void*): _free_text(s) end
+end
+
+func _free_joined(next: url.URL, base: url.URL):
+    _free_unshared(next.scheme, base.scheme)
+    _free_unshared(next.userinfo, base.userinfo)
+    _free_unshared(next.host, base.host)
+    _free_unshared(next.path, base.path)
+    _free_unshared(next.raw_query, base.raw_query)
+    _free_unshared(next.fragment, base.fragment)
+end
+
+func _free_hop(u: url.URL, fresh: bool):
+    if fresh: _free_url(u) end
+end
+
+func _put_owned(m &: HashMap<str, str>, key: str, value: str):
+    if m.Has(key):
+        mem.Free(m.Get(key) as void*)
+        m.Insert(key, value)
+        mem.Free(key as void*)
+        ret
+    end
+    m.Put(key, value)
 end
 
 func _hdr_lower(s: str): str:
@@ -828,14 +882,18 @@ func _strip_body_headers(headers: str): str:
 end
 
 func _request_target(u: url.URL): str:
-    mut path := u.path
-    if path.Len() == 0:
-        path = "/"
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    if u.path.Len() == 0:
+        str.BufAppend(b, "/")
+    else:
+        str.BufAppend(b, u.path)
     end
     if u.raw_query.Len() > 0:
-        ret path + "?" + u.raw_query
+        str.BufAppend(b, "?")
+        str.BufAppend(b, u.raw_query)
     end
-    ret path
+    ret str.BufStr(b)
 end
 
 func _host_header(u: url.URL): str:
@@ -869,6 +927,7 @@ func _build_head(method: str, u: url.URL, raw_headers: str, body_len: int): str:
     str.BufAppend(b, method)
     str.BufAppend(b, " ")
     str.BufAppend(b, target)
+    mem.Free(target as void*)
     str.BufAppend(b, " HTTP/1.1\r\nHost: ")
     str.BufAppend(b, host)
     str.BufAppend(b, "\r\n")
@@ -906,7 +965,12 @@ func _port_of(u: url.URL): int:
 end
 
 func _origin_of(u: url.URL): str:
-    ret str.Lower(u.scheme) + "://" + str.Lower(u.host) + ":" + _port_of(u)
+    scheme := str.Lower(u.scheme)
+    host := str.Lower(u.host)
+    out := scheme + "://" + host + ":" + _port_of(u)
+    mem.Free(scheme as void*)
+    mem.Free(host as void*)
+    ret out
 end
 
 func _check_request(method: str, url_str: str, block: str): str:
@@ -1205,6 +1269,7 @@ func _simple_with(method: str, url_str: str, headers: HashMap<str, str>, body: s
     mut bad := ""
     block := _block_of(headers, bad)
     if bad.Len() > 0: ret Response { err = bad, url = url_str } end
+    defer _free_text(block)
     ret _simple(method, url_str, block, body)
 end
 
@@ -1252,6 +1317,7 @@ pub func GetBytesWith(url: str, headers: HashMap<str, str>): BytesResponse:
     mut bad := ""
     block := _block_of(headers, bad)
     if bad.Len() > 0: ret BytesResponse { err = bad, url = url } end
+    defer _free_text(block)
     mut c := Client {}
     defer c.Free()
     ret c.RequestBytes("GET", url, block, "")
@@ -1295,15 +1361,14 @@ end
 @en "Headers"
 @fa "سرصفحه ها"
 pub func Headers(r: Response): HashMap<str, str>:
-    m := HashMap {} as HashMap<str, str> lines := r.head.Split("\r\n")
-    defer lines.Free()
+    mut m := HashMap {} as HashMap<str, str>
+    lines := r.head.Split("\r\n")
+    defer _free_lines(lines)
     repeat lines.Len() in i:
         line := lines.Get(i)
         c := line.Find(":")
         if c > 0:
-            key := line.Substr(0, c)
-            val := line.Substr(c + 1, line.Len() - c - 1)
-            m.Put(key, val.Trim())
+            _put_owned(m, line.Substr(0, c), _trimmed_part(line, c + 1, line.Len() - c - 1))
         end
     end
     ret m
@@ -1313,23 +1378,22 @@ end
 @fa "دریافت سرصفحه"
 pub func GetHeader(r: Response, name: str): str:
     target := _hdr_lower(name)
+    defer mem.Free(target as void*)
     lines := r.head.Split("\r\n")
-    defer lines.Free()
-    mut result := ""
-    mut found := false
+    defer _free_lines(lines)
     repeat lines.Len() in i:
-        if found == false:
-            line := lines.Get(i)
-            c := line.Find(":")
-            if c > 0:
-                if _hdr_lower(line.Substr(0, c)) == target:
-                    result = line.Substr(c + 1, line.Len() - c - 1).Trim()
-                    found = true
-                end
-            end
+        line := lines.Get(i)
+        c := line.Find(":")
+        if c > 0:
+            raw_name := line.Substr(0, c)
+            lower_name := _hdr_lower(raw_name)
+            hit := lower_name == target
+            mem.Free(raw_name as void*)
+            mem.Free(lower_name as void*)
+            if hit: ret _trimmed_part(line, c + 1, line.Len() - c - 1) end
         end
     end
-    ret result
+    ret str.Clone("")
 end
 
 @en "Raw"
@@ -1467,25 +1531,23 @@ end
 @en "CookieMap"
 @fa "نگاشت کوکی"
 pub func CookieMap(r: Response): HashMap<str, str>:
-    m := HashMap {} as HashMap<str, str>
+    mut m := HashMap {} as HashMap<str, str>
     raw := SetCookieLines(r)
     repeat raw.Len() in i:
         rawline := raw.Get(i)
-        semi := rawline.Find(";")
-        mut pair := rawline
-        if semi >= 0:
-            pair = rawline.Substr(0, semi)
-        end
-        eq_at := pair.Find("=")
-        mut nm := pair
-        mut vl := ""
+        mut stop := rawline.Find(";")
+        if stop < 0: stop = rawline.Len() end
+        eq_at := _scan_byte(rawline, 0, stop, 61)
+        mut name_end := stop
+        mut value_at := stop
         if eq_at >= 0:
-            nm = pair.Substr(0, eq_at)
-            vl = pair.Substr(eq_at + 1, pair.Len() - eq_at - 1)
+            name_end = eq_at
+            value_at = eq_at + 1
         end
-        m.Put(nm.Trim(), vl.Trim())
+        name := _trimmed_part(rawline, 0, name_end)
+        _put_owned(m, name, _trimmed_part(rawline, value_at, stop - value_at))
     end
-    defer raw.Free()
+    _free_lines(raw)
     ret m
 end
 

@@ -108,6 +108,11 @@ func sf_fresh_init(s &: Sema, a &: at.Ast, init: int): bool:
     ret at.KindOf(a, init) == at.AST_CALL and str.Equals(ts, "str") and su_call_fresh(s, a, init)
 end
 
+func sf_compare_op(op: int): bool:
+    ret op == tok.TK_EQ or op == tok.TK_NE or op == tok.TK_LT or op == tok.TK_GT or
+        op == tok.TK_LE or op == tok.TK_GE
+end
+
 func sf_wrapped_leaks(
     s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, r: int, depth: int, inside: bool
 ): bool:
@@ -576,6 +581,9 @@ func sf_tmp_cands(a &: at.Ast, nid: int, out &: Vector<int>):
         ret
     end
     if k == at.AST_BINARY:
+        if sf_compare_op(n.op):
+            out.Push(nid)
+        end
         sf_tmp_cands(a, n.a, out)
         if n.op != tok.TK_AND and n.op != tok.TK_OR:
             sf_tmp_cands(a, n.b, out)
@@ -629,6 +637,13 @@ func sf_tmp_recv_ok(s &: Sema, a &: at.Ast, call: int): bool:
         ret false
     end
     ret true
+end
+
+func sf_cmp_operand(s &: Sema, a &: at.Ast, t: int): bool:
+    if t == 0 or not str.Equals(at.At(a, t).type_str, "str"):
+        ret false
+    end
+    ret sf_is_concat(a, t) or (at.KindOf(a, t) == at.AST_CALL and su_call_fresh(s, a, t))
 end
 
 func sf_tmp_valid(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, st: int, t: int): bool:
@@ -714,6 +729,17 @@ func sf_tmp_hoist(s &: Sema, a &: at.Ast, blk: int, idx: int): int:
     mut cslot := Vector {} as Vector<int>
     repeat calls.Len() in ci:
         call := calls.Get(ci)
+        if at.KindOf(a, call) == at.AST_BINARY:
+            if sf_cmp_operand(s, a, at.At(a, call).a):
+                cands.Push(call)
+                cslot.Push(-2)
+            end
+            if sf_cmp_operand(s, a, at.At(a, call).b):
+                cands.Push(call)
+                cslot.Push(-3)
+            end
+            continue
+        end
         repeat at.ChildCount(a, call) in ai:
             if sf_tmp_arg_ok(s, a, call, ai):
                 cands.Push(call)
@@ -735,8 +761,12 @@ func sf_tmp_hoist(s &: Sema, a &: at.Ast, blk: int, idx: int): int:
     su_par_build(a, st, 0, pm)
     mut ts := Vector {} as Vector<int>
     repeat cands.Len() in ti:
-        if cslot.Get(ti) < 0:
+        if cslot.Get(ti) == -1:
             ts.Push(at.At(a, at.At(a, cands.Get(ti)).a).a)
+        else cslot.Get(ti) == -2:
+            ts.Push(at.At(a, cands.Get(ti)).a)
+        else cslot.Get(ti) == -3:
+            ts.Push(at.At(a, cands.Get(ti)).b)
         else:
             ts.Push(at.Child(a, cands.Get(ti), cslot.Get(ti)))
         end
@@ -756,7 +786,7 @@ func sf_tmp_hoist(s &: Sema, a &: at.Ast, blk: int, idx: int): int:
             end
             ancestor = su_parent(pm, ancestor)
         end
-        vt := ai < 0 ? call : t
+        vt := ai == -1 ? call : t
         if nested or not sf_tmp_valid(s, a, pm, st, vt):
             continue
         end
@@ -774,10 +804,18 @@ func sf_tmp_hoist(s &: Sema, a &: at.Ast, blk: int, idx: int): int:
         iv.type_str = tts
         iv.sema_type = tst
         at.Put(a, idn, iv)
-        if ai < 0:
+        if ai == -1:
             mut mv := at.Get(a, at.At(a, call).a)
             mv.a = idn
             at.Put(a, at.At(a, call).a, mv)
+        else ai < 0:
+            mut ov := at.Get(a, call)
+            if ai == -2:
+                ov.a = idn
+            else:
+                ov.b = idn
+            end
+            at.Put(a, call, ov)
         else:
             mut cv := at.Get(a, call)
             cv.list.Set(ai, idn)

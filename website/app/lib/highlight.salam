@@ -1,0 +1,434 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package highlight
+
+import encoding.json
+import env
+import io
+import str
+import sync
+
+include scrap "scrap.salam"
+
+const PLAIN := 0
+const COMMENT := 1
+const TEXT := 2
+const NUMBER := 3
+const KEYWORD := 4
+const TYPE := 5
+const BUILTIN := 6
+const NAME := 7
+const SHORT := 24
+
+mut LOCK := sync.NewMutex()
+mut READY := false
+mut CLASSES := HashMap {} as HashMap<str, int>
+mut SEEN := HashMap {} as HashMap<str, str>
+
+pub struct Token:
+    pub kind: str = ""
+    pub text: str = ""
+end
+
+struct Mark:
+    pub kind: int = 0
+    pub start: int = 0
+    pub stop: int = 0
+end
+
+func add(words: str, kind: int, prefix: str):
+    each item in json.Items(words):
+        word := json.Unquote(item)
+        if not str.Contains(word, " "):
+            CLASSES.Put(prefix + word, kind)
+        end
+    end
+end
+
+func load(path: str):
+    table := io.ReadFile(path)
+    if table.Len() == 0:
+        ret
+    end
+    each key in json.Keys(table):
+        raw := json.Get(table, key)
+        if key == "func":
+            add(raw, NAME, "decl:")
+        else key == "struct" or key == "enum" or key == "interface" or key == "type" or
+            key == "package" or key == "component" or key == "impl":
+            add(raw, TYPE, "decl:")
+        end
+        if key == "types" or key == "intrinsic_types":
+            add(raw, TYPE, "")
+        else key == "print" or key == "println" or key == "printerr" or key == "printerrln" or
+            key == "input":
+            add(raw, BUILTIN, "")
+        else key != "contextual":
+            add(raw, KEYWORD, "")
+        end
+    end
+end
+
+func open_words():
+    _l := sync.Lock(LOCK)
+    if not READY:
+        given := env.Get("SITE_KEYWORDS")
+        content := env.Get("SITE_CONTENT")
+        root := content.Len() > 0 ? content : "content"
+        load(given.Len() > 0 ? given : root + "/../../extensions/tree-sitter-salam/keywords.json")
+        READY = true
+    end
+    _u := sync.Unlock(LOCK)
+end
+
+func is_ident(cp: int): bool:
+    if cp == 95 or cp == 8204:
+        ret true
+    end
+    if cp < 128:
+        ret str.IsAsciiAlnum(cp)
+    end
+    ret cp != 1548 and cp != 1563 and cp != 1567 and cp != 171 and cp != 187 and cp != 160
+end
+
+func next_visible(cps: Vector<int>, start: int): int:
+    mut k := start
+    until k < cps.Len():
+        cp := cps.Get(k)
+        if cp != 32 and cp != 9:
+            ret cp
+        end
+        k++
+    end
+    ret -1
+end
+
+func closes_triple(cps: Vector<int>, at: int, quote: int): bool:
+    ret at + 2 < cps.Len() and cps.Get(at) == quote and cps.Get(at + 1) == quote and
+        cps.Get(at + 2) == quote
+end
+
+func name_run_end(cps: Vector<int>, start: int): int:
+    n := cps.Len()
+    mut k := start
+    until k < n:
+        mut m := k
+        until m < n and (cps.Get(m) == 32 or cps.Get(m) == 9):
+            m++
+        end
+        if m == k or m >= n or not is_ident(cps.Get(m)) or str.IsAnyDigit(cps.Get(m)):
+            break
+        end
+        mut e := m + 1
+        until e < n and is_ident(cps.Get(e)):
+            e++
+        end
+        k = e
+    end
+    if k == start:
+        ret start
+    end
+    after := next_visible(cps, k)
+    if after == 40 or after == 58 or after == 61 or after == 60 or after == 91:
+        ret k
+    end
+    ret start
+end
+
+func text_of(cps: Vector<int>, start: int, stop: int): str:
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    mut k := start
+    until k < stop:
+        str.BufAppendCp(b, cps.Get(k))
+        k++
+    end
+    ret str.BufStr(b)
+end
+
+func label(kind: int): str:
+    if kind == COMMENT:
+        ret "c"
+    else kind == TEXT:
+        ret "s"
+    else kind == NUMBER:
+        ret "n"
+    else kind == KEYWORD:
+        ret "k"
+    else kind == TYPE:
+        ret "t"
+    else kind == BUILTIN:
+        ret "b"
+    else kind == NAME:
+        ret "f"
+    end
+    ret ""
+end
+
+func push(out &: Vector<Mark>, kind: int, start: int, stop: int):
+    if out.Len() > 0:
+        mut last := out.Get(out.Len() - 1)
+        if last.kind == kind:
+            last.stop = stop
+            out.Set(out.Len() - 1, last)
+            ret
+        end
+    end
+    out.Push(Mark { kind = kind, start = start, stop = stop })
+end
+
+func scan(cps: Vector<int>, classes: HashMap<str, int>): Vector<Mark>:
+    n := cps.Len()
+    mut out := Vector {} as Vector<Mark>
+    mut i := 0
+    mut pending := PLAIN
+    until i < n:
+        cp := cps.Get(i)
+        nx := i + 1 < n ? cps.Get(i + 1) : -1
+        mut j := i + 1
+        mut kind := PLAIN
+        if not is_ident(cp) and cp != 32 and cp != 9:
+            pending = PLAIN
+        end
+        if cp == 47 and nx == 47:
+            until j < n and cps.Get(j) != 10:
+                j++
+            end
+            kind = COMMENT
+        else cp == 47 and nx == 42:
+            j = i + 2
+            until j < n and not (cps.Get(j) == 42 and j + 1 < n and cps.Get(j + 1) == 47):
+                j++
+            end
+            j = j + 2 > n ? n : j + 2
+            kind = COMMENT
+        else cp == 34 and closes_triple(cps, i, cp):
+            j = i + 3
+            until j < n and not closes_triple(cps, j, cp):
+                j++
+            end
+            j = j < n ? j + 3 : n
+            kind = TEXT
+        else cp == 34:
+            until j < n and cps.Get(j) != cp and cps.Get(j) != 10:
+                if cps.Get(j) == 92:
+                    j++
+                end
+                j++
+            end
+            j = j < n ? j + 1 : n
+            kind = TEXT
+        else cp == 171:
+            until j < n and cps.Get(j) != 187 and cps.Get(j) != 10:
+                j++
+            end
+            j = j < n ? j + 1 : n
+            kind = TEXT
+        else cp == 96:
+            until j < n and cps.Get(j) != 96:
+                j++
+            end
+            j = j < n ? j + 1 : n
+            kind = TEXT
+        else str.IsAnyDigit(cp):
+            until j < n and (str.IsAnyDigit(cps.Get(j)) or cps.Get(j) == 46 or cps.Get(j) == 95):
+                j++
+            end
+            kind = NUMBER
+        else is_ident(cp):
+            until j < n and is_ident(cps.Get(j)):
+                j++
+            end
+            word := text_of(cps, i, j)
+            if pending != PLAIN:
+                j = name_run_end(cps, j)
+                kind = pending
+                pending = PLAIN
+            else classes.Has(word):
+                kind = classes.Get(word)
+                opener := "decl:" + word
+                pending = classes.Has(opener) ? classes.Get(opener) : PLAIN
+                scrap.Text(opener)
+            else next_visible(cps, j) == 40:
+                kind = NAME
+            end
+            scrap.Text(word)
+        end
+        push(out, kind, i, j)
+        i = j
+    end
+    ret out
+end
+
+func shared(text: str): str:
+    if text.Len() > SHORT:
+        ret str.Clone(text)
+    end
+    _l := sync.Lock(LOCK)
+    if not SEEN.Has(text):
+        SEEN.Put(str.Clone(text), str.Clone(text))
+    end
+    kept := SEEN.Get(text)
+    _u := sync.Unlock(LOCK)
+    ret kept
+end
+
+func spelled(cps: Vector<int>, marks: Vector<Mark>): Vector<Token>:
+    mut out := Vector {} as Vector<Token>
+    each mark in marks:
+        out.Push(Token { kind = label(mark.kind), text = text_of(cps, mark.start, mark.stop) })
+    end
+    ret out
+end
+
+func listed(classes &: HashMap<str, int>, list: str, kind: int):
+    each word in str.Split(list, " "):
+        classes.Put(word, kind)
+    end
+end
+
+func plain(cps: Vector<int>, classes: HashMap<str, int>): Vector<Mark>:
+    n := cps.Len()
+    mut out := Vector {} as Vector<Mark>
+    mut i := 0
+    until i < n:
+        cp := cps.Get(i)
+        mut j := i + 1
+        mut kind := PLAIN
+        if cp == 35:
+            until j < n and cps.Get(j) != 10:
+                j++
+            end
+            kind = COMMENT
+        else cp == 34 or cp == 39 or cp == 96:
+            until j < n and cps.Get(j) != cp and cps.Get(j) != 10:
+                if cps.Get(j) == 92:
+                    j++
+                end
+                j++
+            end
+            j = j < n ? j + 1 : n
+            kind = TEXT
+        else str.IsAnyDigit(cp):
+            until j < n and (str.IsAnyDigit(cps.Get(j)) or cps.Get(j) == 46 or cps.Get(j) == 95):
+                j++
+            end
+            kind = NUMBER
+        else is_ident(cp):
+            until j < n and is_ident(cps.Get(j)):
+                j++
+            end
+            word := text_of(cps, i, j)
+            if classes.Has(word):
+                kind = classes.Get(word)
+            else next_visible(cps, j) == 40:
+                kind = NAME
+            end
+            scrap.Text(word)
+        end
+        push(out, kind, i, j)
+        i = j
+    end
+    ret out
+end
+
+pub func RightToLeft(code: str): bool:
+    open_words()
+    cps := str.CodePoints(code)
+    marks := scan(cps, CLASSES)
+    mut found := false
+    each mark in marks:
+        if mark.kind != TEXT and mark.kind != COMMENT:
+            mut at := mark.start
+            until at < mark.stop:
+                cp := cps.Get(at)
+                if cp >= 1424 and cp <= 2303 and cp != 1548:
+                    found = true
+                end
+                at++
+            end
+        end
+    end
+    marks.Free()
+    cps.Free()
+    ret found
+end
+
+pub func Tokens(code: str): Vector<Token>:
+    open_words()
+    cps := str.CodePoints(code)
+    marks := scan(cps, CLASSES)
+    mut out := Vector {} as Vector<Token>
+    out.Reserve(marks.Len())
+    each mark in marks:
+        piece := text_of(cps, mark.start, mark.stop)
+        out.Push(Token { kind = label(mark.kind), text = shared(piece) })
+        scrap.Text(piece)
+    end
+    marks.Free()
+    cps.Free()
+    ret out
+end
+
+pub func Table(): str:
+    open_words()
+    mut out := str.NewBuilder()
+    defer str.BufFree(out)
+    each word, kind in CLASSES:
+        str.BufAppend(out, word + "\t" + str.FromInt(kind as i64) + "\n")
+    end
+    ret str.Clone(str.BufStr(out))
+end
+
+pub func Paint(code: str, table: str): Vector<Token>:
+    mut classes := HashMap {} as HashMap<str, int>
+    each line in str.Split(table, "\n"):
+        parts := str.Split(line, "\t")
+        if parts.Len() == 2:
+            classes.Put(parts.Get(0), parts.Get(1).ToInt())
+        end
+    end
+    cps := str.CodePoints(code)
+    ret spelled(cps, scan(cps, classes))
+end
+
+pub func Foreign(code: str, lang: str): Vector<Token>:
+    mut classes := HashMap {} as HashMap<str, int>
+    if lang == "python":
+        listed(
+            classes,
+            "and as assert async await break class continue def del elif else except finally for from global if import in is lambda nonlocal not or pass raise return try while with yield True False None",
+            KEYWORD
+        )
+        listed(classes, "int str float bool list dict set tuple bytes object", TYPE)
+        listed(
+            classes,
+            "print len range open isinstance super self cls enumerate zip map filter sorted sum min max input",
+            BUILTIN
+        )
+    else:
+        listed(
+            classes,
+            "if then else elif fi for while until do done case esac in function return exit export local set unset",
+            KEYWORD
+        )
+        listed(
+            classes,
+            "echo cd curl wget cat grep sed awk git docker claude npm npx pip python python3 sudo sh bash ls mkdir rm cp mv chmod tar kill source",
+            BUILTIN
+        )
+    end
+    cps := str.CodePoints(code)
+    ret spelled(cps, plain(cps, classes))
+end

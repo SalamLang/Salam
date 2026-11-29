@@ -1,0 +1,501 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package markup
+
+import str
+import encoding.markdown
+
+include magazine "magazine.salam"
+include scrap "scrap.salam"
+
+pub struct Token:
+    pub tag: str = ""
+    pub text: str = ""
+    pub kind: str = ""
+    pub anchor: str = ""
+    pub address: str = ""
+    pub style: str = ""
+    pub closing: bool = false
+end
+
+pub struct Part:
+    pub tag: str = ""
+    pub kind: str = ""
+    pub style: str = ""
+    pub text: str = ""
+end
+
+pub struct Record:
+    pub kind: str = ""
+    pub parts: Vector<Part> = Vector {} as Vector<Part>
+end
+
+struct Inline:
+    pub spans: Vector<markdown.Span> = Vector {} as Vector<markdown.Span>
+    pub address: str = ""
+    pub code: bool = false
+    pub strong: bool = false
+    pub emph: bool = false
+end
+
+func numbered(text: str): str:
+    mut out := str.Clone(text)
+    until out.Find("&#") >= 0:
+        at := out.Find("&#")
+        stop := str.IndexFrom(out, ";", at)
+        if stop < 0 or stop - at > 8:
+            break
+        end
+        mut code := 0
+        each cp in str.CodePoints(out.Substr(at + 2, stop - at - 2)):
+            code = code * 10 + cp - 48
+        end
+        if code == 38:
+            break
+        end
+        mut letter := str.NewBuilder()
+        str.BufAppendCp(letter, code)
+        out = out.Substr(0, at) + str.BufStr(letter) + out.Substr(stop + 1, out.Len() - stop - 1)
+        str.BufFree(letter)
+    end
+    ret out
+end
+
+func replaced(text: str, old: str, fresh: str): str:
+    ret str.Replace(text, old, fresh)
+end
+
+func decode(text: str): str:
+    if text.Find("&") < 0:
+        ret str.Clone(text)
+    end
+    plain := numbered(text)
+    less := replaced(plain, "&lt;", "<")
+    more := replaced(less, "&gt;", ">")
+    double := replaced(more, "&quot;", "\"")
+    single := replaced(double, "&#39;", "'")
+    ret replaced(single, "&amp;", "&")
+end
+
+func attribute(inside: str, name: str): str:
+    mark := " " + name + "=\""
+    at := inside.Find(mark)
+    from := at + mark.Len()
+    scrap.Text(mark)
+    if at < 0:
+        ret ""
+    end
+    stop := str.IndexFrom(inside, "\"", from)
+    if stop < 0:
+        ret ""
+    end
+    value := inside.Substr(from, stop - from)
+    ret decode(value)
+end
+
+func name_end(body: str): int:
+    mut cut := body.Len()
+    each mark in [" ", "\n", "/"]:
+        at := body.Find(mark)
+        if at >= 0 and at < cut:
+            cut = at
+        end
+    end
+    ret cut
+end
+
+func tag_of(inside: str): Token:
+    closing := str.StartsWith(inside, "/")
+    from := closing ? 1 : 0
+    body := inside.Substr(from, inside.Len() - from)
+    name := body.Substr(0, name_end(body))
+    ret Token {
+        tag = str.Clone(name),
+        closing = closing,
+        kind = attribute(inside, "class"),
+        anchor = attribute(inside, "id"),
+        address = attribute(inside, "href"),
+        style = attribute(inside, "style")
+    }
+end
+
+func text_token(source: str, from: int, stop: int): Token:
+    part := source.Substr(from, stop - from)
+    ret Token { text = decode(part) }
+end
+
+func tag_between(source: str, from: int, stop: int): Token:
+    inside := source.Substr(from, stop - from)
+    ret tag_of(inside)
+end
+
+func tokens(source: str): Vector<Token>:
+    mut out := Vector {} as Vector<Token>
+    n := source.Len()
+    mut at := 0
+    until at < n:
+        open_at := str.IndexFrom(source, "<", at)
+        if open_at < 0:
+            out.Push(text_token(source, at, n))
+            break
+        end
+        if open_at > at:
+            out.Push(text_token(source, at, open_at))
+        end
+        close_at := str.IndexFrom(source, ">", open_at + 1)
+        if close_at < 0:
+            break
+        end
+        out.Push(tag_between(source, open_at + 1, close_at))
+        at = close_at + 1
+    end
+    ret out
+end
+
+func discard(all: Vector<Token>):
+    each token in all:
+        scrap.Text(token.tag)
+        scrap.Text(token.text)
+        scrap.Text(token.kind)
+        scrap.Text(token.anchor)
+        scrap.Text(token.address)
+        scrap.Text(token.style)
+    end
+    mut spent := all
+    spent.Free()
+end
+
+func add(line &: Inline, text: str):
+    if text.Len() == 0:
+        ret
+    end
+    if line.spans.Len() == 0:
+        trimmed := str.Trim(text)
+        if trimmed.Len() == 0:
+            ret
+        end
+    end
+    line.spans.Push(
+        markdown.Span {
+            text = str.Replace(text, "\n", " "),
+            address = str.Clone(line.address),
+            code = line.code,
+            strong = line.strong,
+            emph = line.emph
+        }
+    )
+end
+
+func inline_tag(line &: Inline, token: Token): bool:
+    opening := not token.closing
+    if token.tag == "a":
+        line.address = opening ? str.Clone(token.address) : ""
+        ret true
+    else token.tag == "code":
+        line.code = opening
+        ret true
+    else token.tag == "strong" or token.tag == "b":
+        line.strong = opening
+        ret true
+    else token.tag == "em" or token.tag == "i":
+        line.emph = opening
+        ret true
+    else token.tag == "sup":
+        if opening:
+            add(line, "^")
+        end
+        ret true
+    else token.tag == "bdi" or token.tag == "span":
+        ret true
+    end
+    ret false
+end
+
+func take(line &: Inline): Vector<markdown.Span>:
+    spans := line.spans
+    line.spans = Vector {} as Vector<markdown.Span>
+    ret spans
+end
+
+func table_piece(key: int, table &: str.StringBuilder): magazine.Piece:
+    text := str.BufStr(table)
+    ret magazine.Piece { key = key, kind = "table", rows = Rows(text) }
+end
+
+func append_decoded(into &: str.StringBuilder, text: str):
+    plain := decode(text)
+    str.BufAppend(into, plain)
+end
+
+func add_decoded(line &: Inline, text: str):
+    plain := decode(text)
+    add(line, plain)
+end
+
+func drop_line(line &: Inline):
+    mut spans := take(line)
+    each span in spans:
+        scrap.Text(span.text)
+        scrap.Text(span.address)
+    end
+    spans.Free()
+end
+
+pub func Spans(source: str): Vector<markdown.Span>:
+    mut line := Inline {}
+    all := tokens(source)
+    each token in all:
+        if token.tag.Len() == 0:
+            add(line, token.text)
+        else:
+            _used := inline_tag(line, token)
+        end
+    end
+    discard(all)
+    ret take(line)
+end
+
+pub func Plain(source: str): str:
+    mut out := ""
+    all := tokens(source)
+    each token in all:
+        if token.tag.Len() == 0:
+            out += token.text
+        end
+    end
+    discard(all)
+    ret str.Trim(out)
+end
+
+pub func Rows(source: str): Vector<magazine.Row>:
+    mut rows := Vector {} as Vector<magazine.Row>
+    mut line := Inline {}
+    mut current := magazine.Row {}
+    mut inside := false
+    mut head := false
+    all := tokens(source)
+    each token in all:
+        if token.tag.Len() == 0:
+            if inside:
+                add(line, token.text)
+            end
+            continue
+        end
+        if inside and inline_tag(line, token):
+            continue
+        end
+        if token.tag == "thead":
+            head = not token.closing
+        else token.tag == "tr":
+            if token.closing:
+                rows.Push(current)
+            else:
+                current = magazine.Row { header = head }
+            end
+        else token.tag == "td" or token.tag == "th":
+            inside = not token.closing
+            if token.closing:
+                current.cells.Push(magazine.Cell { spans = take(line) })
+            end
+        end
+    end
+    discard(all)
+    ret rows
+end
+
+pub func Items(source: str): Vector<str>:
+    mut out := Vector {} as Vector<str>
+    mut text := ""
+    mut inside := false
+    all := tokens(source)
+    each token in all:
+        if token.tag.Len() == 0:
+            if inside:
+                text += token.text
+            end
+        else token.tag == "li":
+            if token.closing:
+                out.Push(str.Clone(str.Trim(text)))
+                text = ""
+            end
+            inside = not token.closing
+        end
+    end
+    discard(all)
+    ret out
+end
+
+pub func Records(source: str, outer: str): Vector<Record>:
+    mut out := Vector {} as Vector<Record>
+    mut record := Record {}
+    mut part := Part {}
+    mut level := 0
+    mut depth := 0
+    all := tokens(source)
+    each token in all:
+        if token.tag.Len() == 0:
+            if level > 0 and depth > 0:
+                part.text += token.text
+            end
+            continue
+        end
+        if token.tag == outer and (level > 0 or not token.closing) and depth == 0:
+            if token.closing:
+                level = 0
+                out.Push(record)
+            else:
+                level = 1
+                record = Record { kind = str.Clone(token.kind) }
+            end
+            continue
+        end
+        if level == 0 or token.tag == "bdi" or token.tag == "strong" or token.tag == "code":
+            continue
+        end
+        if token.closing:
+            depth--
+            if depth == 0:
+                part.text = str.Clone(str.Trim(part.text))
+                record.parts.Push(part)
+                part = Part {}
+            end
+        else:
+            depth++
+            if depth == 1:
+                part = Part {
+                    tag = str.Clone(token.tag),
+                    kind = str.Clone(token.kind),
+                    style = str.Clone(token.style)
+                }
+            else token.style.Len() > 0:
+                part.style = str.Clone(token.style)
+            end
+        end
+    end
+    discard(all)
+    ret out
+end
+
+pub func Pieces(source: str): Vector<magazine.Piece>:
+    mut out := Vector {} as Vector<magazine.Piece>
+    mut line := Inline {}
+    mut table := str.NewBuilder()
+    mut listing := str.NewBuilder()
+    mut anchor := ""
+    mut in_table := false
+    mut in_code := false
+    mut quoted := false
+    mut ordered := false
+    mut number := 0
+    mut used := Vector {} as Vector<Token>
+    n := source.Len()
+    mut done := 0
+    until done < n:
+        open_at := str.IndexFrom(source, "<", done)
+        if open_at < 0:
+            break
+        end
+        close_at := str.IndexFrom(source, ">", open_at + 1)
+        if close_at < 0:
+            break
+        end
+        before := source.Substr(done, open_at - done)
+        raw := source.Substr(open_at, close_at + 1 - open_at)
+        token := tag_between(source, open_at + 1, close_at)
+        used.Push(token)
+        done = close_at + 1
+        if in_table:
+            str.BufAppend(table, before)
+            str.BufAppend(table, raw)
+            if token.tag == "table" and token.closing:
+                in_table = false
+                out.Push(table_piece(out.Len(), table))
+            end
+            continue
+        end
+        if in_code:
+            append_decoded(listing, before)
+            if token.tag == "pre" and token.closing:
+                in_code = false
+                out.Push(
+                    magazine.Piece {
+                        key = out.Len(),
+                        kind = "code",
+                        text = str.BufStr(listing),
+                        side = "ltr"
+                    }
+                )
+            end
+            continue
+        end
+        add_decoded(line, before)
+        if inline_tag(line, token):
+            continue
+        end
+        if token.tag == "table":
+            in_table = true
+            str.BufReset(table)
+            str.BufAppend(table, raw)
+        else token.tag == "pre":
+            in_code = true
+            str.BufReset(listing)
+        else token.tag == "div":
+            if token.kind == "note":
+                quoted = true
+            else token.closing:
+                quoted = false
+            end
+        else token.tag == "ul" or token.tag == "ol":
+            ordered = token.tag == "ol"
+            number = 0
+        else token.tag == "p" or token.tag == "li":
+            if token.closing:
+                mut piece := magazine.Piece {
+                    key = out.Len(),
+                    kind = "paragraph",
+                    quoted = quoted,
+                    spans = take(line)
+                }
+                if token.tag == "li":
+                    number++
+                    piece.indent = 1
+                    piece.marker = ordered ? str.FromInt(number as i64) + "." : "•"
+                end
+                out.Push(piece)
+            else:
+                drop_line(line)
+            end
+        else token.tag == "h2" or token.tag == "h3":
+            if token.closing:
+                out.Push(
+                    magazine.Piece {
+                        key = out.Len(),
+                        kind = "heading",
+                        level = token.tag == "h2" ? 2 : 3,
+                        anchor = str.Clone(anchor),
+                        spans = take(line)
+                    }
+                )
+            else:
+                drop_line(line)
+                anchor = str.Clone(token.anchor)
+            end
+        end
+    end
+    str.BufFree(table)
+    str.BufFree(listing)
+    discard(used)
+    magazine.MarkQuotes(out)
+    ret out
+end

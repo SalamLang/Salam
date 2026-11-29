@@ -198,6 +198,47 @@ export type AdminGuest = {
   updated: number;
   first: string;
 };
+export type Registration = {
+  id: number;
+  role: "student" | "teacher";
+  first_name: string;
+  last_name: string;
+  province: string;
+  city: string;
+  mobile: string;
+  calendar: "jalali" | "gregorian";
+  birth_year: number;
+  birth_month: number;
+  birth_day: number;
+  birth_year_gregorian: number;
+  email: string;
+  teaching_experience: string;
+  coding_experience: string;
+  intro: string;
+  lang: string;
+  ip: string;
+  created: number;
+  agent: string;
+  accept_language: string;
+  os_label: string;
+  browser_label: string;
+  device_kind: string;
+  device_model: string;
+  engine: string;
+  arch: string;
+  client: Partial<Record<"screen" | "viewport" | "pixel_ratio" | "language" | "languages" | "timezone" | "platform" | "cores" | "memory" | "touch_points" | "referrer", string>>;
+};
+export type RegistrationFilters = {
+  role?: string;
+  province?: string;
+  q?: string;
+};
+export type RegistrationList = {
+  registrations: Registration[];
+  total: number;
+  stats: { all: number; students: number; teachers: number; week: number };
+  provinces: { name: string; count: number }[];
+};
 export type GuestMessage = {
   id: number;
   role: "user" | "assistant";
@@ -1515,6 +1556,11 @@ export const api = {
   adminPlatforms: (days: number) =>
     call<AdminPlatforms>("GET", `/admin/platforms?days=${days}`),
   adminModels: () => call<{ models: AdminModel[] }>("GET", "/admin/models"),
+  adminRegistrations: (f: RegistrationFilters, offset: number, all = false) =>
+    call<RegistrationList>(
+      "GET",
+      `/admin/registrations?${new URLSearchParams({ ...(f.role ? { role: f.role } : {}), ...(f.province ? { province: f.province } : {}), ...(f.q ? { q: f.q } : {}), ...(all ? { all: "1" } : {}), offset: String(offset) })}`,
+    ),
   adminGuests: (offset: number) =>
     call<{ guests: AdminGuest[]; total: number }>(
       "GET",

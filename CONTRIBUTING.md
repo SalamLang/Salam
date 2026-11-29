@@ -424,15 +424,15 @@ prek clean
 
 #### Updating hook versions
 
-Dependabot cannot update TOML based `prek` configs yet ([dependabot-core#14624](https://github.com/dependabot/dependabot-core/issues/14624)), so hook versions are updated by hand. Each config is updated separately, and this needs `prek` 0.5.0 or newer:
+Dependabot cannot update TOML based `prek` configs yet ([dependabot-core#14624](https://github.com/dependabot/dependabot-core/issues/14624)), so hook versions are updated by hand. Each config is updated separately:
 
 ```bash
-prek autoupdate --config prek.toml
-prek autoupdate --config prek-audit.toml
-prek autoupdate --config prek-infra.toml
+prek update --freeze --config prek.toml
+prek update --freeze --config prek-audit.toml
+prek update --freeze --config prek-infra.toml
 ```
 
-The `[update]` table in each config pins every hook to a commit hash (`freeze`) and ignores releases younger than 7 days (`cooldown_days`), so no extra flags are needed. `prek-infra.toml` only has local hooks today, so it has nothing to update until a remote hook is added.
+`--freeze` pins every hook to a commit hash. The `[update]` table in each config also sets it, together with `cooldown_days`, which ignores releases younger than 7 days. `prek-infra.toml` only has local hooks today, so it has nothing to update until a remote hook is added.
 
 Then run the four hook modes above, review the upstream changes, and open a pull request. The **Prek Hook Updates** workflow runs every Monday, and on pull requests that touch these configs. It fails when a config has an eligible update waiting.
 
@@ -490,7 +490,7 @@ Every pull request triggers a suite of automated checks. Understanding what runs
 | **Prek Manual Hooks**             | Runs the `manual`-stage hooks (e.g. `shfmt`, `chmod`) across the same platform matrix.                                                                                                          |
 | **Prek Audit Hooks**              | Runs `prek run --all-files --config prek-audit.toml` across the same platform matrix to perform security-focused audit checks defined in `prek-audit.toml`.                                     |
 | **Prek Infra Hooks**              | Runs `prek run --all-files --config prek-infra.toml` across the same platform matrix to perform infrastructure and dependency audit checks defined in `prek-infra.toml`.                        |
-| **Prek Hook Updates**             | Runs `prek update --check` on each prek config every Monday and on pull requests that change them, and fails when a hook has a newer release past the cooldown.                                 |
+| **Prek Hook Updates**             | Runs `prek update --freeze --check` on each prek config every Monday and on pull requests that change them, and fails when a hook has a newer release past the cooldown.                        |
 | **Std Tests and Docs**            | Fails when a std symbol has no `@fa` name, no test in `tests/en` and `tests/fa`, or no `doc.`/`ex.` in both site pages. See [Adding to the standard library](#-adding-to-the-standard-library). |
 | **Super-Linter**                  | Runs a broad set of language-specific linters across the repository.                                                                                                                            |
 | **PR - Auto-Labeler**             | Applies labels automatically based on the files changed in the pull request.                                                                                                                    |

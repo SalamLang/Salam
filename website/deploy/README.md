@@ -13,8 +13,8 @@ found page of the app, or the static one while the app is down.
 | 2     | <https://salamlang.github.io/Salam/> | redirect pages to en.salamlang.ir |
 | 3     | <https://www.salamlang.ir/>          | `salam-site-fa`, then static      |
 
-Until a phase is done, the current static sites stay live and the existing
-workflow jobs keep publishing them.
+A push to `main` that touches the site builds a release and publishes both
+languages with the `new-site` jobs.
 
 ## Files
 
@@ -117,14 +117,14 @@ Run these as an administrator. Nothing here is done by the workflow.
 1. Build only, to see that the release builds:
 
    ```sh
-   gh workflow run website-deploy.yml --ref website/dsl-redesign -f target=new-site-build
+   gh workflow run website-deploy.yml --ref main -f target=new-site-build
    ```
 
 2. Publish. This uploads to `/opt/salam-site/incoming` and runs
    `server-deploy.sh` there:
 
    ```sh
-   gh workflow run website-deploy.yml --ref website/dsl-redesign -f target=new-site -f sites=en
+   gh workflow run website-deploy.yml --ref main -f target=new-site -f sites=en
    ```
 
    By hand on the server it is `SITES=en bash /opt/salam-site/incoming/server-deploy.sh`.
@@ -173,22 +173,15 @@ Run these as an administrator. Nothing here is done by the workflow.
 
 Only when phase 1 is checked.
 
-1. Set the repository variable that stops the old GitHub Pages job, or the next
-   push to `main` overwrites the redirects:
-
-   ```sh
-   gh variable set SITE_ENGLISH_MOVED --body true
-   ```
-
-2. On `main`, change `website/content/en/site.txt` to
+1. On `main`, change `website/content/en/site.txt` to
    `site.url = https://en.salamlang.ir` and `site.base =` (empty). The Persian
    static site then points its language links at the new address. Remove the
    matching `sed` lines from `website/deploy.sh`, which expects the old values.
-3. Publish the redirect pages. The job first checks that
+2. Publish the redirect pages. The job first checks that
    <https://en.salamlang.ir/> answers:
 
    ```sh
-   gh workflow run website-deploy.yml --ref website/dsl-redesign -f target=redirects
+   gh workflow run website-deploy.yml --ref main -f target=redirects
    ```
 
    Every old address under `/Salam/` (and under `/Salam/en/`) becomes a page
@@ -198,7 +191,7 @@ Only when phase 1 is checked.
    goes to the same path on the new host, or to the home page without
    scripts.
 
-4. `https://salamlang.github.io/` itself has no repository today. To redirect
+3. `https://salamlang.github.io/` itself has no repository today. To redirect
    it, create the public repository `SalamLang/salamlang.github.io`, write the
    pages and push them to its default branch:
 
@@ -206,9 +199,9 @@ Only when phase 1 is checked.
    SALAM_STD=std ./salam run website/deploy/redirects.salam /tmp/site-release/static/en /tmp/root-redirects
    ```
 
-5. If `www.salamlang.ir/en/` was published with `website/deploy.sh`, phase 3
+4. If `www.salamlang.ir/en/` was published with `website/deploy.sh`, phase 3
    redirects it too.
-6. Add the new property in the search consoles and submit
+5. Add the new property in the search consoles and submit
    `https://en.salamlang.ir/sitemap.xml`.
 
 ## Phase 3: `www.salamlang.ir`
@@ -218,7 +211,7 @@ Only when phase 1 is checked.
    ```sh
    mkdir -p /hosts/www.salamlang.ir-site
    chown "$SITE_USER" /hosts/www.salamlang.ir-site
-   gh workflow run website-deploy.yml --ref website/dsl-redesign -f target=new-site -f "sites=en fa"
+   gh workflow run website-deploy.yml --ref main -f target=new-site -f "sites=en fa"
    ```
 
 2. Add `SITES="en fa"` to `/opt/salam-site/env` for manual runs.
@@ -236,8 +229,9 @@ Only when phase 1 is checked.
    Keep the backup outside the configuration folder.
 
 4. Check the Persian pages as in phase 1.
-5. Remove the old `deploy-fa` and `deploy-en` jobs from the workflow, make the
-   `new-site` jobs run on pushes to `main`, and retire `website/deploy.sh`.
+5. The static generator stays: `build.sh` uses it for the fallback files,
+   sitemap, feeds and search index. Do not run `website/deploy.sh` against
+   `www.salamlang.ir` any more.
 
 ## Rolling back
 
@@ -250,5 +244,5 @@ Only when phase 1 is checked.
 - To leave the app out: `docker stop salam-site-en`. nginx then serves the
   static files for every address.
 - To undo phase 3: restore the saved virtual host and reload nginx.
-- To undo phase 2: delete the variable `SITE_ENGLISH_MOVED`, restore
-  `site.txt` and run the workflow with `target=current` on `main`.
+- To undo phase 2: revert the commit that moved the English address and the one
+  that removed the `deploy-en` job, then run the workflow on `main`.

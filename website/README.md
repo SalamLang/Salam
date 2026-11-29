@@ -197,32 +197,12 @@ and so on), so the same design works in both directions.
 ## Deploy
 
 `.github/workflows/website-deploy.yml` builds on every pull request that
-touches the site. On `main` it also uploads `dist/fa` to `SSH_PATH_SITE` on the
-server through `.github/actions/deploy-ssh`, using the `SSH_*` secrets.
-
-To publish both languages by hand, run `sh website/deploy.sh`. It exports the
-commit into a temporary directory, builds `fa` and `en` (the English tree with
-`site.base = /en`), mirrors the result to `/hosts/salamlang.ir` and
-`/hosts/salamlang.ir-en`, adds the `/en/` nginx location when the server lacks
-it, and checks that both URLs answer. `--ref` publishes another commit,
-`--dry-run` stops after the build, `--skip-checks` publishes the pages a failing
-content gate would otherwise hold back, and the host and credentials come from
-the environment or `website/.deploy.env` (git-ignored).
+touches the site. On `main` it publishes the server rendered app in
+`website/app/` for both languages; see [deploy/README.md](deploy/README.md).
+The pages this generator writes are the fallback of that app.
 
 The site is served from `www.salamlang.ir`; the bare `salamlang.ir` redirects
-there. On the server, nginx needs a `www` block rooted at the deploy folder and
-a redirect for the bare domain, for example:
-
-```nginx
-server { listen 80; server_name salamlang.ir; return 301 https://www.salamlang.ir$request_uri; }
-server {
-    listen 80;
-    server_name www.salamlang.ir;
-    root /hosts/salamlang.ir;
-    error_page 404 /404.html;
-    location / { try_files $uri $uri/ =404; }
-    location /assets/ { add_header Cache-Control "public, max-age=2592000"; }
-}
-```
+there, and English is at `en.salamlang.ir`. The nginx configuration is in
+`deploy/nginx/`.
 
 CSS and JS URLs carry a content hash (`?v=...`), so long caching is safe.

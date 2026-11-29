@@ -4,7 +4,7 @@ part: Web pages
 summary: Writing values in the page language: numbers, percent, units, comma lists, colours, and the box with padding, border, margin, size and overflow
 seo_title: Salam page language: values, units, colours and the box | Salam course
 description: Learn the value syntax of the Salam page language and the box model: bare numbers, percent, units, comma lists, colours, padding, margin, border, width, height, min and max, overflow, constants and components. Works on web and native.
-keywords: 
+keywords:
 lead: Every element in a Salam page is a box, and you style it with properties written as `name = value`. The same properties work on the web and in a native window. This lesson shows how values are written and how the box is measured.
 ---
 

@@ -4,7 +4,7 @@ part: Web pages
 summary: Landmarks such as header, nav, main and footer, then lists, definition lists, details, dialogs, figures and addresses, and how to build a whole blog page from them
 seo_title: HTML page structure in Salam: landmarks, lists, details and dialog | Lesson 26
 description: How to give a web page a structure that people and screen readers can follow in Salam's page language: box and span, header, nav, main, section, article, aside, footer, search, ordered and unordered lists, definition lists, details, dialog, figure and address, with every element, attribute and an example for each.
-keywords: 
+keywords:
 lead: A page that only uses boxes looks fine in a browser and is a maze for everyone who cannot see it. This lesson shows the elements that name the parts of a page, the elements for lists, and the ones for things that open and close, and it ends with a complete blog page built from them.
 ---
 
@@ -12,7 +12,7 @@ lead: A page that only uses boxes looks fine in a browser and is a maze for ever
 
 `box` and `span` are the generic containers. A `box` is a block, it starts on a new line and takes the full width. A `span` sits inside a line of text. Neither one says anything about its content, so they are the right tools when the only reason for the container is styling.
 
-When a part of the page has a job, there is an element that names it. `header` holds the introduction, `nav` a group of navigation links, `main` the content the page is about, `aside` something related but separate, and `footer` the closing part. `section` is a themed group of content that usually starts with a heading, `article` is a piece that makes sense alone, such as a post or a comment, and `search` wraps the controls for searching. Browsers draw all of them like a plain box. The difference is for the people who cannot see the page: a screen reader lists these parts as *landmarks* and lets its user jump to the main content or to the navigation in one key press. Search engines read the outline in the same way.
+When a part of the page has a job, there is an element that names it. `header` holds the introduction, `nav` a group of navigation links, `main` the content the page is about, `aside` something related but separate, and `footer` the closing part. `section` is a themed group of content that usually starts with a heading, `article` is a piece that makes sense alone, such as a post or a comment, and `search` wraps the controls for searching. Browsers draw all of them like a plain box. The difference is for the people who cannot see the page: a screen reader lists these parts as _landmarks_ and lets its user jump to the main content or to the navigation in one key press. Search engines read the outline in the same way.
 
 {{example.web-structure-landmarks}}
 
@@ -49,7 +49,7 @@ In the example the first two blocks share the name `faq`, and the third has no n
 
 ## Dialog {#dialog}
 
-`dialog` is a box that floats above the page, for a message or a question. It has two ways of appearing. With `open = true` it is shown at once, with no dimming of the page behind it. To show it as a *modal*, a dialog that dims the page, traps the keyboard focus and closes on the Esc key, you have to ask the browser from a script. In Salam that is one call from a click handler: `dom.Call0(dom.ById("saved"), "showModal")`, and `"close"` in the same way to close it. The attribute `closedby` says what else may close it: `closerequest` (the Esc key and the device's close gesture), `any` (Esc or a click outside) or `none` (only your own code).
+`dialog` is a box that floats above the page, for a message or a question. It has two ways of appearing. With `open = true` it is shown at once, with no dimming of the page behind it. To show it as a _modal_, a dialog that dims the page, traps the keyboard focus and closes on the Esc key, you have to ask the browser from a script. In Salam that is one call from a click handler: `dom.Call0(dom.ById("saved"), "showModal")`, and `"close"` in the same way to close it. The attribute `closedby` says what else may close it: `closerequest` (the Esc key and the device's close gesture), `any` (Esc or a click outside) or `none` (only your own code).
 
 {{example.web-structure-dialog}}
 
@@ -73,7 +73,7 @@ Every element of this lesson is below, with its attributes and a short example. 
 
 ### Containers and landmarks {#ref-landmarks}
 
-### `box` *(Persian: `جعبه`; HTML: `<div>`)* {#el-box}
+### `box` _(Persian: `جعبه`; HTML: `<div>`)_ {#el-box}
 
 A generic block container (HTML `div`). It starts on a new line and takes the full width. It has no meaning of its own, so use it only to group things for layout or style when no other element fits.
 
@@ -84,7 +84,7 @@ box: padding = 12 background = "#f1f5f9" radius = 8
 end
 ```
 
-### `section` *(Persian: `بخش`; HTML: `<section>`)* {#el-section}
+### `section` _(Persian: `بخش`; HTML: `<section>`)_ {#el-section}
 
 A themed group of content, almost always with a heading at its start. A page can have many sections; give each a heading so the outline makes sense.
 
@@ -95,7 +95,7 @@ section:
 end
 ```
 
-### `article` *(Persian: `مقاله`; HTML: `<article>`)* {#el-article}
+### `article` _(Persian: `مقاله`; HTML: `<article>`)_ {#el-article}
 
 A self-contained piece that would make sense if it were copied somewhere else: a blog post, a news story, a product card, a comment. Articles can be nested, for example comments inside a post.
 
@@ -106,7 +106,7 @@ article:
 end
 ```
 
-### `aside` *(Persian: `کناری`; HTML: `<aside>`)* {#el-aside}
+### `aside` _(Persian: `کناری`; HTML: `<aside>`)_ {#el-aside}
 
 Content that is related to the main content but could be removed without breaking it: a sidebar, a note, a pull quote. Screen readers announce it as a complementary landmark.
 
@@ -117,7 +117,7 @@ aside: padding = 12 background = "#fef9c3" radius = 8
 end
 ```
 
-### `header` *(Persian: `سرصفحه`; HTML: `<header>`)* {#el-header}
+### `header` _(Persian: `سرصفحه`; HTML: `<header>`)_ {#el-header}
 
 The introduction of the page or of a section: a title, a logo, a menu. Directly in the page it is the banner landmark. Inside an `article` or `section` it introduces only that part. It cannot be placed inside another `header` or `footer`.
 
@@ -127,7 +127,7 @@ header: background = "#0f766e" color = "white" padding = 12
 end
 ```
 
-### `footer` *(Persian: `پاورقی`; HTML: `<footer>`)* {#el-footer}
+### `footer` _(Persian: `پاورقی`; HTML: `<footer>`)_ {#el-footer}
 
 The closing part of the page or of a section: author, copyright, related links. Directly in the page it is the content information landmark. It cannot be placed inside a `header` or another `footer`.
 
@@ -137,7 +137,7 @@ footer: padding = 12 border top = 1px, "solid", "#cbd5e1" color = "#475569"
 end
 ```
 
-### `nav` *(Persian: `ناوبری`; HTML: `<nav>`)* {#el-nav}
+### `nav` _(Persian: `ناوبری`; HTML: `<nav>`)_ {#el-nav}
 
 A group of links for moving around the site or the page. Not every group of links is navigation, only the main ones. When a page has several, tell them apart with `aria label`.
 
@@ -148,7 +148,7 @@ nav: aria label = "Main" layout = "row" gap = 16
 end
 ```
 
-### `main` *(Persian: `اصلی`; HTML: `<main>`)* {#el-main}
+### `main` _(Persian: `اصلی`; HTML: `<main>`)_ {#el-main}
 
 The content the page exists for. A page can have only one, and it cannot be inside an `article`, `aside`, `header`, `footer` or `nav`. A screen reader can jump straight to it.
 
@@ -159,7 +159,7 @@ main: max width = 600
 end
 ```
 
-### `search` *(Persian: `جستجو`; HTML: `<search>`)* {#el-search}
+### `search` _(Persian: `جستجو`; HTML: `<search>`)_ {#el-search}
 
 Wraps the controls used to search the page or the site. It is a landmark of its own, so a screen reader can jump to the search box. Put a form inside it.
 
@@ -169,7 +169,7 @@ search:
 end
 ```
 
-### `address` *(Persian: `آدرس`; HTML: `<address>`)* {#el-address}
+### `address` _(Persian: `آدرس`; HTML: `<address>`)_ {#el-address}
 
 Contact information for the author of the nearest `article` or of the whole page. It is not for every postal address in a text. Browsers show it in italic; `italic = false` turns that off. It cannot contain another `address`.
 
@@ -183,7 +183,7 @@ end
 
 ### Lists {#ref-lists}
 
-### `list` *(Persian: `فهرست`; HTML: `<ul>`)* {#el-list}
+### `list` _(Persian: `فهرست`; HTML: `<ul>`)_ {#el-list}
 
 A bullet list (HTML `ul`). Use it when the order of the entries does not matter. Only `item` elements can be its direct children.
 
@@ -195,7 +195,7 @@ list:
 end
 ```
 
-### `ordered list` *(Persian: `فهرست شماره‌دار`; HTML: `<ol>`)* {#el-ordered-list}
+### `ordered list` _(Persian: `فهرست شماره‌دار`; HTML: `<ol>`)_ {#el-ordered-list}
 
 A numbered list (HTML `ol`) for steps and rankings, where the order matters. Its attributes change the counting and the look of the numbers.
 
@@ -256,7 +256,7 @@ ordered list: type = "A"
 end
 ```
 
-### `item` *(Persian: `مورد`; HTML: `<li>`)* {#el-item}
+### `item` _(Persian: `مورد`; HTML: `<li>`)_ {#el-item}
 
 One entry of a `list`, an `ordered list` or a `menu` (HTML `li`). Its text goes in `content`; a nested list goes after it.
 
@@ -291,7 +291,7 @@ ordered list:
 end
 ```
 
-### `menu` *(Persian: `منو`; HTML: `<menu>`)* {#el-menu}
+### `menu` _(Persian: `منو`; HTML: `<menu>`)_ {#el-menu}
 
 A list of commands, such as the buttons of a toolbar (HTML `menu`). It holds `item` elements like a `list`. Site navigation is a `nav` with a `list`, not a `menu`.
 
@@ -305,7 +305,7 @@ end
 
 ### Description lists {#ref-definitions}
 
-### `description list` *(Persian: `فهرست تعریف`; HTML: `<dl>`)* {#el-description-list}
+### `description list` _(Persian: `فهرست تعریف`; HTML: `<dl>`)_ {#el-description-list}
 
 A list of name and value groups (HTML `dl`): a glossary, the facts about a product. Its children are `term` and `description` elements, or `box` elements that each wrap one group.
 
@@ -318,7 +318,7 @@ description list:
 end
 ```
 
-### `term` *(Persian: `واژه`; HTML: `<dt>`)* {#el-term}
+### `term` _(Persian: `واژه`; HTML: `<dt>`)_ {#el-term}
 
 The name part of a group (HTML `dt`). It may be followed by one or more `description` elements. It is allowed directly inside a `description list`, and inside a `box` there.
 
@@ -331,7 +331,7 @@ end
 
 Only inside: `description list`
 
-### `description` *(Persian: `شرح`; HTML: `<dd>`)* {#el-description}
+### `description` _(Persian: `شرح`; HTML: `<dd>`)_ {#el-description}
 
 The value part of a group (HTML `dd`). A term can have several descriptions. It is allowed directly inside a `description list`, and inside a `box` there.
 
@@ -345,7 +345,7 @@ end
 
 Only inside: `description list`
 
-### `term in box` *(Persian: `واژه`; HTML: `<dt>`)* {#el-term-in-box}
+### `term in box` _(Persian: `واژه`; HTML: `<dt>`)_ {#el-term-in-box}
 
 The same tag as `term`, used when the name sits inside a `box` that wraps one group of a `description list`. You write `term`; the compiler picks this variant from the parent. It is refused anywhere else.
 
@@ -358,7 +358,7 @@ description list:
 end
 ```
 
-### `description in box` *(Persian: `شرح`; HTML: `<dd>`)* {#el-description-in-box}
+### `description in box` _(Persian: `شرح`; HTML: `<dd>`)_ {#el-description-in-box}
 
 The same tag as `description`, used inside a `box` that wraps one group of a `description list`. You write `description`; the compiler picks this variant from the parent.
 
@@ -374,7 +374,7 @@ end
 
 ### Details, dialog and figures {#ref-widgets}
 
-### `details` *(Persian: `جزئیات`; HTML: `<details>`)* {#el-details}
+### `details` _(Persian: `جزئیات`; HTML: `<details>`)_ {#el-details}
 
 A block the reader can open and close without any script. Its first child must be a `summary`, and the rest is hidden until the block is open.
 
@@ -421,7 +421,7 @@ details: open = true
 end
 ```
 
-### `summary` *(Persian: `خلاصه`; HTML: `<summary>`)* {#el-summary}
+### `summary` _(Persian: `خلاصه`; HTML: `<summary>`)_ {#el-summary}
 
 The always visible line of a `details` block; it works as the button that opens and closes it. It must be the first child of `details`.
 
@@ -434,7 +434,7 @@ end
 
 Only inside: `details`
 
-### `dialog` *(Persian: `پنجره گفتگو`; HTML: `<dialog>`)* {#el-dialog}
+### `dialog` _(Persian: `پنجره گفتگو`; HTML: `<dialog>`)_ {#el-dialog}
 
 A box that floats above the page, for a message or a question. With `open = true` it is shown at once. To show it as a modal call `showModal` on it from a click handler, and `close` to hide it.
 
@@ -474,7 +474,7 @@ dialog: closedby = "any"
 end
 ```
 
-### `figure` *(Persian: `شکل`; HTML: `<figure>`)* {#el-figure}
+### `figure` _(Persian: `شکل`; HTML: `<figure>`)_ {#el-figure}
 
 Content that goes with the text but can stand on its own: an image, a chart, a code listing. It may hold one `figure caption`.
 
@@ -485,7 +485,7 @@ figure:
 end
 ```
 
-### `figure caption` *(Persian: `زیرنویس شکل`; HTML: `<figcaption>`)* {#el-figure-caption}
+### `figure caption` _(Persian: `زیرنویس شکل`; HTML: `<figcaption>`)_ {#el-figure-caption}
 
 The caption of a `figure` (HTML `figcaption`). A figure can have only one.
 

@@ -81,11 +81,11 @@ Here a wrong reading is corrected in place even though `readings` is not `mut`. 
 
 These are the errors you will meet most often while getting used to variables:
 
-| Code | Error | What it means |
-| --- | --- | --- |
-| `x := 5` then `x = 6` | E013 | cannot reassign immutable variable 'x'; add `mut` |
-| `mut x := 5`, never changed | E069 | declared 'mut' but never mutated; drop the `mut` |
-| `x := 5`, never used | E059 | unused variable 'x' |
-| `x := 5` twice in one block | E001 | redefinition of 'x' |
-| `mut total := 0` then `total = "ten"` | E002 | cannot assign 'str' to 'i32' |
-| `total := 5` next to `func total` | E090 | 'total' is already the name of a function in this file |
+| Code                                  | Error | What it means                                          |
+| ------------------------------------- | ----- | ------------------------------------------------------ |
+| `x := 5` then `x = 6`                 | E013  | cannot reassign immutable variable 'x'; add `mut`      |
+| `mut x := 5`, never changed           | E069  | declared 'mut' but never mutated; drop the `mut`       |
+| `x := 5`, never used                  | E059  | unused variable 'x'                                    |
+| `x := 5` twice in one block           | E001  | redefinition of 'x'                                    |
+| `mut total := 0` then `total = "ten"` | E002  | cannot assign 'str' to 'i32'                           |
+| `total := 5` next to `func total`     | E090  | 'total' is already the name of a function in this file |

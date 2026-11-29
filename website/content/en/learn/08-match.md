@@ -4,7 +4,7 @@ part: Control flow
 summary: Choosing between cases with match and switch: values, strings, enums, data and guards, struct patterns, fallthrough and switch inside loops
 seo_title: match and switch in Salam | Lesson 8 of the Salam course
 description: Choosing between cases in Salam: the match expression and statement, matching strings and enums, patterns that pull out data, guards with if, struct patterns, and the switch statement with ranges, comparison labels, fallthrough, break, break 2 and continue.
-keywords: 
+keywords:
 lead: When a value has several possible cases, reach for match or switch instead of a chain of ifs. match compares a value against patterns and checks that you have covered every case; switch is a statement in the style of C, with ranges, comparisons and fallthrough.
 ---
 
@@ -72,14 +72,14 @@ Inside a switch, `break` leaves the switch only, not the loop around it. To leav
 
 ## match or switch? {#choose}
 
-| Situation | Use |
-| --- | --- |
-| You need a value back | `match` |
-| Enum cases carry data, or you need guards or struct patterns | `match` |
-| Ranges such as `10 to 19`, or labels such as `>= 90` | `switch` |
-| One case should continue into the next | `switch` without `break` |
-| Several statements per case, on a plain enum or value | either; both check that an enum is fully covered |
-| A handful of unrelated conditions | `switch true`, or plain `if` and `else` |
+| Situation                                                    | Use                                              |
+| ------------------------------------------------------------ | ------------------------------------------------ |
+| You need a value back                                        | `match`                                          |
+| Enum cases carry data, or you need guards or struct patterns | `match`                                          |
+| Ranges such as `10 to 19`, or labels such as `>= 90`         | `switch`                                         |
+| One case should continue into the next                       | `switch` without `break`                         |
+| Several statements per case, on a plain enum or value        | either; both check that an enum is fully covered |
+| A handful of unrelated conditions                            | `switch true`, or plain `if` and `else`          |
 
 ## Things to remember {#rules}
 

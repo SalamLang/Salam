@@ -4,7 +4,7 @@ part: Server and deployment
 summary: Build a page project into a native server that answers every route with finished HTML, develop it with salam serve --render, see how hydration works, and call a backend safely with server func
 seo_title: Server rendering and server func in Salam: --ssr, hydration and calling a backend | Lesson
 description: Server rendering in the Salam programming language: salam build --platform=web --ssr, salam serve --render and hydration, plus server func: wire types, secrets with env, the backend warning W280, errors E285 to E289 and how the browser and native stubs call the server.
-keywords: 
+keywords:
 lead: A page project is a static site by default: the browser downloads a script that draws the page. With server rendering the server sends the finished HTML for the route that was asked for, the visitor sees it at once, and the script then takes over. This lesson shows the commands, how the browser takes the page over, and how a page calls a backend through a server func without a secret ever reaching the browser.
 ---
 
@@ -92,14 +92,14 @@ end
 
 Parameters and the result travel as JSON, so they must be wire types: `int`, `float`, `bool`, `str`, enums (as their member name), structs and `Vector`s of wire types, and an optional `T?`. Pointers, references and closures cannot cross: E285 names the parameter. `HashMap` and arrays are not wire types yet. The rest of the rules are checked at compile time:
 
-| code | meaning |
-| --- | --- |
-| E285 | a parameter or result type cannot cross the network |
-| E286 | code that runs in the browser uses something that only exists on the server, such as `env` |
+| code | meaning                                                                                                                      |
+| ---- | ---------------------------------------------------------------------------------------------------------------------------- |
+| E285 | a parameter or result type cannot cross the network                                                                          |
+| E286 | code that runs in the browser uses something that only exists on the server, such as `env`                                   |
 | E287 | a `server func` that is a method, is not at the top level, or sits in an included or imported file instead of the entry file |
-| E288 | two server functions have the same name (the wire name is the function name, so overloads are not allowed) |
-| E289 | a static build can reach a server function, see below |
-| W280 | the body looks like backend code |
+| E288 | two server functions have the same name (the wire name is the function name, so overloads are not allowed)                   |
+| E289 | a static build can reach a server function, see below                                                                        |
+| W280 | the body looks like backend code                                                                                             |
 
 ## Secrets stay on the server {#secrets}
 
@@ -107,7 +107,7 @@ Read addresses, tokens and keys with `env.Get("NAME")` inside a server function 
 
 ## Keeping it a thin layer {#backend}
 
-A server function is a window, not a backend. If its body imports or calls `db`, `fs`, `os`, `exec`, `process`, the database drivers (`sqlite`, `postgres`, `mysql`, `redis`), a router or the server types of `net.http`, the compiler warns with W280, once per package per function: *this looks like backend code; call your API from here instead*. A project that really wants it writes this in a `salam.cfg` next to the entry file or in one of its three parent folders:
+A server function is a window, not a backend. If its body imports or calls `db`, `fs`, `os`, `exec`, `process`, the database drivers (`sqlite`, `postgres`, `mysql`, `redis`), a router or the server types of `net.http`, the compiler warns with W280, once per package per function: _this looks like backend code; call your API from here instead_. A project that really wants it writes this in a `salam.cfg` next to the entry file or in one of its three parent folders:
 
 ```
 allow_backend = true

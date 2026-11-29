@@ -4,7 +4,7 @@ part: Web pages
 summary: Audio and video events, a custom player, animation and transition events, slot changes, captions, canvas context loss and security policy violations
 seo_title: Media, animation and transition events in Salam pages | Lesson 42
 description: The events of audio and video from load start to ended, a custom player with time update and volume change, seeking and rate change, captions with cue change, animation and transition events, slot change, canvas context lost and restored, and security policy violation, with tested examples.
-keywords: 
+keywords:
 lead: Sound, video, animations and transitions all report what they are doing through events, and so do a few special parts of the page: slots, canvases and the security policy. This lesson covers the 33 events for them, builds a small player, and says exactly when the browser fires the ones you cannot trigger by hand.
 ---
 
@@ -91,7 +91,7 @@ A few events need a network that fails or a graphics system that breaks, so no e
 
 ## Reference: every event of this lesson {#reference}
 
-All of these are global attributes, but each one only fires on the elements named in its description. The examples are compiled by the checker; where an example needs a media file it uses an address that does not exist, so the event is described and not run. Three events of this lesson end in *end* or *ended*: `ended`, `animation end` and `transition end`. In Persian their names start with `اتمام` and not `پایان`, because `پایان` on its own would end the element.
+All of these are global attributes, but each one only fires on the elements named in its description. The examples are compiled by the checker; where an example needs a media file it uses an address that does not exist, so the event is described and not run. Three events of this lesson end in _end_ or _ended_: `ended`, `animation end` and `transition end`. In Persian their names start with `اتمام` and not `پایان`, because `پایان` on its own would end the element.
 
 ### Loading {#ref-load}
 

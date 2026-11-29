@@ -12,16 +12,16 @@ lead: Salam is statically typed: the type of every value is known before the pro
 
 {{example.types-basic}}
 
-| Type | Persian | What it holds |
-| --- | --- | --- |
-| `int` | `صحیح` | A 32-bit whole number |
-| `i8`, `i16`, `i64`, `i128` | `صحیح۸`, `صحیح۱۶`, `صحیح۶۴`, `صحیح۱۲۸` | A whole number of a fixed width |
-| `uint`, `u8` to `u128` | `طبیعی`, `طبیعی۸` to `طبیعی۱۲۸` | An unsigned whole number |
-| `f64`, `f32` | `اعشار۶۴`, `اعشار۳۲` | A decimal number |
-| `bool` | `منطقی` | `true` or `false` |
-| `str` | `رشته` | Text, in Unicode |
-| `char` | `نویسه` | One character, such as `u'S'` |
-| `usize`, `size` | `اندازه مثبت`, `اندازه` | A number the width of a memory address |
+| Type                       | Persian                                | What it holds                          |
+| -------------------------- | -------------------------------------- | -------------------------------------- |
+| `int`                      | `صحیح`                                 | A 32-bit whole number                  |
+| `i8`, `i16`, `i64`, `i128` | `صحیح۸`, `صحیح۱۶`, `صحیح۶۴`, `صحیح۱۲۸` | A whole number of a fixed width        |
+| `uint`, `u8` to `u128`     | `طبیعی`, `طبیعی۸` to `طبیعی۱۲۸`        | An unsigned whole number               |
+| `f64`, `f32`               | `اعشار۶۴`, `اعشار۳۲`                   | A decimal number                       |
+| `bool`                     | `منطقی`                                | `true` or `false`                      |
+| `str`                      | `رشته`                                 | Text, in Unicode                       |
+| `char`                     | `نویسه`                                | One character, such as `u'S'`          |
+| `usize`, `size`            | `اندازه مثبت`, `اندازه`                | A number the width of a memory address |
 
 Text has a lesson of its own, [strings and text](/learn/strings/). This one is about numbers, booleans and characters, and about moving values from one type to another.
 

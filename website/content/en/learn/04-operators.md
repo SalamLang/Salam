@@ -25,7 +25,7 @@ Dividing two whole numbers gives a whole number: `17 / 5` is 3, and `%` gives wh
 Two details are worth remembering:
 
 - Division cuts toward zero, so `-7 / 2` is -3, and the remainder takes the sign of the left side, so `-7 % 2` is -1. A test such as `n % 2 == 1` therefore misses negative odd numbers; `n % 2 != 0` catches them all.
-- `%` also works on decimals, as C's `fmod` does: the result keeps the sign of the left number, so `-7.5 % 2.0` is `-1.5`, and `x % 0.0` is NaN. Dividing by a literal `0` is a compile error too, but a zero that turns up at run time is not checked for you and can crash the program, so test the divisor first.
+- `%` also works on decimals, as C's `fmod` does: the result keeps the sign of the left number, so `-7.5 % 2.0` is `-1.5`, and `x % 0.0` is NaN. Dividing by a literal `0` is a compile error too, but a zero that turns up at runtime is not checked for you and can crash the program, so test the divisor first.
 
 ## Powers {#power}
 
@@ -87,20 +87,20 @@ Keep the parentheses in `(perms & WRITE) != 0`. As in C, `&` binds more loosely 
 
 From the tightest binding to the loosest. Operators on the same row are worked out from left to right, except `**`.
 
-| Operators | Example |
-| --- | --- |
-| `as` | `x / 2 as f64` converts only the 2 |
-| `**` (right to left) | `2 ** 3 ** 2` is 512 |
-| unary `-`, `~`, `not` | `-2 ** 2` is -4 |
-| `*`, `/`, `%` | `2 + 3 * 4` is 14 |
-| `+`, `-` | `1 << 4 + 1` is 32 |
-| `<<`, `>>` | `1 << 2 < 5` is true |
-| `<`, `<=`, `>`, `>=` |  |
-| `==`, `!=` |  |
-| `&`, then `^`, then `\|` | `6 & 3 \| 8` is 10 |
-| `and` |  |
-| `or` | `true or true and false` is true |
-| `? :` | `ok ? 1 : 2 + 10` is 1 or 12 |
+| Operators                | Example                            |
+| ------------------------ | ---------------------------------- |
+| `as`                     | `x / 2 as f64` converts only the 2 |
+| `**` (right to left)     | `2 ** 3 ** 2` is 512               |
+| unary `-`, `~`, `not`    | `-2 ** 2` is -4                    |
+| `*`, `/`, `%`            | `2 + 3 * 4` is 14                  |
+| `+`, `-`                 | `1 << 4 + 1` is 32                 |
+| `<<`, `>>`               | `1 << 2 < 5` is true               |
+| `<`, `<=`, `>`, `>=`     |                                    |
+| `==`, `!=`               |                                    |
+| `&`, then `^`, then `\|` | `6 & 3 \| 8` is 10                 |
+| `and`                    |                                    |
+| `or`                     | `true or true and false` is true   |
+| `? :`                    | `ok ? 1 : 2 + 10` is 1 or 12       |
 
 When you have to stop and think about the order, add parentheses. They cost nothing and the next reader will not have to think either.
 

@@ -4,7 +4,7 @@ part: Layout language
 summary: Running a page as a desktop program with --ui=native, and what only the web build has
 seo_title: Salam native apps: run a page with --ui=native | Salam course
 description: Run a Salam page as a native desktop program with salam run --ui=native or salam build --ui=native: a hello window, how the same page language and style properties apply, what is web only (SEO, meta, head link, scripts) and how to keep one page for both targets.
-keywords: 
+keywords:
 lead: A page can run in a native window instead of a browser. You write the same page language, with the same style properties, and Salam draws the window itself. This lesson starts with a hello window and then lists what only the web build has.
 ---
 

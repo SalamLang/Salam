@@ -24,4 +24,5 @@ for src in "$content/$lang/examples"/*.salam; do
         failed=$((failed + 1))
     fi
 done
-echo "previews: $(ls "$out/public/previews" | grep -c "^$lang-") built, $failed failed"
+built=$(find "$out/public/previews" -maxdepth 1 -name "$lang-*" | wc -l)
+echo "previews: $built built, $failed failed"

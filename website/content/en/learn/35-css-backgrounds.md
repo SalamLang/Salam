@@ -4,7 +4,7 @@ part: Web pages
 summary: Backgrounds in the page language: colours, gradients, images, opacity, filters and transforms
 seo_title: Salam page language: backgrounds, gradients and effects | Salam course
 description: Paint elements in the Salam page language: background colours, linear and radial gradients, layered backgrounds, opacity, blur and colour filters, translate, rotate, scale and skew. The same code runs on web and native.
-keywords: 
+keywords:
 lead: A background is a paint: a colour, a gradient or an image. This lesson shows the paints, how to layer them, and the effects that change how a whole element is drawn.
 ---
 

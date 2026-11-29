@@ -4,7 +4,7 @@ part: Server and deployment
 summary: A complete guide to salam serve: serving a folder, writing the config file, virtual hosts, several domains and subdomains, PHP through php-fpm, Python and Go, using it from Salam itself, HTTPS and deployment
 seo_title: salam serve: the complete guide to Salam's web server | config, domains, PHP and deployment
 description: Learn salam serve in the Salam programming language: serve a folder, write the block config, run virtual hosts, point several domains and subdomains at one project, connect PHP with php-fpm, Python and Go through FastCGI or a proxy, embed the server in a Salam program, add HTTPS and deploy it with systemd.
-keywords: 
+keywords:
 lead: salam serve does two things: it serves one folder over HTTP for development, or it runs several real sites from a config file with virtual hosts, locations, redirects, caching and a PHP backend. This lesson covers both modes, then several domains and subdomains, PHP, Python and Go, and finally HTTPS and production deployment.
 ---
 
@@ -14,11 +14,11 @@ The web server is written in Salam itself: the [net/httpd](/std/net/httpd/) pack
 
 It has two modes that must not be confused:
 
-| Mode | Command | What it is for |
-| --- | --- | --- |
-| Serve one folder | `salam serve [dir]` | Quick preview of a static site, checking the output of `salam build --platform=web`, local development |
-| Several sites from a config | `salam serve --config=web.salam` | Several domains and subdomains, locations, redirects, caching, an access log, PHP and FastCGI |
-| Check the config only | `salam serve --config=web.salam --test` | Before deploying or in CI; it opens no port |
+| Mode                        | Command                                 | What it is for                                                                                         |
+| --------------------------- | --------------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| Serve one folder            | `salam serve [dir]`                     | Quick preview of a static site, checking the output of `salam build --platform=web`, local development |
+| Several sites from a config | `salam serve --config=web.salam`        | Several domains and subdomains, locations, redirects, caching, an access log, PHP and FastCGI          |
+| Check the config only       | `salam serve --config=web.salam --test` | Before deploying or in CI; it opens no port                                                            |
 
 The first mode is deliberately simple: no TLS, no `ETag`, no byte ranges and no location rules. The second mode is what you want for a real site. If you only have a static folder and need no rules, the first mode is enough; but you can move it to the second mode with a tiny config and gain caching, `ETag` and dotfile blocking.
 
@@ -62,7 +62,7 @@ A page with a [routes block](/learn/web-projects/#routes) in history mode change
 - nginx: `location / { try_files $uri $uri/ /index.html; }`.
 - Hosts with no rewrite rules: `salam build --platform=web` (and `salam build --platform=web --inline`) also write `about/index.html` for every route without parameters, with that route's title, and a `404.html` copy of the app. GitHub Pages and most static hosts serve `404.html` for unknown paths, so `/users/3` opens the app too. An existing `404.html` that salam did not write is left alone.
 - Those files, and `index.html` for `/`, are pre-rendered: the route's screen is already in the HTML, so it shows before the script runs and crawlers read it. salam computes it at build time from the starting values of the state. A part that needs the browser, such as storage or a timer, stays empty and the script fills it as before. `404.html` stays empty, so the fallback should send it rather than `index.html`, or a deep link shows the home screen for a moment. The `.htaccess` and `salam serve` already do; for nginx write `try_files $uri $uri/ /404.html;`.
-- A page whose path has parameters, such as `pages/user/[id].salam`, is built only for the paths it lists: `prerender = ["/user/1", "/user/2"]` at the top of its component writes `user/1/index.html` and `user/2/index.html`, each with its own screen and its title worked out at build time. Every listed path must match the route (E269), and a page with `page.Guard` is not pre-rendered. Other ids still open through the `404.html` fallback.
+- A page whose path has parameters, such as `pages/user/[id].salam`, is built only for the paths it lists: `prerender = ["/user/1", "/user/2"]` at the top of its component writes `user/1/index.html` and `user/2/index.html`, each with its own screen and its title worked out at build time. Every listed path must match the route (E269), and a page with `page.Guard` is not pre-rendered. Other IDs still open through the `404.html` fallback.
 - In `mode = hash` there is only `index.html`, and it is pre-rendered with the home screen. When the address points at another screen, as in `/#/about`, a small script in the head hides the page until the router has drawn that screen, so the home screen never flashes.
 - Hosts with no rewrite rules at all (GitHub Pages, a plain bucket): build with `mode = hash`; the route lives after `#` and the server only ever sees `/`.
 
@@ -102,7 +102,7 @@ salam serve dist --port=8080
 
 For a multi-page site, `salam build --platform=web` writes each page to its own HTML file and puts the CSS and JS next to it. If you built with `--split`, the CSS and JS are separate files that can get a long cache. The HTML, CSS and JS are fully minified by default; add `--pretty` to get readable, indented output instead. Static pages are complete as they are; for dynamic parts go to [using Salam itself](#salam).
 
-The Salam website itself previews its output the same way: `salam serve website/dist/fa`.
+The Salam site itself previews its output the same way: `salam serve website/dist/fa`.
 
 ## Configuration: from one site to several {#config}
 
@@ -140,26 +140,26 @@ A successful run prints one line: `configuration is ok: 3 site(s), 2 listener(s)
 
 This table lists every config setting. The "where" column says whether it applies at site level, location level, or both.
 
-| Setting | Where | Meaning |
-| --- | --- | --- |
-| `listen = 80` | site | The port, optionally with an address: `listen = "127.0.0.1:8080"`. It can be repeated so one site listens on several ports. Without it, port 80. |
-| `names = "a.com www.a.com"` | site | Host names separated by spaces. `*.a.com` matches every host ending in `.a.com`, even several subdomain levels. |
-| `default = true` | site | The default site on that port for names no other site claims. |
-| `root = "/srv/site"` | site and location | The folder the request path is appended to. A location `root` replaces the site root. |
-| `alias = "/srv/files"` | prefix location only | Replaces the matched prefix: with `location "/dl/": alias = "/srv/files" end` the path `/dl/a.zip` becomes `/srv/files/a.zip`. It does not work with `=` or `~`. |
-| `index = "index.html index.htm"` | site and location | Files tried in order for a folder. The default is `index.html`. |
-| `return = 200 "ok"` | site and location | Answers immediately with a status and an optional text. Good for health checks and maintenance pages. |
-| `redirect = "https://$host$request_uri"` | site and location | Redirects; `code` changes the status (301 by default). Variables: `$host`, `$uri`, `$args`, `$request_uri` and `$scheme`. `$scheme` is always `http`. |
-| `code = 302` | site and location | Sets the redirect status code from 100 to 599. |
-| `cache = 30d` | site and location | Sends `Cache-Control: public, max-age=...` with static files. Units: `s`, `m`, `h`, `d`, `w`, `y`. |
-| `header = "Name" "value"` | site and location | Adds one response header; exactly two strings. It can be repeated. Site headers apply to every response and location headers only to that location; when the name is the same, the header that appears later in the file wins. |
-| `error page = 404 "404.html"` | site and location | A file relative to `root` sent with the same error status. The code is 400 to 599. |
-| `fallback = "/index.html"` | site and location | For a single-page app: a GET or HEAD page path with no file gets this file with status 200. Paths whose last segment has an extension still get a 404 unless the browser asks for HTML. |
-| `fastcgi_pass = "127.0.0.1:9000"` | site and location | Hands matching requests to a FastCGI backend such as php-fpm. TCP only; Unix sockets are not supported. |
-| `fastcgi_index = "index.php"` | site and location | The script used for a path ending in `/`. The default is `index.php`. |
-| `fastcgi_timeout = 30s` | site and location | The maximum time for one request to the backend; 30 seconds by default. It covers the whole exchange. |
-| `fastcgi_param = "NAME" "value"` | site and location | Adds or overrides a CGI variable; it can be repeated. It understands `$uri` and `$header:Name`. |
-| `log: access = "..."` | server level | The access log in a file, or `"stdout"` / `"stderr"`. The server will not start if it cannot open it. |
+| Setting                                  | Where                | Meaning                                                                                                                                                                                                                        |
+| ---------------------------------------- | -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `listen = 80`                            | site                 | The port, optionally with an address: `listen = "127.0.0.1:8080"`. It can be repeated so one site listens on several ports. Without it, port 80.                                                                               |
+| `names = "a.com www.a.com"`              | site                 | Hostnames separated by spaces. `*.a.com` matches every host ending in `.a.com`, even several subdomain levels.                                                                                                                 |
+| `default = true`                         | site                 | The default site on that port for names no other site claims.                                                                                                                                                                  |
+| `root = "/srv/site"`                     | site and location    | The folder the request path is appended to. A location `root` replaces the site root.                                                                                                                                          |
+| `alias = "/srv/files"`                   | prefix location only | Replaces the matched prefix: with `location "/dl/": alias = "/srv/files" end` the path `/dl/a.zip` becomes `/srv/files/a.zip`. It does not work with `=` or `~`.                                                               |
+| `index = "index.html index.htm"`         | site and location    | Files tried in order for a folder. The default is `index.html`.                                                                                                                                                                |
+| `return = 200 "ok"`                      | site and location    | Answers immediately with a status and an optional text. Good for health checks and maintenance pages.                                                                                                                          |
+| `redirect = "https://$host$request_uri"` | site and location    | Redirects; `code` changes the status (301 by default). Variables: `$host`, `$uri`, `$args`, `$request_uri` and `$scheme`. `$scheme` is always `http`.                                                                          |
+| `code = 302`                             | site and location    | Sets the redirect status code from 100 to 599.                                                                                                                                                                                 |
+| `cache = 30d`                            | site and location    | Sends `Cache-Control: public, max-age=...` with static files. Units: `s`, `m`, `h`, `d`, `w`, `y`.                                                                                                                             |
+| `header = "Name" "value"`                | site and location    | Adds one response header; exactly two strings. It can be repeated. Site headers apply to every response and location headers only to that location; when the name is the same, the header that appears later in the file wins. |
+| `error page = 404 "404.html"`            | site and location    | A file relative to `root` sent with the same error status. The code is 400 to 599.                                                                                                                                             |
+| `fallback = "/index.html"`               | site and location    | For a single-page app: a GET or HEAD page path with no file gets this file with status 200. Paths whose last segment has an extension still get a 404 unless the browser asks for HTML.                                        |
+| `fastcgi_pass = "127.0.0.1:9000"`        | site and location    | Hands matching requests to a FastCGI backend such as php-fpm. TCP only; Unix sockets are not supported.                                                                                                                        |
+| `fastcgi_index = "index.php"`            | site and location    | The script used for a path ending in `/`. The default is `index.php`.                                                                                                                                                          |
+| `fastcgi_timeout = 30s`                  | site and location    | The maximum time for one request to the backend; 30 seconds by default. It covers the whole exchange.                                                                                                                          |
+| `fastcgi_param = "NAME" "value"`         | site and location    | Adds or overrides a CGI variable; it can be repeated. It understands `$uri` and `$header:Name`.                                                                                                                                |
+| `log: access = "..."`                    | server level         | The access log in a file, or `"stdout"` / `"stderr"`. The server will not start if it cannot open it.                                                                                                                          |
 
 ## Location rules and the matching order {#locations}
 
@@ -472,25 +472,25 @@ web.salam:2:5: root '/srv/does-not-exist' is not a directory
 configuration is not valid
 ```
 
-| Message or symptom | Meaning and fix |
-| --- | --- |
-| `root '...' is not a directory` | The folder must exist at load time. Fix the path or create it first. |
-| `name '...' is used by two sites on port ...` | Two sites claim one name on one port. Rename one or use a different port. |
-| `site number N has no names and is not the default site` | Every site needs either `names` or `default = true`. |
-| `a location path must start with '/'` | A prefix path must start with a slash. Use `~` for a regular expression. |
-| `fastcgi_pass cannot read a unix socket yet` | Put php-fpm on TCP: `listen = 127.0.0.1:9000`. |
-| `tls is not available yet` | Do not put TLS in Salam; put Caddy or nginx in front. |
-| A 502 response | The FastCGI backend is unreachable, the address is wrong, or the backend died. Check the TCP connection and the php-fpm log. |
-| A 404 for an extensionless PHP path | Salam could not find a script file. Use `index.php` in the URL or put a rewriting proxy in front. |
-| A 405 response | A method other than GET or HEAD on a static file. Check `Allow`; use FastCGI or a Salam application for an API. |
-| A 404 for `.env` and dotfiles | Config mode blocks them; the only exception is `.well-known`. Keep secrets outside `root`. |
+| Message or symptom                                       | Meaning and fix                                                                                                              |
+| -------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| `root '...' is not a directory`                          | The folder must exist at load time. Fix the path or create it first.                                                         |
+| `name '...' is used by two sites on port ...`            | Two sites claim one name on one port. Rename one or use a different port.                                                    |
+| `site number N has no names and is not the default site` | Every site needs either `names` or `default = true`.                                                                         |
+| `a location path must start with '/'`                    | A prefix path must start with a slash. Use `~` for a regular expression.                                                     |
+| `fastcgi_pass cannot read a unix socket yet`             | Put php-fpm on TCP: `listen = 127.0.0.1:9000`.                                                                               |
+| `tls is not available yet`                               | Do not put TLS in Salam; put Caddy or nginx in front.                                                                        |
+| A 502 response                                           | The FastCGI backend is unreachable, the address is wrong, or the backend died. Check the TCP connection and the php-fpm log. |
+| A 404 for an extensionless PHP path                      | Salam could not find a script file. Use `index.php` in the URL or put a rewriting proxy in front.                            |
+| A 405 response                                           | A method other than GET or HEAD on a static file. Check `Allow`; use FastCGI or a Salam application for an API.              |
+| A 404 for `.env` and dotfiles                            | Config mode blocks them; the only exception is `.well-known`. Keep secrets outside `root`.                                   |
 
 A few debugging notes that cost a lot of time:
 
 - `--test` checks only the config, the existence of `root` and `alias`; it does not check that php-fpm is healthy, that a script exists for each request, or that a port is free.
 - If the server will not start and prints `cannot listen on ...`, the port is taken. Check with `lsof -i :80` or `ss -ltnp`.
 - If you change the config, a running server keeps the sites it started with; start it again.
-- Host names are lowercased and lose the port and a trailing dot; `WWW.Example.COM.` is `www.example.com`.
+- Hostnames are lowercased and lose the port and a trailing dot; `WWW.Example.COM.` is `www.example.com`.
 - The access log has time, host, method, path and status; it has no client IP and no response time. Keep the proxy log in front if you need those.
 
 ## Production deployment and a checklist {#production}
@@ -539,16 +539,16 @@ A short checklist before release:
 
 ## Which option should I choose? {#summary}
 
-| Need | Recommended option |
-| --- | --- |
-| Quick preview of a folder in development | `salam serve dir` |
-| A real static site with caching and a 404 page | Config mode with one `site:` and `cache` |
-| Several domains on one server | One file with several `site:` blocks and separate `names` |
-| Several subdomains for one project | One `site:` with wildcard names and one `root`; pull special subdomains out with exact sites |
-| PHP | `fastcgi_pass` to php-fpm on TCP |
-| Python, Go, Node | Caddy or nginx as a reverse proxy; FastCGI only if the app supports it |
-| A dynamic application written in Salam | Run the `net/http` program directly or put it behind Caddy |
-| HTTPS | Caddy or nginx; salam serve does not obtain certificates |
-| WebSocket | In the Salam application with `net/websocket`; salam serve is not a WebSocket proxy |
+| Need                                           | Recommended option                                                                           |
+| ---------------------------------------------- | -------------------------------------------------------------------------------------------- |
+| Quick preview of a folder in development       | `salam serve dir`                                                                            |
+| A real static site with caching and a 404 page | Config mode with one `site:` and `cache`                                                     |
+| Several domains on one server                  | One file with several `site:` blocks and separate `names`                                    |
+| Several subdomains for one project             | One `site:` with wildcard names and one `root`; pull special subdomains out with exact sites |
+| PHP                                            | `fastcgi_pass` to php-fpm on TCP                                                             |
+| Python, Go, Node                               | Caddy or nginx as a reverse proxy; FastCGI only if the app supports it                       |
+| A dynamic application written in Salam         | Run the `net/http` program directly or put it behind Caddy                                   |
+| HTTPS                                          | Caddy or nginx; salam serve does not obtain certificates                                     |
+| WebSocket                                      | In the Salam application with `net/websocket`; salam serve is not a WebSocket proxy          |
 
 In the end, `salam serve` is a small, readable server for static sites and FastCGI, not a full nginx replacement. For a static site or several static domains with PHP, everything fits in one command and one text file. For other HTTP applications and TLS, put a simple proxy in front and let each tool do its own job.

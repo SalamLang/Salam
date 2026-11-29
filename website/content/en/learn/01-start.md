@@ -20,18 +20,18 @@ In an English file the function is always `main`; in a Persian file it is always
 
 Save your code in a file with a `.salam` extension, say `hello.salam`. `salam run hello.salam` compiles it and runs it straight away. If you want a standalone executable instead, use `salam build hello.salam` and a native binary appears next to your source. You can also run every example here in the [online editor](https://editor.salamlang.ir) without installing anything.
 
-| Command | What it does |
-| --- | --- |
-| `salam run hello.salam` | Compiles the program, runs it, and keeps nothing afterwards |
-| `salam build hello.salam` | Builds a native executable named `hello` that runs without Salam installed |
-| `salam exec hello.salam` | Runs the program in the interpreter, with no C compiler involved |
-| `salam format hello.salam` | Rewrites the file in the standard layout; `--check` only reports |
-| `salam translate fa hello.salam` | Writes a Persian copy, `hello.fa.salam`; `translate en` goes the other way |
-| `salam new shop` | Creates a project folder `shop` with a `main.salam` and a `salam.toml` inside; `salam run` in that folder runs it |
-| `salam add github.com/owner/repo` | Adds a package from GitHub to the project; `remove`, `update` and `deps` manage the rest (see [packages](/learn/packages/#remote)) |
-| `salam version` | Prints the version of the compiler |
-| `salam upgrade` | Upgrades the compiler and its standard library to the newest release; `--check` only reports whether one is out |
-| `salam upgrade-std` | Updates only the standard library from GitHub (`main` by default, or a branch, tag or commit); the compiler stays as it is. `--check` only reports whether it changed |
+| Command                           | What it does                                                                                                                                                          |
+| --------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `salam run hello.salam`           | Compiles the program, runs it, and keeps nothing afterwards                                                                                                           |
+| `salam build hello.salam`         | Builds a native executable named `hello` that runs without Salam installed                                                                                            |
+| `salam exec hello.salam`          | Runs the program in the interpreter, with no C compiler involved                                                                                                      |
+| `salam format hello.salam`        | Rewrites the file in the standard layout; `--check` only reports                                                                                                      |
+| `salam translate fa hello.salam`  | Writes a Persian copy, `hello.fa.salam`; `translate en` goes the other way                                                                                            |
+| `salam new shop`                  | Creates a project folder `shop` with a `main.salam` and a `salam.toml` inside; `salam run` in that folder runs it                                                     |
+| `salam add github.com/owner/repo` | Adds a package from GitHub to the project; `remove`, `update` and `deps` manage the rest (see [packages](/learn/packages/#remote))                                    |
+| `salam version`                   | Prints the version of the compiler                                                                                                                                    |
+| `salam upgrade`                   | Upgrades the compiler and its standard library to the newest release; `--check` only reports whether one is out                                                       |
+| `salam upgrade-std`               | Updates only the standard library from GitHub (`main` by default, or a branch, tag or commit); the compiler stays as it is. `--check` only reports whether it changed |
 
 ## Printing output {#print}
 
@@ -97,13 +97,13 @@ A real program is more than `main`. A source file is read from the top, in this 
 
 Salam checks a lot before it runs anything, and it points at the exact line and column with a message that says what to do. These are the ones a beginner meets first:
 
-| You wrote | The compiler says |
-| --- | --- |
-| `println("hi")` | print arguments must not be wrapped in parentheses; remove them |
-| `println` on its own | print needs a value: write 'println ""' for an empty line |
-| `println "a" "b"` | expected ',' between the values to print |
-| `x := 5`, and `x` is never used | E059: unused variable 'x' |
-| `a && b` | '&&' is not a Salam operator; write 'and' |
+| You wrote                       | The compiler says                                               |
+| ------------------------------- | --------------------------------------------------------------- |
+| `println("hi")`                 | print arguments must not be wrapped in parentheses; remove them |
+| `println` on its own            | print needs a value: write 'println ""' for an empty line       |
+| `println "a" "b"`               | expected ',' between the values to print                        |
+| `x := 5`, and `x` is never used | E059: unused variable 'x'                                       |
+| `a && b`                        | '&&' is not a Salam operator; write 'and'                       |
 
 Read the first message first: one mistake can cause a few more errors below it, and those usually go away once the first is fixed. The [compiler rules lesson](/learn/rules/) explains the stricter checks and why they help.
 

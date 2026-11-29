@@ -4,7 +4,7 @@ part: Web pages
 summary: Making a page react: state with :=, events, if and each, components, and other properties for the pointer and scrolling
 seo_title: Salam page language: state, events, if, each and components | Salam course
 description: Make Salam pages interactive: declare state with name := value, change it in click handlers, show parts with if, repeat parts with each, and package pages as components. The compiler works out what to redraw, on web and native.
-keywords: 
+keywords:
 lead: A page can hold state. You declare a name with `:=`, change it in an event handler, and the parts of the page that read it are redrawn. You do not write any update code.
 ---
 

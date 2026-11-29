@@ -4,7 +4,7 @@ part: Larger programs
 summary: Code for each operating system and processor, build flags with -D, and debug-only checks, all decided while compiling
 seo_title: Conditional compilation and platform flags in Salam | Lesson 21
 description: Conditional compilation in Salam: if on SALAM_OS_WINDOWS, SALAM_OS_LINUX and SALAM_ARCH_X64, platform constants, SALAM_OS as a value, your own -D flags with defined(), -d constants, debug-only checks with SALAM_SAFE, and checking other platforms with --target.
-keywords: 
+keywords:
 lead: Sometimes code has to differ a little between Windows, macOS and Linux, or between a debug build and a release build. Salam makes that choice while compiling, so the branch that does not apply is not in the program at all and costs nothing at run time.
 ---
 
@@ -20,21 +20,21 @@ A top-level `if` needs a condition the compiler can work out on its own. Writing
 
 The compiler defines a set of `bool` flags that describe the machine the program is built for. One operating system flag and one processor flag are true, plus the family flags that go with them: Linux and macOS also set `SALAM_OS_UNIX`, Android sets `SALAM_OS_LINUX` as well, and macOS and the BSDs set `SALAM_OS_BSD`.
 
-| Flag | True when building for |
-| --- | --- |
-| `SALAM_OS_WINDOWS` | Windows, together with `SALAM_OS_WIN64` or `SALAM_OS_WIN32` |
-| `SALAM_OS_LINUX` | Linux and Android |
-| `SALAM_OS_MAC` | macOS |
-| `SALAM_OS_ANDROID` | Android |
-| `SALAM_OS_FREEBSD`, `SALAM_OS_OPENBSD`, `SALAM_OS_NETBSD` | each BSD |
-| `SALAM_OS_BSD` | macOS and the BSDs |
-| `SALAM_OS_UNIX` | every Unix-like system, WebAssembly included |
-| `SALAM_OS_WASM` | WebAssembly |
-| `SALAM_ARCH_X64`, `SALAM_ARCH_X86` | 64-bit and 32-bit Intel and AMD |
-| `SALAM_ARCH_ARM64`, `SALAM_ARCH_ARM` | 64-bit and 32-bit ARM |
-| `SALAM_ARCH_RISCV64` | 64-bit RISC-V |
-| `SALAM_ARCH_WASM` | WebAssembly |
-| `SALAM_SAFE` | any build made without `--release` |
+| Flag                                                      | True when building for                                      |
+| --------------------------------------------------------- | ----------------------------------------------------------- |
+| `SALAM_OS_WINDOWS`                                        | Windows, together with `SALAM_OS_WIN64` or `SALAM_OS_WIN32` |
+| `SALAM_OS_LINUX`                                          | Linux and Android                                           |
+| `SALAM_OS_MAC`                                            | macOS                                                       |
+| `SALAM_OS_ANDROID`                                        | Android                                                     |
+| `SALAM_OS_FREEBSD`, `SALAM_OS_OPENBSD`, `SALAM_OS_NETBSD` | each BSD                                                    |
+| `SALAM_OS_BSD`                                            | macOS and the BSDs                                          |
+| `SALAM_OS_UNIX`                                           | every Unix-like system, WebAssembly included                |
+| `SALAM_OS_WASM`                                           | WebAssembly                                                 |
+| `SALAM_ARCH_X64`, `SALAM_ARCH_X86`                        | 64-bit and 32-bit Intel and AMD                             |
+| `SALAM_ARCH_ARM64`, `SALAM_ARCH_ARM`                      | 64-bit and 32-bit ARM                                       |
+| `SALAM_ARCH_RISCV64`                                      | 64-bit RISC-V                                               |
+| `SALAM_ARCH_WASM`                                         | WebAssembly                                                 |
+| `SALAM_SAFE`                                              | any build made without `--release`                          |
 
 A few more hold a value instead of `true` or `false`. `SALAM_OS` is text such as `"windows"`, `"linux"`, `"mac"`, `"android"` or `"freebsd"`, and `SALAM_ARCH` is `"x64"`, `"x86"`, `"arm64"`, `"arm"`, `"riscv64"` or `"wasm"`. A program compiled to JavaScript (`salam build --platform=js`, and the scripts of a page) gets `"js"` for both, and every `SALAM_OS_*` and `SALAM_ARCH_*` flag is `false` there, because the same code runs in any browser or under Node. `SALAM_VERSION` is the compiler version as text, such as `"0.5.0"`, and `SALAM_VERSION_CODE` the same version as a number, `500`. In a Persian program each of these names has a Persian spelling; the [glossary](/learn/keywords/) lists them all.
 
@@ -50,7 +50,7 @@ The branch that is kept is not a block of its own: what it declares stays visibl
 
 ## Flags as ordinary values {#value}
 
-Outside an `if` these names are plain constants. You can print one, store it in a variable, use it in a `switch`, or mix it with a test that runs at run time, as in `if SALAM_OS_WINDOWS and retries > 0:`, where only the second half is left for the running program:
+Outside an `if` these names are plain constants. You can print one, store it in a variable, use it in a `switch`, or mix it with a test that runs at runtime, as in `if SALAM_OS_WINDOWS and retries > 0:`, where only the second half is left for the running program:
 
 {{example.comptime-value}}
 

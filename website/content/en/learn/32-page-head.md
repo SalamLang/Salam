@@ -4,7 +4,7 @@ part: Web pages
 summary: The settings of the page, the head with meta and links, scripts, templates and shadow trees, the attributes every element has, ARIA, data attributes and splitting a site into files
 seo_title: The head, scripts and global attributes of a web page in Salam | Lesson 30
 description: What goes around the visible part of a web page in Salam's page language: title, language, direction and icon, meta tags, head links, base, script elements, noscript, template and slot with shadow trees, the global attributes, ARIA, data attributes, components, include and repeat, with every element and attribute explained and shown.
-keywords: 
+keywords:
 lead: A web page is more than what you see. It has a title, a language, a direction, descriptions for search engines, scripts, and a set of attributes that any element can carry. This lesson covers all of that: the head of the page, scripts and templates, the global attributes, ARIA for assistive technology, data attributes, and how to split a site into reusable parts.
 ---
 
@@ -59,7 +59,7 @@ Here `shadowrootmode = "open"` lets scripts reach the tree through `element.shad
 
 A few attributes work on any element, whatever its name. You already know `content`, the text of the element. These are the ones to learn first.
 
-`id` names one element, uniquely in the page. Links, labels and scripts find the element by it, and the compiler checks the ids that you write in the same page, so a wrong name in `dom.ById` is an error at build time and not a silent bug. `class` is a group name. Salam makes its own classes for your style properties and shares one class between elements with identical styles, so you rarely write one yourself. When you do, remember the rule: two elements with the same class and different style properties are an error (E136), because they would fight over the class. `title` is a tooltip, and it does not show on touch screens, so it is only a hint. `hidden` hides an element. With `until-found` the element is hidden but the browser can still find its text in a search and open it.
+`id` names one element, uniquely in the page. Links, labels and scripts find the element by it, and the compiler checks the IDs that you write in the same page, so a wrong name in `dom.ById` is an error at build time and not a silent bug. `class` is a group name. Salam makes its own classes for your style properties and shares one class between elements with identical styles, so you rarely write one yourself. When you do, remember the rule: two elements with the same class and different style properties are an error (E136), because they would fight over the class. `title` is a tooltip, and it does not show on touchscreens, so it is only a hint. `hidden` hides an element. With `until-found` the element is hidden but the browser can still find its text in a search and open it.
 
 The next group is about how a visitor works with the element. `tabindex = 0` puts an element in the Tab order, and `-1` lets only a script focus it. `accesskey` gives it a shortcut key. `contenteditable` lets the visitor edit its content. `draggable` lets them drag it. `inert` turns an element and everything in it off. `autofocus` moves the cursor into an element when the page opens. The example below makes a note editable, reads it on every keystroke with an `input` handler, and shows it in a second paragraph.
 
@@ -135,7 +135,7 @@ The path is relative to the file that includes the other one. An included file m
 
 Below are the elements that live in the head or around it, then the global attributes, ARIA and data attributes. Every example is checked by the compiler. Persian names work in any file, and the Persian lessons use them.
 
-### `page` *(Persian: `صفحه`)* {#el-page}
+### `page` _(Persian: `صفحه`)_ {#el-page}
 
 The page block itself. It is not an HTML tag: it stands for the whole document. Directly inside it you can set `title`, `lang`, `dir` and `favicon`, any style property (it styles the page body), and then the elements of the page. The compiler writes the `<head>` for you, with `charset` and `viewport` already in it.
 
@@ -164,7 +164,7 @@ page:
 end
 ```
 
-### `meta` *(Persian: `متا`; HTML: `<meta>`)* {#el-meta}
+### `meta` _(Persian: `متا`; HTML: `<meta>`)_ {#el-meta}
 
 Information about the page that is not shown on it: a description for search engines, the colour of the browser bar, the text that a chat app shows when someone shares your link. It goes in the head by itself, wherever you write it. A `meta` has no children.
 
@@ -252,7 +252,7 @@ A media query that says when the tag applies. It is mostly used with `theme-colo
 meta: name = "theme-color" content = "#0f766e" media = "(prefers-color-scheme: light)" end
 ```
 
-### `head link` *(Persian: `پیوند سر`; HTML: `<link>`)* {#el-head-link}
+### `head link` _(Persian: `پیوند سر`; HTML: `<link>`)_ {#el-head-link}
 
 Connects the page to another file or address and says what the relation is. Style sheets, icons, fonts to load early, the canonical address of the page and the feed of a blog are all written this way. It is called `head link` to keep it apart from `link`, the clickable anchor that goes in the body. `rel` and `url` are required.
 
@@ -470,7 +470,7 @@ The address of the linked file. It is written as `href` in the HTML. Relative ad
 head link: rel = "stylesheet" url = "css/site.css" end
 ```
 
-### `base` *(Persian: `پایه نشانی`; HTML: `<base>`)* {#el-base}
+### `base` _(Persian: `پایه نشانی`; HTML: `<base>`)_ {#el-base}
 
 Sets the address that every relative link and file on the page is measured from, and the default target of links. There can be only one, and it changes every relative address after it, so use it with care.
 
@@ -506,7 +506,7 @@ Where links open when they do not say otherwise: `_self` (the same tab, the defa
 base: target = "new" end
 ```
 
-### `script` *(Persian: `اسکریپت سفارشی`; HTML: `<script>`)* {#el-script}
+### `script` _(Persian: `اسکریپت سفارشی`; HTML: `<script>`)_ {#el-script}
 
 A piece of JavaScript, either written in `content` or loaded from a file with `url`. It stays where you write it, so put it after the elements it changes. Most Salam pages do not need it, because event attributes and the `dom` package cover the usual work, but it is the way to use a JavaScript library.
 
@@ -644,7 +644,7 @@ The address of the script file, written as `src` in the HTML. A script has eithe
 script: url = "/js/app.js" defer = true end
 ```
 
-### `noscript` *(Persian: `بدون اسکریپت`; HTML: `<noscript>`)* {#el-noscript}
+### `noscript` _(Persian: `بدون اسکریپت`; HTML: `<noscript>`)_ {#el-noscript}
 
 Content that is shown only when scripts are switched off or blocked. Use it for a short message or a plain fallback, so a visitor without JavaScript is not left with a blank area.
 
@@ -652,7 +652,7 @@ Content that is shown only when scripts are switched off or blocked. Use it for 
 noscript: content = "Turn on JavaScript to use the calculator." end
 ```
 
-### `template` *(Persian: `قالب`; HTML: `<template>`)* {#el-template}
+### `template` _(Persian: `قالب`; HTML: `<template>`)_ {#el-template}
 
 A block that the browser reads but does not show. Scripts clone it to make new pieces of the page. With the `shadowrootmode` attribute it turns into a shadow root of its parent, which is a private tree of elements with its own styles. See the shadow DOM section above.
 
@@ -725,7 +725,7 @@ box:
 end
 ```
 
-### `slot` *(Persian: `جایگاه`; HTML: `<slot>`)* {#el-slot}
+### `slot` _(Persian: `جایگاه`; HTML: `<slot>`)_ {#el-slot}
 
 A hole inside a shadow tree where the host's own children are shown. Whatever you write inside the slot is the fallback, used when nothing is given for it.
 
@@ -765,7 +765,7 @@ alt: شناسه
 accepts: [token]
 ```
 
-A name for one element, unique in the page. It is what links, labels, `aria controls`, scripts (`dom.ById`) and the address fragment (`page.html#intro`) refer to. The compiler checks ids written in the same page, so a typo in `dom.ById` is a build error.
+A name for one element, unique in the page. It is what links, labels, `aria controls`, scripts (`dom.ById`) and the address fragment (`page.html#intro`) refer to. The compiler checks IDs written in the same page, so a typo in `dom.ById` is a build error.
 
 ```salam
 paragraph: id = "intro" content = "The first paragraph." end
@@ -807,7 +807,7 @@ alt: عنوان
 accepts: [string]
 ```
 
-Extra information about the element, shown by most browsers as a tooltip when the mouse rests on it. It is not shown on touch screens, so never put essential text in it. On the page itself, `title` is the text of the browser tab instead.
+Extra information about the element, shown by most browsers as a tooltip when the mouse rests on it. It is not shown on touchscreens, so never put essential text in it. On the page itself, `title` is the text of the browser tab instead.
 
 ```salam
 paragraph: title = "Opens at 7, closes at 19" content = "Hover to see the hours." end
@@ -1134,7 +1134,7 @@ alt: ارجاع مورد
 accepts: [idref (list)]
 ```
 
-Lets the item use properties that sit elsewhere in the page, outside its element. It holds the ids of those elements. The compiler checks that each id exists.
+Lets the item use properties that sit elsewhere in the page, outside its element. It holds the IDs of those elements. The compiler checks that each id exists.
 
 ```salam
 box: item scope = true item type = "https://schema.org/Person" item ref = "phone" end

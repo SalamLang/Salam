@@ -4,7 +4,7 @@ part: Reference
 summary: Check the standard library first, then design with structs, enums, interfaces and generics, keep functions small, and split a program into files
 seo_title: Best practices for writing Salam code | Lesson 46 of the Salam course
 description: How to write good Salam: look in the standard library before writing a helper (conv.ParseHex instead of a hand-made hex loop), model data with structs and enums, share behaviour with interfaces and generics, report failure with throw and try, keep functions small, split a project into files and packages, and check the result with salam check, salam format and salam test.
-keywords: 
+keywords:
 lead: A program that compiles is only the start. This lesson is the checklist to run before you write code, and again before you call it done. The same rules are given to the Salam AI assistant, so what it writes for you follows them too.
 ---
 
@@ -19,7 +19,7 @@ def hex_to_decimal(hex):
     return int(hex, 16)
 ```
 
-It is one line in Python because Python has the parser built in. Salam has it too, in [conv](/std/conv/). The port is one line as well, and a forty line loop over the digits would be the wrong answer:
+It is one line in Python because Python has the parser built-in. Salam has it too, in [conv](/std/conv/). The port is one line as well, and a forty line loop over the digits would be the wrong answer:
 
 {{example.bp-std-first}}
 
@@ -31,15 +31,15 @@ How to look something up:
 - Read the signature and the example on the function's page. Most functions come in a throwing form and an `...Or` form with a fallback.
 - Only when nothing fits, write the function yourself, keep it small, and put it in its own file so the next person finds it.
 
-| You would write | Use instead |
-| --- | --- |
-| a loop that turns text into a number | `conv.ParseInt`, `conv.ParseFloat`, `conv.ParseHex` |
-| number to text with padding or decimals | `conv.FormatInt`, `conv.FormatHex`, `conv.FormatFloatPrec` |
-| splitting, trimming, joining, replacing text | the `str` methods and the `str` package |
-| reading or writing JSON | `json` |
-| pattern matching in text | `regex` |
-| hashes, random bytes, base64 | `crypto`, `encoding` |
-| sorting and keyed lookup | `sort`, `Vector`, `HashMap` |
+| You would write                              | Use instead                                                |
+| -------------------------------------------- | ---------------------------------------------------------- |
+| a loop that turns text into a number         | `conv.ParseInt`, `conv.ParseFloat`, `conv.ParseHex`        |
+| number to text with padding or decimals      | `conv.FormatInt`, `conv.FormatHex`, `conv.FormatFloatPrec` |
+| splitting, trimming, joining, replacing text | the `str` methods and the `str` package                    |
+| reading or writing JSON                      | `json`                                                     |
+| pattern matching in text                     | `regex`                                                    |
+| hashes, random bytes, base64                 | `crypto`, `encoding`                                       |
+| sorting and keyed lookup                     | `sort`, `Vector`, `HashMap`                                |
 
 ## 2. Model the problem with types {#model}
 
@@ -82,9 +82,9 @@ colourtool/
 When you port code from another language, keep what it does and change how it says it:
 
 - classes become structs with methods, exceptions become `throw`, dictionaries become `HashMap`, lists become `Vector` (and call `.free()` on them);
-- use `each` and `repeat` rather than counting indexes by hand, and `match` rather than a long chain of `if` on one enum;
+- use `each` and `repeat` rather than counting indices by hand, and `match` rather than a long chain of `if` on one enum;
 - let the compiler infer types with `:=`, and use `mut` only for what changes;
-- remember that `until` means *while* (see [loops](/learn/loops/)).
+- remember that `until` means _while_ (see [loops](/learn/loops/)).
 
 ## 6. Name things in the language of the file {#names}
 

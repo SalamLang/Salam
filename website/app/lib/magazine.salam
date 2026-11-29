@@ -22,10 +22,13 @@ import encoding.markdown
 
 include words "words.salam"
 include highlight "highlight.salam"
+include scrap "scrap.salam"
 
 mut CACHE_LOCK := sync.NewMutex()
 mut INDEXES := HashMap {} as HashMap<str, Index>
 mut ARTICLES := HashMap {} as HashMap<str, Article>
+mut POSTS := Vector {} as Vector<Summary>
+mut PATHS := HashMap {} as HashMap<str, str>
 
 pub struct Summary:
     pub slug: str = ""
@@ -145,25 +148,25 @@ end
 func slug_of(name: str): str:
     base := str.TrimSuffix(name, ".md")
     at := base.Find("-")
-    ret at < 0 ? base : base.Substr(at + 1, base.Len() - at - 1)
+    ret at < 0 ? str.Clone(base) : base.Substr(at + 1, base.Len() - at - 1)
 end
 
-func file_of(root: str, slug: str): str:
-    each name in dir.ListFiles(blog_folder(root)):
-        if str.EndsWith(name, ".md") and slug_of(name) == slug:
-            ret blog_folder(root) + "/" + name
-        end
-    end
-    ret ""
+func value_at(source: str, from: int): str:
+    stop := str.IndexFrom(source, "\n", from)
+    end_at := stop < 0 ? source.Len() : stop
+    line := source.Substr(from, end_at - from)
+    trimmed := str.Trim(line)
+    ret str.Clone(trimmed)
 end
 
 func head_value(source: str, key: str): str:
-    each line in str.Split(source, "\n"):
-        if str.StartsWith(line, key + ": "):
-            ret str.Clone(str.Trim(line.Substr(key.Len() + 2, line.Len() - key.Len() - 2)))
-        end
+    mark := key + ": "
+    if str.StartsWith(source, mark):
+        ret value_at(source, mark.Len())
     end
-    ret ""
+    line := "\n" + mark
+    at := str.IndexFrom(source, line, 0)
+    ret at < 0 ? "" : value_at(source, at + line.Len())
 end
 
 func summary_of(source: str, slug: str): Summary:
@@ -179,16 +182,28 @@ func summary_of(source: str, slug: str): Summary:
     }
 end
 
-func all_posts(root: str): Vector<Summary>:
-    mut names := dir.ListFiles(blog_folder(root))
-    mut out := Vector {} as Vector<Summary>
+func read_post(folder: str, name: str):
+    path := folder + "/" + name
+    source := io.ReadFile(path)
+    slug := slug_of(name)
+    if not PATHS.Has(slug):
+        PATHS.Put(str.Clone(slug), str.Clone(path))
+    end
+    POSTS.Push(summary_of(source, slug))
+    scrap.Text(source)
+end
+
+func read_posts(root: str):
+    if POSTS.Len() > 0:
+        ret
+    end
+    folder := blog_folder(root)
+    names := dir.ListFiles(folder)
     each name in names:
         if str.EndsWith(name, ".md"):
-            source := io.ReadFile(blog_folder(root) + "/" + name)
-            out.Push(summary_of(source, slug_of(name)))
+            read_post(folder, name)
         end
     end
-    ret out
 end
 
 func is_list(lists: Vector<List>, depth: int): int:
@@ -242,6 +257,50 @@ end
 
 func category_label(category: str): str:
     ret T("blog.cat." + category)
+end
+
+func fill(slug: str, article &: Article):
+    path := PATHS.Get(slug)
+    source := io.ReadFile(path)
+    blocks := markdown.ToBlocks(source)
+    article.found = true
+    article.title = head_value(source, "title")
+    article.description = head_value(source, "description")
+    article.summary = head_value(source, "summary")
+    article.category = category_label(head_value(source, "category"))
+    article.date = head_value(source, "date")
+    article.category_href = "/blog/#" + head_value(source, "category")
+    article.meta = article.author + " · " + shown_date(article.date) + " · " + reading_time(source)
+    article.image = head_value(source, "image")
+    article.image_alt = head_value(source, "image_alt")
+    article.more = T("blog.read_more")
+    article.breadcrumb_label = T("learn.breadcrumb")
+    article.cta_title = T("blog.cta_title")
+    article.cta_text = T("blog.cta_text")
+    article.cta_learn = T("blog.cta_learn")
+    article.cta_editor = T("home.cta_editor")
+    article.cta_editor_href = T("link.editor")
+    article.cta_install = T("nav.install")
+    article.pieces = PiecesOf(blocks)
+    each block in blocks:
+        if block.kind == "heading" and block.level == 2:
+            article.toc.Push(
+                Summary { href = "#" + block.id, title = str.Clone(block.text) }
+            )
+        end
+    end
+    wanted := head_value(source, "category")
+    each post in POSTS:
+        if post.category == wanted and post.slug != slug and article.related.Len() < 3:
+            mut near := post
+            near.category = article.category
+            article.related.Push(near)
+        end
+    end
+    each block in blocks:
+        scrap.Text(block.text)
+    end
+    blocks.Free()
 end
 
 pub func CodePiece(key: int, code: str, language: str): Piece:
@@ -360,7 +419,8 @@ pub func PiecesOf(blocks: Vector<markdown.Block>): Vector<Piece>:
             soften(piece.spans)
         end
         if kind == "code":
-            mut code := CodePiece(out.Len(), str.TrimRight(block.text), block.language)
+            trimmed := str.TrimRight(block.text)
+            mut code := CodePiece(out.Len(), trimmed, block.language)
             code.quoted = piece.quoted
             code.note = piece.note
             piece = code
@@ -397,12 +457,13 @@ pub func LoadIndex(root: str): Index:
         categories_label = T("blog.cats_label"),
         featured_title = T("blog.featured_title")
     }
-    posts := all_posts(root)
-    each id in str.Split(T("blog.categories"), " "):
+    read_posts(root)
+    categories := T("blog.categories")
+    each id in str.Split(categories, " "):
         mut group := Group {
             id = str.Clone(id), title = category_label(id), lead = T("blog.cat." + id + "_lead")
         }
-        each post in posts:
+        each post in POSTS:
             if post.category == id:
                 mut listed := post
                 listed.category = group.title
@@ -427,10 +488,6 @@ pub func LoadIndex(root: str): Index:
     ret index
 end
 
-pub func Known(root: str, slug: str): bool:
-    ret file_of(root, slug).Len() > 0
-end
-
 pub func LoadArticle(root: str, slug: str): Article:
     _l := sync.Lock(CACHE_LOCK)
     defer sync.Unlock(CACHE_LOCK)
@@ -447,47 +504,12 @@ pub func LoadArticle(root: str, slug: str): Article:
         missing_heading = T("404.heading"),
         missing_text = T("404.text")
     }
-    path := file_of(root, slug)
-    if path.Len() == 0:
+    read_posts(root)
+    if not PATHS.Has(slug):
         article.title = T("404.title")
         ret article
     end
-    source := io.ReadFile(path)
-    blocks := markdown.ToBlocks(source)
-    article.found = true
-    article.title = head_value(source, "title")
-    article.description = head_value(source, "description")
-    article.summary = head_value(source, "summary")
-    article.category = category_label(head_value(source, "category"))
-    article.date = head_value(source, "date")
-    article.category_href = "/blog/#" + head_value(source, "category")
-    article.meta = article.author + " · " + shown_date(article.date) + " · " + reading_time(source)
-    article.image = head_value(source, "image")
-    article.image_alt = head_value(source, "image_alt")
-    article.more = T("blog.read_more")
-    article.breadcrumb_label = T("learn.breadcrumb")
-    article.cta_title = T("blog.cta_title")
-    article.cta_text = T("blog.cta_text")
-    article.cta_learn = T("blog.cta_learn")
-    article.cta_editor = T("home.cta_editor")
-    article.cta_editor_href = T("link.editor")
-    article.cta_install = T("nav.install")
-    article.pieces = PiecesOf(blocks)
-    each block in blocks:
-        if block.kind == "heading" and block.level == 2:
-            article.toc.Push(
-                Summary { href = "#" + block.id, title = str.Clone(block.text) }
-            )
-        end
-    end
-    wanted := head_value(source, "category")
-    each post in all_posts(root):
-        if post.category == wanted and post.slug != slug and article.related.Len() < 3:
-            mut near := post
-            near.category = article.category
-            article.related.Push(near)
-        end
-    end
+    fill(slug, article)
     ARTICLES.Put(str.Clone(slug), article)
     ret article
 end

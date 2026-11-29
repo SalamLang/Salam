@@ -4,7 +4,7 @@ part: Web pages
 summary: Links and anchors, images with alt text and responsive sources, image maps, audio and video with subtitles, frames, embeds, canvas, SVG and math
 seo_title: HTML links, images, audio, video, iframe and canvas in Salam | Lesson 27
 description: How to add links, images, picture and srcset, image maps, audio, video and subtitle tracks, iframes, embed and object, canvas, SVG and MathML to a web page in Salam's page language, with every element, every attribute and a working example for each.
-keywords: 
+keywords:
 lead: A page is more than text: it links to other pages, shows pictures, plays sound and video and draws shapes. This lesson covers the elements for all of that, and the attributes that make them fast, accessible and safe.
 ---
 
@@ -14,7 +14,7 @@ A `link` takes the reader somewhere. Its `url` is required and its `content` is 
 
 {{example.web-media-links}}
 
-The attributes in the example each do one job. `target` says where the page opens: `new` is a new tab (the HTML word is `_blank`, and both work), `same` is the current tab, and `parent` and `top` matter only inside frames. `rel` describes the relationship to the target. With `noopener` the new tab cannot reach back to your page, which matters for a link to a site you do not control, and `nofollow` asks search engines not to count the link. `download` makes the browser save the file instead of showing it, and its value is the suggested file name. `type` is the kind of file you expect and `hreflang` the language of the target page. Both are hints. `ping` lists addresses that are told when someone follows the link, and `referrer policy` controls how much of your address the target site is given.
+The attributes in the example each do one job. `target` says where the page opens: `new` is a new tab (the HTML word is `_blank`, and both work), `same` is the current tab, and `parent` and `top` matter only inside frames. `rel` describes the relationship to the target. With `noopener` the new tab cannot reach back to your page, which matters for a link to a site you do not control, and `nofollow` asks search engines not to count the link. `download` makes the browser save the file instead of showing it, and its value is the suggested filename. `type` is the kind of file you expect and `hreflang` the language of the target page. Both are hints. `ping` lists addresses that are told when someone follows the link, and `referrer policy` controls how much of your address the target site is given.
 
 > [!NOTE]
 > Write link text that makes sense on its own, such as "the house rules", and not "click here": screen readers can read out a list of all the links on a page. A link cannot contain another link or a button, and the compiler reports an error (E116) if you try. It also refuses addresses like `javascript:` that would run code (E018).
@@ -27,7 +27,7 @@ The attributes in the example each do one job. `target` says where the page open
 
 Always set `width` and `height` to the real size of the file. The browser then reserves the space before the picture arrives, and the text below does not jump when it does. `loading = "lazy"` tells the browser to fetch the picture only when the reader scrolls near it, which saves data for pictures far down the page. Leave the first picture on the page at the default, `eager`. `decoding` chooses whether decoding may happen off to the side (`async`) and `fetch priority` lets you mark the most important picture as `high`.
 
-The long text in `url` is a data address: the whole picture written as text, so the example needs no extra file. The compiler accepts data addresses for images, audio, video and fonts and refuses the rest. In your own pages you will usually write a file name or an address instead.
+The long text in `url` is a data address: the whole picture written as text, so the example needs no extra file. The compiler accepts data addresses for images, audio, video and fonts and refuses the rest. In your own pages you will usually write a filename or an address instead.
 
 ## One picture, many sizes {#responsive}
 
@@ -89,7 +89,7 @@ Every element of this lesson is below, with its attributes and a short example. 
 
 ### Links {#ref-links}
 
-### `link` *(Persian: `پیوند`; HTML: `<a>`)* {#el-link}
+### `link` _(Persian: `پیوند`; HTML: `<a>`)_ {#el-link}
 
 A link (HTML `a`). The required `url` is where it goes and the `content` is the text to click. It can hold text, an image or other inline content, but not another link or a button.
 
@@ -119,7 +119,7 @@ alt: دانلود
 accepts: [string]
 ```
 
-Makes the browser save the target instead of opening it. The value is the file name to suggest; an empty value keeps the original name. It works for files from your own site.
+Makes the browser save the target instead of opening it. The value is the filename to suggest; an empty value keeps the original name. It works for files from your own site.
 
 ```salam
 link: url = "report.pdf" download = "report-2026.pdf" content = "Save the report" end
@@ -184,7 +184,7 @@ alt: نشانی
 accepts: [url]
 ```
 
-The address the link goes to, required. It can be a full address (`https://...`), a file name next to the page, a place on this page (`#id`), `mailto:` or `tel:`. Addresses that run code, such as `javascript:`, are refused.
+The address the link goes to, required. It can be a full address (`https://...`), a filename next to the page, a place on this page (`#id`), `mailto:` or `tel:`. Addresses that run code, such as `javascript:`, are refused.
 
 ```salam
 link: url = "#prices" content = "Jump to the prices" end
@@ -205,7 +205,7 @@ link: url = "https://example.com" target = "new" content = "Open in a new tab" e
 
 ### Images and maps {#ref-images}
 
-### `image` *(Persian: `تصویر`; HTML: `<img>`)* {#el-image}
+### `image` _(Persian: `تصویر`; HTML: `<img>`)_ {#el-image}
 
 A picture (HTML `img`). The `url` is required. It has no children. Give it a description in `alt` or `content`, and its `width` and `height`.
 
@@ -370,7 +370,7 @@ alt: نشانی
 accepts: [url]
 ```
 
-The address of the picture file, required. It can be a file name, a full address or a data address for small pictures.
+The address of the picture file, required. It can be a filename, a full address or a data address for small pictures.
 
 ```salam
 image: url = "images/kite.png" alt = "A red kite" end
@@ -402,7 +402,7 @@ Another way to write `alt`: the text you give as `content` becomes the descripti
 image: url = "logo.png" content = "Salam logo" end
 ```
 
-### `picture` *(Persian: `عکس`; HTML: `<picture>`)* {#el-picture}
+### `picture` _(Persian: `عکس`; HTML: `<picture>`)_ {#el-picture}
 
 A container that lets the browser choose between several versions of a picture. It holds `source` elements and ends with the normal `image`, which is the fallback and carries the description.
 
@@ -413,7 +413,7 @@ picture:
 end
 ```
 
-### `source` *(Persian: `منبع`; HTML: `<source>`)* {#el-source}
+### `source` _(Persian: `منبع`; HTML: `<source>`)_ {#el-source}
 
 One candidate file for a `picture`, an `audio` or a `video`. The browser uses the first one whose conditions it meets and whose `type` it understands. It has no content.
 
@@ -537,7 +537,7 @@ picture:
 end
 ```
 
-### `image map` *(Persian: `نقشه تصویر`; HTML: `<map>`)* {#el-image-map}
+### `image map` _(Persian: `نقشه تصویر`; HTML: `<map>`)_ {#el-image-map}
 
 A set of clickable regions for an image (HTML `map`). The `name` is required and an `image` points at it with `use map`. Its children are `area` elements.
 
@@ -564,7 +564,7 @@ image map: name = "shapes"
 end
 ```
 
-### `area` *(Persian: `ناحیه`; HTML: `<area>`)* {#el-area}
+### `area` _(Persian: `ناحیه`; HTML: `<area>`)_ {#el-area}
 
 One clickable region of an `image map`. It is a link: it takes `url`, `target` and the other link attributes, and its `shape` and `coords` say where it is. It has no content.
 
@@ -643,7 +643,7 @@ alt: دانلود
 accepts: [string]
 ```
 
-Saves the target as a file instead of opening it, as for a link. The value is the suggested file name.
+Saves the target as a file instead of opening it, as for a link. The value is the suggested filename.
 
 ```salam
 image map: name = "m"
@@ -713,7 +713,7 @@ end
 
 ### Audio and video {#ref-av}
 
-### `audio` *(Persian: `صدا`; HTML: `<audio>`)* {#el-audio}
+### `audio` _(Persian: `صدا`; HTML: `<audio>`)_ {#el-audio}
 
 A sound player. Add `controls` so the reader can start it. Give the file with `url` or with `source` children. The `content` is shown only by a browser that cannot play audio.
 
@@ -812,7 +812,7 @@ A boolean. With `true` the browser shows its own play, pause, volume and positio
 audio: url = "song.mp3" controls = true end
 ```
 
-### `video` *(Persian: `ویدیو`; HTML: `<video>`)* {#el-video}
+### `video` _(Persian: `ویدیو`; HTML: `<video>`)_ {#el-video}
 
 A video player. Add `controls` so the reader can start it, and give `width` and `height`. The file comes from `url` or from `source` children, and subtitles from `track` children.
 
@@ -946,7 +946,7 @@ alt: پوستر
 accepts: [url]
 ```
 
-A picture shown in place of the video until it plays. Give it a file name or address.
+A picture shown in place of the video until it plays. Give it a filename or address.
 
 ```salam
 video: url = "clip.mp4" controls = true poster = "cover.jpg" width = 320 end
@@ -965,7 +965,7 @@ A boolean. On phones that would otherwise open every video in full screen, keep 
 video: url = "clip.mp4" controls = true plays inline = true width = 320 end
 ```
 
-### `track` *(Persian: `شیار`; HTML: `<track>`)* {#el-track}
+### `track` _(Persian: `شیار`; HTML: `<track>`)_ {#el-track}
 
 A text track for a `video` or `audio`: subtitles, captions, descriptions or chapters, from a WebVTT file. The `url` is required. It has no content.
 
@@ -1054,7 +1054,7 @@ end
 
 ### Frames and embedded objects {#ref-frames}
 
-### `iframe` *(Persian: `قاب درونی`; HTML: `<iframe>`)* {#el-iframe}
+### `iframe` _(Persian: `قاب درونی`; HTML: `<iframe>`)_ {#el-iframe}
 
 A frame that shows another page inside this one. The page is an address in `url` or a short document in `srcdoc`. Give it a `title` and a size, and lock it down with `sandbox`.
 
@@ -1192,7 +1192,7 @@ The address of the page to show in the frame. Use `srcdoc` instead for a short d
 iframe: url = "https://example.com/embed" title = "Embedded page" width = 400 height = 200 end
 ```
 
-### `embed` *(Persian: `جاسازی`; HTML: `<embed>`)* {#el-embed}
+### `embed` _(Persian: `جاسازی`; HTML: `<embed>`)_ {#el-embed}
 
 Places an external resource, such as a PDF, into the page (HTML `embed`). The `url` is required. It has no content, so there is no fallback text.
 
@@ -1254,7 +1254,7 @@ The MIME type of the resource, such as `application/pdf`. It helps the browser c
 embed: url = "report.pdf" type = "application/pdf" width = 400 height = 300 end
 ```
 
-### `object` *(Persian: `شیء`; HTML: `<object>`)* {#el-object}
+### `object` _(Persian: `شیء`; HTML: `<object>`)_ {#el-object}
 
 An external resource shown in the page, with fallback content (HTML `object`). The `url` is required. If the browser cannot show the file, it shows the children instead, which is the place for a link to download it.
 
@@ -1347,7 +1347,7 @@ object: form = "order" url = "widget.svg" type = "image/svg+xml" width = 200 hei
 
 ### Drawing {#ref-drawing}
 
-### `canvas` *(Persian: `بوم`; HTML: `<canvas>`)* {#el-canvas}
+### `canvas` _(Persian: `بوم`; HTML: `<canvas>`)_ {#el-canvas}
 
 A blank drawing surface (HTML `canvas`). You draw on it with code, through `dom.GetContext`. Give it an `id` so the code can find it, and set its size with the attributes, not with CSS.
 
@@ -1381,7 +1381,7 @@ The height of the drawing surface in pixels. The default is 150.
 canvas: width = 400 height = 200 border = 1px, "solid", "#94a3b8" end
 ```
 
-### `svg` *(Persian: `اس‌وی‌جی`; HTML: `<svg>`)* {#el-svg}
+### `svg` _(Persian: `اس‌وی‌جی`; HTML: `<svg>`)_ {#el-svg}
 
 A vector picture written in place (HTML `svg`). Its `content` is the markup of the shapes, inserted as written and not escaped, so use only markup you wrote yourself. The picture stays sharp at every size.
 
@@ -1441,7 +1441,7 @@ The XML namespace address, `http://www.w3.org/2000/svg`. It is only needed when 
 svg: xmlns = "http://www.w3.org/2000/svg" view box = "0 0 100 100" width = 100 height = 100 content = "<circle cx='50' cy='50' r='40' fill='teal'/>" end
 ```
 
-### `math` *(Persian: `ریاضی`; HTML: `<math>`)* {#el-math}
+### `math` _(Persian: `ریاضی`; HTML: `<math>`)_ {#el-math}
 
 A mathematical formula written in MathML (HTML `math`). Its `content` is the markup, inserted as written: `mi` for a name, `mn` for a number, `mo` for an operator, `mfrac` for a fraction, `msup` for a power, `msqrt` for a square root.
 

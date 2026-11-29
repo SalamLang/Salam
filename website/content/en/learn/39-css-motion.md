@@ -4,7 +4,7 @@ part: Web pages
 summary: Styles for hover, focus, active and disabled, and smooth changes with transition
 seo_title: Salam page language: states and transitions | Salam course
 description: Change a style when the pointer is over an element or it has focus, is pressed or disabled, using state prefixes like hover background, and make the change smooth with transition. Works on web and native.
-keywords: 
+keywords:
 lead: An element can look different when the pointer is over it, when it has focus, when it is pressed or when it is turned off. In the page language you put the name of the state in front of the property.
 ---
 

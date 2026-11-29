@@ -4,7 +4,7 @@ part: Functions
 summary: Declaring and calling functions, early return, default values, several results with tuples, recursion, overloads, reference parameters and main's exit code
 seo_title: Functions in Salam | Lesson 9 of the Salam course
 description: Functions in Salam: parameters and the result type, ret and early return, default values, returning several values with a tuple or a struct, recursion, overloading, reference parameters and the exit code of main.
-keywords: 
+keywords:
 lead: Functions are named pieces of a program that take input and give back a result. They are how you break a program into small parts that each do one job, can be read on their own and can be used again.
 ---
 
@@ -41,7 +41,7 @@ Leave the result type out and Salam works it out from the `ret` statements. This
 
 ## Returning several values {#results}
 
-A function can return more than one value as a *tuple*. Write the result type as `(int, int)`, build the tuple with `ret a, b`, and take it apart at the call with `hours, minutes := split_minutes(135)`. Use `_` for a part you do not need, and put `mut` in front of a name you will change later. You must give one name for every part, or the compiler stops with E158.
+A function can return more than one value as a _tuple_. Write the result type as `(int, int)`, build the tuple with `ret a, b`, and take it apart at the call with `hours, minutes := split_minutes(135)`. Use `_` for a part you do not need, and put `mut` in front of a name you will change later. You must give one name for every part, or the compiler stops with E158.
 
 {{example.fn-tuples}}
 

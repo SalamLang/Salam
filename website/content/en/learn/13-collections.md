@@ -4,7 +4,7 @@ part: Data and types
 summary: Growable lists with Vector, key and value pairs with HashMap, sorting, and Set, Stack and Queue
 seo_title: Vector, HashMap and collections in Salam | Lesson 13 of the Salam course
 description: Collections in Salam: Vector (a growable list) with insert, remove and sort, a Vector of structs, HashMap for lookups and counting, Set, Stack and Queue from the collections package, copying versus sharing, and freeing memory.
-keywords: 
+keywords:
 lead: An array has a fixed size. A Vector is a list that grows and shrinks, and a HashMap connects every key to a value. Between the two you can hold most of the data a program works with, and the collections package adds a Set, a Stack and a Queue for the jobs they fit better.
 ---
 
@@ -63,13 +63,13 @@ A HashMap does not remember the order in which keys were added, and walking it g
 
 The `collections` package (`import collections`) has a few more containers, each for a narrower job:
 
-| Type | Use it for | Main methods |
-| --- | --- | --- |
-| `Set<T>` | Remembering which values you have seen, without duplicates | `add has remove size is_empty` |
-| `Stack<T>` | Last in, first out: undo history, nested brackets | `push pop peek size is_empty` |
-| `Queue<T>` | First in, first out: jobs and requests in arrival order | `enqueue dequeue peek size is_empty` |
-| `Deque<T>` | Adding and removing at both ends | `PushFront PushBack PopFront PopBack` |
-| `PriorityQueue<T>` | Always taking the smallest element next | `push pop peek` |
+| Type               | Use it for                                                 | Main methods                          |
+| ------------------ | ---------------------------------------------------------- | ------------------------------------- |
+| `Set<T>`           | Remembering which values you have seen, without duplicates | `add has remove size is_empty`        |
+| `Stack<T>`         | Last in, first out: undo history, nested brackets          | `push pop peek size is_empty`         |
+| `Queue<T>`         | First in, first out: jobs and requests in arrival order    | `enqueue dequeue peek size is_empty`  |
+| `Deque<T>`         | Adding and removing at both ends                           | `PushFront PushBack PopFront PopBack` |
+| `PriorityQueue<T>` | Always taking the smallest element next                    | `push pop peek`                       |
 
 A Stack is the natural way to check that brackets are balanced: every opening bracket is pushed, and every closing one must match the bracket on top.
 

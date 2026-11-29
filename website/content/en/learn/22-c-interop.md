@@ -4,7 +4,7 @@ part: Larger programs
 summary: Calling C functions with extern, printf and other variadic functions, pointers and buffers, linking libraries, and handing Salam functions to C
 seo_title: Calling C libraries from Salam | Lesson 22 of the Salam course
 description: C interoperability in Salam: declaring libc functions with extern, variadic printf, matching C types, buffers with mem and u8 pointers, the NUL byte trap of str, link dynamic, static and framework, export blocks for callbacks such as qsort, and typed C function pointers.
-keywords: 
+keywords:
 lead: Salam talks to C libraries directly, with no glue code and no wrapper generator. That puts the C standard library and every other library written in C within reach of a Salam program.
 ---
 
@@ -18,17 +18,17 @@ The compiler trusts these declarations completely. If a declaration does not mat
 
 ## Matching C types {#types}
 
-| C | Salam |
-| --- | --- |
-| `int`, `unsigned int` | `int` (`i32`), `uint` (`u32`) |
-| `long long`, `int64_t`, `uint8_t`, ... | `i64`, `i64`, `u8`, ... |
-| `size_t` | `usize` |
-| `ssize_t`, `intptr_t` | `size` |
-| `double`, `float` | `f64`, `f32` |
-| `const char*` holding text | `str` |
-| `char*` or `unsigned char*` holding bytes | `u8*`, or `void*` |
-| `void*`, `T*` | `void*`, `T*` |
-| a function pointer | `void*`, or `extern func (...) R` |
+| C                                         | Salam                             |
+| ----------------------------------------- | --------------------------------- |
+| `int`, `unsigned int`                     | `int` (`i32`), `uint` (`u32`)     |
+| `long long`, `int64_t`, `uint8_t`, ...    | `i64`, `i64`, `u8`, ...           |
+| `size_t`                                  | `usize`                           |
+| `ssize_t`, `intptr_t`                     | `size`                            |
+| `double`, `float`                         | `f64`, `f32`                      |
+| `const char*` holding text                | `str`                             |
+| `char*` or `unsigned char*` holding bytes | `u8*`, or `void*`                 |
+| `void*`, `T*`                             | `void*`, `T*`                     |
+| a function pointer                        | `void*`, or `extern func (...) R` |
 
 A Salam `str` already ends with a zero byte, so it can be passed straight to any C function that wants a string.
 

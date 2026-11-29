@@ -4,7 +4,7 @@ part: Layout language
 summary: The shared Salam layout DSL for web and native apps: elements, attributes, styles, components, parameterized layouts, and simpler value syntax, plus where web and desktop differ
 seo_title: Salam layout language for web and native apps | Lesson 24
 description: Salam layout DSL for web and native UI: a tree of elements, attributes and styles, reusable components, parameterized layouts, and simpler values like 50% and unquoted #hex colors. Explains what is common and how web build (salam build --platform=web) differs from native UI (--ui=native).
-keywords: 
+keywords:
 lead: Salam's layout DSL is a declarative language for building interfaces: the same structure can produce web output (HTML/CSS/JS) or run as a native UI app drawn by Salam. This lesson covers what is common; web-specific details are in [Layout on the web](/learn/layout/web/) and native desktop details in [Layout in native apps](/learn/layout/native/).
 ---
 

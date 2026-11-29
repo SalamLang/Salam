@@ -1,5 +1,10 @@
 # The native backend
 
+This is the default backend on x86-64 and AArch64 Linux, Windows and macOS
+hosts (see [PLATFORMS.md](PLATFORMS.md) for the cases that still use LLVM or
+C). When a default build cannot be done natively the compiler says so and
+tries the other backends; with an explicit `--backend=native` it is an error.
+
 `--backend=native` turns a Salam program into x86-64, 32-bit x86, AArch64, 32-bit ARM or RISC-V machine code without
 going through LLVM or a C compiler. It writes the object file itself (ELF on
 Linux, COFF on Windows, Mach-O on macOS), so the only outside tool left is the linker, and when

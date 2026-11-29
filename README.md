@@ -219,7 +219,7 @@ sh compiler/tools/bash/bootstrap.sh "$(command -v salam)"   # three stages and a
 
 `build-selfhost.sh` writes `salam` into the current directory and points the
 build at this checkout's `std/`. The result has no LLVM linked in, so it
-defaults to the C backend. To link LLVM in, build `libsalam_llvm.a` with
+defaults to the native backend on x86-64 and AArch64 (C elsewhere). To link LLVM in, build `libsalam_llvm.a` with
 `std/llvm/native/build.sh` and pass its directory as `--llvm=DIR`;
 `.github/workflows/compiler-release.yml` has the full release recipe,
 sysroots included.
@@ -450,7 +450,7 @@ salam build main.salam --backend=native --emit-asm    # also writes main.s
 It shares llvmgen's lowering with the LLVM backend, so it covers the whole
 language and standard library, and it has its own optimizer (inlining, SROA,
 mem2reg, constant folding, jump threading, linear-scan register allocation).
-It is the default backend on Windows on Arm, where neither LLVM nor tcc ship.
+It is the default backend on x86-64 and AArch64 hosts.
 See [docs/NATIVE_BACKEND.md](docs/NATIVE_BACKEND.md) for how it works and how
 to test it, and [docs/NATIVE_LINKER.md](docs/NATIVE_LINKER.md) for the linker.
 
@@ -797,7 +797,7 @@ Terms used across this readme, the [Contributing Guide](CONTRIBUTING.md), and th
 | **[GitHub Actions](https://docs.github.com/en/actions)** | Salam's CI/CD platform. Workflows are defined in `.github/workflows/`. |
 | **Layout DSL** | Salam's built-in sublanguage for describing UIs. `page:` blocks, built with `salam build --platform=web`, compile to HTML, CSS, and JavaScript, or run in a native window with `--ui=native`. |
 | **[Lexer](https://en.wikipedia.org/wiki/Lexical_analysis)** | First stage of the compiler pipeline: reads source text and produces a stream of tokens. |
-| **[LLVM](https://llvm.org/)** | Low Level Virtual Machine, a compiler infrastructure project. Salam's default backend when the compiler has LLVM 22 linked in, as the Linux, macOS and Windows x86-64 releases do. |
+| **[LLVM](https://llvm.org/)** | Low Level Virtual Machine, a compiler infrastructure project. Salam uses it with `--backend=llvm`, and wherever the default native backend does not apply, when the compiler has LLVM 22 linked in, as the Linux, macOS and Windows x86-64 releases do. |
 | **[Markdownlint](https://github.com/igorshubovych/markdownlint-cli)** | Linter for Markdown files. Enforces consistent style in `README.md`, `CONTRIBUTING.md`, and other docs. |
 | **[musl](https://musl.libc.org/)** | A small C standard library. Salam embeds musl sysroots for static Linux cross builds (`--target=*-linux-musl`), and the `linux-x86_64-musl` release is a fully static compiler built against it. |
 | **[MyST (Markedly Structured Text)](https://mystmd.org/)** | Documentation toolchain that extends Markdown with roles, directives, and cross-references for technical writing. Configured via `myst.yml`; driven by the `mystmd` package (scripts `docs:myst` and `build:myst`). |

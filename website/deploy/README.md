@@ -191,9 +191,11 @@ Only when phase 1 is checked.
    ```
 
    Every old address under `/Salam/` (and under `/Salam/en/`) becomes a page
-   with a meta refresh and a canonical link to the same path on the new host.
-   GitHub Pages cannot send a 301. An unknown old address goes to the new home
-   page.
+   with a script redirect, a meta refresh for browsers without scripts, and a
+   canonical link to the same path on the new host. The script keeps the query
+   and the fragment. GitHub Pages cannot send a 301. An unknown old address
+   goes to the same path on the new host, or to the home page without
+   scripts.
 
 4. `https://salamlang.github.io/` itself has no repository today. To redirect
    it, create the public repository `SalamLang/salamlang.github.io`, write the

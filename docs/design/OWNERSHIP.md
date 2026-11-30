@@ -270,6 +270,36 @@ keep today's behavior: their temporaries would need a free on every iteration
 or on a conditional path, which the AST rewrite cannot express without
 rebuilding the loop or the expression.
 
+### Errors caught from std
+
+`OwnMessage` and `OwnPath` hand a heap string to an `Error`, and `Release()`
+frees it. The code that receives an owned error owns it, copies share the same
+text, and only one copy may release it. Throwing one stored owned `Error` more
+than once is not supported.
+
+A `catch e:` block calls `e.Release()` by itself, as its last step, when both
+of these are proven:
+
+- Every failure that can reach it comes from a direct call to a function in
+  `encoding.binary`, `npy`, `data`, `ai.gguf`, `ai.tensor`, `ai.nn` or `jwt`.
+  A `throw` in the block, or any other throwing call in it (including one of
+  your own functions that only passes a std error on), turns this off, because
+  that code may have kept a copy of the error.
+- The catch body keeps nothing of `e`. It may read `e.kind`, `e.offset`,
+  `e.line` and `e.column`, call `e.Is`, `e.ToStr` and `e.KindName`, pass
+  `e.message`, `e.code`, `e.context` or `e.path` straight to `print` and its
+  variants, and join or compare those strings with other text. It uses only
+  plain statements, `if`, `until` and `repeat`.
+
+Anything else leaves the error as it is: copying or passing on `e`, storing one
+of its strings, freeing one by hand, calling `Release()` yourself, `throw`,
+`match`, `switch`, `each`, `defer` or a lambda. A body that always ends in
+`ret`, `break`, `continue` or `throw` is also left alone, and a path that
+leaves the body early skips the release.
+
+Still not freed: errors that pass through your own functions, messages made by
+`throw "a" + b`, and the context built by a second `Wrap`.
+
 ### Reassigned string locals
 
 `out += chunk` and `s = f(s)` drop the old value of a

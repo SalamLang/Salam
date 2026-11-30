@@ -87,7 +87,7 @@ build build use.salam --backend=c --link-object=ext.o -o usedc
 ./usedc
 
 echo "== --release struct values"
-build build "$root/tests/en/llvm/nested_struct_init.salam" --release -o nested
+build build "$root/tests/en/llvm/nested_struct_init.salam" --backend=native --release -o nested
 ./nested >nested.out && cmp nested.out "$root/tests/en/llvm/nested_struct_init.out" && echo "release ok"
 
 plain() {

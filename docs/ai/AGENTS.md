@@ -854,7 +854,7 @@ files`; give every source file a name unique across the whole project.
   real effect (a sleep, a print, an atomic) or build it with
   `--backend=llvm`.
 
-- **The interpreter's HTTPS is slow.** `salam run --generator=vm` (0.7.3 and
+- **The interpreter's HTTPS is slow.** `salam run --backend=vm` (0.7.3 and
   older: `salam exec`) supports networking,
   including the TLS path in `net.http`, but the handshake's certificate-chain
   math runs as interpreted Salam instead of native code, so a real HTTPS

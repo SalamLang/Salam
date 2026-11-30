@@ -51,7 +51,7 @@ by rerunning one command.
 From the repository root:
 
 ```sh
-salam run --generator=vm extensions/tools/gen_syntaxes.salam --timeout=180000
+salam run --backend=vm extensions/tools/gen_syntaxes.salam --timeout=180000
 ```
 
 Generated files carry a note saying so. Edit `extensions/tools/gen_syntaxes.salam`
@@ -90,8 +90,8 @@ build commands, documentation.
 Two Salam programs run over what the generator produced, and CI runs both:
 
 ```sh
-salam run --generator=vm extensions/tools/validate.salam --timeout=300000       # parses every definition, checks its patterns
-salam run --generator=vm extensions/tools/check_engines.salam --timeout=300000  # highlights the probes with real engines
+salam run --backend=vm extensions/tools/validate.salam --timeout=300000       # parses every definition, checks its patterns
+salam run --backend=vm extensions/tools/check_engines.salam --timeout=300000  # highlights the probes with real engines
 ```
 
 `validate.salam` parses each definition, checks every regular expression in
@@ -135,7 +135,7 @@ checker a deliberately broken definition and asserts on the diagnostic, then
 runs every checker over the real files and expects silence.
 
 ```sh
-salam run --generator=vm extensions/tools/syntaxcheck_test.salam --timeout=300000
+salam run --backend=vm extensions/tools/syntaxcheck_test.salam --timeout=300000
 ```
 
 CI additionally loads the syntax in real Vim and checks what it highlights,

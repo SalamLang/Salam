@@ -42,7 +42,7 @@ picked for a file whose first line is a `//!` directive header.
 - `Salam: Format File` and `Salam: Check File` in the command palette.
 
 The package needs Salam 0.7.4 or newer for the interpreter variant and the
-`generator` setting.
+`backend` setting.
 
 ## Build commands
 
@@ -52,7 +52,7 @@ chooses a variant:
 | Variant                         | Command                                      |
 | ------------------------------- | -------------------------------------------- |
 | _(default)_ Run                 | `salam run` in the project or on the file    |
-| Run (interpreter)               | `salam run --generator=vm FILE`              |
+| Run (interpreter)               | `salam run --backend=vm FILE`              |
 | Build and Run                   | `salam run FILE`                             |
 | Build (chosen platform)         | `salam build [FILE] --platform=NAME`         |
 | Build Executable                | `salam build FILE`                           |
@@ -129,7 +129,7 @@ See [`docs/LSP.md`](../../docs/LSP.md) for the server's options.
 | Setting              | Default   | Meaning                                                                                                    |
 | -------------------- | --------- | ---------------------------------------------------------------------------------------------------------- |
 | `compiler_path`      | `"salam"` | Compiler executable; an absolute path when it is not on `PATH`.                                            |
-| `generator`          | `"auto"`  | `auto` (native), `native`, `llvm`, `c`, or the interpreters `vm` and `tree`.                               |
+| `backend`            | `"auto"`  | `auto` (native), `native`, `llvm`, `c`, or the interpreters `vm` and `tree`.                               |
 | `status_block_chain` | `true`    | Show the block chain in the status bar.                                                                    |
 | `status_platform`    | `true`    | Show the chosen platform in the status bar.                                                                |
 | `language_pack`      | `"auto"`  | `--lang` passed to the compiler. `auto` passes nothing and the compiler detects the language of each file. |
@@ -155,7 +155,7 @@ files are generated. Do not edit them; edit the generator and rerun it from
 the repository root:
 
 ```sh
-salam run --generator=vm extensions/tools/gen_syntaxes.salam
+salam run --backend=vm extensions/tools/gen_syntaxes.salam
 ```
 
 The keyword lists come from `compiler/langpack.salam` and

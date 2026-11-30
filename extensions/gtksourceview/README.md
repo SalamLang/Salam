@@ -119,7 +119,7 @@ Commands**.
 root:
 
 ```sh
-salam run --generator=vm extensions/tools/gen_syntaxes.salam --timeout=180000
+salam run --backend=vm extensions/tools/gen_syntaxes.salam --timeout=180000
 ```
 
 ## License

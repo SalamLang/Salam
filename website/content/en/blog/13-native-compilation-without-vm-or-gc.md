@@ -16,7 +16,7 @@ A few terms get mixed up, so here they are side by side:
 
 | Term                            | Meaning                                                                          | Examples                                 |
 | ------------------------------- | -------------------------------------------------------------------------------- | ---------------------------------------- |
-| Interpreter                     | Reads the program (or its bytecode) and performs it step by step                 | CPython, PHP, `salam run --generator=vm` |
+| Interpreter                     | Reads the program (or its bytecode) and performs it step by step                 | CPython, PHP, `salam run --backend=vm` |
 | Virtual machine (VM)            | A runtime that executes a portable bytecode, usually with a JIT and a GC         | JVM, .NET CLR                            |
 | JIT compilation                 | Compiles bytecode to machine code while the program runs, using what it observes | HotSpot, V8, RyuJIT                      |
 | AOT (ahead-of-time) compilation | Compiles to machine code before the program runs                                 | C, C++, Rust, Go, Zig, Salam             |
@@ -139,7 +139,7 @@ The [speed page](/speed/) also has an HTTP benchmark: Salam's `net.http` server 
 
 Two Salam tools are exceptions, by design:
 
-- **The interpreter.** `salam run --generator=vm` runs programs without a C toolchain by compiling each function to bytecode for a small virtual machine inside the compiler. Its values live in the interpreter's own heap, which a mark-and-sweep collector cleans up. Code written for the compiled language, frees included, runs there unchanged. The article on [salam run, exec and build](/blog/salam-run-vs-salam-build/) covers it.
+- **The interpreter.** `salam run --backend=vm` runs programs without a C toolchain by compiling each function to bytecode for a small virtual machine inside the compiler. Its values live in the interpreter's own heap, which a mark-and-sweep collector cleans up. Code written for the compiled language, frees included, runs there unchanged. The article on [salam run, exec and build](/blog/salam-run-vs-salam-build/) covers it.
 - **JavaScript output.** `salam build --platform=js` and the page language compile to JavaScript, which runs under the browser's garbage collector like any other script.
 
 The compiled language, the one `salam build` produces, has neither.
@@ -148,7 +148,7 @@ The compiled language, the one `salam build` produces, has neither.
 
 ### Does Salam have a garbage collector?
 
-No. Compiled Salam programs free heap memory explicitly, with `.Free()` and `defer`, or through frees the compiler inserts for local containers that never escape. Only the `salam run --generator=vm` interpreter and JavaScript output use a garbage collector.
+No. Compiled Salam programs free heap memory explicitly, with `.Free()` and `defer`, or through frees the compiler inserts for local containers that never escape. Only the `salam run --backend=vm` interpreter and JavaScript output use a garbage collector.
 
 ### Is native code always faster than a virtual machine?
 

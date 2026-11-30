@@ -43,7 +43,7 @@ fs.writeFileSync(
     `fs.appendFileSync(${JSON.stringify(callsLog)}, JSON.stringify(a) + "\\n");`,
     `if (a[0] === "lsp") process.exit(${lspMode ? 0 : 1});`,
     'if (a[0] === "help") {',
-    '  process.stdout.write("--generator=NAME\\n");',
+    '  process.stdout.write("--backend=vm\\n");',
     "  process.exit(0);",
     "}",
     'if (a[0] === "format") {',
@@ -385,7 +385,7 @@ async function main() {
   const lang = (pack) => (pack ? ` ${q(`--lang=${pack}`)}` : "");
   for (const pack of ["", "en", "fa"]) {
     config.languagePack = pack || "auto";
-    const vm = q("--generator=vm");
+    const vm = q("--backend=vm");
     await runCommand(
       "salam.run",
       en,
@@ -414,24 +414,24 @@ async function main() {
     );
     delete config["run.command"];
     for (const gen of ["native", "llvm", "c", "tree"]) {
-      config["run.generator"] = gen;
+      config["run.backend"] = gen;
       await runCommand(
         "salam.run",
         en,
-        `${fc} run ${q(en.uri.fsPath)} ${q(`--generator=${gen}`)}${lang(pack)}`,
+        `${fc} run ${q(en.uri.fsPath)} ${q(`--backend=${gen}`)}${lang(pack)}`,
       );
     }
     await runCommand(
       "salam.exec",
       en,
-      `${fc} run ${q(en.uri.fsPath)} ${q("--generator=tree")}${lang(pack)}`,
+      `${fc} run ${q(en.uri.fsPath)} ${q("--backend=tree")}${lang(pack)}`,
     );
     const built = (extra) =>
       `${fc} build ${q(en.uri.fsPath)} ${q(`--output=${path.join(work, `en${process.platform === "win32" ? ".exe" : ""}`)}`)}${extra}${lang(pack)}`;
     await runCommand("salam.build", en, built(""));
-    config["run.generator"] = "native";
-    await runCommand("salam.build", en, built(` ${q("--generator=native")}`));
-    delete config["run.generator"];
+    config["run.backend"] = "native";
+    await runCommand("salam.build", en, built(` ${q("--backend=native")}`));
+    delete config["run.backend"];
 
     const exe = process.platform === "win32" ? ".exe" : "";
     await runCommand(

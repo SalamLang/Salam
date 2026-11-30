@@ -33,7 +33,7 @@ the server command `salam dap` and launch parameters such as
 gdb or lldb. [`docs/LSP.md`](../../docs/LSP.md) describes `salam dap`.
 
 A Salam run configuration runs a file or a project directory with one of
-`salam run`, `build`, `check`, `interpret` (`salam run --generator=vm`, Salam
+`salam run`, `build`, `check`, `interpret` (`salam run --backend=vm`, Salam
 0.7.4 or newer) or `test`, with program arguments and a working directory.
 **run** compiles the program, with the native code generator by default. For **run** and **build** it also takes a **Platform**
 (`web`, `js`, `android`, `ios`, `linux`, `macos`, `windows` or `all`), which
@@ -128,7 +128,7 @@ are in [`docs/LSP.md`](../../docs/LSP.md).
 root:
 
 ```sh
-salam run --generator=vm extensions/tools/gen_syntaxes.salam --timeout=180000
+salam run --backend=vm extensions/tools/gen_syntaxes.salam --timeout=180000
 ```
 
 ## License

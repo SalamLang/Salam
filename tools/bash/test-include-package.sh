@@ -39,7 +39,7 @@ for backend in c llvm native; do
     fi
 done
 
-"$salam" run main.salam --generator=vm --no-color --log-level=error >out.txt 2>&1
+"$salam" run main.salam --backend=vm --no-color --log-level=error >out.txt 2>&1
 expect interp && echo "interp: ok"
 
 if command -v node >/dev/null 2>&1; then

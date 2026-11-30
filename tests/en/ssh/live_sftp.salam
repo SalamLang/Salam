@@ -14,18 +14,39 @@
 package main
 
 import ssh
+import os.user
 import os
 import io
 import str
 import conv
 
 const _HOST := "127.0.0.1"
-const _PORT := 2222
-const _USER := "ali"
-const _KEY_PATH := "/home/ali/sshtest/id_rsa"
-const _REMOTE_DIR := "/tmp/salam_ssh_live_sftp_test"
 
 mut _failures := 0
+
+func _env_or(name: str, fallback: str): str:
+    value := os.Env(name)
+    if value.Len() > 0:
+        ret value
+    end
+    ret fallback
+end
+
+func _port(): int:
+    ret conv.AtoiOr(os.Env("SALAM_SSH_PORT"), 2222)
+end
+
+func _user(): str:
+    ret _env_or("SALAM_SSH_USER", user.Username())
+end
+
+func _key_path(): str:
+    ret _env_or("SALAM_SSH_KEY", user.HomeDir() + "/sshtest/id_rsa")
+end
+
+func _remote_dir(): str:
+    ret _env_or("SALAM_SSH_REMOTE_DIR", "/tmp/salam_ssh_live_sftp_test_" + _user())
+end
 
 func check(cond: bool, what: str):
     if cond:
@@ -37,8 +58,8 @@ func check(cond: bool, what: str):
 end
 
 func main:
-    mut cfg := ssh.NewConfig(_HOST, _PORT, _USER)
-    _loaded := ssh.WithKeyFile(cfg, _KEY_PATH)
+    mut cfg := ssh.NewConfig(_HOST, _port(), _user())
+    _loaded := ssh.WithKeyFile(cfg, _key_path())
     ssh.WithHostKeyMode(cfg, ssh.HOSTKEY_MODE_INSECURE)
 
     mut client := ssh.Dial(cfg)
@@ -48,19 +69,19 @@ func main:
         ret 1
     end
 
-    _rm_cmd := ssh.RunCommand(client, "rm -rf " + _REMOTE_DIR)
+    _rm_cmd := ssh.RunCommand(client, "rm -rf " + _remote_dir())
 
     mut sftp := ssh.SftpOpen(client)
     check(sftp.ok, "SftpOpen completes the sftp subsystem INIT/VERSION exchange")
 
-    mkdir_ok := ssh.Mkdir(client, sftp, _REMOTE_DIR)
+    mkdir_ok := ssh.Mkdir(client, sftp, _remote_dir())
     check(mkdir_ok, "Mkdir creates a new remote directory")
-    dir_stat := ssh.Stat(client, sftp, _REMOTE_DIR)
+    dir_stat := ssh.Stat(client, sftp, _remote_dir())
     check(dir_stat.is_dir, "Stat on the new directory reports is_dir = true")
 
     local_src := os.TempDir() + "/salam_ssh_live_sftp_src.bin"
     local_dst := os.TempDir() + "/salam_ssh_live_sftp_dst.bin"
-    remote_path := _REMOTE_DIR + "/uploaded.bin"
+    remote_path := _remote_dir() + "/uploaded.bin"
 
     mut binary_content := ""
     binary_content += "before-nul\x00after-nul-\xff\xfe\x01binary-tail"
@@ -71,7 +92,7 @@ func main:
 
     exists := ssh.Exists(client, sftp, remote_path)
     check(exists, "Exists reports true for a file that was just uploaded")
-    not_exists := ssh.Exists(client, sftp, _REMOTE_DIR + "/never-created.bin")
+    not_exists := ssh.Exists(client, sftp, _remote_dir() + "/never-created.bin")
     check(not not_exists, "Exists reports false for a file that was never created")
 
     file_stat := ssh.Stat(client, sftp, remote_path)
@@ -96,17 +117,17 @@ func main:
         "the remote file's real byte count (via `wc -c`, independent of this client's own Stat) matches the uploaded content length exactly"
     )
 
-    renamed_path := _REMOTE_DIR + "/renamed.bin"
+    renamed_path := _remote_dir() + "/renamed.bin"
     rename_ok := ssh.Rename(client, sftp, remote_path, renamed_path)
     check(rename_ok, "Rename moves a remote file")
     check(not ssh.Exists(client, sftp, remote_path), "the old path no longer exists after Rename")
     check(ssh.Exists(client, sftp, renamed_path), "the new path exists after Rename")
 
-    mkdir2_ok := ssh.Mkdir(client, sftp, _REMOTE_DIR + "/subdir")
+    mkdir2_ok := ssh.Mkdir(client, sftp, _remote_dir() + "/subdir")
     check(mkdir2_ok, "Mkdir creates the subdirectory used for the ListDir check")
-    _touch := ssh.RunCommand(client, "touch " + _REMOTE_DIR + "/second_file.txt")
+    _touch := ssh.RunCommand(client, "touch " + _remote_dir() + "/second_file.txt")
     entries := ssh.ListDir(
-        client, sftp, _REMOTE_DIR
+        client, sftp, _remote_dir()
     ) as Vector<ssh.SftpFileInfo>
     mut saw_renamed := false
     mut saw_subdir := false
@@ -138,15 +159,15 @@ func main:
     check(remove_ok, "Remove deletes a remote file")
     check(not ssh.Exists(client, sftp, renamed_path), "the file is gone after Remove")
 
-    remove2_ok := ssh.Remove(client, sftp, _REMOTE_DIR + "/second_file.txt")
+    remove2_ok := ssh.Remove(client, sftp, _remote_dir() + "/second_file.txt")
     _unused_remove2 := remove2_ok
 
-    rmdir_sub_ok := ssh.Rmdir(client, sftp, _REMOTE_DIR + "/subdir")
+    rmdir_sub_ok := ssh.Rmdir(client, sftp, _remote_dir() + "/subdir")
     check(rmdir_sub_ok, "Rmdir removes an empty subdirectory")
 
-    rmdir_ok := ssh.Rmdir(client, sftp, _REMOTE_DIR)
+    rmdir_ok := ssh.Rmdir(client, sftp, _remote_dir())
     check(rmdir_ok, "Rmdir removes the (now-empty) top-level test directory")
-    check(not ssh.Exists(client, sftp, _REMOTE_DIR), "the top-level directory is gone after Rmdir")
+    check(not ssh.Exists(client, sftp, _remote_dir()), "the top-level directory is gone after Rmdir")
 
     ssh.SftpClose(client, sftp)
     ssh.Close(client)

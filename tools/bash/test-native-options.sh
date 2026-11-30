@@ -1,7 +1,8 @@
 #!/bin/sh
 # Tests that the default build keeps these on the native backend: a package of
 # several files, several input files, --entry, --export and --link-object. The
-# C backend must honor --link-object too.
+# C backend must honor --link-object too. A release build must keep nested
+# struct values intact.
 
 set -u
 
@@ -84,6 +85,10 @@ build build use.salam --link-object=ext.o -o used
 ./used
 build build use.salam --backend=c --link-object=ext.o -o usedc
 ./usedc
+
+echo "== --release struct values"
+build build "$root/tests/en/llvm/nested_struct_init.salam" --backend=native --release -o nested
+./nested >nested.out && cmp nested.out "$root/tests/en/llvm/nested_struct_init.out" && echo "release ok"
 
 plain() {
     sed -e 's/^\[[^]]*\]\[[A-Z]*\]\[[A-Z]*\] //'

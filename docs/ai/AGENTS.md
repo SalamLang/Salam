@@ -861,8 +861,9 @@ files`; give every source file a name unique across the whole project.
   request can take upward of a minute. The interpreter has no deadline by
   default; a caller that sets one (`--timeout=MS`, `SALAM_EXEC_TIMEOUT_MS`, or
   the MCP server's `SALAM_MCP_RUN_TIMEOUT`) needs it in the tens of seconds
-  for HTTPS. Plain `http://` has none of this cost, and `salam run` compiles
-  the same TLS code to native speed.
+  for HTTPS. `--timeout` is refused for compiled runs and for builds. Plain
+  `http://` has none of this cost, and `salam run` compiles the same TLS code
+  to native speed.
 
 - **`input` is a reserved built-in.** Do not name anything after it.
 

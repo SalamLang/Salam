@@ -1,0 +1,167 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+import ftpd
+import ftp
+import net.tcp
+import fs.dir
+import str
+import mem
+import env
+
+const root := "salam_ftpd_leak_root"
+
+mut server := ftpd.Server {}
+mut failed := 0
+
+func serving():
+    ftpd.Serve(server)
+end
+
+func drop(s: str):
+    mem.Free(s as void*)
+end
+
+func reply(c: tcp.Conn, code: str): str:
+    mut got := str.NewBuilder()
+    defer str.BufFree(got)
+    mut found := false
+    until not found:
+        part := tcp.Read(c, 1)
+        more := part.Len() > 0
+        str.BufAppend(got, part)
+        newline := part == "\n"
+        drop(part)
+        if newline:
+            all := str.BufStr(got)
+            last := "\n" + code + " "
+            found = all.StartsWith(code) or all.Includes(last)
+            drop(last)
+            drop(all)
+        end
+        if not more: break end
+    end
+    if not found: failed++ end
+    ret str.BufStr(got)
+end
+
+func expect(c: tcp.Conn, command: str, code: str):
+    if command.Len() > 0:
+        tcp.Write(c, command)
+        tcp.Write(c, "\r\n")
+    end
+    drop(reply(c, code))
+end
+
+func passive(c: tcp.Conn): tcp.Conn:
+    tcp.Write(c, "EPSV\r\n")
+    answer := reply(c, "229")
+    from := answer.Find("|||") + 3
+    mut port := 0
+    mut i := from
+    until i < answer.Len() and answer[i] != '|':
+        port = port * 10 + (answer[i] as int) - 48
+        i++
+    end
+    drop(answer)
+    ret tcp.Dial("127.0.0.1", port)
+end
+
+func transfer(c: tcp.Conn, command: str, upload: str):
+    data := passive(c)
+    expect(c, command, "150")
+    if upload.Len() > 0:
+        tcp.Write(data, upload)
+    else:
+        mut open := true
+        until open:
+            part := tcp.Read(data, 4096)
+            open = part.Len() > 0
+            drop(part)
+        end
+    end
+    tcp.Close(data)
+    expect(c, "", "226")
+end
+
+func session(port: int):
+    c := tcp.Dial("127.0.0.1", port)
+    tcp.SetReadDeadline(c, 5000)
+    expect(c, "", "220")
+    expect(c, "USER u", "331")
+    expect(c, "PASS p", "230")
+    expect(c, "FEAT", "211")
+    expect(c, "PWD", "257")
+    expect(c, "MKD d", "257")
+    expect(c, "CWD d", "250")
+    expect(c, "CDUP", "250")
+    transfer(c, "STOR d/f", "0123456789")
+    expect(c, "REST 2", "350")
+    transfer(c, "RETR d/f", "")
+    transfer(c, "LIST d", "")
+    transfer(c, "NLST d", "")
+    transfer(c, "MLSD d", "")
+    expect(c, "MLST d/f", "250")
+    expect(c, "SIZE d/f", "213")
+    expect(c, "MDTM d/f", "213")
+    expect(c, "STAT", "211")
+    expect(c, "STAT d", "211")
+    expect(c, "STAT d/f", "213")
+    expect(c, "RNFR d/f", "350")
+    expect(c, "RNTO d/g", "250")
+    expect(c, "DELE d/g", "250")
+    expect(c, "RMD d", "250")
+    expect(c, "PORT 127,0,0,1,4,1", "200")
+    expect(c, "EPRT |1|127.0.0.1|1025|", "200")
+    expect(c, "TYPE a", "200")
+    expect(c, "QUIT", "221")
+    tcp.Close(c)
+end
+
+func silent_server():
+    quiet := tcp.Bind(0)
+    c := ftp.DialTimeout("127.0.0.1", tcp.Port(quiet), 200)
+    println "silent server accepted: " + ftp.Ok(c)
+    tcp.CloseServer(quiet)
+end
+
+func main:
+    mut rounds := 10
+    asked := env.Get("ROUNDS")
+    if asked.Len() > 0:
+        rounds = asked.ToInt()
+        drop(asked)
+    end
+    dir.RemoveAll(root)
+    dir.MkdirAll(root)
+    mut cfg := ftpd.NewConfig()
+    cfg.host = "127.0.0.1"
+    cfg.port = 0
+    cfg.root = root
+    cfg.user = "u"
+    cfg.password = "p"
+    cfg.passive_start = 0
+    cfg.passive_end = 0
+    server = ftpd.New(cfg)
+    println "listening: " + ftpd.Listen(server)
+    worker := spawn(serving)
+    repeat rounds:
+        session(ftpd.Port(server))
+    end
+    ftpd.Close(server)
+    join(worker)
+    println "serve stopped"
+    silent_server()
+    dir.RemoveAll(root)
+    println "ftp commands: " + failed + " failed"
+end

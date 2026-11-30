@@ -530,7 +530,10 @@ func _sc_same_dvals(a: _Node, b: _Node): bool:
         end
         fa := style.Format(a.dprop[i], a.dval[i])
         fb := style.Format(b.dprop[i], b.dval[i])
-        if str.Len(fa) == 0 or str.Len(fb) == 0 or fa != fb:
+        same := str.Len(fa) > 0 and str.Len(fb) > 0 and fa == fb
+        _sfree(fa)
+        _sfree(fb)
+        if not same:
             ret false
         end
     end
@@ -787,6 +790,8 @@ end
 func _sc_match_tops(olds: Vector<int>, news: Vector<int>):
     mut used := Vector {} as Vector<bool>
     defer used.Free()
+    mut made := Vector {} as Vector<str>
+    defer _sc_free_keys(made)
     mut by_key := HashMap {} as HashMap<str, int>
     defer by_key.Free()
     mut seen_kind := HashMap {} as HashMap<str, int>
@@ -798,16 +803,22 @@ func _sc_match_tops(olds: Vector<int>, news: Vector<int>):
         oid := _attr(_e.dom, o, "id")
         okey := _attr(_e.dom, o, "key")
         if oid.Len() > 0 or okey.Len() > 0:
-            if oid.Len() > 0 and not by_key.Has(t + "|i" + oid):
-                by_key.Put(t + "|i" + oid, j)
+            if oid.Len() > 0:
+                ik := _sc_key(t, "|i", oid, made)
+                if not by_key.Has(ik):
+                    by_key.Put(ik, j)
+                end
             end
-            if okey.Len() > 0 and not by_key.Has(t + "|k" + okey):
-                by_key.Put(t + "|k" + okey, j)
+            if okey.Len() > 0:
+                kk := _sc_key(t, "|k", okey, made)
+                if not by_key.Has(kk):
+                    by_key.Put(kk, j)
+                end
             end
         else:
             nth := seen_kind.Has(t) ? seen_kind.Get(t) : 0
             seen_kind.Put(t, nth + 1)
-            by_key.Put(t + "|n" + nth, j)
+            by_key.Put(_sc_key(t, "|n", "" + nth, made), j)
         end
     end
     mut counts := HashMap {} as HashMap<str, int>
@@ -823,11 +834,17 @@ func _sc_match_tops(olds: Vector<int>, news: Vector<int>):
         if id.Len() > 0 or key.Len() > 0:
             mut ji := -1
             mut jk := -1
-            if id.Len() > 0 and by_key.Has(t + "|i" + id):
-                ji = by_key.Get(t + "|i" + id)
+            if id.Len() > 0:
+                ik := _sc_key(t, "|i", id, made)
+                if by_key.Has(ik):
+                    ji = by_key.Get(ik)
+                end
             end
-            if key.Len() > 0 and by_key.Has(t + "|k" + key):
-                jk = by_key.Get(t + "|k" + key)
+            if key.Len() > 0:
+                kk := _sc_key(t, "|k", key, made)
+                if by_key.Has(kk):
+                    jk = by_key.Get(kk)
+                end
             end
             if ji >= 0 and used[ji]:
                 ji = -2
@@ -845,8 +862,9 @@ func _sc_match_tops(olds: Vector<int>, news: Vector<int>):
         else:
             nth := counts.Has(t) ? counts.Get(t) : 0
             counts.Put(t, nth + 1)
-            if by_key.Has(t + "|n" + nth):
-                j = by_key.Get(t + "|n" + nth)
+            nk := _sc_key(t, "|n", "" + nth, made)
+            if by_key.Has(nk):
+                j = by_key.Get(nk)
                 if used[j]:
                     j = -1
                 end
@@ -861,14 +879,27 @@ func _sc_match_tops(olds: Vector<int>, news: Vector<int>):
     end
 end
 
-func _sc_top_key(n: int): str:
+func _sc_key(kind: str, tag: str, v: str, made &: Vector<str>): str:
+    k := kind + tag + v
+    made.Push(k)
+    ret k
+end
+
+func _sc_free_keys(made &: Vector<str>):
+    each k in made:
+        _sfree(k)
+    end
+    made.Free()
+end
+
+func _sc_top_key(n: int, made &: Vector<str>): str:
     k := _attr(_e.dom, n, "key")
     if k.Len() > 0:
-        ret _e.dom.nodes[n].kind + "|k" + k
+        ret _sc_key(_e.dom.nodes[n].kind, "|k", k, made)
     end
     i := _attr(_e.dom, n, "id")
     if i.Len() > 0:
-        ret _e.dom.nodes[n].kind + "|i" + i
+        ret _sc_key(_e.dom.nodes[n].kind, "|i", i, made)
     end
     ret ""
 end
@@ -900,6 +931,8 @@ func _sc_try_keyed(
             ret false
         end
     end
+    mut made := Vector {} as Vector<str>
+    defer _sc_free_keys(made)
     mut keys := HashMap {} as HashMap<str, int>
     defer keys.Free()
     repeat olds.Len() in j:
@@ -907,7 +940,7 @@ func _sc_try_keyed(
         if o >= _e.fid.Len() or _e.fid[o] < 0 or _e.tree.Parent(_e.fid[o]) != dfid:
             ret false
         end
-        k := _sc_top_key(o)
+        k := _sc_top_key(o, made)
         if k.Len() == 0 or keys.Has(k):
             ret false
         end
@@ -932,7 +965,7 @@ func _sc_try_keyed(
         if _e.dom.nodes[nw].k == _K_TEXT or _e.dom.nodes[nw].k == _K_BR:
             ret false
         end
-        k := _sc_top_key(nw)
+        k := _sc_top_key(nw, made)
         if k.Len() == 0 or seen.Has(k):
             ret false
         end
@@ -1342,7 +1375,9 @@ func _sc_update():
                 m := _sc_site_mask[s.site * _sc_words + w] & _sc_touched[w]
                 if m != 0:
                     hit = true
-                    reason = "global word " + w + " bits " + (m as int)
+                    if _sc_trace():
+                        reason = "global word " + w + " bits " + (m as int)
+                    end
                 end
             end
         end

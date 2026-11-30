@@ -256,18 +256,64 @@ func _fc_sort(v &: Vector<str>):
     end
 end
 
+func _fc_walk(root: str, out &: Vector<str>):
+    mut stack := Vector {} as Vector<str>
+    defer stack.Free()
+    stack.Push(str.Clone(root))
+    until stack.Len() > 0:
+        dir := stack.Pop()
+        mut entries := os.ListDir(dir)
+        each name in entries:
+            full := filepath.Join(dir, name)
+            mem.Free(name as void*)
+            if os.IsDir(full):
+                stack.Push(full)
+            else:
+                out.Push(full)
+            end
+        end
+        entries.Free()
+        mem.Free(dir as void*)
+    end
+end
+
 func _fc_family_list(families: str, out &: Vector<str>):
     parts := str.Split(families, ",")
     each p in parts:
         mut t := str.Trim(p)
+        mem.Free(p as void*)
         if str.StartsWith(t, "\"") or str.StartsWith(t, "'"):
-            t = str.Substr(t, 1, str.Len(t) - 2)
+            u := str.Substr(t, 1, str.Len(t) - 2)
+            mem.Free(t as void*)
+            t = u
         end
         if str.Len(t) > 0:
             out.Push(t)
+        else:
+            mem.Free(t as void*)
         end
     end
     parts.Free()
+end
+
+func _fc_expand(families: str, out &: Vector<str>):
+    mut names := Vector {} as Vector<str>
+    defer names.Free()
+    _fc_family_list(families, names)
+    each n in names:
+        if _fc_generic(n, out):
+            mem.Free(n as void*)
+        else:
+            out.Push(n)
+        end
+    end
+end
+
+func _fc_free_names(v &: Vector<str>):
+    each n in v:
+        mem.Free(n as void*)
+    end
+    v.Free()
 end
 
 func _fc_generic(name: str, out &: Vector<str>): bool:
@@ -406,16 +452,9 @@ func _fc_match(fc &: FontCollection, family: str, weight: int, italic: bool, cp:
 end
 
 func _fc_face_for_cp(fc &: FontCollection, families: str, weight: int, italic: bool, cp: int): int:
-    mut names := Vector {} as Vector<str>
-    defer names.Free()
-    _fc_family_list(families, names)
     mut expanded := Vector {} as Vector<str>
-    defer expanded.Free()
-    each n in names:
-        if not _fc_generic(n, expanded):
-            expanded.Push(n)
-        end
-    end
+    defer _fc_free_names(expanded)
+    _fc_expand(families, expanded)
     each n in expanded:
         r := _fc_match(fc, n, weight, italic, cp)
         if r >= 0:
@@ -427,7 +466,7 @@ func _fc_face_for_cp(fc &: FontCollection, families: str, weight: int, italic: b
         ret fc.fallback.Get(key)
     end
     mut chain := Vector {} as Vector<str>
-    defer chain.Free()
+    defer _fc_free_names(chain)
     _fc_script_fallback(unicode.Script(cp), chain)
     mut found := -1
     each n in chain:
@@ -554,13 +593,16 @@ pub func AddFontDir(fc &: FontCollection, dir: str): int:
     if not os.IsDir(dir):
         ret 0
     end
-    mut files := os.Walk(dir)
+    mut files := Vector {} as Vector<str>
     defer files.Free()
+    _fc_walk(dir, files)
     _fc_sort(files)
     mut added := 0
     each p in files:
-        if _fc_is_font_name(p):
-            added += _fc_scan_file(fc, p)
+        n := _fc_is_font_name(p) ? _fc_scan_file(fc, p) : 0
+        added += n
+        if n == 0:
+            mem.Free(p as void*)
         end
     end
     if added > 0:

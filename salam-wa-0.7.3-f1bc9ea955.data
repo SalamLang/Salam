@@ -113081,8 +113081,6 @@ ret _unmarshal_d(r, err, 0)
 end
 func _unmarshal_tag(r &: compress.ByteReader, err &: Error, depth: int): value.Value throw:
 tag := try binary.ReadU8(r)
-if tag <= 0x7f: ret value.ValueInt(tag as i64) end
-if tag >= 0xe0: ret value.ValueInt((tag - 256) as i64) end
 if tag >= 0x80 and tag <= 0x8f:
 n := tag & 15
 ret _unmarshal_map(r, n, err, depth)
@@ -113091,6 +113089,20 @@ if tag >= 0x90 and tag <= 0x9f:
 n := tag & 15
 ret _unmarshal_array(r, n, err, depth)
 end
+if tag >= 0xdc and tag <= 0xdf:
+n := try _container_len(r, tag == 0xdd or tag == 0xdf)
+if tag <= 0xdd: ret _unmarshal_array(r, n, err, depth) end
+ret _unmarshal_map(r, n, err, depth)
+end
+ret try _unmarshal_leaf(r, tag, err)
+end
+func _container_len(r &: compress.ByteReader, wide: bool): int throw:
+if wide: ret try binary.ReadU32BE(r) end
+ret try binary.ReadU16BE(r)
+end
+func _unmarshal_leaf(r &: compress.ByteReader, tag: int, err &: Error): value.Value throw:
+if tag <= 0x7f: ret value.ValueInt(tag as i64) end
+if tag >= 0xe0: ret value.ValueInt((tag - 256) as i64) end
 if tag >= 0xa0 and tag <= 0xbf:
 n := tag & 31
 ret _mp_fits(r, n, 1, err) ? value.ValueString(_read_str(r, n)) : value.ValueNull()
@@ -113170,22 +113182,6 @@ t := try binary.ReadU8(r)
 mut tv := t
 if t > 127: tv -= 256 end
 ret _read_ext(r, tv, n, err)
-end
-if tag == 0xdc:
-n := try binary.ReadU16BE(r)
-ret _unmarshal_array(r, n, err, depth)
-end
-if tag == 0xdd:
-n := try binary.ReadU32BE(r)
-ret _unmarshal_array(r, n, err, depth)
-end
-if tag == 0xde:
-n := try binary.ReadU16BE(r)
-ret _unmarshal_map(r, n, err, depth)
-end
-if tag == 0xdf:
-n := try binary.ReadU32BE(r)
-ret _unmarshal_map(r, n, err, depth)
 end
 err = Error.At(ErrorKind.Unsupported, "unsupported msgpack tag " + tag, r.pos)
 ret value.ValueNull()
@@ -400311,14 +400307,20 @@ _put16(ext, 0x0016)
 _put16(ext, 0)
 _put16(ext, 0x0017)
 _put16(ext, 0)
-suites := "\xc0\x2c\xc0\x30\x00\x9f\xcc\xa9\xcc\xa8\xcc\xaa\xc0\x2b\xc0\x2f\x00\x9e\xc0\x24\xc0\x28\x00\x6b\xc0\x23\xc0\x27\x00\x67\xc0\x0a\xc0\x14\x00\x39\xc0\x09\xc0\x13\x00\x33\x00\x9d\x00\x9c\x00\x3d\x00\x3c\x00\x35\x00\x2f\x00\xff"
+suites := [
+0xc02c, 0xc030, 0x009f, 0xcca9, 0xcca8, 0xccaa, 0xc02b, 0xc02f, 0x009e, 0xc024, 0xc028, 0x006b,
+0xc023, 0xc027, 0x0067, 0xc00a, 0xc014, 0x0039, 0xc009, 0xc013, 0x0033, 0x009d, 0x009c, 0x003d,
+0x003c, 0x0035, 0x002f, 0x00ff
+]
 mut body := NewBuf(512 + n)
 _put16(body, 0x0303)
 _put_random(body, 32)
 BufAppendByte(body, 32)
 _put_random(body, 32)
 _put16(body, 56)
-BufAppend(body, suites as void*, 56)
+each suite in suites:
+_put16(body, suite)
+end
 BufAppendByte(body, 1)
 BufAppendByte(body, 0)
 _put16(body, ext.len)
@@ -457757,7 +457759,7 @@ b.len = 0
 ret
 end
 remaining := b.len - n
-mem.Copy(b.p, (b.p as i64 + n) as void*, remaining as u64)
+mem.MemMove(b.p, (b.p as i64 + n) as void*, remaining as u64)
 b.len = remaining
 end
 func _sftp_send(t &: Transport, sftp &: Sftp, msgtype: int, body: Buf): bool:

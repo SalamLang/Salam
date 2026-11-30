@@ -25,10 +25,18 @@ LLVM is linked in) or C instead on other hosts, for targets the native backend
 does not cover (including `arm-linux-*` triples, whose LLVM baseline is ARMv6
 while the native backend needs ARMv7-A; name an `armv7` triple or pass
 `--backend=native`), with `--asan`, `--lto`, `-O<n>`, `--emit-c`, `--cc`,
-`--entry`, `--linker-script`, several input files, `--export` of the entry
-function, a library with `export_pub`, `--export` or `--link-object`, (with
-LLVM linked in) a `--release` native page app, and when the native backend
-cannot build a program.
+several input files that the first one does not all include, `--export` of the
+entry function, a library with `export_pub`, `--export` or `--link-object`,
+(with LLVM linked in) a `--release` native page app, and when the native
+backend cannot build a program.
+
+Several input files stay on the native backend when the first one defines the
+entry function and includes or imports every other one, directly or through
+another file; `--backend=llvm` builds those too. Files of one package are not
+listed separately: name the entry file or the directory. `--entry` and
+`--linker-script` only apply to freestanding targets (see
+[FREESTANDING.md](FREESTANDING.md)); on other targets they are ignored with a
+warning.
 
 ## 🔢 Can a 32-bit machine use `i64` and `f64`? - Yes.
 

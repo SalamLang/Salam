@@ -16,6 +16,7 @@
 package log
 
 import str
+import mem
 import time
 import fmt
 import io
@@ -84,6 +85,11 @@ func _level_name(l: int): str:
     end
 end
 
+func _backup_name(index: int): str:
+    number := conv.FormatInt(index as i64)
+    ret _file_path + "." + number
+end
+
 func _rotate_if_needed():
     if _rotate_max_bytes <= (0 as i64) or _sink != 2 or _file_path == "": ret end
     if _bytes_since_rotate < _rotate_max_bytes: ret end
@@ -91,37 +97,55 @@ func _rotate_if_needed():
 
     mut i := _rotate_max_backups
     until i >= 2:
-        src := _file_path.Concat(".").Concat(conv.FormatInt(i - 1 as i64))
-        dst := _file_path.Concat(".").Concat(conv.FormatInt(i as i64))
+        src := _backup_name(i - 1)
+        dst := _backup_name(i)
         if os.Exists(src):
             os.Remove(dst)
             os.Move(src, dst)
         end
+        mem.Free(src as void*)
+        mem.Free(dst as void*)
         i--
     end
     if os.Exists(_file_path):
-        bak1 := _file_path.Concat(".1")
+        bak1 := _backup_name(1)
         os.Remove(bak1)
         os.Move(_file_path, bak1)
+        mem.Free(bak1 as void*)
     end
     _file = salam_open(_file_path, "ab")
     _bytes_since_rotate = 0 as i64
 end
 
 func _text_line(l: int, msg: str, keys: Vector<str>, vals: Vector<str>): str:
-    mut line := ""
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
     if _show_time:
-        line = line.Concat(time.Format(time.Now())).Concat(" ")
+        stamp := time.Format(time.Now())
+        str.BufAppend(b, stamp)
+        str.BufAppend(b, " ")
     end
-    line = line.Concat("[").Concat(_level_name(l)).Concat("]")
+    str.BufAppend(b, "[")
+    str.BufAppend(b, _level_name(l))
+    str.BufAppend(b, "]")
     if _prefix.Len() > 0:
-        line = line.Concat(" ").Concat(_prefix)
+        str.BufAppend(b, " ")
+        str.BufAppend(b, _prefix)
     end
-    line = line.Concat(" ").Concat(msg)
+    str.BufAppend(b, " ")
+    str.BufAppend(b, msg)
     repeat keys.Len() in i:
-        line = line.Concat(" ").Concat(Field(keys.Get(i), vals.Get(i)))
+        field := Field(keys.Get(i), vals.Get(i))
+        str.BufAppend(b, " ")
+        str.BufAppend(b, field)
+        mem.Free(field as void*)
     end
-    ret line
+    ret str.BufStr(b)
+end
+
+func _append_member(b &: str.StringBuilder, key: str, value: str):
+    member := json.Member(key, value)
+    str.BufAppend(b, member)
 end
 
 func _json_line(l: int, msg: str, keys: Vector<str>, vals: Vector<str>): str:
@@ -130,20 +154,22 @@ func _json_line(l: int, msg: str, keys: Vector<str>, vals: Vector<str>): str:
     str.BufAppend(b, "{")
     mut first := true
     if _show_time:
-        str.BufAppend(b, json.Member("time", time.FormatISO(time.Now())))
+        stamp := time.FormatISO(time.Now())
+        _append_member(b, "time", stamp)
+        mem.Free(stamp as void*)
         first = false
     end
     if first == false: str.BufAppend(b, ", ") end
-    str.BufAppend(b, json.Member("level", _level_name(l)))
+    _append_member(b, "level", _level_name(l))
     if _prefix.Len() > 0:
         str.BufAppend(b, ", ")
-        str.BufAppend(b, json.Member("prefix", _prefix))
+        _append_member(b, "prefix", _prefix)
     end
     str.BufAppend(b, ", ")
-    str.BufAppend(b, json.Member("msg", msg))
+    _append_member(b, "msg", msg)
     repeat keys.Len() in i:
         str.BufAppend(b, ", ")
-        str.BufAppend(b, json.Member(keys.Get(i), vals.Get(i)))
+        _append_member(b, keys.Get(i), vals.Get(i))
     end
     str.BufAppend(b, "}")
     ret str.BufStr(b)
@@ -153,7 +179,9 @@ func _write_line(line: str):
     sync.Lock(_write_mu)
     if _sink == 2 and _file != null:
         _rotate_if_needed()
-        _file.Write(line.Concat("\n"))
+        full := line + "\n"
+        _file.Write(full)
+        mem.Free(full as void*)
         _bytes_since_rotate += (line.Len() as i64) + (1 as i64)
     else:
         if _sink == 1:
@@ -182,6 +210,7 @@ func _emit_kv(l: int, msg: str, keys: Vector<str>, vals: Vector<str>):
             sent := _async_q.Send(line)
             if not sent:
                 _write_line(line)
+                mem.Free(line as void*)
             end
             sync.Lock(_async_mu)
             _async_users--
@@ -197,6 +226,7 @@ func _emit_kv(l: int, msg: str, keys: Vector<str>, vals: Vector<str>):
         sync.Unlock(_async_mu)
     end
     _write_line(line)
+    mem.Free(line as void*)
 end
 
 func _emit(l: int, msg: str):
@@ -212,6 +242,7 @@ func _async_worker():
             break
         end
         _write_line(line)
+        mem.Free(line as void*)
         sync.Lock(_async_mu)
         _async_pending--
         if _async_pending <= 0:
@@ -419,19 +450,35 @@ pub func Error(msg: str): _emit(3, msg) end
 
 @en "Debugf"
 @fa "اشکال زدایی قالبی"
-pub func Debugf(tmpl: str, args: Vector<str>): _emit(0, fmt.Sprintf(tmpl, args)) end
+pub func Debugf(tmpl: str, args: Vector<str>):
+    text := fmt.Sprintf(tmpl, args)
+    _emit(0, text)
+    mem.Free(text as void*)
+end
 
 @en "Infof"
 @fa "اطلاعات قالبی"
-pub func Infof(tmpl: str, args: Vector<str>): _emit(1, fmt.Sprintf(tmpl, args)) end
+pub func Infof(tmpl: str, args: Vector<str>):
+    text := fmt.Sprintf(tmpl, args)
+    _emit(1, text)
+    mem.Free(text as void*)
+end
 
 @en "Warnf"
 @fa "هشدار قالبی"
-pub func Warnf(tmpl: str, args: Vector<str>): _emit(2, fmt.Sprintf(tmpl, args)) end
+pub func Warnf(tmpl: str, args: Vector<str>):
+    text := fmt.Sprintf(tmpl, args)
+    _emit(2, text)
+    mem.Free(text as void*)
+end
 
 @en "Errorf"
 @fa "خطا قالبی"
-pub func Errorf(tmpl: str, args: Vector<str>): _emit(3, fmt.Sprintf(tmpl, args)) end
+pub func Errorf(tmpl: str, args: Vector<str>):
+    text := fmt.Sprintf(tmpl, args)
+    _emit(3, text)
+    mem.Free(text as void*)
+end
 
 @en "Fatal"
 @fa "مهلک"
@@ -448,32 +495,37 @@ end
 @fa "فیلد"
 pub func Field(key: str, val: str): str:
     if str.Contains(val, " ") or str.Contains(val, `"`):
-        ret key.Concat(`="`).Concat(str.Replace(val, `"`, `\"`)).Concat(`"`)
+        escaped := str.Replace(val, `"`, `\"`)
+        ret key + `="` + escaped + `"`
     end
-    ret key.Concat("=").Concat(val)
+    ret key + "=" + val
 end
 
 @en "FieldInt"
 @fa "فیلد عدد"
 pub func FieldInt(key: str, val: i64): str:
-    ret key.Concat("=").Concat(str.FromInt(val))
+    number := str.FromInt(val)
+    ret key + "=" + number
 end
 
 @en "FieldBool"
 @fa "فیلد منطقی"
 pub func FieldBool(key: str, val: bool): str:
-    if val: ret key.Concat("=true") end
-    ret key.Concat("=false")
+    if val: ret key + "=true" end
+    ret key + "=false"
 end
 
 @en "KV"
 @fa "کلید مقدار"
 pub func KV(msg: str, fields: Vector<str>): str:
-    mut out := msg
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    str.BufAppend(b, msg)
     repeat fields.Len() in i:
-        out = out.Concat(" ").Concat(fields.Get(i))
+        str.BufAppend(b, " ")
+        str.BufAppend(b, fields.Get(i))
     end
-    ret out
+    ret str.BufStr(b)
 end
 
 @en "DebugKV"

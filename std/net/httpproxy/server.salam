@@ -163,7 +163,12 @@ func _auth_ok(cfg: ServerConfig, h: Head): bool:
     mut user := ""
     mut pass := ""
     if not BasicCredentials(v, user, pass): ret false end
-    ret _authorized(cfg, user, pass)
+    ok := _authorized(cfg, user, pass)
+    if not cfg.has_auth:
+        mem.Free(user as void*)
+        mem.Free(pass as void*)
+    end
+    ret ok
 end
 
 func _send(s: dyn tunnel.Stream, text: str): bool:
@@ -171,7 +176,10 @@ func _send(s: dyn tunnel.Stream, text: str): bool:
 end
 
 func _respond(s: dyn tunnel.Stream, code: int, extra: str, body: str, close: bool): bool:
-    ret _send(s, ResponseText(code, extra, body, close))
+    text := ResponseText(code, extra, body, close)
+    ok := _send(s, text)
+    mem.Free(text as void*)
+    ret ok
 end
 
 func _body_kind(h: Head, n &: i64): int:
@@ -181,30 +189,37 @@ func _body_kind(h: Head, n &: i64): int:
     if te.Len() > 0:
         if cls > 0: ret -1 end
         if HeaderCount(h, "transfer-encoding") > 1: ret -1 end
-        if not str.EqualFold(te.Trim(), "chunked"): ret -2 end
+        coding := te.Trim()
+        chunked := str.EqualFold(coding, "chunked")
+        mem.Free(coding as void*)
+        if not chunked: ret -2 end
         ret 2
     end
     if cls == 0: ret 0 end
-    mut seen := ""
     mut first := true
+    mut seen := ""
+    mut total := 0 as i64
+    mut bad := false
     repeat h.names.Len() in i:
         if str.EqualFold(h.names.Get(i), "content-length"):
             v := h.values.Get(i).Trim()
             if first:
                 seen = v
                 first = false
-            else v != seen:
-                ret -1
+            else:
+                if v != seen: bad = true end
+                mem.Free(v as void*)
             end
         end
     end
-    if seen.Len() == 0 or seen.Len() > 18: ret -1 end
-    mut total := 0 as i64
-    repeat seen.Len() in i:
-        c := _ch(seen, i)
-        if c < 48 or c > 57: ret -1 end
-        total = total * 10 + ((c - 48) as i64)
+    if seen.Len() == 0 or seen.Len() > 18: bad = true end
+    repeat seen.Len() in k:
+        c := _ch(seen, k)
+        if c < 48 or c > 57: bad = true end
+        if not bad: total = total * 10 + ((c - 48) as i64) end
     end
+    if not first: mem.Free(seen as void*) end
+    if bad: ret -1 end
     n = total
     if total == 0 as i64: ret 0 end
     ret 1
@@ -218,17 +233,18 @@ func _keepalive(h: Head): bool:
     )
 end
 
-func _fwd_headers(h: Head, keep_upgrade: bool): str:
-    mut out := ""
+func _append_fwd(b &: str.StringBuilder, h: Head, keep_upgrade: bool):
     mut listed := Vector {} as Vector<str>
-    defer listed.Free()
+    defer _free_strs(listed)
     repeat h.names.Len() in i:
         if str.EqualFold(h.names.Get(i), "connection"):
-            parts := h.values.Get(i).Split(",")
+            mut parts := h.values.Get(i).Split(",")
             repeat parts.Len() in k:
-                listed.Push(parts.Get(k).Trim().Lower())
+                one := parts.Get(k).Trim()
+                listed.Push(one.Lower())
+                mem.Free(one as void*)
             end
-            parts.Free()
+            _free_strs(parts)
         end
     end
     repeat h.names.Len() in i:
@@ -240,46 +256,145 @@ func _fwd_headers(h: Head, keep_upgrade: bool): str:
         repeat listed.Len() in k:
             if listed.Get(k) == low and not (keep_upgrade and low == "upgrade"): skip = true end
         end
-        if not skip: out += name + ": " + h.values.Get(i) + "\r\n" end
+        mem.Free(low as void*)
+        if not skip:
+            str.BufAppend(b, name)
+            str.BufAppend(b, ": ")
+            str.BufAppend(b, h.values.Get(i))
+            str.BufAppend(b, "\r\n")
+        end
     end
-    ret out
+end
+
+func _append_host(b &: str.StringBuilder, u: URL):
+    v6 := u.host.Find(":") >= 0
+    if v6: str.BufAppend(b, "[") end
+    str.BufAppend(b, u.host)
+    if v6: str.BufAppend(b, "]") end
+    mut dp := 80
+    if u.scheme == "https": dp = 443 end
+    if u.port != dp:
+        str.BufAppend(b, ":")
+        str.BufAppendInt(b, u.port as i64)
+    end
 end
 
 func _host_header(u: URL): str:
-    mut hs := u.host
-    if hs.Find(":") >= 0: hs = "[" + hs + "]" end
-    mut dp := 80
-    if u.scheme == "https": dp = 443 end
-    if u.port != dp: hs += ":" + str.FromInt(u.port as i64) end
-    ret hs
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    _append_host(b, u)
+    ret str.BufStr(b)
 end
 
-func _up_close(up &: _Up):
+func _fwd_headers(h: Head, keep_upgrade: bool): str:
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    _append_fwd(b, h, keep_upgrade)
+    ret str.BufStr(b)
+end
+
+func _request_head(h: Head, u: URL, kind: int, upgrade: bool, ka: bool): str:
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    str.BufAppend(b, h.method)
+    str.BufAppend(b, " ")
+    str.BufAppend(b, u.path)
+    str.BufAppend(b, " HTTP/1.1\r\nHost: ")
+    _append_host(b, u)
+    str.BufAppend(b, "\r\n")
+    _append_fwd(b, h, upgrade)
+    if kind == 2: str.BufAppend(b, "Transfer-Encoding: chunked\r\n") end
+    if upgrade:
+        str.BufAppend(b, "Connection: Upgrade\r\n")
+    else not ka:
+        str.BufAppend(b, "Connection: close\r\n")
+    end
+    str.BufAppend(b, "\r\n")
+    ret str.BufStr(b)
+end
+
+func _status_line(b &: str.StringBuilder, rh: Head):
+    str.BufAppend(b, "HTTP/1.1 ")
+    str.BufAppendInt(b, rh.status as i64)
+    str.BufAppend(b, " ")
+    str.BufAppend(b, rh.reason)
+    str.BufAppend(b, "\r\n")
+end
+
+func _interim_head(rh: Head): str:
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    _status_line(b, rh)
+    str.BufAppend(b, "\r\n")
+    ret str.BufStr(b)
+end
+
+func _response_head(rh: Head, switching: bool, chunked: bool, keep: bool): str:
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    _status_line(b, rh)
+    _append_fwd(b, rh, switching)
+    if switching:
+        str.BufAppend(b, "Connection: Upgrade\r\n")
+    else:
+        if chunked: str.BufAppend(b, "Transfer-Encoding: chunked\r\n") end
+        if not keep: str.BufAppend(b, "Connection: close\r\n") end
+    end
+    str.BufAppend(b, "\r\n")
+    ret str.BufStr(b)
+end
+
+func _up_drop(cfg: ServerConfig, up &: _Up):
+    _rd_free(up.rd)
+    if not cfg.has_connect: _drop_stream(up.stream) end
+    mem.Free(up.host as void*)
+    up.host = ""
+    up.ok = false
+end
+
+func _up_close(cfg: ServerConfig, up &: _Up):
     if up.ok:
         up.stream.Close()
-        _rd_free(up.rd)
+        _up_drop(cfg, up)
     end
-    up.ok = false
 end
 
 func _outbound(cfg: ServerConfig, host: str, port: int): socks.Outbound:
     pol := tunnel.PolicyForBind(cfg.policy, _bind_host(cfg))
     if cfg.has_connect:
-        pl := tunnel.PolicyPlan(pol, tunnel.NewAddr(host, port), false)
+        addr := tunnel.NewAddr(host, port)
+        pl := tunnel.PolicyPlan(pol, addr, false)
+        if (addr.host as void*) != (host as void*): mem.Free(addr.host as void*) end
+        repeat pl.ips.Len() in i:
+            mem.Free(pl.ips.Get(i) as void*)
+        end
+        pl.ips.Free()
         if not pl.allowed:
-            ret socks.Outbound { ok = false, code = socks.RepNotAllowed, err = pl.reason }
+            mem.Free(pl.reason as void*)
+            ret socks.Outbound { ok = false, code = socks.RepNotAllowed }
         end
         ret cfg.connect(host, port)
     end
     ret socks.PolicyConnect(pol, host, port, 10000)
 end
 
+func _out_failed(cfg: ServerConfig, out: socks.Outbound):
+    if not cfg.has_connect:
+        mem.Free(out.err as void*)
+        _drop_stream(out.stream)
+    end
+end
+
 func _up_open(cfg: ServerConfig, up &: _Up, host: str, port: int): int:
-    _up_close(up)
+    _up_close(cfg, up)
     out := _outbound(cfg, host, port)
-    if not out.ok: ret out.code end
+    if not out.ok:
+        code := out.code
+        _out_failed(cfg, out)
+        ret code
+    end
     up.ok = true
-    up.host = host
+    up.host = str.Clone(host)
     up.port = port
     up.stream = out.stream
     up.rd = _rd_new(out.stream, MaxHeadBytes)
@@ -297,8 +412,28 @@ func _resp_framing(rh: Head, method: str): int:
     ret 3
 end
 
+func _drop_url(u: URL):
+    if u.ok: _free_url(u) end
+end
+
+func _drop_resp(rh &: Head):
+    if rh.ok: _free_resp(rh) end
+end
+
+func _drop_host(hp: HostPort):
+    if hp.ok: mem.Free(hp.host as void*) end
+end
+
+func _expects_continue(h: Head): bool:
+    v := HeaderGet(h, "expect").Trim()
+    yes := str.EqualFold(v, "100-continue")
+    mem.Free(v as void*)
+    ret yes
+end
+
 func _forward(cfg: ServerConfig, s: dyn tunnel.Stream, rd &: _Rd, h: Head, up &: _Up): bool:
     u := ParseURL(h.target)
+    defer _drop_url(u)
     if not u.ok or u.scheme != "http":
         _respond(s, 400, "", "absolute http URI required\n", true)
         ret false
@@ -319,18 +454,16 @@ func _forward(cfg: ServerConfig, s: dyn tunnel.Stream, rd &: _Rd, h: Head, up &:
     upgrade := HeaderHasToken(h, "connection", "upgrade") and HeaderHas(h, "upgrade")
     mut ka := _keepalive(h)
     if upgrade: ka = false end
-    if str.EqualFold(HeaderGet(h, "expect").Trim(), "100-continue") and kind != 0:
+    if kind != 0 and _expects_continue(h):
         _send(s, "HTTP/1.1 100 Continue\r\n\r\n")
     end
-    mut head := h.method + " " + u.path + " HTTP/1.1\r\nHost: " + _host_header(u) + "\r\n" +
-        _fwd_headers(h, upgrade)
-    if kind == 2: head += "Transfer-Encoding: chunked\r\n" end
-    if upgrade: head += "Connection: Upgrade\r\n" else not ka: head += "Connection: close\r\n" end
-    head += "\r\n"
+    head := _request_head(h, u, kind, upgrade, ka)
+    defer mem.Free(head as void*)
 
     mut reused := up.ok and up.host == u.host and up.port == u.port
     mut attempt := 0
     mut rh := Head {}
+    defer _drop_resp(rh)
     until true:
         if not reused:
             code := _up_open(cfg, up, u.host, u.port)
@@ -347,12 +480,12 @@ func _forward(cfg: ServerConfig, s: dyn tunnel.Stream, rd &: _Rd, h: Head, up &:
         if sent:
             if kind == 1:
                 if not _rd_copy(rd, up.stream, blen):
-                    _up_close(up)
+                    _up_close(cfg, up)
                     ret false
                 end
             else kind == 2:
                 if not _rd_copy_chunked(rd, up.stream):
-                    _up_close(up)
+                    _up_close(cfg, up)
                     ret false
                 end
             end
@@ -361,21 +494,23 @@ func _forward(cfg: ServerConfig, s: dyn tunnel.Stream, rd &: _Rd, h: Head, up &:
                 text := _rd_head(up.rd, MaxHeadBytes, st)
                 if st != 0:
                     if reused and kind == 0 and st == 1 and attempt == 0: break end
-                    _up_close(up)
+                    _up_close(cfg, up)
                     _respond(s, 502, "", "upstream closed or sent a bad response\n", true)
                     ret false
                 end
                 rh = ParseResponseHead(text)
+                mem.Free(text as void*)
                 if not rh.ok:
-                    _up_close(up)
+                    _up_close(cfg, up)
                     _respond(s, 502, "", "bad response from upstream\n", true)
                     ret false
                 end
                 if rh.status >= 100 and rh.status < 200 and rh.status != 101:
-                    _send(
-                        s,
-                        "HTTP/1.1 " + str.FromInt(rh.status as i64) + " " + rh.reason + "\r\n\r\n"
-                    )
+                    interim := _interim_head(rh)
+                    _send(s, interim)
+                    mem.Free(interim as void*)
+                    _free_resp(rh)
+                    rh = Head {}
                     continue
                 end
                 got = true
@@ -384,7 +519,7 @@ func _forward(cfg: ServerConfig, s: dyn tunnel.Stream, rd &: _Rd, h: Head, up &:
         else reused and attempt == 0:
             got = false
         else:
-            _up_close(up)
+            _up_close(cfg, up)
             _respond(s, 502, "", "cannot send to upstream\n", true)
             ret false
         end
@@ -392,39 +527,31 @@ func _forward(cfg: ServerConfig, s: dyn tunnel.Stream, rd &: _Rd, h: Head, up &:
         if reused and attempt == 0 and (kind == 0 or not sent):
             attempt = 1
             reused = false
-            _up_close(up)
+            _up_close(cfg, up)
         else:
-            _up_close(up)
+            _up_close(cfg, up)
             _respond(s, 502, "", "upstream failed\n", true)
             ret false
         end
     end
 
     framing := _resp_framing(rh, h.method)
-    mut rhead := "HTTP/1.1 " + str.FromInt(
-        rh.status as i64
-    ) + " " + rh.reason + "\r\n" + _fwd_headers(
-        rh, rh.status == 101
-    )
+    ck := ka and framing != 3
+    rhead := _response_head(rh, rh.status == 101, framing == 2, ck)
+    defer mem.Free(rhead as void*)
     if rh.status == 101:
-        rhead += "Connection: Upgrade\r\n\r\n"
         if not _send(s, rhead) or not _rd_flush_to(up.rd, s):
-            _up_close(up)
+            _up_close(cfg, up)
             ret false
         end
         _rd_flush_to(rd, up.stream)
         s.SetDeadline(0)
         socks.Relay(s, up.stream, cfg.relay_idle_ms)
-        up.ok = false
-        _rd_free(up.rd)
+        _up_drop(cfg, up)
         ret false
     end
-    if framing == 2: rhead += "Transfer-Encoding: chunked\r\n" end
-    ck := ka and framing != 3
-    if not ck: rhead += "Connection: close\r\n" end
-    rhead += "\r\n"
     if not _send(s, rhead):
-        _up_close(up)
+        _up_close(cfg, up)
         ret false
     end
     mut ok := true
@@ -438,17 +565,18 @@ func _forward(cfg: ServerConfig, s: dyn tunnel.Stream, rd &: _Rd, h: Head, up &:
         ok = _rd_copy_close(up.rd, s)
     end
     if not ok:
-        _up_close(up)
+        _up_close(cfg, up)
         ret false
     end
     mut keep_up := framing != 3 and not HeaderHasToken(rh, "connection", "close")
     if rh.version == "HTTP/1.0" and not HeaderHasToken(rh, "connection", "keep-alive"): keep_up = false end
-    if not keep_up: _up_close(up) end
+    if not keep_up: _up_close(cfg, up) end
     ret ck
 end
 
 func _do_connect(cfg: ServerConfig, s: dyn tunnel.Stream, rd &: _Rd, h: Head): bool:
     hp := SplitHostPort(h.target, 0)
+    defer _drop_host(hp)
     if not hp.ok or not hp.has_port:
         _respond(s, 400, "", "CONNECT needs host:port\n", true)
         ret false
@@ -458,23 +586,31 @@ func _do_connect(cfg: ServerConfig, s: dyn tunnel.Stream, rd &: _Rd, h: Head): b
         ret false
     end
     out := _outbound(cfg, hp.host, hp.port)
-    if not out.ok and out.code == socks.RepNotAllowed:
-        _respond(s, 403, "", "forbidden\n", true)
-        ret false
-    end
     if not out.ok:
-        _respond(
-            s, 502, "", "cannot reach " + hp.host + ":" + str.FromInt(hp.port as i64) + "\n", true
-        )
+        denied := out.code == socks.RepNotAllowed
+        _out_failed(cfg, out)
+        if denied:
+            _respond(s, 403, "", "forbidden\n", true)
+        else:
+            _respond(
+                s,
+                502,
+                "",
+                "cannot reach " + hp.host + ":" + str.FromInt(hp.port as i64) + "\n",
+                true
+            )
+        end
         ret false
     end
-    if not _send(s, "HTTP/1.1 200 Connection established\r\n\r\n"):
+    sent := _send(s, "HTTP/1.1 200 Connection established\r\n\r\n")
+    if sent:
+        _rd_flush_to(rd, out.stream)
+        socks.Relay(s, out.stream, cfg.relay_idle_ms)
+    else:
         out.stream.Close()
-        ret false
     end
-    _rd_flush_to(rd, out.stream)
-    socks.Relay(s, out.stream, cfg.relay_idle_ms)
-    ret true
+    if not cfg.has_connect: _drop_stream(out.stream) end
+    ret sent
 end
 
 func _conn_thread(arg: i64):
@@ -488,15 +624,25 @@ func _conn_thread(arg: i64):
         t := tls.WrapServer(c.fd, cfg.tls_config)
         if not tls.ConnOk(t):
             tunnel.LimitsRelease(lim, adm)
+            _free_admit(adm)
             tcp.Close(c)
             ret
         end
-        _handle(cfg, tunnel.TlsStream { conn = t }, lim, adm)
+        s := tunnel.TlsStream { conn = t } as dyn tunnel.Stream
+        _handle(cfg, s, lim, adm)
+        _drop_stream(s)
     else:
         tcp.SetNoDelay(c, true)
-        _handle(cfg, tunnel.TcpStream { conn = c }, lim, adm)
+        s := tunnel.TcpStream { conn = c } as dyn tunnel.Stream
+        _handle(cfg, s, lim, adm)
+        _drop_stream(s)
     end
     tunnel.LimitsRelease(lim, adm)
+    _free_admit(adm)
+end
+
+func _free_admit(adm: tunnel.Admit):
+    if adm.host.Len() > 0: mem.Free(adm.host as void*) end
 end
 
 func _bind_host(cfg: ServerConfig): str:
@@ -531,6 +677,7 @@ func _accept_thread(arg: i64):
             adm := tunnel.LimitsEnter(limits, c.fd)
             if not adm.ok:
                 _busy(c)
+                _free_admit(adm)
             else:
                 cj := mem.AllocateZeroed(size(_ConnJob) as u64) as _ConnJob*
                 cj[0] = _ConnJob {
@@ -542,6 +689,7 @@ func _accept_thread(arg: i64):
                 if not socks.Go(_conn_thread, cj as void*):
                     mut failed := adm
                     tunnel.LimitsRelease(limits, failed)
+                    _free_admit(failed)
                     tcp.Close(c)
                     mem.Free(cj as void*)
                 end
@@ -552,12 +700,31 @@ func _accept_thread(arg: i64):
     mem.Free(stop as void*)
 end
 
+func _serve_one(
+    cfg: ServerConfig, s: dyn tunnel.Stream, rd &: _Rd, h: Head, up &: _Up, closed &: bool
+): bool:
+    if not _auth_ok(cfg, h):
+        mut n := 0 as i64
+        kind := _body_kind(h, n)
+        ka := _keepalive(h) and kind == 0
+        _respond(s, 407, "Proxy-Authenticate: Basic realm=\"" + cfg.realm + "\"\r\n", "", not ka)
+        ret ka
+    end
+    if h.method == "CONNECT":
+        closed = _do_connect(cfg, s, rd, h)
+        ret false
+    end
+    ret _forward(cfg, s, rd, h, up)
+end
+
 func _handle(cfg: ServerConfig, s: dyn tunnel.Stream, lim: tunnel.ConnLimits, adm &: tunnel.Admit):
     mut rd := _rd_new(s, MaxHeadBytes)
-    mut up := _Up {}
+    idle := tunnel.TcpStream {} as dyn tunnel.Stream
+    mut up := _Up { stream = idle, rd = _Rd { s = idle } }
     mut first := true
     mut closed := false
-    until true:
+    mut more := true
+    until more:
         if first:
             s.SetDeadline(cfg.handshake_timeout_ms)
         else:
@@ -575,29 +742,18 @@ func _handle(cfg: ServerConfig, s: dyn tunnel.Stream, lim: tunnel.ConnLimits, ad
             end
             break
         end
-        h := ParseRequestHead(text)
+        mut h := ParseRequestHead(text)
+        mem.Free(text as void*)
         if not h.ok:
             _respond(s, 400, "", "bad request: " + h.err + "\n", true)
             break
         end
         s.SetDeadline(cfg.idle_timeout_ms)
-        if not _auth_ok(cfg, h):
-            mut n := 0 as i64
-            kind := _body_kind(h, n)
-            ka := _keepalive(h) and kind == 0
-            _respond(
-                s, 407, "Proxy-Authenticate: Basic realm=\"" + cfg.realm + "\"\r\n", "", not ka
-            )
-            if not ka: break end
-            continue
-        end
-        if h.method == "CONNECT":
-            closed = _do_connect(cfg, s, rd, h)
-            break
-        end
-        if not _forward(cfg, s, rd, h, up): break end
+        more = _serve_one(cfg, s, rd, h, up, closed)
+        _free_req(h)
     end
-    _up_close(up)
+    _up_close(cfg, up)
+    _drop_stream(idle)
     _rd_free(rd)
     if not closed: s.Close() end
 end

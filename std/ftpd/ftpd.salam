@@ -159,6 +159,26 @@ struct Session:
     pub prot_p: bool = false
 end
 
+func _free_str(text: str):
+    mem.Free(text as void*)
+end
+
+func _free_nonempty(text: str):
+    if text.Len() > 0: mem.Free(text as void*) end
+end
+
+func _free_strs(v &: Vector<str>):
+    repeat v.Len() in i:
+        _free_str(v.Get(i))
+    end
+    v.Free()
+end
+
+func _set_str(slot &: str, value: str):
+    _free_str(slot)
+    slot = value
+end
+
 func _cfg_root_abs(root: str): str:
     mut base := root
     if base.len() == 0:
@@ -168,15 +188,19 @@ func _cfg_root_abs(root: str): str:
     if real.len() > 0:
         ret real
     end
+    _free_str(real)
     if str.StartsWith(base, "/"):
-        ret base
+        ret str.Clone(base)
     end
-    ret os.Cwd() + "/" + base
+    cwd := os.Cwd()
+    full := cwd + "/" + base
+    _free_nonempty(cwd)
+    ret full
 end
 
 func _clean_virtual(path: str): str:
-    parts := str.Split(path, "/")
-    defer parts.Free()
+    mut parts := str.Split(path, "/")
+    defer _free_strs(parts)
     mut stack := Vector {} as Vector<str>
     defer stack.Free()
     each p in parts:
@@ -191,39 +215,46 @@ func _clean_virtual(path: str): str:
         end
         stack.Push(p)
     end
-    mut out := ""
+    mut out := str.NewBuilder()
+    defer str.BufFree(out)
     each p in stack:
-        out = out + "/" + p
+        str.BufAppend(out, "/")
+        str.BufAppend(out, p)
     end
-    if out.Len() == 0:
-        ret "/"
+    if stack.Len() == 0:
+        str.BufAppend(out, "/")
     end
-    ret out
+    ret str.BufStr(out)
+end
+
+func _slashed(path: str): str:
+    if SALAM_OS_WINDOWS:
+        ret str.Replace(path, "\\", "/")
+    end
+    ret str.Clone(path)
 end
 
 func _virt_resolve(cwd: str, arg: str): str:
     if arg.len() == 0:
-        ret cwd
+        ret str.Clone(cwd)
     end
-    mut a := arg
-    if SALAM_OS_WINDOWS:
-        a = str.Replace(arg, "\\", "/")
-    end
-    if str.CharAt(a, 0) == "/":
+    a := _slashed(arg)
+    defer _free_str(a)
+    if a[0] == '/':
         ret _clean_virtual(a)
     end
-    if str.Equals(cwd, "/"):
-        ret _clean_virtual("/" + a)
-    end
-    ret _clean_virtual(cwd + "/" + a)
+    joined := cwd + "/" + a
+    out := _clean_virtual(joined)
+    _free_str(joined)
+    ret out
 end
 
 func _phys(s: Session, vpath: str): str:
     if str.Equals(s.root_abs, "/"):
-        ret vpath
+        ret str.Clone(vpath)
     end
     if str.Equals(vpath, "/"):
-        ret s.root_abs
+        ret str.Clone(s.root_abs)
     end
     ret s.root_abs + vpath
 end
@@ -238,50 +269,63 @@ end
 func _path_base(p: str): str:
     mut i := p.len() - 1
     until i >= 0:
-        if str.CharAt(p, i) == "/":
+        if p[i] == '/':
             ret p.substr(i + 1, p.len() - i - 1)
         end
         i--
     end
-    ret p
+    ret str.Clone(p)
 end
 
 func _path_dir(p: str): str:
     mut i := p.len() - 1
     until i >= 0:
-        if str.CharAt(p, i) == "/":
+        if p[i] == '/':
             if i == 0:
-                ret "/"
+                ret str.Clone("/")
             end
             ret p.substr(0, i)
         end
         i--
     end
-    ret "."
+    ret str.Clone(".")
 end
 
 func _canon(p: str): str:
-    mut out := p
     if SALAM_OS_WINDOWS:
-        out = str.Replace(p, "\\", "/").Lower()
+        slashed := str.Replace(p, "\\", "/")
+        out := slashed.Lower()
+        _free_str(slashed)
+        ret out
     end
-    ret out
+    ret str.Clone(p)
 end
 
-func _real_inside(s: Session, phys: str): bool:
-    real := os.RealPath(phys)
-    if real.len() == 0:
-        ret false
-    end
-    root := _canon(s.root_abs)
-    r := _canon(real)
+func _under(root: str, r: str): bool:
     if str.Equals(r, root) or str.Equals(root, "/"):
         ret true
     end
     if str.EndsWith(root, "/"):
         ret str.StartsWith(r, root)
     end
-    ret str.StartsWith(r, root + "/")
+    prefix := root + "/"
+    yes := str.StartsWith(r, prefix)
+    _free_str(prefix)
+    ret yes
+end
+
+func _real_inside(s: Session, phys: str): bool:
+    real := os.RealPath(phys)
+    defer _free_str(real)
+    if real.len() == 0:
+        ret false
+    end
+    root := _canon(s.root_abs)
+    r := _canon(real)
+    yes := _under(root, r)
+    _free_str(root)
+    _free_str(r)
+    ret yes
 end
 
 func _inside(s: Session, phys: str): bool:
@@ -289,6 +333,7 @@ func _inside(s: Session, phys: str): bool:
         ret _real_inside(s, phys)
     end
     dir := _path_dir(phys)
+    defer _free_str(dir)
     if str.Equals(dir, phys):
         ret false
     end
@@ -297,7 +342,9 @@ end
 
 func _parent_inside(s: Session, phys: str): bool:
     dir := _path_dir(phys)
-    ret _inside(s, dir)
+    yes := _inside(s, dir)
+    _free_str(dir)
+    ret yes
 end
 
 if SALAM_OS_LINUX:
@@ -366,7 +413,7 @@ if SALAM_OS_WINDOWS:
 
     func _link_target(p: str): str:
         _keep := p
-        ret ""
+        ret str.Clone("")
     end
 else:
     func _is_link(p: str): bool:
@@ -380,33 +427,26 @@ else:
     end
 
     func _link_target(p: str): str:
-        buf := mem.Allocate(4096 as u64)
+        buf := mem.AllocateZeroed(4097 as u64)
         if buf == null:
-            ret ""
+            ret str.Clone("")
         end
-        n := readlink(p, buf, 4096 as usize)
-        mut out := ""
-        if n > 0:
-            out = str.Clone(buf as str)
-        end
+        _n := readlink(p, buf, 4096 as usize)
+        out := str.Clone(buf as str)
         mem.Free(buf)
         ret out
     end
 end
 
-func _pad2(n: int): str:
-    if n < 10:
-        ret "0" + str.FromInt(n as i64)
+func _append_pad(b &: str.StringBuilder, n: int, width: int):
+    mut limit := 10
+    mut have := 1
+    until have < width:
+        if n < limit: str.BufAppend(b, "0") end
+        limit *= 10
+        have++
     end
-    ret str.FromInt(n as i64)
-end
-
-func _pad4(n: int): str:
-    mut s := str.FromInt(n as i64)
-    until s.len() < 4:
-        s = "0" + s
-    end
-    ret s
+    str.BufAppendInt(b, n as i64)
 end
 
 func _month_abbr(m: int): str:
@@ -426,24 +466,28 @@ end
 
 func _mdtm_utc(epoch: i64): str:
     if epoch <= 0:
-        ret "19700101000000"
+        ret str.Clone("19700101000000")
     end
-    ret _pad4(time.YearUTC(epoch)) + _pad2(
-        time.MonthUTC(epoch)
-    ) + _pad2(time.DayUTC(epoch)) + _pad2(time.HourUTC(epoch)) + _pad2(
-        time.MinuteUTC(epoch)
-    ) + _pad2(time.SecondUTC(epoch))
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    _append_pad(b, time.YearUTC(epoch), 4)
+    _append_pad(b, time.MonthUTC(epoch), 2)
+    _append_pad(b, time.DayUTC(epoch), 2)
+    _append_pad(b, time.HourUTC(epoch), 2)
+    _append_pad(b, time.MinuteUTC(epoch), 2)
+    _append_pad(b, time.SecondUTC(epoch), 2)
+    ret str.BufStr(b)
 end
 
-func _perm_string(typ: str, is_dir: bool): str:
-    mut tail := "rw-r--r--"
-    if is_dir:
-        tail = "rwxr-xr-x"
-    end
+func _append_perm(b &: str.StringBuilder, typ: str, is_dir: bool):
+    str.BufAppend(b, typ)
     if str.Equals(typ, "l"):
-        tail = "rwxrwxrwx"
+        str.BufAppend(b, "rwxrwxrwx")
+    else is_dir:
+        str.BufAppend(b, "rwxr-xr-x")
+    else:
+        str.BufAppend(b, "rw-r--r--")
     end
-    ret typ + tail
 end
 
 func _list_line(full: str, name: str): str:
@@ -452,24 +496,39 @@ func _list_line(full: str, name: str): str:
     _stat_size_time(full, size, mt)
     mut typ := "-"
     isd := os.IsDir(full)
-    mut disp := name
-    if _is_link(full):
+    link := _is_link(full)
+    if link:
         typ = "l"
-        tgt := _link_target(full)
-        if tgt.len() > 0:
-            disp = name + " -> " + tgt
-        end
-    else if isd:
+    else isd:
         typ = "d"
     end
     if mt <= 0:
         mt = time.Now()
     end
-    ret _perm_string(typ, isd) + " 1 owner group " + str.FromInt(size) + " " + _month_abbr(
-        time.Month(mt)
-    ) + " " + _pad2(time.Day(mt)) + " " + _pad2(time.Hour(mt)) + ":" + _pad2(
-        time.Minute(mt)
-    ) + " " + disp
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    _append_perm(b, typ, isd)
+    str.BufAppend(b, " 1 owner group ")
+    str.BufAppendInt(b, size)
+    str.BufAppend(b, " ")
+    str.BufAppend(b, _month_abbr(time.Month(mt)))
+    str.BufAppend(b, " ")
+    _append_pad(b, time.Day(mt), 2)
+    str.BufAppend(b, " ")
+    _append_pad(b, time.Hour(mt), 2)
+    str.BufAppend(b, ":")
+    _append_pad(b, time.Minute(mt), 2)
+    str.BufAppend(b, " ")
+    str.BufAppend(b, name)
+    if link:
+        target := _link_target(full)
+        if target.len() > 0:
+            str.BufAppend(b, " -> ")
+            str.BufAppend(b, target)
+        end
+        _free_str(target)
+    end
+    ret str.BufStr(b)
 end
 
 func _mlsx_line(full: str, name: str): str:
@@ -480,17 +539,28 @@ func _mlsx_line(full: str, name: str): str:
     mut perm := "adfrw"
     if _is_link(full):
         facts = "type=OS.unix=slink;"
-        perm = "adfrw"
-    else if os.IsDir(full):
+    else os.IsDir(full):
         facts = "type=dir;"
         perm = "flcdmpe"
     end
-    facts += "size=" + str.FromInt(size) + ";"
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    str.BufAppend(b, facts)
+    str.BufAppend(b, "size=")
+    str.BufAppendInt(b, size)
+    str.BufAppend(b, ";")
     if mt > 0:
-        facts += "modify=" + _mdtm_utc(mt) + ";"
+        stamp := _mdtm_utc(mt)
+        str.BufAppend(b, "modify=")
+        str.BufAppend(b, stamp)
+        str.BufAppend(b, ";")
+        _free_str(stamp)
     end
-    facts += "perm=" + perm + ";"
-    ret facts + " " + name
+    str.BufAppend(b, "perm=")
+    str.BufAppend(b, perm)
+    str.BufAppend(b, "; ")
+    str.BufAppend(b, name)
+    ret str.BufStr(b)
 end
 
 func _send_raw(s &: Session, text: str):
@@ -507,23 +577,30 @@ func _send_raw(s &: Session, text: str):
 end
 
 func _reply(s &: Session, code: int, text: str):
-    _send_raw(s, str.FromInt(code as i64) + " " + text + "\r\n")
+    line := str.FromInt(code as i64) + " " + text + "\r\n"
+    _send_raw(s, line)
+    _free_str(line)
 end
 
 func _fill(s &: Session): bool:
     mut chunk := ""
+    mut owned := true
     if s.secure:
         mut tc := s.tls_conn
         chunk = tls.Read(tc, 4096)
         s.tls_conn = tc
+        owned = chunk.len() > 0
     else:
         chunk = tcp.Read(s.conn, 4096)
     end
-    if chunk.len() == 0:
-        ret false
+    got := chunk.len() > 0
+    if got:
+        _set_str(s.rxbuf, s.rxbuf + chunk)
     end
-    s.rxbuf += chunk
-    ret true
+    if owned:
+        _free_str(chunk)
+    end
+    ret got
 end
 
 func _read_line(s &: Session): str:
@@ -538,14 +615,15 @@ func _read_line(s &: Session): str:
     idx := s.rxbuf.find("\n")
     if idx < 0:
         line := s.rxbuf
-        s.rxbuf = ""
+        s.rxbuf = str.Clone("")
         ret line
     end
-    mut line := s.rxbuf.substr(0, idx)
-    s.rxbuf = s.rxbuf.substr(idx + 1, s.rxbuf.len() - idx - 1)
-    if line.len() > 0 and str.CharAt(line, line.len() - 1) == "\r":
-        line = line.substr(0, line.len() - 1)
+    mut n := idx
+    if n > 0 and s.rxbuf[n - 1] == '\r':
+        n--
     end
+    line := s.rxbuf.substr(0, n)
+    _set_str(s.rxbuf, s.rxbuf.substr(idx + 1, s.rxbuf.len() - idx - 1))
     ret line
 end
 
@@ -574,15 +652,22 @@ func _close_pasv(s &: Session):
     end
 end
 
-func _open_pasv(s &: Session): bool:
-    _close_pasv(s)
+func _passive_host(s: Session): str:
     mut host := s.cfg.host
     if host.len() == 0 or str.Equals(host, "0.0.0.0") or str.Equals(host, "::"):
-        host = tcp.ConnLocalAddr(s.conn)
-    end
-    if host.len() == 0:
+        local := tcp.ConnLocalAddr(s.conn)
+        if local.len() > 0:
+            ret local
+        end
         host = "127.0.0.1"
     end
+    ret str.Clone(host)
+end
+
+func _open_pasv(s &: Session): bool:
+    _close_pasv(s)
+    host := _passive_host(s)
+    defer _free_str(host)
     mut start := s.cfg.passive_start
     mut endp := s.cfg.passive_end
     if start < 1024:
@@ -620,7 +705,7 @@ func _open_pasv(s &: Session): bool:
         end
     end
     if ok:
-        s.pasv_host = host
+        _set_str(s.pasv_host, str.Clone(host))
     end
     ret ok
 end
@@ -631,7 +716,7 @@ func _ipv4_like(h: str): bool:
     end
     mut dots := 0
     repeat h.len() in i:
-        if str.CharAt(h, i) == ".":
+        if h[i] == '.':
             dots++
         end
     end
@@ -860,18 +945,55 @@ func _xfer_stor(s &: Session, phys: str, append: bool):
     end
 end
 
+func _entry_line(full: str, name: str, mode: int): str:
+    if mode == 1:
+        ret _list_line(full, name)
+    end
+    if mode == 2:
+        ret str.Clone(name)
+    end
+    ret _mlsx_line(full, name)
+end
+
+func _send_entry(s &: Session, full: str, name: str, mode: int): bool:
+    line := _entry_line(full, name, mode)
+    wire := line + "\r\n"
+    ok := _data_write_str(s, wire)
+    _free_str(line)
+    _free_str(wire)
+    ret ok
+end
+
+func _send_listing(s &: Session, base: str, single: str, isd: bool, phys: str, mode: int): bool:
+    if not isd:
+        if os.Exists(phys):
+            ret _send_entry(s, phys, single, mode)
+        end
+        ret true
+    end
+    mut names := dir.List(base)
+    defer _free_strs(names)
+    mut ok := true
+    each n in names:
+        if str.Equals(n, ".") or str.Equals(n, ".."):
+            continue
+        end
+        full := _fs_join(base, n)
+        ok = _send_entry(s, full, n, mode)
+        _free_str(full)
+        if not ok:
+            break
+        end
+    end
+    ret ok
+end
+
 func _xfer_list(s &: Session, vpath: str, phys: str, mode: int):
     if not _inside(s, phys) or not os.Exists(phys):
         _reply(s, 550, "Failed to open directory")
         ret
     end
     isd := os.IsDir(phys)
-    mut base := phys
-    mut single := ""
-    if not isd:
-        single = _path_base(vpath)
-        base = _path_dir(phys)
-    end
     _reply(s, 150, "Here comes the directory listing")
     if not _open_data(s):
         _reply(s, 425, "Cannot open data connection")
@@ -879,38 +1001,11 @@ func _xfer_list(s &: Session, vpath: str, phys: str, mode: int):
     end
     mut ok := true
     if isd:
-        names := dir.List(base)
-        defer names.Free()
-        each n in names:
-            if str.Equals(n, ".") or str.Equals(n, ".."):
-                continue
-            end
-            full := _fs_join(base, n)
-            mut line := ""
-            if mode == 1:
-                line = _list_line(full, n)
-            else if mode == 2:
-                line = n
-            else:
-                line = _mlsx_line(full, n)
-            end
-            if not _data_write_str(s, line + "\r\n"):
-                ok = false
-                break
-            end
-        end
+        ok = _send_listing(s, phys, "", true, phys, mode)
     else:
-        if os.Exists(phys):
-            mut line := ""
-            if mode == 1:
-                line = _list_line(phys, single)
-            else if mode == 2:
-                line = single
-            else:
-                line = _mlsx_line(phys, single)
-            end
-            ok = _data_write_str(s, line + "\r\n")
-        end
+        single := _path_base(vpath)
+        ok = _send_listing(s, "", single, false, phys, mode)
+        _free_str(single)
     end
     _close_data(s)
     if ok:
@@ -925,7 +1020,7 @@ func _need_login(s: Session): bool:
 end
 
 func _cmd_user(s &: Session, arg: str):
-    s.user_name = arg
+    _set_str(s.user_name, str.Clone(arg))
     s.asked_user = true
     s.logged_in = false
     s.anonymous = false
@@ -936,7 +1031,7 @@ func _cmd_user(s &: Session, arg: str):
     if _is_anon(s.cfg, arg):
         s.logged_in = true
         s.anonymous = true
-        s.cwd = "/"
+        _set_str(s.cwd, str.Clone("/"))
         _reply(s, 230, "Anonymous login ok, restrictions apply")
         ret
     end
@@ -964,7 +1059,7 @@ func _cmd_pass(s &: Session, arg: str):
         s.user_name, s.cfg.user
     ) and str.Equals(arg, s.cfg.password):
         s.logged_in = true
-        s.cwd = "/"
+        _set_str(s.cwd, str.Clone("/"))
         s.fails = 0
         _reply(s, 230, "Login successful")
         ret
@@ -984,19 +1079,18 @@ func _cmd_pasv(s &: Session):
         _reply(s, 425, "Cannot open passive port")
         ret
     end
-    host := s.pasv_host
-    mut ip := host
-    if not _ipv4_like(host):
+    mut ip := s.pasv_host
+    if not _ipv4_like(ip):
         ip = "127.0.0.1"
     end
     p := s.pasv_port
-    _reply(
-        s,
-        227,
-        "Entering Passive Mode (" + str.Replace(ip, ".", ",") + "," + str.FromInt(
-            (p / 256) as i64
-        ) + "," + str.FromInt((p % 256) as i64) + ")"
-    )
+    commas := str.Replace(ip, ".", ",")
+    text := "Entering Passive Mode (" + commas + "," + str.FromInt(
+        (p / 256) as i64
+    ) + "," + str.FromInt((p % 256) as i64) + ")"
+    _reply(s, 227, text)
+    _free_str(commas)
+    _free_str(text)
 end
 
 func _cmd_epsv(s &: Session):
@@ -1004,28 +1098,40 @@ func _cmd_epsv(s &: Session):
         _reply(s, 425, "Cannot open passive port")
         ret
     end
-    _reply(s, 229, "Entering Extended Passive Mode (|||" + str.FromInt(s.pasv_port as i64) + "|)")
+    text := "Entering Extended Passive Mode (|||" + str.FromInt(s.pasv_port as i64) + "|)"
+    _reply(s, 229, text)
+    _free_str(text)
+end
+
+func _trimmed_int(text: str): int:
+    t := str.Trim(text)
+    n := t.to_int()
+    _free_str(t)
+    ret n
 end
 
 func _parse_port(arg: str, host &: str, port &: int): bool:
-    parts := str.Split(arg, ",")
-    defer parts.Free()
+    mut parts := str.Split(arg, ",")
+    defer _free_strs(parts)
     if parts.Len() < 6:
         ret false
     end
-    mut h := ""
+    mut h := str.NewBuilder()
+    defer str.BufFree(h)
     repeat 4 in i:
         t := str.Trim(parts.Get(i))
-        if t.len() == 0:
+        empty := t.len() == 0
+        if i > 0:
+            str.BufAppend(h, ".")
+        end
+        str.BufAppend(h, t)
+        _free_str(t)
+        if empty:
             ret false
         end
-        if i > 0:
-            h += "."
-        end
-        h += t
     end
-    p1 := str.Trim(parts.Get(4)).to_int()
-    p2 := str.Trim(parts.Get(5)).to_int()
+    p1 := _trimmed_int(parts.Get(4))
+    p2 := _trimmed_int(parts.Get(5))
     if p1 < 0 or p1 > 255 or p2 < 0 or p2 > 255:
         ret false
     end
@@ -1033,24 +1139,21 @@ func _parse_port(arg: str, host &: str, port &: int): bool:
     if nport <= 0:
         ret false
     end
-    host = h
+    host = str.BufStr(h)
     port = nport
     ret true
 end
 
 func _parse_eprt(arg: str, host &: str, port &: int): bool:
-    parts := str.Split(arg, "|")
-    defer parts.Free()
+    mut parts := str.Split(arg, "|")
+    defer _free_strs(parts)
     if parts.Len() < 4:
         ret false
     end
     h := str.Trim(parts.Get(2))
-    ps := str.Trim(parts.Get(3))
-    if h.len() == 0 or ps.len() == 0:
-        ret false
-    end
-    nport := ps.to_int()
-    if nport <= 0 or nport > 65535:
+    nport := _trimmed_int(parts.Get(3))
+    if h.len() == 0 or nport <= 0 or nport > 65535:
+        _free_str(h)
         ret false
     end
     host = h
@@ -1060,177 +1163,211 @@ end
 
 func _port_allowed(s: Session, host: str): bool:
     peer := tcp.PeerAddr(s.conn)
-    if str.Equals(peer, host):
-        ret true
-    end
+    mut yes := str.Equals(peer, host)
     if str.Equals(
         host, "127.0.0.1"
     ) and (str.Equals(peer, "::1") or str.Equals(peer, "0:0:0:0:0:0:0:1")):
-        ret true
+        yes = true
     end
-    ret false
+    _free_nonempty(peer)
+    ret yes
 end
 
-func _handle_stat(s &: Session, arg: str):
-    if arg.len() == 0:
-        mut msg := "211-Salam FTP server status:\r\n"
-        msg += " Connected from " + tcp.PeerAddr(s.conn) + "\r\n"
-        if s.secure:
-            msg += " TLS: active\r\n"
-        else:
-            msg += " TLS: inactive\r\n"
-        end
-        if s.logged_in:
-            msg += " Logged in as " + s.user_name + "\r\n"
-        else:
-            msg += " Not logged in\r\n"
-        end
-        msg += " TYPE: " + s.type_mode + "\r\n"
-        msg += "211 End of status\r\n"
-        _send_raw(s, msg)
-        ret
+func _server_status(s: Session): str:
+    mut msg := str.NewBuilder()
+    defer str.BufFree(msg)
+    str.BufAppend(msg, "211-Salam FTP server status:\r\n Connected from ")
+    peer := tcp.PeerAddr(s.conn)
+    str.BufAppend(msg, peer)
+    _free_nonempty(peer)
+    str.BufAppend(msg, "\r\n")
+    if s.secure:
+        str.BufAppend(msg, " TLS: active\r\n")
+    else:
+        str.BufAppend(msg, " TLS: inactive\r\n")
     end
-    vpath := _virt_resolve(s.cwd, arg)
-    phys := _phys(s, vpath)
+    if s.logged_in:
+        str.BufAppend(msg, " Logged in as ")
+        str.BufAppend(msg, s.user_name)
+        str.BufAppend(msg, "\r\n")
+    else:
+        str.BufAppend(msg, " Not logged in\r\n")
+    end
+    str.BufAppend(msg, " TYPE: ")
+    str.BufAppend(msg, s.type_mode)
+    str.BufAppend(msg, "\r\n211 End of status\r\n")
+    ret str.BufStr(msg)
+end
+
+func _directory_status(phys: str): str:
+    mut msg := str.NewBuilder()
+    defer str.BufFree(msg)
+    str.BufAppend(msg, "211-Directory status:\r\n")
+    mut names := dir.List(phys)
+    defer _free_strs(names)
+    each n in names:
+        if str.Equals(n, ".") or str.Equals(n, ".."):
+            continue
+        end
+        full := _fs_join(phys, n)
+        line := _list_line(full, n)
+        str.BufAppend(msg, line)
+        str.BufAppend(msg, "\r\n")
+        _free_str(full)
+        _free_str(line)
+    end
+    str.BufAppend(msg, "211 End\r\n")
+    ret str.BufStr(msg)
+end
+
+func _stat_path(s &: Session, vpath: str, phys: str):
     if not _inside(s, phys) or not os.Exists(phys):
         _reply(s, 550, "Not found")
         ret
     end
     if os.IsDir(phys):
-        mut msg := "211-Directory status:\r\n"
-        names := dir.List(phys)
-        defer names.Free()
-        each n in names:
-            if str.Equals(n, ".") or str.Equals(n, ".."):
-                continue
-            end
-            msg += _list_line(_fs_join(phys, n), n) + "\r\n"
-        end
-        msg += "211 End\r\n"
+        msg := _directory_status(phys)
         _send_raw(s, msg)
+        _free_str(msg)
         ret
     end
-    _reply(s, 213, "Status: " + _list_line(phys, _path_base(vpath)))
+    base := _path_base(vpath)
+    line := _list_line(phys, base)
+    text := "Status: " + line
+    _reply(s, 213, text)
+    _free_str(base)
+    _free_str(line)
+    _free_str(text)
 end
 
-func _handle_cmd(s &: Session, line: str):
-    cmd := str.Trim(line)
-    if cmd.len() == 0:
+func _handle_stat(s &: Session, arg: str):
+    if arg.len() == 0:
+        msg := _server_status(s)
+        _send_raw(s, msg)
+        _free_str(msg)
         ret
     end
-    sp := cmd.find(" ")
-    mut verb := cmd
-    mut arg := ""
-    if sp >= 0:
-        verb = cmd.substr(0, sp)
-        arg = str.Trim(cmd.substr(sp + 1, cmd.len() - sp - 1))
-    end
-    up := str.Upper(verb)
+    vpath := _virt_resolve(s.cwd, arg)
+    phys := _phys(s, vpath)
+    _stat_path(s, vpath, phys)
+    _free_str(vpath)
+    _free_str(phys)
+end
 
+func _starts_fold(text: str, prefix: str): bool:
+    n := prefix.Len()
+    if text.Len() < n:
+        ret false
+    end
+    head := text.substr(0, n)
+    yes := str.EqualFold(head, prefix)
+    _free_str(head)
+    ret yes
+end
+
+func _list_command(s &: Session, arg: str, mode: int):
+    vpath := _virt_resolve(s.cwd, arg)
+    phys := _phys(s, vpath)
+    _xfer_list(s, vpath, phys, mode)
+    _free_str(vpath)
+    _free_str(phys)
+end
+
+func _session_command(s &: Session, up: str, arg: str): bool:
     if up == "USER":
         _cmd_user(s, arg)
-        ret
+        ret true
     end
     if up == "PASS":
         _cmd_pass(s, arg)
-        ret
+        ret true
     end
     if up == "QUIT":
         _reply(s, 221, "Goodbye")
         s.quit = true
-        ret
+        ret true
     end
     if up == "NOOP":
         _reply(s, 200, "NOOP ok")
-        ret
+        ret true
     end
     if up == "SYST":
         _reply(s, 215, "UNIX Type: L8")
-        ret
+        ret true
     end
     if up == "FEAT":
-        mut msg := "211-Features:\r\n"
-        msg += " AUTH TLS\r\n"
-        msg += " EPRT\r\n"
-        msg += " EPSV\r\n"
-        msg += " MDTM\r\n"
-        msg += " MLSD\r\n"
-        msg += " MLST type*;size*;modify*;perm*;\r\n"
-        msg += " PBSZ\r\n"
-        msg += " PROT\r\n"
-        msg += " REST STREAM\r\n"
-        msg += " SIZE\r\n"
-        msg += " TVFS\r\n"
-        msg += " UTF8\r\n"
-        msg += "211 End\r\n"
-        _send_raw(s, msg)
-        ret
+        _send_raw(
+            s,
+            "211-Features:\r\n AUTH TLS\r\n EPRT\r\n EPSV\r\n MDTM\r\n MLSD\r\n" +
+                " MLST type*;size*;modify*;perm*;\r\n PBSZ\r\n PROT\r\n REST STREAM\r\n" +
+                " SIZE\r\n TVFS\r\n UTF8\r\n211 End\r\n"
+        )
+        ret true
     end
     if up == "OPTS":
-        low := str.Upper(arg)
-        if str.StartsWith(low, "UTF8"):
+        if _starts_fold(arg, "UTF8"):
             _reply(s, 200, "UTF8 set to on")
-            ret
+            ret true
         end
-        if str.StartsWith(low, "MLST"):
+        if _starts_fold(arg, "MLST"):
             _reply(s, 200, "MLST OPTS type;size;modify;perm;")
-            ret
+            ret true
         end
         _reply(s, 501, "Option not understood")
-        ret
+        ret true
     end
     if up == "AUTH":
         if str.EqualFold(arg, "TLS") or str.EqualFold(arg, "SSL"):
             if not _tls_ready(s):
                 _reply(s, 431, "TLS is not configured")
-                ret
+                ret true
             end
             if s.secure:
                 _reply(s, 503, "TLS is already active")
-                ret
+                ret true
             end
             _reply(s, 234, "AUTH TLS OK")
             s.tls_conn = tls.WrapServer(s.conn.fd, s.tcfg)
             if not tls.ConnOk(s.tls_conn):
                 s.alive = false
-                ret
+                ret true
             end
             s.secure = true
-            s.rxbuf = ""
-            ret
+            _set_str(s.rxbuf, str.Clone(""))
+            ret true
         end
         _reply(s, 504, "Unsupported AUTH type")
-        ret
+        ret true
     end
     if up == "PBSZ":
         if not s.secure:
             _reply(s, 503, "PBSZ requires TLS")
-            ret
+            ret true
         end
         _reply(s, 200, "PBSZ=0")
-        ret
+        ret true
     end
     if up == "PROT":
         if not s.secure:
             _reply(s, 503, "PROT requires TLS")
-            ret
+            ret true
         end
         if str.EqualFold(arg, "P"):
             if not _tls_ready(s):
                 _reply(s, 431, "TLS is not configured")
-                ret
+                ret true
             end
             s.prot_p = true
             _reply(s, 200, "Protection level set to Private")
-            ret
+            ret true
         end
         if str.EqualFold(arg, "C"):
             s.prot_p = false
             _reply(s, 200, "Protection level set to Clear")
-            ret
+            ret true
         end
         _reply(s, 536, "Only C and P protection levels are supported")
-        ret
+        ret true
     end
     if up == "HELP":
         _reply(
@@ -1238,37 +1375,47 @@ func _handle_cmd(s &: Session, line: str):
             214,
             "Commands: USER PASS QUIT NOOP SYST FEAT OPTS AUTH PBSZ PROT PWD CWD CDUP MKD RMD DELE RNFR RNTO SIZE MDTM TYPE MODE STRU REST PASV EPSV PORT EPRT LIST NLST MLSD MLST STAT ABOR ALLO"
         )
-        ret
+        ret true
     end
 
     if _need_login(s):
         _reply(s, 530, "Please login with USER and PASS")
-        ret
+        ret true
     end
 
     if up == "PWD" or up == "XPWD":
-        _reply(s, 257, "\"" + s.cwd + "\" is the current directory")
-        ret
+        text := "\"" + s.cwd + "\" is the current directory"
+        _reply(s, 257, text)
+        _free_str(text)
+        ret true
     end
+    ret false
+end
+
+func _file_command(s &: Session, up: str, arg: str):
     if up == "CWD" or up == "XCWD":
         vpath := _virt_resolve(s.cwd, arg)
+        defer _free_str(vpath)
         phys := _phys(s, vpath)
+        defer _free_str(phys)
         if not _inside(s, phys) or not os.IsDir(phys):
             _reply(s, 550, "Failed to change directory")
             ret
         end
-        s.cwd = vpath
+        _set_str(s.cwd, str.Clone(vpath))
         _reply(s, 250, "Directory successfully changed")
         ret
     end
     if up == "CDUP" or up == "XCUP":
-        s.cwd = _virt_resolve(s.cwd, "..")
+        _set_str(s.cwd, _virt_resolve(s.cwd, ".."))
         _reply(s, 250, "Directory successfully changed")
         ret
     end
     if up == "MKD" or up == "XMKD":
         vpath := _virt_resolve(s.cwd, arg)
+        defer _free_str(vpath)
         phys := _phys(s, vpath)
+        defer _free_str(phys)
         if arg.len() == 0 or not _parent_inside(s, phys):
             _reply(s, 550, "Create directory operation failed")
             ret
@@ -1281,12 +1428,16 @@ func _handle_cmd(s &: Session, line: str):
             _reply(s, 550, "Create directory operation failed")
             ret
         end
-        _reply(s, 257, "\"" + vpath + "\" created")
+        text := "\"" + vpath + "\" created"
+        _reply(s, 257, text)
+        _free_str(text)
         ret
     end
     if up == "RMD" or up == "XRMD":
         vpath := _virt_resolve(s.cwd, arg)
+        defer _free_str(vpath)
         phys := _phys(s, vpath)
+        defer _free_str(phys)
         if str.Equals(vpath, "/") or not _inside(s, phys) or not os.IsDir(phys):
             _reply(s, 550, "Remove directory operation failed")
             ret
@@ -1300,7 +1451,9 @@ func _handle_cmd(s &: Session, line: str):
     end
     if up == "DELE":
         vpath := _virt_resolve(s.cwd, arg)
+        defer _free_str(vpath)
         phys := _phys(s, vpath)
+        defer _free_str(phys)
         if not _inside(s, phys) or os.IsDir(phys) or not os.Exists(phys):
             _reply(s, 550, "Delete operation failed")
             ret
@@ -1314,12 +1467,14 @@ func _handle_cmd(s &: Session, line: str):
     end
     if up == "RNFR":
         vpath := _virt_resolve(s.cwd, arg)
+        defer _free_str(vpath)
         phys := _phys(s, vpath)
+        defer _free_str(phys)
         if not _inside(s, phys) or not os.Exists(phys):
             _reply(s, 550, "File or directory not found")
             ret
         end
-        s.rename_from = vpath
+        _set_str(s.rename_from, str.Clone(vpath))
         _reply(s, 350, "Ready for RNTO")
         ret
     end
@@ -1329,8 +1484,11 @@ func _handle_cmd(s &: Session, line: str):
             ret
         end
         nvirt := _virt_resolve(s.cwd, arg)
+        defer _free_str(nvirt)
         old_phys := _phys(s, s.rename_from)
+        defer _free_str(old_phys)
         new_phys := _phys(s, nvirt)
+        defer _free_str(new_phys)
         if not _parent_inside(s, new_phys) or os.Exists(new_phys):
             _reply(s, 550, "Rename failed")
             ret
@@ -1339,13 +1497,15 @@ func _handle_cmd(s &: Session, line: str):
             _reply(s, 550, "Rename failed")
             ret
         end
-        s.rename_from = ""
+        _set_str(s.rename_from, str.Clone(""))
         _reply(s, 250, "Rename successful")
         ret
     end
     if up == "SIZE":
         vpath := _virt_resolve(s.cwd, arg)
+        defer _free_str(vpath)
         phys := _phys(s, vpath)
+        defer _free_str(phys)
         if not _inside(s, phys) or os.IsDir(phys) or not os.Exists(phys):
             _reply(s, 550, "Could not get file size")
             ret
@@ -1355,12 +1515,16 @@ func _handle_cmd(s &: Session, line: str):
             _reply(s, 550, "Could not get file size")
             ret
         end
-        _reply(s, 213, str.FromInt(size))
+        text := "" + size
+        _reply(s, 213, text)
+        _free_str(text)
         ret
     end
     if up == "MDTM":
         vpath := _virt_resolve(s.cwd, arg)
+        defer _free_str(vpath)
         phys := _phys(s, vpath)
+        defer _free_str(phys)
         if not _inside(s, phys) or not os.Exists(phys):
             _reply(s, 550, "Could not get file modification time")
             ret
@@ -1372,21 +1536,24 @@ func _handle_cmd(s &: Session, line: str):
             _reply(s, 550, "Could not get file modification time")
             ret
         end
-        _reply(s, 213, _mdtm_utc(mt))
+        stamp := _mdtm_utc(mt)
+        _reply(s, 213, stamp)
+        _free_str(stamp)
         ret
     end
     if up == "TYPE":
-        t := str.Upper(arg)
-        if t.len() == 0:
+        if arg.len() == 0:
             _reply(s, 501, "Syntax: TYPE type")
             ret
         end
-        if str.CharAt(t, 0) == "A":
+        if arg[0] == 'A' or arg[0] == 'a':
             s.type_mode = "A"
         else:
             s.type_mode = "I"
         end
-        _reply(s, 200, "Type set to " + s.type_mode)
+        text := "Type set to " + s.type_mode
+        _reply(s, 200, text)
+        _free_str(text)
         ret
     end
     if up == "MODE":
@@ -1412,7 +1579,9 @@ func _handle_cmd(s &: Session, line: str):
             ret
         end
         s.rest = off as i64
-        _reply(s, 350, "Restarting at " + str.FromInt(s.rest) + ", send STORE or RETRIEVE")
+        text := "Restarting at " + str.FromInt(s.rest) + ", send STORE or RETRIEVE"
+        _reply(s, 350, text)
+        _free_str(text)
         ret
     end
     if up == "PASV":
@@ -1431,11 +1600,12 @@ func _handle_cmd(s &: Session, line: str):
             ret
         end
         if not _port_allowed(s, host):
+            _free_str(host)
             _reply(s, 500, "PORT address must match the control connection peer")
             ret
         end
         _close_pasv(s)
-        s.act_host = host
+        _set_str(s.act_host, host)
         s.act_port = port
         s.act_on = true
         _reply(s, 200, "PORT command successful")
@@ -1449,44 +1619,50 @@ func _handle_cmd(s &: Session, line: str):
             ret
         end
         if not _port_allowed(s, host):
+            _free_str(host)
             _reply(s, 500, "EPRT address must match the control connection peer")
             ret
         end
         _close_pasv(s)
-        s.act_host = host
+        _set_str(s.act_host, host)
         s.act_port = port
         s.act_on = true
         _reply(s, 200, "EPRT command successful")
         ret
     end
     if up == "LIST":
-        _xfer_list(s, _virt_resolve(s.cwd, arg), _phys(s, _virt_resolve(s.cwd, arg)), 1)
+        _list_command(s, arg, 1)
         ret
     end
     if up == "NLST":
-        _xfer_list(s, _virt_resolve(s.cwd, arg), _phys(s, _virt_resolve(s.cwd, arg)), 2)
+        _list_command(s, arg, 2)
         ret
     end
     if up == "MLSD":
-        _xfer_list(s, _virt_resolve(s.cwd, arg), _phys(s, _virt_resolve(s.cwd, arg)), 3)
+        _list_command(s, arg, 3)
         ret
     end
     if up == "MLST":
         vpath := _virt_resolve(s.cwd, arg)
+        defer _free_str(vpath)
         phys := _phys(s, vpath)
+        defer _free_str(phys)
         if not _inside(s, phys) or not os.Exists(phys):
             _reply(s, 550, "Not found")
             ret
         end
-        mut msg := "250-Listing " + vpath + "\r\n"
-        msg += " " + _mlsx_line(phys, vpath) + "\r\n"
-        msg += "250 End\r\n"
+        facts := _mlsx_line(phys, vpath)
+        msg := "250-Listing " + vpath + "\r\n " + facts + "\r\n250 End\r\n"
         _send_raw(s, msg)
+        _free_str(facts)
+        _free_str(msg)
         ret
     end
     if up == "RETR":
         vpath := _virt_resolve(s.cwd, arg)
+        defer _free_str(vpath)
         phys := _phys(s, vpath)
+        defer _free_str(phys)
         if not _inside(s, phys) or os.IsDir(phys) or not os.Exists(phys):
             _reply(s, 550, "Failed to open file")
             ret
@@ -1496,7 +1672,9 @@ func _handle_cmd(s &: Session, line: str):
     end
     if up == "STOR":
         vpath := _virt_resolve(s.cwd, arg)
+        defer _free_str(vpath)
         phys := _phys(s, vpath)
+        defer _free_str(phys)
         if arg.len() == 0 or not _parent_inside(s, phys) or not _inside(s, phys):
             _reply(s, 550, "Failed to open file")
             ret
@@ -1506,7 +1684,9 @@ func _handle_cmd(s &: Session, line: str):
     end
     if up == "APPE":
         vpath := _virt_resolve(s.cwd, arg)
+        defer _free_str(vpath)
         phys := _phys(s, vpath)
+        defer _free_str(phys)
         if arg.len() == 0 or not _parent_inside(s, phys) or not _inside(s, phys):
             _reply(s, 550, "Failed to open file")
             ret
@@ -1538,18 +1718,61 @@ func _handle_cmd(s &: Session, line: str):
     _reply(s, 502, "Command not implemented")
 end
 
+func _handle_cmd(s &: Session, line: str):
+    cmd := str.Trim(line)
+    defer _free_str(cmd)
+    if cmd.len() == 0:
+        ret
+    end
+    mut sp := cmd.find(" ")
+    if sp < 0:
+        sp = cmd.len()
+    end
+    verb := cmd.substr(0, sp)
+    tail := cmd.substr(sp, cmd.len() - sp)
+    arg := str.Trim(tail)
+    up := str.Upper(verb)
+    if not _session_command(s, up, arg):
+        if _need_login(s):
+            _reply(s, 530, "Please login with USER and PASS")
+        else:
+            _file_command(s, up, arg)
+        end
+    end
+    _free_str(verb)
+    _free_str(tail)
+    _free_str(arg)
+    _free_str(up)
+end
+
+func _session_free(s &: Session):
+    _free_str(s.rxbuf)
+    _free_str(s.cwd)
+    _free_str(s.user_name)
+    _free_str(s.rename_from)
+    _free_str(s.pasv_host)
+    _free_str(s.act_host)
+    _free_str(s.root_abs)
+end
+
 func _session_serve(s &: Session):
     s.alive = true
-    s.rxbuf = ""
-    s.cwd = "/"
+    s.rxbuf = str.Clone("")
+    s.cwd = str.Clone("/")
+    s.user_name = str.Clone("")
+    s.rename_from = str.Clone("")
+    s.pasv_host = str.Clone("")
+    s.act_host = str.Clone("")
     s.root_abs = _cfg_root_abs(s.cfg.root)
     _reply(s, 220, "Salam FTP server ready")
     until s.alive and not s.quit:
         line := _read_line(s)
         if not s.alive:
+            _free_str(line)
             break
         end
         _handle_cmd(s, line)
+        _free_str(line)
     end
     _close_data(s)
     _close_pasv(s)
@@ -1561,6 +1784,7 @@ func _session_serve(s &: Session):
     else:
         tcp.Close(s.conn)
     end
+    _session_free(s)
 end
 
 func _serve_conn(fd: i64, cfg: Config, tcfg: tls.ServerConfig):
@@ -1611,7 +1835,13 @@ end
 @fa "بستن"
 pub func Close(srv &: Server):
     srv.running = false
+    if not tcp.Ok(srv.listener):
+        ret
+    end
+    rawsock.Shutdown(rawsock.FromFd(srv.listener.fd))
+    tcp.WakeServer(srv.config.host, srv.config.port)
     tcp.CloseServer(srv.listener)
+    srv.listener = tcp.Server { fd = -1 as i64 }
 end
 
 @en "Port"
@@ -1637,12 +1867,11 @@ end
 @en "Serve"
 @fa "خدمت"
 pub func Serve(srv &: Server):
-    srv.running = true
+    srv.running = tcp.Ok(srv.listener)
     until srv.running:
+        _served := ServeOnce(srv)
         if not tcp.Ok(srv.listener):
             srv.running = false
-            break
         end
-        _served := ServeOnce(srv)
     end
 end

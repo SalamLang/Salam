@@ -1,0 +1,122 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+import net.httpproxy
+import net.tcp
+import str
+import mem
+import env
+import sync
+
+mut origin := tcp.Server {}
+mut rounds := 25
+mut failed := 0
+
+func drop(s: str):
+    mem.Free(s as void*)
+end
+
+func complete(all: str, mark: str): bool:
+    if not all.Includes(mark): ret false end
+    if all.Includes("Transfer-Encoding: chunked") and mark == "\r\n\r\n": ret all.EndsWith("0\r\n\r\n") end
+    if all.Includes("Content-Length: 4") and mark == "\r\n\r\n": ret all.EndsWith("data") end
+    ret true
+end
+
+func seen(c: tcp.Conn, mark: str): bool:
+    mut got := str.NewBuilder()
+    defer str.BufFree(got)
+    mut found := false
+    until not found:
+        part := tcp.Read(c, 4096)
+        more := part.Len() > 0
+        str.BufAppend(got, part)
+        drop(part)
+        all := str.BufStr(got)
+        found = complete(all, mark)
+        drop(all)
+        if not more: break end
+    end
+    ret found
+end
+
+func serve_origin():
+    repeat rounds * 4:
+        c := tcp.Accept(origin)
+        if seen(c, "\r\n\r\n"):
+            tcp.Write(
+                c,
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nX-A: 1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
+            )
+        end
+        tcp.Close(c)
+    end
+end
+
+func ask(port: int, request: str, mark: str):
+    c := tcp.Dial("127.0.0.1", port)
+    tcp.SetReadDeadline(c, 5000)
+    tcp.Write(c, request)
+    if not seen(c, mark): failed++ end
+    tcp.Close(c)
+end
+
+func tunnelled(port: int, target: int):
+    c := tcp.Dial("127.0.0.1", port)
+    tcp.SetReadDeadline(c, 5000)
+    request := "CONNECT 127.0.0.1:" + target +
+        " HTTP/1.1\r\nProxy-Authorization: Basic YWxpY2U6c2VjcmV0\r\n\r\n"
+    tcp.Write(c, request)
+    drop(request)
+    if not seen(c, "200 Connection established"): failed++ end
+    tcp.Write(c, "GET / HTTP/1.1\r\n\r\n")
+    if not seen(c, "hello"): failed++ end
+    tcp.Close(c)
+end
+
+func main:
+    asked := env.Get("ROUNDS")
+    if asked.Len() > 0: rounds = asked.ToInt() end
+    if asked.Len() > 0: drop(asked) end
+    origin = tcp.Bind(0)
+    oport := tcp.Port(origin)
+    worker := spawn(serve_origin)
+    mut cfg := httpproxy.NewServerConfig(0)
+    httpproxy.AllowPrivate(cfg, true)
+    httpproxy.AddUser(cfg, "alice", "secret")
+    server := httpproxy.Start(cfg)
+    auth := "Proxy-Authorization: Basic YWxpY2U6c2VjcmV0\r\n"
+    get := "GET http://127.0.0.1:" + oport +
+        "/a?b=c HTTP/1.1\r\nHost: x\r\nConnection: close, x-d\r\n" + auth + "\r\n"
+    post := "POST http://localhost:" + oport + "/p HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\n" +
+        "Expect: 100-continue\r\nConnection: close\r\n" + auth + "\r\ndata"
+    chunked := "POST http://127.0.0.1:" + oport + "/c HTTP/1.1\r\nTransfer-Encoding: chunked\r\n" +
+        "Connection: close\r\n" + auth + "\r\n3\r\nabc\r\n0\r\n\r\n"
+    repeat rounds:
+        ask(server.port, get, "hello")
+        ask(server.port, post, "hello")
+        ask(server.port, chunked, "hello")
+        tunnelled(server.port, oport)
+        ask(server.port, "GET http://127.0.0.1:1/ HTTP/1.1\r\nConnection: close\r\n\r\n", "407")
+        ask(server.port, "NONSENSE\r\n\r\n", "400")
+    end
+    join(worker)
+    drop(get)
+    drop(post)
+    drop(chunked)
+    sync.SleepMs(300)
+    httpproxy.Stop(server)
+    tcp.CloseServer(origin)
+    sync.SleepMs(300)
+    println "proxy requests: " + failed + " failed"
+end

@@ -16,6 +16,7 @@
 package json
 
 import conv
+import mem
 import str
 
 inline pure func _bp(s: str): i8*: ret (s as void*) as i8* end
@@ -296,8 +297,29 @@ end
 func _get_raw(text: str, key: str): str:
     mut vs := 0
     mut ve := 0
-    if not _find_member(text, key, vs, ve): ret "" end
+    if not _find_member(text, key, vs, ve): ret str.Clone("") end
     ret __jdslice(text, vs, ve)
+end
+
+func _free_all(parts &: Vector<str>):
+    repeat parts.Len() in i:
+        mem.Free(parts.Get(i) as void*)
+    end
+    parts.Free()
+end
+
+func _path_step(cur: str, seg: str): str:
+    p := _jws(cur, 0)
+    if p >= str.ByteLen(cur): ret str.Clone("") end
+    c := _ub(_bp(cur), p)
+    if c == 123: ret _get_raw(cur, seg) end
+    if c != 91: ret str.Clone("") end
+    idx := seg.ToInt()
+    mut items := Items(cur)
+    defer _free_all(items)
+    want := str.FromInt(idx)
+    if idx < 0 or idx >= items.Len() or want != seg: ret str.Clone("") end
+    ret str.Clone(items.Get(idx))
 end
 
 func _member(key: str, value: str, quoted: bool): str:
@@ -328,26 +350,26 @@ end
 @en "Get"
 @fa "دریافت"
 pub func Get(text: str, key: str): str:
-    if text.Len() == 0 or key.Len() == 0: ret "" end
+    if text.Len() == 0 or key.Len() == 0: ret str.Clone("") end
     l := str.ByteLen(text)
     start := _jws_n(text, l, 0)
     bp := _bp(text)
-    if start >= l or _ub(bp, start) != 123: ret "" end
+    if start >= l or _ub(bp, start) != 123: ret str.Clone("") end
     kl := str.ByteLen(key)
     kp := _bp(key)
     mut p := start + 1
     until p < l:
         p = _jws_n(text, l, p)
-        if p >= l or _ub(bp, p) != 34: ret "" end
+        if p >= l or _ub(bp, p) != 34: ret str.Clone("") end
         ke := _jstr_n(text, l, p)
-        if ke < 0: ret "" end
+        if ke < 0: ret str.Clone("") end
         this_kl := ke - p - 2
         is_key := this_kl == kl and _match_at(bp, p + 1, kp, kl)
         p = _jws_n(text, l, ke)
-        if p >= l or _ub(bp, p) != 58: ret "" end
+        if p >= l or _ub(bp, p) != 58: ret str.Clone("") end
         vs := _jws_n(text, l, p + 1)
         ve := _jval_n(text, l, vs)
-        if ve < 0: ret "" end
+        if ve < 0: ret str.Clone("") end
         if is_key:
             if vs < l and _ub(bp, vs) == 34:
                 mut sep := 0
@@ -364,15 +386,15 @@ pub func Get(text: str, key: str): str:
             p++
             continue
         end
-        ret ""
+        ret str.Clone("")
     end
-    ret ""
+    ret str.Clone("")
 end
 
 @en "GetRaw"
 @fa "دریافت خام"
 pub func GetRaw(text: str, key: str): str:
-    if text.Len() == 0 or key.Len() == 0: ret "" end
+    if text.Len() == 0 or key.Len() == 0: ret str.Clone("") end
     ret _get_raw(text, key)
 end
 
@@ -456,6 +478,7 @@ end
 @fa "دریافت عدد"
 pub func GetInt(text: str, key: str): int:
     raw := Get(text, key)
+    defer mem.Free(raw as void*)
     try:
         ret conv.Atoi(raw)
     catch:
@@ -561,7 +584,7 @@ pub func IndentWith(text: str, unit: str): str:
     mut sb := str.NewBuilder()
     defer str.BufFree(sb)
     e := _pp_val_n(text, str.ByteLen(text), 0, sb, unit, 0)
-    if e < 0: ret text end
+    if e < 0: ret str.Clone(text) end
     out := str.BufStr(sb)
     ret out
 end
@@ -651,30 +674,25 @@ pub func Unquote(raw: str): str:
     if s >= str.ByteLen(raw) or _ub(_bp(raw), s) != 34: ret str.Clone(raw) end
     mut sep := 0
     dec := __jdgstr(raw, s, sep)
-    if sep >= 0: ret dec end
-    ret str.Clone(raw)
+    out := str.Clone(sep >= 0 ? dec : raw)
+    mem.Free(dec as void*)
+    ret out
 end
 
 @en "GetPath"
 @fa "دریافت مسیر"
 pub func GetPath(text: str, path: str): str:
+    if path.Len() == 0: ret str.Clone(text) end
+    mut segments := path.Split(".")
+    defer _free_all(segments)
     mut cur := str.Clone(text)
-    if path.Len() == 0: ret cur end
-    each seg in path.Split("."):
-        p := _jws(cur, 0)
-        if p >= str.ByteLen(cur): ret "" end
-        c := _ub(_bp(cur), p)
-        if c == 91:
-            idx := seg.ToInt()
-            items := Items(cur)
-            if idx < 0 or idx >= items.Len() or str.FromInt(idx) != seg: ret "" end
-            cur = items.Get(idx)
-        else c == 123:
-            cur = _get_raw(cur, seg)
-            if cur.Len() == 0: ret "" end
-        else:
-            ret ""
-        end
+    each seg in segments:
+        next := _path_step(cur, seg)
+        mem.Free(cur as void*)
+        cur = next
+        if cur.Len() == 0: break end
     end
-    ret Unquote(cur)
+    out := Unquote(cur)
+    mem.Free(cur as void*)
+    ret out
 end

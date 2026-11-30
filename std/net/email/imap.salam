@@ -13,6 +13,7 @@
 
 package email
 
+import mem
 import str
 import conv
 import net.tcp
@@ -79,7 +80,14 @@ func _imap_fill(c &: IMAPClient):
     else:
         chunk = tcp.Read(c.conn, 4096)
     end
-    c.rxbuf += chunk
+    if chunk.Len() == 0:
+        if not c.secure: mem.Free(chunk as void*) end
+        ret
+    end
+    old := c.rxbuf
+    c.rxbuf = old + chunk
+    if old.Len() > 0: mem.Free(old as void*) end
+    mem.Free(chunk as void*)
 end
 
 func _imap_read_line(c &: IMAPClient, eof &: bool): str:
@@ -95,21 +103,33 @@ func _imap_read_line(c &: IMAPClient, eof &: bool): str:
         line := c.rxbuf
         c.rxbuf = ""
         eof = true
+        if line.Len() == 0: ret str.Clone("") end
         ret line
     end
-    line := c.rxbuf.Substr(0, idx)
-    c.rxbuf = c.rxbuf.Substr(idx + 2, c.rxbuf.Len() - idx - 2)
+    old := c.rxbuf
+    line := old.Substr(0, idx)
+    mut rest := old.Substr(idx + 2, old.Len() - idx - 2)
+    if rest.Len() == 0:
+        mem.Free(rest as void*)
+        rest = ""
+    end
+    c.rxbuf = rest
+    mem.Free(old as void*)
     ret line
 end
 
 func _imap_send_line(c &: IMAPClient, line: str): int:
+    data := line + "\r\n"
+    mut n := 0
     if c.secure:
         mut tc := _imap_tls_get(c.tls_idx)
-        n := tls.Write(tc, line + "\r\n")
+        n = tls.Write(tc, data)
         _imap_tls_put(c.tls_idx, tc)
-        ret n
+    else:
+        n = tcp.Write(c.conn, data)
     end
-    ret tcp.Write(c.conn, line + "\r\n")
+    mem.Free(data as void*)
+    ret n
 end
 
 func _imap_next_tag(c &: IMAPClient): str:

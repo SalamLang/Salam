@@ -1,0 +1,337 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+package semantic
+
+import str
+import mem
+
+include co "../sal_core.salam"
+include at "../ast.salam"
+include tok "../token.salam"
+
+func of_struct_key(a &: at.Ast, nid: int): str:
+    if nid == 0:
+        ret ""
+    end
+    ts := at.At(a, nid).type_str
+    n := str.Len(ts)
+    if n > 1 and str.Equals(str.Substr(ts, n - 1, 1), "*"):
+        ret co.Share(str.Substr(ts, 0, n - 1))
+    end
+    ret ts
+end
+
+func of_fields(m &: HashMap<str, str>, key: str): str:
+    if str.Len(key) == 0 or not m.Has(key):
+        ret ""
+    end
+    ret m.Get(key)
+end
+
+func of_add(m &: HashMap<str, str>, key: str, name: str): bool:
+    old := of_fields(m, key)
+    if su_fields_has(old, name):
+        ret false
+    end
+    sep := str.Len(old) > 0 ? "," : ""
+    m.Put(co.Share(key + ""), co.Share(old + sep + name))
+    ret true
+end
+
+func of_method_fields(s &: Sema, decl: int): str:
+    if decl == 0 or not s.own_mfields.Has(decl):
+        ret ""
+    end
+    ret s.own_mfields.Get(decl)
+end
+
+func of_method_add(s &: Sema, decl: int, name: str): bool:
+    old := of_method_fields(s, decl)
+    if su_fields_has(old, name):
+        ret false
+    end
+    sep := str.Len(old) > 0 ? "," : ""
+    s.own_mfields.Put(decl, co.Share(old + sep + name))
+    ret true
+end
+
+func of_owned(s &: Sema, key: str, name: str): bool:
+    ret su_fields_has(of_fields(s.own_ffields, key), name)
+end
+
+func of_this_field(s &: Sema, a &: at.Ast, call: int): int:
+    if not su_is_mem_call(s, a, call, "Free") or at.ChildCount(a, call) != 1:
+        ret 0
+    end
+    mut v := at.Child(a, call, 0)
+    until v != 0 and at.KindOf(a, v) == at.AST_CAST:
+        v = at.At(a, v).a
+    end
+    if v == 0 or at.KindOf(a, v) != at.AST_MEMBER or not str.Equals(at.At(a, v).type_str, "str"):
+        ret 0
+    end
+    base := at.At(a, v).a
+    if base == 0 or at.KindOf(a, base) != at.AST_THIS:
+        ret 0
+    end
+    ret v
+end
+
+func of_collect(s &: Sema, a &: at.Ast, start: int):
+    mut calls := Vector {} as Vector<int>
+    mut owners := Vector {} as Vector<int>
+    repeat s.own_fns.Len() - start in k:
+        if pkg_in_stdlib(s.own_file.Get(start + k)):
+            continue
+        end
+        fnid := s.own_fns.Get(start + k)
+        calls.Clear()
+        su_collect_kind(a, at.At(a, fnid).a, at.AST_CALL, calls)
+        repeat calls.Len() in i:
+            c := calls.Get(i)
+            m := of_this_field(s, a, c)
+            if m != 0:
+                key := of_struct_key(a, at.At(a, m).a)
+                if str.Len(key) > 0:
+                    nm := at.At(a, m).name
+                    _added := of_add(s.own_ffields, key, nm)
+                    _noted := of_method_add(s, fnid, nm)
+                end
+            end
+            callee := at.At(a, c).a
+            if callee != 0 and at.KindOf(a, callee) == at.AST_MEMBER:
+                recv := at.At(a, callee).a
+                if recv != 0 and at.KindOf(a, recv) == at.AST_THIS:
+                    owners.Push(fnid)
+                    owners.Push(c)
+                end
+            end
+        end
+    end
+    mut changed := true
+    until changed:
+        changed = false
+        repeat owners.Len() / 2 in i:
+            from := su_call_decl(s, owners.Get(i * 2 + 1))
+            list := of_method_fields(s, from)
+            if str.Len(list) == 0:
+                continue
+            end
+            parts := str.Split(list, ",")
+            each part in parts:
+                if of_method_add(s, owners.Get(i * 2), part):
+                    changed = true
+                end
+                mem.Free(part as void*)
+            end
+            parts.Free()
+        end
+    end
+    calls.Free()
+    owners.Free()
+end
+
+func of_stored(a &: at.Ast, pm &: HashMap<int, int>, id: int): bool:
+    mut cur := id
+    mut p := su_parent(pm, cur)
+    until p != 0:
+        k := at.KindOf(a, p)
+        if k != at.AST_CAST and not (k == at.AST_TERNARY and at.At(a, p).a != cur):
+            break
+        end
+        cur = p
+        p = su_parent(pm, cur)
+    end
+    if p == 0 or not str.Equals(at.At(a, cur).type_str, "str"):
+        ret false
+    end
+    k := at.KindOf(a, p)
+    if k == at.AST_ASSIGN:
+        ret at.At(a, p).b == cur and at.At(a, p).op == tok.TK_ASSIGN
+    end
+    ret (k == at.AST_FIELD_INIT or k == at.AST_VAR_DECL or k == at.AST_CONST_DECL) and
+        at.At(a, p).a == cur
+end
+
+func of_needs_copy(s &: Sema, a &: at.Ast, v: int, late: bool): bool:
+    if v == 0 or not str.Equals(at.At(a, v).type_str, "str"):
+        ret false
+    end
+    k := at.KindOf(a, v)
+    if k == at.AST_LITERAL:
+        ret not late
+    end
+    if not late or sf_is_concat(a, v):
+        ret false
+    end
+    if k == at.AST_CAST:
+        from := at.At(a, v).a
+        ret from != 0 and str.Equals(at.At(a, from).type_str, "str")
+    end
+    if k == at.AST_CALL:
+        ret not su_call_fresh(s, a, v)
+    end
+    ret true
+end
+
+func of_copy(a &: at.Ast, v: int): int:
+    sp := span_of(a, v)
+    empty := th_str_lit(a, sp, "")
+    ts := at.At(a, v).type_str
+    st := at.At(a, v).sema_type
+    sf_typed(a, empty, ts, st)
+    id := ea_binary(a, tok.TK_PLUS, v, empty, sp)
+    sf_typed(a, id, ts, st)
+    ret id
+end
+
+func of_wrap(s &: Sema, a &: at.Ast, v: int, late: bool): int:
+    if v != 0 and at.KindOf(a, v) == at.AST_TERNARY:
+        mut n := at.Get(a, v)
+        n.b = of_wrap(s, a, n.b, late)
+        n.c = of_wrap(s, a, n.c, late)
+        at.Put(a, v, n)
+        ret v
+    end
+    if of_needs_copy(s, a, v, late):
+        ret of_copy(a, v)
+    end
+    ret v
+end
+
+func of_struct_decl(s &: Sema, key: str): int:
+    repeat s.syms.Len() in i:
+        sy := s.syms.Get(i)
+        if sy.kind == SYM_STRUCT and sy.decl != 0 and str.Equals(type_to_string(s, sy.ty), key):
+            ret sy.decl
+        end
+    end
+    ret 0
+end
+
+func of_default(s &: Sema, a &: at.Ast, key: str, name: str): int:
+    decl := of_struct_decl(s, key)
+    if decl == 0:
+        ret 0
+    end
+    repeat at.ChildCount(a, decl) in i:
+        f := at.Child(a, decl, i)
+        if f == 0 or at.KindOf(a, f) != at.AST_FIELD or not str.Equals(at.At(a, f).name, name):
+            continue
+        end
+        d := at.At(a, f).a
+        if d == 0:
+            ret 0
+        end
+        k := at.KindOf(a, d)
+        if k != at.AST_LITERAL and k != at.AST_IDENTIFIER:
+            ret 0
+        end
+        id := new_node_at(a, k, span_of(a, d))
+        at.Put(a, id, at.Get(a, d))
+        ret id
+    end
+    ret 0
+end
+
+func of_fill_literal(s &: Sema, a &: at.Ast, lit: int):
+    key := of_struct_key(a, lit)
+    list := of_fields(s.own_ffields, key)
+    if str.Len(list) == 0:
+        ret
+    end
+    parts := str.Split(list, ",")
+    each part in parts:
+        mut present := false
+        repeat at.ChildCount(a, lit) in i:
+            f := at.Child(a, lit, i)
+            if f != 0 and at.KindOf(a, f) == at.AST_FIELD_INIT and str.Equals(
+                at.At(a, f).name, part
+            ):
+                present = true
+            end
+        end
+        if present:
+            continue
+        end
+        d := of_default(s, a, key, part)
+        if d == 0:
+            continue
+        end
+        sf_typed(a, d, "str", sema_ty(s, TY_STR))
+        init := ea_node(a, at.AST_FIELD_INIT, span_of(a, lit))
+        at.SetName(a, init, co.Share(part + ""))
+        mut n := at.Get(a, init)
+        n.a = of_copy(a, d)
+        n.type_str = "str"
+        n.sema_type = sema_ty(s, TY_STR)
+        at.Put(a, init, n)
+        at.AddChild(a, lit, init)
+    end
+    parts.Free()
+end
+
+func of_rewrite_node(s &: Sema, a &: at.Ast, nid: int, late: bool):
+    if nid == 0:
+        ret
+    end
+    k := at.KindOf(a, nid)
+    if k == at.AST_STRUCT_LIT:
+        key := of_struct_key(a, nid)
+        if str.Len(of_fields(s.own_ffields, key)) > 0:
+            repeat at.ChildCount(a, nid) in i:
+                f := at.Child(a, nid, i)
+                if f != 0 and at.KindOf(a, f) == at.AST_FIELD_INIT and of_owned(
+                    s, key, at.At(a, f).name
+                ):
+                    mut n := at.Get(a, f)
+                    n.a = of_wrap(s, a, n.a, late)
+                    at.Put(a, f, n)
+                end
+            end
+            if not late:
+                of_fill_literal(s, a, nid)
+            end
+        end
+    else k == at.AST_ASSIGN and at.At(a, nid).op == tok.TK_ASSIGN:
+        lhs := at.At(a, nid).a
+        if lhs != 0 and at.KindOf(a, lhs) == at.AST_MEMBER:
+            base := at.At(a, lhs).a
+            if base != 0 and of_owned(s, of_struct_key(a, base), at.At(a, lhs).name):
+                mut n := at.Get(a, nid)
+                n.b = of_wrap(s, a, n.b, late)
+                at.Put(a, nid, n)
+            end
+        end
+    end
+    n2 := at.Get(a, nid)
+    of_rewrite_node(s, a, n2.a, late)
+    of_rewrite_node(s, a, n2.b, late)
+    of_rewrite_node(s, a, n2.c, late)
+    of_rewrite_node(s, a, n2.d, late)
+    repeat n2.list.Len() in i:
+        of_rewrite_node(s, a, n2.list.Get(i), late)
+    end
+end
+
+func of_rewrite(s &: Sema, a &: at.Ast, start: int, late: bool):
+    if s.own_ffields.Size() == 0:
+        ret
+    end
+    repeat s.own_fns.Len() - start in k:
+        if pkg_in_stdlib(s.own_file.Get(start + k)):
+            continue
+        end
+        of_rewrite_node(s, a, at.At(a, s.own_fns.Get(start + k)).a, late)
+    end
+end

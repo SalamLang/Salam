@@ -26,7 +26,7 @@ cd "$work/en" || exit 1
 step test
 step test math_test.salam --run=negative
 step test lib --format=teamcity
-step test lib/strings_test.salam --interp
+step test lib/strings_test.salam --backend=vm
 step test math_test.salam '--run=^test_add$'
 step test --run=no_such_test
 mkdir broken

@@ -614,7 +614,15 @@ around it. A slot not asked for during a render is freed, so a row that goes
 away and comes back starts from its declarations. Reads and writes go
 through `salamWsCur(I)`, which a handler attribute in the row sets first
 (`onclick="salamWsAt(I,slot);__sl_ev_7()"`), and a write re-renders the
-instance that holds the `each`, which patches the rows by key.
+region that owns the row, which patches the rows by key.
+
+Because such rows have no region of their own, an `each` inside an instance
+that holds rows with written variables is given one: its own comment pair and
+render function. It owns those rows, so writing a row's variable runs the list
+and patches the changed row, not the rest of the instance. The instance does
+not run. The list follows the instance: whenever the instance is touched, the
+list runs again too, since rows may read what the instance computed. This
+applies to the outermost `each` only, and native targets are not affected.
 
 The page block may read mutable globals. Every element, `if` or `each` of
 the page block whose own attributes, condition or collection read one (also

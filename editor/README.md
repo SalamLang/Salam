@@ -222,6 +222,6 @@ Or serve it directly: `salam serve editor --port=8080`.
 The same interpreter runs natively:
 
 ```sh
-salam exec tests/fa/types/struct.salam --lang=fa
-salam run  --interp tests/en/apps/brainfuck.salam
+salam run tests/fa/types/struct.salam --generator=vm --lang=fa
+salam run tests/en/apps/brainfuck.salam --generator=tree
 ```

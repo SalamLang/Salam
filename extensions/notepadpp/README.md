@@ -114,7 +114,7 @@ completion and word completion); the keyword list comes from `Salam.xml`.
 the generator and rerun it from the repository root:
 
 ```sh
-salam exec extensions/tools/gen_syntaxes.salam --timeout=180000
+salam run --generator=vm extensions/tools/gen_syntaxes.salam --timeout=180000
 ```
 
 The function list rules, the shortcuts and the NppExec scripts are written by

@@ -281,23 +281,6 @@ strings to it afterwards. The call must be a statement of its own that names
 the local once. The caller frees the old value before the call and owns the new
 one after it. Any other callee keeps today's behavior.
 
-### Errors
-
-`throw "a" + b`, or throwing a call that returns a fresh string, marks the
-message as owned, so `e.Release()` frees it. A `catch e:` block releases that
-message by itself when both hold:
-
-- every failure that can reach it is such a `throw`, written in the block or
-  passed on with `try` from functions whose errors are all of this kind;
-- the block only reads `e.kind`, `e.offset`, `e.line`, `e.column`, calls
-  `e.Is`, `e.ToStr` or `e.KindName`, and reads `e.message`, `e.context`,
-  `e.code` or `e.path` as operands that cannot keep the pointer.
-
-Passing `e` on, copying it, storing one of its strings, `e.Wrap` and an
-explicit `e.Release()` all turn the automatic release off. Errors built with
-`Error.New(...).OwnMessage()`, contexts added by `Wrap`, a `catch` without a
-name and `try ... catch value` are not released automatically.
-
 ### Reassigned string locals
 
 `out += chunk` and `s = f(s)` drop the old value of a

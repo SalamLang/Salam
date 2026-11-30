@@ -463,7 +463,7 @@ end
 func sf_is_try_temp(name: str): bool:
     ret str.StartsWith(name, "__tt") or str.StartsWith(name, "__te") or
         str.StartsWith(name, "__tv") or str.StartsWith(name, "__tr") or
-        str.StartsWith(name, "__try") or su_numbered(name, "__th")
+        str.StartsWith(name, "__try") or str.StartsWith(name, "__th")
 end
 
 func sf_collect(
@@ -1658,201 +1658,6 @@ func sf_acc_rewrite(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, 
     refs.Free()
 end
 
-func sf_member(s &: Sema, a &: at.Ast, base: str, ety: int, field: str, sp: co.SrcSpan): int:
-    obj := ea_ident(a, base, sp)
-    at.Put(a, obj, sf_retype(a, obj, ety))
-    m := ea_node(a, at.AST_MEMBER, sp)
-    mut mv := at.Get(a, m)
-    mv.name = field
-    mv.a = obj
-    mv.canon = true
-    mv.type_str = "str"
-    mv.sema_type = sema_ty(s, TY_STR)
-    at.Put(a, m, mv)
-    ret m
-end
-
-func sf_retype(a &: at.Ast, id: int, from: int): at.Node:
-    mut v := at.Get(a, id)
-    src := at.Get(a, from)
-    v.type_str = src.type_str
-    v.sema_type = src.sema_type
-    ret v
-end
-
-func sf_mark_throws(s &: Sema, a &: at.Ast, body: int):
-    mut lits := Vector {} as Vector<int>
-    su_collect_kind(a, body, at.AST_STRUCT_LIT, lits)
-    repeat lits.Len() in i:
-        lit := lits.Get(i)
-        if not su_sugar_error(a, lit):
-            continue
-        end
-        mut msg := 0
-        mut heap := 0
-        repeat at.ChildCount(a, lit) in j:
-            f := at.Child(a, lit, j)
-            if f != 0 and str.Equals(at.At(a, f).name, "message"):
-                msg = at.At(a, f).a
-            end
-            if f != 0 and str.Equals(at.At(a, f).name, "heap_message"):
-                heap = f
-            end
-        end
-        if msg == 0:
-            continue
-        end
-        init := su_local_init(a, body, at.At(a, msg).name)
-        if not sf_owned_expr(s, a, body, init, 0):
-            continue
-        end
-        sp := span_of(a, lit)
-        copy := ea_ident(a, at.At(a, msg).name, sp)
-        at.Put(a, copy, sf_retype(a, copy, msg))
-        if heap != 0:
-            mut hv := at.Get(a, heap)
-            hv.a = copy
-            at.Put(a, heap, hv)
-            continue
-        end
-        fi := ea_node(a, at.AST_FIELD_INIT, sp)
-        mut fv := at.Get(a, fi)
-        fv.name = "heap_message"
-        fv.a = copy
-        at.Put(a, fi, fv)
-        at.AddChild(a, lit, fi)
-    end
-    lits.Free()
-end
-
-func sf_error_use_ok(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, r: int): bool:
-    p := su_parent(pm, r)
-    if p == 0 or su_in_lambda(a, pm, r) or at.At(a, r).ref_arg or at.At(a, r).ref_arg_ptr or
-        at.KindOf(a, p) != at.AST_MEMBER or at.At(a, p).a != r:
-        ret false
-    end
-    q := su_parent(pm, p)
-    if q != 0 and at.KindOf(a, q) == at.AST_CALL and at.At(a, q).a == p:
-        d := su_call_decl(s, q)
-        if d == 0:
-            ret false
-        end
-        key := su_method_key(at.At(a, d).name)
-        ret str.Equals(key, "is") or str.Equals(key, "to_str") or str.Equals(key, "tostr") or
-            str.Equals(key, "kind_name") or str.Equals(key, "kindname")
-    end
-    if q != 0 and at.KindOf(a, q) == at.AST_ASSIGN and at.At(a, q).a == p:
-        ret false
-    end
-    field := at.At(a, p).name
-    if str.Equals(field, "kind") or str.Equals(field, "offset") or str.Equals(field, "line") or
-        str.Equals(field, "column"):
-        ret true
-    end
-    if not str.Equals(field, "message") and not str.Equals(field, "context") and
-        not str.Equals(field, "code") and not str.Equals(field, "path"):
-        ret false
-    end
-    ret sf_elem_ok(s, a, pm, p, 0)
-end
-
-func sf_error_sources_ok(s &: Sema, a &: at.Ast, body: int, errv: str): bool:
-    mut asgs := Vector {} as Vector<int>
-    su_collect_kind(a, body, at.AST_ASSIGN, asgs)
-    mut ok := true
-    mut seen := 0
-    repeat asgs.Len() in i:
-        n := at.At(a, asgs.Get(i))
-        if n.a != 0 and at.KindOf(a, n.a) == at.AST_IDENTIFIER and
-            str.Equals(at.At(a, n.a).name, errv):
-            seen++
-            if not su_own_error(s, a, body, n.b):
-                ok = false
-            end
-        end
-    end
-    asgs.Free()
-    ret ok and seen > 0
-end
-
-func sf_release_errors(s &: Sema, a &: at.Ast, body: int):
-    mut decls := Vector {} as Vector<int>
-    su_collect_kind(a, body, at.AST_VAR_DECL, decls)
-    mut pm := HashMap {} as HashMap<int, int>
-    su_par_build(a, body, 0, pm)
-    repeat decls.Len() in i:
-        d := decls.Get(i)
-        dn := at.At(a, d)
-        init := dn.a
-        name := dn.name
-        if not dn.synthetic or init == 0 or at.KindOf(a, init) != at.AST_IDENTIFIER or
-            str.StartsWith(name, "__") or not str.StartsWith(at.At(a, init).name, "__te"):
-            continue
-        end
-        blk := su_parent(pm, d)
-        if blk == 0 or at.KindOf(a, blk) != at.AST_BLOCK or not sf_error_sources_ok(
-            s, a, body, at.At(a, init).name
-        ):
-            continue
-        end
-        mut refs := Vector {} as Vector<int>
-        su_collect_refs(a, blk, name, refs)
-        mut ok := true
-        repeat refs.Len() in j:
-            if not sf_error_use_ok(s, a, pm, refs.Get(j)):
-                ok = false
-                break
-            end
-        end
-        refs.Free()
-        if not ok:
-            continue
-        end
-        sp := span_of(a, d)
-        empty := ea_node(a, at.AST_LITERAL, sp)
-        at.SetOp(a, empty, tok.TK_STRING)
-        at.SetTokenValue(a, empty, tok.ValueStr(""))
-        at.SetName(a, empty, "\"\"")
-        mut ev := at.Get(a, empty)
-        ev.type_str = "str"
-        ev.sema_type = sema_ty(s, TY_STR)
-        at.Put(a, empty, ev)
-        cond := ea_binary(a, tok.TK_NE, sf_member(s, a, name, init, "heap_message", sp), empty, sp)
-        sf_typed(a, cond, "bool", sema_ty(s, TY_BOOL))
-        mk := ea_node(a, at.AST_EXPR_STMT, sp)
-        mut mv := at.Get(a, mk)
-        mv.name = SF_MARK
-        mv.a = sf_member(s, a, name, init, "heap_message", sp)
-        at.Put(a, mk, mv)
-        then := ea_node(a, at.AST_BLOCK, sp)
-        at.AddChild(a, then, mk)
-        ifn := ea_node(a, at.AST_IF, sp)
-        mut iv := at.Get(a, ifn)
-        iv.a = cond
-        iv.b = then
-        at.Put(a, ifn, iv)
-        df := ea_node(a, at.AST_DEFER, sp)
-        mut dv := at.Get(a, df)
-        dv.a = ifn
-        at.Put(a, df, dv)
-        mut bv := at.Get(a, blk)
-        mut pos := 0
-        repeat bv.list.Len() in q:
-            if bv.list.Get(q) == d:
-                pos = q
-            end
-        end
-        if pos + 1 >= bv.list.Len():
-            bv.list.Push(df)
-        else:
-            bv.list.Insert(pos + 1, df)
-        end
-        at.Put(a, blk, bv)
-    end
-    pm.Free()
-    decls.Free()
-end
-
 func sf_report_discarded(s &: Sema, a &: at.Ast, body: int):
     if pkg_in_stdlib(s.file):
         ret
@@ -2126,8 +1931,6 @@ pub func SemaAutoFreeStrings(s &: Sema, a &: at.Ast, fnid: int):
     sf_report_discarded(s, a, body)
     sf_report_owned_structs(s, a, body)
     sf_report_dropped_structs(s, a, body)
-    sf_mark_throws(s, a, body)
-    sf_release_errors(s, a, body)
     sf_free_body(s, a, fnid, body)
     mut lams := Vector {} as Vector<int>
     sf_lambdas(a, body, lams)
@@ -2135,8 +1938,6 @@ pub func SemaAutoFreeStrings(s &: Sema, a &: at.Ast, fnid: int):
         lam := lams.Get(li)
         lb := at.At(a, lam).a
         if lb != 0 and at.KindOf(a, lb) == at.AST_BLOCK:
-            sf_mark_throws(s, a, lb)
-            sf_release_errors(s, a, lb)
             sf_free_body(s, a, lam, lb)
         end
     end

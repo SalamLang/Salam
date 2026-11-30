@@ -127,7 +127,7 @@ func native_auto_wanted(opt &: Dr): bool:
     if not str.Equals(opt.backend, "auto") or not native_host():
         ret false
     end
-    if opt.cc_explicit or opt.emit_c or opt.asan or opt.lto or opt.protect:
+    if opt.cc_explicit or opt.emit_c or opt.asan or opt.lto:
         ret false
     end
     if opt.llvm_opt_set or opt.llvm_verify or opt.llvm_native_cpu or opt.llvm_fp_contract:
@@ -136,10 +136,10 @@ func native_auto_wanted(opt &: Dr): bool:
     if opt.emit_tokens_xml or opt.emit_ast_xml or opt.emit_symbol_xml:
         ret false
     end
-    if str.Len(opt.lib_kind) > 0 or opt.exports.Len() > 0 or opt.inputs.Len() > 1:
+    if str.Len(opt.lib_kind) > 0 and (opt.exports.Len() > 0 or opt.link_objects.Len() > 0):
         ret false
     end
-    if opt.link_objects.Len() > 0 or str.Len(opt.entry_symbol) > 0 or str.Len(
+    if opt.inputs.Len() > 1 or entry_exported(opt) or str.Len(opt.entry_symbol) > 0 or str.Len(
         opt.linker_script
     ) > 0:
         ret false
@@ -147,12 +147,16 @@ func native_auto_wanted(opt &: Dr): bool:
     if opt.ui_target == 1 and not opt.safe and lv.NativeAvailable():
         ret false
     end
-    pfiles := sm.PackageFiles(opt.input)
-    defer pfiles.Free()
-    if pfiles.Len() > 1:
-        ret false
-    end
     ret native_auto_target(opt.llvm_target)
+end
+
+func entry_exported(opt &: Dr): bool:
+    each spec in opt.exports:
+        if str.StartsWith(spec, "main:") or str.StartsWith(spec, "ریشه:"):
+            ret true
+        end
+    end
+    ret false
 end
 
 func native_linker(triple: str): str:
@@ -420,6 +424,9 @@ func native_link_builtin(lgr: lg.Logger, obj: str, exe: str, o: lv.Options, trip
     if g_icf:
         nl.SetIcf(l)
     end
+    if o.protect:
+        l.strip = true
+    end
     if dyn:
         nl.SetDynamic(l, musl_ld_name(arch))
         nl.AddInput(l, dir + "/Scrt1.o")
@@ -684,6 +691,9 @@ func native_link_macho_as(lgr: lg.Logger, obj: str, exe: str, o: lv.Options, ins
     if str.Len(install) > 0:
         nl.SetShared(l, install)
     end
+    if o.protect:
+        l.strip = true
+    end
     nl.SetMacosVersion(l, mac_version(o.target_triple))
     nl.AddInput(l, obj)
     each eo in o.extra_objects:
@@ -912,6 +922,9 @@ func native_link_glibc(lgr: lg.Logger, obj: str, exe: str, o: lv.Options, triple
     mut l := nl.New()
     if g_icf:
         nl.SetIcf(l)
+    end
+    if o.protect:
+        l.strip = true
     end
     nl.SetDynamic(l, "")
     nl.SetSysroot(l, glibc_sysroot(o))
@@ -1762,6 +1775,9 @@ func native_finish(lgr: lg.Logger, opt &: Dr, o: lv.Options, ll_src: str, ok: bo
     if rc != 0:
         ret opt.native_auto ? RC_LLVM_LINK_FAILED : rc
     end
+    if not is_dll:
+        protect_binary(lgr, opt, exe)
+    end
     lg.Log(lgr, lg.PH_DRIVER, lg.LOG_INFO, co.Format1(i18.Tr("wrote %s"), co.ArgStr(exe)))
     if is_dll:
         opt.built_path = exe
@@ -1894,8 +1910,8 @@ func native_lib_finish(
     prog: int
 ): int:
     if not ok:
-        lg.Log(lgr, lg.PH_DRIVER, lg.LOG_ERROR, why)
-        ret 1
+        lg.Log(lgr, lg.PH_DRIVER, opt.native_auto ? lg.LOG_INFO : lg.LOG_ERROR, why)
+        ret opt.native_auto ? RC_LLVM_UNSUPPORTED : 1
     end
     mut triple := o.target_triple
     if str.Len(triple) == 0:
@@ -1919,8 +1935,8 @@ func native_lib_finish(
     built := ng.Run(g, ll_src)
     pf.End(pf.TP_CODEGEN, _pt)
     if not built:
-        lg.Log(lgr, lg.PH_DRIVER, lg.LOG_ERROR, ng.Error(g))
-        ret 1
+        lg.Log(lgr, lg.PH_DRIVER, opt.native_auto ? lg.LOG_INFO : lg.LOG_ERROR, ng.Error(g))
+        ret opt.native_auto ? RC_LLVM_UNSUPPORTED : 1
     end
     mut stem := opt.lib_name
     if str.Len(stem) == 0:
@@ -1939,7 +1955,7 @@ func native_lib_finish(
         ret 2
     end
     if str.Equals(opt.lib_kind, "static") or win:
-        ret llvm_lib_finish(lgr, opt, obj, o.link_libs, a, prog, final, stem)
+        ret native_lib_rc(opt, llvm_lib_finish(lgr, opt, obj, o.link_libs, a, prog, final, stem))
     end
     _pl := pf.Begin(pf.TP_LINK, final)
     g_icf = opt.icf
@@ -1948,7 +1964,7 @@ func native_lib_finish(
     )
     pf.End(pf.TP_LINK, _pl)
     if rc == -1:
-        ret llvm_lib_finish(lgr, opt, obj, o.link_libs, a, prog, final, stem)
+        ret native_lib_rc(opt, llvm_lib_finish(lgr, opt, obj, o.link_libs, a, prog, final, stem))
     end
     if opt.keep_temp:
         lg.Log(lgr, lg.PH_DRIVER, lg.LOG_INFO, "kept native object: " + obj)
@@ -1956,7 +1972,14 @@ func native_lib_finish(
         _rm := os.Remove(obj)
     end
     if rc != 0:
-        ret rc
+        ret native_lib_rc(opt, rc)
     end
     ret lib_write_api(opt, a, prog, final, stem)
+end
+
+func native_lib_rc(opt &: Dr, rc: int): int:
+    if rc != 0 and opt.native_auto:
+        ret RC_LLVM_LINK_FAILED
+    end
+    ret rc
 end

@@ -26,7 +26,7 @@ does not cover (including `arm-linux-*` triples, whose LLVM baseline is ARMv6
 while the native backend needs ARMv7-A; name an `armv7` triple or pass
 `--backend=native`), with `--asan`, `--lto`, `--protect`, `-O<n>`, `--lib`,
 `--export`, `--emit-c`, `--cc`, `--link-object`,
-`--entry`, `--linker-script`, several input files or (with LLVM linked in)
+`--entry`, `--linker-script`, several input files, a package of several files or (with LLVM linked in)
 a `--release` native page app, and when the native backend cannot build a program.
 
 ## 🔢 Can a 32-bit machine use `i64` and `f64`? - Yes.

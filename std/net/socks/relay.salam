@@ -118,6 +118,13 @@ func _pump_thread(arg: void*):
     _pump_run(p, ((arg as i64) + (size(_Pump) as i64)) as i64*)
 end
 
+func _free_ips(ips &: Vector<str>):
+    repeat ips.Len() in i:
+        mem.Free(ips.Get(i) as void*)
+    end
+    ips.Free()
+end
+
 @en "Go"
 @fa "برو"
 pub func Go(fn: i64, arg: void*): bool:
@@ -157,46 +164,43 @@ end
 @en "DirectConnect"
 @fa "اتصال مستقیم"
 pub func DirectConnect(host: str, port: int, timeout_ms: int): Outbound:
-    mut o := Outbound {}
     c := tcp.DialTimeout(host, port, timeout_ms)
-    if not tcp.ConnOk(c):
-        o.ok = false
-        o.err = "cannot connect to " + host + ":" + str.FromInt(port as i64)
-        if rawsock.ResolveAny(host).Len() == 0:
-            o.code = RepHostUnreachable
-        else:
-            o.code = RepConnRefused
-        end
-        ret o
+    if tcp.ConnOk(c):
+        ret Outbound {
+            ok = true,
+            code = RepSucceeded,
+            stream = tunnel.TcpStream { conn = c }
+        }
     end
-    o.ok = true
-    o.code = RepSucceeded
-    o.stream = tunnel.TcpStream { conn = c }
-    ret o
+    resolved := rawsock.ResolveAny(host)
+    mut code := RepConnRefused
+    if resolved.Len() == 0:
+        code = RepHostUnreachable
+    else:
+        mem.Free(resolved as void*)
+    end
+    ret Outbound { code = code, err = "cannot connect to " + host + ":" + str.FromInt(port as i64) }
 end
 
 @en "PolicyConnect"
 @fa "اتصال با سیاست"
 pub func PolicyConnect(p: tunnel.DestPolicy, host: str, port: int, timeout_ms: int): Outbound:
-    mut o := Outbound {}
-    pl := tunnel.PolicyPlan(p, tunnel.NewAddr(host, port), true)
-    defer pl.ips.Free()
+    addr := tunnel.NewAddr(host, port)
+    pl := tunnel.PolicyPlan(p, addr, true)
+    if (addr.host as void*) != (host as void*): mem.Free(addr.host as void*) end
+    defer _free_ips(pl.ips)
     if not pl.allowed:
-        o.code = RepNotAllowed
-        o.err = pl.reason
-        ret o
+        ret Outbound { code = RepNotAllowed, err = pl.reason }
     end
     if pl.ips.Len() == 0:
-        o.code = RepHostUnreachable
-        o.err = "cannot resolve " + host
-        ret o
+        ret Outbound { code = RepHostUnreachable, err = "cannot resolve " + host }
     end
-    mut tries := 0
-    repeat pl.ips.Len() in i:
-        if tries < 4 and not o.ok:
-            tries++
-            o = DirectConnect(pl.ips[i], port, timeout_ms)
-        end
+    mut o := DirectConnect(pl.ips[0], port, timeout_ms)
+    mut tries := 1
+    until tries < 4 and tries < pl.ips.Len() and not o.ok:
+        mem.Free(o.err as void*)
+        o = DirectConnect(pl.ips[tries], port, timeout_ms)
+        tries++
     end
     ret o
 end

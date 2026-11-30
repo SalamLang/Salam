@@ -143,6 +143,11 @@ func _hdr_sort(h &: Headers):
     end
 end
 
+func _hdr_free(h &: Headers):
+    h.names.Free()
+    h.values.Free()
+end
+
 func _canon_value(v: str): str:
     mut out := v.Trim()
     until str.Contains(out, "  "):
@@ -168,13 +173,22 @@ func _canon_headers(h: Headers, signed &: str): str:
         nm := sorted.names.Get(k)
         str.BufAppend(block, nm)
         str.BufAppend(block, ":")
-        str.BufAppend(block, _canon_value(sorted.values.Get(k)))
+        raw := sorted.values.Get(k)
+        value := _canon_value(raw)
+        str.BufAppend(block, value)
+        if (value as void*) != (raw as void*) and value.Len() > 0:
+            mem.Free(value as void*)
+        end
         str.BufAppend(block, "\n")
         if k > 0: str.BufAppend(list, ";") end
         str.BufAppend(list, nm)
         k++
     end
     signed = str.BufStr(list)
+    repeat sorted.names.Len() in n:
+        mem.Free(sorted.names.Get(n) as void*)
+    end
+    _hdr_free(sorted)
     ret str.BufStr(block)
 end
 
@@ -197,6 +211,11 @@ func _canon_query(q: Headers): str:
         str.BufAppend(sb, enc.values.Get(k))
         k++
     end
+    repeat enc.names.Len() in n:
+        mem.Free(enc.names.Get(n) as void*)
+        mem.Free(enc.values.Get(n) as void*)
+    end
+    _hdr_free(enc)
     ret str.BufStr(sb)
 end
 
@@ -333,25 +352,28 @@ func _dispatch(
     at: i64
 ): http.RawResponse:
     amz_date := AmzDate(at)
-    signed_set := _signing_set(cfg, extra, host, amz_date, payload_hash)
+    defer mem.Free(amz_date as void*)
+    mut signed_set := _signing_set(cfg, extra, host, amz_date, payload_hash)
+    defer _hdr_free(signed_set)
     if cfg.anonymous:
-        ret http.SendRawTimeout(
-            ep,
-            _head_block(method, path, query, "", signed_set, body_len),
-            body,
-            body_len,
-            cfg.timeout_ms
-        )
+        plain := _head_block(method, path, query, "", signed_set, body_len)
+        defer mem.Free(plain as void*)
+        ret http.SendRawTimeout(ep, plain, body, body_len, cfg.timeout_ms)
     end
     mut signed_names := ""
     canonical := _canon_headers(signed_set, signed_names)
     s := SignRequest(
         cfg, method, path, query, canonical, signed_names, payload_hash, at
     )
+    mem.Free(canonical as void*)
+    mem.Free(signed_names as void*)
     if not s.ok: ret http.RawResponse { error = "the request could not be signed" } end
     head := _head_block(
         method, path, query, s.authorization, signed_set, body_len
     )
+    mem.Free(s.authorization as void*)
+    mem.Free(s.amz_date as void*)
+    defer mem.Free(head as void*)
     ret http.SendRawTimeout(ep, head, body, body_len, cfg.timeout_ms)
 end
 
@@ -361,13 +383,15 @@ func _send_once(cfg: Config, r: Request, at: i64): http.RawResponse:
         ret http.RawResponse { error = "the endpoint could not be parsed: " + cfg.endpoint }
     end
     bucket := _bucket_of(cfg, r)
+    query := _canon_query(r.query)
+    defer mem.Free(query as void*)
     ret _dispatch(
         cfg,
         ep,
         r.method,
         _wire_host(cfg, ep, bucket),
         _wire_path(cfg, bucket, r.key),
-        _canon_query(r.query),
+        query,
         r.headers,
         r.body,
         r.body_len,

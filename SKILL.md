@@ -2275,7 +2275,8 @@ sync.Lock(lock)  /* critical section */  sync.Unlock(lock)
 sync.Wait(wg)  sync.Destroy(lock)  sync.DestroyWaitGroup(wg)
 ```
 
-`go work(x)` (Persian `برو کار(x)`, needs `import pool`) runs the call as a
+`go work(x)` (Persian `برو کار(x)`; the main file imports `pool` by itself,
+other packages and included files still need `import pool`) runs the call as a
 task on a shared bounded pool; arguments are evaluated when `go` runs;
 `pool.GoWait()` waits. Prefer it to `spawn` for many small jobs. `go` is a
 contextual keyword, so a variable named `go` still works. For results and

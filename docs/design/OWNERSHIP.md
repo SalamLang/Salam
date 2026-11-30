@@ -163,10 +163,25 @@ leaves out. So that the method is always safe to call, the compiler stores a
 private heap copy in an owned field whenever the value is not already a new
 string: a literal, the declared default, a parameter or another variable. A
 string that is already new (a concatenation or a call that returns a fresh
-string) is stored as it is. `str` is never null, so the method needs no check
-before it frees a field. Assigning to an owned field does not free the old
-value; free it first. Struct literals in global initializers and in field
-defaults are not rewritten, so do not call a freeing method on those.
+string) is stored as it is. The same happens to struct literals in global
+initializers, to field defaults and to literals nested inside field defaults,
+also with `--ownership=off`. Because the field gets its own copy, a function
+that only stores a parameter there does not keep it, so the caller still frees
+the temporary it passed. `str` is never null, so the method needs no check
+before it frees a field.
+
+Assigning to an owned field does not free the old value; free it first. E250
+reports the assignment when the leak is certain: the same block earlier built
+the local struct with that field, or assigned the field, and nothing in between
+frees it, stores it, calls a method on the struct or uses the struct as a
+whole. A local `Vector` or `HashMap` that receives such structs is reported when
+the function only fills it, reads fields of its elements and frees the
+container itself, because that never frees the elements' strings.
+
+Both checks stay silent when they cannot be sure. They do not follow fields
+assigned inside a method or through a pointer, a value given before the block
+that holds the assignment, or containers that are iterated, passed on or whose
+elements are bound to a name.
 
 `--ownership=off|on|warn|error` picks the mode; `error` is the default since
 2026-11-20, so every memory issue stops the build. The four checks that are

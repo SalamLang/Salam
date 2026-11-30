@@ -202,4 +202,5 @@ echo "== --entry and --linker-script on a hosted target"
 ./hosted
 "$salam" build main.salam --backend=native --entry=_start --force -o hostednative --no-color 2>&1 | grep -v "^\["
 ./hostednative
-"$salam" llvm main.salam --entry=_start -o hosted.ll --no-color 2>&1 | grep -v "^\["
+"$salam" llvm main.salam --entry=_start -o hosted.ll --no-color >build.log 2>&1 || echo "salam llvm failed"
+grep -v "^\[" build.log

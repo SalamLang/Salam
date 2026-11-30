@@ -32,6 +32,9 @@ const _SRV_POLL_MS := 20
 const _SRV_MAX_ROUNDS := 4000000
 const _SRV_DEFAULT_VERSION := "SSH-2.0-SalamServer_1.0"
 const _SRV_STREAM_WINDOW := 2097152
+const _SRV_PIPE_CHUNK := 4096
+const _SRV_SMALL_CHUNK := 512
+const _SRV_FEED_LIMIT := 65536
 
 @en "ServerUser"
 @fa "کاربر کارساز"
@@ -154,6 +157,10 @@ struct SrvChannel:
     pub cols: int = 80
     pub term: str = ""
     pub pending: Buf = Buf {}
+    pub defer_credit: bool = false
+    pub consumed: int = 0
+    pub resized: bool = false
+    pub dead: bool = false
 end
 
 func _srv_clean_virtual(path: str): str:
@@ -1050,47 +1057,121 @@ func _srv_window_credit(sess &: SrvSession, ch &: SrvChannel, n: int):
     FreeBuf(m)
 end
 
-func _srv_relay_window(sess &: SrvSession, ch &: SrvChannel): bool:
-    mut pkt := _srv_read_packet(sess, 0)
-    if pkt.bad:
-        FreeBuf(pkt)
-        ret false
+func _srv_data_consumed(sess &: SrvSession, ch &: SrvChannel, n: int):
+    ch.consumed += n
+    if ch.consumed < _SRV_STREAM_WINDOW / 2:
+        ret
     end
-    mut r := ReaderFromBuf(pkt)
-    mtype := RGetByte(r)
+    mut m := NewBuf(16)
+    BufPutByte(m, SSH_MSG_CHANNEL_WINDOW_ADJUST)
+    BufPutUint32(m, ch.remote_id)
+    BufPutUint32(m, ch.consumed as u32)
+    _sent := _packet_send(sess.ps, m)
+    FreeBuf(m)
+    ch.consumed = 0
+end
+
+func _srv_request_failure(sess &: SrvSession):
+    mut m := NewBuf(1)
+    BufPutByte(m, SSH_MSG_REQUEST_FAILURE)
+    _sent := _packet_send(sess.ps, m)
+    FreeBuf(m)
+end
+
+func _srv_relay_message(sess &: SrvSession, ch &: SrvChannel, r &: Reader, mtype: int):
+    if mtype == SSH_MSG_CHANNEL_OPEN:
+        _ctype := RGetStringAsStr(r)
+        sender := RGetUint32(r)
+        if not r.bad:
+            _srv_send_open_failure(
+                sess,
+                sender,
+                SSH_OPEN_ADMINISTRATIVELY_PROHIBITED,
+                "only one session channel is supported"
+            )
+        end
+        ret
+    end
+    if mtype == SSH_MSG_GLOBAL_REQUEST:
+        _name := RGetStringAsStr(r)
+        if RGetBool(r) and not r.bad:
+            _srv_request_failure(sess)
+        end
+        ret
+    end
+    if mtype == SSH_MSG_DISCONNECT:
+        ch.closed = true
+        ch.dead = true
+        ret
+    end
+    if mtype < SSH_MSG_CHANNEL_WINDOW_ADJUST or mtype > SSH_MSG_CHANNEL_REQUEST:
+        ret
+    end
+    cid := RGetUint32(r)
+    if r.bad or cid != (ch.id as u32):
+        ret
+    end
     if mtype == SSH_MSG_CHANNEL_WINDOW_ADJUST:
-        _cid := RGetUint32(r)
         add := RGetUint32(r)
         if not r.bad:
             ch.peer_window += add
         end
     else if mtype == SSH_MSG_CHANNEL_DATA:
-        _cid := RGetUint32(r)
         data := RGetStringView(r)
         if not r.bad:
             BufPutBytes(ch.pending, data.p, data.len)
-            _srv_window_credit(sess, ch, data.len)
+            if not ch.defer_credit:
+                _srv_window_credit(sess, ch, data.len)
+            end
         end
     else if mtype == SSH_MSG_CHANNEL_EXTENDED_DATA:
-        _cid := RGetUint32(r)
         _dtype := RGetUint32(r)
         data := RGetStringView(r)
         if not r.bad:
-            _srv_window_credit(sess, ch, data.len)
+            if ch.defer_credit:
+                _srv_data_consumed(sess, ch, data.len)
+            else:
+                _srv_window_credit(sess, ch, data.len)
+            end
         end
     else if mtype == SSH_MSG_CHANNEL_EOF:
         ch.eof_in = true
     else if mtype == SSH_MSG_CHANNEL_CLOSE:
         ch.closed = true
+    else if mtype == SSH_MSG_CHANNEL_REQUEST:
+        reqtype := RGetStringAsStr(r)
+        want := RGetBool(r)
+        if str.Equals(reqtype, "window-change"):
+            cols := RGetUint32(r) as int
+            rows := RGetUint32(r) as int
+            if not r.bad and cols > 0 and rows > 0:
+                ch.cols = cols
+                ch.rows = rows
+                ch.resized = true
+            end
+            if want:
+                _srv_chan_success(sess, ch)
+            end
+        else:
+            if want:
+                _srv_chan_failure(sess, ch)
+            end
+        end
+    end
+end
+
+func _srv_relay_window(sess &: SrvSession, ch &: SrvChannel): bool:
+    mut pkt := _srv_read_packet(sess, 0)
+    if pkt.bad:
         FreeBuf(pkt)
-        ret false
-    else if mtype == SSH_MSG_DISCONNECT:
-        ch.closed = true
-        FreeBuf(pkt)
+        ch.dead = true
         ret false
     end
+    mut r := ReaderFromBuf(pkt)
+    mtype := RGetByte(r)
+    _srv_relay_message(sess, ch, r, mtype)
     FreeBuf(pkt)
-    ret true
+    ret not ch.closed
 end
 
 func _srv_send_data(sess &: SrvSession, ch &: SrvChannel, p: void*, n: int, ext: bool): bool:
@@ -1178,66 +1259,60 @@ func _srv_send_exit(sess &: SrvSession, ch &: SrvChannel, code: int):
     _srv_send_close(sess, ch)
 end
 
-func _srv_relay_packet(sess &: SrvSession, ch &: SrvChannel, child &: process.Child): bool:
-    mut pkt := _srv_read_packet(sess, 0)
-    if pkt.bad:
-        FreeBuf(pkt)
-        ret false
+func _srv_feed_child(sess &: SrvSession, ch &: SrvChannel, child &: process.Child):
+    if child.h_in < 0:
+        n := ch.pending.len
+        ch.pending.len = 0
+        if n > 0:
+            _srv_data_consumed(sess, ch, n)
+        end
+        ret
     end
-    mut r := ReaderFromBuf(pkt)
-    mtype := RGetByte(r)
-    if mtype == SSH_MSG_CHANNEL_DATA:
-        _cid := RGetUint32(r)
-        data := RGetStringView(r)
-        if not r.bad:
-            _wrote := child.WriteBytes(data.p, data.len)
-            _srv_window_credit(sess, ch, data.len)
+    mut step := _SRV_PIPE_CHUNK
+    if SALAM_OS_MAC or SALAM_OS_BSD or child.h_in == child.h_out:
+        step = _SRV_SMALL_CHUNK
+    end
+    sink := rawsock.FromFd(child.h_in)
+    mut off := 0
+    mut broken := false
+    until off < ch.pending.len and off < _SRV_FEED_LIMIT and not broken:
+        if not rawsock.WaitWritable(sink, 0):
+            break
         end
-    else if mtype == SSH_MSG_CHANNEL_EXTENDED_DATA:
-        _cid := RGetUint32(r)
-        _dtype := RGetUint32(r)
-        data := RGetStringView(r)
-        if not r.bad:
-            _srv_window_credit(sess, ch, data.len)
+        mut n := ch.pending.len - off
+        if n > step:
+            n = step
         end
-    else if mtype == SSH_MSG_CHANNEL_WINDOW_ADJUST:
-        _cid := RGetUint32(r)
-        add := RGetUint32(r)
-        if not r.bad:
-            ch.peer_window += add
-        end
-    else if mtype == SSH_MSG_CHANNEL_EOF:
-        ch.eof_in = true
-        child.CloseStdin()
-    else if mtype == SSH_MSG_CHANNEL_CLOSE:
-        ch.closed = true
-        FreeBuf(pkt)
-        ret false
-    else if mtype == SSH_MSG_CHANNEL_REQUEST:
-        _cid := RGetUint32(r)
-        reqtype := RGetStringAsStr(r)
-        want := RGetBool(r)
-        if str.Equals(reqtype, "window-change"):
-            cols := RGetUint32(r) as int
-            rows := RGetUint32(r) as int
-            if child.h_out >= 0:
-                _resized := pty.Resize(child, rows, cols)
-            end
-            if want:
-                _srv_chan_success(sess, ch)
-            end
+        if child.WriteBytes((ch.pending.p as i64 + off) as void*, n):
+            off += n
         else:
-            if want:
-                _srv_chan_failure(sess, ch)
-            end
+            broken = true
         end
-    else if mtype == SSH_MSG_DISCONNECT:
-        ch.closed = true
-        FreeBuf(pkt)
-        ret false
     end
-    FreeBuf(pkt)
-    ret true
+    if broken:
+        off = ch.pending.len
+        if child.h_in != child.h_out:
+            child.CloseStdin()
+        end
+    end
+    if off > 0:
+        _buf_consume_front(ch.pending, off)
+        _srv_data_consumed(sess, ch, off)
+    end
+end
+
+func _srv_forward_output(
+    sess &: SrvSession, ch &: SrvChannel, child &: process.Child, ext: bool, eof &: bool
+): bool:
+    chunk := ext ? child.ReadErrAvailable(0) : child.ReadAvailable(0)
+    got := chunk.len > 0
+    if got:
+        _sent := _srv_send_data(sess, ch, chunk.data as void*, chunk.len, ext)
+    else if chunk.eof:
+        eof = true
+    end
+    chunk.Free()
+    ret got
 end
 
 func _srv_relay_process(
@@ -1254,79 +1329,84 @@ func _srv_relay_process(
         _srv_send_exit(sess, ch, 127)
         ret false
     end
+    ch.defer_credit = true
+    ch.consumed = -ch.pending.len
     mut out_done := false
     mut err_done := child.h_err < 0
+    mut input_closed := false
     mut running := true
+    mut busy := false
     mut rounds := 0
     until running and rounds < _SRV_MAX_ROUNDS:
         rounds++
+        mut wait_ms := _SRV_POLL_MS
+        if busy:
+            wait_ms = 0
+        else if ch.pending.len > 0:
+            wait_ms = 1
+        end
+        busy = false
         mut mask := 0
         if not ch.closed:
-            if child.h_out >= 0:
-                mask = rawsock.WaitReadable2(
-                    sess.ps.sock, rawsock.FromFd(child.h_out), _SRV_POLL_MS
-                )
+            if child.h_out >= 0 and not out_done:
+                mask = rawsock.WaitReadable2(sess.ps.sock, rawsock.FromFd(child.h_out), wait_ms)
             else:
-                mask = 1
+                mask = rawsock.WaitReadable(sess.ps.sock, wait_ms) ? 1 : 0
+                mask |= 2
             end
         end
         if (mask & 1) != 0:
-            if not _srv_relay_packet(sess, ch, child):
+            if not _srv_relay_window(sess, ch):
                 running = false
                 continue
             end
+            busy = true
+        end
+        if ch.resized:
+            ch.resized = false
+            if child.h_out >= 0:
+                _resized := pty.Resize(child, ch.rows, ch.cols)
+            end
+        end
+        if ch.pending.len > 0:
+            before := ch.pending.len
+            _srv_feed_child(sess, ch, child)
+            if ch.pending.len < before:
+                busy = true
+            end
+        end
+        if ch.eof_in and ch.pending.len == 0 and not input_closed:
+            child.CloseStdin()
+            input_closed = true
         end
         if (mask & 2) != 0 and not out_done:
-            chunk := child.ReadAvailable(0)
-            if chunk.len > 0:
-                _sent := _srv_send_data(sess, ch, chunk.data as void*, chunk.len, false)
-                chunk.Free()
-            else if chunk.eof:
-                out_done = true
+            if _srv_forward_output(sess, ch, child, false, out_done):
+                busy = true
             end
         end
         if not err_done:
-            echunk := child.ReadErrAvailable(0)
-            if echunk.len > 0:
-                _sent := _srv_send_data(sess, ch, echunk.data as void*, echunk.len, true)
-                echunk.Free()
-            else if echunk.eof:
-                err_done = true
+            if _srv_forward_output(sess, ch, child, true, err_done):
+                busy = true
             end
+        end
+        if busy:
+            rounds = 0
         end
         _status := child.Wait(0)
         if child.finished:
             mut guard := 0
-            until guard < 1024:
-                d := child.ReadAvailable(0)
-                if d.len > 0:
-                    _sent := _srv_send_data(sess, ch, d.data as void*, d.len, false)
-                    d.Free()
-                    guard++
-                    continue
-                end
-                if d.eof:
-                    out_done = true
-                end
-                break
+            until guard < 1024 and _srv_forward_output(sess, ch, child, false, out_done):
+                guard++
             end
             guard = 0
-            until guard < 1024:
-                d := child.ReadErrAvailable(0)
-                if d.len > 0:
-                    _sent := _srv_send_data(sess, ch, d.data as void*, d.len, true)
-                    d.Free()
-                    guard++
-                    continue
-                end
-                if d.eof:
-                    err_done = true
-                end
-                break
+            until guard < 1024 and _srv_forward_output(sess, ch, child, true, err_done):
+                guard++
             end
             running = false
         end
     end
+    ch.defer_credit = false
+    ch.pending.len = 0
     code := child.status.ReturnCode()
     child.Close()
     _srv_send_exit(sess, ch, code)
@@ -1400,11 +1480,16 @@ func _srv_handle_open(sess &: SrvSession, ch &: SrvChannel, r &: Reader, next_id
     ch.close_sent = false
     ch.window = _SRV_STREAM_WINDOW as u32
     ch.pending.len = 0
+    ch.term = ""
+    ch.rows = 24
+    ch.cols = 80
+    ch.defer_credit = false
+    ch.consumed = 0
+    ch.resized = false
     _srv_send_open_confirm(sess, ch)
 end
 
 func _srv_handle_request(sess &: SrvSession, ch &: SrvChannel, r &: Reader, cfg: ServerConfig): bool:
-    _cid := RGetUint32(r)
     reqtype := RGetStringAsStr(r)
     want := RGetBool(r)
     if r.bad or not ch.open:
@@ -1497,8 +1582,7 @@ func _srv_handle_request(sess &: SrvSession, ch &: SrvChannel, r &: Reader, cfg:
             end
             _sftpserver_run(sess, ch)
             ch.open = false
-            _srv_send_eof(sess, ch)
-            _srv_send_close(sess, ch)
+            _srv_send_exit(sess, ch, 0)
         else:
             if want:
                 _srv_chan_failure(sess, ch)
@@ -1576,46 +1660,27 @@ func _srv_channel_loop(sess &: SrvSession, cfg: ServerConfig): bool:
         mut r := ReaderFromBuf(pkt)
         mtype := RGetByte(r)
         if mtype == SSH_MSG_CHANNEL_OPEN:
+            was_open := ch.open
             _srv_handle_open(sess, ch, r, next_id)
-            next_id++
+            if not was_open and ch.open:
+                next_id++
+            end
         else if mtype == SSH_MSG_CHANNEL_REQUEST:
-            alive = _srv_handle_request(sess, ch, r, cfg)
-        else if mtype == SSH_MSG_CHANNEL_DATA:
-            _cid := RGetUint32(r)
-            data := RGetStringView(r)
-            if not r.bad:
-                BufPutBytes(ch.pending, data.p, data.len)
-                _srv_window_credit(sess, ch, data.len)
+            cid := RGetUint32(r)
+            if cid == (ch.id as u32):
+                _handled := _srv_handle_request(sess, ch, r, cfg)
             end
-        else if mtype == SSH_MSG_CHANNEL_EXTENDED_DATA:
-            _cid := RGetUint32(r)
-            _dtype := RGetUint32(r)
-            data := RGetStringView(r)
-            if not r.bad:
-                _srv_window_credit(sess, ch, data.len)
-            end
-        else if mtype == SSH_MSG_CHANNEL_WINDOW_ADJUST:
-            _cid := RGetUint32(r)
-            add := RGetUint32(r)
-            if not r.bad:
-                ch.peer_window += add
-            end
-        else if mtype == SSH_MSG_CHANNEL_EOF:
-            ch.eof_in = true
         else if mtype == SSH_MSG_CHANNEL_CLOSE:
-            ch.closed = true
-            _srv_send_close(sess, ch)
-            alive = false
-        else if mtype == SSH_MSG_GLOBAL_REQUEST:
-            _name := RGetStringAsStr(r)
-            want_reply := RGetBool(r)
-            if want_reply:
-                mut m := NewBuf(1)
-                BufPutByte(m, SSH_MSG_REQUEST_FAILURE)
-                _sent := _packet_send(sess.ps, m)
-                FreeBuf(m)
+            cid := RGetUint32(r)
+            if cid == (ch.id as u32) and ch.open:
+                ch.closed = true
+                _srv_send_close(sess, ch)
+                ch.open = false
             end
-        else if mtype == SSH_MSG_DISCONNECT:
+        else:
+            _srv_relay_message(sess, ch, r, mtype)
+        end
+        if ch.dead:
             alive = false
         end
         FreeBuf(pkt)

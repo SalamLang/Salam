@@ -100,6 +100,12 @@ fi
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 
+# The stage 1 compiler is run by this path, so a bare name must not go to PATH.
+case $OUT in
+/* | [A-Za-z]:*) ;;
+*) OUT=$(pwd)/$OUT ;;
+esac
+
 export SALAM_STD="$ROOT/std"
 
 set --

@@ -412,7 +412,9 @@ page apps, `--linker=system`, `--no-pkg-cache` and `SALAM_PKG_CACHE=0`
 compile the whole program as one module, as do `--emit-asm` and any
 `SALAM_NG_*` variable with the native backend, and `--verify-ir` and
 `--native-cpu` with LLVM. So does any build whose split or cached link fails. A cached link that fails
-stores nothing and removes the entries it used.
+stores nothing and removes the entries it used. The cache
+keeps at most 2048 MB of objects and drops the oldest ones past that
+(`SALAM_PKG_CACHE_MAX_MB` sets the limit, 0 removes it).
 `--force` recompiles the package objects, and `salam deps clean-build` removes
 them. `--keep-temp` keeps the objects of one build.
 

@@ -326,6 +326,25 @@ summary broken
 native broken
 summary broken
 
+echo "== the size limit drops old objects"
+objects() { find "$SALAM_CACHE" -name '*.o' | wc -l | tr -d ' '; }
+before=$(objects)
+export SALAM_PKG_CACHE_MAX_MB=0
+native two --force
+[ "$(objects)" -ge "$before" ] && echo "no limit keeps every object"
+export SALAM_PKG_CACHE_MAX_MB=junk
+native two --force
+[ "$(objects)" -ge "$before" ] && echo "a bad limit keeps the default"
+stale="$SALAM_CACHE/salam/pkgcache/stale"
+head -c 2000000 /dev/zero >"$stale.o"
+echo sum >"$stale.sum"
+touch -t 200001010000 "$stale.o"
+export SALAM_PKG_CACHE_MAX_MB=1
+native two --force
+[ ! -e "$stale.o" ] && [ ! -e "$stale.sum" ] && echo "old objects dropped"
+[ "$(objects)" -ge "$before" ] && echo "new objects kept"
+unset SALAM_PKG_CACHE_MAX_MB
+run two | head -n 1
 echo "== unusable cache"
 echo file >"$work/not-a-dir"
 prog five

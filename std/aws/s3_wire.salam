@@ -95,9 +95,13 @@ end
 
 func _hdr_find(h: Headers, name: str): int:
     lower := name.Lower()
+    defer mem.Free(lower as void*)
     mut i := 0
     until i < h.names.Len():
-        if h.names.Get(i).Lower() == lower: ret i end
+        other := h.names.Get(i).Lower()
+        hit := other == lower
+        mem.Free(other as void*)
+        if hit: ret i end
         i++
     end
     ret -1
@@ -229,15 +233,17 @@ func _wire_host(cfg: Config, ep: http.Endpoint, bucket: str): str:
     mut host := ep.host
     if bucket.Len() > 0 and not cfg.path_style: host = bucket + "." + ep.host end
     if (ep.secure and ep.port != 443) or (not ep.secure and ep.port != 80):
-        host = host + ":" + ep.port
+        with_port := host + ":" + ep.port
+        if (host as void*) != (ep.host as void*): mem.Free(host as void*) end
+        host = with_port
     end
     ret host
 end
 
 func _wire_path(cfg: Config, bucket: str, key: str): str:
-    if bucket.Len() == 0: ret "/" end
+    if bucket.Len() == 0: ret str.Clone("/") end
     if not cfg.path_style:
-        if key.Len() == 0: ret "/" end
+        if key.Len() == 0: ret str.Clone("/") end
         ret EncodeKey(key)
     end
     if key.Len() == 0: ret "/" + bucket end
@@ -385,19 +391,15 @@ func _send_once(cfg: Config, r: Request, at: i64): http.RawResponse:
     bucket := _bucket_of(cfg, r)
     query := _canon_query(r.query)
     defer mem.Free(query as void*)
-    ret _dispatch(
-        cfg,
-        ep,
-        r.method,
-        _wire_host(cfg, ep, bucket),
-        _wire_path(cfg, bucket, r.key),
-        query,
-        r.headers,
-        r.body,
-        r.body_len,
-        _payload_hash(r),
-        at
+    host := _wire_host(cfg, ep, bucket)
+    path := _wire_path(cfg, bucket, r.key)
+    raw := _dispatch(
+        cfg, ep, r.method, host, path, query, r.headers, r.body, r.body_len, _payload_hash(r), at
     )
+    if (host as void*) != (ep.host as void*): mem.Free(host as void*) end
+    mem.Free(path as void*)
+    mem.Free(ep.host as void*)
+    ret raw
 end
 
 func _do_raw(cfg: Config, r: Request): http.RawResponse:

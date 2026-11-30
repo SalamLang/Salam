@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"log"
 	"net/http"
@@ -9,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -111,6 +113,21 @@ func buildArgs(req runRequest, srcPath string) []string {
 	}
 	if req.Engine == engineLLVM {
 		return []string{engineLLVM, srcPath, "--jit", lang, "--log-level=warn"}
+	}
+	return interpretArgs(hasGenerator(), srcPath, lang)
+}
+
+var hasGenerator = sync.OnceValue(func() bool {
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
+	defer cancel()
+	// #nosec G204 -- salamBin comes from the server's own configuration.
+	out, err := exec.CommandContext(ctx, salamBin, "help").Output()
+	return err != nil || bytes.Contains(out, []byte("--generator="))
+})
+
+func interpretArgs(generator bool, srcPath, lang string) []string {
+	if generator {
+		return []string{"run", srcPath, "--generator=vm", lang, "--log-level=warn"}
 	}
 	return []string{"exec", srcPath, lang, "--log-level=warn"}
 }

@@ -15,7 +15,11 @@ if !exists('g:salam_lang')
 endif
 
 if !exists('g:salam_run_command')
-  let g:salam_run_command = 'exec'
+  let g:salam_run_command = 'run'
+endif
+
+if !exists('g:salam_generator')
+  let g:salam_generator = 'auto'
 endif
 
 if !exists('g:salam_format_indent')

@@ -159,9 +159,11 @@ for section in $SECTIONS; do
             rc=0
             case "$BACKEND" in
             exec)
+                interp=--generator=vm
+                [ "${SALAM_VM:-}" = 0 ] && interp=--generator=tree
                 exec 3>&2 2>/dev/null
                 # shellcheck disable=SC2086
-                (timeout "${SALAM_SWEEP_TIMEOUT:-150}" "$SALAM_BIN" exec "$ROOT/$f" $defs \
+                (timeout "${SALAM_SWEEP_TIMEOUT:-150}" "$SALAM_BIN" run "$ROOT/$f" "$interp" $defs \
                     --no-color --log-level=error --lang="$lang" </dev/null 2>&1 3>&-) >"$WORK/run.out"
                 rc=$?
                 exec 2>&3 3>&-

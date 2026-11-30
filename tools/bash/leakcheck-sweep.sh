@@ -97,8 +97,8 @@ try lto "$SALAM_BIN" build hello.salam --output=t9 $CCPICK --release --lto
 try export-override "$SALAM_BIN" build hello.salam --output=t10 $CCPICK --export=main:salam_entry
 # shellcheck disable=SC2086
 try export-bad-spec "$SALAM_BIN" build hello.salam --output=t11 $CCPICK --export=NoColon
-try exec-timeout "$SALAM_BIN" exec hello.salam --timeout=3000
-try exec-timeout-bad "$SALAM_BIN" exec hello.salam --timeout=nope
+try exec-timeout "$SALAM_BIN" run hello.salam --generator=vm --timeout=3000
+try exec-timeout-bad "$SALAM_BIN" run hello.salam --generator=vm --timeout=nope
 
 try js "$SALAM_BIN" build hello.salam --platform=js --output=a.js
 try js-html "$SALAM_BIN" build hello.salam --platform=js --output=a.html

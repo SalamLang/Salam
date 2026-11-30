@@ -141,6 +141,13 @@ struct SrvSession:
     pub home: str = "/"
     pub shell: str = "/bin/sh"
     pub authorized: bool = false
+    pub next_id: int = 0
+    pub nested: bool = false
+    pub parked_id: int = 0
+    pub parked_data: Buf = Buf {}
+    pub parked_window: u32 = 0 as u32
+    pub parked_eof: bool = false
+    pub parked_closed: bool = false
 end
 
 struct SrvChannel:
@@ -161,6 +168,7 @@ struct SrvChannel:
     pub consumed: int = 0
     pub resized: bool = false
     pub dead: bool = false
+    pub sftp: bool = false
 end
 
 func _srv_clean_virtual(path: str): str:
@@ -1048,7 +1056,7 @@ func _srv_window_credit(sess &: SrvSession, ch &: SrvChannel, n: int):
         ret
     end
     add := (_SRV_STREAM_WINDOW as u32) - ch.window + (n as u32)
-    ch.window += add
+    ch.window = _SRV_STREAM_WINDOW as u32
     mut m := NewBuf(16)
     BufPutByte(m, SSH_MSG_CHANNEL_WINDOW_ADJUST)
     BufPutUint32(m, ch.remote_id)
@@ -1080,9 +1088,16 @@ end
 
 func _srv_relay_message(sess &: SrvSession, ch &: SrvChannel, r &: Reader, mtype: int):
     if mtype == SSH_MSG_CHANNEL_OPEN:
-        _ctype := RGetStringAsStr(r)
+        ctype := RGetStringAsStr(r)
         sender := RGetUint32(r)
-        if not r.bad:
+        win := RGetUint32(r)
+        maxp := RGetUint32(r)
+        if r.bad:
+            ret
+        end
+        if str.Equals(ctype, "session") and ch.sftp and not sess.nested:
+            _srv_nested_session(sess, ch, sender, win, maxp)
+        else:
             _srv_send_open_failure(
                 sess,
                 sender,
@@ -1108,7 +1123,13 @@ func _srv_relay_message(sess &: SrvSession, ch &: SrvChannel, r &: Reader, mtype
         ret
     end
     cid := RGetUint32(r)
-    if r.bad or cid != (ch.id as u32):
+    if r.bad:
+        ret
+    end
+    if cid != (ch.id as u32):
+        if sess.nested and cid == (sess.parked_id as u32):
+            _srv_park_message(sess, r, mtype)
+        end
         ret
     end
     if mtype == SSH_MSG_CHANNEL_WINDOW_ADJUST:
@@ -1158,6 +1179,103 @@ func _srv_relay_message(sess &: SrvSession, ch &: SrvChannel, r &: Reader, mtype
             end
         end
     end
+end
+
+func _srv_park_message(sess &: SrvSession, r &: Reader, mtype: int):
+    if mtype == SSH_MSG_CHANNEL_WINDOW_ADJUST:
+        add := RGetUint32(r)
+        if not r.bad:
+            sess.parked_window += add
+        end
+    else if mtype == SSH_MSG_CHANNEL_DATA:
+        data := RGetStringView(r)
+        if not r.bad:
+            BufPutBytes(sess.parked_data, data.p, data.len)
+        end
+    else if mtype == SSH_MSG_CHANNEL_EOF:
+        sess.parked_eof = true
+    else if mtype == SSH_MSG_CHANNEL_CLOSE:
+        sess.parked_closed = true
+    end
+end
+
+func _srv_nested_session(
+    sess &: SrvSession, outer &: SrvChannel, sender: u32, win: u32, maxp: u32
+):
+    mut inner := SrvChannel {}
+    inner.pending = NewBuf(256)
+    _srv_accept_channel(sess, inner, sender, win, maxp)
+    sess.nested = true
+    sess.parked_id = outer.id
+    sess.parked_data = NewBuf(64)
+    sess.parked_window = 0 as u32
+    sess.parked_eof = false
+    sess.parked_closed = false
+    mut rounds := 0
+    until inner.open and not inner.dead and rounds < _SRV_MAX_ROUNDS:
+        rounds++
+        _srv_serve_packet(sess, inner)
+    end
+    sess.nested = false
+    outer.peer_window += sess.parked_window
+    if sess.parked_data.len > 0:
+        BufPutBytes(outer.pending, sess.parked_data.p, sess.parked_data.len)
+        _srv_window_credit(sess, outer, sess.parked_data.len)
+    end
+    if sess.parked_eof:
+        outer.eof_in = true
+    end
+    if sess.parked_closed:
+        outer.closed = true
+    end
+    if inner.dead:
+        outer.dead = true
+        outer.closed = true
+    end
+    FreeBuf(sess.parked_data)
+    FreeBuf(inner.pending)
+end
+
+func _srv_serve_packet(sess &: SrvSession, ch &: SrvChannel):
+    mut pkt := _srv_read_packet(sess, 0)
+    if pkt.bad:
+        FreeBuf(pkt)
+        ch.dead = true
+        ret
+    end
+    mut r := ReaderFromBuf(pkt)
+    mtype := RGetByte(r)
+    mut peek := r
+    cid := RGetUint32(peek)
+    own := not peek.bad and cid == (ch.id as u32)
+    if mtype == SSH_MSG_CHANNEL_OPEN and not ch.open and not sess.nested:
+        _ctype := RGetStringAsStr(r)
+        sender := RGetUint32(r)
+        win := RGetUint32(r)
+        maxp := RGetUint32(r)
+        if not r.bad and str.Equals(_ctype, "session"):
+            _srv_accept_channel(sess, ch, sender, win, maxp)
+        else if not r.bad:
+            _srv_send_open_failure(
+                sess,
+                sender,
+                SSH_OPEN_ADMINISTRATIVELY_PROHIBITED,
+                "only session channels are supported"
+            )
+        end
+    else if mtype == SSH_MSG_CHANNEL_REQUEST and own:
+        _cid := RGetUint32(r)
+        _handled := _srv_handle_request(sess, ch, r, sess.cfg)
+    else if mtype == SSH_MSG_CHANNEL_CLOSE and own:
+        if ch.open:
+            ch.closed = true
+            _srv_send_close(sess, ch)
+            ch.open = false
+        end
+    else:
+        _srv_relay_message(sess, ch, r, mtype)
+    end
+    FreeBuf(pkt)
 end
 
 func _srv_relay_window(sess &: SrvSession, ch &: SrvChannel): bool:
@@ -1450,24 +1568,11 @@ func _srv_run_shell(sess &: SrvSession, ch &: SrvChannel):
     cmd.Free()
 end
 
-func _srv_handle_open(sess &: SrvSession, ch &: SrvChannel, r &: Reader, next_id: int):
-    ctype := RGetStringAsStr(r)
-    sender := RGetUint32(r)
-    win := RGetUint32(r)
-    maxp := RGetUint32(r)
-    if r.bad:
-        ret
-    end
-    if not str.Equals(ctype, "session") or ch.open:
-        _srv_send_open_failure(
-            sess,
-            sender,
-            SSH_OPEN_ADMINISTRATIVELY_PROHIBITED,
-            "only one session channel is supported"
-        )
-        ret
-    end
-    ch.id = next_id
+func _srv_accept_channel(
+    sess &: SrvSession, ch &: SrvChannel, sender: u32, win: u32, maxp: u32
+):
+    ch.id = sess.next_id
+    sess.next_id++
     ch.remote_id = sender
     ch.peer_window = win
     ch.peer_max = maxp
@@ -1486,6 +1591,7 @@ func _srv_handle_open(sess &: SrvSession, ch &: SrvChannel, r &: Reader, next_id
     ch.defer_credit = false
     ch.consumed = 0
     ch.resized = false
+    ch.sftp = false
     _srv_send_open_confirm(sess, ch)
 end
 
@@ -1580,7 +1686,9 @@ func _srv_handle_request(sess &: SrvSession, ch &: SrvChannel, r &: Reader, cfg:
             if want:
                 _srv_chan_success(sess, ch)
             end
+            ch.sftp = true
             _sftpserver_run(sess, ch)
+            ch.sftp = false
             ch.open = false
             _srv_send_exit(sess, ch, 0)
         else:
@@ -1643,47 +1751,13 @@ func _srv_login_in_time(
     ret authed
 end
 
-func _srv_channel_loop(sess &: SrvSession, cfg: ServerConfig): bool:
+func _srv_channel_loop(sess &: SrvSession): bool:
     mut ch := SrvChannel {}
     ch.pending = NewBuf(1024)
-    mut next_id := 0
-    mut alive := true
     mut rounds := 0
-    until alive and rounds < _SRV_MAX_ROUNDS:
+    until not ch.dead and rounds < _SRV_MAX_ROUNDS:
         rounds++
-        mut pkt := _srv_read_packet(sess, 0)
-        if pkt.bad:
-            FreeBuf(pkt)
-            alive = false
-            continue
-        end
-        mut r := ReaderFromBuf(pkt)
-        mtype := RGetByte(r)
-        if mtype == SSH_MSG_CHANNEL_OPEN:
-            was_open := ch.open
-            _srv_handle_open(sess, ch, r, next_id)
-            if not was_open and ch.open:
-                next_id++
-            end
-        else if mtype == SSH_MSG_CHANNEL_REQUEST:
-            cid := RGetUint32(r)
-            if cid == (ch.id as u32):
-                _handled := _srv_handle_request(sess, ch, r, cfg)
-            end
-        else if mtype == SSH_MSG_CHANNEL_CLOSE:
-            cid := RGetUint32(r)
-            if cid == (ch.id as u32) and ch.open:
-                ch.closed = true
-                _srv_send_close(sess, ch)
-                ch.open = false
-            end
-        else:
-            _srv_relay_message(sess, ch, r, mtype)
-        end
-        if ch.dead:
-            alive = false
-        end
-        FreeBuf(pkt)
+        _srv_serve_packet(sess, ch)
     end
     FreeBuf(ch.pending)
     ret true
@@ -1707,7 +1781,7 @@ pub func ServeConnection(fd: i64, cfg: ServerConfig): bool:
     _srv_hostkey_free(hk)
     mut ok := false
     if authed:
-        ok = _srv_channel_loop(sess, cfg)
+        ok = _srv_channel_loop(sess)
     end
     _packet_state_free(sess.ps)
     FreeBuf(sess.session_id)

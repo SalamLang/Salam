@@ -395953,6 +395953,25 @@ evp[0] = 1 as i16
 ret poll(p, 1 as usize, timeout_ms) > 0
 end
 end
+@en "WaitWritable"
+@fa "انتظار برای نوشتن"
+pub func WaitWritable(sock: Socket, timeout_ms: int): bool:
+if sock.fd < 0:
+ret false
+end
+if SALAM_OS_WINDOWS:
+_ms := timeout_ms
+ret true
+else:
+p := mem.AllocateZeroed(8 as u64)
+defer mem.Free(p)
+fdp := p as i32*
+fdp[0] = sock.fd as i32
+evp := ((p as i64) + 4) as i16*
+evp[0] = 4 as i16
+ret poll(p, 1 as usize, timeout_ms) > 0
+end
+end
 @en "WaitReadable2"
 @fa "انتظار برای خواندن دو سوکت"
 pub func WaitReadable2(a: Socket, b: Socket, timeout_ms: int): int:
@@ -455767,6 +455786,7 @@ end
 func _hostkey_parse(raw: Buf): HostKey:
 mut r := ReaderFromBuf(raw)
 keytype := RGetStringAsStr(r)
+defer _free_name_list(keytype)
 if not r.bad and str.Equals(keytype, HOSTKEY_ED25519):
 mut pk := RGetStringCopy(r)
 if r.bad or pk.len != 32:
@@ -455830,9 +455850,12 @@ ret false
 end
 mut r := ReaderFromBuf(sig_blob)
 sig_format := RGetStringAsStr(r)
+defer _free_name_list(sig_format)
 mut sig := RGetStringCopy(r)
 if hk.ed:
-good := not r.bad and str.Equals(sig_format, HOSTKEY_ED25519) and sig.len == 64 and tls.Ed25519Verify(hk.pk.p, h.p, h.len, sig.p)
+good := not r.bad and str.Equals(
+sig_format, HOSTKEY_ED25519
+) and sig.len == 64 and tls.Ed25519Verify(hk.pk.p, h.p, h.len, sig.p)
 FreeBuf(sig)
 ret good
 end
@@ -456337,7 +456360,8 @@ FreeBuf(k.e)
 k.ok = false
 end
 func _load_pem(pem: str): Identity:
-tk := tls.ParsePrivateKeyPEM(pem)
+mut tk := tls.ParsePrivateKeyPEM(pem)
+defer tls.FreePrivateKey(tk)
 if not tk.ok or tk.rsa_n.len == 0:
 ret _identity_bad()
 end
@@ -458269,6 +458293,9 @@ const _SRV_POLL_MS := 20
 const _SRV_MAX_ROUNDS := 4000000
 const _SRV_DEFAULT_VERSION := "SSH-2.0-SalamServer_1.0"
 const _SRV_STREAM_WINDOW := 2097152
+const _SRV_PIPE_CHUNK := 4096
+const _SRV_SMALL_CHUNK := 512
+const _SRV_FEED_LIMIT := 65536
 @en "ServerUser"
 @fa "کاربر کارساز"
 pub struct ServerUser:
@@ -458368,6 +458395,13 @@ pub user: str = ""
 pub home: str = "/"
 pub shell: str = "/bin/sh"
 pub authorized: bool = false
+pub next_id: int = 0
+pub nested: bool = false
+pub parked_id: int = 0
+pub parked_data: Buf = Buf {}
+pub parked_window: u32 = 0 as u32
+pub parked_eof: bool = false
+pub parked_closed: bool = false
 end
 struct SrvChannel:
 pub id: int = 0
@@ -458383,10 +458417,25 @@ pub rows: int = 24
 pub cols: int = 80
 pub term: str = ""
 pub pending: Buf = Buf {}
+pub defer_credit: bool = false
+pub consumed: int = 0
+pub resized: bool = false
+pub dead: bool = false
+pub sftp: bool = false
+end
+func _srv_get_str(r &: Reader): str:
+v := RGetStringView(r)
+if r.bad or v.len == 0:
+ret str.Clone("")
+end
+p := mem.AllocateZeroed((v.len + 1) as u64)
+defer mem.Free(p)
+mem.Copy(p, v.p, v.len as u64)
+ret str.Clone(p as str)
 end
 func _srv_clean_virtual(path: str): str:
 parts := str.Split(path, "/")
-defer parts.Free()
+defer _srv_free_strs(parts)
 mut stack := Vector {} as Vector<str>
 defer stack.Free()
 each p in parts:
@@ -458403,10 +458452,12 @@ stack.Push(p)
 end
 mut out := ""
 each p in stack:
-out = out + "/" + p
+longer := out + "/" + p
+_free_name_list(out)
+out = longer
 end
 if out.Len() == 0:
-ret "/"
+ret str.Clone("/")
 end
 ret out
 end
@@ -458420,23 +458471,30 @@ if real.len() > 0:
 ret real
 end
 if str.StartsWith(base, "/"):
-ret base
+ret str.Clone(base)
 end
 ret os.Cwd() + "/" + base
 end
 func _srv_home_dir(cfg: ServerConfig, user: ServerUser): str:
 root_abs := _srv_root_abs(cfg.root)
 home := _srv_clean_virtual(user.home)
+defer mem.Free(home as void*)
 if str.Equals(home, "/"):
 ret root_abs
 end
-ret root_abs + home
+full := root_abs + home
+mem.Free(root_abs as void*)
+ret full
 end
-func _srv_setup_command(cmd &: process.Command, cfg: ServerConfig, user: ServerUser, term: str):
-mut dir := _srv_home_dir(cfg, user)
-if not os.IsDir(dir):
-dir = _srv_root_abs(cfg.root)
+func _srv_work_dir(cfg: ServerConfig, user: ServerUser): str:
+dir := _srv_home_dir(cfg, user)
+if os.IsDir(dir):
+ret dir
 end
+mem.Free(dir as void*)
+ret _srv_root_abs(cfg.root)
+end
+func _srv_setup_command(cmd &: process.Command, user: ServerUser, dir: str, term: str):
 cmd.cwd = dir
 cmd.Env("HOME", dir)
 cmd.Env("USER", user.name)
@@ -458647,6 +458705,14 @@ _free_name_list(_lang1)
 _free_name_list(_lang2)
 ret info
 end
+func _srv_kexinfo_free(info: SrvKexInfo):
+_free_name_list(info.kex)
+_free_name_list(info.hostkey)
+_free_name_list(info.cipher_c2s)
+_free_name_list(info.cipher_s2c)
+_free_name_list(info.mac_c2s)
+_free_name_list(info.mac_s2c)
+end
 func _srv_send_ext_info(sess &: SrvSession):
 mut m := NewBuf(128)
 BufPutByte(m, SSH_MSG_EXT_INFO)
@@ -458689,6 +458755,7 @@ ver = "SSH-2.0-" + ver
 end
 sess.server_ver = ver
 banner := ver + "\r\n"
+defer mem.Free(banner as void*)
 sent := rawsock.SendBytes(sock, banner as void*, banner.len())
 if sent != banner.len():
 sess.authorized = false
@@ -458715,6 +458782,7 @@ sess.authorized = false
 ret sess
 end
 kinfo := _srv_parse_kexinit(ckex, hostkeys)
+defer _srv_kexinfo_free(kinfo)
 if not kinfo.ok:
 FreeBuf(ckex)
 FreeBuf(skex)
@@ -458954,8 +459022,8 @@ if cand.len > 0:
 if cand.len == keyblob.len and ConstantTimeEqual(cand.p, keyblob.p, cand.len):
 found = true
 end
-FreeBuf(cand)
 end
+FreeBuf(cand)
 end
 ret found
 end
@@ -458983,18 +459051,16 @@ end
 ret found
 end
 func _srv_auth_methods(cfg: ServerConfig): str:
-mut m := ""
+if cfg.allow_publickey and cfg.allow_password:
+ret str.Clone("publickey,password")
+end
 if cfg.allow_publickey:
-m = "publickey"
+ret str.Clone("publickey")
 end
 if cfg.allow_password:
-if m.len() > 0:
-m += ",password"
-else:
-m = "password"
+ret str.Clone("password")
 end
-end
-ret m
+ret str.Clone("")
 end
 func _srv_send_auth_failure(sess &: SrvSession, methods: str, partial: bool):
 mut m := NewBuf(32 + methods.len())
@@ -459006,7 +459072,8 @@ FreeBuf(m)
 end
 func _srv_auth_password(r &: Reader, cfg: ServerConfig, name: str): bool:
 change := RGetBool(r)
-password := RGetStringAsStr(r)
+password := _srv_get_str(r)
+defer mem.Free(password as void*)
 if r.bad or change or not cfg.allow_password:
 ret false
 end
@@ -459021,7 +459088,8 @@ ret ConstantTimeEqual(user.password as void*, password as void*, password.len())
 end
 func _srv_auth_publickey(sess &: SrvSession, r &: Reader, cfg: ServerConfig, name: str): int:
 has_sig := RGetBool(r)
-algo := RGetStringAsStr(r)
+algo := _srv_get_str(r)
+defer mem.Free(algo as void*)
 mut keyblob := RGetStringCopy(r)
 if r.bad:
 FreeBuf(keyblob)
@@ -459071,6 +459139,7 @@ ret 0
 end
 func _srv_authenticate(sess &: SrvSession, cfg: ServerConfig): bool:
 methods := _srv_auth_methods(cfg)
+defer mem.Free(methods as void*)
 mut limit := cfg.max_auth_tries
 if limit <= 0:
 limit = 6
@@ -459086,7 +459155,8 @@ end
 mut r := ReaderFromBuf(pkt)
 mtype := RGetByte(r)
 if mtype == SSH_MSG_SERVICE_REQUEST:
-svc := RGetStringAsStr(r)
+svc := _srv_get_str(r)
+defer mem.Free(svc as void*)
 if r.bad or not str.Equals(svc, "ssh-userauth"):
 FreeBuf(pkt)
 _srv_disconnect(sess, SSH_DISCONNECT_SERVICE_NOT_AVAILABLE, "service not available")
@@ -459124,9 +459194,12 @@ sess, SSH_DISCONNECT_PROTOCOL_ERROR, "expected an authentication request"
 )
 ret false
 end
-name := RGetStringAsStr(r)
-service := RGetStringAsStr(r)
-method := RGetStringAsStr(r)
+name := _srv_get_str(r)
+defer mem.Free(name as void*)
+service := _srv_get_str(r)
+defer mem.Free(service as void*)
+method := _srv_get_str(r)
+defer mem.Free(method as void*)
 if r.bad or not str.Equals(service, "ssh-connection"):
 tries++
 _srv_send_auth_failure(sess, methods, false)
@@ -459218,7 +459291,7 @@ ch.window -= (n as u32)
 ret
 end
 add := (_SRV_STREAM_WINDOW as u32) - ch.window + (n as u32)
-ch.window += add
+ch.window = _SRV_STREAM_WINDOW as u32
 mut m := NewBuf(16)
 BufPutByte(m, SSH_MSG_CHANNEL_WINDOW_ADJUST)
 BufPutUint32(m, ch.remote_id)
@@ -459226,47 +459299,230 @@ BufPutUint32(m, add)
 _sent := _packet_send(sess.ps, m)
 FreeBuf(m)
 end
-func _srv_relay_window(sess &: SrvSession, ch &: SrvChannel): bool:
-mut pkt := _srv_read_packet(sess, 0)
-if pkt.bad:
-FreeBuf(pkt)
-ret false
+func _srv_data_consumed(sess &: SrvSession, ch &: SrvChannel, n: int):
+ch.consumed += n
+if ch.consumed < _SRV_STREAM_WINDOW / 2:
+ret
 end
-mut r := ReaderFromBuf(pkt)
-mtype := RGetByte(r)
+mut m := NewBuf(16)
+BufPutByte(m, SSH_MSG_CHANNEL_WINDOW_ADJUST)
+BufPutUint32(m, ch.remote_id)
+BufPutUint32(m, ch.consumed as u32)
+_sent := _packet_send(sess.ps, m)
+FreeBuf(m)
+ch.consumed = 0
+end
+func _srv_request_failure(sess &: SrvSession):
+mut m := NewBuf(1)
+BufPutByte(m, SSH_MSG_REQUEST_FAILURE)
+_sent := _packet_send(sess.ps, m)
+FreeBuf(m)
+end
+func _srv_relay_message(sess &: SrvSession, ch &: SrvChannel, r &: Reader, mtype: int):
+if mtype == SSH_MSG_CHANNEL_OPEN:
+ctype := _srv_get_str(r)
+defer mem.Free(ctype as void*)
+sender := RGetUint32(r)
+win := RGetUint32(r)
+maxp := RGetUint32(r)
+if r.bad:
+ret
+end
+if str.Equals(ctype, "session") and ch.sftp and not sess.nested:
+_srv_nested_session(sess, ch, sender, win, maxp)
+else:
+_srv_send_open_failure(
+sess,
+sender,
+SSH_OPEN_ADMINISTRATIVELY_PROHIBITED,
+"only one session channel is supported"
+)
+end
+ret
+end
+if mtype == SSH_MSG_GLOBAL_REQUEST:
+_name := _srv_get_str(r)
+defer mem.Free(_name as void*)
+if RGetBool(r) and not r.bad:
+_srv_request_failure(sess)
+end
+ret
+end
+if mtype == SSH_MSG_DISCONNECT:
+ch.closed = true
+ch.dead = true
+ret
+end
+if mtype < SSH_MSG_CHANNEL_WINDOW_ADJUST or mtype > SSH_MSG_CHANNEL_REQUEST:
+ret
+end
+cid := RGetUint32(r)
+if r.bad:
+ret
+end
+if cid != (ch.id as u32):
+if sess.nested and cid == (sess.parked_id as u32):
+_srv_park_message(sess, r, mtype)
+end
+ret
+end
 if mtype == SSH_MSG_CHANNEL_WINDOW_ADJUST:
-_cid := RGetUint32(r)
 add := RGetUint32(r)
 if not r.bad:
 ch.peer_window += add
 end
 else if mtype == SSH_MSG_CHANNEL_DATA:
-_cid := RGetUint32(r)
 data := RGetStringView(r)
 if not r.bad:
 BufPutBytes(ch.pending, data.p, data.len)
+if not ch.defer_credit:
 _srv_window_credit(sess, ch, data.len)
 end
+end
 else if mtype == SSH_MSG_CHANNEL_EXTENDED_DATA:
-_cid := RGetUint32(r)
 _dtype := RGetUint32(r)
 data := RGetStringView(r)
 if not r.bad:
+if ch.defer_credit:
+_srv_data_consumed(sess, ch, data.len)
+else:
 _srv_window_credit(sess, ch, data.len)
+end
 end
 else if mtype == SSH_MSG_CHANNEL_EOF:
 ch.eof_in = true
 else if mtype == SSH_MSG_CHANNEL_CLOSE:
 ch.closed = true
+else if mtype == SSH_MSG_CHANNEL_REQUEST:
+reqtype := _srv_get_str(r)
+defer mem.Free(reqtype as void*)
+want := RGetBool(r)
+if str.Equals(reqtype, "window-change"):
+cols := RGetUint32(r) as int
+rows := RGetUint32(r) as int
+if not r.bad and cols > 0 and rows > 0:
+ch.cols = cols
+ch.rows = rows
+ch.resized = true
+end
+if want:
+_srv_chan_success(sess, ch)
+end
+else:
+if want:
+_srv_chan_failure(sess, ch)
+end
+end
+end
+end
+func _srv_park_message(sess &: SrvSession, r &: Reader, mtype: int):
+if mtype == SSH_MSG_CHANNEL_WINDOW_ADJUST:
+add := RGetUint32(r)
+if not r.bad:
+sess.parked_window += add
+end
+else if mtype == SSH_MSG_CHANNEL_DATA:
+data := RGetStringView(r)
+if not r.bad:
+BufPutBytes(sess.parked_data, data.p, data.len)
+end
+else if mtype == SSH_MSG_CHANNEL_EOF:
+sess.parked_eof = true
+else if mtype == SSH_MSG_CHANNEL_CLOSE:
+sess.parked_closed = true
+end
+end
+func _srv_nested_session(
+sess &: SrvSession, outer &: SrvChannel, sender: u32, win: u32, maxp: u32
+):
+mut inner := SrvChannel {}
+inner.pending = NewBuf(256)
+_srv_accept_channel(sess, inner, sender, win, maxp)
+sess.nested = true
+sess.parked_id = outer.id
+sess.parked_data = NewBuf(64)
+sess.parked_window = 0 as u32
+sess.parked_eof = false
+sess.parked_closed = false
+mut rounds := 0
+until inner.open and not inner.dead and rounds < _SRV_MAX_ROUNDS:
+rounds++
+_srv_serve_packet(sess, inner)
+end
+sess.nested = false
+outer.peer_window += sess.parked_window
+if sess.parked_data.len > 0:
+BufPutBytes(outer.pending, sess.parked_data.p, sess.parked_data.len)
+_srv_window_credit(sess, outer, sess.parked_data.len)
+end
+if sess.parked_eof:
+outer.eof_in = true
+end
+if sess.parked_closed:
+outer.closed = true
+end
+if inner.dead:
+outer.dead = true
+outer.closed = true
+end
+FreeBuf(sess.parked_data)
+FreeBuf(inner.pending)
+_free_name_list(inner.term)
+end
+func _srv_serve_packet(sess &: SrvSession, ch &: SrvChannel):
+mut pkt := _srv_read_packet(sess, 0)
+if pkt.bad:
 FreeBuf(pkt)
-ret false
-else if mtype == SSH_MSG_DISCONNECT:
+ch.dead = true
+ret
+end
+mut r := ReaderFromBuf(pkt)
+mtype := RGetByte(r)
+mut peek := r
+cid := RGetUint32(peek)
+own := not peek.bad and cid == (ch.id as u32)
+if mtype == SSH_MSG_CHANNEL_OPEN and not ch.open and not sess.nested:
+ctype := _srv_get_str(r)
+defer mem.Free(ctype as void*)
+sender := RGetUint32(r)
+win := RGetUint32(r)
+maxp := RGetUint32(r)
+if not r.bad and str.Equals(ctype, "session"):
+_srv_accept_channel(sess, ch, sender, win, maxp)
+else if not r.bad:
+_srv_send_open_failure(
+sess,
+sender,
+SSH_OPEN_ADMINISTRATIVELY_PROHIBITED,
+"only session channels are supported"
+)
+end
+else if mtype == SSH_MSG_CHANNEL_REQUEST and own:
+_cid := RGetUint32(r)
+_handled := _srv_handle_request(sess, ch, r, sess.cfg)
+else if mtype == SSH_MSG_CHANNEL_CLOSE and own:
+if ch.open:
 ch.closed = true
-FreeBuf(pkt)
-ret false
+_srv_send_close(sess, ch)
+ch.open = false
+end
+else:
+_srv_relay_message(sess, ch, r, mtype)
 end
 FreeBuf(pkt)
-ret true
+end
+func _srv_relay_window(sess &: SrvSession, ch &: SrvChannel): bool:
+mut pkt := _srv_read_packet(sess, 0)
+if pkt.bad:
+FreeBuf(pkt)
+ch.dead = true
+ret false
+end
+mut r := ReaderFromBuf(pkt)
+mtype := RGetByte(r)
+_srv_relay_message(sess, ch, r, mtype)
+FreeBuf(pkt)
+ret not ch.closed
 end
 func _srv_send_data(sess &: SrvSession, ch &: SrvChannel, p: void*, n: int, ext: bool): bool:
 mut sent := 0
@@ -459349,66 +459605,59 @@ end
 _srv_send_eof(sess, ch)
 _srv_send_close(sess, ch)
 end
-func _srv_relay_packet(sess &: SrvSession, ch &: SrvChannel, child &: process.Child): bool:
-mut pkt := _srv_read_packet(sess, 0)
-if pkt.bad:
-FreeBuf(pkt)
-ret false
+func _srv_feed_child(sess &: SrvSession, ch &: SrvChannel, child &: process.Child):
+if child.h_in < 0:
+n := ch.pending.len
+ch.pending.len = 0
+if n > 0:
+_srv_data_consumed(sess, ch, n)
 end
-mut r := ReaderFromBuf(pkt)
-mtype := RGetByte(r)
-if mtype == SSH_MSG_CHANNEL_DATA:
-_cid := RGetUint32(r)
-data := RGetStringView(r)
-if not r.bad:
-_wrote := child.WriteBytes(data.p, data.len)
-_srv_window_credit(sess, ch, data.len)
+ret
 end
-else if mtype == SSH_MSG_CHANNEL_EXTENDED_DATA:
-_cid := RGetUint32(r)
-_dtype := RGetUint32(r)
-data := RGetStringView(r)
-if not r.bad:
-_srv_window_credit(sess, ch, data.len)
+mut step := _SRV_PIPE_CHUNK
+if SALAM_OS_MAC or SALAM_OS_BSD or child.h_in == child.h_out:
+step = _SRV_SMALL_CHUNK
 end
-else if mtype == SSH_MSG_CHANNEL_WINDOW_ADJUST:
-_cid := RGetUint32(r)
-add := RGetUint32(r)
-if not r.bad:
-ch.peer_window += add
+sink := rawsock.FromFd(child.h_in)
+mut off := 0
+mut broken := false
+until off < ch.pending.len and off < _SRV_FEED_LIMIT and not broken:
+if not rawsock.WaitWritable(sink, 0):
+break
 end
-else if mtype == SSH_MSG_CHANNEL_EOF:
-ch.eof_in = true
-child.CloseStdin()
-else if mtype == SSH_MSG_CHANNEL_CLOSE:
-ch.closed = true
-FreeBuf(pkt)
-ret false
-else if mtype == SSH_MSG_CHANNEL_REQUEST:
-_cid := RGetUint32(r)
-reqtype := RGetStringAsStr(r)
-want := RGetBool(r)
-if str.Equals(reqtype, "window-change"):
-cols := RGetUint32(r) as int
-rows := RGetUint32(r) as int
-if child.h_out >= 0:
-_resized := pty.Resize(child, rows, cols)
+mut n := ch.pending.len - off
+if n > step:
+n = step
 end
-if want:
-_srv_chan_success(sess, ch)
-end
+if child.WriteBytes((ch.pending.p as i64 + off) as void*, n):
+off += n
 else:
-if want:
-_srv_chan_failure(sess, ch)
+broken = true
 end
 end
-else if mtype == SSH_MSG_DISCONNECT:
-ch.closed = true
-FreeBuf(pkt)
-ret false
+if broken:
+off = ch.pending.len
+if child.h_in != child.h_out:
+child.CloseStdin()
 end
-FreeBuf(pkt)
-ret true
+end
+if off > 0:
+_buf_consume_front(ch.pending, off)
+_srv_data_consumed(sess, ch, off)
+end
+end
+func _srv_forward_output(
+sess &: SrvSession, ch &: SrvChannel, child &: process.Child, ext: bool, eof &: bool
+): bool:
+chunk := ext ? child.ReadErrAvailable(0) : child.ReadAvailable(0)
+got := chunk.len > 0
+if got:
+_sent := _srv_send_data(sess, ch, chunk.data as void*, chunk.len, ext)
+else if chunk.eof:
+eof = true
+end
+chunk.Free()
+ret got
 end
 func _srv_relay_process(
 sess &: SrvSession, ch &: SrvChannel, cmd &: process.Command, use_pty: bool
@@ -459424,79 +459673,84 @@ if not child.ok:
 _srv_send_exit(sess, ch, 127)
 ret false
 end
+ch.defer_credit = true
+ch.consumed = -ch.pending.len
 mut out_done := false
 mut err_done := child.h_err < 0
+mut input_closed := false
 mut running := true
+mut busy := false
 mut rounds := 0
 until running and rounds < _SRV_MAX_ROUNDS:
 rounds++
+mut wait_ms := _SRV_POLL_MS
+if busy:
+wait_ms = 0
+else if ch.pending.len > 0:
+wait_ms = 1
+end
+busy = false
 mut mask := 0
 if not ch.closed:
-if child.h_out >= 0:
-mask = rawsock.WaitReadable2(
-sess.ps.sock, rawsock.FromFd(child.h_out), _SRV_POLL_MS
-)
+if child.h_out >= 0 and not out_done:
+mask = rawsock.WaitReadable2(sess.ps.sock, rawsock.FromFd(child.h_out), wait_ms)
 else:
-mask = 1
+mask = rawsock.WaitReadable(sess.ps.sock, wait_ms) ? 1 : 0
+mask |= 2
 end
 end
 if (mask & 1) != 0:
-if not _srv_relay_packet(sess, ch, child):
+if not _srv_relay_window(sess, ch):
 running = false
 continue
 end
+busy = true
+end
+if ch.resized:
+ch.resized = false
+if child.h_out >= 0:
+_resized := pty.Resize(child, ch.rows, ch.cols)
+end
+end
+if ch.pending.len > 0:
+before := ch.pending.len
+_srv_feed_child(sess, ch, child)
+if ch.pending.len < before:
+busy = true
+end
+end
+if ch.eof_in and ch.pending.len == 0 and not input_closed:
+child.CloseStdin()
+input_closed = true
 end
 if (mask & 2) != 0 and not out_done:
-chunk := child.ReadAvailable(0)
-if chunk.len > 0:
-_sent := _srv_send_data(sess, ch, chunk.data as void*, chunk.len, false)
-chunk.Free()
-else if chunk.eof:
-out_done = true
+if _srv_forward_output(sess, ch, child, false, out_done):
+busy = true
 end
 end
 if not err_done:
-echunk := child.ReadErrAvailable(0)
-if echunk.len > 0:
-_sent := _srv_send_data(sess, ch, echunk.data as void*, echunk.len, true)
-echunk.Free()
-else if echunk.eof:
-err_done = true
+if _srv_forward_output(sess, ch, child, true, err_done):
+busy = true
 end
+end
+if busy:
+rounds = 0
 end
 _status := child.Wait(0)
 if child.finished:
 mut guard := 0
-until guard < 1024:
-d := child.ReadAvailable(0)
-if d.len > 0:
-_sent := _srv_send_data(sess, ch, d.data as void*, d.len, false)
-d.Free()
+until guard < 1024 and _srv_forward_output(sess, ch, child, false, out_done):
 guard++
-continue
-end
-if d.eof:
-out_done = true
-end
-break
 end
 guard = 0
-until guard < 1024:
-d := child.ReadErrAvailable(0)
-if d.len > 0:
-_sent := _srv_send_data(sess, ch, d.data as void*, d.len, true)
-d.Free()
+until guard < 1024 and _srv_forward_output(sess, ch, child, true, err_done):
 guard++
-continue
-end
-if d.eof:
-err_done = true
-end
-break
 end
 running = false
 end
 end
+ch.defer_credit = false
+ch.pending.len = 0
 code := child.status.ReturnCode()
 child.Close()
 _srv_send_exit(sess, ch, code)
@@ -459514,7 +459768,10 @@ func _srv_run_exec(sess &: SrvSession, ch &: SrvChannel, cmdline: str):
 mut cmd := process.NewCommand("/bin/sh")
 cmd.Arg("-c")
 cmd.Arg(cmdline)
-_srv_setup_command(cmd, sess.cfg, _srv_session_user(sess), "")
+user := _srv_session_user(sess)
+dir := _srv_work_dir(sess.cfg, user)
+defer mem.Free(dir as void*)
+_srv_setup_command(cmd, user, dir, "")
 cmd.stdin_mode = 1
 cmd.stdout_mode = 1
 cmd.stderr_mode = 1
@@ -459528,7 +459785,10 @@ if shell.len() == 0:
 shell = "/bin/sh"
 end
 mut cmd := process.NewCommand(shell)
-_srv_setup_command(cmd, sess.cfg, _srv_session_user(sess), ch.term)
+user := _srv_session_user(sess)
+dir := _srv_work_dir(sess.cfg, user)
+defer mem.Free(dir as void*)
+_srv_setup_command(cmd, user, dir, ch.term)
 cmd.stdin_mode = 1
 cmd.stdout_mode = 1
 cmd.stderr_mode = 1
@@ -459536,24 +459796,11 @@ cmd.new_group = true
 _ran := _srv_relay_process(sess, ch, cmd, true)
 cmd.Free()
 end
-func _srv_handle_open(sess &: SrvSession, ch &: SrvChannel, r &: Reader, next_id: int):
-ctype := RGetStringAsStr(r)
-sender := RGetUint32(r)
-win := RGetUint32(r)
-maxp := RGetUint32(r)
-if r.bad:
-ret
-end
-if not str.Equals(ctype, "session") or ch.open:
-_srv_send_open_failure(
-sess,
-sender,
-SSH_OPEN_ADMINISTRATIVELY_PROHIBITED,
-"only one session channel is supported"
-)
-ret
-end
-ch.id = next_id
+func _srv_accept_channel(
+sess &: SrvSession, ch &: SrvChannel, sender: u32, win: u32, maxp: u32
+):
+ch.id = sess.next_id
+sess.next_id++
 ch.remote_id = sender
 ch.peer_window = win
 ch.peer_max = maxp
@@ -459566,11 +459813,19 @@ ch.closed = false
 ch.close_sent = false
 ch.window = _SRV_STREAM_WINDOW as u32
 ch.pending.len = 0
+_free_name_list(ch.term)
+ch.term = ""
+ch.rows = 24
+ch.cols = 80
+ch.defer_credit = false
+ch.consumed = 0
+ch.resized = false
+ch.sftp = false
 _srv_send_open_confirm(sess, ch)
 end
 func _srv_handle_request(sess &: SrvSession, ch &: SrvChannel, r &: Reader, cfg: ServerConfig): bool:
-_cid := RGetUint32(r)
-reqtype := RGetStringAsStr(r)
+reqtype := _srv_get_str(r)
+defer mem.Free(reqtype as void*)
 want := RGetBool(r)
 if r.bad or not ch.open:
 if want and ch.open:
@@ -459579,7 +459834,8 @@ end
 ret true
 end
 if str.Equals(reqtype, "pty-req"):
-term := RGetStringAsStr(r)
+term := _srv_get_str(r)
+defer mem.Free(term as void*)
 cols := RGetUint32(r) as int
 rows := RGetUint32(r) as int
 _pw := RGetUint32(r)
@@ -459591,7 +459847,8 @@ _srv_chan_failure(sess, ch)
 end
 ret true
 end
-ch.term = term
+_free_name_list(ch.term)
+ch.term = term.Len() > 0 ? str.Clone(term) : ""
 if cols > 0:
 ch.cols = cols
 end
@@ -459604,8 +459861,10 @@ end
 ret true
 end
 if str.Equals(reqtype, "env"):
-_name := RGetStringAsStr(r)
-_value := RGetStringAsStr(r)
+_name := _srv_get_str(r)
+defer mem.Free(_name as void*)
+_value := _srv_get_str(r)
+defer mem.Free(_value as void*)
 if want:
 _srv_chan_success(sess, ch)
 end
@@ -459626,7 +459885,8 @@ end
 ret true
 end
 if str.Equals(reqtype, "exec"):
-cmdline := RGetStringAsStr(r)
+cmdline := _srv_get_str(r)
+defer mem.Free(cmdline as void*)
 if not cfg.enable_exec or r.bad:
 if want:
 _srv_chan_failure(sess, ch)
@@ -459655,15 +459915,17 @@ ch.open = false
 ret true
 end
 if str.Equals(reqtype, "subsystem"):
-name := RGetStringAsStr(r)
+name := _srv_get_str(r)
+defer mem.Free(name as void*)
 if str.Equals(name, "sftp") and cfg.enable_sftp:
 if want:
 _srv_chan_success(sess, ch)
 end
+ch.sftp = true
 _sftpserver_run(sess, ch)
+ch.sftp = false
 ch.open = false
-_srv_send_eof(sess, ch)
-_srv_send_close(sess, ch)
+_srv_send_exit(sess, ch, 0)
 else:
 if want:
 _srv_chan_failure(sess, ch)
@@ -459672,7 +459934,8 @@ end
 ret true
 end
 if str.Equals(reqtype, "signal"):
-_signal_name := RGetStringAsStr(r)
+_signal_name := _srv_get_str(r)
+defer mem.Free(_signal_name as void*)
 ret true
 end
 if str.Equals(reqtype, "x11-req") or str.Equals(reqtype, "auth-agent-req@openssh.com"):
@@ -459720,68 +459983,16 @@ g.done.Free()
 mem.Free(g as void*)
 ret authed
 end
-func _srv_channel_loop(sess &: SrvSession, cfg: ServerConfig): bool:
+func _srv_channel_loop(sess &: SrvSession): bool:
 mut ch := SrvChannel {}
 ch.pending = NewBuf(1024)
-mut next_id := 0
-mut alive := true
 mut rounds := 0
-until alive and rounds < _SRV_MAX_ROUNDS:
+until not ch.dead and rounds < _SRV_MAX_ROUNDS:
 rounds++
-mut pkt := _srv_read_packet(sess, 0)
-if pkt.bad:
-FreeBuf(pkt)
-alive = false
-continue
-end
-mut r := ReaderFromBuf(pkt)
-mtype := RGetByte(r)
-if mtype == SSH_MSG_CHANNEL_OPEN:
-_srv_handle_open(sess, ch, r, next_id)
-next_id++
-else if mtype == SSH_MSG_CHANNEL_REQUEST:
-alive = _srv_handle_request(sess, ch, r, cfg)
-else if mtype == SSH_MSG_CHANNEL_DATA:
-_cid := RGetUint32(r)
-data := RGetStringView(r)
-if not r.bad:
-BufPutBytes(ch.pending, data.p, data.len)
-_srv_window_credit(sess, ch, data.len)
-end
-else if mtype == SSH_MSG_CHANNEL_EXTENDED_DATA:
-_cid := RGetUint32(r)
-_dtype := RGetUint32(r)
-data := RGetStringView(r)
-if not r.bad:
-_srv_window_credit(sess, ch, data.len)
-end
-else if mtype == SSH_MSG_CHANNEL_WINDOW_ADJUST:
-_cid := RGetUint32(r)
-add := RGetUint32(r)
-if not r.bad:
-ch.peer_window += add
-end
-else if mtype == SSH_MSG_CHANNEL_EOF:
-ch.eof_in = true
-else if mtype == SSH_MSG_CHANNEL_CLOSE:
-ch.closed = true
-_srv_send_close(sess, ch)
-alive = false
-else if mtype == SSH_MSG_GLOBAL_REQUEST:
-_name := RGetStringAsStr(r)
-want_reply := RGetBool(r)
-if want_reply:
-mut m := NewBuf(1)
-BufPutByte(m, SSH_MSG_REQUEST_FAILURE)
-_sent := _packet_send(sess.ps, m)
-FreeBuf(m)
-end
-else if mtype == SSH_MSG_DISCONNECT:
-alive = false
-end
-FreeBuf(pkt)
+_srv_serve_packet(sess, ch)
 end
 FreeBuf(ch.pending)
+_free_name_list(ch.term)
 ret true
 end
 @en "ServeConnection"
@@ -459802,10 +460013,14 @@ authed := _srv_login_in_time(sess, sock, hk, cfg)
 _srv_hostkey_free(hk)
 mut ok := false
 if authed:
-ok = _srv_channel_loop(sess, cfg)
+ok = _srv_channel_loop(sess)
 end
 _packet_state_free(sess.ps)
 FreeBuf(sess.session_id)
+_free_name_list(sess.client_ver)
+if authed:
+mem.Free(sess.home as void*)
+end
 rawsock.Close(sock)
 ret ok
 end
@@ -460776,7 +460991,9 @@ own_link := not follow and _sftp_is_link(path)
 mut size := 0 as i64
 mut mtime := 0
 if own_link:
-size = _sftp_readlink(path).len() as i64
+link := _sftp_readlink(path)
+size = link.len() as i64
+_free_name_list(link)
 else:
 info := os.Stat(path)
 size = info.size
@@ -460802,9 +461019,11 @@ end
 end
 func _sftp_longname(name: str, path: str): str:
 if _sftp_is_link(path):
-ret "lrwxrwxrwx 1 owner group " + str.FromInt(
-_sftp_readlink(path).len() as i64
-) + " Jan 01 00:00 " + name
+link := _sftp_readlink(path)
+length := str.FromInt(link.len() as i64)
+_free_name_list(link)
+defer mem.Free(length as void*)
+ret "lrwxrwxrwx 1 owner group " + length + " Jan 01 00:00 " + name
 end
 mut perm := "-rw-r--r--"
 mut size := os.FileSize(path)
@@ -460815,7 +461034,9 @@ if os.IsDir(path):
 perm = "drwxr-xr-x"
 size = 4096
 end
-ret perm + " 1 owner group " + str.FromInt(size) + " Jan 01 00:00 " + name
+digits := str.FromInt(size)
+defer mem.Free(digits as void*)
+ret perm + " 1 owner group " + digits + " Jan 01 00:00 " + name
 end
 func _sftp_body(msgtype: int, body: Buf): Buf:
 mut frame := NewBuf(5 + body.len)
@@ -460896,8 +461117,9 @@ full = st.home + "/" + full
 end
 end
 clean := _srv_clean_virtual(full)
+defer mem.Free(clean as void*)
 if str.Equals(clean, "/"):
-ret st.root
+ret str.Clone(st.root)
 end
 ret st.root + clean
 end
@@ -460922,7 +461144,9 @@ end
 if str.EndsWith(root, "/"):
 ret str.StartsWith(r, root)
 end
-ret str.StartsWith(r, root + "/")
+prefix := root + "/"
+defer mem.Free(prefix as void*)
+ret str.StartsWith(r, prefix)
 end
 func _sftp_dir_of(st: SftpSessionState, phys: str): str:
 mut cut := -1
@@ -460937,10 +461161,11 @@ end
 if cut > 0:
 ret phys.substr(0, cut)
 end
-ret st.root
+ret str.Clone(st.root)
 end
 func _sftp_real_inside(st: SftpSessionState, phys: str): bool:
 real := os.RealPath(phys)
+defer mem.Free(real as void*)
 ret real.len() > 0 and _sftp_under(st, real)
 end
 func _sftp_inside(st: SftpSessionState, phys: str): bool:
@@ -460948,13 +461173,16 @@ if os.Exists(phys) or _sftp_is_link(phys):
 ret _sftp_real_inside(st, phys)
 end
 dir := _sftp_dir_of(st, phys)
+defer mem.Free(dir as void*)
 if str.Equals(dir, phys):
 ret false
 end
 ret _sftp_real_inside(st, dir)
 end
 func _sftp_parent_inside(st: SftpSessionState, phys: str): bool:
-ret _sftp_real_inside(st, _sftp_dir_of(st, phys))
+dir := _sftp_dir_of(st, phys)
+defer mem.Free(dir as void*)
+ret _sftp_real_inside(st, dir)
 end
 func _sftp_entry_inside(st: SftpSessionState, phys: str): bool:
 if str.Equals(phys, st.root):
@@ -460964,22 +461192,30 @@ ret _sftp_parent_inside(st, phys)
 end
 func _sftp_link_target(st: SftpSessionState, link_phys: str, target: str): str:
 if target.len() == 0:
-ret ""
+ret str.Clone("")
 end
-parent := os.RealPath(_sftp_dir_of(st, link_phys))
+holder := _sftp_dir_of(st, link_phys)
+defer mem.Free(holder as void*)
+parent := os.RealPath(holder)
+defer mem.Free(parent as void*)
 if parent.len() == 0 or not _sftp_under(st, parent):
-ret ""
+ret str.Clone("")
 end
 root := _sftp_canon(st.root)
 here := _sftp_canon(parent)
 mut rel := ""
+mut sliced := false
 if str.Equals(root, "/"):
 rel = here
 else if not str.Equals(here, root):
 rel = here.substr(root.len() + 1, here.len() - root.len() - 1)
+sliced = true
 end
 base_parts := str.Split(rel, "/")
-defer base_parts.Free()
+if sliced:
+mem.Free(rel as void*)
+end
+defer _srv_free_strs(base_parts)
 mut base := Vector {} as Vector<str>
 defer base.Free()
 each p in base_parts:
@@ -460996,7 +461232,7 @@ segs.Push(p)
 end
 end
 target_parts := str.Split(wanted, "/")
-defer target_parts.Free()
+defer _srv_free_strs(target_parts)
 mut escaped := false
 each p in target_parts:
 if p.Len() == 0 or str.Equals(p, "."):
@@ -461013,7 +461249,7 @@ end
 segs.Push(p)
 end
 if escaped:
-ret ""
+ret str.Clone("")
 end
 mut common := 0
 until common < base.Len() and common < segs.Len() and str.Equals(
@@ -461024,24 +461260,30 @@ end
 mut out := ""
 mut i := common
 until i < base.Len():
-out += "../"
+longer := out + "../"
+_free_name_list(out)
+out = longer
 i++
 end
 i = common
 until i < segs.Len():
-if i > common:
-out += "/"
-end
-out += segs.Get(i)
+joined := i > common ? out + "/" + segs.Get(i) : out + segs.Get(i)
+_free_name_list(out)
+out = joined
 i++
 end
 if out.len() == 0:
-out = "."
+out = str.Clone(".")
 else if str.EndsWith(out, "/"):
-out = out.substr(0, out.len() - 1)
+shorter := out.substr(0, out.len() - 1)
+mem.Free(out as void*)
+out = shorter
 end
-if not _sftp_inside(st, parent + "/" + out):
-ret ""
+landing := parent + "/" + out
+defer mem.Free(landing as void*)
+if not _sftp_inside(st, landing):
+mem.Free(out as void*)
+ret str.Clone("")
 end
 ret out
 end
@@ -461060,18 +461302,43 @@ func _sftp_new_handle(
 st &: SftpSessionState, is_dir: bool, file: void*, path: str, vpath: str, entries: Vector<str>
 ): str:
 st.next++
-h := "salam-" + str.FromInt(st.next as i64)
+number := str.FromInt(st.next as i64)
+defer mem.Free(number as void*)
+h := "salam-" + number
 mut e := SftpFileHandle {}
-e.h = h
+e.h = str.Clone(h)
 e.is_dir = is_dir
 e.file = file
-e.path = path
-e.vpath = vpath
+e.path = str.Clone(path)
+e.vpath = str.Clone(vpath)
 e.entries = entries
 e.index = 0
 e.open = true
+mut slot := 0
+until slot < st.handles.Len() and st.handles.Get(slot).open:
+slot++
+end
+if slot < st.handles.Len():
+st.handles.Set(slot, e)
+else:
 st.handles.Push(e)
+end
 ret h
+end
+func _sftp_open_handles(st: SftpSessionState): int:
+mut count := 0
+repeat st.handles.Len() in i:
+if st.handles.Get(i).open:
+count++
+end
+end
+ret count
+end
+func _sftp_child_path(parent: str, name: str): str:
+if str.Equals(parent, "/"):
+ret "/" + name
+end
+ret parent + "/" + name
 end
 func _sftp_free_handle(e &: SftpFileHandle):
 if e.file != null:
@@ -461082,6 +461349,15 @@ repeat e.entries.Len() in i:
 mem.Free(e.entries.Get(i) as void*)
 end
 e.entries.Free()
+e.entries = Vector {} as Vector<str>
+if e.open:
+mem.Free(e.h as void*)
+mem.Free(e.path as void*)
+mem.Free(e.vpath as void*)
+end
+e.h = ""
+e.path = ""
+e.vpath = ""
 e.open = false
 end
 func _sftp_read_frame(sess &: SrvSession, ch &: SrvChannel): Buf:
@@ -461150,18 +461426,20 @@ end
 func _sftp_op_open(
 sess &: SrvSession, ch &: SrvChannel, st &: SftpSessionState, id: u32, r &: Reader
 ):
-path := RGetStringAsStr(r)
+path := _srv_get_str(r)
+defer mem.Free(path as void*)
 pflags := RGetUint32(r)
 _attrs := RGetUint32(r)
 if r.bad:
 _sftp_status(sess, ch, id, _SFX_FAILURE, "bad request")
 ret
 end
-if st.handles.Len() >= _SFTP_MAX_HANDLES:
+if _sftp_open_handles(st) >= _SFTP_MAX_HANDLES:
 _sftp_status(sess, ch, id, _SFX_FAILURE, "too many open files")
 ret
 end
 phys := _sftp_join(st, path)
+defer mem.Free(phys as void*)
 if not _sftp_parent_inside(st, phys) or not _sftp_inside(st, phys):
 _sftp_status(sess, ch, id, _SFX_PERMISSION_DENIED, "permission denied")
 ret
@@ -461195,13 +461473,17 @@ _sftp_status(sess, ch, id, _SFX_PERMISSION_DENIED, "permission denied")
 end
 ret
 end
-h := _sftp_new_handle(st, false, f, phys, _sftp_virtual(st, path), Vector {} as Vector<str>)
+virt := _sftp_virtual(st, path)
+defer mem.Free(virt as void*)
+h := _sftp_new_handle(st, false, f, phys, virt, Vector {} as Vector<str>)
+defer mem.Free(h as void*)
 _sftp_reply_handle(sess, ch, id, h)
 end
 func _sftp_op_close(
 sess &: SrvSession, ch &: SrvChannel, st &: SftpSessionState, id: u32, r &: Reader
 ):
-handle := RGetStringAsStr(r)
+handle := _srv_get_str(r)
+defer mem.Free(handle as void*)
 if r.bad:
 _sftp_status(sess, ch, id, _SFX_FAILURE, "bad request")
 ret
@@ -461219,7 +461501,8 @@ end
 func _sftp_op_read(
 sess &: SrvSession, ch &: SrvChannel, st &: SftpSessionState, id: u32, r &: Reader
 ):
-handle := RGetStringAsStr(r)
+handle := _srv_get_str(r)
+defer mem.Free(handle as void*)
 offset := RGetUint64(r)
 mut length := RGetUint32(r) as int
 if r.bad:
@@ -461263,7 +461546,8 @@ end
 func _sftp_op_write(
 sess &: SrvSession, ch &: SrvChannel, st &: SftpSessionState, id: u32, r &: Reader
 ):
-handle := RGetStringAsStr(r)
+handle := _srv_get_str(r)
+defer mem.Free(handle as void*)
 offset := RGetUint64(r)
 data := RGetStringView(r)
 if r.bad:
@@ -461291,12 +461575,14 @@ end
 func _sftp_op_stat(
 sess &: SrvSession, ch &: SrvChannel, st &: SftpSessionState, id: u32, r &: Reader
 ):
-path := RGetStringAsStr(r)
+path := _srv_get_str(r)
+defer mem.Free(path as void*)
 if r.bad:
 _sftp_status(sess, ch, id, _SFX_FAILURE, "bad request")
 ret
 end
 phys := _sftp_join(st, path)
+defer mem.Free(phys as void*)
 if not _sftp_inside(st, phys) or not os.Exists(phys):
 _sftp_status(sess, ch, id, _SFX_NO_SUCH_FILE, "no such file")
 ret
@@ -461306,12 +461592,14 @@ end
 func _sftp_op_lstat(
 sess &: SrvSession, ch &: SrvChannel, st &: SftpSessionState, id: u32, r &: Reader
 ):
-path := RGetStringAsStr(r)
+path := _srv_get_str(r)
+defer mem.Free(path as void*)
 if r.bad:
 _sftp_status(sess, ch, id, _SFX_FAILURE, "bad request")
 ret
 end
 phys := _sftp_join(st, path)
+defer mem.Free(phys as void*)
 if not _sftp_entry_inside(st, phys) or (not os.Exists(phys) and not _sftp_is_link(phys)):
 _sftp_status(sess, ch, id, _SFX_NO_SUCH_FILE, "no such file")
 ret
@@ -461321,7 +461609,8 @@ end
 func _sftp_op_fstat(
 sess &: SrvSession, ch &: SrvChannel, st &: SftpSessionState, id: u32, r &: Reader
 ):
-handle := RGetStringAsStr(r)
+handle := _srv_get_str(r)
+defer mem.Free(handle as void*)
 if r.bad:
 _sftp_status(sess, ch, id, _SFX_FAILURE, "bad request")
 ret
@@ -461341,12 +461630,14 @@ end
 func _sftp_op_setstat(
 sess &: SrvSession, ch &: SrvChannel, st: SftpSessionState, id: u32, r &: Reader
 ):
-path := RGetStringAsStr(r)
+path := _srv_get_str(r)
+defer mem.Free(path as void*)
 if r.bad:
 _sftp_status(sess, ch, id, _SFX_FAILURE, "bad request")
 ret
 end
 phys := _sftp_join(st, path)
+defer mem.Free(phys as void*)
 if not _sftp_inside(st, phys):
 _sftp_status(sess, ch, id, _SFX_PERMISSION_DENIED, "permission denied")
 ret
@@ -461364,7 +461655,8 @@ end
 func _sftp_op_fsetstat(
 sess &: SrvSession, ch &: SrvChannel, st: SftpSessionState, id: u32, r &: Reader
 ):
-handle := RGetStringAsStr(r)
+handle := _srv_get_str(r)
+defer mem.Free(handle as void*)
 if r.bad:
 _sftp_status(sess, ch, id, _SFX_FAILURE, "bad request")
 ret
@@ -461388,28 +461680,34 @@ end
 func _sftp_op_opendir(
 sess &: SrvSession, ch &: SrvChannel, st &: SftpSessionState, id: u32, r &: Reader
 ):
-path := RGetStringAsStr(r)
+path := _srv_get_str(r)
+defer mem.Free(path as void*)
 if r.bad:
 _sftp_status(sess, ch, id, _SFX_FAILURE, "bad request")
 ret
 end
-if st.handles.Len() >= _SFTP_MAX_HANDLES:
+if _sftp_open_handles(st) >= _SFTP_MAX_HANDLES:
 _sftp_status(sess, ch, id, _SFX_FAILURE, "too many open files")
 ret
 end
 phys := _sftp_join(st, path)
+defer mem.Free(phys as void*)
 if not _sftp_inside(st, phys) or not os.IsDir(phys):
 _sftp_status(sess, ch, id, _SFX_NO_SUCH_FILE, "no such directory")
 ret
 end
 names := os.ListDir(phys)
-h := _sftp_new_handle(st, true, null, phys, _sftp_virtual(st, path), names)
+virt := _sftp_virtual(st, path)
+defer mem.Free(virt as void*)
+h := _sftp_new_handle(st, true, null, phys, virt, names)
+defer mem.Free(h as void*)
 _sftp_reply_handle(sess, ch, id, h)
 end
 func _sftp_op_readdir(
 sess &: SrvSession, ch &: SrvChannel, st &: SftpSessionState, id: u32, r &: Reader
 ):
-handle := RGetStringAsStr(r)
+handle := _srv_get_str(r)
+defer mem.Free(handle as void*)
 if r.bad:
 _sftp_status(sess, ch, id, _SFX_FAILURE, "bad request")
 ret
@@ -461439,20 +461737,19 @@ BufPutUint32(body, count as u32)
 mut k := 0
 until k < count:
 name := e.entries.Get(e.index + k)
-mut child_virtual := e.vpath
-if str.Equals(child_virtual, "/"):
-child_virtual = "/" + name
-else:
-child_virtual = child_virtual + "/" + name
-end
+child_virtual := _sftp_child_path(e.vpath, name)
 phys := _sftp_join(st, child_virtual)
 BufPutStringStr(body, name)
-BufPutStringStr(body, _sftp_longname(name, phys))
+longname := _sftp_longname(name, phys)
+BufPutStringStr(body, longname)
+mem.Free(longname as void*)
 if os.Exists(phys) or _sftp_is_link(phys):
 _sftp_put_attrs(body, phys, false, false)
 else:
 BufPutUint32(body, 0 as u32)
 end
+mem.Free(phys as void*)
+mem.Free(child_virtual as void*)
 k++
 end
 mut frame := _sftp_body(SSH_FXP_NAME, body)
@@ -461465,12 +461762,14 @@ end
 func _sftp_op_remove(
 sess &: SrvSession, ch &: SrvChannel, st: SftpSessionState, id: u32, r &: Reader
 ):
-path := RGetStringAsStr(r)
+path := _srv_get_str(r)
+defer mem.Free(path as void*)
 if r.bad:
 _sftp_status(sess, ch, id, _SFX_FAILURE, "bad request")
 ret
 end
 phys := _sftp_join(st, path)
+defer mem.Free(phys as void*)
 if not _sftp_parent_inside(st, phys):
 _sftp_status(sess, ch, id, _SFX_PERMISSION_DENIED, "permission denied")
 ret
@@ -461492,13 +461791,15 @@ end
 func _sftp_op_mkdir(
 sess &: SrvSession, ch &: SrvChannel, st: SftpSessionState, id: u32, r &: Reader
 ):
-path := RGetStringAsStr(r)
+path := _srv_get_str(r)
+defer mem.Free(path as void*)
 _attrs := RGetUint32(r)
 if r.bad:
 _sftp_status(sess, ch, id, _SFX_FAILURE, "bad request")
 ret
 end
 phys := _sftp_join(st, path)
+defer mem.Free(phys as void*)
 if not _sftp_parent_inside(st, phys) or not _sftp_inside(st, phys):
 _sftp_status(sess, ch, id, _SFX_PERMISSION_DENIED, "permission denied")
 ret
@@ -461516,12 +461817,14 @@ end
 func _sftp_op_rmdir(
 sess &: SrvSession, ch &: SrvChannel, st: SftpSessionState, id: u32, r &: Reader
 ):
-path := RGetStringAsStr(r)
+path := _srv_get_str(r)
+defer mem.Free(path as void*)
 if r.bad:
 _sftp_status(sess, ch, id, _SFX_FAILURE, "bad request")
 ret
 end
 phys := _sftp_join(st, path)
+defer mem.Free(phys as void*)
 if not _sftp_inside(st, phys) or str.Equals(phys, st.root):
 _sftp_status(sess, ch, id, _SFX_PERMISSION_DENIED, "permission denied")
 ret
@@ -461539,25 +461842,31 @@ end
 func _sftp_op_realpath(
 sess &: SrvSession, ch &: SrvChannel, st: SftpSessionState, id: u32, r &: Reader
 ):
-path := RGetStringAsStr(r)
+path := _srv_get_str(r)
+defer mem.Free(path as void*)
 if r.bad:
 _sftp_status(sess, ch, id, _SFX_FAILURE, "bad request")
 ret
 end
 virt := _sftp_virtual(st, path)
+defer mem.Free(virt as void*)
 _sftp_reply_name_count(sess, ch, id, virt, virt)
 end
 func _sftp_op_rename(
 sess &: SrvSession, ch &: SrvChannel, st: SftpSessionState, id: u32, r &: Reader
 ):
-old_path := RGetStringAsStr(r)
-new_path := RGetStringAsStr(r)
+old_path := _srv_get_str(r)
+defer mem.Free(old_path as void*)
+new_path := _srv_get_str(r)
+defer mem.Free(new_path as void*)
 if r.bad:
 _sftp_status(sess, ch, id, _SFX_FAILURE, "bad request")
 ret
 end
 old_phys := _sftp_join(st, old_path)
+defer mem.Free(old_phys as void*)
 new_phys := _sftp_join(st, new_path)
+defer mem.Free(new_phys as void*)
 if not _sftp_parent_inside(
 st, old_phys
 ) or not _sftp_parent_inside(st, new_phys) or not _sftp_inside(st, new_phys):
@@ -461577,34 +461886,41 @@ end
 func _sftp_op_readlink(
 sess &: SrvSession, ch &: SrvChannel, st: SftpSessionState, id: u32, r &: Reader
 ):
-path := RGetStringAsStr(r)
+path := _srv_get_str(r)
+defer mem.Free(path as void*)
 if r.bad:
 _sftp_status(sess, ch, id, _SFX_FAILURE, "bad request")
 ret
 end
 phys := _sftp_join(st, path)
+defer mem.Free(phys as void*)
 if not _sftp_entry_inside(st, phys) or not _sftp_is_link(phys):
 _sftp_status(sess, ch, id, _SFX_NO_SUCH_FILE, "no such link")
 ret
 end
 target := _sftp_readlink(phys)
+defer _free_name_list(target)
 _sftp_reply_name_count(sess, ch, id, target, target)
 end
 func _sftp_op_symlink(
 sess &: SrvSession, ch &: SrvChannel, st: SftpSessionState, id: u32, r &: Reader
 ):
-target_path := RGetStringAsStr(r)
-link_path := RGetStringAsStr(r)
+target_path := _srv_get_str(r)
+defer mem.Free(target_path as void*)
+link_path := _srv_get_str(r)
+defer mem.Free(link_path as void*)
 if r.bad:
 _sftp_status(sess, ch, id, _SFX_FAILURE, "bad request")
 ret
 end
 link_phys := _sftp_join(st, link_path)
+defer mem.Free(link_phys as void*)
 if str.Equals(link_phys, st.root) or not _sftp_parent_inside(st, link_phys):
 _sftp_status(sess, ch, id, _SFX_PERMISSION_DENIED, "permission denied")
 ret
 end
 target := _sftp_link_target(st, link_phys, target_path)
+defer mem.Free(target as void*)
 if target.len() == 0:
 _sftp_status(sess, ch, id, _SFX_PERMISSION_DENIED, "permission denied")
 ret
@@ -461619,16 +461935,21 @@ end
 func _sftp_op_extended(
 sess &: SrvSession, ch &: SrvChannel, st: SftpSessionState, id: u32, r &: Reader
 ):
-op := RGetStringAsStr(r)
+op := _srv_get_str(r)
+defer mem.Free(op as void*)
 if r.bad:
 _sftp_status(sess, ch, id, _SFX_FAILURE, "bad request")
 ret
 end
 if str.Equals(op, "posix-rename@openssh.com"):
-old_path := RGetStringAsStr(r)
-new_path := RGetStringAsStr(r)
+old_path := _srv_get_str(r)
+defer mem.Free(old_path as void*)
+new_path := _srv_get_str(r)
+defer mem.Free(new_path as void*)
 old_phys := _sftp_join(st, old_path)
+defer mem.Free(old_phys as void*)
 new_phys := _sftp_join(st, new_path)
+defer mem.Free(new_phys as void*)
 if not _sftp_parent_inside(
 st, old_phys
 ) or not _sftp_parent_inside(st, new_phys) or not _sftp_inside(st, new_phys):
@@ -461643,13 +461964,16 @@ _sftp_status(sess, ch, id, SSH_FX_OK, "ok")
 ret
 end
 if str.Equals(op, "fsync@openssh.com"):
-_handle := RGetStringAsStr(r)
+_handle := _srv_get_str(r)
+defer mem.Free(_handle as void*)
 _sftp_status(sess, ch, id, SSH_FX_OK, "ok")
 ret
 end
 if str.Equals(op, "statvfs@openssh.com"):
-path := RGetStringAsStr(r)
+path := _srv_get_str(r)
+defer mem.Free(path as void*)
 phys := _sftp_join(st, path)
+defer mem.Free(phys as void*)
 _exists := os.Exists(phys)
 mut body := NewBuf(96)
 BufPutUint32(body, id)
@@ -461749,6 +462073,8 @@ mut st := SftpSessionState {}
 st.root = _srv_root_abs(sess.cfg.root)
 st.home = _srv_clean_virtual(sess.home)
 st.handles = Vector {} as Vector<SftpFileHandle>
+defer mem.Free(st.root as void*)
+defer mem.Free(st.home as void*)
 _sftp_server_loop(sess, ch, st)
 mut i := 0
 until i < st.handles.Len():
@@ -461831,6 +462157,7 @@ FreeBuf(lb)
 if not toolong and str.StartsWith(line, "SSH-"):
 ret line
 end
+mem.Free(line as void*)
 attempt++
 end
 ret ""
@@ -462459,11 +462786,16 @@ end
 sc.users = users
 ret sc
 end
+func _serve_one(fd: i64, cfg: Config, host_key: str):
+mut sc := _ssh_config(cfg, host_key)
+_served := ssh.ServeConnection(fd, sc)
+sc.users.Free()
+end
 func _serve_next(sh: _Shared*, jobs: chan.Chan<i64>):
 mut ok := false
 fd := jobs.Recv(ok)
 if ok:
-_served := ssh.ServeConnection(fd, _ssh_config(sh.config, sh.host_key))
+_serve_one(fd, sh.config, sh.host_key)
 _left := atomic_add(sh.active, -1 as i64)
 end
 end
@@ -462530,7 +462862,7 @@ pub func ServeOnce(srv &: Server): bool:
 if not tcp.Ok(srv.listener): ret false end
 conn := tcp.Accept(srv.listener)
 if not tcp.ConnOk(conn): ret false end
-_served := ssh.ServeConnection(conn.fd, _ssh_config(srv.config, srv._host_key))
+_serve_one(conn.fd, srv.config, srv._host_key)
 ret true
 end
 @en "Serve"
@@ -480483,19 +480815,20 @@ b := pem.Find(begintag)
 if b >= 0:
 bodystart := b + begintag.Len()
 e := str.IndexFrom(pem, endtag, bodystart)
+mem.Free(endtag as void*)
 if e >= 0:
 room := (e - bodystart) / 4 * 3 + 8
 mut der := _newbuf(room)
 mut good := false
 mut got := 0
+body := pem.Substr(bodystart, e - bodystart)
 try:
-got = encoding.Base64DecodeBytes(
-pem.Substr(bodystart, e - bodystart), der.p, room
-)
+got = encoding.Base64DecodeBytes(body, der.p, room)
 good = true
 catch:
 good = false
 end
+mem.Free(body as void*)
 if good and got > 0:
 rd := _newreader(der.p, got)
 if mi == 0:
@@ -480508,10 +480841,12 @@ end
 end
 _buf_wipe(der)
 if k.ok:
+mem.Free(begintag as void*)
 ret k
 end
 end
 end
+mem.Free(begintag as void*)
 mi++
 end
 ret k

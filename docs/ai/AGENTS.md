@@ -739,7 +739,7 @@ cross as JSON (E285), top level of the entry file only (E287), one per name (E28
 from `env.Get` and `env` in browser code is E286; backend imports (`db`, `fs`,
 `os`, process, router) warn W280 unless `salam.cfg` sets `allow_backend =
 true`; a static build that reaches one is E289 unless the page sets `server =
-"https://..."`. Lesson: `/learn/server-rendering/`.
+"https://..."`. Lesson: `/learn/layout/server-rendering/`.
 
 ## 14. UI: one `page:` language for web, desktop, Android and iOS
 

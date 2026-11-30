@@ -146,7 +146,9 @@ fi
 if [ -n "$EMBED_DIR" ] && [ "$(getconf LONG_BIT 2>/dev/null)" != 32 ]; then
     OWN=
 fi
-"$BUILDER" build "$ROOT/compiler/main.salam" --output="$OUT" "$@" --spelling=off $OWN
+# An explicit -O2 keeps the compiler itself on the LLVM or C backend: the
+# native backend is only the default of a build that names no optimization.
+"$BUILDER" build "$ROOT/compiler/main.salam" --output="$OUT" -O2 "$@" --spelling=off $OWN
 rm -f "$OUT.stage1"
 
 [ -x "$OUT" ] || {

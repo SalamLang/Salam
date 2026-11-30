@@ -293,7 +293,7 @@ serve `index.html` for `/s/<token>`.
 
 `node ai/backend/tests/share_flow.mjs` tests it against a running API and the engine
 mock; `SHARE_SQL` (a `mariadb` command line) also runs the expiry by clock check.
-`salam exec ai/backend/tests/share_test.salam` tests the pure helpers.
+`salam run ai/backend/tests/share_test.salam --generator=vm` tests the pure helpers.
 
 ### Voice messages in the Telegram bot
 
@@ -370,8 +370,8 @@ in Persian and English and starts answering.
 
 `node ai/backend/tests/telegram_flow.mjs` tests it against a running API with
 `ai/backend/tests/telegram_mock.mjs` standing in for Telegram (`AI_TELEGRAM_API`);
-`salam exec ai/backend/tests/tgmd_test.salam` tests the Markdown converter, and
-`salam exec ai/backend/tests/policy_test.salam` tests the language detection of the Salam-only rule.
+`salam run ai/backend/tests/tgmd_test.salam --generator=vm` tests the Markdown converter, and
+`salam run ai/backend/tests/policy_test.salam --generator=vm` tests the language detection of the Salam-only rule.
 
 After the compiler check, a finished answer also goes through a practice check (`Practice` in `policy.salam`). It sends the answer back once, as `<practice_check>`, when a Salam block hand-writes a hex or decimal parser that `conv` already has, or when the identifiers a block declares are in the wrong language for it (English names in Persian code, Persian names in English code; functions, parameters, struct fields, enum members, generic parameters, constants, loop and `catch` names). It also asks for spaces in multi-word Persian names instead of underscores, which the compiler accepts for functions, methods, parameters, fields, enum members and variables; types, constants, loop and `catch` names and lambda and `extern:` parameters take one word, joined with a half-space. It reads code only: strings and comments are blanked first, and the language comes from counting keyword tokens, so Persian text in an English program never changes the verdict. Single-letter names, common acronyms, `test_` functions and `extern:` blocks are exempt, and a block with no clear language is left alone. It also asks for `conv.FormatInt` or `str.Upper` when a block hand-writes them. The same policy test covers it.
 
@@ -894,7 +894,7 @@ it creates is the admin, and `AI_ADMIN_EMAILS=reserved@test.ir`.
 
 ## Session devices
 
-`backend/ua.salam` turns a user agent, optional client hints and what a desktop agent reported into one `device` object: `os` (Windows, macOS, Linux, Android, iOS, iPadOS, ChromeOS, ...), `os_ver`, `os_label` (for example `Windows 11`, `macOS 15`, `Ubuntu 24.04`, `Android 16`), `distro`, `build`, `kind` (`desktop`, `mobile`, `tablet`, `tv`, `bot`, `cli`, `unknown`), `model`, `browser`, `browser_ver`, `browser_label`, `engine`, `arch` (`x64`, `arm64`, `x86`, `arm`), `tool` (a bot, crawler or command-line tool such as cURL) and `webview`. Garbage or an empty user agent gives `kind: "unknown"` and empty fields, never an error. `salam exec ai/backend/tests/ua_test.salam` runs about 130 cases.
+`backend/ua.salam` turns a user agent, optional client hints and what a desktop agent reported into one `device` object: `os` (Windows, macOS, Linux, Android, iOS, iPadOS, ChromeOS, ...), `os_ver`, `os_label` (for example `Windows 11`, `macOS 15`, `Ubuntu 24.04`, `Android 16`), `distro`, `build`, `kind` (`desktop`, `mobile`, `tablet`, `tv`, `bot`, `cli`, `unknown`), `model`, `browser`, `browser_ver`, `browser_label`, `engine`, `arch` (`x64`, `arm64`, `x86`, `arm`), `tool` (a bot, crawler or command-line tool such as cURL) and `webview`. Garbage or an empty user agent gives `kind: "unknown"` and empty fields, never an error. `salam run ai/backend/tests/ua_test.salam --generator=vm` runs about 130 cases.
 
 What the parser knows and why:
 

@@ -22,9 +22,9 @@ Salam is a statically typed, compiled, general-purpose systems language. The
 **general language transpiles to C** and builds to a native executable; embedded
 **`page:`** blocks describe a user interface once and compile to two targets, a web
 page (HTML, CSS and JS) or a native desktop window. It can also be run with an
-interpreter (`salam exec`, pure compute only) that compiles each function to
-register bytecode on first call (`SALAM_VM=0` falls back to the plain
-tree-walker), and cross-compiled via LLVM. Source can be written in English or Persian, with the same grammar and
+interpreter (`salam run --generator=vm`, pure compute only; Salam 0.7.3 and
+older: `salam exec`) that compiles each function to register bytecode on first
+call (`--generator=tree` selects the plain tree-walker), and cross-compiled via LLVM. Source can be written in English or Persian, with the same grammar and
 the same compiler rules in both.
 
 This skill has two parts:
@@ -97,7 +97,7 @@ When asked to convert program `X` (in some other language) into Salam:
 4. **Write idiomatic Salam** using §2 to §4, obeying the strict rules in §6
    (unused = error, `until` = while, manual `.Free()`, integer `/` truncates,
    errors through `throw`/`try`, `mut` to reassign, `pub` to export, top-level ordering).
-5. **Verify** with `salam exec file.salam` (interpreter) or `salam build
+5. **Verify** with `salam run file.salam --generator=vm` (interpreter) or `salam build
 file.salam --output=app` (§10). Fix every warning; most are hard errors.
 
 Keep the program's structure and names recognizable, but produce _idiomatic_
@@ -987,7 +987,7 @@ A plain value whose type is exactly one of the members coerces in
 automatically, in struct literals, assignments, arguments, returns and
 defaults (`Reading { value = "offline" }`). Narrow it back with `match` on
 **type-name** patterns (`int n: ... end`, `str s: ... end`). `match` on a
-union works on every backend, `salam exec` included.
+union works on every backend, `salam run --generator=vm` included.
 
 In an expression position (after `as`), parenthesize the union so it is not
 read as the boolean `or` operator: `x as (int or str)`, not `x as int or str`
@@ -3005,7 +3005,7 @@ quoted Persian words).
 ```sh
 salam check app.salam                   # all of build before code generation, imports included: the fast loop after every edit
 salam check app.salam --switch-lint=warn   # also flag if-chains that could be a switch (W145; off by default)
-salam exec app.salam                    # run with the interpreter (pure compute, no C toolchain)
+salam run app.salam --generator=vm      # run with the interpreter (pure compute, no C toolchain)
 salam run app.salam                     # build + run, keep nothing
 salam build app.salam --output=app      # native executable (add --keep-temp to inspect the C)
 salam obj app.salam                     # object file only
@@ -3083,7 +3083,7 @@ Every published file has a `.sha256` beside it, and the agent release also has
 Before calling anything impossible, look in `tests/`, `std/` and `docs/`:
 
 - `salam help` lists every command: `build`, `check`, `test`, `obj`, `llvm`,
-  `js`, `web`, `serve`, `bundle`, `run`, `exec`, `new`, `init`, `add`,
+  `js`, `web`, `serve`, `bundle`, `run`, `new`, `init`, `add`,
   `remove`, `update`, `deps`, `install`, `uninstall`, `search`, `format`,
   `doc`, `translate`, `page`, `debug`, `memcheck`, `inspect`, `lsp`
   (language server), `dap` (debug adapter, not on Windows yet), `cli`,
@@ -3214,13 +3214,13 @@ target needs wasi-sdk (`$WASI_SDK_PATH`, `~/.salam/wasi-sdk` or
 
 **Always verify a converted program.** Run `salam check file.salam` after every
 edit (exit 1 on any error, `--error-format=json` for one JSON object per
-diagnostic), then `salam exec file.salam` for a quick check of pure logic; use
+diagnostic), then `salam run file.salam --generator=vm` for a quick check of pure logic; use
 `salam build … --output=…` (or `salam run`) when it uses FFI, threads, or the
 full stdlib. Resolve every diagnostic; in Salam most are hard errors (§6).
 
-> **`salam exec` (the interpreter) is a subset of the compiled language.** Some
+> **The interpreter (`salam run --generator=vm`) is a subset of the compiled language.** Some
 > features (notably `Variant` type-pattern `match`, and parts of FFI/threads)
-> only work through the C/LLVM backend. If `exec` reports a runtime error like
+> only work through the C/LLVM backend. If it reports a runtime error like
 > "undefined variable 'i64'" on a `match` arm, that feature isn't interpreted:
 > verify it with `salam run` / `salam build` instead. Treat the **compiled
 > backend as the source of truth**, which is also what a self-hosting port targets.
@@ -3371,7 +3371,7 @@ in dependency order:
 | `codegen`                             | 4.8k                      | AST → C (the default backend)                                       |
 | `llvm`                                | 5.7k                      | AST → LLVM IR (cross-compile backend)                               |
 | `jsgen` / `layout` / `minify` / `web` | 2.6k / 2.5k / 0.3k / 0.4k | JS + layout-DSL → HTML/CSS/JS                                       |
-| `interp`                              | 3.5k                      | tree-walking interpreter (`salam exec`)                             |
+| `interp`                              | 3.5k                      | interpreter (`salam run --generator=vm`)                            |
 | `driver` / `cli`                      | 4.6k / 0.7k               | command dispatch, build orchestration                               |
 | `diag` / `logger` / `xml`             | 0.8k / 0.3k / 0.2k        | errors, logging, `--emit-tokens/-ast/-symbol`                       |
 | `i18n` / `langpack`                   | 1.6k / 0.4k               | English/Persian keyword & symbol tables                             |

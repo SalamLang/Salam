@@ -65,7 +65,7 @@ Salam is much larger than "a compiler that writes executables". When a task
 looks impossible, the answer is usually already in `tests/`, `std/` or `docs/`.
 
 - **Commands** (`salam help` prints every one): `build`, `check`, `test`,
-  `obj`, `llvm`, `serve`, `bundle`, `run`, `exec`, `new`, `init`,
+  `obj`, `llvm`, `serve`, `bundle`, `run`, `new`, `init`,
   `add`, `remove`, `update`, `deps`, `install`, `uninstall`, `search`,
   `format`, `doc`, `translate`, `sql check`, `sql generate`, `page` (REPL),
   `debug`, `memcheck`, `inspect`, `cli` (REPL), `upgrade`, `upgrade-std` (std/ only), `version`.
@@ -854,10 +854,11 @@ files`; give every source file a name unique across the whole project.
   real effect (a sleep, a print, an atomic) or build it with
   `--backend=llvm`.
 
-- **The interpreter's HTTPS is slow.** `salam exec` supports networking,
+- **The interpreter's HTTPS is slow.** `salam run --generator=vm` (0.7.3 and
+  older: `salam exec`) supports networking,
   including the TLS path in `net.http`, but the handshake's certificate-chain
   math runs as interpreted Salam instead of native code, so a real HTTPS
-  request can take upward of a minute. `salam exec` has no deadline by
+  request can take upward of a minute. The interpreter has no deadline by
   default; a caller that sets one (`--timeout=MS`, `SALAM_EXEC_TIMEOUT_MS`, or
   the MCP server's `SALAM_MCP_RUN_TIMEOUT`) needs it in the tens of seconds
   for HTTPS. Plain `http://` has none of this cost, and `salam run` compiles

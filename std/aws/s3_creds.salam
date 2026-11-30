@@ -14,6 +14,7 @@
 package aws
 
 import str
+import mem
 import env
 import os
 
@@ -40,20 +41,25 @@ func _line_at(text: str, from: int, stop &: int): str:
     n := text.Len()
     if from >= n:
         stop = n
-        ret ""
+        ret str.Clone("")
     end
     mut e := str.IndexFrom(text, "\n", from)
     if e < 0: e = n end
     stop = e + 1
     mut line := text.Substr(from, e - from)
     if line.Len() > 0 and str.EndsWith(line, "\r"):
-        line = line.Substr(0, line.Len() - 1)
+        bare := line.Substr(0, line.Len() - 1)
+        mem.Free(line as void*)
+        line = bare
     end
     ret line
 end
 
 func _ini_value(text: str, section: str, key: str): str:
     want := "[" + section + "]"
+    defer mem.Free(want as void*)
+    wanted := key.Lower()
+    defer mem.Free(wanted as void*)
     mut inside := false
     mut pos := 0
     until pos < text.Len():
@@ -61,21 +67,38 @@ func _ini_value(text: str, section: str, key: str): str:
         raw := _line_at(text, pos, next)
         pos = next
         line := raw.Trim()
+        mem.Free(raw as void*)
         if line.Len() == 0 or str.StartsWith(line, "#") or str.StartsWith(line, ";"):
+            mem.Free(line as void*)
             continue
         end
         if str.StartsWith(line, "["):
             inside = line == want
+            mem.Free(line as void*)
             continue
         end
-        if not inside: continue end
         eq_at := line.Find("=")
-        if eq_at < 0: continue end
-        if line.Substr(0, eq_at).Trim().Lower() == key.Lower():
-            ret line.Substr(eq_at + 1, line.Len() - eq_at - 1).Trim()
+        if not inside or eq_at < 0:
+            mem.Free(line as void*)
+            continue
         end
+        left := line.Substr(0, eq_at)
+        name := left.Trim()
+        lower := name.Lower()
+        hit := lower == wanted
+        mem.Free(left as void*)
+        mem.Free(name as void*)
+        mem.Free(lower as void*)
+        if hit:
+            right := line.Substr(eq_at + 1, line.Len() - eq_at - 1)
+            value := right.Trim()
+            mem.Free(right as void*)
+            mem.Free(line as void*)
+            ret value
+        end
+        mem.Free(line as void*)
     end
-    ret ""
+    ret str.Clone("")
 end
 
 func _home(): str:
@@ -199,7 +222,9 @@ pub func CredentialsPath(): str:
     if override.Len() > 0: ret override end
     home := _home()
     if home.Len() == 0: ret "" end
-    ret home + "/.aws/credentials"
+    path := home + "/.aws/credentials"
+    mem.Free(home as void*)
+    ret path
 end
 
 @en "ConfigPath"
@@ -209,7 +234,9 @@ pub func ConfigPath(): str:
     if override.Len() > 0: ret override end
     home := _home()
     if home.Len() == 0: ret "" end
-    ret home + "/.aws/config"
+    path := home + "/.aws/config"
+    mem.Free(home as void*)
+    ret path
 end
 
 @en "FromProfile"
@@ -225,17 +252,27 @@ pub func FromProfile(profile: str, bucket: str): Config:
         cfg.access_key = _ini_value(text, name, "aws_access_key_id")
         cfg.secret_key = _ini_value(text, name, "aws_secret_access_key")
         cfg.session_token = _ini_value(text, name, "aws_session_token")
+        mem.Free(text as void*)
     end
-    mut region := ""
+    if creds_path.Len() > 0: mem.Free(creds_path as void*) end
     conf_path := ConfigPath()
     if conf_path.Len() > 0 and os.Exists(conf_path):
         text := os.ReadFile(conf_path)
-        region = _ini_value(text, name, "region")
+        mut region := _ini_value(text, name, "region")
         if region.Len() == 0:
-            region = _ini_value(text, "profile " + name, "region")
+            mem.Free(region as void*)
+            section := "profile " + name
+            region = _ini_value(text, section, "region")
+            mem.Free(section as void*)
+        end
+        mem.Free(text as void*)
+        if region.Len() > 0:
+            cfg.region = region
+        else:
+            mem.Free(region as void*)
         end
     end
-    if region.Len() > 0: cfg.region = region end
+    if conf_path.Len() > 0: mem.Free(conf_path as void*) end
     cfg.endpoint = AwsEndpoint(cfg.region)
     cfg.path_style = false
     ret cfg

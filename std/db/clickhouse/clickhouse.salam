@@ -16,6 +16,7 @@
 package clickhouse
 
 import str
+import mem
 import conv
 import encoding
 import encoding.json
@@ -171,7 +172,12 @@ pub struct Conn:
             ret http.Response { err = this.err }
         end
         opts := http.RequestOptions { timeout_ms = this.opts.timeout_ms }
-        r := http.Do(method, this.base + path + qs, _headers(this.opts), body, opts)
+        target := this.base + path + qs
+        mut headers := _headers(this.opts)
+        r := http.Do(method, target, headers, body, opts)
+        headers.Free()
+        if r.url.Len() > 0 and (r.url as void*) != (target as void*): mem.Free(r.url as void*) end
+        mem.Free(target as void*)
         if r.err.Len() > 0:
             this.err = r.err
             ret r
@@ -180,9 +186,14 @@ pub struct Conn:
         this.query_id = http.GetHeader(r, "X-ClickHouse-Query-Id")
         summary := http.GetHeader(r, "X-ClickHouse-Summary")
         if summary.Len() > 0:
-            this.read_rows = conv.ParseIntOr(json.Get(summary, "read_rows"), 0 as i64)
-            this.written_rows = conv.ParseIntOr(json.Get(summary, "written_rows"), 0 as i64)
+            read := json.Get(summary, "read_rows")
+            this.read_rows = conv.ParseIntOr(read, 0 as i64)
+            mem.Free(read as void*)
+            written := json.Get(summary, "written_rows")
+            this.written_rows = conv.ParseIntOr(written, 0 as i64)
+            mem.Free(written as void*)
         end
+        mem.Free(summary as void*)
         if r.status < 200 or r.status >= 300:
             this.code = _exception_code(r)
             this.err = str.Trim(r.body)
@@ -206,8 +217,9 @@ pub struct Conn:
     @fa "پینگ"
     pub func Ping(): bool:
         r := this._send("GET", "/ping", "", "")
-        if this.err.Len() > 0: ret false end
-        ret str.StartsWith(r.body, "Ok")
+        ok := this.err.Len() == 0 and str.StartsWith(r.body, "Ok")
+        http.FreeResponse(r)
+        ret ok
     end
 
     @en "Exec"
@@ -217,9 +229,12 @@ pub struct Conn:
         bound := _bind(sql, args, good)
         if not good:
             this.err = "the number of placeholders does not match the number of arguments"
+            mem.Free(bound as void*)
             ret false
         end
-        ret this.ExecParams(bound, HashMap {} as HashMap<str, str>)
+        done := this.ExecParams(bound, HashMap {} as HashMap<str, str>)
+        mem.Free(bound as void*)
+        ret done
     end
 
     @en "ExecParams"
@@ -237,13 +252,18 @@ pub struct Conn:
             this.err = "the number of placeholders does not match the number of arguments"
             ret false
         end
-        ret this.ExecFull(bound, HashMap {} as HashMap<str, str>, settings)
+        done := this.ExecFull(bound, HashMap {} as HashMap<str, str>, settings)
+        mem.Free(bound as void*)
+        ret done
     end
 
     @en "ExecFull"
     @fa "اجرای کامل"
     pub func ExecFull(sql: str, params: HashMap<str, str>, extra: HashMap<str, str>): bool:
-        _ := this._send("POST", "/", _query_string(this.opts, params, extra, false), sql)
+        qs := _query_string(this.opts, params, extra, false)
+        r := this._send("POST", "/", qs, sql)
+        mem.Free(qs as void*)
+        http.FreeResponse(r)
         ret this.err.Len() == 0
     end
 
@@ -254,9 +274,12 @@ pub struct Conn:
         bound := _bind(sql, args, good)
         if not good:
             this.err = "the number of placeholders does not match the number of arguments"
+            mem.Free(bound as void*)
             ret Rows { err = this.err }
         end
-        ret this.QueryParams(bound, HashMap {} as HashMap<str, str>)
+        rows := this.QueryParams(bound, HashMap {} as HashMap<str, str>)
+        mem.Free(bound as void*)
+        ret rows
     end
 
     @en "QueryParams"
@@ -274,7 +297,9 @@ pub struct Conn:
             this.err = "the number of placeholders does not match the number of arguments"
             ret Rows { err = this.err }
         end
-        ret this.QueryFull(bound, HashMap {} as HashMap<str, str>, settings)
+        rows := this.QueryFull(bound, HashMap {} as HashMap<str, str>, settings)
+        mem.Free(bound as void*)
+        ret rows
     end
 
     @en "QueryRow"
@@ -290,9 +315,16 @@ pub struct Conn:
     @en "QueryFull"
     @fa "پرسمان کامل"
     pub func QueryFull(sql: str, params: HashMap<str, str>, extra: HashMap<str, str>): Rows:
-        r := this._send("POST", "/", _query_string(this.opts, params, extra, true), sql)
-        if this.err.Len() > 0: ret Rows { err = this.err } end
-        ret _parse_rows(r.body)
+        qs := _query_string(this.opts, params, extra, true)
+        r := this._send("POST", "/", qs, sql)
+        mem.Free(qs as void*)
+        if this.err.Len() > 0:
+            http.FreeResponse(r)
+            ret Rows { err = this.err }
+        end
+        rows := _parse_rows(r.body)
+        http.FreeResponse(r)
+        ret rows
     end
 
     @en "QueryText"
@@ -377,13 +409,20 @@ func _query_string(o: Options, params: HashMap<str, str>, extra: HashMap<str, st
     each k, v in params:
         parts.Push("param_" + encoding.URLEncode(k) + "=" + encoding.URLEncode(v))
     end
+    owned := parts.Len()
     if reading:
         parts.Push("default_format=JSONCompact")
         parts.Push("output_format_json_quote_64bit_integers=1")
         parts.Push("output_format_json_quote_denormals=1")
     end
     if parts.Len() == 0: ret str.Clone("") end
-    ret "?" + str.Join(parts, "&")
+    joined := str.Join(parts, "&")
+    repeat owned in i:
+        mem.Free(parts.Get(i) as void*)
+    end
+    out := "?" + joined
+    mem.Free(joined as void*)
+    ret out
 end
 
 func _headers(o: Options): HashMap<str, str>:
@@ -399,8 +438,9 @@ end
 
 func _header_code(r: http.Response): int:
     hv := http.GetHeader(r, "X-ClickHouse-Exception-Code")
-    if hv.Len() > 0: ret conv.ParseIntOr(hv, 0 as i64) as int end
-    ret 0
+    code := conv.ParseIntOr(hv, 0 as i64) as int
+    mem.Free(hv as void*)
+    ret code
 end
 
 func _code_in(body: str, at: int): int:

@@ -20,6 +20,7 @@ import io
 import mem
 import net.http
 import net.tcp
+import os
 import str
 import sync
 import tls
@@ -42,13 +43,37 @@ const KEY := "-----BEGIN EC PRIVATE KEY-----" + "\n" +
 
 const CREDS := "[default]\naws_access_key_id = AK0\n[work]\n# note\nAWS_ACCESS_KEY_ID = AKWORK\naws_secret_access_key = SKWORK\r\naws_session_token=TOKWORK\n"
 
-const CONFIG := "[profile work]\nregion = eu-west-1\n[profile only]\naws_access_key_id = AKCONF\naws_secret_access_key = SKCONF\n"
+const CONFIG := "[profile work]\nregion = eu-west-1\n[profile only]\naws_access_key_id = AKCONF\naws_secret_access_key = SKCONF\n[profile looped]\nrole_arn = arn:x\nsource_profile = looped\n[profile tokened]\nrole_arn = arn:y\nweb_identity_token_file = /salam/no/such/token\n"
 
 mut PORT := 0
 mut wg := sync.NewWaitGroup()
 
 func drop(s: str):
     mem.Free(s as void*)
+end
+
+func read_request(c: tcp.Conn): str:
+    buf := mem.Allocate(4096 as u64)
+    defer mem.Free(buf)
+    mut sb := str.NewBuilder()
+    defer str.BufFree(sb)
+    mut done := false
+    until not done:
+        got := tcp.ReadBytes(c, buf, 4096)
+        if got <= 0: break end
+        repeat got in i:
+            str.BufAppendChar(sb, (buf as u8*)[i] as int)
+        end
+        text := str.BufStr(sb)
+        at := text.Find("\r\n\r\n")
+        if at >= 0:
+            length := http.HeaderValue(text, "Content-Length")
+            done = text.Len() - at - 4 >= length.ToInt()
+            if length.Len() > 0: drop(length) end
+        end
+        drop(text)
+    end
+    ret str.BufStr(sb)
 end
 
 func serve():
@@ -58,7 +83,7 @@ func serve():
     mut running := true
     until running:
         c := tcp.Accept(srv)
-        head := tcp.Read(c, 4096)
+        head := read_request(c)
         if str.StartsWith(head, "GET /__stop "):
             running = false
         else:
@@ -155,8 +180,26 @@ func links(): int:
     ret total
 end
 
-func certificates(): int:
-    mut cfg := tls.NewServerConfig("leak_crt.pem", "leak_key.pem")
+func roles(): int:
+    options := aws.ChainOptions {}
+    looped := aws.FromProfileCredentials("looped", options)
+    mut total := looped.code.Len()
+    drop(looped.error)
+    tokened := aws.FromProfileCredentials("tokened", options)
+    total += tokened.code.Len()
+    drop(tokened.error)
+    ret total
+end
+
+func scratch(name: str): str:
+    base := os.TempDir()
+    out := base + "/salam_client_leak_" + str.FromInt(PORT as i64) + "_" + name
+    drop(base)
+    ret out
+end
+
+func certificates(crt_path: str, key_path: str): int:
+    mut cfg := tls.NewServerConfig(crt_path, key_path)
     mut total := cfg.ok ? 1 : 0
     tls.FreeRoots(cfg.chain)
     tls.FreePrivateKey(cfg.key)
@@ -207,21 +250,26 @@ func database(): i64:
 end
 
 func main:
-    io.WriteFile("leak_crt.pem", CRT)
-    io.WriteFile("leak_key.pem", KEY)
-    io.WriteFile("leak_credentials", CREDS)
-    io.WriteFile("leak_config", CONFIG)
-    env.Set("AWS_SHARED_CREDENTIALS_FILE", "leak_credentials")
-    env.Set("AWS_CONFIG_FILE", "leak_config")
     sync.Add(wg, 1 as i64)
     t := spawn(serve)
     sync.Wait(wg)
+    crt_path := scratch("crt.pem")
+    key_path := scratch("key.pem")
+    creds_path := scratch("credentials")
+    config_path := scratch("config")
+    io.WriteFile(crt_path, CRT)
+    io.WriteFile(key_path, KEY)
+    io.WriteFile(creds_path, CREDS)
+    io.WriteFile(config_path, CONFIG)
+    env.Set("AWS_SHARED_CREDENTIALS_FILE", creds_path)
+    env.Set("AWS_CONFIG_FILE", config_path)
     repeat 3:
         println "endpoints", endpoints()
         println "ini", ini()
         println "profiles", profiles()
         println "links", links()
-        println "certificates", certificates()
+        println "roles", roles()
+        println "certificates", certificates(crt_path, key_path)
         println "raw", raw()
         println "database", database()
     end
@@ -229,4 +277,12 @@ func main:
     tcp.Write(c, "GET /__stop HTTP/1.1\r\n\r\n")
     tcp.Close(c)
     join(t)
+    os.Remove(crt_path)
+    os.Remove(key_path)
+    os.Remove(creds_path)
+    os.Remove(config_path)
+    drop(crt_path)
+    drop(key_path)
+    drop(creds_path)
+    drop(config_path)
 end

@@ -62,7 +62,7 @@ install -Dm0644 LICENSE %{buildroot}%{_datadir}/licenses/salam/LICENSE
 
 %check
 printf 'func main:\n    println "salam"\nend\n' > hello.salam
-SALAM_STD=%{buildroot}%{_libdir}/salam/std %{buildroot}%{_libdir}/salam/salam exec hello.salam | grep -qx salam
+SALAM_STD=%{buildroot}%{_libdir}/salam/std %{buildroot}%{_libdir}/salam/salam run hello.salam --generator=vm | grep -qx salam
 
 %files
 %license LICENSE

@@ -111,7 +111,9 @@ EOS
 build build main.salam util.salam --backend=native -o direct
 ./direct
 build build main.salam util.salam --log-level=info -o auto
-grep -q "built-in link:" build.log || echo "not built natively"
+if ! grep -q "built-in link:" build.log || grep -q -e "-> main\.c" build.log; then
+    echo "not built natively"
+fi
 ./auto
 
 cat >loose.salam <<'EOS'
@@ -139,6 +141,23 @@ end
 EOS
 build build helper.salam second.salam -o later
 ./later
+
+mkdir shapes
+cat >shapes/shapes.salam <<'EOS'
+func main:
+    println greet()
+end
+EOS
+cat >shapes/text.salam <<'EOS'
+func greet(): str:
+    ret "hi"
+end
+EOS
+if "$salam" build shapes/shapes.salam shapes/text.salam --force --no-color >build.log 2>&1; then
+    echo "a sibling listed again was accepted"
+else
+    echo "sibling listed again rejected"
+fi
 
 cat >broken.salam <<'EOS'
 package broken

@@ -323,6 +323,29 @@ pub func Llvm(opt &: Dr): int:
         lg.Log(lgr, lg.PH_DRIVER, lg.LOG_ERROR, i18.Tr("salam: no input file"))
         ret 2
     end
+    if opt.inputs.Len() > 1:
+        quiet := str.Equals(opt.backend, "auto") and str.Len(opt.llvm_target) == 0
+        lg.Log(
+            lgr,
+            lg.PH_DRIVER,
+            quiet ? lg.LOG_INFO : lg.LOG_ERROR,
+            i18.Tr("only the C backend builds several input files; use --backend=c")
+        )
+        ret quiet ? RC_LLVM_UNSUPPORTED : 1
+    end
+    if str.Equals(
+        opt.backend, "native"
+    ) and (str.Len(opt.entry_symbol) > 0 or str.Len(opt.linker_script) > 0):
+        lg.Log(
+            lgr,
+            lg.PH_DRIVER,
+            lg.LOG_ERROR,
+            i18.Tr(
+                "the native backend does not support --entry or --linker-script; use --backend=llvm"
+            )
+        )
+        ret 1
+    end
     mut sf := src.New()
     _pt_src := pf.Begin(pf.TP_SOURCE, opt.input)
     loaded := src.Load(opt.input, sf)
@@ -338,7 +361,13 @@ pub func Llvm(opt &: Dr): int:
                 co.ArgStr(i18.Tr(src.ReadError()))
             )
         )
-        ret 2
+        lg.Log(
+            lgr,
+            lg.PH_DRIVER,
+            lg.LOG_ERROR,
+            i18.Tr("build aborted: errors in source") + " (" + opt.input + ")"
+        )
+        ret 1
     end
     lg.SetDiagSource(lgr, sf.text, sf.len, opt.diag_style, opt.diag_format)
     lg.AddDiagSource(lgr, opt.input, sf.text, sf.len)
@@ -347,7 +376,7 @@ pub func Llvm(opt &: Dr): int:
     entry = lp.Entry(modpack)
     mut toks := tok.StreamNew(opt.input)
     _pt_lx := pf.Begin(pf.TP_LEXER, opt.input)
-    lok := lx.Run(lgr, modpack, sf, toks)
+    mut lok := lx.Run(lgr, modpack, sf, toks)
     pf.End(pf.TP_LEXER, _pt_lx)
     mut a := at.NewAst()
     mut prog := 0
@@ -366,6 +395,10 @@ pub func Llvm(opt &: Dr): int:
     if not cc.PruneProgram(a, lgr, sf.path, table, prog):
         pok = false
     end
+    mut files_ok := true
+    mut failed_files := Vector {} as Vector<str>
+    defer failed_files.Free()
+    merge_pkg_files(lgr, a, table, modpack, sf.path, prog, lok, pok, files_ok, failed_files)
     if opt.ssr_server:
         if not lo.PrepareServerPage(lgr, modpack, table, a, prog, sf.path):
             pok = false
@@ -396,7 +429,7 @@ pub func Llvm(opt &: Dr): int:
     _pt_se := pf.Begin(pf.TP_SEMANTIC, opt.input)
     sok := sm.Run(s, a, prog)
     pf.End(pf.TP_SEMANTIC, _pt_se)
-    if not lok or not pok or not sok:
+    if not lok or not pok or not sok or not files_ok:
         lg.Log(
             lgr,
             lg.PH_DRIVER,
@@ -476,6 +509,22 @@ pub func Llvm(opt &: Dr): int:
     o.fp_contract = opt.llvm_fp_contract
     o.fast_math = opt.fast_math
     o.lib_mode = is_lib
+    o.protect = opt.protect
+    each spec in opt.exports:
+        colon := str.IndexOf(spec, ":")
+        if colon <= 0 or colon >= str.Len(spec) - 1:
+            lg.Log(
+                lgr,
+                lg.PH_DRIVER,
+                lg.LOG_ERROR,
+                co.Format1(i18.Tr("invalid --export value '%s' (want Fn:CName)"), co.ArgStr(spec))
+            )
+            sm.Free(s)
+            at.FreeAst(a)
+            ret 2
+        end
+        o.exports.Push(spec)
+    end
     page_exe := npg and o.output_mode == lv.LV_OUT_EXEC
     o.cold_size = page_exe and page_size_opt(opt)
     lb.SetSplitSizeBuild(o.cold_size and opt.safe)
@@ -707,6 +756,9 @@ pub func Llvm(opt &: Dr): int:
             ret rc
         end
         if rc == 0:
+            if o.output_mode == lv.LV_OUT_EXEC:
+                protect_binary(lgr, opt, o.output_file)
+            end
             lg.Log(
                 lgr,
                 lg.PH_DRIVER,
@@ -735,13 +787,6 @@ pub func LlvmBuild(opt &: Dr): int:
         opt.llvm_emit = lv.LV_OUT_EXEC
     end
     opt.llvm_opt_level = build_opt_level(opt)
-    if opt.protect:
-        io.EPrintln(
-            i18.Tr(
-                "--protect: string obfuscation is available on the C backend only; this build keeps its string literals readable"
-            )
-        )
-    end
     rc := Llvm(opt)
     if rc != 0 and rc != RC_LLVM_UNSUPPORTED and rc != RC_LLVM_LINK_FAILED and str.Len(
         opt.llvm_target

@@ -31,12 +31,13 @@ extern:
 end
 
 const _GREETING_MS := 30000
+const _CLOSE_WAIT_MS := 30000
 
 mut _tls_slots := Vector {} as Vector<tls.Conn>
 
 struct DataConn:
     pub conn: tcp.Conn = tcp.Conn {}
-    pub tls_idx: int = -1
+    pub tc: tls.Conn = tls.Conn {}
     pub secure: bool = false
     pub ok: bool = false
 end
@@ -479,18 +480,8 @@ func _data_open(c &: Client): DataConn:
         end
     end
     if not tcp.ConnOk(raw): raw = _passive_dial(c) end
-    if not tcp.ConnOk(raw): ret d end
-    if c.prot_p:
-        tc := tcp.UpgradeTLS(raw, c.tls_cfg)
-        if not tls.ConnOk(tc):
-            mut dead := tc
-            tls.Close(dead)
-            ret d
-        end
-        _tls_slots.Push(tc)
-        d.tls_idx = _tls_slots.Len() - 1
-        d.secure = true
-        d.ok = true
+    if not tcp.ConnOk(raw):
+        c.last_code = 425
         ret d
     end
     d.conn = raw
@@ -498,43 +489,46 @@ func _data_open(c &: Client): DataConn:
     ret d
 end
 
-func _data_read(d &: DataConn, max: int): str:
-    if d.secure:
-        mut tc := _tls_slots.Get(d.tls_idx)
-        chunk := tls.Read(tc, max)
-        _tls_slots.Set(d.tls_idx, tc)
-        ret chunk
+func _data_begin(c &: Client, d &: DataConn, command: str): bool:
+    _forget(c)
+    code := _cmd(c, command)
+    if not _good(code):
+        _data_close(d)
+        ret false
     end
+    if not c.prot_p: ret true end
+    d.tc = tcp.UpgradeTLS(d.conn, c.tls_cfg)
+    if tls.ConnOk(d.tc):
+        d.secure = true
+        ret true
+    end
+    tls.Close(d.tc)
+    d.ok = false
+    if code < 200:
+        _forget(c)
+        _read_reply(c)
+    end
+    if _good(c.last_code): c.last_code = 425 end
+    ret false
+end
+
+func _data_read(d &: DataConn, max: int): str:
+    if d.secure: ret tls.Read(d.tc, max) end
     ret tcp.Read(d.conn, max)
 end
 
 func _data_write(d &: DataConn, payload: str): int:
-    if d.secure:
-        mut tc := _tls_slots.Get(d.tls_idx)
-        n := tls.Write(tc, payload)
-        _tls_slots.Set(d.tls_idx, tc)
-        ret n
-    end
+    if d.secure: ret tls.Write(d.tc, payload) end
     ret tcp.Write(d.conn, payload)
 end
 
 func _data_read_bytes(d &: DataConn, buf: void*, max: int): int:
-    if d.secure:
-        mut tc := _tls_slots.Get(d.tls_idx)
-        n := tls.ReadBytes(tc, buf, max)
-        _tls_slots.Set(d.tls_idx, tc)
-        ret n
-    end
+    if d.secure: ret tls.ReadBytes(d.tc, buf, max) end
     ret tcp.ReadBytes(d.conn, buf, max)
 end
 
 func _data_write_bytes(d &: DataConn, ptr: void*, n: int): int:
-    if d.secure:
-        mut tc := _tls_slots.Get(d.tls_idx)
-        w := tls.WriteBytes(tc, ptr, n)
-        _tls_slots.Set(d.tls_idx, tc)
-        ret w
-    end
+    if d.secure: ret tls.WriteBytes(d.tc, ptr, n) end
     ret tcp.WriteBytes(d.conn, ptr, n)
 end
 
@@ -556,13 +550,26 @@ end
 
 func _data_close(d &: DataConn):
     if d.secure:
-        mut tc := _tls_slots.Get(d.tls_idx)
-        tls.Close(tc)
-        _tls_slots.Set(d.tls_idx, tc)
+        tls.Close(d.tc)
     else:
         tcp.Close(d.conn)
     end
+    d.secure = false
     d.ok = false
+end
+
+func _data_finish(d &: DataConn):
+    if d.secure:
+        tls.CloseWrite(d.tc)
+        tcp.SetReadDeadline(d.conn, _CLOSE_WAIT_MS)
+        sink := mem.Allocate(512 as u64)
+        mut left := 64
+        until left > 0 and tls.ReadBytes(d.tc, sink, 512) > 0:
+            left--
+        end
+        mem.Free(sink)
+    end
+    _data_close(d)
 end
 
 func _drain(d &: DataConn): str:
@@ -583,12 +590,7 @@ end
 func _xfer_in(c &: Client, command: str): str:
     mut dc := _data_open(c)
     if not dc.ok: ret "" end
-    _forget(c)
-    code := _cmd(c, command)
-    if not _good(code):
-        _data_close(dc)
-        ret ""
-    end
+    if not _data_begin(c, dc, command): ret "" end
     body := _drain(dc)
     _data_close(dc)
     _forget(c)
@@ -599,15 +601,10 @@ end
 func _xfer_out(c &: Client, command: str, payload: str): bool:
     mut dc := _data_open(c)
     if not dc.ok: ret false end
-    _forget(c)
-    code := _cmd(c, command)
-    if not _good(code):
-        _data_close(dc)
-        ret false
-    end
+    if not _data_begin(c, dc, command): ret false end
     mut sent := 0
     if payload.Len() > 0: sent = _data_write(dc, payload) end
-    _data_close(dc)
+    _data_finish(dc)
     _forget(c)
     final := _read_reply(c)
     ret _good(final) and (payload.Len() == 0 or sent > 0)
@@ -616,12 +613,7 @@ end
 func _xfer_in_bytes(c &: Client, command: str): Bytes:
     mut dc := _data_open(c)
     if not dc.ok: ret _bytes_new(0) end
-    _forget(c)
-    code := _cmd(c, command)
-    if not _good(code):
-        _data_close(dc)
-        ret _bytes_new(0)
-    end
+    if not _data_begin(c, dc, command): ret _bytes_new(0) end
     body := _drain_bytes(dc)
     _data_close(dc)
     _forget(c)
@@ -632,15 +624,10 @@ end
 func _xfer_out_bytes(c &: Client, command: str, ptr: void*, n: int): bool:
     mut dc := _data_open(c)
     if not dc.ok: ret false end
-    _forget(c)
-    code := _cmd(c, command)
-    if not _good(code):
-        _data_close(dc)
-        ret false
-    end
+    if not _data_begin(c, dc, command): ret false end
     mut sent := 0
     if n > 0: sent = _data_write_bytes(dc, ptr, n) end
-    _data_close(dc)
+    _data_finish(dc)
     _forget(c)
     final := _read_reply(c)
     ret _good(final) and (n == 0 or sent == n)

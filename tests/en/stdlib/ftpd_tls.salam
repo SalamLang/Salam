@@ -1,0 +1,112 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package main
+
+import ftpd
+import ftp
+import tls
+import fs
+import fs.dir
+import str
+
+const ROOT := "salam_ftpd_tls_root"
+const CERT := "tests/fixtures/ssl/server.crt"
+const KEY := "tests/fixtures/ssl/server.key"
+
+mut srv := ftpd.Server {}
+
+func serving():
+    ftpd.Serve(srv)
+end
+
+func session(c &: ftp.Client):
+    println "login:", ftp.Login(c, "u", "p"), "private:", ftp.SecureData(c)
+    println "write:", ftp.Write(c, "a.txt", "first")
+    println "append:", ftp.Append(c, "a.txt", "+second")
+    body := ftp.Read(c, "a.txt")
+    println "read:", body
+    mut big := str.NewBuilder()
+    repeat 20000:
+        str.BufAppend(big, "0123456789abcdef")
+    end
+    payload := str.BufStr(big)
+    println "write big:", ftp.Write(c, "big.bin", payload)
+    again := ftp.Read(c, "big.bin")
+    println "read big:", again.Len(), again == payload
+    str.BufFree(big)
+    names := ftp.NameList(c, "/")
+    println "names:", names.Len()
+    entries := ftp.List(c, "/")
+    println "entries:", entries.Len()
+    println "download:", ftp.Download(c, "a.txt", ROOT + "/copy.txt")
+    println "upload:", ftp.Upload(c, ROOT + "/copy.txt", "up.txt")
+    up := ftp.Read(c, "up.txt")
+    println "uploaded:", up
+    missing := ftp.Read(c, "missing.txt")
+    println "missing:", missing.Len(), ftp.LastCode(c)
+    println "download missing:", ftp.Download(c, "missing.txt", ROOT + "/none.txt")
+    println "after missing:", ftp.Noop(c)
+end
+
+func trusted(port: int):
+    mut c := ftp.Dial("127.0.0.1", port)
+    mut cfg := tls.NewConfig("127.0.0.1")
+    cfg.ca_file = CERT
+    println "auth:", ftp.AuthTLSWith(c, cfg)
+    session(c)
+    ftp.Quit(c)
+    ftp.FreeClient(c)
+end
+
+func rejected_data(port: int):
+    mut c := ftp.Dial("127.0.0.1", port)
+    mut cfg := tls.NewConfig("127.0.0.1")
+    cfg.ca_file = CERT
+    println "auth:", ftp.AuthTLSWith(c, cfg), ftp.Login(c, "u", "p")
+    c.tls_cfg = tls.NewConfig("wrong.invalid")
+    println "untrusted write:", ftp.Write(c, "no.txt", "no")
+    println "untrusted download:", ftp.Download(c, "a.txt", ROOT + "/none.txt")
+    println "control still works:", ftp.Noop(c)
+    c.tls_cfg = cfg
+    body := ftp.Read(c, "a.txt")
+    println "recovered:", body
+    ftp.Quit(c)
+    ftp.FreeClient(c)
+end
+
+func main:
+    dir.RemoveAll(ROOT)
+    dir.MkdirAll(ROOT)
+    mut cfg := ftpd.NewConfig()
+    cfg.host = "127.0.0.1"
+    cfg.port = 0
+    cfg.root = ROOT
+    cfg.user = "u"
+    cfg.password = "p"
+    cfg.passive_start = 0
+    cfg.passive_end = 0
+    cfg.tls_enabled = true
+    cfg.cert_file = CERT
+    cfg.key_file = KEY
+    cfg.idle_timeout_ms = 20000
+    srv = ftpd.New(cfg)
+    println "listening:", ftpd.Listen(srv)
+    worker := spawn(serving)
+    trusted(ftpd.Port(srv))
+    rejected_data(ftpd.Port(srv))
+    println "stored:", fs.ReadText(ROOT + "/a.txt")
+    ftpd.Close(srv)
+    join(worker)
+    dir.RemoveAll(ROOT)
+end

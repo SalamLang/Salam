@@ -115,3 +115,37 @@ for name in temps threads; do
     fi
     echo "== $name: no leaks, same output"
 done
+
+cat >debug.salam <<'EOS'
+struct Pt:
+    pub x: int = 0
+    pub name: str = ""
+end
+
+func main:
+    repeat 4 in i:
+        p := Pt { x = i, name = "q" }
+        println p, " ", i as i128, " ", 1.5
+        printerrln p
+    end
+end
+EOS
+
+for backend in native c; do
+    if ! "$salam" build debug.salam -DSALAM_MEM_DEBUG --backend="$backend" -o "debug-$backend" --force --no-color \
+        >build.log 2>&1 || grep -q "native backend could not" build.log; then
+        echo "failed: build debug ($backend)"
+        sed 's/^/  /' build.log | head -20
+        exit 1
+    fi
+    if ! "./debug-$backend" >"debug-$backend.out" 2>"debug-$backend.err"; then
+        echo "failed: run debug ($backend)"
+        sed 's/^/  /' "debug-$backend.err" | head -20
+        exit 1
+    fi
+done
+if ! cmp -s debug-native.out debug-c.out || ! cmp -s debug-native.err debug-c.err; then
+    echo "failed: debug prints different output on the two backends"
+    exit 1
+fi
+echo "== debug: no crash with SALAM_MEM_DEBUG, same output"

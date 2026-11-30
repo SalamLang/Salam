@@ -64,7 +64,7 @@ func insv_to_ret(g &: Ng, i: int): bool:
     end
     t := g.i_ty[i]
     mut j := i
-    repeat 160:
+    repeat g.release ? 4096 : 160:
         r := g.i_res[j]
         if r < 0 or g.v_uses[r] != 1:
             ret false
@@ -96,7 +96,7 @@ func insv_to_store(g &: Ng, i: int): int:
     end
     t := g.i_ty[i]
     mut j := i
-    repeat 160:
+    repeat g.release ? 4096 : 160:
         r := g.i_res[j]
         if r < 0 or g.v_uses[r] != 1:
             ret -1
@@ -136,18 +136,21 @@ func zero_const(g &: Ng, v: int): bool:
         ret false
     end
     k := g.v_kind[v]
-    ret k == VK_ZERO or (k == VK_INT and g.v_i[v] == (0 as i64))
+    ret k == VK_ZERO or ((k == VK_INT or (g.release and k == VK_FLT)) and g.v_i[v] == (0 as i64))
 end
 
 func insv_zero_chain(g &: Ng, head: int, need: bool): bool:
     t := g.i_ty[head]
     mut zs := Vector {} as Vector<int>
+    mut set := Vector {} as Vector<int>
     mut j := head
-    repeat 256:
+    repeat g.release ? 4096 : 256:
         if j < 0 or g.i_op[j] != OP_INSV or g.i_ty[j] != t:
             break
         end
-        if zero_const(g, g.i_b[j]) and not is_flt(g, g.i_x[j]):
+        if not zero_const(g, g.i_b[j]):
+            set.Push(j)
+        else (g.release or not is_flt(g, g.i_x[j])) and not insv_overlaps(g, set, j):
             zs.Push(j)
         end
         r := g.i_res[j]
@@ -174,8 +177,21 @@ func insv_zero_chain(g &: Ng, head: int, need: bool): bool:
             g.izero[z] = true
         end
     end
+    set.Free()
     zs.Free()
     ret ok
+end
+
+func insv_overlaps(g &: Ng, set: Vector<int>, i: int): bool:
+    lo := g.i_d[i]
+    hi := lo + (tsize(g, g.i_x[i]) as i64)
+    each w in set:
+        l2 := g.i_d[w]
+        if l2 < hi and lo < l2 + (tsize(g, g.i_x[w]) as i64):
+            ret true
+        end
+    end
+    ret false
 end
 
 func isel_insv(g &: Ng, i: int):
@@ -253,6 +269,13 @@ func store_field(g &: Ng, m: Mem, v: int, ft: int):
         si := mi_new(g, M_STI, msz(g, ft))
         set_mem(g, si, m)
         g.mc.imm[si] = g.v_i[v]
+        ret
+    end
+    if g.release and g.wsz == 8 and g.v_kind[v] == VK_FLT and g.v_i[v] == (0 as i64) and
+        is_flt(g, ft):
+        zi := mi_new(g, M_STI, tsize(g, ft))
+        set_mem(g, zi, m)
+        g.mc.imm[zi] = 0 as i64
         ret
     end
     rv := use_reg(g, v)

@@ -58,6 +58,9 @@ determined reverse engineer.
   JavaScript, and `salam build --target=wasm32-*` produces WebAssembly; their
   payload can always be inspected. Protect those with a server-side API, not
   with `--protect`.
+- **Freestanding builds keep their literals readable.** Nothing there runs
+  the decryption at start, so the compiler leaves the strings as they are and
+  warns.
 - **A debugger still wins.** `--protect` is not an anti-debugging or anti-tamper
   system. If you need licence enforcement, put the check behind a network call
   and sign your releases.

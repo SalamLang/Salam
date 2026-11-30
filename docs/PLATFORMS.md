@@ -11,8 +11,7 @@ produces binaries for them.
   - The **C backend** (`--backend=c`) emits standard C and lets the system C
     compiler resolve pointer and `size_t` width, so it is correct on 32-bit
     by construction.
-  - The **LLVM backend** (`--backend=llvm`, and the default when the compiler
-    has LLVM linked in) is pointer-width aware and emits 32-bit IR for a
+  - The **LLVM backend** (`--backend=llvm`) is pointer-width aware and emits 32-bit IR for a
     32-bit `--target` (see below). The Linux i686 and armhf release compilers
     have LLVM linked in. They are statically linked, so under
     `salam llvm --jit` a program can call only the C and GCC runtime libraries
@@ -20,8 +19,15 @@ produces binaries for them.
   - The **native backend** (`--backend=native`) writes i686 and 32-bit ARM
     machine code itself, as well as x86-64, AArch64 and RISC-V 64.
 
-With no `--backend`, a compiler picks native on a Windows on Arm host, LLVM
-when it has LLVM linked in, and C otherwise.
+With no `--backend`, a compiler on an x86-64 or AArch64 Linux, Windows or
+macOS host uses the native backend and its built-in linker. It uses LLVM (when
+LLVM is linked in) or C instead on other hosts, for targets the native backend
+does not cover (including `arm-linux-*` triples, whose LLVM baseline is ARMv6
+while the native backend needs ARMv7-A; name an `armv7` triple or pass
+`--backend=native`), with `--asan`, `--lto`, `--protect`, `-O<n>`, `--lib`,
+`--export`, `--emit-c`, `--cc`, `--link-object`,
+`--entry`, `--linker-script`, several input files, a package of several files or (with LLVM linked in)
+a `--release` native page app, and when the native backend cannot build a program.
 
 ## 🔢 Can a 32-bit machine use `i64` and `f64`? - Yes.
 
@@ -190,7 +196,7 @@ The release also carries the standard library on its own
   32-bit tcc.
 - **Windows on Arm** cross-builds a static LLVM + LLD for
   `aarch64-w64-mingw32` (cached) and embeds it. There is no fallback: if that
-  build fails, no bundle ships. With no `--backend` it still uses the native
+  build fails, no bundle ships. With no `--backend` it uses the native
   backend and the built-in linker; `--backend=llvm`, `salam llvm --exec` and
   `salam llvm --jit` use the embedded LLVM. Both link against the aarch64
   runtime files packed next to `salam.exe`. It ships no tcc.

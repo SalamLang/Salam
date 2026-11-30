@@ -13,6 +13,7 @@ include lb "../llvm_bridge.salam"
 include ng "../nativegen/nativegen.salam"
 include nl "../nativelink/nativelink.salam"
 include at "../ast.salam"
+include sm "../semantic/semantic.salam"
 include pth "../sal_path.salam"
 
 mut g_win_res := nl.WinRes {}
@@ -88,8 +89,68 @@ func native_target_arch(triple: str): int:
     ret -1
 end
 
-func native_by_default(): bool:
-    ret SALAM_OS_WINDOWS and SALAM_ARCH_ARM64
+func native_host(): bool:
+    ret (SALAM_OS_LINUX or SALAM_OS_WINDOWS or SALAM_OS_MAC) and
+        (SALAM_ARCH_X64 or SALAM_ARCH_ARM64)
+end
+
+func native_auto_target(triple: str): bool:
+    if str.Len(triple) == 0:
+        ret true
+    end
+    arch := native_target_arch(triple)
+    if arch < 0 or target_is_freestanding(triple) or str.Contains(
+        triple, "android"
+    ) or str.Contains(triple, "x32"):
+        ret false
+    end
+    if str.StartsWith(triple, "aarch64_be") or str.StartsWith(triple, "armv7eb"):
+        ret false
+    end
+    if arch == ng.NG_ARCH_ARM and not (str.StartsWith(triple, "armv7") and str.Contains(
+        triple, "eabihf"
+    )):
+        ret false
+    end
+    if is_apple(triple):
+        ret not str.Contains(triple, "ios") and (arch == ng.NG_ARCH_X64 or arch == ng.NG_ARCH_A64)
+    end
+    if str.Contains(triple, "windows-gnu") or str.Contains(triple, "mingw"):
+        ret true
+    end
+    ret str.Contains(triple, "linux-gnu") or str.Contains(triple, "linux-musl")
+end
+
+func native_auto_wanted(opt &: Dr): bool:
+    if not str.Equals(opt.backend, "auto") or not native_host():
+        ret false
+    end
+    if opt.cc_explicit or opt.emit_c or opt.asan or opt.lto or opt.protect:
+        ret false
+    end
+    if opt.llvm_opt_set or opt.llvm_verify or opt.llvm_native_cpu or opt.llvm_fp_contract:
+        ret false
+    end
+    if opt.emit_tokens_xml or opt.emit_ast_xml or opt.emit_symbol_xml:
+        ret false
+    end
+    if str.Len(opt.lib_kind) > 0 or opt.exports.Len() > 0 or opt.inputs.Len() > 1:
+        ret false
+    end
+    if opt.link_objects.Len() > 0 or str.Len(opt.entry_symbol) > 0 or str.Len(
+        opt.linker_script
+    ) > 0:
+        ret false
+    end
+    if opt.ui_target == 1 and not opt.safe and lv.NativeAvailable():
+        ret false
+    end
+    pfiles := sm.PackageFiles(opt.input)
+    defer pfiles.Free()
+    if pfiles.Len() > 1:
+        ret false
+    end
+    ret native_auto_target(opt.llvm_target)
 end
 
 func native_linker(triple: str): str:
@@ -109,9 +170,9 @@ func native_linker(triple: str): str:
 end
 
 func native_link_cmd(obj: str, exe: str, triple: str, o: lv.Options): str:
-    mut cmd := `"` + native_linker(triple) + `" "` + obj + `" -o "` + exe + `"`
+    mut cmd := shell_arg(native_linker(triple)) + " " + shell_arg(obj) + " -o " + shell_arg(exe)
     each lp in o.lib_paths:
-        cmd += ` -L"` + lp + `"`
+        cmd += " -L" + shell_arg(lp)
     end
     repeat o.link_libs.Len() in i:
         spec := lib_spec(o.link_libs.Get(i))
@@ -119,7 +180,7 @@ func native_link_cmd(obj: str, exe: str, triple: str, o: lv.Options): str:
             continue
         end
         if str.StartsWith(spec, "-") or link_spec_is_path(spec):
-            cmd += ` "` + spec + `"`
+            cmd += " " + shell_arg(spec)
             continue
         end
         mut kind := ""
@@ -1575,8 +1636,8 @@ end
 
 func native_finish(lgr: lg.Logger, opt &: Dr, o: lv.Options, ll_src: str, ok: bool, why: str): int:
     if not ok:
-        lg.Log(lgr, lg.PH_DRIVER, lg.LOG_ERROR, why)
-        ret 1
+        lg.Log(lgr, lg.PH_DRIVER, opt.native_auto ? lg.LOG_INFO : lg.LOG_ERROR, why)
+        ret opt.native_auto ? RC_LLVM_UNSUPPORTED : 1
     end
     mut triple := o.target_triple
     if str.Len(triple) == 0:
@@ -1600,8 +1661,10 @@ func native_finish(lgr: lg.Logger, opt &: Dr, o: lv.Options, ll_src: str, ok: bo
     built := ng.Run(g, ll_src)
     pf.End(pf.TP_CODEGEN, _pt)
     if not built:
-        lg.Log(lgr, lg.PH_DRIVER, lg.LOG_ERROR, ng.Error(g))
-        ret 1
+        lg.Log(
+            lgr, lg.PH_DRIVER, opt.native_auto ? lg.LOG_INFO : lg.LOG_ERROR, ng.Error(g)
+        )
+        ret opt.native_auto ? RC_LLVM_UNSUPPORTED : 1
     end
     stem := output_stem_of(opt.input)
     if opt.native_asm:
@@ -1675,7 +1738,7 @@ func native_finish(lgr: lg.Logger, opt &: Dr, o: lv.Options, ll_src: str, ok: bo
         _rm := os.Remove(obj)
     end
     if rc != 0:
-        ret rc
+        ret opt.native_auto ? RC_LLVM_LINK_FAILED : rc
     end
     lg.Log(lgr, lg.PH_DRIVER, lg.LOG_INFO, co.Format1(i18.Tr("wrote %s"), co.ArgStr(exe)))
     if is_dll:

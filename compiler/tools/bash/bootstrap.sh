@@ -138,7 +138,7 @@ has_inprocess_llvm() {
     mkdir -p "$_probe_dir"
     printf 'func main:\n    ret 0\nend\n' >"$_probe_dir/probe.salam"
     (cd "$_probe_dir" && "$1" build probe.salam --output=probe_exe \
-        --log-level=info) >"$_probe_dir/log" 2>&1
+        -O2 --log-level=info) >"$_probe_dir/log" 2>&1
     _rc=1
     if grep -q "LLVM IR" "$_probe_dir/log" 2>/dev/null; then
         _rc=0
@@ -194,7 +194,7 @@ while [ "$stage" -le "$STAGES" ]; do
     stage_cc="--cc=$SALAM_CC"
     stage_backend=C
     if [ "$BOOTSTRAP_BACKEND" != c ] && has_inprocess_llvm "$prev"; then
-        stage_cc=
+        stage_cc=-O2
         stage_backend=LLVM
     fi
     echo "   backend: $stage_backend (via $(basename "$prev"))"

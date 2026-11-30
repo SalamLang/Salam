@@ -1,0 +1,194 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+import net.email
+import net.tcp
+import str
+import mem
+
+const rounds := 5
+
+mut smtp := tcp.Server {}
+mut pop := tcp.Server {}
+mut imap := tcp.Server {}
+mut failed := 0
+
+func line_of(c: tcp.Conn): str:
+    mut got := str.NewBuilder()
+    defer str.BufFree(got)
+    mut open := true
+    until open:
+        part := tcp.Read(c, 1)
+        open = part.Len() > 0 and part != "\n"
+        str.BufAppend(got, part)
+        mem.Free(part as void*)
+    end
+    ret str.BufStr(got)
+end
+
+func serve_smtp():
+    repeat rounds:
+        c := tcp.Accept(smtp)
+        tcp.Write(c, "220 ready\r\n")
+        mut data := false
+        mut open := true
+        until open:
+            line := line_of(c)
+            if line.Len() == 0:
+                open = false
+            else data:
+                if line == ".\r\n":
+                    data = false
+                    tcp.Write(c, "250 queued\r\n")
+                end
+            else line.StartsWith("DATA"):
+                data = true
+                tcp.Write(c, "354 go\r\n")
+            else line.StartsWith("QUIT"):
+                tcp.Write(c, "221 bye\r\n")
+                open = false
+            else:
+                tcp.Write(c, "250-mock\r\n250 OK\r\n")
+            end
+            mem.Free(line as void*)
+        end
+        tcp.Close(c)
+    end
+end
+
+func serve_pop():
+    repeat rounds:
+        c := tcp.Accept(pop)
+        tcp.Write(c, "+OK ready\r\n")
+        mut open := true
+        until open:
+            line := line_of(c)
+            if line.Len() == 0:
+                open = false
+            else line.StartsWith("LIST") or line.StartsWith("RETR"):
+                tcp.Write(c, "+OK\r\n1 100\r\n..dot\r\n.\r\n")
+            else:
+                tcp.Write(c, "+OK\r\n")
+                open = not line.StartsWith("QUIT")
+            end
+            mem.Free(line as void*)
+        end
+        tcp.Close(c)
+    end
+end
+
+func serve_imap():
+    repeat rounds:
+        c := tcp.Accept(imap)
+        tcp.Write(c, "* OK ready\r\n")
+        mut open := true
+        until open:
+            line := line_of(c)
+            if line.Len() == 0:
+                open = false
+            else:
+                space := line.Find(" ")
+                tag := line.Substr(0, space)
+                answer := "* 1 EXISTS\r\n" + tag + " OK done\r\n"
+                tcp.Write(c, answer)
+                open = not line.Includes("LOGOUT")
+                mem.Free(tag as void*)
+                mem.Free(answer as void*)
+            end
+            mem.Free(line as void*)
+        end
+        tcp.Close(c)
+    end
+end
+
+func check(ok: bool):
+    if not ok: failed++ end
+end
+
+func release(lines &: Vector<str>):
+    check(lines.Len() > 0)
+    repeat lines.Len() in i:
+        mem.Free(lines.Get(i) as void*)
+    end
+    lines.Free()
+end
+
+func send_mail():
+    mut c := email.DialSMTP("127.0.0.1", tcp.Port(smtp))
+    check(c.ok)
+    email.FreeLastReply(c)
+    check(email.Hello(c, "client.example"))
+    email.FreeLastReply(c)
+    check(email.MailFrom(c, "a@example.com"))
+    email.FreeLastReply(c)
+    check(email.RcptTo(c, "b@example.com"))
+    email.FreeLastReply(c)
+    msg := email.BuildMessage("a@example.com", "b@example.com", "s", "one\r\n.two", "<p>x</p>")
+    email.FreeLastReply(c)
+    check(email.Data(c, msg))
+    mem.Free(msg as void*)
+    email.FreeLastReply(c)
+    email.Quit(c)
+    email.FreeSMTP(c)
+end
+
+func read_mail():
+    mut c := email.DialPOP3("127.0.0.1", tcp.Port(pop))
+    check(c.ok and email.User(c, "u") and email.Pass(c, "p"))
+    mut list := email.POP3List(c)
+    release(list)
+    body := email.Retr(c, 1)
+    check(body.Len() > 0)
+    mem.Free(body as void*)
+    stat := email.Stat(c)
+    mem.Free(stat as void*)
+    check(email.Dele(c, 1))
+    email.POP3Quit(c)
+    email.FreePOP3(c)
+end
+
+func search_mail():
+    mut c := email.DialIMAP("127.0.0.1", tcp.Port(imap))
+    check(c.ok and email.Login(c, "u", "p") and email.LoginXOAuth2(c, "u", "t"))
+    check(email.Select(c, "INBOX"))
+    mut boxes := email.List(c, "", "*")
+    release(boxes)
+    mut found := email.Fetch(c, "1", "BODY[]")
+    release(found)
+    mut reply := email.Command(c, "NOOP")
+    check(reply.ok)
+    email.FreeReply(reply)
+    email.Logout(c)
+    email.FreeIMAP(c)
+end
+
+func main:
+    smtp = tcp.Bind(0)
+    pop = tcp.Bind(0)
+    imap = tcp.Bind(0)
+    a := spawn(serve_smtp)
+    b := spawn(serve_pop)
+    d := spawn(serve_imap)
+    repeat rounds:
+        send_mail()
+        read_mail()
+        search_mail()
+    end
+    join(a)
+    join(b)
+    join(d)
+    tcp.CloseServer(smtp)
+    tcp.CloseServer(pop)
+    tcp.CloseServer(imap)
+    println "mail commands: " + failed + " failed"
+end

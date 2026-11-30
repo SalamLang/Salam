@@ -103,6 +103,9 @@ pub struct Config:
     @en "require_tls"
     @fa "اجبار تی‌ال‌اس"
     pub require_tls: bool = false
+    @en "idle_timeout_ms"
+    @fa "مهلت بیکاری میلی‌ثانیه"
+    pub idle_timeout_ms: int = 300000
 end
 
 @en "Server"
@@ -749,11 +752,16 @@ else:
     end
 end
 
+func _limit_idle(cfg: Config, fd: i64):
+    if cfg.idle_timeout_ms > 0: rawsock.SetTimeout(rawsock.FromFd(fd), cfg.idle_timeout_ms) end
+end
+
 func _open_data(s &: Session): bool:
     _close_data(s)
     mut raw := tcp.Conn {}
     mut dialed := false
     if s.pasv_on:
+        _limit_idle(s.cfg, s.pasv.fd)
         raw = tcp.Accept(s.pasv)
         _close_pasv(s)
         if not tcp.ConnOk(raw):
@@ -769,6 +777,7 @@ func _open_data(s &: Session): bool:
     else:
         ret false
     end
+    _limit_idle(s.cfg, raw.fd)
     s.data.conn = raw
     s.data.open = true
     s.data.secure = false
@@ -786,7 +795,9 @@ func _open_data(s &: Session): bool:
             s.data.tls_conn = tls.WrapServer(raw.fd, s.tcfg)
         end
         if not tls.ConnOk(s.data.tls_conn):
-            tcp.Close(raw)
+            mut dead := s.data.tls_conn
+            tls.Close(dead)
+            s.data.tls_conn = tls.Conn {}
             s.data.open = false
             ret false
         end
@@ -1329,6 +1340,9 @@ func _session_command(s &: Session, up: str, arg: str): bool:
             _reply(s, 234, "AUTH TLS OK")
             s.tls_conn = tls.WrapServer(s.conn.fd, s.tcfg)
             if not tls.ConnOk(s.tls_conn):
+                mut dead := s.tls_conn
+                tls.Detach(dead)
+                s.tls_conn = tls.Conn {}
                 s.alive = false
                 ret true
             end
@@ -1792,10 +1806,12 @@ func _serve_conn(fd: i64, cfg: Config, tcfg: tls.ServerConfig):
     s.cfg = cfg
     s.tcfg = tcfg
     s.conn = tcp.ConnFromFd(fd)
+    _limit_idle(cfg, fd)
     if cfg.implicit_tls and tcfg.ok:
         s.tls_conn = tls.WrapServer(fd, tcfg)
         if not tls.ConnOk(s.tls_conn):
-            tcp.Close(s.conn)
+            mut dead := s.tls_conn
+            tls.Close(dead)
             ret
         end
         s.secure = true

@@ -51,7 +51,7 @@ func seen(c: tcp.Conn, mark: str): bool:
 end
 
 func serve_origin():
-    repeat rounds * 4:
+    repeat rounds * 6:
         c := tcp.Accept(origin)
         if seen(c, "\r\n\r\n"):
             tcp.Write(
@@ -84,6 +84,26 @@ func tunnelled(port: int, target: int):
     tcp.Close(c)
 end
 
+func library(port: int, url: str):
+    c := httpproxy.NewClientAuth("127.0.0.1", port, "alice", "secret")
+    mut r := httpproxy.Get(c, url)
+    if r.body != "hello": failed++ end
+    httpproxy.FreeResponse(r)
+    mut bad := httpproxy.Get(c, "ftp://nowhere/")
+    if bad.ok: failed++ end
+    httpproxy.FreeResponse(bad)
+end
+
+func dialed(port: int, target: int):
+    c := httpproxy.NewClientAuth("127.0.0.1", port, "alice", "secret")
+    d := httpproxy.DialConn(c, "127.0.0.1", target)
+    if not tcp.ConnOk(d): failed++ end
+    tcp.SetReadDeadline(d, 5000)
+    tcp.Write(d, "GET / HTTP/1.1\r\n\r\n")
+    if not seen(d, "hello"): failed++ end
+    tcp.Close(d)
+end
+
 func main:
     asked := env.Get("ROUNDS")
     if asked.Len() > 0: rounds = asked.ToInt() end
@@ -95,6 +115,7 @@ func main:
     httpproxy.AllowPrivate(cfg, true)
     httpproxy.AddUser(cfg, "alice", "secret")
     server := httpproxy.Start(cfg)
+    url := "http://127.0.0.1:" + oport + "/l"
     auth := "Proxy-Authorization: Basic YWxpY2U6c2VjcmV0\r\n"
     get := "GET http://127.0.0.1:" + oport +
         "/a?b=c HTTP/1.1\r\nHost: x\r\nConnection: close, x-d\r\n" + auth + "\r\n"
@@ -107,6 +128,8 @@ func main:
         ask(server.port, post, "hello")
         ask(server.port, chunked, "hello")
         tunnelled(server.port, oport)
+        library(server.port, url)
+        dialed(server.port, oport)
         ask(server.port, "GET http://127.0.0.1:1/ HTTP/1.1\r\nConnection: close\r\n\r\n", "407")
         ask(server.port, "NONSENSE\r\n\r\n", "400")
     end
@@ -114,6 +137,7 @@ func main:
     drop(get)
     drop(post)
     drop(chunked)
+    drop(url)
     sync.SleepMs(300)
     httpproxy.Stop(server)
     tcp.CloseServer(origin)

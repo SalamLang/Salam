@@ -1,0 +1,94 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+import ftpd
+import ftp
+import fs.dir
+import mem
+
+const root := "salam_ftp_client_leak_root"
+const rounds := 5
+
+mut server := ftpd.Server {}
+mut failed := 0
+
+func serving():
+    ftpd.Serve(server)
+end
+
+func check(c &: ftp.Client, ok: bool):
+    if not ok: failed++ end
+    ftp.FreeLastReply(c)
+end
+
+func browse(c &: ftp.Client):
+    where := ftp.Pwd(c)
+    check(c, where == "/")
+    if where.Len() > 0: mem.Free(where as void*) end
+    check(c, ftp.MkdirAll(c, "a/b"))
+    check(c, ftp.Write(c, "a/b/f", "0123456789"))
+    body := ftp.Read(c, "a/b/f")
+    check(c, body == "0123456789")
+    if body.Len() > 0: mem.Free(body as void*) end
+    mut files := ftp.List(c, "a/b")
+    check(c, files.Len() == 1)
+    repeat files.Len() in i:
+        e := files.Get(i)
+        if e.name.Len() > 0: mem.Free(e.name as void*) end
+        if e.mode.Len() > 0: mem.Free(e.mode as void*) end
+        if e.raw_date.Len() > 0: mem.Free(e.raw_date as void*) end
+    end
+    files.Free()
+    mut names := ftp.NameList(c, "a/b")
+    check(c, names.Len() == 1)
+    repeat names.Len() in i:
+        mem.Free(names.Get(i) as void*)
+    end
+    names.Free()
+    check(c, ftp.Size(c, "a/b/f") == 10 as i64)
+    stamp := ftp.ModTime(c, "a/b/f")
+    check(c, stamp.Len() > 0)
+    if stamp.Len() > 0: mem.Free(stamp as void*) end
+    check(c, ftp.IsDir(c, "a"))
+    check(c, not ftp.IsLink(c, "a/b/f"))
+    check(c, ftp.Rename(c, "a/b/f", "a/b/g"))
+    check(c, ftp.RemoveAll(c, "a"))
+end
+
+func main:
+    dir.RemoveAll(root)
+    dir.MkdirAll(root)
+    mut cfg := ftpd.NewConfig()
+    cfg.host = "127.0.0.1"
+    cfg.port = 0
+    cfg.root = root
+    cfg.user = "u"
+    cfg.password = "p"
+    cfg.passive_start = 0
+    cfg.passive_end = 0
+    server = ftpd.New(cfg)
+    println "listening: " + ftpd.Listen(server)
+    worker := spawn(serving)
+    repeat rounds:
+        mut c := ftp.Dial("127.0.0.1", ftpd.Port(server))
+        ftp.FreeLastReply(c)
+        check(c, ftp.Login(c, "u", "p"))
+        browse(c)
+        ftp.Quit(c)
+        ftp.FreeClient(c)
+    end
+    ftpd.Close(server)
+    join(worker)
+    dir.RemoveAll(root)
+    println "ftp client: " + failed + " failed"
+end

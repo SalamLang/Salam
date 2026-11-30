@@ -159,6 +159,19 @@ func _imap_read_reply(c &: IMAPClient, tag: str): IMAPReply:
     ret r
 end
 
+func _imap_accepted(c &: IMAPClient, cmd: str): bool:
+    mut r := Command(c, cmd)
+    ok := r.ok
+    FreeReply(r)
+    ret ok
+end
+
+func _imap_lines(c &: IMAPClient, cmd: str): Vector<str>:
+    r := Command(c, cmd)
+    if r.status.Len() > 0: mem.Free(r.status as void*) end
+    ret r.lines
+end
+
 func _imap_connect_common(conn: tcp.Conn): IMAPClient:
     mut c := IMAPClient { conn = conn }
     if not tcp.ConnOk(conn):
@@ -168,6 +181,7 @@ func _imap_connect_common(conn: tcp.Conn): IMAPClient:
     mut eof := false
     greeting := _imap_read_line(c, eof)
     c.ok = str.Contains(greeting, "* OK")
+    mem.Free(greeting as void*)
     ret c
 end
 
@@ -192,6 +206,7 @@ pub func DialIMAPTLS(host: str, port: int): IMAPClient:
     mut eof := false
     greeting := _imap_read_line(c, eof)
     c.ok = str.Contains(greeting, "* OK")
+    mem.Free(greeting as void*)
     ret c
 end
 
@@ -200,48 +215,67 @@ end
 pub func Command(c &: IMAPClient, cmd: str): IMAPReply:
     tag := _imap_next_tag(c)
     _imap_send_line(c, tag + " " + cmd)
-    ret _imap_read_reply(c, tag)
+    reply := _imap_read_reply(c, tag)
+    mem.Free(tag as void*)
+    ret reply
+end
+
+@en "FreeReply"
+@fa "آزادسازی پاسخ"
+pub func FreeReply(r &: IMAPReply):
+    if r.status.Len() > 0: mem.Free(r.status as void*) end
+    r.status = ""
+    repeat r.lines.Len() in i:
+        mem.Free(r.lines.Get(i) as void*)
+    end
+    r.lines.Free()
+    r.ok = false
+end
+
+@en "FreeIMAP"
+@fa "آزادسازی آی‌مپ"
+pub func FreeIMAP(c &: IMAPClient):
+    if c.rxbuf.Len() > 0: mem.Free(c.rxbuf as void*) end
+    c.rxbuf = ""
 end
 
 @en "Login"
 @fa "ورود"
 pub func Login(c &: IMAPClient, username: str, password: str): bool:
-    r := Command(c, "LOGIN \"" + username + "\" \"" + password + "\"")
-    ret r.ok
+    ret _imap_accepted(c, "LOGIN \"" + username + "\" \"" + password + "\"")
 end
 
 @en "LoginXOAuth2"
 @fa "ورود ایکس‌اواث۲"
 pub func LoginXOAuth2(c &: IMAPClient, username: str, access_token: str): bool:
-    r := Command(c, "AUTHENTICATE XOAUTH2 " + BuildXOAuth2(username, access_token))
-    ret r.ok
+    token := BuildXOAuth2(username, access_token)
+    ok := _imap_accepted(c, "AUTHENTICATE XOAUTH2 " + token)
+    mem.Free(token as void*)
+    ret ok
 end
 
 @en "Select"
 @fa "انتخاب"
 pub func Select(c &: IMAPClient, mailbox: str): bool:
-    r := Command(c, "SELECT \"" + mailbox + "\"")
-    ret r.ok
+    ret _imap_accepted(c, "SELECT \"" + mailbox + "\"")
 end
 
 @en "List"
 @fa "فهرست صندوق‌ها"
 pub func List(c &: IMAPClient, reference: str, pattern: str): Vector<str>:
-    r := Command(c, "LIST \"" + reference + "\" \"" + pattern + "\"")
-    ret r.lines
+    ret _imap_lines(c, "LIST \"" + reference + "\" \"" + pattern + "\"")
 end
 
 @en "Fetch"
 @fa "دریافت پیام‌ها"
 pub func Fetch(c &: IMAPClient, seq: str, items: str): Vector<str>:
-    r := Command(c, "FETCH " + seq + " (" + items + ")")
-    ret r.lines
+    ret _imap_lines(c, "FETCH " + seq + " (" + items + ")")
 end
 
 @en "Logout"
 @fa "خروج آی‌مپ"
 pub func Logout(c &: IMAPClient):
-    Command(c, "LOGOUT")
+    _imap_accepted(c, "LOGOUT")
     if c.secure:
         mut tc := _imap_tls_get(c.tls_idx)
         tls.Close(tc)

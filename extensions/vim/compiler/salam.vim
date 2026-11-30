@@ -10,7 +10,7 @@ if exists(':CompilerSet') != 2
   command -nargs=* CompilerSet setlocal <args>
 endif
 
-CompilerSet makeprg=salam\ exec\ --error-style=gcc\ %:S
+CompilerSet makeprg=salam\ run\ --error-style=gcc\ %:S
 
 CompilerSet errorformat=
       \%f:%l:%c:\ %trror:\ %m,

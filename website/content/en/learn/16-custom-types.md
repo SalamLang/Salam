@@ -63,7 +63,7 @@ A value of an `or` type cannot be printed as it is (`E002: cannot print value of
 >
 > - In a type position, a parameter, a return type, a struct field or a local's declared type, no parentheses are needed: `func f(v: int or str): ...` is fine as it stands.
 > - After `as`, parenthesize the union: `x as (int or str)`. Without the parentheses, `x as int or str` parses as `(x as int) or str`, a boolean expression built from a cast and a type name, which is not an error and silently does the wrong thing.
-> - An `or` type needs the compiled backend: `salam exec`, the tree-walking interpreter, does not support matching on one yet.
+> - An `or` type needs the compiled backend: `salam run --generator=vm`, the tree-walking interpreter, does not support matching on one yet.
 > - Up to 64 members are allowed.
 
 ## Which one to use {#choose}

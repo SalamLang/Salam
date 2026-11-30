@@ -1,0 +1,266 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+package driver
+
+import os
+import str
+import time
+import crypto
+import io
+
+include lg "../logger.salam"
+include co "../sal_core.salam"
+include i18 "../i18n.salam"
+include pf "../prof_self.salam"
+include lv "../llvmgen/llvmgen.salam"
+include lb "../llvm_bridge.salam"
+include ng "../nativegen/nativegen.salam"
+
+const UNIT_CACHE_FORMAT := "salam-unitcache-1"
+
+if SALAM_ARCH_X64:
+    func unit_cache_host(): bool: ret pkg_cache_host() end
+else:
+    func unit_cache_host(): bool: ret false end
+end
+
+func unit_cache_native(opt &: Dr): bool:
+    ret str.Equals(opt.backend, "native")
+end
+
+func native_cache_switched(): bool:
+    each name in [
+        "SALAM_NG_DUMP", "SALAM_NG_GVN_MAX", "SALAM_NG_GVN_SKIP", "SALAM_NG_INLTRACE",
+        "SALAM_NG_INL_MAX", "SALAM_NG_LIST", "SALAM_NG_OFF", "SALAM_NG_OFF_BASE",
+        "SALAM_NG_OFF_FNS", "SALAM_NG_OFF_RANGE", "SALAM_NG_VERIFY"
+    ]:
+        if str.Len(os.Env(name)) > 0:
+            ret true
+        end
+    end
+    ret false
+end
+
+func unit_cache_applies(opt &: Dr, o: lv.Options): bool:
+    if not unit_cache_host() or not pkg_cache_wanted(opt) or o.output_mode != lv.LV_OUT_EXEC:
+        ret false
+    end
+    if opt.command != CMD_BUILD and opt.command != CMD_RUN:
+        ret false
+    end
+    if not opt.safe or opt.lto or opt.debug_info or opt.asan or opt.protect or opt.emit_c:
+        ret false
+    end
+    if opt.llvm_opt_set or opt.ui_target != 0 or opt.ssr_server or opt.exports.Len() > 0:
+        ret false
+    end
+    if o.cold_size or str.Len(opt.lib_kind) > 0 or str.Len(opt.llvm_target) > 0:
+        ret false
+    end
+    if str.Len(o.entry_symbol) > 0 or str.Len(o.linker_script) > 0:
+        ret false
+    end
+    if unit_cache_native(opt):
+        if opt.native_asm or native_cache_switched():
+            ret false
+        end
+    else opt.llvm_verify or opt.llvm_native_cpu:
+        ret false
+    end
+    ret not str.Equals(linker_mode(opt), "system")
+end
+
+func unit_object(
+    lgr: lg.Logger, opt &: Dr, o: lv.Options, triple: str, text: str, obj: str, why &: str
+): bool:
+    if unit_cache_native(opt):
+        mut terr := ""
+        tos := native_target_os(triple, terr)
+        mut g := ng.New(tos)
+        ng.SetArch(g, native_target_arch(triple))
+        g.release = o.release
+        g.fast_math = opt.fast_math
+        if not native_set_cpu(lgr, opt, g):
+            ret false
+        end
+        if not ng.Run(g, text) or not ng.WriteObject(g, obj):
+            why = ng.Error(g)
+            ret false
+        end
+        ret true
+    end
+    ll := obj + ".ll"
+    if os.WriteFile(ll, text) < 0:
+        why = co.Format1(i18.Tr("cannot write '%s'"), co.ArgStr(ll))
+        ret false
+    end
+    mut one := o
+    one.output_mode = lv.LV_OUT_OBJ
+    one.output_file = obj
+    ok := lv.NativeRunHeld(lgr, ll, one, why) == 0 and os.Exists(obj)
+    if not opt.keep_temp:
+        _rm := os.Remove(ll)
+    end
+    ret ok
+end
+
+func unit_cache_seed(
+    lgr: lg.Logger, opt &: Dr, o: lv.Options, triple: str, self_id: str
+): str:
+    base := UNIT_CACHE_FORMAT + "\n" + co.VERSION + "|" + co.GIT_COMMIT + co.GIT_DIRTY + "|" +
+        self_id + "\n" + triple + (o.release ? "|release" : "") + (opt.fast_math ? "|fast" : "")
+    if unit_cache_native(opt):
+        mut terr := ""
+        mut g := ng.New(native_target_os(triple, terr))
+        if not native_set_cpu(lgr, opt, g):
+            ret ""
+        end
+        ret base + "|native" + (g.sse41 ? "|sse41" : "") + (g.avx2 ? "|avx2" : "") + "\n"
+    end
+    mut tool := "embedded|" + lb.HostTriple()
+    if not lb.Available():
+        tool = pkg_cc_identity(lv.ObjectTool())
+        if str.Len(tool) == 0:
+            ret ""
+        end
+    end
+    ret base + "|llvm|O" + str.FromInt(
+        o.opt_level as i64
+    ) + (o.fp_contract ? "|contract" : "") + "|" + o.cpu + "|" + o.sysroot + "\n" + tool + "\n"
+end
+
+func unit_key(seed: str, text: str): str:
+    mut h := crypto.Sha256New()
+    pkg_feed(h, seed, 0, str.ByteLen(seed))
+    pkg_feed(h, text, 0, str.ByteLen(text))
+    ret pkg_hex(h)
+end
+
+func unit_link_triple(triple: str): str:
+    mut tgt := triple
+    if str.Len(tgt) == 0 and musl_host():
+        tgt = glibc_host_arch() + "-linux-musl"
+    end
+    if str.Len(tgt) == 0:
+        tgt = non_linux_host_triple()
+    end
+    ret tgt
+end
+
+func unit_cached_build(
+    lgr: lg.Logger, opt &: Dr, o: lv.Options, triple: str, exe: str, ll_src: str
+): bool:
+    mut why := ""
+    if builtin_pick(unit_link_triple(triple), o, why) == 0:
+        ret false
+    end
+    self_id := compiler_identity()
+    dir := pkg_cache_dir()
+    if str.Len(self_id) == 0 or not pkg_dir_writable(dir):
+        lg.Log(
+            lgr,
+            lg.PH_DRIVER,
+            lg.LOG_INFO,
+            "package cache: not usable here, building the whole program"
+        )
+        ret false
+    end
+    seed := unit_cache_seed(lgr, opt, o, triple, self_id)
+    if str.Len(seed) == 0:
+        ret false
+    end
+    mut units := Vector {} as Vector<str>
+    defer units.Free()
+    if not ns_split(opt, ll_src, not unit_cache_native(opt), units):
+        lg.Log(
+            lgr,
+            lg.PH_DRIVER,
+            lg.LOG_INFO,
+            "package cache: no library code to split off, building the whole program"
+        )
+        ret false
+    end
+    pc := PkgCache { active = true, dir = dir, seed = seed }
+    g_ll_tmp_seq++
+    stem := os.TempDir() + "/salam-unit-" + driver_pid() + "-" + time.NowMicros() + "-" +
+        g_ll_tmp_seq
+    mut objs := Vector {} as Vector<str>
+    defer objs.Free()
+    root := units.Len() - 1
+    mut hits := 0
+    mut built := 0
+    mut ok := true
+    _pt := pf.Begin(pf.TP_CODEGEN, opt.input)
+    repeat units.Len() in i:
+        obj := stem + "-" + str.FromInt(i as i64) + ".o"
+        objs.Push(obj)
+        text := units.Get(i)
+        if opt.keep_temp and unit_cache_native(opt) and os.WriteFile(obj + ".ll", text) >= 0:
+            lg.Log(lgr, lg.PH_DRIVER, lg.LOG_INFO, "kept LLVM IR: " + obj + ".ll")
+        end
+        key := i == root ? "" : unit_key(seed, text)
+        if not opt.force and pkg_fetch(pc, key, obj):
+            hits++
+            continue
+        end
+        if not unit_object(lgr, opt, o, triple, text, obj, why):
+            lg.Log(lgr, lg.PH_DRIVER, lg.LOG_INFO, why)
+            ok = false
+            break
+        end
+        if i != root:
+            built++
+            pkg_store(pc, key, obj)
+        end
+    end
+    pf.End(pf.TP_CODEGEN, _pt)
+    if ok:
+        mut lo := o
+        mut extra := Vector {} as Vector<str>
+        repeat root in u:
+            extra.Push(objs.Get(u))
+        end
+        each eo in o.extra_objects:
+            extra.Push(eo)
+        end
+        lo.extra_objects = extra
+        g_icf = opt.icf
+        _pl := pf.Begin(pf.TP_LINK, exe)
+        ok = builtin_link_mode(lgr, objs.Get(root), exe, triple, lo, linker_mode(opt)) == 0
+        pf.End(pf.TP_LINK, _pl)
+    end
+    each made in objs:
+        if opt.keep_temp:
+            lg.Log(lgr, lg.PH_DRIVER, lg.LOG_INFO, "kept native object: " + made)
+        else os.Exists(made):
+            _rm := os.Remove(made)
+        end
+    end
+    if not ok:
+        io.EPrintln(
+            i18.Tr("salam: the build with the package cache failed; building again without it")
+        )
+        ret false
+    end
+    pf.Count(pf.TC_MODULES_BUILT, (built + 1) as i64)
+    pf.Count(pf.TC_MODULES_CACHED, hits as i64)
+    lg.Log(
+        lgr,
+        lg.PH_DRIVER,
+        lg.LOG_INFO,
+        "package cache: reused " + str.FromInt(hits as i64) + ", compiled " + str.FromInt(
+            built as i64
+        ) + " (" + dir + ")"
+    )
+    ret true
+end

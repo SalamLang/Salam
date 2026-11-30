@@ -177301,6 +177301,7 @@ end
 package style
 import gui.color
 import str
+import mem
 const _ELEMENT_KEYS := [
 "box", "page", "range", "h1", "h2", "h3", "h4", "h5", "h6", "paragraph", "span", "bold", "italic",
 "code", "preformatted", "link", "small", "subscript", "mark", "deleted", "inserted", "abbreviation",
@@ -177885,6 +177886,27 @@ ret One(_get_filter(s, prop))
 end
 ret Value {}
 end
+func _free_value(v &: Value):
+v.items.Free()
+v.starts.Free()
+end
+func _free_text(s: str):
+if s.Len() > 0:
+mem.Free(s as void*)
+end
+end
+func _same_text(prop: int, a: Style, b: Style): bool:
+mut va := Get(a, prop)
+mut vb := Get(b, prop)
+ta := Format(prop, va)
+tb := Format(prop, vb)
+same := ta == tb
+_free_text(ta)
+_free_text(tb)
+_free_value(va)
+_free_value(vb)
+ret same
+end
 func _element_key(name: str): str:
 n := _name_key(name)
 if str.IndexFrom(n, "|", 0) >= 0:
@@ -178288,8 +178310,10 @@ repeat PROP_COUNT in p:
 if not _prop_info(p).inherited:
 continue
 end
-if Format(p, Get(child, p)) == Format(p, Get(base, p)):
-Set(child, p, Get(parent, p))
+if _same_text(p, child, base):
+mut from := Get(parent, p)
+Set(child, p, from)
+_free_value(from)
 end
 end
 end
@@ -178802,8 +178826,9 @@ end
 TRACK_REPEAT:
 mut inner := Vector {} as Vector<str>
 repeat tr.span in k:
-one := Value {}.And(_it(v, i + 1 + k))
+mut one := One(_it(v, i + 1 + k))
 inner.Push(_ctracks(one))
+_free_value(one)
 end
 count := tr.word == KW_FILL ? "auto-fill" : (tr.word == KW_FIT ? "auto-fit" : str.FromInt(
 tr.count as i64
@@ -179343,11 +179368,12 @@ repeat PROP_COUNT in p:
 if _skip_base(p) or _shorthand(p) or _prop_info(p).inherited != inherited:
 continue
 end
-v := Get(s, p)
-if not all and Format(p, v) == Format(p, Get(base, p)):
+if not all and _same_text(p, s, base):
 continue
 end
+mut v := Get(s, p)
 c := _ccss(p, v)
+_free_value(v)
 at := str.IndexOf(c, ";&")
 if at >= 0:
 parts.Push(c.Substr(0, at))
@@ -180637,10 +180663,6 @@ out.starts.Push(x)
 end
 ret out
 end
-func _drop_value(v &: Value):
-v.items.Free()
-v.starts.Free()
-end
 func _lerp_into(prop: int, ca &: Value, cb &: Value, t: f64, out &: Value): bool:
 kind := _prop_info(prop).kind
 if kind == KIND_SHADOW or kind == KIND_TEXT_SHADOW:
@@ -180682,7 +180704,7 @@ if blank:
 base = Value {}
 end
 padded := _pad_shadows(base, groups, text, like)
-_drop_value(v)
+_free_value(v)
 v = padded
 end
 @en "EaseAt"
@@ -180716,11 +180738,11 @@ mut ca := _canonical(prop, a)
 mut cb := _canonical(prop, b)
 mut out := Value {}
 if not _lerp_into(prop, ca, cb, t, out):
-_drop_value(out)
+_free_value(out)
 out = _copy_value(t < 0.5 ? a : b)
 end
-_drop_value(ca)
-_drop_value(cb)
+_free_value(ca)
+_free_value(cb)
 ret out
 end
 package style
@@ -182791,7 +182813,9 @@ end
 pub func Error(prop: int, text: str): str:
 mut err := ""
 mut v := Value {}
-if _parse_value(prop, text, v, err):
+ok := _parse_value(prop, text, v, err)
+_free_value(v)
+if ok:
 ret ""
 end
 ret err
@@ -193062,6 +193086,7 @@ ret any
 end
 package ui
 import str
+import mem
 import gui.paint
 import gui.style
 import gui.window
@@ -193208,7 +193233,12 @@ end
 @en "Memo"
 @fa "یادداشت دامنه"
 pub func Memo(key: str): bool:
-ret _sc_memo(key)
+same := _sc_memo(key)
+each s in _page_kept:
+mem.Free(s as void*)
+end
+_page_kept.Clear()
+ret same
 end
 @en "KeyedScope"
 @fa "دامنه کلیددار"
@@ -193405,6 +193435,22 @@ end
 @fa "مقدار اختیاری صفحه"
 pub func PageVal<T>(o: T): T:
 ret o
+end
+@en "PageTmp"
+@fa "رشته گذرای صفحه"
+pub func PageTmp(s: str): str:
+each old in _page_tmp:
+mem.Free(old as void*)
+end
+_page_tmp.Clear()
+_page_tmp.Push(s)
+ret s
+end
+@en "PageKeep"
+@fa "نگهداشت رشته صفحه"
+pub func PageKeep(s: str): str:
+_page_kept.Push(s)
+ret s
 end
 @en "PageRequired"
 @fa "مقدار الزامی صفحه"
@@ -196986,7 +197032,42 @@ pub func CurrentEvent(): Event:
 if _web_live():
 ret _web_event()
 end
+_ev_hand_out(_event.value)
+_ev_hand_out(_event.text)
 ret _event
+end
+@en "EventValue"
+@fa "مقدار رخداد"
+pub func EventValue(): str:
+if _web_live():
+e := _web_event()
+ret str.Clone(e.value)
+end
+if _event.value.Len() == 0:
+ret ""
+end
+ret str.Clone(_event.value)
+end
+@en "BindValue"
+@fa "مقدار پیوند"
+pub func BindValue(name: str): str:
+mut at := -1
+repeat _bind_names.Len() in i:
+if _bind_names[i] == name:
+at = i
+end
+end
+if at < 0:
+_bind_names.Push(name)
+_bind_last.Push("")
+_bind_prev.Push("")
+at = _bind_names.Len() - 1
+end
+v := EventValue()
+_sfree(_bind_prev[at])
+_bind_prev[at] = _bind_last[at]
+_bind_last[at] = v
+ret v
 end
 @en "Stop"
 @fa "توقف"
@@ -197191,7 +197272,30 @@ own.target = _shared_str(ev.target)
 own.key = _shared_str(ev.key)
 own.text = _own_str(ev.text)
 own.value = _own_str(ev.value)
+if own.text.Len() > 0:
+_ev_owned.Push(own.text)
+end
+if own.value.Len() > 0:
+_ev_owned.Push(own.value)
+end
 ret own
+end
+func _ev_hand_out(s: str):
+if s.Len() == 0:
+ret
+end
+repeat _ev_owned.Len() in i:
+if (_ev_owned[i] as void*) == (s as void*):
+_ev_owned.RemoveAt(i)
+ret
+end
+end
+end
+func _ev_release():
+each s in _ev_owned:
+_sfree(s)
+end
+_ev_owned.Clear()
 end
 func _fire_ev(node: int, ev: Event, bubbles: bool): bool:
 mut n := node
@@ -197203,10 +197307,15 @@ repeat _e.dom.ev_node.Len() in k:
 if _e.dom.ev_node[k] == n and _e.dom.ev_kind[k] == ev.kind:
 f := _e.dom.ev_fn[k]
 if not any:
+if _ev_depth == 0:
+_ev_release()
+end
 sent = _own_event(ev)
 end
 _event = sent
+_ev_depth++
 f()
+_ev_depth--
 _e.handlers_run++
 any = true
 _e.dirty_view = true
@@ -201974,6 +202083,11 @@ end
 if a.dprop[i] != b.dprop[i] or a.dst[i] != b.dst[i]:
 ret false
 end
+va := a.dval[i]
+vb := b.dval[i]
+if va.items.Len() > 0 and va.items.Len() == vb.items.Len() and (va.items.data as void*) == (vb.items.data as void*):
+continue
+end
 fa := style.Format(a.dprop[i], a.dval[i])
 fb := style.Format(b.dprop[i], b.dval[i])
 same := str.Len(fa) > 0 and str.Len(fb) > 0 and fa == fb
@@ -203120,18 +203234,33 @@ pn := str.Replace(name, "-", " ")
 prop := style.PropByName(pn)
 _sfree(pn)
 if prop < 0:
-ret "unknown"
+ret str.Clone("unknown")
 end
-ret style.Format(prop, style.Get(_style_of(node), prop))
+mut v := style.Get(_style_of(node), prop)
+r := style.Format(prop, v)
+v.items.Free()
+v.starts.Free()
+ret r
+end
+func _script_arg(line: str, sp: int): str:
+if sp < 0:
+ret ""
+end
+rest := line.Substr(sp + 1, line.Len() - sp - 1)
+r := str.Trim(rest)
+_sfree(rest)
+ret r
 end
 func _script_line(line0: str):
 line := str.Trim(line0)
 if line.Len() == 0 or line.StartsWith("#") or line.StartsWith("//"):
+_sfree(line)
 ret
 end
 sp := line.Find(" ")
-cmd := sp < 0 ? line : line.Substr(0, sp)
-arg := sp < 0 ? "" : str.Trim(line.Substr(sp + 1, line.Len() - sp - 1))
+cmd := sp < 0 ? str.Clone(line) : line.Substr(0, sp)
+arg := _script_arg(line, sp)
+mut parts := str.Fields(arg)
 switch cmd:
 "click", "dblclick", "tripleclick", "hover", "press", "release":
 n := _selector_node(arg)
@@ -203182,7 +203311,6 @@ button = mb
 break
 end
 "move":
-parts := str.Fields(arg)
 if parts.Len() >= 2:
 _inject(
 window.Event {
@@ -203195,7 +203323,6 @@ end
 break
 end
 "touch":
-parts := str.Fields(arg)
 if parts.Len() >= 3:
 mut x := 0.0
 mut y := 0.0
@@ -203225,7 +203352,6 @@ end
 break
 end
 "pinch":
-parts := str.Fields(arg)
 if parts.Len() >= 2:
 n := _selector_node(parts[0])
 if n < 0 or n >= _e.boxes.Len() or not _e.boxes[n].shown:
@@ -203288,7 +203414,6 @@ _inject(window.Event { kind = window.EventKind.BackRequested })
 break
 end
 "insets":
-parts := str.Fields(arg)
 if parts.Len() >= 4:
 _inject(window.Event {
 kind = window.EventKind.InsetsChanged,
@@ -203339,7 +203464,6 @@ _inject(window.Event { kind = window.EventKind.ImeCommit, text = arg })
 break
 end
 "drag":
-parts := str.Fields(arg)
 if parts.Len() >= 4:
 _inject(
 window.Event {
@@ -203380,7 +203504,6 @@ end
 break
 end
 "scroll":
-parts := str.Fields(arg)
 if parts.Len() >= 2:
 n := _selector_node(parts[0])
 if n >= 0 and n < _e.boxes.Len():
@@ -203404,7 +203527,6 @@ end
 break
 end
 "resize":
-parts := str.Fields(arg)
 if parts.Len() >= 2:
 _e.win.SetSize(parts[0].ToFloat(), parts[1].ToFloat())
 end
@@ -203424,14 +203546,15 @@ scheme = arg == "dark" ? window.ColorScheme.Dark : window.ColorScheme.Light
 break
 end
 "style":
-parts := str.Fields(arg)
 if parts.Len() >= 2:
 _step(0)
 n := _selector_node(parts[0])
 if n < 0:
 println "ui script: no element matches", parts[0]
 else:
-println "style", parts[0], parts[1], _style_text(n, parts[1])
+shown := _style_text(n, parts[1])
+println "style", parts[0], parts[1], shown
+_sfree(shown)
 end
 end
 break
@@ -203505,7 +203628,6 @@ break
 end
 "selhandle":
 _step(0)
-parts := str.Fields(arg)
 mut hx := 0.0
 mut hy := 0.0
 if parts.Len() >= 3 and _sh_valid() and _sh_handle(parts[0] == "start" ? 1 : 2, hx, hy):
@@ -203543,7 +203665,6 @@ println "hash", _e.canvas.Hash()
 break
 end
 "ink":
-parts := str.Fields(arg)
 if parts.Len() >= 4:
 _step(0)
 x0 := parts[0].ToInt()
@@ -203588,16 +203709,26 @@ println "ui script: unknown step", cmd
 break
 end
 end
+queued := cmd == "key"
 _step(0)
+each part in parts:
+_sfree(part)
+end
+parts.Free()
+if not queued:
+_sfree(arg)
+end
+_sfree(cmd)
+_sfree(line)
 end
 func _run_steps(text: str):
 mut lines := str.Split(text, "\n")
 defer lines.Free()
 each l in lines:
-if _e.quit:
-break
-end
+if not _e.quit:
 _script_line(l)
+end
+_sfree(l)
 end
 end
 func _run_script(path: str): bool:
@@ -203607,6 +203738,7 @@ ret false
 end
 text := io.ReadFile(path)
 _run_steps(text)
+_sfree(text)
 ret true
 end
 func _run_env_script():
@@ -204012,6 +204144,7 @@ end
 ret s
 end
 package ui
+import str
 import gui.color
 import gui.style
 const _SHARE_LIMIT := 256
@@ -204019,19 +204152,57 @@ mut _shared_backgrounds := Vector {} as Vector<Vector<style.Paint>>
 mut _shared_shadows := Vector {} as Vector<Vector<style.Shadow>>
 mut _shared_transitions := Vector {} as Vector<Vector<style.Transition>>
 mut _shared_tracks := Vector {} as Vector<Vector<style.Track>>
+mut _shared_names := Vector {} as Vector<Vector<str>>
+mut _shared_props := Vector {} as Vector<Vector<int>>
 func _same_color(a: color.Color, b: color.Color): bool:
 ret a.r == b.r and a.g == b.g and a.b == b.b and a.a == b.a and a.current == b.current and a.has_dark == b.has_dark and a.dark_r == b.dark_r and a.dark_g == b.dark_g and a.dark_b == b.dark_b and a.dark_a == b.dark_a and a.dark_current == b.dark_current
+end
+func _same_stops(a: Vector<style.Stop>, b: Vector<style.Stop>): bool:
+if a.Len() != b.Len():
+ret false
+end
+repeat a.Len() in i:
+x := a[i]
+y := b[i]
+if x.has_at != y.has_at or not _same_len(x.at, y.at) or not _same_color(x.color, y.color):
+ret false
+end
+end
+ret true
+end
+func _same_paint(a: style.Paint, b: style.Paint): bool:
+ret a.kind == b.kind and a.angle == b.angle and a.side == b.side and a.circle == b.circle and a.has_at == b.has_at and _same_len(
+a.at_x, b.at_x
+) and _same_len(a.at_y, b.at_y) and _same_color(
+a.color, b.color
+) and a.path == b.path and _same_stops(a.stops, b.stops)
 end
 func _same_paints(a: Vector<style.Paint>, b: Vector<style.Paint>): bool:
 if a.Len() != b.Len():
 ret false
 end
 repeat a.Len() in i:
-if not _same_color(a[i].color, b[i].color):
+if not _same_paint(a[i], b[i]):
 ret false
 end
 end
 ret true
+end
+func _own_paints(list: Vector<style.Paint>): Vector<style.Paint>:
+mut out := Vector {} as Vector<style.Paint>
+each p in list:
+mut c := p
+mut stops := Vector {} as Vector<style.Stop>
+each st in p.stops:
+stops.Push(st)
+end
+c.stops = stops
+if p.path.Len() > 0:
+c.path = str.Clone(p.path)
+end
+out.Push(c)
+end
+ret out
 end
 func _same_shadows(a: Vector<style.Shadow>, b: Vector<style.Shadow>): bool:
 if a.Len() != b.Len():
@@ -204102,11 +204273,6 @@ mut fresh := s.background
 if fresh.Len() == 0:
 ret
 end
-each p in fresh:
-if p.kind != style.PAINT_COLOR:
-ret
-end
-end
 repeat _shared_backgrounds.Len() in i:
 if _same_paints(_shared_backgrounds[i], fresh):
 s.background = _shared_backgrounds[i]
@@ -204115,23 +204281,63 @@ ret
 end
 end
 if _shared_backgrounds.Len() < _SHARE_LIMIT:
-_shared_backgrounds.Push(fresh)
+s.background = _own_paints(fresh)
+_shared_backgrounds.Push(s.background)
+fresh.Free()
 end
 end
-func _share_shadow(s &: style.Style):
-mut fresh := s.shadow
+func _share_shadows(list &: Vector<style.Shadow>):
+mut fresh := list
 if fresh.Len() == 0:
 ret
 end
 repeat _shared_shadows.Len() in i:
 if _same_shadows(_shared_shadows[i], fresh):
-s.shadow = _shared_shadows[i]
+list = _shared_shadows[i]
 fresh.Free()
 ret
 end
 end
 if _shared_shadows.Len() < _SHARE_LIMIT:
 _shared_shadows.Push(fresh)
+end
+end
+func _share_names(list &: Vector<str>):
+mut fresh := list
+if fresh.Len() == 0:
+ret
+end
+repeat _shared_names.Len() in i:
+if _sc_same_list(_shared_names[i], fresh):
+list = _shared_names[i]
+fresh.Free()
+ret
+end
+end
+if _shared_names.Len() < _SHARE_LIMIT:
+mut own := Vector {} as Vector<str>
+each n in fresh:
+own.Push(str.Clone(n))
+end
+_shared_names.Push(own)
+list = _shared_names[_shared_names.Len() - 1]
+fresh.Free()
+end
+end
+func _share_props(list &: Vector<int>):
+mut fresh := list
+if fresh.Len() == 0:
+ret
+end
+repeat _shared_props.Len() in i:
+if _sc_same_ints(_shared_props[i], fresh):
+list = _shared_props[i]
+fresh.Free()
+ret
+end
+end
+if _shared_props.Len() < _SHARE_LIMIT:
+_shared_props.Push(fresh)
 end
 end
 func _share_transition(s &: style.Style):
@@ -204154,8 +204360,12 @@ func _set_style(s &: style.Style, prop: int, v: style.Value):
 style.Set(s, prop, v)
 switch prop:
 style.P_BACKGROUND: _share_background(s) break end
-style.P_SHADOW: _share_shadow(s) break end
+style.P_SHADOW: _share_shadows(s.shadow) break end
+style.P_TEXT_SHADOW: _share_shadows(s.text_shadow) break end
 style.P_TRANSITION: _share_transition(s) break end
+style.P_TRANSITION_PROPERTIES: _share_props(s.transition_props) break end
+style.P_FONT: _share_names(s.font) break end
+style.P_FONT_FEATURES: _share_names(s.font_features) break end
 style.P_COLUMNS: _share_tracks(s.columns) break end
 style.P_ROWS: _share_tracks(s.rows) break end
 style.P_AUTO_COLUMNS: _share_tracks(s.auto_columns) break end
@@ -204537,6 +204747,13 @@ mut _bd := _Dom {}
 mut _bstack := Vector {} as Vector<int>
 mut _patches := Vector {} as Vector<Patch>
 mut _event := Event {}
+mut _ev_owned := Vector {} as Vector<str>
+mut _ev_depth := 0
+mut _bind_names := Vector {} as Vector<str>
+mut _bind_last := Vector {} as Vector<str>
+mut _bind_prev := Vector {} as Vector<str>
+mut _page_tmp := Vector {} as Vector<str>
+mut _page_kept := Vector {} as Vector<str>
 mut _fc := typeset.FontCollection {}
 mut _fonts_ready := false
 mut _fonts_added := 0
@@ -230991,16 +231208,16 @@ std/gui/style/style.salam29
 std/gui/typeset/typeset.salam27
 std/gui/window/window.salam31
 std/gui/reactive/reactive.salam17
-std/str/str.salam19
-std/math/math.salam17
-std/mem/mem.salam21
+std/str/str.salam17
+std/mem/mem.salam19
+std/math/math.salam21
 std/image/image.salam15
 std/os/os.salam19
 std/time/time.salam25
 std/gui/color/color.salam27
 std/gui/device/device.salam15
 std/io/io.salam3
-17613
+18513
 ui_STATE_BASE25
 const ui_STATE_BASE = 0;
 14
@@ -231129,6 +231346,27 @@ let ui__patches = [];
 9
 ui__event161
 let ui__event = { kind: "", target: "", x: 0, y: 0, button: 0, key: "", text: "", value: "", checked: false, modifiers: 0, delta__x: 0, delta__y: 0, scale: 1 };
+12
+ui__ev_owned23
+let ui__ev_owned = [];
+12
+ui__ev_depth22
+let ui__ev_depth = 0;
+14
+ui__bind_names25
+let ui__bind_names = [];
+13
+ui__bind_last24
+let ui__bind_last = [];
+13
+ui__bind_prev24
+let ui__bind_prev = [];
+12
+ui__page_tmp23
+let ui__page_tmp = [];
+13
+ui__page_kept24
+let ui__page_kept = [];
 6
 ui__fc66
 let ui__fc = { faces: [], fallback: new Map(), memo: new Map() };
@@ -231459,6 +231697,12 @@ let ui__shared_transitions = [];
 17
 ui__shared_tracks28
 let ui__shared_tracks = [];
+16
+ui__shared_names27
+let ui__shared_names = [];
+16
+ui__shared_props27
+let ui__shared_props = [];
 10
 ui__T_SLOP23
 const ui__T_SLOP = 10;
@@ -231532,7 +231776,7 @@ let ui__pscale = 1;
 ui__pnode22
 let ui__pnode = (-1);
 3
-64314
+65514
 __salz_Options138
 function __salz_Options() {
     return { width: 1024, height: 768, title: "", resizable: true, headless: false, scale: 0, script: "" };
@@ -231884,9 +232128,15 @@ function ui_Builder_Scope(__self, site, fn) {
     ui__sc_open(site, "", fn);
 }
 15
-ui_Builder_Memo71
+ui_Builder_Memo270
 function ui_Builder_Memo(__self, key) {
-    return ui__sc_memo(key);
+    let same = ui__sc_memo(key);
+    for (let i = 0; i < __sal_len(ui__page_kept); i = ((i + 1) | 0)) {
+        let s = ui__page_kept[i];
+        mem_Free(__sal_bytes(s));
+    }
+    __sal_vclear(ui__page_kept);
+    return same;
 }
 21
 ui_Builder_KeyedScope90
@@ -232070,6 +232320,23 @@ function ui_DumpPage(patches, view, width, height) {
     ui__env_on = saved_env_on;
     ui__env_fn = saved_env_fn;
     return r;
+}
+10
+ui_PageTmp246
+function ui_PageTmp(s) {
+    for (let i = 0; i < __sal_len(ui__page_tmp); i = ((i + 1) | 0)) {
+        let old = ui__page_tmp[i];
+        mem_Free(__sal_bytes(old));
+    }
+    __sal_vclear(ui__page_tmp);
+    ui__page_tmp.push(s);
+    return s;
+}
+11
+ui_PageKeep69
+function ui_PageKeep(s) {
+    ui__page_kept.push(s);
+    return s;
 }
 14
 ui__load_image7568
@@ -235910,12 +236177,47 @@ function ui_ByKey(key) {
     return { id: "", key: key };
 }
 15
-ui_CurrentEvent117
+ui_CurrentEvent192
 function ui_CurrentEvent() {
     if (ui__web_live()) {
         return ui__web_event();
     }
+    ui__ev_hand_out(ui__event.value);
+    ui__ev_hand_out(ui__event.text);
     return ui__event;
+}
+13
+ui_EventValue492
+function ui_EventValue() {
+    if (ui__web_live()) {
+        let e = ((__o) => ({ kind: __o.kind, target: __o.target, x: __o.x, y: __o.y, button: __o.button, key: __o.key, text: __o.text, value: __o.value, checked: __o.checked, modifiers: __o.modifiers, delta__x: __o.delta__x, delta__y: __o.delta__y, scale: __o.scale }))(ui__web_event());
+        return str_Clone(e.value);
+    }
+    if (__sal_len(ui__event.value) === 0) {
+        return "";
+    }
+    return str_Clone(ui__event.value);
+}
+12
+ui_BindValue524
+function ui_BindValue(name) {
+    let at = (-1);
+    for (let i = 0, count = __sal_len(ui__bind_names); i < count; i++) {
+        if (ui__bind_names[i] === name) {
+            at = i;
+        }
+    }
+    if (at < 0) {
+        ui__bind_names.push(name);
+        ui__bind_last.push("");
+        ui__bind_prev.push("");
+        at = ((__sal_len(ui__bind_names) - 1) | 0);
+    }
+    let v = ui_EventValue();
+    ui__sfree(ui__bind_prev[at]);
+    ui__bind_prev[at] = ui__bind_last[at];
+    ui__bind_last[at] = v;
+    return v;
 }
 7
 ui_Stop107
@@ -236112,7 +236414,7 @@ function ui__shared_str(s) {
     return keep;
 }
 13
-ui__own_event760
+ui__own_event918
 function ui__own_event(ev) {
     ev = ((__o) => ({ kind: __o.kind, target: __o.target, x: __o.x, y: __o.y, button: __o.button, key: __o.key, text: __o.text, value: __o.value, checked: __o.checked, modifiers: __o.modifiers, delta__x: __o.delta__x, delta__y: __o.delta__y, scale: __o.scale }))(ev);
     let own = ((__o2) => ({ kind: __o2.kind, target: __o2.target, x: __o2.x, y: __o2.y, button: __o2.button, key: __o2.key, text: __o2.text, value: __o2.value, checked: __o2.checked, modifiers: __o2.modifiers, delta__x: __o2.delta__x, delta__y: __o2.delta__y, scale: __o2.scale }))(ev);
@@ -236120,10 +236422,38 @@ function ui__own_event(ev) {
     own.key = ui__shared_str(ev.key);
     own.text = ui__own_str(ev.text);
     own.value = ui__own_str(ev.value);
+    if (__sal_len(own.text) > 0) {
+        ui__ev_owned.push(own.text);
+    }
+    if (__sal_len(own.value) > 0) {
+        ui__ev_owned.push(own.value);
+    }
     return own;
 }
+15
+ui__ev_hand_out298
+function ui__ev_hand_out(s) {
+    if (__sal_len(s) === 0) {
+        return;
+    }
+    for (let i = 0, count = __sal_len(ui__ev_owned); i < count; i++) {
+        if (__sal_bytes(ui__ev_owned[i]) === __sal_bytes(s)) {
+            __sal_vremove(ui__ev_owned, i);
+            return;
+        }
+    }
+}
+14
+ui__ev_release193
+function ui__ev_release() {
+    for (let i = 0; i < __sal_len(ui__ev_owned); i = ((i + 1) | 0)) {
+        let s = ui__ev_owned[i];
+        ui__sfree(s);
+    }
+    __sal_vclear(ui__ev_owned);
+}
 11
-ui__fire_ev2021
+ui__fire_ev2265
 function ui__fire_ev(node, ev, bubbles) {
     ev = ((__o) => ({ kind: __o.kind, target: __o.target, x: __o.x, y: __o.y, button: __o.button, key: __o.key, text: __o.text, value: __o.value, checked: __o.checked, modifiers: __o.modifiers, delta__x: __o.delta__x, delta__y: __o.delta__y, scale: __o.scale }))(ev);
     let n = node;
@@ -236135,10 +236465,15 @@ function ui__fire_ev(node, ev, bubbles) {
                 if (ui__e.dom.ev__node[k] === n && ui__e.dom.ev__kind[k] === ev.kind) {
                     let f = ui__e.dom.ev__fn[k];
                     if (!any) {
+                        if (ui__ev_depth === 0) {
+                            ui__ev_release();
+                        }
                         sent = ((__o3) => ({ kind: __o3.kind, target: __o3.target, x: __o3.x, y: __o3.y, button: __o3.button, key: __o3.key, text: __o3.text, value: __o3.value, checked: __o3.checked, modifiers: __o3.modifiers, delta__x: __o3.delta__x, delta__y: __o3.delta__y, scale: __o3.scale }))(ui__own_event(ev));
                     }
                     ui__event = ((__o4) => ({ kind: __o4.kind, target: __o4.target, x: __o4.x, y: __o4.y, button: __o4.button, key: __o4.key, text: __o4.text, value: __o4.value, checked: __o4.checked, modifiers: __o4.modifiers, delta__x: __o4.delta__x, delta__y: __o4.delta__y, scale: __o4.scale }))(sent);
+                    ui__ev_depth = ((ui__ev_depth + 1) | 0);
                     f();
+                    ui__ev_depth = ((ui__ev_depth - 1) | 0);
                     ui__e.handlers__run = ((ui__e.handlers__run + 1) | 0);
                     any = true;
                     ui__e.dirty__view = true;
@@ -242197,7 +242532,7 @@ function ui__sc_same_shape(o, n) {
     return true;
 }
 17
-ui__sc_same_dvals1378
+ui__sc_same_dvals1693
 function ui__sc_same_dvals(a, b) {
     a = ((__o) => ({ kind: __o.kind, k: __o.k, inl: __o.inl, parent: __o.parent, kids: __o.kids, names: __o.names, values: __o.values, text: __o.text, pst: __o.pst, pid: __o.pid, dst: __o.dst, dprop: __o.dprop, dval: __o.dval, smask: __o.smask }))(a);
     b = ((__o2) => ({ kind: __o2.kind, k: __o2.k, inl: __o2.inl, parent: __o2.parent, kids: __o2.kids, names: __o2.names, values: __o2.values, text: __o2.text, pst: __o2.pst, pid: __o2.pid, dst: __o2.dst, dprop: __o2.dprop, dval: __o2.dval, smask: __o2.smask }))(b);
@@ -242210,6 +242545,11 @@ function ui__sc_same_dvals(a, b) {
         }
         if (a.dprop[i] !== b.dprop[i] || a.dst[i] !== b.dst[i]) {
             return false;
+        }
+        let va = ((__o3) => ({ items: __o3.items, starts: __o3.starts }))(a.dval[i]);
+        let vb = ((__o4) => ({ items: __o4.items, starts: __o4.starts }))(b.dval[i]);
+        if (__sal_len(va.items) > 0 && __sal_len(va.items) === __sal_len(vb.items) && va.items === vb.items) {
+            continue;
         }
         let fa = style_Format(a.dprop[i], a.dval[i]);
         let fb = style_Format(b.dprop[i], b.dval[i]);
@@ -243524,27 +243864,43 @@ function ui__click_at(x, y, times) {
     }
 }
 14
-ui__style_text258
+ui__style_text403
 function ui__style_text(node, name) {
     let pn = str_Replace(name, "-", " ");
     let prop = style_PropByName(pn);
     ui__sfree(pn);
     if (prop < 0) {
-        return "unknown";
+        return str_Clone("unknown");
     }
-    return style_Format(prop, style_Get(ui__style_of(node), prop));
+    let v = ((__o) => ({ items: __o.items, starts: __o.starts }))(style_Get(ui__style_of(node), prop));
+    let r = style_Format(prop, v);
+    v.items, undefined;
+    v.starts, undefined;
+    return r;
+}
+14
+ui__script_arg235
+function ui__script_arg(line, sp) {
+    if (sp < 0) {
+        return "";
+    }
+    let rest = __sal_bsub(line, ((sp + 1) | 0), ((((__sal_len(line) - sp) | 0) - 1) | 0));
+    let r = str_Trim(rest);
+    ui__sfree(rest);
+    return r;
 }
 15
-ui__script_line34668
+ui__script_line34349
 function ui__script_line(line0) {
     let line = str_Trim(line0);
     if (__sal_len(line) === 0 || line.startsWith("#") || line.startsWith("//")) {
-        line;
+        ui__sfree(line);
         return;
     }
     let sp = __sal_bidx_in(line, line.indexOf(" "));
-    let cmd = sp < 0 ? line : __sal_bsub(line, 0, sp);
-    let arg = sp < 0 ? "" : str_Trim(__sal_bsub(line, ((sp + 1) | 0), ((((__sal_len(line) - sp) | 0) - 1) | 0)));
+    let cmd = sp < 0 ? str_Clone(line) : __sal_bsub(line, 0, sp);
+    let arg = ui__script_arg(line, sp);
+    let parts = str_Fields(arg);
     __swend62: {
         let __swsubj62 = cmd;
         let __swmatched62 = false;
@@ -243582,7 +243938,6 @@ function ui__script_line(line0) {
         }
         if (!__swmatched62 && ((__swsubj62 === ("move")))) { __swmatched62 = true; }
         if (__swmatched62) {
-            let parts = str_Fields(arg);
             if (__sal_len(parts) >= 2) {
                 ui__inject({ kind: 7, window: (-1), x: __sal_strtod(String(parts[0]).replace(/[\u06F0-\u06F9\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) & 15)).replace(/\u066B/g, "."), true), y: __sal_strtod(String(parts[1]).replace(/[\u06F0-\u06F9\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) & 15)).replace(/\u066B/g, "."), true), width: 0, height: 0, physical__width: 0, physical__height: 0, scale: 0, pointer: 0, pointer__kind: 0, inset__top: 0, inset__right: 0, inset__bottom: 0, inset__left: 0, keyboard: 0, button: 0, clicks: 0, modifiers: 0, delta__x: 0, delta__y: 0, delta__mode: 1, key: 0, code: 0, repeated: false, text: "", cursor: 0, scheme: 0, timer: 0 });
             }
@@ -243590,7 +243945,6 @@ function ui__script_line(line0) {
         }
         if (!__swmatched62 && ((__swsubj62 === ("touch")))) { __swmatched62 = true; }
         if (__swmatched62) {
-            let parts = str_Fields(arg);
             if (__sal_len(parts) >= 3) {
                 let x = 0;
                 let y = 0;
@@ -243601,7 +243955,6 @@ function ui__script_line(line0) {
                     let n = ui__selector_node(parts[2]);
                     if (n < 0 || n >= __sal_len(ui__e.boxes) || !ui__e.boxes[n].shown) {
                         __sal_out(["ui script: no element matches", parts[2]].join(" "), true, false);
-                        parts;
                         break __swend62;
                     }
                     ui__reveal(n);
@@ -243611,17 +243964,14 @@ function ui__script_line(line0) {
                 let btn = parts[0] === "move" ? 0 : 1;
                 ui__inject({ kind: kind, window: (-1), x: x, y: y, width: 0, height: 0, physical__width: 0, physical__height: 0, scale: 0, pointer: Math.max(-2147483648, Math.min(2147483647, parseInt(String(parts[1]).replace(/[\u06F0-\u06F9\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) & 15)).replace(/\u066B/g, "."), 10) || 0)), pointer__kind: 1, inset__top: 0, inset__right: 0, inset__bottom: 0, inset__left: 0, keyboard: 0, button: btn, clicks: 0, modifiers: 0, delta__x: 0, delta__y: 0, delta__mode: 1, key: 0, code: 0, repeated: false, text: "", cursor: 0, scheme: 0, timer: 0 });
             }
-            parts;
             break __swend62;
         }
         if (!__swmatched62 && ((__swsubj62 === ("pinch")))) { __swmatched62 = true; }
         if (__swmatched62) {
-            let parts = str_Fields(arg);
             if (__sal_len(parts) >= 2) {
                 let n = ui__selector_node(parts[0]);
                 if (n < 0 || n >= __sal_len(ui__e.boxes) || !ui__e.boxes[n].shown) {
                     __sal_out(["ui script: no element matches", parts[0]].join(" "), true, false);
-                    parts;
                     break __swend62;
                 }
                 ui__reveal(n);
@@ -243635,7 +243985,6 @@ function ui__script_line(line0) {
                 ui__inject({ kind: 7, window: (-1), x: cx + r, y: cy, width: 0, height: 0, physical__width: 0, physical__height: 0, scale: 0, pointer: 1, pointer__kind: 1, inset__top: 0, inset__right: 0, inset__bottom: 0, inset__left: 0, keyboard: 0, button: 0, clicks: 0, modifiers: 0, delta__x: 0, delta__y: 0, delta__mode: 1, key: 0, code: 0, repeated: false, text: "", cursor: 0, scheme: 0, timer: 0 });
                 ui__inject({ kind: 11, window: (-1), x: cx + r, y: cy, width: 0, height: 0, physical__width: 0, physical__height: 0, scale: 0, pointer: 1, pointer__kind: 1, inset__top: 0, inset__right: 0, inset__bottom: 0, inset__left: 0, keyboard: 0, button: 1, clicks: 0, modifiers: 0, delta__x: 0, delta__y: 0, delta__mode: 1, key: 0, code: 0, repeated: false, text: "", cursor: 0, scheme: 0, timer: 0 });
             }
-            parts;
             break __swend62;
         }
         if (!__swmatched62 && ((__swsubj62 === ("lifecycle")))) { __swmatched62 = true; }
@@ -243651,11 +244000,9 @@ function ui__script_line(line0) {
         }
         if (!__swmatched62 && ((__swsubj62 === ("insets")))) { __swmatched62 = true; }
         if (__swmatched62) {
-            let parts = str_Fields(arg);
             if (__sal_len(parts) >= 4) {
                 ui__inject({ kind: 21, window: (-1), x: 0, y: 0, width: 0, height: 0, physical__width: 0, physical__height: 0, scale: 0, pointer: 0, pointer__kind: 0, inset__top: __sal_strtod(String(parts[0]).replace(/[\u06F0-\u06F9\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) & 15)).replace(/\u066B/g, "."), true), inset__right: __sal_strtod(String(parts[1]).replace(/[\u06F0-\u06F9\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) & 15)).replace(/\u066B/g, "."), true), inset__bottom: __sal_strtod(String(parts[2]).replace(/[\u06F0-\u06F9\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) & 15)).replace(/\u066B/g, "."), true), inset__left: __sal_strtod(String(parts[3]).replace(/[\u06F0-\u06F9\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) & 15)).replace(/\u066B/g, "."), true), keyboard: __sal_len(parts) >= 5 ? __sal_strtod(String(parts[4]).replace(/[\u06F0-\u06F9\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) & 15)).replace(/\u066B/g, "."), true) : 0, button: 0, clicks: 0, modifiers: 0, delta__x: 0, delta__y: 0, delta__mode: 1, key: 0, code: 0, repeated: false, text: "", cursor: 0, scheme: 0, timer: 0 });
             }
-            parts;
             break __swend62;
         }
         if (!__swmatched62 && ((__swsubj62 === ("key")))) { __swmatched62 = true; }
@@ -243716,14 +244063,12 @@ function ui__script_line(line0) {
         }
         if (!__swmatched62 && ((__swsubj62 === ("drag")))) { __swmatched62 = true; }
         if (__swmatched62) {
-            let parts = str_Fields(arg);
             if (__sal_len(parts) >= 4) {
                 ui__inject({ kind: 7, window: (-1), x: __sal_strtod(String(parts[0]).replace(/[\u06F0-\u06F9\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) & 15)).replace(/\u066B/g, "."), true), y: __sal_strtod(String(parts[1]).replace(/[\u06F0-\u06F9\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) & 15)).replace(/\u066B/g, "."), true), width: 0, height: 0, physical__width: 0, physical__height: 0, scale: 0, pointer: 0, pointer__kind: 0, inset__top: 0, inset__right: 0, inset__bottom: 0, inset__left: 0, keyboard: 0, button: 0, clicks: 0, modifiers: 0, delta__x: 0, delta__y: 0, delta__mode: 1, key: 0, code: 0, repeated: false, text: "", cursor: 0, scheme: 0, timer: 0 });
                 ui__inject({ kind: 10, window: (-1), x: __sal_strtod(String(parts[0]).replace(/[\u06F0-\u06F9\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) & 15)).replace(/\u066B/g, "."), true), y: __sal_strtod(String(parts[1]).replace(/[\u06F0-\u06F9\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) & 15)).replace(/\u066B/g, "."), true), width: 0, height: 0, physical__width: 0, physical__height: 0, scale: 0, pointer: 0, pointer__kind: 0, inset__top: 0, inset__right: 0, inset__bottom: 0, inset__left: 0, keyboard: 0, button: 1, clicks: 0, modifiers: 0, delta__x: 0, delta__y: 0, delta__mode: 1, key: 0, code: 0, repeated: false, text: "", cursor: 0, scheme: 0, timer: 0 });
                 ui__inject({ kind: 7, window: (-1), x: __sal_strtod(String(parts[2]).replace(/[\u06F0-\u06F9\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) & 15)).replace(/\u066B/g, "."), true), y: __sal_strtod(String(parts[3]).replace(/[\u06F0-\u06F9\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) & 15)).replace(/\u066B/g, "."), true), width: 0, height: 0, physical__width: 0, physical__height: 0, scale: 0, pointer: 0, pointer__kind: 0, inset__top: 0, inset__right: 0, inset__bottom: 0, inset__left: 0, keyboard: 0, button: 0, clicks: 0, modifiers: 0, delta__x: 0, delta__y: 0, delta__mode: 1, key: 0, code: 0, repeated: false, text: "", cursor: 0, scheme: 0, timer: 0 });
                 ui__inject({ kind: 11, window: (-1), x: __sal_strtod(String(parts[2]).replace(/[\u06F0-\u06F9\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) & 15)).replace(/\u066B/g, "."), true), y: __sal_strtod(String(parts[3]).replace(/[\u06F0-\u06F9\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) & 15)).replace(/\u066B/g, "."), true), width: 0, height: 0, physical__width: 0, physical__height: 0, scale: 0, pointer: 0, pointer__kind: 0, inset__top: 0, inset__right: 0, inset__bottom: 0, inset__left: 0, keyboard: 0, button: 1, clicks: 0, modifiers: 0, delta__x: 0, delta__y: 0, delta__mode: 1, key: 0, code: 0, repeated: false, text: "", cursor: 0, scheme: 0, timer: 0 });
             }
-            parts;
             break __swend62;
         }
         if (!__swmatched62 && ((__swsubj62 === ("sel")))) { __swmatched62 = true; }
@@ -243738,7 +244083,6 @@ function ui__script_line(line0) {
         }
         if (!__swmatched62 && ((__swsubj62 === ("scroll")))) { __swmatched62 = true; }
         if (__swmatched62) {
-            let parts = str_Fields(arg);
             if (__sal_len(parts) >= 2) {
                 let n = ui__selector_node(parts[0]);
                 if (n >= 0 && n < __sal_len(ui__e.boxes)) {
@@ -243747,16 +244091,13 @@ function ui__script_line(line0) {
                 }
                 ui__inject({ kind: 12, window: (-1), x: 0, y: 0, width: 0, height: 0, physical__width: 0, physical__height: 0, scale: 0, pointer: 0, pointer__kind: 0, inset__top: 0, inset__right: 0, inset__bottom: 0, inset__left: 0, keyboard: 0, button: 0, clicks: 0, modifiers: 0, delta__x: 0, delta__y: __sal_strtod(String(parts[1]).replace(/[\u06F0-\u06F9\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) & 15)).replace(/\u066B/g, "."), true), delta__mode: 0, key: 0, code: 0, repeated: false, text: "", cursor: 0, scheme: 0, timer: 0 });
             }
-            parts;
             break __swend62;
         }
         if (!__swmatched62 && ((__swsubj62 === ("resize")))) { __swmatched62 = true; }
         if (__swmatched62) {
-            let parts = str_Fields(arg);
             if (__sal_len(parts) >= 2) {
                 window_Window_SetSize(ui__e.win, __sal_strtod(String(parts[0]).replace(/[\u06F0-\u06F9\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) & 15)).replace(/\u066B/g, "."), true), __sal_strtod(String(parts[1]).replace(/[\u06F0-\u06F9\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) & 15)).replace(/\u066B/g, "."), true));
             }
-            parts;
             break __swend62;
         }
         if (!__swmatched62 && ((__swsubj62 === ("wait")))) { __swmatched62 = true; }
@@ -243771,17 +244112,17 @@ function ui__script_line(line0) {
         }
         if (!__swmatched62 && ((__swsubj62 === ("style")))) { __swmatched62 = true; }
         if (__swmatched62) {
-            let parts = str_Fields(arg);
             if (__sal_len(parts) >= 2) {
                 ui__step(0);
                 let n = ui__selector_node(parts[0]);
                 if (n < 0) {
                     __sal_out(["ui script: no element matches", parts[0]].join(" "), true, false);
                 } else {
-                    __sal_out(["style", parts[0], parts[1], ui__style_text(n, parts[1])].join(" "), true, false);
+                    let shown = ui__style_text(n, parts[1]);
+                    __sal_out(["style", parts[0], parts[1], shown].join(" "), true, false);
+                    ui__sfree(shown);
                 }
             }
-            parts;
             break __swend62;
         }
         if (!__swmatched62 && ((__swsubj62 === ("dump")))) { __swmatched62 = true; }
@@ -243848,7 +244189,6 @@ function ui__script_line(line0) {
         if (!__swmatched62 && ((__swsubj62 === ("selhandle")))) { __swmatched62 = true; }
         if (__swmatched62) {
             ui__step(0);
-            let parts = str_Fields(arg);
             let hx = 0;
             let hy = 0;
             if (__sal_len(parts) >= 3 && ui__sh_valid() && (() => { const __a = parts[0] === "start" ? 1 : 2; const __ref11 = [hx]; const __ref12 = [hy]; const __r5 = ui__sh_handle(__a, __ref11, __ref12); hx = __ref11[0]; hy = __ref12[0]; return __r5; })()) {
@@ -243858,7 +244198,6 @@ function ui__script_line(line0) {
             } else {
                 __sal_out("ui script: no handle", true, false);
             }
-            parts;
             break __swend62;
         }
         if (!__swmatched62 && ((__swsubj62 === ("hash")))) { __swmatched62 = true; }
@@ -243869,7 +244208,6 @@ function ui__script_line(line0) {
         }
         if (!__swmatched62 && ((__swsubj62 === ("ink")))) { __swmatched62 = true; }
         if (__swmatched62) {
-            let parts = str_Fields(arg);
             if (__sal_len(parts) >= 4) {
                 ui__step(0);
                 let x0 = Math.max(-2147483648, Math.min(2147483647, parseInt(String(parts[0]).replace(/[\u06F0-\u06F9\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) & 15)).replace(/\u066B/g, "."), 10) || 0));
@@ -243887,7 +244225,6 @@ function ui__script_line(line0) {
                 }
                 __sal_out(["ink", arg, any].join(" "), true, false);
             }
-            parts;
             break __swend62;
         }
         if (!__swmatched62 && ((__swsubj62 === ("reveal")))) { __swmatched62 = true; }
@@ -243921,24 +244258,34 @@ function ui__script_line(line0) {
             break __swend62;
         }
     }
+    let queued = cmd === "key";
     ui__step(0);
-    line;
+    for (let i3 = 0; i3 < __sal_len(parts); i3 = ((i3 + 1) | 0)) {
+        let part = parts[i3];
+        ui__sfree(part);
+    }
+    parts, undefined;
+    if (!queued) {
+        ui__sfree(arg);
+    }
+    ui__sfree(cmd);
+    ui__sfree(line);
 }
 13
-ui__run_steps272
+ui__run_steps280
 function ui__run_steps(text) {
     let lines = str_Split(text, "\n");
     for (let i = 0; i < __sal_len(lines); i = ((i + 1) | 0)) {
         let l = lines[i];
-        if (ui__e.quit) {
-            break;
+        if (!ui__e.quit) {
+            ui__script_line(l);
         }
-        ui__script_line(l);
+        ui__sfree(l);
     }
     lines, undefined;
 }
 14
-ui__run_script242
+ui__run_script263
 function ui__run_script(path) {
     if (!os_Exists(path)) {
         __sal_out(["ui script: cannot read", path].join(" "), true, false);
@@ -243946,6 +244293,7 @@ function ui__run_script(path) {
     }
     let text = io_ReadFile(path);
     ui__run_steps(text);
+    ui__sfree(text);
     return true;
 }
 18
@@ -244420,18 +244768,61 @@ function ui__same_color(a, b) {
     b = ((__o2) => ({ r: __o2.r, g: __o2.g, b: __o2.b, a: __o2.a, current: __o2.current, has__dark: __o2.has__dark, dark__r: __o2.dark__r, dark__g: __o2.dark__g, dark__b: __o2.dark__b, dark__a: __o2.dark__a, dark__current: __o2.dark__current }))(b);
     return a.r === b.r && a.g === b.g && a.b === b.b && a.a === b.a && a.current === b.current && a.has__dark === b.has__dark && a.dark__r === b.dark__r && a.dark__g === b.dark__g && a.dark__b === b.dark__b && a.dark__a === b.dark__a && a.dark__current === b.dark__current;
 }
+14
+ui__same_stops1285
+function ui__same_stops(a, b) {
+    if (__sal_len(a) !== __sal_len(b)) {
+        return false;
+    }
+    for (let i = 0, count = __sal_len(a); i < count; i++) {
+        let x = ((__o) => ({ color: ((__o2) => ({ r: __o2.r, g: __o2.g, b: __o2.b, a: __o2.a, current: __o2.current, has__dark: __o2.has__dark, dark__r: __o2.dark__r, dark__g: __o2.dark__g, dark__b: __o2.dark__b, dark__a: __o2.dark__a, dark__current: __o2.dark__current }))(__o.color), at: ((__o3) => ({ px: __o3.px, pct: __o3.pct, em: __o3.em, rem: __o3.rem, vw: __o3.vw, vh: __o3.vh, vmin: __o3.vmin, vmax: __o3.vmax, fr: __o3.fr }))(__o.at), has__at: __o.has__at }))(a[i]);
+        let y = ((__o4) => ({ color: ((__o5) => ({ r: __o5.r, g: __o5.g, b: __o5.b, a: __o5.a, current: __o5.current, has__dark: __o5.has__dark, dark__r: __o5.dark__r, dark__g: __o5.dark__g, dark__b: __o5.dark__b, dark__a: __o5.dark__a, dark__current: __o5.dark__current }))(__o4.color), at: ((__o6) => ({ px: __o6.px, pct: __o6.pct, em: __o6.em, rem: __o6.rem, vw: __o6.vw, vh: __o6.vh, vmin: __o6.vmin, vmax: __o6.vmax, fr: __o6.fr }))(__o4.at), has__at: __o4.has__at }))(b[i]);
+        if (x.has__at !== y.has__at || !ui__same_len(x.at, y.at) || !ui__same_color(x.color, y.color)) {
+            return false;
+        }
+    }
+    return true;
+}
+14
+ui__same_paint1814
+function ui__same_paint(a, b) {
+    a = ((__o) => ({ kind: __o.kind, color: ((__o2) => ({ r: __o2.r, g: __o2.g, b: __o2.b, a: __o2.a, current: __o2.current, has__dark: __o2.has__dark, dark__r: __o2.dark__r, dark__g: __o2.dark__g, dark__b: __o2.dark__b, dark__a: __o2.dark__a, dark__current: __o2.dark__current }))(__o.color), angle: __o.angle, side: __o.side, circle: __o.circle, at__x: ((__o3) => ({ px: __o3.px, pct: __o3.pct, em: __o3.em, rem: __o3.rem, vw: __o3.vw, vh: __o3.vh, vmin: __o3.vmin, vmax: __o3.vmax, fr: __o3.fr }))(__o.at__x), at__y: ((__o4) => ({ px: __o4.px, pct: __o4.pct, em: __o4.em, rem: __o4.rem, vw: __o4.vw, vh: __o4.vh, vmin: __o4.vmin, vmax: __o4.vmax, fr: __o4.fr }))(__o.at__y), has__at: __o.has__at, stops: __o.stops, path: __o.path }))(a);
+    b = ((__o5) => ({ kind: __o5.kind, color: ((__o6) => ({ r: __o6.r, g: __o6.g, b: __o6.b, a: __o6.a, current: __o6.current, has__dark: __o6.has__dark, dark__r: __o6.dark__r, dark__g: __o6.dark__g, dark__b: __o6.dark__b, dark__a: __o6.dark__a, dark__current: __o6.dark__current }))(__o5.color), angle: __o5.angle, side: __o5.side, circle: __o5.circle, at__x: ((__o7) => ({ px: __o7.px, pct: __o7.pct, em: __o7.em, rem: __o7.rem, vw: __o7.vw, vh: __o7.vh, vmin: __o7.vmin, vmax: __o7.vmax, fr: __o7.fr }))(__o5.at__x), at__y: ((__o8) => ({ px: __o8.px, pct: __o8.pct, em: __o8.em, rem: __o8.rem, vw: __o8.vw, vh: __o8.vh, vmin: __o8.vmin, vmax: __o8.vmax, fr: __o8.fr }))(__o5.at__y), has__at: __o5.has__at, stops: __o5.stops, path: __o5.path }))(b);
+    return a.kind === b.kind && a.angle === b.angle && a.side === b.side && a.circle === b.circle && a.has__at === b.has__at && ui__same_len(a.at__x, b.at__x) && ui__same_len(a.at__y, b.at__y) && ui__same_color(a.color, b.color) && a.path === b.path && ui__same_stops(a.stops, b.stops);
+}
 15
-ui__same_paints278
+ui__same_paints266
 function ui__same_paints(a, b) {
     if (__sal_len(a) !== __sal_len(b)) {
         return false;
     }
     for (let i = 0, count = __sal_len(a); i < count; i++) {
-        if (!ui__same_color(a[i].color, b[i].color)) {
+        if (!ui__same_paint(a[i], b[i])) {
             return false;
         }
     }
     return true;
+}
+14
+ui__own_paints2450
+function ui__own_paints(list) {
+    let out = [];
+    for (let i = 0; i < __sal_len(list); i = ((i + 1) | 0)) {
+        let p = ((__o) => ({ kind: __o.kind, color: ((__o2) => ({ r: __o2.r, g: __o2.g, b: __o2.b, a: __o2.a, current: __o2.current, has__dark: __o2.has__dark, dark__r: __o2.dark__r, dark__g: __o2.dark__g, dark__b: __o2.dark__b, dark__a: __o2.dark__a, dark__current: __o2.dark__current }))(__o.color), angle: __o.angle, side: __o.side, circle: __o.circle, at__x: ((__o3) => ({ px: __o3.px, pct: __o3.pct, em: __o3.em, rem: __o3.rem, vw: __o3.vw, vh: __o3.vh, vmin: __o3.vmin, vmax: __o3.vmax, fr: __o3.fr }))(__o.at__x), at__y: ((__o4) => ({ px: __o4.px, pct: __o4.pct, em: __o4.em, rem: __o4.rem, vw: __o4.vw, vh: __o4.vh, vmin: __o4.vmin, vmax: __o4.vmax, fr: __o4.fr }))(__o.at__y), has__at: __o.has__at, stops: __o.stops, path: __o.path }))(list[i]);
+        let c = ((__o5) => ({ kind: __o5.kind, color: ((__o6) => ({ r: __o6.r, g: __o6.g, b: __o6.b, a: __o6.a, current: __o6.current, has__dark: __o6.has__dark, dark__r: __o6.dark__r, dark__g: __o6.dark__g, dark__b: __o6.dark__b, dark__a: __o6.dark__a, dark__current: __o6.dark__current }))(__o5.color), angle: __o5.angle, side: __o5.side, circle: __o5.circle, at__x: ((__o7) => ({ px: __o7.px, pct: __o7.pct, em: __o7.em, rem: __o7.rem, vw: __o7.vw, vh: __o7.vh, vmin: __o7.vmin, vmax: __o7.vmax, fr: __o7.fr }))(__o5.at__x), at__y: ((__o8) => ({ px: __o8.px, pct: __o8.pct, em: __o8.em, rem: __o8.rem, vw: __o8.vw, vh: __o8.vh, vmin: __o8.vmin, vmax: __o8.vmax, fr: __o8.fr }))(__o5.at__y), has__at: __o5.has__at, stops: __o5.stops, path: __o5.path }))(p);
+        let stops = [];
+        let i2 = p.stops;
+        for (let i3 = 0; i3 < __sal_len(i2); i3 = ((i3 + 1) | 0)) {
+            let st = ((__o9) => ({ color: ((__o10) => ({ r: __o10.r, g: __o10.g, b: __o10.b, a: __o10.a, current: __o10.current, has__dark: __o10.has__dark, dark__r: __o10.dark__r, dark__g: __o10.dark__g, dark__b: __o10.dark__b, dark__a: __o10.dark__a, dark__current: __o10.dark__current }))(__o9.color), at: ((__o11) => ({ px: __o11.px, pct: __o11.pct, em: __o11.em, rem: __o11.rem, vw: __o11.vw, vh: __o11.vh, vmin: __o11.vmin, vmax: __o11.vmax, fr: __o11.fr }))(__o9.at), has__at: __o9.has__at }))(i2[i3]);
+            stops.push(st);
+        }
+        c.stops = stops;
+        if (__sal_len(p.path) > 0) {
+            c.path = str_Clone(p.path);
+        }
+        out.push(c);
+    }
+    return out;
 }
 16
 ui__same_shadows2375
@@ -244502,17 +244893,11 @@ function ui__share_tracks(list) {
     }
 }
 20
-ui__share_background1407
+ui__share_background593
 function ui__share_background(s) {
     let fresh = s[0].background;
     if (__sal_len(fresh) === 0) {
         return;
-    }
-    for (let i = 0; i < __sal_len(fresh); i = ((i + 1) | 0)) {
-        let p = ((__o) => ({ kind: __o.kind, color: ((__o2) => ({ r: __o2.r, g: __o2.g, b: __o2.b, a: __o2.a, current: __o2.current, has__dark: __o2.has__dark, dark__r: __o2.dark__r, dark__g: __o2.dark__g, dark__b: __o2.dark__b, dark__a: __o2.dark__a, dark__current: __o2.dark__current }))(__o.color), angle: __o.angle, side: __o.side, circle: __o.circle, at__x: ((__o3) => ({ px: __o3.px, pct: __o3.pct, em: __o3.em, rem: __o3.rem, vw: __o3.vw, vh: __o3.vh, vmin: __o3.vmin, vmax: __o3.vmax, fr: __o3.fr }))(__o.at__x), at__y: ((__o4) => ({ px: __o4.px, pct: __o4.pct, em: __o4.em, rem: __o4.rem, vw: __o4.vw, vh: __o4.vh, vmin: __o4.vmin, vmax: __o4.vmax, fr: __o4.fr }))(__o.at__y), has__at: __o.has__at, stops: __o.stops, path: __o.path }))(fresh[i]);
-        if (p.kind !== style_PAINT_COLOR) {
-            return;
-        }
     }
     for (let i = 0, count = __sal_len(ui__shared_backgrounds); i < count; i++) {
         if (ui__same_paints(ui__shared_backgrounds[i], fresh)) {
@@ -244522,25 +244907,70 @@ function ui__share_background(s) {
         }
     }
     if (__sal_len(ui__shared_backgrounds) < ui__SHARE_LIMIT) {
-        ui__shared_backgrounds.push(fresh);
+        s[0].background = ui__own_paints(fresh);
+        ui__shared_backgrounds.push(s[0].background);
+        fresh, undefined;
     }
 }
-16
-ui__share_shadow477
-function ui__share_shadow(s) {
-    let fresh = s[0].shadow;
+17
+ui__share_shadows473
+function ui__share_shadows(list) {
+    let fresh = list[0];
     if (__sal_len(fresh) === 0) {
         return;
     }
     for (let i = 0, count = __sal_len(ui__shared_shadows); i < count; i++) {
         if (ui__same_shadows(ui__shared_shadows[i], fresh)) {
-            s[0].shadow = ui__shared_shadows[i];
+            list[0] = ui__shared_shadows[i];
             fresh, undefined;
             return;
         }
     }
     if (__sal_len(ui__shared_shadows) < ui__SHARE_LIMIT) {
         ui__shared_shadows.push(fresh);
+    }
+}
+15
+ui__share_names727
+function ui__share_names(list) {
+    let fresh = list[0];
+    if (__sal_len(fresh) === 0) {
+        return;
+    }
+    for (let i = 0, count = __sal_len(ui__shared_names); i < count; i++) {
+        if (ui__sc_same_list(ui__shared_names[i], fresh)) {
+            list[0] = ui__shared_names[i];
+            fresh, undefined;
+            return;
+        }
+    }
+    if (__sal_len(ui__shared_names) < ui__SHARE_LIMIT) {
+        let own = [];
+        for (let i = 0; i < __sal_len(fresh); i = ((i + 1) | 0)) {
+            let n = fresh[i];
+            own.push(str_Clone(n));
+        }
+        ui__shared_names.push(own);
+        list[0] = ui__shared_names[((__sal_len(ui__shared_names) - 1) | 0)];
+        fresh, undefined;
+    }
+}
+15
+ui__share_props461
+function ui__share_props(list) {
+    let fresh = list[0];
+    if (__sal_len(fresh) === 0) {
+        return;
+    }
+    for (let i = 0, count = __sal_len(ui__shared_props); i < count; i++) {
+        if (ui__sc_same_ints(ui__shared_props[i], fresh)) {
+            list[0] = ui__shared_props[i];
+            fresh, undefined;
+            return;
+        }
+    }
+    if (__sal_len(ui__shared_props) < ui__SHARE_LIMIT) {
+        ui__shared_props.push(fresh);
     }
 }
 20
@@ -244562,7 +244992,7 @@ function ui__share_transition(s) {
     }
 }
 13
-ui__set_style2502
+ui__set_style3781
 function ui__set_style(s, prop, v) {
     v = ((__o) => ({ items: __o.items, starts: __o.starts }))(v);
     (() => { const __ref = [s[0]]; const __r = style_Set(__ref, prop, v); s[0] = __ref[0]; return __r; })();
@@ -244576,32 +245006,52 @@ function ui__set_style(s, prop, v) {
         }
         if (!__swmatched70 && ((__swsubj70 === (style_P_SHADOW)))) { __swmatched70 = true; }
         if (__swmatched70) {
-            (() => { const __ref3 = [s[0]]; const __r3 = ui__share_shadow(__ref3); s[0] = __ref3[0]; return __r3; })();
+            (() => { const __ref3 = [s[0].shadow]; const __r3 = ui__share_shadows(__ref3); s[0].shadow = __ref3[0]; return __r3; })();
+            break __swend70;
+        }
+        if (!__swmatched70 && ((__swsubj70 === (style_P_TEXT_SHADOW)))) { __swmatched70 = true; }
+        if (__swmatched70) {
+            (() => { const __ref4 = [s[0].text__shadow]; const __r4 = ui__share_shadows(__ref4); s[0].text__shadow = __ref4[0]; return __r4; })();
             break __swend70;
         }
         if (!__swmatched70 && ((__swsubj70 === (style_P_TRANSITION)))) { __swmatched70 = true; }
         if (__swmatched70) {
-            (() => { const __ref4 = [s[0]]; const __r4 = ui__share_transition(__ref4); s[0] = __ref4[0]; return __r4; })();
+            (() => { const __ref5 = [s[0]]; const __r5 = ui__share_transition(__ref5); s[0] = __ref5[0]; return __r5; })();
+            break __swend70;
+        }
+        if (!__swmatched70 && ((__swsubj70 === (style_P_TRANSITION_PROPERTIES)))) { __swmatched70 = true; }
+        if (__swmatched70) {
+            (() => { const __ref6 = [s[0].transition__props]; const __r6 = ui__share_props(__ref6); s[0].transition__props = __ref6[0]; return __r6; })();
+            break __swend70;
+        }
+        if (!__swmatched70 && ((__swsubj70 === (style_P_FONT)))) { __swmatched70 = true; }
+        if (__swmatched70) {
+            (() => { const __ref7 = [s[0].font]; const __r7 = ui__share_names(__ref7); s[0].font = __ref7[0]; return __r7; })();
+            break __swend70;
+        }
+        if (!__swmatched70 && ((__swsubj70 === (style_P_FONT_FEATURES)))) { __swmatched70 = true; }
+        if (__swmatched70) {
+            (() => { const __ref8 = [s[0].font__features]; const __r8 = ui__share_names(__ref8); s[0].font__features = __ref8[0]; return __r8; })();
             break __swend70;
         }
         if (!__swmatched70 && ((__swsubj70 === (style_P_COLUMNS)))) { __swmatched70 = true; }
         if (__swmatched70) {
-            (() => { const __ref5 = [s[0].columns]; const __r5 = ui__share_tracks(__ref5); s[0].columns = __ref5[0]; return __r5; })();
+            (() => { const __ref9 = [s[0].columns]; const __r9 = ui__share_tracks(__ref9); s[0].columns = __ref9[0]; return __r9; })();
             break __swend70;
         }
         if (!__swmatched70 && ((__swsubj70 === (style_P_ROWS)))) { __swmatched70 = true; }
         if (__swmatched70) {
-            (() => { const __ref6 = [s[0].rows]; const __r6 = ui__share_tracks(__ref6); s[0].rows = __ref6[0]; return __r6; })();
+            (() => { const __ref10 = [s[0].rows]; const __r10 = ui__share_tracks(__ref10); s[0].rows = __ref10[0]; return __r10; })();
             break __swend70;
         }
         if (!__swmatched70 && ((__swsubj70 === (style_P_AUTO_COLUMNS)))) { __swmatched70 = true; }
         if (__swmatched70) {
-            (() => { const __ref7 = [s[0].auto__columns]; const __r7 = ui__share_tracks(__ref7); s[0].auto__columns = __ref7[0]; return __r7; })();
+            (() => { const __ref11 = [s[0].auto__columns]; const __r11 = ui__share_tracks(__ref11); s[0].auto__columns = __ref11[0]; return __r11; })();
             break __swend70;
         }
         if (!__swmatched70 && ((__swsubj70 === (style_P_AUTO_ROWS)))) { __swmatched70 = true; }
         if (__swmatched70) {
-            (() => { const __ref8 = [s[0].auto__rows]; const __r8 = ui__share_tracks(__ref8); s[0].auto__rows = __ref8[0]; return __r8; })();
+            (() => { const __ref12 = [s[0].auto__rows]; const __r12 = ui__share_tracks(__ref12); s[0].auto__rows = __ref12[0]; return __r12; })();
             break __swend70;
         }
         if (!__swmatched70 && (true)) { __swmatched70 = true; }
@@ -255894,9 +256344,10 @@ function paint__cv_fill_rounded(cv, r, radii, c) {
 25
 std/gui/style/style.salam0
 1
-325
+425
 std/gui/color/color.salam17
-std/str/str.salam19
+std/str/str.salam17
+std/mem/mem.salam19
 std/math/math.salam3
 30619
 style__ELEMENT_KEYS550
@@ -256817,7 +257268,7 @@ const style_P_TOUCH_ACTION = 138;
 style_PROP_COUNT30
 const style_PROP_COUNT = 139;
 3
-24518
+24718
 style__blank_style8047
 function style__blank_style() {
     return { layout__kind: style_KW_COLUMN, gap__row: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0 }, gap__column: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0 }, align: style_KW_STRETCH, justify: style_KW_START, align__content: style_KW_START, wrap: false, reverse: false, columns: [], rows: [], auto__columns: [], auto__rows: [], auto__flow: style_KW_ROW, grow: 0, shrink: 1, basis: { word: style_KW_AUTO, len: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0 } }, align__self: style_KW_AUTO, justify__self: style_KW_AUTO, column: 0, row: 0, column__span: 1, row__span: 1, order: 0, position: style_KW_NORMAL, inset__top: { word: style_KW_AUTO, len: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0 } }, inset__end: { word: style_KW_AUTO, len: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0 } }, inset__bottom: { word: style_KW_AUTO, len: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0 } }, inset__start: { word: style_KW_AUTO, len: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0 } }, layer: 0, width: { word: style_KW_AUTO, len: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0 } }, height: { word: style_KW_AUTO, len: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0 } }, min__width: { word: style_KW_AUTO, len: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0 } }, min__height: { word: style_KW_AUTO, len: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0 } }, max__width: { word: style_KW_NONE, len: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0 } }, max__height: { word: style_KW_NONE, len: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0 } }, aspect__ratio: 0, padding__top: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0 }, padding__end: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0 }, padding__bottom: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0 }, padding__start: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0 }, margin__top: { word: 0, len: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0 } }, margin__end: { word: 0, len: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0 } }, margin__bottom: { word: 0, len: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0 } }, margin__start: { word: 0, len: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0 } }, overflow__x: style_KW_VISIBLE, overflow__y: style_KW_VISIBLE, visible: true, clip: false, background: [], background__size__x: { word: style_KW_AUTO, len: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0 } }, background__size__y: { word: style_KW_AUTO, len: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0 } }, background__x: { word: style_KW_START, len: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0 } }, background__y: { word: style_KW_TOP, len: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0 } }, background__repeat: style_KW_FALSE, border__top__width: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0 }, border__top__style: style_KW_SOLID, border__top__color: { r: 0, g: 0, b: 0, a: 1, current: true, has__dark: false, dark__r: 0, dark__g: 0, dark__b: 0, dark__a: 1, dark__current: false }, border__end__width: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0 }, border__end__style: style_KW_SOLID, border__end__color: { r: 0, g: 0, b: 0, a: 1, current: true, has__dark: false, dark__r: 0, dark__g: 0, dark__b: 0, dark__a: 1, dark__current: false }, border__bottom__width: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0 }, border__bottom__style: style_KW_SOLID, border__bottom__color: { r: 0, g: 0, b: 0, a: 1, current: true, has__dark: false, dark__r: 0, dark__g: 0, dark__b: 0, dark__a: 1, dark__current: false }, border__start__width: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0 }, border__start__style: style_KW_SOLID, border__start__color: { r: 0, g: 0, b: 0, a: 1, current: true, has__dark: false, dark__r: 0, dark__g: 0, dark__b: 0, dark__a: 1, dark__current: false }, radius__top__start: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0 }, radius__top__end: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0 }, radius__bottom__end: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0 }, radius__bottom__start: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0 }, outline__width: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0 }, outline__style: style_KW_SOLID, outline__color: { r: 0, g: 0, b: 0, a: 1, current: true, has__dark: false, dark__r: 0, dark__g: 0, dark__b: 0, dark__a: 1, dark__current: false }, outline__offset: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0 }, shadow: [], opacity: 1, blur: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0 }, brightness: 1, contrast: 1, grayscale: 0, saturate: 1, sepia: 0, invert: 0, hue__rotate: 0, backdrop__blur: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0 }, backdrop__brightness: 1, backdrop__contrast: 1, backdrop__grayscale: 0, backdrop__saturate: 1, backdrop__sepia: 0, backdrop__invert: 0, backdrop__hue__rotate: 0, blend: style_KW_NORMAL, translate__x: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0 }, translate__y: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0 }, rotate: 0, scale__x: 1, scale__y: 1, skew__x: 0, skew__y: 0, origin__x: { word: style_KW_CENTER, len: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0 } }, origin__y: { word: style_KW_CENTER, len: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0 } }, cursor: style_KW_AUTO, interactive: true, selectable: true, image__fit: style_KW_FILL, accent: { r: 0.10196078431372549, g: 0.45098039215686275, b: 0.90980392156862744, a: 1, current: false, has__dark: false, dark__r: 0, dark__g: 0, dark__b: 0, dark__a: 1, dark__current: false }, caret: { r: 0, g: 0, b: 0, a: 1, current: true, has__dark: false, dark__r: 0, dark__g: 0, dark__b: 0, dark__a: 1, dark__current: false }, scrollbar: style_KW_AUTO, scrollbar__thumb: { r: 0, g: 0, b: 0, a: 0.40000000000000002, current: false, has__dark: false, dark__r: 0, dark__g: 0, dark__b: 0, dark__a: 1, dark__current: false }, scrollbar__track: { r: 0, g: 0, b: 0, a: 0, current: false, has__dark: false, dark__r: 0, dark__g: 0, dark__b: 0, dark__a: 1, dark__current: false }, color: { r: 0, g: 0, b: 0, a: 1, current: false, has__dark: false, dark__r: 0, dark__g: 0, dark__b: 0, dark__a: 1, dark__current: false }, font: [], font__size: { px: 16, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0 }, font__weight: 400, italic: false, line__height: 1.5, line__height__len: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0 }, letter__spacing: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0 }, word__spacing: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0 }, text__align: style_KW_START, decoration: style_KW_NONE, decoration__color: { r: 0, g: 0, b: 0, a: 1, current: true, has__dark: false, dark__r: 0, dark__g: 0, dark__b: 0, dark__a: 1, dark__current: false }, decoration__style: style_KW_SOLID, decoration__thickness: { word: style_KW_AUTO, len: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0 } }, transform__text: style_KW_NONE, wrap__text: true, max__lines: 0, ellipsis: false, direction: style_KW_AUTO, white__space: style_KW_NORMAL, text__shadow: [], font__features: [], transition: [], transition__props: [], tab__size: 8, touch__action: style_KW_AUTO };
@@ -258005,6 +258456,35 @@ function style__get(s, prop) {
     }
     return { items: [], starts: [] };
 }
+17
+style__free_value89
+function style__free_value(v) {
+    v[0].items, undefined;
+    v[0].starts, undefined;
+}
+16
+style__free_text101
+function style__free_text(s) {
+    if (__sal_len(s) > 0) {
+        mem_Free(__sal_bytes(s));
+    }
+}
+16
+style__same_text32295
+function style__same_text(prop, a, b) {
+    a = ((__o) => ({ layout__kind: __o.layout__kind, gap__row: ((__o2) => ({ px: __o2.px, pct: __o2.pct, em: __o2.em, rem: __o2.rem, vw: __o2.vw, vh: __o2.vh, vmin: __o2.vmin, vmax: __o2.vmax, fr: __o2.fr }))(__o.gap__row), gap__column: ((__o3) => ({ px: __o3.px, pct: __o3.pct, em: __o3.em, rem: __o3.rem, vw: __o3.vw, vh: __o3.vh, vmin: __o3.vmin, vmax: __o3.vmax, fr: __o3.fr }))(__o.gap__column), align: __o.align, justify: __o.justify, align__content: __o.align__content, wrap: __o.wrap, reverse: __o.reverse, columns: __o.columns, rows: __o.rows, auto__columns: __o.auto__columns, auto__rows: __o.auto__rows, auto__flow: __o.auto__flow, grow: __o.grow, shrink: __o.shrink, basis: ((__o4) => ({ word: __o4.word, len: ((__o5) => ({ px: __o5.px, pct: __o5.pct, em: __o5.em, rem: __o5.rem, vw: __o5.vw, vh: __o5.vh, vmin: __o5.vmin, vmax: __o5.vmax, fr: __o5.fr }))(__o4.len) }))(__o.basis), align__self: __o.align__self, justify__self: __o.justify__self, column: __o.column, row: __o.row, column__span: __o.column__span, row__span: __o.row__span, order: __o.order, position: __o.position, inset__top: ((__o6) => ({ word: __o6.word, len: ((__o7) => ({ px: __o7.px, pct: __o7.pct, em: __o7.em, rem: __o7.rem, vw: __o7.vw, vh: __o7.vh, vmin: __o7.vmin, vmax: __o7.vmax, fr: __o7.fr }))(__o6.len) }))(__o.inset__top), inset__end: ((__o8) => ({ word: __o8.word, len: ((__o9) => ({ px: __o9.px, pct: __o9.pct, em: __o9.em, rem: __o9.rem, vw: __o9.vw, vh: __o9.vh, vmin: __o9.vmin, vmax: __o9.vmax, fr: __o9.fr }))(__o8.len) }))(__o.inset__end), inset__bottom: ((__o10) => ({ word: __o10.word, len: ((__o11) => ({ px: __o11.px, pct: __o11.pct, em: __o11.em, rem: __o11.rem, vw: __o11.vw, vh: __o11.vh, vmin: __o11.vmin, vmax: __o11.vmax, fr: __o11.fr }))(__o10.len) }))(__o.inset__bottom), inset__start: ((__o12) => ({ word: __o12.word, len: ((__o13) => ({ px: __o13.px, pct: __o13.pct, em: __o13.em, rem: __o13.rem, vw: __o13.vw, vh: __o13.vh, vmin: __o13.vmin, vmax: __o13.vmax, fr: __o13.fr }))(__o12.len) }))(__o.inset__start), layer: __o.layer, width: ((__o14) => ({ word: __o14.word, len: ((__o15) => ({ px: __o15.px, pct: __o15.pct, em: __o15.em, rem: __o15.rem, vw: __o15.vw, vh: __o15.vh, vmin: __o15.vmin, vmax: __o15.vmax, fr: __o15.fr }))(__o14.len) }))(__o.width), height: ((__o16) => ({ word: __o16.word, len: ((__o17) => ({ px: __o17.px, pct: __o17.pct, em: __o17.em, rem: __o17.rem, vw: __o17.vw, vh: __o17.vh, vmin: __o17.vmin, vmax: __o17.vmax, fr: __o17.fr }))(__o16.len) }))(__o.height), min__width: ((__o18) => ({ word: __o18.word, len: ((__o19) => ({ px: __o19.px, pct: __o19.pct, em: __o19.em, rem: __o19.rem, vw: __o19.vw, vh: __o19.vh, vmin: __o19.vmin, vmax: __o19.vmax, fr: __o19.fr }))(__o18.len) }))(__o.min__width), min__height: ((__o20) => ({ word: __o20.word, len: ((__o21) => ({ px: __o21.px, pct: __o21.pct, em: __o21.em, rem: __o21.rem, vw: __o21.vw, vh: __o21.vh, vmin: __o21.vmin, vmax: __o21.vmax, fr: __o21.fr }))(__o20.len) }))(__o.min__height), max__width: ((__o22) => ({ word: __o22.word, len: ((__o23) => ({ px: __o23.px, pct: __o23.pct, em: __o23.em, rem: __o23.rem, vw: __o23.vw, vh: __o23.vh, vmin: __o23.vmin, vmax: __o23.vmax, fr: __o23.fr }))(__o22.len) }))(__o.max__width), max__height: ((__o24) => ({ word: __o24.word, len: ((__o25) => ({ px: __o25.px, pct: __o25.pct, em: __o25.em, rem: __o25.rem, vw: __o25.vw, vh: __o25.vh, vmin: __o25.vmin, vmax: __o25.vmax, fr: __o25.fr }))(__o24.len) }))(__o.max__height), aspect__ratio: __o.aspect__ratio, padding__top: ((__o26) => ({ px: __o26.px, pct: __o26.pct, em: __o26.em, rem: __o26.rem, vw: __o26.vw, vh: __o26.vh, vmin: __o26.vmin, vmax: __o26.vmax, fr: __o26.fr }))(__o.padding__top), padding__end: ((__o27) => ({ px: __o27.px, pct: __o27.pct, em: __o27.em, rem: __o27.rem, vw: __o27.vw, vh: __o27.vh, vmin: __o27.vmin, vmax: __o27.vmax, fr: __o27.fr }))(__o.padding__end), padding__bottom: ((__o28) => ({ px: __o28.px, pct: __o28.pct, em: __o28.em, rem: __o28.rem, vw: __o28.vw, vh: __o28.vh, vmin: __o28.vmin, vmax: __o28.vmax, fr: __o28.fr }))(__o.padding__bottom), padding__start: ((__o29) => ({ px: __o29.px, pct: __o29.pct, em: __o29.em, rem: __o29.rem, vw: __o29.vw, vh: __o29.vh, vmin: __o29.vmin, vmax: __o29.vmax, fr: __o29.fr }))(__o.padding__start), margin__top: ((__o30) => ({ word: __o30.word, len: ((__o31) => ({ px: __o31.px, pct: __o31.pct, em: __o31.em, rem: __o31.rem, vw: __o31.vw, vh: __o31.vh, vmin: __o31.vmin, vmax: __o31.vmax, fr: __o31.fr }))(__o30.len) }))(__o.margin__top), margin__end: ((__o32) => ({ word: __o32.word, len: ((__o33) => ({ px: __o33.px, pct: __o33.pct, em: __o33.em, rem: __o33.rem, vw: __o33.vw, vh: __o33.vh, vmin: __o33.vmin, vmax: __o33.vmax, fr: __o33.fr }))(__o32.len) }))(__o.margin__end), margin__bottom: ((__o34) => ({ word: __o34.word, len: ((__o35) => ({ px: __o35.px, pct: __o35.pct, em: __o35.em, rem: __o35.rem, vw: __o35.vw, vh: __o35.vh, vmin: __o35.vmin, vmax: __o35.vmax, fr: __o35.fr }))(__o34.len) }))(__o.margin__bottom), margin__start: ((__o36) => ({ word: __o36.word, len: ((__o37) => ({ px: __o37.px, pct: __o37.pct, em: __o37.em, rem: __o37.rem, vw: __o37.vw, vh: __o37.vh, vmin: __o37.vmin, vmax: __o37.vmax, fr: __o37.fr }))(__o36.len) }))(__o.margin__start), overflow__x: __o.overflow__x, overflow__y: __o.overflow__y, visible: __o.visible, clip: __o.clip, background: __o.background, background__size__x: ((__o38) => ({ word: __o38.word, len: ((__o39) => ({ px: __o39.px, pct: __o39.pct, em: __o39.em, rem: __o39.rem, vw: __o39.vw, vh: __o39.vh, vmin: __o39.vmin, vmax: __o39.vmax, fr: __o39.fr }))(__o38.len) }))(__o.background__size__x), background__size__y: ((__o40) => ({ word: __o40.word, len: ((__o41) => ({ px: __o41.px, pct: __o41.pct, em: __o41.em, rem: __o41.rem, vw: __o41.vw, vh: __o41.vh, vmin: __o41.vmin, vmax: __o41.vmax, fr: __o41.fr }))(__o40.len) }))(__o.background__size__y), background__x: ((__o42) => ({ word: __o42.word, len: ((__o43) => ({ px: __o43.px, pct: __o43.pct, em: __o43.em, rem: __o43.rem, vw: __o43.vw, vh: __o43.vh, vmin: __o43.vmin, vmax: __o43.vmax, fr: __o43.fr }))(__o42.len) }))(__o.background__x), background__y: ((__o44) => ({ word: __o44.word, len: ((__o45) => ({ px: __o45.px, pct: __o45.pct, em: __o45.em, rem: __o45.rem, vw: __o45.vw, vh: __o45.vh, vmin: __o45.vmin, vmax: __o45.vmax, fr: __o45.fr }))(__o44.len) }))(__o.background__y), background__repeat: __o.background__repeat, border__top__width: ((__o46) => ({ px: __o46.px, pct: __o46.pct, em: __o46.em, rem: __o46.rem, vw: __o46.vw, vh: __o46.vh, vmin: __o46.vmin, vmax: __o46.vmax, fr: __o46.fr }))(__o.border__top__width), border__top__style: __o.border__top__style, border__top__color: ((__o47) => ({ r: __o47.r, g: __o47.g, b: __o47.b, a: __o47.a, current: __o47.current, has__dark: __o47.has__dark, dark__r: __o47.dark__r, dark__g: __o47.dark__g, dark__b: __o47.dark__b, dark__a: __o47.dark__a, dark__current: __o47.dark__current }))(__o.border__top__color), border__end__width: ((__o48) => ({ px: __o48.px, pct: __o48.pct, em: __o48.em, rem: __o48.rem, vw: __o48.vw, vh: __o48.vh, vmin: __o48.vmin, vmax: __o48.vmax, fr: __o48.fr }))(__o.border__end__width), border__end__style: __o.border__end__style, border__end__color: ((__o49) => ({ r: __o49.r, g: __o49.g, b: __o49.b, a: __o49.a, current: __o49.current, has__dark: __o49.has__dark, dark__r: __o49.dark__r, dark__g: __o49.dark__g, dark__b: __o49.dark__b, dark__a: __o49.dark__a, dark__current: __o49.dark__current }))(__o.border__end__color), border__bottom__width: ((__o50) => ({ px: __o50.px, pct: __o50.pct, em: __o50.em, rem: __o50.rem, vw: __o50.vw, vh: __o50.vh, vmin: __o50.vmin, vmax: __o50.vmax, fr: __o50.fr }))(__o.border__bottom__width), border__bottom__style: __o.border__bottom__style, border__bottom__color: ((__o51) => ({ r: __o51.r, g: __o51.g, b: __o51.b, a: __o51.a, current: __o51.current, has__dark: __o51.has__dark, dark__r: __o51.dark__r, dark__g: __o51.dark__g, dark__b: __o51.dark__b, dark__a: __o51.dark__a, dark__current: __o51.dark__current }))(__o.border__bottom__color), border__start__width: ((__o52) => ({ px: __o52.px, pct: __o52.pct, em: __o52.em, rem: __o52.rem, vw: __o52.vw, vh: __o52.vh, vmin: __o52.vmin, vmax: __o52.vmax, fr: __o52.fr }))(__o.border__start__width), border__start__style: __o.border__start__style, border__start__color: ((__o53) => ({ r: __o53.r, g: __o53.g, b: __o53.b, a: __o53.a, current: __o53.current, has__dark: __o53.has__dark, dark__r: __o53.dark__r, dark__g: __o53.dark__g, dark__b: __o53.dark__b, dark__a: __o53.dark__a, dark__current: __o53.dark__current }))(__o.border__start__color), radius__top__start: ((__o54) => ({ px: __o54.px, pct: __o54.pct, em: __o54.em, rem: __o54.rem, vw: __o54.vw, vh: __o54.vh, vmin: __o54.vmin, vmax: __o54.vmax, fr: __o54.fr }))(__o.radius__top__start), radius__top__end: ((__o55) => ({ px: __o55.px, pct: __o55.pct, em: __o55.em, rem: __o55.rem, vw: __o55.vw, vh: __o55.vh, vmin: __o55.vmin, vmax: __o55.vmax, fr: __o55.fr }))(__o.radius__top__end), radius__bottom__end: ((__o56) => ({ px: __o56.px, pct: __o56.pct, em: __o56.em, rem: __o56.rem, vw: __o56.vw, vh: __o56.vh, vmin: __o56.vmin, vmax: __o56.vmax, fr: __o56.fr }))(__o.radius__bottom__end), radius__bottom__start: ((__o57) => ({ px: __o57.px, pct: __o57.pct, em: __o57.em, rem: __o57.rem, vw: __o57.vw, vh: __o57.vh, vmin: __o57.vmin, vmax: __o57.vmax, fr: __o57.fr }))(__o.radius__bottom__start), outline__width: ((__o58) => ({ px: __o58.px, pct: __o58.pct, em: __o58.em, rem: __o58.rem, vw: __o58.vw, vh: __o58.vh, vmin: __o58.vmin, vmax: __o58.vmax, fr: __o58.fr }))(__o.outline__width), outline__style: __o.outline__style, outline__color: ((__o59) => ({ r: __o59.r, g: __o59.g, b: __o59.b, a: __o59.a, current: __o59.current, has__dark: __o59.has__dark, dark__r: __o59.dark__r, dark__g: __o59.dark__g, dark__b: __o59.dark__b, dark__a: __o59.dark__a, dark__current: __o59.dark__current }))(__o.outline__color), outline__offset: ((__o60) => ({ px: __o60.px, pct: __o60.pct, em: __o60.em, rem: __o60.rem, vw: __o60.vw, vh: __o60.vh, vmin: __o60.vmin, vmax: __o60.vmax, fr: __o60.fr }))(__o.outline__offset), shadow: __o.shadow, opacity: __o.opacity, blur: ((__o61) => ({ px: __o61.px, pct: __o61.pct, em: __o61.em, rem: __o61.rem, vw: __o61.vw, vh: __o61.vh, vmin: __o61.vmin, vmax: __o61.vmax, fr: __o61.fr }))(__o.blur), brightness: __o.brightness, contrast: __o.contrast, grayscale: __o.grayscale, saturate: __o.saturate, sepia: __o.sepia, invert: __o.invert, hue__rotate: __o.hue__rotate, backdrop__blur: ((__o62) => ({ px: __o62.px, pct: __o62.pct, em: __o62.em, rem: __o62.rem, vw: __o62.vw, vh: __o62.vh, vmin: __o62.vmin, vmax: __o62.vmax, fr: __o62.fr }))(__o.backdrop__blur), backdrop__brightness: __o.backdrop__brightness, backdrop__contrast: __o.backdrop__contrast, backdrop__grayscale: __o.backdrop__grayscale, backdrop__saturate: __o.backdrop__saturate, backdrop__sepia: __o.backdrop__sepia, backdrop__invert: __o.backdrop__invert, backdrop__hue__rotate: __o.backdrop__hue__rotate, blend: __o.blend, translate__x: ((__o63) => ({ px: __o63.px, pct: __o63.pct, em: __o63.em, rem: __o63.rem, vw: __o63.vw, vh: __o63.vh, vmin: __o63.vmin, vmax: __o63.vmax, fr: __o63.fr }))(__o.translate__x), translate__y: ((__o64) => ({ px: __o64.px, pct: __o64.pct, em: __o64.em, rem: __o64.rem, vw: __o64.vw, vh: __o64.vh, vmin: __o64.vmin, vmax: __o64.vmax, fr: __o64.fr }))(__o.translate__y), rotate: __o.rotate, scale__x: __o.scale__x, scale__y: __o.scale__y, skew__x: __o.skew__x, skew__y: __o.skew__y, origin__x: ((__o65) => ({ word: __o65.word, len: ((__o66) => ({ px: __o66.px, pct: __o66.pct, em: __o66.em, rem: __o66.rem, vw: __o66.vw, vh: __o66.vh, vmin: __o66.vmin, vmax: __o66.vmax, fr: __o66.fr }))(__o65.len) }))(__o.origin__x), origin__y: ((__o67) => ({ word: __o67.word, len: ((__o68) => ({ px: __o68.px, pct: __o68.pct, em: __o68.em, rem: __o68.rem, vw: __o68.vw, vh: __o68.vh, vmin: __o68.vmin, vmax: __o68.vmax, fr: __o68.fr }))(__o67.len) }))(__o.origin__y), cursor: __o.cursor, interactive: __o.interactive, selectable: __o.selectable, image__fit: __o.image__fit, accent: ((__o69) => ({ r: __o69.r, g: __o69.g, b: __o69.b, a: __o69.a, current: __o69.current, has__dark: __o69.has__dark, dark__r: __o69.dark__r, dark__g: __o69.dark__g, dark__b: __o69.dark__b, dark__a: __o69.dark__a, dark__current: __o69.dark__current }))(__o.accent), caret: ((__o70) => ({ r: __o70.r, g: __o70.g, b: __o70.b, a: __o70.a, current: __o70.current, has__dark: __o70.has__dark, dark__r: __o70.dark__r, dark__g: __o70.dark__g, dark__b: __o70.dark__b, dark__a: __o70.dark__a, dark__current: __o70.dark__current }))(__o.caret), scrollbar: __o.scrollbar, scrollbar__thumb: ((__o71) => ({ r: __o71.r, g: __o71.g, b: __o71.b, a: __o71.a, current: __o71.current, has__dark: __o71.has__dark, dark__r: __o71.dark__r, dark__g: __o71.dark__g, dark__b: __o71.dark__b, dark__a: __o71.dark__a, dark__current: __o71.dark__current }))(__o.scrollbar__thumb), scrollbar__track: ((__o72) => ({ r: __o72.r, g: __o72.g, b: __o72.b, a: __o72.a, current: __o72.current, has__dark: __o72.has__dark, dark__r: __o72.dark__r, dark__g: __o72.dark__g, dark__b: __o72.dark__b, dark__a: __o72.dark__a, dark__current: __o72.dark__current }))(__o.scrollbar__track), color: ((__o73) => ({ r: __o73.r, g: __o73.g, b: __o73.b, a: __o73.a, current: __o73.current, has__dark: __o73.has__dark, dark__r: __o73.dark__r, dark__g: __o73.dark__g, dark__b: __o73.dark__b, dark__a: __o73.dark__a, dark__current: __o73.dark__current }))(__o.color), font: __o.font, font__size: ((__o74) => ({ px: __o74.px, pct: __o74.pct, em: __o74.em, rem: __o74.rem, vw: __o74.vw, vh: __o74.vh, vmin: __o74.vmin, vmax: __o74.vmax, fr: __o74.fr }))(__o.font__size), font__weight: __o.font__weight, italic: __o.italic, line__height: __o.line__height, line__height__len: ((__o75) => ({ px: __o75.px, pct: __o75.pct, em: __o75.em, rem: __o75.rem, vw: __o75.vw, vh: __o75.vh, vmin: __o75.vmin, vmax: __o75.vmax, fr: __o75.fr }))(__o.line__height__len), letter__spacing: ((__o76) => ({ px: __o76.px, pct: __o76.pct, em: __o76.em, rem: __o76.rem, vw: __o76.vw, vh: __o76.vh, vmin: __o76.vmin, vmax: __o76.vmax, fr: __o76.fr }))(__o.letter__spacing), word__spacing: ((__o77) => ({ px: __o77.px, pct: __o77.pct, em: __o77.em, rem: __o77.rem, vw: __o77.vw, vh: __o77.vh, vmin: __o77.vmin, vmax: __o77.vmax, fr: __o77.fr }))(__o.word__spacing), text__align: __o.text__align, decoration: __o.decoration, decoration__color: ((__o78) => ({ r: __o78.r, g: __o78.g, b: __o78.b, a: __o78.a, current: __o78.current, has__dark: __o78.has__dark, dark__r: __o78.dark__r, dark__g: __o78.dark__g, dark__b: __o78.dark__b, dark__a: __o78.dark__a, dark__current: __o78.dark__current }))(__o.decoration__color), decoration__style: __o.decoration__style, decoration__thickness: ((__o79) => ({ word: __o79.word, len: ((__o80) => ({ px: __o80.px, pct: __o80.pct, em: __o80.em, rem: __o80.rem, vw: __o80.vw, vh: __o80.vh, vmin: __o80.vmin, vmax: __o80.vmax, fr: __o80.fr }))(__o79.len) }))(__o.decoration__thickness), transform__text: __o.transform__text, wrap__text: __o.wrap__text, max__lines: __o.max__lines, ellipsis: __o.ellipsis, direction: __o.direction, white__space: __o.white__space, text__shadow: __o.text__shadow, font__features: __o.font__features, transition: __o.transition, transition__props: __o.transition__props, tab__size: __o.tab__size, touch__action: __o.touch__action }))(a);
+    b = ((__o81) => ({ layout__kind: __o81.layout__kind, gap__row: ((__o82) => ({ px: __o82.px, pct: __o82.pct, em: __o82.em, rem: __o82.rem, vw: __o82.vw, vh: __o82.vh, vmin: __o82.vmin, vmax: __o82.vmax, fr: __o82.fr }))(__o81.gap__row), gap__column: ((__o83) => ({ px: __o83.px, pct: __o83.pct, em: __o83.em, rem: __o83.rem, vw: __o83.vw, vh: __o83.vh, vmin: __o83.vmin, vmax: __o83.vmax, fr: __o83.fr }))(__o81.gap__column), align: __o81.align, justify: __o81.justify, align__content: __o81.align__content, wrap: __o81.wrap, reverse: __o81.reverse, columns: __o81.columns, rows: __o81.rows, auto__columns: __o81.auto__columns, auto__rows: __o81.auto__rows, auto__flow: __o81.auto__flow, grow: __o81.grow, shrink: __o81.shrink, basis: ((__o84) => ({ word: __o84.word, len: ((__o85) => ({ px: __o85.px, pct: __o85.pct, em: __o85.em, rem: __o85.rem, vw: __o85.vw, vh: __o85.vh, vmin: __o85.vmin, vmax: __o85.vmax, fr: __o85.fr }))(__o84.len) }))(__o81.basis), align__self: __o81.align__self, justify__self: __o81.justify__self, column: __o81.column, row: __o81.row, column__span: __o81.column__span, row__span: __o81.row__span, order: __o81.order, position: __o81.position, inset__top: ((__o86) => ({ word: __o86.word, len: ((__o87) => ({ px: __o87.px, pct: __o87.pct, em: __o87.em, rem: __o87.rem, vw: __o87.vw, vh: __o87.vh, vmin: __o87.vmin, vmax: __o87.vmax, fr: __o87.fr }))(__o86.len) }))(__o81.inset__top), inset__end: ((__o88) => ({ word: __o88.word, len: ((__o89) => ({ px: __o89.px, pct: __o89.pct, em: __o89.em, rem: __o89.rem, vw: __o89.vw, vh: __o89.vh, vmin: __o89.vmin, vmax: __o89.vmax, fr: __o89.fr }))(__o88.len) }))(__o81.inset__end), inset__bottom: ((__o90) => ({ word: __o90.word, len: ((__o91) => ({ px: __o91.px, pct: __o91.pct, em: __o91.em, rem: __o91.rem, vw: __o91.vw, vh: __o91.vh, vmin: __o91.vmin, vmax: __o91.vmax, fr: __o91.fr }))(__o90.len) }))(__o81.inset__bottom), inset__start: ((__o92) => ({ word: __o92.word, len: ((__o93) => ({ px: __o93.px, pct: __o93.pct, em: __o93.em, rem: __o93.rem, vw: __o93.vw, vh: __o93.vh, vmin: __o93.vmin, vmax: __o93.vmax, fr: __o93.fr }))(__o92.len) }))(__o81.inset__start), layer: __o81.layer, width: ((__o94) => ({ word: __o94.word, len: ((__o95) => ({ px: __o95.px, pct: __o95.pct, em: __o95.em, rem: __o95.rem, vw: __o95.vw, vh: __o95.vh, vmin: __o95.vmin, vmax: __o95.vmax, fr: __o95.fr }))(__o94.len) }))(__o81.width), height: ((__o96) => ({ word: __o96.word, len: ((__o97) => ({ px: __o97.px, pct: __o97.pct, em: __o97.em, rem: __o97.rem, vw: __o97.vw, vh: __o97.vh, vmin: __o97.vmin, vmax: __o97.vmax, fr: __o97.fr }))(__o96.len) }))(__o81.height), min__width: ((__o98) => ({ word: __o98.word, len: ((__o99) => ({ px: __o99.px, pct: __o99.pct, em: __o99.em, rem: __o99.rem, vw: __o99.vw, vh: __o99.vh, vmin: __o99.vmin, vmax: __o99.vmax, fr: __o99.fr }))(__o98.len) }))(__o81.min__width), min__height: ((__o100) => ({ word: __o100.word, len: ((__o101) => ({ px: __o101.px, pct: __o101.pct, em: __o101.em, rem: __o101.rem, vw: __o101.vw, vh: __o101.vh, vmin: __o101.vmin, vmax: __o101.vmax, fr: __o101.fr }))(__o100.len) }))(__o81.min__height), max__width: ((__o102) => ({ word: __o102.word, len: ((__o103) => ({ px: __o103.px, pct: __o103.pct, em: __o103.em, rem: __o103.rem, vw: __o103.vw, vh: __o103.vh, vmin: __o103.vmin, vmax: __o103.vmax, fr: __o103.fr }))(__o102.len) }))(__o81.max__width), max__height: ((__o104) => ({ word: __o104.word, len: ((__o105) => ({ px: __o105.px, pct: __o105.pct, em: __o105.em, rem: __o105.rem, vw: __o105.vw, vh: __o105.vh, vmin: __o105.vmin, vmax: __o105.vmax, fr: __o105.fr }))(__o104.len) }))(__o81.max__height), aspect__ratio: __o81.aspect__ratio, padding__top: ((__o106) => ({ px: __o106.px, pct: __o106.pct, em: __o106.em, rem: __o106.rem, vw: __o106.vw, vh: __o106.vh, vmin: __o106.vmin, vmax: __o106.vmax, fr: __o106.fr }))(__o81.padding__top), padding__end: ((__o107) => ({ px: __o107.px, pct: __o107.pct, em: __o107.em, rem: __o107.rem, vw: __o107.vw, vh: __o107.vh, vmin: __o107.vmin, vmax: __o107.vmax, fr: __o107.fr }))(__o81.padding__end), padding__bottom: ((__o108) => ({ px: __o108.px, pct: __o108.pct, em: __o108.em, rem: __o108.rem, vw: __o108.vw, vh: __o108.vh, vmin: __o108.vmin, vmax: __o108.vmax, fr: __o108.fr }))(__o81.padding__bottom), padding__start: ((__o109) => ({ px: __o109.px, pct: __o109.pct, em: __o109.em, rem: __o109.rem, vw: __o109.vw, vh: __o109.vh, vmin: __o109.vmin, vmax: __o109.vmax, fr: __o109.fr }))(__o81.padding__start), margin__top: ((__o110) => ({ word: __o110.word, len: ((__o111) => ({ px: __o111.px, pct: __o111.pct, em: __o111.em, rem: __o111.rem, vw: __o111.vw, vh: __o111.vh, vmin: __o111.vmin, vmax: __o111.vmax, fr: __o111.fr }))(__o110.len) }))(__o81.margin__top), margin__end: ((__o112) => ({ word: __o112.word, len: ((__o113) => ({ px: __o113.px, pct: __o113.pct, em: __o113.em, rem: __o113.rem, vw: __o113.vw, vh: __o113.vh, vmin: __o113.vmin, vmax: __o113.vmax, fr: __o113.fr }))(__o112.len) }))(__o81.margin__end), margin__bottom: ((__o114) => ({ word: __o114.word, len: ((__o115) => ({ px: __o115.px, pct: __o115.pct, em: __o115.em, rem: __o115.rem, vw: __o115.vw, vh: __o115.vh, vmin: __o115.vmin, vmax: __o115.vmax, fr: __o115.fr }))(__o114.len) }))(__o81.margin__bottom), margin__start: ((__o116) => ({ word: __o116.word, len: ((__o117) => ({ px: __o117.px, pct: __o117.pct, em: __o117.em, rem: __o117.rem, vw: __o117.vw, vh: __o117.vh, vmin: __o117.vmin, vmax: __o117.vmax, fr: __o117.fr }))(__o116.len) }))(__o81.margin__start), overflow__x: __o81.overflow__x, overflow__y: __o81.overflow__y, visible: __o81.visible, clip: __o81.clip, background: __o81.background, background__size__x: ((__o118) => ({ word: __o118.word, len: ((__o119) => ({ px: __o119.px, pct: __o119.pct, em: __o119.em, rem: __o119.rem, vw: __o119.vw, vh: __o119.vh, vmin: __o119.vmin, vmax: __o119.vmax, fr: __o119.fr }))(__o118.len) }))(__o81.background__size__x), background__size__y: ((__o120) => ({ word: __o120.word, len: ((__o121) => ({ px: __o121.px, pct: __o121.pct, em: __o121.em, rem: __o121.rem, vw: __o121.vw, vh: __o121.vh, vmin: __o121.vmin, vmax: __o121.vmax, fr: __o121.fr }))(__o120.len) }))(__o81.background__size__y), background__x: ((__o122) => ({ word: __o122.word, len: ((__o123) => ({ px: __o123.px, pct: __o123.pct, em: __o123.em, rem: __o123.rem, vw: __o123.vw, vh: __o123.vh, vmin: __o123.vmin, vmax: __o123.vmax, fr: __o123.fr }))(__o122.len) }))(__o81.background__x), background__y: ((__o124) => ({ word: __o124.word, len: ((__o125) => ({ px: __o125.px, pct: __o125.pct, em: __o125.em, rem: __o125.rem, vw: __o125.vw, vh: __o125.vh, vmin: __o125.vmin, vmax: __o125.vmax, fr: __o125.fr }))(__o124.len) }))(__o81.background__y), background__repeat: __o81.background__repeat, border__top__width: ((__o126) => ({ px: __o126.px, pct: __o126.pct, em: __o126.em, rem: __o126.rem, vw: __o126.vw, vh: __o126.vh, vmin: __o126.vmin, vmax: __o126.vmax, fr: __o126.fr }))(__o81.border__top__width), border__top__style: __o81.border__top__style, border__top__color: ((__o127) => ({ r: __o127.r, g: __o127.g, b: __o127.b, a: __o127.a, current: __o127.current, has__dark: __o127.has__dark, dark__r: __o127.dark__r, dark__g: __o127.dark__g, dark__b: __o127.dark__b, dark__a: __o127.dark__a, dark__current: __o127.dark__current }))(__o81.border__top__color), border__end__width: ((__o128) => ({ px: __o128.px, pct: __o128.pct, em: __o128.em, rem: __o128.rem, vw: __o128.vw, vh: __o128.vh, vmin: __o128.vmin, vmax: __o128.vmax, fr: __o128.fr }))(__o81.border__end__width), border__end__style: __o81.border__end__style, border__end__color: ((__o129) => ({ r: __o129.r, g: __o129.g, b: __o129.b, a: __o129.a, current: __o129.current, has__dark: __o129.has__dark, dark__r: __o129.dark__r, dark__g: __o129.dark__g, dark__b: __o129.dark__b, dark__a: __o129.dark__a, dark__current: __o129.dark__current }))(__o81.border__end__color), border__bottom__width: ((__o130) => ({ px: __o130.px, pct: __o130.pct, em: __o130.em, rem: __o130.rem, vw: __o130.vw, vh: __o130.vh, vmin: __o130.vmin, vmax: __o130.vmax, fr: __o130.fr }))(__o81.border__bottom__width), border__bottom__style: __o81.border__bottom__style, border__bottom__color: ((__o131) => ({ r: __o131.r, g: __o131.g, b: __o131.b, a: __o131.a, current: __o131.current, has__dark: __o131.has__dark, dark__r: __o131.dark__r, dark__g: __o131.dark__g, dark__b: __o131.dark__b, dark__a: __o131.dark__a, dark__current: __o131.dark__current }))(__o81.border__bottom__color), border__start__width: ((__o132) => ({ px: __o132.px, pct: __o132.pct, em: __o132.em, rem: __o132.rem, vw: __o132.vw, vh: __o132.vh, vmin: __o132.vmin, vmax: __o132.vmax, fr: __o132.fr }))(__o81.border__start__width), border__start__style: __o81.border__start__style, border__start__color: ((__o133) => ({ r: __o133.r, g: __o133.g, b: __o133.b, a: __o133.a, current: __o133.current, has__dark: __o133.has__dark, dark__r: __o133.dark__r, dark__g: __o133.dark__g, dark__b: __o133.dark__b, dark__a: __o133.dark__a, dark__current: __o133.dark__current }))(__o81.border__start__color), radius__top__start: ((__o134) => ({ px: __o134.px, pct: __o134.pct, em: __o134.em, rem: __o134.rem, vw: __o134.vw, vh: __o134.vh, vmin: __o134.vmin, vmax: __o134.vmax, fr: __o134.fr }))(__o81.radius__top__start), radius__top__end: ((__o135) => ({ px: __o135.px, pct: __o135.pct, em: __o135.em, rem: __o135.rem, vw: __o135.vw, vh: __o135.vh, vmin: __o135.vmin, vmax: __o135.vmax, fr: __o135.fr }))(__o81.radius__top__end), radius__bottom__end: ((__o136) => ({ px: __o136.px, pct: __o136.pct, em: __o136.em, rem: __o136.rem, vw: __o136.vw, vh: __o136.vh, vmin: __o136.vmin, vmax: __o136.vmax, fr: __o136.fr }))(__o81.radius__bottom__end), radius__bottom__start: ((__o137) => ({ px: __o137.px, pct: __o137.pct, em: __o137.em, rem: __o137.rem, vw: __o137.vw, vh: __o137.vh, vmin: __o137.vmin, vmax: __o137.vmax, fr: __o137.fr }))(__o81.radius__bottom__start), outline__width: ((__o138) => ({ px: __o138.px, pct: __o138.pct, em: __o138.em, rem: __o138.rem, vw: __o138.vw, vh: __o138.vh, vmin: __o138.vmin, vmax: __o138.vmax, fr: __o138.fr }))(__o81.outline__width), outline__style: __o81.outline__style, outline__color: ((__o139) => ({ r: __o139.r, g: __o139.g, b: __o139.b, a: __o139.a, current: __o139.current, has__dark: __o139.has__dark, dark__r: __o139.dark__r, dark__g: __o139.dark__g, dark__b: __o139.dark__b, dark__a: __o139.dark__a, dark__current: __o139.dark__current }))(__o81.outline__color), outline__offset: ((__o140) => ({ px: __o140.px, pct: __o140.pct, em: __o140.em, rem: __o140.rem, vw: __o140.vw, vh: __o140.vh, vmin: __o140.vmin, vmax: __o140.vmax, fr: __o140.fr }))(__o81.outline__offset), shadow: __o81.shadow, opacity: __o81.opacity, blur: ((__o141) => ({ px: __o141.px, pct: __o141.pct, em: __o141.em, rem: __o141.rem, vw: __o141.vw, vh: __o141.vh, vmin: __o141.vmin, vmax: __o141.vmax, fr: __o141.fr }))(__o81.blur), brightness: __o81.brightness, contrast: __o81.contrast, grayscale: __o81.grayscale, saturate: __o81.saturate, sepia: __o81.sepia, invert: __o81.invert, hue__rotate: __o81.hue__rotate, backdrop__blur: ((__o142) => ({ px: __o142.px, pct: __o142.pct, em: __o142.em, rem: __o142.rem, vw: __o142.vw, vh: __o142.vh, vmin: __o142.vmin, vmax: __o142.vmax, fr: __o142.fr }))(__o81.backdrop__blur), backdrop__brightness: __o81.backdrop__brightness, backdrop__contrast: __o81.backdrop__contrast, backdrop__grayscale: __o81.backdrop__grayscale, backdrop__saturate: __o81.backdrop__saturate, backdrop__sepia: __o81.backdrop__sepia, backdrop__invert: __o81.backdrop__invert, backdrop__hue__rotate: __o81.backdrop__hue__rotate, blend: __o81.blend, translate__x: ((__o143) => ({ px: __o143.px, pct: __o143.pct, em: __o143.em, rem: __o143.rem, vw: __o143.vw, vh: __o143.vh, vmin: __o143.vmin, vmax: __o143.vmax, fr: __o143.fr }))(__o81.translate__x), translate__y: ((__o144) => ({ px: __o144.px, pct: __o144.pct, em: __o144.em, rem: __o144.rem, vw: __o144.vw, vh: __o144.vh, vmin: __o144.vmin, vmax: __o144.vmax, fr: __o144.fr }))(__o81.translate__y), rotate: __o81.rotate, scale__x: __o81.scale__x, scale__y: __o81.scale__y, skew__x: __o81.skew__x, skew__y: __o81.skew__y, origin__x: ((__o145) => ({ word: __o145.word, len: ((__o146) => ({ px: __o146.px, pct: __o146.pct, em: __o146.em, rem: __o146.rem, vw: __o146.vw, vh: __o146.vh, vmin: __o146.vmin, vmax: __o146.vmax, fr: __o146.fr }))(__o145.len) }))(__o81.origin__x), origin__y: ((__o147) => ({ word: __o147.word, len: ((__o148) => ({ px: __o148.px, pct: __o148.pct, em: __o148.em, rem: __o148.rem, vw: __o148.vw, vh: __o148.vh, vmin: __o148.vmin, vmax: __o148.vmax, fr: __o148.fr }))(__o147.len) }))(__o81.origin__y), cursor: __o81.cursor, interactive: __o81.interactive, selectable: __o81.selectable, image__fit: __o81.image__fit, accent: ((__o149) => ({ r: __o149.r, g: __o149.g, b: __o149.b, a: __o149.a, current: __o149.current, has__dark: __o149.has__dark, dark__r: __o149.dark__r, dark__g: __o149.dark__g, dark__b: __o149.dark__b, dark__a: __o149.dark__a, dark__current: __o149.dark__current }))(__o81.accent), caret: ((__o150) => ({ r: __o150.r, g: __o150.g, b: __o150.b, a: __o150.a, current: __o150.current, has__dark: __o150.has__dark, dark__r: __o150.dark__r, dark__g: __o150.dark__g, dark__b: __o150.dark__b, dark__a: __o150.dark__a, dark__current: __o150.dark__current }))(__o81.caret), scrollbar: __o81.scrollbar, scrollbar__thumb: ((__o151) => ({ r: __o151.r, g: __o151.g, b: __o151.b, a: __o151.a, current: __o151.current, has__dark: __o151.has__dark, dark__r: __o151.dark__r, dark__g: __o151.dark__g, dark__b: __o151.dark__b, dark__a: __o151.dark__a, dark__current: __o151.dark__current }))(__o81.scrollbar__thumb), scrollbar__track: ((__o152) => ({ r: __o152.r, g: __o152.g, b: __o152.b, a: __o152.a, current: __o152.current, has__dark: __o152.has__dark, dark__r: __o152.dark__r, dark__g: __o152.dark__g, dark__b: __o152.dark__b, dark__a: __o152.dark__a, dark__current: __o152.dark__current }))(__o81.scrollbar__track), color: ((__o153) => ({ r: __o153.r, g: __o153.g, b: __o153.b, a: __o153.a, current: __o153.current, has__dark: __o153.has__dark, dark__r: __o153.dark__r, dark__g: __o153.dark__g, dark__b: __o153.dark__b, dark__a: __o153.dark__a, dark__current: __o153.dark__current }))(__o81.color), font: __o81.font, font__size: ((__o154) => ({ px: __o154.px, pct: __o154.pct, em: __o154.em, rem: __o154.rem, vw: __o154.vw, vh: __o154.vh, vmin: __o154.vmin, vmax: __o154.vmax, fr: __o154.fr }))(__o81.font__size), font__weight: __o81.font__weight, italic: __o81.italic, line__height: __o81.line__height, line__height__len: ((__o155) => ({ px: __o155.px, pct: __o155.pct, em: __o155.em, rem: __o155.rem, vw: __o155.vw, vh: __o155.vh, vmin: __o155.vmin, vmax: __o155.vmax, fr: __o155.fr }))(__o81.line__height__len), letter__spacing: ((__o156) => ({ px: __o156.px, pct: __o156.pct, em: __o156.em, rem: __o156.rem, vw: __o156.vw, vh: __o156.vh, vmin: __o156.vmin, vmax: __o156.vmax, fr: __o156.fr }))(__o81.letter__spacing), word__spacing: ((__o157) => ({ px: __o157.px, pct: __o157.pct, em: __o157.em, rem: __o157.rem, vw: __o157.vw, vh: __o157.vh, vmin: __o157.vmin, vmax: __o157.vmax, fr: __o157.fr }))(__o81.word__spacing), text__align: __o81.text__align, decoration: __o81.decoration, decoration__color: ((__o158) => ({ r: __o158.r, g: __o158.g, b: __o158.b, a: __o158.a, current: __o158.current, has__dark: __o158.has__dark, dark__r: __o158.dark__r, dark__g: __o158.dark__g, dark__b: __o158.dark__b, dark__a: __o158.dark__a, dark__current: __o158.dark__current }))(__o81.decoration__color), decoration__style: __o81.decoration__style, decoration__thickness: ((__o159) => ({ word: __o159.word, len: ((__o160) => ({ px: __o160.px, pct: __o160.pct, em: __o160.em, rem: __o160.rem, vw: __o160.vw, vh: __o160.vh, vmin: __o160.vmin, vmax: __o160.vmax, fr: __o160.fr }))(__o159.len) }))(__o81.decoration__thickness), transform__text: __o81.transform__text, wrap__text: __o81.wrap__text, max__lines: __o81.max__lines, ellipsis: __o81.ellipsis, direction: __o81.direction, white__space: __o81.white__space, text__shadow: __o81.text__shadow, font__features: __o81.font__features, transition: __o81.transition, transition__props: __o81.transition__props, tab__size: __o81.tab__size, touch__action: __o81.touch__action }))(b);
+    let va = ((__o161) => ({ items: __o161.items, starts: __o161.starts }))(style_Get(a, prop));
+    let vb = ((__o162) => ({ items: __o162.items, starts: __o162.starts }))(style_Get(b, prop));
+    let ta = style_Format(prop, va);
+    let tb = style_Format(prop, vb);
+    let same = ta === tb;
+    style__free_text(ta);
+    style__free_text(tb);
+    (() => { const __ref = [va]; const __r = style__free_value(__ref); va = __ref[0]; return __r; })();
+    (() => { const __ref2 = [vb]; const __r2 = style__free_value(__ref2); vb = __ref2[0]; return __r2; })();
+    return same;
+}
 18
 style__element_key584
 function style__element_key(name) {
@@ -258866,7 +259346,7 @@ function style_Set(s, prop, v) {
     }
 }
 13
-style_Inherit32151
+style_Inherit32304
 function style_Inherit(parent, child) {
     parent = ((__o) => ({ layout__kind: __o.layout__kind, gap__row: ((__o2) => ({ px: __o2.px, pct: __o2.pct, em: __o2.em, rem: __o2.rem, vw: __o2.vw, vh: __o2.vh, vmin: __o2.vmin, vmax: __o2.vmax, fr: __o2.fr }))(__o.gap__row), gap__column: ((__o3) => ({ px: __o3.px, pct: __o3.pct, em: __o3.em, rem: __o3.rem, vw: __o3.vw, vh: __o3.vh, vmin: __o3.vmin, vmax: __o3.vmax, fr: __o3.fr }))(__o.gap__column), align: __o.align, justify: __o.justify, align__content: __o.align__content, wrap: __o.wrap, reverse: __o.reverse, columns: __o.columns, rows: __o.rows, auto__columns: __o.auto__columns, auto__rows: __o.auto__rows, auto__flow: __o.auto__flow, grow: __o.grow, shrink: __o.shrink, basis: ((__o4) => ({ word: __o4.word, len: ((__o5) => ({ px: __o5.px, pct: __o5.pct, em: __o5.em, rem: __o5.rem, vw: __o5.vw, vh: __o5.vh, vmin: __o5.vmin, vmax: __o5.vmax, fr: __o5.fr }))(__o4.len) }))(__o.basis), align__self: __o.align__self, justify__self: __o.justify__self, column: __o.column, row: __o.row, column__span: __o.column__span, row__span: __o.row__span, order: __o.order, position: __o.position, inset__top: ((__o6) => ({ word: __o6.word, len: ((__o7) => ({ px: __o7.px, pct: __o7.pct, em: __o7.em, rem: __o7.rem, vw: __o7.vw, vh: __o7.vh, vmin: __o7.vmin, vmax: __o7.vmax, fr: __o7.fr }))(__o6.len) }))(__o.inset__top), inset__end: ((__o8) => ({ word: __o8.word, len: ((__o9) => ({ px: __o9.px, pct: __o9.pct, em: __o9.em, rem: __o9.rem, vw: __o9.vw, vh: __o9.vh, vmin: __o9.vmin, vmax: __o9.vmax, fr: __o9.fr }))(__o8.len) }))(__o.inset__end), inset__bottom: ((__o10) => ({ word: __o10.word, len: ((__o11) => ({ px: __o11.px, pct: __o11.pct, em: __o11.em, rem: __o11.rem, vw: __o11.vw, vh: __o11.vh, vmin: __o11.vmin, vmax: __o11.vmax, fr: __o11.fr }))(__o10.len) }))(__o.inset__bottom), inset__start: ((__o12) => ({ word: __o12.word, len: ((__o13) => ({ px: __o13.px, pct: __o13.pct, em: __o13.em, rem: __o13.rem, vw: __o13.vw, vh: __o13.vh, vmin: __o13.vmin, vmax: __o13.vmax, fr: __o13.fr }))(__o12.len) }))(__o.inset__start), layer: __o.layer, width: ((__o14) => ({ word: __o14.word, len: ((__o15) => ({ px: __o15.px, pct: __o15.pct, em: __o15.em, rem: __o15.rem, vw: __o15.vw, vh: __o15.vh, vmin: __o15.vmin, vmax: __o15.vmax, fr: __o15.fr }))(__o14.len) }))(__o.width), height: ((__o16) => ({ word: __o16.word, len: ((__o17) => ({ px: __o17.px, pct: __o17.pct, em: __o17.em, rem: __o17.rem, vw: __o17.vw, vh: __o17.vh, vmin: __o17.vmin, vmax: __o17.vmax, fr: __o17.fr }))(__o16.len) }))(__o.height), min__width: ((__o18) => ({ word: __o18.word, len: ((__o19) => ({ px: __o19.px, pct: __o19.pct, em: __o19.em, rem: __o19.rem, vw: __o19.vw, vh: __o19.vh, vmin: __o19.vmin, vmax: __o19.vmax, fr: __o19.fr }))(__o18.len) }))(__o.min__width), min__height: ((__o20) => ({ word: __o20.word, len: ((__o21) => ({ px: __o21.px, pct: __o21.pct, em: __o21.em, rem: __o21.rem, vw: __o21.vw, vh: __o21.vh, vmin: __o21.vmin, vmax: __o21.vmax, fr: __o21.fr }))(__o20.len) }))(__o.min__height), max__width: ((__o22) => ({ word: __o22.word, len: ((__o23) => ({ px: __o23.px, pct: __o23.pct, em: __o23.em, rem: __o23.rem, vw: __o23.vw, vh: __o23.vh, vmin: __o23.vmin, vmax: __o23.vmax, fr: __o23.fr }))(__o22.len) }))(__o.max__width), max__height: ((__o24) => ({ word: __o24.word, len: ((__o25) => ({ px: __o25.px, pct: __o25.pct, em: __o25.em, rem: __o25.rem, vw: __o25.vw, vh: __o25.vh, vmin: __o25.vmin, vmax: __o25.vmax, fr: __o25.fr }))(__o24.len) }))(__o.max__height), aspect__ratio: __o.aspect__ratio, padding__top: ((__o26) => ({ px: __o26.px, pct: __o26.pct, em: __o26.em, rem: __o26.rem, vw: __o26.vw, vh: __o26.vh, vmin: __o26.vmin, vmax: __o26.vmax, fr: __o26.fr }))(__o.padding__top), padding__end: ((__o27) => ({ px: __o27.px, pct: __o27.pct, em: __o27.em, rem: __o27.rem, vw: __o27.vw, vh: __o27.vh, vmin: __o27.vmin, vmax: __o27.vmax, fr: __o27.fr }))(__o.padding__end), padding__bottom: ((__o28) => ({ px: __o28.px, pct: __o28.pct, em: __o28.em, rem: __o28.rem, vw: __o28.vw, vh: __o28.vh, vmin: __o28.vmin, vmax: __o28.vmax, fr: __o28.fr }))(__o.padding__bottom), padding__start: ((__o29) => ({ px: __o29.px, pct: __o29.pct, em: __o29.em, rem: __o29.rem, vw: __o29.vw, vh: __o29.vh, vmin: __o29.vmin, vmax: __o29.vmax, fr: __o29.fr }))(__o.padding__start), margin__top: ((__o30) => ({ word: __o30.word, len: ((__o31) => ({ px: __o31.px, pct: __o31.pct, em: __o31.em, rem: __o31.rem, vw: __o31.vw, vh: __o31.vh, vmin: __o31.vmin, vmax: __o31.vmax, fr: __o31.fr }))(__o30.len) }))(__o.margin__top), margin__end: ((__o32) => ({ word: __o32.word, len: ((__o33) => ({ px: __o33.px, pct: __o33.pct, em: __o33.em, rem: __o33.rem, vw: __o33.vw, vh: __o33.vh, vmin: __o33.vmin, vmax: __o33.vmax, fr: __o33.fr }))(__o32.len) }))(__o.margin__end), margin__bottom: ((__o34) => ({ word: __o34.word, len: ((__o35) => ({ px: __o35.px, pct: __o35.pct, em: __o35.em, rem: __o35.rem, vw: __o35.vw, vh: __o35.vh, vmin: __o35.vmin, vmax: __o35.vmax, fr: __o35.fr }))(__o34.len) }))(__o.margin__bottom), margin__start: ((__o36) => ({ word: __o36.word, len: ((__o37) => ({ px: __o37.px, pct: __o37.pct, em: __o37.em, rem: __o37.rem, vw: __o37.vw, vh: __o37.vh, vmin: __o37.vmin, vmax: __o37.vmax, fr: __o37.fr }))(__o36.len) }))(__o.margin__start), overflow__x: __o.overflow__x, overflow__y: __o.overflow__y, visible: __o.visible, clip: __o.clip, background: __o.background, background__size__x: ((__o38) => ({ word: __o38.word, len: ((__o39) => ({ px: __o39.px, pct: __o39.pct, em: __o39.em, rem: __o39.rem, vw: __o39.vw, vh: __o39.vh, vmin: __o39.vmin, vmax: __o39.vmax, fr: __o39.fr }))(__o38.len) }))(__o.background__size__x), background__size__y: ((__o40) => ({ word: __o40.word, len: ((__o41) => ({ px: __o41.px, pct: __o41.pct, em: __o41.em, rem: __o41.rem, vw: __o41.vw, vh: __o41.vh, vmin: __o41.vmin, vmax: __o41.vmax, fr: __o41.fr }))(__o40.len) }))(__o.background__size__y), background__x: ((__o42) => ({ word: __o42.word, len: ((__o43) => ({ px: __o43.px, pct: __o43.pct, em: __o43.em, rem: __o43.rem, vw: __o43.vw, vh: __o43.vh, vmin: __o43.vmin, vmax: __o43.vmax, fr: __o43.fr }))(__o42.len) }))(__o.background__x), background__y: ((__o44) => ({ word: __o44.word, len: ((__o45) => ({ px: __o45.px, pct: __o45.pct, em: __o45.em, rem: __o45.rem, vw: __o45.vw, vh: __o45.vh, vmin: __o45.vmin, vmax: __o45.vmax, fr: __o45.fr }))(__o44.len) }))(__o.background__y), background__repeat: __o.background__repeat, border__top__width: ((__o46) => ({ px: __o46.px, pct: __o46.pct, em: __o46.em, rem: __o46.rem, vw: __o46.vw, vh: __o46.vh, vmin: __o46.vmin, vmax: __o46.vmax, fr: __o46.fr }))(__o.border__top__width), border__top__style: __o.border__top__style, border__top__color: ((__o47) => ({ r: __o47.r, g: __o47.g, b: __o47.b, a: __o47.a, current: __o47.current, has__dark: __o47.has__dark, dark__r: __o47.dark__r, dark__g: __o47.dark__g, dark__b: __o47.dark__b, dark__a: __o47.dark__a, dark__current: __o47.dark__current }))(__o.border__top__color), border__end__width: ((__o48) => ({ px: __o48.px, pct: __o48.pct, em: __o48.em, rem: __o48.rem, vw: __o48.vw, vh: __o48.vh, vmin: __o48.vmin, vmax: __o48.vmax, fr: __o48.fr }))(__o.border__end__width), border__end__style: __o.border__end__style, border__end__color: ((__o49) => ({ r: __o49.r, g: __o49.g, b: __o49.b, a: __o49.a, current: __o49.current, has__dark: __o49.has__dark, dark__r: __o49.dark__r, dark__g: __o49.dark__g, dark__b: __o49.dark__b, dark__a: __o49.dark__a, dark__current: __o49.dark__current }))(__o.border__end__color), border__bottom__width: ((__o50) => ({ px: __o50.px, pct: __o50.pct, em: __o50.em, rem: __o50.rem, vw: __o50.vw, vh: __o50.vh, vmin: __o50.vmin, vmax: __o50.vmax, fr: __o50.fr }))(__o.border__bottom__width), border__bottom__style: __o.border__bottom__style, border__bottom__color: ((__o51) => ({ r: __o51.r, g: __o51.g, b: __o51.b, a: __o51.a, current: __o51.current, has__dark: __o51.has__dark, dark__r: __o51.dark__r, dark__g: __o51.dark__g, dark__b: __o51.dark__b, dark__a: __o51.dark__a, dark__current: __o51.dark__current }))(__o.border__bottom__color), border__start__width: ((__o52) => ({ px: __o52.px, pct: __o52.pct, em: __o52.em, rem: __o52.rem, vw: __o52.vw, vh: __o52.vh, vmin: __o52.vmin, vmax: __o52.vmax, fr: __o52.fr }))(__o.border__start__width), border__start__style: __o.border__start__style, border__start__color: ((__o53) => ({ r: __o53.r, g: __o53.g, b: __o53.b, a: __o53.a, current: __o53.current, has__dark: __o53.has__dark, dark__r: __o53.dark__r, dark__g: __o53.dark__g, dark__b: __o53.dark__b, dark__a: __o53.dark__a, dark__current: __o53.dark__current }))(__o.border__start__color), radius__top__start: ((__o54) => ({ px: __o54.px, pct: __o54.pct, em: __o54.em, rem: __o54.rem, vw: __o54.vw, vh: __o54.vh, vmin: __o54.vmin, vmax: __o54.vmax, fr: __o54.fr }))(__o.radius__top__start), radius__top__end: ((__o55) => ({ px: __o55.px, pct: __o55.pct, em: __o55.em, rem: __o55.rem, vw: __o55.vw, vh: __o55.vh, vmin: __o55.vmin, vmax: __o55.vmax, fr: __o55.fr }))(__o.radius__top__end), radius__bottom__end: ((__o56) => ({ px: __o56.px, pct: __o56.pct, em: __o56.em, rem: __o56.rem, vw: __o56.vw, vh: __o56.vh, vmin: __o56.vmin, vmax: __o56.vmax, fr: __o56.fr }))(__o.radius__bottom__end), radius__bottom__start: ((__o57) => ({ px: __o57.px, pct: __o57.pct, em: __o57.em, rem: __o57.rem, vw: __o57.vw, vh: __o57.vh, vmin: __o57.vmin, vmax: __o57.vmax, fr: __o57.fr }))(__o.radius__bottom__start), outline__width: ((__o58) => ({ px: __o58.px, pct: __o58.pct, em: __o58.em, rem: __o58.rem, vw: __o58.vw, vh: __o58.vh, vmin: __o58.vmin, vmax: __o58.vmax, fr: __o58.fr }))(__o.outline__width), outline__style: __o.outline__style, outline__color: ((__o59) => ({ r: __o59.r, g: __o59.g, b: __o59.b, a: __o59.a, current: __o59.current, has__dark: __o59.has__dark, dark__r: __o59.dark__r, dark__g: __o59.dark__g, dark__b: __o59.dark__b, dark__a: __o59.dark__a, dark__current: __o59.dark__current }))(__o.outline__color), outline__offset: ((__o60) => ({ px: __o60.px, pct: __o60.pct, em: __o60.em, rem: __o60.rem, vw: __o60.vw, vh: __o60.vh, vmin: __o60.vmin, vmax: __o60.vmax, fr: __o60.fr }))(__o.outline__offset), shadow: __o.shadow, opacity: __o.opacity, blur: ((__o61) => ({ px: __o61.px, pct: __o61.pct, em: __o61.em, rem: __o61.rem, vw: __o61.vw, vh: __o61.vh, vmin: __o61.vmin, vmax: __o61.vmax, fr: __o61.fr }))(__o.blur), brightness: __o.brightness, contrast: __o.contrast, grayscale: __o.grayscale, saturate: __o.saturate, sepia: __o.sepia, invert: __o.invert, hue__rotate: __o.hue__rotate, backdrop__blur: ((__o62) => ({ px: __o62.px, pct: __o62.pct, em: __o62.em, rem: __o62.rem, vw: __o62.vw, vh: __o62.vh, vmin: __o62.vmin, vmax: __o62.vmax, fr: __o62.fr }))(__o.backdrop__blur), backdrop__brightness: __o.backdrop__brightness, backdrop__contrast: __o.backdrop__contrast, backdrop__grayscale: __o.backdrop__grayscale, backdrop__saturate: __o.backdrop__saturate, backdrop__sepia: __o.backdrop__sepia, backdrop__invert: __o.backdrop__invert, backdrop__hue__rotate: __o.backdrop__hue__rotate, blend: __o.blend, translate__x: ((__o63) => ({ px: __o63.px, pct: __o63.pct, em: __o63.em, rem: __o63.rem, vw: __o63.vw, vh: __o63.vh, vmin: __o63.vmin, vmax: __o63.vmax, fr: __o63.fr }))(__o.translate__x), translate__y: ((__o64) => ({ px: __o64.px, pct: __o64.pct, em: __o64.em, rem: __o64.rem, vw: __o64.vw, vh: __o64.vh, vmin: __o64.vmin, vmax: __o64.vmax, fr: __o64.fr }))(__o.translate__y), rotate: __o.rotate, scale__x: __o.scale__x, scale__y: __o.scale__y, skew__x: __o.skew__x, skew__y: __o.skew__y, origin__x: ((__o65) => ({ word: __o65.word, len: ((__o66) => ({ px: __o66.px, pct: __o66.pct, em: __o66.em, rem: __o66.rem, vw: __o66.vw, vh: __o66.vh, vmin: __o66.vmin, vmax: __o66.vmax, fr: __o66.fr }))(__o65.len) }))(__o.origin__x), origin__y: ((__o67) => ({ word: __o67.word, len: ((__o68) => ({ px: __o68.px, pct: __o68.pct, em: __o68.em, rem: __o68.rem, vw: __o68.vw, vh: __o68.vh, vmin: __o68.vmin, vmax: __o68.vmax, fr: __o68.fr }))(__o67.len) }))(__o.origin__y), cursor: __o.cursor, interactive: __o.interactive, selectable: __o.selectable, image__fit: __o.image__fit, accent: ((__o69) => ({ r: __o69.r, g: __o69.g, b: __o69.b, a: __o69.a, current: __o69.current, has__dark: __o69.has__dark, dark__r: __o69.dark__r, dark__g: __o69.dark__g, dark__b: __o69.dark__b, dark__a: __o69.dark__a, dark__current: __o69.dark__current }))(__o.accent), caret: ((__o70) => ({ r: __o70.r, g: __o70.g, b: __o70.b, a: __o70.a, current: __o70.current, has__dark: __o70.has__dark, dark__r: __o70.dark__r, dark__g: __o70.dark__g, dark__b: __o70.dark__b, dark__a: __o70.dark__a, dark__current: __o70.dark__current }))(__o.caret), scrollbar: __o.scrollbar, scrollbar__thumb: ((__o71) => ({ r: __o71.r, g: __o71.g, b: __o71.b, a: __o71.a, current: __o71.current, has__dark: __o71.has__dark, dark__r: __o71.dark__r, dark__g: __o71.dark__g, dark__b: __o71.dark__b, dark__a: __o71.dark__a, dark__current: __o71.dark__current }))(__o.scrollbar__thumb), scrollbar__track: ((__o72) => ({ r: __o72.r, g: __o72.g, b: __o72.b, a: __o72.a, current: __o72.current, has__dark: __o72.has__dark, dark__r: __o72.dark__r, dark__g: __o72.dark__g, dark__b: __o72.dark__b, dark__a: __o72.dark__a, dark__current: __o72.dark__current }))(__o.scrollbar__track), color: ((__o73) => ({ r: __o73.r, g: __o73.g, b: __o73.b, a: __o73.a, current: __o73.current, has__dark: __o73.has__dark, dark__r: __o73.dark__r, dark__g: __o73.dark__g, dark__b: __o73.dark__b, dark__a: __o73.dark__a, dark__current: __o73.dark__current }))(__o.color), font: __o.font, font__size: ((__o74) => ({ px: __o74.px, pct: __o74.pct, em: __o74.em, rem: __o74.rem, vw: __o74.vw, vh: __o74.vh, vmin: __o74.vmin, vmax: __o74.vmax, fr: __o74.fr }))(__o.font__size), font__weight: __o.font__weight, italic: __o.italic, line__height: __o.line__height, line__height__len: ((__o75) => ({ px: __o75.px, pct: __o75.pct, em: __o75.em, rem: __o75.rem, vw: __o75.vw, vh: __o75.vh, vmin: __o75.vmin, vmax: __o75.vmax, fr: __o75.fr }))(__o.line__height__len), letter__spacing: ((__o76) => ({ px: __o76.px, pct: __o76.pct, em: __o76.em, rem: __o76.rem, vw: __o76.vw, vh: __o76.vh, vmin: __o76.vmin, vmax: __o76.vmax, fr: __o76.fr }))(__o.letter__spacing), word__spacing: ((__o77) => ({ px: __o77.px, pct: __o77.pct, em: __o77.em, rem: __o77.rem, vw: __o77.vw, vh: __o77.vh, vmin: __o77.vmin, vmax: __o77.vmax, fr: __o77.fr }))(__o.word__spacing), text__align: __o.text__align, decoration: __o.decoration, decoration__color: ((__o78) => ({ r: __o78.r, g: __o78.g, b: __o78.b, a: __o78.a, current: __o78.current, has__dark: __o78.has__dark, dark__r: __o78.dark__r, dark__g: __o78.dark__g, dark__b: __o78.dark__b, dark__a: __o78.dark__a, dark__current: __o78.dark__current }))(__o.decoration__color), decoration__style: __o.decoration__style, decoration__thickness: ((__o79) => ({ word: __o79.word, len: ((__o80) => ({ px: __o80.px, pct: __o80.pct, em: __o80.em, rem: __o80.rem, vw: __o80.vw, vh: __o80.vh, vmin: __o80.vmin, vmax: __o80.vmax, fr: __o80.fr }))(__o79.len) }))(__o.decoration__thickness), transform__text: __o.transform__text, wrap__text: __o.wrap__text, max__lines: __o.max__lines, ellipsis: __o.ellipsis, direction: __o.direction, white__space: __o.white__space, text__shadow: __o.text__shadow, font__features: __o.font__features, transition: __o.transition, transition__props: __o.transition__props, tab__size: __o.tab__size, touch__action: __o.touch__action }))(parent);
     let base = ((__o81) => ({ layout__kind: __o81.layout__kind, gap__row: ((__o82) => ({ px: __o82.px, pct: __o82.pct, em: __o82.em, rem: __o82.rem, vw: __o82.vw, vh: __o82.vh, vmin: __o82.vmin, vmax: __o82.vmax, fr: __o82.fr }))(__o81.gap__row), gap__column: ((__o83) => ({ px: __o83.px, pct: __o83.pct, em: __o83.em, rem: __o83.rem, vw: __o83.vw, vh: __o83.vh, vmin: __o83.vmin, vmax: __o83.vmax, fr: __o83.fr }))(__o81.gap__column), align: __o81.align, justify: __o81.justify, align__content: __o81.align__content, wrap: __o81.wrap, reverse: __o81.reverse, columns: __o81.columns, rows: __o81.rows, auto__columns: __o81.auto__columns, auto__rows: __o81.auto__rows, auto__flow: __o81.auto__flow, grow: __o81.grow, shrink: __o81.shrink, basis: ((__o84) => ({ word: __o84.word, len: ((__o85) => ({ px: __o85.px, pct: __o85.pct, em: __o85.em, rem: __o85.rem, vw: __o85.vw, vh: __o85.vh, vmin: __o85.vmin, vmax: __o85.vmax, fr: __o85.fr }))(__o84.len) }))(__o81.basis), align__self: __o81.align__self, justify__self: __o81.justify__self, column: __o81.column, row: __o81.row, column__span: __o81.column__span, row__span: __o81.row__span, order: __o81.order, position: __o81.position, inset__top: ((__o86) => ({ word: __o86.word, len: ((__o87) => ({ px: __o87.px, pct: __o87.pct, em: __o87.em, rem: __o87.rem, vw: __o87.vw, vh: __o87.vh, vmin: __o87.vmin, vmax: __o87.vmax, fr: __o87.fr }))(__o86.len) }))(__o81.inset__top), inset__end: ((__o88) => ({ word: __o88.word, len: ((__o89) => ({ px: __o89.px, pct: __o89.pct, em: __o89.em, rem: __o89.rem, vw: __o89.vw, vh: __o89.vh, vmin: __o89.vmin, vmax: __o89.vmax, fr: __o89.fr }))(__o88.len) }))(__o81.inset__end), inset__bottom: ((__o90) => ({ word: __o90.word, len: ((__o91) => ({ px: __o91.px, pct: __o91.pct, em: __o91.em, rem: __o91.rem, vw: __o91.vw, vh: __o91.vh, vmin: __o91.vmin, vmax: __o91.vmax, fr: __o91.fr }))(__o90.len) }))(__o81.inset__bottom), inset__start: ((__o92) => ({ word: __o92.word, len: ((__o93) => ({ px: __o93.px, pct: __o93.pct, em: __o93.em, rem: __o93.rem, vw: __o93.vw, vh: __o93.vh, vmin: __o93.vmin, vmax: __o93.vmax, fr: __o93.fr }))(__o92.len) }))(__o81.inset__start), layer: __o81.layer, width: ((__o94) => ({ word: __o94.word, len: ((__o95) => ({ px: __o95.px, pct: __o95.pct, em: __o95.em, rem: __o95.rem, vw: __o95.vw, vh: __o95.vh, vmin: __o95.vmin, vmax: __o95.vmax, fr: __o95.fr }))(__o94.len) }))(__o81.width), height: ((__o96) => ({ word: __o96.word, len: ((__o97) => ({ px: __o97.px, pct: __o97.pct, em: __o97.em, rem: __o97.rem, vw: __o97.vw, vh: __o97.vh, vmin: __o97.vmin, vmax: __o97.vmax, fr: __o97.fr }))(__o96.len) }))(__o81.height), min__width: ((__o98) => ({ word: __o98.word, len: ((__o99) => ({ px: __o99.px, pct: __o99.pct, em: __o99.em, rem: __o99.rem, vw: __o99.vw, vh: __o99.vh, vmin: __o99.vmin, vmax: __o99.vmax, fr: __o99.fr }))(__o98.len) }))(__o81.min__width), min__height: ((__o100) => ({ word: __o100.word, len: ((__o101) => ({ px: __o101.px, pct: __o101.pct, em: __o101.em, rem: __o101.rem, vw: __o101.vw, vh: __o101.vh, vmin: __o101.vmin, vmax: __o101.vmax, fr: __o101.fr }))(__o100.len) }))(__o81.min__height), max__width: ((__o102) => ({ word: __o102.word, len: ((__o103) => ({ px: __o103.px, pct: __o103.pct, em: __o103.em, rem: __o103.rem, vw: __o103.vw, vh: __o103.vh, vmin: __o103.vmin, vmax: __o103.vmax, fr: __o103.fr }))(__o102.len) }))(__o81.max__width), max__height: ((__o104) => ({ word: __o104.word, len: ((__o105) => ({ px: __o105.px, pct: __o105.pct, em: __o105.em, rem: __o105.rem, vw: __o105.vw, vh: __o105.vh, vmin: __o105.vmin, vmax: __o105.vmax, fr: __o105.fr }))(__o104.len) }))(__o81.max__height), aspect__ratio: __o81.aspect__ratio, padding__top: ((__o106) => ({ px: __o106.px, pct: __o106.pct, em: __o106.em, rem: __o106.rem, vw: __o106.vw, vh: __o106.vh, vmin: __o106.vmin, vmax: __o106.vmax, fr: __o106.fr }))(__o81.padding__top), padding__end: ((__o107) => ({ px: __o107.px, pct: __o107.pct, em: __o107.em, rem: __o107.rem, vw: __o107.vw, vh: __o107.vh, vmin: __o107.vmin, vmax: __o107.vmax, fr: __o107.fr }))(__o81.padding__end), padding__bottom: ((__o108) => ({ px: __o108.px, pct: __o108.pct, em: __o108.em, rem: __o108.rem, vw: __o108.vw, vh: __o108.vh, vmin: __o108.vmin, vmax: __o108.vmax, fr: __o108.fr }))(__o81.padding__bottom), padding__start: ((__o109) => ({ px: __o109.px, pct: __o109.pct, em: __o109.em, rem: __o109.rem, vw: __o109.vw, vh: __o109.vh, vmin: __o109.vmin, vmax: __o109.vmax, fr: __o109.fr }))(__o81.padding__start), margin__top: ((__o110) => ({ word: __o110.word, len: ((__o111) => ({ px: __o111.px, pct: __o111.pct, em: __o111.em, rem: __o111.rem, vw: __o111.vw, vh: __o111.vh, vmin: __o111.vmin, vmax: __o111.vmax, fr: __o111.fr }))(__o110.len) }))(__o81.margin__top), margin__end: ((__o112) => ({ word: __o112.word, len: ((__o113) => ({ px: __o113.px, pct: __o113.pct, em: __o113.em, rem: __o113.rem, vw: __o113.vw, vh: __o113.vh, vmin: __o113.vmin, vmax: __o113.vmax, fr: __o113.fr }))(__o112.len) }))(__o81.margin__end), margin__bottom: ((__o114) => ({ word: __o114.word, len: ((__o115) => ({ px: __o115.px, pct: __o115.pct, em: __o115.em, rem: __o115.rem, vw: __o115.vw, vh: __o115.vh, vmin: __o115.vmin, vmax: __o115.vmax, fr: __o115.fr }))(__o114.len) }))(__o81.margin__bottom), margin__start: ((__o116) => ({ word: __o116.word, len: ((__o117) => ({ px: __o117.px, pct: __o117.pct, em: __o117.em, rem: __o117.rem, vw: __o117.vw, vh: __o117.vh, vmin: __o117.vmin, vmax: __o117.vmax, fr: __o117.fr }))(__o116.len) }))(__o81.margin__start), overflow__x: __o81.overflow__x, overflow__y: __o81.overflow__y, visible: __o81.visible, clip: __o81.clip, background: __o81.background, background__size__x: ((__o118) => ({ word: __o118.word, len: ((__o119) => ({ px: __o119.px, pct: __o119.pct, em: __o119.em, rem: __o119.rem, vw: __o119.vw, vh: __o119.vh, vmin: __o119.vmin, vmax: __o119.vmax, fr: __o119.fr }))(__o118.len) }))(__o81.background__size__x), background__size__y: ((__o120) => ({ word: __o120.word, len: ((__o121) => ({ px: __o121.px, pct: __o121.pct, em: __o121.em, rem: __o121.rem, vw: __o121.vw, vh: __o121.vh, vmin: __o121.vmin, vmax: __o121.vmax, fr: __o121.fr }))(__o120.len) }))(__o81.background__size__y), background__x: ((__o122) => ({ word: __o122.word, len: ((__o123) => ({ px: __o123.px, pct: __o123.pct, em: __o123.em, rem: __o123.rem, vw: __o123.vw, vh: __o123.vh, vmin: __o123.vmin, vmax: __o123.vmax, fr: __o123.fr }))(__o122.len) }))(__o81.background__x), background__y: ((__o124) => ({ word: __o124.word, len: ((__o125) => ({ px: __o125.px, pct: __o125.pct, em: __o125.em, rem: __o125.rem, vw: __o125.vw, vh: __o125.vh, vmin: __o125.vmin, vmax: __o125.vmax, fr: __o125.fr }))(__o124.len) }))(__o81.background__y), background__repeat: __o81.background__repeat, border__top__width: ((__o126) => ({ px: __o126.px, pct: __o126.pct, em: __o126.em, rem: __o126.rem, vw: __o126.vw, vh: __o126.vh, vmin: __o126.vmin, vmax: __o126.vmax, fr: __o126.fr }))(__o81.border__top__width), border__top__style: __o81.border__top__style, border__top__color: ((__o127) => ({ r: __o127.r, g: __o127.g, b: __o127.b, a: __o127.a, current: __o127.current, has__dark: __o127.has__dark, dark__r: __o127.dark__r, dark__g: __o127.dark__g, dark__b: __o127.dark__b, dark__a: __o127.dark__a, dark__current: __o127.dark__current }))(__o81.border__top__color), border__end__width: ((__o128) => ({ px: __o128.px, pct: __o128.pct, em: __o128.em, rem: __o128.rem, vw: __o128.vw, vh: __o128.vh, vmin: __o128.vmin, vmax: __o128.vmax, fr: __o128.fr }))(__o81.border__end__width), border__end__style: __o81.border__end__style, border__end__color: ((__o129) => ({ r: __o129.r, g: __o129.g, b: __o129.b, a: __o129.a, current: __o129.current, has__dark: __o129.has__dark, dark__r: __o129.dark__r, dark__g: __o129.dark__g, dark__b: __o129.dark__b, dark__a: __o129.dark__a, dark__current: __o129.dark__current }))(__o81.border__end__color), border__bottom__width: ((__o130) => ({ px: __o130.px, pct: __o130.pct, em: __o130.em, rem: __o130.rem, vw: __o130.vw, vh: __o130.vh, vmin: __o130.vmin, vmax: __o130.vmax, fr: __o130.fr }))(__o81.border__bottom__width), border__bottom__style: __o81.border__bottom__style, border__bottom__color: ((__o131) => ({ r: __o131.r, g: __o131.g, b: __o131.b, a: __o131.a, current: __o131.current, has__dark: __o131.has__dark, dark__r: __o131.dark__r, dark__g: __o131.dark__g, dark__b: __o131.dark__b, dark__a: __o131.dark__a, dark__current: __o131.dark__current }))(__o81.border__bottom__color), border__start__width: ((__o132) => ({ px: __o132.px, pct: __o132.pct, em: __o132.em, rem: __o132.rem, vw: __o132.vw, vh: __o132.vh, vmin: __o132.vmin, vmax: __o132.vmax, fr: __o132.fr }))(__o81.border__start__width), border__start__style: __o81.border__start__style, border__start__color: ((__o133) => ({ r: __o133.r, g: __o133.g, b: __o133.b, a: __o133.a, current: __o133.current, has__dark: __o133.has__dark, dark__r: __o133.dark__r, dark__g: __o133.dark__g, dark__b: __o133.dark__b, dark__a: __o133.dark__a, dark__current: __o133.dark__current }))(__o81.border__start__color), radius__top__start: ((__o134) => ({ px: __o134.px, pct: __o134.pct, em: __o134.em, rem: __o134.rem, vw: __o134.vw, vh: __o134.vh, vmin: __o134.vmin, vmax: __o134.vmax, fr: __o134.fr }))(__o81.radius__top__start), radius__top__end: ((__o135) => ({ px: __o135.px, pct: __o135.pct, em: __o135.em, rem: __o135.rem, vw: __o135.vw, vh: __o135.vh, vmin: __o135.vmin, vmax: __o135.vmax, fr: __o135.fr }))(__o81.radius__top__end), radius__bottom__end: ((__o136) => ({ px: __o136.px, pct: __o136.pct, em: __o136.em, rem: __o136.rem, vw: __o136.vw, vh: __o136.vh, vmin: __o136.vmin, vmax: __o136.vmax, fr: __o136.fr }))(__o81.radius__bottom__end), radius__bottom__start: ((__o137) => ({ px: __o137.px, pct: __o137.pct, em: __o137.em, rem: __o137.rem, vw: __o137.vw, vh: __o137.vh, vmin: __o137.vmin, vmax: __o137.vmax, fr: __o137.fr }))(__o81.radius__bottom__start), outline__width: ((__o138) => ({ px: __o138.px, pct: __o138.pct, em: __o138.em, rem: __o138.rem, vw: __o138.vw, vh: __o138.vh, vmin: __o138.vmin, vmax: __o138.vmax, fr: __o138.fr }))(__o81.outline__width), outline__style: __o81.outline__style, outline__color: ((__o139) => ({ r: __o139.r, g: __o139.g, b: __o139.b, a: __o139.a, current: __o139.current, has__dark: __o139.has__dark, dark__r: __o139.dark__r, dark__g: __o139.dark__g, dark__b: __o139.dark__b, dark__a: __o139.dark__a, dark__current: __o139.dark__current }))(__o81.outline__color), outline__offset: ((__o140) => ({ px: __o140.px, pct: __o140.pct, em: __o140.em, rem: __o140.rem, vw: __o140.vw, vh: __o140.vh, vmin: __o140.vmin, vmax: __o140.vmax, fr: __o140.fr }))(__o81.outline__offset), shadow: __o81.shadow, opacity: __o81.opacity, blur: ((__o141) => ({ px: __o141.px, pct: __o141.pct, em: __o141.em, rem: __o141.rem, vw: __o141.vw, vh: __o141.vh, vmin: __o141.vmin, vmax: __o141.vmax, fr: __o141.fr }))(__o81.blur), brightness: __o81.brightness, contrast: __o81.contrast, grayscale: __o81.grayscale, saturate: __o81.saturate, sepia: __o81.sepia, invert: __o81.invert, hue__rotate: __o81.hue__rotate, backdrop__blur: ((__o142) => ({ px: __o142.px, pct: __o142.pct, em: __o142.em, rem: __o142.rem, vw: __o142.vw, vh: __o142.vh, vmin: __o142.vmin, vmax: __o142.vmax, fr: __o142.fr }))(__o81.backdrop__blur), backdrop__brightness: __o81.backdrop__brightness, backdrop__contrast: __o81.backdrop__contrast, backdrop__grayscale: __o81.backdrop__grayscale, backdrop__saturate: __o81.backdrop__saturate, backdrop__sepia: __o81.backdrop__sepia, backdrop__invert: __o81.backdrop__invert, backdrop__hue__rotate: __o81.backdrop__hue__rotate, blend: __o81.blend, translate__x: ((__o143) => ({ px: __o143.px, pct: __o143.pct, em: __o143.em, rem: __o143.rem, vw: __o143.vw, vh: __o143.vh, vmin: __o143.vmin, vmax: __o143.vmax, fr: __o143.fr }))(__o81.translate__x), translate__y: ((__o144) => ({ px: __o144.px, pct: __o144.pct, em: __o144.em, rem: __o144.rem, vw: __o144.vw, vh: __o144.vh, vmin: __o144.vmin, vmax: __o144.vmax, fr: __o144.fr }))(__o81.translate__y), rotate: __o81.rotate, scale__x: __o81.scale__x, scale__y: __o81.scale__y, skew__x: __o81.skew__x, skew__y: __o81.skew__y, origin__x: ((__o145) => ({ word: __o145.word, len: ((__o146) => ({ px: __o146.px, pct: __o146.pct, em: __o146.em, rem: __o146.rem, vw: __o146.vw, vh: __o146.vh, vmin: __o146.vmin, vmax: __o146.vmax, fr: __o146.fr }))(__o145.len) }))(__o81.origin__x), origin__y: ((__o147) => ({ word: __o147.word, len: ((__o148) => ({ px: __o148.px, pct: __o148.pct, em: __o148.em, rem: __o148.rem, vw: __o148.vw, vh: __o148.vh, vmin: __o148.vmin, vmax: __o148.vmax, fr: __o148.fr }))(__o147.len) }))(__o81.origin__y), cursor: __o81.cursor, interactive: __o81.interactive, selectable: __o81.selectable, image__fit: __o81.image__fit, accent: ((__o149) => ({ r: __o149.r, g: __o149.g, b: __o149.b, a: __o149.a, current: __o149.current, has__dark: __o149.has__dark, dark__r: __o149.dark__r, dark__g: __o149.dark__g, dark__b: __o149.dark__b, dark__a: __o149.dark__a, dark__current: __o149.dark__current }))(__o81.accent), caret: ((__o150) => ({ r: __o150.r, g: __o150.g, b: __o150.b, a: __o150.a, current: __o150.current, has__dark: __o150.has__dark, dark__r: __o150.dark__r, dark__g: __o150.dark__g, dark__b: __o150.dark__b, dark__a: __o150.dark__a, dark__current: __o150.dark__current }))(__o81.caret), scrollbar: __o81.scrollbar, scrollbar__thumb: ((__o151) => ({ r: __o151.r, g: __o151.g, b: __o151.b, a: __o151.a, current: __o151.current, has__dark: __o151.has__dark, dark__r: __o151.dark__r, dark__g: __o151.dark__g, dark__b: __o151.dark__b, dark__a: __o151.dark__a, dark__current: __o151.dark__current }))(__o81.scrollbar__thumb), scrollbar__track: ((__o152) => ({ r: __o152.r, g: __o152.g, b: __o152.b, a: __o152.a, current: __o152.current, has__dark: __o152.has__dark, dark__r: __o152.dark__r, dark__g: __o152.dark__g, dark__b: __o152.dark__b, dark__a: __o152.dark__a, dark__current: __o152.dark__current }))(__o81.scrollbar__track), color: ((__o153) => ({ r: __o153.r, g: __o153.g, b: __o153.b, a: __o153.a, current: __o153.current, has__dark: __o153.has__dark, dark__r: __o153.dark__r, dark__g: __o153.dark__g, dark__b: __o153.dark__b, dark__a: __o153.dark__a, dark__current: __o153.dark__current }))(__o81.color), font: __o81.font, font__size: ((__o154) => ({ px: __o154.px, pct: __o154.pct, em: __o154.em, rem: __o154.rem, vw: __o154.vw, vh: __o154.vh, vmin: __o154.vmin, vmax: __o154.vmax, fr: __o154.fr }))(__o81.font__size), font__weight: __o81.font__weight, italic: __o81.italic, line__height: __o81.line__height, line__height__len: ((__o155) => ({ px: __o155.px, pct: __o155.pct, em: __o155.em, rem: __o155.rem, vw: __o155.vw, vh: __o155.vh, vmin: __o155.vmin, vmax: __o155.vmax, fr: __o155.fr }))(__o81.line__height__len), letter__spacing: ((__o156) => ({ px: __o156.px, pct: __o156.pct, em: __o156.em, rem: __o156.rem, vw: __o156.vw, vh: __o156.vh, vmin: __o156.vmin, vmax: __o156.vmax, fr: __o156.fr }))(__o81.letter__spacing), word__spacing: ((__o157) => ({ px: __o157.px, pct: __o157.pct, em: __o157.em, rem: __o157.rem, vw: __o157.vw, vh: __o157.vh, vmin: __o157.vmin, vmax: __o157.vmax, fr: __o157.fr }))(__o81.word__spacing), text__align: __o81.text__align, decoration: __o81.decoration, decoration__color: ((__o158) => ({ r: __o158.r, g: __o158.g, b: __o158.b, a: __o158.a, current: __o158.current, has__dark: __o158.has__dark, dark__r: __o158.dark__r, dark__g: __o158.dark__g, dark__b: __o158.dark__b, dark__a: __o158.dark__a, dark__current: __o158.dark__current }))(__o81.decoration__color), decoration__style: __o81.decoration__style, decoration__thickness: ((__o159) => ({ word: __o159.word, len: ((__o160) => ({ px: __o160.px, pct: __o160.pct, em: __o160.em, rem: __o160.rem, vw: __o160.vw, vh: __o160.vh, vmin: __o160.vmin, vmax: __o160.vmax, fr: __o160.fr }))(__o159.len) }))(__o81.decoration__thickness), transform__text: __o81.transform__text, wrap__text: __o81.wrap__text, max__lines: __o81.max__lines, ellipsis: __o81.ellipsis, direction: __o81.direction, white__space: __o81.white__space, text__shadow: __o81.text__shadow, font__features: __o81.font__features, transition: __o81.transition, transition__props: __o81.transition__props, tab__size: __o81.tab__size, touch__action: __o81.touch__action }))(style__blank_style());
@@ -258874,8 +259354,10 @@ function style_Inherit(parent, child) {
         if (!style__prop_info(p).inherited) {
             continue;
         }
-        if (style_Format(p, style_Get(child[0], p)) === style_Format(p, style_Get(base, p))) {
-            (() => { const __ref = [child[0]]; const __a = style_Get(parent, p); const __r = style_Set(__ref, p, __a); child[0] = __ref[0]; return __r; })();
+        if (style__same_text(p, child[0], base)) {
+            let from = ((__o161) => ({ items: __o161.items, starts: __o161.starts }))(style_Get(parent, p));
+            (() => { const __ref = [child[0]]; const __r = style_Set(__ref, p, from); child[0] = __ref[0]; return __r; })();
+            (() => { const __ref2 = [from]; const __r2 = style__free_value(__ref2); from = __ref2[0]; return __r2; })();
         }
     }
 }
@@ -259406,7 +259888,7 @@ function style__cside(word, l) {
     return word !== 0 ? style__cword(word) : style__len_css(l);
 }
 14
-style__ctracks2461
+style__ctracks2550
 function style__ctracks(v) {
     v = ((__o) => ({ items: __o.items, starts: __o.starts }))(v);
     if (style__it(v, 0).kind === style_ITEM_WORD) {
@@ -259433,8 +259915,9 @@ function style__ctracks(v) {
             if (__swmatched19) {
                 let inner = [];
                 for (let k = 0, count = tr.span; k < count; k++) {
-                    let one = ((__o5) => ({ items: __o5.items, starts: __o5.starts }))(style_Value_And({ items: [], starts: [] }, style__it(v, ((((i + 1) | 0) + k) | 0))));
+                    let one = ((__o5) => ({ items: __o5.items, starts: __o5.starts }))(style_One(style__it(v, ((((i + 1) | 0) + k) | 0))));
                     inner.push(style__ctracks(one));
+                    (() => { const __ref = [one]; const __r = style__free_value(__ref); one = __ref[0]; return __r; })();
                 }
                 let count = tr.word === style_KW_FILL ? "auto-fill" : tr.word === style_KW_FIT ? "auto-fit" : str_FromInt(BigInt(tr.count));
                 parts.push(`repeat(${count},${str_Join(inner, " ")})`);
@@ -260802,7 +261285,7 @@ function style__shorthand(p) {
     return false;
 }
 12
-style__decls33008
+style__decls33084
 function style__decls(s, base, inherited, all, nested) {
     s = ((__o) => ({ layout__kind: __o.layout__kind, gap__row: ((__o2) => ({ px: __o2.px, pct: __o2.pct, em: __o2.em, rem: __o2.rem, vw: __o2.vw, vh: __o2.vh, vmin: __o2.vmin, vmax: __o2.vmax, fr: __o2.fr }))(__o.gap__row), gap__column: ((__o3) => ({ px: __o3.px, pct: __o3.pct, em: __o3.em, rem: __o3.rem, vw: __o3.vw, vh: __o3.vh, vmin: __o3.vmin, vmax: __o3.vmax, fr: __o3.fr }))(__o.gap__column), align: __o.align, justify: __o.justify, align__content: __o.align__content, wrap: __o.wrap, reverse: __o.reverse, columns: __o.columns, rows: __o.rows, auto__columns: __o.auto__columns, auto__rows: __o.auto__rows, auto__flow: __o.auto__flow, grow: __o.grow, shrink: __o.shrink, basis: ((__o4) => ({ word: __o4.word, len: ((__o5) => ({ px: __o5.px, pct: __o5.pct, em: __o5.em, rem: __o5.rem, vw: __o5.vw, vh: __o5.vh, vmin: __o5.vmin, vmax: __o5.vmax, fr: __o5.fr }))(__o4.len) }))(__o.basis), align__self: __o.align__self, justify__self: __o.justify__self, column: __o.column, row: __o.row, column__span: __o.column__span, row__span: __o.row__span, order: __o.order, position: __o.position, inset__top: ((__o6) => ({ word: __o6.word, len: ((__o7) => ({ px: __o7.px, pct: __o7.pct, em: __o7.em, rem: __o7.rem, vw: __o7.vw, vh: __o7.vh, vmin: __o7.vmin, vmax: __o7.vmax, fr: __o7.fr }))(__o6.len) }))(__o.inset__top), inset__end: ((__o8) => ({ word: __o8.word, len: ((__o9) => ({ px: __o9.px, pct: __o9.pct, em: __o9.em, rem: __o9.rem, vw: __o9.vw, vh: __o9.vh, vmin: __o9.vmin, vmax: __o9.vmax, fr: __o9.fr }))(__o8.len) }))(__o.inset__end), inset__bottom: ((__o10) => ({ word: __o10.word, len: ((__o11) => ({ px: __o11.px, pct: __o11.pct, em: __o11.em, rem: __o11.rem, vw: __o11.vw, vh: __o11.vh, vmin: __o11.vmin, vmax: __o11.vmax, fr: __o11.fr }))(__o10.len) }))(__o.inset__bottom), inset__start: ((__o12) => ({ word: __o12.word, len: ((__o13) => ({ px: __o13.px, pct: __o13.pct, em: __o13.em, rem: __o13.rem, vw: __o13.vw, vh: __o13.vh, vmin: __o13.vmin, vmax: __o13.vmax, fr: __o13.fr }))(__o12.len) }))(__o.inset__start), layer: __o.layer, width: ((__o14) => ({ word: __o14.word, len: ((__o15) => ({ px: __o15.px, pct: __o15.pct, em: __o15.em, rem: __o15.rem, vw: __o15.vw, vh: __o15.vh, vmin: __o15.vmin, vmax: __o15.vmax, fr: __o15.fr }))(__o14.len) }))(__o.width), height: ((__o16) => ({ word: __o16.word, len: ((__o17) => ({ px: __o17.px, pct: __o17.pct, em: __o17.em, rem: __o17.rem, vw: __o17.vw, vh: __o17.vh, vmin: __o17.vmin, vmax: __o17.vmax, fr: __o17.fr }))(__o16.len) }))(__o.height), min__width: ((__o18) => ({ word: __o18.word, len: ((__o19) => ({ px: __o19.px, pct: __o19.pct, em: __o19.em, rem: __o19.rem, vw: __o19.vw, vh: __o19.vh, vmin: __o19.vmin, vmax: __o19.vmax, fr: __o19.fr }))(__o18.len) }))(__o.min__width), min__height: ((__o20) => ({ word: __o20.word, len: ((__o21) => ({ px: __o21.px, pct: __o21.pct, em: __o21.em, rem: __o21.rem, vw: __o21.vw, vh: __o21.vh, vmin: __o21.vmin, vmax: __o21.vmax, fr: __o21.fr }))(__o20.len) }))(__o.min__height), max__width: ((__o22) => ({ word: __o22.word, len: ((__o23) => ({ px: __o23.px, pct: __o23.pct, em: __o23.em, rem: __o23.rem, vw: __o23.vw, vh: __o23.vh, vmin: __o23.vmin, vmax: __o23.vmax, fr: __o23.fr }))(__o22.len) }))(__o.max__width), max__height: ((__o24) => ({ word: __o24.word, len: ((__o25) => ({ px: __o25.px, pct: __o25.pct, em: __o25.em, rem: __o25.rem, vw: __o25.vw, vh: __o25.vh, vmin: __o25.vmin, vmax: __o25.vmax, fr: __o25.fr }))(__o24.len) }))(__o.max__height), aspect__ratio: __o.aspect__ratio, padding__top: ((__o26) => ({ px: __o26.px, pct: __o26.pct, em: __o26.em, rem: __o26.rem, vw: __o26.vw, vh: __o26.vh, vmin: __o26.vmin, vmax: __o26.vmax, fr: __o26.fr }))(__o.padding__top), padding__end: ((__o27) => ({ px: __o27.px, pct: __o27.pct, em: __o27.em, rem: __o27.rem, vw: __o27.vw, vh: __o27.vh, vmin: __o27.vmin, vmax: __o27.vmax, fr: __o27.fr }))(__o.padding__end), padding__bottom: ((__o28) => ({ px: __o28.px, pct: __o28.pct, em: __o28.em, rem: __o28.rem, vw: __o28.vw, vh: __o28.vh, vmin: __o28.vmin, vmax: __o28.vmax, fr: __o28.fr }))(__o.padding__bottom), padding__start: ((__o29) => ({ px: __o29.px, pct: __o29.pct, em: __o29.em, rem: __o29.rem, vw: __o29.vw, vh: __o29.vh, vmin: __o29.vmin, vmax: __o29.vmax, fr: __o29.fr }))(__o.padding__start), margin__top: ((__o30) => ({ word: __o30.word, len: ((__o31) => ({ px: __o31.px, pct: __o31.pct, em: __o31.em, rem: __o31.rem, vw: __o31.vw, vh: __o31.vh, vmin: __o31.vmin, vmax: __o31.vmax, fr: __o31.fr }))(__o30.len) }))(__o.margin__top), margin__end: ((__o32) => ({ word: __o32.word, len: ((__o33) => ({ px: __o33.px, pct: __o33.pct, em: __o33.em, rem: __o33.rem, vw: __o33.vw, vh: __o33.vh, vmin: __o33.vmin, vmax: __o33.vmax, fr: __o33.fr }))(__o32.len) }))(__o.margin__end), margin__bottom: ((__o34) => ({ word: __o34.word, len: ((__o35) => ({ px: __o35.px, pct: __o35.pct, em: __o35.em, rem: __o35.rem, vw: __o35.vw, vh: __o35.vh, vmin: __o35.vmin, vmax: __o35.vmax, fr: __o35.fr }))(__o34.len) }))(__o.margin__bottom), margin__start: ((__o36) => ({ word: __o36.word, len: ((__o37) => ({ px: __o37.px, pct: __o37.pct, em: __o37.em, rem: __o37.rem, vw: __o37.vw, vh: __o37.vh, vmin: __o37.vmin, vmax: __o37.vmax, fr: __o37.fr }))(__o36.len) }))(__o.margin__start), overflow__x: __o.overflow__x, overflow__y: __o.overflow__y, visible: __o.visible, clip: __o.clip, background: __o.background, background__size__x: ((__o38) => ({ word: __o38.word, len: ((__o39) => ({ px: __o39.px, pct: __o39.pct, em: __o39.em, rem: __o39.rem, vw: __o39.vw, vh: __o39.vh, vmin: __o39.vmin, vmax: __o39.vmax, fr: __o39.fr }))(__o38.len) }))(__o.background__size__x), background__size__y: ((__o40) => ({ word: __o40.word, len: ((__o41) => ({ px: __o41.px, pct: __o41.pct, em: __o41.em, rem: __o41.rem, vw: __o41.vw, vh: __o41.vh, vmin: __o41.vmin, vmax: __o41.vmax, fr: __o41.fr }))(__o40.len) }))(__o.background__size__y), background__x: ((__o42) => ({ word: __o42.word, len: ((__o43) => ({ px: __o43.px, pct: __o43.pct, em: __o43.em, rem: __o43.rem, vw: __o43.vw, vh: __o43.vh, vmin: __o43.vmin, vmax: __o43.vmax, fr: __o43.fr }))(__o42.len) }))(__o.background__x), background__y: ((__o44) => ({ word: __o44.word, len: ((__o45) => ({ px: __o45.px, pct: __o45.pct, em: __o45.em, rem: __o45.rem, vw: __o45.vw, vh: __o45.vh, vmin: __o45.vmin, vmax: __o45.vmax, fr: __o45.fr }))(__o44.len) }))(__o.background__y), background__repeat: __o.background__repeat, border__top__width: ((__o46) => ({ px: __o46.px, pct: __o46.pct, em: __o46.em, rem: __o46.rem, vw: __o46.vw, vh: __o46.vh, vmin: __o46.vmin, vmax: __o46.vmax, fr: __o46.fr }))(__o.border__top__width), border__top__style: __o.border__top__style, border__top__color: ((__o47) => ({ r: __o47.r, g: __o47.g, b: __o47.b, a: __o47.a, current: __o47.current, has__dark: __o47.has__dark, dark__r: __o47.dark__r, dark__g: __o47.dark__g, dark__b: __o47.dark__b, dark__a: __o47.dark__a, dark__current: __o47.dark__current }))(__o.border__top__color), border__end__width: ((__o48) => ({ px: __o48.px, pct: __o48.pct, em: __o48.em, rem: __o48.rem, vw: __o48.vw, vh: __o48.vh, vmin: __o48.vmin, vmax: __o48.vmax, fr: __o48.fr }))(__o.border__end__width), border__end__style: __o.border__end__style, border__end__color: ((__o49) => ({ r: __o49.r, g: __o49.g, b: __o49.b, a: __o49.a, current: __o49.current, has__dark: __o49.has__dark, dark__r: __o49.dark__r, dark__g: __o49.dark__g, dark__b: __o49.dark__b, dark__a: __o49.dark__a, dark__current: __o49.dark__current }))(__o.border__end__color), border__bottom__width: ((__o50) => ({ px: __o50.px, pct: __o50.pct, em: __o50.em, rem: __o50.rem, vw: __o50.vw, vh: __o50.vh, vmin: __o50.vmin, vmax: __o50.vmax, fr: __o50.fr }))(__o.border__bottom__width), border__bottom__style: __o.border__bottom__style, border__bottom__color: ((__o51) => ({ r: __o51.r, g: __o51.g, b: __o51.b, a: __o51.a, current: __o51.current, has__dark: __o51.has__dark, dark__r: __o51.dark__r, dark__g: __o51.dark__g, dark__b: __o51.dark__b, dark__a: __o51.dark__a, dark__current: __o51.dark__current }))(__o.border__bottom__color), border__start__width: ((__o52) => ({ px: __o52.px, pct: __o52.pct, em: __o52.em, rem: __o52.rem, vw: __o52.vw, vh: __o52.vh, vmin: __o52.vmin, vmax: __o52.vmax, fr: __o52.fr }))(__o.border__start__width), border__start__style: __o.border__start__style, border__start__color: ((__o53) => ({ r: __o53.r, g: __o53.g, b: __o53.b, a: __o53.a, current: __o53.current, has__dark: __o53.has__dark, dark__r: __o53.dark__r, dark__g: __o53.dark__g, dark__b: __o53.dark__b, dark__a: __o53.dark__a, dark__current: __o53.dark__current }))(__o.border__start__color), radius__top__start: ((__o54) => ({ px: __o54.px, pct: __o54.pct, em: __o54.em, rem: __o54.rem, vw: __o54.vw, vh: __o54.vh, vmin: __o54.vmin, vmax: __o54.vmax, fr: __o54.fr }))(__o.radius__top__start), radius__top__end: ((__o55) => ({ px: __o55.px, pct: __o55.pct, em: __o55.em, rem: __o55.rem, vw: __o55.vw, vh: __o55.vh, vmin: __o55.vmin, vmax: __o55.vmax, fr: __o55.fr }))(__o.radius__top__end), radius__bottom__end: ((__o56) => ({ px: __o56.px, pct: __o56.pct, em: __o56.em, rem: __o56.rem, vw: __o56.vw, vh: __o56.vh, vmin: __o56.vmin, vmax: __o56.vmax, fr: __o56.fr }))(__o.radius__bottom__end), radius__bottom__start: ((__o57) => ({ px: __o57.px, pct: __o57.pct, em: __o57.em, rem: __o57.rem, vw: __o57.vw, vh: __o57.vh, vmin: __o57.vmin, vmax: __o57.vmax, fr: __o57.fr }))(__o.radius__bottom__start), outline__width: ((__o58) => ({ px: __o58.px, pct: __o58.pct, em: __o58.em, rem: __o58.rem, vw: __o58.vw, vh: __o58.vh, vmin: __o58.vmin, vmax: __o58.vmax, fr: __o58.fr }))(__o.outline__width), outline__style: __o.outline__style, outline__color: ((__o59) => ({ r: __o59.r, g: __o59.g, b: __o59.b, a: __o59.a, current: __o59.current, has__dark: __o59.has__dark, dark__r: __o59.dark__r, dark__g: __o59.dark__g, dark__b: __o59.dark__b, dark__a: __o59.dark__a, dark__current: __o59.dark__current }))(__o.outline__color), outline__offset: ((__o60) => ({ px: __o60.px, pct: __o60.pct, em: __o60.em, rem: __o60.rem, vw: __o60.vw, vh: __o60.vh, vmin: __o60.vmin, vmax: __o60.vmax, fr: __o60.fr }))(__o.outline__offset), shadow: __o.shadow, opacity: __o.opacity, blur: ((__o61) => ({ px: __o61.px, pct: __o61.pct, em: __o61.em, rem: __o61.rem, vw: __o61.vw, vh: __o61.vh, vmin: __o61.vmin, vmax: __o61.vmax, fr: __o61.fr }))(__o.blur), brightness: __o.brightness, contrast: __o.contrast, grayscale: __o.grayscale, saturate: __o.saturate, sepia: __o.sepia, invert: __o.invert, hue__rotate: __o.hue__rotate, backdrop__blur: ((__o62) => ({ px: __o62.px, pct: __o62.pct, em: __o62.em, rem: __o62.rem, vw: __o62.vw, vh: __o62.vh, vmin: __o62.vmin, vmax: __o62.vmax, fr: __o62.fr }))(__o.backdrop__blur), backdrop__brightness: __o.backdrop__brightness, backdrop__contrast: __o.backdrop__contrast, backdrop__grayscale: __o.backdrop__grayscale, backdrop__saturate: __o.backdrop__saturate, backdrop__sepia: __o.backdrop__sepia, backdrop__invert: __o.backdrop__invert, backdrop__hue__rotate: __o.backdrop__hue__rotate, blend: __o.blend, translate__x: ((__o63) => ({ px: __o63.px, pct: __o63.pct, em: __o63.em, rem: __o63.rem, vw: __o63.vw, vh: __o63.vh, vmin: __o63.vmin, vmax: __o63.vmax, fr: __o63.fr }))(__o.translate__x), translate__y: ((__o64) => ({ px: __o64.px, pct: __o64.pct, em: __o64.em, rem: __o64.rem, vw: __o64.vw, vh: __o64.vh, vmin: __o64.vmin, vmax: __o64.vmax, fr: __o64.fr }))(__o.translate__y), rotate: __o.rotate, scale__x: __o.scale__x, scale__y: __o.scale__y, skew__x: __o.skew__x, skew__y: __o.skew__y, origin__x: ((__o65) => ({ word: __o65.word, len: ((__o66) => ({ px: __o66.px, pct: __o66.pct, em: __o66.em, rem: __o66.rem, vw: __o66.vw, vh: __o66.vh, vmin: __o66.vmin, vmax: __o66.vmax, fr: __o66.fr }))(__o65.len) }))(__o.origin__x), origin__y: ((__o67) => ({ word: __o67.word, len: ((__o68) => ({ px: __o68.px, pct: __o68.pct, em: __o68.em, rem: __o68.rem, vw: __o68.vw, vh: __o68.vh, vmin: __o68.vmin, vmax: __o68.vmax, fr: __o68.fr }))(__o67.len) }))(__o.origin__y), cursor: __o.cursor, interactive: __o.interactive, selectable: __o.selectable, image__fit: __o.image__fit, accent: ((__o69) => ({ r: __o69.r, g: __o69.g, b: __o69.b, a: __o69.a, current: __o69.current, has__dark: __o69.has__dark, dark__r: __o69.dark__r, dark__g: __o69.dark__g, dark__b: __o69.dark__b, dark__a: __o69.dark__a, dark__current: __o69.dark__current }))(__o.accent), caret: ((__o70) => ({ r: __o70.r, g: __o70.g, b: __o70.b, a: __o70.a, current: __o70.current, has__dark: __o70.has__dark, dark__r: __o70.dark__r, dark__g: __o70.dark__g, dark__b: __o70.dark__b, dark__a: __o70.dark__a, dark__current: __o70.dark__current }))(__o.caret), scrollbar: __o.scrollbar, scrollbar__thumb: ((__o71) => ({ r: __o71.r, g: __o71.g, b: __o71.b, a: __o71.a, current: __o71.current, has__dark: __o71.has__dark, dark__r: __o71.dark__r, dark__g: __o71.dark__g, dark__b: __o71.dark__b, dark__a: __o71.dark__a, dark__current: __o71.dark__current }))(__o.scrollbar__thumb), scrollbar__track: ((__o72) => ({ r: __o72.r, g: __o72.g, b: __o72.b, a: __o72.a, current: __o72.current, has__dark: __o72.has__dark, dark__r: __o72.dark__r, dark__g: __o72.dark__g, dark__b: __o72.dark__b, dark__a: __o72.dark__a, dark__current: __o72.dark__current }))(__o.scrollbar__track), color: ((__o73) => ({ r: __o73.r, g: __o73.g, b: __o73.b, a: __o73.a, current: __o73.current, has__dark: __o73.has__dark, dark__r: __o73.dark__r, dark__g: __o73.dark__g, dark__b: __o73.dark__b, dark__a: __o73.dark__a, dark__current: __o73.dark__current }))(__o.color), font: __o.font, font__size: ((__o74) => ({ px: __o74.px, pct: __o74.pct, em: __o74.em, rem: __o74.rem, vw: __o74.vw, vh: __o74.vh, vmin: __o74.vmin, vmax: __o74.vmax, fr: __o74.fr }))(__o.font__size), font__weight: __o.font__weight, italic: __o.italic, line__height: __o.line__height, line__height__len: ((__o75) => ({ px: __o75.px, pct: __o75.pct, em: __o75.em, rem: __o75.rem, vw: __o75.vw, vh: __o75.vh, vmin: __o75.vmin, vmax: __o75.vmax, fr: __o75.fr }))(__o.line__height__len), letter__spacing: ((__o76) => ({ px: __o76.px, pct: __o76.pct, em: __o76.em, rem: __o76.rem, vw: __o76.vw, vh: __o76.vh, vmin: __o76.vmin, vmax: __o76.vmax, fr: __o76.fr }))(__o.letter__spacing), word__spacing: ((__o77) => ({ px: __o77.px, pct: __o77.pct, em: __o77.em, rem: __o77.rem, vw: __o77.vw, vh: __o77.vh, vmin: __o77.vmin, vmax: __o77.vmax, fr: __o77.fr }))(__o.word__spacing), text__align: __o.text__align, decoration: __o.decoration, decoration__color: ((__o78) => ({ r: __o78.r, g: __o78.g, b: __o78.b, a: __o78.a, current: __o78.current, has__dark: __o78.has__dark, dark__r: __o78.dark__r, dark__g: __o78.dark__g, dark__b: __o78.dark__b, dark__a: __o78.dark__a, dark__current: __o78.dark__current }))(__o.decoration__color), decoration__style: __o.decoration__style, decoration__thickness: ((__o79) => ({ word: __o79.word, len: ((__o80) => ({ px: __o80.px, pct: __o80.pct, em: __o80.em, rem: __o80.rem, vw: __o80.vw, vh: __o80.vh, vmin: __o80.vmin, vmax: __o80.vmax, fr: __o80.fr }))(__o79.len) }))(__o.decoration__thickness), transform__text: __o.transform__text, wrap__text: __o.wrap__text, max__lines: __o.max__lines, ellipsis: __o.ellipsis, direction: __o.direction, white__space: __o.white__space, text__shadow: __o.text__shadow, font__features: __o.font__features, transition: __o.transition, transition__props: __o.transition__props, tab__size: __o.tab__size, touch__action: __o.touch__action }))(s);
     base = ((__o81) => ({ layout__kind: __o81.layout__kind, gap__row: ((__o82) => ({ px: __o82.px, pct: __o82.pct, em: __o82.em, rem: __o82.rem, vw: __o82.vw, vh: __o82.vh, vmin: __o82.vmin, vmax: __o82.vmax, fr: __o82.fr }))(__o81.gap__row), gap__column: ((__o83) => ({ px: __o83.px, pct: __o83.pct, em: __o83.em, rem: __o83.rem, vw: __o83.vw, vh: __o83.vh, vmin: __o83.vmin, vmax: __o83.vmax, fr: __o83.fr }))(__o81.gap__column), align: __o81.align, justify: __o81.justify, align__content: __o81.align__content, wrap: __o81.wrap, reverse: __o81.reverse, columns: __o81.columns, rows: __o81.rows, auto__columns: __o81.auto__columns, auto__rows: __o81.auto__rows, auto__flow: __o81.auto__flow, grow: __o81.grow, shrink: __o81.shrink, basis: ((__o84) => ({ word: __o84.word, len: ((__o85) => ({ px: __o85.px, pct: __o85.pct, em: __o85.em, rem: __o85.rem, vw: __o85.vw, vh: __o85.vh, vmin: __o85.vmin, vmax: __o85.vmax, fr: __o85.fr }))(__o84.len) }))(__o81.basis), align__self: __o81.align__self, justify__self: __o81.justify__self, column: __o81.column, row: __o81.row, column__span: __o81.column__span, row__span: __o81.row__span, order: __o81.order, position: __o81.position, inset__top: ((__o86) => ({ word: __o86.word, len: ((__o87) => ({ px: __o87.px, pct: __o87.pct, em: __o87.em, rem: __o87.rem, vw: __o87.vw, vh: __o87.vh, vmin: __o87.vmin, vmax: __o87.vmax, fr: __o87.fr }))(__o86.len) }))(__o81.inset__top), inset__end: ((__o88) => ({ word: __o88.word, len: ((__o89) => ({ px: __o89.px, pct: __o89.pct, em: __o89.em, rem: __o89.rem, vw: __o89.vw, vh: __o89.vh, vmin: __o89.vmin, vmax: __o89.vmax, fr: __o89.fr }))(__o88.len) }))(__o81.inset__end), inset__bottom: ((__o90) => ({ word: __o90.word, len: ((__o91) => ({ px: __o91.px, pct: __o91.pct, em: __o91.em, rem: __o91.rem, vw: __o91.vw, vh: __o91.vh, vmin: __o91.vmin, vmax: __o91.vmax, fr: __o91.fr }))(__o90.len) }))(__o81.inset__bottom), inset__start: ((__o92) => ({ word: __o92.word, len: ((__o93) => ({ px: __o93.px, pct: __o93.pct, em: __o93.em, rem: __o93.rem, vw: __o93.vw, vh: __o93.vh, vmin: __o93.vmin, vmax: __o93.vmax, fr: __o93.fr }))(__o92.len) }))(__o81.inset__start), layer: __o81.layer, width: ((__o94) => ({ word: __o94.word, len: ((__o95) => ({ px: __o95.px, pct: __o95.pct, em: __o95.em, rem: __o95.rem, vw: __o95.vw, vh: __o95.vh, vmin: __o95.vmin, vmax: __o95.vmax, fr: __o95.fr }))(__o94.len) }))(__o81.width), height: ((__o96) => ({ word: __o96.word, len: ((__o97) => ({ px: __o97.px, pct: __o97.pct, em: __o97.em, rem: __o97.rem, vw: __o97.vw, vh: __o97.vh, vmin: __o97.vmin, vmax: __o97.vmax, fr: __o97.fr }))(__o96.len) }))(__o81.height), min__width: ((__o98) => ({ word: __o98.word, len: ((__o99) => ({ px: __o99.px, pct: __o99.pct, em: __o99.em, rem: __o99.rem, vw: __o99.vw, vh: __o99.vh, vmin: __o99.vmin, vmax: __o99.vmax, fr: __o99.fr }))(__o98.len) }))(__o81.min__width), min__height: ((__o100) => ({ word: __o100.word, len: ((__o101) => ({ px: __o101.px, pct: __o101.pct, em: __o101.em, rem: __o101.rem, vw: __o101.vw, vh: __o101.vh, vmin: __o101.vmin, vmax: __o101.vmax, fr: __o101.fr }))(__o100.len) }))(__o81.min__height), max__width: ((__o102) => ({ word: __o102.word, len: ((__o103) => ({ px: __o103.px, pct: __o103.pct, em: __o103.em, rem: __o103.rem, vw: __o103.vw, vh: __o103.vh, vmin: __o103.vmin, vmax: __o103.vmax, fr: __o103.fr }))(__o102.len) }))(__o81.max__width), max__height: ((__o104) => ({ word: __o104.word, len: ((__o105) => ({ px: __o105.px, pct: __o105.pct, em: __o105.em, rem: __o105.rem, vw: __o105.vw, vh: __o105.vh, vmin: __o105.vmin, vmax: __o105.vmax, fr: __o105.fr }))(__o104.len) }))(__o81.max__height), aspect__ratio: __o81.aspect__ratio, padding__top: ((__o106) => ({ px: __o106.px, pct: __o106.pct, em: __o106.em, rem: __o106.rem, vw: __o106.vw, vh: __o106.vh, vmin: __o106.vmin, vmax: __o106.vmax, fr: __o106.fr }))(__o81.padding__top), padding__end: ((__o107) => ({ px: __o107.px, pct: __o107.pct, em: __o107.em, rem: __o107.rem, vw: __o107.vw, vh: __o107.vh, vmin: __o107.vmin, vmax: __o107.vmax, fr: __o107.fr }))(__o81.padding__end), padding__bottom: ((__o108) => ({ px: __o108.px, pct: __o108.pct, em: __o108.em, rem: __o108.rem, vw: __o108.vw, vh: __o108.vh, vmin: __o108.vmin, vmax: __o108.vmax, fr: __o108.fr }))(__o81.padding__bottom), padding__start: ((__o109) => ({ px: __o109.px, pct: __o109.pct, em: __o109.em, rem: __o109.rem, vw: __o109.vw, vh: __o109.vh, vmin: __o109.vmin, vmax: __o109.vmax, fr: __o109.fr }))(__o81.padding__start), margin__top: ((__o110) => ({ word: __o110.word, len: ((__o111) => ({ px: __o111.px, pct: __o111.pct, em: __o111.em, rem: __o111.rem, vw: __o111.vw, vh: __o111.vh, vmin: __o111.vmin, vmax: __o111.vmax, fr: __o111.fr }))(__o110.len) }))(__o81.margin__top), margin__end: ((__o112) => ({ word: __o112.word, len: ((__o113) => ({ px: __o113.px, pct: __o113.pct, em: __o113.em, rem: __o113.rem, vw: __o113.vw, vh: __o113.vh, vmin: __o113.vmin, vmax: __o113.vmax, fr: __o113.fr }))(__o112.len) }))(__o81.margin__end), margin__bottom: ((__o114) => ({ word: __o114.word, len: ((__o115) => ({ px: __o115.px, pct: __o115.pct, em: __o115.em, rem: __o115.rem, vw: __o115.vw, vh: __o115.vh, vmin: __o115.vmin, vmax: __o115.vmax, fr: __o115.fr }))(__o114.len) }))(__o81.margin__bottom), margin__start: ((__o116) => ({ word: __o116.word, len: ((__o117) => ({ px: __o117.px, pct: __o117.pct, em: __o117.em, rem: __o117.rem, vw: __o117.vw, vh: __o117.vh, vmin: __o117.vmin, vmax: __o117.vmax, fr: __o117.fr }))(__o116.len) }))(__o81.margin__start), overflow__x: __o81.overflow__x, overflow__y: __o81.overflow__y, visible: __o81.visible, clip: __o81.clip, background: __o81.background, background__size__x: ((__o118) => ({ word: __o118.word, len: ((__o119) => ({ px: __o119.px, pct: __o119.pct, em: __o119.em, rem: __o119.rem, vw: __o119.vw, vh: __o119.vh, vmin: __o119.vmin, vmax: __o119.vmax, fr: __o119.fr }))(__o118.len) }))(__o81.background__size__x), background__size__y: ((__o120) => ({ word: __o120.word, len: ((__o121) => ({ px: __o121.px, pct: __o121.pct, em: __o121.em, rem: __o121.rem, vw: __o121.vw, vh: __o121.vh, vmin: __o121.vmin, vmax: __o121.vmax, fr: __o121.fr }))(__o120.len) }))(__o81.background__size__y), background__x: ((__o122) => ({ word: __o122.word, len: ((__o123) => ({ px: __o123.px, pct: __o123.pct, em: __o123.em, rem: __o123.rem, vw: __o123.vw, vh: __o123.vh, vmin: __o123.vmin, vmax: __o123.vmax, fr: __o123.fr }))(__o122.len) }))(__o81.background__x), background__y: ((__o124) => ({ word: __o124.word, len: ((__o125) => ({ px: __o125.px, pct: __o125.pct, em: __o125.em, rem: __o125.rem, vw: __o125.vw, vh: __o125.vh, vmin: __o125.vmin, vmax: __o125.vmax, fr: __o125.fr }))(__o124.len) }))(__o81.background__y), background__repeat: __o81.background__repeat, border__top__width: ((__o126) => ({ px: __o126.px, pct: __o126.pct, em: __o126.em, rem: __o126.rem, vw: __o126.vw, vh: __o126.vh, vmin: __o126.vmin, vmax: __o126.vmax, fr: __o126.fr }))(__o81.border__top__width), border__top__style: __o81.border__top__style, border__top__color: ((__o127) => ({ r: __o127.r, g: __o127.g, b: __o127.b, a: __o127.a, current: __o127.current, has__dark: __o127.has__dark, dark__r: __o127.dark__r, dark__g: __o127.dark__g, dark__b: __o127.dark__b, dark__a: __o127.dark__a, dark__current: __o127.dark__current }))(__o81.border__top__color), border__end__width: ((__o128) => ({ px: __o128.px, pct: __o128.pct, em: __o128.em, rem: __o128.rem, vw: __o128.vw, vh: __o128.vh, vmin: __o128.vmin, vmax: __o128.vmax, fr: __o128.fr }))(__o81.border__end__width), border__end__style: __o81.border__end__style, border__end__color: ((__o129) => ({ r: __o129.r, g: __o129.g, b: __o129.b, a: __o129.a, current: __o129.current, has__dark: __o129.has__dark, dark__r: __o129.dark__r, dark__g: __o129.dark__g, dark__b: __o129.dark__b, dark__a: __o129.dark__a, dark__current: __o129.dark__current }))(__o81.border__end__color), border__bottom__width: ((__o130) => ({ px: __o130.px, pct: __o130.pct, em: __o130.em, rem: __o130.rem, vw: __o130.vw, vh: __o130.vh, vmin: __o130.vmin, vmax: __o130.vmax, fr: __o130.fr }))(__o81.border__bottom__width), border__bottom__style: __o81.border__bottom__style, border__bottom__color: ((__o131) => ({ r: __o131.r, g: __o131.g, b: __o131.b, a: __o131.a, current: __o131.current, has__dark: __o131.has__dark, dark__r: __o131.dark__r, dark__g: __o131.dark__g, dark__b: __o131.dark__b, dark__a: __o131.dark__a, dark__current: __o131.dark__current }))(__o81.border__bottom__color), border__start__width: ((__o132) => ({ px: __o132.px, pct: __o132.pct, em: __o132.em, rem: __o132.rem, vw: __o132.vw, vh: __o132.vh, vmin: __o132.vmin, vmax: __o132.vmax, fr: __o132.fr }))(__o81.border__start__width), border__start__style: __o81.border__start__style, border__start__color: ((__o133) => ({ r: __o133.r, g: __o133.g, b: __o133.b, a: __o133.a, current: __o133.current, has__dark: __o133.has__dark, dark__r: __o133.dark__r, dark__g: __o133.dark__g, dark__b: __o133.dark__b, dark__a: __o133.dark__a, dark__current: __o133.dark__current }))(__o81.border__start__color), radius__top__start: ((__o134) => ({ px: __o134.px, pct: __o134.pct, em: __o134.em, rem: __o134.rem, vw: __o134.vw, vh: __o134.vh, vmin: __o134.vmin, vmax: __o134.vmax, fr: __o134.fr }))(__o81.radius__top__start), radius__top__end: ((__o135) => ({ px: __o135.px, pct: __o135.pct, em: __o135.em, rem: __o135.rem, vw: __o135.vw, vh: __o135.vh, vmin: __o135.vmin, vmax: __o135.vmax, fr: __o135.fr }))(__o81.radius__top__end), radius__bottom__end: ((__o136) => ({ px: __o136.px, pct: __o136.pct, em: __o136.em, rem: __o136.rem, vw: __o136.vw, vh: __o136.vh, vmin: __o136.vmin, vmax: __o136.vmax, fr: __o136.fr }))(__o81.radius__bottom__end), radius__bottom__start: ((__o137) => ({ px: __o137.px, pct: __o137.pct, em: __o137.em, rem: __o137.rem, vw: __o137.vw, vh: __o137.vh, vmin: __o137.vmin, vmax: __o137.vmax, fr: __o137.fr }))(__o81.radius__bottom__start), outline__width: ((__o138) => ({ px: __o138.px, pct: __o138.pct, em: __o138.em, rem: __o138.rem, vw: __o138.vw, vh: __o138.vh, vmin: __o138.vmin, vmax: __o138.vmax, fr: __o138.fr }))(__o81.outline__width), outline__style: __o81.outline__style, outline__color: ((__o139) => ({ r: __o139.r, g: __o139.g, b: __o139.b, a: __o139.a, current: __o139.current, has__dark: __o139.has__dark, dark__r: __o139.dark__r, dark__g: __o139.dark__g, dark__b: __o139.dark__b, dark__a: __o139.dark__a, dark__current: __o139.dark__current }))(__o81.outline__color), outline__offset: ((__o140) => ({ px: __o140.px, pct: __o140.pct, em: __o140.em, rem: __o140.rem, vw: __o140.vw, vh: __o140.vh, vmin: __o140.vmin, vmax: __o140.vmax, fr: __o140.fr }))(__o81.outline__offset), shadow: __o81.shadow, opacity: __o81.opacity, blur: ((__o141) => ({ px: __o141.px, pct: __o141.pct, em: __o141.em, rem: __o141.rem, vw: __o141.vw, vh: __o141.vh, vmin: __o141.vmin, vmax: __o141.vmax, fr: __o141.fr }))(__o81.blur), brightness: __o81.brightness, contrast: __o81.contrast, grayscale: __o81.grayscale, saturate: __o81.saturate, sepia: __o81.sepia, invert: __o81.invert, hue__rotate: __o81.hue__rotate, backdrop__blur: ((__o142) => ({ px: __o142.px, pct: __o142.pct, em: __o142.em, rem: __o142.rem, vw: __o142.vw, vh: __o142.vh, vmin: __o142.vmin, vmax: __o142.vmax, fr: __o142.fr }))(__o81.backdrop__blur), backdrop__brightness: __o81.backdrop__brightness, backdrop__contrast: __o81.backdrop__contrast, backdrop__grayscale: __o81.backdrop__grayscale, backdrop__saturate: __o81.backdrop__saturate, backdrop__sepia: __o81.backdrop__sepia, backdrop__invert: __o81.backdrop__invert, backdrop__hue__rotate: __o81.backdrop__hue__rotate, blend: __o81.blend, translate__x: ((__o143) => ({ px: __o143.px, pct: __o143.pct, em: __o143.em, rem: __o143.rem, vw: __o143.vw, vh: __o143.vh, vmin: __o143.vmin, vmax: __o143.vmax, fr: __o143.fr }))(__o81.translate__x), translate__y: ((__o144) => ({ px: __o144.px, pct: __o144.pct, em: __o144.em, rem: __o144.rem, vw: __o144.vw, vh: __o144.vh, vmin: __o144.vmin, vmax: __o144.vmax, fr: __o144.fr }))(__o81.translate__y), rotate: __o81.rotate, scale__x: __o81.scale__x, scale__y: __o81.scale__y, skew__x: __o81.skew__x, skew__y: __o81.skew__y, origin__x: ((__o145) => ({ word: __o145.word, len: ((__o146) => ({ px: __o146.px, pct: __o146.pct, em: __o146.em, rem: __o146.rem, vw: __o146.vw, vh: __o146.vh, vmin: __o146.vmin, vmax: __o146.vmax, fr: __o146.fr }))(__o145.len) }))(__o81.origin__x), origin__y: ((__o147) => ({ word: __o147.word, len: ((__o148) => ({ px: __o148.px, pct: __o148.pct, em: __o148.em, rem: __o148.rem, vw: __o148.vw, vh: __o148.vh, vmin: __o148.vmin, vmax: __o148.vmax, fr: __o148.fr }))(__o147.len) }))(__o81.origin__y), cursor: __o81.cursor, interactive: __o81.interactive, selectable: __o81.selectable, image__fit: __o81.image__fit, accent: ((__o149) => ({ r: __o149.r, g: __o149.g, b: __o149.b, a: __o149.a, current: __o149.current, has__dark: __o149.has__dark, dark__r: __o149.dark__r, dark__g: __o149.dark__g, dark__b: __o149.dark__b, dark__a: __o149.dark__a, dark__current: __o149.dark__current }))(__o81.accent), caret: ((__o150) => ({ r: __o150.r, g: __o150.g, b: __o150.b, a: __o150.a, current: __o150.current, has__dark: __o150.has__dark, dark__r: __o150.dark__r, dark__g: __o150.dark__g, dark__b: __o150.dark__b, dark__a: __o150.dark__a, dark__current: __o150.dark__current }))(__o81.caret), scrollbar: __o81.scrollbar, scrollbar__thumb: ((__o151) => ({ r: __o151.r, g: __o151.g, b: __o151.b, a: __o151.a, current: __o151.current, has__dark: __o151.has__dark, dark__r: __o151.dark__r, dark__g: __o151.dark__g, dark__b: __o151.dark__b, dark__a: __o151.dark__a, dark__current: __o151.dark__current }))(__o81.scrollbar__thumb), scrollbar__track: ((__o152) => ({ r: __o152.r, g: __o152.g, b: __o152.b, a: __o152.a, current: __o152.current, has__dark: __o152.has__dark, dark__r: __o152.dark__r, dark__g: __o152.dark__g, dark__b: __o152.dark__b, dark__a: __o152.dark__a, dark__current: __o152.dark__current }))(__o81.scrollbar__track), color: ((__o153) => ({ r: __o153.r, g: __o153.g, b: __o153.b, a: __o153.a, current: __o153.current, has__dark: __o153.has__dark, dark__r: __o153.dark__r, dark__g: __o153.dark__g, dark__b: __o153.dark__b, dark__a: __o153.dark__a, dark__current: __o153.dark__current }))(__o81.color), font: __o81.font, font__size: ((__o154) => ({ px: __o154.px, pct: __o154.pct, em: __o154.em, rem: __o154.rem, vw: __o154.vw, vh: __o154.vh, vmin: __o154.vmin, vmax: __o154.vmax, fr: __o154.fr }))(__o81.font__size), font__weight: __o81.font__weight, italic: __o81.italic, line__height: __o81.line__height, line__height__len: ((__o155) => ({ px: __o155.px, pct: __o155.pct, em: __o155.em, rem: __o155.rem, vw: __o155.vw, vh: __o155.vh, vmin: __o155.vmin, vmax: __o155.vmax, fr: __o155.fr }))(__o81.line__height__len), letter__spacing: ((__o156) => ({ px: __o156.px, pct: __o156.pct, em: __o156.em, rem: __o156.rem, vw: __o156.vw, vh: __o156.vh, vmin: __o156.vmin, vmax: __o156.vmax, fr: __o156.fr }))(__o81.letter__spacing), word__spacing: ((__o157) => ({ px: __o157.px, pct: __o157.pct, em: __o157.em, rem: __o157.rem, vw: __o157.vw, vh: __o157.vh, vmin: __o157.vmin, vmax: __o157.vmax, fr: __o157.fr }))(__o81.word__spacing), text__align: __o81.text__align, decoration: __o81.decoration, decoration__color: ((__o158) => ({ r: __o158.r, g: __o158.g, b: __o158.b, a: __o158.a, current: __o158.current, has__dark: __o158.has__dark, dark__r: __o158.dark__r, dark__g: __o158.dark__g, dark__b: __o158.dark__b, dark__a: __o158.dark__a, dark__current: __o158.dark__current }))(__o81.decoration__color), decoration__style: __o81.decoration__style, decoration__thickness: ((__o159) => ({ word: __o159.word, len: ((__o160) => ({ px: __o160.px, pct: __o160.pct, em: __o160.em, rem: __o160.rem, vw: __o160.vw, vh: __o160.vh, vmin: __o160.vmin, vmax: __o160.vmax, fr: __o160.fr }))(__o159.len) }))(__o81.decoration__thickness), transform__text: __o81.transform__text, wrap__text: __o81.wrap__text, max__lines: __o81.max__lines, ellipsis: __o81.ellipsis, direction: __o81.direction, white__space: __o81.white__space, text__shadow: __o81.text__shadow, font__features: __o81.font__features, transition: __o81.transition, transition__props: __o81.transition__props, tab__size: __o81.tab__size, touch__action: __o81.touch__action }))(base);
@@ -260811,11 +261294,12 @@ function style__decls(s, base, inherited, all, nested) {
         if (style__skip_base(p) || style__shorthand(p) || style__prop_info(p).inherited !== inherited) {
             continue;
         }
-        let v = ((__o161) => ({ items: __o161.items, starts: __o161.starts }))(style_Get(s, p));
-        if (!all && style_Format(p, v) === style_Format(p, style_Get(base, p))) {
+        if (!all && style__same_text(p, s, base)) {
             continue;
         }
+        let v = ((__o161) => ({ items: __o161.items, starts: __o161.starts }))(style_Get(s, p));
         let c = style__ccss(p, v);
+        (() => { const __ref = [v]; const __r = style__free_value(__ref); v = __ref[0]; return __r; })();
         let at = str_IndexOf(c, ";&");
         if (at >= 0) {
             parts.push(__sal_bsub(c, 0, at));
@@ -262011,12 +262495,6 @@ function style__copy_value(v) {
     }
     return out;
 }
-17
-style__drop_value89
-function style__drop_value(v) {
-    v[0].items, undefined;
-    v[0].starts, undefined;
-}
 16
 style__lerp_into5995
 function style__lerp_into(prop, ca, cb, t, out) {
@@ -262068,7 +262546,7 @@ function style__pad_over(v, groups, text, like, blank) {
         base = { items: [], starts: [] };
     }
     let padded = ((__o3) => ({ items: __o3.items, starts: __o3.starts }))(style__pad_shadows(base, groups, text, like));
-    (() => { const __ref = [v[0]]; const __r = style__drop_value(__ref); v[0] = __ref[0]; return __r; })();
+    (() => { const __ref = [v[0]]; const __r = style__free_value(__ref); v[0] = __ref[0]; return __r; })();
     v[0] = ((__o4) => ({ items: __o4.items, starts: __o4.starts }))(padded);
 }
 12
@@ -262129,11 +262607,11 @@ function style_Lerp(prop, a, b, t) {
     let cb = ((__o4) => ({ items: __o4.items, starts: __o4.starts }))(style__canonical(prop, b));
     let out = { items: [], starts: [] };
     if (!(() => { const __ref = [ca]; const __ref2 = [cb]; const __ref3 = [out]; const __r = style__lerp_into(prop, __ref, __ref2, t, __ref3); ca = __ref[0]; cb = __ref2[0]; out = __ref3[0]; return __r; })()) {
-        (() => { const __ref4 = [out]; const __r2 = style__drop_value(__ref4); out = __ref4[0]; return __r2; })();
+        (() => { const __ref4 = [out]; const __r2 = style__free_value(__ref4); out = __ref4[0]; return __r2; })();
         out = ((__o5) => ({ items: __o5.items, starts: __o5.starts }))(style__copy_value(t < 0.5 ? a : b));
     }
-    (() => { const __ref5 = [ca]; const __r3 = style__drop_value(__ref5); ca = __ref5[0]; return __r3; })();
-    (() => { const __ref6 = [cb]; const __r4 = style__drop_value(__ref6); cb = __ref6[0]; return __r4; })();
+    (() => { const __ref5 = [ca]; const __r3 = style__free_value(__ref5); ca = __ref5[0]; return __r3; })();
+    (() => { const __ref6 = [cb]; const __r4 = style__free_value(__ref6); cb = __ref6[0]; return __r4; })();
     return out;
 }
 16
@@ -264116,11 +264594,13 @@ function style_Parse(prop, text, out) {
     return (() => { const __ref = [out[0]]; const __ref2 = [err]; const __r = style__parse_value(prop, text, __ref, __ref2); out[0] = __ref[0]; err = __ref2[0]; return __r; })();
 }
 11
-style_Error303
+style_Error427
 function style_Error(prop, text) {
     let err = "";
     let v = { items: [], starts: [] };
-    if ((() => { const __ref = [v]; const __ref2 = [err]; const __r = style__parse_value(prop, text, __ref, __ref2); v = __ref[0]; err = __ref2[0]; return __r; })()) {
+    let ok = (() => { const __ref = [v]; const __ref2 = [err]; const __r = style__parse_value(prop, text, __ref, __ref2); v = __ref[0]; err = __ref2[0]; return __r; })();
+    (() => { const __ref3 = [v]; const __r2 = style__free_value(__ref3); v = __ref3[0]; return __r2; })();
+    if (ok) {
         return "";
     }
     return err;
@@ -280477,6 +280957,328 @@ function str_Chars(s) {
     }
     return out;
 }
+17
+std/mem/mem.salam0
+1
+01
+512
+mem_HDR_SIZE25
+const mem_HDR_SIZE = 8n;
+14
+mem__md_allocs25
+let mem__md_allocs = 0n;
+13
+mem__md_frees24
+let mem__md_frees = 0n;
+12
+mem__md_live23
+let mem__md_live = 0n;
+12
+mem__md_peak23
+let mem__md_peak = 0n;
+2
+3912
+mem_Allocate75
+function mem_Allocate(size) {
+    return new Uint8Array(__sal_hn(size));
+}
+14
+mem_Reallocate83
+function mem_Reallocate(ptr, size) {
+    return __sal_grow(ptr, __sal_hn(size));
+}
+8
+mem_Free88
+function mem_Free(ptr) {
+    if (ptr === null) {
+        return;
+    }
+    undefined;
+}
+7
+mem_Set139
+function mem_Set(ptr, value, n) {
+    if (ptr === null || (n === 0n)) {
+        return;
+    }
+    __sal_memset(ptr, value, __sal_hn(n));
+}
+8
+mem_Copy135
+function mem_Copy(dst, src, n) {
+    if (dst === src || (n === 0n)) {
+        return;
+    }
+    __sal_memcpy(dst, src, __sal_hn(n));
+}
+11
+mem_MemMove149
+function mem_MemMove(dst, src, n) {
+    if (dst === src || (n === 0n)) {
+        return dst;
+    }
+    return __sal_memcpy(dst, src, __sal_hn(n));
+}
+18
+mem_AllocateZeroed100
+function mem_AllocateZeroed(size) {
+    return new Uint8Array((__sal_hn(size)) * (__sal_hn(1n)));
+}
+15
+mem_OutOfMemory116
+function mem_OutOfMemory() {
+    __sal_out("salam: out of memory", true, true);
+    __salam_unsupported("abort");
+}
+16
+mem_MustAllocate166
+function mem_MustAllocate(size) {
+    let p = new Uint8Array(__sal_hn(size));
+    if (p === null && (size !== 0n)) {
+        mem_OutOfMemory();
+    }
+    return p;
+}
+22
+mem_MustAllocateZeroed166
+function mem_MustAllocateZeroed(size) {
+    let p = mem_AllocateZeroed(size);
+    if (p === null && (size !== 0n)) {
+        mem_OutOfMemory();
+    }
+    return p;
+}
+18
+mem_MustReallocate174
+function mem_MustReallocate(ptr, size) {
+    let p = __sal_grow(ptr, __sal_hn(size));
+    if (p === null && (size !== 0n)) {
+        mem_OutOfMemory();
+    }
+    return p;
+}
+17
+mem_AllocateArray299
+function mem_AllocateArray(count, size) {
+    if ((count === 0n) || (size === 0n)) {
+        return null;
+    }
+    let total = BigInt.asUintN(64, count * size);
+    if ((BigInt.asUintN(64, total / __sal_wnz(count, 0)) !== size)) {
+        return null;
+    }
+    return mem_AllocateZeroed(total);
+}
+14
+mem_AllocCount45
+function mem_AllocCount() {
+    return 0n;
+}
+13
+mem_FreeCount44
+function mem_FreeCount() {
+    return 0n;
+}
+13
+mem_LiveBytes44
+function mem_LiveBytes() {
+    return 0n;
+}
+13
+mem_PeakBytes44
+function mem_PeakBytes() {
+    return 0n;
+}
+14
+mem_IsMemDebug48
+function mem_IsMemDebug() {
+    return false;
+}
+16
+mem_IsAsanActive50
+function mem_IsAsanActive() {
+    return false;
+}
+18
+mem_MemDebugActive85
+function mem_MemDebugActive() {
+    return mem_IsMemDebug() || mem_IsAsanActive();
+}
+14
+mem_CheckLeaks765
+function mem_CheckLeaks() {
+    if (mem_IsAsanActive()) {
+        __sal_out("[salam memcheck] ASAN active - report at exit", true, true);
+    } else if (mem_IsMemDebug()) {
+        __sal_out("[salam memcheck] allocs=", false, true);
+        __sal_out(String(mem_AllocCount()), false, true);
+        __sal_out(" frees=", false, true);
+        __sal_out(String(mem_FreeCount()), false, true);
+        __sal_out(" live=", false, true);
+        __sal_out(String(mem_LiveBytes()), false, true);
+        __sal_out(" peak=", false, true);
+        __sal_out(String(mem_PeakBytes()), true, true);
+        if ((mem_LiveBytes() > 0n)) {
+            __sal_out("[WARNING] leak bytes=", false, true);
+            __sal_out(String(mem_LiveBytes()), true, true);
+        }
+    }
+}
+12
+__salz_Arena73
+function __salz_Arena() {
+    return { buf: null, cap: 0n, used: 0n };
+}
+11
+mem__align8175
+function mem__align8(size) {
+    let rem = size % 8n;
+    if ((rem === 0n)) {
+        return size;
+    }
+    return BigInt.asUintN(64, size + BigInt.asUintN(64, 8n - rem));
+}
+12
+mem_NewArena117
+function mem_NewArena(capacity) {
+    return { buf: new Uint8Array(__sal_hn(capacity)), cap: capacity, used: 0n };
+}
+14
+mem_ArenaAlloc364
+function mem_ArenaAlloc(a, size) {
+    if (a[0].buf === null || (size === 0n)) {
+        return null;
+    }
+    let aligned = mem__align8(size);
+    if ((BigInt.asUintN(64, a[0].used + aligned) > a[0].cap)) {
+        return null;
+    }
+    let p = __sal_ptradd(a[0].buf, Number(a[0].used));
+    a[0].used = BigInt.asUintN(64, a[0].used + aligned);
+    return p;
+}
+20
+mem_ArenaAllocZeroed233
+function mem_ArenaAllocZeroed(a, size) {
+    let p = (() => { const __ref = [a[0]]; const __r = mem_ArenaAlloc(__ref, size); a[0] = __ref[0]; return __r; })();
+    if (p !== null) {
+        mem_Set(p, 0, size);
+    }
+    return p;
+}
+14
+mem_ArenaReset51
+function mem_ArenaReset(a) {
+    a[0].used = 0n;
+}
+13
+mem_ArenaFree114
+function mem_ArenaFree(a) {
+    mem_Free(a[0].buf);
+    a[0].buf = null;
+    a[0].cap = 0n;
+    a[0].used = 0n;
+}
+13
+mem_ArenaUsed52
+function mem_ArenaUsed(a) {
+    return a[0].used;
+}
+17
+mem_ArenaCapacity55
+function mem_ArenaCapacity(a) {
+    return a[0].cap;
+}
+18
+mem_ArenaRemaining88
+function mem_ArenaRemaining(a) {
+    return BigInt.asUintN(64, a[0].cap - a[0].used);
+}
+11
+__salz_Pool109
+function __salz_Pool() {
+    return { block__size: 0n, block__count: 0n, blocks: null, free__list: null };
+}
+14
+mem__pool_next89
+function mem__pool_next(block) {
+    let p = __sal_parr(block, 8, 7);
+    return p[0];
+}
+18
+mem__pool_set_next109
+function mem__pool_set_next(block, next) {
+    let p = __sal_parr(block, 8, 7);
+    p[0] = __sal_hb(next);
+}
+11
+mem_NewPool1070
+function mem_NewPool(block_size, block_count) {
+    let bs = block_size;
+    if ((bs < 8n)) {
+        bs = 8n;
+    }
+    let rem = bs % 8n;
+    if ((rem !== 0n)) {
+        bs = BigInt.asUintN(64, bs + BigInt.asUintN(64, 8n - rem));
+    }
+    if ((block_count === 0n)) {
+        return { block__size: bs, block__count: 0n, blocks: null, free__list: null };
+    }
+    let total = BigInt.asUintN(64, bs * block_count);
+    let buf = new Uint8Array(__sal_hn(total));
+    if (buf === null) {
+        return { block__size: bs, block__count: 0n, blocks: null, free__list: null };
+    }
+    let i = 0n;
+    while ((i < block_count)) {
+        let addr = __sal_ptradd(buf, Number(BigInt.asUintN(64, i * bs)));
+        let next = null;
+        if ((BigInt.asUintN(64, i + 1n) < block_count)) {
+            next = __sal_ptradd(buf, Number(BigInt.asUintN(64, BigInt.asUintN(64, i + 1n) * bs)));
+        }
+        mem__pool_set_next(addr, next);
+        i = BigInt.asUintN(64, i + 1n);
+    }
+    return { block__size: bs, block__count: block_count, blocks: buf, free__list: buf };
+}
+13
+mem_PoolAlloc186
+function mem_PoolAlloc(p) {
+    if (p[0].free__list === null) {
+        return null;
+    }
+    let head = p[0].free__list;
+    p[0].free__list = mem__pool_next(head);
+    return head;
+}
+12
+mem_PoolFree153
+function mem_PoolFree(p, ptr) {
+    if (ptr === null) {
+        return;
+    }
+    mem__pool_set_next(ptr, p[0].free__list);
+    p[0].free__list = ptr;
+}
+17
+mem_PoolBlockSize63
+function mem_PoolBlockSize(p) {
+    return p[0].block__size;
+}
+16
+mem_PoolCapacity63
+function mem_PoolCapacity(p) {
+    return p[0].block__count;
+}
+15
+mem_PoolDestroy139
+function mem_PoolDestroy(p) {
+    mem_Free(p[0].blocks);
+    p[0].blocks = null;
+    p[0].free__list = null;
+    p[0].block__count = 0n;
+}
 19
 std/math/math.salam0
 1
@@ -280951,328 +281753,6 @@ function math_MaxF32(a, b) {
         return a;
     }
     return b;
-}
-17
-std/mem/mem.salam0
-1
-01
-512
-mem_HDR_SIZE25
-const mem_HDR_SIZE = 8n;
-14
-mem__md_allocs25
-let mem__md_allocs = 0n;
-13
-mem__md_frees24
-let mem__md_frees = 0n;
-12
-mem__md_live23
-let mem__md_live = 0n;
-12
-mem__md_peak23
-let mem__md_peak = 0n;
-2
-3912
-mem_Allocate75
-function mem_Allocate(size) {
-    return new Uint8Array(__sal_hn(size));
-}
-14
-mem_Reallocate83
-function mem_Reallocate(ptr, size) {
-    return __sal_grow(ptr, __sal_hn(size));
-}
-8
-mem_Free88
-function mem_Free(ptr) {
-    if (ptr === null) {
-        return;
-    }
-    undefined;
-}
-7
-mem_Set139
-function mem_Set(ptr, value, n) {
-    if (ptr === null || (n === 0n)) {
-        return;
-    }
-    __sal_memset(ptr, value, __sal_hn(n));
-}
-8
-mem_Copy135
-function mem_Copy(dst, src, n) {
-    if (dst === src || (n === 0n)) {
-        return;
-    }
-    __sal_memcpy(dst, src, __sal_hn(n));
-}
-11
-mem_MemMove149
-function mem_MemMove(dst, src, n) {
-    if (dst === src || (n === 0n)) {
-        return dst;
-    }
-    return __sal_memcpy(dst, src, __sal_hn(n));
-}
-18
-mem_AllocateZeroed100
-function mem_AllocateZeroed(size) {
-    return new Uint8Array((__sal_hn(size)) * (__sal_hn(1n)));
-}
-15
-mem_OutOfMemory116
-function mem_OutOfMemory() {
-    __sal_out("salam: out of memory", true, true);
-    __salam_unsupported("abort");
-}
-16
-mem_MustAllocate166
-function mem_MustAllocate(size) {
-    let p = new Uint8Array(__sal_hn(size));
-    if (p === null && (size !== 0n)) {
-        mem_OutOfMemory();
-    }
-    return p;
-}
-22
-mem_MustAllocateZeroed166
-function mem_MustAllocateZeroed(size) {
-    let p = mem_AllocateZeroed(size);
-    if (p === null && (size !== 0n)) {
-        mem_OutOfMemory();
-    }
-    return p;
-}
-18
-mem_MustReallocate174
-function mem_MustReallocate(ptr, size) {
-    let p = __sal_grow(ptr, __sal_hn(size));
-    if (p === null && (size !== 0n)) {
-        mem_OutOfMemory();
-    }
-    return p;
-}
-17
-mem_AllocateArray299
-function mem_AllocateArray(count, size) {
-    if ((count === 0n) || (size === 0n)) {
-        return null;
-    }
-    let total = BigInt.asUintN(64, count * size);
-    if ((BigInt.asUintN(64, total / __sal_wnz(count, 0)) !== size)) {
-        return null;
-    }
-    return mem_AllocateZeroed(total);
-}
-14
-mem_AllocCount45
-function mem_AllocCount() {
-    return 0n;
-}
-13
-mem_FreeCount44
-function mem_FreeCount() {
-    return 0n;
-}
-13
-mem_LiveBytes44
-function mem_LiveBytes() {
-    return 0n;
-}
-13
-mem_PeakBytes44
-function mem_PeakBytes() {
-    return 0n;
-}
-14
-mem_IsMemDebug48
-function mem_IsMemDebug() {
-    return false;
-}
-16
-mem_IsAsanActive50
-function mem_IsAsanActive() {
-    return false;
-}
-18
-mem_MemDebugActive85
-function mem_MemDebugActive() {
-    return mem_IsMemDebug() || mem_IsAsanActive();
-}
-14
-mem_CheckLeaks765
-function mem_CheckLeaks() {
-    if (mem_IsAsanActive()) {
-        __sal_out("[salam memcheck] ASAN active - report at exit", true, true);
-    } else if (mem_IsMemDebug()) {
-        __sal_out("[salam memcheck] allocs=", false, true);
-        __sal_out(String(mem_AllocCount()), false, true);
-        __sal_out(" frees=", false, true);
-        __sal_out(String(mem_FreeCount()), false, true);
-        __sal_out(" live=", false, true);
-        __sal_out(String(mem_LiveBytes()), false, true);
-        __sal_out(" peak=", false, true);
-        __sal_out(String(mem_PeakBytes()), true, true);
-        if ((mem_LiveBytes() > 0n)) {
-            __sal_out("[WARNING] leak bytes=", false, true);
-            __sal_out(String(mem_LiveBytes()), true, true);
-        }
-    }
-}
-12
-__salz_Arena73
-function __salz_Arena() {
-    return { buf: null, cap: 0n, used: 0n };
-}
-11
-mem__align8175
-function mem__align8(size) {
-    let rem = size % 8n;
-    if ((rem === 0n)) {
-        return size;
-    }
-    return BigInt.asUintN(64, size + BigInt.asUintN(64, 8n - rem));
-}
-12
-mem_NewArena117
-function mem_NewArena(capacity) {
-    return { buf: new Uint8Array(__sal_hn(capacity)), cap: capacity, used: 0n };
-}
-14
-mem_ArenaAlloc364
-function mem_ArenaAlloc(a, size) {
-    if (a[0].buf === null || (size === 0n)) {
-        return null;
-    }
-    let aligned = mem__align8(size);
-    if ((BigInt.asUintN(64, a[0].used + aligned) > a[0].cap)) {
-        return null;
-    }
-    let p = __sal_ptradd(a[0].buf, Number(a[0].used));
-    a[0].used = BigInt.asUintN(64, a[0].used + aligned);
-    return p;
-}
-20
-mem_ArenaAllocZeroed233
-function mem_ArenaAllocZeroed(a, size) {
-    let p = (() => { const __ref = [a[0]]; const __r = mem_ArenaAlloc(__ref, size); a[0] = __ref[0]; return __r; })();
-    if (p !== null) {
-        mem_Set(p, 0, size);
-    }
-    return p;
-}
-14
-mem_ArenaReset51
-function mem_ArenaReset(a) {
-    a[0].used = 0n;
-}
-13
-mem_ArenaFree114
-function mem_ArenaFree(a) {
-    mem_Free(a[0].buf);
-    a[0].buf = null;
-    a[0].cap = 0n;
-    a[0].used = 0n;
-}
-13
-mem_ArenaUsed52
-function mem_ArenaUsed(a) {
-    return a[0].used;
-}
-17
-mem_ArenaCapacity55
-function mem_ArenaCapacity(a) {
-    return a[0].cap;
-}
-18
-mem_ArenaRemaining88
-function mem_ArenaRemaining(a) {
-    return BigInt.asUintN(64, a[0].cap - a[0].used);
-}
-11
-__salz_Pool109
-function __salz_Pool() {
-    return { block__size: 0n, block__count: 0n, blocks: null, free__list: null };
-}
-14
-mem__pool_next89
-function mem__pool_next(block) {
-    let p = __sal_parr(block, 8, 7);
-    return p[0];
-}
-18
-mem__pool_set_next109
-function mem__pool_set_next(block, next) {
-    let p = __sal_parr(block, 8, 7);
-    p[0] = __sal_hb(next);
-}
-11
-mem_NewPool1070
-function mem_NewPool(block_size, block_count) {
-    let bs = block_size;
-    if ((bs < 8n)) {
-        bs = 8n;
-    }
-    let rem = bs % 8n;
-    if ((rem !== 0n)) {
-        bs = BigInt.asUintN(64, bs + BigInt.asUintN(64, 8n - rem));
-    }
-    if ((block_count === 0n)) {
-        return { block__size: bs, block__count: 0n, blocks: null, free__list: null };
-    }
-    let total = BigInt.asUintN(64, bs * block_count);
-    let buf = new Uint8Array(__sal_hn(total));
-    if (buf === null) {
-        return { block__size: bs, block__count: 0n, blocks: null, free__list: null };
-    }
-    let i = 0n;
-    while ((i < block_count)) {
-        let addr = __sal_ptradd(buf, Number(BigInt.asUintN(64, i * bs)));
-        let next = null;
-        if ((BigInt.asUintN(64, i + 1n) < block_count)) {
-            next = __sal_ptradd(buf, Number(BigInt.asUintN(64, BigInt.asUintN(64, i + 1n) * bs)));
-        }
-        mem__pool_set_next(addr, next);
-        i = BigInt.asUintN(64, i + 1n);
-    }
-    return { block__size: bs, block__count: block_count, blocks: buf, free__list: buf };
-}
-13
-mem_PoolAlloc186
-function mem_PoolAlloc(p) {
-    if (p[0].free__list === null) {
-        return null;
-    }
-    let head = p[0].free__list;
-    p[0].free__list = mem__pool_next(head);
-    return head;
-}
-12
-mem_PoolFree153
-function mem_PoolFree(p, ptr) {
-    if (ptr === null) {
-        return;
-    }
-    mem__pool_set_next(ptr, p[0].free__list);
-    p[0].free__list = ptr;
-}
-17
-mem_PoolBlockSize63
-function mem_PoolBlockSize(p) {
-    return p[0].block__size;
-}
-16
-mem_PoolCapacity63
-function mem_PoolCapacity(p) {
-    return p[0].block__count;
-}
-15
-mem_PoolDestroy139
-function mem_PoolDestroy(p) {
-    mem_Free(p[0].blocks);
-    p[0].blocks = null;
-    p[0].free__list = null;
-    p[0].block__count = 0n;
 }
 21
 std/image/image.salam19
@@ -375213,6 +375693,27 @@ i++
 end
 ret out
 end
+if SALAM_JS:
+func _cut(v: Vector<str>, keep: int): Vector<str>:
+ret _take(v, keep)
+end
+else:
+func _cut(v: Vector<str>, keep: int): Vector<str>:
+mut out := v
+if keep >= out.Cap():
+out = Vector {} as Vector<str>
+out.Reserve(keep < 1000000000 ? keep * 2 + 4 : keep + 1)
+repeat keep in i:
+out.Push(v.Get(i))
+end
+ret out
+end
+until out.Len() > keep:
+_gone := out.Pop()
+end
+ret out
+end
+end
 func _named(seg: str, name: str): bool:
 pn := _param_name(seg)
 hit := str.Equals(pn, name)
@@ -375674,7 +376175,14 @@ end
 @en "Push"
 @fa "افزودن"
 pub func Push(h &: History, path: str):
-h.entries = _take(h.entries, h.index + 1)
+mut keep := h.index + 1
+if keep > h.entries.Len():
+keep = h.entries.Len()
+end
+if keep < 0:
+keep = 0
+end
+h.entries = _cut(h.entries, keep)
 h.entries.Push(path)
 h.index = h.entries.Len() - 1
 end
@@ -503895,6 +504403,8 @@ if not style.Parse(prop, text, v):
 ret
 end
 css := style.Css(prop, v)
+v.items.Free()
+v.starts.Free()
 if str.Len(css) == 0:
 ret
 end

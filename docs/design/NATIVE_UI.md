@@ -64,6 +64,26 @@ runtime renders the page. These calls work there against the DOM:
 - `Invalidate`, which renders every region again.
 - `WindowVisible`, which is true while the browser tab is visible.
 
+String ownership in a native window:
+
+- The strings of the event being handled belong to the engine. They are freed
+  when the next event is dispatched, unless the program asked for them.
+- `CurrentEvent` gives the `value` and `text` of the event to the program. The
+  engine never frees them after that, so they can be kept for any length of time.
+  `target` and `key` are never freed.
+  Calling it while the user types in a large text area keeps a copy of the
+  text each time; `bind` on a variable that is only read avoids that.
+- A handler written as `(v: str)` receives its own copy and may keep it. That
+  copy is not freed by the engine.
+- `bind` on a plain variable replaces the string on every input. When the whole
+  program only reads that variable to build other strings, compare it, print it
+  or take its `Len`, the older strings are freed. Any other use (assigning it to
+  something else, passing it to a function, showing it as `content = name`, a
+  second declaration with the same name, or a program that includes other files)
+  keeps every string alive, so nothing can dangle. A computed page value such
+  as `content = "Hello " + name` still keeps one string each time its region
+  is rendered again.
+
 A web build follows a window in these cases:
 
 - A `details` or `dialog` element keeps the state the user or the code gave it

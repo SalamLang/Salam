@@ -28,9 +28,9 @@ import java.io.File;
 import java.nio.charset.StandardCharsets;
 
 /**
- * Runs a Salam file or project with {@code salam run}, {@code build}, {@code check} or {@code
- * exec}, or its tests with {@code salam test}, whose results fill the IDE's test tree. A platform
- * adds {@code --platform=} to run and build.
+ * Runs a Salam file or project with {@code salam run}, {@code build} or {@code check}, interprets it
+ * with {@code salam run --generator=vm}, or runs its tests with {@code salam test}, whose results
+ * fill the IDE's test tree. A platform adds {@code --platform=} to run and build.
  */
 public final class SalamRunConfiguration
     extends RunConfigurationBase<SalamRunConfigurationOptions> {
@@ -93,9 +93,12 @@ public final class SalamRunConfiguration
     getOptions().setPlatform(value);
   }
 
-  static final String[] COMMANDS = {"run", "build", "check", "exec", "test"};
+  static final String[] COMMANDS = {"run", "build", "check", "interpret", "test"};
 
   static String normalCommand(String command) {
+    if ("exec".equals(command)) {
+      return "interpret";
+    }
     for (String known : COMMANDS) {
       if (known.equals(command)) {
         return command;
@@ -126,7 +129,12 @@ public final class SalamRunConfiguration
 
   GeneralCommandLine commandLine() {
     String command = normalCommand(getCommand());
-    GeneralCommandLine line = new GeneralCommandLine(SalamExecutable.find(), command, getFile());
+    boolean interpret = "interpret".equals(command);
+    String verb = interpret ? "run" : command;
+    GeneralCommandLine line = new GeneralCommandLine(SalamExecutable.find(), verb, getFile());
+    if (interpret) {
+      line.addParameter("--generator=vm");
+    }
     if ("test".equals(command)) {
       line.addParameter("--format=teamcity");
       String test = getTestName();
@@ -140,7 +148,7 @@ public final class SalamRunConfiguration
     }
     String args = getArguments();
     if (args != null && !args.isBlank() && !"test".equals(command)) {
-      if ("run".equals(command)) {
+      if ("run".equals(verb)) {
         line.addParameter("--");
       }
       line.addParameters(ParametersList.parse(args));

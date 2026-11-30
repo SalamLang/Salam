@@ -50,20 +50,20 @@ its full path.
 
 ## Commands
 
-| Command                                        | What it does                                                |
-| ---------------------------------------------- | ----------------------------------------------------------- |
-| `:SalamRun`                                    | Run the buffer (`salam exec`), or the project (`salam run`) |
-| `:SalamBuild`                                  | `salam build`, errors in the quickfix list                  |
-| `:SalamNew [dir]`                              | Run the `salam init` wizard in a terminal                   |
-| `:SalamPlatform [name]`                        | Choose the platform for `:SalamRun` and `:SalamBuild`       |
-| `:SalamGotoBlock`                              | Jump to the enclosing block (a count goes further up)       |
-| `:SalamBlocks`                                 | Pick one of the enclosing blocks to jump to                 |
-| `:SalamBlockChain`                             | Echo the chain of enclosing blocks                          |
-| `:SalamCheck`                                  | Type-check without running, into the quickfix list          |
-| `:SalamFmt`                                    | Reformat the buffer, keeping undo and the cursor            |
-| `:SalamFmtCheck`                               | Report whether the file is already formatted                |
-| `:SalamTokens` / `:SalamAst` / `:SalamSymbols` | Open the compiler's XML dumps                               |
-| `:SalamVersion`                                | Echo the compiler version                                   |
+| Command                                        | What it does                                            |
+| ---------------------------------------------- | ------------------------------------------------------- |
+| `:SalamRun`                                    | Compile and run the buffer or the project (`salam run`) |
+| `:SalamBuild`                                  | `salam build`, errors in the quickfix list              |
+| `:SalamNew [dir]`                              | Run the `salam init` wizard in a terminal               |
+| `:SalamPlatform [name]`                        | Choose the platform for `:SalamRun` and `:SalamBuild`   |
+| `:SalamGotoBlock`                              | Jump to the enclosing block (a count goes further up)   |
+| `:SalamBlocks`                                 | Pick one of the enclosing blocks to jump to             |
+| `:SalamBlockChain`                             | Echo the chain of enclosing blocks                      |
+| `:SalamCheck`                                  | Type-check without running, into the quickfix list      |
+| `:SalamFmt`                                    | Reformat the buffer, keeping undo and the cursor        |
+| `:SalamFmtCheck`                               | Report whether the file is already formatted            |
+| `:SalamTokens` / `:SalamAst` / `:SalamSymbols` | Open the compiler's XML dumps                           |
+| `:SalamVersion`                                | Echo the compiler version                               |
 
 ## Projects and platforms
 
@@ -80,9 +80,10 @@ per project and added as `--platform=NAME`:
 :SalamPlatform auto      " follow salam.toml again
 ```
 
-Outside a project `:SalamRun` keeps using `salam exec` until a platform is
-chosen, then it runs `salam run FILE --platform=NAME`. `all` and `js` only
-apply to builds.
+Outside a project `:SalamRun` runs `salam run FILE`, with
+`--platform=NAME` once a platform is chosen. `all` and `js` only apply to
+builds. To interpret instead of compiling, set `g:salam_generator` to `vm`
+(or `tree`); this needs Salam 0.7.4 or newer.
 
 ## Block chain
 
@@ -108,7 +109,7 @@ block. `let g:salam_no_mappings = 1` turns them off.
 ```vim
 let g:salam_compiler       = 'salam'
 let g:salam_lang           = 'auto'    " auto | en | fa
-let g:salam_run_command    = 'exec'    " exec | run
+let g:salam_generator      = 'auto'    " auto | native | llvm | c | vm | tree
 let g:salam_format_indent  = '4'       " tab, or 1-16
 let g:salam_format_on_save = 0
 let g:salam_check_on_save  = 0
@@ -171,7 +172,7 @@ let g:ale_salam_options = ''
 and rerun it from the repository root:
 
 ```sh
-salam exec extensions/tools/gen_syntaxes.salam
+salam run --generator=vm extensions/tools/gen_syntaxes.salam
 ```
 
 The keyword lists come from `compiler/langpack.salam` and

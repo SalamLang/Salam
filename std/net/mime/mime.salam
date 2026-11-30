@@ -96,6 +96,9 @@ pub struct MultipartParts:
     @en "items"
     @fa "اقلام"
     pub items: Vector<MultipartPart> = Vector {}
+    @en "owned"
+    @fa "رشته های متعلق"
+    pub owned: Vector<i64> = Vector {}
 end
 
 @en "MultipartWriter"
@@ -151,42 +154,39 @@ func _mem_find(hay: void*, hay_len: int, needle: void*, needle_len: int, start: 
     ret -1
 end
 
-func _ltrim(s: str): str:
-    mut a := 0
-    n := s.Len()
-    until a < n:
-        c := s.Substr(a, 1)
-        if c == " " or c == "\t":
-            a++
-        else:
-            ret s.Substr(a, n - a)
-        end
-    end
-    ret ""
+func _is_pad(c: int, tail: bool): bool:
+    if c == 32 or c == 9: ret true end
+    ret tail and (c == 13 or c == 10)
 end
 
-func _rtrim(s: str): str:
-    mut b := s.Len()
-    until b > 0:
-        c := s.Substr(b - 1, 1)
-        if c == " " or c == "\t" or c == "\r" or c == "\n":
-            b--
-        else:
-            ret s.Substr(0, b)
-        end
+func _strip_span(s: str, from: int, n: int): str:
+    p := s as u8 *
+    mut a := from
+    mut b := from + n
+    until a < b and _is_pad(p[a] as int, false):
+        a++
     end
-    ret ""
+    until b > a and _is_pad(p[b - 1] as int, true):
+        b--
+    end
+    ret s.Substr(a, b - a)
 end
 
-func _strip(s: str): str:
-    ret _rtrim(_ltrim(s))
+func _unquoted_span(s: str, from: int, n: int): str:
+    v := _strip_span(s, from, n)
+    if v.Len() >= 2 and v.StartsWith("\"") and v.EndsWith("\""):
+        inner := v.Substr(1, v.Len() - 2)
+        mem.Free(v as void*)
+        ret inner
+    end
+    ret v
 end
 
-func _unquote(s: str): str:
-    if s.Len() >= 2 and s.StartsWith("\"") and s.EndsWith("\""):
-        ret s.Substr(1, s.Len() - 2)
+func _free_strs(v &: Vector<str>):
+    repeat v.Len() in i:
+        mem.Free(v.Get(i) as void*)
     end
-    ret s
+    v.Free()
 end
 
 func _header_value(headers: MultipartHeaders, key: str): str:
@@ -205,12 +205,12 @@ end
 func _cd_quoted_param(cd: str, key: str): str:
     needle := key + "=\""
     idx := cd.Find(needle)
-    if idx < 0: ret "" end
     start := idx + needle.Len()
-    rest := cd.Substr(start, cd.Len() - start)
-    close := rest.Find("\"")
-    if close < 0: ret "" end
-    ret rest.Substr(0, close)
+    mem.Free(needle as void*)
+    if idx < 0: ret str.Clone("") end
+    close := str.IndexFrom(cd, "\"", start)
+    if close < 0: ret str.Clone("") end
+    ret cd.Substr(start, close - start)
 end
 
 func _write_part_header(w &: MultipartWriter, disposition: str, content_type: str):
@@ -342,20 +342,24 @@ end
 @fa "تجزیه نوع محتوا"
 pub func ParseContentType(header: str): ContentType:
     mut out := ContentType {}
-    parts := str.Split(header, ";")
+    mut parts := str.Split(header, ";")
     if parts.Len() == 0: ret out end
-    out.media_type = _strip(parts.Get(0))
+    first := parts.Get(0)
+    out.media_type = _strip_span(first, 0, first.Len())
     mut i := 1
     until i < parts.Len():
-        piece := _strip(parts.Get(i))
+        raw := parts.Get(i)
+        piece := _strip_span(raw, 0, raw.Len())
         eq_at := piece.Find("=")
         if eq_at >= 0:
-            k := _strip(piece.Substr(0, eq_at))
-            v := _unquote(_strip(piece.Substr(eq_at + 1, piece.Len() - eq_at - 1)))
+            k := _strip_span(piece, 0, eq_at)
+            v := _unquoted_span(piece, eq_at + 1, piece.Len() - eq_at - 1)
             out.params.items.Push(ContentTypeParam { key = k, value = v })
         end
+        mem.Free(piece as void*)
         i++
     end
+    _free_strs(parts)
     ret out
 end
 
@@ -381,6 +385,7 @@ pub func ParseMultipart(data: void*, n: int, boundary: str): MultipartParts:
     delim := "--" + boundary
     dbytes := delim as void*
     dlen := delim.Len()
+    defer mem.Free(delim as void*)
     mut pos := _mem_find(data, n, dbytes, dlen, 0)
     if pos < 0: ret out end
     pos += dlen
@@ -415,14 +420,16 @@ pub func ParseMultipart(data: void*, n: int, boundary: str): MultipartParts:
 
         header_text := _bytes_to_str((data as i64 + header_start) as void*, sep - header_start)
         mut part := MultipartPart {}
-        lines := str.Split(header_text, "\r\n")
+        mut lines := str.Split(header_text, "\r\n")
         mut li := 0
         until li < lines.Len():
             line := lines.Get(li)
             colon := line.Find(":")
             if colon >= 0:
-                hk := _strip(line.Substr(0, colon))
-                hv := _strip(line.Substr(colon + 1, line.Len() - colon - 1))
+                hk := _strip_span(line, 0, colon)
+                hv := _strip_span(line, colon + 1, line.Len() - colon - 1)
+                out.owned.Push((hk as void*) as i64)
+                out.owned.Push((hv as void*) as i64)
                 part.headers.items.Push(MultipartHeader { key = hk, value = hv })
             end
             li++
@@ -430,7 +437,12 @@ pub func ParseMultipart(data: void*, n: int, boundary: str): MultipartParts:
         cd := _header_value(part.headers, "Content-Disposition")
         part.name = _cd_quoted_param(cd, "name")
         part.filename = _cd_quoted_param(cd, "filename")
-        part.content_type = _header_value(part.headers, "Content-Type")
+        part.content_type = str.Clone(_header_value(part.headers, "Content-Type"))
+        out.owned.Push((part.name as void*) as i64)
+        out.owned.Push((part.filename as void*) as i64)
+        out.owned.Push((part.content_type as void*) as i64)
+        _free_strs(lines)
+        mem.Free(header_text as void*)
 
         body_start := sep + 4
         mut body_end := next_boundary
@@ -466,9 +478,9 @@ end
 @fa "مقدار بخش"
 pub func PartValue(parts: MultipartParts, name: str): str:
     i := PartIndex(parts, name)
-    if i < 0: ret "" end
+    if i < 0: ret str.Clone("") end
     b := parts.items.Get(i).body
-    if b.len == 0: ret "" end
+    if b.len == 0: ret str.Clone("") end
     ret _bytes_to_str(b.data, b.len)
 end
 
@@ -480,9 +492,14 @@ pub func FreeMultipart(parts &: MultipartParts):
     until i < n:
         mut part := parts.items.Get(i)
         compress.BufFree(part.body)
+        part.headers.items.Free()
         i++
     end
     parts.items.Free()
+    repeat parts.owned.Len() in k:
+        mem.Free(parts.owned.Get(k) as void*)
+    end
+    parts.owned.Free()
 end
 
 @en "NewMultipartWriter"

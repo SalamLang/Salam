@@ -668,6 +668,16 @@ func _parse_http(ctx: i64, req: str, req_len: int):
     end
 end
 
+func _free_content_type(ct &: mime.ContentType):
+    repeat ct.params.items.Len() in i:
+        p := ct.params.items.Get(i)
+        mem.Free(p.key as void *)
+        mem.Free(p.value as void *)
+    end
+    ct.params.items.Free()
+    mem.Free(ct.media_type as void *)
+end
+
 func _server_header(hide: bool): str:
     if hide: ret "Salam" end
     ret "Salam/".Concat(SERVER_VERSION)
@@ -1223,66 +1233,77 @@ func _safe_static_path(root: str, rel: str): str:
 end
 
 func _static_dir_redirect(ctx: i64, path: str):
-    mut loc := path.Concat("/")
+    mut loc := str.NewBuilder()
+    defer str.BufFree(loc)
+    str.BufAppend(loc, path)
+    str.BufAppend(loc, "/")
     q := salam_ctx_get(ctx, 2)
     if q.Len() > 0:
-        loc = loc.Concat("?").Concat(q)
+        str.BufAppend(loc, "?")
+        str.BufAppend(loc, q)
     end
     salam_ctx_set_status(ctx, 301)
-    salam_ctx_kv_add(ctx, 2, "Location", _ctx_own(ctx, loc))
+    salam_ctx_kv_add(ctx, 2, "Location", _ctx_own(ctx, str.BufStr(loc)))
     salam_ctx_set(ctx, 4, "text/plain; charset=utf-8")
     salam_ctx_set(ctx, 5, "301 Moved Permanently")
 end
 
+func _listing_row(rows &: str.StringBuilder, name: str, tail: str):
+    href := encoding.URLEncode(name)
+    shown := _html_escape(name)
+    str.BufAppend(rows, `<li><a href="`)
+    str.BufAppend(rows, href)
+    str.BufAppend(rows, tail)
+    str.BufAppend(rows, `">`)
+    str.BufAppend(rows, shown)
+    str.BufAppend(rows, tail)
+    str.BufAppend(rows, "</a></li>\n")
+    mem.Free(href as void *)
+    mem.Free(shown as void *)
+end
+
 func _dir_listing_html(url_path: str, disk_path: str): str:
-    names := os.ListDir(disk_path)
-    defer names.Free()
+    mut names := os.ListDir(disk_path)
     mut dirs := Vector {} as Vector<str>
     defer dirs.Free()
     mut files := Vector {} as Vector<str>
     defer files.Free()
     repeat names.Len() in i:
         name := names.Get(i)
-        if os.IsDir(filepath.Join(disk_path, name)):
+        full := filepath.Join(disk_path, name)
+        if os.IsDir(full):
             dirs.Push(name)
         else:
             files.Push(name)
         end
+        mem.Free(full as void *)
     end
     _insertion_sort_strs(dirs)
     _insertion_sort_strs(files)
-    mut rows := str.NewBuilder()
-    defer str.BufFree(rows)
+    title := _html_escape(url_path)
+    mut out := str.NewBuilder()
+    defer str.BufFree(out)
+    str.BufAppend(out, "<!doctype html>\n<html><head><meta charset=\"utf-8\"><title>Index of ")
+    str.BufAppend(out, title)
+    str.BufAppend(out, "</title></head><body>\n<h1>Index of ")
+    str.BufAppend(out, title)
+    str.BufAppend(out, "</h1>\n<ul>\n")
+    mem.Free(title as void *)
     if url_path != "/":
-        str.BufAppend(rows, "<li><a href=\"../\">../</a></li>\n")
+        str.BufAppend(out, "<li><a href=\"../\">../</a></li>\n")
     end
     repeat dirs.Len() in i:
-        name := dirs.Get(i)
-        href := encoding.URLEncode(name)
-        str.BufAppend(rows, `<li><a href="`)
-        str.BufAppend(rows, href)
-        str.BufAppend(rows, `/">`)
-        str.BufAppend(rows, _html_escape(name))
-        str.BufAppend(rows, "/</a></li>\n")
+        _listing_row(out, dirs.Get(i), "/")
     end
     repeat files.Len() in i:
-        name := files.Get(i)
-        href := encoding.URLEncode(name)
-        str.BufAppend(rows, `<li><a href="`)
-        str.BufAppend(rows, href)
-        str.BufAppend(rows, `">`)
-        str.BufAppend(rows, _html_escape(name))
-        str.BufAppend(rows, "</a></li>\n")
+        _listing_row(out, files.Get(i), "")
     end
-    title := _html_escape(url_path)
-    mut out := "<!doctype html>\n<html><head><meta charset=\"utf-8\"><title>Index of "
-    out = out.Concat(title)
-    out = out.Concat("</title></head><body>\n<h1>Index of ")
-    out = out.Concat(title)
-    out = out.Concat("</h1>\n<ul>\n")
-    out = out.Concat(str.BufStr(rows))
-    out = out.Concat("</ul>\n</body></html>\n")
-    ret out
+    str.BufAppend(out, "</ul>\n</body></html>\n")
+    repeat names.Len() in i:
+        mem.Free(names.Get(i) as void *)
+    end
+    names.Free()
+    ret str.BufStr(out)
 end
 
 func _insertion_sort_strs(v &: Vector<str>):

@@ -123,13 +123,15 @@ func _time_claim(payload: str, key: str, dup &: str): i64 throw:
     if not _numeric_raw(raw):
         throw _bad_claim("claim is not a number", key)
     end
-    ret _raw_to_i64(raw)
+    value := _raw_to_i64(raw)
+    mem.Free(raw as void*)
+    ret value
 end
 
 func _read_claims(payload: str, c &: Claims, dup &: str) throw:
-    c.iss = _raw_to_str(_once(payload, "iss", dup))
-    c.sub = _raw_to_str(_once(payload, "sub", dup))
-    c.jti = _raw_to_str(_once(payload, "jti", dup))
+    c.iss = _take_str(_once(payload, "iss", dup))
+    c.sub = _take_str(_once(payload, "sub", dup))
+    c.jti = _take_str(_once(payload, "jti", dup))
     aud := _once(payload, "aud", dup)
     if aud.Len() > 0:
         c.aud_raw = aud
@@ -161,21 +163,30 @@ func _parse(token: str): Token throw:
     if not _split3(token, h, p, s):
         throw _jwt_err(ErrorKind.Syntax, "malformed", "malformed token")
     end
+    head_part := h
+    body_part := p
+    defer _free_text(head_part)
+    defer _free_text(body_part)
     header := try _segment(h, 0, "header")
     payload := try _segment(p, h.Len() + 1, "payload")
     mut t := Token {}
     mut alg_count := 0
-    alg := _raw_to_str(_member_all(header, "alg", alg_count))
+    alg := _take_str(_member_all(header, "alg", alg_count))
     if alg_count != 1:
         throw _bad_json("alg")
     end
     mut dup := ""
     t.alg = alg
-    t.typ = _raw_to_str(_once(header, "typ", dup))
-    t.kid = _raw_to_str(_once(header, "kid", dup))
+    t.typ = _take_str(_once(header, "typ", dup))
+    t.kid = _take_str(_once(header, "kid", dup))
     t.header_json = header
     t.payload_json = payload
-    t.signing_input = h.Concat(".").Concat(p)
+    mut joined := str.NewBuilder()
+    defer str.BufFree(joined)
+    str.BufAppend(joined, h)
+    str.BufAppend(joined, ".")
+    str.BufAppend(joined, p)
+    t.signing_input = str.BufStr(joined)
     t.signature = s
     mut c := Claims {}
     try _read_claims(payload, c, dup)
@@ -189,23 +200,12 @@ end
 func _typ_ok(typ: str): bool:
     n := typ.Len()
     if n == 0: ret true end
-    if _lower(typ) == "jwt": ret true end
+    if str.EqualFold(typ, "jwt"): ret true end
     if n < 4: ret false end
-    ret _lower(typ.Substr(n - 4, 4)) == "+jwt"
-end
-
-func _lower(s: str): str:
-    n := s.Len()
-    bp := _bp(s)
-    mut sb := str.NewBuilder()
-    defer str.BufFree(sb)
-    repeat n in i:
-        mut c := _ub(bp, i)
-        if c >= 65 and c <= 90: c += 32 end
-        str.BufAppendChar(sb, c)
-    end
-    out := str.BufStr(sb)
-    ret out
+    tail := typ.Substr(n - 4, 4)
+    ok := str.EqualFold(tail, "+jwt")
+    mem.Free(tail as void*)
+    ret ok
 end
 
 func _rejected(code: str, message: str): Error:
@@ -294,7 +294,9 @@ pub func Verify(token: str, secret: str, opts: Options): Token throw:
         throw _jwt_err(ErrorKind.Unsupported, "crit", "unsupported crit header")
     end
     expected := _signature(t.alg, secret, t.signing_input)
-    if not crypto.SecretEquals(expected, t.signature):
+    matched := crypto.SecretEquals(expected, t.signature)
+    _free_text(expected)
+    if not matched:
         throw _rejected("bad_signature", "signature does not match")
     end
     try _check_claims(t, opts)

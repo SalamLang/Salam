@@ -14,10 +14,20 @@ package semantic
 
 import str
 import mem
+import os
 
 include co "../sal_core.salam"
 include at "../ast.salam"
 include tok "../token.salam"
+include i18 "../i18n.salam"
+include pth "../sal_path.salam"
+
+func of_std(path: str): bool:
+    if pkg_in_stdlib(path):
+        ret true
+    end
+    ret not pth.PathIsAbs(path) and pkg_in_stdlib(pth.PathJoin(os.Cwd(), path))
+end
 
 func of_struct_key(a &: at.Ast, nid: int): str:
     if nid == 0:
@@ -69,6 +79,35 @@ func of_owned(s &: Sema, key: str, name: str): bool:
     ret su_fields_has(of_fields(s.own_ffields, key), name)
 end
 
+func of_with_omitted(s &: Sema, a &: at.Ast, lit: int, key: str, list: str): str:
+    if s.own_ffields.Size() == 0 or str.Len(key) == 0:
+        ret list
+    end
+    named := of_fields(s.own_ffields, "?" + key)
+    if str.Len(named) == 0:
+        ret list
+    end
+    mut out := list
+    parts := str.Split(named, ",")
+    defer parts.Free()
+    each part in parts:
+        mut present := false
+        repeat at.ChildCount(a, lit) in i:
+            f := at.Child(a, lit, i)
+            if f != 0 and at.KindOf(a, f) == at.AST_FIELD_INIT and str.Equals(
+                at.At(a, f).name, part
+            ):
+                present = true
+            end
+        end
+        if not present:
+            out = str.Len(out) > 0 ? out + "," + part : part + ""
+        end
+        mem.Free(part as void*)
+    end
+    ret co.Share(out)
+end
+
 func of_this_field(s &: Sema, a &: at.Ast, call: int): int:
     if not su_is_mem_call(s, a, call, "Free") or at.ChildCount(a, call) != 1:
         ret 0
@@ -91,7 +130,7 @@ func of_collect(s &: Sema, a &: at.Ast, start: int):
     mut calls := Vector {} as Vector<int>
     mut owners := Vector {} as Vector<int>
     repeat s.own_fns.Len() - start in k:
-        if pkg_in_stdlib(s.own_file.Get(start + k)):
+        if of_std(s.own_file.Get(start + k)):
             continue
         end
         fnid := s.own_fns.Get(start + k)
@@ -164,24 +203,19 @@ func of_stored(a &: at.Ast, pm &: HashMap<int, int>, id: int): bool:
 end
 
 func of_needs_copy(s &: Sema, a &: at.Ast, v: int, late: bool): bool:
-    if v == 0 or not str.Equals(at.At(a, v).type_str, "str"):
+    mut cur := v
+    until cur != 0 and at.KindOf(a, cur) == at.AST_CAST and str.Equals(
+        at.At(a, cur).type_str, "str"
+    ):
+        cur = at.At(a, cur).a
+    end
+    if cur == 0 or not str.Equals(at.At(a, cur).type_str, "str") or sf_is_concat(a, cur):
         ret false
     end
-    k := at.KindOf(a, v)
-    if k == at.AST_LITERAL:
+    if at.KindOf(a, cur) != at.AST_CALL:
         ret not late
     end
-    if not late or sf_is_concat(a, v):
-        ret false
-    end
-    if k == at.AST_CAST:
-        from := at.At(a, v).a
-        ret from != 0 and str.Equals(at.At(a, from).type_str, "str")
-    end
-    if k == at.AST_CALL:
-        ret not su_call_fresh(s, a, v)
-    end
-    ret true
+    ret late and (cur != v or not su_call_fresh(s, a, v))
 end
 
 func of_copy(a &: at.Ast, v: int): int:
@@ -234,7 +268,7 @@ func of_default(s &: Sema, a &: at.Ast, key: str, name: str): int:
             ret 0
         end
         k := at.KindOf(a, d)
-        if k != at.AST_LITERAL and k != at.AST_IDENTIFIER:
+        if k != at.AST_LITERAL:
             ret 0
         end
         id := new_node_at(a, k, span_of(a, d))
@@ -324,14 +358,77 @@ func of_rewrite_node(s &: Sema, a &: at.Ast, nid: int, late: bool):
     end
 end
 
+func of_owned_default(s &: Sema, decl: int, field: str, named: bool): bool:
+    mut found := false
+    repeat s.syms.Len() in i:
+        sy := s.syms.Get(i)
+        if sy.kind != SYM_STRUCT or sy.decl != decl:
+            continue
+        end
+        key := type_to_string(s, sy.ty)
+        if of_owned(s, key, field):
+            found = true
+            if named:
+                _added := of_add(s.own_ffields, "?" + key, field)
+            end
+        end
+    end
+    ret found
+end
+
+func of_rewrite_struct(s &: Sema, a &: at.Ast, decl: int, late: bool):
+    repeat at.ChildCount(a, decl) in i:
+        f := at.Child(a, decl, i)
+        if f == 0 or at.KindOf(a, f) != at.AST_FIELD or at.At(a, f).a == 0:
+            continue
+        end
+        d := at.At(a, f).a
+        of_rewrite_node(s, a, d, late)
+        k := at.KindOf(a, d)
+        if k != at.AST_LITERAL and of_owned_default(
+            s, decl, at.At(a, f).name, k == at.AST_IDENTIFIER
+        ):
+            mut n := at.Get(a, f)
+            n.a = of_wrap(s, a, d, late)
+            at.Put(a, f, n)
+        end
+    end
+end
+
+func of_rewrite_program(s &: Sema, a &: at.Ast, prog: int, late: bool):
+    if prog == 0:
+        ret
+    end
+    repeat at.ChildCount(a, prog) in i:
+        d := at.Child(a, prog, i)
+        if d == 0:
+            continue
+        end
+        k := at.KindOf(a, d)
+        if k == at.AST_VAR_DECL or k == at.AST_CONST_DECL:
+            of_rewrite_node(s, a, d, late)
+        else k == at.AST_STRUCT_DEF:
+            of_rewrite_struct(s, a, d, late)
+        end
+    end
+end
+
 func of_rewrite(s &: Sema, a &: at.Ast, start: int, late: bool):
     if s.own_ffields.Size() == 0:
         ret
     end
     repeat s.own_fns.Len() - start in k:
-        if pkg_in_stdlib(s.own_file.Get(start + k)):
+        if of_std(s.own_file.Get(start + k)):
             continue
         end
         of_rewrite_node(s, a, at.At(a, s.own_fns.Get(start + k)).a, late)
+    end
+    repeat s.pkg_cache_paths.Len() in p:
+        if not of_std(s.pkg_cache_paths.Get(p)):
+            of_rewrite_program(s, a, sym_at(s, s.pkg_cache_syms.Get(p)).decl, late)
+        end
+    end
+    if not of_std(s.file):
+        of_rewrite_program(s, a, s.program, late)
     end
 end

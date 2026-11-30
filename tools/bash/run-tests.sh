@@ -1093,6 +1093,9 @@ if want tools; then
     [ "$(uname -s 2>/dev/null)" = Linux ] && add_job script "tools/en/pkg-cache" "tools/bash/test-pkg-cache.sh" "en" "tests/en/tools/pkg_cache.out"
     [ "$(uname -sm 2>/dev/null)" = "Linux x86_64" ] && add_job script "tools/en/native-pkg-cache" "tools/bash/test-native-pkg-cache.sh" "en" "tests/en/tools/native_pkg_cache.out"
     [ "$(uname -sm 2>/dev/null)" = "Linux x86_64" ] && add_job script "tools/en/native-options" "tools/bash/test-native-options.sh" "en" "tests/en/tools/native_options.out"
+    if [ "$(uname -sm 2>/dev/null)" = "Linux x86_64" ] && command -v valgrind >/dev/null 2>&1; then
+        add_job script "tools/en/native-leaks" "tools/bash/test-native-leaks.sh" "en" "tests/en/tools/native_leaks.out"
+    fi
     if [ "$(uname -sm 2>/dev/null)" = "Linux x86_64" ] && command -v clang >/dev/null 2>&1; then
         add_job script "tools/en/llvm-pkg-cache" "tools/bash/test-llvm-pkg-cache.sh" "en" "tests/en/tools/llvm_pkg_cache.out"
     fi

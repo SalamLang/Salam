@@ -16,7 +16,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Behaviour changes
 
-- A default build of several input files uses the native backend when the first file includes or imports all the others, and `--backend=native` and `--backend=llvm` accept such a build. `--entry` and `--linker-script` on a target that is not freestanding are ignored with a warning by every backend (before, C and LLVM ignored them silently and `--backend=native` refused them), and a default build with them uses the native backend (#0000).
+- A default build of several input files uses the native backend when the first file includes or imports all the others, and `--backend=native` and `--backend=llvm` accept such a build. `--entry` and `--linker-script` on a target that is not freestanding are ignored with a warning by every backend (before, C and LLVM ignored them silently and `--backend=native` refused them), and a default build with them uses the native backend (#4442).
 - An unknown `--backend` value is an error instead of being ignored.
 - `--timeout` is accepted only by `salam run` with `--backend=vm` or `--backend=tree`, and by `salam test`; `build`, compiled runs and other commands refuse it instead of ignoring it.
 - The package cache keeps at most 2048 MB of objects and drops the oldest ones past that; `SALAM_PKG_CACHE_MAX_MB` changes the limit and 0 removes it. A cached object is stored only after the program that used it linked.

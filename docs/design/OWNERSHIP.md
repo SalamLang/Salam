@@ -252,12 +252,14 @@ statement and then freed by the rules above. That happens only when:
   `pure` function that returns a number or a `bool` (so it cannot keep or
   return the argument); `print` and `println` already split chains and are
   skipped; externs and unknown callees keep today's behavior;
-- the temporary is evaluated unconditionally: not behind `and`/`or`, not in a
-  ternary arm, not inside a lambda or `match`;
+- the temporary is evaluated whenever its statement runs: not in a ternary arm
+  or a `match` arm of that statement, and not inside a lambda (`and`/`or` and
+  statement `match` arms are covered below);
 - hoisting does not reorder side effects: everything evaluated before it in
   the statement is a pure expression; if the temporary itself calls an impure
   function, only literals and local variables may come before it, and nothing
-  in it may pass a variable by reference or build a lambda.
+  in it may pass a variable by reference, build a lambda or hold a `match`
+  (then only literals may come before it).
 
 Results of `str.FromInt` and the other `numfmt` conversions are still not
 freed: `numfmt` allocates with libc `malloc` (it sits below `mem`), so its
@@ -265,10 +267,48 @@ results are not `mem.Free` blocks.
 
 An `else if` condition gets the same hoisting. The `else if` is wrapped in an
 `else` block that holds the temporary, which is freed at the end of that
-block. Loop conditions, ternary arms and the right operand of `and`/`or` still
-keep today's behavior: their temporaries would need a free on every iteration
-or on a conditional path, which the AST rewrite cannot express without
-rebuilding the loop or the expression.
+block.
+
+A string expression counts as new, and is freed under the same rules, when it
+is a concatenation, a call that returns a fresh string, a ternary whose two
+arms are new, a `match` expression whose every arm ends in a new string, or
+the value of `try f()` where every successful `ret` of `f` returns a new
+string. A bare `try f()` statement keeps the value in a hidden local so that
+it is freed too.
+
+When the right operand of `and` or `or` holds a temporary, the compiler first
+splits the expression into `mut c := left` and `if c: c = right end` (`if not
+c` for `or`), so the temporary exists only when the right operand runs. This
+happens under the ordering rules above, in the same statements and in
+`else if` conditions.
+
+Statement `match` arms are handled like any other block. The arm blocks of a
+`match` that yields a value, and of a statement `match` inside such an arm, are
+left alone; blocks nested deeper inside them are handled.
+
+Still not freed: temporaries in loop conditions, a ternary or `match` where
+only some arms are new, the fallback and the value of `try f() catch x`,
+results of calls through function values, results of a `throw` function that
+returns a local or a borrowed string on some path, and temporaries built inside
+a ternary arm.
+
+A `throw` function that itself uses `try` or a value `match` never counts as
+returning a new string, because the value such an expression yields is read like
+a `ret`.
+
+Lambda bodies are not rewritten: the copies of a component can share the
+statements of a lambda, so a free or a temporary added for one copy would also
+change the others.
+
+### Out parameters
+
+A `str` local passed by reference stays managed when the callee is a plain
+function (not `throw`) whose first use of the parameter is an unconditional
+`out = <new string>` before any `ret`, and which only reads or assigns new
+strings to it afterwards. A local or a parameter does not count as a new string
+here, even when it holds one. The call must be a statement of its own that names
+the local once. The caller frees the old value before the call and owns the new
+one after it. Any other callee keeps today's behavior.
 
 ### Errors caught from std
 

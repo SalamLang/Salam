@@ -18,12 +18,19 @@ import gui.color
 
 func _ccolor(c: color.Color): str:
     if c.current:
-        ret "currentColor"
+        ret str.Clone("currentColor")
     end
     ret color.Css(c)
 end
 
 func _cword(w: int): str:
+    if w >= KW_COLOR_DODGE and w <= KW_SOFT_LIGHT:
+        ret str.Replace(_kw_en(w), " ", "-")
+    end
+    ret str.Clone(_cword_text(w))
+end
+
+func _cword_text(w: int): str:
     switch w:
         KW_BETWEEN: ret "space-between" end
         KW_AROUND: ret "space-around" end
@@ -50,18 +57,15 @@ func _cword(w: int): str:
         KW_ROW_DENSE: ret "row dense" end
         KW_COLUMN_DENSE: ret "column dense" end
     end
-    if w >= KW_COLOR_DODGE and w <= KW_SOFT_LIGHT:
-        ret str.Replace(_kw_en(w), " ", "-")
-    end
     ret _kw_en(w)
 end
 
 func _flex_word(w: int): str:
     if w == KW_START:
-        ret "flex-start"
+        ret str.Clone("flex-start")
     end
     if w == KW_END:
-        ret "flex-end"
+        ret str.Clone("flex-end")
     end
     ret _cword(w)
 end
@@ -77,16 +81,19 @@ func _citem(it: Item): str:
         ITEM_WORD: ret _cword(it.word) end
         ITEM_STR: ret _src_str(it.text) end
     end
-    ret ""
+    ret str.Clone("")
 end
 
 func _clist(v: Value, sep: str): str:
-    mut parts := Vector {} as Vector<str>
-    defer parts.Free()
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    mut n := 0
     each it in v.items:
-        parts.Push(_citem(it))
+        _part(b, sep, n)
+        t := _citem(it)
+        str.BufAppend(b, t)
     end
-    ret str.Join(parts, sep)
+    ret str.BufStr(b)
 end
 
 func _logical(v: Value, prefix: str, suffix: str): str:
@@ -139,160 +146,209 @@ end
 
 func _cshadow(v: Value, text: bool): str:
     if _it(v, 0).kind == ITEM_WORD:
-        ret "none"
+        ret str.Clone("none")
     end
-    mut parts := Vector {} as Vector<str>
-    defer parts.Free()
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    mut n := 0
     each g in v.starts:
-        if text:
-            parts.Push(
-                _citem(_it(v, g)) + " " + _citem(
-                    _it(v, g + 1)
-                ) + " " + _citem(_it(v, g + 2)) + " " + _citem(_it(v, g + 3))
-            )
-        else:
-            mut t := _citem(_it(v, g)) + " " + _citem(
-                _it(v, g + 1)
-            ) + " " + _citem(
-                _it(v, g + 2)
-            ) + " " + _citem(_it(v, g + 3)) + " " + _citem(_it(v, g + 4))
-            if _it(v, g + 5).num != 0.0:
-                t = "inset " + t
+        _part(b, ",", n)
+        if not text and _it(v, g + 5).num != 0.0:
+            str.BufAppend(b, "inset ")
+        end
+        repeat(text ? 4 : 5) in k:
+            if k > 0:
+                str.BufAppend(b, " ")
             end
-            parts.Push(t)
+            t := _citem(_it(v, g + k))
+            str.BufAppend(b, t)
         end
     end
-    ret str.Join(parts, ",")
+    ret str.BufStr(b)
 end
 
 func _cside(word: int, l: Len): str:
-    ret word != 0 ? _cword(word) : _len_css(l)
+    if word != 0:
+        ret _cword(word)
+    end
+    ret _len_css(l)
+end
+
+func _ctrack(tr: Track): str:
+    if tr.kind == TRACK_MINMAX:
+        ret "minmax(" + _cside(tr.word, tr.len) + "," + _cside(tr.max_word, tr.max) + ")"
+    end
+    if tr.kind == TRACK_FIT:
+        ret "fit-content(" + _len_css(tr.len) + ")"
+    end
+    ret _cside(tr.word, tr.len)
+end
+
+func _crepeat(b &: str.StringBuilder, v: Value, i: int, tr: Track):
+    str.BufAppend(b, "repeat(")
+    if tr.word == KW_FILL:
+        str.BufAppend(b, "auto-fill")
+    else tr.word == KW_FIT:
+        str.BufAppend(b, "auto-fit")
+    else:
+        count := str.FromInt(tr.count as i64)
+        str.BufAppend(b, count)
+    end
+    str.BufAppend(b, ",")
+    repeat tr.span in k:
+        mut one := One(_it(v, i + 1 + k))
+        inner := _ctracks(one)
+        _free_value(one)
+        if k > 0:
+            str.BufAppend(b, " ")
+        end
+        str.BufAppend(b, inner)
+    end
+    str.BufAppend(b, ")")
 end
 
 func _ctracks(v: Value): str:
     if _it(v, 0).kind == ITEM_WORD:
         ret _cword(_it(v, 0).word)
     end
-    mut parts := Vector {} as Vector<str>
-    defer parts.Free()
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    mut n := 0
     mut i := 0
     until i < v.items.Len():
         tr := _it(v, i).track
-        switch tr.kind:
-            TRACK_MINMAX:
-                parts.Push(
-                    "minmax(" + _cside(tr.word, tr.len) + "," + _cside(tr.max_word, tr.max) + ")"
-                )
-                break
-            end
-            TRACK_FIT:
-                parts.Push("fit-content(" + _len_css(tr.len) + ")")
-                break
-            end
-            TRACK_REPEAT:
-                mut inner := Vector {} as Vector<str>
-                repeat tr.span in k:
-                    mut one := One(_it(v, i + 1 + k))
-                    inner.Push(_ctracks(one))
-                    _free_value(one)
-                end
-                count := tr.word == KW_FILL ? "auto-fill" : (tr.word == KW_FIT ? "auto-fit" : str.FromInt(
-                    tr.count as i64
-                ))
-                parts.Push("repeat(" + count + "," + str.Join(inner, " ") + ")")
-                inner.Free()
-                i += tr.span
-                break
-            end
-            else:
-                parts.Push(_cside(tr.word, tr.len))
-            end
+        _part(b, " ", n)
+        if tr.kind == TRACK_REPEAT:
+            _crepeat(b, v, i, tr)
+            i += tr.span
+        else:
+            one := _ctrack(tr)
+            str.BufAppend(b, one)
         end
         i++
     end
-    ret str.Join(parts, " ")
+    ret str.BufStr(b)
 end
 
 func _cstops(p: Paint): str:
-    mut parts := Vector {} as Vector<str>
-    defer parts.Free()
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    mut n := 0
     each s in p.stops:
-        parts.Push(s.has_at ? _ccolor(s.color) + " " + _len_css(s.at) : _ccolor(s.color))
+        _part(b, ",", n)
+        c := _ccolor(s.color)
+        str.BufAppend(b, c)
+        if s.has_at:
+            at := _len_css(s.at)
+            str.BufAppend(b, " ")
+            str.BufAppend(b, at)
+        end
     end
-    ret str.Join(parts, ",")
+    ret str.BufStr(b)
+end
+
+func _cat_at(p: Paint): str:
+    if not p.has_at:
+        ret str.Clone("")
+    end
+    x := _len_css(p.at_x)
+    y := _len_css(p.at_y)
+    ret " at " + x + " " + y
 end
 
 func _cpaint(p: Paint): str:
     switch p.kind:
-        PAINT_COLOR: ret "linear-gradient(" + _ccolor(p.color) + "," + _ccolor(p.color) + ")" end
+        PAINT_COLOR:
+            ret "linear-gradient(" + _ccolor(p.color) + "," + _ccolor(p.color) + ")"
+        end
         PAINT_IMAGE: ret "url(" + _src_str(p.path) + ")" end
         PAINT_LINEAR:
-            head := p.side != 0 ? _kw_en(p.side) : _fmt(p.angle) + "deg"
-            ret "linear-gradient(" + head + "," + _cstops(p) + ")"
+            if p.side != 0:
+                ret "linear-gradient(" + _kw_en(p.side) + "," + _cstops(p) + ")"
+            end
+            ret "linear-gradient(" + _fmt(p.angle) + "deg," + _cstops(p) + ")"
         end
         PAINT_RADIAL:
-            mut head := p.circle ? "circle" : "ellipse"
-            if p.has_at:
-                head += " at " + _len_css(p.at_x) + " " + _len_css(p.at_y)
-            end
-            ret "radial-gradient(" + head + "," + _cstops(p) + ")"
+            ret "radial-gradient(" + (p.circle ? "circle" : "ellipse") + _cat_at(p) + "," +
+                _cstops(p) + ")"
         end
         PAINT_CONIC:
-            mut head := "from " + _fmt(p.angle) + "deg"
-            if p.has_at:
-                head += " at " + _len_css(p.at_x) + " " + _len_css(p.at_y)
-            end
-            ret "conic-gradient(" + head + "," + _cstops(p) + ")"
+            ret "conic-gradient(from " + _fmt(p.angle) + "deg" + _cat_at(p) + "," + _cstops(p) +
+                ")"
         end
     end
-    ret "none"
+    ret str.Clone("none")
+end
+
+func _clayer(it: Item): str:
+    if it.kind == ITEM_COLOR:
+        ret _cpaint(Paint { kind = PAINT_COLOR, color = it.color })
+    end
+    ret _cpaint(it.paint)
 end
 
 func _cbackground(v: Value): str:
     first := _it(v, 0)
     if first.kind == ITEM_WORD:
-        ret "background-color:transparent;background-image:none"
+        ret str.Clone("background-color:transparent;background-image:none")
     end
     n := v.items.Len()
     last := _it(v, n - 1)
-    mut layers := Vector {} as Vector<str>
-    defer layers.Free()
-    mut base := "transparent"
-    repeat n in i:
-        it := _it(v, i)
-        if i == n - 1 and last.kind == ITEM_COLOR:
-            base = _ccolor(last.color)
-            continue
-        end
-        layers.Push(
-            it.kind == ITEM_COLOR ? _cpaint(
-                Paint { kind = PAINT_COLOR, color = it.color }
-            ) : _cpaint(it.paint)
-        )
+    solid := last.kind == ITEM_COLOR
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    str.BufAppend(b, "background-color:")
+    if solid:
+        base := _ccolor(last.color)
+        str.BufAppend(b, base)
+    else:
+        str.BufAppend(b, "transparent")
     end
-    image := layers.Len() == 0 ? "none" : str.Join(layers, ",")
-    ret "background-color:" + base + ";background-image:" + image
+    str.BufAppend(b, ";background-image:")
+    layers := solid ? n - 1 : n
+    if layers == 0:
+        str.BufAppend(b, "none")
+    end
+    repeat layers in i:
+        if i > 0:
+            str.BufAppend(b, ",")
+        end
+        layer := _clayer(_it(v, i))
+        str.BufAppend(b, layer)
+    end
+    ret str.BufStr(b)
+end
+
+func _cspring(e: Easing): str:
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    str.BufAppend(b, "linear(")
+    repeat 41 in i:
+        if i > 0:
+            str.BufAppend(b, ",")
+        end
+        at := _fmt(EaseAt(e, (i as f64) / 40.0))
+        str.BufAppend(b, at)
+    end
+    str.BufAppend(b, ")")
+    ret str.BufStr(b)
 end
 
 func _cease(e: Easing): str:
     switch e.kind:
-        EASE_LINEAR: ret "linear" end
-        EASE_EASE: ret "ease" end
-        EASE_IN: ret "ease-in" end
-        EASE_OUT: ret "ease-out" end
-        EASE_IN_OUT: ret "ease-in-out" end
-        EASE_CUBIC: ret "cubic-bezier(" + _fmt(e.x1) + "," + _fmt(e.y1) + "," + _fmt(e.x2) + "," + _fmt(e.y2) + ")" end
-        EASE_STEPS: ret "steps(" + str.FromInt(e.steps as i64) + ")" end
-        EASE_SPRING:
-            mut parts := Vector {} as Vector<str>
-            defer parts.Free()
-            repeat 41 in i:
-                parts.Push(_fmt(EaseAt(e, (i as f64) / 40.0)))
-            end
-            ret "linear(" + str.Join(parts, ",") + ")"
+        EASE_LINEAR: ret str.Clone("linear") end
+        EASE_EASE: ret str.Clone("ease") end
+        EASE_IN: ret str.Clone("ease-in") end
+        EASE_OUT: ret str.Clone("ease-out") end
+        EASE_IN_OUT: ret str.Clone("ease-in-out") end
+        EASE_CUBIC:
+            ret "cubic-bezier(" + _fmt(e.x1) + "," + _fmt(e.y1) + "," + _fmt(e.x2) + "," +
+                _fmt(e.y2) + ")"
         end
+        EASE_STEPS: ret "steps(" + str.FromInt(e.steps as i64) + ")" end
+        EASE_SPRING: ret _cspring(e) end
     end
-    ret "ease"
+    ret str.Clone("ease")
 end
 
 func _css_names(prop: int): str:
@@ -393,13 +449,26 @@ func _filter_fn(k: int): str:
 end
 
 func _filter_chain(backdrop: bool): str:
-    mut parts := Vector {} as Vector<str>
-    defer parts.Free()
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
     pre := backdrop ? "--salam-b-" : "--salam-f-"
     repeat 8 in k:
-        parts.Push("var(" + pre + _filter_fn(k) + ",)")
+        if k > 0:
+            str.BufAppend(b, " ")
+        end
+        str.BufAppend(b, "var(")
+        str.BufAppend(b, pre)
+        str.BufAppend(b, _filter_fn(k))
+        str.BufAppend(b, ",)")
     end
-    ret str.Join(parts, " ")
+    ret str.BufStr(b)
+end
+
+func _cfilter_arg(k: int, it: Item): str:
+    if k == 0:
+        ret _len_css(it.len)
+    end
+    ret _citem(it)
 end
 
 func _cfilter(prop: int, it: Item): str:
@@ -409,24 +478,27 @@ func _cfilter(prop: int, it: Item): str:
     pre := backdrop ? "--salam-b-" : "--salam-f-"
     mut identity := false
     switch k:
-        0: identity = _len_css(it.len) == "0" break end
+        0: identity = _term_count(it.len) == 0 break end
         1, 2, 4: identity = it.num == 1.0 break end
         else: identity = it.num == 0.0 end
     end
-    mut decl := pre + name + ":" +
-        (identity ? "initial" : name + "(" + (k == 0 ? _len_css(it.len) : _citem(it)) + ")")
-    if not identity:
-        if backdrop:
-            chain := _filter_chain(true)
-            decl += ";-webkit-backdrop-filter:" + chain + ";backdrop-filter:" + chain
-        else:
-            decl += ";filter:" + _filter_chain(false)
-        end
+    if identity:
+        ret pre + name + ":initial"
     end
-    ret decl
+    arg := _cfilter_arg(k, it)
+    chain := _filter_chain(backdrop)
+    if backdrop:
+        ret pre + name + ":" + name + "(" + arg + ");-webkit-backdrop-filter:" + chain +
+            ";backdrop-filter:" + chain
+    end
+    ret pre + name + ":" + name + "(" + arg + ");filter:" + chain
 end
 
 func _clayout(w: int): str:
+    ret str.Clone(_clayout_text(w))
+end
+
+func _clayout_text(w: int): str:
     switch w:
         KW_ROW: ret "display:var(--salam-o,block) flex;flex-direction:var(--salam-dir,row);--salam-rev:row-reverse" end
         KW_GRID: ret "display:var(--salam-o,block) grid" end
@@ -437,6 +509,10 @@ func _clayout(w: int): str:
 end
 
 func _cdirection(w: int): str:
+    ret str.Clone(_cdirection_text(w))
+end
+
+func _cdirection_text(w: int): str:
     switch w:
         KW_RTL: ret "direction:rtl;--salam-bidi:isolate;--salam-start:right;--salam-end:left" end
         KW_LTR: ret "direction:ltr;--salam-bidi:isolate;--salam-start:left;--salam-end:right" end
@@ -460,6 +536,34 @@ func _csize(name: str, a: Item): str:
         ret name + ":-webkit-fill-available;" + name + ":-moz-available;" + name + ":stretch"
     end
     ret name + ":" + _citem(a)
+end
+
+func _ctransition(v: Value, part: int): str:
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    mut n := 0
+    each g in v.starts:
+        _part(b, ",", n)
+        if part == 1:
+            e := _cease(_it(v, g + 1).ease)
+            str.BufAppend(b, e)
+        else:
+            t := _citem(_it(v, g + part))
+            str.BufAppend(b, t)
+        end
+    end
+    ret str.BufStr(b)
+end
+
+func _cprop_names(v: Value): str:
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    mut n := 0
+    each it in v.items:
+        _part(b, ",", n)
+        str.BufAppend(b, _css_names(it.word))
+    end
+    ret str.BufStr(b)
 end
 
 func _ccss(prop: int, v: Value): str:
@@ -532,8 +636,8 @@ func _ccss(prop: int, v: Value): str:
         P_OVERFLOW: ret "overflow:" + _clist(v, " ") end
         P_OVERFLOW_X: ret "overflow-x:" + _citem(a) end
         P_OVERFLOW_Y: ret "overflow-y:" + _citem(a) end
-        P_VISIBLE: ret a.num != 0.0 ? "" : "display:none!important" end
-        P_CLIP: ret a.num != 0.0 ? "overflow:clip" : "" end
+        P_VISIBLE: ret str.Clone(a.num != 0.0 ? "" : "display:none!important") end
+        P_CLIP: ret str.Clone(a.num != 0.0 ? "overflow:clip" : "") end
         P_BACKGROUND: ret _cbackground(v) end
         P_BACKGROUND_SIZE: ret "background-size:" + _clist(v, " ") end
         P_BACKGROUND_POSITION: ret "background-position:" + _clist(v, " ") end
@@ -563,23 +667,23 @@ func _ccss(prop: int, v: Value): str:
         P_BLEND: ret "mix-blend-mode:" + _cword(a.word) end
         P_TRANSLATE:
             if n == 1 and _len_css(a.len) == "0":
-                ret "translate:none"
+                ret str.Clone("translate:none")
             end
             if n == 2 and _len_css(a.len) == "0" and _len_css(_it(v, 1).len) == "0":
-                ret "translate:none"
+                ret str.Clone("translate:none")
             end
             ret "translate:" + _clist(v, " ")
         end
         P_ROTATE: ret "rotate:" + (a.num == 0.0 ? "none" : _citem(a)) end
         P_SCALE:
             if a.num == 1.0 and (n == 1 or _it(v, 1).num == 1.0):
-                ret "scale:none"
+                ret str.Clone("scale:none")
             end
             ret "scale:" + _clist(v, " ")
         end
         P_SKEW:
             if a.num == 0.0 and (n == 1 or _it(v, 1).num == 0.0):
-                ret "transform:none"
+                ret str.Clone("transform:none")
             end
             ret "transform:skew(" + _clist(v, ",") + ")"
         end
@@ -612,20 +716,23 @@ func _ccss(prop: int, v: Value): str:
         P_WRAP_TEXT: ret "text-wrap-mode:" + (a.num != 0.0 ? "wrap" : "nowrap") end
         P_MAX_LINES:
             if a.kind == ITEM_WORD:
-                ret "-webkit-line-clamp:none;line-clamp:none"
+                ret str.Clone("-webkit-line-clamp:none;line-clamp:none")
             end
-            k := _citem(a)
-            ret "display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:" + k +
-                ";line-clamp:" + k + ";overflow:hidden"
+            ret "display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:" + _citem(a) +
+                ";line-clamp:" + _citem(a) + ";overflow:hidden"
         end
-        P_ELLIPSIS: ret a.num != 0.0 ? "text-overflow:ellipsis;overflow:hidden;text-wrap-mode:nowrap" : "text-overflow:clip" end
+        P_ELLIPSIS:
+            ret str.Clone(
+                a.num != 0.0 ? "text-overflow:ellipsis;overflow:hidden;text-wrap-mode:nowrap" : "text-overflow:clip"
+            )
+        end
         P_DIRECTION: ret _cdirection(a.word) end
         P_TAB_SIZE: ret "tab-size:" + _citem(a) end
         P_TOUCH_ACTION:
             switch a.word:
-                KW_PAN_X: ret "touch-action:pan-x" end
-                KW_PAN_Y: ret "touch-action:pan-y" end
-                KW_PINCH: ret "touch-action:pinch-zoom" end
+                KW_PAN_X: ret str.Clone("touch-action:pan-x") end
+                KW_PAN_Y: ret str.Clone("touch-action:pan-y") end
+                KW_PINCH: ret str.Clone("touch-action:pinch-zoom") end
                 else: ret "touch-action:" + _cword(a.word) end
             end
         end
@@ -634,38 +741,22 @@ func _ccss(prop: int, v: Value): str:
         P_FONT_FEATURES: ret "font-feature-settings:" + (a.kind == ITEM_WORD ? "normal" : _clist(v, ",")) end
         P_TRANSITION:
             if a.kind == ITEM_WORD:
-                ret "transition-duration:0s;transition-delay:0s"
+                ret str.Clone("transition-duration:0s;transition-delay:0s")
             end
-            mut d := Vector {} as Vector<str>
-            mut e := Vector {} as Vector<str>
-            mut l := Vector {} as Vector<str>
-            defer d.Free()
-            defer e.Free()
-            defer l.Free()
-            each g in v.starts:
-                d.Push(_citem(_it(v, g)))
-                e.Push(_cease(_it(v, g + 1).ease))
-                l.Push(_citem(_it(v, g + 2)))
-            end
-            ret "transition-duration:" + str.Join(d, ",") + ";transition-timing-function:" +
-                str.Join(e, ",") + ";transition-delay:" + str.Join(l, ",")
+            ret "transition-duration:" + _ctransition(v, 0) + ";transition-timing-function:" +
+                _ctransition(v, 1) + ";transition-delay:" + _ctransition(v, 2)
         end
         P_TRANSITION_PROPERTIES:
             if a.kind == ITEM_WORD:
                 ret "transition-property:" + _all_transition_names()
             end
-            mut names := Vector {} as Vector<str>
-            defer names.Free()
-            each it in v.items:
-                names.Push(_css_names(it.word))
-            end
-            ret "transition-property:" + str.Join(names, ",")
+            ret "transition-property:" + _cprop_names(v)
         end
     end
     if prop >= P_BLUR and prop <= P_BACKDROP_HUE_ROTATE:
         ret _cfilter(prop, a)
     end
-    ret ""
+    ret str.Clone("")
 end
 
 func _universal_selector(): str:

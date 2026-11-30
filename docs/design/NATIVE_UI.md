@@ -80,9 +80,11 @@ String ownership in a native window:
   or take its `Len`, the older strings are freed. Any other use (assigning it to
   something else, passing it to a function, showing it as `content = name`, a
   second declaration with the same name, or a program that includes other files)
-  keeps every string alive, so nothing can dangle. A computed page value such
-  as `content = "Hello " + name` still keeps one string each time its region
-  is rendered again.
+  keeps every string alive, so nothing can dangle.
+- A computed page value that joins text with `+` and a string literal, such as
+  `content = "Hello " + name`, is copied by the engine and freed when its region
+  has been rendered. Other computed values that build a new string, such as a
+  function call on its own, are still kept each time their region is rendered.
 
 A web build follows a window in these cases:
 

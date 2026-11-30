@@ -450,6 +450,96 @@ func ws_regions(r &: LnReact, a &: at.Ast, container: int):
     end
 end
 
+func ws_row_state(a &: at.Ast, nid: int): bool:
+    if nid == 0:
+        ret false
+    end
+    if ln_rx_is_comp(a, nid):
+        idx := ws_mark_index(nid)
+        repeat g_lo_ws_inst.Len() in n:
+            if g_lo_ws_inst.Get(n) == idx and g_lo_ws_kind.Get(n) == LI_STATE:
+                ret true
+            end
+        end
+    end
+    n := at.Get(a, nid)
+    if ws_row_state(a, n.b) or ws_row_state(a, n.c):
+        ret true
+    end
+    repeat n.list.Len() in i:
+        if ws_row_state(a, n.list.Get(i)):
+            ret true
+        end
+    end
+    ret false
+end
+
+func ws_split_children(a &: at.Ast, container: int, holder: int):
+    repeat at.ChildCount(a, container) in i:
+        cid := at.Child(a, container, i)
+        made := ws_split_each(a, cid, holder)
+        if made != cid:
+            mut cn := at.Get(a, container)
+            cn.list.Set(i, made)
+            at.Put(a, container, cn)
+        end
+    end
+end
+
+// A row has no region of its own, so a write to its state re-runs whatever
+// holds the each. An each with stateful rows therefore gets a region, which
+// keeps that run to the list. The region follows its holder: it runs again
+// whenever the holder does, because rows may read what the holder computed.
+func ws_split_each(a &: at.Ast, nid: int, holder: int): int:
+    if nid == 0:
+        ret nid
+    end
+    n := at.Get(a, nid)
+    if ln_rx_is_comp(a, nid):
+        idx := ws_mark_index(nid)
+        if ws_kind(idx) == WS_MULTI:
+            ret nid
+        end
+        if ws_kind(idx) == WS_REGION and at.ChildCount(a, n.b) == 1 and at.KindOf(
+            a, at.Child(a, n.b, 0)
+        ) == at.AST_EACH:
+            ret nid
+        end
+        ws_split_children(a, n.b, idx)
+        ret nid
+    end
+    if n.kind == at.AST_EACH:
+        if holder < 0 or not ws_row_state(a, n.b):
+            ret nid
+        end
+        g_lo_wi_follow.Push(holder)
+        g_lo_wi_follow.Push(g_lo_wi_mark.Len())
+        ret ws_region(a, nid)
+    end
+    if n.kind == at.AST_IF:
+        _then := ws_split_each(a, n.b, holder)
+        _else := ws_split_each(a, n.c, holder)
+        ret nid
+    end
+    if n.kind == at.AST_LAYOUT_ELEMENT or n.kind == at.AST_LAYOUT_BLOCK or n.kind == at.AST_BLOCK:
+        ws_split_children(a, nid, holder)
+    end
+    ret nid
+end
+
+func ws_follow_js(): str:
+    mut s := ""
+    mut i := 0
+    until i + 1 < g_lo_wi_follow.Len():
+        parent := co.U64Toa(g_lo_wi_follow.Get(i) as u64)
+        child := co.U64Toa(g_lo_wi_follow.Get(i + 1) as u64)
+        s += "(__salam_follow[" + parent + "] || (__salam_follow[" + parent + "] = [])).push(" +
+            child + ");\n"
+        i += 2
+    end
+    ret s
+end
+
 func ws_order_in(wc &: WsCtx, a &: at.Ast, nid: int, order &: Vector<int>):
     if nid == 0:
         ret
@@ -1779,6 +1869,7 @@ pub func PrepareWebState(log: lg.Logger, pack: lp.Langpack, a &: at.Ast, prog: i
     if r.states.Len() > 0 or ws_counts_runs(a, lb):
         ws_regions(r, a, lb)
     end
+    ws_split_children(a, lb, -1)
     count := g_lo_wi_mark.Len()
     if count == 0:
         ret 0
@@ -1990,6 +2081,7 @@ pub func WebStateRuntime(views: Vector<str>, inits: Vector<str>): str:
         s += inits.Get(j)
     end
     s += "];\n"
+    s += "var __salam_follow = {};\n" + ws_follow_js()
     if g_lo_ws_std:
         s += StyleRuntimeJs()
     end
@@ -2378,6 +2470,12 @@ function salamWsTouch(i) {
     }
     if (__salam_dirty.indexOf(i) < 0) {
         __salam_dirty.push(i);
+        var also = __salam_follow[i], f;
+        if (also) {
+            for (f = 0; f < also.length; f++) {
+                salamWsTouch(also[f]);
+            }
+        }
     }
     if (!__salam_queued) {
         __salam_queued = true;

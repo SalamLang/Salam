@@ -104,7 +104,7 @@ When is that useful?
 
 - **No toolchain.** A `salam` binary without LLVM normally needs a C compiler to build anything. The interpreter needs nothing else at all, which matters on a locked-down machine, in a minimal container or when you are just getting started.
 - **Quick checks of logic.** For a small program, interpreting can be quicker than compiling, and `--timeout=MS` stops a program that loops forever.
-- **Tests.** `salam test --interp` runs a project's tests through the interpreter instead of compiling them.
+- **Tests.** `salam test --backend=vm` runs a project's tests through the interpreter instead of compiling them.
 
 And its limits. The interpreter is much slower than compiled code on anything compute-heavy, so it is not a way to run production workloads. The repository's own guidance is to treat the compiled build as the source of truth: the interpreter covers the language, but some low-level features (parts of C interop and threading) are only fully supported by the compiled backends. If the interpreter and `build` ever disagree, trust `build` and report the difference.
 

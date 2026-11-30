@@ -115,7 +115,7 @@ Persian digits are accepted in numeric values, so `// انتظار-کد: ۰` and
 | `--verbose` | Print the output of passing tests too |
 | `--timeout=MS` | Deadline for each test file: starting the compiler and running the file, in milliseconds (default: no limit) |
 | `--report=FILE` | Write a machine-readable summary to FILE (one tab-separated line per file) |
-| `--interp` | Run tests with the interpreter instead of compiling them |
+| `--backend=NAME` | `native`, `llvm` or `c` compile the tests (the default is the same as `salam build`: native where it supports the target); `vm` or `tree` interpret them |
 
 Parallel runs are deterministic: each file's output is printed in sorted file
 order after it finishes, so two runs produce the same text. Each test file is
@@ -123,7 +123,7 @@ compiled into its own temporary directory, so parallel builds never share state.
 
 A test that crashes the program (a panic, an out of range index, a fatal
 signal) is reported as `--- FAIL: name` with the panic text, and the tests
-after it in the same file still run. With `--interp` the crash fails the file,
+after it in the same file still run. With `--backend=vm` or `tree` the crash fails the file,
 but the remaining tests in that file do not run.
 
 ## Exit codes

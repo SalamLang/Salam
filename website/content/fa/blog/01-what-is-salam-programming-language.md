@@ -181,7 +181,7 @@ salam build site.salam --platform=web  # تبدیل برنامه‌ی صفحه �
 کامپایلر را در لینوکس یا مک با یک فرمان نصب کنید:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/SalamLang/Salam/refs/heads/main/install.sh | sh
+curl -fsSL https://cdn.salamlang.ir/install.sh | sh
 ```
 
 کاربران ویندوز فرمان PowerShell را از [صفحه‌ی نصب](/install/) اجرا می‌کنند. بعد [آموزش رایگان](/learn/) را دنبال کنید که در ۴۷ درس کوتاه از نخستین برنامه تا سرور وب پیش می‌رود و هر درسش برنامه‌های کامل و خروجی واقعی آن‌ها را دارد.

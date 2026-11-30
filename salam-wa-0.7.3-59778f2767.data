@@ -119855,7 +119855,20 @@ if j > 0: r += "/" end
 r += out.Get(j)
 end
 if p.StartsWith("/") and not r.StartsWith("/"): r = "/" + r end
+repeat parts.Len() in k:
+mem.Free(parts.Get(k) as void*)
+end
 ret r
+end
+func _merge_path(base: URL, ref: str): str:
+dir := _path_dir(base.path)
+if dir.Len() > 0:
+merged := dir + ref
+mem.Free(dir as void*)
+ret merged
+end
+if base.host.Len() > 0: ret "/" + ref end
+ret str.Clone(ref)
 end
 func _path_dir(p: str): str:
 mut slash := -1
@@ -120037,10 +120050,12 @@ end
 u.raw_query = r.raw_query
 if r.path.StartsWith("/"):
 u.path = _remove_dots(r.path)
+if (u.path as void*) != (r.path as void*): mem.Free(r.path as void*) end
 else:
-mut dir := _path_dir(base.path)
-if dir == "" and base.host.Len() > 0: dir = "/" end
-u.path = _remove_dots(dir + r.path)
+joined := _merge_path(base, r.path)
+mem.Free(r.path as void*)
+u.path = _remove_dots(joined)
+if (u.path as void*) != (joined as void*): mem.Free(joined as void*) end
 end
 ret u
 end
@@ -136506,23 +136521,50 @@ b.p = null
 b.len = 0
 b.cap = 0
 end
+func _byte_at(s: str, i: int): int:
+ret ((s as void*) as u8*)[i] as int
+end
+func _is_blank(s: str, i: int): bool:
+b := _byte_at(s, i)
+ret b == 32 or b == 9
+end
+func _free_text(s: str):
+if s.Len() > 0: mem.Free(s as void*) end
+end
+func _free_strings(v &: Vector<str>):
+repeat v.Len() in i:
+mem.Free(v.Get(i) as void*)
+end
+v.Free()
+end
+func _free_info(e: FileInfo):
+_free_text(e.name)
+_free_text(e.mode)
+_free_text(e.raw_date)
+end
+func _free_entries(v &: Vector<FileInfo>):
+repeat v.Len() in i:
+_free_info(v.Get(i))
+end
+v.Free()
+end
 func _is_digits(s: str, from: int, n: int): bool:
 if s.Len() < from + n: ret false end
 mut ok := true
 repeat n in i:
-ch := s.Substr(from + i, 1)
-if ch < "0" or ch > "9": ok = false end
+b := _byte_at(s, from + i)
+if b < 48 or b > 57: ok = false end
 end
 ret ok
 end
 func _code_of(line: str): int:
 if not _is_digits(line, 0, 3): ret 0 end
-ret line.Substr(0, 3).ToInt()
+ret (_byte_at(line, 0) - 48) * 100 + (_byte_at(line, 1) - 48) * 10 + _byte_at(line, 2) - 48
 end
 func _is_final(line: str): bool:
 if line.Len() < 4: ret false end
 if not _is_digits(line, 0, 3): ret false end
-ret line.Substr(3, 1) == " "
+ret _byte_at(line, 3) == 32
 end
 func _fill(c &: Client): bool:
 mut chunk := ""
@@ -136533,8 +136575,14 @@ _tls_slots.Set(c.tls_idx, tc)
 else:
 chunk = tcp.Read(c.conn, 4096)
 end
-if chunk.Len() == 0: ret false end
-c.rxbuf += chunk
+if chunk.Len() == 0:
+if not c.secure: mem.Free(chunk as void*) end
+ret false
+end
+old := c.rxbuf
+c.rxbuf = old + chunk
+_free_text(old)
+mem.Free(chunk as void*)
 ret true
 end
 func _read_line(c &: Client): str:
@@ -136551,10 +136599,18 @@ end
 if idx < 0:
 line := c.rxbuf
 c.rxbuf = ""
+if line.Len() == 0: ret str.Clone("") end
 ret line
 end
-line := c.rxbuf.Substr(0, idx)
-c.rxbuf = c.rxbuf.Substr(idx + 2, c.rxbuf.Len() - idx - 2)
+old := c.rxbuf
+line := old.Substr(0, idx)
+mut rest := old.Substr(idx + 2, old.Len() - idx - 2)
+if rest.Len() == 0:
+mem.Free(rest as void*)
+rest = ""
+end
+c.rxbuf = rest
+mem.Free(old as void*)
 ret line
 end
 func _read_reply(c &: Client): int:
@@ -136573,23 +136629,32 @@ else _is_final(line) and _code_of(line) == opened:
 done = true
 end
 guard++
+mem.Free(line as void*)
 end
 c.last_reply = full
 c.last_code = _code_of(full)
 ret c.last_code
 end
 func _send(c &: Client, line: str): int:
+data := line + "\r\n"
+mut n := 0
 if c.secure:
 mut tc := _tls_slots.Get(c.tls_idx)
-n := tls.Write(tc, line + "\r\n")
+n = tls.Write(tc, data)
 _tls_slots.Set(c.tls_idx, tc)
+else:
+n = tcp.Write(c.conn, data)
+end
+mem.Free(data as void*)
 ret n
 end
-ret tcp.Write(c.conn, line + "\r\n")
+func _forget(c &: Client):
+_free_text(c.last_reply)
+c.last_reply = ""
 end
 func _cmd(c &: Client, line: str): int:
 if line.Find("\r") >= 0 or line.Find("\n") >= 0:
-c.last_reply = "500 refused locally: command contains CR or LF"
+c.last_reply = str.Clone("500 refused locally: command contains CR or LF")
 c.last_code = 500
 ret 500
 end
@@ -136601,87 +136666,114 @@ ret code >= 100 and code < 400
 end
 func _fields(s: str): Vector<str>:
 mut out := Vector {} as Vector<str>
-mut cur := ""
-repeat s.Len() in i:
-ch := s.Substr(i, 1)
-if ch == " " or ch == "\t":
-if cur.Len() > 0:
-out.Push(cur)
-cur = ""
-end
-else:
-cur += ch
+n := s.Len()
+mut from := 0
+repeat n + 1 in i:
+if i >= n or _is_blank(s, i):
+if i > from: out.Push(s.Substr(from, i - from)) end
+from = i + 1
 end
 end
-if cur.Len() > 0: out.Push(cur) end
 ret out
 end
 func _skip_fields(s: str, n: int): int:
 mut pos := 0
 mut seen := 0
 until seen < n and pos < s.Len():
-until pos < s.Len() and (s.Substr(pos, 1) == " " or s.Substr(pos, 1) == "\t"):
+until pos < s.Len() and _is_blank(s, pos):
 pos++
 end
 if pos >= s.Len(): ret pos end
-until pos < s.Len() and s.Substr(pos, 1) != " " and s.Substr(pos, 1) != "\t":
+until pos < s.Len() and not _is_blank(s, pos):
 pos++
 end
 seen++
 end
-until pos < s.Len() and (s.Substr(pos, 1) == " " or s.Substr(pos, 1) == "\t"):
+until pos < s.Len() and _is_blank(s, pos):
 pos++
 end
 ret pos
 end
-func _parse_pasv(reply: str): str:
+func _trimmed(s: str, from: int): str:
+piece := s.Substr(from, s.Len() - from)
+out := str.Trim(piece)
+if (out as void*) != (piece as void*): mem.Free(piece as void*) end
+ret out
+end
+func _trimmed_int(s: str): int:
+t := str.Trim(s)
+value := t.ToInt()
+if (t as void*) != (s as void*): mem.Free(t as void*) end
+ret value
+end
+func _in_parentheses(reply: str): str:
 open_at := reply.Find("(")
-if open_at < 0: ret "" end
+if open_at < 0: ret str.Clone("") end
 rest := reply.Substr(open_at + 1, reply.Len() - open_at - 1)
 close_at := rest.Find(")")
-if close_at < 0: ret "" end
-inner := rest.Substr(0, close_at)
-parts := str.Split(inner, ",")
-defer parts.Free()
-if parts.Len() < 6: ret "" end
-mut host := ""
-repeat 4 in i:
-if i > 0: host += "." end
-host += str.Trim(parts.Get(i))
+if close_at < 0:
+mem.Free(rest as void*)
+ret str.Clone("")
 end
-hi := str.Trim(parts.Get(4)).ToInt()
-lo := str.Trim(parts.Get(5)).ToInt()
+inner := rest.Substr(0, close_at)
+mem.Free(rest as void*)
+ret inner
+end
+func _parse_pasv(reply: str): str:
+inner := _in_parentheses(reply)
+mut parts := str.Split(inner, ",")
+mem.Free(inner as void*)
+defer _free_strings(parts)
+if parts.Len() < 6: ret "" end
+mut address := str.NewBuilder()
+defer str.BufFree(address)
+repeat 4 in i:
+if i > 0: str.BufAppend(address, ".") end
+part := str.Trim(parts.Get(i))
+str.BufAppend(address, part)
+if (part as void*) != (parts.Get(i) as void*): mem.Free(part as void*) end
+end
+hi := _trimmed_int(parts.Get(4))
+lo := _trimmed_int(parts.Get(5))
 port := hi * 256 + lo
 if port <= 0 or port > 65535: ret "" end
-ret host + ":" + conv.FormatInt(port as i64)
+str.BufAppend(address, ":")
+str.BufAppendInt(address, port as i64)
+ret str.BufStr(address)
 end
 func _parse_epsv(reply: str): int:
-open_at := reply.Find("(")
-if open_at < 0: ret 0 end
-rest := reply.Substr(open_at + 1, reply.Len() - open_at - 1)
-close_at := rest.Find(")")
-if close_at < 0: ret 0 end
-inner := rest.Substr(0, close_at)
-if inner.Len() == 0: ret 0 end
+inner := _in_parentheses(reply)
+if inner.Len() == 0:
+mem.Free(inner as void*)
+ret 0
+end
 delim := inner.Substr(0, 1)
-parts := str.Split(inner, delim)
-defer parts.Free()
+mut parts := str.Split(inner, delim)
+mem.Free(delim as void*)
+mem.Free(inner as void*)
+defer _free_strings(parts)
 mut port := 0
-each p in parts:
+repeat parts.Len() in i:
+p := parts.Get(i)
 t := str.Trim(p)
 if t.Len() > 0 and _is_digits(t, 0, t.Len()):
 port = t.ToInt()
 end
+if (t as void*) != (p as void*): mem.Free(t as void*) end
 end
 if port <= 0 or port > 65535: ret 0 end
 ret port
 end
 func _parse_list_line(line: str): FileInfo:
-mut fi := FileInfo {}
 t := str.Trim(line)
-if t.Len() == 0: ret fi end
-f := _fields(t)
-defer f.Free()
+mut f := _fields(t)
+fi := _parse_fields(t, f)
+_free_strings(f)
+if (t as void*) != (line as void*): mem.Free(t as void*) end
+ret fi
+end
+func _parse_fields(t: str, f: Vector<str>): FileInfo:
+mut fi := FileInfo {}
 if f.Len() < 4: ret fi end
 first := f.Get(0)
 if first.Len() >= 8 and first.Find("-") == 2:
@@ -136693,23 +136785,39 @@ else:
 fi.size = third.ToInt() as i64
 end
 at := _skip_fields(t, 3)
-if at < t.Len(): fi.name = str.Trim(t.Substr(at, t.Len() - at)) end
+if at < t.Len(): fi.name = _trimmed(t, at) end
 ret fi
 end
 if first.Len() < 10 or f.Len() < 9: ret fi end
-kind := first.Substr(0, 1)
-fi.is_dir = kind == "d"
-fi.is_link = kind == "l"
+kind := _byte_at(first, 0)
+fi.is_dir = kind == 100
+fi.is_link = kind == 108
 fi.mode = first.Substr(1, first.Len() - 1)
 fi.size = f.Get(4).ToInt() as i64
 fi.raw_date = f.Get(5) + " " + f.Get(6) + " " + f.Get(7)
 at := _skip_fields(t, 8)
 mut name := ""
-if at < t.Len(): name = str.Trim(t.Substr(at, t.Len() - at)) end
+if at < t.Len(): name = _trimmed(t, at) end
 arrow := name.Find(" -> ")
-if fi.is_link and arrow > 0: name = name.Substr(0, arrow) end
+if fi.is_link and arrow > 0:
+short := name.Substr(0, arrow)
+mem.Free(name as void*)
+name = short
+end
 fi.name = name
 ret fi
+end
+func _passive_dial(c &: Client): tcp.Conn:
+_forget(c)
+if _cmd(c, "PASV") != 227: ret tcp.Conn {} end
+addr := _parse_pasv(c.last_reply)
+if addr.Len() == 0: ret tcp.Conn {} end
+sep := addr.Find(":")
+digits := addr.Substr(sep + 1, addr.Len() - sep - 1)
+port := digits.ToInt()
+mem.Free(digits as void*)
+mem.Free(addr as void*)
+ret tcp.Dial(c.host, port)
 end
 func _data_open(c &: Client): DataConn:
 mut d := DataConn {}
@@ -136720,18 +136828,15 @@ if port > 0:
 raw = tcp.Dial(c.host, port)
 end
 end
-if not tcp.ConnOk(raw) and _cmd(c, "PASV") == 227:
-addr := _parse_pasv(c.last_reply)
-if addr.Len() > 0:
-sep := addr.Find(":")
-port := addr.Substr(sep + 1, addr.Len() - sep - 1).ToInt()
-raw = tcp.Dial(c.host, port)
-end
-end
+if not tcp.ConnOk(raw): raw = _passive_dial(c) end
 if not tcp.ConnOk(raw): ret d end
 if c.prot_p:
 tc := tcp.UpgradeTLS(raw, c.tls_cfg)
-if not tls.ConnOk(tc): ret d end
+if not tls.ConnOk(tc):
+mut dead := tc
+tls.Close(dead)
+ret d
+end
 _tls_slots.Push(tc)
 d.tls_idx = _tls_slots.Len() - 1
 d.secure = true
@@ -136813,12 +136918,14 @@ more = false
 else:
 out += chunk
 end
+if chunk.Len() > 0 or not d.secure: mem.Free(chunk as void*) end
 end
 ret out
 end
 func _xfer_in(c &: Client, command: str): str:
 mut dc := _data_open(c)
 if not dc.ok: ret "" end
+_forget(c)
 code := _cmd(c, command)
 if not _good(code):
 _data_close(dc)
@@ -136826,12 +136933,14 @@ ret ""
 end
 body := _drain(dc)
 _data_close(dc)
+_forget(c)
 _read_reply(c)
 ret body
 end
 func _xfer_out(c &: Client, command: str, payload: str): bool:
 mut dc := _data_open(c)
 if not dc.ok: ret false end
+_forget(c)
 code := _cmd(c, command)
 if not _good(code):
 _data_close(dc)
@@ -136840,12 +136949,14 @@ end
 mut sent := 0
 if payload.Len() > 0: sent = _data_write(dc, payload) end
 _data_close(dc)
+_forget(c)
 final := _read_reply(c)
 ret _good(final) and (payload.Len() == 0 or sent > 0)
 end
 func _xfer_in_bytes(c &: Client, command: str): Bytes:
 mut dc := _data_open(c)
 if not dc.ok: ret _bytes_new(0) end
+_forget(c)
 code := _cmd(c, command)
 if not _good(code):
 _data_close(dc)
@@ -136853,12 +136964,14 @@ ret _bytes_new(0)
 end
 body := _drain_bytes(dc)
 _data_close(dc)
+_forget(c)
 _read_reply(c)
 ret body
 end
 func _xfer_out_bytes(c &: Client, command: str, ptr: void*, n: int): bool:
 mut dc := _data_open(c)
 if not dc.ok: ret false end
+_forget(c)
 code := _cmd(c, command)
 if not _good(code):
 _data_close(dc)
@@ -136867,6 +136980,7 @@ end
 mut sent := 0
 if n > 0: sent = _data_write_bytes(dc, ptr, n) end
 _data_close(dc)
+_forget(c)
 final := _read_reply(c)
 ret _good(final) and (n == 0 or sent == n)
 end
@@ -136877,8 +136991,8 @@ if name.Find("/") >= 0: ret false end
 if name.Find("\\") >= 0: ret false end
 ret true
 end
-func _remote_join(base: str, name: str): str:
-if base.Len() == 0: ret name end
+func _child_path(base: str, name: str): str:
+if base.Len() == 0: ret str.Clone(name) end
 if base.EndsWith("/"): ret base + name end
 ret base + "/" + name
 end
@@ -136912,12 +137026,19 @@ if not c.ok or c.secure: ret false end
 if _cmd(c, "AUTH TLS") != 234: ret false end
 c.tls_cfg = cfg
 tc := tcp.UpgradeTLS(c.conn, cfg)
-if not tls.ConnOk(tc): ret false end
+if not tls.ConnOk(tc):
+mut dead := tc
+tls.Detach(dead)
+ret false
+end
 _tls_slots.Push(tc)
 c.tls_idx = _tls_slots.Len() - 1
 c.secure = true
+_free_text(c.rxbuf)
 c.rxbuf = ""
+_forget(c)
 if _cmd(c, "PBSZ 0") == 200:
+_forget(c)
 c.prot_p = _cmd(c, "PROT P") == 200
 end
 ret true
@@ -136956,6 +137077,7 @@ if not c.ok: ret false end
 code := _cmd(c, "USER " + user)
 if code == 230: ret true end
 if code != 331: ret false end
+_forget(c)
 ret _cmd(c, "PASS " + password) == 230
 end
 @en "Quit"
@@ -136973,6 +137095,18 @@ tcp.Close(c.conn)
 end
 end
 c.ok = false
+end
+@en "FreeLastReply"
+@fa "آزادسازی آخرین پاسخ"
+pub func FreeLastReply(c &: Client):
+_forget(c)
+end
+@en "FreeClient"
+@fa "آزادسازی کارخواه"
+pub func FreeClient(c &: Client):
+_forget(c)
+_free_text(c.rxbuf)
+c.rxbuf = ""
 end
 @en "Close"
 @fa "بستن"
@@ -137019,6 +137153,7 @@ if _cmd(c, "PWD") != 257: ret "" end
 q := c.last_reply.Find("\"")
 if q < 0: ret "" end
 rest := c.last_reply.Substr(q + 1, c.last_reply.Len() - q - 1)
+defer mem.Free(rest as void*)
 q2 := rest.Find("\"")
 if q2 < 0: ret "" end
 ret rest.Substr(0, q2)
@@ -137041,20 +137176,32 @@ pub func Rmdir(c &: Client, path: str): bool: ret _cmd(c, "RMD " + path) == 250 
 @en "MkdirAll"
 @fa "ساخت مسیر کامل"
 pub func MkdirAll(c &: Client, path: str): bool:
-parts := str.Split(path, "/")
-defer parts.Free()
-mut cur := ""
-if path.StartsWith("/"): cur = "" end
-mut ok := true
-each part in parts:
+mut parts := str.Split(path, "/")
+defer _free_strings(parts)
+rooted := path.StartsWith("/")
+mut cur := str.Clone("")
+repeat parts.Len() in i:
+part := parts.Get(i)
 if part.Len() > 0:
-cur = _remote_join(cur, part)
-if path.StartsWith("/") and not cur.StartsWith("/"): cur = "/" + cur end
-if not IsDir(c, cur): Mkdir(c, cur) end
+mut next := ""
+if cur.Len() > 0:
+next = cur + "/" + part
+else rooted:
+next = "/" + part
+else:
+next = str.Clone(part)
+end
+mem.Free(cur as void*)
+cur = next
+if not IsDir(c, cur):
+_forget(c)
+Mkdir(c, cur)
+_forget(c)
 end
 end
-ok = IsDir(c, path)
-ret ok
+end
+mem.Free(cur as void*)
+ret IsDir(c, path)
 end
 @en "ListRaw"
 @fa "فهرست خام"
@@ -137069,12 +137216,15 @@ pub func List(c &: Client, path: str): Vector<FileInfo>:
 mut out := Vector {} as Vector<FileInfo>
 body := ListRaw(c, path)
 if body.Len() == 0: ret out end
-lines := str.Split(body, "\n")
-defer lines.Free()
-each line in lines:
-fi := _parse_list_line(line)
+mut lines := str.Split(body, "\n")
+mem.Free(body as void*)
+defer _free_strings(lines)
+repeat lines.Len() in i:
+fi := _parse_list_line(lines.Get(i))
 if fi.name.Len() > 0 and fi.name != "." and fi.name != "..":
 out.Push(fi)
+else:
+_free_info(fi)
 end
 end
 ret out
@@ -137087,11 +137237,21 @@ mut command := "NLST"
 if path.Len() > 0: command = "NLST " + path end
 body := _xfer_in(c, command)
 if body.Len() == 0: ret out end
-lines := str.Split(body, "\n")
-defer lines.Free()
-each line in lines:
+mut lines := str.Split(body, "\n")
+mem.Free(body as void*)
+defer _free_strings(lines)
+repeat lines.Len() in i:
+line := lines.Get(i)
 t := str.Trim(line)
-if t.Len() > 0 and t != "." and t != "..": out.Push(t) end
+if t.Len() > 0 and t != "." and t != "..":
+if (t as void*) == (line as void*):
+out.Push(str.Clone(t))
+else:
+out.Push(t)
+end
+else (t as void*) != (line as void*):
+mem.Free(t as void*)
+end
 end
 ret out
 end
@@ -137099,8 +137259,8 @@ end
 @fa "اندازه"
 pub func Size(c &: Client, path: str): i64:
 if _cmd(c, "SIZE " + path) != 213: ret -1 end
-f := _fields(c.last_reply)
-defer f.Free()
+mut f := _fields(c.last_reply)
+defer _free_strings(f)
 if f.Len() < 2: ret -1 end
 ret f.Get(1).ToInt()
 end
@@ -137108,17 +137268,25 @@ end
 @fa "زمان تغییر"
 pub func ModTime(c &: Client, path: str): str:
 if _cmd(c, "MDTM " + path) != 213: ret "" end
-f := _fields(c.last_reply)
-defer f.Free()
+mut f := _fields(c.last_reply)
+defer _free_strings(f)
 if f.Len() < 2: ret "" end
-ret f.Get(1)
+ret str.Clone(f.Get(1))
 end
 @en "IsDir"
 @fa "پوشه است"
 pub func IsDir(c &: Client, path: str): bool:
 here := Pwd(c)
-if not Cwd(c, path): ret false end
-if here.Len() > 0: Cwd(c, here) end
+_forget(c)
+if not Cwd(c, path):
+_free_text(here)
+ret false
+end
+if here.Len() > 0:
+_forget(c)
+Cwd(c, here)
+end
+_free_text(here)
 ret true
 end
 @en "IsLink"
@@ -137126,22 +137294,31 @@ end
 pub func IsLink(c &: Client, path: str): bool:
 mut slash := -1
 repeat path.Len() in i:
-if path.Substr(i, 1) == "/": slash = i end
+if _byte_at(path, i) == 47: slash = i end
 end
-mut parent := ""
-mut name := path
+mut parent := str.Clone("")
+mut name := str.Clone(path)
 if slash >= 0:
+mem.Free(parent as void*)
+mem.Free(name as void*)
+if slash == 0:
+parent = str.Clone("/")
+else:
 parent = path.Substr(0, slash)
-name = path.Substr(slash + 1, path.Len() - slash - 1)
-if parent.Len() == 0: parent = "/" end
 end
-if name.Len() == 0: ret false end
-entries := List(c, parent)
-defer entries.Free()
+name = path.Substr(slash + 1, path.Len() - slash - 1)
+end
 mut found := false
-each e in entries:
+if name.Len() > 0:
+mut entries := List(c, parent)
+repeat entries.Len() in i:
+e := entries.Get(i)
 if e.name == name and e.is_link: found = true end
 end
+_free_entries(entries)
+end
+mem.Free(parent as void*)
+mem.Free(name as void*)
 ret found
 end
 @en "Exists"
@@ -137216,6 +137393,7 @@ pub func Delete(c &: Client, path: str): bool: ret _cmd(c, "DELE " + path) == 25
 @fa "تغییر نام"
 pub func Rename(c &: Client, from_path: str, to_path: str): bool:
 if _cmd(c, "RNFR " + from_path) != 350: ret false end
+_forget(c)
 ret _cmd(c, "RNTO " + to_path) == 250
 end
 @en "Move"
@@ -137226,18 +137404,25 @@ end
 @en "RemoveAll"
 @fa "حذف همه"
 pub func RemoveAll(c &: Client, path: str): bool:
-if IsLink(c, path): ret Delete(c, path) end
-if not IsDir(c, path): ret Delete(c, path) end
-entries := List(c, path)
-defer entries.Free()
+linked := IsLink(c, path)
+if path.Len() > 0 and not path.EndsWith("/"): _forget(c) end
+if linked: ret Delete(c, path) end
+folder := IsDir(c, path)
+_forget(c)
+if not folder: ret Delete(c, path) end
+mut entries := List(c, path)
+_forget(c)
+defer _free_entries(entries)
 mut ok := true
 each e in entries:
-child := _remote_join(path, e.name)
+child := _child_path(path, e.name)
 if e.is_dir and not e.is_link:
 if not RemoveAll(c, child): ok = false end
 else:
 if not Delete(c, child): ok = false end
 end
+_forget(c)
+mem.Free(child as void*)
 end
 if not Rmdir(c, path): ok = false end
 ret ok
@@ -137246,21 +137431,23 @@ end
 @fa "دریافت پوشه"
 pub func DownloadDir(c &: Client, remote: str, local: str): bool:
 dir.MkdirAll(local)
-entries := List(c, remote)
-defer entries.Free()
+mut entries := List(c, remote)
+defer _free_entries(entries)
 mut ok := true
 each e in entries:
 if not _safe_component(e.name):
 ok = false
 continue
 end
-rchild := _remote_join(remote, e.name)
+rchild := _child_path(remote, e.name)
 lchild := filepath.Join(local, e.name)
 if e.is_dir:
 if not DownloadDir(c, rchild, lchild): ok = false end
 else not e.is_link:
 if not Download(c, rchild, lchild): ok = false end
 end
+mem.Free(rchild as void*)
+mem.Free(lchild as void*)
 end
 ret ok
 end
@@ -137268,21 +137455,24 @@ end
 @fa "ارسال پوشه"
 pub func UploadDir(c &: Client, local: str, remote: str): bool:
 MkdirAll(c, remote)
-names := dir.List(local)
-defer names.Free()
+mut names := dir.List(local)
+defer _free_strings(names)
 mut ok := true
-each name in names:
+repeat names.Len() in i:
+name := names.Get(i)
 if not _safe_component(name):
 ok = false
 continue
 end
 lchild := filepath.Join(local, name)
-rchild := _remote_join(remote, name)
+rchild := _child_path(remote, name)
 if dir.IsDir(lchild):
 if not UploadDir(c, lchild, rchild): ok = false end
 else:
 if not Upload(c, lchild, rchild): ok = false end
 end
+mem.Free(lchild as void*)
+mem.Free(rchild as void*)
 end
 ret ok
 end
@@ -137386,6 +137576,9 @@ pub implicit_tls: bool = false
 @en "require_tls"
 @fa "اجبار تی‌ال‌اس"
 pub require_tls: bool = false
+@en "idle_timeout_ms"
+@fa "مهلت بیکاری میلی‌ثانیه"
+pub idle_timeout_ms: int = 300000
 end
 @en "Server"
 @fa "سرور"
@@ -137989,11 +138182,15 @@ end
 ret first == 22
 end
 end
+func _limit_idle(cfg: Config, fd: i64):
+if cfg.idle_timeout_ms > 0: rawsock.SetTimeout(rawsock.FromFd(fd), cfg.idle_timeout_ms) end
+end
 func _open_data(s &: Session): bool:
 _close_data(s)
 mut raw := tcp.Conn {}
 mut dialed := false
 if s.pasv_on:
+_limit_idle(s.cfg, s.pasv.fd)
 raw = tcp.Accept(s.pasv)
 _close_pasv(s)
 if not tcp.ConnOk(raw):
@@ -138009,6 +138206,7 @@ end
 else:
 ret false
 end
+_limit_idle(s.cfg, raw.fd)
 s.data.conn = raw
 s.data.open = true
 s.data.secure = false
@@ -138026,7 +138224,9 @@ else:
 s.data.tls_conn = tls.WrapServer(raw.fd, s.tcfg)
 end
 if not tls.ConnOk(s.data.tls_conn):
-tcp.Close(raw)
+mut dead := s.data.tls_conn
+tls.Close(dead)
+s.data.tls_conn = tls.Conn {}
 s.data.open = false
 ret false
 end
@@ -138541,6 +138741,9 @@ end
 _reply(s, 234, "AUTH TLS OK")
 s.tls_conn = tls.WrapServer(s.conn.fd, s.tcfg)
 if not tls.ConnOk(s.tls_conn):
+mut dead := s.tls_conn
+tls.Detach(dead)
+s.tls_conn = tls.Conn {}
 s.alive = false
 ret true
 end
@@ -138997,10 +139200,12 @@ mut s := Session {}
 s.cfg = cfg
 s.tcfg = tcfg
 s.conn = tcp.ConnFromFd(fd)
+_limit_idle(cfg, fd)
 if cfg.implicit_tls and tcfg.ok:
 s.tls_conn = tls.WrapServer(fd, tcfg)
 if not tls.ConnOk(s.tls_conn):
-tcp.Close(s.conn)
+mut dead := s.tls_conn
+tls.Close(dead)
 ret
 end
 s.secure = true
@@ -337341,7 +337546,7 @@ pub const JWT_HS384 := "HS384"
 @fa "الگوریتم اچ اس۵۱۲"
 pub const JWT_HS512 := "HS512"
 func _jwt_err(kind: ErrorKind, code: str, message: str): Error:
-ret Error.New(kind, message).WithCode("jwt." + code).Wrap("jwt")
+ret Error.New(kind, message).WithCode(code).Wrap("jwt")
 end
 @en "IsSupportedAlg"
 @fa "الگوریتم پشتیبانی می شود"
@@ -337431,7 +337636,7 @@ bp := _bp(s)
 repeat n in i:
 code := _ub(bp, i)
 if not _b64url_ok(code):
-throw _b64url_err(ErrorKind.Syntax, "invalid " + _byte_text(code), i)
+throw _b64url_err(ErrorKind.Syntax, "invalid " + _byte_text(code), i).OwnMessage()
 end
 end
 if n % 4 == 1:
@@ -337479,17 +337684,35 @@ if key == "exp" or key == "nbf" or key == "iat": ret true end
 ret key == "jti"
 end
 func _append_member(c &: Claims, key: str, rendered_value: str):
+mut sb := str.NewBuilder()
+defer str.BufFree(sb)
 if c.extra.Len() > 0:
-c.extra = c.extra.Concat(",")
+str.BufAppend(sb, c.extra)
+str.BufAppendChar(sb, 44)
 end
-c.extra = c.extra.Concat(_quoted(key)).Concat(":").Concat(rendered_value)
+_append_quoted(sb, key)
+str.BufAppendChar(sb, 58)
+str.BufAppend(sb, rendered_value)
+c.extra = str.BufStr(sb)
 end
 func _emit(sb &: str.StringBuilder, count: int, key: str, rendered: str): int:
 if count > 0: str.BufAppendChar(sb, 44) end
-str.BufAppend(sb, _quoted(key))
+_append_quoted(sb, key)
 str.BufAppendChar(sb, 58)
 str.BufAppend(sb, rendered)
 ret count + 1
+end
+func _emit_text(sb &: str.StringBuilder, count: int, key: str, value: str): int:
+rendered := _quoted(value)
+next := _emit(sb, count, key, rendered)
+mem.Free(rendered as void*)
+ret next
+end
+func _emit_int(sb &: str.StringBuilder, count: int, key: str, value: i64): int:
+rendered := conv.FormatInt(value)
+next := _emit(sb, count, key, rendered)
+mem.Free(rendered as void*)
+ret next
 end
 @en "NewClaims"
 @fa "ادعاهای جدید"
@@ -337503,7 +337726,9 @@ if key == "iss": c.iss = value ret end
 if key == "sub": c.sub = value ret end
 if key == "aud": c.aud = value ret end
 if key == "jti": c.jti = value ret end
-_append_member(c, key, _quoted(value))
+rendered := _quoted(value)
+_append_member(c, key, rendered)
+mem.Free(rendered as void*)
 end
 @en "SetInt"
 @fa "تنظیم عدد"
@@ -337511,7 +337736,9 @@ pub func SetInt(c &: Claims, key: str, value: i64):
 if key == "exp": c.exp = value ret end
 if key == "nbf": c.nbf = value ret end
 if key == "iat": c.iat = value ret end
-_append_member(c, key, conv.FormatInt(value))
+rendered := conv.FormatInt(value)
+_append_member(c, key, rendered)
+mem.Free(rendered as void*)
 end
 @en "SetBool"
 @fa "تنظیم منطقی"
@@ -337547,27 +337774,27 @@ defer str.BufFree(sb)
 str.BufAppendChar(sb, 123)
 mut count := 0
 if c.iss.Len() > 0:
-count = _emit(sb, count, "iss", _quoted(c.iss))
+count = _emit_text(sb, count, "iss", c.iss)
 end
 if c.sub.Len() > 0:
-count = _emit(sb, count, "sub", _quoted(c.sub))
+count = _emit_text(sb, count, "sub", c.sub)
 end
 if c.aud_raw.Len() > 0:
 count = _emit(sb, count, "aud", c.aud_raw)
 else c.aud.Len() > 0:
-count = _emit(sb, count, "aud", _quoted(c.aud))
+count = _emit_text(sb, count, "aud", c.aud)
 end
 if c.exp != 0 as i64:
-count = _emit(sb, count, "exp", conv.FormatInt(c.exp))
+count = _emit_int(sb, count, "exp", c.exp)
 end
 if c.nbf != 0 as i64:
-count = _emit(sb, count, "nbf", conv.FormatInt(c.nbf))
+count = _emit_int(sb, count, "nbf", c.nbf)
 end
 if c.iat != 0 as i64:
-count = _emit(sb, count, "iat", conv.FormatInt(c.iat))
+count = _emit_int(sb, count, "iat", c.iat)
 end
 if c.jti.Len() > 0:
-count = _emit(sb, count, "jti", _quoted(c.jti))
+count = _emit_text(sb, count, "jti", c.jti)
 end
 if c.extra.Len() > 0:
 if count > 0: str.BufAppendChar(sb, 44) end
@@ -337644,6 +337871,11 @@ text := str.BufStr(value)
 http.SetHeader(ctx, "WWW-Authenticate", text)
 mem.Free(text as void*)
 end
+func _send_error(ctx: i64, code: str, reason: str):
+body := _json_error(code, reason)
+http.Json(ctx, body)
+mem.Free(body as void*)
+end
 @en "NewGuard"
 @fa "نگهبان جدید"
 pub func NewGuard(secret: str): Guard:
@@ -337673,7 +337905,7 @@ pub func Check(ctx: i64, g: Guard): Token throw:
 raw := TokenFrom(ctx, g)
 defer _free_text(raw)
 if raw.Len() == 0:
-throw _jwt_err(ErrorKind.NotFound, "missing_token", "missing bearer token")
+throw _jwt_err(ErrorKind.NotFound, "jwt.missing_token", "missing bearer token")
 end
 ret try Verify(raw, g.secret, g.opts)
 end
@@ -337681,19 +337913,19 @@ end
 @fa "غیرمجاز"
 pub func Unauthorized(ctx: i64, g: Guard, reason: str):
 _challenge(ctx, g, true)
-http.Json(ctx, _json_error("unauthorized", reason))
+_send_error(ctx, "unauthorized", reason)
 end
 @en "MissingCredential"
 @fa "بدون گواهی"
 pub func MissingCredential(ctx: i64, g: Guard):
 _challenge(ctx, g, false)
-http.Json(ctx, _json_error("unauthorized", "missing bearer token"))
+_send_error(ctx, "unauthorized", "missing bearer token")
 end
 @en "Forbidden"
 @fa "ممنوع"
 pub func Forbidden(ctx: i64, reason: str):
 http.SetStatus(ctx, 403)
-http.Json(ctx, _json_error("forbidden", reason))
+_send_error(ctx, "forbidden", reason)
 end
 @en "Require"
 @fa "نیاز"
@@ -337729,7 +337961,9 @@ end
 pub func RequireClaim(ctx: i64, g: Guard, key: str, value: str, t &: Token): bool:
 if not Require(ctx, g, t): ret false end
 if not ListHas(t, key, value):
-Forbidden(ctx, "missing ".Concat(key).Concat(": ").Concat(value))
+why := "missing " + key + ": " + value
+Forbidden(ctx, why)
+mem.Free(why as void*)
 ret false
 end
 ret true
@@ -337828,7 +338062,14 @@ escaped = true
 break
 end
 end
-if escaped: ret _unescape(text.Substr(start, length)) == key end
+if escaped:
+piece := text.Substr(start, length)
+plain := _unescape(piece)
+same := plain == key
+mem.Free(piece as void*)
+mem.Free(plain as void*)
+ret same
+end
 ret _slice_eq(text, start, length, key)
 end
 func _member_all(text: str, key: str, count &: int): str:
@@ -338069,14 +338310,17 @@ end
 func _free_text(s: str):
 if s.Len() > 0: mem.Free(s as void*) end
 end
-func _quoted(s: str): str:
+func _append_quoted(sb &: str.StringBuilder, s: str):
 escaped := _escape(s)
-mut sb := str.NewBuilder()
-defer str.BufFree(sb)
 str.BufAppendChar(sb, 34)
 str.BufAppend(sb, escaped)
 str.BufAppendChar(sb, 34)
 mem.Free(escaped as void*)
+end
+func _quoted(s: str): str:
+mut sb := str.NewBuilder()
+defer str.BufFree(sb)
+_append_quoted(sb, s)
 ret str.BufStr(sb)
 end
 package jwt
@@ -338159,11 +338403,11 @@ func _header_json(alg: str, kid: str): str:
 mut sb := str.NewBuilder()
 defer str.BufFree(sb)
 str.BufAppend(sb, `{"alg":`)
-str.BufAppend(sb, _quoted(alg))
+_append_quoted(sb, alg)
 str.BufAppend(sb, `,"typ":"JWT"`)
 if kid.Len() > 0:
 str.BufAppend(sb, `,"kid":`)
-str.BufAppend(sb, _quoted(kid))
+_append_quoted(sb, kid)
 end
 str.BufAppendChar(sb, 125)
 out := str.BufStr(sb)
@@ -338188,10 +338432,10 @@ end
 @fa "امضای جیسون"
 pub func SignJSON(payload_json: str, alg: str, kid: str, secret: str): str throw:
 if not IsSupportedAlg(alg):
-throw _jwt_err(ErrorKind.Unsupported, "bad_alg", "unsupported algorithm")
+throw _jwt_err(ErrorKind.Unsupported, "jwt.bad_alg", "unsupported algorithm")
 end
 if secret.Len() == 0:
-throw _jwt_err(ErrorKind.InvalidArgument, "empty_secret", "empty secret")
+throw _jwt_err(ErrorKind.InvalidArgument, "jwt.empty_secret", "empty secret")
 end
 header := _header_json(alg, kid)
 head64 := B64UrlEncode(header)
@@ -338221,27 +338465,37 @@ end
 @en "SignWithKid"
 @fa "امضا با شناسه کلید"
 pub func SignWithKid(c: Claims, alg: str, kid: str, secret: str): str throw:
-ret try SignJSON(ClaimsJSON(c), alg, kid, secret)
+payload := ClaimsJSON(c)
+defer mem.Free(payload as void*)
+ret try SignJSON(payload, alg, kid, secret)
 end
 @en "Sign"
 @fa "امضا"
 pub func Sign(c: Claims, alg: str, secret: str): str throw:
-ret try SignJSON(ClaimsJSON(c), alg, "", secret)
+payload := ClaimsJSON(c)
+defer mem.Free(payload as void*)
+ret try SignJSON(payload, alg, "", secret)
 end
 @en "SignHS256"
 @fa "امضای اچ اس۲۵۶"
 pub func SignHS256(c: Claims, secret: str): str throw:
-ret try SignJSON(ClaimsJSON(c), JWT_HS256, "", secret)
+payload := ClaimsJSON(c)
+defer mem.Free(payload as void*)
+ret try SignJSON(payload, JWT_HS256, "", secret)
 end
 @en "SignHS384"
 @fa "امضای اچ اس۳۸۴"
 pub func SignHS384(c: Claims, secret: str): str throw:
-ret try SignJSON(ClaimsJSON(c), JWT_HS384, "", secret)
+payload := ClaimsJSON(c)
+defer mem.Free(payload as void*)
+ret try SignJSON(payload, JWT_HS384, "", secret)
 end
 @en "SignHS512"
 @fa "امضای اچ اس۵۱۲"
 pub func SignHS512(c: Claims, secret: str): str throw:
-ret try SignJSON(ClaimsJSON(c), JWT_HS512, "", secret)
+payload := ClaimsJSON(c)
+defer mem.Free(payload as void*)
+ret try SignJSON(payload, JWT_HS512, "", secret)
 end
 package jwt
 @en "Token"
@@ -338274,6 +338528,21 @@ pub signature: str = ""
 @en "valid"
 @fa "معتبر"
 pub valid: bool = false
+end
+func _release(t: Token):
+c := t.claims
+if (c.aud as void*) != (c.aud_raw as void*): _free_text(c.aud) end
+_free_text(c.aud_raw)
+_free_text(c.iss)
+_free_text(c.sub)
+_free_text(c.jti)
+_free_text(t.alg)
+_free_text(t.typ)
+_free_text(t.kid)
+_free_text(t.header_json)
+_free_text(t.payload_json)
+_free_text(t.signing_input)
+_free_text(t.signature)
 end
 func _claim_raw(t: Token, key: str, found &: bool): str:
 ret _member_raw(t.payload_json, key, found)
@@ -338350,16 +338619,23 @@ defer _free_text(scopes)
 if scopes.Len() == 0 or want.Len() == 0: ret false end
 n := scopes.Len()
 w := want.Len()
+bp := _bp(scopes)
 mut i := 0
 until i < n:
 mut e := i
-until e < n and scopes.Substr(e, 1) != " ":
+until e < n and _ub(bp, e) != 32:
 e++
 end
-if e - i == w and scopes.Substr(i, w) == want: ret true end
+if e - i == w and _slice_eq(scopes, i, w, want): ret true end
 i = e + 1
 end
 ret false
+end
+@en "FreeToken"
+@fa "آزادسازی توکن"
+pub func FreeToken(t &: Token):
+_release(t)
+t = Token {}
 end
 @en "SecondsRemaining"
 @fa "ثانیه های باقی مانده"
@@ -338471,6 +338747,7 @@ func _time_claim(payload: str, key: str, dup &: str): i64 throw:
 raw := _once(payload, key, dup)
 if raw.Len() == 0: ret 0 as i64 end
 if not _numeric_raw(raw):
+_free_text(raw)
 throw _bad_claim("claim is not a number", key)
 end
 value := _raw_to_i64(raw)
@@ -338494,31 +338771,47 @@ func _segment(text: str, start: int, part: str): str throw:
 try:
 ret B64UrlDecode(text)
 catch e:
-throw Error.At(
-ErrorKind.Syntax, "invalid base64url segment", start + e.offset
-).WithCode("jwt.bad_base64").WithPath(part).Wrap("jwt")
+at := start + e.offset
+e.Release()
+throw Error.At(ErrorKind.Syntax, "invalid base64url segment", at).WithCode(
+"jwt.bad_base64"
+).WithPath(part).Wrap("jwt")
 end
 end
 func _bad_json(member: str): Error:
-ret _jwt_err(ErrorKind.Syntax, "bad_json", "invalid JSON in header or payload").WithPath(member)
+ret _jwt_err(
+ErrorKind.Syntax, "jwt.bad_json", "invalid JSON in header or payload"
+).WithPath(member)
 end
 func _parse(token: str): Token throw:
 mut h := ""
 mut p := ""
 mut s := ""
 if not _split3(token, h, p, s):
-throw _jwt_err(ErrorKind.Syntax, "malformed", "malformed token")
+throw _jwt_err(ErrorKind.Syntax, "jwt.malformed", "malformed token")
 end
 head_part := h
 body_part := p
 defer _free_text(head_part)
 defer _free_text(body_part)
-header := try _segment(h, 0, "header")
-payload := try _segment(p, h.Len() + 1, "payload")
+mut header := ""
+mut payload := ""
+try:
+header = _segment(h, 0, "header")
+payload = _segment(p, h.Len() + 1, "payload")
+catch e:
+_free_text(header)
+_free_text(s)
+throw e
+end
 mut t := Token {}
 mut alg_count := 0
 alg := _take_str(_member_all(header, "alg", alg_count))
 if alg_count != 1:
+_free_text(alg)
+_free_text(header)
+_free_text(payload)
+_free_text(s)
 throw _bad_json("alg")
 end
 mut dup := ""
@@ -338535,9 +338828,16 @@ str.BufAppend(joined, p)
 t.signing_input = str.BufStr(joined)
 t.signature = s
 mut c := Claims {}
-try _read_claims(payload, c, dup)
+try:
+_read_claims(payload, c, dup)
+catch e:
+t.claims = c
+_release(t)
+throw e
+end
 t.claims = c
 if dup.Len() > 0:
+_release(t)
 throw _bad_json(dup)
 end
 ret t
@@ -338556,22 +338856,24 @@ func _rejected(code: str, message: str): Error:
 ret _jwt_err(ErrorKind.PermissionDenied, code, message)
 end
 func _bad_claim(message: str, claim: str): Error:
-ret _rejected("bad_claim", message).WithPath(claim)
+ret _rejected("jwt.bad_claim", message).WithPath(claim)
 end
 func _missing(claim: str): Error:
-ret _jwt_err(ErrorKind.MissingKey, "missing_claim", "required claim missing").WithPath(claim)
+ret _jwt_err(
+ErrorKind.MissingKey, "jwt.missing_claim", "required claim missing"
+).WithPath(claim)
 end
 func _check_time(t: Token, opts: Options) throw:
 mut now := opts.now
 if now == 0 as i64: now = time.Now() end
 if t.claims.exp != 0 as i64 and now - opts.leeway >= t.claims.exp:
-throw _rejected("expired", "token expired")
+throw _rejected("jwt.expired", "token expired")
 end
 if t.claims.nbf != 0 as i64 and now + opts.leeway < t.claims.nbf:
-throw _rejected("not_yet_valid", "token not yet valid")
+throw _rejected("jwt.not_yet_valid", "token not yet valid")
 end
 if t.claims.iat != 0 as i64 and now + opts.leeway < t.claims.iat:
-throw _rejected("issued_in_future", "token issued in the future")
+throw _rejected("jwt.issued_in_future", "token issued in the future")
 end
 end
 func _check_required(t: Token, opts: Options) throw:
@@ -338594,6 +338896,30 @@ end
 try _check_required(t, opts)
 try _check_time(t, opts)
 end
+func _check_token(t: Token, secret: str, opts: Options) throw:
+if secret.Len() == 0:
+throw _jwt_err(ErrorKind.InvalidArgument, "jwt.empty_secret", "empty secret")
+end
+if not IsSupportedAlg(t.alg):
+throw _jwt_err(ErrorKind.Unsupported, "jwt.bad_alg", "unsupported algorithm")
+end
+if opts.alg.Len() > 0 and opts.alg != t.alg:
+throw _rejected("jwt.alg_mismatch", "algorithm mismatch")
+end
+if opts.check_typ and not _typ_ok(t.typ):
+throw _jwt_err(ErrorKind.Unsupported, "jwt.bad_typ", "unexpected typ header")
+end
+if _member_count(t.header_json, "crit") > 0:
+throw _jwt_err(ErrorKind.Unsupported, "jwt.crit", "unsupported crit header")
+end
+expected := _signature(t.alg, secret, t.signing_input)
+matched := crypto.SecretEquals(expected, t.signature)
+_free_text(expected)
+if not matched:
+throw _rejected("jwt.bad_signature", "signature does not match")
+end
+try _check_claims(t, opts)
+end
 @en "DefaultOptions"
 @fa "گزینه های پیش فرض"
 pub func DefaultOptions(): Options:
@@ -338613,28 +338939,12 @@ end
 @fa "تایید"
 pub func Verify(token: str, secret: str, opts: Options): Token throw:
 mut t := try _parse(token)
-if secret.Len() == 0:
-throw _jwt_err(ErrorKind.InvalidArgument, "empty_secret", "empty secret")
+try:
+_check_token(t, secret, opts)
+catch e:
+_release(t)
+throw e
 end
-if not IsSupportedAlg(t.alg):
-throw _jwt_err(ErrorKind.Unsupported, "bad_alg", "unsupported algorithm")
-end
-if opts.alg.Len() > 0 and opts.alg != t.alg:
-throw _rejected("alg_mismatch", "algorithm mismatch")
-end
-if opts.check_typ and not _typ_ok(t.typ):
-throw _jwt_err(ErrorKind.Unsupported, "bad_typ", "unexpected typ header")
-end
-if _member_count(t.header_json, "crit") > 0:
-throw _jwt_err(ErrorKind.Unsupported, "crit", "unsupported crit header")
-end
-expected := _signature(t.alg, secret, t.signing_input)
-matched := crypto.SecretEquals(expected, t.signature)
-_free_text(expected)
-if not matched:
-throw _rejected("bad_signature", "signature does not match")
-end
-try _check_claims(t, opts)
 t.valid = true
 ret t
 end
@@ -338648,7 +338958,9 @@ end
 pub func IsValid(token: str, secret: str, opts: Options): bool:
 try:
 t := Verify(token, secret, opts)
-ret t.valid
+valid := t.valid
+_release(t)
+ret valid
 catch:
 ret false
 end
@@ -379251,6 +379563,17 @@ end
 end
 ret r
 end
+func _imap_accepted(c &: IMAPClient, cmd: str): bool:
+mut r := Command(c, cmd)
+ok := r.ok
+FreeReply(r)
+ret ok
+end
+func _imap_lines(c &: IMAPClient, cmd: str): Vector<str>:
+r := Command(c, cmd)
+if r.status.Len() > 0: mem.Free(r.status as void*) end
+ret r.lines
+end
 func _imap_connect_common(conn: tcp.Conn): IMAPClient:
 mut c := IMAPClient { conn = conn }
 if not tcp.ConnOk(conn):
@@ -379260,6 +379583,7 @@ end
 mut eof := false
 greeting := _imap_read_line(c, eof)
 c.ok = str.Contains(greeting, "* OK")
+mem.Free(greeting as void*)
 ret c
 end
 @en "DialIMAP"
@@ -379282,6 +379606,7 @@ end
 mut eof := false
 greeting := _imap_read_line(c, eof)
 c.ok = str.Contains(greeting, "* OK")
+mem.Free(greeting as void*)
 ret c
 end
 @en "Command"
@@ -379289,42 +379614,59 @@ end
 pub func Command(c &: IMAPClient, cmd: str): IMAPReply:
 tag := _imap_next_tag(c)
 _imap_send_line(c, tag + " " + cmd)
-ret _imap_read_reply(c, tag)
+reply := _imap_read_reply(c, tag)
+mem.Free(tag as void*)
+ret reply
+end
+@en "FreeReply"
+@fa "آزادسازی پاسخ"
+pub func FreeReply(r &: IMAPReply):
+if r.status.Len() > 0: mem.Free(r.status as void*) end
+r.status = ""
+repeat r.lines.Len() in i:
+mem.Free(r.lines.Get(i) as void*)
+end
+r.lines.Free()
+r.ok = false
+end
+@en "FreeIMAP"
+@fa "آزادسازی آی‌مپ"
+pub func FreeIMAP(c &: IMAPClient):
+if c.rxbuf.Len() > 0: mem.Free(c.rxbuf as void*) end
+c.rxbuf = ""
 end
 @en "Login"
 @fa "ورود"
 pub func Login(c &: IMAPClient, username: str, password: str): bool:
-r := Command(c, "LOGIN \"" + username + "\" \"" + password + "\"")
-ret r.ok
+ret _imap_accepted(c, "LOGIN \"" + username + "\" \"" + password + "\"")
 end
 @en "LoginXOAuth2"
 @fa "ورود ایکس‌اواث۲"
 pub func LoginXOAuth2(c &: IMAPClient, username: str, access_token: str): bool:
-r := Command(c, "AUTHENTICATE XOAUTH2 " + BuildXOAuth2(username, access_token))
-ret r.ok
+token := BuildXOAuth2(username, access_token)
+ok := _imap_accepted(c, "AUTHENTICATE XOAUTH2 " + token)
+mem.Free(token as void*)
+ret ok
 end
 @en "Select"
 @fa "انتخاب"
 pub func Select(c &: IMAPClient, mailbox: str): bool:
-r := Command(c, "SELECT \"" + mailbox + "\"")
-ret r.ok
+ret _imap_accepted(c, "SELECT \"" + mailbox + "\"")
 end
 @en "List"
 @fa "فهرست صندوق‌ها"
 pub func List(c &: IMAPClient, reference: str, pattern: str): Vector<str>:
-r := Command(c, "LIST \"" + reference + "\" \"" + pattern + "\"")
-ret r.lines
+ret _imap_lines(c, "LIST \"" + reference + "\" \"" + pattern + "\"")
 end
 @en "Fetch"
 @fa "دریافت پیام‌ها"
 pub func Fetch(c &: IMAPClient, seq: str, items: str): Vector<str>:
-r := Command(c, "FETCH " + seq + " (" + items + ")")
-ret r.lines
+ret _imap_lines(c, "FETCH " + seq + " (" + items + ")")
 end
 @en "Logout"
 @fa "خروج آی‌مپ"
 pub func Logout(c &: IMAPClient):
-Command(c, "LOGOUT")
+_imap_accepted(c, "LOGOUT")
 if c.secure:
 mut tc := _imap_tls_get(c.tls_idx)
 tls.Close(tc)
@@ -379334,6 +379676,7 @@ tcp.Close(c.conn)
 end
 end
 package email
+import mem
 import str
 import encoding
 @en "BuildXOAuth2"
@@ -379349,7 +379692,9 @@ str.BufAppend(sb, access_token)
 str.BufAppendChar(sb, 1)
 str.BufAppendChar(sb, 1)
 raw := str.BufStr(sb)
-ret encoding.Base64Encode(raw)
+out := encoding.Base64Encode(raw)
+mem.Free(raw as void*)
+ret out
 end
 package email
 import mem
@@ -379449,6 +379794,12 @@ end
 func _pop3_ok(reply: str): bool:
 ret reply.Len() >= 3 and reply.StartsWith("+OK")
 end
+func _pop3_accepted(c &: POP3Client, line: str): bool:
+reply := _pop3_command(c, line)
+ok := _pop3_ok(reply)
+mem.Free(reply as void*)
+ret ok
+end
 func _pop3_read_multiline(c &: POP3Client): Vector<str>:
 mut out := Vector {} as Vector<str>
 mut done := false
@@ -379478,6 +379829,7 @@ ret c
 end
 greeting := _pop3_read_line(c)
 c.ok = _pop3_ok(greeting)
+mem.Free(greeting as void*)
 ret c
 end
 @en "DialPOP3"
@@ -379499,17 +379851,18 @@ ret c
 end
 greeting := _pop3_read_line(c)
 c.ok = _pop3_ok(greeting)
+mem.Free(greeting as void*)
 ret c
 end
 @en "User"
 @fa "کاربر"
 pub func User(c &: POP3Client, username: str): bool:
-ret _pop3_ok(_pop3_command(c, "USER " + username))
+ret _pop3_accepted(c, "USER " + username)
 end
 @en "Pass"
 @fa "گذرواژه"
 pub func Pass(c &: POP3Client, password: str): bool:
-ret _pop3_ok(_pop3_command(c, "PASS " + password))
+ret _pop3_accepted(c, "PASS " + password)
 end
 @en "Stat"
 @fa "وضعیت"
@@ -379519,15 +379872,16 @@ end
 @en "POP3List"
 @fa "فهرست پیام‌های پاپ۳"
 pub func POP3List(c &: POP3Client): Vector<str>:
-reply := _pop3_command(c, "LIST")
-if not _pop3_ok(reply): ret Vector {} end
+if not _pop3_accepted(c, "LIST"): ret Vector {} end
 ret _pop3_read_multiline(c)
 end
 @en "Retr"
 @fa "دریافت پیام پاپ۳"
 pub func Retr(c &: POP3Client, msgnum: int): str:
-reply := _pop3_command(c, "RETR " + str.FromInt(msgnum as i64))
-if not _pop3_ok(reply): ret "" end
+number := str.FromInt(msgnum as i64)
+accepted := _pop3_accepted(c, "RETR " + number)
+mem.Free(number as void*)
+if not accepted: ret "" end
 mut lines := _pop3_read_multiline(c)
 out := str.Join(lines, "\r\n")
 each l in lines:
@@ -379539,12 +379893,21 @@ end
 @en "Dele"
 @fa "حذف"
 pub func Dele(c &: POP3Client, msgnum: int): bool:
-ret _pop3_ok(_pop3_command(c, "DELE " + str.FromInt(msgnum as i64)))
+number := str.FromInt(msgnum as i64)
+ok := _pop3_accepted(c, "DELE " + number)
+mem.Free(number as void*)
+ret ok
+end
+@en "FreePOP3"
+@fa "آزادسازی پاپ۳"
+pub func FreePOP3(c &: POP3Client):
+if c.rxbuf.Len() > 0: mem.Free(c.rxbuf as void*) end
+c.rxbuf = ""
 end
 @en "POP3Quit"
 @fa "خروج پاپ۳"
 pub func POP3Quit(c &: POP3Client):
-_pop3_command(c, "QUIT")
+_pop3_accepted(c, "QUIT")
 if c.secure:
 mut tc := _pop3_tls_get(c.tls_idx)
 tls.Close(tc)
@@ -379666,7 +380029,10 @@ ret n
 end
 func _smtp_code(reply: str): int:
 if reply.Len() < 3: ret 0 end
-ret reply.Substr(0, 3).ToInt()
+digits := reply.Substr(0, 3)
+code := digits.ToInt()
+mem.Free(digits as void*)
+ret code
 end
 func _smtp_command(c &: SMTPClient, line: str): bool:
 _smtp_send_line(c, line)
@@ -379689,6 +380055,10 @@ out += "\r\n"
 end
 i++
 end
+repeat lines.Len() in k:
+mem.Free(lines.Get(k) as void*)
+end
+lines.Free()
 ret out
 end
 func _hdr_line(name: str, value: str): str:
@@ -379703,6 +380073,40 @@ end
 c.last_reply = _smtp_read_reply(c)
 c.ok = _smtp_code(c.last_reply) == 220
 ret c
+end
+func _send_session(
+c &: SMTPClient,
+host: str,
+use_tls: bool,
+username: str,
+password: str,
+from: str,
+to_addr: str,
+subject: str,
+text_body: str,
+html_body: str
+): bool:
+FreeLastReply(c)
+if not Hello(c, "localhost"): ret false end
+FreeLastReply(c)
+if not use_tls:
+if not StartTLS(c, host): ret false end
+FreeLastReply(c)
+if not Hello(c, "localhost"): ret false end
+FreeLastReply(c)
+end
+if username.Len() > 0:
+if not AuthPlain(c, username, password): ret false end
+FreeLastReply(c)
+end
+if not MailFrom(c, from): ret false end
+FreeLastReply(c)
+if not RcptTo(c, to_addr): ret false end
+FreeLastReply(c)
+msg := BuildMessage(from, to_addr, subject, text_body, html_body)
+ok := Data(c, msg)
+mem.Free(msg as void*)
+ret ok
 end
 @en "DialSMTP"
 @fa "اتصال اس‌ام‌تی‌پی"
@@ -379739,6 +380143,7 @@ tc := tls.WrapClient(c.conn.fd, cfg)
 if not tls.ConnOk(tc): ret false end
 c.secure = true
 c.tls_idx = _smtp_tls_store(tc)
+if c.rxbuf.Len() > 0: mem.Free(c.rxbuf as void*) end
 c.rxbuf = ""
 ret true
 end
@@ -379746,7 +380151,9 @@ end
 @fa "ورود با احراز هویت"
 pub func AuthLogin(c &: SMTPClient, username: str, password: str): bool:
 if not _smtp_command(c, "AUTH LOGIN"): ret false end
+FreeLastReply(c)
 if not _smtp_command(c, encoding.Base64Encode(username)): ret false end
+FreeLastReply(c)
 ret _smtp_command(c, encoding.Base64Encode(password))
 end
 @en "AuthPlain"
@@ -379782,6 +380189,7 @@ if not _smtp_command(c, "DATA"): ret false end
 stuffed := _dot_stuff(raw_message)
 _smtp_send_line(c, stuffed)
 if stuffed.Len() > 0: mem.Free(stuffed as void*) end
+FreeLastReply(c)
 ret _smtp_command(c, ".")
 end
 @en "Quit"
@@ -379795,6 +380203,19 @@ _smtp_tls_put(c.tls_idx, tc)
 else:
 tcp.Close(c.conn)
 end
+end
+@en "FreeLastReply"
+@fa "آزادسازی آخرین پاسخ"
+pub func FreeLastReply(c &: SMTPClient):
+if c.last_reply.Len() > 0: mem.Free(c.last_reply as void*) end
+c.last_reply = ""
+end
+@en "FreeSMTP"
+@fa "آزادسازی اس‌ام‌تی‌پی"
+pub func FreeSMTP(c &: SMTPClient):
+FreeLastReply(c)
+if c.rxbuf.Len() > 0: mem.Free(c.rxbuf as void*) end
+c.rxbuf = ""
 end
 @en "BuildMessage"
 @fa "ساخت پیام"
@@ -379842,27 +380263,16 @@ c = DialSMTPTLS(host, port)
 else:
 c = DialSMTP(host, port)
 end
-if not c.ok: ret false end
-if not Hello(c, "localhost"): ret false end
-if not use_tls:
-if not StartTLS(c, host):
+mut sent := false
+if c.ok:
+sent = _send_session(
+c, host, use_tls, username, password, from, to_addr, subject, text_body, html_body
+)
+FreeLastReply(c)
 Quit(c)
-ret false
 end
-if not Hello(c, "localhost"):
-Quit(c)
-ret false
-end
-end
-if username.Len() > 0:
-if not AuthPlain(c, username, password): ret false end
-end
-if not MailFrom(c, from): ret false end
-if not RcptTo(c, to_addr): ret false end
-msg := BuildMessage(from, to_addr, subject, text_body, html_body)
-ok := Data(c, msg)
-Quit(c)
-ret ok
+FreeSMTP(c)
+ret sent
 end
 @en "fastcgi"
 @fa "فست سی جی آی"
@@ -383171,6 +383581,7 @@ ret _finish(rep, o, cur_url)
 end
 compress.BufFree(rep.body)
 if hops >= o.max_redirects:
+_free_text(loc)
 ret _Reply {
 status = rep.status,
 head = rep.head,
@@ -383179,6 +383590,7 @@ url = cur_url
 }
 end
 if _has_space_or_control(loc):
+_free_text(loc)
 ret _Reply {
 status = rep.status,
 head = rep.head,
@@ -383190,6 +383602,7 @@ mut next := url.URL {}
 try:
 next = url.Join(u, loc)
 catch e:
+_free_text(loc)
 ret _Reply {
 status = rep.status,
 head = rep.head,
@@ -383199,14 +383612,20 @@ url = cur_url
 end
 ne := _scheme_ok(next)
 if ne.Len() > 0:
+why := "redirect: " + ne
+mem.Free(ne as void*)
+_free_joined(next, u)
+_free_text(loc)
 ret _Reply {
 status = rep.status,
 head = rep.head,
-err = "redirect: " + ne,
+err = why,
 url = cur_url
 }
 end
 if str.EqualFold(u.scheme, "https") and str.EqualFold(next.scheme, "http"):
+_free_joined(next, u)
+_free_text(loc)
 ret _Reply {
 status = rep.status,
 head = rep.head,
@@ -383588,10 +384007,10 @@ ret _check_block(block)
 end
 func _scheme_ok(u: url.URL): str:
 if not str.EqualFold(u.scheme, "http") and not str.EqualFold(u.scheme, "https"):
-if u.scheme.Len() == 0: ret "the URL has no scheme" end
+if u.scheme.Len() == 0: ret str.Clone("the URL has no scheme") end
 ret "unsupported URL scheme '" + u.scheme + "'"
 end
-if u.host.Len() == 0: ret "no host in URL" end
+if u.host.Len() == 0: ret str.Clone("no host in URL") end
 ret ""
 end
 func _redirect_target(rep: _Reply): str:
@@ -391627,6 +392046,7 @@ end
 _log_line(host, method, raw, http.Status(ctx))
 end
 package httpproxy
+import mem
 import str
 import net.tunnel
 import net.socks
@@ -391680,7 +392100,9 @@ end
 @en "Handshake"
 @fa "دست‌دهی"
 pub func Handshake(s: dyn tunnel.Stream, target: tunnel.Addr): bool:
-ret ClientHandshake(s, this.client, target.host, target.port).ok
+r := ClientHandshake(s, this.client, target.host, target.port)
+if r.err.Len() > 0: mem.Free(r.err as void*) end
+ret r.ok
 end
 @en "Name"
 @fa "نام"
@@ -391690,6 +392112,130 @@ end
 end
 func _fail(msg: str): tunnel.Session:
 ret tunnel.Session { error = msg }
+end
+func _challenge(cfg: ServerConfig, s: dyn tunnel.Stream, close: bool):
+line := "Proxy-Authenticate: Basic realm=\"" + cfg.realm + "\"\r\n"
+_respond(s, 407, line, "", close)
+mem.Free(line as void*)
+end
+func _inbound_user(cfg: ServerConfig, h: Head): str:
+if not cfg.require_auth: ret "" end
+mut user := ""
+mut pass := ""
+if BasicCredentials(HeaderGet(h, "proxy-authorization"), user, pass):
+mem.Free(pass as void*)
+end
+ret user
+end
+func _connect_session(cfg: ServerConfig, s: dyn tunnel.Stream, rd: _Rd, h: Head): tunnel.Session:
+hp := SplitHostPort(h.target, 0)
+if not hp.ok or not hp.has_port:
+if hp.ok: mem.Free(hp.host as void*) end
+_respond(s, 400, "", "CONNECT needs host:port\n", true)
+ret _fail("bad CONNECT target")
+end
+if not cfg.allow_connect or not cfg.allow("CONNECT", hp.host, hp.port):
+mem.Free(hp.host as void*)
+_respond(s, 403, "", "forbidden\n", true)
+ret _fail("target not allowed")
+end
+if rd.len > rd.pos:
+mem.Free(hp.host as void*)
+ret _fail("data sent before the tunnel was open")
+end
+addr := tunnel.NewAddr(hp.host, hp.port)
+if (addr.host as void*) != (hp.host as void*): mem.Free(hp.host as void*) end
+ret tunnel.Session {
+ok = true,
+target = addr,
+protocol = "http",
+user = _inbound_user(cfg, h),
+command = 1
+}
+end
+func _plain_head(h: Head, u: URL, kind: int, blen: i64): str:
+host := _host_header(u)
+fwd := _fwd_headers(h, false)
+mut head := h.method + " " + u.path + " HTTP/1.1\r\nHost: " + host + "\r\n" + fwd
+mem.Free(host as void*)
+mem.Free(fwd as void*)
+if kind == 1: head += "Content-Length: " + str.FromInt(blen) + "\r\n" end
+ret head + "Connection: close\r\n\r\n"
+end
+func _plain_session(
+cfg: ServerConfig, s: dyn tunnel.Stream, rd &: _Rd, h: Head, u: URL, kind: int, blen: i64
+): tunnel.Session:
+if not u.ok or u.scheme != "http":
+_respond(s, 400, "", "absolute http URI required\n", true)
+ret _fail("not a proxy request")
+end
+if not cfg.allow_plain or not cfg.allow(h.method, u.host, u.port):
+_respond(s, 403, "", "forbidden\n", true)
+ret _fail("target not allowed")
+end
+if kind < 0 or kind == 2 or blen > 1048576 as i64:
+_respond(s, 501, "", "this proxy entry cannot forward that body\n", true)
+ret _fail("unsupported body framing")
+end
+mut payload := _plain_head(h, u, kind, blen)
+if kind == 1:
+n := blen as int
+sink_st := _sink_new(n + 16)
+sink := _Sink { st = sink_st } as dyn tunnel.Stream
+ok := _rd_copy(rd, sink, blen)
+_drop_stream(sink)
+mut clean := ok
+if ok:
+repeat sink_st[0].len in i:
+if sink_st[0].buf[i] == 0: clean = false end
+end
+end
+if clean:
+part := _range_str(sink_st[0].buf, 0, sink_st[0].len)
+payload += part
+mem.Free(part as void*)
+end
+_sink_free(sink_st)
+if not clean:
+mem.Free(payload as void*)
+ret _fail("body truncated or binary")
+end
+end
+addr := tunnel.NewAddr(u.host, u.port)
+ret tunnel.Session {
+ok = true,
+target = addr,
+protocol = "http",
+user = _inbound_user(cfg, h),
+command = 1,
+initial = payload
+}
+end
+func _inbound_request(
+cfg: ServerConfig, s: dyn tunnel.Stream, rd &: _Rd, h: Head, again &: bool
+): tunnel.Session:
+mut blen := 0 as i64
+kind := _body_kind(h, blen)
+if not _auth_ok(cfg, h):
+if kind != 0 or not _keepalive(h):
+_challenge(cfg, s, true)
+ret _fail("proxy authentication required")
+end
+_challenge(cfg, s, false)
+again = true
+ret tunnel.Session {}
+end
+if h.method == "CONNECT": ret _connect_session(cfg, s, rd, h) end
+u := ParseURL(h.target)
+sess := _plain_session(cfg, s, rd, h, u, kind, blen)
+if u.ok:
+mem.Free(u.scheme as void*)
+mem.Free(u.path as void*)
+if not sess.ok or (sess.target.host as void*) != (u.host as void*):
+mem.Free(u.host as void*)
+end
+end
+ret sess
 end
 func _inbound_handshake(cfg: ServerConfig, s: dyn tunnel.Stream): tunnel.Session:
 mut rd := _rd_new(s, MaxHeadBytes)
@@ -391703,89 +392249,16 @@ if st != 0:
 if st == 2: _respond(s, 431, "", "request head too large\n", true) end
 ret _fail("no request head")
 end
-h := ParseRequestHead(text)
+mut h := ParseRequestHead(text)
+mem.Free(text as void*)
 if not h.ok:
 _respond(s, 400, "", "bad request\n", true)
 ret _fail("bad request")
 end
-mut blen := 0 as i64
-kind := _body_kind(h, blen)
-if not _auth_ok(cfg, h):
-if kind != 0 or not _keepalive(h):
-_respond(
-s, 407, "Proxy-Authenticate: Basic realm=\"" + cfg.realm + "\"\r\n", "", true
-)
-ret _fail("proxy authentication required")
-end
-_respond(s, 407, "Proxy-Authenticate: Basic realm=\"" + cfg.realm + "\"\r\n", "", false)
-continue
-end
-mut user := ""
-if cfg.require_auth:
-mut pass := ""
-BasicCredentials(HeaderGet(h, "proxy-authorization"), user, pass)
-end
-if h.method == "CONNECT":
-hp := SplitHostPort(h.target, 0)
-if not hp.ok or not hp.has_port:
-_respond(s, 400, "", "CONNECT needs host:port\n", true)
-ret _fail("bad CONNECT target")
-end
-if not cfg.allow_connect or not cfg.allow("CONNECT", hp.host, hp.port):
-_respond(s, 403, "", "forbidden\n", true)
-ret _fail("target not allowed")
-end
-if rd.len > rd.pos:
-ret _fail("data sent before the tunnel was open")
-end
-ret tunnel.Session {
-ok = true,
-target = tunnel.NewAddr(hp.host, hp.port),
-protocol = "http",
-user = user,
-command = 1
-}
-end
-u := ParseURL(h.target)
-if not u.ok or u.scheme != "http":
-_respond(s, 400, "", "absolute http URI required\n", true)
-ret _fail("not a proxy request")
-end
-if not cfg.allow_plain or not cfg.allow(h.method, u.host, u.port):
-_respond(s, 403, "", "forbidden\n", true)
-ret _fail("target not allowed")
-end
-if kind < 0 or kind == 2 or blen > 1048576 as i64:
-_respond(s, 501, "", "this proxy entry cannot forward that body\n", true)
-ret _fail("unsupported body framing")
-end
-mut head := h.method + " " + u.path + " HTTP/1.1\r\nHost: " + _host_header(u) + "\r\n" + _fwd_headers(h, false)
-if kind == 1: head += "Content-Length: " + str.FromInt(blen) + "\r\n" end
-head += "Connection: close\r\n\r\n"
-mut payload := head
-if kind == 1:
-n := blen as int
-sink_st := _sink_new(n + 16)
-sink := _Sink { st = sink_st }
-ok := _rd_copy(rd, sink, blen)
-mut clean := ok
-if ok:
-repeat sink_st[0].len in i:
-if sink_st[0].buf[i] == 0: clean = false end
-end
-end
-if clean: payload += _range_str(sink_st[0].buf, 0, sink_st[0].len) end
-_sink_free(sink_st)
-if not clean: ret _fail("body truncated or binary") end
-end
-ret tunnel.Session {
-ok = true,
-target = tunnel.NewAddr(u.host, u.port),
-protocol = "http",
-user = user,
-command = 1,
-initial = payload
-}
+mut again := false
+sess := _inbound_request(cfg, s, rd, h, again)
+_free_req(h)
+if not again: ret sess end
 end
 ret _fail("too many authentication attempts")
 end
@@ -391805,7 +392278,14 @@ pub func SetDialer(cfg &: ServerConfig, d: dyn tunnel.Dialer):
 cfg.has_connect = true
 cfg.connect = (h: str, p: int):
 s := d.Dial(tunnel.NewAddr(h, p))
-if not s.Ok(): ret socks.Outbound { ok = false, code = socks.RepHostUnreachable, err = "dial failed via " + d.Name() } end
+if not s.Ok():
+ret socks.Outbound {
+ok = false,
+code = socks.RepHostUnreachable,
+err = "dial failed",
+stream = s
+}
+end
 ret socks.Outbound { ok = true, code = socks.RepSucceeded, stream = s }
 end
 end
@@ -391897,34 +392377,35 @@ pub body: str = ""
 @fa "طول بدنه"
 pub length: int = 0
 end
+func _open_failed(msg: str): ConnectResult:
+ret ConnectResult { err = str.Clone(msg) }
+end
 func _open(c: Client): ConnectResult:
-mut r := ConnectResult {}
 if c.tls:
 mut cfg := tls.NewConfig(c.server_name)
 if c.server_name.Len() == 0: cfg = tls.NewConfig(c.host) end
 cfg.insecure_skip_verify = c.insecure
 t := tls.Dial(c.host, c.port, cfg)
 if not tls.ConnOk(t):
-r.err = "tls dial to proxy failed: " + tls.ConnError(t)
-ret r
+msg := "tls dial to proxy failed: " + tls.ConnError(t)
+ret _open_failed(msg)
 end
-r.stream = tunnel.TlsStream { conn = t }
-r.ok = true
-ret r
+ret ConnectResult { ok = true, stream = tunnel.TlsStream { conn = t } }
 end
 conn := tcp.DialTimeout(c.host, c.port, c.timeout_ms)
 if not tcp.ConnOk(conn):
-r.err = "cannot reach proxy " + c.host + ":" + str.FromInt(c.port as i64)
-ret r
+msg := "cannot reach proxy " + c.host + ":" + str.FromInt(c.port as i64)
+ret _open_failed(msg)
 end
 tcp.SetNoDelay(conn, true)
-r.stream = tunnel.TcpStream { conn = conn }
-r.ok = true
-ret r
+ret ConnectResult { ok = true, stream = tunnel.TcpStream { conn = conn } }
 end
 func _auth_line(c: Client): str:
-if c.username.Len() == 0: ret "" end
-ret "Proxy-Authorization: " + BasicHeader(c.username, c.password) + "\r\n"
+if c.username.Len() == 0: ret str.Clone("") end
+basic := BasicHeader(c.username, c.password)
+line := "Proxy-Authorization: " + basic + "\r\n"
+mem.Free(basic as void*)
+ret line
 end
 func _authority(host: str, port: int): str:
 mut h := host
@@ -391951,6 +392432,20 @@ if not _rd_copy(r, dst, size): ret false end
 if not _rd_chunk_end(r): ret false end
 end
 end
+func _request_failed(msg: str): Response:
+ret Response { err = str.Clone(msg), body = str.Clone("") }
+end
+func _request_text(c: Client, u: URL, method: str, url: str, headers: str, body: str): str:
+host := _host_header(u)
+line := _auth_line(c)
+mut req := method + " " + url + " HTTP/1.1\r\nHost: " + host + "\r\n" + line + headers + "Connection: close\r\n"
+mem.Free(host as void*)
+mem.Free(line as void*)
+if body.Len() > 0 or method == "POST" or method == "PUT":
+req += "Content-Length: " + str.FromInt(body.Len() as i64) + "\r\n"
+end
+ret req + "\r\n" + body
+end
 @en "NewClient"
 @fa "کلاینت جدید"
 pub func NewClient(host: str, port: int): Client:
@@ -391971,19 +392466,27 @@ end
 pub func ClientHandshake(s: dyn tunnel.Stream, c: Client, host: str, port: int): HandshakeResult:
 mut r := HandshakeResult {}
 auth := _authority(host, port)
-req := "CONNECT " + auth + " HTTP/1.1\r\nHost: " + auth + "\r\n" + _auth_line(c) + "\r\n"
+line := _auth_line(c)
+req := "CONNECT " + auth + " HTTP/1.1\r\nHost: " + auth + "\r\n" + line + "\r\n"
+mem.Free(auth as void*)
+mem.Free(line as void*)
 s.SetDeadline(c.timeout_ms)
-if not tunnel.WriteAll(s, req):
-r.err = "request write failed"
+sent := tunnel.WriteAll(s, req)
+mem.Free(req as void*)
+if not sent:
+r.err = str.Clone("request write failed")
 ret r
 end
 text := tunnel.ReadUntil(s, "\r\n\r\n", 16384)
 s.SetDeadline(0)
-if not text.EndsWith("\r\n\r\n"):
-r.err = "response head truncated"
+complete := text.EndsWith("\r\n\r\n")
+mut rh := Head {}
+if complete: rh = ParseResponseHead(text) end
+mem.Free(text as void*)
+if not complete:
+r.err = str.Clone("response head truncated")
 ret r
 end
-rh := ParseResponseHead(text)
 if not rh.ok:
 r.err = "bad response: " + rh.err
 ret r
@@ -391991,9 +392494,10 @@ end
 r.status = rh.status
 if rh.status < 200 or rh.status > 299:
 r.err = "proxy answered " + str.FromInt(rh.status as i64) + " " + rh.reason
-ret r
-end
+else:
 r.ok = true
+end
+_free_resp(rh)
 ret r
 end
 @en "Connect"
@@ -392017,9 +392521,11 @@ end
 pub func DialConn(c: Client, host: str, port: int): tcp.Conn:
 conn := tcp.DialTimeout(c.host, c.port, c.timeout_ms)
 if not tcp.ConnOk(conn): ret conn end
-st := tunnel.TcpStream { conn = conn }
+st := tunnel.TcpStream { conn = conn } as dyn tunnel.Stream
 h := ClientHandshake(st, c, host, port)
+_drop_stream(st)
 if not h.ok:
+if h.err.Len() > 0: mem.Free(h.err as void*) end
 tcp.Close(conn)
 ret tcp.Conn {}
 end
@@ -392028,45 +392534,49 @@ end
 @en "Request"
 @fa "درخواست"
 pub func Request(c: Client, method: str, url: str, headers: str, body: str): Response:
-mut resp := Response {}
 u := ParseURL(url)
 if not u.ok or u.scheme != "http":
-resp.err = "only absolute http URLs can go through the proxy this way"
-ret resp
+_drop_url(u)
+ret _request_failed("only absolute http URLs can go through the proxy this way")
 end
 mut o := _open(c)
 if not o.ok:
-resp.err = o.err
-ret resp
+_drop_url(u)
+_drop_stream(o.stream)
+ret Response { err = o.err, body = str.Clone("") }
 end
-mut req := method + " " + url + " HTTP/1.1\r\nHost: " + _host_header(u) + "\r\n" + _auth_line(c) + headers + "Connection: close\r\n"
-if body.Len() > 0 or method == "POST" or method == "PUT":
-req += "Content-Length: " + str.FromInt(body.Len() as i64) + "\r\n"
-end
-req += "\r\n" + body
+req := _request_text(c, u, method, url, headers, body)
+_drop_url(u)
 o.stream.SetDeadline(c.timeout_ms)
-if not tunnel.WriteAll(o.stream, req):
+sent := tunnel.WriteAll(o.stream, req)
+mem.Free(req as void*)
+if not sent:
 o.stream.Close()
-resp.err = "request write failed"
-ret resp
+_drop_stream(o.stream)
+ret _request_failed("request write failed")
 end
+mut resp := Response {}
 mut rd := _rd_new(o.stream, MaxHeadBytes)
 sk := _sink_new(c.max_body)
-sink := _Sink { st = sk }
+sink := _Sink { st = sk } as dyn tunnel.Stream
 mut ok := false
 until true:
 mut st := 0
 text := _rd_head(rd, MaxHeadBytes, st)
 if st != 0:
-resp.err = "no response head"
+resp.err = str.Clone("no response head")
 break
 end
-rh := ParseResponseHead(text)
+mut rh := ParseResponseHead(text)
+mem.Free(text as void*)
 if not rh.ok:
 resp.err = "bad response: " + rh.err
 break
 end
-if rh.status >= 100 and rh.status < 200 and rh.status != 101: continue end
+if rh.status >= 100 and rh.status < 200 and rh.status != 101:
+_free_resp(rh)
+continue
+end
 resp.head = rh
 resp.status = rh.status
 framing := _resp_framing(rh, method)
@@ -392081,16 +392591,32 @@ ok = _rd_copy_close(rd, sink)
 else:
 ok = true
 end
-if not ok: resp.err = "body truncated or too large" end
+if not ok: resp.err = str.Clone("body truncated or too large") end
 break
 end
 resp.length = sk[0].len
 resp.body = _range_str(sk[0].buf, 0, sk[0].len)
 resp.ok = ok
+_drop_stream(sink)
 _sink_free(sk)
 _rd_free(rd)
 o.stream.Close()
+_drop_stream(o.stream)
 ret resp
+end
+@en "FreeResponse"
+@fa "آزادسازی پاسخ"
+pub func FreeResponse(r &: Response):
+if r.status == 0 and r.err.Len() == 0: ret end
+_drop_resp(r.head)
+r.head = Head {}
+if r.err.Len() > 0: mem.Free(r.err as void*) end
+mem.Free(r.body as void*)
+r.err = ""
+r.body = ""
+r.status = 0
+r.length = 0
+r.ok = false
 end
 @en "Get"
 @fa "دریافت"
@@ -410204,16 +410730,17 @@ i++
 end
 ret true
 end
-func _hex(n: int): str:
+func _append_hex(b &: str.StringBuilder, n: int):
 digits := "0123456789abcdef"
-mut out := ""
-mut x := n
-if x == 0: ret "0" end
-until x > 0:
-out = digits.Substr(x & 15, 1) + out
-x >>= 4
+dp := digits as u8*
+mut shift := 28
+until shift > 0 and (n >> shift) == 0:
+shift -= 4
 end
-ret out
+until shift >= 0:
+str.BufAppendChar(b, dp[(n >> shift) & 15] as int)
+shift -= 4
+end
 end
 @en "ParseIPv4"
 @fa "تجزیه آی‌پی۴"
@@ -410289,9 +410816,13 @@ end
 @en "FormatIPv4"
 @fa "قالب آی‌پی۴"
 pub func FormatIPv4(v: Vector<u8>, off: int): str:
-ret str.FromInt(_b(v, off) as i64) + "." + str.FromInt(
-_b(v, off + 1) as i64
-) + "." + str.FromInt(_b(v, off + 2) as i64) + "." + str.FromInt(_b(v, off + 3) as i64)
+mut sb := str.NewBuilder()
+defer str.BufFree(sb)
+repeat 4 in i:
+if i > 0: str.BufAppend(sb, ".") end
+str.BufAppendInt(sb, _b(v, off + i) as i64)
+end
+ret str.BufStr(sb)
 end
 @en "FormatIPv6"
 @fa "قالب آی‌پی۶"
@@ -410320,19 +410851,23 @@ i++
 end
 end
 if best_len < 2: best_at = -1 end
-mut out := ""
+mut sb := str.NewBuilder()
+defer str.BufFree(sb)
 mut k := 0
+mut separate := false
 until k < 8:
 if k == best_at:
-out += "::"
+str.BufAppend(sb, "::")
+separate = false
 k += best_len
 else:
-if out.Len() > 0 and not out.EndsWith(":"): out += ":" end
-out += _hex(g.Get(k))
+if separate: str.BufAppend(sb, ":") end
+_append_hex(sb, g.Get(k))
+separate = true
 k++
 end
 end
-ret out
+ret str.BufStr(sb)
 end
 @en "ClassifyHost"
 @fa "دسته‌بندی میزبان"
@@ -410667,13 +411202,14 @@ end
 @en "ToHex"
 @fa "به هگز"
 pub func ToHex(v: Vector<u8>): str:
-mut out := ""
+mut sb := str.NewBuilder()
+defer str.BufFree(sb)
 repeat v.Len() in i:
 b := _b(v, i)
-if b < 16: out += "0" end
-out += _hex(b)
+if b < 16: str.BufAppend(sb, "0") end
+_append_hex(sb, b)
 end
-ret out
+ret str.BufStr(sb)
 end
 @en "net/ssr"
 @fa "رندر‌سرور"
@@ -415332,6 +415868,7 @@ else l.kind == LinkTLS:
 tls.Close(l.sc)
 else:
 websocket.Close(l.ws)
+websocket.FreePath(l.ws)
 end
 compress.BufFree(l.rbuf)
 compress.BufFree(l.ubuf)
@@ -430898,6 +431435,7 @@ mut c := _new_conn(-1, true)
 c.secure = true
 c.tls_idx = _tls_store(tc)
 if not tls.ConnOk(tc):
+_drop_buffer(c)
 c.open = false
 ret c
 end
@@ -430946,6 +431484,14 @@ src := ((c.buf as i64) + (n as i64)) as void*
 mem.MemMove(c.buf, src, (c.blen - n) as u64)
 c.blen -= n
 end
+func _drop_buffer(c &: Conn):
+if c.buf != null:
+mem.Free(c.buf)
+c.buf = null
+c.blen = 0
+c.bcap = 0
+end
+end
 func _shutdown(c &: Conn):
 if c.secure and c.tls_idx >= 0:
 mut tc := _tls_get(c.tls_idx)
@@ -430962,12 +431508,7 @@ end
 end
 c.open = false
 c.fd = -1
-if c.buf != null:
-mem.Free(c.buf)
-c.buf = null
-c.blen = 0
-c.bcap = 0
-end
+_drop_buffer(c)
 if c.bin != null:
 mem.Free(c.bin)
 c.bin = null
@@ -431267,6 +431808,7 @@ end
 n := rawsock.Send(rawsock.FromFd(c.fd), resp)
 mem.Free(resp as void*)
 if n <= 0:
+if hdr.Len() > 0: mem.Free(hdr as void*) end
 _shutdown(c)
 ret c
 end
@@ -431293,12 +431835,14 @@ tc := tls.WrapServer(t.fd, _wss_cfg)
 c.secure = true
 c.tls_idx = _tls_store(tc)
 if not tls.ConnOk(tc):
+_drop_buffer(c)
 c.open = false
 ret c
 end
 hdr := _read_headers(c)
 resp := HandshakeResponse(hdr)
 if resp == "":
+if hdr.Len() > 0: mem.Free(hdr as void*) end
 _shutdown(c)
 ret c
 end
@@ -431307,6 +431851,7 @@ n := tls.Write(tc2, resp)
 mem.Free(resp as void*)
 _tls_put(c.tls_idx, tc2)
 if n <= 0:
+if hdr.Len() > 0: mem.Free(hdr as void*) end
 _shutdown(c)
 ret c
 end
@@ -431547,6 +432092,16 @@ end
 _shutdown(c)
 held := c.hdr
 c.hdr = ""
+if held.Len() > 0:
+mem.Free(held as void*)
+end
+end
+@en "FreePath"
+@fa "آزادسازی مسیر"
+pub func FreePath(c &: Conn):
+if c.client: ret end
+held := c.path
+c.path = ""
 if held.Len() > 0:
 mem.Free(held as void*)
 end

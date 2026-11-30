@@ -48,6 +48,10 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 - A program killed by a fatal signal keeps the output it had buffered, names the signal, and still dies by that signal (#3756).
 - On Windows a `page:` program built with `--ui=native` is a GUI program and opens no console window; build with `--subsystem=console` to keep one. `salam run` is unchanged (#4304).
 
+### Performance
+
+- Builds spend less time in the frontend: large scopes are searched through a name index, and the LLVM and native backends no longer read and parse every library file a second time to find its link lines. On the machine used for the measurement, building `tests/en/webframework/authapi.salam` took 3.9 to 4.1 s of user CPU instead of 6.3 to 6.5 s (four builds each, load average 9 to 18), with a byte identical program. A small program such as hello world does not change noticeably.
+
 ### Fixed
 
 - `fs.ReadAllBytes` and `fs.WriteAllBytes` read and write files with NUL bytes; the MD5, SHA-1, SHA-256 and SHA-512 file helpers hash the real bytes and no longer leak (#3744).

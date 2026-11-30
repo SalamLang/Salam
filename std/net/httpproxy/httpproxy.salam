@@ -129,6 +129,38 @@ func _digits(s: str): bool:
     ret true
 end
 
+func _free_str(s: str):
+    mem.Free(s as void*)
+end
+
+func _free_strs(v &: Vector<str>):
+    repeat v.Len() in i:
+        _free_str(v.Get(i))
+    end
+    v.Free()
+end
+
+func _free_req(h &: Head):
+    _free_str(h.method)
+    _free_str(h.target)
+    _free_str(h.version)
+    _free_strs(h.names)
+    _free_strs(h.values)
+end
+
+func _free_resp(h &: Head):
+    _free_str(h.version)
+    _free_str(h.reason)
+    _free_strs(h.names)
+    _free_strs(h.values)
+end
+
+func _free_url(u: URL):
+    _free_str(u.scheme)
+    _free_str(u.host)
+    _free_str(u.path)
+end
+
 func _parse_headers(lines: Vector<str>, from: int, h &: Head): bool:
     mut i := from
     mut count := 0
@@ -147,12 +179,14 @@ func _parse_headers(lines: Vector<str>, from: int, h &: Head): bool:
         end
         name := line.Substr(0, colon)
         if not _is_token(name):
+            _free_str(name)
             h.err = "invalid header name"
             ret false
         end
-        value := line.Substr(colon + 1, line.Len() - colon - 1).Trim()
+        raw := line.Substr(colon + 1, line.Len() - colon - 1)
         h.names.Push(name)
-        h.values.Push(value)
+        h.values.Push(raw.Trim())
+        _free_str(raw)
         count++
         if count > MaxHeaders:
             h.err = "too many headers"
@@ -188,12 +222,15 @@ func _lower_eq(a: str, b: str): bool:
 end
 
 func _tokens_has(value: str, token: str): bool:
-    parts := value.Split(",")
-    defer parts.Free()
+    mut parts := value.Split(",")
+    defer _free_strs(parts)
+    mut found := false
     repeat parts.Len() in i:
-        if _lower_eq(parts.Get(i).Trim(), token): ret true end
+        one := parts.Get(i).Trim()
+        if _lower_eq(one, token): found = true end
+        _free_str(one)
     end
-    ret false
+    ret found
 end
 
 @en "ParseRequestHead"
@@ -201,21 +238,33 @@ end
 pub func ParseRequestHead(text: str): Head:
     if text.Len() == 0 or text.Len() > MaxHeadBytes: ret _fail_head("bad head size") end
     if _bare_break(text): ret _fail_head("bare CR or LF in the head") end
-    lines := text.Split("\r\n")
-    defer lines.Free()
+    mut lines := text.Split("\r\n")
+    defer _free_strs(lines)
     if lines.Len() < 1: ret _fail_head("empty head") end
-    first := lines.Get(0)
-    parts := first.Split(" ")
-    defer parts.Free()
-    if parts.Len() != 3: ret _fail_head("malformed request line") end
+    mut parts := lines.Get(0).Split(" ")
+    if parts.Len() != 3:
+        _free_strs(parts)
+        ret _fail_head("malformed request line")
+    end
     mut h := Head {}
     h.method = parts.Get(0)
     h.target = parts.Get(1)
     h.version = parts.Get(2)
-    if not _is_token(h.method): ret _fail_head("invalid method") end
-    if h.target.Len() == 0: ret _fail_head("empty request target") end
-    if h.version != "HTTP/1.1" and h.version != "HTTP/1.0": ret _fail_head("unsupported HTTP version") end
-    if not _parse_headers(lines, 1, h): ret h end
+    parts.Free()
+    mut bad := ""
+    if not _is_token(h.method):
+        bad = "invalid method"
+    else h.target.Len() == 0:
+        bad = "empty request target"
+    else h.version != "HTTP/1.1" and h.version != "HTTP/1.0":
+        bad = "unsupported HTTP version"
+    else not _parse_headers(lines, 1, h):
+        bad = h.err
+    end
+    if bad.Len() > 0:
+        _free_req(h)
+        ret _fail_head(bad)
+    end
     h.ok = true
     ret h
 end
@@ -225,23 +274,39 @@ end
 pub func ParseResponseHead(text: str): Head:
     if text.Len() == 0 or text.Len() > MaxHeadBytes: ret _fail_head("bad head size") end
     if _bare_break(text): ret _fail_head("bare CR or LF in the head") end
-    lines := text.Split("\r\n")
-    defer lines.Free()
+    mut lines := text.Split("\r\n")
+    defer _free_strs(lines)
     if lines.Len() < 1: ret _fail_head("empty head") end
     first := lines.Get(0)
     if first.Len() < 12: ret _fail_head("malformed status line") end
     mut h := Head {}
     h.version = first.Substr(0, 8)
-    if h.version != "HTTP/1.1" and h.version != "HTTP/1.0": ret _fail_head("unsupported HTTP version") end
-    if _ch(first, 8) != 32: ret _fail_head("malformed status line") end
-    code := first.Substr(9, 3)
-    if not _digits(code): ret _fail_head("malformed status code") end
-    h.status = code.ToInt()
-    if first.Len() > 12:
-        if _ch(first, 12) != 32: ret _fail_head("malformed status line") end
-        h.reason = first.Substr(13, first.Len() - 13)
+    mut rs := 12
+    if first.Len() > 12: rs = 13 end
+    h.reason = first.Substr(rs, first.Len() - rs)
+    mut bad := ""
+    if h.version != "HTTP/1.1" and h.version != "HTTP/1.0":
+        bad = "unsupported HTTP version"
+    else _ch(first, 8) != 32:
+        bad = "malformed status line"
+    else:
+        code := first.Substr(9, 3)
+        if not _digits(code):
+            bad = "malformed status code"
+        else:
+            h.status = code.ToInt()
+            if first.Len() > 12 and _ch(first, 12) != 32:
+                bad = "malformed status line"
+            else not _parse_headers(lines, 1, h):
+                bad = h.err
+            end
+        end
+        _free_str(code)
     end
-    if not _parse_headers(lines, 1, h): ret h end
+    if bad.Len() > 0:
+        _free_resp(h)
+        ret _fail_head(bad)
+    end
     h.ok = true
     ret h
 end
@@ -301,46 +366,50 @@ end
 pub func SplitHostPort(s: str, default_port: int): HostPort:
     n := s.Len()
     if n == 0 or n > 300: ret HostPort {} end
-    mut host := ""
-    mut rest := ""
+    mut hat := 0
+    mut hlen := n
+    mut rat := n
     if _ch(s, 0) == 91:
         close := s.Find("]")
         if close < 2: ret HostPort {} end
-        host = s.Substr(1, close - 1)
-        rest = s.Substr(close + 1, n - close - 1)
-        if rest.Len() > 0 and _ch(rest, 0) != 58: ret HostPort {} end
+        hat = 1
+        hlen = close - 1
+        rat = close + 1
+        if rat < n and _ch(s, rat) != 58: ret HostPort {} end
     else:
-        colon := s.Find(":")
-        if colon < 0:
-            host = s
-        else:
-            if s.Substr(colon + 1, n - colon - 1).Find(":") >= 0: ret HostPort {} end
-            host = s.Substr(0, colon)
-            rest = s.Substr(colon, n - colon)
+        mut colons := 0
+        repeat n in i:
+            if _ch(s, i) == 58:
+                if colons == 0:
+                    hlen = i
+                    rat = i
+                end
+                colons++
+            end
         end
+        if colons > 1: ret HostPort {} end
     end
-    if host.Len() == 0 or host.Len() > 255: ret HostPort {} end
-    repeat host.Len() in i:
-        c := _ch(host, i)
+    if hlen == 0 or hlen > 255: ret HostPort {} end
+    repeat hlen in i:
+        c := _ch(s, hat + i)
         if c <= 32 or c == 47 or c == 63 or c == 35 or c == 64 or c == 127: ret HostPort {} end
     end
-    if rest.Len() > 0:
-        ps := rest.Substr(1, rest.Len() - 1)
-        if not _digits(ps): ret HostPort {} end
-        p := ps.ToInt()
-        if p < 1 or p > 65535: ret HostPort {} end
-        ret HostPort {
-            ok = true,
-            host = host,
-            port = p,
-            has_port = true
-        }
+    mut port := default_port
+    if rat < n:
+        ps := s.Substr(rat + 1, n - rat - 1)
+        mut good := _digits(ps)
+        if good:
+            port = ps.ToInt()
+            good = port >= 1 and port <= 65535
+        end
+        _free_str(ps)
+        if not good: ret HostPort {} end
     end
     ret HostPort {
         ok = true,
-        host = host,
-        port = default_port,
-        has_port = false
+        host = s.Substr(hat, hlen),
+        port = port,
+        has_port = rat < n
     }
 end
 
@@ -349,32 +418,54 @@ end
 pub func ParseURL(s: str): URL:
     sep := s.Find("://")
     if sep < 1: ret URL {} end
-    scheme := s.Substr(0, sep).Lower()
-    if scheme != "http" and scheme != "https": ret URL {} end
-    mut rest := s.Substr(sep + 3, s.Len() - sep - 3)
-    hash := rest.Find("#")
-    if hash >= 0: rest = rest.Substr(0, hash) end
-    mut cut := rest.Len()
-    slash := rest.Find("/")
-    qpos := rest.Find("?")
-    if slash >= 0 and slash < cut: cut = slash end
-    if qpos >= 0 and qpos < cut: cut = qpos end
-    mut auth := rest.Substr(0, cut)
-    mut path := rest.Substr(cut, rest.Len() - cut)
-    at := auth.Find("@")
-    if at >= 0: auth = auth.Substr(at + 1, auth.Len() - at - 1) end
-    if path.Len() == 0: path = "/" end
-    if _ch(path, 0) == 63: path = "/" + path end
+    raw := s.Substr(0, sep)
+    scheme := raw.Lower()
+    _free_str(raw)
+    if scheme != "http" and scheme != "https":
+        _free_str(scheme)
+        ret URL {}
+    end
+    from := sep + 3
+    mut stop := s.Len()
+    mut cut := -1
+    mut at := -1
+    mut i := from
+    until i < stop:
+        c := _ch(s, i)
+        if c == 35:
+            stop = i
+        else:
+            if cut < 0 and (c == 47 or c == 63): cut = i end
+            if cut < 0 and c == 64 and at < 0: at = i end
+            i++
+        end
+    end
+    if cut < 0: cut = stop end
+    mut start := from
+    if at >= 0: start = at + 1 end
     mut dp := 80
     if scheme == "https": dp = 443 end
-    hp := SplitHostPort(auth, dp)
-    if not hp.ok: ret URL {} end
+    authority := s.Substr(start, cut - start)
+    hp := SplitHostPort(authority, dp)
+    _free_str(authority)
+    if not hp.ok:
+        _free_str(scheme)
+        ret URL {}
+    end
+    mut pb := str.NewBuilder()
+    defer str.BufFree(pb)
+    if cut >= stop or _ch(s, cut) == 63: str.BufAppend(pb, "/") end
+    mut k := cut
+    until k < stop:
+        str.BufAppendChar(pb, _ch(s, k))
+        k++
+    end
     ret URL {
         ok = true,
         scheme = scheme,
         host = hp.host,
         port = hp.port,
-        path = path
+        path = str.BufStr(pb)
     }
 end
 
@@ -388,9 +479,16 @@ end
 @fa "اعتبارنامه بیسیک"
 pub func BasicCredentials(value: str, user &: str, pass &: str): bool:
     v := value.Trim()
+    defer _free_str(v)
     if v.Len() < 7: ret false end
-    if not _lower_eq(v.Substr(0, 5), "basic") or _ch(v, 5) != 32: ret false end
-    token := v.Substr(6, v.Len() - 6).Trim()
+    scheme := v.Substr(0, 5)
+    basic := _lower_eq(scheme, "basic")
+    _free_str(scheme)
+    if not basic or _ch(v, 5) != 32: ret false end
+    rest := v.Substr(6, v.Len() - 6)
+    token := rest.Trim()
+    _free_str(rest)
+    defer _free_str(token)
     mut plain := ""
     try:
         plain = encoding.Base64Decode(token)
@@ -398,9 +496,13 @@ pub func BasicCredentials(value: str, user &: str, pass &: str): bool:
         ret false
     end
     colon := plain.Find(":")
-    if colon < 0: ret false end
+    if colon < 0:
+        _free_str(plain)
+        ret false
+    end
     user = plain.Substr(0, colon)
     pass = plain.Substr(colon + 1, plain.Len() - colon - 1)
+    _free_str(plain)
     ret true
 end
 
@@ -429,10 +531,19 @@ end
 @en "ResponseText"
 @fa "متن پاسخ"
 pub func ResponseText(code: int, extra_headers: str, body: str, close: bool): str:
-    mut out := "HTTP/1.1 " + str.FromInt(code as i64) + " " + StatusReason(code) + "\r\n"
-    out += extra_headers
-    out += "Content-Length: " + str.FromInt(body.Len() as i64) + "\r\n"
-    if close: out += "Connection: close\r\n" end
-    out += "\r\n" + body
-    ret out
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    str.BufAppend(b, "HTTP/1.1 ")
+    str.BufAppendInt(b, code as i64)
+    str.BufAppend(b, " ")
+    str.BufAppend(b, StatusReason(code))
+    str.BufAppend(b, "\r\n")
+    str.BufAppend(b, extra_headers)
+    str.BufAppend(b, "Content-Length: ")
+    str.BufAppendInt(b, body.Len() as i64)
+    str.BufAppend(b, "\r\n")
+    if close: str.BufAppend(b, "Connection: close\r\n") end
+    str.BufAppend(b, "\r\n")
+    str.BufAppend(b, body)
+    ret str.BufStr(b)
 end

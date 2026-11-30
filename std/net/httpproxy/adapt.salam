@@ -13,6 +13,7 @@
 
 package httpproxy
 
+import mem
 import str
 import net.tunnel
 import net.socks
@@ -73,7 +74,9 @@ pub struct HttpConnector:
     @en "Handshake"
     @fa "دست‌دهی"
     pub func Handshake(s: dyn tunnel.Stream, target: tunnel.Addr): bool:
-        ret ClientHandshake(s, this.client, target.host, target.port).ok
+        r := ClientHandshake(s, this.client, target.host, target.port)
+        if r.err.Len() > 0: mem.Free(r.err as void*) end
+        ret r.ok
     end
 
     @en "Name"
@@ -85,6 +88,136 @@ end
 
 func _fail(msg: str): tunnel.Session:
     ret tunnel.Session { error = msg }
+end
+
+func _challenge(cfg: ServerConfig, s: dyn tunnel.Stream, close: bool):
+    line := "Proxy-Authenticate: Basic realm=\"" + cfg.realm + "\"\r\n"
+    _respond(s, 407, line, "", close)
+    mem.Free(line as void*)
+end
+
+func _inbound_user(cfg: ServerConfig, h: Head): str:
+    if not cfg.require_auth: ret "" end
+    mut user := ""
+    mut pass := ""
+    if BasicCredentials(HeaderGet(h, "proxy-authorization"), user, pass):
+        mem.Free(pass as void*)
+    end
+    ret user
+end
+
+func _connect_session(cfg: ServerConfig, s: dyn tunnel.Stream, rd: _Rd, h: Head): tunnel.Session:
+    hp := SplitHostPort(h.target, 0)
+    if not hp.ok or not hp.has_port:
+        if hp.ok: mem.Free(hp.host as void*) end
+        _respond(s, 400, "", "CONNECT needs host:port\n", true)
+        ret _fail("bad CONNECT target")
+    end
+    if not cfg.allow_connect or not cfg.allow("CONNECT", hp.host, hp.port):
+        mem.Free(hp.host as void*)
+        _respond(s, 403, "", "forbidden\n", true)
+        ret _fail("target not allowed")
+    end
+    if rd.len > rd.pos:
+        mem.Free(hp.host as void*)
+        ret _fail("data sent before the tunnel was open")
+    end
+    addr := tunnel.NewAddr(hp.host, hp.port)
+    if (addr.host as void*) != (hp.host as void*): mem.Free(hp.host as void*) end
+    ret tunnel.Session {
+        ok = true,
+        target = addr,
+        protocol = "http",
+        user = _inbound_user(cfg, h),
+        command = 1
+    }
+end
+
+func _plain_head(h: Head, u: URL, kind: int, blen: i64): str:
+    host := _host_header(u)
+    fwd := _fwd_headers(h, false)
+    mut head := h.method + " " + u.path + " HTTP/1.1\r\nHost: " + host + "\r\n" + fwd
+    mem.Free(host as void*)
+    mem.Free(fwd as void*)
+    if kind == 1: head += "Content-Length: " + str.FromInt(blen) + "\r\n" end
+    ret head + "Connection: close\r\n\r\n"
+end
+
+func _plain_session(
+    cfg: ServerConfig, s: dyn tunnel.Stream, rd &: _Rd, h: Head, u: URL, kind: int, blen: i64
+): tunnel.Session:
+    if not u.ok or u.scheme != "http":
+        _respond(s, 400, "", "absolute http URI required\n", true)
+        ret _fail("not a proxy request")
+    end
+    if not cfg.allow_plain or not cfg.allow(h.method, u.host, u.port):
+        _respond(s, 403, "", "forbidden\n", true)
+        ret _fail("target not allowed")
+    end
+    if kind < 0 or kind == 2 or blen > 1048576 as i64:
+        _respond(s, 501, "", "this proxy entry cannot forward that body\n", true)
+        ret _fail("unsupported body framing")
+    end
+    mut payload := _plain_head(h, u, kind, blen)
+    if kind == 1:
+        n := blen as int
+        sink_st := _sink_new(n + 16)
+        sink := _Sink { st = sink_st } as dyn tunnel.Stream
+        ok := _rd_copy(rd, sink, blen)
+        _drop_stream(sink)
+        mut clean := ok
+        if ok:
+            repeat sink_st[0].len in i:
+                if sink_st[0].buf[i] == 0: clean = false end
+            end
+        end
+        if clean:
+            part := _range_str(sink_st[0].buf, 0, sink_st[0].len)
+            payload += part
+            mem.Free(part as void*)
+        end
+        _sink_free(sink_st)
+        if not clean:
+            mem.Free(payload as void*)
+            ret _fail("body truncated or binary")
+        end
+    end
+    addr := tunnel.NewAddr(u.host, u.port)
+    ret tunnel.Session {
+        ok = true,
+        target = addr,
+        protocol = "http",
+        user = _inbound_user(cfg, h),
+        command = 1,
+        initial = payload
+    }
+end
+
+func _inbound_request(
+    cfg: ServerConfig, s: dyn tunnel.Stream, rd &: _Rd, h: Head, again &: bool
+): tunnel.Session:
+    mut blen := 0 as i64
+    kind := _body_kind(h, blen)
+    if not _auth_ok(cfg, h):
+        if kind != 0 or not _keepalive(h):
+            _challenge(cfg, s, true)
+            ret _fail("proxy authentication required")
+        end
+        _challenge(cfg, s, false)
+        again = true
+        ret tunnel.Session {}
+    end
+    if h.method == "CONNECT": ret _connect_session(cfg, s, rd, h) end
+    u := ParseURL(h.target)
+    sess := _plain_session(cfg, s, rd, h, u, kind, blen)
+    if u.ok:
+        mem.Free(u.scheme as void*)
+        mem.Free(u.path as void*)
+        if not sess.ok or (sess.target.host as void*) != (u.host as void*):
+            mem.Free(u.host as void*)
+        end
+    end
+    ret sess
 end
 
 func _inbound_handshake(cfg: ServerConfig, s: dyn tunnel.Stream): tunnel.Session:
@@ -99,90 +232,16 @@ func _inbound_handshake(cfg: ServerConfig, s: dyn tunnel.Stream): tunnel.Session
             if st == 2: _respond(s, 431, "", "request head too large\n", true) end
             ret _fail("no request head")
         end
-        h := ParseRequestHead(text)
+        mut h := ParseRequestHead(text)
+        mem.Free(text as void*)
         if not h.ok:
             _respond(s, 400, "", "bad request\n", true)
             ret _fail("bad request")
         end
-        mut blen := 0 as i64
-        kind := _body_kind(h, blen)
-        if not _auth_ok(cfg, h):
-            if kind != 0 or not _keepalive(h):
-                _respond(
-                    s, 407, "Proxy-Authenticate: Basic realm=\"" + cfg.realm + "\"\r\n", "", true
-                )
-                ret _fail("proxy authentication required")
-            end
-            _respond(s, 407, "Proxy-Authenticate: Basic realm=\"" + cfg.realm + "\"\r\n", "", false)
-            continue
-        end
-        mut user := ""
-        if cfg.require_auth:
-            mut pass := ""
-            BasicCredentials(HeaderGet(h, "proxy-authorization"), user, pass)
-        end
-        if h.method == "CONNECT":
-            hp := SplitHostPort(h.target, 0)
-            if not hp.ok or not hp.has_port:
-                _respond(s, 400, "", "CONNECT needs host:port\n", true)
-                ret _fail("bad CONNECT target")
-            end
-            if not cfg.allow_connect or not cfg.allow("CONNECT", hp.host, hp.port):
-                _respond(s, 403, "", "forbidden\n", true)
-                ret _fail("target not allowed")
-            end
-            if rd.len > rd.pos:
-                ret _fail("data sent before the tunnel was open")
-            end
-            ret tunnel.Session {
-                ok = true,
-                target = tunnel.NewAddr(hp.host, hp.port),
-                protocol = "http",
-                user = user,
-                command = 1
-            }
-        end
-        u := ParseURL(h.target)
-        if not u.ok or u.scheme != "http":
-            _respond(s, 400, "", "absolute http URI required\n", true)
-            ret _fail("not a proxy request")
-        end
-        if not cfg.allow_plain or not cfg.allow(h.method, u.host, u.port):
-            _respond(s, 403, "", "forbidden\n", true)
-            ret _fail("target not allowed")
-        end
-        if kind < 0 or kind == 2 or blen > 1048576 as i64:
-            _respond(s, 501, "", "this proxy entry cannot forward that body\n", true)
-            ret _fail("unsupported body framing")
-        end
-        mut head := h.method + " " + u.path + " HTTP/1.1\r\nHost: " + _host_header(u) + "\r\n" +
-            _fwd_headers(h, false)
-        if kind == 1: head += "Content-Length: " + str.FromInt(blen) + "\r\n" end
-        head += "Connection: close\r\n\r\n"
-        mut payload := head
-        if kind == 1:
-            n := blen as int
-            sink_st := _sink_new(n + 16)
-            sink := _Sink { st = sink_st }
-            ok := _rd_copy(rd, sink, blen)
-            mut clean := ok
-            if ok:
-                repeat sink_st[0].len in i:
-                    if sink_st[0].buf[i] == 0: clean = false end
-                end
-            end
-            if clean: payload += _range_str(sink_st[0].buf, 0, sink_st[0].len) end
-            _sink_free(sink_st)
-            if not clean: ret _fail("body truncated or binary") end
-        end
-        ret tunnel.Session {
-            ok = true,
-            target = tunnel.NewAddr(u.host, u.port),
-            protocol = "http",
-            user = user,
-            command = 1,
-            initial = payload
-        }
+        mut again := false
+        sess := _inbound_request(cfg, s, rd, h, again)
+        _free_req(h)
+        if not again: ret sess end
     end
     ret _fail("too many authentication attempts")
 end
@@ -205,7 +264,14 @@ pub func SetDialer(cfg &: ServerConfig, d: dyn tunnel.Dialer):
     cfg.has_connect = true
     cfg.connect = (h: str, p: int):
         s := d.Dial(tunnel.NewAddr(h, p))
-        if not s.Ok(): ret socks.Outbound { ok = false, code = socks.RepHostUnreachable, err = "dial failed via " + d.Name() } end
+        if not s.Ok():
+            ret socks.Outbound {
+                ok = false,
+                code = socks.RepHostUnreachable,
+                err = "dial failed",
+                stream = s
+            }
+        end
         ret socks.Outbound { ok = true, code = socks.RepSucceeded, stream = s }
     end
 end

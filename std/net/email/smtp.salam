@@ -135,7 +135,10 @@ end
 
 func _smtp_code(reply: str): int:
     if reply.Len() < 3: ret 0 end
-    ret reply.Substr(0, 3).ToInt()
+    digits := reply.Substr(0, 3)
+    code := digits.ToInt()
+    mem.Free(digits as void*)
+    ret code
 end
 
 func _smtp_command(c &: SMTPClient, line: str): bool:
@@ -160,6 +163,10 @@ func _dot_stuff(body: str): str:
         end
         i++
     end
+    repeat lines.Len() in k:
+        mem.Free(lines.Get(k) as void*)
+    end
+    lines.Free()
     ret out
 end
 
@@ -176,6 +183,41 @@ func _smtp_connect_common(conn: tcp.Conn): SMTPClient:
     c.last_reply = _smtp_read_reply(c)
     c.ok = _smtp_code(c.last_reply) == 220
     ret c
+end
+
+func _send_session(
+    c &: SMTPClient,
+    host: str,
+    use_tls: bool,
+    username: str,
+    password: str,
+    from: str,
+    to_addr: str,
+    subject: str,
+    text_body: str,
+    html_body: str
+): bool:
+    FreeLastReply(c)
+    if not Hello(c, "localhost"): ret false end
+    FreeLastReply(c)
+    if not use_tls:
+        if not StartTLS(c, host): ret false end
+        FreeLastReply(c)
+        if not Hello(c, "localhost"): ret false end
+        FreeLastReply(c)
+    end
+    if username.Len() > 0:
+        if not AuthPlain(c, username, password): ret false end
+        FreeLastReply(c)
+    end
+    if not MailFrom(c, from): ret false end
+    FreeLastReply(c)
+    if not RcptTo(c, to_addr): ret false end
+    FreeLastReply(c)
+    msg := BuildMessage(from, to_addr, subject, text_body, html_body)
+    ok := Data(c, msg)
+    mem.Free(msg as void*)
+    ret ok
 end
 
 @en "DialSMTP"
@@ -216,6 +258,7 @@ pub func StartTLS(c &: SMTPClient, host: str): bool:
     if not tls.ConnOk(tc): ret false end
     c.secure = true
     c.tls_idx = _smtp_tls_store(tc)
+    if c.rxbuf.Len() > 0: mem.Free(c.rxbuf as void*) end
     c.rxbuf = ""
     ret true
 end
@@ -224,7 +267,9 @@ end
 @fa "ورود با احراز هویت"
 pub func AuthLogin(c &: SMTPClient, username: str, password: str): bool:
     if not _smtp_command(c, "AUTH LOGIN"): ret false end
+    FreeLastReply(c)
     if not _smtp_command(c, encoding.Base64Encode(username)): ret false end
+    FreeLastReply(c)
     ret _smtp_command(c, encoding.Base64Encode(password))
 end
 
@@ -265,6 +310,7 @@ pub func Data(c &: SMTPClient, raw_message: str): bool:
     stuffed := _dot_stuff(raw_message)
     _smtp_send_line(c, stuffed)
     if stuffed.Len() > 0: mem.Free(stuffed as void*) end
+    FreeLastReply(c)
     ret _smtp_command(c, ".")
 end
 
@@ -279,6 +325,21 @@ pub func Quit(c &: SMTPClient):
     else:
         tcp.Close(c.conn)
     end
+end
+
+@en "FreeLastReply"
+@fa "آزادسازی آخرین پاسخ"
+pub func FreeLastReply(c &: SMTPClient):
+    if c.last_reply.Len() > 0: mem.Free(c.last_reply as void*) end
+    c.last_reply = ""
+end
+
+@en "FreeSMTP"
+@fa "آزادسازی اس‌ام‌تی‌پی"
+pub func FreeSMTP(c &: SMTPClient):
+    FreeLastReply(c)
+    if c.rxbuf.Len() > 0: mem.Free(c.rxbuf as void*) end
+    c.rxbuf = ""
 end
 
 @en "BuildMessage"
@@ -330,25 +391,14 @@ pub func Send(
     else:
         c = DialSMTP(host, port)
     end
-    if not c.ok: ret false end
-    if not Hello(c, "localhost"): ret false end
-    if not use_tls:
-        if not StartTLS(c, host):
-            Quit(c)
-            ret false
-        end
-        if not Hello(c, "localhost"):
-            Quit(c)
-            ret false
-        end
+    mut sent := false
+    if c.ok:
+        sent = _send_session(
+            c, host, use_tls, username, password, from, to_addr, subject, text_body, html_body
+        )
+        FreeLastReply(c)
+        Quit(c)
     end
-    if username.Len() > 0:
-        if not AuthPlain(c, username, password): ret false end
-    end
-    if not MailFrom(c, from): ret false end
-    if not RcptTo(c, to_addr): ret false end
-    msg := BuildMessage(from, to_addr, subject, text_body, html_body)
-    ok := Data(c, msg)
-    Quit(c)
-    ret ok
+    FreeSMTP(c)
+    ret sent
 end

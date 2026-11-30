@@ -148,7 +148,7 @@ salam translate fa app.salam # rewrite English source as Persian
 salam build site.salam --platform=web  # turn a page program into HTML, CSS and JS
 ```
 
-There is also an interpreter (`salam run --generator=vm`) that needs no C toolchain, a REPL, a documentation generator, a debugger launcher, a memory checker, a language server for editors and plugins for Visual Studio Code and ten other editors. If you would rather not install anything, the [online editor](https://editor.salamlang.ir) compiles and runs Salam in the browser.
+There is also an interpreter (`salam run --backend=vm`) that needs no C toolchain, a REPL, a documentation generator, a debugger launcher, a memory checker, a language server for editors and plugins for Visual Studio Code and ten other editors. If you would rather not install anything, the [online editor](https://editor.salamlang.ir) compiles and runs Salam in the browser.
 
 ## How fast is it? {#performance}
 
@@ -192,7 +192,7 @@ It is a bilingual one. You can write a whole program in Persian or in English, a
 
 ### Is Salam compiled or interpreted?
 
-Compiled. `salam build` produces a native executable. An interpreter, `salam run --generator=vm`, also exists for quick experiments on machines without a C compiler.
+Compiled. `salam build` produces a native executable. An interpreter, `salam run --backend=vm`, also exists for quick experiments on machines without a C compiler.
 
 ### Is Salam free?
 

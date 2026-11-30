@@ -194,7 +194,7 @@ directly. Embedded **`page:`** blocks compile to HTML/CSS/JS.
 | C           | `--backend=c`                         | C source handed to a C compiler (the first of `clang`, `gcc`, `tcc` or `cc` it finds, a bundled one before the system one, or any `--cc=PATH`) |
 | Native      | `--backend=native`                    | the compiler's own code generator writes the machine code and the object file, and its own linker links them (see below)                    |
 | JavaScript  | `salam build --platform=js`           | browser-ready JavaScript, or one self-contained `.html` page when the output name ends in `.html`                                            |
-| Interpreter | `salam run --generator=vm` or `tree`  | a bytecode VM with a garbage collector (`vm`) or the older tree walker (`tree`), no C toolchain needed; only `salam run` interprets          |
+| Interpreter | `salam run --backend=vm` or `tree`    | a bytecode VM with a garbage collector (`vm`) or the older tree walker (`tree`), no C toolchain needed; only `salam run` interprets          |
 
 With no `--backend`, the compiler uses the native backend on a Windows on Arm
 host, LLVM when it has LLVM linked in (the release builds for Linux, macOS and
@@ -232,7 +232,7 @@ salam build app.salam                          # -> app (app.exe on Windows)
 salam build app.salam --output=myapp           # then ./myapp
 salam run app.salam                            # build and run, keep nothing
 salam run app.salam -- one two                 # arguments after -- go to the program
-salam run app.salam --generator=vm             # run with the interpreter, no C toolchain
+salam run app.salam --backend=vm             # run with the interpreter, no C toolchain
 salam build app.salam --backend=c --emit-c     # write the generated C and stop
 salam obj app.salam                            # compile to an object file only
 
@@ -817,7 +817,7 @@ Terms used across this readme, the [Contributing Guide](CONTRIBUTING.md), and th
 | **[Super-Linter](https://github.com/super-linter/super-linter)** | GitHub Actions workflow that runs a broad set of language-specific linters across the repository in CI. |
 | **[Tailwind CSS](https://tailwindcss.com/)** | Utility-first CSS framework. Used in the Salam monorepo workspaces; integrated via the `@tailwindcss/vite` plugin. |
 | **[TCC (Tiny C Compiler)](https://bellard.org/tcc/)** | Lightweight, fast C compiler. The C backend's default C compiler, bundled with the Windows x86-64 and i686 releases. |
-| **[Tree-walking interpreter](https://en.wikipedia.org/wiki/Interpreter_(computing))** | An interpreter that evaluates the AST directly without first compiling to native code. Used by the web playground and via `salam run --generator=vm` for pure-compute programs. |
+| **[Tree-walking interpreter](https://en.wikipedia.org/wiki/Interpreter_(computing))** | An interpreter that evaluates the AST directly without first compiling to native code. Used by the web playground and via `salam run --backend=vm` for pure-compute programs. |
 | **[TUI (Terminal User Interface)](https://en.wikipedia.org/wiki/Text-based_user_interface)** | Interactive, keyboard-driven interface rendered in the terminal. Bun's `bun update -i` flag opens a TUI for selecting which packages to upgrade. |
 | **[TypeScript](https://www.typescriptlang.org/)** | Typed superset of JavaScript that compiles to plain JavaScript. Used in the `runner/` workspace. |
 | **[Upstream](https://en.wikipedia.org/wiki/Upstream_(software_development))** | The original `SalamLang/Salam` repository. Contributors add it as a Git remote (`git remote add upstream …`) to keep their fork in sync. |

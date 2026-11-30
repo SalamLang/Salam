@@ -24,7 +24,7 @@ Save your code in a file with a `.salam` extension, say `hello.salam`. `salam ru
 | -------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `salam run hello.salam`                | Compiles the program, runs it, and keeps nothing afterwards                                                                                                           |
 | `salam build hello.salam`              | Builds a native executable named `hello` that runs without Salam installed                                                                                            |
-| `salam run hello.salam --generator=vm` | Runs the program in the interpreter, with no C compiler involved                                                                                                      |
+| `salam run hello.salam --backend=vm` | Runs the program in the interpreter, with no C compiler involved                                                                                                      |
 | `salam format hello.salam`             | Rewrites the file in the standard layout; `--check` only reports                                                                                                      |
 | `salam translate fa hello.salam`       | Writes a Persian copy, `hello.fa.salam`; `translate en` goes the other way                                                                                            |
 | `salam new shop`                       | Creates a project folder `shop` with a `main.salam` and a `salam.toml` inside; `salam run` in that folder runs it                                                     |

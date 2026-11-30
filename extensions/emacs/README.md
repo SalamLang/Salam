@@ -63,7 +63,7 @@ choice is remembered per project in `salam-platform-file` and added as
 `--platform=NAME`. `all` and `js` apply to builds only.
 
 `salam-run` compiles and runs (`salam run`) by default, with the native code
-generator. Set `salam-generator` to `llvm` or `c` for another backend, or to
+generator. Set `salam-backend` to `llvm` or `c` for another backend, or to
 `vm` or `tree` to interpret; any value but `auto` needs Salam 0.7.4 or newer.
 
 `salam-new-project` asks for a directory and runs the `salam init` wizard in a
@@ -92,7 +92,7 @@ The innermost block is also what `which-function-mode` reports.
       salam-indent-offset 4
       salam-format-indent "4"    ; tab, or 1-16
       salam-format-on-save nil
-      salam-generator "auto"     ; auto | native | llvm | c | vm | tree
+      salam-backend "auto"     ; auto | native | llvm | c | vm | tree
       salam-stdlib-path ""
       salam-block-chain-display 'mode-line  ; mode-line | header-line | nil
       salam-block-chain-separator " > ")
@@ -141,7 +141,7 @@ with `yas-snippet-dirs` when YASnippet is loaded. Triggers: `main`, `func`,
 generator, not these files, and rerun it from the repository root:
 
 ```sh
-salam run --generator=vm extensions/tools/gen_syntaxes.salam --timeout=120000
+salam run --backend=vm extensions/tools/gen_syntaxes.salam --timeout=120000
 ```
 
 The keyword lists come from `compiler/langpack.salam` and

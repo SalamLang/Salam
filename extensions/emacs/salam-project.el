@@ -150,20 +150,20 @@ The value is `mode-line', `header-line' or nil to show nothing."
                (not (and (eq verb 'run) (member platform '("all" "js")))))
       (list (concat "--platform=" platform)))))
 
-(defun salam--generator-args (verb)
-  "Return the --generator option for VERB, `run' or `build', or nil."
-  (let ((name (if (and (equal salam-generator "auto")
+(defun salam--backend-args (verb)
+  "Return the --backend option for VERB, `run' or `build', or nil."
+  (let ((name (if (and (equal salam-backend "auto")
                        (equal salam-run-command "exec"))
                   "vm"
-                salam-generator)))
+                salam-backend)))
     (when (or (member name '("native" "llvm" "c"))
               (and (eq verb 'run) (member name '("vm" "tree"))))
-      (list (concat "--generator=" name)))))
+      (list (concat "--backend=" name)))))
 
 (defun salam--invocation (verb)
   "Return (DIRECTORY . ARGUMENTS) for VERB, `run' or `build'."
   (let* ((root (salam-project-root))
-         (flags (or (salam--platform-args verb) (salam--generator-args verb)))
+         (flags (or (salam--platform-args verb) (salam--backend-args verb)))
          (tail (append (list "--error-style=gcc") (salam--common-args))))
     (if root
         (cons root (append (list (symbol-name verb)) flags tail))

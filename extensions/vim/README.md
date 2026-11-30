@@ -82,7 +82,7 @@ per project and added as `--platform=NAME`:
 
 Outside a project `:SalamRun` runs `salam run FILE`, with
 `--platform=NAME` once a platform is chosen. `all` and `js` only apply to
-builds. To interpret instead of compiling, set `g:salam_generator` to `vm`
+builds. To interpret instead of compiling, set `g:salam_backend` to `vm`
 (or `tree`); this needs Salam 0.7.4 or newer.
 
 ## Block chain
@@ -109,7 +109,7 @@ block. `let g:salam_no_mappings = 1` turns them off.
 ```vim
 let g:salam_compiler       = 'salam'
 let g:salam_lang           = 'auto'    " auto | en | fa
-let g:salam_generator      = 'auto'    " auto | native | llvm | c | vm | tree
+let g:salam_backend      = 'auto'    " auto | native | llvm | c | vm | tree
 let g:salam_format_indent  = '4'       " tab, or 1-16
 let g:salam_format_on_save = 0
 let g:salam_check_on_save  = 0
@@ -172,7 +172,7 @@ let g:ale_salam_options = ''
 and rerun it from the repository root:
 
 ```sh
-salam run --generator=vm extensions/tools/gen_syntaxes.salam
+salam run --backend=vm extensions/tools/gen_syntaxes.salam
 ```
 
 The keyword lists come from `compiler/langpack.salam` and

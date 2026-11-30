@@ -288,7 +288,7 @@ salam build                 # build the project in the current directory
 salam build .               # same
 salam build ../myproject/   # build the project in ../myproject/
 salam run                   # build + run the project here
-salam run --generator=vm    # interpret the project here
+salam run --backend=vm    # interpret the project here
 ```
 
 - `<dir>/main.salam` must exist and define `main` (`ریشه` in Persian).

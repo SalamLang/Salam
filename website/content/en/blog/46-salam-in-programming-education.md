@@ -52,7 +52,7 @@ The teaching material around it is already substantial:
 - **A free course of 47 lessons** in both [English](/learn/) and Persian, from the [first program](/learn/start/) through [structs](/learn/structs/), [generics](/learn/generics/), [memory](/learn/memory/) and threads to building web pages. Every example in every lesson is compiled when the site builds, and the output shown is the real output.
 - **Nothing to install.** The online editor at [editor.salamlang.ir](https://editor.salamlang.ir) runs the whole compiler in the browser through WebAssembly, which matters in computer labs where students cannot install software.
 - **An Android app** with the compiler built-in, so programs run offline on a phone or tablet running Android 5.0 or newer. For students whose main computer is a phone, that is not a detail.
-- **An interpreter** (`salam run --generator=vm`) and a REPL (`salam cli`) for quick experiments without a C toolchain.
+- **An interpreter** (`salam run --backend=vm`) and a REPL (`salam cli`) for quick experiments without a C toolchain.
 
 ## A strict compiler as a patient teacher {#strict-compiler}
 

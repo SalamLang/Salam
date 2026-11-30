@@ -659,9 +659,9 @@ EOF_LNOTS
     }
     interp_flag() {
     if [ "${SALAM_VM:-}" = 0 ]; then
-        echo --generator=tree
+        echo --backend=tree
     else
-        echo --generator=vm
+        echo --backend=vm
     fi
 }
 

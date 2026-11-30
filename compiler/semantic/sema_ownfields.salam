@@ -14,10 +14,20 @@ package semantic
 
 import str
 import mem
+import os
 
 include co "../sal_core.salam"
 include at "../ast.salam"
 include tok "../token.salam"
+include i18 "../i18n.salam"
+include pth "../sal_path.salam"
+
+func of_std(path: str): bool:
+    if pkg_in_stdlib(path):
+        ret true
+    end
+    ret not pth.PathIsAbs(path) and pkg_in_stdlib(pth.PathJoin(os.Cwd(), path))
+end
 
 func of_struct_key(a &: at.Ast, nid: int): str:
     if nid == 0:
@@ -69,6 +79,35 @@ func of_owned(s &: Sema, key: str, name: str): bool:
     ret su_fields_has(of_fields(s.own_ffields, key), name)
 end
 
+func of_with_omitted(s &: Sema, a &: at.Ast, lit: int, key: str, list: str): str:
+    if s.own_ffields.Size() == 0 or str.Len(key) == 0:
+        ret list
+    end
+    named := of_fields(s.own_ffields, "?" + key)
+    if str.Len(named) == 0:
+        ret list
+    end
+    mut out := list
+    parts := str.Split(named, ",")
+    defer parts.Free()
+    each part in parts:
+        mut present := false
+        repeat at.ChildCount(a, lit) in i:
+            f := at.Child(a, lit, i)
+            if f != 0 and at.KindOf(a, f) == at.AST_FIELD_INIT and str.Equals(
+                at.At(a, f).name, part
+            ):
+                present = true
+            end
+        end
+        if not present:
+            out = str.Len(out) > 0 ? out + "," + part : part + ""
+        end
+        mem.Free(part as void*)
+    end
+    ret co.Share(out)
+end
+
 func of_this_field(s &: Sema, a &: at.Ast, call: int): int:
     if not su_is_mem_call(s, a, call, "Free") or at.ChildCount(a, call) != 1:
         ret 0
@@ -91,7 +130,7 @@ func of_collect(s &: Sema, a &: at.Ast, start: int):
     mut calls := Vector {} as Vector<int>
     mut owners := Vector {} as Vector<int>
     repeat s.own_fns.Len() - start in k:
-        if pkg_in_stdlib(s.own_file.Get(start + k)):
+        if of_std(s.own_file.Get(start + k)):
             continue
         end
         fnid := s.own_fns.Get(start + k)
@@ -164,24 +203,19 @@ func of_stored(a &: at.Ast, pm &: HashMap<int, int>, id: int): bool:
 end
 
 func of_needs_copy(s &: Sema, a &: at.Ast, v: int, late: bool): bool:
-    if v == 0 or not str.Equals(at.At(a, v).type_str, "str"):
+    mut cur := v
+    until cur != 0 and at.KindOf(a, cur) == at.AST_CAST and str.Equals(
+        at.At(a, cur).type_str, "str"
+    ):
+        cur = at.At(a, cur).a
+    end
+    if cur == 0 or not str.Equals(at.At(a, cur).type_str, "str") or sf_is_concat(a, cur):
         ret false
     end
-    k := at.KindOf(a, v)
-    if k == at.AST_LITERAL:
+    if at.KindOf(a, cur) != at.AST_CALL:
         ret not late
     end
-    if not late or sf_is_concat(a, v):
-        ret false
-    end
-    if k == at.AST_CAST:
-        from := at.At(a, v).a
-        ret from != 0 and str.Equals(at.At(a, from).type_str, "str")
-    end
-    if k == at.AST_CALL:
-        ret not su_call_fresh(s, a, v)
-    end
-    ret true
+    ret late and (cur != v or not su_call_fresh(s, a, v))
 end
 
 func of_copy(a &: at.Ast, v: int): int:
@@ -234,7 +268,7 @@ func of_default(s &: Sema, a &: at.Ast, key: str, name: str): int:
             ret 0
         end
         k := at.KindOf(a, d)
-        if k != at.AST_LITERAL and k != at.AST_IDENTIFIER:
+        if k != at.AST_LITERAL:
             ret 0
         end
         id := new_node_at(a, k, span_of(a, d))
@@ -324,14 +358,363 @@ func of_rewrite_node(s &: Sema, a &: at.Ast, nid: int, late: bool):
     end
 end
 
+func of_owned_default(s &: Sema, decl: int, field: str, named: bool): bool:
+    mut found := false
+    repeat s.syms.Len() in i:
+        sy := s.syms.Get(i)
+        if sy.kind != SYM_STRUCT or sy.decl != decl:
+            continue
+        end
+        key := type_to_string(s, sy.ty)
+        if of_owned(s, key, field):
+            found = true
+            if named:
+                _added := of_add(s.own_ffields, "?" + key, field)
+            end
+        end
+    end
+    ret found
+end
+
+func of_rewrite_struct(s &: Sema, a &: at.Ast, decl: int, late: bool):
+    repeat at.ChildCount(a, decl) in i:
+        f := at.Child(a, decl, i)
+        if f == 0 or at.KindOf(a, f) != at.AST_FIELD or at.At(a, f).a == 0:
+            continue
+        end
+        d := at.At(a, f).a
+        of_rewrite_node(s, a, d, late)
+        k := at.KindOf(a, d)
+        if k != at.AST_LITERAL and of_owned_default(
+            s, decl, at.At(a, f).name, k == at.AST_IDENTIFIER
+        ):
+            mut n := at.Get(a, f)
+            n.a = of_wrap(s, a, d, late)
+            at.Put(a, f, n)
+        end
+    end
+end
+
+func of_rewrite_program(s &: Sema, a &: at.Ast, prog: int, late: bool):
+    if prog == 0:
+        ret
+    end
+    repeat at.ChildCount(a, prog) in i:
+        d := at.Child(a, prog, i)
+        if d == 0:
+            continue
+        end
+        k := at.KindOf(a, d)
+        if k == at.AST_VAR_DECL or k == at.AST_CONST_DECL:
+            of_rewrite_node(s, a, d, late)
+        else k == at.AST_STRUCT_DEF:
+            of_rewrite_struct(s, a, d, late)
+        end
+    end
+end
+
 func of_rewrite(s &: Sema, a &: at.Ast, start: int, late: bool):
     if s.own_ffields.Size() == 0:
         ret
     end
     repeat s.own_fns.Len() - start in k:
-        if pkg_in_stdlib(s.own_file.Get(start + k)):
+        if of_std(s.own_file.Get(start + k)):
             continue
         end
         of_rewrite_node(s, a, at.At(a, s.own_fns.Get(start + k)).a, late)
+    end
+    repeat s.pkg_cache_paths.Len() in p:
+        if not of_std(s.pkg_cache_paths.Get(p)):
+            of_rewrite_program(s, a, sym_at(s, s.pkg_cache_syms.Get(p)).decl, late)
+        end
+    end
+    if not of_std(s.file):
+        of_rewrite_program(s, a, s.program, late)
+    end
+end
+
+func of_clean_refs(
+    s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, st: int, name: str, field: str
+): bool:
+    if at.KindOf(a, st) == at.AST_DEFER:
+        ret true
+    end
+    mut refs := Vector {} as Vector<int>
+    defer refs.Free()
+    su_collect_refs(a, st, name, refs)
+    repeat refs.Len() in i:
+        p := su_parent(pm, refs.Get(i))
+        if p == 0 or at.KindOf(a, p) != at.AST_MEMBER:
+            ret false
+        end
+        q := su_parent(pm, p)
+        if q != 0 and at.KindOf(a, q) == at.AST_CALL and at.At(a, q).a == p:
+            ret false
+        end
+        if not str.Equals(
+            at.At(a, p).name, field
+        ) or (q != 0 and at.KindOf(a, q) == at.AST_ASSIGN and at.At(a, q).a == p):
+            continue
+        end
+        if su_classify(s, a, pm, p) != SU_READ or of_stored(a, pm, p):
+            ret false
+        end
+    end
+    ret true
+end
+
+func of_target(a &: at.Ast, st: int, name &: str, field &: str): int:
+    if st == 0 or at.KindOf(a, st) != at.AST_ASSIGN or at.At(a, st).op != tok.TK_ASSIGN:
+        ret 0
+    end
+    lhs := at.At(a, st).a
+    if lhs == 0 or at.KindOf(a, lhs) != at.AST_MEMBER:
+        ret 0
+    end
+    base := at.At(a, lhs).a
+    if base == 0 or at.KindOf(a, base) != at.AST_IDENTIFIER:
+        ret 0
+    end
+    name = at.At(a, base).name
+    field = at.At(a, lhs).name
+    ret base
+end
+
+func of_gives(s &: Sema, a &: at.Ast, st: int, name: str, field: str): bool:
+    if st == 0:
+        ret false
+    end
+    mut n := ""
+    mut f := ""
+    if of_target(a, st, n, f) != 0:
+        ret str.Equals(n, name) and str.Equals(f, field)
+    end
+    if at.KindOf(a, st) != at.AST_VAR_DECL or not str.Equals(at.At(a, st).name, name):
+        ret false
+    end
+    mut v := at.At(a, st).a
+    until v != 0 and at.KindOf(a, v) == at.AST_CAST:
+        v = at.At(a, v).a
+    end
+    if v == 0:
+        ret false
+    end
+    k := at.KindOf(a, v)
+    if k != at.AST_STRUCT_LIT and k != at.AST_CALL:
+        ret false
+    end
+    fields := su_own_fields_expr(s, a, v)
+    ret su_fields_has(fields, field)
+end
+
+func of_local_value(
+    a &: at.Ast, pm &: HashMap<int, int>, body: int, decls: Vector<int>, name: str
+): bool:
+    mut same := 0
+    repeat decls.Len() in i:
+        if str.Equals(at.At(a, decls.Get(i)).name, name):
+            same++
+        end
+    end
+    if same != 1:
+        ret false
+    end
+    mut refs := Vector {} as Vector<int>
+    defer refs.Free()
+    su_collect_refs(a, body, name, refs)
+    repeat refs.Len() in i:
+        r := refs.Get(i)
+        if su_in_lambda(a, pm, r):
+            ret false
+        end
+        p := su_parent(pm, r)
+        if p == 0 or
+            (at.KindOf(a, p) != at.AST_RETURN and
+                (at.KindOf(a, p) != at.AST_MEMBER or at.At(a, p).a != r)):
+            ret false
+        end
+    end
+    ret true
+end
+
+func of_report_overwritten(s &: Sema, a &: at.Ast, body: int):
+    if of_std(s.file) or s.own_ffields.Size() == 0:
+        ret
+    end
+    mut blocks := Vector {} as Vector<int>
+    mut decls := Vector {} as Vector<int>
+    mut pm := HashMap {} as HashMap<int, int>
+    defer blocks.Free()
+    defer decls.Free()
+    defer pm.Free()
+    su_collect_kind(a, body, at.AST_BLOCK, blocks)
+    su_collect_kind(a, body, at.AST_VAR_DECL, decls)
+    su_par_build(a, body, 0, pm)
+    repeat blocks.Len() in b:
+        blk := blocks.Get(b)
+        repeat at.ChildCount(a, blk) in j:
+            st := at.Child(a, blk, j)
+            mut name := ""
+            mut field := ""
+            base := of_target(a, st, name, field)
+            if base == 0 or str.EndsWith(at.At(a, base).type_str, "*") or not of_owned(
+                s, of_struct_key(a, base), field
+            ) or not of_local_value(a, pm, body, decls, name):
+                continue
+            end
+            mut i := j
+            until i > 0 and of_clean_refs(s, a, pm, at.Child(a, blk, i), name, field):
+                i--
+                if of_gives(s, a, at.Child(a, blk, i), name, field):
+                    serr_help(
+                        s,
+                        250,
+                        span_of(a, st),
+                        co.Format2(
+                            i18.Tr(
+                                "assigning over '%s.%s' leaks the heap string it already holds"
+                            ),
+                            co.ArgStr(name),
+                            co.ArgStr(field)
+                        ),
+                        i18.Tr(
+                            "free the old value first with mem.Free(x.field as void*), then assign the new one"
+                        )
+                    )
+                    break
+                end
+            end
+        end
+    end
+end
+
+func of_holds_owned(s &: Sema, a &: at.Ast, v: int): bool:
+    mut cur := v
+    until cur != 0 and at.KindOf(a, cur) == at.AST_CAST:
+        cur = at.At(a, cur).a
+    end
+    if cur == 0:
+        ret false
+    end
+    k := at.KindOf(a, cur)
+    if k != at.AST_STRUCT_LIT and k != at.AST_CALL:
+        ret false
+    end
+    key := of_struct_key(a, cur)
+    fields := su_own_fields_expr(s, a, cur)
+    if str.Len(fields) == 0 or str.Equals(fields, "*"):
+        ret false
+    end
+    parts := str.Split(fields, ",")
+    defer parts.Free()
+    mut found := false
+    each part in parts:
+        if of_owned(s, key, part):
+            found = true
+        end
+        mem.Free(part as void*)
+    end
+    ret found
+end
+
+func of_element_read(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, call: int): bool:
+    m := su_parent(pm, call)
+    if m == 0:
+        ret false
+    end
+    if at.KindOf(a, m) != at.AST_MEMBER or at.At(a, m).a != call:
+        ret false
+    end
+    q := su_parent(pm, m)
+    if q != 0:
+        k := at.KindOf(a, q)
+        if (k == at.AST_CALL or k == at.AST_ASSIGN) and at.At(a, q).a == m:
+            ret false
+        end
+    end
+    ret su_classify(s, a, pm, m) == SU_READ and not of_stored(a, pm, m)
+end
+
+func of_container_leaks(
+    s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, name: str
+): bool:
+    mut refs := Vector {} as Vector<int>
+    defer refs.Free()
+    su_collect_refs(a, body, name, refs)
+    mut filled := false
+    repeat refs.Len() in i:
+        r := refs.Get(i)
+        p := su_parent(pm, r)
+        if su_in_lambda(a, pm, r) or p == 0 or at.KindOf(a, p) != at.AST_MEMBER or
+            at.At(a, p).a != r:
+            ret false
+        end
+        q := su_parent(pm, p)
+        if q == 0 or at.KindOf(a, q) != at.AST_CALL or at.At(a, q).a != p:
+            ret false
+        end
+        key := su_method_key(at.At(a, p).name)
+        if str.Equals(key, "push") and at.ChildCount(a, q) == 1:
+            if of_holds_owned(s, a, at.Child(a, q, 0)):
+                filled = true
+            end
+        else str.Equals(key, "put") and at.ChildCount(a, q) == 2:
+            if of_holds_owned(s, a, at.Child(a, q, 1)):
+                filled = true
+            end
+        else str.Equals(key, "get"):
+            if not of_element_read(s, a, pm, q):
+                ret false
+            end
+        else not (str.Equals(key, "len") or str.Equals(key, "size") or str.Equals(
+            key, "free"
+        ) or str.Equals(key, "has") or str.Equals(key, "clear") or str.Equals(key, "is_empty")):
+            ret false
+        end
+    end
+    ret filled
+end
+
+func of_report_containers(s &: Sema, a &: at.Ast, body: int):
+    if of_std(s.file) or s.own_ffields.Size() == 0:
+        ret
+    end
+    mut decls := Vector {} as Vector<int>
+    mut pm := HashMap {} as HashMap<int, int>
+    defer decls.Free()
+    defer pm.Free()
+    su_collect_kind(a, body, at.AST_VAR_DECL, decls)
+    su_par_build(a, body, 0, pm)
+    repeat decls.Len() in i:
+        d := decls.Get(i)
+        mut v := at.At(a, d).a
+        until v != 0 and at.KindOf(a, v) == at.AST_CAST:
+            v = at.At(a, v).a
+        end
+        if v == 0 or at.KindOf(a, v) != at.AST_STRUCT_LIT or not ow_is_container(
+            at.At(a, v).type_str
+        ) or not sf_empty_lit(a, v):
+            continue
+        end
+        name := at.At(a, d).name
+        mut same := 0
+        repeat decls.Len() in j:
+            if str.Equals(at.At(a, decls.Get(j)).name, name):
+                same++
+            end
+        end
+        if same == 1 and of_container_leaks(s, a, pm, body, name):
+            serr_help(
+                s,
+                250,
+                span_of(a, d),
+                co.Format1(
+                    i18.Tr("'%s' holds structs whose heap strings are never freed"), co.ArgStr(name)
+                ),
+                i18.Tr(
+                    "free the owned fields of every element before the container goes away, or return or store the container"
+                )
+            )
+        end
     end
 end

@@ -137411,6 +137411,17 @@ end
 end
 ret out
 end
+@en "FreeEntries"
+@fa "آزادسازی فهرست"
+pub func FreeEntries(entries &: Vector<FileInfo>):
+_free_entries(entries)
+end
+@en "FreeEntry"
+@fa "آزادسازی مدخل"
+pub func FreeEntry(entry &: FileInfo):
+_free_info(entry)
+entry = FileInfo {}
+end
 @en "NameList"
 @fa "فهرست نام‌ها"
 pub func NameList(c &: Client, path: str): Vector<str>:
@@ -339910,14 +339921,32 @@ value := _raw_to_i64(raw)
 mem.Free(raw as void*)
 ret value
 end
+func _quoted_empty(raw: str, text: str): bool:
+ret text.Len() == 0 and raw.Len() > 0 and _ub(_bp(raw), 0) == 34
+end
+func _field_text(raw: str): str:
+text := _raw_to_str(raw)
+if _quoted_empty(raw, text):
+mem.Free(text as void*)
+_free_text(raw)
+ret ""
+end
+if (text as void*) != (raw as void*): _free_text(raw) end
+ret text
+end
 func _read_claims(payload: str, c &: Claims, dup &: str) throw:
-c.iss = _take_str(_once(payload, "iss", dup))
-c.sub = _take_str(_once(payload, "sub", dup))
-c.jti = _take_str(_once(payload, "jti", dup))
+c.iss = _field_text(_once(payload, "iss", dup))
+c.sub = _field_text(_once(payload, "sub", dup))
+c.jti = _field_text(_once(payload, "jti", dup))
 aud := _once(payload, "aud", dup)
 if aud.Len() > 0:
 c.aud_raw = aud
-c.aud = _raw_to_str(aud)
+text := _raw_to_str(aud)
+if _quoted_empty(aud, text):
+mem.Free(text as void*)
+else:
+c.aud = text
+end
 end
 c.exp = try _time_claim(payload, "exp", dup)
 c.nbf = try _time_claim(payload, "nbf", dup)
@@ -339962,7 +339991,7 @@ throw e
 end
 mut t := Token {}
 mut alg_count := 0
-alg := _take_str(_member_all(header, "alg", alg_count))
+alg := _field_text(_member_all(header, "alg", alg_count))
 if alg_count != 1:
 _free_text(alg)
 _free_text(header)
@@ -339972,8 +340001,8 @@ throw _bad_json("alg")
 end
 mut dup := ""
 t.alg = alg
-t.typ = _take_str(_once(header, "typ", dup))
-t.kid = _take_str(_once(header, "kid", dup))
+t.typ = _field_text(_once(header, "typ", dup))
+t.kid = _field_text(_once(header, "kid", dup))
 t.header_json = header
 t.payload_json = payload
 mut joined := str.NewBuilder()
@@ -380782,11 +380811,14 @@ cfg := tls.NewConfig(host)
 tc := tls.Dial(host, port, cfg)
 mut c := IMAPClient {}
 c.secure = true
-c.tls_idx = _imap_tls_store(tc)
 if not tls.ConnOk(tc):
+mut dead := tc
+tls.Close(dead)
+c.tls_idx = _imap_tls_store(tls.Conn {})
 c.ok = false
 ret c
 end
+c.tls_idx = _imap_tls_store(tc)
 mut eof := false
 greeting := _imap_read_line(c, eof)
 c.ok = str.Contains(greeting, "* OK")
@@ -381028,11 +381060,14 @@ cfg := tls.NewConfig(host)
 tc := tls.Dial(host, port, cfg)
 mut c := POP3Client {}
 c.secure = true
-c.tls_idx = _pop3_tls_store(tc)
 if not tls.ConnOk(tc):
+mut dead := tc
+tls.Close(dead)
+c.tls_idx = _pop3_tls_store(tls.Conn {})
 c.ok = false
 ret c
 end
+c.tls_idx = _pop3_tls_store(tc)
 greeting := _pop3_read_line(c)
 c.ok = _pop3_ok(greeting)
 mem.Free(greeting as void*)
@@ -381304,11 +381339,14 @@ cfg := tls.NewConfig(host)
 tc := tls.Dial(host, port, cfg)
 mut c := SMTPClient {}
 c.secure = true
-c.tls_idx = _smtp_tls_store(tc)
 if not tls.ConnOk(tc):
+mut dead := tc
+tls.Close(dead)
+c.tls_idx = _smtp_tls_store(tls.Conn {})
 c.ok = false
 ret c
 end
+c.tls_idx = _smtp_tls_store(tc)
 c.last_reply = _smtp_read_reply(c)
 c.ok = _smtp_code(c.last_reply) == 220
 ret c
@@ -381324,7 +381362,11 @@ pub func StartTLS(c &: SMTPClient, host: str): bool:
 if not _smtp_command(c, "STARTTLS"): ret false end
 cfg := tls.NewConfig(host)
 tc := tls.WrapClient(c.conn.fd, cfg)
-if not tls.ConnOk(tc): ret false end
+if not tls.ConnOk(tc):
+mut dead := tc
+tls.Detach(dead)
+ret false
+end
 c.secure = true
 c.tls_idx = _smtp_tls_store(tc)
 if c.rxbuf.Len() > 0: mem.Free(c.rxbuf as void*) end
@@ -393575,9 +393617,6 @@ pub body: str = ""
 @fa "طول بدنه"
 pub length: int = 0
 end
-func _open_failed(msg: str): ConnectResult:
-ret ConnectResult { err = str.Clone(msg) }
-end
 func _open(c: Client): ConnectResult:
 if c.tls:
 mut cfg := tls.NewConfig(c.server_name)
@@ -393586,14 +393625,16 @@ cfg.insecure_skip_verify = c.insecure
 t := tls.Dial(c.host, c.port, cfg)
 if not tls.ConnOk(t):
 msg := "tls dial to proxy failed: " + tls.ConnError(t)
-ret _open_failed(msg)
+mut dead := t
+tls.Close(dead)
+ret ConnectResult { err = msg }
 end
 ret ConnectResult { ok = true, stream = tunnel.TlsStream { conn = t } }
 end
 conn := tcp.DialTimeout(c.host, c.port, c.timeout_ms)
 if not tcp.ConnOk(conn):
 msg := "cannot reach proxy " + c.host + ":" + str.FromInt(c.port as i64)
-ret _open_failed(msg)
+ret ConnectResult { err = msg }
 end
 tcp.SetNoDelay(conn, true)
 ret ConnectResult { ok = true, stream = tunnel.TcpStream { conn = conn } }
@@ -393713,6 +393754,16 @@ ret r
 end
 r.status = h.status
 ret r
+end
+@en "FreeConnectResult"
+@fa "آزادسازی نتیجه اتصال"
+pub func FreeConnectResult(r &: ConnectResult):
+if not r.ok and r.status == 0 and r.err.Len() == 0: ret end
+_drop_stream(r.stream)
+if r.err.Len() > 0: mem.Free(r.err as void*) end
+r.err = ""
+r.status = 0
+r.ok = false
 end
 @en "DialConn"
 @fa "شماره‌گیری اتصال"
@@ -395192,6 +395243,8 @@ mem.Free(jp as void*)
 if cfg.use_tls:
 t := tls.WrapServer(c.fd, cfg.tls_config)
 if not tls.ConnOk(t):
+mut dead := t
+tls.Detach(dead)
 tunnel.LimitsRelease(lim, adm)
 _free_admit(adm)
 tcp.Close(c)
@@ -410602,6 +410655,8 @@ cfg.insecure_skip_verify = c.insecure
 t := tls.Dial(c.host, c.port, cfg)
 if not tls.ConnOk(t):
 r.err = "tls dial to proxy failed: " + tls.ConnError(t)
+mut dead := t
+tls.Close(dead)
 ret r
 end
 r.stream = tunnel.TlsStream { conn = t }
@@ -432639,8 +432694,7 @@ mut c := _new_conn(-1, true)
 c.secure = true
 c.tls_idx = _tls_store(tc)
 if not tls.ConnOk(tc):
-_drop_buffer(c)
-c.open = false
+_shutdown(c)
 ret c
 end
 key := _new_key()
@@ -433039,8 +433093,7 @@ tc := tls.WrapServer(t.fd, _wss_cfg)
 c.secure = true
 c.tls_idx = _tls_store(tc)
 if not tls.ConnOk(tc):
-_drop_buffer(c)
-c.open = false
+_shutdown(c)
 ret c
 end
 hdr := _read_headers(c)
@@ -475874,9 +475927,9 @@ r := _roots_new()
 ret r
 end
 pem := io.ReadFile(path)
-chain := _load_certchain_pem(pem)
-mem.Free(pem as void*)
-ret chain
+loaded := _load_certchain_pem(pem)
+if pem.Len() > 0: mem.Free(pem as void*) end
+ret loaded
 end
 package tls
 import mem
@@ -482631,9 +482684,12 @@ k := PrivateKey {}
 ret k
 end
 pem := io.ReadFile(path)
-key := ParsePrivateKeyPEM(pem)
+parsed := ParsePrivateKeyPEM(pem)
+if pem.Len() > 0:
+mem.Set(pem as void*, 0, pem.Len() as u64)
 mem.Free(pem as void*)
-ret key
+end
+ret parsed
 end
 package tls
 const ED_SPKI_LEN := 32

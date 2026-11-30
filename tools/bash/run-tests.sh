@@ -1083,6 +1083,10 @@ if want tools; then
     add_job script "tools/en/time-report" "tools/bash/test-time-report.sh" "en" "tests/en/tools/time_report.out"
     add_job script "tools/en/build-cache" "tools/bash/test-build-cache.sh" "en" "tests/en/tools/build_cache.out"
     [ "$(uname -s 2>/dev/null)" = Linux ] && add_job script "tools/en/pkg-cache" "tools/bash/test-pkg-cache.sh" "en" "tests/en/tools/pkg_cache.out"
+    [ "$(uname -sm 2>/dev/null)" = "Linux x86_64" ] && add_job script "tools/en/native-pkg-cache" "tools/bash/test-native-pkg-cache.sh" "en" "tests/en/tools/native_pkg_cache.out"
+    if [ "$(uname -sm 2>/dev/null)" = "Linux x86_64" ] && command -v clang >/dev/null 2>&1; then
+        add_job script "tools/en/llvm-pkg-cache" "tools/bash/test-llvm-pkg-cache.sh" "en" "tests/en/tools/llvm_pkg_cache.out"
+    fi
     add_job script "tools/en/project-file" "tools/bash/test-project-file.sh" "en" "tests/en/tools/project_file.out"
     add_job script "tools/en/check-page" "tools/bash/test-check-page.sh" "en" "tests/en/tools/check_page.out"
     if command -v curl >/dev/null 2>&1; then

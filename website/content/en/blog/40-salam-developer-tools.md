@@ -187,7 +187,7 @@ end
 15 FizzBuzz
 ```
 
-**Compile-check tests** use `// EXPECT-CODE: E059` to assert that the compiler reports a specific diagnostic, which is how the compiler's own error messages are tested. Other directives restrict a test to an OS or architecture, set a timeout or compare output with a file, and every directive has a Persian spelling. `--run=NAME` filters tests, `--format=teamcity` and `--report=FILE` feed CI systems, and `--interp` runs the tests on the interpreter instead of compiling them.
+**Compile-check tests** use `// EXPECT-CODE: E059` to assert that the compiler reports a specific diagnostic, which is how the compiler's own error messages are tested. Other directives restrict a test to an OS or architecture, set a timeout or compare output with a file, and every directive has a Persian spelling. `--run=NAME` filters tests, `--format=teamcity` and `--report=FILE` feed CI systems, and `--backend=vm` runs the tests on the interpreter instead of compiling them.
 
 ## The REPL: salam cli {#repl}
 

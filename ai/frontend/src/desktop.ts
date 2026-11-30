@@ -269,8 +269,8 @@ export function folderName(path: string): string {
 
 export type AgentUpdate = { version: string; url: string };
 
-const LATEST_RELEASE_URL =
-  "https://api.github.com/repos/SalamLang/Salam/releases/latest";
+const DOWNLOADS_URL = "https://cdn.salamlang.ir/releases";
+const AGENT_TAG = /^agent-v(\d+\.\d+\.\d+)$/;
 const LATEST_CACHE_KEY = "salam-agent-latest-check";
 const LATEST_CACHE_TTL = 6 * 60 * 60 * 1000;
 
@@ -300,12 +300,16 @@ async function fetchLatestAgentVersion(): Promise<string | null> {
     }
   } catch {}
   try {
-    const res = await fetch(LATEST_RELEASE_URL, {
-      headers: { Accept: "application/vnd.github+json" },
-    });
+    const res = await fetch(`${DOWNLOADS_URL}/index.json`);
     if (!res.ok) return null;
-    const data = (await res.json()) as { tag_name?: string };
-    const version = (data.tag_name || "").replace(/^v/, "");
+    const data = (await res.json()) as { releases?: { tag?: string }[] };
+    let version = "";
+    for (const release of data.releases || []) {
+      const found = AGENT_TAG.exec(release.tag || "")?.[1];
+      if (found && (!version || isNewerVersion(found, version))) {
+        version = found;
+      }
+    }
     if (!version) return null;
     try {
       localStorage.setItem(
@@ -331,7 +335,7 @@ function agentDownloadUrl(
   os: AgentInfo["os"],
   arch: string,
 ): string | null {
-  const base = `https://github.com/SalamLang/Salam/releases/download/v${version}/salam-agent-${version}-`;
+  const base = `${DOWNLOADS_URL}/agent-v${version}/salam-agent-${version}-`;
   if (os === "windows") return `${base}windows-${agentAssetArch(arch)}.exe`;
   if (os === "macos") return `${base}macos-universal.dmg`;
   if (os === "linux") {

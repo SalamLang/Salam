@@ -179,7 +179,7 @@ None of these is permanent, but they matter when you choose a language for a pro
 Install the compiler with one command on Linux or macOS:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/SalamLang/Salam/refs/heads/main/install.sh | sh
+curl -fsSL https://cdn.salamlang.ir/install.sh | sh
 ```
 
 Windows users run the PowerShell command on the [install page](/install/). Then follow the [free course](/learn/), which goes from the first program to web servers in 47 short lessons, every one with complete programs and their real output.

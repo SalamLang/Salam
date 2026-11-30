@@ -18,6 +18,8 @@ import ssh
 import testing
 import net.tcp
 import fs.dir
+import io
+import str
 import sync
 
 const root := "/tmp/salam_sshd_std_test"
@@ -126,6 +128,37 @@ func test_serve_connection():
     ssh.Close(client)
 end
 
+func test_many_sessions_and_large_streams():
+    mut client := ssh.Connect(client_config(sshd.Port(srv)))
+    testing.AssertTrue(ssh.Ok(client))
+    first := ssh.Exec(client, "echo first-session")
+    testing.AssertContains(first.stdout, "first-session")
+    second := ssh.Exec(client, "head -c 3000000 /dev/zero | tr '\\0' a")
+    testing.AssertEqInt(second.stdout.Len(), 3000000)
+    big := str.Repeat("b", 4500000)
+    mut session := ssh.NewSession(client)
+    testing.AssertTrue(session.ok)
+    testing.AssertTrue(ssh.Start(session, client, "wc -c"))
+    testing.AssertTrue(ssh.WriteInput(session, client, big))
+    ssh.CloseInput(session, client)
+    testing.AssertEqInt(ssh.Wait(session, client), 0)
+    testing.AssertContains(ssh.Output(session), "4500000")
+    ssh.CloseSession(session, client)
+    local := root + "/local.bin"
+    _written := io.WriteFile(local, big)
+    mut sftp := ssh.SftpOpen(client)
+    testing.AssertTrue(sftp.ok)
+    testing.AssertTrue(ssh.Upload(client, sftp, local, "/upload.bin"))
+    during := ssh.Exec(client, "wc -c < upload.bin")
+    testing.AssertContains(during.stdout, "4500000")
+    info := ssh.Stat(client, sftp, "/upload.bin")
+    testing.AssertTrue(info.size == (4500000 as i64))
+    ssh.SftpClose(client, sftp)
+    after := ssh.Exec(client, "exit 9")
+    testing.AssertEqInt(after.exit_code, 9)
+    ssh.Close(client)
+end
+
 func stop_server(port: int):
     srv.running = false
     // Wake the blocking accept so the serving loop can see the new state.
@@ -142,6 +175,7 @@ func main:
     worker := spawn(serve_forever)
     sync.Wait(ready)
     test_serve_exec()
+    test_many_sessions_and_large_streams()
     stop_server(sshd.Port(srv))
     join(worker)
     sshd.Close(srv)

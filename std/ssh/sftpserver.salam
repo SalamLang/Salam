@@ -150,7 +150,9 @@ func _sftp_put_attrs(b &: Buf, path: str, detailed: bool, follow: bool):
     mut size := 0 as i64
     mut mtime := 0
     if own_link:
-        size = _sftp_readlink(path).len() as i64
+        link := _sftp_readlink(path)
+        size = link.len() as i64
+        _free_name_list(link)
     else:
         info := os.Stat(path)
         size = info.size
@@ -177,9 +179,11 @@ end
 
 func _sftp_longname(name: str, path: str): str:
     if _sftp_is_link(path):
-        ret "lrwxrwxrwx 1 owner group " + str.FromInt(
-            _sftp_readlink(path).len() as i64
-        ) + " Jan 01 00:00 " + name
+        link := _sftp_readlink(path)
+        length := str.FromInt(link.len() as i64)
+        _free_name_list(link)
+        defer mem.Free(length as void*)
+        ret "lrwxrwxrwx 1 owner group " + length + " Jan 01 00:00 " + name
     end
     mut perm := "-rw-r--r--"
     mut size := os.FileSize(path)
@@ -190,7 +194,9 @@ func _sftp_longname(name: str, path: str): str:
         perm = "drwxr-xr-x"
         size = 4096
     end
-    ret perm + " 1 owner group " + str.FromInt(size) + " Jan 01 00:00 " + name
+    digits := str.FromInt(size)
+    defer mem.Free(digits as void*)
+    ret perm + " 1 owner group " + digits + " Jan 01 00:00 " + name
 end
 
 func _sftp_body(msgtype: int, body: Buf): Buf:
@@ -280,8 +286,9 @@ func _sftp_join(st: SftpSessionState, path: str): str:
         end
     end
     clean := _srv_clean_virtual(full)
+    defer mem.Free(clean as void*)
     if str.Equals(clean, "/"):
-        ret st.root
+        ret str.Clone(st.root)
     end
     ret st.root + clean
 end
@@ -308,7 +315,9 @@ func _sftp_under(st: SftpSessionState, real: str): bool:
     if str.EndsWith(root, "/"):
         ret str.StartsWith(r, root)
     end
-    ret str.StartsWith(r, root + "/")
+    prefix := root + "/"
+    defer mem.Free(prefix as void*)
+    ret str.StartsWith(r, prefix)
 end
 
 func _sftp_dir_of(st: SftpSessionState, phys: str): str:
@@ -324,11 +333,12 @@ func _sftp_dir_of(st: SftpSessionState, phys: str): str:
     if cut > 0:
         ret phys.substr(0, cut)
     end
-    ret st.root
+    ret str.Clone(st.root)
 end
 
 func _sftp_real_inside(st: SftpSessionState, phys: str): bool:
     real := os.RealPath(phys)
+    defer mem.Free(real as void*)
     ret real.len() > 0 and _sftp_under(st, real)
 end
 
@@ -337,6 +347,7 @@ func _sftp_inside(st: SftpSessionState, phys: str): bool:
         ret _sftp_real_inside(st, phys)
     end
     dir := _sftp_dir_of(st, phys)
+    defer mem.Free(dir as void*)
     if str.Equals(dir, phys):
         ret false
     end
@@ -344,7 +355,9 @@ func _sftp_inside(st: SftpSessionState, phys: str): bool:
 end
 
 func _sftp_parent_inside(st: SftpSessionState, phys: str): bool:
-    ret _sftp_real_inside(st, _sftp_dir_of(st, phys))
+    dir := _sftp_dir_of(st, phys)
+    defer mem.Free(dir as void*)
+    ret _sftp_real_inside(st, dir)
 end
 
 func _sftp_entry_inside(st: SftpSessionState, phys: str): bool:
@@ -356,22 +369,30 @@ end
 
 func _sftp_link_target(st: SftpSessionState, link_phys: str, target: str): str:
     if target.len() == 0:
-        ret ""
+        ret str.Clone("")
     end
-    parent := os.RealPath(_sftp_dir_of(st, link_phys))
+    holder := _sftp_dir_of(st, link_phys)
+    defer mem.Free(holder as void*)
+    parent := os.RealPath(holder)
+    defer mem.Free(parent as void*)
     if parent.len() == 0 or not _sftp_under(st, parent):
-        ret ""
+        ret str.Clone("")
     end
     root := _sftp_canon(st.root)
     here := _sftp_canon(parent)
     mut rel := ""
+    mut sliced := false
     if str.Equals(root, "/"):
         rel = here
     else if not str.Equals(here, root):
         rel = here.substr(root.len() + 1, here.len() - root.len() - 1)
+        sliced = true
     end
     base_parts := str.Split(rel, "/")
-    defer base_parts.Free()
+    if sliced:
+        mem.Free(rel as void*)
+    end
+    defer _srv_free_strs(base_parts)
     mut base := Vector {} as Vector<str>
     defer base.Free()
     each p in base_parts:
@@ -388,7 +409,7 @@ func _sftp_link_target(st: SftpSessionState, link_phys: str, target: str): str:
         end
     end
     target_parts := str.Split(wanted, "/")
-    defer target_parts.Free()
+    defer _srv_free_strs(target_parts)
     mut escaped := false
     each p in target_parts:
         if p.Len() == 0 or str.Equals(p, "."):
@@ -405,7 +426,7 @@ func _sftp_link_target(st: SftpSessionState, link_phys: str, target: str): str:
         segs.Push(p)
     end
     if escaped:
-        ret ""
+        ret str.Clone("")
     end
     mut common := 0
     until common < base.Len() and common < segs.Len() and str.Equals(
@@ -416,24 +437,30 @@ func _sftp_link_target(st: SftpSessionState, link_phys: str, target: str): str:
     mut out := ""
     mut i := common
     until i < base.Len():
-        out += "../"
+        longer := out + "../"
+        _free_name_list(out)
+        out = longer
         i++
     end
     i = common
     until i < segs.Len():
-        if i > common:
-            out += "/"
-        end
-        out += segs.Get(i)
+        joined := i > common ? out + "/" + segs.Get(i) : out + segs.Get(i)
+        _free_name_list(out)
+        out = joined
         i++
     end
     if out.len() == 0:
-        out = "."
+        out = str.Clone(".")
     else if str.EndsWith(out, "/"):
-        out = out.substr(0, out.len() - 1)
+        shorter := out.substr(0, out.len() - 1)
+        mem.Free(out as void*)
+        out = shorter
     end
-    if not _sftp_inside(st, parent + "/" + out):
-        ret ""
+    landing := parent + "/" + out
+    defer mem.Free(landing as void*)
+    if not _sftp_inside(st, landing):
+        mem.Free(out as void*)
+        ret str.Clone("")
     end
     ret out
 end
@@ -454,18 +481,45 @@ func _sftp_new_handle(
     st &: SftpSessionState, is_dir: bool, file: void*, path: str, vpath: str, entries: Vector<str>
 ): str:
     st.next++
-    h := "salam-" + str.FromInt(st.next as i64)
+    number := str.FromInt(st.next as i64)
+    defer mem.Free(number as void*)
+    h := "salam-" + number
     mut e := SftpFileHandle {}
-    e.h = h
+    e.h = str.Clone(h)
     e.is_dir = is_dir
     e.file = file
-    e.path = path
-    e.vpath = vpath
+    e.path = str.Clone(path)
+    e.vpath = str.Clone(vpath)
     e.entries = entries
     e.index = 0
     e.open = true
-    st.handles.Push(e)
+    mut slot := 0
+    until slot < st.handles.Len() and st.handles.Get(slot).open:
+        slot++
+    end
+    if slot < st.handles.Len():
+        st.handles.Set(slot, e)
+    else:
+        st.handles.Push(e)
+    end
     ret h
+end
+
+func _sftp_open_handles(st: SftpSessionState): int:
+    mut count := 0
+    repeat st.handles.Len() in i:
+        if st.handles.Get(i).open:
+            count++
+        end
+    end
+    ret count
+end
+
+func _sftp_child_path(parent: str, name: str): str:
+    if str.Equals(parent, "/"):
+        ret "/" + name
+    end
+    ret parent + "/" + name
 end
 
 func _sftp_free_handle(e &: SftpFileHandle):
@@ -477,6 +531,15 @@ func _sftp_free_handle(e &: SftpFileHandle):
         mem.Free(e.entries.Get(i) as void*)
     end
     e.entries.Free()
+    e.entries = Vector {} as Vector<str>
+    if e.open:
+        mem.Free(e.h as void*)
+        mem.Free(e.path as void*)
+        mem.Free(e.vpath as void*)
+    end
+    e.h = ""
+    e.path = ""
+    e.vpath = ""
     e.open = false
 end
 
@@ -548,18 +611,20 @@ end
 func _sftp_op_open(
     sess &: SrvSession, ch &: SrvChannel, st &: SftpSessionState, id: u32, r &: Reader
 ):
-    path := RGetStringAsStr(r)
+    path := _srv_get_str(r)
+    defer mem.Free(path as void*)
     pflags := RGetUint32(r)
     _attrs := RGetUint32(r)
     if r.bad:
         _sftp_status(sess, ch, id, _SFX_FAILURE, "bad request")
         ret
     end
-    if st.handles.Len() >= _SFTP_MAX_HANDLES:
+    if _sftp_open_handles(st) >= _SFTP_MAX_HANDLES:
         _sftp_status(sess, ch, id, _SFX_FAILURE, "too many open files")
         ret
     end
     phys := _sftp_join(st, path)
+    defer mem.Free(phys as void*)
     if not _sftp_parent_inside(st, phys) or not _sftp_inside(st, phys):
         _sftp_status(sess, ch, id, _SFX_PERMISSION_DENIED, "permission denied")
         ret
@@ -593,14 +658,18 @@ func _sftp_op_open(
         end
         ret
     end
-    h := _sftp_new_handle(st, false, f, phys, _sftp_virtual(st, path), Vector {} as Vector<str>)
+    virt := _sftp_virtual(st, path)
+    defer mem.Free(virt as void*)
+    h := _sftp_new_handle(st, false, f, phys, virt, Vector {} as Vector<str>)
+    defer mem.Free(h as void*)
     _sftp_reply_handle(sess, ch, id, h)
 end
 
 func _sftp_op_close(
     sess &: SrvSession, ch &: SrvChannel, st &: SftpSessionState, id: u32, r &: Reader
 ):
-    handle := RGetStringAsStr(r)
+    handle := _srv_get_str(r)
+    defer mem.Free(handle as void*)
     if r.bad:
         _sftp_status(sess, ch, id, _SFX_FAILURE, "bad request")
         ret
@@ -619,7 +688,8 @@ end
 func _sftp_op_read(
     sess &: SrvSession, ch &: SrvChannel, st &: SftpSessionState, id: u32, r &: Reader
 ):
-    handle := RGetStringAsStr(r)
+    handle := _srv_get_str(r)
+    defer mem.Free(handle as void*)
     offset := RGetUint64(r)
     mut length := RGetUint32(r) as int
     if r.bad:
@@ -664,7 +734,8 @@ end
 func _sftp_op_write(
     sess &: SrvSession, ch &: SrvChannel, st &: SftpSessionState, id: u32, r &: Reader
 ):
-    handle := RGetStringAsStr(r)
+    handle := _srv_get_str(r)
+    defer mem.Free(handle as void*)
     offset := RGetUint64(r)
     data := RGetStringView(r)
     if r.bad:
@@ -693,12 +764,14 @@ end
 func _sftp_op_stat(
     sess &: SrvSession, ch &: SrvChannel, st &: SftpSessionState, id: u32, r &: Reader
 ):
-    path := RGetStringAsStr(r)
+    path := _srv_get_str(r)
+    defer mem.Free(path as void*)
     if r.bad:
         _sftp_status(sess, ch, id, _SFX_FAILURE, "bad request")
         ret
     end
     phys := _sftp_join(st, path)
+    defer mem.Free(phys as void*)
     if not _sftp_inside(st, phys) or not os.Exists(phys):
         _sftp_status(sess, ch, id, _SFX_NO_SUCH_FILE, "no such file")
         ret
@@ -709,12 +782,14 @@ end
 func _sftp_op_lstat(
     sess &: SrvSession, ch &: SrvChannel, st &: SftpSessionState, id: u32, r &: Reader
 ):
-    path := RGetStringAsStr(r)
+    path := _srv_get_str(r)
+    defer mem.Free(path as void*)
     if r.bad:
         _sftp_status(sess, ch, id, _SFX_FAILURE, "bad request")
         ret
     end
     phys := _sftp_join(st, path)
+    defer mem.Free(phys as void*)
     if not _sftp_entry_inside(st, phys) or (not os.Exists(phys) and not _sftp_is_link(phys)):
         _sftp_status(sess, ch, id, _SFX_NO_SUCH_FILE, "no such file")
         ret
@@ -725,7 +800,8 @@ end
 func _sftp_op_fstat(
     sess &: SrvSession, ch &: SrvChannel, st &: SftpSessionState, id: u32, r &: Reader
 ):
-    handle := RGetStringAsStr(r)
+    handle := _srv_get_str(r)
+    defer mem.Free(handle as void*)
     if r.bad:
         _sftp_status(sess, ch, id, _SFX_FAILURE, "bad request")
         ret
@@ -746,12 +822,14 @@ end
 func _sftp_op_setstat(
     sess &: SrvSession, ch &: SrvChannel, st: SftpSessionState, id: u32, r &: Reader
 ):
-    path := RGetStringAsStr(r)
+    path := _srv_get_str(r)
+    defer mem.Free(path as void*)
     if r.bad:
         _sftp_status(sess, ch, id, _SFX_FAILURE, "bad request")
         ret
     end
     phys := _sftp_join(st, path)
+    defer mem.Free(phys as void*)
     if not _sftp_inside(st, phys):
         _sftp_status(sess, ch, id, _SFX_PERMISSION_DENIED, "permission denied")
         ret
@@ -770,7 +848,8 @@ end
 func _sftp_op_fsetstat(
     sess &: SrvSession, ch &: SrvChannel, st: SftpSessionState, id: u32, r &: Reader
 ):
-    handle := RGetStringAsStr(r)
+    handle := _srv_get_str(r)
+    defer mem.Free(handle as void*)
     if r.bad:
         _sftp_status(sess, ch, id, _SFX_FAILURE, "bad request")
         ret
@@ -795,29 +874,35 @@ end
 func _sftp_op_opendir(
     sess &: SrvSession, ch &: SrvChannel, st &: SftpSessionState, id: u32, r &: Reader
 ):
-    path := RGetStringAsStr(r)
+    path := _srv_get_str(r)
+    defer mem.Free(path as void*)
     if r.bad:
         _sftp_status(sess, ch, id, _SFX_FAILURE, "bad request")
         ret
     end
-    if st.handles.Len() >= _SFTP_MAX_HANDLES:
+    if _sftp_open_handles(st) >= _SFTP_MAX_HANDLES:
         _sftp_status(sess, ch, id, _SFX_FAILURE, "too many open files")
         ret
     end
     phys := _sftp_join(st, path)
+    defer mem.Free(phys as void*)
     if not _sftp_inside(st, phys) or not os.IsDir(phys):
         _sftp_status(sess, ch, id, _SFX_NO_SUCH_FILE, "no such directory")
         ret
     end
     names := os.ListDir(phys)
-    h := _sftp_new_handle(st, true, null, phys, _sftp_virtual(st, path), names)
+    virt := _sftp_virtual(st, path)
+    defer mem.Free(virt as void*)
+    h := _sftp_new_handle(st, true, null, phys, virt, names)
+    defer mem.Free(h as void*)
     _sftp_reply_handle(sess, ch, id, h)
 end
 
 func _sftp_op_readdir(
     sess &: SrvSession, ch &: SrvChannel, st &: SftpSessionState, id: u32, r &: Reader
 ):
-    handle := RGetStringAsStr(r)
+    handle := _srv_get_str(r)
+    defer mem.Free(handle as void*)
     if r.bad:
         _sftp_status(sess, ch, id, _SFX_FAILURE, "bad request")
         ret
@@ -847,20 +932,19 @@ func _sftp_op_readdir(
     mut k := 0
     until k < count:
         name := e.entries.Get(e.index + k)
-        mut child_virtual := e.vpath
-        if str.Equals(child_virtual, "/"):
-            child_virtual = "/" + name
-        else:
-            child_virtual = child_virtual + "/" + name
-        end
+        child_virtual := _sftp_child_path(e.vpath, name)
         phys := _sftp_join(st, child_virtual)
         BufPutStringStr(body, name)
-        BufPutStringStr(body, _sftp_longname(name, phys))
+        longname := _sftp_longname(name, phys)
+        BufPutStringStr(body, longname)
+        mem.Free(longname as void*)
         if os.Exists(phys) or _sftp_is_link(phys):
             _sftp_put_attrs(body, phys, false, false)
         else:
             BufPutUint32(body, 0 as u32)
         end
+        mem.Free(phys as void*)
+        mem.Free(child_virtual as void*)
         k++
     end
     mut frame := _sftp_body(SSH_FXP_NAME, body)
@@ -874,12 +958,14 @@ end
 func _sftp_op_remove(
     sess &: SrvSession, ch &: SrvChannel, st: SftpSessionState, id: u32, r &: Reader
 ):
-    path := RGetStringAsStr(r)
+    path := _srv_get_str(r)
+    defer mem.Free(path as void*)
     if r.bad:
         _sftp_status(sess, ch, id, _SFX_FAILURE, "bad request")
         ret
     end
     phys := _sftp_join(st, path)
+    defer mem.Free(phys as void*)
     if not _sftp_parent_inside(st, phys):
         _sftp_status(sess, ch, id, _SFX_PERMISSION_DENIED, "permission denied")
         ret
@@ -902,13 +988,15 @@ end
 func _sftp_op_mkdir(
     sess &: SrvSession, ch &: SrvChannel, st: SftpSessionState, id: u32, r &: Reader
 ):
-    path := RGetStringAsStr(r)
+    path := _srv_get_str(r)
+    defer mem.Free(path as void*)
     _attrs := RGetUint32(r)
     if r.bad:
         _sftp_status(sess, ch, id, _SFX_FAILURE, "bad request")
         ret
     end
     phys := _sftp_join(st, path)
+    defer mem.Free(phys as void*)
     if not _sftp_parent_inside(st, phys) or not _sftp_inside(st, phys):
         _sftp_status(sess, ch, id, _SFX_PERMISSION_DENIED, "permission denied")
         ret
@@ -927,12 +1015,14 @@ end
 func _sftp_op_rmdir(
     sess &: SrvSession, ch &: SrvChannel, st: SftpSessionState, id: u32, r &: Reader
 ):
-    path := RGetStringAsStr(r)
+    path := _srv_get_str(r)
+    defer mem.Free(path as void*)
     if r.bad:
         _sftp_status(sess, ch, id, _SFX_FAILURE, "bad request")
         ret
     end
     phys := _sftp_join(st, path)
+    defer mem.Free(phys as void*)
     if not _sftp_inside(st, phys) or str.Equals(phys, st.root):
         _sftp_status(sess, ch, id, _SFX_PERMISSION_DENIED, "permission denied")
         ret
@@ -951,26 +1041,32 @@ end
 func _sftp_op_realpath(
     sess &: SrvSession, ch &: SrvChannel, st: SftpSessionState, id: u32, r &: Reader
 ):
-    path := RGetStringAsStr(r)
+    path := _srv_get_str(r)
+    defer mem.Free(path as void*)
     if r.bad:
         _sftp_status(sess, ch, id, _SFX_FAILURE, "bad request")
         ret
     end
     virt := _sftp_virtual(st, path)
+    defer mem.Free(virt as void*)
     _sftp_reply_name_count(sess, ch, id, virt, virt)
 end
 
 func _sftp_op_rename(
     sess &: SrvSession, ch &: SrvChannel, st: SftpSessionState, id: u32, r &: Reader
 ):
-    old_path := RGetStringAsStr(r)
-    new_path := RGetStringAsStr(r)
+    old_path := _srv_get_str(r)
+    defer mem.Free(old_path as void*)
+    new_path := _srv_get_str(r)
+    defer mem.Free(new_path as void*)
     if r.bad:
         _sftp_status(sess, ch, id, _SFX_FAILURE, "bad request")
         ret
     end
     old_phys := _sftp_join(st, old_path)
+    defer mem.Free(old_phys as void*)
     new_phys := _sftp_join(st, new_path)
+    defer mem.Free(new_phys as void*)
     if not _sftp_parent_inside(
         st, old_phys
     ) or not _sftp_parent_inside(st, new_phys) or not _sftp_inside(st, new_phys):
@@ -991,35 +1087,42 @@ end
 func _sftp_op_readlink(
     sess &: SrvSession, ch &: SrvChannel, st: SftpSessionState, id: u32, r &: Reader
 ):
-    path := RGetStringAsStr(r)
+    path := _srv_get_str(r)
+    defer mem.Free(path as void*)
     if r.bad:
         _sftp_status(sess, ch, id, _SFX_FAILURE, "bad request")
         ret
     end
     phys := _sftp_join(st, path)
+    defer mem.Free(phys as void*)
     if not _sftp_entry_inside(st, phys) or not _sftp_is_link(phys):
         _sftp_status(sess, ch, id, _SFX_NO_SUCH_FILE, "no such link")
         ret
     end
     target := _sftp_readlink(phys)
+    defer _free_name_list(target)
     _sftp_reply_name_count(sess, ch, id, target, target)
 end
 
 func _sftp_op_symlink(
     sess &: SrvSession, ch &: SrvChannel, st: SftpSessionState, id: u32, r &: Reader
 ):
-    target_path := RGetStringAsStr(r)
-    link_path := RGetStringAsStr(r)
+    target_path := _srv_get_str(r)
+    defer mem.Free(target_path as void*)
+    link_path := _srv_get_str(r)
+    defer mem.Free(link_path as void*)
     if r.bad:
         _sftp_status(sess, ch, id, _SFX_FAILURE, "bad request")
         ret
     end
     link_phys := _sftp_join(st, link_path)
+    defer mem.Free(link_phys as void*)
     if str.Equals(link_phys, st.root) or not _sftp_parent_inside(st, link_phys):
         _sftp_status(sess, ch, id, _SFX_PERMISSION_DENIED, "permission denied")
         ret
     end
     target := _sftp_link_target(st, link_phys, target_path)
+    defer mem.Free(target as void*)
     if target.len() == 0:
         _sftp_status(sess, ch, id, _SFX_PERMISSION_DENIED, "permission denied")
         ret
@@ -1035,16 +1138,21 @@ end
 func _sftp_op_extended(
     sess &: SrvSession, ch &: SrvChannel, st: SftpSessionState, id: u32, r &: Reader
 ):
-    op := RGetStringAsStr(r)
+    op := _srv_get_str(r)
+    defer mem.Free(op as void*)
     if r.bad:
         _sftp_status(sess, ch, id, _SFX_FAILURE, "bad request")
         ret
     end
     if str.Equals(op, "posix-rename@openssh.com"):
-        old_path := RGetStringAsStr(r)
-        new_path := RGetStringAsStr(r)
+        old_path := _srv_get_str(r)
+        defer mem.Free(old_path as void*)
+        new_path := _srv_get_str(r)
+        defer mem.Free(new_path as void*)
         old_phys := _sftp_join(st, old_path)
+        defer mem.Free(old_phys as void*)
         new_phys := _sftp_join(st, new_path)
+        defer mem.Free(new_phys as void*)
         if not _sftp_parent_inside(
             st, old_phys
         ) or not _sftp_parent_inside(st, new_phys) or not _sftp_inside(st, new_phys):
@@ -1059,13 +1167,16 @@ func _sftp_op_extended(
         ret
     end
     if str.Equals(op, "fsync@openssh.com"):
-        _handle := RGetStringAsStr(r)
+        _handle := _srv_get_str(r)
+        defer mem.Free(_handle as void*)
         _sftp_status(sess, ch, id, SSH_FX_OK, "ok")
         ret
     end
     if str.Equals(op, "statvfs@openssh.com"):
-        path := RGetStringAsStr(r)
+        path := _srv_get_str(r)
+        defer mem.Free(path as void*)
         phys := _sftp_join(st, path)
+        defer mem.Free(phys as void*)
         _exists := os.Exists(phys)
         mut body := NewBuf(96)
         BufPutUint32(body, id)
@@ -1167,6 +1278,8 @@ func _sftpserver_run(sess &: SrvSession, ch &: SrvChannel):
     st.root = _srv_root_abs(sess.cfg.root)
     st.home = _srv_clean_virtual(sess.home)
     st.handles = Vector {} as Vector<SftpFileHandle>
+    defer mem.Free(st.root as void*)
+    defer mem.Free(st.home as void*)
     _sftp_server_loop(sess, ch, st)
     mut i := 0
     until i < st.handles.Len():

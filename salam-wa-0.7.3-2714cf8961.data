@@ -43121,6 +43121,7 @@ ret Result { ok = false, error = reason }
 end
 package aws
 import str
+import mem
 import time
 import env
 import os
@@ -43190,6 +43191,8 @@ if not ep.ok: ret "" end
 head := method + " " + path + " HTTP/1.1\r\nHost: " + ep.host + "\r\n" + headers + "Content-Length: 0\r\nConnection: close\r\n\r\n"
 mut raw := http.SendRawTimeout(ep, head, null, 0, timeout_ms)
 defer http.FreeRaw(raw)
+mem.Free(ep.host as void*)
+if raw.head.Len() > 0: mem.Free(raw.head as void*) end
 status = raw.status
 if raw.error.Len() > 0: ret "" end
 ret http.RawText(raw)
@@ -43244,13 +43247,17 @@ out.ok = true
 ret out
 end
 func _profile_text(path: str): str:
-if path.Len() == 0 or not os.Exists(path): ret "" end
+if path.Len() == 0 or not os.Exists(path): ret str.Clone("") end
 ret os.ReadFile(path)
 end
 func _config_value(text: str, profile: str, key: str): str:
 direct := ParseIni(text, profile, key)
 if direct.Len() > 0: ret direct end
-ret ParseIni(text, "profile " + profile, key)
+mem.Free(direct as void*)
+section := "profile " + profile
+value := ParseIni(text, section, key)
+mem.Free(section as void*)
+ret value
 end
 func _static_from_profile(
 creds_text: str, config_text: str, profile: str
@@ -43262,6 +43269,9 @@ session_token = ParseIni(creds_text, profile, "aws_session_token"),
 source = SOURCE_PROFILE + " " + profile
 }
 if out.access_key.Len() == 0:
+mem.Free(out.access_key as void*)
+mem.Free(out.secret_key as void*)
+mem.Free(out.session_token as void*)
 out.access_key = _config_value(config_text, profile, "aws_access_key_id")
 out.secret_key = _config_value(config_text, profile, "aws_secret_access_key")
 out.session_token = _config_value(config_text, profile, "aws_session_token")
@@ -43284,20 +43294,35 @@ code = "ProfileLoop",
 source = SOURCE_PROFILE
 }
 end
-creds_text := _profile_text(CredentialsPath())
-config_text := _profile_text(ConfigPath())
+creds_path := CredentialsPath()
+creds_text := _profile_text(creds_path)
+defer mem.Free(creds_text as void*)
+if creds_path.Len() > 0: mem.Free(creds_path as void*) end
+config_path := ConfigPath()
+config_text := _profile_text(config_path)
+defer mem.Free(config_text as void*)
+if config_path.Len() > 0: mem.Free(config_path as void*) end
 role_arn := _config_value(config_text, name, "role_arn")
 if role_arn.Len() == 0 or not o.follow_roles:
+mem.Free(role_arn as void*)
 ret _static_from_profile(creds_text, config_text, name)
 end
 token_file := _config_value(config_text, name, "web_identity_token_file")
+defer mem.Free(token_file as void*)
 mut base := Config { region = _config_value(config_text, name, "region") }
-if base.region.Len() == 0: base.region = "us-east-1" end
+if base.region.Len() == 0:
+mem.Free(base.region as void*)
+base.region = "us-east-1"
+end
 base.timeout_ms = o.timeout_ms
 mut session := _config_value(config_text, name, "role_session_name")
-if session.Len() == 0: session = o.session_name end
+if session.Len() == 0:
+mem.Free(session as void*)
+session = o.session_name
+end
 if token_file.Len() > 0:
 if not os.Exists(token_file):
+mem.Free(role_arn as void*)
 ret Credentials {
 error = "the web identity token file '" + token_file + "' named by profile '" + name + "' is not there",
 code = "NoCredentials",
@@ -43311,20 +43336,25 @@ got.source = SOURCE_PROFILE + " " + name + " -> " + got.source
 ret got
 end
 source_profile := _config_value(config_text, name, "source_profile")
+defer mem.Free(source_profile as void*)
 credential_source := _config_value(config_text, name, "credential_source")
+kind := credential_source.Lower()
+mem.Free(credential_source as void*)
+defer mem.Free(kind as void*)
 mut start := Credentials {}
 if source_profile.Len() > 0:
 start = _resolve_profile(source_profile, o, depth + 1)
-else credential_source.Lower() == "ec2instancemetadata":
+else kind == "ec2instancemetadata":
 start = FromInstanceCredentials(o.timeout_ms)
-else credential_source.Lower() == "ecscontainer":
+else kind == "ecscontainer":
 start = FromContainerCredentials(o.timeout_ms)
-else credential_source.Lower() == "environment":
+else kind == "environment":
 start = FromEnvironmentCredentials()
 else:
 start = _static_from_profile(creds_text, config_text, name)
 end
 if not start.ok:
+mem.Free(role_arn as void*)
 if start.code == "ProfileLoop": ret start end
 ret Credentials {
 error = "profile '" + name + "' names a role but its starting " + "credential could not be found: " + start.error,
@@ -44411,6 +44441,7 @@ ret str.BufStr(sb)
 end
 package aws
 import str
+import mem
 import env
 import os
 func _clean_endpoint(endpoint: str): str:
@@ -44433,19 +44464,24 @@ func _line_at(text: str, from: int, stop &: int): str:
 n := text.Len()
 if from >= n:
 stop = n
-ret ""
+ret str.Clone("")
 end
 mut e := str.IndexFrom(text, "\n", from)
 if e < 0: e = n end
 stop = e + 1
 mut line := text.Substr(from, e - from)
 if line.Len() > 0 and str.EndsWith(line, "\r"):
-line = line.Substr(0, line.Len() - 1)
+bare := line.Substr(0, line.Len() - 1)
+mem.Free(line as void*)
+line = bare
 end
 ret line
 end
 func _ini_value(text: str, section: str, key: str): str:
 want := "[" + section + "]"
+defer mem.Free(want as void*)
+wanted := key.Lower()
+defer mem.Free(wanted as void*)
 mut inside := false
 mut pos := 0
 until pos < text.Len():
@@ -44453,21 +44489,38 @@ mut next := 0
 raw := _line_at(text, pos, next)
 pos = next
 line := raw.Trim()
+mem.Free(raw as void*)
 if line.Len() == 0 or str.StartsWith(line, "#") or str.StartsWith(line, ";"):
+mem.Free(line as void*)
 continue
 end
 if str.StartsWith(line, "["):
 inside = line == want
+mem.Free(line as void*)
 continue
 end
-if not inside: continue end
 eq_at := line.Find("=")
-if eq_at < 0: continue end
-if line.Substr(0, eq_at).Trim().Lower() == key.Lower():
-ret line.Substr(eq_at + 1, line.Len() - eq_at - 1).Trim()
+if not inside or eq_at < 0:
+mem.Free(line as void*)
+continue
 end
+left := line.Substr(0, eq_at)
+name := left.Trim()
+lower := name.Lower()
+hit := lower == wanted
+mem.Free(left as void*)
+mem.Free(name as void*)
+mem.Free(lower as void*)
+if hit:
+right := line.Substr(eq_at + 1, line.Len() - eq_at - 1)
+value := right.Trim()
+mem.Free(right as void*)
+mem.Free(line as void*)
+ret value
 end
-ret ""
+mem.Free(line as void*)
+end
+ret str.Clone("")
 end
 func _home(): str:
 h := env.Get("HOME")
@@ -44580,7 +44633,9 @@ override := env.Get("AWS_SHARED_CREDENTIALS_FILE")
 if override.Len() > 0: ret override end
 home := _home()
 if home.Len() == 0: ret "" end
-ret home + "/.aws/credentials"
+path := home + "/.aws/credentials"
+mem.Free(home as void*)
+ret path
 end
 @en "ConfigPath"
 @fa "مسیر پیکربندی"
@@ -44589,7 +44644,9 @@ override := env.Get("AWS_CONFIG_FILE")
 if override.Len() > 0: ret override end
 home := _home()
 if home.Len() == 0: ret "" end
-ret home + "/.aws/config"
+path := home + "/.aws/config"
+mem.Free(home as void*)
+ret path
 end
 @en "FromProfile"
 @fa "پیکربندی از نمایه"
@@ -44604,17 +44661,27 @@ text := os.ReadFile(creds_path)
 cfg.access_key = _ini_value(text, name, "aws_access_key_id")
 cfg.secret_key = _ini_value(text, name, "aws_secret_access_key")
 cfg.session_token = _ini_value(text, name, "aws_session_token")
+mem.Free(text as void*)
 end
-mut region := ""
+if creds_path.Len() > 0: mem.Free(creds_path as void*) end
 conf_path := ConfigPath()
 if conf_path.Len() > 0 and os.Exists(conf_path):
 text := os.ReadFile(conf_path)
-region = _ini_value(text, name, "region")
+mut region := _ini_value(text, name, "region")
 if region.Len() == 0:
-region = _ini_value(text, "profile " + name, "region")
+mem.Free(region as void*)
+section := "profile " + name
+region = _ini_value(text, section, "region")
+mem.Free(section as void*)
+end
+mem.Free(text as void*)
+if region.Len() > 0:
+cfg.region = region
+else:
+mem.Free(region as void*)
 end
 end
-if region.Len() > 0: cfg.region = region end
+if conf_path.Len() > 0: mem.Free(conf_path as void*) end
 cfg.endpoint = AwsEndpoint(cfg.region)
 cfg.path_style = false
 ret cfg
@@ -46144,6 +46211,7 @@ end
 pub func UploadFreeParts(u &: Upload): u.parts.Free() end
 package aws
 import str
+import mem
 import time
 import encoding
 import net.http
@@ -46251,13 +46319,13 @@ cfg: Config, amz_date: str, expires: int, signed: str, o: PresignOptions
 ): Headers:
 mut q := Headers {}
 HeaderSet(q, "X-Amz-Algorithm", ALGORITHM)
-HeaderSet(
-q,
-"X-Amz-Credential",
-cfg.access_key + "/" + Scope(DateStamp(amz_date), cfg.region, cfg.service)
-)
+day := DateStamp(amz_date)
+scope := Scope(day, cfg.region, cfg.service)
+HeaderSet(q, "X-Amz-Credential", cfg.access_key + "/" + scope)
+mem.Free(day as void*)
+mem.Free(scope as void*)
 HeaderSet(q, "X-Amz-Date", amz_date)
-HeaderSet(q, "X-Amz-Expires", "" + expires)
+HeaderSet(q, "X-Amz-Expires", str.FromInt(expires as i64))
 HeaderSet(q, "X-Amz-SignedHeaders", signed)
 if cfg.session_token.Len() > 0:
 HeaderSet(q, "X-Amz-Security-Token", cfg.session_token)
@@ -46388,8 +46456,16 @@ end
 @fa "اس۳ نشانی"
 pub func S3Url(cfg: Config, key: str): str:
 ep := http.ParseEndpoint(cfg.endpoint)
-if not ep.ok: ret "" end
-ret _origin(ep, _wire_host(cfg, ep, cfg.bucket)) + _wire_path(cfg, cfg.bucket, key)
+if not ep.ok: ret str.Clone("") end
+host := _wire_host(cfg, ep, cfg.bucket)
+origin := _origin(ep, host)
+path := _wire_path(cfg, cfg.bucket, key)
+out := origin + path
+if (host as void*) != (ep.host as void*): mem.Free(host as void*) end
+mem.Free(ep.host as void*)
+mem.Free(origin as void*)
+mem.Free(path as void*)
+ret out
 end
 @en "S3Presign"
 @fa "اس۳ پیش‌امضا"
@@ -46410,25 +46486,43 @@ end
 pub func S3PresignWith(
 cfg: Config, method: str, key: str, o: PresignOptions, epoch_seconds: i64
 ): str:
-if not Configured(cfg): ret "" end
+if not Configured(cfg): ret str.Clone("") end
 ep := http.ParseEndpoint(cfg.endpoint)
-if not ep.ok: ret "" end
+if not ep.ok: ret str.Clone("") end
 host := _wire_host(cfg, ep, cfg.bucket)
 path := _wire_path(cfg, cfg.bucket, key)
 amz_date := AmzDate(epoch_seconds)
-headers := _presign_headers(host, o)
+mut headers := _presign_headers(host, o)
 mut signed_names := ""
 canonical := _canon_headers(headers, signed_names)
-query := _canon_query(
-_presign_query(
+_hdr_free(headers)
+mut pairs := _presign_query(
 cfg, amz_date, _expiry_of(cfg, o.expires), signed_names, o
 )
-)
+query := _canon_query(pairs)
+mem.Free(HeaderGet(pairs, "X-Amz-Credential") as void*)
+mem.Free(HeaderGet(pairs, "X-Amz-Expires") as void*)
+_hdr_free(pairs)
 signature := SignQueryHeaders(
 cfg, method, path, query, canonical, signed_names, epoch_seconds
 )
-if signature.Len() == 0: ret "" end
-ret _origin(ep, host) + path + "?" + query + "&X-Amz-Signature=" + signature
+mut out := ""
+if signature.Len() == 0:
+out = str.Clone("")
+else:
+origin := _origin(ep, host)
+out = origin + path + "?" + query + "&X-Amz-Signature=" + signature
+mem.Free(origin as void*)
+mem.Free(signature as void*)
+end
+if (host as void*) != (ep.host as void*): mem.Free(host as void*) end
+mem.Free(ep.host as void*)
+mem.Free(path as void*)
+mem.Free(amz_date as void*)
+mem.Free(signed_names as void*)
+mem.Free(canonical as void*)
+mem.Free(query as void*)
+ret out
 end
 @en "S3PresignGet"
 @fa "اس۳ پیش‌امضای خواندن"
@@ -46453,16 +46547,16 @@ end
 pub func S3PresignDownload(
 cfg: Config, key: str, filename: str, expires: int
 ): str:
-ret S3PresignWith(
+disposition := "attachment; filename=\"" + filename + "\""
+out := S3PresignWith(
 cfg,
 "GET",
 key,
-PresignOptions {
-expires = expires,
-response_content_disposition = "attachment; filename=\"" + filename + "\""
-},
+PresignOptions { expires = expires, response_content_disposition = disposition },
 time.Now()
 )
+mem.Free(disposition as void*)
+ret out
 end
 @en "S3PresignPost"
 @fa "اس۳ پیش‌امضای فرم"
@@ -46736,9 +46830,13 @@ pub error: str = ""
 end
 func _hdr_find(h: Headers, name: str): int:
 lower := name.Lower()
+defer mem.Free(lower as void*)
 mut i := 0
 until i < h.names.Len():
-if h.names.Get(i).Lower() == lower: ret i end
+other := h.names.Get(i).Lower()
+hit := other == lower
+mem.Free(other as void*)
+if hit: ret i end
 i++
 end
 ret -1
@@ -46861,14 +46959,16 @@ func _wire_host(cfg: Config, ep: http.Endpoint, bucket: str): str:
 mut host := ep.host
 if bucket.Len() > 0 and not cfg.path_style: host = bucket + "." + ep.host end
 if (ep.secure and ep.port != 443) or (not ep.secure and ep.port != 80):
-host = host + ":" + ep.port
+with_port := host + ":" + ep.port
+if (host as void*) != (ep.host as void*): mem.Free(host as void*) end
+host = with_port
 end
 ret host
 end
 func _wire_path(cfg: Config, bucket: str, key: str): str:
-if bucket.Len() == 0: ret "/" end
+if bucket.Len() == 0: ret str.Clone("/") end
 if not cfg.path_style:
-if key.Len() == 0: ret "/" end
+if key.Len() == 0: ret str.Clone("/") end
 ret EncodeKey(key)
 end
 if key.Len() == 0: ret "/" + bucket end
@@ -47007,19 +47107,15 @@ end
 bucket := _bucket_of(cfg, r)
 query := _canon_query(r.query)
 defer mem.Free(query as void*)
-ret _dispatch(
-cfg,
-ep,
-r.method,
-_wire_host(cfg, ep, bucket),
-_wire_path(cfg, bucket, r.key),
-query,
-r.headers,
-r.body,
-r.body_len,
-_payload_hash(r),
-at
+host := _wire_host(cfg, ep, bucket)
+path := _wire_path(cfg, bucket, r.key)
+raw := _dispatch(
+cfg, ep, r.method, host, path, query, r.headers, r.body, r.body_len, _payload_hash(r), at
 )
+if (host as void*) != (ep.host as void*): mem.Free(host as void*) end
+mem.Free(path as void*)
+mem.Free(ep.host as void*)
+ret raw
 end
 func _do_raw(cfg: Config, r: Request): http.RawResponse:
 mut attempts := cfg.retry
@@ -73635,6 +73731,7 @@ ret _DbConn { conn = c }
 end
 package clickhouse
 import str
+import mem
 import math
 import conv
 import encoding.json
@@ -73738,7 +73835,11 @@ end
 @en "Int64"
 @fa "صحیح۶۴"
 pub func Int64(col: int): i64:
-ret _to_i64(_cell_text(this._raw(col)))
+raw := this._raw(col)
+text := _cell_text(raw)
+out := _to_i64(text)
+_drop_cell_text(text, raw)
+ret out
 end
 @en "Int"
 @fa "صحیح"
@@ -73748,26 +73849,41 @@ end
 @en "UInt64"
 @fa "طبیعی۶۴"
 pub func UInt64(col: int): u64:
-ret _to_u64(_cell_text(this._raw(col)))
+raw := this._raw(col)
+text := _cell_text(raw)
+out := _to_u64(text)
+_drop_cell_text(text, raw)
+ret out
 end
 @en "Float"
 @fa "اعشار"
 pub func Float(col: int): f64:
-ret _to_f64(_cell_text(this._raw(col)))
+raw := this._raw(col)
+text := _cell_text(raw)
+out := _to_f64(text)
+_drop_cell_text(text, raw)
+ret out
 end
 @en "Bool"
 @fa "منطقی"
 pub func Bool(col: int): bool:
-t := _cell_text(this._raw(col))
-ret t == "true" or t == "1"
+raw := this._raw(col)
+text := _cell_text(raw)
+out := text == "true" or text == "1"
+_drop_cell_text(text, raw)
+ret out
 end
 @en "List"
 @fa "فهرست"
 pub func List(col: int): Vector<str>:
 mut out := Vector {} as Vector<str>
-each item in json.Items(this._raw(col)):
-out.Push(_cell_text(item))
+mut items := json.Items(this._raw(col))
+each item in items:
+text := _cell_text(item)
+out.Push(text)
+if (text as void*) != (item as void*): mem.Free(item as void*) end
 end
+items.Free()
 ret out
 end
 @en "TextBy"
@@ -73854,6 +73970,9 @@ if raw == "null": ret str.Clone("") end
 if str.StartsWith(raw, "\""): ret json.Unquote(raw) end
 ret raw
 end
+func _drop_cell_text(text: str, raw: str):
+if (text as void*) != (raw as void*): mem.Free(text as void*) end
+end
 func _to_i64(text: str): i64:
 ret conv.ParseIntOr(text, 0 as i64)
 end
@@ -73861,7 +73980,9 @@ func _to_u64(text: str): u64:
 mut out := 0 as u64
 n := str.ByteLen(text)
 repeat n in i:
-d := "0123456789".Find(str.ByteSub(text, i, 1))
+digit := str.ByteSub(text, i, 1)
+d := "0123456789".Find(digit)
+mem.Free(digit as void*)
 if d < 0: ret 0 end
 out = out * (10 as u64) + (d as u64)
 end
@@ -73876,12 +73997,21 @@ end
 func _parse_rows(body: str): Rows:
 if not json.Valid(body): ret Rows { err = "the server sent a reply that is not JSON" } end
 mut r := Rows {}
-each m in json.Items(json.Get(body, "meta")):
+meta := json.Get(body, "meta")
+mut columns := json.Items(meta)
+mem.Free(meta as void*)
+each m in columns:
 r.names.Push(json.Get(m, "name"))
 r.types.Push(json.Get(m, "type"))
+mem.Free(m as void*)
 end
-r.rows = json.Items(json.Get(body, "data"))
-r.total = conv.ParseIntOr(json.Get(body, "rows"), 0 as i64)
+columns.Free()
+data := json.Get(body, "data")
+r.rows = json.Items(data)
+mem.Free(data as void*)
+total := json.Get(body, "rows")
+r.total = conv.ParseIntOr(total, 0 as i64)
+mem.Free(total as void*)
 ret r
 end
 func _new_batch(sql: str): Batch:
@@ -74128,6 +74258,7 @@ end
 @fa "کلیک هاوس"
 package clickhouse
 import str
+import mem
 import conv
 import encoding
 import encoding.json
@@ -74262,7 +74393,12 @@ this.err = "the connection is closed"
 ret http.Response { err = this.err }
 end
 opts := http.RequestOptions { timeout_ms = this.opts.timeout_ms }
-r := http.Do(method, this.base + path + qs, _headers(this.opts), body, opts)
+target := this.base + path + qs
+mut headers := _headers(this.opts)
+r := http.Do(method, target, headers, body, opts)
+headers.Free()
+if r.url.Len() > 0 and (r.url as void*) != (target as void*): mem.Free(r.url as void*) end
+mem.Free(target as void*)
 if r.err.Len() > 0:
 this.err = r.err
 ret r
@@ -74271,9 +74407,14 @@ this.status = r.status
 this.query_id = http.GetHeader(r, "X-ClickHouse-Query-Id")
 summary := http.GetHeader(r, "X-ClickHouse-Summary")
 if summary.Len() > 0:
-this.read_rows = conv.ParseIntOr(json.Get(summary, "read_rows"), 0 as i64)
-this.written_rows = conv.ParseIntOr(json.Get(summary, "written_rows"), 0 as i64)
+read := json.Get(summary, "read_rows")
+this.read_rows = conv.ParseIntOr(read, 0 as i64)
+mem.Free(read as void*)
+written := json.Get(summary, "written_rows")
+this.written_rows = conv.ParseIntOr(written, 0 as i64)
+mem.Free(written as void*)
 end
+mem.Free(summary as void*)
 if r.status < 200 or r.status >= 300:
 this.code = _exception_code(r)
 this.err = str.Trim(r.body)
@@ -74296,8 +74437,9 @@ end
 @fa "پینگ"
 pub func Ping(): bool:
 r := this._send("GET", "/ping", "", "")
-if this.err.Len() > 0: ret false end
-ret str.StartsWith(r.body, "Ok")
+ok := this.err.Len() == 0 and str.StartsWith(r.body, "Ok")
+http.FreeResponse(r)
+ret ok
 end
 @en "Exec"
 @fa "اجرا"
@@ -74306,9 +74448,12 @@ mut good := true
 bound := _bind(sql, args, good)
 if not good:
 this.err = "the number of placeholders does not match the number of arguments"
+mem.Free(bound as void*)
 ret false
 end
-ret this.ExecParams(bound, HashMap {} as HashMap<str, str>)
+done := this.ExecParams(bound, HashMap {} as HashMap<str, str>)
+mem.Free(bound as void*)
+ret done
 end
 @en "ExecParams"
 @fa "اجرا با پارامتر"
@@ -74324,12 +74469,17 @@ if not good:
 this.err = "the number of placeholders does not match the number of arguments"
 ret false
 end
-ret this.ExecFull(bound, HashMap {} as HashMap<str, str>, settings)
+done := this.ExecFull(bound, HashMap {} as HashMap<str, str>, settings)
+mem.Free(bound as void*)
+ret done
 end
 @en "ExecFull"
 @fa "اجرای کامل"
 pub func ExecFull(sql: str, params: HashMap<str, str>, extra: HashMap<str, str>): bool:
-_ := this._send("POST", "/", _query_string(this.opts, params, extra, false), sql)
+qs := _query_string(this.opts, params, extra, false)
+r := this._send("POST", "/", qs, sql)
+mem.Free(qs as void*)
+http.FreeResponse(r)
 ret this.err.Len() == 0
 end
 @en "Query"
@@ -74339,9 +74489,12 @@ mut good := true
 bound := _bind(sql, args, good)
 if not good:
 this.err = "the number of placeholders does not match the number of arguments"
+mem.Free(bound as void*)
 ret Rows { err = this.err }
 end
-ret this.QueryParams(bound, HashMap {} as HashMap<str, str>)
+rows := this.QueryParams(bound, HashMap {} as HashMap<str, str>)
+mem.Free(bound as void*)
+ret rows
 end
 @en "QueryParams"
 @fa "پرسمان با پارامتر"
@@ -74357,7 +74510,9 @@ if not good:
 this.err = "the number of placeholders does not match the number of arguments"
 ret Rows { err = this.err }
 end
-ret this.QueryFull(bound, HashMap {} as HashMap<str, str>, settings)
+rows := this.QueryFull(bound, HashMap {} as HashMap<str, str>, settings)
+mem.Free(bound as void*)
+ret rows
 end
 @en "QueryRow"
 @fa "پرسمان یک ردیف"
@@ -74371,9 +74526,16 @@ end
 @en "QueryFull"
 @fa "پرسمان کامل"
 pub func QueryFull(sql: str, params: HashMap<str, str>, extra: HashMap<str, str>): Rows:
-r := this._send("POST", "/", _query_string(this.opts, params, extra, true), sql)
-if this.err.Len() > 0: ret Rows { err = this.err } end
-ret _parse_rows(r.body)
+qs := _query_string(this.opts, params, extra, true)
+r := this._send("POST", "/", qs, sql)
+mem.Free(qs as void*)
+if this.err.Len() > 0:
+http.FreeResponse(r)
+ret Rows { err = this.err }
+end
+rows := _parse_rows(r.body)
+http.FreeResponse(r)
+ret rows
 end
 @en "QueryText"
 @fa "پرسمان متن"
@@ -74451,13 +74613,20 @@ end
 each k, v in params:
 parts.Push("param_" + encoding.URLEncode(k) + "=" + encoding.URLEncode(v))
 end
+owned := parts.Len()
 if reading:
 parts.Push("default_format=JSONCompact")
 parts.Push("output_format_json_quote_64bit_integers=1")
 parts.Push("output_format_json_quote_denormals=1")
 end
 if parts.Len() == 0: ret str.Clone("") end
-ret "?" + str.Join(parts, "&")
+joined := str.Join(parts, "&")
+repeat owned in i:
+mem.Free(parts.Get(i) as void*)
+end
+out := "?" + joined
+mem.Free(joined as void*)
+ret out
 end
 func _headers(o: Options): HashMap<str, str>:
 mut h := http.NewHeaders()
@@ -74471,8 +74640,9 @@ ret h
 end
 func _header_code(r: http.Response): int:
 hv := http.GetHeader(r, "X-ClickHouse-Exception-Code")
-if hv.Len() > 0: ret conv.ParseIntOr(hv, 0 as i64) as int end
-ret 0
+code := conv.ParseIntOr(hv, 0 as i64) as int
+mem.Free(hv as void*)
+ret code
 end
 func _code_in(body: str, at: int): int:
 mut start := body.Find("Code: ")
@@ -383751,13 +383921,24 @@ else:
 ret Endpoint {}
 end
 slash := rest.Find("/")
-if slash >= 0: rest = rest.Substr(0, slash) end
+if slash >= 0:
+authority := rest.Substr(0, slash)
+mem.Free(rest as void*)
+rest = authority
+end
 colon := rest.Find(":")
 if colon >= 0:
-port = rest.Substr(colon + 1, rest.Len() - colon - 1).ToInt()
-rest = rest.Substr(0, colon)
+digits := rest.Substr(colon + 1, rest.Len() - colon - 1)
+port = digits.ToInt()
+mem.Free(digits as void*)
+name := rest.Substr(0, colon)
+mem.Free(rest as void*)
+rest = name
 end
-if rest.Len() == 0: ret Endpoint {} end
+if rest.Len() == 0:
+mem.Free(rest as void*)
+ret Endpoint {}
+end
 ret Endpoint {
 host = rest,
 port = port,
@@ -385346,6 +385527,7 @@ pub func Do(method: str, url: str, headers: HashMap<str, str>, body: str, opts: 
 mut bad := ""
 block := _block_of(headers, bad)
 if bad.Len() > 0: ret Response { err = bad, url = url } end
+defer _free_text(block)
 mut c := Client { options = opts }
 defer c.Free()
 ret c.RequestRaw(method, url, block, body)
@@ -385782,6 +385964,7 @@ end
 end
 func _raw_frame(a &: RawAcc):
 head := _raw_head_str(a, a.head_end)
+defer mem.Free(head as void*)
 status := _raw_status(head)
 a.mode = 1
 if a.head_only or status < 200 or status == 204 or status == 304:
@@ -385952,6 +386135,7 @@ if body_len > 0 and _raw_is_chunked(head):
 mut decoded := 0
 if not _raw_dechunk(a, head_end, decoded):
 mem.Free(a.data)
+mem.Free(head as void*)
 ret RawResponse { error = "the chunked response body could not be decoded" }
 end
 body_len = decoded
@@ -475690,7 +475874,9 @@ r := _roots_new()
 ret r
 end
 pem := io.ReadFile(path)
-ret _load_certchain_pem(pem)
+chain := _load_certchain_pem(pem)
+mem.Free(pem as void*)
+ret chain
 end
 package tls
 import mem
@@ -482429,6 +482615,8 @@ mem.Free(begintag as void*)
 ret k
 end
 end
+else:
+mem.Free(endtag as void*)
 end
 mem.Free(begintag as void*)
 mi++
@@ -482443,7 +482631,9 @@ k := PrivateKey {}
 ret k
 end
 pem := io.ReadFile(path)
-ret ParsePrivateKeyPEM(pem)
+key := ParsePrivateKeyPEM(pem)
+mem.Free(pem as void*)
+ret key
 end
 package tls
 const ED_SPKI_LEN := 32

@@ -529,6 +529,9 @@ func emit_function_body(v &: Lv, s &: sm.Sema, a &: at.Ast, fn: int, owner: int)
     if is_entry0 and v.freestanding:
         emit_global_inits(v, s, a)
     end
+    if is_main0 and v.protect and not v.lib_mode:
+        protect_init_call(v)
+    end
     if is_main0:
         if crash_on(v):
             need(v, LV_H_OUTBUF)
@@ -909,6 +912,35 @@ func emit_impls(v &: Lv, s &: sm.Sema, a &: at.Ast):
     emit_impls_in(v, s, a, s.global)
 end
 
+func emit_named_exports(v &: Lv, s &: sm.Sema, a &: at.Ast, program: int):
+    repeat v.exports.Len() in i:
+        spec := v.exports.Get(i)
+        colon := str.IndexOf(spec, ":")
+        fname := str.Substr(spec, 0, colon)
+        cname := str.Substr(spec, colon + 1, str.Len(spec) - colon - 1)
+        repeat at.ChildCount(a, program) in j:
+            did := at.Child(a, program, j)
+            d := at.Get(a, did)
+            if d.kind != at.AST_FUNC_DEF or d.a == 0 or not str.Equals(d.name, fname):
+                continue
+            end
+            sig := sig_of(v, s, a, did, 0)
+            if sig == 0 or at.Typarams(a, d.ext).Len() > 0:
+                continue
+            end
+            mut target := d.name
+            if not d.is_extern:
+                target = mangle(v, s, "", d.name, sig)
+            else ex_needs_abi(v, s, a, sig):
+                target = "salam_export." + d.name
+            end
+            ensure_fn(v, s, a, did, 0, 0)
+            ex_thunk(v, s, a, sig, target, cname, false)
+            break
+        end
+    end
+end
+
 func emit_lib_init(v &: Lv, s &: sm.Sema, a &: at.Ast):
     saved_bb := v.bb
     saved_ba := v.ba
@@ -920,6 +952,9 @@ func emit_lib_init(v &: Lv, s &: sm.Sema, a &: at.Ast):
     v.in_fn = true
     v.tmp = 0
     v.term = false
+    if v.protect:
+        protect_init_call(v)
+    end
     if v.single_threaded:
         need(v, LV_H_OUTBUF)
         emit(v, new_tmp(v) + " = call i32 @atexit(ptr @salam_out_flush)")

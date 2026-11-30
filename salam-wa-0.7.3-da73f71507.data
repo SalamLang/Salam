@@ -46780,6 +46780,10 @@ h.values.Set(j + 1, vl)
 i++
 end
 end
+func _hdr_free(h &: Headers):
+h.names.Free()
+h.values.Free()
+end
 func _canon_value(v: str): str:
 mut out := v.Trim()
 until str.Contains(out, "  "):
@@ -46804,13 +46808,22 @@ until k < sorted.names.Len():
 nm := sorted.names.Get(k)
 str.BufAppend(block, nm)
 str.BufAppend(block, ":")
-str.BufAppend(block, _canon_value(sorted.values.Get(k)))
+raw := sorted.values.Get(k)
+value := _canon_value(raw)
+str.BufAppend(block, value)
+if (value as void*) != (raw as void*) and value.Len() > 0:
+mem.Free(value as void*)
+end
 str.BufAppend(block, "\n")
 if k > 0: str.BufAppend(list, ";") end
 str.BufAppend(list, nm)
 k++
 end
 signed = str.BufStr(list)
+repeat sorted.names.Len() in n:
+mem.Free(sorted.names.Get(n) as void*)
+end
+_hdr_free(sorted)
 ret str.BufStr(block)
 end
 func _canon_query(q: Headers): str:
@@ -46832,6 +46845,11 @@ str.BufAppend(sb, "=")
 str.BufAppend(sb, enc.values.Get(k))
 k++
 end
+repeat enc.names.Len() in n:
+mem.Free(enc.names.Get(n) as void*)
+mem.Free(enc.values.Get(n) as void*)
+end
+_hdr_free(enc)
 ret str.BufStr(sb)
 end
 func _bucket_of(cfg: Config, r: Request): str:
@@ -46957,25 +46975,28 @@ payload_hash: str,
 at: i64
 ): http.RawResponse:
 amz_date := AmzDate(at)
-signed_set := _signing_set(cfg, extra, host, amz_date, payload_hash)
+defer mem.Free(amz_date as void*)
+mut signed_set := _signing_set(cfg, extra, host, amz_date, payload_hash)
+defer _hdr_free(signed_set)
 if cfg.anonymous:
-ret http.SendRawTimeout(
-ep,
-_head_block(method, path, query, "", signed_set, body_len),
-body,
-body_len,
-cfg.timeout_ms
-)
+plain := _head_block(method, path, query, "", signed_set, body_len)
+defer mem.Free(plain as void*)
+ret http.SendRawTimeout(ep, plain, body, body_len, cfg.timeout_ms)
 end
 mut signed_names := ""
 canonical := _canon_headers(signed_set, signed_names)
 s := SignRequest(
 cfg, method, path, query, canonical, signed_names, payload_hash, at
 )
+mem.Free(canonical as void*)
+mem.Free(signed_names as void*)
 if not s.ok: ret http.RawResponse { error = "the request could not be signed" } end
 head := _head_block(
 method, path, query, s.authorization, signed_set, body_len
 )
+mem.Free(s.authorization as void*)
+mem.Free(s.amz_date as void*)
+defer mem.Free(head as void*)
 ret http.SendRawTimeout(ep, head, body, body_len, cfg.timeout_ms)
 end
 func _send_once(cfg: Config, r: Request, at: i64): http.RawResponse:
@@ -46984,13 +47005,15 @@ if not ep.ok:
 ret http.RawResponse { error = "the endpoint could not be parsed: " + cfg.endpoint }
 end
 bucket := _bucket_of(cfg, r)
+query := _canon_query(r.query)
+defer mem.Free(query as void*)
 ret _dispatch(
 cfg,
 ep,
 r.method,
 _wire_host(cfg, ep, bucket),
 _wire_path(cfg, bucket, r.key),
-_canon_query(r.query),
+query,
 r.headers,
 r.body,
 r.body_len,
@@ -47333,6 +47356,7 @@ if not encoded: ret s end
 ret _pct_decode(s)
 end
 package aws
+import mem
 import str
 import time
 import net.http
@@ -47448,18 +47472,10 @@ mut payload := EMPTY_SHA256
 if body.Len() > 0: payload = Sha256Bytes(body as void*, body.Len()) end
 mut data := null as void*
 if body.Len() > 0: data = body as void* end
+query := _canon_query(c.query)
+defer mem.Free(query as void*)
 ret _dispatch(
-svc,
-ep,
-c.method,
-_call_host(ep),
-path,
-_canon_query(c.query),
-headers,
-data,
-body.Len(),
-payload,
-at
+svc, ep, c.method, _call_host(ep), path, query, headers, data, body.Len(), payload, at
 )
 end
 func _invoke_raw(cfg: Config, c: Call): http.RawResponse:
@@ -47779,7 +47795,7 @@ end
 @en "DateStamp"
 @fa "مهر تاریخ"
 pub func DateStamp(amz_date: str): str:
-if amz_date.Len() < 8: ret amz_date end
+if amz_date.Len() < 8: ret str.Clone(amz_date) end
 ret amz_date.Substr(0, 8)
 end
 @en "Scope"
@@ -47825,17 +47841,26 @@ epoch_seconds: i64
 if cfg.secret_key.Len() == 0: ret Signed {} end
 amz_date := AmzDate(epoch_seconds)
 date_stamp := DateStamp(amz_date)
+defer mem.Free(date_stamp as void*)
 scope := Scope(date_stamp, cfg.region, cfg.service)
 canonical := _canonical_request(
 method, path, query, canonical_headers, signed_headers, payload_hash
 )
 key := _signing_key(cfg.secret_key, date_stamp, cfg.region, cfg.service)
-if key == null: ret Signed {} end
+if key == null:
+mem.Free(amz_date as void*)
+ret Signed {}
+end
 defer mem.Free(key)
 signature := _sign_with(key, _string_to_sign(amz_date, scope, canonical))
-if signature.Len() == 0: ret Signed {} end
+if signature.Len() == 0:
+mem.Free(amz_date as void*)
+ret Signed {}
+end
+authorization := ALGORITHM + " Credential=" + cfg.access_key + "/" + scope + ", SignedHeaders=" + signed_headers + ", Signature=" + signature
+mem.Free(signature as void*)
 ret Signed {
-authorization = ALGORITHM + " Credential=" + cfg.access_key + "/" + scope + ", SignedHeaders=" + signed_headers + ", Signature=" + signature,
+authorization = authorization,
 amz_date = amz_date,
 payload_hash = payload_hash,
 ok = true
@@ -47863,7 +47888,9 @@ epoch_seconds: i64
 ): str:
 if cfg.secret_key.Len() == 0: ret "" end
 amz_date := AmzDate(epoch_seconds)
+defer mem.Free(amz_date as void*)
 date_stamp := DateStamp(amz_date)
+defer mem.Free(date_stamp as void*)
 canonical := _canonical_request(
 method, path, query, canonical_headers, signed_headers, UNSIGNED_PAYLOAD
 )
@@ -136419,10 +136446,11 @@ func fread(ptr: void*, size: u64, nmemb: u64, stream: void*): u64
 func fwrite(ptr: void*, size: u64, nmemb: u64, stream: void*): u64
 end
 const _GREETING_MS := 30000
+const _CLOSE_WAIT_MS := 30000
 mut _tls_slots := Vector {} as Vector<tls.Conn>
 struct DataConn:
 pub conn: tcp.Conn = tcp.Conn {}
-pub tls_idx: int = -1
+pub tc: tls.Conn = tls.Conn {}
 pub secure: bool = false
 pub ok: bool = false
 end
@@ -136829,58 +136857,50 @@ raw = tcp.Dial(c.host, port)
 end
 end
 if not tcp.ConnOk(raw): raw = _passive_dial(c) end
-if not tcp.ConnOk(raw): ret d end
-if c.prot_p:
-tc := tcp.UpgradeTLS(raw, c.tls_cfg)
-if not tls.ConnOk(tc):
-mut dead := tc
-tls.Close(dead)
-ret d
-end
-_tls_slots.Push(tc)
-d.tls_idx = _tls_slots.Len() - 1
-d.secure = true
-d.ok = true
+if not tcp.ConnOk(raw):
+c.last_code = 425
 ret d
 end
 d.conn = raw
 d.ok = true
 ret d
 end
-func _data_read(d &: DataConn, max: int): str:
-if d.secure:
-mut tc := _tls_slots.Get(d.tls_idx)
-chunk := tls.Read(tc, max)
-_tls_slots.Set(d.tls_idx, tc)
-ret chunk
+func _data_begin(c &: Client, d &: DataConn, command: str): bool:
+_forget(c)
+code := _cmd(c, command)
+if not _good(code):
+_data_close(d)
+ret false
 end
+if not c.prot_p: ret true end
+d.tc = tcp.UpgradeTLS(d.conn, c.tls_cfg)
+if tls.ConnOk(d.tc):
+d.secure = true
+ret true
+end
+tls.Close(d.tc)
+d.ok = false
+if code < 200:
+_forget(c)
+_read_reply(c)
+end
+if _good(c.last_code): c.last_code = 425 end
+ret false
+end
+func _data_read(d &: DataConn, max: int): str:
+if d.secure: ret tls.Read(d.tc, max) end
 ret tcp.Read(d.conn, max)
 end
 func _data_write(d &: DataConn, payload: str): int:
-if d.secure:
-mut tc := _tls_slots.Get(d.tls_idx)
-n := tls.Write(tc, payload)
-_tls_slots.Set(d.tls_idx, tc)
-ret n
-end
+if d.secure: ret tls.Write(d.tc, payload) end
 ret tcp.Write(d.conn, payload)
 end
 func _data_read_bytes(d &: DataConn, buf: void*, max: int): int:
-if d.secure:
-mut tc := _tls_slots.Get(d.tls_idx)
-n := tls.ReadBytes(tc, buf, max)
-_tls_slots.Set(d.tls_idx, tc)
-ret n
-end
+if d.secure: ret tls.ReadBytes(d.tc, buf, max) end
 ret tcp.ReadBytes(d.conn, buf, max)
 end
 func _data_write_bytes(d &: DataConn, ptr: void*, n: int): int:
-if d.secure:
-mut tc := _tls_slots.Get(d.tls_idx)
-w := tls.WriteBytes(tc, ptr, n)
-_tls_slots.Set(d.tls_idx, tc)
-ret w
-end
+if d.secure: ret tls.WriteBytes(d.tc, ptr, n) end
 ret tcp.WriteBytes(d.conn, ptr, n)
 end
 func _drain_bytes(d &: DataConn): Bytes:
@@ -136900,13 +136920,25 @@ ret out
 end
 func _data_close(d &: DataConn):
 if d.secure:
-mut tc := _tls_slots.Get(d.tls_idx)
-tls.Close(tc)
-_tls_slots.Set(d.tls_idx, tc)
+tls.Close(d.tc)
 else:
 tcp.Close(d.conn)
 end
+d.secure = false
 d.ok = false
+end
+func _data_finish(d &: DataConn):
+if d.secure:
+tls.CloseWrite(d.tc)
+tcp.SetReadDeadline(d.conn, _CLOSE_WAIT_MS)
+sink := mem.Allocate(512 as u64)
+mut left := 64
+until left > 0 and tls.ReadBytes(d.tc, sink, 512) > 0:
+left--
+end
+mem.Free(sink)
+end
+_data_close(d)
 end
 func _drain(d &: DataConn): str:
 mut out := ""
@@ -136925,12 +136957,7 @@ end
 func _xfer_in(c &: Client, command: str): str:
 mut dc := _data_open(c)
 if not dc.ok: ret "" end
-_forget(c)
-code := _cmd(c, command)
-if not _good(code):
-_data_close(dc)
-ret ""
-end
+if not _data_begin(c, dc, command): ret "" end
 body := _drain(dc)
 _data_close(dc)
 _forget(c)
@@ -136940,15 +136967,10 @@ end
 func _xfer_out(c &: Client, command: str, payload: str): bool:
 mut dc := _data_open(c)
 if not dc.ok: ret false end
-_forget(c)
-code := _cmd(c, command)
-if not _good(code):
-_data_close(dc)
-ret false
-end
+if not _data_begin(c, dc, command): ret false end
 mut sent := 0
 if payload.Len() > 0: sent = _data_write(dc, payload) end
-_data_close(dc)
+_data_finish(dc)
 _forget(c)
 final := _read_reply(c)
 ret _good(final) and (payload.Len() == 0 or sent > 0)
@@ -136956,12 +136978,7 @@ end
 func _xfer_in_bytes(c &: Client, command: str): Bytes:
 mut dc := _data_open(c)
 if not dc.ok: ret _bytes_new(0) end
-_forget(c)
-code := _cmd(c, command)
-if not _good(code):
-_data_close(dc)
-ret _bytes_new(0)
-end
+if not _data_begin(c, dc, command): ret _bytes_new(0) end
 body := _drain_bytes(dc)
 _data_close(dc)
 _forget(c)
@@ -136971,15 +136988,10 @@ end
 func _xfer_out_bytes(c &: Client, command: str, ptr: void*, n: int): bool:
 mut dc := _data_open(c)
 if not dc.ok: ret false end
-_forget(c)
-code := _cmd(c, command)
-if not _good(code):
-_data_close(dc)
-ret false
-end
+if not _data_begin(c, dc, command): ret false end
 mut sent := 0
 if n > 0: sent = _data_write_bytes(dc, ptr, n) end
-_data_close(dc)
+_data_finish(dc)
 _forget(c)
 final := _read_reply(c)
 ret _good(final) and (n == 0 or sent == n)
@@ -468692,6 +468704,7 @@ end
 @fa "تفاوت"
 package diff
 import str
+import mem
 const MAX_EDIT_DISTANCE := 3000
 @en "Equal"
 @fa "همسان"
@@ -468723,6 +468736,12 @@ pub b_start: int = 0
 @en "b_stop"
 @fa "انتهای ب"
 pub b_stop: int = 0
+end
+func _free_strings(v &: Vector<str>):
+repeat v.Len() in i:
+mem.Free(v.Get(i) as void*)
+end
+v.Free()
 end
 func _intern(a: Vector<str>, b: Vector<str>, ai &: Vector<int>, bi &: Vector<int>):
 mut ids := HashMap {} as HashMap<str, int>
@@ -469068,8 +469087,8 @@ mut out := Vector {} as Vector<str>
 if text.Len() == 0:
 ret out
 end
-parts := str.Split(text, "\n")
-defer parts.Free()
+mut parts := str.Split(text, "\n")
+defer _free_strings(parts)
 mut n := parts.Len()
 if parts.Get(n - 1).Len() == 0:
 n--
@@ -469082,16 +469101,18 @@ end
 @en "UnifiedText"
 @fa "تفاوت یکپارچه متن"
 pub func UnifiedText(a: str, b: str, from_name: str, to_name: str, context: int): str:
-la := Lines(a)
-defer la.Free()
-lb := Lines(b)
-defer lb.Free()
-lines := Unified(la, lb, from_name, to_name, context)
-defer lines.Free()
+mut la := Lines(a)
+defer _free_strings(la)
+mut lb := Lines(b)
+defer _free_strings(lb)
+mut lines := Unified(la, lb, from_name, to_name, context)
+defer _free_strings(lines)
 if lines.Len() == 0:
-ret ""
+ret str.Clone("")
 end
-ret str.Join(lines, "\n") + "\n"
+joined := str.Join(lines, "\n")
+defer mem.Free(joined as void*)
+ret joined + "\n"
 end
 @en "Ratio"
 @fa "نسبت شباهت"
@@ -469113,10 +469134,10 @@ end
 @en "RatioText"
 @fa "نسبت شباهت متن"
 pub func RatioText(a: str, b: str): f64:
-ca := str.Chars(a)
-defer ca.Free()
-cb := str.Chars(b)
-defer cb.Free()
+mut ca := str.Chars(a)
+defer _free_strings(ca)
+mut cb := str.Chars(b)
+defer _free_strings(cb)
 ret Ratio(ca, cb)
 end
 @en "text"

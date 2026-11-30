@@ -1,0 +1,232 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package main
+
+import aws
+import db.clickhouse
+import env
+import io
+import mem
+import net.http
+import net.tcp
+import str
+import sync
+import tls
+
+const CRT := "-----BEGIN CERTIFICATE-----\n" +
+    "MIIBhzCCAS2gAwIBAgIUAxIOxBPFbT133+5R5GqXvLdbpfkwCgYIKoZIzj0EAwIw\n" +
+    "GDEWMBQGA1UEAwwNb3RoZXIuZXhhbXBsZTAgFw0yNjExMjExNzE2NTRaGA8yMTI2\n" +
+    "MTAyODE3MTY1NFowGDEWMBQGA1UEAwwNb3RoZXIuZXhhbXBsZTBZMBMGByqGSM49\n" +
+    "AgEGCCqGSM49AwEHA0IABGpQc1PSbIgusQKPHOdaV+8r4p+FDTcp+hua4Vp0jlp9\n" +
+    "zyfOD/nA7kvwVx7DJ0mGF4myhoW763d0xZP58bg452KjUzBRMB0GA1UdDgQWBBTG\n" +
+    "5354CS8CulUzG24Yd4KWXLmfkjAfBgNVHSMEGDAWgBTG5354CS8CulUzG24Yd4KW\n" +
+    "XLmfkjAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0gAMEUCIQCes+D7uIJX\n" +
+    "/raWMpuKdtWbtoWdPZ5EMe+s1J8ti0G5wAIgXU8yl9oYPgnYQXPimFI9L86oP0g2\n" + "cQktUwtHqUfUNMk=\n" +
+    "-----END CERTIFICATE-----\n"
+
+const KEY := "-----BEGIN EC PRIVATE KEY-----" + "\n" +
+    "MHcCAQEEIMX+8VIGCcQRsGpjANVEWMsfde581e+BqGOzRUs5gat9oAoGCCqGSM49" + "\n" +
+    "AwEHoUQDQgAE9b/K5UL0oq91pi20Q9GRwAcq4LuN1tUYyZx18SjnCGYyypB2jC3G" + "\n" +
+    "/P0yNGQN+Baa/mXUbiret9ftDs+k2iq7Ow==" + "\n" + "-----END EC PRIVATE KEY-----" + "\n"
+
+const CREDS := "[default]\naws_access_key_id = AK0\n[work]\n# note\nAWS_ACCESS_KEY_ID = AKWORK\naws_secret_access_key = SKWORK\r\naws_session_token=TOKWORK\n"
+
+const CONFIG := "[profile work]\nregion = eu-west-1\n[profile only]\naws_access_key_id = AKCONF\naws_secret_access_key = SKCONF\n"
+
+mut PORT := 0
+mut wg := sync.NewWaitGroup()
+
+func drop(s: str):
+    mem.Free(s as void*)
+end
+
+func serve():
+    srv := tcp.Bind(0)
+    PORT = tcp.Port(srv)
+    sync.Done(wg)
+    mut running := true
+    until running:
+        c := tcp.Accept(srv)
+        head := tcp.Read(c, 4096)
+        if str.StartsWith(head, "GET /__stop "):
+            running = false
+        else:
+            reply := `{"meta":[{"name":"n","type":"UInt64"}],"data":[["7"]],"rows":1}`
+            full := "HTTP/1.1 200 OK\r\nContent-Length: " + str.FromInt(
+                reply.Len() as i64
+            ) + "\r\nX-ClickHouse-Query-Id: q1\r\nX-ClickHouse-Summary: " +
+                `{"read_rows":"1","written_rows":"0"}` + "\r\nConnection: close\r\n\r\n" + reply
+            tcp.Write(c, full)
+            drop(full)
+        end
+        drop(head)
+        tcp.Close(c)
+    end
+    tcp.CloseServer(srv)
+end
+
+func endpoints(): int:
+    mut total := 0
+    a := http.ParseEndpoint("http://127.0.0.1:9000/path/x")
+    total += a.port + a.host.Len()
+    drop(a.host)
+    b := http.ParseEndpoint("https://store.example.com")
+    total += b.port + b.host.Len()
+    drop(b.host)
+    c := http.ParseEndpoint("ftp://nowhere")
+    if not c.ok: total++ end
+    d := http.ParseEndpoint("https:///only/a/path")
+    if not d.ok: total++ end
+    ret total
+end
+
+func ini(): int:
+    mut total := 0
+    found := aws.ParseIni(CREDS, "work", "aws_secret_access_key")
+    total += found.Len()
+    drop(found)
+    missing := aws.ParseIni(CREDS, "work", "absent")
+    total += missing.Len()
+    drop(missing)
+    cfg := aws.FromProfile("work", "bucket")
+    total += cfg.access_key.Len() + cfg.secret_key.Len() + cfg.session_token.Len()
+    drop(cfg.access_key)
+    drop(cfg.secret_key)
+    drop(cfg.session_token)
+    drop(cfg.region)
+    drop(cfg.endpoint)
+    ret total
+end
+
+func profiles(): int:
+    options := aws.ChainOptions {}
+    stored := aws.FromProfileCredentials("work", options)
+    mut total := stored.access_key.Len() + stored.secret_key.Len()
+    drop(stored.access_key)
+    drop(stored.secret_key)
+    drop(stored.session_token)
+    drop(stored.source)
+    fallback := aws.FromProfileCredentials("only", options)
+    total += fallback.access_key.Len() + fallback.secret_key.Len()
+    drop(fallback.access_key)
+    drop(fallback.secret_key)
+    drop(fallback.session_token)
+    drop(fallback.source)
+    ret total
+end
+
+func links(): int:
+    mut cfg := aws.NewConfig("http://127.0.0.1:9000", "bucket")
+    cfg.access_key = "AKIDEXAMPLE"
+    cfg.secret_key = "secret"
+    mut total := 0
+    plain := aws.S3Url(cfg, "a/b c.txt")
+    println plain
+    drop(plain)
+    signed := aws.S3PresignAt(cfg, "GET", "a/b c.txt", 60, 1767323045 as i64)
+    println signed
+    drop(signed)
+    saved := aws.S3PresignDownload(cfg, "a.txt", "b.txt", 60)
+    total += saved.Len() > 0 ? 1 : 0
+    drop(saved)
+    cfg.path_style = false
+    cfg.endpoint = "https://store.example.com"
+    hosted := aws.S3PresignAt(cfg, "PUT", "k", 60, 1767323045 as i64)
+    println hosted
+    drop(hosted)
+    root := aws.S3Url(cfg, "")
+    println root
+    drop(root)
+    cfg.secret_key = ""
+    unsigned := aws.S3PresignAt(cfg, "GET", "k", 60, 1767323045 as i64)
+    total += unsigned.Len()
+    drop(unsigned)
+    ret total
+end
+
+func certificates(): int:
+    mut cfg := tls.NewServerConfig("leak_crt.pem", "leak_key.pem")
+    mut total := cfg.ok ? 1 : 0
+    tls.FreeRoots(cfg.chain)
+    tls.FreePrivateKey(cfg.key)
+    mut key := tls.ParsePrivateKeyPEM(KEY)
+    if key.ok: total++ end
+    tls.FreePrivateKey(key)
+    ret total
+end
+
+func raw(): int:
+    address := "http://127.0.0.1:" + str.FromInt(PORT as i64)
+    ep := http.ParseEndpoint(address)
+    mut r := http.SendRawTimeout(
+        ep, "GET / HTTP/1.1\r\nHost: h\r\nContent-Length: 0\r\n\r\n", null, 0, 2000
+    )
+    total := r.status + r.len
+    drop(r.head)
+    http.FreeRaw(r)
+    drop(ep.host)
+    drop(address)
+    ret total
+end
+
+func database(): i64:
+    mut o := clickhouse.DefaultOptions()
+    addr := "127.0.0.1:" + str.FromInt(PORT as i64)
+    o.addr = addr
+    o.database = "shop"
+    o.username = "alice"
+    o.password = "secret"
+    mut c := clickhouse.Open(o)
+    none := Vector {} as Vector<str>
+    mut total := 0 as i64
+    if c.Exec("SELECT 1", none): total++ end
+    mut rows := c.Query("SELECT n FROM t", none)
+    until rows.Next():
+        total += rows.Int64(0)
+    end
+    println rows.ColumnName(0), rows.Float(0), rows.UInt64(0) as i64, rows.Bool(0)
+    rows.Close()
+    total += c.QueryInt("SELECT 7") + c.read_rows
+    if c.Ping(): total += 100 end
+    c.Close()
+    drop(c.query_id)
+    drop(c.base)
+    drop(addr)
+    ret total
+end
+
+func main:
+    io.WriteFile("leak_crt.pem", CRT)
+    io.WriteFile("leak_key.pem", KEY)
+    io.WriteFile("leak_credentials", CREDS)
+    io.WriteFile("leak_config", CONFIG)
+    env.Set("AWS_SHARED_CREDENTIALS_FILE", "leak_credentials")
+    env.Set("AWS_CONFIG_FILE", "leak_config")
+    sync.Add(wg, 1 as i64)
+    t := spawn(serve)
+    sync.Wait(wg)
+    repeat 3:
+        println "endpoints", endpoints()
+        println "ini", ini()
+        println "profiles", profiles()
+        println "links", links()
+        println "certificates", certificates()
+        println "raw", raw()
+        println "database", database()
+    end
+    c := tcp.Dial("127.0.0.1", PORT)
+    tcp.Write(c, "GET /__stop HTTP/1.1\r\n\r\n")
+    tcp.Close(c)
+    join(t)
+end

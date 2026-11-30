@@ -24,7 +24,7 @@ macOS host uses the native backend and its built-in linker. It uses LLVM (when
 LLVM is linked in) or C instead on other hosts, for targets the native backend
 does not cover (including `arm-linux-*` triples, whose LLVM baseline is ARMv6
 while the native backend needs ARMv7-A; name an `armv7` triple or pass
-`--backend=native`), with `--asan`, `--lto`, `--protect`, `-O<n>`, `--lib`,
+`--backend=native`), with `--asan`, `--lto`, `--protect`, for a server rendered app's server, `-O<n>`, `--lib`,
 `--export`, `--emit-c`, `--cc`, `--link-object`,
 `--entry`, `--linker-script`, several input files, a package of several files or (with LLVM linked in)
 a `--release` native page app, and when the native backend cannot build a program.

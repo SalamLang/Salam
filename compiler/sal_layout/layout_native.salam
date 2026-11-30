@@ -94,6 +94,7 @@ struct LnNames:
     pub bind_value: str = "BindValue"
     pub page_tmp: str = "PageTmp"
     pub page_keep: str = "PageKeep"
+    pub page_drop: str = "PageDrop"
 end
 
 struct LnGen:
@@ -109,6 +110,7 @@ struct LnGen:
     pub ev_attrs: Vector<int> = Vector {}
     pub req: bool = false
     pub seq: int = 0
+    pub joined: Vector<bool> = Vector {}
 end
 
 func ln_names(pack: lp.Langpack): LnNames:
@@ -164,6 +166,7 @@ func ln_names(pack: lp.Langpack): LnNames:
     n.bind_value = "مقدار پیوند"
     n.page_tmp = "رشته گذرای صفحه"
     n.page_keep = "نگهداشت رشته صفحه"
+    n.page_drop = "رهاسازی رشته صفحه"
     n.entry = lp.Entry(pack)
     ret n
 end
@@ -324,6 +327,23 @@ func ln_line(g &: LnGen, text: str):
     g.out += pad + text + "\n"
 end
 
+func ln_text_join(a &: at.Ast, nid: int): bool:
+    if nid == 0:
+        ret false
+    end
+    n := at.Get(a, nid)
+    if n.kind != at.AST_BINARY or n.op != tok.TK_PLUS or n.a == 0 or n.b == 0:
+        ret false
+    end
+    each side in [n.a, n.b]:
+        s := at.Get(a, side)
+        if (s.kind == at.AST_LITERAL and s.value_kind == tok.TV_STRING) or ln_text_join(a, side):
+            ret true
+        end
+    end
+    ret false
+end
+
 func ln_call(g &: LnGen, method: str, args: str):
     isreq := g.req
     g.req = false
@@ -341,15 +361,22 @@ func ln_call(g &: LnGen, method: str, args: str):
     dname := str.Substr(args, ds, e - ds)
     head := str.Substr(args, 0, p)
     tailp := str.Substr(args, e + 1, str.Len(args) - e - 1)
+    num := str.Substr(args, p + str.Len(pat), e - p - str.Len(pat)).ToInt()
+    joined := num < g.joined.Len() and g.joined.Get(num)
     if isreq:
-        inner := head + g.nm.ui + "." + g.nm.page_tmp + "(\"\" + " + g.nm.ui + "." + g.nm.req +
-            "(" + dname + "))" + tailp
+        value := joined ? dname : g.nm.ui + "." + g.nm.req + "(" + dname + ")"
+        inner := head + g.nm.ui + "." + g.nm.page_tmp + "(\"\" + " + value + ")" + tailp
         ln_line(g, "__salam_b." + method + "(" + inner + ")")
         ret
     end
     g.seq++
     tmp := "__salam_o" + str.FromInt(g.seq as i64)
-    ln_line(g, tmp + " := " + dname)
+    if joined:
+        ln_line(g, tmp + " := \"\" + " + dname)
+        ln_line(g, "defer " + g.nm.ui + "." + g.nm.page_drop + "(" + tmp + ")")
+    else:
+        ln_line(g, tmp + " := " + dname)
+    end
     ln_line(g, "if " + g.nm.ui + "." + g.nm.has + "(" + tmp + "):")
     g.depth++
     inner := head + g.nm.ui + "." + g.nm.page_tmp + "(\"\" + " + g.nm.ui + "." + g.nm.val + "(" +
@@ -960,7 +987,7 @@ func ln_key_open(g &: LnGen, a &: at.Ast, site: int, key_expr: int):
     else:
         idx := g.lw.slots.Len()
         g.lw.slots.Push(LoSlot { kind = SL_TEXT, expr = at.Clone(a, key_expr) })
-        ks = "(\"\" + " + ln_dyn_name(idx) + ")"
+        ks = g.nm.ui + "." + g.nm.page_tmp + "(\"\" + " + ln_dyn_name(idx) + ")"
     end
     // Keyed scope lifecycle contract (source-level):
     // - `ks` is the emitted row/component identity for this keyed scope (literal or runtime-derived expression).
@@ -1356,6 +1383,7 @@ func ln_memo_scope(g &: LnGen, a &: at.Ast, start: int):
     keyed_a := "__salam_b." + g.nm.keyed + "("
     on_a := "__salam_b." + g.nm.on + "("
     has_a := "if " + g.nm.ui + "." + g.nm.has + "("
+    drop_a := "defer " + g.nm.ui + "." + g.nm.page_drop + "("
     mut hoist := Vector {} as Vector<bool>
     defer hoist.Free()
     mut names := Vector {} as Vector<str>
@@ -1379,9 +1407,13 @@ func ln_memo_scope(g &: LnGen, a &: at.Ast, start: int):
             skip = ind
             continue
         end
-        if str.StartsWith(t, "__salam_o") and str.Contains(t, " := __salam_dyn_"):
+        if str.StartsWith(t, "__salam_o") and str.Contains(t, "__salam_dyn_"):
             hoist.Set(i, true)
             names.Push(str.Substr(t, 0, str.IndexOf(t, " := ")))
+            continue
+        end
+        if str.StartsWith(t, drop_a):
+            hoist.Set(i, true)
             continue
         end
         if str.Contains(t, "__salam_st_") or str.Contains(t, "__salam_k_"):
@@ -1998,6 +2030,7 @@ pub func PrepareNativePage(
     defer g.lw.funcs.Free()
     defer g.row_keys.Free()
     defer g.ev_attrs.Free()
+    defer g.joined.Free()
     g.lw.prog = prog
     g.nm = ln_names(pack)
     g.cx.log = log
@@ -2008,6 +2041,9 @@ pub func PrepareNativePage(
     page_ei := sm.LayoutElemLookup("page")
     ln_pre_events(g, a, lb, page_ei)
     lo_walk(g.lw, a, lb, 0, -1)
+    each slot in g.lw.slots:
+        g.joined.Push(ln_text_join(a, slot.expr))
+    end
     ln_rx_init(g.rx, a, prog)
     mut rdeps := Vector {} as Vector<int>
     ln_rx_own(g.rx, g.lw, a, lb, rdeps)

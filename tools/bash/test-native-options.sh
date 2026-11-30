@@ -166,6 +166,26 @@ pub func Bad(): int:
     ret missing
 end
 EOS
+mkdir -p rooted/lib
+cp util.salam rooted/lib/util.salam
+cat >rooted/main.salam <<'EOS'
+include util "@/lib/util.salam"
+
+func main:
+    println "rooted", util.Twice(4)
+end
+EOS
+build build rooted/main.salam rooted/lib/util.salam --backend=native -o atroot
+./atroot
+
+printf 'func main:\n    println (\nend\n' >syntax.salam
+if "$salam" build syntax.salam util.salam --backend=native --force --no-color >build.log 2>&1 ||
+    grep -q "several input files" build.log || ! grep -q "^error" build.log; then
+    echo "a syntax error was not reported"
+else
+    echo "syntax error reported"
+fi
+
 if "$salam" build main.salam broken.salam --force --no-color >build.log 2>&1; then
     echo "a broken extra file was accepted"
 else
@@ -182,3 +202,4 @@ echo "== --entry and --linker-script on a hosted target"
 ./hosted
 "$salam" build main.salam --backend=native --entry=_start --force -o hostednative --no-color 2>&1 | grep -v "^\["
 ./hostednative
+"$salam" llvm main.salam --entry=_start -o hosted.ll --no-color 2>&1 | grep -v "^\["

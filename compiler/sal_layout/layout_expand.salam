@@ -2452,6 +2452,117 @@ func is_bind_attr(n: str): bool:
     ret str.Equals(n, "bind") or str.Equals(n, "پیوند")
 end
 
+func lo_bind_borrows(a &: at.Ast, parent: at.Node, slot: int): bool:
+    if parent.kind == at.AST_BINARY:
+        ret (slot == 1 or slot == 2) and
+            (parent.op == tok.TK_PLUS or parent.op == tok.TK_EQ or parent.op == tok.TK_NE)
+    end
+    if parent.kind == at.AST_ASSIGN:
+        ret slot == 1 and parent.op == tok.TK_ASSIGN
+    end
+    if parent.kind == at.AST_MEMBER:
+        ret slot == 1 and (str.Equals(parent.name, "Len") or str.Equals(parent.name, "طول"))
+    end
+    if parent.kind == at.AST_LAYOUT_ATTR:
+        ret slot == 1 and is_bind_attr(parent.name)
+    end
+    if parent.kind == at.AST_CALL and slot == 0 and parent.a != 0:
+        callee := at.Get(a, parent.a)
+        ret callee.kind == at.AST_IDENTIFIER and
+            (str.Equals(callee.name, "print") or str.Equals(callee.name, "println") or
+            str.Equals(callee.name, "printerr") or str.Equals(callee.name, "printerrln"))
+    end
+    ret false
+end
+
+func lo_bind_name_index(names: Vector<str>, name: str): int:
+    repeat names.Len() in i:
+        if str.Equals(names.Get(i), name):
+            ret i
+        end
+    end
+    ret -1
+end
+
+func lo_bind_scan(ex &: LoExpand, a &: at.Ast, program: int):
+    mut names := Vector {} as Vector<str>
+    defer names.Free()
+    repeat at.ChildCount(a, program) in i:
+        item := at.Get(a, at.Child(a, program, i))
+        if item.kind == at.AST_IMPORT and not item.is_extern and item.value_kind == tok.TV_STRING:
+            ret
+        end
+        if item.kind == at.AST_VAR_DECL and item.is_mut and not item.is_pub:
+            names.Push(item.name)
+        end
+    end
+    if names.Len() == 0:
+        ret
+    end
+    total := at.Count(a)
+    mut decls := Vector {} as Vector<int>
+    defer decls.Free()
+    mut bad := Vector {} as Vector<bool>
+    defer bad.Free()
+    repeat names.Len():
+        decls.Push(0)
+        bad.Push(false)
+    end
+    mut seen := Vector {} as Vector<bool>
+    defer seen.Free()
+    repeat total:
+        seen.Push(false)
+    end
+    repeat total in id:
+        n := at.Get(a, id)
+        if n.kind == at.AST_LAYOUT_ATTR and is_include_attr(n.name):
+            ret
+        end
+        if n.kind == at.AST_VAR_DECL or n.kind == at.AST_PARAM:
+            d := lo_bind_name_index(names, n.name)
+            if d >= 0:
+                decls.Set(d, decls.Get(d) + 1)
+            end
+        end
+        mut kids := Vector {} as Vector<int>
+        kids.Push(n.a)
+        kids.Push(n.b)
+        kids.Push(n.c)
+        kids.Push(n.d)
+        each item in n.list:
+            kids.Push(item)
+        end
+        each k, kid in kids:
+            if kid <= 0 or kid >= total or at.KindOf(a, kid) != at.AST_IDENTIFIER:
+                continue
+            end
+            x := lo_bind_name_index(names, at.Get(a, kid).name)
+            if x < 0:
+                continue
+            end
+            seen.Set(kid, true)
+            slot := k < 4 ? k + 1 : 0
+            if not lo_bind_borrows(a, n, slot):
+                bad.Set(x, true)
+            end
+        end
+        kids.Free()
+    end
+    repeat total in rid:
+        if at.KindOf(a, rid) == at.AST_IDENTIFIER and not seen.Get(rid):
+            u := lo_bind_name_index(names, at.Get(a, rid).name)
+            if u >= 0:
+                bad.Set(u, true)
+            end
+        end
+    end
+    repeat names.Len() in j:
+        if decls.Get(j) == 1 and not bad.Get(j):
+            ex.private_binds.Push(names.Get(j))
+        end
+    end
+end
+
 func lo_bind_str_ref(a &: at.Ast, nid: int, text: str): int:
     id := at.NewNode(a, at.AST_IDENTIFIER)
     copy_span(a, id, nid)
@@ -2459,7 +2570,9 @@ func lo_bind_str_ref(a &: at.Ast, nid: int, text: str): int:
     ret id
 end
 
-func lo_bind_lambda(a &: at.Ast, from: int, target: int, fa: bool, checkbox: bool): int:
+func lo_bind_lambda(
+    a &: at.Ast, from: int, target: int, fa: bool, checkbox: bool, pname: str
+): int:
     lam := at.NewNode(a, at.AST_LAMBDA)
     copy_span(a, lam, from)
     mut rhs := 0
@@ -2473,13 +2586,13 @@ func lo_bind_lambda(a &: at.Ast, from: int, target: int, fa: bool, checkbox: boo
     else:
         param := at.NewNode(a, at.AST_PARAM)
         copy_span(a, param, from)
-        at.SetName(a, param, "__bind_v")
+        at.SetName(a, param, pname)
         ty := at.NewNode(a, at.AST_TYPE)
         copy_span(a, ty, from)
         at.SetName(a, ty, fa ? "رشته" : "str")
         at.SetTypeNode(a, param, ty)
         at.AddChild(a, lam, param)
-        rhs = lo_bind_str_ref(a, from, "__bind_v")
+        rhs = lo_bind_str_ref(a, from, pname)
     end
     asg := at.NewNode(a, at.AST_ASSIGN)
     copy_span(a, asg, from)
@@ -2594,7 +2707,16 @@ func lo_bind_expand(
     hattr := at.Clone(a, iid)
     mut hn := at.Get(a, hattr)
     hn.name = checkbox ? (fa ? "تغییر" : "change") : (fa ? "ورودی" : "input")
-    hn.a = lo_bind_lambda(a, iid, target, fa, checkbox)
+    mut pname := K_LO_BIND_PARAM
+    if tk == at.AST_IDENTIFIER:
+        tname := at.Get(a, target).name
+        each owned in ex.private_binds:
+            if str.Equals(owned, tname):
+                pname = K_LO_BIND_PRIVATE
+            end
+        end
+    end
+    hn.a = lo_bind_lambda(a, iid, target, fa, checkbox, pname)
     at.Put(a, hattr, hn)
     expand_item(ex, a, out, hattr, fr, dir, depth)
 end

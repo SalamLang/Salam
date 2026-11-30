@@ -250,10 +250,53 @@ results are not `mem.Free` blocks.
 
 An `else if` condition gets the same hoisting. The `else if` is wrapped in an
 `else` block that holds the temporary, which is freed at the end of that
-block. Loop conditions, ternary arms and the right operand of `and`/`or` still
-keep today's behavior: their temporaries would need a free on every iteration
-or on a conditional path, which the AST rewrite cannot express without
-rebuilding the loop or the expression.
+block.
+
+A string expression counts as new, and is freed under the same rules, when it
+is a concatenation, a call that returns a fresh string, a ternary whose two
+arms are new, a `match` expression whose every arm ends in a new string, or
+the value of `try f()` where every successful `ret` of `f` returns a new
+string. A bare `try f()` statement keeps the value in a hidden local so that
+it is freed too.
+
+When the right operand of `and` or `or` holds a temporary, the compiler first
+splits the expression into `mut c := left` and `if c: c = right end` (`if not
+c` for `or`), so the temporary exists only when the right operand runs. This
+happens under the ordering rules above, in the same statements.
+
+Statement `match` arms and lambda bodies are handled like any other block.
+Arms of a `match` that yields a value are left alone.
+
+Still not freed: temporaries in loop conditions, a ternary or `match` where
+only some arms are new, the fallback and the value of `try f() catch x`,
+results of calls through function values, and temporaries behind an `and` or
+`or` in an `else if` condition.
+
+### Out parameters
+
+A `str` local passed by reference stays managed when the callee is a plain
+function (not `throw`) whose first use of the parameter is an unconditional
+`out = <new string>` before any `ret`, and which only reads or assigns new
+strings to it afterwards. The call must be a statement of its own that names
+the local once. The caller frees the old value before the call and owns the new
+one after it. Any other callee keeps today's behavior.
+
+### Errors
+
+`throw "a" + b`, or throwing a call that returns a fresh string, marks the
+message as owned, so `e.Release()` frees it. A `catch e:` block releases that
+message by itself when both hold:
+
+- every failure that can reach it is such a `throw`, written in the block or
+  passed on with `try` from functions whose errors are all of this kind;
+- the block only reads `e.kind`, `e.offset`, `e.line`, `e.column`, calls
+  `e.Is`, `e.ToStr` or `e.KindName`, and reads `e.message`, `e.context`,
+  `e.code` or `e.path` as operands that cannot keep the pointer.
+
+Passing `e` on, copying it, storing one of its strings, `e.Wrap` and an
+explicit `e.Release()` all turn the automatic release off. Errors built with
+`Error.New(...).OwnMessage()`, contexts added by `Wrap`, a `catch` without a
+name and `try ... catch value` are not released automatically.
 
 ### Reassigned string locals
 

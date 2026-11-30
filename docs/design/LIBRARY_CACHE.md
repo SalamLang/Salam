@@ -28,11 +28,38 @@ None of this needs C. The C backend writes one file per module because its
 output is a program for a C compiler, and the other backends write one module
 because that was the simplest correct shape.
 
-Where the time goes, from single runs on a loaded x86-64 Linux machine with
-the native backend on `tests/en/webframework/authapi.salam` (about a thousand
-functions, nearly all from `std`), in user CPU seconds: analysis about 0.5,
-LLVM IR text generation about 2.3, machine code and linking about 1.6. They
-show the order of the costs, not a benchmark.
+### Where the time goes
+
+Measured with callgrind on `tests/en/webframework/authapi.salam` (about a
+thousand functions, nearly all from `std`), native backend, development build.
+
+| Build                    | Instructions | User CPU, 4 runs on a loaded machine |
+| ------------------------ | ------------ | ------------------------------------ |
+| before #4460             | 18.2 billion | 6.30 to 6.50 s                       |
+| after #4460              | 11.0 billion | 3.88 to 4.14 s                       |
+
+Reading, lexing and parsing the packages that analysis loads was under 1% of
+the instructions, so caching tokens or syntax trees alone would save almost
+nothing. #4460 removed two other costs: the LLVM and native backends read and
+parsed every library file a second time to find `link` lines (15.6%), and name
+lookup in a scope was a linear search (24%). What remains is mostly analysis of
+function bodies, the ownership summaries and LLVM IR text generation. A cache
+has to skip those to matter. A hello world build is about 1.1 billion
+instructions of almost nothing but library code, and #4460 did not change it.
+
+### Skipping unused std bodies
+
+`check`, the JavaScript backend and page sources already analyse a std function
+body only when something asks for it (`skip_std`). C, LLVM and native builds
+analyse every body. Turning the same switch on for the LLVM path does not work
+yet: code generation emits functions that analysis never asked for, because
+calls the generator inserts itself (in `core`, `str`, `mem` and elsewhere) do
+not go through overload resolution. With `core`, `str` and `mem` still analysed
+in full, hello world gave identical IR and 6% fewer instructions, and
+`authapi` failed in code generation. The experiment is on the branch
+`wip/lazy-std-analysis`. To finish it, code generation has to be able to demand
+a body (with its ownership pass) or semantic analysis has to record every
+function the generator can call.
 
 ## Unused code today
 

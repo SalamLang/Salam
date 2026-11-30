@@ -117,9 +117,15 @@ for name in temps threads; do
 done
 
 cat >debug.salam <<'EOS'
+import mem
+
 struct Pt:
     pub x: int = 0
     pub name: str = ""
+end
+
+func mk(n: int): str:
+    ret "item " + n
 end
 
 func main:
@@ -127,25 +133,54 @@ func main:
         p := Pt { x = i, name = "q" }
         println p, " ", i as i128, " ", 1.5
         printerrln p
+        s := mk(i) + 2.5
+        println s
+        println "12".to_int() + i
+        t := mk(i)
+        println t
+        mem.Free(t as void*)
+        k := i * 2
+        f := (x: int): ret x + k end
+        println f(1), " f=" + 0.25
     end
 end
 EOS
 
-for backend in native c; do
-    if ! "$salam" build debug.salam -DSALAM_MEM_DEBUG --backend="$backend" -o "debug-$backend" --force --no-color \
-        >build.log 2>&1 || grep -q "native backend could not" build.log; then
-        echo "failed: build debug ($backend)"
-        sed 's/^/  /' build.log | head -20
+cat >lib.salam <<'EOS'
+package lib
+
+pub func main(): int: ret 41 end
+
+pub func Call(): int: ret main() + 1 end
+EOS
+
+cat >pkgmain.salam <<'EOS'
+include "lib.salam"
+
+func main:
+    println lib.Call(), " ", lib.main()
+end
+EOS
+
+for name in debug temps pkgmain; do
+    for backend in native c; do
+        if ! "$salam" build "$name.salam" -DSALAM_MEM_DEBUG --backend="$backend" -o "debug-$backend" --force \
+            --no-color >build.log 2>&1 || grep -q "native backend could not" build.log; then
+            echo "failed: build debug $name ($backend)"
+            sed 's/^/  /' build.log | head -20
+            exit 1
+        fi
+        if ! valgrind --quiet --leak-check=full --errors-for-leak-kinds=definite,indirect \
+            --show-leak-kinds=definite,indirect --error-exitcode=9 --log-file=vg.log \
+            "./debug-$backend" >"debug-$backend.out" 2>"debug-$backend.err"; then
+            echo "failed: valgrind debug $name ($backend)"
+            sed 's/^/  /' vg.log | head -30
+            exit 1
+        fi
+    done
+    if ! cmp -s debug-native.out debug-c.out || ! cmp -s debug-native.err debug-c.err; then
+        echo "failed: debug $name prints different output on the two backends"
         exit 1
     fi
-    if ! "./debug-$backend" >"debug-$backend.out" 2>"debug-$backend.err"; then
-        echo "failed: run debug ($backend)"
-        sed 's/^/  /' "debug-$backend.err" | head -20
-        exit 1
-    fi
+    echo "== debug $name: no leaks with SALAM_MEM_DEBUG, same output"
 done
-if ! cmp -s debug-native.out debug-c.out || ! cmp -s debug-native.err debug-c.err; then
-    echo "failed: debug prints different output on the two backends"
-    exit 1
-fi
-echo "== debug: no crash with SALAM_MEM_DEBUG, same output"

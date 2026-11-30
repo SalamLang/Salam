@@ -63,6 +63,15 @@ from the footer.
 `server-deploy.sh` checks every page without a path parameter, taken from
 `website/app/pages` when the release is built.
 
+## Moved addresses
+
+Lessons that changed their address are listed in `website/content/moved.tsv`.
+The `map` block at the top of each file in `nginx/` answers every old address,
+with or without a trailing slash, with a 301 to the new one and keeps the query
+string. The deploy does not copy these files to the server. After the new pages
+are live, copy the changed file to `/opt/nginx/conf.d/`, keep the previous one
+outside that folder, run `docker exec nginx nginx -t` and only then reload.
+
 ## One time setup on the server
 
 Run these as an administrator. Nothing here is done by the workflow.

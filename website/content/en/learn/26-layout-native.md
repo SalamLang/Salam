@@ -19,7 +19,7 @@ salam run hello.salam --ui=native
 salam build hello.salam --ui=native
 ```
 
-`run` opens the window. `build` makes an executable that you can give to someone else; it needs no browser. The layout, the colours, the hover state and the text are the ones the web build would draw, because they come from the same [style vocabulary](/learn/style-reference/).
+`run` opens the window. `build` makes an executable that you can give to someone else; it needs no browser. The layout, the colours, the hover state and the text are the ones the web build would draw, because they come from the same [style vocabulary](/learn/layout/style/reference/).
 
 ## What is the same {#same}
 

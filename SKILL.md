@@ -2474,7 +2474,7 @@ property) or E303 (style keyword) with `write 'X'` giving the replacement, and
 
 **Style standard, not CSS.** Salam has its own style vocabulary in the spirit of
 QML, defined in `docs/design/UI_DSL.md` and listed with values, defaults and
-Persian names in `tools/salam/style-properties.tsv` (site: `/learn/style-reference/`).
+Persian names in `tools/salam/style-properties.tsv` (site: `/learn/layout/style/reference/`).
 Every property works on both targets. Write the standard names and never raw
 CSS: there is no `style:` element, no `inline style`, no `global:` rules and no
 CSS strings. The web target turns the standard into CSS for you.
@@ -2937,7 +2937,7 @@ components keep their behaviour (open and close, keyboard, ARIA, events) and
 a minimal look. Native and mobile builds accept the same page; the shadcn CSS
 is a web output today. Reference: `docs/design/DESIGN_SYSTEMS.md` plus
 `design-forms.md`, `design-display.md`, `design-overlay.md`,
-`design-extras.md`; site lessons 52 to 56 at `/learn/design-systems/`.
+`design-extras.md`; site lessons 52 to 56 at `/learn/layout/design/`.
 
 ```salam
 page:

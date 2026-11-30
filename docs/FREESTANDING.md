@@ -27,6 +27,8 @@ salam build kernel.salam \
   signature (no `argc`/`argv` magic) and the symbol `main`, so a small
   assembly entry point can call it.
 - `--linker-script` passes `-T script` to `ld.lld`.
+- On a target that is not freestanding, `--entry` and `--linker-script` are
+  ignored with a warning.
 - `--link-object` adds an object file to the link; repeat it for several.
   Use this for the boot stub, interrupt vectors or a board support package.
 - `--no-freestanding-runtime` stops the compiler from adding its runtime, for

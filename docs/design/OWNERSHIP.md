@@ -131,14 +131,42 @@ Keep the result in a variable that is used, or free it with `mem.Free`.
 E250 follows a struct that owns a fresh heap string through function returns:
 `u := ask()` where `ask` returns `User { name = answer }` (with `answer := input "n"`) makes `u` the
 owner of `u.name`. If every use of `u` only reads that field, the string is
-never freed and the compiler rejects the declaration. Only functions written in
-user code are followed; a struct returned by a `std/` function is never
-reported, because std offers no way to free its fields. Free it with
-`mem.Free(u.name as void*)`, or return or store `u` so its new owner frees it.
-Any use of `u` as a whole (passing it, returning it, copying it) counts as
-handing it on.
+never freed and the compiler rejects the declaration. A `mut` struct that gets
+a fresh string through `u.name = ...` is checked the same way, unless `u` is
+reassigned or used as a whole. Only functions written in user code are
+followed; a struct returned by a `std/` function is never reported. Free the
+string with `mem.Free(u.name as void*)` or with a method of the struct that
+does, or return or store `u` so its new owner frees it. Any use of `u` as a
+whole (passing it, returning it, copying it) counts as handing it on.
 A bare statement that calls such a function (`ask()` on its own) is rejected
 the same way, because nothing holds the result.
+
+### Structs that free their own fields
+
+A struct declared in user code owns a `str` field when one of its methods
+frees it with `mem.Free(this.field as void*)`, directly or through another
+method of the same struct:
+
+```salam
+struct User:
+    pub name: str = "guest"
+
+    pub func Free():
+        mem.Free(this.name as void*)
+    end
+end
+```
+
+A value of such a struct must be freed: E250 fires for every owned field that
+no call such as `u.Free()` releases, and names only the fields the method
+leaves out. So that the method is always safe to call, the compiler stores a
+private heap copy in an owned field whenever the value is not already a new
+string: a literal, the declared default, a parameter or another variable. A
+string that is already new (a concatenation or a call that returns a fresh
+string) is stored as it is. `str` is never null, so the method needs no check
+before it frees a field. Assigning to an owned field does not free the old
+value; free it first. Struct literals in global initializers and in field
+defaults are not rewritten, so do not call a freeing method on those.
 
 `--ownership=off|on|warn|error` picks the mode; `error` is the default since
 2026-11-20, so every memory issue stops the build. The four checks that are

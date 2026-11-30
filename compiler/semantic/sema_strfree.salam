@@ -1420,11 +1420,15 @@ func sf_report_owned_structs(s &: Sema, a &: at.Ast, body: int):
     repeat decls.Len() in di:
         d := decls.Get(di)
         init := at.At(a, d).a
-        if init == 0 or at.At(a, d).is_mut:
+        if init == 0:
             continue
         end
-        fields := su_own_fields_expr(s, a, init)
-        if str.Len(fields) == 0 or str.Equals(fields, "*"):
+        mut fields := su_own_fields_expr(s, a, init)
+        if str.Equals(fields, "*"):
+            continue
+        end
+        if str.Len(fields) == 0 and
+            (not at.At(a, d).is_mut or at.KindOf(a, init) != at.AST_STRUCT_LIT):
             continue
         end
         name := at.At(a, d).name
@@ -1447,12 +1451,33 @@ func sf_report_owned_structs(s &: Sema, a &: at.Ast, body: int):
             if su_in_lambda(a, pm, r) or p == 0 or at.KindOf(a, p) != at.AST_MEMBER or
                 at.At(a, p).a != r:
                 escaped = true
-            else su_fields_has(fields, at.At(a, p).name) and su_classify(s, a, pm, p) != SU_READ:
-                handled = handled + at.At(a, p).name + ","
+                continue
+            end
+            field := at.At(a, p).name
+            q := su_parent(pm, p)
+            if q != 0 and at.KindOf(a, q) == at.AST_ASSIGN and at.At(a, q).a == p:
+                v := at.At(a, q).b
+                if v != 0 and str.Equals(
+                    at.At(a, v).type_str, "str"
+                ) and
+                    (sf_is_concat(a, v) or
+                        (at.KindOf(a, v) == at.AST_CALL and su_call_fresh(s, a, v))) and
+                    not su_fields_has(
+                        fields, field
+                    ):
+                    fields = str.Len(fields) > 0 ? fields + "," + field : field
+                end
+            else q != 0 and at.KindOf(a, q) == at.AST_CALL and at.At(a, q).a == p:
+                freed := of_method_fields(s, su_call_decl(s, q))
+                if str.Len(freed) > 0:
+                    handled = handled + freed + ","
+                end
+            else su_classify(s, a, pm, p) != SU_READ:
+                handled = handled + field + ","
             end
         end
         refs.Free()
-        if escaped:
+        if escaped or str.Len(fields) == 0:
             continue
         end
         parts := str.Split(fields, ",")
@@ -1468,7 +1493,7 @@ func sf_report_owned_structs(s &: Sema, a &: at.Ast, body: int):
                         co.ArgStr(f)
                     ),
                     i18.Tr(
-                        "free the field with mem.Free(x.field as void*), or return or store the struct so its new owner frees it"
+                        "free it with mem.Free(x.field as void*) or a method of the struct that does, or return or store the struct so its new owner frees it"
                     )
                 )
             end

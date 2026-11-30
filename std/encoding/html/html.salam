@@ -15,6 +15,7 @@
 @fa "اچ تی ام ال"
 package html
 
+import mem
 import str
 
 func _chunks(): Vector<str>:
@@ -734,14 +735,17 @@ func _load(names &: HashMap<str, str>, legacy &: HashMap<str, bool>):
     repeat chunks.Len() in c:
         parts := str.Split(chunks.Get(c), ",")
         repeat parts.Len() in i:
-            mut item := parts.Get(i)
+            item := parts.Get(i)
             sep := str.IndexOf(item, "=")
             mut name := item.Substr(0, sep)
             if str.StartsWith(name, "*"):
-                name = name.Substr(1, name.Len() - 1)
+                starred := name
+                name = starred.Substr(1, starred.Len() - 1)
+                mem.Free(starred as void*)
                 legacy.Put(name, true)
             end
             names.Put(name, item.Substr(sep + 1, item.Len() - sep - 1))
+            mem.Free(item as void*)
         end
         parts.Free()
     end
@@ -753,9 +757,33 @@ func _cps(spec: str): str:
     parts := str.Split(spec, "+")
     defer parts.Free()
     repeat parts.Len() in i:
-        str.BufAppendCp(sb, str.ToInt(parts.Get(i)) as int)
+        part := parts.Get(i)
+        str.BufAppendCp(sb, str.ToInt(part) as int)
+        mem.Free(part as void*)
     end
     ret str.BufStr(sb)
+end
+
+func _append_range(sb &: str.StringBuilder, s: str, start: int, n: int):
+    part := s.Substr(start, n)
+    str.BufAppend(sb, part)
+    mem.Free(part as void*)
+end
+
+func _append_cps(sb &: str.StringBuilder, spec: str):
+    text := _cps(spec)
+    str.BufAppend(sb, text)
+    mem.Free(text as void*)
+end
+
+func _free_table(names &: HashMap<str, str>):
+    repeat names.cap in i:
+        if names.state[i] == (1 as i8):
+            mem.Free(names.keys[i] as void*)
+            mem.Free(names.vals[i] as void*)
+        end
+    end
+    names.Free()
 end
 
 func _cp1252(n: int): int:
@@ -831,7 +859,7 @@ pub func Unescape(s: str): str:
     n := s.Len()
     bp := s as u8*
     mut names := HashMap {} as HashMap<str, str>
-    defer names.Free()
+    defer _free_table(names)
     mut legacy := HashMap {} as HashMap<str, bool>
     defer legacy.Free()
     _load(names, legacy)
@@ -844,7 +872,7 @@ pub func Unescape(s: str): str:
             i++
             continue
         end
-        str.BufAppend(sb, s.Substr(run, i - run))
+        _append_range(sb, s, run, i - run)
         if i + 1 < n and bp[i + 1] == 35:
             stop := _numeric(bp, n, i, sb)
             if stop >= 0:
@@ -870,13 +898,15 @@ pub func Unescape(s: str): str:
         word := s.Substr(i + 1, j - i - 1)
         semi := j < n and bp[j] == 59
         if semi and names.Has(word):
-            str.BufAppend(sb, _cps(names.Get(word)))
+            _append_cps(sb, names.Get(word))
+            mem.Free(word as void*)
             i = j + 1
             run = i
             continue
         end
         if not semi and legacy.Has(word):
-            str.BufAppend(sb, _cps(names.Get(word)))
+            _append_cps(sb, names.Get(word))
+            mem.Free(word as void*)
             i = j
             run = i
             continue
@@ -886,20 +916,22 @@ pub func Unescape(s: str): str:
         until x >= 2 and not done:
             head := word.Substr(0, x)
             if legacy.Has(head):
-                str.BufAppend(sb, _cps(names.Get(head)))
+                _append_cps(sb, names.Get(head))
                 i = i + 1 + x
                 run = i
                 done = true
             end
+            mem.Free(head as void*)
             x--
         end
+        mem.Free(word as void*)
         if not done:
             str.BufAppend(sb, "&")
             i++
             run = i
         end
     end
-    str.BufAppend(sb, s.Substr(run, n - run))
+    _append_range(sb, s, run, n - run)
     ret str.BufStr(sb)
 end
 

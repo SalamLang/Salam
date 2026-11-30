@@ -13,6 +13,7 @@
 
 package email
 
+import mem
 import str
 import net.tcp
 import tls
@@ -61,7 +62,14 @@ func _pop3_fill(c &: POP3Client):
     else:
         chunk = tcp.Read(c.conn, 4096)
     end
-    c.rxbuf += chunk
+    if chunk.Len() == 0:
+        if not c.secure: mem.Free(chunk as void*) end
+        ret
+    end
+    old := c.rxbuf
+    c.rxbuf = old + chunk
+    if old.Len() > 0: mem.Free(old as void*) end
+    mem.Free(chunk as void*)
 end
 
 func _pop3_read_line(c &: POP3Client): str:
@@ -77,19 +85,30 @@ func _pop3_read_line(c &: POP3Client): str:
         c.rxbuf = ""
         ret line
     end
-    line := c.rxbuf.Substr(0, idx)
-    c.rxbuf = c.rxbuf.Substr(idx + 2, c.rxbuf.Len() - idx - 2)
+    old := c.rxbuf
+    line := old.Substr(0, idx)
+    mut rest := old.Substr(idx + 2, old.Len() - idx - 2)
+    if rest.Len() == 0:
+        mem.Free(rest as void*)
+        rest = ""
+    end
+    c.rxbuf = rest
+    mem.Free(old as void*)
     ret line
 end
 
 func _pop3_send_line(c &: POP3Client, line: str): int:
+    data := line + "\r\n"
+    mut n := 0
     if c.secure:
         mut tc := _pop3_tls_get(c.tls_idx)
-        n := tls.Write(tc, line + "\r\n")
+        n = tls.Write(tc, data)
         _pop3_tls_put(c.tls_idx, tc)
-        ret n
+    else:
+        n = tcp.Write(c.conn, data)
     end
-    ret tcp.Write(c.conn, line + "\r\n")
+    mem.Free(data as void*)
+    ret n
 end
 
 func _pop3_command(c &: POP3Client, line: str): str:
@@ -109,10 +128,12 @@ func _pop3_read_multiline(c &: POP3Client): Vector<str>:
         safety++
         line := _pop3_read_line(c)
         if line == "." or safety > 100000:
+            if line.Len() > 0: mem.Free(line as void*) end
             done = true
         else:
             if line.Len() >= 2 and line.StartsWith(".."):
                 out.Push(line.Substr(1, line.Len() - 1))
+                mem.Free(line as void*)
             else:
                 out.Push(line)
             end
@@ -186,8 +207,13 @@ end
 pub func Retr(c &: POP3Client, msgnum: int): str:
     reply := _pop3_command(c, "RETR " + str.FromInt(msgnum as i64))
     if not _pop3_ok(reply): ret "" end
-    lines := _pop3_read_multiline(c)
-    ret str.Join(lines, "\r\n")
+    mut lines := _pop3_read_multiline(c)
+    out := str.Join(lines, "\r\n")
+    each l in lines:
+        if l.Len() > 0: mem.Free(l as void*) end
+    end
+    lines.Free()
+    ret out
 end
 
 @en "Dele"

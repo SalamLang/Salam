@@ -31,7 +31,6 @@ strict about their enum values (E018); that is unchanged.
 - colours (names and hex), numbers, units, durations
 - any word that is spelled the same in both languages
 - an element, attribute or keyword that has no spelling in the page language
-  (`h1` to `h6` have only an English name)
 - the words `true` and `false` of a style value, which are Salam keywords of the
   file and follow the file language already
 - keyword words inside a longer quoted string are checked word by word, a

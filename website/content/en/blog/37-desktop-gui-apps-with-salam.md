@@ -135,7 +135,7 @@ mut count := 0
 page:
     title = "Counter"
     box:
-        heading: content = "Count: " + count end
+        heading: size = 1 content = "Count: " + count end
         button: id = "add" content = "+1" click = (): count++ end end
     end
 end

@@ -360,7 +360,7 @@ class EditorActivity :
         if (run.isRunning) {
             run.stop()
         } else {
-            startJob(listOf("run", file.name, "--generator=vm"), file.parentFile ?: filesDir, true, null)
+            startJob(listOf("run", file.name, "--backend=vm"), file.parentFile ?: filesDir, true, null)
         }
     }
 

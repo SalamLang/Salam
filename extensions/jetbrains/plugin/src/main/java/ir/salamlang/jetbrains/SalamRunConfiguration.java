@@ -29,7 +29,7 @@ import java.nio.charset.StandardCharsets;
 
 /**
  * Runs a Salam file or project with {@code salam run}, {@code build} or {@code check}, interprets it
- * with {@code salam run --generator=vm}, or runs its tests with {@code salam test}, whose results
+ * with {@code salam run --backend=vm}, or runs its tests with {@code salam test}, whose results
  * fill the IDE's test tree. A platform adds {@code --platform=} to run and build.
  */
 public final class SalamRunConfiguration
@@ -133,7 +133,7 @@ public final class SalamRunConfiguration
     String verb = interpret ? "run" : command;
     GeneralCommandLine line = new GeneralCommandLine(SalamExecutable.find(), verb, getFile());
     if (interpret) {
-      line.addParameter("--generator=vm");
+      line.addParameter("--backend=vm");
     }
     if ("test".equals(command)) {
       line.addParameter("--format=teamcity");

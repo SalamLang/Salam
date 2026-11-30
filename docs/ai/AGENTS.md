@@ -854,15 +854,16 @@ files`; give every source file a name unique across the whole project.
   real effect (a sleep, a print, an atomic) or build it with
   `--backend=llvm`.
 
-- **The interpreter's HTTPS is slow.** `salam run --generator=vm` (0.7.3 and
+- **The interpreter's HTTPS is slow.** `salam run --backend=vm` (0.7.3 and
   older: `salam exec`) supports networking,
   including the TLS path in `net.http`, but the handshake's certificate-chain
   math runs as interpreted Salam instead of native code, so a real HTTPS
   request can take upward of a minute. The interpreter has no deadline by
   default; a caller that sets one (`--timeout=MS`, `SALAM_EXEC_TIMEOUT_MS`, or
   the MCP server's `SALAM_MCP_RUN_TIMEOUT`) needs it in the tens of seconds
-  for HTTPS. Plain `http://` has none of this cost, and `salam run` compiles
-  the same TLS code to native speed.
+  for HTTPS. `--timeout` is refused for compiled runs and for builds. Plain
+  `http://` has none of this cost, and `salam run` compiles the same TLS code
+  to native speed.
 
 - **`input` is a reserved built-in.** Do not name anything after it.
 

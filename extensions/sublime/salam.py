@@ -490,12 +490,12 @@ def exec_compiler(window, args, working_dir):
     )
 
 
-def generator_args(verb):
-    name = setting("generator", "auto")
+def backend_args(verb):
+    name = setting("backend", "auto")
     if name == "auto" and setting("run_command", "run") == "exec":
         name = "vm"
     if name in ("native", "llvm", "c") or (verb == "run" and name in ("vm", "tree")):
-        return ["--generator=" + name]
+        return ["--backend=" + name]
     return []
 
 
@@ -509,7 +509,7 @@ def invocation(window, verb):
     if platform and not (verb == "run" and platform in ("all", "js")):
         flag = ["--platform=" + platform]
     else:
-        flag = generator_args(verb)
+        flag = backend_args(verb)
     if root:
         return [verb] + flag + tail, root
     if not path:

@@ -211,7 +211,7 @@ salam build --profile=off      # explicit off, for overriding a config file
 
 `--profile=sample` is reserved and rejected with "not implemented yet" so the
 flag space is stable. `salam run --profile=...` works too; with
-`--generator=vm` it uses the interpreter path in §3.5.
+`--backend=vm` it uses the interpreter path in §3.5.
 
 Companion flags:
 
@@ -367,7 +367,7 @@ the preamble alone.
 (`compiler/interp/interp_glue.salam`), so that is the one place to
 instrument, not the call sites. The interpreter keeps a private copy of the
 `Slot` layout and writes the same file format, so `salam prof report` does
-not care which backend produced a profile. `salam run --generator=vm --profile` is the
+not care which backend produced a profile. `salam run --backend=vm --profile` is the
 cheapest piece to ship first: no code generation changes at all.
 
 ### 3.6 Profile file format
@@ -658,7 +658,7 @@ before choosing the package's filenames.
 | ------------------------------------------------------------ | ------------------------------------------------------------------------------- |
 | `tests/en/stdlib/prof_api.salam` and its `tests/fa` twin     | hand-called `BeginRegion`/`EndRegion`; `Report()` names the region; elapsed > 0 |
 | `tests/en/stdlib/bench_stats.salam`                          | the statistics functions on known arrays, to a fixed epsilon                    |
-| shell: `salam run --generator=vm --profile=count prog.salam` | `salam.prof` has an `F` record for every function, with exact call counts       |
+| shell: `salam run --backend=vm --profile=count prog.salam` | `salam.prof` has an `F` record for every function, with exact call counts       |
 | shell: `salam build --profile=fn` then `salam prof report`   | exit 0, the hot function is named                                               |
 | shell: `salam prof diff a.prof b.prof`                       | sign and size of each delta on a hand-written pair of files                     |
 | shell: `--profile=count` on every backend                    | the same `F` records and call counts from C, LLVM, native and the interpreter   |
@@ -677,7 +677,7 @@ each of those shapes on purpose.
 
 1. `std/prof` with hand-called `BeginRegion`/`EndRegion` and `Dump`:
    testable with no code generator changes.
-2. Interpreter instrumentation (`salam run --generator=vm --profile`) plus `salam prof
+2. Interpreter instrumentation (`salam run --backend=vm --profile`) plus `salam prof
 report`, `folded` and `diff`: a working profiler end to end, and a check
    of the file format and the report tooling.
 3. C backend instrumentation through the defer flush points.

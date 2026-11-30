@@ -37,7 +37,7 @@ Getting `Could not create SSL/TLS secure channel` from the PowerShell command (c
 
 ## Running a program
 
-`Salam: Run File` is `salam run`: the program is compiled to machine code and started. Since Salam 0.7.4 the default generator is the native one, and the compiler falls back to LLVM or C for what native cannot build. `Salam: Run with Interpreter` runs the file with `salam run --generator=vm` instead, and `salam.run.generator` can make that, or a particular backend, the default for Run File. The old `salam.run.command` value `exec` still selects the interpreter.
+`Salam: Run File` is `salam run`: the program is compiled to machine code and started. Since Salam 0.7.4 the default generator is the native one, and the compiler falls back to LLVM or C for what native cannot build. `Salam: Run with Interpreter` runs the file with `salam run --backend=vm` instead, and `salam.run.backend` can make that, or a particular backend, the default for Run File. The old `salam.run.command` value `exec` still selects the interpreter.
 
 ## Settings
 
@@ -45,7 +45,7 @@ Getting `Could not create SSL/TLS secure channel` from the PowerShell command (c
 | ------------------------ | ------- | -------------------------------------------------------------------------------- |
 | `salam.compilerPath`     | `salam` | Path to the `salam` executable                                                   |
 | `salam.languagePack`     | `auto`  | Keyword pack passed as `--lang` (`en`, `fa`); `auto` lets the compiler detect it |
-| `salam.run.generator`    | `auto`  | `auto`, `native`, `llvm`, `c`, or the interpreters `vm` and `tree`               |
+| `salam.run.backend`    | `auto`  | `auto`, `native`, `llvm`, `c`, or the interpreters `vm` and `tree`               |
 | `salam.blocks.highlight` | `true`  | Highlight the opening and closing line of the block at the cursor                |
 | `salam.lsp.enable`       | `true`  | Run the language server                                                          |
 | `salam.lsp.messages`     | `auto`  | Language of server messages: `auto`, `en`, `fa`                                  |
@@ -58,7 +58,7 @@ The language server needs a Salam release that has `salam lsp`. With an older co
 `syntaxes/salam.tmLanguage.json` is not edited by hand. It is produced from the compiler's own keyword and type tables, so it cannot drift from the language:
 
 ```sh
-salam run --generator=vm extensions/tools/gen_syntaxes.salam --timeout=180000
+salam run --backend=vm extensions/tools/gen_syntaxes.salam --timeout=180000
 ```
 
 That one generator also produces the Sublime Text, Vim, Emacs, Kate, GtkSourceView, Notepad++, JetBrains, nano and micro definitions, so every editor stays in step. Change the generator and rerun it; a direct edit to the JSON will be overwritten.

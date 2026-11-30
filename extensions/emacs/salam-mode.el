@@ -59,7 +59,7 @@ An empty string lets the compiler find it."
   :type '(choice (const "auto") (const "en") (const "fa"))
   :group 'salam)
 
-(defcustom salam-generator "auto"
+(defcustom salam-backend "auto"
   "How ‘salam-run’ and ‘salam-build’ work when no platform is chosen.
 \"auto\" is the compiler default, the native code generator.  \"native\",
 \"llvm\" and \"c\" name a backend; \"vm\" and \"tree\" interpret the
@@ -70,7 +70,7 @@ program (run only).  Any value but \"auto\" needs Salam 0.7.4 or newer."
 
 (defcustom salam-run-command "run"
   "Subcommand ‘salam-run’ uses.
-Older setting.  \"exec\" is the same as ‘salam-generator’ \"vm\"."
+Older setting.  \"exec\" is the same as ‘salam-backend’ \"vm\"."
   :type '(choice (const "exec") (const "run"))
   :group 'salam)
 

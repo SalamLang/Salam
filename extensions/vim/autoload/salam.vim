@@ -222,14 +222,14 @@ function! s:PlatformArg(verb) abort
   return ['--platform=' . l:name]
 endfunction
 
-function! s:GeneratorArgs(verb) abort
-  let l:name = s:Opt('salam_generator', 'auto')
+function! s:BackendArgs(verb) abort
+  let l:name = s:Opt('salam_backend', 'auto')
   if l:name ==# 'auto' && s:Opt('salam_run_command', 'run') ==# 'exec'
     let l:name = 'vm'
   endif
   if index(['native', 'llvm', 'c'], l:name) >= 0
         \ || (a:verb ==# 'run' && index(['vm', 'tree'], l:name) >= 0)
-    return ['--generator=' . l:name]
+    return ['--backend=' . l:name]
   endif
   return []
 endfunction
@@ -238,7 +238,7 @@ function! s:RunArgs(path, extra) abort
   let l:root = salam#ProjectRoot()
   let l:platform = s:PlatformArg('run')
   if empty(l:platform)
-    let l:platform = s:GeneratorArgs('run')
+    let l:platform = s:BackendArgs('run')
   endif
   if !empty(l:root)
     let l:args = ['run'] + l:platform
@@ -265,7 +265,7 @@ function! s:BuildArgs(path, extra) abort
   endif
   let l:platform = s:PlatformArg('build')
   if empty(l:platform)
-    let l:platform = s:GeneratorArgs('build')
+    let l:platform = s:BackendArgs('build')
   endif
   let l:args += l:platform + ['--error-style=gcc'] + s:CommonArgs()
   if !empty(a:extra)

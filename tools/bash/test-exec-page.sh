@@ -39,7 +39,7 @@ run_exec() {
     backend="$2"
     shift 2
     SALAM_WINDOW_BACKEND="$backend" SALAM_UI_SCRIPT="$T/app.script" \
-        "$SALAM" run "$@" --generator=vm --no-color --log-level=error >"$out" 2>&1
+        "$SALAM" run "$@" --backend=vm --no-color --log-level=error >"$out" 2>&1
 }
 
 cat >"$T/en.salam" <<'SAL'
@@ -127,7 +127,7 @@ serve() {
     want="$3"
     notice="$4"
     shift 4
-    "$SALAM" run "$file" --generator=vm "$@" --port="$PORT" --no-color >"$T/serve.log" 2>&1 &
+    "$SALAM" run "$file" --backend=vm "$@" --port="$PORT" --no-color >"$T/serve.log" 2>&1 &
     PID=$!
     i=0
     while [ $i -lt 200 ]; do
@@ -147,6 +147,22 @@ serve() {
 run_exec "$T/timed.log" "" "$T/en.salam" --timeout=3000
 check "web under a time limit refused" "$?" "1"
 has "web time limit hint" "$T/timed.log" "salam serve $T/en.salam"
+
+printf 'func main:\n    println "ok"\nend\n' >"$T/hello.salam"
+for gen in vm tree; do
+    "$SALAM" run "$T/hello.salam" --timeout=3000 --backend="$gen" >"$T/limit.log" 2>&1
+    check "time limit accepted by $gen" "$?" "0"
+done
+"$SALAM" run "$T/hello.salam" --timeout=3000 >"$T/limit.log" 2>&1
+check "time limit refused for a compiled run" "$?" "2"
+has "compiled run hint" "$T/limit.log" "only works with an interpreter"
+"$SALAM" build "$T/hello.salam" --timeout=3000 -o "$T/hello.bin" >"$T/limit.log" 2>&1
+check "time limit refused for build" "$?" "2"
+"$SALAM" build "$T/hello.salam" --error-lang=fa --timeout=3000 -o "$T/hello.bin" >"$T/limit.log" 2>&1
+has "persian time limit message" "$T/limit.log" "فقط با مفسر"
+"$SALAM" build "$T/hello.salam" --no-such-option --error-lang=fa >"$T/limit.log" 2>&1
+check "unknown option" "$?" "2"
+has "persian option message" "$T/limit.log" "گزینه"
 
 serve "en default" "$T/en.salam" "My Window" "the interpreter does not run web pages"
 serve "en web ui" "$T/en.salam" "My Window" "the interpreter does not run web pages" --ui=web

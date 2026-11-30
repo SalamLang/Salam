@@ -187,7 +187,7 @@ end
 15 FizzBuzz
 ```
 
-**Compile-check tests** use `// EXPECT-CODE: E059` to assert that the compiler reports a specific diagnostic, which is how the compiler's own error messages are tested. Other directives restrict a test to an OS or architecture, set a timeout or compare output with a file, and every directive has a Persian spelling. `--run=NAME` filters tests, `--format=teamcity` and `--report=FILE` feed CI systems, and `--interp` runs the tests on the interpreter instead of compiling them.
+**Compile-check tests** use `// EXPECT-CODE: E059` to assert that the compiler reports a specific diagnostic, which is how the compiler's own error messages are tested. Other directives restrict a test to an OS or architecture, set a timeout or compare output with a file, and every directive has a Persian spelling. `--run=NAME` filters tests, `--format=teamcity` and `--report=FILE` feed CI systems, and `--backend=vm` runs the tests on the interpreter instead of compiling them.
 
 ## The REPL: salam cli {#repl}
 
@@ -206,7 +206,7 @@ salam> println sq(9)
 81
 ```
 
-Redefining a function by name replaces it. `salam page` starts a second prompt for the page language. For quick experiments without installing anything, the [online editor](https://editor.salamlang.ir) runs the compiler as WebAssembly in the browser, and `salam run --generator=vm` runs a file on the interpreter with no C toolchain at all, as described in [salam run vs salam build](/blog/salam-run-vs-salam-build/).
+Redefining a function by name replaces it. `salam page` starts a second prompt for the page language. For quick experiments without installing anything, the [online editor](https://editor.salamlang.ir) runs the compiler as WebAssembly in the browser, and `salam run --backend=vm` runs a file on the interpreter with no C toolchain at all, as described in [salam run vs salam build](/blog/salam-run-vs-salam-build/).
 
 ## Debugging and memory checking {#debugging}
 

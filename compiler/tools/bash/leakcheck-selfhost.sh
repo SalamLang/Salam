@@ -116,7 +116,7 @@ run_case version version
 run_case help help
 run_case format format hello.salam --check
 run_case inspect inspect hello.salam --emit-ast
-run_case exec run hello.salam --generator=vm
+run_case exec run hello.salam --backend=vm
 if [ -n "${SALAM_CC:-}" ]; then
     run_case build build hello.salam --output=hello.out --cc="$SALAM_CC"
 else

@@ -36,7 +36,7 @@ static int run(const char *cmd, const char *path)
 {
     char args[1024];
     snprintf(args, sizeof args, "%s\n%s%s", cmd, path,
-             strcmp(cmd, "run") == 0 ? "\n--generator=vm" : "");
+             strcmp(cmd, "run") == 0 ? "\n--backend=vm" : "");
     int rc = salam_engine_cli(args);
     fflush(stdout);
     return rc;

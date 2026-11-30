@@ -146,6 +146,12 @@ func unit_key(seed: str, text: str): str:
     ret pkg_hex(h)
 end
 
+func pkg_drop(pc: PkgCache, key: str):
+    entry := pkg_entry_path(pc, key)
+    _sum := os.Remove(entry + ".sum")
+    _obj := os.Remove(entry + ".o")
+end
+
 func unit_link_triple(triple: str): str:
     mut tgt := triple
     if str.Len(tgt) == 0 and musl_host():
@@ -197,8 +203,12 @@ func unit_cached_build(
     mut objs := Vector {} as Vector<str>
     defer objs.Free()
     root := units.Len() - 1
-    mut hits := 0
-    mut built := 0
+    mut hits := Vector {} as Vector<str>
+    defer hits.Free()
+    mut fresh_keys := Vector {} as Vector<str>
+    defer fresh_keys.Free()
+    mut fresh_objs := Vector {} as Vector<str>
+    defer fresh_objs.Free()
     mut ok := true
     _pt := pf.Begin(pf.TP_CODEGEN, opt.input)
     repeat units.Len() in i:
@@ -210,7 +220,7 @@ func unit_cached_build(
         end
         key := i == root ? "" : unit_key(seed, text)
         if not opt.force and pkg_fetch(pc, key, obj):
-            hits++
+            hits.Push(key)
             continue
         end
         if not unit_object(lgr, opt, o, triple, text, obj, why):
@@ -219,8 +229,8 @@ func unit_cached_build(
             break
         end
         if i != root:
-            built++
-            pkg_store(pc, key, obj)
+            fresh_keys.Push(key)
+            fresh_objs.Push(obj)
         end
     end
     pf.End(pf.TP_CODEGEN, _pt)
@@ -239,6 +249,15 @@ func unit_cached_build(
         ok = builtin_link_mode(lgr, objs.Get(root), exe, triple, lo, linker_mode(opt)) == 0
         pf.End(pf.TP_LINK, _pl)
     end
+    if ok:
+        repeat fresh_keys.Len() in k:
+            pkg_store(pc, fresh_keys.Get(k), fresh_objs.Get(k))
+        end
+    else:
+        each used in hits:
+            pkg_drop(pc, used)
+        end
+    end
     each made in objs:
         if opt.keep_temp:
             lg.Log(lgr, lg.PH_DRIVER, lg.LOG_INFO, "kept native object: " + made)
@@ -252,14 +271,14 @@ func unit_cached_build(
         )
         ret false
     end
-    pf.Count(pf.TC_MODULES_BUILT, (built + 1) as i64)
-    pf.Count(pf.TC_MODULES_CACHED, hits as i64)
+    pf.Count(pf.TC_MODULES_BUILT, (fresh_keys.Len() + 1) as i64)
+    pf.Count(pf.TC_MODULES_CACHED, hits.Len() as i64)
     lg.Log(
         lgr,
         lg.PH_DRIVER,
         lg.LOG_INFO,
-        "package cache: reused " + str.FromInt(hits as i64) + ", compiled " + str.FromInt(
-            built as i64
+        "package cache: reused " + str.FromInt(hits.Len() as i64) + ", compiled " + str.FromInt(
+            fresh_keys.Len() as i64
         ) + " (" + dir + ")"
     )
     ret true

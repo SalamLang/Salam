@@ -307,6 +307,9 @@ native four
 summary four
 
 echo "== a cached object that does not link falls back"
+rm -rf "$SALAM_CACHE"
+prog filled
+native filled
 first=$(find "$SALAM_CACHE" -name '*.o' | sort | head -n 1)
 find "$SALAM_CACHE" -name '*.o' | while read -r f; do
     [ "$f" = "$first" ] && continue
@@ -318,6 +321,10 @@ native broken
 grep -c "building again without it" broken.log
 summary broken
 run broken | head -n 1
+native broken
+summary broken
+native broken
+summary broken
 
 echo "== unusable cache"
 echo file >"$work/not-a-dir"

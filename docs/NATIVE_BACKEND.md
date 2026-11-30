@@ -411,7 +411,8 @@ larger. `--release`,
 page apps, `--linker=system`, `--no-pkg-cache` and `SALAM_PKG_CACHE=0`
 compile the whole program as one module, as do `--emit-asm` and any
 `SALAM_NG_*` variable with the native backend, and `--verify-ir` and
-`--native-cpu` with LLVM. So does any build whose split or cached link fails.
+`--native-cpu` with LLVM. So does any build whose split or cached link fails. A cached link that fails
+stores nothing and removes the entries it used.
 `--force` recompiles the package objects, and `salam deps clean-build` removes
 them. `--keep-temp` keeps the objects of one build.
 

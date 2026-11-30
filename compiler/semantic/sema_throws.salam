@@ -341,6 +341,9 @@ func th_call_result(s &: Sema, a &: at.Ast, nid: int, t: int): int:
     if th_place_error(s, sp, i18.Tr("a call that can throw")):
         ret sema_err_ty(s)
     end
+    if ci >= 0:
+        th_note_source(s, ci, th_releasable_callee(s, a, nid))
+    end
     tag := str.FromInt(nid as i64)
     tname := "__tt" + tag
     ename := "__te" + tag
@@ -586,6 +589,7 @@ func th_check_throw(s &: Sema, a &: at.Ast, nid: int):
         ret
     end
     if ci >= 0:
+        th_note_source(s, ci, false)
         c := s.try_ctx.Get(ci)
         mut stmts := Vector {} as Vector<int>
         th_fail_stmts(a, sp, c, val, stmts)
@@ -604,6 +608,206 @@ func th_check_throw(s &: Sema, a &: at.Ast, nid: int):
     at.Put(a, nid, rv)
     check_stmt(s, a, nid)
     s.skip_lang = saved_skip
+end
+
+func th_releasable_callee(s &: Sema, a &: at.Ast, call: int): bool:
+    if not s.call_decl.Has(call):
+        ret false
+    end
+    d := s.call_decl.Get(call)
+    if d <= 0 or at.TyparamCount(a, d) > 0:
+        ret false
+    end
+    path := at.At(a, d).src_file
+    if not pkg_in_stdlib(path):
+        ret false
+    end
+    each dir in [
+        "std/encoding/binary/", "std/npy/", "std/data/", "std/ai/gguf/", "std/ai/tensor/",
+        "std/ai/nn/", "std/jwt/"
+    ]:
+        if str.Contains(path, dir):
+            ret true
+        end
+    end
+    ret false
+end
+
+func th_note_source(s &: Sema, ci: int, owned: bool):
+    mut c := s.try_ctx.Get(ci)
+    if owned:
+        c.owned_errs = true
+    else:
+        c.other_errs = true
+    end
+    s.try_ctx.Set(ci, c)
+end
+
+func th_err_name_is(used: str, en: str, fa: str): bool:
+    ret su_ident_eq(used, en) or su_ident_eq(used, fa)
+end
+
+func th_err_object(a &: at.Ast, nid: int, name: str): bool:
+    if nid == 0 or at.KindOf(a, nid) != at.AST_MEMBER:
+        ret false
+    end
+    obj := at.At(a, nid).a
+    ret obj != 0 and at.KindOf(a, obj) == at.AST_IDENTIFIER and su_ident_eq(
+        at.At(a, obj).name, name
+    )
+end
+
+func th_err_text_field(a &: at.Ast, nid: int, name: str): bool:
+    if not th_err_object(a, nid, name):
+        ret false
+    end
+    f := at.At(a, nid).name
+    ret th_err_name_is(f, "message", "پیام") or th_err_name_is(f, "code", "کد") or th_err_name_is(
+        f, "context", "زمینه"
+    ) or th_err_name_is(f, "path", "مسیر")
+end
+
+func th_err_is_text(a &: at.Ast, nid: int, name: str): bool:
+    if nid == 0:
+        ret false
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_LITERAL:
+        ret n.value_kind == tok.TV_STRING
+    end
+    if n.kind == at.AST_BINARY:
+        ret n.op == tok.TK_PLUS and th_err_is_text(a, n.a, name)
+    end
+    if n.kind == at.AST_CALL:
+        ret th_err_object(a, n.a, name) and th_err_name_is(at.At(a, n.a).name, "ToStr", "به رشته")
+    end
+    ret th_err_text_field(a, nid, name)
+end
+
+func th_err_stays(a &: at.Ast, nid: int, name: str, uses &: int): bool:
+    if nid == 0:
+        ret true
+    end
+    n := at.Get(a, nid)
+    k := n.kind
+    if k == at.AST_LITERAL:
+        ret true
+    end
+    if (k == at.AST_MEMBER or k == at.AST_CALL or k == at.AST_BINARY) and not (th_err_stays(
+        a, n.c, name, uses
+    ) and th_err_stays(a, n.d, name, uses)):
+        ret false
+    end
+    if (k == at.AST_MEMBER or k == at.AST_CALL) and not th_err_stays(a, n.b, name, uses):
+        ret false
+    end
+    if k == at.AST_IDENTIFIER:
+        ret not su_ident_eq(n.name, name)
+    end
+    if k == at.AST_MEMBER:
+        if th_err_object(a, nid, name):
+            uses++
+            ret th_err_name_is(n.name, "kind", "نوع") or th_err_name_is(
+                n.name, "offset", "جایگاه"
+            ) or th_err_name_is(n.name, "line", "خط") or th_err_name_is(n.name, "column", "ستون")
+        end
+        ret th_err_stays(a, n.a, name, uses)
+    end
+    if k == at.AST_BINARY:
+        ltext := th_err_text_field(a, n.a, name)
+        rtext := th_err_text_field(a, n.b, name)
+        if ltext or rtext:
+            uses++
+            if n.op == tok.TK_PLUS:
+                if ltext:
+                    ret rtext or th_err_stays(a, n.b, name, uses)
+                end
+                ret th_err_is_text(a, n.a, name) and th_err_stays(a, n.a, name, uses)
+            end
+            if n.op != tok.TK_EQ and n.op != tok.TK_NE:
+                ret false
+            end
+            if ltext:
+                ret rtext or (th_err_is_text(a, n.b, name) and th_err_stays(a, n.b, name, uses))
+            end
+            ret th_err_is_text(a, n.a, name) and th_err_stays(a, n.a, name, uses)
+        end
+        ret th_err_stays(a, n.a, name, uses) and th_err_stays(a, n.b, name, uses)
+    end
+    if k == at.AST_CALL:
+        if th_err_object(a, n.a, name):
+            uses++
+            m := at.At(a, n.a).name
+            if not th_err_name_is(m, "Is", "است") and not th_err_name_is(
+                m, "ToStr", "به رشته"
+            ) and not th_err_name_is(m, "KindName", "نام نوع"):
+                ret false
+            end
+            ret th_err_all_stay(a, n.list, name, uses)
+        end
+        if n.a != 0 and at.KindOf(a, n.a) == at.AST_IDENTIFIER:
+            f := at.At(a, n.a).name
+            if str.Equals(f, "print") or str.Equals(f, "println") or str.Equals(
+                f, "printerr"
+            ) or str.Equals(f, "printerrln"):
+                repeat n.list.Len() in i:
+                    arg := n.list.Get(i)
+                    if th_err_text_field(a, arg, name):
+                        uses++
+                    else not th_err_stays(a, arg, name, uses):
+                        ret false
+                    end
+                end
+                ret true
+            end
+        end
+        ret th_err_stays(a, n.a, name, uses) and th_err_all_stay(a, n.list, name, uses)
+    end
+    if k != at.AST_BLOCK and k != at.AST_EXPR_STMT and k != at.AST_VAR_DECL and
+        k != at.AST_ASSIGN and k != at.AST_IF and k != at.AST_UNTIL and k != at.AST_REPEAT and
+        k != at.AST_RETURN and k != at.AST_BREAK and k != at.AST_CONTINUE and k != at.AST_UNARY and
+        k != at.AST_INCDEC:
+        ret false
+    end
+    ret th_err_stays(
+        a, n.a, name, uses
+    ) and th_err_stays(
+        a, n.b, name, uses
+    ) and th_err_stays(a, n.c, name, uses) and th_err_stays(a, n.d, name, uses) and th_err_all_stay(
+        a, n.list, name, uses
+    )
+end
+
+func th_err_all_stay(a &: at.Ast, ids: Vector<int>, name: str, uses &: int): bool:
+    repeat ids.Len() in i:
+        if not th_err_stays(a, ids.Get(i), name, uses):
+            ret false
+        end
+    end
+    ret true
+end
+
+func th_release_after_catch(s &: Sema, a &: at.Ast, body: int, name: str):
+    if str.Len(name) == 0 or sema_stmt_terminates(s, a, body):
+        ret
+    end
+    mut uses := 0
+    if not th_err_stays(a, body, name, uses) or uses == 0:
+        ret
+    end
+    sp := span_of(a, body)
+    mem := new_node_at(a, at.AST_MEMBER, sp)
+    at.SetName(a, mem, "Release")
+    mut mv := at.Get(a, mem)
+    mv.a = try_ident(a, sp, name)
+    mv.canon = true
+    at.Put(a, mem, mv)
+    es := th_expr_stmt(a, sp, th_call0(a, sp, mem))
+    mut ev := at.Get(a, es)
+    ev.synthetic = true
+    ev.view_glue = true
+    at.Put(a, es, ev)
+    at.AddChild(a, body, es)
 end
 
 func th_check_try_block(s &: Sema, a &: at.Ast, nid: int):
@@ -662,8 +866,11 @@ func th_check_try_block(s &: Sema, a &: at.Ast, nid: int):
         lam_n = s.lam.Len()
     })
     check_stmt(s, a, loop)
-    _c := s.try_ctx.Pop()
+    ctx := s.try_ctx.Pop()
     s.pre_stmts.Push(loop)
+    if ctx.owned_errs and not ctx.other_errs and not n.view_glue:
+        th_release_after_catch(s, a, n.b, n.name)
+    end
     if str.Len(errv) > 0:
         bind := th_decl(a, sp, n.name, try_ident(a, sp, errv), false)
         mut hv := at.Get(a, n.b)

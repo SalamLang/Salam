@@ -165,7 +165,7 @@ With `--error-lang=fa` the same error is printed in Persian, code included, writ
 - **LLVM** (`compiler/llvmgen/`) writes LLVM IR, which LLVM optimizes and turns into machine code.
 - **Native** (`compiler/nativegen/`) reads the LLVM IR text that `llvmgen` produced, but instead of calling LLVM it runs its own optimizer and writes x86-64, AArch64, 32-bit x86, 32-bit ARM or RISC-V machine code directly.
 
-There is also a JavaScript backend for the browser and an interpreter, covered in [the article on salam run and salam exec](/blog/salam-run-vs-salam-build/). The C backend is the easiest to read, so here is what it produces for `square` and `main` (from `salam build sq.salam --emit-c`, with the program above saved as `sq.salam`; the option keeps the generated files in `.salam-build/`):
+There is also a JavaScript backend for the browser and an interpreter, covered in [the article on compiled and interpreted runs](/blog/salam-run-vs-salam-build/). The C backend is the easiest to read, so here is what it produces for `square` and `main` (from `salam build sq.salam --emit-c`, with the program above saved as `sq.salam`; the option keeps the generated files in `.salam-build/`):
 
 ```c
 static int32_t _Salam_main_square_i32(int32_t n) {

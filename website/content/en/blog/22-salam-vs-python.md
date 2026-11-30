@@ -14,17 +14,17 @@ So Salam is not a drop-in replacement for Python. It is an option for the parts 
 
 ## Salam vs Python at a glance {#at-a-glance}
 
-|                        | Python                                                                                              | Salam                                                                               |
-| ---------------------- | --------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
-| Execution              | Interpreted bytecode (CPython); other implementations such as PyPy exist                            | Compiled ahead of time to native code; an interpreter (`salam exec`) for quick runs |
-| Typing                 | Dynamic; optional type hints checked by external tools                                              | Static with inference, checked by the compiler                                      |
-| Blocks                 | Indentation                                                                                         | A colon opens a block, `end` closes it                                              |
-| Memory                 | Reference counting plus a cycle collector                                                           | Manual: `.Free()` and `defer`, with compile-time checks                             |
-| Parallelism            | GIL in the default build; an optional free-threaded build (experimental in 3.13, supported in 3.14) | OS threads, a task pool, channels, atomics                                          |
-| Speed on the benchmark | About 56 times Salam's time                                                                         | Ahead of C and Rust on average                                                      |
-| Deployment             | Interpreter plus dependencies, or a bundler                                                         | One native executable                                                               |
-| Ecosystem              | Enormous: PyPI, NumPy, pandas, PyTorch, Django, Jupyter                                             | Large standard library, few third-party packages                                    |
-| Source languages       | English keywords                                                                                    | English or Persian keywords, same compiler                                          |
+|                        | Python                                                                                              | Salam                                                                                             |
+| ---------------------- | --------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| Execution              | Interpreted bytecode (CPython); other implementations such as PyPy exist                            | Compiled ahead of time to native code; an interpreter (`salam run --generator=vm`) for quick runs |
+| Typing                 | Dynamic; optional type hints checked by external tools                                              | Static with inference, checked by the compiler                                                    |
+| Blocks                 | Indentation                                                                                         | A colon opens a block, `end` closes it                                                            |
+| Memory                 | Reference counting plus a cycle collector                                                           | Manual: `.Free()` and `defer`, with compile-time checks                                           |
+| Parallelism            | GIL in the default build; an optional free-threaded build (experimental in 3.13, supported in 3.14) | OS threads, a task pool, channels, atomics                                                        |
+| Speed on the benchmark | About 56 times Salam's time                                                                         | Ahead of C and Rust on average                                                                    |
+| Deployment             | Interpreter plus dependencies, or a bundler                                                         | One native executable                                                                             |
+| Ecosystem              | Enormous: PyPI, NumPy, pandas, PyTorch, Django, Jupyter                                             | Large standard library, few third-party packages                                                  |
+| Source languages       | English keywords                                                                                    | English or Persian keywords, same compiler                                                        |
 
 ## The same program in both languages {#side-by-side}
 
@@ -189,7 +189,7 @@ For parallel CPU work, CPython's default build has a global interpreter lock, so
 
 ## Workflow: scripts, REPLs and notebooks {#workflow}
 
-Python's edit-and-run loop is immediate, and notebooks make exploratory work interactive. Salam keeps part of that feel. `salam run file.salam` compiles and runs in one step without leaving files behind, `salam exec` runs a program with the built-in interpreter when no C toolchain is available, and `salam cli` starts a REPL. The [online editor](https://editor.salamlang.ir) runs programs in a browser tab. There is no notebook environment comparable to Jupyter, and compiling adds a short delay before each run. The article [salam run vs salam build](/blog/salam-run-vs-salam-build/) explains the options.
+Python's edit-and-run loop is immediate, and notebooks make exploratory work interactive. Salam keeps part of that feel. `salam run file.salam` compiles and runs in one step without leaving files behind, `salam run --generator=vm` runs a program with the built-in interpreter when no C toolchain is available, and `salam cli` starts a REPL. The [online editor](https://editor.salamlang.ir) runs programs in a browser tab. There is no notebook environment comparable to Jupyter, and compiling adds a short delay before each run. The article [salam run vs salam build](/blog/salam-run-vs-salam-build/) explains the options.
 
 At the other end, deployment favors Salam: `salam build` produces one native executable that needs no interpreter, no virtual environment and no dependency installation on the target machine.
 
@@ -227,4 +227,4 @@ Not today. Salam has tensors, matrices, statistics and neural network building b
 
 ### Does Salam have a REPL like Python?
 
-Yes. `salam cli` starts an interactive session, `salam exec` runs a file with the interpreter, and the online editor runs code in the browser. There is no notebook environment like Jupyter.
+Yes. `salam cli` starts an interactive session, `salam run --generator=vm` runs a file with the interpreter, and the online editor runs code in the browser. There is no notebook environment like Jupyter.

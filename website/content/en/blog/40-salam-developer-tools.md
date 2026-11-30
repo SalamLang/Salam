@@ -206,7 +206,7 @@ salam> println sq(9)
 81
 ```
 
-Redefining a function by name replaces it. `salam page` starts a second prompt for the page language. For quick experiments without installing anything, the [online editor](https://editor.salamlang.ir) runs the compiler as WebAssembly in the browser, and `salam exec` runs a file on the interpreter with no C toolchain at all, as described in [salam run vs salam build](/blog/salam-run-vs-salam-build/).
+Redefining a function by name replaces it. `salam page` starts a second prompt for the page language. For quick experiments without installing anything, the [online editor](https://editor.salamlang.ir) runs the compiler as WebAssembly in the browser, and `salam run --generator=vm` runs a file on the interpreter with no C toolchain at all, as described in [salam run vs salam build](/blog/salam-run-vs-salam-build/).
 
 ## Debugging and memory checking {#debugging}
 

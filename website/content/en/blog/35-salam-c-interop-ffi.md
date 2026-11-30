@@ -247,7 +247,7 @@ Salam sits between Rust and Zig. Like Rust, you declare the signatures; unlike Z
 - **Free what you allocate with `mem`, and nothing that C owns** unless the library's documentation says to.
 - **Check pointers C may return as null** before using them.
 - **Mind threads.** A C library that is not thread-safe stays that way when Salam calls it; guard it with a mutex from [sync](/std/sync/) if several threads use it. The article on [concurrency in Salam](/blog/concurrency-in-salam/) covers the tools.
-- **Use the compiled backends.** `salam exec`, the interpreter, does not support every FFI feature; use `salam run` or `salam build` for code that calls C.
+- **Use the compiled backends.** `salam run --generator=vm`, the interpreter, does not support every FFI feature; use `salam run` or `salam build` for code that calls C.
 - **Prefer the standard library when it covers the job.** It makes the C calls for you and works the same on every system. TLS, PostgreSQL and MySQL, for example, need no C library at all in Salam.
 
 ## Frequently asked questions {#faq}

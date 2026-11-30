@@ -657,7 +657,15 @@ EOF_LNOTS
         fi
         extra_out=""
     }
-    run_worker() {
+    interp_flag() {
+    if [ "${SALAM_VM:-}" = 0 ]; then
+        echo --generator=tree
+    else
+        echo --generator=vm
+    fi
+}
+
+run_worker() {
         case "$kind" in
         build)
             sh "$TOOLS_DIR/run-one-build.sh" "$SALAM_ABS" "$WORK" "$label" "$f" "$lang" "$exp" ${extra:--} 2>&1
@@ -666,7 +674,7 @@ EOF_LNOTS
             sh "$TOOLS_DIR/run-one-js.sh" "$SALAM_ABS" "$WORK" "$label" "$f" "$lang" "$exp" 2>&1
             ;;
         exec)
-            got=$("$SALAM_ABS" exec "$f" --no-color --log-level=error --lang="$lang" 2>&1 | tr -d '\r')
+            got=$("$SALAM_ABS" run "$f" "$(interp_flag)" --no-color --log-level=error --lang="$lang" 2>&1 | tr -d '\r')
             wk_check "$expabs" "$got"
             ;;
         translate)
@@ -675,7 +683,7 @@ EOF_LNOTS
             tdir="$WORK/tr_${jobid}_$$"
             mkdir -p "$tdir"
             "$SALAM_ABS" translate "$other" "$f" --lang="$lang" --output="$tdir/t.salam" --no-color >/dev/null 2>&1
-            got=$("$SALAM_ABS" exec "$tdir/t.salam" --no-color --log-level=error --lang="$other" 2>&1 | tr -d '\r')
+            got=$("$SALAM_ABS" run "$tdir/t.salam" "$(interp_flag)" --no-color --log-level=error --lang="$other" 2>&1 | tr -d '\r')
             case "$got" in
             *"'salam run'"*) got=$("$SALAM_ABS" run "$tdir/t.salam" --no-color --log-level=error --lang="$other" 2>&1 | tr -d '\r') ;;
             esac

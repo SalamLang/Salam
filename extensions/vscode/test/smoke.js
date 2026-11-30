@@ -42,6 +42,10 @@ fs.writeFileSync(
     "const a = process.argv.slice(2);",
     `fs.appendFileSync(${JSON.stringify(callsLog)}, JSON.stringify(a) + "\\n");`,
     `if (a[0] === "lsp") process.exit(${lspMode ? 0 : 1});`,
+    'if (a[0] === "help") {',
+    '  process.stdout.write("--generator=NAME\\n");',
+    "  process.exit(0);",
+    "}",
     'if (a[0] === "format") {',
     '  fs.writeFileSync(a[1], fs.readFileSync(a[1], "utf8").replace(/  +/g, " "));',
     "  process.exit(0);",
@@ -72,7 +76,6 @@ const inputBoxValue = "demo-app";
 
 const config = {
   compilerPath: fakeCompiler,
-  "run.command": "exec",
   "lsp.enable": true,
   "format.enable": true,
 };
@@ -382,33 +385,53 @@ async function main() {
   const lang = (pack) => (pack ? ` ${q(`--lang=${pack}`)}` : "");
   for (const pack of ["", "en", "fa"]) {
     config.languagePack = pack || "auto";
-    await runCommand(
-      "salam.run",
-      en,
-      `${fc} exec ${q(en.uri.fsPath)}${lang(pack)}`,
-    );
-    await runCommand(
-      "salam.run",
-      fa,
-      `${fc} exec ${q(fa.uri.fsPath)}${lang(pack)}`,
-    );
-    await runCommand(
-      "salam.exec",
-      plain,
-      `${fc} exec ${q(plain.uri.fsPath)}${lang(pack)}`,
-    );
-    await runCommand(
-      "salam.run",
-      dirty,
-      `${fc} exec ${q(dirty.uri.fsPath)}${lang(pack)}`,
-    );
-    config["run.command"] = "run";
+    const vm = q("--generator=vm");
     await runCommand(
       "salam.run",
       en,
       `${fc} run ${q(en.uri.fsPath)}${lang(pack)}`,
     );
+    await runCommand(
+      "salam.run",
+      fa,
+      `${fc} run ${q(fa.uri.fsPath)}${lang(pack)}`,
+    );
+    await runCommand(
+      "salam.run",
+      dirty,
+      `${fc} run ${q(dirty.uri.fsPath)}${lang(pack)}`,
+    );
+    await runCommand(
+      "salam.exec",
+      plain,
+      `${fc} run ${q(plain.uri.fsPath)} ${vm}${lang(pack)}`,
+    );
     config["run.command"] = "exec";
+    await runCommand(
+      "salam.run",
+      en,
+      `${fc} run ${q(en.uri.fsPath)} ${vm}${lang(pack)}`,
+    );
+    delete config["run.command"];
+    for (const gen of ["native", "llvm", "c", "tree"]) {
+      config["run.generator"] = gen;
+      await runCommand(
+        "salam.run",
+        en,
+        `${fc} run ${q(en.uri.fsPath)} ${q(`--generator=${gen}`)}${lang(pack)}`,
+      );
+    }
+    await runCommand(
+      "salam.exec",
+      en,
+      `${fc} run ${q(en.uri.fsPath)} ${q("--generator=tree")}${lang(pack)}`,
+    );
+    const built = (extra) =>
+      `${fc} build ${q(en.uri.fsPath)} ${q(`--output=${path.join(work, `en${process.platform === "win32" ? ".exe" : ""}`)}`)}${extra}${lang(pack)}`;
+    await runCommand("salam.build", en, built(""));
+    config["run.generator"] = "native";
+    await runCommand("salam.build", en, built(` ${q("--generator=native")}`));
+    delete config["run.generator"];
 
     const exe = process.platform === "win32" ? ".exe" : "";
     await runCommand(
@@ -469,7 +492,7 @@ async function main() {
       "page:",
       "    box:",
       "        button:",
-      "            content = \"x\"",
+      '            content = "x"',
       "        end",
       "    end",
       "end",
@@ -513,13 +536,19 @@ async function main() {
     };
     sentText.length = 0;
     commands.get("salam.run")();
-    await waitFor(() => sentText.length >= 2, "project run sends to the terminal");
+    await waitFor(
+      () => sentText.length >= 2,
+      "project run sends to the terminal",
+    );
     assert.strictEqual(sentText[0], `cd ${q(proj)}`);
     assert.strictEqual(sentText[1], `${fc} run ${q("--platform=web")}`);
     await commands.get("salam.selectPlatform")();
     sentText.length = 0;
     commands.get("salam.build")();
-    await waitFor(() => sentText.length >= 2, "project build sends to the terminal");
+    await waitFor(
+      () => sentText.length >= 2,
+      "project build sends to the terminal",
+    );
     assert.strictEqual(sentText[1], `${fc} build ${q("--platform=web")}`);
   }
 

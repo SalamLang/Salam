@@ -610,7 +610,7 @@ Also built since:
   way the compiler does. It parses 97.8% of the 4,230 valid Salam files in the
   repository with no error node; Neovim gets its queries from the Vim plugin.
 - Salam run configurations in the JetBrains plugin (`salam run` or
-  `salam exec`, arguments, working directory) with a run marker beside
+  `salam run --generator=vm`, arguments, working directory) with a run marker beside
   `func main`. The plugin now compiles against IntelliJ IDEA Community 2024.2
   and CI runs the Plugin Verifier on it.
 - Structured fixes (change 3). The logger records `lg.Fix` entries next to

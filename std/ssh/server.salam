@@ -171,9 +171,20 @@ struct SrvChannel:
     pub sftp: bool = false
 end
 
+func _srv_get_str(r &: Reader): str:
+    v := RGetStringView(r)
+    if r.bad or v.len == 0:
+        ret str.Clone("")
+    end
+    p := mem.AllocateZeroed((v.len + 1) as u64)
+    defer mem.Free(p)
+    mem.Copy(p, v.p, v.len as u64)
+    ret str.Clone(p as str)
+end
+
 func _srv_clean_virtual(path: str): str:
     parts := str.Split(path, "/")
-    defer parts.Free()
+    defer _srv_free_strs(parts)
     mut stack := Vector {} as Vector<str>
     defer stack.Free()
     each p in parts:
@@ -190,10 +201,12 @@ func _srv_clean_virtual(path: str): str:
     end
     mut out := ""
     each p in stack:
-        out = out + "/" + p
+        longer := out + "/" + p
+        _free_name_list(out)
+        out = longer
     end
     if out.Len() == 0:
-        ret "/"
+        ret str.Clone("/")
     end
     ret out
 end
@@ -208,7 +221,7 @@ func _srv_root_abs(root: str): str:
         ret real
     end
     if str.StartsWith(base, "/"):
-        ret base
+        ret str.Clone(base)
     end
     ret os.Cwd() + "/" + base
 end
@@ -216,17 +229,25 @@ end
 func _srv_home_dir(cfg: ServerConfig, user: ServerUser): str:
     root_abs := _srv_root_abs(cfg.root)
     home := _srv_clean_virtual(user.home)
+    defer mem.Free(home as void*)
     if str.Equals(home, "/"):
         ret root_abs
     end
-    ret root_abs + home
+    full := root_abs + home
+    mem.Free(root_abs as void*)
+    ret full
 end
 
-func _srv_setup_command(cmd &: process.Command, cfg: ServerConfig, user: ServerUser, term: str):
-    mut dir := _srv_home_dir(cfg, user)
-    if not os.IsDir(dir):
-        dir = _srv_root_abs(cfg.root)
+func _srv_work_dir(cfg: ServerConfig, user: ServerUser): str:
+    dir := _srv_home_dir(cfg, user)
+    if os.IsDir(dir):
+        ret dir
     end
+    mem.Free(dir as void*)
+    ret _srv_root_abs(cfg.root)
+end
+
+func _srv_setup_command(cmd &: process.Command, user: ServerUser, dir: str, term: str):
     cmd.cwd = dir
     cmd.Env("HOME", dir)
     cmd.Env("USER", user.name)
@@ -450,6 +471,15 @@ func _srv_parse_kexinit(payload: Buf, hostkeys: str): SrvKexInfo:
     ret info
 end
 
+func _srv_kexinfo_free(info: SrvKexInfo):
+    _free_name_list(info.kex)
+    _free_name_list(info.hostkey)
+    _free_name_list(info.cipher_c2s)
+    _free_name_list(info.cipher_s2c)
+    _free_name_list(info.mac_c2s)
+    _free_name_list(info.mac_s2c)
+end
+
 func _srv_send_ext_info(sess &: SrvSession):
     mut m := NewBuf(128)
     BufPutByte(m, SSH_MSG_EXT_INFO)
@@ -496,6 +526,7 @@ func _srv_handshake(sock: rawsock.Socket, hk: SrvHostKey, cfg: ServerConfig): Sr
     end
     sess.server_ver = ver
     banner := ver + "\r\n"
+    defer mem.Free(banner as void*)
     sent := rawsock.SendBytes(sock, banner as void*, banner.len())
     if sent != banner.len():
         sess.authorized = false
@@ -523,6 +554,7 @@ func _srv_handshake(sock: rawsock.Socket, hk: SrvHostKey, cfg: ServerConfig): Sr
         ret sess
     end
     kinfo := _srv_parse_kexinit(ckex, hostkeys)
+    defer _srv_kexinfo_free(kinfo)
     if not kinfo.ok:
         FreeBuf(ckex)
         FreeBuf(skex)
@@ -811,18 +843,16 @@ func _srv_find_user(cfg: ServerConfig, name: str): ServerUser:
 end
 
 func _srv_auth_methods(cfg: ServerConfig): str:
-    mut m := ""
+    if cfg.allow_publickey and cfg.allow_password:
+        ret str.Clone("publickey,password")
+    end
     if cfg.allow_publickey:
-        m = "publickey"
+        ret str.Clone("publickey")
     end
     if cfg.allow_password:
-        if m.len() > 0:
-            m += ",password"
-        else:
-            m = "password"
-        end
+        ret str.Clone("password")
     end
-    ret m
+    ret str.Clone("")
 end
 
 func _srv_send_auth_failure(sess &: SrvSession, methods: str, partial: bool):
@@ -836,7 +866,8 @@ end
 
 func _srv_auth_password(r &: Reader, cfg: ServerConfig, name: str): bool:
     change := RGetBool(r)
-    password := RGetStringAsStr(r)
+    password := _srv_get_str(r)
+    defer mem.Free(password as void*)
     if r.bad or change or not cfg.allow_password:
         ret false
     end
@@ -852,7 +883,8 @@ end
 
 func _srv_auth_publickey(sess &: SrvSession, r &: Reader, cfg: ServerConfig, name: str): int:
     has_sig := RGetBool(r)
-    algo := RGetStringAsStr(r)
+    algo := _srv_get_str(r)
+    defer mem.Free(algo as void*)
     mut keyblob := RGetStringCopy(r)
     if r.bad:
         FreeBuf(keyblob)
@@ -903,6 +935,7 @@ end
 
 func _srv_authenticate(sess &: SrvSession, cfg: ServerConfig): bool:
     methods := _srv_auth_methods(cfg)
+    defer mem.Free(methods as void*)
     mut limit := cfg.max_auth_tries
     if limit <= 0:
         limit = 6
@@ -918,7 +951,8 @@ func _srv_authenticate(sess &: SrvSession, cfg: ServerConfig): bool:
         mut r := ReaderFromBuf(pkt)
         mtype := RGetByte(r)
         if mtype == SSH_MSG_SERVICE_REQUEST:
-            svc := RGetStringAsStr(r)
+            svc := _srv_get_str(r)
+            defer mem.Free(svc as void*)
             if r.bad or not str.Equals(svc, "ssh-userauth"):
                 FreeBuf(pkt)
                 _srv_disconnect(sess, SSH_DISCONNECT_SERVICE_NOT_AVAILABLE, "service not available")
@@ -957,9 +991,12 @@ func _srv_authenticate(sess &: SrvSession, cfg: ServerConfig): bool:
             )
             ret false
         end
-        name := RGetStringAsStr(r)
-        service := RGetStringAsStr(r)
-        method := RGetStringAsStr(r)
+        name := _srv_get_str(r)
+        defer mem.Free(name as void*)
+        service := _srv_get_str(r)
+        defer mem.Free(service as void*)
+        method := _srv_get_str(r)
+        defer mem.Free(method as void*)
         if r.bad or not str.Equals(service, "ssh-connection"):
             tries++
             _srv_send_auth_failure(sess, methods, false)
@@ -1088,7 +1125,8 @@ end
 
 func _srv_relay_message(sess &: SrvSession, ch &: SrvChannel, r &: Reader, mtype: int):
     if mtype == SSH_MSG_CHANNEL_OPEN:
-        ctype := RGetStringAsStr(r)
+        ctype := _srv_get_str(r)
+        defer mem.Free(ctype as void*)
         sender := RGetUint32(r)
         win := RGetUint32(r)
         maxp := RGetUint32(r)
@@ -1108,7 +1146,8 @@ func _srv_relay_message(sess &: SrvSession, ch &: SrvChannel, r &: Reader, mtype
         ret
     end
     if mtype == SSH_MSG_GLOBAL_REQUEST:
-        _name := RGetStringAsStr(r)
+        _name := _srv_get_str(r)
+        defer mem.Free(_name as void*)
         if RGetBool(r) and not r.bad:
             _srv_request_failure(sess)
         end
@@ -1160,7 +1199,8 @@ func _srv_relay_message(sess &: SrvSession, ch &: SrvChannel, r &: Reader, mtype
     else if mtype == SSH_MSG_CHANNEL_CLOSE:
         ch.closed = true
     else if mtype == SSH_MSG_CHANNEL_REQUEST:
-        reqtype := RGetStringAsStr(r)
+        reqtype := _srv_get_str(r)
+        defer mem.Free(reqtype as void*)
         want := RGetBool(r)
         if str.Equals(reqtype, "window-change"):
             cols := RGetUint32(r) as int
@@ -1234,6 +1274,7 @@ func _srv_nested_session(
     end
     FreeBuf(sess.parked_data)
     FreeBuf(inner.pending)
+    _free_name_list(inner.term)
 end
 
 func _srv_serve_packet(sess &: SrvSession, ch &: SrvChannel):
@@ -1249,7 +1290,8 @@ func _srv_serve_packet(sess &: SrvSession, ch &: SrvChannel):
     cid := RGetUint32(peek)
     own := not peek.bad and cid == (ch.id as u32)
     if mtype == SSH_MSG_CHANNEL_OPEN and not ch.open and not sess.nested:
-        _ctype := RGetStringAsStr(r)
+        _ctype := _srv_get_str(r)
+        defer mem.Free(_ctype as void*)
         sender := RGetUint32(r)
         win := RGetUint32(r)
         maxp := RGetUint32(r)
@@ -1544,7 +1586,10 @@ func _srv_run_exec(sess &: SrvSession, ch &: SrvChannel, cmdline: str):
     mut cmd := process.NewCommand("/bin/sh")
     cmd.Arg("-c")
     cmd.Arg(cmdline)
-    _srv_setup_command(cmd, sess.cfg, _srv_session_user(sess), "")
+    user := _srv_session_user(sess)
+    dir := _srv_work_dir(sess.cfg, user)
+    defer mem.Free(dir as void*)
+    _srv_setup_command(cmd, user, dir, "")
     cmd.stdin_mode = 1
     cmd.stdout_mode = 1
     cmd.stderr_mode = 1
@@ -1559,7 +1604,10 @@ func _srv_run_shell(sess &: SrvSession, ch &: SrvChannel):
         shell = "/bin/sh"
     end
     mut cmd := process.NewCommand(shell)
-    _srv_setup_command(cmd, sess.cfg, _srv_session_user(sess), ch.term)
+    user := _srv_session_user(sess)
+    dir := _srv_work_dir(sess.cfg, user)
+    defer mem.Free(dir as void*)
+    _srv_setup_command(cmd, user, dir, ch.term)
     cmd.stdin_mode = 1
     cmd.stdout_mode = 1
     cmd.stderr_mode = 1
@@ -1585,6 +1633,7 @@ func _srv_accept_channel(
     ch.close_sent = false
     ch.window = _SRV_STREAM_WINDOW as u32
     ch.pending.len = 0
+    _free_name_list(ch.term)
     ch.term = ""
     ch.rows = 24
     ch.cols = 80
@@ -1596,7 +1645,8 @@ func _srv_accept_channel(
 end
 
 func _srv_handle_request(sess &: SrvSession, ch &: SrvChannel, r &: Reader, cfg: ServerConfig): bool:
-    reqtype := RGetStringAsStr(r)
+    reqtype := _srv_get_str(r)
+    defer mem.Free(reqtype as void*)
     want := RGetBool(r)
     if r.bad or not ch.open:
         if want and ch.open:
@@ -1605,7 +1655,8 @@ func _srv_handle_request(sess &: SrvSession, ch &: SrvChannel, r &: Reader, cfg:
         ret true
     end
     if str.Equals(reqtype, "pty-req"):
-        term := RGetStringAsStr(r)
+        term := _srv_get_str(r)
+        defer mem.Free(term as void*)
         cols := RGetUint32(r) as int
         rows := RGetUint32(r) as int
         _pw := RGetUint32(r)
@@ -1617,7 +1668,8 @@ func _srv_handle_request(sess &: SrvSession, ch &: SrvChannel, r &: Reader, cfg:
             end
             ret true
         end
-        ch.term = term
+        _free_name_list(ch.term)
+        ch.term = term.Len() > 0 ? str.Clone(term) : ""
         if cols > 0:
             ch.cols = cols
         end
@@ -1630,8 +1682,10 @@ func _srv_handle_request(sess &: SrvSession, ch &: SrvChannel, r &: Reader, cfg:
         ret true
     end
     if str.Equals(reqtype, "env"):
-        _name := RGetStringAsStr(r)
-        _value := RGetStringAsStr(r)
+        _name := _srv_get_str(r)
+        defer mem.Free(_name as void*)
+        _value := _srv_get_str(r)
+        defer mem.Free(_value as void*)
         if want:
             _srv_chan_success(sess, ch)
         end
@@ -1652,7 +1706,8 @@ func _srv_handle_request(sess &: SrvSession, ch &: SrvChannel, r &: Reader, cfg:
         ret true
     end
     if str.Equals(reqtype, "exec"):
-        cmdline := RGetStringAsStr(r)
+        cmdline := _srv_get_str(r)
+        defer mem.Free(cmdline as void*)
         if not cfg.enable_exec or r.bad:
             if want:
                 _srv_chan_failure(sess, ch)
@@ -1681,7 +1736,8 @@ func _srv_handle_request(sess &: SrvSession, ch &: SrvChannel, r &: Reader, cfg:
         ret true
     end
     if str.Equals(reqtype, "subsystem"):
-        name := RGetStringAsStr(r)
+        name := _srv_get_str(r)
+        defer mem.Free(name as void*)
         if str.Equals(name, "sftp") and cfg.enable_sftp:
             if want:
                 _srv_chan_success(sess, ch)
@@ -1699,7 +1755,8 @@ func _srv_handle_request(sess &: SrvSession, ch &: SrvChannel, r &: Reader, cfg:
         ret true
     end
     if str.Equals(reqtype, "signal"):
-        _signal_name := RGetStringAsStr(r)
+        _signal_name := _srv_get_str(r)
+        defer mem.Free(_signal_name as void*)
         ret true
     end
     if str.Equals(reqtype, "x11-req") or str.Equals(reqtype, "auth-agent-req@openssh.com"):
@@ -1760,6 +1817,7 @@ func _srv_channel_loop(sess &: SrvSession): bool:
         _srv_serve_packet(sess, ch)
     end
     FreeBuf(ch.pending)
+    _free_name_list(ch.term)
     ret true
 end
 
@@ -1785,6 +1843,10 @@ pub func ServeConnection(fd: i64, cfg: ServerConfig): bool:
     end
     _packet_state_free(sess.ps)
     FreeBuf(sess.session_id)
+    _free_name_list(sess.client_ver)
+    if authed:
+        mem.Free(sess.home as void*)
+    end
     rawsock.Close(sock)
     ret ok
 end

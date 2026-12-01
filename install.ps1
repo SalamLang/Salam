@@ -94,6 +94,7 @@ if ($null -ne $env:SALAM_CDN_TIMEOUT -and "$env:SALAM_CDN_TIMEOUT" -match "^[1-9
 
 $script:MirrorMode = $false
 $script:MirrorWhy = ""
+$script:VerifiedArchive = ""
 
 # Download methods, best first. A method that fails on transport (rather
 # than on a missing file) gets dropped for the rest of the run, so the
@@ -974,8 +975,19 @@ function Save-Resumable {
 
                 if ($result -eq "ok" -or $result -eq "complete") {
                     if (Test-ZipFile $Destination) {
-                        if (!$fromMirror -or (Test-MirrorCopy -Path $Destination -Url $Url)) {
+                        if (!$fromMirror) {
                             return "ok"
+                        }
+
+                        $check = Test-MirrorCopy -Path $Destination -MirrorUrl $source
+
+                        if ($check -eq "ok") {
+                            return "ok"
+                        }
+
+                        if ($check -eq "unavailable") {
+                            Write-Warn "the mirror sent no usable checksum; trying GitHub"
+                            break
                         }
 
                         Write-Warn "the mirror copy does not match its checksum; trying GitHub"
@@ -1018,15 +1030,48 @@ function Save-Resumable {
 }
 
 function Test-MirrorCopy {
-    param([string]$Path, [string]$Url)
+    param([string]$Path, [string]$MirrorUrl)
 
     if ($env:SALAM_SKIP_CHECKSUM) {
-        return $true
+        return "ok"
     }
 
-    $want = Get-PublishedChecksum -Url $Url
+    # Asked of the mirror itself: GitHub may be unreachable from here.
+    $temp = Join-Path $script:WorkDir "mirror-checksum.txt"
 
-    return ($want -notmatch "^[0-9a-f]{64}$" -or (Get-Sha256Hex -Path $Path) -eq $want)
+    foreach ($attempt in 1..3) {
+        Remove-Item $temp -Force -ErrorAction SilentlyContinue
+
+        $script:MirrorMode = $true
+
+        try {
+            $result = Invoke-NetDownload -Url ($MirrorUrl + ".sha256") -Destination $temp `
+                -ShowProgress $false -Resume $false
+        }
+        finally {
+            $script:MirrorMode = $false
+        }
+
+        if ($result -eq "ok") {
+            $parts = [IO.File]::ReadAllText($temp).Trim() -split "\s+"
+            $want = $parts[0].ToLower()
+
+            if ($want -match "^[0-9a-f]{64}$") {
+                if ((Get-Sha256Hex -Path $Path) -ne $want) {
+                    return "mismatch"
+                }
+
+                $script:VerifiedArchive = $Path
+                Write-Info "sha256 verified: $want (mirror)"
+
+                return "ok"
+            }
+        }
+
+        Start-Sleep -Seconds $attempt
+    }
+
+    return "unavailable"
 }
 
 function Get-FileLength {
@@ -1386,6 +1431,10 @@ function Confirm-ArchiveChecksum {
         return
     }
 
+    if ($script:VerifiedArchive -eq $Path) {
+        return
+    }
+
     $want = Get-PublishedChecksum -Url $Url
 
     if ($want -eq "none") {
@@ -1465,24 +1514,37 @@ function Restore-Installation {
     $current = Join-Path $InstallDir "salam.exe"
     $renamed = "$current.old"
 
-    try {
-        if (Test-Path $Marker) {
+    # Going on after a failed restore would delete the only good copies.
+    if (Test-Path $Marker) {
+        try {
             Undo-Swap -InstallDir $InstallDir -BackupDir $BackupDir
             Remove-Item $Marker -Force
             Write-Info "put back the version an interrupted update was replacing"
         }
-
-        # salam upgrade up to 0.7.4 renames salam.exe to salam.exe.old before
-        # this script runs. Put a copy back right away, so a download that is
-        # cut off leaves a working salam. The renamed file may be the running
-        # process, so it is copied, never moved.
-        if (!(Test-Path $current) -and (Test-Path $renamed)) {
-            Copy-Item $renamed $current -Force
-            Write-Info "restored $current"
+        catch {
+            Fail ("could not put back the version an interrupted update was replacing:`r`n" +
+                "       $($_.Exception.Message)`r`n" +
+                "       its files are kept in $BackupDir. Close anything using`r`n" +
+                "       $InstallDir and run the installer again")
         }
     }
-    catch {
-        Write-Warn "could not restore the previous installation: $($_.Exception.Message)"
+
+    # salam upgrade up to 0.7.4 renames salam.exe to salam.exe.old before
+    # this script runs. Put a copy back right away, so a download that is
+    # cut off leaves a working salam. The renamed file may be the running
+    # process, so it is copied, never moved.
+    if (!(Test-Path $current) -and (Test-Path $renamed)) {
+        $partial = "$current.restoring"
+
+        try {
+            Copy-Item $renamed $partial -Force
+            [IO.File]::Move($partial, $current)
+            Write-Info "restored $current"
+        }
+        catch {
+            Remove-Item $partial -Force -ErrorAction SilentlyContinue
+            Write-Warn "could not restore $current from $renamed"
+        }
     }
 }
 
@@ -1544,11 +1606,18 @@ function Install-Staged {
         catch {
             $why = $_.Exception.Message
 
-            Undo-Swap -InstallDir $InstallDir -BackupDir $BackupDir
-            Remove-Item $Marker -Force -ErrorAction SilentlyContinue
+            $state = "the previous version is still installed"
+
+            try {
+                Undo-Swap -InstallDir $InstallDir -BackupDir $BackupDir
+                Remove-Item $Marker -Force
+            }
+            catch {
+                $state = "the previous files are kept in $BackupDir and the next run puts them back"
+            }
 
             Fail ("could not replace $target ($why).`r`n" +
-                "       the previous version is still installed. Close any running salam.exe,`r`n" +
+                "       $state. Close any running salam.exe,`r`n" +
                 "       editors and terminals using it, and run the installer again")
         }
     }

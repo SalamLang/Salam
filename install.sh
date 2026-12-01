@@ -364,7 +364,7 @@ undo_swap() {
 
         _back="$INSTALL_DIR/$(basename "$_old")"
 
-        if [ -d "$_old" ]; then
+        if [ -d "$_old" ] || [ -d "$_back" ]; then
             rm -rf "$_back" || return 1
         fi
 
@@ -1049,6 +1049,12 @@ published_checksum() {
     return 2
 }
 
+need_sha_tool() {
+    die "could not compute the checksum of $ASSET, so it cannot be verified" \
+        "install sha256sum, shasum or openssl and run the installer again" \
+        "or set SALAM_SKIP_CHECKSUM=1 to install without verifying; nothing was changed"
+}
+
 mirror_archive_ok() {
     if [ -n "${SALAM_SKIP_CHECKSUM:-}" ]; then
         return 0
@@ -1077,8 +1083,7 @@ mirror_archive_ok() {
     fi
 
     if ! _got=$(sha256_of "$ARCHIVE") || [ -z "$_got" ]; then
-        warn "no sha256 tool found (sha256sum, shasum, openssl); the mirror copy was not verified"
-        return 0
+        need_sha_tool
     fi
 
     if [ "$_msum" != "$(printf '%s' "$_got" | tr 'A-F' 'a-f')" ]; then
@@ -1111,8 +1116,7 @@ check_archive() {
     fi
 
     if ! _got=$(sha256_of "$ARCHIVE") || [ -z "$_got" ]; then
-        warn "no sha256 tool found (sha256sum, shasum, openssl); the archive was not verified"
-        return 0
+        need_sha_tool
     fi
 
     _got=$(printf '%s' "$_got" | tr 'A-F' 'a-f')
@@ -1659,6 +1663,7 @@ if [ -n "$MIRROR_URL" ]; then
     fi
 
     MIRROR_MODE=1
+    ARCHIVE="$CACHE_DIR/$ASSET.mirror"
 
     if download_file "$MIRROR_URL" "$ARCHIVE" "$TOTAL"; then
         MIRROR_MODE=0
@@ -1684,6 +1689,7 @@ if [ -n "$MIRROR_URL" ]; then
 fi
 
 if [ "$ARCHIVE_FROM" != "mirror" ]; then
+    ARCHIVE="$CACHE_DIR/$ASSET"
     info "$URL"
 
     if [ "$TOTAL" -gt 0 ]; then
@@ -1848,7 +1854,7 @@ fi
         xattr -dr com.apple.quarantine "$STAGE_DIR" >/dev/null 2>&1 || true
     fi
 
-    if [ -n "$PREVIOUS" ]; then
+    if [ -e "$INSTALL_DIR/salam" ]; then
         info "checking that the new salam runs"
 
         if ! NEW_OUT=$("$STAGE_DIR/salam" version 2>&1); then
@@ -1856,13 +1862,10 @@ fi
                 "$NEW_OUT"
         fi
 
-        case "$NEW_OUT" in
-        *"$VERSION"*) ;;
-        *)
+        if ! printf '%s\n' "$NEW_OUT" | tr ' \t\015' '\n\n\n' | grep -qxF "$VERSION"; then
             die "the downloaded salam does not report version $VERSION; nothing was changed" \
                 "$NEW_OUT"
-            ;;
-        esac
+        fi
     fi
 
     put_in_place() {

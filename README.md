@@ -87,7 +87,7 @@ lack it:
 | Alpine          | `apk add build-base`          |
 | macOS           | `xcode-select --install`      |
 
-Options go after `sh -s --`, for example `... | sh -s -- --dir ./bin --version 0.7.1`.
+Options go after `sh -s --`, for example `... | sh -s -- --dir ./bin --version 0.7.3`.
 The shell installer takes `--dir DIR`, `--version X.Y.Z`, `--os NAME`,
 `--arch NAME`, `--platform NAME`, `--no-modify-path`, `--no-color` and `--help`;
 run it with `--help` for the full list.
@@ -133,21 +133,21 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubus
 > negotiate TLS independently of .NET.
 
 To pass options, run the fetched script as a script block instead of piping it -
-a bare `irm ... 0.7.1 | iex` does not work, since that "0.7.1" is parsed as an
+a bare `irm ... 0.7.3 | iex` does not work, since that "0.7.3" is parsed as an
 argument to `Invoke-RestMethod`, not to the installer:
 
 ```bat
-powershell -NoProfile -ExecutionPolicy Bypass -Command "& ([scriptblock]::Create((irm https://raw.githubusercontent.com/SalamLang/Salam/refs/heads/main/install.ps1))) --dir C:\Tools\Salam --version 0.7.1"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "& ([scriptblock]::Create((irm https://raw.githubusercontent.com/SalamLang/Salam/refs/heads/main/install.ps1))) --dir C:\Tools\Salam --version 0.7.3"
 ```
 
 Or set the matching environment variable first, in PowerShell with
-`$env:SALAM_VERSION = "0.7.1"` or in Command Prompt with
-`set SALAM_VERSION=0.7.1`, and then run the plain command above.
+`$env:SALAM_VERSION = "0.7.3"` or in Command Prompt with
+`set SALAM_VERSION=0.7.3`, and then run the plain command above.
 
 Or from `cmd.exe`:
 
 ```bat
-curl -fsSLo "%TEMP%\salam-install.bat" https://raw.githubusercontent.com/SalamLang/Salam/refs/heads/main/install.bat && "%TEMP%\salam-install.bat" --version 0.7.1
+curl -fsSLo "%TEMP%\salam-install.bat" https://raw.githubusercontent.com/SalamLang/Salam/refs/heads/main/install.bat && "%TEMP%\salam-install.bat" --version 0.7.3
 ```
 
 ## 🧩 Editor Support
@@ -472,7 +472,7 @@ To build the image yourself:
 
 ```sh
 docker build -t salam docker                                   # newest release
-docker build -t salam --build-arg SALAM_VERSION=0.7.1 docker   # a chosen release
+docker build -t salam --build-arg SALAM_VERSION=0.7.3 docker   # a chosen release
 ```
 
 [`docker/docker-compose.yml`](docker/docker-compose.yml) builds the same

@@ -353,6 +353,10 @@ progress_line() {
 }
 
 undo_swap() {
+    if [ -z "$BACKUP_DIR" ] || [ ! -d "$BACKUP_DIR" ]; then
+        return 0
+    fi
+
     for _old in "$BACKUP_DIR"/*; do
         if [ ! -e "$_old" ]; then
             continue
@@ -361,10 +365,10 @@ undo_swap() {
         _back="$INSTALL_DIR/$(basename "$_old")"
 
         if [ -d "$_old" ]; then
-            rm -rf "$_back"
+            rm -rf "$_back" || return 1
         fi
 
-        mv -f "$_old" "$_back"
+        mv -f "$_old" "$_back" || return 1
     done
 
     rm -f "$MARKER"
@@ -379,7 +383,7 @@ cleanup() {
 
     if [ "$SWAPPING" = 1 ]; then
         SWAPPING=0
-        undo_swap || true
+        undo_swap || warn "could not put everything back; run the installer again to finish that"
     fi
 
     if [ -n "$STAGE_DIR" ] && [ -d "$STAGE_DIR" ]; then
@@ -1020,8 +1024,15 @@ published_checksum() {
                         _unpublished=1
                     fi
                     ;;
+                fetch)
+                    if fetch -o /dev/null "$_src" 2>&1 | grep -qi 'not found'; then
+                        _unpublished=1
+                    fi
+                    ;;
                 *)
-                    _unpublished=1
+                    if ftp -V -o /dev/null "$_src" 2>&1 | grep -qiE '404|not found'; then
+                        _unpublished=1
+                    fi
                     ;;
                 esac
             fi
@@ -1036,6 +1047,45 @@ published_checksum() {
     done
 
     return 2
+}
+
+mirror_archive_ok() {
+    if [ -n "${SALAM_SKIP_CHECKSUM:-}" ]; then
+        return 0
+    fi
+
+    _msum=""
+
+    for _try in 1 2 3; do
+        MIRROR_MODE=1
+        _msum=$(fetch_to_stdout "$1.sha256" 2>/dev/null | awk 'NF {print $1; exit}' | tr 'A-F' 'a-f' || true)
+        MIRROR_MODE=0
+
+        if [ "${#_msum}" = 64 ]; then
+            break
+        fi
+
+        sleep "$_try"
+    done
+
+    case "$_msum" in
+    *[!0-9a-f]* | "") return 2 ;;
+    esac
+
+    if [ "${#_msum}" != 64 ]; then
+        return 2
+    fi
+
+    if ! _got=$(sha256_of "$ARCHIVE") || [ -z "$_got" ]; then
+        warn "no sha256 tool found (sha256sum, shasum, openssl); the mirror copy was not verified"
+        return 0
+    fi
+
+    if [ "$_msum" != "$(printf '%s' "$_got" | tr 'A-F' 'a-f')" ]; then
+        return 1
+    fi
+
+    info "sha256 verified: $_msum (mirror)"
 }
 
 check_archive() {
@@ -1395,7 +1445,12 @@ BACKUP_DIR="$INSTALL_DIR/.salam-old"
 MARKER="$BACKUP_DIR/.swapping"
 
 if [ -f "$MARKER" ]; then
-    undo_swap
+    if ! undo_swap; then
+        die "could not put back the version an interrupted update was replacing" \
+            "its files are kept in $BACKUP_DIR" \
+            "close anything using $INSTALL_DIR and run the installer again"
+    fi
+
     info "put back the version an interrupted update was replacing"
 fi
 
@@ -1611,11 +1666,13 @@ if [ -n "$MIRROR_URL" ]; then
         if ! is_zip "$ARCHIVE"; then
             warn "the mirror did not send a zip archive; trying GitHub instead"
             rm -f "$ARCHIVE"
-        elif check_archive; then
+        elif mirror_archive_ok "$MIRROR_URL"; then
             ARCHIVE_FROM="mirror"
-        else
+        elif [ "$?" = 1 ]; then
             warn "the mirror copy does not match its checksum; trying GitHub instead"
             rm -f "$ARCHIVE"
+        else
+            warn "the mirror sent no usable checksum; trying GitHub instead"
         fi
     else
         MIRROR_MODE=0
@@ -1816,7 +1873,9 @@ fi
                 mv "$_target" "$BACKUP_DIR/" || die "could not replace $_target"
             fi
         elif [ -e "$_target" ]; then
-            cp -p "$_target" "$BACKUP_DIR/" || die "could not back up $_target"
+            cp -p "$_target" "$BACKUP_DIR/.partial" &&
+                mv -f "$BACKUP_DIR/.partial" "$BACKUP_DIR/$(basename "$1")" ||
+                die "could not back up $_target"
         fi
 
         mv -f "$1" "$_target" || die "could not replace $_target" \

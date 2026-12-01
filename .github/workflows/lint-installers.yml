@@ -61,6 +61,23 @@ jobs:
           out=$(timeout 20 sh install.sh --dir "$RUNNER_TEMP/salam-y" --no-modify-path --no-color --os mac --arch arm64 2>&1 || true)
           printf '%s\n' "$out" | grep -q 'asset *macos-arm64'
 
+      - name: An older release upgrades, resuming a cut off download
+        run: |
+          set -eu
+          dir="$RUNNER_TEMP/salam-up"
+          sh install.sh --dir "$dir" --no-modify-path --version 0.7.3
+          mkdir -p "$dir/.salam-download"
+          zip=salam-0.7.4-linux-x86_64.zip
+          curl -fsSL -r 0-3000000 -o "$dir/.salam-download/$zip.mirror" \
+            "https://github.com/SalamLang/Salam/releases/download/v0.7.4/$zip"
+          SALAM_INSTALLER="$PWD/install.sh" "$dir/salam" upgrade 0.7.4 2>&1 | tee up.log
+          grep -q 'resuming after' up.log
+          "$dir/salam" version | grep -q 0.7.4
+          test -d "$dir/std"
+          test ! -e "$dir/.salam-new"
+          if sh install.sh --dir "$dir" --no-modify-path --version 0.0.0; then exit 1; fi
+          "$dir/salam" version | grep -q 0.7.4
+
   windows:
     name: install.ps1 and install.bat parse and honour the options
     runs-on: windows-2025
@@ -112,6 +129,71 @@ jobs:
           echo exit code %CODE3%
           if %CODE3% EQU 0 exit /b 1
           findstr /C:"32-bit ARM" o3.txt || exit /b 1
+
+      - name: install.bat on its own fetches a whole installer and installs
+        shell: cmd
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          SALAM_NO_PAUSE: "1"
+        run: |
+          mkdir "%RUNNER_TEMP%\lone"
+          copy install.bat "%RUNNER_TEMP%\lone\"
+          call "%RUNNER_TEMP%\lone\install.bat" --version 0.7.4 --dir "%RUNNER_TEMP%\salam-bat" --no-modify-path > bat.txt 2>&1
+          set CODE=%ERRORLEVEL%
+          type bat.txt
+          if %CODE% NEQ 0 exit /b 1
+          findstr /C:"downloading install.ps1" bat.txt || exit /b 1
+          "%RUNNER_TEMP%\salam-bat\salam.exe" version || exit /b 1
+
+      - name: A failed update puts salam.exe back
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $dir = Join-Path $env:RUNNER_TEMP 'salam-interrupted'
+          New-Item -ItemType Directory -Path $dir -Force | Out-Null
+          Set-Content -Path (Join-Path $dir 'salam.exe.old') -Value 'previous'
+          & powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 --version 0.0.0 --dir $dir --no-modify-path 2>&1 | Out-String | Write-Host
+          if ($LASTEXITCODE -eq 0) { exit 1 }
+          if (!(Test-Path (Join-Path $dir 'salam.exe'))) { exit 1 }
+          $old = Join-Path $dir '.salam-old'
+          New-Item -ItemType Directory -Path $old -Force | Out-Null
+          Set-Content -Path (Join-Path $old '.swapping') -Value 'swapping'
+          Set-Content -Path (Join-Path $old 'salam.exe') -Value 'before the swap'
+          Set-Content -Path (Join-Path $dir 'salam.exe') -Value 'half swapped'
+          & powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 --version 0.0.0 --dir $dir --no-modify-path 2>&1 | Out-String | Write-Host
+          if ((Get-Content (Join-Path $dir 'salam.exe')) -ne 'before the swap') { exit 1 }
+          if (Test-Path (Join-Path $old '.swapping')) { exit 1 }
+          exit 0
+
+      - name: An older release upgrades, resuming a cut off download
+        shell: powershell
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $dir = Join-Path $env:RUNNER_TEMP 'salam-up'
+          $installer = (Resolve-Path .\install.ps1).Path
+          & powershell -NoProfile -ExecutionPolicy Bypass -File $installer --version 0.7.3 --dir $dir --no-modify-path 2>&1 | Out-String | Write-Host
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $cache = Join-Path $dir '.salam-download'
+          New-Item -ItemType Directory -Path $cache -Force | Out-Null
+          $zip = 'salam-0.7.4-windows-x86_64.zip'
+          & curl.exe -fsSL -r 0-3000000 -o (Join-Path $cache "$zip.mirror") "https://github.com/SalamLang/Salam/releases/download/v0.7.4/$zip"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $env:SALAM_INSTALLER = $installer
+          $log = (& (Join-Path $dir 'salam.exe') upgrade 0.7.4 2>&1 | Out-String)
+          $code = $LASTEXITCODE
+          Write-Host $log
+          if ($code -ne 0) { exit 1 }
+          if ($log -notmatch 'resuming after') { exit 1 }
+          $version = (& (Join-Path $dir 'salam.exe') version | Out-String)
+          if ($version -notmatch '0\.7\.4') { exit 1 }
+          if (!(Test-Path (Join-Path $dir 'std'))) { exit 1 }
+          if (Test-Path (Join-Path $dir '.salam-new')) { exit 1 }
+          & powershell -NoProfile -ExecutionPolicy Bypass -File $installer --version 0.0.0 --dir $dir --no-modify-path 2>&1 | Out-String | Write-Host
+          if ($LASTEXITCODE -eq 0) { exit 1 }
+          & (Join-Path $dir 'salam.exe') version
+          if ($LASTEXITCODE -ne 0) { exit 1 }
 
       - name: Install the 32-bit build and run it
         shell: powershell

@@ -94,7 +94,7 @@ if ($null -ne $env:SALAM_CDN_TIMEOUT -and "$env:SALAM_CDN_TIMEOUT" -match "^[1-9
 
 $script:MirrorMode = $false
 $script:MirrorWhy = ""
-$script:ArchiveFrom = "github"
+$script:VerifiedArchive = ""
 
 # Download methods, best first. A method that fails on transport (rather
 # than on a missing file) gets dropped for the rest of the run, so the
@@ -486,8 +486,15 @@ function Invoke-NetDownload {
     param(
         [string]$Url,
         [string]$Destination,
-        [bool]$ShowProgress
+        [bool]$ShowProgress,
+        [bool]$Resume
     )
+
+    $existing = [long]0
+
+    if ($Resume -and (Test-Path $Destination)) {
+        $existing = (Get-Item $Destination).Length
+    }
 
     $request = $null
     $response = $null
@@ -500,6 +507,10 @@ function Invoke-NetDownload {
         $request.AllowAutoRedirect = $true
         $request.UserAgent = $UserAgent
         $request.Timeout = 60000
+
+        if ($existing -gt 0 -and $existing -lt [int]::MaxValue) {
+            $request.AddRange([int]$existing)
+        }
 
         if ($script:MirrorMode) {
             $request.Timeout = $CdnTimeout * 1000
@@ -544,6 +555,10 @@ function Invoke-NetDownload {
                 return "notfound"
             }
 
+            if ($status -eq 416) {
+                return "complete"
+            }
+
             return "error: HTTP $status"
         }
 
@@ -556,9 +571,28 @@ function Invoke-NetDownload {
     try {
         $inStream = $response.GetResponseStream()
 
+        $mode = [System.IO.FileMode]::Create
+        $base = [long]0
+
+        $full = [long]0
+
+        if ($existing -gt 0 -and [int]$response.StatusCode -eq 206) {
+            $mode = [System.IO.FileMode]::Append
+            $base = $existing
+            $range = "$($response.Headers['Content-Range'])"
+
+            if ($range -match "bytes\s+(\d+)-\d+/(\d+)") {
+                if ([long]$matches[1] -ne $existing) {
+                    return "error: the server resumed at the wrong position"
+                }
+
+                $full = [long]$matches[2]
+            }
+        }
+
         $output = New-Object System.IO.FileStream(
             $Destination,
-            [System.IO.FileMode]::Create,
+            $mode,
             [System.IO.FileAccess]::Write,
             [System.IO.FileShare]::None)
 
@@ -567,9 +601,16 @@ function Invoke-NetDownload {
         if ($total -lt 0) {
             $total = 0
         }
+        else {
+            $total = $total + $base
+        }
+
+        if ($full -gt 0) {
+            $total = $full
+        }
 
         $buffer = New-Object byte[] 65536
-        $done = [long]0
+        $done = $base
         $start = [DateTime]::UtcNow
         $lastPaint = [DateTime]::UtcNow
         $lastPercent = -1
@@ -611,6 +652,10 @@ function Invoke-NetDownload {
         if ($ShowProgress) {
             Write-Status (Format-ProgressLine -Done $done -Total $total -Start $start)
             Write-StatusEnd
+        }
+
+        if ($total -gt 0 -and $done -lt $total) {
+            return "error: the connection closed after $done of $total bytes"
         }
 
         return "ok"
@@ -901,43 +946,167 @@ function Get-MirrorText {
     return $text
 }
 
-function Confirm-MirrorArchive {
+function Save-Resumable {
+    param(
+        [string]$Url,
+        [string]$Destination
+    )
+
+    $mirror = Get-MirrorUrl $Url
+    $sources = @()
+
+    if ($mirror -ne "") {
+        $sources += $mirror
+    }
+
+    $sources += $Url
+    $stalls = 0
+    $mirrorPart = $Destination + ".mirror"
+
+    while ($stalls -lt 4) {
+        $roundStart = (Get-FileLength $Destination) + (Get-FileLength $mirrorPart)
+        $missing = 0
+
+        foreach ($source in $sources) {
+            $fromMirror = ($source -eq $mirror)
+
+            Write-Info $source
+
+            $part = $Destination
+
+            if ($fromMirror) {
+                $part = $mirrorPart
+            }
+
+            while ($true) {
+                $before = Get-FileLength $part
+
+                if ($before -gt 0) {
+                    Write-Info ("resuming after " + (Format-Size $before))
+                }
+
+                $script:MirrorMode = $fromMirror
+
+                try {
+                    $result = Invoke-NetDownload -Url $source -Destination $part `
+                        -ShowProgress $true -Resume $true
+                }
+                finally {
+                    $script:MirrorMode = $false
+                }
+
+                if ($result -eq "ok" -or $result -eq "complete") {
+                    if (Test-ZipFile $part) {
+                        if (!$fromMirror) {
+                            return "ok"
+                        }
+
+                        $check = Test-MirrorCopy -Path $part -MirrorUrl $source
+
+                        if ($check -eq "ok") {
+                            Move-Item $part $Destination -Force
+                            $script:VerifiedArchive = $Destination
+
+                            return "ok"
+                        }
+
+                        if ($check -eq "unavailable") {
+                            Write-Warn "the mirror sent no usable checksum; trying GitHub"
+                            break
+                        }
+
+                        Write-Warn "the mirror copy does not match its checksum; trying GitHub"
+                    }
+                    else {
+                        Write-Warn "that is not a zip archive; starting this download again"
+                    }
+
+                    Remove-Item $part -Force -ErrorAction SilentlyContinue
+                    break
+                }
+
+                if ($result -eq "notfound") {
+                    $missing = $missing + 1
+                    break
+                }
+
+                Write-Warn ("$result" -replace "^error: ", "")
+
+                if ((Get-FileLength $part) -le $before) {
+                    break
+                }
+            }
+        }
+
+        if ($missing -eq $sources.Count) {
+            return "notfound"
+        }
+
+        if (((Get-FileLength $Destination) + (Get-FileLength $mirrorPart)) -gt $roundStart) {
+            $stalls = 0
+        }
+        else {
+            $stalls = $stalls + 1
+            Start-Sleep -Seconds (2 * $stalls)
+        }
+    }
+
+    return "failed"
+}
+
+function Test-MirrorCopy {
     param([string]$Path, [string]$MirrorUrl)
 
-    $size = (Get-Item $Path).Length
-
-    if ($size -lt 1024 -or !(Test-ZipFile $Path)) {
-        $script:MirrorWhy = "the mirror did not send a zip archive"
-        return $false
-    }
-
     if ($env:SALAM_SKIP_CHECKSUM) {
-        return $true
+        return "ok"
     }
 
-    $text = Get-MirrorText -Url ($MirrorUrl + ".sha256")
-    $want = ""
+    # Asked of the mirror itself: GitHub may be unreachable from here.
+    $temp = Join-Path $script:WorkDir "mirror-checksum.txt"
 
-    if ($text) {
-        $parts = $text.Trim() -split "\s+"
-        $want = $parts[0].ToLower()
+    foreach ($attempt in 1..3) {
+        Remove-Item $temp -Force -ErrorAction SilentlyContinue
+
+        $script:MirrorMode = $true
+
+        try {
+            $result = Invoke-NetDownload -Url ($MirrorUrl + ".sha256") -Destination $temp `
+                -ShowProgress $false -Resume $false
+        }
+        finally {
+            $script:MirrorMode = $false
+        }
+
+        if ($result -eq "ok") {
+            $parts = [IO.File]::ReadAllText($temp).Trim() -split "\s+"
+            $want = $parts[0].ToLower()
+
+            if ($want -match "^[0-9a-f]{64}$") {
+                if ((Get-Sha256Hex -Path $Path) -ne $want) {
+                    return "mismatch"
+                }
+
+                $script:VerifiedArchive = $Path
+                Write-Info "sha256 verified: $want (mirror)"
+
+                return "ok"
+            }
+        }
+
+        Start-Sleep -Seconds $attempt
     }
 
-    if ($want -notmatch "^[0-9a-f]{64}$") {
-        $script:MirrorWhy = "the mirror publishes no usable checksum for this file"
-        return $false
+    return "unavailable"
+}
+
+function Get-FileLength {
+    param([string]$Path)
+
+    if (Test-Path $Path) {
+        return (Get-Item $Path).Length
     }
 
-    $got = Get-Sha256Hex -Path $Path
-
-    if ($got -ne $want) {
-        $script:MirrorWhy = "the mirror copy does not match its checksum"
-        return $false
-    }
-
-    Write-Info "sha256 verified: $got (mirror)"
-
-    return $true
+    return [long]0
 }
 
 function Save-Release {
@@ -946,31 +1115,35 @@ function Save-Release {
         [string]$Destination
     )
 
-    $script:ArchiveFrom = "github"
+    if (@($script:Methods) -contains "net") {
+        $result = Save-Resumable -Url $Url -Destination $Destination
 
-    $mirror = Get-MirrorUrl $Url
-
-    if ($mirror -ne "") {
-        Write-Info "mirror: $mirror"
-
-        if (Save-MirrorUrl -Url $mirror -Destination $Destination -ShowProgress $true) {
-            if (Confirm-MirrorArchive -Path $Destination -MirrorUrl $mirror) {
-                $script:ArchiveFrom = "mirror"
-
-                return $true
-            }
+        if ($result -eq "ok") {
+            return $true
         }
 
-        Write-Warn ($script:MirrorWhy + "; trying GitHub instead")
+        if ($result -eq "notfound") {
+            return $false
+        }
 
-        if (Test-Path $Destination) {
-            Remove-Item $Destination -Force -ErrorAction SilentlyContinue
+        if ((Test-Path $Destination) -or (Test-Path ($Destination + ".mirror"))) {
+            Write-Info "the part downloaded so far is kept; running the installer again resumes it"
+        }
+
+        if (@($script:Methods).Count -lt 2) {
+            return $false
         }
     }
 
-    Write-Info $Url
+    $other = $Destination + ".other"
 
-    return (Save-Url -Url $Url -Destination $Destination -ShowProgress $true -Quiet $false)
+    if (!(Save-Url -Url $Url -Destination $other -ShowProgress $true -Quiet $false)) {
+        return $false
+    }
+
+    Move-Item $other $Destination -Force
+
+    return $true
 }
 
 function Get-UrlText {
@@ -1214,38 +1387,104 @@ function Get-Sha256Hex {
     return $hex.ToString()
 }
 
+function Get-PublishedChecksum {
+    param([string]$Url)
+
+    $sources = @($Url + ".sha256")
+    $mirror = Get-MirrorUrl $Url
+
+    if ($mirror -ne "") {
+        $sources += $mirror + ".sha256"
+    }
+
+    $temp = Join-Path $script:WorkDir "checksum.txt"
+
+    foreach ($attempt in 1..5) {
+        $unpublished = $false
+
+        foreach ($source in $sources) {
+            foreach ($method in @($script:Methods)) {
+                Remove-Item $temp -Force -ErrorAction SilentlyContinue
+
+                if ($method -eq "net") {
+                    $script:MirrorMode = ($source -ne $sources[0])
+
+                    try {
+                        $result = Invoke-NetDownload -Url $source -Destination $temp `
+                            -ShowProgress $false -Resume $false
+                    }
+                    finally {
+                        $script:MirrorMode = $false
+                    }
+                }
+                elseif ($method -eq "bits") {
+                    $result = Invoke-BitsDownload -Url $source -Destination $temp
+                }
+                else {
+                    $result = Invoke-CertUtilDownload -Url $source -Destination $temp
+                }
+
+                if ($result -eq "ok") {
+                    $parts = [IO.File]::ReadAllText($temp).Trim() -split "\s+"
+                    $want = $parts[0].ToLower()
+
+                    if ($want -match "^[0-9a-f]{64}$") {
+                        return $want
+                    }
+                }
+                elseif ($result -eq "notfound") {
+                    if ($source -eq $sources[0]) {
+                        $unpublished = $true
+                    }
+
+                    break
+                }
+            }
+        }
+
+        if ($unpublished) {
+            return "none"
+        }
+
+        Start-Sleep -Seconds $attempt
+    }
+
+    return ""
+}
+
 function Confirm-ArchiveChecksum {
     param([string]$Path, [string]$Url, [string]$Name)
-
-    if ($script:ArchiveFrom -eq "mirror") {
-        return
-    }
 
     if ($env:SALAM_SKIP_CHECKSUM) {
         Write-Warn "SALAM_SKIP_CHECKSUM is set; the archive was not verified"
         return
     }
 
-    $text = Get-UrlText -Url ($Url + ".sha256")
-    $want = ""
-
-    if ($text) {
-        $parts = $text.Trim() -split "\s+"
-        $want = $parts[0].ToLower()
+    if ($script:VerifiedArchive -eq $Path) {
+        return
     }
 
-    if ($want -notmatch "^[0-9a-f]{64}$") {
+    $want = Get-PublishedChecksum -Url $Url
+
+    if ($want -eq "none") {
         Write-Warn "no checksum is published for $Name; the archive was not verified"
         return
+    }
+
+    if ($want -eq "") {
+        Fail ("could not download the checksum of $Name, so it cannot be verified.`r`n" +
+            "       nothing was changed; run the installer again, the download is kept")
     }
 
     $got = Get-Sha256Hex -Path $Path
 
     if ($got -ne $want) {
+        Remove-Item $Path -Force -ErrorAction SilentlyContinue
+
         Fail ("the checksum of $Name does not match the published one.`r`n" +
             "       expected $want`r`n" +
             "       got      $got`r`n" +
-            "       the download is corrupt or was replaced on the way; nothing was installed")
+            "       the download is corrupt or was replaced on the way; nothing was changed")
     }
 
     Write-Info "sha256 verified: $got"
@@ -1254,6 +1493,170 @@ function Confirm-ArchiveChecksum {
 # ---------------------------------------------------------------------
 # Extraction
 # ---------------------------------------------------------------------
+
+function Move-Entry {
+    param([string]$From, [string]$To)
+
+    # Antivirus scanners hold freshly written files open for a moment.
+    foreach ($attempt in 1..10) {
+        try {
+            if (Test-Path $From -PathType Container) {
+                [IO.Directory]::Move($From, $To)
+            }
+            else {
+                [IO.File]::Move($From, $To)
+            }
+
+            return
+        }
+        catch {
+            if ($attempt -eq 10) {
+                throw
+            }
+
+            Start-Sleep -Milliseconds 500
+        }
+    }
+}
+
+function Undo-Swap {
+    param([string]$InstallDir, [string]$BackupDir)
+
+    foreach ($entry in @(Get-ChildItem -Path $BackupDir -Force)) {
+        if ($entry.Name -eq ".swapping" -or $entry.Name -like "*.stale-*") {
+            continue
+        }
+
+        $target = Join-Path $InstallDir $entry.Name
+
+        if (Test-Path $target) {
+            Move-Entry $target (Join-Path $BackupDir ($entry.Name + ".stale-" + [Guid]::NewGuid().ToString("N")))
+        }
+
+        Move-Entry $entry.FullName $target
+    }
+}
+
+function Restore-Installation {
+    param([string]$InstallDir, [string]$BackupDir, [string]$Marker)
+
+    $current = Join-Path $InstallDir "salam.exe"
+    $renamed = "$current.old"
+
+    # Going on after a failed restore would delete the only good copies.
+    if (Test-Path $Marker) {
+        try {
+            Undo-Swap -InstallDir $InstallDir -BackupDir $BackupDir
+            Remove-Item $Marker -Force
+            Write-Info "put back the version an interrupted update was replacing"
+        }
+        catch {
+            Fail ("could not put back the version an interrupted update was replacing:`r`n" +
+                "       $($_.Exception.Message)`r`n" +
+                "       its files are kept in $BackupDir. Close anything using`r`n" +
+                "       $InstallDir and run the installer again")
+        }
+    }
+
+    # salam upgrade up to 0.7.4 renames salam.exe to salam.exe.old before
+    # this script runs. Put a copy back right away, so a download that is
+    # cut off leaves a working salam. The renamed file may be the running
+    # process, so it is copied, never moved.
+    if (!(Test-Path $current) -and (Test-Path $renamed)) {
+        $partial = "$current.restoring"
+
+        try {
+            Copy-Item $renamed $partial -Force
+            [IO.File]::Move($partial, $current)
+            Write-Info "restored $current"
+        }
+        catch {
+            Remove-Item $partial -Force -ErrorAction SilentlyContinue
+            Write-Warn "could not restore $current from $renamed"
+        }
+    }
+}
+
+function Test-NewCompiler {
+    param([string]$Exe, [string]$Version)
+
+    Write-Info "checking that the new salam.exe runs"
+
+    $output = ""
+    $code = 1
+
+    try {
+        $ErrorActionPreference = "Continue"
+        $output = (& $Exe version 2>&1 | Out-String)
+        $code = $LASTEXITCODE
+    }
+    catch {
+        $output = $_.Exception.Message
+    }
+
+    $wanted = "(?m)(^|\s)" + [regex]::Escape($Version) + "(\s|$)"
+
+    if ($code -ne 0 -or $output -notmatch $wanted) {
+        Fail ("the downloaded salam.exe did not run as version $Version.`r`n" +
+            "       nothing was changed. It said: " + ("$output".Trim() -split "`n")[0])
+    }
+}
+
+function Install-Staged {
+    param([string]$InstallDir, [string]$StageDir, [string]$BackupDir, [string]$Marker)
+
+    Remove-Item $BackupDir -Recurse -Force -ErrorAction SilentlyContinue
+
+    $null = New-Item -ItemType Directory -Path $BackupDir -Force
+
+    $staged = @(Get-ChildItem -Path $StageDir -Force)
+    $ordered = @($staged | Where-Object { $_.PSIsContainer })
+    $ordered += @($staged | Where-Object { !$_.PSIsContainer -and $_.Name -ine "salam.exe" })
+    $ordered += @($staged | Where-Object { $_.Name -ieq "salam.exe" })
+
+    [IO.File]::WriteAllText($Marker, "swapping")
+
+    foreach ($entry in $ordered) {
+        $target = Join-Path $InstallDir $entry.Name
+
+        try {
+            if (Test-Path $target) {
+                $backup = Join-Path $BackupDir $entry.Name
+
+                # A running salam.exe left from an earlier update cannot be
+                # deleted, so move this backup beside it under another name.
+                if (Test-Path $backup) {
+                    Move-Entry $backup ($backup + ".stale-" + [Guid]::NewGuid().ToString("N"))
+                }
+
+                Move-Entry $target $backup
+            }
+
+            Move-Entry $entry.FullName $target
+        }
+        catch {
+            $why = $_.Exception.Message
+
+            $state = "the previous version is still installed"
+
+            try {
+                Undo-Swap -InstallDir $InstallDir -BackupDir $BackupDir
+                Remove-Item $Marker -Force
+            }
+            catch {
+                $state = "the previous files are kept in $BackupDir and the next run puts them back"
+            }
+
+            Fail ("could not replace $target ($why).`r`n" +
+                "       $state. Close any running salam.exe,`r`n" +
+                "       editors and terminals using it, and run the installer again")
+        }
+    }
+
+    Remove-Item $Marker -Force
+    Remove-Item $StageDir -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item $BackupDir -Recurse -Force -ErrorAction SilentlyContinue
+}
 
 function Expand-ZipArchive {
     param(
@@ -1778,14 +2181,22 @@ if ($null -eq $tempRoot -or "$tempRoot".Trim() -eq "") {
     $tempRoot = $homeDir
 }
 
+$stageDir = Join-Path $InstallDir ".salam-new"
+$backupDir = Join-Path $InstallDir ".salam-old"
+$cacheDir = Join-Path $InstallDir ".salam-download"
+$swapMarker = Join-Path $backupDir ".swapping"
+
+Restore-Installation -InstallDir $InstallDir -BackupDir $backupDir -Marker $swapMarker
+
 $script:WorkDir = Join-Path $tempRoot `
     ("salam-install-" + [Guid]::NewGuid().ToString("N"))
 
-$archive = Join-Path $script:WorkDir "salam.zip"
+$archive = ""
 $extractDir = Join-Path $script:WorkDir "extracted"
 
 try {
     $null = New-Item -ItemType Directory -Path $script:WorkDir -Force
+    $null = New-Item -ItemType Directory -Path $cacheDir -Force
 
     Write-Step "Choosing the release to install"
 
@@ -1814,6 +2225,7 @@ try {
         foreach ($name in $platformNames) {
             $asset = "salam-$Version-$name.zip"
             $url = "https://github.com/$Repo/releases/download/v$Version/$asset"
+            $archive = Join-Path $cacheDir $asset
 
             if (Save-Release -Url $url -Destination $archive) {
                 $downloaded = $true
@@ -1865,6 +2277,7 @@ try {
             foreach ($name in $platformNames) {
                 $asset = "salam-$candidate-$name.zip"
                 $url = "https://github.com/$Repo/releases/download/$tag/$asset"
+                $archive = Join-Path $cacheDir $asset
 
                 if (Save-Release -Url $url -Destination $archive) {
                     $Version = $candidate
@@ -1895,6 +2308,7 @@ try {
     $size = (Get-Item $archive).Length
 
     if ($size -lt 1024 -or !(Test-ZipFile $archive)) {
+        Remove-Item $archive -Force -ErrorAction SilentlyContinue
         Fail "the downloaded file is not a zip archive - try again"
     }
 
@@ -1926,13 +2340,16 @@ try {
 
     # Everything ships side by side on purpose: salam.exe locates its
     # std\ library and the bundled tcc\ toolchain relative to its own
-    # path, so installing the bare exe leaves every "import os" failing
-    # with "standard library package not found". Copying the whole
-    # bundle also keeps this script working when a release starts
-    # shipping something new next to the compiler.
-    foreach ($entry in @(Get-ChildItem -Path $bundle -Force)) {
-        $target = Join-Path $InstallDir $entry.Name
+    # path, so the whole bundle is installed. It is first copied next to
+    # the current installation and tried out there; only then is each
+    # entry renamed into place, salam.exe last.
+    Remove-Item $stageDir -Recurse -Force -ErrorAction SilentlyContinue
 
+    $null = New-Item -ItemType Directory -Path $stageDir -Force
+
+    $entries = @(Get-ChildItem -Path $bundle -Force)
+
+    foreach ($entry in $entries) {
         $label = $entry.Name
 
         if ($entry.PSIsContainer) {
@@ -1945,33 +2362,24 @@ try {
         Write-Info "copying $label"
 
         try {
-            if ($entry.PSIsContainer) {
-                if (Test-Path $target) {
-                    # Replace wholesale: an upgrade must not leave a
-                    # previous version's std\ modules lying around.
-                    Remove-Item $target -Recurse -Force
-                }
-
-                Copy-Item $entry.FullName $target -Recurse -Force
-            }
-            else {
-                Copy-Item $entry.FullName $target -Force
-            }
+            Copy-Item $entry.FullName (Join-Path $stageDir $entry.Name) -Recurse -Force
         }
         catch {
-            if ($entry.Name -ieq "salam.exe") {
-                Fail ("could not write $target - " +
-                    "close any running salam.exe (and any terminal using it) " +
-                    "and run the installer again")
-            }
-
-            Write-Warn "could not copy $($entry.Name): $($_.Exception.Message)"
+            Fail ("could not copy $($entry.Name): $($_.Exception.Message)`r`n" +
+                "       nothing was changed; check the free disk space and run the installer again")
         }
     }
 
-    if (!(Test-Path (Join-Path $InstallDir "std"))) {
-        Write-Warn "no std\ directory in this release - imports will not resolve"
+    $mustRun = (Test-Path (Join-Path $InstallDir "salam.exe")) -or ($chosen -eq "")
+
+    if ($mustRun) {
+        Test-NewCompiler -Exe (Join-Path $stageDir "salam.exe") -Version $Version
     }
+
+    Install-Staged -InstallDir $InstallDir -StageDir $stageDir `
+        -BackupDir $backupDir -Marker $swapMarker
+
+    Remove-Item $cacheDir -Recurse -Force -ErrorAction SilentlyContinue
 
     $receiptLines = @(
         "channel=release",

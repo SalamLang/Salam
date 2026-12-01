@@ -3,7 +3,8 @@ rem Salam installer for Windows.
 rem
 rem This file is only a launcher: install.ps1 does the real work. When
 rem install.ps1 is not sitting next to it - the usual case, someone
-rem downloaded install.bat on its own - it is fetched first.
+rem downloaded install.bat on its own - it is fetched first, from GitHub
+rem or from the mirror, retried, and used only when it arrived whole.
 rem
 rem Usage:
 rem   install.bat
@@ -24,6 +25,8 @@ rem   SALAM_ARCH           same as --arch (x86_64, i686, arm64)
 rem   SALAM_PLATFORM       same as --platform (exact release asset)
 rem   SALAM_NO_MODIFY_PATH set to 1 to leave PATH alone
 rem   SALAM_NO_PAUSE       set to 1 to never wait for a key at the end
+rem   SALAM_CDN            mirror used when GitHub fails, "off" to disable
+rem   SALAM_NO_CDN         set to 1 to never use the mirror
 rem
 rem Written without goto, labels or delayed expansion on purpose, so it
 rem behaves the same from cmd.exe, from a double click, from PowerShell
@@ -75,7 +78,7 @@ if defined SALAM_HELP (
     echo.
     echo   Environment:
     echo     SALAM_INSTALL_DIR, SALAM_VERSION, SALAM_OS, SALAM_ARCH, SALAM_PLATFORM,
-    echo     SALAM_NO_MODIFY_PATH, SALAM_NO_PAUSE
+    echo     SALAM_NO_MODIFY_PATH, SALAM_NO_PAUSE, SALAM_CDN, SALAM_NO_CDN
     echo.
     echo   This launcher runs install.ps1, downloading it first when it is
     echo   not next to this file. Releases: %SALAM_RELEASES%
@@ -133,23 +136,37 @@ set "SALAM_PS1_TEMP="
 if not exist "%SALAM_PS1%" set "SALAM_PS1_TEMP=%TEMP%\salam-install-%RANDOM%%RANDOM%.ps1"
 if defined SALAM_PS1_TEMP set "SALAM_PS1=%SALAM_PS1_TEMP%"
 
+set "SALAM_MIRROR=https://cdn.salamlang.ir"
+if defined SALAM_CDN set "SALAM_MIRROR=%SALAM_CDN%"
+if defined SALAM_NO_CDN if not "%SALAM_NO_CDN%"=="0" set "SALAM_MIRROR=off"
+set "SALAM_MIRROR_URL="
+if /i "%SALAM_MIRROR:~0,8%"=="https://" set "SALAM_MIRROR_URL=%SALAM_MIRROR%/install.ps1"
+if /i "%SALAM_MIRROR:~0,17%"=="http://127.0.0.1:" set "SALAM_MIRROR_URL=%SALAM_MIRROR%/install.ps1"
+
 if not defined SALAM_PS1_TEMP echo       installer  : using the install.ps1 next to this file
 if defined SALAM_PS1_TEMP echo       installer  : downloading install.ps1 from raw.githubusercontent.com
+if defined SALAM_PS1_TEMP if defined SALAM_MIRROR_URL echo       installer  : with %SALAM_MIRROR_URL% as the fallback
 
 rem TLS 1.2 has been mandatory on github.com since 2018, and .NET only
 rem picks it by default from 4.7 on. The literal 3072 is Tls12: naming
 rem the enum member instead would break on the older runtimes this has
-rem to keep working with.
-if defined SALAM_PS1_TEMP "%SALAM_PS%" -NoProfile -ExecutionPolicy Bypass -Command "try { [Net.ServicePointManager]::SecurityProtocol = 3072 -bor 768 -bor 192 } catch { }; (New-Object Net.WebClient).DownloadFile('%SALAM_PS1_URL%', '%SALAM_PS1%')" >nul 2>nul
+rem to keep working with. A copy is kept only when it starts as the
+rem installer and reaches its final "exit 0": a connection that drops
+rem half way must never leave a script that gets run.
+if defined SALAM_PS1_TEMP "%SALAM_PS%" -NoProfile -ExecutionPolicy Bypass -Command "try { [Net.ServicePointManager]::SecurityProtocol = 3072 -bor 768 -bor 192 } catch { }; $urls = @('%SALAM_PS1_URL%'); if ('%SALAM_MIRROR_URL%') { $urls += '%SALAM_MIRROR_URL%' }; foreach ($try in 1..4) { foreach ($url in $urls) { try { (New-Object Net.WebClient).DownloadFile($url, '%SALAM_PS1%'); $text = [IO.File]::ReadAllText('%SALAM_PS1%'); if ($text.StartsWith('# Salam installer for Windows.') -and $text -match '(?m)^exit 0') { exit 0 } } catch { }; Remove-Item -LiteralPath '%SALAM_PS1%' -ErrorAction SilentlyContinue }; Start-Sleep -Seconds $try }; exit 1" >nul 2>nul
 
 rem certutil goes through WinHTTP, so it still works where PowerShell is
 rem too old to negotiate TLS 1.2 at all - the stock Windows 7 case.
 if defined SALAM_PS1_TEMP if not exist "%SALAM_PS1%" echo       installer  : PowerShell could not fetch it, trying certutil
 if defined SALAM_PS1_TEMP if not exist "%SALAM_PS1%" certutil -urlcache -split -f "%SALAM_PS1_URL%" "%SALAM_PS1%" >nul 2>nul
+if defined SALAM_PS1_TEMP if exist "%SALAM_PS1%" findstr /r /c:"^exit 0" "%SALAM_PS1%" >nul 2>nul || del /f /q "%SALAM_PS1%" >nul 2>nul
+if defined SALAM_PS1_TEMP if defined SALAM_MIRROR_URL if not exist "%SALAM_PS1%" certutil -urlcache -split -f "%SALAM_MIRROR_URL%" "%SALAM_PS1%" >nul 2>nul
+if defined SALAM_PS1_TEMP if exist "%SALAM_PS1%" findstr /r /c:"^exit 0" "%SALAM_PS1%" >nul 2>nul || del /f /q "%SALAM_PS1%" >nul 2>nul
 
 rem The URL cache keeps a copy of everything it fetches; drop it so a
 rem later run cannot silently reuse a stale script.
-if defined SALAM_PS1_TEMP if exist "%SALAM_PS1%" certutil -urlcache -f "%SALAM_PS1_URL%" delete >nul 2>nul
+if defined SALAM_PS1_TEMP certutil -urlcache -f "%SALAM_PS1_URL%" delete >nul 2>nul
+if defined SALAM_PS1_TEMP if defined SALAM_MIRROR_URL certutil -urlcache -f "%SALAM_MIRROR_URL%" delete >nul 2>nul
 
 rem A captive portal or a proxy error page arrives as a perfectly real
 rem file, so check that what landed is the script we asked for. Only the
@@ -167,6 +184,8 @@ if not defined SALAM_PS1_OK (
     echo.
     echo   error: could not fetch a usable installer script from
     echo          %SALAM_PS1_URL%
+    echo.
+    echo   Nothing was changed. Run this file again to retry.
     echo.
     echo   Check your internet connection and any proxy settings. If this
     echo   machine sits behind a filtering proxy, download a release

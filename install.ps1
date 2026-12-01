@@ -574,9 +574,20 @@ function Invoke-NetDownload {
         $mode = [System.IO.FileMode]::Create
         $base = [long]0
 
+        $full = [long]0
+
         if ($existing -gt 0 -and [int]$response.StatusCode -eq 206) {
             $mode = [System.IO.FileMode]::Append
             $base = $existing
+            $range = "$($response.Headers['Content-Range'])"
+
+            if ($range -match "bytes\s+(\d+)-\d+/(\d+)") {
+                if ([long]$matches[1] -ne $existing) {
+                    return "error: the server resumed at the wrong position"
+                }
+
+                $full = [long]$matches[2]
+            }
         }
 
         $output = New-Object System.IO.FileStream(
@@ -592,6 +603,10 @@ function Invoke-NetDownload {
         }
         else {
             $total = $total + $base
+        }
+
+        if ($full -gt 0) {
+            $total = $full
         }
 
         $buffer = New-Object byte[] 65536
@@ -946,9 +961,10 @@ function Save-Resumable {
 
     $sources += $Url
     $stalls = 0
+    $mirrorPart = $Destination + ".mirror"
 
     while ($stalls -lt 4) {
-        $roundStart = Get-FileLength $Destination
+        $roundStart = (Get-FileLength $Destination) + (Get-FileLength $mirrorPart)
         $missing = 0
 
         foreach ($source in $sources) {
@@ -956,8 +972,14 @@ function Save-Resumable {
 
             Write-Info $source
 
+            $part = $Destination
+
+            if ($fromMirror) {
+                $part = $mirrorPart
+            }
+
             while ($true) {
-                $before = Get-FileLength $Destination
+                $before = Get-FileLength $part
 
                 if ($before -gt 0) {
                     Write-Info ("resuming after " + (Format-Size $before))
@@ -966,7 +988,7 @@ function Save-Resumable {
                 $script:MirrorMode = $fromMirror
 
                 try {
-                    $result = Invoke-NetDownload -Url $source -Destination $Destination `
+                    $result = Invoke-NetDownload -Url $source -Destination $part `
                         -ShowProgress $true -Resume $true
                 }
                 finally {
@@ -974,14 +996,17 @@ function Save-Resumable {
                 }
 
                 if ($result -eq "ok" -or $result -eq "complete") {
-                    if (Test-ZipFile $Destination) {
+                    if (Test-ZipFile $part) {
                         if (!$fromMirror) {
                             return "ok"
                         }
 
-                        $check = Test-MirrorCopy -Path $Destination -MirrorUrl $source
+                        $check = Test-MirrorCopy -Path $part -MirrorUrl $source
 
                         if ($check -eq "ok") {
+                            Move-Item $part $Destination -Force
+                            $script:VerifiedArchive = $Destination
+
                             return "ok"
                         }
 
@@ -996,7 +1021,7 @@ function Save-Resumable {
                         Write-Warn "that is not a zip archive; starting this download again"
                     }
 
-                    Remove-Item $Destination -Force -ErrorAction SilentlyContinue
+                    Remove-Item $part -Force -ErrorAction SilentlyContinue
                     break
                 }
 
@@ -1007,7 +1032,7 @@ function Save-Resumable {
 
                 Write-Warn ("$result" -replace "^error: ", "")
 
-                if ((Get-FileLength $Destination) -le $before) {
+                if ((Get-FileLength $part) -le $before) {
                     break
                 }
             }
@@ -1017,7 +1042,7 @@ function Save-Resumable {
             return "notfound"
         }
 
-        if ((Get-FileLength $Destination) -gt $roundStart) {
+        if (((Get-FileLength $Destination) + (Get-FileLength $mirrorPart)) -gt $roundStart) {
             $stalls = 0
         }
         else {
@@ -1101,7 +1126,7 @@ function Save-Release {
             return $false
         }
 
-        if (Test-Path $Destination) {
+        if ((Test-Path $Destination) -or (Test-Path ($Destination + ".mirror"))) {
             Write-Info "the part downloaded so far is kept; running the installer again resumes it"
         }
 
@@ -1378,38 +1403,42 @@ function Get-PublishedChecksum {
         $unpublished = $false
 
         foreach ($source in $sources) {
-            Remove-Item $temp -Force -ErrorAction SilentlyContinue
+            foreach ($method in @($script:Methods)) {
+                Remove-Item $temp -Force -ErrorAction SilentlyContinue
 
-            $method = @($script:Methods)[0]
+                if ($method -eq "net") {
+                    $script:MirrorMode = ($source -ne $sources[0])
 
-            if ($method -eq "net") {
-                $script:MirrorMode = ($source -ne $sources[0])
-
-                try {
-                    $result = Invoke-NetDownload -Url $source -Destination $temp `
-                        -ShowProgress $false -Resume $false
+                    try {
+                        $result = Invoke-NetDownload -Url $source -Destination $temp `
+                            -ShowProgress $false -Resume $false
+                    }
+                    finally {
+                        $script:MirrorMode = $false
+                    }
                 }
-                finally {
-                    $script:MirrorMode = $false
+                elseif ($method -eq "bits") {
+                    $result = Invoke-BitsDownload -Url $source -Destination $temp
                 }
-            }
-            elseif ($method -eq "bits") {
-                $result = Invoke-BitsDownload -Url $source -Destination $temp
-            }
-            else {
-                $result = Invoke-CertUtilDownload -Url $source -Destination $temp
-            }
-
-            if ($result -eq "ok") {
-                $parts = [IO.File]::ReadAllText($temp).Trim() -split "\s+"
-                $want = $parts[0].ToLower()
-
-                if ($want -match "^[0-9a-f]{64}$") {
-                    return $want
+                else {
+                    $result = Invoke-CertUtilDownload -Url $source -Destination $temp
                 }
-            }
-            elseif ($result -eq "notfound" -and $source -eq $sources[0]) {
-                $unpublished = $true
+
+                if ($result -eq "ok") {
+                    $parts = [IO.File]::ReadAllText($temp).Trim() -split "\s+"
+                    $want = $parts[0].ToLower()
+
+                    if ($want -match "^[0-9a-f]{64}$") {
+                        return $want
+                    }
+                }
+                elseif ($result -eq "notfound") {
+                    if ($source -eq $sources[0]) {
+                        $unpublished = $true
+                    }
+
+                    break
+                }
             }
         }
 
@@ -1565,7 +1594,9 @@ function Test-NewCompiler {
         $output = $_.Exception.Message
     }
 
-    if ($code -ne 0 -or !$output.Contains($Version)) {
+    $wanted = "(?m)(^|\s)" + [regex]::Escape($Version) + "(\s|$)"
+
+    if ($code -ne 0 -or $output -notmatch $wanted) {
         Fail ("the downloaded salam.exe did not run as version $Version.`r`n" +
             "       nothing was changed. It said: " + ("$output".Trim() -split "`n")[0])
     }

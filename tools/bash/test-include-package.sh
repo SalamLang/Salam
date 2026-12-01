@@ -1,6 +1,7 @@
 #!/bin/sh
 # A two file program whose included file has no 'package' line must build on
-# every backend, and equal private names in the two files must stay apart.
+# every backend, equal private names in the two files must stay apart, and the
+# globals of an included package must be usable from outside it.
 
 set -u
 
@@ -38,6 +39,29 @@ for backend in c llvm native; do
         sed 's/^/  /' build.log | head -20
     fi
 done
+
+want='35 30 label fixed 5 b 40 current 7 z '
+for lang in en fa; do
+    cp -R "$root/tests/$lang/project/include_global" "$work/global_$lang"
+    cd "$work/global_$lang" || exit 1
+    for backend in c llvm native; do
+        if [ "$backend" = native ] && [ "$(uname -s)-$(uname -m)" != Linux-x86_64 ]; then
+            continue
+        fi
+        if "$salam" build main.salam --backend="$backend" --lang="$lang" --output="app_$backend" --no-color --log-level=error >build.log 2>&1; then
+            got=$("./app_$backend" 2>&1 | tr -d '\r' | tr '\n' ' ')
+            if [ "$got" != "$want" ]; then
+                echo "globals $lang $backend: wrong output: $got"
+            elif [ "$backend" != native ]; then
+                echo "globals $lang $backend: ok"
+            fi
+        else
+            echo "globals $lang $backend: build failed"
+            sed 's/^/  /' build.log | head -20
+        fi
+    done
+done
+cd "$work/app" || exit 1
 
 "$salam" run main.salam --backend=vm --no-color --log-level=error >out.txt 2>&1
 expect interp && echo "interp: ok"

@@ -722,6 +722,7 @@ fetch_resume() {
         fi
         ;;
     wget)
+        # shellcheck disable=SC2046  # the flags are meant to split
         wget $(wget_net) -c -q -U "$USER_AGENT" -O "$2" "$1"
         ;;
     *)
@@ -1014,6 +1015,7 @@ published_checksum() {
                     esac
                     ;;
                 wget)
+                    # shellcheck disable=SC2046  # the flags are meant to split
                     if wget $(wget_net) -S --spider -U "$USER_AGENT" "$_src" 2>&1 | grep -q ' 404 '; then
                         _unpublished=1
                     fi
@@ -1765,83 +1767,85 @@ if [ ! -w "$INSTALL_DIR" ]; then
         "choose a directory you own with --dir DIR, or re-run this under sudo"
 fi
 
-rm -rf "$STAGE_DIR"
-mkdir -p "$STAGE_DIR" || die "cannot create $STAGE_DIR"
+{
+    rm -rf "$STAGE_DIR"
+    mkdir -p "$STAGE_DIR" || die "cannot create $STAGE_DIR"
 
-for _entry in "$BUNDLE"/*; do
-    if [ ! -e "$_entry" ]; then
-        continue
-    fi
-
-    _name=$(basename "$_entry")
-    info "copying $_name"
-
-    if ! cp -R "$_entry" "$STAGE_DIR/$_name" 2>/dev/null; then
-        die "could not copy $_name" \
-            "nothing was changed; check the free disk space and run the installer again"
-    fi
-done
-
-chmod +x "$STAGE_DIR/salam" 2>/dev/null || true
-
-if [ "$KERNEL" = "mac" ] && command -v xattr >/dev/null 2>&1; then
-    xattr -dr com.apple.quarantine "$STAGE_DIR" >/dev/null 2>&1 || true
-fi
-
-if [ -n "$PREVIOUS" ]; then
-    info "checking that the new salam runs"
-
-    if ! NEW_OUT=$("$STAGE_DIR/salam" version 2>&1); then
-        die "the downloaded salam does not run on this machine; nothing was changed" \
-            "$NEW_OUT"
-    fi
-
-    case "$NEW_OUT" in
-    *"$VERSION"*) ;;
-    *)
-        die "the downloaded salam does not report version $VERSION; nothing was changed" \
-            "$NEW_OUT"
-        ;;
-    esac
-fi
-
-put_in_place() {
-    _target="$INSTALL_DIR/$(basename "$1")"
-
-    if [ -d "$1" ]; then
-        if [ -e "$_target" ]; then
-            mv "$_target" "$BACKUP_DIR/" || die "could not replace $_target"
+    for _entry in "$BUNDLE"/*; do
+        if [ ! -e "$_entry" ]; then
+            continue
         fi
-    elif [ -e "$_target" ]; then
-        cp -p "$_target" "$BACKUP_DIR/" || die "could not back up $_target"
+
+        _name=$(basename "$_entry")
+        info "copying $_name"
+
+        if ! cp -R "$_entry" "$STAGE_DIR/$_name" 2>/dev/null; then
+            die "could not copy $_name" \
+                "nothing was changed; check the free disk space and run the installer again"
+        fi
+    done
+
+    chmod +x "$STAGE_DIR/salam" 2>/dev/null || true
+
+    if [ "$KERNEL" = "mac" ] && command -v xattr >/dev/null 2>&1; then
+        xattr -dr com.apple.quarantine "$STAGE_DIR" >/dev/null 2>&1 || true
     fi
 
-    mv -f "$1" "$_target" || die "could not replace $_target" \
-        "the previous version is still installed"
+    if [ -n "$PREVIOUS" ]; then
+        info "checking that the new salam runs"
+
+        if ! NEW_OUT=$("$STAGE_DIR/salam" version 2>&1); then
+            die "the downloaded salam does not run on this machine; nothing was changed" \
+                "$NEW_OUT"
+        fi
+
+        case "$NEW_OUT" in
+        *"$VERSION"*) ;;
+        *)
+            die "the downloaded salam does not report version $VERSION; nothing was changed" \
+                "$NEW_OUT"
+            ;;
+        esac
+    fi
+
+    put_in_place() {
+        _target="$INSTALL_DIR/$(basename "$1")"
+
+        if [ -d "$1" ]; then
+            if [ -e "$_target" ]; then
+                mv "$_target" "$BACKUP_DIR/" || die "could not replace $_target"
+            fi
+        elif [ -e "$_target" ]; then
+            cp -p "$_target" "$BACKUP_DIR/" || die "could not back up $_target"
+        fi
+
+        mv -f "$1" "$_target" || die "could not replace $_target" \
+            "the previous version is still installed"
+    }
+
+    rm -rf "$BACKUP_DIR"
+    mkdir -p "$BACKUP_DIR" || die "cannot create $BACKUP_DIR"
+    : >"$MARKER"
+    SWAPPING=1
+
+    for _entry in "$STAGE_DIR"/*; do
+        if [ -d "$_entry" ]; then
+            put_in_place "$_entry"
+        fi
+    done
+
+    for _entry in "$STAGE_DIR"/*; do
+        if [ -f "$_entry" ] && [ "$(basename "$_entry")" != "salam" ]; then
+            put_in_place "$_entry"
+        fi
+    done
+
+    put_in_place "$STAGE_DIR/salam"
+
+    SWAPPING=0
+    rm -f "$MARKER"
+    rm -rf "$STAGE_DIR" "$BACKUP_DIR" "$INSTALL_DIR/.salam-download"
 }
-
-rm -rf "$BACKUP_DIR"
-mkdir -p "$BACKUP_DIR" || die "cannot create $BACKUP_DIR"
-: >"$MARKER"
-SWAPPING=1
-
-for _entry in "$STAGE_DIR"/*; do
-    if [ -d "$_entry" ]; then
-        put_in_place "$_entry"
-    fi
-done
-
-for _entry in "$STAGE_DIR"/*; do
-    if [ -f "$_entry" ] && [ "$(basename "$_entry")" != "salam" ]; then
-        put_in_place "$_entry"
-    fi
-done
-
-put_in_place "$STAGE_DIR/salam"
-
-SWAPPING=0
-rm -f "$MARKER"
-rm -rf "$STAGE_DIR" "$BACKUP_DIR" "$INSTALL_DIR/.salam-download"
 
 {
     printf 'channel=release\n'

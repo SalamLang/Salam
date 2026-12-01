@@ -174,14 +174,16 @@ Assigning to an owned field does not free the old value; free it first. E250
 reports the assignment when the leak is certain: the same block earlier built
 the local struct with that field, or assigned the field, and nothing in between
 frees it, stores it, calls a method on the struct or uses the struct as a
-whole. A local `Vector` or `HashMap` that receives such structs is reported when
+whole. The value may also come from a block that holds the one with the
+assignment, when it is a struct literal or a field assignment and the whole
+statement around the assignment is equally harmless. A local `Vector` or `HashMap` that receives such structs is reported when
 the function only fills it, reads fields of its elements and frees the
 container itself, because that never frees the elements' strings.
 
 Both checks stay silent when they cannot be sure. They do not follow fields
-assigned inside a method or through a pointer, a value given before the block
-that holds the assignment, or containers that are iterated, passed on or whose
-elements are bound to a name.
+assigned inside a method or through a pointer, a struct returned by a call
+before the block that holds the assignment, or containers that are iterated,
+passed on or whose elements are bound to a name.
 
 `--ownership=off|on|warn|error` picks the mode; `error` is the default since
 2026-11-20, so every memory issue stops the build. The four checks that are

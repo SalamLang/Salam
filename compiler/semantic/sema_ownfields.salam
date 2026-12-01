@@ -537,6 +537,58 @@ func of_local_value(
     ret true
 end
 
+func of_given_before(
+    s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, blk: int, at_index: int, name: str, field: str
+): bool:
+    mut cur := blk
+    mut i := at_index
+    mut outer := false
+    until true:
+        until i > 0 and of_clean_refs(s, a, pm, at.Child(a, cur, i), name, field):
+            i--
+            st := at.Child(a, cur, i)
+            if of_gives(s, a, st, name, field):
+                ret not outer or of_gives_directly(a, st)
+            end
+        end
+        if i > 0 or not of_clean_refs(s, a, pm, at.Child(a, cur, 0), name, field):
+            break
+        end
+        mut inner := cur
+        mut up := su_parent(pm, inner)
+        until up != 0 and at.KindOf(a, up) != at.AST_BLOCK:
+            inner = up
+            up = su_parent(pm, inner)
+        end
+        if up == 0 or at.KindOf(a, inner) == at.AST_DEFER:
+            break
+        end
+        i = -1
+        repeat at.ChildCount(a, up) in k:
+            if at.Child(a, up, k) == inner:
+                i = k
+            end
+        end
+        if i < 0:
+            break
+        end
+        cur = up
+        outer = true
+    end
+    ret false
+end
+
+func of_gives_directly(a &: at.Ast, st: int): bool:
+    if at.KindOf(a, st) != at.AST_VAR_DECL:
+        ret true
+    end
+    mut v := at.At(a, st).a
+    until v != 0 and at.KindOf(a, v) == at.AST_CAST:
+        v = at.At(a, v).a
+    end
+    ret v != 0 and at.KindOf(a, v) == at.AST_STRUCT_LIT
+end
+
 func of_report_overwritten(s &: Sema, a &: at.Ast, body: int):
     if of_std(s.file) or s.own_ffields.Size() == 0:
         ret
@@ -562,27 +614,20 @@ func of_report_overwritten(s &: Sema, a &: at.Ast, body: int):
             ) or not of_local_value(a, pm, body, decls, name):
                 continue
             end
-            mut i := j
-            until i > 0 and of_clean_refs(s, a, pm, at.Child(a, blk, i), name, field):
-                i--
-                if of_gives(s, a, at.Child(a, blk, i), name, field):
-                    serr_help(
-                        s,
-                        250,
-                        span_of(a, st),
-                        co.Format2(
-                            i18.Tr(
-                                "assigning over '%s.%s' leaks the heap string it already holds"
-                            ),
-                            co.ArgStr(name),
-                            co.ArgStr(field)
-                        ),
-                        i18.Tr(
-                            "free the old value first with mem.Free(x.field as void*), then assign the new one"
-                        )
+            if of_given_before(s, a, pm, blk, j, name, field):
+                serr_help(
+                    s,
+                    250,
+                    span_of(a, st),
+                    co.Format2(
+                        i18.Tr("assigning over '%s.%s' leaks the heap string it already holds"),
+                        co.ArgStr(name),
+                        co.ArgStr(field)
+                    ),
+                    i18.Tr(
+                        "free the old value first with mem.Free(x.field as void*), then assign the new one"
                     )
-                    break
-                end
+                )
             end
         end
     end

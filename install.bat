@@ -159,9 +159,9 @@ rem certutil goes through WinHTTP, so it still works where PowerShell is
 rem too old to negotiate TLS 1.2 at all - the stock Windows 7 case.
 if defined SALAM_PS1_TEMP if not exist "%SALAM_PS1%" echo       installer  : PowerShell could not fetch it, trying certutil
 if defined SALAM_PS1_TEMP if not exist "%SALAM_PS1%" certutil -urlcache -split -f "%SALAM_PS1_URL%" "%SALAM_PS1%" >nul 2>nul
-if defined SALAM_PS1_TEMP if exist "%SALAM_PS1%" findstr /r /c:"^exit 0" "%SALAM_PS1%" >nul 2>nul || del /f /q "%SALAM_PS1%" >nul 2>nul
+if defined SALAM_PS1_TEMP if exist "%SALAM_PS1%" findstr /c:"# Salam installer for Windows." "%SALAM_PS1%" >nul 2>nul && findstr /r /c:"^exit 0" "%SALAM_PS1%" >nul 2>nul || del /f /q "%SALAM_PS1%" >nul 2>nul
 if defined SALAM_PS1_TEMP if defined SALAM_MIRROR_URL if not exist "%SALAM_PS1%" certutil -urlcache -split -f "%SALAM_MIRROR_URL%" "%SALAM_PS1%" >nul 2>nul
-if defined SALAM_PS1_TEMP if exist "%SALAM_PS1%" findstr /r /c:"^exit 0" "%SALAM_PS1%" >nul 2>nul || del /f /q "%SALAM_PS1%" >nul 2>nul
+if defined SALAM_PS1_TEMP if exist "%SALAM_PS1%" findstr /c:"# Salam installer for Windows." "%SALAM_PS1%" >nul 2>nul && findstr /r /c:"^exit 0" "%SALAM_PS1%" >nul 2>nul || del /f /q "%SALAM_PS1%" >nul 2>nul
 
 rem The URL cache keeps a copy of everything it fetches; drop it so a
 rem later run cannot silently reuse a stale script.

@@ -72,8 +72,8 @@ else
     base="https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-$VER"
     tmp=$(mktemp -d)
     trap 'rm -rf "$tmp"' EXIT
-    curl -fsSL --retry 3 -o "$tmp/sr.tgz" "$base/wasi-sysroot-$VER.0.tar.gz"
-    curl -fsSL --retry 3 -o "$tmp/rt.tgz" "$base/libclang_rt-$VER.0.tar.gz"
+    curl -fsSL --retry 5 --retry-all-errors -o "$tmp/sr.tgz" "$base/wasi-sysroot-$VER.0.tar.gz"
+    curl -fsSL --retry 5 --retry-all-errors -o "$tmp/rt.tgz" "$base/libclang_rt-$VER.0.tar.gz"
     members=
     for f in $LIBS; do
         members="$members wasi-sysroot-$VER.0/lib/wasm32-wasip1/$f"

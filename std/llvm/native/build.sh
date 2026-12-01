@@ -134,6 +134,12 @@ if [ -n "${SALAM_JIT_STATIC_LIBS:-}" ]; then
         echo "error: no C library symbols in SALAM_JIT_STATIC_LIBS: $SALAM_JIT_STATIC_LIBS" >&2
         exit 1
     }
+    # Programs for the default gnu triple call mallopt, which musl does not have.
+    if ! grep -qx mallopt "$WORK/jit_names"; then
+        $CC -O2 -c "$HERE/mallopt_stub.c" -o "$WORK/mallopt_stub.o"
+        SHIMS="$SHIMS $WORK/mallopt_stub.o"
+        echo mallopt >>"$WORK/jit_names"
+    fi
     echo "JIT symbol table: $(wc -l <"$WORK/jit_names" | tr -d ' ') symbols"
 fi
 {

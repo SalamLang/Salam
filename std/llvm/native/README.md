@@ -31,6 +31,8 @@ publish their interfaces:
   functions plus `available_externally` copies of the small functions it calls,
   so inlining still crosses part borders, and each part becomes an object file
   on its own thread.
+- **`mallopt_stub.c`** - an empty `mallopt` for the JIT symbol table of a
+  static build whose C library has none (musl). `build.sh` adds it only then.
 - **`win_lld_demangle_shim.S`** - a Windows link-time shim; see the comment in
   the file.
 - **`xml_stub.c`** - the sixteen libxml2 symbols LLVM's Windows manifest

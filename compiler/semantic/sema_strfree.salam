@@ -1839,6 +1839,69 @@ func sf_report_dropped_structs(s &: Sema, a &: at.Ast, body: int):
     stmts.Free()
 end
 
+func sf_server_arg_strict(s &: Sema, a &: at.Ast, call: int, r: int): bool:
+    d := su_call_decl(s, call)
+    if d == 0 or not at.At(a, d).is_server or at.At(a, d).a == 0:
+        ret false
+    end
+    mut ai := -1
+    repeat at.ChildCount(a, call) in i:
+        if at.Child(a, call, i) == r:
+            ai = i
+        end
+    end
+    if ai < 0 or ai >= at.ChildCount(a, d):
+        ret false
+    end
+    pid := at.Child(a, d, ai)
+    if pid == 0 or at.KindOf(a, pid) != at.AST_PARAM:
+        ret false
+    end
+    body := at.At(a, d).a
+    mut pm := HashMap {} as HashMap<int, int>
+    su_par_build(a, body, 0, pm)
+    mut refs := Vector {} as Vector<int>
+    su_collect_refs(a, body, at.At(a, pid).name, refs)
+    mut ok := true
+    each x in refs:
+        up := su_parent(pm, x)
+        if up != 0 and at.KindOf(a, up) == at.AST_CALL and srv_note_arg(a, up) != 0 and
+            at.Child(a, up, 0) != x:
+            continue
+        end
+        if not sf_split_use_ok(s, a, pm, x):
+            ok = false
+            break
+        end
+    end
+    refs.Free()
+    pm.Free()
+    ret ok
+end
+
+func sf_server_list(
+    s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, fnid: int, body: int, c: SfCand
+): bool:
+    if not str.StartsWith(at.At(a, fnid).name, "__salam_srv_") or not str.StartsWith(c.name, "__p"):
+        ret false
+    end
+    init := at.At(a, c.decl).a
+    if init == 0 or not srv_is_str_list(at.At(a, init).type_str):
+        ret false
+    end
+    mut refs := Vector {} as Vector<int>
+    su_collect_refs(a, body, c.name, refs)
+    mut ok := false
+    each r in refs:
+        up := su_parent(pm, r)
+        if up != 0 and at.KindOf(a, up) == at.AST_CALL and sf_server_arg_strict(s, a, up, r):
+            ok = true
+        end
+    end
+    refs.Free()
+    ret ok
+end
+
 pub func SemaAutoFreeStrings(s &: Sema, a &: at.Ast, fnid: int):
     if g_sm_ownership == 0 or fnid == 0 or s.in_derive or s.requal:
         ret
@@ -1906,6 +1969,8 @@ pub func SemaAutoFreeStrings(s &: Sema, a &: at.Ast, fnid: int):
             end
             if c.ok and c.kind == 4 and not sf_split_strict(s, a, pm, body, c.name):
                 c.kind = 1
+            else c.ok and c.kind == 1 and sf_server_list(s, a, pm, fnid, body, c):
+                c.kind = 4
             end
             if refs.Len() == 0 and c.use == 0:
                 init0 := at.At(a, c.decl).a

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `Salam: Run File` compiles and runs the program (`salam run`) by default instead of interpreting it. With Salam 0.7.4 that is the native code generator.
+- New setting `salam.run.backend` (`auto`, `native`, `llvm`, `c`, `vm`, `tree`). `salam.run.command` is deprecated and its value `exec` still selects the interpreter.
+- `salam exec` was removed from the compiler. `Salam: Run with Interpreter` now runs `salam run --backend=vm` and needs Salam 0.7.4 or newer.
 - The status bar shows which blocks the cursor is in, the opening and closing line of the innermost block are highlighted, and `Salam: Show Blocks Around the Cursor` jumps to any of them.
 - In a project with `[project] platforms` in `salam.toml` (made by `salam init`), Run and Build use `--platform=` with the platform shown in the status bar; `Salam: Choose Platform for Run and Build` changes it.
 - `Salam: New Project` runs `salam init`, so the wizard asks for the type, platforms and design in the terminal.

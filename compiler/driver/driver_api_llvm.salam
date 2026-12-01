@@ -19,6 +19,7 @@ include cc "../condcomp.salam"
 include sm "../semantic/semantic.salam"
 include co "../sal_core.salam"
 include pf "../prof_self.salam"
+include lb "../llvm_bridge.salam"
 include lv "../llvmgen/llvmgen.salam"
 
 if SALAM_OS_WINDOWS:
@@ -85,9 +86,10 @@ func build_freestanding_runtime(lgr: lg.Logger, triple: str, out_obj &: str): bo
     end
     obj := scratch_dir() + "/salam-baremetal-" + sanitize_ident(triple) + ".o"
     cmd := shell_arg(cc) + " --target=" + lv.ClangTargetFor(triple) +
-        " -ffreestanding -fno-builtin -fno-stack-protector -fno-pic -fno-pie -O2" +
-        (str.StartsWith(triple, "riscv64") ? " -march=rv64gc -mabi=lp64d -mcmodel=medany" : "") + " -c " +
-        shell_arg(src) + " -o " + shell_arg(obj)
+        " -ffreestanding -fno-builtin -fno-stack-protector -fno-pic -fno-pie -O2" + (str.StartsWith(
+            triple, "riscv64"
+        ) ? " -march=rv64gc -mabi=lp64d -mcmodel=medany" : "") + " -c " + shell_arg(src) + " -o " +
+        shell_arg(obj)
     lg.Log(lgr, lg.PH_DRIVER, lg.LOG_INFO, "compiling bare-metal runtime: " + cmd)
     if os.Run(cmd) != 0:
         lg.Log(
@@ -115,10 +117,153 @@ func build_opt_level(opt &: Dr): int:
     ret lv.LV_OPT_O2
 end
 
+func page_size_opt(opt &: Dr): bool:
+    ret not opt.llvm_opt_set and not opt.debug_info and not opt.asan
+end
+
+func defines_name(opt &: Dr, name: str): bool:
+    each d in opt.defines:
+        if str.Equals(d, name) or str.StartsWith(d, name + "="):
+            ret true
+        end
+    end
+    ret false
+end
+
+func image_free_kind(a &: at.Ast, id: int): bool:
+    if at.StrLitLen(a, id) < (0 as i64):
+        ret false
+    end
+    raw := at.Get(a, id).value_str
+    if str.Contains(raw, "{") or str.Contains(raw, "$"):
+        ret false
+    end
+    kind := str.Replace(str.Replace(str.Lower(str.Trim(raw)), "_", " "), "‌", " ")
+    each word in ["image", "img", "picture", "تصویر", "عکس"]:
+        if str.Contains(kind, word):
+            ret false
+        end
+    end
+    ret true
+end
+
+func element_open_name(name: str): bool:
+    ret str.Equals(name, "Open") or lp.IdentEqual(name, "گشودن عنصر")
+end
+
+func opens_only_image_free(a &: at.Ast): bool:
+    mut named := 0
+    mut proven := 0
+    repeat at.Count(a) in i:
+        if i == 0:
+            continue
+        end
+        n := at.Get(a, i)
+        if n.kind == at.AST_MEMBER and element_open_name(n.name):
+            named++
+        else n.kind == at.AST_CALL and n.a != 0 and n.list.Len() == 1:
+            callee := at.Get(a, n.a)
+            if callee.kind == at.AST_MEMBER and element_open_name(callee.name) and image_free_kind(
+                a, n.list.Get(0)
+            ):
+                proven++
+            end
+        end
+    end
+    ret named == proven
+end
+
+func style_set_name(name: str): bool:
+    ret str.Equals(name, "SetText") or lp.IdentEqual(name, "تنظیم سبک متنی") or str.Equals(
+        name, "Set"
+    ) or lp.IdentEqual(name, "تنظیم سبک")
+end
+
+func image_free_style(a &: at.Ast, id: int): bool:
+    if at.StrLitLen(a, id) < (0 as i64):
+        ret false
+    end
+    raw := str.Lower(at.Get(a, id).value_str)
+    each word in ["image", "url", "تصویر", "{", "$", "\\"]:
+        if str.Contains(raw, word):
+            ret false
+        end
+    end
+    ret true
+end
+
+func styles_only_image_free(a &: at.Ast): bool:
+    mut named := 0
+    mut proven := 0
+    repeat at.Count(a) in i:
+        if i == 0:
+            continue
+        end
+        n := at.Get(a, i)
+        if n.kind == at.AST_MEMBER and style_set_name(n.name):
+            named++
+        else n.kind == at.AST_CALL and n.a != 0 and n.list.Len() == 3:
+            callee := at.Get(a, n.a)
+            if callee.kind == at.AST_MEMBER and style_set_name(callee.name) and image_free_style(
+                a, n.list.Get(2)
+            ):
+                proven++
+            end
+        end
+    end
+    ret named == proven
+end
+
+func page_runtime_import(name: str): bool:
+    plain := str.Replace(name, "‌", " ")
+    each own in [
+        "gui.ui", "gui.style", "nav", "رابط گرافیکی.رابط کاربری", "رابط گرافیکی.سبک", "ناوبری"
+    ]:
+        if str.Equals(plain, own):
+            ret true
+        end
+    end
+    ret false
+end
+
+func imports_only_page_runtime(a &: at.Ast): bool:
+    repeat at.Count(a) in i:
+        if i == 0:
+            continue
+        end
+        d := at.Get(a, i)
+        if d.kind == at.AST_IMPORT and
+            (str.Len(d.value_str) > 0 or not page_runtime_import(d.name)):
+            ret false
+        end
+    end
+    ret true
+end
+
+func page_may_drop_images(opt &: Dr, a &: at.Ast, prog: int, path: str): bool:
+    if opt.ui_target != 1 or opt.llvm_emit != lv.LV_OUT_EXEC or not page_size_opt(opt):
+        ret false
+    end
+    if prog == 0 or opt.inputs.Len() > 1 or defines_name(opt, "SALAM_UI_IMAGES"):
+        ret false
+    end
+    if sm.PackageFiles(path).Len() > 1:
+        ret false
+    end
+    repeat at.ChildCount(a, prog) in i:
+        if at.KindOf(a, at.Child(a, prog, i)) == at.AST_IMPORT:
+            ret false
+        end
+    end
+    ret true
+end
+
 func llvm_link_with_fallback(lgr: lg.Logger, opt &: Dr, llpath: str, o &: lv.Options): int:
     mut held := ""
     mut rc := lv.NativeRunHeld(lgr, llpath, o, held)
-    if rc != 0 and o.output_mode == lv.LV_OUT_EXEC and str.Len(opt.lib_kind) == 0 and not str.Equals(
+    if rc != 0 and o.output_mode == lv.LV_OUT_EXEC and str.Len(
+        opt.lib_kind
+    ) == 0 and not str.Equals(
         linker_mode(opt), "builtin"
     ) and not str.Equals(linker_mode(opt), "system"):
         final_exe := o.output_file
@@ -178,6 +323,34 @@ pub func Llvm(opt &: Dr): int:
         lg.Log(lgr, lg.PH_DRIVER, lg.LOG_ERROR, i18.Tr("salam: no input file"))
         ret 2
     end
+    if opt.command == CMD_LLVM:
+        warn_hosted_entry(opt)
+    end
+    if opt.inputs.Len() > 1 and not extra_inputs_included(opt):
+        quiet := str.Equals(opt.backend, "auto") and str.Len(opt.llvm_target) == 0
+        lg.Log(
+            lgr,
+            lg.PH_DRIVER,
+            quiet ? lg.LOG_INFO : lg.LOG_ERROR,
+            i18.Tr(
+                "this backend builds several input files only when the first one includes all the others; use --backend=c"
+            )
+        )
+        ret quiet ? RC_LLVM_UNSUPPORTED : 1
+    end
+    if str.Equals(opt.backend, "native") and target_is_freestanding(
+        opt.llvm_target
+    ) and (str.Len(opt.entry_symbol) > 0 or str.Len(opt.linker_script) > 0):
+        lg.Log(
+            lgr,
+            lg.PH_DRIVER,
+            lg.LOG_ERROR,
+            i18.Tr(
+                "the native backend does not support --entry or --linker-script; use --backend=llvm"
+            )
+        )
+        ret 1
+    end
     mut sf := src.New()
     _pt_src := pf.Begin(pf.TP_SOURCE, opt.input)
     loaded := src.Load(opt.input, sf)
@@ -193,7 +366,13 @@ pub func Llvm(opt &: Dr): int:
                 co.ArgStr(i18.Tr(src.ReadError()))
             )
         )
-        ret 2
+        lg.Log(
+            lgr,
+            lg.PH_DRIVER,
+            lg.LOG_ERROR,
+            i18.Tr("build aborted: errors in source") + " (" + opt.input + ")"
+        )
+        ret 1
     end
     lg.SetDiagSource(lgr, sf.text, sf.len, opt.diag_style, opt.diag_format)
     lg.AddDiagSource(lgr, opt.input, sf.text, sf.len)
@@ -202,7 +381,7 @@ pub func Llvm(opt &: Dr): int:
     entry = lp.Entry(modpack)
     mut toks := tok.StreamNew(opt.input)
     _pt_lx := pf.Begin(pf.TP_LEXER, opt.input)
-    lok := lx.Run(lgr, modpack, sf, toks)
+    mut lok := lx.Run(lgr, modpack, sf, toks)
     pf.End(pf.TP_LEXER, _pt_lx)
     mut a := at.NewAst()
     mut prog := 0
@@ -210,11 +389,21 @@ pub func Llvm(opt &: Dr): int:
     mut pok := ps.Run(lgr, toks, a, prog)
     pf.End(pf.TP_PARSER, _pt_ps)
     tok.StreamFree(toks)
-    mut table := cc.TableBuild(opt.llvm_target, opt.defines)
+    mut defines := Vector {} as Vector<str>
+    defer defines.Free()
+    each d in opt.defines:
+        defines.Push(d)
+    end
+    may_drop_images := page_may_drop_images(opt, a, prog, sf.path)
+    mut table := cc.TableBuild(opt.llvm_target, defines)
     cc.TableSetPack(table, modpack)
     if not cc.PruneProgram(a, lgr, sf.path, table, prog):
         pok = false
     end
+    mut files_ok := true
+    mut failed_files := Vector {} as Vector<str>
+    defer failed_files.Free()
+    merge_pkg_files(lgr, a, table, modpack, sf.path, prog, lok, pok, files_ok, failed_files)
     if opt.ssr_server:
         if not lo.PrepareServerPage(lgr, modpack, table, a, prog, sf.path):
             pok = false
@@ -228,6 +417,13 @@ pub func Llvm(opt &: Dr): int:
         end
     end
     _vw := lo.PrepareViews(lgr, modpack, table, a, prog, sf.path)
+    if npg and may_drop_images and imports_only_page_runtime(
+        a
+    ) and opens_only_image_free(a) and styles_only_image_free(a):
+        defines.Push("SALAM_UI_NO_IMAGES")
+        table = cc.TableBuild(opt.llvm_target, defines)
+        cc.TableSetPack(table, modpack)
+    end
     mut s := sm.New(lgr, sf.path, lp.Code(modpack))
     sm.SetCc(s, table)
     if opt.ssr_server and lo.SsrPrepared(sf.path):
@@ -238,7 +434,7 @@ pub func Llvm(opt &: Dr): int:
     _pt_se := pf.Begin(pf.TP_SEMANTIC, opt.input)
     sok := sm.Run(s, a, prog)
     pf.End(pf.TP_SEMANTIC, _pt_se)
-    if not lok or not pok or not sok:
+    if not lok or not pok or not sok or not files_ok:
         lg.Log(
             lgr,
             lg.PH_DRIVER,
@@ -318,6 +514,33 @@ pub func Llvm(opt &: Dr): int:
     o.fp_contract = opt.llvm_fp_contract
     o.fast_math = opt.fast_math
     o.lib_mode = is_lib
+    o.protect = opt.protect
+    if opt.protect and target_is_freestanding(opt.llvm_target):
+        lg.Log(
+            lgr,
+            lg.PH_DRIVER,
+            lg.LOG_WARN,
+            i18.Tr("--protect: string literals stay readable on freestanding targets")
+        )
+    end
+    each spec in opt.exports:
+        colon := str.IndexOf(spec, ":")
+        if colon <= 0 or colon >= str.Len(spec) - 1:
+            lg.Log(
+                lgr,
+                lg.PH_DRIVER,
+                lg.LOG_ERROR,
+                co.Format1(i18.Tr("invalid --export value '%s' (want Fn:CName)"), co.ArgStr(spec))
+            )
+            sm.Free(s)
+            at.FreeAst(a)
+            ret 2
+        end
+        o.exports.Push(spec)
+    end
+    page_exe := npg and o.output_mode == lv.LV_OUT_EXEC
+    o.cold_size = page_exe and page_size_opt(opt)
+    lb.SetSplitSizeBuild(o.cold_size and opt.safe)
     g_win_gui = win_gui_for(opt, win_target(opt.llvm_target), npg)
     o.win_gui = g_win_gui
 
@@ -339,7 +562,7 @@ pub func Llvm(opt &: Dr): int:
             end
         end
         ll_gather_links(
-            lgr, pack, opt.input, a, prog, lp.Code(modpack), table, links, kinds
+            s, lgr, pack, opt.input, a, prog, lp.Code(modpack), table, links, kinds
         )
         if g_native_failed:
             ret 2
@@ -381,9 +604,14 @@ pub func Llvm(opt &: Dr): int:
         o.extra_objects.Push(rtobj)
     end
 
+    o.mark_units = not is_lib and unit_cache_applies(opt, o)
+
     _pt_cg := pf.Begin(pf.TP_CODEGEN, sf.path)
     out := lv.RunOpts(lgr, s, a, prog, module, entry, o, sf.path)
     pf.End(pf.TP_CODEGEN, _pt_cg)
+    if o.cold_size:
+        o.opt_level = lv.LV_OPT_OS
+    end
 
     if str.Equals(opt.backend, "native") and is_lib:
         nlr := native_lib_finish(lgr, opt, o, out.ll_src, out.ok, lv.ErrorOf(out), a, prog)
@@ -496,7 +724,18 @@ pub func Llvm(opt &: Dr): int:
                 output_stem_of(opt.input), o.output_mode, opt.llvm_target
             )
         end
-        if o.output_mode == lv.LV_OUT_EXEC and not is_lib and str.Equals(
+        mut res := ""
+        mut res_ok := true
+        if o.output_mode == lv.LV_OUT_EXEC and not is_lib:
+            res_ok = win_res_attach(lgr, o, o.output_file, o.target_triple, false, res)
+        end
+        if not res_ok:
+            rc = 1
+        else o.mark_units and unit_cached_build(
+            lgr, opt, o, opt.llvm_target, o.output_file, out.ll_src
+        ):
+            rc = 0
+        else o.output_mode == lv.LV_OUT_EXEC and not is_lib and str.Equals(
             linker_mode(opt), "builtin"
         ):
             final_exe := o.output_file
@@ -517,6 +756,7 @@ pub func Llvm(opt &: Dr): int:
         else:
             rc = llvm_link_with_fallback(lgr, opt, llpath, o)
         end
+        win_res_drop(res)
         if opt.keep_temp:
             lg.Log(lgr, lg.PH_DRIVER, lg.LOG_INFO, "kept LLVM IR: " + llpath)
         else:
@@ -529,6 +769,9 @@ pub func Llvm(opt &: Dr): int:
             ret rc
         end
         if rc == 0:
+            if o.output_mode == lv.LV_OUT_EXEC:
+                protect_binary(lgr, opt, o.output_file)
+            end
             lg.Log(
                 lgr,
                 lg.PH_DRIVER,
@@ -538,7 +781,7 @@ pub func Llvm(opt &: Dr): int:
             if str.Len(opt.exe_path) == 0 and o.output_mode == lv.LV_OUT_EXEC:
                 opt.exe_path = o.output_file
             end
-        else o.output_mode == lv.LV_OUT_EXEC and str.Len(opt.llvm_target) == 0:
+        else res_ok and o.output_mode == lv.LV_OUT_EXEC and str.Len(opt.llvm_target) == 0:
             rc = RC_LLVM_LINK_FAILED
         end
     end
@@ -557,13 +800,6 @@ pub func LlvmBuild(opt &: Dr): int:
         opt.llvm_emit = lv.LV_OUT_EXEC
     end
     opt.llvm_opt_level = build_opt_level(opt)
-    if opt.protect:
-        io.EPrintln(
-            i18.Tr(
-                "--protect: string obfuscation is available on the C backend only; this build keeps its string literals readable"
-            )
-        )
-    end
     rc := Llvm(opt)
     if rc != 0 and rc != RC_LLVM_UNSUPPORTED and rc != RC_LLVM_LINK_FAILED and str.Len(
         opt.llvm_target

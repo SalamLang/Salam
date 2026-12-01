@@ -141,6 +141,7 @@ The API:
 | `GET /apps`, `DELETE /apps/:id`, `GET /apps/:id/events`                                        | the signed-in user's connected apps, disconnecting one, and its recorded calls                                                                                                                                                               |
 | `POST /speech/transcribe`                                                                      | turns a recording into text for the signed-in user, when voice input is on (see Voice input)                                                                                                                                                 |
 | `GET /admin/summary`, `/admin/users`, `/admin/events`, `/admin/apps`, `DELETE /admin/apps/:id` | usage across all accounts, for `AI_ADMIN_EMAILS` only                                                                                                                                                                                        |
+| `GET /admin/registrations`                                                                     | course sign-ups from the website with the browser and device of each, filtered by `?role=`, `?province=` and `?q=`, 50 per page or every match with `?all=1`                                                                                 |
 | `GET /admin/subscriptions`, `POST /admin/subscriptions`, `DELETE /admin/subscriptions/:id`     | every live subscription (`?latest=1` for the last one of each account), giving a plan away, taking one back                                                                                                                                  |
 | `GET /admin/payments`                                                                          | every payment, with `?status=` and `?user=`                                                                                                                                                                                                  |
 | `GET /admin/users/:id/chats`, `GET /admin/chats/:id`                                           | a user's chats, and one chat with its owner, messages and desktop calls (the `/admin/chats/<id>` page)                                                                                                                                       |
@@ -148,6 +149,16 @@ The API:
 | `GET /admin/files`, `GET /admin/files/:id`                                                     | every uploaded file with its owner and path, and one file's bytes as base64                                                                                                                                                                  |
 | `GET /admin/keys`, `PATCH /admin/keys/:id`                                                     | every API key with its owner and behavior (`?user=`, `?custom=1`, `?active=1`, `?before=`), and changing one key's `{salam_prompt, salam_tools, system_prompt}`; the list also says whether the engine has the plain profile (`plain_ready`) |
 | `GET /admin/messages/:id/trace`                                                                | the whole turn behind an answer, in order: prompts, reasoning, every tool call with full input and output                                                                                                                                    |
+
+### Site registration
+
+The `/register/` page of both sites posts to `POST /registrations`, which needs no account. Teachers and students are stored in the `registrations` table. A student gives a full birth date, a teacher gives a birth year, an email address, teaching experience and an optional introduction. `birth_year` is kept in the calendar the form used (`calendar` is `jalali` or `gregorian`) and `birth_year_gregorian` is comparable across both. Province and city are stored in Persian. The same name, role and mobile number are accepted once, so a family can share a number.
+
+`AI_REGISTER_ORIGINS` lists the sites allowed by CORS (default: both sites) and `AI_REGISTER_PER_IP` is how many registrations one address may make in an hour (default `20`).
+
+```sql
+SELECT * FROM registrations WHERE role = 'teacher' ORDER BY id DESC;
+```
 
 ### Voice input
 
@@ -282,7 +293,7 @@ serve `index.html` for `/s/<token>`.
 
 `node ai/backend/tests/share_flow.mjs` tests it against a running API and the engine
 mock; `SHARE_SQL` (a `mariadb` command line) also runs the expiry by clock check.
-`salam exec ai/backend/tests/share_test.salam` tests the pure helpers.
+`salam run ai/backend/tests/share_test.salam --backend=vm` tests the pure helpers.
 
 ### Voice messages in the Telegram bot
 
@@ -359,8 +370,8 @@ in Persian and English and starts answering.
 
 `node ai/backend/tests/telegram_flow.mjs` tests it against a running API with
 `ai/backend/tests/telegram_mock.mjs` standing in for Telegram (`AI_TELEGRAM_API`);
-`salam exec ai/backend/tests/tgmd_test.salam` tests the Markdown converter, and
-`salam exec ai/backend/tests/policy_test.salam` tests the language detection of the Salam-only rule.
+`salam run ai/backend/tests/tgmd_test.salam --backend=vm` tests the Markdown converter, and
+`salam run ai/backend/tests/policy_test.salam --backend=vm` tests the language detection of the Salam-only rule.
 
 After the compiler check, a finished answer also goes through a practice check (`Practice` in `policy.salam`). It sends the answer back once, as `<practice_check>`, when a Salam block hand-writes a hex or decimal parser that `conv` already has, or when the identifiers a block declares are in the wrong language for it (English names in Persian code, Persian names in English code; functions, parameters, struct fields, enum members, generic parameters, constants, loop and `catch` names). It also asks for spaces in multi-word Persian names instead of underscores, which the compiler accepts for functions, methods, parameters, fields, enum members and variables; types, constants, loop and `catch` names and lambda and `extern:` parameters take one word, joined with a half-space. It reads code only: strings and comments are blanked first, and the language comes from counting keyword tokens, so Persian text in an English program never changes the verdict. Single-letter names, common acronyms, `test_` functions and `extern:` blocks are exempt, and a block with no clear language is left alone. It also asks for `conv.FormatInt` or `str.Upper` when a block hand-writes them. The same policy test covers it.
 
@@ -883,7 +894,7 @@ it creates is the admin, and `AI_ADMIN_EMAILS=reserved@test.ir`.
 
 ## Session devices
 
-`backend/ua.salam` turns a user agent, optional client hints and what a desktop agent reported into one `device` object: `os` (Windows, macOS, Linux, Android, iOS, iPadOS, ChromeOS, ...), `os_ver`, `os_label` (for example `Windows 11`, `macOS 15`, `Ubuntu 24.04`, `Android 16`), `distro`, `build`, `kind` (`desktop`, `mobile`, `tablet`, `tv`, `bot`, `cli`, `unknown`), `model`, `browser`, `browser_ver`, `browser_label`, `engine`, `arch` (`x64`, `arm64`, `x86`, `arm`), `tool` (a bot, crawler or command-line tool such as cURL) and `webview`. Garbage or an empty user agent gives `kind: "unknown"` and empty fields, never an error. `salam exec ai/backend/tests/ua_test.salam` runs about 130 cases.
+`backend/ua.salam` turns a user agent, optional client hints and what a desktop agent reported into one `device` object: `os` (Windows, macOS, Linux, Android, iOS, iPadOS, ChromeOS, ...), `os_ver`, `os_label` (for example `Windows 11`, `macOS 15`, `Ubuntu 24.04`, `Android 16`), `distro`, `build`, `kind` (`desktop`, `mobile`, `tablet`, `tv`, `bot`, `cli`, `unknown`), `model`, `browser`, `browser_ver`, `browser_label`, `engine`, `arch` (`x64`, `arm64`, `x86`, `arm`), `tool` (a bot, crawler or command-line tool such as cURL) and `webview`. Garbage or an empty user agent gives `kind: "unknown"` and empty fields, never an error. `salam run ai/backend/tests/ua_test.salam --backend=vm` runs about 130 cases.
 
 What the parser knows and why:
 

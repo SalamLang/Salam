@@ -74,6 +74,18 @@ func _drop_all(v: Vector<str>):
     v.Free()
 end
 
+func _query_text(pair: str, from: int, n: int): str:
+    part := str.Substr(pair, from, n)
+    spaced := str.Replace(part, "+", " ")
+    _drop(part)
+    if str.IndexFrom(spaced, "%", 0) < 0:
+        ret spaced
+    end
+    out := Unescape(spaced)
+    _drop(spaced)
+    ret out
+end
+
 func _route_param(pattern: str, path: str, name: str): str:
     ret Param(pattern, path, name)
 end
@@ -118,6 +130,28 @@ func _take(v: Vector<str>, n: int): Vector<str>:
         i++
     end
     ret out
+end
+
+if SALAM_JS:
+    func _cut(v: Vector<str>, keep: int): Vector<str>:
+        ret _take(v, keep)
+    end
+else:
+    func _cut(v: Vector<str>, keep: int): Vector<str>:
+        mut out := v
+        if keep >= out.Cap():
+            out = Vector {} as Vector<str>
+            out.Reserve(keep < 1000000000 ? keep * 2 + 4 : keep + 1)
+            repeat keep in i:
+                out.Push(v.Get(i))
+            end
+            ret out
+        end
+        until out.Len() > keep:
+            _gone := out.Pop()
+        end
+        ret out
+    end
 end
 
 func _named(seg: str, name: str): bool:
@@ -197,7 +231,14 @@ func _join_rest(segs: Vector<str>, from: int): str:
 end
 
 func _cap_step(
-    ps: Vector<str>, xs: Vector<str>, i: int, j: int, name: str, value &: str, dead &: Vector<int>
+    ps: Vector<str>,
+    xs: Vector<str>,
+    i: int,
+    j: int,
+    name: str,
+    value &: str,
+    dead &: Vector<int>,
+    made &: Vector<str>
 ): bool:
     if i >= ps.Len():
         ret j >= xs.Len()
@@ -205,19 +246,21 @@ func _cap_step(
     p := ps.Get(i)
     if _is_splat(p):
         if _named(p, name):
-            value = _join_rest(xs, j)
+            joined := _join_rest(xs, j)
+            made.Push(joined)
+            value = joined
         end
         ret true
     end
     if _is_optional(p):
         if j < xs.Len():
             mut v := value
-            if _cap(ps, xs, i + 1, j + 1, name, v, dead):
+            if _cap(ps, xs, i + 1, j + 1, name, v, dead, made):
                 value = _named(p, name) ? xs.Get(j) : v
                 ret true
             end
         end
-        ret _cap(ps, xs, i + 1, j, name, value, dead)
+        ret _cap(ps, xs, i + 1, j, name, value, dead, made)
     end
     if j >= xs.Len():
         ret false
@@ -225,7 +268,7 @@ func _cap_step(
     x := xs.Get(j)
     if _is_param(p):
         mut v := value
-        if not _cap(ps, xs, i + 1, j + 1, name, v, dead):
+        if not _cap(ps, xs, i + 1, j + 1, name, v, dead, made):
             ret false
         end
         value = _named(p, name) ? x : v
@@ -234,20 +277,27 @@ func _cap_step(
     if not str.Equals(p, x):
         ret false
     end
-    ret _cap(ps, xs, i + 1, j + 1, name, value, dead)
+    ret _cap(ps, xs, i + 1, j + 1, name, value, dead, made)
 end
 
 func _cap(
-    ps: Vector<str>, xs: Vector<str>, i: int, j: int, name: str, value &: str, dead &: Vector<int>
+    ps: Vector<str>,
+    xs: Vector<str>,
+    i: int,
+    j: int,
+    name: str,
+    value &: str,
+    dead &: Vector<int>,
+    made &: Vector<str>
 ): bool:
     if dead.Len() == 0:
-        ret _cap_step(ps, xs, i, j, name, value, dead)
+        ret _cap_step(ps, xs, i, j, name, value, dead, made)
     end
     k := i * (xs.Len() + 1) + j
     if dead.Get(k) != 0:
         ret false
     end
-    if _cap_step(ps, xs, i, j, name, value, dead):
+    if _cap_step(ps, xs, i, j, name, value, dead, made):
         ret true
     end
     dead.Set(k, 1)
@@ -270,12 +320,14 @@ func _capture(pattern: str, path: str, name: str, value &: str): bool:
             dead.Push(0)
         end
     end
-    ok := _cap(ps, xs, 0, 0, name, value, dead)
+    mut made := Vector {} as Vector<str>
+    ok := _cap(ps, xs, 0, 0, name, value, dead, made)
     if value.Len() > 0:
         value = str.Clone(value)
     else:
         value = ""
     end
+    _drop_all(made)
     _drop_all(ps)
     _drop_all(xs)
     ret ok
@@ -331,6 +383,40 @@ pub func Normalize(path: str): str:
     _drop(joined)
     keep.Free()
     _drop_all(segs)
+    ret out
+end
+
+@en "Slash"
+@fa "اسلش پایانی"
+pub func Slash(url: str): str:
+    n := url.Len()
+    mut cut := n
+    q := str.IndexFrom(url, "?", 0)
+    if q >= 0:
+        cut = q
+    end
+    h := str.IndexFrom(url, "#", 0)
+    if h >= 0 and h < cut:
+        cut = h
+    end
+    if not str.StartsWith(url, "/") or str.StartsWith(url, "//"):
+        ret str.Clone(url)
+    end
+    mut last := 0
+    mut next := str.IndexFrom(url, "/", 1)
+    until next >= 0 and next < cut:
+        last = next
+        next = str.IndexFrom(url, "/", next + 1)
+    end
+    dot := str.IndexFrom(url, ".", last)
+    if last == cut - 1 or (dot >= 0 and dot < cut):
+        ret str.Clone(url)
+    end
+    head := str.Substr(url, 0, cut)
+    tail := str.Substr(url, cut, n - cut)
+    out := head + "/" + tail
+    _drop(head)
+    _drop(tail)
     ret out
 end
 
@@ -440,13 +526,18 @@ pub func Query(query: str, name: str): str:
         end
         pair := str.Substr(query, i, e - i)
         sep := str.IndexFrom(pair, "=", 0)
-        key := sep < 0 ? pair : str.Substr(pair, 0, sep)
-        if str.Equals(Unescape(str.Replace(key, "+", " ")), name):
-            if sep < 0:
-                ret ""
+        key := _query_text(pair, 0, sep < 0 ? pair.Len() : sep)
+        found := str.Equals(key, name)
+        _drop(key)
+        if found:
+            mut value := ""
+            if sep >= 0 and sep + 1 < pair.Len():
+                value = _query_text(pair, sep + 1, pair.Len() - sep - 1)
             end
-            ret Unescape(str.Replace(str.Substr(pair, sep + 1, pair.Len() - sep - 1), "+", " "))
+            _drop(pair)
+            ret value
         end
+        _drop(pair)
         i = e + 1
     end
     ret ""
@@ -550,7 +641,14 @@ end
 @en "Push"
 @fa "افزودن"
 pub func Push(h &: History, path: str):
-    h.entries = _take(h.entries, h.index + 1)
+    mut keep := h.index + 1
+    if keep > h.entries.Len():
+        keep = h.entries.Len()
+    end
+    if keep < 0:
+        keep = 0
+    end
+    h.entries = _cut(h.entries, keep)
     h.entries.Push(path)
     h.index = h.entries.Len() - 1
 end

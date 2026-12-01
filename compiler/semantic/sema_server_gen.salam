@@ -42,6 +42,8 @@ mut g_srv_orig_body := Vector {} as Vector<int>
 
 mut g_srv_stub_seq := 0
 
+mut g_srv_note_calls := Vector {} as Vector<int>
+
 func srv_result_type(
     s &: Sema, t: int
 ): int:
@@ -190,6 +192,22 @@ func srv_add_import(a &: at.Ast, program: int, en: str, fa: bool, pending &: Vec
     pending.Push(id)
 end
 
+func go_inject_import(s &: Sema, a &: at.Ast, program: int):
+    if s.in_pkg or a.go_use == 0 or srv_has_import(a, program, "pool", "استخر"):
+        ret
+    end
+    id := at.NewNode(a, at.AST_IMPORT)
+    at.SetName(a, id, a.go_use == 2 ? "استخر" : "pool")
+    mut pn := at.Get(a, program)
+    mut merged := Vector {} as Vector<int>
+    merged.Push(id)
+    repeat pn.list.Len() in m:
+        merged.Push(pn.list.Get(m))
+    end
+    pn.list = merged
+    at.Put(a, program, pn)
+end
+
 func server_inject_imports(s &: Sema, a &: at.Ast, program: int):
     if s.in_pkg:
         ret
@@ -241,6 +259,16 @@ func srv_param_default_present(s &: Sema, t: int): bool:
     ret opt_inner(s, t) != TYPE_NONE
 end
 
+func srv_is_str_list(spelled: str): bool:
+    ret str.Equals(spelled, "Vector_str") or str.Equals(spelled, "Vector<str>")
+end
+
+func srv_drop_list(name: str): str:
+    mut out := "repeat " + name + ".Len() in __k:\n"
+    out += "    " + g_srv_pg + ".PageDrop(" + name + ".Get(__k))\n"
+    ret out + "end\n" + name + ".Clear()\n"
+end
+
 func srv_wrapper_source(s &: Sema, a &: at.Ast, fid: int, idx: int): str:
     fn := at.Get(a, fid)
     sigid := srv_find_sig(s, fid, fn.name)
@@ -251,6 +279,8 @@ func srv_wrapper_source(s &: Sema, a &: at.Ast, fid: int, idx: int): str:
     mut out := "func __salam_srv_" + idx + "(c: i64):\n"
     out += "    __a := " + g_srv_ssr + ".Args(c)\n"
     mut call := derive_ident(fn.name) + "("
+    mut texts := ""
+    mut lists := ""
     repeat fn.list.Len() in i:
         if i >= sg.params.Len():
             break
@@ -261,34 +291,57 @@ func srv_wrapper_source(s &: Sema, a &: at.Ast, fid: int, idx: int): str:
             ret ""
         end
         key := jd_quote(pn)
-        out += "    mut __p" + i + " := " + srv_zero(s, sg.params.Get(i), sp) + "\n"
+        text := str.Equals(sp, "str")
+        slot := (text ? "__t" : "__p") + i
+        out += "    mut " + slot + " := " + srv_zero(s, sg.params.Get(i), sp) + "\n"
+        if text:
+            texts += "    __p" + i + " := " + g_srv_pg + ".PageArg(__t" + i + ")\n"
+        end
+        listed := srv_is_str_list(sp)
         if srv_param_default_present(s, sg.params.Get(i)):
             ipt := opt_inner(s, sg.params.Get(i))
             isp := srv_spell(s, ipt)
-            out += "    if " + g_srv_json + ".Has(__a, " + key + ") and " + g_srv_json +
-                ".GetRaw(__a, " + key + ") != \"null\":\n"
+            raw := "__w" + i
+            out += "    " + raw + " := " + g_srv_json + ".GetRaw(__a, " + key + ")\n"
+            out += "    if " + g_srv_json + ".Has(__a, " + key + ") and " + raw + " != \"null\":\n"
             out += "        mut __q" + i + " := " + srv_zero(s, ipt, isp) + "\n"
             out += "        try:\n"
-            out += "            " + g_srv_json + ".Unmarshal(" + g_srv_json + ".GetRaw(__a, " +
-                key + "), __q" + i + ")\n"
+            out += "            " + g_srv_json + ".Unmarshal(" + raw + ", __q" + i + ")\n"
             out += "        catch __e:\n"
+            out += srv_indent(lists, "            ")
+            if srv_is_str_list(isp):
+                out += srv_indent(srv_drop_list("__q" + i), "            ")
+            end
+            out += "            " + g_srv_pg + ".PageDrop(" + raw + ")\n"
             out += "            " + g_srv_ssr + ".Reject(c, 400, \"bad arguments\")\n"
             out += "            ret\n"
             out += "        end\n"
-            out += "        __p" + i + " = __q" + i + "\n"
+            out += "        " + slot + " = __q" + i + "\n"
             out += "    end\n"
+            out += "    " + g_srv_pg + ".PageDrop(" + raw + ")\n"
         else:
             out += "    if not " + g_srv_json + ".Has(__a, " + key + "):\n"
+            out += srv_indent(lists, "        ")
             out += "        " + g_srv_ssr + ".Reject(c, 400, \"missing argument\")\n"
             out += "        ret\n"
             out += "    end\n"
+            raw := "__w" + i
+            out += "    " + raw + " := " + g_srv_json + ".GetRaw(__a, " + key + ")\n"
             out += "    try:\n"
-            out += "        " + g_srv_json + ".Unmarshal(" + g_srv_json + ".GetRaw(__a, " + key +
-                "), __p" + i + ")\n"
+            out += "        " + g_srv_json + ".Unmarshal(" + raw + ", " + slot + ")\n"
             out += "    catch __e:\n"
+            out += srv_indent(lists, "        ")
+            if listed:
+                out += srv_indent(srv_drop_list(slot), "        ")
+            end
+            out += "        " + g_srv_pg + ".PageDrop(" + raw + ")\n"
             out += "        " + g_srv_ssr + ".Reject(c, 400, \"bad arguments\")\n"
             out += "        ret\n"
             out += "    end\n"
+            out += "    " + g_srv_pg + ".PageDrop(" + raw + ")\n"
+            if listed:
+                lists += srv_drop_list(slot)
+            end
         end
         if i > 0:
             call += ", "
@@ -296,6 +349,7 @@ func srv_wrapper_source(s &: Sema, a &: at.Ast, fid: int, idx: int): str:
         call += "__p" + i
     end
     call += ")"
+    out += texts
     rtype := srv_result_type(s, sg.ret_type)
     is_void := srv_is_void(s, rtype)
     mut inner := ""
@@ -440,6 +494,7 @@ func srv_wrap_returns(s &: Sema, a &: at.Ast, fid: int, node: int, idx: int, dep
             if cn.list.Len() > 0:
                 cn.list.Set(0, n.a)
                 at.Put(a, cid, cn)
+                g_srv_note_calls.Push(cid)
                 mut rn := at.Get(a, node)
                 rn.a = cid
                 at.Put(a, node, rn)
@@ -462,6 +517,15 @@ func srv_wrap_returns(s &: Sema, a &: at.Ast, fid: int, node: int, idx: int, dep
     repeat n.list.Len() in k:
         srv_wrap_returns(s, a, fid, n.list.Get(k), idx, depth + 1)
     end
+end
+
+func srv_note_arg(a &: at.Ast, call: int): int:
+    each id in g_srv_note_calls:
+        if id == call:
+            ret at.Child(a, call, 0)
+        end
+    end
+    ret 0
 end
 
 func srv_stub_body_source(s &: Sema, a &: at.Ast, fid: int, idx: int): str:

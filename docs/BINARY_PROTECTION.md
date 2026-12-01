@@ -8,31 +8,31 @@ lets you remove the first two and makes the third less useful, so a casual
 `strings`, `nm`, `objdump` or decompiler pass learns much less.
 
 ```sh
-salam build main.salam --backend=c --protect --release -o myapp
+salam build main.salam --protect --release -o myapp
 ```
 
 `--protect` works on `salam build`, `salam run` and the other commands that
-compile through the C backend (`--obfuscate` is an alias). It is off by
-default, so a build without the flag behaves exactly as before. A compiler
-that has LLVM linked in, such as the release builds for Linux x86-64,
-macOS and Windows x86-64, builds with the LLVM backend unless told
-otherwise, so pass `--backend=c` (or name a C compiler with `--cc=`) with
-`--protect`.
+build programs (`--obfuscate` is an alias), with the native, LLVM and C
+backends. It is off by default, so a build without the flag behaves exactly as
+before.
 
 ## What `--protect` does
 
-1. **Encrypts every string literal in the C backend.** Each literal is stored
-   in the object file as bytes XORed with a key derived from that literal and
-   its position. A small `static` function decrypts it once on first use into a
-   thread-local buffer, and the program calls that function where the literal
-   used to be. `strings myapp` therefore shows no messages, URLs, prompts or
-   tokens that appear in the source.
+1. **Encrypts every string literal.** Each literal is stored in the object
+   file as bytes XORed with a key derived from that literal and its position.
+   The C backend decrypts a literal on first use into a thread-local buffer.
+   The native and LLVM backends decrypt all literals in place when the program
+   starts or the library is loaded, so they are readable in the memory of the
+   running process from the start. `strings myapp` therefore shows no messages,
+   URLs, prompts or tokens that appear in the source.
 2. **Strips the symbol table** after linking. Salam mangles every function name
    with its package and signature, and `--protect` removes those names from the
    executable (`strip` on macOS, `strip --strip-all` elsewhere, then an ad-hoc
    `codesign` on macOS so the modified binary still runs). `nm` and
    `objdump -t` no longer list your functions, and a decompiler has to invent
-   names such as `sub_4011A0` for everything.
+   names such as `sub_4011A0` for everything. A macOS program built on
+   another system keeps symbol names; the compiler warns about it, so strip it
+   on a Mac.
 3. **Keeps source paths out of the build.** Line and file information is only
    emitted with `-g`; do not pass `-g` (or `--debug-info`) for a release.
 
@@ -58,12 +58,9 @@ determined reverse engineer.
   JavaScript, and `salam build --target=wasm32-*` produces WebAssembly; their
   payload can always be inspected. Protect those with a server-side API, not
   with `--protect`.
-- **The LLVM and native backends keep their string literals.** `--protect` on
-  an LLVM or native build prints a warning: string obfuscation is implemented
-  in the C backend only. Symbol stripping also happens there, after the C
-  compiler has linked the executable. With no `--backend`, a compiler picks
-  native on Windows on Arm, LLVM when it has LLVM linked in, and C otherwise,
-  so pass `--backend=c` when you want both features.
+- **Freestanding builds keep their literals readable.** Nothing there runs
+  the decryption at start, so the compiler leaves the strings as they are and
+  warns.
 - **A debugger still wins.** `--protect` is not an anti-debugging or anti-tamper
   system. If you need licence enforcement, put the check behind a network call
   and sign your releases.
@@ -71,12 +68,13 @@ determined reverse engineer.
 ## Recommended release recipe
 
 ```sh
-salam build src/main.salam --backend=c --protect --release --lto -o dist/myapp
+salam build src/main.salam --protect --release -o dist/myapp
 ```
 
 - `--release` removes the safety checks.
-- `--lto` lets the C compiler optimise across the whole program, which also
-  gives the decompiler less compiler-generated structure to follow.
+- With `--backend=c`, `--lto` lets the C compiler optimise across the whole
+  program, which also gives the decompiler less compiler-generated structure to
+  follow.
 - Do not pass `--debug-info`, `--asan` or `--keep-temp` for a shipped build.
 - Keep the `.salam` sources and object files; `--protect` only hardens the
   executable you publish.

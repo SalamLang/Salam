@@ -239,6 +239,18 @@ func param_count(v &: Lv, a &: at.Ast, s &: sm.Sema, fn: int, sig: int, fname: s
     ret n < m ? n : m
 end
 
+func fn_is_cold(fname: str): bool:
+    each prefix in [
+        "salam_ui_", "salam_style_", "salam_typeset_", "salam_image_", "salam_compress_",
+        "salam_window_", "salam_numfmt_", "salam_bidi_", "salam_reactive_"
+    ]:
+        if str.StartsWith(fname, prefix):
+            ret true
+        end
+    end
+    ret false
+end
+
 func fn_header(
     v &: Lv,
     s &: sm.Sema,
@@ -295,7 +307,7 @@ func fn_header(
             co.SbPuts(hdr, " noreturn")
         end
     end
-    if v.optsize:
+    if v.optsize or (v.cold_size and fn_is_cold(fname)):
         co.SbPuts(hdr, " optsize")
     end
     if v.minsize:
@@ -337,6 +349,29 @@ func spill_params(v &: Lv, s &: sm.Sema, a &: at.Ast, fn: int, sig: int):
     end
 end
 
+func unit_of_function(v &: Lv, s &: sm.Sema, a &: at.Ast, fn: int, owner: int): str:
+    if not v.mark_units:
+        ret ""
+    end
+    fnode := at.Get(a, fn)
+    if fnode.synthetic:
+        ret ""
+    end
+    if owner != 0:
+        decl := sm.SymAt(s, owner).decl
+        if decl != 0 and at.Get(a, decl).synthetic:
+            ret ""
+        end
+    end
+    ret fnode.src_file
+end
+
+func out_unit_mark(v &: Lv):
+    if str.Len(v.cur_unit) > 0:
+        out_g(v, "; salam-unit " + v.cur_unit + "\n")
+    end
+end
+
 func emit_function(v &: Lv, s &: sm.Sema, a &: at.Ast, fn: int, owner: int):
     saved_mres := v.match_result_ptr
     saved_mts := v.match_result_ts
@@ -367,7 +402,9 @@ func emit_function_body(v &: Lv, s &: sm.Sema, a &: at.Ast, fn: int, owner: int)
     if sig == 0:
         ret
     end
-    is_entry0 := owner == 0 and str.Equals(fnode.name, v.entry)
+    fpkg := pkg_of_scope(s, v.pkg_scope)
+    in_entry_pkg := fnode.is_extern or str.Len(fpkg) == 0 or str.Equals(fpkg, "main")
+    is_entry0 := owner == 0 and str.Equals(fnode.name, v.entry) and in_entry_pkg
     is_main0 := is_entry0 and not v.freestanding
     is_impl := owner != 0 and sm.SymAt(s, owner).kind == sm.SYM_TYPEIMPL
     rts := sm.ToString(s, sm.SigAt(s, sig).ret_type)
@@ -459,6 +496,8 @@ func emit_function_body(v &: Lv, s &: sm.Sema, a &: at.Ast, fn: int, owner: int)
     saved_defers := v.defers
     saved_hw := v.hw_used
     v.hw_used = false
+    saved_unit := v.cur_unit
+    v.cur_unit = unit_of_function(v, s, a, fn, owner)
     v.bb = str.NewBuilder()
     v.ba = str.NewBuilder()
     v.in_fn = true
@@ -491,6 +530,9 @@ func emit_function_body(v &: Lv, s &: sm.Sema, a &: at.Ast, fn: int, owner: int)
     spill_params(v, s, a, fn, sig)
     if is_entry0 and v.freestanding:
         emit_global_inits(v, s, a)
+    end
+    if is_main0 and v.protect and not v.lib_mode:
+        protect_init_call(v)
     end
     if is_main0:
         if crash_on(v):
@@ -539,9 +581,10 @@ func emit_function_body(v &: Lv, s &: sm.Sema, a &: at.Ast, fn: int, owner: int)
             )
         end
     end
+    out_unit_mark(v)
     out_g(v, header_out)
     out_g(v, "entry:\n")
-    out_g(v, co.SbCstr(v.ba))
+    out_g_sb(v, v.ba)
     out_g(v, body_txt)
     out_g(v, "}\n\n")
     str.BufFree(v.bb)
@@ -574,6 +617,7 @@ func emit_function_body(v &: Lv, s &: sm.Sema, a &: at.Ast, fn: int, owner: int)
     v.locals = saved_locals
     v.defers = saved_defers
     v.hw_used = saved_hw
+    v.cur_unit = saved_unit
     v.pkg_scope = saved_ps
 end
 
@@ -870,6 +914,35 @@ func emit_impls(v &: Lv, s &: sm.Sema, a &: at.Ast):
     emit_impls_in(v, s, a, s.global)
 end
 
+func emit_named_exports(v &: Lv, s &: sm.Sema, a &: at.Ast, program: int):
+    repeat v.exports.Len() in i:
+        spec := v.exports.Get(i)
+        colon := str.IndexOf(spec, ":")
+        fname := str.Substr(spec, 0, colon)
+        cname := str.Substr(spec, colon + 1, str.Len(spec) - colon - 1)
+        repeat at.ChildCount(a, program) in j:
+            did := at.Child(a, program, j)
+            d := at.Get(a, did)
+            if d.kind != at.AST_FUNC_DEF or d.a == 0 or not str.Equals(d.name, fname):
+                continue
+            end
+            sig := sig_of(v, s, a, did, 0)
+            if sig == 0 or at.Typarams(a, d.ext).Len() > 0:
+                continue
+            end
+            mut target := d.name
+            if not d.is_extern:
+                target = mangle(v, s, "", d.name, sig)
+            else ex_needs_abi(v, s, a, sig):
+                target = "salam_export." + d.name
+            end
+            ensure_fn(v, s, a, did, 0, 0)
+            ex_thunk(v, s, a, sig, target, cname, false)
+            break
+        end
+    end
+end
+
 func emit_lib_init(v &: Lv, s &: sm.Sema, a &: at.Ast):
     saved_bb := v.bb
     saved_ba := v.ba
@@ -881,6 +954,9 @@ func emit_lib_init(v &: Lv, s &: sm.Sema, a &: at.Ast):
     v.in_fn = true
     v.tmp = 0
     v.term = false
+    if v.protect:
+        protect_init_call(v)
+    end
     if v.single_threaded:
         need(v, LV_H_OUTBUF)
         emit(v, new_tmp(v) + " = call i32 @atexit(ptr @salam_out_flush)")
@@ -889,8 +965,8 @@ func emit_lib_init(v &: Lv, s &: sm.Sema, a &: at.Ast):
     emit(v, "ret void")
     out_g(v, "define internal void @salam_lib_init() nounwind {\n")
     out_g(v, "entry:\n")
-    out_g(v, co.SbCstr(v.ba))
-    out_g(v, co.SbCstr(v.bb))
+    out_g_sb(v, v.ba)
+    out_g_sb(v, v.bb)
     out_g(v, "}\n\n")
     out_g(
         v,

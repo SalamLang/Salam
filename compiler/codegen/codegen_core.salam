@@ -62,7 +62,9 @@ func emit_deferred_globals(g &: Cg, s &: sm.Sema, a &: at.Ast):
             continue
         end
         is_array := str.IndexOf(ts, "[") >= 0
-        prot_arr := g.protect and is_array and d.a != 0 and cg_has_string_lit(a, d.a)
+        owned_lit := s.own_ffields.Size() > 0 and cg_has_struct_lit(a, d.a)
+        prot_arr := is_array and d.a != 0 and
+            (owned_lit or (g.protect and cg_has_string_lit(a, d.a)))
         array_copy := is_array and d.a != 0 and (cg_is_array_place(a, d.a) or prot_arr)
         act := array_copy ? cg_array_ctype(ts) : ""
         if array_copy and str.Len(act) > 0:
@@ -148,6 +150,38 @@ func cg_has_string_lit(a &: at.Ast, id: int): bool:
     ret false
 end
 
+func cg_has_struct_lit(a &: at.Ast, id: int): bool:
+    if id == 0:
+        ret false
+    end
+    n := at.Get(a, id)
+    if n.kind == at.AST_STRUCT_LIT:
+        ret true
+    end
+    if cg_has_struct_lit(a, n.a) or cg_has_struct_lit(a, n.b) or cg_has_struct_lit(a, n.c):
+        ret true
+    end
+    repeat n.list.Len() in i:
+        if cg_has_struct_lit(a, n.list.Get(i)):
+            ret true
+        end
+    end
+    ret false
+end
+
+func cg_global_protected(g &: Cg, s &: sm.Sema, a &: at.Ast, value: int): bool:
+    owned_lit := s.own_ffields.Size() > 0 and cg_has_struct_lit(a, value)
+    ret owned_lit or (g.protect and value != 0 and cg_has_string_lit(a, value))
+end
+
+func cg_global_is_const(g &: Cg, s &: sm.Sema, a &: at.Ast, did: int, ts: str): bool:
+    d := at.Get(a, did)
+    ret d.kind == at.AST_CONST_DECL and str.IndexOf(ts, "[") < 0 and not type_is_callable(ts) and
+        not cg_global_protected(
+            g, s, a, d.a
+        )
+end
+
 func emit_globals(g &: Cg, s &: sm.Sema, a &: at.Ast, program: int):
     prog := at.Get(a, program)
     repeat prog.list.Len() in i:
@@ -163,7 +197,7 @@ func emit_globals(g &: Cg, s &: sm.Sema, a &: at.Ast, program: int):
         gname := cg_global_cname(g.pkg, d.name)
         decl := cg_decl_cn(ts, gname)
         is_array := str.IndexOf(ts, "[") >= 0
-        prot_str := g.protect and d.a != 0 and cg_has_string_lit(a, d.a)
+        prot_str := cg_global_protected(g, s, a, d.a)
         prot_arr := prot_str and is_array
         array_copy := (is_array and d.a != 0 and cg_is_array_place(a, d.a)) or prot_arr
         act := array_copy ? cg_array_ctype(ts) : ""
@@ -174,11 +208,7 @@ func emit_globals(g &: Cg, s &: sm.Sema, a &: at.Ast, program: int):
             out(g, decl + ";\n")
             g.deferred_globals.Push(did)
         else:
-            mut want_const := d.kind == at.AST_CONST_DECL and not is_array and
-                not type_is_callable(ts)
-            if prot_str:
-                want_const = false
-            end
+            want_const := cg_global_is_const(g, s, a, did, ts)
             gct_const := want_const and str.StartsWith(cg_ctype(ts), "const ")
             pfx := (want_const and not gct_const) ? "const " : ""
             if d.a != 0:

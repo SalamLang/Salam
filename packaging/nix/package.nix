@@ -74,7 +74,7 @@ stdenv.mkDerivation {
     runHook preInstallCheck
 
     printf 'func main:\n    println "salam"\nend\n' > hello.salam
-    $out/bin/salam exec hello.salam | grep -qx salam
+    $out/bin/salam run hello.salam --backend=vm | grep -qx salam
 
     runHook postInstallCheck
   '';

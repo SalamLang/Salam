@@ -102,7 +102,7 @@ in a locale that accepts them.
 root:
 
 ```sh
-salam exec extensions/tools/gen_syntaxes.salam --timeout=180000
+salam run --backend=vm extensions/tools/gen_syntaxes.salam --timeout=180000
 ```
 
 `salam-keys.nanorc` is written by hand.

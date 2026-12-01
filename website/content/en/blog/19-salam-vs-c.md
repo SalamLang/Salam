@@ -1,5 +1,5 @@
 ---
-title: Salam vs C: simpler code in the same native performance range?
+title: Salam vs C: simpler code at native speed or faster?
 seo_title: Salam vs C: Syntax, Memory, Safety and Speed Compared
 description: Salam vs C side by side: the same programs in both, Vector and defer against malloc and free, strings, bounds checks, calling C, speed, and when to pick each.
 keywords: Salam vs C, C alternative, C replacement language, manual memory management, defer vs free, bounds checking, undefined behavior, call C from Salam, native performance, systems programming language
@@ -8,7 +8,7 @@ summary: The same small programs written in C and in Salam, followed by an hones
 date: 2026-11-11
 ---
 
-Salam and C are both compiled, statically typed languages without a garbage collector, and on the project's benchmark they finish in the same performance range. The difference is in what you write and what the compiler checks for you. C gives you a small language, a huge ecosystem and complete control, at the price of undefined behavior and manual bookkeeping. Salam keeps manual memory management but adds growable containers, `defer`, bounds checks in development builds, type inference and a compiler that rejects many mistakes C accepts.
+Salam and C are both compiled, statically typed languages without a garbage collector, and on the project's benchmark Salam is faster than C on average and on 25 of 39 programs. The difference is in what you write and what the compiler checks for you. C gives you a small language, a huge ecosystem and complete control, at the price of undefined behavior and manual bookkeeping. Salam keeps manual memory management but adds growable containers, `defer`, bounds checks in development builds, type inference and a compiler that rejects many mistakes C accepts.
 
 This comparison puts the same programs side by side, then goes through memory, strings, safety, interop and performance. Salam can call C directly, so for many projects the question is not "Salam or C" but "which parts in which language".
 
@@ -241,7 +241,7 @@ The Persian word "salam" is 8 bytes and 4 letters, a small reminder of why the t
 
 ## Performance and tooling {#performance}
 
-On the project's benchmark of 39 programs that use the same algorithm in every language, Salam averaged 10.6 ms and C 11.7 ms, with C built by `gcc -O3` and Salam by its LLVM backend at `-O3`. That is the same range, not a win: most programs run for a few milliseconds, so process start-up is part of each number, and gaps under about 5% change from run to run. C was ahead on programs such as n-queens (35.7 ms against 41.1), recursive Fibonacci (2.4 against 3.1) and an LCG random number loop (17.9 against 19.4). The [speed page](/speed/) has every number, and [the careful reading of the benchmark](/blog/is-salam-faster-than-c-and-rust/) explains why the averages should not be read as a ranking.
+On the project's benchmark of 39 programs that use the same algorithm in every language, Salam averaged 10.6 ms and C 11.7 ms, with C built by `gcc -O3` and Salam by its LLVM backend at `-O3`. Salam was faster on average and took less time on 25 of the 39 programs, by more than 5% on 16 of them: Monte Carlo pi (12.4 ms against 22.9), edit distance (4.5 against 7.8) and counting sort (24.2 against 32.8) are among the clearest. On most programs the two are very close. C was ahead by more than 5% on four: recursive Fibonacci (2.4 against 3.1), n-queens (35.7 against 41.1), a counting loop (5.3 against 5.9) and an LCG random number loop (17.9 against 19.4). Most programs run for a few milliseconds, so process start-up is part of each number. The [speed page](/speed/) has every number and a newer run, and [the careful reading of the benchmark](/blog/is-salam-faster-than-c-and-rust/) explains the limits.
 
 On tooling, C gives you a choice of world-class compilers, debuggers, profilers and analyzers, and you assemble them with a build tool such as Make or CMake. Salam ships one executable that builds, tests (`salam test`), formats, generates documentation, runs a language server for editors, launches gdb or lldb (`salam debug`) and runs AddressSanitizer (`salam memcheck`). C's tools are deeper; Salam's are in one place.
 
@@ -267,7 +267,7 @@ Keep in mind that Salam is pre-1.0. The language still changes between releases,
 
 ### Is Salam a replacement for C?
 
-For applications, often yes; for every C use case, no. Salam covers the same native performance range with more help from the compiler, but C remains the language of operating systems, embedded firmware and stable library ABIs, and Salam itself relies on C runtimes on most platforms.
+For applications, often yes; for every C use case, no. Salam matches or beats C on most programs of its benchmark and gives more help from the compiler, but C remains the language of operating systems, embedded firmware and stable library ABIs, and Salam itself relies on C runtimes on most platforms.
 
 ### Is Salam memory safe?
 

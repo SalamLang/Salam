@@ -148,13 +148,13 @@ salam translate fa app.salam # rewrite English source as Persian
 salam build site.salam --platform=web  # turn a page program into HTML, CSS and JS
 ```
 
-There is also an interpreter (`salam exec`) that needs no C toolchain, a REPL, a documentation generator, a debugger launcher, a memory checker, a language server for editors and plugins for Visual Studio Code and ten other editors. If you would rather not install anything, the [online editor](https://editor.salamlang.ir) compiles and runs Salam in the browser.
+There is also an interpreter (`salam run --backend=vm`) that needs no C toolchain, a REPL, a documentation generator, a debugger launcher, a memory checker, a language server for editors and plugins for Visual Studio Code and ten other editors. If you would rather not install anything, the [online editor](https://editor.salamlang.ir) compiles and runs Salam in the browser.
 
 ## How fast is it? {#performance}
 
-Salam compiles to native code without a garbage collector, so it belongs with C, Rust and Go rather than with Python. The project's own benchmark compares 39 programs that use the same algorithm in every language. Measured on 27 October 2026, Salam averaged 10.6 ms, C 11.7 ms and Rust 11.3 ms. Against the fastest of C, C++, Rust and Go on each program, Salam was ahead on 6, level on 27 and behind on 6. Python took about 56 times as long.
+Salam compiles to native code without a garbage collector, so it belongs with C, Rust and Go rather than with Python. The project's own benchmark compares 39 programs that use the same algorithm in every language. Measured on 27 October 2026, Salam averaged 10.6 ms, faster than Rust at 11.3 ms and C at 11.7 ms, and it took less time than C on 25 of the 39 programs. Against the fastest of C, C++, Rust and Go on each program, Salam was ahead on 6, level on 27 and behind on 6. Python took about 56 times as long.
 
-Read those numbers as "the same range as C and Rust", not as a ranking. Most of the programs finish in a few milliseconds, so process start-up is part of every measurement, and gaps under about 5% change from run to run. The [speed page](/speed/) publishes every number and the raw data, and the article [Is Salam faster than C and Rust?](/blog/is-salam-faster-than-c-and-rust/) reads them carefully.
+On most programs the three are very close, and on some Salam is clearly faster than C, for example 1.7 times as fast on edit distance. The programs are short, so process start-up is part of every measurement, and gaps under about 5% change from run to run. The [speed page](/speed/) publishes every number, a newer run and the raw data, and the article [Is Salam faster than C and Rust?](/blog/is-salam-faster-than-c-and-rust/) reads them carefully.
 
 ## Who is Salam for? {#who}
 
@@ -179,7 +179,7 @@ None of these is permanent, but they matter when you choose a language for a pro
 Install the compiler with one command on Linux or macOS:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/SalamLang/Salam/refs/heads/main/install.sh | sh
+curl -fsSL https://cdn.salamlang.ir/install.sh | sh
 ```
 
 Windows users run the PowerShell command on the [install page](/install/). Then follow the [free course](/learn/), which goes from the first program to web servers in 47 short lessons, every one with complete programs and their real output.
@@ -192,7 +192,7 @@ It is a bilingual one. You can write a whole program in Persian or in English, a
 
 ### Is Salam compiled or interpreted?
 
-Compiled. `salam build` produces a native executable. An interpreter, `salam exec`, also exists for quick experiments on machines without a C compiler.
+Compiled. `salam build` produces a native executable. An interpreter, `salam run --backend=vm`, also exists for quick experiments on machines without a C compiler.
 
 ### Is Salam free?
 

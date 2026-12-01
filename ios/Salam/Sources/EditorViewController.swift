@@ -363,7 +363,7 @@ final class EditorViewController: UIViewController, UITextViewDelegate {
         if Engine.shared.isRunning {
             Engine.shared.stop()
         } else {
-            startJob(["exec", file.lastPathComponent], cwd: file.deletingLastPathComponent().path, interactive: true, done: nil)
+            startJob(["run", file.lastPathComponent, "--backend=vm"], cwd: file.deletingLastPathComponent().path, interactive: true, done: nil)
         }
     }
 

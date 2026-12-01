@@ -116,13 +116,17 @@ func _conv_err(s: str, kind: ErrorKind, message: str, offset: int, code: str): E
     ).WithPosition(offset, line, column).WithCode(code).Wrap("conv")
 end
 
-pure func _char_desc(s: str, bp: i8*, i: int, n: int): str:
+func _copy(text: str): str:
+    ret "" + text
+end
+
+func _char_desc(s: str, bp: i8*, i: int, n: int): str:
     c := _ub(bp, i)
-    if c == 32: ret "space" end
-    if c == 9: ret "tab" end
-    if c == 10: ret "line break" end
-    if c == 13: ret "carriage return" end
-    if c > 32 and c < 127: ret "character '" + char_from_code(c) + "'" end
+    if c == 32: ret _copy("space") end
+    if c == 9: ret _copy("tab") end
+    if c == 10: ret _copy("line break") end
+    if c == 13: ret _copy("carriage return") end
+    if c > 32 and c < 127: ret "character '" + s.Substr(i, 1) + "'" end
     mut w := 0
     if c >= 194 and c <= 223: w = 2
     else c >= 224 and c <= 239: w = 3
@@ -149,13 +153,38 @@ func _empty_err(s: str, at: int): Error:
     ret _conv_err(s, ErrorKind.Syntax, "empty input", at, "conv.empty")
 end
 
-func _parse_int(s: str, max_pos: i64, bits: str): i64 throw:
+func _quiet_err(): Error:
+    ret Error.New(ErrorKind.Syntax, "")
+end
+
+func _parse_bool(s: str, quiet: bool): bool throw:
+    n := s.Len()
+    bp := _bp(s)
+    i := _lead(bp, n)
+    e := _trail(bp, i, n)
+    w := e - i
+    if w == 0:
+        throw quiet ? _quiet_err() : _empty_err(s, i)
+    end
+    if _kw(bp, i, w, "true") or _kw(bp, i, w, "1") or _kw(bp, i, w, "yes") or _kw(bp, i, w, "on"):
+        ret true
+    end
+    if _kw(bp, i, w, "false") or _kw(bp, i, w, "0") or _kw(bp, i, w, "no") or _kw(bp, i, w, "off"):
+        ret false
+    end
+    if quiet: throw _quiet_err() end
+    throw _conv_err(
+        s, ErrorKind.Syntax, "'" + s.Substr(i, w) + "' is not a boolean", i, "conv.not_bool"
+    )
+end
+
+func _parse_int(s: str, max_pos: i64, bits: str, quiet: bool): i64 throw:
     n := s.Len()
     bp := _bp(s)
     mut i := _lead(bp, n)
     e := _trail(bp, i, n)
     if i >= e:
-        throw _empty_err(s, i)
+        throw quiet ? _quiet_err() : _empty_err(s, i)
     end
     start := i
     c0 := _ub(bp, i)
@@ -178,9 +207,10 @@ func _parse_int(s: str, max_pos: i64, bits: str): i64 throw:
             w = 2
         end
         if d < 0:
-            throw _bad_char(s, bp, i, n)
+            throw quiet ? _quiet_err() : _bad_char(s, bp, i, n)
         end
         if v < (lim + (d as i64)) / 10:
+            if quiet: throw _quiet_err() end
             throw _conv_err(
                 s, ErrorKind.OutOfRange, "number does not fit in " + bits, start, "conv.overflow"
             )
@@ -190,8 +220,9 @@ func _parse_int(s: str, max_pos: i64, bits: str): i64 throw:
         i += w
     end
     if not any:
+        if quiet: throw _quiet_err() end
         throw _conv_err(
-            s, ErrorKind.Syntax, "no digits after '" + char_from_code(c0) + "'", i,
+            s, ErrorKind.Syntax, "no digits after '" + s.Substr(start, 1) + "'", i,
             "conv.no_digits"
         )
     end
@@ -208,6 +239,42 @@ pure func _hex_digit(c: int): int:
     end
 end
 
+func _parse_hex(s: str, quiet: bool): i64 throw:
+    n := s.Len()
+    bp := _bp(s)
+    mut i := _lead(bp, n)
+    e := _trail(bp, i, n)
+    if i >= e:
+        throw quiet ? _quiet_err() : _empty_err(s, i)
+    end
+    start := i
+    if i + 1 < e and _ub(bp, i) == 48 and _ub(bp, i + 1) == 120:
+        i += 2
+    end
+    mut v := 0 as u64
+    mut any := false
+    until i < e:
+        d := _hex_digit(_ub(bp, i))
+        if d < 0:
+            throw quiet ? _quiet_err() : _bad_char(s, bp, i, n)
+        end
+        if v > (1152921504606846975 as u64):
+            if quiet: throw _quiet_err() end
+            throw _conv_err(
+                s, ErrorKind.OutOfRange, "number does not fit in 64 bits", start, "conv.overflow"
+            )
+        end
+        v = v * (16 as u64) + (d as u64)
+        any = true
+        i++
+    end
+    if not any:
+        if quiet: throw _quiet_err() end
+        throw _conv_err(s, ErrorKind.Syntax, "no digits after '0x'", i, "conv.no_digits")
+    end
+    ret v as i64
+end
+
 pure func _float_digit(bp: i8*, i: int, n: int): int:
     c := _ub(bp, i)
     if c >= 48 and c <= 57: ret 1 end
@@ -215,13 +282,13 @@ pure func _float_digit(bp: i8*, i: int, n: int): int:
     ret 0
 end
 
-func _float_check(s: str): int throw:
+func _float_check(s: str, quiet: bool): int throw:
     n := s.Len()
     bp := _bp(s)
     mut i := _lead(bp, n)
     e := _trail(bp, i, n)
     if i >= e:
-        throw _empty_err(s, i)
+        throw quiet ? _quiet_err() : _empty_err(s, i)
     end
     start := i
     c0 := _ub(bp, i)
@@ -259,8 +326,9 @@ func _float_check(s: str): int throw:
     end
     if not digits:
         if i < e:
-            throw _bad_char(s, bp, i, n)
+            throw quiet ? _quiet_err() : _bad_char(s, bp, i, n)
         end
+        if quiet: throw _quiet_err() end
         throw _conv_err(
             s,
             ErrorKind.Syntax,
@@ -288,41 +356,99 @@ func _float_check(s: str): int throw:
         end
         if not ed:
             if i < e:
-                throw _bad_char(s, bp, i, n)
+                throw quiet ? _quiet_err() : _bad_char(s, bp, i, n)
             end
+            if quiet: throw _quiet_err() end
             throw _conv_err(s, ErrorKind.Syntax, "no digits in the exponent", i, "conv.no_digits")
         end
     end
     if i < e:
-        throw _bad_char(s, bp, i, n)
+        throw quiet ? _quiet_err() : _bad_char(s, bp, i, n)
     end
     ret start
 end
 
 if not SALAM_KERNEL:
+    func _parse_float(s: str, quiet: bool): f64 throw:
+        start := try _float_check(s, quiet)
+        v := numfmt.ScanFloat(s)
+        if start >= 0 and v != 0.0 and v / 2.0 == v:
+            if quiet: throw _quiet_err() end
+            throw _conv_err(
+                s,
+                ErrorKind.OutOfRange,
+                "number does not fit in a 64-bit float",
+                start,
+                "conv.overflow"
+            )
+        end
+        ret v
+    end
+
+    func _signed(negative: bool, body: str): str:
+        if negative: ret "-" + body end
+        ret "" + body
+    end
+
     func _digits6(d: i64): str:
         mut ds := ""
         mut t := d
         until t > 0:
-            ds = char_from_code((t % 10) as int + 48).Concat(ds)
+            ch := "0123456789".Substr((t % 10) as int, 1)
+            ds = ch + ds
             t /= 10
         end
         until ds.Len() > 1 and ds.EndsWith("0"):
             ds = ds.Substr(0, ds.Len() - 1)
         end
-        ret ds
+        ret "" + ds
     end
 
     func _exp_str(e: int): str:
-        mut es := "e+"
+        mut sign := "e+"
         mut ea := e
         if e < 0:
-            es = "e-"
+            sign = "e-"
             ea = -e
         end
-        en := FormatInt(ea as i64)
-        if ea < 10: ret es.Concat("0").Concat(en) end
-        ret es.Concat(en)
+        pad := ea < 10 ? "0" : ""
+        en := numfmt.FormatInt(ea as i64)
+        ret sign + pad + en
+    end
+
+    func _scientific(ds: str, e: int): str:
+        es := _exp_str(e)
+        head := ds.Substr(0, 1)
+        if ds.Len() > 1:
+            tail := ds.Substr(1, ds.Len() - 1)
+            ret head + "." + tail + es
+        end
+        ret head + es
+    end
+
+    func _positional(ds: str, e: int): str:
+        if e >= 0:
+            k := e + 1
+            if ds.Len() <= k:
+                mut out := "" + ds
+                mut pad := k - ds.Len()
+                until pad > 0:
+                    out += "0"
+                    pad--
+                end
+                ret "" + out
+            end
+            whole := ds.Substr(0, k)
+            part := ds.Substr(k, ds.Len() - k)
+            ret whole + "." + part
+        end
+        mut zeros := ""
+        mut z := -e - 1
+        until z > 0:
+            zeros += "0"
+            z--
+        end
+        ret "0." + zeros + ds
     end
 
     func _fixed_digit(bp: i8*, n: int, j: int): int:
@@ -431,30 +557,14 @@ end
 @en "ParseBool"
 @fa "تجزیه منطقی"
 pub func ParseBool(s: str): bool throw:
-    n := s.Len()
-    bp := _bp(s)
-    i := _lead(bp, n)
-    e := _trail(bp, i, n)
-    w := e - i
-    if w == 0:
-        throw _empty_err(s, i)
-    end
-    if _kw(bp, i, w, "true") or _kw(bp, i, w, "1") or _kw(bp, i, w, "yes") or _kw(bp, i, w, "on"):
-        ret true
-    end
-    if _kw(bp, i, w, "false") or _kw(bp, i, w, "0") or _kw(bp, i, w, "no") or _kw(bp, i, w, "off"):
-        ret false
-    end
-    throw _conv_err(
-        s, ErrorKind.Syntax, "'" + s.Substr(i, w) + "' is not a boolean", i, "conv.not_bool"
-    )
+    ret try _parse_bool(s, false)
 end
 
 @en "ParseBoolOr"
 @fa "تجزیه منطقی با پیش فرض"
 pub func ParseBoolOr(s: str, fallback: bool): bool:
     try:
-        ret ParseBool(s)
+        ret _parse_bool(s, true)
     catch:
         ret fallback
     end
@@ -463,14 +573,14 @@ end
 @en "ParseInt"
 @fa "تجزیه عدد"
 pub func ParseInt(s: str): i64 throw:
-    ret try _parse_int(s, 9223372036854775807 as i64, "64 bits")
+    ret try _parse_int(s, 9223372036854775807 as i64, "64 bits", false)
 end
 
 @en "ParseIntOr"
 @fa "تجزیه عدد با پیش فرض"
 pub func ParseIntOr(s: str, fallback: i64): i64:
     try:
-        ret ParseInt(s)
+        ret _parse_int(s, 9223372036854775807 as i64, "64 bits", true)
     catch:
         ret fallback
     end
@@ -479,14 +589,14 @@ end
 @en "Atoi"
 @fa "رشته به عدد"
 pub inline func Atoi(s: str): int throw:
-    ret (try _parse_int(s, 2147483647 as i64, "32 bits")) as int
+    ret (try _parse_int(s, 2147483647 as i64, "32 bits", false)) as int
 end
 
 @en "AtoiOr"
 @fa "رشته به عدد با پیش فرض"
 pub func AtoiOr(s: str, fallback: int): int:
     try:
-        ret Atoi(s)
+        ret _parse_int(s, 2147483647 as i64, "32 bits", true) as int
     catch:
         ret fallback
     end
@@ -496,25 +606,14 @@ if not SALAM_KERNEL:
     @en "ParseFloat"
     @fa "تجزیه اعشار"
     pub func ParseFloat(s: str): f64 throw:
-        start := try _float_check(s)
-        v := numfmt.ScanFloat(s)
-        if start >= 0 and v != 0.0 and v / 2.0 == v:
-            throw _conv_err(
-                s,
-                ErrorKind.OutOfRange,
-                "number does not fit in a 64-bit float",
-                start,
-                "conv.overflow"
-            )
-        end
-        ret v
+        ret try _parse_float(s, false)
     end
 
     @en "ParseFloatOr"
     @fa "تجزیه اعشار با پیش فرض"
     pub func ParseFloatOr(s: str, fallback: f64): f64:
         try:
-            ret ParseFloat(s)
+            ret _parse_float(s, true)
         catch:
             ret fallback
         end
@@ -531,15 +630,15 @@ if not SALAM_KERNEL:
     @en "FormatFloatShort"
     @fa "قالب اعشار کوتاه"
     pub func FormatFloatShort(x: f64): str:
-        if x != x: ret "nan" end
+        if x != x: ret _signed(false, "nan") end
         mut v := x
-        mut sign := ""
+        mut negative := false
         if v < 0.0:
-            sign = "-"
+            negative = true
             v = -v
         end
-        if v == 0.0: ret sign.Concat("0") end
-        if v / 2.0 == v: ret sign.Concat("inf") end
+        if v == 0.0: ret _signed(negative, "0") end
+        if v / 2.0 == v: ret _signed(negative, "inf") end
         mut e := 0
         until v >= 10.0:
             v /= 10.0
@@ -556,45 +655,24 @@ if not SALAM_KERNEL:
         end
         ds := _digits6(d)
         if e < (-4) or e >= 6:
-            mut m := ds.Substr(0, 1)
-            if ds.Len() > 1:
-                m = m.Concat(".").Concat(ds.Substr(1, ds.Len() - 1))
-            end
-            ret sign.Concat(m).Concat(_exp_str(e))
-        else e >= 0:
-            k := e + 1
-            if ds.Len() <= k:
-                mut out := ds
-                mut pad := k - ds.Len()
-                until pad > 0:
-                    out = out.Concat("0")
-                    pad--
-                end
-                ret sign.Concat(out)
-            end
-            ret sign.Concat(ds.Substr(0, k)).Concat(".").Concat(ds.Substr(k, ds.Len() - k))
-        else:
-            mut zeros := ""
-            mut z := -e - 1
-            until z > 0:
-                zeros = zeros.Concat("0")
-                z--
-            end
-            ret sign.Concat("0.").Concat(zeros).Concat(ds)
+            sci := _scientific(ds, e)
+            ret _signed(negative, sci)
         end
+        plain := _positional(ds, e)
+        ret _signed(negative, plain)
     end
 
     @en "FormatFloatPrec"
     @fa "قالب اعشار با دقت"
     pub func FormatFloatPrec(x: f64, prec: int): str:
-        if x != x: ret "nan" end
+        if x != x: ret _signed(false, "nan") end
         mut v := x
-        mut sign := ""
+        mut negative := false
         if v < 0.0:
-            sign = "-"
+            negative = true
             v = -v
         end
-        if v / 2.0 == v and v > 0.0: ret sign.Concat("inf") end
+        if v / 2.0 == v and v > 0.0: ret _signed(negative, "inf") end
         mut p := prec
         if p < 0: p = 0 end
         if p > 15: p = 15 end
@@ -602,16 +680,21 @@ if not SALAM_KERNEL:
         repeat p:
             scale *= 10
         end
-        if v * (scale as f64) >= 9000000000000000.0: ret sign.Concat(_fixed_digits(v, p)) end
+        if v * (scale as f64) >= 9000000000000000.0:
+            wide := _fixed_digits(v, p)
+            ret _signed(negative, wide)
+        end
         total := (v * (scale as f64) + 0.5) as i64
         ip := total / scale
-        if p == 0: ret sign.Concat(FormatUint(ip as u64)) end
+        whole := numfmt.FormatUint(ip as u64)
+        if p == 0: ret _signed(negative, whole) end
         fp := total % scale
-        mut fs := FormatUint(fp as u64)
+        mut fs := numfmt.FormatUint(fp as u64)
         until fs.Len() < p:
-            fs = "0".Concat(fs)
+            fs = "0" + fs
         end
-        ret sign.Concat(FormatUint(ip as u64)).Concat(".").Concat(fs)
+        joined := whole + "." + fs
+        ret _signed(negative, joined)
     end
 end
 
@@ -632,44 +715,14 @@ end
 @en "ParseHex"
 @fa "تجزیه شانزده"
 pub func ParseHex(s: str): i64 throw:
-    n := s.Len()
-    bp := _bp(s)
-    mut i := _lead(bp, n)
-    e := _trail(bp, i, n)
-    if i >= e:
-        throw _empty_err(s, i)
-    end
-    start := i
-    if i + 1 < e and _ub(bp, i) == 48 and _ub(bp, i + 1) == 120:
-        i += 2
-    end
-    mut v := 0 as u64
-    mut any := false
-    until i < e:
-        d := _hex_digit(_ub(bp, i))
-        if d < 0:
-            throw _bad_char(s, bp, i, n)
-        end
-        if v > (1152921504606846975 as u64):
-            throw _conv_err(
-                s, ErrorKind.OutOfRange, "number does not fit in 64 bits", start, "conv.overflow"
-            )
-        end
-        v = v * (16 as u64) + (d as u64)
-        any = true
-        i++
-    end
-    if not any:
-        throw _conv_err(s, ErrorKind.Syntax, "no digits after '0x'", i, "conv.no_digits")
-    end
-    ret v as i64
+    ret try _parse_hex(s, false)
 end
 
 @en "ParseHexOr"
 @fa "تجزیه شانزده با پیش فرض"
 pub func ParseHexOr(s: str, fallback: i64): i64:
     try:
-        ret ParseHex(s)
+        ret _parse_hex(s, true)
     catch:
         ret fallback
     end

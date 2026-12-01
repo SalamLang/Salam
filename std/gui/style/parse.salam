@@ -14,33 +14,36 @@
 package style
 
 import str
+import mem
 import gui.color
 
 func _norm_text(text: str): str:
     mut b := str.NewBuilder()
     defer str.BufFree(b)
     mut quoted := false
-    each ch in text:
-        if ch == "\"":
+    n := text.Len()
+    mut i := 0
+    until i < n:
+        lead := (text[i] as u8) as int
+        if lead == 34:
             quoted = not quoted
-            str.BufAppend(b, ch)
+        end
+        if lead < 128:
+            if not quoted and (lead == 9 or lead == 10 or lead == 13):
+                str.BufAppendChar(b, 32)
+            else:
+                str.BufAppendChar(b, lead)
+            end
+            i++
             continue
         end
         if quoted:
-            str.BufAppend(b, ch)
-            continue
-        end
-        cp := ch.Len() == 1 ? (ch[0] as int) : 0
-        if cp == 9 or cp == 10 or cp == 13:
-            str.BufAppend(b, " ")
-            continue
-        end
-        if ch.Len() == 1:
-            str.BufAppend(b, ch)
+            str.BufAppendChar(b, lead)
+            i++
             continue
         end
         mut c := 0
-        _n := str.CodePointAt(ch, 0, c)
+        next := str.CodePointAt(text, i, c)
         d := str.DigitValue(c)
         if d >= 0:
             str.BufAppendChar(b, 48 + d)
@@ -51,10 +54,14 @@ func _norm_text(text: str): str:
         else c == 0x066B:
             str.BufAppend(b, ".")
         else:
-            str.BufAppend(b, ch)
+            repeat next - i in k:
+                str.BufAppendChar(b, (text[i + k] as u8) as int)
+            end
         end
+        i = next
     end
-    ret str.Trim(str.BufStr(b))
+    raw := str.BufStr(b)
+    ret str.Trim(raw)
 end
 
 func _split_top(t: str, sep: int, parts &: Vector<str>, err &: str): bool:
@@ -80,7 +87,8 @@ func _split_top(t: str, sep: int, parts &: Vector<str>, err &: str): bool:
                 ret false
             end
         else c == sep and depth == 0:
-            parts.Push(str.Trim(t.Substr(at, i - at)))
+            part := t.Substr(at, i - at)
+            parts.Push(str.Trim(part))
             at = i + 1
         end
     end
@@ -92,7 +100,8 @@ func _split_top(t: str, sep: int, parts &: Vector<str>, err &: str): bool:
         err = "a bracket is not closed"
         ret false
     end
-    parts.Push(str.Trim(t.Substr(at, n - at)))
+    tail := t.Substr(at, n - at)
+    parts.Push(str.Trim(tail))
     if sep == 44:
         each p in parts:
             if p == "":
@@ -102,6 +111,13 @@ func _split_top(t: str, sep: int, parts &: Vector<str>, err &: str): bool:
         end
     end
     ret true
+end
+
+func _free_list(list &: Vector<str>):
+    each s in list:
+        mem.Free(s as void*)
+    end
+    list.Free()
 end
 
 func _tokens(t: str): Vector<str>:
@@ -172,8 +188,11 @@ func _call_parts(t: str, name &: str, args &: str): bool:
             end
         end
     end
-    name = _name_key(str.Trim(t.Substr(0, open)))
-    args = str.Trim(t.Substr(open + 1, n - open - 2))
+    head := t.Substr(0, open)
+    head_text := str.Trim(head)
+    inner := t.Substr(open + 1, n - open - 2)
+    name = _name_key(head_text)
+    args = str.Trim(inner)
     ret true
 end
 
@@ -228,12 +247,12 @@ func _quantity(t: str, v &: f64, unit &: str): bool:
     mut args := ""
     if _call_parts(t, name, args):
         u := _unit_alias(name)
-        if u == "":
-            ret false
-        end
         mut x := 0.0
         e := _scan_number(args, 0, x)
-        if e != args.Len():
+        whole := e == args.Len()
+        _free_text(name)
+        _free_text(args)
+        if u == "" or not whole:
             ret false
         end
         v = x
@@ -284,8 +303,8 @@ func _len_neg(l: Len): bool:
 end
 
 func _parse_len(t: str, fr: bool, percent: bool, l &: Len, err &: str): bool:
-    toks := _tokens(t)
-    defer toks.Free()
+    mut toks := _tokens(t)
+    defer _free_list(toks)
     if toks.Len() == 0:
         err = "a length is missing"
         ret false
@@ -339,8 +358,8 @@ func _parse_len(t: str, fr: bool, percent: bool, l &: Len, err &: str): bool:
 end
 
 func _parse_num(t: str, percent: bool, v &: f64, err &: str): bool:
-    toks := _tokens(t)
-    defer toks.Free()
+    mut toks := _tokens(t)
+    defer _free_list(toks)
     if toks.Len() == 3 and toks.Get(1) == "/":
         mut a := 0.0
         mut b := 0.0
@@ -428,8 +447,10 @@ func _parse_ease(t: str, e &: Easing, err &: str): bool:
     if not _call_parts(t, name, args):
         ret false
     end
+    defer _free_text(name)
+    defer _free_text(args)
     mut parts := Vector {} as Vector<str>
-    defer parts.Free()
+    defer _free_list(parts)
     if not _split_top(args, 44, parts, err):
         ret false
     end
@@ -502,7 +523,7 @@ func _parse_stops(parts: Vector<str>, from: int, p &: Paint, err &: str): bool:
             i++
             continue
         end
-        toks := _tokens(part)
+        mut toks := _tokens(part)
         if toks.Len() >= 2:
             last := toks.Get(toks.Len() - 1)
             head := str.Trim(part.Substr(0, part.Len() - last.Len()))
@@ -510,12 +531,12 @@ func _parse_stops(parts: Vector<str>, from: int, p &: Paint, err &: str): bool:
             mut lerr := ""
             if _parse_color(head, c) and _parse_len(last, false, true, at, lerr):
                 p.stops.Push(Stop { color = c, at = at, has_at = true })
-                toks.Free()
+                _free_list(toks)
                 i++
                 continue
             end
         end
-        toks.Free()
+        _free_list(toks)
         err = "'" + part +
             "' is not a colour stop; write a colour, or a colour and a position like red 40%"
         ret false
@@ -526,7 +547,7 @@ end
 func _parse_at(part: str, p &: Paint, err &: str): bool:
     inner := part.Substr(1, part.Len() - 2)
     mut xs := Vector {} as Vector<str>
-    defer xs.Free()
+    defer _free_list(xs)
     if not _split_top(inner, 44, xs, err):
         ret false
     end
@@ -563,6 +584,8 @@ func _parse_paint(t: str, it &: Item, err &: str): int:
         "conic", "مخروطی": kind = PAINT_CONIC break end
         "image", "تصویر": kind = PAINT_IMAGE break end
     end
+    defer _free_text(name)
+    defer _free_text(args)
     if kind == 0:
         ret 0
     end
@@ -571,7 +594,9 @@ func _parse_paint(t: str, it &: Item, err &: str): int:
             err = "image takes a path in quotes, like image(\"photo.png\")"
             ret -1
         end
-        src := str.Lower(str.Trim(_unquote(args)))
+        quoted_path := _unquote(args)
+        trimmed := str.Trim(quoted_path)
+        src := str.Lower(trimmed)
         if str.StartsWith(src, "javascript:") or str.StartsWith(src, "vbscript:") or str.StartsWith(
             src, "data:text/html"
         ):
@@ -582,7 +607,7 @@ func _parse_paint(t: str, it &: Item, err &: str): int:
         ret 1
     end
     mut parts := Vector {} as Vector<str>
-    defer parts.Free()
+    defer _free_list(parts)
     if not _split_top(args, 44, parts, err):
         ret -1
     end
@@ -653,8 +678,10 @@ func _parse_tracks(t: str, inside: bool, out &: Vector<Item>, err &: str): bool:
     mut name := ""
     mut args := ""
     if _call_parts(t, name, args):
+        defer _free_text(name)
+        defer _free_text(args)
         mut parts := Vector {} as Vector<str>
-        defer parts.Free()
+        defer _free_list(parts)
         if not _split_top(args, 44, parts, err):
             ret false
         end
@@ -737,11 +764,11 @@ func _parse_tracks(t: str, inside: bool, out &: Vector<Item>, err &: str): bool:
     ret true
 end
 
-func _has(info: PropInfo, kind: int): bool:
+func _has(info &: PropInfo, kind: int): bool:
     ret (info.items & (1 << kind)) != 0
 end
 
-func _atom(info: PropInfo, t: str, it &: Item, err &: str): bool:
+func _atom(info &: PropInfo, t: str, it &: Item, err &: str): bool:
     if _is_quoted(t):
         if _has(info, ITEM_STR):
             it = Item { kind = ITEM_STR, text = _unquote(t) }
@@ -841,7 +868,7 @@ func _atom(info: PropInfo, t: str, it &: Item, err &: str): bool:
         end
     end
     if info.kind == KIND_FONTS and str.IndexOf(t, "(") < 0 and str.IndexOf(t, "[") < 0 and t != "":
-        it = Item { kind = ITEM_STR, text = t }
+        it = Item { kind = ITEM_STR, text = str.Clone(t) }
         ret true
     end
     ret false
@@ -851,7 +878,7 @@ func _word_list(words: str): str:
     ret str.Replace(words, "|", ", ")
 end
 
-func _form(info: PropInfo): str:
+func _form(info &: PropInfo): str:
     mut f := ""
     switch info.kind:
         KIND_WORD:
@@ -980,14 +1007,16 @@ func _quote_example(ex: str): str:
     ret out
 end
 
-func _fail(info: PropInfo, text: str, why: str, err &: str): bool:
+func _fail(info &: PropInfo, text: str, why: str, err &: str): bool:
     mut m := info.name + ": "
     if why != "":
         m += why + "; "
     else:
         m += "'" + text + "' is not valid; "
     end
-    m += "expected " + _form(info) + ", for example " + info.name + " = " + _quote_example(info.example)
+    m += "expected " + _form(info) + ", for example " + info.name + " = " + _quote_example(
+        info.example
+    )
     err = m
     ret false
 end
@@ -996,7 +1025,7 @@ func _alone(w: int): bool:
     ret w == KW_NONE or w == KW_ALL or w == KW_COVER or w == KW_CONTAIN
 end
 
-func _check_item(info: PropInfo, it: Item, err &: str): bool:
+func _check_item(info &: PropInfo, it: Item, err &: str): bool:
     if it.kind == ITEM_LEN and not info.negative and _len_neg(it.len):
         err = "a negative length is not allowed"
         ret false
@@ -1041,7 +1070,7 @@ func _groups(parts: Vector<str>, groups &: Vector<str>, err &: str): bool:
     ret true
 end
 
-func _parse_border(info: PropInfo, parts: Vector<str>, out &: Value, err &: str): bool:
+func _parse_border(info &: PropInfo, parts: Vector<str>, out &: Value, err &: str): bool:
     if parts.Len() > 3:
         err = "too many values"
         ret false
@@ -1094,9 +1123,9 @@ func _parse_border(info: PropInfo, parts: Vector<str>, out &: Value, err &: str)
     ret true
 end
 
-func _parse_shadow_group(info: PropInfo, g: str, text: bool, out &: Value, err &: str): bool:
+func _parse_shadow_group(info &: PropInfo, g: str, text: bool, out &: Value, err &: str): bool:
     mut parts := Vector {} as Vector<str>
-    defer parts.Free()
+    defer _free_list(parts)
     if not _split_top(g, 44, parts, err):
         ret false
     end
@@ -1154,9 +1183,9 @@ func _parse_shadow_group(info: PropInfo, g: str, text: bool, out &: Value, err &
     ret true
 end
 
-func _parse_transition_group(info: PropInfo, g: str, out &: Value, err &: str): bool:
+func _parse_transition_group(info &: PropInfo, g: str, out &: Value, err &: str): bool:
     mut parts := Vector {} as Vector<str>
-    defer parts.Free()
+    defer _free_list(parts)
     if not _split_top(g, 44, parts, err):
         ret false
     end
@@ -1212,7 +1241,7 @@ func _parse_value(prop: int, text: str, out &: Value, err &: str): bool:
         err = "unknown property"
         ret false
     end
-    info := _prop_info(prop)
+    mut info := _prop_info(prop)
     mut t := _norm_text(text)
     if t == "":
         ret _fail(info, text, "the value is empty", err)
@@ -1224,7 +1253,7 @@ func _parse_value(prop: int, text: str, out &: Value, err &: str): bool:
         end
     end
     mut parts := Vector {} as Vector<str>
-    defer parts.Free()
+    defer _free_list(parts)
     mut why := ""
     if not _split_top(t, 44, parts, why):
         ret _fail(info, text, why, err)
@@ -1254,7 +1283,7 @@ func _parse_value(prop: int, text: str, out &: Value, err &: str): bool:
         end
         KIND_SHADOW, KIND_TEXT_SHADOW, KIND_TRANSITION:
             mut groups := Vector {} as Vector<str>
-            defer groups.Free()
+            defer _free_list(groups)
             if not _groups(parts, groups, why):
                 ret _fail(info, text, why, err)
             end
@@ -1352,7 +1381,9 @@ end
 pub func Error(prop: int, text: str): str:
     mut err := ""
     mut v := Value {}
-    if _parse_value(prop, text, v, err):
+    ok := _parse_value(prop, text, v, err)
+    _free_value(v)
+    if ok:
         ret ""
     end
     ret err

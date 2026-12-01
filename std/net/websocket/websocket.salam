@@ -370,12 +370,14 @@ func _dial_wss(host: str, port: int, path: str, extra: str, insecure: bool): Con
     c.secure = true
     c.tls_idx = _tls_store(tc)
     if not tls.ConnOk(tc):
-        c.open = false
+        _shutdown(c)
         ret c
     end
     key := _new_key()
+    defer mem.Free(key as void*)
     req := HandshakeRequestWith(host, path, key, extra)
     n := tls.Write(tc, req)
+    mem.Free(req as void*)
     _tls_put(c.tls_idx, tc)
     if n <= 0:
         _shutdown(c)
@@ -387,7 +389,10 @@ func _dial_wss(host: str, port: int, path: str, extra: str, insecure: bool): Con
         _shutdown(c)
         ret c
     end
-    if not str.Contains(hdr, AcceptKey(key)):
+    expected := AcceptKey(key)
+    accepted := str.Contains(hdr, expected)
+    mem.Free(expected as void*)
+    if not accepted:
         _shutdown(c)
         ret c
     end
@@ -397,20 +402,10 @@ func _dial_wss(host: str, port: int, path: str, extra: str, insecure: bool): Con
 end
 
 func _bin_str(c &: Conn): str:
-    if c.binlen <= 0:
-        ret ""
-    end
-    mut sb := str.NewBuilder()
-    defer str.BufFree(sb)
-    bp := c.bin as i8*
-    repeat c.binlen in i:
-        mut v := bp[i] as int
-        if v < 0:
-            v += 256
-        end
-        str.BufAppendChar(sb, v)
-    end
-    ret str.BufStr(sb)
+    out := mem.Allocate((c.binlen + 1) as u64)
+    if c.binlen > 0: mem.Copy(out, c.bin, c.binlen as u64) end
+    _bput(out, c.binlen, 0)
+    ret out as str
 end
 
 func _consume(c &: Conn, n: int):
@@ -424,6 +419,15 @@ func _consume(c &: Conn, n: int):
     src := ((c.buf as i64) + (n as i64)) as void*
     mem.MemMove(c.buf, src, (c.blen - n) as u64)
     c.blen -= n
+end
+
+func _drop_buffer(c &: Conn):
+    if c.buf != null:
+        mem.Free(c.buf)
+        c.buf = null
+        c.blen = 0
+        c.bcap = 0
+    end
 end
 
 func _shutdown(c &: Conn):
@@ -442,12 +446,7 @@ func _shutdown(c &: Conn):
     end
     c.open = false
     c.fd = -1
-    if c.buf != null:
-        mem.Free(c.buf)
-        c.buf = null
-        c.blen = 0
-        c.bcap = 0
-    end
+    _drop_buffer(c)
     if c.bin != null:
         mem.Free(c.bin)
         c.bin = null
@@ -510,10 +509,9 @@ end
 func _request_path(request: str): str:
     sp := str.Find(request, " ")
     if sp < 0: ret "" end
-    rest := request.Substr(sp + 1, request.Len() - sp - 1)
-    e := str.Find(rest, " ")
+    e := str.IndexFrom(request, " ", sp + 1)
     if e < 0: ret "" end
-    ret rest.Substr(0, e)
+    ret request.Substr(sp + 1, e - sp - 1)
 end
 
 func _frame_size(c &: Conn): int:
@@ -654,18 +652,22 @@ end
 func _header_value(headers: str, name_lower: str): str:
     lower := str.Lower(headers)
     idx := str.Find(lower, name_lower)
+    mem.Free(lower as void*)
     if idx < 0:
-        ret ""
+        ret str.Clone("")
     end
     ci := str.IndexFrom(headers, ":", idx)
     if ci < 0:
-        ret ""
+        ret str.Clone("")
     end
     mut e := str.IndexFrom(headers, "\r", ci)
     if e < 0:
         e = headers.Len()
     end
-    ret str.Trim(headers.Substr(ci + 1, e - ci - 1))
+    raw := headers.Substr(ci + 1, e - ci - 1)
+    out := str.Trim(raw)
+    mem.Free(raw as void*)
+    ret out
 end
 
 @en "AcceptKey"
@@ -679,10 +681,15 @@ end
 pub func HandshakeResponse(request: str): str:
     key := _header_value(request, "sec-websocket-key")
     if key == "":
+        mem.Free(key as void*)
         ret ""
     end
-    ret "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " +
-        AcceptKey(key) + "\r\n\r\n"
+    accept := AcceptKey(key)
+    out := "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " +
+        accept + "\r\n\r\n"
+    mem.Free(accept as void*)
+    mem.Free(key as void*)
+    ret out
 end
 
 @en "HandshakeRequest"
@@ -753,11 +760,14 @@ pub func AcceptConn(fd: i64): Conn:
     hdr := _read_headers(c)
     resp := HandshakeResponse(hdr)
     if resp == "":
+        if hdr.Len() > 0: mem.Free(hdr as void*) end
         _shutdown(c)
         ret c
     end
     n := rawsock.Send(rawsock.FromFd(c.fd), resp)
+    mem.Free(resp as void*)
     if n <= 0:
+        if hdr.Len() > 0: mem.Free(hdr as void*) end
         _shutdown(c)
         ret c
     end
@@ -786,19 +796,22 @@ pub func AcceptWSS(srv: Server): Conn:
     c.secure = true
     c.tls_idx = _tls_store(tc)
     if not tls.ConnOk(tc):
-        c.open = false
+        _shutdown(c)
         ret c
     end
     hdr := _read_headers(c)
     resp := HandshakeResponse(hdr)
     if resp == "":
+        if hdr.Len() > 0: mem.Free(hdr as void*) end
         _shutdown(c)
         ret c
     end
     mut tc2 := _tls_get(c.tls_idx)
     n := tls.Write(tc2, resp)
+    mem.Free(resp as void*)
     _tls_put(c.tls_idx, tc2)
     if n <= 0:
+        if hdr.Len() > 0: mem.Free(hdr as void*) end
         _shutdown(c)
         ret c
     end
@@ -824,8 +837,10 @@ pub func DialWith(host: str, port: int, path: str, extra: str): Conn:
     end
     _no_delay(s.fd)
     key := _new_key()
+    defer mem.Free(key as void*)
     req := HandshakeRequestWith(host, path, key, extra)
     n := rawsock.Send(s, req)
+    mem.Free(req as void*)
     if n <= 0:
         _shutdown(c)
         ret c
@@ -836,7 +851,10 @@ pub func DialWith(host: str, port: int, path: str, extra: str): Conn:
         _shutdown(c)
         ret c
     end
-    if not str.Contains(hdr, AcceptKey(key)):
+    expected := AcceptKey(key)
+    accepted := str.Contains(hdr, expected)
+    mem.Free(expected as void*)
+    if not accepted:
         _shutdown(c)
         ret c
     end
@@ -936,6 +954,7 @@ pub func Poll(c &: Conn, timeout_ms: int): Message:
                 payload := _payload_str(c, hlen, plen, masked, moff)
                 _consume(c, fsize)
                 _send_frame(c, 10, payload)
+                mem.Free(payload as void*)
             else opcode == 10:
                 payload := _payload_str(c, hlen, plen, masked, moff)
                 _consume(c, fsize)
@@ -950,20 +969,14 @@ pub func Poll(c &: Conn, timeout_ms: int): Message:
             else:
                 if opcode == 1 or opcode == 2:
                     c.acc_kind = opcode
-                    c.acc = ""
                     _bin_reset(c)
                 end
-                if (c.acc.Len() as i64) + (c.binlen as i64) +
-                    (plen as i64) > (c.max_message as i64):
+                if (c.binlen as i64) + (plen as i64) > (c.max_message as i64):
                     Close(c)
                     going = false
                     ret msg
                 end
-                if c.acc_kind == 2:
-                    _bin_append(c, hlen, plen, masked, moff)
-                else:
-                    c.acc += _payload_str(c, hlen, plen, masked, moff)
-                end
+                _bin_append(c, hlen, plen, masked, moff)
                 _consume(c, fsize)
                 if fin == 1:
                     if c.acc_kind == 2:
@@ -973,10 +986,12 @@ pub func Poll(c &: Conn, timeout_ms: int): Message:
                             data = c.bin,
                             len = c.binlen
                         }
+                    else c.acc_kind == 1:
+                        msg = Message { kind = 1, text = _bin_str(c), len = c.binlen }
+                        _bin_reset(c)
                     else:
-                        msg = Message { kind = c.acc_kind, text = c.acc }
+                        _bin_reset(c)
                     end
-                    c.acc = ""
                     going = false
                 end
             end
@@ -992,7 +1007,10 @@ pub func ReceiveText(c &: Conn): str:
     if m.kind == 1:
         ret m.text
     end
-    ret ""
+    if m.kind == 2 or m.kind == 10:
+        mem.Free(m.text as void*)
+    end
+    ret str.Clone("")
 end
 
 @en "IsText"
@@ -1050,6 +1068,22 @@ pub func Close(c &: Conn):
         _send_frame(c, 8, "")
     end
     _shutdown(c)
+    held := c.hdr
+    c.hdr = ""
+    if held.Len() > 0:
+        mem.Free(held as void*)
+    end
+end
+
+@en "FreePath"
+@fa "آزادسازی مسیر"
+pub func FreePath(c &: Conn):
+    if c.client: ret end
+    held := c.path
+    c.path = ""
+    if held.Len() > 0:
+        mem.Free(held as void*)
+    end
 end
 
 @en "Stop"
@@ -1108,6 +1142,7 @@ pub func Unregister(h &: Hub, room: str, c: Conn):
         end
         i++
     end
+    members.items.Free()
     h.rooms.Put(room, kept)
 end
 

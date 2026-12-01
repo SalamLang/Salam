@@ -430,7 +430,7 @@ server.listen(0, "127.0.0.1", async () => {
       return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
     });
     const cols = () =>
-      page.$eval("#main-split", (e) => e.style.gridTemplateColumns);
+      page.$eval("#main-split", (e) => e.style.getPropertyValue("--pane-a"));
     const dragClasses = () =>
       page.evaluate(
         () =>
@@ -461,7 +461,49 @@ server.listen(0, "127.0.0.1", async () => {
       later === released,
       released + " then " + later,
     );
-    await page.$eval("#main-split", (e) => (e.style.gridTemplateColumns = ""));
+    const unfilled = () =>
+      page.evaluate(() => {
+        const box = (s) => document.querySelector(s).getBoundingClientRect();
+        const split = box("#main-split");
+        const a = box(".editor-pane");
+        const b = box(".result-pane");
+        const near = (x, y) => Math.abs(x - y) <= 1;
+        const stacked = near(a.left, b.left);
+        const filled = stacked
+          ? near(a.top, split.top) && near(b.bottom, split.bottom)
+          : near(a.height, split.height) && near(b.height, split.height);
+        const d = document.documentElement;
+        const ok =
+          filled &&
+          near(split.bottom, innerHeight) &&
+          d.scrollWidth <= innerWidth &&
+          d.scrollHeight <= innerHeight;
+        return ok
+          ? ""
+          : JSON.stringify({ split, a, b, w: innerWidth, h: innerHeight });
+      });
+    for (const [width, height] of [
+      [775, 392],
+      [500, 300],
+      [390, 844],
+      [1920, 1080],
+    ]) {
+      await page.setViewportSize({ width, height });
+      await page.waitForTimeout(200);
+      const bad = await unfilled();
+      check(
+        "a dragged split still fills " + width + "x" + height,
+        bad === "",
+        bad,
+      );
+    }
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.dblclick("#gutter");
+    check(
+      "a double click resets the split",
+      (await cols()) === "",
+      await cols(),
+    );
   }
 
   await page.setViewportSize({ width: 390, height: 844 });

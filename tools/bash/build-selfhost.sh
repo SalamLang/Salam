@@ -100,6 +100,12 @@ fi
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 
+# The stage 1 compiler is run by this path, so a bare name must not go to PATH.
+case $OUT in
+/* | [A-Za-z]:*) ;;
+*) OUT=$(pwd)/$OUT ;;
+esac
+
 export SALAM_STD="$ROOT/std"
 
 set --
@@ -146,7 +152,9 @@ fi
 if [ -n "$EMBED_DIR" ] && [ "$(getconf LONG_BIT 2>/dev/null)" != 32 ]; then
     OWN=
 fi
-"$BUILDER" build "$ROOT/compiler/main.salam" --output="$OUT" "$@" --spelling=off $OWN
+# An explicit -O2 keeps the compiler itself on the LLVM or C backend: the
+# native backend is only the default of a build that names no optimization.
+"$BUILDER" build "$ROOT/compiler/main.salam" --output="$OUT" -O2 "$@" --spelling=off $OWN
 rm -f "$OUT.stage1"
 
 [ -x "$OUT" ] || {

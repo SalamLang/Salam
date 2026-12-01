@@ -35,7 +35,8 @@ static void *stopper(void *arg)
 static int run(const char *cmd, const char *path)
 {
     char args[1024];
-    snprintf(args, sizeof args, "%s\n%s", cmd, path);
+    snprintf(args, sizeof args, "%s\n%s%s", cmd, path,
+             strcmp(cmd, "run") == 0 ? "\n--backend=vm" : "");
     int rc = salam_engine_cli(args);
     fflush(stdout);
     return rc;
@@ -108,19 +109,19 @@ int main(int argc, char **argv)
     expect(d && strcmp(d, "fa") == 0, "detect: persian source");
     salam_engine_free(d);
 
-    expect(run("exec", ok_path) == 0, "exec: reads stdin and exits 0");
-    expect(run("exec", exit_path) == 3,
-           "exec: os.Exit(3) returns 3 and keeps the host alive");
+    expect(run("run", ok_path) == 0, "run: reads stdin and exits 0");
+    expect(run("run", exit_path) == 3,
+           "run: os.Exit(3) returns 3 and keeps the host alive");
 
     pthread_t th;
     salam_engine_clear_stop();
     pthread_create(&th, NULL, stopper, NULL);
-    expect(run("exec", loop_path) == 130, "exec: stop ends an endless loop with 130");
+    expect(run("run", loop_path) == 130, "run: stop ends an endless loop with 130");
     pthread_join(th, NULL);
     salam_engine_clear_stop();
 
-    expect(run("exec", fa_path) == 0, "exec: persian program");
-    expect(run("exec", exit_path) == 3, "exec: second run after a stop");
+    expect(run("run", fa_path) == 0, "run: persian program");
+    expect(run("run", exit_path) == 3, "run: second run after a stop");
     expect(run("check", ok_path) == 0, "cli: check");
 
     printf("%d failure(s)\n", failures);

@@ -54,7 +54,10 @@ func emit(v &: Lv, text: str):
     if v.term:
         ret
     end
-    out_b(v, "  " + text + dbg_suffix(v) + "\n")
+    out_b(v, "  ")
+    out_b(v, text)
+    out_b(v, dbg_suffix(v))
+    out_b(v, "\n")
 end
 
 func emit_alloca(v &: Lv, text: str):
@@ -70,18 +73,21 @@ func emit_term(v &: Lv, text: str):
     if v.term:
         ret
     end
-    out_b(v, "  " + text + dbg_suffix(v) + "\n")
+    out_b(v, "  ")
+    out_b(v, text)
+    out_b(v, dbg_suffix(v))
+    out_b(v, "\n")
     v.term = true
 end
 
 func new_tmp(v &: Lv): str:
-    r := "%t" + co.I64Toa(v.tmp as i64)
+    r := co.Share("%t" + co.I64Toa(v.tmp as i64))
     v.tmp++
     ret r
 end
 
 func new_lbl(v &: Lv, tag: str): str:
-    r := "L" + co.I64Toa(v.lbl as i64) + "_" + tag
+    r := co.Share("L" + co.I64Toa(v.lbl as i64) + "_" + tag)
     v.lbl++
     ret r
 end
@@ -125,6 +131,61 @@ func escape_text(sx: str): str:
     ret r
 end
 
+func protected_text(sx: str, key: u64): str:
+    n := str.Len(sx)
+    mut b := co.SbNew()
+    repeat n + 1 in i:
+        c := i < n ? byte_at(sx, i) : 0
+        mask := ((key >> ((i & 7) * 8) as u64) & (0xFF as u64)) as int
+        co.SbPuts(b, "\\" + hex2_upper(c ^ mask))
+    end
+    r := co.SbCstr(b)
+    co.SbFree(b)
+    ret r
+end
+
+func protect_init_call(v &: Lv):
+    emit(v, "call void @salam_protect_init()")
+end
+
+func emit_protect_init(v &: Lv):
+    mut b := co.SbNew()
+    co.SbPuts(
+        b, "define internal void @salam_unprotect(ptr %p, i64 %n, i64 %k) nounwind noinline {\n"
+    )
+    co.SbPuts(b, "entry:\n  %slot = alloca i64\n  store volatile i64 %k, ptr %slot\n")
+    co.SbPuts(b, "  %key = load volatile i64, ptr %slot\n  br label %loop\n")
+    co.SbPuts(b, "loop:\n  %i = phi i64 [ 0, %entry ], [ %next, %body ]\n")
+    co.SbPuts(b, "  %more = icmp ult i64 %i, %n\n  br i1 %more, label %body, label %done\n")
+    co.SbPuts(b, "body:\n  %q = getelementptr i8, ptr %p, i64 %i\n  %c = load i8, ptr %q\n")
+    co.SbPuts(b, "  %m = and i64 %i, 7\n  %sh = shl i64 %m, 3\n  %kb = lshr i64 %key, %sh\n")
+    co.SbPuts(b, "  %kt = trunc i64 %kb to i8\n  %x = xor i8 %c, %kt\n  store i8 %x, ptr %q\n")
+    co.SbPuts(b, "  %next = add i64 %i, 1\n  br label %loop\ndone:\n  ret void\n}\n\n")
+    co.SbPuts(b, "@salam_protect_done = internal global i8 0\n\n")
+    co.SbPuts(b, "define internal void @salam_protect_init() nounwind {\nentry:\n")
+    co.SbPuts(b, "  %done = load i8, ptr @salam_protect_done\n  %first = icmp eq i8 %done, 0\n")
+    co.SbPuts(b, "  br i1 %first, label %work, label %out\nwork:\n")
+    co.SbPuts(b, "  store i8 1, ptr @salam_protect_done\n")
+    repeat v.strings.Len() in i:
+        e := v.strings.Get(i)
+        co.SbPuts(
+            b,
+            "  call void @salam_unprotect(ptr " + e.gref + ", i64 " + co.I64Toa(
+                (e.len + 1) as i64
+            ) + ", i64 " + co.I64Toa(e.key as i64) + ")\n"
+        )
+    end
+    co.SbPuts(b, "  br label %out\nout:\n  ret void\n}\n\n")
+    if not v.lib_mode:
+        co.SbPuts(
+            b,
+            "@llvm.global_ctors = appending global [1 x { i32, ptr, ptr }] [{ i32, ptr, ptr } { i32 65535, ptr @salam_protect_init, ptr null }]\n\n"
+        )
+    end
+    out_g(v, co.SbCstr(b))
+    co.SbFree(b)
+end
+
 func str_hash(sx: str): u64:
     mut h := 0xCBF29CE484222325 as u64
     n := str.Len(sx)
@@ -148,14 +209,23 @@ func strconst(v &: Lv, sx: str): str:
     end
     mut arr := 0
     escape_bytes(sx, arr)
-    esc := escape_text(sx)
-    gref := "@.str." + co.I64Toa(v.strings.Len() as i64)
-    out_g(
-        v,
-        gref + " = private unnamed_addr constant [" + co.I64Toa(arr as i64) + ` x i8] c"` + esc +
-            "\"\n"
-    )
+    gref := co.Share("@.str." + co.I64Toa(v.strings.Len() as i64))
     mut e2 := LvStr {}
+    if v.protect:
+        nth := v.strings.Len() as u64 + (1 as u64)
+        e2.key = (h ^ (nth * (0x9E3779B97F4A7C15 as u64))) | (0x0101010101010101 as u64)
+        out_g(
+            v,
+            gref + " = internal global [" + co.I64Toa(arr as i64) + ` x i8] c"` +
+                protected_text(sx, e2.key) + "\"\n"
+        )
+    else:
+        out_g(
+            v,
+            gref + " = private unnamed_addr constant [" + co.I64Toa(arr as i64) + ` x i8] c"` +
+                escape_text(sx) + "\"\n"
+        )
+    end
     e2.bytes = sx
     e2.len = n
     e2.hash = h

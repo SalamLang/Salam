@@ -14,6 +14,7 @@
 package dir
 
 import os
+import mem
 import str
 import sort
 import filepath
@@ -26,6 +27,18 @@ func _glob_join(base: str, name: str): str:
         ret "/" + name
     end
     ret base + "/" + name
+end
+
+func _free_names(names &: Vector<str>):
+    repeat names.Len() in i:
+        mem.Free(names.Get(i) as void*)
+    end
+    names.Free()
+end
+
+func _dir_prefix(root: str): str:
+    if root.Len() == 0 or str.EndsWith(root, "/"): ret str.Clone(root) end
+    ret root + "/"
 end
 
 func _glob_expand(base: str, segs: Vector<str>, at: int, out &: Vector<str>):
@@ -45,11 +58,15 @@ func _glob_expand(base: str, segs: Vector<str>, at: int, out &: Vector<str>):
             if os.IsDir(full):
                 _glob_expand(full, segs, at, out)
             end
+            mem.Free(full as void*)
+            mem.Free(entries.Get(i) as void*)
         end
         ret
     end
     if not filepath.HasMeta(seg):
-        _glob_expand(_glob_join(base, seg), segs, at + 1, out)
+        joined := _glob_join(base, seg)
+        _glob_expand(joined, segs, at + 1, out)
+        mem.Free(joined as void*)
         ret
     end
     if base.Len() > 0 and not os.IsDir(base):
@@ -60,8 +77,11 @@ func _glob_expand(base: str, segs: Vector<str>, at: int, out &: Vector<str>):
     repeat entries.Len() in i:
         name := entries.Get(i)
         if filepath.Match(seg, name):
-            _glob_expand(_glob_join(base, name), segs, at + 1, out)
+            child := _glob_join(base, name)
+            _glob_expand(child, segs, at + 1, out)
+            mem.Free(child as void*)
         end
+        mem.Free(name as void*)
     end
 end
 
@@ -69,8 +89,8 @@ end
 @fa "الگوجویی"
 pub func Glob(pattern: str): Vector<str>:
     mut out := Vector {} as Vector<str>
-    parts := str.Split(pattern, "/")
-    defer parts.Free()
+    mut parts := str.Split(pattern, "/")
+    defer _free_names(parts)
     mut segs := Vector {} as Vector<str>
     defer segs.Free()
     repeat parts.Len() in i:
@@ -83,8 +103,11 @@ pub func Glob(pattern: str): Vector<str>:
     sort.Sort(out)
     mut unique := Vector {} as Vector<str>
     repeat out.Len() in i:
-        if i == 0 or out.Get(i) != out.Get(i - 1):
-            unique.Push(out.Get(i))
+        item := out.Get(i)
+        if unique.Len() > 0 and unique.Get(unique.Len() - 1) == item:
+            mem.Free(item as void*)
+        else:
+            unique.Push(item)
         end
     end
     out.Free()
@@ -97,16 +120,20 @@ pub func WalkMatch(root: str, pattern: str): Vector<str>:
     mut out := Vector {} as Vector<str>
     files := os.Walk(root)
     defer files.Free()
-    prefix := root.Len() == 0 ? "" : (str.EndsWith(root, "/") ? root : root + "/")
+    prefix := _dir_prefix(root)
     byname := str.IndexOf(pattern, "/") < 0
     repeat files.Len() in i:
         full := files.Get(i)
-        rel := str.StartsWith(full, prefix) ? full.Substr(
-            prefix.Len(), full.Len() - prefix.Len()
-        ) : full
-        target := byname ? filepath.Base(rel) : rel
-        if filepath.Match(pattern, target):
+        skip := str.StartsWith(full, prefix) ? prefix.Len() : 0
+        rel := full.Substr(skip, full.Len() - skip)
+        target := byname ? filepath.Base(rel) : str.Clone(rel)
+        hit := filepath.Match(pattern, target)
+        mem.Free(target as void*)
+        mem.Free(rel as void*)
+        if hit:
             out.Push(full)
+        else:
+            mem.Free(full as void*)
         end
     end
     sort.Sort(out)

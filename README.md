@@ -114,38 +114,35 @@ installer script itself on the first line above, which is fetched from
 raw.githubusercontent.com. Where that is blocked too, fetch
 `https://cdn.salamlang.ir/install.sh` (or `install.ps1`) instead.
 
-**Windows** (PowerShell):
+**Windows** (Command Prompt or PowerShell, the same line works in both):
 
-```powershell
-irm https://raw.githubusercontent.com/SalamLang/Salam/refs/heads/main/install.ps1 | iex
+```bat
+powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/SalamLang/Salam/refs/heads/main/install.ps1 | iex"
 ```
 
 > Got `Could not create SSL/TLS secure channel`? That's PowerShell's default
 > protocol list missing TLS 1.2, common on older Windows Server builds.
-> Enable it for the session first, then retry:
+> Enable it as part of the command:
 >
-> ```powershell
-> [Net.ServicePointManager]::SecurityProtocol = 3072 -bor [Net.ServicePointManager]::SecurityProtocol
-> irm https://raw.githubusercontent.com/SalamLang/Salam/refs/heads/main/install.ps1 | iex
+> ```bat
+> powershell -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol = 3072; irm https://raw.githubusercontent.com/SalamLang/Salam/refs/heads/main/install.ps1 | iex"
 > ```
 >
-> Still failing? Skip PowerShell entirely and use the `cmd.exe` installer
+> Still failing? Skip PowerShell's downloader and use the `cmd.exe` installer
 > below - it goes through Windows' own `curl.exe`/`certutil`, which
 > negotiate TLS independently of .NET.
 
-To pass options, wrap the fetched script instead of piping it - a bare
-`irm ... 0.7.3 | iex` does not work, since that "0.7.3" is parsed as an
+To pass options, run the fetched script as a script block instead of piping it -
+a bare `irm ... 0.7.3 | iex` does not work, since that "0.7.3" is parsed as an
 argument to `Invoke-RestMethod`, not to the installer:
 
-```powershell
-iex "& { $(irm https://raw.githubusercontent.com/SalamLang/Salam/refs/heads/main/install.ps1) } --dir C:\Tools\Salam --version 0.7.3"
+```bat
+powershell -NoProfile -ExecutionPolicy Bypass -Command "& ([scriptblock]::Create((irm https://raw.githubusercontent.com/SalamLang/Salam/refs/heads/main/install.ps1))) --dir C:\Tools\Salam --version 0.7.3"
 ```
 
-Or set the matching environment variable before the plain piped form instead:
-
-```powershell
-$env:SALAM_VERSION = "0.7.3"; irm https://raw.githubusercontent.com/SalamLang/Salam/refs/heads/main/install.ps1 | iex
-```
+Or set the matching environment variable first, in PowerShell with
+`$env:SALAM_VERSION = "0.7.3"` or in Command Prompt with
+`set SALAM_VERSION=0.7.3`, and then run the plain command above.
 
 Or from `cmd.exe`:
 
@@ -197,7 +194,7 @@ directly. Embedded **`page:`** blocks compile to HTML/CSS/JS.
 | C           | `--backend=c`                         | C source handed to a C compiler (the first of `clang`, `gcc`, `tcc` or `cc` it finds, a bundled one before the system one, or any `--cc=PATH`) |
 | Native      | `--backend=native`                    | the compiler's own code generator writes the machine code and the object file, and its own linker links them (see below)                    |
 | JavaScript  | `salam build --platform=js`           | browser-ready JavaScript, or one self-contained `.html` page when the output name ends in `.html`                                            |
-| Interpreter | `salam exec`, `salam run --interp`    | a bytecode VM with a garbage collector, no C toolchain needed; `SALAM_VM=0` uses the older tree walker                                       |
+| Interpreter | `salam run --backend=vm` or `tree`    | a bytecode VM with a garbage collector (`vm`) or the older tree walker (`tree`), no C toolchain needed; only `salam run` interprets          |
 
 With no `--backend`, the compiler uses the native backend on a Windows on Arm
 host, LLVM when it has LLVM linked in (the release builds for Linux, macOS and
@@ -222,7 +219,7 @@ sh compiler/tools/bash/bootstrap.sh "$(command -v salam)"   # three stages and a
 
 `build-selfhost.sh` writes `salam` into the current directory and points the
 build at this checkout's `std/`. The result has no LLVM linked in, so it
-defaults to the C backend. To link LLVM in, build `libsalam_llvm.a` with
+defaults to the native backend on x86-64 and AArch64 (C elsewhere). To link LLVM in, build `libsalam_llvm.a` with
 `std/llvm/native/build.sh` and pass its directory as `--llvm=DIR`;
 `.github/workflows/compiler-release.yml` has the full release recipe,
 sysroots included.
@@ -235,7 +232,7 @@ salam build app.salam                          # -> app (app.exe on Windows)
 salam build app.salam --output=myapp           # then ./myapp
 salam run app.salam                            # build and run, keep nothing
 salam run app.salam -- one two                 # arguments after -- go to the program
-salam exec app.salam                           # run with the interpreter, no C toolchain
+salam run app.salam --backend=vm             # run with the interpreter, no C toolchain
 salam build app.salam --backend=c --emit-c     # write the generated C and stop
 salam obj app.salam                            # compile to an object file only
 
@@ -453,7 +450,7 @@ salam build main.salam --backend=native --emit-asm    # also writes main.s
 It shares llvmgen's lowering with the LLVM backend, so it covers the whole
 language and standard library, and it has its own optimizer (inlining, SROA,
 mem2reg, constant folding, jump threading, linear-scan register allocation).
-It is the default backend on Windows on Arm, where neither LLVM nor tcc ship.
+It is the default backend on x86-64 and AArch64 hosts.
 See [docs/NATIVE_BACKEND.md](docs/NATIVE_BACKEND.md) for how it works and how
 to test it, and [docs/NATIVE_LINKER.md](docs/NATIVE_LINKER.md) for the linker.
 
@@ -800,7 +797,7 @@ Terms used across this readme, the [Contributing Guide](CONTRIBUTING.md), and th
 | **[GitHub Actions](https://docs.github.com/en/actions)** | Salam's CI/CD platform. Workflows are defined in `.github/workflows/`. |
 | **Layout DSL** | Salam's built-in sublanguage for describing UIs. `page:` blocks, built with `salam build --platform=web`, compile to HTML, CSS, and JavaScript, or run in a native window with `--ui=native`. |
 | **[Lexer](https://en.wikipedia.org/wiki/Lexical_analysis)** | First stage of the compiler pipeline: reads source text and produces a stream of tokens. |
-| **[LLVM](https://llvm.org/)** | Low Level Virtual Machine, a compiler infrastructure project. Salam's default backend when the compiler has LLVM 22 linked in, as the Linux, macOS and Windows x86-64 releases do. |
+| **[LLVM](https://llvm.org/)** | Low Level Virtual Machine, a compiler infrastructure project. Salam uses it with `--backend=llvm`, and wherever the default native backend does not apply, when the compiler has LLVM 22 linked in, as the Linux, macOS and Windows x86-64 releases do. |
 | **[Markdownlint](https://github.com/igorshubovych/markdownlint-cli)** | Linter for Markdown files. Enforces consistent style in `README.md`, `CONTRIBUTING.md`, and other docs. |
 | **[musl](https://musl.libc.org/)** | A small C standard library. Salam embeds musl sysroots for static Linux cross builds (`--target=*-linux-musl`), and the `linux-x86_64-musl` release is a fully static compiler built against it. |
 | **[MyST (Markedly Structured Text)](https://mystmd.org/)** | Documentation toolchain that extends Markdown with roles, directives, and cross-references for technical writing. Configured via `myst.yml`; driven by the `mystmd` package (scripts `docs:myst` and `build:myst`). |
@@ -820,7 +817,7 @@ Terms used across this readme, the [Contributing Guide](CONTRIBUTING.md), and th
 | **[Super-Linter](https://github.com/super-linter/super-linter)** | GitHub Actions workflow that runs a broad set of language-specific linters across the repository in CI. |
 | **[Tailwind CSS](https://tailwindcss.com/)** | Utility-first CSS framework. Used in the Salam monorepo workspaces; integrated via the `@tailwindcss/vite` plugin. |
 | **[TCC (Tiny C Compiler)](https://bellard.org/tcc/)** | Lightweight, fast C compiler. The C backend's default C compiler, bundled with the Windows x86-64 and i686 releases. |
-| **[Tree-walking interpreter](https://en.wikipedia.org/wiki/Interpreter_(computing))** | An interpreter that evaluates the AST directly without first compiling to native code. Used by the web playground and via `salam exec` / `salam run --interp` for pure-compute programs. |
+| **[Tree-walking interpreter](https://en.wikipedia.org/wiki/Interpreter_(computing))** | An interpreter that evaluates the AST directly without first compiling to native code. Used by the web playground and via `salam run --backend=vm` for pure-compute programs. |
 | **[TUI (Terminal User Interface)](https://en.wikipedia.org/wiki/Text-based_user_interface)** | Interactive, keyboard-driven interface rendered in the terminal. Bun's `bun update -i` flag opens a TUI for selecting which packages to upgrade. |
 | **[TypeScript](https://www.typescriptlang.org/)** | Typed superset of JavaScript that compiles to plain JavaScript. Used in the `runner/` workspace. |
 | **[Upstream](https://en.wikipedia.org/wiki/Upstream_(software_development))** | The original `SalamLang/Salam` repository. Contributors add it as a Git remote (`git remote add upstream …`) to keep their fork in sync. |

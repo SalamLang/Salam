@@ -657,7 +657,15 @@ EOF_LNOTS
         fi
         extra_out=""
     }
-    run_worker() {
+    interp_flag() {
+    if [ "${SALAM_VM:-}" = 0 ]; then
+        echo --backend=tree
+    else
+        echo --backend=vm
+    fi
+}
+
+run_worker() {
         case "$kind" in
         build)
             sh "$TOOLS_DIR/run-one-build.sh" "$SALAM_ABS" "$WORK" "$label" "$f" "$lang" "$exp" ${extra:--} 2>&1
@@ -666,7 +674,7 @@ EOF_LNOTS
             sh "$TOOLS_DIR/run-one-js.sh" "$SALAM_ABS" "$WORK" "$label" "$f" "$lang" "$exp" 2>&1
             ;;
         exec)
-            got=$("$SALAM_ABS" exec "$f" --no-color --log-level=error --lang="$lang" 2>&1 | tr -d '\r')
+            got=$("$SALAM_ABS" run "$f" "$(interp_flag)" --no-color --log-level=error --lang="$lang" 2>&1 | tr -d '\r')
             wk_check "$expabs" "$got"
             ;;
         translate)
@@ -675,7 +683,7 @@ EOF_LNOTS
             tdir="$WORK/tr_${jobid}_$$"
             mkdir -p "$tdir"
             "$SALAM_ABS" translate "$other" "$f" --lang="$lang" --output="$tdir/t.salam" --no-color >/dev/null 2>&1
-            got=$("$SALAM_ABS" exec "$tdir/t.salam" --no-color --log-level=error --lang="$other" 2>&1 | tr -d '\r')
+            got=$("$SALAM_ABS" run "$tdir/t.salam" "$(interp_flag)" --no-color --log-level=error --lang="$other" 2>&1 | tr -d '\r')
             case "$got" in
             *"'salam run'"*) got=$("$SALAM_ABS" run "$tdir/t.salam" --no-color --log-level=error --lang="$other" 2>&1 | tr -d '\r') ;;
             esac
@@ -691,7 +699,9 @@ EOF_LNOTS
         page)
             html="$WORK/page_${jobid}_$$.html"
             buildlog="$WORK/page_${jobid}_$$.log"
-            "$SALAM_ABS" build "$f" --platform=web --inline --no-minify --output="$html" --no-color --log-level=error --lang="$lang" >"$buildlog" 2>&1
+            pflags=$(grep -oE '(FLAGS|پرچم): .*' "$f" | head -1 | sed -E 's/^(FLAGS|پرچم): //' | tr -d '\r')
+            # shellcheck disable=SC2086
+            "$SALAM_ABS" build "$f" --platform=web --inline --no-minify --output="$html" --no-color --log-level=error --lang="$lang" $pflags >"$buildlog" 2>&1
             lmiss=""
             lbad=""
             lfirst=""
@@ -1072,12 +1082,23 @@ fi
 if want tools; then
     add_job script "tools/en/migrate-style" "tools/bash/test-migrate-style.sh" "en" "tests/en/tools/migrate.out"
     add_job script "tools/en/include-package" "tools/bash/test-include-package.sh" "en" "tests/en/tools/include_package.out"
+    add_job script "tools/en/js-std-lints" "tools/bash/test-js-std-lints.sh" "en" "tests/en/tools/js_std_lints.out"
     add_job script "tools/en/source-bytes" "tools/bash/test-source-bytes.sh" "en" "tests/en/tools/source_bytes.out"
     add_job script "tools/en/diag-bytes" "tools/bash/test-diag-bytes.sh" "en" "tests/en/tools/diag_bytes.out"
     [ "$(uname -s 2>/dev/null)" = Linux ] && add_job script "tools/en/no-toolchain" "tools/bash/test-no-toolchain.sh" "en" "tests/en/tools/no_toolchain.out"
+    [ "$(uname -s 2>/dev/null)" = Linux ] && add_job script "tools/en/signing" "tools/bash/test-signing.sh" "en" "tests/en/tools/signing.out"
     add_job script "tools/en/build-dir" "tools/bash/test-build-dir.sh" "en" "tests/en/tools/build_dir.out"
     add_job script "tools/en/time-report" "tools/bash/test-time-report.sh" "en" "tests/en/tools/time_report.out"
     add_job script "tools/en/build-cache" "tools/bash/test-build-cache.sh" "en" "tests/en/tools/build_cache.out"
+    [ "$(uname -s 2>/dev/null)" = Linux ] && add_job script "tools/en/pkg-cache" "tools/bash/test-pkg-cache.sh" "en" "tests/en/tools/pkg_cache.out"
+    [ "$(uname -sm 2>/dev/null)" = "Linux x86_64" ] && add_job script "tools/en/native-pkg-cache" "tools/bash/test-native-pkg-cache.sh" "en" "tests/en/tools/native_pkg_cache.out"
+    [ "$(uname -sm 2>/dev/null)" = "Linux x86_64" ] && add_job script "tools/en/native-options" "tools/bash/test-native-options.sh" "en" "tests/en/tools/native_options.out"
+    if [ "$(uname -sm 2>/dev/null)" = "Linux x86_64" ] && command -v valgrind >/dev/null 2>&1; then
+        add_job script "tools/en/native-leaks" "tools/bash/test-native-leaks.sh" "en" "tests/en/tools/native_leaks.out"
+    fi
+    if [ "$(uname -sm 2>/dev/null)" = "Linux x86_64" ] && command -v clang >/dev/null 2>&1; then
+        add_job script "tools/en/llvm-pkg-cache" "tools/bash/test-llvm-pkg-cache.sh" "en" "tests/en/tools/llvm_pkg_cache.out"
+    fi
     add_job script "tools/en/project-file" "tools/bash/test-project-file.sh" "en" "tests/en/tools/project_file.out"
     add_job script "tools/en/check-page" "tools/bash/test-check-page.sh" "en" "tests/en/tools/check_page.out"
     if command -v curl >/dev/null 2>&1; then
@@ -1102,6 +1123,8 @@ fi
 if want ssr && command -v curl >/dev/null 2>&1; then
     for lang in $LANGS; do
         add_job script "ssr/$lang/flow" "tools/bash/test-ssr.sh" "$lang" "tests/$lang/ssr/flow.out"
+        add_job script "ssr/$lang/lazy" "tools/bash/test-ssr-lazy.sh" "$lang" "tests/$lang/ssr/lazy.out"
+        add_job script "ssr/$lang/head" "tools/bash/test-ssr-head.sh" "$lang" "tests/$lang/ssr/head.out"
         for d in tests/"$lang"/ssr/projects/*/; do
             [ -f "${d}main.salam" ] || continue
             add_job ssrbuild "ssr/$lang/projects/$(basename "$d")" "${d}main.salam" "$lang" -

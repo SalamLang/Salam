@@ -22,6 +22,15 @@ include co "../sal_core.salam"
 include lo "../sal_layout/sal_layout.salam"
 
 const k_ssr_shell := ".shell.html"
+const k_embed_js := `(function(){if(typeof window==="undefined"||window.parent===window)return;var last=0;function size(){var d=document.documentElement,b=document.body,c=getComputedStyle(b),h=Math.ceil(b.getBoundingClientRect().height+(parseFloat(c.marginTop)||0)+(parseFloat(c.marginBottom)||0));if(d.scrollHeight>window.innerHeight)h=Math.max(h,d.scrollHeight);if(h===last)return;last=h;window.parent.postMessage({salamPreview:1,n:window.name,h:h},"*")}addEventListener("load",size);addEventListener("resize",size);if(window.ResizeObserver)new ResizeObserver(size).observe(document.body);size();document.addEventListener("click",function(e){var a=e.target&&e.target.closest&&e.target.closest("a[href]");if(a&&a.getAttribute("href").charAt(0)!=="#")e.preventDefault()},true);document.addEventListener("submit",function(e){e.preventDefault()},true)})();`
+
+func embed_font_css(address: str): str:
+    if str.Contains(address, "\"") or str.Contains(address, "<") or str.Contains(address, "\\"):
+        ret ""
+    end
+    ret "@font-face{font-family:\"Vazirmatn\";font-weight:100 900;src:url(\"" + address +
+        "\") format(\"woff2\")}html body{font-family:Vazirmatn,ui-sans-serif,system-ui,-apple-system,\"Segoe UI\",Roboto,Arial,sans-serif}"
+end
 
 func ui_web_only(lgr: lg.Logger, opt: Dr): bool:
     if opt.ui_target == 0:
@@ -67,43 +76,56 @@ func ssr_asset_dir(base: str): str:
     ret t
 end
 
+func write_fallback_page(lgr &: lg.Logger, root: str, html: str): bool:
+    nf := join_path2(root, "404.html")
+    if os.Exists(nf) and not str.Contains(io.ReadFile(nf), co.ROUTER_HISTORY_META):
+        ret true
+    end
+    ret write_file(lgr, nf, html)
+end
+
 func write_ssr_pages(lgr &: lg.Logger, shell_path: str): bool:
     html := io.ReadFile(shell_path)
     pats := lo.RoutesStatic()
     mut ok := true
+    if str.Contains(html, co.ROUTER_HISTORY_META):
+        ok = write_fallback_page(lgr, ".", html)
+    end
     repeat pats.Len() in i:
         rel := str.Substr(pats.Get(i), 1, str.Len(pats.Get(i)) - 1)
         pdir := join_path2(".", rel)
         if os.MkdirAll(pdir) != 0 or not write_file(
             lgr,
             join_path2(pdir, "index.html"),
-            prerender_fill(
-                route_page_copy(html, prerender_title(pats.Get(i), lo.RoutesStaticTitle(i))),
-                pats.Get(i)
-            )
+            route_page(html, i)
         ):
             ok = false
         end
     end
     if (lo.RoutesHomeStatic() or prerender_any()) and not write_file(
-        lgr, "index.html", prerender_fill(html, "/")
+        lgr, "index.html", home_page(html)
     ):
         ok = false
     end
     ret ok
 end
 
-func route_page_copy(html: str, title: str): str:
+func route_title_copy(html: str, title: str): str:
     if str.Len(title) == 0:
         ret html
     end
-    a := str.IndexOf(html, "<title>")
-    b := str.IndexOf(html, "</title>")
-    if a < 0 or b < a:
-        ret html
-    end
     esc := str.Replace(str.Replace(str.Replace(title, "&", "&amp;"), "<", "&lt;"), ">", "&gt;")
-    ret str.Substr(html, 0, a + 7) + esc + str.Substr(html, b, str.Len(html) - b)
+    ret head_title(html, esc)
+end
+
+func route_page(html: str, i: int): str:
+    path := lo.RoutesStatic().Get(i)
+    titled := route_title_copy(html, prerender_title(path, lo.RoutesStaticTitle(i)))
+    ret head_apply(prerender_fill(titled, path))
+end
+
+func home_page(html: str): str:
+    ret head_apply(prerender_fill(route_title_copy(html, prerender_title("/", "")), "/"))
 end
 
 func write_route_pages(lgr &: lg.Logger, html_path: str):
@@ -112,17 +134,14 @@ func write_route_pages(lgr &: lg.Logger, html_path: str):
     html := io.ReadFile(html_path)
     if lo.RoutesActive() and lo.RoutesHash():
         if prerender_any():
-            _wh := write_file(lgr, html_path, prerender_hash_head(prerender_fill(html, "/")))
+            _wh := write_file(lgr, html_path, prerender_hash_head(home_page(html)))
         end
         ret
     end
     if not str.Contains(html, co.ROUTER_HISTORY_META):
         ret
     end
-    nf := join_path2(root, "404.html")
-    if not os.Exists(nf) or str.Contains(io.ReadFile(nf), co.ROUTER_HISTORY_META):
-        _w0 := write_file(lgr, nf, html)
-    end
+    _w0 := write_fallback_page(lgr, root, html)
     pats := lo.RoutesStatic()
     repeat pats.Len() in i:
         rel := str.Substr(pats.Get(i), 1, str.Len(pats.Get(i)) - 1)
@@ -131,14 +150,11 @@ func write_route_pages(lgr &: lg.Logger, html_path: str):
         _w := write_file(
             lgr,
             join_path2(pdir, "index.html"),
-            prerender_fill(
-                route_page_copy(html, prerender_title(pats.Get(i), lo.RoutesStaticTitle(i))),
-                pats.Get(i)
-            )
+            route_page(html, i)
         )
     end
     if prerender_any():
-        _wi := write_file(lgr, html_path, prerender_fill(html, "/"))
+        _wi := write_file(lgr, html_path, home_page(html))
     end
 end
 
@@ -337,6 +353,7 @@ pub func LayoutBuild(opt &: Dr): int:
         view_before := lo.ExpandErrors()
         _vw := lo.PrepareViews(lgr, modpack, table, a, prog, path)
         view_errors := lo.ExpandErrors() - view_before
+        lo.LazyScan(a, prog)
         if view_errors > 0:
             rc = 1
             nerr += view_errors
@@ -375,6 +392,11 @@ pub func LayoutBuild(opt &: Dr): int:
         mut r := lo.Generate(lgr, diag, path, a, lb, minify_ws, lp.Code(modpack))
         r.css += lo.WebStateCss()
         if ev_names.Len() > 0 or lo.WebStateCount() > 0:
+            draw := not multi and not opt.check_only and (opt.inline_mode or opt.ssr)
+            if draw and opt.ssr:
+                prerender_page(lgr, a, s, prog, r.html)
+                prerender_lazy(a)
+            end
             mut ev_ok := true
             ev_js := collect_event_js(lgr, opt, a, s, prog, path, minify_ws, ev_names, ev_ok)
             if not ev_ok:
@@ -384,13 +406,19 @@ pub func LayoutBuild(opt &: Dr): int:
             if str.Len(ev_js) > 0:
                 r.js = str.Len(r.js) > 0 ? r.js + (minify_ws ? " " : "\n") + ev_js : ev_js
             end
-            if not multi and not opt.check_only and (opt.inline_mode or opt.ssr):
+            if draw and not opt.ssr:
                 prerender_page(lgr, a, s, prog, r.html)
             end
         end
         ev_names.Free()
         if minify_ws:
             lo.Minify(r, true)
+        end
+        if opt.embed:
+            if str.Len(opt.embed_font) > 0 and str.Equals(r.dir, "rtl"):
+                r.css += embed_font_css(opt.embed_font)
+            end
+            r.js = str.Len(r.js) > 0 ? r.js + "\n;" + k_embed_js : k_embed_js
         end
         modules.Push(page_stem_of(path))
         htmls.Push(r.html)

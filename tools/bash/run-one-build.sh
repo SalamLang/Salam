@@ -49,6 +49,11 @@ if [ ! -x "$exe" ]; then
 fi
 
 want=$(tr -d '\r' <"$exp")
+limit=30
+if [ -f "${f%.salam}.timeout" ]; then
+    limit=$(tr -d '\r\n' <"${f%.salam}.timeout")
+fi
+limit=${SALAM_TEST_TIMEOUT:-$limit}
 got=""
 _timedout=0
 _try=1
@@ -58,9 +63,9 @@ ulimit -c 0 2>/dev/null
 while [ "$_try" -le 4 ]; do
     exec 3>&2 2>/dev/null
     if [ -f "${f%.salam}.x11" ] && [ -z "${DISPLAY:-}" ]; then
-        (timeout "${SALAM_TEST_TIMEOUT:-30}" xvfb-run -a "$exe" 2>&1 3>&-) >"$_runout"
+        (timeout "$limit" xvfb-run -a "$exe" 2>&1 3>&-) >"$_runout"
     else
-        (timeout "${SALAM_TEST_TIMEOUT:-30}" "$exe" 2>&1 3>&-) >"$_runout"
+        (timeout "$limit" "$exe" 2>&1 3>&-) >"$_runout"
     fi
     _rc=$?
     exec 2>&3 3>&-
@@ -84,7 +89,7 @@ else
         echo "  exit $_rc, want $(tr -d '\r\n' <"$_rcfile")"
     fi
     if [ "$_timedout" -eq 1 ]; then
-        echo "  timed out after ${SALAM_TEST_TIMEOUT:-30}s on attempt $_try of 4 - it hung, it did not finish and print this"
+        echo "  timed out after ${limit}s on attempt $_try of 4 - it hung, it did not finish and print this"
         echo "  anything it had not flushed died with it, so the text below may be short"
     fi
     echo "  expected: $(echo "$want" | tr '\n' '|')"

@@ -114,6 +114,18 @@ pub func Free(sm &: Sema):
         sc.symbols.Free()
     end
     sm.scopes.Free()
+    scope_index_reset(sm)
+    sm.scx_maps.Free()
+    sm.scx_seen.Free()
+    sm.scx_slot.Free()
+    repeat sm.flinks.Len() in il:
+        mut fl := sm.flinks.Get(il)
+        fl.libs.Free()
+        fl.kinds.Free()
+        fl.imports.Free()
+    end
+    sm.flinks.Free()
+    sm.flink_idx.Free()
     repeat sm.syms.Len() in i2:
         mut sy := sm.syms.Get(i2)
         sy.overloads.Free()
@@ -144,7 +156,11 @@ pub func Free(sm &: Sema):
     sm.own_derive.Free()
     sm.own_idx.Free()
     sm.sum_fresh.Free()
+    sm.sum_tfresh.Free()
+    sm.sp_out.Free()
     sm.sum_ownf.Free()
+    sm.own_ffields.Free()
+    sm.own_mfields.Free()
     sm.sum_off.Free()
     sm.sum_np.Free()
     sm.sp_keep.Free()
@@ -155,6 +171,13 @@ pub func Free(sm &: Sema):
     sm.sum_ralias.Free()
     sm.sum_rchain.Free()
     sm.sum_rref.Free()
+    sm.dyn_default_calls.Free()
+    sm.dyn_default_decls.Free()
+    sm.srv_warned.Free()
+    sm.derived_scopes.Free()
+    sm.derived_names.Free()
+    sm.derived_decls.Free()
+    sm.g_inst_owner.Free()
     sm.lazy_idx.Free()
     sm.lazy_decl.Free()
     sm.lazy_owner.Free()
@@ -174,6 +197,10 @@ pub func Free(sm &: Sema):
     mut e := sm.diag
     dg.Free(e)
     sm.diag = e
+end
+
+pub func DropDiagSources(sm &: Sema):
+    lg.Free(sm.log)
 end
 
 pub func MemDebug(sm &: Sema): bool:
@@ -294,7 +321,8 @@ pub func ReturnsOwnedHeap(sm &: Sema, t: int): bool:
         ret true
     end
     k := ty_at(sm, t).kind
-    ret not (k == TY_BOOL or k == TY_CHAR or k == TY_UCHAR or k == TY_ENUM or type_is_numeric(sm, t))
+    ret not (k == TY_BOOL or k == TY_CHAR or k == TY_UCHAR or k == TY_ENUM or
+        type_is_numeric(sm, t))
 end
 
 pub func PureAttrOk(sm &: Sema, is_pure: bool, ret_type: int): bool:
@@ -469,6 +497,10 @@ end
 
 pub func IntrinsicMethodEn(i: int): str:
     ret k_sm_intr_methods[i * 2 + 1]
+end
+
+pub func IntrinsicMethodPascal(name: str): str:
+    ret su_snake_pascal(name)
 end
 
 pub func IntrinsicMethodFa(i: int): str:
@@ -724,6 +756,14 @@ pub func ResolveImportNode(a &: at.Ast, dir: str, imp: int, lang: str): str:
     ret resolve_import_node(a, dir, imp, lang)
 end
 
+pub func LoadedFileLinks(sm &: Sema, path: str, out &: FileLinks): bool:
+    if not sm.flink_idx.Has(path):
+        ret false
+    end
+    out = sm.flinks.Get(sm.flink_idx.Get(path))
+    ret true
+end
+
 pub func AdoptUnitPackage(a &: at.Ast, prog: int, path: str):
     unit := unit_package_of(path)
     if str.Len(unit) > 0 and unnamed_package(at.Get(a, prog).name):
@@ -760,6 +800,7 @@ pub func Run(sm &: Sema, a &: at.Ast, program: int): bool:
         "analyzing " + prog.list.Len() + " top-level definitions"
     )
     server_inject_imports(sm, a, program)
+    go_inject_import(sm, a, program)
     load_imports(sm, a, program)
     err_prelude_scan(sm, a, program)
     if sm.prelude_err != 0:
@@ -798,6 +839,7 @@ pub func Run(sm &: Sema, a &: at.Ast, program: int): bool:
         g_srv_static = -1
         g_srv_orig_fid.Clear()
         g_srv_orig_body.Clear()
+        g_srv_note_calls.Clear()
     end
     ret dg.ErrorCount(sm.diag) == 0 and not sm.pkg_source_failed
 end
@@ -864,7 +906,7 @@ pub func SymbolsToXml(w &: x.Writer, sm &: Sema):
     end
     gsc := scope_at(sm, sm.global)
     repeat gsc.symbols.Len() in i2:
-        emit_symbol(w, sm, gsc.symbols.Get(i2))
+        emit_symbol(w, sm, gsc.symbols.Get(i2), false)
     end
     x.Close(w)
 end
@@ -880,6 +922,21 @@ pub func LayoutSchemaErrors(): Vector<str>:
         out.Push(g_lay_schema_errors.Get(i))
     end
     ret out
+end
+
+pub func LayoutClearPackages():
+    g_lay_pkg_names.Clear()
+    g_lay_pkg_progs.Clear()
+end
+
+pub func LayoutAddPackage(name: str, prog: int):
+    g_lay_pkg_names.Push(name)
+    g_lay_pkg_progs.Push(prog)
+end
+
+pub func LayoutIsPackageConst(a &: at.Ast, nid: int, shadow: Vector<str>): bool:
+    mut home := 0
+    ret lay_pkg_const(a, nid, shadow, home) != 0
 end
 
 pub func LayoutSetKnownComponents(names: Vector<str>):
@@ -1153,9 +1210,13 @@ pub func SetOwnership(mode: int):
     g_sm_ownership = mode
 end
 
+pub func IsStdSource(path: str): bool:
+    _root := get_stdlib_root()
+    ret pkg_in_stdlib(path)
+end
+
 pub func SetStdLints(s &: Sema, path: str):
-    root := get_stdlib_root()
-    s.lints = str.Len(root) == 0 or not str.StartsWith(path, pth.PathJoin(root, ""))
+    s.lints = not IsStdSource(path)
 end
 
 pub func SetEnumChecks(enabled: bool):

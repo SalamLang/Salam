@@ -129,10 +129,25 @@ func lv_concat_parts(s &: sm.Sema, a &: at.Ast, n: int, out &: Vector<int>):
     out.Push(n)
 end
 
-func lv_part_owned(s &: sm.Sema, a &: at.Ast, n: int): bool:
-    if sm.MemDebug(s):
+func lv_part_raw(s &: sm.Sema, a &: at.Ast, n: int): bool:
+    ts := at.Get(a, n).type_str
+    if str.Len(ts) == 0 or not is_float(ts):
         ret false
     end
+    mut pk := 0
+    sig := runtime_fn(s, str.Equals(ts, "f32") ? "salam_fmt_f32" : "salam_fmt_f64", pk)
+    ret sig != 0 and sm.SigAt(s, sig).decl != 0
+end
+
+func lv_free_part(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int, ref: str):
+    if lv_part_raw(s, a, n):
+        emit(v, "call void @free(ptr " + ref + ")")
+    else:
+        lv_free(v, ref)
+    end
+end
+
+func lv_part_owned(s &: sm.Sema, a &: at.Ast, n: int): bool:
     ts := at.Get(a, n).type_str
     if str.Len(ts) == 0:
         ret false
@@ -205,7 +220,7 @@ func lv_concat_chain(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int): str:
     emit(v, "store i8 0, ptr " + endp)
     repeat parts.Len() in f:
         if lv_part_owned(s, a, parts.Get(f)):
-            emit(v, "call void @free(ptr " + refs.Get(f) + ")")
+            lv_free_part(v, s, a, parts.Get(f), refs.Get(f))
         end
     end
     parts.Free()
@@ -317,10 +332,10 @@ func binary_string(
         emit(v, r + " = call ptr @salam_ll_strcat(ptr " + l + ", ptr " + r2 + ")")
         if v.in_derive:
             if lv_dv_owned(s, a, node.a):
-                emit(v, "call void @free(ptr " + l + ")")
+                lv_free_part(v, s, a, node.a, l)
             end
             if lv_dv_owned(s, a, node.b):
-                emit(v, "call void @free(ptr " + r2 + ")")
+                lv_free_part(v, s, a, node.b, r2)
             end
         end
         out2 = make_llv(r, "str")
@@ -836,7 +851,7 @@ func lower_print_free(
         end
         write_free(v, ref, err)
         if sg.kind == cg.PF_STR and lv_is_derived_call(a, sg.expr):
-            emit(v, "call void @free(ptr " + ref + ")")
+            lv_free(v, ref)
         end
         i++
     end
@@ -925,8 +940,11 @@ func lower_print_buf(
     emit(v, "call void @salam_out_unlock()")
     repeat segs.Len() in fi:
         fsg := segs.Get(fi)
-        if (fsg.kind == cg.PF_STR and lv_is_derived_call(a, fsg.expr)) or fsg.kind == cg.PF_I128 or
-            fsg.kind == cg.PF_U128:
+        tracked := (fsg.kind == cg.PF_STR and lv_is_derived_call(a, fsg.expr)) or
+            fsg.kind == cg.PF_I128 or fsg.kind == cg.PF_U128
+        if tracked:
+            lv_free(v, refs.Get(fi))
+        else fsg.kind == cg.PF_F64 and str.Len(refs.Get(fi)) > 0:
             emit(v, "call void @free(ptr " + refs.Get(fi) + ")")
         end
     end
@@ -989,6 +1007,8 @@ func lv_lower_print(
     mut argsb := co.SbNew()
     mut dfree := Vector {} as Vector<str>
     defer dfree.Free()
+    mut rawfree := Vector {} as Vector<str>
+    defer rawfree.Free()
     repeat segs.Len() in k:
         sg := segs.Get(k)
         if sg.kind == cg.PF_LIT:
@@ -1038,6 +1058,9 @@ func lv_lower_print(
                     "ptr"
                 )
                 av = ", ptr " + fref
+                if str.Len(fref) > 0:
+                    rawfree.Push(fref)
+                end
             else sg.kind == cg.PF_I32:
                 av = ", i32 " + conv(v, s, a, val, "i32")
             else sg.kind == cg.PF_U32:
@@ -1108,7 +1131,10 @@ func lv_lower_print(
         emit(v, t2b + " = call i32 @fflush(ptr null)")
     end
     repeat dfree.Len() in di:
-        emit(v, "call void @free(ptr " + dfree.Get(di) + ")")
+        lv_free(v, dfree.Get(di))
+    end
+    repeat rawfree.Len() in ri:
+        emit(v, "call void @free(ptr " + rawfree.Get(ri) + ")")
     end
     co.SbFree(fmt)
     co.SbFree(argsb)

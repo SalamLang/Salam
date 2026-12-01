@@ -18,7 +18,7 @@ mut count := 0
 page:
     title = "Counter"
     box:
-        heading: content = "Count: " + count end
+        heading: size = 1 content = "Count: " + count end
         button: content = "+1" click = (): count++ end end
     end
 end
@@ -48,6 +48,96 @@ Tests run headless: `SALAM_WINDOW_BACKEND=headless` with `SALAM_UI_SCRIPT`
 naming a file of steps (`click #id`, `type text`, `key Tab`, `dump`,
 `shot out.png`, `quit`). The `ui` section of `tools/bash/run-tests.sh` builds
 each `tests/<lang>/ui/X.salam` with `--ui=native` and runs it with `X.script`.
+
+## `gui.ui` in a web build
+
+A web build has no native engine: the browser holds the elements and the web
+runtime renders the page. These calls work there against the DOM:
+
+- `ById`, `ByKey` and the element methods `Exists`, `Tag`, `Text`, `SetText`,
+  `Value`, `SetValue`, `Checked`, `SetChecked`, `Focus`, `ScrollIntoView`,
+  `Click`, `Attr`, `SetAttr` and `Rect`.
+- `CurrentEvent`, filled from the browser event being handled.
+- `OpenUrl` and `OpenedUrls`.
+- `ScopeRuns`, which counts the regions the web runtime rendered again after the
+  first render. A page value that calls it is rendered at runtime.
+- `Invalidate`, which renders every region again.
+- `WindowVisible`, which is true while the browser tab is visible.
+
+String ownership in a native window:
+
+- The strings of the event being handled belong to the engine. They are freed
+  when the next event is dispatched, unless the program asked for them.
+- `CurrentEvent` gives the `value` and `text` of the event to the program. The
+  engine never frees them after that, so they can be kept for any length of time.
+  `target` and `key` are never freed.
+  Calling it while the user types in a large text area keeps a copy of the
+  text each time; `bind` on a variable that is only read avoids that.
+- A handler written as `(v: str)` receives its own copy and may keep it. That
+  copy is not freed by the engine.
+- `bind` on a plain variable replaces the string on every input. When the whole
+  program only reads that variable to build other strings, compare it, print it
+  or take its `Len`, the older strings are freed. Any other use (assigning it to
+  something else, passing it to a function, showing it as `content = name`, a
+  second declaration with the same name, or a program that includes other files)
+  keeps every string alive, so nothing can dangle.
+- A computed page value that joins text with `+` and a string literal, such as
+  `content = "Hello " + name`, is copied by the engine and freed when its region
+  has been rendered. Other computed values that build a new string, such as a
+  function call on its own, are still kept each time their region is rendered.
+
+A web build follows a window in these cases:
+
+- A `details` or `dialog` element keeps the state the user or the code gave it
+  until its declared `open` value changes.
+- `SetValue` on a select with a value that no option has is read back unchanged.
+- A page with a right to left `lang` and no `dir` is laid out right to left.
+- A handler may have the name of a window member such as `open`, `name`,
+  `status` or `location`. It is published on `window.salamOn` and the browser
+  member stays as it is.
+
+Where the answer differs from a native window:
+
+- `Tag` is worked out from the HTML tag, so elements that share a tag report one
+  name: a `checkbox` element reports `input`, and design system components
+  report the element their tag stands for.
+- `Rect` is the browser's own layout in page coordinates. The numbers depend on
+  the fonts and the viewport. Only the `lang` of the page sets a direction, so a
+  `lang` that changes while the page runs does not turn it.
+- A select with a `size` above one and no `selected` option has nothing selected
+  in a browser, so its value is empty until something is picked. A window reads
+  the first option.
+- An open `dialog` is an ordinary element of the page in a browser. It is not
+  modal, and later content can cover it.
+- `ScopeRuns` follows the web runtime, which renders a component together with
+  the components and keyed rows inside it as one region. A window gives each of
+  them a scope of its own, so a change that runs a component and one inside it
+  counts twice there and once in a browser. `events_rows` reads 2, 4, 2 in a
+  window and 1, 2, 1 on the web, and `reactive_chain` reads 2 where the web
+  reads 1. Matching this needs a web region for each of those scopes.
+
+These belong to the native engine. A web build ignores them, and the first call
+of each writes a warning to the browser console. Numbers are 0 and `Style`
+returns a default value:
+
+| call                                      | why it has no web meaning                |
+| ----------------------------------------- | ---------------------------------------- |
+| `Element.Style`                           | styles are computed by the browser       |
+| `ScopeNodes`, `ScopeSkips`                | counters of the native scope engine      |
+| `Stop`, `HideWindow`, `ShowWindow`        | a page cannot close or hide its tab      |
+| `OnCloseRequest`, `OnSaveState`           | the handler is never called              |
+| `OnPause`, `OnResume`, `OnLowMemory`      | the handler is never called              |
+| `KeyboardDismiss`                         | the browser owns the on screen keyboard  |
+| `SetBack`, `SetForward`, `SetAfterUpdate` | the page router owns history and updates |
+| `RunSteps`, `RunPage`                     | they drive a native window               |
+
+`TouchInstance`, `TouchInstanceVars` and the other `Scope*` calls are for
+generated native code. `RenderPage`, `DumpPage` and the `Offscreen*` calls draw
+with the native engine and are not supported or tested in a web build.
+
+`tools/js/test-ui-web.js` replays a test's `.script` against its web build in a
+headless browser and compares the output with `.out`, or with `.web.out` where
+the two targets differ on purpose.
 
 ## The problem
 
@@ -104,7 +194,7 @@ page:
         meta: name = "description" content = "A small notes app" end
     end
     box:
-        heading: content = "Notes" end
+        heading: size = 1 content = "Notes" end
     end
 end
 ```
@@ -354,7 +444,7 @@ end
 
 page:
     title = "Counter"
-    heading: content = "Total: " + total end
+    heading: size = 1 content = "Total: " + total end
     Counter: name = "a" start = 0 end
     Counter: name = "b" start = 10 end
 end
@@ -546,7 +636,15 @@ around it. A slot not asked for during a render is freed, so a row that goes
 away and comes back starts from its declarations. Reads and writes go
 through `salamWsCur(I)`, which a handler attribute in the row sets first
 (`onclick="salamWsAt(I,slot);__sl_ev_7()"`), and a write re-renders the
-instance that holds the `each`, which patches the rows by key.
+region that owns the row, which patches the rows by key.
+
+Because such rows have no region of their own, an `each` inside an instance
+that holds rows with written variables is given one: its own comment pair and
+render function. It owns those rows, so writing a row's variable runs the list
+and patches the changed row, not the rest of the instance. The instance does
+not run. The list follows the instance: whenever the instance is touched, the
+list runs again too, since rows may read what the instance computed. This
+applies to the outermost `each` only, and native targets are not affected.
 
 The page block may read mutable globals. Every element, `if` or `each` of
 the page block whose own attributes, condition or collection read one (also

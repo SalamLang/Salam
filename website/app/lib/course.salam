@@ -1,0 +1,484 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package course
+
+import encoding.markdown
+import env
+import fs
+import fs.dir
+import io
+import os
+import str
+import sync
+
+include words "words.salam"
+include content "content.salam"
+include magazine "magazine.salam"
+include highlight "highlight.salam"
+include scrap "scrap.salam"
+
+mut LOCK := sync.NewMutex()
+mut ITEMS := Vector {} as Vector<Item>
+mut FILES := Vector {} as Vector<str>
+mut OUTLINES := Vector {} as Vector<Outline>
+mut LESSONS := HashMap {} as HashMap<str, Lesson>
+mut ABSENT := Vector {} as Vector<Lesson>
+
+pub struct Item:
+    pub slug: str = ""
+    pub href: str = ""
+    pub number: str = ""
+    pub title: str = ""
+    pub summary: str = ""
+    pub part: str = ""
+end
+
+pub struct Part:
+    pub title: str = ""
+    pub lessons: Vector<Item> = Vector {} as Vector<Item>
+end
+
+pub struct Outline:
+    pub editor: content.Link = content.Link {}
+    pub title: str = ""
+    pub description: str = ""
+    pub keywords: str = ""
+    pub canonical: str = ""
+    pub persian: str = ""
+    pub english: str = ""
+    pub fallback: str = ""
+    pub eyebrow: str = ""
+    pub heading: str = ""
+    pub lead: str = ""
+    pub start_label: str = ""
+    pub start_href: str = ""
+    pub next_text: str = ""
+    pub library_label: str = ""
+    pub nav_label: str = ""
+    pub count: str = ""
+    pub parts: Vector<Part> = Vector {} as Vector<Part>
+end
+
+pub struct Anchor:
+    pub href: str = ""
+    pub title: str = ""
+end
+
+pub struct Lesson:
+    pub found: bool = false
+    pub title: str = ""
+    pub seo_title: str = ""
+    pub description: str = ""
+    pub keywords: str = ""
+    pub canonical: str = ""
+    pub persian: str = ""
+    pub english: str = ""
+    pub fallback: str = ""
+    pub home_label: str = ""
+    pub learn_label: str = ""
+    pub breadcrumb_label: str = ""
+    pub meta: str = ""
+    pub lead: Vector<markdown.Span> = Vector {} as Vector<markdown.Span>
+    pub toc_title: str = ""
+    pub toc: Vector<Anchor> = Vector {} as Vector<Anchor>
+    pub pieces: Vector<magazine.Piece> = Vector {} as Vector<magazine.Piece>
+    pub steps_label: str = ""
+    pub previous_label: str = ""
+    pub next_label: str = ""
+    pub previous: Item = Item {}
+    pub next: Item = Item {}
+    pub missing_heading: str = ""
+    pub missing_text: str = ""
+    pub back_label: str = ""
+end
+
+func T(key: str): str:
+    ret words.Get(key)
+end
+
+func keep_head(head &: HashMap<str, str>, line: str):
+    at := line.Find(": ")
+    if at > 0:
+        key := line.Substr(0, at)
+        rest := line.Substr(at + 2, line.Len() - at - 2)
+        trimmed := str.Trim(rest)
+        head.Put(str.Clone(key), str.Clone(trimmed))
+    end
+end
+
+func head_of(source: str): HashMap<str, str>:
+    mut head := HashMap {} as HashMap<str, str>
+    mut open := 0
+    lines := str.Split(source, "\n")
+    each line in lines:
+        if line == "---":
+            open++
+            if open == 2:
+                break
+            end
+            continue
+        end
+        if open == 1:
+            keep_head(head, line)
+        end
+    end
+    each one in lines:
+        scrap.Text(one)
+    end
+    lines.Free()
+    ret head
+end
+
+func value(head: HashMap<str, str>, key: str): str:
+    ret head.Has(key) ? str.Clone(head.Get(key)) : ""
+end
+
+func digits(n: int): str:
+    text := str.FromInt(n as i64)
+    ret T("site.digits") == "fa" ? str.ToPersianDigits(text) : text
+end
+
+func slug_of(base: str): str:
+    if not str.StartsWith(base, "layout-"):
+        ret str.Clone(base)
+    end
+    rest := base.Substr(7, base.Len() - 7)
+    each group in ["page", "style", "events", "design"]:
+        prefix := group + "-"
+        if str.StartsWith(rest, prefix):
+            tail := rest.Substr(prefix.Len(), rest.Len() - prefix.Len())
+            ret "layout/" + group + "/" + tail
+        end
+    end
+    ret "layout/" + rest
+end
+
+func sorted(names: Vector<str>): Vector<str>:
+    mut out := Vector {} as Vector<str>
+    each name in names:
+        mut at := 0
+        until at < out.Len() and out.Get(at) < name:
+            at++
+        end
+        out.Insert(at, name)
+    end
+    ret out
+end
+
+func read_item(folder: str, name: str):
+    stem := str.TrimSuffix(name, ".md")
+    at := stem.Find("-")
+    base := stem.Substr(at + 1, stem.Len() - at - 1)
+    slug := slug_of(base)
+    path := folder + "/" + name
+    source := io.ReadFile(path)
+    head := head_of(source)
+    FILES.Push(str.Clone(path))
+    ITEMS.Push(
+        Item {
+            slug = str.Clone(slug),
+            href = "/learn/" + slug + "/",
+            number = digits(ITEMS.Len() + 1),
+            title = value(head, "title"),
+            summary = value(head, "summary"),
+            part = value(head, "part")
+        }
+    )
+end
+
+func read_items(root: str):
+    folder := root + "/learn"
+    mut names := Vector {} as Vector<str>
+    each name in dir.ListFiles(folder):
+        if str.EndsWith(name, ".md"):
+            names.Push(str.Clone(name))
+        end
+    end
+    each name in sorted(names):
+        read_item(folder, name)
+    end
+end
+
+func other_site(root: str, other: str): str:
+    source := io.ReadFile(root + "/../" + other + "/site.txt")
+    each line in str.Split(source, "\n"):
+        if str.StartsWith(line, "site.url = "):
+            ret str.Clone(str.Trim(line.Substr(11, line.Len() - 11)))
+        end
+    end
+    ret ""
+end
+
+func site_of(root: str, lang: str, wanted: str): str:
+    ret lang == wanted ? T("site.url") : other_site(root, wanted)
+end
+
+func build_outline(root: str, lang: str): Outline:
+    mut outline := Outline {
+        title = T("learn.title"),
+        description = T("learn.description"),
+        keywords = T("learn.keywords"),
+        canonical = T("site.url") + "/learn/",
+        persian = "fa " + site_of(root, lang, "fa") + "/learn/",
+        english = "en " + site_of(root, lang, "en") + "/learn/",
+        fallback = "x-default " + site_of(root, lang, T("site.default_lang")) + "/learn/",
+        eyebrow = T("learn.eyebrow"),
+        heading = T("learn.heading"),
+        lead = T("learn.lead"),
+        start_label = T("learn.start"),
+        start_href = T("learn.first_url"),
+        next_text = T("learn.next"),
+        library_label = T("nav.std"),
+        editor = content.Link { href = T("link.editor"), label = T("home.cta_editor") },
+        nav_label = T("learn.course_nav"),
+        count = digits(ITEMS.Len())
+    }
+    mut part := Part {}
+    each item in ITEMS:
+        if item.part != part.title:
+            if part.lessons.Len() > 0:
+                outline.parts.Push(part)
+            end
+            part = Part { title = str.Clone(item.part) }
+        end
+        part.lessons.Push(item)
+    end
+    if part.lessons.Len() > 0:
+        outline.parts.Push(part)
+    end
+    ret outline
+end
+
+func open_course(root: str, lang: str):
+    words.Open(root)
+    if OUTLINES.Len() == 0:
+        read_items(root)
+        OUTLINES.Push(build_outline(root, lang))
+    end
+end
+
+func find(slug: str): int:
+    repeat ITEMS.Len() in i:
+        item := ITEMS.Get(i)
+        if item.slug == slug:
+            ret i
+        end
+    end
+    ret -1
+end
+
+func meta_piece(key: int, text: str): magazine.Piece:
+    mut piece := magazine.Piece { key = key, kind = "meta" }
+    each line in str.Split(text, "\n"):
+        at := line.Find(": ")
+        if at > 0:
+            piece.spans.Push(
+                markdown.Span {
+                    kind = str.Clone(line.Substr(0, at)),
+                    text = str.Clone(line.Substr(at + 2, line.Len() - at - 2))
+                }
+            )
+        end
+    end
+    ret piece
+end
+
+func preview_folder(): str:
+    given := env.Get("SITE_PREVIEWS")
+    if given.Len() > 0:
+        ret given
+    end
+    program := os.Args().Get(0)
+    at := str.LastIndex(program, "/")
+    ret (at < 0 ? "." : program.Substr(0, at)) + "/public/previews"
+end
+
+func add_preview(piece &: magazine.Piece, lang: str, name: str):
+    file := lang + "-" + name + ".html"
+    folder := preview_folder()
+    path := folder + "/" + file
+    if not fs.Exists(path):
+        ret
+    end
+    page := io.ReadFile(path)
+    piece.preview = "/previews/" + file
+    piece.preview_label = T("code.preview")
+    mut floor := 0
+    if str.Contains(page, "<dialog"):
+        floor = 440
+    else str.Contains(
+        page, "role=\"dialog\""
+    ) or str.Contains(page, "role=\"menu\"") or str.Contains(
+        page, "role=\"listbox\""
+    ) or str.Contains(page, "popover="):
+        floor = 300
+    end
+    piece.preview_height = floor > 0 ? floor : 320
+    piece.preview_floor = floor > 0 ? floor : 56
+end
+
+func text_of_file(base: str, suffix: str): str:
+    path := base + suffix
+    source := io.ReadFile(path)
+    trimmed := str.TrimRight(source)
+    ret str.Clone(trimmed)
+end
+
+func has_file(base: str, suffix: str): bool:
+    path := base + suffix
+    ret fs.Exists(path)
+end
+
+func example_piece(root: str, lang: str, key: int, name: str): magazine.Piece:
+    base := root + "/examples/" + name
+    code := text_of_file(base, ".salam")
+    mut piece := magazine.CodePiece(key, code, "salam")
+    piece.name = name + ".salam"
+    if has_file(base, ".out"):
+        piece.output = text_of_file(base, ".out")
+    else has_file(base, ".sample"):
+        piece.output = text_of_file(base, ".sample")
+    end
+    piece.output_label = T("code.output")
+    if piece.output == "":
+        add_preview(piece, lang, name)
+    end
+    ret piece
+end
+
+func lesson_pieces(root: str, lang: str, blocks: Vector<markdown.Block>): Vector<magazine.Piece>:
+    mut out := magazine.PiecesOf(blocks)
+    repeat out.Len() in i:
+        piece := out.Get(i)
+        if piece.kind == "code" and piece.language == "ref":
+            out.Set(i, meta_piece(piece.key, piece.text))
+        else piece.kind == "paragraph" and str.StartsWith(
+            piece.text, "{{example."
+        ) and str.EndsWith(piece.text, "}}"):
+            name := piece.text.Substr(10, piece.text.Len() - 12)
+            out.Set(i, example_piece(root, lang, piece.key, name))
+        end
+    end
+    ret out
+end
+
+func inline_spans(text: str): Vector<markdown.Span>:
+    blocks := markdown.ToBlocks(text)
+    if blocks.Len() == 0:
+        ret Vector {}
+    end
+    ret blocks.Get(0).spans
+end
+
+func missing(): Lesson:
+    ret Lesson {
+        title = T("404.title"),
+        missing_heading = T("404.heading"),
+        missing_text = T("404.text"),
+        back_label = T("learn.course_nav")
+    }
+end
+
+func meta_line(item: Item): str:
+    word := T("learn.lesson_word")
+    of_word := T("learn.of_word")
+    total := digits(ITEMS.Len())
+    ret word + " " + item.number + " " + of_word + " " + total + " · " + item.part
+end
+
+func build_lesson(root: str, lang: str, at: int): Lesson:
+    item := ITEMS.Get(at)
+    source := io.ReadFile(FILES.Get(at))
+    head := head_of(source)
+    blocks := markdown.ToBlocks(source)
+    lead := value(head, "lead")
+    mut lesson := Lesson {
+        found = true,
+        title = str.Clone(item.title),
+        seo_title = value(head, "seo_title"),
+        description = value(head, "description"),
+        keywords = value(head, "keywords"),
+        canonical = T("site.url") + item.href,
+        persian = "fa " + site_of(root, lang, "fa") + item.href,
+        english = "en " + site_of(root, lang, "en") + item.href,
+        fallback = "x-default " + site_of(root, lang, T("site.default_lang")) + item.href,
+        home_label = T("nav.home"),
+        learn_label = T("nav.learn"),
+        breadcrumb_label = T("learn.breadcrumb"),
+        meta = meta_line(item),
+        lead = inline_spans(lead),
+        toc_title = T("learn.toc"),
+        pieces = lesson_pieces(root, lang, blocks),
+        steps_label = T("learn.steps_label"),
+        previous_label = T("learn.prev_label"),
+        next_label = T("learn.next_label")
+    }
+    if at > 0:
+        lesson.previous = ITEMS.Get(at - 1)
+    end
+    if at + 1 < ITEMS.Len():
+        lesson.next = ITEMS.Get(at + 1)
+    end
+    each block in blocks:
+        if block.kind == "heading" and block.level == 2:
+            lesson.toc.Push(Anchor { href = "#" + block.id, title = str.Clone(block.text) })
+        end
+    end
+    each block in blocks:
+        scrap.Text(block.text)
+    end
+    blocks.Free()
+    head.Free()
+    ret lesson
+end
+
+pub func LoadOutline(root: str, lang: str): Outline:
+    _l := sync.Lock(LOCK)
+    open_course(root, lang)
+    outline := OUTLINES.Get(0)
+    _u := sync.Unlock(LOCK)
+    ret outline
+end
+
+pub func LoadLesson(root: str, lang: str, path: str): Lesson:
+    _l := sync.Lock(LOCK)
+    open_course(root, lang)
+    at := find(str.Trim(str.TrimSuffix(path, "/")))
+    mut lesson := Lesson {}
+    if at < 0:
+        if ABSENT.Len() == 0:
+            ABSENT.Push(missing())
+        end
+        lesson = ABSENT.Get(0)
+    else:
+        slug := ITEMS.Get(at).slug
+        if not LESSONS.Has(slug):
+            LESSONS.Put(str.Clone(slug), build_lesson(root, lang, at))
+        end
+        lesson = LESSONS.Get(slug)
+    end
+    _u := sync.Unlock(LOCK)
+    ret lesson
+end
+
+pub func IsIndex(path: str): bool:
+    trimmed := str.TrimSuffix(path, "/")
+    ret trimmed == "/learn"
+end
+
+pub func IsCurrent(path: str, item: Item): bool:
+    trimmed := str.TrimSuffix(path, "/")
+    here := trimmed + "/"
+    ret here == item.href
+end

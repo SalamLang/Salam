@@ -1,0 +1,534 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package airegister
+
+import net.http
+import net.router
+import encoding.json
+import calendar
+import str
+import time
+import db.mysql
+
+include aistore "store.salam"
+include aiweb "web.salam"
+include aiua "ua.salam"
+
+const BODY_MAX := 16000
+const NAME_MIN := 2
+const NAME_MAX := 60
+const CITY_MAX := 60
+const EMAIL_MAX := 190
+const INTRO_MAX := 1500
+const MIN_AGE := 4
+const MAX_AGE := 100
+const YEAR_SECONDS := 31556952
+const JALALI_SHIFT := 621
+const AGENT_MAX := 512
+const ACCEPT_MAX := 200
+const CLIENT_MAX := 4000
+const CLIENT_VALUE_MAX := 200
+const CLIENT_KEYS := "screen|viewport|pixel_ratio|language|languages|timezone|platform|cores|memory|touch_points|referrer"
+const PAGE_ROWS := 50
+const EXPORT_ROWS := 20000
+const COLUMNS := "id, role, first_name, last_name, province, city, mobile, calendar, birth_year, birth_month, birth_day, birth_year_gregorian, email, teaching_experience, coding_experience, intro, lang, ip, created, agent, accept_language, hints, device, client_info"
+const PROVINCES := "|تهران|اصفهان|آذربایجان شرقی|آذربایجان غربی|اردبیل|البرز|ایلام|بوشهر|چهارمحال و بختیاری|خراسان جنوبی|خراسان رضوی|خراسان شمالی|خوزستان|زنجان|سمنان|سیستان و بلوچستان|فارس|قزوین|قم|کردستان|کرمان|کرمانشاه|کهگیلویه و بویراحمد|گلستان|گیلان|لرستان|مازندران|مرکزی|هرمزگان|همدان|یزد|"
+const LEVELS := "|none|under1|1to3|3to5|over5|"
+
+mut ORIGINS := ","
+mut PER_IP := 20
+
+struct Entry:
+    pub role: str = ""
+    pub first: str = ""
+    pub last: str = ""
+    pub province: str = ""
+    pub city: str = ""
+    pub mobile: str = ""
+    pub calendar: str = ""
+    pub year: int = 0
+    pub month: int = 0
+    pub day: int = 0
+    pub email: str = ""
+    pub teaching: str = ""
+    pub coding: str = ""
+    pub intro: str = ""
+    pub lang: str = ""
+    pub agent: str = ""
+    pub accept: str = ""
+    pub hints: str = ""
+    pub device: str = ""
+    pub client: str = ""
+end
+
+func one(v: str): Vector<str>:
+    mut a := Vector {} as Vector<str>
+    a.Push(v)
+    ret a
+end
+
+func ascii_digits(s: str): str:
+    fa := ["۰", "۱", "۲", "۳", "۴", "۵", "۶", "۷", "۸", "۹"]
+    ar := ["٠", "١", "٢", "٣", "٤", "٥", "٦", "٧", "٨", "٩"]
+    mut out := s
+    repeat 10 in i:
+        d := str.FromInt(i)
+        out = str.Replace(str.Replace(out, fa[i], d), ar[i], d)
+    end
+    ret out
+end
+
+func all_digits(s: str): bool:
+    repeat s.Len() in i:
+        c := s.Substr(i, 1)
+        if c < "0" or c > "9":
+            ret false
+        end
+    end
+    ret s.Len() > 0
+end
+
+func normal_mobile(raw: str): str:
+    mut m := ascii_digits(str.Trim(raw))
+    each junk in [" ", "-", "(", ")"]:
+        m = str.Replace(m, junk, "")
+    end
+    if m.Len() != 11 or not str.StartsWith(m, "09") or not all_digits(m):
+        ret ""
+    end
+    ret m
+end
+
+func one_line(raw: str): str:
+    mut s := str.Replace(str.Replace(raw, "\r", " "), "\n", " ")
+    s = str.Replace(s, "\t", " ")
+    s = str.Replace(str.Replace(s, "ي", "ی"), "ك", "ک")
+    until s.Find("  ") >= 0:
+        s = str.Replace(s, "  ", " ")
+    end
+    ret str.Trim(s)
+end
+
+func chars(s: str): int:
+    ret str.CodePoints(s).Len()
+end
+
+func fits(s: str, min: int, max: int): bool:
+    if s.Find("<") >= 0 or s.Find(">") >= 0:
+        ret false
+    end
+    n := chars(s)
+    ret n >= min and n <= max
+end
+
+func in_set(set: str, v: str): bool:
+    ret v.Len() > 0 and v.Find("|") < 0 and set.Find("|" + v + "|") >= 0
+end
+
+func valid_email(email: str): bool:
+    at := email.Find("@")
+    if email.Len() < 5 or email.Len() > EMAIL_MAX or at <= 0:
+        ret false
+    end
+    if email.Find(" ") >= 0 or email.Find("<") >= 0 or email.Find(">") >= 0:
+        ret false
+    end
+    host := email.Substr(at + 1, email.Len() - at - 1)
+    ret host.Find("@") < 0 and host.Find(".") > 0 and not str.EndsWith(host, ".")
+end
+
+func number_of(raw: str): int:
+    s := ascii_digits(str.Trim(raw))
+    if s.Len() > 4 or not all_digits(s):
+        ret 0
+    end
+    ret s.ToInt()
+end
+
+func gregorian_now(): int:
+    ret 1970 + ((time.Now() / YEAR_SECONDS) as int)
+end
+
+func valid_year(calendar_name: str, year: int): bool:
+    now := calendar_name == "jalali" ? gregorian_now() - JALALI_SHIFT : gregorian_now()
+    ret year >= now - MAX_AGE and year <= now - MIN_AGE
+end
+
+func gregorian_days(year: int, month: int): int:
+    if month == 2:
+        leap := year % 4 == 0 and (year % 100 != 0 or year % 400 == 0)
+        ret leap ? 29 : 28
+    end
+    if month == 4 or month == 6 or month == 9 or month == 11:
+        ret 30
+    end
+    ret 31
+end
+
+func valid_day(calendar_name: str, year: int, month: int, day: int): bool:
+    if calendar_name == "jalali":
+        ret calendar.IsValidJalaliDate(year, month, day)
+    end
+    ret month >= 1 and month <= 12 and day >= 1 and day <= gregorian_days(year, month)
+end
+
+func read_entry(body: str, e &: Entry): str:
+    e.role = json.Get(body, "role")
+    if e.role != "student" and e.role != "teacher":
+        ret "role"
+    end
+    e.first = one_line(json.Get(body, "first_name"))
+    if not fits(e.first, NAME_MIN, NAME_MAX):
+        ret "first_name"
+    end
+    e.last = one_line(json.Get(body, "last_name"))
+    if not fits(e.last, NAME_MIN, NAME_MAX):
+        ret "last_name"
+    end
+    e.province = one_line(json.Get(body, "province"))
+    if not in_set(PROVINCES, e.province):
+        ret "province"
+    end
+    e.city = str.Trim(json.Get(body, "city"))
+    if not fits(e.city, 1, CITY_MAX):
+        ret "city"
+    end
+    e.mobile = normal_mobile(json.Get(body, "mobile"))
+    if e.mobile.Len() == 0:
+        ret "mobile"
+    end
+    e.calendar = json.Get(body, "calendar")
+    if e.calendar != "jalali" and e.calendar != "gregorian":
+        ret "birth_year"
+    end
+    e.year = number_of(json.Get(body, "birth_year"))
+    if not valid_year(e.calendar, e.year):
+        ret "birth_year"
+    end
+    e.coding = json.Get(body, "coding_experience")
+    if not in_set(LEVELS, e.coding):
+        ret "coding_experience"
+    end
+    e.lang = json.Get(body, "lang") == "en" ? "en" : "fa"
+    if e.role == "student":
+        e.month = number_of(json.Get(body, "birth_month"))
+        if e.month < 1 or e.month > 12:
+            ret "birth_month"
+        end
+        e.day = number_of(json.Get(body, "birth_day"))
+        if not valid_day(e.calendar, e.year, e.month, e.day):
+            ret "birth_day"
+        end
+        ret ""
+    end
+    e.email = str.Lower(str.Trim(json.Get(body, "email")))
+    if not valid_email(e.email):
+        ret "email"
+    end
+    e.teaching = json.Get(body, "teaching_experience")
+    if not in_set(LEVELS, e.teaching):
+        ret "teaching_experience"
+    end
+    e.intro = str.Trim(json.Get(body, "intro"))
+    if chars(e.intro) > INTRO_MAX:
+        ret "intro"
+    end
+    ret ""
+end
+
+func client_details(raw: str): str:
+    if raw.Len() == 0 or raw.Len() > CLIENT_MAX:
+        ret ""
+    end
+    mut m := Vector {} as Vector<str>
+    each name in str.Split(CLIENT_KEYS, "|"):
+        value := str.CharSubstr(one_line(json.Get(raw, name)), 0, CLIENT_VALUE_MAX)
+        if value.Len() > 0:
+            m.Push(json.Member(name, value))
+        end
+    end
+    ret m.Len() > 0 ? json.Object(m) : ""
+end
+
+func read_device(ctx: i64, body: str, e &: Entry):
+    ua := str.Trim(http.Header(ctx, "User-Agent"))
+    e.agent = str.CharSubstr(ua, 0, AGENT_MAX)
+    e.accept = str.CharSubstr(str.Trim(http.Header(ctx, "Accept-Language")), 0, ACCEPT_MAX)
+    found := aiweb.ClientDevice(ctx, ua)
+    e.hints = found.Get(0)
+    e.device = found.Get(1)
+    e.client = client_details(json.Get(body, "client_info"))
+end
+
+func allow(ctx: i64):
+    origin := http.Header(ctx, "Origin")
+    if origin.Len() > 0 and ORIGINS.Find("," + origin + ",") >= 0:
+        http.SetHeader(ctx, "Access-Control-Allow-Origin", origin)
+        http.SetHeader(ctx, "Access-Control-Allow-Headers", "Content-Type")
+        http.SetHeader(ctx, "Access-Control-Allow-Methods", "POST, OPTIONS")
+        http.SetHeader(ctx, "Access-Control-Max-Age", "86400")
+    end
+    http.SetHeader(ctx, "Vary", "Origin")
+    http.SetHeader(ctx, "Cache-Control", "no-store")
+    http.SetHeader(ctx, "X-Content-Type-Options", "nosniff")
+end
+
+func answer(ctx: i64, status: int, body: str):
+    allow(ctx)
+    http.SetStatus(ctx, status)
+    http.Json(ctx, body)
+end
+
+func refuse(ctx: i64, status: int, code: str, field: str):
+    mut m := Vector {} as Vector<str>
+    m.Push(json.Member("error", code))
+    m.Push(json.Member("field", field))
+    answer(ctx, status, json.Object(m))
+end
+
+func preflight(ctx: i64):
+    allow(ctx)
+    http.SetStatus(ctx, 204)
+    http.Text(ctx, "")
+end
+
+func save(e: Entry, ip: str): int:
+    mut who := one(e.mobile)
+    who.Push(e.role)
+    who.Push(e.first)
+    who.Push(e.last)
+    mut from := one(ip)
+    from.Push(str.FromInt((aistore.Now() - 3600) as int))
+    mut row := one(e.role)
+    row.Push(e.first)
+    row.Push(e.last)
+    row.Push(e.province)
+    row.Push(e.city)
+    row.Push(e.mobile)
+    row.Push(e.calendar)
+    row.Push(str.FromInt(e.year))
+    row.Push(str.FromInt(e.month))
+    row.Push(str.FromInt(e.day))
+    row.Push(str.FromInt(e.calendar == "jalali" ? e.year + JALALI_SHIFT : e.year))
+    row.Push(e.email)
+    row.Push(e.teaching)
+    row.Push(e.coding)
+    row.Push(e.intro)
+    row.Push(e.lang)
+    row.Push(ip)
+    row.Push(str.FromInt(aistore.Now() as int))
+    row.Push(e.agent)
+    row.Push(e.accept)
+    row.Push(e.hints)
+    row.Push(e.device)
+    row.Push(e.client)
+    aistore.Lock()
+    defer aistore.Unlock()
+    recent := aistore.OneText(
+        "SELECT COUNT(*) FROM registrations WHERE ip = ?1 AND created > ?2", from
+    )
+    if recent.ToInt() >= PER_IP:
+        ret 429
+    end
+    found := aistore.OneText(
+        "SELECT id FROM registrations WHERE mobile = ?1 AND role = ?2 AND first_name = ?3 AND last_name = ?4",
+        who
+    )
+    if found.Len() > 0:
+        ret 409
+    end
+    ok := aistore.Run(
+        "INSERT INTO registrations (role, first_name, last_name, province, city, mobile, calendar, birth_year, birth_month, birth_day, birth_year_gregorian, email, teaching_experience, coding_experience, intro, lang, ip, created, agent, accept_language, hints, device, client_info) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
+        row
+    )
+    ret ok ? 201 : 500
+end
+
+func register(ctx: i64):
+    body := http.Body(ctx)
+    if body.Len() > BODY_MAX:
+        refuse(ctx, 413, "too_large", "")
+        ret
+    end
+    if str.Trim(json.Get(body, "website")).Len() > 0:
+        answer(ctx, 201, `{"ok": true}`)
+        ret
+    end
+    mut e := Entry {}
+    bad := read_entry(body, e)
+    if bad.Len() > 0:
+        refuse(ctx, 400, "invalid", bad)
+        ret
+    end
+    read_device(ctx, body, e)
+    status := save(e, str.CharSubstr(aiweb.ClientIp(ctx), 0, 64))
+    if status == 201:
+        answer(ctx, 201, `{"ok": true}`)
+    else status == 409:
+        refuse(ctx, 409, "exists", "mobile")
+    else status == 429:
+        refuse(ctx, 429, "slow_down", "")
+    else:
+        refuse(ctx, 500, "server", "")
+    end
+end
+
+func number(text: str): str:
+    ret text.Len() == 0 ? "0" : text
+end
+
+func row_json(rows: mysql.Result): str:
+    mut m := Vector {} as Vector<str>
+    names := str.Split(COLUMNS, ", ")
+    repeat 19 in i:
+        name := names.Get(i)
+        value := aistore.Text(rows, i)
+        if name == "id" or name == "created" or str.StartsWith(name, "birth_"):
+            m.Push(json.MemberRaw(name, number(value)))
+        else:
+            m.Push(json.Member(name, value))
+        end
+    end
+    agent := aistore.Text(rows, 19)
+    info := aiua.Resolve(aistore.Text(rows, 22), agent, aiua.HintsFrom(aistore.Text(rows, 21)))
+    m.Push(json.Member("agent", agent))
+    m.Push(json.Member("accept_language", aistore.Text(rows, 20)))
+    m.Push(json.Member("os_label", aiua.OsLabel(info)))
+    m.Push(json.Member("browser_label", aiua.BrowserLabel(info)))
+    m.Push(json.Member("device_kind", info.kind))
+    m.Push(json.Member("device_model", info.model))
+    m.Push(json.Member("engine", info.engine))
+    m.Push(json.Member("arch", info.arch))
+    client := aistore.Text(rows, 23)
+    m.Push(json.MemberRaw("client", str.StartsWith(client, "{") ? client : "{}"))
+    ret json.Object(m)
+end
+
+func escape_like(text: str): str:
+    mut s := str.Replace(text, "\\", "\\\\")
+    s = str.Replace(str.Replace(s, "%", "\\%"), "_", "\\_")
+    ret "%" + s + "%"
+end
+
+func provinces_json(): str:
+    mut items := Vector {} as Vector<str>
+    mut rows := aistore.Stmt(
+        "SELECT province, COUNT(*) FROM registrations GROUP BY province ORDER BY COUNT(*) DESC, province",
+        Vector {} as Vector<str>
+    )
+    until aistore.Next(rows):
+        mut m := Vector {} as Vector<str>
+        m.Push(json.Member("name", aistore.Text(rows, 0)))
+        m.Push(json.MemberRaw("count", aistore.Text(rows, 1)))
+        items.Push(json.Object(m))
+    end
+    aistore.Finish(rows)
+    ret json.Array(items)
+end
+
+func list_registrations(ctx: i64):
+    if aiweb.NeedAdmin(ctx) == 0:
+        ret
+    end
+    mut offset := http.Query(ctx, "offset").ToInt()
+    if offset < 0:
+        offset = 0
+    end
+    all := http.Query(ctx, "all") == "1"
+    role := http.Query(ctx, "role")
+    province := http.Query(ctx, "province")
+    search := str.CharSubstr(ascii_digits(one_line(http.Query(ctx, "q"))), 0, NAME_MAX)
+    mut where := "1 = 1"
+    if role == "student" or role == "teacher":
+        where += " AND role = ?1"
+    end
+    if province.Len() > 0:
+        where += " AND province = ?2"
+    end
+    if search.Len() > 0:
+        where += " AND (CONCAT(first_name, ' ', last_name) LIKE ?3 OR mobile LIKE ?3 OR email LIKE ?3 OR city LIKE ?3)"
+    end
+    mut args := one(role)
+    args.Push(province)
+    args.Push(escape_like(search))
+    args.Push(str.FromInt((aistore.Now() - 604800) as int))
+    limit := all ? " LIMIT " + str.FromInt(EXPORT_ROWS) : " LIMIT " + str.FromInt(PAGE_ROWS) +
+        " OFFSET " + str.FromInt(offset)
+    empty := Vector {} as Vector<str>
+    mut items := Vector {} as Vector<str>
+    aistore.Lock()
+    total := number(aistore.OneText("SELECT COUNT(*) FROM registrations WHERE " + where, args))
+    mut stats := Vector {} as Vector<str>
+    stats.Push(
+        json.MemberRaw("all", number(aistore.OneText("SELECT COUNT(*) FROM registrations", empty)))
+    )
+    stats.Push(
+        json.MemberRaw(
+            "students",
+            number(
+                aistore.OneText(
+                    "SELECT COUNT(*) FROM registrations WHERE role = 'student'", empty
+                )
+            )
+        )
+    )
+    stats.Push(
+        json.MemberRaw(
+            "teachers",
+            number(
+                aistore.OneText(
+                    "SELECT COUNT(*) FROM registrations WHERE role = 'teacher'", empty
+                )
+            )
+        )
+    )
+    stats.Push(
+        json.MemberRaw(
+            "week",
+            number(
+                aistore.OneText("SELECT COUNT(*) FROM registrations WHERE created > ?4", args)
+            )
+        )
+    )
+    provinces := provinces_json()
+    mut rows := aistore.Stmt(
+        "SELECT " + COLUMNS + " FROM registrations WHERE " + where + " ORDER BY id DESC" + limit,
+        args
+    )
+    until aistore.Next(rows):
+        items.Push(row_json(rows))
+    end
+    aistore.Finish(rows)
+    aistore.Unlock()
+    mut out := Vector {} as Vector<str>
+    out.Push(json.MemberRaw("registrations", json.Array(items)))
+    out.Push(json.MemberRaw("total", total))
+    out.Push(json.MemberRaw("stats", json.Object(stats)))
+    out.Push(json.MemberRaw("provinces", provinces))
+    aiweb.Reply(ctx, 200, json.Object(out))
+end
+
+pub func Configure(origins: str, per_ip: int):
+    ORIGINS = "," + str.Replace(origins, " ", "") + ","
+    if per_ip > 0:
+        PER_IP = per_ip
+    end
+end
+
+pub func Routes(r &: router.Router):
+    router.Post(r, "/registrations", register)
+    router.Options(r, "/registrations", preflight)
+    router.Get(r, "/admin/registrations", list_registrations)
+    router.Options(r, "/admin/registrations", aiweb.Preflight)
+end

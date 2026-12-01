@@ -3,7 +3,8 @@ local M = {}
 M.config = {
   compiler = 'salam',
   lang = 'auto',
-  run_command = 'exec',
+  run_command = 'run',
+  backend = 'auto',
   indent = '4',
   stdlib_path = '',
   format_on_save = false,
@@ -187,6 +188,7 @@ function M.setup(opts)
   vim.g.salam_compiler = M.config.compiler
   vim.g.salam_lang = M.config.lang
   vim.g.salam_run_command = M.config.run_command
+  vim.g.salam_backend = M.config.backend
   vim.g.salam_format_indent = M.config.indent
   vim.g.salam_stdlib_path = M.config.stdlib_path
 

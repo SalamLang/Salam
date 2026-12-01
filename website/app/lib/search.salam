@@ -1,0 +1,311 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package search
+
+import env
+import io
+import str
+import sync
+import encoding.json
+
+include words "words.salam"
+
+const LIMIT := 20
+
+mut LOCK := sync.NewMutex()
+mut READY := false
+mut DOCS := Vector {} as Vector<Doc>
+
+pub struct Hit:
+    pub href: str = ""
+    pub title: str = ""
+    pub section: str = ""
+    pub snippet: str = ""
+end
+
+pub struct Results:
+    pub title: str = ""
+    pub description: str = ""
+    pub heading: str = ""
+    pub hint: str = ""
+    pub label: str = ""
+    pub close: str = ""
+    pub status: str = ""
+    pub query: str = ""
+    pub hits: Vector<Hit> = Vector {} as Vector<Hit>
+end
+
+struct Doc:
+    pub href: str = ""
+    pub title: str = ""
+    pub section: str = ""
+    pub text: str = ""
+    pub weight: int = 0
+    pub head: str = ""
+    pub name: str = ""
+    pub group: str = ""
+    pub body: str = ""
+end
+
+struct Score:
+    pub doc: int = 0
+    pub points: int = 0
+end
+
+func T(key: str): str:
+    ret words.Get(key)
+end
+
+func is_word(c: int): bool:
+    if c >= 97 and c <= 122:
+        ret true
+    end
+    if c >= 48 and c <= 57:
+        ret true
+    end
+    if c == 95 or c == 45:
+        ret true
+    end
+    ret c >= 0x0600 and c <= 0x06FF and c != 0x060C and c != 0x061B and c != 0x061F
+end
+
+func folded(c: int): int:
+    if c >= 65 and c <= 90:
+        ret c + 32
+    end
+    if c == 0x0623 or c == 0x0625 or c == 0x0622 or c == 0x0671:
+        ret 0x0627
+    end
+    if c == 0x0649 or c == 0x064A or c == 0x0626:
+        ret 0x06CC
+    end
+    if c == 0x0643:
+        ret 0x06A9
+    end
+    if c == 0x0629:
+        ret 0x0647
+    end
+    if c == 0x0624:
+        ret 0x0648
+    end
+    if c >= 0x06F0 and c <= 0x06F9:
+        ret 48 + c - 0x06F0
+    end
+    ret c
+end
+
+func is_mark(c: int): bool:
+    ret (c >= 0x064B and c <= 0x065F) or c == 0x0670 or c == 0x0640
+end
+
+func normal(text: str, words_only: bool): str:
+    points := str.CodePoints(text)
+    mut out := str.NewBuilder()
+    mut spaced := true
+    if words_only:
+        str.BufAppend(out, " ")
+    end
+    each point in points:
+        if is_mark(point):
+            continue
+        end
+        c := folded(point)
+        if words_only and not is_word(c):
+            if not spaced:
+                str.BufAppend(out, " ")
+                spaced = true
+            end
+            continue
+        end
+        str.BufAppendCp(out, c)
+        spaced = false
+    end
+    if words_only and not spaced:
+        str.BufAppend(out, " ")
+    end
+    result := str.Clone(str.BufStr(out))
+    str.BufFree(out)
+    points.Free()
+    ret result
+end
+
+func weight_of(kind: str): int:
+    if kind == "page":
+        ret 2
+    end
+    ret kind == "learn" or kind == "std" ? 1 : 0
+end
+
+func load(path: str):
+    each item in json.Items(io.ReadFile(path)):
+        title := json.Get(item, "t")
+        section := json.Get(item, "s")
+        text := json.Get(item, "x")
+        DOCS.Push(
+            Doc {
+                href = str.Clone(json.Get(item, "u")),
+                title = str.Clone(title),
+                section = str.Clone(section),
+                text = str.Clone(text),
+                weight = weight_of(json.Get(item, "k")),
+                head = normal(title, false),
+                name = normal(title, true),
+                group = normal(section, true),
+                body = normal(text, false)
+            }
+        )
+    end
+    READY = DOCS.Len() > 0
+end
+
+func ensure():
+    _l := sync.Lock(LOCK)
+    if not READY:
+        given := env.Get("SITE_SEARCH")
+        public := env.Get("SALAM_PUBLIC")
+        folder := public.Len() > 0 ? public : "public"
+        load(given.Len() > 0 ? given : folder + "/search-index.json")
+    end
+    _u := sync.Unlock(LOCK)
+end
+
+func tokens(query: str): Vector<str>:
+    mut out := Vector {} as Vector<str>
+    each word in str.Split(normal(query, true), " "):
+        if (word.Len() > 1 or (word >= "0" and word <= "9")) and out.Len() < 8:
+            out.Push(str.Clone(word))
+        end
+    end
+    ret out
+end
+
+func in_words(text: str, word: str, exact: int, prefix: int, inside: int): int:
+    if str.Contains(text, " " + word + " "):
+        ret exact
+    end
+    if str.Contains(text, " " + word):
+        ret prefix
+    end
+    ret str.Contains(text, word) ? inside : 0
+end
+
+func points_of(doc: Doc, whole: str, wanted: Vector<str>): int:
+    mut total := 0
+    if doc.head == whole:
+        total += 120
+    else str.Contains(doc.head, whole):
+        total += 60
+    end
+    each word in wanted:
+        found := in_words(doc.name, word, 20, 12, 6) + in_words(doc.group, word, 10, 6, 3)
+        if found > 0:
+            total += found
+        else str.Contains(doc.body, word):
+            total += 2
+        else:
+            ret -1
+        end
+    end
+    ret total + doc.weight
+end
+
+func best(whole: str, wanted: Vector<str>): Vector<Score>:
+    mut top := Vector {} as Vector<Score>
+    repeat DOCS.Len() in i:
+        points := points_of(DOCS.Get(i), whole, wanted)
+        if points < 0:
+            continue
+        end
+        mut at := 0
+        until at < top.Len() and top.Get(at).points >= points:
+            at++
+        end
+        if at < LIMIT:
+            top.Insert(at, Score { doc = i, points = points })
+            if top.Len() > LIMIT:
+                _gone := top.Pop()
+            end
+        end
+    end
+    ret top
+end
+
+func readable(text: str): str:
+    mut out := str.Replace(str.Replace(text, "&lt;", "<"), "&gt;", ">")
+    out = str.Replace(str.Replace(out, "&quot;", "\""), "&#39;", "'")
+    ret str.Replace(out, "&amp;", "&")
+end
+
+func word_start(text: str, at: int): int:
+    if at <= 0 or at >= text.Len():
+        ret 0
+    end
+    space := str.IndexFrom(text, " ", at)
+    ret space < 0 ? 0 : space + 1
+end
+
+func word_end(text: str, at: int): int:
+    if at >= text.Len():
+        ret text.Len()
+    end
+    space := str.IndexFrom(text, " ", at)
+    ret space < 0 ? text.Len() : space
+end
+
+func snippet(doc: Doc, word: str): str:
+    at := doc.body.Find(word)
+    from := word_start(doc.text, at > 60 ? at - 60 : 0)
+    size := doc.text.Len()
+    stop := word_end(doc.text, from + 180)
+    if stop <= from:
+        ret ""
+    end
+    head := from > 0 ? "… " : ""
+    tail := stop < size ? " …" : ""
+    ret head + readable(str.Trim(doc.text.Substr(from, stop - from))) + tail
+end
+
+pub func Find(folder: str, query: str): Results:
+    words.Open(folder)
+    mut results := Results {
+        title = T("a11y.search") + " | " + T("site.name"),
+        description = T("search.empty"),
+        heading = T("a11y.search"),
+        hint = T("search.empty"),
+        label = T("a11y.search"),
+        close = T("a11y.search_close"),
+        query = str.Clone(query.Len() > 80 ? query.Substr(0, 80) : query)
+    }
+    wanted := tokens(results.query)
+    if wanted.Len() == 0:
+        ret results
+    end
+    ensure()
+    whole := str.Trim(normal(results.query, false))
+    each score in best(whole, wanted):
+        doc := DOCS.Get(score.doc)
+        results.hits.Push(
+            Hit {
+                href = str.Clone(doc.href),
+                title = str.Clone(doc.title),
+                section = str.Clone(doc.section),
+                snippet = snippet(doc, wanted.Get(0))
+            }
+        )
+    end
+    if results.hits.Len() == 0:
+        results.status = T("search.no_results")
+    end
+    ret results
+end

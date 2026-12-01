@@ -23,11 +23,15 @@ include i18 "../i18n.salam"
 include lo "../sal_layout/sal_layout.salam"
 include ip "../interp/interp.salam"
 
+const PRE_MAX_DEPTH := 32
+
 mut g_dr_pre_route := Vector {} as Vector<str>
 mut g_dr_pre_region := Vector {} as Vector<int>
 mut g_dr_pre_html := Vector {} as Vector<str>
 mut g_dr_pre_title_path := Vector {} as Vector<str>
 mut g_dr_pre_title := Vector {} as Vector<str>
+mut g_dr_pre_style_route := Vector {} as Vector<str>
+mut g_dr_pre_style := Vector {} as Vector<str>
 
 func pre_reset():
     g_dr_pre_route.Clear()
@@ -35,11 +39,51 @@ func pre_reset():
     g_dr_pre_html.Clear()
     g_dr_pre_title_path.Clear()
     g_dr_pre_title.Clear()
+    g_dr_pre_style_route.Clear()
+    g_dr_pre_style.Clear()
 end
 
 func pre_marker(i: int): str:
     n := co.I64Toa(i as i64)
     ret "<!--salam:" + n + "--><!--/salam:" + n + "-->"
+end
+
+func pre_render_region(
+    lgr: lg.Logger, vm &: ip.Interp, a &: at.Ast, p: str, r: int, depth: int
+): str:
+    mut none := Vector {} as Vector<ip.Value>
+    defer none.Free()
+    mut out := ""
+    n := co.I64Toa(r as i64)
+    if lo.WebStateKind(r) == 0 and not ip.CallNamed(vm, a, "__salam_init_" + n, none, out):
+        lg.Log(lgr, lg.PH_DRIVER, lg.LOG_DEBUG, "pre-render " + p + " state " + n + ": " + out)
+        ret ""
+    end
+    if not ip.CallNamed(vm, a, "__salam_view_" + n, none, out):
+        lg.Log(lgr, lg.PH_DRIVER, lg.LOG_DEBUG, "pre-render " + p + " region " + n + ": " + out)
+        ret ""
+    end
+    if depth >= PRE_MAX_DEPTH:
+        ret out
+    end
+    repeat lo.WebStateCount() in inner:
+        if inner == r or lo.WebStateKind(inner) == 1:
+            continue
+        end
+        empty := pre_marker(inner)
+        k := str.IndexOf(out, empty)
+        if k < 0:
+            continue
+        end
+        body := pre_render_region(lgr, vm, a, p, inner, depth + 1)
+        out = pre_splice(out, k, inner, body)
+    end
+    ret out
+end
+
+func pre_splice(html: str, at: int, region: int, body: str): str:
+    lead := str.Len("<!--salam:" + co.I64Toa(region as i64) + "-->")
+    ret str.Substr(html, 0, at + lead) + body + str.Substr(html, at + lead, str.Len(html) - at - lead)
 end
 
 func prerender_page(lgr: lg.Logger, a &: at.Ast, s &: sm.Sema, prog: int, html: str):
@@ -95,6 +139,8 @@ func prerender_page(lgr: lg.Logger, a &: at.Ast, s &: sm.Sema, prog: int, html: 
         rargs.Push(ip.ValInt(2 as i64))
         mut why := ""
         _stale := ip.TakeWebTitle()
+        _old := ip.TakeWebStyles()
+        ip.ResetWebRows()
         set_ok := ip.CallNamed(vm, a, "__salam_route_set", rargs, why)
         rargs.Free()
         if not set_ok:
@@ -102,38 +148,23 @@ func prerender_page(lgr: lg.Logger, a &: at.Ast, s &: sm.Sema, prog: int, html: 
             continue
         end
         tt := ip.TakeWebTitle()
-        if pats.Get(pi).Len() > 0 and str.Len(tt) > 0:
+        if str.Len(tt) > 0:
             g_dr_pre_title_path.Push(p)
             g_dr_pre_title.Push(tt)
         end
         each r in regions:
-            mut none := Vector {} as Vector<ip.Value>
-            mut out := ""
-            if lo.WebStateKind(r) == 0 and not ip.CallNamed(
-                vm, a, "__salam_init_" + co.I64Toa(r as i64), none, out
-            ):
-                lg.Log(
-                    lgr,
-                    lg.PH_DRIVER,
-                    lg.LOG_DEBUG,
-                    "pre-render " + p + " state " + co.I64Toa(r as i64) + ": " + out
-                )
-            else ip.CallNamed(vm, a, "__salam_view_" + co.I64Toa(r as i64), none, out):
-                if str.Len(out) > 0:
-                    g_dr_pre_route.Push(p)
-                    g_dr_pre_region.Push(r)
-                    g_dr_pre_html.Push(out)
-                    filled++
-                end
-            else:
-                lg.Log(
-                    lgr,
-                    lg.PH_DRIVER,
-                    lg.LOG_DEBUG,
-                    "pre-render " + p + " region " + co.I64Toa(r as i64) + ": " + out
-                )
+            body := pre_render_region(lgr, vm, a, p, r, 0)
+            if str.Len(body) > 0:
+                g_dr_pre_route.Push(p)
+                g_dr_pre_region.Push(r)
+                g_dr_pre_html.Push(body)
+                filled++
             end
-            none.Free()
+        end
+        css := ip.TakeWebStyles()
+        if str.Len(css) > 0:
+            g_dr_pre_style_route.Push(p)
+            g_dr_pre_style.Push(css)
         end
     end
     ip.EndWeb()
@@ -145,22 +176,55 @@ func prerender_page(lgr: lg.Logger, a &: at.Ast, s &: sm.Sema, prog: int, html: 
     )
 end
 
+func prerender_lazy_path(a &: at.Ast, path: str):
+    repeat g_dr_pre_route.Len() in i:
+        if not str.Equals(g_dr_pre_route.Get(i), path):
+            continue
+        end
+        mark := lo.LazyCut(a, g_dr_pre_region.Get(i), path, g_dr_pre_html.Get(i))
+        if str.Len(mark) > 0:
+            g_dr_pre_html.Set(i, mark + g_dr_pre_html.Get(i))
+        end
+    end
+end
+
+func prerender_lazy(a &: at.Ast):
+    if not lo.RoutesActive() or lo.RoutesHash():
+        ret
+    end
+    fixed := lo.RoutesStatic()
+    repeat fixed.Len() in fi:
+        path := fixed.Get(fi)
+        if not str.Equals(path, "/") and str.Equals(lo.RoutesStaticPattern(fi), path):
+            prerender_lazy_path(a, path)
+        end
+    end
+    if lo.RoutesHomeStatic():
+        prerender_lazy_path(a, "/")
+    end
+end
+
 func prerender_fill(html: str, route: str): str:
     mut out := html
     repeat g_dr_pre_route.Len() in i:
         if not str.Equals(g_dr_pre_route.Get(i), route):
             continue
         end
-        n := co.I64Toa(g_dr_pre_region.Get(i) as i64)
-        empty := "<!--salam:" + n + "--><!--/salam:" + n + "-->"
-        k := str.IndexOf(out, empty)
+        region := g_dr_pre_region.Get(i)
+        k := str.IndexOf(out, pre_marker(region))
         if k < 0:
             continue
         end
-        lead := str.Len("<!--salam:" + n + "-->")
-        out = str.Substr(out, 0, k + lead) + g_dr_pre_html.Get(i) + str.Substr(
-            out, k + lead, str.Len(out) - k - lead
-        )
+        out = pre_splice(out, k, region, g_dr_pre_html.Get(i))
+    end
+    repeat g_dr_pre_style_route.Len() in i:
+        k := str.IndexOf(out, "</head>")
+        if k < 0 or not str.Equals(g_dr_pre_style_route.Get(i), route):
+            continue
+        end
+        css := str.Replace(g_dr_pre_style.Get(i), "</", "<\\/")
+        out = str.Substr(out, 0, k) + "<style data-salam=\"ssr\">" + css + "</style>" +
+            str.Substr(out, k, str.Len(out) - k)
     end
     ret out
 end
@@ -176,6 +240,118 @@ func prerender_title(path: str, fallback: str): str:
         end
     end
     ret fallback
+end
+
+func head_attr(tag: str, name: str): str:
+    lead := " " + name + "=\""
+    from := str.IndexOf(tag, lead)
+    if from < 0:
+        ret ""
+    end
+    start := from + str.Len(lead)
+    stop := str.IndexFrom(tag, "\"", start)
+    if stop < 0:
+        ret ""
+    end
+    ret str.Substr(tag, start, stop - start)
+end
+
+func head_put(head: str, kind: str, value: str): str:
+    link := str.StartsWith(kind, "link:")
+    name := str.Substr(kind, 5, str.Len(kind) - 5)
+    keyed := link ? "rel" : (str.StartsWith(kind, "prop:") ? "property" : "name")
+    holds := link ? "href" : "content"
+    lead := (link ? "<link " : "<meta ") + keyed + "=\"" + name + "\" "
+    mut tag := lead + holds + "=\"" + value + "\" data-salam-head=\"" + kind + "\""
+    from := str.IndexOf(head, lead)
+    if from < 0:
+        ret head + tag + ">"
+    end
+    stop := str.IndexFrom(head, "\">", from)
+    if stop < 0:
+        ret head + tag + ">"
+    end
+    old := head_attr(str.Substr(head, from, stop + 1 - from), holds)
+    tag += " data-salam-default=\"" + old + "\">"
+    ret str.Substr(head, 0, from) + tag + str.Substr(head, stop + 2, str.Len(head) - stop - 2)
+end
+
+func head_title(head: str, title: str): str:
+    a := str.IndexOf(head, "<title>")
+    b := str.IndexOf(head, "</title>")
+    if a < 0 or b < a:
+        ret head
+    end
+    mut rest := str.Substr(head, b, str.Len(head) - b)
+    if str.IndexOf(rest, "<meta name=\"salam-title\" ") < 0:
+        old := str.Replace(str.Substr(head, a + 7, b - a - 7), "\"", "&quot;")
+        rest = "</title><meta name=\"salam-title\" content=\"" + old + "\">" + str.Substr(
+            rest, 8, str.Len(rest) - 8
+        )
+    end
+    ret str.Substr(head, 0, a + 7) + title + rest
+end
+
+func head_apply(html: str): str:
+    body := str.IndexOf(html, "<body")
+    cut := str.IndexOf(html, "</head>")
+    if body < 0 or cut < 0:
+        ret html
+    end
+    mut stop := str.IndexFrom(html, "<script", body)
+    if stop < 0:
+        stop = str.Len(html)
+    end
+    mut head := str.Substr(html, 0, cut)
+    mut kinds := Vector {} as Vector<str>
+    defer kinds.Free()
+    mut values := Vector {} as Vector<str>
+    defer values.Free()
+    mut others := ""
+    mut at_ := str.IndexFrom(html, " data-salam-meta=\"", body)
+    until at_ >= 0 and at_ < stop:
+        mut tag_start := at_
+        until tag_start > body and byte_at(html, tag_start) != 60:
+            tag_start--
+        end
+        tag_end := str.IndexFrom(html, ">", at_)
+        if tag_end < 0:
+            break
+        end
+        tag := str.Substr(html, tag_start, tag_end - tag_start)
+        kind := head_attr(tag, "data-salam-meta")
+        value := head_attr(tag, "data-salam-text")
+        if str.Len(value) > 0 and str.Equals(kind, "alt"):
+            pair := str.Trim(value)
+            space := str.IndexOf(pair, " ")
+            if space > 0:
+                others += "<link rel=\"alternate\" hreflang=\"" + str.Substr(pair, 0, space) +
+                    "\" href=\"" + str.Trim(str.Substr(pair, space + 1, str.Len(pair) - space - 1)) +
+                    "\" data-salam-head=\"alt\">"
+            end
+        else str.Len(value) > 0 and not str.Equals(kind, "status"):
+            mut known := false
+            repeat kinds.Len() in k:
+                if str.Equals(kinds.Get(k), kind):
+                    values.Set(k, value)
+                    known = true
+                end
+            end
+            if not known:
+                kinds.Push(kind)
+                values.Push(value)
+            end
+        end
+        at_ = str.IndexFrom(html, " data-salam-meta=\"", tag_end)
+    end
+    repeat kinds.Len() in k:
+        if str.Equals(kinds.Get(k), "title"):
+            head = head_title(head, values.Get(k))
+        else:
+            head = head_put(head, kinds.Get(k), values.Get(k))
+        end
+    end
+    ret head + others + str.Substr(html, cut, str.Len(html) - cut)
 end
 
 func prerender_hash_head(html: str): str:

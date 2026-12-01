@@ -131,14 +131,59 @@ Keep the result in a variable that is used, or free it with `mem.Free`.
 E250 follows a struct that owns a fresh heap string through function returns:
 `u := ask()` where `ask` returns `User { name = answer }` (with `answer := input "n"`) makes `u` the
 owner of `u.name`. If every use of `u` only reads that field, the string is
-never freed and the compiler rejects the declaration. Only functions written in
-user code are followed; a struct returned by a `std/` function is never
-reported, because std offers no way to free its fields. Free it with
-`mem.Free(u.name as void*)`, or return or store `u` so its new owner frees it.
-Any use of `u` as a whole (passing it, returning it, copying it) counts as
-handing it on.
+never freed and the compiler rejects the declaration. A `mut` struct that gets
+a fresh string through `u.name = ...` is checked the same way, unless `u` is
+reassigned or used as a whole. Only functions written in user code are
+followed; a struct returned by a `std/` function is never reported. Free the
+string with `mem.Free(u.name as void*)` or with a method of the struct that
+does, or return or store `u` so its new owner frees it. Any use of `u` as a
+whole (passing it, returning it, copying it) counts as handing it on.
 A bare statement that calls such a function (`ask()` on its own) is rejected
 the same way, because nothing holds the result.
+
+### Structs that free their own fields
+
+A struct declared in user code owns a `str` field when one of its methods
+frees it with `mem.Free(this.field as void*)`, directly or through another
+method of the same struct:
+
+```salam
+struct User:
+    pub name: str = "guest"
+
+    pub func Free():
+        mem.Free(this.name as void*)
+    end
+end
+```
+
+A value of such a struct must be freed: E250 fires for every owned field that
+no call such as `u.Free()` releases, and names only the fields the method
+leaves out. So that the method is always safe to call, the compiler stores a
+private heap copy in an owned field whenever the value is not already a new
+string: a literal, the declared default, a parameter or another variable. A
+string that is already new (a concatenation or a call that returns a fresh
+string) is stored as it is. The same happens to struct literals in global
+initializers, to field defaults and to literals nested inside field defaults,
+also with `--ownership=off`. Because the field gets its own copy, a function
+that only stores a parameter there does not keep it, so the caller still frees
+the temporary it passed. `str` is never null, so the method needs no check
+before it frees a field.
+
+Assigning to an owned field does not free the old value; free it first. E250
+reports the assignment when the leak is certain: the same block earlier built
+the local struct with that field, or assigned the field, and nothing in between
+frees it, stores it, calls a method on the struct or uses the struct as a
+whole. The value may also come from a block that holds the one with the
+assignment, when it is a struct literal or a field assignment and the whole
+statement around the assignment is equally harmless. A local `Vector` or `HashMap` that receives such structs is reported when
+the function only fills it, reads fields of its elements and frees the
+container itself, because that never frees the elements' strings.
+
+Both checks stay silent when they cannot be sure. They do not follow fields
+assigned inside a method or through a pointer, a struct returned by a call
+before the block that holds the assignment, or containers that are iterated,
+passed on or whose elements are bound to a name.
 
 `--ownership=off|on|warn|error` picks the mode; `error` is the default since
 2026-11-20, so every memory issue stops the build. The four checks that are
@@ -209,12 +254,14 @@ statement and then freed by the rules above. That happens only when:
   `pure` function that returns a number or a `bool` (so it cannot keep or
   return the argument); `print` and `println` already split chains and are
   skipped; externs and unknown callees keep today's behavior;
-- the temporary is evaluated unconditionally: not behind `and`/`or`, not in a
-  ternary arm, not inside a lambda or `match`;
+- the temporary is evaluated whenever its statement runs: not in a ternary arm
+  or a `match` arm of that statement, and not inside a lambda (`and`/`or` and
+  statement `match` arms are covered below);
 - hoisting does not reorder side effects: everything evaluated before it in
   the statement is a pure expression; if the temporary itself calls an impure
   function, only literals and local variables may come before it, and nothing
-  in it may pass a variable by reference or build a lambda.
+  in it may pass a variable by reference, build a lambda or hold a `match`
+  (then only literals may come before it).
 
 Results of `str.FromInt` and the other `numfmt` conversions are still not
 freed: `numfmt` allocates with libc `malloc` (it sits below `mem`), so its
@@ -222,10 +269,78 @@ results are not `mem.Free` blocks.
 
 An `else if` condition gets the same hoisting. The `else if` is wrapped in an
 `else` block that holds the temporary, which is freed at the end of that
-block. Loop conditions, ternary arms and the right operand of `and`/`or` still
-keep today's behavior: their temporaries would need a free on every iteration
-or on a conditional path, which the AST rewrite cannot express without
-rebuilding the loop or the expression.
+block.
+
+A string expression counts as new, and is freed under the same rules, when it
+is a concatenation, a call that returns a fresh string, a ternary whose two
+arms are new, a `match` expression whose every arm ends in a new string, or
+the value of `try f()` where every successful `ret` of `f` returns a new
+string. A bare `try f()` statement keeps the value in a hidden local so that
+it is freed too.
+
+When the right operand of `and` or `or` holds a temporary, the compiler first
+splits the expression into `mut c := left` and `if c: c = right end` (`if not
+c` for `or`), so the temporary exists only when the right operand runs. This
+happens under the ordering rules above, in the same statements and in
+`else if` conditions.
+
+Statement `match` arms are handled like any other block. The arm blocks of a
+`match` that yields a value, and of a statement `match` inside such an arm, are
+left alone; blocks nested deeper inside them are handled.
+
+Still not freed: temporaries in loop conditions, a ternary or `match` where
+only some arms are new, the fallback and the value of `try f() catch x`,
+results of calls through function values, results of a `throw` function that
+returns a local or a borrowed string on some path, and temporaries built inside
+a ternary arm.
+
+A `throw` function that itself uses `try` or a value `match` never counts as
+returning a new string, because the value such an expression yields is read like
+a `ret`.
+
+Lambda bodies are not rewritten: the copies of a component can share the
+statements of a lambda, so a free or a temporary added for one copy would also
+change the others.
+
+### Out parameters
+
+A `str` local passed by reference stays managed when the callee is a plain
+function (not `throw`) whose first use of the parameter is an unconditional
+`out = <new string>` before any `ret`, and which only reads or assigns new
+strings to it afterwards. A local or a parameter does not count as a new string
+here, even when it holds one. The call must be a statement of its own that names
+the local once. The caller frees the old value before the call and owns the new
+one after it. Any other callee keeps today's behavior.
+
+### Errors caught from std
+
+`OwnMessage` and `OwnPath` hand a heap string to an `Error`, and `Release()`
+frees it. The code that receives an owned error owns it, copies share the same
+text, and only one copy may release it. Throwing one stored owned `Error` more
+than once is not supported.
+
+A `catch e:` block calls `e.Release()` by itself, as its last step, when both
+of these are proven:
+
+- Every failure that can reach it comes from a direct call to a function in
+  `encoding.binary`, `npy`, `data`, `ai.gguf`, `ai.tensor`, `ai.nn` or `jwt`.
+  A `throw` in the block, or any other throwing call in it (including one of
+  your own functions that only passes a std error on), turns this off, because
+  that code may have kept a copy of the error.
+- The catch body keeps nothing of `e`. It may read `e.kind`, `e.offset`,
+  `e.line` and `e.column`, call `e.Is`, `e.ToStr` and `e.KindName`, pass
+  `e.message`, `e.code`, `e.context` or `e.path` straight to `print` and its
+  variants, and join or compare those strings with other text. It uses only
+  plain statements, `if`, `until` and `repeat`.
+
+Anything else leaves the error as it is: copying or passing on `e`, storing one
+of its strings, freeing one by hand, calling `Release()` yourself, `throw`,
+`match`, `switch`, `each`, `defer` or a lambda. A body that always ends in
+`ret`, `break`, `continue` or `throw` is also left alone, and a path that
+leaves the body early skips the release.
+
+Still not freed: errors that pass through your own functions, messages made by
+`throw "a" + b`, and the context built by a second `Wrap`.
 
 ### Reassigned string locals
 

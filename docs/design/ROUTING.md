@@ -56,7 +56,7 @@ a parameter optional).
 pub component User(id: int):
     page.Guard(signed_in())
     title = "User " + id
-    heading: content = "User " + id end
+    heading: size = 1 content = "User " + id end
     Link: to = "/" content = "Back" end
 end
 ```
@@ -101,6 +101,16 @@ end
 Two files that can match the same path with the same rank are E280. A route that
 is fully shadowed by a more specific one (same match set) is reported as E280 too,
 so every file in the tree is reachable.
+
+## Trailing slashes
+
+`trailing slash = true` in the entry page block (Persian `اسلش پایانی = درست`)
+keeps addresses such as `/std/` and `/learn/loops/`. The server answers them
+with 200 and redirects the slashless form to them, and links, `page.route.GoTo`,
+`page.route.Redirect` and the browser history use them. A path whose last part
+contains a dot, such as `/logo.svg`, never gets a slash. `page.route.path` and
+the route patterns stay slashless. The default is `false`, which redirects a
+trailing slash address to the slashless one. Hash routes ignore the setting.
 
 ## Diagnostics
 
@@ -196,6 +206,122 @@ pages that used the block were converted to folders.
 - **native**: the folder is compiled into the in binary table; `page.route.GoTo`,
   `page.route.Back` and `page.route.Redirect` use the screen stack. There is no folder at
   run time.
+
+## Constants in the page block
+
+`lang`, `dir`, `base`, `title`, `description` and the other head settings of
+the `page:` block take a constant as well as a literal: a `const` of the
+program, a `pub const` of an included package (`site.HOME`), a `-dNAME=VALUE`
+of the command line, and texts joined with `+`. One source then builds one site
+per language:
+
+```salam
+page:
+    lang = SITE_LANG
+    dir = SITE_DIR
+    Outlet: end
+end
+```
+
+```sh
+salam build --platform=web --ssr -dSITE_LANG="fa" -dSITE_DIR="rtl"
+```
+
+## Head settings of a route
+
+A route file may set the head of its page, with the names the `page:` block
+accepts (Persian names in the same way): `description`, `keywords`, `author`,
+`robots`, `canonical`, `theme color`, `og title`, `og description`, `og image`,
+`og url`, `og type`, `og site name`, `og locale`, `twitter card`,
+`twitter site` and `twitter creator`. `alternate` (Persian `زبان جایگزین`)
+lists links to the same page in other languages, each item a language code, a
+space and an address. A value, like `title`, may use the path parameters,
+the values of the component and what a server func returned.
+
+```salam
+pub component Article(slug: str):
+    post := LoadPost(slug) as Post
+    title = post.title
+    description = post.summary
+    canonical = "https://example.com/article/" + slug
+    og title = post.title
+    og image = post.image
+    alternate = [
+        "fa https://example.com/fa/article/" + slug,
+        "x-default https://example.com/article/" + slug
+    ]
+    heading: size = 1 content = post.title end
+end
+```
+
+Each setting is drawn with the page as a hidden `span`, so it changes with the
+values it uses. The generated server, both writers of pre-rendered pages and
+the script in the browser copy it into the head. A route setting replaces the
+same tag of the `page:` block. A route without it, or an empty value, shows the
+tag of the `page:` block again, or none. `404.html` carries the tags of the
+`page:` block until the script runs. A `_layout` takes none of these settings,
+and a native app ignores them.
+
+### An unknown path parameter
+
+A path that matches no route is `_404`, with status 404 from the generated
+server. A page can refuse a parameter with its guard, which may name the path
+parameters and call a server func, as `title` may:
+
+```salam
+pub component Article(slug: str):
+    page.Guard(Known(slug))
+    title = TitleFor(slug)
+    heading: size = 1 content = slug end
+end
+```
+
+A refused path shows `_404` with status 404. In the browser the guard runs again
+after changes to the page, and each run of a server func is a request, so keep
+such a guard cheap. A guard in a `_layout` has no parameters.
+
+A page that loads its data anyway can instead say that it found nothing with
+`status` (Persian `کد وضعیت`) and draw its own text:
+
+```salam
+pub component Article(slug: str):
+    post := LoadPost(slug) as Post
+    status = post.found ? 200 : 404
+    robots = post.found ? "index" : "noindex"
+    heading: size = 1 content = post.found ? post.title : "Not found" end
+end
+```
+
+The generated server answers with that status (200 to 299 or 400 to 599).
+A static host cannot, so pre-rendered pages and client navigation ignore it.
+
+## Static pages stay out of the script
+
+A `--ssr` web build in history mode leaves the markup of a static route out of
+the script. The first load script therefore does not grow with the text of the
+pages. On client navigation the router fetches that route's `index.html`, takes
+the content of the outlet and keeps it in memory, so going back and forward
+fetches nothing. The build also writes `404.html`, which a static host serves
+for every other path.
+
+Nothing in the source changes. A route is left out when all of these hold:
+
+- its pattern has no parameter, and neither the page nor a layout above it has
+  a `page.Guard`;
+- the build could pre-render it, and its outlet is plain markup: the page and
+  its `_layout` chain have no state, nothing computed while the page runs and nothing
+  that is drawn again on its own.
+
+Every other route, `_404` included, is drawn by the script as before. A page
+with a handler and no state is left out too; its handlers stay in the script.
+Keep changing parts of the frame in `main.salam`, outside `Outlet`.
+
+The runtime checks the fetched content against a hash in the script. A page from
+another deployment, a missing file or a failed request reloads the document at
+that address, once. Builds without `--ssr` keep every route in the script.
+
+Each such route still costs a few hundred bytes of script for its pattern,
+title and hash.
 
 ## Decisions
 

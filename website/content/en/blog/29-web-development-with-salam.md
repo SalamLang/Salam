@@ -161,9 +161,9 @@ The checks go further than names. Elements are checked against where they may ap
 
 ## Readable names for HTML and CSS {#names}
 
-The page language uses readable names where HTML is terse: `paragraph`, `heading` with a `size`, `list` and `item`, `ordered list`, `text area`, `block quote`. The HTML tag names work too (`div`, `p`, `a`, `img`, `li`), so you can write whichever you know. Some names depend on context: inside a `table`, `header`, `main` and `footer` become `thead`, `tbody` and `tfoot`, and `column` is a header cell in a header row and a data cell elsewhere. Style properties come from the page language's own vocabulary, with spaces in the names (`radius`, `font size`), and a prefix such as `hover` or `focus` applies a style in that state.
+The page language uses readable names where HTML is terse: `paragraph`, `heading` with a `size`, `list` and `item`, `ordered list`, `block quote`. Many HTML tag names work too (`div`, `p`, `img`, `li`), but headings and links have one name each: `heading` with a `size`, and `link`. Some names depend on context: inside a `table`, `header`, `main` and `footer` become `thead`, `tbody` and `tfoot`, and `column` is a header cell in a header row and a data cell elsewhere. Style properties come from the page language's own vocabulary, with spaces in the names (`radius`, `font size`), and a prefix such as `hover` or `focus` applies a style in that state.
 
-Lessons [25](/learn/page/text/) to [30](/learn/page/head/) teach the elements group by group: text, page structure, media, tables, forms, and the document head with scripts and global attributes. Lessons [31](/learn/css/basics/) to [38](/learn/css/more/) do the same for CSS, from the box model through [layout with flex and grid](/learn/css/layout/), [responsive pages](/learn/css/responsive/) and [animation](/learn/css/motion/).
+Lessons [25](/learn/layout/page/text/) to [30](/learn/layout/page/head/) teach the elements group by group: text, page structure, media, tables, forms, and the document head with scripts and global attributes. Lessons [31](/learn/layout/style/) to [38](/learn/layout/state/) do the same for CSS, from the box model through [layout with flex and grid](/learn/layout/style/layout/), [responsive pages](/learn/layout/style/responsive/) and [animation](/learn/layout/style/motion/).
 
 Every name also has a Persian spelling, and a page written in Persian is right to left with `lang="fa"` without you saying so. This is the same kind of page in Persian:
 
@@ -217,7 +217,7 @@ page:
 end
 ```
 
-Each `Choice` counts its own votes, and clicking one redraws only that box, so focus and typed input elsewhere survive. The same page can run in a native window drawn by Salam with `salam run poll.salam --ui=native`, and `salam check --ui=native` reports the parts a native window cannot show. Lessons [39](/learn/events/mouse/) to [43](/learn/events/dom/) cover every event and the state model, and the article [Interactive user interfaces in Salam](/blog/interactive-ui-components-state-events/) goes deeper into components, state and events.
+Each `Choice` counts its own votes, and clicking one redraws only that box, so focus and typed input elsewhere survive. The same page can run in a native window drawn by Salam with `salam run poll.salam --ui=native`, and `salam check --ui=native` reports the parts a native window cannot show. Lessons [39](/learn/layout/events/mouse/) to [43](/learn/layout/events/dom/) cover every event and the state model, and the article [Interactive user interfaces in Salam](/blog/interactive-ui-components-state-events/) goes deeper into components, state and events.
 
 ## Pages with parameters: server-side rendering {#server-rendering}
 
@@ -249,7 +249,7 @@ end
 The page starts with a reset style sheet and a `generator` meta tag that are long and change between releases, so the listing leaves them out and shows `...` in their place:
 
 ```text
-<!doctype html><html lang="en" dir="ltr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Sara | Profile</title>...</head><body><h1>Sara</h1><p>Administrator</p><ul><li>1. Salam</li><li>2. SQL &amp; &lt;HTML&gt;</li></ul></body></html>
+<!doctype html><html lang="en" dir="ltr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Sara | Profile</title>...</head><body><h1>Sara</h1><p>Administrator</p><ul><li data-key="0">1. Salam</li><li data-key="1">2. SQL &amp; &lt;HTML&gt;</li></ul></body></html>
 ```
 
 There is no template interpreter at runtime, and no raw-HTML type to forget to escape. The layout function is `pure`: it cannot read files, call the network or change globals, so the handler gathers the data and passes it in. A value that goes into a URL or a CSS property cannot be a plain string; it must be parsed first into a `web.Url`, `web.Color` or `web.Length`, which reject unsafe input. Because the page is a function, a Salam web server can call it for each request:
@@ -314,10 +314,10 @@ Where it fits well: documentation sites, landing pages, dashboards, forms, admin
 The free course on this site teaches the page language in twenty-one lessons after the general language:
 
 1. [The layout language](/learn/layout/): the tour, from a first page to server rendering.
-2. [Pages and text](/learn/page/text/), [page structure](/learn/page/structure/), [media](/learn/page/media/), [tables](/learn/page/tables/), [forms](/learn/page/forms/) and [the head](/learn/page/head/): every element.
-3. [Styles and the box model](/learn/css/basics/) through [more CSS](/learn/css/more/): every property.
-4. [Mouse events](/learn/events/mouse/) through [state, the DOM and timers](/learn/events/dom/): interactivity.
-5. [Six whole web projects](/learn/web-projects/): a landing page, a blog post, a sign-up form, a dashboard, a task list and a gallery.
+2. [Pages and text](/learn/layout/page/text/), [page structure](/learn/layout/page/structure/), [media](/learn/layout/page/media/), [tables](/learn/layout/page/tables/), [forms](/learn/layout/page/forms/) and [the head](/learn/layout/page/head/): every element.
+3. [Styles and the box model](/learn/layout/style/) through [transitions](/learn/layout/style/motion/): every style property, then [state and components](/learn/layout/state/).
+4. [Mouse events](/learn/layout/events/mouse/) through [state, the DOM and timers](/learn/layout/events/dom/): interactivity.
+5. [Six whole web projects](/learn/layout/projects/): a landing page, a blog post, a sign-up form, a dashboard, a task list and a gallery.
 
 ## Frequently asked questions {#faq}
 

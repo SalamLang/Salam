@@ -21,19 +21,23 @@ Language support for [Salam](https://github.com/SalamLang/Salam), in English and
 
 ## Requirements
 
-The extension calls the `salam` compiler for its run and build commands. Install it from [the releases page](https://github.com/SalamLang/Salam/releases), or with:
+The extension calls the `salam` compiler for its run and build commands, and needs Salam 0.7.4 or newer for the interpreter and the generator setting. Install it from [the releases page](https://github.com/SalamLang/Salam/releases), or with:
 
 ```sh
 # Linux / macOS
 curl -fsSL https://raw.githubusercontent.com/SalamLang/Salam/main/install.sh | sh
 
-# Windows (PowerShell)
-irm https://raw.githubusercontent.com/SalamLang/Salam/main/install.ps1 | iex
+# Windows (Command Prompt or PowerShell)
+powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/SalamLang/Salam/main/install.ps1 | iex"
 ```
 
 If `salam` is not on your `PATH`, set `salam.compilerPath` to its absolute location.
 
 Getting `Could not create SSL/TLS secure channel` from the PowerShell command (common on older Windows Server builds)? See the [installer troubleshooting note](https://github.com/SalamLang/Salam#quick-installing) in the main readme.
+
+## Running a program
+
+`Salam: Run File` is `salam run`: the program is compiled to machine code and started. Since Salam 0.7.4 the default generator is the native one, and the compiler falls back to LLVM or C for what native cannot build. `Salam: Run with Interpreter` runs the file with `salam run --backend=vm` instead, and `salam.run.backend` can make that, or a particular backend, the default for Run File. The old `salam.run.command` value `exec` still selects the interpreter.
 
 ## Settings
 
@@ -41,7 +45,7 @@ Getting `Could not create SSL/TLS secure channel` from the PowerShell command (c
 | ------------------------ | ------- | -------------------------------------------------------------------------------- |
 | `salam.compilerPath`     | `salam` | Path to the `salam` executable                                                   |
 | `salam.languagePack`     | `auto`  | Keyword pack passed as `--lang` (`en`, `fa`); `auto` lets the compiler detect it |
-| `salam.run.command`      | `run`   | Subcommand used by the run command                                               |
+| `salam.run.backend`    | `auto`  | `auto`, `native`, `llvm`, `c`, or the interpreters `vm` and `tree`               |
 | `salam.blocks.highlight` | `true`  | Highlight the opening and closing line of the block at the cursor                |
 | `salam.lsp.enable`       | `true`  | Run the language server                                                          |
 | `salam.lsp.messages`     | `auto`  | Language of server messages: `auto`, `en`, `fa`                                  |
@@ -54,7 +58,7 @@ The language server needs a Salam release that has `salam lsp`. With an older co
 `syntaxes/salam.tmLanguage.json` is not edited by hand. It is produced from the compiler's own keyword and type tables, so it cannot drift from the language:
 
 ```sh
-salam exec extensions/tools/gen_syntaxes.salam --timeout=180000
+salam run --backend=vm extensions/tools/gen_syntaxes.salam --timeout=180000
 ```
 
 That one generator also produces the Sublime Text, Vim, Emacs, Kate, GtkSourceView, Notepad++, JetBrains, nano and micro definitions, so every editor stays in step. Change the generator and rerun it; a direct edit to the JSON will be overwritten.

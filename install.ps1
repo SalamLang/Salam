@@ -1,21 +1,26 @@
 # Salam installer for Windows.
 #
-# Usage:
-#   irm https://raw.githubusercontent.com/SalamLang/Salam/refs/heads/main/install.ps1 | iex
-#   iex "& { $(irm https://raw.githubusercontent.com/SalamLang/Salam/refs/heads/main/install.ps1) } --dir C:\Tools\Salam"
+# Usage, from Command Prompt or PowerShell (the same line works in both):
+#   powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/SalamLang/Salam/refs/heads/main/install.ps1 | iex"
+#
+# With options:
+#   powershell -NoProfile -ExecutionPolicy Bypass -Command "& ([scriptblock]::Create((irm https://raw.githubusercontent.com/SalamLang/Salam/refs/heads/main/install.ps1))) --dir C:\Tools\Salam"
+#
+# From a copy of this file:
 #   powershell -NoProfile -ExecutionPolicy Bypass -File install.ps1
 #   .\install.ps1 --dir C:\Tools\Salam
 #   .\install.ps1 --version 1.2.3
 #   .\install.ps1 --no-modify-path
 #   .\install.ps1 --arch i686
 #
-# The piped form (irm | iex) runs fine under the default Restricted
-# execution policy: iex evaluates the script text in the current
-# session instead of launching it as a .ps1 file, which is the thing
-# that policy gates. Options can't follow a plain pipe the way `sh -s
-# --` works, so pass them through the "& { ... } args" wrapper above,
-# or set the matching environment variable before the pipe instead:
-#   $env:SALAM_VERSION = "1.2.3"; irm https://raw.githubusercontent.com/SalamLang/Salam/refs/heads/main/install.ps1 | iex
+# The first form runs fine under the default Restricted execution policy:
+# iex evaluates the script text instead of launching it as a .ps1 file,
+# which is the thing that policy gates. It starts its own PowerShell, so the
+# "exit" at the end of this script never closes the caller's window. Options
+# can't follow a plain pipe the way `sh -s --` works, so use the script
+# block form above, or set the matching environment variable first:
+#   $env:SALAM_VERSION = "1.2.3"    (PowerShell)
+#   set SALAM_VERSION=1.2.3         (Command Prompt)
 #
 # Environment variables:
 #   SALAM_INSTALL_DIR      same as --dir

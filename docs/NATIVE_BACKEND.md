@@ -1,5 +1,10 @@
 # The native backend
 
+This is the default backend on x86-64 and AArch64 Linux, Windows and macOS
+hosts (see [PLATFORMS.md](PLATFORMS.md) for the cases that still use LLVM or
+C). When a default build cannot be done natively the compiler says so and
+tries the other backends; with an explicit `--backend=native` it is an error.
+
 `--backend=native` turns a Salam program into x86-64, 32-bit x86, AArch64, 32-bit ARM or RISC-V machine code without
 going through LLVM or a C compiler. It writes the object file itself (ELF on
 Linux, COFF on Windows, Mach-O on macOS), so the only outside tool left is the linker, and when
@@ -367,6 +372,51 @@ The driver side is `compiler/driver/driver_native.salam`. After llvmgen has
 produced the IR it builds the object, then links it with in-process lld when
 `lb.LinkObject` can handle the triple and with `cc` (or
 `x86_64-w64-mingw32-gcc` for the Windows target) otherwise.
+
+### Package objects
+
+Development builds on x86-64 Linux do not compile library code to machine code
+again when it has not changed. llvmgen marks every function with the source
+file it came from, and the driver (`driver_unitsplit.salam`) cuts the IR into
+one module per standard library or downloaded package plus one for the rest:
+the program's own code, generic instances, derived functions, the runtime
+helpers and every global variable. Each package module carries the
+declarations, types and string constants it needs, so it compiles on its own.
+
+The object of a package module is stored in `<cache>/salam/pkgcache` under
+the SHA-256 of that exact module text together with the compiler build, the
+code generator, the target and its settings (`driver_unitcache.salam`). A
+stale object therefore cannot be linked: any change to what the object would
+be compiled from changes its name. A stored object is checked against its own
+checksum before use. The program module is compiled on every build, and the
+built-in linker joins it with the package objects.
+
+llvmgen only emits the functions a program reaches, so a package module, and
+with it the cache entry, is the same for two programs (or two builds of one
+program) that use the same part of the package. Editing the program keeps the
+entries; calling a library function it did not call before compiles that
+package again. The frontend and llvmgen still run on every build: the cache
+saves code generation only (see [the design](design/LIBRARY_CACHE.md)).
+
+`--backend=llvm` development builds use the same split. Its package modules
+declare each other's functions with their full signatures. For the native
+backend a declaration is only a name ending in `"salam-abi"`, which tells
+nativegen to call it with the internal convention, as it would a function of
+the same module, and not with the C one.
+
+Calls that cross a module boundary are not inlined, and what only such
+inlining would have made unused stays in the program, so these builds are
+larger. `--release`,
+`-g`, `--asan`, `--lto`, `-O<n>`, `--lib`, `--export`, `--target`, native
+page apps, `--linker=system`, `--no-pkg-cache` and `SALAM_PKG_CACHE=0`
+compile the whole program as one module, as do `--emit-asm` and any
+`SALAM_NG_*` variable with the native backend, and `--verify-ir` and
+`--native-cpu` with LLVM. So does any build whose split or cached link fails. A cached link that fails
+stores nothing and removes the entries it used. The cache
+keeps at most 2048 MB of objects and drops the oldest ones past that
+(`SALAM_PKG_CACHE_MAX_MB` sets the limit, 0 removes it).
+`--force` recompiles the package objects, and `salam deps clean-build` removes
+them. `--keep-temp` keeps the objects of one build.
 
 ### Optimizations
 

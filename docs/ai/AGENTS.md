@@ -56,8 +56,8 @@ that is not listed here is not published, even when an older release had it.
 
 Installing needs no download page: Linux and macOS
 `{ curl -fsSL https://raw.githubusercontent.com/SalamLang/Salam/refs/heads/main/install.sh || wget -qO- https://raw.githubusercontent.com/SalamLang/Salam/refs/heads/main/install.sh; } | sh`,
-Windows PowerShell
-`irm https://raw.githubusercontent.com/SalamLang/Salam/refs/heads/main/install.ps1 | iex`.
+Windows, in Command Prompt or PowerShell:
+`powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/SalamLang/Salam/refs/heads/main/install.ps1 | iex"`.
 
 ## What Salam can do, and where to look
 
@@ -65,7 +65,7 @@ Salam is much larger than "a compiler that writes executables". When a task
 looks impossible, the answer is usually already in `tests/`, `std/` or `docs/`.
 
 - **Commands** (`salam help` prints every one): `build`, `check`, `test`,
-  `obj`, `llvm`, `serve`, `bundle`, `run`, `exec`, `new`, `init`,
+  `obj`, `llvm`, `serve`, `bundle`, `run`, `new`, `init`,
   `add`, `remove`, `update`, `deps`, `install`, `uninstall`, `search`,
   `format`, `doc`, `translate`, `sql check`, `sql generate`, `page` (REPL),
   `debug`, `memcheck`, `inspect`, `cli` (REPL), `upgrade`, `upgrade-std` (std/ only), `version`.
@@ -739,7 +739,7 @@ cross as JSON (E285), top level of the entry file only (E287), one per name (E28
 from `env.Get` and `env` in browser code is E286; backend imports (`db`, `fs`,
 `os`, process, router) warn W280 unless `salam.cfg` sets `allow_backend =
 true`; a static build that reaches one is E289 unless the page sets `server =
-"https://..."`. Lesson: `/learn/server-rendering/`.
+"https://..."`. Lesson: `/learn/layout/server-rendering/`.
 
 ## 14. UI: one `page:` language for web, desktop, Android and iOS
 
@@ -854,14 +854,16 @@ files`; give every source file a name unique across the whole project.
   real effect (a sleep, a print, an atomic) or build it with
   `--backend=llvm`.
 
-- **The interpreter's HTTPS is slow.** `salam exec` supports networking,
+- **The interpreter's HTTPS is slow.** `salam run --backend=vm` (0.7.3 and
+  older: `salam exec`) supports networking,
   including the TLS path in `net.http`, but the handshake's certificate-chain
   math runs as interpreted Salam instead of native code, so a real HTTPS
-  request can take upward of a minute. `salam exec` has no deadline by
+  request can take upward of a minute. The interpreter has no deadline by
   default; a caller that sets one (`--timeout=MS`, `SALAM_EXEC_TIMEOUT_MS`, or
   the MCP server's `SALAM_MCP_RUN_TIMEOUT`) needs it in the tens of seconds
-  for HTTPS. Plain `http://` has none of this cost, and `salam run` compiles
-  the same TLS code to native speed.
+  for HTTPS. `--timeout` is refused for compiled runs and for builds. Plain
+  `http://` has none of this cost, and `salam run` compiles the same TLS code
+  to native speed.
 
 - **`input` is a reserved built-in.** Do not name anything after it.
 

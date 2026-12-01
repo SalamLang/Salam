@@ -30,11 +30,14 @@ extern:
     func fwrite(ptr: void*, size: u64, nmemb: u64, stream: void*): u64
 end
 
+const _GREETING_MS := 30000
+const _CLOSE_WAIT_MS := 30000
+
 mut _tls_slots := Vector {} as Vector<tls.Conn>
 
 struct DataConn:
     pub conn: tcp.Conn = tcp.Conn {}
-    pub tls_idx: int = -1
+    pub tc: tls.Conn = tls.Conn {}
     pub secure: bool = false
     pub ok: bool = false
 end
@@ -141,25 +144,58 @@ func _bytes_free(b &: Bytes):
     b.cap = 0
 end
 
+func _byte_at(s: str, i: int): int:
+    ret ((s as void*) as u8*)[i] as int
+end
+
+func _is_blank(s: str, i: int): bool:
+    b := _byte_at(s, i)
+    ret b == 32 or b == 9
+end
+
+func _free_text(s: str):
+    if s.Len() > 0: mem.Free(s as void*) end
+end
+
+func _free_strings(v &: Vector<str>):
+    repeat v.Len() in i:
+        mem.Free(v.Get(i) as void*)
+    end
+    v.Free()
+end
+
+func _free_info(e: FileInfo):
+    _free_text(e.name)
+    _free_text(e.mode)
+    _free_text(e.raw_date)
+end
+
+func _free_entries(v &: Vector<FileInfo>):
+    repeat v.Len() in i:
+        _free_info(v.Get(i))
+    end
+    v.Free()
+end
+
 func _is_digits(s: str, from: int, n: int): bool:
     if s.Len() < from + n: ret false end
     mut ok := true
     repeat n in i:
-        ch := s.Substr(from + i, 1)
-        if ch < "0" or ch > "9": ok = false end
+        b := _byte_at(s, from + i)
+        if b < 48 or b > 57: ok = false end
     end
     ret ok
 end
 
 func _code_of(line: str): int:
     if not _is_digits(line, 0, 3): ret 0 end
-    ret line.Substr(0, 3).ToInt()
+    ret (_byte_at(line, 0) - 48) * 100 + (_byte_at(line, 1) - 48) * 10 + _byte_at(line, 2) - 48
 end
 
 func _is_final(line: str): bool:
     if line.Len() < 4: ret false end
     if not _is_digits(line, 0, 3): ret false end
-    ret line.Substr(3, 1) == " "
+    ret _byte_at(line, 3) == 32
 end
 
 func _fill(c &: Client): bool:
@@ -171,8 +207,14 @@ func _fill(c &: Client): bool:
     else:
         chunk = tcp.Read(c.conn, 4096)
     end
-    if chunk.Len() == 0: ret false end
-    c.rxbuf += chunk
+    if chunk.Len() == 0:
+        if not c.secure: mem.Free(chunk as void*) end
+        ret false
+    end
+    old := c.rxbuf
+    c.rxbuf = old + chunk
+    _free_text(old)
+    mem.Free(chunk as void*)
     ret true
 end
 
@@ -190,10 +232,18 @@ func _read_line(c &: Client): str:
     if idx < 0:
         line := c.rxbuf
         c.rxbuf = ""
+        if line.Len() == 0: ret str.Clone("") end
         ret line
     end
-    line := c.rxbuf.Substr(0, idx)
-    c.rxbuf = c.rxbuf.Substr(idx + 2, c.rxbuf.Len() - idx - 2)
+    old := c.rxbuf
+    line := old.Substr(0, idx)
+    mut rest := old.Substr(idx + 2, old.Len() - idx - 2)
+    if rest.Len() == 0:
+        mem.Free(rest as void*)
+        rest = ""
+    end
+    c.rxbuf = rest
+    mem.Free(old as void*)
     ret line
 end
 
@@ -213,6 +263,7 @@ func _read_reply(c &: Client): int:
             done = true
         end
         guard++
+        mem.Free(line as void*)
     end
     c.last_reply = full
     c.last_code = _code_of(full)
@@ -220,18 +271,27 @@ func _read_reply(c &: Client): int:
 end
 
 func _send(c &: Client, line: str): int:
+    data := line + "\r\n"
+    mut n := 0
     if c.secure:
         mut tc := _tls_slots.Get(c.tls_idx)
-        n := tls.Write(tc, line + "\r\n")
+        n = tls.Write(tc, data)
         _tls_slots.Set(c.tls_idx, tc)
-        ret n
+    else:
+        n = tcp.Write(c.conn, data)
     end
-    ret tcp.Write(c.conn, line + "\r\n")
+    mem.Free(data as void*)
+    ret n
+end
+
+func _forget(c &: Client):
+    _free_text(c.last_reply)
+    c.last_reply = ""
 end
 
 func _cmd(c &: Client, line: str): int:
     if line.Find("\r") >= 0 or line.Find("\n") >= 0:
-        c.last_reply = "500 refused locally: command contains CR or LF"
+        c.last_reply = str.Clone("500 refused locally: command contains CR or LF")
         c.last_code = 500
         ret 500
     end
@@ -245,19 +305,14 @@ end
 
 func _fields(s: str): Vector<str>:
     mut out := Vector {} as Vector<str>
-    mut cur := ""
-    repeat s.Len() in i:
-        ch := s.Substr(i, 1)
-        if ch == " " or ch == "\t":
-            if cur.Len() > 0:
-                out.Push(cur)
-                cur = ""
-            end
-        else:
-            cur += ch
+    n := s.Len()
+    mut from := 0
+    repeat n + 1 in i:
+        if i >= n or _is_blank(s, i):
+            if i > from: out.Push(s.Substr(from, i - from)) end
+            from = i + 1
         end
     end
-    if cur.Len() > 0: out.Push(cur) end
     ret out
 end
 
@@ -265,71 +320,107 @@ func _skip_fields(s: str, n: int): int:
     mut pos := 0
     mut seen := 0
     until seen < n and pos < s.Len():
-        until pos < s.Len() and (s.Substr(pos, 1) == " " or s.Substr(pos, 1) == "\t"):
+        until pos < s.Len() and _is_blank(s, pos):
             pos++
         end
         if pos >= s.Len(): ret pos end
-        until pos < s.Len() and s.Substr(pos, 1) != " " and s.Substr(pos, 1) != "\t":
+        until pos < s.Len() and not _is_blank(s, pos):
             pos++
         end
         seen++
     end
-    until pos < s.Len() and (s.Substr(pos, 1) == " " or s.Substr(pos, 1) == "\t"):
+    until pos < s.Len() and _is_blank(s, pos):
         pos++
     end
     ret pos
 end
 
-func _parse_pasv(reply: str): str:
+func _trimmed(s: str, from: int): str:
+    piece := s.Substr(from, s.Len() - from)
+    out := str.Trim(piece)
+    if (out as void*) != (piece as void*): mem.Free(piece as void*) end
+    ret out
+end
+
+func _trimmed_int(s: str): int:
+    t := str.Trim(s)
+    value := t.ToInt()
+    if (t as void*) != (s as void*): mem.Free(t as void*) end
+    ret value
+end
+
+func _in_parentheses(reply: str): str:
     open_at := reply.Find("(")
-    if open_at < 0: ret "" end
+    if open_at < 0: ret str.Clone("") end
     rest := reply.Substr(open_at + 1, reply.Len() - open_at - 1)
     close_at := rest.Find(")")
-    if close_at < 0: ret "" end
-    inner := rest.Substr(0, close_at)
-    parts := str.Split(inner, ",")
-    defer parts.Free()
-    if parts.Len() < 6: ret "" end
-    mut host := ""
-    repeat 4 in i:
-        if i > 0: host += "." end
-        host += str.Trim(parts.Get(i))
+    if close_at < 0:
+        mem.Free(rest as void*)
+        ret str.Clone("")
     end
-    hi := str.Trim(parts.Get(4)).ToInt()
-    lo := str.Trim(parts.Get(5)).ToInt()
+    inner := rest.Substr(0, close_at)
+    mem.Free(rest as void*)
+    ret inner
+end
+
+func _parse_pasv(reply: str): str:
+    inner := _in_parentheses(reply)
+    mut parts := str.Split(inner, ",")
+    mem.Free(inner as void*)
+    defer _free_strings(parts)
+    if parts.Len() < 6: ret "" end
+    mut address := str.NewBuilder()
+    defer str.BufFree(address)
+    repeat 4 in i:
+        if i > 0: str.BufAppend(address, ".") end
+        part := str.Trim(parts.Get(i))
+        str.BufAppend(address, part)
+        if (part as void*) != (parts.Get(i) as void*): mem.Free(part as void*) end
+    end
+    hi := _trimmed_int(parts.Get(4))
+    lo := _trimmed_int(parts.Get(5))
     port := hi * 256 + lo
     if port <= 0 or port > 65535: ret "" end
-    ret host + ":" + conv.FormatInt(port as i64)
+    str.BufAppend(address, ":")
+    str.BufAppendInt(address, port as i64)
+    ret str.BufStr(address)
 end
 
 func _parse_epsv(reply: str): int:
-    open_at := reply.Find("(")
-    if open_at < 0: ret 0 end
-    rest := reply.Substr(open_at + 1, reply.Len() - open_at - 1)
-    close_at := rest.Find(")")
-    if close_at < 0: ret 0 end
-    inner := rest.Substr(0, close_at)
-    if inner.Len() == 0: ret 0 end
+    inner := _in_parentheses(reply)
+    if inner.Len() == 0:
+        mem.Free(inner as void*)
+        ret 0
+    end
     delim := inner.Substr(0, 1)
-    parts := str.Split(inner, delim)
-    defer parts.Free()
+    mut parts := str.Split(inner, delim)
+    mem.Free(delim as void*)
+    mem.Free(inner as void*)
+    defer _free_strings(parts)
     mut port := 0
-    each p in parts:
+    repeat parts.Len() in i:
+        p := parts.Get(i)
         t := str.Trim(p)
         if t.Len() > 0 and _is_digits(t, 0, t.Len()):
             port = t.ToInt()
         end
+        if (t as void*) != (p as void*): mem.Free(t as void*) end
     end
     if port <= 0 or port > 65535: ret 0 end
     ret port
 end
 
 func _parse_list_line(line: str): FileInfo:
-    mut fi := FileInfo {}
     t := str.Trim(line)
-    if t.Len() == 0: ret fi end
-    f := _fields(t)
-    defer f.Free()
+    mut f := _fields(t)
+    fi := _parse_fields(t, f)
+    _free_strings(f)
+    if (t as void*) != (line as void*): mem.Free(t as void*) end
+    ret fi
+end
+
+func _parse_fields(t: str, f: Vector<str>): FileInfo:
+    mut fi := FileInfo {}
     if f.Len() < 4: ret fi end
 
     first := f.Get(0)
@@ -342,24 +433,41 @@ func _parse_list_line(line: str): FileInfo:
             fi.size = third.ToInt() as i64
         end
         at := _skip_fields(t, 3)
-        if at < t.Len(): fi.name = str.Trim(t.Substr(at, t.Len() - at)) end
+        if at < t.Len(): fi.name = _trimmed(t, at) end
         ret fi
     end
 
     if first.Len() < 10 or f.Len() < 9: ret fi end
-    kind := first.Substr(0, 1)
-    fi.is_dir = kind == "d"
-    fi.is_link = kind == "l"
+    kind := _byte_at(first, 0)
+    fi.is_dir = kind == 100
+    fi.is_link = kind == 108
     fi.mode = first.Substr(1, first.Len() - 1)
     fi.size = f.Get(4).ToInt() as i64
     fi.raw_date = f.Get(5) + " " + f.Get(6) + " " + f.Get(7)
     at := _skip_fields(t, 8)
     mut name := ""
-    if at < t.Len(): name = str.Trim(t.Substr(at, t.Len() - at)) end
+    if at < t.Len(): name = _trimmed(t, at) end
     arrow := name.Find(" -> ")
-    if fi.is_link and arrow > 0: name = name.Substr(0, arrow) end
+    if fi.is_link and arrow > 0:
+        short := name.Substr(0, arrow)
+        mem.Free(name as void*)
+        name = short
+    end
     fi.name = name
     ret fi
+end
+
+func _passive_dial(c &: Client): tcp.Conn:
+    _forget(c)
+    if _cmd(c, "PASV") != 227: ret tcp.Conn {} end
+    addr := _parse_pasv(c.last_reply)
+    if addr.Len() == 0: ret tcp.Conn {} end
+    sep := addr.Find(":")
+    digits := addr.Substr(sep + 1, addr.Len() - sep - 1)
+    port := digits.ToInt()
+    mem.Free(digits as void*)
+    mem.Free(addr as void*)
+    ret tcp.Dial(c.host, port)
 end
 
 func _data_open(c &: Client): DataConn:
@@ -371,22 +479,9 @@ func _data_open(c &: Client): DataConn:
             raw = tcp.Dial(c.host, port)
         end
     end
-    if not tcp.ConnOk(raw) and _cmd(c, "PASV") == 227:
-        addr := _parse_pasv(c.last_reply)
-        if addr.Len() > 0:
-            sep := addr.Find(":")
-            port := addr.Substr(sep + 1, addr.Len() - sep - 1).ToInt()
-            raw = tcp.Dial(c.host, port)
-        end
-    end
-    if not tcp.ConnOk(raw): ret d end
-    if c.prot_p:
-        tc := tcp.UpgradeTLS(raw, c.tls_cfg)
-        if not tls.ConnOk(tc): ret d end
-        _tls_slots.Push(tc)
-        d.tls_idx = _tls_slots.Len() - 1
-        d.secure = true
-        d.ok = true
+    if not tcp.ConnOk(raw): raw = _passive_dial(c) end
+    if not tcp.ConnOk(raw):
+        c.last_code = 425
         ret d
     end
     d.conn = raw
@@ -394,43 +489,46 @@ func _data_open(c &: Client): DataConn:
     ret d
 end
 
-func _data_read(d &: DataConn, max: int): str:
-    if d.secure:
-        mut tc := _tls_slots.Get(d.tls_idx)
-        chunk := tls.Read(tc, max)
-        _tls_slots.Set(d.tls_idx, tc)
-        ret chunk
+func _data_begin(c &: Client, d &: DataConn, command: str): bool:
+    _forget(c)
+    code := _cmd(c, command)
+    if not _good(code):
+        _data_close(d)
+        ret false
     end
+    if not c.prot_p: ret true end
+    d.tc = tcp.UpgradeTLS(d.conn, c.tls_cfg)
+    if tls.ConnOk(d.tc):
+        d.secure = true
+        ret true
+    end
+    tls.Close(d.tc)
+    d.ok = false
+    if code < 200:
+        _forget(c)
+        _read_reply(c)
+    end
+    if _good(c.last_code): c.last_code = 425 end
+    ret false
+end
+
+func _data_read(d &: DataConn, max: int): str:
+    if d.secure: ret tls.Read(d.tc, max) end
     ret tcp.Read(d.conn, max)
 end
 
 func _data_write(d &: DataConn, payload: str): int:
-    if d.secure:
-        mut tc := _tls_slots.Get(d.tls_idx)
-        n := tls.Write(tc, payload)
-        _tls_slots.Set(d.tls_idx, tc)
-        ret n
-    end
+    if d.secure: ret tls.Write(d.tc, payload) end
     ret tcp.Write(d.conn, payload)
 end
 
 func _data_read_bytes(d &: DataConn, buf: void*, max: int): int:
-    if d.secure:
-        mut tc := _tls_slots.Get(d.tls_idx)
-        n := tls.ReadBytes(tc, buf, max)
-        _tls_slots.Set(d.tls_idx, tc)
-        ret n
-    end
+    if d.secure: ret tls.ReadBytes(d.tc, buf, max) end
     ret tcp.ReadBytes(d.conn, buf, max)
 end
 
 func _data_write_bytes(d &: DataConn, ptr: void*, n: int): int:
-    if d.secure:
-        mut tc := _tls_slots.Get(d.tls_idx)
-        w := tls.WriteBytes(tc, ptr, n)
-        _tls_slots.Set(d.tls_idx, tc)
-        ret w
-    end
+    if d.secure: ret tls.WriteBytes(d.tc, ptr, n) end
     ret tcp.WriteBytes(d.conn, ptr, n)
 end
 
@@ -452,13 +550,26 @@ end
 
 func _data_close(d &: DataConn):
     if d.secure:
-        mut tc := _tls_slots.Get(d.tls_idx)
-        tls.Close(tc)
-        _tls_slots.Set(d.tls_idx, tc)
+        tls.Close(d.tc)
     else:
         tcp.Close(d.conn)
     end
+    d.secure = false
     d.ok = false
+end
+
+func _data_finish(d &: DataConn):
+    if d.secure:
+        tls.CloseWrite(d.tc)
+        tcp.SetReadDeadline(d.conn, _CLOSE_WAIT_MS)
+        sink := mem.Allocate(512 as u64)
+        mut left := 64
+        until left > 0 and tls.ReadBytes(d.tc, sink, 512) > 0:
+            left--
+        end
+        mem.Free(sink)
+    end
+    _data_close(d)
 end
 
 func _drain(d &: DataConn): str:
@@ -471,6 +582,7 @@ func _drain(d &: DataConn): str:
         else:
             out += chunk
         end
+        if chunk.Len() > 0 or not d.secure: mem.Free(chunk as void*) end
     end
     ret out
 end
@@ -478,29 +590,22 @@ end
 func _xfer_in(c &: Client, command: str): str:
     mut dc := _data_open(c)
     if not dc.ok: ret "" end
-    code := _cmd(c, command)
-    if not _good(code):
-        _data_close(dc)
-        ret ""
-    end
+    if not _data_begin(c, dc, command): ret "" end
     body := _drain(dc)
     _data_close(dc)
+    _forget(c)
     _read_reply(c)
     ret body
-
 end
 
 func _xfer_out(c &: Client, command: str, payload: str): bool:
     mut dc := _data_open(c)
     if not dc.ok: ret false end
-    code := _cmd(c, command)
-    if not _good(code):
-        _data_close(dc)
-        ret false
-    end
+    if not _data_begin(c, dc, command): ret false end
     mut sent := 0
     if payload.Len() > 0: sent = _data_write(dc, payload) end
-    _data_close(dc)
+    _data_finish(dc)
+    _forget(c)
     final := _read_reply(c)
     ret _good(final) and (payload.Len() == 0 or sent > 0)
 end
@@ -508,13 +613,10 @@ end
 func _xfer_in_bytes(c &: Client, command: str): Bytes:
     mut dc := _data_open(c)
     if not dc.ok: ret _bytes_new(0) end
-    code := _cmd(c, command)
-    if not _good(code):
-        _data_close(dc)
-        ret _bytes_new(0)
-    end
+    if not _data_begin(c, dc, command): ret _bytes_new(0) end
     body := _drain_bytes(dc)
     _data_close(dc)
+    _forget(c)
     _read_reply(c)
     ret body
 end
@@ -522,14 +624,11 @@ end
 func _xfer_out_bytes(c &: Client, command: str, ptr: void*, n: int): bool:
     mut dc := _data_open(c)
     if not dc.ok: ret false end
-    code := _cmd(c, command)
-    if not _good(code):
-        _data_close(dc)
-        ret false
-    end
+    if not _data_begin(c, dc, command): ret false end
     mut sent := 0
     if n > 0: sent = _data_write_bytes(dc, ptr, n) end
-    _data_close(dc)
+    _data_finish(dc)
+    _forget(c)
     final := _read_reply(c)
     ret _good(final) and (n == 0 or sent == n)
 end
@@ -542,8 +641,8 @@ func _safe_component(name: str): bool:
     ret true
 end
 
-func _remote_join(base: str, name: str): str:
-    if base.Len() == 0: ret name end
+func _child_path(base: str, name: str): str:
+    if base.Len() == 0: ret str.Clone(name) end
     if base.EndsWith("/"): ret base + name end
     ret base + "/" + name
 end
@@ -551,12 +650,25 @@ end
 @en "Dial"
 @fa "اتصال"
 pub func Dial(host: str, port: int): Client:
+    ret DialTimeout(host, port, _GREETING_MS)
+end
+
+@en "DialTimeout"
+@fa "اتصال با مهلت"
+pub func DialTimeout(host: str, port: int, greeting_ms: int): Client:
     mut c := Client {}
     c.host = host
     c.port = port
     c.conn = tcp.Dial(host, port)
     if not tcp.ConnOk(c.conn): ret c end
+    tcp.SetReadDeadline(c.conn, greeting_ms)
     c.ok = _read_reply(c) == 220
+    if c.ok:
+        tcp.SetReadDeadline(c.conn, 0)
+    else:
+        tcp.Close(c.conn)
+        c.conn = tcp.Conn { fd = -1 as i64 }
+    end
     ret c
 end
 
@@ -567,12 +679,19 @@ pub func AuthTLSWith(c &: Client, cfg: tls.Config): bool:
     if _cmd(c, "AUTH TLS") != 234: ret false end
     c.tls_cfg = cfg
     tc := tcp.UpgradeTLS(c.conn, cfg)
-    if not tls.ConnOk(tc): ret false end
+    if not tls.ConnOk(tc):
+        mut dead := tc
+        tls.Detach(dead)
+        ret false
+    end
     _tls_slots.Push(tc)
     c.tls_idx = _tls_slots.Len() - 1
     c.secure = true
+    _free_text(c.rxbuf)
     c.rxbuf = ""
+    _forget(c)
     if _cmd(c, "PBSZ 0") == 200:
+        _forget(c)
         c.prot_p = _cmd(c, "PROT P") == 200
     end
     ret true
@@ -617,6 +736,7 @@ pub func Login(c &: Client, user: str, password: str): bool:
     code := _cmd(c, "USER " + user)
     if code == 230: ret true end
     if code != 331: ret false end
+    _forget(c)
     ret _cmd(c, "PASS " + password) == 230
 end
 
@@ -635,6 +755,20 @@ pub func Quit(c &: Client):
         end
     end
     c.ok = false
+end
+
+@en "FreeLastReply"
+@fa "آزادسازی آخرین پاسخ"
+pub func FreeLastReply(c &: Client):
+    _forget(c)
+end
+
+@en "FreeClient"
+@fa "آزادسازی کارخواه"
+pub func FreeClient(c &: Client):
+    _forget(c)
+    _free_text(c.rxbuf)
+    c.rxbuf = ""
 end
 
 @en "Close"
@@ -692,6 +826,7 @@ pub func Pwd(c &: Client): str:
     q := c.last_reply.Find("\"")
     if q < 0: ret "" end
     rest := c.last_reply.Substr(q + 1, c.last_reply.Len() - q - 1)
+    defer mem.Free(rest as void*)
     q2 := rest.Find("\"")
     if q2 < 0: ret "" end
     ret rest.Substr(0, q2)
@@ -719,20 +854,32 @@ pub func Rmdir(c &: Client, path: str): bool: ret _cmd(c, "RMD " + path) == 250 
 @en "MkdirAll"
 @fa "ساخت مسیر کامل"
 pub func MkdirAll(c &: Client, path: str): bool:
-    parts := str.Split(path, "/")
-    defer parts.Free()
-    mut cur := ""
-    if path.StartsWith("/"): cur = "" end
-    mut ok := true
-    each part in parts:
+    mut parts := str.Split(path, "/")
+    defer _free_strings(parts)
+    rooted := path.StartsWith("/")
+    mut cur := str.Clone("")
+    repeat parts.Len() in i:
+        part := parts.Get(i)
         if part.Len() > 0:
-            cur = _remote_join(cur, part)
-            if path.StartsWith("/") and not cur.StartsWith("/"): cur = "/" + cur end
-            if not IsDir(c, cur): Mkdir(c, cur) end
+            mut next := ""
+            if cur.Len() > 0:
+                next = cur + "/" + part
+            else rooted:
+                next = "/" + part
+            else:
+                next = str.Clone(part)
+            end
+            mem.Free(cur as void*)
+            cur = next
+            if not IsDir(c, cur):
+                _forget(c)
+                Mkdir(c, cur)
+                _forget(c)
+            end
         end
     end
-    ok = IsDir(c, path)
-    ret ok
+    mem.Free(cur as void*)
+    ret IsDir(c, path)
 end
 
 @en "ListRaw"
@@ -749,15 +896,31 @@ pub func List(c &: Client, path: str): Vector<FileInfo>:
     mut out := Vector {} as Vector<FileInfo>
     body := ListRaw(c, path)
     if body.Len() == 0: ret out end
-    lines := str.Split(body, "\n")
-    defer lines.Free()
-    each line in lines:
-        fi := _parse_list_line(line)
+    mut lines := str.Split(body, "\n")
+    mem.Free(body as void*)
+    defer _free_strings(lines)
+    repeat lines.Len() in i:
+        fi := _parse_list_line(lines.Get(i))
         if fi.name.Len() > 0 and fi.name != "." and fi.name != "..":
             out.Push(fi)
+        else:
+            _free_info(fi)
         end
     end
     ret out
+end
+
+@en "FreeEntries"
+@fa "آزادسازی فهرست"
+pub func FreeEntries(entries &: Vector<FileInfo>):
+    _free_entries(entries)
+end
+
+@en "FreeEntry"
+@fa "آزادسازی مدخل"
+pub func FreeEntry(entry &: FileInfo):
+    _free_info(entry)
+    entry = FileInfo {}
 end
 
 @en "NameList"
@@ -768,11 +931,21 @@ pub func NameList(c &: Client, path: str): Vector<str>:
     if path.Len() > 0: command = "NLST " + path end
     body := _xfer_in(c, command)
     if body.Len() == 0: ret out end
-    lines := str.Split(body, "\n")
-    defer lines.Free()
-    each line in lines:
+    mut lines := str.Split(body, "\n")
+    mem.Free(body as void*)
+    defer _free_strings(lines)
+    repeat lines.Len() in i:
+        line := lines.Get(i)
         t := str.Trim(line)
-        if t.Len() > 0 and t != "." and t != "..": out.Push(t) end
+        if t.Len() > 0 and t != "." and t != "..":
+            if (t as void*) == (line as void*):
+                out.Push(str.Clone(t))
+            else:
+                out.Push(t)
+            end
+        else (t as void*) != (line as void*):
+            mem.Free(t as void*)
+        end
     end
     ret out
 end
@@ -781,8 +954,8 @@ end
 @fa "اندازه"
 pub func Size(c &: Client, path: str): i64:
     if _cmd(c, "SIZE " + path) != 213: ret -1 end
-    f := _fields(c.last_reply)
-    defer f.Free()
+    mut f := _fields(c.last_reply)
+    defer _free_strings(f)
     if f.Len() < 2: ret -1 end
     ret f.Get(1).ToInt()
 end
@@ -791,18 +964,26 @@ end
 @fa "زمان تغییر"
 pub func ModTime(c &: Client, path: str): str:
     if _cmd(c, "MDTM " + path) != 213: ret "" end
-    f := _fields(c.last_reply)
-    defer f.Free()
+    mut f := _fields(c.last_reply)
+    defer _free_strings(f)
     if f.Len() < 2: ret "" end
-    ret f.Get(1)
+    ret str.Clone(f.Get(1))
 end
 
 @en "IsDir"
 @fa "پوشه است"
 pub func IsDir(c &: Client, path: str): bool:
     here := Pwd(c)
-    if not Cwd(c, path): ret false end
-    if here.Len() > 0: Cwd(c, here) end
+    _forget(c)
+    if not Cwd(c, path):
+        _free_text(here)
+        ret false
+    end
+    if here.Len() > 0:
+        _forget(c)
+        Cwd(c, here)
+    end
+    _free_text(here)
     ret true
 end
 
@@ -811,22 +992,31 @@ end
 pub func IsLink(c &: Client, path: str): bool:
     mut slash := -1
     repeat path.Len() in i:
-        if path.Substr(i, 1) == "/": slash = i end
+        if _byte_at(path, i) == 47: slash = i end
     end
-    mut parent := ""
-    mut name := path
+    mut parent := str.Clone("")
+    mut name := str.Clone(path)
     if slash >= 0:
-        parent = path.Substr(0, slash)
+        mem.Free(parent as void*)
+        mem.Free(name as void*)
+        if slash == 0:
+            parent = str.Clone("/")
+        else:
+            parent = path.Substr(0, slash)
+        end
         name = path.Substr(slash + 1, path.Len() - slash - 1)
-        if parent.Len() == 0: parent = "/" end
     end
-    if name.Len() == 0: ret false end
-    entries := List(c, parent)
-    defer entries.Free()
     mut found := false
-    each e in entries:
-        if e.name == name and e.is_link: found = true end
+    if name.Len() > 0:
+        mut entries := List(c, parent)
+        repeat entries.Len() in i:
+            e := entries.Get(i)
+            if e.name == name and e.is_link: found = true end
+        end
+        _free_entries(entries)
     end
+    mem.Free(parent as void*)
+    mem.Free(name as void*)
     ret found
 end
 
@@ -909,6 +1099,7 @@ pub func Delete(c &: Client, path: str): bool: ret _cmd(c, "DELE " + path) == 25
 @fa "تغییر نام"
 pub func Rename(c &: Client, from_path: str, to_path: str): bool:
     if _cmd(c, "RNFR " + from_path) != 350: ret false end
+    _forget(c)
     ret _cmd(c, "RNTO " + to_path) == 250
 end
 
@@ -921,18 +1112,25 @@ end
 @en "RemoveAll"
 @fa "حذف همه"
 pub func RemoveAll(c &: Client, path: str): bool:
-    if IsLink(c, path): ret Delete(c, path) end
-    if not IsDir(c, path): ret Delete(c, path) end
-    entries := List(c, path)
-    defer entries.Free()
+    linked := IsLink(c, path)
+    if path.Len() > 0 and not path.EndsWith("/"): _forget(c) end
+    if linked: ret Delete(c, path) end
+    folder := IsDir(c, path)
+    _forget(c)
+    if not folder: ret Delete(c, path) end
+    mut entries := List(c, path)
+    _forget(c)
+    defer _free_entries(entries)
     mut ok := true
     each e in entries:
-        child := _remote_join(path, e.name)
+        child := _child_path(path, e.name)
         if e.is_dir and not e.is_link:
             if not RemoveAll(c, child): ok = false end
         else:
             if not Delete(c, child): ok = false end
         end
+        _forget(c)
+        mem.Free(child as void*)
     end
     if not Rmdir(c, path): ok = false end
     ret ok
@@ -942,21 +1140,23 @@ end
 @fa "دریافت پوشه"
 pub func DownloadDir(c &: Client, remote: str, local: str): bool:
     dir.MkdirAll(local)
-    entries := List(c, remote)
-    defer entries.Free()
+    mut entries := List(c, remote)
+    defer _free_entries(entries)
     mut ok := true
     each e in entries:
         if not _safe_component(e.name):
             ok = false
             continue
         end
-        rchild := _remote_join(remote, e.name)
+        rchild := _child_path(remote, e.name)
         lchild := filepath.Join(local, e.name)
         if e.is_dir:
             if not DownloadDir(c, rchild, lchild): ok = false end
         else not e.is_link:
             if not Download(c, rchild, lchild): ok = false end
         end
+        mem.Free(rchild as void*)
+        mem.Free(lchild as void*)
     end
     ret ok
 end
@@ -965,21 +1165,24 @@ end
 @fa "ارسال پوشه"
 pub func UploadDir(c &: Client, local: str, remote: str): bool:
     MkdirAll(c, remote)
-    names := dir.List(local)
-    defer names.Free()
+    mut names := dir.List(local)
+    defer _free_strings(names)
     mut ok := true
-    each name in names:
+    repeat names.Len() in i:
+        name := names.Get(i)
         if not _safe_component(name):
             ok = false
             continue
         end
         lchild := filepath.Join(local, name)
-        rchild := _remote_join(remote, name)
+        rchild := _child_path(remote, name)
         if dir.IsDir(lchild):
             if not UploadDir(c, lchild, rchild): ok = false end
         else:
             if not Upload(c, lchild, rchild): ok = false end
         end
+        mem.Free(lchild as void*)
+        mem.Free(rchild as void*)
     end
     ret ok
 end

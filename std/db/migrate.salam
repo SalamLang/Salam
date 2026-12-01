@@ -14,6 +14,8 @@
 package db
 
 import conv
+import mem
+import str
 
 @en "MIGRATION_TABLE"
 @fa "جدول مهاجرت"
@@ -56,22 +58,35 @@ func _TrimSpace(s: str): str:
     until stop > start and _IsSpace(s[stop - 1]):
         stop--
     end
-    mut out := ""
-    mut i := start
-    until i < stop:
-        out += s[i]
-        i++
-    end
-    ret out
+    ret s.Substr(start, stop - start)
 end
 
 func _IsSpace(c: char): bool:
     ret c == ' ' or c == '\t' or c == '\n' or c == '\r'
 end
 
+func _PushStatement(out &: Vector<str>, current &: str.StringBuilder):
+    text := str.BufStr(current)
+    trimmed := _TrimSpace(text)
+    mem.Free(text as void*)
+    if trimmed != "":
+        out.Push(trimmed)
+    else:
+        mem.Free(trimmed as void*)
+    end
+    str.BufReset(current)
+end
+
+func _FreeStatements(statements &: Vector<str>):
+    repeat statements.Len() in i:
+        mem.Free(statements.Get(i) as void*)
+    end
+    statements.Free()
+end
+
 func _ApplyUp(m: Migrator, c: dyn Connection, step: Migration): bool:
-    stmts := SplitStatements(step.up)
-    defer stmts.Free()
+    mut stmts := SplitStatements(step.up)
+    defer _FreeStatements(stmts)
     stmts.Push(
         "INSERT INTO " + m.table + " (version, name, applied_at) VALUES (" + conv.FormatInt(
             step.version as i64
@@ -84,8 +99,8 @@ func _ApplyDown(m: Migrator, c: dyn Connection, step: Migration): bool:
     if step.down == "":
         ret false
     end
-    stmts := SplitStatements(step.down)
-    defer stmts.Free()
+    mut stmts := SplitStatements(step.down)
+    defer _FreeStatements(stmts)
     stmts.Push("DELETE FROM " + m.table + " WHERE version = " + conv.FormatInt(step.version as i64))
     ret InTx(c, stmts)
 end
@@ -136,31 +151,23 @@ pub func MigrationCount(m: Migrator): int: ret m.items.Len() end
 @fa "جداکردن دستورها"
 pub func SplitStatements(sql: str): Vector<str>:
     mut out := Vector {} as Vector<str>
-    mut cur := ""
+    mut cur := str.NewBuilder()
+    defer str.BufFree(cur)
     mut inquote := false
     mut i := 0
     until i < len(sql):
         ch := sql[i]
-        if ch == '\'':
-            inquote = not inquote
-            cur += ch
+        if ch == ';' and not inquote:
+            _PushStatement(out, cur)
         else:
-            if ch == ';' and not inquote:
-                trimmed := _TrimSpace(cur)
-                if trimmed != "":
-                    out.Push(trimmed)
-                end
-                cur = ""
-            else:
-                cur += ch
+            if ch == '\'':
+                inquote = not inquote
             end
+            str.BufAppendChar(cur, ch as int)
         end
         i++
     end
-    last := _TrimSpace(cur)
-    if last != "":
-        out.Push(last)
-    end
+    _PushStatement(out, cur)
     ret out
 end
 

@@ -98,7 +98,7 @@ pub func NearestCommand(word: str): str:
         ret ""
     end
     names := [
-        "build", "check", "test", "run", "exec", "obj", "llvm", "serve", "bundle", "new", "init",
+        "build", "check", "test", "run", "obj", "llvm", "serve", "bundle", "sign", "new", "init",
         "add", "remove", "update", "deps", "install", "uninstall", "search", "format", "doc",
         "translate", "sql", "page", "debug", "memcheck", "inspect", "lsp", "dap", "cli", "upgrade",
         "upgrade-std", "help", "version"
@@ -114,6 +114,9 @@ pub func NearestCommand(word: str): str:
     end
     if str.Equals(word, "js") or str.Equals(word, "emit-js"):
         ret "build --platform=js"
+    end
+    if str.Equals(word, "exec") or str.Equals(word, "jit"):
+        ret "run --backend=vm"
     end
     if str.Equals(word, "web"):
         ret "build --platform=web"
@@ -140,6 +143,7 @@ pub func NearestCommand(word: str): str:
 end
 
 pub func ParseArgs(args: Vector<str>, out &: dr.Dr): bool:
+    early_msg_lang(args)
     out = dr.NewOptions()
     start := dispatch_command(args, out)
     if out.command == dr.CMD_UNKNOWN and args.Len() > 2 and str.Equals(
@@ -163,7 +167,9 @@ pub func ParseArgs(args: Vector<str>, out &: dr.Dr): bool:
         io.EPrintln(i18.Tr("run 'salam help' to see every command"))
         ret false
     end
-    if not parse_options(args, start, out):
+    if not parse_options(
+        args, start, out
+    ) or not apply_interp_backend(out) or not check_timeout(out):
         ret false
     end
     if out.safe:
@@ -231,6 +237,9 @@ Commands:
                                                 'salam run')
   bundle   [dir] [--target=T] [--format=a,b]    Package a desktop app ([app] in salam.toml) as tar,
                                                 deb, rpm, AppImage, zip, NSIS, .app or dmg
+  sign     FILE... [--project=DIR]              Sign built files with the settings of
+                                                salam.toml: Authenticode, codesign (and
+                                                notarization) or a GPG signature
   serve    --config=FILE [--test]               Run the web server described by FILE (virtual
                                                 hosts, locations, redirects, FastCGI backends);
                                                 --test only checks it
@@ -243,12 +252,8 @@ Commands:
                                                 native window; js and all are for 'build' only. With no
                                                 --platform, a page project runs on web when it lists
                                                 it, else on its first platform
-  exec     [file.salam] [--timeout=MS]          Run with the interpreter, a bytecode VM with a
-                                                garbage collector (no C toolchain; SALAM_VM=0 uses
-                                                the older tree walker). A page with no main is served
-                                                for the browser like 'serve' (--port, --host; not
-                                                with --timeout); with --ui=native it runs only with
-                                                SALAM_WINDOW_BACKEND=headless
+                                                --backend=vm or tree interprets the program instead
+                                                of building it (see 'Interpreter options' below)
   new      [name] [--lang=en|fa] [--desktop]    Scaffold a new project directory (main.salam, salam.toml);
                                                 asks for the name when none is given; --desktop makes a
                                                 desktop app with a web interface
@@ -267,8 +272,9 @@ Commands:
   remove   <github.com/owner/repo>...           Drop a package from salam.toml and salam.lock
   update   [github.com/owner/repo[@latest]...]  Move packages to their newest release with the same major
                                                 version (all when none given); @latest also crosses majors
-  deps     [clean]                              Download what salam.lock lists, check every checksum and
-                                                print the dependency list; 'clean' empties ~/.salam/pkg
+  deps     [clean|clean-build]                  Download what salam.lock lists, check every checksum and
+                                                print the dependency list; 'clean' empties ~/.salam/pkg,
+                                                'clean-build' empties the package build cache
   install  [github.com/owner/repo[/cmd][@vX.Y.Z]]  Build a program's main.salam in release mode and put it in
                                                 ~/.salam/bin ($SALAM_BIN); no argument installs this project
   uninstall [name...]                           Remove a program 'salam install' put in ~/.salam/bin;
@@ -319,16 +325,34 @@ Commands:
 Build options:
   --output=FILE, -o FILE   Output executable (default: <module>, plus
                            .exe when the target is Windows)
-  --backend=llvm|c|native  Code generator (default: llvm when this build
-                           has it, else c). llvm optimizes and links
-                           in-process; c goes through a C compiler;
-                           native writes the machine code and the
-                           object file itself: x86-64, i686, AArch64,
-                           32-bit ARM and RISC-V 64 Linux, x86-64, i686
-                           and AArch64 Windows, x86-64 and arm64 macOS.
-                           A build optimizes at -O2 either way (-O3 with
-                           --release, none with --debug-info or --asan);
-                           -O<n> overrides it for the llvm backend
+  --backend=native|llvm|c  Code generator (default: native on x86-64 and
+                           AArch64 Linux, Windows and macOS). native writes
+                           the machine code and the object file itself and
+                           links with the built-in linker when it finds
+                           every input: x86-64, i686, AArch64, 32-bit ARM
+                           and RISC-V 64 Linux, x86-64, i686 and AArch64
+                           Windows, x86-64 and arm64 macOS. llvm optimizes
+                           and links in-process; c goes through a C
+                           compiler. The default uses llvm (when this build
+                           has it) or c instead for --asan, --lto, -O<n>,
+                           --emit-c, --cc, --entry, --linker-script, several
+                           input files, --export of the entry function, a
+                           library with export_pub, --export or
+                           --link-object, --release native page apps (when
+                           this build has llvm), other targets and hosts, and
+                           for a program the native backend cannot build.
+                           'salam run' and 'salam test' also take vm and
+                           tree, which interpret
+  -O0|-O1|-O2|-O3|-Os|-Oz  Optimization level (llvm backend). A --release
+                           build of a native page app optimizes for size;
+                           add -O3 for the speed-first build.
+                           A development build of a page app optimizes
+                           for size on up to 4 cores; SALAM_LLVM_JOBS=1
+                           makes it smaller still but slower to build.
+                           A one-file page app with no import that can
+                           only create elements other than images leaves
+                           the image decoders out (-DSALAM_UI_IMAGES keeps
+                           them, -DSALAM_UI_NO_IMAGES always drops them)
   --cc=PATH                C compiler to invoke (default: first of clang,
                            gcc, tcc, cc found, bundled before system);
                            implies --backend=c
@@ -340,9 +364,9 @@ Build options:
                             binary-relative, install prefix, then ./std)
   --keep-temp              Keep generated temp build files (.c/.h, .ll)
                            instead of deleting them once the build/run
-                           finishes; also applies to 'run' and 'jit'
+                           finishes; also applies to 'run'
   --emit-c                 Emit the generated C and stop (implies --keep-temp)
-  --emit-asm               With --backend=native, also write the machine
+  --emit-asm               With the native backend, also write the machine
                            code as assembly to <module>.s (GNU as syntax)
   --fast-math              Let float additions and multiplications be
                            reordered (sums can vectorize; results may differ
@@ -354,7 +378,7 @@ Build options:
                            x86-64-v3 on, loops vectorize with 256-bit AVX2
                            registers and the program needs a CPU with AVX2
                            ($SALAM_NATIVE_CPU sets the default)
-  --linker=MODE            With --backend=native: 'builtin' links inside
+  --linker=MODE            With the native backend: 'builtin' links inside
                            the compiler (x86-64 Linux: static for musl, a
                            PIE against glibc; Windows: a PE against the
                            mingw-w64 runtime), 'system' calls cc or mingw
@@ -380,10 +404,32 @@ Build options:
                            manifest (RT_MANIFEST 1)
   --version-info=KEY=VALUE Windows target: add a version resource; KEY is
                            version, company, description, product or
-                           copyright (repeatable). --icon, --manifest and
-                           --version-info need --backend=native or
-                           --linker=builtin; a project can set these and
-                           'subsystem' in a [windows] table in salam.toml
+                           copyright (repeatable). A project can set these and
+                           'subsystem' in a [windows] table in salam.toml;
+                           the icon may be a .ico or a .png file
+  --sign                   Sign the program or shared library after it is built
+                           (build and bundle); a signing failure fails the
+                           command. Settings come from [windows], [macos] or
+                           [linux] in salam.toml and the options below.
+                           A certificate password is read from
+                           $SALAM_SIGN_PASSWORD or $SALAM_SIGN_PASSWORD_FILE,
+                           never from the project file
+  --sign-cert=FILE         Windows: .pfx/.p12 file, or a certificate used with
+                           --sign-key=FILE (osslsigncode)
+  --sign-thumbprint=SHA1   Windows: certificate in the Windows store (signtool)
+  --sign-tool=NAME         Windows: auto (default), signtool or osslsigncode
+  --sign-command=ITEM      Windows: your own signer, one item per option: the
+                           program, then its arguments with {file},
+                           {timestamp_url} and {description}
+  --sign-password-file=F   Read the certificate or key password from F
+  --timestamp-url=URL      Timestamp server (Windows default:
+                           http://timestamp.digicert.com, macOS default: Apple)
+  --no-timestamp           Sign without a timestamp
+  --sign-identity=NAME     macOS: codesign identity ('-' for ad-hoc)
+  --entitlements=FILE      macOS: entitlements property list
+  --notarize               macOS: submit to Apple and staple the ticket
+  --notary-profile=NAME    macOS: notarytool keychain profile
+  --gpg-key=ID             Linux: write FILE.asc with this GPG key
   -dNAME=VALUE             Define a compile-time constant the program can
     (--const=NAME=VALUE)   read by name, as if the source said
                            'const NAME := VALUE' (repeatable). NAME must be
@@ -420,6 +466,15 @@ Build options:
   --lto                    Whole-program LTO on the final link (gcc/clang;
                            slower, single-threaded link vs. the default
                            parallel per-file compile - smaller/faster binary)
+  --no-pkg-cache           Do not use the package build cache. Development builds
+                           on Linux keep the object code of standard library and
+                           downloaded packages in <cache>/salam/pkgcache and
+                           reuse it: with the C backend, and on x86-64 with the
+                           native and LLVM backends. Release, debug, sanitizer,
+                           library, cross and native page app builds never use it
+                           (SALAM_PKG_CACHE=0 does the same). The oldest objects
+                           are dropped past 2048 MB
+                           (SALAM_PKG_CACHE_MAX_MB changes it, 0 means no limit)
   --release                Release build: strip bounds/safety checks (e.g. Vector.get/set, array indexing) for speed,
                            and assume signed +,-,* do not overflow (LLVM
                            backend). Signed wrap is only guaranteed in a
@@ -502,12 +557,20 @@ Test options (salam test [files|dirs]):
                            milliseconds; compilation gets up to five extra
                            minutes (default: no limit)
   --report=FILE            Write a machine-readable summary to FILE
-  --interp                 Run the tests with the interpreter instead of
-                           compiling them
+  --backend=NAME           Tests are compiled, with the native backend where
+                           'build' uses it by default; llvm or c pick another
+                           compiler backend, vm or tree interpret the tests
 
-Interpreter options (salam exec/jit <file>, or run --interp):
-  --timeout=MS              Wall-clock deadline for the interpreter, in
-                           milliseconds (default: no limit)
+Interpreter options (salam run [file.salam]):
+  --backend=vm             Interpret with the bytecode VM and its garbage
+                           collector; no C toolchain is needed
+  --backend=tree           Interpret with the older tree walker
+  --timeout=MS             Wall-clock deadline for the interpreter, in
+                           milliseconds (default: no limit); refused for
+                           compiled runs and for 'build'
+  A page with no main is served for the browser like 'serve' (--port, --host;
+  not with --timeout); with --ui=native it runs only with
+  SALAM_WINDOW_BACKEND=headless. Only 'salam run' and 'salam test' interpret.
 
 Init options (salam init [dir]):
   The project is written into dir (default: here) when it is empty (.git, .gitignore,
@@ -575,7 +638,7 @@ LLVM backend options (salam llvm <file>):
   --emit-bitcode, -flto     Emit LLVM bitcode (.bc) for LTO
   --exec                    Build a native executable (links libc/m)
   --jit                     JIT-run immediately via lli (no artifact)
-  -- ARGS...                Pass ARGS to the program (with 'run' or '--jit')
+  -- ARGS...                Pass ARGS to the program (with 'run' or 'llvm --jit')
   --target=TRIPLE           Cross-compile target (e.g. wasm32-wasi)
   -g                        Emit DWARF debug info into the IR
   -gdwarf-4, -gdwarf-5      -g with that DWARF version (default 5)
@@ -587,6 +650,9 @@ LLVM backend options (salam llvm <file>):
 JavaScript and web options (salam build --platform=js|web):
   --output=FILE, -o FILE    Output file (web: the page's .html)
   --inline                  web: one self-contained .html per page
+  --embed                   web: a page shown in a sandboxed frame; it posts its
+                            height to the parent and does not follow links
+  --embed-font=URL          web: --embed, and right to left pages use this font
   --ssr[=DIR]               web: build the server-rendered site into DIR (default
                             dist), with the server and its assets (not on Windows)
   --pretty                  Write readable, indented JS/CSS/HTML instead of the
@@ -751,6 +817,14 @@ pub func RunCommand(args: Vector<str>): int:
     if str.Len(opt.msg_lang) > 0:
         i18.SetMsgLang(opt.msg_lang)
     end
+    if opt.command == dr.CMD_BUILD and not opt.sign.on and str.Len(opt.sign.first_flag) > 0:
+        io.EPrintln(
+            co.Format1(
+                i18.Tr("salam: %s has no effect without --sign"), co.ArgStr(opt.sign.first_flag)
+            )
+        )
+        ret 2
+    end
     if opt.command == dr.CMD_BUILD or opt.command == dr.CMD_RUN or opt.command == dr.CMD_OBJ or
         opt.command == dr.CMD_LLVM:
         stamp_source_build(opt)
@@ -879,6 +953,10 @@ pub func RunCommand(args: Vector<str>): int:
         end
         r_llvm := dr.Llvm(opt)
         ret r_llvm
+    end
+    if opt.command == dr.CMD_SIGN:
+        r_sign := dr.Sign(opt)
+        ret r_sign
     end
     if opt.command == dr.CMD_SERVE:
         r_serve := dr.Serve(opt)

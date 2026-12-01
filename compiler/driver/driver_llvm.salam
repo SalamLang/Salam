@@ -1,5 +1,6 @@
 package driver
 
+import os
 import str
 
 include tok "../token.salam"
@@ -12,6 +13,7 @@ include ps "../parser/parser.salam"
 include cc "../condcomp.salam"
 include sm "../semantic/semantic.salam"
 include lv "../llvmgen/llvmgen.salam"
+include pth "../sal_path.salam"
 
 func default_llvm_output(module: str, mode: int, triple: str): str:
     win := triple_is_windows(triple)
@@ -73,6 +75,25 @@ func ll_scan_links(
 end
 
 func ll_enqueue_imports(a &: at.Ast, prog: int, dir: str, lang: str, work &: Vector<str>):
+    mut paths := Vector {} as Vector<str>
+    defer paths.Free()
+    ll_import_paths(a, prog, dir, lang, paths)
+    each ipath in paths:
+        ll_enqueue_file(ipath, work)
+    end
+end
+
+func ll_enqueue_file(path: str, work &: Vector<str>):
+    repeat work.Len() in j:
+        if str.Equals(work.Get(j), path):
+            ret
+        end
+    end
+    work.Push(path)
+    ll_enqueue_pkg_siblings(path, work)
+end
+
+func ll_import_paths(a &: at.Ast, prog: int, dir: str, lang: str, paths &: Vector<str>):
     pn := at.Get(a, prog)
     repeat pn.list.Len() in i:
         d := at.Get(a, pn.list.Get(i))
@@ -83,18 +104,8 @@ func ll_enqueue_imports(a &: at.Ast, prog: int, dir: str, lang: str, work &: Vec
         if str.Len(ipath) == 0:
             ipath = sm.ResolveImportNode(a, dir, pn.list.Get(i), lang)
         end
-        if str.Len(ipath) == 0:
-            continue
-        end
-        mut known := false
-        repeat work.Len() in j:
-            if str.Equals(work.Get(j), ipath):
-                known = true
-            end
-        end
-        if not known:
-            work.Push(ipath)
-            ll_enqueue_pkg_siblings(ipath, work)
+        if str.Len(ipath) > 0:
+            paths.Push(ipath)
         end
     end
 end
@@ -118,6 +129,7 @@ func ll_enqueue_pkg_siblings(path: str, work &: Vector<str>):
 end
 
 func ll_gather_links(
+    s &: sm.Sema,
     lgr &: lg.Logger,
     pack: lp.Langpack,
     main_path: str,
@@ -136,6 +148,20 @@ func ll_gather_links(
     mut wi := 0
     until wi < work.Len():
         path := work.Get(wi)
+        mut known := sm.FileLinks {}
+        if sm.LoadedFileLinks(s, path, known):
+            repeat known.libs.Len() in li:
+                _np := native_prepare(
+                    lgr, dir_of(path), known.libs.Get(li), known.kinds.Get(li), resolve_host_cc()
+                )
+                ll_add_link(links, kinds, known.libs.Get(li), known.kinds.Get(li))
+            end
+            each ipath in known.imports:
+                ll_enqueue_file(ipath, work)
+            end
+            wi++
+            continue
+        end
         mut sf := src.New()
         if not src.Load(path, sf):
             wi++
@@ -157,4 +183,90 @@ func ll_gather_links(
         at.FreeAst(aa)
         wi++
     end
+end
+
+func ll_take_input(path: str, pending &: Vector<str>):
+    real := os.RealPath(path)
+    mut i := pending.Len() - 1
+    until i >= 0:
+        if str.Equals(pending.Get(i), real):
+            _gone := pending.RemoveAt(i)
+        end
+        i--
+    end
+end
+
+func extra_inputs_included(opt &: Dr): bool:
+    pack := lp.Load(opt.lang)
+    if pack == lp.LP_NONE:
+        ret false
+    end
+    sm.SetStdlibRoot(opt.stdlib_path)
+    sm.SetProjectRootFrom(opt.input)
+    defer sm.UnpinProjectRoot()
+    mut pending := Vector {} as Vector<str>
+    defer pending.Free()
+    each own in opt.inputs:
+        real := os.RealPath(own)
+        if str.Len(real) == 0:
+            ret false
+        end
+        pending.Push(real)
+    end
+    mut work := Vector {} as Vector<str>
+    defer work.Free()
+    work.Push(opt.input)
+    ll_enqueue_pkg_siblings(opt.input, work)
+    roots := work.Len()
+    ll_take_input(opt.input, pending)
+    repeat roots - 1 in si:
+        sibling := os.RealPath(work.Get(si + 1))
+        repeat pending.Len() in pi:
+            if str.Equals(pending.Get(pi), sibling):
+                ret false
+            end
+        end
+    end
+    std_dir := pth.PathJoin(sm.GetStdlibRoot(), "std")
+    lgr := lg.New(lg.LOG_OFF, false)
+    mut has_entry := str.Len(opt.lib_kind) > 0
+    mut wi := 0
+    until wi < work.Len() and (pending.Len() > 0 or (wi < roots and not has_entry)):
+        path := work.Get(wi)
+        wi++
+        mut sf := src.New()
+        if not src.Load(path, sf):
+            continue
+        end
+        mp := lx.Detect(sf, pack)
+        mut toks := tok.StreamNew(path)
+        lok := lx.Run(lgr, mp, sf, toks)
+        mut a := at.NewAst()
+        mut prog := 0
+        pok := ps.Run(lgr, toks, a, prog)
+        tok.StreamFree(toks)
+        mut table := cc.TableBuild(opt.llvm_target, opt.defines)
+        cc.TableSetPack(table, mp)
+        _ck := cc.PruneProgram(a, lgr, path, table, prog)
+        if not lok or not pok:
+            at.FreeAst(a)
+            ret not str.Equals(opt.backend, "auto")
+        end
+        if wi <= roots and program_has_func(a, prog, lp.Entry(mp)):
+            has_entry = true
+        end
+        mut paths := Vector {} as Vector<str>
+        ll_import_paths(
+            a, prog, dir_of(path), lp.Code(mp), paths
+        )
+        each ipath in paths:
+            ll_take_input(ipath, pending)
+            if not pkg_path_under(ipath, std_dir):
+                ll_enqueue_file(ipath, work)
+            end
+        end
+        paths.Free()
+        at.FreeAst(a)
+    end
+    ret has_entry and pending.Len() == 0
 end

@@ -37,6 +37,57 @@ func front_defs(opt &: Dr, defs &: Vector<str>):
     end
 end
 
+func merge_pkg_files(
+    lgr &: lg.Logger,
+    a &: at.Ast,
+    table: cc.Table,
+    modpack: lp.Langpack,
+    path: str,
+    prog: int,
+    lok &: bool,
+    pok &: bool,
+    all_ok &: bool,
+    failed_files &: Vector<str>
+):
+    mut pfiles := sm.PackageFiles(path)
+    defer pfiles.Free()
+    mut pi := 1
+    until pi < pfiles.Len():
+        ppath := pfiles.Get(pi)
+        pi++
+        mut psf := src.New()
+        if not src.Load(ppath, psf):
+            lg.Log(
+                lgr,
+                lg.PH_DRIVER,
+                lg.LOG_ERROR,
+                co.Format2(
+                    i18.Tr("cannot read source file '%s': %s"),
+                    co.ArgStr(ppath),
+                    co.ArgStr(i18.Tr(src.ReadError()))
+                )
+            )
+            all_ok = false
+            failed_files.Push(ppath)
+            continue
+        end
+        lg.AddDiagSource(lgr, ppath, psf.text, psf.len)
+        mut ptoks := tok.StreamNew(ppath)
+        if not lx.Run(lgr, modpack, psf, ptoks):
+            lok = false
+        end
+        mut pprog := 0
+        if not ps.Run(lgr, ptoks, a, pprog):
+            pok = false
+        end
+        tok.StreamFree(ptoks)
+        if not cc.PruneProgram(a, lgr, ppath, table, pprog):
+            pok = false
+        end
+        sm.MergeProgram(a, prog, pprog)
+    end
+end
+
 func front_module(
     opt &: Dr,
     lgr &: lg.Logger,
@@ -45,7 +96,6 @@ func front_module(
     pack: lp.Langpack,
     defs: Vector<str>,
     path: str,
-    siblings: bool,
     failed_files &: Vector<str>,
     all_ok &: bool,
     fm &: FrontModule
@@ -97,45 +147,7 @@ func front_module(
         sm.AdoptUnitPackage(a, prog, path)
     end
 
-    if siblings:
-        mut pfiles := sm.PackageFiles(path)
-        mut pi := 1
-        until pi < pfiles.Len():
-            ppath := pfiles.Get(pi)
-            mut psf := src.New()
-            if src.Load(ppath, psf):
-                lg.AddDiagSource(lgr, ppath, psf.text, psf.len)
-                mut ptoks := tok.StreamNew(ppath)
-                if not lx.Run(lgr, modpack, psf, ptoks):
-                    lok = false
-                end
-                mut pprog := 0
-                if not ps.Run(lgr, ptoks, a, pprog):
-                    pok = false
-                end
-                tok.StreamFree(ptoks)
-                if not cc.PruneProgram(a, lgr, ppath, table, pprog):
-                    pok = false
-                end
-                sm.MergeProgram(a, prog, pprog)
-            else:
-                lg.Log(
-                    lgr,
-                    lg.PH_DRIVER,
-                    lg.LOG_ERROR,
-                    co.Format2(
-                        i18.Tr("cannot read source file '%s': %s"),
-                        co.ArgStr(ppath),
-                        co.ArgStr(i18.Tr(src.ReadError()))
-                    )
-                )
-                all_ok = false
-                failed_files.Push(ppath)
-            end
-            pi++
-        end
-        pfiles.Free()
-    end
+    merge_pkg_files(lgr, a, table, modpack, path, prog, lok, pok, all_ok, failed_files)
 
     expand_before := lo.ExpandErrors()
     if opt.ssr_server:
@@ -215,7 +227,9 @@ func front_claims(lgr: lg.Logger, w_pkg: Vector<str>, w_module: Vector<str>, w_p
 end
 
 func check_uses_c_path(opt &: Dr): bool:
-    if str.Len(opt.lib_kind) > 0 and not str.Equals(opt.backend, "c"):
+    if str.Len(opt.lib_kind) > 0 and not str.Equals(
+        opt.backend, "c"
+    ) and not native_auto_wanted(opt):
         ret not (str.Equals(opt.backend, "llvm") or str.Equals(
             opt.backend, "native"
         ) or (str.Len(opt.llvm_target) > 0 and not opt.cc_explicit))
@@ -226,7 +240,7 @@ func check_uses_c_path(opt &: Dr): bool:
     if str.Len(opt.llvm_target) > 0 or str.Equals(opt.backend, "native"):
         ret false
     end
-    if str.Equals(opt.backend, "auto") and native_by_default():
+    if native_auto_wanted(opt):
         ret false
     end
     ret not use_llvm_backend(opt)
@@ -333,7 +347,7 @@ func check_modules(opt &: Dr, lgr &: lg.Logger, pack: lp.Langpack): int:
     repeat work.Len() in wi:
         path := work.Get(wi)
         mut fm := FrontModule {}
-        if front_module(opt, lgr, s, a, pack, defs, path, c_path, failed_files, all_ok, fm):
+        if front_module(opt, lgr, s, a, pack, defs, path, failed_files, all_ok, fm):
             prog_n := at.Get(a, fm.prog)
             modentry := lp.Entry(fm.pack)
             if wi == 0:

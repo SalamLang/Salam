@@ -13,8 +13,8 @@
 
 | Requirement                 | Notes                                                                                                                                                                                                            |
 | --------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| A Salam release             | The installer below. The Linux, macOS and Windows x86-64 releases have LLVM linked in and compile with it by default; the Windows on Arm release uses the native backend                                         |
-| A C compiler (sometimes)    | Only for the C backend (`--backend=c`, or a compiler without LLVM): [tcc](https://bellard.org/tcc/) (bundled on Windows), [gcc](https://gcc.gnu.org/) or [clang](https://clang.llvm.org/)                        |
+| A Salam release             | The installer below. On x86-64 and AArch64 Linux, Windows and macOS the native backend is the default; Linux, macOS and Windows x86-64 releases also have LLVM linked in                                         |
+| A C compiler (sometimes)    | Only for the C backend (`--backend=c`, or when no other backend can build): [tcc](https://bellard.org/tcc/) (bundled on Windows), [gcc](https://gcc.gnu.org/) or [clang](https://clang.llvm.org/)                |
 | The system C toolchain      | Linux and macOS, to link programs: `apt install gcc libc6-dev` (Debian, Ubuntu), `dnf install gcc glibc-devel` (Fedora), `pacman -S gcc` (Arch), `apk add build-base` (Alpine), `xcode-select --install` (macOS) |
 | [Git](https://git-scm.com/) | To clone the repository                                                                                                                                                                                          |
 
@@ -60,20 +60,19 @@ installer script itself on the first line above, which is fetched from
 raw.githubusercontent.com. Where that is blocked too, fetch
 `https://cdn.salamlang.ir/install.sh` (or `install.ps1`) instead.
 
-**Windows** (PowerShell):
+**Windows** (Command Prompt or PowerShell, the same line works in both):
 
-```powershell
-irm https://raw.githubusercontent.com/SalamLang/Salam/refs/heads/main/install.ps1 -OutFile "$env:TEMP\salam-install.ps1"; powershell -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\salam-install.ps1"
+```bat
+powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/SalamLang/Salam/refs/heads/main/install.ps1 | iex"
 ```
 
 Getting `Could not create SSL/TLS secure channel` from that `irm` call? That
 happens when PowerShell's default protocol list doesn't include TLS 1.2,
 which is common on older Windows Server builds even though the OS itself
-supports it. Enable it for the session first, then retry:
+supports it. Enable it as part of the command:
 
-```powershell
-[Net.ServicePointManager]::SecurityProtocol = 3072 -bor [Net.ServicePointManager]::SecurityProtocol
-irm https://raw.githubusercontent.com/SalamLang/Salam/refs/heads/main/install.ps1 -OutFile "$env:TEMP\salam-install.ps1"; powershell -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\salam-install.ps1"
+```bat
+powershell -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol = 3072; irm https://raw.githubusercontent.com/SalamLang/Salam/refs/heads/main/install.ps1 | iex"
 ```
 
 If that still fails, use the `cmd.exe` installer below instead - `curl.exe`
@@ -94,7 +93,13 @@ installs somewhere else, `--version X.Y.Z` picks an exact release, and
 (Linux, macOS and the BSDs use `install.sh`, and the error prints the command), and
 `--platform` names the exact release file (`windows-x86_64`, `windows-i686`,
 `windows-arm64`). `SALAM_OS`, `SALAM_ARCH` and `SALAM_PLATFORM` do the same for the
-piped form, for example `$env:SALAM_ARCH = "i686"` before `irm ... | iex`.
+command above: set one first, with `$env:SALAM_ARCH = "i686"` in PowerShell or
+`set SALAM_ARCH=i686` in Command Prompt. Options go to the PowerShell installer
+like this:
+
+```bat
+powershell -NoProfile -ExecutionPolicy Bypass -Command "& ([scriptblock]::Create((irm https://raw.githubusercontent.com/SalamLang/Salam/refs/heads/main/install.ps1))) --arch i686"
+```
 
 On Windows 7 and 8, where `curl.exe` and `irm` do not exist yet, bootstrap
 with `certutil` instead:
@@ -283,7 +288,7 @@ salam build                 # build the project in the current directory
 salam build .               # same
 salam build ../myproject/   # build the project in ../myproject/
 salam run                   # build + run the project here
-salam exec                  # interpret the project here
+salam run --backend=vm    # interpret the project here
 ```
 
 - `<dir>/main.salam` must exist and define `main` (`ریشه` in Persian).
@@ -445,12 +450,13 @@ salam build --lib            # libNAME.so, libNAME.dylib, or NAME.dll + libNAME.
 salam build --lib=static     # libNAME.a
 ```
 
-Every backend builds libraries. The C backend is the default; `--backend=llvm`
-(or a `--target` build with no cross `--cc`) produces the object with LLVM and
-links it with `cc -shared` (or archives it for `--lib=static`).
-`--backend=native` links a shared library with the built-in linker, with no
-C compiler, for Linux (glibc and musl) and macOS targets; see "Shared
-libraries" in [docs/NATIVE_LINKER.md](NATIVE_LINKER.md). A Windows DLL
+Every backend builds libraries. The native backend is the default on the hosts
+and targets it covers: it links a shared library with the built-in linker, with
+no C compiler, for Linux (glibc and musl) and macOS targets (see "Shared
+libraries" in [docs/NATIVE_LINKER.md](NATIVE_LINKER.md)), and archives a
+static one with `ar` or `llvm-ar`. A library with `export_pub` in `salam.toml`,
+`--export` or `--link-object` is built with the C backend by default.
+`--backend=llvm` produces the object with LLVM and links it with `cc -shared`. A Windows DLL
 also gets `NAME.def` and, when `llvm-dlltool` is installed, an MSVC import
 library `NAME.lib`, next to the mingw `libNAME.dll.a`. With
 `--backend=native` and a Windows target the compiler's own linker writes the
@@ -470,12 +476,12 @@ opens no console window. `--subsystem=console` or `--subsystem=windows` picks
 the other kind for any program, on every backend and linker for MinGW targets.
 `salam run` keeps the console so you can read the output.
 
-A program built for Windows with `--backend=native` (or with
-`--linker=builtin`) can also carry an icon, an application manifest and version
-information:
+A program or DLL built for Windows can also carry an icon (`.ico` or `.png`),
+an application manifest and version information, with every backend and linker
+except the tcc C compiler, which warns instead:
 
 ```sh
-salam build app.salam --backend=native --target=x86_64-w64-windows-gnu \
+salam build app.salam --target=x86_64-w64-windows-gnu \
     --subsystem=windows --icon=app.ico --manifest=app.manifest \
     --version-info=version=1.2.0 --version-info=company="Example Ltd"
 ```
@@ -492,6 +498,11 @@ manifest = "app.manifest"
 description = "Salam demo"
 company = "Example Ltd"
 ```
+
+A project build takes the version, product name, description, company,
+copyright and icon from `[app]` when `[windows]` does not set them. `--sign`
+signs the result; see [DESKTOP.md](DESKTOP.md#signing) and
+[PROJECT_FILE.md](PROJECT_FILE.md).
 
 The compiler writes the resources itself, so no `windres` is needed. A GUI
 program still starts in `main`. Started from a terminal it prints nothing
@@ -561,6 +572,7 @@ pub component Counter:
     title = "Counter"
     n := 0
     heading:
+        size = 1
         content = "Counter"
     end
     button:

@@ -1,0 +1,126 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+import ftpd
+import ftp
+import net.tcp
+import fs.dir
+import tls
+import mem
+
+const root := "salam_ftpd_idle_root"
+
+mut server := ftpd.Server {}
+
+func serving():
+    ftpd.Serve(server)
+end
+
+func hear(c: tcp.Conn): str:
+    got := tcp.Read(c, 512)
+    code := got.Substr(0, 3)
+    mem.Free(got as void*)
+    ret code
+end
+
+func say(c: tcp.Conn, command: str): str:
+    tcp.Write(c, command)
+    ret hear(c)
+end
+
+func served(port: int): bool:
+    mut c := ftp.DialTimeout("127.0.0.1", port, 5000)
+    ok := ftp.Ok(c) and ftp.Login(c, "u", "p")
+    ftp.Quit(c)
+    ftp.FreeClient(c)
+    ret ok
+end
+
+func silent(port: int):
+    c := tcp.Dial("127.0.0.1", port)
+    tcp.SetReadDeadline(c, 5000)
+    greeting := hear(c)
+    println "silent greeted:", greeting
+    println "next client served:", served(port)
+    tcp.Close(c)
+    mem.Free(greeting as void*)
+end
+
+func stalled_data(port: int):
+    c := tcp.Dial("127.0.0.1", port)
+    tcp.SetReadDeadline(c, 5000)
+    a := hear(c)
+    b := say(c, "USER u\r\n")
+    d := say(c, "PASS p\r\n")
+    e := say(c, "EPSV\r\n")
+    f := say(c, "LIST\r\n")
+    g := hear(c)
+    println "no data connection:", a, b, d, e, f, g
+    tcp.Close(c)
+    mem.Free(a as void*)
+    mem.Free(b as void*)
+    mem.Free(d as void*)
+    mem.Free(e as void*)
+    mem.Free(f as void*)
+    mem.Free(g as void*)
+end
+
+func bad_handshake(port: int):
+    c := tcp.Dial("127.0.0.1", port)
+    tcp.SetReadDeadline(c, 5000)
+    a := hear(c)
+    b := say(c, "AUTH TLS\r\n")
+    tcp.Write(c, "this is not a client hello\r\n")
+    println "bad handshake:", a, b
+    println "next client served:", served(port)
+    tcp.Close(c)
+    mem.Free(a as void*)
+    mem.Free(b as void*)
+end
+
+func silent_secure(port: int):
+    mut c := ftp.DialTimeout("127.0.0.1", port, 5000)
+    mut cfg := tls.NewConfig("localhost")
+    cfg.insecure_skip_verify = true
+    println "secure upgrade:", ftp.AuthTLSWith(c, cfg)
+    println "next client served:", served(port)
+    ftp.Quit(c)
+    ftp.FreeClient(c)
+end
+
+func main:
+    dir.RemoveAll(root)
+    dir.MkdirAll(root)
+    mut cfg := ftpd.NewConfig()
+    cfg.host = "127.0.0.1"
+    cfg.port = 0
+    cfg.root = root
+    cfg.user = "u"
+    cfg.password = "p"
+    cfg.passive_start = 0
+    cfg.passive_end = 0
+    cfg.tls_enabled = true
+    cfg.cert_file = "tests/fixtures/ssl/server.crt"
+    cfg.key_file = "tests/fixtures/ssl/server.key"
+    cfg.idle_timeout_ms = 500
+    server = ftpd.New(cfg)
+    println "listening:", ftpd.Listen(server)
+    worker := spawn(serving)
+    silent(ftpd.Port(server))
+    stalled_data(ftpd.Port(server))
+    bad_handshake(ftpd.Port(server))
+    silent_secure(ftpd.Port(server))
+    ftpd.Close(server)
+    join(worker)
+    dir.RemoveAll(root)
+end

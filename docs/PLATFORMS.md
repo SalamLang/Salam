@@ -11,16 +11,32 @@ produces binaries for them.
   - The **C backend** (`--backend=c`) emits standard C and lets the system C
     compiler resolve pointer and `size_t` width, so it is correct on 32-bit
     by construction.
-  - The **LLVM backend** (`--backend=llvm`, and the default when the compiler
-    has LLVM linked in) is pointer-width aware and emits 32-bit IR for a
+  - The **LLVM backend** (`--backend=llvm`) is pointer-width aware and emits 32-bit IR for a
     32-bit `--target` (see below). The Linux i686 and armhf release compilers
-    have LLVM linked in. They cannot run `salam llvm --jit`, because they are
-    statically linked.
+    have LLVM linked in. They are statically linked, so under
+    `salam llvm --jit` a program can call only the C and GCC runtime libraries
+    linked into the compiler.
   - The **native backend** (`--backend=native`) writes i686 and 32-bit ARM
     machine code itself, as well as x86-64, AArch64 and RISC-V 64.
 
-With no `--backend`, a compiler picks native on a Windows on Arm host, LLVM
-when it has LLVM linked in, and C otherwise.
+With no `--backend`, a compiler on an x86-64 or AArch64 Linux, Windows or
+macOS host uses the native backend and its built-in linker. It uses LLVM (when
+LLVM is linked in) or C instead on other hosts, for targets the native backend
+does not cover (including `arm-linux-*` triples, whose LLVM baseline is ARMv6
+while the native backend needs ARMv7-A; name an `armv7` triple or pass
+`--backend=native`), with `--asan`, `--lto`, `-O<n>`, `--emit-c`, `--cc`,
+several input files that the first one does not all include, `--export` of the
+entry function, a library with `export_pub`, `--export` or `--link-object`,
+(with LLVM linked in) a `--release` native page app, and when the native
+backend cannot build a program.
+
+Several input files stay on the native backend when the first one defines the
+entry function and includes or imports every other one, directly or through
+another file; `--backend=llvm` builds those too. Files of one package are not
+listed separately: name the entry file or the directory. `--entry` and
+`--linker-script` only apply to freestanding targets (see
+[FREESTANDING.md](FREESTANDING.md)); on other targets they are ignored with a
+warning.
 
 ## 🔢 Can a 32-bit machine use `i64` and `f64`? - Yes.
 
@@ -136,8 +152,8 @@ the RISC-V `virt` board in `tests/kernel/riscv64/`.
 | `build-windows`       | `windows-2022`, `windows-2025`, `windows-2025-vs2026`    | `windows-x86_64` archives, `salam-windows.exe`    | Embedded static LLVM + LLD and sysroots, plus a bundled tcc for the C backend                      |
 | `build-windows-i686`  | `ubuntu-24.04`, cross-compiled with llvm-mingw           | `windows-i686` archives, `salam-windows-i686.exe` | Embedded LLVM + LLD when that cross build succeeds, otherwise built without it; bundled 32-bit tcc |
 | `build-windows-arm64` | `ubuntu-24.04`, cross-compiled with llvm-mingw           | `windows-arm64` archives                          | Embedded static LLVM + LLD; native backend by default (no tcc)                                     |
-| `build-linux-i686`    | `ubuntu-24.04`, cross-compiled with a musl GCC toolchain | `linux-i686` archives, `salam-linux-i686`         | Embedded static LLVM + LLD and sysroots; statically linked, so no JIT                              |
-| `build-linux-armhf`   | `ubuntu-24.04`, cross-compiled with a musl GCC toolchain | `linux-armhf` archives, `salam-linux-armhf`       | Embedded static LLVM + LLD and sysroots; statically linked, so no JIT                              |
+| `build-linux-i686`    | `ubuntu-24.04`, cross-compiled with a musl GCC toolchain | `linux-i686` archives, `salam-linux-i686`         | Embedded static LLVM + LLD and sysroots; statically linked, JIT sees only the C and GCC libraries  |
+| `build-linux-armhf`   | `ubuntu-24.04`, cross-compiled with a musl GCC toolchain | `linux-armhf` archives, `salam-linux-armhf`       | Embedded static LLVM + LLD and sysroots; statically linked, JIT sees only the C and GCC libraries  |
 | `build-linux-aarch64` | `ubuntu-24.04-arm`                                       | `linux-aarch64` archives, `salam-linux-aarch64`   | Embedded LLVM + LLD                                                                                |
 
 "Archives" means `salam-<version>-<name>.zip` and `.tar.gz`, each with
@@ -171,11 +187,16 @@ The release also carries the standard library on its own
   The result is a static binary that carries the sysroots for its own musl
   target, `x86_64-linux-musl`, `x86_64-w64-windows-gnu` and `wasm32-wasi`.
   A native build links with the system gcc or clang, and `--target=` builds
-  for those four need nothing installed. `salam llvm --jit` does not work,
-  because a static musl binary cannot look up symbols at runtime. armhf needs
-  ARMv6 with a hardware FPU. The job fails, and ships nothing, if LLVM cannot
-  be built or fails its smoke tests (`tools/bash/smoke-linux32.sh`); armhf
-  runs them under QEMU.
+  for those four need nothing installed. A static musl binary cannot look up
+  symbols at runtime, so `salam llvm --jit` resolves them from a table made at
+  build time out of the toolchain's `libc.a`, `libgcc.a`, `libatomic.a` where
+  the toolchain has it and, on armhf, `libgcc_eh.a`; split-stack objects and
+  names containing a dot are left out. armhf needs ARMv6 with a hardware FPU.
+  The job fails, and uploads nothing, if LLVM cannot be built or fails its
+  smoke tests (`tools/bash/smoke-linux32.sh`); armhf runs them under QEMU.
+  The job is `continue-on-error`, so the run itself stays green and reports an
+  error annotation; a stable release is then stopped by the missing-files check,
+  while a nightly is published without that architecture.
 - **Linux musl** is a fully static C-backend build, so it runs on any x86-64
   Linux, including ones with an older glibc than the flagship build needs.
 - **Windows i686** cross-builds a static LLVM + LLD for `i686-w64-mingw32`
@@ -184,7 +205,7 @@ The release also carries the standard library on its own
   32-bit tcc.
 - **Windows on Arm** cross-builds a static LLVM + LLD for
   `aarch64-w64-mingw32` (cached) and embeds it. There is no fallback: if that
-  build fails, no bundle ships. With no `--backend` it still uses the native
+  build fails, no bundle ships. With no `--backend` it uses the native
   backend and the built-in linker; `--backend=llvm`, `salam llvm --exec` and
   `salam llvm --jit` use the embedded LLVM. Both link against the aarch64
   runtime files packed next to `salam.exe`. It ships no tcc.

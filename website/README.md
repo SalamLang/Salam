@@ -108,7 +108,18 @@ whatever the page direction.
 
 Each file in `content/<lang>/learn/` is one lesson, published at
 `/learn/<name>/` (the file `07-loops.txt` becomes `/learn/loops/`; the number
-only sets the order). A lesson defines `lesson.part`, `lesson.title`,
+only sets the order). Lessons about the page language have names that start
+with `layout-` and live under `/learn/layout/`. After that prefix, `page-`,
+`style-`, `events-` and `design-` open one more level, so
+`34-layout-style-text.txt` becomes `/learn/layout/style/text/` and
+`40-layout-state.txt` becomes `/learn/layout/state/`. Each lesson has a `.txt`
+file for this generator and a `.md` file of the same name for the app.
+
+When a lesson changes its address, add the old and the new one to
+`content/moved.tsv` and to the address maps in `deploy/nginx/`, which answer
+the old address with a permanent redirect. The generator also writes a redirect
+page at every old address, for the time before nginx is updated. A lesson
+defines `lesson.part`, `lesson.title`,
 `lesson.summary`, `lesson.seo_title`, `lesson.description`, `lesson.lead` and a
 `lesson.body` block. The body is HTML: every `<h2 id="...">` becomes an entry
 in the lesson's contents list, and `{{example.name}}` inserts a checked
@@ -127,7 +138,7 @@ is taken from `SALAM`, which `build.sh` always exports.
 
 ### Reference snippets
 
-The web lessons (`page-*`, `css-*`, `events-*`) end with a reference of every
+The web lessons (under `/learn/layout/`: `page`, `style` and `events`) end with a reference of every
 element, attribute, CSS property and event. Each row has a short example in an
 element with `class="snip"` (`<code class="snip">` in a table cell,
 `<pre class="code snip">` for a block). `tools/salam/check-snippets.salam` compiles all of
@@ -197,32 +208,12 @@ and so on), so the same design works in both directions.
 ## Deploy
 
 `.github/workflows/website-deploy.yml` builds on every pull request that
-touches the site. On `main` it also uploads `dist/fa` to `SSH_PATH_SITE` on the
-server through `.github/actions/deploy-ssh`, using the `SSH_*` secrets.
-
-To publish both languages by hand, run `sh website/deploy.sh`. It exports the
-commit into a temporary directory, builds `fa` and `en` (the English tree with
-`site.base = /en`), mirrors the result to `/hosts/salamlang.ir` and
-`/hosts/salamlang.ir-en`, adds the `/en/` nginx location when the server lacks
-it, and checks that both URLs answer. `--ref` publishes another commit,
-`--dry-run` stops after the build, `--skip-checks` publishes the pages a failing
-content gate would otherwise hold back, and the host and credentials come from
-the environment or `website/.deploy.env` (git-ignored).
+touches the site. On `main` it publishes the server rendered app in
+`website/app/` for both languages; see [deploy/README.md](deploy/README.md).
+The pages this generator writes are the fallback of that app.
 
 The site is served from `www.salamlang.ir`; the bare `salamlang.ir` redirects
-there. On the server, nginx needs a `www` block rooted at the deploy folder and
-a redirect for the bare domain, for example:
-
-```nginx
-server { listen 80; server_name salamlang.ir; return 301 https://www.salamlang.ir$request_uri; }
-server {
-    listen 80;
-    server_name www.salamlang.ir;
-    root /hosts/salamlang.ir;
-    error_page 404 /404.html;
-    location / { try_files $uri $uri/ =404; }
-    location /assets/ { add_header Cache-Control "public, max-age=2592000"; }
-}
-```
+there, and English is at `en.salamlang.ir`. The nginx configuration is in
+`deploy/nginx/`.
 
 CSS and JS URLs carry a content hash (`?v=...`), so long caching is safe.

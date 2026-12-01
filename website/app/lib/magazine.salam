@@ -1,0 +1,515 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package magazine
+
+import calendar
+import fs.dir
+import io
+import str
+import sync
+import encoding.markdown
+
+include words "words.salam"
+include highlight "highlight.salam"
+include scrap "scrap.salam"
+
+mut CACHE_LOCK := sync.NewMutex()
+mut INDEXES := HashMap {} as HashMap<str, Index>
+mut ARTICLES := HashMap {} as HashMap<str, Article>
+mut POSTS := Vector {} as Vector<Summary>
+mut PATHS := HashMap {} as HashMap<str, str>
+
+pub struct Summary:
+    pub slug: str = ""
+    pub href: str = ""
+    pub title: str = ""
+    pub summary: str = ""
+    pub category: str = ""
+    pub date: str = ""
+    pub image: str = ""
+    pub image_alt: str = ""
+end
+
+pub struct Group:
+    pub id: str = ""
+    pub title: str = ""
+    pub lead: str = ""
+    pub count: str = ""
+    pub posts: Vector<Summary> = Vector {} as Vector<Summary>
+end
+
+pub struct Index:
+    pub title: str = ""
+    pub description: str = ""
+    pub eyebrow: str = ""
+    pub heading: str = ""
+    pub lead: str = ""
+    pub more: str = ""
+    pub feed: str = ""
+    pub categories_label: str = ""
+    pub featured_title: str = ""
+    pub featured: Vector<Summary> = Vector {} as Vector<Summary>
+    pub groups: Vector<Group> = Vector {} as Vector<Group>
+end
+
+pub struct Cell:
+    pub spans: Vector<markdown.Span> = Vector {} as Vector<markdown.Span>
+end
+
+pub struct Row:
+    pub anchor: str = ""
+    pub header: bool = false
+    pub cells: Vector<Cell> = Vector {} as Vector<Cell>
+end
+
+pub struct Piece:
+    pub key: int = 0
+    pub kind: str = ""
+    pub level: int = 0
+    pub anchor: str = ""
+    pub text: str = ""
+    pub language: str = ""
+    pub marker: str = ""
+    pub indent: int = 0
+    pub quoted: bool = false
+    pub note: bool = false
+    pub first: bool = false
+    pub last: bool = false
+    pub side: str = ""
+    pub name: str = ""
+    pub output: str = ""
+    pub output_label: str = ""
+    pub preview: str = ""
+    pub preview_label: str = ""
+    pub preview_height: int = 0
+    pub preview_floor: int = 56
+    pub copy_label: str = ""
+    pub copied_label: str = ""
+    pub tokens: Vector<highlight.Token> = Vector {} as Vector<highlight.Token>
+    pub spans: Vector<markdown.Span> = Vector {} as Vector<markdown.Span>
+    pub rows: Vector<Row> = Vector {} as Vector<Row>
+end
+
+pub struct Article:
+    pub found: bool = false
+    pub title: str = ""
+    pub description: str = ""
+    pub summary: str = ""
+    pub category: str = ""
+    pub date: str = ""
+    pub author: str = ""
+    pub home_label: str = ""
+    pub magazine_label: str = ""
+    pub toc_title: str = ""
+    pub toc: Vector<Summary> = Vector {} as Vector<Summary>
+    pub pieces: Vector<Piece> = Vector {} as Vector<Piece>
+    pub related_title: str = ""
+    pub related: Vector<Summary> = Vector {} as Vector<Summary>
+    pub category_href: str = ""
+    pub meta: str = ""
+    pub image: str = ""
+    pub image_alt: str = ""
+    pub more: str = ""
+    pub breadcrumb_label: str = ""
+    pub cta_title: str = ""
+    pub cta_text: str = ""
+    pub cta_learn: str = ""
+    pub cta_editor: str = ""
+    pub cta_editor_href: str = ""
+    pub cta_install: str = ""
+    pub missing_heading: str = ""
+    pub missing_text: str = ""
+end
+
+struct List:
+    pub marker: bool = false
+    pub depth: int = 0
+    pub next: int = 1
+end
+
+func T(key: str): str:
+    ret words.Get(key)
+end
+
+func blog_folder(root: str): str:
+    ret root + "/blog"
+end
+
+func slug_of(name: str): str:
+    base := str.TrimSuffix(name, ".md")
+    at := base.Find("-")
+    ret at < 0 ? str.Clone(base) : base.Substr(at + 1, base.Len() - at - 1)
+end
+
+func value_at(source: str, from: int): str:
+    stop := str.IndexFrom(source, "\n", from)
+    end_at := stop < 0 ? source.Len() : stop
+    line := source.Substr(from, end_at - from)
+    trimmed := str.Trim(line)
+    ret str.Clone(trimmed)
+end
+
+func head_value(source: str, key: str): str:
+    mark := key + ": "
+    if str.StartsWith(source, mark):
+        ret value_at(source, mark.Len())
+    end
+    line := "\n" + mark
+    at := str.IndexFrom(source, line, 0)
+    ret at < 0 ? "" : value_at(source, at + line.Len())
+end
+
+func summary_of(source: str, slug: str): Summary:
+    ret Summary {
+        slug = str.Clone(slug),
+        href = "/blog/" + slug + "/",
+        title = head_value(source, "title"),
+        summary = head_value(source, "summary"),
+        category = head_value(source, "category"),
+        date = head_value(source, "date"),
+        image = head_value(source, "image"),
+        image_alt = head_value(source, "image_alt")
+    }
+end
+
+func read_post(folder: str, name: str):
+    path := folder + "/" + name
+    source := io.ReadFile(path)
+    slug := slug_of(name)
+    if not PATHS.Has(slug):
+        PATHS.Put(str.Clone(slug), str.Clone(path))
+    end
+    POSTS.Push(summary_of(source, slug))
+    scrap.Text(source)
+end
+
+func read_posts(root: str):
+    if POSTS.Len() > 0:
+        ret
+    end
+    folder := blog_folder(root)
+    names := dir.ListFiles(folder)
+    each name in names:
+        if str.EndsWith(name, ".md"):
+            read_post(folder, name)
+        end
+    end
+end
+
+func is_list(lists: Vector<List>, depth: int): int:
+    mut found := -1
+    repeat lists.Len() in i:
+        if lists.Get(i).depth < depth:
+            found = i
+        end
+    end
+    ret found
+end
+
+func soften(spans: Vector<markdown.Span>):
+    repeat spans.Len() in i:
+        mut span := spans.Get(i)
+        if span.emph:
+            span.kind = "soft"
+            spans.Set(i, span)
+        end
+    end
+end
+
+func two(text: str, at: int): int:
+    mut n := 0
+    each cp in str.CodePoints(text.Substr(at, 2)):
+        n = n * 10 + cp - 48
+    end
+    ret n
+end
+
+func shown_date(iso: str): str:
+    if iso.Len() < 10:
+        ret str.Clone(iso)
+    end
+    g := calendar.GregorianDate {
+        year = two(iso, 0) * 100 + two(iso, 2), month = two(iso, 5), day = two(iso, 8)
+    }
+    if T("site.lang") == "fa":
+        ret str.ToPersianDigits(calendar.FormatJalaliLongFa(calendar.GregorianToJalali(g)))
+    end
+    ret calendar.FormatGregorianLongEn(g)
+end
+
+func reading_time(source: str): str:
+    words_read := str.Fields(source).Len()
+    minutes := (words_read + 199) / 200
+    count := str.FromInt((minutes < 1 ? 1 : minutes) as i64)
+    ret (T("site.lang") == "fa" ? str.ToPersianDigits(count) : count) + " " + T("blog.minutes")
+end
+
+func category_label(category: str): str:
+    ret T("blog.cat." + category)
+end
+
+func fill(slug: str, article &: Article):
+    path := PATHS.Get(slug)
+    source := io.ReadFile(path)
+    blocks := markdown.ToBlocks(source)
+    article.found = true
+    article.title = head_value(source, "title")
+    article.description = head_value(source, "description")
+    article.summary = head_value(source, "summary")
+    article.category = category_label(head_value(source, "category"))
+    article.date = head_value(source, "date")
+    article.category_href = "/blog/#" + head_value(source, "category")
+    article.meta = article.author + " · " + shown_date(article.date) + " · " + reading_time(source)
+    article.image = head_value(source, "image")
+    article.image_alt = head_value(source, "image_alt")
+    article.more = T("blog.read_more")
+    article.breadcrumb_label = T("learn.breadcrumb")
+    article.cta_title = T("blog.cta_title")
+    article.cta_text = T("blog.cta_text")
+    article.cta_learn = T("blog.cta_learn")
+    article.cta_editor = T("home.cta_editor")
+    article.cta_editor_href = T("link.editor")
+    article.cta_install = T("nav.install")
+    article.pieces = PiecesOf(blocks)
+    each block in blocks:
+        if block.kind == "heading" and block.level == 2:
+            article.toc.Push(
+                Summary { href = "#" + block.id, title = str.Clone(block.text) }
+            )
+        end
+    end
+    wanted := head_value(source, "category")
+    each post in POSTS:
+        if post.category == wanted and post.slug != slug and article.related.Len() < 3:
+            mut near := post
+            near.category = article.category
+            article.related.Push(near)
+        end
+    end
+    each block in blocks:
+        scrap.Text(block.text)
+    end
+    blocks.Free()
+end
+
+pub func CodePiece(key: int, code: str, language: str): Piece:
+    mut piece := Piece {
+        key = key,
+        kind = "code",
+        text = str.Clone(code),
+        language = str.Clone(language),
+        copy_label = T("code.copy"),
+        copied_label = T("code.copied")
+    }
+    piece.side = highlight.RightToLeft(code) ? "rtl" : "ltr"
+    if language == "salam":
+        piece.tokens = highlight.Tokens(code)
+    end
+    ret piece
+end
+
+pub func MarkQuotes(pieces &: Vector<Piece>):
+    repeat pieces.Len() in i:
+        mut piece := pieces.Get(i)
+        if piece.quoted:
+            piece.first = i == 0 or not pieces.Get(i - 1).quoted
+            piece.last = i + 1 == pieces.Len() or not pieces.Get(i + 1).quoted
+            pieces.Set(i, piece)
+        end
+    end
+end
+
+pub func PiecesOf(blocks: Vector<markdown.Block>): Vector<Piece>:
+    mut out := Vector {} as Vector<Piece>
+    mut lists := Vector {} as Vector<List>
+    mut quote_depth := -1
+    mut note := false
+    mut marker := ""
+    mut indent := 0
+    mut table := -1
+    mut row := -1
+    each block in blocks:
+        until lists.Len() > 0 and lists.Get(lists.Len() - 1).depth >= block.depth:
+            _gone := lists.Pop()
+        end
+        if quote_depth >= 0 and block.depth <= quote_depth:
+            quote_depth = -1
+        end
+        kind := block.kind
+        if kind == "front_matter" or kind == "html":
+            continue
+        end
+        if kind == "quote" or kind == "alert":
+            quote_depth = block.depth
+            note = kind == "alert"
+            continue
+        end
+        if kind == "list":
+            lists.Push(
+                List {
+                    marker = block.ordered,
+                    depth = block.depth,
+                    next = block.number > 0 ? block.number : 1
+                }
+            )
+            continue
+        end
+        if kind == "item":
+            at := is_list(lists, block.depth)
+            marker = "•"
+            indent = lists.Len() - 1
+            if at >= 0:
+                mut holder := lists.Get(at)
+                if holder.marker:
+                    marker = str.FromInt(holder.next as i64) + "."
+                    holder.next++
+                    lists.Set(at, holder)
+                end
+            end
+            continue
+        end
+        if kind == "table":
+            out.Push(Piece { key = out.Len(), kind = "table" })
+            table = out.Len() - 1
+            continue
+        end
+        if kind == "row":
+            if table >= 0:
+                mut holder := out.Get(table)
+                holder.rows.Push(Row { header = block.header })
+                out.Set(table, holder)
+                row = holder.rows.Len() - 1
+            end
+            continue
+        end
+        if kind == "cell":
+            if table >= 0 and row >= 0:
+                mut holder := out.Get(table)
+                mut line := holder.rows.Get(row)
+                soften(block.spans)
+                line.cells.Push(Cell { spans = block.spans })
+                holder.rows.Set(row, line)
+                out.Set(table, holder)
+            end
+            continue
+        end
+        mut piece := Piece {
+            key = out.Len(),
+            kind = str.Clone(kind),
+            level = block.level,
+            anchor = str.Clone(block.id),
+            text = str.Clone(block.text),
+            language = str.Clone(block.language),
+            quoted = quote_depth >= 0,
+            note = quote_depth >= 0 and note,
+            spans = block.spans
+        }
+        if kind == "heading":
+            soften(piece.spans)
+        end
+        if kind == "code":
+            trimmed := str.TrimRight(block.text)
+            mut code := CodePiece(out.Len(), trimmed, block.language)
+            code.quoted = piece.quoted
+            code.note = piece.note
+            piece = code
+        end
+        if lists.Len() > 0:
+            piece.indent = lists.Len()
+            if marker.Len() > 0:
+                piece.marker = str.Clone(marker)
+                piece.indent = indent + 1
+                marker = ""
+            end
+        end
+        out.Push(piece)
+    end
+    MarkQuotes(out)
+    ret out
+end
+
+pub func LoadIndex(root: str): Index:
+    _l := sync.Lock(CACHE_LOCK)
+    defer sync.Unlock(CACHE_LOCK)
+    if INDEXES.Has(root):
+        ret INDEXES.Get(root)
+    end
+    words.Open(root)
+    mut index := Index {
+        title = T("blog.title"),
+        description = T("blog.description"),
+        eyebrow = T("blog.eyebrow"),
+        heading = T("blog.heading"),
+        lead = T("blog.lead"),
+        more = T("blog.read_more"),
+        feed = T("blog.feed_label"),
+        categories_label = T("blog.cats_label"),
+        featured_title = T("blog.featured_title")
+    }
+    read_posts(root)
+    categories := T("blog.categories")
+    each id in str.Split(categories, " "):
+        mut group := Group {
+            id = str.Clone(id), title = category_label(id), lead = T("blog.cat." + id + "_lead")
+        }
+        each post in POSTS:
+            if post.category == id:
+                mut listed := post
+                listed.category = group.title
+                group.posts.Push(listed)
+            end
+        end
+        group.count = str.FromInt(group.posts.Len() as i64)
+        index.groups.Push(group)
+    end
+    each slug in str.Split(T("blog.featured"), " "):
+        each group in index.groups:
+            each post in group.posts:
+                if post.slug == slug:
+                    mut shown := post
+                    shown.category = group.title
+                    index.featured.Push(shown)
+                end
+            end
+        end
+    end
+    INDEXES.Put(str.Clone(root), index)
+    ret index
+end
+
+pub func LoadArticle(root: str, slug: str): Article:
+    _l := sync.Lock(CACHE_LOCK)
+    defer sync.Unlock(CACHE_LOCK)
+    if ARTICLES.Has(slug):
+        ret ARTICLES.Get(slug)
+    end
+    words.Open(root)
+    mut article := Article {
+        home_label = T("nav.home"),
+        magazine_label = T("nav.blog"),
+        author = T("blog.by"),
+        toc_title = T("blog.toc"),
+        related_title = T("blog.related"),
+        missing_heading = T("404.heading"),
+        missing_text = T("404.text")
+    }
+    read_posts(root)
+    if not PATHS.Has(slug):
+        article.title = T("404.title")
+        ret article
+    end
+    fill(slug, article)
+    ARTICLES.Put(str.Clone(slug), article)
+    ret article
+end

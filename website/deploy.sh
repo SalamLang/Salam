@@ -133,12 +133,12 @@ ln -s "$root/website/.cache" "$work/website/.cache"
 # The English site is published under /en/ on the same host, which is the
 # sibling layout the generator already assumes for hreflang links.
 en_site=$work/website/content/en/site.txt
-sed -e 's|^site\.base = /Salam$|site.base = /en|' \
-    -e 's|^site\.url = https://salamlang\.github\.io/Salam$|site.url = https://www.salamlang.ir/en|' \
+sed -e 's|^site\.base =.*$|site.base = /en|' \
+    -e 's|^site\.url = .*$|site.url = https://www.salamlang.ir/en|' \
     "$en_site" >"$work/en-site.txt"
 mv "$work/en-site.txt" "$en_site"
 if ! grep -qx 'site.base = /en' "$en_site"; then
-    die "website/content/en/site.txt no longer sets 'site.base = /Salam'; update website/deploy.sh"
+    die "website/content/en/site.txt has no site.base line; update website/deploy.sh"
 fi
 
 skip_checks=${SITE_SKIP_CHECKS:-0}

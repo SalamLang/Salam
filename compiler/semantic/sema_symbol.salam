@@ -4,6 +4,8 @@ import str
 
 include co "../sal_core.salam"
 
+const SCOPE_INDEX_MIN := 16
+
 func scope_new(s &: Sema, kind: int, parent: int): int:
     mut sc := Scope { kind = kind }
     sc.parent = parent
@@ -34,8 +36,17 @@ end
 
 func scope_lookup_local(s &: Sema, sc: int, name: str): int:
     scv := s.scopes.Ref(sc)
+    n := scv.symbols.Len()
+    if n >= SCOPE_INDEX_MIN:
+        slot := scope_index(s, sc)
+        m := s.scx_maps.Ref(slot)
+        if m.Has(name):
+            ret m.Get(name)
+        end
+        ret 0
+    end
     first := co.ByteAt(name, 0)
-    repeat scv.symbols.Len() in i:
+    repeat n in i:
         id := scv.symbols.Get(i)
         other := s.syms.Ref(id).name
         if co.ByteAt(other, 0) == first and str.Equals(other, name):
@@ -43,6 +54,45 @@ func scope_lookup_local(s &: Sema, sc: int, name: str): int:
         end
     end
     ret 0
+end
+
+func scope_index(s &: Sema, sc: int): int:
+    until s.scx_slot.Len() <= sc:
+        s.scx_slot.Push(0)
+    end
+    mut slot := s.scx_slot.Get(sc) - 1
+    if slot < 0:
+        slot = s.scx_maps.Len()
+        s.scx_maps.Push(HashMap {} as HashMap<str, int>)
+        s.scx_seen.Push(0)
+        s.scx_slot.Set(sc, slot + 1)
+    end
+    n := s.scopes.Ref(sc).symbols.Len()
+    mut i := s.scx_seen.Get(slot)
+    if i < n:
+        until i < n:
+            id := s.scopes.Ref(sc).symbols.Get(i)
+            other := s.syms.Ref(id).name
+            if not s.scx_maps.Ref(slot).Has(other):
+                s.scx_maps.Ref(slot).Put(other, id)
+            end
+            i++
+        end
+        s.scx_seen.Set(slot, n)
+    end
+    ret slot
+end
+
+func scope_index_reset(s &: Sema):
+    repeat s.scx_slot.Len() in i:
+        s.scx_slot.Set(i, 0)
+    end
+    repeat s.scx_maps.Len() in j:
+        mut m := s.scx_maps.Get(j)
+        m.Free()
+    end
+    s.scx_maps.Clear()
+    s.scx_seen.Clear()
 end
 
 func scope_lookup_where(s &: Sema, sc: int, name: str, where &: int): int:
@@ -99,6 +149,12 @@ func scope_replace_local(s &: Sema, sc: int, sym: int):
         if str.Equals(sym_at(s, scv.symbols.Get(i)).name, name):
             scv.symbols.Set(i, sym)
             scope_put(s, sc, scv)
+            if sc < s.scx_slot.Len() and s.scx_slot.Get(sc) > 0:
+                m := s.scx_maps.Ref(s.scx_slot.Get(sc) - 1)
+                if m.Has(name):
+                    m.Put(name, sym)
+                end
+            end
             ret
         end
     end
@@ -177,10 +233,10 @@ func type_code(s &: Sema, t: int): str:
         ret "T"
     end
     if k == TY_PTR:
-        ret "P" + type_code(s, v.pointee)
+        ret co.Share("P" + type_code(s, v.pointee))
     end
     if k == TY_ARRAY:
-        ret "A" + v.length + type_code(s, v.elem)
+        ret co.Share("A" + v.length + type_code(s, v.elem))
     end
     ret "x"
 end
@@ -188,22 +244,26 @@ end
 func mangle_func(
     s &: Sema, struct_name: str, fn_name: str, param_types: Vector<int>
 ): str:
-    mut out := ""
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
     if str.Len(struct_name) > 0:
-        out = "S_" + struct_name + "_"
+        str.BufAppend(b, "S_")
+        str.BufAppend(b, struct_name)
+        str.BufAppend(b, "_")
     end
-    out = out + fn_name + "__"
+    str.BufAppend(b, fn_name)
+    str.BufAppend(b, "__")
     if param_types.Len() > 0:
         repeat param_types.Len() in i:
             if i > 0:
-                out += "_"
+                str.BufAppend(b, "_")
             end
-            out += type_code(s, param_types.Get(i))
+            str.BufAppend(b, type_code(s, param_types.Get(i)))
         end
     else:
-        out += "void"
+        str.BufAppend(b, "void")
     end
-    ret out
+    ret co.Share(str.BufStr(b))
 end
 
 func impl_owner_key(typestr: str): str:

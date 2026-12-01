@@ -13,6 +13,7 @@ import { autoDir } from "./dir";
 import { planName, registerPlans } from "./Plans";
 import { Checkbox } from "./Checkbox";
 import { SearchField } from "./SearchField";
+import { Registrations } from "./Registrations";
 
 export type Picked = { id: number; name: string } | null;
 type UsageMode = "all" | "chat" | "api";
@@ -3288,6 +3289,7 @@ const SECTIONS: { id: Section; icon: typeof IconActivity; label: () => string; h
     hint: () => t("حساب‌ها، تلگرام و نشست‌ها", "Accounts, Telegram and sessions"),
     subs: [
       { id: "accounts", label: () => t("حساب‌ها", "Accounts"), hint: () => t("همه‌ی کاربران ثبت‌نام‌شده", "Every registered user") },
+      { id: "registrations", label: () => t("ثبت‌نام آموزش", "Course sign-ups"), hint: () => t("ثبت‌نام دانش‌آموزان و مدرس‌ها از سایت", "Student and teacher sign-ups from the website") },
       { id: "telegram", label: () => t("تلگرام", "Telegram"), hint: () => t("کاربران و مهمان‌های ربات تلگرام", "Telegram bot users and guests") },
       { id: "sessions", label: () => t("نشست‌ها", "Sessions"), hint: () => t("نشست‌های ورود و سیستم‌عامل‌ها", "Sign-in sessions and platforms") },
     ],
@@ -3537,6 +3539,7 @@ export function Admin({ notify, onNavigate }: { notify: (msg: string, ok?: boole
           </>
         )}
         {section === "users" && sub?.id === "accounts" && <Users picked={picked} onNavigate={onNavigate} />}
+        {section === "users" && sub?.id === "registrations" && <Registrations notify={notify} />}
         {section === "users" && sub?.id === "telegram" && <TelegramSessions picked={picked} onPick={setPicked} />}
         {section === "users" && sub?.id === "sessions" && <Sessions picked={picked} notify={notify} />}
         {section === "chats" && sub?.id === "latest" && (picked ? <Conversations picked={picked} /> : <LatestChats />)}

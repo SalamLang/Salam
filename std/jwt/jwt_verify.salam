@@ -121,19 +121,42 @@ func _time_claim(payload: str, key: str, dup &: str): i64 throw:
     raw := _once(payload, key, dup)
     if raw.Len() == 0: ret 0 as i64 end
     if not _numeric_raw(raw):
+        _free_text(raw)
         throw _bad_claim("claim is not a number", key)
     end
-    ret _raw_to_i64(raw)
+    value := _raw_to_i64(raw)
+    mem.Free(raw as void*)
+    ret value
+end
+
+func _quoted_empty(raw: str, text: str): bool:
+    ret text.Len() == 0 and raw.Len() > 0 and _ub(_bp(raw), 0) == 34
+end
+
+func _field_text(raw: str): str:
+    text := _raw_to_str(raw)
+    if _quoted_empty(raw, text):
+        mem.Free(text as void*)
+        _free_text(raw)
+        ret ""
+    end
+    if (text as void*) != (raw as void*): _free_text(raw) end
+    ret text
 end
 
 func _read_claims(payload: str, c &: Claims, dup &: str) throw:
-    c.iss = _raw_to_str(_once(payload, "iss", dup))
-    c.sub = _raw_to_str(_once(payload, "sub", dup))
-    c.jti = _raw_to_str(_once(payload, "jti", dup))
+    c.iss = _field_text(_once(payload, "iss", dup))
+    c.sub = _field_text(_once(payload, "sub", dup))
+    c.jti = _field_text(_once(payload, "jti", dup))
     aud := _once(payload, "aud", dup)
     if aud.Len() > 0:
         c.aud_raw = aud
-        c.aud = _raw_to_str(aud)
+        text := _raw_to_str(aud)
+        if _quoted_empty(aud, text):
+            mem.Free(text as void*)
+        else:
+            c.aud = text
+        end
     end
     c.exp = try _time_claim(payload, "exp", dup)
     c.nbf = try _time_claim(payload, "nbf", dup)
@@ -144,14 +167,18 @@ func _segment(text: str, start: int, part: str): str throw:
     try:
         ret B64UrlDecode(text)
     catch e:
-        throw Error.At(
-            ErrorKind.Syntax, "invalid base64url segment", start + e.offset
-        ).WithCode("jwt.bad_base64").WithPath(part).Wrap("jwt")
+        at := start + e.offset
+        e.Release()
+        throw Error.At(ErrorKind.Syntax, "invalid base64url segment", at).WithCode(
+            "jwt.bad_base64"
+        ).WithPath(part).Wrap("jwt")
     end
 end
 
 func _bad_json(member: str): Error:
-    ret _jwt_err(ErrorKind.Syntax, "bad_json", "invalid JSON in header or payload").WithPath(member)
+    ret _jwt_err(
+        ErrorKind.Syntax, "jwt.bad_json", "invalid JSON in header or payload"
+    ).WithPath(member)
 end
 
 func _parse(token: str): Token throw:
@@ -159,28 +186,56 @@ func _parse(token: str): Token throw:
     mut p := ""
     mut s := ""
     if not _split3(token, h, p, s):
-        throw _jwt_err(ErrorKind.Syntax, "malformed", "malformed token")
+        throw _jwt_err(ErrorKind.Syntax, "jwt.malformed", "malformed token")
     end
-    header := try _segment(h, 0, "header")
-    payload := try _segment(p, h.Len() + 1, "payload")
+    head_part := h
+    body_part := p
+    defer _free_text(head_part)
+    defer _free_text(body_part)
+    mut header := ""
+    mut payload := ""
+    try:
+        header = _segment(h, 0, "header")
+        payload = _segment(p, h.Len() + 1, "payload")
+    catch e:
+        _free_text(header)
+        _free_text(s)
+        throw e
+    end
     mut t := Token {}
     mut alg_count := 0
-    alg := _raw_to_str(_member_all(header, "alg", alg_count))
+    alg := _field_text(_member_all(header, "alg", alg_count))
     if alg_count != 1:
+        _free_text(alg)
+        _free_text(header)
+        _free_text(payload)
+        _free_text(s)
         throw _bad_json("alg")
     end
     mut dup := ""
     t.alg = alg
-    t.typ = _raw_to_str(_once(header, "typ", dup))
-    t.kid = _raw_to_str(_once(header, "kid", dup))
+    t.typ = _field_text(_once(header, "typ", dup))
+    t.kid = _field_text(_once(header, "kid", dup))
     t.header_json = header
     t.payload_json = payload
-    t.signing_input = h.Concat(".").Concat(p)
+    mut joined := str.NewBuilder()
+    defer str.BufFree(joined)
+    str.BufAppend(joined, h)
+    str.BufAppend(joined, ".")
+    str.BufAppend(joined, p)
+    t.signing_input = str.BufStr(joined)
     t.signature = s
     mut c := Claims {}
-    try _read_claims(payload, c, dup)
+    try:
+        _read_claims(payload, c, dup)
+    catch e:
+        t.claims = c
+        _release(t)
+        throw e
+    end
     t.claims = c
     if dup.Len() > 0:
+        _release(t)
         throw _bad_json(dup)
     end
     ret t
@@ -189,23 +244,12 @@ end
 func _typ_ok(typ: str): bool:
     n := typ.Len()
     if n == 0: ret true end
-    if _lower(typ) == "jwt": ret true end
+    if str.EqualFold(typ, "jwt"): ret true end
     if n < 4: ret false end
-    ret _lower(typ.Substr(n - 4, 4)) == "+jwt"
-end
-
-func _lower(s: str): str:
-    n := s.Len()
-    bp := _bp(s)
-    mut sb := str.NewBuilder()
-    defer str.BufFree(sb)
-    repeat n in i:
-        mut c := _ub(bp, i)
-        if c >= 65 and c <= 90: c += 32 end
-        str.BufAppendChar(sb, c)
-    end
-    out := str.BufStr(sb)
-    ret out
+    tail := typ.Substr(n - 4, 4)
+    ok := str.EqualFold(tail, "+jwt")
+    mem.Free(tail as void*)
+    ret ok
 end
 
 func _rejected(code: str, message: str): Error:
@@ -213,24 +257,26 @@ func _rejected(code: str, message: str): Error:
 end
 
 func _bad_claim(message: str, claim: str): Error:
-    ret _rejected("bad_claim", message).WithPath(claim)
+    ret _rejected("jwt.bad_claim", message).WithPath(claim)
 end
 
 func _missing(claim: str): Error:
-    ret _jwt_err(ErrorKind.MissingKey, "missing_claim", "required claim missing").WithPath(claim)
+    ret _jwt_err(
+        ErrorKind.MissingKey, "jwt.missing_claim", "required claim missing"
+    ).WithPath(claim)
 end
 
 func _check_time(t: Token, opts: Options) throw:
     mut now := opts.now
     if now == 0 as i64: now = time.Now() end
     if t.claims.exp != 0 as i64 and now - opts.leeway >= t.claims.exp:
-        throw _rejected("expired", "token expired")
+        throw _rejected("jwt.expired", "token expired")
     end
     if t.claims.nbf != 0 as i64 and now + opts.leeway < t.claims.nbf:
-        throw _rejected("not_yet_valid", "token not yet valid")
+        throw _rejected("jwt.not_yet_valid", "token not yet valid")
     end
     if t.claims.iat != 0 as i64 and now + opts.leeway < t.claims.iat:
-        throw _rejected("issued_in_future", "token issued in the future")
+        throw _rejected("jwt.issued_in_future", "token issued in the future")
     end
 end
 
@@ -256,6 +302,31 @@ func _check_claims(t: Token, opts: Options) throw:
     try _check_time(t, opts)
 end
 
+func _check_token(t: Token, secret: str, opts: Options) throw:
+    if secret.Len() == 0:
+        throw _jwt_err(ErrorKind.InvalidArgument, "jwt.empty_secret", "empty secret")
+    end
+    if not IsSupportedAlg(t.alg):
+        throw _jwt_err(ErrorKind.Unsupported, "jwt.bad_alg", "unsupported algorithm")
+    end
+    if opts.alg.Len() > 0 and opts.alg != t.alg:
+        throw _rejected("jwt.alg_mismatch", "algorithm mismatch")
+    end
+    if opts.check_typ and not _typ_ok(t.typ):
+        throw _jwt_err(ErrorKind.Unsupported, "jwt.bad_typ", "unexpected typ header")
+    end
+    if _member_count(t.header_json, "crit") > 0:
+        throw _jwt_err(ErrorKind.Unsupported, "jwt.crit", "unsupported crit header")
+    end
+    expected := _signature(t.alg, secret, t.signing_input)
+    matched := crypto.SecretEquals(expected, t.signature)
+    _free_text(expected)
+    if not matched:
+        throw _rejected("jwt.bad_signature", "signature does not match")
+    end
+    try _check_claims(t, opts)
+end
+
 @en "DefaultOptions"
 @fa "گزینه های پیش فرض"
 pub func DefaultOptions(): Options:
@@ -278,26 +349,12 @@ end
 @fa "تایید"
 pub func Verify(token: str, secret: str, opts: Options): Token throw:
     mut t := try _parse(token)
-    if secret.Len() == 0:
-        throw _jwt_err(ErrorKind.InvalidArgument, "empty_secret", "empty secret")
+    try:
+        _check_token(t, secret, opts)
+    catch e:
+        _release(t)
+        throw e
     end
-    if not IsSupportedAlg(t.alg):
-        throw _jwt_err(ErrorKind.Unsupported, "bad_alg", "unsupported algorithm")
-    end
-    if opts.alg.Len() > 0 and opts.alg != t.alg:
-        throw _rejected("alg_mismatch", "algorithm mismatch")
-    end
-    if opts.check_typ and not _typ_ok(t.typ):
-        throw _jwt_err(ErrorKind.Unsupported, "bad_typ", "unexpected typ header")
-    end
-    if _member_count(t.header_json, "crit") > 0:
-        throw _jwt_err(ErrorKind.Unsupported, "crit", "unsupported crit header")
-    end
-    expected := _signature(t.alg, secret, t.signing_input)
-    if not crypto.SecretEquals(expected, t.signature):
-        throw _rejected("bad_signature", "signature does not match")
-    end
-    try _check_claims(t, opts)
     t.valid = true
     ret t
 end
@@ -313,7 +370,9 @@ end
 pub func IsValid(token: str, secret: str, opts: Options): bool:
     try:
         t := Verify(token, secret, opts)
-        ret t.valid
+        valid := t.valid
+        _release(t)
+        ret valid
     catch:
         ret false
     end

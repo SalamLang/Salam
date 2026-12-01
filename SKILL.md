@@ -22,9 +22,9 @@ Salam is a statically typed, compiled, general-purpose systems language. The
 **general language transpiles to C** and builds to a native executable; embedded
 **`page:`** blocks describe a user interface once and compile to two targets, a web
 page (HTML, CSS and JS) or a native desktop window. It can also be run with an
-interpreter (`salam exec`, pure compute only) that compiles each function to
-register bytecode on first call (`SALAM_VM=0` falls back to the plain
-tree-walker), and cross-compiled via LLVM. Source can be written in English or Persian, with the same grammar and
+interpreter (`salam run --backend=vm`, pure compute only; Salam 0.7.3 and
+older: `salam exec`) that compiles each function to register bytecode on first
+call (`--backend=tree` selects the plain tree-walker), and cross-compiled via LLVM. Source can be written in English or Persian, with the same grammar and
 the same compiler rules in both.
 
 This skill has two parts:
@@ -97,7 +97,7 @@ When asked to convert program `X` (in some other language) into Salam:
 4. **Write idiomatic Salam** using §2 to §4, obeying the strict rules in §6
    (unused = error, `until` = while, manual `.Free()`, integer `/` truncates,
    errors through `throw`/`try`, `mut` to reassign, `pub` to export, top-level ordering).
-5. **Verify** with `salam exec file.salam` (interpreter) or `salam build
+5. **Verify** with `salam run file.salam --backend=vm` (interpreter) or `salam build
 file.salam --output=app` (§10). Fix every warning; most are hard errors.
 
 Keep the program's structure and names recognizable, but produce _idiomatic_
@@ -987,7 +987,7 @@ A plain value whose type is exactly one of the members coerces in
 automatically, in struct literals, assignments, arguments, returns and
 defaults (`Reading { value = "offline" }`). Narrow it back with `match` on
 **type-name** patterns (`int n: ... end`, `str s: ... end`). `match` on a
-union works on every backend, `salam exec` included.
+union works on every backend, `salam run --backend=vm` included.
 
 In an expression position (after `as`), parenthesize the union so it is not
 read as the boolean `or` operator: `x as (int or str)`, not `x as int or str`
@@ -2275,7 +2275,8 @@ sync.Lock(lock)  /* critical section */  sync.Unlock(lock)
 sync.Wait(wg)  sync.Destroy(lock)  sync.DestroyWaitGroup(wg)
 ```
 
-`go work(x)` (Persian `برو کار(x)`, needs `import pool`) runs the call as a
+`go work(x)` (Persian `برو کار(x)`; the main file imports `pool` by itself,
+other packages and included files still need `import pool`) runs the call as a
 task on a shared bounded pool; arguments are evaluated when `go` runs;
 `pool.GoWait()` waits. Prefer it to `spawn` for many small jobs. `go` is a
 contextual keyword, so a variable named `go` still works. For results and
@@ -2474,7 +2475,7 @@ property) or E303 (style keyword) with `write 'X'` giving the replacement, and
 
 **Style standard, not CSS.** Salam has its own style vocabulary in the spirit of
 QML, defined in `docs/design/UI_DSL.md` and listed with values, defaults and
-Persian names in `tools/salam/style-properties.tsv` (site: `/learn/style-reference/`).
+Persian names in `tools/salam/style-properties.tsv` (site: `/learn/layout/style/reference/`).
 Every property works on both targets. Write the standard names and never raw
 CSS: there is no `style:` element, no `inline style`, no `global:` rules and no
 CSS strings. The web target turns the standard into CSS for you.
@@ -2747,13 +2748,16 @@ like `SALAM_OS_LINUX`.
 **Elements** (`std/layout/elements/`, one `LayoutElement` const per element or
 context variant): every current HTML element, with the full list, Persian
 names and placement rules in `docs/LAYOUT_ELEMENTS.md`. Common ones: `box`
-(div), `paragraph`, `heading` (`size = 1..6`), `span`, `link` (a), `image`
+(div), `paragraph`, `heading` (`size = 1..6`, required), `span`, `link`, `image`
 (img), `list`/`ordered list`/`item`, `table`/`row`/`column`, `form`, `input`,
 `select`/`option`, `input` (`type = "textarea"` is the multi-line box), `button`, `label`, `video`/`audio`/`source`,
-`figure`, `details`/`summary`, `dialog`. Every element also accepts its HTML tag
-name (`div`, `a`, `img`, `li`, ...), except the table parts that come from
+`figure`, `details`/`summary`, `dialog`. Many elements also accept their HTML tag
+name (`div`, `img`, `li`, ...), except the table parts that come from
 context: write `header`/`main`/`footer` and `column` inside `table`, never
-`thead`/`tbody`/`tfoot`/`th`/`td`.
+`thead`/`tbody`/`tfoot`/`th`/`td`. Headings and links have exactly one name
+each: `heading` (`سرتیتر`) with `size` (`اندازه`) from 1 to 6, and `link`
+(`پیوند`). `h1` to `h6` and `a` are error E305, a heading without `size` is an
+error, and a size outside 1 to 6 is E306.
 
 The same name can mean different tags by context. Inside `table`, `header`,
 `main` and `footer` become `<thead>`, `<tbody>` and `<tfoot>`. `column` is `<th>`
@@ -2934,7 +2938,7 @@ components keep their behaviour (open and close, keyboard, ARIA, events) and
 a minimal look. Native and mobile builds accept the same page; the shadcn CSS
 is a web output today. Reference: `docs/design/DESIGN_SYSTEMS.md` plus
 `design-forms.md`, `design-display.md`, `design-overlay.md`,
-`design-extras.md`; site lessons 52 to 56 at `/learn/design-systems/`.
+`design-extras.md`; site lessons 52 to 56 at `/learn/layout/design/`.
 
 ```salam
 page:
@@ -3002,7 +3006,7 @@ quoted Persian words).
 ```sh
 salam check app.salam                   # all of build before code generation, imports included: the fast loop after every edit
 salam check app.salam --switch-lint=warn   # also flag if-chains that could be a switch (W145; off by default)
-salam exec app.salam                    # run with the interpreter (pure compute, no C toolchain)
+salam run app.salam --backend=vm      # run with the interpreter (pure compute, no C toolchain)
 salam run app.salam                     # build + run, keep nothing
 salam build app.salam --output=app      # native executable (add --keep-temp to inspect the C)
 salam obj app.salam                     # object file only
@@ -3033,8 +3037,8 @@ salam inspect app.salam --emit-tokens | --emit-ast | --emit-symbol   # dump a st
 The newest release is whatever
 <https://github.com/SalamLang/Salam/releases> lists (v0.6.2 when this was
 written). Linux and macOS: `{ curl -fsSL https://raw.githubusercontent.com/SalamLang/Salam/refs/heads/main/install.sh || wget -qO- https://raw.githubusercontent.com/SalamLang/Salam/refs/heads/main/install.sh; } | sh`
-(add `-s -- --version X.Y.Z` after the final `sh` to pick a release). Windows
-PowerShell: `irm https://raw.githubusercontent.com/SalamLang/Salam/refs/heads/main/install.ps1 | iex`.
+(add `-s -- --version X.Y.Z` after the final `sh` to pick a release). Windows,
+in Command Prompt or PowerShell: `powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/SalamLang/Salam/refs/heads/main/install.ps1 | iex"`.
 Then `salam version`, and `salam upgrade` later. The standard library ships
 with the compiler; `salam upgrade-std` refreshes just `std/` from GitHub, tries
 it with your compiler first, and keeps the old folder as `std.prev`.
@@ -3080,7 +3084,7 @@ Every published file has a `.sha256` beside it, and the agent release also has
 Before calling anything impossible, look in `tests/`, `std/` and `docs/`:
 
 - `salam help` lists every command: `build`, `check`, `test`, `obj`, `llvm`,
-  `js`, `web`, `serve`, `bundle`, `run`, `exec`, `new`, `init`, `add`,
+  `js`, `web`, `serve`, `bundle`, `run`, `new`, `init`, `add`,
   `remove`, `update`, `deps`, `install`, `uninstall`, `search`, `format`,
   `doc`, `translate`, `page`, `debug`, `memcheck`, `inspect`, `lsp`
   (language server), `dap` (debug adapter, not on Windows yet), `cli`,
@@ -3211,13 +3215,13 @@ target needs wasi-sdk (`$WASI_SDK_PATH`, `~/.salam/wasi-sdk` or
 
 **Always verify a converted program.** Run `salam check file.salam` after every
 edit (exit 1 on any error, `--error-format=json` for one JSON object per
-diagnostic), then `salam exec file.salam` for a quick check of pure logic; use
+diagnostic), then `salam run file.salam --backend=vm` for a quick check of pure logic; use
 `salam build … --output=…` (or `salam run`) when it uses FFI, threads, or the
 full stdlib. Resolve every diagnostic; in Salam most are hard errors (§6).
 
-> **`salam exec` (the interpreter) is a subset of the compiled language.** Some
+> **The interpreter (`salam run --backend=vm`) is a subset of the compiled language.** Some
 > features (notably `Variant` type-pattern `match`, and parts of FFI/threads)
-> only work through the C/LLVM backend. If `exec` reports a runtime error like
+> only work through the C/LLVM backend. If it reports a runtime error like
 > "undefined variable 'i64'" on a `match` arm, that feature isn't interpreted:
 > verify it with `salam run` / `salam build` instead. Treat the **compiled
 > backend as the source of truth**, which is also what a self-hosting port targets.
@@ -3368,7 +3372,7 @@ in dependency order:
 | `codegen`                             | 4.8k                      | AST → C (the default backend)                                       |
 | `llvm`                                | 5.7k                      | AST → LLVM IR (cross-compile backend)                               |
 | `jsgen` / `layout` / `minify` / `web` | 2.6k / 2.5k / 0.3k / 0.4k | JS + layout-DSL → HTML/CSS/JS                                       |
-| `interp`                              | 3.5k                      | tree-walking interpreter (`salam exec`)                             |
+| `interp`                              | 3.5k                      | interpreter (`salam run --backend=vm`)                            |
 | `driver` / `cli`                      | 4.6k / 0.7k               | command dispatch, build orchestration                               |
 | `diag` / `logger` / `xml`             | 0.8k / 0.3k / 0.2k        | errors, logging, `--emit-tokens/-ast/-symbol`                       |
 | `i18n` / `langpack`                   | 1.6k / 0.4k               | English/Persian keyword & symbol tables                             |

@@ -49,7 +49,7 @@ server rendering gives a 500 page, and over the wire becomes `{"ok": false}`.
 ```salam
 pub component ProductPage(id: int):
     p := GetProduct(id)
-    heading: content = p.name end
+    heading: size = 1 content = p.name end
 end
 ```
 
@@ -137,24 +137,56 @@ if the whole render took longer than `SALAM_RENDER_TIMEOUT_MS` milliseconds
 in progress is not interrupted, so a hung backend still holds its thread until
 its own outbound timeout (10 seconds in `ssr.OutboundOptions`).
 
-Memory: a request leaves nothing behind. The std side (`net/ssr`,
-`net/internal/ssrpage`, `nav`, the token and hex helpers in `crypto`) frees what
-it allocates. In the generated code the owner of a string frees it:
-`__salam_ssr_fill` drops every superseded document and region result,
-`__salam_ssr_view` drops the view text once it is spliced, and
+Memory: what the framework allocates for a request is freed with the request.
+The std side (`net/ssr`, `net/internal/ssrpage`, `nav`, the token and hex
+helpers in `crypto`) frees what it allocates. In the generated code the owner
+of a string frees it. A server view builds its HTML with `ssrpage.PageAdd`
+(grows the view text in place), `PageTake` (appends an escaped value and frees
+it) and `PageJoin` (puts a finished row back after the text before it), and it
+has no row cache. `__salam_ssr_fill` drops every superseded document and region
+result, `__salam_ssr_view` drops the view text once it is spliced, and
 `__salam_ssr_page` drops the decoded URL, the document and the default call
 cache JSON after `PageRespond` (a user `__salam_ssr_render_end` keeps its own
 result). The route state of the request (`path`, `query`) is freed by
-`__salam_route_free` before the lock is released. Route parameters and query
-values handed out by the generated code (`route.Param`, `route.Query`, the
-arguments of the route component) go through `ssrpage.PageKeep`, which puts
-them on a request scoped free list that `PageEnd` empties: they are valid for
-the request only, so clone one that must outlive it. `ssrpage.PageDrop` frees
-a non empty string and ignores literals; it is the only way generated code
-frees. `tools/bash/test-ssr-rss.sh` sends 2000 requests (home, a static page, a
-parameter route, a server func page, a 404, a bad parameter, a query string, a
-guarded route and the session endpoint) and fails when the resident set grows
-by more than 1 MB; it is not part of the default runner.
+`__salam_route_free` before the lock is released. Route parameters, query
+values (`page.route.Param`, `page.route.Query`, the arguments of the route
+component) and route titles go through `ssrpage.PageKeep`, which puts them on a
+request scoped free list that `PageEnd` empties: they are valid for the request
+only, so clone one that must outlive it. A function call endpoint frees the raw
+argument text, and a `str` argument unless the server function keeps or returns
+it. `ssrpage.PageDrop` frees a non empty string and ignores literals.
+
+A component variable that holds a server function result
+(`post := Article(slug) as Article`) is evaluated once per component instance
+each time the component renders on the server, so the result is fetched and put
+in the page state once however often the view reads it. In the browser the value
+is kept for as long as the instance lives: the function is called again only when
+one of its arguments or the page address changes, or after a server function has
+been called from an event handler or a timer, which may have changed the data.
+Unrelated state changes reuse the value, including the one that came with the
+page. To fetch again on demand, pass a counter as an argument.
+
+The style cache keeps at most 512 distinct runtime values (valid or not) and
+is emptied when it is full.
+
+Not freed:
+
+- The data a server function builds and returns (the vectors in a result and
+  the strings its own code creates), both during a render and over
+  `POST /_salam/fn/<Name>`. A struct field may hold a literal, a shared value
+  or a fresh string, and nothing tells them apart, so freeing it could free
+  data that is still in use. A page that builds four rows with two short
+  strings and a small vector each grows by about 400 bytes per request. Build
+  such data once and return the stored value when memory has to stay flat.
+- `std/gui/style` keeps some memory each time it parses a runtime style value
+  that is not in the cache: about 80 bytes for a valid value and 600 bytes for
+  an invalid one. A style value taken from request data therefore still grows
+  memory with the number of distinct values seen.
+
+`tools/bash/test-ssr-rss.sh` builds `tests/en/ssr/site` and
+`tests/en/ssr/memory`, warms each server up, sends N more requests and fails
+when the resident set grows by more than 1 MB; it is not part of the default
+runner.
 
 Streaming and incremental regeneration are out of the first version.
 
@@ -215,9 +247,18 @@ What was built (the smallest design that works):
   render (nested regions are compared empty, each is checked on its own turn)
   logs `salam: hydration mismatch in region N, it is rendered again from the
   state` through `console.warn` and the patch makes it equal. Nothing throws. A
-  region the server left empty (`each` rows with per row state, std style
-  values: `salamWsCur`, `salamWsSlot`, `salamWsFresh`, `salamWsStyle`) is simply
-  filled on load without a warning; the first paint is the server HTML.
+  region the server left empty (a view that needs a value only the browser
+  has) is simply filled on load without a warning; the first paint is the server
+  HTML.
+- `each` rows with per row state (a component with variables or event handlers
+  inside `each`) are rendered by the server too: rows take their slots in render
+  order, starting from zero on every request, which is the order the bundle
+  uses on its first render.
+- A style value that is only known when the page renders (it reads a parameter
+  or a state, or sits in a style `if` on one) is rendered by the server with the
+  same class name the bundle computes, `s` and a hash of the property, the state
+  and the CSS text. The rules of one request are written into
+  `<style data-salam="ssr">` at the end of `<head>`.
 - Variable values are not serialized: views compute them from the route and the
   initial values again. A value that only a server func can give travels in
   the call cache.
@@ -248,8 +289,7 @@ Call cache for server funcs (the contract with the server func stubs):
 - A difference between the cached and a fresh value is not an error: the next
   state change renders it.
 
-Not built: serializing page variables, per element ids, hydration of `each`
-rows with per row state on the server (they are filled by the bundle).
+Not built: serializing page variables and per element IDs.
 
 ## Build and run
 
@@ -275,8 +315,12 @@ hidden file `DIR/public/.shell.html`; the server fills the regions per request
 and never serves that file. Prerendered `index.html` copies are in `DIR/public`
 for CDNs, but the server renders every page itself (`ssr.PageInit` turns the
 static index lookup off). A project with `mode = hash` or its own `main`
-function is refused. Regions that need browser only state (`salamWsStyle`,
-per row state of `each`) are left empty by the server and filled by the bundle.
+function is refused.
+
+The static prerender fills the same regions as the server: regions nested
+inside other regions (a stateful component in a layout, for example), rows with
+per row state, and style values computed at render time, whose rules go into
+the `<head>` of that route's `index.html`.
 
 The generated server reads `PORT` (`0` picks a free port) and `HOST`, serves `dist/public` with
 `ETag` and caching headers, and listens behind any reverse proxy. Backend

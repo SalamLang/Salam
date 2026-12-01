@@ -490,6 +490,15 @@ def exec_compiler(window, args, working_dir):
     )
 
 
+def backend_args(verb):
+    name = setting("backend", "auto")
+    if name == "auto" and setting("run_command", "run") == "exec":
+        name = "vm"
+    if name in ("native", "llvm", "c") or (verb == "run" and name in ("vm", "tree")):
+        return ["--backend=" + name]
+    return []
+
+
 def invocation(window, verb):
     view = active_salam_view(window)
     path = view.file_name() if view else None
@@ -499,13 +508,13 @@ def invocation(window, verb):
     flag = []
     if platform and not (verb == "run" and platform in ("all", "js")):
         flag = ["--platform=" + platform]
+    else:
+        flag = backend_args(verb)
     if root:
         return [verb] + flag + tail, root
     if not path:
         return None, None
     folder = os.path.dirname(path)
-    if verb == "run" and not flag:
-        return [setting("run_command", "exec"), path] + tail, folder
     return [verb, path] + flag + tail, folder
 
 

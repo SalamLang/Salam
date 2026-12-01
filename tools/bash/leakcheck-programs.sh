@@ -53,7 +53,17 @@ BROKE=0
 
 run_case() {
     name=$1
-    src="$ROOT/tests/en/stdlib/$name.salam"
+    base="$ROOT/tests/en/stdlib/$name"
+    uiflag=""
+    script=""
+    case "$name" in
+        ui/*)
+            base="$ROOT/tests/en/ui/${name#ui/}"
+            uiflag="--ui=native"
+            script="$base.script"
+            ;;
+    esac
+    src="$base.salam"
     if [ ! -f "$src" ]; then
         printf '  %-24s missing source %s\n' "$name" "$src"
         BROKE=$((BROKE + 1))
@@ -61,15 +71,26 @@ run_case() {
     fi
     d="$W/$name"
     mkdir -p "$d"
-    if ! (cd "$d" && "$BIN" build "$src" --output="$d/prog" --asan \
+    if ! (cd "$d" && "$BIN" build "$src" ${uiflag:+"$uiflag"} --output="$d/prog" --asan \
         --cc="$SALAM_CC" --log-level=error >"$d/build.log" 2>&1); then
         printf '  %-24s BUILD FAILED (see %s)\n' "$name" "$d/build.log"
         BROKE=$((BROKE + 1))
         return
     fi
-    (cd "$d" && ASAN_OPTIONS="$LEAK_ASAN_OPTIONS" "$d/prog" \
-        >"$d/run.out" 2>"$d/run.err")
-    exp="$ROOT/tests/en/stdlib/$name.out"
+    (
+        cd "$d" || exit 1
+        if [ -n "$script" ]; then
+            export SALAM_WINDOW_BACKEND=headless SALAM_UI_SCRIPT="$script"
+        fi
+        ASAN_OPTIONS="$LEAK_ASAN_OPTIONS" "$d/prog" \
+            >"$d/run.out" 2>"$d/run.err"
+    )
+    if grep -q 'ERROR: AddressSanitizer' "$d/run.err"; then
+        printf '  %-24s MEMORY ERROR (see %s)\n' "$name" "$d/run.err"
+        BROKE=$((BROKE + 1))
+        return
+    fi
+    exp="$base.out"
     if ! grep -q '0 failed' "$d/run.out" 2>/dev/null && ! { [ -f "$exp" ] && cmp -s "$exp" "$d/run.out"; }; then
         printf '  %-24s TEST FAILED (see %s)\n' "$name" "$d/run.out"
         BROKE=$((BROKE + 1))

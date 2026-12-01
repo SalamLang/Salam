@@ -27,6 +27,9 @@ const SL_EACH := 8
 const SL_BAD := 9
 const SL_STD := 10
 const SL_URL_TEXT := 11
+const SL_JSON := 12
+
+const LO_HIDDEN := "display:none!important"
 
 mut g_lo_env_nodes := Vector {} as Vector<int>
 mut g_lo_env_injected := false
@@ -34,6 +37,7 @@ mut g_lo_em_lb := Vector {} as Vector<int>
 mut g_lo_em_attr := Vector {} as Vector<int>
 mut g_lo_em_query := Vector {} as Vector<str>
 mut g_lo_em_val := Vector {} as Vector<int>
+mut g_lo_em_strong := Vector {} as Vector<bool>
 mut g_lo_em_keep := false
 
 struct LoSlot:
@@ -105,6 +109,9 @@ func lo_refs_runtime(lw &: LoLower, a &: at.Ast, nid: int): bool:
             lo_refs_runtime(lw, a, n.c) or lo_refs_runtime(lw, a, n.d):
             ret true
         end
+        ret false
+    end
+    if n.kind == at.AST_MEMBER and sm.LayoutIsPackageConst(a, nid, lw.shadow):
         ret false
     end
     if n.kind == at.AST_MEMBER or n.kind == at.AST_INDEX or n.kind == at.AST_SLICE:
@@ -387,6 +394,20 @@ func lo_native_list_text(lw &: LoLower, a &: at.Ast, vid: int, prop: int): str:
     ret out
 end
 
+func lo_json_script(a &: at.Ast, el: int): bool:
+    repeat at.ChildCount(a, el) in i:
+        item := at.Get(a, at.Child(a, el, i))
+        if item.kind != at.AST_LAYOUT_ATTR or item.a == 0 or
+            not str.Equals(sm.LayoutAttrKey(item.name), "type"):
+            continue
+        end
+        v := at.Get(a, item.a)
+        ret v.kind == at.AST_LITERAL and v.value_kind == tok.TV_STRING and
+            str.EndsWith(v.value_str, "json")
+    end
+    ret false
+end
+
 func lo_list_value(lw &: LoLower, a &: at.Ast, attr: int, el: int, ei: int, vid: int):
     an := at.Get(a, attr).name
     mut k := lo_attr_slot_kind(lw, el, ei, an)
@@ -559,6 +580,8 @@ func lo_value(lw &: LoLower, a &: at.Ast, attr: int, el: int, ei: int):
             eg := ei >= 0 ? sm.LayoutElemGenerator(ei) : ""
             if ek != sm.LK_RAW and not str.Equals(eg, "style") and not str.Equals(eg, "script"):
                 k = SL_TEXT
+            else str.Equals(eg, "script") and lo_json_script(a, el):
+                k = SL_JSON
             else:
                 k = SL_ATTR
             end
@@ -695,6 +718,9 @@ func lo_slot_writer(kind: int): str:
     end
     if kind == SL_CSSURL:
         ret "PageCssUrl"
+    end
+    if kind == SL_JSON:
+        ret "PageJson"
     end
     ret "PageText"
 end
@@ -1250,6 +1276,44 @@ func lo_env_decl_text(): str:
     ret t
 end
 
+func lo_em_shows(a &: at.Ast, i: int, owner: int, state: int): bool:
+    if g_lo_em_lb.Get(i) != owner:
+        ret false
+    end
+    sa := sm.ResolveStyleAttr(at.Get(a, g_lo_em_attr.Get(i)).name)
+    if not sa.ok or sa.state != state or sa.prop != style.PropByName("visible"):
+        ret false
+    end
+    mut v := style.Value {}
+    text := sm.StyleAttrTextFor(a, g_lo_em_val.Get(i), sa.prop)
+    ret style.Parse(sa.prop, text, v) and str.Len(style.Css(sa.prop, v)) == 0
+end
+
+func lo_em_unless(
+    a &: at.Ast, owner: int, state: int, from: int, rule: str, compact: bool
+): str:
+    mut out := rule
+    repeat g_lo_em_lb.Len() in i:
+        if i < from or not lo_em_shows(a, i, owner, state):
+            continue
+        end
+        q := "not " + lo_em_group(g_lo_em_query.Get(i))
+        if compact:
+            out = "@media " + q + "{" + out + "}"
+        else:
+            out = "@media " + q + " { " + out + " }"
+        end
+    end
+    ret out
+end
+
+func lo_em_hidden_base(a &: at.Ast, owner: int, state: int, compact: bool): str:
+    sel := char_from_code(29) + lo_state_suffix(state) + char_from_code(30)
+    rule := compact ? sel + "{" + LO_HIDDEN + "}" : sel + " { " + LO_HIDDEN + "; }"
+    wrapped := lo_em_unless(a, owner, state, 0, rule, compact)
+    ret str.Equals(wrapped, rule) ? "" : wrapped
+end
+
 func lo_em_rules(a &: at.Ast, owner: int, compact: bool): str:
     sel := char_from_code(29)
     mut out := ""
@@ -1267,13 +1331,22 @@ func lo_em_rules(a &: at.Ast, owner: int, compact: bool): str:
             continue
         end
         decl := style.Css(sa.prop, v)
-        q := g_lo_em_query.Get(i)
-        ssel := sel + lo_state_suffix(sa.state) + char_from_code(30)
-        if compact:
-            out += "@media " + q + "{" + ssel + "{" + decl + "}}"
-        else:
-            out += "@media " + q + " { " + ssel + " { " + decl + "; } }"
+        if str.Len(decl) == 0:
+            continue
         end
+        q := g_lo_em_query.Get(i)
+        boost := g_lo_em_strong.Get(i) ? char_from_code(31) : ""
+        ssel := sel + boost + lo_state_suffix(sa.state) + char_from_code(30)
+        mut rule := ""
+        if compact:
+            rule = "@media " + q + "{" + ssel + "{" + decl + "}}"
+        else:
+            rule = "@media " + q + " { " + ssel + " { " + decl + "; } }"
+        end
+        if str.Equals(decl, LO_HIDDEN):
+            rule = lo_em_unless(a, owner, sa.state, i + 1, rule, compact)
+        end
+        out += rule
     end
     ret out
 end
@@ -1283,6 +1356,21 @@ func lo_em_reset():
     g_lo_em_attr.Clear()
     g_lo_em_query.Clear()
     g_lo_em_val.Clear()
+    g_lo_em_strong.Clear()
+end
+
+func lo_em_style_call(a &: at.Ast, prog: int, callee: int): bool:
+    if callee == 0 or at.KindOf(a, callee) != at.AST_IDENTIFIER:
+        ret false
+    end
+    name := at.Get(a, callee).name
+    repeat at.ChildCount(a, prog) in i:
+        d := at.Get(a, at.Child(a, prog, i))
+        if d.kind == at.AST_FUNC_DEF and str.Equals(d.name, name):
+            ret false
+        end
+    end
+    ret true
 end
 
 func lo_em_static(a &: at.Ast, prog: int, id: int): bool:
@@ -1296,7 +1384,10 @@ func lo_em_static(a &: at.Ast, prog: int, id: int): bool:
     if n.kind == at.AST_UNARY:
         ret lo_em_static(a, prog, n.a)
     end
-    if n.kind == at.AST_TUPLE or n.kind == at.AST_ARRAY_LIT:
+    if n.kind == at.AST_TUPLE or n.kind == at.AST_ARRAY_LIT or
+        (n.kind == at.AST_CALL and lo_em_style_call(
+            a, prog, n.a
+        )):
         repeat at.ChildCount(a, id) in i:
             if not lo_em_static(a, prog, at.Child(a, id, i)):
                 ret false
@@ -1504,13 +1595,16 @@ func lo_em_owner(a &: at.Ast, prog: int, owner: int, names: Vector<str>):
         mut cur := an.a
         mut ok := true
         mut blocked := ""
+        mut levels := 0
+        shows := sa0.prop == style.PropByName("visible")
         until at.KindOf(a, cur) == at.AST_TERNARY:
             t := at.Get(a, cur)
             q := lo_em_query(a, t.a)
             if str.Len(q) == 0:
-                ok = false
+                ok = levels > 0 and not shows
                 break
             end
+            levels++
             empty := sm.LayoutHasEmptyFallback(a, cur) and str.Len(val_str(a, t.b)) == 0
             if not empty and not lo_em_value_ok(a, prog, t.b, names, sa0.prop):
                 ok = false
@@ -1525,7 +1619,8 @@ func lo_em_owner(a &: at.Ast, prog: int, owner: int, names: Vector<str>):
             cur = t.c
         end
         base_empty := sm.LayoutHasEmptyFallback(a, an.a) and str.Len(val_str(a, cur)) == 0
-        if ok and not base_empty and not lo_em_value_ok(a, prog, cur, names, sa0.prop):
+        computed := ok and not base_empty and not lo_em_value_ok(a, prog, cur, names, sa0.prop)
+        if computed and shows:
             ok = false
         end
         if ok and sa0.state != 0 and str.Len(lo_state_suffix(sa0.state)) == 0:
@@ -1543,6 +1638,7 @@ func lo_em_owner(a &: at.Ast, prog: int, owner: int, names: Vector<str>):
             g_lo_em_attr.Push(aid)
             g_lo_em_query.Push(queries.Get(k))
             g_lo_em_val.Push(vals.Get(k))
+            g_lo_em_strong.Push(computed)
             k--
         end
         queries.Free()
@@ -1604,7 +1700,72 @@ func lo_env_media(a &: at.Ast, prog: int):
     lo_env_media_block(a, prog, find_layout_block(a, prog))
 end
 
+func lo_shown_op(a &: at.Ast, kind: int, op: int, left: int, right: int): int:
+    id := lo_bub_node(a, kind, left, left, right)
+    at.SetOp(a, id, op)
+    ret id
+end
+
+func lo_shown_expr(a &: at.Ast, value: int): int:
+    if value == 0:
+        ret 0
+    end
+    n := at.Get(a, value)
+    if n.kind != at.AST_TERNARY:
+        empty := n.kind == at.AST_LITERAL and n.synthetic and str.Len(val_str(a, value)) == 0
+        ret empty ? 0 : value
+    end
+    first := lo_shown_expr(a, n.b)
+    rest := lo_shown_expr(a, n.c)
+    if first == 0 and rest == 0:
+        ret 0
+    end
+    if first == 0:
+        ret lo_shown_op(a, at.AST_BINARY, tok.TK_OR, n.a, rest)
+    end
+    skipped := lo_shown_op(a, at.AST_UNARY, tok.TK_NOT, at.Clone(a, n.a), 0)
+    if rest == 0:
+        ret lo_shown_op(a, at.AST_BINARY, tok.TK_OR, skipped, first)
+    end
+    taken := lo_shown_op(a, at.AST_BINARY, tok.TK_AND, n.a, first)
+    other := lo_shown_op(a, at.AST_BINARY, tok.TK_AND, skipped, rest)
+    ret lo_shown_op(a, at.AST_BINARY, tok.TK_OR, taken, other)
+end
+
+func lo_shown_computed(a &: at.Ast, value: int): bool:
+    if value == 0:
+        ret false
+    end
+    n := at.Get(a, value)
+    if n.kind != at.AST_TERNARY:
+        ret n.kind != at.AST_LITERAL
+    end
+    ret lo_shown_computed(a, n.b) or lo_shown_computed(a, n.c)
+end
+
+func lo_shown_fallbacks(a &: at.Ast):
+    prop := style.PropByName("visible")
+    mut id := at.Count(a) - 1
+    until id > 0:
+        n := at.Get(a, id)
+        if n.kind == at.AST_LAYOUT_ATTR and n.a != 0 and at.KindOf(a, n.a) == at.AST_TERNARY:
+            sa := sm.ResolveStyleAttr(n.name)
+            if sa.ok and sa.prop == prop and sm.LayoutHasEmptyFallback(a, n.a) and
+                lo_shown_computed(a, n.a):
+                shown := lo_shown_expr(a, n.a)
+                mut m := at.Get(a, id)
+                m.a = shown
+                at.Put(a, id, m)
+            end
+        end
+        id--
+    end
+end
+
 func lo_env_inject(log: lg.Logger, a &: at.Ast, prog: int):
+    if prog != 0 and not sm.LayoutNativeTarget():
+        lo_shown_fallbacks(a)
+    end
     if prog == 0 or not ps.EnvInProgram(a, prog):
         ret
     end
@@ -1668,6 +1829,11 @@ func lo_env_order(a &: at.Ast, prog: int):
             order.Push(id)
         end
     end
+    each id in rest:
+        if at.KindOf(a, id) == at.AST_CONST_DECL:
+            order.Push(id)
+        end
+    end
     each id in mine:
         if at.KindOf(a, id) == at.AST_VAR_DECL and not str.Equals(at.Get(a, id).name, "envx_hook"):
             order.Push(id)
@@ -1675,7 +1841,7 @@ func lo_env_order(a &: at.Ast, prog: int):
     end
     each id in rest:
         kd := at.KindOf(a, id)
-        if not (kd == at.AST_IMPORT or kd == at.AST_LINK or
+        if not (kd == at.AST_IMPORT or kd == at.AST_LINK or kd == at.AST_CONST_DECL or
             (kd == at.AST_FUNC_DEF and at.Get(a, id).is_extern)):
             order.Push(id)
         end

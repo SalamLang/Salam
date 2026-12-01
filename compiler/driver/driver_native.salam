@@ -13,6 +13,7 @@ include lb "../llvm_bridge.salam"
 include ng "../nativegen/nativegen.salam"
 include nl "../nativelink/nativelink.salam"
 include at "../ast.salam"
+include sm "../semantic/semantic.salam"
 include pth "../sal_path.salam"
 
 mut g_win_res := nl.WinRes {}
@@ -88,8 +89,78 @@ func native_target_arch(triple: str): int:
     ret -1
 end
 
-func native_by_default(): bool:
-    ret SALAM_OS_WINDOWS and SALAM_ARCH_ARM64
+func native_host(): bool:
+    ret (SALAM_OS_LINUX or SALAM_OS_WINDOWS or SALAM_OS_MAC) and
+        (SALAM_ARCH_X64 or SALAM_ARCH_ARM64)
+end
+
+func native_auto_target(triple: str): bool:
+    if str.Len(triple) == 0:
+        ret true
+    end
+    arch := native_target_arch(triple)
+    if arch < 0 or target_is_freestanding(triple) or str.Contains(
+        triple, "android"
+    ) or str.Contains(triple, "x32"):
+        ret false
+    end
+    if str.StartsWith(triple, "aarch64_be") or str.StartsWith(triple, "armv7eb"):
+        ret false
+    end
+    if arch == ng.NG_ARCH_ARM and not (str.StartsWith(triple, "armv7") and str.Contains(
+        triple, "eabihf"
+    )):
+        ret false
+    end
+    if is_apple(triple):
+        ret (str.Contains(triple, "macos") or str.Contains(
+            triple, "darwin"
+        )) and (arch == ng.NG_ARCH_X64 or arch == ng.NG_ARCH_A64)
+    end
+    if str.Contains(triple, "windows-gnu") or str.Contains(triple, "mingw"):
+        ret true
+    end
+    ret str.Contains(triple, "linux-gnu") or str.Contains(triple, "linux-musl")
+end
+
+func native_auto_wanted(opt &: Dr): bool:
+    if not str.Equals(opt.backend, "auto") or not native_host():
+        ret false
+    end
+    if opt.cc_explicit or opt.emit_c or opt.asan or opt.lto:
+        ret false
+    end
+    if opt.llvm_opt_set or opt.llvm_verify or opt.llvm_native_cpu or opt.llvm_fp_contract:
+        ret false
+    end
+    if opt.emit_tokens_xml or opt.emit_ast_xml or opt.emit_symbol_xml:
+        ret false
+    end
+    if str.Len(opt.lib_kind) > 0 and (opt.exports.Len() > 0 or opt.link_objects.Len() > 0):
+        ret false
+    end
+    if entry_exported(opt):
+        ret false
+    end
+    if opt.ui_target == 1 and not opt.safe and lv.NativeAvailable():
+        ret false
+    end
+    if not native_auto_target(opt.llvm_target):
+        ret false
+    end
+    if opt.inputs.Len() > 1:
+        ret not opt.check_only and extra_inputs_included(opt)
+    end
+    ret true
+end
+
+func entry_exported(opt &: Dr): bool:
+    each spec in opt.exports:
+        if str.StartsWith(spec, "main:") or str.StartsWith(spec, "ریشه:"):
+            ret true
+        end
+    end
+    ret false
 end
 
 func native_linker(triple: str): str:
@@ -109,9 +180,12 @@ func native_linker(triple: str): str:
 end
 
 func native_link_cmd(obj: str, exe: str, triple: str, o: lv.Options): str:
-    mut cmd := `"` + native_linker(triple) + `" "` + obj + `" -o "` + exe + `"`
+    mut cmd := shell_arg(native_linker(triple)) + " " + shell_arg(obj) + " -o " + shell_arg(exe)
+    each eo in o.extra_objects:
+        cmd += " " + shell_arg(eo)
+    end
     each lp in o.lib_paths:
-        cmd += ` -L"` + lp + `"`
+        cmd += " -L" + shell_arg(lp)
     end
     repeat o.link_libs.Len() in i:
         spec := lib_spec(o.link_libs.Get(i))
@@ -119,7 +193,7 @@ func native_link_cmd(obj: str, exe: str, triple: str, o: lv.Options): str:
             continue
         end
         if str.StartsWith(spec, "-") or link_spec_is_path(spec):
-            cmd += ` "` + spec + `"`
+            cmd += " " + shell_arg(spec)
             continue
         end
         mut kind := ""
@@ -353,6 +427,9 @@ func native_link_builtin(lgr: lg.Logger, obj: str, exe: str, o: lv.Options, trip
     mut l := nl.New()
     if g_icf:
         nl.SetIcf(l)
+    end
+    if o.protect:
+        l.strip = true
     end
     if dyn:
         nl.SetDynamic(l, musl_ld_name(arch))
@@ -618,6 +695,9 @@ func native_link_macho_as(lgr: lg.Logger, obj: str, exe: str, o: lv.Options, ins
     if str.Len(install) > 0:
         nl.SetShared(l, install)
     end
+    if o.protect:
+        l.strip = true
+    end
     nl.SetMacosVersion(l, mac_version(o.target_triple))
     nl.AddInput(l, obj)
     each eo in o.extra_objects:
@@ -846,6 +926,9 @@ func native_link_glibc(lgr: lg.Logger, obj: str, exe: str, o: lv.Options, triple
     mut l := nl.New()
     if g_icf:
         nl.SetIcf(l)
+    end
+    if o.protect:
+        l.strip = true
     end
     nl.SetDynamic(l, "")
     nl.SetSysroot(l, glibc_sysroot(o))
@@ -1096,6 +1179,7 @@ func native_link_mingw_as(
         nl.SetIcf(l)
     end
     nl.SetWindows(l)
+    l.strip = not o.debug_info
     if dll:
         nl.SetDll(l, pth.PathBase(exe), obj)
     else g_win_gui:
@@ -1106,15 +1190,6 @@ func native_link_mingw_as(
     nl.AddInput(l, obj)
     each eo in o.extra_objects:
         nl.AddInput(l, eo)
-    end
-    mut rerr := ""
-    res := win_res_object(obj, exe, arch, dll, rerr)
-    if str.Len(rerr) > 0:
-        lg.Log(lgr, lg.PH_DRIVER, lg.LOG_ERROR, rerr)
-        ret 1
-    end
-    if str.Len(res) > 0:
-        nl.AddInput(l, res)
     end
     repeat o.link_libs.Len() in i:
         spec := lib_spec(o.link_libs.Get(i))
@@ -1138,9 +1213,6 @@ func native_link_mingw_as(
     end
     nl.AddInput(l, find_in(dirs, "crtend.o"))
     linked := nl.Link(l, exe)
-    if str.Len(res) > 0:
-        _rr := os.Remove(res)
-    end
     if not linked:
         lg.Log(lgr, lg.PH_DRIVER, lg.LOG_ERROR, nl.Error(l))
         ret 1
@@ -1183,7 +1255,22 @@ func native_dll_path(opt &: Dr): str:
     ret native_dll_stem(opt) + ".dll"
 end
 
-func native_link_dll(lgr: lg.Logger, opt &: Dr, obj: str, dll: str, triple: str, o: lv.Options): int:
+func native_link_dll(
+    lgr: lg.Logger, opt &: Dr, obj: str, dll: str, triple: str, o0: lv.Options
+): int:
+    mut o := o0
+    mut res := ""
+    if not win_res_attach(lgr, o, dll, triple, true, res):
+        ret 1
+    end
+    rc := native_link_dll_with(lgr, opt, obj, dll, triple, o)
+    win_res_drop(res)
+    ret rc
+end
+
+func native_link_dll_with(
+    lgr: lg.Logger, opt &: Dr, obj: str, dll: str, triple: str, o: lv.Options
+): int:
     mode := linker_mode(opt)
     stem := native_dll_stem(opt)
     implib := pth.PathJoin(pth.PathDir(dll), "lib" + stem + ".dll.a")
@@ -1207,23 +1294,11 @@ func native_link_dll(lgr: lg.Logger, opt &: Dr, obj: str, dll: str, triple: str,
         end
     end
     mut cmd := native_link_cmd(obj, dll, triple, o) + ` -shared "-Wl,--out-implib,` + implib + `"`
-    mut rerr := ""
-    res := win_res_object(obj, dll, tri_arch(triple), true, rerr)
-    if str.Len(rerr) > 0:
-        lg.Log(lgr, lg.PH_DRIVER, lg.LOG_ERROR, rerr)
-        ret 1
-    end
-    if str.Len(res) > 0:
-        cmd += ` "` + res + `"`
-    end
     lg.Log(lgr, lg.PH_DRIVER, lg.LOG_INFO, "native link: " + cmd)
     if SALAM_OS_WINDOWS:
         cmd = `"` + cmd + `"`
     end
     rc := os.Run(cmd)
-    if str.Len(res) > 0:
-        _rr := os.Remove(res)
-    end
     if rc != 0:
         mut why := ""
         if builtin_pick(triple, o, why) != 0:
@@ -1261,6 +1336,47 @@ func win_res_object(obj: str, exe: str, arch: str, dll: bool, err &: str): str:
         ret ""
     end
     ret path
+end
+
+func win_res_attach(
+    lgr: lg.Logger, o &: lv.Options, out: str, triple: str, dll: bool, res &: str
+): bool:
+    res = ""
+    if not win_target(triple) or not win_resources_used():
+        ret true
+    end
+    g_ll_tmp_seq++
+    name := "salam-res-" + driver_pid() + "-" + time.NowMicros() + "-" + g_ll_tmp_seq
+    mut base := pth.PathJoin(os.TempDir(), name)
+    each bad in ["\"", "$", "&", "'", "(", ")", ";", "<", ">", "`", "|"]:
+        if str.Contains(base, bad):
+            base = name
+        end
+    end
+    mut err := ""
+    res = win_res_object(base, out, tri_arch(triple), dll, err)
+    if str.Len(err) > 0:
+        lg.Log(lgr, lg.PH_DRIVER, lg.LOG_ERROR, err)
+        ret false
+    end
+    mut libs := Vector {} as Vector<str>
+    mut kinds := Vector {} as Vector<str>
+    repeat o.link_libs.Len() in i:
+        libs.Push(o.link_libs.Get(i))
+        kinds.Push(i < o.link_kinds.Len() ? o.link_kinds.Get(i) : "")
+    end
+    libs.Push(res)
+    kinds.Push("")
+    o.link_libs = libs
+    o.link_kinds = kinds
+    o.nlink = o.link_libs.Len()
+    ret true
+end
+
+func win_res_drop(res: str):
+    if str.Len(res) > 0:
+        _rm := os.Remove(res)
+    end
 end
 
 func win_settings(opt &: Dr): str:
@@ -1433,10 +1549,9 @@ func native_link(lgr: lg.Logger, obj: str, exe: str, triple: str, o: lv.Options)
     if not lib_specs_safe(lgr, o):
         ret 1
     end
-    win := win_target(triple) and win_resources_used()
     mut lerr := ""
     mut lrc := -1
-    if not win:
+    if o.extra_objects.Len() == 0:
         lrc = lb.LinkObject(
             obj, exe, triple, o.sysroot, o.link_libs, o.link_kinds, o.lib_paths, g_win_gui, lerr
         )
@@ -1462,26 +1577,12 @@ func native_link(lgr: lg.Logger, obj: str, exe: str, triple: str, o: lv.Options)
         ret 1
     end
     mut cmd := native_link_cmd(obj, exe, triple, o)
-    mut res := ""
-    if win:
-        res = win_res_object(obj, exe, tri_arch(triple), false, lerr)
-        if str.Len(lerr) > 0:
-            lg.Log(lgr, lg.PH_DRIVER, lg.LOG_ERROR, lerr)
-            ret 1
-        end
-        if str.Len(res) > 0:
-            cmd += ` "` + res + `"`
-        end
-    end
     if g_win_gui:
         cmd += " -mwindows"
     end
     lg.Log(lgr, lg.PH_DRIVER, lg.LOG_INFO, "native link: " + cmd)
     have_cc := not str.Equals(native_linker(triple), "cc") or host_linker_present()
     rc := have_cc ? os.Run(cmd) : 127
-    if str.Len(res) > 0:
-        _rr := os.Remove(res)
-    end
     if rc != 0:
         mut why := ""
         if builtin_pick(triple, o, why) != 0:
@@ -1560,8 +1661,8 @@ end
 
 func native_finish(lgr: lg.Logger, opt &: Dr, o: lv.Options, ll_src: str, ok: bool, why: str): int:
     if not ok:
-        lg.Log(lgr, lg.PH_DRIVER, lg.LOG_ERROR, why)
-        ret 1
+        lg.Log(lgr, lg.PH_DRIVER, opt.native_auto ? lg.LOG_INFO : lg.LOG_ERROR, why)
+        ret opt.native_auto ? RC_LLVM_UNSUPPORTED : 1
     end
     mut triple := o.target_triple
     if str.Len(triple) == 0:
@@ -1572,6 +1673,20 @@ func native_finish(lgr: lg.Logger, opt &: Dr, o: lv.Options, ll_src: str, ok: bo
     if tos < 0:
         lg.Log(lgr, lg.PH_DRIVER, lg.LOG_ERROR, terr)
         ret 1
+    end
+    if o.mark_units:
+        mut out := opt.output
+        if str.Len(out) == 0:
+            out = output_stem_of(opt.input)
+        end
+        out = exe_name_for(out, triple)
+        if unit_cached_build(lgr, opt, o, triple, out, ll_src):
+            lg.Log(lgr, lg.PH_DRIVER, lg.LOG_INFO, co.Format1(i18.Tr("wrote %s"), co.ArgStr(out)))
+            if str.Len(opt.exe_path) == 0:
+                opt.exe_path = out
+            end
+            ret 0
+        end
     end
     _pt := pf.Begin(pf.TP_CODEGEN, opt.input)
     mut g := ng.New(tos)
@@ -1585,8 +1700,10 @@ func native_finish(lgr: lg.Logger, opt &: Dr, o: lv.Options, ll_src: str, ok: bo
     built := ng.Run(g, ll_src)
     pf.End(pf.TP_CODEGEN, _pt)
     if not built:
-        lg.Log(lgr, lg.PH_DRIVER, lg.LOG_ERROR, ng.Error(g))
-        ret 1
+        lg.Log(
+            lgr, lg.PH_DRIVER, opt.native_auto ? lg.LOG_INFO : lg.LOG_ERROR, ng.Error(g)
+        )
+        ret opt.native_auto ? RC_LLVM_UNSUPPORTED : 1
     end
     stem := output_stem_of(opt.input)
     if opt.native_asm:
@@ -1633,12 +1750,18 @@ func native_finish(lgr: lg.Logger, opt &: Dr, o: lv.Options, ll_src: str, ok: bo
     end
     _pl := pf.Begin(pf.TP_LINK, exe)
     g_icf = opt.icf
-    mut rc := is_dll ? native_link_dll(lgr, opt, obj, exe, triple, o) : builtin_link_mode(
-        lgr, obj, exe, triple, o, linker_mode(opt)
+    mut lo := o
+    mut res := ""
+    if not is_dll and not win_res_attach(lgr, lo, exe, triple, false, res):
+        _ro := os.Remove(obj)
+        ret 1
+    end
+    mut rc := is_dll ? native_link_dll(lgr, opt, obj, exe, triple, lo) : builtin_link_mode(
+        lgr, obj, exe, triple, lo, linker_mode(opt)
     )
     mut keep := opt.keep_temp
     if rc == -1:
-        rc = native_link(lgr, obj, exe, triple, o)
+        rc = native_link(lgr, obj, exe, triple, lo)
         if rc == 0 and o.debug_info and is_apple(triple) and not mac_dsym(lgr, exe):
             lg.Log(
                 lgr, lg.PH_DRIVER, lg.LOG_WARN, "no dsymutil found; the debug info stays in " + obj
@@ -1647,16 +1770,21 @@ func native_finish(lgr: lg.Logger, opt &: Dr, o: lv.Options, ll_src: str, ok: bo
         end
     end
     pf.End(pf.TP_LINK, _pl)
+    win_res_drop(res)
     if keep:
         lg.Log(lgr, lg.PH_DRIVER, lg.LOG_INFO, "kept native object: " + obj)
     else:
         _rm := os.Remove(obj)
     end
     if rc != 0:
-        ret rc
+        ret opt.native_auto ? RC_LLVM_LINK_FAILED : rc
+    end
+    if not is_dll:
+        protect_binary(lgr, opt, exe)
     end
     lg.Log(lgr, lg.PH_DRIVER, lg.LOG_INFO, co.Format1(i18.Tr("wrote %s"), co.ArgStr(exe)))
     if is_dll:
+        opt.built_path = exe
         ret 0
     end
     if str.Len(opt.exe_path) == 0:
@@ -1786,8 +1914,8 @@ func native_lib_finish(
     prog: int
 ): int:
     if not ok:
-        lg.Log(lgr, lg.PH_DRIVER, lg.LOG_ERROR, why)
-        ret 1
+        lg.Log(lgr, lg.PH_DRIVER, opt.native_auto ? lg.LOG_INFO : lg.LOG_ERROR, why)
+        ret opt.native_auto ? RC_LLVM_UNSUPPORTED : 1
     end
     mut triple := o.target_triple
     if str.Len(triple) == 0:
@@ -1811,8 +1939,8 @@ func native_lib_finish(
     built := ng.Run(g, ll_src)
     pf.End(pf.TP_CODEGEN, _pt)
     if not built:
-        lg.Log(lgr, lg.PH_DRIVER, lg.LOG_ERROR, ng.Error(g))
-        ret 1
+        lg.Log(lgr, lg.PH_DRIVER, opt.native_auto ? lg.LOG_INFO : lg.LOG_ERROR, ng.Error(g))
+        ret opt.native_auto ? RC_LLVM_UNSUPPORTED : 1
     end
     mut stem := opt.lib_name
     if str.Len(stem) == 0:
@@ -1831,7 +1959,7 @@ func native_lib_finish(
         ret 2
     end
     if str.Equals(opt.lib_kind, "static") or win:
-        ret llvm_lib_finish(lgr, opt, obj, o.link_libs, a, prog, final, stem)
+        ret native_lib_rc(opt, llvm_lib_finish(lgr, opt, obj, o.link_libs, a, prog, final, stem))
     end
     _pl := pf.Begin(pf.TP_LINK, final)
     g_icf = opt.icf
@@ -1840,7 +1968,7 @@ func native_lib_finish(
     )
     pf.End(pf.TP_LINK, _pl)
     if rc == -1:
-        ret llvm_lib_finish(lgr, opt, obj, o.link_libs, a, prog, final, stem)
+        ret native_lib_rc(opt, llvm_lib_finish(lgr, opt, obj, o.link_libs, a, prog, final, stem))
     end
     if opt.keep_temp:
         lg.Log(lgr, lg.PH_DRIVER, lg.LOG_INFO, "kept native object: " + obj)
@@ -1848,7 +1976,14 @@ func native_lib_finish(
         _rm := os.Remove(obj)
     end
     if rc != 0:
-        ret rc
+        ret native_lib_rc(opt, rc)
     end
     ret lib_write_api(opt, a, prog, final, stem)
+end
+
+func native_lib_rc(opt &: Dr, rc: int): int:
+    if rc != 0 and opt.native_auto:
+        ret RC_LLVM_LINK_FAILED
+    end
+    ret rc
 end

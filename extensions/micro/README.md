@@ -92,7 +92,7 @@ express the boundary properly.
 root:
 
 ```sh
-salam exec extensions/tools/gen_syntaxes.salam --timeout=180000
+salam run --backend=vm extensions/tools/gen_syntaxes.salam --timeout=180000
 ```
 
 The `salam/` plugin folder is written by hand.

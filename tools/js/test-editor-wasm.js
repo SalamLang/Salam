@@ -63,6 +63,15 @@ const cases = [
       out.indexOf("<script>") >= 0 && out.indexOf("Clicked ${") >= 0,
   },
   {
+    name: "a page importing the UI package builds from the shipped std cache",
+    kind: "layout",
+    lang: "en",
+    src: 'import gui.ui\n\nfunc check():\n    println ui.ScopeRuns()\nend\n\npage:\n    button:\n        click = check\n        content = "Check"\n    end\nend\n',
+    want: (out) =>
+      out.indexOf("function ui_ScopeRuns") >= 0 && _sbrk(0) >>> 0 < 536870912,
+    limit: 10000,
+  },
+  {
     name: "a page run as a program points to layout mode",
     kind: "app",
     lang: "en",
@@ -103,6 +112,7 @@ global.require = require;
 global.__dirname = dir;
 global.__filename = path.join(dir, js);
 global.Module = {
+  thisProgram: "./this.program",
   locateFile: (f) => path.join(dir, f),
   print: () => {},
   printErr: () => {},
@@ -130,10 +140,25 @@ global.Module.onRuntimeInitialized = () => {
       const failed = Module._salam_web_last_failed() === 1;
       check(
         c.name + " in " + ms + " ms",
-        failed === !!c.fail && c.want(out),
+        failed === !!c.fail && c.want(out) && !(c.limit && ms > c.limit),
         out,
       );
     }
+    const ui = cases.find((c) => c.name.indexOf("shipped std cache") >= 0).src;
+    let early = 0;
+    let rebuilt = true;
+    for (let i = 0; i < 40; i++) {
+      const line = "    println ui.ScopeRuns()\n";
+      lay(ui.replace(line, line.repeat(i + 1)), "en");
+      rebuilt = rebuilt && Module._salam_web_last_failed() === 0;
+      if (i === 9) early = _sbrk(0) >>> 0;
+    }
+    const grown = (_sbrk(0) >>> 0) - early;
+    check(
+      "rebuilding a UI page does not keep growing the heap",
+      rebuilt && Math.abs(grown) < 8388608,
+      grown + " bytes over 30 builds",
+    );
     const cards =
       'page:\n    title = "Cards"\n    design = "shadcn"\n    card:\n        card header:\n            card title: content = "Title" end\n        end\n    end\nend\n';
     const first = lay(cards, "en");

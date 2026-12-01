@@ -101,6 +101,11 @@ func lay_fold_ident(cx &: LayFoldCx, a &: at.Ast, nid: int, out &: LayVal, depth
     end
     decl := lay_const_decl(a, cx.prog, name)
     if decl == 0:
+        given := const_lookup(name)
+        if given >= 0 and g_sm_const_op.Get(given) == tok.TK_STRING:
+            out = LayVal { kind = LV_STR, s = g_sm_const_str.Get(given) }
+            ret LF_OK
+        end
         ret LF_RUNTIME
     end
     init := at.Get(a, decl).a
@@ -429,9 +434,45 @@ func lay_fold(cx &: LayFoldCx, a &: at.Ast, nid: int, out &: LayVal, depth: int)
                 ret lay_fold(cx, a, val, out, depth + 1)
             end
         end
+        mut home := 0
+        cv := lay_pkg_const(a, nid, cx.shadow, home)
+        if cv != 0:
+            outer := cx.prog
+            cx.prog = home
+            rc := lay_fold(cx, a, cv, out, depth + 1)
+            cx.prog = outer
+            ret rc
+        end
         ret LF_RUNTIME
     end
     ret LF_RUNTIME
+end
+
+func lay_pkg_const(a &: at.Ast, nid: int, shadow: Vector<str>, home &: int): int:
+    if nid == 0:
+        ret 0
+    end
+    n := at.Get(a, nid)
+    if n.kind != at.AST_MEMBER or n.a == 0 or at.KindOf(a, n.a) != at.AST_IDENTIFIER:
+        ret 0
+    end
+    pkg := at.Get(a, n.a).name
+    each name in shadow:
+        if str.Equals(name, pkg):
+            ret 0
+        end
+    end
+    repeat g_lay_pkg_names.Len() in i:
+        if not str.Equals(g_lay_pkg_names.Get(i), pkg):
+            continue
+        end
+        decl := lay_const_decl(a, g_lay_pkg_progs.Get(i), n.name)
+        if decl != 0 and at.Get(a, decl).is_pub:
+            home = g_lay_pkg_progs.Get(i)
+            ret at.Get(a, decl).a
+        end
+    end
+    ret 0
 end
 
 func lay_enum_member_value(a &: at.Ast, prog: int, type_name: str, member_name: str): int:
@@ -910,7 +951,7 @@ func lay_fold_list_attr(s &: Sema, a &: at.Ast, attr: int, vid: int, runtime: bo
         if usid != 0:
             mut usy := s.syms.Get(usid)
             usy.used = true
-            s.syms.Set(usid, usy)
+            sym_put(s, usid, usy)
         end
     end
     if rc == LF_REPORTED:
@@ -954,6 +995,21 @@ func lay_fold_attr(s &: Sema, a &: at.Ast, attr: int, ai: int, runtime: bool): b
         ret lay_fold_list_attr(s, a, attr, vid, runtime)
     end
     if lay_is_css_function(s, a, vid):
+        if not runtime and ai >= 0 and g_lay_attrs.Get(ai).dest == LA_CONTENT and
+            scope_lookup(s, s.cur, at.Get(a, v.a).name) <= 0:
+            serr(
+                s,
+                129,
+                span_of(a, vid),
+                co.Format1(
+                    i18.Tr(
+                        "'%s' is not known at compile time: a static layout can only use literals, constants and operators on them"
+                    ),
+                    co.ArgStr(lay_expr_text(a, vid))
+                )
+            )
+            ret false
+        end
         ret true
     end
     if v.kind == at.AST_IDENTIFIER and lay_const_sym(s, v.name) == 0:
@@ -979,7 +1035,7 @@ func lay_fold_attr(s &: Sema, a &: at.Ast, attr: int, ai: int, runtime: bool): b
         if usid > 0:
             mut usy := s.syms.Get(usid)
             usy.used = true
-            s.syms.Set(usid, usy)
+            sym_put(s, usid, usy)
         end
         ret true
     end
@@ -993,7 +1049,7 @@ func lay_fold_attr(s &: Sema, a &: at.Ast, attr: int, ai: int, runtime: bool): b
         if usid != 0:
             mut usy := s.syms.Get(usid)
             usy.used = true
-            s.syms.Set(usid, usy)
+            sym_put(s, usid, usy)
         end
     end
     if rc == LF_REPORTED:

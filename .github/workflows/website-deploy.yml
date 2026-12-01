@@ -5,6 +5,24 @@ on:
     branches:
       - main
   workflow_dispatch:
+    inputs:
+      target:
+        description: What to run
+        type: choice
+        options:
+          - current
+          - new-site-build
+          - new-site
+          - redirects
+        default: current
+      sites:
+        description: Languages of the new site to publish
+        type: choice
+        options:
+          - en
+          - en fa
+          - fa
+        default: en
 permissions:
   contents: read
 concurrency:
@@ -26,7 +44,7 @@ jobs:
         .github/workflows/_changes.yml
   build:
     needs: changes
-    if: needs.changes.outputs.run == 'true'
+    if: needs.changes.outputs.run == 'true' && (inputs.target || 'current') == 'current'
     name: Build
     runs-on: ubuntu-24.04
     steps:
@@ -129,7 +147,7 @@ jobs:
 
   examples:
     needs: changes
-    if: needs.changes.outputs.run == 'true'
+    if: needs.changes.outputs.run == 'true' && (inputs.target || 'current') == 'current'
     name: Examples ${{ matrix.shard }}/${{ strategy.job-total }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -181,11 +199,108 @@ jobs:
           echo "a shard of the examples check did not pass: ${{ needs.examples.result }}" >&2
           exit 1
 
-  deploy-fa:
-    name: Deploy the Persian site to salamlang.ir
-    needs: build
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+  new-site-build:
+    name: Build the new site
+    needs: changes
+    if: >-
+      (github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.changes.outputs.run == 'true') ||
+      (github.event_name == 'workflow_dispatch' && (inputs.target == 'new-site-build' || inputs.target == 'new-site'))
     runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Install a seed compiler
+        id: seed
+        uses: ./.github/actions/setup-salam # zizmor: ignore[self-repository]
+
+      - name: Restore the self-hosted compiler
+        id: compiler
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: salam
+          key: site-selfhost-${{ runner.os }}-${{ steps.seed.outputs.version }}-${{ hashFiles('compiler/**', 'std/**', 'tools/bash/build-selfhost.sh', 'salam.cfg', 'VERSION') }}
+
+      - name: Build the compiler from this checkout
+        if: steps.compiler.outputs.cache-hit != 'true'
+        run: sh tools/bash/build-selfhost.sh
+
+      - name: Find the release that ships the Salam Agent
+        id: agent
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -eu
+          name=$(gh api "repos/$GH_REPO/releases?per_page=50" --jq '
+            [.[] | select(.draft == false and .prerelease == false)
+                 | {tag: .tag_name, file: ([.assets[].name | select(test("^salam-agent-.+-windows-x86_64-setup[.]exe$"))][0])}
+                 | select(.file != null)][0] | "\(.tag) \(.file)"' 2>/dev/null || true)
+          tag=${name%% *}
+          file=${name#* }
+          version=${file#salam-agent-}
+          version=${version%-windows-x86_64-setup.exe}
+          if [ -z "$tag" ] || [ "$tag" = null ] || [ -z "$version" ]; then
+            echo "no published release carries the agent yet; the site links to v<VERSION>"
+            exit 0
+          fi
+          echo "the agent downloads come from $tag (version $version)"
+          {
+            echo "tag=$tag"
+            echo "version=$version"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Find the release that ships the Android app
+        id: android
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -eu
+          tag=$(gh api "repos/$GH_REPO/releases?per_page=50" --jq '
+            [.[] | select(.draft == false and .prerelease == false)
+                 | select([.assets[].name | select(test("-android-universal[.]apk$"))] | length > 0)
+                 | .tag_name][0] // empty' 2>/dev/null || true)
+          if [ -z "$tag" ]; then
+            echo "no published release carries the Android app yet; the site links to v<VERSION>"
+            exit 0
+          fi
+          echo "the Android app comes from $tag"
+          version="${tag#android-}"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=${version#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Build the release
+        run: sh website/deploy/build.sh "$RUNNER_TEMP/release"
+        env:
+          SITE_RELEASE_VERSION: ${{ steps.seed.outputs.version }}
+          SITE_ANDROID_VERSION: ${{ steps.android.outputs.version }}
+          SITE_ANDROID_TAG: ${{ steps.android.outputs.tag }}
+          SITE_AGENT_TAG: ${{ steps.agent.outputs.tag }}
+          SITE_AGENT_VERSION: ${{ steps.agent.outputs.version }}
+
+      - name: Pack the release
+        run: tar -C "$RUNNER_TEMP/release" -czf "$RUNNER_TEMP/site-release.tar.gz" .
+
+      - name: Upload the release
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: site-release
+          path: ${{ runner.temp }}/site-release.tar.gz
+          retention-days: 7
+
+  new-site-deploy:
+    name: Deploy the new site to the Salam server
+    needs: new-site-build
+    if: >-
+      !cancelled() && needs.new-site-build.result == 'success' &&
+      (github.event_name == 'push' || inputs.target == 'new-site')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     concurrency:
       group: deploy-website-server
       cancel-in-progress: false
@@ -196,51 +311,78 @@ jobs:
           persist-credentials: false
           sparse-checkout: .github/actions
 
-      - name: Download the site
+      - name: Download the release
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: website-fa
-          path: site
+          name: site-release
+          path: packed
 
-      - name: Upload to the server
+      - name: Unpack the release
+        run: |
+          set -eu
+          mkdir release
+          tar -C release -xzf packed/site-release.tar.gz
+
+      - name: Upload and start the containers
         uses: ./.github/actions/deploy-ssh # zizmor: ignore[self-repository]
         with:
-          source: site
-          target: ${{ secrets.SSH_PATH_SITE }}
+          source: release
+          target: /opt/salam-site/incoming
           host: ${{ secrets.SSH_HOST }}
           port: ${{ secrets.SSH_PORT || '22' }}
           username: ${{ secrets.SSH_USERNAME }}
           private-key: ${{ secrets.SSH_PRIVATEKEY }}
           password: ${{ secrets.SSH_PASSWORD }}
           known-hosts: ${{ secrets.SSH_KNOWN_HOSTS }}
-          allowed-root: /hosts/
+          allowed-root: /opt/salam-site/
+          after: SITES='${{ inputs.sites || 'en fa' }}' bash /opt/salam-site/incoming/server-deploy.sh
 
-  deploy-en:
-    name: Deploy the English site to GitHub Pages
-    needs: build
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+  redirects:
+    name: Replace GitHub Pages with redirects to en.salamlang.ir
+    if: github.event_name == 'workflow_dispatch' && inputs.target == 'redirects'
     runs-on: ubuntu-24.04
+    timeout-minutes: 60
     permissions:
       contents: write
     concurrency:
       group: publish-gh-pages
       cancel-in-progress: false
     steps:
+      - name: Check that the new address answers
+        run: curl -fsS --retry 3 --max-time 20 -o /dev/null https://en.salamlang.ir/
+
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          sparse-checkout: .github/actions
+          fetch-depth: 0
 
-      - name: Download the English site
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - name: Install a seed compiler
+        id: seed
+        uses: ./.github/actions/setup-salam # zizmor: ignore[self-repository]
+
+      - name: Restore the self-hosted compiler
+        id: compiler
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          name: website-en
-          path: site-en
+          path: salam
+          key: site-selfhost-${{ runner.os }}-${{ steps.seed.outputs.version }}-${{ hashFiles('compiler/**', 'std/**', 'tools/bash/build-selfhost.sh', 'salam.cfg', 'VERSION') }}
+
+      - name: Build the compiler from this checkout
+        if: steps.compiler.outputs.cache-hit != 'true'
+        run: sh tools/bash/build-selfhost.sh
+
+      - name: Build the release
+        run: sh website/deploy/build.sh "$RUNNER_TEMP/release"
+
+      - name: Write one redirect page per address
+        env:
+          SALAM_STD: ${{ github.workspace }}/std
+        run: ./salam run website/deploy/redirects.salam "$RUNNER_TEMP/release/static/en" "$RUNNER_TEMP/redirects"
 
       - name: Publish to the gh-pages branch
         uses: ./.github/actions/publish-gh-pages # zizmor: ignore[self-repository]
         with:
-          source: site-en
+          source: ${{ runner.temp }}/redirects
           token: ${{ secrets.GITHUB_TOKEN }}
-          message: 'Publish the English website'
+          message: 'Redirect the English website to en.salamlang.ir'

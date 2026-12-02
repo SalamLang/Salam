@@ -1,0 +1,402 @@
+package semantic
+
+import str
+
+include co "../sal_core.salam"
+include tok "../token.salam"
+include at "../ast.salam"
+include i18 "../i18n.salam"
+
+const NA_ERR := -1
+const NA_AMBIG := -2
+const NA_NONE := 0
+
+func na_is_named(a &: at.Ast, arg: int): bool:
+    if arg == 0 or at.KindOf(a, arg) != at.AST_ASSIGN:
+        ret false
+    end
+    an := at.Get(a, arg)
+    ret an.op == tok.TK_ASSIGN and an.a != 0 and at.KindOf(a, an.a) == at.AST_IDENTIFIER
+end
+
+func na_has_named(a &: at.Ast, n: int): bool:
+    cnt := at.ChildCount(a, n)
+    repeat cnt in i:
+        if na_is_named(a, at.Child(a, n, i)):
+            ret true
+        end
+    end
+    ret false
+end
+
+func na_arg_name(a &: at.Ast, arg: int): str:
+    ret at.Get(a, at.Get(a, arg).a).name
+end
+
+func na_params(a &: at.Ast, decl: int): Vector<int>:
+    mut out := Vector {} as Vector<int>
+    fn := at.Get(a, decl)
+    repeat fn.list.Len() in i:
+        pid := fn.list.Get(i)
+        if at.KindOf(a, pid) == at.AST_PARAM:
+            out.Push(pid)
+        end
+    end
+    ret out
+end
+
+func na_find_param(a &: at.Ast, params: Vector<int>, name: str): int:
+    repeat params.Len() in i:
+        if su_ident_eq(at.Get(a, params.Get(i)).name, name):
+            ret i
+        end
+    end
+    ret -1
+end
+
+func na_param_list(a &: at.Ast, params: Vector<int>): str:
+    mut out := ""
+    repeat params.Len() in i:
+        if i > 0:
+            out += ", "
+        end
+        out += at.Get(a, params.Get(i)).name
+    end
+    ret out
+end
+
+func na_simple_default(a &: at.Ast, d: int): bool:
+    if d == 0:
+        ret false
+    end
+    k := at.KindOf(a, d)
+    if k == at.AST_LITERAL:
+        ret true
+    end
+    if k == at.AST_UNARY:
+        dn := at.Get(a, d)
+        ret dn.op == tok.TK_MINUS and dn.a != 0 and at.KindOf(a, dn.a) == at.AST_LITERAL
+    end
+    ret false
+end
+
+func na_check_values(s &: Sema, a &: at.Ast, n: int):
+    cnt := at.ChildCount(a, n)
+    repeat cnt in i:
+        arg := at.Child(a, n, i)
+        if na_is_named(a, arg):
+            _v := sema_check_expr(s, a, at.Get(a, arg).b)
+        else:
+            _w := sema_check_expr(s, a, arg)
+        end
+    end
+end
+
+func na_pick_decl(s &: Sema, a &: at.Ast, fsym: int, n: int): int:
+    mut fv := sym_at(s, fsym)
+    fv.used = true
+    sym_put(s, fsym, fv)
+    ov := fv.overloads
+    if ov.Len() == 0:
+        ret fv.decl
+    end
+    if ov.Len() == 1:
+        ret sig_at(s, ov.Get(0)).decl
+    end
+    cnt := at.ChildCount(a, n)
+    mut found := 0
+    mut hits := 0
+    repeat ov.Len() in oi:
+        d := sig_at(s, ov.Get(oi)).decl
+        if d == 0:
+            continue
+        end
+        params := na_params(a, d)
+        mut fits := cnt <= params.Len()
+        repeat cnt in ai:
+            arg := at.Child(a, n, ai)
+            if na_is_named(a, arg) and na_find_param(a, params, na_arg_name(a, arg)) < 0:
+                fits = false
+            end
+        end
+        params.Free()
+        if fits:
+            found = d
+            hits++
+        end
+    end
+    if hits == 1:
+        ret found
+    end
+    if hits == 0:
+        ret sig_at(s, ov.Get(0)).decl
+    end
+    ret NA_AMBIG
+end
+
+func na_member_lookup(s &: Sema, a &: at.Ast, members: int, name: str): int:
+    direct := scope_lookup_local(s, members, name)
+    if direct != 0:
+        ret direct
+    end
+    alt := su_alt_spelling(name)
+    if not str.Equals(alt, name):
+        m := scope_lookup_local(s, members, alt)
+        if m != 0:
+            ret m
+        end
+    end
+    msc := scope_at(s, members)
+    repeat msc.symbols.Len() in i:
+        sid := msc.symbols.Get(i)
+        d := sym_at(s, sid)
+        if d.decl == 0 or d.kind == SYM_PACKAGE:
+            continue
+        end
+        al := at.Aliases(a, at.Get(a, d.decl).ext)
+        if aliases_have(al, "fa", name) or aliases_have(al, "en", name):
+            ret sid
+        end
+    end
+    ret 0
+end
+
+func na_root_is_type_or_pkg(s &: Sema, a &: at.Ast, e: int): bool:
+    mut root := e
+    until root != 0 and at.KindOf(a, root) == at.AST_MEMBER:
+        root = at.Get(a, root).a
+    end
+    if root == 0 or at.KindOf(a, root) != at.AST_IDENTIFIER:
+        ret false
+    end
+    sy := scope_lookup(s, s.cur, at.Get(a, root).name)
+    if sy == 0:
+        ret true
+    end
+    k := sym_at(s, sy).kind
+    ret k != SYM_VAR and k != SYM_PARAM and k != SYM_CONST
+end
+
+func na_decl_of(
+    s &: Sema, a &: at.Ast, n: int, callee: int, ckind: int, pre_objt &: int, pre_done &: bool
+): int:
+    if ckind == at.AST_IDENTIFIER:
+        fsym := scope_lookup(s, s.cur, at.Get(a, callee).name)
+        if fsym == 0 or sym_at(s, fsym).kind != SYM_FUNC:
+            ret 0
+        end
+        ret na_pick_decl(s, a, fsym, n)
+    end
+    if ckind != at.AST_MEMBER:
+        ret 0
+    end
+    obj := at.Get(a, callee).a
+    if obj == 0:
+        ret 0
+    end
+    mname := at.Get(a, callee).name
+    if at.KindOf(a, obj) == at.AST_IDENTIFIER:
+        pk := scope_lookup(s, s.cur, at.Get(a, obj).name)
+        if pk != 0 and sym_at(s, pk).kind == SYM_PACKAGE:
+            fs := na_member_lookup(s, a, sym_at(s, pk).members, mname)
+            if fs == 0 or sym_at(s, fs).kind != SYM_FUNC:
+                ret 0
+            end
+            ret na_pick_decl(s, a, fs, n)
+        end
+    end
+    if na_root_is_type_or_pkg(s, a, obj):
+        ret 0
+    end
+    pre_objt = sema_check_expr(s, a, obj)
+    pre_done = true
+    if type_is_error(s, pre_objt):
+        ret NA_ERR
+    end
+    ssym := struct_sym_of(s, pre_objt)
+    if ssym == 0:
+        ret 0
+    end
+    m := na_member_lookup(s, a, sym_at(s, ssym).members, mname)
+    if m == 0 or sym_at(s, m).kind != SYM_METHOD:
+        ret 0
+    end
+    ret na_pick_decl(s, a, m, n)
+end
+
+func na_fail(s &: Sema, a &: at.Ast, n: int, code: int, sp: co.SrcSpan, msg: str, help: str): int:
+    if str.Len(help) > 0:
+        serr_help(s, code, sp, msg, help)
+    else:
+        serr(s, code, sp, msg)
+    end
+    na_check_values(s, a, n)
+    ret NA_ERR
+end
+
+func na_rewrite(
+    s &: Sema, a &: at.Ast, n: int, callee: int, ckind: int, pre_objt &: int, pre_done &: bool
+): int:
+    sp := span_of(a, n)
+    decl := na_decl_of(s, a, n, callee, ckind, pre_objt, pre_done)
+    if decl == NA_ERR:
+        na_check_values(s, a, n)
+        ret NA_ERR
+    end
+    if decl == NA_AMBIG:
+        ret na_fail(
+            s,
+            a,
+            n,
+            334,
+            sp,
+            i18.Tr("several overloads accept these named arguments, so the call is ambiguous"),
+            i18.Tr("pass the arguments by position here")
+        )
+    end
+    if decl == 0 or at.Get(a, decl).is_variadic:
+        ret na_fail(
+            s,
+            a,
+            n,
+            334,
+            sp,
+            i18.Tr(
+                "named arguments work only for calls to functions and methods declared with 'func'"
+            ),
+            i18.Tr("pass the arguments by position here")
+        )
+    end
+    fname := at.Get(a, decl).name
+    params := na_params(a, decl)
+    defer params.Free()
+    cnt := at.ChildCount(a, n)
+    mut slots := Vector {} as Vector<int>
+    defer slots.Free()
+    repeat params.Len():
+        slots.Push(0)
+    end
+    mut seen_named := false
+    repeat cnt in i:
+        arg := at.Child(a, n, i)
+        if not na_is_named(a, arg):
+            if seen_named:
+                ret na_fail(
+                    s,
+                    a,
+                    n,
+                    333,
+                    span_of(a, arg),
+                    i18.Tr("a positional argument cannot follow a named argument"),
+                    i18.Tr("put the positional arguments first")
+                )
+            end
+            if i >= params.Len():
+                ret na_fail(
+                    s,
+                    a,
+                    n,
+                    332,
+                    span_of(a, arg),
+                    co.Format3(
+                        i18.Tr("'%s' takes %zu argument%s"),
+                        co.ArgStr(fname),
+                        co.ArgUint(params.Len() as u64),
+                        co.ArgStr(plural_suffix(params.Len()))
+                    ),
+                    ""
+                )
+            end
+            slots.Set(i, arg)
+            continue
+        end
+        seen_named = true
+        nm := na_arg_name(a, arg)
+        j := na_find_param(a, params, nm)
+        if j < 0:
+            ret na_fail(
+                s,
+                a,
+                n,
+                330,
+                span_of(a, at.Get(a, arg).a),
+                co.Format2(
+                    i18.Tr("'%s' has no parameter named '%s'"), co.ArgStr(fname), co.ArgStr(nm)
+                ),
+                params.Len() == 0 ? "" : co.Format1(
+                    i18.Tr("its parameters are: %s"), co.ArgStr(na_param_list(a, params))
+                )
+            )
+        end
+        if slots.Get(j) != 0:
+            ret na_fail(
+                s,
+                a,
+                n,
+                331,
+                span_of(a, at.Get(a, arg).a),
+                co.Format1(i18.Tr("argument '%s' is given more than once"), co.ArgStr(nm)),
+                ""
+            )
+        end
+        slots.Set(j, at.Get(a, arg).b)
+    end
+    mut last := -1
+    repeat slots.Len() in li:
+        if slots.Get(li) != 0:
+            last = li
+        end
+    end
+    repeat params.Len() in pi:
+        if slots.Get(pi) != 0:
+            continue
+        end
+        pnode := at.Get(a, params.Get(pi))
+        if pnode.a == 0:
+            ret na_fail(
+                s,
+                a,
+                n,
+                335,
+                sp,
+                co.Format2(
+                    i18.Tr("missing argument '%s' in the call to '%s'"),
+                    co.ArgStr(pnode.name),
+                    co.ArgStr(fname)
+                ),
+                ""
+            )
+        end
+        if pi < last:
+            if not na_simple_default(a, pnode.a):
+                ret na_fail(
+                    s,
+                    a,
+                    n,
+                    336,
+                    sp,
+                    co.Format2(
+                        i18.Tr(
+                            "parameter '%s' of '%s' cannot be left out before a named argument: its default is not a literal"
+                        ),
+                        co.ArgStr(pnode.name),
+                        co.ArgStr(fname)
+                    ),
+                    i18.Tr("pass it by name as well")
+                )
+            end
+            slots.Set(pi, at.Clone(a, pnode.a))
+        end
+    end
+    mut nargs := Vector {} as Vector<int>
+    repeat slots.Len() in ni:
+        if slots.Get(ni) != 0:
+            nargs.Push(slots.Get(ni))
+        end
+    end
+    mut nv := at.Get(a, n)
+    nv.list.Free()
+    nv.list = nargs
+    at.Put(a, n, nv)
+    ret NA_NONE
+end

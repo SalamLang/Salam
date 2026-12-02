@@ -407,6 +407,17 @@ func greet(name: str, prefix: str = "Hello"):     // default arguments allowed
 end
 ```
 
+- **Named arguments.** After the positional ones, arguments may be written
+  `name = value` in any order: `area(h = 5.0)`, `box.Move(dy = 2, dx = 1)`,
+  `pkg.Draw(10, color = 3)`. A named argument may skip a parameter that has a
+  literal default (`1`, `-2.5`, `"x"`, `true`); a default that is not a literal
+  must be passed too. Errors: E330 no parameter of that name, E331 the same
+  argument twice (by position and by name or twice by name), E332 more
+  positional arguments than parameters, E333 a positional argument after a
+  named one, E334 not a call of a `func` or method (function values, builtins,
+  interface methods and overloads that stay ambiguous), E335 a required
+  parameter missing, E336 a skipped parameter whose default is not a literal.
+  Existing positional calls are unchanged.
 - **Pass by value.** Overloading by parameter types is allowed. Functions may
   call each other in any order, but every `struct`/`enum`/`type`/`interface`/
   `impl` must come **before the first function** of the file (E087), and

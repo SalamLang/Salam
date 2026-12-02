@@ -1215,6 +1215,7 @@ not the libraries.
   offers (`fs.ReadAllBytes`, `crypto.Sha256Bytes`, `tcp.ReadBytes`,
   `aws.S3GetBytes`, `Message.data`).
 - Overflow helpers in `math` (no optional types): `CheckedAdd(a, b, out)` returns `false` instead of overflowing and sets `out` only when the result fits (`CheckedSub`, `CheckedMul` likewise); `WrappingAdd/Sub/Mul` wrap; `SaturatingAdd/Sub/Mul` clamp to the `i64` range.
+- A runtime panic in a development build names the place: `salam: array index 5 out of bounds [0,3) at main.salam:7`, `runtime error: division by zero at main.salam:4`, `salam panic: Vector.pop: empty at main.salam:6`, `salam panic: no match arm matched at main.salam:5`. The path is relative to the folder you run in. A `--release` build keeps the short messages.
 - Almost nothing panics. Failure is an empty string, `0`, `-1`, `false`, an
   empty vector, a `0x0` matrix or an `err &:` out-parameter, so check the
   result: a missing file, an unknown JSON key and a server that refused a

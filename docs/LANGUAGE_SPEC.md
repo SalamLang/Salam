@@ -341,7 +341,7 @@ Consequences, each checked against the compiler:
 
 ### 7.3 Typing rules that look like syntax
 
-Operands of `and`, `or` and `not` must be `bool`, conditions must be `bool` (no truthy integers), and the bitwise operators need integer operands. Arithmetic does not mix widths without a cast. Integer `/` truncates.
+Operands of `and`, `or` and `not` must be `bool`, conditions must be `bool` (no truthy integers), and the bitwise operators need integer operands. Arithmetic on two numeric operands is computed in the wider type (an `f64` operand gives `f64`, else `f32`, else the larger integer width); integers of different signedness have no common type and need a cast. Promotion only widens: assignments, arguments and `ret` never narrow, so `y += 1.5` on an integer `y` is E002. Integer `/` truncates.
 
 ## 8. Known quirks
 

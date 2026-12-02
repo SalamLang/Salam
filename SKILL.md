@@ -447,6 +447,14 @@ x, y = y, x                   // assign several targets at once (swap)
 **Primitives:** `i8 i16 i32 i64 i128`, `u8 u16 u32 u64 u128`, `usize size`,
 `f32 f64`, `bool`, `char`, `str`, `void`. Aliases: `int`=`i32`, `uint`=`u32`,
 `float`=`f32`. Literals: `42` (int), `3.14` (f64), `true`/`false`, `null`.
+**One promotion rule:** an arithmetic or comparison expression with two numeric
+operands is computed in the wider of the two types: an `f64` operand gives `f64`,
+else an `f32` operand gives `f32`, else the integer type with the larger width
+(`3 * 2.5` is `f64`, `1 as i8 + 300 as i64` is `i64`). Integers of different
+signedness have no common type: cast one side (`a as i64 + b`). Promotion only
+widens: an assignment, argument or `ret` never narrows, so a float cannot go
+into an integer variable, and `y += 1.5` on an integer `y` is E002 for the same
+reason, with a hint to convert (`y += 1.5 as i64`) or to declare `y` as `f64`.
 **Float to integer:** `x as T` for any integer `T` truncates toward zero and
 saturates: a value above or below the range of `T` gives its max or min, and
 NaN gives 0 (`1e20 as i32` is 2147483647, `-1.5 as u8` is 0), the same on every

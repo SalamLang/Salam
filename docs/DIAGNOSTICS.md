@@ -137,3 +137,19 @@ A Windows console without virtual terminal support never gets escapes unless
   never cut, apart from the fixed per-line cap, so logs stay deterministic.
 - Persian is written in logical order. A terminal that does not do bidirectional
   layout shows it reversed; the underline cannot fix that.
+
+## What a message may mention
+
+Messages talk about the source. Names the compiler makes up while it lowers
+`try` and `throw` never appear: a type that is a throwing result prints as
+`int throw`, and a hidden temporary prints as "the error of 'try'" or "the
+value of 'try'". The same diagnostic at the same place is printed once, even
+when a generic function is checked for several types.
+
+When an unknown name is also declared in another `.salam` file of the same
+folder, the help suggests `include` for that file only if the file can be part
+of the program: a file with its own `main` and a `_test.salam` or `.test.salam`
+file are never suggested.
+
+The help of E148 (integer overflow) suggests the next wider signed type: `i64`
+for an `i32` expression and `i128` for an `i64` one.

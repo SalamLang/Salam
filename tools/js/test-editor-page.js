@@ -26,24 +26,27 @@ vc.on("jsdomError", (e) => {
 });
 
 const html = fs.readFileSync(file, "utf8");
-const dom = new JSDOM(html, {
-  runScripts: "dangerously",
-  pretendToBeVisual: true,
-  virtualConsole: vc,
-  url: "http://localhost/",
-  beforeParse(w) {
-    w.TextEncoder = TextEncoder;
-    w.TextDecoder = TextDecoder;
-    w.matchMedia = (q) => ({
-      matches: false,
-      media: q,
-      addEventListener() {},
-      removeEventListener() {},
-      addListener() {},
-      removeListener() {},
-    });
-  },
-});
+function makeDom(url) {
+  return new JSDOM(html, {
+    runScripts: "dangerously",
+    pretendToBeVisual: true,
+    virtualConsole: vc,
+    url,
+    beforeParse(w) {
+      w.TextEncoder = TextEncoder;
+      w.TextDecoder = TextDecoder;
+      w.matchMedia = (q) => ({
+        matches: false,
+        media: q,
+        addEventListener() {},
+        removeEventListener() {},
+        addListener() {},
+        removeListener() {},
+      });
+    },
+  });
+}
+const dom = makeDom("http://localhost/");
 const d = dom.window.document;
 const q = (s) => d.querySelector(s);
 
@@ -266,8 +269,64 @@ setTimeout(() => {
     errors.length === 0,
     errors.join(" | "),
   );
-  console.log(
-    failures === 0 ? "editor page ok" : failures + " check(s) failed",
+  const shared = 'func main:\n    println "سلام"\nend\n';
+  const encoded = Buffer.from(shared, "utf8").toString("base64url");
+  const link = makeDom(
+    "http://localhost/#code=" + encoded + "&lang=fa&mode=layout",
   );
-  process.exit(failures === 0 ? 0 : 1);
+  const plain = makeDom("http://localhost/#lang=ar");
+  setTimeout(() => {
+    const ld = link.window.document;
+    check(
+      "a shared link loads its code",
+      ld.querySelector("#code").value === shared,
+      ld.querySelector("#code").value,
+    );
+    check(
+      "a shared link sets the language",
+      ld.documentElement.lang === "fa" &&
+        ld
+          .querySelector('#lang-seg [data-value="fa"]')
+          .classList.contains("active"),
+    );
+    check(
+      "a shared link sets the mode",
+      ld
+        .querySelector('#mode-seg [data-value="layout"]')
+        .classList.contains("active"),
+    );
+    check(
+      "a shared link clears the address",
+      link.window.location.hash === "",
+      link.window.location.hash,
+    );
+    check(
+      "a shared link ends in an editable custom example",
+      link.window.localStorage.getItem("salam_example") === "custom" &&
+        link.window.localStorage.getItem("salam_code") === shared,
+    );
+    check(
+      "a link with only a language keeps the example code",
+      plain.window.document.documentElement.lang === "ar" &&
+        plain.window.document.querySelector("#code").value.length > 0,
+    );
+    const next = "func main:\n    println 2\nend\n";
+    link.window.location.hash =
+      "#code=" + Buffer.from(next, "utf8").toString("base64url") + "&lang=en";
+    setTimeout(() => {
+      check(
+        "a link opened in a running editor replaces the code",
+        ld.querySelector("#code").value === next,
+        ld.querySelector("#code").value,
+      );
+      check(
+        "a link opened in a running editor sets the language",
+        ld.documentElement.lang === "en",
+      );
+      console.log(
+        failures === 0 ? "editor page ok" : failures + " check(s) failed",
+      );
+      process.exit(failures === 0 ? 0 : 1);
+    }, 300);
+  }, 500);
 }, 1500);

@@ -187,6 +187,8 @@ Expected output:
 Hello, World!
 ```
 
+The exact syntax, with a grammar, the operator precedence table and a list of known quirks, is in [LANGUAGE_SPEC.md](LANGUAGE_SPEC.md).
+
 ## 🏗️ Compiling a Program with `salam build`
 
 ```sh

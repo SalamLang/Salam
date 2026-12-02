@@ -1,0 +1,634 @@
+# Salam language reference
+
+This document is the reference grammar of Salam as the current compiler accepts it. It covers the lexical structure, declarations, statements, expressions, types and operator precedence, in English and in Persian source. It was written from `compiler/lexer`, `compiler/parser` and `compiler/langpack.salam`, and every example program at the end was run through `salam check`. The `page:` and `component` UI language and the layout schema are not covered here (see `docs/LAYOUT_SCHEMA.md` and `docs/LAYOUT_ELEMENTS.md`).
+
+Where the parser accepts something that the language later rejects (for example in the semantic checks), the grammar describes what the parser accepts and the text says what the checks add. Behaviour that is likely to surprise a reader is listed again in the section "Known quirks".
+
+## 1. Notation
+
+The grammar uses EBNF in the W3C style.
+
+| Form       | Meaning                              |
+| ---------- | ------------------------------------ |
+| `A ::= B`  | A is defined as B                    |
+| `"text"`   | the exact characters                 |
+| `A B`      | A followed by B                      |
+| `A \| B`   | A or B                               |
+| `[ A ]`    | A is optional                        |
+| `{ A }`    | A repeated zero or more times        |
+| `( A )`    | grouping                             |
+| `(* ... *)` | comment                             |
+
+Two special terminals appear in the syntax rules. `TERM` is a statement terminator: a line break that the lexer turned into a terminator (see 2.2). `NL*` means any number of terminators, which the parser skips between items. Keywords are written by their English spelling in capital letters, for example `FUNC`. The Persian spelling of each keyword is in table 2.5.
+
+## 2. Lexical structure
+
+### 2.1 Source text
+
+A source file is UTF-8. A leading byte order mark is accepted. A NUL byte or invalid UTF-8 is error E261. Bidirectional control characters in code are an error. Tabs, spaces and carriage returns separate tokens and are otherwise ignored.
+
+The language of a file is detected from its keywords. `--lang=fa` forces Persian. A file can state it in one of its first 8 lines with `// lang: en` or `// زبان: فارسی`. The two languages are never mixed inside one file: an English keyword in a Persian file, or the other way round, is an error.
+
+### 2.2 Statement terminators and line continuation
+
+Salam has no semicolons. A `;` is an error ("Salam statements end at a newline"). At the end of a line the lexer emits a `TERM` token unless one of the following holds.
+
+- The line ends inside an open `(`, `[` or `{` group.
+- The line is empty or the previous token already was a terminator.
+- The last token of the line is one that needs something after it: `+ - / % ** == != < > <= >= and or not = += -= *= /= %= **= &= |= ^= <<= >>= | ^ , . : as ( [ {`, or a `*`, `&`, `<<`, `>>` that is written with a space before it and is not the end of a type.
+
+So a long expression continues on the next line when the line ends with an operator or a comma, or when it sits inside brackets. A line that starts with an operator does not continue the previous line.
+
+A block may be written on one line: `if x > 0: println "positive" end`.
+
+### 2.3 Comments
+
+```
+LineComment  ::= "//" { any character except line feed }
+BlockComment ::= "/*" { any character | BlockComment } "*/"
+```
+
+Block comments nest.
+
+### 2.4 Identifiers
+
+```
+Ident      ::= IdentStart { IdentStart | Digit }
+IdentStart ::= "A".."Z" | "a".."z" | "_" | (* any byte of 128 or more, so any non ASCII letter *)
+Digit      ::= "0".."9" | Persian digit | Arabic-Indic digit
+```
+
+In English files a name is one word and several words are joined with `_` (a space in an English name is error E234). In Persian files a name may contain spaces and ZWNJ (U+200C); a space and a ZWNJ are the same inside a name, and Arabic `ي` and `ك` equal Persian `ی` and `ک`. A reserved word cannot be a name. A name that starts with `_` marks a value as deliberately unused.
+
+### 2.5 Keywords
+
+English and Persian files have one spelling per keyword. The mapping comes from `compiler/langpack.salam`.
+
+| English | Persian | English | Persian | English | Persian |
+| ------- | ------- | ------- | ------- | ------- | ------- |
+| `func` | `تابع` | `ret` | `برگشت` | `if` | `اگر` |
+| `else` | `وگرنه` | `until` | `تا` | `on` | `بر` |
+| `mut` | `ناپایا` | `const` | `پایا` | `type` | `گونه` |
+| `struct` | `ساختار` | `enum` | `جداشمار` | `end` | `پایان` |
+| `import` | `واردسازی` | `as` | `برگردان` | `true` | `درست` |
+| `false` | `نادرست` | `null` | `پوچ` | `this` | `این` |
+| `break` | `بشکن` | `continue` | `گذر` | `page` | `صفحه` |
+| `package` | `بسته` | `print` | `چاپ` | `println` | `سرچاپ` |
+| `printerr` | `نادرست‌چاپ` | `printerrln` | `نادرست‌سرچاپ` | `input` | `ورودی` |
+| `defer` | `دیرکن` | `extern` | `درون‌داد` | `interface` | `میانجی` |
+| `pub` | `همگانی` | `inline` | `درخط` | `noinline` | `نادرخط` |
+| `pure` | `ناب` | `noret` | `نابرگشت` | `deprecated` | `بی‌کاره` |
+| `component` | `بخش` | `repeat` | `تکرار` | `impl` | `کاربست` |
+| `to` | `تا` | `by` | `هر` | `each` | `هر` |
+| `in` | `در` | `match` | `همخوان` | `switch` | `ترابرد` |
+| `include` | `فراخوانی` | `export` | `برون‌داد` | `and` | `و` |
+| `or` | `یا` | `not` | `وارونه` | `try` | `تلاش` |
+| `catch` | `گرفتن خطا` | `throw` | `پرتاب خطا` | | |
+
+Notes.
+
+- `until` and `to` are both `تا` in Persian, and `by` and `each` are both `هر`. The parser tells them apart by position: `to` and `by` only appear in the header of `repeat`.
+- `catch` and `throw` are two words in Persian (`گرفتن خطا`, `پرتاب خطا`); the lexer joins them.
+- The entry function is `main` in English and `ریشه` in Persian.
+- Some words are keywords only in a given position and are ordinary names elsewhere: `dyn` (`dynamic`) in a type, `go` (`برو`) at the start of a statement, and `spawn`.
+- The comparison words `eq neq lt gt lte gte` are reserved in English files and are errors there. In Persian files they are the operators `برابر نابرابر کوچکتر بزرگتر کوچکتربرابر بزرگتربرابر` (see 7.2).
+- Reserved words that other languages use as names (`in`, `to`, `by`, `on`, `type`, `each`, `repeat`, `until`, `match`, `switch`) cannot be names.
+
+### 2.6 Literals
+
+```
+IntLit     ::= DecInt | "0x" HexDigits | "0b" BinDigits | "0o" OctDigits
+DecInt     ::= Digit { Digit | "_" Digit }        (* a single "_" between digits *)
+FloatLit   ::= DecInt "." DecInt [ Exponent ] | DecInt Exponent
+Exponent   ::= ("e" | "E") [ "+" | "-" ] DecInt
+BoolLit    ::= TRUE | FALSE
+NullLit    ::= NULL
+CharLit    ::= "'" ( byte | Escape ) "'" | "u'" ( unicode char | Escape ) "'"
+StringLit  ::= '"' { char | Escape } '"'
+             | "«" { char | Escape } "»"          (* Persian files only *)
+             | '"""' { any } '"""'                (* text block, may span lines *)
+             | "`" { any except "`" } "`"         (* raw string, no escapes *)
+Escape     ::= "\n" | "\t" | "\r" | "\0" | "\a" | "\b" | "\f" | "\v"
+             | "\\" | "\'" | '\"' | "\x" Hex Hex | "\u" Hex{4} | "\U" Hex{8}
+```
+
+- An integer literal has type `i32` when it fits, and `i64` when it does not (`3000000000` is an `i64`). Other widths are chosen with `as`. A numeric literal with no digit after its base prefix, an invalid digit, or a trailing or doubled `_` is an error.
+- Persian and Arabic-Indic digits are accepted in numbers and may be mixed with ASCII digits. The decimal point is always `.`.
+- A `"` string stops at the end of the line. Strings are byte strings: `len` counts bytes. Strings have no interpolation.
+- An unknown escape is error E260. `\x` needs 2 hex digits, `\u` 4 and `\U` 8, and surrogates and values above 10FFFF are rejected.
+- A `CharLit` holds one byte. A Unicode character is written `u'ب'`.
+- Numbers may carry a unit suffix or a `%` and `#rrggbb` colours exist, but those belong to the `page:` language.
+
+### 2.7 Operators and punctuation
+
+```
++  -  *  /  %  **          arithmetic (** is power)
+== != < > <= >=            comparison (Persian files write words instead)
+and or not                 logical (Persian: و یا وارونه)
+&  |  ^  ~  <<  >>         bitwise
+=  +=  -=  *=  /=  %=  **=  &=  |=  ^=  <<=  >>=
+++ --                      increment and decrement
+:=  :  ,  .  ...  (  )  [  ]  {  }  &  @
+```
+
+The Persian comma `،` is the same token as `,`. `**` is lexed as two `*` tokens that the parser pairs when they touch, so that `T**` in a type is a pointer to a pointer. `&&`, `||`, `!`, `^^` and `***` are errors that name the word to write instead.
+
+## 3. Program structure
+
+```
+Program    ::= NL* [ Metas Package ] { TopItem }
+Package    ::= PACKAGE Name TERM
+TopItem    ::= Metas ( Import | Include | Extern | Export | TopDecl ) | TopIf
+Import     ::= IMPORT DottedName TERM                     (* import encoding.json *)
+Include    ::= INCLUDE { [ Ident ] String } TERM          (* include util "util.salam" *)
+TopDecl    ::= { FnMod } ( TypeAlias | ConstDecl | EnumDecl | StructDecl
+                         | InterfaceDecl | ImplDecl | FuncDecl | GlobalDecl )
+GlobalDecl ::= [ MUT ] Name ":=" Expr TERM
+Metas      ::= { "@" Ident { String } TERM }              (* annotations such as @fa *)
+```
+
+A grouped `import (...)` is an error: write one `import` per line. `import` loads a library by name; `include` loads a file by path.
+
+File order is enforced by the checks, not by the parser.
+
+1. `package`, then `import`, then `include`.
+2. Global variables and constants (E084, E085).
+3. `type`, `struct`, `enum`, `interface`, `impl`, all before the first function (E087).
+4. Private functions, then `pub` functions; once a `pub` function appears, only `pub` functions may follow (E088). The entry function `main` is exempt.
+
+Unused variables, parameters, imports and functions are errors (E059, E066, E082). A function body must not be empty (E061).
+
+## 4. Declarations
+
+```
+FnMod        ::= PUB | INLINE | NOINLINE | PURE | NORET | DEPRECATED
+
+FuncDecl     ::= FUNC FuncName [ TypeParams ] [ "(" [ Params ] ")" ]
+                 [ ":" Type ] [ Throws ] Block
+FuncName     ::= Name | OperatorName                       (* func +(other: T): T: ... *)
+Params       ::= Param { "," Param }
+Param        ::= Name [ "&" ] [ ":" Type ] [ "=" Expr ]
+Throws       ::= THROW                                      (* func f(): T throw: ... *)
+TypeParams   ::= "<" TypeParam { "," TypeParam } ">"
+TypeParam    ::= Name [ ":" Name { "+" Name } ]
+
+ConstDecl    ::= CONST Name ":=" Expr TERM
+TypeAlias    ::= TYPE Name "=" Type TERM
+               | TYPE Name ":" Type TERM { FuncDecl } END   (* distinct type with methods *)
+
+EnumDecl     ::= ENUM Name [ TypeParams ] ":" NL*
+                 { Metas EnumMember ( "," | TERM ) } END
+EnumMember   ::= Name [ "(" Field { "," Field } ")" ] [ "=" Expr ]
+Field        ::= Name ":" Type
+
+StructDecl   ::= STRUCT Name [ TypeParams ] ":" NL* { StructMember } END
+StructMember ::= Metas { FnMod } ( FieldDecl | FuncDecl | StaticMember | EmbedField )
+FieldDecl    ::= Name ":" Type [ "=" Expr ] TERM
+StaticMember ::= CONST Name ":=" Expr TERM | "static" FuncDecl
+
+InterfaceDecl ::= INTERFACE Name [ TypeParams ] ":" NL* { InterfaceItem } END
+InterfaceItem ::= [ MUT ] FUNC Name "(" [ Params ] ")" [ ":" Type ] TERM
+                | USE Name TERM
+
+ImplDecl     ::= IMPL DottedName ON Type ":" NL* { FuncDecl } END
+```
+
+Notes.
+
+- A typed declaration of a variable (`x: int = 1`) was removed. `name: Type = value` exists only for struct fields and parameters (a parameter has no `=` value in a declaration that is a method of an interface).
+- A parameter without a type makes a top-level function generic (each such parameter gets its own type parameter). Methods and interface parameters must be typed.
+- `&` after a parameter name marks it a reference parameter: `func bump(c &: Counter)`.
+- A `const` name is one word. A top-level `const` must be computable at compile time (E167).
+- A function with no `":" Type` has no result. `main` returns the exit code, `0` when it has no `ret`.
+- A struct field and a method need `pub` to be used from another package. `this` is the receiver. A method that changes `this` is written `mut func`.
+- An enum whose members have `(...)` data is an enum with payloads and is matched with `match`. A plain enum member may have an explicit integer value.
+- A `struct` may contain `rule` members; they are checked by the semantic pass only.
+
+## 5. Types
+
+```
+Type        ::= FuncType | TupleType | DynType | NamedType
+NamedType   ::= DottedName [ "<" Type { "," Type } ">" ] { Suffix }
+Suffix      ::= "*" | "[" [ Expr ] "]"                 (* pointer, array, slice *)
+FuncType    ::= [ EXTERN ] FUNC "(" [ Type { "," Type } ")" [ Type ] [ THROW ]
+TupleType   ::= "(" Type "," Type { "," Type } ")" { Suffix }   (* 2 to 8 elements *)
+DynType     ::= "dyn" DottedName { Suffix }
+```
+
+- Primitive type names: `bool char str uchar i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 usize f32 f64` plus the aliases `int` (`i32`), `uint`, `float` (`f64`) and `size`. Persian names: `منطقی نویسه رشته صحیح۸ صحیح۱۶ صحیح۳۲ صحیح صحیح۶۴ صحیح۱۲۸ طبیعی۸ طبیعی۱۶ طبیعی۳۲ طبیعی طبیعی۶۴ طبیعی۱۲۸ اندازه اعشار۳۲ اعشار اعشار۶۴`.
+- `T[]` is a slice, `T[N]` an array, `T*` a pointer, `T**` a pointer to a pointer.
+- Containers are generic library types: `Vector<T>`, `HashMap<K, V>` (Persian `وکتور`, `نگاشت`). An empty one is written with a struct literal and a cast: `Vector {} as Vector<int>`. A generic struct value is built the same way: `Box { v = 3 } as Box<i32>`.
+- Tuples are values: `(i32, str)`. Fields are `t.0`, `t.1`.
+- A function type is `func (int, int) bool`. Lambdas have such a type.
+
+## 6. Statements
+
+```
+Block       ::= ":" NL* { Statement } END
+Statement   ::= PrintStmt | VarDecl | ConstDecl | IfStmt | UntilStmt | RepeatStmt
+              | EachStmt | MatchStmt | SwitchStmt | ReturnStmt | DeferStmt
+              | ThrowStmt | TryBlock | BreakStmt | ContinueStmt | GoStmt
+              | Destructure | ExprStmt
+
+PrintStmt   ::= ( PRINT | PRINTLN | PRINTERR | PRINTERRLN ) Expr { "," Expr } TERM
+VarDecl     ::= [ MUT ] Name ":=" Expr TERM
+Destructure ::= [ MUT ] Pattern { "," Pattern } ":=" Expr TERM
+              | Target { "," Target } "=" Expr { "," Expr } TERM
+IfStmt      ::= IF Expr Block-body { ELSE Expr Block-body } [ ELSE Block-body ] END
+UntilStmt   ::= UNTIL Expr Block                           (* a while loop *)
+RepeatStmt  ::= REPEAT Expr [ TO Expr [ BY Expr ] ] [ IN Name ] Block
+EachStmt    ::= EACH [ Name "," ] Name IN Expr Block
+MatchStmt   ::= MATCH Expr ":" NL* { MatchArm } END
+MatchArm    ::= ( Pattern { "," Pattern } [ IF Expr ] | ELSE ) Block
+SwitchStmt  ::= SWITCH Expr ":" NL* { Case } END
+Case        ::= ( CaseItem { "," CaseItem } | ELSE ) Block
+CaseItem    ::= [ RelOp ] Expr [ TO Expr ]
+ReturnStmt  ::= RET [ Expr { "," Expr } ] TERM
+DeferStmt   ::= DEFER Statement
+ThrowStmt   ::= THROW Expr TERM
+TryBlock    ::= TRY ":" NL* { Statement } CATCH [ Name ] ":" NL* { Statement } END
+BreakStmt   ::= BREAK [ IntLit ] TERM
+ContinueStmt ::= CONTINUE TERM
+GoStmt      ::= "go" Call TERM
+ExprStmt    ::= Expr TERM
+Pattern     ::= Literal | Name | DottedName [ "(" Pattern { "," Pattern } ")" ]
+              | DottedName "{" Name { "," Name } "}" | "(" Pattern { "," Pattern } ")"
+RelOp       ::= ">" | ">=" | "<" | "<=" | "==" | "!="
+```
+
+Where `Block-body` in `IfStmt` is `":" NL* { Statement }`: an `if` chain has a single `end` for all its arms.
+
+Notes.
+
+- `print`, `println`, `printerr` and `printerrln` are statements: no parentheses around the argument list, and at least one argument (`println ""` prints an empty line). Arguments are separated by commas and joined with a space.
+- `input "prompt"` is an expression that may only be the value of a declaration or an assignment (E296).
+- `until C:` repeats while `C` is true. There is no `while` keyword.
+- `else cond:` is else if; the parser also accepts `else if cond:`. `elif` is an error that suggests `else`. The whole chain has one `end`.
+- `repeat n:` runs `n` times. `repeat n in i:` counts `i` from 0 to `n-1`. `repeat a to b in i:` counts from `a` to `b` inclusive and counts down when `a` is larger. `by` gives a positive step. `each v in xs`, `each i, v in xs` (index and value, or key and value for a map).
+- `switch` labels fall through into the next label unless the body ends with `break` (or `ret`). Each label has its own `end`, `else` is last. `break N` leaves `N` enclosing loops and switches. `match` has no fallthrough and its arms are expressions.
+- A `match` can be used as an expression (`s := match d: ... end`); the value of an arm is its last expression.
+- `try:`/`catch e:` handles a thrown error; `try f()` as an expression propagates it inside a function declared with `throw`.
+- A statement that has no effect (E110) and an unused value are errors.
+- `x = x + 1` and the other self-updates are error E162: write `x++` or `x += n`. `0 - x` is E304: write `-x`.
+
+## 7. Expressions
+
+### 7.1 Grammar
+
+```
+Expr        ::= Assignment
+Assignment  ::= Unary-or-binary [ AssignOp Expr ]        (* right associative *)
+AssignOp    ::= "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "**=" | "&=" | "|=" | "^=" | "<<=" | ">>="
+Binary      ::= Expr BinOp Expr
+Cast        ::= Expr AS Type
+Unary       ::= ( "-" | NOT | "~" ) Expr | ( "++" | "--" ) Expr | TRY Expr [ CATCH Expr ]
+Postfix     ::= Expr ( "++" | "--" | "(" [ Args ] ")" | "[" Index "]" | "." Member )
+Args        ::= Expr { "," Expr }
+Index       ::= Expr | [ Expr ] ":" [ Expr ]             (* a[i], a[lo:hi], a[:hi], a[lo:] *)
+Member      ::= Name | IntLit                            (* tuple field t.0 *)
+Primary     ::= Literal | Name | THIS | "(" Expr ")" | "(" Expr "," Expr { "," Expr } ")"
+              | ArrayLit | StructLit | Lambda | MatchExpr | "&" Name | InputExpr
+ArrayLit    ::= "[" [ Expr { "," Expr } ] "]"
+StructLit   ::= TypeName "{" [ Name "=" Expr { "," Name "=" Expr } ] "}"
+Lambda      ::= "(" [ LParam { "," LParam } ] ")" ":" { Statement } END
+LParam      ::= Name ":" Type
+InputExpr   ::= INPUT Expr
+```
+
+- A struct literal needs the type name directly before `{` (`Point { x = 1 }`). In a condition of `if`, `until`, `each`, `match` and `switch`, a name followed by `{` is not a struct literal.
+- A lambda has no `func` and no return type: `(x: i32): ret x * 2 end`. Its value is the `ret` expression. Lambdas capture the variables around them by value.
+- `&name` is the address of a function, for callbacks that take a raw pointer.
+- `size(T)` is the size of a type and `len(x)` the length of a string, array or container (Persian `اندازه(...)`, `طول(...)`).
+- A call may have a newline after `(`, after each `,` and before `)`.
+
+### 7.2 Operator precedence and associativity
+
+From the loosest to the tightest binding. This is the table `bp_of` in `compiler/parser/parser_expr.salam`.
+
+| Level | Operators                                      | Associativity |
+| ----- | ---------------------------------------------- | ------------- |
+| 1     | `=  +=  -=  *=  /=  %=  **=  &=  \|=  ^=  <<=  >>=` | right |
+| 2     | `try` (prefix)                                 | prefix        |
+| 3     | `or`                                           | left          |
+| 4     | `and`                                          | left          |
+| 5     | `\|`                                            | left          |
+| 6     | `^`                                            | left          |
+| 7     | `&`                                            | left          |
+| 8     | `==  !=`                                       | left          |
+| 9     | `<  >  <=  >=`                                 | left          |
+| 10    | `<<  >>`                                       | left          |
+| 11    | `+  -`                                         | left          |
+| 12    | `*  /  %`                                      | left          |
+| 13    | `as` (cast)                                    | left          |
+| 14    | unary `-`  `not`  `~`                          | prefix        |
+| 15    | `**`                                           | right         |
+| 16    | prefix and postfix `++  --`                    | n/a           |
+| 17    | call `()`, index `[]`, member `.`              | left          |
+
+In Persian files the comparison operators are the words `برابر` (`==`), `نابرابر` (`!=`), `کوچکتر` (`<`), `بزرگتر` (`>`), `کوچکتربرابر` (`<=`) and `بزرگتربرابر` (`>=`); the symbols are errors there. `کوچکتر برابر` and `بزرگتر برابر` written with a space are accepted. The logical words are `و`, `یا` and `وارونه`.
+
+Consequences, each checked against the compiler:
+
+- `1 + 2 * 3 << 1` is `(1 + 6) << 1`, which is 14.
+- `10 - 2 as i64` casts the `2` first (`as` binds tighter than `-` and `*`), and `-3 as u8` negates first, then casts.
+- `2 ** 3 ** 2` is 512 and `-2 ** 2` is -4, because `**` binds tighter than unary minus and is right associative.
+- `a < b == c` is `(a < b) == c`, and `a < b < c` is `(a < b) < c`, which is a type error for integers.
+- `x & 1 == 0` is `x & (1 == 0)`, which is a type error: the bitwise operators bind looser than comparison.
+- `not a == b` is `(not a) == b`: `not` binds tighter than comparison.
+- `++` and `--` cannot sit next to another sign (`a ++ + b`, `- -x`); the parser says so and asks for parentheses. There is no unary `+`.
+
+### 7.3 Typing rules that look like syntax
+
+Operands of `and`, `or` and `not` must be `bool`, conditions must be `bool` (no truthy integers), and the bitwise operators need integer operands. Arithmetic does not mix widths without a cast. Integer `/` truncates.
+
+## 8. Known quirks
+
+These are how the compiler behaves today. They are listed here so nobody has to rediscover them. Some may change; check `CHANGELOG.md`.
+
+1. `until` is the while loop: it runs while the condition is true. There is no `while`.
+2. `else cond:` is else if; `else:` is the final branch. One `end` closes the whole chain.
+3. `switch` bodies fall through into the next label unless they end with `break`. Every label is closed by its own `end`. `match` has no fallthrough.
+4. Bitwise `& | ^` bind looser than comparisons (level 5 to 7 against 8 and 9), so `x & mask == 0` does not mean what it means in Python or Rust. Write `(x & mask) == 0`.
+5. Comparisons are left associative and are not chained: `a < b < c` is a type error.
+6. `not` binds tighter than comparison: `not a == b` is `(not a) == b`.
+7. An integer literal is `i32` when it fits and `i64` otherwise; a wide API wants an explicit `as i64`.
+8. Typed variable declarations (`x: int = 1`) do not exist; use `x := 1` or `x := 1 as i64`. Type annotations remain on parameters and struct fields.
+9. `x = x + 1` and similar self-updates are error E162.
+10. Unused variables, parameters, imports and functions are errors.
+11. Strings are bytes. `len` counts bytes, and a `char` literal is one byte.
+12. A block can start on the same line as its header (`if c: stmt end`), but a brace never opens a block.
+13. In Persian files `تا` is both `until` and `to`, and `هر` is both `each` and `by`.
+14. `print` and `println` take their arguments without parentheses; wrapping them is an error.
+15. Lambdas capture by value and cannot declare a return type.
+
+## 9. Example programs
+
+Each program below passes `salam check`.
+
+### 9.1 Declarations
+
+```salam
+package demo
+
+import str
+include util "util.salam"
+
+const LIMIT := 10
+mut counter := 0
+
+type Meters = i64
+type Id: i64
+    pub func Raw(): i64:
+        ret this as i64
+    end
+end
+
+enum Color:
+    Red, Green = 5, Blue
+end
+
+enum Shape:
+    Circle(r: f64)
+    Rect(w: f64, h: f64)
+    Empty
+end
+
+interface Area:
+    func Area(): f64
+end
+
+struct Point<T>:
+    pub x: T
+    pub y: T
+    pub func Sum(): T:
+        ret this.x + this.y
+    end
+end
+
+impl Area on Rect2:
+    func Area(): f64:
+        ret this.w * this.h
+    end
+end
+
+struct Rect2:
+    pub w: f64 = 1.0
+    pub h: f64 = 2.0
+end
+
+pub func twice(n: i32, k: i32 = 2): i32:
+    ret n * k
+end
+
+pub func bump(c &: i32):
+    c++
+end
+
+pub func Pair(): (i32, str):
+    ret 1, "a"
+end
+
+func main:
+    println str.FromInt(1 as i64), util.U(), LIMIT, counter
+    ret 0
+end
+```
+
+The program above needs a second file `util.salam` that declares `package util` and a `pub func U(): i32`.
+
+### 9.2 Statements and expressions
+
+```salam
+enum Day:
+    Mon, Tue, Wed
+end
+
+struct P:
+    pub x: i32 = 0
+    pub y: i32 = 0
+end
+
+func divmod(a: i32, b: i32): (i32, i32):
+    ret a / b, a % b
+end
+
+func fails(n: i32): i32 throw:
+    if n < 0:
+        throw "negative"
+    end
+    ret n
+end
+
+func main:
+    a := 1
+    mut b := 2
+    b += a
+    b++
+    p := P { x = 1, y = 2 }
+    v := [1, 2, 3]
+    w := v[0:2]
+    q, r := divmod(7, 2)
+    f := (x: i32): ret x * 2 end
+    if a > 0: println "pos" end
+    if a > 5:
+        println "big"
+    else a > 2:
+        println "mid"
+    else:
+        println "small"
+    end
+    until b < 10:
+        b++
+        if b == 7: continue end
+        if b == 9: break end
+    end
+    repeat 3:
+        print "x"
+    end
+    repeat 4 in i:
+        println i
+    end
+    repeat 1 to 10 by 3 in j:
+        println j
+    end
+    each e in v:
+        println e
+    end
+    each i, e in v:
+        println i, e
+    end
+    d := Day.Tue
+    s := match d:
+        Day.Mon: "m" end
+        Day.Tue, Day.Wed: "tw" end
+    end
+    switch a:
+        1:
+            println "one"
+        end
+        2 to 4, 9:
+            println "few"
+            break
+        end
+        > 10:
+            println "many"
+            break
+        end
+        else:
+            println "other"
+        end
+    end
+    try:
+        n := try fails(1)
+        println n
+    catch e:
+        println e
+    end
+    defer println "bye"
+    println s, w, q, r, f(2), p.x + p.y
+    ret 0
+end
+```
+
+### 9.3 Types, generics and dynamic dispatch
+
+```salam
+import mem
+
+struct Box<T>:
+    pub v: T
+end
+
+interface Shape:
+    func Area(): f64
+end
+
+struct Sq:
+    pub s: f64 = 2.0
+    pub func Area(): f64:
+        ret this.s * this.s
+    end
+end
+
+func apply(f: func (i32) i32, n: i32): i32:
+    ret f(n)
+end
+
+func total(xs: i32[]): i32:
+    mut t := 0
+    each x in xs:
+        t += x
+    end
+    ret t
+end
+
+func area(s: dyn Shape): f64:
+    ret s.Area()
+end
+
+func main:
+    grid := [1, 2, 3, 4]
+    println grid[0]
+    m := HashMap {} as HashMap<str, i32>
+    m.Put("a", 1)
+    v := Vector {} as Vector<(i32, str)>
+    v.Push((1, "x"))
+    bx := Box { v = 3 } as Box<i32>
+    pt := mem.Allocate(8 as u64) as i32*
+    println total(grid), apply((x: i32): ret x + 1 end, 1), m.Get("a"), bx.v, area(Sq {}), pt[0]
+    long := 1 +
+        2 +
+        3
+    println long, 7 as f64 / 2.0, (1, 2).0
+    mem.Free(pt as void*)
+end
+```
+
+### 9.4 Persian source
+
+```salam
+// زبان: فارسی
+پایا بیشینه := ۱۰
+
+ساختار نقطه:
+    همگانی ایکس: صحیح = ۰
+    همگانی ایگرگ: صحیح = ۰
+پایان
+
+جداشمار رنگ: قرمز، سبز پایان
+
+تابع دوبرابر(ن: صحیح): صحیح:
+    برگشت ن * ۲
+پایان
+
+تابع ریشه:
+    ناپایا ک := ۰
+    ن := نقطه { ایکس = ۳، ایگرگ = ۴ }
+    اگر ک بزرگتر ۱۰ و ک کوچکتر ۲۰:
+        سرچاپ "بین"
+    وگرنه ک برابر ۰:
+        سرچاپ "صفر"
+    پایان
+    تا ک کوچکتر ۳:
+        ک++
+    پایان
+    تکرار ۱ تا ۵ هر ۲ در ای:
+        سرچاپ ای
+    پایان
+    هر ش، م در [۱، ۲]:
+        سرچاپ ش، م
+    پایان
+    ر := رنگ.سبز
+    متن := همخوان ر:
+        رنگ.قرمز: "الف" پایان
+        رنگ.سبز: "ب" پایان
+    پایان
+    سرچاپ متن، دوبرابر(ن.ایکس)، بیشینه، ن.ایگرگ
+    ترابرد ک:
+        ۳:
+            بشکن
+        پایان
+    پایان
+    برگشت ۰
+پایان
+```

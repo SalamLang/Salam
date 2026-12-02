@@ -684,6 +684,7 @@ See the [Docker section in the main README](../README.md#-docker--docker-compose
 | [Backend tiers](design/BACKENDS.md)                                                                                          | Which backends are tier 1, and the known differences            |
 | [Standard library tiers](STD_TIERS.md)                                                                                       | Which std packages are stable and which are experimental        |
 | [Stability policy](STABILITY.md)                                                                                             | What a release may break and how it is announced                |
+| [Road to 1.0](ROADMAP_1_0.md)                                                                                                | What has to be true before 1.0, and where each item stands      |
 | [Persian and English terms](GLOSSARY_FA_EN.md)                                                                               | One table of every keyword, type and built-in method name       |
 | [Contributing Guide](../CONTRIBUTING.md)                                                                                     | How to fork, branch, build, and open a pull request             |
 | [Code of Conduct](../CODE_OF_CONDUCT.md)                                                                                     | Community standards                                             |

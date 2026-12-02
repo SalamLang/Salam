@@ -1164,6 +1164,7 @@ not the libraries.
   use the `*Bytes`/`Raw`/`ByteBuf`/pointer-and-length forms the package
   offers (`fs.ReadAllBytes`, `crypto.Sha256Bytes`, `tcp.ReadBytes`,
   `aws.S3GetBytes`, `Message.data`).
+- Overflow helpers in `math` (no optional types): `CheckedAdd(a, b, out)` returns `false` instead of overflowing and sets `out` only when the result fits (`CheckedSub`, `CheckedMul` likewise); `WrappingAdd/Sub/Mul` wrap; `SaturatingAdd/Sub/Mul` clamp to the `i64` range.
 - Almost nothing panics. Failure is an empty string, `0`, `-1`, `false`, an
   empty vector, a `0x0` matrix or an `err &:` out-parameter, so check the
   result: a missing file, an unknown JSON key and a server that refused a

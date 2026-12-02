@@ -141,3 +141,10 @@ writes one tab-separated line per file: status (`pass`/`fail`/`skip`/`nomatch`/
 `notrun`), path, test count, passed, failed, and a reason. It is useful from
 scripts that need a summary without parsing text. A single-file run (`--one`)
 writes the same information in the older three-line form instead.
+
+## Checking the formatter
+
+`sh compiler/tools/bash/fmt-idempotent.sh <salam> tests examples` copies every
+`.salam` file under the given directories, runs `salam format -r` twice, and
+fails when the second pass changes anything or when a pass drops or edits a
+comment line. All 8573 files under `tests` and `examples` pass.

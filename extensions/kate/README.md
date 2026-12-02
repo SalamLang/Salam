@@ -81,6 +81,10 @@ The fields are the ones Kate stores for a tool. If your Kate version rejects
 the import, add the tools by hand with the same Name, Executable, Arguments
 and Working directory values from the file.
 
+## Format on save
+
+Kate's External Tools can run on save. Open `Settings > Configure Kate > External Tools`, edit `Salam: Format`, and set `Execute on save` to `After saving` (the wording varies by Kate version). Kate reloads the file when the tool changes it. Formatting is idempotent (a second pass changes nothing) and keeps every comment, so format on save never produces a diff on the next save.
+
 ## Projects, KDevelop
 
 `project/kateproject` and `project/kateproject.build` are examples for the Kate

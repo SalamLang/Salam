@@ -3225,6 +3225,7 @@ salam search words                          # std library + registry/index.toml
 salam test                                  # runs every *_test.salam and *.test.salam (parallel)
 salam test --bench                          # runs bench_ functions (Persian: محک) and prints ns/op
 salam test --cover [--cover-out=f.lcov]     # statement line coverage of the files a test file includes
+salam bind foo.h [--link=foo] [-o foo.salam]  # extern declarations from a simple C header
 salam install github.com/owner/tool         # build its main.salam into ~/.salam/bin; salam uninstall
 ```
 

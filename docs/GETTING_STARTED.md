@@ -231,6 +231,13 @@ flag needed: `SALAM_VERSION`, `SALAM_VERSION_CODE`, `SALAM_GIT_COMMIT`,
 the moment your program was compiled, so a binary can print its own build
 stamp.
 
+### Finding your way around the commands
+
+`salam --help` prints a short list of the commands. `salam help build` shows
+one command with its options, and `salam help all` prints the whole text with
+every command and option. `salam explain E013` explains a diagnostic code: what
+it means, why it happens and how to fix it (add `--lang=fa` for Persian).
+
 ### 🔎 Checking without building: `salam check`
 
 ```sh

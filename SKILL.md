@@ -2964,7 +2964,9 @@ Build for the web: `salam build page.salam --platform=web` → `page.html` + `pa
 HTML with merged `style.css`/`script.js`. Run natively:
 `salam run page.salam --ui=native`.
 
-**Commands per target** (all verified against `salam --help`):
+`salam --help` prints a short command list, `salam help <command>` the options of one command and `salam help all` everything.
+
+**Commands per target** (all verified against `salam help all`):
 
 | target  | command                                                                                                                                                                                                                    |
 | ------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

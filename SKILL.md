@@ -238,7 +238,8 @@ else x == 0:  println "zero"          // "else <cond>" is else-if
 else:  println "negative"
 end
 
-until i < n:  i++  end               // loops WHILE the condition holds - "while" doesn't exist, see box below
+until i < n:  i++  end               // loops WHILE the condition holds, see box below
+while i < n:  i++  end               // the same loop: "while" is an alias of "until"
 repeat 3:  println "hi"  end          // do 3 times
 repeat n in i:  println i  end        // i = 0 .. n-1 ("in" binds the index)
 repeat 1 to 5:  ...  end              // 1..5 inclusive
@@ -252,23 +253,25 @@ each i, b in s.Bytes():  println b  end // the bytes of a str: b is a char, i th
 // break: exit the innermost loop (or switch, see below); break N: exit N levels;  continue: next iteration
 ```
 
-> ### ⚠ `until` is Salam's only loop-while keyword. There is no `while`.
+> ### ⚠ `until C:` and `while C:` are the same loop and both run while `C` is true.
 >
-> `while` does not exist in Salam; `until` is the sole spelling, and it
-> **runs its body while `C` is true**, stopping when `C` becomes false. Read
+> `while C:` is an alias of `until C:` (Persian `مادام`, next to `تا`; `while` is a
+> soft word, a name everywhere except at the start of a loop line). Both
+> **run their body while `C` is true**, stopping when `C` becomes false. Read
 > `until C:` as "loop while C" - not as "loop until C happens" and not as a
-> do-until - which is the single most common porting mistake. (Persian's `تا`
+> do-until - which is the single most common porting mistake, and the reason
+> `while` is the spelling to prefer when porting. (Persian's `تا`
 > already reads correctly as "while".) When porting a loop from C/Python/JS/Go,
 > **copy the condition verbatim**:
 >
 > | source loop              | Salam                                    | NOT                                                 |
 > | ------------------------ | ---------------------------------------- | --------------------------------------------------- |
-> | `while (v != 0)`         | `until v != 0:`                          | ~~`until v == 0:`~~                                 |
-> | `while (i < n)`          | `until i < n:`                           | ~~`until i >= n:`~~                                 |
-> | `while (v)` (truthy int) | `until v != 0:`                          | ~~`until v:`~~ (no truthiness; needs a real `bool`) |
-> | `while (p)` (pointer)    | `until p != null:`                       | ~~`until p == null:`~~                              |
-> | `for (;;)`               | `until true:` + `break`                  |                                                     |
-> | `do { B } while (c);`    | `until true: B  if not c: break end end` |                                                     |
+> | `while (v != 0)`         | `while v != 0:` (or `until v != 0:`)     | ~~`until v == 0:`~~                                 |
+> | `while (i < n)`          | `while i < n:` (or `until i < n:`)       | ~~`until i >= n:`~~                                 |
+> | `while (v)` (truthy int) | `while v != 0:`                          | ~~`until v:`~~ (no truthiness; needs a real `bool`) |
+> | `while (p)` (pointer)    | `while p != null:`                       | ~~`until p == null:`~~                              |
+> | `for (;;)`               | `while true:` + `break`                  |                                                     |
+> | `do { B } while (c);`    | `while true: B  if not c: break end end` |                                                     |
 >
 > **An inverted `until` fails silently.** `until v == 0:` with a nonzero `v`
 > runs **zero times** and produces no error, so the function just returns its
@@ -2104,9 +2107,10 @@ Salam's semantic checker is strict. These are the rules that most often turn a
 naive port into compile errors (each corresponds to a case in
 `tests/en/errors/`):
 
-1. **`until <cond>` loops WHILE the condition is true; there is no `while`.**
-   `until i < n:` iterates for `i` from small to `n`; the C `while (v != 0)` is
-   `until v != 0:`, **not** `until v == 0:`. This is the single most common
+1. **`until <cond>` loops WHILE the condition is true, and `while <cond>` is the
+   same loop.** `until i < n:` iterates for `i` from small to `n`; the C
+   `while (v != 0)` is `while v != 0:` (or `until v != 0:`), **not**
+   `until v == 0:`. This is the single most common
    porting mistake, and it is _silent_: an inverted condition runs the body
    zero times with no diagnostic (only a literal `until false:` is caught, as
    `E068`). See the box in §2.
@@ -2964,7 +2968,9 @@ Build for the web: `salam build page.salam --platform=web` → `page.html` + `pa
 HTML with merged `style.css`/`script.js`. Run natively:
 `salam run page.salam --ui=native`.
 
-**Commands per target** (all verified against `salam --help`):
+`salam --help` prints a short command list, `salam help <command>` the options of one command and `salam help all` everything.
+
+**Commands per target** (all verified against `salam help all`):
 
 | target  | command                                                                                                                                                                                                                    |
 | ------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -3507,6 +3513,7 @@ course at **<https://www.salamlang.ir/learn/>** (§19 maps its lessons).
 | `func`              | `تابع`              | `ret`                     | `برگشت`                       |
 | `if`                | `اگر`               | `else`                    | `وگرنه`                       |
 | `until` (while)     | `تا`                | `repeat`                  | `تکرار`                       |
+| `while` (alias)     | `مادام`             |                           |                               |
 | `to` (in repeat)    | `تا`                | `by` (step)               | `هر`                          |
 | `each`              | `هر`                | `in`                      | `در`                          |
 | `match`             | `همخوان`            | `switch`                  | `ترابرد`                      |

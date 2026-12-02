@@ -22,6 +22,14 @@ step() {
     echo "exit $rc"
 }
 
+stepb() {
+    echo "== $*"
+    "$salam" "$@" >"$work/out.txt" 2>&1
+    rc=$?
+    sed -e "s|$real/||g" -e "s|$work/||g" -e 's/^\[[0-9: -]*\]//' -e 's/[0-9][0-9.]* ns\/op ([0-9]* runs)/N ns\/op (R runs)/' "$work/out.txt"
+    echo "exit $rc"
+}
+
 cd "$work/en" || exit 1
 step test
 step test math_test.salam --run=negative
@@ -78,6 +86,46 @@ printf 'report: '
 cat "$work/report.tsv"
 step test expect --list
 step test expect/out.test.salam --jobs=1
+mkdir bench
+printf 'func bench_add():\n    mut s := 0\n    repeat 50 in i:\n        s += i\n    end\n    testing.AssertTrue(s > 0)\nend\n\nfunc test_one():\n    testing.AssertEqInt(1, 1)\nend\n' >bench/add_test.salam
+step test bench
+stepb test bench --bench
+stepb test bench --bench --run=nothing_like_this
+mkdir prop
+printf 'func test_prop():\n    testing.Property("always false", 20, (_k: int):\n        ret testing.GenInt(0, 9) > 100\n    end)\nend\n' >prop/prop_test.salam
+step test prop
+mkdir cover
+cat >cover/calc.salam <<'EOT'
+pub func clamp(x: int, lo: int, hi: int): int:
+    if x < lo:
+        ret lo
+    end
+    if x > hi:
+        ret hi
+    end
+    ret x
+end
+
+pub func unused_pair(a: int): int:
+    b := a * 2
+    ret b + 1
+end
+EOT
+cat >cover/calc_test.salam <<'EOT'
+import testing
+
+include calc "calc.salam"
+
+func test_clamp():
+    testing.AssertEqInt(calc.clamp(5, 0, 3), 3)
+    testing.AssertEqInt(calc.clamp(-1, 0, 3), 0)
+end
+EOT
+step test cover --cover --cover-out=cover.lcov
+echo "== lcov"
+cat cover.lcov
+step test cover --cover --backend=vm
+step test cover --cover --bench
 cd "$work/fa" || exit 1
 step test
 mkdir -p exp
@@ -88,6 +136,48 @@ printf '// انتظار نه: بدرود\nfunc main:\n    println "سلام"\nen
 step test expnot/ok.test.salam
 printf '// انتظار نه: سلام\nfunc main:\n    println "سلام"\nend\n' >expnot/bad.test.salam
 step test expnot/bad.test.salam
+mkdir cover
+cat >cover/calc.salam <<'EOT'
+// زبان: فارسی
+همگانی تابع محدود(مقدار: صحیح، کف: صحیح، سقف: صحیح): صحیح:
+    اگر مقدار کوچکتر کف:
+        برگشت کف
+    پایان
+    اگر مقدار بزرگتر سقف:
+        برگشت سقف
+    پایان
+    برگشت مقدار
+پایان
+
+همگانی تابع ضربدو(الف: صحیح): صحیح:
+    ب := الف * 2
+    برگشت ب + 1
+پایان
+EOT
+cat >cover/calc_test.salam <<'EOT'
+// زبان: فارسی
+واردسازی آزمایش
+
+فراخوانی حساب "calc.salam"
+
+تابع آزمون محدود():
+    آزمایش.ادعای برابری عدد(حساب.محدود(5، 0، 3)، 3)
+    آزمایش.ادعای برابری عدد(حساب.محدود(-1، 0، 3)، 0)
+پایان
+EOT
+step test cover --cover --error-lang=fa
+mkdir bench
+cat >bench/جمع_test.salam <<'EOT'
+// زبان: فارسی
+تابع محک جمع():
+    ناپایا s := 0
+    تکرار 50 در i:
+        s += i
+    پایان
+    آزمایش.ادعای درستی(s بزرگتر 0)
+پایان
+EOT
+stepb test bench --bench
 cd "$work" || exit 1
 mkdir empty
 step test empty

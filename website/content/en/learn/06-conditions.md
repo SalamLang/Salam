@@ -1,16 +1,16 @@
 ---
 title: Conditions
 part: Control flow
-summary: if, else if and else, the short else form, and and or, early returns, comparing floats and the rules a condition follows
+summary: if, else cond and else, the short else form, and and or, early returns, comparing floats and the rules a condition follows
 seo_title: if and else in Salam | Lesson 6 of the Salam course
-description: Conditions in Salam: if, else if and else, one line conditions, the short else form, short-circuit and and or, choosing a value, early returns, comparing floats safely and the rules a condition has to follow.
+description: Conditions in Salam: if, else cond and else, one line conditions, the short else form, short-circuit and and or, choosing a value, early returns, comparing floats safely and the rules a condition has to follow.
 keywords:
 lead: Conditions are how a program decides, from its data, which way to go. Salam keeps them strict: a condition is always a real bool, and the compiler points out branches that could never run.
 ---
 
-## if, else if, else {#if}
+## if, else cond, else {#if}
 
-The body of an `if` runs only when its condition holds. Test further conditions with `else if`, and cover everything that is left with `else`. The conditions are tried from the top, and only the first one that holds runs, so put the narrowest test first.
+The body of an `if` runs only when its condition holds. Test further conditions with `else cond:`, and cover everything that is left with `else`. The conditions are tried from the top, and only the first one that holds runs, so put the narrowest test first.
 
 {{example.conditions}}
 
@@ -22,9 +22,9 @@ A short condition fits on one line, with `end` at the end of the line. Join seve
 
 {{example.cond-inline}}
 
-## The short form of else if {#words}
+## Comparisons and chained conditions {#words}
 
-In English Salam comparisons are written with the symbols `==`, `!=`, `<`, `>`, `<=` and `>=`; the word forms belong to Persian Salam. The example also shows the short form of `else if`: `else` followed directly by a condition.
+In English Salam comparisons are written with the symbols `==`, `!=`, `<`, `>`, `<=` and `>=`; the word forms belong to Persian Salam. The example also shows how a chain continues: `else` followed directly by a condition, with no `if` after it.
 
 {{example.cond-words}}
 
@@ -68,4 +68,4 @@ Most decimal fractions cannot be stored exactly in binary, so a little rounding 
 - A variable declared inside a branch cannot be used after the branch's `end`.
 
 > [!NOTE]
-> When one value is compared against many possible cases, a long `else if` chain gets tiresome. The next lessons cover [loops](/learn/loops/), and then [match and switch](/learn/match/), which are made for exactly that.
+> When one value is compared against many possible cases, a long `else cond:` chain gets tiresome. The next lessons cover [loops](/learn/loops/), and then [match and switch](/learn/match/), which are made for exactly that.

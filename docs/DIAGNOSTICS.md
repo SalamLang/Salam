@@ -153,3 +153,32 @@ file are never suggested.
 
 The help of E148 (integer overflow) suggests the next wider signed type: `i64`
 for an `i32` expression and `i128` for an `i64` one.
+
+## Explaining a code
+
+`salam explain E013` prints what a code means, why it happens and how to fix
+it, with a short example. `--lang=fa` prints the Persian text, a bare number
+such as `salam explain 59` means `E059`, and `salam explain --list` shows the
+codes that have an explanation. An unknown code exits with 1.
+
+## Codes for parse and lex errors
+
+Syntax errors carry codes from a reserved range, `E400` to `E429`, so tools
+and `salam explain` can name them:
+
+| Code | Meaning                                        |
+| ---- | ---------------------------------------------- |
+| E400 | an expression was expected                     |
+| E401 | a specific token was expected (`)`, `]`, `}`)  |
+| E402 | a `:` was expected after a block header        |
+| E403 | `end` was expected, or a block is never closed |
+| E404 | a declaration was expected                     |
+| E410 | any other expected token is missing            |
+| E420 | an unterminated string literal                 |
+| E421 | a character that cannot start a token          |
+| E422 | a `;`, which Salam does not use                |
+| E423 | a malformed numeric literal                    |
+
+`tools/ci/audit-diag-codes.sh` lists the parser, lexer and semantic error
+sites that still have no code (`--count` prints only the number, `--max=N`
+limits the list).

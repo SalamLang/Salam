@@ -1091,6 +1091,8 @@ if want tools; then
     add_job script "tools/fa/diag-labels" "tools/bash/test-diag-labels.sh" "fa" "tests/fa/tools/diag_labels.out"
     add_job script "tools/en/diag-clean" "tools/bash/test-diag-clean.sh" "en" "tests/en/tools/diag_clean.out"
     add_job script "tools/fa/diag-clean" "tools/bash/test-diag-clean.sh" "fa" "tests/fa/tools/diag_clean.out"
+    add_job script "tools/en/explain" "tools/bash/test-explain.sh" "en" "tests/en/tools/explain.out"
+    add_job script "tools/fa/explain" "tools/bash/test-explain.sh" "fa" "tests/fa/tools/explain.out"
     [ "$(uname -s 2>/dev/null)" = Linux ] && add_job script "tools/en/no-toolchain" "tools/bash/test-no-toolchain.sh" "en" "tests/en/tools/no_toolchain.out"
     [ "$(uname -s 2>/dev/null)" = Linux ] && add_job script "tools/en/signing" "tools/bash/test-signing.sh" "en" "tests/en/tools/signing.out"
     add_job script "tools/en/build-dir" "tools/bash/test-build-dir.sh" "en" "tests/en/tools/build_dir.out"

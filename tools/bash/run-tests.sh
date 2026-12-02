@@ -1085,6 +1085,8 @@ if want tools; then
     add_job script "tools/en/js-std-lints" "tools/bash/test-js-std-lints.sh" "en" "tests/en/tools/js_std_lints.out"
     add_job script "tools/en/source-bytes" "tools/bash/test-source-bytes.sh" "en" "tests/en/tools/source_bytes.out"
     add_job script "tools/en/diag-bytes" "tools/bash/test-diag-bytes.sh" "en" "tests/en/tools/diag_bytes.out"
+    add_job script "tools/en/diag-render" "tools/bash/test-diag-render.sh" "en" "tests/en/tools/diag_render.out"
+    add_job script "tools/fa/diag-render" "tools/bash/test-diag-render.sh" "fa" "tests/fa/tools/diag_render.out"
     [ "$(uname -s 2>/dev/null)" = Linux ] && add_job script "tools/en/no-toolchain" "tools/bash/test-no-toolchain.sh" "en" "tests/en/tools/no_toolchain.out"
     [ "$(uname -s 2>/dev/null)" = Linux ] && add_job script "tools/en/signing" "tools/bash/test-signing.sh" "en" "tests/en/tools/signing.out"
     add_job script "tools/en/build-dir" "tools/bash/test-build-dir.sh" "en" "tests/en/tools/build_dir.out"

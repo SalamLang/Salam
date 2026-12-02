@@ -198,10 +198,58 @@ func p_line_head(p &: Ps): tok.Token:
     ret p.toks.toks.Get(i)
 end
 
+func p_statement_run_on(p &: Ps): bool:
+    if p.pos == 0:
+        ret false
+    end
+    pv := p_prev(p)
+    if pv.kind == tok.TK_STMT_END or pv.kind == tok.TK_KW_END or is_comment_kind(pv.kind):
+        ret false
+    end
+    t := p_peek(p)
+    if t.begin_line != pv.end_line:
+        ret false
+    end
+    k := t.kind
+    ret k != tok.TK_STMT_END and k != tok.TK_KW_END and k != tok.TK_KW_ELSE and
+        k != tok.TK_KW_CATCH and k != tok.TK_EOF and k != tok.TK_RBRACE and k != tok.TK_RPAREN
+end
+
+func p_at_decl_boundary(p &: Ps): bool:
+    t := p_peek(p)
+    if t.begin_col > 1 or p.pos == 0:
+        ret false
+    end
+    if t.kind == tok.TK_KW_FUNC:
+        ret p_peek2(p).kind != tok.TK_LPAREN
+    end
+    if t.kind == tok.TK_KW_PUB:
+        ret p_peek2(p).kind == tok.TK_KW_FUNC
+    end
+    ret t.kind == tok.TK_KW_STRUCT or t.kind == tok.TK_KW_ENUM
+end
+
 func p_expect_end(p &: Ps, head: tok.Token, what: str): bool:
     if p_at(p, tok.TK_KW_END):
         p_advance(p)
         ret true
+    end
+    if p_at_decl_boundary(p) and not p.panic and head.lexeme.Len() > 0 and
+        head.begin_line < p_peek(p).begin_line:
+        nt := p_peek(p)
+        msg := i18.LocalizeTypes(co.Format4(
+            i18.Tr("missing 'end': the '%s' block that starts on line %d is not closed before the '%s' on line %d"),
+            co.ArgStr(head.lexeme),
+            co.ArgInt(head.begin_line as i64),
+            co.ArgStr(nt.lexeme),
+            co.ArgInt(nt.begin_line as i64)
+        ))
+        lg.LogAt(
+            p.lgr, lg.PH_PARSER, lg.LOG_ERROR, p.file, head.begin_line as int, head.begin_col as int, msg
+        )
+        p.had_error = true
+        p.panic = true
+        ret false
     end
     if p_at_eof(p) and not p.panic and head.lexeme.Len() > 0:
         msg := i18.LocalizeTypes(co.Format2(
@@ -286,6 +334,12 @@ func p_sync(p &: Ps):
             k == tok.TK_KW_LAYOUT or k == tok.TK_KW_IF or k == tok.TK_KW_UNTIL or
             k == tok.TK_KW_EACH or k == tok.TK_KW_REPEAT or k == tok.TK_KW_MATCH or
             k == tok.TK_KW_SWITCH or k == tok.TK_KW_RET or k == tok.TK_RBRACE or k == tok.TK_KW_END:
+            ret
+        end
+        if (k == tok.TK_KW_PRINT or k == tok.TK_KW_PRINTLN or k == tok.TK_KW_MUT or
+            k == tok.TK_KW_DEFER or k == tok.TK_KW_TRY or k == tok.TK_KW_THROW or
+            k == tok.TK_KW_BREAK or k == tok.TK_KW_CONTINUE) and p.pos > 0 and
+            p_peek(p).begin_line > p_prev(p).end_line:
             ret
         end
         p_advance(p)
@@ -440,9 +494,22 @@ func p_reserved_word_error(p &: Ps):
             i18.Tr("'%s' starts a new statement, but the line above it is not finished"),
             co.ArgStr(word)
         )
-        p_error_verbatim(
-            p, i18.Tr("close the '(' or '[' that is still open on the previous line"), lmsg
-        )
+        pv := p_prev(p)
+        if pv.kind == tok.TK_LPAREN or pv.kind == tok.TK_LBRACKET or pv.kind == tok.TK_COMMA or
+            p_in_open_group(p):
+            p_error_verbatim(
+                p, i18.Tr("close the '(' or '[' that is still open on the previous line"), lmsg
+            )
+        else:
+            p_error_verbatim(
+                p,
+                co.Format1(
+                    i18.Tr("the line above ends with '%s' and still needs a value after it"),
+                    co.ArgStr(pv.lexeme)
+                ),
+                lmsg
+            )
+        end
         ret
     end
     if t.kind == tok.TK_IDENT and lp.IsReservedCmpWord(p.toks.pack, word):
@@ -505,18 +572,31 @@ func p_error_node(p &: Ps, a &: at.Ast): int:
     ret n
 end
 
-func p_peekn(p &: Ps, k: int): tok.Token:
-    mut i := skip_comments_from(p, p.pos)
-    repeat k:
-        if i < p.count - 1:
-            i++
-            i = skip_comments_from(p, i)
+func p_reindex(p &: Ps):
+    p.sig.Clear()
+    p.ord.Clear()
+    repeat p.count in i:
+        p.ord.Push(p.sig.Len())
+        if i == p.count - 1 or not is_comment_kind(p.toks.toks.Get(i).kind):
+            p.sig.Push(i)
         end
     end
-    if i >= p.count:
-        i = p.count - 1
+    p.sig_ok = true
+end
+
+func p_peekn(p &: Ps, k: int): tok.Token:
+    if not p.sig_ok:
+        p_reindex(p)
     end
-    ret p.toks.toks.Get(i)
+    mut pos := p.pos
+    if pos >= p.count:
+        pos = p.count - 1
+    end
+    mut j := p.ord.Get(pos) + k
+    if j >= p.sig.Len():
+        j = p.sig.Len() - 1
+    end
+    ret p.toks.toks.Get(p.sig.Get(j))
 end
 
 func p_ident_run_len(p &: Ps): int:
@@ -879,6 +959,7 @@ func p_try_return_type(p &: Ps, a &: at.Ast, out_type &: int): bool:
     end
     save_panic := p.panic
     save_had_error := p.had_error
+    save_nodes := at.Count(a)
     p.panic = true
     p.ret_type = true
     t := parse_type_decl(p, a)
@@ -895,5 +976,6 @@ func p_try_return_type(p &: Ps, a &: at.Ast, out_type &: int): bool:
     p.pos = save_pos
     p.panic = save_panic
     p.had_error = save_had_error
+    at.Truncate(a, save_nodes)
     ret false
 end

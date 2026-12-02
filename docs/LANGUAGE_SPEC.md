@@ -204,6 +204,7 @@ Notes.
 - A `const` name is one word. A top-level `const` must be computable at compile time (E167).
 - The body of a generic function or method is checked at the declaration for calls on a parameter whose type is a type parameter, or on the element of a `Vector<T>` parameter: a method missing from the bound is E017, a method called with no bound is warning W341. Everything else in the body is checked when an instance is made.
 - A function with no `":" Type` has no result. `main` returns the exit code, `0` when it has no `ret`.
+- An interface may have type parameters (`interface Container<T>`). `dyn Container<int>` and a bound `<C: Container<int>>` instantiate it; `impl Container<int> on X`, `use Container<int>` and default methods in a generic interface are not supported.
 - A method of a generic struct may have its own type parameters (`func Map<U>(f: func (T) U): Vector<U>`). They are inferred from the call's arguments; one specialization is compiled per distinct set of arguments.
 - An error found while checking a generic instance carries a note `instantiated from file:line` naming the call that created it.
 - A struct field and a method need `pub` to be used from another package. `this` is the receiver. A method that changes `this` is written `mut func`.

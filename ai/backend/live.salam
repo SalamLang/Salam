@@ -17,9 +17,12 @@ import net.tcp
 import encoding.json
 import encoding.value
 import sync
+import mem
 import str
 
 include aiact "activity.salam"
+
+const EVENT_MAX := 33554432
 
 mut HOST := ""
 mut PORT := 4096
@@ -282,7 +285,48 @@ func on_delta(props: value.Value):
     bump()
 end
 
+func drop(s: str):
+    mem.Free(s as void*)
+end
+
+func at(s: str, pos: int): str:
+    ret (((s as void*) as i64 + pos as i64) as void*) as str
+end
+
+func wanted(data: str): bool:
+    _l := sync.Lock(LOCK)
+    n := TRACKED.Size()
+    _u := sync.Unlock(LOCK)
+    if n == 0:
+        ret false
+    end
+    mut pos := 0
+    until true:
+        i := at(data, pos).Find("\"sessionID\":\"")
+        if i < 0:
+            ret false
+        end
+        start := pos + i + 13
+        j := at(data, start).Find("\"")
+        if j < 0:
+            ret false
+        end
+        sid := at(data, start).Substr(0, j)
+        _l2 := sync.Lock(LOCK)
+        mine := TRACKED.Has(sid)
+        _u2 := sync.Unlock(LOCK)
+        drop(sid)
+        if mine:
+            ret true
+        end
+        pos = start + j
+    end
+end
+
 func on_event(data: str):
+    if not wanted(data):
+        ret
+    end
     mut ev := try json.Decode(data) catch value.ValueNull()
     if not value.IsObject(ev):
         value.ValueFree(ev)
@@ -337,14 +381,30 @@ end
 
 func on_block(block: str):
     mut data := Vector {} as Vector<str>
-    each line in block.Split("\n"):
-        l := str.TrimSuffix(line, "\r")
-        if str.StartsWith(l, "data:"):
-            data.Push(str.Trim(l.Substr(5, l.Len() - 5)))
+    mut pos := 0
+    until pos < block.Len():
+        view := at(block, pos)
+        nl := view.Find("\n")
+        mut n := nl
+        if nl < 0:
+            n = view.Len()
         end
+        line := view.Substr(0, n)
+        if str.StartsWith(line, "data:"):
+            rest := line.Substr(5, line.Len() - 5)
+            data.Push(str.Trim(rest))
+            drop(rest)
+        end
+        drop(line)
+        pos += n + 1
     end
     if data.Len() > 0:
-        on_event(str.Join(data, "\n"))
+        joined := str.Join(data, "\n")
+        on_event(joined)
+        drop(joined)
+    end
+    each piece in data:
+        drop(piece)
     end
 end
 
@@ -355,62 +415,111 @@ func set_connected(v: bool):
     _u := sync.Unlock(LOCK)
 end
 
+func blocks(acc &: str.StringBuilder):
+    all := str.BufStr(acc)
+    str.BufReset(acc)
+    text := str.Replace(all, "\r\n", "\n")
+    drop(all)
+    mut pos := 0
+    until true:
+        view := at(text, pos)
+        be := view.Find("\n\n")
+        if be < 0:
+            break
+        end
+        block := view.Substr(0, be)
+        on_block(block)
+        drop(block)
+        pos += be + 2
+    end
+    str.BufAppend(acc, at(text, pos))
+    drop(text)
+end
+
 func consume(c: tcp.Conn):
-    mut raw := ""
-    mut body := ""
+    mut wire := str.NewBuilder()
+    mut body := str.NewBuilder()
+    defer str.BufFree(wire)
+    defer str.BufFree(body)
     mut head_done := false
     mut chunked := false
+    mut need := 0
     until true:
         got := tcp.Read(c, 65536)
         if got.Len() == 0:
+            drop(got)
             ret
         end
-        raw += got
+        str.BufAppend(wire, got)
+        drop(got)
+        if str.BufLen(wire) + str.BufLen(body) > EVENT_MAX as i64:
+            ret
+        end
+        if str.BufLen(wire) < need as i64:
+            continue
+        end
+        need = 0
+        mut raw := str.BufStr(wire)
+        str.BufReset(wire)
+        mut pos := 0
         if not head_done:
             he := raw.Find("\r\n\r\n")
             if he < 0:
+                str.BufAppend(wire, raw)
+                drop(raw)
                 continue
             end
-            head := str.Lower(raw.Substr(0, he))
-            if head.Find(" 200") < 0:
+            headraw := raw.Substr(0, he)
+            head := str.Lower(headraw)
+            drop(headraw)
+            ok := head.Find(" 200") >= 0
+            chunked = head.Find("transfer-encoding: chunked") >= 0
+            drop(head)
+            if not ok:
+                drop(raw)
                 ret
             end
-            chunked = head.Find("transfer-encoding: chunked") >= 0
-            raw = raw.Substr(he + 4, raw.Len() - he - 4)
+            pos = he + 4
             head_done = true
             set_connected(true)
         end
+        mut grew := false
         if chunked:
             until true:
-                le := raw.Find("\r\n")
+                view := at(raw, pos)
+                le := view.Find("\r\n")
                 if le < 0:
                     break
                 end
-                size := hex_value(raw.Substr(0, le))
-                if size < 0:
+                sizeline := view.Substr(0, le)
+                size := hex_value(sizeline)
+                drop(sizeline)
+                if size < 0 or size == 0:
+                    drop(raw)
                     ret
                 end
-                if size == 0:
-                    ret
-                end
-                if raw.Len() < le + 2 + size + 2:
+                if view.Len() < le + 2 + size + 2:
+                    need = le + 2 + size + 2
                     break
                 end
-                body += raw.Substr(le + 2, size)
-                raw = raw.Substr(le + 2 + size + 2, raw.Len() - le - 4 - size)
+                piece := view.Substr(le + 2, size)
+                str.BufAppend(body, piece)
+                if piece.Find("\n") >= 0:
+                    grew = true
+                end
+                drop(piece)
+                pos += le + 2 + size + 2
             end
         else:
-            body += raw
-            raw = ""
+            rest := at(raw, pos)
+            str.BufAppend(body, rest)
+            grew = rest.Find("\n") >= 0
+            pos = raw.Len()
         end
-        body = str.Replace(body, "\r\n", "\n")
-        until true:
-            be := body.Find("\n\n")
-            if be < 0:
-                break
-            end
-            on_block(body.Substr(0, be))
-            body = body.Substr(be + 2, body.Len() - be - 2)
+        str.BufAppend(wire, at(raw, pos))
+        drop(raw)
+        if grew:
+            blocks(body)
         end
     end
 end

@@ -14,6 +14,10 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 - Struct destructuring: `P { x, y } := p` declares `x` and `y` from the fields of `p`, `P { y = height } := p` renames one, and `{ x, y } := p` takes the struct type from the value. Fields can nest with `{ ... }` or `( ... )`. A type name that does not match the value is E075 and a value that is not a struct is E076.
 - `while cond:` is accepted as another spelling of `until cond:`, and so is `مادام شرط:` in Persian files. Both run their body while the condition is true. `while` stays an ordinary name everywhere except at the start of a loop line, so existing code that uses it as a variable keeps compiling. The old hint that rejected the foreign `while` is gone. `else if cond:` was already accepted as `else cond:`; it is now covered by tests and documented.
 
+### Behaviour changes
+
+- `else if cond:` is an error (E424, Persian `وگرنه اگر شرط:`): a chain of conditions is written `else cond:`, one keyword for the job. The fix-it removes the `if`, and `salam check --fix` applies it. `else cond:`, `else:` and chains inside an if expression are unchanged. The repository itself, its docs, books and lessons now use `else cond:` everywhere. (#PR)
+
 ## 0.7.4 (2026-12-01)
 
 ### Behaviour changes

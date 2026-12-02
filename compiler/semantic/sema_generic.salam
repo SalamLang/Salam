@@ -1534,3 +1534,214 @@ func gb_check_templates(s &: Sema, a &: at.Ast, program: int):
         end
     end
 end
+
+func lambda_arg(a &: at.Ast, arg: int): bool:
+    ret arg != 0 and at.KindOf(a, arg) == at.AST_LAMBDA
+end
+
+func quiet_member(s &: Sema, a &: at.Ast, members: int, name: str): int:
+    if members == 0 or str.Len(name) == 0:
+        ret 0
+    end
+    direct := scope_lookup_local(s, members, name)
+    if direct != 0:
+        ret direct
+    end
+    mut lang := s.lang
+    if str.Len(lang) == 0:
+        lang = i18.Lang()
+    end
+    msc := scope_at(s, members)
+    repeat msc.symbols.Len() in i:
+        sid := msc.symbols.Get(i)
+        m := sym_at(s, sid)
+        if m.decl == 0 or m.kind == SYM_PACKAGE:
+            continue
+        end
+        if aliases_have(at.Aliases(a, at.Get(a, m.decl).ext), lang, name):
+            ret sid
+        end
+    end
+    ret 0
+end
+
+func hint_from_overloads(s &: Sema, fsym: int, nargs: int, i: int): int:
+    mut found := TYPE_NONE
+    mut amb := false
+    fv := sym_at(s, fsym)
+    repeat fv.overloads.Len() in k:
+        sg := sig_at(s, fv.overloads.Get(k))
+        if nargs < sg.required or (not sg.variadic and nargs > sg.params.Len()) or
+            i >= sg.params.Len():
+            continue
+        end
+        pt := sg.params.Get(i)
+        if pt < 0 or ty_at(s, pt).kind != TY_FUNC:
+            continue
+        end
+        if found < 0:
+            found = pt
+        else not type_equiv(s, found, pt):
+            amb = true
+        end
+    end
+    ret amb ? TYPE_NONE : found
+end
+
+func hint_from_func_value(s &: Sema, ft: int, i: int): int:
+    if ft < 0 or ty_at(s, ft).kind != TY_FUNC:
+        ret TYPE_NONE
+    end
+    fv := ty_at(s, ft)
+    if i >= fv.params.Len() or fv.params.Get(i) < 0 or ty_at(s, fv.params.Get(i)).kind != TY_FUNC:
+        ret TYPE_NONE
+    end
+    ret fv.params.Get(i)
+end
+
+func type_mentions(a &: at.Ast, nid: int, names: Vector<str>): bool:
+    if nid == 0:
+        ret false
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_TYPE and str.Len(n.name) > 0:
+        repeat names.Len() in i:
+            if str.Equals(n.name, names.Get(i)):
+                ret true
+            end
+        end
+    end
+    if type_mentions(a, n.ty, names):
+        ret true
+    end
+    repeat n.list.Len() in j:
+        if type_mentions(a, n.list.Get(j), names):
+            ret true
+        end
+    end
+    ret false
+end
+
+func hint_generic(s &: Sema, a &: at.Ast, tsym: int, argtypes: Vector<int>, i: int, sp: co.SrcSpan): int:
+    td := sym_at(s, tsym).decl
+    tv := at.Get(a, td)
+    if i >= tv.list.Len():
+        ret TYPE_NONE
+    end
+    pnode := at.Get(a, tv.list.Get(i))
+    if pnode.kind != at.AST_PARAM or pnode.ty == 0 or
+        not str.Equals(at.Get(a, pnode.ty).name, "func"):
+        ret TYPE_NONE
+    end
+    names := at.Typarams(a, tv.ext)
+    mut bnames := Vector {} as Vector<str>
+    mut bargs := Vector {} as Vector<int>
+    mut unbound := Vector {} as Vector<str>
+    repeat names.Len() in t:
+        tpn := names.Get(t)
+        mut bound := TYPE_NONE
+        mut pi := 0
+        until pi < tv.list.Len() and pi < argtypes.Len():
+            p := at.Get(a, tv.list.Get(pi))
+            if p.kind == at.AST_PARAM and argtypes.Get(pi) >= 0:
+                u := g_unify(s, a, p.ty, argtypes.Get(pi), tpn)
+                if u >= 0:
+                    bound = u
+                    break
+                end
+            end
+            pi++
+        end
+        if bound >= 0:
+            bnames.Push(tpn)
+            bargs.Push(g_type_to_ast(s, a, bound, sp))
+        else:
+            unbound.Push(tpn)
+        end
+    end
+    cl := at.Clone(a, pnode.ty)
+    g_subst(a, cl, bnames, bargs)
+    cn := at.Get(a, cl)
+    mut ps := Vector {} as Vector<int>
+    repeat cn.list.Len() in k:
+        node := cn.list.Get(k)
+        if type_mentions(a, node, unbound):
+            ps.Push(TYPE_NONE)
+        else:
+            ps.Push(sema_resolve_type(s, a, node))
+        end
+    end
+    mut rt := sema_ty(s, TY_VOID)
+    if cn.ty != 0:
+        rt = TYPE_NONE
+        if not type_mentions(a, cn.ty, unbound):
+            rt = sema_resolve_type(s, a, cn.ty)
+        end
+    end
+    ft := type_func_new(s, rt, ps)
+    bnames.Free()
+    bargs.Free()
+    unbound.Free()
+    ps.Free()
+    ret ft
+end
+
+func hint_for_symbol(
+    s &: Sema, a &: at.Ast, sym: int, argtypes: Vector<int>, nargs: int, i: int, sp: co.SrcSpan
+): int:
+    if sym == 0:
+        ret TYPE_NONE
+    end
+    sv := sym_at(s, sym)
+    if sv.kind == SYM_FUNC or sv.kind == SYM_METHOD:
+        if sv.decl != 0 and at.TyparamCount(a, sv.decl) > 0:
+            ret hint_generic(s, a, sym, argtypes, i, sp)
+        end
+        ret hint_from_overloads(s, sym, nargs, i)
+    end
+    if sv.kind == SYM_FIELD or sv.kind == SYM_VAR or sv.kind == SYM_PARAM or sv.kind == SYM_CONST:
+        ret hint_from_func_value(s, sv.ty, i)
+    end
+    ret TYPE_NONE
+end
+
+func lam_hint_for_call(
+    s &: Sema, a &: at.Ast, call: int, callee: int, i: int, argtypes: Vector<int>, objt: int
+): int:
+    sp := span_of(a, call)
+    nargs := at.ChildCount(a, call)
+    ck := at.KindOf(a, callee)
+    cn := at.Get(a, callee)
+    if ck == at.AST_IDENTIFIER:
+        mut sym := scope_lookup(s, s.cur, cn.name)
+        if sym == 0:
+            sym = quiet_member(s, a, s.global, cn.name)
+        end
+        ret hint_for_symbol(s, a, sym, argtypes, nargs, i, sp)
+    end
+    if ck != at.AST_MEMBER or cn.a == 0:
+        ret TYPE_NONE
+    end
+    if objt >= 0:
+        ssym := struct_sym_of(s, objt)
+        if ssym == 0:
+            ret TYPE_NONE
+        end
+        m := quiet_member(s, a, sym_at(s, ssym).members, cn.name)
+        ret hint_for_symbol(s, a, m, argtypes, nargs, i, sp)
+    end
+    pk := scope_lookup(s, s.cur, at.Get(a, cn.a).name)
+    if pk == 0 or sym_at(s, pk).kind != SYM_PACKAGE:
+        ret TYPE_NONE
+    end
+    pkv := sym_at(s, pk)
+    fn := quiet_member(s, a, pkv.members, cn.name)
+    save_cur := s.cur
+    save_gp := s.gen_pkg
+    s.cur = pkv.members
+    s.gen_pkg = pkv.members
+    h := hint_for_symbol(s, a, fn, argtypes, nargs, i, sp)
+    s.cur = save_cur
+    s.gen_pkg = save_gp
+    ret h
+end

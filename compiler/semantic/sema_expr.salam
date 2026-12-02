@@ -201,6 +201,74 @@ func is_int_lit(a &: at.Ast, nid: int): bool:
     ret n.kind == at.AST_LITERAL and n.op == tok.TK_INT
 end
 
+func retype_const_int(s &: Sema, a &: at.Ast, nid: int, vt: int, target: int): int:
+    if nid == 0 or vt < 0 or target < 0 or vt == target:
+        ret vt
+    end
+    if not is_int_lit(a, nid) or not type_is_integer(s, vt) or not type_is_integer(s, target):
+        ret vt
+    end
+    if type_is_wide(s, vt) or type_is_wide(s, target) or type_distinct_sym(s, target) != 0 or
+        type_distinct_sym(s, vt) != 0:
+        ret vt
+    end
+    mut v := 0 as i64
+    if not lit_int(a, nid, v):
+        ret vt
+    end
+    if v < 0 and not type_is_signed(s, target):
+        ret vt
+    end
+    if not cv_fits(type_to_string(s, target), v):
+        ret vt
+    end
+    ret sema_decorate(s, a, nid, target)
+end
+
+func retype_const_if_needed(s &: Sema, a &: at.Ast, nid: int, vt: int, target: int): int:
+    if vt < 0 or target < 0 or type_assignable(s, target, vt):
+        ret vt
+    end
+    ret retype_const_int(s, a, nid, vt, target)
+end
+
+func retype_const_args(s &: Sema, a &: at.Ast, call: int, fsym: int, argtypes &: Vector<int>):
+    if fsym == 0:
+        ret
+    end
+    fv := sym_at(s, fsym)
+    nargs := argtypes.Len()
+    repeat nargs in i:
+        arg := at.Child(a, call, i)
+        vt := argtypes.Get(i)
+        if vt < 0 or not is_int_lit(a, arg):
+            continue
+        end
+        mut target := TYPE_NONE
+        mut blocked := false
+        repeat fv.overloads.Len() in k:
+            sg := sig_at(s, fv.overloads.Get(k))
+            if nargs < sg.required or (not sg.variadic and nargs > sg.params.Len()) or
+                i >= sg.params.Len():
+                continue
+            end
+            pt := sg.params.Get(i)
+            if pt < 0 or type_assignable(s, pt, vt) or not type_is_integer(s, pt):
+                blocked = true
+                break
+            end
+            if target < 0:
+                target = pt
+            else not type_equiv(s, target, pt):
+                blocked = true
+            end
+        end
+        if not blocked and target >= 0:
+            argtypes.Set(i, retype_const_int(s, a, arg, vt, target))
+        end
+    end
+end
+
 func check_logic(s &: Sema, a &: at.Ast, nid: int): int:
     n := at.Get(a, nid)
     l := sema_check_expr(s, a, n.a)

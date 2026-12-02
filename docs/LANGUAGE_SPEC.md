@@ -114,7 +114,7 @@ Escape     ::= "\n" | "\t" | "\r" | "\0" | "\a" | "\b" | "\f" | "\v"
 Interp     ::= "${{" Expr "}}"                    (* inside "..." and "«...»" strings *)
 ```
 
-- An integer literal has type `i32` when it fits, and `i64` when it does not (`3000000000` is an `i64`). Other widths are chosen with `as`. A numeric literal with no digit after its base prefix, an invalid digit, or a trailing or doubled `_` is an error.
+- An integer literal has type `i32` when it fits, and `i64` when it does not (`3000000000` is an `i64`). Other widths are chosen with `as`, or by the expected type: a literal or constant expression that fits is typed from a parameter, a struct field, an array element, an assignment target or a declared return type (`P { a = 7 }` with a `u8` field, a lambda whose `func() i64` return type is expected). A variable is never narrowed silently. A numeric literal with no digit after its base prefix, an invalid digit, or a trailing or doubled `_` is an error.
 - Persian and Arabic-Indic digits are accepted in numbers and may be mixed with ASCII digits. The decimal point is always `.`.
 - A `"` string stops at the end of the line. Strings are byte strings: `len` counts bytes. A `"..."` or `«...»` string may hold `${{ expr }}` holes (section 7.4); the other literal forms do not.
 - An unknown escape is error E260. `\x` needs 2 hex digits, `\u` 4 and `\U` 8, and surrogates and values above 10FFFF are rejected. `\e` is the ESC byte (27). `\u{...}` takes 1 to 6 hex digits and a closing brace and is valid in strings only.
@@ -305,12 +305,12 @@ Primary     ::= Literal | Name | THIS | "(" Expr ")" | "(" Expr "," Expr { "," E
 ArrayLit    ::= "[" [ Expr { "," Expr } ] "]"
 StructLit   ::= TypeName [ "<" Type { "," Type } ">" ] "{" [ Name "=" Expr { "," Name "=" Expr } ] "}"
 Lambda      ::= "(" [ LParam { "," LParam } ] ")" ":" { Statement } END
-LParam      ::= Name ":" Type
+LParam      ::= Name [ ":" Type ]                        (* the type may be left out only in a call argument whose parameter type is known *)
 InputExpr   ::= INPUT Expr
 ```
 
 - A struct literal needs the type name directly before `{` (`Point { x = 1 }`). In a condition of `if`, `until`, `each`, `match` and `switch`, a name followed by `{` is not a struct literal.
-- A lambda has no `func` and no return type: `(x: i32): ret x * 2 end`. Its value is the `ret` expression. Lambdas capture the variables around them by value.
+- A lambda has no `func` and no return type: `(x: i32): ret x * 2 end`. Its value is the `ret` expression. When every parameter type is left out (`(x): ret x * 2 end`) the lambda must be a call argument, and the callee's function-typed parameter supplies the types; for a generic callee the arguments before it decide, and its result type is inferred from the lambda. Lambdas capture the variables around them by value.
 - `&name` is the address of a function, for callbacks that take a raw pointer.
 - `a[lo:hi]` on a `str` or a `Vector<T>` makes a new value (a copy; a `str` slice counts bytes, like `Substr`). On an array or a `T[]` it is a view. A bound outside `0..len`, or a start above the end, is E168 for literals and a runtime stop otherwise.
 - `size(T)` is the size of a type and `len(x)` the length of a string, array or container (Persian `اندازه(...)`, `طول(...)`).
@@ -370,7 +370,7 @@ These are how the compiler behaves today. They are listed here so nobody has to 
 4. Bitwise `& | ^` bind looser than comparisons (level 5 to 7 against 8 and 9), so `x & mask == 0` does not mean what it means in Python or Rust. Write `(x & mask) == 0`.
 5. Comparisons are left associative and are not chained: `a < b < c` is a type error.
 6. `not` binds tighter than comparison: `not a == b` is `(not a) == b`.
-7. An integer literal is `i32` when it fits and `i64` otherwise; a wide API wants an explicit `as i64`.
+7. An integer literal is `i32` when it fits and `i64` otherwise; a wide API wants an explicit `as i64`, except where the expected type already says so (see the literal rules above).
 8. Typed variable declarations (`x: int = 1`) do not exist; use `x := 1` or `x := 1 as i64`. Type annotations remain on parameters and struct fields.
 9. `x = x + 1` and similar self-updates are error E162.
 10. Unused variables, parameters, imports and functions are errors.

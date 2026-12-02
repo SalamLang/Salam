@@ -420,6 +420,13 @@ end
   - **Never write a return type on a lambda.** `(x: int): int: ... end`
     fails to parse; the return type is inferred from the `ret`
     (`(x: int): ret x * 2 end`).
+  - **A lambda's parameter types may be left out when the call fixes them.**
+    `apply((x): ret x * 2 end, 3)` works when `apply` takes a `func (int) int`;
+    for a generic function the earlier arguments decide (`map(v, (x): ret x * 2 end)`
+    with `v: Vector<int>`). It works for a call argument of a function, a package
+    function, a method of a local value, or a function-typed variable, and only
+    when every parameter is left out (`(a, b)`); anywhere else write `(x: int)`.
+    Where nothing fixes the type, the error names the parameter (E001).
   - **A bare named function decays to its address**, typed `i64` - the slot
     C-style callback registries take (e.g. the `net.router` router):
     `router.Get(r, "/", home)`. For a `void*` slot, or to cast to a typed C
@@ -664,6 +671,14 @@ big := [0 as i64, 5, 7]          // the first element picks the element type
 v := Vector {} as Vector<int>
 m := HashMap {} as HashMap<str, int>
 ```
+
+**Integer literals follow the expected type.** A literal, or an expression made only
+of literals (`2 * 3`, `-5`), is accepted where a narrower integer type is expected
+when its value fits: a call argument (`f_u8(200)`), a struct field, an array element
+(`[1, 2, 3] as u8[3]`), an assignment, a `ret`, and the `ret` of a lambda passed where a
+`func () i64` is expected (`pool.Async(p, (): ret 42 end)`). A value that does not
+fit (`f_u8(300)`), or any variable, is still an error; arithmetic keeps its own
+types, so `n + (100 + 100)` with `n: u8` is still an `i32`.
 
 **Arrays (fixed size) & slices:**
 

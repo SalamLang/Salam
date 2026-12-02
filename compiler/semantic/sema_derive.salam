@@ -351,6 +351,82 @@ func derive_struct_eq(s &: Sema, a &: at.Ast, t: int, _sp: co.SrcSpan): str:
     ret fname
 end
 
+func derive_hash_name(s &: Sema, t: int): str:
+    ret "_hashof_" + derive_key(type_to_string(s, t))
+end
+
+func derive_hash_field(s &: Sema, t: int, x: str, depth: int): str:
+    v := ty_at(s, t)
+    if v.kind == TY_ARRAY:
+        iv := "_i" + co.I64Toa(depth as i64)
+        inner := derive_hash_field(s, v.elem, x + "[" + iv + "]", depth + 1)
+        ret DV_IND + "repeat " + x + ".Len() in " + iv + ":\n" + inner + DV_IND + "end\n"
+    end
+    ret DV_IND + "_h *= 31\n" + DV_IND + "_h += hash(" + x + ")\n"
+end
+
+func derive_hash_source(s &: Sema, t: int, fname: str): str:
+    spelling := derive_type_spelling(s, t)
+    if str.Len(spelling) == 0:
+        ret ""
+    end
+    sym := ty_at(s, t).decl
+    mut body := ""
+    fields := scope_at(s, sym_at(s, sym).members).symbols
+    repeat fields.Len() in i:
+        fv := sym_at(s, fields.Get(i))
+        if fv.kind == SYM_FIELD:
+            body += derive_hash_field(s, fv.ty, "_a." + derive_ident(fv.name), 0)
+        end
+    end
+    ret "func " + fname + "(_a: " + spelling + "): u64:\n" + DV_IND + "mut _h := 17 as u64\n" + body +
+        DV_IND + "ret _h\nend\n"
+end
+
+func derive_struct_hash(s &: Sema, a &: at.Ast, t: int): str:
+    if t < 0 or s.program == 0 or ty_at(s, t).kind != TY_STRUCT or not derive_eq_possible(s, t, 0):
+        ret ""
+    end
+    fname := derive_hash_name(s, t)
+    if derive_registry_find(s, fname) != 0:
+        ret fname
+    end
+    if scope_lookup_local(s, s.global, fname) != 0:
+        ret ""
+    end
+    derive_registry_claim(s, fname)
+    text := derive_hash_source(s, t, fname)
+    if str.Len(text) == 0:
+        derive_registry_drop(s, derive_registry_find(s, fname))
+        ret ""
+    end
+    prog := derive_parse(s, a, text, "<derived>")
+    mut fn := 0
+    if prog != 0:
+        fn = derive_install_all(s, a, prog, fname, 0)
+    end
+    if fn == 0:
+        derive_registry_drop(s, derive_registry_find(s, fname))
+        ret ""
+    end
+    slot := derive_registry_find(s, fname)
+    s.derived_decls.Set(slot - 1, fn)
+    ret fname
+end
+
+func derive_rewrite_hash(s &: Sema, a &: at.Ast, nid: int, fname: str):
+    sp := span_of(a, nid)
+    callee := new_node_at(a, at.AST_IDENTIFIER, sp)
+    at.SetName(a, callee, fname)
+    mut cv := at.Get(a, callee)
+    cv.synthetic = true
+    at.Put(a, callee, cv)
+    mut kv := at.Get(a, nid)
+    kv.a = callee
+    at.Put(a, nid, kv)
+    _d := sema_decorate(s, a, nid, sema_ty(s, TY_U64))
+end
+
 func derive_rewrite_eq(s &: Sema, a &: at.Ast, nid: int, fname: str, negate: bool):
     n := at.Get(a, nid)
     sp := span_of(a, nid)

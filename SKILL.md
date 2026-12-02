@@ -264,6 +264,11 @@ builds; most are always on, a few are opt-in with `salam check --lint=NAME`.
   being `mut func`, in a struct that has no `mut func` yet. Declare it
   `mut func` so callers see that it changes the value; once one method is
   `mut func` the compiler enforces it for the whole struct.
+- A struct or an `enum` with payloads used as a `HashMap` key gets a derived
+  `hash` and `==` over its fields, the same on every backend. Calling
+  `hash(x)` on one gives the same value. **E338** is the error when a field
+  cannot be hashed or compared (a `Vector`, a map, a function, a type with a
+  `free` method): key by a `str`, an integer or a plain enum instead.
 
 **Negate with `-x`, never by subtracting from zero.** `0 - x`, `0 - 1` and
 `0.0 - v` are compile error `E304`: write `-x`, `-1` and `-v`, and

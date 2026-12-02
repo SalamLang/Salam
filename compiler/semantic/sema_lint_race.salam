@@ -1,0 +1,193 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+
+package semantic
+
+import str
+
+include co "../sal_core.salam"
+include at "../ast.salam"
+include i18 "../i18n.salam"
+
+pub const DATA_RACE_CODE := 336
+
+mut g_dr_seen := HashMap {} as HashMap<str, bool>
+
+func dr_root_name(a &: at.Ast, target: int): str:
+    if target != 0 and at.KindOf(a, target) == at.AST_IDENTIFIER:
+        ret at.Get(a, target).name
+    end
+    ret ""
+end
+
+func dr_sync_name(nm: str): bool:
+    ret str.Contains(nm, "Lock") or str.Contains(nm, "lock") or str.Contains(nm, "atomic") or
+        str.Contains(nm, "Atomic")
+end
+
+func dr_walk(
+    a &: at.Ast,
+    nid: int,
+    writes &: Vector<str>,
+    spans &: Vector<co.SrcSpan>,
+    locals &: Vector<str>,
+    synced &: bool,
+    depth: int
+):
+    if nid == 0 or depth > 120:
+        ret
+    end
+    n := at.Get(a, nid)
+    k := n.kind
+    if (k == at.AST_VAR_DECL or k == at.AST_PARAM or k == at.AST_EACH or k == at.AST_REPEAT) and
+        str.Len(n.name) > 0:
+        locals.Push(n.name)
+    end
+    if k == at.AST_EACH and n.c != 0 and at.KindOf(a, n.c) == at.AST_IDENTIFIER:
+        locals.Push(at.Get(a, n.c).name)
+    end
+    if k == at.AST_ASSIGN or k == at.AST_INCDEC:
+        nm := dr_root_name(a, n.a)
+        if str.Len(nm) > 0:
+            writes.Push(nm)
+            spans.Push(span_of(a, nid))
+        end
+    end
+    if k == at.AST_CALL and n.a != 0:
+        cnode := at.Get(a, n.a)
+        if (cnode.kind == at.AST_IDENTIFIER or cnode.kind == at.AST_MEMBER) and
+            dr_sync_name(cnode.name):
+            synced = true
+        end
+    end
+    dr_walk(a, n.a, writes, spans, locals, synced, depth + 1)
+    dr_walk(a, n.b, writes, spans, locals, synced, depth + 1)
+    dr_walk(a, n.c, writes, spans, locals, synced, depth + 1)
+    dr_walk(a, n.d, writes, spans, locals, synced, depth + 1)
+    repeat n.list.Len() in i:
+        dr_walk(a, n.list.Get(i), writes, spans, locals, synced, depth + 1)
+    end
+end
+
+func dr_task_target(a &: at.Ast, n: int): str:
+    cn := at.Get(a, n)
+    if cn.a == 0 or at.ChildCount(a, n) == 0:
+        ret ""
+    end
+    callee := at.Get(a, cn.a)
+    first := at.Child(a, n, 0)
+    if callee.kind == at.AST_IDENTIFIER and str.Equals(callee.name, "spawn"):
+        if at.KindOf(a, first) == at.AST_IDENTIFIER:
+            ret at.Get(a, first).name
+        end
+        ret ""
+    end
+    if callee.kind != at.AST_MEMBER or callee.a == 0 or
+        not (str.Equals(callee.name, "Go") or str.Equals(callee.name, "برو")):
+        ret ""
+    end
+    base := at.Get(a, callee.a)
+    if base.kind != at.AST_IDENTIFIER or
+        not (str.Equals(base.name, "pool") or str.Equals(base.name, "استخر")):
+        ret ""
+    end
+    if at.KindOf(a, first) != at.AST_LAMBDA:
+        ret ""
+    end
+    body := at.Get(a, first).a
+    if body == 0 or at.ChildCount(a, body) != 1:
+        ret ""
+    end
+    st := at.Child(a, body, 0)
+    if at.KindOf(a, st) != at.AST_EXPR_STMT:
+        ret ""
+    end
+    call := at.Get(a, st).a
+    if call == 0 or at.KindOf(a, call) != at.AST_CALL:
+        ret ""
+    end
+    ce := at.Get(a, call).a
+    if ce == 0 or at.KindOf(a, ce) != at.AST_IDENTIFIER:
+        ret ""
+    end
+    ret at.Get(a, ce).name
+end
+
+func race_scan_call(s &: Sema, a &: at.Ast, n: int):
+    if s.requal or s.in_derive or ic_library_file(s.file):
+        ret
+    end
+    fname := dr_task_target(a, n)
+    if str.Len(fname) == 0:
+        ret
+    end
+    fsym := scope_lookup(s, s.cur, fname)
+    if fsym == 0 or sym_at(s, fsym).kind != SYM_FUNC or sym_at(s, fsym).overloads.Len() == 0:
+        ret
+    end
+    decl := sig_at(s, sym_at(s, fsym).overloads.Get(0)).decl
+    if decl == 0 or at.KindOf(a, decl) != at.AST_FUNC_DEF:
+        ret
+    end
+    mut writes := Vector {} as Vector<str>
+    mut spans := Vector {} as Vector<co.SrcSpan>
+    mut locals := Vector {} as Vector<str>
+    defer writes.Free()
+    defer spans.Free()
+    defer locals.Free()
+    mut synced := false
+    dr_walk(a, decl, writes, spans, locals, synced, 0)
+    if synced:
+        ret
+    end
+    repeat writes.Len() in i:
+        nm := writes.Get(i)
+        mut local := false
+        repeat locals.Len() in j:
+            if str.Equals(locals.Get(j), nm):
+                local = true
+            end
+        end
+        if local:
+            continue
+        end
+        gsym := scope_lookup_local(s, s.global, nm)
+        if gsym == 0 or sym_at(s, gsym).kind != SYM_VAR or not sym_at(s, gsym).is_mut:
+            continue
+        end
+        key := fname + "|" + nm
+        if g_dr_seen.Has(key):
+            continue
+        end
+        g_dr_seen.Put(key, true)
+        swarn_soft_help(
+            s,
+            DATA_RACE_CODE,
+            spans.Get(i),
+            co.Format2(
+                i18.Tr("'%s' changes the global '%s' while it runs as a background task without a lock: a read or an update on another task can see a stale value"),
+                co.ArgStr(fname),
+                co.ArgStr(nm)
+            ),
+            i18.Tr(
+                "guard the write with a mutex ('Lock' and 'Unlock'), use an atomic add, or give each task its own result and combine them after 'pool.GoWait()'"
+            )
+        )
+    end
+end
+
+pub func SemaLintRaceReset():
+    g_dr_seen.Free()
+    g_dr_seen = HashMap {} as HashMap<str, bool>
+end

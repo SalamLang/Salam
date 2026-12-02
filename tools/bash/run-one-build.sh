@@ -31,8 +31,13 @@ rm -f "$exe"
 
 if [ -n "$frel" ]; then
     top="${frel%%/*}"
-    if [ ! -e "$jobdir/$top" ] && ln -s "${f%"/$frel"}/$top" "$jobdir/$top" 2>/dev/null; then
+    root="${f%"/$frel"}"
+    if [ ! -e "$jobdir/$top" ] && ln -s "$root/$top" "$jobdir/$top" 2>/dev/null; then
         f="$frel"
+        for entry in "$root"/*; do
+            name="${entry##*/}"
+            [ -e "$jobdir/$name" ] || ln -s "$entry" "$jobdir/$name" 2>/dev/null
+        done
     fi
 fi
 buildlog="$jobdir/build.log"

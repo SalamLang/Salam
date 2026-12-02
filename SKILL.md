@@ -1057,6 +1057,14 @@ shapes := [ Circle { r = 1.0 }, Rect { w = 2.0, h = 3.0 } ] as dyn Shape[3]
 reg := Vector {} as Vector<dyn Shape>                            // heterogeneous collection
 ```
 
+**Built-in constraints:** four bounds need no interface. `<T: Ordered>` accepts
+numbers, `str` and `char` (so `a > b` works on `T`), `<T: Numeric>` numbers,
+`<T: Equatable>` numbers, `str`, `char`, `bool` and enums (`==`), and
+`<T: Hashable>` integers, `str`, `char`, `bool` and enums (usable as a
+`HashMap` key). A struct fails them with E002 naming the constraint. Persian:
+`مرتب`, `عددی`, `برابرپذیر`, `هش‌پذیر`. An interface of the same name in your
+program wins over the built-in one.
+
 **`dyn` fields:** a struct field can hold any implementation, e.g.
 `pub shape: dyn Shape = Square {}`. Storing a value copies it into a box, so
 changing the original afterwards does not reach the field. Copying the

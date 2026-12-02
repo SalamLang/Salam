@@ -212,7 +212,7 @@ salam build app.salam -dMAX_USERS=500 -dBUILD_TAG=nightly
 flag, which is only legal in an `if` condition. `-dNAME=VALUE` defines a
 constant, as if the source had written `const NAME := VALUE` at top level:
 
-```salam
+```salam fragment
 func main:
     println MAX_USERS       // 500, an integer
     println BUILD_TAG       // "nightly", a string
@@ -373,7 +373,7 @@ machine learning (`ai.tensor`, `ai.nn`, `ai.llm`, ...), audio, the network servi
 finds them. Import them like any other library; there is nothing to add or
 download first:
 
-```salam
+```salam fragment
 import db.redis
 ```
 
@@ -388,7 +388,7 @@ Native libraries below. Older projects may still list a library package in
 A package outside the standard library, one that somebody else publishes, is
 named by its repository and imported with a string:
 
-```salam
+```salam fragment
 import "github.com/owner/repo"        // binds repo
 import t "github.com/owner/repo/sub"  // the package in the repo's sub/ folder
 ```

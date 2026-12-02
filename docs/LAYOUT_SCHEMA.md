@@ -56,7 +56,7 @@ numbers and units. The full rule and its exceptions are in
 
 ## Elements
 
-```salam
+```salam fragment
 @en "link" "a"
 @fa "پیوند"
 pub const link := LayoutElement {
@@ -97,7 +97,7 @@ with the most rules, then falls back to the variant with no rules. A schema
 where two rule-less variants share a spelling is rejected. Example: `header`
 is `<header>` by default and `<thead>` inside `table`:
 
-```salam
+```salam fragment
 @en "header" "thead"
 @fa "سرصفحه"
 pub const table_header := LayoutElement {
@@ -111,7 +111,7 @@ pub const table_header := LayoutElement {
 
 ## Attributes
 
-```salam
+```salam fragment
 @en "url" "source" "href" "src"
 @fa "نشانی" "منبع" "منبع رسانه"
 pub const url := LayoutAttribute {
@@ -154,7 +154,7 @@ Value types: `string`, `token` (one word, no spaces), `int`, `uint`, `float`,
 
 ## Functions
 
-```salam
+```salam fragment
 @en "rotate"
 @fa "چرخش"
 pub const css_fn_rotate := LayoutFunction { generated_name = "rotate" args = "angle" }
@@ -177,7 +177,7 @@ comes after a `/`. `seq:number+percentage*3|/number+percentage` is the modern
 
 ## Values
 
-```salam
+```salam fragment
 @en "jalali date"
 @fa "تاریخ شمسی"
 pub const it_jalali_date := LayoutValue { group = "input_type" generated_value = "jalali date" generator = "jalali_date" }
@@ -191,7 +191,7 @@ attribute itself is not printed.
 
 A std generator is a function in `std/layoutgen`:
 
-```salam
+```salam fragment
 pub func jalali_date(n: Node): Output:
     mut o := Output {}
     o.html = "<input type=\"text\"" + n.attrs + ClassAttr(n, n.uid) + ">"

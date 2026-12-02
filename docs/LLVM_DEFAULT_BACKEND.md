@@ -174,7 +174,7 @@ The last failures, and a **shared frontend bug**, not a backend one. Captures
 were recorded only on the `AST_IDENTIFIER` expression path, and a call's
 callee never goes through it - so in
 
-```salam
+```salam fragment
 func wire(d: int, dir: func (int)):
     apply((x: int): dir(x) end, d)
 end
@@ -352,7 +352,7 @@ compiler's `condcomp_table.c`), plus `-DNAME` / `--define=NAME` in the CLI.
 
 Conditional imports work, verified directly:
 
-```salam
+```salam fragment
 if SALAM_HAVE_LLVM:
     import llvm
 end
@@ -380,7 +380,7 @@ aliases. Verified to define `salam_llvm_native`, `salam_lld_link`,
 `std/llvm` now names that one archive plus the host system libraries, which
 are not LLVM's to merge:
 
-```salam
+```salam fragment
 link static "salam_llvm"
 if SALAM_OS_WINDOWS:
     link dynamic "psapi"  ...  link static "z"  ...
@@ -545,7 +545,7 @@ every defer at _function_ exit (`cg->fn_defers`, `ll->defers`), so a defer on
 a loop-local binding landed in the function epilogue where that binding is out
 of scope. 20-line repro:
 
-```salam
+```salam fragment
 repeat bases.len() in bi:
     entries := os.ListDir(bases.Get(bi))
     defer entries.Free()          // <- epilogue cannot see `entries`

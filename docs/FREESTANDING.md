@@ -82,7 +82,7 @@ A freestanding target defines:
 
 Use them in a top-level `if` so host-only code is not compiled:
 
-```salam
+```salam fragment
 if SALAM_FREESTANDING:
     import baremetal
 end

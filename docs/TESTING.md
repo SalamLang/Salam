@@ -29,7 +29,7 @@ A file of `test_` functions (Persian: `آزمون_...` or the Persian test prefi
 is compiled together with a generated `main` that runs every test through the
 `testing` package.
 
-```salam
+```salam fragment
 import testing
 
 func test_add():
@@ -61,7 +61,7 @@ end
 A file with a compile-check directive is type-checked instead of run. This is
 how compiler diagnostics are tested.
 
-```salam
+```salam fragment
 // EXPECT-CODE: E059
 func main:
     unused := 1
@@ -148,3 +148,22 @@ writes the same information in the older three-line form instead.
 `.salam` file under the given directories, runs `salam format -r` twice, and
 fails when the second pass changes anything or when a pass drops or edits a
 comment line. All 8573 files under `tests` and `examples` pass.
+
+## Code blocks in the documents
+
+Every ` ```salam ` block in `docs/*.md` is compiled, as are the blog articles
+and the lessons of the learn pages. A block must be a whole program. A partial
+snippet, a design sketch, a block that only shows a diagnostic or one that
+needs files or flags from elsewhere is marked ` ```salam fragment ` and skipped.
+When a block is followed by an ` ```output ` block it is run and the output is
+compared.
+
+```sh
+SALAM=./salam sh tools/ci/check-docs-code.sh              # every docs/*.md
+SALAM=./salam sh tools/ci/check-docs-code.sh docs/TESTING.md
+```
+
+The `Docs` workflow runs it when `docs/*.md` changes on main. `docs/design/`,
+`docs/ai/`, `SKILL.md` and `README.md` are not covered yet: many of their blocks
+are sketches of syntax that does not exist yet and need a pass to mark them.
+The `books/` folder is archived (see `books/README.md`) and is not compiled.

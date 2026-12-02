@@ -219,6 +219,15 @@ error `E162`: `x = x + 1`, `x = 1 + x`, `x += 1`, `x -= 1` (write `x++` /
 becomes `s += t`; `s = t + s` is a prepend and stays), to plain variables,
 fields (`this.n`, `p.x`), arrays and pointers (`a[i]`, `p[0]`). `x = y - x`,
 `x = x * y + z` and `x = x + y + z` are not self-updates and stay legal.
+**Warnings that never fail a build.** They are reported and the program still
+builds; most are always on, a few are opt-in with `salam check --lint=NAME`.
+
+- **W330**: a lambda writes a captured `mut` local that the code outside the
+  lambda (or another lambda) also uses, so the write only changes the lambda's
+  own copy. A lambda that is the only user of its state is not reported. Keep
+  shared state in a one-element `Vector`, behind a pointer, or return the new
+  value.
+
 **Negate with `-x`, never by subtracting from zero.** `0 - x`, `0 - 1` and
 `0.0 - v` are compile error `E304`: write `-x`, `-1` and `-v`, and
 `-(a * b)` for a longer right side. `salam check --fix` rewrites them. A typed

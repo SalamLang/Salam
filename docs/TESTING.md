@@ -148,3 +148,30 @@ writes the same information in the older three-line form instead.
 `.salam` file under the given directories, runs `salam format -r` twice, and
 fails when the second pass changes anything or when a pass drops or edits a
 comment line. All 8573 files under `tests` and `examples` pass.
+
+## Sanitizers
+
+`salam build --asan` builds with AddressSanitizer through the C backend, and
+LeakSanitizer comes with it on Linux. `tools/ci/sanitize.sh` runs a fixed set of
+programs from `tests/en` that way:
+
+```sh
+sh tools/ci/sanitize.sh --salam ./salam                 # both lists, 3 at a time
+sh tools/ci/sanitize.sh --salam ./salam --only clean    # the leak free list
+KEEP=1 sh tools/ci/sanitize.sh --salam ./salam          # keep the build folders
+```
+
+Programs in `tools/ci/sanitize-clean.txt` must report nothing, leaks included.
+Programs in `tools/ci/sanitize-leaky.txt` leak today, so they run with leak
+detection off and still fail on a memory error or a wrong output; when one is
+fixed it moves to the clean list. To reproduce a single failure, build the
+program yourself and run it with the same options:
+
+```sh
+salam build tests/en/features/counter_closure.salam --asan --output=prog
+ASAN_OPTIONS=detect_leaks=1 LSAN_OPTIONS=suppressions=tools/lsan.supp ./prog
+```
+
+The `Sanitizers` workflow runs the set every night on main with a compiler built
+from the checkout. The whole-suite leak ratchets (`tools/bash/leakcheck-programs.sh`
+and the compiler's own budget) stay on the release gate.

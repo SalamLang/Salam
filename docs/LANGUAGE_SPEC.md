@@ -330,11 +330,11 @@ From the loosest to the tightest binding. This is the table `bp_of` in `compiler
 | 2     | `try` (prefix)                                      | prefix        |
 | 3     | `or`                                                | left          |
 | 4     | `and`                                               | left          |
-| 5     | `\|`                                                | left          |
-| 6     | `^`                                                 | left          |
-| 7     | `&`                                                 | left          |
-| 8     | `==  !=`                                            | left          |
-| 9     | `<  >  <=  >=`                                      | left          |
+| 5     | `==  !=`                                            | none          |
+| 6     | `<  >  <=  >=`                                      | none          |
+| 7     | `\|`                                                | left          |
+| 8     | `^`                                                 | left          |
+| 9     | `&`                                                 | left          |
 | 10    | `<<  >>`                                            | left          |
 | 11    | `+  -`                                              | left          |
 | 12    | `*  /  %`                                           | left          |
@@ -351,8 +351,8 @@ Consequences, each checked against the compiler:
 - `1 + 2 * 3 << 1` is `(1 + 6) << 1`, which is 14.
 - `10 - 2 as i64` casts the `2` first (`as` binds tighter than `-` and `*`), and `-3 as u8` negates first, then casts.
 - `2 ** 3 ** 2` is 512 and `-2 ** 2` is -4, because `**` binds tighter than unary minus and is right associative.
-- `a < b == c` is `(a < b) == c`, and `a < b < c` is `(a < b) < c`, which is a type error for integers.
-- `x & 1 == 0` is `x & (1 == 0)`, which is a type error: the bitwise operators bind looser than comparison.
+- `a < b == c` is `(a < b) == c`. Comparisons of one level do not chain: `a < b < c` and `a == b == c` are parse errors ("comparisons cannot be chained"); write `a < b and b < c`.
+- `x & 1 == 0` is `(x & 1) == 0`: the bitwise operators bind tighter than comparison, as in Rust and Go.
 - `not a == b` is `(not a) == b`: `not` binds tighter than comparison.
 - `++` and `--` cannot sit next to another sign (`a ++ + b`, `- -x`); the parser says so and asks for parentheses. There is no unary `+`.
 
@@ -371,8 +371,8 @@ These are how the compiler behaves today. They are listed here so nobody has to 
 1. `until` is the while loop: it runs while the condition is true. `while` is an alias with the same meaning.
 2. `else cond:` is else if; `else:` is the final branch. One `end` closes the whole chain.
 3. `switch` bodies fall through into the next label unless they end with `break`. Every label is closed by its own `end`. `match` has no fallthrough.
-4. Bitwise `& | ^` bind looser than comparisons (level 5 to 7 against 8 and 9), so `x & mask == 0` does not mean what it means in Python or Rust. Write `(x & mask) == 0`.
-5. Comparisons are left associative and are not chained: `a < b < c` is a type error.
+4. Bitwise `& | ^` bind tighter than comparisons (levels 7 to 9 against 5 and 6), so `x & mask == 0` means `(x & mask) == 0`. Parentheses are still welcome for readers.
+5. Comparisons of one level are not associative: `a < b < c` is a parse error.
 6. `not` binds tighter than comparison: `not a == b` is `(not a) == b`.
 7. An integer literal is `i32` when it fits and `i64` otherwise; a wide API wants an explicit `as i64`, except where the expected type already says so (see the literal rules above).
 8. Typed variable declarations (`x: int = 1`) do not exist; use `x := 1` or `x := 1 as i64`. Type annotations remain on parameters and struct fields.

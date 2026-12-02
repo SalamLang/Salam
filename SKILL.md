@@ -2457,7 +2457,12 @@ sync.Wait(wg)  sync.Destroy(lock)  sync.DestroyWaitGroup(wg)
 `go work(x)` (Persian `برو کار(x)`; the main file imports `pool` by itself,
 other packages and included files still need `import pool`) runs the call as a
 task on a shared bounded pool; arguments are evaluated when `go` runs;
-`pool.GoWait()` waits. Prefer it to `spawn` for many small jobs. `go` is a
+`pool.GoWait()` waits. `pool.StartTask(p, 0, (): ret 42 end)` runs a task
+that returns any type `T` (the second argument is a sample value that fixes
+`T`, as in `dependency.Provide`) and gives a `Task<T>`; `pool.AwaitTask(t)`
+waits and returns the value, `pool.TaskDone(t)` polls, `pool.DiscardTask(t)`
+frees it. It has no error channel: return the status in `T`. Prefer `go` to
+`spawn` for many small jobs. `go` is a
 contextual keyword, so a variable named `go` still works. For results and
 limits see `pool.New/NewElastic/Submit/Group/Async/Map`, `chan.Select/After`
 and `thread.SetLimit`.

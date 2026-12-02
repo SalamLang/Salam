@@ -431,7 +431,7 @@ x, y = y, x                   // assign several targets at once (swap)
 - There is no implicit spreading: `f(g())` passes one tuple argument, never
   several. Destructure first.
 - `match` takes tuple patterns: literals test, names bind, `_` ignores, and
-  a guard may follow. Nested tuple patterns are not supported.
+  a guard may follow. A pattern may nest: `(1, (x, 2))`.
 
   ```salam
   ret match p:
@@ -442,10 +442,37 @@ x, y = y, x                   // assign several targets at once (swap)
   end
   ```
 
+- Destructuring nests: `a, (b, c) := t`, `(p, q), (r, s) := pairs`, with `_` and
+  `mut` allowed at any depth. A group needs at least 2 names.
 - Under the hood a tuple is the generic struct `Tuple2` ... `Tuple8` from
   `core` (fields `f0`, `f1`, ...), so it copies like a struct and every backend
   handles it as one.
 
+**Struct destructuring** takes named fields out of a struct value. The type
+name is optional; a field is renamed with `field = name`; fields you do not list
+are ignored; the value is evaluated once:
+
+```salam
+P { x, y } := p                    // x := p.x, y := p.y
+P { y = height } := p              // rename: height := p.y
+{ mut x, y } := p                  // no type name: the type comes from the value
+Person { name, home = { x, y } } := person   // nest with { ... } or ( ... ) for a tuple field
+```
+
+The name must match the value's struct (E075), and the value must be a struct
+(E076). Listed fields need `pub` outside their package, as for `p.x`.
+
+**Ranges are values.** `a to b` builds a `Range<T>` (Persian `بازه<T>`) with
+integer bounds of one type; it counts from `a` to `b` inclusive and counts down
+when `b` is smaller, exactly like `repeat a to b in i`. It is a plain value
+(`r.lo`, `r.hi`, `r.Contains(x)`) that `each` walks:
+
+```salam
+r := 1 to 5
+each i in r:  println i  end           // 1 2 3 4 5
+each i in 0 to n - 1:  ...  end        // a range can be written in place
+func total(r: Range<int>): int: ...    // and passed around
+```
 ---
 
 ## 3. Types & data

@@ -87,30 +87,216 @@ func parse_bare_var_decl(p &: Ps, a &: at.Ast): int:
     ret n
 end
 
+func p_run_at(p &: Ps, k: int): int:
+    line := p_peekn(p, k).begin_line
+    mut m := 0
+    until p_peekn(p, k + m).kind == tok.TK_IDENT and p_peekn(p, k + m).begin_line == line:
+        m++
+    end
+    ret m
+end
+
+func p_destructure_group_end(p &: Ps, k: int): int:
+    mut depth := 0
+    mut j := k
+    mut names := 0
+    until j < k + 120:
+        t := p_peekn(p, j).kind
+        if t == tok.TK_LPAREN:
+            depth++
+        else t == tok.TK_RPAREN:
+            depth--
+            if depth == 0:
+                if names < 1:
+                    ret -1
+                end
+                ret j + 1
+            end
+        else t == tok.TK_IDENT:
+            names++
+            j += p_run_at(p, j) - 1
+        else t != tok.TK_COMMA and t != tok.TK_KW_MUT:
+            ret -1
+        end
+        j++
+    end
+    ret -1
+end
+
+func p_destructure_item_end(p &: Ps, k: int): int:
+    mut j := k
+    if p_peekn(p, j).kind == tok.TK_KW_MUT:
+        j++
+    end
+    if p_peekn(p, j).kind == tok.TK_LPAREN:
+        ret p_destructure_group_end(p, j)
+    end
+    m := p_run_at(p, j)
+    if m == 0:
+        ret -1
+    end
+    ret j + m
+end
+
 func p_destructure_ahead(p &: Ps): bool:
     mut k := 0
-    mut names := 0
+    mut items := 0
+    mut group := false
     until true:
-        if p_peekn(p, k).kind == tok.TK_KW_MUT:
-            k++
+        if p_peekn(p, k).kind == tok.TK_LPAREN:
+            group = true
         end
-        line := p_peekn(p, k).begin_line
-        mut m := 0
-        until p_peekn(p, k + m).kind == tok.TK_IDENT and p_peekn(p, k + m).begin_line == line:
-            m++
-        end
-        if m == 0:
+        e := p_destructure_item_end(p, k)
+        if e < 0:
             ret false
         end
-        k += m
-        names++
+        k = e
+        items++
         if p_peekn(p, k).kind == tok.TK_COMMA:
             k++
         else:
             break
         end
     end
-    ret names >= 2 and p_peekn(p, k).kind == tok.TK_COLON_ASSIGN
+    ret (items >= 2 or group) and p_peekn(p, k).kind == tok.TK_COLON_ASSIGN
+end
+
+func p_struct_destructure_ahead(p &: Ps): bool:
+    mut k := 0
+    m := p_run_at(p, 0)
+    if m > 0:
+        k = m
+        until p_peekn(p, k).kind == tok.TK_DOT and p_run_at(p, k + 1) > 0:
+            k += 1 + p_run_at(p, k + 1)
+        end
+    end
+    if p_peekn(p, k).kind != tok.TK_LBRACE:
+        ret false
+    end
+    k++
+    mut names := 0
+    mut depth := 0
+    until k < 200:
+        t := p_peekn(p, k).kind
+        if t == tok.TK_RBRACE:
+            if depth == 0:
+                break
+            end
+            depth--
+        else t == tok.TK_LBRACE:
+            depth++
+        else t == tok.TK_IDENT:
+            names++
+        else t != tok.TK_COMMA and t != tok.TK_ASSIGN and t != tok.TK_KW_MUT and
+            t != tok.TK_LPAREN and t != tok.TK_RPAREN and t != tok.TK_STMT_END:
+            ret false
+        end
+        k++
+    end
+    ret names > 0 and p_peekn(p, k).kind == tok.TK_RBRACE and
+        p_peekn(p, k + 1).kind == tok.TK_COLON_ASSIGN
+end
+
+func parse_destruct_leaf(p &: Ps, a &: at.Ast, field: str): int:
+    d := p_mk(p, a, at.AST_VAR_DECL)
+    is_mut := p_match(p, tok.TK_KW_MUT)
+    nm := parse_decl_name(p)
+    mut dv := at.Get(a, d)
+    dv.is_mut = is_mut
+    dv.name = nm
+    dv.value_str = field
+    if nm.Len() == 0:
+        dv.name = "<error>"
+    end
+    at.Put(a, d, dv)
+    p_fin(p, a, d)
+    ret d
+end
+
+func parse_destruct_group(p &: Ps, a &: at.Ast, field: str): int:
+    n := p_mk(p, a, at.AST_DESTRUCT)
+    at.SetName(a, n, "")
+    mut nv := at.Get(a, n)
+    nv.value_str = field
+    at.Put(a, n, nv)
+    if not p_recurse_enter(p, "destructuring nested too deeply"):
+        ret n
+    end
+    p_advance(p)
+    mut go := true
+    until go:
+        p_skip_terminators(p)
+        at.AddChild(a, n, parse_destruct_target(p, a, ""))
+        go = p_match(p, tok.TK_COMMA) and not p.panic
+    end
+    p_skip_terminators(p)
+    p_expect(p, tok.TK_RPAREN, "')' to close the nested names")
+    if at.ChildCount(a, n) < 2:
+        p_error(p, "a nested tuple pattern needs at least 2 names, like '(b, c)'")
+    end
+    p_recurse_leave(p)
+    p_fin(p, a, n)
+    ret n
+end
+
+func parse_destruct_fields(p &: Ps, a &: at.Ast, field: str, tname: str): int:
+    n := p_mk(p, a, at.AST_DESTRUCT)
+    at.SetOp(a, n, tok.TK_LBRACE)
+    at.SetName(a, n, tname)
+    mut nv := at.Get(a, n)
+    nv.value_str = field
+    at.Put(a, n, nv)
+    if not p_recurse_enter(p, "destructuring nested too deeply"):
+        ret n
+    end
+    p_advance(p)
+    mut go := true
+    until go:
+        p_skip_terminators(p)
+        if p_at(p, tok.TK_RBRACE):
+            break
+        end
+        is_mut := p_at(p, tok.TK_KW_MUT)
+        if is_mut:
+            p_advance(p)
+        end
+        fname := parse_decl_name(p)
+        if p_match(p, tok.TK_ASSIGN):
+            at.AddChild(a, n, parse_destruct_target(p, a, fname))
+        else:
+            d := p_mk(p, a, at.AST_VAR_DECL)
+            mut dv := at.Get(a, d)
+            dv.is_mut = is_mut
+            dv.name = fname
+            dv.value_str = fname
+            if fname.Len() == 0:
+                dv.name = "<error>"
+            end
+            at.Put(a, d, dv)
+            p_fin(p, a, d)
+            at.AddChild(a, n, d)
+        end
+        p_skip_terminators(p)
+        go = p_match(p, tok.TK_COMMA) and not p.panic
+    end
+    p_skip_terminators(p)
+    p_expect(p, tok.TK_RBRACE, "'}' to close the field names")
+    if at.ChildCount(a, n) == 0:
+        p_error(p, "name at least one field to take, like 'P { x, y } := p'")
+    end
+    p_recurse_leave(p)
+    p_fin(p, a, n)
+    ret n
+end
+
+func parse_destruct_target(p &: Ps, a &: at.Ast, field: str): int:
+    if p_at(p, tok.TK_LPAREN):
+        ret parse_destruct_group(p, a, field)
+    end
+    if p_at(p, tok.TK_LBRACE):
+        ret parse_destruct_fields(p, a, field, "")
+    end
+    ret parse_destruct_leaf(p, a, field)
 end
 
 func parse_destructure(p &: Ps, a &: at.Ast): int:
@@ -118,24 +304,42 @@ func parse_destructure(p &: Ps, a &: at.Ast): int:
     n := p_mk(p, a, at.AST_DESTRUCT)
     mut go := true
     until go:
-        d := p_mk(p, a, at.AST_VAR_DECL)
-        is_mut := p_match(p, tok.TK_KW_MUT)
-        nm := parse_decl_name(p)
-        mut dv := at.Get(a, d)
-        dv.is_mut = is_mut
-        dv.name = nm
-        if nm.Len() == 0:
-            dv.name = "<error>"
-        end
-        at.Put(a, d, dv)
-        p_fin(p, a, d)
-        at.AddChild(a, n, d)
+        at.AddChild(a, n, parse_destruct_target(p, a, ""))
         go = p_match(p, tok.TK_COMMA)
     end
     p_expect(
         p, tok.TK_COLON_ASSIGN, "':=' and a value after the names, as in 'q, r := divmod(a, b)'"
     )
+    if at.ChildCount(a, n) == 1 and at.KindOf(a, at.Child(a, n, 0)) == at.AST_DESTRUCT and
+        at.Get(a, at.Child(a, n, 0)).op == 0:
+        inner := at.Child(a, n, 0)
+        mut iv := at.Get(a, inner)
+        mut nv := at.Get(a, n)
+        nv.list = iv.list
+        iv.list = Vector {} as Vector<int>
+        at.Put(a, n, nv)
+        at.Put(a, inner, iv)
+    end
     ps_set_a(a, n, parse_expr_or_tuple(p, a))
+    p_fin(p, a, n)
+    ret n
+end
+
+func parse_struct_destructure(p &: Ps, a &: at.Ast): int:
+    p_rule(p, "struct_destructure_decl")
+    mut tname := ""
+    if not p_at(p, tok.TK_LBRACE):
+        tname = parse_decl_name(p)
+        until p_at(p, tok.TK_DOT):
+            p_advance(p)
+            tname = tname + "." + parse_decl_name(p)
+        end
+    end
+    n := parse_destruct_fields(p, a, "", tname)
+    p_expect(
+        p, tok.TK_COLON_ASSIGN, "':=' and a value after the fields, as in 'P { x, y } := p'"
+    )
+    ps_set_a(a, n, parse_expr(p, a))
     p_fin(p, a, n)
     ret n
 end

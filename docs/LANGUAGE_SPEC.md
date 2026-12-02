@@ -222,7 +222,7 @@ DynType     ::= "dyn" DottedName { Suffix }
 - Primitive type names: `bool char str uchar i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 usize f32 f64` plus the aliases `int` (`i32`), `uint`, `float` (`f64`) and `size`. Persian names: `منطقی نویسه رشته صحیح۸ صحیح۱۶ صحیح۳۲ صحیح صحیح۶۴ صحیح۱۲۸ طبیعی۸ طبیعی۱۶ طبیعی۳۲ طبیعی طبیعی۶۴ طبیعی۱۲۸ اندازه اعشار۳۲ اعشار اعشار۶۴`.
 - `T[]` is a slice, `T[N]` an array, `T*` a pointer, `T**` a pointer to a pointer.
 - Containers are generic library types: `Vector<T>`, `HashMap<K, V>` (Persian `وکتور`, `نگاشت`). An empty one is written with a struct literal and a cast: `Vector {} as Vector<int>`. A generic struct literal takes its type arguments from the field values (`Box { v = 3 }` is a `Box<i32>`), or they are written after the name (`Box<i64> { v = 3 }`, the same as `Box { v = 3 } as Box<i64>`).
-- Tuples are values: `(i32, str)`. Fields are `t.0`, `t.1`.
+- Tuples are values: `(i32, str)`. Fields are `t.0`, `t.1`. `a, (b, c) := t` destructures nested tuples; `P { x, y } := p` takes named fields out of a struct.
 - A function type is `func (int, int) bool`. Lambdas have such a type.
 
 ## 6. Statements
@@ -236,7 +236,11 @@ Statement   ::= PrintStmt | VarDecl | ConstDecl | IfStmt | UntilStmt | RepeatStm
 
 PrintStmt   ::= ( PRINT | PRINTLN | PRINTERR | PRINTERRLN ) Expr { "," Expr } TERM
 VarDecl     ::= [ MUT ] Name ":=" Expr TERM
-Destructure ::= [ MUT ] Pattern { "," Pattern } ":=" Expr TERM
+Destructure ::= DTarget { "," DTarget } ":=" Expr TERM          (* tuple *)
+              | [ DottedName ] "{" FieldTake { "," FieldTake } "}" ":=" Expr TERM   (* struct *)
+              | Target { "," Target } "=" Expr { "," Expr } TERM
+DTarget     ::= [ MUT ] Name | "(" DTarget "," DTarget { "," DTarget } ")" | "{" FieldTake { "," FieldTake } "}"
+FieldTake   ::= [ MUT ] Name | Name "=" DTarget
               | Target { "," Target } "=" Expr { "," Expr } TERM
 IfStmt      ::= IF Expr Block-body { ELSE Expr Block-body } [ ELSE Block-body ] END
 UntilStmt   ::= ( UNTIL | WHILE ) Expr Block               (* a while loop *)
@@ -256,7 +260,7 @@ ContinueStmt ::= CONTINUE TERM
 GoStmt      ::= "go" Call TERM
 ExprStmt    ::= Expr TERM
 Pattern     ::= Literal | Name | DottedName [ "(" Pattern { "," Pattern } ")" ]
-              | DottedName "{" Name { "," Name } "}" | "(" Pattern { "," Pattern } ")"
+              | DottedName "{" Name { "," Name } "}" | "(" Pattern { "," Pattern } ")"   (* tuples nest *)
 RelOp       ::= ">" | ">=" | "<" | "<=" | "==" | "!="
 ```
 

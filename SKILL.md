@@ -201,7 +201,10 @@ Rules worth knowing:
 also write the words `برابر نابرابر کوچکتر بزرگتر کوچکتربرابر بزرگتربرابر`;
 `کوچکتر برابر` and `بزرگتر برابر` with a space work too; English files have no
 comparison words, `eq` and `lt` are errors there), the logical words
-`and or not` (Persian `و یا وارونه`), ternary `cond ? a : b`, compound
+`and or not` (Persian `و یا وارونه`), ternary `cond ? a : b`, the `if`
+expression `if cond: a else: b end` (Persian `اگر شرط: الف وگرنه: ب پایان`; the
+`else` is required, `else cond2: c` chains, both branches must have the same
+type, E021 otherwise; it may span lines), compound
 `+= -= *= /= %= **=`, `++`/`--`. Integer `/` **truncates**. Power is `**`,
 right-associative and tighter than unary minus (`2 ** 3 ** 2 == 512`,
 `-2 ** 2 == -4`). `T**` in a type is a pointer to a pointer; after `as`,
@@ -251,6 +254,16 @@ builds; most are always on, a few are opt-in with `salam check --lint=NAME`.
 - **`shadow`** (opt-in, W335): a `:=` in an inner block that hides a local or
   parameter of an enclosing block. Use another name so the outer value stays
   reachable.
+- **W336**: a function started with `go f()` or `spawn(f)` assigns a `mut`
+  global directly and has no lock or atomic call. A read or an update on
+  another task can see a stale value: guard the write with a mutex, use an
+  atomic add, or give each task its own result and combine them after
+  `pool.GoWait()`. It is conservative and only looks at the started
+  function's own body.
+- **`this-readonly`** (opt-in, W337): a method that changes `this` without
+  being `mut func`, in a struct that has no `mut func` yet. Declare it
+  `mut func` so callers see that it changes the value; once one method is
+  `mut func` the compiler enforces it for the whole struct.
 
 **Negate with `-x`, never by subtracting from zero.** `0 - x`, `0 - 1` and
 `0.0 - v` are compile error `E304`: write `-x`, `-1` and `-v`, and
@@ -1250,6 +1263,12 @@ interface Solid:
 end
 ```
 
+**Generic methods:** a method of a generic struct may declare its own type
+parameters, `pub func Map<U>(f: func (T) U): Vector<U>`. `U` is inferred from the
+arguments at each call, so `s.Map((x: int): ret x + 1 end)` on a `Stack<int>`
+makes (and reuses) one specialization per distinct `U`; the result is an
+ordinary method of that instance. Type arguments cannot be written at the call.
+
 **Default methods:** an interface method may carry a body. A struct that
 provides all of the interface's methods without bodies gets a copy of every
 default it does not define itself, and so does an `impl I on T` block, so
@@ -1263,6 +1282,15 @@ interface Shape:
     end
 end
 ```
+
+**Generic interfaces:** `interface Container<T>: func Get(i: int): T end` is a
+template. Give it type arguments where a type or bound is written:
+`dyn Container<int>`, `<C: Container<int>>` (a bound may also use the
+function's own parameters, `<T, C: Container<T>>`). Each distinct argument list
+is one interface, and a struct satisfies it structurally by having methods with
+the substituted signatures. Not supported yet: `impl Container<int> on X`,
+`use Container<int>` inside another interface, and default methods in a generic
+interface.
 
 `impl` adds interface methods to **any** type, including primitives:
 
@@ -2445,7 +2473,12 @@ sync.Wait(wg)  sync.Destroy(lock)  sync.DestroyWaitGroup(wg)
 `go work(x)` (Persian `برو کار(x)`; the main file imports `pool` by itself,
 other packages and included files still need `import pool`) runs the call as a
 task on a shared bounded pool; arguments are evaluated when `go` runs;
-`pool.GoWait()` waits. Prefer it to `spawn` for many small jobs. `go` is a
+`pool.GoWait()` waits. `pool.StartTask(p, 0, (): ret 42 end)` runs a task
+that returns any type `T` (the second argument is a sample value that fixes
+`T`, as in `dependency.Provide`) and gives a `Task<T>`; `pool.AwaitTask(t)`
+waits and returns the value, `pool.TaskDone(t)` polls, `pool.DiscardTask(t)`
+frees it. It has no error channel: return the status in `T`. Prefer `go` to
+`spawn` for many small jobs. `go` is a
 contextual keyword, so a variable named `go` still works. For results and
 limits see `pool.New/NewElastic/Submit/Group/Async/Map`, `chan.Select/After`
 and `thread.SetLimit`.

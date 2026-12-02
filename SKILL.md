@@ -829,6 +829,7 @@ enum Day: Mon, Tue, Wed, Thu, Fri, Sat, Sun end   // Mon=0 … Sun=6
 enum Color: Red, Green = 5, Blue end               // explicit values (Blue=6)
 d := Day.Sat
 println d as int                                   // 5
+println d                                          // Sat (a plain enum prints its member name)
 
 grade := match score / 10:                         // match is an EXPRESSION
     10, 9: "A" end

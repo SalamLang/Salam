@@ -177,7 +177,7 @@ TypeAlias    ::= TYPE Name "=" Type TERM
                | TYPE Name ":" Type TERM { FuncDecl } END   (* distinct type with methods *)
 
 EnumDecl     ::= ENUM Name [ TypeParams ] ":" NL*
-                 { Metas EnumMember ( "," | TERM ) } END
+                 { Metas EnumMember ( "," | TERM ) } { Metas { FnMod } FuncDecl } END
 EnumMember   ::= Name [ "(" Field { "," Field } ")" ] [ "=" Expr ]
 Field        ::= Name ":" Type
 
@@ -202,6 +202,7 @@ Notes.
 - A function with no `":" Type` has no result. `main` returns the exit code, `0` when it has no `ret`.
 - A struct field and a method need `pub` to be used from another package. `this` is the receiver. A method that changes `this` is written `mut func`.
 - An enum whose members have `(...)` data is an enum with payloads and is matched with `match`. A plain enum member may have an explicit integer value.
+- An enum may declare methods after its members (`pub func Flip(): Dir: ... end`). They are the same as an `impl` block for the enum, so `this` is the value, `mut func` is not allowed, and an enum with type parameters takes its methods in an `impl` block.
 - A `struct` may contain `rule` members; they are checked by the semantic pass only.
 
 ## 5. Types

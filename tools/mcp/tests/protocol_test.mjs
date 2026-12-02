@@ -854,7 +854,7 @@ async function testAgentTools() {
   check("a layout resource is served", (r[32].result.contents?.[0]?.text ?? "").includes("dialog"));
   check("the tool list has the page tools", names.includes("salam_page_build") && names.includes("salam_layout"));
   const instructions = r[26].result.instructions ?? "";
-  check("instructions carry the language crib", instructions.includes("There is no `for`") && instructions.includes("salam_docs") && instructions.includes("salam_layout"));
+  check("instructions carry the language crib", instructions.includes("There is no `for` and no `while`") && instructions.includes("salam_docs") && instructions.includes("salam_layout"));
   check(
     "every structuredContent is an object",
     parseLines(raw).every((m) => m.result?.structuredContent === undefined || (typeof m.result.structuredContent === "object" && !Array.isArray(m.result.structuredContent))),

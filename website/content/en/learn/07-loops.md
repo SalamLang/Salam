@@ -38,13 +38,9 @@ If the start can fall below the end, guard the loop with an `if`, as `safe_count
 
 ## The until loop {#until}
 
-`until condition:` repeats **for as long as the condition holds**, and stops once it becomes false. It is the loop other languages call `while`, and `while` is accepted as another spelling of `until` (in Persian `مادام`), so use whichever reads better; the rest of this lesson says `until`. So write the condition the way you want the loop to carry on: `until n != 0` keeps going while `n` is not zero. Reach for `until` when you do not know in advance how many turns are needed.
+`until condition:` repeats **for as long as the condition holds**, and stops once it becomes false. It is the loop other languages call `while`; Salam has no `while` keyword. So write the condition the way you want the loop to carry on: `until n != 0` keeps going while `n` is not zero. Reach for `until` when you do not know in advance how many turns are needed.
 
 {{example.loop-until}}
-
-The same loop with the word `while`:
-
-{{example.loop-while}}
 
 The condition is checked before every turn, including the first. That is why `digit_sum(0)` gives 0: the body never runs. It is also why an inverted condition is dangerous. Write `until n == 0` by mistake and the loop runs zero times, with no error at all. When a loop seems to do nothing, check which way round its condition is before anything else.
 

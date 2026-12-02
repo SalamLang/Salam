@@ -6,6 +6,11 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ## Unreleased (after 0.7.4)
 
+### Added
+
+- Ranges are values: `r := 1 to 5` builds a `Range<T>` (Persian `بازه<T>`) with integer bounds of one type, fields `lo` and `hi` and a `Contains` method. `each i in r:` walks it from `lo` to `hi` inclusive and counts down when `hi` is smaller, as `repeat a to b in i` does, and a range can be written in place (`each i in 0 to n - 1:`) or passed to a function. Bounds of different types or non-integers are E002, and `each i, x in r` is E065. Inside a `repeat` header and a `switch` label `to` keeps its old meaning.
+- Slices of `str` and `Vector<T>`: `s[a:b]`, `s[a:]`, `s[:b]` and `s[:]` give a new `str` or a new `Vector<T>` (a shallow copy the caller frees). A `str` slice counts bytes, like `Substr`, which is unchanged. A start above the end is E168 for literals, and a bound outside `0..len` stops the program with a message that names the slice. Slices of arrays and `T[]` are still views.
+
 ## 0.7.4 (2026-12-01)
 
 ### Behaviour changes

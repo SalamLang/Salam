@@ -223,6 +223,7 @@ DynType     ::= "dyn" DottedName { Suffix }
 - `T[]` is a slice, `T[N]` an array, `T*` a pointer, `T**` a pointer to a pointer.
 - Containers are generic library types: `Vector<T>`, `HashMap<K, V>` (Persian `وکتور`, `نگاشت`). An empty one is written with a struct literal and a cast: `Vector {} as Vector<int>`. A generic struct literal takes its type arguments from the field values (`Box { v = 3 }` is a `Box<i32>`), or they are written after the name (`Box<i64> { v = 3 }`, the same as `Box { v = 3 } as Box<i64>`).
 - Tuples are values: `(i32, str)`. Fields are `t.0`, `t.1`.
+- A range `a to b` is a value of the generic struct `Range<T>` (fields `lo`, `hi`, method `Contains`); it includes both ends and counts down when `b < a`. `each i in r` walks it.
 - A function type is `func (int, int) bool`. Lambdas have such a type.
 
 ## 6. Statements
@@ -291,6 +292,7 @@ Postfix     ::= Expr ( "++" | "--" | [ TypeArgs ] "(" [ Args ] ")" | "[" Index "
 TypeArgs    ::= "<" Type { "," Type } ">"                (* map<int, str>(v, f); the "<" touches the name *)
 Args        ::= Expr { "," Expr }
 Index       ::= Expr | [ Expr ] ":" [ Expr ]             (* a[i], a[lo:hi], a[:hi], a[lo:] *)
+RangeExpr   ::= Expr TO Expr                              (* lowest binary level; not inside repeat or switch labels *)
 Member      ::= Name | IntLit                            (* tuple field t.0 *)
 Primary     ::= Literal | Name | THIS | "(" Expr ")" | "(" Expr "," Expr { "," Expr } ")"
               | ArrayLit | StructLit | Lambda | MatchExpr | "&" Name | InputExpr
@@ -304,6 +306,7 @@ InputExpr   ::= INPUT Expr
 - A struct literal needs the type name directly before `{` (`Point { x = 1 }`). In a condition of `if`, `until`, `each`, `match` and `switch`, a name followed by `{` is not a struct literal.
 - A lambda has no `func` and no return type: `(x: i32): ret x * 2 end`. Its value is the `ret` expression. Lambdas capture the variables around them by value.
 - `&name` is the address of a function, for callbacks that take a raw pointer.
+- `a[lo:hi]` on a `str` or a `Vector<T>` makes a new value (a copy; a `str` slice counts bytes, like `Substr`). On an array or a `T[]` it is a view. A bound outside `0..len`, or a start above the end, is E168 for literals and a runtime stop otherwise.
 - `size(T)` is the size of a type and `len(x)` the length of a string, array or container (Persian `اندازه(...)`, `طول(...)`).
 - A call may have a newline after `(`, after each `,` and before `)`.
 

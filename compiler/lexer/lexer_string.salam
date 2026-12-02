@@ -77,6 +77,9 @@ func scan_triple(L &: Lx):
     adv(L)
     adv(L)
     adv(L)
+    keep_pos := L.pos
+    keep_line := L.line
+    keep_col := L.col
     mut closed := false
     until not at_end(L):
         if peek(L) == 34 and peek2(L, 1) == 34 and peek2(L, 2) == 34:
@@ -89,7 +92,13 @@ func scan_triple(L &: Lx):
         adv(L)
     end
     if not closed:
+        L.pos = keep_pos
+        L.line = keep_line
+        L.col = keep_col
+        skip_to_eol(L)
         error_at(L, b, "unterminated triple-quoted string")
+        emit_val(L, tok.TK_TRIPLE_STRING, b, lex_slice(L, start), tok.ValueStr(""))
+        ret
     end
     check_escapes(L, b, start + 3, closed ? L.pos - 3 : L.pos, ESC_IN_STRING)
     text := lex_slice(L, start)
@@ -132,6 +141,22 @@ func scan_char(L &: Lx):
             end
         end
         adv(L)
+        if peek(L) != 39:
+            mut q := 0
+            until peek2(L, q) != 39 and peek2(L, q) != 10 and peek2(L, q) != 0:
+                q++
+            end
+            if peek2(L, q) == 39:
+                repeat q + 1:
+                    adv(L)
+                end
+                error_at(
+                    L, b, "a char literal holds exactly one character; write a string in double quotes for several"
+                )
+                emit_val(L, tok.TK_CHAR, b, lex_slice(L, start), tok.ValueChar(0 as u64))
+                ret
+            end
+        end
     end
     expect(L, 39, b, "unterminated char literal")
     text := lex_slice(L, start)
@@ -142,10 +167,22 @@ func scan_raw_string(L &: Lx):
     start := L.pos
     b := lx_pos(L)
     adv(L)
+    keep_pos := L.pos
+    keep_line := L.line
+    keep_col := L.col
     until not at_end(L) and peek(L) != 96:
         adv(L)
     end
-    expect(L, 96, b, "unterminated raw string literal")
+    if at_end(L):
+        L.pos = keep_pos
+        L.line = keep_line
+        L.col = keep_col
+        skip_to_eol(L)
+        error_at(L, b, "unterminated raw string literal")
+        emit_val(L, tok.TK_RAW_STRING, b, lex_slice(L, start), tok.ValueStr(""))
+        ret
+    end
+    adv(L)
     text := lex_intern(L, start)
     tlen := text.Len()
     inner := tlen >= 2 ? tlen - 2 : 0
@@ -359,7 +396,6 @@ func scan_block(L &: Lx):
         ret
     end
     adv(L)
-    indent := lx_sub(L, line_start, close_at - line_start)
     ilen := close_at - line_start
     has_inj := blk_has_injection(L, L.pos, line_start)
     desugar := not L.keep_comments and has_inj
@@ -395,7 +431,7 @@ func scan_block(L &: Lx):
             adv(L)
             continue
         end
-        if ilen > 0 and not str.Equals(lx_sub(L, L.pos, ilen), indent):
+        if ilen > 0 and not lx_same_run(L, L.pos, line_start, ilen):
             error_at(
                 L,
                 lx_pos(L),

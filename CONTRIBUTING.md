@@ -452,6 +452,10 @@ Current priorities in this repository are:
 
 Because the `manual` stage, `prek-audit.toml`, and `prek-infra.toml` run separately, only hooks in the command you execute are considered for ordering.
 
+## 🧭 Breaking changes and design proposals
+
+Salam is before 1.0. [docs/STABILITY.md](docs/STABILITY.md) says what a release may break, how a breaking change is announced under "Behaviour changes" in `CHANGELOG.md`, and when a `salam check --fix` migration is expected. A change to the language, a new top-level std package or an incompatible change to the command line starts with an RFC: see [docs/design/RFC_PROCESS.md](docs/design/RFC_PROCESS.md).
+
 ## 📦 Adding to the standard library
 
 Every new package, function, struct, field, method or constant in `std/` ships with Persian names, tests and documentation in both languages, in the same pull request. The **Std Tests and Docs** check fails the pull request when one is missing.

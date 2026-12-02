@@ -800,6 +800,75 @@ page:
 end
 ```
 
+## 15. Newer syntax: ranges, `if` values, destructuring, generics
+
+These forms exist in the current compiler. Use them when you write new code;
+older releases do not parse them, so `std/` and `compiler/` still avoid them.
+
+```salam
+struct Point:
+    pub x: int = 0
+    pub y: int = 0
+end
+
+func pair(): (str, (int, int)):
+    ret "a", (1, 2)
+end
+
+func main:
+    r := 3 to 7                        // a Range<int> value: r.lo, r.hi, r.Contains(5)
+    println r.Contains(5)
+    each i in 1 to 5:                  // both ends included; counts down when the end is lower
+        println i
+    end
+    repeat 5 downto 1 in k:            // only counts down; zero turns when a is below b
+        println k
+    end
+    mut v := Vector {} as Vector<int>
+    v.Push(10)
+    v.Push(20)
+    v.Push(30)
+    part := v[1:3]                     // a copy for Vector and str; a view for arrays
+    println part.Len(), "salam"[0:3]
+    grade := if v.Len() > 2: "big" else: "small" end   // final else is required
+    println grade
+    p := Point { x = 3, y = 4 }
+    Point { x, y } := p                // struct destructuring; Point { x = px } renames
+    name, (a, b) := pair()             // tuples nest
+    println x + y, name, a + b
+    println "n=${{ x + 1 }}"
+end
+```
+
+- `while cond:` is another spelling of `until cond:` (Persian `مادام`), a loop
+  that runs while the condition is true.
+- `a to b` is a value: `Range<T>` with `lo`, `hi` and `Contains`. `repeat a to b`
+  still counts down when `b < a`; `repeat a downto b` (Persian `نزولی`) never
+  does, so prefer it when `b` is computed (W332 warns about `repeat 0 to n - 1`).
+- `if cond: a else cond2: b else: c end` is an expression; both branches must
+  have one type (E021), and it may span lines.
+- `match` patterns nest: `(0, _)`, `(x, Some(y))`, `P { x = 1 }`. A tuple needs
+  one name per part (E158), `_` skips one.
+- Strings take `${{ expr }}` holes and the escapes `\e` and `\u{1F600}`;
+  `$${{` writes the characters literally.
+- Calls take named arguments after the positional ones: `area(h = 5)`, in any
+  order, skipping a parameter whose default is a literal (E330 to E336 for
+  mistakes).
+- A lambda may leave its parameter types out when the call fixes them:
+  `apply((x): ret x * 2 end, 3)`, `map(nums, (n): ret n * n end)`. All or none.
+- A literal, or an expression of literals, fits a narrower integer type when
+  its value fits: `shade(200)` for a `u8` parameter, `Pixel { r = 255 }`.
+- Generics: `Box { v = 3 }` is a `Box<int>`, `Box<i64> { v = 3 }` picks the type.
+  A method may have its own type parameters (`func Map<U>(f: func (T) U): Box<U>`),
+  an interface may have them (`interface Container<T>`, used as `dyn Container<int>`
+  or `<C: Container<int>>`), and `Ordered`, `Numeric`, `Equatable` and `Hashable`
+  are built-in bounds (Persian `مرتب`, `عددی`, `برابرپذیر`, `هش‌پذیر`).
+- An `enum` can declare `pub func` methods after its members; `this` is the value.
+- `pool.StartTask(p, 0, (): ret 42 end)` gives a `Task<int>`; `pool.AwaitTask(t)`
+  returns the value. The second argument is a sample that fixes the type.
+- `@must_use "reason"` before a function warns (W334) when a caller drops the
+  result; write `_ := f()` to ignore it on purpose.
+
 ## Changing the standard library
 
 If the task adds to `std/`, the change is not done until every public symbol

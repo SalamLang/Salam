@@ -2351,7 +2351,7 @@ General mapping that applies to all source languages:
 | enum / union                 | `enum` (C-like, or members with data: `Circle(r: f64)`) or `A or B or …`                   |
 | module / package / import    | `package name` + `import pkg` (only `pub` exported)                                        |
 | free function                | top-level `func`; a bare name is its address (`i64`), `&fn` is a `void*`                   |
-| `while`                      | **`until`** (no `while` keyword exists - same "loop while true" semantics)                 |
+| `while`                      | `while` or `until` (the same loop; it runs while the condition is true)                    |
 | `switch` / `case`            | `switch`: bare labels, no `case`/`default`, C-style fallthrough (§2, §12.2)                |
 | `for i in range(n)`          | `repeat n in i:`                                                                           |
 | `for x in xs`                | `each x in xs:`                                                                            |

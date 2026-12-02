@@ -81,6 +81,70 @@ in all the relevant sections so maintainers can triage your report quickly.
 
 10. **Submit a Pull Request**: On GitHub, open a pull request from your feature branch to `SalamLang/Salam:main`, follow the pull-request template, link any related issues, and explain how you validated the change.
 
+## 🗺️ Map of the repository
+
+Most changes touch `compiler/`, `std/`, `tests/` and `docs/`. The other
+directories are separate products that live in the same repository.
+
+| Directory                            | What is in it                                                                                                                                                                   |
+| ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `compiler/`                          | The self-hosted compiler, written in Salam: lexer, parser, semantic analysis, the native, LLVM, C and JavaScript backends, the interpreters, the driver and the language server |
+| `std/`                               | The standard library, one directory per package (see [docs/STD_TIERS.md](docs/STD_TIERS.md))                                                                                    |
+| `tests/`                             | Test programs and expected output, in `en/` and `fa/` twins, plus `fixtures/`, `kernel/` and `lsp/`                                                                             |
+| `tools/`                             | Test runners and checks (`bash/`), fuzzers, interop harnesses, the MCP server, Salam tools written in Salam (`salam/`) and CI helpers                                           |
+| `docs/`                              | Language, platform and design documents; `docs/design/` holds the design notes and `docs/rfcs/` the proposals                                                                   |
+| `website/`                           | The source of the Salam site (generator in Salam, content in English and Persian)                                                                                               |
+| `books/`                             | The books, as LaTeX, in English and Persian                                                                                                                                     |
+| `editor/`                            | The browser playground, the compiler built to WebAssembly                                                                                                                       |
+| `extensions/`                        | Editor support: Visual Studio Code, JetBrains, Sublime Text, Emacs, Geany and others                                                                                            |
+| `ai/`                                | The Salam AI assistant: web frontend, Salam backend and speech to text                                                                                                          |
+| `agent/`                             | The desktop agent app                                                                                                                                                           |
+| `android/`, `ios/`, `mobile/`        | The native mobile apps and the engine they embed                                                                                                                                |
+| `kids/`                              | A browser app for children, written in Salam                                                                                                                                    |
+| `examples/`                          | Larger example programs (native desktop, UI, terminal, VPN)                                                                                                                     |
+| `benchmark/`                         | Benchmark programs and runners                                                                                                                                                  |
+| `packaging/`, `docker/`, `registry/` | Release packaging for package managers, the Docker image, and the package registry index                                                                                        |
+| `runner/`, `sandbox/`                | The code runner service and the sandbox image                                                                                                                                   |
+| `design/`, `presentations/`          | Logos, posters and talks                                                                                                                                                        |
+
+`.github/CODEOWNERS` assigns every path to the maintainers team; the commit
+history shows the same single maintainer for every directory, so no finer split
+is recorded there.
+
+## 🧩 Working on the compiler without the whole repository
+
+The repository is about 280 MB of files without history. `books/`, `tests/` and
+`website/` are the largest parts. A contributor who only changes the compiler
+or the standard library needs `compiler/`, `std/`, `tests/`, `tools/` and
+`docs/`, and Git can check out just those.
+
+```sh
+git clone --filter=blob:none --sparse https://github.com/your-user-name/Salam.git
+cd Salam
+git sparse-checkout set compiler std tests tools docs
+```
+
+With those five directories the working tree is about 96 MB instead of 280 MB,
+and the clone's `.git` is about 36 MB. Files in the repository root (`VERSION`, `salam.cfg`, `SKILL.md` and the
+configuration files) are always included. `--filter=blob:none` makes Git fetch
+file contents only for the directories you check out. If your Git server does
+not support that filter, the clone still works and just downloads everything,
+so the checkout is smaller but the download is not.
+
+Point the compiler at the checked out standard library and run a section of
+the tests:
+
+```sh
+export SALAM_STD="$PWD/std"
+salam check compiler/main.salam
+SALAM=salam sh tools/bash/run-tests.sh switch
+```
+
+A test that reads from a directory you left out (the examples, the site
+content, the editor) fails with a missing file; add the directory with
+`git sparse-checkout add examples` (or the one the error names), and
+`git sparse-checkout disable` brings back the full tree.
+
 ## 🏁 Basic Usage
 
 After building the compiler (see the [Build section in the readme](README.md#build)), you can run Salam programs right away.

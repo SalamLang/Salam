@@ -686,3 +686,26 @@ report`, `folded` and `diff`: a working profiler end to end, and a check
 6. `--profile=graph`, `salam prof graph`, and CI regression gates.
 
 Steps 1 and 2 already give users a usable profiler.
+
+---
+
+## 5. Compile time and memory tracking
+
+`tools/ci/compile-perf.py` runs `salam check --time-report=json` on the files
+in `tools/ci/compile-perf-files.txt` (three runs each, the fastest kept) and
+compares the total CPU time, the CPU time of each phase and the peak resident
+memory with a stored baseline. A file may use 30% more CPU time (and at least
+100 ms more) or 15% more memory before the run fails.
+
+```sh
+python3 tools/ci/compile-perf.py ./salam --baseline ~/.cache/salam-compile-perf.json
+python3 tools/ci/compile-perf.py ./salam --baseline ~/.cache/salam-compile-perf.json --update
+```
+
+The first run records the baseline; later runs compare with it, and a passing
+run does not move it, so a slow drift is caught against the old numbers. Use
+`--update` after a change that is meant to cost more or to speed things up.
+Baselines are machine specific, so they are not committed. The `Compile time
+and memory` workflow runs every night on main and keeps its baseline in the
+Actions cache, saved only when the run passed. `--output FILE` writes the
+measurements as JSON.

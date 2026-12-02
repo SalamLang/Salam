@@ -332,6 +332,16 @@ func parse_statement(p &: Ps, a &: at.Ast): int:
     if k == tok.TK_KW_CONST:
         ret parse_const(p, a)
     end
+    if k == tok.TK_LPAREN and p_destructure_ahead(p):
+        dn := parse_destructure(p, a)
+        p_term(p)
+        ret dn
+    end
+    if k == tok.TK_LBRACE and p_struct_destructure_ahead(p):
+        sd := parse_struct_destructure(p, a)
+        p_term(p)
+        ret sd
+    end
     if k == tok.TK_KW_IF:
         ret parse_if(p, a)
     end
@@ -393,6 +403,11 @@ func parse_statement(p &: Ps, a &: at.Ast): int:
             dn := parse_destructure(p, a)
             p_term(p)
             ret dn
+        end
+        if p_struct_destructure_ahead(p):
+            sd := parse_struct_destructure(p, a)
+            p_term(p)
+            ret sd
         end
         m := p_ident_run_len(p)
         after := p_peekn(p, m).kind
@@ -667,7 +682,7 @@ func parse_pattern_struct(p &: Ps, a &: at.Ast, pat: int):
     p_expect(p, tok.TK_RBRACE, "'}' to close the pattern")
 end
 
-func parse_tuple_pattern(p &: Ps, a &: at.Ast, pat: int):
+func parse_tuple_pattern_elems(p &: Ps, a &: at.Ast, holder: int): int:
     start := p_peek(p)
     p_advance(p)
     mut count := 0
@@ -676,7 +691,16 @@ func parse_tuple_pattern(p &: Ps, a &: at.Ast, pat: int):
         p_skip_terminators(p)
         run := p_ident_run_len(p)
         after := p_peekn(p, run).kind
-        if run > 0 and (after == tok.TK_COMMA or after == tok.TK_RPAREN):
+        if p_at(p, tok.TK_LPAREN):
+            fi := p_mk(p, a, at.AST_FIELD_INIT)
+            at.SetName(a, fi, tuple_field_name_of(count))
+            if p_recurse_enter(p, "tuple pattern nested too deeply"):
+                _inner := parse_tuple_pattern_elems(p, a, fi)
+                p_recurse_leave(p)
+            end
+            p_fin(p, a, fi)
+            at.AddChild(a, holder, fi)
+        else run > 0 and (after == tok.TK_COMMA or after == tok.TK_RPAREN):
             bind := p_mk(p, a, at.AST_IDENTIFIER)
             at.SetName(a, bind, p_munch_name(p))
             p_fin(p, a, bind)
@@ -684,14 +708,14 @@ func parse_tuple_pattern(p &: Ps, a &: at.Ast, pat: int):
                 fi := mk_from_node(a, at.AST_FIELD_INIT, bind)
                 at.SetName(a, fi, tuple_field_name_of(count))
                 ps_set_b(a, fi, bind)
-                at.AddChild(a, pat, fi)
+                at.AddChild(a, holder, fi)
             end
         else:
             e := parse_expr(p, a)
             fi := mk_from_node(a, at.AST_FIELD_INIT, e)
             at.SetName(a, fi, tuple_field_name_of(count))
             ps_set_a(a, fi, e)
-            at.AddChild(a, pat, fi)
+            at.AddChild(a, holder, fi)
         end
         count++
         p_skip_terminators(p)
@@ -701,6 +725,11 @@ func parse_tuple_pattern(p &: Ps, a &: at.Ast, pat: int):
     if count < 2 or count > TUPLE_MAX:
         p_error_at(p, start, "a tuple pattern needs between 2 and 8 elements, like '(0, y)'")
     end
+    ret count
+end
+
+func parse_tuple_pattern(p &: Ps, a &: at.Ast, pat: int):
+    count := parse_tuple_pattern_elems(p, a, pat)
     head := mk_from_node(a, at.AST_IDENTIFIER, pat)
     at.SetName(a, head, "Tuple" + str.FromInt(count as i64))
     ps_set_a(a, pat, head)

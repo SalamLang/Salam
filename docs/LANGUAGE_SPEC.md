@@ -200,6 +200,7 @@ Notes.
 - `&` after a parameter name marks it a reference parameter: `func bump(c &: Counter)`.
 - A `const` name is one word. A top-level `const` must be computable at compile time (E167).
 - A function with no `":" Type` has no result. `main` returns the exit code, `0` when it has no `ret`.
+- A method of a generic struct may have its own type parameters (`func Map<U>(f: func (T) U): Vector<U>`). They are inferred from the call's arguments; one specialization is compiled per distinct set of arguments.
 - A struct field and a method need `pub` to be used from another package. `this` is the receiver. A method that changes `this` is written `mut func`.
 - An enum whose members have `(...)` data is an enum with payloads and is matched with `match`. A plain enum member may have an explicit integer value.
 - An enum may declare methods after its members (`pub func Flip(): Dir: ... end`). They are the same as an `impl` block for the enum, so `this` is the value, `mut func` is not allowed, and an enum with type parameters takes its methods in an `impl` block.

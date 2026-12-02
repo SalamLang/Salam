@@ -35,7 +35,7 @@ PY
 echo "== crash"
 SALAM_ICE_TEST=1 python3 -I run.py "$salam" check hello.salam --lang="$lang" --no-color
 echo "== bundle"
-dir=$(ls -d "$work"/salam-ice-* 2>/dev/null | head -n 1)
+dir=$(find "$work" -maxdepth 1 -name "salam-ice-*" | head -n 1)
 if [ -n "$dir" ]; then
     ls "$dir" | sort
     cat "$dir/files.txt"

@@ -4,7 +4,7 @@ A [tree-sitter](https://tree-sitter.github.io/) grammar for Salam, for editors
 that highlight, fold and select code with tree-sitter: Neovim, Helix, Zed,
 Emacs 29+ and others. English and Persian Salam parse the same way.
 
-It parses 97.8% of the 4,230 valid Salam files in this repository (everything
+It parses 87.4% of the 8,422 valid Salam files in this repository (everything
 under `tests/`, `std/` and `compiler/` outside an `errors/` directory) without
 a single error node, and tree-sitter recovers locally in the rest.
 

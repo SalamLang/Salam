@@ -199,6 +199,7 @@ Notes.
 - A parameter without a type makes a top-level function generic (each such parameter gets its own type parameter). Methods and interface parameters must be typed.
 - `&` after a parameter name marks it a reference parameter: `func bump(c &: Counter)`.
 - A `const` name is one word. A top-level `const` must be computable at compile time (E167).
+- The body of a generic function or method is checked at the declaration for calls on a parameter whose type is a type parameter, or on the element of a `Vector<T>` parameter: a method missing from the bound is E017, a method called with no bound is warning W341. Everything else in the body is checked when an instance is made.
 - A function with no `":" Type` has no result. `main` returns the exit code, `0` when it has no `ret`.
 - A struct field and a method need `pub` to be used from another package. `this` is the receiver. A method that changes `this` is written `mut func`.
 - An enum whose members have `(...)` data is an enum with payloads and is matched with `match`. A plain enum member may have an explicit integer value.

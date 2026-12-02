@@ -8,6 +8,7 @@ include at "../ast.salam"
 include i18 "../i18n.salam"
 include cc "../condcomp.salam"
 include pth "../sal_path.salam"
+include lp "../langpack.salam"
 
 func new_node_at(a &: at.Ast, kind: int, sp: co.SrcSpan): int:
     id := at.NewNode(a, kind)
@@ -1166,4 +1167,290 @@ func g_check_targ(s &: Sema, _a &: at.Ast, t: int, sp: co.SrcSpan): int:
         ret sema_err_ty(s)
     end
     ret t
+end
+
+func gb_count(names &: Vector<str>, name: str): int:
+    mut c := 0
+    each x in names:
+        if str.Equals(x, name):
+            c++
+        end
+    end
+    ret c
+end
+
+func gb_index_of(names &: Vector<str>, name: str): int:
+    repeat names.Len() in i:
+        if str.Equals(names.Get(i), name):
+            ret i
+        end
+    end
+    ret -1
+end
+
+func gb_collect_decls(a &: at.Ast, nid: int, names &: Vector<str>):
+    if nid == 0:
+        ret
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_VAR_DECL or n.kind == at.AST_EACH or n.kind == at.AST_PARAM or
+        n.kind == at.AST_MATCH_ARM or n.kind == at.AST_MATCH_PATTERN or n.kind == at.AST_TRY:
+        if str.Len(n.name) > 0:
+            names.Push(n.name)
+        end
+    end
+    if n.kind == at.AST_EACH and n.c != 0:
+        names.Push(at.Get(a, n.c).name)
+    end
+    gb_collect_decls(a, n.a, names)
+    gb_collect_decls(a, n.b, names)
+    gb_collect_decls(a, n.c, names)
+    gb_collect_decls(a, n.d, names)
+    repeat n.list.Len() in i:
+        gb_collect_decls(a, n.list.Get(i), names)
+    end
+end
+
+func gb_tparam_of_type(a &: at.Ast, tid: int, tnames &: Vector<str>): int:
+    if tid == 0:
+        ret -1
+    end
+    t := at.Get(a, tid)
+    if t.kind != at.AST_TYPE or t.list.Len() != 0 or at.Dims(a, t.ext).Len() != 0:
+        ret -1
+    end
+    ret gb_index_of(tnames, t.name)
+end
+
+func gb_vec_elem_tparam(a &: at.Ast, tid: int, tnames &: Vector<str>): int:
+    if tid == 0:
+        ret -1
+    end
+    t := at.Get(a, tid)
+    if t.kind != at.AST_TYPE or t.list.Len() != 1 or at.Dims(a, t.ext).Len() != 0:
+        ret -1
+    end
+    if not str.Equals(t.name, "Vector") and not lp.IdentEqual(t.name, "وکتور"):
+        ret -1
+    end
+    ret gb_tparam_of_type(a, t.list.Get(0), tnames)
+end
+
+func gb_find_each(
+    a &: at.Ast, nid: int, evnames &: Vector<str>, evtp &: Vector<int>,
+    decls &: Vector<str>, vnames &: Vector<str>, vtp &: Vector<int>
+):
+    if nid == 0:
+        ret
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_EACH and n.c == 0 and n.a != 0 and at.Get(a, n.a).kind == at.AST_IDENTIFIER:
+        ei := gb_index_of(evnames, at.Get(a, n.a).name)
+        if ei >= 0 and gb_count(decls, n.name) == 1 and gb_index_of(vnames, n.name) < 0:
+            vnames.Push(n.name)
+            vtp.Push(evtp.Get(ei))
+        end
+    end
+    gb_find_each(a, n.a, evnames, evtp, decls, vnames, vtp)
+    gb_find_each(a, n.b, evnames, evtp, decls, vnames, vtp)
+    gb_find_each(a, n.c, evnames, evtp, decls, vnames, vtp)
+    gb_find_each(a, n.d, evnames, evtp, decls, vnames, vtp)
+    repeat n.list.Len() in i:
+        gb_find_each(a, n.list.Get(i), evnames, evtp, decls, vnames, vtp)
+    end
+end
+
+func gb_bound_method(s &: Sema, a &: at.Ast, piece: str, mname: str, sp: co.SrcSpan): int:
+    mut why := ""
+    iface := sema_lookup_iface(s, a, piece, sp, why)
+    if iface == 0:
+        ret -1
+    end
+    members := sym_at(s, iface).members
+    if members == 0:
+        ret -1
+    end
+    im := scope_member_canon(s, a, members, mname, sp)
+    mut md := scope_lookup_local(s, members, im)
+    if md == 0:
+        alt := su_alt_spelling(im)
+        if not str.Equals(alt, im):
+            md = scope_lookup_local(s, members, alt)
+        end
+    end
+    if md != 0 and sym_at(s, md).kind == SYM_METHOD:
+        ret 1
+    end
+    ret 0
+end
+
+func gb_check_call(
+    s &: Sema, a &: at.Ast, mid: int, mname: str, ti: int, tnames &: Vector<str>,
+    tbounds &: Vector<str>
+):
+    if str.Equals(intrinsic_method_canon(mname), "free"):
+        ret
+    end
+    sp := span_of(a, mid)
+    bound := tbounds.Get(ti)
+    if str.Len(bound) == 0:
+        swarn(
+            s,
+            341,
+            sp,
+            co.Format2(
+                i18.Tr(
+                    "method '%s' is called on type parameter '%s', which has no bound; declare the interface that provides it, as in '<T: Interface>'"
+                ),
+                co.ArgStr(mname),
+                co.ArgStr(tnames.Get(ti))
+            )
+        )
+        ret
+    end
+    mut pos := 0
+    mut known := 0
+    mut all_known := true
+    until pos <= str.Len(bound):
+        nxt := str.IndexFrom(bound, "+", pos)
+        mut piece := ""
+        if nxt < 0:
+            piece = str.Trim(str.Substr(bound, pos, str.Len(bound) - pos))
+            pos = str.Len(bound) + 1
+        else:
+            piece = str.Trim(str.Substr(bound, pos, nxt - pos))
+            pos = nxt + 1
+        end
+        if str.Len(piece) == 0:
+            continue
+        end
+        r := gb_bound_method(s, a, piece, mname, sp)
+        if r == 1:
+            ret
+        end
+        if r < 0:
+            all_known = false
+        end
+        known++
+    end
+    if known > 0 and all_known:
+        serr(
+            s,
+            17,
+            sp,
+            co.Format3(
+                i18.Tr("type parameter '%s' (bound '%s') has no method '%s'"),
+                co.ArgStr(tnames.Get(ti)),
+                co.ArgStr(bound),
+                co.ArgStr(mname)
+            )
+        )
+    end
+end
+
+func gb_scan(
+    s &: Sema, a &: at.Ast, nid: int, vnames &: Vector<str>, vtp &: Vector<int>,
+    tnames &: Vector<str>, tbounds &: Vector<str>
+):
+    if nid == 0:
+        ret
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_CALL and n.a != 0:
+        c := at.Get(a, n.a)
+        if c.kind == at.AST_MEMBER and c.a != 0 and at.Get(a, c.a).kind == at.AST_IDENTIFIER:
+            vi := gb_index_of(vnames, at.Get(a, c.a).name)
+            if vi >= 0:
+                gb_check_call(s, a, n.a, c.name, vtp.Get(vi), tnames, tbounds)
+            end
+        end
+    end
+    gb_scan(s, a, n.a, vnames, vtp, tnames, tbounds)
+    gb_scan(s, a, n.b, vnames, vtp, tnames, tbounds)
+    gb_scan(s, a, n.c, vnames, vtp, tnames, tbounds)
+    gb_scan(s, a, n.d, vnames, vtp, tnames, tbounds)
+    repeat n.list.Len() in i:
+        gb_scan(s, a, n.list.Get(i), vnames, vtp, tnames, tbounds)
+    end
+end
+
+func gb_check_fn(s &: Sema, a &: at.Ast, fid: int, owner: int):
+    f := at.Get(a, fid)
+    if f.synthetic or f.a == 0 or f.is_extern:
+        ret
+    end
+    mut tnames := Vector {} as Vector<str>
+    defer tnames.Free()
+    mut tbounds := Vector {} as Vector<str>
+    defer tbounds.Free()
+    repeat at.TyparamCount(a, owner) in i:
+        tnames.Push(at.Typaram(a, owner, i))
+        tbounds.Push(at.TyparamBound(a, owner, i))
+    end
+    if owner != fid:
+        repeat at.TyparamCount(a, fid) in i2:
+            tnames.Push(at.Typaram(a, fid, i2))
+            tbounds.Push(at.TyparamBound(a, fid, i2))
+        end
+    end
+    mut decls := Vector {} as Vector<str>
+    defer decls.Free()
+    gb_collect_decls(a, f.a, decls)
+    mut vnames := Vector {} as Vector<str>
+    defer vnames.Free()
+    mut vtp := Vector {} as Vector<int>
+    defer vtp.Free()
+    mut evnames := Vector {} as Vector<str>
+    defer evnames.Free()
+    mut evtp := Vector {} as Vector<int>
+    defer evtp.Free()
+    repeat f.list.Len() in pi:
+        p := at.Get(a, f.list.Get(pi))
+        if p.kind != at.AST_PARAM or gb_count(decls, p.name) > 0:
+            continue
+        end
+        ti := gb_tparam_of_type(a, p.ty, tnames)
+        if ti >= 0:
+            vnames.Push(p.name)
+            vtp.Push(ti)
+        else:
+            ei := gb_vec_elem_tparam(a, p.ty, tnames)
+            if ei >= 0:
+                evnames.Push(p.name)
+                evtp.Push(ei)
+            end
+        end
+    end
+    gb_find_each(a, f.a, evnames, evtp, decls, vnames, vtp)
+    if vnames.Len() == 0:
+        ret
+    end
+    save_file := sema_use_decl_file(s, a, owner)
+    save_lang := s.lang
+    if str.Len(at.Get(a, owner).origin_lang) > 0:
+        s.lang = at.Get(a, owner).origin_lang
+    end
+    gb_scan(s, a, f.a, vnames, vtp, tnames, tbounds)
+    s.lang = save_lang
+    s.file = save_file
+end
+
+func gb_check_templates(s &: Sema, a &: at.Ast, program: int):
+    repeat at.ChildCount(a, program) in i:
+        did := at.Child(a, program, i)
+        d := at.Get(a, did)
+        if d.synthetic or at.TyparamCount(a, did) == 0:
+            continue
+        end
+        if d.kind == at.AST_FUNC_DEF:
+            gb_check_fn(s, a, did, did)
+        else d.kind == at.AST_STRUCT_DEF:
+            repeat d.list.Len() in j:
+                mid := d.list.Get(j)
+                if at.KindOf(a, mid) == at.AST_FUNC_DEF:
+                    gb_check_fn(s, a, mid, did)
+                end
+            end
+        end
+    end
 end

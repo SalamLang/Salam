@@ -177,7 +177,7 @@ TypeAlias    ::= TYPE Name "=" Type TERM
                | TYPE Name ":" Type TERM { FuncDecl } END   (* distinct type with methods *)
 
 EnumDecl     ::= ENUM Name [ TypeParams ] ":" NL*
-                 { Metas EnumMember ( "," | TERM ) } END
+                 { Metas EnumMember ( "," | TERM ) } { Metas { FnMod } FuncDecl } END
 EnumMember   ::= Name [ "(" Field { "," Field } ")" ] [ "=" Expr ]
 Field        ::= Name ":" Type
 
@@ -198,11 +198,14 @@ Notes.
 - A typed declaration of a variable (`x: int = 1`) was removed. `name: Type = value` exists only for struct fields and parameters (a parameter has no `=` value in a declaration that is a method of an interface).
 - A parameter without a type makes a top-level function generic (each such parameter gets its own type parameter). Methods and interface parameters must be typed.
 - `&` after a parameter name marks it a reference parameter: `func bump(c &: Counter)`.
+- A type parameter bound is an interface name or one of the built-in constraints `Ordered`, `Numeric`, `Equatable` and `Hashable` (Persian `مرتب`, `عددی`, `برابرپذیر`, `هش‌پذیر`). `Ordered` accepts numbers, `str` and `char`; `Numeric` numbers; `Equatable` numbers, `str`, `char`, `bool` and enums; `Hashable` integers, `str`, `char`, `bool` and enums. A type that does not satisfy one is E002.
 - A `const` name is one word. A top-level `const` must be computable at compile time (E167).
 - The body of a generic function or method is checked at the declaration for calls on a parameter whose type is a type parameter, or on the element of a `Vector<T>` parameter: a method missing from the bound is E017, a method called with no bound is warning W341. Everything else in the body is checked when an instance is made.
 - A function with no `":" Type` has no result. `main` returns the exit code, `0` when it has no `ret`.
+- An error found while checking a generic instance carries a note `instantiated from file:line` naming the call that created it.
 - A struct field and a method need `pub` to be used from another package. `this` is the receiver. A method that changes `this` is written `mut func`.
 - An enum whose members have `(...)` data is an enum with payloads and is matched with `match`. A plain enum member may have an explicit integer value.
+- An enum may declare methods after its members (`pub func Flip(): Dir: ... end`). They are the same as an `impl` block for the enum, so `this` is the value, `mut func` is not allowed, and an enum with type parameters takes its methods in an `impl` block.
 - A `struct` may contain `rule` members; they are checked by the semantic pass only.
 
 ## 5. Types
@@ -218,7 +221,7 @@ DynType     ::= "dyn" DottedName { Suffix }
 
 - Primitive type names: `bool char str uchar i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 usize f32 f64` plus the aliases `int` (`i32`), `uint`, `float` (`f64`) and `size`. Persian names: `منطقی نویسه رشته صحیح۸ صحیح۱۶ صحیح۳۲ صحیح صحیح۶۴ صحیح۱۲۸ طبیعی۸ طبیعی۱۶ طبیعی۳۲ طبیعی طبیعی۶۴ طبیعی۱۲۸ اندازه اعشار۳۲ اعشار اعشار۶۴`.
 - `T[]` is a slice, `T[N]` an array, `T*` a pointer, `T**` a pointer to a pointer.
-- Containers are generic library types: `Vector<T>`, `HashMap<K, V>` (Persian `وکتور`, `نگاشت`). An empty one is written with a struct literal and a cast: `Vector {} as Vector<int>`. A generic struct value is built the same way: `Box { v = 3 } as Box<i32>`.
+- Containers are generic library types: `Vector<T>`, `HashMap<K, V>` (Persian `وکتور`, `نگاشت`). An empty one is written with a struct literal and a cast: `Vector {} as Vector<int>`. A generic struct literal takes its type arguments from the field values (`Box { v = 3 }` is a `Box<i32>`), or they are written after the name (`Box<i64> { v = 3 }`, the same as `Box { v = 3 } as Box<i64>`).
 - Tuples are values: `(i32, str)`. Fields are `t.0`, `t.1`.
 - A function type is `func (int, int) bool`. Lambdas have such a type.
 
@@ -268,6 +271,7 @@ Notes.
 - `repeat n:` runs `n` times. `repeat n in i:` counts `i` from 0 to `n-1`. `repeat a to b in i:` counts from `a` to `b` inclusive and counts down when `a` is larger. `by` gives a positive step. `each v in xs`, `each i, v in xs` (index and value, or key and value for a map).
 - `switch` labels fall through into the next label unless the body ends with `break` (or `ret`). Each label has its own `end`, `else` is last. `break N` leaves `N` enclosing loops and switches. `match` has no fallthrough and its arms are expressions.
 - A `match` can be used as an expression (`s := match d: ... end`); the value of an arm is its last expression.
+- A `match` on an enum or a `Variant` must cover every case or end with `else` (E079, E080). A `match` on an integer, `char` or `str` without `else` compiles with warning W342, because a value that matches no arm aborts the program at run time; the fix-it adds `else: end` to a statement `match`.
 - `try:`/`catch e:` handles a thrown error; `try f()` as an expression propagates it inside a function declared with `throw`.
 - A statement that has no effect (E110) and an unused value are errors.
 - `x = x + 1` and the other self-updates are error E162: write `x++` or `x += n`. `0 - x` is E304: write `-x`.
@@ -283,14 +287,15 @@ AssignOp    ::= "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "**=" | "&=" | "|=" | "
 Binary      ::= Expr BinOp Expr
 Cast        ::= Expr AS Type
 Unary       ::= ( "-" | NOT | "~" ) Expr | ( "++" | "--" ) Expr | TRY Expr [ CATCH Expr ]
-Postfix     ::= Expr ( "++" | "--" | "(" [ Args ] ")" | "[" Index "]" | "." Member )
+Postfix     ::= Expr ( "++" | "--" | [ TypeArgs ] "(" [ Args ] ")" | "[" Index "]" | "." Member )
+TypeArgs    ::= "<" Type { "," Type } ">"                (* map<int, str>(v, f); the "<" touches the name *)
 Args        ::= Expr { "," Expr }
 Index       ::= Expr | [ Expr ] ":" [ Expr ]             (* a[i], a[lo:hi], a[:hi], a[lo:] *)
 Member      ::= Name | IntLit                            (* tuple field t.0 *)
 Primary     ::= Literal | Name | THIS | "(" Expr ")" | "(" Expr "," Expr { "," Expr } ")"
               | ArrayLit | StructLit | Lambda | MatchExpr | "&" Name | InputExpr
 ArrayLit    ::= "[" [ Expr { "," Expr } ] "]"
-StructLit   ::= TypeName "{" [ Name "=" Expr { "," Name "=" Expr } ] "}"
+StructLit   ::= TypeName [ "<" Type { "," Type } ">" ] "{" [ Name "=" Expr { "," Name "=" Expr } ] "}"
 Lambda      ::= "(" [ LParam { "," LParam } ] ")" ":" { Statement } END
 LParam      ::= Name ":" Type
 InputExpr   ::= INPUT Expr
@@ -340,7 +345,7 @@ Consequences, each checked against the compiler:
 
 ### 7.3 Typing rules that look like syntax
 
-Operands of `and`, `or` and `not` must be `bool`, conditions must be `bool` (no truthy integers), and the bitwise operators need integer operands. Arithmetic does not mix widths without a cast. Integer `/` truncates.
+Operands of `and`, `or` and `not` must be `bool`, conditions must be `bool` (no truthy integers), and the bitwise operators need integer operands. Arithmetic on two numeric operands is computed in the wider type (an `f64` operand gives `f64`, else `f32`, else the larger integer width); integers of different signedness have no common type and need a cast. Promotion only widens: assignments, arguments and `ret` never narrow, so `y += 1.5` on an integer `y` is E002. Integer `/` truncates.
 
 ## 8. Known quirks
 
@@ -361,6 +366,8 @@ These are how the compiler behaves today. They are listed here so nobody has to 
 13. In Persian files `تا` is both `until` and `to`, and `هر` is both `each` and `by`.
 14. `print` and `println` take their arguments without parentheses; wrapping them is an error.
 15. Lambdas capture by value and cannot declare a return type.
+16. `println` of a plain enum value prints its member name (`Sat`); `x as int` prints the number. A value that matches no member (made with a cast) prints as its number. Enums with data print as `Circle(r = 3)`. An enum inside a struct or a Vector still prints as its number.
+17. Warnings never fail a build: `salam check` and `salam run` exit 1 only for errors. `salam check --ownership=warn` shows the ownership problems as warnings (W142, W143, W144, W163) and still exits 0.
 
 ## 9. Example programs
 

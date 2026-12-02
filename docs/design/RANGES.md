@@ -90,6 +90,8 @@ can see makes it go wrong, but other values do not; a check before the line
 silences it. A value the analysis knows nothing about (a parameter, a call
 result) is never reported, so the pass does not guess.
 
+A warning is only a warning: `salam check`, `salam run` and `salam build` print it and carry on, and the exit status stays 0. Only an error (E146, E148, E150, E152) stops the build.
+
 W147 is held to a stricter standard than the others, because index code is
 full of invariants the analysis cannot see. The first sweep over `compiler/`
 and `std/` produced 160 of them and every one was a false alarm, in three

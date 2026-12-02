@@ -13,6 +13,8 @@
 
 package ui
 
+import str
+import mem
 import gui.reactive
 import gui.style
 
@@ -68,6 +70,40 @@ func _free_value(v &: style.Value):
     v.starts.Free()
 end
 
+func _free_owned(v &: style.Value):
+    each x in v.items:
+        if x.kind == style.ITEM_PAINT:
+            mut st := x.paint.stops
+            st.Free()
+            if x.paint.path.Len() > 0:
+                mem.Free(x.paint.path as void*)
+            end
+        end
+    end
+    _free_value(v)
+end
+
+func _clone_owned(v: style.Value): style.Value:
+    mut out := style.Value {}
+    each x in v.items:
+        mut y := x
+        if x.kind == style.ITEM_PAINT:
+            y.paint.stops = Vector {} as Vector<style.Stop>
+            each st in x.paint.stops:
+                y.paint.stops.Push(st)
+            end
+            if x.paint.path.Len() > 0:
+                y.paint.path = str.Clone(x.paint.path)
+            end
+        end
+        out.items.Push(y)
+    end
+    each g in v.starts:
+        out.starts.Push(g)
+    end
+    ret out
+end
+
 noinline func _style_copy(s &: style.Style): style.Style:
     ret s
 end
@@ -85,16 +121,20 @@ func _anim_start(node: int, old &: style.Style, target &: style.Style):
         if not _transition_for(target, prop, tr) or tr.duration <= 0.0:
             continue
         end
-        mut ov := _prop_of(old, prop)
-        mut nv := _prop_of(target, prop)
+        mut ov0 := _prop_of(old, prop)
+        mut nv0 := _prop_of(target, prop)
+        mut ov := _clone_owned(ov0)
+        mut nv := _clone_owned(nv0)
+        _free_value(ov0)
+        _free_value(nv0)
         before := style.Format(prop, ov)
         after := style.Format(prop, nv)
         unchanged := before == after
         _sfree(before)
         _sfree(after)
         if unchanged:
-            _free_value(ov)
-            _free_value(nv)
+            _free_owned(ov)
+            _free_owned(nv)
             continue
         end
         k := _anim_index(node, prop)
@@ -102,7 +142,7 @@ func _anim_start(node: int, old &: style.Style, target &: style.Style):
         if k >= 0:
             a := _e.anims[k]
             t := _anim_progress(a)
-            _free_value(from)
+            _free_owned(from)
             from = style.Lerp(prop, a.from, a.to, t)
             _anim_finish(k)
         end
@@ -135,6 +175,7 @@ func _anim_apply(node: int, s &: style.Style):
         end
         mut v := style.Lerp(a.prop, a.from, a.to, t)
         style.Set(s, a.prop, v)
+        _adopt_frame(s, a.prop)
         _free_value(v)
     end
 end
@@ -157,8 +198,8 @@ func _anims_running(): bool:
     if not any and _e.anims.Len() > 0:
         repeat _e.anims.Len() in i:
             mut done := _e.anims.Ref(i)
-            _free_value(done.from)
-            _free_value(done.to)
+            _free_owned(done.from)
+            _free_owned(done.to)
         end
         _e.anims.Clear()
     end

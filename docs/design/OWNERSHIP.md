@@ -288,7 +288,12 @@ Statement `match` arms are handled like any other block. The arm blocks of a
 `match` that yields a value, and of a statement `match` inside such an arm, are
 left alone; blocks nested deeper inside them are handled.
 
-Still not freed: temporaries in loop conditions, a ternary or `match` where
+A condition of an `until` loop that holds such a temporary is moved into the
+body: the loop becomes `until true` and starts with `if not cond: break end`,
+so the hoisting above applies to it and the temporary is freed on every pass,
+including `continue`, `break` and `ret`.
+
+Still not freed: a ternary or `match` where
 only some arms are new, the fallback and the value of `try f() catch x`,
 results of calls through function values, results of a `throw` function that
 returns a local or a borrowed string on some path, and temporaries built inside
@@ -339,8 +344,21 @@ of its strings, freeing one by hand, calling `Release()` yourself, `throw`,
 `ret`, `break`, `continue` or `throw` is also left alone, and a path that
 leaves the body early skips the release.
 
-Still not freed: errors that pass through your own functions, messages made by
-`throw "a" + b`, and the context built by a second `Wrap`.
+`throw "a" + b` (a `str` made by a join) builds its `Error` with `OwnMessage()`,
+so the message is heap text that `e.Release()` frees. After `Release()` the
+message is `""`: do not also `mem.Free(e.message)` it. A message that is a
+literal or a variable is not owned and is left alone. A catch that does not call
+`Release()` still leaks the message, as before, unless the auto release above
+applies.
+
+`Wrap` on an error that already has a context joins the two texts into a new
+heap string and `Release()` frees it with the other strings. In a chain such as
+`e.Wrap("a").Wrap("b").Wrap("c")` only the context of the last `Wrap` belongs to
+the error you keep; the text built by the middle `Wrap` is dropped with the
+temporary error and leaks.
+
+Still not freed: errors that pass through your own functions, and the
+intermediate contexts of a `Wrap` chain longer than two.
 
 ### Reassigned string locals
 

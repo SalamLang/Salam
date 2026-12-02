@@ -178,6 +178,7 @@ and `salam explain` can name them:
 | E421 | a character that cannot start a token          |
 | E422 | a `;`, which Salam does not use                |
 | E423 | a malformed numeric literal                    |
+| E424 | `else if` written instead of `else cond:`      |
 
 `tools/ci/audit-diag-codes.sh` lists the parser, lexer and semantic error
 sites that still have no code (`--count` prints only the number, `--max=N`

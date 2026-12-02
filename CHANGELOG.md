@@ -18,6 +18,10 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 - The soft words `go`, `spawn`, `use`, `operator`, `Self` and `throws`, and the link kinds, are read in the file's own language: `go` in an English file and `برو` in a Persian one. A foreign spelling used to be accepted by the parser in either file; it is now an ordinary name there, so it ends in the usual "words next to each other are read as one name" error.
 - After a syntax error inside a function, the compiler no longer piles on the errors that error causes: unused variable and parameter (E059, E062), a missing final `ret` (E071), unreachable or no-effect statements (E070, E110), mixed array elements (E056) and unknown names (E001) are not reported for that function, and unused functions and imports (E066) are not reported while a syntax error is open. Other functions are still checked in full, so a real error elsewhere still shows.
 
+### Behaviour changes
+
+- `else if cond:` is an error (E424, Persian `وگرنه اگر شرط:`): a chain of conditions is written `else cond:`, one keyword for the job. The fix-it removes the `if`, and `salam check --fix` applies it. `else cond:`, `else:` and chains inside an if expression are unchanged. The repository itself, its docs, books and lessons now use `else cond:` everywhere. (#4581)
+
 ## 0.7.4 (2026-12-01)
 
 ### Behaviour changes

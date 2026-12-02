@@ -249,7 +249,7 @@ statement and then freed by the rules above. That happens only when:
 
 - the statement is an expression statement, a declaration, an assignment, a
   `ret`, or an `if` (its first condition only, never a loop condition or an
-  `else if`);
+  `else cond:`);
 - the callee's summary says it only reads that parameter, or the callee is a
   `pure` function that returns a number or a `bool` (so it cannot keep or
   return the argument); `print` and `println` already split chains and are
@@ -267,7 +267,7 @@ Results of `str.FromInt` and the other `numfmt` conversions are still not
 freed: `numfmt` allocates with libc `malloc` (it sits below `mem`), so its
 results are not `mem.Free` blocks.
 
-An `else if` condition gets the same hoisting. The `else if` is wrapped in an
+An `else cond:` condition gets the same hoisting. The `else cond:` is wrapped in an
 `else` block that holds the temporary, which is freed at the end of that
 block.
 
@@ -282,7 +282,7 @@ When the right operand of `and` or `or` holds a temporary, the compiler first
 splits the expression into `mut c := left` and `if c: c = right end` (`if not
 c` for `or`), so the temporary exists only when the right operand runs. This
 happens under the ordering rules above, in the same statements and in
-`else if` conditions.
+`else cond:` conditions.
 
 Statement `match` arms are handled like any other block. The arm blocks of a
 `match` that yields a value, and of a statement `match` inside such an arm, are

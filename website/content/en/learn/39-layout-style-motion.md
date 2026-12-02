@@ -34,7 +34,7 @@ When several properties change in the same state, write the state once as a bloc
 
 ## Style that depends on state {#if-style}
 
-An `if` inside an element, holding only style properties, applies them while its condition is true. The page reads the state, so the style follows it. `else if` and `else` work too, and a state block may sit inside. A number property needs a base value before the `if` (for example `opacity = 1`).
+An `if` inside an element, holding only style properties, applies them while its condition is true. The page reads the state, so the style follows it. `else cond:` and `else` work too, and a state block may sit inside. A number property needs a base value before the `if` (for example `opacity = 1`).
 
 {{example.dsl-if-style}}
 

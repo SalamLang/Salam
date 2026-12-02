@@ -546,23 +546,24 @@ Gaps that already existed when the check was added are listed in `tools/salam/st
 
 Every pull request triggers a suite of automated checks. Understanding what runs helps you resolve failures quickly.
 
-| Workflow                          | What it checks                                                                                                                                                                                  |
-| --------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Compiler - Build & Test**       | Builds the compiler inside an Alpine + LLVM Docker image and runs the test suite.                                                                                                               |
-| **Compiler - Clone & Build**      | Verifies that a fresh clone can build on Windows, macOS, and Linux.                                                                                                                             |
-| **Compiler - Build & Release**    | Compiles release binaries for the supported distribution targets.                                                                                                                               |
-| **Memory Leaks**                  | Runs the whole test corpus through AddressSanitizer/LeakSanitizer builds of both compilers. See [Memory leak checks](#-memory-leak-checks) below.                                               |
-| **Editor - Build Playground**     | Builds the WebAssembly playground bundle on pull requests to catch editor or compiler integration regressions before merge.                                                                     |
-| **Books - Build & Validate PDFs** | Builds the language books and verifies the generated PDFs.                                                                                                                                      |
-| **Prek Standard Hooks**           | Runs `prek run --all-files` on Ubuntu, macOS, and Windows to verify formatting, spelling, linting, and security checks defined in `prek.toml`.                                                  |
-| **Prek Manual Hooks**             | Runs the `manual`-stage hooks (e.g. `shfmt`, `chmod`) across the same platform matrix.                                                                                                          |
-| **Prek Audit Hooks**              | Runs `prek run --all-files --config prek-audit.toml` across the same platform matrix to perform security-focused audit checks defined in `prek-audit.toml`.                                     |
-| **Prek Infra Hooks**              | Runs `prek run --all-files --config prek-infra.toml` across the same platform matrix to perform infrastructure and dependency audit checks defined in `prek-infra.toml`.                        |
-| **Prek Hook Updates**             | Runs `prek update --freeze --check` on each prek config every Monday and on pull requests that change them, and fails when a hook has a newer release past the cooldown.                        |
-| **Std Tests and Docs**            | Fails when a std symbol has no `@fa` name, no test in `tests/en` and `tests/fa`, or no `doc.`/`ex.` in both site pages. See [Adding to the standard library](#-adding-to-the-standard-library). |
-| **Super-Linter**                  | Runs a broad set of language-specific linters across the repository.                                                                                                                            |
-| **PR - Auto-Labeler**             | Applies labels automatically based on the files changed in the pull request.                                                                                                                    |
-| **PR - Salam AI Review**          | Posts an automated summary and merge verdict on every pull request. See [AI pull request review](#-ai-pull-request-review) below.                                                               |
+| Workflow                          | What it checks                                                                                                                                                                                                                                           |
+| --------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Compiler - Build & Test**       | Builds the compiler inside an Alpine + LLVM Docker image and runs the test suite.                                                                                                                                                                        |
+| **Compiler - Clone & Build**      | Verifies that a fresh clone can build on Windows, macOS, and Linux.                                                                                                                                                                                      |
+| **Compiler - Build & Release**    | Compiles release binaries for the supported distribution targets.                                                                                                                                                                                        |
+| **Memory Leaks**                  | Runs the whole test corpus through AddressSanitizer/LeakSanitizer builds of both compilers. See [Memory leak checks](#-memory-leak-checks) below.                                                                                                        |
+| **Editor - Build Playground**     | Builds the WebAssembly playground bundle on pull requests to catch editor or compiler integration regressions before merge.                                                                                                                              |
+| **Books - Build & Validate PDFs** | Builds the language books and verifies the generated PDFs.                                                                                                                                                                                               |
+| **Prek Standard Hooks**           | Runs `prek run --all-files` on Ubuntu, macOS, and Windows to verify formatting, spelling, linting, and security checks defined in `prek.toml`.                                                                                                           |
+| **Prek Manual Hooks**             | Runs the `manual`-stage hooks (e.g. `shfmt`, `chmod`) across the same platform matrix.                                                                                                                                                                   |
+| **Prek Audit Hooks**              | Runs `prek run --all-files --config prek-audit.toml` across the same platform matrix to perform security-focused audit checks defined in `prek-audit.toml`.                                                                                              |
+| **Prek Infra Hooks**              | Runs `prek run --all-files --config prek-infra.toml` across the same platform matrix to perform infrastructure and dependency audit checks defined in `prek-infra.toml`.                                                                                 |
+| **Prek Hook Updates**             | Runs `prek update --freeze --check` on each prek config every Monday and on pull requests that change them, and fails when a hook has a newer release past the cooldown.                                                                                 |
+| **Std Tests and Docs**            | Fails when a std symbol has no `@fa` name, no test in `tests/en` and `tests/fa`, or no `doc.`/`ex.` in both site pages. See [Adding to the standard library](#-adding-to-the-standard-library).                                                          |
+| **Std - compiler check**          | When `std/` or `compiler/` changes, type checks `compiler/main.salam` with the released compiler against the std of the pull request (about a minute). A std change that the compiler can no longer be built with fails here instead of after the merge. |
+| **Super-Linter**                  | Runs a broad set of language-specific linters across the repository.                                                                                                                                                                                     |
+| **PR - Auto-Labeler**             | Applies labels automatically based on the files changed in the pull request.                                                                                                                                                                             |
+| **PR - Salam AI Review**          | Posts an automated summary and merge verdict on every pull request. See [AI pull request review](#-ai-pull-request-review) below.                                                                                                                        |
 
 All checks must pass before a pull request can be merged. If a check fails:
 
@@ -598,6 +599,18 @@ sh compiler/tools/bash/leakcheck-selfhost.sh ./salam-selfhost-asan
 The counts are exactly reproducible, so the check fails on a regression and tells you to lower the number when you improve one. Lower it in the same pull request that earned it. To find out _where_ a leak came from, rebuild with `--asan -g` as well: the stacks then name the `.salam` file and line that allocated.
 
 Add a line to `tools/lsan.supp` only when an allocation genuinely is not the compiler's to free, and say why in the file. A suppression hides a finding forever.
+
+### 🧱 Keeping main buildable
+
+A change to `std/` can pass every pull request check and still break the bootstrap, because the compiler itself imports std and is built by the previous release. The **Std - compiler check** workflow catches the common case cheaply: it runs only when `std/` or `compiler/` changes and type checks `compiler/main.salam` with the released compiler and the std of the pull request. The same command works locally:
+
+```sh
+SALAM_STD="$PWD/std" salam check compiler/main.salam
+```
+
+It does not build a compiler, so it will not see a code generation or a runtime failure of the new compiler. The full three stage bootstrap and the parity checks (`compiler/tools/bash/bootstrap.sh`, the **Self-Host** workflow) take much longer and run on main, on `release:` commits, on purpose: running them on every pull request made the queue unusable.
+
+Proposal, not enabled: turn on the GitHub merge queue for `main` and give the **Self-Host** and **Memory Leaks** workflows a `merge_group` trigger restricted to `std/**` and `compiler/**`. Pull requests keep the fast checks above; only a change that touches those folders waits for the bootstrap, once, in the queue, and a change that breaks it never reaches `main`. This needs a repository setting (branch protection with the queue and the required checks), so a maintainer has to decide it. Until then, a std pull request that changes something the compiler imports should be bootstrapped locally with `sh tools/bash/build-selfhost.sh` before it is merged.
 
 ### 🏷️ Markers in error tests
 

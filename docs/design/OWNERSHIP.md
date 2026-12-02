@@ -288,7 +288,12 @@ Statement `match` arms are handled like any other block. The arm blocks of a
 `match` that yields a value, and of a statement `match` inside such an arm, are
 left alone; blocks nested deeper inside them are handled.
 
-Still not freed: temporaries in loop conditions, a ternary or `match` where
+A condition of an `until` loop that holds such a temporary is moved into the
+body: the loop becomes `until true` and starts with `if not cond: break end`,
+so the hoisting above applies to it and the temporary is freed on every pass,
+including `continue`, `break` and `ret`.
+
+Still not freed: a ternary or `match` where
 only some arms are new, the fallback and the value of `try f() catch x`,
 results of calls through function values, results of a `throw` function that
 returns a local or a borrowed string on some path, and temporaries built inside

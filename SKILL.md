@@ -237,9 +237,7 @@ builds; most are always on, a few are opt-in with `salam check --lint=NAME`.
   Switch).
 - **W332**: `repeat 0 to n - 1` counts down when `n` is 0 (`repeat a to b` runs
   backwards when `b` is below `a`), and the end is not a constant. Count with
-  `repeat n in i:`, guard the loop, or write `repeat a downto b` (Persian
-  `تکرار a نزولی b`), which only counts down and runs zero times when `a` is
-  below `b`. A loop whose body uses its counter as an array index is left to W147 to W158.
+  `repeat n in i:` or guard the loop with an `if`. A loop whose body uses its counter as an array index is left to W147 to W158.
 - **W333**: a `pub` function, field or global of a package uses a private type
   of that package in its signature or type. Other packages receive values of
   that type but cannot name it: mark the type `pub`, or keep it out of the

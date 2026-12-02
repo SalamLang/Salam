@@ -820,9 +820,6 @@ func main:
     each i in 1 to 5:                  // both ends included; counts down when the end is lower
         println i
     end
-    repeat 5 downto 1 in k:            // only counts down; zero turns when a is below b
-        println k
-    end
     mut v := Vector {} as Vector<int>
     v.Push(10)
     v.Push(20)
@@ -840,8 +837,7 @@ end
 ```
 
 - `a to b` is a value: `Range<T>` with `lo`, `hi` and `Contains`. `repeat a to b`
-  still counts down when `b < a`; `repeat a downto b` (Persian `نزولی`) never
-  does, so prefer it when `b` is computed (W332 warns about `repeat 0 to n - 1`).
+  still counts down when `b < a` (W332 warns about `repeat 0 to n - 1`).
 - `if cond: a else cond2: b else: c end` is an expression; both branches must
   have one type (E021), and it may span lines.
 - `match` patterns nest: `(0, _)`, `(x, Some(y))`, `P { x = 1 }`. A tuple needs

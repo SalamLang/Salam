@@ -32,7 +32,7 @@ If the start can fall below the end, guard the loop with an `if`, as `safe_count
 
 `a to b` is a value too, not only a loop header. `r := 3 to 7` makes a `Range<T>` with the fields `lo` and `hi` and the method `Contains`, and `each i in 1 to 5:` walks it. Both ends are included, and a range whose end is below its start counts down, the same way `repeat a to b` does.
 
-`repeat a downto b` is the explicit way to count down: it only counts down, so it runs zero times when `a` is below `b`. That makes it the safe form when the end is computed, because `repeat 0 to n - 1` quietly counts down when `n` is 0.
+When the end is computed, `repeat 0 to n - 1` quietly counts down when `n` is 0. Count with `repeat n in i:` instead, which runs `n` times and never backwards.
 
 {{example.loop-range-value}}
 

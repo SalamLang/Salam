@@ -1057,6 +1057,17 @@ shapes := [ Circle { r = 1.0 }, Rect { w = 2.0, h = 3.0 } ] as dyn Shape[3]
 reg := Vector {} as Vector<dyn Shape>                            // heterogeneous collection
 ```
 
+**Type arguments are inferred, or written explicitly.** `Box { item = 5 }` is a
+`Box<i32>`: each type parameter is taken from the fields that use it (`Pair { first = 1,
+second = "x" }`, `Bag { items = Vector {} as Vector<int> }`). When a parameter appears
+in no field value, write it: `Box<i64> { item = 5 }` (the same as `Box { item = 5 } as
+Box<i64>`) or `Box { ... } as Box<i64>`. A generic function infers its parameters from
+its arguments, including from a lambda's parameters and result (`map(v, (x: int): ret
+"n" + x end)` is a `Vector<str>`); write them with `map<int, str>(v, f)` or `pkg.Fn<T>(x)`
+when you want them explicit. The explicit form needs the `<` to touch the name and the
+first type to look like a type (a primitive name, a container, or a capitalised name);
+otherwise `f<a>(b)` stays a comparison.
+
 **`dyn` fields:** a struct field can hold any implementation, e.g.
 `pub shape: dyn Shape = Square {}`. Storing a value copies it into a box, so
 changing the original afterwards does not reach the field. Copying the

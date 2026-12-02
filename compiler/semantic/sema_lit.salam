@@ -7,6 +7,12 @@ include at "../ast.salam"
 include i18 "../i18n.salam"
 
 func finish_struct_lit(s &: Sema, a &: at.Ast, nid: int, ssym: int): int:
+    mut none := Vector {} as Vector<int>
+    defer none.Free()
+    ret finish_struct_lit_pre(s, a, nid, ssym, none)
+end
+
+func finish_struct_lit_pre(s &: Sema, a &: at.Ast, nid: int, ssym: int, pre: Vector<int>): int:
     sp := span_of(a, nid)
     note_ref(nid, ssym)
     ssv := sym_at(s, ssym)
@@ -42,7 +48,9 @@ func finish_struct_lit(s &: Sema, a &: at.Ast, nid: int, ssym: int): int:
             end
         end
         mut vt := TYPE_NONE
-        if is_field and stamp_empty_intrinsic(s, a, at.Get(a, fid).a, fty):
+        if i < pre.Len() and pre.Get(i) >= 0:
+            vt = pre.Get(i)
+        else is_field and stamp_empty_intrinsic(s, a, at.Get(a, fid).a, fty):
             vt = fty
         else:
             vt = sema_check_expr(s, a, at.Get(a, fid).a)
@@ -242,6 +250,92 @@ func resolve_pkg_struct_lit(s &: Sema, a &: at.Ast, nid: int, name: str, dot: in
     ret tsym
 end
 
+func lit_defers_to_field(a &: at.Ast, init: int): bool:
+    if init == 0:
+        ret false
+    end
+    n := at.Get(a, init)
+    if n.kind != at.AST_STRUCT_LIT or n.list.Len() > 0 or str.Len(n.name) == 0:
+        ret false
+    end
+    c := intrinsic_type_canon(n.name)
+    ret str.Equals(c, "Vector") or str.Equals(c, "HashMap")
+end
+
+func infer_generic_lit(s &: Sema, a &: at.Ast, nid: int, tsym: int, qname: str): int:
+    sp := span_of(a, nid)
+    td := sym_at(s, tsym).decl
+    mut pre := Vector {} as Vector<int>
+    defer pre.Free()
+    repeat at.ChildCount(a, nid) in i:
+        init := at.Get(a, at.Child(a, nid, i)).a
+        if lit_defers_to_field(a, init):
+            pre.Push(TYPE_NONE)
+        else:
+            vt := sema_check_expr(s, a, init)
+            if vt >= 0 and ty_at(s, vt).kind == TY_ERROR:
+                ret sema_decorate(s, a, nid, sema_err_ty(s))
+            end
+            pre.Push(vt)
+        end
+    end
+    tn := new_node_at(a, at.AST_TYPE, sp)
+    mut tv := at.Get(a, tn)
+    tv.synthetic = true
+    at.Put(a, tn, tv)
+    at.SetName(a, tn, qname)
+    repeat at.TyparamCount(a, td) in k:
+        tpn := at.Typaram(a, td, k)
+        mut bound := TYPE_NONE
+        repeat at.ChildCount(a, nid) in i2:
+            if bound >= 0 or i2 >= pre.Len() or pre.Get(i2) < 0:
+                continue
+            end
+            fname := at.Get(a, at.Child(a, nid, i2)).name
+            repeat at.Get(a, td).list.Len() in f:
+                fld := at.Get(a, at.Get(a, td).list.Get(f))
+                if fld.kind == at.AST_FIELD and str.Equals(fld.name, fname) and fld.ty != 0:
+                    bound = g_unify(s, a, fld.ty, pre.Get(i2), tpn)
+                    break
+                end
+            end
+        end
+        if bound < 0:
+            serr(
+                s,
+                71,
+                sp,
+                co.Format4(
+                    i18.Tr(
+                        "cannot infer type parameter '%s' of struct '%s'; write '%s<Type> { ... }' or add 'as %s<Type>' after the literal"
+                    ),
+                    co.ArgStr(tpn),
+                    co.ArgStr(qname),
+                    co.ArgStr(qname),
+                    co.ArgStr(qname)
+                )
+            )
+            ret sema_decorate(s, a, nid, sema_err_ty(s))
+        end
+        at.AddChild(a, tn, g_type_to_ast(s, a, bound, sp))
+    end
+    it := sema_resolve_type(s, a, tn)
+    if it < 0 or ty_at(s, it).kind != TY_STRUCT or ty_at(s, it).decl == 0:
+        ret sema_decorate(s, a, nid, sema_err_ty(s))
+    end
+    isym := ty_at(s, it).decl
+    at.SetName(a, nid, ty_at(s, it).name)
+    ret finish_struct_lit_pre(s, a, nid, isym, pre)
+end
+
+func is_generic_struct_template(s &: Sema, a &: at.Ast, ssym: int): bool:
+    if ssym == 0 or sym_at(s, ssym).kind != SYM_STRUCT:
+        ret false
+    end
+    d := sym_at(s, ssym).decl
+    ret d != 0 and at.TyparamCount(a, d) > 0 and str.Len(sym_at(s, ssym).generic_base) == 0
+end
+
 func check_struct_lit(s &: Sema, a &: at.Ast, nid: int): int:
     sp := span_of(a, nid)
     zn := at.Get(a, nid)
@@ -272,6 +366,9 @@ func check_struct_lit(s &: Sema, a &: at.Ast, nid: int): int:
                 at.SetName(a, nid, ty_at(s, pexp).name)
                 ret finish_struct_lit(s, a, nid, esym)
             end
+        end
+        if is_generic_struct_template(s, a, ssym) and at.ChildCount(a, nid) > 0:
+            ret infer_generic_lit(s, a, nid, ssym, name0)
         end
         ret finish_struct_lit(s, a, nid, ssym)
     end
@@ -356,6 +453,9 @@ func check_struct_lit(s &: Sema, a &: at.Ast, nid: int): int:
             s, 1, sp, co.Format1(i18.Tr("unknown struct '%s'"), co.ArgStr(name))
         )
         ret sema_decorate(s, a, nid, sema_err_ty(s))
+    end
+    if is_generic_struct_template(s, a, ssym) and at.ChildCount(a, nid) > 0:
+        ret infer_generic_lit(s, a, nid, ssym, name)
     end
     ret finish_struct_lit(s, a, nid, ssym)
 end

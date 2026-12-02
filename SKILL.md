@@ -1117,6 +1117,15 @@ interface Shape:
 end
 ```
 
+**Generic interfaces:** `interface Container<T>: func Get(i: int): T end` is a
+template. Give it type arguments where a type or bound is written:
+`dyn Container<int>`, `<C: Container<int>>` (a bound may also use the
+function's own parameters, `<T, C: Container<T>>`). Each distinct argument list
+is one interface, and a struct satisfies it structurally by having methods with
+the substituted signatures. Not supported yet: `impl Container<int> on X`,
+`use Container<int>` inside another interface, and default methods in a generic
+interface.
+
 `impl` adds interface methods to **any** type, including primitives:
 
 ```salam

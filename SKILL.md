@@ -3057,6 +3057,7 @@ quoted Persian words).
 ```sh
 salam check app.salam                   # all of build before code generation, imports included: the fast loop after every edit
 salam check app.salam --switch-lint=warn   # also flag if-chains that could be a switch (W145; off by default)
+salam explain E013                      # what a diagnostic code means and how to fix it (also --lang=fa, --list)
 salam run app.salam --backend=vm      # run with the interpreter (pure compute, no C toolchain)
 salam run app.salam                     # build + run, keep nothing
 salam build app.salam --output=app      # native executable (add --keep-temp to inspect the C)

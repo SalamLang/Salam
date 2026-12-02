@@ -276,7 +276,7 @@ Notes.
 - `print`, `println`, `printerr` and `printerrln` are statements: no parentheses around the argument list, and at least one argument (`println ""` prints an empty line). Arguments are separated by commas and joined with a space.
 - `input "prompt"` is an expression that may only be the value of a declaration or an assignment (E296).
 - `until C:` repeats while `C` is true. There is no `while` keyword.
-- `else cond:` is else if; the parser also accepts `else if cond:`. `elif` is an error that suggests `else`. The whole chain has one `end`.
+- `else cond:` is else if; `else if cond:` is an error (E424) with a fix-it that removes the `if`. `elif` is an error that suggests `else`. The whole chain has one `end`.
 - `repeat n:` runs `n` times. `repeat n in i:` counts `i` from 0 to `n-1`. `repeat a to b in i:` counts from `a` to `b` inclusive and counts down when `a` is larger. `by` gives a positive step. `each v in xs`, `each i, v in xs` (index and value, or key and value for a map).
 - `switch` labels fall through into the next label unless the body ends with `break` (or `ret`). `fallthrough` alone on the last line of an arm says that is intended; with `--lint=no-fallthrough` (or `lint-no-fallthrough = true` under `[build]` in `salam.toml`) arms end at their last statement and only `fallthrough` continues. Each label has its own `end`, `else` is last. `break N` leaves `N` enclosing loops and switches. `match` has no fallthrough and its arms are expressions.
 - A `match` can be used as an expression (`s := match d: ... end`); the value of an arm is its last expression.

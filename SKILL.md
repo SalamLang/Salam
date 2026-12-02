@@ -2291,7 +2291,7 @@ naive port into compile errors (each corresponds to a case in
    with the private functions, so it must come before the first `pub func`. A
    top-level `if` must be a **compile-time constant** condition (see §8).
    **No `if` branch may be empty** - not at top level, not in a function, and
-   not in an `else if`. Instead of `if X:` with an empty body followed by
+   not in an `else cond:` branch. Instead of `if X:` with an empty body followed by
    `else:`, negate the condition: `if not X:`.
 9. **`pure` functions are checked**: they may not write globals, call impure
    functions, mutate parameters, or `print`. Only mark a function `pure` if it is.

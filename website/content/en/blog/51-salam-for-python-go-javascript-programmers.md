@@ -51,7 +51,7 @@ Writing `until i >= 3:` here, the way the English word suggests, runs the body z
 
 ## 2. else cond is else if {#else-if}
 
-A chain of conditions uses `else` followed by the next condition. There is no `elif` (the parser also tolerates `else if`), and the whole chain has one `end`. A plain `else:` with a colon right after it is the final branch.
+A chain of conditions uses `else` followed by the next condition. There is no `elif` and no `else if` (both are errors with a fix), and the whole chain has one `end`. A plain `else:` with a colon right after it is the final branch.
 
 ```salam
 func grade(score: i32): str:

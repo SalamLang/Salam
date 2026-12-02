@@ -59,7 +59,7 @@ end
 Decision (2026-11-16): there is no `when` keyword. `if condition:` ... `end`
 inside an element whose body holds style attributes only (also state
 prefixes: `hover background = ...`) is the conditional style block, and
-`else` and `else if` work as for any `if`. An `if` whose body holds
+`else` and `else cond:` work as for any `if`. An `if` whose body holds
 elements, text or `each` stays the structural `if`. The compiler tells the
 two apart by scanning the body, not by a keyword; a body that mixes style
 attributes with elements is E175 (split it into two `if` blocks). Several

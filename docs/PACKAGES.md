@@ -154,6 +154,7 @@ exists, so a subgroup is not mistaken for a folder.
 | `salam deps`                            | download everything `salam.lock` lists and verify each sum; run it after a clone            |
 | `salam deps clean`                      | empty the download cache                                                                    |
 | `salam deps sums`                       | print `module@version sum` lines for `registry/sums.txt`                                    |
+| `salam deps audit`                      | check every locked package without changing anything; exit 1 on a mismatch                  |
 | `salam install <pkg>[/cmd][@v]`         | build that program's `main.salam` into `~/.salam/bin`                                       |
 | `salam install`                         | the same for the project you are in                                                         |
 | `salam uninstall [name]`                | remove an installed program; with no name, list them                                        |
@@ -192,3 +193,23 @@ with the credentials Git already has, and `url.<base>.insteadOf` can point a
 module at a mirror. `tools/bash/test-packages.sh` uses that to test the
 whole flow offline, with `salam serve` for the download and
 `tools/salam/freeport.salam` (prints a free local port) to pick its port.
+
+## Auditing the lock
+
+`salam deps audit` re-checks what `salam.lock` promises, for every locked
+package, and changes nothing:
+
+- the downloaded tree in `~/.salam/pkg` still has the `sum` the lock records
+  (a changed file is a problem);
+- the sum is the same as the copy this machine downloaded first
+  (`sums.txt` in the package cache);
+- the commit the tree was fetched from is the commit the lock names;
+- the registry list `registry/sums.txt` publishes a checksum for this
+  version and it equals the lock (a different one is a problem; a version that
+  is not listed is only a warning);
+- the lock has a `sum` and a `commit` (a missing one is a warning).
+
+The exit code is 1 when there is at least one problem, so it can run in CI
+after `salam deps`. It does not check signatures: Salam packages are plain Git
+tags, and nothing verifies a tag signature or a publisher identity yet. The
+trust anchors are the published checksum list and the first download.

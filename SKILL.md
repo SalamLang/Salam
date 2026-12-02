@@ -201,7 +201,10 @@ Rules worth knowing:
 also write the words `برابر نابرابر کوچکتر بزرگتر کوچکتربرابر بزرگتربرابر`;
 `کوچکتر برابر` and `بزرگتر برابر` with a space work too; English files have no
 comparison words, `eq` and `lt` are errors there), the logical words
-`and or not` (Persian `و یا وارونه`), ternary `cond ? a : b`, compound
+`and or not` (Persian `و یا وارونه`), ternary `cond ? a : b`, the `if`
+expression `if cond: a else: b end` (Persian `اگر شرط: الف وگرنه: ب پایان`; the
+`else` is required, `else cond2: c` chains, both branches must have the same
+type, E021 otherwise; it may span lines), compound
 `+= -= *= /= %= **=`, `++`/`--`. Integer `/` **truncates**. Power is `**`,
 right-associative and tighter than unary minus (`2 ** 3 ** 2 == 512`,
 `-2 ** 2 == -4`). `T**` in a type is a pointer to a pointer; after `as`,

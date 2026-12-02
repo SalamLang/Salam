@@ -38,7 +38,7 @@ In English Salam comparisons are written with the symbols `==`, `!=`, `<`, `>`, 
 
 ## Choosing a value {#value}
 
-A variable declared inside a branch disappears at that branch's `end`. When each branch decides a value, declare the variable with `mut` before the `if` and assign it in the branches. For a choice between just two values, the ternary operator `condition ? a : b` is shorter, and both sides must have the same type.
+A variable declared inside a branch disappears at that branch's `end`. When each branch decides a value, declare the variable with `mut` before the `if` and assign it in the branches. For a choice between just two values, the ternary operator `condition ? a : b` is shorter, and both sides must have the same type. The same choice can be written with words as an expression, `if condition: a else: b end`, which may span several lines and chains with `else condition2: c`; the final `else` is required.
 
 {{example.cond-scope}}
 

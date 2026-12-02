@@ -1089,6 +1089,8 @@ if want tools; then
     add_job script "tools/fa/diag-render" "tools/bash/test-diag-render.sh" "fa" "tests/fa/tools/diag_render.out"
     add_job script "tools/en/diag-labels" "tools/bash/test-diag-labels.sh" "en" "tests/en/tools/diag_labels.out"
     add_job script "tools/fa/diag-labels" "tools/bash/test-diag-labels.sh" "fa" "tests/fa/tools/diag_labels.out"
+    add_job script "tools/en/panic-location" "tools/bash/test-panic-location.sh" "en" "tests/en/tools/panic_location.out"
+    add_job script "tools/fa/panic-location" "tools/bash/test-panic-location.sh" "fa" "tests/fa/tools/panic_location.out"
     add_job script "tools/en/diag-clean" "tools/bash/test-diag-clean.sh" "en" "tests/en/tools/diag_clean.out"
     add_job script "tools/fa/diag-clean" "tools/bash/test-diag-clean.sh" "fa" "tests/fa/tools/diag_clean.out"
     add_job script "tools/en/explain" "tools/bash/test-explain.sh" "en" "tests/en/tools/explain.out"

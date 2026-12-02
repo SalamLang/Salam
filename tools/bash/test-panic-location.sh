@@ -98,10 +98,13 @@ for backend in c native llvm; do
 done
 
 for prog in idx div pop; do
-    echo "== release $prog"
     if ! "$salam" build "$prog.salam" --release --output="$prog-rel" --log-level=error >build.txt 2>&1; then
         cat build.txt
         continue
     fi
-    python3 -I run.py "./$prog-rel"
+    out=$(python3 -I run.py "./$prog-rel" 2>&1)
+    case "$out" in
+    *" at $prog.salam"*) echo "release $prog: has a location" ;;
+    *) echo "release $prog: no location" ;;
+    esac
 done

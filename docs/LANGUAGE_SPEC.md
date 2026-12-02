@@ -200,6 +200,7 @@ Notes.
 - `&` after a parameter name marks it a reference parameter: `func bump(c &: Counter)`.
 - A `const` name is one word. A top-level `const` must be computable at compile time (E167).
 - A function with no `":" Type` has no result. `main` returns the exit code, `0` when it has no `ret`.
+- An error found while checking a generic instance carries a note `instantiated from file:line` naming the call that created it.
 - A struct field and a method need `pub` to be used from another package. `this` is the receiver. A method that changes `this` is written `mut func`.
 - An enum whose members have `(...)` data is an enum with payloads and is matched with `match`. A plain enum member may have an explicit integer value.
 - A `struct` may contain `rule` members; they are checked by the semantic pass only.

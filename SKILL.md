@@ -1057,6 +1057,10 @@ shapes := [ Circle { r = 1.0 }, Rect { w = 2.0, h = 3.0 } ] as dyn Shape[3]
 reg := Vector {} as Vector<dyn Shape>                            // heterogeneous collection
 ```
 
+**Errors inside a generic body** are reported where the body is written, with
+a trailing `instantiated from file:line` that names the call that created the
+instance, so a mismatch found only for one type argument points at its cause.
+
 **`dyn` fields:** a struct field can hold any implementation, e.g.
 `pub shape: dyn Shape = Square {}`. Storing a value copies it into a box, so
 changing the original afterwards does not reach the field. Copying the

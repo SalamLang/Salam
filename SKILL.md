@@ -447,6 +447,14 @@ x, y = y, x                   // assign several targets at once (swap)
 **Primitives:** `i8 i16 i32 i64 i128`, `u8 u16 u32 u64 u128`, `usize size`,
 `f32 f64`, `bool`, `char`, `str`, `void`. Aliases: `int`=`i32`, `uint`=`u32`,
 `float`=`f32`. Literals: `42` (int), `3.14` (f64), `true`/`false`, `null`.
+**One promotion rule:** an arithmetic or comparison expression with two numeric
+operands is computed in the wider of the two types: an `f64` operand gives `f64`,
+else an `f32` operand gives `f32`, else the integer type with the larger width
+(`3 * 2.5` is `f64`, `1 as i8 + 300 as i64` is `i64`). Integers of different
+signedness have no common type: cast one side (`a as i64 + b`). Promotion only
+widens: an assignment, argument or `ret` never narrows, so a float cannot go
+into an integer variable, and `y += 1.5` on an integer `y` is E002 for the same
+reason, with a hint to convert (`y += 1.5 as i64`) or to declare `y` as `f64`.
 **Float to integer:** `x as T` for any integer `T` truncates toward zero and
 saturates: a value above or below the range of `T` gives its max or min, and
 NaN gives 0 (`1e20 as i32` is 2147483647, `-1.5 as u8` is 0), the same on every
@@ -829,6 +837,7 @@ enum Day: Mon, Tue, Wed, Thu, Fri, Sat, Sun end   // Mon=0 … Sun=6
 enum Color: Red, Green = 5, Blue end               // explicit values (Blue=6)
 d := Day.Sat
 println d as int                                   // 5
+println d                                          // Sat (a plain enum prints its member name)
 
 grade := match score / 10:                         // match is an EXPRESSION
     10, 9: "A" end
@@ -848,6 +857,12 @@ spaces and a newline alone can't tell where one multi-word name ends and the
 next begins (`enum Status: not_started, in_progress, done end`). Leaving out the
 comma is a compile error (`'end'`/EOF right after a member with no comma
 before it).
+
+**Methods inside an enum:** write `func` (or `pub func`) after the members, with
+`this` as the value. It is the same as an `impl` block for that enum, so a plain enum and
+an enum with data both work: `enum Dir: North, South  pub func Flip(): Dir: ... end end`
+then `Dir.North.Flip()`. `mut func` is an error (`this` is a copy), and an enum with type
+parameters takes its methods in an `impl` block.
 
 **Enums with data** (sum types): a member may carry named values. Build one
 with `Enum.Member(values...)` (or `Enum.Member` when it has none) and take it
@@ -1060,6 +1075,17 @@ shapes := [ Circle { r = 1.0 }, Rect { w = 2.0, h = 3.0 } ] as dyn Shape[3]
 reg := Vector {} as Vector<dyn Shape>                            // heterogeneous collection
 ```
 
+**Type arguments are inferred, or written explicitly.** `Box { item = 5 }` is a
+`Box<i32>`: each type parameter is taken from the fields that use it (`Pair { first = 1,
+second = "x" }`, `Bag { items = Vector {} as Vector<int> }`). When a parameter appears
+in no field value, write it: `Box<i64> { item = 5 }` (the same as `Box { item = 5 } as
+Box<i64>`) or `Box { ... } as Box<i64>`. A generic function infers its parameters from
+its arguments, including from a lambda's parameters and result (`map(v, (x: int): ret
+"n" + x end)` is a `Vector<str>`); write them with `map<int, str>(v, f)` or `pkg.Fn<T>(x)`
+when you want them explicit. The explicit form needs the `<` to touch the name and the
+first type to look like a type (a primitive name, a container, or a capitalised name);
+otherwise `f<a>(b)` stays a comparison.
+
 **`dyn` fields:** a struct field can hold any implementation, e.g.
 `pub shape: dyn Shape = Square {}`. Storing a value copies it into a box, so
 changing the original afterwards does not reach the field. Copying the
@@ -1167,6 +1193,7 @@ not the libraries.
   use the `*Bytes`/`Raw`/`ByteBuf`/pointer-and-length forms the package
   offers (`fs.ReadAllBytes`, `crypto.Sha256Bytes`, `tcp.ReadBytes`,
   `aws.S3GetBytes`, `Message.data`).
+- Overflow helpers in `math` (no optional types): `CheckedAdd(a, b, out)` returns `false` instead of overflowing and sets `out` only when the result fits (`CheckedSub`, `CheckedMul` likewise); `WrappingAdd/Sub/Mul` wrap; `SaturatingAdd/Sub/Mul` clamp to the `i64` range.
 - Almost nothing panics. Failure is an empty string, `0`, `-1`, `false`, an
   empty vector, a `0x0` matrix or an `err &:` out-parameter, so check the
   result: a missing file, an unknown JSON key and a server that refused a

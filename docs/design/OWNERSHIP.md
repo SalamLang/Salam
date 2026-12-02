@@ -382,6 +382,21 @@ temporary error and leaks.
 Still not freed: errors that pass through your own functions, and the
 intermediate contexts of a `Wrap` chain longer than two.
 
+### Component state of a server rendered page
+
+A component state in a page built with `--ssr` (`names := Names() as
+Vector<str>`) lives in a global that every request assigns again. The generated
+code frees what the last request left there: before each assignment it asks the
+page runtime whether the old value is still marked as owned, and a function that
+runs after the response frees what is still marked.
+
+The runtime marks a state when the compiler proves that the assigned value is
+new: a `str` that is a new string or a `Vector` that is a new container.
+Everything else keeps today's behavior and is never freed. That includes a
+struct state, whose owned strings still leak once per request, and the elements
+of a Vector. The marks are one list per request, and the page mutex already
+keeps requests apart.
+
 ### Reassigned string locals
 
 `out += chunk` and `s = f(s)` drop the old value of a

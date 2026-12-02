@@ -305,9 +305,8 @@ The learn course has the same rules with runnable examples, in Persian at
 ## 1. The rule that trips up every newcomer: `until` means `while`
 
 `until COND:` runs the body **while `COND` is true**. It is not a do-while and
-it is not "loop until the condition becomes true". `while COND:` is the same
-loop under a second spelling, so a loop ported from another language can keep
-its condition and its `while` word.
+it is not "loop until the condition becomes true". There is no `while`
+keyword in Salam at all - `until` is the only spelling this loop has.
 
 ```salam
 mut i := 0
@@ -821,9 +820,6 @@ func main:
     each i in 1 to 5:                  // both ends included; counts down when the end is lower
         println i
     end
-    repeat 5 downto 1 in k:            // only counts down; zero turns when a is below b
-        println k
-    end
     mut v := Vector {} as Vector<int>
     v.Push(10)
     v.Push(20)
@@ -840,11 +836,8 @@ func main:
 end
 ```
 
-- `while cond:` is another spelling of `until cond:` (Persian `مادام`), a loop
-  that runs while the condition is true.
 - `a to b` is a value: `Range<T>` with `lo`, `hi` and `Contains`. `repeat a to b`
-  still counts down when `b < a`; `repeat a downto b` (Persian `نزولی`) never
-  does, so prefer it when `b` is computed (W332 warns about `repeat 0 to n - 1`).
+  still counts down when `b < a` (W332 warns about `repeat 0 to n - 1`).
 - `if cond: a else cond2: b else: c end` is an expression; both branches must
   have one type (E021), and it may span lines.
 - `match` patterns nest: `(0, _)`, `(x, Some(y))`, `P { x = 1 }`. A tuple needs

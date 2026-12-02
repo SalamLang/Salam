@@ -600,12 +600,6 @@ module.exports = grammar({
       seq(
         kw("repeat"),
         field("count", $._expression),
-        optional(
-          seq(
-            choice("downto", "\u0646\u0632\u0648\u0644\u06cc"),
-            field("end", $._expression),
-          ),
-        ),
         optional(seq(kw("step"), field("step", $._expression))),
         optional(seq(kw("in"), field("index", $.name))),
         field("body", $.block),

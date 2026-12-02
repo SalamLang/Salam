@@ -362,6 +362,7 @@ These are how the compiler behaves today. They are listed here so nobody has to 
 13. In Persian files `تا` is both `until` and `to`, and `هر` is both `each` and `by`.
 14. `print` and `println` take their arguments without parentheses; wrapping them is an error.
 15. Lambdas capture by value and cannot declare a return type.
+16. `println` of a plain enum value prints its member name (`Sat`); `x as int` prints the number. A value that matches no member (made with a cast) prints as its number. Enums with data print as `Circle(r = 3)`. An enum inside a struct or a Vector still prints as its number.
 
 ## 9. Example programs
 

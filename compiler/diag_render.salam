@@ -50,6 +50,23 @@ mut g_chars_req := -1
 mut g_chars_auto := 0
 mut g_term_cols := 0
 
+pub struct Label:
+    pub line: int = 0
+    pub col: int = 0
+    pub length: int = 0
+    pub end_line: int = 0
+    pub end_col: int = 0
+    pub text: str = ""
+    pub primary: bool = false
+end
+
+struct Mk:
+    pub vs: int = 0
+    pub vw: int = 0
+    pub text: str = ""
+    pub primary: bool = false
+end
+
 pub type DiagStyle = int
 pub type DiagFormat = int
 
@@ -504,21 +521,6 @@ func span_visuals(line_buf: str, col: int, length: int, vis_s &: int, vis_w &: i
     end
 end
 
-func gutter_str(lineno: int, num_width: int, color: bool): str:
-    mut numpart := ""
-    if lineno == 0:
-        numpart = spaces(num_width)
-    else:
-        ns := str.FromInt(lineno as i64)
-        pad := num_width - str.Len(ns)
-        numpart = spaces(pad) + ns
-    end
-    if color:
-        ret A_BBLUE + numpart + " |" + A_RESET
-    end
-    ret numpart + " |"
-end
-
 func num_width_for(line: int): int:
     mut w := 1
     mut t := line
@@ -644,7 +646,174 @@ func render_plain(
     ret out
 end
 
-func render_box(
+func bar_glyph(uni: bool): str:
+    ret uni ? "│" : "|"
+end
+
+func row_head(uni: bool, nw: int, lineno: int, color: bool): str:
+    mut numpart := spaces(nw)
+    if lineno > 0:
+        ns := str.FromInt(lineno as i64)
+        numpart = spaces(nw - str.Len(ns)) + ns
+    end
+    lead := uni ? " " : ""
+    glyph := bar_glyph(uni)
+    if color:
+        ret lead + A_BBLUE + numpart + " " + glyph + A_RESET
+    end
+    ret lead + numpart + " " + glyph
+end
+
+func mk_underline(uni: bool, color: bool, lc: str, items: Vector<Mk>, inline_last: bool): str:
+    mut out := ""
+    mut cur := 0
+    mut k := 0
+    each m in items:
+        k++
+        if m.vs >= cur:
+            out += spaces(m.vs - cur)
+            c := color ? (m.primary ? lc : A_CYAN) : ""
+            reset := color ? A_RESET : ""
+            mid := m.vw / 2
+            mut seg := ""
+            if uni:
+                if str.Len(m.text) > 0:
+                    seg = "─".Repeat(mid) + "┬" + "─".Repeat(m.vw - mid - 1)
+                else:
+                    seg = "─".Repeat(m.vw)
+                end
+            else:
+                seg = (m.primary ? "^" : "-").Repeat(m.vw)
+            end
+            out += c + seg + reset
+            cur = m.vs + m.vw
+            if inline_last and k == items.Len() and str.Len(m.text) > 0:
+                out += " " + c + m.text + reset
+            end
+        end
+    end
+    ret out
+end
+
+func mk_connectors(
+    uni: bool, color: bool, lc: str, items: Vector<Mk>, head: str, inline_last: bool
+): str:
+    mut idx := Vector {} as Vector<int>
+    mut i := 0
+    until i < items.Len():
+        keep := str.Len(items.Get(i).text) > 0 and not (inline_last and i == items.Len() - 1)
+        if keep:
+            idx.Push(i)
+        end
+        i++
+    end
+    if idx.Len() == 0:
+        idx.Free()
+        ret ""
+    end
+    reset := color ? A_RESET : ""
+    vert := uni ? "│" : "|"
+    elbow := uni ? "╰─── " : "+-- "
+    mut out := ""
+    if not uni:
+        mut cur := 0
+        mut row := ""
+        each t in idx:
+            m := items.Get(t)
+            mid := m.vs + m.vw / 2
+            c := color ? (m.primary ? lc : A_CYAN) : ""
+            row += spaces(mid - cur) + c + vert + reset
+            cur = mid + 1
+        end
+        out += head + " " + row + "\n"
+    end
+    mut t := idx.Len() - 1
+    until t >= 0:
+        mut row := ""
+        mut cur := 0
+        mut u := 0
+        until u < t:
+            mu := items.Get(idx.Get(u))
+            midu := mu.vs + mu.vw / 2
+            cu := color ? (mu.primary ? lc : A_CYAN) : ""
+            row += spaces(midu - cur) + cu + vert + reset
+            cur = midu + 1
+            u++
+        end
+        mt := items.Get(idx.Get(t))
+        midt := mt.vs + mt.vw / 2
+        ct := color ? (mt.primary ? lc : A_CYAN) : ""
+        row += spaces(midt - cur) + ct + elbow + mt.text + reset
+        out += head + " " + row + "\n"
+        t--
+    end
+    idx.Free()
+    ret out
+end
+
+func first_nonblank(line_buf: str): int:
+    bp := (line_buf as void*) as i8*
+    n := str.Len(line_buf)
+    mut i := 0
+    until i < n and (bp[i] == (32 as i8) or bp[i] == (9 as i8)):
+        i++
+    end
+    ret i + 1
+end
+
+func trimmed_len(line_buf: str): int:
+    bp := (line_buf as void*) as i8*
+    mut n := str.Len(line_buf)
+    until n > 0 and (bp[n - 1] == (32 as i8) or bp[n - 1] == (9 as i8)):
+        n--
+    end
+    ret n
+end
+
+func expand_labels(all: Vector<Label>, src_text: str, src_len: int): Vector<Label>:
+    mut out := Vector {} as Vector<Label>
+    each l in all:
+        if l.line <= 0:
+            continue
+        end
+        if l.end_line > l.line:
+            mut a := Label {}
+            a.line = l.line
+            a.col = l.col
+            a.length = -1
+            a.primary = l.primary
+            out.Push(a)
+            mut z := Label {}
+            z.line = l.end_line
+            lb := get_src_line(src_text, src_len, l.end_line)
+            z.col = first_nonblank(lb)
+            z.length = l.end_col > z.col ? l.end_col - z.col : -1
+            z.text = l.text
+            z.primary = l.primary
+            out.Push(z)
+        else:
+            out.Push(l)
+        end
+    end
+    mut i := 1
+    until i < out.Len():
+        cur := out.Get(i)
+        mut j := i
+        until j > 0 and (
+            out.Get(j - 1).line > cur.line or
+                (out.Get(j - 1).line == cur.line and out.Get(j - 1).col > cur.col)
+        ):
+            out.Set(j, out.Get(j - 1))
+            j--
+        end
+        out.Set(j, cur)
+        i++
+    end
+    ret out
+end
+
+func render_report(
+    uni: bool,
     level: str,
     code: int,
     is_error: bool,
@@ -658,6 +827,7 @@ func render_box(
     help: str,
     color: bool,
     label: str,
+    extra: Vector<Label>,
     fixes: str
 ): str:
     lc := color ? level_color(level) : ""
@@ -669,65 +839,162 @@ func render_box(
     if str.Len(file) == 0:
         ret out
     end
-    mut nw := 1
+    has_src := str.Len(src_text) > 0
+    mut all := Vector {} as Vector<Label>
     if line > 0:
-        nw = num_width_for(line)
+        mut pl := Label {}
+        pl.line = line
+        pl.col = has_src ? col : 0
+        pl.length = length
+        pl.text = label
+        pl.primary = true
+        all.Push(pl)
+    end
+    if has_src:
+        each x in extra:
+            if x.primary:
+                if all.Len() > 0 and x.end_line > all.Get(0).line:
+                    mut pl0 := all.Get(0)
+                    pl0.end_line = x.end_line
+                    pl0.end_col = x.end_col
+                    all.Set(0, pl0)
+                end
+            else:
+                all.Push(x)
+            end
+        end
+    end
+    items := expand_labels(all, src_text, src_len)
+    all.Free()
+    mut maxl := line
+    each x in items:
+        if x.line > maxl:
+            maxl = x.line
+        end
+    end
+    mut nw := 1
+    if maxl > 0:
+        nw = num_width_for(maxl)
     end
     mut loc := file
     if line > 0:
         loc = file + ":" + line + ":" + char_col(src_text, src_len, line, col)
     end
-    bar := blue + "│" + reset
-    gut := spaces(nw + 2) + bar
-    out += spaces(nw + 2) + blue + "╭─[" + reset + " " + loc + " " + blue + "]" +
-        reset + "\n"
-
+    blank := row_head(uni, nw, 0, color)
+    if line <= 0 and not uni:
+        out += " " + (color ? A_BLUE : "") + "-->" + reset + " " + file + "\n"
+        if str.Len(help) > 0:
+            out += "   " + green + "= " + tr("help") + ":" + reset + " " + help + "\n"
+        end
+        ret out
+    end
+    if uni:
+        out += spaces(nw + 2) + blue + "╭─[" + reset + " " + loc + " " + blue + "]" + reset + "\n"
+    else:
+        out += " " + (color ? A_BLUE : "") + "-->" + reset + " " + loc + "\n"
+    end
     if line > 0:
-        out += gut + "\n"
-        mut line_buf := ""
-        if str.Len(src_text) > 0:
-            line_buf = get_src_line(src_text, src_len, line)
-        end
-        mut ex := expand_line(line_buf)
-        mut vis_s := 0
-        mut vis_w := 1
-        if str.Len(src_text) > 0 and col > 0:
-            span_visuals(line_buf, col, length, vis_s, vis_w)
-        end
-        mut off := vis_s
-        mut w := vis_w
-        ex = window_line(ex, vis_s, vis_w, g_term_cols - nw - 5, "…", 1, off, w)
-        ns := str.FromInt(line as i64)
-        out += " " + blue + spaces(nw - str.Len(ns)) + ns + " │" + reset + " " + ex + "\n"
-        if str.Len(src_text) > 0 and col > 0:
-            mid := w / 2
-            mut ul := "─".Repeat(w)
-            if str.Len(label) > 0:
-                ul = "─".Repeat(mid) + "┬" + "─".Repeat(w - mid - 1)
+        out += blank + "\n"
+        mut i := 0
+        mut prev := 0
+        until i < items.Len():
+            ln := items.Get(i).line
+            mut j := i
+            until j < items.Len() and items.Get(j).line == ln:
+                j++
             end
-            out += gut + " " + lc + spaces(off) + ul + reset + "\n"
-            if str.Len(label) > 0:
-                out += gut + " " + lc + spaces(off + mid) + "╰─── " + label +
-                    reset + "\n"
+            if prev > 0 and ln - prev == 2:
+                mid := get_src_line(src_text, src_len, prev + 1)
+                out += row_head(uni, nw, prev + 1, color) + " " + expand_line(mid) + "\n"
+            else prev > 0 and ln - prev > 2:
+                out += uni ? spaces(nw + 2) + blue + "⋮" + reset + "\n" : "..." + "\n"
             end
+            line_buf := get_src_line(src_text, src_len, ln)
+            mut ex := expand_line(line_buf)
+            mut marks := Vector {} as Vector<Mk>
+            mut k := i
+            until k < j:
+                lb := items.Get(k)
+                mut m := Mk {}
+                m.text = lb.text
+                m.primary = lb.primary
+                if lb.col > 0:
+                    mut ln2 := lb.length
+                    if ln2 == -2:
+                        paren := str.IndexFrom(line_buf, "(", lb.col - 1)
+                        ln2 = (paren > 0 ? paren : trimmed_len(line_buf)) - (lb.col - 1)
+                    else ln2 < 0:
+                        ln2 = trimmed_len(line_buf) - (lb.col - 1)
+                    end
+                    span_visuals(line_buf, lb.col, ln2, m.vs, m.vw)
+                    marks.Push(m)
+                end
+                k++
+            end
+            if marks.Len() == 1:
+                mut m0 := marks.Get(0)
+                mut off := m0.vs
+                mut w := m0.vw
+                ex = window_line(
+                    ex,
+                    m0.vs,
+                    m0.vw,
+                    g_term_cols - nw - 5,
+                    uni ? "…" : "...",
+                    uni ? 1 : 3,
+                    off,
+                    w
+                )
+                m0.vs = off
+                m0.vw = w
+                marks.Set(0, m0)
+            end
+            out += row_head(uni, nw, ln, color) + " " + ex + "\n"
+            if marks.Len() > 0:
+                inl := not uni
+                underline := mk_underline(uni, color, lc, marks, inl)
+                out += row_head(uni, nw, 0, color) + " " + underline + "\n"
+                out += mk_connectors(uni, color, lc, marks, row_head(uni, nw, 0, color), inl)
+            else ln == line:
+                out += row_head(uni, nw, 0, color) + " \n"
+            end
+            marks.Free()
+            prev = ln
+            i = j
         end
     end
+    items.Free()
 
     hw := visual_col(tr("help"), str.Len(tr("help")))
     mut notes := ""
+    if uni:
+        if str.Len(help) > 0:
+            shown := str.Replace(help, "\n", "\n" + blank + " " + spaces(hw + 2))
+            notes += blank + " " + green + tr("help") + ":" + reset + " " + shown + "\n"
+        end
+        if str.Len(fixes) > 0:
+            each t in str.Split(fixes, "\n"):
+                notes += blank + " " + green + tr("fix") + ":" + reset + " " + t + "\n"
+            end
+        end
+        if str.Len(notes) > 0:
+            out += blank + "\n" + notes
+        end
+        ret out + blue + "─".Repeat(nw + 2) + "╯" + reset + "\n"
+    end
+    if line > 0:
+        out += blank + "\n"
+    end
     if str.Len(help) > 0:
-        shown := str.Replace(help, "\n", "\n" + gut + " " + spaces(hw + 2))
-        notes += gut + " " + green + tr("help") + ":" + reset + " " + shown + "\n"
+        shown := str.Replace(help, "\n", "\n" + spaces(nw + 4))
+        out += spaces(nw) + " " + green + "= " + tr("help") + ":" + reset + " " + shown + "\n"
     end
     if str.Len(fixes) > 0:
         each t in str.Split(fixes, "\n"):
-            notes += gut + " " + green + tr("fix") + ":" + reset + " " + t + "\n"
+            out += spaces(nw) + " " + green + "= " + tr("fix") + ":" + reset + " " + t + "\n"
         end
     end
-    if str.Len(notes) > 0:
-        out += gut + "\n" + notes
-    end
-    ret out + blue + "─".Repeat(nw + 2) + "╯" + reset + "\n"
+    ret out
 end
 
 func render_rust(
@@ -744,6 +1011,7 @@ func render_rust(
     help: str,
     color: bool,
     label: str,
+    extra: Vector<Label>,
     fixes: str
 ): str:
     ch := Chars()
@@ -752,83 +1020,24 @@ func render_rust(
             level, code, is_error, file, line, col, src_text, src_len, body, help, color, fixes
         )
     end
-    if ch == CH_UNICODE:
-        ret render_box(
-            level,
-            code,
-            is_error,
-            file,
-            line,
-            col,
-            length,
-            src_text,
-            src_len,
-            body,
-            help,
-            color,
-            label,
-            fixes
-        )
-    end
-    lc := color ? level_color(level) : ""
-    reset := color ? A_RESET : ""
-    blue := color ? A_BLUE : ""
-    green := color ? A_GREEN : ""
-
-    mut out := headline(level, code, is_error, body, color)
-    if str.Len(file) == 0:
-        ret out
-    end
-
-    if line <= 0:
-        out += " " + blue + "-->" + reset + " " + file + "\n"
-        if str.Len(help) > 0:
-            out += "   " + green + "= " + tr("help") + ":" + reset + " " + help + "\n"
-        end
-        ret out
-    end
-    out += " " + blue + "-->" + reset + " " + file + ":" + line + ":" + char_col(
-        src_text, src_len, line, col
-    ) + "\n"
-
-    nw := num_width_for(line)
-    has_src := str.Len(src_text) > 0
-
-    out += gutter_str(0, nw, color) + "\n"
-
-    mut line_buf := ""
-    if has_src:
-        line_buf = get_src_line(src_text, src_len, line)
-    end
-    mut ex := expand_line(line_buf)
-    mut vis_s := 0
-    mut vis_w := 1
-    if has_src and col > 0:
-        span_visuals(line_buf, col, length, vis_s, vis_w)
-    end
-    mut off := vis_s
-    mut w := vis_w
-    ex = window_line(ex, vis_s, vis_w, g_term_cols - nw - 4, "...", 3, off, w)
-    out += gutter_str(line, nw, color) + " " + ex + "\n"
-
-    out += gutter_str(0, nw, color) + " "
-    if has_src and col > 0:
-        out += lc + spaces(off) + "^".Repeat(w) + reset
-    end
-    out += "\n"
-
-    out += gutter_str(0, nw, color) + "\n"
-
-    if str.Len(help) > 0:
-        shown := str.Replace(help, "\n", "\n" + spaces(nw + 4))
-        out += spaces(nw) + " " + green + "= " + tr("help") + ":" + reset + " " + shown + "\n"
-    end
-    if str.Len(fixes) > 0:
-        each t in str.Split(fixes, "\n"):
-            out += spaces(nw) + " " + green + "= " + tr("fix") + ":" + reset + " " + t + "\n"
-        end
-    end
-    ret out
+    ret render_report(
+        ch == CH_UNICODE,
+        level,
+        code,
+        is_error,
+        file,
+        line,
+        col,
+        length,
+        src_text,
+        src_len,
+        body,
+        help,
+        color,
+        label,
+        extra,
+        fixes
+    )
 end
 
 pub func StyleFromString(s: str, out &: int): bool:
@@ -971,7 +1180,8 @@ pub func RenderAt(
         format,
         color,
         "",
-        ""
+        "",
+        Vector {} as Vector<Label>
     )
 end
 
@@ -991,7 +1201,8 @@ pub func RenderAtX(
     format: DiagFormat,
     color: bool,
     label: str,
-    fixes: str
+    fixes: str,
+    extra: Vector<Label>
 ): str:
     mut lvl := level
     if str.Len(lvl) == 0:
@@ -1053,8 +1264,28 @@ pub func RenderAtX(
         chelp,
         color,
         clean_text(label),
+        extra,
         clean_text(fixes)
     )
+end
+
+pub func CodeLabel(code: int): str:
+    if code == 1:
+        ret tr("not found in this scope")
+    end
+    if code == 2:
+        ret tr("type mismatch")
+    end
+    if code == 13:
+        ret tr("cannot be reassigned")
+    end
+    if code == 59:
+        ret tr("never used")
+    end
+    if code == 69:
+        ret tr("never mutated")
+    end
+    ret ""
 end
 
 pub func CleanText(s: str): str:
@@ -1142,7 +1373,21 @@ pub func RenderRust(
     color: bool
 ): str:
     ret render_rust(
-        level, code, is_error, file, line, col, length, src_text, src_len, body, help, color, "", ""
+        level,
+        code,
+        is_error,
+        file,
+        line,
+        col,
+        length,
+        src_text,
+        src_len,
+        body,
+        help,
+        color,
+        "",
+        Vector {} as Vector<Label>,
+        ""
     )
 end
 

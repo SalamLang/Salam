@@ -4,10 +4,10 @@ Errors and warnings carry a code (`E001`, `W147`), a message, the source line
 and an underline of the exact span. Three things decide how they look: the
 style, the format and the character set.
 
-| Axis | Flag | Values |
-| --- | --- | --- |
-| style | `--error-style=` | `rust` (default), `gcc`, `clang` |
-| format | `--error-format=` | `human` (default), `json`, `xml` |
+| Axis          | Flag               | Values                                        |
+| ------------- | ------------------ | --------------------------------------------- |
+| style         | `--error-style=`   | `rust` (default), `gcc`, `clang`              |
+| format        | `--error-format=`  | `human` (default), `json`, `xml`              |
 | character set | `--error-charset=` | `auto` (default), `unicode`, `ascii`, `plain` |
 
 The character set only changes the `rust` style. `gcc`, `clang`, `json` and
@@ -44,6 +44,52 @@ error[E001]: unknown identifier 'oops_name'
 `plain` is one line per diagnostic, `file:line:col: error[E001]: message`,
 followed by indented `help:` and `fix:` lines. It has no snippet and no
 drawing characters.
+
+## Labels
+
+A label is a short note attached to a piece of the source. The main one sits
+under the underline and says what is wrong right there; secondary labels point
+at related code, even on other lines, such as the function a call does not
+match.
+
+```
+error[E012]: 'add' expects 2 arguments, got 1
+   ╭─[ calls.salam:6:10 ]
+   │
+ 1 │ func add(a: int, b: int): int:
+   │ ────┬───
+   │     ╰─── defined here
+   ⋮
+ 6 │     x := add(1)
+   │          ─┬─
+   │           ╰─── wrong number of arguments
+───╯
+```
+
+The ASCII form puts the label of the last mark on a line right after it and
+uses `|` and `+--` for the others:
+
+```
+error[E012]: 'add' expects 2 arguments, got 1
+ --> calls.salam:6:10
+  |
+1 | func add(a: int, b: int): int:
+  | -------- defined here
+...
+6 |     x := add(1)
+  |          ^^^ wrong number of arguments
+  |
+```
+
+A span that covers several lines (an incomplete `match`, a block that is
+never closed) is drawn as its first line and its last line with the lines in
+between left out, marked `⋮` (or `...`).
+
+Diagnostics that have a label today: unknown identifier, unknown function,
+a package that is not imported, a type mismatch in an assignment or
+declaration, a wrong argument count, a reassigned constant, an unused or
+never mutated variable, a non-exhaustive `match`, and a block with no `end`.
+The `plain` set and the `json` and `xml` formats do not carry labels.
 
 ## Picking one
 

@@ -69,6 +69,12 @@ Because a slice points at the caller's data, a function that changes elements of
 
 A function that returns a slice must not return one that points into its own local array, since that array is gone once the function returns; the compiler rejects it (E012).
 
+## Slices of vectors and strings {#copy-slices}
+
+`v[a:b]` also works on a `Vector` and on a `str`, but there it makes a new value: a copy of the elements from `a` up to `b`, or a new string of those bytes, so later changes to the vector do not show in the slice. Like `Substr`, a string slice counts bytes. A bound outside `0..len`, or a start above the end, is the compile error E168 when the numbers are written in the code and a runtime stop otherwise.
+
+{{example.slice-copy}}
+
 ## Index errors {#bounds}
 
 Reading or writing past the end of an array is always a mistake, and Salam catches it. When the index is a constant, the build stops: `a[3]` on a three element array gives "index 3 is out of bounds for an array of length 3" (E168). When the index is only known at runtime, the program stops with "array index 5 out of bounds \[0,3)" instead of reading memory that is not part of the array.

@@ -64,6 +64,12 @@ A function type can be the element type of a `Vector`, so a list of steps can be
 
 {{example.lambda-pipeline}}
 
+## Leaving out the parameter types {#infer}
+
+When the call already fixes the type, a lambda does not have to repeat it: `apply((x): ret x * 2 end, 3)` works when `apply` takes a `func (int) int`. For a generic function the earlier arguments decide, so in `map(nums, (n): ret n * n end)` the type of `n` is the element type of `nums`. It works when every parameter is left out; write `(x: int)` anywhere else, and where nothing fixes the type the compiler names the parameter it could not type.
+
+{{example.lambda-infer}}
+
 ## Rules of thumb {#rules}
 
 - Use a lambda for a short piece of behaviour that belongs to one call; give it a name with `func` once it grows or is needed in several places.

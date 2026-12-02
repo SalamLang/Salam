@@ -51,6 +51,12 @@ When the parts deserve names that callers will read often, a small struct is sti
 
 {{example.fn-results}}
 
+## Taking values apart {#destructure}
+
+The same `:=` that takes a tuple apart also takes a struct apart, and the parts can nest. `Point { x, y } := p` declares `x` and `y` from the fields of the same names, `Point { x = px } := p` gives a field a different name, and `name, (a, b) := describe()` splits a tuple whose second part is itself a tuple. Put `mut` in front of a name you will change later, and use `_` for a part you do not need.
+
+{{example.fn-destructure}}
+
 ## Recursion {#recursion}
 
 A function may call itself. Each call gets its own copy of the parameters, and a recursive function always needs a base case, a condition where it returns without calling itself again. Here that is `n < 2`.

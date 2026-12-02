@@ -142,6 +142,29 @@ writes one tab-separated line per file: status (`pass`/`fail`/`skip`/`nomatch`/
 scripts that need a summary without parsing text. A single-file run (`--one`)
 writes the same information in the older three-line form instead.
 
+## Backend conformance
+
+`tests/conformance/` holds small programs for the core semantics (integers,
+strings, structs, vectors, maps, closures, switch and match, errors, generics,
+interfaces, threads, channels). The output of each one is written at the top
+as `// EXPECT: line` comments, one per output line, in order.
+
+```sh
+sh tools/ci/conformance.sh                     # every backend this machine has
+sh tools/ci/conformance.sh --backends "native c" recursion
+sh tools/ci/conformance.sh --update native     # rewrite the EXPECT lines
+```
+
+The runner builds and runs each program on native, c, llvm, vm, tree and js
+and diffs the output with the expected lines. A backend that is not available
+(a compiler without llvm, no node) is skipped. Differences that are understood
+and accepted live in `tests/conformance/known-differences.txt`, one
+`program backend reason` per line; `--strict` also fails when a listed
+difference has started to pass, so the list is removed from as bugs are fixed.
+The `Conformance` workflow runs it nightly on main with a compiler built from
+the checkout. `salam test tests/conformance` runs the same programs on the
+default backend.
+
 ## Checking the formatter
 
 `sh compiler/tools/bash/fmt-idempotent.sh <salam> tests examples` copies every

@@ -238,7 +238,8 @@ else x == 0:  println "zero"          // "else <cond>" is else-if
 else:  println "negative"
 end
 
-until i < n:  i++  end               // loops WHILE the condition holds - "while" doesn't exist, see box below
+until i < n:  i++  end               // loops WHILE the condition holds, see box below
+while i < n:  i++  end               // the same loop: "while" is an alias of "until"
 repeat 3:  println "hi"  end          // do 3 times
 repeat n in i:  println i  end        // i = 0 .. n-1 ("in" binds the index)
 repeat 1 to 5:  ...  end              // 1..5 inclusive
@@ -252,23 +253,25 @@ each i, b in s.Bytes():  println b  end // the bytes of a str: b is a char, i th
 // break: exit the innermost loop (or switch, see below); break N: exit N levels;  continue: next iteration
 ```
 
-> ### ⚠ `until` is Salam's only loop-while keyword. There is no `while`.
+> ### ⚠ `until C:` and `while C:` are the same loop and both run while `C` is true.
 >
-> `while` does not exist in Salam; `until` is the sole spelling, and it
-> **runs its body while `C` is true**, stopping when `C` becomes false. Read
+> `while C:` is an alias of `until C:` (Persian `مادام`, next to `تا`; `while` is a
+> soft word, a name everywhere except at the start of a loop line). Both
+> **run their body while `C` is true**, stopping when `C` becomes false. Read
 > `until C:` as "loop while C" - not as "loop until C happens" and not as a
-> do-until - which is the single most common porting mistake. (Persian's `تا`
+> do-until - which is the single most common porting mistake, and the reason
+> `while` is the spelling to prefer when porting. (Persian's `تا`
 > already reads correctly as "while".) When porting a loop from C/Python/JS/Go,
 > **copy the condition verbatim**:
 >
 > | source loop              | Salam                                    | NOT                                                 |
 > | ------------------------ | ---------------------------------------- | --------------------------------------------------- |
-> | `while (v != 0)`         | `until v != 0:`                          | ~~`until v == 0:`~~                                 |
-> | `while (i < n)`          | `until i < n:`                           | ~~`until i >= n:`~~                                 |
-> | `while (v)` (truthy int) | `until v != 0:`                          | ~~`until v:`~~ (no truthiness; needs a real `bool`) |
-> | `while (p)` (pointer)    | `until p != null:`                       | ~~`until p == null:`~~                              |
-> | `for (;;)`               | `until true:` + `break`                  |                                                     |
-> | `do { B } while (c);`    | `until true: B  if not c: break end end` |                                                     |
+> | `while (v != 0)`         | `while v != 0:` (or `until v != 0:`)     | ~~`until v == 0:`~~                                 |
+> | `while (i < n)`          | `while i < n:` (or `until i < n:`)       | ~~`until i >= n:`~~                                 |
+> | `while (v)` (truthy int) | `while v != 0:`                          | ~~`until v:`~~ (no truthiness; needs a real `bool`) |
+> | `while (p)` (pointer)    | `while p != null:`                       | ~~`until p == null:`~~                              |
+> | `for (;;)`               | `while true:` + `break`                  |                                                     |
+> | `do { B } while (c);`    | `while true: B  if not c: break end end` |                                                     |
 >
 > **An inverted `until` fails silently.** `until v == 0:` with a nonzero `v`
 > runs **zero times** and produces no error, so the function just returns its
@@ -428,7 +431,7 @@ x, y = y, x                   // assign several targets at once (swap)
 - There is no implicit spreading: `f(g())` passes one tuple argument, never
   several. Destructure first.
 - `match` takes tuple patterns: literals test, names bind, `_` ignores, and
-  a guard may follow. Nested tuple patterns are not supported.
+  a guard may follow. A pattern may nest: `(1, (x, 2))`.
 
   ```salam
   ret match p:
@@ -439,10 +442,37 @@ x, y = y, x                   // assign several targets at once (swap)
   end
   ```
 
+- Destructuring nests: `a, (b, c) := t`, `(p, q), (r, s) := pairs`, with `_` and
+  `mut` allowed at any depth. A group needs at least 2 names.
 - Under the hood a tuple is the generic struct `Tuple2` ... `Tuple8` from
   `core` (fields `f0`, `f1`, ...), so it copies like a struct and every backend
   handles it as one.
 
+**Struct destructuring** takes named fields out of a struct value. The type
+name is optional; a field is renamed with `field = name`; fields you do not list
+are ignored; the value is evaluated once:
+
+```salam
+P { x, y } := p                    // x := p.x, y := p.y
+P { y = height } := p              // rename: height := p.y
+{ mut x, y } := p                  // no type name: the type comes from the value
+Person { name, home = { x, y } } := person   // nest with { ... } or ( ... ) for a tuple field
+```
+
+The name must match the value's struct (E075), and the value must be a struct
+(E076). Listed fields need `pub` outside their package, as for `p.x`.
+
+**Ranges are values.** `a to b` builds a `Range<T>` (Persian `بازه<T>`) with
+integer bounds of one type; it counts from `a` to `b` inclusive and counts down
+when `b` is smaller, exactly like `repeat a to b in i`. It is a plain value
+(`r.lo`, `r.hi`, `r.Contains(x)`) that `each` walks:
+
+```salam
+r := 1 to 5
+each i in r:  println i  end           // 1 2 3 4 5
+each i in 0 to n - 1:  ...  end        // a range can be written in place
+func total(r: Range<int>): int: ...    // and passed around
+```
 
 Inside a `repeat` header and a `switch` label, `to` keeps its old meaning.
 `each i, x in r` is an error: a range has no index.
@@ -1227,6 +1257,7 @@ not the libraries.
   offers (`fs.ReadAllBytes`, `crypto.Sha256Bytes`, `tcp.ReadBytes`,
   `aws.S3GetBytes`, `Message.data`).
 - Overflow helpers in `math` (no optional types): `CheckedAdd(a, b, out)` returns `false` instead of overflowing and sets `out` only when the result fits (`CheckedSub`, `CheckedMul` likewise); `WrappingAdd/Sub/Mul` wrap; `SaturatingAdd/Sub/Mul` clamp to the `i64` range.
+- A runtime panic in a development build names the place: `salam: array index 5 out of bounds [0,3) at main.salam:7`, `runtime error: division by zero at main.salam:4`, `salam panic: Vector.pop: empty at main.salam:6`, `salam panic: no match arm matched at main.salam:5`. The path is relative to the folder you run in. A `--release` build keeps the short messages.
 - Almost nothing panics. Failure is an empty string, `0`, `-1`, `false`, an
   empty vector, a `0x0` matrix or an `err &:` out-parameter, so check the
   result: a missing file, an unknown JSON key and a server that refused a
@@ -2115,9 +2146,10 @@ Salam's semantic checker is strict. These are the rules that most often turn a
 naive port into compile errors (each corresponds to a case in
 `tests/en/errors/`):
 
-1. **`until <cond>` loops WHILE the condition is true; there is no `while`.**
-   `until i < n:` iterates for `i` from small to `n`; the C `while (v != 0)` is
-   `until v != 0:`, **not** `until v == 0:`. This is the single most common
+1. **`until <cond>` loops WHILE the condition is true, and `while <cond>` is the
+   same loop.** `until i < n:` iterates for `i` from small to `n`; the C
+   `while (v != 0)` is `while v != 0:` (or `until v != 0:`), **not**
+   `until v == 0:`. This is the single most common
    porting mistake, and it is _silent_: an inverted condition runs the body
    zero times with no diagnostic (only a literal `until false:` is caught, as
    `E068`). See the box in §2.
@@ -2975,7 +3007,9 @@ Build for the web: `salam build page.salam --platform=web` → `page.html` + `pa
 HTML with merged `style.css`/`script.js`. Run natively:
 `salam run page.salam --ui=native`.
 
-**Commands per target** (all verified against `salam --help`):
+`salam --help` prints a short command list, `salam help <command>` the options of one command and `salam help all` everything.
+
+**Commands per target** (all verified against `salam help all`):
 
 | target  | command                                                                                                                                                                                                                    |
 | ------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -3201,6 +3235,8 @@ salam deps                                  # after a clone: download what salam
 salam deps sums                             # module@version sum lines for registry/sums.txt
 salam search words                          # std library + registry/index.toml
 salam test                                  # runs every *_test.salam and *.test.salam (parallel)
+salam test --bench                          # runs bench_ functions (Persian: محک) and prints ns/op
+salam test --cover [--cover-out=f.lcov]     # statement line coverage of the files a test file includes
 salam install github.com/owner/tool         # build its main.salam into ~/.salam/bin; salam uninstall
 ```
 
@@ -3516,6 +3552,7 @@ course at **<https://www.salamlang.ir/learn/>** (§19 maps its lessons).
 | `func`              | `تابع`              | `ret`                     | `برگشت`                       |
 | `if`                | `اگر`               | `else`                    | `وگرنه`                       |
 | `until` (while)     | `تا`                | `repeat`                  | `تکرار`                       |
+| `while` (alias)     | `مادام`             |                           |                               |
 | `to` (in repeat)    | `تا`                | `by` (step)               | `هر`                          |
 | `each`              | `هر`                | `in`                      | `در`                          |
 | `match`             | `همخوان`            | `switch`                  | `ترابرد`                      |

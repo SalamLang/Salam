@@ -198,6 +198,7 @@ Notes.
 - A typed declaration of a variable (`x: int = 1`) was removed. `name: Type = value` exists only for struct fields and parameters (a parameter has no `=` value in a declaration that is a method of an interface).
 - A parameter without a type makes a top-level function generic (each such parameter gets its own type parameter). Methods and interface parameters must be typed.
 - `&` after a parameter name marks it a reference parameter: `func bump(c &: Counter)`.
+- A type parameter bound is an interface name or one of the built-in constraints `Ordered`, `Numeric`, `Equatable` and `Hashable` (Persian `مرتب`, `عددی`, `برابرپذیر`, `هش‌پذیر`). `Ordered` accepts numbers, `str` and `char`; `Numeric` numbers; `Equatable` numbers, `str`, `char`, `bool` and enums; `Hashable` integers, `str`, `char`, `bool` and enums. A type that does not satisfy one is E002.
 - A `const` name is one word. A top-level `const` must be computable at compile time (E167).
 - A function with no `":" Type` has no result. `main` returns the exit code, `0` when it has no `ret`.
 - A struct field and a method need `pub` to be used from another package. `this` is the receiver. A method that changes `this` is written `mut func`.

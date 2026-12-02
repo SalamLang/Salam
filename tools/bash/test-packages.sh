@@ -212,6 +212,21 @@ check "a sum that differs from the published one is refused" "$(has 'published i
 run "$salam" add github.com/fixture/dep@v1.0.0
 run "$salam" deps sums
 check "deps sums prints the lines to publish" "$(grep -q '^github.com/fixture/dep@v1.0.0 sha256:[0-9a-f]\{64\}$' "$work/last.log" && echo 0 || echo 1)"
+run "$salam" deps audit
+audit_warn=1
+if has 'has no checksum in the Salam registry list' "$work/last.log" && has '1 package(s) checked, 0 problem(s), 1 warning(s)' "$work/last.log"; then
+    audit_warn=0
+fi
+check "audit warns about a package missing from the registry list" "$audit_warn"
+run "$salam" deps audit --error-lang=fa
+check "audit speaks Persian with --error-lang=fa" "$(grep -q 'بازرسی' "$work/last.log" && echo 0 || echo 1)"
+"$salam" deps sums | tr -d '\r' >"$work/sums.txt"
+run "$salam" deps audit
+check "audit verifies a package whose checksum is published" "$(has 'is verified' "$work/last.log" && has '0 problem(s), 0 warning(s)' "$work/last.log" && echo 0 || echo 1)"
+echo "// tampered" >>"$SALAM_PKG/github.com/fixture/dep@v1.0.0/dep.salam"
+run "$salam" deps audit
+audit_rc=$?
+check "audit fails when a locked package changed" "$(has 'changed after it was locked' "$work/last.log" && [ "$audit_rc" = 1 ] && echo 0 || echo 1)"
 cd "$work" || exit 1
 
 run "$salam" deps clean

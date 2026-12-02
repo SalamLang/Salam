@@ -3190,6 +3190,7 @@ salam update [pkg] / salam update pkg@latest   # newest release, same major / ac
 salam remove github.com/owner/repo
 salam deps                                  # after a clone: download what salam.lock lists, verify sums
 salam deps sums                             # module@version sum lines for registry/sums.txt
+salam deps audit                            # re-check the lock against disk and the registry list; exit 1 on a problem
 salam search words                          # std library + registry/index.toml
 salam test                                  # runs every *_test.salam and *.test.salam (parallel)
 salam install github.com/owner/tool         # build its main.salam into ~/.salam/bin; salam uninstall

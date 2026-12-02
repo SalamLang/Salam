@@ -8,6 +8,8 @@ functions/methods must follow this rule.
 Checked by `tools/salam/check-naming.salam` and its baseline
 `tools/salam/std-naming-baseline.txt` (CI: Public naming standard).
 
+The Persian and English term for every keyword, type and built-in method is in [../GLOSSARY_FA_EN.md](../GLOSSARY_FA_EN.md).
+
 ## No spaces in English names (E234)
 
 A name in an English file is one word: `parse_port`, or `ParsePort` for a

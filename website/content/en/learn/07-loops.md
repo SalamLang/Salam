@@ -32,19 +32,15 @@ If the start can fall below the end, guard the loop with an `if`, as `safe_count
 
 `a to b` is a value too, not only a loop header. `r := 3 to 7` makes a `Range<T>` with the fields `lo` and `hi` and the method `Contains`, and `each i in 1 to 5:` walks it. Both ends are included, and a range whose end is below its start counts down, the same way `repeat a to b` does.
 
-`repeat a downto b` is the explicit way to count down: it only counts down, so it runs zero times when `a` is below `b`. That makes it the safe form when the end is computed, because `repeat 0 to n - 1` quietly counts down when `n` is 0.
+When the end is computed, `repeat 0 to n - 1` quietly counts down when `n` is 0. Count with `repeat n in i:` instead, which runs `n` times and never backwards.
 
 {{example.loop-range-value}}
 
 ## The until loop {#until}
 
-`until condition:` repeats **for as long as the condition holds**, and stops once it becomes false. It is the loop other languages call `while`, and `while` is accepted as another spelling of `until` (in Persian `مادام`), so use whichever reads better; the rest of this lesson says `until`. So write the condition the way you want the loop to carry on: `until n != 0` keeps going while `n` is not zero. Reach for `until` when you do not know in advance how many turns are needed.
+`until condition:` repeats **for as long as the condition holds**, and stops once it becomes false. It is the loop other languages call `while`; Salam has no `while` keyword. So write the condition the way you want the loop to carry on: `until n != 0` keeps going while `n` is not zero. Reach for `until` when you do not know in advance how many turns are needed.
 
 {{example.loop-until}}
-
-The same loop with the word `while`:
-
-{{example.loop-while}}
 
 The condition is checked before every turn, including the first. That is why `digit_sum(0)` gives 0: the body never runs. It is also why an inverted condition is dangerous. Write `until n == 0` by mistake and the loop runs zero times, with no error at all. When a loop seems to do nothing, check which way round its condition is before anything else.
 

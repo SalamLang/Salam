@@ -25,11 +25,11 @@ Most of Salam can be read on the first day by someone who knows Python, Go or Ja
 | JavaScript `x => x * 2`       | `(x: i32): ret x * 2 end`                              |
 | Exceptions or `error` returns | `throw`, `try f()` and `try:` ... `catch e:` ... `end` |
 
-There are no braces, no semicolons (a `;` is an error), no `for`, and `while` is only a second spelling of `until`. The [language reference](https://github.com/SalamLang/Salam/blob/main/docs/LANGUAGE_SPEC.md) has the full grammar; the rest of this page is about behaviour.
+There are no braces, no semicolons (a `;` is an error), no `while` and no `for`. The [language reference](https://github.com/SalamLang/Salam/blob/main/docs/LANGUAGE_SPEC.md) has the full grammar; the rest of this page is about behaviour.
 
 ## 1. until is while {#until}
 
-`until` reads like "until the condition is true", and it does the opposite: **it repeats while the condition is true.** `while` is accepted as another spelling of `until` (in releases after 0.7.4), so a loop copied from another language keeps its `while` and its condition unchanged; code written before that, and most existing code, says `until`.
+`until` reads like "until the condition is true", and it does the opposite: **it repeats while the condition is true.** There is no `while` keyword, so `until` is the only conditional loop. Copy the condition from a `while` loop unchanged.
 
 ```salam
 func main:

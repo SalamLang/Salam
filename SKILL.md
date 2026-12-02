@@ -237,9 +237,7 @@ builds; most are always on, a few are opt-in with `salam check --lint=NAME`.
   Switch).
 - **W332**: `repeat 0 to n - 1` counts down when `n` is 0 (`repeat a to b` runs
   backwards when `b` is below `a`), and the end is not a constant. Count with
-  `repeat n in i:`, guard the loop, or write `repeat a downto b` (Persian
-  `تکرار a نزولی b`), which only counts down and runs zero times when `a` is
-  below `b`. A loop whose body uses its counter as an array index is left to W147 to W158.
+  `repeat n in i:` or guard the loop with an `if`. A loop whose body uses its counter as an array index is left to W147 to W158.
 - **W333**: a `pub` function, field or global of a package uses a private type
   of that package in its signature or type. Other packages receive values of
   that type but cannot name it: mark the type `pub`, or keep it out of the
@@ -290,8 +288,7 @@ else x == 0:  println "zero"          // "else <cond>" is else-if
 else:  println "negative"
 end
 
-until i < n:  i++  end               // loops WHILE the condition holds, see box below
-while i < n:  i++  end               // the same loop: "while" is an alias of "until"
+until i < n:  i++  end               // loops WHILE the condition holds - "while" doesn't exist, see box below
 repeat 3:  println "hi"  end          // do 3 times
 repeat n in i:  println i  end        // i = 0 .. n-1 ("in" binds the index)
 repeat 1 to 5:  ...  end              // 1..5 inclusive
@@ -305,25 +302,23 @@ each i, b in s.Bytes():  println b  end // the bytes of a str: b is a char, i th
 // break: exit the innermost loop (or switch, see below); break N: exit N levels;  continue: next iteration
 ```
 
-> ### ⚠ `until C:` and `while C:` are the same loop and both run while `C` is true.
+> ### ⚠ `until` is Salam's only loop-while keyword. There is no `while`.
 >
-> `while C:` is an alias of `until C:` (Persian `مادام`, next to `تا`; `while` is a
-> soft word, a name everywhere except at the start of a loop line). Both
-> **run their body while `C` is true**, stopping when `C` becomes false. Read
+> `while` does not exist in Salam; `until` is the sole spelling, and it
+> **runs its body while `C` is true**, stopping when `C` becomes false. Read
 > `until C:` as "loop while C" - not as "loop until C happens" and not as a
-> do-until - which is the single most common porting mistake, and the reason
-> `while` is the spelling to prefer when porting. (Persian's `تا`
+> do-until - which is the single most common porting mistake. (Persian's `تا`
 > already reads correctly as "while".) When porting a loop from C/Python/JS/Go,
 > **copy the condition verbatim**:
 >
 > | source loop              | Salam                                    | NOT                                                 |
 > | ------------------------ | ---------------------------------------- | --------------------------------------------------- |
-> | `while (v != 0)`         | `while v != 0:` (or `until v != 0:`)     | ~~`until v == 0:`~~                                 |
-> | `while (i < n)`          | `while i < n:` (or `until i < n:`)       | ~~`until i >= n:`~~                                 |
-> | `while (v)` (truthy int) | `while v != 0:`                          | ~~`until v:`~~ (no truthiness; needs a real `bool`) |
-> | `while (p)` (pointer)    | `while p != null:`                       | ~~`until p == null:`~~                              |
-> | `for (;;)`               | `while true:` + `break`                  |                                                     |
-> | `do { B } while (c);`    | `while true: B  if not c: break end end` |                                                     |
+> | `while (v != 0)`         | `until v != 0:`                          | ~~`until v == 0:`~~                                 |
+> | `while (i < n)`          | `until i < n:`                           | ~~`until i >= n:`~~                                 |
+> | `while (v)` (truthy int) | `until v != 0:`                          | ~~`until v:`~~ (no truthiness; needs a real `bool`) |
+> | `while (p)` (pointer)    | `until p != null:`                       | ~~`until p == null:`~~                              |
+> | `for (;;)`               | `until true:` + `break`                  |                                                     |
+> | `do { B } while (c);`    | `until true: B  if not c: break end end` |                                                     |
 >
 > **An inverted `until` fails silently.** `until v == 0:` with a nonzero `v`
 > runs **zero times** and produces no error, so the function just returns its
@@ -2262,10 +2257,9 @@ Salam's semantic checker is strict. These are the rules that most often turn a
 naive port into compile errors (each corresponds to a case in
 `tests/en/errors/`):
 
-1. **`until <cond>` loops WHILE the condition is true, and `while <cond>` is the
-   same loop.** `until i < n:` iterates for `i` from small to `n`; the C
-   `while (v != 0)` is `while v != 0:` (or `until v != 0:`), **not**
-   `until v == 0:`. This is the single most common
+1. **`until <cond>` loops WHILE the condition is true; there is no `while`.**
+   `until i < n:` iterates for `i` from small to `n`; the C `while (v != 0)` is
+   `until v != 0:`, **not** `until v == 0:`. This is the single most common
    porting mistake, and it is _silent_: an inverted condition runs the body
    zero times with no diagnostic (only a literal `until false:` is caught, as
    `E068`). See the box in §2.
@@ -2351,7 +2345,7 @@ General mapping that applies to all source languages:
 | enum / union                 | `enum` (C-like, or members with data: `Circle(r: f64)`) or `A or B or …`                   |
 | module / package / import    | `package name` + `import pkg` (only `pub` exported)                                        |
 | free function                | top-level `func`; a bare name is its address (`i64`), `&fn` is a `void*`                   |
-| `while`                      | `while` or `until` (the same loop; it runs while the condition is true)                    |
+| `while`                      | **`until`** (no `while` keyword exists - same "loop while true" semantics)                 |
 | `switch` / `case`            | `switch`: bare labels, no `case`/`default`, C-style fallthrough (§2, §12.2)                |
 | `for i in range(n)`          | `repeat n in i:`                                                                           |
 | `for x in xs`                | `each x in xs:`                                                                            |
@@ -2486,7 +2480,7 @@ sync.Lock(lock)  /* critical section */  sync.Unlock(lock)
 sync.Wait(wg)  sync.Destroy(lock)  sync.DestroyWaitGroup(wg)
 ```
 
-`go work(x)` (Persian `برو کار(x)`; the main file imports `pool` by itself,
+`go work(x)` (Persian `برو کار(x)`; each spelling works only in a file of its own language, as do `spawn`, `use`, `operator` and `throws`; the main file imports `pool` by itself,
 other packages and included files still need `import pool`) runs the call as a
 task on a shared bounded pool; arguments are evaluated when `go` runs;
 `pool.GoWait()` waits. `pool.StartTask(p, 0, (): ret 42 end)` runs a task
@@ -3675,7 +3669,6 @@ course at **<https://www.salamlang.ir/learn/>** (§19 maps its lessons).
 | `func`              | `تابع`              | `ret`                     | `برگشت`                       |
 | `if`                | `اگر`               | `else`                    | `وگرنه`                       |
 | `until` (while)     | `تا`                | `repeat`                  | `تکرار`                       |
-| `while` (alias)     | `مادام`             |                           |                               |
 | `to` (in repeat)    | `تا`                | `by` (step)               | `هر`                          |
 | `each`              | `هر`                | `in`                      | `در`                          |
 | `match`             | `همخوان`            | `switch`                  | `ترابرد`                      |

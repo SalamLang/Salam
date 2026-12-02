@@ -12,7 +12,11 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 - Slices of `str` and `Vector<T>`: `s[a:b]`, `s[a:]`, `s[:b]` and `s[:]` give a new `str` or a new `Vector<T>` (a shallow copy the caller frees). A `str` slice counts bytes, like `Substr`, which is unchanged. A start above the end is E168 for literals, and a bound outside `0..len` stops the program with a message that names the slice. Slices of arrays and `T[]` are still views.
 - Destructuring nests: `a, (b, c) := t` and `(p, q), (r, s) := pairs` take nested tuples apart, with `_` and `mut` at any depth, and a match arm may nest tuple patterns, as in `(1, (x, 2))`. A nested group needs at least 2 names.
 - Struct destructuring: `P { x, y } := p` declares `x` and `y` from the fields of `p`, `P { y = height } := p` renames one, and `{ x, y } := p` takes the struct type from the value. Fields can nest with `{ ... }` or `( ... )`. A type name that does not match the value is E075 and a value that is not a struct is E076.
-- `while cond:` is accepted as another spelling of `until cond:`, and so is `مادام شرط:` in Persian files. Both run their body while the condition is true. `while` stays an ordinary name everywhere except at the start of a loop line, so existing code that uses it as a variable keeps compiling. The old hint that rejected the foreign `while` is gone. `else if cond:` was already accepted as `else cond:`; it is now covered by tests and documented.
+
+### Changed
+
+- The soft words `go`, `spawn`, `use`, `operator`, `Self` and `throws`, and the link kinds, are read in the file's own language: `go` in an English file and `برو` in a Persian one. A foreign spelling used to be accepted by the parser in either file; it is now an ordinary name there, so it ends in the usual "words next to each other are read as one name" error.
+- After a syntax error inside a function, the compiler no longer piles on the errors that error causes: unused variable and parameter (E059, E062), a missing final `ret` (E071), unreachable or no-effect statements (E070, E110), mixed array elements (E056) and unknown names (E001) are not reported for that function, and unused functions and imports (E066) are not reported while a syntax error is open. Other functions are still checked in full, so a real error elsewhere still shows.
 
 ### Behaviour changes
 

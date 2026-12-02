@@ -86,6 +86,16 @@ String ownership in a native window:
   has been rendered. Other computed values that build a new string, such as a
   function call on its own, are still kept each time their region is rendered.
 
+Style lists in a native window:
+
+- Gradient, shadow, font, transition and track lists of computed styles are shared
+  through tables of 256 entries per kind. A list that does not fit, and every list
+  an animation builds for a frame, is freed once no computed style refers to it. The
+  sweep runs after a frame, when at least 512 such lists have piled up.
+- `Element.Style` keeps the lists of the style it returns for the rest of the
+  program, so the copy it gives out never dangles.
+- Font family text is kept once per distinct list of fonts.
+
 A web build follows a window in these cases:
 
 - A `details` or `dialog` element keeps the state the user or the code gave it

@@ -1,0 +1,549 @@
+package driver
+
+import io
+import os
+import str
+import conv
+import sort
+
+include lg "../logger.salam"
+include i18 "../i18n.salam"
+include co "../sal_core.salam"
+include src "../source.salam"
+include tok "../token.salam"
+include at "../ast.salam"
+include lp "../langpack.salam"
+include lx "../lexer/lexer.salam"
+include ps "../parser/parser.salam"
+include pth "../sal_path.salam"
+
+const kCoverMaxFiles := 400
+
+mut g_cov_paths := Vector {} as Vector<str>
+mut g_cov_lines := Vector {} as Vector<int>
+
+struct CoverScan:
+    pub offsets: Vector<int> = Vector {}
+    pub seen_lines: Vector<int> = Vector {}
+    pub includes: Vector<str> = Vector {}
+    pub has_testing: bool = false
+    pub last_import: int = -1
+    pub first_node: int = -1
+    pub pack: int = 0
+    pub else_word: str = ""
+end
+
+struct CoverFile:
+    pub path: str = ""
+    pub lines: Vector<int> = Vector {}
+    pub hits: Vector<int> = Vector {}
+end
+
+func cover_is_test_path(path: str): bool:
+    ret str.EndsWith(path, "_test.salam") or str.EndsWith(path, ".test.salam")
+end
+
+func cover_has_int(v: Vector<int>, n: int): bool:
+    each x in v:
+        if x == n:
+            ret true
+        end
+    end
+    ret false
+end
+
+func cover_is_word_byte(c: int): bool:
+    ret (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95 or c >= 128
+end
+
+func cover_starts_statement(text: str, ls: int, off: int, else_word: str): bool:
+    mut k := ls
+    until k < off and (co.ByteAt(text, k) == 32 or co.ByteAt(text, k) == 9):
+        k++
+    end
+    if k >= off:
+        ret true
+    end
+    mut j := k
+    until j < off and cover_is_word_byte(co.ByteAt(text, j)):
+        j++
+    end
+    if str.Equals(str.Substr(text, k, j - k), else_word):
+        ret false
+    end
+    until j < off:
+        c := co.ByteAt(text, j)
+        if c != 32 and c != 9:
+            ret false
+        end
+        j++
+    end
+    ret true
+end
+
+func cover_skip_func(n: at.Node): bool:
+    ret n.is_pure or n.is_server or n.is_extern
+end
+
+func cover_stmt(a &: at.Ast, text: str, sc &: CoverScan, cid: int):
+    c := at.Get(a, cid)
+    if c.synthetic:
+        ret
+    end
+    k := c.kind
+    if k == at.AST_FUNC_DEF or k == at.AST_STRUCT_DEF or k == at.AST_TYPE_ALIAS or
+        k == at.AST_CONST_DECL or k == at.AST_IMPORT or k == at.AST_ENUM_DEF or
+        k == at.AST_IMPL_DEF or k == at.AST_INTERFACE_DEF or k == at.AST_CASE or k == at.AST_BLOCK:
+        ret
+    end
+    off := c.begin_index as int
+    if off < 0 or off >= str.Len(text):
+        ret
+    end
+    ls := test_line_start(text, off)
+    if not cover_starts_statement(text, ls, off, sc.else_word):
+        ret
+    end
+    if cover_has_int(sc.seen_lines, ls):
+        ret
+    end
+    sc.seen_lines.Push(ls)
+    sc.offsets.Push(ls)
+end
+
+func cover_walk(a &: at.Ast, text: str, sc &: CoverScan, nid: int, depth: int):
+    if nid <= 0 or depth > 400:
+        ret
+    end
+    n := at.Get(a, nid)
+    k := n.kind
+    if k == at.AST_LAYOUT_BLOCK or k == at.AST_LAYOUT_ELEMENT or k == at.AST_LAYOUT_ATTR or
+        k == at.AST_LAYOUT_COMPONENT or k == at.AST_TYPE:
+        ret
+    end
+    if k == at.AST_FUNC_DEF and cover_skip_func(n):
+        ret
+    end
+    if k == at.AST_BLOCK and not n.synthetic:
+        each cid in n.list:
+            cover_stmt(a, text, sc, cid)
+        end
+    end
+    cover_walk(a, text, sc, n.a, depth + 1)
+    cover_walk(a, text, sc, n.b, depth + 1)
+    cover_walk(a, text, sc, n.c, depth + 1)
+    cover_walk(a, text, sc, n.d, depth + 1)
+    each cid2 in n.list:
+        cover_walk(a, text, sc, cid2, depth + 1)
+    end
+end
+
+func cover_emit_to(b &: str.StringBuilder, text: str, pos &: int, upto: int):
+    if upto > pos:
+        str.BufAppend(b, str.Substr(text, pos, upto - pos))
+        pos = upto
+    end
+end
+
+func cover_count_lines(text: str, from: int, upto: int): int:
+    mut n := 0
+    mut k := from
+    until k < upto:
+        if co.ByteAt(text, k) == 10:
+            n++
+        end
+        k++
+    end
+    ret n
+end
+
+func cover_indent_of(text: str, ls: int): str:
+    mut k := ls
+    n := str.Len(text)
+    until k < n and (co.ByteAt(text, k) == 32 or co.ByteAt(text, k) == 9):
+        k++
+    end
+    ret str.Substr(text, ls, k - ls)
+end
+
+func cover_instrument_file(path: str, base_id: int, count &: int, includes &: Vector<str>): bool:
+    mut sf := src.New()
+    if not src.Load(path, sf):
+        ret false
+    end
+    text := str.Clone(sf.text)
+    lgr := lg.New(lg.LOG_OFF, false)
+    mut sc := CoverScan {}
+    sc.pack = lx.Detect(sf, lp.LP_EN)
+    sc.else_word = lp.Spelling(sc.pack, tok.TK_KW_ELSE)
+    mut toks := tok.StreamNew(path)
+    lexed := lx.Run(lgr, sc.pack, sf, toks)
+    mut a := at.NewAst()
+    mut prog := 0
+    parsed := ps.Run(lgr, toks, a, prog)
+    tok.StreamFree(toks)
+    if not lexed or not parsed:
+        at.FreeAst(a)
+        ret false
+    end
+    each nid in at.Get(a, prog).list:
+        n := at.Get(a, nid)
+        if n.synthetic:
+            continue
+        end
+        if sc.first_node < 0:
+            sc.first_node = n.begin_index as int
+        end
+        if n.kind == at.AST_IMPORT:
+            sc.last_import = n.begin_index as int
+            spec := n.value_kind == tok.TV_STRING ? n.value_str : n.name
+            if str.Equals(spec, "testing") or lp.IdentEqual(spec, "آزمایش"):
+                sc.has_testing = true
+            end
+            if n.value_kind == tok.TV_STRING and str.EndsWith(n.value_str, ".salam"):
+                includes.Push(pth.PathNormalize(pth.PathJoin(pth.PathDir(path), n.value_str)))
+            end
+        end
+        cover_walk(a, text, sc, nid, 0)
+    end
+    at.FreeAst(a)
+    if sc.offsets.Len() == 0:
+        ret true
+    end
+    sort.Sort(sc.offsets)
+    fa := sc.pack == lp.LP_FA
+    call_open := (fa ? "آزمایش.ثبت پوشش(" : "testing.CoverHit(")
+    mut import_off := -1
+    mut import_text := ""
+    if not sc.has_testing:
+        import_text = lp.Spelling(sc.pack, tok.TK_KW_IMPORT) + " " + (
+            fa ? "آزمایش" : "testing"
+        ) + "\n"
+        if sc.last_import >= 0:
+            import_off = test_next_line(text, sc.last_import)
+        else sc.first_node >= 0:
+            import_off = test_line_start(text, sc.first_node)
+            import_text += "\n"
+        end
+    end
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    mut pos := 0
+    mut line := 1
+    mut lpos := 0
+    mut done_import := import_off < 0
+    mut idx := 0
+    until idx < sc.offsets.Len():
+        o := sc.offsets.Get(idx)
+        if not done_import and import_off <= o:
+            cover_emit_to(b, text, pos, import_off)
+            str.BufAppend(b, import_text)
+            done_import = true
+        end
+        line += cover_count_lines(text, lpos, o)
+        lpos = o
+        cover_emit_to(b, text, pos, o)
+        id := base_id + idx
+        str.BufAppend(b, cover_indent_of(text, o) + call_open + conv.FormatInt(id as i64) + ")\n")
+        g_cov_paths.Push(path)
+        g_cov_lines.Push(line)
+        idx++
+    end
+    cover_emit_to(b, text, pos, str.Len(text))
+    count = sc.offsets.Len()
+    src.SetOverlay(path, str.BufStr(b))
+    ret true
+end
+
+func cover_scan_includes(path: str, includes &: Vector<str>):
+    mut sf := src.New()
+    if not src.Load(path, sf):
+        ret
+    end
+    lgr := lg.New(lg.LOG_OFF, false)
+    pack := lx.Detect(sf, lp.LP_EN)
+    mut toks := tok.StreamNew(path)
+    lexed := lx.Run(lgr, pack, sf, toks)
+    mut a := at.NewAst()
+    mut prog := 0
+    parsed := ps.Run(lgr, toks, a, prog)
+    tok.StreamFree(toks)
+    if lexed and parsed:
+        each nid in at.Get(a, prog).list:
+            n := at.Get(a, nid)
+            if n.kind == at.AST_IMPORT and n.value_kind == tok.TV_STRING and str.EndsWith(
+                n.value_str, ".salam"
+            ):
+                includes.Push(pth.PathNormalize(pth.PathJoin(pth.PathDir(path), n.value_str)))
+            end
+        end
+    end
+    at.FreeAst(a)
+end
+
+func cover_prepare(path: str): int:
+    g_cov_paths = Vector {} as Vector<str>
+    g_cov_lines = Vector {} as Vector<int>
+    mut todo := Vector {} as Vector<str>
+    mut done := Vector {} as Vector<str>
+    defer todo.Free()
+    defer done.Free()
+    done.Push(pth.PathNormalize(path))
+    cover_scan_includes(path, todo)
+    mut total := 0
+    mut guard := 0
+    until todo.Len() > 0 and guard < kCoverMaxFiles:
+        guard++
+        cur := todo.Pop()
+        mut seen := false
+        each d in done:
+            if str.Equals(d, cur):
+                seen = true
+            end
+        end
+        if seen or cover_is_test_path(cur) or not os.Exists(cur):
+            continue
+        end
+        done.Push(cur)
+        mut made := 0
+        mut more := Vector {} as Vector<str>
+        ok := cover_instrument_file(cur, total, made, more)
+        if ok:
+            total += made
+        end
+        each m in more:
+            todo.Push(m)
+        end
+        more.Free()
+    end
+    ret total
+end
+
+func cover_read_dump(dump: str, hits &: Vector<int>):
+    if not os.Exists(dump):
+        ret
+    end
+    lines := str.Split(os.ReadFile(dump), "\n")
+    defer lines.Free()
+    each l in lines:
+        parts := str.Split(str.Trim(l), " ")
+        if parts.Len() == 2:
+            id := conv.ParseIntOr(parts.Get(0), -1) as int
+            n := conv.ParseIntOr(parts.Get(1), 0) as int
+            if id >= 0 and id < hits.Len():
+                hits.Set(id, hits.Get(id) + n)
+            end
+        end
+        parts.Free()
+    end
+end
+
+func cover_flush(opt &: Dr, dump: str, total: int):
+    if str.Len(opt.test_cover_data) == 0:
+        ret
+    end
+    mut hits := Vector {} as Vector<int>
+    defer hits.Free()
+    repeat total:
+        hits.Push(0)
+    end
+    cover_read_dump(dump, hits)
+    mut body := ""
+    if os.Exists(opt.test_cover_data):
+        body = os.ReadFile(opt.test_cover_data)
+    end
+    repeat total in i:
+        body += g_cov_paths.Get(i) + "\t" + conv.FormatInt(
+            g_cov_lines.Get(i) as i64
+        ) + "\t" + conv.FormatInt(hits.Get(i) as i64) + "\n"
+    end
+    _w := io.WriteFile(opt.test_cover_data, body)
+    _rm := os.Remove(dump)
+end
+
+func cover_file_index(files &: Vector<CoverFile>, path: str): int:
+    repeat files.Len() in i:
+        if str.Equals(files.Get(i).path, path):
+            ret i
+        end
+    end
+    ret -1
+end
+
+func cover_ranges(lines: Vector<int>): str:
+    mut out := ""
+    mut i := 0
+    mut shown := 0
+    until i < lines.Len():
+        mut j := i
+        until j + 1 < lines.Len() and lines.Get(j + 1) == lines.Get(j) + 1:
+            j++
+        end
+        if shown > 0:
+            out += ", "
+        end
+        if shown >= 30:
+            out += "..."
+            break
+        end
+        if j > i:
+            out += conv.FormatInt(lines.Get(i) as i64) + "-" + conv.FormatInt(
+                lines.Get(j) as i64
+            )
+        else:
+            out += conv.FormatInt(lines.Get(i) as i64)
+        end
+        shown++
+        i = j + 1
+    end
+    ret out
+end
+
+func cover_percent(hit: int, all: int): str:
+    if all == 0:
+        ret "100.0"
+    end
+    tenths := (hit as i64) * 1000 / (all as i64)
+    ret conv.FormatInt(tenths / 10) + "." + conv.FormatInt(tenths % 10)
+end
+
+func cover_width(s: str): int:
+    mut w := 0
+    repeat str.Len(s) in i:
+        c := co.ByteAt(s, i)
+        if c < 128 or c >= 192:
+            w++
+        end
+    end
+    ret w
+end
+
+func cover_pad(s: str, width: int): str:
+    mut out := s
+    mut w := cover_width(s)
+    until w < width:
+        out += " "
+        w++
+    end
+    ret out
+end
+
+func cover_report(opt &: Dr, dumps: Vector<str>):
+    mut files := Vector {} as Vector<CoverFile>
+    defer files.Free()
+    each dp in dumps:
+        if not os.Exists(dp):
+            continue
+        end
+        lines := str.Split(os.ReadFile(dp), "\n")
+        each l in lines:
+            parts := str.Split(l, "\t")
+            if parts.Len() == 3:
+                p := parts.Get(0)
+                ln := conv.ParseIntOr(parts.Get(1), 0) as int
+                h := conv.ParseIntOr(parts.Get(2), 0) as int
+                mut fi := cover_file_index(files, p)
+                if fi < 0:
+                    files.Push(CoverFile { path = p })
+                    fi = files.Len() - 1
+                end
+                mut cf := files.Get(fi)
+                mut at_i := -1
+                repeat cf.lines.Len() in k:
+                    if cf.lines.Get(k) == ln:
+                        at_i = k
+                    end
+                end
+                if at_i < 0:
+                    cf.lines.Push(ln)
+                    cf.hits.Push(h)
+                else:
+                    cf.hits.Set(at_i, cf.hits.Get(at_i) + h)
+                end
+                files.Set(fi, cf)
+            end
+            parts.Free()
+        end
+        lines.Free()
+    end
+    if files.Len() == 0:
+        println i18.Tr(
+            "coverage: no instrumented source files (a unit test file must include the code it tests)"
+        )
+        ret
+    end
+    mut all_lines := 0
+    mut all_hit := 0
+    println i18.Tr("coverage")
+    repeat files.Len() in fi2:
+        cf := files.Get(fi2)
+        mut order := Vector {} as Vector<int>
+        repeat cf.lines.Len() in oi:
+            order.Push(cf.lines.Get(oi))
+        end
+        sort.Sort(order)
+        mut hit := 0
+        mut missed := Vector {} as Vector<int>
+        each ln2 in order:
+            mut h2 := 0
+            repeat cf.lines.Len() in k2:
+                if cf.lines.Get(k2) == ln2:
+                    h2 = cf.hits.Get(k2)
+                end
+            end
+            if h2 > 0:
+                hit++
+            else:
+                missed.Push(ln2)
+            end
+        end
+        all_lines += order.Len()
+        all_hit += hit
+        println "  " + cover_pad(cf.path, 40) + " " + conv.FormatInt(hit as i64) + "/" +
+            conv.FormatInt(
+                order.Len() as i64
+            ) + " " + cover_percent(hit, order.Len()) + "%"
+        if missed.Len() > 0:
+            println "    " + i18.Tr("uncovered lines") + ": " + cover_ranges(missed)
+        end
+        order.Free()
+        missed.Free()
+    end
+    println "  " + cover_pad(
+        i18.Tr("total"), 40
+    ) + " " + conv.FormatInt(all_hit as i64) + "/" + conv.FormatInt(
+        all_lines as i64
+    ) + " " + cover_percent(
+        all_hit, all_lines
+    ) + "%"
+    if str.Len(opt.test_cover_out) > 0:
+        mut lc := "TN:\n"
+        repeat files.Len() in fi3:
+            cf3 := files.Get(fi3)
+            mut order3 := Vector {} as Vector<int>
+            repeat cf3.lines.Len() in oi3:
+                order3.Push(cf3.lines.Get(oi3))
+            end
+            sort.Sort(order3)
+            lc += "SF:" + cf3.path + "\n"
+            mut lh := 0
+            each ln3 in order3:
+                mut h3 := 0
+                repeat cf3.lines.Len() in k3:
+                    if cf3.lines.Get(k3) == ln3:
+                        h3 = cf3.hits.Get(k3)
+                    end
+                end
+                if h3 > 0:
+                    lh++
+                end
+                lc += "DA:" + conv.FormatInt(ln3 as i64) + "," + conv.FormatInt(h3 as i64) + "\n"
+            end
+            lc += "LF:" + conv.FormatInt(order3.Len() as i64) + "\nLH:" + conv.FormatInt(
+                lh as i64
+            ) + "\nend_of_record\n"
+            order3.Free()
+        end
+        _w := io.WriteFile(opt.test_cover_out, lc)
+    end
+end

@@ -3190,6 +3190,8 @@ salam deps                                  # after a clone: download what salam
 salam deps sums                             # module@version sum lines for registry/sums.txt
 salam search words                          # std library + registry/index.toml
 salam test                                  # runs every *_test.salam and *.test.salam (parallel)
+salam test --bench                          # runs bench_ functions (Persian: محک) and prints ns/op
+salam test --cover [--cover-out=f.lcov]     # statement line coverage of the files a test file includes
 salam install github.com/owner/tool         # build its main.salam into ~/.salam/bin; salam uninstall
 ```
 

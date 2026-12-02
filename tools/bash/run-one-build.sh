@@ -10,7 +10,14 @@ exp="$6"
 shift 6
 if [ "$#" -eq 1 ] && [ "$1" = "-" ]; then shift; fi
 
-case "$f" in /* | [A-Za-z]:*) : ;; *) f="$(pwd)/$f" ;; esac
+frel=""
+case "$f" in
+/* | [A-Za-z]:*) : ;;
+*)
+    frel="$f"
+    f="$(pwd)/$f"
+    ;;
+esac
 case "$WORK" in /* | [A-Za-z]:*) : ;; *) WORK="$(pwd)/$WORK" ;; esac
 
 jobid=$(echo "$label" | tr '/ ' '__')
@@ -22,6 +29,12 @@ mkdir -p "$jobdir"
 exe="$WORK/exe_$jobid.exe"
 rm -f "$exe"
 
+if [ -n "$frel" ]; then
+    top="${frel%%/*}"
+    if [ ! -e "$jobdir/$top" ] && ln -s "${f%"/$frel"}/$top" "$jobdir/$top" 2>/dev/null; then
+        f="$frel"
+    fi
+fi
 buildlog="$jobdir/build.log"
 build_once() {
     if [ -n "${SALAM_CC:-}" ]; then

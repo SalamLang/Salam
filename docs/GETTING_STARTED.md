@@ -681,6 +681,7 @@ See the [Docker section in the main README](../README.md#-docker--docker-compose
 | [Examples](../tests/en/)                                                                                                     | Ready-to-run programs covering basics, types, stdlib, and more  |
 | [Editor readme](../editor/README.md)                                                                                         | How the WebAssembly playground is built and served              |
 | [Platform & word-size support](PLATFORMS.md)                                                                                 | 32-bit vs 64-bit, the three backends, release matrix            |
+| [Backend tiers](design/BACKENDS.md)                                                                                          | Which backends are tier 1, and the known differences            |
 | [Contributing Guide](../CONTRIBUTING.md)                                                                                     | How to fork, branch, build, and open a pull request             |
 | [Code of Conduct](../CODE_OF_CONDUCT.md)                                                                                     | Community standards                                             |
 | [Visual Studio Code extension](https://marketplace.visualstudio.com/items?itemName=salamlanguage.salam-programming-language) | Syntax highlighting and language support for Visual Studio Code |

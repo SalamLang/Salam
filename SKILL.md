@@ -227,6 +227,11 @@ builds; most are always on, a few are opt-in with `salam check --lint=NAME`.
   own copy. A lambda that is the only user of its state is not reported. Keep
   shared state in a one-element `Vector`, behind a pointer, or return the new
   value.
+- **Opt-in checks** are named with `salam check --lint=NAME[,NAME]` or
+  `lint-NAME = true` under `[build]` in `salam.toml`. `all` turns on every one
+  except `no-fallthrough`, which changes what a program does and must be
+  named. `no-fallthrough`: switch arms end at their last statement (see
+  Switch).
 
 **Negate with `-x`, never by subtracting from zero.** `0 - x`, `0 - 1` and
 `0.0 - v` are compile error `E304`: write `-x`, `-1` and `-v`, and
@@ -345,6 +350,15 @@ end
   enclosing loop, when two equality labels are equal, when a comment sits
   between the tests, or for an enum run that has neither an `else` nor every
   member. Details: `docs/design/SWITCH_LINT.md`.
+- **`fallthrough` (Persian `عبور`)** is a statement that stands alone on the
+  last line of an arm and says the fall into the next arm is intended (E331
+  anywhere else, or in the last arm). By default it changes nothing, because
+  every arm already falls through. With `--lint=no-fallthrough` (or
+  `lint-no-fallthrough = true` under `[build]` in `salam.toml`) an arm ends at
+  its last statement as if it ended in `break`, and only an arm that ends in
+  `fallthrough` continues into the next one; an empty arm no longer runs the
+  next arm's body (write `1, 2:` instead). The default stays as it is, and
+  W145 is separate.
 - Prefer `switch` for C-style fallthrough or open-ended relational/range
   labels; prefer `match` when the subject is an enum or `Variant` and you want
   the compiler to check every case is handled (see §12.2 for the C

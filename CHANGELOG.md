@@ -1,18 +1,12 @@
 # Changelog
 
+<!-- markdownlint-disable MD024 -->
+
 All notable changes to the Salam compiler and standard library. Salam is before 1.0, so a minor release can change behaviour; anything that can break existing code is listed under "Behaviour changes" with the pull request that made it. Entries are written when a change merges, so the Unreleased section is always current.
 
-## Unreleased (after 0.6.19)
+## Unreleased (after 0.7.4)
 
-### Security
-
-- A string containing `</script>` no longer breaks out of a built web page. `</` and `<!` are escaped in emitted JavaScript, styles of a server rendered page cannot close their element, runtime `url` values of components such as the sidebar menu button and command item links refuse script addresses, chart colours are escaped, and the documentation generator escapes its title and data (#4320).
-- sshd and sftpd no longer fall back to a built-in host key derived from a public constant. A missing or unreadable `host_key_file` stops `Listen`; with no file the server makes a random key for that run. OpenSSH ed25519 keys now load (#3739).
-- SFTP and FTP clients can no longer write or create links outside the root; the jail check fails closed, symlink targets are resolved and checked, Windows backslashes are treated as separators (#3742).
-- `net/http` no longer crashes on a very large `Content-Length`, and `GET`, `HEAD` and `OPTIONS` bodies are read instead of being parsed as the next request. Header lines with whitespace before the colon and folded lines get 400 (#3737, #3743).
-- sshd and sftpd serve connections concurrently, with a login grace time of 120 s by default, so one idle connection no longer blocks everyone (#3746).
-- Installers check the download against the published sha256 and refuse a mismatch. `SALAM_SKIP_CHECKSUM=1` skips the check (#3733).
-- `SECURITY.md` describes how to report a vulnerability (#3734).
+## 0.7.4 (2026-12-01)
 
 ### Behaviour changes
 
@@ -29,12 +23,58 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 - `salam build --platform=web --ssr` passes `--backend`, `--cc`, `--release` and `--protect` on to the server build, which ignored them before. A source file that cannot be read ends a native or LLVM build with exit code 1 and "build aborted", as with the C backend (#4430).
 - Development builds through the native and LLVM backends on x86-64 Linux keep standard library and downloaded package code as objects in the same user wide cache and link them with the built-in linker. A package is compiled to an object again only when the code the program needs from it, the compiler, the code generator or the target changes. Calls between these objects are not inlined, `--release` builds are unchanged, and `--no-pkg-cache` or `SALAM_PKG_CACHE=0` turns it off. See `docs/design/LIBRARY_CACHE.md`.
 - Development builds through the C backend on Linux compile standard library and downloaded packages whole and keep their objects in a user wide cache (`~/.cache/salam/pkgcache`), so every program reuses them. Unused code is removed by the linker there; `--release` builds are unchanged. `--no-pkg-cache` or `SALAM_PKG_CACHE=0` turns it off and `salam deps clean-build` empties it.
+
+### Performance
+
+- Builds spend less time in the frontend: large scopes are searched through a name index, and the LLVM and native backends no longer read and parse every library file a second time to find its link lines. On the machine used for the measurement, building `tests/en/webframework/authapi.salam` took 3.9 to 4.1 s of user CPU instead of 6.3 to 6.5 s (four builds each, load average 9 to 18), with a byte identical program. A small program such as hello world does not change noticeably.
+
+## 0.7.3 (2026-11-27)
+
+### Security
+
+- A string containing `</script>` no longer breaks out of a built web page. `</` and `<!` are escaped in emitted JavaScript, styles of a server rendered page cannot close their element, runtime `url` values of components such as the sidebar menu button and command item links refuse script addresses, chart colours are escaped, and the documentation generator escapes its title and data (#4320).
+
+### Behaviour changes
+
 - A value filled in while the page runs into `href`, `src`, `action`, `formaction` or `poster` that starts with `javascript:`, `vbscript:` or `data:` is written as `#`. A page that sets a `data:` address while it runs no longer gets that resource (#4320).
 - Every row that an `each` renders in a `page:` or a `component` needs a key that uses the loop's item or index, otherwise it is error E292, on every target. Write `key = i` or `key = item.id` (Persian `کلید`) on the row element or, newly accepted inside a loop, on the component use; every `if`/`else` branch and every row of a turn needs one, and a nested `each` needs keys of its own. A constant, `id`, `data-key` or a key on an element nested inside the row no longer identifies rows, and warning W138 is gone. To migrate, run `salam check --fix` (it adds `key = <index>`, adding an index to the header when there is none, which keeps the old by-position behaviour), then key rows that move by an identifier of the item. A project that also builds with 0.7.2 or older must put the key on the row's root element, because those versions reject `key` on a component use (#4331).
 - Empty parentheses on a component declaration are error E270. Write `component App:` (Persian `بخش برنامه:`) when there are no parameters; `component App(a: str):` is unchanged, and so are uses such as `App:` and function declarations. To migrate, delete the `()`.
+- On Windows a `page:` program built with `--ui=native` is a GUI program and opens no console window; build with `--subsystem=console` to keep one. `salam run` is unchanged (#4304).
+
+## 0.7.2 (2026-11-27)
+
+### Behaviour changes
+
 - The commands `salam js` (and `emit-js`), `salam web`, `salam page build` and `salam app` are removed. Use `salam build` and `salam run` with `--platform`: `salam build a.salam --platform=js`, `salam build [page|dir] --platform=web [--inline] [--ssr[=DIR]]`, `salam build --platform=android|ios app.salam -o DIR -- [app options]` and `salam run --platform=android|ios` to install and start it. `salam page` alone (the page REPL) stays.
+
+### Fixed
+
+- Calling a `pure` function that returns a `str` (including `str.Trim`, `str.Substr` and `str.Concat`) more than once with the same argument no longer frees the same memory twice. Only `pure` functions returning plain scalars let the C and LLVM optimizers merge calls, and a `pure` method that assigns to a field of `this` is error E013 (#4248).
+
+## 0.7.1 (2026-11-25)
+
+### Behaviour changes
+
 - A page writes names in one language. A Persian page with an English element, attribute, style property or style keyword (`button`, `title`, `layout = "row"`) is error E301, E302 or E303, and an English page with a Persian one is the same error; each carries `help: write 'X'` and a fix for `salam check --fix`. Colours, numbers, units, IDs, content and `data x` / `aria x` attributes are not checked.
 - No design system is applied by default. A page gets the shadcn design only when you ask: `design = "shadcn"` as the first line of the `page:` block (Persian code: `طراحی = "شد سی ان"`), or a project default `design = "shadcn"` in `design.toml` or the `[design]` table of `salam.toml`. The page wins over the project file; with neither, components keep their behaviour with a minimal look, the same as `design = "none"`. The shadcn design brings theme tokens (light, dark, auto; palettes), restyled `button`, `input`, `select`, `table`, `dialog` and more, plus new elements (card, badge, alert, tabs, accordion, sheet, popover, tooltip, dropdown menu, switch, toast, command, calendar, carousel, sidebar, chart and others) with their events; `theme`, `palette` and `design tokens` customize it. To keep the old look of an existing page, add the setting. See `docs/design/DESIGN_SYSTEMS.md` (#4066, #4068, #4081).
+
+### Fixed
+
+- Release builds compile again on Windows, 32-bit Android and 32-bit Linux: one C type per Win32 extern, `ioctl` takes a `usize` request, and the LLVM backend no longer declares `sigaction` twice when a program imports `os.signal` (#4241, #4242, #4245).
+
+## 0.7.0 (2026-11-24)
+
+### Security
+
+- sshd and sftpd no longer fall back to a built-in host key derived from a public constant. A missing or unreadable `host_key_file` stops `Listen`; with no file the server makes a random key for that run. OpenSSH ed25519 keys now load (#3739).
+- SFTP and FTP clients can no longer write or create links outside the root; the jail check fails closed, symlink targets are resolved and checked, Windows backslashes are treated as separators (#3742).
+- `net/http` no longer crashes on a very large `Content-Length`, and `GET`, `HEAD` and `OPTIONS` bodies are read instead of being parsed as the next request. Header lines with whitespace before the colon and folded lines get 400 (#3737, #3743).
+- sshd and sftpd serve connections concurrently, with a login grace time of 120 s by default, so one idle connection no longer blocks everyone (#3746).
+- Installers check the download against the published sha256 and refuse a mismatch. `SALAM_SKIP_CHECKSUM=1` skips the check (#3733).
+- `SECURITY.md` describes how to report a vulnerability (#3734).
+
+### Behaviour changes
+
 - `fs.Permissions` returns the real mode bits (for example 420 for `rw-r--r--`), the same number `fs.Chmod` takes. `Stat`, `ModTime` and friends no longer start a shell (#3745).
 - `ssh.ServerConfig.host_seed` and `sshd.Config.host_seed` are removed; use `host_key_file` or `host_key_hex` (#3739).
 - Float to integer casts saturate at the target range and turn NaN into 0, on every backend and for every width (#3752).
@@ -48,19 +88,12 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 - Expressions taller than 512 nodes and if/else chains of more than 256 arms are errors instead of crashing the compiler (#3750).
 - `salam test` reports a test that crashes as FAIL, runs the rest of the file, and exits non-zero (#3740, #3763).
 - A program killed by a fatal signal keeps the output it had buffered, names the signal, and still dies by that signal (#3756).
-- On Windows a `page:` program built with `--ui=native` is a GUI program and opens no console window; build with `--subsystem=console` to keep one. `salam run` is unchanged (#4304).
-
-### Performance
-
-- Builds spend less time in the frontend: large scopes are searched through a name index, and the LLVM and native backends no longer read and parse every library file a second time to find its link lines. On the machine used for the measurement, building `tests/en/webframework/authapi.salam` took 3.9 to 4.1 s of user CPU instead of 6.3 to 6.5 s (four builds each, load average 9 to 18), with a byte identical program. A small program such as hello world does not change noticeably.
 
 ### Fixed
 
 - `fs.ReadAllBytes` and `fs.WriteAllBytes` read and write files with NUL bytes; the MD5, SHA-1, SHA-256 and SHA-512 file helpers hash the real bytes and no longer leak (#3744).
 - The native backend computed signed `/`, `%` and `>>` wrongly on narrow integer constants (#3755).
 - A float cast in a struct literal member is evaluated once (#3752).
-- Calling a `pure` function that returns a `str` (including `str.Trim`, `str.Substr` and `str.Concat`) more than once with the same argument no longer frees the same memory twice. Only `pure` functions returning plain scalars let the C and LLVM optimizers merge calls, and a `pure` method that assigns to a field of `this` is error E013 (#4248).
-- Release builds compile again on Windows, 32-bit Android and 32-bit Linux: one C type per Win32 extern, `ioctl` takes a `usize` request, and the LLVM backend no longer declares `sigaction` twice when a program imports `os.signal` (#4241, #4242, #4245).
 
 ### Release and tooling
 

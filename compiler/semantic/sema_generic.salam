@@ -1049,10 +1049,10 @@ func g_localize_instance(s &: Sema, a &: at.Ast, t: int, sp: co.SrcSpan): int:
     ret t
 end
 
-func g_infer_call(
-    s &: Sema, a &: at.Ast, tsym: int, argtypes: Vector<int>, sp: co.SrcSpan, expected: int
-): int:
-    tmpl := sym_at(s, tsym).decl
+func g_infer_targs(
+    s &: Sema, a &: at.Ast, tmpl: int, tname: str, argtypes: Vector<int>, sp: co.SrcSpan,
+    expected: int, targ_nodes &: Vector<int>
+): bool:
     tv := at.Get(a, tmpl)
     mut required := 0
     mut total := 0
@@ -1070,7 +1070,6 @@ func g_infer_call(
         end
     end
     if argtypes.Len() < required or (not tv.is_variadic and argtypes.Len() > total):
-        tname := sym_at(s, tsym).name
         if tv.is_variadic:
             serr(
                 s,
@@ -1111,9 +1110,8 @@ func g_infer_call(
                 )
             )
         end
-        ret 0
+        ret false
     end
-    mut targ_nodes := Vector {} as Vector<int>
     repeat at.Typarams(a, tv.ext).Len() in t:
         tpn := at.Typarams(a, tv.ext).Get(t)
         mut bound := TYPE_NONE
@@ -1161,10 +1159,23 @@ func g_infer_call(
                     co.ArgStr(tv.name)
                 )
             )
-            targ_nodes.Free()
-            ret 0
+            ret false
         end
         targ_nodes.Push(g_type_to_ast(s, a, bound, sp))
+    end
+    ret true
+end
+
+func g_infer_call(
+    s &: Sema, a &: at.Ast, tsym: int, argtypes: Vector<int>, sp: co.SrcSpan, expected: int
+): int:
+    tmpl := sym_at(s, tsym).decl
+    mut targ_nodes := Vector {} as Vector<int>
+    if not g_infer_targs(
+        s, a, tmpl, sym_at(s, tsym).name, argtypes, sp, expected, targ_nodes
+    ):
+        targ_nodes.Free()
+        ret 0
     end
     g_result := g_instantiate_func(s, a, tmpl, targ_nodes, sp)
     targ_nodes.Free()
@@ -1341,6 +1352,9 @@ func gb_find_each(
 end
 
 func gb_bound_method(s &: Sema, a &: at.Ast, piece: str, mname: str, sp: co.SrcSpan): int:
+    if str.Contains(piece, "<"):
+        ret -1
+    end
     mut why := ""
     iface := sema_lookup_iface(s, a, piece, sp, why)
     if iface == 0:
@@ -1744,4 +1758,118 @@ func lam_hint_for_call(
     s.cur = save_cur
     s.gen_pkg = save_gp
     ret h
+end
+
+func g_extract_generic_methods(s &: Sema, a &: at.Ast, inst: int, iname: str):
+    mut iv := at.Get(a, inst)
+    mut keep := Vector {} as Vector<int>
+    repeat iv.list.Len() in i:
+        mid := iv.list.Get(i)
+        m := at.Get(a, mid)
+        if m.kind == at.AST_FUNC_DEF and not m.is_static and at.TyparamCount(a, mid) > 0:
+            s.g_gmethods.Put(iname + "." + m.name, mid)
+        else:
+            keep.Push(mid)
+        end
+    end
+    if keep.Len() == iv.list.Len():
+        keep.Free()
+        ret
+    end
+    mut old := iv.list
+    iv.list = keep
+    at.Put(a, inst, iv)
+    old.Free()
+end
+
+func g_instantiate_method(
+    s &: Sema, a &: at.Ast, ssym: int, tmpl: int, targ_nodes: Vector<int>, sp: co.SrcSpan
+): int:
+    tn := at.Get(a, tmpl)
+    if targ_nodes.Len() != at.Typarams(a, tn.ext).Len():
+        serr(
+            s,
+            1,
+            sp,
+            co.Format4(
+                i18.Tr("generic '%s' expects %zu type argument%s, got %zu"),
+                co.ArgStr(tn.name),
+                co.ArgUint(at.Typarams(a, tn.ext).Len() as u64),
+                co.ArgStr(plural_suffix(at.Typarams(a, tn.ext).Len())),
+                co.ArgUint(targ_nodes.Len() as u64)
+            )
+        )
+        ret -1
+    end
+    mut argtypes := Vector {} as Vector<int>
+    defer argtypes.Free()
+    repeat targ_nodes.Len() in i:
+        argtypes.Push(g_check_targ(s, a, sema_resolve_type(s, a, targ_nodes.Get(i)), sp))
+    end
+    each at_i in argtypes:
+        if at_i >= 0 and ty_at(s, at_i).kind == TY_ERROR:
+            ret -1
+        end
+    end
+    iname := g_instance_name(s, tn.name, argtypes)
+    members := sym_at(s, ssym).members
+    existing := scope_lookup_local(s, members, iname)
+    if existing != 0:
+        ret existing
+    end
+    save_lang := s.lang
+    if str.Len(tn.origin_lang) > 0:
+        s.lang = tn.origin_lang
+    end
+    if not g_check_bounds(s, a, tmpl, argtypes, sp):
+        s.lang = save_lang
+        ret -1
+    end
+    newm := at.Clone(a, tmpl)
+    mut nv := at.Get(a, newm)
+    nv.name = iname
+    nv.is_pub = true
+    at.Put(a, newm, nv)
+    rargs := g_resolved_targs(s, a, targ_nodes, argtypes)
+    g_subst(a, newm, at.Typarams(a, tn.ext), rargs)
+    rargs.Free()
+    at.ClearTyparams(a, newm)
+    at.AddChild(a, sym_at(s, ssym).decl, newm)
+    mm := get_or_make_func(s, members, iname, SYM_METHOD)
+    save_gp := s.gen_pkg
+    s.gen_pkg = sym_at(s, ssym).home
+    sig := build_sig(s, a, newm, ssym)
+    s.gen_pkg = save_gp
+    mut mv := sym_at(s, mm)
+    mv.decl = newm
+    mv.is_pub = true
+    mv.overloads.Push(sig)
+    mv.ty = sym_at(s, ssym).ty
+    sym_put(s, mm, mv)
+    s.g_meth_owner.Put(newm, ssym)
+    s.pending.Push(-newm)
+    s.lang = save_lang
+    ret mm
+end
+
+func g_try_generic_method(
+    s &: Sema, a &: at.Ast, callee: int, ssym: int, mname: str, argtypes: Vector<int>,
+    sp: co.SrcSpan
+): int:
+    key := sym_at(s, ssym).name + "." + mname
+    if not s.g_gmethods.Has(key):
+        ret 0
+    end
+    tmpl := s.g_gmethods.Get(key)
+    mut targ_nodes := Vector {} as Vector<int>
+    defer targ_nodes.Free()
+    if not g_infer_targs(s, a, tmpl, mname, argtypes, sp, TYPE_NONE, targ_nodes):
+        ret -1
+    end
+    r := g_instantiate_method(s, a, ssym, tmpl, targ_nodes, sp)
+    if r > 0:
+        at.SetName(a, callee, sym_at(s, r).name)
+        set_name_written(a, callee, sym_at(s, r).name)
+    end
+    ret r
 end

@@ -1262,6 +1262,12 @@ interface Solid:
 end
 ```
 
+**Generic methods:** a method of a generic struct may declare its own type
+parameters, `pub func Map<U>(f: func (T) U): Vector<U>`. `U` is inferred from the
+arguments at each call, so `s.Map((x: int): ret x + 1 end)` on a `Stack<int>`
+makes (and reuses) one specialization per distinct `U`; the result is an
+ordinary method of that instance. Type arguments cannot be written at the call.
+
 **Default methods:** an interface method may carry a body. A struct that
 provides all of the interface's methods without bodies gets a copy of every
 default it does not define itself, and so does an `impl I on T` block, so

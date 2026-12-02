@@ -231,7 +231,7 @@ The driver adds it to the build when `--profile` is on, the same way it
 already adds `core` (`sm.ResolveImport("", "core")` in
 `compiler/driver/driver_build.salam`):
 
-```salam
+```salam fragment
 if opt.profile_mode != PROF_MODE_OFF:
     profp := sm.ResolveImport("", "prof")
     if str.Len(profp) > 0 and os.Exists(profp):
@@ -254,7 +254,7 @@ backend is the exception (§3.5).
 Two layers. The lower layer is what the code generators call; the upper layer
 is for profiling a region by hand.
 
-```salam
+```salam fragment
 @en "prof"  @fa "پروفایل"
 package prof
 
@@ -279,7 +279,7 @@ Every `pub` symbol needs `@en` and `@fa` names.
 
 **Internal representation.** One flat array of records, indexed by slot ID:
 
-```salam
+```salam fragment
 struct Slot:
     name: str
     file: str
@@ -463,7 +463,7 @@ collection.
 
 A new package modeled on Go's `testing.B`:
 
-```salam
+```salam fragment
 @en "bench"  @fa "محک"
 package bench
 
@@ -503,7 +503,7 @@ end
 
 A benchmark:
 
-```salam
+```salam fragment
 package main
 
 import bench

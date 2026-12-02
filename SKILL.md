@@ -2480,7 +2480,7 @@ sync.Lock(lock)  /* critical section */  sync.Unlock(lock)
 sync.Wait(wg)  sync.Destroy(lock)  sync.DestroyWaitGroup(wg)
 ```
 
-`go work(x)` (Persian `برو کار(x)`; the main file imports `pool` by itself,
+`go work(x)` (Persian `برو کار(x)`; each spelling works only in a file of its own language, as do `spawn`, `use`, `operator` and `throws`; the main file imports `pool` by itself,
 other packages and included files still need `import pool`) runs the call as a
 task on a shared bounded pool; arguments are evaluated when `go` runs;
 `pool.GoWait()` waits. `pool.StartTask(p, 0, (): ret 42 end)` runs a task

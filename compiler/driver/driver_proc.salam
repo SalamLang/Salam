@@ -21,6 +21,8 @@ mut _win_console_ready := false
 
 mut _win_ansi_ok := false
 
+mut _win_utf8_ok := false
+
 if SALAM_OS_WINDOWS:
     // Old conhost consoles (Windows Server 2016 included) default to
     // the legacy OEM codepage and leave VT100 escape processing off, so
@@ -31,7 +33,7 @@ if SALAM_OS_WINDOWS:
             ret
         end
         _win_console_ready = true
-        _cp := SetConsoleOutputCP(_WIN_CP_UTF8)
+        _win_utf8_ok = SetConsoleOutputCP(_WIN_CP_UTF8) != 0
         h := GetStdHandle(_WIN_STD_ERROR_HANDLE)
         if h == null:
             ret
@@ -102,24 +104,113 @@ func stderr_is_tty(): bool:
     end
 end
 
+func env_on(name: str): bool:
+    ret str.Len(os.Env(name)) > 0
+end
+
+func locale_is_utf8(): bool:
+    mut v := os.Env("LC_ALL")
+    if str.Len(v) == 0:
+        v = os.Env("LC_CTYPE")
+    end
+    if str.Len(v) == 0:
+        v = os.Env("LANG")
+    end
+    low := str.Lower(v)
+    ret str.Find(low, "utf-8") >= 0 or str.Find(low, "utf8") >= 0
+end
+
+func winsz_req(): int:
+    if SALAM_OS_MAC or SALAM_OS_BSD:
+        ret 0x40087468
+    else:
+        ret 0x5413
+    end
+end
+
+func stderr_columns(): int:
+    if SALAM_OS_WINDOWS:
+        h := GetStdHandle(_WIN_STD_ERROR_HANDLE)
+        if h == null:
+            ret 0
+        end
+        info := mem.Allocate(32 as u64)
+        defer mem.Free(info)
+        if GetConsoleScreenBufferInfo(h, info) == 0:
+            ret 0
+        end
+        base := info as i64
+        left := ((base + 10) as i16*)[0] as int
+        right := ((base + 14) as i16*)[0] as int
+        if right >= left:
+            ret right - left + 1
+        end
+        ret 0
+    else:
+        ws := mem.Allocate(16 as u64)
+        defer mem.Free(ws)
+        if ioctl(2, winsz_req() as usize, ws) == 0:
+            p := ws as u16*
+            ret p[1] as int
+        end
+        ret 0
+    end
+end
+
+func color_allowed(tty: bool): bool:
+    if env_on("NO_COLOR"):
+        ret false
+    end
+    if SALAM_OS_WINDOWS and tty and not _win_ansi_ok:
+        ret false
+    end
+    force := os.Env("CLICOLOR_FORCE")
+    if str.Len(force) > 0 and not str.Equals(force, "0"):
+        ret true
+    end
+    if str.Equals(os.Env("CLICOLOR"), "0"):
+        ret false
+    end
+    if str.Equals(str.Lower(os.Env("TERM")), "dumb"):
+        ret false
+    end
+    ret tty
+end
+
+func detect_chars(tty: bool): int:
+    if not tty or str.Equals(str.Lower(os.Env("TERM")), "dumb"):
+        ret dg.CH_ASCII
+    end
+    if SALAM_OS_WINDOWS:
+        if _win_ansi_ok and _win_utf8_ok:
+            ret dg.CH_UNICODE
+        end
+        ret dg.CH_ASCII
+    else:
+        if locale_is_utf8():
+            ret dg.CH_UNICODE
+        end
+        ret dg.CH_ASCII
+    end
+end
+
 func resolve_color(flag: int): bool:
     if SALAM_OS_WINDOWS:
         win_console_init()
     end
+    tty := stderr_is_tty()
+    mut cols := 0
+    if tty:
+        cols = stderr_columns()
+    end
+    dg.SetAutoChars(detect_chars(tty), cols)
     if flag == 1:
         ret true
     end
     if flag == 0:
         ret false
     end
-    if not stderr_is_tty():
-        ret false
-    end
-    if SALAM_OS_WINDOWS:
-        ret _win_ansi_ok
-    else:
-        ret true
-    end
+    ret color_allowed(tty)
 end
 
 func compile_worker():

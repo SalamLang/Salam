@@ -52,7 +52,7 @@ chooses a variant:
 | Variant                         | Command                                      |
 | ------------------------------- | -------------------------------------------- |
 | _(default)_ Run                 | `salam run` in the project or on the file    |
-| Run (interpreter)               | `salam run --backend=vm FILE`              |
+| Run (interpreter)               | `salam run --backend=vm FILE`                |
 | Build and Run                   | `salam run FILE`                             |
 | Build (chosen platform)         | `salam build [FILE] --platform=NAME`         |
 | Build Executable                | `salam build FILE`                           |

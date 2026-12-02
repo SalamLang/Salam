@@ -53,6 +53,10 @@ mut g_error_total := 0
 mut g_fixes := Vector {} as Vector<Fix>
 mut g_staged := Vector {} as Vector<Fix>
 
+mut g_label := ""
+
+mut g_extra := Vector {} as Vector<dr.Label>
+
 pub struct Record:
     pub level: int = 0
     pub file: str = ""
@@ -151,27 +155,64 @@ func find_src(lgr: Logger, file: str): str:
     ret lgr.src_text
 end
 
-func render_rich(lgr: Logger, level: int, file: str, line: int, col: int, help: str, msg: str): str:
+func clear_staged():
+    g_staged.Clear()
+    g_label = ""
+    g_extra.Clear()
+end
+
+func staged_fixes(): str:
+    mut out := ""
+    mut last := ""
+    each f in g_staged:
+        if not str.Equals(f.title, last):
+            if str.Len(out) > 0:
+                out += "\n"
+            end
+            out += f.title
+            last = f.title
+        end
+    end
+    ret out
+end
+
+func render_rich(
+    lgr: Logger,
+    level: int,
+    file: str,
+    line: int,
+    col: int,
+    length: int,
+    help: str,
+    msg: str
+): str:
     mut is_error := level == LOG_ERROR
     mut code := 0
     body := split_code_prefix(msg, is_error, code)
     lvl := is_error ? "error" : "warning"
     src := find_src(lgr, file)
-    ret dr.RenderAt(
+    mut fixes := ""
+    if lgr.diag_style == 0 and lgr.diag_format == 0:
+        fixes = staged_fixes()
+    end
+    ret dr.RenderAtX(
         lvl,
         code,
         is_error,
         file,
         line,
         col,
-        0,
+        length,
         src,
         str.Len(src),
         body,
         help,
         lgr.diag_style,
         lgr.diag_format,
-        lgr.color
+        lgr.color,
+        g_label,
+        fixes,
+        g_extra
     )
 end
 
@@ -314,29 +355,19 @@ func with_fixes(lgr: Logger, file: str, text: str): str:
         end
         ret str.Substr(text, 0, n - 2) + `,"fixes":[` + fj + "]}\n"
     end
-    if lgr.diag_format != 0 or lgr.diag_style != 0:
-        ret text
-    end
-    n := str.Len(text)
-    mut ls := n > 0 ? n - 1 : 0
-    until ls > 0 and byte_at(text, ls - 1) != 10:
-        ls--
-    end
-    bar := str.IndexFrom(text, "|", ls)
-    pad := " ".Repeat(bar > ls ? bar - ls : 2)
-    mut out := text
-    mut last := ""
-    each f in g_staged:
-        if not str.Equals(f.title, last):
-            out = out + pad + "= " + i18.Tr("fix") + ": " + dr.CleanText(f.title) + "\n"
-            last = f.title
-        end
-    end
-    ret out
+    ret text
 end
 
 func emit_at(
-    lgr: Logger, phase: int, level: int, file: str, line: int, col: int, help: str, msg: str
+    lgr: Logger,
+    phase: int,
+    level: int,
+    file: str,
+    line: int,
+    col: int,
+    length: int,
+    help: str,
+    msg: str
 ):
     if not Enabled(lgr, level):
         ret
@@ -345,7 +376,7 @@ func emit_at(
         if lgr.diag_rich and str.Len(file) > 0 and line > 0 and
             (level == LOG_ERROR or level == LOG_WARN):
             g_capture_buf += with_fixes(
-                lgr, file, render_rich(lgr, level, file, line, col, help, msg)
+                lgr, file, render_rich(lgr, level, file, line, col, length, help, msg)
             )
         else:
             g_capture_buf += FormatPlain(lgr, phase, level, file, line, col, msg) + "\n"
@@ -357,7 +388,7 @@ func emit_at(
     end
     if lgr.diag_rich and str.Len(file) > 0 and line > 0 and
         (level == LOG_ERROR or level == LOG_WARN):
-        io.EPrint(with_fixes(lgr, file, render_rich(lgr, level, file, line, col, help, msg)))
+        io.EPrint(with_fixes(lgr, file, render_rich(lgr, level, file, line, col, length, help, msg)))
         ret
     end
     io.EPrintln(FormatPlain(lgr, phase, level, file, line, col, msg))
@@ -568,6 +599,27 @@ pub func ResumeRecord(was: bool):
     g_record_on = was
 end
 
+pub func StageLabel(text: str):
+    g_label = text
+end
+
+pub func StageExtraAt(line: int, col: int, length: int, text: str):
+    mut l := dr.Label {}
+    l.line = line
+    l.col = col
+    l.length = length
+    l.text = text
+    g_extra.Push(l)
+end
+
+pub func HasLabel(): bool:
+    ret str.Len(g_label) > 0
+end
+
+pub func StageExtra(l: dr.Label):
+    g_extra.Push(l)
+end
+
 pub func StageFix(f: Fix):
     g_staged.Push(f)
 end
@@ -652,7 +704,7 @@ end
 pub func Log(lgr: Logger, phase: int, level: int, msg: str):
     note_error(lgr, level)
     record(level, "", 0, 0, -1, 0, "", msg)
-    g_staged.Clear()
+    clear_staged()
     if not Enabled(lgr, level):
         ret
     end
@@ -688,8 +740,8 @@ pub func LogAtHelp(
 ):
     note_error(lgr, level)
     record(level, file, line, col, -1, 0, help, msg)
-    emit_at(lgr, phase, level, file, line, col, help, msg)
-    g_staged.Clear()
+    emit_at(lgr, phase, level, file, line, col, 0, help, msg)
+    clear_staged()
 end
 
 pub func LogSpanHelp(
@@ -706,6 +758,6 @@ pub func LogSpanHelp(
 ):
     note_error(lgr, level)
     record(level, file, line, col, index, length, help, msg)
-    emit_at(lgr, phase, level, file, line, col, help, msg)
-    g_staged.Clear()
+    emit_at(lgr, phase, level, file, line, col, length, help, msg)
+    clear_staged()
 end

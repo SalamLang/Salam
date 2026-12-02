@@ -7,6 +7,32 @@ include co "../sal_core.salam"
 include tok "../token.salam"
 include wd "../wide.salam"
 
+func note_digit_script(L &: Lx):
+    c := peek(L)
+    mut sc := 1
+    if c == 217:
+        sc = 2
+    else c == 219:
+        sc = 3
+    end
+    if L.num_script == 0:
+        L.num_script = sc
+    else L.num_script != sc:
+        L.num_mixed = true
+    end
+end
+
+func percent_then_digit(L &: Lx, k: int): bool:
+    mut j := k
+    if peek2(L, j) != 32 and peek2(L, j) != 9:
+        ret false
+    end
+    until peek2(L, j) == 32 or peek2(L, j) == 9:
+        j++
+    end
+    ret at_digit(L, j) != 0
+end
+
 func scan_digits(L &: Lx, base: int, bad &: bool): int:
     mut ndig := 0
     mut prev_us := false
@@ -22,6 +48,7 @@ func scan_digits(L &: Lx, base: int, bad &: bool): int:
             if base != 0:
                 adv(L)
             else:
+                note_digit_script(L)
                 _d := take_digit(L)
             end
             ndig++
@@ -105,6 +132,9 @@ func percent_len(L &: Lx): int:
     mut k := 0
     if peek(L) == 37:
         k = 1
+        if not L.layout_attr and percent_then_digit(L, 1):
+            ret 0
+        end
     else peek(L) == 217 and peek2(L, 1) == 170:
         k = 2
     else:
@@ -125,6 +155,11 @@ func scan_decimal(L &: Lx, b: co.SrcPos, bad &: bool, named &: bool, unit &: boo
         is_float = true
         adv(L)
         _n2 := scan_digits(L, 0, bad)
+    else L.pack == lp.LP_FA and peek(L) == 217 and peek2(L, 1) == 171 and at_digit(L, 2) != 0:
+        is_float = true
+        adv(L)
+        adv(L)
+        _n3 := scan_digits(L, 0, bad)
     end
     ulen := unit_len_at(L, 0)
     if ulen > 0:
@@ -176,6 +211,9 @@ func normalize_number(text: str): str:
         if dlen == 2:
             str.BufAppendChar(out, 48 + val)
             i += 2
+        else byte_at(text, i) == 217 and byte_at(text, i + 1) == 171:
+            str.BufAppendChar(out, 46)
+            i += 2
         else:
             str.BufAppendChar(out, byte_at(text, i))
             i++
@@ -217,6 +255,8 @@ func scan_number(L &: Lx):
     start := L.pos
     b := lx_pos(L)
     mut bad := false
+    L.num_script = 0
+    L.num_mixed = false
     c1 := peek2(L, 1)
     based := peek(L) == 48 and (
         c1 == 120 or c1 == 88 or c1 == 98 or c1 == 66 or c1 == 111 or c1 == 79
@@ -231,6 +271,13 @@ func scan_number(L &: Lx):
     end
     if bad:
         error_at(L, b, "misplaced '_' separator in numeric literal")
+    end
+    if L.num_mixed:
+        error_at(
+            L,
+            b,
+            "a number must use one kind of digits: write all of them as 0-9, as ۰-۹ or as ٠-٩"
+        )
     end
     if unit and not L.layout_attr:
         error_at(
@@ -247,6 +294,14 @@ func scan_number(L &: Lx):
     clean := normalize_number(text)
     mut overflow := false
     mut v := decode_number(clean, is_float, overflow)
+    if not based and not is_float and not unit and not named and not L.layout_mode and pct == 0 and
+        str.Len(clean) > 1 and byte_at(clean, 0) == 48 and is_digit(byte_at(clean, 1)):
+        error_at(
+            L,
+            b,
+            "a decimal integer cannot start with 0: remove the leading zeros, or write 0o before the digits for an octal number"
+        )
+    end
     if pct > 0 and not L.layout_attr:
         v = tok.ValueFloat(percent_text(clean).ToFloat())
         is_float = true

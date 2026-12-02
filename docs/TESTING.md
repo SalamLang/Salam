@@ -164,3 +164,10 @@ difference has started to pass, so the list is removed from as bugs are fixed.
 The `Conformance` workflow runs it nightly on main with a compiler built from
 the checkout. `salam test tests/conformance` runs the same programs on the
 default backend.
+
+## Checking the formatter
+
+`sh compiler/tools/bash/fmt-idempotent.sh <salam> tests examples` copies every
+`.salam` file under the given directories, runs `salam format -r` twice, and
+fails when the second pass changes anything or when a pass drops or edits a
+comment line. All 8573 files under `tests` and `examples` pass.

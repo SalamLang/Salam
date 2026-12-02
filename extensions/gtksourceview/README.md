@@ -91,6 +91,10 @@ from a shell with it on `PATH`. A project made by `salam init` lists its
 platforms in `salam.toml`; swap `--platform=web` for `js`, `android`, `ios`,
 `linux`, `macos`, `windows` or `all`.
 
+### Format on save
+
+gedit and Pluma external tools run on a shortcut or a menu entry, not on save. Bind the Format tool above to a shortcut and use it before saving, or run `salam format --check -r .` in CI or a Git pre-commit hook. Formatting is idempotent (a second pass changes nothing) and keeps every comment, so format on save never produces a diff on the next save.
+
 ### GNOME Builder
 
 Builder reads a `.buildconfig` in the project folder, which is also what

@@ -681,6 +681,11 @@ See the [Docker section in the main README](../README.md#-docker--docker-compose
 | [Examples](../tests/en/)                                                                                                     | Ready-to-run programs covering basics, types, stdlib, and more  |
 | [Editor readme](../editor/README.md)                                                                                         | How the WebAssembly playground is built and served              |
 | [Platform & word-size support](PLATFORMS.md)                                                                                 | 32-bit vs 64-bit, the three backends, release matrix            |
+| [Backend tiers](design/BACKENDS.md)                                                                                          | Which backends are tier 1, and the known differences            |
+| [Standard library tiers](STD_TIERS.md)                                                                                       | Which std packages are stable and which are experimental        |
+| [Stability policy](STABILITY.md)                                                                                             | What a release may break and how it is announced                |
+| [Road to 1.0](ROADMAP_1_0.md)                                                                                                | What has to be true before 1.0, and where each item stands      |
+| [Persian and English terms](GLOSSARY_FA_EN.md)                                                                               | One table of every keyword, type and built-in method name       |
 | [Contributing Guide](../CONTRIBUTING.md)                                                                                     | How to fork, branch, build, and open a pull request             |
 | [Code of Conduct](../CODE_OF_CONDUCT.md)                                                                                     | Community standards                                             |
 | [Visual Studio Code extension](https://marketplace.visualstudio.com/items?itemName=salamlanguage.salam-programming-language) | Syntax highlighting and language support for Visual Studio Code |

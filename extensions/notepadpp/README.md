@@ -79,6 +79,10 @@ Run commands`.
 In a project made by `salam init`, `Salam: Run project` serves the web page with
 live reload (or starts the first platform in `salam.toml`).
 
+### Format on save
+
+Notepad++ has no save hook of its own, but the NppExec plugin can run a script when a file is saved (see its `Advanced Options`). Point that script at `salam format "$(FULL_CURRENT_PATH)"`; Notepad++ then offers to reload the file. Formatting is idempotent (a second pass changes nothing) and keeps every comment, so format on save never produces a diff on the next save.
+
 ### NppExec alternative
 
 If you have the NppExec plugin, `nppexec/salam.nppexec` holds the same commands

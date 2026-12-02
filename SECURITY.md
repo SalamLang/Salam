@@ -19,3 +19,7 @@ You can expect an answer within a few days. When the report is confirmed, the fi
 - The installers and the release packages.
 
 Bugs that need a program to already misuse the language (for example freeing a buffer twice by hand) are normal bugs, not vulnerabilities, unless the standard library makes them easy to trigger from untrusted input.
+
+## Cryptography status
+
+The cryptography, TLS, SSH, JWT and VPN packages in `std/` are experimental until they have had a review. The scope and method are in [docs/design/SECURITY_REVIEW_PLAN.md](docs/design/SECURITY_REVIEW_PLAN.md), and the tier of each package is in [docs/STD_TIERS.md](docs/STD_TIERS.md).

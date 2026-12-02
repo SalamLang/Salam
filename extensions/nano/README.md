@@ -48,6 +48,10 @@ With a `.salam` buffer open:
 The linter lists each error with its line; `^Y` and `^V` step between them.
 The formatter rewrites the buffer in place; save with `^O` afterwards.
 
+### Format on save
+
+nano cannot run a command on save. Format with `^T` then `^O` before `^O` (Write Out), or keep the project formatted with `salam format --check -r .` in CI or a Git pre-commit hook. Formatting is idempotent (a second pass changes nothing) and keeps every comment, so format on save never produces a diff on the next save.
+
 ## Run and build with ^T
 
 `^T` (Execute) is the general way to run anything from nano. Press `^T`, then

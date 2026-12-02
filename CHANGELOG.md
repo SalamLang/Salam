@@ -20,7 +20,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Behaviour changes
 
-- `else if cond:` is an error (E424, Persian `وگرنه اگر شرط:`): a chain of conditions is written `else cond:`, one keyword for the job. The fix-it removes the `if`, and `salam check --fix` applies it. `else cond:`, `else:` and chains inside an if expression are unchanged. The repository itself, its docs, books and lessons now use `else cond:` everywhere. (#PR)
+- `else if cond:` is an error (E424, Persian `وگرنه اگر شرط:`): a chain of conditions is written `else cond:`, one keyword for the job. The fix-it removes the `if`, and `salam check --fix` applies it. `else cond:`, `else:` and chains inside an if expression are unchanged. The repository itself, its docs, books and lessons now use `else cond:` everywhere. (#4581)
 
 ## 0.7.4 (2026-12-01)
 

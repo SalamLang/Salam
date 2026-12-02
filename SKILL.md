@@ -317,6 +317,9 @@ end
   subjects, a `switch` with no matching label and no `else` does nothing.
 - **Not usable on a `Variant`** subject - that is a semantic error that tells
   you to use `match`'s type patterns instead (see §3).
+- **W313** - a declared name that mixes Latin letters with Cyrillic or Greek
+  letters (look-alikes such as a Cyrillic `a` inside `pass`) is a warning; pure
+  Cyrillic, pure Greek and Persian names are never flagged.
 - **W145 (opt-in lint)** - `salam check --switch-lint=warn` flags a run of
   tests (4 or more by default, `--switch-lint-min=N`) that compare the same
   side-effect-free `x` with constants and could be one `switch`: `x == K`,

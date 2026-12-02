@@ -49,6 +49,12 @@ In a pattern, `_` skips a value you do not need, and `Voucher v` binds the whole
 
 An enum with data needs at least two cases, and its cases cannot also have `= value`.
 
+## Methods on an enum {#methods}
+
+An enum can declare methods after its members, the same way a struct does. Inside a method `this` is the value, so `this == Dir.Up` and `match this:` work, and the call reads `d.Flip()`. A method may not be `mut func`, because an enum value cannot change in place; return a new value instead. An enum with type parameters takes its methods in an `impl` block.
+
+{{example.enum-methods}}
+
 ## Generic enums {#generic}
 
 An enum that carries data can be generic too. `Maybe<T>` either holds a value or holds nothing: a safe way to say "there is no result" without a null.

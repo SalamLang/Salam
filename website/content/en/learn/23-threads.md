@@ -77,6 +77,12 @@ end
 
 The arguments are worked out when the `go` line runs, not when the task starts, so `go work(i)` inside a loop sends each turn's own value. `go` stays an ordinary name everywhere else, so a variable called `go` keeps working. For a result, an error, a limit of your own or a task that waits on other tasks, use `pool.Async`, `pool.NewGroup` and `pool.NewElastic` from [pool](/std/pool/).
 
+## Tasks that return a value {#task}
+
+A `go` call has no result. When a job should hand back a value, start it with `pool.StartTask(p, sample, fn)` and collect it with `pool.AwaitTask(t)`. The second argument is a sample value that only fixes the type, so `0` makes a `Task<int>` and `""` a `Task<str>`. `pool.TaskDone(t)` checks without waiting and `pool.DiscardTask(t)` frees the task. A task has no error channel, so put the status in the value you return.
+
+{{example.task-value}}
+
 ## More tools {#more}
 
 | Need                                     | Reach for                                                |

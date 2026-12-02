@@ -46,6 +46,12 @@ match can test a struct against its fields. `x = 0` means the field has to equal
 
 {{example.match-struct}}
 
+## Tuple patterns {#tuple-patterns}
+
+A pattern may be a tuple. Match on `(x, y)` and write the arms as `(0, 0)`, `(0, _)` or `(_, 0)`: each position holds a value to compare, a name to bind, or `_` for a part you do not care about. Patterns nest, so a tuple can hold an enum case with its own data, and `P { x = 1 }` matches a struct by one field.
+
+{{example.match-tuple}}
+
 ## switch {#switch}
 
 `switch` is a statement for choosing between cases. A case label can be one value, several values separated by commas, or a range such as `1 to 3`. If a case does not end with `break`, execution falls into the next one, so write `break` wherever you do not want that.

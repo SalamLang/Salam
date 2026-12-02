@@ -42,6 +42,10 @@ A variable declared inside a branch disappears at that branch's `end`. When each
 
 {{example.cond-scope}}
 
+The same chain, written as one value with the `if` expression:
+
+{{example.cond-if-expr}}
+
 ## Returning early {#guard}
 
 Deeply nested ifs are hard to read. Inside a function, check for each problem in turn and `ret` as soon as one is found. What is left at the bottom is the normal case, with no nesting at all.

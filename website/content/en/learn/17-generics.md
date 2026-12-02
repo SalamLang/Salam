@@ -58,6 +58,20 @@ A plain `<T>` knows nothing about `T`, so the body cannot call methods on it. A 
 
 Each `Board` holds a single type: a `Board<Player>` cannot also hold a `Bid`. That is the other side of the speed of generics, and it is exactly the problem `dyn` solves.
 
+## Built-in bounds and generic methods {#builtin-bounds}
+
+Four bounds need no interface of your own: `Ordered` accepts numbers, `str` and `char`, `Numeric` accepts numbers, `Equatable` accepts numbers, `str`, `char`, `bool` and enums, and `Hashable` accepts integers, `str`, `char`, `bool` and enums. A type that does not fit is an error at the call.
+
+A method of a generic struct can have type parameters of its own: `Map<U>` below turns a `Box<T>` into a `Box<U>`, and `U` is worked out from the function you pass. The type arguments of a struct literal come from its fields, so `Box { v = 21 }` is a `Box<int>`; write them after the name, `Box<i64> { v = 7 }`, when you want another type.
+
+{{example.generic-bounds}}
+
+## Interfaces with type parameters {#generic-interface}
+
+An interface can take a type parameter too. `interface Container<T>` is filled in where a type is written, as in `dyn Container<int>` or a bound `<C: Container<int>>`, and a struct satisfies it by having methods with the filled-in signatures. `impl Container<int> on X`, `use Container<int>` and default methods in a generic interface are not supported yet.
+
+{{example.generic-interface}}
+
 ## Mixed collections with dyn {#dyn}
 
 `dyn Notifier` is a value of any type that implements `Notifier`, decided at runtime. With it, one list can hold different types: the `Vector<dyn Notifier>` below holds an email sender and two SMS senders, and one loop sends through all of them. A struct field can be `dyn` as well, so an alert can be wired to whichever channel you choose.

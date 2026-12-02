@@ -45,6 +45,12 @@ If a calculation goes past the end of its type, the number wraps around to the o
 
 So pick the type from the largest value you expect, not the first value you see. Use `i64` for counters, sizes of files, money in the smallest unit and time in milliseconds, and keep unsigned types for things that really are never negative, such as bytes.
 
+## A literal takes the type it is given {#literals}
+
+A whole number written in the code, or an expression made only of such numbers like `2 * 3` or `-5`, is accepted wherever a narrower integer type is expected, as long as the value fits: an argument, a struct field, an array element, an assignment, a returned value. `shade(200)` works for a `u8` parameter and `shade(300)` is an error, and so is any variable of a wider type, because only the written value is known to fit. Arithmetic keeps its own types.
+
+{{example.type-literal-fit}}
+
 ## Decimal numbers {#floats}
 
 A decimal literal such as `2.5` is an `f64`, and it can be written with an exponent: `1.5e3` is 1500. Printing uses the shortest form that reads back as the same number, so `10.0` prints as `10`. Decimal numbers are stored in binary, and most decimal fractions have no exact binary form:

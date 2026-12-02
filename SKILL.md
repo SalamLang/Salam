@@ -244,6 +244,13 @@ builds; most are always on, a few are opt-in with `salam check --lint=NAME`.
 - Printing a struct (`println a`) from another package skips its private
   fields, so a value never prints what the package keeps hidden. Inside the
   package, and for `pub` fields, the output is as before.
+- **W334**: a call whose result is dropped, when the function carries
+  `@must_use "reason"` (Persian `@نتیجه‌لازم`) and returns a value. Use the
+  value, or write `_ := f()` to ignore it on purpose. No standard library
+  function is marked yet.
+- **`shadow`** (opt-in, W335): a `:=` in an inner block that hides a local or
+  parameter of an enclosing block. Use another name so the outer value stays
+  reachable.
 
 **Negate with `-x`, never by subtracting from zero.** `0 - x`, `0 - 1` and
 `0.0 - v` are compile error `E304`: write `-x`, `-1` and `-v`, and

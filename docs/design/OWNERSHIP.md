@@ -344,8 +344,21 @@ of its strings, freeing one by hand, calling `Release()` yourself, `throw`,
 `ret`, `break`, `continue` or `throw` is also left alone, and a path that
 leaves the body early skips the release.
 
-Still not freed: errors that pass through your own functions, messages made by
-`throw "a" + b`, and the context built by a second `Wrap`.
+`throw "a" + b` (a `str` made by a join) builds its `Error` with `OwnMessage()`,
+so the message is heap text that `e.Release()` frees. After `Release()` the
+message is `""`: do not also `mem.Free(e.message)` it. A message that is a
+literal or a variable is not owned and is left alone. A catch that does not call
+`Release()` still leaks the message, as before, unless the auto release above
+applies.
+
+`Wrap` on an error that already has a context joins the two texts into a new
+heap string and `Release()` frees it with the other strings. In a chain such as
+`e.Wrap("a").Wrap("b").Wrap("c")` only the context of the last `Wrap` belongs to
+the error you keep; the text built by the middle `Wrap` is dropped with the
+temporary error and leaks.
+
+Still not freed: errors that pass through your own functions, and the
+intermediate contexts of a `Wrap` chain longer than two.
 
 ### Reassigned string locals
 

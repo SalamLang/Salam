@@ -237,6 +237,13 @@ builds; most are always on, a few are opt-in with `salam check --lint=NAME`.
   `repeat n in i:`, guard the loop, or write `repeat a downto b` (Persian
   `تکرار a نزولی b`), which only counts down and runs zero times when `a` is
   below `b`. A loop whose body uses its counter as an array index is left to W147 to W158.
+- **W333**: a `pub` function, field or global of a package uses a private type
+  of that package in its signature or type. Other packages receive values of
+  that type but cannot name it: mark the type `pub`, or keep it out of the
+  public signature. Standard library and library files are not checked.
+- Printing a struct (`println a`) from another package skips its private
+  fields, so a value never prints what the package keeps hidden. Inside the
+  package, and for `pub` fields, the output is as before.
 
 **Negate with `-x`, never by subtracting from zero.** `0 - x`, `0 - 1` and
 `0.0 - v` are compile error `E304`: write `-x`, `-1` and `-v`, and

@@ -3192,6 +3192,7 @@ salam deps                                  # after a clone: download what salam
 salam deps sums                             # module@version sum lines for registry/sums.txt
 salam search words                          # std library + registry/index.toml
 salam test                                  # runs every *_test.salam and *.test.salam (parallel)
+salam bind foo.h [--link=foo] [-o foo.salam]  # extern declarations from a simple C header
 salam install github.com/owner/tool         # build its main.salam into ~/.salam/bin; salam uninstall
 ```
 

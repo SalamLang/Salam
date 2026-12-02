@@ -1,0 +1,1051 @@
+package cli
+
+import os
+import io
+import str
+import conv
+
+include dr "../driver/driver.salam"
+include i18 "../i18n.salam"
+include co "../sal_core.salam"
+
+const kBindIdent := 0
+const kBindNumber := 1
+const kBindPunct := 2
+const kBindString := 3
+
+struct BindTok:
+    pub kind: int = 0
+    pub text: str = ""
+end
+
+struct BindSpec:
+    pub ok: bool = true
+    pub reason: str = ""
+    pub text: str = ""
+    pub is_const: bool = false
+    pub is_char: bool = false
+    pub unsigned_: bool = false
+    pub signed_: bool = false
+    pub shorts: int = 0
+    pub longs: int = 0
+    pub base: str = ""
+    pub name: str = ""
+    pub tag: str = ""
+    pub is_struct: bool = false
+    pub is_enum: bool = false
+    pub is_union: bool = false
+end
+
+struct BindDecl:
+    pub ok: bool = true
+    pub reason: str = ""
+    pub text: str = ""
+    pub name: str = ""
+    pub stars: int = 0
+    pub array: bool = false
+    pub fnptr: bool = false
+end
+
+struct BindCtx:
+    pub toks: Vector<BindTok> = Vector {}
+    pub pos: int = 0
+    pub known: Vector<str> = Vector {}
+    pub opaque: Vector<str> = Vector {}
+    pub consts: Vector<str> = Vector {}
+    pub types: Vector<str> = Vector {}
+    pub funcs: Vector<str> = Vector {}
+    pub nfuncs: int = 0
+    pub nstructs: int = 0
+    pub nconsts: int = 0
+    pub skipped: int = 0
+end
+
+func bind_is_alpha(c: int): bool:
+    ret (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95
+end
+
+func bind_is_digit(c: int): bool:
+    ret c >= 48 and c <= 57
+end
+
+func bind_has(v: Vector<str>, s: str): bool:
+    each x in v:
+        if str.Equals(x, s):
+            ret true
+        end
+    end
+    ret false
+end
+
+func bind_reserved(name: str): bool:
+    words := [
+        "in", "to", "by", "on", "type", "each", "repeat", "until", "match", "switch", "layout",
+        "component", "impl", "export", "input", "eq", "neq", "lt", "gt", "lte", "gte", "and", "or",
+        "not", "try", "catch", "throw", "func", "ret", "end", "if", "else", "mut", "struct", "enum",
+        "extern", "link", "import", "include", "package", "defer", "break", "continue", "pub", "as",
+        "true", "false", "null", "go", "spawn", "server", "rule", "page", "const", "case", "this",
+        "void", "int", "str", "bool", "char", "size", "uint", "float", "pure", "inline", "noinline",
+        "noret", "interface", "static", "default", "dyn", "stdcall", "for", "while", "var", "let",
+        "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "f32", "f64", "usize", "Vector",
+        "HashMap"
+    ]
+    repeat words.Len() in i:
+        if str.Equals(words[i], name):
+            ret true
+        end
+    end
+    ret false
+end
+
+func bind_strip_comments(text: str): str:
+    n := str.Len(text)
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    mut i := 0
+    until i < n:
+        c := co.ByteAt(text, i)
+        if c == 47 and i + 1 < n and co.ByteAt(text, i + 1) == 42:
+            i += 2
+            until i + 1 < n and not (co.ByteAt(text, i) == 42 and co.ByteAt(text, i + 1) == 47):
+                if co.ByteAt(text, i) == 10:
+                    str.BufAppend(b, "\n")
+                end
+                i++
+            end
+            i += 2
+            str.BufAppend(b, " ")
+        else c == 47 and i + 1 < n and co.ByteAt(text, i + 1) == 47:
+            until i < n and co.ByteAt(text, i) != 10:
+                i++
+            end
+        else c == 34:
+            start := i
+            i++
+            until i < n and co.ByteAt(text, i) != 34:
+                if co.ByteAt(text, i) == 92:
+                    i++
+                end
+                i++
+            end
+            i++
+            if i > n:
+                i = n
+            end
+            str.BufAppend(b, str.Substr(text, start, i - start))
+        else:
+            str.BufAppend(b, str.Substr(text, i, 1))
+            i++
+        end
+    end
+    ret str.BufStr(b)
+end
+
+func bind_const_value(raw: str): str:
+    mut v := str.Trim(raw)
+    until str.Len(v) >= 2 and str.StartsWith(v, "(") and str.EndsWith(v, ")"):
+        v = str.Trim(str.Substr(v, 1, str.Len(v) - 2))
+    end
+    if str.Len(v) == 0:
+        ret ""
+    end
+    if str.StartsWith(v, "\"") and str.EndsWith(v, "\"") and str.Len(v) >= 2:
+        ret v
+    end
+    sh := str.IndexOf(v, "<<")
+    if sh > 0:
+        l := bind_const_value(str.Substr(v, 0, sh))
+        r := bind_const_value(str.Substr(v, sh + 2, str.Len(v) - sh - 2))
+        if str.Len(l) > 0 and str.Len(r) > 0:
+            lv := conv.ParseIntOr(l, -1)
+            rv := conv.ParseIntOr(r, -1)
+            if lv >= 0 and rv >= 0 and rv < 62:
+                mut out := lv
+                steps := rv as int
+                repeat steps:
+                    out *= 2
+                end
+                ret conv.FormatInt(out)
+            end
+        end
+        ret ""
+    end
+    mut sign := ""
+    if str.StartsWith(v, "-"):
+        sign = "-"
+        v = str.Trim(str.Substr(v, 1, str.Len(v) - 1))
+    end
+    until str.Len(v) > 1 and
+        (str.EndsWith(v, "u") or str.EndsWith(v, "U") or str.EndsWith(v, "l") or
+            str.EndsWith(v, "L")):
+        v = str.Substr(v, 0, str.Len(v) - 1)
+    end
+    if str.Len(v) == 0:
+        ret ""
+    end
+    hex := str.StartsWith(v, "0x") or str.StartsWith(v, "0X")
+    n := str.Len(v)
+    mut k := hex ? 2 : 0
+    if hex and n == 2:
+        ret ""
+    end
+    mut dots := 0
+    until k < n:
+        c := co.ByteAt(v, k)
+        okc := bind_is_digit(c) or (hex and ((c >= 65 and c <= 70) or (c >= 97 and c <= 102))) or
+            (not hex and c == 46)
+        if not okc:
+            ret ""
+        end
+        if c == 46:
+            dots++
+        end
+        k++
+    end
+    if dots > 1:
+        ret ""
+    end
+    if not hex and dots == 0 and n > 1 and str.StartsWith(v, "0"):
+        ret ""
+    end
+    ret sign + v
+end
+
+func bind_prepare(text: str, ctx &: BindCtx): str:
+    clean := bind_strip_comments(text)
+    joined := str.Replace(clean, "\\\n", " ")
+    lines := str.Split(joined, "\n")
+    defer lines.Free()
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    each l in lines:
+        t := str.Trim(l)
+        if str.StartsWith(t, "#"):
+            body := str.Trim(str.Substr(t, 1, str.Len(t) - 1))
+            if str.StartsWith(body, "define "):
+                rest := str.Trim(str.Substr(body, 7, str.Len(body) - 7))
+                mut k := 0
+                until k < str.Len(rest) and (bind_is_alpha(
+                    co.ByteAt(rest, k)
+                ) or bind_is_digit(co.ByteAt(rest, k))):
+                    k++
+                end
+                name := str.Substr(rest, 0, k)
+                after := str.Substr(rest, k, str.Len(rest) - k)
+                if str.Len(name) > 0 and not str.StartsWith(after, "(") and not bind_reserved(name):
+                    val := bind_const_value(after)
+                    if str.Len(val) > 0:
+                        ctx.consts.Push("pub const " + name + " := " + val)
+                        ctx.nconsts++
+                    end
+                end
+            end
+            str.BufAppend(b, "\n")
+        else:
+            str.BufAppend(b, l + "\n")
+        end
+    end
+    ret str.BufStr(b)
+end
+
+func bind_lex(text: str, toks &: Vector<BindTok>):
+    n := str.Len(text)
+    mut i := 0
+    until i < n:
+        c := co.ByteAt(text, i)
+        if c == 32 or c == 9 or c == 10 or c == 13:
+            i++
+        else bind_is_alpha(c):
+            start := i
+            until i < n and (bind_is_alpha(
+                co.ByteAt(text, i)
+            ) or bind_is_digit(co.ByteAt(text, i))):
+                i++
+            end
+            toks.Push(BindTok { kind = kBindIdent, text = str.Substr(text, start, i - start) })
+        else bind_is_digit(c):
+            start := i
+            until i < n and (bind_is_alpha(
+                co.ByteAt(text, i)
+            ) or bind_is_digit(co.ByteAt(text, i)) or co.ByteAt(text, i) == 46):
+                i++
+            end
+            toks.Push(BindTok { kind = kBindNumber, text = str.Substr(text, start, i - start) })
+        else c == 34:
+            start := i
+            i++
+            until i < n and co.ByteAt(text, i) != 34:
+                if co.ByteAt(text, i) == 92:
+                    i++
+                end
+                i++
+            end
+            i++
+            if i > n:
+                i = n
+            end
+            toks.Push(BindTok { kind = kBindString, text = str.Substr(text, start, i - start) })
+        else c == 39:
+            i++
+            until i < n and co.ByteAt(text, i) != 39:
+                if co.ByteAt(text, i) == 92:
+                    i++
+                end
+                i++
+            end
+            i++
+            toks.Push(BindTok { kind = kBindNumber, text = "0" })
+        else c == 46 and i + 2 < n and co.ByteAt(text, i + 1) == 46 and
+            co.ByteAt(text, i + 2) == 46:
+            toks.Push(BindTok { kind = kBindPunct, text = "..." })
+            i += 3
+        else:
+            toks.Push(BindTok { kind = kBindPunct, text = str.Substr(text, i, 1) })
+            i++
+        end
+    end
+end
+
+func bind_at(ctx &: BindCtx, s: str): bool:
+    ret ctx.pos < ctx.toks.Len() and str.Equals(
+        ctx.toks.Get(ctx.pos).text, s
+    ) and ctx.toks.Get(ctx.pos).kind != kBindString
+end
+
+func bind_text(ctx &: BindCtx): str:
+    if ctx.pos >= ctx.toks.Len():
+        ret ""
+    end
+    ret ctx.toks.Get(ctx.pos).text
+end
+
+func bind_kind(ctx &: BindCtx): int:
+    if ctx.pos >= ctx.toks.Len():
+        ret -1
+    end
+    ret ctx.toks.Get(ctx.pos).kind
+end
+
+func bind_skip_group(ctx &: BindCtx, open: str, close: str):
+    mut depth := 0
+    until ctx.pos < ctx.toks.Len():
+        if bind_at(ctx, open):
+            depth++
+        else bind_at(ctx, close):
+            depth--
+            if depth <= 0:
+                ctx.pos++
+                ret
+            end
+        end
+        ctx.pos++
+    end
+end
+
+func bind_skip_to_semi(ctx &: BindCtx):
+    until ctx.pos < ctx.toks.Len():
+        if bind_at(ctx, ";"):
+            ctx.pos++
+            ret
+        end
+        if bind_at(ctx, "{"):
+            bind_skip_group(ctx, "{", "}")
+            if bind_at(ctx, ";"):
+                ctx.pos++
+            end
+            ret
+        end
+        ctx.pos++
+    end
+end
+
+func bind_skip_attr(ctx &: BindCtx):
+    until ctx.pos < ctx.toks.Len():
+        t := bind_text(ctx)
+        if str.Equals(
+            t, "__attribute__"
+        ) or str.Equals(
+            t, "__declspec"
+        ) or str.Equals(t, "_Alignas") or str.Equals(t, "__asm__") or str.Equals(t, "asm"):
+            ctx.pos++
+            if bind_at(ctx, "("):
+                bind_skip_group(ctx, "(", ")")
+            end
+        else:
+            ret
+        end
+    end
+end
+
+func bind_builtin_typedef(name: str): str:
+    if str.Equals(name, "int8_t"):
+        ret "i8"
+    else str.Equals(name, "uint8_t"):
+        ret "u8"
+    else str.Equals(name, "int16_t"):
+        ret "i16"
+    else str.Equals(name, "uint16_t"):
+        ret "u16"
+    else str.Equals(name, "int32_t"):
+        ret "i32"
+    else str.Equals(name, "uint32_t"):
+        ret "u32"
+    else str.Equals(name, "int64_t") or str.Equals(name, "ssize_t") or str.Equals(
+        name, "intptr_t"
+    ) or str.Equals(
+        name, "ptrdiff_t"
+    ) or str.Equals(name, "off_t") or str.Equals(name, "time_t"):
+        ret "i64"
+    else str.Equals(name, "uint64_t") or str.Equals(name, "uintptr_t"):
+        ret "u64"
+    else str.Equals(name, "size_t"):
+        ret "usize"
+    else str.Equals(name, "wchar_t"):
+        ret "i32"
+    else str.Equals(name, "FILE"):
+        ret "void"
+    end
+    ret ""
+end
+
+func bind_is_spec_word(w: str): bool:
+    words := [
+        "const", "volatile", "restrict", "__restrict", "__restrict__", "unsigned", "signed",
+        "short", "long", "int", "char", "float", "double", "void", "_Bool", "bool", "struct",
+        "union", "enum", "inline", "__inline", "__inline__", "extern", "static", "register",
+        "_Noreturn", "__extension__", "typedef"
+    ]
+    repeat words.Len() in i:
+        if str.Equals(words[i], w):
+            ret true
+        end
+    end
+    ret false
+end
+
+func bind_scan_spec(ctx &: BindCtx, sp &: BindSpec, is_static &: bool):
+    until ctx.pos < ctx.toks.Len():
+        bind_skip_attr(ctx)
+        if bind_kind(ctx) != kBindIdent:
+            ret
+        end
+        w := bind_text(ctx)
+        if str.Equals(w, "const"):
+            sp.is_const = true
+            ctx.pos++
+        else str.Equals(w, "static"):
+            is_static = true
+            ctx.pos++
+        else str.Equals(w, "unsigned"):
+            sp.unsigned_ = true
+            ctx.pos++
+        else str.Equals(w, "signed"):
+            sp.signed_ = true
+            ctx.pos++
+        else str.Equals(w, "short"):
+            sp.shorts++
+            ctx.pos++
+        else str.Equals(w, "long"):
+            sp.longs++
+            ctx.pos++
+        else str.Equals(w, "int") or str.Equals(w, "float") or str.Equals(w, "double") or
+            str.Equals(w, "void") or str.Equals(w, "_Bool") or str.Equals(w, "bool"):
+            sp.base = w
+            ctx.pos++
+        else str.Equals(w, "char"):
+            sp.base = w
+            sp.is_char = true
+            ctx.pos++
+        else str.Equals(w, "struct") or str.Equals(w, "union") or str.Equals(w, "enum"):
+            sp.is_struct = str.Equals(w, "struct")
+            sp.is_union = str.Equals(w, "union")
+            sp.is_enum = str.Equals(w, "enum")
+            ctx.pos++
+            if bind_kind(ctx) == kBindIdent:
+                sp.tag = bind_text(ctx)
+                ctx.pos++
+            end
+            ret
+        else bind_is_spec_word(w):
+            ctx.pos++
+        else:
+            if str.Len(sp.base) == 0 and str.Len(sp.name) == 0 and sp.shorts == 0 and
+                sp.longs == 0 and not sp.unsigned_ and not sp.signed_:
+                sp.name = w
+                ctx.pos++
+                ret
+            end
+            ret
+        end
+    end
+end
+
+func bind_scalar(sp: BindSpec): str:
+    if sp.is_char:
+        if sp.unsigned_:
+            ret "u8"
+        end
+        ret "i8"
+    end
+    if str.Equals(sp.base, "float"):
+        ret "f32"
+    end
+    if str.Equals(sp.base, "double"):
+        if sp.longs > 0:
+            ret ""
+        end
+        ret "f64"
+    end
+    if str.Equals(sp.base, "void"):
+        ret "void"
+    end
+    if str.Equals(sp.base, "_Bool") or str.Equals(sp.base, "bool"):
+        ret "bool"
+    end
+    if sp.shorts > 0:
+        ret sp.unsigned_ ? "u16" : "i16"
+    end
+    if sp.longs > 0:
+        ret sp.unsigned_ ? "u64" : "i64"
+    end
+    ret sp.unsigned_ ? "u32" : "i32"
+end
+
+func bind_resolve(ctx &: BindCtx, sp: BindSpec, stars: int): str:
+    if sp.is_union:
+        ret ""
+    end
+    if sp.is_struct:
+        if bind_has(ctx.known, sp.tag):
+            ret sp.tag
+        end
+        if stars > 0 or bind_has(ctx.opaque, sp.tag):
+            ret "void"
+        end
+        ret ""
+    end
+    if sp.is_enum:
+        ret "i32"
+    end
+    if str.Len(sp.name) > 0:
+        if bind_has(ctx.known, sp.name):
+            ret sp.name
+        end
+        if bind_has(ctx.opaque, sp.name):
+            ret "void"
+        end
+        ret bind_builtin_typedef(sp.name)
+    end
+    ret bind_scalar(sp)
+end
+
+func bind_declarator(ctx &: BindCtx, sp: BindSpec, d &: BindDecl, in_param: bool):
+    mut stars := 0
+    until bind_at(ctx, "*") or bind_at(ctx, "const") or bind_at(ctx, "restrict") or bind_at(
+        ctx, "__restrict"
+    ) or bind_at(ctx, "volatile"):
+        if bind_at(ctx, "*"):
+            stars++
+        end
+        ctx.pos++
+    end
+    d.stars = stars
+    if bind_at(ctx, "(") and ctx.pos + 1 < ctx.toks.Len() and str.Equals(
+        ctx.toks.Get(ctx.pos + 1).text, "*"
+    ):
+        ctx.pos += 2
+        if bind_kind(ctx) == kBindIdent:
+            d.name = bind_text(ctx)
+            ctx.pos++
+        end
+        until ctx.pos < ctx.toks.Len() and not bind_at(ctx, ")"):
+            ctx.pos++
+        end
+        if bind_at(ctx, ")"):
+            ctx.pos++
+        end
+        if bind_at(ctx, "("):
+            bind_skip_group(ctx, "(", ")")
+        end
+        d.fnptr = true
+        d.text = "void*"
+        ret
+    end
+    if bind_kind(ctx) == kBindIdent and not bind_at(ctx, "const"):
+        d.name = bind_text(ctx)
+        ctx.pos++
+    end
+    until bind_at(ctx, "["):
+        d.array = true
+        bind_skip_group(ctx, "[", "]")
+    end
+    mut base := bind_resolve(ctx, sp, d.stars)
+    if sp.is_char and not sp.unsigned_ and d.stars > 0:
+        base = "u8"
+    end
+    if str.Len(base) == 0:
+        d.ok = false
+        d.reason = "unsupported type"
+        if sp.is_union:
+            d.reason = "unions are not supported"
+        else str.Len(sp.name) > 0:
+            d.reason = "unknown type " + sp.name
+        else str.Len(sp.tag) > 0:
+            d.reason = "unknown type struct " + sp.tag
+        else:
+            d.reason = "unsupported type"
+        end
+        ret
+    end
+    mut depth := d.stars
+    if d.array and in_param:
+        depth++
+    end
+    if sp.is_char and sp.is_const and depth == 1 and not sp.unsigned_ and in_param:
+        d.text = "str"
+        ret
+    end
+    mut out := base
+    if str.Equals(base, "void") and depth == 0 and in_param:
+        d.ok = false
+        d.reason = "void parameter"
+        ret
+    end
+    repeat depth:
+        out += "*"
+    end
+    d.text = out
+end
+
+func bind_enum_body(ctx &: BindCtx): bool:
+    ctx.pos++
+    mut next := 0 as i64
+    mut known_val := true
+    mut names := Vector {} as Vector<str>
+    mut vals := Vector {} as Vector<i64>
+    defer names.Free()
+    defer vals.Free()
+    until ctx.pos < ctx.toks.Len() and not bind_at(ctx, "}"):
+        if bind_kind(ctx) != kBindIdent:
+            ctx.pos++
+            continue
+        end
+        name := bind_text(ctx)
+        ctx.pos++
+        if bind_at(ctx, "="):
+            ctx.pos++
+            mut expr := ""
+            until ctx.pos < ctx.toks.Len() and not bind_at(ctx, ",") and not bind_at(ctx, "}"):
+                expr += bind_text(ctx)
+                ctx.pos++
+            end
+            v := bind_const_value(expr)
+            if str.Len(v) > 0 and not str.StartsWith(v, "\"") and not str.Contains(v, "."):
+                next = conv.ParseIntOr(v, 0)
+                known_val = true
+            else:
+                mut prev := -1
+                repeat names.Len() in pi:
+                    if str.Equals(names.Get(pi), str.Trim(expr)):
+                        prev = pi
+                    end
+                end
+                if prev >= 0:
+                    next = vals.Get(prev)
+                    known_val = true
+                else:
+                    known_val = false
+                end
+            end
+        end
+        if known_val and not bind_reserved(name):
+            names.Push(name)
+            vals.Push(next)
+            ctx.consts.Push("pub const " + name + " := " + conv.FormatInt(next))
+            ctx.nconsts++
+        else:
+            ctx.skipped++
+            io.EPrintln(
+                co.Format2(
+                    i18.Tr("bind: skipped %s: %s"),
+                    co.ArgStr(name),
+                    co.ArgStr(i18.Tr("the value is not a plain integer"))
+                )
+            )
+        end
+        next++
+        if bind_at(ctx, ","):
+            ctx.pos++
+        end
+    end
+    if bind_at(ctx, "}"):
+        ctx.pos++
+    end
+    ret true
+end
+
+func bind_struct_body(ctx &: BindCtx, name: str): bool:
+    ctx.pos++
+    mut fields := Vector {} as Vector<str>
+    defer fields.Free()
+    mut ok := true
+    mut why := ""
+    until ctx.pos < ctx.toks.Len() and not bind_at(ctx, "}"):
+        mut sp := BindSpec {}
+        mut is_static := false
+        bind_scan_spec(ctx, sp, is_static)
+        until ctx.pos < ctx.toks.Len() and not bind_at(ctx, ";"):
+            mut d := BindDecl {}
+            if (sp.is_struct or sp.is_union or sp.is_enum) and bind_at(ctx, "{"):
+                bind_skip_group(ctx, "{", "}")
+                ok = false
+                why = "a nested struct or union is not supported"
+                break
+            end
+            bind_declarator(ctx, sp, d, false)
+            if bind_at(ctx, ":"):
+                ok = false
+                why = "bit fields are not supported"
+                ctx.pos++
+            end
+            if not d.ok:
+                ok = false
+                why = d.reason
+            else d.array:
+                ok = false
+                why = "an array field is not supported"
+            else str.Len(d.name) > 0:
+                mut fname := d.name
+                if bind_reserved(fname):
+                    fname += "_"
+                end
+                fields.Push("    pub " + fname + ": " + d.text)
+            end
+            if bind_at(ctx, ","):
+                ctx.pos++
+                continue
+            end
+            break
+        end
+        if bind_at(ctx, ";"):
+            ctx.pos++
+        else:
+            bind_skip_to_semi(ctx)
+        end
+    end
+    if bind_at(ctx, "}"):
+        ctx.pos++
+    end
+    if not ok:
+        io.EPrintln(
+            co.Format2(
+                i18.Tr("bind: skipped %s: %s"), co.ArgStr("struct " + name), co.ArgStr(why)
+            )
+        )
+        ctx.skipped++
+        ret false
+    end
+    mut text := "pub struct " + name + ":\n"
+    each f in fields:
+        text += f + "\n"
+    end
+    text += "end"
+    ctx.types.Push(text)
+    ctx.known.Push(name)
+    ctx.nstructs++
+    ret true
+end
+
+func bind_typedef(ctx &: BindCtx):
+    ctx.pos++
+    mut sp := BindSpec {}
+    mut is_static := false
+    bind_scan_spec(ctx, sp, is_static)
+    mut body_name := ""
+    if (sp.is_struct or sp.is_enum or sp.is_union) and bind_at(ctx, "{"):
+        mut tag := sp.tag
+        save := ctx.pos
+        bind_skip_group(ctx, "{", "}")
+        mut alias := ""
+        if bind_kind(ctx) == kBindIdent:
+            alias = bind_text(ctx)
+        end
+        ctx.pos = save
+        if str.Len(tag) == 0:
+            tag = alias
+        end
+        body_name = tag
+        if sp.is_enum:
+            bind_enum_body(ctx)
+            if str.Len(alias) > 0 and bind_kind(ctx) == kBindIdent:
+                ctx.types.Push("pub type " + alias + " = i32")
+                ctx.known.Push(alias)
+                ctx.pos++
+            end
+        else sp.is_struct:
+            built := bind_struct_body(ctx, tag)
+            if bind_kind(ctx) == kBindIdent:
+                alias2 := bind_text(ctx)
+                if built and not str.Equals(alias2, tag):
+                    ctx.types.Push("pub type " + alias2 + " = " + tag)
+                    ctx.known.Push(alias2)
+                else not built:
+                    ctx.opaque.Push(alias2)
+                end
+                ctx.pos++
+            end
+        else:
+            bind_skip_group(ctx, "{", "}")
+            ctx.skipped++
+            io.EPrintln(
+                co.Format2(
+                    i18.Tr("bind: skipped %s: %s"),
+                    co.ArgStr("union " + body_name),
+                    co.ArgStr(i18.Tr("unions are not supported"))
+                )
+            )
+        end
+        bind_skip_to_semi(ctx)
+        ret
+    end
+    mut d := BindDecl {}
+    bind_declarator(ctx, sp, d, false)
+    if str.Len(d.name) == 0:
+        bind_skip_to_semi(ctx)
+        ret
+    end
+    if sp.is_struct and str.Len(sp.tag) > 0 and not bind_has(ctx.known, sp.tag) and d.stars == 0:
+        ctx.opaque.Push(d.name)
+        if str.Len(sp.tag) > 0:
+            ctx.opaque.Push(sp.tag)
+        end
+    else d.ok and not str.Equals(d.name, d.text):
+        if bind_reserved(d.name):
+            ctx.skipped++
+        else d.stars == 0 and str.Equals(d.text, "void"):
+            ctx.opaque.Push(d.name)
+        else:
+            ctx.types.Push("pub type " + d.name + " = " + d.text)
+            ctx.known.Push(d.name)
+        end
+    else not d.ok:
+        ctx.skipped++
+        io.EPrintln(
+            co.Format2(
+                i18.Tr("bind: skipped %s: %s"), co.ArgStr("typedef " + d.name), co.ArgStr(d.reason)
+            )
+        )
+    end
+    bind_skip_to_semi(ctx)
+end
+
+func bind_function(ctx &: BindCtx, ret_decl: BindDecl, is_static: bool):
+    name := ret_decl.name
+    mut params := Vector {} as Vector<str>
+    defer params.Free()
+    mut variadic := false
+    mut ok := ret_decl.ok
+    mut why := ret_decl.reason
+    ctx.pos++
+    mut index := 0
+    until ctx.pos < ctx.toks.Len() and not bind_at(ctx, ")"):
+        if bind_at(ctx, "..."):
+            variadic = true
+            ctx.pos++
+            continue
+        end
+        if bind_at(ctx, ","):
+            ctx.pos++
+            continue
+        end
+        mut psp := BindSpec {}
+        mut pstatic := false
+        bind_scan_spec(ctx, psp, pstatic)
+        mut pd := BindDecl {}
+        bind_declarator(ctx, psp, pd, true)
+        if not pd.ok and str.Equals(pd.reason, "void parameter"):
+            continue
+        end
+        if not pd.ok:
+            ok = false
+            why = pd.reason
+        else:
+            mut pname := pd.name
+            if str.Len(pname) == 0:
+                pname = "a" + conv.FormatInt(index as i64)
+            end
+            if bind_reserved(pname):
+                pname += "_"
+            end
+            params.Push(pname + ": " + pd.text)
+        end
+        index++
+        if not bind_at(ctx, ",") and not bind_at(ctx, ")"):
+            ctx.pos++
+        end
+    end
+    if bind_at(ctx, ")"):
+        ctx.pos++
+    end
+    bind_skip_attr(ctx)
+    has_body := bind_at(ctx, "{")
+    if has_body or is_static:
+        bind_skip_to_semi(ctx)
+        ret
+    end
+    bind_skip_to_semi(ctx)
+    if bind_reserved(name):
+        ok = false
+        why = "the name is a Salam keyword"
+    end
+    if not ok:
+        ctx.skipped++
+        io.EPrintln(
+            co.Format2(i18.Tr("bind: skipped %s: %s"), co.ArgStr(name), co.ArgStr(why))
+        )
+        ret
+    end
+    mut line := "    pub func " + name + "("
+    mut first := true
+    each p in params:
+        if not first:
+            line += ", "
+        end
+        line += p
+        first = false
+    end
+    if variadic:
+        if not first:
+            line += ", "
+        end
+        line += "..."
+    end
+    line += ")"
+    if not str.Equals(ret_decl.text, "void"):
+        line += ": " + ret_decl.text
+    end
+    ctx.funcs.Push(line)
+    ctx.nfuncs++
+end
+
+func bind_toplevel(ctx &: BindCtx):
+    bind_skip_attr(ctx)
+    if bind_at(ctx, "}") or bind_at(ctx, ";"):
+        ctx.pos++
+        ret
+    end
+    if bind_at(ctx, "typedef"):
+        bind_typedef(ctx)
+        ret
+    end
+    if bind_at(
+        ctx, "extern"
+    ) and ctx.pos + 1 < ctx.toks.Len() and ctx.toks.Get(ctx.pos + 1).kind == kBindString:
+        ctx.pos += 2
+        if bind_at(ctx, "{"):
+            ctx.pos++
+        end
+        ret
+    end
+    mut sp := BindSpec {}
+    mut is_static := false
+    bind_scan_spec(ctx, sp, is_static)
+    if (sp.is_struct or sp.is_enum or sp.is_union) and bind_at(ctx, "{"):
+        if sp.is_enum:
+            bind_enum_body(ctx)
+        else sp.is_struct and str.Len(sp.tag) > 0:
+            bind_struct_body(ctx, sp.tag)
+        else:
+            bind_skip_group(ctx, "{", "}")
+            ctx.skipped++
+        end
+        bind_skip_to_semi(ctx)
+        ret
+    end
+    if (sp.is_struct or sp.is_union) and bind_at(ctx, ";"):
+        if sp.is_struct and str.Len(sp.tag) > 0 and not bind_has(ctx.known, sp.tag):
+            ctx.opaque.Push(sp.tag)
+        end
+        ctx.pos++
+        ret
+    end
+    mut d := BindDecl {}
+    bind_declarator(ctx, sp, d, false)
+    if str.Len(d.name) > 0 and bind_at(ctx, "("):
+        bind_function(ctx, d, is_static)
+        ret
+    end
+    bind_skip_to_semi(ctx)
+end
+
+func bind_source(text: str, link: str, out &: str, stats &: BindCtx): bool:
+    mut ctx := BindCtx {}
+    cleaned := bind_prepare(text, ctx)
+    bind_lex(cleaned, ctx.toks)
+    mut guard := 0
+    until ctx.pos < ctx.toks.Len() and guard < 4000000:
+        before := ctx.pos
+        bind_toplevel(ctx)
+        if ctx.pos == before:
+            ctx.pos++
+        end
+        guard++
+    end
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    if str.Len(link) > 0:
+        str.BufAppend(b, "link dynamic \"" + link + "\"\n\n")
+    end
+    if ctx.funcs.Len() > 0:
+        str.BufAppend(b, "extern:\n")
+        each f in ctx.funcs:
+            str.BufAppend(b, f + "\n")
+        end
+        str.BufAppend(b, "end\n\n")
+    end
+    if ctx.consts.Len() > 0:
+        each c in ctx.consts:
+            str.BufAppend(b, c + "\n")
+        end
+        str.BufAppend(b, "\n")
+    end
+    each t in ctx.types:
+        str.BufAppend(b, t + "\n\n")
+    end
+    out = str.BufStr(b)
+    stats = ctx
+    ret true
+end
+
+func bind_cmd(opt &: dr.Dr): int:
+    if str.Len(opt.input) == 0:
+        io.EPrintln(i18.Tr("salam: 'bind' needs a C header, for example: salam bind foo.h"))
+        ret 2
+    end
+    if not os.Exists(opt.input):
+        io.EPrintln(co.Format1(i18.Tr("cannot read source file '%s'"), co.ArgStr(opt.input)))
+        ret 2
+    end
+    text := os.ReadFile(opt.input)
+    mut out := ""
+    mut stats := BindCtx {}
+    _ok := bind_source(text, opt.bind_link, out, stats)
+    if str.Len(opt.output) > 0:
+        if os.WriteFile(opt.output, out) < 0:
+            io.EPrintln(co.Format1(i18.Tr("salam: cannot write '%s'"), co.ArgStr(opt.output)))
+            ret 1
+        end
+    else:
+        print out
+    end
+    io.EPrintln(
+        co.Format4(
+            i18.Tr("bind: %d function(s), %d struct(s), %d constant(s); %d declaration(s) skipped"),
+            co.ArgInt(stats.nfuncs as i64),
+            co.ArgInt(stats.nstructs as i64),
+            co.ArgInt(stats.nconsts as i64),
+            co.ArgInt(stats.skipped as i64)
+        )
+    )
+    ret 0
+end

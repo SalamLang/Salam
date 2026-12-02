@@ -17,6 +17,7 @@ import net.tcp
 import encoding.json
 import encoding.value
 import str
+import mem
 import conv
 import sync
 import time
@@ -122,18 +123,53 @@ func hex_value(s: str): int:
     ret n
 end
 
+func release(s: str):
+    mem.Free(s as void*)
+end
+
+func view_at(s: str, pos: int): str:
+    ret (((s as void*) as i64 + pos as i64) as void*) as str
+end
+
+func free_deep(v &: value.Value):
+    if v.kind == value.KindString:
+        release(v.s)
+    else v.kind == value.KindArray:
+        mut i := 0
+        until i < v.arr.Len():
+            mut child := v.arr.Get(i)
+            free_deep(child)
+            i++
+        end
+    else v.kind == value.KindObject:
+        mut it := v.obj.Iter()
+        until it.HasNext():
+            mut child := it.Value()
+            free_deep(child)
+            it.Next()
+        end
+    end
+end
+
+func free_value(v &: value.Value):
+    free_deep(v)
+    value.ValueFree(v)
+end
+
 func dechunk(raw: str, ok &: bool): str:
     mut b := str.NewBuilder()
     defer str.BufFree(b)
     mut pos := 0
     ok = false
     until pos < raw.Len():
-        rest := raw.Substr(pos, raw.Len() - pos)
+        rest := view_at(raw, pos)
         le := rest.Find("\r\n")
         if le < 0:
             break
         end
-        size := hex_value(rest.Substr(0, le))
+        sizeline := rest.Substr(0, le)
+        size := hex_value(sizeline)
+        release(sizeline)
         if size < 0:
             break
         end
@@ -144,7 +180,9 @@ func dechunk(raw: str, ok &: bool): str:
         if rest.Len() < le + 2 + size:
             break
         end
-        str.BufAppend(b, rest.Substr(le + 2, size))
+        piece := rest.Substr(le + 2, size)
+        str.BufAppend(b, piece)
+        release(piece)
         pos = pos + le + 2 + size + 2
     end
     ret str.BufStr(b)
@@ -177,38 +215,52 @@ func call(method: str, path: str, body: str, wait_ms: int): Answer:
     until true:
         got := tcp.Read(c, 65536)
         if got.Len() == 0:
+            release(got)
             break
         end
         str.BufAppend(b, got)
+        release(got)
     end
     tcp.Close(c)
     raw := str.BufStr(b)
+    str.BufFree(b)
     he := raw.Find("\r\n\r\n")
     sp := raw.Find(" ")
     if he < 0 or sp < 0 or sp > he:
+        release(raw)
         ret out
     end
-    head := str.Lower(raw.Substr(0, he))
-    mut rest := raw.Substr(he + 4, raw.Len() - he - 4)
+    headraw := raw.Substr(0, he)
+    head := str.Lower(headraw)
+    release(headraw)
+    mut rest := view_at(raw, he + 4)
+    mut dechunked := false
+    mut whole := true
     if head.Find("transfer-encoding: chunked") >= 0:
-        mut whole := false
         rest = dechunk(rest, whole)
-        if not whole:
-            ret out
-        end
+        dechunked = true
     else:
         cl := head.Find("content-length:")
         if cl >= 0:
             tail := head.Substr(cl + 15, head.Len() - cl - 15)
             le := tail.Find("\r\n")
             want := str.Trim(le >= 0 ? tail.Substr(0, le) : tail).ToInt()
+            release(tail)
             if rest.Len() < want:
-                ret out
+                whole = false
             end
         end
     end
-    out.status = raw.Substr(sp + 1, 3).ToInt()
-    out.body = rest
+    if whole:
+        code := view_at(raw, sp + 1).Substr(0, 3)
+        out.status = code.ToInt()
+        release(code)
+        out.body = dechunked ? rest : str.Clone(rest)
+    else dechunked:
+        release(rest)
+    end
+    release(head)
+    release(raw)
     ret out
 end
 
@@ -284,8 +336,10 @@ func agent_in_engine(sid: str): str:
             end
         end
     end
-    value.ValueFree(list)
-    ret found
+    agent := str.Clone(found)
+    free_value(list)
+    release(r.body)
+    ret agent
 end
 
 func agent_exists(name: str): bool:
@@ -1031,7 +1085,8 @@ pub func Transcript(sid: str, from_ms: i64, upto_ms: i64, mask: str, ok &: bool)
     end
     mut list := try json.Decode(r.body) catch value.ValueNull()
     if not value.IsArray(list):
-        value.ValueFree(list)
+        free_value(list)
+        release(r.body)
         ret "[]"
     end
     mut out := Vector {} as Vector<str>
@@ -1088,9 +1143,11 @@ pub func Transcript(sid: str, from_ms: i64, upto_ms: i64, mask: str, ok &: bool)
             end
         end
     end
-    value.ValueFree(list)
+    res := json.Array(out)
+    free_value(list)
+    release(r.body)
     ok = true
-    ret json.Array(out)
+    ret res
 end
 
 pub func Forget(sid: str):
@@ -1128,6 +1185,8 @@ pub func UsageOf(sid: str): Usage:
     end
     mut list := try json.Decode(r.body) catch value.ValueNull()
     if not value.IsArray(list):
+        free_value(list)
+        release(r.body)
         ret u
     end
     n := value.ArrayLen(list)
@@ -1186,7 +1245,8 @@ pub func UsageOf(sid: str): Usage:
         end
         k++
     end
-    value.ValueFree(list)
+    free_value(list)
+    release(r.body)
     if first > 0 and last >= first:
         u.ms = last - first
     end
@@ -1233,7 +1293,8 @@ pub func Poll(sid: str): Reply:
     end
     mut list := try json.Decode(r.body) catch value.ValueNull()
     if not value.IsArray(list):
-        value.ValueFree(list)
+        free_value(list)
+        release(r.body)
         ret out
     end
     n := value.ArrayLen(list)
@@ -1246,7 +1307,7 @@ pub func Poll(sid: str): Reply:
         end
     end
     mut pieces := Vector {} as Vector<str>
-    mut last_finish := ""
+    mut last_tools := false
     mut last_done := false
     mut searching := false
     mut errored := false
@@ -1259,7 +1320,7 @@ pub func Poll(sid: str): Reply:
             if not value.IsNull(field(info, "error")):
                 errored = true
             end
-            last_finish = text_of(info, "finish")
+            last_tools = text_of(info, "finish") == "tool-calls"
             last_done = not value.IsNull(field(field(info, "time"), "completed"))
             searching = false
             parts := field(m, "parts")
@@ -1284,8 +1345,9 @@ pub func Poll(sid: str): Reply:
         end
         k++
     end
-    value.ValueFree(list)
     out.text = str.Join(pieces, "\n\n")
+    free_value(list)
+    release(r.body)
     mut emptied := false
     if out.text.Len() > 0 and hollow(out.text):
         out.text = ""
@@ -1297,7 +1359,7 @@ pub func Poll(sid: str): Reply:
         ret out
     end
     out.idle = not busy
-    out.done = not busy and last_done and last_finish != "tool-calls"
+    out.done = not busy and last_done and not last_tools
     if out.done and out.text.Len() > 0 and aimodels.Managed():
         _m := sync.Lock(LOCK)
         used := SESSION_MODEL.Has(sid) ? SESSION_MODEL.Get(sid) : ""

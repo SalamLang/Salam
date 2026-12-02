@@ -367,7 +367,7 @@ Each program below passes `salam check`.
 
 ### 9.1 Declarations
 
-```salam
+```salam fragment
 package demo
 
 import str

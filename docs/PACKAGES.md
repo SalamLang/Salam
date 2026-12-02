@@ -108,7 +108,7 @@ clean` keeps this file.
 
 ## Importing
 
-```salam
+```salam fragment
 import net.http                          // standard library
 import db.redis                          // standard library too, nothing to add
 import "github.com/owner/repo"           // binds repo
@@ -133,7 +133,7 @@ folder or at its root. To be usable beside v1, the v2 entry is named
 `<repo>2.salam` and declares its own package name (`package repo2`); import
 it with an alias:
 
-```salam
+```salam fragment
 import "github.com/owner/greet"
 import g2 "github.com/owner/greet/v2"
 ```

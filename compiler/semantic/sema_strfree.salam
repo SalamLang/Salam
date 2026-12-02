@@ -25,6 +25,7 @@ pub struct SfCand:
     pub keep: bool = false
     pub fresh: bool = false
     pub nasg: int = 0
+    pub dup: bool = false
 end
 
 func sf_is_concat(a &: at.Ast, nid: int): bool:
@@ -43,8 +44,11 @@ func sf_owned_expr(s &: Sema, a &: at.Ast, body: int, e: int, depth: int): bool:
         ret true
     end
     k := at.KindOf(a, e)
+    if k == at.AST_IDENTIFIER:
+        ret s.sf_fb.Has(at.At(a, e).name)
+    end
     if k == at.AST_CALL:
-        ret su_call_fresh(s, a, e)
+        ret su_call_fresh(s, a, e) or sf_fn_value_fresh(s, a, body, e, depth)
     end
     if k == at.AST_TERNARY:
         ret sf_owned_expr(s, a, body, at.At(a, e).b, depth + 1) and sf_owned_expr(
@@ -90,6 +94,47 @@ func sf_owned_expr(s &: Sema, a &: at.Ast, body: int, e: int, depth: int): bool:
             break
         end
     end
+    ret ok
+end
+
+func sf_fn_value_fresh(s &: Sema, a &: at.Ast, body: int, call: int, depth: int): bool:
+    callee := at.At(a, call).a
+    if callee == 0 or at.KindOf(a, callee) != at.AST_IDENTIFIER or su_call_decl(s, call) != 0:
+        ret false
+    end
+    name := at.At(a, callee).name
+    mut decls := Vector {} as Vector<int>
+    su_collect_kind(a, body, at.AST_VAR_DECL, decls)
+    mut found := 0
+    mut decl := 0
+    each d in decls:
+        if str.Equals(at.At(a, d).name, name):
+            found++
+            decl = d
+        end
+    end
+    decls.Free()
+    if found != 1 or at.At(a, decl).is_mut:
+        ret false
+    end
+    lam := at.At(a, decl).a
+    if lam == 0 or at.KindOf(a, lam) != at.AST_LAMBDA:
+        ret false
+    end
+    lb := at.At(a, lam).a
+    if lb == 0:
+        ret false
+    end
+    mut rets := Vector {} as Vector<int>
+    su_collect_kind(a, lb, at.AST_RETURN, rets)
+    mut ok := rets.Len() > 0
+    each r in rets:
+        v := at.At(a, r).a
+        if v == 0 or not sf_owned_expr(s, a, lb, v, depth + 1):
+            ok = false
+        end
+    end
+    rets.Free()
     ret ok
 end
 
@@ -474,14 +519,6 @@ func sf_is_try_temp(name: str): bool:
     ) or str.StartsWith(name, "__th")
 end
 
-func sf_branch_init(a &: at.Ast, decl: int): bool:
-    if at.KindOf(a, decl) != at.AST_VAR_DECL or at.At(a, decl).a == 0:
-        ret false
-    end
-    k := at.KindOf(a, at.At(a, decl).a)
-    ret k == at.AST_TERNARY or k == at.AST_MATCH
-end
-
 func sf_collect(
     s &: Sema,
     a &: at.Ast,
@@ -518,7 +555,7 @@ func sf_collect(
         inlam := su_in_lambda(a, pm, nid)
         repeat at.ChildCount(a, nid) in j:
             c := at.Child(a, nid, j)
-            if inlam and c != 0 and sf_branch_init(a, c):
+            if inlam:
                 continue
             end
             if c != 0 and at.KindOf(a, c) == at.AST_VAR_DECL and str.Equals(
@@ -560,6 +597,15 @@ func sf_collect(
                             kind = ck
                         })
                     end
+                else not at.At(a, c).is_mut and sf_dupable(s, a, body, ci0):
+                    cs.Push(SfCand {
+                        name = at.At(a, c).name,
+                        decl = c,
+                        blk = nid,
+                        idx = j,
+                        kind = 0,
+                        dup = true
+                    })
                 end
             end
         end
@@ -895,7 +941,7 @@ func sf_tmp_arg_ok(s &: Sema, a &: at.Ast, body: int, call: int, ai: int): bool:
     if sf_split_call(s, a, t):
         ret ai == 0 and sf_std_decl(s, a, call, "Join", "basic.salam")
     end
-    if not sf_owned_expr(s, a, body, t, 0):
+    if not sf_owned_expr(s, a, body, t, 0) and not sf_dupable(s, a, body, t):
         ret false
     end
     if sf_is_print(a, at.At(a, call).a):
@@ -989,7 +1035,17 @@ func sf_find_logic(s &: Sema, a &: at.Ast, body: int, e: int): int:
         end
         ret sf_find_logic(s, a, body, n.b)
     end
-    if k == at.AST_MEMBER or k == at.AST_UNARY or k == at.AST_CAST or k == at.AST_TERNARY:
+    if k == at.AST_TERNARY:
+        lc := sf_find_logic(s, a, body, n.a)
+        if lc != 0:
+            ret lc
+        end
+        if sf_zero_ok(n.type_str) and (sf_has_tmp(s, a, body, n.b) or sf_has_tmp(s, a, body, n.c)):
+            ret e
+        end
+        ret 0
+    end
+    if k == at.AST_MEMBER or k == at.AST_UNARY or k == at.AST_CAST:
         ret sf_find_logic(s, a, body, n.a)
     end
     if k == at.AST_INDEX:
@@ -1032,6 +1088,9 @@ func sf_logic_split(s &: Sema, a &: at.Ast, body: int, blk: int, idx: int): int:
     end
     sp := span_of(a, x)
     xv := at.Get(a, x)
+    if xv.kind == at.AST_TERNARY:
+        ret sf_tern_split(s, a, blk, idx, x)
+    end
     lhs := xv.a
     rhs := xv.b
     op := xv.op
@@ -1073,6 +1132,99 @@ func sf_logic_split(s &: Sema, a &: at.Ast, body: int, blk: int, idx: int): int:
     sf_typed(a, repl, bts, bst)
     at.Put(a, x, at.Get(a, repl))
     mut bv := at.Get(a, blk)
+    bv.list.Insert(idx, decl)
+    bv.list.Insert(idx + 1, ifn)
+    at.Put(a, blk, bv)
+    ret 2
+end
+
+func sf_zero_ok(ts: str): bool:
+    ret str.Equals(ts, "bool") or str.Equals(ts, "str") or str.Equals(ts, "f32") or
+        str.Equals(ts, "f64") or str.Equals(ts, "i8") or str.Equals(ts, "i16") or
+        str.Equals(ts, "i32") or str.Equals(ts, "i64") or str.Equals(ts, "u8") or
+        str.Equals(ts, "u16") or str.Equals(ts, "u32") or str.Equals(ts, "u64")
+end
+
+func sf_zero(s &: Sema, a &: at.Ast, ts: str, st: int, sp: co.SrcSpan): int:
+    if str.Equals(ts, "bool"):
+        ret sf_bool_lit(s, a, false, sp)
+    end
+    id := ea_node(a, at.AST_LITERAL, sp)
+    mut v := at.Get(a, id)
+    if str.Equals(ts, "str"):
+        v.op = tok.TK_STRING
+        v.value_kind = tok.TV_STRING
+        v.value_str = ""
+    else str.Equals(ts, "f32") or str.Equals(ts, "f64"):
+        v.op = tok.TK_FLOAT
+        v.value_kind = tok.TV_FLOAT
+        v.value_float = 0.0
+    else:
+        v.op = tok.TK_INT
+        v.value_kind = tok.TV_INT
+        v.value_int = 0 as u64
+    end
+    v.type_str = ts
+    v.sema_type = st
+    at.Put(a, id, v)
+    ret id
+end
+
+func sf_tern_split(s &: Sema, a &: at.Ast, blk: int, idx: int, x: int): int:
+    sp := span_of(a, x)
+    xv := at.Get(a, x)
+    ts := xv.type_str
+    st := xv.sema_type
+    stmt := at.Child(a, blk, idx)
+    own := at.KindOf(a, stmt) == at.AST_VAR_DECL and at.At(a, stmt).a == x and
+        not at.At(a, stmt).loop_bind and not str.StartsWith(at.At(a, stmt).name, "__")
+    nm := own ? at.At(a, stmt).name : co.Share("__st" + str.FromInt(x as i64))
+    mut decl := stmt
+    if own:
+        mut dv := at.Get(a, stmt)
+        dv.is_mut = true
+        dv.a = sf_zero(s, a, ts, st, sp)
+        at.Put(a, stmt, dv)
+    else:
+        decl = ea_decl(a, nm, sf_zero(s, a, ts, st, sp), true, sp)
+        sf_typed(a, decl, ts, st)
+    end
+    mut arms := Vector {} as Vector<int>
+    arms.Push(xv.b)
+    arms.Push(xv.c)
+    mut blks := Vector {} as Vector<int>
+    each arm in arms:
+        asg := ea_node(a, at.AST_ASSIGN, sp)
+        target := ea_ident(a, nm, sp)
+        sf_typed(a, target, ts, st)
+        mut av := at.Get(a, asg)
+        av.op = tok.TK_ASSIGN
+        av.a = target
+        av.b = arm
+        av.type_str = ts
+        av.sema_type = st
+        at.Put(a, asg, av)
+        inner := ea_node(a, at.AST_BLOCK, sp)
+        at.AddChild(a, inner, asg)
+        blks.Push(inner)
+    end
+    ifn := ea_node(a, at.AST_IF, sp)
+    mut iv := at.Get(a, ifn)
+    iv.a = xv.a
+    iv.b = blks.Get(0)
+    iv.c = blks.Get(1)
+    at.Put(a, ifn, iv)
+    arms.Free()
+    blks.Free()
+    mut bv := at.Get(a, blk)
+    if own:
+        bv.list.Insert(idx + 1, ifn)
+        at.Put(a, blk, bv)
+        ret 1
+    end
+    repl := ea_ident(a, nm, sp)
+    sf_typed(a, repl, ts, st)
+    at.Put(a, x, at.Get(a, repl))
     bv.list.Insert(idx, decl)
     bv.list.Insert(idx + 1, ifn)
     at.Put(a, blk, bv)
@@ -1676,6 +1828,9 @@ func sf_acc_rewrite(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, 
             sf_typed(a, rhs, "str", rn.sema_type)
             fresh = true
         else:
+            if sf_dupable(s, a, body, rhs):
+                sf_dup_arms(s, a, body, rhs)
+            end
             fresh = sf_owned_expr(s, a, body, rhs, 0)
         end
         mut pre := Vector {} as Vector<int>
@@ -1941,19 +2096,233 @@ func sf_server_list(
     ret ok
 end
 
-pub func SemaAutoFreeStrings(s &: Sema, a &: at.Ast, fnid: int):
-    if g_sm_ownership == 0 or fnid == 0 or s.in_derive or s.requal:
+func sf_dup(s &: Sema, a &: at.Ast, e: int): int:
+    sp := span_of(a, e)
+    lit := ea_node(a, at.AST_LITERAL, sp)
+    mut lv := at.Get(a, lit)
+    lv.op = tok.TK_STRING
+    lv.value_kind = tok.TV_STRING
+    lv.value_str = ""
+    lv.type_str = "str"
+    lv.sema_type = sema_ty(s, TY_STR)
+    at.Put(a, lit, lv)
+    bn := ea_node(a, at.AST_BINARY, sp)
+    mut bv := at.Get(a, bn)
+    bv.op = tok.TK_PLUS
+    bv.a = e
+    bv.b = lit
+    bv.type_str = "str"
+    bv.sema_type = sema_ty(s, TY_STR)
+    at.Put(a, bn, bv)
+    ret bn
+end
+
+func sf_borrowed_expr(a &: at.Ast, e: int): bool:
+    k := at.KindOf(a, e)
+    if k == at.AST_TERNARY:
+        ret str.Equals(at.At(a, e).type_str, "str") and sf_borrowed_expr(a, at.At(a, e).b) and
+            sf_borrowed_expr(a, at.At(a, e).c)
+    end
+    ret str.Equals(at.At(a, e).type_str, "str") and
+        (k == at.AST_LITERAL or k == at.AST_IDENTIFIER or k == at.AST_MEMBER or k == at.AST_INDEX)
+end
+
+func sf_dupable(s &: Sema, a &: at.Ast, body: int, t: int): bool:
+    if t == 0 or at.KindOf(a, t) != at.AST_TERNARY or not str.Equals(at.At(a, t).type_str, "str"):
+        ret false
+    end
+    tn := at.At(a, t)
+    yo := sf_owned_expr(s, a, body, tn.b, 0)
+    no := sf_owned_expr(s, a, body, tn.c, 0)
+    yd := sf_dupable(s, a, body, tn.b)
+    nd := sf_dupable(s, a, body, tn.c)
+    if yo and no:
+        ret false
+    end
+    yes_ok := yo or yd or sf_borrowed_expr(a, tn.b)
+    no_ok := no or nd or sf_borrowed_expr(a, tn.c)
+    ret yes_ok and no_ok and (yo or yd or no or nd)
+end
+
+func sf_dup_arms(s &: Sema, a &: at.Ast, body: int, t: int):
+    mut tn := at.Get(a, t)
+    if tn.kind != at.AST_TERNARY or not str.Equals(tn.type_str, "str"):
         ret
     end
-    body := at.At(a, fnid).a
-    if body == 0:
+    if sf_dupable(s, a, body, tn.b):
+        sf_dup_arms(s, a, body, tn.b)
+    end
+    if sf_dupable(s, a, body, tn.c):
+        sf_dup_arms(s, a, body, tn.c)
+    end
+    yes := sf_owned_expr(s, a, body, tn.b, 0)
+    no := sf_owned_expr(s, a, body, tn.c, 0)
+    if yes == no:
         ret
     end
-    sf_report_discarded(s, a, body)
-    sf_report_owned_structs(s, a, body)
-    sf_report_dropped_structs(s, a, body)
-    of_report_overwritten(s, a, body)
-    of_report_containers(s, a, body)
+    if not yes:
+        tn.b = sf_dup(s, a, tn.b)
+    else:
+        tn.c = sf_dup(s, a, tn.c)
+    end
+    at.Put(a, t, tn)
+end
+
+func sf_fallback(s &: Sema, a &: at.Ast, body: int, blk: int, j: int):
+    d := at.Child(a, blk, j)
+    if d == 0 or at.KindOf(a, d) != at.AST_VAR_DECL or j + 1 >= at.ChildCount(a, blk):
+        ret
+    end
+    dn := at.At(a, d)
+    if not str.StartsWith(dn.name, "__tv") or not dn.is_mut or not dn.synthetic or dn.a == 0:
+        ret
+    end
+    cast := at.At(a, dn.a)
+    if not str.Equals(cast.type_str, "str"):
+        ret
+    end
+    fbx := cast.kind == at.AST_CAST ? cast.a : dn.a
+    loop := at.Child(a, blk, j + 1)
+    if loop == 0 or at.KindOf(a, loop) != at.AST_REPEAT:
+        ret
+    end
+    lb := at.At(a, loop).b
+    if lb == 0 or at.KindOf(a, lb) != at.AST_BLOCK:
+        ret
+    end
+    mut asg := 0
+    mut res := 0
+    repeat at.ChildCount(a, lb) in m:
+        c := at.Child(a, lb, m)
+        if c == 0:
+            continue
+        end
+        cn := at.At(a, c)
+        if cn.kind == at.AST_VAR_DECL and str.StartsWith(cn.name, "__tr"):
+            res = c
+        end
+        if cn.kind == at.AST_ASSIGN and cn.a != 0 and at.KindOf(a, cn.a) == at.AST_IDENTIFIER and
+            str.Equals(at.At(a, cn.a).name, dn.name):
+            asg = m
+        end
+    end
+    if asg == 0 or res == 0:
+        ret
+    end
+    an := at.At(a, at.Child(a, lb, asg))
+    if an.b == 0 or at.KindOf(a, an.b) != at.AST_IDENTIFIER:
+        ret
+    end
+    fresh_fb := sf_owned_expr(s, a, body, fbx, 0)
+    fresh_ok := sf_owned_expr(s, a, body, at.At(a, res).a, 0)
+    if fresh_fb:
+        sp := span_of(a, d)
+        idn := ea_ident(a, dn.name, sp)
+        sf_typed(a, idn, "str", sema_ty(s, TY_STR))
+        mk := ea_node(a, at.AST_EXPR_STMT, sp)
+        mut mv := at.Get(a, mk)
+        mv.name = SF_MARK
+        mv.a = idn
+        at.Put(a, mk, mv)
+        mut lv := at.Get(a, lb)
+        lv.list.Insert(asg, mk)
+        at.Put(a, lb, lv)
+    end
+    if not fresh_ok:
+        ret
+    end
+    if fresh_fb:
+        s.sf_fb.Put(dn.name, 1)
+    else sf_borrowed_expr(a, fbx):
+        s.sf_fb.Put(dn.name, 2)
+        s.sf_fbblk.Put(dn.name, blk)
+    end
+end
+
+func sf_fb_after(s &: Sema, a &: at.Ast, init: int):
+    if init == 0 or at.KindOf(a, init) != at.AST_IDENTIFIER:
+        ret
+    end
+    name := at.At(a, init).name
+    if not s.sf_fb.Has(name) or s.sf_fb.Get(name) != 2 or not s.sf_fbblk.Has(name):
+        ret
+    end
+    s.sf_fb.Put(name, 3)
+    blk := s.sf_fbblk.Get(name)
+    mut j := 0
+    mut at_j := -1
+    until j < at.ChildCount(a, blk):
+        c := at.Child(a, blk, j)
+        if c != 0 and at.KindOf(a, c) == at.AST_VAR_DECL and str.Equals(at.At(a, c).name, name):
+            at_j = j
+        end
+        j++
+    end
+    if at_j < 0:
+        ret
+    end
+    sp := span_of(a, at.Child(a, blk, at_j))
+    fail := "__tf" + str.Substr(name, 4, str.Len(name) - 4)
+    tgt := ea_ident(a, name, sp)
+    sf_typed(a, tgt, "str", sema_ty(s, TY_STR))
+    src := ea_ident(a, name, sp)
+    sf_typed(a, src, "str", sema_ty(s, TY_STR))
+    cp := ea_node(a, at.AST_ASSIGN, sp)
+    mut cv := at.Get(a, cp)
+    cv.a = tgt
+    cv.b = sf_dup(s, a, src)
+    cv.op = tok.TK_ASSIGN
+    at.Put(a, cp, cv)
+    blk2 := ea_node(a, at.AST_BLOCK, sp)
+    at.AddChild(a, blk2, cp)
+    ifn := ea_node(a, at.AST_IF, sp)
+    mut iv := at.Get(a, ifn)
+    iv.a = sf_flag_ident(s, a, fail, sp)
+    iv.b = blk2
+    at.Put(a, ifn, iv)
+    mut bv := at.Get(a, blk)
+    bv.list.Insert(at_j + 2, ifn)
+    at.Put(a, blk, bv)
+end
+
+func sf_norm(s &: Sema, a &: at.Ast, body: int, nid: int):
+    if nid == 0 or at.KindOf(a, nid) == at.AST_LAMBDA:
+        ret
+    end
+    if at.KindOf(a, nid) == at.AST_BLOCK:
+        mut j := 0
+        until j < at.ChildCount(a, nid):
+            sf_fallback(s, a, body, nid, j)
+            j++
+        end
+    end
+    sf_norm(s, a, body, at.At(a, nid).a)
+    sf_norm(s, a, body, at.At(a, nid).b)
+    sf_norm(s, a, body, at.At(a, nid).c)
+    sf_norm(s, a, body, at.At(a, nid).d)
+    repeat at.ChildCount(a, nid) in m:
+        sf_norm(s, a, body, at.Child(a, nid, m))
+    end
+end
+
+func sf_lambdas(a &: at.Ast, nid: int, out &: Vector<int>):
+    if nid == 0:
+        ret
+    end
+    if at.KindOf(a, nid) == at.AST_LAMBDA:
+        out.Push(nid)
+    end
+    sf_lambdas(a, at.At(a, nid).a, out)
+    sf_lambdas(a, at.At(a, nid).b, out)
+    sf_lambdas(a, at.At(a, nid).c, out)
+    sf_lambdas(a, at.At(a, nid).d, out)
+    repeat at.ChildCount(a, nid) in i:
+        sf_lambdas(a, at.Child(a, nid, i), out)
+    end
+end
+
+func sf_run(s &: Sema, a &: at.Ast, fnid: int, owner: int, body: int):
+    sf_norm(s, a, body, body)
     mut hm := HashMap {} as HashMap<int, int>
     su_par_build(a, body, 0, hm)
     sf_hoist(s, a, hm, body, body, false)
@@ -1962,9 +2331,9 @@ pub func SemaAutoFreeStrings(s &: Sema, a &: at.Ast, fnid: int):
     mut seen := Vector {} as Vector<str>
     mut dup := Vector {} as Vector<str>
     repeat at.ChildCount(
-        a, fnid
+        a, owner
     ) in p:
-        pc := at.Child(a, fnid, p)
+        pc := at.Child(a, owner, p)
         if pc != 0 and at.KindOf(a, pc) == at.AST_PARAM:
             seen.Push(at.At(a, pc).name)
         end
@@ -2029,7 +2398,11 @@ pub func SemaAutoFreeStrings(s &: Sema, a &: at.Ast, fnid: int):
             if c.acc:
                 sf_insert_acc(s, a, c)
             else:
+                if c.dup:
+                    sf_dup_arms(s, a, body, at.At(a, c.decl).a)
+                end
                 sf_insert(a, c)
+                sf_fb_after(s, a, at.At(a, c.decl).a)
             end
         end
     end
@@ -2043,4 +2416,34 @@ pub func SemaAutoFreeStrings(s &: Sema, a &: at.Ast, fnid: int):
     cs.Free()
     seen.Free()
     dup.Free()
+end
+
+pub func SemaAutoFreeStrings(s &: Sema, a &: at.Ast, fnid: int):
+    if g_sm_ownership == 0 or fnid == 0 or s.in_derive or s.requal:
+        ret
+    end
+    body := at.At(a, fnid).a
+    if body == 0:
+        ret
+    end
+    sf_report_discarded(s, a, body)
+    sf_report_owned_structs(s, a, body)
+    sf_report_dropped_structs(s, a, body)
+    of_report_overwritten(s, a, body)
+    of_report_containers(s, a, body)
+    sf_run(s, a, fnid, fnid, body)
+    mut lams := Vector {} as Vector<int>
+    sf_lambdas(a, body, lams)
+    repeat lams.Len() in li:
+        lam := lams.Get(li)
+        if s.sf_lams.Has(lam):
+            continue
+        end
+        s.sf_lams.Put(lam, 1)
+        lb := at.At(a, lam).a
+        if lb != 0 and at.KindOf(a, lb) == at.AST_BLOCK:
+            sf_run(s, a, fnid, lam, lb)
+        end
+    end
+    lams.Free()
 end

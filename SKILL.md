@@ -258,9 +258,10 @@ builds; most are always on, a few are opt-in with `salam check --lint=NAME`.
 zero such as `(0 as u64) - x` is allowed.
 
 **Bitwise operators** (integer operands only): `& | ^ ~` and shifts `<< >>`, with
-compound forms `&= |= ^= <<= >>=`. Precedence follows C: shifts bind tighter than
-comparisons; `&` tighter than `^` tighter than `|`, all looser than `==`
-(so `1 | 2 & 3 == 3` and `1 << 4 + 1 == 32`). `+` on `str` concatenates and coerces
+compound forms `&= |= ^= <<= >>=`. Precedence follows Rust and Go: shifts bind tighter
+than `&`, then `^`, then `|`, and all of them bind tighter than comparisons
+(so `flags & 8 == 8` means `(flags & 8) == 8` and `1 << 4 + 1 == 32`). Comparisons
+do not chain: `1 < n < 9` is an error, write `1 < n and n < 9`. `+` on `str` concatenates and coerces
 numbers to text (`"n=" + 3` → `"n=3"`).
 
 ### Control flow
@@ -2233,7 +2234,7 @@ naive port into compile errors (each corresponds to a case in
    `.Free()` (idiom: `defer v.Free()` right after creation). Also free elements
    when they own memory.
 5. **Integer `/` truncates** toward zero. **Bitwise operators (`& | ^ ~ << >>`)
-   are supported on integers** with C precedence and compound forms
+   are supported on integers** (above comparisons in precedence) with compound forms
    (`&= |= ^= <<= >>=`), but they require integer operands (a bitwise op on a
    float is a compile error).
 6. **Errors are thrown and caught explicitly.** A function that can fail is
@@ -3450,9 +3451,9 @@ compiler's bit-heavy code (UTF-8 encoding, hashing, flag sets, `codegen/print_fm
 | `a &= b`, `\|=`, `^=`, `<<=`, `>>=` | same                | compound assignment                                        |
 
 Operands must be integers (a bitwise op on a float is a compile error). **Precedence
-follows C**: `*  /  %` › `+  -` › `<<  >>` › `<  <=  >  >=` › `==  !=` › `&` › `^` ›
-`|` › `and` › `or`. So `flags & MASK == MASK` parses as `flags & (MASK == MASK)`, so add
-parentheses (`(flags & MASK) == MASK`) exactly as you would in C.
+follows Rust**: `*  /  %` › `+  -` › `<<  >>` › `&` › `^` › `|` › `<  <=  >  >=` ›
+`==  !=` › `and` › `or`. So `flags & MASK == MASK` parses as `(flags & MASK) == MASK`.
+Comparisons of the same level do not chain (`a < b < c` is an error).
 
 `not` (Persian `وارونه`) is a unary prefix that binds tighter than any binary
 operator, so `not a == b` means `(not a) == b`; write `not (a == b)` to negate a

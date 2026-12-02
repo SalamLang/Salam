@@ -267,6 +267,7 @@ Notes.
 - `repeat n:` runs `n` times. `repeat n in i:` counts `i` from 0 to `n-1`. `repeat a to b in i:` counts from `a` to `b` inclusive and counts down when `a` is larger. `by` gives a positive step. `each v in xs`, `each i, v in xs` (index and value, or key and value for a map).
 - `switch` labels fall through into the next label unless the body ends with `break` (or `ret`). Each label has its own `end`, `else` is last. `break N` leaves `N` enclosing loops and switches. `match` has no fallthrough and its arms are expressions.
 - A `match` can be used as an expression (`s := match d: ... end`); the value of an arm is its last expression.
+- A `match` on an enum or a `Variant` must cover every case or end with `else` (E079, E080). A `match` on an integer, `char` or `str` without `else` compiles with warning W342, because a value that matches no arm aborts the program at run time; the fix-it adds `else: end` to a statement `match`.
 - `try:`/`catch e:` handles a thrown error; `try f()` as an expression propagates it inside a function declared with `throw`.
 - A statement that has no effect (E110) and an unused value are errors.
 - `x = x + 1` and the other self-updates are error E162: write `x++` or `x += n`. `0 - x` is E304: write `-x`.

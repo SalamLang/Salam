@@ -857,6 +857,9 @@ have `else`). Such enums print as `Circle(r = 2)` and compare with `==` when
 every value can. They work across packages (`geo.Token.Num(4)`). An enum with
 data needs at least two members, and members cannot also have `= value`.
 `value.name()` gives the member's name and `Enum.Count()` the number of members.
+A `match` on an integer, `char` or `str` cannot list every value: without an
+`else` arm a value that matches nothing aborts the program at run time, so the
+compiler warns `W342` and offers to add `else: end` to a statement `match`.
 
 ```salam
 enum Shape:

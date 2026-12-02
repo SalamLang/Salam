@@ -73,6 +73,18 @@ module.exports = grammar({
     [$.binary_expression, $.unary_expression, $.call_expression],
     [$.meta],
     [$._expression, $.dotted_name],
+    [$.parameter, $.destructure_target_name, $._expression, $.dotted_name],
+    [$.parameter, $._expression, $.dotted_name],
+    [$.print_statement, $.range_expression],
+    [$.destructure_target_name, $._expression],
+    [$.field_take, $._expression],
+    [$.variable_declaration, $.range_expression],
+    [$.const_declaration, $.range_expression],
+    [$.assignment, $.range_expression],
+    [$.expression_statement, $.range_expression],
+    [$.parameter, $.destructure_target_name],
+    [$.defer_statement, $.range_expression],
+    [$._expression, $.destructure_target_name, $.parameter],
   ],
 
   rules: {
@@ -145,7 +157,10 @@ module.exports = grammar({
       ),
 
     meta: ($) =>
-      seq(/@[A-Za-z_]+/, repeat1(choice($.string, $.name, $.integer))),
+      seq(
+        /@[A-Za-z_\u0600-\u06ff\u200c]+/,
+        repeat(choice($.string, $.name, $.integer)),
+      ),
 
     extern_block: ($) =>
       seq(
@@ -417,6 +432,7 @@ module.exports = grammar({
     _statement: ($) =>
       choice(
         $.variable_declaration,
+        $.destructure_declaration,
         $.const_declaration,
         $.assignment,
         $.if_statement,
@@ -433,14 +449,14 @@ module.exports = grammar({
       ),
 
     variable_declaration: ($) =>
-      prec.right(
+      prec(
+        0,
         choice(
           seq(
             optional(kw("pub")),
             optional("static"),
             optional(kw("mut")),
             field("name", $.name),
-            optional(seq(COMMA, $.name)),
             ":=",
             field("value", choice($._expression, $.try_expression)),
           ),
@@ -455,8 +471,55 @@ module.exports = grammar({
         ),
       ),
 
-    const_declaration: ($) =>
+    destructure_declaration: ($) =>
       prec.right(
+        seq(
+          choice(
+            seq(
+              optional(kw("mut")),
+              $.destructure_target_name,
+              repeat1(seq(COMMA, $._destructure_target)),
+            ),
+            seq(
+              choice($.destructure_tuple, $.destructure_struct),
+              repeat(seq(COMMA, $._destructure_target)),
+            ),
+          ),
+          ":=",
+          field("value", choice($._expression, $.try_expression)),
+        ),
+      ),
+
+    _destructure_target: ($) =>
+      choice(
+        seq(optional(kw("mut")), $.destructure_target_name),
+        $.destructure_tuple,
+        $.destructure_struct,
+      ),
+
+    destructure_target_name: ($) => field("name", $.name),
+
+    destructure_tuple: ($) =>
+      seq(
+        "(",
+        $._destructure_target,
+        repeat1(seq(COMMA, $._destructure_target)),
+        optional(COMMA),
+        ")",
+      ),
+
+    destructure_struct: ($) =>
+      seq(optional($.type_name), "{", commaSep1($.field_take), "}"),
+
+    field_take: ($) =>
+      choice(
+        seq(optional(kw("mut")), field("name", $.name)),
+        seq(field("name", $.name), "=", $._destructure_target),
+      ),
+
+    const_declaration: ($) =>
+      prec(
+        0,
         seq(
           optional(kw("pub")),
           optional("static"),
@@ -469,7 +532,8 @@ module.exports = grammar({
       ),
 
     assignment: ($) =>
-      prec.right(
+      prec(
+        0,
         seq(
           field("left", $._expression),
           field(
@@ -536,7 +600,12 @@ module.exports = grammar({
       seq(
         kw("repeat"),
         field("count", $._expression),
-        optional(seq(kw("to"), field("end", $._expression))),
+        optional(
+          seq(
+            choice("downto", "\u0646\u0632\u0648\u0644\u06cc"),
+            field("end", $._expression),
+          ),
+        ),
         optional(seq(kw("step"), field("step", $._expression))),
         optional(seq(kw("in"), field("index", $.name))),
         field("body", $.block),
@@ -553,12 +622,7 @@ module.exports = grammar({
 
     switch_case: ($) =>
       seq(
-        choice(
-          commaSep1(
-            choice(seq($._expression, kw("to"), $._expression), $._expression),
-          ),
-          kw("else"),
-        ),
+        choice(commaSep1($._expression), kw("else")),
         ":",
         repeat($._statement),
         kw("end"),
@@ -588,7 +652,7 @@ module.exports = grammar({
       ),
 
     expression_statement: ($) =>
-      prec(-1, choice($._expression, $.try_expression)),
+      prec(0, choice($._expression, $.try_expression)),
 
     _expression: ($) =>
       choice(
@@ -605,6 +669,9 @@ module.exports = grammar({
         $.struct_literal,
         $.lambda,
         $.match_expression,
+        $.if_expression,
+        $.range_expression,
+        $.tuple_expression,
         $.input_expression,
         $.function_address,
         $.name,
@@ -720,6 +787,49 @@ module.exports = grammar({
         seq(field("value", $._expression), kw("as"), field("type", $._type)),
       ),
 
+    range_expression: ($) =>
+      prec.left(
+        0,
+        seq(
+          field("start", $._expression),
+          kw("to"),
+          field("end", $._expression),
+        ),
+      ),
+
+    if_expression: ($) =>
+      prec(
+        -2,
+        seq(
+          kw("if"),
+          field("condition", $._expression),
+          ":",
+          field("then", $._expression),
+          repeat(
+            seq(
+              kw("else"),
+              optional(kw("if")),
+              field("condition", $._expression),
+              ":",
+              field("then", $._expression),
+            ),
+          ),
+          kw("else"),
+          ":",
+          field("else", $._expression),
+          kw("end"),
+        ),
+      ),
+
+    tuple_expression: ($) =>
+      seq(
+        "(",
+        $._expression,
+        repeat1(seq(COMMA, $._expression)),
+        optional(COMMA),
+        ")",
+      ),
+
     try_expression: ($) => seq($._expression, choice("?", "\u061f")),
 
     call_expression: ($) =>
@@ -746,7 +856,7 @@ module.exports = grammar({
         seq(
           field("object", $._expression),
           ".",
-          field("member", $.member_name),
+          field("member", choice($.member_name, $.integer)),
         ),
       ),
 
@@ -809,24 +919,31 @@ module.exports = grammar({
 
     match_arm: ($) =>
       seq(
-        field(
-          "pattern",
-          commaSep1(
-            choice(
-              seq($.dotted_name, optional(seq("(", commaSep($.name), ")"))),
-              $.struct_literal,
-              $.integer,
-              $.string,
-              $.char,
-              "_",
-              kw("else"),
-            ),
-          ),
-        ),
+        field("pattern", commaSep1(choice($._pattern, kw("else")))),
         optional(seq(kw("if"), field("guard", $._expression))),
         ":",
         repeat($._statement),
         kw("end"),
+      ),
+
+    _pattern: ($) =>
+      choice(
+        seq($.dotted_name, optional(seq("(", commaSep($._pattern), ")"))),
+        $.struct_literal,
+        $.tuple_pattern,
+        $.integer,
+        $.string,
+        $.char,
+        "_",
+      ),
+
+    tuple_pattern: ($) =>
+      seq(
+        "(",
+        $._pattern,
+        repeat1(seq(COMMA, $._pattern)),
+        optional(COMMA),
+        ")",
       ),
 
     input_expression: ($) =>
@@ -843,7 +960,11 @@ module.exports = grammar({
         $.function_type,
         $.dyn_type,
         $.variant_type,
+        $.tuple_type,
       ),
+
+    tuple_type: ($) =>
+      seq("(", $._type, repeat1(seq(COMMA, $._type)), optional(COMMA), ")"),
 
     type_name: ($) =>
       prec.right(
@@ -905,19 +1026,34 @@ module.exports = grammar({
         seq(
           '"',
           repeat(
-            choice($.escape_sequence, token.immediate(prec(1, /[^"\\\n]+/))),
+            choice(
+              $.escape_sequence,
+              $.interpolation,
+              token.immediate(prec(3, "$${{")),
+              token.immediate(prec(1, /[^"\\\n$]+/)),
+              token.immediate(prec(0, "$")),
+            ),
           ),
           '"',
         ),
         seq(
           "«",
           repeat(
-            choice($.escape_sequence, token.immediate(prec(1, /[^»\\\n]+/))),
+            choice(
+              $.escape_sequence,
+              $.interpolation,
+              token.immediate(prec(3, "$${{")),
+              token.immediate(prec(1, /[^»\\\n$]+/)),
+              token.immediate(prec(0, "$")),
+            ),
           ),
           "»",
         ),
         token(seq('"""', repeat(choice(/[^"]/, /"[^"]/, /""[^"]/)), '"""')),
       ),
+
+    interpolation: ($) =>
+      seq(token.immediate(prec(2, "${{")), $._expression, "}}"),
 
     escape_sequence: () =>
       token.immediate(
@@ -927,6 +1063,7 @@ module.exports = grammar({
             /[^xuU]/,
             /x[0-9a-fA-F]{2}/,
             /u[0-9a-fA-F]{4}/,
+            /u\{[0-9a-fA-F]+\}/,
             /U[0-9a-fA-F]{8}/,
           ),
         ),

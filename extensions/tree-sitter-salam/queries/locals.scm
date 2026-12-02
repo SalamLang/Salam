@@ -19,6 +19,8 @@
 
 (parameter name: (name) @local.definition.parameter)
 (variable_declaration name: (name) @local.definition.var)
+(destructure_target_name name: (name) @local.definition.var)
+(field_take name: (name) @local.definition.var)
 (const_declaration name: (name) @local.definition.constant)
 (layout_variable name: (name) @local.definition.var)
 (each_statement item: (name) @local.definition.var)

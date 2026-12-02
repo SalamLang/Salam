@@ -94,13 +94,13 @@ separately and are not covered here.
 
 ## Tooling and learning
 
-| Item                                                                                                                       | Status                                                                                             |
-| -------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
-| A formatter that is idempotent and keeps comments, with format on save documented for every editor                         | Partly done: the check script and the editor notes are in (#4504); a single lossless style is open |
-| `salam help <command>` instead of one long help text                                                                       | Open                                                                                               |
-| Salam for Python, Go and JavaScript programmers                                                                            | Done (#4500)                                                                                       |
-| Links from every docs example and every error page to the playground, with the snippet loaded and the site language passed | Open                                                                                               |
-| Outdated books archived or regenerated                                                                                     | Open                                                                                               |
+| Item                                                                                                                                                                              | Status                                                                                             |
+| --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| A formatter that is idempotent and keeps comments, with format on save documented for every editor                                                                                | Partly done: the check script and the editor notes are in (#4504); a single lossless style is open |
+| `salam help <command>` instead of one long help text                                                                                                                              | Open                                                                                               |
+| Salam for Python, Go and JavaScript programmers                                                                                                                                   | Done (#4500)                                                                                       |
+| Links from every code block on the site to the playground, with the program loaded and the site language passed (there are no per-code error pages yet, see the diagnostics item) | Done (#4523)                                                                                       |
+| Outdated books archived or regenerated                                                                                                                                            | Open                                                                                               |
 
 ## How an item gets closed
 

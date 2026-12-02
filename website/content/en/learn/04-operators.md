@@ -81,7 +81,7 @@ Their everyday use is a set of yes or no options packed into one number, each op
 
 {{example.ops-flags}}
 
-Keep the parentheses in `(perms & WRITE) != 0`. As in C, `&` binds more loosely than `==` and `!=`, so without them the comparison happens first. The compiler catches this one, since it leaves `&` with a `bool` on one side. Bitwise operators accept whole numbers only.
+Parentheses in `(perms & WRITE) != 0` are optional: `&`, `^` and `|` bind more tightly than `==` and `!=`, as in Rust and Go, so `perms & WRITE != 0` means the same. Bitwise operators accept whole numbers only.
 
 ## Which operator goes first {#precedence}
 
@@ -95,9 +95,9 @@ From the tightest binding to the loosest. Operators on the same row are worked o
 | `*`, `/`, `%`            | `2 + 3 * 4` is 14                  |
 | `+`, `-`                 | `1 << 4 + 1` is 32                 |
 | `<<`, `>>`               | `1 << 2 < 5` is true               |
-| `<`, `<=`, `>`, `>=`     |                                    |
-| `==`, `!=`               |                                    |
 | `&`, then `^`, then `\|` | `6 & 3 \| 8` is 10                 |
+| `<`, `<=`, `>`, `>=`     | `1 \| 2 < 4` is true; `a < b < c` is an error |
+| `==`, `!=`               | `flags & 8 == 8` tests a bit       |
 | `and`                    |                                    |
 | `or`                     | `true or true and false` is true   |
 | `? :`                    | `ok ? 1 : 2 + 10` is 1 or 12       |

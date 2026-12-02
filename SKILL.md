@@ -260,6 +260,10 @@ builds; most are always on, a few are opt-in with `salam check --lint=NAME`.
   atomic add, or give each task its own result and combine them after
   `pool.GoWait()`. It is conservative and only looks at the started
   function's own body.
+- **`this-readonly`** (opt-in, W337): a method that changes `this` without
+  being `mut func`, in a struct that has no `mut func` yet. Declare it
+  `mut func` so callers see that it changes the value; once one method is
+  `mut func` the compiler enforces it for the whole struct.
 
 **Negate with `-x`, never by subtracting from zero.** `0 - x`, `0 - 1` and
 `0.0 - v` are compile error `E304`: write `-x`, `-1` and `-v`, and
@@ -267,9 +271,10 @@ builds; most are always on, a few are opt-in with `salam check --lint=NAME`.
 zero such as `(0 as u64) - x` is allowed.
 
 **Bitwise operators** (integer operands only): `& | ^ ~` and shifts `<< >>`, with
-compound forms `&= |= ^= <<= >>=`. Precedence follows C: shifts bind tighter than
-comparisons; `&` tighter than `^` tighter than `|`, all looser than `==`
-(so `1 | 2 & 3 == 3` and `1 << 4 + 1 == 32`). `+` on `str` concatenates and coerces
+compound forms `&= |= ^= <<= >>=`. Precedence follows Rust and Go: shifts bind tighter
+than `&`, then `^`, then `|`, and all of them bind tighter than comparisons
+(so `flags & 8 == 8` means `(flags & 8) == 8` and `1 << 4 + 1 == 32`). Comparisons
+do not chain: `1 < n < 9` is an error, write `1 < n and n < 9`. `+` on `str` concatenates and coerces
 numbers to text (`"n=" + 3` → `"n=3"`).
 
 ### Control flow
@@ -1269,6 +1274,12 @@ interface Solid:
 end
 ```
 
+**Generic methods:** a method of a generic struct may declare its own type
+parameters, `pub func Map<U>(f: func (T) U): Vector<U>`. `U` is inferred from the
+arguments at each call, so `s.Map((x: int): ret x + 1 end)` on a `Stack<int>`
+makes (and reuses) one specialization per distinct `U`; the result is an
+ordinary method of that instance. Type arguments cannot be written at the call.
+
 **Default methods:** an interface method may carry a body. A struct that
 provides all of the interface's methods without bodies gets a copy of every
 default it does not define itself, and so does an `impl I on T` block, so
@@ -1282,6 +1293,15 @@ interface Shape:
     end
 end
 ```
+
+**Generic interfaces:** `interface Container<T>: func Get(i: int): T end` is a
+template. Give it type arguments where a type or bound is written:
+`dyn Container<int>`, `<C: Container<int>>` (a bound may also use the
+function's own parameters, `<T, C: Container<T>>`). Each distinct argument list
+is one interface, and a struct satisfies it structurally by having methods with
+the substituted signatures. Not supported yet: `impl Container<int> on X`,
+`use Container<int>` inside another interface, and default methods in a generic
+interface.
 
 `impl` adds interface methods to **any** type, including primitives:
 
@@ -2253,7 +2273,7 @@ naive port into compile errors (each corresponds to a case in
    `.Free()` (idiom: `defer v.Free()` right after creation). Also free elements
    when they own memory.
 5. **Integer `/` truncates** toward zero. **Bitwise operators (`& | ^ ~ << >>`)
-   are supported on integers** with C precedence and compound forms
+   are supported on integers** (above comparisons in precedence) with compound forms
    (`&= |= ^= <<= >>=`), but they require integer operands (a bitwise op on a
    float is a compile error).
 6. **Errors are thrown and caught explicitly.** A function that can fail is
@@ -2464,7 +2484,12 @@ sync.Wait(wg)  sync.Destroy(lock)  sync.DestroyWaitGroup(wg)
 `go work(x)` (Persian `برو کار(x)`; the main file imports `pool` by itself,
 other packages and included files still need `import pool`) runs the call as a
 task on a shared bounded pool; arguments are evaluated when `go` runs;
-`pool.GoWait()` waits. Prefer it to `spawn` for many small jobs. `go` is a
+`pool.GoWait()` waits. `pool.StartTask(p, 0, (): ret 42 end)` runs a task
+that returns any type `T` (the second argument is a sample value that fixes
+`T`, as in `dependency.Provide`) and gives a `Task<T>`; `pool.AwaitTask(t)`
+waits and returns the value, `pool.TaskDone(t)` polls, `pool.DiscardTask(t)`
+frees it. It has no error channel: return the status in `T`. Prefer `go` to
+`spawn` for many small jobs. `go` is a
 contextual keyword, so a variable named `go` still works. For results and
 limits see `pool.New/NewElastic/Submit/Group/Async/Map`, `chan.Select/After`
 and `thread.SetLimit`.
@@ -3470,9 +3495,9 @@ compiler's bit-heavy code (UTF-8 encoding, hashing, flag sets, `codegen/print_fm
 | `a &= b`, `\|=`, `^=`, `<<=`, `>>=` | same                | compound assignment                                        |
 
 Operands must be integers (a bitwise op on a float is a compile error). **Precedence
-follows C**: `*  /  %` › `+  -` › `<<  >>` › `<  <=  >  >=` › `==  !=` › `&` › `^` ›
-`|` › `and` › `or`. So `flags & MASK == MASK` parses as `flags & (MASK == MASK)`, so add
-parentheses (`(flags & MASK) == MASK`) exactly as you would in C.
+follows Rust**: `*  /  %` › `+  -` › `<<  >>` › `&` › `^` › `|` › `<  <=  >  >=` ›
+`==  !=` › `and` › `or`. So `flags & MASK == MASK` parses as `(flags & MASK) == MASK`.
+Comparisons of the same level do not chain (`a < b < c` is an error).
 
 `not` (Persian `وارونه`) is a unary prefix that binds tighter than any binary
 operator, so `not a == b` means `(not a) == b`; write `not (a == b)` to negate a

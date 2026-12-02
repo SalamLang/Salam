@@ -293,19 +293,41 @@ body: the loop becomes `until true` and starts with `if not cond: break end`,
 so the hoisting above applies to it and the temporary is freed on every pass,
 including `continue`, `break` and `ret`.
 
-Still not freed: a ternary or `match` where
-only some arms are new, the fallback and the value of `try f() catch x`,
-results of calls through function values, results of a `throw` function that
-returns a local or a borrowed string on some path, and temporaries built inside
-a ternary arm.
+A ternary where only some arms are new strings, when it initializes a local,
+is assigned to a local, or is an argument the callee only reads, gets the other
+arms copied (`arm + ""`), so the whole ternary is new and is freed like any
+other. The copy costs one allocation per evaluation of a borrowed arm.
+
+A ternary whose arm holds a temporary, such as `c ? width("x" + i) : 1`, is
+written out as `mut r := <zero>` followed by `if c: r = a else: r = b end`, so
+each arm is a plain statement and its temporaries are freed right after it. This
+needs the same ordering rules as `and` and `or`, and a result type with a zero
+value: `bool`, `str`, an integer or a float. A declaration `x := c ? a : b` is
+rewritten in place so that `x` itself is the managed local.
+
+For `try f() catch fallback` with a `str` result, the fallback is evaluated
+before the call, so a new fallback was dropped whenever the call succeeded. If
+either side is a new string, the compiler frees the fallback before the success
+value replaces it, and copies a borrowed success value or a borrowed fallback
+(only when the fallback is used), so the result is always a new string and the
+local that receives it is freed.
+
+A call through a local that is bound once, without `mut`, to a lambda counts as
+new when every `ret` of the lambda is a new string.
+
+Still not freed: a `match` where only some arms are new, results of a `throw`
+function that returns a local or a borrowed string on some path, calls through
+function values that are parameters, fields or reassigned, and temporaries
+built inside a `match` arm that yields a value.
 
 A `throw` function that itself uses `try` or a value `match` never counts as
 returning a new string, because the value such an expression yields is read like
 a `ret`.
 
-Lambda bodies are not rewritten: the copies of a component can share the
-statements of a lambda, so a free or a temporary added for one copy would also
-change the others.
+Lambda bodies are rewritten as units of their own, once per lambda even when
+copies of a component share its statements. Variables captured from the
+enclosing function are never freed from inside the lambda, and a lambda local
+that a nested lambda captures is left alone.
 
 ### Out parameters
 

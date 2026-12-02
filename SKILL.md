@@ -473,6 +473,18 @@ each i in r:  println i  end           // 1 2 3 4 5
 each i in 0 to n - 1:  ...  end        // a range can be written in place
 func total(r: Range<int>): int: ...    // and passed around
 ```
+
+Inside a `repeat` header and a `switch` label, `to` keeps its old meaning.
+`each i, x in r` is an error: a range has no index.
+
+**Slices of `str` and `Vector`.** `s[a:b]`, `s[a:]`, `s[:b]` and `s[:]` work on a
+`str` (a new `str`) and on a `Vector<T>` (a new `Vector<T>`, a shallow copy that
+the caller frees like any other vector). A `str` slice counts **bytes**, like
+`Substr`, so a cut inside a multi-byte letter splits it. Bounds are checked: a
+start above the end is E168 at compile time for literals, and a bound outside
+`0..len` stops the program with a "slice [a:b] is out of range" message. (A
+slice of an array or a `T[]` is still a view, not a copy.)
+
 ---
 
 ## 3. Types & data

@@ -260,6 +260,10 @@ builds; most are always on, a few are opt-in with `salam check --lint=NAME`.
   atomic add, or give each task its own result and combine them after
   `pool.GoWait()`. It is conservative and only looks at the started
   function's own body.
+- **`this-readonly`** (opt-in, W337): a method that changes `this` without
+  being `mut func`, in a struct that has no `mut func` yet. Declare it
+  `mut func` so callers see that it changes the value; once one method is
+  `mut func` the compiler enforces it for the whole struct.
 
 **Negate with `-x`, never by subtracting from zero.** `0 - x`, `0 - 1` and
 `0.0 - v` are compile error `E304`: write `-x`, `-1` and `-v`, and

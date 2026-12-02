@@ -8,16 +8,16 @@ Where the parser accepts something that the language later rejects (for example 
 
 The grammar uses EBNF in the W3C style.
 
-| Form       | Meaning                              |
-| ---------- | ------------------------------------ |
-| `A ::= B`  | A is defined as B                    |
-| `"text"`   | the exact characters                 |
-| `A B`      | A followed by B                      |
-| `A \| B`   | A or B                               |
-| `[ A ]`    | A is optional                        |
-| `{ A }`    | A repeated zero or more times        |
-| `( A )`    | grouping                             |
-| `(* ... *)` | comment                             |
+| Form        | Meaning                       |
+| ----------- | ----------------------------- |
+| `A ::= B`   | A is defined as B             |
+| `"text"`    | the exact characters          |
+| `A B`       | A followed by B               |
+| `A \| B`    | A or B                        |
+| `[ A ]`     | A is optional                 |
+| `{ A }`     | A repeated zero or more times |
+| `( A )`     | grouping                      |
+| `(* ... *)` | comment                       |
 
 Two special terminals appear in the syntax rules. `TERM` is a statement terminator: a line break that the lexer turned into a terminator (see 2.2). `NL*` means any number of terminators, which the parser skips between items. Keywords are written by their English spelling in capital letters, for example `FUNC`. The Persian spelling of each keyword is in table 2.5.
 
@@ -64,26 +64,26 @@ In English files a name is one word and several words are joined with `_` (a spa
 
 English and Persian files have one spelling per keyword. The mapping comes from `compiler/langpack.salam`.
 
-| English | Persian | English | Persian | English | Persian |
-| ------- | ------- | ------- | ------- | ------- | ------- |
-| `func` | `تابع` | `ret` | `برگشت` | `if` | `اگر` |
-| `else` | `وگرنه` | `until` | `تا` | `on` | `بر` |
-| `mut` | `ناپایا` | `const` | `پایا` | `type` | `گونه` |
-| `struct` | `ساختار` | `enum` | `جداشمار` | `end` | `پایان` |
-| `import` | `واردسازی` | `as` | `برگردان` | `true` | `درست` |
-| `false` | `نادرست` | `null` | `پوچ` | `this` | `این` |
-| `break` | `بشکن` | `continue` | `گذر` | `page` | `صفحه` |
-| `package` | `بسته` | `print` | `چاپ` | `println` | `سرچاپ` |
-| `printerr` | `نادرست‌چاپ` | `printerrln` | `نادرست‌سرچاپ` | `input` | `ورودی` |
-| `defer` | `دیرکن` | `extern` | `درون‌داد` | `interface` | `میانجی` |
-| `pub` | `همگانی` | `inline` | `درخط` | `noinline` | `نادرخط` |
-| `pure` | `ناب` | `noret` | `نابرگشت` | `deprecated` | `بی‌کاره` |
-| `component` | `بخش` | `repeat` | `تکرار` | `impl` | `کاربست` |
-| `to` | `تا` | `by` | `هر` | `each` | `هر` |
-| `in` | `در` | `match` | `همخوان` | `switch` | `ترابرد` |
-| `include` | `فراخوانی` | `export` | `برون‌داد` | `and` | `و` |
-| `or` | `یا` | `not` | `وارونه` | `try` | `تلاش` |
-| `catch` | `گرفتن خطا` | `throw` | `پرتاب خطا` | | |
+| English     | Persian      | English      | Persian        | English      | Persian   |
+| ----------- | ------------ | ------------ | -------------- | ------------ | --------- |
+| `func`      | `تابع`       | `ret`        | `برگشت`        | `if`         | `اگر`     |
+| `else`      | `وگرنه`      | `until`      | `تا`           | `on`         | `بر`      |
+| `mut`       | `ناپایا`     | `const`      | `پایا`         | `type`       | `گونه`    |
+| `struct`    | `ساختار`     | `enum`       | `جداشمار`      | `end`        | `پایان`   |
+| `import`    | `واردسازی`   | `as`         | `برگردان`      | `true`       | `درست`    |
+| `false`     | `نادرست`     | `null`       | `پوچ`          | `this`       | `این`     |
+| `break`     | `بشکن`       | `continue`   | `گذر`          | `page`       | `صفحه`    |
+| `package`   | `بسته`       | `print`      | `چاپ`          | `println`    | `سرچاپ`   |
+| `printerr`  | `نادرست‌چاپ` | `printerrln` | `نادرست‌سرچاپ` | `input`      | `ورودی`   |
+| `defer`     | `دیرکن`      | `extern`     | `درون‌داد`     | `interface`  | `میانجی`  |
+| `pub`       | `همگانی`     | `inline`     | `درخط`         | `noinline`   | `نادرخط`  |
+| `pure`      | `ناب`        | `noret`      | `نابرگشت`      | `deprecated` | `بی‌کاره` |
+| `component` | `بخش`        | `repeat`     | `تکرار`        | `impl`       | `کاربست`  |
+| `to`        | `تا`         | `by`         | `هر`           | `each`       | `هر`      |
+| `in`        | `در`         | `match`      | `همخوان`       | `switch`     | `ترابرد`  |
+| `include`   | `فراخوانی`   | `export`     | `برون‌داد`     | `and`        | `و`       |
+| `or`        | `یا`         | `not`        | `وارونه`       | `try`        | `تلاش`    |
+| `catch`     | `گرفتن خطا`  | `throw`      | `پرتاب خطا`    |              |           |
 
 Notes.
 
@@ -109,13 +109,15 @@ StringLit  ::= '"' { char | Escape } '"'
              | '"""' { any } '"""'                (* text block, may span lines *)
              | "`" { any except "`" } "`"         (* raw string, no escapes *)
 Escape     ::= "\n" | "\t" | "\r" | "\0" | "\a" | "\b" | "\f" | "\v"
-             | "\\" | "\'" | '\"' | "\x" Hex Hex | "\u" Hex{4} | "\U" Hex{8}
+             | "\\" | "\'" | '\"' | "\e" | "\x" Hex Hex | "\u" Hex{4} | "\U" Hex{8}
+             | "\u{" Hex{1,6} "}"                (* strings only *)
+Interp     ::= "${{" Expr "}}"                    (* inside "..." and "«...»" strings *)
 ```
 
 - An integer literal has type `i32` when it fits, and `i64` when it does not (`3000000000` is an `i64`). Other widths are chosen with `as`. A numeric literal with no digit after its base prefix, an invalid digit, or a trailing or doubled `_` is an error.
 - Persian and Arabic-Indic digits are accepted in numbers and may be mixed with ASCII digits. The decimal point is always `.`.
-- A `"` string stops at the end of the line. Strings are byte strings: `len` counts bytes. Strings have no interpolation.
-- An unknown escape is error E260. `\x` needs 2 hex digits, `\u` 4 and `\U` 8, and surrogates and values above 10FFFF are rejected.
+- A `"` string stops at the end of the line. Strings are byte strings: `len` counts bytes. A `"..."` or `«...»` string may hold `${{ expr }}` holes (section 7.4); the other literal forms do not.
+- An unknown escape is error E260. `\x` needs 2 hex digits, `\u` 4 and `\U` 8, and surrogates and values above 10FFFF are rejected. `\e` is the ESC byte (27). `\u{...}` takes 1 to 6 hex digits and a closing brace and is valid in strings only.
 - A `CharLit` holds one byte. A Unicode character is written `u'ب'`.
 - Numbers may carry a unit suffix or a `%` and `#rrggbb` colours exist, but those belong to the `page:` language.
 
@@ -307,25 +309,25 @@ InputExpr   ::= INPUT Expr
 
 From the loosest to the tightest binding. This is the table `bp_of` in `compiler/parser/parser_expr.salam`.
 
-| Level | Operators                                      | Associativity |
-| ----- | ---------------------------------------------- | ------------- |
-| 1     | `=  +=  -=  *=  /=  %=  **=  &=  \|=  ^=  <<=  >>=` | right |
-| 2     | `try` (prefix)                                 | prefix        |
-| 3     | `or`                                           | left          |
-| 4     | `and`                                          | left          |
-| 5     | `\|`                                            | left          |
-| 6     | `^`                                            | left          |
-| 7     | `&`                                            | left          |
-| 8     | `==  !=`                                       | left          |
-| 9     | `<  >  <=  >=`                                 | left          |
-| 10    | `<<  >>`                                       | left          |
-| 11    | `+  -`                                         | left          |
-| 12    | `*  /  %`                                      | left          |
-| 13    | `as` (cast)                                    | left          |
-| 14    | unary `-`  `not`  `~`                          | prefix        |
-| 15    | `**`                                           | right         |
-| 16    | prefix and postfix `++  --`                    | n/a           |
-| 17    | call `()`, index `[]`, member `.`              | left          |
+| Level | Operators                                           | Associativity |
+| ----- | --------------------------------------------------- | ------------- |
+| 1     | `=  +=  -=  *=  /=  %=  **=  &=  \|=  ^=  <<=  >>=` | right         |
+| 2     | `try` (prefix)                                      | prefix        |
+| 3     | `or`                                                | left          |
+| 4     | `and`                                               | left          |
+| 5     | `\|`                                                | left          |
+| 6     | `^`                                                 | left          |
+| 7     | `&`                                                 | left          |
+| 8     | `==  !=`                                            | left          |
+| 9     | `<  >  <=  >=`                                      | left          |
+| 10    | `<<  >>`                                            | left          |
+| 11    | `+  -`                                              | left          |
+| 12    | `*  /  %`                                           | left          |
+| 13    | `as` (cast)                                         | left          |
+| 14    | unary `-` `not` `~`                                 | prefix        |
+| 15    | `**`                                                | right         |
+| 16    | prefix and postfix `++  --`                         | n/a           |
+| 17    | call `()`, index `[]`, member `.`                   | left          |
 
 In Persian files the comparison operators are the words `برابر` (`==`), `نابرابر` (`!=`), `کوچکتر` (`<`), `بزرگتر` (`>`), `کوچکتربرابر` (`<=`) and `بزرگتربرابر` (`>=`); the symbols are errors there. `کوچکتر برابر` and `بزرگتر برابر` written with a space are accepted. The logical words are `و`, `یا` and `وارونه`.
 
@@ -342,6 +344,10 @@ Consequences, each checked against the compiler:
 ### 7.3 Typing rules that look like syntax
 
 Operands of `and`, `or` and `not` must be `bool`, conditions must be `bool` (no truthy integers), and the bitwise operators need integer operands. Arithmetic does not mix widths without a cast. Integer `/` truncates.
+
+### 7.4 String interpolation
+
+`"n=${{n}}"` is `("n=" + (n))`: the text between `${{` and `}}` is an expression, lexed and parsed like any other, and the string becomes a `+` chain, exactly like a ```text block hole.`$${{` is the literal characters `${{`. A hole must close on its own line and may not be empty. Section 2.6 lists which literal forms interpolate.
 
 ## 8. Known quirks
 

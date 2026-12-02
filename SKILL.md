@@ -481,8 +481,8 @@ character is a code point, not a grapheme cluster: `"👋🏽"` is two steps; us
 `str.Graphemes(s)` for user-perceived characters. `s.Bytes()` is only valid as
 the target of `each` (E065 otherwise); read single bytes with `s[i]`.
 
-**String/char literal forms** (values go into text with a ` ``` ` text block and
-`${{ expr }}`, see below, or with `+` and `fmt.Sprintf`):
+**String/char literal forms** (values go into text with `${{ expr }}` inside a
+string or a ` ``` ` text block, see below, or with `+` and `fmt.Sprintf`):
 
 | Syntax       | Type                     | Escapes (`\n \t \" \\ \xHH \uHHHH \UHHHHHHHH` …) | Multiline | Notes                                                                                                                                                                                            |
 | ------------ | ------------------------ | ------------------------------------------------ | --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -498,6 +498,20 @@ An escape the table does not list is the compile error E260 (`"\d"` is not
 want). `\x` takes exactly two hex digits, `\u` four and `\U` eight; a
 surrogate (`\uD800`) or a value above `\U0010FFFF` is E260 too, and so is a
 `\u` escape above 7F in a one-byte `'c'` literal (write `u"\u0645"`).
+`\e` is the ESC byte (27), as in `"\e[1mbold\e[0m"`, and `\u{...}` takes one to
+six hex digits and a closing brace (`"\u{1F600}"`, `"\u{41}"`); both work in
+strings, `\e` in char literals too, `\u{...}` only in strings.
+
+**Interpolation in strings.** A `"..."` string (and a Persian `«...»` string)
+takes `${{ expr }}` holes with the same rules as a text block: any expression,
+free spaces inside the braces, `str`, numbers, `bool` and `char` convert like
+`+` on a string, and an unclosed or empty `${{ }}` is an error. It lowers to a
+`+` chain, so `"n=${{n}}"` means `"n=" + (n)`. `$${{` writes the characters
+`${{`; a lone `$`, `{{`, `}}` or `${x}` is plain text. A hole must close on the
+line it opens, and strings inside a hole may hold quotes (`"x=${{ f("a") }}"`).
+`"""` strings, backtick strings and `u"..."` do not interpolate. Before this
+change a string holding `${{` was plain text: write `$${{` to keep it literal.
+`std/` and `compiler/` can use it only once a released seed understands it.
 
 **Prefer backtick strings for any text containing literal `"`**: JSON blobs,
 `regex` patterns, shell commands, HTML/CSS fragments, instead of escaping:
@@ -2171,7 +2185,7 @@ General mapping that applies to all source languages:
   **`HashMap<K,V>`** (assoc arrays); choose per use.
 - `class`/`interface`/`trait` → `struct`/`interface`/`impl`. Visibility
   `public`→`pub`; everything else is private by default.
-- String interpolation `"$a-$b"` → `a + "-" + b` or `fmt.Sprintf`.
+- String interpolation `"$a-$b"` → `"${{a}}-${{b}}"`, or `a + "-" + b`, or `fmt.Sprintf`.
 - `echo` → `print`/`println`. Superglobals (`$_GET`, `$_POST`) → the
   `net.http` package's `Query`/`Form`/`Body`.
 - Exceptions → return `bool`/`Option`; dynamic typing → pick concrete types or
@@ -3391,7 +3405,7 @@ in dependency order:
 | `codegen`                             | 4.8k                      | AST → C (the default backend)                                       |
 | `llvm`                                | 5.7k                      | AST → LLVM IR (cross-compile backend)                               |
 | `jsgen` / `layout` / `minify` / `web` | 2.6k / 2.5k / 0.3k / 0.4k | JS + layout-DSL → HTML/CSS/JS                                       |
-| `interp`                              | 3.5k                      | interpreter (`salam run --backend=vm`)                            |
+| `interp`                              | 3.5k                      | interpreter (`salam run --backend=vm`)                              |
 | `driver` / `cli`                      | 4.6k / 0.7k               | command dispatch, build orchestration                               |
 | `diag` / `logger` / `xml`             | 0.8k / 0.3k / 0.2k        | errors, logging, `--emit-tokens/-ast/-symbol`                       |
 | `i18n` / `langpack`                   | 1.6k / 0.4k               | English/Persian keyword & symbol tables                             |

@@ -232,6 +232,11 @@ builds; most are always on, a few are opt-in with `salam check --lint=NAME`.
   except `no-fallthrough`, which changes what a program does and must be
   named. `no-fallthrough`: switch arms end at their last statement (see
   Switch).
+- **W332**: `repeat 0 to n - 1` counts down when `n` is 0 (`repeat a to b` runs
+  backwards when `b` is below `a`), and the end is not a constant. Count with
+  `repeat n in i:`, guard the loop, or write `repeat a downto b` (Persian
+  `تکرار a نزولی b`), which only counts down and runs zero times when `a` is
+  below `b`. A loop whose body uses its counter as an array index is left to W147 to W158.
 
 **Negate with `-x`, never by subtracting from zero.** `0 - x`, `0 - 1` and
 `0.0 - v` are compile error `E304`: write `-x`, `-1` and `-v`, and

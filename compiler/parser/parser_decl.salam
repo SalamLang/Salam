@@ -354,6 +354,8 @@ func parse_enum(p &: Ps, a &: at.Ast): int:
     p_expect(p, tok.TK_COLON, "':' after enum name")
     p_skip_terminators(p)
     mut has_data := false
+    mut methods := Vector {} as Vector<int>
+    defer methods.Free()
     until not p_at(p, tok.TK_KW_END) and not p_at_eof(p):
         before := p.pos
         p_skip_terminators(p)
@@ -363,6 +365,17 @@ func parse_enum(p &: Ps, a &: at.Ast): int:
         mut mmetas := Vector {} as Vector<str>
         if p_at(p, tok.TK_META):
             parse_metas(p, mmetas)
+        end
+        if p_at(p, tok.TK_KW_FUNC) or p_at_fn_mod(p):
+            parse_enum_method(p, a, methods, mmetas)
+            mmetas.Free()
+            if p.panic:
+                p_sync(p)
+            end
+            if not p_ensure_progress(p, before):
+                break
+            end
+            continue
         end
         m := p_mk(p, a, at.AST_ENUM_MEMBER)
         at.SetName(a, m, p_munch_name(p))
@@ -397,6 +410,9 @@ func parse_enum(p &: Ps, a &: at.Ast): int:
     end
     p_expect(p, tok.TK_KW_END, "'end' to close enum")
     p_fin(p, a, n)
+    if methods.Len() > 0:
+        enum_methods_to_impl(p, a, n, methods)
+    end
     if has_data:
         ret desugar_data_enum(p, a, n, en_kw)
     end
@@ -404,6 +420,42 @@ func parse_enum(p &: Ps, a &: at.Ast): int:
         p_error_at(p, p_prev(p), "only an enum whose members carry data can have type parameters")
     end
     ret n
+end
+
+func parse_enum_method(p &: Ps, a &: at.Ast, methods &: Vector<int>, metas &: Vector<str>):
+    mut mods := parse_fn_mods(p)
+    reject_mut_mod(p, mods, "'mut func' is not allowed on an enum method: 'this' is a copy")
+    if not p_at(p, tok.TK_KW_FUNC):
+        p_error(p, "expected 'func' after the modifiers of an enum method")
+        ret
+    end
+    f := parse_function(p, a, false)
+    if f == 0:
+        ret
+    end
+    apply_fn_mods(a, f, mods)
+    repeat metas.Len() in i:
+        at.AddAlias(a, f, metas.Get(i))
+    end
+    methods.Push(f)
+end
+
+func enum_methods_to_impl(p &: Ps, a &: at.Ast, n: int, methods &: Vector<int>):
+    ename := at.Get(a, n).name
+    if at.TyparamCount(a, n) > 0:
+        p_error_at(
+            p, p_prev(p), "an enum with type parameters cannot have methods; write the methods in an 'impl' block"
+        )
+        ret
+    end
+    imp := mk_from_node(a, at.AST_IMPL_DEF, n)
+    at.SetName(a, imp, "")
+    at.SetTypeNode(a, imp, mk_type_named(a, n, ename))
+    repeat methods.Len() in i:
+        at.AddChild(a, imp, methods.Get(i))
+    end
+    self_rewrite(a, imp, ename, Vector {} as Vector<str>)
+    p.next_defs.Push(imp)
 end
 
 func parse_enum_payload(p &: Ps, a &: at.Ast, m: int):

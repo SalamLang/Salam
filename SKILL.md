@@ -849,6 +849,12 @@ next begins (`enum Status: not_started, in_progress, done end`). Leaving out the
 comma is a compile error (`'end'`/EOF right after a member with no comma
 before it).
 
+**Methods inside an enum:** write `func` (or `pub func`) after the members, with
+`this` as the value. It is the same as an `impl` block for that enum, so a plain enum and
+an enum with data both work: `enum Dir: North, South  pub func Flip(): Dir: ... end end`
+then `Dir.North.Flip()`. `mut func` is an error (`this` is a copy), and an enum with type
+parameters takes its methods in an `impl` block.
+
 **Enums with data** (sum types): a member may carry named values. Build one
 with `Enum.Member(values...)` (or `Enum.Member` when it has none) and take it
 apart in `match` with `Member(a, b)` (use `_` to skip a value) or

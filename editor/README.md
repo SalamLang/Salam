@@ -158,6 +158,29 @@ The vocabulary lives in `complete.salam` (keywords from `compiler/langpack.salam
 layout names from `std/layout`). The scan that decides where the caret is works on
 the text before it, tracking `layout:`, element and `end` blocks.
 
+## Opening a program from a link
+
+A link can load a program into the editor and run it. The program travels in
+the fragment of the address, so it never reaches a server:
+
+```
+https://editor.salamlang.ir/#code=<base64url of the UTF-8 source>&lang=fa&mode=app
+```
+
+| Key    | Value                                                                                                                                        |
+| ------ | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| `code` | The source as UTF-8, encoded as base64url (`-` and `_`, no padding; the standard alphabet with padding is accepted too). Required for a load |
+| `lang` | `en`, `fa` or `ar`: the language of the editor (labels and direction). Without it the saved choice, or English, is used                      |
+| `mode` | `app` (console program, the default) or `layout` (a page)                                                                                    |
+
+The code is loaded as a custom example, the output view is shown and the
+program runs once even when auto-run is off. The fragment is then cleared, so
+a reload keeps what you edited. A link with only `lang` changes the language
+and keeps the current program. If the editor is already open, following another
+link replaces the program in the same way. The site puts a "Try it" button
+on every code block that is a whole program or page; The decoder is `snippet.salam`, and `tests/*/features/editor_snippet_hash.salam`
+and `tools/js/test-editor-page.js` cover it.
+
 ## Caching the compiler
 
 The compiler bundle is about 5.7 MB (`salam-wa-<version>.wasm` and `.data`, plus

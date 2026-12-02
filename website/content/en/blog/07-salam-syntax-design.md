@@ -87,7 +87,7 @@ The words you type most are short: `func`, `ret`, `mut`, `pub`, `end`. The words
 
 ## Loops: until, repeat and each {#loops}
 
-Salam has three loops and no `while` or C-style `for`:
+Salam has three loops and no C-style `for`; `while` is accepted as a second spelling of `until`:
 
 ```salam
 func main:
@@ -314,7 +314,7 @@ Not for blocks. Every block opens with a colon and closes with `end`. Braces app
 
 ### Why does Salam use until instead of while?
 
-Salam has no `while` keyword; `until c:` loops while `c` is true. Its Persian spelling, `تا`, means "as long as" and reads naturally, but the English word reads against its usual meaning. Read it as "while".
+`until c:` loops while `c` is true, and `while c:` is accepted as another spelling of it. Its Persian spelling, `تا`, means "as long as" and reads naturally, but the English word reads against its usual meaning. Read it as "while".
 
 ### Can variable names in Salam contain spaces?
 

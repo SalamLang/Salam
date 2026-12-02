@@ -32,6 +32,9 @@ func simple_escape(e: int): int:
     if e == 102:
         ret 12
     end
+    if e == 101:
+        ret 27
+    end
     if e == 118:
         ret 11
     end
@@ -81,6 +84,25 @@ func drop_cr(s: str): str:
     ret r
 end
 
+func decode_braced(s: str, from: int, avail: int, cp &: u32): int:
+    mut v := 0 as u32
+    mut n := 0
+    until n < avail and n < 8:
+        d := hexval(byte_at(s, from + n))
+        if d < 0:
+            break
+        end
+        v = v * (16 as u32) + (d as u32)
+        n++
+    end
+    if n == 0 or n > 6 or n >= avail or byte_at(s, from + n) != 125:
+        cp = 0 as u32
+        ret 0
+    end
+    cp = v
+    ret n + 1
+end
+
 func decode_string(lex: str, qwidth: int): str:
     lexlen := lex.Len()
     q := qwidth
@@ -118,6 +140,15 @@ func decode_string(lex: str, qwidth: int): str:
                 i += 2
             else:
                 str.BufAppendChar(out, 120)
+            end
+        else e == 117 and i + 1 < content_len and byte_at(lex, q + i + 1) == 123:
+            mut cp := 0 as u32
+            n := decode_braced(lex, q + i + 2, content_len - (i + 2), cp)
+            if n > 0:
+                i += 1 + n
+                utf8_append(out, cp)
+            else:
+                str.BufAppendChar(out, e)
             end
         else e == 117 or e == 85:
             mut cp := 0 as u32
@@ -251,6 +282,44 @@ func esc_check_hex(L &: Lx, i: int, stop: int, line: int, col: int, e: int, in_c
     ret 2 + n
 end
 
+func esc_check_braced(L &: Lx, i: int, stop: int, line: int, col: int): int:
+    n := esc_hex_count(L, i + 3, stop, 8)
+    close := i + 3 + n
+    has_close := close < stop and byte_at(L.s, close) == 125
+    if n == 0 or n > 6 or not has_close:
+        w := has_close ? 4 + n : 3 + n
+        esc_error(
+            L,
+            i,
+            line,
+            col,
+            w,
+            "",
+            i18n.Tr("E260: '\\u{' needs one to six hex digits and a closing '}', as in '\\u{1F600}'")
+        )
+        ret w
+    end
+    cp := esc_hex_value(L, i + 3, n)
+    if not esc_is_scalar(cp):
+        text := lx_sub(L, i, 4 + n)
+        esc_error(
+            L,
+            i,
+            line,
+            col,
+            4 + n,
+            "",
+            co.Format1(
+                i18n.Tr(
+                    "E260: '%s' is not a Unicode character: surrogates D800 to DFFF and values above 10FFFF are not allowed"
+                ),
+                co.ArgStr(text)
+            )
+        )
+    end
+    ret 4 + n
+end
+
 func esc_char_width(L &: Lx, i: int): int:
     mut k := 1
     if byte_at(L.s, i) >= 192:
@@ -268,6 +337,9 @@ func esc_check_one(L &: Lx, i: int, stop: int, line: int, col: int, ctx: int): i
     end
     if e == 10 or e == 13:
         ret 1
+    end
+    if e == 117 and byte_at(L.s, i + 2) == 123:
+        ret esc_check_braced(L, i, stop, line, col)
     end
     if e == 120 or e == 117 or e == 85:
         ret esc_check_hex(L, i, stop, line, col, e, false)

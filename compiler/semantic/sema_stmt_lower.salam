@@ -66,6 +66,7 @@ func define_local(s &: Sema, a &: at.Ast, did: int, kind: int, t: int):
     if kind == SYM_VAR and not d.is_mut and d.a != 0 and at.KindOf(a, d.a) == at.AST_SLICE:
         slice_of = ret_slice_local(s, a, d.a)
     end
+    shadow_note(s, a, did)
     symid := symbol_new(s, kind, d.name)
     mut sv := sym_at(s, symid)
     sv.ty = t
@@ -467,9 +468,81 @@ func each_bytes_target(a &: at.Ast, e: int, recv &: int): bool:
     ret true
 end
 
+func each_range_lit(s &: Sema, a &: at.Ast, nid: int):
+    sp := span_of(a, nid)
+    n0 := at.Get(a, nid)
+    if n0.c != 0:
+        serr(
+            s,
+            65,
+            sp,
+            i18.Tr("a range has no index: write 'each i in range:' with one name")
+        )
+        ret
+    end
+    bounds := at.Get(a, n0.a)
+    rep := ea_node(a, at.AST_REPEAT, sp)
+    mut rv := at.Get(a, rep)
+    rv.a = bounds.a
+    rv.c = bounds.b
+    rv.name = n0.name
+    rv.b = n0.b
+    at.Put(a, rep, rv)
+    each_finish(s, a, nid, 0, rep)
+end
+
+func each_is_range(s &: Sema, it: int): bool:
+    if it < 0 or ty_at(s, it).kind != TY_STRUCT or ty_at(s, it).decl == 0:
+        ret false
+    end
+    sv := sym_at(s, ty_at(s, it).decl)
+    ret s.prelude_err != 0 and sv.home == s.prelude_err and str.Equals(sv.generic_base, "Range")
+end
+
+func each_range_bound(s &: Sema, a &: at.Ast, rg: str, field: str, sp: co.SrcSpan): int:
+    m := ea_node(a, at.AST_MEMBER, sp)
+    mut mv := at.Get(a, m)
+    mv.a = ea_ident(a, rg, sp)
+    mv.name = field
+    if str.Equals(s.lang, "fa"):
+        mv.name = str.Equals(field, "lo") ? "ابتدا" : "انتها"
+    end
+    mv.canon = true
+    at.Put(a, m, mv)
+    ret m
+end
+
+func each_range(s &: Sema, a &: at.Ast, nid: int):
+    sp := span_of(a, nid)
+    n0 := at.Get(a, nid)
+    if n0.c != 0:
+        serr(
+            s,
+            65,
+            sp,
+            i18.Tr("a range has no index: write 'each i in range:' with one name")
+        )
+        ret
+    end
+    rg := "__rg" + str.FromInt(nid as i64)
+    decl := ea_decl(a, rg, n0.a, false, sp)
+    rep := ea_node(a, at.AST_REPEAT, sp)
+    mut rv := at.Get(a, rep)
+    rv.a = each_range_bound(s, a, rg, "lo", sp)
+    rv.c = each_range_bound(s, a, rg, "hi", sp)
+    rv.name = n0.name
+    rv.b = n0.b
+    at.Put(a, rep, rv)
+    each_finish(s, a, nid, decl, rep)
+end
+
 func check_each(s &: Sema, a &: at.Ast, nid: int):
     sp := span_of(a, nid)
     n0 := at.Get(a, nid)
+    if at.KindOf(a, n0.a) == at.AST_BINARY and at.Get(a, n0.a).op == tok.TK_KW_TO:
+        each_range_lit(s, a, nid)
+        ret
+    end
     mut target := n0.a
     mut bytes_mode := false
     mut it := TYPE_NONE
@@ -498,6 +571,10 @@ func check_each(s &: Sema, a &: at.Ast, nid: int):
         )
     end
     if type_is_error(s, it):
+        ret
+    end
+    if each_is_range(s, it):
+        each_range(s, a, nid)
         ret
     end
     have_key := n0.c != 0
@@ -893,7 +970,10 @@ func check_stmt_body(s &: Sema, a &: at.Ast, nid: int):
         if tt >= 0 and n2.b != 0 and at.KindOf(a, n2.b) == at.AST_LITERAL:
             s.expected = tt
         end
-        vt := sema_check_expr(s, a, n2.b)
+        mut vt := sema_check_expr(s, a, n2.b)
+        if n2.op == tok.TK_ASSIGN:
+            vt = retype_const_if_needed(s, a, n2.b, vt, tt)
+        end
         mut wroot := 0
         if n2.a != 0 and at.KindOf(a, n2.a) == at.AST_INDEX:
             ia := at.Get(a, n2.a).a
@@ -1055,17 +1135,38 @@ func check_stmt_body(s &: Sema, a &: at.Ast, nid: int):
             nvo.b = nbo
             at.Put(a, nid, nvo)
         else op_valid and not type_assignable(s, tt, vt):
-            serr_mismatch(
-                s,
-                sp,
-                co.Format2(
-                    i18.Tr("cannot assign '%s' to '%s'"),
-                    co.ArgStr(type_disp(s, vt)),
-                    co.ArgStr(type_disp(s, tt))
-                ),
-                type_disp(s, tt),
-                type_disp(s, vt)
-            )
+            if n2.op != tok.TK_ASSIGN and type_is_numeric(s, tt) and type_is_numeric(s, vt):
+                serr_label(
+                    s,
+                    2,
+                    sp,
+                    co.Format2(
+                        i18.Tr("cannot assign '%s' to '%s'"),
+                        co.ArgStr(type_disp(s, vt)),
+                        co.ArgStr(type_disp(s, tt))
+                    ),
+                    i18.Tr(
+                        "a compound assignment computes in the wider type and never narrows it back; convert the value explicitly ('x += v as i64'), or declare the target with the wider type"
+                    ),
+                    co.Format2(
+                        i18.Tr("expected '%s', found '%s'"),
+                        co.ArgStr(type_disp(s, tt)),
+                        co.ArgStr(type_disp(s, vt))
+                    )
+                )
+            else:
+                serr_mismatch(
+                    s,
+                    sp,
+                    co.Format2(
+                        i18.Tr("cannot assign '%s' to '%s'"),
+                        co.ArgStr(type_disp(s, vt)),
+                        co.ArgStr(type_disp(s, tt))
+                    ),
+                    type_disp(s, tt),
+                    type_disp(s, vt)
+                )
+            end
         else op_valid and (n2.op == tok.TK_SHL_EQ or n2.op == tok.TK_SHR_EQ):
             wide_coerce_shift(s, a, n2.b)
         else op_valid and (type_is_wide_rep(s, tt) or type_is_wide_rep(s, vt)):
@@ -1269,6 +1370,7 @@ func check_stmt_body(s &: Sema, a &: at.Ast, nid: int):
             end
             wide_no_index(s, a, n5.c, i18.Tr("a repeat bound"))
             repeat_idx_note(s, e5, iv_ty, iv_fits, iv_wide)
+            repeat_down_note(s, a, n5)
         end
         if n5.d != 0:
             st5 := sema_check_expr(s, a, n5.d)
@@ -1447,8 +1549,16 @@ func check_stmt_body(s &: Sema, a &: at.Ast, nid: int):
         end
         if s.cur_func != 0 and sig_at(s, s.cur_func).infer_ret:
             mut ivt := 0
+            hret := sig_at(s, s.cur_func).hint_ret
             if n7.a != 0:
+                if hret >= 0 and is_int_lit(a, n7.a):
+                    s.expected = hret
+                end
                 ivt = sema_check_expr(s, a, n7.a)
+                s.expected = TYPE_NONE
+                if hret >= 0:
+                    ivt = retype_const_int(s, a, n7.a, ivt, hret)
+                end
             else:
                 ivt = sema_ty(s, TY_VOID)
             end
@@ -1470,7 +1580,8 @@ func check_stmt_body(s &: Sema, a &: at.Ast, nid: int):
         if n7.a != 0:
             s.expected = retty
             s.cast_ctx = retty
-            vt7 := sema_check_expr(s, a, n7.a)
+            mut vt7 := sema_check_expr(s, a, n7.a)
+            vt7 = retype_const_if_needed(s, a, n7.a, vt7, retty)
             s.expected = TYPE_NONE
             s.cast_ctx = TYPE_NONE
             if s.cur_func != 0 and type_is_float(s, retty):
@@ -1592,6 +1703,16 @@ func check_stmt_body(s &: Sema, a &: at.Ast, nid: int):
         ret
     end
     if k == at.AST_BREAK:
+        if at.Get(a, nid).op == 9999:
+            serr_help(
+                s,
+                FALLTHROUGH_CODE,
+                span_of(a, nid),
+                i18.Tr("'fallthrough' must be the last statement of a switch arm"),
+                i18.Tr("write it alone on the last line of an arm, in a switch with a next arm")
+            )
+            ret
+        end
         if th_adjust_break(s, a, nid):
             ret
         end
@@ -1638,6 +1759,7 @@ func check_stmt_body(s &: Sema, a &: at.Ast, nid: int):
             ret
         end
         th_check_try_stmt(s, a, nid, ea)
+        must_use_note(s, a, ea)
         ret
     end
     if k == at.AST_INCDEC:

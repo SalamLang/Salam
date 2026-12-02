@@ -113,6 +113,9 @@ Persian digits are accepted in numeric values, so `// انتظار-کد: ۰` and
 | `--fail-fast` | Stop starting new files after the first failure |
 | `--list` | Print the discovered files and exit |
 | `--verbose` | Print the output of passing tests too |
+| `--bench` | Run the `bench_` functions instead of the tests and print `ns/op` for each (see Benchmarks) |
+| `--cover` | Count how often each statement line of the included source files runs and print the lines that never did (see Coverage) |
+| `--cover-out=FILE` | With `--cover`, also write an lcov file |
 | `--timeout=MS` | Deadline for each test file: starting the compiler and running the file, in milliseconds (default: no limit) |
 | `--report=FILE` | Write a machine-readable summary to FILE (one tab-separated line per file) |
 | `--backend=NAME` | `native`, `llvm` or `c` compile the tests (the default is the same as `salam build`: native where it supports the target); `vm` or `tree` interpret them |
@@ -125,6 +128,69 @@ A test that crashes the program (a panic, an out of range index, a fatal
 signal) is reported as `--- FAIL: name` with the panic text, and the tests
 after it in the same file still run. With `--backend=vm` or `tree` the crash fails the file,
 but the remaining tests in that file do not run.
+
+## Benchmarks: `bench_` functions
+
+A function named `bench_...` (Persian: a name starting with `محک`) with no
+parameters in a `*_test.salam` file is a benchmark. A normal `salam test` ignores
+it. `salam test --bench` runs only the benchmarks, each one in a loop that
+doubles until the loop takes at least 100 ms, and prints the mean time:
+
+```
+=== RUN   bench_add
+bench bench_add: 12.4 ns/op (8388608 runs)
+--- PASS: bench_add
+```
+
+The whole body runs on every iteration, setup included, so keep the body to the
+work you want to time. `--run=NAME` picks benchmarks by name and
+`--format=teamcity` also emits a `buildStatisticValue` message per benchmark.
+Use `--backend=c`, `llvm` or `native` for real numbers; the interpreters
+(`vm`, `tree`) run the same code much slower.
+
+## Properties: `testing.Property`
+
+`testing` has a small seeded generator and a property runner that need no
+`Option` or `Result`:
+
+| Function | Meaning |
+| --- | --- |
+| `testing.Seed(n)` | reset the generator; the same seed gives the same numbers |
+| `testing.GenInt(lo, hi)`, `GenInt64(lo, hi)` | a number in `lo..hi` (both ends included) |
+| `testing.GenBool()` | `true` or `false` |
+| `testing.GenStr(maxlen)` | a string of at most `maxlen` printable ASCII characters |
+| `testing.GenInts(maxlen, lo, hi)` | a `Vector<int>` of at most `maxlen` numbers; the caller frees it |
+| `testing.Property(name, runs, prop)` | call `prop(case)` `runs` times, each time with a fresh seed derived from a base seed; the first `false` fails the test and names the case |
+
+```salam
+func test_reverse_twice():
+    testing.Property("reverse twice is the identity", 200, (_k: int):
+        v := testing.GenInts(20, -50, 50)
+        defer v.Free()
+        ret v.Len() <= 20
+    end)
+end
+```
+
+A failure prints the base seed. Set `SALAM_TEST_SEED=<n>` to run the same cases
+again. There is no shrinking: the failing case is not reduced.
+
+## Coverage: `--cover`
+
+`salam test --cover` rewrites the source files a unit test file pulls in with
+`include "file.salam"` (recursively) so that every statement that starts its own
+line counts how often it runs. The test files themselves, the standard library
+and `pure` or `server` functions are not instrumented. After the run it prints
+one line per file with the covered and total statement lines, the lines that
+never ran, and a total. `--cover-out=FILE` also writes the numbers as an lcov
+`.info` file for CI tools.
+
+Limits: it counts statement lines, not branches or conditions inside one line;
+a statement written after another one on the same line is not counted; counts
+reach the report only when the test program exits normally (a crashing test
+loses the counts of its run); files that a test only reaches through `import` of
+a package directory are not instrumented; interpreters (`--backend=vm`, `tree`)
+and `--bench` are refused.
 
 ## Exit codes
 

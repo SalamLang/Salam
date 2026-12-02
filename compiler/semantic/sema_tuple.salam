@@ -171,11 +171,67 @@ func check_tuple_lit(s &: Sema, a &: at.Ast, nid: int): int:
     ret sema_decorate(s, a, nid, tt)
 end
 
+func destructure_struct_ok(s &: Sema, a &: at.Ast, nid: int, vt: int): bool:
+    sp := span_of(a, nid)
+    pname := at.Get(a, nid).name
+    owner := vt >= 0 and ty_at(s, vt).kind == TY_STRUCT ? struct_sym_of(s, vt) : 0
+    if owner == 0:
+        serr(
+            s,
+            76,
+            sp,
+            co.Format1(
+                i18.Tr(
+                    "a '{ ... }' pattern needs a struct or an enum with data to match, not '%s'"
+                ),
+                co.ArgStr(type_disp(s, vt))
+            )
+        )
+        ret false
+    end
+    if str.Len(pname) == 0:
+        ret true
+    end
+    mut short := pname
+    pdot := str.IndexOf(short, ".")
+    if pdot >= 0:
+        short = str.Substr(short, pdot + 1, str.Len(short) - pdot - 1)
+    end
+    if str.Equals(short, sym_at(s, owner).name) or str.Equals(
+        short, sym_at(s, owner).generic_base
+    ):
+        ret true
+    end
+    serr(
+        s,
+        75,
+        sp,
+        co.Format2(
+            i18.Tr("pattern '%s' does not match the subject's type '%s'"),
+            co.ArgStr(pname),
+            co.ArgStr(type_disp(s, vt))
+        )
+    )
+    ret false
+end
+
+func destructure_field(a &: at.Ast, d: int, i: int, struct_mode: bool): str:
+    if not struct_mode:
+        ret tuple_field_name(i)
+    end
+    f := at.Get(a, d).value_str
+    if str.Len(f) > 0:
+        ret f
+    end
+    ret at.Get(a, d).name
+end
+
 func check_destructure(s &: Sema, a &: at.Ast, nid: int):
     sp := span_of(a, nid)
     n := at.Get(a, nid)
     cnt := n.list.Len()
-    tname := "__tup" + str.FromInt(nid as i64)
+    struct_mode := n.op == tok.TK_LBRACE
+    tname := (struct_mode ? "__sd" : "__tup") + str.FromInt(nid as i64)
     td := th_decl(a, sp, tname, n.a, false)
     check_stmt(s, a, td)
     tsym := scope_lookup_local(s, s.cur, tname)
@@ -186,6 +242,8 @@ func check_destructure(s &: Sema, a &: at.Ast, nid: int):
     mut ok := false
     if type_is_error(s, vt):
         ok = false
+    else struct_mode:
+        ok = destructure_struct_ok(s, a, nid, vt)
     else tuple_arity_of(s, vt) != cnt:
         if tuple_arity_of(s, vt) == 0:
             serr(
@@ -228,7 +286,9 @@ func check_destructure(s &: Sema, a &: at.Ast, nid: int):
         ):
             continue
         end
-        if ok and not is_assign and str.Equals(at.Get(a, d).name, "_"):
+        if ok and not is_assign and at.KindOf(a, d) == at.AST_VAR_DECL and str.Equals(
+            at.Get(a, d).name, "_"
+        ):
             continue
         end
         if is_assign:
@@ -254,7 +314,7 @@ func check_destructure(s &: Sema, a &: at.Ast, nid: int):
             m := new_node_at(a, at.AST_MEMBER, span_of(a, d))
             mut mv := at.Get(a, m)
             mv.a = try_ident(a, span_of(a, d), tname)
-            mv.name = tuple_field_name(i)
+            mv.name = destructure_field(a, d, i, struct_mode)
             at.Put(a, m, mv)
             dv.a = m
         else:
@@ -264,6 +324,9 @@ func check_destructure(s &: Sema, a &: at.Ast, nid: int):
         kept.Push(d)
     end
     s.pre_stmts.Push(td)
+    if kept.Len() > 0 and at.KindOf(a, kept.Get(kept.Len() - 1)) == at.AST_DESTRUCT:
+        kept.Push(th_decl(a, sp, "_", th_int(a, sp, 0), false))
+    end
     if kept.Len() == 0:
         keep := th_decl(a, sp, "_", th_int(a, sp, 0), false)
         at.Put(a, nid, at.Get(a, keep))
@@ -278,6 +341,9 @@ func check_destructure(s &: Sema, a &: at.Ast, nid: int):
     check_stmt(s, a, nid)
     if not ok:
         repeat kept.Len() in u:
+            if at.KindOf(a, kept.Get(u)) != at.AST_VAR_DECL:
+                continue
+            end
             ksym := scope_lookup_local(s, s.cur, at.Get(a, kept.Get(u)).name)
             if ksym != 0:
                 mut kv := sym_at(s, ksym)
@@ -286,4 +352,223 @@ func check_destructure(s &: Sema, a &: at.Ast, nid: int):
             end
         end
     end
+end
+
+func range_instantiate(s &: Sema, a &: at.Ast, t: int, sp: co.SrcSpan): int:
+    sema_load_err_prelude(s, a)
+    tsym := s.prelude_err != 0 ? scope_lookup_local(s, s.prelude_err, "Range") : 0
+    if tsym == 0 or sym_at(s, tsym).decl == 0:
+        serr(
+            s,
+            1,
+            sp,
+            i18.Tr("tuples are built on the 'core' package, which could not be loaded")
+        )
+        ret sema_err_ty(s)
+    end
+    tn := new_node_at(a, at.AST_TYPE, sp)
+    mut tv := at.Get(a, tn)
+    tv.sema_type = t
+    tv.name = type_to_string(s, t)
+    at.Put(a, tn, tv)
+    mut targs := Vector {} as Vector<int>
+    defer targs.Free()
+    targs.Push(tn)
+    save_cur := s.cur
+    save_gp := s.gen_pkg
+    s.cur = s.prelude_err
+    s.gen_pkg = s.prelude_err
+    inst := g_instantiate_struct(s, a, sym_at(s, tsym).decl, targs, sp)
+    s.cur = save_cur
+    s.gen_pkg = save_gp
+    if inst == 0:
+        ret sema_err_ty(s)
+    end
+    ret sym_at(s, inst).ty
+end
+
+func check_range_lit(s &: Sema, a &: at.Ast, nid: int): int:
+    sp := span_of(a, nid)
+    n := at.Get(a, nid)
+    s.expected = TYPE_NONE
+    mut tl := TYPE_NONE
+    mut th := TYPE_NONE
+    if is_int_lit(a, n.a) and not is_int_lit(a, n.b):
+        th = sema_check_expr(s, a, n.b)
+        if type_is_integer(s, th):
+            s.expected = th
+        end
+        tl = sema_check_expr(s, a, n.a)
+    else is_int_lit(a, n.b) and not is_int_lit(a, n.a):
+        tl = sema_check_expr(s, a, n.a)
+        if type_is_integer(s, tl):
+            s.expected = tl
+        end
+        th = sema_check_expr(s, a, n.b)
+    else:
+        tl = sema_check_expr(s, a, n.a)
+        th = sema_check_expr(s, a, n.b)
+    end
+    if type_is_error(s, tl) or type_is_error(s, th):
+        ret sema_decorate(s, a, nid, sema_err_ty(s))
+    end
+    if not type_is_integer(s, tl) or not type_is_integer(s, th) or type_is_wide(s, tl):
+        serr(
+            s,
+            2,
+            sp,
+            co.Format2(
+                i18.Tr("the bounds of a range must be integers, got '%s' and '%s'"),
+                co.ArgStr(type_disp(s, tl)),
+                co.ArgStr(type_disp(s, th))
+            )
+        )
+        ret sema_decorate(s, a, nid, sema_err_ty(s))
+    end
+    if tl != th:
+        serr(
+            s,
+            2,
+            sp,
+            co.Format2(
+                i18.Tr("the bounds of a range must have the same type, got '%s' and '%s'"),
+                co.ArgStr(type_disp(s, tl)),
+                co.ArgStr(type_disp(s, th))
+            )
+        )
+        ret sema_decorate(s, a, nid, sema_err_ty(s))
+    end
+    rt := range_instantiate(s, a, tl, sp)
+    if type_is_error(s, rt):
+        ret sema_decorate(s, a, nid, sema_err_ty(s))
+    end
+    mut inits := Vector {} as Vector<int>
+    lo_fi := new_node_at(a, at.AST_FIELD_INIT, span_of(a, n.a))
+    at.SetName(a, lo_fi, "lo")
+    mut lfv := at.Get(a, lo_fi)
+    lfv.a = n.a
+    at.Put(a, lo_fi, lfv)
+    inits.Push(lo_fi)
+    hi_fi := new_node_at(a, at.AST_FIELD_INIT, span_of(a, n.b))
+    at.SetName(a, hi_fi, "hi")
+    mut hfv := at.Get(a, hi_fi)
+    hfv.a = n.b
+    at.Put(a, hi_fi, hfv)
+    inits.Push(hi_fi)
+    mut lv := at.Get(a, nid)
+    lv.kind = at.AST_STRUCT_LIT
+    lv.op = 0
+    lv.a = 0
+    lv.b = 0
+    lv.list = inits
+    lv.name = ty_at(s, rt).name
+    lv.sema_type = rt
+    at.Put(a, nid, lv)
+    note_ref(nid, ty_at(s, rt).decl)
+    ret sema_decorate(s, a, nid, rt)
+end
+
+func bind_core_alias(s &: Sema, a &: at.Ast): bool:
+    sema_load_err_prelude(s, a)
+    if s.prelude_err_pkg == 0:
+        ret false
+    end
+    if scope_lookup_local(s, s.global, "__core") != 0:
+        ret true
+    end
+    pkv := sym_at(s, s.prelude_err_pkg)
+    bind := symbol_new(s, SYM_PACKAGE, "__core")
+    mut bv := sym_at(s, bind)
+    bv.members = pkv.members
+    bv.pkgname = pkv.pkgname
+    bv.decl = pkv.decl
+    sym_put(s, bind, bv)
+    _b := scope_define(s, s.global, bind)
+    ret true
+end
+
+func type_is_vector_value(s &: Sema, t: int): bool:
+    if t < 0:
+        ret false
+    end
+    tv := ty_at(s, t)
+    if tv.kind == TY_VEC:
+        ret true
+    end
+    ret tv.kind == TY_STRUCT and tv.decl != 0 and str.Equals(sym_at(s, tv.decl).generic_base, "Vector")
+end
+
+func slice_fn_spelling(s &: Sema, fname: str): str:
+    if not str.Equals(s.lang, "fa"):
+        ret fname
+    end
+    mut out := str.StartsWith(fname, "SliceStr") ? "برش رشته" : "برش وکتور"
+    if str.EndsWith(fname, "From"):
+        out += " از"
+    else str.EndsWith(fname, "To"):
+        out += " تا"
+    end
+    ret out
+end
+
+func lower_slice_value(s &: Sema, a &: at.Ast, nid: int, is_str: bool): int:
+    sp := span_of(a, nid)
+    n := at.Get(a, nid)
+    if not bind_core_alias(s, a):
+        serr(
+            s,
+            1,
+            sp,
+            i18.Tr("tuples are built on the 'core' package, which could not be loaded")
+        )
+        ret sema_decorate(s, a, nid, sema_err_ty(s))
+    end
+    if n.b != 0 and n.c != 0 and is_int_lit(a, n.b) and is_int_lit(a, n.c):
+        slo := at.Get(a, n.b).value_int as i64
+        shi := at.Get(a, n.c).value_int as i64
+        if slo > shi:
+            serr(
+                s,
+                168,
+                sp,
+                co.Format2(
+                    i18.Tr("slice start %d is greater than its end %d"),
+                    co.ArgInt(slo),
+                    co.ArgInt(shi)
+                )
+            )
+        end
+    end
+    mut fname := is_str ? "SliceStr" : "SliceVec"
+    mut lo := n.b
+    hi := n.c
+    if lo != 0 and hi == 0:
+        fname += "From"
+    else lo == 0 and hi != 0:
+        fname += "To"
+    else lo == 0 and hi == 0:
+        fname += "From"
+        lo = th_int(a, sp, 0)
+    end
+    c := new_node_at(a, at.AST_CALL, sp)
+    mut cv := at.Get(a, c)
+    callee := new_node_at(a, at.AST_MEMBER, sp)
+    mut mv := at.Get(a, callee)
+    mv.a = try_ident(a, sp, "__core")
+    mv.name = slice_fn_spelling(s, fname)
+    at.Put(a, callee, mv)
+    cv.a = callee
+    at.Put(a, c, cv)
+    at.AddChild(a, c, n.a)
+    if lo != 0:
+        at.AddChild(a, c, lo)
+    end
+    if hi != 0:
+        at.AddChild(a, c, hi)
+    end
+    at.Put(a, nid, at.Get(a, c))
+    mut moved := at.Get(a, c)
+    moved.list = Vector {} as Vector<int>
+    at.Put(a, c, moved)
+    ret sema_check_expr(s, a, nid)
 end

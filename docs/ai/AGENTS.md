@@ -305,8 +305,9 @@ The learn course has the same rules with runnable examples, in Persian at
 ## 1. The rule that trips up every newcomer: `until` means `while`
 
 `until COND:` runs the body **while `COND` is true**. It is not a do-while and
-it is not "loop until the condition becomes true". There is no `while`
-keyword in Salam at all - `until` is the only spelling this loop has.
+it is not "loop until the condition becomes true". `while COND:` is the same
+loop under a second spelling, so a loop ported from another language can keep
+its condition and its `while` word.
 
 ```salam
 mut i := 0

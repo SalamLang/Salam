@@ -8,6 +8,8 @@ include at "../ast.salam"
 include lg "../logger.salam"
 include i18 "../i18n.salam"
 
+const FALLTHROUGH_MARK := 9999
+
 func parse_cond_expr(p &: Ps, a &: at.Ast): int:
     saved := p.no_struct_lit
     p.no_struct_lit = true
@@ -128,15 +130,6 @@ func parse_foreign_statement(p &: Ps, a &: at.Ast, handled &: bool): int:
             ret 0
         end
     end
-    if str.Equals(w, "while") and not p_assign_after(p, run) and p_line_has(p, tok.TK_COLON):
-        p_foreign_swap(
-            p,
-            "write 'until cond:', which runs its body while cond is true; keep the condition as it is",
-            "'while' does not exist in Salam",
-            tok.TK_KW_UNTIL
-        )
-        ret parse_until(p, a)
-    end
     if str.Equals(w, "return") and not p_assign_after(p, run):
         p_foreign_swap(
             p,
@@ -245,6 +238,42 @@ func go_statement_ahead(p &: Ps): bool:
     ret n2.kind == tok.TK_STMT_END or n2.kind == tok.TK_EOF or n2.begin_line != t.begin_line
 end
 
+func fallthrough_ahead(p &: Ps): bool:
+    t := p_peek(p)
+    if t.lexeme != "fallthrough" and t.lexeme != "عبور":
+        ret false
+    end
+    if p_ident_run_len(p) != 1:
+        ret false
+    end
+    n2 := p_peekn(p, 1)
+    ret n2.kind == tok.TK_STMT_END or n2.kind == tok.TK_EOF or n2.kind == tok.TK_KW_END or
+        n2.begin_line != t.begin_line
+end
+
+func parse_fallthrough(p &: Ps, a &: at.Ast): int:
+    n := p_mk(p, a, at.AST_BREAK)
+    p_advance(p)
+    at.SetOp(a, n, FALLTHROUGH_MARK)
+    p_fin(p, a, n)
+    p_term(p)
+    ret n
+end
+
+func case_take_fallthrough(a &: at.Ast, cs: int, blk: int):
+    if blk == 0 or at.ChildCount(a, blk) == 0:
+        ret
+    end
+    last := at.Child(a, blk, at.ChildCount(a, blk) - 1)
+    if at.KindOf(a, last) != at.AST_BREAK or at.Get(a, last).op != FALLTHROUGH_MARK:
+        ret
+    end
+    _gone := at.PopChild(a, blk)
+    mut cn := at.Get(a, cs)
+    cn.value_bool = true
+    at.Put(a, cs, cn)
+end
+
 func go_ident(p &: Ps, a &: at.Ast, name: str): int:
     n := p_mk(p, a, at.AST_IDENTIFIER)
     at.SetName(a, n, name)
@@ -332,6 +361,16 @@ func parse_statement(p &: Ps, a &: at.Ast): int:
     if k == tok.TK_KW_CONST:
         ret parse_const(p, a)
     end
+    if k == tok.TK_LPAREN and p_destructure_ahead(p):
+        dn := parse_destructure(p, a)
+        p_term(p)
+        ret dn
+    end
+    if k == tok.TK_LBRACE and p_struct_destructure_ahead(p):
+        sd := parse_struct_destructure(p, a)
+        p_term(p)
+        ret sd
+    end
     if k == tok.TK_KW_IF:
         ret parse_if(p, a)
     end
@@ -381,6 +420,9 @@ func parse_statement(p &: Ps, a &: at.Ast): int:
         ret n
     end
     if k == tok.TK_IDENT:
+        if fallthrough_ahead(p):
+            ret parse_fallthrough(p, a)
+        end
         if go_statement_ahead(p):
             ret parse_go(p, a)
         end
@@ -393,6 +435,11 @@ func parse_statement(p &: Ps, a &: at.Ast): int:
             dn := parse_destructure(p, a)
             p_term(p)
             ret dn
+        end
+        if p_struct_destructure_ahead(p):
+            sd := parse_struct_destructure(p, a)
+            p_term(p)
+            ret sd
         end
         m := p_ident_run_len(p)
         after := p_peekn(p, m).kind
@@ -425,6 +472,10 @@ end
 
 func print_args_fully_parenthesized(p &: Ps): bool:
     if not p_at(p, tok.TK_LPAREN):
+        ret false
+    end
+    first := p_peek(p)
+    if first.begin_index == first.end_index:
         ret false
     end
     mut depth := 0
@@ -667,7 +718,7 @@ func parse_pattern_struct(p &: Ps, a &: at.Ast, pat: int):
     p_expect(p, tok.TK_RBRACE, "'}' to close the pattern")
 end
 
-func parse_tuple_pattern(p &: Ps, a &: at.Ast, pat: int):
+func parse_tuple_pattern_elems(p &: Ps, a &: at.Ast, holder: int): int:
     start := p_peek(p)
     p_advance(p)
     mut count := 0
@@ -676,7 +727,16 @@ func parse_tuple_pattern(p &: Ps, a &: at.Ast, pat: int):
         p_skip_terminators(p)
         run := p_ident_run_len(p)
         after := p_peekn(p, run).kind
-        if run > 0 and (after == tok.TK_COMMA or after == tok.TK_RPAREN):
+        if p_at(p, tok.TK_LPAREN):
+            fi := p_mk(p, a, at.AST_FIELD_INIT)
+            at.SetName(a, fi, tuple_field_name_of(count))
+            if p_recurse_enter(p, "tuple pattern nested too deeply"):
+                _inner := parse_tuple_pattern_elems(p, a, fi)
+                p_recurse_leave(p)
+            end
+            p_fin(p, a, fi)
+            at.AddChild(a, holder, fi)
+        else run > 0 and (after == tok.TK_COMMA or after == tok.TK_RPAREN):
             bind := p_mk(p, a, at.AST_IDENTIFIER)
             at.SetName(a, bind, p_munch_name(p))
             p_fin(p, a, bind)
@@ -684,14 +744,14 @@ func parse_tuple_pattern(p &: Ps, a &: at.Ast, pat: int):
                 fi := mk_from_node(a, at.AST_FIELD_INIT, bind)
                 at.SetName(a, fi, tuple_field_name_of(count))
                 ps_set_b(a, fi, bind)
-                at.AddChild(a, pat, fi)
+                at.AddChild(a, holder, fi)
             end
         else:
             e := parse_expr(p, a)
             fi := mk_from_node(a, at.AST_FIELD_INIT, e)
             at.SetName(a, fi, tuple_field_name_of(count))
             ps_set_a(a, fi, e)
-            at.AddChild(a, pat, fi)
+            at.AddChild(a, holder, fi)
         end
         count++
         p_skip_terminators(p)
@@ -701,6 +761,11 @@ func parse_tuple_pattern(p &: Ps, a &: at.Ast, pat: int):
     if count < 2 or count > TUPLE_MAX:
         p_error_at(p, start, "a tuple pattern needs between 2 and 8 elements, like '(0, y)'")
     end
+    ret count
+end
+
+func parse_tuple_pattern(p &: Ps, a &: at.Ast, pat: int):
+    count := parse_tuple_pattern_elems(p, a, pat)
     head := mk_from_node(a, at.AST_IDENTIFIER, pat)
     at.SetName(a, head, "Tuple" + str.FromInt(count as i64))
     ps_set_a(a, pat, head)
@@ -877,12 +942,16 @@ func parse_case_item(p &: Ps, a &: at.Ast): int:
         p_advance(p)
         ps_set_a(a, it, parse_cond_expr(p, a))
     else:
+        saved_to := p.no_to_word
+        p.no_to_word = true
         lo := parse_cond_expr(p, a)
         if p_match(p, tok.TK_KW_TO):
             at.SetOp(a, it, tok.TK_KW_TO)
             ps_set_a(a, it, lo)
             ps_set_c(a, it, parse_cond_expr(p, a))
+            p.no_to_word = saved_to
         else:
+            p.no_to_word = saved_to
             ps_set_a(a, it, lo)
         end
     end
@@ -905,7 +974,9 @@ func parse_case(p &: Ps, a &: at.Ast): int:
             go = p_match(p, tok.TK_COMMA)
         end
     end
-    ps_set_b(a, cs, parse_block(p, a))
+    body := parse_block(p, a)
+    ps_set_b(a, cs, body)
+    case_take_fallthrough(a, cs, body)
     p_fin(p, a, cs)
     p_recurse_leave(p)
     ret cs
@@ -962,9 +1033,12 @@ end
 
 func parse_repeat_bound(p &: Ps, a &: at.Ast): int:
     saved := p.no_in_word
+    saved_to := p.no_to_word
     p.no_in_word = true
+    p.no_to_word = true
     e := parse_cond_expr(p, a)
     p.no_in_word = saved
+    p.no_to_word = saved_to
     ret e
 end
 
@@ -973,8 +1047,15 @@ func parse_repeat(p &: Ps, a &: at.Ast): int:
     n := p_mk(p, a, at.AST_REPEAT)
     p_advance(p)
     ps_set_a(a, n, parse_repeat_bound(p, a))
+    mut down := false
     if p_at(p, tok.TK_KW_TO):
         p_advance(p)
+        ps_set_c(a, n, parse_repeat_bound(p, a))
+    else p_at(p, tok.TK_IDENT) and (
+        str.Equals(p_peek(p).lexeme, "downto") or str.Equals(p_peek(p).lexeme, "نزولی")
+    ):
+        p_advance(p)
+        down = true
         ps_set_c(a, n, parse_repeat_bound(p, a))
     end
     if p_at(p, tok.TK_KW_STEP):
@@ -989,7 +1070,49 @@ func parse_repeat(p &: Ps, a &: at.Ast): int:
     end
     ps_set_b(a, n, parse_block(p, a))
     p_fin(p, a, n)
+    if down:
+        ret wrap_downto(p, a, n)
+    end
     ret n
+end
+
+func downto_hoist(p &: Ps, a &: at.Ast, blk: int, tag: str, expr: int): int:
+    decl := p_mk(p, a, at.AST_VAR_DECL)
+    mut dn := at.Get(a, decl)
+    dn.is_mut = false
+    dn.name = tag
+    dn.synthetic = true
+    at.Put(a, decl, dn)
+    ps_set_a(a, decl, expr)
+    at.AddChild(a, blk, decl)
+    ret go_ident(p, a, tag)
+end
+
+func wrap_downto(p &: Ps, a &: at.Ast, rep: int): int:
+    rn := at.Get(a, rep)
+    tag := "__dn_" + (rn.begin_line as int) + "_" + (rn.begin_col as int)
+    blk := p_mk(p, a, at.AST_BLOCK)
+    mut bn := at.Get(a, blk)
+    bn.synthetic = true
+    at.Put(a, blk, bn)
+    from_id := downto_hoist(p, a, blk, tag + "a", rn.a)
+    to_id := downto_hoist(p, a, blk, tag + "b", rn.c)
+    cond := p_mk(p, a, at.AST_BINARY)
+    at.SetOp(a, cond, tok.TK_GE)
+    ps_set_a(a, cond, go_ident(p, a, tag + "a"))
+    ps_set_b(a, cond, go_ident(p, a, tag + "b"))
+    ps_set_a(a, rep, from_id)
+    ps_set_c(a, rep, to_id)
+    inner := p_mk(p, a, at.AST_BLOCK)
+    at.AddChild(a, inner, rep)
+    ifn := p_mk(p, a, at.AST_IF)
+    ps_set_a(a, ifn, cond)
+    ps_set_b(a, ifn, inner)
+    at.AddChild(a, blk, ifn)
+    p_fin(p, a, inner)
+    p_fin(p, a, ifn)
+    p_fin(p, a, blk)
+    ret blk
 end
 
 func each_binding(p &: Ps, msg: str): str:

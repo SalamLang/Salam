@@ -231,6 +231,13 @@ flag needed: `SALAM_VERSION`, `SALAM_VERSION_CODE`, `SALAM_GIT_COMMIT`,
 the moment your program was compiled, so a binary can print its own build
 stamp.
 
+### Finding your way around the commands
+
+`salam --help` prints a short list of the commands. `salam help build` shows
+one command with its options, and `salam help all` prints the whole text with
+every command and option. `salam explain E013` explains a diagnostic code: what
+it means, why it happens and how to fix it (add `--lang=fa` for Persian).
+
 ### 🔎 Checking without building: `salam check`
 
 ```sh
@@ -691,3 +698,34 @@ See the [Docker section in the main README](../README.md#-docker--docker-compose
 | [Visual Studio Code extension](https://marketplace.visualstudio.com/items?itemName=salamlanguage.salam-programming-language) | Syntax highlighting and language support for Visual Studio Code |
 | [Discord](https://discord.gg/HfY3QHDPdv)                                                                                     | Real-time community chat                                        |
 | [Telegram](https://t.me/SalamProgrammingLanguage)                                                                            | Community on Telegram                                           |
+
+## Binding a C library: `salam bind`
+
+`salam bind foo.h` reads a C header and prints Salam declarations for it:
+`pub const` for plain `#define NAME <number or string>` lines and enum members,
+`pub struct` for structs, `pub type` for typedefs of scalars and pointers, and one
+`extern:` block with a `pub func` per function. Use `--link=foo` to add the
+`link dynamic "foo"` line and `-o FILE` (or `--output=FILE`) to write a file
+instead of standard output. Put the result in a file, `include` it, and call the
+functions as `name.Func(...)`, or paste it in front of your code.
+
+```sh
+salam bind sqlite3.h --link=sqlite3 -o sqlite3.salam
+```
+
+What it maps: `int` to `i32`, `unsigned` to `u32`, `long` to `i64` (as on 64-bit
+Linux and macOS; on 64-bit Windows `long` is 32 bits, so edit those), `size_t` and
+the `<stdint.h>` types, `float` and `double`, `bool`, `const char *` parameters to
+`str`, other `char *` to `u8*`, `T *` to `T*`, `void *` to `void*`, function
+pointers to `void*`, and a struct passed by value or pointer to the Salam struct of
+the same name. A struct that is only declared (`typedef struct foo foo;`) is opaque
+and is used as `void*`.
+
+What it skips, with a line on standard error for each: unions, bit fields,
+arrays and nested structs inside structs, `long double`, functions that take a
+type the header does not define (for example one from `<stdio.h>`), anything
+that is a Salam keyword, function-like macros and macros that are not a single
+number or string, and `static` or inline functions with a body. It is a reader of
+simple headers, not a C preprocessor: `#if` blocks are not evaluated, so declarations
+under every branch are read. Check the output against the header before you rely on
+a struct layout.

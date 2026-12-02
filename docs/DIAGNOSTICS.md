@@ -182,3 +182,24 @@ and `salam explain` can name them:
 `tools/ci/audit-diag-codes.sh` lists the parser, lexer and semantic error
 sites that still have no code (`--count` prints only the number, `--max=N`
 limits the list).
+
+## Internal compiler errors
+
+If the compiler itself crashes (a segmentation fault, a bus error, an illegal
+instruction, an arithmetic fault or an abort) while it builds, checks, formats
+or inspects a program, it prints a short message with the signal, the version and the command line:
+
+```
+salam: internal compiler error (SIGSEGV)
+this is a bug in the compiler, not in your program; please report it at https://github.com/SalamLang/Salam/issues/new
+  version: 0.7.5
+  command line: salam check app.salam
+  report bundle: /tmp/salam-ice-4242
+```
+
+The bundle folder holds `command.txt`, `version.txt` and `files.txt`, enough to
+open an issue with. The message is in Persian when the language is Persian.
+The handler is installed on Linux and macOS (x86-64 and arm64) and only for
+commands that compile or inspect; `salam run` and `salam test` keep the exit
+status of the program they run. `SALAM_ICE_TEST=1` raises a crash on purpose,
+which is how the tests exercise it.

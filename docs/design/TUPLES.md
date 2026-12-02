@@ -38,6 +38,7 @@ end
 q, r := divmod(17, 5)         // declare two names
 q, _ := divmod(17, 5)         // '_' drops an element
 q, mut r := divmod(17, 5)     // 'mut' is per name
+a, (b, c) := t                // nested: a group takes a tuple element apart
 t := divmod(17, 5)            // keep the tuple whole
 println t.0, t.1              // element access, also t.0.1 for nested tuples
 x, y = y, x                   // assign several mut targets at once
@@ -58,7 +59,8 @@ x, y = y, x                   // assign several mut targets at once
   binds it, `_` ignores it, and a guard may follow. The parser turns the pattern
   into the existing struct pattern on `Tuple2` (`Tuple2{f0 = 0, f1 = y}`), so
   tests, bindings, guards and exhaustiveness work as they do for structs.
-  Nested tuple patterns are not supported.
+  A pattern may nest, `(1, (x, 2))`: the nested element is lowered to the
+  member path `subject.f1.f0` in the same test and binding list.
 - A tuple prints as `(1, "a")`, compares with `==` and `!=` element by element
   (it is a struct), and copies like a struct.
 
@@ -90,7 +92,21 @@ names are ordinary locals afterwards.
 ## Not done
 
 - Labeled elements, `(quot: int, rem: int)`.
-- Nested tuple patterns, and tuple patterns in `switch`.
+- Tuple patterns in `switch`.
 - Using tuples inside `compiler/` and `std/`: both are compiled by the previous
   release, which does not parse them. The standard library gets tuple-returning
   functions one release after this one.
+
+## Nested and struct destructuring
+
+`a, (b, c) := t` takes a nested tuple apart. The parser reads each name or
+parenthesized group into a `Destructure` node; a group becomes a child
+`Destructure` whose value is the member `__tupN.fK` of its parent, so the
+lowering above simply recurses and every level gets its own temporary.
+
+`P { x, y } := p` is the same node with the operator `{`. Each listed field
+becomes a declaration from the member of one temporary (`__sdN`): `x := __sdN.x`.
+`field = name` renames, `field = ( ... )` and `field = { ... }` nest, and a
+missing type name (`{ x, y } := p`) takes the struct from the value. A type name
+that does not match the value is E075 and a value that is not a struct is E076;
+a field that does not exist is reported by the member check as for `p.z`.

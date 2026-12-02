@@ -30,6 +30,7 @@ const kTestMaxJobs := 256
 mut g_rt_paths := Vector {} as Vector<str>
 mut g_rt_reports := Vector {} as Vector<str>
 mut g_rt_builds := Vector {} as Vector<str>
+mut g_rt_covers := Vector {} as Vector<str>
 mut g_rt_results := Vector {} as Vector<JobResult>
 mut g_rt_next := 0
 mut g_rt_mu := sync.Mutex {}
@@ -47,6 +48,9 @@ struct TestFile:
     pub text: str = ""
     pub pack: int = 0
     pub fns: Vector<TestFn> = Vector {}
+    pub benches: Vector<TestFn> = Vector {}
+    pub others: Vector<TestFn> = Vector {}
+    pub bench: bool = false
     pub has_main: bool = false
     pub has_testing: bool = false
     pub insert_at: int = 0
@@ -107,6 +111,10 @@ end
 
 func is_test_name(name: str): bool:
     ret str.StartsWith(name, "test_") or str.StartsWith(name, "آزمون")
+end
+
+func is_bench_name(name: str): bool:
+    ret str.StartsWith(name, "bench_") or str.StartsWith(name, "محک")
 end
 
 func is_test_file_name(name: str): bool:
@@ -214,6 +222,8 @@ func discover_tests(path: str, tf &: TestFile): bool:
                 tf.has_main = true
             else is_test_name(n.name) and param_count(a, nid) == 0 and n.ty == 0:
                 tf.fns.Push(TestFn { name = n.name, line = n.begin_line as int })
+            else is_bench_name(n.name) and param_count(a, nid) == 0 and n.ty == 0:
+                tf.benches.Push(TestFn { name = n.name, line = n.begin_line as int })
             end
         end
     end
@@ -538,7 +548,9 @@ func salam_quote(s: str): str:
     ret "\"" + str.Replace(str.Replace(s, "\\", "\\\\"), "\"", "\\\"") + "\""
 end
 
-func test_harness(tf: TestFile, format: str, run: str, shown: str): str:
+func test_harness(
+    tf: TestFile, format: str, run: str, shown: str, cover_n: int, cover_dump: str
+): str:
     p := tf.pack
     fa := p == lp.LP_FA
     pk := tname(fa, "testing", "آزمایش") + "."
@@ -581,7 +593,24 @@ func test_harness(tf: TestFile, format: str, run: str, shown: str): str:
     str.BufAppend(
         b, "    " + pk + tname(fa, "SuiteStart", "شروع مجموعه") + "(" + salam_quote(shown) + ")\n"
     )
+    if cover_n > 0:
+        str.BufAppend(
+            b,
+            "    " + pk + tname(fa, "CoverInit", "آماده سازی پوشش") + "(" + conv.FormatInt(
+                cover_n as i64
+            ) + ")\n"
+        )
+    end
     if_kw := lp.Spelling(p, tok.TK_KW_IF)
+    if tf.others.Len() > 0:
+        str.BufAppend(
+            b, "    " + if_kw + " " + pk + tname(fa, "BenchSkipped", "محک نادیده") + "():\n"
+        )
+        each o in tf.others:
+            str.BufAppend(b, "        " + o.name + "()\n")
+        end
+        str.BufAppend(b, "    " + lp.EndSpelling(p) + "\n")
+    end
     each f in tf.fns:
         str.BufAppend(
             b,
@@ -595,9 +624,32 @@ func test_harness(tf: TestFile, format: str, run: str, shown: str): str:
                 fa, "Begin", "شروع آزمون"
             ) + "(" + salam_quote(f.name) + ", " + conv.FormatInt(f.line as i64) + ")\n"
         )
-        str.BufAppend(b, "        " + f.name + "()\n")
+        if tf.bench:
+            until_kw := lp.Spelling(p, tok.TK_KW_UNTIL)
+            str.BufAppend(
+                b, "        " + pk + tname(fa, "BenchStart", "شروع محک") + "()\n"
+            )
+            str.BufAppend(
+                b,
+                "        " + until_kw + " " + pk + tname(
+                    fa, "BenchMore", "محک ادامه دارد"
+                ) + "():\n"
+            )
+            str.BufAppend(b, "            " + f.name + "()\n")
+            str.BufAppend(b, "        " + lp.EndSpelling(p) + "\n")
+        else:
+            str.BufAppend(b, "        " + f.name + "()\n")
+        end
         str.BufAppend(b, "        " + pk + tname(fa, "End", "اتمام آزمون") + "()\n")
         str.BufAppend(b, "    " + lp.EndSpelling(p) + "\n")
+    end
+    if cover_n > 0:
+        str.BufAppend(
+            b,
+            "    " + pk + tname(
+                fa, "CoverDump", "ذخیره پوشش"
+            ) + "(" + salam_quote(cover_dump) + ")\n"
+        )
     end
     str.BufAppend(
         b,
@@ -1279,7 +1331,15 @@ func run_unit_file(opt &: Dr, path: str, tf: TestFile, ex: Expectations): int:
     end
     base = str.Replace(base, ".", "_")
     vpath := pth.PathJoin(str.Len(dir) > 0 ? dir : ".", base + "__salam_test.salam")
-    harness := test_harness(tf, opt.test_format, opt.test_run, path)
+    mut cover_n := 0
+    mut cover_dump := ""
+    if opt.test_cover and not opt.interp:
+        cover_n = cover_prepare(path)
+        if cover_n > 0:
+            cover_dump = test_temp(".cov")
+        end
+    end
+    harness := test_harness(tf, opt.test_format, opt.test_run, path, cover_n, cover_dump)
     src.SetOverlay(vpath, harness)
     timeout := ex.timeout_ms > 0 ? ex.timeout_ms : opt.timeout_ms
     if opt.interp:
@@ -1375,6 +1435,9 @@ func run_unit_file(opt &: Dr, path: str, tf: TestFile, ex: Expectations): int:
         end
     end
     _rm := os.Remove(exe)
+    if cover_n > 0:
+        cover_flush(opt, cover_dump, cover_n)
+    end
     timed_out := res.timed_out or out_of_time
     mut bad_tests := prior_bad
     if not out_of_time:
@@ -1506,6 +1569,13 @@ func run_worker():
             end
             if g_rt_opt.test_verbose:
                 cmd.Arg("--verbose")
+            end
+            if g_rt_opt.test_bench:
+                cmd.Arg("--bench")
+            end
+            if g_rt_opt.test_cover:
+                cmd.Arg("--cover")
+                cmd.Arg("--cover-data=" + g_rt_covers.Get(idx))
             end
             if str.Len(g_rt_opt.stdlib_path) > 0:
                 cmd.Arg("--stdlib-path=" + g_rt_opt.stdlib_path)
@@ -1655,6 +1725,10 @@ pub func TestOne(opt &: Dr): int:
         write_report(opt, "fail", 0, 0, 1, ex.error)
         ret 2
     end
+    if opt.test_bench and (ex.has_check or has_code_expectation(ex) or not tf.parsed):
+        write_report(opt, "nomatch", 0, 0, 0, "no benchmarks")
+        ret 0
+    end
     if ex.has_check or has_code_expectation(ex):
         ret run_check_file(opt, path, ex)
     end
@@ -1668,6 +1742,17 @@ pub func TestOne(opt &: Dr): int:
         write_report(opt, "fail", 0, 0, 1, "the file does not parse")
         ret brc != 0 ? brc : 1
     end
+    if opt.test_bench:
+        if tf.benches.Len() == 0 or tf.has_main:
+            write_report(opt, "nomatch", 0, 0, 0, "no benchmarks")
+            ret 0
+        end
+        tf.others = tf.fns
+        tf.fns = tf.benches
+        tf.bench = true
+        ret run_unit_file(opt, path, tf, ex)
+    end
+    tf.others = tf.benches
     if tf.fns.Len() > 0:
         if tf.has_main:
             io.EPrintln(
@@ -1715,6 +1800,14 @@ pub func Test(opt &: Dr): int:
             io.EPrintln(co.Format1(i18.Tr("cannot read source file '%s'"), co.ArgStr(r)))
             ret 2
         end
+    end
+    if opt.test_cover and opt.interp:
+        io.EPrintln(i18.Tr("salam test: --cover needs a compiled backend, not vm or tree"))
+        ret 2
+    end
+    if opt.test_cover and opt.test_bench:
+        io.EPrintln(i18.Tr("salam test: --cover and --bench cannot be combined"))
+        ret 2
     end
     if str.Equals(opt.test_format, "teamcity"):
         cwd := os.Cwd()
@@ -1770,6 +1863,10 @@ pub func Test(opt &: Dr): int:
     repeat nfiles:
         g_rt_builds.Push(test_temp(".build"))
     end
+    g_rt_covers = Vector {} as Vector<str>
+    repeat nfiles:
+        g_rt_covers.Push(test_temp(".covdata"))
+    end
     mut threads := Vector {} as Vector<thread.Thread>
     repeat jobs:
         threads.Push(thread.New(spawn(run_worker)))
@@ -1818,6 +1915,12 @@ pub func Test(opt &: Dr): int:
     if str.Len(opt.test_report) > 0:
         write_aggregate_report(opt, g_rt_paths, g_rt_results)
     end
+    if opt.test_cover:
+        cover_report(opt, g_rt_covers)
+        repeat g_rt_covers.Len() in ci:
+            _rmc := os.Remove(g_rt_covers.Get(ci))
+        end
+    end
     g_rt_results.Free()
     g_rt_reports.Free()
     g_rt_builds.Free()
@@ -1827,6 +1930,10 @@ pub func Test(opt &: Dr): int:
             co.Format1(i18.Tr("salam test: no test matches --run=%s"), co.ArgStr(opt.test_run))
         )
         ret 1
+    end
+    if opt.test_bench and ran == 0 and str.Len(opt.test_run) == 0:
+        println i18.Tr("salam test: no bench_ functions found")
+        ret 0
     end
     if not teamcity:
         if failed > 0:

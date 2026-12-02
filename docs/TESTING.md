@@ -148,3 +148,22 @@ writes the same information in the older three-line form instead.
 `.salam` file under the given directories, runs `salam format -r` twice, and
 fails when the second pass changes anything or when a pass drops or edits a
 comment line. All 8573 files under `tests` and `examples` pass.
+
+## Fuzzing
+
+`sh tools/fuzz/fuzz.sh` is the local entry point of the nightly `Fuzz` workflow:
+
+```sh
+sh tools/fuzz/fuzz.sh --salam ./salam --seconds 120 --diff-count 10 --keep /tmp/fuzz-keep
+```
+
+It runs, in order, a set of odd inputs from the frontend audit (unclosed
+brackets and strings, invisible or confusable Unicode in names, invalid UTF-8,
+a NUL byte), a scaling check on a file with an unclosed `println (1` (the CPU
+time for 16000 lines may not exceed 5.5 times that of 8000), mutation fuzzing of
+the programs under `tests/` through `salam check` for `--seconds` seconds
+(`tools/fuzz/frontfuzz.py`), and with `--diff-count` the generated-program
+differential fuzzer `tools/fuzz/salamfuzz.salam`. A crash, a hang, an exit
+status other than 0 or 1, or an internal error fails the run, and the offending
+input is copied to `--keep`. Known failures are listed in
+`tools/fuzz/known-failures.txt` and do not fail the run until they are fixed.

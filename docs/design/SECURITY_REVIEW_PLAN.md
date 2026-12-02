@@ -45,7 +45,7 @@ the secret value, and if it does, whether that is acceptable and documented.
 2. Table lookups indexed by secret data (AES S-boxes, Galois field tables).
    `std/tls/aes.salam` is a bit-sliced software AES and
    [../HARDWARE_CRYPTO.md](../HARDWARE_CRYPTO.md) describes the AES-NI and
-   Crypto Extensions path; confirm neither indexes memory by a secret, and
+   Crypto Extensions path; confirm neither addresses memory by a secret, and
    check any other AES code (`std/ssh/aes.salam`) the same way.
 3. Branches on secret data: scalar multiplication on `p256`, `p384`, `ec`,
    `x25519`, `ed25519`, the ladder or window code in `p256fast`, modular

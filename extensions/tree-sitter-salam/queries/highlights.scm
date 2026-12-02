@@ -52,7 +52,7 @@
 ["func" "تابع"] @keyword.function
 ["ret" "برگشت"] @keyword.return
 ["if" "اگر" "else" "وگرنه" "match" "همخوان" "switch" "ترابرد"] @keyword.conditional
-["until" "تا" "each" "هر" "repeat" "تکرار" "to" "by" "in" "در" "break" "بشکن" "continue" "گذر"] @keyword.repeat
+["until" "while" "تا" "مادام" "each" "هر" "repeat" "تکرار" "to" "by" "in" "در" "break" "بشکن" "continue" "گذر"] @keyword.repeat
 ["import" "واردسازی" "include" "فراخوانی" "package" "بسته"] @keyword.import
 ["mut" "ناپایا" "const" "پایا" "pub" "همگانی" "inline" "درخط" "noinline" "نادرخط" "pure" "ناب" "noret" "نابرگشت" "deprecated" "بی‌کاره" "extern" "درون‌داد" "export" "برون‌داد" "static" "ایستا"] @keyword.modifier
 ["struct" "ساختار" "enum" "جداشمار" "interface" "میانجی" "type" "گونه" "impl" "کاربست" "on" "بر" "page" "component" "dyn" "use" "شامل"] @keyword.type

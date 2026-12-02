@@ -49,6 +49,23 @@ Suggested keys, in `~/.config/micro/bindings.json`:
 }
 ```
 
+## Format on save
+
+Add this to `~/.config/micro/init.lua` to format every Salam file after it is saved:
+
+```lua
+local shell = import("micro/shell")
+
+function onSave(bp)
+    if bp.Buf:FileType() == "salam" then
+        shell.ExecCommand("salam", "format", bp.Buf.Path)
+        bp.Buf:ReOpen()
+    end
+end
+```
+
+Formatting is idempotent (a second pass changes nothing) and keeps every comment, so format on save never produces a diff on the next save.
+
 ## Linter
 
 The plugin registers `salam check FILE --error-style=gcc` with micro's linter

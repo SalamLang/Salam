@@ -39,13 +39,26 @@ Getting `Could not create SSL/TLS secure channel` from the PowerShell command (c
 
 `Salam: Run File` is `salam run`: the program is compiled to machine code and started. Since Salam 0.7.4 the default generator is the native one, and the compiler falls back to LLVM or C for what native cannot build. `Salam: Run with Interpreter` runs the file with `salam run --backend=vm` instead, and `salam.run.backend` can make that, or a particular backend, the default for Run File. The old `salam.run.command` value `exec` still selects the interpreter.
 
+## Format on save
+
+Turn on VS Code's own setting for Salam files only; the formatter is the language server (or `salam format` with an older compiler):
+
+```json
+"[salam]": {
+  "editor.defaultFormatter": "salamlanguage.salam-programming-language",
+  "editor.formatOnSave": true
+}
+```
+
+Formatting is idempotent (a second pass changes nothing) and keeps every comment, so format on save never produces a diff on the next save.
+
 ## Settings
 
 | Setting                  | Default | Description                                                                      |
 | ------------------------ | ------- | -------------------------------------------------------------------------------- |
 | `salam.compilerPath`     | `salam` | Path to the `salam` executable                                                   |
 | `salam.languagePack`     | `auto`  | Keyword pack passed as `--lang` (`en`, `fa`); `auto` lets the compiler detect it |
-| `salam.run.backend`    | `auto`  | `auto`, `native`, `llvm`, `c`, or the interpreters `vm` and `tree`               |
+| `salam.run.backend`      | `auto`  | `auto`, `native`, `llvm`, `c`, or the interpreters `vm` and `tree`               |
 | `salam.blocks.highlight` | `true`  | Highlight the opening and closing line of the block at the cursor                |
 | `salam.lsp.enable`       | `true`  | Run the language server                                                          |
 | `salam.lsp.messages`     | `auto`  | Language of server messages: `auto`, `en`, `fa`                                  |

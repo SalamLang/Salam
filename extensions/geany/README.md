@@ -32,7 +32,7 @@ to `tag_parser=C` in the copied `.conf`.
 | Build for web | `salam build FILE --platform=web`   |          |
 | Run           | `salam run FILE`                    | F5       |
 | Serve         | `salam run FILE --platform=web`     |          |
-| Interpret     | `salam run FILE --backend=vm`     |          |
+| Interpret     | `salam run FILE --backend=vm`       |          |
 
 The shortcuts are Geany's own for Compile, Build and Run. Format rewrites the
 file on disk and Geany offers to reload it.
@@ -45,6 +45,10 @@ the web page with live reload and `salam build` builds the first platform of
 
 Errors are parsed out of the gcc-style diagnostics (`--error-style=gcc`), so
 clicking an error in the Compiler tab jumps to its line.
+
+## Format on save
+
+Geany has no hook that runs an external command on save. Run Format from the Build menu before saving, and let Geany reload the file. To keep a project formatted anyway, run `salam format --check -r .` in CI or a Git pre-commit hook; it exits 1 when a file would change. Formatting is idempotent (a second pass changes nothing) and keeps every comment, so format on save never produces a diff on the next save.
 
 ## Settings
 

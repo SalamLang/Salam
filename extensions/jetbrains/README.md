@@ -79,6 +79,10 @@ runs JetBrains' Plugin Verifier against the IDE build.
 
 The options below need no plugin of ours.
 
+## Format on save
+
+With the plugin (the language server provides formatting), open `Settings > Tools > Actions on Save` and tick `Reformat code`. `Optimize imports` is not needed. Formatting is idempotent (a second pass changes nothing) and keeps every comment, so format on save never produces a diff on the next save.
+
 ## Option 1: the custom file type (no plugin)
 
 `Settings > Editor > File Types > Import...` and pick `Salam.xml`.

@@ -29,7 +29,7 @@ A file of `test_` functions (Persian: `آزمون_...` or the Persian test prefi
 is compiled together with a generated `main` that runs every test through the
 `testing` package.
 
-```salam
+```salam fragment
 import testing
 
 func test_add():
@@ -61,7 +61,7 @@ end
 A file with a compile-check directive is type-checked instead of run. This is
 how compiler diagnostics are tested.
 
-```salam
+```salam fragment
 // EXPECT-CODE: E059
 func main:
     unused := 1
@@ -142,6 +142,29 @@ writes one tab-separated line per file: status (`pass`/`fail`/`skip`/`nomatch`/
 scripts that need a summary without parsing text. A single-file run (`--one`)
 writes the same information in the older three-line form instead.
 
+## Backend conformance
+
+`tests/conformance/` holds small programs for the core semantics (integers,
+strings, structs, vectors, maps, closures, switch and match, errors, generics,
+interfaces, threads, channels). The output of each one is written at the top
+as `// EXPECT: line` comments, one per output line, in order.
+
+```sh
+sh tools/ci/conformance.sh                     # every backend this machine has
+sh tools/ci/conformance.sh --backends "native c" recursion
+sh tools/ci/conformance.sh --update native     # rewrite the EXPECT lines
+```
+
+The runner builds and runs each program on native, c, llvm, vm, tree and js
+and diffs the output with the expected lines. A backend that is not available
+(a compiler without llvm, no node) is skipped. Differences that are understood
+and accepted live in `tests/conformance/known-differences.txt`, one
+`program backend reason` per line; `--strict` also fails when a listed
+difference has started to pass, so the list is removed from as bugs are fixed.
+The `Conformance` workflow runs it nightly on main with a compiler built from
+the checkout. `salam test tests/conformance` runs the same programs on the
+default backend.
+
 ## Checking the formatter
 
 `sh compiler/tools/bash/fmt-idempotent.sh <salam> tests examples` copies every
@@ -175,3 +198,41 @@ ASAN_OPTIONS=detect_leaks=1 LSAN_OPTIONS=suppressions=tools/lsan.supp ./prog
 The `Sanitizers` workflow runs the set every night on main with a compiler built
 from the checkout. The whole-suite leak ratchets (`tools/bash/leakcheck-programs.sh`
 and the compiler's own budget) stay on the release gate.
+
+## Code blocks in the documents
+
+Every ` ```salam ` block in `docs/*.md` is compiled, as are the blog articles
+and the lessons of the learn pages. A block must be a whole program. A partial
+snippet, a design sketch, a block that only shows a diagnostic or one that
+needs files or flags from elsewhere is marked ` ```salam fragment ` and skipped.
+When a block is followed by an ` ```output ` block it is run and the output is
+compared.
+
+```sh
+SALAM=./salam sh tools/ci/check-docs-code.sh              # every docs/*.md
+SALAM=./salam sh tools/ci/check-docs-code.sh docs/TESTING.md
+```
+
+The `Docs` workflow runs it when `docs/*.md` changes on main. `docs/design/`,
+`docs/ai/`, `SKILL.md` and `README.md` are not covered yet: many of their blocks
+are sketches of syntax that does not exist yet and need a pass to mark them.
+The `books/` folder is archived (see `books/README.md`) and is not compiled.
+
+## Fuzzing
+
+`sh tools/fuzz/fuzz.sh` is the local entry point of the nightly `Fuzz` workflow:
+
+```sh
+sh tools/fuzz/fuzz.sh --salam ./salam --seconds 120 --diff-count 10 --keep /tmp/fuzz-keep
+```
+
+It runs, in order, a set of odd inputs from the frontend audit (unclosed
+brackets and strings, invisible or confusable Unicode in names, invalid UTF-8,
+a NUL byte), a scaling check on a file with an unclosed `println (1` (the CPU
+time for 16000 lines may not exceed 5.5 times that of 8000), mutation fuzzing of
+the programs under `tests/` through `salam check` for `--seconds` seconds
+(`tools/fuzz/frontfuzz.py`), and with `--diff-count` the generated-program
+differential fuzzer `tools/fuzz/salamfuzz.salam`. A crash, a hang, an exit
+status other than 0 or 1, or an internal error fails the run, and the offending
+input is copied to `--keep`. Known failures are listed in
+`tools/fuzz/known-failures.txt` and do not fail the run until they are fixed.

@@ -319,7 +319,7 @@ next to the program, which works for `tar` on Linux and `zip` on Windows.
 
 The program can ask which engine it got:
 
-```salam
+```salam fragment
 println webview.Engine(), webview.EngineName(), webview.SupportsCommands()
 ```
 

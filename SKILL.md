@@ -201,7 +201,10 @@ Rules worth knowing:
 also write the words `برابر نابرابر کوچکتر بزرگتر کوچکتربرابر بزرگتربرابر`;
 `کوچکتر برابر` and `بزرگتر برابر` with a space work too; English files have no
 comparison words, `eq` and `lt` are errors there), the logical words
-`and or not` (Persian `و یا وارونه`), ternary `cond ? a : b`, compound
+`and or not` (Persian `و یا وارونه`), ternary `cond ? a : b`, the `if`
+expression `if cond: a else: b end` (Persian `اگر شرط: الف وگرنه: ب پایان`; the
+`else` is required, `else cond2: c` chains, both branches must have the same
+type, E021 otherwise; it may span lines), compound
 `+= -= *= /= %= **=`, `++`/`--`. Integer `/` **truncates**. Power is `**`,
 right-associative and tighter than unary minus (`2 ** 3 ** 2 == 512`,
 `-2 ** 2 == -4`). `T**` in a type is a pointer to a pointer; after `as`,
@@ -219,6 +222,49 @@ error `E162`: `x = x + 1`, `x = 1 + x`, `x += 1`, `x -= 1` (write `x++` /
 becomes `s += t`; `s = t + s` is a prepend and stays), to plain variables,
 fields (`this.n`, `p.x`), arrays and pointers (`a[i]`, `p[0]`). `x = y - x`,
 `x = x * y + z` and `x = x + y + z` are not self-updates and stay legal.
+**Warnings that never fail a build.** They are reported and the program still
+builds; most are always on, a few are opt-in with `salam check --lint=NAME`.
+
+- **W330**: a lambda writes a captured `mut` local that the code outside the
+  lambda (or another lambda) also uses, so the write only changes the lambda's
+  own copy. A lambda that is the only user of its state is not reported. Keep
+  shared state in a one-element `Vector`, behind a pointer, or return the new
+  value.
+- **Opt-in checks** are named with `salam check --lint=NAME[,NAME]` or
+  `lint-NAME = true` under `[build]` in `salam.toml`. `all` turns on every one
+  except `no-fallthrough`, which changes what a program does and must be
+  named. `no-fallthrough`: switch arms end at their last statement (see
+  Switch).
+- **W332**: `repeat 0 to n - 1` counts down when `n` is 0 (`repeat a to b` runs
+  backwards when `b` is below `a`), and the end is not a constant. Count with
+  `repeat n in i:`, guard the loop, or write `repeat a downto b` (Persian
+  `تکرار a نزولی b`), which only counts down and runs zero times when `a` is
+  below `b`. A loop whose body uses its counter as an array index is left to W147 to W158.
+- **W333**: a `pub` function, field or global of a package uses a private type
+  of that package in its signature or type. Other packages receive values of
+  that type but cannot name it: mark the type `pub`, or keep it out of the
+  public signature. Standard library and library files are not checked.
+- Printing a struct (`println a`) from another package skips its private
+  fields, so a value never prints what the package keeps hidden. Inside the
+  package, and for `pub` fields, the output is as before.
+- **W334**: a call whose result is dropped, when the function carries
+  `@must_use "reason"` (Persian `@نتیجه‌لازم`) and returns a value. Use the
+  value, or write `_ := f()` to ignore it on purpose. No standard library
+  function is marked yet.
+- **`shadow`** (opt-in, W335): a `:=` in an inner block that hides a local or
+  parameter of an enclosing block. Use another name so the outer value stays
+  reachable.
+- **W336**: a function started with `go f()` or `spawn(f)` assigns a `mut`
+  global directly and has no lock or atomic call. A read or an update on
+  another task can see a stale value: guard the write with a mutex, use an
+  atomic add, or give each task its own result and combine them after
+  `pool.GoWait()`. It is conservative and only looks at the started
+  function's own body.
+- **`this-readonly`** (opt-in, W337): a method that changes `this` without
+  being `mut func`, in a struct that has no `mut func` yet. Declare it
+  `mut func` so callers see that it changes the value; once one method is
+  `mut func` the compiler enforces it for the whole struct.
+
 **Negate with `-x`, never by subtracting from zero.** `0 - x`, `0 - 1` and
 `0.0 - v` are compile error `E304`: write `-x`, `-1` and `-v`, and
 `-(a * b)` for a longer right side. `salam check --fix` rewrites them. A typed
@@ -238,7 +284,8 @@ else x == 0:  println "zero"          // "else <cond>" is else-if
 else:  println "negative"
 end
 
-until i < n:  i++  end               // loops WHILE the condition holds - "while" doesn't exist, see box below
+until i < n:  i++  end               // loops WHILE the condition holds, see box below
+while i < n:  i++  end               // the same loop: "while" is an alias of "until"
 repeat 3:  println "hi"  end          // do 3 times
 repeat n in i:  println i  end        // i = 0 .. n-1 ("in" binds the index)
 repeat 1 to 5:  ...  end              // 1..5 inclusive
@@ -252,23 +299,25 @@ each i, b in s.Bytes():  println b  end // the bytes of a str: b is a char, i th
 // break: exit the innermost loop (or switch, see below); break N: exit N levels;  continue: next iteration
 ```
 
-> ### ⚠ `until` is Salam's only loop-while keyword. There is no `while`.
+> ### ⚠ `until C:` and `while C:` are the same loop and both run while `C` is true.
 >
-> `while` does not exist in Salam; `until` is the sole spelling, and it
-> **runs its body while `C` is true**, stopping when `C` becomes false. Read
+> `while C:` is an alias of `until C:` (Persian `مادام`, next to `تا`; `while` is a
+> soft word, a name everywhere except at the start of a loop line). Both
+> **run their body while `C` is true**, stopping when `C` becomes false. Read
 > `until C:` as "loop while C" - not as "loop until C happens" and not as a
-> do-until - which is the single most common porting mistake. (Persian's `تا`
+> do-until - which is the single most common porting mistake, and the reason
+> `while` is the spelling to prefer when porting. (Persian's `تا`
 > already reads correctly as "while".) When porting a loop from C/Python/JS/Go,
 > **copy the condition verbatim**:
 >
 > | source loop              | Salam                                    | NOT                                                 |
 > | ------------------------ | ---------------------------------------- | --------------------------------------------------- |
-> | `while (v != 0)`         | `until v != 0:`                          | ~~`until v == 0:`~~                                 |
-> | `while (i < n)`          | `until i < n:`                           | ~~`until i >= n:`~~                                 |
-> | `while (v)` (truthy int) | `until v != 0:`                          | ~~`until v:`~~ (no truthiness; needs a real `bool`) |
-> | `while (p)` (pointer)    | `until p != null:`                       | ~~`until p == null:`~~                              |
-> | `for (;;)`               | `until true:` + `break`                  |                                                     |
-> | `do { B } while (c);`    | `until true: B  if not c: break end end` |                                                     |
+> | `while (v != 0)`         | `while v != 0:` (or `until v != 0:`)     | ~~`until v == 0:`~~                                 |
+> | `while (i < n)`          | `while i < n:` (or `until i < n:`)       | ~~`until i >= n:`~~                                 |
+> | `while (v)` (truthy int) | `while v != 0:`                          | ~~`until v:`~~ (no truthiness; needs a real `bool`) |
+> | `while (p)` (pointer)    | `while p != null:`                       | ~~`until p == null:`~~                              |
+> | `for (;;)`               | `while true:` + `break`                  |                                                     |
+> | `do { B } while (c);`    | `while true: B  if not c: break end end` |                                                     |
 >
 > **An inverted `until` fails silently.** `until v == 0:` with a nonzero `v`
 > runs **zero times** and produces no error, so the function just returns its
@@ -317,6 +366,9 @@ end
   subjects, a `switch` with no matching label and no `else` does nothing.
 - **Not usable on a `Variant`** subject - that is a semantic error that tells
   you to use `match`'s type patterns instead (see §3).
+- **W313** - a declared name that mixes Latin letters with Cyrillic or Greek
+  letters (look-alikes such as a Cyrillic `a` inside `pass`) is a warning; pure
+  Cyrillic, pure Greek and Persian names are never flagged.
 - **W145 (opt-in lint)** - `salam check --switch-lint=warn` flags a run of
   tests (4 or more by default, `--switch-lint-min=N`) that compare the same
   side-effect-free `x` with constants and could be one `switch`: `x == K`,
@@ -330,6 +382,15 @@ end
   enclosing loop, when two equality labels are equal, when a comment sits
   between the tests, or for an enum run that has neither an `else` nor every
   member. Details: `docs/design/SWITCH_LINT.md`.
+- **`fallthrough` (Persian `عبور`)** is a statement that stands alone on the
+  last line of an arm and says the fall into the next arm is intended (E331
+  anywhere else, or in the last arm). By default it changes nothing, because
+  every arm already falls through. With `--lint=no-fallthrough` (or
+  `lint-no-fallthrough = true` under `[build]` in `salam.toml`) an arm ends at
+  its last statement as if it ended in `break`, and only an arm that ends in
+  `fallthrough` continues into the next one; an empty arm no longer runs the
+  next arm's body (write `1, 2:` instead). The default stays as it is, and
+  W145 is separate.
 - Prefer `switch` for C-style fallthrough or open-ended relational/range
   labels; prefer `match` when the subject is an enum or `Variant` and you want
   the compiler to check every case is handled (see §12.2 for the C
@@ -386,6 +447,13 @@ end
   - **Never write a return type on a lambda.** `(x: int): int: ... end`
     fails to parse; the return type is inferred from the `ret`
     (`(x: int): ret x * 2 end`).
+  - **A lambda's parameter types may be left out when the call fixes them.**
+    `apply((x): ret x * 2 end, 3)` works when `apply` takes a `func (int) int`;
+    for a generic function the earlier arguments decide (`map(v, (x): ret x * 2 end)`
+    with `v: Vector<int>`). It works for a call argument of a function, a package
+    function, a method of a local value, or a function-typed variable, and only
+    when every parameter is left out (`(a, b)`); anywhere else write `(x: int)`.
+    Where nothing fixes the type, the error names the parameter (E001).
   - **A bare named function decays to its address**, typed `i64` - the slot
     C-style callback registries take (e.g. the `net.router` router):
     `router.Get(r, "/", home)`. For a `void*` slot, or to cast to a typed C
@@ -425,7 +493,7 @@ x, y = y, x                   // assign several targets at once (swap)
 - There is no implicit spreading: `f(g())` passes one tuple argument, never
   several. Destructure first.
 - `match` takes tuple patterns: literals test, names bind, `_` ignores, and
-  a guard may follow. Nested tuple patterns are not supported.
+  a guard may follow. A pattern may nest: `(1, (x, 2))`.
 
   ```salam
   ret match p:
@@ -436,9 +504,48 @@ x, y = y, x                   // assign several targets at once (swap)
   end
   ```
 
+- Destructuring nests: `a, (b, c) := t`, `(p, q), (r, s) := pairs`, with `_` and
+  `mut` allowed at any depth. A group needs at least 2 names.
 - Under the hood a tuple is the generic struct `Tuple2` ... `Tuple8` from
   `core` (fields `f0`, `f1`, ...), so it copies like a struct and every backend
   handles it as one.
+
+**Struct destructuring** takes named fields out of a struct value. The type
+name is optional; a field is renamed with `field = name`; fields you do not list
+are ignored; the value is evaluated once:
+
+```salam
+P { x, y } := p                    // x := p.x, y := p.y
+P { y = height } := p              // rename: height := p.y
+{ mut x, y } := p                  // no type name: the type comes from the value
+Person { name, home = { x, y } } := person   // nest with { ... } or ( ... ) for a tuple field
+```
+
+The name must match the value's struct (E075), and the value must be a struct
+(E076). Listed fields need `pub` outside their package, as for `p.x`.
+
+**Ranges are values.** `a to b` builds a `Range<T>` (Persian `بازه<T>`) with
+integer bounds of one type; it counts from `a` to `b` inclusive and counts down
+when `b` is smaller, exactly like `repeat a to b in i`. It is a plain value
+(`r.lo`, `r.hi`, `r.Contains(x)`) that `each` walks:
+
+```salam
+r := 1 to 5
+each i in r:  println i  end           // 1 2 3 4 5
+each i in 0 to n - 1:  ...  end        // a range can be written in place
+func total(r: Range<int>): int: ...    // and passed around
+```
+
+Inside a `repeat` header and a `switch` label, `to` keeps its old meaning.
+`each i, x in r` is an error: a range has no index.
+
+**Slices of `str` and `Vector`.** `s[a:b]`, `s[a:]`, `s[:b]` and `s[:]` work on a
+`str` (a new `str`) and on a `Vector<T>` (a new `Vector<T>`, a shallow copy that
+the caller frees like any other vector). A `str` slice counts **bytes**, like
+`Substr`, so a cut inside a multi-byte letter splits it. Bounds are checked: a
+start above the end is E168 at compile time for literals, and a bound outside
+`0..len` stops the program with a "slice [a:b] is out of range" message. (A
+slice of an array or a `T[]` is still a view, not a copy.)
 
 ---
 
@@ -447,6 +554,14 @@ x, y = y, x                   // assign several targets at once (swap)
 **Primitives:** `i8 i16 i32 i64 i128`, `u8 u16 u32 u64 u128`, `usize size`,
 `f32 f64`, `bool`, `char`, `str`, `void`. Aliases: `int`=`i32`, `uint`=`u32`,
 `float`=`f32`. Literals: `42` (int), `3.14` (f64), `true`/`false`, `null`.
+**One promotion rule:** an arithmetic or comparison expression with two numeric
+operands is computed in the wider of the two types: an `f64` operand gives `f64`,
+else an `f32` operand gives `f32`, else the integer type with the larger width
+(`3 * 2.5` is `f64`, `1 as i8 + 300 as i64` is `i64`). Integers of different
+signedness have no common type: cast one side (`a as i64 + b`). Promotion only
+widens: an assignment, argument or `ret` never narrows, so a float cannot go
+into an integer variable, and `y += 1.5` on an integer `y` is E002 for the same
+reason, with a hint to convert (`y += 1.5 as i64`) or to declare `y` as `f64`.
 **Float to integer:** `x as T` for any integer `T` truncates toward zero and
 saturates: a value above or below the range of `T` gives its max or min, and
 NaN gives 0 (`1e20 as i32` is 2147483647, `-1.5 as u8` is 0), the same on every
@@ -481,8 +596,8 @@ character is a code point, not a grapheme cluster: `"👋🏽"` is two steps; us
 `str.Graphemes(s)` for user-perceived characters. `s.Bytes()` is only valid as
 the target of `each` (E065 otherwise); read single bytes with `s[i]`.
 
-**String/char literal forms** (values go into text with a ` ``` ` text block and
-`${{ expr }}`, see below, or with `+` and `fmt.Sprintf`):
+**String/char literal forms** (values go into text with `${{ expr }}` inside a
+string or a ` ``` ` text block, see below, or with `+` and `fmt.Sprintf`):
 
 | Syntax       | Type                     | Escapes (`\n \t \" \\ \xHH \uHHHH \UHHHHHHHH` …) | Multiline | Notes                                                                                                                                                                                            |
 | ------------ | ------------------------ | ------------------------------------------------ | --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -498,6 +613,20 @@ An escape the table does not list is the compile error E260 (`"\d"` is not
 want). `\x` takes exactly two hex digits, `\u` four and `\U` eight; a
 surrogate (`\uD800`) or a value above `\U0010FFFF` is E260 too, and so is a
 `\u` escape above 7F in a one-byte `'c'` literal (write `u"\u0645"`).
+`\e` is the ESC byte (27), as in `"\e[1mbold\e[0m"`, and `\u{...}` takes one to
+six hex digits and a closing brace (`"\u{1F600}"`, `"\u{41}"`); both work in
+strings, `\e` in char literals too, `\u{...}` only in strings.
+
+**Interpolation in strings.** A `"..."` string (and a Persian `«...»` string)
+takes `${{ expr }}` holes with the same rules as a text block: any expression,
+free spaces inside the braces, `str`, numbers, `bool` and `char` convert like
+`+` on a string, and an unclosed or empty `${{ }}` is an error. It lowers to a
+`+` chain, so `"n=${{n}}"` means `"n=" + (n)`. `$${{` writes the characters
+`${{`; a lone `$`, `{{`, `}}` or `${x}` is plain text. A hole must close on the
+line it opens, and strings inside a hole may hold quotes (`"x=${{ f("a") }}"`).
+`"""` strings, backtick strings and `u"..."` do not interpolate. Before this
+change a string holding `${{` was plain text: write `$${{` to keep it literal.
+`std/` and `compiler/` can use it only once a released seed understands it.
 
 **Prefer backtick strings for any text containing literal `"`**: JSON blobs,
 `regex` patterns, shell commands, HTML/CSS fragments, instead of escaping:
@@ -569,6 +698,14 @@ big := [0 as i64, 5, 7]          // the first element picks the element type
 v := Vector {} as Vector<int>
 m := HashMap {} as HashMap<str, int>
 ```
+
+**Integer literals follow the expected type.** A literal, or an expression made only
+of literals (`2 * 3`, `-5`), is accepted where a narrower integer type is expected
+when its value fits: a call argument (`f_u8(200)`), a struct field, an array element
+(`[1, 2, 3] as u8[3]`), an assignment, a `ret`, and the `ret` of a lambda passed where a
+`func () i64` is expected (`pool.Async(p, (): ret 42 end)`). A value that does not
+fit (`f_u8(300)`), or any variable, is still an error; arithmetic keeps its own
+types, so `n + (100 + 100)` with `n: u8` is still an `i32`.
 
 **Arrays (fixed size) & slices:**
 
@@ -829,6 +966,7 @@ enum Day: Mon, Tue, Wed, Thu, Fri, Sat, Sun end   // Mon=0 … Sun=6
 enum Color: Red, Green = 5, Blue end               // explicit values (Blue=6)
 d := Day.Sat
 println d as int                                   // 5
+println d                                          // Sat (a plain enum prints its member name)
 
 grade := match score / 10:                         // match is an EXPRESSION
     10, 9: "A" end
@@ -863,6 +1001,9 @@ have `else`). Such enums print as `Circle(r = 2)` and compare with `==` when
 every value can. They work across packages (`geo.Token.Num(4)`). An enum with
 data needs at least two members, and members cannot also have `= value`.
 `value.name()` gives the member's name and `Enum.Count()` the number of members.
+A `match` on an integer, `char` or `str` cannot list every value: without an
+`else` arm a value that matches nothing aborts the program at run time, so the
+compiler warns `W342` and offers to add `else: end` to a statement `match`.
 
 ```salam
 enum Shape:
@@ -1063,6 +1204,17 @@ shapes := [ Circle { r = 1.0 }, Rect { w = 2.0, h = 3.0 } ] as dyn Shape[3]
 reg := Vector {} as Vector<dyn Shape>                            // heterogeneous collection
 ```
 
+**Errors inside a generic body** are reported where the body is written, with
+a trailing `instantiated from file:line` that names the call that created the
+instance, so a mismatch found only for one type argument points at its cause.
+
+**Built-in constraints:** four bounds need no interface. `<T: Ordered>` accepts
+numbers, `str` and `char` (so `a > b` works on `T`), `<T: Numeric>` numbers,
+`<T: Equatable>` numbers, `str`, `char`, `bool` and enums, data enums included (`==`), and
+`<T: Hashable>` integers, `str`, `char`, `bool` and enums (usable as a
+`HashMap` key). A struct fails them with E002 naming the constraint. Persian:
+`مرتب`, `عددی`, `برابرپذیر`, `هش‌پذیر`. An interface of the same name in your
+program wins over the built-in one.
 **Type arguments are inferred, or written explicitly.** `Box { item = 5 }` is a
 `Box<i32>`: each type parameter is taken from the fields that use it (`Pair { first = 1,
 second = "x" }`, `Bag { items = Vector {} as Vector<int> }`). When a parameter appears
@@ -1086,6 +1238,13 @@ pointer itself is shared).
 That works for interfaces declared in your program; for an interface from
 another package `deep_copy()` refuses, so give the struct its own
 `deep_copy()`.
+
+**Bodies are checked at the declaration.** In a generic function or method, a
+call on a parameter whose type is a type parameter (or on the element of a
+`Vector<T>` parameter) is checked against the bound: a method the bound does
+not declare is E017, and a method called on a parameter with no bound at all is
+warning W341 (it only works for the types that happen to have it; declare
+`<T: Interface>`). Other uses of `T` are still checked when an instance is made.
 
 **One interface can `use` another** - the same keyword structs embed with
 (Persian `شامل`). The base's methods, defaults included, become part of the
@@ -1188,6 +1347,7 @@ not the libraries.
   offers (`fs.ReadAllBytes`, `crypto.Sha256Bytes`, `tcp.ReadBytes`,
   `aws.S3GetBytes`, `Message.data`).
 - Overflow helpers in `math` (no optional types): `CheckedAdd(a, b, out)` returns `false` instead of overflowing and sets `out` only when the result fits (`CheckedSub`, `CheckedMul` likewise); `WrappingAdd/Sub/Mul` wrap; `SaturatingAdd/Sub/Mul` clamp to the `i64` range.
+- A runtime panic in a development build names the place: `salam: array index 5 out of bounds [0,3) at main.salam:7`, `runtime error: division by zero at main.salam:4`, `salam panic: Vector.pop: empty at main.salam:6`, `salam panic: no match arm matched at main.salam:5`. The path is relative to the folder you run in. A `--release` build keeps the short messages.
 - Almost nothing panics. Failure is an empty string, `0`, `-1`, `false`, an
   empty vector, a `0x0` matrix or an `err &:` out-parameter, so check the
   result: a missing file, an unknown JSON key and a server that refused a
@@ -2076,9 +2236,10 @@ Salam's semantic checker is strict. These are the rules that most often turn a
 naive port into compile errors (each corresponds to a case in
 `tests/en/errors/`):
 
-1. **`until <cond>` loops WHILE the condition is true; there is no `while`.**
-   `until i < n:` iterates for `i` from small to `n`; the C `while (v != 0)` is
-   `until v != 0:`, **not** `until v == 0:`. This is the single most common
+1. **`until <cond>` loops WHILE the condition is true, and `while <cond>` is the
+   same loop.** `until i < n:` iterates for `i` from small to `n`; the C
+   `while (v != 0)` is `while v != 0:` (or `until v != 0:`), **not**
+   `until v == 0:`. This is the single most common
    porting mistake, and it is _silent_: an inverted condition runs the body
    zero times with no diagnostic (only a literal `until false:` is caught, as
    `E068`). See the box in §2.
@@ -2176,7 +2337,7 @@ General mapping that applies to all source languages:
   **`HashMap<K,V>`** (assoc arrays); choose per use.
 - `class`/`interface`/`trait` → `struct`/`interface`/`impl`. Visibility
   `public`→`pub`; everything else is private by default.
-- String interpolation `"$a-$b"` → `a + "-" + b` or `fmt.Sprintf`.
+- String interpolation `"$a-$b"` → `"${{a}}-${{b}}"`, or `a + "-" + b`, or `fmt.Sprintf`.
 - `echo` → `print`/`println`. Superglobals (`$_GET`, `$_POST`) → the
   `net.http` package's `Query`/`Form`/`Body`.
 - Exceptions → return `bool`/`Option`; dynamic typing → pick concrete types or
@@ -2936,7 +3097,9 @@ Build for the web: `salam build page.salam --platform=web` → `page.html` + `pa
 HTML with merged `style.css`/`script.js`. Run natively:
 `salam run page.salam --ui=native`.
 
-**Commands per target** (all verified against `salam --help`):
+`salam --help` prints a short command list, `salam help <command>` the options of one command and `salam help all` everything.
+
+**Commands per target** (all verified against `salam help all`):
 
 | target  | command                                                                                                                                                                                                                    |
 | ------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -3030,6 +3193,7 @@ quoted Persian words).
 ```sh
 salam check app.salam                   # all of build before code generation, imports included: the fast loop after every edit
 salam check app.salam --switch-lint=warn   # also flag if-chains that could be a switch (W145; off by default)
+salam explain E013                      # what a diagnostic code means and how to fix it (also --lang=fa, --list)
 salam run app.salam --backend=vm      # run with the interpreter (pure compute, no C toolchain)
 salam run app.salam                     # build + run, keep nothing
 salam build app.salam --output=app      # native executable (add --keep-temp to inspect the C)
@@ -3159,8 +3323,12 @@ salam update [pkg] / salam update pkg@latest   # newest release, same major / ac
 salam remove github.com/owner/repo
 salam deps                                  # after a clone: download what salam.lock lists, verify sums
 salam deps sums                             # module@version sum lines for registry/sums.txt
+salam deps audit                            # re-check the lock against disk and the registry list; exit 1 on a problem
 salam search words                          # std library + registry/index.toml
 salam test                                  # runs every *_test.salam and *.test.salam (parallel)
+salam test --bench                          # runs bench_ functions (Persian: محک) and prints ns/op
+salam test --cover [--cover-out=f.lcov]     # statement line coverage of the files a test file includes
+salam bind foo.h [--link=foo] [-o foo.salam]  # extern declarations from a simple C header
 salam install github.com/owner/tool         # build its main.salam into ~/.salam/bin; salam uninstall
 ```
 
@@ -3396,7 +3564,7 @@ in dependency order:
 | `codegen`                             | 4.8k                      | AST → C (the default backend)                                       |
 | `llvm`                                | 5.7k                      | AST → LLVM IR (cross-compile backend)                               |
 | `jsgen` / `layout` / `minify` / `web` | 2.6k / 2.5k / 0.3k / 0.4k | JS + layout-DSL → HTML/CSS/JS                                       |
-| `interp`                              | 3.5k                      | interpreter (`salam run --backend=vm`)                            |
+| `interp`                              | 3.5k                      | interpreter (`salam run --backend=vm`)                              |
 | `driver` / `cli`                      | 4.6k / 0.7k               | command dispatch, build orchestration                               |
 | `diag` / `logger` / `xml`             | 0.8k / 0.3k / 0.2k        | errors, logging, `--emit-tokens/-ast/-symbol`                       |
 | `i18n` / `langpack`                   | 1.6k / 0.4k               | English/Persian keyword & symbol tables                             |
@@ -3476,6 +3644,7 @@ course at **<https://www.salamlang.ir/learn/>** (§19 maps its lessons).
 | `func`              | `تابع`              | `ret`                     | `برگشت`                       |
 | `if`                | `اگر`               | `else`                    | `وگرنه`                       |
 | `until` (while)     | `تا`                | `repeat`                  | `تکرار`                       |
+| `while` (alias)     | `مادام`             |                           |                               |
 | `to` (in repeat)    | `تا`                | `by` (step)               | `هر`                          |
 | `each`              | `هر`                | `in`                      | `در`                          |
 | `match`             | `همخوان`            | `switch`                  | `ترابرد`                      |

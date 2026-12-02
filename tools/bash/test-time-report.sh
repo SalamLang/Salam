@@ -42,6 +42,6 @@ if grep -q "tokens  *[1-9]" report.txt; then
 fi
 
 echo "== help"
-"$salam" --help 2>&1 | grep -q "clang" && echo "help names clang"
-"$salam" --help 2>&1 | grep -q "default: tcc" && echo "help still says tcc"
+"$salam" help all 2>&1 | grep -q "clang" && echo "help names clang"
+"$salam" help all 2>&1 | grep -q "default: tcc" && echo "help still says tcc"
 exit 0

@@ -3,30 +3,239 @@ package lexer
 include tok "../token.salam"
 include co "../sal_core.salam"
 
+func str_dollar_open(): str:
+    ret "$" + "{{"
+end
+
+func str_dollar_esc(): str:
+    ret "$$" + "{{"
+end
+
+func str_msg_unterminated(): str:
+    ret "unterminated " + str_dollar_open() + " injection: close it with }} on the same line"
+end
+
+func str_msg_empty(): str:
+    ret "empty " + str_dollar_open() + " }} injection: put an expression between " +
+        str_dollar_open() + " and }}"
+end
+
+func str_at_close(L &: Lx, i: int, qw: int): bool:
+    if qw == 1:
+        ret byte_at(L.s, i) == 34
+    end
+    ret byte_at(L.s, i) == 194 and byte_at(L.s, i + 1) == 187
+end
+
+func str_prescan(L &: Lx, from: int, qw: int, has_inj &: bool, bad_at &: int): int:
+    mut i := from
+    has_inj = false
+    bad_at = -1
+    until i < L.n:
+        c := byte_at(L.s, i)
+        if c == 10 or str_at_close(L, i, qw):
+            break
+        end
+        if c == 92:
+            if byte_at(L.s, i + 1) == 13 and byte_at(L.s, i + 2) == 10:
+                i += 3
+            else:
+                i += 2
+            end
+            continue
+        end
+        if blk_is_escape(L, i):
+            i += 4
+            continue
+        end
+        if blk_is_open(L, i):
+            e := blk_inj_end(L, i + 3, blk_line_end(L, i))
+            if e < 0:
+                if bad_at < 0:
+                    bad_at = i
+                end
+                i += 3
+                continue
+            end
+            has_inj = true
+            i = e + 2
+            continue
+        end
+        i++
+    end
+    if i > L.n:
+        i = L.n
+    end
+    ret i
+end
+
+func str_unescape_dollar(v: str): str:
+    if str.Contains(v, str_dollar_esc()):
+        ret str.Replace(v, str_dollar_esc(), str_dollar_open())
+    end
+    ret v
+end
+
+func str_flush_piece(L &: Lx, piece &: str.StringBuilder, pb: co.SrcPos, ctx: int):
+    raw := str.BufStr(piece)
+    check_escapes(L, pb, pb.index as int, L.pos, ctx)
+    wrapped := "\"" + raw + "\""
+    emit_val(L, tok.TK_STRING, pb, wrapped, tok.ValueStr(co.Share(decode_string(wrapped, 1))))
+    str.BufReset(piece)
+end
+
+func str_report_bad_open(L &: Lx, from: int, bad_at: int):
+    if bad_at < 0:
+        ret
+    end
+    col := L.col + (bad_at - from)
+    error_at(
+        L,
+        co.MakePos(L.line as u32, col as u32, bad_at as u32),
+        str_msg_unterminated()
+    )
+end
+
+func scan_interp_string(L &: Lx, start: int, b: co.SrcPos, qw: int, stop: int):
+    ctx := qw == 1 ? ESC_IN_STRING : ESC_IN_GUILLEMET
+    desugar := not L.keep_comments
+    split := L.keep_comments and L.split_blocks
+    mut seg_start := start
+    mut seg_b := b
+    mut piece := str.NewBuilder()
+    mut pb := lx_pos(L)
+    if desugar:
+        emit(L, tok.TK_LPAREN, lx_pos(L), "(")
+    end
+    until L.pos < stop:
+        c := peek(L)
+        if c == 92:
+            str.BufAppendChar(piece, c)
+            adv(L)
+            if peek(L) == 13 and peek2(L, 1) == 10:
+                str.BufAppendChar(piece, peek(L))
+                adv(L)
+            end
+            if not at_end(L):
+                str.BufAppendChar(piece, peek(L))
+                adv(L)
+            end
+            continue
+        end
+        if blk_is_escape(L, L.pos):
+            str.BufAppend(piece, str_dollar_open())
+            repeat 4:
+                adv(L)
+            end
+            continue
+        end
+        if blk_is_open(L, L.pos):
+            ib := lx_pos(L)
+            e := blk_inj_end(L, L.pos + 3, blk_line_end(L, L.pos))
+            if e < 0:
+                str.BufAppend(piece, str_dollar_open())
+                repeat 3:
+                    adv(L)
+                end
+                continue
+            end
+            mut empty := true
+            mut q := L.pos + 3
+            until q < e:
+                if not blk_ws(byte_at(L.s, q)):
+                    empty = false
+                    break
+                end
+                q++
+            end
+            if empty:
+                error_at(L, ib, str_msg_empty())
+                until L.pos < e + 2:
+                    adv(L)
+                end
+                continue
+            end
+            if desugar:
+                str_flush_piece(L, piece, pb, ctx)
+            end
+            repeat 3:
+                adv(L)
+            end
+            if desugar:
+                emit(L, tok.TK_PLUS, lx_pos(L), "+")
+                emit(L, tok.TK_LPAREN, lx_pos(L), "(")
+                blk_lex_injection(L, e)
+                emit(L, tok.TK_RPAREN, lx_pos(L), ")")
+                emit(L, tok.TK_PLUS, lx_pos(L), "+")
+            else split:
+                emit_val(L, tok.TK_RAW_STRING, seg_b, lex_slice(L, seg_start), tok.ValueStr(""))
+                blk_lex_injection(L, e)
+            else:
+                until L.pos < e:
+                    adv(L)
+                end
+            end
+            if split:
+                seg_start = L.pos
+                seg_b = lx_pos(L)
+            end
+            adv(L)
+            adv(L)
+            pb = lx_pos(L)
+            continue
+        end
+        str.BufAppendChar(piece, c)
+        adv(L)
+    end
+    closed := L.pos < L.n and str_at_close(L, L.pos, qw)
+    if desugar:
+        str_flush_piece(L, piece, pb, ctx)
+    end
+    if closed:
+        repeat qw:
+            adv(L)
+        end
+    else qw == 1:
+        error_at(L, b, "unterminated string literal")
+    else:
+        error_at(
+            L, b, "unterminated '«' string: close it with '»', not with a double quote"
+        )
+    end
+    if desugar:
+        emit(L, tok.TK_RPAREN, lx_pos(L), ")")
+    else split:
+        emit_val(L, tok.TK_RAW_STRING, seg_b, lex_slice(L, seg_start), tok.ValueStr(""))
+    else:
+        text := lex_intern(L, start)
+        emit_val(L, tok.TK_STRING, b, text, tok.ValueStr(co.Share(decode_string(text, qw))))
+    end
+    str.BufFree(piece)
+end
+
 func scan_string(L &: Lx):
     start := L.pos
     b := lx_pos(L)
     adv(L)
-    until not at_end(L) and peek(L) != 34:
-        if peek(L) == 92:
-            adv(L)
-            if peek(L) == 13 and peek2(L, 1) == 10:
-                adv(L)
-            end
-            if not at_end(L):
-                adv(L)
-            end
-        else peek(L) == 10:
-            break
-        else:
-            adv(L)
-        end
+    mut has_inj := false
+    mut bad_at := -1
+    body := L.pos
+    stop := str_prescan(L, body, 1, has_inj, bad_at)
+    str_report_bad_open(L, body, bad_at)
+    if has_inj:
+        scan_interp_string(L, start, b, 1, stop)
+        ret
+    end
+    until L.pos < stop:
+        adv(L)
     end
     closed := peek(L) == 34
     expect(L, 34, b, "unterminated string literal")
     check_escapes(L, b, start + 1, closed ? L.pos - 1 : L.pos, ESC_IN_STRING)
     text := lex_intern(L, start)
-    emit_val(L, tok.TK_STRING, b, text, tok.ValueStr(co.Share(decode_string(text, 1))))
+    emit_val(
+        L, tok.TK_STRING, b, text, tok.ValueStr(co.Share(str_unescape_dollar(decode_string(text, 1))))
+    )
 end
 
 func scan_guillemet_string(L &: Lx):
@@ -34,20 +243,17 @@ func scan_guillemet_string(L &: Lx):
     b := lx_pos(L)
     adv(L)
     adv(L)
-    until not at_end(L) and not (peek(L) == 194 and peek2(L, 1) == 187):
-        if peek(L) == 92:
-            adv(L)
-            if peek(L) == 13 and peek2(L, 1) == 10:
-                adv(L)
-            end
-            if not at_end(L):
-                adv(L)
-            end
-        else peek(L) == 10:
-            break
-        else:
-            adv(L)
-        end
+    mut has_inj := false
+    mut bad_at := -1
+    body := L.pos
+    stop := str_prescan(L, body, 2, has_inj, bad_at)
+    str_report_bad_open(L, body, bad_at)
+    if has_inj:
+        scan_interp_string(L, start, b, 2, stop)
+        ret
+    end
+    until L.pos < stop:
+        adv(L)
     end
     check_escapes(L, b, start + 2, L.pos, ESC_IN_GUILLEMET)
     if peek(L) == 194 and peek2(L, 1) == 187:
@@ -59,7 +265,9 @@ func scan_guillemet_string(L &: Lx):
         )
     end
     text := lex_intern(L, start)
-    emit_val(L, tok.TK_STRING, b, text, tok.ValueStr(co.Share(decode_string(text, 2))))
+    emit_val(
+        L, tok.TK_STRING, b, text, tok.ValueStr(co.Share(str_unescape_dollar(decode_string(text, 2))))
+    )
 end
 
 func scan_stray_guillemet(L &: Lx):
@@ -452,8 +660,8 @@ func scan_block(L &: Lx):
                 continue
             end
             if blk_is_escape(L, L.pos):
-                str.BufAppend(piece, "${{")
-                str.BufAppend(whole, "${{")
+                str.BufAppend(piece, str_dollar_open())
+                str.BufAppend(whole, str_dollar_open())
                 repeat 4:
                     adv(L)
                 end
@@ -463,7 +671,7 @@ func scan_block(L &: Lx):
                 ib := lx_pos(L)
                 e := blk_inj_end(L, L.pos + 3, le)
                 if e < 0:
-                    error_at(L, ib, "unterminated ${{ injection: close it with }} on the same line")
+                    error_at(L, ib, str_msg_unterminated())
                     until L.pos < le:
                         adv(L)
                     end
@@ -479,7 +687,7 @@ func scan_block(L &: Lx):
                     q++
                 end
                 if empty:
-                    error_at(L, ib, "empty ${{ }} injection: put an expression between ${{ and }}")
+                    error_at(L, ib, str_msg_empty())
                     until L.pos < e + 2:
                         adv(L)
                     end

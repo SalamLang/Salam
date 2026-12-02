@@ -631,6 +631,34 @@ func sema_check_match(
         end
     end
 
+    if not has_wildcard and subj >= 0 and not subj_is_enum and not subj_is_variant and
+        not at.Get(a, nid).synthetic and not s.in_generic_inst and
+        (type_is_integer(s, subj) or ty_at(s, subj).kind == TY_STR or
+            ty_at(s, subj).kind == TY_CHAR or ty_at(s, subj).kind == TY_UCHAR):
+        mexsp := span_of(a, nid)
+        if not is_expr and at.Get(a, nid).end_index > at.Get(a, nid).begin_index:
+            end_kw := kw_spell(s, at.Get(a, nid).src_file, tok.TK_KW_END)
+            mut xf := fix_at(mexsp)
+            xf.index = (at.Get(a, nid).end_index as int) - str.Len(end_kw)
+            xf.length = 0
+            xf.title = co.Format1(i18.Tr("Add '%s' arm"), co.ArgStr(kw_spell(s, at.Get(a, nid).src_file, tok.TK_KW_ELSE)))
+            xf.text = kw_spell(s, at.Get(a, nid).src_file, tok.TK_KW_ELSE) + ": " + end_kw + "\n"
+            xf.preferred = true
+            queue_fix(xf)
+        end
+        swarn_help(
+            s,
+            342,
+            mexsp,
+            co.Format1(
+                i18.Tr("match on '%s' has no 'else' arm, so a value that matches no arm aborts at run time"),
+                co.ArgStr(type_disp(s, subj))
+            ),
+            i18.Tr("add an 'else' arm that handles every other value")
+        )
+        g_fix_queue.Clear()
+    end
+
     if has_wildcard:
         node_flag_set(s.exhaustive, nid)
     else s.diag.errors == errs_exh and
@@ -883,6 +911,72 @@ func sp_base(a &: at.Ast, sp: co.SrcSpan, hidden: str, subj: int): int:
     ret id
 end
 
+func sp_path_expr(
+    a &: at.Ast, sp: co.SrcSpan, hidden: str, subj: int, path: Vector<str>, last: str
+): int:
+    mut e := sp_base(a, sp, hidden, subj)
+    repeat path.Len() in i:
+        e = sp_member(a, sp, e, path.Get(i))
+    end
+    ret sp_member(a, sp, e, last)
+end
+
+func sp_walk_fields(
+    s &: Sema,
+    a &: at.Ast,
+    fields: Vector<int>,
+    path: Vector<str>,
+    owner: int,
+    pname: str,
+    hidden: str,
+    subj: int,
+    tests &: int,
+    decls &: Vector<int>
+):
+    repeat fields.Len() in j:
+        fi := at.Get(a, fields.Get(j))
+        fsp := span_of(a, fields.Get(j))
+        if path.Len() == 0:
+            f := scope_lookup_local(s, sym_at(s, owner).members, fi.name)
+            if f == 0 or sym_at(s, f).kind != SYM_FIELD or str.Equals(fi.name, "_unit"):
+                serr(
+                    s,
+                    16,
+                    fsp,
+                    co.Format2(
+                        i18.Tr("'%s' has no field '%s'"), co.ArgStr(pname), co.ArgStr(fi.name)
+                    )
+                )
+                continue
+            end
+        end
+        if fi.list.Len() > 0:
+            mut inner := Vector {} as Vector<str>
+            repeat path.Len() in q:
+                inner.Push(path.Get(q))
+            end
+            inner.Push(fi.name)
+            sp_walk_fields(s, a, fi.list, inner, owner, pname, hidden, subj, tests, decls)
+            inner.Free()
+            continue
+        end
+        if fi.a != 0:
+            cmp := sp_binary(
+                a, fsp, tok.TK_EQ, sp_path_expr(a, fsp, hidden, subj, path, fi.name), fi.a
+            )
+            tests = tests == 0 ? cmp : sp_binary(a, fsp, tok.TK_AND, tests, cmp)
+            continue
+        end
+        decl := new_node_at(a, at.AST_VAR_DECL, fsp)
+        mut dv := at.Get(a, decl)
+        dv.name = fi.b != 0 ? at.Get(a, fi.b).name : fi.name
+        dv.a = sp_path_expr(a, fsp, hidden, subj, path, fi.name)
+        dv.enum_payload = true
+        at.Put(a, decl, dv)
+        decls.Push(decl)
+    end
+end
+
 func struct_arm_prepare(s &: Sema, a &: at.Ast, arm: int, subj: int):
     armv := at.Get(a, arm)
     if armv.op == tok.TK_KW_ELSE or armv.list.Len() == 0:
@@ -981,36 +1075,9 @@ func struct_arm_prepare(s &: Sema, a &: at.Ast, arm: int, subj: int):
     mut tests := 0
     mut decls := Vector {} as Vector<int>
     defer decls.Free()
-    repeat pv.list.Len() in j:
-        fi := at.Get(a, pv.list.Get(j))
-        fsp := span_of(a, pv.list.Get(j))
-        f := scope_lookup_local(s, sym_at(s, owner).members, fi.name)
-        if f == 0 or sym_at(s, f).kind != SYM_FIELD or str.Equals(fi.name, "_unit"):
-            serr(
-                s,
-                16,
-                fsp,
-                co.Format2(
-                    i18.Tr("'%s' has no field '%s'"), co.ArgStr(pname), co.ArgStr(fi.name)
-                )
-            )
-            continue
-        end
-        if fi.a != 0:
-            cmp := sp_binary(
-                a, fsp, tok.TK_EQ, sp_member(a, fsp, sp_base(a, fsp, hidden, subj), fi.name), fi.a
-            )
-            tests = tests == 0 ? cmp : sp_binary(a, fsp, tok.TK_AND, tests, cmp)
-            continue
-        end
-        decl := new_node_at(a, at.AST_VAR_DECL, fsp)
-        mut dv := at.Get(a, decl)
-        dv.name = fi.b != 0 ? at.Get(a, fi.b).name : fi.name
-        dv.a = sp_member(a, fsp, sp_base(a, fsp, hidden, subj), fi.name)
-        dv.enum_payload = true
-        at.Put(a, decl, dv)
-        decls.Push(decl)
-    end
+    mut root := Vector {} as Vector<str>
+    defer root.Free()
+    sp_walk_fields(s, a, pv.list, root, owner, pname, hidden, subj, tests, decls)
     armb := at.Get(a, arm).b
     mut bv := at.Get(a, armb)
     mut nl := Vector {} as Vector<int>

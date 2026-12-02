@@ -10,7 +10,7 @@ lead: Strings hold text, and Salam is Unicode from the ground up, so text in any
 
 ## Ways to write a string {#literals}
 
-- `"..."` is an ordinary string. Escapes work inside it: `\n` (a new line), `\t` (a tab), `\"`, `\\`, and `\uHHHH` for any Unicode character by its code.
+- `"..."` is an ordinary string. Escapes work inside it: `\n` (a new line), `\t` (a tab), `\"`, `\\`, `\e` (the escape character, used for terminal colours), and `\uHHHH` or `\u{H...}` for any Unicode character by its code (`\u{1F600}` is a smiley).
 - `` `...` `` (backticks) is a raw string: everything inside stays exactly as written, backslashes and quotes included, and it may span several lines. It is the easy way to write file paths, regular expressions and JSON.
 - `"""..."""` is a multi-line string in which escapes still work.
 
@@ -20,7 +20,7 @@ An ordinary `"..."` string has to end on the line where it starts; for text over
 
 ## Joining strings {#concat}
 
-Join strings with `+`. When one side is a number or a `bool`, it is turned into text for you, so no separate conversion is needed. `+=` adds to the end of a `mut` string. Salam has no `"{name}"` style interpolation; `+` is how text is put together.
+Join strings with `+`. When one side is a number or a `bool`, it is turned into text for you, so no separate conversion is needed. `+=` adds to the end of a `mut` string. To put a value into the middle of a text, write it inside `${{ }}`: `"Hello ${{name}}, you are ${{age + 1}}"` has the same value as `"Hello " + name + ", you are " + (age + 1)`. Any expression fits between the braces, and `"${name}"` with a single brace is plain text. To write the characters `${{` themselves, double the dollar sign: `$${{`.
 
 {{example.str-concat}}
 

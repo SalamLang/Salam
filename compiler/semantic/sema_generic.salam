@@ -8,6 +8,7 @@ include at "../ast.salam"
 include i18 "../i18n.salam"
 include cc "../condcomp.salam"
 include pth "../sal_path.salam"
+include lp "../langpack.salam"
 
 func new_node_at(a &: at.Ast, kind: int, sp: co.SrcSpan): int:
     id := at.NewNode(a, kind)
@@ -515,6 +516,9 @@ func iface_satisfied(
 ): bool:
     mut why := ""
     iface := sema_lookup_iface(s, _a, iface_name, sp, why)
+    if iface == 0 and str.Len(why) == 0 and gb_builtin_bound(iface_name) != 0:
+        ret gb_builtin_satisfied(s, concrete, gb_builtin_bound(iface_name), iface_name, tparam, sp)
+    end
     if iface == 0:
         if str.Len(why) > 0:
             serr(
@@ -870,6 +874,7 @@ func g_instantiate_func(
         ret existing
     end
     s.g_inst_owner.Put(iname, ikey)
+    g_note_site(s, iname, sp)
     save_lang := s.lang
     if str.Len(tn.origin_lang) > 0:
         s.lang = tn.origin_lang
@@ -1193,6 +1198,566 @@ func g_check_targ(s &: Sema, _a &: at.Ast, t: int, sp: co.SrcSpan): int:
         ret sema_err_ty(s)
     end
     ret t
+end
+
+func gb_builtin_bound(name: str): int:
+    if str.Equals(name, "Ordered") or lp.IdentEqual(name, "مرتب"):
+        ret 1
+    end
+    if str.Equals(name, "Numeric") or lp.IdentEqual(name, "عددی"):
+        ret 2
+    end
+    if str.Equals(name, "Hashable") or lp.IdentEqual(name, "هش‌پذیر"):
+        ret 3
+    end
+    if str.Equals(name, "Equatable") or lp.IdentEqual(name, "برابرپذیر"):
+        ret 4
+    end
+    ret 0
+end
+
+func gb_builtin_satisfied(
+    s &: Sema, concrete: int, which: int, bound: str, tparam: str, sp: co.SrcSpan
+): bool:
+    if concrete < 0 or type_is_error(s, concrete):
+        ret true
+    end
+    k := ty_at(s, concrete).kind
+    isnum := type_is_numeric(s, concrete)
+    texty := k == TY_STR or k == TY_CHAR or k == TY_UCHAR
+    mut ok := false
+    if which == 1:
+        ok = isnum or texty
+    else which == 2:
+        ok = isnum
+    else which == 3:
+        ok = type_is_integer(s, concrete) or texty or k == TY_BOOL or k == TY_ENUM
+    else:
+        ok = isnum or texty or k == TY_BOOL or k == TY_ENUM or k == TY_VARIANT
+    end
+    if not ok:
+        serr(
+            s,
+            2,
+            sp,
+            co.Format3(
+                i18.Tr("'%s' does not satisfy the built-in constraint '%s' of type parameter '%s'"),
+                co.ArgStr(type_disp(s, concrete)),
+                co.ArgStr(bound),
+                co.ArgStr(tparam)
+            )
+        )
+    end
+    ret ok
+end
+
+func g_note_site(s &: Sema, iname: str, sp: co.SrcSpan):
+    if (sp.begin.line as int) == 0:
+        ret
+    end
+    s.g_inst_site.Put(
+        iname, co.Format2("%s:%zu", co.ArgStr(s.file), co.ArgUint(sp.begin.line as u64))
+    )
+end
+
+func gb_count(names &: Vector<str>, name: str): int:
+    mut c := 0
+    each x in names:
+        if str.Equals(x, name):
+            c++
+        end
+    end
+    ret c
+end
+
+func gb_index_of(names &: Vector<str>, name: str): int:
+    repeat names.Len() in i:
+        if str.Equals(names.Get(i), name):
+            ret i
+        end
+    end
+    ret -1
+end
+
+func gb_collect_decls(a &: at.Ast, nid: int, names &: Vector<str>):
+    if nid == 0:
+        ret
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_VAR_DECL or n.kind == at.AST_EACH or n.kind == at.AST_PARAM or
+        n.kind == at.AST_MATCH_ARM or n.kind == at.AST_MATCH_PATTERN or n.kind == at.AST_TRY:
+        if str.Len(n.name) > 0:
+            names.Push(n.name)
+        end
+    end
+    if n.kind == at.AST_EACH and n.c != 0:
+        names.Push(at.Get(a, n.c).name)
+    end
+    gb_collect_decls(a, n.a, names)
+    gb_collect_decls(a, n.b, names)
+    gb_collect_decls(a, n.c, names)
+    gb_collect_decls(a, n.d, names)
+    repeat n.list.Len() in i:
+        gb_collect_decls(a, n.list.Get(i), names)
+    end
+end
+
+func gb_tparam_of_type(a &: at.Ast, tid: int, tnames &: Vector<str>): int:
+    if tid == 0:
+        ret -1
+    end
+    t := at.Get(a, tid)
+    if t.kind != at.AST_TYPE or t.list.Len() != 0 or at.Dims(a, t.ext).Len() != 0:
+        ret -1
+    end
+    ret gb_index_of(tnames, t.name)
+end
+
+func gb_vec_elem_tparam(a &: at.Ast, tid: int, tnames &: Vector<str>): int:
+    if tid == 0:
+        ret -1
+    end
+    t := at.Get(a, tid)
+    if t.kind != at.AST_TYPE or t.list.Len() != 1 or at.Dims(a, t.ext).Len() != 0:
+        ret -1
+    end
+    if not str.Equals(t.name, "Vector") and not lp.IdentEqual(t.name, "وکتور"):
+        ret -1
+    end
+    ret gb_tparam_of_type(a, t.list.Get(0), tnames)
+end
+
+func gb_find_each(
+    a &: at.Ast, nid: int, evnames &: Vector<str>, evtp &: Vector<int>,
+    decls &: Vector<str>, vnames &: Vector<str>, vtp &: Vector<int>
+):
+    if nid == 0:
+        ret
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_EACH and n.c == 0 and n.a != 0 and at.Get(a, n.a).kind == at.AST_IDENTIFIER:
+        ei := gb_index_of(evnames, at.Get(a, n.a).name)
+        if ei >= 0 and gb_count(decls, n.name) == 1 and gb_index_of(vnames, n.name) < 0:
+            vnames.Push(n.name)
+            vtp.Push(evtp.Get(ei))
+        end
+    end
+    gb_find_each(a, n.a, evnames, evtp, decls, vnames, vtp)
+    gb_find_each(a, n.b, evnames, evtp, decls, vnames, vtp)
+    gb_find_each(a, n.c, evnames, evtp, decls, vnames, vtp)
+    gb_find_each(a, n.d, evnames, evtp, decls, vnames, vtp)
+    repeat n.list.Len() in i:
+        gb_find_each(a, n.list.Get(i), evnames, evtp, decls, vnames, vtp)
+    end
+end
+
+func gb_bound_method(s &: Sema, a &: at.Ast, piece: str, mname: str, sp: co.SrcSpan): int:
+    if str.Contains(piece, "<"):
+        ret -1
+    end
+    mut why := ""
+    iface := sema_lookup_iface(s, a, piece, sp, why)
+    if iface == 0:
+        ret -1
+    end
+    members := sym_at(s, iface).members
+    if members == 0:
+        ret -1
+    end
+    im := scope_member_canon(s, a, members, mname, sp)
+    mut md := scope_lookup_local(s, members, im)
+    if md == 0:
+        alt := su_alt_spelling(im)
+        if not str.Equals(alt, im):
+            md = scope_lookup_local(s, members, alt)
+        end
+    end
+    if md != 0 and sym_at(s, md).kind == SYM_METHOD:
+        ret 1
+    end
+    ret 0
+end
+
+func gb_check_call(
+    s &: Sema, a &: at.Ast, mid: int, mname: str, ti: int, tnames &: Vector<str>,
+    tbounds &: Vector<str>
+):
+    if str.Equals(intrinsic_method_canon(mname), "free"):
+        ret
+    end
+    sp := span_of(a, mid)
+    bound := tbounds.Get(ti)
+    if str.Len(bound) == 0:
+        swarn(
+            s,
+            341,
+            sp,
+            co.Format2(
+                i18.Tr(
+                    "method '%s' is called on type parameter '%s', which has no bound; declare the interface that provides it, as in '<T: Interface>'"
+                ),
+                co.ArgStr(mname),
+                co.ArgStr(tnames.Get(ti))
+            )
+        )
+        ret
+    end
+    mut pos := 0
+    mut known := 0
+    mut all_known := true
+    until pos <= str.Len(bound):
+        nxt := str.IndexFrom(bound, "+", pos)
+        mut piece := ""
+        if nxt < 0:
+            piece = str.Trim(str.Substr(bound, pos, str.Len(bound) - pos))
+            pos = str.Len(bound) + 1
+        else:
+            piece = str.Trim(str.Substr(bound, pos, nxt - pos))
+            pos = nxt + 1
+        end
+        if str.Len(piece) == 0:
+            continue
+        end
+        r := gb_bound_method(s, a, piece, mname, sp)
+        if r == 1:
+            ret
+        end
+        if r < 0:
+            all_known = false
+        end
+        known++
+    end
+    if known > 0 and all_known:
+        serr(
+            s,
+            17,
+            sp,
+            co.Format3(
+                i18.Tr("type parameter '%s' (bound '%s') has no method '%s'"),
+                co.ArgStr(tnames.Get(ti)),
+                co.ArgStr(bound),
+                co.ArgStr(mname)
+            )
+        )
+    end
+end
+
+func gb_scan(
+    s &: Sema, a &: at.Ast, nid: int, vnames &: Vector<str>, vtp &: Vector<int>,
+    tnames &: Vector<str>, tbounds &: Vector<str>
+):
+    if nid == 0:
+        ret
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_CALL and n.a != 0:
+        c := at.Get(a, n.a)
+        if c.kind == at.AST_MEMBER and c.a != 0 and at.Get(a, c.a).kind == at.AST_IDENTIFIER:
+            vi := gb_index_of(vnames, at.Get(a, c.a).name)
+            if vi >= 0:
+                gb_check_call(s, a, n.a, c.name, vtp.Get(vi), tnames, tbounds)
+            end
+        end
+    end
+    gb_scan(s, a, n.a, vnames, vtp, tnames, tbounds)
+    gb_scan(s, a, n.b, vnames, vtp, tnames, tbounds)
+    gb_scan(s, a, n.c, vnames, vtp, tnames, tbounds)
+    gb_scan(s, a, n.d, vnames, vtp, tnames, tbounds)
+    repeat n.list.Len() in i:
+        gb_scan(s, a, n.list.Get(i), vnames, vtp, tnames, tbounds)
+    end
+end
+
+func gb_check_fn(s &: Sema, a &: at.Ast, fid: int, owner: int):
+    f := at.Get(a, fid)
+    if f.synthetic or f.a == 0 or f.is_extern:
+        ret
+    end
+    mut tnames := Vector {} as Vector<str>
+    defer tnames.Free()
+    mut tbounds := Vector {} as Vector<str>
+    defer tbounds.Free()
+    repeat at.TyparamCount(a, owner) in i:
+        tnames.Push(at.Typaram(a, owner, i))
+        tbounds.Push(at.TyparamBound(a, owner, i))
+    end
+    if owner != fid:
+        repeat at.TyparamCount(a, fid) in i2:
+            tnames.Push(at.Typaram(a, fid, i2))
+            tbounds.Push(at.TyparamBound(a, fid, i2))
+        end
+    end
+    mut decls := Vector {} as Vector<str>
+    defer decls.Free()
+    gb_collect_decls(a, f.a, decls)
+    mut vnames := Vector {} as Vector<str>
+    defer vnames.Free()
+    mut vtp := Vector {} as Vector<int>
+    defer vtp.Free()
+    mut evnames := Vector {} as Vector<str>
+    defer evnames.Free()
+    mut evtp := Vector {} as Vector<int>
+    defer evtp.Free()
+    repeat f.list.Len() in pi:
+        p := at.Get(a, f.list.Get(pi))
+        if p.kind != at.AST_PARAM or gb_count(decls, p.name) > 0:
+            continue
+        end
+        ti := gb_tparam_of_type(a, p.ty, tnames)
+        if ti >= 0:
+            vnames.Push(p.name)
+            vtp.Push(ti)
+        else:
+            ei := gb_vec_elem_tparam(a, p.ty, tnames)
+            if ei >= 0:
+                evnames.Push(p.name)
+                evtp.Push(ei)
+            end
+        end
+    end
+    gb_find_each(a, f.a, evnames, evtp, decls, vnames, vtp)
+    if vnames.Len() == 0:
+        ret
+    end
+    save_file := sema_use_decl_file(s, a, owner)
+    save_lang := s.lang
+    if str.Len(at.Get(a, owner).origin_lang) > 0:
+        s.lang = at.Get(a, owner).origin_lang
+    end
+    gb_scan(s, a, f.a, vnames, vtp, tnames, tbounds)
+    s.lang = save_lang
+    s.file = save_file
+end
+
+func gb_check_templates(s &: Sema, a &: at.Ast, program: int):
+    repeat at.ChildCount(a, program) in i:
+        did := at.Child(a, program, i)
+        d := at.Get(a, did)
+        if d.synthetic or at.TyparamCount(a, did) == 0:
+            continue
+        end
+        if d.kind == at.AST_FUNC_DEF:
+            gb_check_fn(s, a, did, did)
+        else d.kind == at.AST_STRUCT_DEF:
+            repeat d.list.Len() in j:
+                mid := d.list.Get(j)
+                if at.KindOf(a, mid) == at.AST_FUNC_DEF:
+                    gb_check_fn(s, a, mid, did)
+                end
+            end
+        end
+    end
+end
+
+func lambda_arg(a &: at.Ast, arg: int): bool:
+    ret arg != 0 and at.KindOf(a, arg) == at.AST_LAMBDA
+end
+
+func quiet_member(s &: Sema, a &: at.Ast, members: int, name: str): int:
+    if members == 0 or str.Len(name) == 0:
+        ret 0
+    end
+    direct := scope_lookup_local(s, members, name)
+    if direct != 0:
+        ret direct
+    end
+    mut lang := s.lang
+    if str.Len(lang) == 0:
+        lang = i18.Lang()
+    end
+    msc := scope_at(s, members)
+    repeat msc.symbols.Len() in i:
+        sid := msc.symbols.Get(i)
+        m := sym_at(s, sid)
+        if m.decl == 0 or m.kind == SYM_PACKAGE:
+            continue
+        end
+        if aliases_have(at.Aliases(a, at.Get(a, m.decl).ext), lang, name):
+            ret sid
+        end
+    end
+    ret 0
+end
+
+func hint_from_overloads(s &: Sema, fsym: int, nargs: int, i: int): int:
+    mut found := TYPE_NONE
+    mut amb := false
+    fv := sym_at(s, fsym)
+    repeat fv.overloads.Len() in k:
+        sg := sig_at(s, fv.overloads.Get(k))
+        if nargs < sg.required or (not sg.variadic and nargs > sg.params.Len()) or
+            i >= sg.params.Len():
+            continue
+        end
+        pt := sg.params.Get(i)
+        if pt < 0 or ty_at(s, pt).kind != TY_FUNC:
+            continue
+        end
+        if found < 0:
+            found = pt
+        else not type_equiv(s, found, pt):
+            amb = true
+        end
+    end
+    ret amb ? TYPE_NONE : found
+end
+
+func hint_from_func_value(s &: Sema, ft: int, i: int): int:
+    if ft < 0 or ty_at(s, ft).kind != TY_FUNC:
+        ret TYPE_NONE
+    end
+    fv := ty_at(s, ft)
+    if i >= fv.params.Len() or fv.params.Get(i) < 0 or ty_at(s, fv.params.Get(i)).kind != TY_FUNC:
+        ret TYPE_NONE
+    end
+    ret fv.params.Get(i)
+end
+
+func type_mentions(a &: at.Ast, nid: int, names: Vector<str>): bool:
+    if nid == 0:
+        ret false
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_TYPE and str.Len(n.name) > 0:
+        repeat names.Len() in i:
+            if str.Equals(n.name, names.Get(i)):
+                ret true
+            end
+        end
+    end
+    if type_mentions(a, n.ty, names):
+        ret true
+    end
+    repeat n.list.Len() in j:
+        if type_mentions(a, n.list.Get(j), names):
+            ret true
+        end
+    end
+    ret false
+end
+
+func hint_generic(s &: Sema, a &: at.Ast, tsym: int, argtypes: Vector<int>, i: int, sp: co.SrcSpan): int:
+    td := sym_at(s, tsym).decl
+    tv := at.Get(a, td)
+    if i >= tv.list.Len():
+        ret TYPE_NONE
+    end
+    pnode := at.Get(a, tv.list.Get(i))
+    if pnode.kind != at.AST_PARAM or pnode.ty == 0 or
+        not str.Equals(at.Get(a, pnode.ty).name, "func"):
+        ret TYPE_NONE
+    end
+    names := at.Typarams(a, tv.ext)
+    mut bnames := Vector {} as Vector<str>
+    mut bargs := Vector {} as Vector<int>
+    mut unbound := Vector {} as Vector<str>
+    repeat names.Len() in t:
+        tpn := names.Get(t)
+        mut bound := TYPE_NONE
+        mut pi := 0
+        until pi < tv.list.Len() and pi < argtypes.Len():
+            p := at.Get(a, tv.list.Get(pi))
+            if p.kind == at.AST_PARAM and argtypes.Get(pi) >= 0:
+                u := g_unify(s, a, p.ty, argtypes.Get(pi), tpn)
+                if u >= 0:
+                    bound = u
+                    break
+                end
+            end
+            pi++
+        end
+        if bound >= 0:
+            bnames.Push(tpn)
+            bargs.Push(g_type_to_ast(s, a, bound, sp))
+        else:
+            unbound.Push(tpn)
+        end
+    end
+    cl := at.Clone(a, pnode.ty)
+    g_subst(a, cl, bnames, bargs)
+    cn := at.Get(a, cl)
+    mut ps := Vector {} as Vector<int>
+    repeat cn.list.Len() in k:
+        node := cn.list.Get(k)
+        if type_mentions(a, node, unbound):
+            ps.Push(TYPE_NONE)
+        else:
+            ps.Push(sema_resolve_type(s, a, node))
+        end
+    end
+    mut rt := sema_ty(s, TY_VOID)
+    if cn.ty != 0:
+        rt = TYPE_NONE
+        if not type_mentions(a, cn.ty, unbound):
+            rt = sema_resolve_type(s, a, cn.ty)
+        end
+    end
+    ft := type_func_new(s, rt, ps)
+    bnames.Free()
+    bargs.Free()
+    unbound.Free()
+    ps.Free()
+    ret ft
+end
+
+func hint_for_symbol(
+    s &: Sema, a &: at.Ast, sym: int, argtypes: Vector<int>, nargs: int, i: int, sp: co.SrcSpan
+): int:
+    if sym == 0:
+        ret TYPE_NONE
+    end
+    sv := sym_at(s, sym)
+    if sv.kind == SYM_FUNC or sv.kind == SYM_METHOD:
+        if sv.decl != 0 and at.TyparamCount(a, sv.decl) > 0:
+            ret hint_generic(s, a, sym, argtypes, i, sp)
+        end
+        ret hint_from_overloads(s, sym, nargs, i)
+    end
+    if sv.kind == SYM_FIELD or sv.kind == SYM_VAR or sv.kind == SYM_PARAM or sv.kind == SYM_CONST:
+        ret hint_from_func_value(s, sv.ty, i)
+    end
+    ret TYPE_NONE
+end
+
+func lam_hint_for_call(
+    s &: Sema, a &: at.Ast, call: int, callee: int, i: int, argtypes: Vector<int>, objt: int
+): int:
+    sp := span_of(a, call)
+    nargs := at.ChildCount(a, call)
+    ck := at.KindOf(a, callee)
+    cn := at.Get(a, callee)
+    if ck == at.AST_IDENTIFIER:
+        mut sym := scope_lookup(s, s.cur, cn.name)
+        if sym == 0:
+            sym = quiet_member(s, a, s.global, cn.name)
+        end
+        ret hint_for_symbol(s, a, sym, argtypes, nargs, i, sp)
+    end
+    if ck != at.AST_MEMBER or cn.a == 0:
+        ret TYPE_NONE
+    end
+    if objt >= 0:
+        ssym := struct_sym_of(s, objt)
+        if ssym == 0:
+            ret TYPE_NONE
+        end
+        m := quiet_member(s, a, sym_at(s, ssym).members, cn.name)
+        ret hint_for_symbol(s, a, m, argtypes, nargs, i, sp)
+    end
+    pk := scope_lookup(s, s.cur, at.Get(a, cn.a).name)
+    if pk == 0 or sym_at(s, pk).kind != SYM_PACKAGE:
+        ret TYPE_NONE
+    end
+    pkv := sym_at(s, pk)
+    fn := quiet_member(s, a, pkv.members, cn.name)
+    save_cur := s.cur
+    save_gp := s.gen_pkg
+    s.cur = pkv.members
+    s.gen_pkg = pkv.members
+    h := hint_for_symbol(s, a, fn, argtypes, nargs, i, sp)
+    s.cur = save_cur
+    s.gen_pkg = save_gp
+    ret h
 end
 
 func g_extract_generic_methods(s &: Sema, a &: at.Ast, inst: int, iname: str):

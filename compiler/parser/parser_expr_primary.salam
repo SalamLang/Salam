@@ -54,6 +54,35 @@ func lambda_ahead(p &: Ps, a &: at.Ast): bool:
     ret is_lambda
 end
 
+func bare_lambda_ahead(p &: Ps): bool:
+    if not p_at(p, tok.TK_LPAREN):
+        ret false
+    end
+    line := p_peek(p).begin_line
+    mut i := 1
+    mut words := 0
+    until i < 40:
+        t := p_peekn(p, i)
+        if t.begin_line != line:
+            ret false
+        end
+        if t.kind == tok.TK_IDENT:
+            words++
+        else t.kind == tok.TK_COMMA:
+            if words == 0 or p_peekn(p, i - 1).kind != tok.TK_IDENT:
+                ret false
+            end
+        else t.kind == tok.TK_RPAREN:
+            ret words > 0 and p_peekn(p, i - 1).kind == tok.TK_IDENT and
+                p_peekn(p, i + 1).kind == tok.TK_COLON
+        else:
+            ret false
+        end
+        i++
+    end
+    ret false
+end
+
 func lambda_return_type_ahead(p &: Ps, a &: at.Ast): bool:
     if not p_at(p, tok.TK_COLON):
         ret false
@@ -240,6 +269,48 @@ func parse_expr_or_tuple(p &: Ps, a &: at.Ast): int:
     ret parse_tuple_rest(p, a, first, 0)
 end
 
+func fill_if_expr(p &: Ps, a &: at.Ast, n: int):
+    ps_set_a(a, n, parse_cond_expr(p, a))
+    p_expect(p, tok.TK_COLON, "':' after if condition")
+    p_skip_terminators(p)
+    saved := p.no_struct_lit
+    p.no_struct_lit = false
+    ps_set_b(a, n, parse_expr(p, a))
+    p_skip_terminators(p)
+    if p_at(p, tok.TK_KW_ELSE):
+        p_advance(p)
+        if p_at(p, tok.TK_COLON):
+            p_advance(p)
+            p_skip_terminators(p)
+            ps_set_c(a, n, parse_expr(p, a))
+        else:
+            m := p_mk(p, a, at.AST_TERNARY)
+            mut mv := at.Get(a, m)
+            mv.is_prefix = true
+            at.Put(a, m, mv)
+            fill_if_expr(p, a, m)
+            p_fin(p, a, m)
+            ps_set_c(a, n, m)
+        end
+    else:
+        p_error(p, "an if expression needs an else branch: write 'if cond: a else: b end'")
+    end
+    p.no_struct_lit = saved
+end
+
+func parse_if_expr(p &: Ps, a &: at.Ast): int:
+    n := p_mk(p, a, at.AST_TERNARY)
+    mut nv := at.Get(a, n)
+    nv.is_prefix = true
+    at.Put(a, n, nv)
+    p_advance(p)
+    fill_if_expr(p, a, n)
+    p_skip_terminators(p)
+    p_expect(p, tok.TK_KW_END, "'end' to close if")
+    p_fin(p, a, n)
+    ret n
+end
+
 func parse_primary(p &: Ps, a &: at.Ast): int:
     t := p_peek(p)
     if tk_is_literal_kind(t.kind):
@@ -294,6 +365,9 @@ func parse_primary(p &: Ps, a &: at.Ast): int:
     end
     if t.kind == tok.TK_KW_MATCH:
         ret parse_match(p, a)
+    end
+    if t.kind == tok.TK_KW_IF:
+        ret parse_if_expr(p, a)
     end
     if t.kind == tok.TK_AMP:
         n := p_mk(p, a, at.AST_FUNC_ADDR)
@@ -350,7 +424,7 @@ func parse_primary(p &: Ps, a &: at.Ast): int:
     else tk_is_binary_only(p_peek(p).kind):
         p_error(p, "this operator needs a value on its left")
     else:
-        p_error(p, "expected an expression")
+        p_error_coded(p, 400, "expected an expression")
     end
     n := p_mk(p, a, at.AST_IDENTIFIER)
     at.SetName(a, n, "<error>")
@@ -478,7 +552,9 @@ func parse_lambda(p &: Ps, a &: at.Ast): int:
             if pname.Len() == 0:
                 break
             end
-            at.SetTypeNode(a, param, parse_type_anno(p, a))
+            if p_at(p, tok.TK_COLON):
+                at.SetTypeNode(a, param, parse_type_anno(p, a))
+            end
             p_fin(p, a, param)
             at.AddChild(a, n, param)
             go = p_match(p, tok.TK_COMMA)

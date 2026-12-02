@@ -1,0 +1,97 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+
+package semantic
+
+import str
+
+include co "../sal_core.salam"
+include at "../ast.salam"
+include i18 "../i18n.salam"
+
+pub const PUB_LEAK_CODE := 333
+
+func priv_type_in(s &: Sema, t: int, depth: int): str:
+    if t < 0 or depth > 4:
+        ret ""
+    end
+    v := ty_at(s, t)
+    if (v.kind == TY_STRUCT or v.kind == TY_ENUM) and v.decl != 0:
+        sv := sym_at(s, v.decl)
+        if not sv.is_pub and sv.home == s.global and str.Len(sv.name) > 0 and
+            not str.StartsWith(sv.name, "__"):
+            ret sv.name
+        end
+        repeat sv.generic_args.Len() in i:
+            r := priv_type_in(s, sv.generic_args.Get(i), depth + 1)
+            if str.Len(r) > 0:
+                ret r
+            end
+        end
+        ret ""
+    end
+    if v.kind == TY_PTR:
+        ret priv_type_in(s, v.pointee, depth + 1)
+    end
+    if v.kind == TY_VEC or v.kind == TY_SLICE or v.kind == TY_ARRAY:
+        ret priv_type_in(s, v.elem, depth + 1)
+    end
+    if v.kind == TY_MAP:
+        r := priv_type_in(s, v.key, depth + 1)
+        if str.Len(r) > 0:
+            ret r
+        end
+        ret priv_type_in(s, v.elem, depth + 1)
+    end
+    ret ""
+end
+
+func pub_leak_warn(s &: Sema, a &: at.Ast, did: int, what: str, t: int):
+    if s.requal or s.in_derive or s.gen_pkg != 0 or str.Equals(s.pkg, "main") or
+        ic_library_file(s.file):
+        ret
+    end
+    name := priv_type_in(s, t, 0)
+    if str.Len(name) == 0:
+        ret
+    end
+    swarn_soft_help(
+        s,
+        PUB_LEAK_CODE,
+        span_of(a, did),
+        co.Format3(
+            i18.Tr("'%s' is public but its %s uses the private type '%s'"),
+            co.ArgStr(at.Get(a, did).name),
+            co.ArgStr(what),
+            co.ArgStr(name)
+        ),
+        i18.Tr(
+            "other packages receive values of this type but cannot name it: mark the type 'pub', or keep it out of the public signature"
+        )
+    )
+end
+
+func pub_leak_func(s &: Sema, a &: at.Ast, fnid: int, owner: int, ret_t: int, params: Vector<int>):
+    fn := at.Get(a, fnid)
+    if not fn.is_pub or fn.synthetic or fn.is_extern:
+        ret
+    end
+    if owner != 0 and not sym_at(s, owner).is_pub:
+        ret
+    end
+    pub_leak_warn(s, a, fnid, i18.Tr("result"), ret_t)
+    repeat params.Len() in i:
+        pub_leak_warn(s, a, fnid, i18.Tr("parameter list"), params.Get(i))
+    end
+end

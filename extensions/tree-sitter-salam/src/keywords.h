@@ -12,7 +12,9 @@ static const char *const SALAM_KEYWORDS[] = {
     "else",
     "\331\210\332\257\330\261\331\206\331\207",
     "until",
+    "while",
     "\330\252\330\247",
+    "\331\205\330\247\330\257\330\247\331\205",
     "on",
     "\330\250\330\261",
     "mut",
@@ -120,7 +122,7 @@ static const char *const SALAM_KEYWORDS[] = {
     "dyn",
 };
 
-#define SALAM_KEYWORD_COUNT 115
+#define SALAM_KEYWORD_COUNT 117
 
 static const char *const SALAM_LAYOUT_WORDS[] = {
     "page",

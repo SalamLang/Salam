@@ -55,6 +55,9 @@ func finish_struct_lit_pre(s &: Sema, a &: at.Ast, nid: int, ssym: int, pre: Vec
         else:
             vt = sema_check_expr(s, a, at.Get(a, fid).a)
         end
+        if is_field:
+            vt = retype_const_if_needed(s, a, at.Get(a, fid).a, vt, fty)
+        end
         if not is_field:
             serr(
                 s,
@@ -95,6 +98,17 @@ func finish_struct_lit_pre(s &: Sema, a &: at.Ast, nid: int, ssym: int, pre: Vec
                         co.ArgUint((i + 1) as u64),
                         co.ArgStr(type_disp(s, vt)),
                         co.ArgStr(type_disp(s, fty))
+                    )
+                )
+            else at.Get(a, nid).synthetic or str.StartsWith(ssv.name, "__Throws__"):
+                serr(
+                    s,
+                    2,
+                    fsp,
+                    co.Format2(
+                        i18.Tr("return type mismatch: expected '%s', got '%s'"),
+                        co.ArgStr(type_disp(s, fty)),
+                        co.ArgStr(type_disp(s, vt))
                     )
                 )
             else:
@@ -497,9 +511,15 @@ func check_array_lit(s &: Sema, a &: at.Ast, nid: int): int:
         )
     end
     mut elem := sema_check_expr(s, a, at.Child(a, nid, 0))
+    if exp_elem >= 0:
+        elem = retype_const_if_needed(s, a, at.Child(a, nid, 0), elem, exp_elem)
+    end
     mut i2 := 1
     until i2 < at.ChildCount(a, nid):
-        t2 := sema_check_expr(s, a, at.Child(a, nid, i2))
+        mut t2 := sema_check_expr(s, a, at.Child(a, nid, i2))
+        if exp_elem >= 0:
+            t2 = retype_const_if_needed(s, a, at.Child(a, nid, i2), t2, exp_elem)
+        end
         if not type_equiv(s, elem, t2):
             c := type_common_arith(s, elem, t2)
             if c >= 0:
@@ -581,7 +601,31 @@ func record_capture(s &: Sema, a &: at.Ast, id: int, t: int):
     end
 end
 
+func lam_hint_ret(s &: Sema, hint: int): int:
+    if hint < 0 or ty_at(s, hint).kind != TY_FUNC:
+        ret TYPE_NONE
+    end
+    rt := ty_at(s, hint).elem
+    if rt < 0 or not type_is_integer(s, rt) or type_is_wide(s, rt):
+        ret TYPE_NONE
+    end
+    ret rt
+end
+
+func lam_hint_param(s &: Sema, hint: int, i: int, count: int): int:
+    if hint < 0 or ty_at(s, hint).kind != TY_FUNC:
+        ret TYPE_NONE
+    end
+    hv := ty_at(s, hint)
+    if hv.params.Len() != count or i >= hv.params.Len():
+        ret TYPE_NONE
+    end
+    ret hv.params.Get(i)
+end
+
 func check_lambda(s &: Sema, a &: at.Ast, nid: int): int:
+    hint := s.lam_hint
+    s.lam_hint = TYPE_NONE
     sc := scope_new(s, SCOPE_FUNC, s.cur)
     saved_cur := s.cur
     saved_func := s.cur_func
@@ -602,7 +646,30 @@ func check_lambda(s &: Sema, a &: at.Ast, nid: int): int:
         pid := at.Child(a, nid, i)
         param := at.Get(a, pid)
         ps := symbol_new(s, SYM_PARAM, param.name)
-        pt := sema_resolve_type(s, a, param.ty)
+        mut pt := TYPE_NONE
+        if param.ty == 0:
+            hp := lam_hint_param(s, hint, i, at.ChildCount(a, nid))
+            if hp >= 0:
+                pt = hp
+                at.SetTypeNode(a, pid, g_type_to_ast(s, a, hp, span_of(a, pid)))
+            else:
+                serr(
+                    s,
+                    1,
+                    span_of(a, pid),
+                    co.Format2(
+                        i18.Tr(
+                            "cannot infer the type of parameter '%s' of this lambda; write it as '(%s: Type)'"
+                        ),
+                        co.ArgStr(param.name),
+                        co.ArgStr(param.name)
+                    )
+                )
+                pt = sema_err_ty(s)
+            end
+        else:
+            pt = sema_resolve_type(s, a, param.ty)
+        end
         mut psv := sym_at(s, ps)
         psv.ty = pt
         psv.is_ref = param.is_ref
@@ -628,6 +695,7 @@ func check_lambda(s &: Sema, a &: at.Ast, nid: int): int:
     mut sg := sig_at(s, sigid)
     sg.ret_type = sema_ty(s, TY_VOID)
     sg.infer_ret = true
+    sg.hint_ret = lam_hint_ret(s, hint)
     repeat ptypes.Len() in pi:
         sg.params.Push(ptypes.Get(pi))
     end

@@ -236,7 +236,7 @@ builds; most are always on, a few are opt-in with `salam check --lint=NAME`.
   backwards when `b` is below `a`), and the end is not a constant. Count with
   `repeat n in i:`, guard the loop, or write `repeat a downto b` (Persian
   `تکرار a نزولی b`), which only counts down and runs zero times when `a` is
-  below `b`. A loop that indexes with its counter is left to W147 to W158.
+  below `b`. A loop whose body uses its counter as an array index is left to W147 to W158.
 
 **Negate with `-x`, never by subtracting from zero.** `0 - x`, `0 - 1` and
 `0.0 - v` are compile error `E304`: write `-x`, `-1` and `-v`, and

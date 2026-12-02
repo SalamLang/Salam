@@ -218,7 +218,7 @@ DynType     ::= "dyn" DottedName { Suffix }
 
 - Primitive type names: `bool char str uchar i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 usize f32 f64` plus the aliases `int` (`i32`), `uint`, `float` (`f64`) and `size`. Persian names: `منطقی نویسه رشته صحیح۸ صحیح۱۶ صحیح۳۲ صحیح صحیح۶۴ صحیح۱۲۸ طبیعی۸ طبیعی۱۶ طبیعی۳۲ طبیعی طبیعی۶۴ طبیعی۱۲۸ اندازه اعشار۳۲ اعشار اعشار۶۴`.
 - `T[]` is a slice, `T[N]` an array, `T*` a pointer, `T**` a pointer to a pointer.
-- Containers are generic library types: `Vector<T>`, `HashMap<K, V>` (Persian `وکتور`, `نگاشت`). An empty one is written with a struct literal and a cast: `Vector {} as Vector<int>`. A generic struct value is built the same way: `Box { v = 3 } as Box<i32>`.
+- Containers are generic library types: `Vector<T>`, `HashMap<K, V>` (Persian `وکتور`, `نگاشت`). An empty one is written with a struct literal and a cast: `Vector {} as Vector<int>`. A generic struct literal takes its type arguments from the field values (`Box { v = 3 }` is a `Box<i32>`), or they are written after the name (`Box<i64> { v = 3 }`, the same as `Box { v = 3 } as Box<i64>`).
 - Tuples are values: `(i32, str)`. Fields are `t.0`, `t.1`.
 - A function type is `func (int, int) bool`. Lambdas have such a type.
 
@@ -283,14 +283,15 @@ AssignOp    ::= "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "**=" | "&=" | "|=" | "
 Binary      ::= Expr BinOp Expr
 Cast        ::= Expr AS Type
 Unary       ::= ( "-" | NOT | "~" ) Expr | ( "++" | "--" ) Expr | TRY Expr [ CATCH Expr ]
-Postfix     ::= Expr ( "++" | "--" | "(" [ Args ] ")" | "[" Index "]" | "." Member )
+Postfix     ::= Expr ( "++" | "--" | [ TypeArgs ] "(" [ Args ] ")" | "[" Index "]" | "." Member )
+TypeArgs    ::= "<" Type { "," Type } ">"                (* map<int, str>(v, f); the "<" touches the name *)
 Args        ::= Expr { "," Expr }
 Index       ::= Expr | [ Expr ] ":" [ Expr ]             (* a[i], a[lo:hi], a[:hi], a[lo:] *)
 Member      ::= Name | IntLit                            (* tuple field t.0 *)
 Primary     ::= Literal | Name | THIS | "(" Expr ")" | "(" Expr "," Expr { "," Expr } ")"
               | ArrayLit | StructLit | Lambda | MatchExpr | "&" Name | InputExpr
 ArrayLit    ::= "[" [ Expr { "," Expr } ] "]"
-StructLit   ::= TypeName "{" [ Name "=" Expr { "," Name "=" Expr } ] "}"
+StructLit   ::= TypeName [ "<" Type { "," Type } ">" ] "{" [ Name "=" Expr { "," Name "=" Expr } ] "}"
 Lambda      ::= "(" [ LParam { "," LParam } ] ")" ":" { Statement } END
 LParam      ::= Name ":" Type
 InputExpr   ::= INPUT Expr

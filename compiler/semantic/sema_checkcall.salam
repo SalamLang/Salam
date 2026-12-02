@@ -696,13 +696,34 @@ func check_call(s &: Sema, a &: at.Ast, n: int): int:
         sym_put(s, sym, symv)
         dce_note(s, a, str.Len(symv.pkgname) > 0 ? symv.pkgname : s.pkg, nm)
         if symv.kind == SYM_FUNC and symv.decl != 0 and at.TyparamCount(a, symv.decl) > 0:
-            inst := g_infer_call(s, a, sym, argtypes, sp, call_expected)
+            mut inst := 0
+            if at.Get(a, callee).list.Len() > 0:
+                targs := g_pre_resolve_targs(s, a, at.Get(a, callee).list)
+                inst = g_instantiate_func(s, a, symv.decl, targs, sp)
+                targs.Free()
+                mut cl := at.Get(a, callee)
+                cl.list = Vector {} as Vector<int>
+                at.Put(a, callee, cl)
+            else:
+                inst = g_infer_call(s, a, sym, argtypes, sp, call_expected)
+            end
             if inst == 0:
                 mark_failed_call_args(s, a, n)
                 ret sema_decorate(s, a, n, sema_err_ty(s))
             end
             sym = inst
             at.SetName(a, callee, sym_at(s, inst).name)
+        end
+        if at.Get(a, callee).list.Len() > 0:
+            serr(
+                s,
+                1,
+                sp,
+                co.Format1(
+                    i18.Tr("'%s' is not generic, so it takes no type arguments"), co.ArgStr(nm)
+                )
+            )
+            ret sema_decorate(s, a, n, sema_err_ty(s))
         end
         sig := resolve_overload(s, a, sym, argtypes, sp, nm)
         note_overload_choice(s, a, n, sym, sig)
@@ -789,11 +810,25 @@ func check_call(s &: Sema, a &: at.Ast, n: int): int:
             dce_note(s, a, pkv.pkgname, fname3)
 
             if fnm.decl != 0 and at.TyparamCount(a, fnm.decl) > 0:
+                mut etargs := Vector {} as Vector<int>
+                if at.Get(a, callee).list.Len() > 0:
+                    pre_t := g_pre_resolve_targs(s, a, at.Get(a, callee).list)
+                    repeat pre_t.Len() in ei:
+                        etargs.Push(pre_t.Get(ei))
+                    end
+                    pre_t.Free()
+                end
                 save_cur := s.cur
                 save_gp := s.gen_pkg
                 s.cur = pkv.members
                 s.gen_pkg = pkv.members
-                inst2 := g_infer_call(s, a, fn, argtypes, sp, call_expected)
+                mut inst2 := 0
+                if etargs.Len() > 0:
+                    inst2 = g_instantiate_func(s, a, fnm.decl, etargs, sp)
+                else:
+                    inst2 = g_infer_call(s, a, fn, argtypes, sp, call_expected)
+                end
+                etargs.Free()
                 s.cur = save_cur
                 s.gen_pkg = save_gp
                 if inst2 == 0:
@@ -803,6 +838,7 @@ func check_call(s &: Sema, a &: at.Ast, n: int): int:
                 mut cv := at.Get(a, callee)
                 cv.kind = at.AST_IDENTIFIER
                 cv.name = sym_at(s, inst2).name
+                cv.list = Vector {} as Vector<int>
                 at.Put(a, callee, cv)
                 sig2 := resolve_overload(s, a, inst2, argtypes, sp, fname3)
                 mark_ref_args(s, a, n, sig2)
@@ -815,6 +851,18 @@ func check_call(s &: Sema, a &: at.Ast, n: int): int:
                 ret sema_decorate(
                     s, a, n, g_localize_instance(s, a, sig_ret_or_err(s, sig2), sp)
                 )
+            end
+            if at.Get(a, callee).list.Len() > 0:
+                serr(
+                    s,
+                    1,
+                    sp,
+                    co.Format1(
+                        i18.Tr("'%s' is not generic, so it takes no type arguments"),
+                        co.ArgStr(fname3)
+                    )
+                )
+                ret sema_decorate(s, a, n, sema_err_ty(s))
             end
             sig3 := resolve_overload(s, a, fn, argtypes, sp, fname3)
             note_overload_choice(s, a, n, fn, sig3)
@@ -855,6 +903,18 @@ func check_call(s &: Sema, a &: at.Ast, n: int): int:
     end
 
     if ckind == at.AST_MEMBER:
+        if at.Get(a, callee).list.Len() > 0:
+            serr(
+                s,
+                1,
+                sp,
+                co.Format1(
+                    i18.Tr("'%s' is not generic, so it takes no type arguments"),
+                    co.ArgStr(at.Get(a, callee).name)
+                )
+            )
+            ret sema_decorate(s, a, n, sema_err_ty(s))
+        end
         objt := sema_check_expr(s, a, at.Get(a, callee).a)
         if type_is_error(s, objt):
             ret sema_decorate(s, a, n, sema_err_ty(s))

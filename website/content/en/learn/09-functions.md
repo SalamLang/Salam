@@ -31,7 +31,7 @@ A parameter with a default value is optional at the call. Put such parameters af
 
 {{example.fn-params}}
 
-A default value must be a constant or built from globals; it cannot refer to another parameter, so `func box(w: int, h: int = w)` fails with "unknown identifier". Write an overload instead (see below). Salam has no named arguments: the arguments always go in the order of the parameters.
+A default value must be a constant or built from globals; it cannot refer to another parameter, so `func box(w: int, h: int = w)` fails with "unknown identifier". Write an overload instead (see below). Arguments after the positional ones may be named, in any order: `box(h = 5)` fills the parameter `h` and leaves the others at their defaults. A named argument can skip a parameter whose default is a plain literal, and a positional argument cannot follow a named one. The compiler stops on an unknown name, a name given twice, or a required parameter that is missing.
 
 ## Inferring the result type {#infer}
 

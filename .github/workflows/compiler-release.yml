@@ -3412,6 +3412,65 @@ jobs:
           gh workflow run packaging-release.yml --ref main -f version="$VERSION"
           echo "started packaging-release.yml for v$VERSION" >> "$GITHUB_STEP_SUMMARY"
 
+  next-version-pr:
+    name: Open the next version bump as a draft PR
+    if: |
+      !cancelled() && needs.create-release.result == 'success' &&
+      github.repository == 'SalamLang/Salam' &&
+      github.event_name == 'push' && startsWith(github.event.head_commit.message, 'release:')
+    needs: [create-release, release-assets]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+      - name: Install the released Salam compiler
+        uses: ./.github/actions/setup-salam # zizmor: ignore[self-repository]
+        with:
+          version: latest
+      - name: Bump VERSION and open a draft PR
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN || secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          RELEASED_TAG: ${{ needs.release-assets.outputs.tag }}
+        run: |
+          set -eu
+          released="${RELEASED_TAG#v}"
+          current="$(tr -d ' \t\r\n' < VERSION)"
+          if [ "$current" != "$released" ]; then
+            echo "main is at $current, not the $released just released; someone already bumped it"
+            exit 0
+          fi
+          next="$(salam run tools/salam/update-version.salam next "$released")"
+          branch="release/version-$next"
+          if [ -n "$(gh pr list -R "$REPO" --head "$branch" --state all --json number --jq '.[].number')" ]; then
+            echo "a pull request for $branch already exists"
+            exit 0
+          fi
+          salam run tools/salam/update-version.salam "$next"
+          salam run tools/salam/update-version.salam check
+          git config user.name "github-actions[bot]"
+          git config user.email "41898213+github-actions[bot]@users.noreply.github.com"
+          git switch -c "$branch"
+          git add -u
+          git commit -m "release: version: bump to $next" \
+            -m "Bump the version from $released to $next. The README install examples and Dockerfile seed pins point at the latest published release, $released."
+          git push "https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git" "$branch"
+          body="$(
+            printf 'Opened automatically after v%s was published. ' "$released"
+            printf 'Bumps the version from %s to %s with tools/salam/update-version.salam.\n\n' "$released" "$next"
+            printf 'Draft on purpose: merge it only when the %s release is ready, ' "$next"
+            printf 'since a push to main with this title starts the release.\n'
+          )"
+          gh pr create -R "$REPO" --draft --base main --head "$branch" \
+            --title "release: version: bump to $next" \
+            --body "$body"
+
   nightly-report:
     name: Report nightly outcome
     if: |

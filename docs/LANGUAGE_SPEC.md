@@ -201,6 +201,7 @@ Notes.
 - A type parameter bound is an interface name or one of the built-in constraints `Ordered`, `Numeric`, `Equatable` and `Hashable` (Persian `مرتب`, `عددی`, `برابرپذیر`, `هش‌پذیر`). `Ordered` accepts numbers, `str` and `char`; `Numeric` numbers; `Equatable` numbers, `str`, `char`, `bool` and enums; `Hashable` integers, `str`, `char`, `bool` and enums. A type that does not satisfy one is E002.
 - A `const` name is one word. A top-level `const` must be computable at compile time (E167).
 - A function with no `":" Type` has no result. `main` returns the exit code, `0` when it has no `ret`.
+- An error found while checking a generic instance carries a note `instantiated from file:line` naming the call that created it.
 - A struct field and a method need `pub` to be used from another package. `this` is the receiver. A method that changes `this` is written `mut func`.
 - An enum whose members have `(...)` data is an enum with payloads and is matched with `match`. A plain enum member may have an explicit integer value.
 - An enum may declare methods after its members (`pub func Flip(): Dir: ... end`). They are the same as an `impl` block for the enum, so `this` is the value, `mut func` is not allowed, and an enum with type parameters takes its methods in an `impl` block.

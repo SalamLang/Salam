@@ -1075,6 +1075,10 @@ shapes := [ Circle { r = 1.0 }, Rect { w = 2.0, h = 3.0 } ] as dyn Shape[3]
 reg := Vector {} as Vector<dyn Shape>                            // heterogeneous collection
 ```
 
+**Errors inside a generic body** are reported where the body is written, with
+a trailing `instantiated from file:line` that names the call that created the
+instance, so a mismatch found only for one type argument points at its cause.
+
 **Built-in constraints:** four bounds need no interface. `<T: Ordered>` accepts
 numbers, `str` and `char` (so `a > b` works on `T`), `<T: Numeric>` numbers,
 `<T: Equatable>` numbers, `str`, `char`, `bool` and enums, data enums included (`==`), and

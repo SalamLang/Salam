@@ -251,6 +251,12 @@ builds; most are always on, a few are opt-in with `salam check --lint=NAME`.
 - **`shadow`** (opt-in, W335): a `:=` in an inner block that hides a local or
   parameter of an enclosing block. Use another name so the outer value stays
   reachable.
+- **W336**: a function started with `go f()` or `spawn(f)` assigns a `mut`
+  global directly and has no lock or atomic call. A read or an update on
+  another task can see a stale value: guard the write with a mutex, use an
+  atomic add, or give each task its own result and combine them after
+  `pool.GoWait()`. It is conservative and only looks at the started
+  function's own body.
 
 **Negate with `-x`, never by subtracting from zero.** `0 - x`, `0 - 1` and
 `0.0 - v` are compile error `E304`: write `-x`, `-1` and `-v`, and

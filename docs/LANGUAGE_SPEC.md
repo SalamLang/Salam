@@ -239,7 +239,7 @@ VarDecl     ::= [ MUT ] Name ":=" Expr TERM
 Destructure ::= [ MUT ] Pattern { "," Pattern } ":=" Expr TERM
               | Target { "," Target } "=" Expr { "," Expr } TERM
 IfStmt      ::= IF Expr Block-body { ELSE Expr Block-body } [ ELSE Block-body ] END
-UntilStmt   ::= UNTIL Expr Block                           (* a while loop *)
+UntilStmt   ::= ( UNTIL | WHILE ) Expr Block               (* a while loop *)
 RepeatStmt  ::= REPEAT Expr [ TO Expr [ BY Expr ] ] [ IN Name ] Block
 EachStmt    ::= EACH [ Name "," ] Name IN Expr Block
 MatchStmt   ::= MATCH Expr ":" NL* { MatchArm } END
@@ -266,7 +266,7 @@ Notes.
 
 - `print`, `println`, `printerr` and `printerrln` are statements: no parentheses around the argument list, and at least one argument (`println ""` prints an empty line). Arguments are separated by commas and joined with a space.
 - `input "prompt"` is an expression that may only be the value of a declaration or an assignment (E296).
-- `until C:` repeats while `C` is true. There is no `while` keyword.
+- `until C:` repeats while `C` is true. `while C:` is the same loop (Persian `مادام`, next to `تا`). `while` is a soft word: it starts a loop only as the first word of a statement whose line has the closing `:`; anywhere else it is an ordinary name, so `while := 2` still declares a variable.
 - `else cond:` is else if; the parser also accepts `else if cond:`. `elif` is an error that suggests `else`. The whole chain has one `end`.
 - `repeat n:` runs `n` times. `repeat n in i:` counts `i` from 0 to `n-1`. `repeat a to b in i:` counts from `a` to `b` inclusive and counts down when `a` is larger. `by` gives a positive step. `each v in xs`, `each i, v in xs` (index and value, or key and value for a map).
 - `switch` labels fall through into the next label unless the body ends with `break` (or `ret`). Each label has its own `end`, `else` is last. `break N` leaves `N` enclosing loops and switches. `match` has no fallthrough and its arms are expressions.
@@ -351,7 +351,7 @@ Operands of `and`, `or` and `not` must be `bool`, conditions must be `bool` (no 
 
 These are how the compiler behaves today. They are listed here so nobody has to rediscover them. Some may change; check `CHANGELOG.md`.
 
-1. `until` is the while loop: it runs while the condition is true. There is no `while`.
+1. `until` is the while loop: it runs while the condition is true. `while` is an alias with the same meaning.
 2. `else cond:` is else if; `else:` is the final branch. One `end` closes the whole chain.
 3. `switch` bodies fall through into the next label unless they end with `break`. Every label is closed by its own `end`. `match` has no fallthrough.
 4. Bitwise `& | ^` bind looser than comparisons (level 5 to 7 against 8 and 9), so `x & mask == 0` does not mean what it means in Python or Rust. Write `(x & mask) == 0`.

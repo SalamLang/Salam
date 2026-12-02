@@ -6,6 +6,10 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ## Unreleased (after 0.7.4)
 
+### Added
+
+- `while cond:` is accepted as another spelling of `until cond:`, and so is `مادام شرط:` in Persian files. Both run their body while the condition is true. `while` stays an ordinary name everywhere except at the start of a loop line, so existing code that uses it as a variable keeps compiling. The old hint that rejected the foreign `while` is gone. `else if cond:` was already accepted as `else cond:`; it is now covered by tests and documented.
+
 ## 0.7.4 (2026-12-01)
 
 ### Behaviour changes

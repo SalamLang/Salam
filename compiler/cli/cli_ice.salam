@@ -1,0 +1,169 @@
+package cli
+
+import mem
+import os
+import str
+
+include co "../sal_core.salam"
+include i18 "../i18n.salam"
+
+if SALAM_OS_WINDOWS:
+    pub func IceInstall(_args: Vector<str>):
+        _n := _args.Len()
+    end
+else SALAM_OS_ANDROID:
+    pub func IceInstall(_args: Vector<str>):
+        _n := _args.Len()
+    end
+else:
+    extern:
+        func sigaction(sig: int, act: void*, old: void*): int
+        func raise(sig: int): int
+        func signal(signum: int, handler: void*): void*
+        func write(fd: int, buf: void*, size: u64): i64
+        func open(path: str, flags: int, ...): int
+        func close(fd: int): int
+        func mkdir(path: str, mode: int): int
+    end
+
+    mut g_ice_busy := false
+
+    mut g_ice_head := ""
+
+    mut g_ice_tail := ""
+
+    mut g_ice_dir := ""
+
+    mut g_ice_f_cmd := ""
+
+    mut g_ice_f_ver := ""
+
+    mut g_ice_f_files := ""
+
+    mut g_ice_p_cmd := ""
+
+    mut g_ice_p_ver := ""
+
+    mut g_ice_p_files := ""
+
+    func ice_signal_name(sig: int): str:
+        if sig == 11:
+            ret "SIGSEGV"
+        end
+        if sig == 8:
+            ret "SIGFPE"
+        end
+        if sig == 4:
+            ret "SIGILL"
+        end
+        if sig == 6:
+            ret "SIGABRT"
+        end
+        ret "SIGBUS"
+    end
+
+    func ice_put(fd: int, text: str):
+        _r := write(fd, text as void*, str.Len(text) as u64)
+    end
+
+    func ice_save(path: str, text: str):
+        flags := SALAM_OS_MAC ? 1537 : 577
+        fd := open(path, flags, 420)
+        if fd < 0:
+            ret
+        end
+        ice_put(fd, text)
+        _c := close(fd)
+    end
+
+    func ice_handler(sig: int, _info: void*, _ctx: void*):
+        if g_ice_busy:
+            ret
+        end
+        g_ice_busy = true
+        ice_put(2, g_ice_head)
+        ice_put(2, ice_signal_name(sig))
+        ice_put(2, g_ice_tail)
+        if str.Len(g_ice_dir) > 0:
+            _m := mkdir(g_ice_dir, 493)
+            ice_save(g_ice_p_cmd, g_ice_f_cmd)
+            ice_save(g_ice_p_ver, g_ice_f_ver)
+            ice_save(g_ice_p_files, g_ice_f_files)
+        end
+        _prev := signal(sig, null)
+        _r := raise(sig)
+    end
+
+    func ice_flags_word(): u32:
+        if SALAM_OS_MAC:
+            ret 69
+        end
+        ret 2281701380
+    end
+
+    func ice_flags_at(): u64:
+        if SALAM_OS_MAC:
+            ret 12
+        end
+        ret 136
+    end
+
+    func ice_set_handler(act: void*, h: void*):
+        (act as u64*)[0] = h as u64
+    end
+
+    func ice_wanted(cmd: str): bool:
+        ret str.Equals(cmd, "build") or str.Equals(cmd, "check") or str.Equals(cmd, "obj") or
+            str.Equals(cmd, "llvm") or str.Equals(cmd, "format") or str.Equals(cmd, "doc") or
+            str.Equals(cmd, "translate") or str.Equals(cmd, "sql") or str.Equals(cmd, "inspect") or
+            str.Equals(cmd, "bundle")
+    end
+
+    pub func IceInstall(args: Vector<str>):
+        if not (SALAM_OS_LINUX or SALAM_OS_MAC) or not (SALAM_ARCH_X64 or SALAM_ARCH_ARM64):
+            ret
+        end
+        if args.Len() < 2 or not ice_wanted(args.Get(1)):
+            ret
+        end
+        early_msg_lang(args)
+        mut cmd := "salam"
+        mut files := ""
+        repeat args.Len() in i:
+            if i > 0:
+                cmd += " " + args.Get(i)
+                if i > 1 and not str.StartsWith(args.Get(i), "-"):
+                    files += args.Get(i) + "\n"
+                end
+            end
+        end
+        ver := "salam " + co.VERSION + " " + co.GIT_COMMIT + co.GIT_DIRTY + "\n"
+        dir := os.TempDir() + "/salam-ice-" + co.I64Toa(os.Pid() as i64)
+        g_ice_dir = dir
+        g_ice_p_cmd = dir + "/command.txt"
+        g_ice_p_ver = dir + "/version.txt"
+        g_ice_p_files = dir + "/files.txt"
+        g_ice_f_cmd = cmd + "\n"
+        g_ice_f_ver = ver
+        g_ice_f_files = files
+        g_ice_head = "\nsalam: " + i18.Tr("internal compiler error") + " ("
+        g_ice_tail = ")\n" +
+            i18.Tr("this is a bug in the compiler, not in your program; please report it at") +
+            " https://github.com/SalamLang/Salam/issues/new\n  " + i18.Tr("version") + ": " +
+            co.VERSION + " " + co.GIT_COMMIT + co.GIT_DIRTY + "\n  " + i18.Tr("command line") +
+            ": " + cmd + "\n  " + i18.Tr("report bundle") + ": " + dir + "\n"
+        bus := SALAM_OS_MAC ? 10 : 7
+        sigs := [11, bus, 8, 4, 6]
+        repeat 5 in k:
+            act := mem.AllocateZeroed(160 as u64)
+            ice_set_handler(act, &ice_handler)
+            fp := ((act as u64) + ice_flags_at()) as u32*
+            fp[0] = ice_flags_word()
+            _ok := sigaction(sigs[k], act, null)
+            mem.Free(act)
+        end
+        if str.Equals(os.Env("SALAM_ICE_TEST"), "1"):
+            _t := raise(11)
+        end
+    end
+end

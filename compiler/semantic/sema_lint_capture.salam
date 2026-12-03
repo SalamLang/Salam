@@ -14,11 +14,15 @@
 
 package semantic
 
+import str
+
 include co "../sal_core.salam"
 include at "../ast.salam"
 include i18 "../i18n.salam"
+include tok "../token.salam"
 
 pub const CAPTURE_WRITE_CODE := 330
+pub const CAPTURE_DEAD_CODE := 339
 
 mut g_cw_sym := Vector {} as Vector<int>
 mut g_cw_ctx := Vector {} as Vector<int>
@@ -51,6 +55,41 @@ func cw_report(s &: Sema, k: int):
             "a closure captures variables by value: keep the shared state in a one-element Vector or behind a pointer, or return the new value from the closure"
         )
     )
+end
+
+func cw_reads(a &: at.Ast, nid: int, name: str, depth: int): int:
+    if nid == 0 or depth > 200:
+        ret 0
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_IDENTIFIER:
+        ret str.Equals(n.name, name) ? 1 : 0
+    end
+    mut total := 0
+    if n.kind == at.AST_ASSIGN and n.op == tok.TK_ASSIGN and n.a != 0:
+        mut t := n.a
+        until at.KindOf(a, t) == at.AST_MEMBER or at.KindOf(a, t) == at.AST_INDEX:
+            if at.KindOf(a, t) == at.AST_INDEX:
+                total += cw_reads(a, at.Get(a, t).b, name, depth + 1)
+            end
+            t = at.Get(a, t).a
+            if t == 0:
+                break
+            end
+        end
+        if t != 0 and not (at.KindOf(a, t) == at.AST_IDENTIFIER and str.Equals(at.Get(a, t).name, name)):
+            total += cw_reads(a, t, name, depth + 1)
+        end
+        ret total + cw_reads(a, n.b, name, depth + 1)
+    end
+    total += cw_reads(a, n.a, name, depth + 1)
+    total += cw_reads(a, n.b, name, depth + 1)
+    total += cw_reads(a, n.c, name, depth + 1)
+    total += cw_reads(a, n.d, name, depth + 1)
+    repeat n.list.Len() in i:
+        total += cw_reads(a, n.list.Get(i), name, depth + 1)
+    end
+    ret total
 end
 
 func cw_note_write(s &: Sema, a &: at.Ast, target: int, root: int, is_proj: bool):
@@ -89,6 +128,40 @@ func cw_note_ref(s &: Sema, sym: int):
         if g_cw_sym.Get(k) == sym and g_cw_ctx.Get(k) != ctx:
             cw_report(s, k)
         end
+    end
+end
+
+func cw_close(s &: Sema, a &: at.Ast, lam: int):
+    if g_cw_sym.Len() == 0:
+        ret
+    end
+    body := at.Get(a, lam).a
+    repeat g_cw_sym.Len() in k:
+        if g_cw_ctx.Get(k) != lam or g_cw_done.Get(k):
+            continue
+        end
+        name := sym_at(s, g_cw_sym.Get(k)).name
+        if cw_reads(a, body, name, 0) > 0:
+            continue
+        end
+        g_cw_done.Set(k, true)
+        serr_help(
+            s,
+            CAPTURE_DEAD_CODE,
+            g_cw_span.Get(k),
+            co.Format1(
+                i18.Tr(
+                    "this write changes the closure's own copy of '%s', which nothing reads: the write is lost"
+                ),
+                co.ArgStr(name)
+            ),
+            co.Format1(
+                i18.Tr(
+                    "a closure captures variables by value, so '%s' outside never changes: keep the shared state in a one-element Vector or behind a pointer, or return the new value from the closure"
+                ),
+                co.ArgStr(name)
+            )
+        )
     end
 end
 

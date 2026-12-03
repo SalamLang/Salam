@@ -88,7 +88,8 @@ between left out, marked `⋮` (or `...`).
 Diagnostics that have a label today: unknown identifier, unknown function,
 a package that is not imported, a type mismatch in an assignment or
 declaration, a wrong argument count, a reassigned constant, an unused or
-never mutated variable, a non-exhaustive `match`, and a block with no `end`.
+never mutated variable, a non-exhaustive `match`, a block with no `end`, and
+an owned struct field overwritten without freeing (E250 and W343).
 The `plain` set and the `json` and `xml` formats do not carry labels.
 
 ## Picking one

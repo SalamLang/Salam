@@ -1,0 +1,443 @@
+package pkgmgr
+
+import os
+import str
+import fs
+import mem
+import tls
+import crypto
+import time
+import net.http
+import encoding.toml
+import encoding.value
+
+include pth "../sal_path.salam"
+include co "../sal_core.salam"
+
+const SIGDB_URL := "https://raw.githubusercontent.com/SalamLang/Salam/main/registry/sigs.txt"
+
+const KEY_PREFIX := "ed25519:"
+
+const KEY_FILE_HEAD := "salam-key-v1"
+
+pub const SIG_NONE := 0
+
+pub const SIG_OK := 1
+
+pub const SIG_BAD := 2
+
+mut g_pm_require_sigs := false
+mut g_pm_unsigned := Vector {} as Vector<str>
+
+pub struct SigResult:
+    pub status: int = 0
+    pub signer: str = ""
+    pub key: str = ""
+    pub signature: str = ""
+    pub signed_commit: str = ""
+    pub trusted: bool = false
+    pub note: str = ""
+end
+
+struct Publisher:
+    pub name: str = ""
+    pub key: str = ""
+    pub modules: Vector<str> = Vector {}
+end
+
+func hex_val(c: int): int:
+    if c >= 48 and c <= 57:
+        ret c - 48
+    end
+    if c >= 97 and c <= 102:
+        ret c - 87
+    end
+    if c >= 65 and c <= 70:
+        ret c - 55
+    end
+    ret -1
+end
+
+func hex_is(s: str, n: int): bool:
+    if str.Len(s) != n * 2:
+        ret false
+    end
+    repeat n * 2 in i:
+        if hex_val(co.ByteAt(s, i)) < 0:
+            ret false
+        end
+    end
+    ret true
+end
+
+func hex_into(s: str, p: void*, n: int):
+    bp := p as u8*
+    repeat n in i:
+        bp[i] = (hex_val(co.ByteAt(s, i * 2)) * 16 + hex_val(co.ByteAt(s, i * 2 + 1))) as u8
+    end
+end
+
+func after_prefix(s: str): str:
+    if str.StartsWith(s, KEY_PREFIX):
+        ret str.Substr(s, str.Len(KEY_PREFIX), str.Len(s) - str.Len(KEY_PREFIX))
+    end
+    ret s
+end
+
+func sign_message(mod: str, version: str, commit: str, sum: str): str:
+    ret "salam-package-signature-v1\nmodule " + mod + "\nversion " + version + "\ncommit " +
+        commit + "\nsum " + sum + "\n"
+end
+
+func verify_text(key: str, sig: str, msg: str): bool:
+    kh := after_prefix(key)
+    sh := after_prefix(sig)
+    if not hex_is(kh, 32) or not hex_is(sh, 64):
+        ret false
+    end
+    n := str.Len(msg)
+    kb := mem.AllocateZeroed(32 as u64)
+    sb := mem.AllocateZeroed(64 as u64)
+    mb := mem.AllocateZeroed((n + 1) as u64)
+    hex_into(kh, kb, 32)
+    hex_into(sh, sb, 64)
+    mem.Copy(mb, msg as void*, n as u64)
+    ok := tls.Ed25519Verify(kb, mb, n, sb)
+    mem.Free(kb)
+    mem.Free(sb)
+    mem.Free(mb)
+    ret ok
+end
+
+func sigdb_text(): str:
+    mut src := os.Env("SALAM_SIGDB")
+    if str.Equals(src, "off"):
+        ret ""
+    end
+    if str.Len(src) == 0:
+        src = SIGDB_URL
+    end
+    if not str.StartsWith(src, "http://") and not str.StartsWith(src, "https://"):
+        if os.Exists(src):
+            ret os.ReadFile(src)
+        end
+        ret ""
+    end
+    cache := pth.PathJoin(PkgRoot(), "sigdb.txt")
+    if os.Exists(cache) and time.Now() - fs.ModTime(cache) < REGISTRY_MAX_AGE:
+        ret os.ReadFile(cache)
+    end
+    r := http.GetWith(src, api_headers())
+    if r.status == 200:
+        _mk := os.MkdirAll(PkgRoot())
+        _w := os.WriteFile(cache, r.body)
+        ret r.body
+    end
+    if os.Exists(cache):
+        ret os.ReadFile(cache)
+    end
+    ret ""
+end
+
+func sigdb_line(mod: str, version: str, name &: str, commit &: str, sig &: str): bool:
+    text := sigdb_text()
+    if str.Len(text) == 0:
+        ret false
+    end
+    key := mod + "@" + version + " "
+    lines := str.Split(text, "\n")
+    defer lines.Free()
+    repeat lines.Len() in i:
+        l := str.Trim(lines.Get(i))
+        if str.StartsWith(l, key):
+            rest := str.Substr(l, str.Len(key), str.Len(l) - str.Len(key))
+            f := str.Fields(rest)
+            defer f.Free()
+            if f.Len() == 3:
+                name = f.Get(0)
+                commit = f.Get(1)
+                sig = f.Get(2)
+                ret true
+            end
+        end
+    end
+    ret false
+end
+
+func find_publisher(name: str, out &: Publisher): bool:
+    mut why := ""
+    text := registry_text(why)
+    if str.Len(text) == 0:
+        ret false
+    end
+    mut ok := false
+    mut doc := value.NewValueObject()
+    try:
+        doc = toml.Decode(text)
+    catch:
+        ret false
+    end
+    pubs := value.ObjectGetOk(doc, "publisher", ok)
+    if not ok or not value.IsArray(pubs):
+        ret false
+    end
+    repeat value.ArrayLen(pubs) in i:
+        e := value.ArrayGet(pubs, i)
+        if str.Equals(toml_str(e, "name"), name):
+            out.name = name
+            out.key = toml_str(e, "key")
+            toml_strs(e, "modules", out.modules)
+            ret true
+        end
+    end
+    ret false
+end
+
+func module_allowed(p: Publisher, mod: str): bool:
+    repeat p.modules.Len() in i:
+        mut pre := p.modules.Get(i)
+        if str.EndsWith(pre, "/"):
+            pre = str.Substr(pre, 0, str.Len(pre) - 1)
+        end
+        if str.Equals(mod, pre) or str.StartsWith(mod, pre + "/"):
+            ret true
+        end
+    end
+    ret false
+end
+
+func short_key(k: str): str:
+    h := after_prefix(k)
+    if str.Len(h) > 16:
+        ret KEY_PREFIX + str.Substr(h, 0, 16)
+    end
+    ret k
+end
+
+func bad(out &: SigResult, note: str):
+    out.status = SIG_BAD
+    out.note = note
+end
+
+func read_key_file(path: str, publisher &: str, seed &: str, why &: str): bool:
+    if not os.Exists(path):
+        why = "the key file " + path + " does not exist"
+        ret false
+    end
+    lines := str.Split(os.ReadFile(path), "\n")
+    defer lines.Free()
+    mut head := false
+    repeat lines.Len() in i:
+        l := str.Trim(lines.Get(i))
+        if str.Equals(l, KEY_FILE_HEAD):
+            head = true
+        else str.StartsWith(l, "publisher = "):
+            publisher = str.Trim(str.Substr(l, 12, str.Len(l) - 12))
+        else str.StartsWith(l, "seed = "):
+            seed = str.Trim(str.Substr(l, 7, str.Len(l) - 7))
+        end
+    end
+    if not head or str.Len(publisher) == 0 or not hex_is(seed, 32):
+        why = path + " is not a Salam signing key file"
+        ret false
+    end
+    ret true
+end
+
+pub func SetRequireSignatures(value_on: bool):
+    g_pm_require_sigs = value_on
+end
+
+pub func RequireSignatures(root: str): bool:
+    if g_pm_require_sigs:
+        ret true
+    end
+    if str.Len(root) == 0:
+        ret false
+    end
+    ret ReadBoolSetting(root, "build", "require-signatures")
+end
+
+pub func NoteUnsigned(mod: str, version: str):
+    g_pm_unsigned.Push(mod + " " + version)
+end
+
+pub func UnsignedNotes(): Vector<str>:
+    ret g_pm_unsigned
+end
+
+pub func ClearUnsignedNotes():
+    g_pm_unsigned.Clear()
+end
+
+pub func CheckSignature(
+    mod: str, version: str, commit: str, sum: str, lock: Dep, strict_lock: bool, out &: SigResult
+):
+    mut name := ""
+    mut scommit := ""
+    mut sig := ""
+    if sigdb_line(mod, version, name, scommit, sig):
+        mut pubr := Publisher {}
+        if not find_publisher(name, pubr):
+            bad(
+                out,
+                "signed by publisher " + name +
+                    ", who is not listed in the Salam registry; do not use this copy"
+            )
+            ret
+        end
+        if not module_allowed(pubr, mod):
+            bad(out, "publisher " + name + " is not allowed to sign " + mod)
+            ret
+        end
+        if not verify_text(pubr.key, sig, sign_message(mod, version, scommit, sum)):
+            bad(
+                out,
+                "the signature of " + name + " does not match this download of " + mod + " " +
+                    version + "; do not use this copy"
+            )
+            ret
+        end
+        if str.Len(commit) > 0 and not str.Equals(commit, scommit):
+            bad(
+                out,
+                "signed for commit " + scommit + " but downloaded from commit " + commit
+            )
+            ret
+        end
+        if strict_lock and str.Len(lock.signer_key) > 0 and (
+            not str.Equals(lock.signer_key, pubr.key) or not str.Equals(lock.signer, name)
+        ):
+            bad(
+                out,
+                "salam.lock records signer " + lock.signer + " (" + short_key(lock.signer_key) +
+                    ") but the registry now says " + name + " (" + short_key(pubr.key) +
+                    "); check why the key changed, then run: salam update"
+            )
+            ret
+        end
+        out.status = SIG_OK
+        out.signer = name
+        out.key = pubr.key
+        out.signature = sig
+        out.signed_commit = scommit
+        out.trusted = true
+        ret
+    end
+    if str.Len(lock.signature) == 0:
+        out.status = SIG_NONE
+        ret
+    end
+    if not verify_text(
+        lock.signer_key, lock.signature, sign_message(mod, version, lock.signed_commit, sum)
+    ):
+        bad(
+            out,
+            "the signature recorded in salam.lock does not match this copy of " + mod + " " +
+                version
+        )
+        ret
+    end
+    if str.Len(commit) > 0 and str.Len(lock.signed_commit) > 0 and not str.Equals(
+        commit, lock.signed_commit
+    ):
+        bad(
+            out,
+            "signed for commit " + lock.signed_commit + " but downloaded from commit " + commit
+        )
+        ret
+    end
+    out.status = SIG_OK
+    out.signer = lock.signer
+    out.key = lock.signer_key
+    out.signature = lock.signature
+    out.signed_commit = lock.signed_commit
+    mut pubr2 := Publisher {}
+    if find_publisher(lock.signer, pubr2):
+        if not str.Equals(pubr2.key, lock.signer_key):
+            bad(
+                out,
+                "salam.lock records signer " + lock.signer + " (" + short_key(lock.signer_key) +
+                    ") but the registry lists " + short_key(pubr2.key) +
+                    "; check why the key changed, then run: salam update"
+            )
+            ret
+        end
+        out.trusted = module_allowed(pubr2, mod)
+    end
+end
+
+pub func NewSigningKey(path: str, publisher: str, pubkey &: str, why &: str): bool:
+    if os.Exists(path):
+        why = path + " already exists; it is not overwritten"
+        ret false
+    end
+    if str.Len(publisher) == 0 or str.Contains(publisher, " ") or str.Contains(publisher, "\n"):
+        why = "the publisher name must be one word"
+        ret false
+    end
+    seed := mem.AllocateZeroed(32 as u64)
+    pk := mem.AllocateZeroed(32 as u64)
+    crypto.RandomBytes(seed, 32)
+    tls.Ed25519PublicKey(seed, pk)
+    shex := hex_bytes(seed, 32)
+    pkey := KEY_PREFIX + hex_bytes(pk, 32)
+    mem.Set(seed, 0, 32 as u64)
+    mem.Free(seed)
+    mem.Free(pk)
+    if os.WriteFile(path, "\n") != 0:
+        why = "cannot write " + path
+        ret false
+    end
+    _m := fs.Chmod(path, 384)
+    body := KEY_FILE_HEAD + "\npublisher = " + publisher + "\nseed = " + shex + "\n"
+    if os.WriteFile(path, body) != 0:
+        why = "cannot write " + path
+        ret false
+    end
+    pubkey = pkey
+    ret true
+end
+
+pub func SignPackage(mod: str, version: str, keyfile: str, line &: str, why &: str): bool:
+    mut publisher := ""
+    mut shex := ""
+    if not read_key_file(keyfile, publisher, shex, why):
+        ret false
+    end
+    mut commit := ""
+    if not Fetch(mod, version, commit, why):
+        ret false
+    end
+    dir := VersionDir(mod, version)
+    sum := DirSum(dir)
+    commit = KnownCommit(mod, version)
+    if str.Len(commit) == 0:
+        why = "the commit of " + mod + " " + version +
+            " is not known; delete it from the package cache and run this again with git installed"
+        ret false
+    end
+    msg := sign_message(mod, version, commit, sum)
+    n := str.Len(msg)
+    seed := mem.AllocateZeroed(32 as u64)
+    pk := mem.AllocateZeroed(32 as u64)
+    sb := mem.AllocateZeroed(64 as u64)
+    mb := mem.AllocateZeroed((n + 1) as u64)
+    hex_into(shex, seed, 32)
+    mem.Copy(mb, msg as void*, n as u64)
+    tls.Ed25519PublicKey(seed, pk)
+    tls.Ed25519Sign(seed, mb, n, sb)
+    sighex := KEY_PREFIX + hex_bytes(sb, 64)
+    pkey := KEY_PREFIX + hex_bytes(pk, 32)
+    mem.Set(seed, 0, 32 as u64)
+    mem.Free(seed)
+    mem.Free(pk)
+    mem.Free(sb)
+    mem.Free(mb)
+    if not verify_text(pkey, sighex, msg):
+        why = "the new signature does not verify; the key file is damaged"
+        ret false
+    end
+    line = mod + "@" + version + " " + publisher + " " + commit + " " + sighex
+    ret true
+end

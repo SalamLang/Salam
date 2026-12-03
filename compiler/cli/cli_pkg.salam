@@ -26,6 +26,28 @@ func pkg_fail(why: str): int:
     ret 1
 end
 
+func pkg_begin(opt &: dr.Dr):
+    pm.SetRequireSignatures(opt.require_signatures)
+    pm.ClearUnsignedNotes()
+end
+
+func pkg_end(rc: int): int:
+    notes := pm.UnsignedNotes()
+    repeat notes.Len() in i:
+        parts := str.Split(notes.Get(i), " ")
+        defer parts.Free()
+        io.EPrintln(
+            co.Format2(
+                i18.Tr("warning: %s %s is not signed; nothing verifies who published it"),
+                co.ArgStr(parts.Get(0)),
+                co.ArgStr(parts.Get(1))
+            )
+        )
+    end
+    pm.ClearUnsignedNotes()
+    ret rc
+end
+
 func pkg_split_version(arg: str, mod &: str, ver &: str):
     at_pos := str.LastIndex(arg, "@")
     if at_pos > 0:
@@ -436,6 +458,54 @@ func pkg_audit_cmd(): int:
                 bad++
             end
         end
+        if os.IsDir(dir):
+            mut commit3 := l.commit
+            if str.Len(commit3) == 0:
+                commit3 = pm.KnownCommit(l.path, l.version)
+            end
+            mut sr := pm.SigResult {}
+            pm.CheckSignature(l.path, l.version, commit3, pm.DirSum(dir), l, true, sr)
+            if sr.status == pm.SIG_BAD:
+                println co.Format3(
+                    i18.Tr("audit: %s %s has a signature that does not verify: %s"),
+                    co.ArgStr(l.path),
+                    co.ArgStr(l.version),
+                    co.ArgStr(sr.note)
+                )
+                bad++
+            else sr.status == pm.SIG_OK and sr.trusted:
+                println co.Format3(
+                    i18.Tr("audit: %s %s is signed by %s, a publisher listed in the Salam registry"),
+                    co.ArgStr(l.path),
+                    co.ArgStr(l.version),
+                    co.ArgStr(sr.signer)
+                )
+            else sr.status == pm.SIG_OK:
+                println co.Format3(
+                    i18.Tr(
+                        "audit: %s %s is signed by %s, but the registry does not list this key for it; the key is only pinned by salam.lock"
+                    ),
+                    co.ArgStr(l.path),
+                    co.ArgStr(l.version),
+                    co.ArgStr(sr.signer)
+                )
+                warn++
+            else pm.RequireSignatures(root):
+                println co.Format2(
+                    i18.Tr("audit: %s %s is not signed and signatures are required"),
+                    co.ArgStr(l.path),
+                    co.ArgStr(l.version)
+                )
+                bad++
+            else:
+                println co.Format2(
+                    i18.Tr("audit: %s %s is not signed; nothing verifies who published it"),
+                    co.ArgStr(l.path),
+                    co.ArgStr(l.version)
+                )
+                warn++
+            end
+        end
         published := pm.PublishedSum(l.path, l.version)
         if str.Len(published) == 0:
             println co.Format2(
@@ -469,9 +539,70 @@ func pkg_audit_cmd(): int:
     ret problems > 0 ? 1 : 0
 end
 
+func pkg_keygen_cmd(opt &: dr.Dr): int:
+    if opt.inputs.Len() != 2:
+        io.EPrintln(
+            i18.Tr(
+                "salam: 'deps keygen' needs a publisher name, for example: salam deps keygen alice --key=alice.key"
+            )
+        )
+        ret 2
+    end
+    name := opt.inputs.Get(1)
+    mut path := opt.key_file
+    if str.Len(path) == 0:
+        path = name + ".key"
+    end
+    mut pubkey := ""
+    mut why := ""
+    if not pm.NewSigningKey(path, name, pubkey, why):
+        ret pkg_fail(why)
+    end
+    println co.Format1(i18.Tr("wrote the private signing key to %s; keep it secret and out of Git"), co.ArgStr(path))
+    println i18.Tr("add this to registry/index.toml in a pull request:")
+    println ""
+    println "[[publisher]]"
+    println "name = \"" + name + "\""
+    println "key = \"" + pubkey + "\""
+    println "modules = [\"github.com/" + name + "/\"]"
+    ret 0
+end
+
+func pkg_sign_cmd(opt &: dr.Dr): int:
+    if opt.inputs.Len() != 2 or str.Len(opt.key_file) == 0:
+        io.EPrintln(
+            i18.Tr(
+                "salam: 'deps sign' needs a package and a key, for example: salam deps sign github.com/owner/repo@v1.2.0 --key=alice.key"
+            )
+        )
+        ret 2
+    end
+    mut mod := ""
+    mut ver := ""
+    pkg_split_version(opt.inputs.Get(1), mod, ver)
+    if str.Len(ver) == 0:
+        io.EPrintln(i18.Tr("salam: 'deps sign' needs an exact version, like github.com/owner/repo@v1.2.0"))
+        ret 2
+    end
+    mut line := ""
+    mut why := ""
+    if not pm.SignPackage(pm.ModuleOf(mod), ver, opt.key_file, line, why):
+        ret pkg_fail(why)
+    end
+    io.EPrintln(i18.Tr("signed; add this line to registry/sigs.txt in a pull request:"))
+    println line
+    ret 0
+end
+
 func pkg_deps_cmd(opt &: dr.Dr): int:
     if str.Equals(opt.input, "audit"):
         ret pkg_audit_cmd()
+    end
+    if str.Equals(opt.input, "keygen"):
+        ret pkg_keygen_cmd(opt)
+    end
+    if str.Equals(opt.input, "sign"):
+        ret pkg_sign_cmd(opt)
     end
     if str.Equals(opt.input, "sums"):
         sroot := pkg_project_root()

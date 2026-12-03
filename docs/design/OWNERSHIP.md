@@ -119,7 +119,7 @@ positive count at zero on `std/` and `compiler/`:
 | E176        | a call that returns a new heap string is a bare statement, so the result is dropped   | on, warn, error            |
 | E250        | a local holds a struct whose fresh heap string field is never freed or handed on      | on, warn, error            |
 | W343        | an owned struct field is overwritten without freeing on some paths only               | on, warn, error (warning)  |
-| W343 / E344 | a local owns heap memory that is not freed, returned or handed on along some path     | on, warn, error / explicit `--ownership=error` |
+| W344 / E345 | a local owns heap memory that is not freed, returned or handed on along some path     | on, warn, error / see text |
 
 E176 covers user code only (not `std/`). `input`, `trim`, `upper`, `lower`,
 `repeat`, `substr` and `concat` count as returning a new string, so

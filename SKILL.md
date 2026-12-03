@@ -1286,8 +1286,8 @@ another package `deep_copy()` refuses, so give the struct its own
 call on a parameter whose type is a type parameter (or on the element of a
 `Vector<T>` parameter) is checked against the bound: a method the bound does
 not declare is E017, and a method called on a parameter with no bound at all is
-warning W341 (it only works for the types that happen to have it; declare
-`<T: Interface>`). Other uses of `T` are still checked when an instance is made.
+error E341 (an unbounded `T` has no methods; declare an interface with the
+method and write `<T: Interface>`). Other uses of `T` are still checked when an instance is made.
 
 **One interface can `use` another** - the same keyword structs embed with
 (Persian `شامل`). The base's methods, defaults included, become part of the

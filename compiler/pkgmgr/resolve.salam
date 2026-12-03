@@ -129,7 +129,12 @@ func require_from(
 end
 
 func write_lock(
-    root: str, mods &: Vector<str>, vers &: Vector<str>, commits &: Vector<str>, sums &: Vector<str>
+    root: str,
+    mods &: Vector<str>,
+    vers &: Vector<str>,
+    commits &: Vector<str>,
+    sums &: Vector<str>,
+    sigs &: Vector<SigResult>
 ): bool:
     mut order := Vector {} as Vector<str>
     defer order.Free()
@@ -150,6 +155,13 @@ func write_lock(
             lines.Push("commit = \"" + commits.Get(k) + "\"")
         end
         lines.Push("sum = \"" + sums.Get(k) + "\"")
+        sg := sigs.Get(k)
+        if sg.status == SIG_OK:
+            lines.Push("signer = \"" + sg.signer + "\"")
+            lines.Push("signer_key = \"" + sg.key + "\"")
+            lines.Push("signature = \"" + sg.signature + "\"")
+            lines.Push("signed_commit = \"" + sg.signed_commit + "\"")
+        end
     end
     ret write_lines(pth.PathJoin(root, LOCK_FILE), lines)
 end
@@ -296,6 +308,8 @@ pub func Resolve(root: str, why &: str): bool:
     end
     mut sums := Vector {} as Vector<str>
     defer sums.Free()
+    mut sigs := Vector {} as Vector<SigResult>
+    defer sigs.Free()
     repeat mods.Len() in m:
         mod := mods.Get(m)
         ver := vers.Get(m)
@@ -315,8 +329,30 @@ pub func Resolve(root: str, why &: str): bool:
             ret false
         end
         sums.Push(dsum)
+        mut lockdep := Dep {}
+        repeat old.Len() in sj:
+            so := old.Get(sj)
+            if str.Equals(so.path, mod) and str.Equals(so.version, ver):
+                lockdep = so
+            end
+        end
+        mut sr := SigResult {}
+        CheckSignature(mod, ver, commit, dsum, lockdep, false, sr)
+        if sr.status == SIG_BAD:
+            why = mod + " " + ver + ": " + sr.note
+            ret false
+        end
+        if sr.status == SIG_NONE:
+            if RequireSignatures(root):
+                why = mod + " " + ver +
+                    " is not signed and signatures are required (--require-signatures or [build] require-signatures)"
+                ret false
+            end
+            NoteUnsigned(mod, ver)
+        end
+        sigs.Push(sr)
     end
-    if not write_lock(root, mods, vers, commits, sums):
+    if not write_lock(root, mods, vers, commits, sums, sigs):
         why = "cannot write " + pth.PathJoin(root, LOCK_FILE)
         ret false
     end
@@ -354,6 +390,24 @@ pub func Sync(root: str, fetched &: int, why &: str): bool:
             if not CheckAndRecordSum(d.path, d.version, got, why):
                 ret false
             end
+        end
+        mut commit2 := d.commit
+        if str.Len(commit2) == 0:
+            commit2 = KnownCommit(d.path, d.version)
+        end
+        mut sr := SigResult {}
+        CheckSignature(d.path, d.version, commit2, DirSum(dir), d, true, sr)
+        if sr.status == SIG_BAD:
+            why = d.path + " " + d.version + ": " + sr.note
+            ret false
+        end
+        if sr.status == SIG_NONE:
+            if RequireSignatures(root):
+                why = d.path + " " + d.version +
+                    " is not signed and signatures are required (--require-signatures or [build] require-signatures)"
+                ret false
+            end
+            NoteUnsigned(d.path, d.version)
         end
     end
     ret true

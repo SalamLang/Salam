@@ -197,6 +197,57 @@ func cg_div_guard(g &: Cg, a &: at.Ast, op: int, lts: str, b: int, eb: str): str
     ret "((" + cg_ctype(bn.type_str) + ")SALAM_NZ(" + eb + ", " + (is_mod ? "1" : "0") + "))"
 end
 
+func cg_loc_arg(a &: at.Ast, nid: int): str:
+    l := cg_loc_lit(a, nid)
+    if str.Len(l) == 0:
+        ret "0"
+    end
+    ret l
+end
+
+func cg_ovf_ts(g &: Cg, ts: str): bool:
+    ret g.safe and not g.ovf_off and not co.NoOvf() and cg_is_int_typestr(ts) and
+        not cg_is_unsigned_typestr(ts)
+end
+
+func cg_ovf_name(op: int): str:
+    if op == tok.TK_PLUS:
+        ret "add"
+    end
+    if op == tok.TK_MINUS:
+        ret "sub"
+    end
+    if op == tok.TK_STAR:
+        ret "mul"
+    end
+    if op == tok.TK_SLASH:
+        ret "div"
+    end
+    if op == tok.TK_PERCENT:
+        ret "mod"
+    end
+    ret ""
+end
+
+func cg_ovf_call(a &: at.Ast, n: int, ts: str, nm: str, ea: str, eb: str): str:
+    bits := co.I64Toa(cg_int_ts_bits(ts) as i64)
+    if str.Len(eb) > 0:
+        ret "salam_o" + nm + bits + "((" + cg_ctype(ts) + ")(" + ea + "), (" + cg_ctype(ts) + ")(" +
+            eb + "), " + cg_loc_arg(a, n) + ")"
+    end
+    ret "salam_o" + nm + bits + "((" + cg_ctype(ts) + ")(" + ea + "), " + cg_loc_arg(a, n) + ")"
+end
+
+func cg_ovf_div_needed(a &: at.Ast, b: int): bool:
+    if b != 0:
+        bn := at.Get(a, b)
+        if bn.kind == at.AST_LITERAL and bn.op == tok.TK_INT and bn.value_int != (-1) as u64:
+            ret false
+        end
+    end
+    ret true
+end
+
 func cg_sdiv_bits(a &: at.Ast, op: int, ts: str, b: int): int:
     is_div := op == tok.TK_SLASH or op == tok.TK_SLASH_EQ
     is_mod := op == tok.TK_PERCENT or op == tok.TK_PERCENT_EQ
@@ -227,6 +278,15 @@ func cg_sdiv_assign(g &: Cg, a &: at.Ast, n: int, ea: str, eb: str): str:
     nn := at.Get(a, n)
     lts := at.Get(a, nn.a).type_str
     cts := cg_common_int_typestr(lts, at.Get(a, nn.b).type_str)
+    bop := cg_compound_base(nn.op)
+    if cg_ovf_ts(g, cts) and str.Len(cg_ovf_name(bop)) > 0 and
+        (bop != tok.TK_SLASH and bop != tok.TK_PERCENT or cg_ovf_div_needed(a, nn.b)):
+        g.tmpn++
+        op2 := "__ov" + g.tmpn
+        lct2 := cg_ctype(lts)
+        ret "({ " + lct2 + " *" + op2 + " = &(" + ea + "); *" + op2 + " = (" + lct2 + ")" +
+            cg_ovf_call(a, n, cts, cg_ovf_name(bop), "*" + op2, eb) + "; })"
+    end
     bits := cg_sdiv_bits(a, nn.op, cts, nn.b)
     if bits == 0:
         ret ""
@@ -1572,6 +1632,12 @@ func cg_expr(g &: Cg, s &: sm.Sema, a &: at.Ast, n: int): str:
             if cg_op_is_cmp(nn.op):
                 ret "((" + cty + ")(" + eaq + ") " + cg_op(nn.op) + " (" + cty + ")(" + ebq + "))"
             end
+            if cg_ovf_ts(g, cts) and str.Len(cg_ovf_name(nn.op)) > 0 and
+                (nn.op != tok.TK_SLASH and nn.op != tok.TK_PERCENT or cg_ovf_div_needed(a, nn.b)):
+                ret "((" + cty + ")" + cg_ovf_call(
+                    a, n, cts, cg_ovf_name(nn.op), eaq, cg_div_guard(g, a, nn.op, an.type_str, nn.b, ebq)
+                ) + ")"
+            end
             dbits := cg_sdiv_bits(a, nn.op, cts, nn.b)
             if dbits != 0:
                 ret "((" + cty + ")" + cg_sdiv_call(
@@ -1638,6 +1704,12 @@ func cg_expr(g &: Cg, s &: sm.Sema, a &: at.Ast, n: int): str:
                 g, s, a, nn.a
             ) + "))"
         end
+        if nn.op == tok.TK_MINUS and nn.a != 0 and cg_ovf_ts(g, at.Get(a, nn.a).type_str) and
+            not (at.KindOf(a, nn.a) == at.AST_LITERAL):
+            ret "((" + cg_ctype(at.Get(a, nn.a).type_str) + ")" + cg_ovf_call(
+                a, n, at.Get(a, nn.a).type_str, "neg", cg_expr(g, s, a, nn.a), ""
+            ) + ")"
+        end
         if (nn.op == tok.TK_MINUS or nn.op == tok.TK_TILDE) and nn.a != 0 and cg_is_int_typestr(
             at.Get(a, nn.a).type_str
         ):
@@ -1658,6 +1730,20 @@ func cg_expr(g &: Cg, s &: sm.Sema, a &: at.Ast, n: int): str:
         end
         opc := nn.op == tok.TK_PLUS_PLUS ? "++" : "--"
         operand := cg_expr(g, s, a, nn.a)
+        if nn.a != 0 and cg_ovf_ts(g, at.Get(a, nn.a).type_str):
+            ots := at.Get(a, nn.a).type_str
+            g.tmpn++
+            ovp := "__oi" + g.tmpn
+            ovo := "__oo" + g.tmpn
+            oct := cg_ctype(ots)
+            ovc := cg_ovf_call(a, n, ots, nn.op == tok.TK_PLUS_PLUS ? "add" : "sub", ovo, "1")
+            if nn.is_prefix:
+                ret "({ " + oct + " *" + ovp + " = &(" + operand + "); " + oct + " " + ovo + " = *" +
+                    ovp + "; *" + ovp + " = " + ovc + "; })"
+            end
+            ret "({ " + oct + " *" + ovp + " = &(" + operand + "); " + oct + " " + ovo + " = *" +
+                ovp + "; *" + ovp + " = " + ovc + "; " + ovo + "; })"
+        end
         if nn.is_prefix:
             ret "(" + opc + operand + ")"
         end

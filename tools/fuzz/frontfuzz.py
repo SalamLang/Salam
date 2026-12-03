@@ -3,6 +3,7 @@ import argparse
 import concurrent.futures
 import os
 import random
+import re
 import resource
 import shutil
 import subprocess
@@ -17,6 +18,9 @@ TOKENS = [
     "َ", "۱", "؛", "“", "”", "\u0000", "\xff", "\U0001f600",
     "x := ", "ret ", "println ", "as ", "=>", "?", "??", "<", ">", "&&", ";",
 ]
+
+
+SNIPPET = re.compile(rb"^\s*(\d+\s*)?\|")
 
 
 def mutate(rng, data):
@@ -57,7 +61,8 @@ def classify(rc, out, timed_out):
         return "CRASH"
     if rc not in (0, 1):
         return "BADEXIT"
-    low = out.lower()
+    lines = [ln for ln in out.lower().split(b"\n") if not SNIPPET.match(ln)]
+    low = b"\n".join(lines)
     for word in (b"internal error", b"panic:", b"segmentation fault", b"assertion failed", b"stack overflow"):
         if word in low:
             return "ICE"

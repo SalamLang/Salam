@@ -1399,6 +1399,7 @@ not the libraries.
   `aws.S3GetBytes`, `Message.data`).
 - Overflow helpers in `math` (no optional types): `CheckedAdd(a, b, out)` returns `false` instead of overflowing and sets `out` only when the result fits (`CheckedSub`, `CheckedMul` likewise); `WrappingAdd/Sub/Mul` wrap; `SaturatingAdd/Sub/Mul` clamp to the `i64` range.
 - A runtime panic in a development build names the place: `salam: array index 5 out of bounds [0,3) at main.salam:7`, `runtime error: division by zero at main.salam:4`, `salam panic: Vector.pop: empty at main.salam:6`, `salam panic: no match arm matched at main.salam:5`. The path is relative to the folder you run in. A `--release` build keeps the short messages.
+- Signed integer overflow traps in a development build: `+ - *`, unary `-`, `++ --`, the compound assignments, and `/ %` of the minimum value by -1 on `i8 i16 i32 i64` (and `size`) stop the program with `runtime error: signed integer overflow in addition at main.salam:4` (also subtraction, multiplication, negation, division, modulo; exit code 1). Unsigned types and explicit casts (`x as i32`) keep wrapping, so hashes and generators use `u32`/`u64` or `math.WrappingAdd/Sub/Mul`; `math.CheckedAdd/Sub/Mul` and `Saturating*` test or clamp. A `--release` build emits no checks and wraps. The C, LLVM, native, vm and tree backends trap; the JS backend still wraps.
 - Almost nothing panics. Failure is an empty string, `0`, `-1`, `false`, an
   empty vector, a `0x0` matrix or an `err &:` out-parameter, so check the
   result: a missing file, an unknown JSON key and a server that refused a
@@ -3379,6 +3380,9 @@ salam remove github.com/owner/repo
 salam deps                                  # after a clone: download what salam.lock lists, verify sums
 salam deps sums                             # module@version sum lines for registry/sums.txt
 salam deps audit                            # re-check the lock against disk and the registry list; exit 1 on a problem
+salam deps keygen alice --key=alice.key     # make a publisher signing key, print its registry entry
+salam deps sign github.com/alice/t@v1.0.0 --key=alice.key   # print the registry/sigs.txt line
+salam add pkg --require-signatures          # unsigned packages become errors (or [build] require-signatures = true)
 salam search words                          # std library + registry/index.toml
 salam test                                  # runs every *_test.salam and *.test.salam (parallel)
 salam test --bench                          # runs bench_ functions (Persian: محک) and prints ns/op

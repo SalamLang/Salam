@@ -536,6 +536,9 @@ function __stPaint(t) {
     p,
     w,
     at,
+    toks,
+    sz,
+    x,
     a;
   col = __stColor(t, 0);
   if (col) {
@@ -564,11 +567,39 @@ function __stPaint(t) {
     }
     m = "linear-gradient";
   } else if (c.n === "radial") {
-    w = __stK[__stKey(parts[0])];
+    toks = parts.length ? parts[0].replace(/^"([^"]*)"$/, "$1").split(" ") : [];
+    w = __stK[__stKey(toks[0] || "")];
     head = "ellipse";
+    sz = null;
     if (w === "circle" || w === "ellipse") {
       head = w;
       from = 1;
+      sz = toks.slice(1);
+    }
+    if ((!sz || !sz.length) && parts.length > from) {
+      toks = parts[from].replace(/^"([^"]*)"$/, "$1").split(" ");
+      for (i = 0; i < toks.length; i++) {
+        if (__stLen(toks[i], false, true) === null) {
+          break;
+        }
+      }
+      if (i === toks.length && toks.length <= 2) {
+        sz = toks;
+        from++;
+      }
+    }
+    if (sz && sz.length) {
+      if (sz.length !== (head === "circle" ? 1 : 2)) {
+        return null;
+      }
+      for (i = 0; i < sz.length; i++) {
+        x = __stLen(sz[i], false, true);
+        if (x === null) {
+          return null;
+        }
+        sz[i] = x;
+      }
+      head += " " + sz.join(" ");
     }
     m = "radial-gradient";
   } else if (c.n === "conic") {
@@ -789,11 +820,22 @@ function __stCss(prop, text) {
       if (!x) {
         return null;
       }
+      if (d.n === "mask image" && __stColor(parts[i], 0)) {
+        return null;
+      }
       if (i === parts.length - 1 && __stColor(parts[i], 0)) {
         css = __stColor(parts[i], 0);
       } else {
         out.push(x);
       }
+    }
+    if (d.n === "mask image") {
+      return (
+        "-webkit-mask-image:" +
+        out.join(",") +
+        ";mask-image:" +
+        out.join(",")
+      );
     }
     return (
       "background-color:" +

@@ -110,14 +110,14 @@ StringLit  ::= '"' { char | Escape } '"'
              | "`" { any except "`" } "`"         (* raw string, no escapes *)
 Escape     ::= "\n" | "\t" | "\r" | "\0" | "\a" | "\b" | "\f" | "\v"
              | "\\" | "\'" | '\"' | "\e" | "\x" Hex Hex | "\u" Hex{4} | "\U" Hex{8}
-             | "\u{" Hex{1,6} "}"                (* strings only *)
+             | "\u{" Hex{1,6} "}"                (* char literals: up to 7F *)
 Interp     ::= "${{" Expr "}}"                    (* inside "..." and "«...»" strings *)
 ```
 
 - An integer literal has type `i32` when it fits, and `i64` when it does not (`3000000000` is an `i64`). Other widths are chosen with `as`, or by the expected type: a literal or constant expression that fits is typed from a parameter, a struct field, an array element, an assignment target or a declared return type (`P { a = 7 }` with a `u8` field, a lambda whose `func() i64` return type is expected). A variable is never narrowed silently. A numeric literal with no digit after its base prefix, an invalid digit, or a trailing or doubled `_` is an error.
 - Persian and Arabic-Indic digits are accepted in numbers and may be mixed with ASCII digits. The decimal point is always `.`.
 - A `"` string stops at the end of the line. Strings are byte strings: `len` counts bytes. A `"..."` or `«...»` string may hold `${{ expr }}` holes (section 7.4); the other literal forms do not.
-- An unknown escape is error E260. `\x` needs 2 hex digits, `\u` 4 and `\U` 8, and surrogates and values above 10FFFF are rejected. `\e` is the ESC byte (27). `\u{...}` takes 1 to 6 hex digits and a closing brace and is valid in strings only.
+- An unknown escape is error E260. `\x` needs 2 hex digits, `\u` 4 and `\U` 8, and surrogates and values above 10FFFF are rejected. `\e` is the ESC byte (27). `\u{...}` takes 1 to 6 hex digits and a closing brace and is valid in strings, and in char literals when the value is at most 7F.
 - A `CharLit` holds one byte. A Unicode character is written `u'ب'`.
 - Numbers may carry a unit suffix or a `%` and `#rrggbb` colours exist, but those belong to the `page:` language.
 
@@ -321,7 +321,7 @@ InputExpr   ::= INPUT Expr
 - `a[lo:hi]` on a `str` or a `Vector<T>` makes a new value (a copy; a `str` slice counts bytes, like `Substr`). On an array or a `T[]` it is a view. A bound outside `0..len`, or a start above the end, is E168 for literals and a runtime stop otherwise.
 - `size(T)` is the size of a type and `len(x)` the length of a string, array or container (Persian `اندازه(...)`, `طول(...)`).
 - A call may have a newline after `(`, after each `,` and before `)`.
-- A named argument `name = value` fills the parameter of that name of a function or method declared with `func`; it may skip a parameter that has a literal default. Positional arguments come first. Errors E330 to E336 cover an unknown name, a repeated argument, too many positional arguments, a positional argument after a named one, an unsupported callee, a missing required parameter and a skipped default that is not a literal.
+- A named argument `name = value` fills the parameter of that name of a function or method declared with `func`, or of a lambda held in an immutable variable; it may skip a parameter that has a literal default. Positional arguments come first. Errors E330 to E336 cover an unknown name, a repeated argument, too many positional arguments, a positional argument after a named one, an unsupported callee, a missing required parameter and a skipped default that is not a literal.
 - An `if` expression has the value of the first branch whose condition is true; the final `else:` is required and every branch must have the same type (E021). It is the ternary `c ? a : b` written with words, may span several lines, and `else cond:` adds more branches.
 
 ### 7.2 Operator precedence and associativity
@@ -366,7 +366,7 @@ Operands of `and`, `or` and `not` must be `bool`, conditions must be `bool` (no 
 
 ### 7.4 String interpolation
 
-`"n=${{n}}"` is `("n=" + (n))`: the text between `${{` and `}}` is an expression, lexed and parsed like any other, and the string becomes a `+` chain, exactly like a ```text block hole.`$${{` is the literal characters `${{`. A hole must close on its own line and may not be empty. Section 2.6 lists which literal forms interpolate.
+`"n=${{n}}"` is `("n=" + (n))`: the text between `${{` and `}}` is an expression, lexed and parsed like any other, and the string becomes a `+` chain, exactly like a ```text block hole.`$${{` is the literal characters `${{`. A hole must close on its own line and may not be empty. `"""`strings interpolate too; backtick raw strings and`u"..."` do not. Section 2.6 lists which literal forms interpolate.
 
 ## 8. Known quirks
 

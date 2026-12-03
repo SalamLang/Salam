@@ -19,12 +19,18 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Changed
 
+- Named arguments work for a lambda held in an immutable variable (`area(h = 3, w = 4)`). A function-typed parameter still has no names (E334).
+- `"""` strings take `${{ expr }}` holes like `"..."` strings, and `\u{...}` is accepted in char literals up to `\u{7F}`. The messages for an unterminated or empty `${{` hole are now the same in every compiler stage, so the Persian text also shows when the compiler is built from the seed.
+- `salam translate` keeps the `go` statement and `fallthrough` (Persian `برو` and `عبور`) instead of transliterating them, and a Persian `پرتاب خطا` followed by `،` is read as the keyword.
+
 - A file with more than 100 errors (or 100 warnings) prints the first 100 and then one line saying the rest are not shown. The exit code and `--diag-format` output are unchanged. Reporting 16000 errors in one file took about 7 seconds, because every report re-read the source from its first line; it now takes under half a second.
 - A top-level `if` (conditional compilation) and a statement `if` share one parser, so a missing `end` gives the same "missing 'end'" message and `elif` gets the same "write 'else'" hint in both.
 - The soft words `go`, `spawn`, `use`, `operator`, `Self` and `throws`, and the link kinds, are read in the file's own language: `go` in an English file and `برو` in a Persian one. A foreign spelling used to be accepted by the parser in either file; it is now an ordinary name there, so it ends in the usual "words next to each other are read as one name" error.
 - After a syntax error inside a function, the compiler no longer piles on the errors that error causes: unused variable and parameter (E059, E062), a missing final `ret` (E071), unreachable or no-effect statements (E070, E110), mixed array elements (E056) and unknown names (E001) are not reported for that function, and unused functions and imports (E066) are not reported while a syntax error is open. Other functions are still checked in full, so a real error elsewhere still shows.
 
 ### Behaviour changes
+
+- A `"""` string holding `${{` now interpolates; write `$${{` to keep the characters. No such string existed in the repository.
 
 - A `switch` arm that can reach the next arm without ending in `break`, `ret`, `continue` or `throw` is an error (E339, Persian message with `عبور`): running on into the next arm must be written with `fallthrough` (`عبور`), alone on the last line of the arm. An empty arm that only stacks labels is the same case; write `1, 2:`. `salam check --fix` adds `fallthrough`, which keeps the program exactly as it behaved. `--lint=no-fallthrough` and `lint-no-fallthrough` are accepted and do nothing (the rule is always on); `match` is unchanged. Migrating the repository also found two missing `break`s in the switch-lint fixer, which wrote `>` for `<` and `<=` (#4610).
 - `else if cond:` is an error (E424, Persian `وگرنه اگر شرط:`): a chain of conditions is written `else cond:`, one keyword for the job. The fix-it removes the `if`, and `salam check --fix` applies it. `else cond:`, `else:` and chains inside an if expression are unchanged. The repository itself, its docs, books and lessons now use `else cond:` everywhere. (#4581)

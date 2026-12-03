@@ -281,9 +281,10 @@ On the day phase 1 landed, `on` reported nothing across `compiler/`, every
 
 ### Leaks the compiler cannot free (W344, E345)
 
-The automatic frees below (phases 2 and 4) cover a local only when every use
-of it is a read. A local that is handed on along some paths and simply dropped
-along others used to leak in silence. A separate pass,
+The automatic frees below (phases 2 and 4) cover a local when every use of it
+is a read, and with a drop flag when the other uses hand it on as a whole
+statement. A local the rewrites cannot cover used to leak in silence. A
+separate pass,
 `compiler/semantic/sema_ownleak.salam`, now runs after those rewrites and
 reports what is left:
 
@@ -640,6 +641,31 @@ Code that already frees by hand keeps working unchanged: a hand-written
 twice. The drop frees what `free()` frees (the buffer, not the elements). C
 frees the header fields directly and LLVM loads them through the local's
 address. JS and the interpreter see a bare read.
+
+### Drop flags for locals handed on along some paths
+
+A non-`mut` string or a container that is returned, stored, freed by hand or
+passed to a keeper along some paths, and only read along the rest, gets a
+flag instead of being left alone:
+
+```salam
+v := str.Trim(raw)
+mut __own12 := true
+defer if __own12: free(v) end
+if str.StartsWith(v, "v"):
+    ret str.Substr(v, 1, str.Len(v) - 1)
+end
+__own12 = false
+ret v
+```
+
+The flag is cleared right before each statement that hands the value on, so
+the deferred free only runs on paths where the local still owns it. Clearing
+before the statement is the safe side: a statement that only hands it on
+under a condition leaks on the other branch, it never frees twice. A local is
+left alone when a hand-off sits inside a lambda, a `match` arm, a
+reassignment or a write through an index or field, when the name is declared
+twice in the function, and for split results and lambdas.
 
 `b := a` on an owned container is not a move yet. Phase 1 already reports the
 dangerous consequences of the shared buffer (E139, W144). Making it a hard

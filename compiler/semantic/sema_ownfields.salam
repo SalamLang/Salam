@@ -30,6 +30,7 @@ const OF_ENTRY := 4
 const OF_ESC := 8
 const OF_LEAKED := 16
 const OF_CLEAN := 32
+const OF_MSUM_W := 4096
 
 mut g_of_depth := 0
 
@@ -37,6 +38,7 @@ struct OfFlow:
     pub names: Vector<str> = Vector {}
     pub fields: Vector<str> = Vector {}
     pub keys: Vector<str> = Vector {}
+    pub lsite: Vector<int> = Vector {}
     pub nslot: int = 0
     pub report: bool = false
     pub has_this: bool = false
@@ -470,6 +472,24 @@ func of_lineage(bits: int): int:
     ret bits & (OF_LEAKED | OF_CLEAN)
 end
 
+func of_released(bits: int): int:
+    mut lin := of_lineage(bits)
+    if (bits & OF_ENTRY) != 0:
+        lin |= OF_CLEAN
+    end
+    ret lin
+end
+
+func of_note_leak(a &: at.Ast, f &: OfFlow, i: int, node: int):
+    if i >= f.lsite.Len():
+        ret
+    end
+    cur := f.lsite.Get(i)
+    if cur == 0 or at.At(a, node).begin_index < at.At(a, cur).begin_index:
+        f.lsite.Set(i, node)
+    end
+end
+
 func of_label(s &: Sema, a &: at.Ast, nid: int, text: str):
     if nid == 0:
         ret
@@ -500,6 +520,29 @@ func of_mentions(a &: at.Ast, nid: int, name: str): bool:
     ret refs.Len() > 0
 end
 
+func of_line_indent(s &: Sema, a &: at.Ast, nid: int, out &: str): bool:
+    n := at.Get(a, nid)
+    if str.Len(n.src_file) > 0 and not str.Equals(n.src_file, s.file):
+        ret false
+    end
+    text := os.ReadFile(s.file)
+    defer mem.Free(text as void*)
+    b := n.begin_index as int
+    if b <= 0 or b > str.Len(text):
+        ret false
+    end
+    mut k := b
+    until k > 0 and co.ByteAt(text, k - 1) != 10:
+        c := co.ByteAt(text, k - 1)
+        if c != 32 and c != 9:
+            ret false
+        end
+        k--
+    end
+    out = str.Substr(text, k, b - k)
+    ret true
+end
+
 func of_free_fix(s &: Sema, a &: at.Ast, st: int, lhs: int):
     base := at.At(a, lhs).a
     if base == 0 or not of_mem_alias(s):
@@ -515,10 +558,9 @@ func of_free_fix(s &: Sema, a &: at.Ast, st: int, lhs: int):
     if of_mentions(a, at.At(a, st).b, root):
         ret
     end
-    col := at.At(a, st).begin_col as int
     mut indent := ""
-    repeat col > 1 ? col - 1 : 0:
-        indent += " "
+    if not of_line_indent(s, a, st, indent):
+        ret
     end
     mut f := fix_at(span_of(a, st))
     f.length = 0
@@ -618,7 +660,7 @@ end
 func of_overwrite(s &: Sema, a &: at.Ast, f &: OfFlow, st &: Vector<int>, i: int, node: int, cond: bool):
     old := of_slot_bits(st, i)
     if cond:
-        of_slot_set(st, i, OF_ESC | of_lineage(old), 0)
+        of_slot_set(st, i, OF_ESC | of_released(old), 0)
         ret
     end
     if f.report and (old & OF_ESC) == 0 and (old & OF_OWN) != 0:
@@ -627,24 +669,25 @@ func of_overwrite(s &: Sema, a &: at.Ast, f &: OfFlow, st &: Vector<int>, i: int
     end
     mut lin := of_lineage(old)
     if (old & OF_ENTRY) != 0:
-        if (old & (OF_NONE | OF_ESC | OF_OWN)) == 0:
-            lin = OF_LEAKED
-        else:
-            lin |= OF_LEAKED
-        end
+        lin |= OF_LEAKED
+        of_note_leak(a, f, i, node)
     end
     st.Set(i * 2, OF_OWN | lin)
     st.Set(i * 2 + 1, node)
 end
 
-func of_consume(st &: Vector<int>, i: int):
+func of_consume(st &: Vector<int>, i: int, cond: bool):
     old := of_slot_bits(st, i)
-    of_slot_set(st, i, OF_NONE | of_lineage(old), 0)
+    if cond:
+        of_slot_set(st, i, old | OF_NONE | of_released(old), 0)
+        ret
+    end
+    of_slot_set(st, i, OF_NONE | of_released(old), 0)
 end
 
 func of_escape(st &: Vector<int>, i: int):
     old := of_slot_bits(st, i)
-    of_slot_set(st, i, OF_ESC | of_lineage(old), 0)
+    of_slot_set(st, i, OF_ESC | of_released(old), 0)
 end
 
 func of_method_effect(
@@ -669,7 +712,7 @@ func of_method_effect(
         ret
     end
     if leaks and f.report and (old & OF_ESC) == 0 and (old & OF_OWN) != 0:
-        all := (eff & OF_CLEAN) == 0 and (old & (OF_NONE | OF_ENTRY)) == 0
+        all := (eff & (OF_CLEAN | OF_ENTRY)) == 0 and (old & (OF_NONE | OF_ENTRY)) == 0
         of_report(s, a, f, i, call, st.Get(i * 2 + 1), all, decl, of_msum_site(s, decl, f.keys.Get(i), f.fields.Get(i)))
     end
     mut nb := 0
@@ -683,11 +726,13 @@ func of_method_effect(
         nb |= OF_NONE
     end
     mut lin := of_lineage(old)
-    if leaks and (old & OF_ENTRY) != 0:
-        if (eff & OF_CLEAN) == 0 and (old & (OF_NONE | OF_ESC | OF_OWN)) == 0:
-            lin = OF_LEAKED
-        else:
+    if (old & OF_ENTRY) != 0:
+        if leaks:
             lin |= OF_LEAKED
+            of_note_leak(a, f, i, call)
+        end
+        if (eff & OF_CLEAN) != 0:
+            lin |= OF_CLEAN
         end
     end
     st.Set(i * 2, nb | lin)
@@ -784,7 +829,7 @@ func of_event(s &: Sema, a &: at.Ast, f &: OfFlow, st &: Vector<int>, r: int, ro
                     of_escape(st, j)
                 end
             else su_classify(s, a, f.pm, p) != SU_READ or of_stored(a, f.pm, p):
-                of_consume(st, j)
+                of_consume(st, j, cond)
             end
         end
         ret
@@ -806,7 +851,7 @@ func of_event(s &: Sema, a &: at.Ast, f &: OfFlow, st &: Vector<int>, r: int, ro
     end
     repeat f.nslot in m:
         if str.Equals(f.names.Get(m), nm):
-            of_consume(st, m)
+            of_consume(st, m, cond)
         end
     end
 end
@@ -890,12 +935,13 @@ func of_join(ins &: Vector<int>, off: int, st: Vector<int>): bool:
     mut changed := false
     repeat st.Len() / 2 in i:
         old := ins.Get(off + i * 2)
-        nb := old | st.Get(i * 2)
+        bits := st.Get(i * 2)
+        nb := old | bits
         if nb != old:
             ins.Set(off + i * 2, nb)
             changed = true
         end
-        if ins.Get(off + i * 2 + 1) == 0:
+        if (bits & OF_OWN) != 0 and (old & OF_OWN) == 0:
             ins.Set(off + i * 2 + 1, st.Get(i * 2 + 1))
         end
     end
@@ -986,6 +1032,7 @@ func of_add_slots(s &: Sema, f &: OfFlow, name: str, key: str):
             f.names.Push(name)
             f.fields.Push(part)
             f.keys.Push(key)
+            f.lsite.Push(0)
             f.nslot++
         end
     end
@@ -1011,7 +1058,15 @@ func of_flow_free(f &: OfFlow):
     f.names.Free()
     f.fields.Free()
     f.keys.Free()
+    f.lsite.Free()
     f.pm.Free()
+end
+
+func of_parts_free(parts &: Vector<str>):
+    each part in parts:
+        mem.Free(part as void*)
+    end
+    parts.Free()
 end
 
 func of_msum_key(s &: Sema, decl: int, key: str, field: str): int:
@@ -1019,23 +1074,27 @@ func of_msum_key(s &: Sema, decl: int, key: str, field: str): int:
     if str.Len(list) == 0:
         ret -1
     end
-    parts := str.Split(list, ",")
-    defer parts.Free()
+    mut parts := str.Split(list, ",")
+    mut idx := -1
     repeat parts.Len() in i:
-        if i < 32 and str.Equals(parts.Get(i), field):
-            ret decl * 32 + i
+        if idx < 0 and str.Equals(parts.Get(i), field):
+            idx = i
         end
     end
-    ret -1
+    of_parts_free(parts)
+    if idx < 0 or idx >= OF_MSUM_W:
+        ret -1
+    end
+    ret decl * OF_MSUM_W + idx
 end
 
 func of_msum_compute(s &: Sema, a &: at.Ast, decl: int, key: str):
     list := of_fields(s.own_ffields, key)
-    parts := str.Split(list, ",")
-    np := parts.Len()
-    parts.Free()
+    mut parts := str.Split(list, ",")
+    np := parts.Len() < OF_MSUM_W ? parts.Len() : OF_MSUM_W
+    of_parts_free(parts)
     repeat np in m:
-        s.own_msum.Put(decl * 32 + m, OF_ESC)
+        s.own_msum.Put(decl * OF_MSUM_W + m, OF_ESC)
     end
     body := at.At(a, decl).a
     if body == 0 or g_of_depth >= 8:
@@ -1043,7 +1102,7 @@ func of_msum_compute(s &: Sema, a &: at.Ast, decl: int, key: str):
     end
     if not of_mentions(a, body, "this"):
         repeat np in m2:
-            s.own_msum.Put(decl * 32 + m2, OF_ENTRY | OF_CLEAN)
+            s.own_msum.Put(decl * OF_MSUM_W + m2, OF_ENTRY)
         end
         ret
     end
@@ -1057,15 +1116,15 @@ func of_msum_compute(s &: Sema, a &: at.Ast, decl: int, key: str):
     if f.nslot == np:
         mut init := Vector {} as Vector<int>
         repeat f.nslot:
-            init.Push(OF_ENTRY | OF_CLEAN)
+            init.Push(OF_ENTRY)
             init.Push(0)
         end
         g_of_depth++
         mut out := of_solve(s, a, f, init)
         g_of_depth--
         repeat f.nslot in j:
-            s.own_msum.Put(decl * 32 + j, out.Get(j * 2))
-            s.own_msite.Put(decl * 32 + j, out.Get(j * 2 + 1))
+            s.own_msum.Put(decl * OF_MSUM_W + j, out.Get(j * 2))
+            s.own_msite.Put(decl * OF_MSUM_W + j, f.lsite.Get(j))
         end
         out.Free()
         init.Free()
@@ -1171,7 +1230,7 @@ func of_report_overwritten(s &: Sema, a &: at.Ast, body: int):
     end
     mut init := Vector {} as Vector<int>
     repeat f.nslot in i:
-        init.Push(str.Equals(f.names.Get(i), "this") ? OF_ENTRY | OF_CLEAN : 0)
+        init.Push(str.Equals(f.names.Get(i), "this") ? OF_ENTRY : 0)
         init.Push(0)
     end
     mut out := of_solve(s, a, f, init)

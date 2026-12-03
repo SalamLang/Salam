@@ -519,6 +519,37 @@ func sf_is_try_temp(name: str): bool:
     ) or str.StartsWith(name, "__th")
 end
 
+func sf_plus_eq_rhs(a &: at.Ast, pm &: HashMap<int, int>, r: int): bool:
+    p := su_parent(pm, r)
+    if p == 0 or at.KindOf(a, p) != at.AST_ASSIGN or at.At(a, p).b != r or at.At(a, p).op != tok.TK_PLUS_EQ:
+        ret false
+    end
+    lhs := at.At(a, p).a
+    ret lhs != 0 and str.Equals(at.At(a, lhs).type_str, "str") and str.Equals(at.At(a, r).type_str, "str")
+end
+
+func sf_discard_call(s &: Sema, a &: at.Ast, blk: int, j: int, c: int): int:
+    if c == 0 or at.KindOf(a, c) != at.AST_EXPR_STMT or str.Len(at.At(a, c).name) > 0:
+        ret c
+    end
+    e := at.At(a, c).a
+    if e == 0 or at.KindOf(a, e) != at.AST_CALL or sf_server_call(s, a, e) or not su_call_fresh(
+        s, a, e
+    ):
+        ret c
+    end
+    ts := at.At(a, e).type_str
+    if sf_cont_kind(ts) == 0 and not (str.Equals(ts, "str") and pkg_in_stdlib(s.file)):
+        ret c
+    end
+    d := ea_decl(a, co.Share("__discard" + str.FromInt(c as i64)), e, false, span_of(a, c))
+    sf_typed(a, d, ts, at.At(a, e).sema_type)
+    mut bv := at.Get(a, blk)
+    bv.list.Set(j, d)
+    at.Put(a, blk, bv)
+    ret d
+end
+
 func sf_collect(
     s &: Sema,
     a &: at.Ast,
@@ -554,10 +585,11 @@ func sf_collect(
     if k == at.AST_BLOCK and not arm:
         inlam := su_in_lambda(a, pm, nid)
         repeat at.ChildCount(a, nid) in j:
-            c := at.Child(a, nid, j)
+            mut c := at.Child(a, nid, j)
             if inlam:
                 continue
             end
+            c = sf_discard_call(s, a, nid, j, c)
             if c != 0 and at.KindOf(a, c) == at.AST_VAR_DECL and str.Equals(
                 at.At(a, c).name, "_"
             ) and at.At(a, c).a != 0 and sf_fresh_init(s, a, body, at.At(a, c).a):
@@ -1752,7 +1784,7 @@ func sf_acc_eval(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, c: 
             r2.ok = false
             continue
         end
-        cl := su_classify(s, a, pm, r)
+        cl := sf_plus_eq_rhs(a, pm, r) ? SU_READ : su_classify(s, a, pm, r)
         if cl == SU_RET:
             r2.keep = true
         else cl != SU_READ:
@@ -2444,7 +2476,7 @@ func sf_run(s &: Sema, a &: at.Ast, fnid: int, owner: int, body: int):
                 if c.use == 0:
                     c.use = r
                 end
-                cl := su_classify(s, a, pm, r)
+                cl := sf_plus_eq_rhs(a, pm, r) ? SU_READ : su_classify(s, a, pm, r)
                 if su_in_lambda(a, pm, r) or
                     not (cl == SU_READ or (c.kind != 0 and cl == SU_GROW)) or
                     sf_assigned(a, pm, r) or sf_wrapped_leaks(

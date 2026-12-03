@@ -1769,6 +1769,16 @@ func sf_elem_write(a &: at.Ast, pm &: HashMap<int, int>, r: int, kind: int): boo
     ret g != 0 and at.KindOf(a, g) == at.AST_ASSIGN and at.At(a, g).a == p
 end
 
+func sf_add_move(mvd &: Vector<int>, mvs &: Vector<int>, ci: int, st: int):
+    repeat mvd.Len() in mi:
+        if mvd.Get(mi) == ci and mvs.Get(mi) == st:
+            ret
+        end
+    end
+    mvd.Push(ci)
+    mvs.Push(st)
+end
+
 func sf_drop_ok(a &: at.Ast, c: SfCand): bool:
     init := at.At(a, c.decl).a
     if init == 0 or c.kind == 4 or c.kind == 3 or c.acc:
@@ -1785,7 +1795,7 @@ func sf_clear_flags(
     repeat mvd.Len() in i:
         ci := mvd.Get(i)
         c := cs.Get(ci)
-        if not c.ok or not c.drop or c.use == 0:
+        if not c.ok or not (c.drop or c.acc) or c.use == 0:
             continue
         end
         st := mvs.Get(i)
@@ -1864,7 +1874,16 @@ func sf_acc_assign_ok(
     ret not reads or sf_owned_expr(s, a, body, n.b, 0)
 end
 
-func sf_acc_eval(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, c: SfCand): SfCand:
+func sf_acc_eval(
+    s &: Sema,
+    a &: at.Ast,
+    pm &: HashMap<int, int>,
+    body: int,
+    c: SfCand,
+    ci: int,
+    mvd &: Vector<int>,
+    mvs &: Vector<int>
+): SfCand:
     mut r2 := c
     mut refs := Vector {} as Vector<int>
     su_collect_refs(a, body, c.name, refs)
@@ -1892,17 +1911,25 @@ func sf_acc_eval(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, c: 
         end
         mut alias_decl := 0
         mut via := false
-        if su_classify0(
-            s, a, pm, r, alias_decl, via
-        ) == SU_ALIAS or sf_wrapped_leaks(s, a, pm, body, r, 0, false):
+        c0 := su_classify0(s, a, pm, r, alias_decl, via)
+        if sf_wrapped_leaks(s, a, pm, body, r, 0, false):
             r2.ok = false
             continue
         end
-        cl := sf_plus_eq_rhs(a, pm, r) ? SU_READ : su_classify(s, a, pm, r)
-        if cl == SU_RET:
-            r2.keep = true
-        else cl != SU_READ:
-            r2.ok = false
+        mut cl := SU_KEEP
+        if c0 != SU_ALIAS:
+            cl = sf_plus_eq_rhs(a, pm, r) ? SU_READ : su_classify(s, a, pm, r)
+        end
+        if cl != SU_READ:
+            mut st := sf_move_stmt(a, pm, r)
+            if st != 0 and not sf_after_decl(a, pm, r2, st):
+                st = 0
+            end
+            if st == 0:
+                r2.ok = false
+            else:
+                sf_add_move(mvd, mvs, ci, st)
+            end
         end
     end
     refs.Free()
@@ -2582,7 +2609,7 @@ func sf_run(s &: Sema, a &: at.Ast, fnid: int, owner: int, body: int):
     repeat cs.Len() in ci:
         mut c := cs.Get(ci)
         if c.ok and c.acc:
-            c = sf_acc_eval(s, a, pm, body, c)
+            c = sf_acc_eval(s, a, pm, body, c, ci, mvd, mvs)
             cs.Set(ci, c)
         else c.ok:
             mut refs := Vector {} as Vector<int>
@@ -2608,16 +2635,7 @@ func sf_run(s &: Sema, a &: at.Ast, fnid: int, owner: int, body: int):
                     if st == 0:
                         c.ok = false
                     else:
-                        mut known := false
-                        repeat mvd.Len() in mi:
-                            if mvd.Get(mi) == ci and mvs.Get(mi) == st:
-                                known = true
-                            end
-                        end
-                        if not known:
-                            mvd.Push(ci)
-                            mvs.Push(st)
-                        end
+                        sf_add_move(mvd, mvs, ci, st)
                         moves++
                     end
                 end

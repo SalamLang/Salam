@@ -15,6 +15,7 @@ package cli
 
 import os
 import io
+import mem
 import str
 import os.process
 
@@ -211,7 +212,9 @@ func tr_safe_name_raw(targetpack: int, name: str): str:
             end
         end
         if bad:
-            out = str.Join(parts, "\u200C")
+            joined := str.Join(parts, "\u200C")
+            mem.Free(out as void*)
+            out = joined
         end
         parts.Free()
     end
@@ -2038,6 +2041,36 @@ func translate_cmd(opt &: dr.Dr): int:
     ret rc
 end
 
+func tr_stmt_start(prev_kind: int): bool:
+    ret prev_kind == tok.TK_STMT_END or prev_kind == tok.TK_COLON or prev_kind < 0
+end
+
+func tr_go_stmt(srcpack: int, toks: tok.TokenStream, i: int, n: int, prev_kind: int, names: Vector<str>): bool:
+    t := tok.StreamAt(toks, i)
+    if t.kind != tok.TK_IDENT or not tr_stmt_start(prev_kind) or tr_has(names, t.lexeme):
+        ret false
+    end
+    if not lp.IsSoftWord(srcpack, lp.SW_GO, t.lexeme):
+        ret false
+    end
+    ret tr_next_kind(toks, i, n) == tok.TK_IDENT
+end
+
+func tr_fallthrough_stmt(
+    srcpack: int, toks: tok.TokenStream, i: int, n: int, prev_kind: int, names: Vector<str>
+): bool:
+    t := tok.StreamAt(toks, i)
+    if t.kind != tok.TK_IDENT or not tr_stmt_start(prev_kind) or tr_has(names, t.lexeme):
+        ret false
+    end
+    word := srcpack == lp.LP_FA ? "عبور" : "fallthrough"
+    if t.lexeme != word:
+        ret false
+    end
+    nk := tr_next_kind(toks, i, n)
+    ret nk == tok.TK_STMT_END or nk == tok.TK_KW_END or nk == tok.TK_EOF
+end
+
 pub func tr_apply_marker(text: str, target_code: str): str:
     lines := str.Split(text, "\n")
     defer lines.Free()
@@ -2314,6 +2347,10 @@ pub func translate_source(
             )
             ei = tok.StreamAt(toks, rule_group_last).end_index as int
             i = rule_group_last
+        else tr_go_stmt(srcpack, toks, i, n, prev_kind, names):
+            lexeme = targetpack == lp.LP_FA ? "برو" : "go"
+        else tr_fallthrough_stmt(srcpack, toks, i, n, prev_kind, names):
+            lexeme = targetpack == lp.LP_FA ? "عبور" : "fallthrough"
         else t.kind == tok.TK_IDENT and
             (prev_kind == tok.TK_STMT_END or prev_kind == tok.TK_COLON or prev_kind < 0) and
             tr_rule_start(
@@ -2450,14 +2487,21 @@ pub func translate_source(
             end
             lexeme = "@" + (str.Len(mapped) > 0 ? mapped : t.lexeme)
         else t.kind == tok.TK_IDENT and in_import:
-            mut words := t.lexeme
+            mut words := str.Clone(t.lexeme)
             mut j := i
             until j + 1 < n and tok.StreamAt(toks, j + 1).kind == tok.TK_IDENT and
                 tok.StreamAt(toks, j + 1).begin_line == t.begin_line:
                 j++
-                words = words + " " + tok.StreamAt(toks, j).lexeme
+                longer := words + " " + tok.StreamAt(toks, j).lexeme
+                mem.Free(words as void*)
+                words = longer
             end
-            imp_path = str.Len(imp_path) > 0 ? imp_path + "." + words : words
+            if str.Len(imp_path) > 0:
+                imp_path = co.Share(imp_path + "." + words)
+                mem.Free(words as void*)
+            else:
+                imp_path = co.Share(words)
+            end
             ei = tok.StreamAt(toks, j).end_index as int
             i = j
             idx := tr_pkg_find(std_root, imp_path, from_fa)

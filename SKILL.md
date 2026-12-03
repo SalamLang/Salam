@@ -256,8 +256,9 @@ builds; most are always on, a few are opt-in with `salam check --lint=NAME`.
   global directly and has no lock or atomic call. A read or an update on
   another task can see a stale value: guard the write with a mutex, use an
   atomic add, or give each task its own result and combine them after
-  `pool.GoWait()`. It is conservative and only looks at the started
-  function's own body.
+  `pool.GoWait()`. It is conservative: it follows plain calls to functions of
+  the same file up to three levels deep, and stays quiet when anything on the
+  way takes a lock, calls an atomic function or uses a channel or `sync` call.
 - **`this-readonly`** (opt-in, W337): a method that changes `this` without
   being `mut func`, in a struct that has no `mut func` yet. Declare it
   `mut func` so callers see that it changes the value; once one method is

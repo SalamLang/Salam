@@ -1,7 +1,7 @@
 # Tailwind to Salam style map
 
 This page is for people who know Tailwind CSS, and for AI coding assistants
-that do. It maps each Tailwind utility to the Salam style property that does
+that do. It maps the common Tailwind utilities to the Salam style properties that do
 the same job, with the Persian name of the property next to it.
 
 Salam does not use classes. A style is a `name = value` attribute written
@@ -15,16 +15,21 @@ CSS shown is what the web build writes.
 
 ## Rules of thumb
 
-- Tailwind's spacing step is 0.25rem, which is 4px. A bare number in Salam is
-  pixels, so `p-4` is `padding = 16` and `gap-3` is `gap = 12`.
+- Tailwind's spacing step is 0.25rem, which is 4px with the default theme
+  and a 16px root font size (assumed on this page). A bare number in Salam
+  is pixels, so `p-4` is `padding = 16` and `gap-3` is `gap = 12`. To keep
+  Tailwind's `rem` scaling, write `rem`: `padding = 1rem`.
 - Every box is already a flex column (`flex flex-col`) and already
   `position: relative`. Write `layout = "row"` for Tailwind's `flex`.
 - `px-4 py-2` is one attribute: `padding = 8, 16` (vertical, then
   horizontal), or `padding x = 16` and `padding y = 8`.
 - A unitless `line height` multiplies the font size. Tailwind's `text-*`
   line heights are lengths, so write them with `px`: `line height = 20px`.
-- Tailwind palette names (`blue-500`) are not Salam colours. Write the hex
-  value (`"#3b82f6"`). `/50` opacity is a two digit alpha: `"#3b82f680"`.
+- Tailwind palette names (`blue-500`) are not Salam colours. Write the
+  value. The hex values on this page are the Tailwind v3 palette
+  (`"#3b82f6"`); v4 defines its palette in oklch, which Salam takes unquoted
+  (`oklch(0.623, 0.214, 259.815)` for v4 `blue-500`). `/50` opacity is a
+  two-digit alpha: `"#3b82f680"`.
 - `hover:`, `focus:` and the other variants are prefixes
   (`hover background = ...`) or blocks (`hover: ... end`).
 - `md:` and `dark:` are style `if` blocks: `if page.width >= 768:` and
@@ -114,22 +119,22 @@ end
 
 ## Spacing
 
-| Tailwind                       | Salam                                                                       | Persian                                           |
-| ------------------------------ | --------------------------------------------------------------------------- | ------------------------------------------------- |
-| `p-4`                          | `padding = 16`                                                              | `فاصله`                                           |
-| `px-4 py-2`                    | `padding = 8, 16` or `padding x = 16` `padding y = 8`                       | `فاصله افقی`, `فاصله عمودی`                       |
-| `pt-1 pe-2 pb-3 ps-4`          | `padding = 4, 8, 12, 16` (top, end, bottom, start)                          | `فاصله`                                           |
-| `pt-2`, `pb-2`                 | `padding top = 8`, `padding bottom = 8`                                     | `فاصله بالا`, `فاصله پایین`                       |
-| `ps-2`, `pe-2`                 | `padding start = 8`, `padding end = 8`                                      | `فاصله ابتدا`, `فاصله انتها`                      |
-| `pl-2`, `pr-2`                 | `padding left = 8`, `padding right = 8`                                     | `فاصله چپ`, `فاصله راست`                          |
-| `m-4`, `mx-auto`               | `margin = 16`, `margin x = "auto"`                                          | `فضا`, `فضا افقی`                                 |
-| `my-2`                         | `margin y = 8`                                                              | `فضا عمودی`                                       |
-| `mt-2`, `mb-2`, `ms-2`, `me-2` | `margin top = 8`, `margin bottom = 8`, `margin start = 8`, `margin end = 8` | `فضا بالا`, `فضا پایین`, `فضا ابتدا`, `فضا انتها` |
-| `ml-2`, `mr-2`                 | `margin left = 8`, `margin right = 8`                                       | `فضا چپ`, `فضا راست`                              |
-| `-mt-2`                        | `margin top = -8`                                                           | `فضا بالا`                                        |
-| `gap-4`                        | `gap = 16`                                                                  | `شکاف`                                            |
-| `gap-x-4 gap-y-2`              | `gap = 8, 16` (row gap, then column gap)                                    | `شکاف`                                            |
-| `space-y-4`, `space-x-4`       | `gap = 16` on the parent                                                    | `شکاف`                                            |
+| Tailwind                                      | Salam                                                                             | Persian                                           |
+| --------------------------------------------- | --------------------------------------------------------------------------------- | ------------------------------------------------- |
+| `p-4`                                         | `padding = 16`                                                                    | `فاصله`                                           |
+| `px-4 py-2`                                   | `padding = 8, 16` or `padding x = 16` `padding y = 8`                             | `فاصله افقی`, `فاصله عمودی`                       |
+| `pt-1 pe-2 pb-3 ps-4`                         | `padding = 4, 8, 12, 16` (top, end, bottom, start)                                | `فاصله`                                           |
+| `pt-2`, `pb-2`                                | `padding top = 8`, `padding bottom = 8`                                           | `فاصله بالا`, `فاصله پایین`                       |
+| `ps-2`, `pe-2`                                | `padding start = 8`, `padding end = 8`                                            | `فاصله ابتدا`, `فاصله انتها`                      |
+| `pl-2`, `pr-2`                                | `padding left = 8`, `padding right = 8`                                           | `فاصله چپ`, `فاصله راست`                          |
+| `m-4`, `mx-auto`                              | `margin = 16`, `margin x = "auto"`                                                | `فضا`, `فضا افقی`                                 |
+| `my-2`                                        | `margin y = 8`                                                                    | `فضا عمودی`                                       |
+| `mt-2`, `mb-2`, `ms-2`, `me-2`                | `margin top = 8`, `margin bottom = 8`, `margin start = 8`, `margin end = 8`       | `فضا بالا`, `فضا پایین`, `فضا ابتدا`, `فضا انتها` |
+| `ml-2`, `mr-2`                                | `margin left = 8`, `margin right = 8`                                             | `فضا چپ`, `فضا راست`                              |
+| `-mt-2`                                       | `margin top = -8`                                                                 | `فضا بالا`                                        |
+| `gap-4`                                       | `gap = 16`                                                                        | `شکاف`                                            |
+| `gap-x-4 gap-y-2`                             | `gap = 8, 16` (row gap, then column gap)                                          | `شکاف`                                            |
+| `space-y-4` in a column, `space-x-4` in a row | `gap = 16` on the parent (it also spaces wrapped lines, which `space-*` does not) | `شکاف`                                            |
 
 Padding and margin take one to four values in the order top, end, bottom,
 start. `p-[3px]` is just `padding = 3`. Other units work too: `12px`,
@@ -216,10 +221,10 @@ end
 | `flex-1`                                                  | `grow = 1` `basis = 0`                                            | `رشد`, `پایه`                        |
 | `flex-none`                                               | `grow = 0` `shrink = 0`                                           | `رشد`, `جمع‌شدن`                     |
 | `order-2`, `order-first`                                  | `order = 2`, `order = -9999`                                      | `ترتیب نمایش`                        |
-| `grid-cols-3`                                             | `columns = repeat(3, 1fr)`                                        | `ستون‌ها`                            |
+| `grid-cols-3`                                             | `columns = repeat(3, minmax(0, 1fr))`                             | `ستون‌ها`                            |
 | `grid-cols-[200px_1fr]`                                   | `columns = 200, 1fr`                                              | `ستون‌ها`                            |
 | `grid-cols-[repeat(auto-fill,minmax(200px,1fr))]`         | `columns = repeat(fill, minmax(200, 1fr))`                        | `ستون‌ها`                            |
-| `grid-rows-3`                                             | `rows = repeat(3, 1fr)`                                           | `ردیف‌ها`                            |
+| `grid-rows-3`                                             | `rows = repeat(3, minmax(0, 1fr))`                                | `ردیف‌ها`                            |
 | `col-span-2`, `row-span-2`                                | `column span = 2`, `row span = 2`                                 | `گستره ستون`, `گستره ردیف`           |
 | `col-start-2`, `row-start-1`                              | `column = 2`, `row = 1`                                           | `ستون`, `ردیف`                       |
 | `grid-flow-col`, `grid-flow-dense`                        | `auto flow = "column"`, `"dense"`                                 | `جریان خودکار`                       |
@@ -234,7 +239,7 @@ no `justify-items`, so set `justify self` on the children. The default is
 page:
     box:
         layout = "grid"
-        columns = repeat(3, 1fr)
+        columns = repeat(3, minmax(0, 1fr))
         gap = 16
         box: column span = 2 background = "#dbeafe" content = "Wide" end
         box: background = "#fef3c7" content = "One" end
@@ -294,7 +299,7 @@ Note: a negative `em` value written directly, such as
 
 | Tailwind                         | Salam                                             | Persian           |
 | -------------------------------- | ------------------------------------------------- | ----------------- |
-| `text-gray-700`                  | `color = "#374151"`                               | `رنگ`             |
+| `text-gray-700` (v3 palette)     | `color = "#374151"`                               | `رنگ`             |
 | `bg-white`                       | `background = "white"`                            | `پس‌زمینه`        |
 | `bg-black/50`                    | `background = "#00000080"`                        | `پس‌زمینه`        |
 | `bg-transparent`, `text-current` | `background = "transparent"`, `color = "current"` | `پس‌زمینه`, `رنگ` |
@@ -638,28 +643,28 @@ For one colour that changes with the scheme, `light dark(a, b)` is shorter:
 These Tailwind features have no Salam form on `main` today. Here is what to
 write instead.
 
-| Tailwind                                                                                     | Write instead                                                                                                             |
-| -------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
-| `group-hover:`, `peer-*:`                                                                    | state in a variable set by `mouse enter`/`mouse leave` or `focus` handlers, then a style `if`; or style the parent itself |
-| `focus-visible:`                                                                             | `focus` (also shows on mouse focus), or rely on the base `:focus-visible` ring and colour it with `accent`                |
-| `animate-spin`, `animate-pulse`, `@keyframes`                                                | a `transition` between two style values that a state variable switches                                                    |
-| `last:`, `nth-*:`                                                                            | an `if` on the `each` index                                                                                               |
-| `aria-*:`, `data-*:`, `open:`                                                                | a style `if` on the state variable that sets the attribute                                                                |
-| `before:`, `after:` (generated content)                                                      | a real child element                                                                                                      |
-| `divide-y`, `divide-x`                                                                       | a `border top` on each row, skipped for the first with `if i > 0:` around it                                              |
-| `@container`, `@md:`                                                                         | `page.width` conditions                                                                                                   |
-| `print:`                                                                                     | nothing                                                                                                                   |
-| `static`                                                                                     | nothing: every box is `relative`, which only matters for absolutely placed children                                       |
-| `invisible` (keeps its space)                                                                | `opacity = 0` `interactive = false`                                                                                       |
-| `sr-only`                                                                                    | no equivalent                                                                                                             |
-| `float-*`, `clear-*`, `columns-*` (text columns), `table-*` layout                           | `row`, `grid` and the `table` elements                                                                                    |
-| `list-disc`, `list-none`                                                                     | the list elements' defaults                                                                                               |
-| `align-middle`, `indent-*`, `break-words`, `hyphens-*`, `text-balance`, `underline-offset-*` | no equivalent                                                                                                             |
-| `object-[position]`, `bg-fixed`, `bg-clip-text`                                              | no equivalent                                                                                                             |
-| `drop-shadow-*`                                                                              | `shadow`                                                                                                                  |
-| `resize`, `appearance-none`, `will-change-*`, `scroll-smooth`, `snap-*`                      | no equivalent                                                                                                             |
-| `h-dvh`, `h-svh`, `w-[60ch]`, `min()`, `max()`, `clamp()`                                    | `100vh`, `em` and length sums (`100% - 20`); the units are `px`, `%`, `em`, `rem`, `vw`, `vh`, `vmin`, `vmax` and `fr`    |
-| arbitrary properties (`[mask-image:...]`)                                                    | no equivalent: Salam never takes raw CSS                                                                                  |
+| Tailwind                                                                                     | Write instead                                                                                                                                |
+| -------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| `group-hover:`, `peer-*:`                                                                    | state in a variable set by `mouse enter`/`mouse leave` or `focus` handlers, then a style `if`; or style the parent itself                    |
+| `focus-visible:`                                                                             | `focus` (also shows on mouse focus), or rely on the base `:focus-visible` ring and colour it with `accent`                                   |
+| `animate-spin`, `animate-pulse`, `@keyframes`                                                | a `transition` between two style values that a state variable switches                                                                       |
+| `last:`, `nth-*:`                                                                            | an `if` on the `each` index                                                                                                                  |
+| `aria-*:`, `data-*:`, `open:`                                                                | a style `if` on the state variable that sets the attribute                                                                                   |
+| `before:`, `after:` (generated content)                                                      | a real child element                                                                                                                         |
+| `divide-y`, `divide-x`                                                                       | a `border top` on each row, skipped for the first with `if i > 0:` around it                                                                 |
+| `@container`, `@md:`                                                                         | `page.width` conditions                                                                                                                      |
+| `print:`                                                                                     | nothing                                                                                                                                      |
+| `static`                                                                                     | nothing: every box is `relative`, which only matters for absolutely placed children                                                          |
+| `invisible` (keeps its space)                                                                | `opacity = 0` `interactive = false`, a visual approximation only: unlike `visibility: hidden`, a button inside can still be reached with Tab |
+| `sr-only`                                                                                    | no equivalent                                                                                                                                |
+| `float-*`, `clear-*`, `columns-*` (text columns), `table-*` layout                           | `row`, `grid` and the `table` elements                                                                                                       |
+| `list-disc`, `list-none`                                                                     | the list elements' defaults                                                                                                                  |
+| `align-middle`, `indent-*`, `break-words`, `hyphens-*`, `text-balance`, `underline-offset-*` | no equivalent                                                                                                                                |
+| `object-[position]`, `bg-fixed`, `bg-clip-text`                                              | no equivalent                                                                                                                                |
+| `drop-shadow-*`                                                                              | `shadow`                                                                                                                                     |
+| `resize`, `appearance-none`, `will-change-*`, `scroll-smooth`, `snap-*`                      | no equivalent                                                                                                                                |
+| `h-dvh`, `h-svh`, `w-[60ch]`, `min()`, `max()`, `clamp()`                                    | `100vh`, `em` and length sums (`100% - 20`); the units are `px`, `%`, `em`, `rem`, `vw`, `vh`, `vmin`, `vmax` and `fr`                       |
+| arbitrary properties (`[mask-image:...]`)                                                    | no equivalent: Salam never takes raw CSS                                                                                                     |
 
 `group-hover:` with a variable: the card sets `hot` and its heading reads it.
 

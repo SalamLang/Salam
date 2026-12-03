@@ -226,9 +226,9 @@ A local `Vector` or `HashMap` that receives such structs is reported when
 nothing ever frees the elements' strings: the function only fills it, reads
 fields of its elements, frees the container itself, and
 
-- iterates it with `each x in v` where `x` is only read (its owned fields are
-  read, it is printed, or a method is called whose summary leaves every owned
-  field alone);
+- iterates it with `each x in v`, or binds an element with `x := v.Get(i)`,
+  where `x` is only read (its owned fields are read, it is printed, or a
+  method is called whose summary leaves every owned field alone);
 - passes it to a function that does no more than that with its parameter,
   followed up to three calls deep.
 
@@ -239,7 +239,7 @@ Neither is reported.
 
 Both checks stay silent when they cannot be sure. They do not follow fields
 reached through a pointer, a parameter passed with `&:`, a `HashMap` that is
-iterated, or elements bound to a name with `.Get()` or `.Ref()`. A struct that
+iterated, or elements reached with `.Ref()`. A struct that
 is assigned as a whole (`b = make()`) starts over from the new value; the old
 value's strings are not reported there.
 

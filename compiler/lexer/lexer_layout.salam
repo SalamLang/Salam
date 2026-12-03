@@ -274,6 +274,151 @@ func layout_scan_embedded_lambda(L &: Lx):
     end
 end
 
+// layout_hook_gap is the offset of the first byte at or after j0 that is not
+// a space, a tab or a zero width non-joiner.
+func layout_hook_gap(L &: Lx, j0: int): int:
+    mut j := j0
+    until true:
+        b := peek2(L, j)
+        if b == 32 or b == 9:
+            j++
+            continue
+        end
+        if b == 226 and peek2(L, j + 1) == 128 and peek2(L, j + 2) == 140:
+            j += 3
+            continue
+        end
+        break
+    end
+    ret j
+end
+
+// layout_hook_prefix is the byte length of the `on` (Persian `هنگام`) that
+// starts the word w, without the gap after it, or 0. A Persian prefix may be
+// joined to the event by a zero width non-joiner, so w is `هنگام` and the
+// non-joiner then: the gap starts inside w.
+func layout_hook_prefix(w: str): int:
+    if str.Equals(w, "on"):
+        ret 2
+    end
+    fa := "هنگام"
+    if str.Equals(w, fa) or str.StartsWith(w, fa + "\u200c"):
+        ret str.Len(fa)
+    end
+    ret 0
+end
+
+// layout_hook_event reads a component hook header: `on mount:`, `on unmount:`
+// or `on change a, b:` (Persian `هنگام ورود:`, `هنگام خروج:`,
+// `هنگام تغییر الف، ب:`). It returns "mount", "unmount" or "change", or ""
+// when the line is something else, such as an `on saved = ...` handler.
+func layout_hook_event(L &: Lx, w: str): str:
+    pre := layout_hook_prefix(w)
+    if pre == 0:
+        ret ""
+    end
+    j := layout_hook_gap(L, pre)
+    if j == pre:
+        ret ""
+    end
+    mut k := j
+    until true:
+        b := peek2(L, k)
+        if b == 32 or b == 9 or b == 13 or b == 10 or b == 0 or b == 58 or b == 61:
+            break
+        end
+        k++
+    end
+    ev := lx_sub(L, L.pos + j, k - j)
+    mut kind := ""
+    if str.Equals(ev, "mount") or str.Equals(ev, "ورود"):
+        kind = "mount"
+    else str.Equals(ev, "unmount") or str.Equals(ev, "خروج"):
+        kind = "unmount"
+    else str.Equals(ev, "change") or str.Equals(ev, "تغییر"):
+        kind = "change"
+    end
+    if kind.Len() == 0:
+        ret ""
+    end
+    until true:
+        b := peek2(L, k)
+        if b == 58:
+            ret kind
+        end
+        if b == 61 or b == 10 or b == 0:
+            ret ""
+        end
+        k++
+    end
+end
+
+// layout_hook emits a hook header (`on mount`, `هنگام ورود`) as one TK_KW_ON
+// token whose lexeme is that text (tok.HookEvent reads the event from it),
+// the names a `change` hook watches, and ':', then lexes the body as code up
+// to its own `end`, as a lambda body in an attribute value is.
+func layout_hook(L &: Lx):
+    b := lx_pos(L)
+    start := L.pos
+    repeat layout_hook_gap(L, layout_hook_prefix(layout_word_at(L))):
+        adv(L)
+    end
+    ev := layout_word_at(L)
+    repeat str.Len(ev):
+        adv(L)
+    end
+    emit(L, tok.TK_KW_ON, b, lx_sub(L, start, L.pos - start))
+    mut last := -1
+    until true:
+        layout_skip_inline_ws(L)
+        if L.pos == last:
+            sb := lx_pos(L)
+            error_at(L, sb, "unexpected character in a component hook line")
+            adv(L)
+            continue
+        end
+        last = L.pos
+        c := peek(L)
+        if c == 58:
+            layout_emit_punct(L, tok.TK_COLON, ":")
+            break
+        end
+        if c == 0 or c == 10:
+            eb := lx_pos(L)
+            error_at(L, eb, "expected ':' at the end of this hook line")
+            ret
+        end
+        scan_one(L)
+    end
+    mut depth := 1
+    until true:
+        skip_trivia(L)
+        if at_end(L):
+            eb2 := lx_pos(L)
+            error_at(L, eb2, "unclosed component hook: add 'end'")
+            ret
+        end
+        is_open := peek(L) == 40 and layout_lambda_header_here(L)
+        scan_one(L)
+        if is_open:
+            depth++
+            continue
+        end
+        if L.last == tok.TK_KW_END:
+            depth--
+            if depth <= 0:
+                break
+            end
+            continue
+        end
+        if L.last == tok.TK_KW_IF or L.last == tok.TK_KW_UNTIL or L.last == tok.TK_KW_EACH or
+            L.last == tok.TK_KW_REPEAT or L.last == tok.TK_KW_MATCH or L.last == tok.TK_KW_SWITCH:
+            depth++
+        end
+    end
+    L.layout_sub = LX_SUB_NAME
+end
+
 func layout_value(L &: Lx):
     layout_skip_inline_ws(L)
     c0 := peek(L)
@@ -667,6 +812,10 @@ func layout_name(L &: Lx):
         end
         if ck == tok.TK_KW_IF or ck == tok.TK_KW_ELSE or ck == tok.TK_KW_EACH:
             layout_control(L, ck, w)
+            ret
+        end
+        if layout_hook_event(L, w).Len() > 0:
+            layout_hook(L)
             ret
         end
     end

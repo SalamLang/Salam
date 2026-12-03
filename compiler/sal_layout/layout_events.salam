@@ -521,12 +521,101 @@ func lo_ev_walk_if(
     end
 end
 
+// lo_hook_rets turns each `ret X` in a hook body, outside the lambdas
+// written in it, into `salamHookOff(X)` and a bare `ret`: the hook stays a
+// function without a result and the runtime keeps X as its cleanup.
+func lo_hook_rets(a &: at.Ast, nid: int):
+    if nid == 0:
+        ret
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_LAMBDA:
+        ret
+    end
+    if n.kind == at.AST_BLOCK:
+        mut list := Vector {} as Vector<int>
+        mut changed := false
+        each c in n.list:
+            if at.KindOf(a, c) == at.AST_RETURN and at.Get(a, c).a != 0:
+                list.Push(lo_hook_off(a, c))
+                changed = true
+            end
+            list.Push(c)
+        end
+        if changed:
+            mut bn := at.Get(a, nid)
+            mut old := bn.list
+            bn.list = list
+            at.Put(a, nid, bn)
+            old.Free()
+        else:
+            list.Free()
+        end
+    end
+    m := at.Get(a, nid)
+    lo_hook_rets(a, m.a)
+    lo_hook_rets(a, m.b)
+    lo_hook_rets(a, m.c)
+    lo_hook_rets(a, m.d)
+    each c2 in m.list:
+        if at.KindOf(a, c2) != at.AST_EXPR_STMT:
+            lo_hook_rets(a, c2)
+        end
+    end
+end
+
+func lo_hook_off(a &: at.Ast, rid: int): int:
+    mut rn := at.Get(a, rid)
+    v := rn.a
+    rn.a = 0
+    at.Put(a, rid, rn)
+    call := at.NewNode(a, at.AST_CALL)
+    copy_span(a, call, rid)
+    mut cn := at.Get(a, call)
+    cn.a = lo_ident(a, "salamHookOff", rid)
+    at.Put(a, call, cn)
+    at.AddChild(a, call, v)
+    st := at.NewNode(a, at.AST_EXPR_STMT)
+    copy_span(a, st, rid)
+    mut sn := at.Get(a, st)
+    sn.a = call
+    at.Put(a, st, sn)
+    ret st
+end
+
+func lo_hook_hoist(a &: at.Ast, lam: int, name: str, ids &: Vector<int>):
+    l := at.Get(a, lam)
+    fid := at.NewNode(a, at.AST_FUNC_DEF)
+    copy_span(a, fid, lam)
+    mut fn := at.Get(a, fid)
+    fn.name = name.Copy()
+    fn.a = l.a
+    at.Put(a, fid, fn)
+    ids.Push(fid)
+end
+
 pub func WindowMember(name: str): bool:
     ret lo_window_member(name)
 end
 
 pub func ResetEventNames():
     g_lo_ev_seq = 0
+end
+
+pub func HookCount(): int:
+    ret g_lo_hk_wi.Len()
+end
+
+pub func HookInstance(k: int): int:
+    ret g_lo_hk_wi.Get(k)
+end
+
+pub func HookEvent(k: int): int:
+    ret g_lo_hk_ev.Get(k)
+end
+
+pub func HookWatches(k: int): bool:
+    ret g_lo_hk_watch.Get(k) != 0
 end
 
 pub func HoistEventHandlers(a &: at.Ast, prog: int): Vector<str>:
@@ -541,6 +630,14 @@ pub func HoistEventHandlers(a &: at.Ast, prog: int): Vector<str>:
         d := at.Get(a, did)
         if d.kind == at.AST_LAYOUT_BLOCK and not d.view_glue:
             lo_ev_walk(a, prog, did, -1, ids, names)
+        end
+    end
+    repeat g_lo_hk_run.Len() in hk:
+        run := g_lo_hk_run.Get(hk)
+        lo_hook_rets(a, at.Get(a, run).a)
+        lo_hook_hoist(a, run, "__salam_hook_" + co.U64Toa(hk as u64), ids)
+        if g_lo_hk_watch.Get(hk) != 0:
+            lo_hook_hoist(a, g_lo_hk_watch.Get(hk), "__salam_hookw_" + co.U64Toa(hk as u64), ids)
         end
     end
     if ids.Len() == 0:

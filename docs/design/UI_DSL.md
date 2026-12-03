@@ -552,7 +552,12 @@ because inference cannot express them; none is implemented until decided.
    component, and `on change name, other:` for an effect that names its
    inputs, written like the existing `on saved` event handlers. Cleanup is
    the returned lambda of the block. The alternative is attributes
-   (`mount = ...`) on the first element.
+   (`mount = ...`) on the first element. Decided: the blocks, with the
+   Persian `هنگام ورود:`, `هنگام خروج:` and `هنگام تغییر الف، ب:`. They run
+   in web builds (`ws_hook_js` in the runtime); the native toolkit and
+   static pages report E294 until they implement them, and SSR leaves them
+   out. A change hook compares the text of its values, so it watches
+   scalars.
 3. **Async values.** `load(func)` returning a value with `.loading`, `.error`,
    `.ready`, `.value`, and `every(ms, func)` / `after(ms, func)` timers owned
    by the instance. All are ordinary std functions; only the owner link

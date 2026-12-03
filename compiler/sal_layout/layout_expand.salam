@@ -1633,6 +1633,20 @@ func expand_component(
     body := at.Get(a, comp_def).a
     first_out := out.Len()
     web := g_lo_web_state and not g_lo_native_scopes
+    if lo_has_hook(a, body) and not web:
+        lg.Log(
+            ex.log,
+            lg.PH_DRIVER,
+            lg.LOG_ERROR,
+            co.Format1(
+                i18.Tr(
+                    "E294: component '%s' has a hook ('on mount:', 'on unmount:' or 'on change ...:'), which runs only in pages built with 'salam build --platform=web' for now"
+                ),
+                co.ArgStr(comp_name)
+            )
+        )
+        ex.errors++
+    end
     if not g_lo_native_scopes and not web:
         if li_has_storage(a, body):
             lg.Log(
@@ -1658,7 +1672,7 @@ func expand_component(
         hparams = lo_handler_params(a, ex.comp_def.Get(ci), body)
     end
     defer hparams.Free()
-    if web and not li_has_storage(a, body) and hparams.Len() == 0:
+    if web and not li_has_storage(a, body) and hparams.Len() == 0 and not lo_has_hook(a, body):
         wrap := not outlet and g_lo_outlet_depth == 0 and g_lo_each_depth == 0 and lo_needs_view(
             ex, a, body, ci
         )
@@ -1750,6 +1764,9 @@ func expand_component(
         else:
             frame_set(fr, sd.name, lo_state_ref(a, gi, ci, sid))
         end
+    end
+    if web:
+        lo_hook_record(ex, a, body, fr, wi)
     end
     expand_comp_body(ex, a, kids, body, fr, ci, depth + 1)
     mut bn := at.Get(a, blk)
@@ -1902,6 +1919,11 @@ func lo_hr_walk(a &: at.Ast, nid: int, out &: Vector<str>):
         shadow.Free()
         ret
     end
+    if n.kind == at.AST_LAYOUT_HOOK:
+        each w in n.list:
+            out.Push(at.Get(a, w).name)
+        end
+    end
     lo_hr_walk(a, n.a, out)
     lo_hr_walk(a, n.b, out)
     lo_hr_walk(a, n.c, out)
@@ -1931,6 +1953,97 @@ func lo_hr_called(a &: at.Ast, nid: int, name: str): bool:
         end
     end
     ret false
+end
+
+func lo_has_hook(a &: at.Ast, body: int): bool:
+    if body == 0:
+        ret false
+    end
+    repeat at.ChildCount(a, body) in i:
+        if at.KindOf(a, at.Child(a, body, i)) == at.AST_LAYOUT_HOOK:
+            ret true
+        end
+    end
+    ret false
+end
+
+// lo_hook_watch builds the lambda of an `on change a, b:` hook that reports
+// its watched values: `(): salamHookSee("" + a + "\x1f" + b) end`, with the
+// names substituted for this instance.
+func lo_hook_watch(a &: at.Ast, hid: int, fr &: LoFrame): int:
+    h := at.Get(a, hid)
+    mut key := mk_str(a, "", hid)
+    repeat h.list.Len() in i:
+        w := h.list.Get(i)
+        if i > 0:
+            key = lo_hook_plus(a, key, mk_str(a, "\x1f", w))
+        end
+        key = lo_hook_plus(a, key, subst_value(a, w, fr))
+    end
+    call := at.NewNode(a, at.AST_CALL)
+    copy_span(a, call, hid)
+    mut cn := at.Get(a, call)
+    cn.a = lo_ident(a, "salamHookSee", hid)
+    at.Put(a, call, cn)
+    at.AddChild(a, call, key)
+    st := at.NewNode(a, at.AST_EXPR_STMT)
+    copy_span(a, st, hid)
+    mut sn := at.Get(a, st)
+    sn.a = call
+    at.Put(a, st, sn)
+    blk := at.NewNode(a, at.AST_BLOCK)
+    copy_span(a, blk, hid)
+    at.AddChild(a, blk, st)
+    lam := at.NewNode(a, at.AST_LAMBDA)
+    copy_span(a, lam, hid)
+    mut ln := at.Get(a, lam)
+    ln.a = blk
+    at.Put(a, lam, ln)
+    ret lam
+end
+
+func lo_hook_plus(a &: at.Ast, l: int, r: int): int:
+    n := at.NewNode(a, at.AST_BINARY)
+    copy_span(a, n, l)
+    mut b := at.Get(a, n)
+    b.op = tok.TK_PLUS
+    b.a = l
+    b.b = r
+    at.Put(a, n, b)
+    ret n
+end
+
+// lo_hook_record keeps the hooks of a component instance (index wi) with
+// their bodies substituted for it; HoistEventHandlers turns them into
+// functions that the web runtime calls. A server rendered page has no
+// instance on the client to run them for, so they are left out there.
+func lo_hook_record(ex &: LoExpand, a &: at.Ast, body: int, fr &: LoFrame, wi: int):
+    if g_lo_ssr:
+        ret
+    end
+    repeat at.ChildCount(a, body) in i:
+        hid := at.Child(a, body, i)
+        if at.KindOf(a, hid) != at.AST_LAYOUT_HOOK:
+            continue
+        end
+        h := at.Get(a, hid)
+        if h.a == 0:
+            continue
+        end
+        mut ev := 0
+        if str.Equals(h.name, "unmount"):
+            ev = 1
+        else str.Equals(h.name, "change"):
+            ev = 2
+        end
+        g_lo_hk_wi.Push(wi)
+        g_lo_hk_ev.Push(ev)
+        // A deep copy per instance: HoistEventHandlers rewrites its 'ret'
+        // statements, and substitution keeps the parts it does not change
+        // shared with the component, which layout checks read after that.
+        g_lo_hk_run.Push(at.Clone(a, lo_bub_value(ex, a, subst_value(a, h.a, fr))))
+        g_lo_hk_watch.Push(ev == 2 and h.list.Len() > 0 ? lo_hook_watch(a, hid, fr) : 0)
+    end
 end
 
 func lo_handler_params(a &: at.Ast, comp_def: int, body: int): Vector<str>:
@@ -2208,6 +2321,20 @@ func expand_item(
     ex &: LoExpand, a &: at.Ast, out &: Vector<int>, iid: int, fr &: LoFrame, dir: str, depth: int
 ):
     item := at.Get(a, iid)
+    if item.kind == at.AST_LAYOUT_HOOK:
+        if not fr.present or fr.page:
+            lg.Log(
+                ex.log,
+                lg.PH_DRIVER,
+                lg.LOG_ERROR,
+                i18.Tr(
+                    "E294: a hook ('on mount:', 'on unmount:', 'on change ...:') belongs to a component; write it directly in a component's body"
+                )
+            )
+            ex.errors++
+        end
+        ret
+    end
     if item.kind == at.AST_LAYOUT_ATTR:
         if is_include_attr(item.name):
             vid := subst_value(a, item.a, fr)

@@ -42,6 +42,7 @@ struct LayCheck:
     pub unexpanded: bool = false
     pub runtime: bool = false
     pub in_each: int = 0
+    pub top: int = 0
     pub cls_names: Vector<str> = Vector {}
     pub cls_sigs: Vector<str> = Vector {}
     pub cls_nodes: Vector<int> = Vector {}
@@ -2195,6 +2196,10 @@ func lay_comp_check_items(s &: Sema, a &: at.Ast, nid: int, ck &: LayCheck):
             end
             continue
         end
+        if k == at.AST_LAYOUT_HOOK:
+            lay_check_hook(s, a, cid, nid == ck.top)
+            continue
+        end
         if k != at.AST_LAYOUT_ELEMENT:
             continue
         end
@@ -2517,7 +2522,79 @@ func sema_check_layout_component(s &: Sema, a &: at.Ast, nid: int):
     lay_check_language(s, a, at.Get(a, nid).a)
     ck.unexpanded = lay_tree_has_include(a, at.Get(a, nid).a)
     ck.stack.Push(lay_elem_by_key("page"))
+    ck.top = at.Get(a, nid).a
     lay_comp_check_items(s, a, at.Get(a, nid).a, ck)
+end
+
+// lay_hook_returns reports a `ret` with a value in the body of a hook,
+// outside the lambdas written in it.
+func lay_hook_returns(a &: at.Ast, nid: int): bool:
+    if nid == 0:
+        ret false
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_LAMBDA:
+        ret false
+    end
+    if n.kind == at.AST_RETURN and n.a != 0:
+        ret true
+    end
+    if lay_hook_returns(a, n.a) or lay_hook_returns(a, n.b) or lay_hook_returns(a, n.c) or
+        lay_hook_returns(a, n.d):
+        ret true
+    end
+    each c in n.list:
+        if lay_hook_returns(a, c):
+            ret true
+        end
+    end
+    ret false
+end
+
+// lay_check_hook checks an `on mount:`, `on unmount:` or `on change ...:`
+// hook: it is written directly in the component's body, only `change` names
+// values, and an unmount hook returns no cleanup.
+func lay_check_hook(s &: Sema, a &: at.Ast, nid: int, top: bool):
+    n := at.Get(a, nid)
+    sp := span_of(a, nid)
+    if not top:
+        serr(
+            s,
+            294,
+            sp,
+            i18.Tr(
+                "a component hook ('on mount:', 'on unmount:', 'on change ...:') goes directly in the component's body, not inside an element, 'if' or 'each'"
+            )
+        )
+        ret
+    end
+    if str.Equals(n.name, "change"):
+        if n.list.Len() == 0:
+            serr(
+                s,
+                294,
+                sp,
+                i18.Tr("'on change' needs the values it watches, as in 'on change query, page:'")
+            )
+        end
+    else n.list.Len() > 0:
+        serr(
+            s,
+            294,
+            sp,
+            i18.Tr("only 'on change' names values; write 'on mount:' or 'on unmount:' alone")
+        )
+    end
+    if str.Equals(n.name, "unmount") and n.a != 0 and lay_hook_returns(a, at.Get(a, n.a).a):
+        serr(
+            s,
+            294,
+            sp,
+            i18.Tr(
+                "an 'on unmount' hook cannot return a cleanup; stop the work in the hook itself"
+            )
+        )
+    end
 end
 
 func lay_tree_has_include(a &: at.Ast, nid: int): bool:

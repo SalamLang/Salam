@@ -343,7 +343,12 @@ func ws_mark_program(r &: LnReact, wc &: WsCtx, a &: at.Ast, prog: int):
         did := at.Child(a, prog, i)
         k := at.KindOf(a, did)
         if k == at.AST_FUNC_DEF:
-            ws_func(r, wc, a, did)
+            // The function of an 'on change' hook that reports its values
+            // only reads them, and runs after every flush: it must not ask
+            // for another one.
+            if not str.StartsWith(at.Get(a, did).name, "__salam_hookw_"):
+                ws_func(r, wc, a, did)
+            end
         else k == at.AST_STRUCT_DEF:
             repeat at.ChildCount(a, did) in j:
                 mid := at.Child(a, did, j)
@@ -1682,6 +1687,10 @@ func ws_header(lw &: LoLower, a &: at.Ast, nm: LnNames, count: int, wu: WsUse): 
         t += "    func salamWsPut(__salam_i: " + nm.t_int + ", __salam_c: " + nm.t_int + ", __salam_k: " + s +
             ", __salam_v: " + s + ")\n"
         t += "    func salamWsMk(__salam_s: " + s + "): " + s + "\n"
+        if g_lo_hk_wi.Len() > 0:
+            t += "    func salamHookOff(__salam_f: func ())\n"
+            t += "    func salamHookSee(__salam_k: " + s + ")\n"
+        end
         if ws_has_multi_inst():
             t += "    func salamWsMemo(__salam_i: " + nm.t_int + ", __salam_k: " + s + ")\n"
             t += "    func salamWsArgB(__salam_v: " + nm.t_bool + ")\n"
@@ -1852,6 +1861,139 @@ func ws_dev_snippet(): str:
         "return o;},set:function(o){if(!o){return;}" + set + "}};\n"
     t += "if(window.__salamDevRestore){try{window.__salamDev.set(window.__salamDevRestore);}catch(x){}window.__salamDevRestore=null;}\n"
     ret t
+end
+
+// ws_hook_js is the runtime of component hooks. A record per live instance
+// with hooks (key "instance:slot", slot 0 for a single instance) keeps the
+// slots of the instances around it as they were when it was made, the
+// cleanups its hooks returned and the last values each change hook saw.
+// Mount and change hooks run after the tick's patch (__salam_hk_tick, at the
+// end of a flush); unmount runs as soon as the instance is freed, before its
+// slot can be given to a new one.
+func ws_hook_js(): str:
+    ret `var __salam_hk_by = {};
+(function () {
+    for (var k = 0; k < __salam_hooks.length; k++) {
+        var i = __salam_hooks[k][0];
+        (__salam_hk_by[i] || (__salam_hk_by[i] = [])).push(k);
+    }
+})();
+var __salam_hk_live = new Map();
+var __salam_hk_pend = [];
+var __salam_hk_at = null;
+var __salam_hk_key = "";
+function salamHookOff(f) {
+    if (__salam_hk_at && typeof f === "function") {
+        __salam_hk_at[0].offs.push([__salam_hk_at[1], f]);
+    }
+}
+function salamHookSee(k) {
+    __salam_hk_key = String(k);
+}
+function __salam_hk_new(i, s) {
+    if (!__salam_hk_by[i]) {
+        return;
+    }
+    var key = i + ":" + s;
+    if (__salam_hk_live.has(key)) {
+        __salam_unhook(i, s);
+    }
+    var r = { i: i, s: s, cur: Object.assign({}, __salam_cur), offs: [], w: {}, up: false, live: true };
+    __salam_hk_live.set(key, r);
+    __salam_hk_pend.push(r);
+}
+function __salam_hk_run(r, k, f) {
+    var old = {}, n, pa = __salam_hk_at;
+    for (n in r.cur) {
+        old[n] = __salam_cur[n];
+        __salam_cur[n] = r.cur[n];
+    }
+    __salam_hk_at = [r, k];
+    try {
+        f();
+    } catch (x) {
+        if (typeof console !== "undefined" && console.error) {
+            console.error(x);
+        }
+    } finally {
+        __salam_hk_at = pa;
+        for (n in old) {
+            __salam_cur[n] = old[n];
+        }
+    }
+}
+function __salam_hk_offs(r, k) {
+    for (var j = r.offs.length - 1; j >= 0; j--) {
+        var o = r.offs[j];
+        if (k < 0 || o[0] === k) {
+            r.offs.splice(j, 1);
+            __salam_hk_run(r, o[0], o[1]);
+        }
+    }
+}
+function __salam_unhook(i, s) {
+    var key = i + ":" + s, r = __salam_hk_live.get(key);
+    if (!r) {
+        return;
+    }
+    __salam_hk_live.delete(key);
+    r.live = false;
+    if (!r.up) {
+        return;
+    }
+    var hs = __salam_hk_by[i];
+    for (var j = 0; j < hs.length; j++) {
+        if (__salam_hooks[hs[j]][1] === 1) {
+            __salam_hk_run(r, hs[j], __salam_hooks[hs[j]][2]);
+        }
+    }
+    __salam_hk_offs(r, -1);
+}
+function __salam_hk_seen(r, k) {
+    __salam_hk_key = "";
+    __salam_hk_run(r, k, __salam_hooks[k][3]);
+    return __salam_hk_key;
+}
+function __salam_hk_tick() {
+    var guard = 0, r, hs, j, h;
+    while (__salam_hk_pend.length && guard++ < 100000) {
+        r = __salam_hk_pend.shift();
+        if (!r.live) {
+            continue;
+        }
+        r.up = true;
+        hs = __salam_hk_by[r.i];
+        for (j = 0; j < hs.length && r.live; j++) {
+            h = __salam_hooks[hs[j]];
+            if (h[1] === 2 && h[3]) {
+                r.w[hs[j]] = __salam_hk_seen(r, hs[j]);
+            }
+            if (h[1] !== 1) {
+                __salam_hk_run(r, hs[j], h[2]);
+            }
+        }
+    }
+    __salam_hk_live.forEach(function (r) {
+        if (!r.up || !r.live) {
+            return;
+        }
+        var hs = __salam_hk_by[r.i], j, k, h, v;
+        for (j = 0; j < hs.length && r.live; j++) {
+            k = hs[j];
+            h = __salam_hooks[k];
+            if (h[1] !== 2 || !h[3]) {
+                continue;
+            }
+            v = __salam_hk_seen(r, k);
+            if (v !== r.w[k]) {
+                r.w[k] = v;
+                __salam_hk_offs(r, k);
+                __salam_hk_run(r, k, h[2]);
+            }
+        }
+    });
+}
+`
 end
 
 pub func WebStateCount(): int:
@@ -2100,7 +2242,7 @@ window.__salam_call_cache_text = __salam_call_cache_text;
 `
 end
 
-pub func WebStateRuntime(views: Vector<str>, inits: Vector<str>): str:
+pub func WebStateRuntime(views: Vector<str>, inits: Vector<str>, hooks: Vector<str>): str:
     mut s := "var __salam_views = ["
     repeat views.Len() in i:
         if i > 0:
@@ -2115,15 +2257,24 @@ pub func WebStateRuntime(views: Vector<str>, inits: Vector<str>): str:
         end
         s += inits.Get(j)
     end
-    s += "];\n"
+    s += "];\nvar __salam_hooks = ["
+    repeat hooks.Len() in h:
+        if h > 0:
+            s += ", "
+        end
+        s += hooks.Get(h)
+    end
+    s += "];\nvar __salam_hk_n = " + co.U64Toa(hooks.Len() as u64) + ";\n"
+    if hooks.Len() > 0:
+        s += ws_hook_js()
+    end
     s += "var __salam_follow = {};\n" + ws_follow_js()
     if g_lo_ws_std:
         s += StyleRuntimeJs()
     end
-    // TODO(runtime,lifecycle): expose explicit mount/update/unmount/cleanup hook points
-    // (per-region/per-keyed-node) aligned with native lifecycle model when host APIs exist.
-    // Hook placeholders (optional host integration): window.__salam_lifecycle = { mount, update, unmount, cleanup }
-    // Current source-level behavior: regions emit markers and best-effort cleanup on DOM removal; per-keyed-node hooks remain runtime/toolchain-dependent.
+    // Component hooks (`on mount:`, `on unmount:`, `on change ...:`) run from
+    // ws_hook_js. window.__salam_lifecycle = { mount, update, unmount, cleanup }
+    // stays as an optional host integration per region.
     if os.Env("SALAM_UI_TRACE").Len() > 0:
         s += "window.__salam_trace = true;\n"
     end
@@ -2460,6 +2611,9 @@ function salamWsSlot(i, key) {
         __salam_scnt[rk] = (__salam_scnt[rk] || 0) + 1;
     }
     __salam_cur[i] = e.s;
+    if (__salam_wasfresh && __salam_hk_n) {
+        __salam_hk_new(i, e.s);
+    }
 }
 function salamWsFresh() {
     return __salam_wasfresh;
@@ -2500,6 +2654,7 @@ function salamWsMemo(i, key) {
         }
         k = k + "\u0000" + d;
     }
+    var made = e === undefined;
     if (e === undefined) {
         fl = __salam_free[i] || (__salam_free[i] = []);
         e = { s: 0, a: [], h: undefined, g: 0, k: k, p: -1 };
@@ -2516,6 +2671,9 @@ function salamWsMemo(i, key) {
     t.cur[t.seen] = e;
     t.seen++;
     __salam_cur[i] = e.s;
+    if (made && __salam_hk_n) {
+        __salam_hk_new(i, e.s);
+    }
     __salam_ent = e;
     __salam_argi = 0;
     __salam_miss = e.h === undefined;
@@ -2555,6 +2713,9 @@ function __salam_sweep(r) {
         }
         t.m.forEach(function (e, k) {
             if (t.g !== __salam_gen || e.g !== __salam_gen) {
+                if (__salam_hk_n) {
+                    __salam_unhook(t.i, e.s);
+                }
                 fl.push(e.s);
                 __salam_bound.delete(t.i + ":" + e.s);
                 t.m.delete(k);
@@ -2571,6 +2732,9 @@ function __salam_untab(r) {
         t = byInst[i];
         fl = __salam_free[t.i] || (__salam_free[t.i] = []);
         t.m.forEach(function (e) {
+            if (__salam_hk_n) {
+                __salam_unhook(t.i, e.s);
+            }
             fl.push(e.s);
             __salam_bound.delete(t.i + ":" + e.s);
         });
@@ -2587,6 +2751,9 @@ function __salam_drop(prefix, keep) {
     });
     for (var g = 0; g < gone.length; g++) {
         var fk = gone[g], e = __salam_slots.get(fk), dk = fk.slice(0, fk.indexOf("/"));
+        if (__salam_hk_n) {
+            __salam_unhook(e.i, e.s);
+        }
         (__salam_free[e.i] || (__salam_free[e.i] = [])).push(e.s);
         __salam_bound.delete(e.i + ":" + e.s);
         __salam_slots.delete(fk);
@@ -2603,6 +2770,9 @@ function __salam_release(j) {
     delete __salam_marks[j];
     delete __salam_cur[j];
     __salam_bound.delete(j + ":0");
+    if (__salam_hk_n) {
+        __salam_unhook(j, 0);
+    }
 }
 function __salam_cleanup(n) {
     // lifecycle:unmount/cleanup placeholder for removed DOM regions keyed by salam markers.
@@ -3750,6 +3920,9 @@ function __salam_render(i, fresh) {
                 }
             }
         }
+        if (__salam_hk_n) {
+            __salam_hk_new(i, 0);
+        }
     }
     var pr = __salam_rendering, ps = __salam_seen, pn = __salam_seen_n, pb = __salam_rowbuf, pd = __salam_rowdep, html = "", rows = null;
     window.__salam_runs++;
@@ -3925,6 +4098,9 @@ function __salam_flush() {
         } catch (x2) {
         }
     }
+    if (__salam_hk_n) {
+        __salam_hk_tick();
+    }
     if (typeof __salam_after_flush === "function") {
         __salam_after_flush();
     }
@@ -3991,6 +4167,9 @@ try {
 }
 for (var __salam_i = 0; __salam_i < __salam_views.length; __salam_i++) {
     __salam_mount(__salam_i);
+}
+if (__salam_hk_n) {
+    __salam_hk_tick();
 }
 window.__salam_base = window.__salam_runs;
 window.__salam_invalidate = function () {

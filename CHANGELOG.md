@@ -13,6 +13,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 - Destructuring nests: `a, (b, c) := t` and `(p, q), (r, s) := pairs` take nested tuples apart, with `_` and `mut` at any depth, and a match arm may nest tuple patterns, as in `(1, (x, 2))`. A nested group needs at least 2 names.
 - Struct destructuring: `P { x, y } := p` declares `x` and `y` from the fields of `p`, `P { y = height } := p` renames one, and `{ x, y } := p` takes the struct type from the value. Fields can nest with `{ ... }` or `( ... )`. A type name that does not match the value is E075 and a value that is not a struct is E076.
 
+- A generic function with explicit type arguments is a function value: `f := id<int>` has type `func (int) int`, so it can be called, passed to a `func (int) int` parameter, or stored in a struct field or a `Vector`. The parser reads `name<Type>` as a value when it ends the expression (at a line end, `)`, `,`, `]` or `}`). A bare generic name is still E073.
+
 ### Changed
 
 - A file with more than 100 errors (or 100 warnings) prints the first 100 and then one line saying the rest are not shown. The exit code and `--diag-format` output are unchanged. Reporting 16000 errors in one file took about 7 seconds, because every report re-read the source from its first line; it now takes under half a second.

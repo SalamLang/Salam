@@ -1,0 +1,701 @@
+package semantic
+
+import mem
+import str
+
+include co "../sal_core.salam"
+include at "../ast.salam"
+include tok "../token.salam"
+include lg "../logger.salam"
+include dg "../diag.salam"
+include i18 "../i18n.salam"
+
+const LK_READ := 0
+const LK_GROW := 1
+const LK_GONE := 2
+const LK_ASG := 3
+
+const LK_W_RET := 0
+const LK_W_END := 1
+const LK_W_OVER := 2
+const LK_W_LOOP := 3
+
+pub struct LkSt:
+    pub live: bool = false
+    pub site: Vector<int> = Vector {}
+end
+
+pub struct Lk:
+    pub names: Vector<str> = Vector {}
+    pub decls: Vector<int> = Vector {}
+    pub kinds: Vector<int> = Vector {}
+    pub blks: Vector<int> = Vector {}
+    pub gone: Vector<bool> = Vector {}
+    pub reasg: Vector<bool> = Vector {}
+    pub done: Vector<int> = Vector {}
+    pub uses: HashMap<int, int> = HashMap {}
+    pub body: int = 0
+    pub report: bool = false
+end
+
+func lk_idx(l &: Lk, name: str): int:
+    repeat l.names.Len() in i:
+        if str.Equals(l.names.Get(i), name):
+            ret i
+        end
+    end
+    ret -1
+end
+
+func lk_decl_idx(l &: Lk, d: int): int:
+    repeat l.decls.Len() in i:
+        if l.decls.Get(i) == d:
+            ret i
+        end
+    end
+    ret -1
+end
+
+func lk_kind(ts: str): int:
+    if str.Equals(ts, "str"):
+        ret 0
+    end
+    if ow_is_vec(ts):
+        ret 1
+    end
+    if ow_is_map(ts):
+        ret 2
+    end
+    ret -1
+end
+
+func lk_fresh(s &: Sema, a &: at.Ast, body: int, kind: int, e: int): int:
+    if e == 0:
+        ret 0
+    end
+    if kind == 0:
+        ret sf_owned_expr(s, a, body, e, 0) ? 1 : 0
+    end
+    if sf_empty_lit(a, e):
+        ret -1
+    end
+    ret at.KindOf(a, e) == at.AST_CALL and su_call_fresh(s, a, e) ? 1 : 0
+end
+
+func lk_use_kind(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, kind: int, r: int): int:
+    rn := at.At(a, r)
+    if rn.ref_arg or rn.ref_arg_ptr or su_in_lambda(a, pm, r):
+        ret LK_GONE
+    end
+    p := su_parent(pm, r)
+    if p == 0:
+        ret LK_READ
+    end
+    pk := at.KindOf(a, p)
+    if pk == at.AST_EXPR_STMT and str.StartsWith(at.At(a, p).name, SF_MARK):
+        ret LK_GONE
+    end
+    if pk == at.AST_ASSIGN and at.At(a, p).a == r:
+        ret LK_ASG
+    end
+    if sf_plus_eq_rhs(a, pm, r):
+        ret LK_READ
+    end
+    mut d := 0
+    mut via := false
+    c0 := su_classify0(s, a, pm, r, d, via)
+    if via:
+        ret LK_GONE
+    end
+    mut cl := c0
+    if c0 == SU_ALIAS:
+        cl = su_classify(s, a, pm, r)
+    end
+    if cl == SU_READ:
+        ret LK_READ
+    end
+    if cl == SU_GROW and kind != 0:
+        ret LK_GROW
+    end
+    ret LK_GONE
+end
+
+func lk_acc_managed(a &: at.Ast, decls: Vector<int>, d: int): bool:
+    flag := "__own" + str.FromInt(d as i64)
+    mut hit := false
+    each x in decls:
+        if str.Equals(at.At(a, x).name, flag):
+            hit = true
+            break
+        end
+    end
+    mem.Free(flag as void*)
+    ret hit
+end
+
+func lk_skip_names(a &: at.Ast, body: int, out &: Vector<str>):
+    mut marks := Vector {} as Vector<int>
+    su_collect_kind(a, body, at.AST_EXPR_STMT, marks)
+    each m in marks:
+        mn := at.At(a, m)
+        if str.StartsWith(mn.name, SF_MARK) and mn.a != 0 and at.KindOf(
+            a, mn.a
+        ) == at.AST_IDENTIFIER:
+            out.Push(at.At(a, mn.a).name)
+        end
+    end
+    marks.Free()
+end
+
+func lk_name_count(a &: at.Ast, decls: Vector<int>, name: str): int:
+    mut n := 0
+    each d in decls:
+        if str.Equals(at.At(a, d).name, name):
+            n++
+        end
+    end
+    ret n
+end
+
+func lk_collect(s &: Sema, l &: Lk, a &: at.Ast, pm &: HashMap<int, int>, fnid: int, body: int):
+    mut decls := Vector {} as Vector<int>
+    su_collect_kind(a, body, at.AST_VAR_DECL, decls)
+    mut skip := Vector {} as Vector<str>
+    lk_skip_names(a, body, skip)
+    repeat at.ChildCount(a, fnid) in pi:
+        pc := at.Child(a, fnid, pi)
+        if pc != 0 and at.KindOf(a, pc) == at.AST_PARAM:
+            skip.Push(at.At(a, pc).name)
+        end
+    end
+    each d in decls:
+        dn := at.At(a, d)
+        nm := dn.name
+        if str.Len(nm) == 0 or str.Equals(nm, "_") or str.StartsWith(nm, "__") or dn.synthetic or
+            dn.a == 0:
+            continue
+        end
+        if ow_str_in(skip, nm) or lk_name_count(a, decls, nm) != 1 or lk_acc_managed(a, decls, d):
+            continue
+        end
+        if at.KindOf(a, dn.a) == at.AST_LAMBDA:
+            continue
+        end
+        kind := lk_kind(at.At(a, dn.a).type_str)
+        if kind < 0:
+            continue
+        end
+        blk := su_parent(pm, d)
+        if blk == 0 or at.KindOf(a, blk) != at.AST_BLOCK or su_in_value_match(a, pm, d):
+            continue
+        end
+        if lk_fresh(s, a, body, kind, dn.a) == 0 and not dn.is_mut:
+            continue
+        end
+        l.names.Push(nm)
+        l.decls.Push(d)
+        l.kinds.Push(kind)
+        l.blks.Push(blk)
+        l.gone.Push(false)
+        l.reasg.Push(false)
+    end
+    skip.Free()
+    decls.Free()
+end
+
+func lk_scan_uses(s &: Sema, l &: Lk, a &: at.Ast, pm &: HashMap<int, int>, body: int):
+    mut keep := Vector {} as Vector<bool>
+    repeat l.names.Len() in ci:
+        kind := l.kinds.Get(ci)
+        mut fresh_asg := lk_fresh(s, a, body, kind, at.At(a, l.decls.Get(ci)).a) != 0
+        mut refs := Vector {} as Vector<int>
+        su_collect_refs(a, body, l.names.Get(ci), refs)
+        each r in refs:
+            u := lk_use_kind(s, a, pm, kind, r)
+            l.uses.Put(r, u)
+            if u == LK_GONE:
+                l.gone.Set(ci, true)
+            else u == LK_ASG:
+                l.reasg.Set(ci, true)
+                p := su_parent(pm, r)
+                if at.At(a, p).op == tok.TK_PLUS_EQ and kind == 0:
+                    fresh_asg = true
+                else lk_fresh(s, a, body, kind, at.At(a, p).b) != 0:
+                    fresh_asg = true
+                end
+            end
+        end
+        refs.Free()
+        keep.Push(fresh_asg)
+    end
+    mut j := l.names.Len()
+    until j > 0:
+        j--
+        if not keep.Get(j):
+            _r_names := l.names.RemoveAt(j)
+            _r_decls := l.decls.RemoveAt(j)
+            _r_kinds := l.kinds.RemoveAt(j)
+            _r_blks := l.blks.RemoveAt(j)
+            _r_gone := l.gone.RemoveAt(j)
+            _r_reasg := l.reasg.RemoveAt(j)
+        end
+    end
+    keep.Free()
+end
+
+func lk_st_free(st &: LkSt):
+    st.site.Free()
+end
+
+func lk_st_clone(st: LkSt): LkSt:
+    mut out := LkSt {}
+    out.live = st.live
+    repeat st.site.Len() in i:
+        out.site.Push(st.site.Get(i))
+    end
+    ret out
+end
+
+func lk_st_join(dst &: LkSt, src &: LkSt): bool:
+    if not src.live:
+        ret false
+    end
+    if not dst.live:
+        dst.live = true
+        dst.site.Clear()
+        repeat src.site.Len() in i:
+            dst.site.Push(src.site.Get(i))
+        end
+        ret true
+    end
+    mut changed := false
+    repeat src.site.Len() in i:
+        d := dst.site.Get(i)
+        x := src.site.Get(i)
+        if x > 0 and d <= 0:
+            dst.site.Set(i, x)
+            changed = true
+        else x < 0 and d == 0:
+            dst.site.Set(i, x)
+            changed = true
+        end
+    end
+    ret changed
+end
+
+func lk_has_mem(s &: Sema): bool:
+    pk := scope_lookup(s, s.global, "mem")
+    ret pk != 0 and sym_at(s, pk).kind == SYM_PACKAGE
+end
+
+func lk_free_code(s &: Sema, a &: at.Ast, kind: int, name: str, with_defer: bool): str:
+    mut pat := kind == 0 ? "mem.Free(%s as void*)" : "%s.Free()"
+    if with_defer:
+        pat = kind == 0 ? "defer mem.Free(%s as void*)" : "defer %s.Free()"
+    end
+    ret co.Format1(code_disp(s, a, pat), co.ArgStr(name))
+end
+
+func lk_end_line(a &: at.Ast, pm &: HashMap<int, int>, blk: int): int:
+    bn := at.At(a, blk)
+    if bn.end_line > bn.begin_line:
+        ret bn.end_line as int
+    end
+    owner := su_parent(pm, blk)
+    if owner != 0 and at.At(a, owner).end_line > bn.begin_line:
+        ret at.At(a, owner).end_line as int
+    end
+    ret 0
+end
+
+func lk_end_col(a &: at.Ast, pm &: HashMap<int, int>, blk: int): int:
+    owner := su_parent(pm, blk)
+    if owner != 0 and at.At(a, owner).begin_col > (0 as u32):
+        ret at.At(a, owner).begin_col as int
+    end
+    ret 1
+end
+
+func lk_fix(s &: Sema, l &: Lk, a &: at.Ast, ci: int):
+    d := l.decls.Get(ci)
+    kind := l.kinds.Get(ci)
+    if kind == 0 and not lk_has_mem(s):
+        ret
+    end
+    dn := at.At(a, d)
+    init := dn.a
+    if init == 0 or at.At(a, init).end_index <= dn.begin_index or dn.begin_col == (0 as u32):
+        ret
+    end
+    code := lk_free_code(s, a, kind, dn.name, true)
+    mut f := lg.Fix {}
+    f.title = co.Format1(i18.Tr("Add '%s'"), co.ArgStr(code))
+    f.index = at.At(a, init).end_index as int
+    f.length = 0
+    f.mode = lg.FIX_LINE_AFTER
+    f.text = str.Repeat(" ", (dn.begin_col as int) - 1) + code + "\n"
+    f.preferred = true
+    queue_fix(f)
+end
+
+func lk_site_span(a &: at.Ast, site: int): co.SrcSpan:
+    sn := at.At(a, site)
+    v := at.KindOf(a, site) == at.AST_ASSIGN ? sn.b : sn.a
+    if v == 0:
+        ret span_of(a, site)
+    end
+    vn := at.At(a, v)
+    if vn.end_line != sn.begin_line or vn.end_index <= sn.begin_index:
+        ret span_of(a, site)
+    end
+    ret co.MakeSpan(
+        co.MakePos(sn.begin_line, sn.begin_col, sn.begin_index),
+        co.MakePos(vn.end_line, vn.end_col, vn.end_index),
+        0 as u32
+    )
+end
+
+func lk_report(
+    s &: Sema, l &: Lk, a &: at.Ast, pm &: HashMap<int, int>, ci: int, site: int, where: int, why: int
+):
+    if not l.report or site <= 0 or ow_has(l.done, ci):
+        ret
+    end
+    l.done.Push(ci)
+    name := l.names.Get(ci)
+    kind := l.kinds.Get(ci)
+    code := g_sm_leak_strict ? 344 : 343
+    free_code := lk_free_code(s, a, kind, name, false)
+    mut msg := ""
+    mut help := ""
+    mut label2 := ""
+    mut line2 := 0
+    mut col2 := 0
+    if why == LK_W_OVER:
+        msg = co.Format2(
+            i18.Tr(
+                "'%s' gets a new value on line %u while it still owns heap memory, so the old value is never freed"
+            ),
+            co.ArgStr(name),
+            co.ArgUint(at.At(a, where).begin_line as u64)
+        )
+        help = co.Format1(i18.Tr("free the old value with '%s' before giving it a new one"), co.ArgStr(free_code))
+        label2 = i18.Tr("the old value is overwritten here")
+        line2 = at.At(a, where).begin_line as int
+        col2 = at.At(a, where).begin_col as int
+    else:
+        if why == LK_W_LOOP:
+            msg = co.Format1(
+                i18.Tr(
+                    "'%s' is made again on the next pass of the loop, so the value from the last pass is never freed"
+                ),
+                co.ArgStr(name)
+            )
+        else l.gone.Get(ci):
+            msg = co.Format1(i18.Tr("'%s' owns heap memory that is not freed on every path"), co.ArgStr(name))
+        else:
+            msg = co.Format1(i18.Tr("'%s' owns heap memory that is never freed"), co.ArgStr(name))
+        end
+        help = co.Format2(
+            i18.Tr(
+                "free it with '%s' after its last use on every path, or add '%s' right after it is made when no path hands it on"
+            ),
+            co.ArgStr(free_code),
+            co.ArgStr(lk_free_code(s, a, kind, name, true))
+        )
+        if why == LK_W_RET:
+            label2 = i18.Tr("returns here without freeing it")
+            line2 = at.At(a, where).begin_line as int
+            col2 = at.At(a, where).begin_col as int
+        else why == LK_W_END:
+            label2 = i18.Tr("goes out of scope here without being freed")
+            line2 = lk_end_line(a, pm, l.blks.Get(ci))
+            col2 = lk_end_col(a, pm, l.blks.Get(ci))
+        end
+        if why != LK_W_LOOP and not l.gone.Get(ci) and not l.reasg.Get(ci) and site == l.decls.Get(
+            ci
+        ):
+            lk_fix(s, l, a, ci)
+        end
+    end
+    if line2 > 0 and col2 > 0 and line2 != (at.At(a, site).begin_line as int):
+        dg.AddLabelAt(line2, col2, -1, label2)
+    end
+    dg.SetLabel(i18.Tr("allocated here"))
+    sp := lk_site_span(a, site)
+    if g_sm_leak_strict:
+        serr_help(s, code, sp, msg, help)
+    else:
+        swarn_help(s, code, sp, msg, help)
+    end
+end
+
+func lk_walk(l &: Lk, a &: at.Ast, st &: LkSt, nid: int):
+    if nid == 0:
+        ret
+    end
+    n := at.At(a, nid)
+    if n.kind == at.AST_IDENTIFIER:
+        if not l.uses.Has(nid):
+            ret
+        end
+        ci := lk_idx(l, n.name)
+        if ci < 0:
+            ret
+        end
+        cur := st.site.Get(ci)
+        if cur == 0:
+            ret
+        end
+        u := l.uses.Get(nid)
+        if u == LK_GONE or u == LK_ASG:
+            st.site.Set(ci, 0)
+        else u == LK_GROW and cur < 0:
+            st.site.Set(ci, -cur)
+        end
+        ret
+    end
+    lk_walk(l, a, st, n.a)
+    lk_walk(l, a, st, n.b)
+    lk_walk(l, a, st, n.c)
+    lk_walk(l, a, st, n.d)
+    repeat n.list.Len() in i:
+        lk_walk(l, a, st, n.list.Get(i))
+    end
+end
+
+func lk_stmt(s &: Sema, l &: Lk, a &: at.Ast, pm &: HashMap<int, int>, st &: LkSt, nid: int):
+    k := at.KindOf(a, nid)
+    if k == at.AST_VAR_DECL:
+        init := at.At(a, nid).a
+        lk_walk(l, a, st, init)
+        ci := lk_decl_idx(l, nid)
+        if ci >= 0:
+            old := st.site.Get(ci)
+            if old > 0:
+                lk_report(s, l, a, pm, ci, old, nid, LK_W_LOOP)
+            end
+            fr := lk_fresh(s, a, l.body, l.kinds.Get(ci), init)
+            st.site.Set(ci, fr == 0 ? 0 : fr * nid)
+        end
+        ret
+    end
+    if k == at.AST_ASSIGN:
+        lhs := at.At(a, nid).a
+        rhs := at.At(a, nid).b
+        if lhs != 0 and at.KindOf(a, lhs) == at.AST_IDENTIFIER and l.uses.Has(lhs) and l.uses.Get(
+            lhs
+        ) == LK_ASG:
+            ci := lk_idx(l, at.At(a, lhs).name)
+            if ci >= 0:
+                lk_walk(l, a, st, rhs)
+                old := st.site.Get(ci)
+                if old > 0:
+                    lk_report(s, l, a, pm, ci, old, nid, LK_W_OVER)
+                end
+                mut fr := lk_fresh(s, a, l.body, l.kinds.Get(ci), rhs)
+                if at.At(a, nid).op == tok.TK_PLUS_EQ:
+                    fr = l.kinds.Get(ci) == 0 ? 1 : 0
+                end
+                st.site.Set(ci, fr == 0 ? 0 : fr * nid)
+                ret
+            end
+        end
+    end
+    lk_walk(l, a, st, nid)
+end
+
+func lk_run_block(
+    s &: Sema, l &: Lk, g &: OwCfg, a &: at.Ast, pm &: HashMap<int, int>, bi: int, st &: LkSt
+):
+    items := g.blocks.Get(bi).items
+    mut last_ret := 0
+    repeat items.Len() in i:
+        code := items.Get(i)
+        kind := code % 8
+        nid := code / 8
+        if kind == OW_IT_STMT:
+            lk_stmt(s, l, a, pm, st, nid)
+        else kind == OW_IT_EXPR:
+            lk_walk(l, a, st, nid)
+        else kind == OW_IT_DEFER:
+            lk_walk(l, a, st, at.At(a, nid).a)
+        else kind == OW_IT_RET:
+            lk_walk(l, a, st, at.At(a, nid).a)
+            last_ret = nid
+        end
+    end
+    if not l.report or not ow_has(g.blocks.Get(bi).succ, OW_EXIT):
+        ret
+    end
+    repeat st.site.Len() in ci:
+        site := st.site.Get(ci)
+        if site > 0:
+            blk := l.blks.Get(ci)
+            bn := at.At(a, blk)
+            if last_ret != 0 and ow_in_span(a, last_ret, bn.begin_index, bn.end_index):
+                lk_report(s, l, a, pm, ci, site, last_ret, LK_W_RET)
+            else:
+                lk_report(s, l, a, pm, ci, site, 0, LK_W_END)
+            end
+        end
+    end
+end
+
+func lk_solve(s &: Sema, l &: Lk, g &: OwCfg, a &: at.Ast, pm &: HashMap<int, int>):
+    n := g.blocks.Len()
+    mut ins := Vector {} as Vector<LkSt>
+    repeat n:
+        ins.Push(LkSt {})
+    end
+    mut e0 := ins.Get(OW_ENTRY)
+    e0.live = true
+    repeat l.names.Len():
+        e0.site.Push(0)
+    end
+    ins.Set(OW_ENTRY, e0)
+    mut wl := Vector {} as Vector<int>
+    mut inq := Vector {} as Vector<bool>
+    repeat n:
+        inq.Push(false)
+    end
+    wl.Push(OW_ENTRY)
+    inq.Set(OW_ENTRY, true)
+    mut head := 0
+    budget := n * 64
+    until head < wl.Len() and head < budget:
+        bi := wl.Get(head)
+        head++
+        inq.Set(bi, false)
+        if not ins.Get(bi).live:
+            continue
+        end
+        mut st := lk_st_clone(ins.Get(bi))
+        lk_run_block(s, l, g, a, pm, bi, st)
+        succ := g.blocks.Get(bi).succ
+        each dest in succ:
+            mut tgt := ins.Get(dest)
+            if lk_st_join(tgt, st) and not inq.Get(dest):
+                wl.Push(dest)
+                inq.Set(dest, true)
+            end
+            ins.Set(dest, tgt)
+        end
+        lk_st_free(st)
+    end
+    if head >= wl.Len():
+        l.report = true
+        repeat n in fi:
+            if ins.Get(fi).live:
+                mut fst := lk_st_clone(ins.Get(fi))
+                lk_run_block(s, l, g, a, pm, fi, fst)
+                lk_st_free(fst)
+            end
+        end
+    end
+    wl.Free()
+    inq.Free()
+    repeat n in di:
+        mut dv := ins.Get(di)
+        lk_st_free(dv)
+    end
+    ins.Free()
+end
+
+func lk_free(l &: Lk):
+    l.names.Free()
+    l.decls.Free()
+    l.kinds.Free()
+    l.blks.Free()
+    l.gone.Free()
+    l.reasg.Free()
+    l.done.Free()
+    l.uses.Free()
+end
+
+func lk_assigns_fresh(s &: Sema, a &: at.Ast, body: int, asg: Vector<int>, name: str, kind: int): bool:
+    each x in asg:
+        xn := at.At(a, x)
+        if xn.a == 0 or at.KindOf(a, xn.a) != at.AST_IDENTIFIER or not str.Equals(
+            at.At(a, xn.a).name, name
+        ):
+            continue
+        end
+        if (xn.op == tok.TK_PLUS_EQ and kind == 0) or lk_fresh(s, a, body, kind, xn.b) != 0:
+            ret true
+        end
+    end
+    ret false
+end
+
+func lk_has_candidate(s &: Sema, a &: at.Ast, body: int, decls: Vector<int>): bool:
+    mut skip := Vector {} as Vector<str>
+    lk_skip_names(a, body, skip)
+    mut asg := Vector {} as Vector<int>
+    mut asg_done := false
+    mut found := false
+    each d in decls:
+        dn := at.At(a, d)
+        if dn.a == 0 or dn.synthetic or str.StartsWith(dn.name, "__") or ow_str_in(skip, dn.name):
+            continue
+        end
+        kind := lk_kind(at.At(a, dn.a).type_str)
+        if kind < 0 or lk_acc_managed(a, decls, d):
+            continue
+        end
+        if lk_fresh(s, a, body, kind, dn.a) != 0:
+            found = true
+            break
+        end
+        if dn.is_mut:
+            if not asg_done:
+                su_collect_kind(a, body, at.AST_ASSIGN, asg)
+                asg_done = true
+            end
+            if lk_assigns_fresh(s, a, body, asg, dn.name, kind):
+                found = true
+                break
+            end
+        end
+    end
+    asg.Free()
+    skip.Free()
+    ret found
+end
+
+pub func SemaCheckLeaks(s &: Sema, a &: at.Ast, fnid: int):
+    if g_sm_ownership == 0 or fnid == 0 or s.in_derive or s.requal:
+        ret
+    end
+    if not g_sm_leak_std and pkg_in_stdlib(s.file):
+        ret
+    end
+    body := at.At(a, fnid).a
+    if body == 0 or at.KindOf(a, body) != at.AST_BLOCK:
+        ret
+    end
+    mut decls := Vector {} as Vector<int>
+    su_collect_kind(a, body, at.AST_VAR_DECL, decls)
+    any := lk_has_candidate(s, a, body, decls)
+    decls.Free()
+    if not any:
+        ret
+    end
+    mut pm := HashMap {} as HashMap<int, int>
+    su_par_build(a, body, 0, pm)
+    mut l := Lk {}
+    l.body = body
+    lk_collect(s, l, a, pm, fnid, body)
+    if l.names.Len() > 0:
+        lk_scan_uses(s, l, a, pm, body)
+    end
+    if l.names.Len() > 0:
+        mut g := OwCfg {}
+        g.ret_to = OW_EXIT
+        ow_build(g, a, body)
+        lk_solve(s, l, g, a, pm)
+        ow_cfg_free(g)
+    end
+    lk_free(l)
+    pm.Free()
+end

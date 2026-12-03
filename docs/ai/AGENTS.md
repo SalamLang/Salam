@@ -661,20 +661,22 @@ Compile non-English source with `--lang=fa`, or start a Persian file with
 
 ## 11. `switch` vs `match`
 
-`switch`/`ترابرد` is a **statement** with real C-style fallthrough - no
-`case`/`default` keywords, bare labels closed by `end` like a `match` arm,
-`break` to stop falling through:
+`switch`/`ترابرد` is a **statement** with C-style fallthrough that must be
+written - no `case`/`default` keywords, bare labels closed by `end` like a
+`match` arm, `break` to leave, and `fallthrough` (`عبور`) alone on the last
+line of an arm to run on into the next one (an arm that can reach the next arm
+without either is error E339):
 
 ```salam
 switch code:
-    400, 404: println "client error"     // falls through unless it breaks
+    400, 404: println "client error"  fallthrough   // runs on into 500 only because it says so
     500:      println "server error"  break
     >= 600:   println "unknown"          // leading relational op: > >= < <= == !=
     else:     println "ok"               // wildcard; must be last
 end
 ```
 
-Use `switch` for fallthrough or open-ended range/relational labels. Use
+Use `switch` for explicit fallthrough or open-ended range/relational labels. Use
 `match` (an **expression**, not a statement) when the subject is an enum or
 `Variant` and every case must be handled - `switch` has no exhaustiveness
 check and rejects a `Variant` subject outright (semantic error, points you at

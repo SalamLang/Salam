@@ -225,6 +225,7 @@ DynType     ::= "dyn" DottedName { Suffix }
 
 - Primitive type names: `bool char str uchar i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 usize f32 f64` plus the aliases `int` (`i32`), `uint`, `float` (`f64`) and `size`. Persian names: `منطقی نویسه رشته صحیح۸ صحیح۱۶ صحیح۳۲ صحیح صحیح۶۴ صحیح۱۲۸ طبیعی۸ طبیعی۱۶ طبیعی۳۲ طبیعی طبیعی۶۴ طبیعی۱۲۸ اندازه اعشار۳۲ اعشار اعشار۶۴`.
 - `T[]` is a slice, `T[N]` an array, `T*` a pointer, `T**` a pointer to a pointer.
+- A generic function with explicit type arguments is a value: `f := id<int>` has type `func (int) int` and can be called, passed, stored in a struct or a `Vector`. A bare generic name is E073, and a function with a reference parameter or an inferred return type cannot be used this way.
 - Containers are generic library types: `Vector<T>`, `HashMap<K, V>` (Persian `وکتور`, `نگاشت`). An empty one is written with a struct literal and a cast: `Vector {} as Vector<int>`. A generic struct literal takes its type arguments from the field values (`Box { v = 3 }` is a `Box<i32>`), or they are written after the name (`Box<i64> { v = 3 }`, the same as `Box { v = 3 } as Box<i64>`).
 - Tuples are values: `(i32, str)`. Fields are `t.0`, `t.1`. `a, (b, c) := t` destructures nested tuples; `P { x, y } := p` takes named fields out of a struct.
 - A range `a to b` is a value of the generic struct `Range<T>` (fields `lo`, `hi`, method `Contains`); it includes both ends and counts down when `b < a`. `each i in r` walks it.
@@ -278,7 +279,7 @@ Notes.
 - `until C:` repeats while `C` is true. There is no `while` keyword.
 - `else cond:` is else if; `else if cond:` is an error (E424) with a fix-it that removes the `if`. `elif` is an error that suggests `else`. The whole chain has one `end`.
 - `repeat n:` runs `n` times. `repeat n in i:` counts `i` from 0 to `n-1`. `repeat a to b in i:` counts from `a` to `b` inclusive and counts down when `a` is larger. `by` gives a positive step. `each v in xs`, `each i, v in xs` (index and value, or key and value for a map).
-- `switch` labels fall through into the next label unless the body ends with `break` (or `ret`). `fallthrough` alone on the last line of an arm says that is intended; with `--lint=no-fallthrough` (or `lint-no-fallthrough = true` under `[build]` in `salam.toml`) arms end at their last statement and only `fallthrough` continues. Each label has its own `end`, `else` is last. `break N` leaves `N` enclosing loops and switches. `match` has no fallthrough and its arms are expressions.
+- A `switch` arm must end with `break`, `ret`, `continue` or `throw`, or with `fallthrough` alone on its last line, which runs on into the next arm. An arm that can reach the next arm without one of these (including an empty arm that only stacks labels, which is written `1, 2:`) is error E339; `salam check --fix` adds `fallthrough`, which keeps the behaviour. `--lint=no-fallthrough` is accepted and does nothing. Each label has its own `end`, `else` is last. `break N` leaves `N` enclosing loops and switches. `match` has no fallthrough and its arms are expressions.
 - A `match` can be used as an expression (`s := match d: ... end`); the value of an arm is its last expression.
 - A `match` on an enum or a `Variant` must cover every case or end with `else` (E079, E080). A `match` on an integer, `char` or `str` without `else` compiles with warning W342, because a value that matches no arm aborts the program at run time; the fix-it adds `else: end` to a statement `match`.
 - `try:`/`catch e:` handles a thrown error; `try f()` as an expression propagates it inside a function declared with `throw`.
@@ -372,7 +373,7 @@ These are how the compiler behaves today. They are listed here so nobody has to 
 
 1. `until` is the while loop: it runs while the condition is true. There is no `while`.
 2. `else cond:` is else if; `else:` is the final branch. One `end` closes the whole chain.
-3. `switch` bodies fall through into the next label unless they end with `break`. Every label is closed by its own `end`. `match` has no fallthrough.
+3. A `switch` body that reaches the next label must say `fallthrough` (E339); otherwise it ends with `break`. Every label is closed by its own `end`. `match` has no fallthrough.
 4. Bitwise `& | ^` bind tighter than comparisons (levels 7 to 9 against 5 and 6), so `x & mask == 0` means `(x & mask) == 0`. Parentheses are still welcome for readers.
 5. Comparisons of one level are not associative: `a < b < c` is a parse error.
 6. `not` binds tighter than comparison: `not a == b` is `(not a) == b`.

@@ -118,6 +118,7 @@ positive count at zero on `std/` and `compiler/`:
 | E259 / W163 | an owned `Vector`/`HashMap` used after `b := a`, `x.f = a` or handing it to a keeper  | error (default) / warn     |
 | E176        | a call that returns a new heap string is a bare statement, so the result is dropped   | on, warn, error            |
 | E250        | a local holds a struct whose fresh heap string field is never freed or handed on      | on, warn, error            |
+| W343        | an owned struct field is overwritten without freeing on some paths only               | on, warn, error (warning)  |
 
 E176 covers user code only (not `std/`). `input`, `trim`, `upper`, `lower`,
 `repeat`, `substr` and `concat` count as returning a new string, so
@@ -171,19 +172,60 @@ the temporary it passed. `str` is never null, so the method needs no check
 before it frees a field.
 
 Assigning to an owned field does not free the old value; free it first. E250
-reports the assignment when the leak is certain: the same block earlier built
-the local struct with that field, or assigned the field, and nothing in between
-frees it, stores it, calls a method on the struct or uses the struct as a
-whole. The value may also come from a block that holds the one with the
-assignment, when it is a struct literal or a field assignment and the whole
-statement around the assignment is equally harmless. A local `Vector` or `HashMap` that receives such structs is reported when
+reports an assignment, or a method call, that drops the string an owned field
+holds. The check runs once per function over the control-flow graph of phase 1,
+so branches, loops, `break`, `continue`, early `ret` and `defer` are followed
+the same way as for use after free. It tracks every pair of a local struct and
+one of its owned fields, plus the owned fields of `this` inside a method:
+
+- the field owns a string after a struct literal, a call whose summary says it
+  returns the struct with that field set, or an assignment to the field;
+- it no longer owns one after `mem.Free(x.field as void*)`, a method that frees
+  it, or anything that hands the string or the struct on: storing or returning
+  the field, passing the struct to a function (other than `print` and its
+  variants), copying it, or calling a function that keeps the field;
+- assigning to the field, or calling a method that assigns to it without
+  freeing the old value, while it still owns a string, is a leak.
+
+When the field owns a string on every path that reaches the assignment, the
+leak is certain and E250 is an error. When only some paths reach it with a
+string (a free in one branch only, for example), the compiler gives W343
+instead: correlated conditions can make such a path impossible, so it stays a
+warning in every mode. Both messages point at the allocation ("allocated
+here") and at the assignment ("overwritten here without freeing"). For an
+assignment E250 also offers a fix that inserts `mem.Free(x.field as void*)` on
+the line before it, written in the language of the file. The fix is not applied
+by `check --fix`, because it frees memory.
+
+Methods get a summary per owned field, computed by running the same analysis on
+the method body with the field holding the caller's string: the method leaves
+it alone, frees it, replaces it after freeing it, or replaces it without
+freeing it on some or all of its paths. Calls to other methods of the same
+struct are followed through their own summaries; a recursive call, a method
+that captures `this` in a lambda, or anything the analysis cannot follow makes
+the field unknown, and an unknown field is never reported. So
+`b.Touch()` that only counts calls keeps `b.name` owned, `if b.Ready():` reads
+it, `b.Rename(s)` that frees before it assigns is fine, and `b.Set(s)` with
+`this.name = s + "!"` is reported at the call, with a second label on the
+assignment inside `Set`. The assignment inside the method is not reported by
+itself, because the value the caller passes in may already be handed on (a
+getter that returns `this.name`, then `Set`).
+
+Conditional parts of an expression (a ternary arm, the right side of `and` or
+`or`, a `match` arm) count when they free or hand on the field, and make the
+field unknown when they would give it a new string. A local whose name is also
+bound by `each` or `repeat`, that is declared more than once, or that a lambda
+captures is not tracked.
+
+A local `Vector` or `HashMap` that receives such structs is reported when
 the function only fills it, reads fields of its elements and frees the
 container itself, because that never frees the elements' strings.
 
 Both checks stay silent when they cannot be sure. They do not follow fields
-assigned inside a method or through a pointer, a struct returned by a call
-before the block that holds the assignment, or containers that are iterated,
-passed on or whose elements are bound to a name.
+reached through a pointer, a parameter passed with `&:`, or containers that are
+iterated, passed on or whose elements are bound to a name. A struct that is
+assigned as a whole (`b = make()`) starts over from the new value; the old
+value's strings are not reported there.
 
 `--ownership=off|on|warn|error` picks the mode; `error` is the default since
 2026-11-20, so every memory issue stops the build. The four checks that are

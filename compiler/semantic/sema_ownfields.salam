@@ -21,6 +21,28 @@ include at "../ast.salam"
 include tok "../token.salam"
 include i18 "../i18n.salam"
 include pth "../sal_path.salam"
+include dg "../diag.salam"
+include lg "../logger.salam"
+
+const OF_NONE := 1
+const OF_OWN := 2
+const OF_ENTRY := 4
+const OF_ESC := 8
+const OF_LEAKED := 16
+const OF_CLEAN := 32
+
+mut g_of_depth := 0
+
+struct OfFlow:
+    pub names: Vector<str> = Vector {}
+    pub fields: Vector<str> = Vector {}
+    pub keys: Vector<str> = Vector {}
+    pub nslot: int = 0
+    pub report: bool = false
+    pub has_this: bool = false
+    pub body: int = 0
+    pub pm: HashMap<int, int> = HashMap {} as HashMap<int, int>
+end
 
 func of_std(path: str): bool:
     if pkg_in_stdlib(path):
@@ -433,204 +455,729 @@ func of_rewrite(s &: Sema, a &: at.Ast, start: int, late: bool):
     end
 end
 
-func of_clean_refs(
-    s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, st: int, name: str, field: str
-): bool:
-    if at.KindOf(a, st) == at.AST_DEFER:
-        ret true
-    end
-    mut refs := Vector {} as Vector<int>
-    defer refs.Free()
-    su_collect_refs(a, st, name, refs)
-    repeat refs.Len() in i:
-        p := su_parent(pm, refs.Get(i))
-        if p == 0 or at.KindOf(a, p) != at.AST_MEMBER:
-            ret false
-        end
-        q := su_parent(pm, p)
-        if q != 0 and at.KindOf(a, q) == at.AST_CALL and at.At(a, q).a == p:
-            ret false
-        end
-        if not str.Equals(
-            at.At(a, p).name, field
-        ) or (q != 0 and at.KindOf(a, q) == at.AST_ASSIGN and at.At(a, q).a == p):
-            continue
-        end
-        if su_classify(s, a, pm, p) != SU_READ or of_stored(a, pm, p):
-            ret false
-        end
-    end
-    ret true
+func of_slot_bits(st: Vector<int>, i: int): int:
+    ret st.Get(i * 2)
 end
 
-func of_target(a &: at.Ast, st: int, name &: str, field &: str): int:
-    if st == 0 or at.KindOf(a, st) != at.AST_ASSIGN or at.At(a, st).op != tok.TK_ASSIGN:
-        ret 0
+func of_slot_set(st &: Vector<int>, i: int, bits: int, site: int):
+    st.Set(i * 2, bits)
+    if site != 0:
+        st.Set(i * 2 + 1, site)
     end
-    lhs := at.At(a, st).a
-    if lhs == 0 or at.KindOf(a, lhs) != at.AST_MEMBER:
-        ret 0
-    end
-    base := at.At(a, lhs).a
-    if base == 0 or at.KindOf(a, base) != at.AST_IDENTIFIER:
-        ret 0
-    end
-    name = at.At(a, base).name
-    field = at.At(a, lhs).name
-    ret base
 end
 
-func of_gives(s &: Sema, a &: at.Ast, st: int, name: str, field: str): bool:
-    if st == 0:
-        ret false
-    end
-    mut n := ""
-    mut f := ""
-    if of_target(a, st, n, f) != 0:
-        ret str.Equals(n, name) and str.Equals(f, field)
-    end
-    if at.KindOf(a, st) != at.AST_VAR_DECL or not str.Equals(at.At(a, st).name, name):
-        ret false
-    end
-    mut v := at.At(a, st).a
-    until v != 0 and at.KindOf(a, v) == at.AST_CAST:
-        v = at.At(a, v).a
-    end
-    if v == 0:
-        ret false
-    end
-    k := at.KindOf(a, v)
-    if k != at.AST_STRUCT_LIT and k != at.AST_CALL:
-        ret false
-    end
-    fields := su_own_fields_expr(s, a, v)
-    ret su_fields_has(fields, field)
+func of_lineage(bits: int): int:
+    ret bits & (OF_LEAKED | OF_CLEAN)
 end
 
-func of_local_value(
-    a &: at.Ast, pm &: HashMap<int, int>, body: int, decls: Vector<int>, name: str
-): bool:
-    mut same := 0
-    repeat decls.Len() in i:
-        if str.Equals(at.At(a, decls.Get(i)).name, name):
-            same++
-        end
+func of_label(s &: Sema, a &: at.Ast, nid: int, text: str):
+    if nid == 0:
+        ret
     end
-    if same != 1:
-        ret false
+    n := at.Get(a, nid)
+    if (str.Len(n.src_file) > 0 and not str.Equals(n.src_file, s.file)) or
+        n.begin_line == (0 as u32):
+        ret
     end
-    mut refs := Vector {} as Vector<int>
-    defer refs.Free()
-    su_collect_refs(a, body, name, refs)
-    repeat refs.Len() in i:
-        r := refs.Get(i)
-        if su_in_lambda(a, pm, r):
-            ret false
-        end
-        p := su_parent(pm, r)
-        if p == 0 or
-            (at.KindOf(a, p) != at.AST_RETURN and
-                (at.KindOf(a, p) != at.AST_MEMBER or at.At(a, p).a != r)):
-            ret false
-        end
-    end
-    ret true
+    dg.AddLabelAt(n.begin_line as int, n.begin_col as int, -2, text)
 end
 
-func of_given_before(
-    s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, blk: int, at_index: int, name: str, field: str
-): bool:
-    mut cur := blk
-    mut i := at_index
-    mut outer := false
-    until true:
-        until i > 0 and of_clean_refs(s, a, pm, at.Child(a, cur, i), name, field):
-            i--
-            st := at.Child(a, cur, i)
-            if of_gives(s, a, st, name, field):
-                ret not outer or of_gives_directly(a, st)
-            end
+func of_mem_alias(s &: Sema): bool:
+    syms := scope_at(s, s.global).symbols
+    repeat syms.Len() in i:
+        sy := sym_at(s, syms.Get(i))
+        if sy.kind == SYM_PACKAGE and str.Equals(sy.pkgname, "mem"):
+            ret true
         end
-        if i > 0 or not of_clean_refs(s, a, pm, at.Child(a, cur, 0), name, field):
-            break
-        end
-        mut inner := cur
-        mut up := su_parent(pm, inner)
-        until up != 0 and at.KindOf(a, up) != at.AST_BLOCK:
-            inner = up
-            up = su_parent(pm, inner)
-        end
-        if up == 0 or at.KindOf(a, inner) == at.AST_DEFER:
-            break
-        end
-        i = -1
-        repeat at.ChildCount(a, up) in k:
-            if at.Child(a, up, k) == inner:
-                i = k
-            end
-        end
-        if i < 0:
-            break
-        end
-        cur = up
-        outer = true
     end
     ret false
 end
 
-func of_gives_directly(a &: at.Ast, st: int): bool:
-    if at.KindOf(a, st) != at.AST_VAR_DECL:
+func of_mentions(a &: at.Ast, nid: int, name: str): bool:
+    mut refs := Vector {} as Vector<int>
+    defer refs.Free()
+    su_collect_refs(a, nid, name, refs)
+    ret refs.Len() > 0
+end
+
+func of_free_fix(s &: Sema, a &: at.Ast, st: int, lhs: int):
+    base := at.At(a, lhs).a
+    if base == 0 or not of_mem_alias(s):
+        ret
+    end
+    mut owner := ""
+    if at.KindOf(a, base) == at.AST_THIS:
+        owner = kw_spell(s, s.file, tok.TK_KW_THIS)
+    else:
+        owner = written_name(a, base)
+    end
+    root := at.KindOf(a, base) == at.AST_THIS ? "this" : at.At(a, base).name
+    if of_mentions(a, at.At(a, st).b, root):
+        ret
+    end
+    col := at.At(a, st).begin_col as int
+    mut indent := ""
+    repeat col > 1 ? col - 1 : 0:
+        indent += " "
+    end
+    mut f := fix_at(span_of(a, st))
+    f.length = 0
+    f.mode = lg.FIX_LINE_BEFORE
+    f.title = i18.Tr("Free the old value first")
+    f.text = indent + code_disp(s, a, "mem.Free(") + owner + "." + written_name(a, lhs) + code_disp(
+        s, a, " as void*)"
+    ) + "\n"
+    f.preferred = true
+    queue_fix(f)
+end
+
+func of_report(
+    s &: Sema,
+    a &: at.Ast,
+    f &: OfFlow,
+    i: int,
+    node: int,
+    site: int,
+    all: bool,
+    callee: int,
+    inner: int
+):
+    mut owner := f.names.Get(i)
+    if str.Equals(owner, "this"):
+        owner = kw_spell(s, s.file, tok.TK_KW_THIS)
+    end
+    field := f.fields.Get(i)
+    dg.SetLabelRange(span_of(a, node), i18.Tr("overwritten here without freeing"))
+    if site != 0 and site != node:
+        of_label(s, a, site, i18.Tr("allocated here"))
+    end
+    if callee != 0:
+        of_label(s, a, inner, i18.Tr("the method assigns here without freeing the old value"))
+        mname := at.At(a, callee).name
+        help := i18.Tr("free the old value inside the method before it assigns the new one, for example with mem.Free(this.field as void*)")
+        if all:
+            serr_help(
+                s,
+                250,
+                span_of(a, node),
+                co.Format3(
+                    i18.Tr("calling '%s' overwrites '%s.%s' without freeing the heap string it holds"),
+                    co.ArgStr(mname),
+                    co.ArgStr(owner),
+                    co.ArgStr(field)
+                ),
+                help
+            )
+        else:
+            swarn_help(
+                s,
+                343,
+                span_of(a, node),
+                co.Format3(
+                    i18.Tr("calling '%s' overwrites '%s.%s' without freeing the heap string it holds on some paths"),
+                    co.ArgStr(mname),
+                    co.ArgStr(owner),
+                    co.ArgStr(field)
+                ),
+                help
+            )
+        end
+        ret
+    end
+    if all:
+        of_free_fix(s, a, node, at.At(a, node).a)
+    end
+    help2 := i18.Tr("free the old value first with mem.Free(x.field as void*), then assign the new one")
+    if all:
+        serr_help(
+            s,
+            250,
+            span_of(a, node),
+            co.Format2(
+                i18.Tr("assigning over '%s.%s' leaks the heap string it already holds"),
+                co.ArgStr(owner),
+                co.ArgStr(field)
+            ),
+            help2
+        )
+    else:
+        swarn_help(
+            s,
+            343,
+            span_of(a, node),
+            co.Format2(
+                i18.Tr("assigning over '%s.%s' leaks the heap string it holds on some paths"),
+                co.ArgStr(owner),
+                co.ArgStr(field)
+            ),
+            help2
+        )
+    end
+end
+
+func of_overwrite(s &: Sema, a &: at.Ast, f &: OfFlow, st &: Vector<int>, i: int, node: int, cond: bool):
+    old := of_slot_bits(st, i)
+    if cond:
+        of_slot_set(st, i, OF_ESC | of_lineage(old), 0)
+        ret
+    end
+    if f.report and (old & OF_ESC) == 0 and (old & OF_OWN) != 0:
+        all := (old & (OF_NONE | OF_ENTRY)) == 0
+        of_report(s, a, f, i, node, st.Get(i * 2 + 1), all, 0, 0)
+    end
+    mut lin := of_lineage(old)
+    if (old & OF_ENTRY) != 0:
+        if (old & (OF_NONE | OF_ESC | OF_OWN)) == 0:
+            lin = OF_LEAKED
+        else:
+            lin |= OF_LEAKED
+        end
+    end
+    st.Set(i * 2, OF_OWN | lin)
+    st.Set(i * 2 + 1, node)
+end
+
+func of_consume(st &: Vector<int>, i: int):
+    old := of_slot_bits(st, i)
+    of_slot_set(st, i, OF_NONE | of_lineage(old), 0)
+end
+
+func of_escape(st &: Vector<int>, i: int):
+    old := of_slot_bits(st, i)
+    of_slot_set(st, i, OF_ESC | of_lineage(old), 0)
+end
+
+func of_method_effect(
+    s &: Sema,
+    a &: at.Ast,
+    f &: OfFlow,
+    st &: Vector<int>,
+    i: int,
+    call: int,
+    decl: int,
+    cond: bool
+):
+    eff := of_msum(s, a, decl, f.keys.Get(i), f.fields.Get(i))
+    if eff < 0 or (eff & OF_ESC) != 0:
+        of_escape(st, i)
+        ret
+    end
+    old := of_slot_bits(st, i)
+    leaks := (eff & OF_LEAKED) != 0
+    if cond and (leaks or (eff & OF_OWN) != 0):
+        of_escape(st, i)
+        ret
+    end
+    if leaks and f.report and (old & OF_ESC) == 0 and (old & OF_OWN) != 0:
+        all := (eff & OF_CLEAN) == 0 and (old & (OF_NONE | OF_ENTRY)) == 0
+        of_report(s, a, f, i, call, st.Get(i * 2 + 1), all, decl, of_msum_site(s, decl, f.keys.Get(i), f.fields.Get(i)))
+    end
+    mut nb := 0
+    if (eff & OF_ENTRY) != 0:
+        nb = old & (OF_NONE | OF_OWN | OF_ENTRY | OF_ESC)
+    end
+    if (eff & OF_OWN) != 0:
+        nb |= OF_OWN
+    end
+    if (eff & OF_NONE) != 0:
+        nb |= OF_NONE
+    end
+    mut lin := of_lineage(old)
+    if leaks and (old & OF_ENTRY) != 0:
+        if (eff & OF_CLEAN) == 0 and (old & (OF_NONE | OF_ESC | OF_OWN)) == 0:
+            lin = OF_LEAKED
+        else:
+            lin |= OF_LEAKED
+        end
+    end
+    st.Set(i * 2, nb | lin)
+    if (eff & OF_OWN) != 0:
+        st.Set(i * 2 + 1, call)
+    end
+end
+
+func of_init_slots(s &: Sema, a &: at.Ast, f &: OfFlow, st &: Vector<int>, name: str, init: int, site: int):
+    mut fields := ""
+    mut known := false
+    if init != 0:
+        fields = su_own_fields_expr(s, a, init)
+        known = not str.Equals(fields, "*")
+    end
+    repeat f.nslot in i:
+        if not str.Equals(f.names.Get(i), name):
+            continue
+        end
+        old := of_slot_bits(st, i)
+        if not known:
+            of_slot_set(st, i, OF_ESC | of_lineage(old), 0)
+        else su_fields_has(fields, f.fields.Get(i)):
+            st.Set(i * 2, OF_OWN | of_lineage(old))
+            st.Set(i * 2 + 1, site)
+        else:
+            of_slot_set(st, i, OF_NONE | of_lineage(old), 0)
+        end
+    end
+end
+
+func of_whole_reader(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, r: int): bool:
+    mut cur := r
+    mut p := su_parent(pm, cur)
+    until p != 0 and at.KindOf(a, p) == at.AST_CAST:
+        cur = p
+        p = su_parent(pm, cur)
+    end
+    if p == 0:
+        ret false
+    end
+    k := at.KindOf(a, p)
+    if k == at.AST_EXPR_STMT:
         ret true
     end
-    mut v := at.At(a, st).a
-    until v != 0 and at.KindOf(a, v) == at.AST_CAST:
-        v = at.At(a, v).a
+    ret k == at.AST_CALL and at.At(a, p).a != cur and ow_reader_call(s, a, p)
+end
+
+func of_conditional(a &: at.Ast, pm &: HashMap<int, int>, r: int, root: int): bool:
+    mut cur := r
+    mut p := su_parent(pm, cur)
+    until p != 0 and cur != root:
+        k := at.KindOf(a, p)
+        if k == at.AST_TERNARY and at.At(a, p).a != cur:
+            ret true
+        end
+        if k == at.AST_BINARY and at.At(a, p).b == cur and
+            (at.At(a, p).op == tok.TK_AND or at.At(a, p).op == tok.TK_OR):
+            ret true
+        end
+        if k == at.AST_MATCH or k == at.AST_MATCH_ARM or k == at.AST_BLOCK or k == at.AST_LAMBDA:
+            ret true
+        end
+        cur = p
+        p = su_parent(pm, cur)
     end
-    ret v != 0 and at.KindOf(a, v) == at.AST_STRUCT_LIT
+    ret false
+end
+
+func of_event(s &: Sema, a &: at.Ast, f &: OfFlow, st &: Vector<int>, r: int, root: int):
+    nm := at.KindOf(a, r) == at.AST_THIS ? "this" : at.At(a, r).name
+    cond := of_conditional(a, f.pm, r, root)
+    p := su_parent(f.pm, r)
+    if p != 0 and at.KindOf(a, p) == at.AST_MEMBER and at.At(a, p).a == r:
+        fld := at.At(a, p).name
+        q := su_parent(f.pm, p)
+        if q != 0 and at.KindOf(a, q) == at.AST_CALL and at.At(a, q).a == p:
+            decl := su_call_decl(s, q)
+            repeat f.nslot in i:
+                if str.Equals(f.names.Get(i), nm):
+                    of_method_effect(s, a, f, st, i, q, decl, cond)
+                end
+            end
+            ret
+        end
+        repeat f.nslot in j:
+            if not str.Equals(f.names.Get(j), nm) or not str.Equals(f.fields.Get(j), fld):
+                continue
+            end
+            if q != 0 and at.KindOf(a, q) == at.AST_ASSIGN and at.At(a, q).a == p:
+                if at.At(a, q).op == tok.TK_ASSIGN:
+                    of_overwrite(s, a, f, st, j, q, cond)
+                else:
+                    of_escape(st, j)
+                end
+            else su_classify(s, a, f.pm, p) != SU_READ or of_stored(a, f.pm, p):
+                of_consume(st, j)
+            end
+        end
+        ret
+    end
+    if p != 0 and at.KindOf(a, p) == at.AST_ASSIGN and at.At(a, p).a == r:
+        if cond or at.At(a, p).op != tok.TK_ASSIGN:
+            repeat f.nslot in k:
+                if str.Equals(f.names.Get(k), nm):
+                    of_escape(st, k)
+                end
+            end
+        else:
+            of_init_slots(s, a, f, st, nm, at.At(a, p).b, p)
+        end
+        ret
+    end
+    if of_whole_reader(s, a, f.pm, r):
+        ret
+    end
+    repeat f.nslot in m:
+        if str.Equals(f.names.Get(m), nm):
+            of_consume(st, m)
+        end
+    end
+end
+
+func of_tracked(f &: OfFlow, name: str): bool:
+    repeat f.nslot in i:
+        if str.Equals(f.names.Get(i), name):
+            ret true
+        end
+    end
+    ret false
+end
+
+func of_walk(s &: Sema, a &: at.Ast, f &: OfFlow, st &: Vector<int>, nid: int, root: int):
+    if nid == 0:
+        ret
+    end
+    k := at.KindOf(a, nid)
+    if k == at.AST_LAMBDA:
+        ret
+    end
+    if k == at.AST_IDENTIFIER:
+        if of_tracked(f, at.At(a, nid).name):
+            of_event(s, a, f, st, nid, root)
+        end
+        ret
+    end
+    if k == at.AST_THIS:
+        if f.has_this:
+            of_event(s, a, f, st, nid, root)
+        end
+        ret
+    end
+    n := at.Get(a, nid)
+    if k == at.AST_VAR_DECL and of_tracked(f, n.name):
+        of_walk(s, a, f, st, n.a, root)
+        if nid == root:
+            of_init_slots(s, a, f, st, n.name, n.a, nid)
+        else:
+            repeat f.nslot in i:
+                if str.Equals(f.names.Get(i), n.name):
+                    of_escape(st, i)
+                end
+            end
+        end
+        ret
+    end
+    if k == at.AST_ASSIGN:
+        of_walk(s, a, f, st, n.b, root)
+        of_walk(s, a, f, st, n.a, root)
+        ret
+    end
+    if k == at.AST_CALL:
+        repeat n.list.Len() in j:
+            of_walk(s, a, f, st, n.list.Get(j), root)
+        end
+        of_walk(s, a, f, st, n.a, root)
+        ret
+    end
+    of_walk(s, a, f, st, n.a, root)
+    of_walk(s, a, f, st, n.b, root)
+    of_walk(s, a, f, st, n.c, root)
+    of_walk(s, a, f, st, n.d, root)
+    repeat n.list.Len() in j2:
+        of_walk(s, a, f, st, n.list.Get(j2), root)
+    end
+end
+
+func of_run_block(s &: Sema, a &: at.Ast, f &: OfFlow, g &: OwCfg, bi: int, st &: Vector<int>):
+    items := g.blocks.Get(bi).items
+    repeat items.Len() in i:
+        code := items.Get(i)
+        kind := code % 8
+        nid := code / 8
+        root := kind == OW_IT_DEFER ? at.At(a, nid).a : nid
+        of_walk(s, a, f, st, root, root)
+    end
+end
+
+func of_join(ins &: Vector<int>, off: int, st: Vector<int>): bool:
+    mut changed := false
+    repeat st.Len() / 2 in i:
+        old := ins.Get(off + i * 2)
+        nb := old | st.Get(i * 2)
+        if nb != old:
+            ins.Set(off + i * 2, nb)
+            changed = true
+        end
+        if ins.Get(off + i * 2 + 1) == 0:
+            ins.Set(off + i * 2 + 1, st.Get(i * 2 + 1))
+        end
+    end
+    ret changed
+end
+
+func of_solve(s &: Sema, a &: at.Ast, f &: OfFlow, init: Vector<int>): Vector<int>:
+    mut g := OwCfg {}
+    ow_build(g, a, f.body)
+    n := g.blocks.Len()
+    w := f.nslot * 2
+    mut ins := Vector {} as Vector<int>
+    mut live := Vector {} as Vector<bool>
+    mut inq := Vector {} as Vector<bool>
+    repeat n * w:
+        ins.Push(0)
+    end
+    repeat n:
+        live.Push(false)
+        inq.Push(false)
+    end
+    repeat w in z:
+        ins.Set(z, init.Get(z))
+    end
+    live.Set(OW_ENTRY, true)
+    saved := f.report
+    f.report = false
+    mut wl := Vector {} as Vector<int>
+    wl.Push(OW_ENTRY)
+    inq.Set(OW_ENTRY, true)
+    mut head := 0
+    budget := n * 64
+    mut st := Vector {} as Vector<int>
+    until head < wl.Len() and head < budget:
+        bi := wl.Get(head)
+        head++
+        inq.Set(bi, false)
+        st.Clear()
+        repeat w in c:
+            st.Push(ins.Get(bi * w + c))
+        end
+        of_run_block(s, a, f, g, bi, st)
+        succ := g.blocks.Get(bi).succ
+        repeat succ.Len() in si:
+            dest := succ.Get(si)
+            changed := of_join(ins, dest * w, st)
+            if (changed or not live.Get(dest)) and not inq.Get(dest):
+                wl.Push(dest)
+                inq.Set(dest, true)
+            end
+            live.Set(dest, true)
+        end
+    end
+    converged := head >= wl.Len()
+    f.report = saved
+    mut out := Vector {} as Vector<int>
+    repeat w in o:
+        out.Push(converged ? ins.Get(OW_EXIT * w + o) : OF_ESC)
+    end
+    if saved and converged:
+        repeat n in bi2:
+            if live.Get(bi2):
+                st.Clear()
+                repeat w in c2:
+                    st.Push(ins.Get(bi2 * w + c2))
+                end
+                of_run_block(s, a, f, g, bi2, st)
+            end
+        end
+    end
+    st.Free()
+    wl.Free()
+    inq.Free()
+    live.Free()
+    ins.Free()
+    ow_cfg_free(g)
+    ret out
+end
+
+func of_add_slots(s &: Sema, f &: OfFlow, name: str, key: str):
+    list := of_fields(s.own_ffields, key)
+    if str.Len(list) == 0:
+        ret
+    end
+    parts := str.Split(list, ",")
+    each part in parts:
+        if str.Len(part) > 0:
+            f.names.Push(name)
+            f.fields.Push(part)
+            f.keys.Push(key)
+            f.nslot++
+        end
+    end
+    parts.Free()
+end
+
+func of_this_key(a &: at.Ast, pm &: HashMap<int, int>, body: int): str:
+    mut refs := Vector {} as Vector<int>
+    defer refs.Free()
+    su_collect_refs(a, body, "this", refs)
+    if refs.Len() == 0:
+        ret ""
+    end
+    repeat refs.Len() in i:
+        if su_in_lambda(a, pm, refs.Get(i)):
+            ret ""
+        end
+    end
+    ret of_struct_key(a, refs.Get(0))
+end
+
+func of_flow_free(f &: OfFlow):
+    f.names.Free()
+    f.fields.Free()
+    f.keys.Free()
+    f.pm.Free()
+end
+
+func of_msum_key(s &: Sema, decl: int, key: str, field: str): int:
+    list := of_fields(s.own_ffields, key)
+    if str.Len(list) == 0:
+        ret -1
+    end
+    parts := str.Split(list, ",")
+    defer parts.Free()
+    repeat parts.Len() in i:
+        if i < 32 and str.Equals(parts.Get(i), field):
+            ret decl * 32 + i
+        end
+    end
+    ret -1
+end
+
+func of_msum_compute(s &: Sema, a &: at.Ast, decl: int, key: str):
+    list := of_fields(s.own_ffields, key)
+    parts := str.Split(list, ",")
+    np := parts.Len()
+    parts.Free()
+    repeat np in m:
+        s.own_msum.Put(decl * 32 + m, OF_ESC)
+    end
+    body := at.At(a, decl).a
+    if body == 0 or g_of_depth >= 8:
+        ret
+    end
+    if not of_mentions(a, body, "this"):
+        repeat np in m2:
+            s.own_msum.Put(decl * 32 + m2, OF_ENTRY | OF_CLEAN)
+        end
+        ret
+    end
+    mut f := OfFlow {}
+    f.body = body
+    f.has_this = true
+    su_par_build(a, body, 0, f.pm)
+    if str.Equals(of_this_key(a, f.pm, body), key):
+        of_add_slots(s, f, "this", key)
+    end
+    if f.nslot == np:
+        mut init := Vector {} as Vector<int>
+        repeat f.nslot:
+            init.Push(OF_ENTRY | OF_CLEAN)
+            init.Push(0)
+        end
+        g_of_depth++
+        mut out := of_solve(s, a, f, init)
+        g_of_depth--
+        repeat f.nslot in j:
+            s.own_msum.Put(decl * 32 + j, out.Get(j * 2))
+            s.own_msite.Put(decl * 32 + j, out.Get(j * 2 + 1))
+        end
+        out.Free()
+        init.Free()
+    end
+    of_flow_free(f)
+end
+
+func of_msum(s &: Sema, a &: at.Ast, decl: int, key: str, field: str): int:
+    if decl == 0 or at.KindOf(a, decl) != at.AST_FUNC_DEF:
+        ret -1
+    end
+    k := of_msum_key(s, decl, key, field)
+    if k < 0:
+        ret -1
+    end
+    if not s.own_msum.Has(k):
+        of_msum_compute(s, a, decl, key)
+    end
+    if not s.own_msum.Has(k):
+        ret -1
+    end
+    ret s.own_msum.Get(k)
+end
+
+func of_msum_site(s &: Sema, decl: int, key: str, field: str): int:
+    k := of_msum_key(s, decl, key, field)
+    if k < 0 or not s.own_msite.Has(k):
+        ret 0
+    end
+    ret s.own_msite.Get(k)
+end
+
+func of_binders_clash(a &: at.Ast, body: int, name: str): bool:
+    mut loops := Vector {} as Vector<int>
+    defer loops.Free()
+    su_collect_kind(a, body, at.AST_EACH, loops)
+    su_collect_kind(a, body, at.AST_REPEAT, loops)
+    repeat loops.Len() in i:
+        l := loops.Get(i)
+        if str.Equals(at.At(a, l).name, name):
+            ret true
+        end
+        c := at.At(a, l).c
+        if at.KindOf(a, l) == at.AST_EACH and c != 0 and str.Equals(at.At(a, c).name, name):
+            ret true
+        end
+    end
+    ret false
 end
 
 func of_report_overwritten(s &: Sema, a &: at.Ast, body: int):
     if of_std(s.file) or s.own_ffields.Size() == 0:
         ret
     end
-    mut blocks := Vector {} as Vector<int>
+    mut f := OfFlow {}
+    f.body = body
+    f.report = true
+    su_par_build(a, body, 0, f.pm)
     mut decls := Vector {} as Vector<int>
-    mut pm := HashMap {} as HashMap<int, int>
-    defer blocks.Free()
-    defer decls.Free()
-    defer pm.Free()
-    su_collect_kind(a, body, at.AST_BLOCK, blocks)
     su_collect_kind(a, body, at.AST_VAR_DECL, decls)
-    su_par_build(a, body, 0, pm)
-    repeat blocks.Len() in b:
-        blk := blocks.Get(b)
-        repeat at.ChildCount(a, blk) in j:
-            st := at.Child(a, blk, j)
-            mut name := ""
-            mut field := ""
-            base := of_target(a, st, name, field)
-            if base == 0 or str.EndsWith(at.At(a, base).type_str, "*") or not of_owned(
-                s, of_struct_key(a, base), field
-            ) or not of_local_value(a, pm, body, decls, name):
-                continue
-            end
-            if of_given_before(s, a, pm, blk, j, name, field):
-                serr_help(
-                    s,
-                    250,
-                    span_of(a, st),
-                    co.Format2(
-                        i18.Tr("assigning over '%s.%s' leaks the heap string it already holds"),
-                        co.ArgStr(name),
-                        co.ArgStr(field)
-                    ),
-                    i18.Tr(
-                        "free the old value first with mem.Free(x.field as void*), then assign the new one"
-                    )
-                )
+    repeat decls.Len() in di:
+        d := decls.Get(di)
+        name := at.At(a, d).name
+        init := at.At(a, d).a
+        if init == 0 or str.EndsWith(at.At(a, init).type_str, "*") or of_tracked(f, name):
+            continue
+        end
+        key := of_struct_key(a, init)
+        if str.Len(of_fields(s.own_ffields, key)) == 0:
+            continue
+        end
+        mut same := 0
+        repeat decls.Len() in dj:
+            if str.Equals(at.At(a, decls.Get(dj)).name, name):
+                same++
             end
         end
+        if same != 1 or of_binders_clash(a, body, name):
+            continue
+        end
+        mut refs := Vector {} as Vector<int>
+        su_collect_refs(a, body, name, refs)
+        mut captured := false
+        repeat refs.Len() in ri:
+            if su_in_lambda(a, f.pm, refs.Get(ri)):
+                captured = true
+            end
+        end
+        refs.Free()
+        if not captured:
+            of_add_slots(s, f, name, key)
+        end
     end
+    decls.Free()
+    tkey := of_this_key(a, f.pm, body)
+    if str.Len(tkey) > 0 and str.Len(of_fields(s.own_ffields, tkey)) > 0:
+        f.has_this = true
+        of_add_slots(s, f, "this", tkey)
+    end
+    if f.nslot == 0:
+        of_flow_free(f)
+        ret
+    end
+    mut init := Vector {} as Vector<int>
+    repeat f.nslot in i:
+        init.Push(str.Equals(f.names.Get(i), "this") ? OF_ENTRY | OF_CLEAN : 0)
+        init.Push(0)
+    end
+    mut out := of_solve(s, a, f, init)
+    out.Free()
+    init.Free()
+    of_flow_free(f)
 end
 
 func of_holds_owned(s &: Sema, a &: at.Ast, v: int): bool:

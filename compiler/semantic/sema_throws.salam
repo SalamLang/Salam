@@ -128,21 +128,169 @@ func th_error_type(s &: Sema): int:
     ret es != 0 ? sym_at(s, es).ty : TYPE_NONE
 end
 
+func th_lam_throws(s &: Sema, a &: at.Ast): bool:
+    ret s.lam.Len() > 0 and at.At(a, s.lam.Get(s.lam.Len() - 1).node).is_throws
+end
+
 func th_fn_throws(s &: Sema, a &: at.Ast): bool:
-    if s.cur_func == 0 or s.lam.Len() > 0:
+    if s.cur_func == 0:
         ret false
+    end
+    if s.lam.Len() > 0:
+        ret th_lam_throws(s, a)
     end
     d := sig_at(s, s.cur_func).decl
     ret d != 0 and at.At(a, d).is_throws
 end
 
 func th_fn_void(s &: Sema, a &: at.Ast): bool:
+    if s.lam.Len() > 0:
+        ret sig_at(s, s.cur_func).th_void
+    end
     d := sig_at(s, s.cur_func).decl
     if d == 0 or at.At(a, d).ty == 0:
         ret false
     end
     tn := at.At(a, at.At(a, d).ty)
     ret tn.list.Len() == 1 and at.At(a, tn.list.Get(0)).synthetic
+end
+
+func th_has_value_ret(a &: at.Ast, nid: int): bool:
+    if nid == 0:
+        ret false
+    end
+    n := at.At(a, nid)
+    if n.kind == at.AST_LAMBDA:
+        ret false
+    end
+    if n.kind == at.AST_RETURN and n.a != 0 and not n.is_throws and not n.is_noinline:
+        ret true
+    end
+    if th_has_value_ret(a, n.a) or th_has_value_ret(a, n.b) or th_has_value_ret(a, n.c) or
+        th_has_value_ret(a, n.d):
+        ret true
+    end
+    repeat n.list.Len() in i:
+        if th_has_value_ret(a, n.list.Get(i)):
+            ret true
+        end
+    end
+    ret false
+end
+
+func th_throws_of(s &: Sema, a &: at.Ast, sp: co.SrcSpan, t: int, is_void: bool): int:
+    sema_load_err_prelude(s, a)
+    tn := new_node_at(a, at.AST_TYPE, sp)
+    at.SetName(a, tn, "Throws")
+    mut tv := at.Get(a, tn)
+    tv.is_throws = true
+    at.Put(a, tn, tv)
+    mut inner := 0
+    if is_void:
+        inner = new_node_at(a, at.AST_TYPE, sp)
+        at.SetName(a, inner, "bool")
+        mut iv := at.Get(a, inner)
+        iv.synthetic = true
+        at.Put(a, inner, iv)
+    else:
+        inner = g_type_to_ast(s, a, t, sp)
+    end
+    at.AddChild(a, tn, inner)
+    ret sema_resolve_type(s, a, tn)
+end
+
+func th_lam_unresolved(s &: Sema, a &: at.Ast): bool:
+    ret s.lam.Len() > 0 and th_lam_throws(s, a) and sig_at(s, s.cur_func).infer_ret
+end
+
+func th_lam_flush(s &: Sema, a &: at.Ast, lam: int):
+    mut keep := Vector {} as Vector<int>
+    pend := s.th_pend
+    mut i := 0
+    until i + 2 < pend.Len():
+        if pend.Get(i) == lam:
+            saved := s.cur
+            saved_lang := s.skip_lang
+            s.cur = pend.Get(i + 2)
+            s.skip_lang = true
+            th_wrap_return(s, a, pend.Get(i + 1))
+            check_stmt(s, a, pend.Get(i + 1))
+            s.skip_lang = saved_lang
+            s.cur = saved
+        else:
+            keep.Push(pend.Get(i))
+            keep.Push(pend.Get(i + 1))
+            keep.Push(pend.Get(i + 2))
+        end
+        i += 3
+    end
+    s.th_pend = keep
+    pend.Free()
+end
+
+func th_lam_resolve(s &: Sema, a &: at.Ast, sp: co.SrcSpan, t: int, is_void: bool):
+    rt := th_throws_of(s, a, sp, t, is_void)
+    mut sg := sig_at(s, s.cur_func)
+    sg.ret_type = rt
+    sg.ret_span = sp
+    sg.infer_ret = false
+    sg.th_void = is_void
+    sig_put(s, s.cur_func, sg)
+    th_lam_flush(s, a, s.lam.Get(s.lam.Len() - 1).node)
+end
+
+func th_lam_defer(s &: Sema, a &: at.Ast, nid: int): bool:
+    n := at.Get(a, nid)
+    sp := span_of(a, nid)
+    lam := s.lam.Get(s.lam.Len() - 1).node
+    if n.is_throws:
+        s.th_pend.Push(lam)
+        s.th_pend.Push(nid)
+        s.th_pend.Push(s.cur)
+        ret true
+    end
+    if n.a == 0:
+        th_lam_resolve(s, a, sp, TYPE_NONE, true)
+        ret false
+    end
+    t := sema_check_expr(s, a, n.a)
+    if type_is_error(s, t):
+        ret false
+    end
+    tmp := "__tl" + str.FromInt(nid as i64)
+    s.pre_stmts.Push(th_checked_decl(s, a, sp, tmp, n.a, t))
+    mut rv := at.Get(a, nid)
+    rv.a = try_ident(a, sp, tmp)
+    at.Put(a, nid, rv)
+    th_lam_resolve(s, a, sp, t, false)
+    ret false
+end
+
+func th_lam_finish(s &: Sema, a &: at.Ast, lam: int):
+    sp := span_of(a, lam)
+    if sig_at(s, s.cur_func).infer_ret:
+        th_lam_resolve(s, a, sp, TYPE_NONE, true)
+    end
+    if not sig_at(s, s.cur_func).th_void:
+        ret
+    end
+    body := at.Get(a, lam).a
+    if body == 0:
+        ret
+    end
+    n := at.ChildCount(a, body)
+    if n > 0:
+        last := at.At(a, at.Child(a, body, n - 1))
+        if last.kind == at.AST_RETURN and last.synthetic:
+            ret
+        end
+    end
+    rs := new_node_at(a, at.AST_RETURN, span_of(a, body))
+    mut rv := at.Get(a, rs)
+    rv.synthetic = true
+    at.Put(a, rs, rv)
+    at.AddChild(a, body, rs)
+    check_stmt(s, a, rs)
 end
 
 func th_ctx_index(s &: Sema): int:
@@ -538,6 +686,7 @@ func th_wrap_return(s &: Sema, a &: at.Ast, nid: int):
     mut nv := at.Get(a, nid)
     nv.a = holder
     nv.synthetic = true
+    nv.is_noinline = n.a == 0
     at.Put(a, nid, nv)
 end
 

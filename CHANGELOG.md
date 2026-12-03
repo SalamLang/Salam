@@ -13,6 +13,10 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 - Destructuring nests: `a, (b, c) := t` and `(p, q), (r, s) := pairs` take nested tuples apart, with `_` and `mut` at any depth, and a match arm may nest tuple patterns, as in `(1, (x, 2))`. A nested group needs at least 2 names.
 - Struct destructuring: `P { x, y } := p` declares `x` and `y` from the fields of `p`, `P { y = height } := p` renames one, and `{ x, y } := p` takes the struct type from the value. Fields can nest with `{ ... }` or `( ... )`. A type name that does not match the value is E075 and a value that is not a struct is E076.
 
+- A generic function with explicit type arguments is a function value: `f := id<int>` has type `func (int) int`, so it can be called, passed to a `func (int) int` parameter, or stored in a struct field or a `Vector`. The parser reads `name<Type>` as a value when it ends the expression (at a line end, `)`, `,`, `]` or `}`). A bare generic name is still E073.
+
+- `dyn` values can be taken apart again: `match a:` with arms `Dog d:` and `Cat c:` (and `else:`) picks by the concrete type, and `a as Dog` is a checked downcast that stops the program with a message on a mismatch. Each vtable gains one trailing 8 byte type id; method slots are unchanged, so existing `dyn` code behaves the same. Type patterns work in a match statement, not in a match expression.
+
 ### Changed
 
 - Named arguments work for a lambda held in an immutable variable (`area(h = 3, w = 4)`). A function-typed parameter still has no names (E334).
@@ -28,6 +32,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 - A `"""` string holding `${{` now interpolates; write `$${{` to keep the characters. No such string existed in the repository.
 
+- A `switch` arm that can reach the next arm without ending in `break`, `ret`, `continue` or `throw` is an error (E339, Persian message with `عبور`): running on into the next arm must be written with `fallthrough` (`عبور`), alone on the last line of the arm. An empty arm that only stacks labels is the same case; write `1, 2:`. `salam check --fix` adds `fallthrough`, which keeps the program exactly as it behaved. `--lint=no-fallthrough` and `lint-no-fallthrough` are accepted and do nothing (the rule is always on); `match` is unchanged. Migrating the repository also found two missing `break`s in the switch-lint fixer, which wrote `>` for `<` and `<=` (#4610).
 - `else if cond:` is an error (E424, Persian `وگرنه اگر شرط:`): a chain of conditions is written `else cond:`, one keyword for the job. The fix-it removes the `if`, and `salam check --fix` applies it. `else cond:`, `else:` and chains inside an if expression are unchanged. The repository itself, its docs, books and lessons now use `else cond:` everywhere. (#4581)
 
 ## 0.7.4 (2026-12-01)

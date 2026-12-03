@@ -14,7 +14,7 @@ Write `<T>` after the name and the function or struct works for any type `T`. Fo
 
 {{example.generics}}
 
-The type of a generic function comes from its arguments: `larger(3, 9)` uses `int` and `larger("a", "b")` uses `str`. You cannot name the type at the call (`larger<int>(3, 9)` does not parse), so if a literal should have another type, cast it with `as`. A generic struct takes its type from the cast, as in `Box { ... } as Box<str>`.
+The type of a generic function comes from its arguments: `larger(3, 9)` uses `int` and `larger("a", "b")` uses `str`. You can also name the type at the call, `larger<i64>(3, 9)`. Written without a call, `larger<int>` is a function value of type `func (int, int) int` that you can store in a variable or pass to another function (a bare `larger` has no type yet and is an error). A generic struct takes its type from the cast, as in `Box { ... } as Box<str>`.
 
 The body has to make sense for every type you call it with. `larger` compares with `>`, which works for numbers and strings. Call it with two structs and the compiler stops with `E021: cannot compare 'P' and 'P'`.
 

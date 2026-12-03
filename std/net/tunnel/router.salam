@@ -211,12 +211,17 @@ pub struct Router:
     pub func Match(target: Addr): str:
         n := this.rules.Len()
         mut ips := Vector {} as Vector<Vector<int>>
+        defer _free_ip_lists(ips)
         mut resolved := false
         repeat n in i:
             if not resolved and this.has_resolver and target.kind == ADDR_DOMAIN and _rule_has_ip(
                 this.rules[i]
             ):
-                ips = this.Resolve(_strip_dot(target.host))
+                found := this.Resolve(_strip_dot(target.host))
+                each ip in found:
+                    ips.Push(ip)
+                end
+                found.Free()
                 resolved = true
             end
             if RuleMatchesResolved(this.rules[i], target, ips):
@@ -259,9 +264,13 @@ func _ip_in(net: Vector<int>, prefix: int, ip: Vector<int>): bool:
 end
 
 func _strip_dot(s: str): str:
-    mut h := s
-    if h.Len() > 0 and h.EndsWith("."): h = h.Substr(0, h.Len() - 1) end
-    ret str.Lower(h)
+    if s.Len() > 0 and s.EndsWith("."):
+        cut := s.Substr(0, s.Len() - 1)
+        out := str.Lower(cut)
+        mem.Free(cut as void*)
+        ret out
+    end
+    ret str.Lower(s)
 end
 
 func _rule_has_ip(r: Rule): bool:
@@ -279,7 +288,9 @@ func _domain_match(m: Matcher, host: str): bool:
     else m.kind == M_SUFFIX:
         if host == m.value: ret true end
         dotted := "." + m.value
-        ret host.Len() > dotted.Len() and host.EndsWith(dotted)
+        hit := host.Len() > dotted.Len() and host.EndsWith(dotted)
+        mem.Free(dotted as void*)
+        ret hit
     else m.kind == M_KEYWORD:
         ret host.Includes(m.value)
     else m.kind == M_REGEX:
@@ -347,6 +358,13 @@ func _ip_hit(m: Matcher, ip: Vector<int>): bool:
     ret false
 end
 
+func _free_ip_lists(lists: Vector<Vector<int>>):
+    each ip in lists:
+        ip.Free()
+    end
+    lists.Free()
+end
+
 @en "NewRule"
 @fa "قاعده جدید"
 pub func NewRule(tag: str): Rule:
@@ -363,8 +381,16 @@ end
 @fa "قاعده پسوند"
 pub func RuleSuffix(r &: Rule, suffix: str):
     mut s := _strip_dot(suffix)
-    if s.StartsWith("*."): s = s.Substr(2, s.Len() - 2) end
-    if s.StartsWith("."): s = s.Substr(1, s.Len() - 1) end
+    if s.StartsWith("*."):
+        cut := s.Substr(2, s.Len() - 2)
+        mem.Free(s as void*)
+        s = cut
+    end
+    if s.StartsWith("."):
+        cut := s.Substr(1, s.Len() - 1)
+        mem.Free(s as void*)
+        s = cut
+    end
     r.dest.Push(Matcher { kind = M_SUFFIX, value = s })
 end
 
@@ -441,30 +467,33 @@ pub func RulePort(r &: Rule, spec: str): bool:
     repeat parts.Len() in i:
         p := _trim(parts[i])
         if p.Len() == 0:
+            mem.Free(p as void*)
             ok = false
             continue
         end
         dash := p.Find("-")
         mut lo := 0
         mut hi := 0
+        mut digits := true
         if dash > 0:
             a := p.Substr(0, dash)
             b := p.Substr(dash + 1, p.Len() - dash - 1)
-            if not _all_digits(a) or not _all_digits(b):
-                ok = false
-                continue
+            digits = _all_digits(a) and _all_digits(b)
+            if digits:
+                lo = a.ToInt()
+                hi = b.ToInt()
             end
-            lo = a.ToInt()
-            hi = b.ToInt()
+            mem.Free(a as void*)
+            mem.Free(b as void*)
         else:
-            if not _all_digits(p):
-                ok = false
-                continue
+            digits = _all_digits(p)
+            if digits:
+                lo = p.ToInt()
+                hi = lo
             end
-            lo = p.ToInt()
-            hi = lo
         end
-        if lo > hi or hi > 65535:
+        if not digits or lo > hi or hi > 65535:
+            mem.Free(p as void*)
             ok = false
             continue
         end

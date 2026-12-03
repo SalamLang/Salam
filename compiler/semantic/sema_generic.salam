@@ -1,5 +1,6 @@
 package semantic
 
+import mem
 import str
 
 include co "../sal_core.salam"
@@ -683,22 +684,18 @@ func g_check_bounds(
             mut pos := 0
             until pos <= str.Len(bound):
                 nxt := str.IndexFrom(bound, "+", pos)
-                mut piece := ""
-                if nxt < 0:
-                    piece = str.Trim(str.Substr(bound, pos, str.Len(bound) - pos))
-                    pos = str.Len(bound) + 1
-                else:
-                    piece = str.Trim(str.Substr(bound, pos, nxt - pos))
-                    pos = nxt + 1
-                end
+                stop := nxt < 0 ? str.Len(bound) : nxt
+                piece := str.Trim(str.Substr(bound, pos, stop - pos))
+                pos = stop + 1
                 if str.Len(piece) > 0:
-                    piece = gb_subst_text(s, a, piece, tmpl, argtypes)
+                    subst := gb_subst_text(s, a, piece, tmpl, argtypes)
                     if not iface_satisfied(
-                        s, a, argtypes.Get(i), piece, at.Typaram(a, tmpl, i), sp
+                        s, a, argtypes.Get(i), subst, at.Typaram(a, tmpl, i), sp
                     ):
                         ok = false
                     end
                 end
+                mem.Free(piece as void*)
             end
         end
     end
@@ -2093,4 +2090,82 @@ func g_instantiate_iface(
     end
     s.lang = save_lang
     ret sym
+end
+
+func g_func_value_fail(s &: Sema, a &: at.Ast, nid: int, sp: co.SrcSpan, why: str): int:
+    serr(
+        s,
+        73,
+        sp,
+        co.Format1(
+            i18.Tr("a generic function cannot be used as a value here: %s"), co.ArgStr(why)
+        )
+    )
+    ret sema_decorate(s, a, nid, sema_err_ty(s))
+end
+
+func g_func_value(s &: Sema, a &: at.Ast, nid: int, sym: int, sp: co.SrcSpan): int:
+    tmpl := sym_at(s, sym).decl
+    mut tsv := sym_at(s, sym)
+    tsv.used = true
+    sym_put(s, sym, tsv)
+    targs := g_pre_resolve_targs(s, a, at.Get(a, nid).list)
+    inst := g_instantiate_func(s, a, tmpl, targs, sp)
+    targs.Free()
+    if inst == 0:
+        ret sema_decorate(s, a, nid, sema_err_ty(s))
+    end
+    isig := sig_at(s, sym_at(s, inst).overloads.Get(0))
+    dn := at.Get(a, isig.decl)
+    if isig.infer_ret:
+        ret g_func_value_fail(
+            s, a, nid, sp, i18.Tr("write the return type of the function")
+        )
+    end
+    if isig.variadic:
+        ret g_func_value_fail(
+            s, a, nid, sp, i18.Tr("variadic functions cannot become values")
+        )
+    end
+    mut params := Vector {} as Vector<int>
+    call := new_node_at(a, at.AST_CALL, sp)
+    callee := new_node_at(a, at.AST_IDENTIFIER, sp)
+    at.SetName(a, callee, sym_at(s, inst).name)
+    mut cn := at.Get(a, call)
+    cn.a = callee
+    at.Put(a, call, cn)
+    repeat dn.list.Len() in i:
+        if at.Get(a, dn.list.Get(i)).is_ref:
+            params.Free()
+            ret g_func_value_fail(
+                s, a, nid, sp, i18.Tr("it has a reference parameter")
+            )
+        end
+        pname := "_fv" + str.FromInt(i as i64)
+        pid := new_node_at(a, at.AST_PARAM, sp)
+        at.SetName(a, pid, pname)
+        at.SetTypeNode(a, pid, g_type_to_ast(s, a, isig.params.Get(i), sp))
+        params.Push(pid)
+        arg := new_node_at(a, at.AST_IDENTIFIER, sp)
+        at.SetName(a, arg, pname)
+        at.AddChild(a, call, arg)
+    end
+    body := new_node_at(a, at.AST_BLOCK, sp)
+    mut st := 0
+    if ty_at(s, isig.ret_type).kind == TY_VOID:
+        st = new_node_at(a, at.AST_EXPR_STMT, sp)
+    else:
+        st = new_node_at(a, at.AST_RETURN, sp)
+    end
+    mut sv := at.Get(a, st)
+    sv.a = call
+    at.Put(a, st, sv)
+    at.AddChild(a, body, st)
+    mut nv := at.Get(a, nid)
+    nv.kind = at.AST_LAMBDA
+    nv.a = body
+    nv.list = params
+    nv.name = ""
+    at.Put(a, nid, nv)
+    ret sema_check_expr(s, a, nid)
 end

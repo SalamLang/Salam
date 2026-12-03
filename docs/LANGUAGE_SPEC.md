@@ -204,6 +204,7 @@ Notes.
 - A `const` name is one word. A top-level `const` must be computable at compile time (E167).
 - The body of a generic function or method is checked at the declaration for calls on a parameter whose type is a type parameter, or on the element of a `Vector<T>` parameter: a method missing from the bound is E017, a method called with no bound is warning W341. Everything else in the body is checked when an instance is made.
 - A function with no `":" Type` has no result. `main` returns the exit code, `0` when it has no `ret`.
+- A `dyn I` value carries a type id in its vtable. `match a:` with arms `Dog d:` (a concrete struct that implements `I` and a name for its copy) and an optional `else:` selects by the concrete type; the form is a statement, arms take no `if` guard. `a as Dog` is the checked cast: it yields the `Dog` or stops the program with a message. Targets must be structs; E077 reports a malformed type-pattern match and E002 a target that does not implement the interface.
 - An interface may have type parameters (`interface Container<T>`). `dyn Container<int>` and a bound `<C: Container<int>>` instantiate it; `impl Container<int> on X`, `use Container<int>` and default methods in a generic interface are not supported.
 - A method of a generic struct may have its own type parameters (`func Map<U>(f: func (T) U): Vector<U>`). They are inferred from the call's arguments; one specialization is compiled per distinct set of arguments.
 - An error found while checking a generic instance carries a note `instantiated from file:line` naming the call that created it.
@@ -225,6 +226,7 @@ DynType     ::= "dyn" DottedName { Suffix }
 
 - Primitive type names: `bool char str uchar i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 usize f32 f64` plus the aliases `int` (`i32`), `uint`, `float` (`f64`) and `size`. Persian names: `منطقی نویسه رشته صحیح۸ صحیح۱۶ صحیح۳۲ صحیح صحیح۶۴ صحیح۱۲۸ طبیعی۸ طبیعی۱۶ طبیعی۳۲ طبیعی طبیعی۶۴ طبیعی۱۲۸ اندازه اعشار۳۲ اعشار اعشار۶۴`.
 - `T[]` is a slice, `T[N]` an array, `T*` a pointer, `T**` a pointer to a pointer.
+- A generic function with explicit type arguments is a value: `f := id<int>` has type `func (int) int` and can be called, passed, stored in a struct or a `Vector`. A bare generic name is E073, and a function with a reference parameter or an inferred return type cannot be used this way.
 - Containers are generic library types: `Vector<T>`, `HashMap<K, V>` (Persian `وکتور`, `نگاشت`). An empty one is written with a struct literal and a cast: `Vector {} as Vector<int>`. A generic struct literal takes its type arguments from the field values (`Box { v = 3 }` is a `Box<i32>`), or they are written after the name (`Box<i64> { v = 3 }`, the same as `Box { v = 3 } as Box<i64>`).
 - Tuples are values: `(i32, str)`. Fields are `t.0`, `t.1`. `a, (b, c) := t` destructures nested tuples; `P { x, y } := p` takes named fields out of a struct.
 - A range `a to b` is a value of the generic struct `Range<T>` (fields `lo`, `hi`, method `Contains`); it includes both ends and counts down when `b < a`. `each i in r` walks it.
@@ -278,7 +280,7 @@ Notes.
 - `until C:` repeats while `C` is true. There is no `while` keyword.
 - `else cond:` is else if; `else if cond:` is an error (E424) with a fix-it that removes the `if`. `elif` is an error that suggests `else`. The whole chain has one `end`.
 - `repeat n:` runs `n` times. `repeat n in i:` counts `i` from 0 to `n-1`. `repeat a to b in i:` counts from `a` to `b` inclusive and counts down when `a` is larger. `by` gives a positive step. `each v in xs`, `each i, v in xs` (index and value, or key and value for a map).
-- `switch` labels fall through into the next label unless the body ends with `break` (or `ret`). `fallthrough` alone on the last line of an arm says that is intended; with `--lint=no-fallthrough` (or `lint-no-fallthrough = true` under `[build]` in `salam.toml`) arms end at their last statement and only `fallthrough` continues. Each label has its own `end`, `else` is last. `break N` leaves `N` enclosing loops and switches. `match` has no fallthrough and its arms are expressions.
+- A `switch` arm must end with `break`, `ret`, `continue` or `throw`, or with `fallthrough` alone on its last line, which runs on into the next arm. An arm that can reach the next arm without one of these (including an empty arm that only stacks labels, which is written `1, 2:`) is error E339; `salam check --fix` adds `fallthrough`, which keeps the behaviour. `--lint=no-fallthrough` is accepted and does nothing. Each label has its own `end`, `else` is last. `break N` leaves `N` enclosing loops and switches. `match` has no fallthrough and its arms are expressions.
 - A `match` can be used as an expression (`s := match d: ... end`); the value of an arm is its last expression.
 - A `match` on an enum or a `Variant` must cover every case or end with `else` (E079, E080). A `match` on an integer, `char` or `str` without `else` compiles with warning W342, because a value that matches no arm aborts the program at run time; the fix-it adds `else: end` to a statement `match`.
 - `try:`/`catch e:` handles a thrown error; `try f()` as an expression propagates it inside a function declared with `throw`.
@@ -308,13 +310,13 @@ Primary     ::= Literal | Name | THIS | "(" Expr ")" | "(" Expr "," Expr { "," E
 IfExpr      ::= IF Expr ":" Expr { ELSE Expr ":" Expr } ELSE ":" Expr END
 ArrayLit    ::= "[" [ Expr { "," Expr } ] "]"
 StructLit   ::= TypeName [ "<" Type { "," Type } ">" ] "{" [ Name "=" Expr { "," Name "=" Expr } ] "}"
-Lambda      ::= "(" [ LParam { "," LParam } ] ")" ":" { Statement } END
+Lambda      ::= "(" [ LParam { "," LParam } ] ")" [ THROW ] ":" { Statement } END
 LParam      ::= Name [ ":" Type ]                        (* the type may be left out only in a call argument whose parameter type is known *)
 InputExpr   ::= INPUT Expr
 ```
 
 - A struct literal needs the type name directly before `{` (`Point { x = 1 }`). In a condition of `if`, `until`, `each`, `match` and `switch`, a name followed by `{` is not a struct literal.
-- A lambda has no `func` and no return type: `(x: i32): ret x * 2 end`. Its value is the `ret` expression. When every parameter type is left out (`(x): ret x * 2 end`) the lambda must be a call argument, and the callee's function-typed parameter supplies the types; for a generic callee the arguments before it decide, and its result type is inferred from the lambda. Lambdas capture the variables around them by value.
+- A lambda has no `func` and no return type: `(x: i32): ret x * 2 end`. Its value is the `ret` expression. When every parameter type is left out (`(x): ret x * 2 end`) the lambda must be a call argument, and the callee's function-typed parameter supplies the types; for a generic callee the arguments before it decide, and its result type is inferred from the lambda. Lambdas capture the variables around them by value. A lambda may carry the `throw` marker after its parameters, `(n: i32) throw: ... end`, and then may use `throw` and `try`; its type is `func (i32) i32 throw`. A lambda without the marker is accepted where a throwing function type is expected; the reverse is E012.
 - `&name` is the address of a function, for callbacks that take a raw pointer.
 - `a[lo:hi]` on a `str` or a `Vector<T>` makes a new value (a copy; a `str` slice counts bytes, like `Substr`). On an array or a `T[]` it is a view. A bound outside `0..len`, or a start above the end, is E168 for literals and a runtime stop otherwise.
 - `size(T)` is the size of a type and `len(x)` the length of a string, array or container (Persian `اندازه(...)`, `طول(...)`).
@@ -372,7 +374,7 @@ These are how the compiler behaves today. They are listed here so nobody has to 
 
 1. `until` is the while loop: it runs while the condition is true. There is no `while`.
 2. `else cond:` is else if; `else:` is the final branch. One `end` closes the whole chain.
-3. `switch` bodies fall through into the next label unless they end with `break`. Every label is closed by its own `end`. `match` has no fallthrough.
+3. A `switch` body that reaches the next label must say `fallthrough` (E339); otherwise it ends with `break`. Every label is closed by its own `end`. `match` has no fallthrough.
 4. Bitwise `& | ^` bind tighter than comparisons (levels 7 to 9 against 5 and 6), so `x & mask == 0` means `(x & mask) == 0`. Parentheses are still welcome for readers.
 5. Comparisons of one level are not associative: `a < b < c` is a parse error.
 6. `not` binds tighter than comparison: `not a == b` is `(not a) == b`.
@@ -386,7 +388,7 @@ These are how the compiler behaves today. They are listed here so nobody has to 
 14. `print` and `println` take their arguments without parentheses; wrapping them is an error.
 15. Lambdas capture by value and cannot declare a return type.
 16. `println` of a plain enum value prints its member name (`Sat`); `x as int` prints the number. A value that matches no member (made with a cast) prints as its number. Enums with data print as `Circle(r = 3)`. An enum inside a struct or a Vector still prints as its number.
-17. Warnings never fail a build: `salam check` and `salam run` exit 1 only for errors. `salam check --ownership=warn` shows the ownership problems as warnings (W142, W143, W144, W163) and still exits 0.
+17. Warnings never fail a build: `salam check` and `salam run` exit 1 only for errors. `salam check --ownership=warn` shows the ownership problems as warnings (W142, W143, W144, W163, W346) and still exits 0.
 18. A runtime panic in a development build ends with the file and line of the failing source (`at main.salam:7`) for an array or Vector index, a division or remainder by zero, `Pop`, `Get`, `Set`, `Insert`, `RemoveAt` and `Ref` on a Vector, and a `match` with no matching arm. A `--release` build keeps the short messages.
 
 ## 9. Example programs

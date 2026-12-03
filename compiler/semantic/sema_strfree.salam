@@ -26,6 +26,7 @@ pub struct SfCand:
     pub fresh: bool = false
     pub nasg: int = 0
     pub dup: bool = false
+    pub drop: bool = false
 end
 
 func sf_is_concat(a &: at.Ast, nid: int): bool:
@@ -1652,6 +1653,11 @@ func sf_free_if(s &: Sema, a &: at.Ast, c: SfCand, sp: co.SrcSpan): int:
     mk := ea_node(a, at.AST_EXPR_STMT, sp)
     mut mv := at.Get(a, mk)
     mv.name = SF_MARK
+    if c.kind == 1:
+        mv.name = SF_MARK_VEC
+    else c.kind == 2:
+        mv.name = SF_MARK_MAP
+    end
     mv.a = idn
     at.Put(a, mk, mv)
     blk := ea_node(a, at.AST_BLOCK, sp)
@@ -1690,6 +1696,102 @@ func sf_insert_acc(s &: Sema, a &: at.Ast, c: SfCand):
         end
     end
     at.Put(a, c.blk, bv)
+end
+
+func sf_insert_drop(s &: Sema, a &: at.Ast, c: SfCand):
+    sp := span_of(a, c.decl)
+    fd := ea_decl(a, sf_acc_flag(c), sf_bool_lit(s, a, true, sp), true, sp)
+    sf_typed(a, fd, "bool", sema_ty(s, TY_BOOL))
+    df := ea_node(a, at.AST_DEFER, sp)
+    mut dv := at.Get(a, df)
+    dv.a = sf_free_if(s, a, c, sp)
+    at.Put(a, df, dv)
+    mut bv := at.Get(a, c.blk)
+    pos := c.idx + 1
+    if pos >= bv.list.Len():
+        bv.list.Push(fd)
+        bv.list.Push(df)
+    else:
+        bv.list.Insert(pos, fd)
+        bv.list.Insert(pos + 1, df)
+    end
+    at.Put(a, c.blk, bv)
+end
+
+func sf_move_stmt(a &: at.Ast, pm &: HashMap<int, int>, r: int): int:
+    mut cur := r
+    until true:
+        p := su_parent(pm, cur)
+        if p == 0:
+            ret 0
+        end
+        k := at.KindOf(a, p)
+        if k == at.AST_LAMBDA or k == at.AST_MATCH_ARM:
+            ret 0
+        end
+        if k == at.AST_BLOCK:
+            up := su_parent(pm, p)
+            if up != 0 and at.KindOf(a, up) == at.AST_MATCH_ARM:
+                ret 0
+            end
+            ret cur
+        end
+        cur = p
+    end
+end
+
+func sf_after_decl(a &: at.Ast, pm &: HashMap<int, int>, c: SfCand, st: int): bool:
+    mut cur := st
+    until cur != 0:
+        p := su_parent(pm, cur)
+        if p == c.blk:
+            repeat at.ChildCount(a, c.blk) in q:
+                if at.Child(a, c.blk, q) == cur:
+                    ret q > c.idx
+                end
+            end
+            ret false
+        end
+        cur = p
+    end
+    ret false
+end
+
+func sf_drop_ok(a &: at.Ast, c: SfCand): bool:
+    init := at.At(a, c.decl).a
+    if init == 0 or c.kind == 4 or c.kind == 3 or c.acc:
+        ret false
+    end
+    ik := at.KindOf(a, init)
+    ret ik != at.AST_LAMBDA and ik != at.AST_IDENTIFIER
+end
+
+func sf_clear_flags(
+    s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, cs &: Vector<SfCand>, mvd &: Vector<int>,
+    mvs &: Vector<int>
+):
+    repeat mvd.Len() in i:
+        ci := mvd.Get(i)
+        c := cs.Get(ci)
+        if not c.ok or not c.drop or c.use == 0:
+            continue
+        end
+        st := mvs.Get(i)
+        blk := su_parent(pm, st)
+        sp := span_of(a, st)
+        clr := sf_flag_set(s, a, sf_acc_flag(c), false, sp)
+        mut bv := at.Get(a, blk)
+        mut pos := -1
+        repeat bv.list.Len() in q:
+            if bv.list.Get(q) == st:
+                pos = q
+            end
+        end
+        if pos >= 0:
+            bv.list.Insert(pos, clr)
+            at.Put(a, blk, bv)
+        end
+    end
 end
 
 func sf_out_arg_ok(
@@ -2463,6 +2565,8 @@ func sf_run(s &: Sema, a &: at.Ast, fnid: int, owner: int, body: int):
     end
     mut pm := HashMap {} as HashMap<int, int>
     su_par_build(a, body, 0, pm)
+    mut mvd := Vector {} as Vector<int>
+    mut mvs := Vector {} as Vector<int>
     repeat cs.Len() in ci:
         mut c := cs.Get(ci)
         if c.ok and c.acc:
@@ -2471,24 +2575,47 @@ func sf_run(s &: Sema, a &: at.Ast, fnid: int, owner: int, body: int):
         else c.ok:
             mut refs := Vector {} as Vector<int>
             su_collect_refs(a, body, c.name, refs)
+            mut moves := 0
             repeat refs.Len() in ri:
                 r := refs.Get(ri)
                 if c.use == 0:
                     c.use = r
                 end
                 cl := sf_plus_eq_rhs(a, pm, r) ? SU_READ : su_classify(s, a, pm, r)
-                if su_in_lambda(a, pm, r) or
-                    not (cl == SU_READ or (c.kind != 0 and cl == SU_GROW)) or
-                    sf_assigned(a, pm, r) or sf_wrapped_leaks(
-                        s, a, pm, body, r, 0, false
-                    ):
+                if su_in_lambda(a, pm, r) or sf_assigned(a, pm, r) or sf_wrapped_leaks(
+                    s, a, pm, body, r, 0, false
+                ):
                     c.ok = false
+                else not (cl == SU_READ or (c.kind != 0 and cl == SU_GROW)):
+                    mut st := cl == SU_GROW ? 0 : sf_move_stmt(a, pm, r)
+                    if st != 0 and not sf_after_decl(a, pm, c, st):
+                        st = 0
+                    end
+                    if st == 0:
+                        c.ok = false
+                    else:
+                        mut known := false
+                        repeat mvd.Len() in mi:
+                            if mvd.Get(mi) == ci and mvs.Get(mi) == st:
+                                known = true
+                            end
+                        end
+                        if not known:
+                            mvd.Push(ci)
+                            mvs.Push(st)
+                        end
+                        moves++
+                    end
                 end
             end
             if c.ok and c.kind == 4 and not sf_split_strict(s, a, pm, body, c.name):
                 c.kind = 1
             else c.ok and c.kind == 1 and sf_server_list(s, a, pm, fnid, body, c):
                 c.kind = 4
+            end
+            if c.ok and moves > 0:
+                c.drop = sf_drop_ok(a, c)
+                c.ok = c.drop
             end
             if refs.Len() == 0 and c.use == 0:
                 init0 := at.At(a, c.decl).a
@@ -2511,11 +2638,18 @@ func sf_run(s &: Sema, a &: at.Ast, fnid: int, owner: int, body: int):
                 if c.dup:
                     sf_dup_arms(s, a, body, at.At(a, c.decl).a)
                 end
-                sf_insert(a, c)
-                sf_fb_after(s, a, at.At(a, c.decl).a)
+                if c.drop:
+                    sf_insert_drop(s, a, c)
+                else:
+                    sf_insert(a, c)
+                    sf_fb_after(s, a, at.At(a, c.decl).a)
+                end
             end
         end
     end
+    sf_clear_flags(s, a, pm, cs, mvd, mvs)
+    mvd.Free()
+    mvs.Free()
     repeat cs.Len() in ai:
         ac := cs.Get(ai)
         if ac.ok and ac.use != 0 and ac.acc:

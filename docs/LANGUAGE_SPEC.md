@@ -535,6 +535,7 @@ func main:
     switch a:
         1:
             println "one"
+            break
         end
         2 to 4, 9:
             println "few"

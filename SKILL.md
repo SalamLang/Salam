@@ -471,6 +471,12 @@ end
     `router.Get(r, "/", home)`. For a `void*` slot, or to cast to a typed C
     function pointer, use **`&fn`** instead. For a _typed_ Salam callback
     (`func (int) int`), pass a **lambda**: `apply((x: int): ret inc(x) end, 3)`.
+  - **A generic function becomes a typed value when its type arguments are
+    written:** `f := id<int>` is a `func (int) int` (so `f(3)`, `apply(id<int>, 4)`,
+    a struct field or `Vector<func (int) int>` all work, on every backend). The
+    type arguments must be explicit (`pair<int, str>`); a bare `id` with no
+    arguments is still E073. Functions with a reference parameter or an inferred
+    return type cannot be used this way.
   - **A variable may not reuse a function's name.** With a bare name being a
     value, `test := 5` next to `func test` is rejected (E090), in both
     directions, so an identifier always means exactly one thing.

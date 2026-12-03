@@ -1230,7 +1230,7 @@ func ow_mv_src(o &: Ow, a &: at.Ast, st &: OwSt, e: int): int:
     ret ow_has(st.own, k) ? k : -1
 end
 
-func ow_mv_lit(o &: Ow, a &: at.Ast, st &: OwSt, e: int):
+func ow_mv_lit(o &: Ow, a &: at.Ast, st &: OwSt, e: int, strs: bool):
     if e == 0 or at.KindOf(a, e) != at.AST_STRUCT_LIT:
         ret
     end
@@ -1239,20 +1239,14 @@ func ow_mv_lit(o &: Ow, a &: at.Ast, st &: OwSt, e: int):
         if fi != 0 and at.KindOf(a, fi) == at.AST_FIELD_INIT:
             fv := at.At(a, fi).a
             mk := ow_mv_src(o, a, st, fv)
-            if mk >= 0:
+            if mk >= 0 and (strs or not str.Equals(at.At(a, fv).type_str, "str")):
                 ow_mv_add(o, a, st, mk, ow_strip_cast(a, fv), false)
             end
         end
     end
 end
 
-func ow_arg_keeps(s &: Sema, a &: at.Ast, call: int, slot: int, arg: int): bool:
-    if ow_reader_call(s, a, call) or su_arg_effect(s, a, call, slot) != SU_KEEP:
-        ret false
-    end
-    if not str.Equals(at.At(a, arg).type_str, "str"):
-        ret true
-    end
+func ow_store_call(a &: at.Ast, call: int): bool:
     callee := at.At(a, call).a
     if callee == 0 or at.KindOf(a, callee) != at.AST_MEMBER:
         ret false
@@ -1265,6 +1259,13 @@ func ow_arg_keeps(s &: Sema, a &: at.Ast, call: int, slot: int, arg: int): bool:
     ret str.Equals(mk, "push") or str.Equals(mk, "insert") or str.Equals(mk, "set") or str.Equals(mk, "put")
 end
 
+func ow_arg_keeps(s &: Sema, a &: at.Ast, call: int, slot: int, arg: int): bool:
+    if ow_reader_call(s, a, call) or su_arg_effect(s, a, call, slot) != SU_KEEP:
+        ret false
+    end
+    ret not str.Equals(at.At(a, arg).type_str, "str")
+end
+
 func ow_lambda_escapes(s &: Sema, o &: Ow, a &: at.Ast, lam: int): bool:
     if o.lesc.Has(lam):
         ret o.lesc.Get(lam) != 0
@@ -1273,8 +1274,14 @@ func ow_lambda_escapes(s &: Sema, o &: Ow, a &: at.Ast, lam: int): bool:
         su_par_build(a, o.body, 0, o.pm)
         o.pm_ready = true
     end
-    c := su_classify(s, a, o.pm, lam)
-    esc := c == SU_KEEP or c == SU_RET
+    p := su_parent(o.pm, lam)
+    mut esc := false
+    if p != 0 and at.KindOf(a, p) == at.AST_CALL and at.At(a, p).a != lam:
+        esc = ow_store_call(a, p)
+    else:
+        c := su_classify(s, a, o.pm, lam)
+        esc = c == SU_KEEP or c == SU_RET
+    end
     o.lesc.Put(lam, esc ? 1 : 0)
     ret esc
 end
@@ -1808,7 +1815,7 @@ func ow_args(s &: Sema, o &: Ow, a &: at.Ast, st &: OwSt, nid: int):
             if gmk >= 0:
                 ow_mv_add(o, a, st, gmk, ow_strip_cast(a, arg2), false)
             end
-            ow_mv_lit(o, a, st, ow_strip_cast(a, arg2))
+            ow_mv_lit(o, a, st, ow_strip_cast(a, arg2), false)
         end
         if str.EndsWith(at.At(a, arg2).type_str, "*") and key2 >= 0:
             ow_unfree_under(o, st, key2)
@@ -2065,7 +2072,7 @@ func ow_decl(s &: Sema, o &: Ow, a &: at.Ast, st &: OwSt, nid: int):
     if mvk >= 0 and mvk != key:
         ow_mv_add(o, a, st, mvk, ow_strip_cast(a, init), false)
     end
-    ow_mv_lit(o, a, st, init)
+    ow_mv_lit(o, a, st, init, true)
     src := ow_path(o, a, init)
     if init != 0 and ow_scalar_ts(at.At(a, init).type_str):
         ts.Clear()
@@ -2105,7 +2112,7 @@ func ow_assign(s &: Sema, o &: Ow, a &: at.Ast, st &: OwSt, nid: int):
         if amk >= 0 and amk != key:
             ow_mv_add(o, a, st, amk, ow_strip_cast(a, rhs), false)
         end
-        ow_mv_lit(o, a, st, rhs)
+        ow_mv_lit(o, a, st, rhs, true)
     end
     src := ow_path(o, a, rhs)
     if rhs != 0 and ow_scalar_ts(at.At(a, rhs).type_str):

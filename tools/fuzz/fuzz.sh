@@ -9,7 +9,7 @@ SEED=1
 KEEP=""
 DIFF_COUNT=0
 JOBS=2
-SCALE_MAX="${FUZZ_SCALE_MAX:-5.5}"
+SCALE_MAX="${FUZZ_SCALE_MAX:-3.0}"
 KNOWN="$ROOT/tools/fuzz/known-failures.txt"
 
 usage() {
@@ -22,10 +22,10 @@ Four steps, each reported on its own line:
             strings, invisible and confusable Unicode in names, bad UTF-8, a
             NUL byte): `salam check` must exit 0 or 1 within 20 seconds and
             must not crash.
-    scaling   a file with an unclosed `println (1` at 8000 and 16000 lines: the
-            CPU time for 16000 divided by the time for 8000 must stay below
-            FUZZ_SCALE_MAX (default 5.5). Today the front end is quadratic
-            here, a ratio near 4, so this catches anything worse.
+    scaling   a file with an unclosed `println (1` at 40000 and 80000 lines: the
+            CPU time for 80000 divided by the time for 40000 must stay below
+            FUZZ_SCALE_MAX (default 3.0). Linear is a ratio near 2, quadratic near 4, so this
+            catches anything that grows faster than linear.
     mutate    tools/fuzz/frontfuzz.py mutates the programs under tests/ for
             --seconds seconds (default 60) and runs `salam check` on each.
             A crash, a hang, a bad exit status or an internal error fails.

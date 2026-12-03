@@ -88,7 +88,7 @@ def cpu_seconds(salam, path):
 def scaling(salam, limit):
     work = tempfile.mkdtemp(prefix="salam-scaling.")
     best = {}
-    for n in (8000, 16000):
+    for n in (40000, 80000):
         path = os.path.join(work, "s%d.salam" % n)
         with open(path, "w") as f:
             f.write("func main:\n    println (1\n")
@@ -97,8 +97,8 @@ def scaling(salam, limit):
             f.write("end\n")
         best[n] = min(cpu_seconds(salam, path) for _ in range(2))
     shutil.rmtree(work, ignore_errors=True)
-    ratio = best[16000] / max(best[8000], 0.05)
-    print("scaling: 8000 lines %.2fs cpu, 16000 lines %.2fs cpu, ratio %.2f (limit %.1f)" % (best[8000], best[16000], ratio, limit))
+    ratio = best[80000] / max(best[40000], 0.05)
+    print("scaling: 40000 lines %.2fs cpu, 80000 lines %.2fs cpu, ratio %.2f (limit %.1f)" % (best[40000], best[80000], ratio, limit))
     return 1 if ratio > limit else 0
 
 

@@ -231,10 +231,9 @@ builds; most are always on, a few are opt-in with `salam check --lint=NAME`.
   shared state in a one-element `Vector`, behind a pointer, or return the new
   value.
 - **Opt-in checks** are named with `salam check --lint=NAME[,NAME]` or
-  `lint-NAME = true` under `[build]` in `salam.toml`. `all` turns on every one
-  except `no-fallthrough`, which changes what a program does and must be
-  named. `no-fallthrough`: switch arms end at their last statement (see
-  Switch).
+  `lint-NAME = true` under `[build]` in `salam.toml`. `all` turns on every one.
+  `--lint=no-fallthrough` is still accepted and does nothing: the rule it
+  opted into is now always on (see Switch, E339).
 - **W332**: `repeat 0 to n - 1` counts down when `n` is 0 (`repeat a to b` runs
   backwards when `b` is below `a`), and the end is not a constant. Count with
   `repeat n in i:` or guard the loop with an `if`. A loop whose body uses its counter as an array index is left to W147 to W158.
@@ -335,14 +334,15 @@ each i, b in s.Bytes():  println b  end // the bytes of a str: b is a char, i th
 ### Switch
 
 `switch`/`ترابرد` is a **statement** (not an expression like `match`), with
-real **C-style fallthrough**: without `break`, execution falls into the next
-label's body. There are no `case`/`default` keywords - each label is a bare
+C-style fallthrough that must be written: an arm that can reach the next arm
+(no `break`, `ret`, `continue` or `throw` at its end) is compile error `E339`
+unless it ends in `fallthrough`. There are no `case`/`default` keywords - each label is a bare
 value (or comma-list, range, or relational test) closed by its own `end`,
 the same shape as a `match` arm:
 
 ```salam
 switch score:
-    100:       println "perfect"  end         // falls through into the next label unless it breaks
+    100:       println "perfect"  fallthrough  end   // runs on into the next label only because it says so
     90 to 99:  println "A"  break  end        // break exits the switch (only), not an enclosing loop
     70, 80:    println "round"  break  end    // comma list
     > 60:      println "passing"  break  end  // leading relational operator: > >= < <= == !=
@@ -384,14 +384,12 @@ end
   between the tests, or for an enum run that has neither an `else` nor every
   member. Details: `docs/design/SWITCH_LINT.md`.
 - **`fallthrough` (Persian `عبور`)** is a statement that stands alone on the
-  last line of an arm and says the fall into the next arm is intended (E331
-  anywhere else, or in the last arm). By default it changes nothing, because
-  every arm already falls through. With `--lint=no-fallthrough` (or
-  `lint-no-fallthrough = true` under `[build]` in `salam.toml`) an arm ends at
-  its last statement as if it ended in `break`, and only an arm that ends in
-  `fallthrough` continues into the next one; an empty arm no longer runs the
-  next arm's body (write `1, 2:` instead). The default stays as it is, and
-  W145 is separate.
+  last line of an arm and says the run into the next arm is intended (E331
+  anywhere else, or in the last arm). An arm that can reach the next arm
+  without it is **E339**, and so is an empty arm that only stacks labels (write
+  `1, 2:` instead). `salam check --fix` adds `fallthrough` to such arms, which
+  keeps the program exactly as it behaved. Do not use it inside the compiler or
+  std sources until a release has the keyword. `match` has no fallthrough.
 - Prefer `switch` for C-style fallthrough or open-ended relational/range
   labels; prefer `match` when the subject is an enum or `Variant` and you want
   the compiler to check every case is handled (see §12.2 for the C
@@ -471,6 +469,12 @@ end
     `router.Get(r, "/", home)`. For a `void*` slot, or to cast to a typed C
     function pointer, use **`&fn`** instead. For a _typed_ Salam callback
     (`func (int) int`), pass a **lambda**: `apply((x: int): ret inc(x) end, 3)`.
+  - **A generic function becomes a typed value when its type arguments are
+    written:** `f := id<int>` is a `func (int) int` (so `f(3)`, `apply(id<int>, 4)`,
+    a struct field or `Vector<func (int) int>` all work, on every backend). The
+    type arguments must be explicit (`pair<int, str>`); a bare `id` with no
+    arguments is still E073. Functions with a reference parameter or an inferred
+    return type cannot be used this way.
   - **A variable may not reuse a function's name.** With a bare name being a
     value, `test := 5` next to `func test` is rejected (E090), in both
     directions, so an identifier always means exactly one thing.
@@ -1084,9 +1088,12 @@ block yet; `break` can. Methods and interface methods may be `throw`;
 value the function's own `defer` frees. The same mistakes on only some paths
 are E256 and E257, a pointer or copy kept across a call that may grow its
 Vector or HashMap is E258, and a container used after it was handed to another
-name is E259; take `.Copy()` where both names are needed.
-`--ownership=off|on|warn|error`, error by default; `warn` turns E256 to E259
-back into W142, W143, W144 and W163. See `docs/design/OWNERSHIP.md`.)
+name is E259; take `.Copy()` where both names are needed, or use the value
+before handing it over. A new `str` handed on, or a value captured by a lambda
+that escapes, is the same move (W163 by default for now), and a move on only
+some paths is W346; an explicit `--ownership=error` makes both errors (E259,
+E347). `--ownership=off|on|warn|error`, error by default; `warn` turns E256 to
+E259 back into W142, W143, W144 and W163. See `docs/design/OWNERSHIP.md`.)
 
 **Generic enums and `?`:** an enum with data may take type
 parameters (`enum Maybe<T>: Some(v: T), Nothing end`). A generic member is
@@ -2346,7 +2353,7 @@ General mapping that applies to all source languages:
 | module / package / import    | `package name` + `import pkg` (only `pub` exported)                                        |
 | free function                | top-level `func`; a bare name is its address (`i64`), `&fn` is a `void*`                   |
 | `while`                      | **`until`** (no `while` keyword exists - same "loop while true" semantics)                 |
-| `switch` / `case`            | `switch`: bare labels, no `case`/`default`, C-style fallthrough (§2, §12.2)                |
+| `switch` / `case`            | `switch`: bare labels, no `case`/`default`, explicit `fallthrough` (§2, §12.2)             |
 | `for i in range(n)`          | `repeat n in i:`                                                                           |
 | `for x in xs`                | `each x in xs:`                                                                            |
 | destructor / cleanup         | `defer x.Free()`                                                                           |
@@ -3535,7 +3542,7 @@ two closing angle brackets, not a shift.
 | `strlen/strcmp/strcpy/strcat`                | `str.Len / str.Compare / str.Clone / str.Concat` (+ `StringBuilder`)                                                        |
 | growable array / `realloc` buffer            | `Vector<T>` (`push/get(i)/set/len`), remember `.Free()`                                                                     |
 | hash table (symbol table)                    | `HashMap<K, V>`                                                                                                             |
-| `switch (x) { case … }` (fallthrough)        | **`switch x: … end`** - bare labels (no `case`/`default`), same fallthrough, `break` exits it (§2)                          |
+| `switch (x) { case … }` (fallthrough)        | **`switch x: … end`** - bare labels (no `case`/`default`), an arm runs on only with `fallthrough`, `break` exits it (§2)    |
 | `switch` used for exhaustive/tagged dispatch | `match x: … end` instead - exhaustive on enum/`Variant`, no fallthrough (§3)                                                |
 | `goto`                                       | not available; restructure with functions/flags/loops                                                                       |
 | `break` / `continue`                         | `break` / `continue` (innermost loop **or switch** for `break`, `break N` for N levels; `continue` always targets the loop) |
@@ -4103,7 +4110,8 @@ All of §6 applies. In addition:
 4. **Enum patterns in `همخوان` are bare member names** (`سبز:`), not
    `رنگ.سبز:`; the qualified form is a parse error in a pattern.
 5. **`ترابرد` labels are blocks**: each label ends with its own `پایان`, and
-   fallthrough continues into the next label unless you `بشکن`.
+   execution continues into the next label only with `عبور`; otherwise end
+   the label with `بشکن` or `برگردان` (error E339).
 6. **`و` is reserved** and cannot be a name; pick `و۱`, `واحد`, ...
 7. **No `٫` decimal separator**; write `۱۲.۵`.
 8. **Output digits are ASCII** and booleans print as `true`/`false`.

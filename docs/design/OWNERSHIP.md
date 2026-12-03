@@ -1,8 +1,11 @@
 # Compile-time memory safety without lifetime annotations
 
 Status: **phases 1 to 5 implemented** (`compiler/semantic/sema_own.salam`,
-`sema_strfree.salam`, `sema_summary.salam`). Phase 6 waits for a release. This document supersedes `DROP.md`, which stalled on
-exactly the question this design answers.
+`sema_strfree.salam`, `sema_summary.salam`). Phase 6 (moves) is in: a
+`Vector` or `HashMap` moved on every path is E259 by default, while string
+moves, escaping captures and moves on some paths warn by default and are
+errors under an explicit `--ownership=error` (see "Moves (phase 6)"). This document supersedes
+`DROP.md`, which stalled on exactly the question this design answers.
 
 ## The problem
 
@@ -115,7 +118,8 @@ positive count at zero on `std/` and `compiler/`:
 | E256 / W142 | used after free on some paths                                                         | error (default) / on, warn |
 | E257 / W143 | freed twice on some paths                                                             | error (default) / on, warn |
 | E258 / W144 | a copy, `.Ref()` pointer or iterator used after a call that may have moved the buffer | error (default) / warn     |
-| E259 / W163 | an owned `Vector`/`HashMap` used after `b := a`, `x.f = a` or handing it to a keeper  | error (default) / warn     |
+| E259 / W163 | an owned value used after it was moved (see "Moves (phase 6)")                        | error (default) / warn     |
+| W346 / E347 | an owned value used after it was moved on some paths only                             | warn, error / see text     |
 | E176        | a call that returns a new heap string is a bare statement, so the result is dropped   | on, warn, error            |
 | E250        | a local holds a struct whose fresh heap string field is never freed or handed on      | on, warn, error            |
 | W343        | an owned struct field is overwritten, or left unfreed at a return, on some paths only | on, warn, error (warning)  |
@@ -253,7 +257,11 @@ is assigned as a whole (`b = make()`) starts over from the new value; the old
 value's strings are not reported there.
 
 `--ownership=off|on|warn|error` picks the mode; `error` is the default since
-2026-11-20, so every memory issue stops the build. The four checks that are
+2026-11-20, so every memory issue stops the build. Some move checks that are
+new in phase 6 are the exception for now: a moved string, a capture by an
+escaping lambda and a move on some paths only are warnings by default, and
+only an explicit `--ownership=error` turns them into errors. A `Vector` or
+`HashMap` moved on every path is E259 by default (see "Moves (phase 6)"). The four checks that are
 warnings in the other modes get their own error codes there (W142 is E256,
 W143 is E257, W144 is E258, W163 is E259), because E142 already names the
 `try` check. `warn` keeps them as warnings for code that is being migrated;
@@ -305,8 +313,16 @@ the path leaks. When nothing ever hands the local on, it carries a fix that
 adds `defer x.Free()` or `defer mem.Free(x as void*)` (the latter only when
 `mem` is imported). Locals the earlier passes already free, locals whose
 flag-guarded frees come from the reassignment rewrite, names declared twice in
-one function, locals inside lambdas and `match` arms that yield a value, and
-`std/` files are left alone. Structs that own strings stay with E250.
+one function, locals inside `match` arms that yield a value, and `std/` files
+are left alone. A lambda body is checked on its own, like a function, so a
+local declared inside a lambda is reported the same way. Structs that own
+strings stay with E250.
+
+The graph follows `break N` to the loop it names, so the error path of a
+`try` inside a loop inside a `try:` block leaves both. A `repeat 1:` loop,
+which is also how a `try:` block is lowered, runs its body once and has no
+edge back to its head; before, a value handed on inside the block looked
+like it was handed on again on a second pass (E259).
 
 The code is W344 in the default mode, `warn` and `on`, and E345 only when
 `--ownership=error` is written on the command line, so existing programs keep
@@ -537,7 +553,8 @@ A local qualifies when:
 - it is declared once in the function and is not captured by a lambda;
 - every use only reads it (the read-only rules of the immutable case), or is
   `ret` of it, or is an assignment `x = e` / `x += e` that is a statement of a
-  block (not a match arm). `x += e` needs a `str` right side;
+  block (not a match arm). `x += e` needs a `str`, number, `char` or `bool`
+  right side, which the rewrite joins as `x + e`;
 - an assignment whose right side reads `x` must have a fresh right side, so
   the new value can never alias the one being freed;
 - it is never passed by reference (`&:`), and any `ret x`, store
@@ -590,7 +607,13 @@ whole call graph:
 Sema records the resolved target of every call, so overloads, methods, package
 functions and generic instances all map to the right summary. Interface (`dyn`)
 calls and externs are unknown. A short list of libc readers (`memcpy`,
-`strlen`, ...) is known not to keep its arguments.
+`strlen`, ...) is known not to keep its arguments, and so are the libc and
+POSIX calls that take a path or a command and only read it (`access`, `stat`,
+`open`, `fopen`, `opendir`, `mkdir`, `rename`, `unlink`, `realpath`, `getenv`,
+`setenv`, `system`, `popen`, `strtol`, ...). That is what lets a string
+passed to `os.Exists` or `io.ReadFile` be freed by the caller. A string that
+only appears in an arm of a ternary on the right of `+=`, as in
+`out += ok ? part : "-"`, is a read too, since `+=` copies it.
 
 What the summaries buy:
 
@@ -660,6 +683,10 @@ __own12 = false
 ret v
 ```
 
+A `ret` of a ternary whose arm is a local, `ret ok ? v : ""`, is split into
+`if ok: ret v end` and `ret ""` first, so each `ret` hands on a whole value
+and the flag covers the other path.
+
 The flag is cleared right before each statement that hands the value on, so
 the deferred free only runs on paths where the local still owns it. Clearing
 before the statement is the safe side: a statement that only hands it on
@@ -668,9 +695,96 @@ left alone when a hand-off sits inside a lambda, a `match` arm, a
 reassignment or a write through an index or field, when the name is declared
 twice in the function, and for split results and lambdas.
 
-`b := a` on an owned container is not a move yet. Phase 1 already reports the
-dangerous consequences of the shared buffer (E139, W144). Making it a hard
-move would break existing code, so it waits for phase 6.
+`b := a` on an owned container is a move since phase 6: the container is no
+longer dropped at the end of its scope, and using `a` afterwards is reported
+(see "Moves (phase 6)").
+
+## Moves (phase 6)
+
+An owned value has one owner. These values are owned:
+
+- a `Vector` or `HashMap` local that starts as an empty literal or as the
+  result of a call whose summary says it returns a fresh container;
+- a `str` local that starts as a new string: a concatenation, a call that
+  returns a fresh string (`input`, `Trim`, `Upper`, a function whose every
+  `ret` is new), or a ternary whose two arms are new.
+
+A plain assignment of such a value to the local makes it owned again, and any
+other assignment makes it borrowed.
+
+Handing an owned value to someone else moves it:
+
+- `b := a` and `b = a`. An arm of a ternary (`b := c ? a : d`) moves `a` on
+  the paths that pick it, so a later use of `a` is the some-paths case below;
+- `x.f = a`, and `S { f = a }` in a declaration or an assignment;
+- passing a `Vector` or `HashMap` to a parameter that the callee keeps
+  (stores, returns or captures, per its summary), or as a field of a struct
+  literal that goes straight into `Push`, `Insert`, `Set` or `Put` (a callee
+  that copies the struct it is given often looks like a keeper to the
+  summaries). A `str` passed to a call does not move: a second `Vector`
+  or `HashMap` often holds the same string as a borrowed index
+  (`names.Put(k, v)` next to `order.Push(k)`), and nothing in the types says
+  which of them frees it;
+- capturing `a` in a lambda that escapes: one that is returned, assigned,
+  or stored with `Push`, `Insert`, `Set` or `Put`, directly or through the
+  local it is bound to. A lambda passed to any other call borrows what it
+  captures, even when the callee keeps it.
+
+`ret a` hands the value to the caller too, but nothing can use `a` after it.
+
+After a move both names share one buffer, so any later use of `a` (a read, a
+method call, `each`, passing it on, freeing it) is reported, once per variable:
+
+```
+error[E259]: 'a' is used after its buffer was moved on line 3; both names now share one buffer, so take 'a.Copy()' where both are needed
+ --> moves.salam:4:13
+  |
+3 |     b := a
+  |          - value moved here
+4 |     println a.Len(), b.Len()
+  |             ^ used after move
+  |
+  = help: use the new name from here on, or copy the Vector or HashMap before handing it over
+  = fix: Add '.Copy()'
+```
+
+The fix inserts `.Copy()` at the move, so the new owner gets its own buffer.
+It is not offered for a lambda capture, or when branches move the value at
+different places, since one `.Copy()` would not clear the report. Often the better fix is to use `a` before handing it over, or to keep using
+only the new name. Assigning a new value to `a` ends the move, so `a` can be
+used again. Uses inside a `defer` are not reported.
+
+The check follows the control-flow graph of phase 1. A use that follows a move
+on every path is W163, or E259. A use that follows a move on some paths only
+(the move sits in one branch of an `if`, or in a loop body that runs again)
+is the softer W346, or E347, labeled "used after a move on some paths".
+
+What stops the build:
+
+| Case                                           | default | `--ownership=error` | `warn` |
+| ---------------------------------------------- | ------- | ------------------- | ------ |
+| `Vector`/`HashMap` moved on every path         | E259    | E259                | W163   |
+| `str` moved, or captured by an escaping lambda | W163    | E259                | W163   |
+| moved on some paths                            | W346    | E347                | W346   |
+
+`on` and `off` skip the move check. The default mode is `error` too; the
+middle column applies when `--ownership=error` is written out, the same switch
+that turns W344 into E345 (`ownership_explicit` on the driver options, passed
+to the checks through `SetLeakCheck`). Making the stricter column the default
+once `std/` and `compiler/` stay clean means passing `strict` as true there.
+
+Limits: state is tracked per variable name, so a shadowing declaration in an
+inner block ends the move of the outer variable, and only plain locals (not
+fields, elements or parameters) are owned. A lambda bound to a local escapes
+when the local does; a lambda stored through a pointer or a global the
+summaries do not see is missed. A lambda handed to a handler registration,
+a timer or a thread (`pool.ParallelFor`, `pool.Submit`) is not a move either,
+so a capture that such a callee keeps past a later `Push` on the outer
+`Vector` is not caught. Ownership is joined by intersection: a `mut` local
+that holds a borrowed value and gets a fresh one in only one branch is not
+owned after the join, so handing it on there is not a move. A ternary whose
+two arms name the same local moves it on some paths only, so a later use is
+W346 rather than E259.
 
 ## What is not checked yet
 
@@ -702,13 +816,17 @@ Each item below is a phase on the roadmap, or a deliberate limit:
    sema hoists the latter into a synthetic local first, unless something in
    that statement writes a captured variable. Escaping lambdas keep a heap
    environment, as before.
-6. **Phase 6 (needs a release first).** Each step is gated on the seed, the
-   previous release that std/ and compiler/ must keep building with:
-   - Release N ships with phases 1 to 5 (`--ownership=on` by default).
-   - After N is the seed: report `b := a` of an owned `Vector`/`HashMap`
-     followed by a use of `a` as a warn-mode move warning, and migrate std/
-     and compiler/ (`.Copy()` or reorder) until `--ownership=warn` is clean.
-   - Release N+1 makes `--ownership=error` the default and turns the move
-     warning into an error with a `.Copy()` fix-it.
+6. **Phase 6 (in progress).** Moves, as described above:
+   - Done: `b := a`, field stores, keeping parameters and escaping lambda
+     captures move an owned `Vector`, `HashMap` or new `str`; the check is
+     path sensitive, labels the use and the move, and offers a `.Copy()`
+     fix-it. String moves, escaping captures and moves on some paths warn
+     by default and are errors under an explicit `--ownership=error`.
+   - Done: `std/`, `compiler/` and `examples/` are clean under
+     `--ownership=error`, and the tests too apart from three deliberate
+     aliases in `tests/en/stdlib/own_alias_reassign` and
+     `own_field_escape` (#4591 to #4596, #4599). Each fix is a `.Copy()`
+     where both values are needed, otherwise a reorder or a dropped alias.
+   - Next: make the stricter column the default.
    - Each flip lands with the `tests/*/errors/own_*` expectations updated in
      both languages.

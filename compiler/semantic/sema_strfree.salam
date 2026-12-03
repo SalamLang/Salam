@@ -521,8 +521,13 @@ func sf_is_try_temp(name: str): bool:
 end
 
 func sf_plus_eq_rhs(a &: at.Ast, pm &: HashMap<int, int>, r: int): bool:
-    p := su_parent(pm, r)
-    if p == 0 or at.KindOf(a, p) != at.AST_ASSIGN or at.At(a, p).b != r or at.At(a, p).op != tok.TK_PLUS_EQ:
+    mut cur := r
+    mut p := su_parent(pm, cur)
+    until p != 0 and at.KindOf(a, p) == at.AST_TERNARY and at.At(a, p).a != cur:
+        cur = p
+        p = su_parent(pm, cur)
+    end
+    if p == 0 or at.KindOf(a, p) != at.AST_ASSIGN or at.At(a, p).b != cur or at.At(a, p).op != tok.TK_PLUS_EQ:
         ret false
     end
     lhs := at.At(a, p).a
@@ -1873,7 +1878,10 @@ func sf_acc_assign_ok(
         ret false
     end
     if n.op == tok.TK_PLUS_EQ:
-        ret str.Equals(at.At(a, n.b).type_str, "str")
+        rts := at.At(a, n.b).type_str
+        ret str.Equals(rts, "str") or su_prim_ts(rts) or str.Equals(rts, "char") or str.Equals(
+            rts, "uchar"
+        )
     end
     mut inner := Vector {} as Vector<int>
     su_collect_refs(a, n.b, name, inner)
@@ -2545,24 +2553,66 @@ func sf_ws_stmt(s &: Sema, a &: at.Ast, body: int, blk: int, j: int):
     at.Put(a, flag, fv)
 end
 
-func sf_norm(s &: Sema, a &: at.Ast, body: int, nid: int):
+func sf_ret_split(a &: at.Ast, blk: int, j: int):
+    r := at.Child(a, blk, j)
+    if r == 0 or at.KindOf(a, r) != at.AST_RETURN or at.At(a, r).is_throws:
+        ret
+    end
+    t := at.At(a, r).a
+    if t == 0 or at.KindOf(a, t) != at.AST_TERNARY:
+        ret
+    end
+    tn := at.At(a, t)
+    if tn.a == 0 or tn.b == 0 or tn.c == 0 or not (str.Equals(tn.type_str, "str") or sf_cont_kind(
+        tn.type_str
+    ) != 0):
+        ret
+    end
+    if at.KindOf(a, tn.b) != at.AST_IDENTIFIER and at.KindOf(a, tn.c) != at.AST_IDENTIFIER:
+        ret
+    end
+    sp := span_of(a, r)
+    first := ea_node(a, at.AST_RETURN, sp)
+    mut fv := at.Get(a, first)
+    fv.a = tn.b
+    at.Put(a, first, fv)
+    inner := ea_node(a, at.AST_BLOCK, sp)
+    at.AddChild(a, inner, first)
+    ifn := ea_node(a, at.AST_IF, sp)
+    mut iv := at.Get(a, ifn)
+    iv.a = tn.a
+    iv.b = inner
+    at.Put(a, ifn, iv)
+    mut rv := at.Get(a, r)
+    rv.a = tn.c
+    at.Put(a, r, rv)
+    mut bv := at.Get(a, blk)
+    bv.list.Insert(j, ifn)
+    at.Put(a, blk, bv)
+end
+
+func sf_norm(s &: Sema, a &: at.Ast, body: int, nid: int, in_match: bool):
     if nid == 0 or at.KindOf(a, nid) == at.AST_LAMBDA:
         ret
     end
+    deep := in_match or at.KindOf(a, nid) == at.AST_MATCH
     if at.KindOf(a, nid) == at.AST_BLOCK:
         mut j := 0
         until j < at.ChildCount(a, nid):
             sf_fallback(s, a, body, nid, j)
             sf_ws_stmt(s, a, body, nid, j)
+            if not deep:
+                sf_ret_split(a, nid, j)
+            end
             j++
         end
     end
-    sf_norm(s, a, body, at.At(a, nid).a)
-    sf_norm(s, a, body, at.At(a, nid).b)
-    sf_norm(s, a, body, at.At(a, nid).c)
-    sf_norm(s, a, body, at.At(a, nid).d)
+    sf_norm(s, a, body, at.At(a, nid).a, deep)
+    sf_norm(s, a, body, at.At(a, nid).b, deep)
+    sf_norm(s, a, body, at.At(a, nid).c, deep)
+    sf_norm(s, a, body, at.At(a, nid).d, deep)
     repeat at.ChildCount(a, nid) in m:
-        sf_norm(s, a, body, at.Child(a, nid, m))
+        sf_norm(s, a, body, at.Child(a, nid, m), deep)
     end
 end
 
@@ -2583,7 +2633,7 @@ func sf_lambdas(a &: at.Ast, nid: int, out &: Vector<int>):
 end
 
 func sf_run(s &: Sema, a &: at.Ast, fnid: int, owner: int, body: int):
-    sf_norm(s, a, body, body)
+    sf_norm(s, a, body, body, false)
     mut hm := HashMap {} as HashMap<int, int>
     su_par_build(a, body, 0, hm)
     sf_hoist(s, a, hm, body, body, false)

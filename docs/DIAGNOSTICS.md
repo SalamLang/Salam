@@ -90,7 +90,7 @@ a package that is not imported, a type mismatch in an assignment or
 declaration, a wrong argument count, a reassigned constant, an unused or
 never mutated variable, a non-exhaustive `match`, a block with no `end`, and
 an owned struct field overwritten without freeing or left unfreed at a return
-(E250 and W343).
+(E250 and W343), and a value used after a move (the use and the move).
 The `plain` set and the `json` and `xml` formats do not carry labels.
 
 ## Picking one

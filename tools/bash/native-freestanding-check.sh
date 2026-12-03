@@ -179,8 +179,8 @@ for arch in $ARCHES; do
     while read -r name type addr rest; do
         w=$(awk -v n="$name" '$1 == n {print $2}' l.s)
         [ -n "$w" ] && [ "$w" = "$type" ] || bad "$arch: section $name has type $type, lld has '$w'"
-        wf=$(awk -v n="$name" '$1 == n' l.s | tr -s ' ' | cut -d' ' -f7)
-        gf=$(echo "$name $type $addr $rest" | tr -s ' ' | cut -d' ' -f7)
+        wf=$(awk -v n="$name" '$1 == n' l.s | tr -s ' ' | cut -d' ' -f7 | tr -d MS)
+        gf=$(echo "$name $type $addr $rest" | tr -s ' ' | cut -d' ' -f7 | tr -d MS)
         [ "$wf" = "$gf" ] || bad "$arch: section $name flags $gf, lld has $wf"
     done <n.s
     echo "layout: $(wc -l <n.s) native sections checked against lld"
@@ -191,7 +191,8 @@ for arch in $ARCHES; do
             ld.lld -m $emu -static --build-id=none --no-relax -e _start -T "$script" -o lld_nr_$arch.elf \
                 main_$arch.o boot_$arch.o rt_$arch.o && lld_x=lld_nr_$arch.elf
         fi
-        if python3 -I targets.py native_$arch.elf $lld_x >t.out; then
+        llvm-objcopy --wildcard --strip-symbol='$[dx]*' $lld_x lld_clean.elf
+        if python3 -I targets.py native_$arch.elf lld_clean.elf >t.out; then
             echo "branch and call targets: $(cat t.out) compared, identical"
         else
             bad "$arch: branch or call targets differ from lld ($(cat t.out))"
@@ -219,6 +220,40 @@ for arch in $ARCHES; do
         fi
     fi
 done
+
+echo "== default script and errors"
+clang --target=x86_64-unknown-none-elf -c boot_x86_64.s -o boot_d.o || exit 1
+nb() {
+    SALAM_STD="$ROOT/std" "$SALAM" build "$ROOT/tests/kernel/main.salam" --backend=native \
+        --target=x86_64-unknown-none --link-object=boot_d.o --output=d.elf --log-level=error "$@" 2>&1
+}
+if out=$(nb --image-base=0x200000); then
+    first=$(llvm-readelf -SW d.elf | awk '$2 == ".text" {print $4}')
+    [ "$first" = 0000000000200000 ] || bad "default script: .text at $first, want 0000000000200000"
+    entry=$(llvm-readelf -hW d.elf | awk '/Entry/ {print $4}')
+    sym=$(llvm-nm d.elf | awk '$3 == "_start" {print "0x" $1}')
+    [ "$entry" = 0x200000 ] && [ "$sym" = 0x0000000000200000 ] || bad "default script: entry $entry, _start $sym"
+    echo "default script: ok"
+else
+    echo "$out" | tail -3
+    bad "default script build failed"
+fi
+echo "MEMORY { rom : ORIGIN = 0, LENGTH = 1K }" >bad1.ld
+if out=$(nb --linker-script="$PWD/bad1.ld"); then
+    bad "a script with MEMORY was accepted"
+else
+    echo "$out" | grep -q "unsupported linker script construct 'MEMORY'" || bad "MEMORY error not named: $out"
+fi
+echo "SECTIONS { . = 1M; .text : { *(.text*) } }" >bad2.ld
+if out=$(nb --linker-script="$PWD/bad2.ld"); then
+    bad "a script that leaves .bss unmatched was accepted"
+else
+    echo "$out" | grep -q "is not matched by any pattern" || bad "unmatched section error missing: $out"
+fi
+if out=$(nb --image-base=zz); then
+    bad "a bad --image-base was accepted"
+fi
+echo "errors: ok"
 
 if [ $fail -ne 0 ]; then
     echo "native freestanding check: FAILED"

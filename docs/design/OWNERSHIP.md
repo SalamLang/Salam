@@ -305,8 +305,16 @@ the path leaks. When nothing ever hands the local on, it carries a fix that
 adds `defer x.Free()` or `defer mem.Free(x as void*)` (the latter only when
 `mem` is imported). Locals the earlier passes already free, locals whose
 flag-guarded frees come from the reassignment rewrite, names declared twice in
-one function, locals inside lambdas and `match` arms that yield a value, and
-`std/` files are left alone. Structs that own strings stay with E250.
+one function, locals inside `match` arms that yield a value, and `std/` files
+are left alone. A lambda body is checked on its own, like a function, so a
+local declared inside a lambda is reported the same way. Structs that own
+strings stay with E250.
+
+The graph follows `break N` to the loop it names, so the error path of a
+`try` inside a loop inside a `try:` block leaves both. A `repeat 1:` loop,
+which is also how a `try:` block is lowered, runs its body once and has no
+edge back to its head; before, a value handed on inside the block looked
+like it was handed on again on a second pass (E259).
 
 The code is W344 in the default mode, `warn` and `on`, and E345 only when
 `--ownership=error` is written on the command line, so existing programs keep
@@ -537,7 +545,8 @@ A local qualifies when:
 - it is declared once in the function and is not captured by a lambda;
 - every use only reads it (the read-only rules of the immutable case), or is
   `ret` of it, or is an assignment `x = e` / `x += e` that is a statement of a
-  block (not a match arm). `x += e` needs a `str` right side;
+  block (not a match arm). `x += e` needs a `str`, number, `char` or `bool`
+  right side, which the rewrite joins as `x + e`;
 - an assignment whose right side reads `x` must have a fresh right side, so
   the new value can never alias the one being freed;
 - it is never passed by reference (`&:`), and any `ret x`, store
@@ -590,7 +599,13 @@ whole call graph:
 Sema records the resolved target of every call, so overloads, methods, package
 functions and generic instances all map to the right summary. Interface (`dyn`)
 calls and externs are unknown. A short list of libc readers (`memcpy`,
-`strlen`, ...) is known not to keep its arguments.
+`strlen`, ...) is known not to keep its arguments, and so are the libc and
+POSIX calls that take a path or a command and only read it (`access`, `stat`,
+`open`, `fopen`, `opendir`, `mkdir`, `rename`, `unlink`, `realpath`, `getenv`,
+`setenv`, `system`, `popen`, `strtol`, ...). That is what lets a string
+passed to `os.Exists` or `io.ReadFile` be freed by the caller. A string that
+only appears in an arm of a ternary on the right of `+=`, as in
+`out += ok ? part : "-"`, is a read too, since `+=` copies it.
 
 What the summaries buy:
 
@@ -659,6 +674,10 @@ end
 __own12 = false
 ret v
 ```
+
+A `ret` of a ternary whose arm is a local, `ret ok ? v : ""`, is split into
+`if ok: ret v end` and `ret ""` first, so each `ret` hands on a whole value
+and the flag covers the other path.
 
 The flag is cleared right before each statement that hands the value on, so
 the deferred free only runs on paths where the local still owns it. Clearing

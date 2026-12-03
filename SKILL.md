@@ -3349,6 +3349,9 @@ salam remove github.com/owner/repo
 salam deps                                  # after a clone: download what salam.lock lists, verify sums
 salam deps sums                             # module@version sum lines for registry/sums.txt
 salam deps audit                            # re-check the lock against disk and the registry list; exit 1 on a problem
+salam deps keygen alice --key=alice.key     # make a publisher signing key, print its registry entry
+salam deps sign github.com/alice/t@v1.0.0 --key=alice.key   # print the registry/sigs.txt line
+salam add pkg --require-signatures          # unsigned packages become errors (or [build] require-signatures = true)
 salam search words                          # std library + registry/index.toml
 salam test                                  # runs every *_test.salam and *.test.salam (parallel)
 salam test --bench                          # runs bench_ functions (Persian: محک) and prints ns/op

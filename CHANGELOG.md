@@ -14,6 +14,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 - Struct destructuring: `P { x, y } := p` declares `x` and `y` from the fields of `p`, `P { y = height } := p` renames one, and `{ x, y } := p` takes the struct type from the value. Fields can nest with `{ ... }` or `( ... )`. A type name that does not match the value is E075 and a value that is not a struct is E076.
 
 - A generic function with explicit type arguments is a function value: `f := id<int>` has type `func (int) int`, so it can be called, passed to a `func (int) int` parameter, or stored in a struct field or a `Vector`. The parser reads `name<Type>` as a value when it ends the expression (at a line end, `)`, `,`, `]` or `}`). A bare generic name is still E073.
+- A `focus visible` style state (Persian `تمرکز آشکار`), written as a prefix (`focus visible outline = 2, "solid", "#4ecde2"`) or a block (`focus visible: ... end`), emits a `:focus-visible` rule: the ring a keyboard user sees, which a mouse click does not show. It works in components, pages, SSR and the native toolkit, where it shows when focus came from the keyboard.
 
 ### Changed
 

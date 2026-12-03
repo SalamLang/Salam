@@ -9,6 +9,22 @@ include lg "../logger.salam"
 include i18 "../i18n.salam"
 include wd "../wide.salam"
 
+// cond_has_synthetic reports a condition holding a value the compiler put
+// there, such as a component parameter's fixed value from its use site.
+func cond_has_synthetic(a &: at.Ast, nid: int): bool:
+    if nid == 0:
+        ret false
+    end
+    n := at.Get(a, nid)
+    if n.synthetic and n.kind == at.AST_LITERAL:
+        ret true
+    end
+    if n.kind == at.AST_UNARY or n.kind == at.AST_BINARY:
+        ret cond_has_synthetic(a, n.a) or cond_has_synthetic(a, n.b)
+    end
+    ret false
+end
+
 func ret_slice_local(s &: Sema, a &: at.Ast, e: int): str:
     if e != 0 and at.KindOf(a, e) == at.AST_IDENTIFIER:
         vs := scope_lookup(s, s.cur, at.At(a, e).name)
@@ -1191,6 +1207,9 @@ func check_stmt_body(s &: Sema, a &: at.Ast, nid: int):
     end
     if k == at.AST_IF:
         n3 := at.Get(a, nid)
+        // Read before the check: checking folds `not open` into a new
+        // literal that no longer carries the mark.
+        fixed := cond_has_synthetic(a, n3.a)
         c3 := sema_check_expr(s, a, n3.a)
         csp := span_of(a, n3.a)
         if ty_at(s, c3).kind != TY_BOOL and not type_is_error(s, c3):
@@ -1204,7 +1223,10 @@ func check_stmt_body(s &: Sema, a &: at.Ast, nid: int):
             )
         end
         mut cv3 := false
-        if sema_const_bool(s, a, n3.a, cv3):
+        // A condition made constant by a component parameter given a fixed
+        // value at its use site (`Modal: open = true`) is not a redundant
+        // 'if'; the page expansion marks such values synthetic.
+        if not fixed and sema_const_bool(s, a, n3.a, cv3):
             if not cv3:
                 serr(
                     s, 68, csp, i18.Tr("'if' condition is always false: its body can never run")

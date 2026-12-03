@@ -1208,6 +1208,85 @@ func lay_null_attr(s &: Sema, a &: at.Ast, aid: int, ei: int, name: str): bool:
     ret true
 end
 
+func lay_is_play(name: str): bool:
+    ret str.Equals(name, "play") or str.Equals(name, "پخش")
+end
+
+// lay_play_part reads one part of a `play` value as text: the animation
+// name (a word or a string) or a time.
+func lay_play_part(a &: at.Ast, v: int, out &: str): bool:
+    vv := at.Get(a, v)
+    if vv.kind == at.AST_IDENTIFIER:
+        out = vv.name
+        ret true
+    end
+    if vv.kind != at.AST_LITERAL:
+        ret false
+    end
+    if vv.value_kind == tok.TV_STRING:
+        out = vv.value_str
+        ret true
+    end
+    if vv.op == tok.TK_INT:
+        out = co.U64Toa(vv.value_int) + LayoutNumUnit(vv.name)
+        ret true
+    end
+    if vv.op == tok.TK_FLOAT:
+        out = co.Format1("%g", co.ArgFloat(vv.value_float)) + LayoutNumUnit(vv.name)
+        ret true
+    end
+    ret false
+end
+
+// lay_check_play checks `play = Name`, `play = Name, 2s` and
+// `play = Name, 2s, 300ms` (the animation, its duration and its delay) and
+// stores the parts as one string, split by \x1f, for the generator. The
+// animation itself is looked up when the page is put together.
+func lay_check_play(s &: Sema, a &: at.Ast, aid: int, decls &: Vector<str>):
+    v := at.Get(a, aid).a
+    if v == 0:
+        ret
+    end
+    mut parts := Vector {} as Vector<int>
+    defer parts.Free()
+    if at.KindOf(a, v) == at.AST_TUPLE:
+        repeat at.ChildCount(a, v) in i:
+            parts.Push(at.Child(a, v, i))
+        end
+    else:
+        parts.Push(v)
+    end
+    mut text := ""
+    mut ok := parts.Len() <= 3
+    repeat parts.Len() in i:
+        mut t := ""
+        if not lay_play_part(a, parts.Get(i), t) or str.Len(str.Trim(t)) == 0:
+            ok = false
+            break
+        end
+        if i > 0:
+            text += "\x1f"
+        end
+        text += str.Trim(t)
+    end
+    if not ok:
+        serr(
+            s,
+            18,
+            span_of(a, aid),
+            i18.Tr(
+                "'play' takes an animation name, then maybe its duration and its delay (play = Pulse, 2s, 300ms)"
+            )
+        )
+        ret
+    end
+    lit := lay_mk_literal(a, v, LayVal { kind = LV_STR, s = text })
+    mut an := at.Get(a, aid)
+    an.a = lit
+    at.Put(a, aid, an)
+    decls.Push("play=" + text)
+end
+
 func lay_check_attrs(s &: Sema, a &: at.Ast, el: int, ei: int, ck &: LayCheck):
     e := g_lay_elems.Get(ei)
     mut seen := Vector {} as Vector<str>
@@ -1251,6 +1330,10 @@ func lay_check_attrs(s &: Sema, a &: at.Ast, el: int, ei: int, ck &: LayCheck):
             continue
         end
         seen.Push(dkey)
+        if lay_is_play(name) and at.KindOf(a, at.Get(a, aid).a) != at.AST_LAMBDA:
+            lay_check_play(s, a, aid, decls)
+            continue
+        end
         if lay_null_attr(s, a, aid, ei, name):
             continue
         end
@@ -2178,6 +2261,12 @@ func lay_comp_check_items(s &: Sema, a &: at.Ast, nid: int, ck &: LayCheck):
         end
         if k == at.AST_LAYOUT_ATTR:
             name := at.Get(a, cid).name
+            if lay_is_play(name) and at.KindOf(a, at.Get(a, cid).a) != at.AST_LAMBDA:
+                mut pdecls := Vector {} as Vector<str>
+                lay_check_play(s, a, cid, pdecls)
+                pdecls.Free()
+                continue
+            end
             if not lay_is_handler(name) and not StyleAttrIsEvent(a, cid) and str.Len(name) > 0:
                 lay_bare_value_walk(s, a, at.Get(a, cid).a)
             end

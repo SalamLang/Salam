@@ -121,6 +121,9 @@ scopes (R1): `SALAM_UI_TRACE` shows `anim Pulse dot` lines instead.
 ### First implementation steps
 
 1. Parse `animation` declarations and `play`; web `@keyframes`; E200 to E203.
+   Done for the web: frames, settings, `play = Name[, duration[, delay]]`
+   under `prefers-reduced-motion: no-preference`; errors are E200 and E295.
+   `play` inside `when`/`if` and `animated` are not built yet.
 2. Native keyframe track in `std/gui/ui/anim.salam`; test with script steps
    `advance 100ms` and `dump` on both targets.
 3. `enter` and `exit` with delayed removal in the patch step (web and

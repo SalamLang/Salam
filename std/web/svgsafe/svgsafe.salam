@@ -1,0 +1,278 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+// The markup an 'svg' element shows when its content comes from runtime
+// values. The text is kept as SVG markup (so a chart or an icon drawn from
+// state renders), but nothing in it can run code: elements that run or embed
+// code are dropped with what they hold, every 'on...' attribute is dropped,
+// links that would run a script are dropped, comments and declarations are
+// dropped, and a closing tag cannot end the 'svg' element the content sits in.
+// The JS runtime has the same rules in salamWsSvg (layout_webstate.salam);
+// keep the two in step.
+
+@en "svgsafe"
+@fa "اس وی جی امن"
+package svgsafe
+
+import str
+
+const VOIDS := "|img|image|input|link|meta|base|embed|frame|source|track|area|col|param|wbr|hr|br|"
+const BLOCKED := "|script|foreignobject|iframe|object|embed|style|link|meta|base|form|input|textarea|button|select|option|audio|video|img|image|frame|frameset|noscript|template|"
+
+inline pure func _b(s: str, i: int): int:
+    bp := (s as void*) as i8*
+    mut v := bp[i] as int
+    if v < 0: v += 256 end
+    ret v
+end
+
+pure func _name_byte(c: int): bool:
+    ret (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or (c >= 48 and c <= 57) or c == 45 or
+        c == 95 or c == 58 or c == 46
+end
+
+pure func _space(c: int): bool:
+    ret c == 32 or c == 9 or c == 10 or c == 13 or c == 12
+end
+
+func _lower_ascii(s: str): str:
+    mut b := str.NewBuilder()
+    n := s.Len()
+    repeat n in i:
+        c := _b(s, i)
+        str.BufAppendChar(b, (c >= 65 and c <= 90) ? c + 32 : c)
+    end
+    out := str.BufStr(b)
+    str.BufFree(b)
+    ret out
+end
+
+func _blocked(lname: str): bool:
+    ret str.Contains(BLOCKED, "|" + lname + "|")
+end
+
+func _void(lname: str): bool:
+    ret str.Contains(VOIDS, "|" + lname + "|")
+end
+
+func _bad_url(v: str): bool:
+    mut b := str.NewBuilder()
+    n := v.Len()
+    repeat n in i:
+        c := _b(v, i)
+        if c > 32:
+            str.BufAppendChar(b, (c >= 65 and c <= 90) ? c + 32 : c)
+        end
+    end
+    t := str.BufStr(b)
+    str.BufFree(b)
+    ret str.StartsWith(t, "javascript:") or str.StartsWith(t, "vbscript:") or
+        str.StartsWith(t, "data:")
+end
+
+func _url_attr(an: str): bool:
+    ret an == "href" or str.EndsWith(an, ":href") or an == "src" or an == "action" or
+        an == "formaction"
+end
+
+func _attr_escape(b &: str.StringBuilder, v: str):
+    n := v.Len()
+    repeat n in i:
+        c := _b(v, i)
+        if c == 38:
+            str.BufAppend(b, "&amp;")
+        else c == 34:
+            str.BufAppend(b, "&quot;")
+        else c == 60:
+            str.BufAppend(b, "&lt;")
+        else c == 62:
+            str.BufAppend(b, "&gt;")
+        else:
+            str.BufAppendChar(b, c)
+        end
+    end
+end
+
+// Index just past the closing tag of 'lname' that starts at or after 'from',
+// or the end of the text when there is none.
+func _skip_block(s: str, lname: str, from: int): int:
+    n := s.Len()
+    mut i := from
+    until i < n:
+        if _b(s, i) == 60 and i + 1 < n and _b(s, i + 1) == 47:
+            mut j := i + 2
+            until j < n and _name_byte(_b(s, j)):
+                j++
+            end
+            nm := _lower_ascii(s.Substr(i + 2, j - i - 2))
+            if nm == lname:
+                until j < n and _b(s, j) != 62:
+                    j++
+                end
+                ret j < n ? j + 1 : n
+            end
+        end
+        i++
+    end
+    ret n
+end
+
+@en "Clean"
+@fa "پاکسازی"
+pub func Clean(s: str): str:
+    n := s.Len()
+    mut out := str.NewBuilder()
+    mut depth := 0
+    mut i := 0
+    until i < n:
+        c := _b(s, i)
+        if c == 62:
+            str.BufAppend(out, "&gt;")
+            i++
+            continue
+        end
+        if c != 60:
+            str.BufAppendChar(out, c)
+            i++
+            continue
+        end
+        if i + 3 < n and s.Substr(i, 4) == "<!--":
+            end_at := str.IndexFrom(s, "-->", i + 4)
+            i = end_at < 0 ? n : end_at + 3
+            continue
+        end
+        if i + 1 < n and (_b(s, i + 1) == 33 or _b(s, i + 1) == 63):
+            end_at := str.IndexFrom(s, ">", i + 1)
+            i = end_at < 0 ? n : end_at + 1
+            continue
+        end
+        closing := i + 1 < n and _b(s, i + 1) == 47
+        mut j := closing ? i + 2 : i + 1
+        name_from := j
+        until j < n and _name_byte(_b(s, j)):
+            j++
+        end
+        if j == name_from:
+            str.BufAppend(out, "&lt;")
+            i++
+            continue
+        end
+        name := s.Substr(name_from, j - name_from)
+        lname := _lower_ascii(name)
+        mut names := Vector {} as Vector<str>
+        defer names.Free()
+        mut values := Vector {} as Vector<str>
+        defer values.Free()
+        mut has_value := Vector {} as Vector<bool>
+        defer has_value.Free()
+        mut self_close := false
+        until j < n and _b(s, j) != 62:
+            ch := _b(s, j)
+            if _space(ch):
+                j++
+                continue
+            end
+            if ch == 47:
+                self_close = true
+                j++
+                continue
+            end
+            self_close = false
+            an_from := j
+            until j < n and not _space(_b(s, j)) and _b(s, j) != 61 and _b(s, j) != 62 and
+                _b(s, j) != 47:
+                j++
+            end
+            an := s.Substr(an_from, j - an_from)
+            until j < n and _space(_b(s, j)):
+                j++
+            end
+            if j < n and _b(s, j) == 61:
+                j++
+                until j < n and _space(_b(s, j)):
+                    j++
+                end
+                mut v := ""
+                if j < n and (_b(s, j) == 34 or _b(s, j) == 39):
+                    q := _b(s, j)
+                    v_from := j + 1
+                    j++
+                    until j < n and _b(s, j) != q:
+                        j++
+                    end
+                    v = s.Substr(v_from, j - v_from)
+                    if j < n:
+                        j++
+                    end
+                else:
+                    v_from := j
+                    until j < n and not _space(_b(s, j)) and _b(s, j) != 62:
+                        j++
+                    end
+                    v = s.Substr(v_from, j - v_from)
+                end
+                names.Push(an)
+                values.Push(v)
+                has_value.Push(true)
+            else an.Len() > 0:
+                names.Push(an)
+                values.Push("")
+                has_value.Push(false)
+            end
+        end
+        after := j < n ? j + 1 : n
+        if _blocked(lname):
+            i = (closing or self_close or _void(lname)) ? after : _skip_block(s, lname, after)
+            continue
+        end
+        if closing:
+            if lname == "svg":
+                if depth == 0:
+                    i = after
+                    continue
+                end
+                depth--
+            end
+            str.BufAppend(out, "</" + name + ">")
+            i = after
+            continue
+        end
+        if lname == "svg" and not self_close:
+            depth++
+        end
+        str.BufAppend(out, "<" + name)
+        repeat names.Len() in k:
+            an := _lower_ascii(names[k])
+            if str.StartsWith(an, "on") or an.Len() == 0:
+                continue
+            end
+            if _url_attr(an) and _bad_url(values[k]):
+                continue
+            end
+            if an == "style" and str.Contains(_lower_ascii(values[k]), "url("):
+                continue
+            end
+            str.BufAppend(out, " " + names[k])
+            if has_value[k]:
+                str.BufAppend(out, "=\"")
+                _attr_escape(out, values[k])
+                str.BufAppend(out, "\"")
+            end
+        end
+        str.BufAppend(out, self_close ? "/>" : ">")
+        i = after
+    end
+    r := str.BufStr(out)
+    str.BufFree(out)
+    ret r
+end

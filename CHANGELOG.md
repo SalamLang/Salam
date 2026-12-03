@@ -22,6 +22,10 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 - The soft words `go`, `spawn`, `use`, `operator`, `Self` and `throws`, and the link kinds, are read in the file's own language: `go` in an English file and `برو` in a Persian one. A foreign spelling used to be accepted by the parser in either file; it is now an ordinary name there, so it ends in the usual "words next to each other are read as one name" error.
 - After a syntax error inside a function, the compiler no longer piles on the errors that error causes: unused variable and parameter (E059, E062), a missing final `ret` (E071), unreachable or no-effect statements (E070, E110), mixed array elements (E056) and unknown names (E001) are not reported for that function, and unused functions and imports (E066) are not reported while a syntax error is open. Other functions are still checked in full, so a real error elsewhere still shows.
 
+### Fixed
+
+- An `svg` element whose markup comes from state (`svg: content = chart_svg end`) shows the drawing. The markup used to be escaped as text, so the page showed its source instead. It is now cleaned by the new `web.svgsafe.Clean`, which keeps SVG shapes, paint and text and drops scripts, event handlers, `foreignObject` and `javascript:` links, and inserted as markup, the same way in the browser, in SSR and in a static build.
+
 ### Behaviour changes
 
 - A `switch` arm that can reach the next arm without ending in `break`, `ret`, `continue` or `throw` is an error (E339, Persian message with `عبور`): running on into the next arm must be written with `fallthrough` (`عبور`), alone on the last line of the arm. An empty arm that only stacks labels is the same case; write `1, 2:`. `salam check --fix` adds `fallthrough`, which keeps the program exactly as it behaved. `--lint=no-fallthrough` and `lint-no-fallthrough` are accepted and do nothing (the rule is always on); `match` is unchanged. Migrating the repository also found two missing `break`s in the switch-lint fixer, which wrote `>` for `<` and `<=` (#4610).

@@ -260,7 +260,7 @@ collection got it there (28 false W144 in `compiler/nativegen` and
 On the day phase 1 landed, `on` reported nothing across `compiler/`, every
 `std/` package reachable from the test suite, and all 3,129 test programs.
 
-### Leaks the compiler cannot free (W343, E344)
+### Leaks the compiler cannot free (W344, E345)
 
 The automatic frees below (phases 2 and 4) cover a local only when every use
 of it is a read. A local that is handed on along some paths and simply dropped
@@ -288,7 +288,7 @@ flag-guarded frees come from the reassignment rewrite, names declared twice in
 one function, locals inside lambdas and `match` arms that yield a value, and
 `std/` files are left alone. Structs that own strings stay with E250.
 
-The code is W343 in the default mode, `warn` and `on`, and E344 only when
+The code is W344 in the default mode, `warn` and `on`, and E345 only when
 `--ownership=error` is written on the command line, so existing programs keep
 building while `std/`, `compiler/` and the tests are migrated. Making it an
 error by default means passing `true` for an unset `--ownership` in

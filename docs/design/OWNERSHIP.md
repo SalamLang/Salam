@@ -540,14 +540,15 @@ A local qualifies when:
   block (not a match arm). `x += e` needs a `str` right side;
 - an assignment whose right side reads `x` must have a fresh right side, so
   the new value can never alias the one being freed;
-- it is never passed by reference (`&:`), stored (`v.Push(x)`, `y := x`,
-  `y = x`, a struct field), freed by hand, or handed to a callee that keeps
-  or returns its argument. Those make the old value reachable from somewhere
-  the compiler cannot see, so the local keeps today's behavior.
+- it is never passed by reference (`&:`), and any `ret x`, store
+  (`v.Push(x)`, `y := x`, `y = x`, a struct field), hand-written free or call
+  that keeps or returns its argument is a whole statement of a block after
+  the declaration, outside lambdas and `match` arms.
 
-When nothing but `ret x` escapes the local, only the reassignments free (the
-returned value is the caller's). When it never escapes, a `defer` also frees
-the final value at the end of the scope if the flag is set. Reassignments
+Each such hand-off sets the flag to `false` right before its statement, so
+neither the next reassignment nor the scope-end `defer` frees a value that
+now belongs to someone else. A `defer` frees the final value at the end of the
+scope if the flag is still set. Reassignments
 inside loops, `break`, `continue` and `switch` arms need nothing special: the
 free sits right before the assignment it belongs to, and the scope-end `defer`
 already runs on every exit.

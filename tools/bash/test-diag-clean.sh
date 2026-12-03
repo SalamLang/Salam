@@ -87,7 +87,7 @@ end
 SRC
 
 if [ "$lang" = fa ]; then
-    for p in dup ret big use helper_prog shared_lib; do
+    for p in dup thr ret big use helper_prog shared_lib; do
         "$salam" translate fa "$p.salam" --rewrite >/dev/null 2>&1
     done
 fi
@@ -101,9 +101,7 @@ show() {
 }
 
 show check dup.salam --no-color --lang="$lang"
-if [ "$lang" = en ]; then
-    show check thr.salam --no-color --lang="$lang"
-fi
+show check thr.salam --no-color --lang="$lang"
 show check ret.salam --no-color --lang="$lang"
 show check big.salam --no-color --lang="$lang"
 show check use.salam --no-color --lang="$lang"

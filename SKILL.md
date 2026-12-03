@@ -409,7 +409,10 @@ end
 
 - **Named arguments.** After the positional ones, arguments may be written
   `name = value` in any order: `area(h = 5.0)`, `box.Move(dy = 2, dx = 1)`,
-  `pkg.Draw(10, color = 3)`. A named argument may skip a parameter that has a
+  `pkg.Draw(10, color = 3)`, and a lambda held in an immutable variable
+  (`area := (w: int, h: int): ... end` then `area(h = 3, w = 4)`) takes its
+  names from the lambda. A parameter or field of a `func` type has no names,
+  so naming an argument there stays E334. A named argument may skip a parameter that has a
   literal default (`1`, `-2.5`, `"x"`, `true`); a default that is not a literal
   must be passed too. Errors: E330 no parameter of that name, E331 the same
   argument twice (by position and by name or twice by name), E332 more
@@ -627,7 +630,8 @@ surrogate (`\uD800`) or a value above `\U0010FFFF` is E260 too, and so is a
 `\u` escape above 7F in a one-byte `'c'` literal (write `u"\u0645"`).
 `\e` is the ESC byte (27), as in `"\e[1mbold\e[0m"`, and `\u{...}` takes one to
 six hex digits and a closing brace (`"\u{1F600}"`, `"\u{41}"`); both work in
-strings, `\e` in char literals too, `\u{...}` only in strings.
+strings, `\e` in char literals too, and `\u{...}` in a char literal only up to
+`\u{7F}` (a larger value is E260: write `u"\u{...}"`).
 
 **Interpolation in strings.** A `"..."` string (and a Persian `«...»` string)
 takes `${{ expr }}` holes with the same rules as a text block: any expression,
@@ -636,8 +640,10 @@ free spaces inside the braces, `str`, numbers, `bool` and `char` convert like
 `+` chain, so `"n=${{n}}"` means `"n=" + (n)`. `$${{` writes the characters
 `${{`; a lone `$`, `{{`, `}}` or `${x}` is plain text. A hole must close on the
 line it opens, and strings inside a hole may hold quotes (`"x=${{ f("a") }}"`).
-`"""` strings, backtick strings and `u"..."` do not interpolate. Before this
-change a string holding `${{` was plain text: write `$${{` to keep it literal.
+`"""` strings interpolate the same way (newlines and indentation are kept as
+written; a hole still closes on its own line). Backtick strings (raw means raw)
+and `u"..."` do not interpolate. Before this change a string holding `${{` was
+plain text: write `$${{` to keep it literal.
 `std/` and `compiler/` can use it only once a released seed understands it.
 
 **Prefer backtick strings for any text containing literal `"`**: JSON blobs,

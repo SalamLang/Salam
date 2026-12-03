@@ -11,14 +11,14 @@ and a change is announced in the CHANGELOG.
 
 ## The backends
 
-| Backend | How to pick it | What it does |
-| --- | --- | --- |
-| native | `--backend=native` (default on x86-64 and AArch64 Linux, Windows and macOS hosts) | Writes machine code and the object file itself. See [NATIVE_BACKEND.md](../NATIVE_BACKEND.md) |
-| LLVM | `--backend=llvm` (default when the compiler has LLVM linked in and native cannot be used) | Emits LLVM IR and links with lld. See [LLVM_DEFAULT_BACKEND.md](../LLVM_DEFAULT_BACKEND.md) |
-| C | `--backend=c`, or `--cc=gcc` | Emits C and lets tcc, gcc or clang compile it. The C backend is the reference the test expectations are written against |
-| JavaScript | `salam build --platform=js` or `--platform=web` | Emits JavaScript for browsers |
-| VM | `salam run --backend=vm`, `salam exec`, `salam test --backend=vm` | The bytecode interpreter. `SALAM_VM=trace` traces it |
-| tree | `salam run --backend=tree`, or `SALAM_VM=0` | The tree walking interpreter |
+| Backend    | How to pick it                                                                            | What it does                                                                                                            |
+| ---------- | ----------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| native     | `--backend=native` (default on x86-64 and AArch64 Linux, Windows and macOS hosts)         | Writes machine code and the object file itself. See [NATIVE_BACKEND.md](../NATIVE_BACKEND.md)                           |
+| LLVM       | `--backend=llvm` (default when the compiler has LLVM linked in and native cannot be used) | Emits LLVM IR and links with lld. See [LLVM_DEFAULT_BACKEND.md](../LLVM_DEFAULT_BACKEND.md)                             |
+| C          | `--backend=c`, or `--cc=gcc`                                                              | Emits C and lets tcc, gcc or clang compile it. The C backend is the reference the test expectations are written against |
+| JavaScript | `salam build --platform=js` or `--platform=web`                                           | Emits JavaScript for browsers                                                                                           |
+| VM         | `salam run --backend=vm`, `salam exec`, `salam test --backend=vm`                         | The bytecode interpreter. `SALAM_VM=trace` traces it                                                                    |
+| tree       | `salam run --backend=tree`, or `SALAM_VM=0`                                               | The tree walking interpreter                                                                                            |
 
 Which one a plain `salam build` uses is described in
 [LLVM_DEFAULT_BACKEND.md](../LLVM_DEFAULT_BACKEND.md) and

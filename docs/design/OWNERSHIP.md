@@ -697,8 +697,10 @@ Handing an owned value to someone else moves it:
   the paths that pick it, so a later use of `a` is the some-paths case below;
 - `x.f = a`, and `S { f = a }` in a declaration or an assignment;
 - passing a `Vector` or `HashMap` to a parameter that the callee keeps
-  (stores, returns or captures, per its summary), alone or as a field of a
-  struct literal. A `str` passed to a call does not move: a second `Vector`
+  (stores, returns or captures, per its summary), or as a field of a struct
+  literal that goes straight into `Push`, `Insert`, `Set` or `Put` (a callee
+  that copies the struct it is given often looks like a keeper to the
+  summaries). A `str` passed to a call does not move: a second `Vector`
   or `HashMap` often holds the same string as a borrowed index (`names.Put(k,
   ...)` next to `order.Push(k)`), and nothing in the types says which of them
   frees it;

@@ -281,9 +281,10 @@ On the day phase 1 landed, `on` reported nothing across `compiler/`, every
 
 ### Leaks the compiler cannot free (W344, E345)
 
-The automatic frees below (phases 2 and 4) cover a local only when every use
-of it is a read. A local that is handed on along some paths and simply dropped
-along others used to leak in silence. A separate pass,
+The automatic frees below (phases 2 and 4) cover a local when every use of it
+is a read, and with a drop flag when the other uses hand it on as a whole
+statement. A local the rewrites cannot cover used to leak in silence. A
+separate pass,
 `compiler/semantic/sema_ownleak.salam`, now runs after those rewrites and
 reports what is left:
 
@@ -539,14 +540,15 @@ A local qualifies when:
   block (not a match arm). `x += e` needs a `str` right side;
 - an assignment whose right side reads `x` must have a fresh right side, so
   the new value can never alias the one being freed;
-- it is never passed by reference (`&:`), stored (`v.Push(x)`, `y := x`,
-  `y = x`, a struct field), freed by hand, or handed to a callee that keeps
-  or returns its argument. Those make the old value reachable from somewhere
-  the compiler cannot see, so the local keeps today's behavior.
+- it is never passed by reference (`&:`), and any `ret x`, store
+  (`v.Push(x)`, `y := x`, `y = x`, a struct field), hand-written free or call
+  that keeps or returns its argument is a whole statement of a block after
+  the declaration, outside lambdas and `match` arms.
 
-When nothing but `ret x` escapes the local, only the reassignments free (the
-returned value is the caller's). When it never escapes, a `defer` also frees
-the final value at the end of the scope if the flag is set. Reassignments
+Each such hand-off sets the flag to `false` right before its statement, so
+neither the next reassignment nor the scope-end `defer` frees a value that
+now belongs to someone else. A `defer` frees the final value at the end of the
+scope if the flag is still set. Reassignments
 inside loops, `break`, `continue` and `switch` arms need nothing special: the
 free sits right before the assignment it belongs to, and the scope-end `defer`
 already runs on every exit.
@@ -640,6 +642,31 @@ Code that already frees by hand keeps working unchanged: a hand-written
 twice. The drop frees what `free()` frees (the buffer, not the elements). C
 frees the header fields directly and LLVM loads them through the local's
 address. JS and the interpreter see a bare read.
+
+### Drop flags for locals handed on along some paths
+
+A non-`mut` string or a container that is returned, stored, freed by hand or
+passed to a keeper along some paths, and only read along the rest, gets a
+flag instead of being left alone:
+
+```salam
+v := str.Trim(raw)
+mut __own12 := true
+defer if __own12: free(v) end
+if str.StartsWith(v, "v"):
+    ret str.Substr(v, 1, str.Len(v) - 1)
+end
+__own12 = false
+ret v
+```
+
+The flag is cleared right before each statement that hands the value on, so
+the deferred free only runs on paths where the local still owns it. Clearing
+before the statement is the safe side: a statement that only hands it on
+under a condition leaks on the other branch, it never frees twice. A local is
+left alone when a hand-off sits inside a lambda, a `match` arm, a
+reassignment or a write through an index or field, when the name is declared
+twice in the function, and for split results and lambdas.
 
 `b := a` on an owned container is not a move yet. Phase 1 already reports the
 dangerous consequences of the shared buffer (E139, W144). Making it a hard

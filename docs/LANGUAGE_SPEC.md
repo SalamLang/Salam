@@ -386,7 +386,7 @@ These are how the compiler behaves today. They are listed here so nobody has to 
 14. `print` and `println` take their arguments without parentheses; wrapping them is an error.
 15. Lambdas capture by value and cannot declare a return type.
 16. `println` of a plain enum value prints its member name (`Sat`); `x as int` prints the number. A value that matches no member (made with a cast) prints as its number. Enums with data print as `Circle(r = 3)`. An enum inside a struct or a Vector still prints as its number.
-17. Warnings never fail a build: `salam check` and `salam run` exit 1 only for errors. `salam check --ownership=warn` shows the ownership problems as warnings (W142, W143, W144, W163) and still exits 0.
+17. Warnings never fail a build: `salam check` and `salam run` exit 1 only for errors. `salam check --ownership=warn` shows the ownership problems as warnings (W142, W143, W144, W163, W345) and still exits 0.
 18. A runtime panic in a development build ends with the file and line of the failing source (`at main.salam:7`) for an array or Vector index, a division or remainder by zero, `Pop`, `Get`, `Set`, `Insert`, `RemoveAt` and `Ref` on a Vector, and a `match` with no matching arm. A `--release` build keeps the short messages.
 
 ## 9. Example programs

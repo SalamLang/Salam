@@ -1,8 +1,10 @@
 # Compile-time memory safety without lifetime annotations
 
 Status: **phases 1 to 5 implemented** (`compiler/semantic/sema_own.salam`,
-`sema_strfree.salam`, `sema_summary.salam`). Phase 6 waits for a release. This document supersedes `DROP.md`, which stalled on
-exactly the question this design answers.
+`sema_strfree.salam`, `sema_summary.salam`). Phase 6 (moves) is in: the
+checks are in place and warn by default, and become errors once `std/` and
+`compiler/` are clean (see "Moves (phase 6)"). This document supersedes
+`DROP.md`, which stalled on exactly the question this design answers.
 
 ## The problem
 
@@ -115,7 +117,8 @@ positive count at zero on `std/` and `compiler/`:
 | E256 / W142 | used after free on some paths                                                         | error (default) / on, warn |
 | E257 / W143 | freed twice on some paths                                                             | error (default) / on, warn |
 | E258 / W144 | a copy, `.Ref()` pointer or iterator used after a call that may have moved the buffer | error (default) / warn     |
-| E259 / W163 | an owned `Vector`/`HashMap` used after `b := a`, `x.f = a` or handing it to a keeper  | error (default) / warn     |
+| E259 / W163 | an owned value used after it was moved (see "Moves (phase 6)")                        | error (default) / warn     |
+| E346 / W345 | an owned value used after it was moved on some paths only                             | `--ownership=error` / warn |
 | E176        | a call that returns a new heap string is a bare statement, so the result is dropped   | on, warn, error            |
 | E250        | a local holds a struct whose fresh heap string field is never freed or handed on      | on, warn, error            |
 | W343        | an owned struct field is overwritten, or left unfreed at a return, on some paths only | on, warn, error (warning)  |
@@ -253,7 +256,10 @@ is assigned as a whole (`b = make()`) starts over from the new value; the old
 value's strings are not reported there.
 
 `--ownership=off|on|warn|error` picks the mode; `error` is the default since
-2026-11-20, so every memory issue stops the build. The four checks that are
+2026-11-20, so every memory issue stops the build. The move checks that are
+new in phase 6 are the exception for now: by default they are warnings, and
+only an explicit `--ownership=error` turns them into errors (see "Moves
+(phase 6)"). The four checks that are
 warnings in the other modes get their own error codes there (W142 is E256,
 W143 is E257, W144 is E258, W163 is E259), because E142 already names the
 `try` check. `warn` keeps them as warnings for code that is being migrated;
@@ -668,9 +674,82 @@ left alone when a hand-off sits inside a lambda, a `match` arm, a
 reassignment or a write through an index or field, when the name is declared
 twice in the function, and for split results and lambdas.
 
-`b := a` on an owned container is not a move yet. Phase 1 already reports the
-dangerous consequences of the shared buffer (E139, W144). Making it a hard
-move would break existing code, so it waits for phase 6.
+`b := a` on an owned container is a move since phase 6: the container is no
+longer dropped at the end of its scope, and using `a` afterwards is reported
+(see "Moves (phase 6)").
+
+## Moves (phase 6)
+
+An owned value has one owner. These values are owned:
+
+- a `Vector` or `HashMap` local that starts as an empty literal or as the
+  result of a call whose summary says it returns a fresh container;
+- a `str` local that starts as a new string: a concatenation, a call that
+  returns a fresh string (`input`, `Trim`, `Upper`, a function whose every
+  `ret` is new), or a ternary whose two arms are new.
+
+A plain assignment of such a value to the local makes it owned again, and any
+other assignment makes it borrowed.
+
+Handing an owned value to someone else moves it:
+
+- `b := a` and `b = a`;
+- `x.f = a`, and `S { f = a }` in a declaration, an assignment or an argument;
+- passing `a` to a parameter that the callee keeps (stores, returns or
+  captures, per its summary). For a `str` the callee has to be a Salam
+  function with a summary; externs and calls through function values do not
+  move a string;
+- capturing `a` in a lambda that escapes: one that is returned, stored, or
+  passed to a parameter that keeps it, directly or through the local it is
+  bound to. A lambda that is only called, or passed to a parameter that only
+  calls it, borrows what it captures.
+
+`ret a` hands the value to the caller too, but nothing can use `a` after it.
+
+After a move both names share one buffer, so any later use of `a` (a read, a
+method call, `each`, passing it on, freeing it) is reported, once per variable:
+
+```
+error[E259]: 'a' is used after its buffer was moved on line 3; both names now share one buffer, so take 'a.Copy()' where both are needed
+ --> moves.salam:4:13
+  |
+3 |     b := a
+  |          - value moved here
+4 |     println a.Len(), b.Len()
+  |             ^ used after move
+  |
+  = help: use the new name from here on, or copy the Vector or HashMap before handing it over
+  = fix: Add '.Copy()'
+```
+
+The fix inserts `.Copy()` at the move, so the new owner gets its own buffer.
+Often the better fix is to use `a` before handing it over, or to keep using
+only the new name. Assigning a new value to `a` ends the move, so `a` can be
+used again. Uses inside a `defer` are not reported.
+
+The check follows the control-flow graph of phase 1. A use that follows a move
+on every path is W163, or E259. A use that follows a move on some paths only
+(the move sits in one branch of an `if`, or in a loop body that runs again)
+is the softer W345, or E346, labeled "used after a move on some paths".
+
+What stops the build:
+
+| Case                                                     | default | `--ownership=error` | `warn` |
+| -------------------------------------------------------- | ------- | ------------------- | ------ |
+| `Vector`/`HashMap` moved on every path                   | E259    | E259                | W163   |
+| `str` moved, or captured by an escaping lambda           | W163    | E259                | W163   |
+| moved on some paths                                      | W345    | E346                | W345   |
+
+`on` and `off` skip the move check. The default is meant to become the full
+`--ownership=error` once `std/` and `compiler/` are clean, which is a
+one-line change of the default mode (`ownership = 4` in `driver.salam` and
+`g_sm_ownership` in `semantic.salam`).
+
+Limits: state is tracked per variable name, so a shadowing declaration in an
+inner block ends the move of the outer variable, and only plain locals (not
+fields, elements or parameters) are owned. A lambda bound to a local escapes
+when the local does; a lambda stored through a pointer or a global the
+summaries do not see is missed.
 
 ## What is not checked yet
 
@@ -702,13 +781,14 @@ Each item below is a phase on the roadmap, or a deliberate limit:
    sema hoists the latter into a synthetic local first, unless something in
    that statement writes a captured variable. Escaping lambdas keep a heap
    environment, as before.
-6. **Phase 6 (needs a release first).** Each step is gated on the seed, the
-   previous release that std/ and compiler/ must keep building with:
-   - Release N ships with phases 1 to 5 (`--ownership=on` by default).
-   - After N is the seed: report `b := a` of an owned `Vector`/`HashMap`
-     followed by a use of `a` as a warn-mode move warning, and migrate std/
-     and compiler/ (`.Copy()` or reorder) until `--ownership=warn` is clean.
-   - Release N+1 makes `--ownership=error` the default and turns the move
-     warning into an error with a `.Copy()` fix-it.
+6. **Phase 6 (in progress).** Moves, as described above:
+   - Done: `b := a`, field stores, keeping parameters and escaping lambda
+     captures move an owned `Vector`, `HashMap` or new `str`; the check is
+     path sensitive, labels the use and the move, and offers a `.Copy()`
+     fix-it. New cases warn by default and are errors under
+     `--ownership=error`.
+   - Next: migrate `std/` and `compiler/` (`.Copy()` where both values are
+     needed, otherwise reorder or drop the alias) until
+     `--ownership=error` is clean, then make it the default.
    - Each flip lands with the `tests/*/errors/own_*` expectations updated in
      both languages.

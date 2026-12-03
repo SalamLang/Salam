@@ -44,6 +44,8 @@ struct OfFlow:
     pub has_this: bool = false
     pub body: int = 0
     pub pm: HashMap<int, int> = HashMap {} as HashMap<int, int>
+    pub decls: Vector<int> = Vector {}
+    pub exits: Vector<int> = Vector {}
 end
 
 func of_std(path: str): bool:
@@ -931,6 +933,90 @@ func of_run_block(s &: Sema, a &: at.Ast, f &: OfFlow, g &: OwCfg, bi: int, st &
     end
 end
 
+func of_note_exit(f &: OfFlow, g &: OwCfg, bi: int, st: Vector<int>):
+    items := g.blocks.Get(bi).items
+    mut node := 0
+    repeat items.Len() in i:
+        code := items.Get(i)
+        if code % 8 == OW_IT_RET:
+            node = code / 8
+        end
+    end
+    repeat f.nslot in k:
+        f.exits.Push(k)
+        f.exits.Push(st.Get(k * 2))
+        f.exits.Push(st.Get(k * 2 + 1))
+        f.exits.Push(node)
+    end
+end
+
+func of_in_loop(a &: at.Ast, pm &: HashMap<int, int>, nid: int): bool:
+    mut cur := su_parent(pm, nid)
+    until cur != 0:
+        k := at.KindOf(a, cur)
+        if k == at.AST_UNTIL or k == at.AST_FOR or k == at.AST_REPEAT or k == at.AST_EACH:
+            ret true
+        end
+        cur = su_parent(pm, cur)
+    end
+    ret false
+end
+
+func of_report_exits(s &: Sema, a &: at.Ast, f &: OfFlow):
+    repeat f.nslot in i:
+        d := f.decls.Get(i)
+        if d == 0 or of_in_loop(a, f.pm, d):
+            continue
+        end
+        mut leak := false
+        mut clean := false
+        mut esc := false
+        mut site := 0
+        repeat f.exits.Len() / 4 in j:
+            if f.exits.Get(j * 4) != i:
+                continue
+            end
+            bits := f.exits.Get(j * 4 + 1)
+            if (bits & OF_ESC) != 0:
+                esc = true
+            end
+            if (bits & OF_NONE) != 0:
+                clean = true
+            end
+            if (bits & OF_OWN) != 0:
+                leak = true
+                if site == 0:
+                    site = f.exits.Get(j * 4 + 2)
+                end
+            end
+        end
+        if not leak or not clean or esc:
+            continue
+        end
+        repeat f.exits.Len() / 4 in j2:
+            if f.exits.Get(j2 * 4) == i and (f.exits.Get(j2 * 4 + 1) & OF_OWN) != 0:
+                of_label(s, a, f.exits.Get(j2 * 4 + 3), i18.Tr("never freed on this path"))
+            end
+        end
+        if site != 0 and site != d:
+            of_label(s, a, site, i18.Tr("allocated here"))
+        else:
+            dg.SetLabel(i18.Tr("allocated here"))
+        end
+        swarn_help(
+            s,
+            343,
+            span_of(a, d),
+            co.Format2(
+                i18.Tr("'%s.%s' owns a heap string that is not freed on every path"),
+                co.ArgStr(f.names.Get(i)),
+                co.ArgStr(f.fields.Get(i))
+            ),
+            i18.Tr("free it on every path before the function returns, for example with a defer right after the declaration")
+        )
+    end
+end
+
 func of_join(ins &: Vector<int>, off: int, st: Vector<int>): bool:
     mut changed := false
     repeat st.Len() / 2 in i:
@@ -1009,6 +1095,9 @@ func of_solve(s &: Sema, a &: at.Ast, f &: OfFlow, init: Vector<int>): Vector<in
                     st.Push(ins.Get(bi2 * w + c2))
                 end
                 of_run_block(s, a, f, g, bi2, st)
+                if ow_has(g.blocks.Get(bi2).succ, OW_EXIT):
+                    of_note_exit(f, g, bi2, st)
+                end
             end
         end
     end
@@ -1021,7 +1110,7 @@ func of_solve(s &: Sema, a &: at.Ast, f &: OfFlow, init: Vector<int>): Vector<in
     ret out
 end
 
-func of_add_slots(s &: Sema, f &: OfFlow, name: str, key: str):
+func of_add_slots(s &: Sema, f &: OfFlow, name: str, key: str, decl: int):
     list := of_fields(s.own_ffields, key)
     if str.Len(list) == 0:
         ret
@@ -1033,6 +1122,7 @@ func of_add_slots(s &: Sema, f &: OfFlow, name: str, key: str):
             f.fields.Push(part)
             f.keys.Push(key)
             f.lsite.Push(0)
+            f.decls.Push(decl)
             f.nslot++
         end
     end
@@ -1059,6 +1149,8 @@ func of_flow_free(f &: OfFlow):
     f.fields.Free()
     f.keys.Free()
     f.lsite.Free()
+    f.decls.Free()
+    f.exits.Free()
     f.pm.Free()
 end
 
@@ -1111,7 +1203,7 @@ func of_msum_compute(s &: Sema, a &: at.Ast, decl: int, key: str):
     f.has_this = true
     su_par_build(a, body, 0, f.pm)
     if str.Equals(of_this_key(a, f.pm, body), key):
-        of_add_slots(s, f, "this", key)
+        of_add_slots(s, f, "this", key, 0)
     end
     if f.nslot == np:
         mut init := Vector {} as Vector<int>
@@ -1215,14 +1307,14 @@ func of_report_overwritten(s &: Sema, a &: at.Ast, body: int):
         end
         refs.Free()
         if not captured:
-            of_add_slots(s, f, name, key)
+            of_add_slots(s, f, name, key, d)
         end
     end
     decls.Free()
     tkey := of_this_key(a, f.pm, body)
     if str.Len(tkey) > 0 and str.Len(of_fields(s.own_ffields, tkey)) > 0:
         f.has_this = true
-        of_add_slots(s, f, "this", tkey)
+        of_add_slots(s, f, "this", tkey, 0)
     end
     if f.nslot == 0:
         of_flow_free(f)
@@ -1234,6 +1326,7 @@ func of_report_overwritten(s &: Sema, a &: at.Ast, body: int):
         init.Push(0)
     end
     mut out := of_solve(s, a, f, init)
+    of_report_exits(s, a, f)
     out.Free()
     init.Free()
     of_flow_free(f)

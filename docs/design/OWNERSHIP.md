@@ -694,15 +694,17 @@ other assignment makes it borrowed.
 Handing an owned value to someone else moves it:
 
 - `b := a` and `b = a`;
-- `x.f = a`, and `S { f = a }` in a declaration, an assignment or an argument;
-- passing `a` to a parameter that the callee keeps (stores, returns or
-  captures, per its summary). For a `str` the callee has to be a Salam
-  function with a summary; externs and calls through function values do not
-  move a string;
-- capturing `a` in a lambda that escapes: one that is returned, stored, or
-  passed to a parameter that keeps it, directly or through the local it is
-  bound to. A lambda that is only called, or passed to a parameter that only
-  calls it, borrows what it captures.
+- `x.f = a`, and `S { f = a }` in a declaration or an assignment;
+- passing a `Vector` or `HashMap` to a parameter that the callee keeps
+  (stores, returns or captures, per its summary), alone or as a field of a
+  struct literal. A `str` passed to a call does not move: a second `Vector`
+  or `HashMap` often holds the same string as a borrowed index (`names.Put(k,
+  ...)` next to `order.Push(k)`), and nothing in the types says which of them
+  frees it;
+- capturing `a` in a lambda that escapes: one that is returned, assigned,
+  or stored with `Push`, `Insert`, `Set` or `Put`, directly or through the
+  local it is bound to. A lambda passed to any other call borrows what it
+  captures, even when the callee keeps it.
 
 `ret a` hands the value to the caller too, but nothing can use `a` after it.
 
@@ -749,7 +751,10 @@ Limits: state is tracked per variable name, so a shadowing declaration in an
 inner block ends the move of the outer variable, and only plain locals (not
 fields, elements or parameters) are owned. A lambda bound to a local escapes
 when the local does; a lambda stored through a pointer or a global the
-summaries do not see is missed.
+summaries do not see is missed. A lambda handed to a handler registration,
+a timer or a thread (`pool.ParallelFor`, `pool.Submit`) is not a move either,
+so a capture that such a callee keeps past a later `Push` on the outer
+`Vector` is not caught.
 
 ## What is not checked yet
 

@@ -162,7 +162,7 @@ Use `--backend=c`, `llvm` or `native` for real numbers; the interpreters
 | `testing.GenInts(maxlen, lo, hi)` | a `Vector<int>` of at most `maxlen` numbers; the caller frees it |
 | `testing.Property(name, runs, prop)` | call `prop(case)` `runs` times, each time with a fresh seed derived from a base seed; the first `false` fails the test and names the case |
 
-```salam
+```salam fragment
 func test_reverse_twice():
     testing.Property("reverse twice is the identity", 200, (_k: int):
         v := testing.GenInts(20, -50, 50)

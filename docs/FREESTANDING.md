@@ -26,7 +26,10 @@ salam build kernel.salam \
   freestanding build. The Salam `main` function is emitted with its normal
   signature (no `argc`/`argv` magic) and the symbol `main`, so a small
   assembly entry point can call it.
-- `--linker-script` passes `-T script` to `ld.lld`.
+- `--linker-script` passes `-T script` to `ld.lld`. With `--backend=native` the
+  built-in linker reads it instead (see "Native backend" below).
+- `--image-base=ADDRESS` sets the load address of a native build that has no
+  linker script.
 - On a target that is not freestanding, `--entry` and `--linker-script` are
   ignored with a warning.
 - `--link-object` adds an object file to the link; repeat it for several.
@@ -146,6 +149,31 @@ qemu-system-riscv64 -machine virt -bios none \
 The boot stub turns on the FPU (`mstatus.FS`) before `main`, because the code
 generator uses the floating-point registers. The output goes to the UART and `ExitQemu(0)` ends QEMU with exit status 0
 (any other code `n` exits with status `n`).
+
+## Native backend
+
+`--backend=native` builds the same kernels without LLVM and without `ld.lld`
+for the `x86_64`, `i686`, `aarch64` and `riscv64` `*-none` targets. The
+default stays LLVM. The native code generator emits the object, `clang`
+still compiles `std/baremetal/runtime.c` (unless `--no-freestanding-runtime`),
+and the built-in linker links the result as a static `ET_EXEC`:
+
+```sh
+salam build kernel.salam \
+    --backend=native \
+    --target=i686-unknown-none \
+    --entry=_start \
+    --linker-script=linker.ld \
+    --link-object=boot.o \
+    --output=kernel.elf
+```
+
+The built-in linker understands a subset of linker scripts (`ENTRY`,
+`SECTIONS`, `KEEP`, `PROVIDE`, `ALIGN`, `NOLOAD`, `/DISCARD/`, `*(COMMON)`);
+the scripts in `tests/kernel` use only that subset. Anything else is an error
+that names the construct. It drops input sections the entry point and `KEEP`
+do not reach, which `ld.lld` does not. The subset and the differences are
+listed in `NATIVE_LINKER.md`.
 
 ## What is not there
 

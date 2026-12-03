@@ -14,17 +14,17 @@ So Salam is not a drop-in replacement for Python. It is an option for the parts 
 
 ## Salam vs Python at a glance {#at-a-glance}
 
-|                        | Python                                                                                              | Salam                                                                                             |
-| ---------------------- | --------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
+|                        | Python                                                                                              | Salam                                                                                           |
+| ---------------------- | --------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
 | Execution              | Interpreted bytecode (CPython); other implementations such as PyPy exist                            | Compiled ahead of time to native code; an interpreter (`salam run --backend=vm`) for quick runs |
-| Typing                 | Dynamic; optional type hints checked by external tools                                              | Static with inference, checked by the compiler                                                    |
-| Blocks                 | Indentation                                                                                         | A colon opens a block, `end` closes it                                                            |
-| Memory                 | Reference counting plus a cycle collector                                                           | Manual: `.Free()` and `defer`, with compile-time checks                                           |
-| Parallelism            | GIL in the default build; an optional free-threaded build (experimental in 3.13, supported in 3.14) | OS threads, a task pool, channels, atomics                                                        |
-| Speed on the benchmark | About 56 times Salam's time                                                                         | Ahead of C and Rust on average                                                                    |
-| Deployment             | Interpreter plus dependencies, or a bundler                                                         | One native executable                                                                             |
-| Ecosystem              | Enormous: PyPI, NumPy, pandas, PyTorch, Django, Jupyter                                             | Large standard library, few third-party packages                                                  |
-| Source languages       | English keywords                                                                                    | English or Persian keywords, same compiler                                                        |
+| Typing                 | Dynamic; optional type hints checked by external tools                                              | Static with inference, checked by the compiler                                                  |
+| Blocks                 | Indentation                                                                                         | A colon opens a block, `end` closes it                                                          |
+| Memory                 | Reference counting plus a cycle collector                                                           | Manual: `.Free()` and `defer`, with compile-time checks                                         |
+| Parallelism            | GIL in the default build; an optional free-threaded build (experimental in 3.13, supported in 3.14) | OS threads, a task pool, channels, atomics                                                      |
+| Speed on the benchmark | About 56 times Salam's time                                                                         | Ahead of C and Rust on average                                                                  |
+| Deployment             | Interpreter plus dependencies, or a bundler                                                         | One native executable                                                                           |
+| Ecosystem              | Enormous: PyPI, NumPy, pandas, PyTorch, Django, Jupyter                                             | Large standard library, few third-party packages                                                |
+| Source languages       | English keywords                                                                                    | English or Persian keywords, same compiler                                                      |
 
 ## The same program in both languages {#side-by-side}
 

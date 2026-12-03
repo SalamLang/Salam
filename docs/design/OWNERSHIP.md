@@ -693,7 +693,8 @@ other assignment makes it borrowed.
 
 Handing an owned value to someone else moves it:
 
-- `b := a` and `b = a`;
+- `b := a` and `b = a`. An arm of a ternary (`b := c ? a : d`) moves `a` on
+  the paths that pick it, so a later use of `a` is the some-paths case below;
 - `x.f = a`, and `S { f = a }` in a declaration or an assignment;
 - passing a `Vector` or `HashMap` to a parameter that the callee keeps
   (stores, returns or captures, per its summary), alone or as a field of a

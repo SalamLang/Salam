@@ -118,7 +118,7 @@ positive count at zero on `std/` and `compiler/`:
 | E257 / W143 | freed twice on some paths                                                             | error (default) / on, warn |
 | E258 / W144 | a copy, `.Ref()` pointer or iterator used after a call that may have moved the buffer | error (default) / warn     |
 | E259 / W163 | an owned value used after it was moved (see "Moves (phase 6)")                        | error (default) / warn     |
-| E346 / W345 | an owned value used after it was moved on some paths only                             | `--ownership=error` / warn |
+| W346 / E347 | an owned value used after it was moved on some paths only                             | warn, error / see text     |
 | E176        | a call that returns a new heap string is a bare statement, so the result is dropped   | on, warn, error            |
 | E250        | a local holds a struct whose fresh heap string field is never freed or handed on      | on, warn, error            |
 | W343        | an owned struct field is overwritten, or left unfreed at a return, on some paths only | on, warn, error (warning)  |
@@ -733,7 +733,7 @@ used again. Uses inside a `defer` are not reported.
 The check follows the control-flow graph of phase 1. A use that follows a move
 on every path is W163, or E259. A use that follows a move on some paths only
 (the move sits in one branch of an `if`, or in a loop body that runs again)
-is the softer W345, or E346, labeled "used after a move on some paths".
+is the softer W346, or E347, labeled "used after a move on some paths".
 
 What stops the build:
 
@@ -741,12 +741,13 @@ What stops the build:
 | -------------------------------------------------------- | ------- | ------------------- | ------ |
 | `Vector`/`HashMap` moved on every path                   | E259    | E259                | W163   |
 | `str` moved, or captured by an escaping lambda           | W163    | E259                | W163   |
-| moved on some paths                                      | W345    | E346                | W345   |
+| moved on some paths                                      | W346    | E347                | W346   |
 
-`on` and `off` skip the move check. The default is meant to become the full
-`--ownership=error` once `std/` and `compiler/` are clean, which is a
-one-line change of the default mode (`ownership = 4` in `driver.salam` and
-`g_sm_ownership` in `semantic.salam`).
+`on` and `off` skip the move check. The default mode is `error` too; the
+middle column applies when `--ownership=error` is written out, the same switch
+that turns W344 into E345 (`ownership_explicit` on the driver options, passed
+to the checks through `SetLeakCheck`). Making the stricter column the default
+once `std/` and `compiler/` stay clean means passing `strict` as true there.
 
 Limits: state is tracked per variable name, so a shadowing declaration in an
 inner block ends the move of the outer variable, and only plain locals (not

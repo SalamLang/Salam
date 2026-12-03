@@ -1087,8 +1087,8 @@ Vector or HashMap is E258, and a container used after it was handed to another
 name is E259; take `.Copy()` where both names are needed, or use the value
 before handing it over. A new `str` handed on, or a value captured by a lambda
 that escapes, is the same move (W163 by default for now), and a move on only
-some paths is W345; an explicit `--ownership=error` makes both errors (E259,
-E346). `--ownership=off|on|warn|error`, error by default; `warn` turns E256 to
+some paths is W346; an explicit `--ownership=error` makes both errors (E259,
+E347). `--ownership=off|on|warn|error`, error by default; `warn` turns E256 to
 E259 back into W142, W143, W144 and W163. See `docs/design/OWNERSHIP.md`.)
 
 **Generic enums and `?`:** an enum with data may take type

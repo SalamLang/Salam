@@ -24,6 +24,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Behaviour changes
 
+- A `switch` arm that can reach the next arm without ending in `break`, `ret`, `continue` or `throw` is an error (E339, Persian message with `عبور`): running on into the next arm must be written with `fallthrough` (`عبور`), alone on the last line of the arm. An empty arm that only stacks labels is the same case; write `1, 2:`. `salam check --fix` adds `fallthrough`, which keeps the program exactly as it behaved. `--lint=no-fallthrough` and `lint-no-fallthrough` are accepted and do nothing (the rule is always on); `match` is unchanged. Migrating the repository also found two missing `break`s in the switch-lint fixer, which wrote `>` for `<` and `<=` (#4610).
 - `else if cond:` is an error (E424, Persian `وگرنه اگر شرط:`): a chain of conditions is written `else cond:`, one keyword for the job. The fix-it removes the `if`, and `salam check --fix` applies it. `else cond:`, `else:` and chains inside an if expression are unchanged. The repository itself, its docs, books and lessons now use `else cond:` everywhere. (#4581)
 
 ## 0.7.4 (2026-12-01)

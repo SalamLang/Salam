@@ -118,7 +118,7 @@ positive count at zero on `std/` and `compiler/`:
 | E259 / W163 | an owned `Vector`/`HashMap` used after `b := a`, `x.f = a` or handing it to a keeper  | error (default) / warn     |
 | E176        | a call that returns a new heap string is a bare statement, so the result is dropped   | on, warn, error            |
 | E250        | a local holds a struct whose fresh heap string field is never freed or handed on      | on, warn, error            |
-| W343        | an owned struct field is overwritten without freeing on some paths only               | on, warn, error (warning)  |
+| W343        | an owned struct field is overwritten, or left unfreed at a return, on some paths only | on, warn, error (warning)  |
 
 E176 covers user code only (not `std/`). `input`, `trim`, `upper`, `lower`,
 `repeat`, `substr` and `concat` count as returning a new string, so
@@ -200,6 +200,14 @@ b.name + "!"` would read freed memory) and the assignment starts its own line
 (in `if c: b.name = s end` the free would run on both paths). Otherwise E250 is
 reported without a fix. The fix is not applied by `check --fix`, because it
 frees memory.
+
+The same pass looks at the returns. A local struct whose owned field is freed
+or handed on along some paths to the end of the function, but still owns its
+string on others, gets W343 on its declaration, with "never freed on this
+path" on each `ret` that leaks. A local that is never freed on any path, one
+declared inside a loop, and one that escapes on some path are left alone, so
+the warning only fires where the function already shows how the struct should
+be released.
 
 Methods get a summary per owned field, computed by running the same analysis on
 the method body with the field holding the caller's string: the method leaves

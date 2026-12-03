@@ -1997,7 +1997,20 @@ func ow_run_defers(g &: OwCfg, mark: int):
     end
 end
 
+func ow_once(a &: at.Ast, nid: int): bool:
+    if at.KindOf(a, nid) != at.AST_REPEAT or at.At(a, nid).c != 0:
+        ret false
+    end
+    cnt := at.At(a, nid).a
+    if cnt == 0 or at.KindOf(a, cnt) != at.AST_LITERAL:
+        ret false
+    end
+    cn := at.At(a, cnt)
+    ret cn.value_kind == tok.TV_INT and cn.value_int == (1 as u64)
+end
+
 func ow_b_loop(g &: OwCfg, a &: at.Ast, lnid: int, cond: int, body: int, post: int):
+    once := ow_once(a, lnid)
     head := ow_blk_new(g)
     g.hloop.Set(head, lnid)
     ow_edge(g, g.cur, head)
@@ -2007,7 +2020,9 @@ func ow_b_loop(g &: OwCfg, a &: at.Ast, lnid: int, cond: int, body: int, post: i
     exitb := ow_blk_new(g)
     postb := ow_blk_new(g)
     ow_edge(g, g.cur, bodyb)
-    ow_edge(g, g.cur, exitb)
+    if not once:
+        ow_edge(g, g.cur, exitb)
+    end
     g.brk.Push(exitb)
     g.cont.Push(postb)
     g.lmark.Push(g.defers.Len())
@@ -2019,7 +2034,7 @@ func ow_b_loop(g &: OwCfg, a &: at.Ast, lnid: int, cond: int, body: int, post: i
     _m := g.lmark.Pop()
     g.cur = postb
     ow_b_stmt(g, a, post)
-    ow_edge(g, g.cur, head)
+    ow_edge(g, g.cur, once ? exitb : head)
     g.cur = exitb
 end
 
@@ -2110,11 +2125,15 @@ func ow_b_match(g &: OwCfg, a &: at.Ast, nid: int):
     g.cur = exitb
 end
 
-func ow_b_jump(g &: OwCfg, want_cont: bool):
+func ow_b_jump(g &: OwCfg, want_cont: bool, levels: int):
     mut j := g.brk.Len()
+    mut left := levels
     until j > 0:
         j--
-        if not want_cont or g.cont.Get(j) >= 0:
+        if not want_cont:
+            left--
+        end
+        if (not want_cont and left <= 0) or (want_cont and g.cont.Get(j) >= 0):
             ow_run_defers(g, g.lmark.Get(j))
             if want_cont:
                 ow_goto(g, g.cont.Get(j))
@@ -2173,9 +2192,9 @@ func ow_b_stmt(g &: OwCfg, a &: at.Ast, nid: int):
         ow_run_defers(g, 0)
         ow_goto(g, g.ret_to)
     else k == at.AST_BREAK:
-        ow_b_jump(g, false)
+        ow_b_jump(g, false, at.BreakLevels(a, nid))
     else k == at.AST_CONTINUE:
-        ow_b_jump(g, true)
+        ow_b_jump(g, true, 1)
     else k == at.AST_DEFER:
         g.defers.Push(nid)
     else:

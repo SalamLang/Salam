@@ -179,11 +179,10 @@ start. `p-[3px]` is just `padding = 3`. Other units work too: `12px`,
 | `left-0`, `right-0`                          | `left = 0`, `right = 0`                                  | `چپ`, `راست`                |
 | `z-10`                                       | `layer = 10`                                             | `لایه`                      |
 
-In English Salam the `end` property cannot be written on its own, because
-the parser reads `end` as the end of the element, at the start of a line or
-after another attribute. Set it through `inset` (four values: top, end,
-bottom, start); only a state prefix works directly (`hover end = 8`). The
-Persian `انتها` has no such problem.
+In releases up to 0.7.4 the English `end` property could not be written on
+its own, because the parser read `end` as the end of the element. Set it
+through `inset` (four values: top, end, bottom, start) there; `hover end = 8`
+and the Persian `انتها` always worked. Newer builds accept `end = 8`.
 
 ```salam
 page:
@@ -274,7 +273,7 @@ end
 | `font-['Inter']`                                                   | `font = "Inter", "sans"`                                                                                        | `قلم`                   |
 | `italic`, `not-italic`                                             | `italic = true`, `italic = false`                                                                               | `کج`                    |
 | `tracking-wide`                                                    | `letter spacing = 0.025em`                                                                                      | `فاصله حروف`            |
-| `tracking-tight`                                                   | `letter spacing = 0 - 0.025em` (see the note below)                                                             | `فاصله حروف`            |
+| `tracking-tight`                                                   | `letter spacing = -0.025em` (see the note below)                                                             | `فاصله حروف`            |
 | `text-left`, `-center`, `-right`, `-justify`, `-start`, `-end`     | `text align = "left"`, `"center"`, `"right"`, `"justify"`, `"start"`, `"end"`                                   | `تراز متن`              |
 | `underline`, `overline`, `line-through`, `no-underline`            | `decoration = "underline"`, `"overline"`, `"strike"`, `"none"`                                                  | `تزیین متن`             |
 | `decoration-red-500`                                               | `decoration color = "#ef4444"`                                                                                  | `رنگ تزیین متن`         |
@@ -290,10 +289,10 @@ end
 | `[text-shadow:0_1px_2px_#0004]`                                    | `text shadow = 0, 1, 2, "#00000044"`                                                                            | `سایه متن`              |
 | `indent-*`, `align-middle`, `break-words`                          | no equivalent yet                                                                                               |                         |
 
-Note: a negative `em` value written directly, such as
-`letter spacing = -0.025em`, loses its unit today and comes out as
-`-0.025px`. Write `0 - 0.025em`, which gives `-0.025em`. Negative `px` and
-`rem` values are not affected.
+Note: in releases up to 0.7.4 a negative length with a unit written directly,
+such as `letter spacing = -0.025em` or `-0.5rem`, lost its unit and came out in
+`px`. Write `0 - 0.025em` there, which gives `-0.025em`. Newer builds keep the
+unit.
 
 ## Colours and opacity
 

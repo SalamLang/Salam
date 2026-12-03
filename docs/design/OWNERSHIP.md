@@ -223,13 +223,24 @@ bound by `each` or `repeat`, that is declared more than once, or that a lambda
 captures is not tracked.
 
 A local `Vector` or `HashMap` that receives such structs is reported when
-the function only fills it, reads fields of its elements and frees the
-container itself, because that never frees the elements' strings.
+nothing ever frees the elements' strings: the function only fills it, reads
+fields of its elements, frees the container itself, and
+
+- iterates it with `each x in v` where `x` is only read (its owned fields are
+  read, it is printed, or a method is called whose summary leaves every owned
+  field alone);
+- passes it to a function that does no more than that with its parameter,
+  followed up to three calls deep.
+
+`each x in v: x.Free() end`, a `mem.Free(x.field as void*)` in the loop, or a
+callee that does either counts as freeing the elements, and returning,
+storing or handing the container to anything else counts as handing it on.
+Neither is reported.
 
 Both checks stay silent when they cannot be sure. They do not follow fields
-reached through a pointer, a parameter passed with `&:`, or containers that are
-iterated, passed on or whose elements are bound to a name. A struct that is
-assigned as a whole (`b = make()`) starts over from the new value; the old
+reached through a pointer, a parameter passed with `&:`, a `HashMap` that is
+iterated, or elements bound to a name with `.Get()` or `.Ref()`. A struct that
+is assigned as a whole (`b = make()`) starts over from the new value; the old
 value's strings are not reported there.
 
 `--ownership=off|on|warn|error` picks the mode; `error` is the default since

@@ -176,7 +176,7 @@ rectangle, 3 by 1
 
 `match` is an expression: it produces a value, destructures enums that carry data, supports guards (`if w == h`) and must cover every case, or the program does not compile. It is the construct for working with data, in the spirit of Rust's `match` or Swift's `switch`.
 
-`switch` is a statement for control flow over plain values, with ranges (`90 to 100`), comma lists and relational labels such as `> 60`. It has C-style fallthrough unless you `break` or return, which is useful for ported code and a known trap, so an opt-in lint flags long if-chains that should be a `switch`. Both use the same `label: ... end` shape as every other block. The [match lesson](/learn/match/) and [enums lesson](/learn/enums/) go further.
+`switch` is a statement for control flow over plain values, with ranges (`90 to 100`), comma lists and relational labels such as `> 60`. A label that can reach the next one must say `fallthrough`, so the C trap of a forgotten `break` is a compile error, and an opt-in lint flags long if-chains that should be a `switch`. Both use the same `label: ... end` shape as every other block. The [match lesson](/learn/match/) and [enums lesson](/learn/enums/) go further.
 
 ## Names with spaces {#multi-word-names}
 

@@ -15,6 +15,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 - A generic function with explicit type arguments is a function value: `f := id<int>` has type `func (int) int`, so it can be called, passed to a `func (int) int` parameter, or stored in a struct field or a `Vector`. The parser reads `name<Type>` as a value when it ends the expression (at a line end, `)`, `,`, `]` or `}`). A bare generic name is still E073.
 
+- `dyn` values can be taken apart again: `match a:` with arms `Dog d:` and `Cat c:` (and `else:`) picks by the concrete type, and `a as Dog` is a checked downcast that stops the program with a message on a mismatch. Each vtable gains one trailing 8 byte type id; method slots are unchanged, so existing `dyn` code behaves the same. Type patterns work in a match statement, not in a match expression.
+
 ### Changed
 
 - A file with more than 100 errors (or 100 warnings) prints the first 100 and then one line saying the rest are not shown. The exit code and `--diag-format` output are unchanged. Reporting 16000 errors in one file took about 7 seconds, because every report re-read the source from its first line; it now takes under half a second.

@@ -1244,6 +1244,15 @@ when you want them explicit. The explicit form needs the `<` to touch the name a
 first type to look like a type (a primitive name, a container, or a capitalised name);
 otherwise `f<a>(b)` stays a comparison.
 
+**Getting the concrete type back from a `dyn`:** match on it with type patterns,
+`match a:` then `Dog d:` ... `end`, `Cat c:` ... `end`, `else:` ... `end` (each arm names
+one concrete struct and a variable that holds a copy of it; no guards, no `else` needed, and
+it is a statement, not an expression), or write the checked cast `a as Dog`, which stops the
+program with a message when the value holds another type. Every vtable carries a type id,
+so the test costs one load and a compare, and code that never downcasts pays only 8 bytes
+per vtable. Only structs can be downcast targets (not `impl ... on int`), and the target must
+implement the interface. This works on every backend (native, LLVM, C, vm, tree, JS).
+
 **`dyn` fields:** a struct field can hold any implementation, e.g.
 `pub shape: dyn Shape = Square {}`. Storing a value copies it into a box, so
 changing the original afterwards does not reach the field. Copying the

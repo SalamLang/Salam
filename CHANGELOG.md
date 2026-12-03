@@ -26,6 +26,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 - An `svg` element whose markup comes from state (`svg: content = chart_svg end`) shows the drawing. The markup used to be escaped as text, so the page showed its source instead. It is now cleaned by the new `web.svgsafe.Clean`, which keeps SVG shapes, paint and text and drops scripts, event handlers, `foreignObject` and `javascript:` links, and inserted as markup, the same way in the browser, in SSR and in a static build.
 - A history-mode SPA (`web = "spa"` without `mode = "hash"`) loads its style sheet and script on a deep link such as `/users/3`. The page links `index.css` and `index.js` from the route base (`/index.css`, or `/app/index.css` with `base = "/app/"`) instead of relative to the current path, where the server answered with the page itself. Hash mode and absolute links are unchanged.
+- A gradient stop written as text, as in `background = linear(90, "#4ecde2", "#76f7b4")` or `"#4ecde2 40%"`, is read like the bare colour. It used to fail with "is not a colour stop", so a `#` colour could not be used in a gradient inside a layout.
 
 ### Behaviour changes
 

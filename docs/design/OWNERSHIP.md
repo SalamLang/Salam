@@ -194,8 +194,12 @@ instead: correlated conditions can make such a path impossible, so it stays a
 warning in every mode. Both messages point at the allocation ("allocated
 here") and at the assignment ("overwritten here without freeing"). For an
 assignment E250 also offers a fix that inserts `mem.Free(x.field as void*)` on
-the line before it, written in the language of the file. The fix is not applied
-by `check --fix`, because it frees memory.
+the line before it, written in the language of the file. The fix is offered
+only when `mem` is imported, the right side does not read the struct (`b.name =
+b.name + "!"` would read freed memory) and the assignment starts its own line
+(in `if c: b.name = s end` the free would run on both paths). Otherwise E250 is
+reported without a fix. The fix is not applied by `check --fix`, because it
+frees memory.
 
 Methods get a summary per owned field, computed by running the same analysis on
 the method body with the field holding the caller's string: the method leaves
@@ -212,8 +216,9 @@ itself, because the value the caller passes in may already be handed on (a
 getter that returns `this.name`, then `Set`).
 
 Conditional parts of an expression (a ternary arm, the right side of `and` or
-`or`, a `match` arm) count when they free or hand on the field, and make the
-field unknown when they would give it a new string. A local whose name is also
+`or`, a `match` arm) free or hand on the field only on the paths that run them,
+so a later assignment is W343, and they make the field unknown when they would
+give it a new string. A local whose name is also
 bound by `each` or `repeat`, that is declared more than once, or that a lambda
 captures is not tracked.
 

@@ -119,6 +119,7 @@ positive count at zero on `std/` and `compiler/`:
 | E176        | a call that returns a new heap string is a bare statement, so the result is dropped   | on, warn, error            |
 | E250        | a local holds a struct whose fresh heap string field is never freed or handed on      | on, warn, error            |
 | W343        | an owned struct field is overwritten without freeing on some paths only               | on, warn, error (warning)  |
+| W343 / E344 | a local owns heap memory that is not freed, returned or handed on along some path     | on, warn, error / explicit `--ownership=error` |
 
 E176 covers user code only (not `std/`). `input`, `trim`, `upper`, `lower`,
 `repeat`, `substr` and `concat` count as returning a new string, so
@@ -258,6 +259,45 @@ collection got it there (28 false W144 in `compiler/nativegen` and
 
 On the day phase 1 landed, `on` reported nothing across `compiler/`, every
 `std/` package reachable from the test suite, and all 3,129 test programs.
+
+### Leaks the compiler cannot free (W343, E344)
+
+The automatic frees below (phases 2 and 4) cover a local only when every use
+of it is a read. A local that is handed on along some paths and simply dropped
+along others used to leak in silence. A separate pass,
+`compiler/semantic/sema_ownleak.salam`, now runs after those rewrites and
+reports what is left:
+
+- a `str`, `Vector` or `HashMap` local that holds new memory (a join, a call
+  whose summary says it returns a fresh value, or an empty container literal
+  once something is pushed into it) and reaches the end of its scope, a `ret`,
+  or the next pass of a loop without being freed or handed on;
+- a `mut` local that gets a new value while it still owns the old one.
+
+Handing on is anything the compiler cannot prove to be a read: `ret`, storing
+it in a container, a field or another variable, passing it to a parameter the
+callee keeps or frees, passing it by reference, capturing it in a lambda, or
+freeing it by hand (`mem.Free`, `.Free()`, `defer`). The pass is a forward
+dataflow over the same control-flow graph as phase 1, so a `ret`, `break` or
+`continue` that skips the free is seen. The diagnostic points at the
+allocation (`allocated here`) and at the `ret` or the end of the scope where
+the path leaks. When nothing ever hands the local on, it carries a fix that
+adds `defer x.Free()` or `defer mem.Free(x as void*)` (the latter only when
+`mem` is imported). Locals the earlier passes already free, locals whose
+flag-guarded frees come from the reassignment rewrite, names declared twice in
+one function, locals inside lambdas and `match` arms that yield a value, and
+`std/` files are left alone. Structs that own strings stay with E250.
+
+The code is W343 in the default mode, `warn` and `on`, and E344 only when
+`--ownership=error` is written on the command line, so existing programs keep
+building while `std/`, `compiler/` and the tests are migrated. Making it an
+error by default means passing `true` for an unset `--ownership` in
+`cli_api.salam` (`sm.SetLeakCheck`). `SALAM_LEAK_STD=1` also checks `std/`,
+which is how the library is swept.
+
+A bare call statement whose result is a fresh `Vector` or `HashMap`, or a
+fresh `str` inside `std/` (user code gets E176 for that instead), is now kept
+in a hidden local and freed at the end of the block, like `_ := f()`.
 
 ## String temporaries (phase 2)
 

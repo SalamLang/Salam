@@ -41,6 +41,10 @@ pub const STYLE_STATE_SELECTION := 9
 
 pub const STYLE_STATE_FOCUS_VISIBLE := 10
 
+pub const STYLE_REL_NONE := 0
+pub const STYLE_REL_GROUP := 1
+pub const STYLE_REL_PEER := 2
+
 mut g_style_attr_ast := Vector {} as Vector<int>
 
 mut g_style_attr_node := Vector {} as Vector<int>
@@ -53,6 +57,7 @@ mut g_style_attr_css := Vector {} as Vector<str>
 
 mut g_style_quote_strs := false
 mut g_style_prefix_fa := false
+mut g_style_rel := 0
 mut g_style_quote_prop := -1
 
 mut g_style_src_path := ""
@@ -71,6 +76,7 @@ pub struct StyleAttr:
     pub ok: bool = false
     pub prop: int = 0
     pub state: int = STYLE_STATE_BASE
+    pub rel: int = 0
     pub is_static: bool = false
     pub value: style.Value = style.Value {}
     pub expr: int = 0
@@ -137,7 +143,53 @@ func style_state_words(fa: bool): Vector<str>:
     ret out
 end
 
+// "group hover x" or "peer checked x": the relation word and the state that
+// follows it, written in one language. Returns the relation (0 when the name
+// has none), and the rest after the relation word.
+func style_rel_prefix(name: str, rest &: str): int:
+    mut rel := STYLE_REL_NONE
+    mut skip := 0
+    mut fa := false
+    each w in ["group", "peer", "گروه", "همتا"]:
+        if skip > 0:
+            continue
+        end
+        k := style_state_word(name, w)
+        if k > 0:
+            skip = k
+            fa = byte_at(w, 0) >= 128
+            rel = (w == "group" or w == "گروه") ? STYLE_REL_GROUP : STYLE_REL_PEER
+        end
+    end
+    if skip == 0:
+        rest = name
+        ret STYLE_REL_NONE
+    end
+    rest = str.Substr(name, skip, str.Len(name) - skip)
+    g_style_prefix_fa = fa
+    ret rel
+end
+
 func style_state_prefix(name: str, rest &: str): int:
+    mut tail := ""
+    rel := style_rel_prefix(name, tail)
+    if rel == STYLE_REL_NONE:
+        ret style_state_plain(name, rest)
+    end
+    rel_fa := g_style_prefix_fa
+    st := style_state_plain(tail, rest)
+    if st == STYLE_STATE_BASE or st == STYLE_STATE_PLACEHOLDER or st == STYLE_STATE_SELECTION or
+        g_style_prefix_fa != rel_fa:
+        rest = name
+        g_style_rel = 0
+        ret STYLE_STATE_BASE
+    end
+    g_style_rel = rel
+    ret st
+end
+
+func style_state_plain(name: str, rest &: str): int:
+    g_style_rel = 0
     prefixes := [
         "hover", "focus within", "focus visible", "focus", "active", "disabled", "checked",
         "invalid", "placeholder", "selection"
@@ -437,6 +489,12 @@ func style_source_marks(a &: at.Ast, nid: int): bool:
     ret style_has_fa_marks(str.Substr(g_style_src_text, b, e - b))
 end
 
+// The encoded state of a styled attribute: 0..10 for the plain states, plus
+// 16 for a group state and 32 for a peer state.
+pub func StyleStateCode(state: int, rel: int): int:
+    ret state + rel * 16
+end
+
 pub func StyleAttrOf(a &: at.Ast, attr: int, prop &: int, state &: int): bool:
     repeat g_style_attr_node.Len() in i:
         if g_style_attr_node[i] == attr and g_style_attr_ast[i] == a.uid:
@@ -472,6 +530,7 @@ pub func ResolveStyleAttr(name: str): StyleAttr:
     mut sa := StyleAttr {}
     mut rest := ""
     sa.state = style_state_prefix(name, rest)
+    sa.rel = g_style_rel
     sa.prop = style.PropByName(rest)
     if sa.prop < 0:
         sa.prop = style_prop_loose(rest)
@@ -677,9 +736,13 @@ pub func StyleAttrSpelling(name: str, fa: bool): str:
     ]
     words := style_state_words(fa)
     defer words.Free()
+    mut relwords := ["", "group ", "peer "]
+    if fa:
+        relwords = ["", "گروه ", "همتا "]
+    end
     repeat len(order) in i:
         if order[i] == sa.state:
-            ret words.Get(i) + " " + prop
+            ret relwords[sa.rel] + words.Get(i) + " " + prop
         end
     end
     ret ""

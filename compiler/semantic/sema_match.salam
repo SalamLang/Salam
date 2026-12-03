@@ -292,6 +292,9 @@ func sema_check_match(
     nv0.match_is_expr = is_expr
     at.Put(a, nid, nv0)
 
+    if subj >= 0 and ty_at(s, subj).kind == TY_DYN and dyn_match_has_type_arm(a, nid):
+        ret lower_dyn_match(s, a, nid, is_expr)
+    end
     subj_is_variant := subj >= 0 and ty_at(s, subj).kind == TY_VARIANT
     subj_is_enum := subj >= 0 and ty_at(s, subj).kind == TY_ENUM
     mut has_wildcard := false
@@ -1106,4 +1109,139 @@ func struct_arm_prepare(s &: Sema, a &: at.Ast, arm: int, subj: int):
         av.c = av.c == 0 ? tests : sp_binary(a, sp, tok.TK_AND, tests, av.c)
     end
     at.Put(a, arm, av)
+end
+
+func dyn_type_arm(a &: at.Ast, arm: int): bool:
+    if at.Get(a, arm).op == tok.TK_KW_ELSE or at.ChildCount(a, arm) == 0:
+        ret false
+    end
+    pv := at.Get(a, at.Child(a, arm, 0))
+    ret pv.a != 0 and at.KindOf(a, pv.a) == at.AST_IDENTIFIER and str.Len(pv.name) > 0 and
+        not pv.enum_payload and pv.op != tok.TK_LBRACE
+end
+
+func dyn_match_has_type_arm(a &: at.Ast, nid: int): bool:
+    repeat at.ChildCount(a, nid) in i:
+        if dyn_type_arm(a, at.Child(a, nid, i)):
+            ret true
+        end
+    end
+    ret false
+end
+
+func dyn_match_fail(s &: Sema, a &: at.Ast, nid: int, sp: co.SrcSpan, why: str): int:
+    serr(
+        s,
+        77,
+        sp,
+        co.Format1(i18.Tr("a match on a dyn value: %s"), co.ArgStr(why))
+    )
+    _dm := sema_check_expr(s, a, at.Get(a, nid).a)
+    ret sema_err_ty(s)
+end
+
+func dyn_tmp_ident(a &: at.Ast, name: str, sp: co.SrcSpan): int:
+    id := new_node_at(a, at.AST_IDENTIFIER, sp)
+    at.SetName(a, id, name)
+    ret id
+end
+
+func dyn_cast_node(a &: at.Ast, tname: str, tyn: int, test: bool, sp: co.SrcSpan): int:
+    cast := new_node_at(a, at.AST_CAST, sp)
+    mut cv := at.Get(a, cast)
+    cv.a = dyn_tmp_ident(a, tname, sp)
+    cv.ty = tyn
+    cv.synthetic = true
+    if test:
+        cv.op = tok.TK_KW_IF
+    end
+    at.Put(a, cast, cv)
+    ret cast
+end
+
+func lower_dyn_match(s &: Sema, a &: at.Ast, nid: int, is_expr: bool): int:
+    sp := span_of(a, nid)
+    if is_expr:
+        ret dyn_match_fail(
+            s, a, nid, sp, i18.Tr("type patterns work in a match statement, not in a match expression")
+        )
+    end
+    tname := "__dm" + str.FromInt(nid as i64)
+    n := at.Get(a, nid)
+    decl := new_node_at(a, at.AST_VAR_DECL, sp)
+    mut dv := at.Get(a, decl)
+    dv.name = tname
+    dv.is_mut = false
+    dv.synthetic = true
+    dv.a = n.a
+    at.Put(a, decl, dv)
+    mut chain := 0
+    mut else_blk := 0
+    mut arms := Vector {} as Vector<int>
+    defer arms.Free()
+    mut i := 0
+    until i < n.list.Len():
+        arm := n.list.Get(i)
+        i++
+        av := at.Get(a, arm)
+        if av.op == tok.TK_KW_ELSE:
+            if i != n.list.Len():
+                ret dyn_match_fail(s, a, nid, span_of(a, arm), i18.Tr("'else' must be the last arm"))
+            end
+            else_blk = av.b
+            continue
+        end
+        if not dyn_type_arm(a, arm) or at.ChildCount(a, arm) != 1:
+            ret dyn_match_fail(
+                s, a, nid, span_of(a, arm),
+                i18.Tr("every arm is 'Type name:' (one concrete type, with a name for the value) or 'else:'")
+            )
+        end
+        if av.c != 0:
+            ret dyn_match_fail(s, a, nid, span_of(a, arm), i18.Tr("an arm cannot have an 'if' guard"))
+        end
+        arms.Push(arm)
+    end
+    chain = else_blk
+    mut j := arms.Len() - 1
+    until j >= 0:
+        arm := arms.Get(j)
+        pat := at.Get(a, at.Child(a, arm, 0))
+        asp := span_of(a, arm)
+        bind := new_node_at(a, at.AST_VAR_DECL, asp)
+        mut bv := at.Get(a, bind)
+        bv.name = pat.name
+        bv.is_mut = false
+        bv.a = dyn_cast_node(a, tname, pat.a, false, asp)
+        at.Put(a, bind, bv)
+        body := at.Get(a, arm).b
+        mut nl := Vector {} as Vector<int>
+        nl.Push(bind)
+        repeat at.ChildCount(a, body) in k:
+            nl.Push(at.Child(a, body, k))
+        end
+        mut bnv := at.Get(a, body)
+        bnv.list = nl
+        at.Put(a, body, bnv)
+        ifn := new_node_at(a, at.AST_IF, asp)
+        mut iv := at.Get(a, ifn)
+        iv.a = dyn_cast_node(a, tname, pat.a, true, asp)
+        iv.b = body
+        iv.c = chain
+        at.Put(a, ifn, iv)
+        chain = ifn
+        j--
+    end
+    mut nv := at.Get(a, nid)
+    nv.kind = at.AST_BLOCK
+    nv.a = 0
+    mut sl := Vector {} as Vector<int>
+    sl.Push(decl)
+    if chain != 0:
+        sl.Push(chain)
+    end
+    nv.list = sl
+    at.Put(a, nid, nv)
+    sema_check_block(s, a, nid)
+    ret sema_ty(s, TY_VOID)
 end

@@ -3,6 +3,7 @@ package llvmgen
 import str
 
 include co "../sal_core.salam"
+include tok "../token.salam"
 include at "../ast.salam"
 include sm "../semantic/semantic.salam"
 
@@ -734,9 +735,13 @@ func ensure_vtbl(
             n++
         end
     end
+    if n != 0:
+        co.SbPuts(slots, ", ")
+    end
+    co.SbPuts(slots, "ptr inttoptr (i64 " + co.I64Toa(sm.DynTypeId(concrete)) + " to ptr)")
     out_g(
         v,
-        name + " = private unnamed_addr constant [" + co.I64Toa(n as i64) + " x ptr] [" +
+        name + " = private unnamed_addr constant [" + co.I64Toa((n + 1) as i64) + " x ptr] [" +
             co.SbCstr(slots) + "]\n"
     )
     co.SbFree(slots)
@@ -979,4 +984,77 @@ func emit_lib_init(v &: Lv, s &: sm.Sema, a &: at.Ast):
     v.in_fn = saved_in_fn
     v.tmp = saved_tmp
     v.term = saved_term
+end
+
+func dyn_slot_count(v &: Lv, s &: sm.Sema, a &: at.Ast, ib: str): int:
+    isym := sym_of(v, s, a, ib)
+    if isym == 0 or sm.SymAt(s, isym).kind != sm.SYM_INTERFACE:
+        ret -1
+    end
+    mut n := 0
+    isyms := sm.ScopeAt(s, sm.SymAt(s, isym).members).symbols
+    repeat isyms.Len() in mi:
+        im := sm.SymAt(s, isyms.Get(mi))
+        if im.kind == sm.SYM_METHOD and im.overloads.Len() > 0:
+            n++
+        end
+    end
+    ret n
+end
+
+func lv_dyn_cast(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int): Llv:
+    node := at.Get(a, n)
+    its := at.Get(a, node.a).type_str
+    concrete := at.Get(a, node.ty).type_str
+    mut k := 4
+    mut stop := false
+    until k < str.Len(its) and k < 163 and not stop:
+        c := byte_at(its, k)
+        if c == 42 or c == 91:
+            stop = true
+        else:
+            k++
+        end
+    end
+    ib := str.Substr(its, 4, k - 4)
+    slots := dyn_slot_count(v, s, a, ib)
+    if slots < 0:
+        lv_error(v, a, n, "downcast from non-interface '" + ib + "'")
+        ret poison(concrete)
+    end
+    dv := lv_expr(v, s, a, node.a)
+    mut dvref := dv.ref
+    if is_ptr_ts(dv.ts):
+        ld := new_tmp(v)
+        emit(v, ld + " = load %dyn, ptr " + dvref)
+        dvref = ld
+    end
+    vt := new_tmp(v)
+    sl := new_tmp(v)
+    tg := new_tmp(v)
+    cmp := new_tmp(v)
+    emit(v, vt + " = extractvalue %dyn " + dvref + ", 1")
+    emit(
+        v, sl + " = getelementptr inbounds ptr, ptr " + vt + ", i64 " + co.I64Toa(slots as i64)
+    )
+    emit(v, tg + " = load i64, ptr " + sl)
+    emit(v, cmp + " = icmp eq i64 " + tg + ", " + co.I64Toa(sm.DynTypeId(concrete)))
+    if node.op == tok.TK_KW_IF:
+        ret make_llv(cmp, "bool")
+    end
+    okL := new_lbl(v, "dcok")
+    badL := new_lbl(v, "dcbad")
+    emit_term(v, "br i1 " + cmp + ", label %" + okL + ", label %" + badL)
+    emit_label(v, badL)
+    need(v, LV_H_OUTBUF)
+    emit(v, "call void @salam_out_flush()")
+    msg := strconst(v, "dyn downcast to " + concrete + " failed: the value holds another type")
+    emit(v, "call void @salam_panic(ptr " + msg + ")")
+    emit_term(v, "unreachable")
+    emit_label(v, okL)
+    data := new_tmp(v)
+    r := new_tmp(v)
+    emit(v, data + " = extractvalue %dyn " + dvref + ", 0")
+    emit(v, r + " = load " + struct_ltype(concrete) + ", ptr " + data)
+    ret make_llv(r, concrete)
 end

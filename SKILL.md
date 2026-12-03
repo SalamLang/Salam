@@ -1081,7 +1081,7 @@ it would run conditionally or repeatedly: the right side of `and`/`or`, a
 arm (E156; store the value first). `func main throw:` prints
 `error: <message>` to stderr and exits 1. `continue` cannot leave a `try:`
 block yet; `break` can. Methods and interface methods may be `throw`;
-lambdas and `extern` functions cannot. `E237` the removed spelling `throws` (write `throw`), `E155` unmarked throwing call, `E156`
+`extern` functions cannot. Lambdas can: `(n: int) throw: ... end` (after the parameters, like `func f throw:`), with `throw`/`try` inside; the type is `func (int) int throw`, calling one needs `try` or a `try:` block (E155), a plain lambda passes where a `throw` function type is expected but not the reverse (E012), and a lambda passed to a `func (...) T throw` parameter needs no marker. A `throw` before the first `ret` of an unhinted lambda is fine. `E237` the removed spelling `throws` (write `throw`), `E155` unmarked throwing call, `E156`
 `try` in a spot that runs conditionally or repeatedly, `E157` `throw` outside a
 `throw` function or a `try:` block, `E142` `try` with nothing that can throw.
 (E139 to E141 are ownership errors: use after free, double free, returning a

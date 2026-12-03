@@ -19,6 +19,9 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Changed
 
+- Lambda parameters may be typed and untyped in one list, `(a, b: int)`, when the callee fixes the untyped ones. An untyped lambda also takes its parameter types from a struct literal field, an assignment to a `func`-typed variable or field, and the `ret` of a function that returns a `func` type.
+- Named arguments work for calls through an interface value, pick the overload that accepts the given names, and may skip a parameter whose default is a constant expression of literals (`2 * 3`).
+
 - Named arguments work for a lambda held in an immutable variable (`area(h = 3, w = 4)`). A function-typed parameter still has no names (E334).
 - `"""` strings take `${{ expr }}` holes like `"..."` strings, and `\u{...}` is accepted in char literals up to `\u{7F}`. The messages for an unterminated or empty `${{` hole are now the same in every compiler stage, so the Persian text also shows when the compiler is built from the seed.
 - `salam translate` keeps the `go` statement and `fallthrough` (Persian `برو` and `عبور`) instead of transliterating them, and a Persian `پرتاب خطا` followed by `،` is read as the keyword.

@@ -701,9 +701,9 @@ Handing an owned value to someone else moves it:
   literal that goes straight into `Push`, `Insert`, `Set` or `Put` (a callee
   that copies the struct it is given often looks like a keeper to the
   summaries). A `str` passed to a call does not move: a second `Vector`
-  or `HashMap` often holds the same string as a borrowed index (`names.Put(k,
-  ...)` next to `order.Push(k)`), and nothing in the types says which of them
-  frees it;
+  or `HashMap` often holds the same string as a borrowed index
+  (`names.Put(k, v)` next to `order.Push(k)`), and nothing in the types says
+  which of them frees it;
 - capturing `a` in a lambda that escapes: one that is returned, assigned,
   or stored with `Push`, `Insert`, `Set` or `Put`, directly or through the
   local it is bound to. A lambda passed to any other call borrows what it
@@ -739,11 +739,11 @@ is the softer W346, or E347, labeled "used after a move on some paths".
 
 What stops the build:
 
-| Case                                                     | default | `--ownership=error` | `warn` |
-| -------------------------------------------------------- | ------- | ------------------- | ------ |
-| `Vector`/`HashMap` moved on every path                   | E259    | E259                | W163   |
-| `str` moved, or captured by an escaping lambda           | W163    | E259                | W163   |
-| moved on some paths                                      | W346    | E347                | W346   |
+| Case                                           | default | `--ownership=error` | `warn` |
+| ---------------------------------------------- | ------- | ------------------- | ------ |
+| `Vector`/`HashMap` moved on every path         | E259    | E259                | W163   |
+| `str` moved, or captured by an escaping lambda | W163    | E259                | W163   |
+| moved on some paths                            | W346    | E347                | W346   |
 
 `on` and `off` skip the move check. The default mode is `error` too; the
 middle column applies when `--ownership=error` is written out, the same switch

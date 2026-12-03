@@ -674,7 +674,9 @@ run_worker() {
             sh "$TOOLS_DIR/run-one-js.sh" "$SALAM_ABS" "$WORK" "$label" "$f" "$lang" "$exp" 2>&1
             ;;
         exec)
-            got=$("$SALAM_ABS" run "$f" "$(interp_flag)" --no-color --log-level=error --lang="$lang" 2>&1 | tr -d '\r')
+            owrap=""
+            grep -q 'FLAGS: --no-overflow-trap' "$fabs" 2>/dev/null && owrap="--no-overflow-trap"
+            got=$("$SALAM_ABS" run "$f" "$(interp_flag)" $owrap --no-color --log-level=error --lang="$lang" 2>&1 | tr -d '\r')
             wk_check "$expabs" "$got"
             ;;
         translate)
@@ -750,8 +752,10 @@ EOF_LAYOUT_NOT
         llvm)
             jobdir="$WORK/llvmjob_${jobid}_$$"
             mkdir -p "$jobdir"
+            owrap=""
+            grep -q 'FLAGS: --no-overflow-trap' "$fabs" 2>/dev/null && owrap="--no-overflow-trap"
             (
-                cd "$jobdir" && "$SALAM_ABS" llvm "$fabs" --jit --no-color --log-level=error >"$jobdir/.stdout" 2>"$jobdir/.stderr"
+                cd "$jobdir" && "$SALAM_ABS" llvm "$fabs" --jit $owrap --no-color --log-level=error >"$jobdir/.stdout" 2>"$jobdir/.stderr"
                 echo "$?" >"$jobdir/.rc"
             )
             got=$(tr -d '\r' <"$jobdir/.stdout")
@@ -1255,7 +1259,8 @@ collect_example_dir() {
                 if [ -n "$skip" ]; then
                     note_result "SKIP $dir/$lang/$name ($skip)" "$dir/$lang/$name"
                 else
-                    add_job build "$dir/$lang/$name" "$f" "$lang" "$exp"
+                    owrap=$(grep -o 'FLAGS: --no-overflow-trap' "$f" | head -1 | sed 's/FLAGS: //')
+                    add_job build "$dir/$lang/$name" "$f" "$lang" "$exp" "${owrap:--}"
                 fi
             fi
             if [ -f "$base.expect" ]; then
@@ -1288,6 +1293,7 @@ if want general; then
             [ -f "$exp" ] || continue
             def=$(grep -o 'DEFINE: [A-Za-z0-9_]*' "$f" | sed 's/DEFINE: /-D/' | tr '\n' ' ')
             def="$def$(grep -o 'CONST: [!-~]*' "$f" | sed 's/CONST: /-d/' | tr '\n' ' ')"
+            def="$def$(grep -o 'FLAGS: --no-overflow-trap' "$f" | sed 's/FLAGS: //' | head -1 | tr '\n' ' ')"
             if [ -f "tests/$lang/general/$name.c" ]; then
                 if [ -f "tests/$lang/general/$name.notcc" ]; then
                     case "${SALAM_BACKEND:-c}:${SALAM_CC:-}:$HOST_ARCH:$HOST_OS" in

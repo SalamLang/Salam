@@ -410,9 +410,13 @@ end
   `pkg.Draw(10, color = 3)`, and a lambda held in an immutable variable
   (`area := (w: int, h: int): ... end` then `area(h = 3, w = 4)`) takes its
   names from the lambda. A parameter or field of a `func` type has no names,
-  so naming an argument there stays E334. A named argument may skip a parameter that has a
-  literal default (`1`, `-2.5`, `"x"`, `true`); a default that is not a literal
-  must be passed too. Errors: E330 no parameter of that name, E331 the same
+  so naming an argument there stays E334. A named argument may skip a parameter whose default
+  is made of literals (`1`, `-2.5`, `"x"`, `true`, `2 * 3`); a default that uses
+  a name must be passed too. Calls through an interface value take the names
+  from the interface declaration, and overloads are told apart by the names
+  given (the candidates must accept every name and leave no required parameter
+  unfilled). The intrinsic methods of `str`, `Vector` and `HashMap` have no
+  declared names, so naming an argument there is E334. Errors: E330 no parameter of that name, E331 the same
   argument twice (by position and by name or twice by name), E332 more
   positional arguments than parameters, E333 a positional argument after a
   named one, E334 not a call of a `func` or method (function values, builtins,
@@ -464,9 +468,13 @@ end
     `apply((x): ret x * 2 end, 3)` works when `apply` takes a `func (int) int`;
     for a generic function the earlier arguments decide (`map(v, (x): ret x * 2 end)`
     with `v: Vector<int>`). It works for a call argument of a function, a package
-    function, a method of a local value, or a function-typed variable, and only
-    when every parameter is left out (`(a, b)`); anywhere else write `(x: int)`.
-    Where nothing fixes the type, the error names the parameter (E001).
+    function, a method of a local value, or a function-typed variable. Typed and
+    untyped parameters may be mixed, `(a, b: int)`, when the callee fixes the
+    untyped ones. The same holds for a struct literal field of a `func` type
+    (`Op { f = (a, b): ret a + b end }`), the right side of an assignment to a
+    `func`-typed variable or field, and a `ret` in a function whose result is a
+    `func` type. A `x := (a): ... end` has no expected type, so write `(a: int)`
+    there. Where nothing fixes the type, the error names the parameter (E001).
   - **A bare named function decays to its address**, typed `i64` - the slot
     C-style callback registries take (e.g. the `net.router` router):
     `router.Get(r, "/", home)`. For a `void*` slot, or to cast to a typed C

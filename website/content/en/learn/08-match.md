@@ -54,7 +54,7 @@ A pattern may be a tuple. Match on `(x, y)` and write the arms as `(0, 0)`, `(0,
 
 ## switch {#switch}
 
-`switch` is a statement for choosing between cases. A case label can be one value, several values separated by commas, or a range such as `1 to 3`. If a case does not end with `break`, execution falls into the next one, so write `break` wherever you do not want that.
+`switch` is a statement for choosing between cases. A case label can be one value, several values separated by commas, or a range such as `1 to 3`. A case that can reach the next one must end with `break` (or `ret`, `continue`, `throw`), or with `fallthrough` when running on into the next case is what you want. Leaving all of them out is error E339, so a forgotten `break` cannot slip by.
 
 {{example.switch}}
 
@@ -64,7 +64,7 @@ A switch label may begin with a comparison operator, such as `>= 90`. `switch tr
 
 ## Falling through on purpose {#fallthrough}
 
-Fallthrough is usually something to guard against, but it is handy when each case adds to the ones below it. In this subscription plan, Premium has everything Standard has and more, and Standard has everything Basic has. Ordering the cases from the richest down and leaving out `break` lists each plan's features with no repetition.
+Running on into the next case is handy when each case adds to the ones below it, and you ask for it by writing `fallthrough` alone on the last line of the case. In this subscription plan, Premium has everything Standard has and more, and Standard has everything Basic has. Ordering the cases from the richest down and ending each one but the last with `fallthrough` lists each plan's features with no repetition.
 
 {{example.switch-fallthrough}}
 
@@ -83,13 +83,13 @@ Inside a switch, `break` leaves the switch only, not the loop around it. To leav
 | You need a value back                                        | `match`                                          |
 | Enum cases carry data, or you need guards or struct patterns | `match`                                          |
 | Ranges such as `10 to 19`, or labels such as `>= 90`         | `switch`                                         |
-| One case should continue into the next                       | `switch` without `break`                         |
+| One case should continue into the next                       | `switch` with `fallthrough`                      |
 | Several statements per case, on a plain enum or value        | either; both check that an enum is fully covered |
 | A handful of unrelated conditions                            | `switch true`, or plain `if` and `else`          |
 
 ## Things to remember {#rules}
 
-- A match branch never falls through; a switch case always does, unless it ends with `break`.
+- A match branch never falls through; a switch case runs on only when it ends with `fallthrough`, and a case that reaches the next one without it is error E339.
 - Enum patterns are case names, bare (`Spring`) or with the enum in front (`Season.Spring`).
 - A match on an enum must cover every case, and so must a switch on an enum (E103), unless there is an `else`.
 - A guarded branch, or a struct pattern with a test, does not cover its case on its own.

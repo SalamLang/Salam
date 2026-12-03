@@ -19,6 +19,9 @@ include co "../sal_core.salam"
 include tok "../token.salam"
 include at "../ast.salam"
 include i18 "../i18n.salam"
+include src "../source.salam"
+include lg "../logger.salam"
+include lp "../langpack.salam"
 
 func sw_types_comparable(s &: Sema, ta: int, tb: int): bool:
     if type_is_error(s, ta) or type_is_error(s, tb):
@@ -244,39 +247,179 @@ func sw_check_enum_exhaustive(
     )
 end
 
-func sw_apply_arm_end(
-    s &: Sema, a &: at.Ast, cs: int, last_arm: bool, no_fall: bool
-):
+func sw_has_break(a &: at.Ast, nid: int): bool:
+    if nid == 0:
+        ret false
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_BREAK:
+        ret true
+    end
+    if n.kind == at.AST_BLOCK:
+        repeat at.ChildCount(a, nid) in i:
+            if sw_has_break(a, at.Child(a, nid, i)):
+                ret true
+            end
+        end
+        ret false
+    end
+    if n.kind == at.AST_IF:
+        ret sw_has_break(a, n.b) or sw_has_break(a, n.c)
+    end
+    if n.kind == at.AST_MATCH or n.kind == at.AST_MATCH_ARM:
+        repeat at.ChildCount(a, nid) in i:
+            if sw_has_break(a, at.Child(a, nid, i)):
+                ret true
+            end
+        end
+        ret n.kind == at.AST_MATCH_ARM and sw_has_break(a, n.b)
+    end
+    ret false
+end
+
+func sw_completes(s &: Sema, a &: at.Ast, nid: int): bool:
+    if nid == 0:
+        ret true
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_RETURN or n.kind == at.AST_BREAK or n.kind == at.AST_CONTINUE or
+        n.kind == at.AST_THROW:
+        ret false
+    end
+    if n.kind == at.AST_BLOCK:
+        repeat at.ChildCount(a, nid) in i:
+            if not sw_completes(s, a, at.Child(a, nid, i)):
+                ret false
+            end
+        end
+        ret true
+    end
+    if n.kind == at.AST_IF:
+        ret n.c == 0 or sw_completes(s, a, n.b) or sw_completes(s, a, n.c)
+    end
+    if n.kind == at.AST_UNTIL:
+        forever := n.a != 0 and at.KindOf(a, n.a) == at.AST_LITERAL and
+            at.Get(a, n.a).op == tok.TK_KW_TRUE
+        ret not forever or sw_has_break(a, n.b)
+    end
+    if n.kind == at.AST_EXPR_STMT:
+        ret not (n.a != 0 and node_flag(s.noret_calls, n.a))
+    end
+    if n.kind == at.AST_MATCH:
+        if at.ChildCount(a, nid) == 0:
+            ret true
+        end
+        repeat at.ChildCount(a, nid) in i:
+            arm := at.Child(a, nid, i)
+            if sw_completes(s, a, at.Get(a, arm).b):
+                ret true
+            end
+        end
+        ret false
+    end
+    if n.kind == at.AST_SWITCH:
+        cnt := at.ChildCount(a, nid)
+        if cnt == 0 or not (node_flag(s.exhaustive, nid) or node_flag(s.covers_all, nid)):
+            ret true
+        end
+        repeat cnt in i:
+            if sw_has_break(a, at.Get(a, at.Child(a, nid, i)).b):
+                ret true
+            end
+        end
+        ret sw_completes(s, a, at.Get(a, at.Child(a, nid, cnt - 1)).b)
+    end
+    ret true
+end
+
+func sw_line_indent(text: str, pos: int): str:
+    mut ls := pos
+    until ls > 0 and byte_at(text, ls - 1) != 10:
+        ls--
+    end
+    mut k := ls
+    until k < str.Len(text) and (byte_at(text, k) == 32 or byte_at(text, k) == 9):
+        k++
+    end
+    ret str.Substr(text, ls, k - ls)
+end
+
+func sw_line_blank_before(text: str, pos: int): bool:
+    mut k := pos
+    until k > 0 and byte_at(text, k - 1) != 10:
+        k--
+        if byte_at(text, k) != 32 and byte_at(text, k) != 9:
+            ret false
+        end
+    end
+    ret true
+end
+
+func sw_queue_fallthrough_fix(s &: Sema, a &: at.Ast, cs: int, blk: int):
+    text := src.Peek(s.file)
+    if str.Len(text) == 0 or at.Get(a, cs).synthetic:
+        ret
+    end
     cn := at.Get(a, cs)
-    if not cn.value_bool and not no_fall:
+    cnt := blk == 0 ? 0 : at.ChildCount(a, blk)
+    mut anchor := cn.begin_index as int
+    mut indent := sw_line_indent(text, anchor) + "    "
+    mut last_line := cn.begin_line
+    if cnt > 0:
+        ln := at.Get(a, at.Child(a, blk, cnt - 1))
+        if ln.begin_col == (0 as u32) or ln.end_index <= ln.begin_index:
+            ret
+        end
+        anchor = ln.end_index as int
+        last_line = ln.end_line
+        if sw_line_blank_before(text, ln.begin_index as int):
+            indent = sw_line_indent(text, ln.begin_index as int)
+        end
+    end
+    if cn.end_line <= last_line or anchor >= str.Len(text):
         ret
     end
-    if cn.value_bool and last_arm:
-        serr(
-            s,
-            FALLTHROUGH_CODE,
-            span_of(a, cs),
-            i18.Tr("'fallthrough' in the last arm of a switch has no next arm to continue into")
-        )
+    word := FilePack(s, s.file) == lp.LP_FA ? "عبور" : "fallthrough"
+    mut f := lg.Fix {}
+    f.title = co.Format1(i18.Tr("Add '%s'"), co.ArgStr(word))
+    f.index = anchor
+    f.length = 0
+    f.mode = lg.FIX_LINE_AFTER
+    f.text = indent + word + "\n"
+    f.preferred = true
+    f.safe = true
+    queue_fix(f)
+end
+
+func sw_check_arm_end(s &: Sema, a &: at.Ast, cs: int, last_arm: bool):
+    cn := at.Get(a, cs)
+    if cn.value_bool:
+        if last_arm:
+            serr(
+                s,
+                FALLTHROUGH_CODE,
+                span_of(a, cs),
+                i18.Tr("'fallthrough' in the last arm of a switch has no next arm to continue into")
+            )
+        end
         ret
     end
-    if cn.value_bool or not no_fall or last_arm:
+    if last_arm or s.in_derive or cn.synthetic:
         ret
     end
     blk := cn.b
-    if blk == 0:
+    cnt := blk == 0 ? 0 : at.ChildCount(a, blk)
+    if cnt > 0 and not sw_completes(s, a, blk):
         ret
     end
-    cnt := at.ChildCount(a, blk)
-    if cnt > 0 and sema_stmt_terminates(s, a, at.Child(a, blk, cnt - 1)):
-        ret
-    end
-    sp := cnt > 0 ? span_of(a, at.Child(a, blk, cnt - 1)) : span_of(a, cs)
-    brk := new_node_at(a, at.AST_BREAK, sp)
-    mut bv := at.Get(a, brk)
-    bv.synthetic = true
-    at.Put(a, brk, bv)
-    at.AddChild(a, blk, brk)
+    sw_queue_fallthrough_fix(s, a, cs, blk)
+    serr_help(
+        s,
+        SWITCH_FALL_CODE,
+        span_of(a, cs),
+        i18.Tr("this switch arm runs on into the next arm"),
+        cnt == 0 ? i18.Tr("to share one body, write the labels together ('1, 2:'); if running on is meant, write 'fallthrough' in the arm") : i18.Tr("end the arm with 'break', or write 'fallthrough' as its last line if running on is meant")
+    )
 end
 
 func sema_check_switch(s &: Sema, a &: at.Ast, nid: int):
@@ -301,7 +444,6 @@ func sema_check_switch(s &: Sema, a &: at.Ast, nid: int):
 
     mut has_else := false
     mut only_members := true
-    no_fall := lint_on(s, "no-fallthrough")
     errs_before := s.diag.errors
     s.switch_depth++
     mut ci := 0
@@ -324,8 +466,8 @@ func sema_check_switch(s &: Sema, a &: at.Ast, nid: int):
                 )
             end
         end
-        sw_apply_arm_end(s, a, cs, ci == at.ChildCount(a, nid), no_fall)
         sema_check_block(s, a, at.Get(a, cs).b)
+        sw_check_arm_end(s, a, cs, ci == at.ChildCount(a, nid))
     end
     s.switch_depth--
     if subj_is_enum and not has_else and only_members and s.diag.errors == errs_before:

@@ -4,7 +4,7 @@ seo_title: Salam for Python, Go and JavaScript Programmers: Common Traps
 description: A short guide for programmers coming from Python, Go or JavaScript. What looks familiar in Salam, and the nine places where the familiar reading is wrong, each with a program you can run.
 keywords: Salam for Python programmers, Salam for Go programmers, Salam for JavaScript programmers, learn Salam, until loop, switch fallthrough, integer overflow, string ownership, unused variable error
 category: language
-summary: Salam looks like Python with end instead of indentation, but nine details behave differently from what Python, Go and JavaScript programmers expect: until is while, else cond is else if, switch falls through, integers are i32, strings are heap values you free, and more. Each trap has a program and its output.
+summary: Salam looks like Python with end instead of indentation, but nine details behave differently from what Python, Go and JavaScript programmers expect: until is while, else cond is else if, switch continues only with fallthrough, integers are i32, strings are heap values you free, and more. Each trap has a program and its output.
 date: 2026-12-02
 ---
 
@@ -75,9 +75,9 @@ A B C
 
 `elif` is an error that tells you to write `else`.
 
-## 3. switch falls through {#switch}
+## 3. switch continues only when you say so {#switch}
 
-A `switch` is not a `match` and not a Python `match` statement. Each label is a value, a list, a range (`2 to 4`) or a relational test (`> 10`), and **the body of a label continues into the next label unless it ends with `break` (or `ret`).** Every label has its own `end`, and `else` must be last.
+A `switch` is not a `match` and not a Python `match` statement. Each label is a value, a list, a range (`2 to 4`) or a relational test (`> 10`), and **a label whose body can reach the next label must end in `break`, `ret`, `continue`, `throw` or `fallthrough`; without one it is `error[E339]`.** Every label has its own `end`, and `else` must be last.
 
 ```salam
 func main:
@@ -85,9 +85,11 @@ func main:
     switch n:
         1:
             println "one"
+            break
         end
         2:
             println "two"
+            fallthrough
         end
         3:
             println "three"
@@ -105,7 +107,7 @@ two
 three
 ```
 
-`n` is 2, so the program printed `two`, fell into the label for 3 and printed `three`, and stopped at that `break`. Go programmers will find this the reverse of Go, where each case ends by itself. If you want no fallthrough and a compiler that checks every enum member is handled, use `match` instead.
+`n` is 2, so the program printed `two`, ran on into the label for 3 because of the `fallthrough` line, printed `three`, and stopped at that `break`. This is Go's `fallthrough` keyword, not C's silent fall into the next case, so a forgotten `break` is a compile error rather than a surprise; `salam check --fix` adds the `fallthrough` lines to old code. If you want no fallthrough and a compiler that checks every enum member is handled, use `match` instead.
 
 ## 4. Integers are i32 unless you say otherwise {#integers}
 

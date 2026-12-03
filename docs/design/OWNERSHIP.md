@@ -1,9 +1,10 @@
 # Compile-time memory safety without lifetime annotations
 
 Status: **phases 1 to 5 implemented** (`compiler/semantic/sema_own.salam`,
-`sema_strfree.salam`, `sema_summary.salam`). Phase 6 (moves) is in: the
-checks are in place and warn by default, and become errors once `std/` and
-`compiler/` are clean (see "Moves (phase 6)"). This document supersedes
+`sema_strfree.salam`, `sema_summary.salam`). Phase 6 (moves) is in: a
+`Vector` or `HashMap` moved on every path is E259 by default, while string
+moves, escaping captures and moves on some paths warn by default and are
+errors under an explicit `--ownership=error` (see "Moves (phase 6)"). This document supersedes
 `DROP.md`, which stalled on exactly the question this design answers.
 
 ## The problem
@@ -256,10 +257,11 @@ is assigned as a whole (`b = make()`) starts over from the new value; the old
 value's strings are not reported there.
 
 `--ownership=off|on|warn|error` picks the mode; `error` is the default since
-2026-11-20, so every memory issue stops the build. The move checks that are
-new in phase 6 are the exception for now: by default they are warnings, and
-only an explicit `--ownership=error` turns them into errors (see "Moves
-(phase 6)"). The four checks that are
+2026-11-20, so every memory issue stops the build. Some move checks that are
+new in phase 6 are the exception for now: a moved string, a capture by an
+escaping lambda and a move on some paths only are warnings by default, and
+only an explicit `--ownership=error` turns them into errors. A `Vector` or
+`HashMap` moved on every path is E259 by default (see "Moves (phase 6)"). The four checks that are
 warnings in the other modes get their own error codes there (W142 is E256,
 W143 is E257, W144 is E258, W163 is E259), because E142 already names the
 `try` check. `warn` keeps them as warnings for code that is being migrated;
@@ -728,7 +730,8 @@ error[E259]: 'a' is used after its buffer was moved on line 3; both names now sh
 ```
 
 The fix inserts `.Copy()` at the move, so the new owner gets its own buffer.
-Often the better fix is to use `a` before handing it over, or to keep using
+It is not offered for a lambda capture, or when branches move the value at
+different places, since one `.Copy()` would not clear the report. Often the better fix is to use `a` before handing it over, or to keep using
 only the new name. Assigning a new value to `a` ends the move, so `a` can be
 used again. Uses inside a `defer` are not reported.
 
@@ -758,7 +761,11 @@ when the local does; a lambda stored through a pointer or a global the
 summaries do not see is missed. A lambda handed to a handler registration,
 a timer or a thread (`pool.ParallelFor`, `pool.Submit`) is not a move either,
 so a capture that such a callee keeps past a later `Push` on the outer
-`Vector` is not caught.
+`Vector` is not caught. Ownership is joined by intersection: a `mut` local
+that holds a borrowed value and gets a fresh one in only one branch is not
+owned after the join, so handing it on there is not a move. A ternary whose
+two arms name the same local moves it on some paths only, so a later use is
+W346 rather than E259.
 
 ## What is not checked yet
 
@@ -794,10 +801,13 @@ Each item below is a phase on the roadmap, or a deliberate limit:
    - Done: `b := a`, field stores, keeping parameters and escaping lambda
      captures move an owned `Vector`, `HashMap` or new `str`; the check is
      path sensitive, labels the use and the move, and offers a `.Copy()`
-     fix-it. New cases warn by default and are errors under
-     `--ownership=error`.
-   - Next: migrate `std/` and `compiler/` (`.Copy()` where both values are
-     needed, otherwise reorder or drop the alias) until
-     `--ownership=error` is clean, then make it the default.
+     fix-it. String moves, escaping captures and moves on some paths warn
+     by default and are errors under an explicit `--ownership=error`.
+   - Done: `std/`, `compiler/` and `examples/` are clean under
+     `--ownership=error`, and the tests too apart from three deliberate
+     aliases in `tests/en/stdlib/own_alias_reassign` and
+     `own_field_escape` (#4591 to #4596, #4599). Each fix is a `.Copy()`
+     where both values are needed, otherwise a reorder or a dropped alias.
+   - Next: make the stricter column the default.
    - Each flip lands with the `tests/*/errors/own_*` expectations updated in
      both languages.

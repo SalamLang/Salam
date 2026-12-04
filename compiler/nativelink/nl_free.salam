@@ -170,11 +170,11 @@ end
 func fl_defsym(l &: Nl, name: str, val: i64, provide: bool):
     g0 := glob_find(l, name)
     if provide:
-        l.ls.sym_name.Push(name)
-        l.ls.sym_val.Push(val)
         if g0 < 0 or l.g_state[g0] != SY_UNDEF:
             ret
         end
+        l.ls.sym_name.Push(name)
+        l.ls.sym_val.Push(val)
     else:
         if g0 >= 0 and l.g_state[g0] == SY_DEF:
             nl_fail(l, "the symbol '" + name + "' is defined by an object and by " + l.script)
@@ -206,6 +206,16 @@ func fl_maxalign(l &: Nl, order &: Vector<int>, i: int): i64:
     ret m
 end
 
+func fl_limit(l &: Nl, dot: i64):
+    if l.elf32 and dot > (0xFFFFFFFF as i64):
+        nl_fail(l, l.script + ": the address 0x" + str.FromInt(dot) + " does not fit in a 32-bit image")
+    end
+end
+
+func fl_pow2(v: i64): bool:
+    ret v > (0 as i64) and (v & (v - (1 as i64))) == (0 as i64)
+end
+
 func fl_walk(l &: Nl, order &: Vector<int>):
     mut dot := fl_default_base(l)
     mut in_disc := false
@@ -228,11 +238,16 @@ func fl_walk(l &: Nl, order &: Vector<int>):
             mut mal := fl_maxalign(l, order, i)
             if l.ls.ea[i] >= 0:
                 av := ls_eval(l, l.ls.ea[i], l.ls.eb[i], dot)
+                if l.ok and not fl_pow2(av):
+                    nl_fail(l, l.script + ": the ALIGN of " + l.ls.name[i] + " must be a power of two")
+                    ret
+                end
                 if av > mal:
                     mal = av
                 end
             end
             dot = align_to(dot, mal)
+            fl_limit(l, dot)
             cur_start = dot
             cur_fl = 2 as i64
             cur_al = mal
@@ -244,10 +259,13 @@ func fl_walk(l &: Nl, order &: Vector<int>):
                 in_disc = false
                 continue
             end
-            if nplaced > 0:
+            if nplaced > 0 or (noload and dot > cur_start):
                 if noload and has_file:
                     nl_fail(l, "the NOLOAD section " + l.ls.name[i] + " in " + l.script + " contains initialized data")
                     ret
+                end
+                if nplaced == 0:
+                    cur_fl |= (1 as i64)
                 end
                 l.ls.fo_name.Push(l.ls.name[i])
                 l.ls.fo_addr.Push(cur_start)
@@ -265,6 +283,7 @@ func fl_walk(l &: Nl, order &: Vector<int>):
                 nl_fail(l, l.script + ": the location counter cannot move backwards")
                 ret
             end
+            fl_limit(l, v)
             dot = v
         else kd == LS_SYM:
             v2 := ls_eval(l, l.ls.ea[i], l.ls.eb[i], dot)
@@ -301,6 +320,7 @@ func fl_walk(l &: Nl, order &: Vector<int>):
                     cur_al = l.s_align[s]
                 end
                 dot += l.s_size[s]
+                fl_limit(l, dot)
                 nplaced++
             end
             if fl_has_common(l, i):
@@ -313,11 +333,15 @@ func fl_walk(l &: Nl, order &: Vector<int>):
                     until al < sz and al < (16 as i64):
                         al *= (2 as i64)
                     end
+                    if l.g_calign[g] > al:
+                        al = l.g_calign[g]
+                    end
                     dot = align_to(dot, al)
                     l.g_state[g] = SY_ABS
                     l.g_sec[g] = SYN_SCRIPT
                     l.g_val[g] = dot
                     dot += sz
+                    fl_limit(l, dot)
                     cur_fl |= (1 as i64)
                     if al > cur_al:
                         cur_al = al
@@ -333,12 +357,14 @@ func fl_layout(l &: Nl):
     nfo := l.ls.fo_name.Len()
     pg := nl_page(l) as i64
     mut prev_nob := false
+    mut prev_end := 0 as i64
     repeat nfo in o:
         fl := l.ls.fo_flags[o]
         pf := 4 + ((fl & (1 as i64)) != (0 as i64) ? 2 : 0) + ((fl & (4 as i64)) != (0 as i64) ? 1 : 0)
         nob := l.ls.fo_nobits[o]
         nsg := l.ls.sg_flags.Len()
-        if nsg == 0 or l.ls.sg_flags[nsg - 1] != pf or (prev_nob and not nob):
+        gap := nsg == 0 ? (0 as i64) : l.ls.fo_addr[o] - prev_end
+        if nsg == 0 or l.ls.sg_flags[nsg - 1] != pf or (prev_nob and not nob) or gap > (0x100000 as i64):
             l.ls.sg_flags.Push(pf)
             l.ls.sg_off.Push(0 as i64)
             l.ls.sg_addr.Push(0 as i64)
@@ -347,6 +373,7 @@ func fl_layout(l &: Nl):
         end
         l.ls.fo_seg.Push(l.ls.sg_flags.Len() - 1)
         prev_nob = nob
+        prev_end = l.ls.fo_addr[o] + l.ls.fo_size[o]
     end
     nseg := l.ls.sg_flags.Len()
     l.nphdr = nseg
@@ -373,6 +400,7 @@ func fl_layout(l &: Nl):
         end
     end
     l.file_size = f
+    fl_limit(l, f)
     repeat l.s_obj.Len() in s:
         if l.ls.placed[s] and l.s_fpos[s] >= (0 as i64):
             o3 := l.ls.oidx[s]
@@ -607,10 +635,10 @@ func fl_write(l &: Nl, out: str):
     if tail.Len() > 0:
         w2 = fwrite(tail.data as void*, 1 as u64, tail.Len() as u64, f)
     end
-    _c := fclose(f)
+    closed := fclose(f)
     l.file_size = l.file_size + (tail.Len() as i64)
     tail.Free()
-    if (w as i64) + (w2 as i64) != l.file_size:
+    if closed != 0 or (w as i64) + (w2 as i64) != l.file_size:
         nl_fail(l, "cannot write " + out)
         ret
     end
@@ -649,6 +677,10 @@ func free_link(l &: Nl, out: str):
     fl_layout(l)
     eg := glob_find(l, l.entry_name)
     l.entry = sym_addr_g(l, eg)
+    fl_limit(l, l.entry)
+    if not l.ok:
+        ret
+    end
     repeat OC_COUNT:
         l.oc_addr.Push(0 as i64)
         l.oc_size.Push(0 as i64)

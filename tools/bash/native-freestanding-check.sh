@@ -53,10 +53,10 @@ def targets(f):
         if not m:
             continue
         ins, ops = m.group(2), m.group(3)
-        if ins in ("call", "callq", "jmp", "jmpq", "jal", "j", "tail", "bl", "b") or ins.startswith(("b.", "j", "b")):
-            t = re.search(r"0x([0-9a-f]+)", ops)
+        if ins in ("call", "callq", "jmp", "jmpq", "jal", "j", "tail", "bl", "b") or ins.startswith(("b.", "j", "b", "cbz", "cbnz", "tbz", "tbnz")):
+            t = re.findall(r"0x([0-9a-f]+)", ops)
             if t:
-                v = int(t.group(1), 16)
+                v = int(t[-1], 16)
                 i = bisect.bisect_right(a, v) - 1
                 res.append((ins, s[i][1] if i >= 0 else "?", v - s[i][0] if i >= 0 else v))
     return res
@@ -213,6 +213,14 @@ for arch in $ARCHES; do
         fi
         timeout 30 $qemu -kernel llvm_$arch.elf >llvm.out 2>&1
         lrc=$?
+        if [ "$nrc" != 1 ] || ! grep -q "halting QEMU" native.out; then
+            tail -5 native.out
+            bad "i686: the native kernel did not run to completion (exit code $nrc)"
+        fi
+        if [ "$lrc" != 1 ] || ! grep -q "halting QEMU" llvm.out; then
+            tail -5 llvm.out
+            bad "i686: the LLVM kernel did not run to completion (exit code $lrc)"
+        fi
         if [ "$nrc" != "$lrc" ] || ! cmp -s native.out llvm.out; then
             diff native.out llvm.out | head
             bad "i686: qemu output or exit code differs (native $nrc, llvm $lrc)"

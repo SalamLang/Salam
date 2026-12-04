@@ -6,7 +6,8 @@
 # qemu-system-x86_64 and must print the same text and exit with the same code.
 # x86_64, aarch64 and riscv64: there is no emulator here, so the check links the
 # kept native object with ld.lld and compares the layout (section names, types,
-# flags, addresses of the sections before .rodata, entry point) and, when
+# flags, addresses of the sections before .rodata, entry point; riscv64 against
+# lld --no-relax, since the built-in linker does not relax) and, when
 # python3 is present, every branch and call target as function plus offset.
 #
 # Needs clang, ld.lld, llvm-readelf, llvm-objdump, llvm-nm and qemu-system-x86_64.
@@ -154,7 +155,9 @@ for arch in $ARCHES; do
         continue
     fi
     cp "$obj" main_$arch.o
-    ld.lld -m $emu -static --build-id=none -e _start -T "$script" -o lld_$arch.elf \
+    norelax=""
+    [ "$arch" = riscv64 ] && norelax="--no-relax"
+    ld.lld -m $emu -static --build-id=none $norelax -e _start -T "$script" -o lld_$arch.elf \
         main_$arch.o boot_$arch.o rt_$arch.o || {
         bad "$arch: ld.lld could not link the native object"
         continue
@@ -187,10 +190,6 @@ for arch in $ARCHES; do
 
     if command -v python3 >/dev/null 2>&1; then
         lld_x=lld_$arch.elf
-        if [ "$arch" = riscv64 ]; then
-            ld.lld -m $emu -static --build-id=none --no-relax -e _start -T "$script" -o lld_nr_$arch.elf \
-                main_$arch.o boot_$arch.o rt_$arch.o && lld_x=lld_nr_$arch.elf
-        fi
         llvm-objcopy --wildcard --strip-symbol='$[dx]*' $lld_x lld_clean.elf
         if python3 -I targets.py native_$arch.elf lld_clean.elf >t.out; then
             echo "branch and call targets: $(cat t.out) compared, identical"
@@ -228,7 +227,7 @@ nb() {
         --target=x86_64-unknown-none --link-object=boot_d.o --output=d.elf --log-level=error "$@" 2>&1
 }
 if out=$(nb --image-base=0x200000); then
-    first=$(llvm-readelf -SW d.elf | awk '$2 == ".text" {print $4}')
+    first=$(llvm-readelf -SW d.elf | awk '{for (i = 1; i <= NF; i++) if ($i == ".text") {print $(i + 2); exit}}')
     [ "$first" = 0000000000200000 ] || bad "default script: .text at $first, want 0000000000200000"
     entry=$(llvm-readelf -hW d.elf | awk '/Entry/ {print $4}')
     sym=$(llvm-nm d.elf | awk '$3 == "_start" {print "0x" $1}')

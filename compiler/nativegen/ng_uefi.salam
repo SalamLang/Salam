@@ -1,0 +1,499 @@
+package nativegen
+
+func uefi_rt_entry(int_main: bool): str:
+    if int_main:
+        ret `
+@salam_efi_image = global ptr null
+@salam_efi_st = global ptr null
+
+define i64 @efi_main(ptr %img, ptr %st) nounwind {
+entry:
+  store ptr %img, ptr @salam_efi_image
+  store ptr %st, ptr @salam_efi_st
+  %code = call i32 @main()
+  %ok = icmp eq i32 %code, 0
+  %res = select i1 %ok, i64 0, i64 -9223372036854775787
+  ret i64 %res
+}
+`
+    end
+    ret `
+@salam_efi_image = global ptr null
+@salam_efi_st = global ptr null
+
+define i64 @efi_main(ptr %img, ptr %st) nounwind {
+entry:
+  store ptr %img, ptr @salam_efi_image
+  store ptr %st, ptr @salam_efi_st
+  call void @main()
+  ret i64 0
+}
+`
+end
+
+func uefi_rt_tables(): str:
+    ret `
+define void @__main() nounwind {
+entry:
+  ret void
+}
+
+define ptr @salam_efi_systab() nounwind {
+entry:
+  %p = load ptr, ptr @salam_efi_st
+  ret ptr %p
+}
+
+define ptr @salam_efi_handle() nounwind {
+entry:
+  %p = load ptr, ptr @salam_efi_image
+  ret ptr %p
+}
+
+define i64 @salam_efi_call(ptr %f, i64 %a, i64 %b, i64 %c, i64 %d, i64 %e) nounwind {
+entry:
+  %r = call i64 %f(i64 %a, i64 %b, i64 %c, i64 %d, i64 %e)
+  ret i64 %r
+}
+
+define internal ptr @salam_efi_bs() nounwind {
+entry:
+  %st = load ptr, ptr @salam_efi_st
+  %p = getelementptr i8, ptr %st, i64 96
+  %bs = load ptr, ptr %p
+  ret ptr %bs
+}
+
+define internal ptr @salam_efi_bsfn(i64 %off) nounwind {
+entry:
+  %bs = call ptr @salam_efi_bs()
+  %p = getelementptr i8, ptr %bs, i64 %off
+  %f = load ptr, ptr %p
+  ret ptr %f
+}
+
+define void @exit(i32 %code) noreturn nounwind {
+entry:
+  %f = call ptr @salam_efi_bsfn(i64 216)
+  %img = load ptr, ptr @salam_efi_image
+  %bad = icmp ne i32 %code, 0
+  %st = select i1 %bad, i64 -9223372036854775787, i64 0
+  %r = call i64 %f(ptr %img, i64 %st, i64 0, ptr null)
+  br label %spin
+spin:
+  br label %spin
+}
+
+define void @abort() noreturn nounwind {
+entry:
+  call void @exit(i32 1)
+  unreachable
+}
+
+define i32 @isatty(i32 %fd) nounwind {
+entry:
+  ret i32 0
+}
+
+define i32 @fflush(ptr %f) nounwind {
+entry:
+  ret i32 0
+}
+
+define i32 @atexit(ptr %f) nounwind {
+entry:
+  ret i32 0
+}
+`
+end
+
+func uefi_rt_mem(): str:
+    ret `
+define ptr @malloc(i64 %n) nounwind {
+entry:
+  %f = call ptr @salam_efi_bsfn(i64 64)
+  %tot = add i64 %n, 32
+  %slot = alloca ptr, align 8
+  %rc = call i64 %f(i64 2, i64 %tot, ptr %slot)
+  %bad = icmp ne i64 %rc, 0
+  br i1 %bad, label %fail, label %ok
+fail:
+  ret ptr null
+ok:
+  %raw = load ptr, ptr %slot
+  %ri = ptrtoint ptr %raw to i64
+  %a = add i64 %ri, 31
+  %p = and i64 %a, -16
+  %pp = inttoptr i64 %p to ptr
+  %h8 = getelementptr i8, ptr %pp, i64 -8
+  store ptr %raw, ptr %h8
+  %h16 = getelementptr i8, ptr %pp, i64 -16
+  store i64 %n, ptr %h16
+  ret ptr %pp
+}
+
+define void @free(ptr %p) nounwind {
+entry:
+  %nul = icmp eq ptr %p, null
+  br i1 %nul, label %done, label %go
+go:
+  %h8 = getelementptr i8, ptr %p, i64 -8
+  %raw = load ptr, ptr %h8
+  %f = call ptr @salam_efi_bsfn(i64 72)
+  %r = call i64 %f(ptr %raw)
+  br label %done
+done:
+  ret void
+}
+
+define ptr @calloc(i64 %cnt, i64 %sz) nounwind {
+entry:
+  %n = mul i64 %cnt, %sz
+  %p = call ptr @malloc(i64 %n)
+  %nul = icmp eq ptr %p, null
+  br i1 %nul, label %done, label %clr
+clr:
+  %m = call ptr @memset(ptr %p, i32 0, i64 %n)
+  br label %done
+done:
+  ret ptr %p
+}
+
+define ptr @realloc(ptr %p, i64 %n) nounwind {
+entry:
+  %nul = icmp eq ptr %p, null
+  br i1 %nul, label %fresh, label %have
+fresh:
+  %q0 = call ptr @malloc(i64 %n)
+  ret ptr %q0
+have:
+  %hp = getelementptr i8, ptr %p, i64 -16
+  %old = load i64, ptr %hp
+  %q = call ptr @malloc(i64 %n)
+  %qn = icmp eq ptr %q, null
+  br i1 %qn, label %fail, label %copy
+fail:
+  ret ptr null
+copy:
+  %lt = icmp ult i64 %old, %n
+  %m = select i1 %lt, i64 %old, i64 %n
+  %c = call ptr @memcpy(ptr %q, ptr %p, i64 %m)
+  call void @free(ptr %p)
+  ret ptr %q
+}
+
+define ptr @memcpy(ptr %d, ptr %s, i64 %n) nounwind {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i1, %body ]
+  %c = icmp ult i64 %i, %n
+  br i1 %c, label %body, label %done
+body:
+  %sp = getelementptr i8, ptr %s, i64 %i
+  %dp = getelementptr i8, ptr %d, i64 %i
+  %v = load i8, ptr %sp
+  store i8 %v, ptr %dp
+  %i1 = add i64 %i, 1
+  br label %loop
+done:
+  ret ptr %d
+}
+
+define ptr @memmove(ptr %d, ptr %s, i64 %n) nounwind {
+entry:
+  %di = ptrtoint ptr %d to i64
+  %si = ptrtoint ptr %s to i64
+  %fwd = icmp ule i64 %di, %si
+  br i1 %fwd, label %floop, label %bloop
+floop:
+  %i = phi i64 [ 0, %entry ], [ %i1, %fbody ]
+  %fc = icmp ult i64 %i, %n
+  br i1 %fc, label %fbody, label %done
+fbody:
+  %fsp = getelementptr i8, ptr %s, i64 %i
+  %fdp = getelementptr i8, ptr %d, i64 %i
+  %fv = load i8, ptr %fsp
+  store i8 %fv, ptr %fdp
+  %i1 = add i64 %i, 1
+  br label %floop
+bloop:
+  %j = phi i64 [ %n, %entry ], [ %j1, %bbody ]
+  %bc = icmp ugt i64 %j, 0
+  br i1 %bc, label %bbody, label %done
+bbody:
+  %j1 = sub i64 %j, 1
+  %bsp = getelementptr i8, ptr %s, i64 %j1
+  %bdp = getelementptr i8, ptr %d, i64 %j1
+  %bv = load i8, ptr %bsp
+  store i8 %bv, ptr %bdp
+  br label %bloop
+done:
+  ret ptr %d
+}
+
+define ptr @memset(ptr %d, i32 %c, i64 %n) nounwind {
+entry:
+  %b = trunc i32 %c to i8
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i1, %body ]
+  %lc = icmp ult i64 %i, %n
+  br i1 %lc, label %body, label %done
+body:
+  %dp = getelementptr i8, ptr %d, i64 %i
+  store i8 %b, ptr %dp
+  %i1 = add i64 %i, 1
+  br label %loop
+done:
+  ret ptr %d
+}
+
+define i32 @memcmp(ptr %a, ptr %b, i64 %n) nounwind {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i1, %next ]
+  %c = icmp ult i64 %i, %n
+  br i1 %c, label %body, label %same
+body:
+  %ap = getelementptr i8, ptr %a, i64 %i
+  %bp = getelementptr i8, ptr %b, i64 %i
+  %av = load i8, ptr %ap
+  %bv = load i8, ptr %bp
+  %eq = icmp eq i8 %av, %bv
+  br i1 %eq, label %next, label %diff
+next:
+  %i1 = add i64 %i, 1
+  br label %loop
+diff:
+  %az = zext i8 %av to i32
+  %bz = zext i8 %bv to i32
+  %r = sub i32 %az, %bz
+  ret i32 %r
+same:
+  ret i32 0
+}
+
+define i64 @strlen(ptr %s) nounwind {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i1, %body ]
+  %p = getelementptr i8, ptr %s, i64 %i
+  %v = load i8, ptr %p
+  %z = icmp eq i8 %v, 0
+  br i1 %z, label %done, label %body
+body:
+  %i1 = add i64 %i, 1
+  br label %loop
+done:
+  ret i64 %i
+}
+
+define i32 @strcmp(ptr %a, ptr %b) nounwind {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i1, %next ]
+  %ap = getelementptr i8, ptr %a, i64 %i
+  %bp = getelementptr i8, ptr %b, i64 %i
+  %av = load i8, ptr %ap
+  %bv = load i8, ptr %bp
+  %eq = icmp eq i8 %av, %bv
+  br i1 %eq, label %same, label %diff
+same:
+  %z = icmp eq i8 %av, 0
+  br i1 %z, label %zero, label %next
+next:
+  %i1 = add i64 %i, 1
+  br label %loop
+zero:
+  ret i32 0
+diff:
+  %az = zext i8 %av to i32
+  %bz = zext i8 %bv to i32
+  %r = sub i32 %az, %bz
+  ret i32 %r
+}
+
+define i32 @strncmp(ptr %a, ptr %b, i64 %n) nounwind {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i1, %next ]
+  %c = icmp ult i64 %i, %n
+  br i1 %c, label %body, label %zero
+body:
+  %ap = getelementptr i8, ptr %a, i64 %i
+  %bp = getelementptr i8, ptr %b, i64 %i
+  %av = load i8, ptr %ap
+  %bv = load i8, ptr %bp
+  %eq = icmp eq i8 %av, %bv
+  br i1 %eq, label %same, label %diff
+same:
+  %z = icmp eq i8 %av, 0
+  br i1 %z, label %zero, label %next
+next:
+  %i1 = add i64 %i, 1
+  br label %loop
+zero:
+  ret i32 0
+diff:
+  %az = zext i8 %av to i32
+  %bz = zext i8 %bv to i32
+  %r = sub i32 %az, %bz
+  ret i32 %r
+}
+`
+end
+
+func uefi_rt_io(): str:
+    ret `
+define internal void @salam_efi_put(ptr %ub, ptr %pk, i32 %v) nounwind {
+entry:
+  %k = load i64, ptr %pk
+  %p = getelementptr i16, ptr %ub, i64 %k
+  %t = trunc i32 %v to i16
+  store i16 %t, ptr %p
+  %k1 = add i64 %k, 1
+  store i64 %k1, ptr %pk
+  ret void
+}
+
+define internal i32 @salam_efi_cont(ptr %buf, i64 %idx, i64 %n) nounwind {
+entry:
+  %in = icmp ult i64 %idx, %n
+  br i1 %in, label %rd, label %none
+rd:
+  %p = getelementptr i8, ptr %buf, i64 %idx
+  %v = load i8, ptr %p
+  %z = zext i8 %v to i32
+  %m = and i32 %z, 63
+  ret i32 %m
+none:
+  ret i32 0
+}
+
+define i64 @write(i32 %fd, ptr %buf, i64 %n) nounwind {
+entry:
+  %ub = alloca [264 x i16], align 16
+  %pi = alloca i64, align 8
+  %pk = alloca i64, align 8
+  %st = load ptr, ptr @salam_efi_st
+  %hs = icmp eq ptr %st, null
+  br i1 %hs, label %done, label %have
+have:
+  %err = icmp eq i32 %fd, 2
+  %off = select i1 %err, i64 80, i64 64
+  %conp = getelementptr i8, ptr %st, i64 %off
+  %con = load ptr, ptr %conp
+  %nc = icmp eq ptr %con, null
+  br i1 %nc, label %done, label %go
+go:
+  %fp = getelementptr i8, ptr %con, i64 8
+  %out = load ptr, ptr %fp
+  store i64 0, ptr %pi
+  br label %outer
+outer:
+  %i0 = load i64, ptr %pi
+  %more = icmp ult i64 %i0, %n
+  br i1 %more, label %fstart, label %done
+fstart:
+  store i64 0, ptr %pk
+  br label %fill
+fill:
+  %i = load i64, ptr %pi
+  %k = load i64, ptr %pk
+  %c1 = icmp ult i64 %i, %n
+  %c2 = icmp ult i64 %k, 250
+  %c = and i1 %c1, %c2
+  br i1 %c, label %dec, label %flush
+dec:
+  %bp = getelementptr i8, ptr %buf, i64 %i
+  %b0 = load i8, ptr %bp
+  %c0 = zext i8 %b0 to i32
+  %isa = icmp ult i32 %c0, 128
+  br i1 %isa, label %ascii, label %multi
+ascii:
+  %isnl = icmp eq i32 %c0, 10
+  br i1 %isnl, label %crlf, label %plain
+crlf:
+  call void @salam_efi_put(ptr %ub, ptr %pk, i32 13)
+  br label %plain
+plain:
+  call void @salam_efi_put(ptr %ub, ptr %pk, i32 %c0)
+  %ia = add i64 %i, 1
+  store i64 %ia, ptr %pi
+  br label %fill
+multi:
+  %m2 = and i32 %c0, 224
+  %is2 = icmp eq i32 %m2, 192
+  %m3 = and i32 %c0, 240
+  %is3 = icmp eq i32 %m3, 224
+  %m4 = and i32 %c0, 248
+  %is4 = icmp eq i32 %m4, 240
+  %l4 = select i1 %is4, i64 4, i64 1
+  %l3 = select i1 %is3, i64 3, i64 %l4
+  %l = select i1 %is2, i64 2, i64 %l3
+  %need = add i64 %i, %l
+  %fits = icmp ule i64 %need, %n
+  %multi1 = icmp ne i64 %l, 1
+  %valid = and i1 %fits, %multi1
+  %i1x = add i64 %i, 1
+  %i2x = add i64 %i, 2
+  %i3x = add i64 %i, 3
+  %b1 = call i32 @salam_efi_cont(ptr %buf, i64 %i1x, i64 %n)
+  %b2 = call i32 @salam_efi_cont(ptr %buf, i64 %i2x, i64 %n)
+  %b3 = call i32 @salam_efi_cont(ptr %buf, i64 %i3x, i64 %n)
+  %a2 = and i32 %c0, 31
+  %a2s = shl i32 %a2, 6
+  %cp2 = or i32 %a2s, %b1
+  %a3 = and i32 %c0, 15
+  %a3s = shl i32 %a3, 12
+  %b1s6 = shl i32 %b1, 6
+  %t3 = or i32 %a3s, %b1s6
+  %cp3 = or i32 %t3, %b2
+  %a4 = and i32 %c0, 7
+  %a4s = shl i32 %a4, 18
+  %b1s12 = shl i32 %b1, 12
+  %b2s6 = shl i32 %b2, 6
+  %t4a = or i32 %a4s, %b1s12
+  %t4b = or i32 %t4a, %b2s6
+  %cp4 = or i32 %t4b, %b3
+  %s4 = select i1 %is4, i32 %cp4, i32 65533
+  %s3 = select i1 %is3, i32 %cp3, i32 %s4
+  %s2 = select i1 %is2, i32 %cp2, i32 %s3
+  %cp = select i1 %valid, i32 %s2, i32 65533
+  %adv = select i1 %valid, i64 %l, i64 1
+  %inew = add i64 %i, %adv
+  store i64 %inew, ptr %pi
+  %big = icmp uge i32 %cp, 65536
+  br i1 %big, label %pair, label %single
+pair:
+  %cq = sub i32 %cp, 65536
+  %hi0 = lshr i32 %cq, 10
+  %hi = add i32 %hi0, 55296
+  %lo0 = and i32 %cq, 1023
+  %lo = add i32 %lo0, 56320
+  call void @salam_efi_put(ptr %ub, ptr %pk, i32 %hi)
+  call void @salam_efi_put(ptr %ub, ptr %pk, i32 %lo)
+  br label %fill
+single:
+  call void @salam_efi_put(ptr %ub, ptr %pk, i32 %cp)
+  br label %fill
+flush:
+  %kf = load i64, ptr %pk
+  %ep = getelementptr i16, ptr %ub, i64 %kf
+  store i16 0, ptr %ep
+  %r = call i64 %out(ptr %con, ptr %ub)
+  br label %outer
+done:
+  ret i64 %n
+}
+`
+end
+
+pub func UefiRuntime(int_main: bool): str:
+    ret uefi_rt_entry(int_main) + uefi_rt_tables() + uefi_rt_mem() + uefi_rt_io()
+end

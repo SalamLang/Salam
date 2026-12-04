@@ -23,4 +23,16 @@ fi
 for sym in salam_rt_gpio_write salam_rt_gpio_read salam_rt_micros salam_rt_uart_write __adddf3; do
     llvm-nm "$out/blink.elf" | grep -q " T $sym$" || { echo "missing $sym" >&2; exit 1; }
 done
+if python3 -c "import unicorn" 2>/dev/null; then
+    got=$(python3 "$here/tools/riscv/run_elf.py" esp32c3 "$out/blink.elf" 30000000)
+    want="tick  0  dist  -1  cm
+tick  1  dist  -1  cm
+tick  2  dist  -1  cm"
+    if [ "$got" != "$want" ]; then
+        echo "emulated output differs" >&2
+        echo "$got" >&2
+        exit 1
+    fi
+    echo "esp32c3: ran in the emulator"
+fi
 echo "esp32c3: ok"

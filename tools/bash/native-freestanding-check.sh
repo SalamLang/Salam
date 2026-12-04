@@ -56,7 +56,7 @@ def targets(f):
         if ins in ("call", "callq", "jmp", "jmpq", "jal", "j", "tail", "bl", "b") or ins.startswith(("b.", "j", "b", "cbz", "cbnz", "tbz", "tbnz")):
             t = re.findall(r"0x([0-9a-f]+)", ops)
             if t:
-                v = int(t[-1], 16)
+                v = int(t[0], 16)
                 i = bisect.bisect_right(a, v) - 1
                 res.append((ins, s[i][1] if i >= 0 else "?", v - s[i][0] if i >= 0 else v))
     return res

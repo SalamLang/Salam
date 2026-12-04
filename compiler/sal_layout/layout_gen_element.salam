@@ -43,6 +43,11 @@ struct LoAttrs:
     pub inline_style: str = ""
     pub dynstyle: str = ""
     pub ds_set: bool = false
+    pub rel_keys: Vector<int> = Vector {}
+    pub rel_bodies: Vector<str> = Vector {}
+    pub own_group: bool = false
+    pub own_peer: bool = false
+    pub rel_err: str = ""
 end
 
 func repeat_count(a &: at.Ast, el: int): i64:
@@ -73,6 +78,7 @@ end
 func gen_items(
     cx &: LoCtx, diag &: dg.Engine, a &: at.Ast, el: int, klass: str, has_klass: bool
 ):
+    saved_peers := cx.peers.Len()
     repeat at.ChildCount(a, el) in i:
         cid := at.Child(a, el, i)
         k := at.KindOf(a, cid)
@@ -81,6 +87,9 @@ func gen_items(
         else k == at.AST_IF or k == at.AST_EACH:
             gen_control(cx, diag, a, cid, klass, has_klass)
         end
+    end
+    until cx.peers.Len() > saved_peers:
+        _gone := cx.peers.Pop()
     end
 end
 
@@ -181,7 +190,44 @@ func lo_emit_attr(la &: LoAttrs, out: str, value: str, primary: bool, bare: bool
     end
 end
 
+func lo_rel_append(la &: LoAttrs, code: int, decl: str):
+    repeat la.rel_keys.Len() in i:
+        if la.rel_keys.Get(i) == code:
+            la.rel_bodies.Set(i, la.rel_bodies.Get(i) + decl)
+            ret
+        end
+    end
+    la.rel_keys.Push(code)
+    la.rel_bodies.Push(decl)
+end
+
+func lo_rel_selector(cx: LoCtx, code: int, target: str): str:
+    rel := code / 16
+    suffix := lo_state_suffix(code - rel * 16)
+    mut out := ""
+    mut markers := cx.peers
+    if rel == sm.STYLE_REL_GROUP:
+        markers = cx.groups
+    end
+    each m in markers:
+        if str.Len(out) > 0:
+            out += cx.compact ? "," : ", "
+        end
+        out += "." + m + suffix + (rel == sm.STYLE_REL_GROUP ? " " : " ~ ") + target
+    end
+    ret out
+end
+
+func lo_new_marker(cx &: LoCtx): str:
+    cx.marker_next++
+    ret class_for_key(cx, char_from_code(30) + "marker" + co.I64Toa(cx.marker_next as i64))
+end
+
 func lo_state_append(la &: LoAttrs, state: int, decl: str):
+    if state >= 16:
+        lo_rel_append(la, state, decl)
+        ret
+    end
     if state == sm.STYLE_STATE_HOVER:
         la.hover += decl
     else state == sm.STYLE_STATE_FOCUS:
@@ -403,7 +449,7 @@ func lo_collect_attrs(cx &: LoCtx, a &: at.Ast, el: int, ei: int, tag: str, la &
             end
             mut sval := style.Value {}
             if style.Parse(sa.prop, sm.StyleStaticText(sa.prop, v), sval):
-                lo_state_append(la, sa.state, style.Css(sa.prop, sval) + ";")
+                lo_state_append(la, sm.StyleStateCode(sa.state, sa.rel), style.Css(sa.prop, sval) + ";")
             else:
                 lg.Log(
                     cx.log,
@@ -428,6 +474,15 @@ func lo_collect_attrs(cx &: LoCtx, a &: at.Ast, el: int, ei: int, tag: str, la &
         mut key := sm.LayoutAttrKeyFor(ei, nm)
         if str.Len(key) == 0:
             key = nm
+        end
+        if str.Equals(key, "group") or str.Equals(key, "peer"):
+            enabled := not is_dyn(v) and not str.Equals(v, "false") and str.Len(v) > 0
+            if str.Equals(key, "group"):
+                la.own_group = enabled
+            else:
+                la.own_peer = enabled
+            end
+            continue
         end
         la.keys.Push(key)
         la.vals.Push(v)
@@ -603,13 +658,25 @@ func lo_class_for(cx &: LoCtx, la &: LoAttrs, klass &: str): bool:
             la.placeholder
         ) > 0 or str.Len(
             la.selection
-        ) > 0 or str.Len(la.before) > 0 or str.Len(la.after) > 0 or str.Len(la.media) > 0
+        ) > 0 or str.Len(la.before) > 0 or str.Len(la.after) > 0 or str.Len(la.media) > 0 or
+        la.rel_keys.Len() > 0
     if needs and (not has or str.Len(la.media) > 0):
         sep := char_from_code(31)
+        mut rels := ""
+        repeat la.rel_keys.Len() in i:
+            code := la.rel_keys.Get(i)
+            sel := lo_rel_selector(cx, code, "&")
+            if str.Len(sel) == 0 and str.Len(la.rel_err) == 0:
+                la.rel_err = code / 16 == sm.STYLE_REL_GROUP ? i18.Tr(
+                    "a group style needs an enclosing element with 'group = true'"
+                ) : i18.Tr("a peer style needs an earlier sibling with 'peer = true'")
+            end
+            rels += sep + sel + sep + la.rel_bodies.Get(i)
+        end
         key := la.css + sep + la.hover + sep + la.focus + sep + la.focus_within + sep +
             la.focus_visible + sep + la.active + sep + la.disabled + sep + la.checked + sep +
             la.invalid + sep + la.placeholder + sep + la.selection + sep + la.before + sep +
-            la.after + sep + la.media
+            la.after + sep + la.media + rels
         gen_klass := class_for_key(cx, key)
         klass = has ? la.userclass + " " + gen_klass : gen_klass
         has = true
@@ -678,6 +745,12 @@ func lo_emit_rules(cx &: LoCtx, la: LoAttrs, klass: str):
     if str.Len(la.after) > 0:
         emit_rule(cx, css_rule(cx.compact, csel + "::after", la.after))
     end
+    repeat la.rel_keys.Len() in i:
+        sel := lo_rel_selector(cx, la.rel_keys.Get(i), csel)
+        if str.Len(sel) > 0:
+            emit_rule(cx, css_rule(cx.compact, sel, la.rel_bodies.Get(i)))
+        end
+    end
     if str.Len(la.media) > 0:
         emit_rule(cx, lo_em_apply(la.media, csel))
     end
@@ -687,6 +760,8 @@ func lo_free_attrs(la &: LoAttrs):
     la.emitted.Free()
     la.keys.Free()
     la.vals.Free()
+    la.rel_keys.Free()
+    la.rel_bodies.Free()
 end
 
 func gen_native(
@@ -834,7 +909,11 @@ func gen_element(
     cx &: LoCtx, diag &: dg.Engine, a &: at.Ast, el: int, parent_class: str, parent_has_class: bool
 ):
     saved_scope := cx.ds_scope
+    saved_groups := cx.groups.Len()
     gen_element_scoped(cx, diag, a, el, parent_class, parent_has_class)
+    until cx.groups.Len() > saved_groups:
+        _gone := cx.groups.Pop()
+    end
     cx.ds_scope = saved_scope
 end
 
@@ -861,7 +940,10 @@ func gen_element_scoped(
         gen = la.gen
     end
     mut klass := ""
-    has_klass := lo_class_for(cx, la, klass)
+    mut has_klass := lo_class_for(cx, la, klass)
+    if str.Len(la.rel_err) > 0:
+        dg.Report(diag, dg.SEV_ERROR, 18, cx.file, span_of(a, el), la.rel_err)
+    end
     lg.Log(
         cx.log,
         lg.PH_CODEGEN,
@@ -870,6 +952,17 @@ func gen_element_scoped(
     )
     if has_klass and not str.Equals(gen, "media") and not str.Equals(gen, "global"):
         lo_emit_rules(cx, la, klass)
+    end
+    if la.own_group or la.own_peer:
+        mark := lo_new_marker(cx)
+        if la.own_group:
+            cx.groups.Push(mark)
+        end
+        if la.own_peer:
+            cx.peers.Push(mark)
+        end
+        klass = has_klass ? klass + " " + mark : mark
+        has_klass = true
     end
     if str.Len(gen) > 0 and gen_native(
         cx, diag, a, el, gen, la, klass, has_klass, parent_class, parent_has_class, tag

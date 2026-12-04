@@ -374,6 +374,217 @@ SALAM_WEAK int salam_rt_uart_read(int port)
 }
 #endif
 
+/* Radio hooks: boards without a Wi-Fi or Bluetooth stack answer -1 (unsupported). */
+SALAM_WEAK int salam_rt_wifi_init(void)
+{
+    return -1;
+}
+
+SALAM_WEAK int salam_rt_wifi_scan(void)
+{
+    return -1;
+}
+
+SALAM_WEAK int salam_rt_wifi_scan_field(int index, int field, int pos)
+{
+    (void)index;
+    (void)field;
+    (void)pos;
+    return -1;
+}
+
+SALAM_WEAK int salam_rt_wifi_connect(const char *ssid, const char *password)
+{
+    (void)ssid;
+    (void)password;
+    return -1;
+}
+
+SALAM_WEAK int salam_rt_wifi_disconnect(void)
+{
+    return -1;
+}
+
+SALAM_WEAK int salam_rt_wifi_state(void)
+{
+    return -1;
+}
+
+SALAM_WEAK int salam_rt_wifi_info(int field, int pos)
+{
+    (void)field;
+    (void)pos;
+    return -1;
+}
+
+SALAM_WEAK int salam_rt_wifi_ap_start(const char *ssid, const char *password, int channel)
+{
+    (void)ssid;
+    (void)password;
+    (void)channel;
+    return -1;
+}
+
+SALAM_WEAK int salam_rt_wifi_tcp_open(const char *host, int port)
+{
+    (void)host;
+    (void)port;
+    return -1;
+}
+
+SALAM_WEAK int salam_rt_wifi_tcp_write(int sock, int value)
+{
+    (void)sock;
+    (void)value;
+    return -1;
+}
+
+SALAM_WEAK int salam_rt_wifi_tcp_flush(int sock)
+{
+    (void)sock;
+    return -1;
+}
+
+SALAM_WEAK int salam_rt_wifi_tcp_read(int sock, int timeout_ms)
+{
+    (void)sock;
+    (void)timeout_ms;
+    return -1;
+}
+
+SALAM_WEAK int salam_rt_wifi_tcp_close(int sock)
+{
+    (void)sock;
+    return -1;
+}
+
+SALAM_WEAK int salam_rt_ble_init(const char *name)
+{
+    (void)name;
+    return -1;
+}
+
+SALAM_WEAK int salam_rt_ble_advertise(int enable)
+{
+    (void)enable;
+    return -1;
+}
+
+SALAM_WEAK int salam_rt_ble_scan(int timeout_ms)
+{
+    (void)timeout_ms;
+    return -1;
+}
+
+SALAM_WEAK int salam_rt_ble_scan_field(int index, int field, int pos)
+{
+    (void)index;
+    (void)field;
+    (void)pos;
+    return -1;
+}
+
+SALAM_WEAK int salam_rt_ble_service(const char *uuid)
+{
+    (void)uuid;
+    return -1;
+}
+
+SALAM_WEAK int salam_rt_ble_characteristic(int service, const char *uuid, int props)
+{
+    (void)service;
+    (void)uuid;
+    (void)props;
+    return -1;
+}
+
+SALAM_WEAK int salam_rt_ble_value_clear(int handle)
+{
+    (void)handle;
+    return -1;
+}
+
+SALAM_WEAK int salam_rt_ble_value_push(int handle, int value)
+{
+    (void)handle;
+    (void)value;
+    return -1;
+}
+
+SALAM_WEAK int salam_rt_ble_value_get(int handle, int pos)
+{
+    (void)handle;
+    (void)pos;
+    return -1;
+}
+
+SALAM_WEAK int salam_rt_ble_notify(int handle)
+{
+    (void)handle;
+    return -1;
+}
+
+SALAM_WEAK int salam_rt_ble_poll(void)
+{
+    return -1;
+}
+
+SALAM_WEAK int salam_rt_ble_event_byte(int pos)
+{
+    (void)pos;
+    return -1;
+}
+
+SALAM_WEAK int salam_rt_ble_event_pop(void)
+{
+    return -1;
+}
+
+SALAM_WEAK int salam_rt_ble_connected(void)
+{
+    return -1;
+}
+
+SALAM_WEAK int salam_rt_ble_connect(const char *address)
+{
+    (void)address;
+    return -1;
+}
+
+SALAM_WEAK int salam_rt_ble_disconnect(void)
+{
+    return -1;
+}
+
+SALAM_WEAK int salam_rt_ble_read(const char *uuid)
+{
+    (void)uuid;
+    return -1;
+}
+
+SALAM_WEAK int salam_rt_ble_read_byte(int pos)
+{
+    (void)pos;
+    return -1;
+}
+
+SALAM_WEAK int salam_rt_ble_tx_clear(void)
+{
+    return -1;
+}
+
+SALAM_WEAK int salam_rt_ble_tx_push(int value)
+{
+    (void)value;
+    return -1;
+}
+
+SALAM_WEAK int salam_rt_ble_write(const char *uuid)
+{
+    (void)uuid;
+    return -1;
+}
+
 #ifndef SALAM_RT_I2C0_SDA
 #  define SALAM_RT_I2C0_SDA 8
 #endif

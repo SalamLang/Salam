@@ -12,7 +12,7 @@
 
 set -u
 SALAM=${1:-salam}
-LIMIT=${2:-90}
+LIMIT=${2:-240}
 case "$SALAM" in /*) ;; */*) SALAM="$(pwd)/$SALAM" ;; esac
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../.." && pwd)

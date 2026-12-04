@@ -25,7 +25,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 - Named arguments work for a lambda held in an immutable variable (`area(h = 3, w = 4)`). A function-typed parameter still has no names (E334).
 - `"""` strings take `${{ expr }}` holes like `"..."` strings, and `\u{...}` is accepted in char literals up to `\u{7F}`. The messages for an unterminated or empty `${{` hole are now the same in every compiler stage, so the Persian text also shows when the compiler is built from the seed.
 - `salam translate` keeps the `go` statement and `fallthrough` (Persian `برو` and `عبور`) instead of transliterating them, and a Persian `پرتاب خطا` followed by `،` is read as the keyword.
-- Warning W336 (a started task writes a `mut` global without a lock) now follows plain calls into functions of the same file, three levels deep, and treats channel and `sync` calls as synchronization. It stays a warning.
+- Warning W336 (a started task writes a `mut` global without a lock) now follows plain calls into functions of the same file, three levels deep, and treats channel and `sync` calls as synchronization. It stays a warning. (#4644)
 
 - A file with more than 100 errors (or 100 warnings) prints the first 100 and then one line saying the rest are not shown. The exit code and `--diag-format` output are unchanged. Reporting 16000 errors in one file took about 7 seconds, because every report re-read the source from its first line; it now takes under half a second.
 - A top-level `if` (conditional compilation) and a statement `if` share one parser, so a missing `end` gives the same "missing 'end'" message and `elif` gets the same "write 'else'" hint in both.

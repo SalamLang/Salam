@@ -47,7 +47,7 @@
 #  define SALAM_RT_ARM64 0
 #endif
 
-#if defined(__riscv) && __riscv_xlen == 64
+#if defined(__riscv)
 #  define SALAM_RT_RISCV64 1
 #else
 #  define SALAM_RT_RISCV64 0

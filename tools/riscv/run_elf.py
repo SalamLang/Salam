@@ -98,7 +98,7 @@ def main():
                     lambda uc_, off, sz, val, user, b=base: board.write(uc_, off, sz, val, user, b), None)
     ram = {
         "esp32c3": [(0x40380000, 0x20000), (0x3FCA0000, 0x40000)],
-        "virt": [(0x80000000, 0x1000000)],
+        "virt": [(0x80000000, 0x4000000)],
     }[kind]
     for base, size in ram:
         uc.mem_map(base, size, UC_PROT_ALL)

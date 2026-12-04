@@ -313,6 +313,50 @@ Built with the built-in linker against a musl sysroot and run under
 qemu-riscv64, the test groups listed for i686 match their expected output
 with the same exceptions.
 
+## UEFI applications
+
+`--target=x86_64-unknown-uefi` (and `aarch64-unknown-uefi`) builds a UEFI
+application with the native backend and the built-in PE linker, with no C
+compiler and no sysroot:
+
+```sh
+salam build app.salam --backend=native --target=x86_64-unknown-uefi --output=BOOTX64.EFI
+```
+
+The output is a PE32+ image with subsystem 10 (EFI application), no import
+table and a `.reloc` section, so the firmware can load it at any address. Put
+it at `EFI/BOOT/BOOTX64.EFI` on a FAT disk. The code uses the Microsoft x64
+calling convention, which is what UEFI specifies, so the generator runs in its
+Windows mode with stack probes (`__chkstk`) turned off, since the firmware
+stack is already committed.
+
+There is no C library to link, so `ng_uefi.salam` holds a small runtime as
+LLVM IR text that the driver appends to the program before it goes through
+the generator:
+
+- `efi_main(ImageHandle, SystemTable)` stores both in globals, calls the
+  Salam `main` and returns success for 0 and `EFI_ABORTED` for any other
+  value;
+- `write` converts UTF-8 to UTF-16 (a newline becomes CR LF) and calls
+  `OutputString` of `ConOut`, or of `StdErr` for descriptor 2, so `println`
+  and `printerrln` reach the firmware console;
+- `malloc`, `calloc`, `realloc` and `free` sit on `AllocatePool` and
+  `FreePool` and return 16-byte aligned memory;
+- `memcpy`, `memmove`, `memset`, `memcmp`, `strlen`, `strcmp`, `strncmp`,
+  `abort`, `exit` (through `BootServices->Exit`), `isatty`, `fflush` and
+  `atexit`;
+- `salam_efi_systab`, `salam_efi_handle` and `salam_efi_call`, which
+  `std/uefi` uses to read the tables and call firmware services.
+
+The copy-loop recognizer is switched off inside the `mem*` routines so a copy
+loop does not turn into a call to itself. A program that needs a C function
+this runtime lacks (`snprintf`, `strtod` and the like) fails at link time with
+the name of the undefined symbol.
+
+`tools/bash/native-uefi-check.sh <salam>` builds `examples/uefi/hello.salam`,
+checks the PE header and boots the image under QEMU with OVMF, then compares
+the serial output.
+
 ## How it works
 
 The frontend is shared with the LLVM backend. `llvmgen` lowers the checked

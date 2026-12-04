@@ -222937,6 +222937,7 @@ func cfmakeraw(t: void*)
 func cfsetspeed(t: void*, speed: usize): int
 func tcdrain(fd: int): int
 func tcflush(fd: int, queue: int): int
+func fcntl(fd: int, cmd: int, ...): int
 end
 end
 @en "PARITY_NONE"
@@ -222948,6 +222949,7 @@ pub const PARITY_EVEN := 1
 @en "PARITY_ODD"
 @fa "توازن فرد"
 pub const PARITY_ODD := 2
+mut _saved := HashMap {} as HashMap<i64, void*>
 @en "Port"
 @fa "درگاه"
 pub struct Port:
@@ -223034,7 +223036,23 @@ func _speed(baud: int): usize:
 if SALAM_OS_MAC or SALAM_OS_BSD:
 ret baud as usize
 end
-if baud == 1200:
+if baud == 50:
+ret 1
+else baud == 75:
+ret 2
+else baud == 110:
+ret 3
+else baud == 134:
+ret 4
+else baud == 150:
+ret 5
+else baud == 200:
+ret 6
+else baud == 300:
+ret 7
+else baud == 600:
+ret 8
+else baud == 1200:
 ret 9
 else baud == 2400:
 ret 11
@@ -223106,6 +223124,9 @@ mut p := Port { path = path, baud = baud }
 if not Valid(baud, data_bits, parity, stop_bits):
 ret p
 end
+if not SALAM_OS_WINDOWS and _speed(baud) == 0:
+ret p
+end
 if SALAM_OS_WINDOWS:
 name := str.StartsWith(path, "\\\\.\\") ? path : "\\\\.\\" + path
 h := CreateFileA(name, 0xC0000000 as u32, 0 as u32, null, 3 as u32, 0 as u32, null)
@@ -223118,6 +223139,8 @@ if GetCommState(h, dcb) == 0:
 CloseHandle(h)
 ret p
 end
+keep := mem.Allocate(64 as u64)
+mem.Copy(keep, dcb, 64 as u64)
 w := dcb as u32*
 w[0] = 28 as u32
 w[1] = baud as u32
@@ -223130,12 +223153,14 @@ bits |= (1 as u32) << (12 as u32)
 w[2] = bits
 b := dcb as u8*
 b[18] = data_bits as u8
-b[19] = parity as u8
+b[19] = (parity == 1 ? 2 : parity == 2 ? 1 : 0) as u8
 b[20] = (stop_bits == 2 ? 2 : 0) as u8
 if SetCommState(h, dcb) == 0:
+mem.Free(keep)
 CloseHandle(h)
 ret p
 end
+_saved.Put(h as i64, keep)
 t := mem.AllocateZeroed(20 as u64)
 defer mem.Free(t)
 tt := t as u32*
@@ -223159,8 +223184,11 @@ if tcgetattr(fd, saved) != 0:
 close(fd)
 ret p
 end
+keep := mem.Allocate(_termios_cap() as u64)
+mem.Copy(keep, saved, _termios_cap() as u64)
 cfmakeraw(saved)
 if cfsetspeed(saved, _speed(baud)) != 0:
+mem.Free(keep)
 close(fd)
 ret p
 end
@@ -223186,9 +223214,12 @@ vtime := ((saved as i64) + _vtime_off() as i64) as i8*
 vmin[0] = 0 as i8
 vtime[0] = 0 as i8
 if tcsetattr(fd, 2, saved) != 0:
+mem.Free(keep)
 close(fd)
 ret p
 end
+fcntl(fd, 4, 0)
+_saved.Put(fd as i64, keep)
 p.handle = fd as i64
 p.ok = true
 ret p
@@ -223205,10 +223236,21 @@ pub func Close(p &: Port):
 if not p.ok:
 ret
 end
+keep := _saved.Has(p.handle) ? _saved.Get(p.handle) : null
 if SALAM_OS_WINDOWS:
+if keep != null:
+SetCommState(p.handle as void*, keep)
+end
 CloseHandle(p.handle as void*)
 else:
+if keep != null:
+tcsetattr(p.handle as int, 2, keep)
+end
 close(p.handle as int)
+end
+if keep != null:
+mem.Free(keep)
+_saved.Remove(p.handle)
 end
 p.ok = false
 p.handle = -1
@@ -223244,7 +223286,7 @@ b := mem.Allocate(1 as u64)
 defer mem.Free(b)
 if SALAM_OS_WINDOWS:
 mut waited := 0
-until waited > timeout_ms:
+until waited <= timeout_ms:
 n := fdio.ReadRaw(p.handle, b, 1)
 if n > 0:
 ret (b as u8*)[0] as int

@@ -27,7 +27,9 @@ so that a native build needs no tool beyond `salam` itself.
   client, a GUI toolkit) keeps using the system linker. The driver decides per
   build (see "Driver integration"). Both are supported now: see phase 2 for
   programs that use a `.so` and "Shared libraries" for building one.
-- Linker scripts, versioned symbols, symbol interposition, `--wrap`.
+- General linker scripts, versioned symbols, symbol interposition, `--wrap`.
+  A small subset of linker scripts is supported for freestanding programs: see
+  "Freestanding programs".
 - Debug information was left out of the first phase. It is supported now:
   see "Debug sections" under Writing.
 
@@ -564,6 +566,110 @@ instead. `tools/bash/native-windows-dll-check.sh` builds
 linked by mingw `gcc`, from a Salam program linked by the built-in linker,
 and as a second, rebased copy loaded with `LoadLibrary`. ARM64 DLLs are
 checked with `llvm-readobj`.
+
+## Freestanding programs
+
+`salam build kernel.salam --backend=native --target=i686-unknown-none
+--entry=_start --linker-script=linker.ld --link-object=boot.o` links a
+program that owns the machine: a static `ET_EXEC` with no libc, no CRT
+files, no dynamic sections and no interpreter. It works for the `x86_64`,
+`i686`, `aarch64` and `riscv64` `*-none` targets. Without `--backend=native`
+the driver keeps choosing LLVM for these targets, and `--backend=native` with
+any other freestanding triple (`*-uefi`, `*-salamos*`) is an error.
+
+The inputs are the program object, the objects given with `--link-object`, and
+the bare-metal runtime (`std/baremetal/runtime.c`, compiled with clang exactly
+as for the LLVM path unless `--no-freestanding-runtime` is given). The
+built-in linker does not link `libc`, `-lm` or `libgcc`.
+
+Options:
+
+| Option | Effect |
+| --- | --- |
+| `--entry=SYMBOL` | Entry symbol. It beats `ENTRY()` in the script. Default `_start` |
+| `--linker-script=FILE` | The linker script subset below |
+| `--image-base=ADDRESS` | Initial location counter, used when the script does not set one. Default `0x100000` on x86, `0x40000000` on aarch64, `0x80000000` on riscv64 |
+| `--link-object=FILE` | Extra object, repeatable |
+
+Without `--linker-script` the linker uses a built-in script: `.text`
+(`.text.boot` first), `.rodata` (with `.srodata`), `.data` (with `.sdata`),
+`.bss` (with `.sbss` and common symbols), and `/DISCARD/` for `.comment`,
+`.note*`, `.eh_frame*` and the architecture attribute sections. It provides
+`__bss_start`, `__bss_end`, `_end` and, for riscv, `__global_pointer$`.
+
+### The linker script subset
+
+Supported:
+
+- `ENTRY(symbol)`. `OUTPUT_FORMAT` and `OUTPUT_ARCH` are read and ignored.
+- `SECTIONS { ... }` with these statements:
+  - `. = expression;` anywhere (the location counter can only move forward);
+  - `symbol = expression;` and `PROVIDE(symbol = expression);` (also
+    `PROVIDE_HIDDEN`). `PROVIDE` defines the symbol only when something
+    refers to it. A plain assignment to a symbol an object already defines is
+    an error;
+  - output sections `name [(NOLOAD)] : [ALIGN(expression)] { ... }` and
+    `/DISCARD/ : { ... }`;
+  - inside an output section: `*(pattern ...)`, `KEEP(*(pattern ...))`,
+    `*(COMMON)`, `. = expression;`, `symbol = expression;` and `PROVIDE`.
+- Patterns use `*` and `?`. The file part must be `*`.
+- Expressions: numbers (decimal, `0x` hex, `K` and `M` suffixes), `.`,
+  symbols assigned earlier in the script, `ALIGN(x)` (aligns `.`),
+  `ALIGN(x, y)`, parentheses, unary minus and `+ - * / % & |`.
+- `/* */` comments.
+
+An input section goes to the first statement whose pattern matches it, in
+script order, `/DISCARD/` included. Inputs in one statement keep the order of
+the object files on the link line: the program object, then `--link-object`
+files in order, then the runtime.
+
+Everything else is an error that names the construct, with the script file and
+line: `MEMORY`, `PHDRS`, `INCLUDE`, `ASSERT`, `AT(...)`, `> region`, section
+address expressions, `SORT*`, `EXCLUDE_FILE`, `BYTE`/`SHORT`/`LONG`/`QUAD`,
+`FILL`, `SIZEOF`, `ADDR`, filename patterns other than `*`, `[` in a pattern,
+and symbols from objects inside an expression. A live section that no pattern
+matches is an error that names the section and its object.
+
+### Freestanding layout
+
+Like `ld.lld`, the linker keeps an output section's address at the
+location counter, rounded up to the largest input alignment. It writes one
+`PT_LOAD` for each run of output sections with the same permissions, with
+`p_offset` congruent to `p_vaddr` modulo the page size (4 KiB, 64 KiB on
+aarch64), so a script that starts at 1 MiB puts the first section at file
+offset `0x1000`, inside the first 8 KiB that Multiboot needs. A
+`NOLOAD` section, or one that holds only `.bss`-style input, is `SHT_NOBITS`;
+it is an error to put initialized data in a `NOLOAD` section. No
+`PT_GNU_STACK` or `PT_GNU_RELRO` is written. The output has section headers
+for the output sections, a `.symtab` and a `.strtab`. Symbols assigned by the
+script are written as absolute symbols.
+
+### Differences from `ld.lld`
+
+- Sections are collected from the entry symbol and from `KEEP`: an input
+  section that nothing reaches is dropped, as with `--gc-sections`. `lld`
+  without `--gc-sections` keeps everything. List a section in `KEEP` (or
+  refer to it) to keep it.
+- Thread-local sections, global offset tables (so position-independent
+  code), range-extension thunks and `.eh_frame_hdr` are not supported in this
+  mode. TLS and GOT references are errors.
+- The built-in linker does not relax riscv64 code, so `.text` is larger than
+  `lld`'s unless `lld` runs with `--no-relax`.
+- String-merge sections (`SHF_MERGE`) are deduplicated, so `.rodata` can be
+  smaller than the `lld` output.
+- Debug sections are not copied.
+
+### Testing freestanding links
+
+`tools/bash/native-freestanding-check.sh <salam>` builds the i686 kernel in
+`tests/kernel` with `--backend=native` and with `--backend=llvm`, boots both
+in `qemu-system-x86_64` and compares the output, then compares section
+layout against the `ld.lld` link of the same objects. For x86_64,
+aarch64 and riscv64 there is no emulator in the check: it builds with a small
+boot stub, compares the layout with `ld.lld` (riscv64 against `--no-relax`),
+and compares every branch and call target (as function plus offset) with the
+`lld` result. Data references (`auipc`/`addi`, `adrp`/`add`, RIP-relative) are
+not compared, and no x86_64, aarch64 or riscv64 image is executed.
 
 ## Later phases
 

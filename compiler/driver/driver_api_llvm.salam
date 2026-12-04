@@ -88,7 +88,7 @@ func build_freestanding_runtime(lgr: lg.Logger, triple: str, out_obj &: str): bo
     cmd := shell_arg(cc) + " --target=" + lv.ClangTargetFor(triple) +
         " -ffreestanding -fno-builtin -fno-stack-protector -fno-pic -fno-pie -O2" + lv.BareCModel(
             triple
-        ) + " -c " + shell_arg(src) + " -o " +
+        ) + (str.Contains(triple, "esp32c3") ? " -DSALAM_BOARD_ESP32C3" : "") + " -c " + shell_arg(src) + " -o " +
         shell_arg(obj)
     lg.Log(lgr, lg.PH_DRIVER, lg.LOG_INFO, "compiling bare-metal runtime: " + cmd)
     if os.Run(cmd) != 0:
@@ -98,6 +98,34 @@ func build_freestanding_runtime(lgr: lg.Logger, triple: str, out_obj &: str): bo
             lg.LOG_ERROR,
             i18.Tr("freestanding build: cannot compile the bare-metal runtime")
         )
+        ret false
+    end
+    out_obj = obj
+    ret true
+end
+
+func esp32c3_board_dir(): str:
+    src := freestanding_runtime_source()
+    if str.Len(src) == 0:
+        ret ""
+    end
+    ret pth.PathJoin(pth.PathJoin(pth.PathDir(src), "boards"), "esp32c3")
+end
+
+func build_esp32c3_boot(lgr: lg.Logger, triple: str, dir: str, out_obj &: str): bool:
+    mut cc := "clang"
+    mut resolved := ""
+    if sm.FindBundledTool("clang", resolved):
+        cc = resolved
+    else sm.FindPathTool("clang", resolved):
+        cc = resolved
+    end
+    obj := scratch_dir() + "/salam-esp32c3-boot.o"
+    cmd := shell_arg(cc) + " --target=" + lv.ClangTargetFor(triple) + lv.BareCModel(triple) +
+        " -Wno-unused-command-line-argument -c " + shell_arg(pth.PathJoin(dir, "boot.s")) + " -o " + shell_arg(obj)
+    lg.Log(lgr, lg.PH_DRIVER, lg.LOG_INFO, "assembling the ESP32-C3 boot code: " + cmd)
+    if os.Run(cmd) != 0:
+        lg.Log(lgr, lg.PH_DRIVER, lg.LOG_ERROR, "cannot assemble the ESP32-C3 boot code")
         ret false
     end
     out_obj = obj
@@ -325,6 +353,7 @@ pub func Llvm(opt &: Dr): int:
     end
     if opt.command == CMD_LLVM:
         warn_hosted_entry(opt)
+        warn_hosted_image_base(opt)
     end
     if opt.inputs.Len() > 1 and not extra_inputs_included(opt):
         quiet := str.Equals(opt.backend, "auto") and str.Len(opt.llvm_target) == 0
@@ -340,16 +369,25 @@ pub func Llvm(opt &: Dr): int:
     end
     if str.Equals(opt.backend, "native") and target_is_freestanding(
         opt.llvm_target
-    ) and (str.Len(opt.entry_symbol) > 0 or str.Len(opt.linker_script) > 0):
+    ) and not native_none_target(opt.llvm_target):
         lg.Log(
             lgr,
             lg.PH_DRIVER,
             lg.LOG_ERROR,
-            i18.Tr(
-                "the native backend does not support --entry or --linker-script; use --backend=llvm"
-            )
+            "the native backend builds freestanding programs only for x86_64, i686, aarch64, riscv64 and riscv32 *-none targets; use --backend=llvm"
         )
         ret 1
+    end
+    if str.Len(opt.image_base) > 0:
+        if not native_image_base_ok(opt.image_base):
+            lg.Log(
+                lgr,
+                lg.PH_DRIVER,
+                lg.LOG_ERROR,
+                "invalid --image-base value '" + opt.image_base + "' (want a number such as 0x100000)"
+            )
+            ret 1
+        end
     end
     mut sf := src.New()
     _pt_src := pf.Begin(pf.TP_SOURCE, opt.input)
@@ -479,6 +517,7 @@ pub func Llvm(opt &: Dr): int:
     o.lib_paths = opt.lib_paths
     o.entry_symbol = opt.entry_symbol
     o.linker_script = opt.linker_script
+    o.image_base = opt.image_base
     if str.Len(o.linker_script) > 0 and not pth.PathIsAbs(o.linker_script):
         o.linker_script = pth.PathJoin(os.Cwd(), o.linker_script)
     end
@@ -602,6 +641,22 @@ pub func Llvm(opt &: Dr): int:
             ret 2
         end
         o.extra_objects.Push(rtobj)
+        if str.Contains(opt.llvm_target, "esp32c3"):
+            bdir := esp32c3_board_dir()
+            if str.Len(bdir) > 0 and str.Len(opt.linker_script) == 0:
+                o.linker_script = pth.PathJoin(bdir, "linker.ld")
+                mut bootobj := ""
+                if not build_esp32c3_boot(lgr, opt.llvm_target, bdir, bootobj):
+                    sm.Free(s)
+                    at.FreeAst(a)
+                    ret 2
+                end
+                o.extra_objects.Push(bootobj)
+                if str.Len(o.entry_symbol) == 0:
+                    o.entry_symbol = "_start"
+                end
+            end
+        end
     end
 
     o.mark_units = not is_lib and unit_cache_applies(opt, o)

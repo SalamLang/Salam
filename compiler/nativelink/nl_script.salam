@@ -1,0 +1,622 @@
+package nativelink
+
+const LS_SEC := 1
+const LS_END := 2
+const LS_DOT := 3
+const LS_SYM := 4
+const LS_IN := 5
+
+pub struct Ls:
+    pub tok: Vector<str> = Vector {}
+    pub tline: Vector<int> = Vector {}
+    pub k: Vector<int> = Vector {}
+    pub name: Vector<str> = Vector {}
+    pub ea: Vector<int> = Vector {}
+    pub eb: Vector<int> = Vector {}
+    pub flag: Vector<bool> = Vector {}
+    pub keep: Vector<bool> = Vector {}
+    pub p0: Vector<int> = Vector {}
+    pub pn: Vector<int> = Vector {}
+    pub pats: Vector<str> = Vector {}
+    pub entry: str = ""
+    pub claim: Vector<int> = Vector {}
+    pub placed: Vector<bool> = Vector {}
+    pub oidx: Vector<int> = Vector {}
+    pub sname: Vector<str> = Vector {}
+    pub sym_name: Vector<str> = Vector {}
+    pub sym_val: Vector<i64> = Vector {}
+    pub fo_name: Vector<str> = Vector {}
+    pub fo_addr: Vector<i64> = Vector {}
+    pub fo_size: Vector<i64> = Vector {}
+    pub fo_flags: Vector<i64> = Vector {}
+    pub fo_nobits: Vector<bool> = Vector {}
+    pub fo_align: Vector<i64> = Vector {}
+    pub fo_off: Vector<i64> = Vector {}
+    pub fo_seg: Vector<int> = Vector {}
+    pub sg_off: Vector<i64> = Vector {}
+    pub sg_addr: Vector<i64> = Vector {}
+    pub sg_fsz: Vector<i64> = Vector {}
+    pub sg_msz: Vector<i64> = Vector {}
+    pub sg_flags: Vector<int> = Vector {}
+end
+
+func ls_word_char(c: int): bool:
+    ret (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95 or
+        c == 46 or c == 36 or c == 42 or c == 63 or c == 47 or c == 92 or c == 45 or c == 91 or
+        c == 93 or c == 94 or c == 126 or c == 64 or c == 33
+end
+
+func ls_slice(p: u8*, s: i64, n: i64): str:
+    mut b := str.NewBuilder()
+    mut i := 0 as i64
+    until i < n:
+        str.BufAppendChar(b, p[s + i] as int)
+        i++
+    end
+    r := str.BufStr(b)
+    str.BufFree(b)
+    ret r
+end
+
+func ls_first(t: str): int:
+    if str.Len(t) == 0:
+        ret 0
+    end
+    ret (((t as void*) as u8*)[0]) as int
+end
+
+func ls_err(l &: Nl, line: int, msg: str):
+    nl_fail(l, l.script + ":" + str.FromInt(line as i64) + ": " + msg)
+end
+
+func ls_tokenize(l &: Nl, p: u8*, n: i64):
+    mut i := 0 as i64
+    mut line := 1
+    until i < n and l.ok:
+        c := p[i] as int
+        if c == 10:
+            line++
+            i++
+            continue
+        end
+        if c == 32 or c == 9 or c == 13:
+            i++
+            continue
+        end
+        if c == 47 and i + (1 as i64) < n and (p[i + (1 as i64)] as int) == 42:
+            i += (2 as i64)
+            until i + (1 as i64) < n and not ((p[i] as int) == 42 and (p[i + (1 as i64)] as int) == 47):
+                if (p[i] as int) == 10:
+                    line++
+                end
+                i++
+            end
+            if i + (1 as i64) >= n:
+                ls_err(l, line, "unterminated comment")
+                ret
+            end
+            i += (2 as i64)
+            continue
+        end
+        if ls_word_char(c):
+            s := i
+            until i < n and ls_word_char(p[i] as int):
+                i++
+            end
+            l.ls.tok.Push(ls_slice(p, s, i - s))
+            l.ls.tline.Push(line)
+            continue
+        end
+        l.ls.tok.Push(ls_slice(p, i, 1 as i64))
+        l.ls.tline.Push(line)
+        i++
+    end
+end
+
+func ls_tk(l &: Nl, i: int): str:
+    if i < 0 or i >= l.ls.tok.Len():
+        ret ""
+    end
+    ret l.ls.tok[i]
+end
+
+func ls_line(l &: Nl, i: int): int:
+    if l.ls.tline.Len() == 0:
+        ret 0
+    end
+    if i >= l.ls.tline.Len():
+        ret l.ls.tline[l.ls.tline.Len() - 1]
+    end
+    ret l.ls.tline[i]
+end
+
+func ls_expect(l &: Nl, p &: int, want: str):
+    if not l.ok:
+        ret
+    end
+    if not str.Equals(ls_tk(l, p), want):
+        got := ls_tk(l, p)
+        ls_err(
+            l,
+            ls_line(l, p),
+            "expected '" + want + "' but found " + (str.Len(got) == 0 ? "the end of the script" : "'" + got + "'")
+        )
+        ret
+    end
+    p++
+end
+
+func ls_skip_expr(l &: Nl, p &: int):
+    mut depth := 0
+    until p < l.ls.tok.Len() and l.ok:
+        t := l.ls.tok[p]
+        if str.Equals(t, "("):
+            depth++
+        else str.Equals(t, ")"):
+            if depth == 0:
+                break
+            end
+            depth--
+        else depth == 0 and (str.Equals(t, ";") or str.Equals(t, ",") or str.Equals(t, "{") or str.Equals(t, "}")):
+            break
+        end
+        p++
+    end
+end
+
+func ls_push(l &: Nl, kind: int, name: str, ea: int, eb: int, flag: bool, keep: bool, p0: int, pn: int):
+    l.ls.k.Push(kind)
+    l.ls.name.Push(name)
+    l.ls.ea.Push(ea)
+    l.ls.eb.Push(eb)
+    l.ls.flag.Push(flag)
+    l.ls.keep.Push(keep)
+    l.ls.p0.Push(p0)
+    l.ls.pn.Push(pn)
+end
+
+func ls_directive(t: str): bool:
+    ret str.Equals(t, "BYTE") or str.Equals(t, "SHORT") or str.Equals(t, "LONG") or
+        str.Equals(t, "QUAD") or str.Equals(t, "SQUAD") or str.Equals(t, "FILL") or
+        str.Equals(t, "ASSERT") or str.Equals(t, "SORT") or str.Equals(t, "SORT_BY_NAME") or
+        str.Equals(t, "SORT_BY_ALIGNMENT") or str.Equals(t, "SORT_NONE") or
+        str.Equals(t, "EXCLUDE_FILE") or str.Equals(t, "INCLUDE") or
+        str.Equals(t, "CONSTRUCTORS") or str.Equals(t, "AT") or str.Equals(t, "SUBALIGN") or
+        str.Equals(t, "EXTERN") or str.Equals(t, "INPUT") or str.Equals(t, "GROUP") or
+        str.Equals(t, "MEMORY") or str.Equals(t, "PHDRS") or str.Equals(t, "OVERLAY") or
+        str.Equals(t, "VERSION") or str.Equals(t, "NOCROSSREFS") or str.Equals(t, "SEARCH_DIR") or
+        str.Equals(t, "OUTPUT") or str.Equals(t, "STARTUP") or str.Equals(t, "TARGET") or
+        str.Equals(t, "HIDDEN") or str.Equals(t, "REGION_ALIAS") or str.Equals(t, "LD_FEATURE")
+end
+
+func ls_unsupported(l &: Nl, p: int, what: str):
+    ls_err(l, ls_line(l, p), "unsupported linker script construct '" + what + "'")
+end
+
+func ls_assign(l &: Nl, p &: int, provide: bool):
+    name := ls_tk(l, p)
+    p++
+    ls_expect(l, p, "=")
+    ea := p
+    ls_skip_expr(l, p)
+    if not l.ok:
+        ret
+    end
+    if p == ea:
+        ls_err(l, ls_line(l, p), "empty expression for '" + name + "'")
+        ret
+    end
+    ls_push(l, LS_SYM, name, ea, p, provide, false, 0, 0)
+end
+
+func ls_input(l &: Nl, p &: int, secname: str):
+    mut keep := false
+    if str.Equals(ls_tk(l, p), "KEEP"):
+        keep = true
+        p++
+        ls_expect(l, p, "(")
+    end
+    fp := ls_tk(l, p)
+    if not str.Equals(fp, "*"):
+        if ls_directive(fp) or not str.Equals(ls_tk(l, p + 1), "("):
+            ls_unsupported(l, p, fp)
+        else:
+            ls_err(l, ls_line(l, p), "unsupported file name pattern '" + fp + "'; only '*' is supported")
+        end
+        ret
+    end
+    p++
+    ls_expect(l, p, "(")
+    if not l.ok:
+        ret
+    end
+    p0 := l.ls.pats.Len()
+    until l.ok and not str.Equals(ls_tk(l, p), ")"):
+        t := ls_tk(l, p)
+        if str.Len(t) == 0:
+            ls_err(l, ls_line(l, p), "expected ')' but found the end of the script")
+            ret
+        end
+        if ls_directive(t) or str.Equals(ls_tk(l, p + 1), "("):
+            ls_unsupported(l, p, t)
+            ret
+        end
+        if str.Contains(t, "["):
+            ls_err(l, ls_line(l, p), "unsupported '[' in the pattern '" + t + "'")
+            ret
+        end
+        if not ls_word_char(ls_first(t)):
+            ls_err(l, ls_line(l, p), "unexpected '" + t + "' in an input section pattern")
+            ret
+        end
+        l.ls.pats.Push(t)
+        p++
+    end
+    p++
+    if keep:
+        ls_expect(l, p, ")")
+    end
+    if str.Equals(ls_tk(l, p), ";"):
+        p++
+    end
+    ls_push(l, LS_IN, secname, 0, 0, false, keep, p0, l.ls.pats.Len() - p0)
+end
+
+func ls_item(l &: Nl, p &: int, in_sec: bool, secname: str):
+    w := ls_tk(l, p)
+    if str.Equals(w, "."):
+        if not str.Equals(ls_tk(l, p + 1), "="):
+            ls_err(l, ls_line(l, p), "only '. = expression;' is supported for the location counter")
+            ret
+        end
+        p += 2
+        ea := p
+        ls_skip_expr(l, p)
+        ls_push(l, LS_DOT, "", ea, p, false, false, 0, 0)
+        ls_expect(l, p, ";")
+    else str.Equals(w, "PROVIDE") or str.Equals(w, "PROVIDE_HIDDEN"):
+        p++
+        ls_expect(l, p, "(")
+        ls_assign(l, p, true)
+        ls_expect(l, p, ")")
+        if str.Equals(ls_tk(l, p), ";"):
+            p++
+        end
+    else str.Equals(ls_tk(l, p + 1), "="):
+        ls_assign(l, p, false)
+        ls_expect(l, p, ";")
+    else in_sec:
+        ls_input(l, p, secname)
+    else:
+        ls_outsec(l, p)
+    end
+end
+
+func ls_outsec(l &: Nl, p &: int):
+    name := ls_tk(l, p)
+    if str.Len(name) == 0 or ls_directive(name) or not ls_word_char(ls_first(name)):
+        ls_unsupported(l, p, str.Len(name) == 0 ? "end of script" : name)
+        ret
+    end
+    p++
+    mut noload := false
+    if str.Equals(ls_tk(l, p), "("):
+        if str.Equals(ls_tk(l, p + 1), "NOLOAD") and str.Equals(ls_tk(l, p + 2), ")"):
+            noload = true
+            p += 3
+        else:
+            ls_unsupported(l, p + 1, "(" + ls_tk(l, p + 1) + ")")
+            ret
+        end
+    end
+    if not str.Equals(ls_tk(l, p), ":"):
+        ls_err(l, ls_line(l, p), "unsupported linker script construct '" + ls_tk(l, p) + "' after the output section name " + name + " (only 'name [(NOLOAD)] : [ALIGN(x)] {' is supported)")
+        ret
+    end
+    p++
+    mut ea := -1
+    mut eb := -1
+    if str.Equals(ls_tk(l, p), "ALIGN"):
+        p++
+        ls_expect(l, p, "(")
+        ea = p
+        ls_skip_expr(l, p)
+        eb = p
+        ls_expect(l, p, ")")
+    end
+    if not l.ok:
+        ret
+    end
+    if not str.Equals(ls_tk(l, p), "{"):
+        ls_err(l, ls_line(l, p), "unsupported linker script construct '" + ls_tk(l, p) + "' in the header of " + name)
+        ret
+    end
+    p++
+    ls_push(l, LS_SEC, name, ea, eb, noload, false, 0, 0)
+    until l.ok and not str.Equals(ls_tk(l, p), "}"):
+        if p >= l.ls.tok.Len():
+            ls_err(l, ls_line(l, p), "missing '}' for " + name)
+            ret
+        end
+        ls_item(l, p, true, name)
+    end
+    ls_expect(l, p, "}")
+    ls_push(l, LS_END, name, 0, 0, false, false, 0, 0)
+    t := ls_tk(l, p)
+    if str.Equals(t, ">") or str.Equals(t, ":") or str.Equals(t, "=") or str.Equals(t, "AT"):
+        ls_unsupported(l, p, t + " after the output section " + name)
+    end
+end
+
+func ls_parse(l &: Nl):
+    mut p := 0
+    until p < l.ls.tok.Len() and l.ok:
+        w := l.ls.tok[p]
+        if str.Equals(w, "ENTRY"):
+            p++
+            ls_expect(l, p, "(")
+            l.ls.entry = ls_tk(l, p)
+            p++
+            ls_expect(l, p, ")")
+            if str.Equals(ls_tk(l, p), ";"):
+                p++
+            end
+        else str.Equals(w, "OUTPUT_FORMAT") or str.Equals(w, "OUTPUT_ARCH"):
+            p++
+            ls_expect(l, p, "(")
+            until l.ok and not str.Equals(ls_tk(l, p), ")"):
+                if p >= l.ls.tok.Len():
+                    ls_err(l, ls_line(l, p), "expected ')' but found the end of the script")
+                    ret
+                end
+                p++
+            end
+            p++
+        else str.Equals(w, "SECTIONS"):
+            p++
+            ls_expect(l, p, "{")
+            until l.ok and not str.Equals(ls_tk(l, p), "}"):
+                if p >= l.ls.tok.Len():
+                    ls_err(l, ls_line(l, p), "missing '}' for SECTIONS")
+                    ret
+                end
+                ls_item(l, p, false, "")
+            end
+            ls_expect(l, p, "}")
+        else str.Equals(ls_tk(l, p + 1), "="):
+            ls_assign(l, p, false)
+            ls_expect(l, p, ";")
+        else:
+            ls_unsupported(l, p, w)
+        end
+    end
+end
+
+func ls_num(t: str, ok &: bool): i64:
+    n := str.Len(t)
+    p := (t as void*) as u8*
+    ok = false
+    if n == 0 or (p[0] as int) < 48 or (p[0] as int) > 57:
+        ret 0
+    end
+    mut i := 0
+    mut v := 0 as i64
+    mut base := 10 as i64
+    if n > 2 and (p[0] as int) == 48 and ((p[1] as int) == 120 or (p[1] as int) == 88):
+        base = 16 as i64
+        i = 2
+    end
+    mut ndig := 0
+    until i < n:
+        c := p[i] as int
+        mut d := -1
+        if c >= 48 and c <= 57:
+            d = c - 48
+        else base == (16 as i64) and c >= 97 and c <= 102:
+            d = c - 87
+        else base == (16 as i64) and c >= 65 and c <= 70:
+            d = c - 55
+        end
+        if d < 0:
+            break
+        end
+        v = v * base + (d as i64)
+        ndig++
+        i++
+    end
+    if ndig == 0:
+        ret 0
+    end
+    if i < n:
+        c2 := p[i] as int
+        if i == n - 1 and (c2 == 75 or c2 == 107):
+            v *= (1024 as i64)
+            i++
+        else i == n - 1 and (c2 == 77 or c2 == 109):
+            v *= (1048576 as i64)
+            i++
+        end
+    end
+    ok = i == n
+    ret v
+end
+
+func ls_lookup(l &: Nl, name: str, found &: bool): i64:
+    mut i := l.ls.sym_name.Len() - 1
+    until i >= 0:
+        if str.Equals(l.ls.sym_name[i], name):
+            found = true
+            ret l.ls.sym_val[i]
+        end
+        i--
+    end
+    found = false
+    ret 0
+end
+
+func ls_e4(l &: Nl, p &: int, e: int, dot: i64): i64:
+    if p >= e:
+        ls_err(l, ls_line(l, p), "incomplete expression")
+        ret 0
+    end
+    t := l.ls.tok[p]
+    line := ls_line(l, p)
+    if str.Equals(t, "("):
+        p++
+        v := ls_e1(l, p, e, dot)
+        if not str.Equals(ls_tk(l, p), ")"):
+            ls_err(l, line, "missing ')' in expression")
+            ret 0
+        end
+        p++
+        ret v
+    end
+    if str.Equals(t, "-"):
+        p++
+        ret -ls_e4(l, p, e, dot)
+    end
+    if str.Equals(t, "."):
+        p++
+        ret dot
+    end
+    if str.Equals(t, "ALIGN"):
+        p++
+        if not str.Equals(ls_tk(l, p), "("):
+            ls_err(l, line, "ALIGN needs '('")
+            ret 0
+        end
+        p++
+        x := ls_e1(l, p, e, dot)
+        mut r := align_to(dot, x)
+        if str.Equals(ls_tk(l, p), ","):
+            p++
+            y := ls_e1(l, p, e, dot)
+            r = align_to(x, y)
+        end
+        if not str.Equals(ls_tk(l, p), ")"):
+            ls_err(l, line, "missing ')' after ALIGN")
+            ret 0
+        end
+        p++
+        ret r
+    end
+    mut ok := false
+    v2 := ls_num(t, ok)
+    if ok:
+        p++
+        ret v2
+    end
+    if str.Equals(ls_tk(l, p + 1), "("):
+        ls_err(l, line, "unsupported linker script function '" + t + "' in an expression")
+        ret 0
+    end
+    mut found := false
+    v3 := ls_lookup(l, t, found)
+    if not found:
+        ls_err(
+            l,
+            line,
+            "unsupported symbol '" + t + "' in an expression; only numbers, '.', ALIGN and symbols assigned earlier in the script are supported"
+        )
+        ret 0
+    end
+    p++
+    ret v3
+end
+
+func ls_e3(l &: Nl, p &: int, e: int, dot: i64): i64:
+    mut v := ls_e4(l, p, e, dot)
+    until p < e and l.ok and (str.Equals(l.ls.tok[p], "*") or str.Equals(l.ls.tok[p], "/") or str.Equals(l.ls.tok[p], "%")):
+        op := l.ls.tok[p]
+        p++
+        r := ls_e4(l, p, e, dot)
+        if str.Equals(op, "*"):
+            v *= r
+        else r == (0 as i64):
+            ls_err(l, ls_line(l, p), "division by zero in an expression")
+            ret 0
+        else str.Equals(op, "/"):
+            v /= r
+        else:
+            v %= r
+        end
+    end
+    ret v
+end
+
+func ls_e2(l &: Nl, p &: int, e: int, dot: i64): i64:
+    mut v := ls_e3(l, p, e, dot)
+    until p < e and l.ok and (str.Equals(l.ls.tok[p], "+") or str.Equals(l.ls.tok[p], "-")):
+        op := l.ls.tok[p]
+        p++
+        r := ls_e3(l, p, e, dot)
+        if str.Equals(op, "+"):
+            v += r
+        else:
+            v -= r
+        end
+    end
+    ret v
+end
+
+func ls_e1b(l &: Nl, p &: int, e: int, dot: i64): i64:
+    mut v := ls_e2(l, p, e, dot)
+    until p < e and l.ok and str.Equals(l.ls.tok[p], "&"):
+        p++
+        r := ls_e2(l, p, e, dot)
+        v &= r
+    end
+    ret v
+end
+
+func ls_e1(l &: Nl, p &: int, e: int, dot: i64): i64:
+    mut v := ls_e1b(l, p, e, dot)
+    until p < e and l.ok and str.Equals(l.ls.tok[p], "|"):
+        p++
+        r := ls_e1b(l, p, e, dot)
+        v |= r
+    end
+    ret v
+end
+
+func ls_eval(l &: Nl, a: int, b: int, dot: i64): i64:
+    mut p := a
+    v := ls_e1(l, p, b, dot)
+    if l.ok and p != b:
+        ls_err(l, ls_line(l, p), "unexpected '" + ls_tk(l, p) + "' in an expression")
+    end
+    ret v
+end
+
+func ls_glob_at(p: u8*, pn: int, s: u8*, sn: int): bool:
+    mut i := 0
+    mut j := 0
+    mut star := -1
+    mut mark := 0
+    until j < sn:
+        if i < pn and (p[i] as int) == 42:
+            star = i
+            mark = j
+            i++
+        else i < pn and ((p[i] as int) == 63 or (p[i] as int) == (s[j] as int)):
+            i++
+            j++
+        else star >= 0:
+            i = star + 1
+            mark++
+            j = mark
+        else:
+            ret false
+        end
+    end
+    until i < pn and (p[i] as int) == 42:
+        i++
+    end
+    ret i == pn
+end
+
+func ls_glob(pat: str, s: str): bool:
+    ret ls_glob_at(
+        (pat as void*) as u8*, str.Len(pat), (s as void*) as u8*, str.Len(s)
+    )
+end

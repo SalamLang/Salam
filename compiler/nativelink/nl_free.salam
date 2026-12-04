@@ -1,0 +1,707 @@
+package nativelink
+
+const FL_LB := "{"
+const FL_RB := "}"
+
+func fl_default_script(): str:
+    mut t := "SECTIONS " + FL_LB + "\n"
+    t += ".text : " + FL_LB + " KEEP(*(.text.boot)) *(.text*) " + FL_RB + "\n"
+    t += ".rodata : " + FL_LB + " *(.rodata*) *(.srodata*) " + FL_RB + "\n"
+    t += ".data : " + FL_LB + " *(.data*) PROVIDE(__global_pointer$ = . + 0x800); *(.sdata*) " + FL_RB + "\n"
+    t += ".bss : " + FL_LB + " . = ALIGN(8); PROVIDE(__bss_start = .); *(.sbss*) *(COMMON) *(.bss*) "
+    t += ". = ALIGN(8); PROVIDE(__bss_end = .); " + FL_RB + "\n"
+    t += "PROVIDE(_end = .);\n"
+    t += "/DISCARD/ : " + FL_LB + " *(.comment) *(.note*) *(.eh_frame*) *(.riscv.attributes) *(.ARM.attributes) "
+    t += FL_RB + "\n" + FL_RB + "\n"
+    ret t
+end
+
+func fl_default_base(l &: Nl): i64:
+    if l.free_base >= (0 as i64):
+        ret l.free_base
+    end
+    if l.mach == EM_RISCV:
+        ret 0x80000000
+    end
+    if l.mach == EM_AARCH64:
+        ret 0x40000000
+    end
+    ret 0x100000
+end
+
+func fl_order(l &: Nl): Vector<int>:
+    mut out := Vector {} as Vector<int>
+    n0 := l.sp_first.Len()
+    repeat n0 in s0:
+        if l.sp_first[s0] >= 0:
+            repeat l.sp_count[s0] in k:
+                out.Push(l.pc_sec[l.sp_first[s0] + k])
+            end
+        else:
+            out.Push(s0)
+        end
+    end
+    ret out
+end
+
+func fl_is_discard(l &: Nl, st: int): bool:
+    ret str.Equals(l.ls.name[st], "/DISCARD/")
+end
+
+func fl_pat_hit(l &: Nl, st: int, nm: str): bool:
+    p0 := l.ls.p0[st]
+    repeat l.ls.pn[st] in i:
+        if ls_glob(l.ls.pats[p0 + i], nm):
+            ret true
+        end
+    end
+    ret false
+end
+
+func fl_has_common(l &: Nl, st: int): bool:
+    p0 := l.ls.p0[st]
+    repeat l.ls.pn[st] in i:
+        if str.Equals(l.ls.pats[p0 + i], "COMMON"):
+            ret true
+        end
+    end
+    ret false
+end
+
+func fl_load_script(l &: Nl):
+    if str.Len(l.script) > 0:
+        f := read_file(l, l.script)
+        if f < 0:
+            ret
+        end
+        ls_tokenize(l, fptr(l, f), l.f_size[f])
+    else:
+        text := fl_default_script()
+        l.script = "the default freestanding script"
+        ls_tokenize(l, (text as void*) as u8*, str.Len(text) as i64)
+    end
+    if not l.ok:
+        ret
+    end
+    ls_parse(l)
+    if l.ok and not l.entry_set and str.Len(l.ls.entry) > 0:
+        l.entry_name = l.ls.entry
+    end
+end
+
+func fl_claim(l &: Nl, order &: Vector<int>):
+    repeat l.s_obj.Len() in s:
+        l.ls.claim.Push(-1)
+        l.ls.placed.Push(false)
+        l.ls.oidx.Push(-1)
+        l.ls.sname.Push(name_of(l, l.s_name[s]))
+    end
+    repeat l.ls.k.Len() in i:
+        if l.ls.k[i] != LS_IN:
+            continue
+        end
+        repeat order.Len() in j:
+            s2 := order[j]
+            if l.ls.claim[s2] >= 0 or l.s_oc[s2] == OC_NONE or l.s_drop[s2]:
+                continue
+            end
+            if fl_pat_hit(l, i, l.ls.sname[s2]):
+                l.ls.claim[s2] = i
+            end
+        end
+    end
+end
+
+func fl_mark(l &: Nl):
+    mut wl := Vector {} as Vector<int>
+    eg := glob_find(l, l.entry_name)
+    if eg >= 0 and l.g_state[eg] == SY_DEF and l.g_sec[eg] >= 0:
+        wl.Push(l.g_sec[eg])
+    end
+    repeat l.s_obj.Len() in s:
+        st := l.ls.claim[s]
+        if st >= 0 and l.ls.keep[st] and not fl_is_discard(l, st):
+            wl.Push(s)
+        end
+    end
+    live_drain(l, wl)
+    wl.Free()
+end
+
+func fl_check_live(l &: Nl):
+    repeat l.s_obj.Len() in s:
+        if not l.s_live[s]:
+            continue
+        end
+        who := "section '" + l.ls.sname[s] + "' of " + l.o_label[l.s_obj[s]]
+        c := l.s_oc[s]
+        if c == OC_TDATA or c == OC_TBSS:
+            nl_fail(l, who + " is thread-local, which a freestanding link does not support")
+            ret
+        end
+        st := l.ls.claim[s]
+        if st < 0:
+            nl_fail(
+                l,
+                who + " is not matched by any pattern in " + l.script +
+                    "; add it to an output section or to /DISCARD/"
+            )
+            ret
+        end
+        if fl_is_discard(l, st):
+            nl_fail(l, who + " is needed by the program but " + l.script + " discards it")
+            ret
+        end
+        r0 := l.s_rel0[s]
+        repeat l.s_nrel[s] in k:
+            ty := l.r_type[r0 + k]
+            if l.mach == EM_386 and (ty == 9 or ty == 10):
+                nl_fail(l, who + " uses a GOT-relative relocation, which a freestanding link does not support")
+                ret
+            end
+        end
+    end
+    got_needed(l)
+    if l.ok and l.got_sym.Len() > 0:
+        nl_fail(l, "the program needs a global offset table, which a freestanding link does not support; build without position-independent code")
+    end
+end
+
+func fl_defsym(l &: Nl, name: str, val: i64, provide: bool):
+    g0 := glob_find(l, name)
+    if provide:
+        if g0 < 0 or l.g_state[g0] != SY_UNDEF:
+            ret
+        end
+        l.ls.sym_name.Push(name)
+        l.ls.sym_val.Push(val)
+    else:
+        if g0 >= 0 and l.g_state[g0] == SY_DEF:
+            nl_fail(l, "the symbol '" + name + "' is defined by an object and by " + l.script)
+            ret
+        end
+        l.ls.sym_name.Push(name)
+        l.ls.sym_val.Push(val)
+    end
+    g := glob_of(l, name_id(l, name))
+    l.g_state[g] = SY_ABS
+    l.g_sec[g] = SYN_SCRIPT
+    l.g_val[g] = val
+end
+
+func fl_maxalign(l &: Nl, order &: Vector<int>, i: int): i64:
+    mut m := 1 as i64
+    mut j := i + 1
+    until j < l.ls.k.Len() and l.ls.k[j] != LS_END:
+        if l.ls.k[j] == LS_IN:
+            repeat order.Len() in x:
+                s := order[x]
+                if l.ls.claim[s] == j and l.s_live[s] and l.s_align[s] > m:
+                    m = l.s_align[s]
+                end
+            end
+        end
+        j++
+    end
+    ret m
+end
+
+func fl_limit(l &: Nl, dot: i64):
+    if l.elf32 and dot > (0xFFFFFFFF as i64):
+        nl_fail(l, l.script + ": the address 0x" + str.FromInt(dot) + " does not fit in a 32-bit image")
+    end
+end
+
+func fl_pow2(v: i64): bool:
+    ret v > (0 as i64) and (v & (v - (1 as i64))) == (0 as i64)
+end
+
+func fl_walk(l &: Nl, order &: Vector<int>):
+    mut dot := fl_default_base(l)
+    mut in_disc := false
+    mut cur_start := 0 as i64
+    mut cur_fl := 0 as i64
+    mut cur_al := 1 as i64
+    mut has_file := false
+    mut nplaced := 0
+    mut noload := false
+    repeat l.ls.k.Len() in i:
+        if not l.ok:
+            ret
+        end
+        kd := l.ls.k[i]
+        if kd == LS_SEC:
+            if str.Equals(l.ls.name[i], "/DISCARD/"):
+                in_disc = true
+                continue
+            end
+            mut mal := fl_maxalign(l, order, i)
+            if l.ls.ea[i] >= 0:
+                av := ls_eval(l, l.ls.ea[i], l.ls.eb[i], dot)
+                if l.ok and not fl_pow2(av):
+                    nl_fail(l, l.script + ": the ALIGN of " + l.ls.name[i] + " must be a power of two")
+                    ret
+                end
+                if av > mal:
+                    mal = av
+                end
+            end
+            dot = align_to(dot, mal)
+            fl_limit(l, dot)
+            cur_start = dot
+            cur_fl = 2 as i64
+            cur_al = mal
+            has_file = false
+            nplaced = 0
+            noload = l.ls.flag[i]
+        else kd == LS_END:
+            if in_disc:
+                in_disc = false
+                continue
+            end
+            if nplaced > 0 or (noload and dot > cur_start):
+                if noload and has_file:
+                    nl_fail(l, "the NOLOAD section " + l.ls.name[i] + " in " + l.script + " contains initialized data")
+                    ret
+                end
+                if nplaced == 0:
+                    cur_fl |= (1 as i64)
+                end
+                l.ls.fo_name.Push(l.ls.name[i])
+                l.ls.fo_addr.Push(cur_start)
+                l.ls.fo_size.Push(dot - cur_start)
+                l.ls.fo_flags.Push(cur_fl)
+                l.ls.fo_nobits.Push(noload or not has_file)
+                l.ls.fo_align.Push(cur_al)
+            end
+        else kd == LS_DOT:
+            if in_disc:
+                continue
+            end
+            v := ls_eval(l, l.ls.ea[i], l.ls.eb[i], dot)
+            if l.ok and v < dot:
+                nl_fail(l, l.script + ": the location counter cannot move backwards")
+                ret
+            end
+            fl_limit(l, v)
+            dot = v
+        else kd == LS_SYM:
+            v2 := ls_eval(l, l.ls.ea[i], l.ls.eb[i], dot)
+            if l.ok:
+                fl_defsym(l, l.ls.name[i], v2, l.ls.flag[i])
+            end
+        else:
+            if in_disc:
+                continue
+            end
+            repeat order.Len() in j:
+                s := order[j]
+                if l.ls.claim[s] != i or not l.s_live[s]:
+                    continue
+                end
+                dot = align_to(dot, l.s_align[s])
+                l.s_addr[s] = dot
+                l.ls.placed[s] = true
+                l.ls.oidx[s] = l.ls.fo_name.Len()
+                fl := l.s_flags[s]
+                if (fl & (1 as i64)) != (0 as i64):
+                    cur_fl |= (1 as i64)
+                end
+                if (fl & (4 as i64)) != (0 as i64):
+                    cur_fl |= (4 as i64)
+                end
+                if l.s_type[s] == 8:
+                    l.s_fpos[s] = -1 as i64
+                else:
+                    l.s_fpos[s] = 0 as i64
+                    has_file = true
+                end
+                if l.s_align[s] > cur_al:
+                    cur_al = l.s_align[s]
+                end
+                dot += l.s_size[s]
+                fl_limit(l, dot)
+                nplaced++
+            end
+            if fl_has_common(l, i):
+                repeat l.g_name.Len() in g:
+                    sz := l.g_common[g]
+                    if l.g_state[g] != SY_UNDEF or sz <= (0 as i64):
+                        continue
+                    end
+                    mut al := 1 as i64
+                    until al < sz and al < (16 as i64):
+                        al *= (2 as i64)
+                    end
+                    if l.g_calign[g] > al:
+                        al = l.g_calign[g]
+                    end
+                    dot = align_to(dot, al)
+                    l.g_state[g] = SY_ABS
+                    l.g_sec[g] = SYN_SCRIPT
+                    l.g_val[g] = dot
+                    dot += sz
+                    fl_limit(l, dot)
+                    cur_fl |= (1 as i64)
+                    if al > cur_al:
+                        cur_al = al
+                    end
+                    nplaced++
+                end
+            end
+        end
+    end
+end
+
+func fl_layout(l &: Nl):
+    nfo := l.ls.fo_name.Len()
+    pg := nl_page(l) as i64
+    mut prev_nob := false
+    mut prev_end := 0 as i64
+    repeat nfo in o:
+        fl := l.ls.fo_flags[o]
+        pf := 4 + ((fl & (1 as i64)) != (0 as i64) ? 2 : 0) + ((fl & (4 as i64)) != (0 as i64) ? 1 : 0)
+        nob := l.ls.fo_nobits[o]
+        nsg := l.ls.sg_flags.Len()
+        gap := nsg == 0 ? (0 as i64) : l.ls.fo_addr[o] - prev_end
+        if nsg == 0 or l.ls.sg_flags[nsg - 1] != pf or (prev_nob and not nob) or gap > (0x100000 as i64):
+            l.ls.sg_flags.Push(pf)
+            l.ls.sg_off.Push(0 as i64)
+            l.ls.sg_addr.Push(0 as i64)
+            l.ls.sg_fsz.Push(0 as i64)
+            l.ls.sg_msz.Push(0 as i64)
+        end
+        l.ls.fo_seg.Push(l.ls.sg_flags.Len() - 1)
+        prev_nob = nob
+        prev_end = l.ls.fo_addr[o] + l.ls.fo_size[o]
+    end
+    nseg := l.ls.sg_flags.Len()
+    l.nphdr = nseg
+    mut f := (l.elf32 ? 52 + 32 * nseg : 64 + 56 * nseg) as i64
+    mut cur := -1
+    repeat nfo in o2:
+        sg := l.ls.fo_seg[o2]
+        if sg != cur:
+            cur = sg
+            a := l.ls.fo_addr[o2]
+            mut d := (a - f) % pg
+            if d < (0 as i64):
+                d += pg
+            end
+            l.ls.sg_off[sg] = f + d
+            l.ls.sg_addr[sg] = a
+        end
+        off := l.ls.sg_off[sg] + (l.ls.fo_addr[o2] - l.ls.sg_addr[sg])
+        l.ls.fo_off.Push(off)
+        l.ls.sg_msz[sg] = l.ls.fo_addr[o2] + l.ls.fo_size[o2] - l.ls.sg_addr[sg]
+        if not l.ls.fo_nobits[o2]:
+            f = off + l.ls.fo_size[o2]
+            l.ls.sg_fsz[sg] = f - l.ls.sg_off[sg]
+        end
+    end
+    l.file_size = f
+    fl_limit(l, f)
+    repeat l.s_obj.Len() in s:
+        if l.ls.placed[s] and l.s_fpos[s] >= (0 as i64):
+            o3 := l.ls.oidx[s]
+            l.s_fpos[s] = l.ls.fo_off[o3] + (l.s_addr[s] - l.ls.fo_addr[o3])
+        end
+    end
+end
+
+func fl_sym_name(l &: Nl, os: int): int:
+    if l.os_name[os] >= 0:
+        ret l.os_name[os]
+    end
+    g := l.os_glob[os]
+    if g >= 0:
+        ret l.g_name[g]
+    end
+    ret -1
+end
+
+func fl_sym_entry(l &: Nl, os: int): bool:
+    if fl_sym_name(l, os) < 0:
+        ret false
+    end
+    s := l.os_sec[os]
+    if s < 0 or not l.ls.placed[s]:
+        ret false
+    end
+    g := l.os_glob[os]
+    if g >= 0:
+        ret l.g_state[g] == SY_DEF and l.g_sec[g] == s
+    end
+    ret true
+end
+
+func fl_tail(l &: Nl, tail &: Vector<u8>, shoff &: i64, shnum &: int, shstr &: int):
+    g_nl32 = l.elf32
+    psz := l.elf32 ? 4 : 8
+    mut sh := Vector {} as Vector<u8>
+    mut sh_names := Vector {} as Vector<u8>
+    sh_names.Push(0 as u8)
+    shdr(sh, 0 as i64, 0, 0, 0 as i64, 0 as i64, 0 as i64, 0, 0, 0 as i64, 0 as i64)
+    mut n := 1
+    repeat l.ls.fo_name.Len() in o:
+        nm := tb_cstr(sh_names, l.ls.fo_name[o])
+        shdr(
+            sh,
+            nm,
+            l.ls.fo_nobits[o] ? 8 : 1,
+            l.ls.fo_flags[o] as int,
+            l.ls.fo_addr[o],
+            l.ls.fo_off[o],
+            l.ls.fo_size[o],
+            0,
+            0,
+            l.ls.fo_align[o],
+            0 as i64
+        )
+        n++
+    end
+    base := l.file_size
+    mut syms := Vector {} as Vector<u8>
+    mut strs := Vector {} as Vector<u8>
+    strs.Push(0 as u8)
+    repeat (l.elf32 ? 16 : 24):
+        syms.Push(0 as u8)
+    end
+    mut nlocal := 1
+    repeat 2 in pass:
+        repeat l.os_sec.Len() in os:
+            if not fl_sym_entry(l, os):
+                continue
+            end
+            bind := l.os_type[os] >> 4
+            if (pass == 0) != (bind == 0):
+                continue
+            end
+            s := l.os_sec[os]
+            shndx := (l.ls.oidx[s] + 1) as i64
+            tb_le(syms, tb_name(l, strs, fl_sym_name(l, os)), 4)
+            if l.elf32:
+                tb_le(syms, sym_addr(l, os), 4)
+                tb_le(syms, l.os_size[os], 4)
+                syms.Push(l.os_type[os] as u8)
+                syms.Push(0 as u8)
+                tb_le(syms, shndx, 2)
+            else:
+                syms.Push(l.os_type[os] as u8)
+                syms.Push(0 as u8)
+                tb_le(syms, shndx, 2)
+                tb_le(syms, sym_addr(l, os), 8)
+                tb_le(syms, l.os_size[os], 8)
+            end
+            if pass == 0:
+                nlocal++
+            end
+        end
+        if pass == 1:
+            repeat l.g_name.Len() in g:
+                if l.g_state[g] != SY_ABS or l.g_sec[g] != SYN_SCRIPT:
+                    continue
+                end
+                tb_le(syms, tb_name(l, strs, l.g_name[g]), 4)
+                if l.elf32:
+                    tb_le(syms, l.g_val[g], 4)
+                    tb_le(syms, 0 as i64, 4)
+                    syms.Push(16 as u8)
+                    syms.Push(0 as u8)
+                    tb_le(syms, 0xfff1 as i64, 2)
+                else:
+                    syms.Push(16 as u8)
+                    syms.Push(0 as u8)
+                    tb_le(syms, 0xfff1 as i64, 2)
+                    tb_le(syms, l.g_val[g], 8)
+                    tb_le(syms, 0 as i64, 8)
+                end
+            end
+        end
+    end
+    tb_pad(tail, base, 8)
+    symoff := base + (tail.Len() as i64)
+    each b in syms:
+        tail.Push(b)
+    end
+    stroff := base + (tail.Len() as i64)
+    each b2 in strs:
+        tail.Push(b2)
+    end
+    shdr(
+        sh,
+        tb_cstr(sh_names, ".symtab"),
+        2,
+        0,
+        0 as i64,
+        symoff,
+        syms.Len() as i64,
+        n + 1,
+        nlocal,
+        psz as i64,
+        (l.elf32 ? 16 : 24) as i64
+    )
+    shdr(
+        sh,
+        tb_cstr(sh_names, ".strtab"),
+        3,
+        0,
+        0 as i64,
+        stroff,
+        strs.Len() as i64,
+        0,
+        0,
+        1 as i64,
+        0 as i64
+    )
+    shstr_nm := tb_cstr(sh_names, ".shstrtab")
+    shsoff := base + (tail.Len() as i64)
+    each b3 in sh_names:
+        tail.Push(b3)
+    end
+    shdr(sh, shstr_nm, 3, 0, 0 as i64, shsoff, sh_names.Len() as i64, 0, 0, 1 as i64, 0 as i64)
+    tb_pad(tail, base, 8)
+    shoff = base + (tail.Len() as i64)
+    each b4 in sh:
+        tail.Push(b4)
+    end
+    shnum = n + 3
+    shstr = n + 2
+    sh.Free()
+    sh_names.Free()
+    syms.Free()
+    strs.Free()
+end
+
+func fl_write(l &: Nl, out: str):
+    buf := l.out_ptr as void* as u8*
+    buf[0] = 0x7f as u8
+    buf[1] = 69 as u8
+    buf[2] = 76 as u8
+    buf[3] = 70 as u8
+    buf[4] = (l.elf32 ? 1 : 2) as u8
+    buf[5] = 1 as u8
+    buf[6] = 1 as u8
+    wr32(buf, 16 as i64, (2 | (l.mach << 16)) as i64)
+    wr32(buf, 20 as i64, 1 as i64)
+    mut tail := Vector {} as Vector<u8>
+    mut shoff := 0 as i64
+    mut shnum := 0
+    mut shstr := 0
+    if not l.strip:
+        fl_tail(l, tail, shoff, shnum, shstr)
+    end
+    ehs := l.elf32 ? 52 : 64
+    phs := l.elf32 ? 32 : 56
+    if l.elf32:
+        wr32(buf, 24 as i64, l.entry)
+        wr32(buf, 28 as i64, 52 as i64)
+        wr32(buf, 32 as i64, shoff)
+        wr32(buf, 36 as i64, l.eflags)
+        wr32(buf, 40 as i64, (52 | (32 << 16)) as i64)
+        wr32(buf, 44 as i64, (l.nphdr | (40 << 16)) as i64)
+        wr32(buf, 48 as i64, (shnum | (shstr << 16)) as i64)
+    else:
+        wr64(buf, 24 as i64, l.entry)
+        wr64(buf, 32 as i64, 64 as i64)
+        wr64(buf, 40 as i64, shoff)
+        wr32(buf, 48 as i64, l.eflags)
+        wr32(buf, 52 as i64, (64 | (56 << 16)) as i64)
+        wr32(buf, 56 as i64, (l.nphdr | (64 << 16)) as i64)
+        wr32(buf, 60 as i64, (shnum | (shstr << 16)) as i64)
+    end
+    pg := nl_page(l) as i64
+    repeat l.nphdr in i:
+        phdr_any(
+            l,
+            buf,
+            (ehs + phs * i) as i64,
+            1,
+            l.ls.sg_flags[i],
+            l.ls.sg_off[i],
+            l.ls.sg_addr[i],
+            l.ls.sg_fsz[i],
+            l.ls.sg_msz[i],
+            pg
+        )
+    end
+    f := fopen(out, "wb")
+    if f == null:
+        nl_fail(l, "cannot write " + out)
+        ret
+    end
+    w := fwrite(buf as void*, 1 as u64, l.file_size as u64, f)
+    mut w2 := 0 as u64
+    if tail.Len() > 0:
+        w2 = fwrite(tail.data as void*, 1 as u64, tail.Len() as u64, f)
+    end
+    closed := fclose(f)
+    l.file_size = l.file_size + (tail.Len() as i64)
+    tail.Free()
+    if closed != 0 or (w as i64) + (w2 as i64) != l.file_size:
+        nl_fail(l, "cannot write " + out)
+        ret
+    end
+    _m := chmod(out, 493)
+end
+
+func free_link(l &: Nl, out: str):
+    split_sections(l)
+    if not l.ok:
+        ret
+    end
+    fl_load_script(l)
+    if not l.ok:
+        ret
+    end
+    repeat l.s_obj.Len() in s:
+        l.s_oc[s] = classify(l, s)
+    end
+    mut order := fl_order(l)
+    fl_claim(l, order)
+    fl_mark(l)
+    if l.ok:
+        fl_check_live(l)
+    end
+    if l.ok:
+        fl_walk(l, order)
+    end
+    order.Free()
+    if not l.ok:
+        ret
+    end
+    check_undefined(l)
+    if not l.ok:
+        ret
+    end
+    fl_layout(l)
+    eg := glob_find(l, l.entry_name)
+    l.entry = sym_addr_g(l, eg)
+    fl_limit(l, l.entry)
+    if not l.ok:
+        ret
+    end
+    repeat OC_COUNT:
+        l.oc_addr.Push(0 as i64)
+        l.oc_size.Push(0 as i64)
+        l.oc_fpos.Push(0 as i64)
+        l.oc_align.Push(1 as i64)
+    end
+    repeat 3:
+        l.seg_vaddr.Push(0 as i64)
+        l.seg_fpos.Push(0 as i64)
+        l.seg_fsz.Push(0 as i64)
+        l.seg_msz.Push(0 as i64)
+    end
+    repeat l.ls.sg_flags.Len() in sg:
+        if (l.ls.sg_flags[sg] & 1) != 0 and l.seg_fsz[1] == (0 as i64):
+            l.seg_fpos[1] = l.ls.sg_off[sg]
+            l.seg_fsz[1] = l.ls.sg_fsz[sg]
+        end
+    end
+    apply_relocs(l)
+    if not l.ok:
+        ret
+    end
+    fl_write(l, out)
+end

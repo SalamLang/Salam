@@ -33,16 +33,25 @@ end
 
 func dr_sync_name(nm: str): bool:
     ret str.Contains(nm, "Lock") or str.Contains(nm, "lock") or str.Contains(nm, "atomic") or
-        str.Contains(nm, "Atomic")
+        str.Contains(nm, "Atomic") or str.Contains(nm, "Send") or str.Contains(nm, "Recv") or
+        str.Contains(nm, "Chan") or str.Contains(nm, "Mutex") or str.Contains(nm, "mutex") or
+        str.Contains(nm, "قفل") or str.Contains(nm, "اتمی")
+end
+
+func dr_sync_base(nm: str): bool:
+    ret str.Equals(nm, "sync") or str.Equals(nm, "atomic") or str.Equals(nm, "chan") or
+        str.Equals(nm, "channel") or str.Equals(nm, "mutex")
 end
 
 func dr_walk(
+    s &: Sema,
     a &: at.Ast,
     nid: int,
     writes &: Vector<str>,
     spans &: Vector<co.SrcSpan>,
     locals &: Vector<str>,
     synced &: bool,
+    calls &: Vector<str>,
     depth: int
 ):
     if nid == 0 or depth > 120:
@@ -70,13 +79,81 @@ func dr_walk(
             dr_sync_name(cnode.name):
             synced = true
         end
+        if cnode.kind == at.AST_MEMBER and cnode.a != 0 and
+            at.KindOf(a, cnode.a) == at.AST_IDENTIFIER and
+            dr_sync_base(at.Get(a, cnode.a).name):
+            synced = true
+        end
+        if cnode.kind == at.AST_IDENTIFIER:
+            calls.Push(cnode.name)
+        end
     end
-    dr_walk(a, n.a, writes, spans, locals, synced, depth + 1)
-    dr_walk(a, n.b, writes, spans, locals, synced, depth + 1)
-    dr_walk(a, n.c, writes, spans, locals, synced, depth + 1)
-    dr_walk(a, n.d, writes, spans, locals, synced, depth + 1)
+    dr_walk(s, a, n.a, writes, spans, locals, synced, calls, depth + 1)
+    dr_walk(s, a, n.b, writes, spans, locals, synced, calls, depth + 1)
+    dr_walk(s, a, n.c, writes, spans, locals, synced, calls, depth + 1)
+    dr_walk(s, a, n.d, writes, spans, locals, synced, calls, depth + 1)
     repeat n.list.Len() in i:
-        dr_walk(a, n.list.Get(i), writes, spans, locals, synced, depth + 1)
+        dr_walk(s, a, n.list.Get(i), writes, spans, locals, synced, calls, depth + 1)
+    end
+end
+
+func dr_collect(
+    s &: Sema,
+    a &: at.Ast,
+    decl: int,
+    gnames &: Vector<str>,
+    gspans &: Vector<co.SrcSpan>,
+    synced &: bool,
+    visited &: Vector<int>,
+    depth: int
+):
+    if decl == 0 or depth > 3:
+        ret
+    end
+    repeat visited.Len() in v:
+        if visited.Get(v) == decl:
+            ret
+        end
+    end
+    visited.Push(decl)
+    mut writes := Vector {} as Vector<str>
+    mut spans := Vector {} as Vector<co.SrcSpan>
+    mut locals := Vector {} as Vector<str>
+    mut calls := Vector {} as Vector<str>
+    defer writes.Free()
+    defer spans.Free()
+    defer locals.Free()
+    defer calls.Free()
+    dr_walk(s, a, decl, writes, spans, locals, synced, calls, 0)
+    repeat writes.Len() in i:
+        nm := writes.Get(i)
+        mut local := false
+        repeat locals.Len() in j:
+            if str.Equals(locals.Get(j), nm):
+                local = true
+            end
+        end
+        if local:
+            continue
+        end
+        gsym := scope_lookup_local(s, s.global, nm)
+        if gsym == 0 or sym_at(s, gsym).kind != SYM_VAR or not sym_at(s, gsym).is_mut:
+            continue
+        end
+        gnames.Push(nm)
+        gspans.Push(spans.Get(i))
+    end
+    repeat calls.Len() in c:
+        csym := scope_lookup(s, s.cur, calls.Get(c))
+        if csym == 0 or sym_at(s, csym).kind != SYM_FUNC or sym_at(s, csym).overloads.Len() == 0:
+            continue
+        end
+        cdecl := sig_at(s, sym_at(s, csym).overloads.Get(0)).decl
+        if cdecl == 0 or at.KindOf(a, cdecl) != at.AST_FUNC_DEF or
+            at.Get(a, cdecl).src_file != at.Get(a, decl).src_file:
+            continue
+        end
+        dr_collect(s, a, cdecl, gnames, gspans, synced, visited, depth + 1)
     end
 end
 
@@ -142,30 +219,17 @@ func race_scan_call(s &: Sema, a &: at.Ast, n: int):
     end
     mut writes := Vector {} as Vector<str>
     mut spans := Vector {} as Vector<co.SrcSpan>
-    mut locals := Vector {} as Vector<str>
+    mut visited := Vector {} as Vector<int>
     defer writes.Free()
     defer spans.Free()
-    defer locals.Free()
+    defer visited.Free()
     mut synced := false
-    dr_walk(a, decl, writes, spans, locals, synced, 0)
+    dr_collect(s, a, decl, writes, spans, synced, visited, 0)
     if synced:
         ret
     end
     repeat writes.Len() in i:
         nm := writes.Get(i)
-        mut local := false
-        repeat locals.Len() in j:
-            if str.Equals(locals.Get(j), nm):
-                local = true
-            end
-        end
-        if local:
-            continue
-        end
-        gsym := scope_lookup_local(s, s.global, nm)
-        if gsym == 0 or sym_at(s, gsym).kind != SYM_VAR or not sym_at(s, gsym).is_mut:
-            continue
-        end
         key := fname + "|" + nm
         if g_dr_seen.Has(key):
             continue

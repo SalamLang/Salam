@@ -2,7 +2,7 @@
 
 A freestanding build produces a program that does not call an operating system:
 no libc, no C runtime start files, no syscalls. Salam can emit one for x86-64,
-i686, aarch64 and riscv64 through its LLVM backend, and the compiler ships a
+i686, aarch64, riscv64 and riscv32 through its LLVM backend, and the compiler ships a
 small runtime that supplies the names the code generator expects.
 
 This is the target to use for an operating-system kernel, a bootloader payload,
@@ -196,6 +196,7 @@ correct, libc-free object and a predictable calling convention.
 | `i686-unknown-none` | ELF32 | Multiboot example, QEMU `-kernel`, 32-bit PCs |
 | `aarch64-unknown-none` | ELF64 | PL011 serial at `0x09000000`, `wfi` halt |
 | `riscv64-unknown-none` | ELF64 | NS16550 UART at `0x10000000`, `wfi` halt, QEMU `virt` |
+| `riscv32-unknown-none` | ELF32 | `rv32imc`, `ilp32`, NS16550 UART at `0x10000000`, `wfi` halt, QEMU `virt`; `SALAM_ARCH` is `"riscv32"` |
 | `x86_64-unknown-salamos` | ELF64 | Salam OS userspace-style target |
 | `x86_64-unknown-salamos-kernel` | ELF64 | `SALAM_KERNEL` is set |
 

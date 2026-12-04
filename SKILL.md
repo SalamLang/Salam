@@ -229,7 +229,8 @@ builds; most are always on, a few are opt-in with `salam check --lint=NAME`.
   lambda (or another lambda) also uses, so the write only changes the lambda's
   own copy. A lambda that is the only user of its state is not reported. Keep
   shared state in a one-element `Vector`, behind a pointer, or return the new
-  value.
+  value. When the lambda only assigns the variable and never reads it, the
+  write is lost for certain and it is error **E348**.
 - **Opt-in checks** are named with `salam check --lint=NAME[,NAME]` or
   `lint-NAME = true` under `[build]` in `salam.toml`. `all` turns on every one.
   `--lint=no-fallthrough` is still accepted and does nothing: the rule it
@@ -255,8 +256,9 @@ builds; most are always on, a few are opt-in with `salam check --lint=NAME`.
   global directly and has no lock or atomic call. A read or an update on
   another task can see a stale value: guard the write with a mutex, use an
   atomic add, or give each task its own result and combine them after
-  `pool.GoWait()`. It is conservative and only looks at the started
-  function's own body.
+  `pool.GoWait()`. It is conservative: it follows plain calls to functions of
+  the same file up to three levels deep, and stays quiet when anything on the
+  way takes a lock, calls an atomic function or uses a channel or `sync` call.
 - **`this-readonly`** (opt-in, W337): a method that changes `this` without
   being `mut func`, in a struct that has no `mut func` yet. Declare it
   `mut func` so callers see that it changes the value; once one method is
@@ -410,9 +412,13 @@ end
   `pkg.Draw(10, color = 3)`, and a lambda held in an immutable variable
   (`area := (w: int, h: int): ... end` then `area(h = 3, w = 4)`) takes its
   names from the lambda. A parameter or field of a `func` type has no names,
-  so naming an argument there stays E334. A named argument may skip a parameter that has a
-  literal default (`1`, `-2.5`, `"x"`, `true`); a default that is not a literal
-  must be passed too. Errors: E330 no parameter of that name, E331 the same
+  so naming an argument there stays E334. A named argument may skip a parameter whose default
+  is made of literals (`1`, `-2.5`, `"x"`, `true`, `2 * 3`); a default that uses
+  a name must be passed too. Calls through an interface value take the names
+  from the interface declaration, and overloads are told apart by the names
+  given (the candidates must accept every name and leave no required parameter
+  unfilled). The intrinsic methods of `str`, `Vector` and `HashMap` have no
+  declared names, so naming an argument there is E334. Errors: E330 no parameter of that name, E331 the same
   argument twice (by position and by name or twice by name), E332 more
   positional arguments than parameters, E333 a positional argument after a
   named one, E334 not a call of a `func` or method (function values, builtins,
@@ -464,9 +470,13 @@ end
     `apply((x): ret x * 2 end, 3)` works when `apply` takes a `func (int) int`;
     for a generic function the earlier arguments decide (`map(v, (x): ret x * 2 end)`
     with `v: Vector<int>`). It works for a call argument of a function, a package
-    function, a method of a local value, or a function-typed variable, and only
-    when every parameter is left out (`(a, b)`); anywhere else write `(x: int)`.
-    Where nothing fixes the type, the error names the parameter (E001).
+    function, a method of a local value, or a function-typed variable. Typed and
+    untyped parameters may be mixed, `(a, b: int)`, when the callee fixes the
+    untyped ones. The same holds for a struct literal field of a `func` type
+    (`Op { f = (a, b): ret a + b end }`), the right side of an assignment to a
+    `func`-typed variable or field, and a `ret` in a function whose result is a
+    `func` type. A `x := (a): ... end` has no expected type, so write `(a: int)`
+    there. Where nothing fixes the type, the error names the parameter (E001).
   - **A bare named function decays to its address**, typed `i64` - the slot
     C-style callback registries take (e.g. the `net.router` router):
     `router.Get(r, "/", home)`. For a `void*` slot, or to cast to a typed C
@@ -1025,7 +1035,8 @@ data needs at least two members, and members cannot also have `= value`.
 `value.name()` gives the member's name and `Enum.Count()` the number of members.
 A `match` on an integer, `char` or `str` cannot list every value: without an
 `else` arm a value that matches nothing aborts the program at run time, so the
-compiler warns `W342` and offers to add `else: end` to a statement `match`.
+compiler reports error `E342`; `salam check --fix` adds `else: end` to a statement
+`match`, and an expression `match` needs an `else` arm with a value you choose.
 
 ```salam
 enum Shape:
@@ -1277,8 +1288,8 @@ another package `deep_copy()` refuses, so give the struct its own
 call on a parameter whose type is a type parameter (or on the element of a
 `Vector<T>` parameter) is checked against the bound: a method the bound does
 not declare is E017, and a method called on a parameter with no bound at all is
-warning W341 (it only works for the types that happen to have it; declare
-`<T: Interface>`). Other uses of `T` are still checked when an instance is made.
+error E341 (an unbounded `T` has no methods; declare an interface with the
+method and write `<T: Interface>`). Other uses of `T` are still checked when an instance is made.
 
 **One interface can `use` another** - the same keyword structs embed with
 (Persian `شامل`). The base's methods, defaults included, become part of the

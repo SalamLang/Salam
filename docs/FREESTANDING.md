@@ -175,3 +175,39 @@ correct, libc-free object and a predictable calling convention.
 Other machines need a runtime for their console and memory: pass
 `--no-freestanding-runtime` and provide `malloc`, `memcpy`, `write` and the
 `salam_rt_*` hooks.
+
+## ESP32-C3 (riscv32, no operating system)
+
+`riscv32-esp32c3-none` builds a program for the ESP32-C3 chip (rv32imc, no
+FPU). The compiler assembles the board boot code, links it with
+`std/baremetal/boards/esp32c3/linker.ld` (code in IRAM at `0x40380000`, data
+and the stack in DRAM from `0x3FCA0000`) and compiles the runtime with
+`-DSALAM_BOARD_ESP32C3`, so the board hooks behind `hw.gpio`, `hw.uart`,
+`hw.i2c` and the timer are real:
+
+```sh
+salam build blink.salam --target=riscv32-esp32c3-none --output=blink.elf
+esptool.py --chip esp32c3 elf2image blink.elf
+esptool.py --chip esp32c3 write_flash 0x0 bootloader.bin 0x8000 partition-table.bin 0x10000 blink.bin
+```
+
+The second-stage bootloader and partition table come from any ESP-IDF or
+Arduino build of the same chip. Passing `--linker-script` or `--link-object`
+yourself turns the defaults off.
+
+What the board layer provides:
+
+| Piece | Details |
+| --- | --- |
+| Console | UART0 FIFO, `println` prints on the USB serial or the TX/RX pins (GPIO21, GPIO20) |
+| GPIO | pins 0 to 21 through the GPIO and IO MUX registers, input, output and pull-up |
+| Timer | the 16 MHz system timer, microsecond resolution |
+| I2C | bit-banged on any two pins, SDA GPIO8 and SCL GPIO9 by default (`SALAM_RT_I2C0_SDA`, `SALAM_RT_I2C0_SCL`) |
+| Floats | `std/baremetal/softfp.c`, an IEEE double and float library, since the chip has no FPU |
+| Watchdogs | the RTC, super and timer-group watchdogs are turned off at start |
+| Heap | a 96 KiB bump allocator (`SALAM_RT_HEAP_SIZE`) |
+
+The register map was written from the chip reference manual and has not been
+run on a physical board in this repository's tests; the soft-float library is
+checked against the host FPU bit for bit by `tools/bash/softfp-check.sh`. Wi-Fi
+and Bluetooth need the vendor radio firmware and are not part of the runtime.

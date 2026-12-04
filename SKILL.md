@@ -1033,7 +1033,8 @@ data needs at least two members, and members cannot also have `= value`.
 `value.name()` gives the member's name and `Enum.Count()` the number of members.
 A `match` on an integer, `char` or `str` cannot list every value: without an
 `else` arm a value that matches nothing aborts the program at run time, so the
-compiler warns `W342` and offers to add `else: end` to a statement `match`.
+compiler reports error `E342`; `salam check --fix` adds `else: end` to a statement
+`match`, and an expression `match` needs an `else` arm with a value you choose.
 
 ```salam
 enum Shape:

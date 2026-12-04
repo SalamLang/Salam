@@ -1,0 +1,693 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+
+@en "wifi"
+@fa "وای‌فای برد"
+package wifi
+
+import hw.board
+import mem
+import str
+
+@en "max_scan"
+@fa "بیشینه جستجو"
+pub const max_scan := 32
+
+@en "state_disconnected"
+@fa "وضعیت قطع"
+pub const state_disconnected := 0
+
+@en "state_connecting"
+@fa "وضعیت در حال اتصال"
+pub const state_connecting := 1
+
+@en "state_connected"
+@fa "وضعیت متصل"
+pub const state_connected := 2
+
+@en "state_failed"
+@fa "وضعیت ناموفق"
+pub const state_failed := 3
+
+@en "security_open"
+@fa "ایمنی باز"
+pub const security_open := 0
+
+@en "security_wep"
+@fa "ایمنی وپ"
+pub const security_wep := 1
+
+@en "security_wpa"
+@fa "ایمنی دبلیوپی‌ای"
+pub const security_wpa := 2
+
+@en "security_wpa2"
+@fa "ایمنی دبلیوپی‌ای۲"
+pub const security_wpa2 := 3
+
+@en "security_wpa3"
+@fa "ایمنی دبلیوپی‌ای۳"
+pub const security_wpa3 := 4
+
+if not SALAM_FREESTANDING:
+    mut _ready := false
+    mut _link := 0
+    mut _nets := Vector {} as Vector<Network>
+    mut _pass := HashMap {} as HashMap<str, str>
+    mut _joined := ""
+    mut _ip := "192.168.4.2"
+    mut _delay := 0
+    mut _ap := ""
+    mut _replies := HashMap {} as HashMap<str, str>
+    mut _rx := HashMap {} as HashMap<int, str>
+    mut _sent := HashMap {} as HashMap<int, str>
+    mut _open := HashMap {} as HashMap<int, bool>
+    mut _next := 1
+end
+
+@en "State"
+@fa "وضعیت"
+pub enum State:
+    @en "Disconnected"
+    @fa "قطع"
+    Disconnected, @en "Connecting"
+    @fa "در حال اتصال"
+    Connecting, @en "Connected"
+    @fa "متصل"
+    Connected, @en "Failed"
+    @fa "ناموفق"
+    Failed
+end
+
+@en "Security"
+@fa "امنیت"
+pub enum Security:
+    @en "Open"
+    @fa "باز"
+    Open, @en "Wep"
+    @fa "وپ"
+    Wep, @en "Wpa"
+    @fa "دبلیوپی‌ای"
+    Wpa, @en "Wpa2"
+    @fa "دبلیوپی‌ای۲"
+    Wpa2, @en "Wpa3"
+    @fa "دبلیوپی‌ای۳"
+    Wpa3
+end
+
+@en "Network"
+@fa "شبکه"
+pub struct Network:
+    @en "ssid"
+    @fa "نام شبکه"
+    pub ssid: str = ""
+    @en "bssid"
+    @fa "نشانی ایستگاه"
+    pub bssid: str = ""
+    @en "rssi"
+    @fa "توان"
+    pub rssi: int = 0
+    @en "channel"
+    @fa "کانال"
+    pub channel: int = 0
+    @en "security"
+    @fa "ایمنی"
+    pub security: Security = Security.Open
+end
+
+@en "Socket"
+@fa "سوکت"
+pub struct Socket:
+    @en "id"
+    @fa "شناسه"
+    pub id: int = -1
+    @en "ok"
+    @fa "موفق"
+    pub ok: bool = false
+end
+
+func _code(s: Security): int:
+    switch s:
+        Security.Open:
+            ret 0
+        end
+        Security.Wep:
+            ret 1
+        end
+        Security.Wpa:
+            ret 2
+        end
+        Security.Wpa2:
+            ret 3
+        end
+        Security.Wpa3:
+            ret 4
+        end
+    end
+    ret 0
+end
+
+func _security(n: int): Security:
+    if n == 1:
+        ret Security.Wep
+    else n == 2:
+        ret Security.Wpa
+    else n == 3:
+        ret Security.Wpa2
+    else n >= 4:
+        ret Security.Wpa3
+    end
+    ret Security.Open
+end
+
+func _to_state(n: int): State:
+    if n == 1:
+        ret State.Connecting
+    else n == 2:
+        ret State.Connected
+    else n == 3:
+        ret State.Failed
+    end
+    ret State.Disconnected
+end
+
+func _hex(v: int): str:
+    digits := "0123456789abcdef"
+    ret digits.Substr((v >> 4) & 15, 1) + digits.Substr(v & 15, 1)
+end
+
+func _scan_text(index: int, field: int, limit: int): str:
+    buf := mem.AllocateZeroed((limit + 1) as u64)
+    raw := buf as u8*
+    mut n := 0
+    until n < limit:
+        c := board.WifiCall(2, index, field, n)
+        if c < 0:
+            break
+        end
+        raw[n] = c as u8
+        n++
+    end
+    ret buf as str
+end
+
+func _scan_mac(index: int): str:
+    mut out := ""
+    repeat 6 in i:
+        if i > 0:
+            out += ":"
+        end
+        c := board.WifiCall(2, index, 1, i)
+        out += _hex(c < 0 ? 0 : c)
+    end
+    ret out
+end
+
+func _hw_scan(): Vector<Network>:
+    found := Vector {} as Vector<Network>
+    mut n := board.WifiCall(1, 0, 0, 0)
+    if n > max_scan:
+        n = max_scan
+    end
+    repeat n in i:
+        found.Push(Network {
+            ssid = _scan_text(i, 0, 32),
+            bssid = _scan_mac(i),
+            rssi = board.WifiCall(2, i, 2, 0),
+            channel = board.WifiCall(2, i, 3, 0),
+            security = _security(board.WifiCall(2, i, 4, 0))
+        })
+    end
+    ret found
+end
+
+func _hw_info_text(field: int, count: int, sep: str, hex: bool): str:
+    mut out := ""
+    repeat count in i:
+        if i > 0:
+            out += sep
+        end
+        c := board.WifiCall(5, field, i, 0)
+        v := c < 0 ? 0 : c & 255
+        out += (hex ? _hex(v) : str.FromInt(v as i64))
+    end
+    ret out
+end
+
+if not SALAM_FREESTANDING:
+    func _find_net(ssid: str): int:
+        repeat _nets.Len() in i:
+            if _nets.Get(i).ssid == ssid:
+                ret i
+            end
+        end
+        ret -1
+    end
+
+    func _sim_connect(ssid: str, password: str, timeout_ms: int): bool:
+        _joined = ""
+        i := _find_net(ssid)
+        if i < 0:
+            _link = 3
+            ret false
+        end
+        if _delay > timeout_ms:
+            _link = 3
+            ret false
+        end
+        net := _nets.Get(i)
+        if net.security != Security.Open:
+            if not _pass.Has(ssid) or _pass.Get(ssid) != password:
+                _link = 3
+                ret false
+            end
+        end
+        _joined = ssid
+        _link = 2
+        ret true
+    end
+end
+
+func _sock_key(host: str, port: int): str:
+    ret host + ":" + str.FromInt(port as i64)
+end
+
+@en "Init"
+@fa "راه‌اندازی"
+pub func Init(): bool:
+    if SALAM_FREESTANDING:
+        ret board.WifiCall(0, 0, 0, 0) == 0
+    else:
+        _ready = true
+        ret true
+    end
+end
+
+@en "Ready"
+@fa "آماده"
+pub func Ready(): bool:
+    if SALAM_FREESTANDING:
+        ret board.WifiCall(4, 0, 0, 0) >= 0
+    else:
+        ret _ready
+    end
+end
+
+@en "Scan"
+@fa "جستجو"
+pub func Scan(): Vector<Network>:
+    if SALAM_FREESTANDING:
+        ret _hw_scan()
+    else:
+        found := Vector {} as Vector<Network>
+        if not _ready:
+            ret found
+        end
+        repeat _nets.Len() in i:
+            if i < max_scan:
+                found.Push(_nets.Get(i))
+            end
+        end
+        ret found
+    end
+end
+
+@en "Connect"
+@fa "اتصال"
+pub func Connect(ssid: str, password: str, timeout_ms: int): bool:
+    if not Ready():
+        ret false
+    end
+    if SALAM_FREESTANDING:
+        if board.WifiCallStr(0, ssid, password, 0) < 0:
+            ret false
+        end
+        start := board.Micros()
+        limit := (timeout_ms as u64) * (1000 as u64)
+        until board.WifiCall(4, 0, 0, 0) == 1 and board.Micros() - start < limit:
+            board.DelayUs(1000 as u64)
+        end
+        if board.WifiCall(4, 0, 0, 0) == 2:
+            ret true
+        end
+        board.WifiCall(3, 0, 0, 0)
+        ret false
+    else:
+        _link = 1
+        ret _sim_connect(ssid, password, timeout_ms)
+    end
+end
+
+@en "Disconnect"
+@fa "قطع اتصال"
+pub func Disconnect():
+    if SALAM_FREESTANDING:
+        board.WifiCall(3, 0, 0, 0)
+    else:
+        _link = 0
+        _joined = ""
+    end
+    ret
+end
+
+@en "Status"
+@fa "وضعیت اتصال"
+pub func Status(): State:
+    if SALAM_FREESTANDING:
+        ret _to_state(board.WifiCall(4, 0, 0, 0))
+    else:
+        ret _to_state(_link)
+    end
+end
+
+@en "Connected"
+@fa "وصل است"
+pub func IsConnected(): bool:
+    ret Status() == State.Connected
+end
+
+@en "Ip"
+@fa "نشانی آی‌پی"
+pub func Ip(): str:
+    if not IsConnected():
+        ret "0.0.0.0"
+    end
+    if SALAM_FREESTANDING:
+        ret _hw_info_text(0, 4, ".", false)
+    else:
+        ret _ip
+    end
+end
+
+@en "Rssi"
+@fa "توان سیگنال"
+pub func Rssi(): int:
+    if not IsConnected():
+        ret 0
+    end
+    if SALAM_FREESTANDING:
+        ret board.WifiCall(5, 1, 0, 0)
+    else:
+        i := _find_net(_joined)
+        ret i < 0 ? 0 : _nets.Get(i).rssi
+    end
+end
+
+@en "Mac"
+@fa "نشانی مک"
+pub func Mac(): str:
+    if SALAM_FREESTANDING:
+        ret _hw_info_text(2, 6, ":", true)
+    else:
+        ret "02:00:00:00:00:01"
+    end
+end
+
+@en "StartAccessPoint"
+@fa "شروع نقطه دسترسی"
+pub func StartAccessPoint(ssid: str, password: str, channel: int): bool:
+    if not Ready():
+        ret false
+    end
+    if ssid.Len() == 0 or ssid.Len() > 32 or channel < 1 or channel > 13:
+        ret false
+    end
+    if password.Len() > 0 and password.Len() < 8:
+        ret false
+    end
+    if SALAM_FREESTANDING:
+        ret board.WifiCallStr(1, ssid, password, channel) == 0
+    else:
+        _ap = ssid
+        ret true
+    end
+end
+
+@en "TcpOpen"
+@fa "باز کردن تی‌سی‌پی"
+pub func TcpOpen(host: str, port: int): Socket:
+    if not IsConnected() or port < 1 or port > 65535:
+        ret Socket {}
+    end
+    if SALAM_FREESTANDING:
+        id := board.WifiCallStr(2, host, "", port)
+        ret Socket { id = id, ok = id >= 0 }
+    else:
+        id := _next
+        _next++
+        _open.Put(id, true)
+        _sent.Put(id, "")
+        key := _sock_key(host, port)
+        _rx.Put(id, _replies.Has(key) ? _replies.Get(key) : "")
+        ret Socket { id = id, ok = true }
+    end
+end
+
+@en "TcpSend"
+@fa "فرستادن تی‌سی‌پی"
+pub func TcpSend(s: Socket, data: str): bool:
+    if not s.ok:
+        ret false
+    end
+    if SALAM_FREESTANDING:
+        raw := data as u8*
+        repeat data.Len() in i:
+            if board.WifiCall(6, s.id, raw[i] as int, 0) < 0:
+                ret false
+            end
+        end
+        ret board.WifiCall(7, s.id, 0, 0) >= 0
+    else:
+        if not _open.Has(s.id) or not _open.Get(s.id):
+            ret false
+        end
+        _sent.Put(s.id, _sent.Get(s.id) + data)
+        ret true
+    end
+end
+
+@en "TcpReceive"
+@fa "دریافت تی‌سی‌پی"
+pub func TcpReceive(s: Socket, timeout_ms: int): str:
+    if not s.ok:
+        ret ""
+    end
+    if SALAM_FREESTANDING:
+        buf := mem.AllocateZeroed(1025 as u64)
+        raw := buf as u8*
+        mut n := 0
+        mut wait := timeout_ms
+        until n < 1024:
+            c := board.WifiCall(8, s.id, wait, 0)
+            if c < 0:
+                break
+            end
+            raw[n] = c as u8
+            n++
+            wait = 0
+        end
+        ret buf as str
+    else:
+        if not _open.Has(s.id) or not _open.Get(s.id):
+            ret ""
+        end
+        got := _rx.Get(s.id)
+        _rx.Put(s.id, "")
+        ret got
+    end
+end
+
+@en "TcpClose"
+@fa "بستن تی‌سی‌پی"
+pub func TcpClose(s: Socket):
+    if not s.ok:
+        ret
+    end
+    if SALAM_FREESTANDING:
+        board.WifiCall(9, s.id, 0, 0)
+    else:
+        _open.Put(s.id, false)
+    end
+    ret
+end
+
+@en "Ssid"
+@fa "نام شبکه"
+pub func Ssid(n: Network): str:
+    ret n.ssid
+end
+
+@en "Bssid"
+@fa "نشانی ایستگاه"
+pub func Bssid(n: Network): str:
+    ret n.bssid
+end
+
+@en "Signal"
+@fa "توان شبکه"
+pub func Signal(n: Network): int:
+    ret n.rssi
+end
+
+@en "Channel"
+@fa "کانال شبکه"
+pub func Channel(n: Network): int:
+    ret n.channel
+end
+
+@en "SecurityOf"
+@fa "ایمنی شبکه"
+pub func SecurityOf(n: Network): Security:
+    ret n.security
+end
+
+@en "SecurityCode"
+@fa "کد ایمنی"
+pub func SecurityCode(n: Network): int:
+    ret _code(n.security)
+end
+
+@en "StateCode"
+@fa "کد وضعیت"
+pub func StateCode(): int:
+    switch Status():
+        State.Connecting:
+            ret state_connecting
+        end
+        State.Connected:
+            ret state_connected
+        end
+        State.Failed:
+            ret state_failed
+        end
+        State.Disconnected:
+            ret state_disconnected
+        end
+    end
+    ret state_disconnected
+end
+
+@en "SocketOk"
+@fa "سوکت موفق"
+pub func SocketOk(s: Socket): bool:
+    ret s.ok
+end
+
+@en "SocketId"
+@fa "شناسه سوکت"
+pub func SocketId(s: Socket): int:
+    ret s.id
+end
+
+@en "SimReset"
+@fa "بازنشانی شبیه‌سازی"
+pub func SimReset():
+    if not SALAM_FREESTANDING:
+        _ready = false
+        _link = 0
+        _nets = Vector {} as Vector<Network>
+        _pass = HashMap {} as HashMap<str, str>
+        _joined = ""
+        _ip = "192.168.4.2"
+        _delay = 0
+        _ap = ""
+        _replies = HashMap {} as HashMap<str, str>
+        _rx = HashMap {} as HashMap<int, str>
+        _sent = HashMap {} as HashMap<int, str>
+        _open = HashMap {} as HashMap<int, bool>
+        _next = 1
+    end
+    ret
+end
+
+@en "SimAddNetwork"
+@fa "افزودن شبکه شبیه‌سازی"
+pub func SimAddNetwork(ssid: str, bssid: str, rssi: int, channel: int, security: int):
+    if not SALAM_FREESTANDING:
+        _nets.Push(Network {
+            ssid = ssid,
+            bssid = bssid,
+            rssi = rssi,
+            channel = channel,
+            security = _security(security)
+        })
+    end
+    ret
+end
+
+@en "SimSetPassword"
+@fa "تنظیم گذرواژه شبیه‌سازی"
+pub func SimSetPassword(ssid: str, password: str):
+    if not SALAM_FREESTANDING:
+        _pass.Put(ssid, password)
+    end
+    ret
+end
+
+@en "SimSetIp"
+@fa "تنظیم آی‌پی شبیه‌سازی"
+pub func SimSetIp(ip: str):
+    if not SALAM_FREESTANDING:
+        _ip = ip
+    end
+    ret
+end
+
+@en "SimSetDelay"
+@fa "تنظیم تاخیر شبیه‌سازی"
+pub func SimSetDelay(ms: int):
+    if not SALAM_FREESTANDING:
+        _delay = ms
+    end
+    ret
+end
+
+@en "SimDrop"
+@fa "افتادن اتصال شبیه‌سازی"
+pub func SimDrop():
+    if not SALAM_FREESTANDING:
+        _link = 0
+        _joined = ""
+    end
+    ret
+end
+
+@en "SimSetReply"
+@fa "تنظیم پاسخ شبیه‌سازی"
+pub func SimSetReply(host: str, port: int, data: str):
+    if not SALAM_FREESTANDING:
+        _replies.Put(_sock_key(host, port), data)
+    end
+    ret
+end
+
+@en "SimSent"
+@fa "ارسال شده شبیه‌سازی"
+pub func SimSent(s: Socket): str:
+    if SALAM_FREESTANDING:
+        ret ""
+    else:
+        ret _sent.Has(s.id) ? _sent.Get(s.id) : ""
+    end
+end
+
+@en "SimAccessPoint"
+@fa "نقطه دسترسی شبیه‌سازی"
+pub func SimAccessPoint(): str:
+    if SALAM_FREESTANDING:
+        ret ""
+    else:
+        ret _ap
+    end
+end

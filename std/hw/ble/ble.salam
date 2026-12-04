@@ -1,0 +1,654 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+
+@en "ble"
+@fa "بلوتوث کم‌مصرف"
+package ble
+
+import hw.board
+import mem
+
+@en "max_scan"
+@fa "بیشینه جستجو"
+pub const max_scan := 32
+
+@en "max_value"
+@fa "بیشینه مقدار"
+pub const max_value := 512
+
+@en "prop_read"
+@fa "ویژگی خواندن"
+pub const prop_read := 1
+
+@en "prop_write"
+@fa "ویژگی نوشتن"
+pub const prop_write := 2
+
+@en "prop_notify"
+@fa "ویژگی اعلان"
+pub const prop_notify := 4
+
+mut _ready := false
+mut _uuids := HashMap {} as HashMap<int, str>
+
+if not SALAM_FREESTANDING:
+    mut _adv := false
+    mut _name := ""
+    mut _devs := Vector {} as Vector<Device>
+    mut _props := HashMap {} as HashMap<int, int>
+    mut _vals := HashMap {} as HashMap<int, Vector<u8>>
+    mut _events := Vector {} as Vector<Event>
+    mut _client := false
+    mut _next := 1
+    mut _central := ""
+    mut _remote := HashMap {} as HashMap<str, Vector<u8>>
+    mut _written := HashMap {} as HashMap<str, Vector<u8>>
+    mut _notified := 0
+end
+
+@en "Device"
+@fa "افزاره"
+pub struct Device:
+    @en "name"
+    @fa "نام"
+    pub name: str = ""
+    @en "address"
+    @fa "نشانی"
+    pub address: str = ""
+    @en "rssi"
+    @fa "توان"
+    pub rssi: int = 0
+end
+
+@en "Service"
+@fa "سرویس"
+pub struct Service:
+    @en "handle"
+    @fa "دستگیره"
+    pub handle: int = -1
+    @en "uuid"
+    @fa "شناسه یکتا"
+    pub uuid: str = ""
+    @en "ok"
+    @fa "موفق"
+    pub ok: bool = false
+end
+
+@en "Characteristic"
+@fa "مشخصه"
+pub struct Characteristic:
+    @en "handle"
+    @fa "دستگیره"
+    pub handle: int = -1
+    @en "uuid"
+    @fa "شناسه یکتا"
+    pub uuid: str = ""
+    @en "props"
+    @fa "ویژگی‌ها"
+    pub props: int = 0
+    @en "ok"
+    @fa "موفق"
+    pub ok: bool = false
+end
+
+@en "Event"
+@fa "رویداد"
+pub struct Event:
+    @en "handle"
+    @fa "دستگیره"
+    pub handle: int = -1
+    @en "uuid"
+    @fa "شناسه یکتا"
+    pub uuid: str = ""
+    @en "value"
+    @fa "مقدار"
+    pub value: Vector<u8>
+    @en "ok"
+    @fa "موفق"
+    pub ok: bool = false
+end
+
+func _none(): Event:
+    ret Event { value = Vector {} as Vector<u8> }
+end
+
+func _hex_digit(c: int): bool:
+    ret (c >= 48 and c <= 57) or (c >= 65 and c <= 70) or (c >= 97 and c <= 102)
+end
+
+func _text(op: int, a: int, b: int, limit: int): str:
+    buf := mem.AllocateZeroed((limit + 1) as u64)
+    raw := buf as u8*
+    mut n := 0
+    until n < limit:
+        c := board.BleCall(op, a, b, n)
+        if c < 0:
+            break
+        end
+        raw[n] = c as u8
+        n++
+    end
+    ret buf as str
+end
+
+func _hex(v: int): str:
+    digits := "0123456789abcdef"
+    ret digits.Substr((v >> 4) & 15, 1) + digits.Substr(v & 15, 1)
+end
+
+func _hw_address(index: int): str:
+    mut out := ""
+    repeat 6 in i:
+        if i > 0:
+            out += ":"
+        end
+        c := board.BleCall(2, index, 1, i)
+        out += _hex(c < 0 ? 0 : c & 255)
+    end
+    ret out
+end
+
+func _hw_value(handle: int): Vector<u8>:
+    out := Vector {} as Vector<u8>
+    mut i := 0
+    until i < max_value:
+        c := board.BleCall(5, handle, i, 0)
+        if c < 0:
+            break
+        end
+        out.Push(c as u8)
+        i++
+    end
+    ret out
+end
+
+func _hw_event(): Event:
+    h := board.BleCall(7, 0, 0, 0)
+    if h < 0:
+        ret _none()
+    end
+    out := Vector {} as Vector<u8>
+    mut i := 0
+    until i < max_value:
+        c := board.BleCall(8, i, 0, 0)
+        if c < 0:
+            break
+        end
+        out.Push(c as u8)
+        i++
+    end
+    board.BleCall(13, 0, 0, 0)
+    ret Event { handle = h, uuid = _uuids.Has(h) ? _uuids.Get(h) : "", value = out, ok = true }
+end
+
+func _hw_set(handle: int, value: Vector<u8>): bool:
+    board.BleCall(3, handle, 0, 0)
+    each b in value:
+        if board.BleCall(4, handle, b as int, 0) < 0:
+            ret false
+        end
+    end
+    ret true
+end
+
+if not SALAM_FREESTANDING:
+    func _sim_char(handle: int): bool:
+        ret _props.Has(handle)
+    end
+
+    func _sim_event(handle: int, value: Vector<u8>): bool:
+        if not _sim_char(handle) or (_props.Get(handle) & prop_write) == 0:
+            ret false
+        end
+        _vals.Put(handle, value)
+        _events.Push(Event {
+            handle = handle,
+            uuid = _uuids.Has(handle) ? _uuids.Get(handle) : "",
+            value = value,
+            ok = true
+        })
+        ret true
+    end
+
+    func _sim_find(address: str): int:
+        repeat _devs.Len() in i:
+            if _devs.Get(i).address == address:
+                ret i
+            end
+        end
+        ret -1
+    end
+end
+
+@en "ValidUuid"
+@fa "شناسه یکتای معتبر"
+pub func ValidUuid(uuid: str): bool:
+    n := uuid.Len()
+    if n != 4 and n != 8 and n != 36:
+        ret false
+    end
+    raw := uuid as u8*
+    repeat n in i:
+        c := raw[i] as int
+        if n == 36 and (i == 8 or i == 13 or i == 18 or i == 23):
+            if c != 45:
+                ret false
+            end
+        else:
+            if not _hex_digit(c):
+                ret false
+            end
+        end
+    end
+    ret true
+end
+
+@en "Init"
+@fa "راه‌اندازی"
+pub func Init(name: str): bool:
+    if name.Len() == 0 or name.Len() > 29:
+        ret false
+    end
+    if SALAM_FREESTANDING:
+        _ready = board.BleCallStr(0, name, 0, 0) == 0
+        ret _ready
+    else:
+        _ready = true
+        _name = name
+        ret true
+    end
+end
+
+@en "Ready"
+@fa "آماده"
+pub func Ready(): bool:
+    ret _ready
+end
+
+@en "Advertise"
+@fa "تبلیغ"
+pub func Advertise(enable: bool): bool:
+    if not _ready:
+        ret false
+    end
+    if SALAM_FREESTANDING:
+        ret board.BleCall(0, enable ? 1 : 0, 0, 0) == 0
+    else:
+        _adv = enable
+        ret true
+    end
+end
+
+@en "Advertising"
+@fa "در حال تبلیغ"
+pub func Advertising(): bool:
+    if SALAM_FREESTANDING:
+        ret _ready and board.BleCall(0, -1, 0, 0) == 1
+    else:
+        ret _adv
+    end
+end
+
+@en "Scan"
+@fa "جستجو"
+pub func Scan(timeout_ms: int): Vector<Device>:
+    found := Vector {} as Vector<Device>
+    if not _ready or timeout_ms <= 0:
+        ret found
+    end
+    if SALAM_FREESTANDING:
+        mut n := board.BleCall(1, timeout_ms, 0, 0)
+        if n > max_scan:
+            n = max_scan
+        end
+        repeat n in i:
+            found.Push(Device {
+                name = _text(2, i, 0, 29), address = _hw_address(i), rssi = board.BleCall(2, i, 2, 0)
+            })
+        end
+    else:
+        repeat _devs.Len() in i:
+            if i < max_scan:
+                found.Push(_devs.Get(i))
+            end
+        end
+    end
+    ret found
+end
+
+@en "AddService"
+@fa "افزودن سرویس"
+pub func AddService(uuid: str): Service:
+    if not _ready or not ValidUuid(uuid):
+        ret Service {}
+    end
+    if SALAM_FREESTANDING:
+        h := board.BleCallStr(1, uuid, 0, 0)
+        ret Service { handle = h, uuid = uuid, ok = h >= 0 }
+    else:
+        h := _next
+        _next++
+        ret Service { handle = h, uuid = uuid, ok = true }
+    end
+end
+
+@en "AddCharacteristic"
+@fa "افزودن مشخصه"
+pub func AddCharacteristic(
+    service: Service,
+    uuid: str,
+    props: int,
+    value: Vector<u8>
+): Characteristic:
+    if not service.ok or not ValidUuid(uuid) or props <= 0 or props > 7 or value.Len() > max_value:
+        ret Characteristic {}
+    end
+    if SALAM_FREESTANDING:
+        h := board.BleCallStr(2, uuid, service.handle, props)
+        if h < 0:
+            ret Characteristic {}
+        end
+        _uuids.Put(h, uuid)
+        _hw_set(h, value)
+        ret Characteristic { handle = h, uuid = uuid, props = props, ok = true }
+    else:
+        h := _next
+        _next++
+        _uuids.Put(h, uuid)
+        _props.Put(h, props)
+        _vals.Put(h, value)
+        ret Characteristic { handle = h, uuid = uuid, props = props, ok = true }
+    end
+end
+
+@en "SetValue"
+@fa "تنظیم مقدار"
+pub func SetValue(c: Characteristic, value: Vector<u8>): bool:
+    if not c.ok or value.Len() > max_value:
+        ret false
+    end
+    if SALAM_FREESTANDING:
+        ret _hw_set(c.handle, value)
+    else:
+        _vals.Put(c.handle, value)
+        ret true
+    end
+end
+
+@en "Value"
+@fa "مقدار مشخصه"
+pub func Value(c: Characteristic): Vector<u8>:
+    if not c.ok:
+        ret Vector {}
+    end
+    if SALAM_FREESTANDING:
+        ret _hw_value(c.handle)
+    else:
+        ret _vals.Get(c.handle)
+    end
+end
+
+@en "Notify"
+@fa "اعلان"
+pub func Notify(c: Characteristic): bool:
+    if not c.ok or (c.props & prop_notify) == 0:
+        ret false
+    end
+    if SALAM_FREESTANDING:
+        ret board.BleCall(6, c.handle, 0, 0) == 0
+    else:
+        if not _client:
+            ret false
+        end
+        _notified++
+        ret true
+    end
+end
+
+@en "Poll"
+@fa "بررسی رویداد"
+pub func Poll(): bool:
+    if SALAM_FREESTANDING:
+        ret _ready and board.BleCall(7, 0, 0, 0) >= 0
+    else:
+        ret _events.Len() > 0
+    end
+end
+
+@en "Take"
+@fa "برداشتن رویداد"
+pub func Take(): Event:
+    if SALAM_FREESTANDING:
+        ret _hw_event()
+    else:
+        if _events.Len() == 0:
+            ret _none()
+        end
+        ret _events.RemoveAt(0)
+    end
+end
+
+@en "Connect"
+@fa "اتصال"
+pub func Connect(address: str): bool:
+    if not _ready:
+        ret false
+    end
+    if SALAM_FREESTANDING:
+        ret board.BleCallStr(3, address, 0, 0) == 0
+    else:
+        if _sim_find(address) < 0:
+            ret false
+        end
+        _central = address
+        ret true
+    end
+end
+
+@en "Disconnect"
+@fa "قطع اتصال"
+pub func Disconnect():
+    if SALAM_FREESTANDING:
+        board.BleCall(9, 0, 0, 0)
+    else:
+        _central = ""
+    end
+    ret
+end
+
+@en "Connected"
+@fa "وصل است"
+pub func IsConnected(): bool:
+    if SALAM_FREESTANDING:
+        ret board.BleCall(14, 0, 0, 0) == 1
+    else:
+        ret _central != ""
+    end
+end
+
+@en "Read"
+@fa "خواندن"
+pub func Read(uuid: str): Vector<u8>:
+    out := Vector {} as Vector<u8>
+    if not IsConnected() or not ValidUuid(uuid):
+        ret out
+    end
+    if SALAM_FREESTANDING:
+        n := board.BleCallStr(4, uuid, 0, 0)
+        repeat n in i:
+            c := board.BleCall(10, i, 0, 0)
+            if c < 0:
+                break
+            end
+            out.Push(c as u8)
+        end
+        ret out
+    else:
+        key := _central + "/" + uuid
+        ret _remote.Has(key) ? _remote.Get(key) : out
+    end
+end
+
+@en "Write"
+@fa "نوشتن"
+pub func Write(uuid: str, value: Vector<u8>): bool:
+    if not IsConnected() or not ValidUuid(uuid) or value.Len() > max_value:
+        ret false
+    end
+    if SALAM_FREESTANDING:
+        board.BleCall(11, 0, 0, 0)
+        each b in value:
+            if board.BleCall(12, b as int, 0, 0) < 0:
+                ret false
+            end
+        end
+        ret board.BleCallStr(5, uuid, 0, 0) == 0
+    else:
+        key := _central + "/" + uuid
+        if not _remote.Has(key):
+            ret false
+        end
+        _written.Put(key, value)
+        ret true
+    end
+end
+
+@en "DeviceName"
+@fa "نام افزاره"
+pub func DeviceName(d: Device): str:
+    ret d.name
+end
+
+@en "DeviceAddress"
+@fa "نشانی افزاره"
+pub func DeviceAddress(d: Device): str:
+    ret d.address
+end
+
+@en "DeviceRssi"
+@fa "توان افزاره"
+pub func DeviceRssi(d: Device): int:
+    ret d.rssi
+end
+
+@en "EventUuid"
+@fa "شناسه رویداد"
+pub func EventUuid(e: Event): str:
+    ret e.uuid
+end
+
+@en "EventValue"
+@fa "مقدار رویداد"
+pub func EventValue(e: Event): Vector<u8>:
+    ret e.value
+end
+
+@en "EventOk"
+@fa "رویداد موفق"
+pub func EventOk(e: Event): bool:
+    ret e.ok
+end
+
+@en "ServiceOk"
+@fa "سرویس موفق"
+pub func ServiceOk(s: Service): bool:
+    ret s.ok
+end
+
+@en "CharacteristicOk"
+@fa "مشخصه موفق"
+pub func CharacteristicOk(c: Characteristic): bool:
+    ret c.ok
+end
+
+@en "SimReset"
+@fa "بازنشانی شبیه‌سازی"
+pub func SimReset():
+    _ready = false
+    _uuids = HashMap {} as HashMap<int, str>
+    if not SALAM_FREESTANDING:
+        _adv = false
+        _name = ""
+        _devs = Vector {} as Vector<Device>
+        _props = HashMap {} as HashMap<int, int>
+        _vals = HashMap {} as HashMap<int, Vector<u8>>
+        _events = Vector {} as Vector<Event>
+        _client = false
+        _next = 1
+        _central = ""
+        _remote = HashMap {} as HashMap<str, Vector<u8>>
+        _written = HashMap {} as HashMap<str, Vector<u8>>
+        _notified = 0
+    end
+    ret
+end
+
+@en "SimAddBleDevice"
+@fa "افزودن افزاره شبیه‌سازی"
+pub func SimAddBleDevice(name: str, address: str, rssi: int):
+    if not SALAM_FREESTANDING:
+        _devs.Push(Device { name = name, address = address, rssi = rssi })
+    end
+    ret
+end
+
+@en "SimSetRemoteValue"
+@fa "تنظیم مقدار دور شبیه‌سازی"
+pub func SimSetRemoteValue(address: str, uuid: str, value: Vector<u8>):
+    if not SALAM_FREESTANDING:
+        _remote.Put(address + "/" + uuid, value)
+    end
+    ret
+end
+
+@en "SimRemoteWritten"
+@fa "نوشته دور شبیه‌سازی"
+pub func SimRemoteWritten(address: str, uuid: str): Vector<u8>:
+    if SALAM_FREESTANDING:
+        ret Vector {}
+    else:
+        key := address + "/" + uuid
+        empty := Vector {} as Vector<u8>
+        ret _written.Has(key) ? _written.Get(key) : empty
+    end
+end
+
+@en "SimInjectWrite"
+@fa "تزریق نوشتن شبیه‌سازی"
+pub func SimInjectWrite(c: Characteristic, value: Vector<u8>): bool:
+    if SALAM_FREESTANDING:
+        ret false
+    else:
+        ret c.ok and _sim_event(c.handle, value)
+    end
+end
+
+@en "SimSetClient"
+@fa "تنظیم مشتری شبیه‌سازی"
+pub func SimSetClient(connected: bool):
+    if not SALAM_FREESTANDING:
+        _client = connected
+    end
+    ret
+end
+
+@en "SimNotified"
+@fa "اعلان‌شده شبیه‌سازی"
+pub func SimNotified(): int:
+    if SALAM_FREESTANDING:
+        ret 0
+    else:
+        ret _notified
+    end
+end

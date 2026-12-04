@@ -113,7 +113,6 @@ for arch in $ARCHES; do
     echo "== $arch"
     triple="$arch-unknown-none"
     ctriple="$arch-unknown-none-elf"
-    extra=""
     mc=""
     case $arch in
     i686)
@@ -155,6 +154,7 @@ for arch in $ARCHES; do
         continue
     fi
     cp "$obj" main_$arch.o
+    rm -f "$obj"
     norelax=""
     [ "$arch" = riscv64 ] && norelax="--no-relax"
     ld.lld -m $emu -static --build-id=none $norelax -e _start -T "$script" -o lld_$arch.elf \
@@ -165,7 +165,9 @@ for arch in $ARCHES; do
 
     llvm-readelf -hW native_$arch.elf | grep -E "Type:|Machine:|Entry|Flags:" >n.h
     llvm-readelf -hW lld_$arch.elf | grep -E "Type:|Machine:|Entry|Flags:" >l.h
-    diff n.h l.h >/dev/null || bad "$arch: ELF header differs from lld"$(diff n.h l.h)
+    if ! diff n.h l.h >hdr.diff; then
+        bad "$arch: ELF header differs from lld: $(cat hdr.diff)"
+    fi
 
     llvm-readelf -SW native_$arch.elf | grep -E "^ +\[ *[0-9]+\] \." | grep -v "\.symtab\|\.strtab\|\.shstrtab" |
         sed 's/^ *\[ *[0-9]*\] *//' >n.s

@@ -273,7 +273,7 @@ end
 | `font-['Inter']`                                                   | `font = "Inter", "sans"`                                                                                        | `قلم`                   |
 | `italic`, `not-italic`                                             | `italic = true`, `italic = false`                                                                               | `کج`                    |
 | `tracking-wide`                                                    | `letter spacing = 0.025em`                                                                                      | `فاصله حروف`            |
-| `tracking-tight`                                                   | `letter spacing = -0.025em` (see the note below)                                                             | `فاصله حروف`            |
+| `tracking-tight`                                                   | `letter spacing = -0.025em` (see the note below)                                                                | `فاصله حروف`            |
 | `text-left`, `-center`, `-right`, `-justify`, `-start`, `-end`     | `text align = "left"`, `"center"`, `"right"`, `"justify"`, `"start"`, `"end"`                                   | `تراز متن`              |
 | `underline`, `overline`, `line-through`, `no-underline`            | `decoration = "underline"`, `"overline"`, `"strike"`, `"none"`                                                  | `تزیین متن`             |
 | `decoration-red-500`                                               | `decoration color = "#ef4444"`                                                                                  | `رنگ تزیین متن`         |

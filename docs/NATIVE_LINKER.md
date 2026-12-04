@@ -630,7 +630,7 @@ address expressions, `SORT*`, `EXCLUDE_FILE`, `BYTE`/`SHORT`/`LONG`/`QUAD`,
 and symbols from objects inside an expression. A live section that no pattern
 matches is an error that names the section and its object.
 
-### Layout
+### Freestanding layout
 
 Like `ld.lld`, the linker keeps an output section's address at the
 location counter, rounded up to the largest input alignment. It writes one
@@ -663,11 +663,13 @@ script are written as absolute symbols.
 
 `tools/bash/native-freestanding-check.sh <salam>` builds the i686 kernel in
 `tests/kernel` with `--backend=native` and with `--backend=llvm`, boots both
-in `qemu-system-x86_64` and compares the output, then compares section and
-segment layout against the `ld.lld` link of the same objects. For x86_64,
+in `qemu-system-x86_64` and compares the output, then compares section
+layout against the `ld.lld` link of the same objects. For x86_64,
 aarch64 and riscv64 there is no emulator in the check: it builds with a small
-boot stub, compares the layout with `ld.lld`, and compares every branch and
-call target (as function plus offset) with the `lld` result.
+boot stub, compares the layout with `ld.lld` (riscv64 against `--no-relax`),
+and compares every branch and call target (as function plus offset) with the
+`lld` result. Data references (`auipc`/`addi`, `adrp`/`add`, RIP-relative) are
+not compared, and no x86_64, aarch64 or riscv64 image is executed.
 
 ## Later phases
 

@@ -1,0 +1,451 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+@en "serial"
+@fa "درگاه سریال"
+package serial
+
+import mem
+import os.internal.fdio
+import str
+import time
+
+if SALAM_OS_WINDOWS:
+    link dynamic "kernel32"
+
+    extern:
+        func CreateFileA(
+            name: str,
+            access: u32,
+            share: u32,
+            security: void*,
+            disposition: u32,
+            flags: u32,
+            template: void*
+        ): void*
+        func GetCommState(h: void*, dcb: void*): int
+        func SetCommState(h: void*, dcb: void*): int
+        func SetCommTimeouts(h: void*, t: void*): int
+        func PurgeComm(h: void*, flags: u32): int
+        func EscapeCommFunction(h: void*, func_code: u32): int
+        func CloseHandle(h: void*): int
+    end
+else:
+    extern:
+        func open(path: str, flags: int, ...): int
+        func close(fd: int): int
+        func tcgetattr(fd: int, t: void*): int
+        func tcsetattr(fd: int, act: int, t: void*): int
+        func cfmakeraw(t: void*)
+        func cfsetspeed(t: void*, speed: usize): int
+        func tcdrain(fd: int): int
+        func tcflush(fd: int, queue: int): int
+    end
+end
+
+@en "PARITY_NONE"
+@fa "بدون توازن"
+pub const PARITY_NONE := 0
+
+@en "PARITY_EVEN"
+@fa "توازن زوج"
+pub const PARITY_EVEN := 1
+
+@en "PARITY_ODD"
+@fa "توازن فرد"
+pub const PARITY_ODD := 2
+
+@en "Port"
+@fa "درگاه"
+pub struct Port:
+    @en "path"
+    @fa "مسیر"
+    pub path: str = ""
+    @en "handle"
+    @fa "دستگیره"
+    pub handle: i64 = -1
+    @en "ok"
+    @fa "موفق"
+    pub ok: bool = false
+    @en "baud"
+    @fa "نرخ"
+    pub baud: int = 0
+end
+
+func _termios_cap(): int:
+    ret 128
+end
+
+func _lflag_off(): int:
+    if SALAM_OS_MAC:
+        ret 24
+    end
+    ret 12
+end
+
+func _cflag_off(): int:
+    if SALAM_OS_MAC:
+        ret 16
+    end
+    ret 8
+end
+
+func _wide_flags(): bool:
+    ret SALAM_OS_MAC
+end
+
+func _vmin_off(): int:
+    if SALAM_OS_MAC:
+        ret 48
+    else SALAM_OS_BSD:
+        ret 32
+    end
+    ret 23
+end
+
+func _vtime_off(): int:
+    ret _vmin_off() - 1 + (SALAM_OS_MAC or SALAM_OS_BSD ? 2 : 0)
+end
+
+func _flag_csize(): int:
+    ret SALAM_OS_MAC or SALAM_OS_BSD ? 0x300 : 0x30
+end
+
+func _flag_cs(bits: int): int:
+    mut idx := bits - 5
+    if idx < 0 or idx > 3:
+        idx = 3
+    end
+    ret (SALAM_OS_MAC or SALAM_OS_BSD ? 0x100 : 0x10) * idx
+end
+
+func _flag_cstopb(): int:
+    ret SALAM_OS_MAC or SALAM_OS_BSD ? 0x400 : 0x40
+end
+
+func _flag_cread(): int:
+    ret SALAM_OS_MAC or SALAM_OS_BSD ? 0x800 : 0x80
+end
+
+func _flag_parenb(): int:
+    ret SALAM_OS_MAC or SALAM_OS_BSD ? 0x1000 : 0x100
+end
+
+func _flag_parodd(): int:
+    ret SALAM_OS_MAC or SALAM_OS_BSD ? 0x2000 : 0x200
+end
+
+func _flag_clocal(): int:
+    ret SALAM_OS_MAC or SALAM_OS_BSD ? 0x8000 : 0x800
+end
+
+func _o_noctty(): int:
+    if SALAM_OS_MAC or SALAM_OS_BSD:
+        ret 0x20000
+    end
+    ret 0x100
+end
+
+func _o_nonblock(): int:
+    if SALAM_OS_MAC or SALAM_OS_BSD:
+        ret 4
+    end
+    ret 0x800
+end
+
+func _speed(baud: int): usize:
+    if SALAM_OS_MAC or SALAM_OS_BSD:
+        ret baud as usize
+    end
+    if baud == 1200:
+        ret 9
+    else baud == 2400:
+        ret 11
+    else baud == 4800:
+        ret 12
+    else baud == 9600:
+        ret 13
+    else baud == 19200:
+        ret 14
+    else baud == 38400:
+        ret 15
+    else baud == 57600:
+        ret 4097
+    else baud == 115200:
+        ret 4098
+    else baud == 230400:
+        ret 4099
+    else baud == 460800:
+        ret 4100
+    else baud == 921600:
+        ret 4103
+    end
+    ret 0
+end
+
+func _get_flag(base: void*, off: int): i64:
+    if _wide_flags():
+        p := ((base as i64) + off as i64) as i64*
+        ret p[0]
+    end
+    q := ((base as i64) + off as i64) as u32*
+    ret q[0] as i64
+end
+
+func _set_flag(base: void*, off: int, v: i64):
+    if _wide_flags():
+        p := ((base as i64) + off as i64) as i64*
+        p[0] = v
+    else:
+        q := ((base as i64) + off as i64) as u32*
+        q[0] = v as u32
+    end
+end
+
+@en "IsOpen"
+@fa "باز است"
+pub func IsOpen(p: Port): bool:
+    ret p.ok
+end
+
+@en "Supported"
+@fa "پشتیبانی می‌شود"
+pub func Supported(): bool:
+    ret SALAM_OS_LINUX or SALAM_OS_MAC or SALAM_OS_BSD or SALAM_OS_WINDOWS
+end
+
+@en "Valid"
+@fa "معتبر"
+pub func Valid(baud: int, data_bits: int, parity: int, stop_bits: int): bool:
+    if baud <= 0 or data_bits < 5 or data_bits > 8:
+        ret false
+    end
+    if parity < 0 or parity > 2:
+        ret false
+    end
+    ret stop_bits == 1 or stop_bits == 2
+end
+
+@en "OpenFormat"
+@fa "باز کردن با قالب"
+pub func OpenFormat(
+    path: str,
+    baud: int,
+    data_bits: int,
+    parity: int,
+    stop_bits: int
+): Port:
+    mut p := Port { path = path, baud = baud }
+    if not Valid(baud, data_bits, parity, stop_bits):
+        ret p
+    end
+    if SALAM_OS_WINDOWS:
+        name := str.StartsWith(path, "\\\\.\\") ? path : "\\\\.\\" + path
+        h := CreateFileA(name, 0xC0000000 as u32, 0 as u32, null, 3 as u32, 0 as u32, null)
+        if (h as i64) == -1 or (h as i64) == 0:
+            ret p
+        end
+        dcb := mem.AllocateZeroed(64 as u64)
+        defer mem.Free(dcb)
+        if GetCommState(h, dcb) == 0:
+            CloseHandle(h)
+            ret p
+        end
+        w := dcb as u32*
+        w[0] = 28 as u32
+        w[1] = baud as u32
+        mut bits := 1 as u32
+        if parity != 0:
+            bits |= 2 as u32
+        end
+        bits |= (1 as u32) << (4 as u32)
+        bits |= (1 as u32) << (12 as u32)
+        w[2] = bits
+        b := dcb as u8*
+        b[18] = data_bits as u8
+        b[19] = parity as u8
+        b[20] = (stop_bits == 2 ? 2 : 0) as u8
+        if SetCommState(h, dcb) == 0:
+            CloseHandle(h)
+            ret p
+        end
+        t := mem.AllocateZeroed(20 as u64)
+        defer mem.Free(t)
+        tt := t as u32*
+        tt[0] = 0xFFFFFFFF as u32
+        tt[1] = 0 as u32
+        tt[2] = 50 as u32
+        tt[3] = 0 as u32
+        tt[4] = 1000 as u32
+        SetCommTimeouts(h, t)
+        p.handle = h as i64
+        p.ok = true
+        ret p
+    else:
+        fd := open(path, 2 | _o_noctty() | _o_nonblock())
+        if fd < 0:
+            ret p
+        end
+        saved := mem.AllocateZeroed(_termios_cap() as u64)
+        defer mem.Free(saved)
+        if tcgetattr(fd, saved) != 0:
+            close(fd)
+            ret p
+        end
+        cfmakeraw(saved)
+        if cfsetspeed(saved, _speed(baud)) != 0:
+            close(fd)
+            ret p
+        end
+        mut cf := _get_flag(saved, _cflag_off())
+        cf &= ~(_flag_csize() as i64)
+        cf &= ~(_flag_cstopb() as i64)
+        cf &= ~(_flag_parenb() as i64)
+        cf &= ~(_flag_parodd() as i64)
+        cf |= _flag_cs(data_bits) as i64
+        cf |= (_flag_cread() | _flag_clocal()) as i64
+        if stop_bits == 2:
+            cf |= _flag_cstopb() as i64
+        end
+        if parity != 0:
+            cf |= _flag_parenb() as i64
+        end
+        if parity == 2:
+            cf |= _flag_parodd() as i64
+        end
+        _set_flag(saved, _cflag_off(), cf)
+        vmin := ((saved as i64) + _vmin_off() as i64) as i8*
+        vtime := ((saved as i64) + _vtime_off() as i64) as i8*
+        vmin[0] = 0 as i8
+        vtime[0] = 0 as i8
+        if tcsetattr(fd, 2, saved) != 0:
+            close(fd)
+            ret p
+        end
+        p.handle = fd as i64
+        p.ok = true
+        ret p
+    end
+end
+
+@en "Open"
+@fa "باز کردن"
+pub func Open(path: str, baud: int): Port:
+    ret OpenFormat(path, baud, 8, PARITY_NONE, 1)
+end
+
+@en "Close"
+@fa "بستن"
+pub func Close(p &: Port):
+    if not p.ok:
+        ret
+    end
+    if SALAM_OS_WINDOWS:
+        CloseHandle(p.handle as void*)
+    else:
+        close(p.handle as int)
+    end
+    p.ok = false
+    p.handle = -1
+end
+
+@en "WriteBytes"
+@fa "نوشتن بایت‌ها"
+pub func WriteBytes(p: Port, data: void*, n: int): bool:
+    if not p.ok:
+        ret false
+    end
+    ret fdio.WriteAll(p.handle, data, n)
+end
+
+@en "Write"
+@fa "نوشتن"
+pub func Write(p: Port, text: str): bool:
+    ret WriteBytes(p, text as void*, text.Len())
+end
+
+@en "WriteByte"
+@fa "نوشتن بایت"
+pub func WriteByte(p: Port, value: int): bool:
+    b := mem.Allocate(1 as u64)
+    defer mem.Free(b)
+    (b as u8*)[0] = value as u8
+    ret WriteBytes(p, b, 1)
+end
+
+@en "ReadByte"
+@fa "خواندن بایت"
+pub func ReadByte(p: Port, timeout_ms: int): int:
+    if not p.ok:
+        ret -1
+    end
+    b := mem.Allocate(1 as u64)
+    defer mem.Free(b)
+    if SALAM_OS_WINDOWS:
+        mut waited := 0
+        until waited > timeout_ms:
+            n := fdio.ReadRaw(p.handle, b, 1)
+            if n > 0:
+                ret (b as u8*)[0] as int
+            end
+            waited += 50
+        end
+        ret -1
+    end
+    if fdio.PollRead(p.handle, timeout_ms) <= 0:
+        ret -1
+    end
+    n := fdio.ReadRaw(p.handle, b, 1)
+    if n <= 0:
+        ret -1
+    end
+    ret (b as u8*)[0] as int
+end
+
+@en "ReadLine"
+@fa "خواندن خط"
+pub func ReadLine(p: Port, timeout_ms: int): str:
+    buf := mem.AllocateZeroed(4097 as u64)
+    raw := buf as u8*
+    mut n := 0
+    mut left := timeout_ms
+    until left >= 0 and n < 4096:
+        c := ReadByte(p, left < 100 ? left : 100)
+        if c < 0:
+            left -= 100
+        else:
+            if c == 10:
+                break
+            end
+            if c != 13:
+                raw[n] = c as u8
+                n++
+            end
+        end
+    end
+    ret buf as str
+end
+
+@en "Flush"
+@fa "تخلیه"
+pub func Flush(p: Port):
+    if not p.ok:
+        ret
+    end
+    if SALAM_OS_WINDOWS:
+        PurgeComm(p.handle as void*, 0xF as u32)
+    else:
+        tcdrain(p.handle as int)
+        tcflush(p.handle as int, 0)
+    end
+end

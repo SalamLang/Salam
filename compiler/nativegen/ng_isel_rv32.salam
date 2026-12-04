@@ -1,0 +1,83 @@
+package nativegen
+
+func rv32_gp_arg(g &: Ng, r: int, ncrn &: int, nsaa &: int, mask &: i64):
+    if ncrn < 8:
+        gr := k_a64_gp[ncrn]
+        _c := e_copy(g, gr, r)
+        mask |= ((1 as i64) << (gr as i64))
+        ncrn++
+        ret
+    end
+    _s := e_mr(g, M_ST, 4, mem_bi(RSP, nsaa as i64), r)
+    nsaa += 4
+end
+
+func rv32_pair_align(ncrn &: int, nsaa &: int):
+    if (ncrn & 1) == 1:
+        ncrn++
+    end
+    if ncrn >= 8:
+        nsaa = align_up(nsaa, 8)
+    end
+end
+
+func place_args_rv32(g &: Ng, args: Vector<int>, cls: Vector<int>): i64:
+    mut mask := 0 as i64
+    n := args.Len()
+    mut ncrn := 0
+    mut nsaa := 0
+    mut p := 0
+    until p < n:
+        if cls[p] == 4 and p + 1 < n:
+            rv32_pair_align(ncrn, nsaa)
+            rv32_gp_arg(g, args[p], ncrn, nsaa, mask)
+            rv32_gp_arg(g, args[p + 1], ncrn, nsaa, mask)
+            p++
+        else:
+            rv32_gp_arg(g, args[p], ncrn, nsaa, mask)
+        end
+        p++
+    end
+    g.last_argsz = nsaa
+    al := align_up(nsaa, 16)
+    if al > g.mc.out_args:
+        g.mc.out_args = al
+    end
+    ret mask
+end
+
+func entry_args_rv32(g &: Ng):
+    mut ncrn := 0
+    mut nsaa := 0
+    if is_agg(g, g.f_ret) and not g.f_cabi:
+        g.retp = gpr(g)
+        _c := e_copy(g, g.retp, RAX)
+        ncrn = 1
+    end
+    repeat g.f_args.Len() in k:
+        v := g.f_args[k]
+        t := g.v_ty[v]
+        fl := k < g.f_argf.Len() ? g.f_argf[k] : 0
+        agg := is_agg(g, t)
+        if (fl & IF_PAIR) != 0:
+            rv32_pair_align(ncrn, nsaa)
+        end
+        r := vnew(g, 0)
+        if ncrn < 8:
+            gr := k_a64_gp[ncrn]
+            _cg := e_copy(g, r, gr)
+            dv_entry_arg(g, v, 1, gr)
+            ncrn++
+        else:
+            _lg := e_rm(g, M_LD, 4, r, Mem { k = MK_ARG, d = (16 + nsaa) as i64 })
+            nsaa += 4
+        end
+        if agg:
+            g.vak[v] = AK_PTR
+            g.var_[v] = r
+            g.vao[v] = 0
+        end
+        g.vv[v] = r
+    end
+    ca_entry_sret(g)
+end

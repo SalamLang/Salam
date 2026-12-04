@@ -229,7 +229,8 @@ builds; most are always on, a few are opt-in with `salam check --lint=NAME`.
   lambda (or another lambda) also uses, so the write only changes the lambda's
   own copy. A lambda that is the only user of its state is not reported. Keep
   shared state in a one-element `Vector`, behind a pointer, or return the new
-  value.
+  value. When the lambda only assigns the variable and never reads it, the
+  write is lost for certain and it is error **E348**.
 - **Opt-in checks** are named with `salam check --lint=NAME[,NAME]` or
   `lint-NAME = true` under `[build]` in `salam.toml`. `all` turns on every one.
   `--lint=no-fallthrough` is still accepted and does nothing: the rule it

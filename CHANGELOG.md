@@ -19,9 +19,13 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Changed
 
+- Lambda parameters may be typed and untyped in one list, `(a, b: int)`, when the callee fixes the untyped ones. An untyped lambda also takes its parameter types from a struct literal field, an assignment to a `func`-typed variable or field, and the `ret` of a function that returns a `func` type.
+- Named arguments work for calls through an interface value, pick the overload that accepts the given names, and may skip a parameter whose default is a constant expression of literals (`2 * 3`).
+
 - Named arguments work for a lambda held in an immutable variable (`area(h = 3, w = 4)`). A function-typed parameter still has no names (E334).
 - `"""` strings take `${{ expr }}` holes like `"..."` strings, and `\u{...}` is accepted in char literals up to `\u{7F}`. The messages for an unterminated or empty `${{` hole are now the same in every compiler stage, so the Persian text also shows when the compiler is built from the seed.
 - `salam translate` keeps the `go` statement and `fallthrough` (Persian `برو` and `عبور`) instead of transliterating them, and a Persian `پرتاب خطا` followed by `،` is read as the keyword.
+- Warning W336 (a started task writes a `mut` global without a lock) now follows plain calls into functions of the same file, three levels deep, and treats channel and `sync` calls as synchronization. It stays a warning. (#4644)
 
 - A file with more than 100 errors (or 100 warnings) prints the first 100 and then one line saying the rest are not shown. The exit code and `--diag-format` output are unchanged. Reporting 16000 errors in one file took about 7 seconds, because every report re-read the source from its first line; it now takes under half a second.
 - A top-level `if` (conditional compilation) and a statement `if` share one parser, so a missing `end` gives the same "missing 'end'" message and `elif` gets the same "write 'else'" hint in both.
@@ -33,7 +37,13 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 - A `"""` string holding `${{` now interpolates; write `$${{` to keep the characters. No such string existed in the repository.
 
 - A `switch` arm that can reach the next arm without ending in `break`, `ret`, `continue` or `throw` is an error (E339, Persian message with `عبور`): running on into the next arm must be written with `fallthrough` (`عبور`), alone on the last line of the arm. An empty arm that only stacks labels is the same case; write `1, 2:`. `salam check --fix` adds `fallthrough`, which keeps the program exactly as it behaved. `--lint=no-fallthrough` and `lint-no-fallthrough` are accepted and do nothing (the rule is always on); `match` is unchanged. Migrating the repository also found two missing `break`s in the switch-lint fixer, which wrote `>` for `<` and `<=` (#4610).
+
+- Signed integer overflow is a runtime error in development builds (#4634): `+ - *`, unary `-`, `++ --`, compound assignments and `/ %` of the minimum value by -1 on `i8 i16 i32 i64` stop with `runtime error: signed integer overflow in addition at main.salam:4` and exit code 1, on the C, LLVM, native, vm and tree backends. Before, the result wrapped silently. Unsigned arithmetic and explicit casts still wrap; code that wants wrapping uses unsigned types or `math.WrappingAdd/Sub/Mul`. `--release` emits no checks. The JS backend still wraps. `--no-overflow-trap` turns the checks off for one build.
 - `else if cond:` is an error (E424, Persian `وگرنه اگر شرط:`): a chain of conditions is written `else cond:`, one keyword for the job. The fix-it removes the `if`, and `salam check --fix` applies it. `else cond:`, `else:` and chains inside an if expression are unchanged. The repository itself, its docs, books and lessons now use `else cond:` everywhere. (#4581)
+- A `match` on an integer, `char` or `str` without an `else` arm is error E342 (it was warning W342). A value that matches no arm stops the program at run time, and such a `match` cannot list every value. For a statement `match` the fix-it adds `else: end` and `salam check --fix` applies it; an expression `match` needs an `else` arm with a value you choose. Enum and Variant matches keep E079 and E080. (#4641)
+- A method called on a type parameter that has no bound is error E341 (it was warning W341): `func Call<T>(a: T): int: ret a.Size() end`. An unbounded `T` has no methods, so the body only worked for the types that happened to have one. Declare an interface with the method and bound the parameter, `func Call<T: Sized>(a: T)`. The implicit type parameters of a function whose parameters have no written type are not checked. (#4642)
+- A lambda that writes a captured `mut` local and never reads it is error E339: the lambda changes its own copy, nothing looks at it and the variable outside never changes. Lambdas that also read the variable (counters) keep warning W330 when code outside uses it. Keep shared state in a one-element `Vector`, behind a pointer, or return the value. ()
+- A lambda that writes a captured `mut` local and never reads it is error E348: the lambda changes its own copy, nothing looks at it and the variable outside never changes. Lambdas that also read the variable (counters) keep warning W330 when code outside uses it. Keep shared state in a one-element `Vector`, behind a pointer, or return the value. (#4643)
 
 ## 0.7.4 (2026-12-01)
 

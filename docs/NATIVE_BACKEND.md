@@ -363,7 +363,9 @@ The frontend is shared with the LLVM backend. `llvmgen` lowers the checked
 AST to textual LLVM IR exactly as it does for `--backend=llvm`, and nativegen
 reads that text instead of handing it to LLVM. Every language feature, std
 package and platform quirk llvmgen already handles therefore works here too,
-and the two backends cannot drift apart on semantics.
+and the two backends cannot drift apart on semantics. nativegen does not use
+the LLVM library; it reads the part of the IR text that llvmgen writes, which
+[design/SALAM_IR.md](design/SALAM_IR.md) lists.
 
 All of it lives in `compiler/nativegen/`:
 

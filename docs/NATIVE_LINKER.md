@@ -626,7 +626,7 @@ files in order, then the runtime.
 Everything else is an error that names the construct, with the script file and
 line: `MEMORY`, `PHDRS`, `INCLUDE`, `ASSERT`, `AT(...)`, `> region`, section
 address expressions, `SORT*`, `EXCLUDE_FILE`, `BYTE`/`SHORT`/`LONG`/`QUAD`,
-`FILL`, `SIZEOF`, `ADDR`, file name patterns other than `*`, `[` in a pattern,
+`FILL`, `SIZEOF`, `ADDR`, filename patterns other than `*`, `[` in a pattern,
 and symbols from objects inside an expression. A live section that no pattern
 matches is an error that names the section and its object.
 

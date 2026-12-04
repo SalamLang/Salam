@@ -83,7 +83,7 @@ timeout "$LIMIT" qemu-system-x86_64 -machine q35 -m 256 \
 rc=$?
 tr -d '\r' <"$work/serial.log" >"$work/serial.txt"
 while IFS= read -r line; do
-    if ! grep -a -F -x -q -- "$line" "$work/serial.txt" && ! grep -a -F -q -- "$line" "$work/serial.txt"; then
+    if ! grep -a -F -x -q -- "$line" "$work/serial.txt"; then
         echo "FAIL: the console did not print: $line"
         fail=1
     fi
@@ -96,6 +96,9 @@ Salam UEFI has 10 bytes
 EOF
 if [ "$rc" -eq 124 ]; then
     echo "FAIL: the machine did not shut down within ${LIMIT}s"
+    fail=1
+elif [ "$rc" -ne 0 ]; then
+    echo "FAIL: qemu exited with status $rc"
     fail=1
 fi
 if [ "$fail" -ne 0 ]; then

@@ -85,7 +85,7 @@ func elf_rtype(g &: Ng, t: int): int:
         end
         ret 0
     end
-    if g.arch == NG_ARCH_RV64:
+    if is_rv(g):
         switch t:
             R_ABS64: ret 2 end
             R_ABS32: ret 1 end
@@ -168,7 +168,7 @@ func elf_machine(g &: Ng): int:
     if g.arch == NG_ARCH_A64: ret 183 end
     if g.arch == NG_ARCH_X86: ret 3 end
     if g.arch == NG_ARCH_ARM: ret 40 end
-    if g.arch == NG_ARCH_RV64: ret 243 end
+    if is_rv(g): ret 243 end
     ret 62
 end
 
@@ -330,8 +330,9 @@ func write_elf(g &: Ng, path: str): bool:
         rv_pclabels(g)
     end
     x32 := g.wsz == 4
+    rela32 := g.arch == NG_ARCH_RV32
     se := x32 ? 16 : 24
-    re := x32 ? 8 : 24
+    re := rela32 ? 12 : (x32 ? 8 : 24)
     pw := x32 ? 4 : 8
     secs := elf_secs(g)
     nds := secs.Len()
@@ -414,7 +415,14 @@ func write_elf(g &: Ng, path: str): bool:
                     idx = shidx[g.sy_sec[s2]]
                     addend += (g.sy_off[s2] as i64)
                 end
-                if x32:
+                if rela32:
+                    ob_le(rbufs, g.r_off[ri] as i64, 4)
+                    ob_le(
+                        rbufs, ((idx as i64) << (8 as i64)) | (elf_rtype(g, g.r_type[ri]) as i64),
+                        4
+                    )
+                    ob_le(rbufs, addend, 4)
+                else x32:
                     mut sb := sec_bytes(g, rs)
                     if armc:
                         arm_embed(sb, g.r_off[ri], rt, addend)
@@ -449,7 +457,7 @@ func write_elf(g &: Ng, path: str): bool:
     end
     each sc2 in secs:
         nm_relsec.Push(shstr.b.Len())
-        ob_str(shstr, (x32 ? ".rel" : ".rela") + dbg_sec_name(g, sc2, elf_name(sc2)))
+        ob_str(shstr, (x32 and not rela32 ? ".rel" : ".rela") + dbg_sec_name(g, sc2, elf_name(sc2)))
     end
     nm_sym := shstr.b.Len()
     ob_str(shstr, ".symtab")
@@ -526,7 +534,7 @@ func write_elf(g &: Ng, path: str): bool:
             o,
             x32,
             nm_relsec[q2],
-            x32 ? 9 : 4,
+            x32 and not rela32 ? 9 : 4,
             0x40,
             rel_file_off + rstart[q2],
             rsize[q2],
@@ -553,7 +561,12 @@ func write_elf(g &: Ng, path: str): bool:
     put_le(o, 20, 1 as i64, 4)
     if x32:
         put_le(o, 32, sh_off as i64, 4)
-        put_le(o, 36, (g.arch == NG_ARCH_ARM ? 0x05000400 : g.elf_flags) as i64, 4)
+        put_le(
+            o,
+            36,
+            (g.arch == NG_ARCH_ARM ? 0x05000400 : (rela32 ? (g.uses_rvc ? 1 : 0) : g.elf_flags)) as i64,
+            4
+        )
         put_le(o, 40, 52 as i64, 2)
         put_le(o, 46, 40 as i64, 2)
         put_le(o, 48, nsec as i64, 2)

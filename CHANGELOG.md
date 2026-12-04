@@ -30,6 +30,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 ### Fixed
 
 - A component instance that leaves out a callback parameter whose only use is a handler calling it (`click = (): close() end` with no `close` given) builds. The handler used to become an empty function, which was E061.
+- A negative size written in a layout (`top = -160`, `margin top = 0 - 8`) was refused as a quoted size (E018) because the folded value is stored as text. It is a plain size now.
 - A component variable set once from a call that reads no parameter or other variable (`id := next_id("x") as str`) is made once per instance instead of on every render, so an id built that way stays the same across renders.
 - A lambda that holds `if n < items.Len():` no longer breaks the header of the `on change` hook after it: a `(` straight after a name or `)` is a call, not the start of a lambda.
 - A component parameter given a fixed value at its use site (`Modal: open = true`), or left at its default, may be the condition of an `if` in the component, also negated (`if not searchable:`) and inside handlers and local lambdas. That condition used to be E068 ("always true" or "always false"), since the value is fixed for that one instance.

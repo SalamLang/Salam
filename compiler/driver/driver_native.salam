@@ -41,6 +41,9 @@ func native_target_os(triple: str, err &: str): int:
         end
         ret host
     end
+    if native_none_target(triple):
+        ret ng.NG_OS_LINUX
+    end
     if native_target_arch(triple) < 0:
         err = co.Format1(
             i18.Tr(
@@ -68,6 +71,15 @@ func native_target_os(triple: str, err &: str): int:
         i18.Tr("the native backend supports Linux and Windows targets, not '%s'"), co.ArgStr(triple)
     )
     ret -1
+end
+
+func native_none_target(triple: str): bool:
+    if not target_is_freestanding(triple) or not str.Contains(triple, "-none"):
+        ret false
+    end
+    ta := tri_arch(triple)
+    ret str.Equals(ta, "x86_64") or str.Equals(ta, "i686") or str.Equals(ta, "aarch64") or
+        str.Equals(ta, "riscv64")
 end
 
 func native_target_arch(triple: str): int:
@@ -1487,6 +1499,71 @@ func non_linux_host_triple(): str:
     ret glibc_host_arch() + suffix
 end
 
+func native_image_base_ok(text: str): bool:
+    mut ok := false
+    _v := nl.ParseAddress(text, ok)
+    ret ok
+end
+
+func native_link_free(lgr: lg.Logger, obj: str, exe: str, o: lv.Options, mode: str): int:
+    if str.Equals(mode, "system"):
+        lg.Log(
+            lgr,
+            lg.PH_DRIVER,
+            lg.LOG_ERROR,
+            "freestanding native builds use the built-in linker; --linker=system is not supported"
+        )
+        ret 1
+    end
+    mut l := nl.New()
+    nl.SetFreestanding(l)
+    if o.protect:
+        l.strip = true
+    end
+    nl.AddInput(l, obj)
+    each eo in o.extra_objects:
+        nl.AddInput(l, eo)
+    end
+    each ll in o.link_libs:
+        spec := lib_spec(ll)
+        if str.Len(spec) == 0:
+            continue
+        end
+        if link_spec_is_path(spec) and (str.EndsWith(spec, ".o") or str.EndsWith(spec, ".obj") or
+            str.EndsWith(spec, ".a")) and not str.StartsWith(ll, "-l"):
+            nl.AddInput(l, spec)
+        else:
+            lg.Log(
+                lgr,
+                lg.PH_DRIVER,
+                lg.LOG_ERROR,
+                "freestanding native builds link only object files and archives given by path; cannot link '" +
+                    ll + "'"
+            )
+            ret 1
+        end
+    end
+    if str.Len(o.entry_symbol) > 0:
+        nl.SetEntry(l, o.entry_symbol)
+    end
+    if str.Len(o.linker_script) > 0:
+        nl.SetLinkerScript(l, o.linker_script)
+    end
+    if str.Len(o.image_base) > 0:
+        mut base_ok := false
+        base := nl.ParseAddress(o.image_base, base_ok)
+        if base_ok:
+            nl.SetImageBase(l, base)
+        end
+    end
+    if not nl.Link(l, exe):
+        lg.Log(lgr, lg.PH_DRIVER, lg.LOG_ERROR, nl.Error(l))
+        ret 1
+    end
+    lg.Log(lgr, lg.PH_DRIVER, lg.LOG_INFO, "built-in link: " + nl.Stats(l))
+    ret 0
+end
+
 func builtin_link_mode(lgr: lg.Logger, obj: str, exe: str, triple: str, o: lv.Options, mode: str): int:
     if not str.Equals(mode, "auto") and not str.Equals(
         mode, "builtin"
@@ -1500,6 +1577,9 @@ func builtin_link_mode(lgr: lg.Logger, obj: str, exe: str, triple: str, o: lv.Op
             )
         )
         ret 2
+    end
+    if native_none_target(triple):
+        ret native_link_free(lgr, obj, exe, o, mode)
     end
     if str.Equals(mode, "system"):
         ret -1
@@ -1700,6 +1780,7 @@ func native_finish(lgr: lg.Logger, opt &: Dr, o: lv.Options, ll_src: str, ok: bo
     mut g := ng.New(tos)
     ng.SetArch(g, native_target_arch(triple))
     g.release = o.release
+    g.pcrel = native_none_target(triple)
     g.emit_asm = opt.native_asm
     g.fast_math = opt.fast_math
     if not native_set_cpu(lgr, opt, g):

@@ -865,6 +865,26 @@ SALAM_WEAK int64_t __moddi3(int64_t n, int64_t d)
     (void)rt_udivmod64(un, ud, &r);
     return n < 0 ? (int64_t)((uint64_t)0 - r) : (int64_t)r;
 }
+
+SALAM_WEAK uint64_t __ashldi3(uint64_t n, int b)
+{
+    return n << (b & 63);
+}
+
+SALAM_WEAK uint64_t __lshrdi3(uint64_t n, int b)
+{
+    return n >> (b & 63);
+}
+
+SALAM_WEAK int64_t __ashrdi3(int64_t n, int b)
+{
+    return n >> (b & 63);
+}
+
+SALAM_WEAK int64_t __muldi3(int64_t a, int64_t b)
+{
+    return (int64_t)((uint64_t)a * (uint64_t)b);
+}
 #endif
 
 static uint64_t rt_udiv64(uint64_t value, uint32_t base, uint32_t *rem)

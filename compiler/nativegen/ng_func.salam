@@ -314,41 +314,15 @@ func parse_gep(g &: Ng): int:
     _ib := eat_kw(g, KW_INBOUNDS)
     t0 := parse_type(g)
     expect(g, 44)
-    mut cur_v := parse_tv(g)
-    mut ty := t0
-    mut first := true
-    mut off := 0 as i64
-    mut last := -1
+    base := parse_tv(g)
+    mut gb := GepB {}
+    b_gep_begin(gb, t0, base)
     until eat(g, 44):
         it := parse_type(g)
         iv := parse_val(g, it)
-        mut step := 0 as i64
-        mut is_struct := false
-        if first:
-            step = tsize(g, ty) as i64
-            first = false
-        else g.t_kind[ty] == TK_STRUCT:
-            is_struct = true
-        else g.t_kind[ty] == TK_ARRAY:
-            ty = g.t_elem[ty]
-            step = tsize(g, ty) as i64
-        end
-        if is_struct:
-            fi := g.v_i[iv] as int
-            off += field_off(g, ty, fi) as i64
-            ty = field_ty(g, ty, fi)
-        else g.v_kind[iv] == VK_INT:
-            off += g.v_i[iv] * step
-        else:
-            last = addr_ins(g, cur_v, iv, step, off)
-            cur_v = new_res(g, last)
-            off = 0 as i64
-        end
+        b_gep_index(g, gb, iv)
     end
-    if last < 0 or off != (0 as i64):
-        last = addr_ins(g, cur_v, -1, 1 as i64, off)
-    end
-    ret last
+    ret b_gep_end(g, gb)
 end
 
 func agg_offset(g &: Ng, t0: int, rty &: int): i64:
@@ -583,19 +557,6 @@ func parse_call(g &: Ng): int:
         g.pool.Push(aux)
         na++
     end
-    i := emit_ins(g, OP_CALL, rt, callee, -1, -1)
-    g.i_ps[i] = ps
-    g.i_pcount[i] = na
-    g.i_x[i] = nfixed
-    if nfixed >= 0:
-        g.i_f[i] = IF_VARARG
-    end
-    if stdc:
-        g.i_f[i] |= IF_STDCALL
-    end
-    if ccc:
-        g.i_f[i] |= IF_CCC
-    end
     mut nr := false
     until true:
         skip_sp(g)
@@ -616,10 +577,7 @@ func parse_call(g &: Ng): int:
             nr = true
         end
     end
-    if nr:
-        g.i_f[i] |= IF_NORET
-    end
-    ret i
+    ret b_call(g, rt, callee, ps, na, nfixed, stdc, ccc, nr)
 end
 
 func word_str_at(g &: Ng, save: int): str:
@@ -636,14 +594,11 @@ func parse_instr(g &: Ng, res: int):
     mut i := -1
     if k == KW_ALLOCA:
         t := parse_type(g)
-        i = emit_ins(g, OP_ALLOCA, T_PTR, -1, -1, -1)
-        g.i_x[i] = t
+        mut cv := -1
         if eat(g, 44) and is_type_start(g):
-            cv := parse_tv(g)
-            if g.v_kind[cv] == VK_INT:
-                g.i_d[i] = g.v_i[cv]
-            end
+            cv = parse_tv(g)
         end
+        i = b_alloca(g, t, cv)
     else k == KW_LOAD:
         mut fl := 0
         if eat_kw(g, KW_ATOMIC):
@@ -655,8 +610,7 @@ func parse_instr(g &: Ng, res: int):
         t2 := parse_type(g)
         expect(g, 44)
         pv := parse_tv(g)
-        i = emit_ins(g, OP_LOAD, t2, pv, -1, line_tbaa(g))
-        g.i_f[i] = fl
+        i = b_load(g, t2, pv, fl, line_tbaa(g))
     else k == KW_STORE:
         mut fl2 := 0
         if eat_kw(g, KW_ATOMIC):
@@ -671,9 +625,7 @@ func parse_instr(g &: Ng, res: int):
         if (fl2 & IF_ATOMIC) != 0 and line_has(g, "seq_cst"):
             fl2 |= IF_SEQ
         end
-        i = emit_ins(g, OP_STORE, T_VOID, sv, pv2, line_tbaa(g))
-        g.i_f[i] = fl2
-        g.i_x[i] = g.v_ty[sv]
+        i = b_store(g, sv, pv2, fl2, line_tbaa(g))
     else k == KW_GEP:
         i = parse_gep(g)
     else binop_of(k) >= 0:
@@ -683,15 +635,12 @@ func parse_instr(g &: Ng, res: int):
         av := parse_val(g, t3)
         expect(g, 44)
         bv := parse_val(g, t3)
-        i = emit_ins(g, op, t3, av, bv, -1)
-        if nsw:
-            g.i_f[i] = IF_NSW
-        end
+        i = b_bin(g, op, t3, av, bv, nsw)
     else k == KW_FNEG:
         skip_flags(g)
         t4 := parse_type(g)
         av2 := parse_val(g, t4)
-        i = emit_ins(g, OP_FNEG, t4, av2, -1, -1)
+        i = b_fneg(g, t4, av2)
     else k == KW_ICMP or k == KW_FCMP:
         if k == KW_FCMP:
             skip_flags_pred(g)
@@ -710,8 +659,7 @@ func parse_instr(g &: Ng, res: int):
         av3 := parse_val(g, t5)
         expect(g, 44)
         bv3 := parse_val(g, t5)
-        i = emit_ins(g, op2, T_I1, av3, bv3, -1)
-        g.i_x[i] = pr
+        i = b_cmp(g, op2, pr, av3, bv3)
     else cast_of(k) >= 0:
         cop := cast_of(k)
         st := parse_type(g)
@@ -720,8 +668,7 @@ func parse_instr(g &: Ng, res: int):
             fail(g, "native backend: expected 'to' near '" + near(g) + "'")
         end
         dt := parse_type(g)
-        i = emit_ins(g, cop, dt, sv2, -1, -1)
-        g.i_x[i] = st
+        i = b_cast(g, cop, st, sv2, dt)
     else k == KW_SELECT:
         skip_flags(g)
         cv2 := parse_tv(g)
@@ -730,7 +677,7 @@ func parse_instr(g &: Ng, res: int):
         av4 := parse_val(g, t6)
         expect(g, 44)
         bv4 := parse_tv(g)
-        i = emit_ins(g, OP_SELECT, t6, cv2, av4, bv4)
+        i = b_select(g, t6, cv2, av4, bv4)
     else k == KW_PHI:
         t7 := parse_type(g)
         ps := g.pool.Len()
@@ -748,9 +695,7 @@ func parse_instr(g &: Ng, res: int):
                 break
             end
         end
-        i = emit_ins(g, OP_PHI, t7, -1, -1, -1)
-        g.i_ps[i] = ps
-        g.i_pcount[i] = n
+        i = b_phi(g, t7, ps, n)
     else k == KW_CALL or k == KW_TAIL or k == KW_MUSTTAIL or k == KW_NOTAIL:
         if k != KW_CALL:
             _ck := word_kw(g)
@@ -760,7 +705,7 @@ func parse_instr(g &: Ng, res: int):
         t8 := parse_type(g)
         if t8 == T_LABEL:
             if read_sigil_name(g, 37):
-                i = emit_ins(g, OP_BR, T_VOID, -1, local_blk(g, g.ws, g.wl), -1)
+                i = b_br(g, local_blk(g, g.ws, g.wl))
             end
         else:
             cv3 := parse_val(g, t8)
@@ -776,18 +721,17 @@ func parse_instr(g &: Ng, res: int):
             if read_sigil_name(g, 37):
                 fb = local_blk(g, g.ws, g.wl)
             end
-            i = emit_ins(g, OP_CBR, T_VOID, cv3, tb, fb)
+            i = b_cbr(g, cv3, tb, fb)
         end
     else k == KW_RET:
         t9 := parse_type(g)
-        if t9 == T_VOID:
-            i = emit_ins(g, OP_RET, T_VOID, -1, -1, -1)
-        else:
-            rv := parse_val(g, t9)
-            i = emit_ins(g, OP_RET, t9, rv, -1, -1)
+        mut rv := -1
+        if t9 != T_VOID:
+            rv = parse_val(g, t9)
         end
+        i = b_ret(g, t9, rv)
     else k == KW_UNREACH:
-        i = emit_ins(g, OP_UNREACH, T_VOID, -1, -1, -1)
+        i = b_unreach(g)
     else k == KW_INSV:
         at := parse_type(g)
         av5 := parse_val(g, at)
@@ -796,17 +740,13 @@ func parse_instr(g &: Ng, res: int):
         fv := parse_val(g, ft)
         mut rty := 0
         off := agg_offset(g, at, rty)
-        i = emit_ins(g, OP_INSV, at, av5, fv, -1)
-        g.i_d[i] = off
-        g.i_x[i] = rty
+        i = b_insv(g, at, av5, fv, off, rty)
     else k == KW_EXTV:
         at2 := parse_type(g)
         av6 := parse_val(g, at2)
         mut rty2 := 0
         off2 := agg_offset(g, at2, rty2)
-        i = emit_ins(g, OP_EXTV, rty2, av6, -1, -1)
-        g.i_d[i] = off2
-        g.i_x[i] = at2
+        i = b_extv(g, at2, av6, off2, rty2)
     else k == KW_RMW:
         _vol := eat_kw(g, KW_VOLATILE)
         rk := word_kw(g)
@@ -823,8 +763,7 @@ func parse_instr(g &: Ng, res: int):
         expect(g, 44)
         t10 := parse_type(g)
         vv := parse_val(g, t10)
-        i = emit_ins(g, OP_RMW, t10, pv4, vv, -1)
-        g.i_x[i] = rop
+        i = b_rmw(g, t10, pv4, vv, rop)
     else k == KW_CMPXCHG:
         until true:
             save := g.p
@@ -840,20 +779,13 @@ func parse_instr(g &: Ng, res: int):
         cmpv := parse_val(g, t11)
         expect(g, 44)
         newv := parse_tv(g)
-        mut fl3 := Vector {} as Vector<int>
-        fl3.Push(t11)
-        fl3.Push(T_I1)
-        st2 := struct_from_fields(g, fl3)
-        fl3.Free()
-        i = emit_ins(g, OP_CMPXCHG, st2, pv5, cmpv, newv)
+        i = b_cmpxchg(g, t11, pv5, cmpv, newv)
     else k == KW_FENCE:
-        i = emit_ins(g, OP_FENCE, T_VOID, -1, -1, -1)
+        i = b_fence(g)
     else:
         fail(g, "native backend: unsupported instruction near '" + near(g) + "'")
     end
-    if res >= 0 and i >= 0:
-        def_res(g, i, res)
-    end
+    b_result(g, i, res)
     skip_line(g)
 end
 
@@ -918,19 +850,7 @@ func parse_params(g &: Ng):
                 skip_balanced(g)
             end
         end
-        mut v := nm
-        if v < 0:
-            v = new_val(g, VK_ARG, t, idx as i64)
-        end
-        g.v_kind[v] = VK_ARG
-        g.v_ty[v] = t
-        g.v_i[v] = idx as i64
-        g.f_args.Push(v)
-        g.f_argf.Push(flags)
-        if bvt >= 0:
-            g.f_bv_val.Push(v)
-            g.f_bv_ty.Push(bvt)
-        end
+        b_param(g, idx, t, flags, nm, bvt)
         idx++
     end
 end
@@ -1033,7 +953,7 @@ func parse_define(g &: Ng):
         if word(g) and cur(g) == 58:
             b := local_blk(g, g.ws, g.wl)
             g.p++
-            g.cb = b
+            b_label(g, b)
             skip_line(g)
             continue
         end

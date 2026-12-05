@@ -101,6 +101,15 @@ if not SALAM_FREESTANDING:
     mut _ow_latched := 1360
     mut _ow_rom := Vector {} as Vector<int>
     mut _ow_tx := Vector {} as Vector<int>
+    mut _dht_pin := -1
+    mut _dht_kind := 22
+    mut _dht_hum := 0
+    mut _dht_temp := 0
+    mut _dht_bad := false
+    mut _dht_low := false
+    mut _dht_fall := 0 as i64
+    mut _dht_q := Vector {} as Vector<int>
+    mut _dht_pos := 0
 end
 
 func _fit(pin: int): bool:
@@ -333,10 +342,76 @@ func _ow_level(): int:
     end
 end
 
+func _dht_edge():
+    if not SALAM_FREESTANDING:
+        low := _modes.Get(_dht_pin) == 1 and _levels.Get(_dht_pin) == 0
+        if low != _dht_low:
+            _dht_low = low
+            now := _clock as i64
+            if low:
+                _dht_fall = now
+            else:
+                need := _dht_kind == 11 ? 18000 : 800
+                if now - _dht_fall >= need:
+                    t := _dht_temp < 0 ? -_dht_temp : _dht_temp
+                    mut b := Vector {} as Vector<int>
+                    if _dht_kind == 11:
+                        b.Push(_dht_hum / 10)
+                        b.Push(_dht_hum % 10)
+                        b.Push(t / 10)
+                        b.Push((t % 10) | (_dht_temp < 0 ? 128 : 0))
+                    else:
+                        b.Push((_dht_hum >> 8) & 255)
+                        b.Push(_dht_hum & 255)
+                        b.Push(((t >> 8) & 127) | (_dht_temp < 0 ? 128 : 0))
+                        b.Push(t & 255)
+                    end
+                    b.Push((b.Get(0) + b.Get(1) + b.Get(2) + b.Get(3) + (_dht_bad ? 1 : 0)) & 255)
+                    q := Vector {} as Vector<int>
+                    q.Push(160)
+                    q.Push(161)
+                    each v in b:
+                        repeat 8 in i:
+                            q.Push(100)
+                            q.Push(((v >> (7 - i)) & 1) == 1 ? 141 : 55)
+                        end
+                    end
+                    q.Push(100)
+                    _dht_q = q
+                    _dht_pos = 0
+                end
+            end
+        end
+    end
+    ret
+end
+
+func _dht_pulse(level: int, timeout_us: u64): u64:
+    if SALAM_FREESTANDING:
+        ret 0
+    else:
+        until _dht_pos < _dht_q.Len():
+            e := _dht_q.Get(_dht_pos)
+            _dht_pos++
+            if e % 2 == level:
+                w := (e / 2) as u64
+                if w > timeout_us:
+                    ret 0
+                end
+                ret w
+            end
+        end
+        ret 0
+    end
+end
+
 func _wire(pin: int):
     if not SALAM_FREESTANDING:
         if pin == _ow_pin:
             _ow_edge()
+        end
+        if pin == _dht_pin:
+            _dht_edge()
         end
     end
     ret
@@ -431,6 +506,9 @@ pub func PulseIn(pin: int, level: int, timeout_us: u64): u64:
     if SALAM_FREESTANDING:
         ret salam_rt_pulse_in(pin, level, timeout_us)
     else:
+        if pin == _dht_pin:
+            ret _dht_pulse(level, timeout_us)
+        end
         if not _pulses.Has(pin):
             ret 0
         end
@@ -585,6 +663,35 @@ pub func SimTemperature(milli_celsius: int):
     if not SALAM_FREESTANDING:
         _ow_settle()
         _ow_milli = milli_celsius
+    end
+    ret
+end
+
+@en "SimDht"
+@fa "تنظیم دی‌اچ‌تی شبیه‌سازی"
+pub func SimDht(pin: int, kind: int, humidity_tenths: int, temperature_tenths: int):
+    if not SALAM_FREESTANDING:
+        _dht_low = false
+        _dht_q = Vector {} as Vector<int>
+        _dht_pos = 0
+        _dht_bad = false
+        if _fit(pin):
+            _dht_pin = pin
+            _dht_kind = kind
+            _dht_hum = humidity_tenths
+            _dht_temp = temperature_tenths
+        else:
+            _dht_pin = -1
+        end
+    end
+    ret
+end
+
+@en "SimDhtBadChecksum"
+@fa "تنظیم جمع کنترلی بد شبیه‌سازی"
+pub func SimDhtBadChecksum(bad: bool):
+    if not SALAM_FREESTANDING:
+        _dht_bad = bad
     end
     ret
 end

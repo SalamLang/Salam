@@ -80,6 +80,27 @@ if not SALAM_FREESTANDING:
     mut _clock := 0 as u64
     mut _baud := 0
     mut _pulses := HashMap {} as HashMap<int, u64>
+    mut _ow_pin := -1
+    mut _ow_low := false
+    mut _ow_fall := 0 as i64
+    mut _ow_state := 0
+    mut _ow_bits := 0
+    mut _ow_cur := 0
+    mut _ow_pos := 0
+    mut _ow_rx := 0
+    mut _ow_pres := 0 as i64
+    mut _ow_pres_end := 0 as i64
+    mut _ow_slot_bit := 1
+    mut _ow_slot_end := 0 as i64
+    mut _ow_done := 0 as i64
+    mut _ow_pending := false
+    mut _ow_th := 75
+    mut _ow_tl := 70
+    mut _ow_cfg := 127
+    mut _ow_milli := 25000
+    mut _ow_latched := 1360
+    mut _ow_rom := Vector {} as Vector<int>
+    mut _ow_tx := Vector {} as Vector<int>
 end
 
 func _fit(pin: int): bool:
@@ -100,6 +121,220 @@ func _ensure():
         until _levels.Len() < MAX_PINS:
             _levels.Push(0)
             _modes.Push(0)
+        end
+    end
+    ret
+end
+
+func _ow_crc(data: Vector<int>): int:
+    mut crc := 0
+    each b in data:
+        mut x := b
+        repeat 8:
+            mix := (crc ^ x) & 1
+            crc >>= 1
+            if mix != 0:
+                crc ^= 140
+            end
+            x >>= 1
+        end
+    end
+    ret crc
+end
+
+func _ow_res(): int:
+    if SALAM_FREESTANDING:
+        ret 12
+    else:
+        ret ((_ow_cfg >> 5) & 3) + 9
+    end
+end
+
+func _ow_raw(): int:
+    if SALAM_FREESTANDING:
+        ret 0
+    else:
+        mut r := 0
+        if _ow_milli >= 0:
+            r = (_ow_milli * 16 + 500) / 1000
+        else:
+            r = (_ow_milli * 16 - 500) / 1000
+        end
+        v := r & 65535
+        drop := 12 - _ow_res()
+        ret v & (65535 ^ ((1 << drop) - 1))
+    end
+end
+
+func _ow_settle():
+    if not SALAM_FREESTANDING:
+        if _ow_pending and (_clock as i64) >= _ow_done:
+            _ow_latched = _ow_raw()
+            _ow_pending = false
+        end
+    end
+    ret
+end
+
+func _ow_pad(): Vector<int>:
+    pad := Vector {} as Vector<int>
+    if not SALAM_FREESTANDING:
+        _ow_settle()
+        pad.Push(_ow_latched & 255)
+        pad.Push((_ow_latched >> 8) & 255)
+        pad.Push(_ow_th)
+        pad.Push(_ow_tl)
+        pad.Push(_ow_cfg)
+        pad.Push(255)
+        pad.Push(12)
+        pad.Push(16)
+        pad.Push(_ow_crc(pad))
+    end
+    ret pad
+end
+
+func _ow_convert_us(): int:
+    res := _ow_res()
+    if res == 9:
+        ret 94000
+    else res == 10:
+        ret 188000
+    else res == 11:
+        ret 375000
+    end
+    ret 750000
+end
+
+func _ow_byte(b: int):
+    if not SALAM_FREESTANDING:
+        s := _ow_state
+        if s == 1:
+            if b == 51:
+                _ow_tx = _ow_rom
+                _ow_pos = 0
+                _ow_state = 8
+            else b == 204:
+                _ow_state = 2
+            else b == 85:
+                _ow_rx = 0
+                _ow_state = 6
+            else:
+                _ow_state = 0
+            end
+        else s == 6:
+            if b == _ow_rom.Get(_ow_rx):
+                _ow_rx++
+                if _ow_rx == 8:
+                    _ow_state = 2
+                end
+            else:
+                _ow_state = 0
+            end
+        else s == 2:
+            if b == 68:
+                _ow_done = (_clock as i64) + _ow_convert_us()
+                _ow_pending = true
+                _ow_state = 7
+            else b == 190:
+                _ow_tx = _ow_pad()
+                _ow_pos = 0
+                _ow_state = 8
+            else b == 78:
+                _ow_rx = 0
+                _ow_state = 5
+            else:
+                _ow_state = 0
+            end
+        else s == 5:
+            if _ow_rx == 0:
+                _ow_th = b
+            else _ow_rx == 1:
+                _ow_tl = b
+            else:
+                _ow_cfg = b | 31
+            end
+            _ow_rx++
+            if _ow_rx == 3:
+                _ow_state = 0
+            end
+        end
+    end
+    ret
+end
+
+func _ow_edge():
+    if not SALAM_FREESTANDING:
+        low := _modes.Get(_ow_pin) == 1 and _levels.Get(_ow_pin) == 0
+        if low != _ow_low:
+            _ow_low = low
+            now := _clock as i64
+            if low:
+                _ow_fall = now
+                _ow_slot_bit = 1
+                if _ow_state == 8:
+                    i := _ow_pos / 8
+                    if i < _ow_tx.Len():
+                        _ow_slot_bit = (_ow_tx.Get(i) >> (_ow_pos % 8)) & 1
+                    end
+                    _ow_slot_end = now + 60
+                else _ow_state == 7:
+                    _ow_settle()
+                    _ow_slot_bit = _ow_pending ? 0 : 1
+                    _ow_slot_end = now + 60
+                end
+            else:
+                dur := now - _ow_fall
+                if dur >= 480:
+                    _ow_state = 1
+                    _ow_bits = 0
+                    _ow_cur = 0
+                    _ow_pres = now + 30
+                    _ow_pres_end = now + 150
+                else _ow_state == 8:
+                    _ow_pos++
+                    if _ow_pos / 8 >= _ow_tx.Len():
+                        _ow_state = 0
+                    end
+                else _ow_state == 1 or _ow_state == 2 or _ow_state == 5 or _ow_state == 6:
+                    if dur < 30:
+                        _ow_cur |= (1 << _ow_bits)
+                    end
+                    _ow_bits++
+                    if _ow_bits == 8:
+                        b := _ow_cur
+                        _ow_bits = 0
+                        _ow_cur = 0
+                        _ow_byte(b)
+                    end
+                end
+            end
+        end
+    end
+    ret
+end
+
+func _ow_level(): int:
+    if SALAM_FREESTANDING:
+        ret 1
+    else:
+        now := _clock as i64
+        if _ow_low:
+            ret 0
+        end
+        if now >= _ow_pres and now < _ow_pres_end:
+            ret 0
+        end
+        if _ow_slot_bit == 0 and now < _ow_slot_end:
+            ret 0
+        end
+        ret 1
+    end
+end
+
+func _wire(pin: int):
+    if not SALAM_FREESTANDING:
+        if pin == _ow_pin:
+            _ow_edge()
         end
     end
     ret
@@ -129,6 +364,7 @@ pub func GpioMode(pin: int, mode: int):
         if mode == 2:
             _levels.Set(pin, 1)
         end
+        _wire(pin)
     end
 end
 
@@ -143,6 +379,7 @@ pub func GpioWrite(pin: int, level: int):
     else:
         _ensure()
         _levels.Set(pin, level != 0 ? 1 : 0)
+        _wire(pin)
     end
 end
 
@@ -156,6 +393,9 @@ pub func GpioRead(pin: int): int:
         ret salam_rt_gpio_read(pin)
     else:
         _ensure()
+        if pin == _ow_pin:
+            ret _ow_level()
+        end
         ret _levels.Get(pin)
     end
 end
@@ -305,6 +545,45 @@ end
 @fa "تنظیم پایه شبیه‌سازی"
 pub func SimSetPin(pin: int, level: int):
     GpioWrite(pin, level)
+end
+
+@en "SimOneWire"
+@fa "تنظیم یک‌سیم شبیه‌سازی"
+pub func SimOneWire(pin: int, serial: u64):
+    if not SALAM_FREESTANDING:
+        _ensure()
+        _ow_low = false
+        _ow_state = 0
+        _ow_pres_end = 0
+        _ow_slot_end = 0
+        _ow_pending = false
+        _ow_latched = 1360
+        _ow_th = 75
+        _ow_tl = 70
+        _ow_cfg = 127
+        if _fit(pin):
+            _ow_pin = pin
+            rom := Vector {} as Vector<int>
+            rom.Push(40)
+            repeat 6 in i:
+                rom.Push(((serial >> (8 * i) as u64) & 255 as u64) as int)
+            end
+            rom.Push(_ow_crc(rom))
+            _ow_rom = rom
+        else:
+            _ow_pin = -1
+        end
+    end
+    ret
+end
+
+@en "SimTemperature"
+@fa "تنظیم دمای شبیه‌سازی"
+pub func SimTemperature(milli_celsius: int):
+    if not SALAM_FREESTANDING:
+        _ow_milli = milli_celsius
+    end
+    ret
 end
 
 @en "WifiCall"

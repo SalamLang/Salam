@@ -6,6 +6,7 @@ include co "../sal_core.salam"
 include tok "../token.salam"
 include at "../ast.salam"
 include sm "../semantic/semantic.salam"
+include irb "../irb/irb.salam"
 
 func emit_struct_types(v &: Lv, s &: sm.Sema, a &: at.Ast, program: int):
     repeat at.ChildCount(a, program) in i:
@@ -128,7 +129,7 @@ end
 func pick_overload(
     v &: Lv, s &: sm.Sema, a &: at.Ast, symid: int, call: int
 ): int:
-    _v := v.tmp
+    _v := v.ib.tmp
     mut arity := 0
     sy := sm.SymAt(s, symid)
     nargs := at.ChildCount(a, call)
@@ -318,7 +319,7 @@ func fn_header(
     if v.freestanding:
         co.SbPuts(hdr, " \"no-builtins\"")
     end
-    if v.debug and str.Len(v.cur_sp) > 0:
+    if v.ib.debug and str.Len(v.cur_sp) > 0:
         co.SbPuts(hdr, " !dbg " + v.cur_sp)
     end
     co.SbPuts(hdr, " {\n")
@@ -340,7 +341,7 @@ func spill_params(v &: Lv, s &: sm.Sema, a &: at.Ast, fn: int, sig: int):
             )
         else:
             ptr2 := "%p." + safe_name(p.name)
-            emit_alloca(v, ptr2 + " = alloca " + ty_of(v, s, a, pts))
+            irb.Alloca(v.ib, ptr2, ty_of(v, s, a, pts), "")
             emit(
                 v, "store " + ty_of(v, s, a, pts) + " %arg" + co.I64Toa(i as i64) + ", ptr " + ptr2
             )
@@ -470,11 +471,11 @@ func emit_function_body(v &: Lv, s &: sm.Sema, a &: at.Ast, fn: int, owner: int)
             v.pkg_scope = home
         end
     end
-    saved_bb := v.bb
-    saved_ba := v.ba
-    saved_in_fn := v.in_fn
-    saved_tmp := v.tmp
-    saved_lbl := v.lbl
+    saved_bb := v.ib.bb
+    saved_ba := v.ib.ba
+    saved_in_fn := v.ib.in_fn
+    saved_tmp := v.ib.tmp
+    saved_lbl := v.ib.lbl
     saved_nloop := v.nloop
     mut saved_brk := Vector {} as Vector<str>
     mut saved_dmk := Vector {} as Vector<int>
@@ -486,11 +487,11 @@ func emit_function_body(v &: Lv, s &: sm.Sema, a &: at.Ast, fn: int, owner: int)
     end
     saved_main := v.is_main
     saved_byval := v.self_byval
-    saved_term := v.term
+    saved_term := v.ib.term
     saved_ret := v.ret_ts
     saved_sp := v.cur_sp
     saved_scope := v.cur_scope
-    saved_dbg := v.cur_dbg
+    saved_dbg := v.ib.cur_dbg
     saved_self := v.self_ts
     saved_this := v.this_ref
     saved_locals := v.locals
@@ -499,13 +500,13 @@ func emit_function_body(v &: Lv, s &: sm.Sema, a &: at.Ast, fn: int, owner: int)
     v.hw_used = false
     saved_unit := v.cur_unit
     v.cur_unit = unit_of_function(v, s, a, fn, owner)
-    v.bb = str.NewBuilder()
-    v.ba = str.NewBuilder()
-    v.in_fn = true
-    v.tmp = 0
-    v.lbl = 0
+    v.ib.bb = str.NewBuilder()
+    v.ib.ba = str.NewBuilder()
+    v.ib.in_fn = true
+    v.ib.tmp = 0
+    v.ib.lbl = 0
     v.nloop = 0
-    v.term = false
+    v.ib.term = false
     v.ret_ts = rts
     v.is_main = is_main0
     v.self_ts = recv_ts
@@ -513,9 +514,9 @@ func emit_function_body(v &: Lv, s &: sm.Sema, a &: at.Ast, fn: int, owner: int)
     v.this_ref = owner != 0 ? "%this" : ""
     v.locals = Vector {} as Vector<LvVar>
     v.defers = Vector {} as Vector<int>
-    if v.debug:
+    if v.ib.debug:
         _sp := debug_subprogram(v, fnode.name, fnode.begin_line as int, fnode.src_file)
-        v.cur_dbg = debug_location(
+        v.ib.cur_dbg = debug_location(
             v, fnode.begin_line as int, fnode.begin_col as int
         )
     end
@@ -523,8 +524,8 @@ func emit_function_body(v &: Lv, s &: sm.Sema, a &: at.Ast, fn: int, owner: int)
         v, s, a, fn, sig, ret_lty, fname, recv_param, exported, is_main0
     )
     if is_impl:
-        emit_alloca(v, "%p.this = alloca " + ty_of(v, s, a, recv_ts))
-        emit(v, "store " + ty_of(v, s, a, recv_ts) + " %this, ptr %p.this")
+        irb.Alloca(v.ib, "%p.this", ty_of(v, s, a, recv_ts), "")
+        irb.Store(v.ib, ty_of(v, s, a, recv_ts), "%this", "%p.this", "")
         v.this_ref = "%p.this"
         debug_declare(v, s, a, "this", "%p.this", recv_ts, fnode.begin_line as int, 0)
     end
@@ -538,15 +539,15 @@ func emit_function_body(v &: Lv, s &: sm.Sema, a &: at.Ast, fn: int, owner: int)
     if is_main0:
         if crash_on(v):
             need(v, LV_H_OUTBUF)
-            emit(v, "call void @salam_crash_init()")
+            irb.Call(v.ib, "", "void", "@salam_crash_init", "")
         end
         if v.single_threaded and not v.freestanding:
             need(v, LV_H_OUTBUF)
             if not v.jit:
-                emit(v, new_tmp(v) + " = call i32 @atexit(ptr @salam_out_flush)")
+                irb.Call(v.ib, new_tmp(v), "i32", "@atexit", "ptr @salam_out_flush")
                 if not crash_on(v):
-                    emit(v, new_tmp(v) + " = call ptr @signal(i32 2, ptr @salam_out_onsig)")
-                    emit(v, new_tmp(v) + " = call ptr @signal(i32 15, ptr @salam_out_onsig)")
+                    irb.Call(v.ib, new_tmp(v), "ptr", "@signal", "i32 2, ptr @salam_out_onsig")
+                    irb.Call(v.ib, new_tmp(v), "ptr", "@signal", "i32 15, ptr @salam_out_onsig")
                 end
             end
         end
@@ -554,22 +555,22 @@ func emit_function_body(v &: Lv, s &: sm.Sema, a &: at.Ast, fn: int, owner: int)
         sa := body_sig_for(s, a, "salam_set_args", sa_owner)
         if sa >= 0 and sm.SigAt(s, sa).decl != 0:
             ensure_fn(v, s, a, sm.SigAt(s, sa).decl, 0, sm.SymAt(s, sa_owner).members)
-            emit(v, "call void @salam_set_args(i32 %argc, ptr %argv)")
+            irb.Call(v.ib, "", "void", "@salam_set_args", "i32 %argc, ptr %argv")
         end
         if v.libc_glibc:
-            emit(v, new_tmp(v) + " = call i32 @mallopt(i32 -3, i32 268435456)")
-            emit(v, new_tmp(v) + " = call i32 @mallopt(i32 -1, i32 536870912)")
+            irb.Call(v.ib, new_tmp(v), "i32", "@mallopt", "i32 -3, i32 268435456")
+            irb.Call(v.ib, new_tmp(v), "i32", "@mallopt", "i32 -1, i32 536870912")
         end
         emit_global_inits(v, s, a)
     end
     if fnode.a != 0:
         lv_block_top(v, s, a, fnode.a)
     end
-    if not v.term:
+    if not v.ib.term:
         emit_return(v, s, a, 0)
     end
     mut header_out := ""
-    body_txt := co.SbCstr(v.bb)
+    body_txt := co.SbCstr(v.ib.bb)
     if not v.hw_used and v.hw_names.Len() > 0:
         v.hw_used = hw_calls_marked(v, body_txt)
     end
@@ -585,16 +586,16 @@ func emit_function_body(v &: Lv, s &: sm.Sema, a &: at.Ast, fn: int, owner: int)
     out_unit_mark(v)
     out_g(v, str.Len(header_out) > 0 ? header_out : header)
     out_g(v, "entry:\n")
-    out_g_sb(v, v.ba)
+    out_g_sb(v, v.ib.ba)
     out_g(v, body_txt)
     out_g(v, "}\n\n")
-    str.BufFree(v.bb)
-    str.BufFree(v.ba)
-    v.bb = saved_bb
-    v.ba = saved_ba
-    v.in_fn = saved_in_fn
-    v.tmp = saved_tmp
-    v.lbl = saved_lbl
+    str.BufFree(v.ib.bb)
+    str.BufFree(v.ib.ba)
+    v.ib.bb = saved_bb
+    v.ib.ba = saved_ba
+    v.ib.in_fn = saved_in_fn
+    v.ib.tmp = saved_tmp
+    v.ib.lbl = saved_lbl
     v.nloop = saved_nloop
     repeat saved_nloop in rbi:
         v.brk.Set(rbi, saved_brk.Get(rbi))
@@ -607,10 +608,10 @@ func emit_function_body(v &: Lv, s &: sm.Sema, a &: at.Ast, fn: int, owner: int)
     v.is_main = saved_main
     v.ret_ts = saved_ret
     v.self_byval = saved_byval
-    v.term = saved_term
+    v.ib.term = saved_term
     v.cur_sp = saved_sp
     v.cur_scope = saved_scope
-    v.cur_dbg = saved_dbg
+    v.ib.cur_dbg = saved_dbg
     v.self_ts = saved_self
     v.this_ref = saved_this
     v.locals.Free()
@@ -818,14 +819,14 @@ func box_dyn(v &: Lv, s &: sm.Sema, a &: at.Ast, val: Llv, iface: str): str:
     szp := new_tmp(v)
     sz := new_tmp(v)
     data := new_tmp(v)
-    emit(v, szp + " = getelementptr " + cty + ", ptr null, i32 1")
-    emit(v, sz + " = ptrtoint ptr " + szp + " to " + v.usize)
+    irb.Gep(v.ib, szp, cty, "null", "i32 1")
+    irb.Cast(v.ib, sz, "ptrtoint", "ptr", szp, v.usize)
     need(v, LV_H_ALLOC)
-    emit(v, data + " = call ptr @salam_ll_alloc(" + v.usize + " " + sz + ")")
-    emit(v, "store " + cty + " " + val.ref + ", ptr " + data)
+    irb.Call(v.ib, data, "ptr", "@salam_ll_alloc", v.usize + " " + sz)
+    irb.Store(v.ib, cty, val.ref, data, "")
     t0 := new_tmp(v)
     t1 := new_tmp(v)
-    emit(v, t0 + " = insertvalue %dyn undef, ptr " + data + ", 0")
+    irb.InsertValue(v.ib, t0, "%dyn", "undef", "ptr", data, "0")
     emit(
         v, t1 + " = insertvalue %dyn " + t0 + ", ptr " + vtbl_name(ib, val.ts) + ", 1"
     )
@@ -840,18 +841,18 @@ func box_variant(
     tagp := new_tmp(v)
     payp := new_tmp(v)
     result := new_tmp(v)
-    emit_alloca(v, slot + " = alloca " + vt)
+    irb.Alloca(v.ib, slot, vt, "")
     emit(
         v, tagp + " = getelementptr " + vt + ", ptr " + slot + ", i32 0, i32 0"
     )
-    emit(v, "store i32 " + co.I64Toa(tag as i64) + ", ptr " + tagp)
+    irb.Store(v.ib, "i32", co.I64Toa(tag as i64), tagp, "")
     emit(
         v, payp + " = getelementptr " + vt + ", ptr " + slot + ", i32 0, i32 1"
     )
     emit(
         v, "store " + ty_of(v, s, a, val.ts) + " " + val.ref + ", ptr " + payp
     )
-    emit(v, result + " = load " + vt + ", ptr " + slot)
+    irb.Load(v.ib, result, vt, slot, "")
     ret result
 end
 
@@ -862,19 +863,19 @@ func unwrap_variant(
     slot := new_tmp(v)
     payp := new_tmp(v)
     r := new_tmp(v)
-    emit_alloca(v, slot + " = alloca " + vt)
-    emit(v, "store " + vt + " " + val.ref + ", ptr " + slot)
+    irb.Alloca(v.ib, slot, vt, "")
+    irb.Store(v.ib, vt, val.ref, slot, "")
     emit(
         v, payp + " = getelementptr " + vt + ", ptr " + slot + ", i32 0, i32 1"
     )
-    emit(v, r + " = load " + ty_of(v, s, a, member_ts) + ", ptr " + payp)
+    irb.Load(v.ib, r, ty_of(v, s, a, member_ts), payp, "")
     ret make_llv(r, member_ts)
 end
 
 func mangle_ti(
     v &: Lv, s &: sm.Sema, typestr: str, fn_name: str, sig: int
 ): str:
-    _v := v.tmp
+    _v := v.ib.tmp
     mut b := co.SbNew()
     co.SbPuts(b, "salam_ti_")
     put_type_code(b, typestr)
@@ -949,41 +950,41 @@ func emit_named_exports(v &: Lv, s &: sm.Sema, a &: at.Ast, program: int):
 end
 
 func emit_lib_init(v &: Lv, s &: sm.Sema, a &: at.Ast):
-    saved_bb := v.bb
-    saved_ba := v.ba
-    saved_in_fn := v.in_fn
-    saved_tmp := v.tmp
-    saved_term := v.term
-    v.bb = str.NewBuilder()
-    v.ba = str.NewBuilder()
-    v.in_fn = true
-    v.tmp = 0
-    v.term = false
+    saved_bb := v.ib.bb
+    saved_ba := v.ib.ba
+    saved_in_fn := v.ib.in_fn
+    saved_tmp := v.ib.tmp
+    saved_term := v.ib.term
+    v.ib.bb = str.NewBuilder()
+    v.ib.ba = str.NewBuilder()
+    v.ib.in_fn = true
+    v.ib.tmp = 0
+    v.ib.term = false
     if v.protect:
         protect_init_call(v)
     end
     if v.single_threaded:
         need(v, LV_H_OUTBUF)
-        emit(v, new_tmp(v) + " = call i32 @atexit(ptr @salam_out_flush)")
+        irb.Call(v.ib, new_tmp(v), "i32", "@atexit", "ptr @salam_out_flush")
     end
     emit_global_inits(v, s, a)
     emit(v, "ret void")
     out_g(v, "define internal void @salam_lib_init() nounwind {\n")
     out_g(v, "entry:\n")
-    out_g_sb(v, v.ba)
-    out_g_sb(v, v.bb)
+    out_g_sb(v, v.ib.ba)
+    out_g_sb(v, v.ib.bb)
     out_g(v, "}\n\n")
     out_g(
         v,
         "@llvm.global_ctors = appending global [1 x { i32, ptr, ptr }] [{ i32, ptr, ptr } { i32 65535, ptr @salam_lib_init, ptr null }]\n\n"
     )
-    str.BufFree(v.bb)
-    str.BufFree(v.ba)
-    v.bb = saved_bb
-    v.ba = saved_ba
-    v.in_fn = saved_in_fn
-    v.tmp = saved_tmp
-    v.term = saved_term
+    str.BufFree(v.ib.bb)
+    str.BufFree(v.ib.ba)
+    v.ib.bb = saved_bb
+    v.ib.ba = saved_ba
+    v.ib.in_fn = saved_in_fn
+    v.ib.tmp = saved_tmp
+    v.ib.term = saved_term
 end
 
 func dyn_slot_count(v &: Lv, s &: sm.Sema, a &: at.Ast, ib: str): int:
@@ -1026,35 +1027,35 @@ func lv_dyn_cast(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int): Llv:
     mut dvref := dv.ref
     if is_ptr_ts(dv.ts):
         ld := new_tmp(v)
-        emit(v, ld + " = load %dyn, ptr " + dvref)
+        irb.Load(v.ib, ld, "%dyn", dvref, "")
         dvref = ld
     end
     vt := new_tmp(v)
     sl := new_tmp(v)
     tg := new_tmp(v)
     cmp := new_tmp(v)
-    emit(v, vt + " = extractvalue %dyn " + dvref + ", 1")
+    irb.ExtractValue(v.ib, vt, "%dyn", dvref, "1")
     emit(
         v, sl + " = getelementptr inbounds ptr, ptr " + vt + ", i64 " + co.I64Toa(slots as i64)
     )
-    emit(v, tg + " = load i64, ptr " + sl)
-    emit(v, cmp + " = icmp eq i64 " + tg + ", " + co.I64Toa(sm.DynTypeId(concrete)))
+    irb.Load(v.ib, tg, "i64", sl, "")
+    irb.Icmp(v.ib, cmp, "eq", "i64", tg, co.I64Toa(sm.DynTypeId(concrete)))
     if node.op == tok.TK_KW_IF:
         ret make_llv(cmp, "bool")
     end
     okL := new_lbl(v, "dcok")
     badL := new_lbl(v, "dcbad")
-    emit_term(v, "br i1 " + cmp + ", label %" + okL + ", label %" + badL)
+    irb.CondBr(v.ib, cmp, okL, badL)
     emit_label(v, badL)
     need(v, LV_H_OUTBUF)
-    emit(v, "call void @salam_out_flush()")
+    irb.Call(v.ib, "", "void", "@salam_out_flush", "")
     msg := strconst(v, "dyn downcast to " + concrete + " failed: the value holds another type")
-    emit(v, "call void @salam_panic(ptr " + msg + ")")
-    emit_term(v, "unreachable")
+    irb.Call(v.ib, "", "void", "@salam_panic", "ptr " + msg)
+    irb.Unreachable(v.ib)
     emit_label(v, okL)
     data := new_tmp(v)
     r := new_tmp(v)
-    emit(v, data + " = extractvalue %dyn " + dvref + ", 0")
-    emit(v, r + " = load " + struct_ltype(concrete) + ", ptr " + data)
+    irb.ExtractValue(v.ib, data, "%dyn", dvref, "0")
+    irb.Load(v.ib, r, struct_ltype(concrete), data, "")
     ret make_llv(r, concrete)
 end

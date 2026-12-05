@@ -6,13 +6,14 @@ include co "../sal_core.salam"
 include tok "../token.salam"
 include at "../ast.salam"
 include sm "../semantic/semantic.salam"
+include irb "../irb/irb.salam"
 
 func lv_vardecl(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int):
     node := at.Get(a, n)
     ts := str.Len(node.type_str) > 0 ? node.type_str : "i32"
-    slot := "%v." + safe_name(node.name) + "." + co.I64Toa(v.tmp as i64)
-    v.tmp++
-    emit_alloca(v, slot + " = alloca " + ty_of(v, s, a, ts))
+    slot := "%v." + safe_name(node.name) + "." + co.I64Toa(v.ib.tmp as i64)
+    v.ib.tmp++
+    irb.Alloca(v.ib, slot, ty_of(v, s, a, ts), "")
     local_add(v, node.name, slot, ts)
     debug_declare(v, s, a, node.name, slot, ts, node.begin_line as int, 0)
     if node.a != 0:
@@ -27,15 +28,15 @@ func lv_vardecl(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int):
             )
             init_val = cp
         end
-        emit(v, "store " + ty_of(v, s, a, ts) + " " + init_val + ", ptr " + slot)
+        irb.Store(v.ib, ty_of(v, s, a, ts), init_val, slot, "")
         ret
     end
     zv := zero_of(s, ts)
     if str.Equals(zv, "zeroinitializer"):
         szp := new_tmp(v)
         sz := new_tmp(v)
-        emit(v, szp + " = getelementptr " + ty_of(v, s, a, ts) + ", ptr null, i32 1")
-        emit(v, sz + " = ptrtoint ptr " + szp + " to " + v.usize)
+        irb.Gep(v.ib, szp, ty_of(v, s, a, ts), "null", "i32 1")
+        irb.Cast(v.ib, sz, "ptrtoint", "ptr", szp, v.usize)
         emit(
             v,
             "call void @llvm.memset.p0." + v.usize + "(ptr " + slot + ", i8 0, " + v.usize + " " +
@@ -44,7 +45,7 @@ func lv_vardecl(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int):
         lv_str_fill(v, s, a, slot, ts, 0)
         ret
     end
-    emit(v, "store " + ty_of(v, s, a, ts) + " " + zv + ", ptr " + slot)
+    irb.Store(v.ib, ty_of(v, s, a, ts), zv, slot, "")
     lv_str_fill(v, s, a, slot, ts, 0)
 end
 
@@ -82,25 +83,25 @@ func lv_str_fill(v &: Lv, s &: sm.Sema, a &: at.Ast, ptr: str, ts: str, depth: i
         ret
     end
     if str.Equals(ts, "str"):
-        emit(v, "store ptr " + strconst(v, "") + ", ptr " + ptr)
+        irb.Store(v.ib, "ptr", strconst(v, ""), ptr, "")
         ret
     end
     cnt := array_count(ts)
     if cnt > (0 as i64):
-        ctr := "%zf." + co.I64Toa(v.tmp as i64)
-        v.tmp++
-        emit_alloca(v, ctr + " = alloca i64")
-        emit(v, "store i64 0, ptr " + ctr)
+        ctr := "%zf." + co.I64Toa(v.ib.tmp as i64)
+        v.ib.tmp++
+        irb.Alloca(v.ib, ctr, "i64", "")
+        irb.Store(v.ib, "i64", "0", ctr, "")
         headL := new_lbl(v, "zf_head")
         bodyL := new_lbl(v, "zf_body")
         endL := new_lbl(v, "zf_end")
-        emit_term(v, "br label %" + headL)
+        irb.Br(v.ib, headL)
         emit_label(v, headL)
         iv := new_tmp(v)
-        emit(v, iv + " = load i64, ptr " + ctr)
+        irb.Load(v.ib, iv, "i64", ctr, "")
         ck := new_tmp(v)
-        emit(v, ck + " = icmp ult i64 " + iv + ", " + co.I64Toa(cnt))
-        emit_term(v, "br i1 " + ck + ", label %" + bodyL + ", label %" + endL)
+        irb.Icmp(v.ib, ck, "ult", "i64", iv, co.I64Toa(cnt))
+        irb.CondBr(v.ib, ck, bodyL, endL)
         emit_label(v, bodyL)
         ep := new_tmp(v)
         emit(
@@ -110,9 +111,9 @@ func lv_str_fill(v &: Lv, s &: sm.Sema, a &: at.Ast, ptr: str, ts: str, depth: i
         )
         lv_str_fill(v, s, a, ep, array_elem(ts), depth + 1)
         nx := new_tmp(v)
-        emit(v, nx + " = add i64 " + iv + ", 1")
-        emit(v, "store i64 " + nx + ", ptr " + ctr)
-        emit_term(v, "br label %" + headL)
+        irb.Bin(v.ib, nx, "add", "i64", iv, "1")
+        irb.Store(v.ib, "i64", nx, ctr, "")
+        irb.Br(v.ib, headL)
         emit_label(v, endL)
         ret
     end
@@ -299,10 +300,10 @@ func lv_assign(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int):
             ret
         end
         cur := new_tmp(v)
-        emit(v, cur + " = load " + ty_of(v, s, a, ts) + ", ptr " + addr.ptr + addr.tbaa)
+        irb.Load(v.ib, cur, ty_of(v, s, a, ts), addr.ptr, addr.tbaa)
         rhs = lv_compound_value(v, s, a, n, base_op, cur, ts, ts)
     end
-    emit(v, "store " + ty_of(v, s, a, ts) + " " + rhs + ", ptr " + addr.ptr + addr.tbaa)
+    irb.Store(v.ib, ty_of(v, s, a, ts), rhs, addr.ptr, addr.tbaa)
 end
 
 func locals_trunc(v &: Lv, mark: int):
@@ -316,7 +317,7 @@ func stmts_scoped(v &: Lv, s &: sm.Sema, a &: at.Ast, block: int):
     defers_mark := v.defers.Len()
     block_node := at.Get(a, block)
     saved_scope := v.cur_scope
-    if v.debug:
+    if v.ib.debug:
         mut has_decl := false
         repeat block_node.list.Len() in di:
             dk := at.Get(a, block_node.list.Get(di)).kind
@@ -343,10 +344,10 @@ func lv_if(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int):
     thenL := new_lbl(v, "then")
     endL := new_lbl(v, "endif")
     elseL := node.c != 0 ? new_lbl(v, "else") : endL
-    emit_term(v, "br i1 " + cond + ", label %" + thenL + ", label %" + elseL)
+    irb.CondBr(v.ib, cond, thenL, elseL)
     emit_label(v, thenL)
     stmts_scoped(v, s, a, node.b)
-    emit_term(v, "br label %" + endL)
+    irb.Br(v.ib, endL)
     if node.c != 0:
         emit_label(v, elseL)
         if at.KindOf(a, node.c) == at.AST_IF:
@@ -354,7 +355,7 @@ func lv_if(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int):
         else:
             stmts_scoped(v, s, a, node.c)
         end
-        emit_term(v, "br label %" + endL)
+        irb.Br(v.ib, endL)
     end
     emit_label(v, endL)
 end
@@ -378,7 +379,7 @@ func lv_switch_stmt(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int):
         csid := node.list.Get(i)
         cond := lv_case_cond(v, s, a, csid, subject)
         nextTestL := (i + 1 < n2) ? new_lbl(v, "swtest") : endL
-        emit_term(v, "br i1 " + cond + ", label %" + bodyLbls.Get(i) + ", label %" + nextTestL)
+        irb.CondBr(v.ib, cond, bodyLbls.Get(i), nextTestL)
         if i + 1 < n2:
             emit_label(v, nextTestL)
         end
@@ -396,7 +397,7 @@ func lv_switch_stmt(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int):
         csid2 := node.list.Get(i2)
         stmts_scoped(v, s, a, at.Get(a, csid2).b)
         nextBodyL := (i2 + 1 < n2) ? bodyLbls.Get(i2 + 1) : endL
-        emit_term(v, "br label %" + nextBodyL)
+        irb.Br(v.ib, nextBodyL)
         i2++
     end
     v.nloop--
@@ -422,7 +423,7 @@ func lv_match_stmt(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int):
         lv_match_branch(v, s, a, arm, cond, bodyL, nextL)
         emit_label(v, bodyL)
         stmts_scoped(v, s, a, at.Get(a, arm).b)
-        emit_term(v, "br label %" + endL)
+        irb.Br(v.ib, endL)
         emit_label(v, nextL)
     end
     _msr := v.match_subj_ref.Pop()
@@ -447,7 +448,7 @@ func lv_while(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int):
     condL := new_lbl(v, "wcond")
     bodyL := new_lbl(v, "wbody")
     endL := new_lbl(v, "wend")
-    emit_term(v, "br label %" + condL)
+    irb.Br(v.ib, condL)
     emit_label(v, condL)
     emit_term(
         v,
@@ -463,7 +464,7 @@ func lv_while(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int):
     loop_push(v, endL, condL)
     stmts_scoped(v, s, a, node.b)
     v.nloop--
-    emit_term(v, "br label %" + condL)
+    irb.Br(v.ib, condL)
     emit_label(v, endL)
 end
 
@@ -477,7 +478,7 @@ func lv_for(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int):
     bodyL := new_lbl(v, "fbody")
     stepL := new_lbl(v, "fstep")
     endL := new_lbl(v, "fend")
-    emit_term(v, "br label %" + condL)
+    irb.Br(v.ib, condL)
     emit_label(v, condL)
     if node.b != 0:
         emit_term(
@@ -487,7 +488,7 @@ func lv_for(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int):
             ) + ", label %" + bodyL + ", label %" + endL
         )
     else:
-        emit_term(v, "br label %" + bodyL)
+        irb.Br(v.ib, bodyL)
     end
     emit_label(v, bodyL)
     if v.nloop >= 64:
@@ -498,12 +499,12 @@ func lv_for(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int):
     loop_push(v, endL, stepL)
     stmts_scoped(v, s, a, node.d)
     v.nloop--
-    emit_term(v, "br label %" + stepL)
+    irb.Br(v.ib, stepL)
     emit_label(v, stepL)
     if node.c != 0:
         lv_stmt(v, s, a, node.c)
     end
-    emit_term(v, "br label %" + condL)
+    irb.Br(v.ib, condL)
     emit_label(v, endL)
     locals_trunc(v, locals_mark)
 end
@@ -556,7 +557,7 @@ func lv_repeat(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int):
                         step_val = step_expr
                     else:
                         step_val = new_tmp(v)
-                        emit(v, step_val + " = sub i64 0, " + step_expr)
+                        irb.Bin(v.ib, step_val, "sub", "i64", "0", step_expr)
                     end
                 end
             end
@@ -566,8 +567,8 @@ func lv_repeat(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int):
             up_step := node.d != 0 ? conv(v, s, a, lv_expr(v, s, a, node.d), "i64") : "1"
             down_step := new_tmp(v)
             going_up = new_tmp(v)
-            emit(v, going_up + " = icmp sle i64 " + start_val + ", " + bound_val)
-            emit(v, down_step + " = sub i64 0, " + up_step)
+            irb.Icmp(v.ib, going_up, "sle", "i64", start_val, bound_val)
+            irb.Bin(v.ib, down_step, "sub", "i64", "0", up_step)
             step_val = new_tmp(v)
             emit(
                 v, step_val + " = select i1 " + going_up + ", i64 " + up_step + ", i64 " + down_step
@@ -579,17 +580,17 @@ func lv_repeat(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int):
         step_val = "1"
     end
     counter := new_tmp(v)
-    emit_alloca(v, counter + " = alloca i64")
-    emit(v, "store i64 " + start_val + ", ptr " + counter)
+    irb.Alloca(v.ib, counter, "i64", "")
+    irb.Store(v.ib, "i64", start_val, counter, "")
     locals_mark := v.locals.Len()
     mut bind_slot := ""
     idx_ts := str.Len(node.type_str) > 0 ? node.type_str : "i32"
     bind_ty := ty_of(v, s, a, idx_ts)
     bind_bits := int_bits(v, idx_ts)
     if str.Len(node.name) > 0:
-        bind_slot = "%v." + safe_name(node.name) + "." + co.I64Toa(v.tmp as i64)
-        v.tmp++
-        emit_alloca(v, bind_slot + " = alloca " + bind_ty)
+        bind_slot = "%v." + safe_name(node.name) + "." + co.I64Toa(v.ib.tmp as i64)
+        v.ib.tmp++
+        irb.Alloca(v.ib, bind_slot, bind_ty, "")
         local_add(v, node.name, bind_slot, idx_ts)
         debug_declare(v, s, a, node.name, bind_slot, idx_ts, node.begin_line as int, 0)
     end
@@ -597,10 +598,10 @@ func lv_repeat(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int):
     bodyL := new_lbl(v, "rbody")
     stepL := new_lbl(v, "rstep")
     endL := new_lbl(v, "rend")
-    emit_term(v, "br label %" + condL)
+    irb.Br(v.ib, condL)
     emit_label(v, condL)
     cur := new_tmp(v)
-    emit(v, cur + " = load i64, ptr " + counter)
+    irb.Load(v.ib, cur, "i64", counter, "")
     mut cmp := ""
     if node.c != 0 and dir_is_static:
         cmp = new_tmp(v)
@@ -610,10 +611,10 @@ func lv_repeat(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int):
     else node.c != 0:
         at_or_below := new_tmp(v)
         at_or_above := new_tmp(v)
-        emit(v, at_or_below + " = icmp sle i64 " + cur + ", " + bound_val)
-        emit(v, at_or_above + " = icmp sge i64 " + cur + ", " + bound_val)
+        irb.Icmp(v.ib, at_or_below, "sle", "i64", cur, bound_val)
+        irb.Icmp(v.ib, at_or_above, "sge", "i64", cur, bound_val)
         cmp = new_tmp(v)
-        emit(v, cmp + " = select i1 " + going_up + ", i1 " + at_or_below + ", i1 " + at_or_above)
+        irb.Select(v.ib, cmp, going_up, "i1", at_or_below, at_or_above)
     else:
         cmp = new_tmp(v)
         emit(
@@ -623,15 +624,15 @@ func lv_repeat(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int):
             ) ? "ult" : "slt") + " i64 " + cur + ", " + bound_val
         )
     end
-    emit_term(v, "br i1 " + cmp + ", label %" + bodyL + ", label %" + endL)
+    irb.CondBr(v.ib, cmp, bodyL, endL)
     emit_label(v, bodyL)
     if str.Len(bind_slot) > 0:
         if bind_bits >= 64:
-            emit(v, "store i64 " + cur + ", ptr " + bind_slot)
+            irb.Store(v.ib, "i64", cur, bind_slot, "")
         else:
             narrowed := new_tmp(v)
-            emit(v, narrowed + " = trunc i64 " + cur + " to " + bind_ty)
-            emit(v, "store " + bind_ty + " " + narrowed + ", ptr " + bind_slot)
+            irb.Cast(v.ib, narrowed, "trunc", "i64", cur, bind_ty)
+            irb.Store(v.ib, bind_ty, narrowed, bind_slot, "")
         end
     end
     if v.nloop >= 64:
@@ -642,25 +643,25 @@ func lv_repeat(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int):
     loop_push(v, endL, stepL)
     stmts_scoped(v, s, a, node.b)
     v.nloop--
-    emit_term(v, "br label %" + stepL)
+    irb.Br(v.ib, stepL)
     emit_label(v, stepL)
     cur_at_step := new_tmp(v)
-    emit(v, cur_at_step + " = load i64, ptr " + counter)
+    irb.Load(v.ib, cur_at_step, "i64", counter, "")
     next := new_tmp(v)
-    emit(v, next + " = add i64 " + cur_at_step + ", " + step_val)
-    emit(v, "store i64 " + next + ", ptr " + counter)
-    emit_term(v, "br label %" + condL)
+    irb.Bin(v.ib, next, "add", "i64", cur_at_step, step_val)
+    irb.Store(v.ib, "i64", next, counter, "")
+    irb.Br(v.ib, condL)
     emit_label(v, endL)
     locals_trunc(v, locals_mark)
 end
 
 func lv_stmt(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int):
-    if n == 0 or v.term:
+    if n == 0 or v.ib.term:
         ret
     end
     node := at.Get(a, n)
-    if v.debug and node.begin_line != (0 as u32):
-        v.cur_dbg = debug_location(v, node.begin_line as int, node.begin_col as int)
+    if v.ib.debug and node.begin_line != (0 as u32):
+        v.ib.cur_dbg = debug_location(v, node.begin_line as int, node.begin_col as int)
     end
     k := node.kind
     if k == at.AST_BLOCK:
@@ -706,7 +707,7 @@ func lv_stmt(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int):
                 ) + ", ptr " + cad.ptr + ", i32 0, i32 " + co.I64Toa(fi as i64)
             )
             fl := new_tmp(v)
-            emit(v, fl + " = load ptr, ptr " + fp)
+            irb.Load(v.ib, fl, "ptr", fp, "")
             lv_free(v, fl)
         end
         ret
@@ -755,19 +756,19 @@ func lv_stmt(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int):
         levels := at.BreakLevels(a, n)
         if levels > 1 and levels <= v.nloop:
             emit_defers_from(v, s, a, v.loop_dmark.Get(v.nloop - levels))
-            emit_term(v, "br label %" + v.brk.Get(v.nloop - levels))
+            irb.Br(v.ib, v.brk.Get(v.nloop - levels))
             ret
         end
         emit_loop_exit_defers(v, s, a)
         if v.nloop > 0:
-            emit_term(v, "br label %" + v.brk.Get(v.nloop - 1))
+            irb.Br(v.ib, v.brk.Get(v.nloop - 1))
         end
         ret
     end
     if k == at.AST_CONTINUE:
         emit_loop_exit_defers(v, s, a)
         if v.nloop > 0:
-            emit_term(v, "br label %" + v.cont.Get(v.nloop - 1))
+            irb.Br(v.ib, v.cont.Get(v.nloop - 1))
         end
         ret
     end

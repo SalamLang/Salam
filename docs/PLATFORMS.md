@@ -110,11 +110,17 @@ The native backend writes machine code and the object file itself (ELF,
 COFF or Mach-O). It takes the same IR as the LLVM backend, so `usize` and
 every other width come out the same way. Targets:
 
-| OS      | Architectures                                        |
-| ------- | ---------------------------------------------------- |
-| Linux   | x86-64, i686, AArch64, 32-bit ARM (armhf), RISC-V 64 |
-| Windows | x86-64, i686, AArch64                                |
-| macOS   | x86-64, arm64 (and `universal-apple-macos`)          |
+| OS      | Architectures                                                     |
+| ------- | ----------------------------------------------------------------- |
+| Linux   | x86-64, i686, AArch64, 32-bit ARM (armhf), RISC-V 64              |
+| Windows | x86-64, i686, AArch64                                             |
+| macOS   | x86-64, arm64 (and `universal-apple-macos`)                       |
+| Android | AArch64, x86-64 (explicit `--backend=native`; links, not yet run) |
+
+Android executables are linked against the NDK stub libraries. They are
+verified by their ELF structure and against the NDK clang's output only; no
+Android device or emulator was available to run them. Details are in
+[NATIVE_LINKER.md](NATIVE_LINKER.md).
 
 Any other `--target` (wasm32, for example) is rejected with a pointer to
 `--backend=llvm`. See [NATIVE_BACKEND.md](NATIVE_BACKEND.md).

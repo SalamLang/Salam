@@ -12,8 +12,8 @@ func rv32_gp_arg(g &: Ng, r: int, ncrn &: int, nsaa &: int, mask &: i64):
     nsaa += 4
 end
 
-func rv32_pair_align(ncrn &: int, nsaa &: int):
-    if (ncrn & 1) == 1:
+func rv32_pair_align(ncrn &: int, nsaa &: int, regs: bool):
+    if regs and (ncrn & 1) == 1:
         ncrn++
     end
     if ncrn >= 8:
@@ -21,7 +21,7 @@ func rv32_pair_align(ncrn &: int, nsaa &: int):
     end
 end
 
-func place_args_rv32(g &: Ng, args: Vector<int>, cls: Vector<int>): i64:
+func place_args_rv32(g &: Ng, args: Vector<int>, cls: Vector<int>, vararg: bool, nfixed: int): i64:
     mut mask := 0 as i64
     n := args.Len()
     mut ncrn := 0
@@ -29,7 +29,7 @@ func place_args_rv32(g &: Ng, args: Vector<int>, cls: Vector<int>): i64:
     mut p := 0
     until p < n:
         if cls[p] == 4 and p + 1 < n:
-            rv32_pair_align(ncrn, nsaa)
+            rv32_pair_align(ncrn, nsaa, vararg and p >= nfixed)
             rv32_gp_arg(g, args[p], ncrn, nsaa, mask)
             rv32_gp_arg(g, args[p + 1], ncrn, nsaa, mask)
             p++
@@ -46,6 +46,26 @@ func place_args_rv32(g &: Ng, args: Vector<int>, cls: Vector<int>): i64:
     ret mask
 end
 
+func rv32_entry_words(g &: Ng, v: int, t: int, ncrn &: int, nsaa &: int):
+    size := tsize(g, t)
+    nw := (size + 3) / 4
+    if nw == 2 and talign(g, t) >= 8:
+        rv32_pair_align(ncrn, nsaa, false)
+    end
+    m := ca_arg_slot(g, v)
+    repeat nw in w:
+        if ncrn < 8:
+            ca_store_reg(g, mem_add(m, w * 4), 4, k_a64_gp[ncrn])
+            ncrn++
+        else:
+            r := gpr(g)
+            _l := e_rm(g, M_LD, 4, r, Mem { k = MK_ARG, d = (16 + nsaa) as i64 })
+            _s := e_mr(g, M_ST, 4, mem_add(m, w * 4), r)
+            nsaa += 4
+        end
+    end
+end
+
 func entry_args_rv32(g &: Ng):
     mut ncrn := 0
     mut nsaa := 0
@@ -59,8 +79,12 @@ func entry_args_rv32(g &: Ng):
         t := g.v_ty[v]
         fl := k < g.f_argf.Len() ? g.f_argf[k] : 0
         agg := is_agg(g, t)
+        if g.f_cabi and agg and (fl & (IF_BYVAL | IF_SRET)) == 0 and tsize(g, t) <= 8:
+            rv32_entry_words(g, v, t, ncrn, nsaa)
+            continue
+        end
         if (fl & IF_PAIR) != 0:
-            rv32_pair_align(ncrn, nsaa)
+            rv32_pair_align(ncrn, nsaa, false)
         end
         r := vnew(g, 0)
         if ncrn < 8:

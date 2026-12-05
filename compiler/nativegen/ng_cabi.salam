@@ -122,10 +122,22 @@ func ca_gp_ret(g &: Ng, n: int): int:
 end
 
 func ca_ret(g &: Ng, t: int, va: bool, out &: CaParts): int:
-    if g.arch == NG_ARCH_RV32:
-        ret -1
-    end
     size := tsize(g, t)
+    if g.arch == NG_ARCH_RV32:
+        if size == 0:
+            ret 1
+        end
+        if size > 8:
+            ret 0
+        end
+        if size <= 4:
+            ca_add(out, 0, size, CP_GP, RAX)
+        else:
+            ca_add(out, 0, 4, CP_GP, RAX)
+            ca_add(out, 4, size - 4, CP_GP, RCX)
+        end
+        ret 1
+    end
     mut f := CaParts {}
     defer ca_free(f)
     ok := ca_flat(g, t, 0, f)
@@ -288,6 +300,10 @@ func ca_int(g &: Ng, m: Mem, off: int, sz: int): int:
         _l := e_rm(g, M_LD, sz, r, mem_add(m, off))
         ret r
     end
+    if sz == 3 and g.arch == NG_ARCH_RV32:
+        _l3 := e_rm(g, M_LD, 4, r, mem_add(m, off))
+        ret r
+    end
     if sz == 4:
         _l2 := e_rm(g, M_LD, 4, r, mem_add(m, off))
         rs := gpr(g)
@@ -340,10 +356,20 @@ func ca_arg(
     size := tsize(g, t)
     al := talign(g, t)
     a := g.arch
-    if a == NG_ARCH_RV32:
-        ret false
-    end
     if size == 0:
+        ret true
+    end
+    if a == NG_ARCH_RV32:
+        if size > 8:
+            ca_byref(g, src, size, al, regs, cls)
+            ret true
+        end
+        m32 := ca_src(g, src, size, 4)
+        nw32 := (size + 3) / 4
+        repeat nw32 in k32:
+            regs.Push(ca_word(g, m32, 4 * k32, 4))
+            cls.Push(k32 == 0 and nw32 == 2 and al >= 8 ? 4 : 0)
+        end
         ret true
     end
     if (size + 3) / 4 > CA_MAX_WORDS and
@@ -694,7 +720,10 @@ func ca_ret_load(g &: Ng, t: int, a: int): i64:
         )
         ret 0
     end
-    src := agg_mem(g, a)
+    mut src := agg_mem(g, a)
+    if g.arch == NG_ARCH_RV32 and ca_odd(p):
+        src = ca_src(g, src, tsize(g, t), 4)
+    end
     mut vals := Vector {} as Vector<int>
     defer vals.Free()
     repeat p.off.Len() in j:

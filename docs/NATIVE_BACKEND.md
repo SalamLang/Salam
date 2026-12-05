@@ -344,7 +344,8 @@ are plain loads and stores, which is correct for one hart (the helpers
 C structs go by value the ilp32 way: up to 8 bytes in one or two `a` registers
 (the first word in a register and the rest on the stack when only one is left),
 larger ones by reference to a caller copy, and returned in `a0`/`a1` or through
-a hidden pointer. A 128-bit integer has no C ABI on riscv32, so an extern that
+a hidden pointer; the LLVM IR for riscv32 is split the same way, so calls through
+function pointers and exported callbacks follow it on both backends. A 128-bit integer has no C ABI on riscv32, so an extern that
 takes or returns one is rejected with a message that points at
 `--backend=llvm`; inside Salam code they work.
 

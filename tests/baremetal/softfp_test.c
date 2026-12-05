@@ -38,6 +38,8 @@ int main(void){
     uint64_t uv=rnd()>>(rnd()%63); d=(double)uv; memcpy(&u,&d,8); chk("floatundi",uv,0,sf_floatundidf(uv),u);
     float fl=(float)iv; uint32_t flu; memcpy(&flu,&fl,4); if (sf_floatdisf(iv)!=flu && bad<20){bad++;printf("floatdisf %lld\n",(long long)iv);}
     if (fabs(x) < 9e18 && !isnan(x)) { if (sf_fixdfdi(a)!=(int64_t)x && bad<20){bad++;printf("fixdi %016llx\n",(unsigned long long)a);} }
+    if (fabs(f) < 9e18 && !isnan(f)) { if (sf_fixsfdi(fu)!=(int64_t)f && bad<20){bad++;printf("fixsfdi %08x\n",fu);} }
+    if (f >= 0 && f < 1.8e19 && !isnan(f)) { if (sf_fixunssfdi(fu)!=(uint64_t)f && bad<20){bad++;printf("fixunssfdi %08x\n",fu);} }
     if (fabs(x) < 2e9 && !isnan(x)) { if (sf_fixdfsi(a)!=(int32_t)x && bad<20){bad++;printf("fixsi %016llx\n",(unsigned long long)a);} }
     if (!isnan(x)&&!isnan(y)){ int lt=sf_ltdf2(a,b)<0, le=sf_ledf2(a,b)<=0, gt=sf_gtdf2(a,b)>0, ge=sf_gedf2(a,b)>=0, eq=sf_eqdf2(a,b)==0;
       if ((lt!=(x<y)||le!=(x<=y)||gt!=(x>y)||ge!=(x>=y)||eq!=(x==y)) && bad<20){bad++;printf("cmp %016llx %016llx\n",(unsigned long long)a,(unsigned long long)b);} }

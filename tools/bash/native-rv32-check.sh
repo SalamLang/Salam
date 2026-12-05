@@ -15,6 +15,8 @@ set -u
 SALAM=$1
 case "$SALAM" in /*) ;; */*) SALAM="$(pwd)/$SALAM" ;; esac
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+SALAM_STD=${SALAM_STD:-$ROOT/std}
+export SALAM_STD
 PY=${PYTHON:-python3}
 CC=${CC:-clang}
 EMU=$ROOT/tools/riscv/run_elf.py
@@ -79,6 +81,8 @@ basics/range_sum basics/repeat basics/bitwise_basics basics/count_bits
 basics/palindrome basics/power_iter basics/sqrt_newton basics/average
 basics/minmax basics/slices basics/star_triangle basics/cipher_primes
 basics/number_bases basics/dec_to_bin general/atomic_i64_wide
+types/int128_features types/int128_more types/int128_const types/int128_diff_arith
+general/extern_struct_abi general/extern_fnptr_struct general/extern_struct_overflow
 "
 
 pass=0
@@ -88,12 +92,20 @@ for t in $TESTS; do
     [ -f "$src" ] || continue
     total=$((total + 1))
     n=$(echo "$t" | tr / _)
+    if [ -f "${src%.salam}.c" ]; then
+        lib=$(basename "${src%.salam}")
+        "$CC" --target=riscv32-unknown-none-elf -march=rv32imc -mabi=ilp32 -ffreestanding -fno-builtin -O1 \
+            -c "${src%.salam}.c" -o "$lib.o" || exit 1
+        llvm-ar rcs "lib$lib.a" "$lib.o" || exit 1
+        sed "s#link static \"$lib\"#link static \"$PWD/lib$lib.a\"#" "$src" >"$n.salam"
+        src=$n.salam
+    fi
     if ! build native "$src" "$n.elf" >"$n.log" 2>&1; then
         bad "$t native build: $(head -c 200 "$n.log" | tr '\n' ' ')"
         continue
     fi
     run "$n.elf" >"$n.run" 2>&1
-    if cmp -s "$n.run" "${src%.salam}.out"; then
+    if cmp -s "$n.run" "$ROOT/tests/en/$t.out"; then
         pass=$((pass + 1))
     else
         bad "$t output differs from the .out file"

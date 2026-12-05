@@ -327,8 +327,10 @@ The code generator is the RV64 one with a 32-bit mode (`g.wsz == 4`, and the
 encoder's `x32` flag): 32-bit immediates and sign extensions, `lw`/`sw` for
 pointer-sized and spilled values, 12-byte `Elf32_Rela` entries in a `.rela`
 section and `EF_RISCV_RVC` when compressed code is used. 64-bit integers are
-split into register pairs as on i686; the pair goes in an even-aligned
-`a`-register pair or at 8-byte alignment on the stack. Variable 64-bit shifts
+split into register pairs as on i686; as clang does for fixed arguments, the
+pair takes the next two `a` registers (an odd one is not skipped), only
+variadic arguments start on an even register, and a pair that goes entirely
+to the stack sits at 8-byte alignment. Variable 64-bit shifts
 are expanded inline, and `__divdi3` and its relatives come from the runtime.
 
 The target has no FPU and no A extension. `ng_softfp.salam` runs before
@@ -337,9 +339,15 @@ instruction selection: `float` and `double` are retyped to `i32` and `i64`
 becomes a call to the compiler-rt style helper (`__addsf3`, `__muldf3`,
 `__ltdf2`, `__floatsidf`, `__fixdfdi`, `__extendsfdf2`, and so on; `fmod` for
 remainder). Negation flips the sign bit. Atomic read-modify-write operations
-are plain loads and stores, which is correct for one hart. C structs passed
-by value to externs and 128-bit integers are rejected with a message that
-points at `--backend=llvm`.
+are plain loads and stores, which is correct for one hart (the helpers
+`__salam_rmw8_*` and `__salam_cas8` for 64-bit ones are emitted into the object).
+C structs go by value the ilp32 way: up to 8 bytes in one or two `a` registers
+(the first word in a register and the rest on the stack when only one is left),
+larger ones by reference to a caller copy, and returned in `a0`/`a1` or through
+a hidden pointer; the LLVM IR for riscv32 is split the same way, so calls through
+function pointers and exported callbacks follow it on both backends. A 128-bit integer has no C ABI on riscv32, so an extern that
+takes or returns one is rejected with a message that points at
+`--backend=llvm`; inside Salam code they work.
 
 The math functions that `std/math` calls (`sqrt`, `sin`, `cos`, `tan`, `asin`,
 `acos`, `atan`, `atan2`, `log`, `log10`, `exp`, `floor`, `ceil`, `fabs`, `fmod`,

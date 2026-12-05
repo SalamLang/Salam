@@ -608,3 +608,13 @@ sf_u32 SF(fixunssfsi)(sf_u32 a)
 {
     return SF(fixunsdfsi)(SF(extendsfdf2)(a));
 }
+
+int64_t SF(fixsfdi)(sf_u32 a)
+{
+    return SF(fixdfdi)(SF(extendsfdf2)(a));
+}
+
+sf_u64 SF(fixunssfdi)(sf_u32 a)
+{
+    return SF(fixunsdfdi)(SF(extendsfdf2)(a));
+}

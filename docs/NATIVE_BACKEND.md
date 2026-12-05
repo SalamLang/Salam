@@ -341,6 +341,18 @@ are plain loads and stores, which is correct for one hart. C structs passed
 by value to externs and 128-bit integers are rejected with a message that
 points at `--backend=llvm`.
 
+The math functions that `std/math` calls (`sqrt`, `sin`, `cos`, `tan`, `asin`,
+`acos`, `atan`, `atan2`, `log`, `log10`, `exp`, `floor`, `ceil`, `fabs`, `fmod`,
+`pow`) and the `f` versions the AI packages use come from `std/baremetal/libm.c`,
+which `runtime.c` includes on riscv32. It is plain double arithmetic on top of
+the soft-float routines. `sqrt`, `floor`, `ceil`, `fmod` and `fabs` are exact;
+`exp`, `log` and `pow` are computed in double-double and agree with glibc to
+the last digit except in rare half-way cases; `sin`, `cos`, `tan`, `atan`,
+`asin` and `acos` stay within 1 to 2 units in the last place, and `sin`, `cos`
+and `tan` lose accuracy for arguments above about 2^50 (there is no
+Payne-Hanek reduction). `tools/bash/softfp-check.sh` compares all of them with
+the host libm.
+
 `tools/bash/native-rv32-check.sh <salam>` builds `tests/kernel/main.salam`
 with both backends and compares what the two images print in the Unicorn
 emulator (`tools/riscv/run_elf.py`), then runs a set of `tests/en` programs
@@ -419,7 +431,7 @@ All of it lives in `compiler/nativegen/`:
 | `ng_ra.salam`                                                      | Linear-scan register allocation with lifetime holes, spilling, frame layout                                                                                                 |
 | `ng_rasp.salam`                                                    | Splits a value's range between registers and its stack slot, with the moves at split points and block edges                                                                 |
 | `ng_enc.salam`                                                     | x86-64 encoder, prologues and epilogues, branch relaxation, Windows unwind info                                                                                             |
-| `ng_softfp.salam`, `ng_isel_rv32.salam` | riscv32: float and double operations as libcalls, and the ilp32 argument placement |
+| `ng_softfp.salam`, `ng_isel_rv32.salam`                            | riscv32: float and double operations as libcalls, and the ilp32 argument placement                                                                                          |
 | `ng_a64.salam`                                                     | AArch64 encoder: machine instructions to A64 words, flag translation, frame records, relocations                                                                            |
 | `ng_legal.salam`                                                   | Splits 64-bit integers into 32-bit pairs for the 32-bit targets, and turns ARM divisions into library calls                                                                 |
 | `ng_w128.salam`                                                    | Splits 128-bit integers into 64-bit halves on every target, before optimization                                                                                             |

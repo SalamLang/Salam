@@ -19,6 +19,7 @@
 
 #if defined(__riscv) && __riscv_xlen == 32 && !defined(__riscv_flen)
 #  include "softfp.c"
+#  include "libm.c"
 #endif
 
 #ifndef SALAM_RT_HEAP_SIZE

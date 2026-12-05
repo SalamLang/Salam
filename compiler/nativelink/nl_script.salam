@@ -5,6 +5,7 @@ const LS_END := 2
 const LS_DOT := 3
 const LS_SYM := 4
 const LS_IN := 5
+const LS_ASSERT := 6
 
 pub struct Ls:
     pub tok: Vector<str> = Vector {}
@@ -19,6 +20,10 @@ pub struct Ls:
     pub pn: Vector<int> = Vector {}
     pub pats: Vector<str> = Vector {}
     pub entry: str = ""
+    pub rg_name: Vector<str> = Vector {}
+    pub rg_org: Vector<i64> = Vector {}
+    pub rg_len: Vector<i64> = Vector {}
+    pub rg_cur: Vector<i64> = Vector {}
     pub claim: Vector<int> = Vector {}
     pub placed: Vector<bool> = Vector {}
     pub oidx: Vector<int> = Vector {}
@@ -274,6 +279,8 @@ func ls_item(l &: Nl, p &: int, in_sec: bool, secname: str):
         ls_skip_expr(l, p)
         ls_push(l, LS_DOT, "", ea, p, false, false, 0, 0)
         ls_expect(l, p, ";")
+    else str.Equals(w, "ASSERT") and str.Equals(ls_tk(l, p + 1), "(") and not in_sec:
+        ls_assert(l, p)
     else str.Equals(w, "PROVIDE") or str.Equals(w, "PROVIDE_HIDDEN"):
         p++
         ls_expect(l, p, "(")
@@ -290,6 +297,103 @@ func ls_item(l &: Nl, p &: int, in_sec: bool, secname: str):
     else:
         ls_outsec(l, p)
     end
+end
+
+func ls_region(l &: Nl, name: str): int:
+    repeat l.ls.rg_name.Len() in i:
+        if str.Equals(l.ls.rg_name[i], name):
+            ret i
+        end
+    end
+    ret -1
+end
+
+func ls_memory(l &: Nl, p &: int):
+    ls_expect(l, p, "{")
+    until l.ok and not str.Equals(ls_tk(l, p), "}"):
+        if p >= l.ls.tok.Len():
+            ls_err(l, ls_line(l, p), "missing '}' for MEMORY")
+            ret
+        end
+        name := ls_tk(l, p)
+        if not ls_word_char(ls_first(name)):
+            ls_unsupported(l, p, name)
+            ret
+        end
+        p++
+        if str.Equals(ls_tk(l, p), "("):
+            until l.ok and not str.Equals(ls_tk(l, p), ")"):
+                if p >= l.ls.tok.Len():
+                    ls_err(l, ls_line(l, p), "expected ')' but found the end of the script")
+                    ret
+                end
+                p++
+            end
+            p++
+        end
+        ls_expect(l, p, ":")
+        ls_expect(l, p, "ORIGIN")
+        ls_expect(l, p, "=")
+        oa := p
+        ls_skip_expr(l, p)
+        ob := p
+        if str.Equals(ls_tk(l, p), ","):
+            p++
+        end
+        ls_expect(l, p, "LENGTH")
+        ls_expect(l, p, "=")
+        la := p
+        ls_skip_expr(l, p)
+        lb := p
+        if not l.ok:
+            ret
+        end
+        if ls_region(l, name) >= 0:
+            ls_err(l, ls_line(l, p), "the memory region '" + name + "' is defined twice")
+            ret
+        end
+        org := ls_eval(l, oa, ob, 0 as i64)
+        len := ls_eval(l, la, lb, 0 as i64)
+        if not l.ok:
+            ret
+        end
+        l.ls.rg_name.Push(name)
+        l.ls.rg_org.Push(org)
+        l.ls.rg_len.Push(len)
+        l.ls.rg_cur.Push(org)
+    end
+    ls_expect(l, p, "}")
+end
+
+func ls_assert(l &: Nl, p &: int):
+    p++
+    ls_expect(l, p, "(")
+    ea := p
+    ls_skip_expr(l, p)
+    eb := p
+    ls_expect(l, p, ",")
+    mut msg := ""
+    mut depth := 0
+    until p < l.ls.tok.Len() and l.ok:
+        t := l.ls.tok[p]
+        if str.Equals(t, "("):
+            depth++
+        else str.Equals(t, ")"):
+            if depth == 0:
+                break
+            end
+            depth--
+        end
+        if not str.Equals(t, "\""):
+            msg += (str.Len(msg) > 0 ? " " : "") + t
+        end
+        p++
+    end
+    ls_expect(l, p, ")")
+    if str.Equals(ls_tk(l, p), ";"):
+        p++
+    end
+    ls_push(l, LS_ASSERT, msg, ea, eb, false, false, 0, 0)
 end
 
 func ls_outsec(l &: Nl, p &: int):
@@ -332,6 +436,7 @@ func ls_outsec(l &: Nl, p &: int):
         ret
     end
     p++
+    si := l.ls.k.Len()
     ls_push(l, LS_SEC, name, ea, eb, noload, false, 0, 0)
     until l.ok and not str.Equals(ls_tk(l, p), "}"):
         if p >= l.ls.tok.Len():
@@ -341,7 +446,19 @@ func ls_outsec(l &: Nl, p &: int):
         ls_item(l, p, true, name)
     end
     ls_expect(l, p, "}")
-    ls_push(l, LS_END, name, 0, 0, false, false, 0, 0)
+    mut reg := 0
+    if l.ok and str.Equals(ls_tk(l, p), ">"):
+        rname := ls_tk(l, p + 1)
+        ri := ls_region(l, rname)
+        if ri < 0:
+            ls_err(l, ls_line(l, p + 1), "unknown memory region '" + rname + "'")
+            ret
+        end
+        reg = ri + 1
+        p += 2
+    end
+    l.ls.p0[si] = reg
+    ls_push(l, LS_END, name, 0, 0, false, false, reg, 0)
     t := ls_tk(l, p)
     if str.Equals(t, ">") or str.Equals(t, ":") or str.Equals(t, "=") or str.Equals(t, "AT"):
         ls_unsupported(l, p, t + " after the output section " + name)
@@ -372,6 +489,11 @@ func ls_parse(l &: Nl):
                 p++
             end
             p++
+        else str.Equals(w, "MEMORY"):
+            p++
+            ls_memory(l, p)
+        else str.Equals(w, "ASSERT"):
+            ls_assert(l, p)
         else str.Equals(w, "SECTIONS"):
             p++
             ls_expect(l, p, "{")
@@ -506,6 +628,16 @@ func ls_e4(l &: Nl, p &: int, e: int, dot: i64): i64:
         p++
         ret v2
     end
+    if (str.Equals(t, "ORIGIN") or str.Equals(t, "LENGTH")) and str.Equals(ls_tk(l, p + 1), "("):
+        rn := ls_tk(l, p + 2)
+        ri := ls_region(l, rn)
+        if ri < 0 or not str.Equals(ls_tk(l, p + 3), ")"):
+            ls_err(l, line, "unknown memory region '" + rn + "' in an expression")
+            ret 0
+        end
+        p += 4
+        ret str.Equals(t, "ORIGIN") ? l.ls.rg_org[ri] : l.ls.rg_len[ri]
+    end
     if str.Equals(ls_tk(l, p + 1), "("):
         ls_err(l, line, "unsupported linker script function '" + t + "' in an expression")
         ret 0
@@ -579,9 +711,50 @@ func ls_e1(l &: Nl, p &: int, e: int, dot: i64): i64:
     ret v
 end
 
+func ls_e0(l &: Nl, p &: int, e: int, dot: i64): i64:
+    v := ls_e1(l, p, e, dot)
+    if not (p < e and l.ok):
+        ret v
+    end
+    t := l.ls.tok[p]
+    has_eq := p + 1 < e and str.Equals(l.ls.tok[p + 1], "=")
+    mut op := ""
+    if (str.Equals(t, "<") or str.Equals(t, ">")) and has_eq:
+        op = t + "="
+        p += 2
+    else str.Equals(t, "=") and has_eq:
+        op = "=="
+        p += 2
+    else str.Equals(t, "!") and has_eq:
+        op = "!="
+        p += 2
+    else str.Equals(t, "<") or str.Equals(t, ">"):
+        op = t
+        p++
+    else:
+        ret v
+    end
+    r := ls_e1(l, p, e, dot)
+    mut ok := false
+    if str.Equals(op, "<="):
+        ok = v <= r
+    else str.Equals(op, ">="):
+        ok = v >= r
+    else str.Equals(op, "=="):
+        ok = v == r
+    else str.Equals(op, "!="):
+        ok = v != r
+    else str.Equals(op, "<"):
+        ok = v < r
+    else:
+        ok = v > r
+    end
+    ret ok ? (1 as i64) : (0 as i64)
+end
+
 func ls_eval(l &: Nl, a: int, b: int, dot: i64): i64:
     mut p := a
-    v := ls_e1(l, p, b, dot)
+    v := ls_e0(l, p, b, dot)
     if l.ok and p != b:
         ls_err(l, ls_line(l, p), "unexpected '" + ls_tk(l, p) + "' in an expression")
     end

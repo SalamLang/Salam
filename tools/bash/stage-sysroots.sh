@@ -59,6 +59,7 @@ if [ -f "/usr/lib/$MUSL_ARCH-linux-musl/crt1.o" ]; then
     for f in crt1.o crti.o crtn.o libc.a; do
         cp "/usr/lib/$MUSL_ARCH-linux-musl/$f" "$MUSL_SR/"
     done
+    cp "/usr/lib/$MUSL_ARCH-linux-musl/rcrt1.o" "$MUSL_SR/" 2>/dev/null || true
     rt=$(find /usr/lib -path "*/lib/clang/*/lib/linux/libclang_rt.builtins-$MUSL_ARCH.a" \
         2>/dev/null | sort | head -1)
     if [ -n "$rt" ]; then

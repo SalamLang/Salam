@@ -1063,6 +1063,29 @@ from run to run with either linker. All 1238 Mach-O links matched
 target at a time, and `tools/linker/macho_check.salam` holds the Mach-O
 signature and disassembly checks.
 
+## Static PIE
+
+`salam build --backend=native --target=x86_64-linux-musl --static-pie` (or
+`aarch64-linux-musl`) links a static position-independent executable: type
+`ET_DYN`, `PT_PHDR`, `PT_DYNAMIC`, `PT_GNU_RELRO` and `PT_GNU_STACK`, no
+`PT_INTERP` and no `DT_NEEDED`. It reuses the PIE writer of phase 2 (every
+absolute address in data and in the GOT becomes an `R_*_RELATIVE` entry in
+`.rela.dyn`), starts from musl's `rcrt1.o` instead of `crt1.o`, and the
+program relocates itself in `__dls2` before `main`, with `_DYNAMIC` defined by
+the linker. The musl sysroot must contain `rcrt1.o`; `fetch-musl-sysroots.sh`
+and `stage-sysroots.sh` now copy it.
+
+Other targets are refused with an error instead of being linked as a non-PIE
+executable: i686, armhf and riscv64 have no PIE output in the linker, and
+`--linker=system` and shared library inputs are refused too.
+
+`tools/bash/native-static-pie-check.sh` checks the structure and, given a
+runner, runs the result. Verified: x86_64 builds, runs natively and passes 44
+programs of `tests/en/basics` and thread tests with the same output as the
+static build. aarch64 was checked only by structure (`llvm-readelf`: `DYN`, no
+interpreter, `RELA` and `RELACOUNT` present), because this host has no
+aarch64 emulator.
+
 ## Shared libraries
 
 `salam build --lib --backend=native` compiles the library with the native

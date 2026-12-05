@@ -115,8 +115,8 @@ func rv_lowmask(a &: Rv, rd: int, rs: int, sz: int):
     if sz == 1:
         rv_i(a, 255 as i64, rs, 7, rd, 0x13)
     else:
-        rv_slli(a, rd, rs, 48)
-        rv_srli(a, rd, rd, 48)
+        rv_slli(a, rd, rs, 8 * rv_fb(a) - 16)
+        rv_srli(a, rd, rd, 8 * rv_fb(a) - 16)
     end
 end
 
@@ -196,7 +196,41 @@ func rv_atomic_sub(g &: Ng, a &: Rv, i: int, op: int, sz: int):
     rv_addi(a, RV_SP, RV_SP, 32 as i64)
 end
 
+func rv_atomic_plain(g &: Ng, a &: Rv, i: int, op: int, sz: int):
+    rv_addr_reg(g, a, i, RV_T3)
+    rv_i(a, 0 as i64, RV_T3, rv_ldf3(a, sz, false), RV_T4, 0x03)
+    if op == M_XCHG:
+        r0 := rv_x(g.mc.r0[i])
+        rv_store_at(a, r0, sz, RV_T3, 0 as i64)
+        rv_mv(a, r0, RV_T4)
+        ret
+    end
+    if op == M_LXADD:
+        r0b := rv_x(g.mc.r0[i])
+        rv_add(a, RV_T5, RV_T4, r0b)
+        rv_store_at(a, RV_T5, sz, RV_T3, 0 as i64)
+        rv_mv(a, r0b, RV_T4)
+        if flags_needed(g, i):
+            rv_norm(a, sz, RV_T5, RV_T5)
+            rv_norm(a, sz, RV_T4, RV_T4)
+            rv_mv(a, RV_T6, RV_ZERO)
+        end
+        ret
+    end
+    r1 := rv_x(g.mc.r1[i])
+    rax := rv_x(RAX)
+    rv_norm(a, sz, RV_T5, RV_T4)
+    rv_norm(a, sz, RV_T6, rax)
+    rv_w(a, rv_benc(8 as i64, RV_T6, RV_T5, 1))
+    rv_store_at(a, r1, sz, RV_T3, 0 as i64)
+    rv_mv(a, rax, RV_T4)
+end
+
 func rv_atomic(g &: Ng, a &: Rv, i: int, op: int, sz: int):
+    if a.x32:
+        rv_atomic_plain(g, a, i, op, sz)
+        ret
+    end
     if sz < 4:
         rv_atomic_sub(g, a, i, op, sz)
         ret
@@ -289,9 +323,9 @@ func rv_prologue(g &: Ng, a &: Rv):
     cf_begin(g)
     rv_addi(a, RV_SP, RV_SP, -16 as i64)
     cf_ev(g, a.w.Len(), CF_OFF, 16, 0)
-    rv_s(a, 8 as i64, RV_RA, RV_SP, 3, 0x23)
+    rv_s(a, 8 as i64, RV_RA, RV_SP, rv_lsw(a), 0x23)
     cf_ev(g, a.w.Len(), CF_REG, 1, 8)
-    rv_s(a, 0 as i64, RV_S0, RV_SP, 3, 0x23)
+    rv_s(a, 0 as i64, RV_S0, RV_SP, rv_lsw(a), 0x23)
     cf_ev(g, a.w.Len(), CF_REG, 8, 16)
     rv_mv(a, RV_S0, RV_SP)
     cf_ev(g, a.w.Len(), CF_DEF, 8, 16)
@@ -304,7 +338,7 @@ func rv_prologue(g &: Ng, a &: Rv):
         end
     end
     repeat a.ngp in k:
-        rv_s(a, (-(8 * (k + 1))) as i64, rv_x(g.mc.callee_used[k]), RV_S0, 3, 0x23)
+        rv_s(a, (-(8 * (k + 1))) as i64, rv_x(g.mc.callee_used[k]), RV_S0, rv_lsw(a), 0x23)
         cf_ev(g, a.w.Len(), CF_REG, rv_x(g.mc.callee_used[k]), 16 + 8 * (k + 1))
     end
 end
@@ -312,12 +346,12 @@ end
 func rv_epilogue(g &: Ng, a &: Rv):
     cf_ev(g, a.w.Len(), CF_REMEMBER, 0, 0)
     repeat a.ngp in k:
-        rv_i(a, (-(8 * (k + 1))) as i64, RV_S0, 3, rv_x(g.mc.callee_used[k]), 0x03)
+        rv_i(a, (-(8 * (k + 1))) as i64, RV_S0, rv_lsw(a), rv_x(g.mc.callee_used[k]), 0x03)
     end
     rv_mv(a, RV_SP, RV_S0)
-    rv_i(a, 8 as i64, RV_SP, 3, RV_RA, 0x03)
+    rv_i(a, 8 as i64, RV_SP, rv_lsw(a), RV_RA, 0x03)
     cf_ev(g, a.w.Len(), CF_SAME, 1, 0)
-    rv_i(a, 0 as i64, RV_SP, 3, RV_S0, 0x03)
+    rv_i(a, 0 as i64, RV_SP, rv_lsw(a), RV_S0, 0x03)
     cf_ev(g, a.w.Len(), CF_DEF, 2, 16)
     cf_ev(g, a.w.Len(), CF_SAME, 8, 0)
     rv_addi(a, RV_SP, RV_SP, 16 as i64)

@@ -1,0 +1,204 @@
+package nativegen
+
+func sf_sfx(ty: int): str:
+    ret ty == T_I32 ? "sf" : "df"
+end
+
+func sf_call(g &: Ng, at: int, name: str, args: Vector<int>, rty: int): int:
+    s := sym_named(g, name)
+    if g.sy_kind[s] == SY_UNKNOWN:
+        g.sy_kind[s] = SY_FUNC
+    end
+    g.sy_used[s] = true
+    fv := new_val(g, VK_GLB, T_PTR, 0 as i64)
+    g.v_def[fv] = s
+    c := ins_new(g, OP_CALL, rty)
+    g.i_a[c] = fv
+    g.i_x[c] = -1
+    g.i_ps[c] = g.pool.Len()
+    g.i_pcount[c] = args.Len()
+    g.i_dbg[c] = g.i_dbg[at]
+    each av in args:
+        g.pool.Push(av)
+        g.pool.Push(0)
+        g.pool.Push(-1)
+    end
+    ins_before(g, at, c)
+    ret new_res(g, c)
+end
+
+func sf_call1(g &: Ng, at: int, name: str, a: int, rty: int): int:
+    mut args := Vector {} as Vector<int>
+    args.Push(a)
+    r := sf_call(g, at, name, args, rty)
+    args.Free()
+    ret r
+end
+
+func sf_call2(g &: Ng, at: int, name: str, a: int, b: int, rty: int): int:
+    mut args := Vector {} as Vector<int>
+    args.Push(a)
+    args.Push(b)
+    r := sf_call(g, at, name, args, rty)
+    args.Free()
+    ret r
+end
+
+func sf_test(g &: Ng, at: int, fn: str, ty: int, a: int, b: int, cc: int): int:
+    r := sf_call2(g, at, "__" + fn + sf_sfx(ty) + "2", a, b, T_I32)
+    ret lg_icmp(g, at, cc, r, lg_c32(g, 0 as i64))
+end
+
+func sf_fcmp(g &: Ng, i: int, pred: int, ty: int, a: int, b: int): int:
+    switch pred:
+        FC_FALSE: ret const_int(g, T_I1, 0 as i64) end
+        FC_TRUE: ret const_int(g, T_I1, 1 as i64) end
+        FC_OEQ: ret sf_test(g, i, "eq", ty, a, b, CC_EQ) end
+        FC_OGT: ret sf_test(g, i, "gt", ty, a, b, CC_SGT) end
+        FC_OGE: ret sf_test(g, i, "ge", ty, a, b, CC_SGE) end
+        FC_OLT: ret sf_test(g, i, "lt", ty, a, b, CC_SLT) end
+        FC_OLE: ret sf_test(g, i, "le", ty, a, b, CC_SLE) end
+        FC_ORD: ret sf_test(g, i, "unord", ty, a, b, CC_EQ) end
+        FC_UNO: ret sf_test(g, i, "unord", ty, a, b, CC_NE) end
+        FC_UNE: ret sf_test(g, i, "eq", ty, a, b, CC_NE) end
+        FC_UGT: ret sf_test(g, i, "le", ty, a, b, CC_SGT) end
+        FC_UGE: ret sf_test(g, i, "lt", ty, a, b, CC_SGE) end
+        FC_ULT: ret sf_test(g, i, "ge", ty, a, b, CC_SLT) end
+        FC_ULE: ret sf_test(g, i, "gt", ty, a, b, CC_SLE) end
+        FC_ONE:
+            x := sf_test(g, i, "lt", ty, a, b, CC_SLT)
+            y := sf_test(g, i, "gt", ty, a, b, CC_SGT)
+            ret lg_ins(g, i, OP_OR, T_I1, x, y)
+        end
+        FC_UEQ:
+            x2 := sf_test(g, i, "unord", ty, a, b, CC_NE)
+            y2 := sf_test(g, i, "eq", ty, a, b, CC_EQ)
+            ret lg_ins(g, i, OP_OR, T_I1, x2, y2)
+        end
+    end
+    fail(g, "native backend: unknown float predicate in " + tab_str(g.syms, g.f_sym))
+    ret const_int(g, T_I1, 0 as i64)
+end
+
+func sf_arith(op: int): str:
+    switch op:
+        OP_FADD: ret "add" end
+        OP_FSUB: ret "sub" end
+        OP_FMUL: ret "mul" end
+    end
+    ret "div"
+end
+
+func sf_int_to_fp(g &: Ng, i: int):
+    st := g.i_x[i]
+    ty := g.i_ty[i]
+    sg := g.i_op[i] == OP_SITOFP
+    mut x := g.i_a[i]
+    mut w := "si"
+    if st == T_I64:
+        w = "di"
+    else st != T_I32:
+        x = lg_cast(g, i, sg ? OP_SEXT : OP_ZEXT, T_I32, x, st)
+    end
+    r := sf_call1(g, i, "__float" + (sg ? "" : "un") + w + sf_sfx(ty), x, ty)
+    replace_res(g, i, r)
+end
+
+func sf_fp_to_int(g &: Ng, i: int):
+    st := g.i_x[i]
+    ty := g.i_ty[i]
+    sg := g.i_op[i] == OP_FPTOSI
+    mut x := g.i_a[i]
+    if ty == T_I64:
+        if st == T_I32:
+            x = sf_call1(g, i, "__extendsfdf2", x, T_I64)
+        end
+        replace_res(g, i, sf_call1(g, i, sg ? "__fixdfdi" : "__fixunsdfdi", x, T_I64))
+        ret
+    end
+    mut r := sf_call1(g, i, "__fix" + (sg ? "" : "uns") + sf_sfx(st) + "si", x, T_I32)
+    if ty != T_I32:
+        r = lg_cast(g, i, OP_TRUNC, ty, r, T_I32)
+    end
+    replace_res(g, i, r)
+end
+
+func sf_one(g &: Ng, i: int):
+    op := g.i_op[i]
+    ty := g.i_ty[i]
+    a := g.i_a[i]
+    b := g.i_b[i]
+    if op == OP_FADD or op == OP_FSUB or op == OP_FMUL or op == OP_FDIV:
+        replace_res(g, i, sf_call2(g, i, "__" + sf_arith(op) + sf_sfx(ty) + "3", a, b, ty))
+        ret
+    end
+    if op == OP_FREM:
+        replace_res(g, i, sf_call2(g, i, ty == T_I32 ? "fmodf" : "fmod", a, b, ty))
+        ret
+    end
+    if op == OP_FNEG:
+        m := ty == T_I32 ? (0x80000000 as i64) : ((1 as i64) << (63 as i64))
+        replace_res(g, i, lg_ins(g, i, OP_XOR, ty, a, const_int(g, ty, m)))
+        ret
+    end
+    if op == OP_FCMP:
+        replace_res(g, i, sf_fcmp(g, i, g.i_x[i], g.v_ty[a], a, b))
+        ret
+    end
+    if op == OP_SITOFP or op == OP_UITOFP:
+        sf_int_to_fp(g, i)
+        ret
+    end
+    if op == OP_FPTOSI or op == OP_FPTOUI:
+        sf_fp_to_int(g, i)
+        ret
+    end
+    if op == OP_FPEXT:
+        replace_res(g, i, sf_call1(g, i, "__extendsfdf2", a, T_I64))
+        ret
+    end
+    if op == OP_FPTRUNC:
+        replace_res(g, i, sf_call1(g, i, "__truncdfsf2", a, T_I32))
+        ret
+    end
+    if op == OP_BITCAST and a >= 0 and g.v_ty[a] == ty:
+        replace_res(g, i, a)
+        ret
+    end
+    if op == OP_CALL:
+        fv := g.i_a[i]
+        if fv >= 0 and g.v_kind[fv] == VK_GLB and g.v_def[fv] == g.sym_i_pow:
+            g.v_def[fv] = g.sym_pow
+            g.sy_used[g.sym_pow] = true
+        end
+    end
+end
+
+func softfp(g &: Ng):
+    if not g.soft_float:
+        ret
+    end
+    build_dom(g)
+    mut order := Vector {} as Vector<int>
+    each b in g.b_rpo:
+        mut i := g.b_first[b]
+        until i >= 0:
+            order.Push(i)
+            i = g.i_next[i]
+        end
+    end
+    repl_grow(g)
+    each i2 in order:
+        if g.i_op[i2] == OP_NOP:
+            continue
+        end
+        remap_ins(g, i2)
+        sf_one(g, i2)
+        repl_grow(g)
+        if not g.ok:
+            break
+        end
+    end
+    remap_all(g)
+    order.Free()
+end

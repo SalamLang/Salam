@@ -134,10 +134,12 @@ salam build kernel.salam --target=i686-unknown-none \
     --link-object=boot.o --output=kernel.elf
 ```
 
-The built-in runtime covers `x86_64`, `i686`, `aarch64` and `riscv64`.
+The built-in runtime covers `x86_64`, `i686`, `aarch64`, `riscv64` and `riscv32`.
 See [FREESTANDING.md](FREESTANDING.md) for the runtime, the `std/baremetal`
 API, a bootable Multiboot example in `tests/kernel/` and the same kernel for
-the RISC-V `virt` board in `tests/kernel/riscv64/`.
+the RISC-V `virt` board in `tests/kernel/riscv64/` and `tests/kernel/riscv32/`.
+`riscv32` (rv32imc, no FPU) also builds with `--backend=native`, with floats done
+through soft-float library calls; see [NATIVE_BACKEND.md](NATIVE_BACKEND.md).
 
 ## 📦 Release Matrix
 

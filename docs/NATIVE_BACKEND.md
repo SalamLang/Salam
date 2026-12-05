@@ -20,6 +20,7 @@ salam build app.salam --backend=native --target=i686-linux-musl
 salam build app.salam --backend=native --target=i686-w64-windows-gnu
 salam build app.salam --backend=native --target=arm-linux-musleabihf
 salam build app.salam --backend=native --target=riscv64-linux-musl
+salam build k.salam --backend=native --target=riscv32-unknown-none --entry=_start --link-object=boot.o
 salam build app.salam --backend=native --target=arm64-apple-macos
 salam build app.salam --backend=native --target=universal-apple-macos  # arm64 + x86_64
 salam build app.salam --backend=native --emit-asm     # also writes app.s
@@ -32,7 +33,8 @@ Targets: x86-64 Linux (System V ABI, ELF), x86-64 Windows (Win64 ABI,
 COFF with `.pdata`/`.xdata` unwind tables) and x86-64 macOS (System V ABI,
 Mach-O), 32-bit x86 Linux (i386 System V ABI, ELF32) and Windows (cdecl and
 stdcall, COFF), 32-bit ARM Linux (armhf: ARMv7-A, VFPv3-D16, AAPCS-VFP,
-ELF32), RISC-V 64 Linux (RV64GC, LP64D, ELF), AArch64 Linux
+ELF32), RISC-V 64 Linux (RV64GC, LP64D, ELF), RISC-V 32 freestanding
+(rv32imc, ilp32, no FPU, `riscv32-*-none`), AArch64 Linux
 (AAPCS64, ELF) and arm64 macOS (Apple's AAPCS64 variant, Mach-O). Any other
 `--target` is rejected
 with a message that points at `--backend=llvm`.
@@ -313,6 +315,37 @@ Built with the built-in linker against a musl sysroot and run under
 qemu-riscv64, the test groups listed for i686 match their expected output
 with the same exceptions.
 
+## RISC-V 32
+
+`riscv32-unknown-none` (and boards such as `riscv32-esp32c3-none`) produce
+rv32imc code for the ilp32 ABI. There is no hosted riscv32 target: the output
+is a freestanding image linked by the built-in linker (see
+[FREESTANDING.md](FREESTANDING.md)), so the runtime, the boot code and the
+linker script come in the same way as for the LLVM backend.
+
+The code generator is the RV64 one with a 32-bit mode (`g.wsz == 4`, and the
+encoder's `x32` flag): 32-bit immediates and sign extensions, `lw`/`sw` for
+pointer-sized and spilled values, 12-byte `Elf32_Rela` entries in a `.rela`
+section and `EF_RISCV_RVC` when compressed code is used. 64-bit integers are
+split into register pairs as on i686; the pair goes in an even-aligned
+`a`-register pair or at 8-byte alignment on the stack. Variable 64-bit shifts
+are expanded inline, and `__divdi3` and its relatives come from the runtime.
+
+The target has no FPU and no A extension. `ng_softfp.salam` runs before
+instruction selection: `float` and `double` are retyped to `i32` and `i64`
+(literals become their bit patterns), and every floating point operation
+becomes a call to the compiler-rt style helper (`__addsf3`, `__muldf3`,
+`__ltdf2`, `__floatsidf`, `__fixdfdi`, `__extendsfdf2`, and so on; `fmod` for
+remainder). Negation flips the sign bit. Atomic read-modify-write operations
+are plain loads and stores, which is correct for one hart. C structs passed
+by value to externs and 128-bit integers are rejected with a message that
+points at `--backend=llvm`.
+
+`tools/bash/native-rv32-check.sh <salam>` builds `tests/kernel/main.salam`
+with both backends and compares what the two images print in the Unicorn
+emulator (`tools/riscv/run_elf.py`), then runs a set of `tests/en` programs
+and compares them with their `.out` files.
+
 ## UEFI applications
 
 `--target=x86_64-unknown-uefi` (and `aarch64-unknown-uefi`) builds a UEFI
@@ -386,6 +419,7 @@ All of it lives in `compiler/nativegen/`:
 | `ng_ra.salam`                                                      | Linear-scan register allocation with lifetime holes, spilling, frame layout                                                                                                 |
 | `ng_rasp.salam`                                                    | Splits a value's range between registers and its stack slot, with the moves at split points and block edges                                                                 |
 | `ng_enc.salam`                                                     | x86-64 encoder, prologues and epilogues, branch relaxation, Windows unwind info                                                                                             |
+| `ng_softfp.salam`, `ng_isel_rv32.salam` | riscv32: float and double operations as libcalls, and the ilp32 argument placement |
 | `ng_a64.salam`                                                     | AArch64 encoder: machine instructions to A64 words, flag translation, frame records, relocations                                                                            |
 | `ng_legal.salam`                                                   | Splits 64-bit integers into 32-bit pairs for the 32-bit targets, and turns ARM divisions into library calls                                                                 |
 | `ng_w128.salam`                                                    | Splits 128-bit integers into 64-bit halves on every target, before optimization                                                                                             |

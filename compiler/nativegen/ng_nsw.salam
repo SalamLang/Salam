@@ -1,0 +1,248 @@
+package nativegen
+
+func nsw_step_ok(g &: Ng, i: int): bool:
+    op := g.i_op[i]
+    if op != OP_ADD and op != OP_SUB:
+        ret false
+    end
+    a := g.i_a[i]
+    cv := g.i_b[i]
+    if a < 0 or g.v_kind[a] != VK_INS or not is_cint(g, cv):
+        ret false
+    end
+    ph := g.v_def[a]
+    if g.i_op[ph] != OP_PHI:
+        ret false
+    end
+    h := g.i_blk[ph]
+    if h < 0:
+        ret false
+    end
+    t := g.b_last[h]
+    if t < 0 or g.i_op[t] != OP_CBR or g.i_b[t] == g.i_c[t]:
+        ret false
+    end
+    c := g.i_a[t]
+    if c < 0 or g.v_kind[c] != VK_INS:
+        ret false
+    end
+    cd := g.v_def[c]
+    if g.i_op[cd] != OP_ICMP:
+        ret false
+    end
+    mut lim := g.i_b[cd]
+    mut p := g.i_x[cd]
+    if g.i_a[cd] != a:
+        if lim != a:
+            ret false
+        end
+        lim = g.i_a[cd]
+        p = swap_pred(p)
+    end
+    ty := g.v_ty[a]
+    bits := int_bits(g, ty)
+    if g.t_kind[ty] != TK_INT or (bits != 32 and bits != 64):
+        ret false
+    end
+    blk := g.i_blk[i]
+    onbody := g.b_npred[g.i_b[t]] == 1 and dominates(g, g.i_b[t], blk)
+    if not onbody:
+        if g.b_npred[g.i_c[t]] != 1 or not dominates(g, g.i_c[t], blk):
+            ret false
+        end
+        p = neg_cc(p)
+    end
+    mut s := norm_int(g, ty, g.v_i[cv])
+    if s <= (-4294967296 as i64) or s >= (4294967296 as i64):
+        ret false
+    end
+    if op == OP_SUB:
+        s = -s
+    end
+    tmax := bits == 64 ? (9223372036854775807 as i64) : (2147483647 as i64)
+    tmin := -tmax - (1 as i64)
+    lc := is_cint(g, lim)
+    mut lk := 0 as i64
+    if lc:
+        lk = norm_int(g, ty, g.v_i[lim])
+    end
+    if p == CC_SLT:
+        if s == (1 as i64):
+            ret true
+        end
+        ret lc and s > (0 as i64) and lk - (1 as i64) <= tmax - s
+    end
+    if p == CC_SLE:
+        ret lc and s > (0 as i64) and lk <= tmax - s
+    end
+    if p == CC_SGT:
+        if s == (-1 as i64):
+            ret true
+        end
+        ret lc and s < (0 as i64) and lk + (1 as i64) >= tmin - s
+    end
+    if p == CC_SGE:
+        ret lc and s < (0 as i64) and lk >= tmin - s
+    end
+    ret false
+end
+
+func nsw_min4(a: i64, b: i64, c: i64, d: i64): i64:
+    mut r := a
+    if b < r:
+        r = b
+    end
+    if c < r:
+        r = c
+    end
+    if d < r:
+        r = d
+    end
+    ret r
+end
+
+func nsw_max4(a: i64, b: i64, c: i64, d: i64): i64:
+    mut r := a
+    if b > r:
+        r = b
+    end
+    if c > r:
+        r = c
+    end
+    if d > r:
+        r = d
+    end
+    ret r
+end
+
+func nsw_dom_bound(g &: Ng, x: int, blk: int, lo &: i64, hi &: i64):
+    mut y := blk
+    repeat 48:
+        if y <= 0:
+            break
+        end
+        p := g.b_idom[y]
+        if p < 0:
+            break
+        end
+        t := g.b_last[p]
+        if t >= 0 and g.i_op[t] == OP_CBR and g.i_b[t] != g.i_c[t] and g.b_npred[y] == 1 and
+            (g.i_b[t] == y or g.i_c[t] == y):
+            c := g.i_a[t]
+            if c >= 0 and g.v_kind[c] == VK_INS and g.i_op[g.v_def[c]] == OP_ICMP:
+                cd := g.v_def[c]
+                mut q := g.i_x[cd]
+                mut k := -1
+                if g.i_a[cd] == x and is_cint(g, g.i_b[cd]):
+                    k = g.i_b[cd]
+                else g.i_b[cd] == x and is_cint(g, g.i_a[cd]):
+                    k = g.i_a[cd]
+                    q = swap_pred(q)
+                end
+                if k >= 0:
+                    if g.i_c[t] == y:
+                        q = neg_cc(q)
+                    end
+                    kv := norm_int(g, g.v_ty[x], g.v_i[k])
+                    if q == CC_SGE and kv > lo:
+                        lo = kv
+                    else q == CC_SGT and kv + (1 as i64) > lo:
+                        lo = kv + (1 as i64)
+                    else q == CC_SLE and kv < hi:
+                        hi = kv
+                    else q == CC_SLT and kv - (1 as i64) < hi:
+                        hi = kv - (1 as i64)
+                    end
+                end
+            end
+        end
+        y = p
+    end
+end
+
+func nsw_operand(g &: Ng, v: int, blk: int, bits: int, lo &: i64, hi &: i64): bool:
+    if val_range(g, v, blk, 0, lo, hi):
+        if bits == 32 and v >= 0 and g.v_kind[v] == VK_INS:
+            nsw_dom_bound(g, v, blk, lo, hi)
+        end
+        ret lo <= hi
+    end
+    if bits != 32 or v < 0 or g.v_kind[v] != VK_INS:
+        ret false
+    end
+    lo = -(2147483647 as i64) - (1 as i64)
+    hi = 2147483647 as i64
+    nsw_dom_bound(g, v, blk, lo, hi)
+    ret lo <= hi
+end
+
+func nsw_range_ok(g &: Ng, i: int): bool:
+    op := g.i_op[i]
+    ty := g.i_ty[i]
+    bits := int_bits(g, ty)
+    if g.t_kind[ty] != TK_INT or (bits != 32 and bits != 64):
+        ret false
+    end
+    blk := g.i_blk[i]
+    mut lo_a := 0 as i64
+    mut hi_a := 0 as i64
+    mut lo_b := 0 as i64
+    mut hi_b := 0 as i64
+    if not nsw_operand(g, g.i_a[i], blk, bits, lo_a, hi_a) or not nsw_operand(
+        g, g.i_b[i], blk, bits, lo_b, hi_b
+    ):
+        ret false
+    end
+    mut lo := 0 as i64
+    mut hi := 0 as i64
+    if op == OP_ADD:
+        lo = lo_a + lo_b
+        hi = hi_a + hi_b
+    else op == OP_SUB:
+        lo = lo_a - hi_b
+        hi = hi_a - lo_b
+    else:
+        lim := (1 as i64) << (31 as i64)
+        if lo_a <= -lim or hi_a >= lim or lo_b <= -lim or hi_b >= lim:
+            ret false
+        end
+        p1 := lo_a * lo_b
+        p2 := lo_a * hi_b
+        p3 := hi_a * lo_b
+        p4 := hi_a * hi_b
+        lo = nsw_min4(p1, p2, p3, p4)
+        hi = nsw_max4(p1, p2, p3, p4)
+    end
+    if bits == 64:
+        ret true
+    end
+    ret lo >= -(2147483647 as i64) - (1 as i64) and hi <= (2147483647 as i64)
+end
+
+func nsw_infer(g &: Ng): bool:
+    build_dom(g)
+    mut changed := false
+    repeat 2:
+        mut round := false
+        each b in g.b_rpo:
+            mut i := g.b_first[b]
+            until i >= 0:
+                op := g.i_op[i]
+                if (op == OP_ADD or op == OP_SUB or op == OP_MUL) and (g.i_f[i] & IF_NSW) == 0 and
+                    g.i_res[i] >= 0:
+                    if (op != OP_MUL and nsw_step_ok(g, i)) or nsw_range_ok(g, i):
+                        g.i_f[i] |= IF_NSW
+                        round = true
+                    end
+                end
+                i = g.i_next[i]
+            end
+        end
+        if round:
+            changed = true
+        else:
+            break
+        end
+    end
+    ret changed
+end

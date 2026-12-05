@@ -78,7 +78,7 @@ basics/collatz basics/digit_sum basics/lcm basics/leap_year basics/prime_factors
 basics/range_sum basics/repeat basics/bitwise_basics basics/count_bits
 basics/palindrome basics/power_iter basics/sqrt_newton basics/average
 basics/minmax basics/slices basics/star_triangle basics/cipher_primes
-basics/number_bases basics/dec_to_bin
+basics/number_bases basics/dec_to_bin general/atomic_i64_wide
 "
 
 pass=0

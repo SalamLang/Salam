@@ -14,6 +14,16 @@ const SU_GROW := 3
 const SU_RET := 4
 const SU_ALIAS := 5
 
+const SU_CODE_DONE := 1073741823
+const SU_CODE_KIND := 1073741824
+const SU_CODE_PM := 1073741822
+
+mut g_su_on := false
+mut g_su_names := HashMap {} as HashMap<str, int>
+mut g_su_idx := HashMap {} as HashMap<i64, int>
+mut g_su_pool := Vector {} as Vector<int>
+mut g_su_pm := HashMap {} as HashMap<int, int>
+
 func su_call_decl(s &: Sema, call: int): int:
     if call <= 0 or not s.call_decl.Has(call):
         ret 0
@@ -44,16 +54,13 @@ func su_par_build(a &: at.Ast, nid: int, parent: int, pm &: HashMap<int, int>):
         ret
     end
     pm.Put(nid, parent)
-    na := at.At(a, nid).a
-    nb := at.At(a, nid).b
-    nc := at.At(a, nid).c
-    nd := at.At(a, nid).d
-    su_par_build(a, na, nid, pm)
-    su_par_build(a, nb, nid, pm)
-    su_par_build(a, nc, nid, pm)
-    su_par_build(a, nd, nid, pm)
-    repeat at.ChildCount(a, nid) in i:
-        su_par_build(a, at.Child(a, nid, i), nid, pm)
+    n := at.At(a, nid)
+    su_par_build(a, n.a, nid, pm)
+    su_par_build(a, n.b, nid, pm)
+    su_par_build(a, n.c, nid, pm)
+    su_par_build(a, n.d, nid, pm)
+    repeat n.list.Len() in i:
+        su_par_build(a, n.list.Get(i), nid, pm)
     end
 end
 
@@ -493,11 +500,118 @@ func su_collect_refs_in(a &: at.Ast, nid: int, name: str, want_this: bool, out &
     end
 end
 
-func su_collect_refs(a &: at.Ast, nid: int, name: str, out &: Vector<int>):
-    su_collect_refs_in(a, nid, name, str.Equals(name, "this"), out)
+func su_key(nid: int, code: int): i64:
+    ret (code as i64) * 4294967296 + (nid as i64)
 end
 
-func su_collect_kind(a &: at.Ast, nid: int, kind: int, out &: Vector<int>):
+func su_name_code(name: str): int:
+    if g_su_names.Has(name):
+        ret g_su_names.Get(name)
+    end
+    code := g_su_names.Size() + 1
+    g_su_names.Put(name, code)
+    ret code
+end
+
+func su_walk_ids(a &: at.Ast, nid: int, codes &: Vector<int>, ids &: Vector<int>):
+    if nid == 0:
+        ret
+    end
+    n := at.At(a, nid)
+    if n.kind == at.AST_THIS:
+        codes.Push(0)
+        ids.Push(nid)
+    else n.kind == at.AST_IDENTIFIER:
+        codes.Push(su_name_code(n.name))
+        ids.Push(nid)
+    end
+    su_walk_ids(a, n.a, codes, ids)
+    su_walk_ids(a, n.b, codes, ids)
+    su_walk_ids(a, n.c, codes, ids)
+    su_walk_ids(a, n.d, codes, ids)
+    repeat n.list.Len() in i:
+        su_walk_ids(a, n.list.Get(i), codes, ids)
+    end
+end
+
+func su_pool_store(nid: int, code: int, ids &: Vector<int>):
+    g_su_idx.Put(su_key(nid, code), g_su_pool.Len())
+    g_su_pool.Push(ids.Len())
+    repeat ids.Len() in i:
+        g_su_pool.Push(ids.Get(i))
+    end
+end
+
+func su_pool_emit(pos: int, out &: Vector<int>):
+    cnt := g_su_pool.Get(pos)
+    repeat cnt in i:
+        out.Push(g_su_pool.Get(pos + 1 + i))
+    end
+end
+
+func su_index_refs(a &: at.Ast, nid: int):
+    mut codes := Vector {} as Vector<int>
+    mut ids := Vector {} as Vector<int>
+    su_walk_ids(a, nid, codes, ids)
+    mut count := HashMap {} as HashMap<int, int>
+    mut order := Vector {} as Vector<int>
+    repeat codes.Len() in i:
+        c := codes.Get(i)
+        if count.Has(c):
+            count.Put(c, count.Get(c) + 1)
+        else:
+            count.Put(c, 1)
+            order.Push(c)
+        end
+    end
+    mut fill := HashMap {} as HashMap<int, int>
+    repeat order.Len() in j:
+        c := order.Get(j)
+        start := g_su_pool.Len()
+        g_su_idx.Put(su_key(nid, c), start)
+        g_su_pool.Push(count.Get(c))
+        fill.Put(c, start + 1)
+        repeat count.Get(c):
+            g_su_pool.Push(0)
+        end
+    end
+    repeat codes.Len() in k:
+        c := codes.Get(k)
+        pos := fill.Get(c)
+        g_su_pool.Set(pos, ids.Get(k))
+        fill.Put(c, pos + 1)
+    end
+    g_su_idx.Put(su_key(nid, SU_CODE_DONE), 0)
+    count.Free()
+    fill.Free()
+    order.Free()
+    codes.Free()
+    ids.Free()
+end
+
+func su_collect_refs(a &: at.Ast, nid: int, name: str, out &: Vector<int>):
+    want_this := str.Equals(name, "this")
+    if not g_su_on or nid == 0:
+        su_collect_refs_in(a, nid, name, want_this, out)
+        ret
+    end
+    if not g_su_idx.Has(su_key(nid, SU_CODE_DONE)):
+        su_index_refs(a, nid)
+    end
+    mut code := 0
+    if not want_this:
+        if not g_su_names.Has(name):
+            ret
+        end
+        code = g_su_names.Get(name)
+    end
+    key := su_key(nid, code)
+    if g_su_idx.Has(key):
+        su_pool_emit(g_su_idx.Get(key), out)
+    end
+end
+
+func su_collect_kind_walk(a &: at.Ast, nid: int, kind: int, out &: Vector<int>):
     if nid == 0:
         ret
     end
@@ -508,17 +622,45 @@ func su_collect_kind(a &: at.Ast, nid: int, kind: int, out &: Vector<int>):
     if k == kind:
         out.Push(nid)
     end
-    na := at.At(a, nid).a
-    nb := at.At(a, nid).b
-    nc := at.At(a, nid).c
-    nd := at.At(a, nid).d
-    su_collect_kind(a, na, kind, out)
-    su_collect_kind(a, nb, kind, out)
-    su_collect_kind(a, nc, kind, out)
-    su_collect_kind(a, nd, kind, out)
-    repeat at.ChildCount(a, nid) in i:
-        su_collect_kind(a, at.Child(a, nid, i), kind, out)
+    n := at.At(a, nid)
+    su_collect_kind_walk(a, n.a, kind, out)
+    su_collect_kind_walk(a, n.b, kind, out)
+    su_collect_kind_walk(a, n.c, kind, out)
+    su_collect_kind_walk(a, n.d, kind, out)
+    repeat n.list.Len() in i:
+        su_collect_kind_walk(a, n.list.Get(i), kind, out)
     end
+end
+
+func su_collect_kind(a &: at.Ast, nid: int, kind: int, out &: Vector<int>):
+    if not g_su_on or nid == 0:
+        su_collect_kind_walk(a, nid, kind, out)
+        ret
+    end
+    key := su_key(nid, SU_CODE_KIND + kind)
+    if g_su_idx.Has(key):
+        su_pool_emit(g_su_idx.Get(key), out)
+        ret
+    end
+    mut ids := Vector {} as Vector<int>
+    su_collect_kind_walk(a, nid, kind, ids)
+    su_pool_store(nid, SU_CODE_KIND + kind, ids)
+    repeat ids.Len() in i:
+        out.Push(ids.Get(i))
+    end
+    ids.Free()
+end
+
+func su_cache_begin():
+    g_su_on = true
+end
+
+func su_cache_end():
+    g_su_on = false
+    g_su_names.Free()
+    g_su_idx.Free()
+    g_su_pool.Free()
+    g_su_pm.Free()
 end
 
 func sf_fresh_str_method(key: str): bool:
@@ -1086,8 +1228,10 @@ func su_analyze(s &: Sema, a &: at.Ast, fi: int): bool:
     fnid := s.own_fns.Get(fi)
     body := at.At(a, fnid).a
     mut changed := false
-    mut pm := HashMap {} as HashMap<int, int>
-    su_par_build(a, body, 0, pm)
+    if not g_su_idx.Has(su_key(body, SU_CODE_PM)):
+        su_par_build(a, body, 0, g_su_pm)
+        g_su_idx.Put(su_key(body, SU_CODE_PM), 0)
+    end
     np := su_np(s, fi)
     repeat np in slot:
         mut name := "this"
@@ -1098,19 +1242,19 @@ func su_analyze(s &: Sema, a &: at.Ast, fi: int): bool:
         su_collect_refs(a, body, name, refs)
         repeat refs.Len() in j:
             r := refs.Get(j)
-            mut c := su_classify(s, a, pm, r)
-            if su_in_lambda(a, pm, r):
+            mut c := su_classify(s, a, g_su_pm, r)
+            if su_in_lambda(a, g_su_pm, r):
                 c = SU_KEEP
             end
             if slot > 0 and at.At(a, at.Child(a, fnid, slot - 1)).is_ref:
-                rp0 := su_parent(pm, r)
+                rp0 := su_parent(g_su_pm, r)
                 if rp0 != 0 and at.KindOf(a, rp0) == at.AST_ASSIGN and at.At(a, rp0).a == r:
                     c = SU_KEEP
                 end
             end
             if c == SU_FREE and slot > 0 and at.At(
                 a, at.Child(a, fnid, slot - 1)
-            ).is_ref and su_free_then_set(a, pm, r, name):
+            ).is_ref and su_free_then_set(a, g_su_pm, r, name):
                 if su_set(s.sp_grow, s, fi, slot):
                     changed = true
                 end
@@ -1140,7 +1284,7 @@ func su_analyze(s &: Sema, a &: at.Ast, fi: int): bool:
                     changed = true
                 end
                 gi := s.sum_off.Get(fi) + slot
-                ng := su_gf_merge(s.sp_gf.Get(gi), su_grow_field(s, a, pm, r))
+                ng := su_gf_merge(s.sp_gf.Get(gi), su_grow_field(s, a, g_su_pm, r))
                 if not str.Equals(ng, s.sp_gf.Get(gi)):
                     s.sp_gf.Set(gi, ng)
                     changed = true
@@ -1158,7 +1302,7 @@ func su_analyze(s &: Sema, a &: at.Ast, fi: int): bool:
             if e == 0 or not (str.Equals(
                 at.At(a, e).type_str, "str"
             ) or sf_cont_kind(at.At(a, e).type_str) != 0) or not su_fresh_expr(
-                s, a, pm, body, e, 0
+                s, a, g_su_pm, body, e, 0
             ):
                 fresh = false
                 break
@@ -1172,12 +1316,12 @@ func su_analyze(s &: Sema, a &: at.Ast, fi: int): bool:
     end
     repeat np in os:
         oi := s.sum_off.Get(fi) + os
-        if s.sp_out.Get(oi) and not su_out_param(s, a, pm, fnid, os):
+        if s.sp_out.Get(oi) and not su_out_param(s, a, g_su_pm, fnid, os):
             s.sp_out.Set(oi, false)
             changed = true
         end
     end
-    if su_throw_facts(s, a, pm, body, fi):
+    if su_throw_facts(s, a, g_su_pm, body, fi):
         changed = true
     end
     if str.Len(s.sum_ownf.Get(fi)) > 0:
@@ -1194,7 +1338,6 @@ func su_analyze(s &: Sema, a &: at.Ast, fi: int): bool:
             changed = true
         end
     end
-    pm.Free()
     ret changed
 end
 
@@ -1339,6 +1482,7 @@ func su_infer(s &: Sema, a &: at.Ast, start: int):
         su_alias(s, a, start + ak)
     end
     s.sum_ready = true
+    su_cache_begin()
     mut rounds := 0
     mut changed := true
     limit := s.own_fns.Len() - start + 30
@@ -1351,6 +1495,7 @@ func su_infer(s &: Sema, a &: at.Ast, start: int):
             end
         end
     end
+    su_cache_end()
     repeat s.sum_ownf.Len() - start in ok:
         if changed or str.Equals(s.sum_ownf.Get(start + ok), "*"):
             s.sum_ownf.Set(start + ok, "")

@@ -1,0 +1,303 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+
+@en "ds18b20"
+@fa "دماسنج دی‌اس۱۸بی۲۰"
+package ds18b20
+
+import hw.board
+
+@en "FAMILY"
+@fa "خانواده"
+pub const FAMILY := 40
+
+@en "ERROR_C"
+@fa "خطا سانتی‌گراد"
+pub const ERROR_C := -1000.0
+
+@en "Sensor"
+@fa "حسگر"
+pub struct Sensor:
+    @en "pin"
+    @fa "پایه"
+    pub pin: int = 0
+    @en "rom"
+    @fa "شناسه"
+    pub rom: u64 = 0 as u64
+    @en "addressed"
+    @fa "نشانی شده"
+    pub addressed: bool = false
+end
+
+func _low(pin: int):
+    board.GpioWrite(pin, 0)
+    board.GpioMode(pin, 1)
+end
+
+func _release(pin: int):
+    board.GpioMode(pin, 2)
+end
+
+func _reset(pin: int): bool:
+    _low(pin)
+    board.DelayUs(500 as u64)
+    _release(pin)
+    board.DelayUs(70 as u64)
+    present := board.GpioRead(pin) == 0
+    board.DelayUs(410 as u64)
+    ret present
+end
+
+func _write_bit(pin: int, bit: int):
+    _low(pin)
+    if bit != 0:
+        board.DelayUs(6 as u64)
+        _release(pin)
+        board.DelayUs(64 as u64)
+    else:
+        board.DelayUs(60 as u64)
+        _release(pin)
+        board.DelayUs(10 as u64)
+    end
+end
+
+func _read_bit(pin: int): int:
+    _low(pin)
+    board.DelayUs(3 as u64)
+    _release(pin)
+    board.DelayUs(9 as u64)
+    bit := board.GpioRead(pin)
+    board.DelayUs(55 as u64)
+    ret bit
+end
+
+func _write_byte(pin: int, value: int):
+    repeat 8 in i:
+        _write_bit(pin, (value >> i) & 1)
+    end
+end
+
+func _read_byte(pin: int): int:
+    mut value := 0
+    repeat 8 in i:
+        value |= (_read_bit(pin) << i)
+    end
+    ret value
+end
+
+func _select(s: Sensor): bool:
+    if not _reset(s.pin):
+        ret false
+    end
+    if s.addressed:
+        _write_byte(s.pin, 0x55)
+        repeat 8 in i:
+            _write_byte(s.pin, ((s.rom >> (8 * i)) & 255 as u64) as int)
+        end
+    else:
+        _write_byte(s.pin, 0xCC)
+    end
+    ret true
+end
+
+func _conversion_ms(bits: int): int:
+    if bits == 9:
+        ret 94
+    else bits == 10:
+        ret 188
+    else bits == 11:
+        ret 375
+    end
+    ret 750
+end
+
+@en "Open"
+@fa "باز کردن"
+pub func Open(pin: int): Sensor:
+    board.GpioMode(pin, 2)
+    ret Sensor { pin = pin }
+end
+
+@en "OpenRom"
+@fa "باز کردن با شناسه"
+pub func OpenRom(pin: int, rom: u64): Sensor:
+    board.GpioMode(pin, 2)
+    ret Sensor { pin = pin, rom = rom, addressed = true }
+end
+
+@en "Crc8"
+@fa "سی‌آر‌سی۸"
+pub func Crc8(data: Vector<int>): int:
+    mut crc := 0
+    each b in data:
+        mut x := b & 255
+        repeat 8:
+            mix := (crc ^ x) & 1
+            crc >>= 1
+            if mix != 0:
+                crc ^= 0x8C
+            end
+            x >>= 1
+        end
+    end
+    ret crc
+end
+
+@en "Detected"
+@fa "شناسایی شد"
+pub func Detected(s: Sensor): bool:
+    ret _reset(s.pin)
+end
+
+@en "ReadRom"
+@fa "خواندن شناسه"
+pub func ReadRom(s: Sensor): u64:
+    if not _reset(s.pin):
+        ret 0
+    end
+    _write_byte(s.pin, 0x33)
+    bytes := Vector {} as Vector<int>
+    repeat 8:
+        bytes.Push(_read_byte(s.pin))
+    end
+    check := Vector {} as Vector<int>
+    repeat 7 in i:
+        check.Push(bytes.Get(i))
+    end
+    if Crc8(check) != bytes.Get(7):
+        ret 0
+    end
+    mut rom := 0 as u64
+    repeat 8 in i:
+        rom |= ((bytes.Get(i) as u64) << (8 * i) as u64)
+    end
+    ret rom
+end
+
+@en "Scratchpad"
+@fa "حافظه موقت"
+pub func Scratchpad(s: Sensor): Vector<int>:
+    pad := Vector {} as Vector<int>
+    if not _select(s):
+        ret pad
+    end
+    _write_byte(s.pin, 0xBE)
+    repeat 9:
+        pad.Push(_read_byte(s.pin))
+    end
+    check := Vector {} as Vector<int>
+    repeat 8 in i:
+        check.Push(pad.Get(i))
+    end
+    if Crc8(check) != pad.Get(8):
+        ret Vector {}
+    end
+    ret pad
+end
+
+@en "Resolution"
+@fa "دقت"
+pub func Resolution(s: Sensor): int:
+    pad := Scratchpad(s)
+    if pad.Len() == 0:
+        ret 0
+    end
+    ret ((pad.Get(4) >> 5) & 3) + 9
+end
+
+@en "SetResolution"
+@fa "تنظیم دقت"
+pub func SetResolution(s: Sensor, bits: int): bool:
+    if bits < 9 or bits > 12:
+        ret false
+    end
+    pad := Scratchpad(s)
+    if pad.Len() == 0:
+        ret false
+    end
+    if not _select(s):
+        ret false
+    end
+    _write_byte(s.pin, 0x4E)
+    _write_byte(s.pin, pad.Get(2))
+    _write_byte(s.pin, pad.Get(3))
+    _write_byte(s.pin, ((bits - 9) << 5) | 0x1F)
+    ret Resolution(s) == bits
+end
+
+@en "Start"
+@fa "شروع تبدیل"
+pub func Start(s: Sensor): bool:
+    if not _select(s):
+        ret false
+    end
+    _write_byte(s.pin, 0x44)
+    ret true
+end
+
+@en "Ready"
+@fa "آماده"
+pub func Ready(s: Sensor): bool:
+    ret _read_bit(s.pin) == 1
+end
+
+@en "WaitReady"
+@fa "انتظار آماده"
+pub func WaitReady(s: Sensor, timeout_ms: int): bool:
+    mut waited := 0
+    until waited <= timeout_ms:
+        if Ready(s):
+            ret true
+        end
+        board.DelayUs(1000 as u64)
+        waited++
+    end
+    ret false
+end
+
+@en "RawToCelsius"
+@fa "خام به سانتی‌گراد"
+pub func RawToCelsius(raw: int): f64:
+    mut v := raw & 65535
+    if v >= 32768:
+        v -= 65536
+    end
+    ret v as f64 / 16.0
+end
+
+@en "LastCelsius"
+@fa "آخرین سانتی‌گراد"
+pub func LastCelsius(s: Sensor): f64:
+    pad := Scratchpad(s)
+    if pad.Len() == 0:
+        ret ERROR_C
+    end
+    ret RawToCelsius(pad.Get(1) * 256 + pad.Get(0))
+end
+
+@en "ReadCelsius"
+@fa "خواندن سانتی‌گراد"
+pub func ReadCelsius(s: Sensor): f64:
+    bits := Resolution(s)
+    if bits == 0:
+        ret ERROR_C
+    end
+    if not Start(s):
+        ret ERROR_C
+    end
+    if not WaitReady(s, _conversion_ms(bits) + 50):
+        ret ERROR_C
+    end
+    ret LastCelsius(s)
+end

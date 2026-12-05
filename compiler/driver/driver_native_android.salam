@@ -1,0 +1,267 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package driver
+
+import os
+import str
+
+include lg "../logger.salam"
+include co "../sal_core.salam"
+include lv "../llvmgen/llvmgen.salam"
+include nl "../nativelink/nativelink.salam"
+
+func android_arch_ok(triple: str): bool:
+    ta := tri_arch(triple)
+    ret str.Contains(triple, "linux-android") and (str.Equals(ta, "aarch64") or str.Equals(
+        ta, "x86_64"
+    ))
+end
+
+func android_api(triple: str): int:
+    at := str.IndexOf(triple, "android")
+    if at < 0:
+        ret 21
+    end
+    rest := str.Substr(triple, at + 7, str.Len(triple) - at - 7)
+    mut n := 0
+    repeat str.Len(rest) in i:
+        c := byte_at(rest, i)
+        if c < 48 or c > 57:
+            break
+        end
+        n = n * 10 + (c - 48)
+    end
+    ret n >= 21 ? n : 21
+end
+
+func android_newer(a: str, b: str): bool:
+    if str.Len(a) != str.Len(b):
+        ret str.Len(a) > str.Len(b)
+    end
+    ret str.Compare(a, b) > 0
+end
+
+func android_sysroot_of(root: str, arch: str): str:
+    if os.Exists(root + "/usr/lib/" + arch + "-linux-android"):
+        ret root
+    end
+    base := root + "/toolchains/llvm/prebuilt"
+    hosts := os.ListDir(base)
+    mut found := ""
+    each h in hosts:
+        if str.Len(found) == 0 and os.Exists(base + "/" + h + "/sysroot/usr/lib/" + arch + "-linux-android"):
+            found = base + "/" + h + "/sysroot"
+        end
+    end
+    hosts.Free()
+    ret found
+end
+
+func android_newest_ndk(sdk: str, arch: str): str:
+    base := sdk + "/ndk"
+    vers := os.ListDir(base)
+    mut best := ""
+    each v in vers:
+        if (str.Len(best) == 0 or android_newer(v, best)) and str.Len(
+            android_sysroot_of(base + "/" + v, arch)
+        ) > 0:
+            best = v
+        end
+    end
+    vers.Free()
+    if str.Len(best) == 0:
+        ret ""
+    end
+    ret android_sysroot_of(base + "/" + best, arch)
+end
+
+func android_sysroot(o: lv.Options, arch: str): str:
+    if str.Len(o.sysroot) > 0:
+        r := android_sysroot_of(o.sysroot, arch)
+        if str.Len(r) > 0:
+            ret r
+        end
+    end
+    each name in ["SALAM_ANDROID_NDK", "ANDROID_NDK_HOME", "ANDROID_NDK_ROOT", "ANDROID_NDK"]:
+        env := os.Env(name)
+        if str.Len(env) > 0:
+            r2 := android_sysroot_of(env, arch)
+            if str.Len(r2) > 0:
+                ret r2
+            end
+        end
+    end
+    mut sdks := Vector {} as Vector<str>
+    defer sdks.Free()
+    each name2 in ["ANDROID_HOME", "ANDROID_SDK_ROOT"]:
+        env2 := os.Env(name2)
+        if str.Len(env2) > 0:
+            sdks.Push(env2)
+        end
+    end
+    home := os.Env("HOME")
+    if str.Len(home) > 0:
+        sdks.Push(home + "/Android/Sdk")
+        sdks.Push(home + "/Library/Android/sdk")
+    end
+    each sdk in sdks:
+        r3 := android_newest_ndk(sdk, arch)
+        if str.Len(r3) > 0:
+            ret r3
+        end
+    end
+    ret ""
+end
+
+func android_lib_dir(sr: str, arch: str, api: int): str:
+    base := sr + "/usr/lib/" + arch + "-linux-android"
+    names := os.ListDir(base)
+    mut best := -1
+    each nm in names:
+        n := nm.ToInt()
+        if n > best and n <= api and os.Exists(base + "/" + nm + "/libc.so"):
+            best = n
+        end
+    end
+    names.Free()
+    if best < 0:
+        ret ""
+    end
+    ret base + "/" + str.FromInt(best as i64)
+end
+
+func android_builtins(sr: str, arch: str): str:
+    base := sr + "/../lib/clang"
+    vers := os.ListDir(base)
+    mut best := ""
+    each v in vers:
+        if os.Exists(base + "/" + v + "/lib/linux/libclang_rt.builtins-" + arch + "-android.a") and (
+            str.Len(best) == 0 or android_newer(v, best)
+        ):
+            best = v
+        end
+    end
+    vers.Free()
+    if str.Len(best) == 0:
+        ret ""
+    end
+    ret base + "/" + best + "/lib/linux/libclang_rt.builtins-" + arch + "-android.a"
+end
+
+func android_dirs(o: lv.Options, dir: str, sr: str, arch: str): Vector<str>:
+    mut d := Vector {} as Vector<str>
+    each lp in o.lib_paths:
+        d.Push(lp)
+    end
+    d.Push(dir)
+    d.Push(sr + "/usr/lib/" + arch + "-linux-android")
+    ret d
+end
+
+func android_link_ok(triple: str, o: lv.Options, why &: str): bool:
+    if not android_arch_ok(triple):
+        why = co.Format1(
+            "the built-in linker supports Android on aarch64 and x86_64 only, not '%s'",
+            co.ArgStr(triple)
+        )
+        ret false
+    end
+    arch := tri_arch(triple)
+    sr := android_sysroot(o, arch)
+    if str.Len(sr) == 0:
+        why = "the built-in linker needs the Android NDK (set ANDROID_NDK_HOME or SALAM_ANDROID_NDK, or pass --sysroot), and none was found"
+        ret false
+    end
+    dir := android_lib_dir(sr, arch, android_api(triple))
+    if str.Len(dir) == 0:
+        why = "the Android NDK sysroot has no libc.so for this API level"
+        ret false
+    end
+    each need in ["crtbegin_dynamic.o", "crtend_android.o", "libc.so", "libm.so"]:
+        if not os.Exists(dir + "/" + need):
+            why = co.Format1("the Android NDK sysroot has no '%s'", co.ArgStr(need))
+            ret false
+        end
+    end
+    if str.Len(android_builtins(sr, arch)) == 0:
+        why = "the Android NDK has no libclang_rt.builtins for this architecture"
+        ret false
+    end
+    dirs := android_dirs(o, dir, sr, arch)
+    defer dirs.Free()
+    repeat o.link_libs.Len() in i:
+        spec := lib_spec(o.link_libs.Get(i))
+        if str.Len(spec) == 0 or str.Equals(spec, "c") or str.Equals(spec, "m") or str.Equals(
+            spec, "dl"
+        ) or str.Equals(spec, "pthread"):
+            continue
+        end
+        mut kind := ""
+        if i < o.link_kinds.Len():
+            kind = o.link_kinds.Get(i)
+        end
+        if str.Len(glibc_lib(dirs, spec, kind)) == 0:
+            why = co.Format1("the built-in linker could not find library '%s'", co.ArgStr(spec))
+            ret false
+        end
+    end
+    ret true
+end
+
+func native_link_android(lgr: lg.Logger, obj: str, exe: str, o: lv.Options, triple: str): int:
+    arch := tri_arch(triple)
+    sr := android_sysroot(o, arch)
+    dir := android_lib_dir(sr, arch, android_api(triple))
+    dirs := android_dirs(o, dir, sr, arch)
+    defer dirs.Free()
+    mut l := nl.New()
+    if g_icf:
+        nl.SetIcf(l)
+    end
+    if o.protect:
+        l.strip = true
+    end
+    nl.SetDynamic(l, "/system/bin/linker64")
+    nl.AddInput(l, dir + "/crtbegin_dynamic.o")
+    nl.AddInput(l, obj)
+    each eo in o.extra_objects:
+        nl.AddInput(l, eo)
+    end
+    repeat o.link_libs.Len() in i:
+        spec := lib_spec(o.link_libs.Get(i))
+        if str.Len(spec) == 0 or str.Equals(spec, "c") or str.Equals(spec, "m") or str.Equals(
+            spec, "dl"
+        ) or str.Equals(spec, "pthread"):
+            continue
+        end
+        mut kind := ""
+        if i < o.link_kinds.Len():
+            kind = o.link_kinds.Get(i)
+        end
+        nl.AddInput(l, glibc_lib(dirs, spec, kind))
+    end
+    nl.AddInput(l, dir + "/libm.so")
+    if os.Exists(dir + "/libdl.so"):
+        nl.AddInput(l, dir + "/libdl.so")
+    end
+    nl.AddInput(l, dir + "/libc.so")
+    nl.AddInput(l, android_builtins(sr, arch))
+    nl.AddInput(l, dir + "/crtend_android.o")
+    if not nl.Link(l, exe):
+        lg.Log(lgr, lg.PH_DRIVER, lg.LOG_ERROR, nl.Error(l))
+        ret 1
+    end
+    lg.Log(lgr, lg.PH_DRIVER, lg.LOG_INFO, "built-in link: " + nl.Stats(l))
+    ret 0
+end

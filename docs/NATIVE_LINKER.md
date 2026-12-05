@@ -709,6 +709,7 @@ reads whatever the LLVM backend produces, so `--linker=builtin` works with
 | `i686-linux-musl` | static ELF32 | bundled musl |
 | `aarch64-linux-musl` | static ELF64 | bundled musl |
 | `arm-linux-musleabihf` | static ELF32 | bundled musl |
+| `aarch64-linux-android<api>`, `x86_64-linux-android<api>` | dynamic ELF64 PIE, `/system/bin/linker64` | Android NDK stubs (see below) |
 | `x86_64-w64-windows-gnu` | PE32+ | mingw-w64 |
 | `i686-w64-windows-gnu` | PE32 | mingw-w64 |
 | `aarch64-w64-windows-gnu` | PE32+ (ARM64) | llvm-mingw (UCRT) |
@@ -1062,6 +1063,38 @@ from run to run with either linker. All 1238 Mach-O links matched
 `ld64.lld`. `tools/linker/cross-check.sh` runs the same comparison for one
 target at a time, and `tools/linker/macho_check.salam` holds the Mach-O
 signature and disassembly checks.
+
+## Android (bionic)
+
+`salam build --backend=native --target=aarch64-linux-android26` (or
+`x86_64-linux-android26`) links a dynamic PIE against the NDK. The NDK is
+found from `--sysroot`, `SALAM_ANDROID_NDK`, `ANDROID_NDK_HOME`,
+`ANDROID_NDK_ROOT`, or the newest `ndk/` folder under `ANDROID_HOME`,
+`ANDROID_SDK_ROOT` or `~/Android/Sdk`. The API level comes from the triple
+(21 when there is none) and picks the stub libraries from
+`usr/lib/<arch>-linux-android/<api>`, so a program that uses a libc function
+newer than that level fails to link with an undefined symbol. The link inputs
+are `crtbegin_dynamic.o`, the program, `libm.so`, `libdl.so` and `libc.so`
+(the NDK stubs), `libclang_rt.builtins-<arch>-android.a` and
+`crtend_android.o`. The interpreter is `/system/bin/linker64`; `DT_NEEDED`
+lists only the libraries the program uses, and symbol versions (`LIBC`,
+`LIBC_O`) are carried over as `DT_VERNEED`. `--backend=auto` never picks the
+native backend for Android; ask for it with `--backend=native`.
+
+Status, stated plainly:
+
+- Verified: both targets link, and the ELF structure matches what the NDK
+  clang links from the same IR (`ET_DYN`, interpreter, `DT_NEEDED libc.so`,
+  `DF_1_PIE`, `PT_GNU_STACK`, the same symbol version needs). About 40
+  programs from `tests/en` link for both targets at API 21, 24 and 26. `tools/bash/native-android-check.sh` repeats
+  the structural checks.
+- Not verified: running. There is no `/dev/kvm` here and no 64-bit Android
+  image, so no executable was ever started under bionic's linker. Treat the
+  output as unproven at runtime.
+- Not done: `.note.android.ident` from `crtbegin_dynamic.o` is not copied into
+  a `PT_NOTE`, the x86_64 output is aligned to 4 KiB pages (aarch64 uses
+  64 KiB, which also suits 16 KiB devices), and 32-bit Android (armv7, x86) is
+  not supported.
 
 ## Static PIE
 

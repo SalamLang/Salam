@@ -602,6 +602,12 @@ Without `--linker-script` the linker uses a built-in script: `.text`
 Supported:
 
 - `ENTRY(symbol)`. `OUTPUT_FORMAT` and `OUTPUT_ARCH` are read and ignored.
+- `MEMORY { name (attrs) : ORIGIN = expression, LENGTH = expression ... }`.
+  An output section followed by `> name` is placed at the next free address
+  of that region, and it is an error when it runs past the end. `ORIGIN(name)`
+  and `LENGTH(name)` work in expressions.
+- `ASSERT(expression, "message")` at the top level or in `SECTIONS`, checked
+  where it appears; a zero result stops the link with the message.
 - `SECTIONS { ... }` with these statements:
   - `. = expression;` anywhere (the location counter can only move forward);
   - `symbol = expression;` and `PROVIDE(symbol = expression);` (also
@@ -615,7 +621,8 @@ Supported:
 - Patterns use `*` and `?`. The file part must be `*`.
 - Expressions: numbers (decimal, `0x` hex, `K` and `M` suffixes), `.`,
   symbols assigned earlier in the script, `ALIGN(x)` (aligns `.`),
-  `ALIGN(x, y)`, parentheses, unary minus and `+ - * / % & |`.
+  `ALIGN(x, y)`, parentheses, unary minus, `+ - * / % & |` and the
+  comparisons `< <= > >= == !=` (true is 1).
 - `/* */` comments.
 
 An input section goes to the first statement whose pattern matches it, in
@@ -624,7 +631,7 @@ the object files on the link line: the program object, then `--link-object`
 files in order, then the runtime.
 
 Everything else is an error that names the construct, with the script file and
-line: `MEMORY`, `PHDRS`, `INCLUDE`, `ASSERT`, `AT(...)`, `> region`, section
+line: `PHDRS`, `INCLUDE`, `AT(...)`, section
 address expressions, `SORT*`, `EXCLUDE_FILE`, `BYTE`/`SHORT`/`LONG`/`QUAD`,
 `FILL`, `SIZEOF`, `ADDR`, filename patterns other than `*`, `[` in a pattern,
 and symbols from objects inside an expression. A live section that no pattern

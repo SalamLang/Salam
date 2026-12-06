@@ -10,7 +10,7 @@ lead: Text properties are inherited: set them once on an outer box and every tex
 
 ## Font, size and colour {#basics}
 
-`font` takes a list of families; the words `sans`, `serif`, `mono` and `system` name the generic ones, and the first family that exists is used. `font size` is a length, `font weight` is a word (`light`, `normal`, `bold`, `black`) or a number from 100 to 900, and `italic` is true or false. `line height` is a number of times the font size.
+`font` takes a list of families, written as `font = "Vazirmatn", "sans"` or as an array `font = ["Vazirmatn", "sans"]`; a single string with a comma inside, such as `"Vazirmatn, sans"`, is an error; the words `sans`, `serif`, `mono` and `system` name the generic ones, and the first family that exists is used. `font size` is a length, `font weight` is a word (`light`, `normal`, `bold`, `black`) or a number from 100 to 900, and `italic` is true or false. `line height` is a number of times the font size.
 
 {{example.dsl-text}}
 

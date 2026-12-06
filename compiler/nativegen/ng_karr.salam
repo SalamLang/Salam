@@ -1,0 +1,224 @@
+package nativegen
+
+const KA_MIN := 32
+const KA_MAX := 4096
+const KA_CAND := 8
+
+func ka_in(inset: Vector<bool>, v: int): bool:
+    ret v >= 0 and v < inset.Len() and inset[v]
+end
+
+func ka_fill(g &: Ng, val: int, size: int, buf &: Vector<int>): bool:
+    mut chain := Vector {} as Vector<int>
+    mut a := val
+    mut ok := false
+    repeat 4096:
+        if a < 0:
+            break
+        end
+        k := g.v_kind[a]
+        if k == VK_ZERO or k == VK_UNDEF:
+            ok = true
+            break
+        end
+        if k != VK_INS:
+            break
+        end
+        d := g.v_def[a]
+        if d < 0 or g.i_op[d] != OP_INSV:
+            break
+        end
+        chain.Push(d)
+        a = g.i_a[d]
+    end
+    if not ok:
+        chain.Free()
+        ret false
+    end
+    buf.Clear()
+    repeat size:
+        buf.Push(0)
+    end
+    mut q := chain.Len() - 1
+    until q >= 0:
+        d := chain[q]
+        fv := g.i_b[d]
+        ft := g.i_x[d]
+        off := g.i_d[d] as int
+        if fv < 0 or g.t_kind[ft] != TK_INT or off < 0 or off + tsize(g, ft) > size:
+            chain.Free()
+            ret false
+        end
+        fk := g.v_kind[fv]
+        mut x := 0 as u64
+        if fk == VK_INT:
+            x = g.v_i[fv] as u64
+        else fk != VK_ZERO and fk != VK_UNDEF:
+            chain.Free()
+            ret false
+        end
+        repeat tsize(g, ft) in z:
+            buf[off + z] = (x & (0xFF as u64)) as int
+            x >>= (8 as u64)
+        end
+        q--
+    end
+    chain.Free()
+    ret true
+end
+
+func ka_try(g &: Ng, al: int, buf &: Vector<int>): bool:
+    av := g.i_res[al]
+    ty := g.i_x[al]
+    size := tsize(g, ty)
+    if av < 0 or size < KA_MIN or size > KA_MAX or g.i_d[al] > (1 as i64):
+        ret false
+    end
+    mut inset := Vector {} as Vector<bool>
+    repeat g.v_kind.Len():
+        inset.Push(false)
+    end
+    inset[av] = true
+    mut st := -1
+    mut varidx := false
+    mut bad := false
+    mut adds := Vector {} as Vector<int>
+    each b in g.b_rpo:
+        mut i := g.b_first[b]
+        until i >= 0 and not bad:
+            op := g.i_op[i]
+            if op != OP_ALLOCA or i != al:
+                if op == OP_ADDR and ka_in(inset, g.i_a[i]):
+                    if ka_in(inset, g.i_b[i]):
+                        bad = true
+                    else:
+                        if st < 0:
+                            bad = true
+                        end
+                        r := g.i_res[i]
+                        if r >= 0:
+                            inset[r] = true
+                        end
+                        adds.Push(i)
+                        if g.i_b[i] >= 0 and g.v_kind[g.i_b[i]] != VK_INT:
+                            varidx = true
+                        end
+                    end
+                else op == OP_LOAD and ka_in(inset, g.i_a[i]):
+                    if st < 0 or (g.i_f[i] & (IF_VOLATILE | IF_ATOMIC)) != 0:
+                        bad = true
+                    end
+                else op == OP_STORE and ka_in(inset, g.i_b[i]) and not ka_in(inset, g.i_a[i]):
+                    if st >= 0 or g.i_blk[i] != g.i_blk[al] or g.i_b[i] != av:
+                        bad = true
+                    else:
+                        st = i
+                    end
+                else:
+                    each u in [g.i_a[i], g.i_b[i], g.i_c[i]]:
+                        if ka_in(inset, u) and (val_mask(op) & 7) != 0:
+                            bad = true
+                        end
+                    end
+                    if not bad and (op == OP_CALL or op == OP_PHI) and
+                        ka_uses_pool(g, i, inset):
+                        bad = true
+                    end
+                    if not bad and (op == OP_CMP64 or op == OP_ADC64) and
+                        ka_in(inset, g.i_d[i] as int):
+                        bad = true
+                    end
+                end
+            end
+            i = g.i_next[i]
+        end
+    end
+    if bad or st < 0 or not varidx or g.v_ty[g.i_a[st]] != ty:
+        adds.Free()
+        inset.Free()
+        ret false
+    end
+    ok := ka_fill(g, g.i_a[st], size, buf)
+    if not ok:
+        adds.Free()
+        inset.Free()
+        ret false
+    end
+    mut esz := 1
+    each t in [4, 8, 2]:
+        if esz == 1 and size % t == 0 and talign(g, ty) >= t:
+            esz = t
+        end
+    end
+    al2 := size >= 16 ? 16 : esz
+    g.swt_n++
+    s := sym_named(g, ".Lkarr." + g.swt_n)
+    sec_align_to(g, SEC_RODATA, al2)
+    start := sec_len(g, SEC_RODATA)
+    each x in buf:
+        sec_put(g, SEC_RODATA, x)
+    end
+    g.sy_kind[s] = SY_DATA
+    g.sy_def[s] = true
+    g.sy_local[s] = true
+    g.sy_sec[s] = SEC_RODATA
+    g.sy_off[s] = start
+    g.sy_size[s] = size
+    g.sy_align[s] = al2
+    until g.sy_ro.Len() <= s:
+        g.sy_ro.Push(false)
+    end
+    g.sy_ro[s] = true
+    gv := new_val(g, VK_GLB, T_PTR, 0 as i64)
+    g.v_def[gv] = s
+    each ad in adds:
+        if g.i_a[ad] == av:
+            g.i_a[ad] = gv
+        end
+    end
+    ins_unlink(g, st)
+    ins_unlink(g, al)
+    adds.Free()
+    inset.Free()
+    ret true
+end
+
+func ka_uses_pool(g &: Ng, i: int, inset: Vector<bool>): bool:
+    if g.i_op[i] == OP_CALL:
+        repeat g.i_pcount[i] in k:
+            if ka_in(inset, g.pool[g.i_ps[i] + 3 * k]):
+                ret true
+            end
+        end
+    else:
+        repeat g.i_pcount[i] in k2:
+            if ka_in(inset, g.pool[g.i_ps[i] + 2 * k2]):
+                ret true
+            end
+        end
+    end
+    ret false
+end
+
+func const_arrays(g &: Ng): bool:
+    mut cands := Vector {} as Vector<int>
+    each b in g.b_rpo:
+        mut i := g.b_first[b]
+        until i >= 0:
+            if g.i_op[i] == OP_ALLOCA and cands.Len() < KA_CAND and is_agg(g, g.i_x[i]):
+                cands.Push(i)
+            end
+            i = g.i_next[i]
+        end
+    end
+    mut changed := false
+    mut buf := Vector {} as Vector<int>
+    each al in cands:
+        if ka_try(g, al, buf):
+            changed = true
+        end
+    end
+    cands.Free()
+    buf.Free()
+    ret changed
+end

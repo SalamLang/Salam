@@ -62,6 +62,19 @@ Lists: each item is checked on its own, so `border = 1, "solid", "#ccc"` is
 the way to write a list. A group `[...]` is the same. In a ternary both
 branches are checked.
 
+## Commas and arrays
+
+A string never holds a list. `font = "Vazirmatn, sans"` and `padding = "8, 16"` are error E018: a comma outside a call or a nested string cannot be inside a quoted value. Write the values apart, with the commas outside the strings, or in an array. Both mean the same:
+
+```
+font = "Vazirmatn", "sans"
+font = ["Vazirmatn", "sans"]
+padding = 8, 16
+padding = [8, 16]
+```
+
+A comma inside a call is fine, as in `"linear(90, red, blue)"`; only the commas that separate values count. The rule is the same in Persian files, with `،` between values.
+
 ## Function calls
 
 A call is not confusable with a variable: `rgb(51, 102, 170)`,

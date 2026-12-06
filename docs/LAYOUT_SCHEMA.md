@@ -112,8 +112,8 @@ pub const table_header := LayoutElement {
 ## Attributes
 
 ```salam fragment
-@en "url" "source" "href" "src"
-@fa "نشانی" "منبع" "منبع رسانه"
+@en "url"
+@fa "نشانی"
 pub const url := LayoutAttribute {
     generated_name = "href"
     value_type = "url"

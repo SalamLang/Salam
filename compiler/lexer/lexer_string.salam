@@ -21,6 +21,9 @@ func str_msg_empty(): str:
 end
 
 func str_at_close(L &: Lx, i: int, qw: int): bool:
+    if qw == 3:
+        ret byte_at(L.s, i) == 34 and byte_at(L.s, i + 1) == 34 and byte_at(L.s, i + 2) == 34
+    end
     if qw == 1:
         ret byte_at(L.s, i) == 34
     end
@@ -33,7 +36,7 @@ func str_prescan(L &: Lx, from: int, qw: int, has_inj &: bool, bad_at &: int): i
     bad_at = -1
     until i < L.n:
         c := byte_at(L.s, i)
-        if c == 10 or str_at_close(L, i, qw):
+        if (c == 10 and qw != 3) or str_at_close(L, i, qw):
             break
         end
         if c == 92:
@@ -76,11 +79,13 @@ func str_unescape_dollar(v: str): str:
     ret v
 end
 
-func str_flush_piece(L &: Lx, piece &: str.StringBuilder, pb: co.SrcPos, ctx: int):
+func str_flush_piece(L &: Lx, piece &: str.StringBuilder, pb: co.SrcPos, ctx: int, qw: int):
     raw := str.BufStr(piece)
     check_escapes(L, pb, pb.index as int, L.pos, ctx)
-    wrapped := "\"" + raw + "\""
-    emit_val(L, tok.TK_STRING, pb, wrapped, tok.ValueStr(co.Share(decode_string(wrapped, 1))))
+    q := qw == 3 ? "\"\"\"" : "\""
+    wrapped := q + raw + q
+    kind := qw == 3 ? tok.TK_TRIPLE_STRING : tok.TK_STRING
+    emit_val(L, kind, pb, wrapped, tok.ValueStr(co.Share(decode_string(wrapped, qw == 3 ? 3 : 1))))
     str.BufReset(piece)
 end
 
@@ -88,16 +93,27 @@ func str_report_bad_open(L &: Lx, from: int, bad_at: int):
     if bad_at < 0:
         ret
     end
-    col := L.col + (bad_at - from)
+    mut line := L.line
+    mut col := L.col
+    mut k := from
+    until k < bad_at:
+        if byte_at(L.s, k) == 10:
+            line++
+            col = 1
+        else:
+            col++
+        end
+        k++
+    end
     error_at(
         L,
-        co.MakePos(L.line as u32, col as u32, bad_at as u32),
+        co.MakePos(line as u32, col as u32, bad_at as u32),
         str_msg_unterminated()
     )
 end
 
 func scan_interp_string(L &: Lx, start: int, b: co.SrcPos, qw: int, stop: int):
-    ctx := qw == 1 ? ESC_IN_STRING : ESC_IN_GUILLEMET
+    ctx := qw == 2 ? ESC_IN_GUILLEMET : ESC_IN_STRING
     desugar := not L.keep_comments
     split := L.keep_comments and L.split_blocks
     mut seg_start := start
@@ -156,7 +172,7 @@ func scan_interp_string(L &: Lx, start: int, b: co.SrcPos, qw: int, stop: int):
                 continue
             end
             if desugar:
-                str_flush_piece(L, piece, pb, ctx)
+                str_flush_piece(L, piece, pb, ctx, qw)
             end
             repeat 3:
                 adv(L)
@@ -189,12 +205,14 @@ func scan_interp_string(L &: Lx, start: int, b: co.SrcPos, qw: int, stop: int):
     end
     closed := L.pos < L.n and str_at_close(L, L.pos, qw)
     if desugar:
-        str_flush_piece(L, piece, pb, ctx)
+        str_flush_piece(L, piece, pb, ctx, qw)
     end
     if closed:
         repeat qw:
             adv(L)
         end
+    else qw == 3:
+        error_at(L, b, "unterminated triple-quoted string")
     else qw == 1:
         error_at(L, b, "unterminated string literal")
     else:
@@ -208,7 +226,8 @@ func scan_interp_string(L &: Lx, start: int, b: co.SrcPos, qw: int, stop: int):
         emit_val(L, tok.TK_RAW_STRING, seg_b, lex_slice(L, seg_start), tok.ValueStr(""))
     else:
         text := lex_intern(L, start)
-        emit_val(L, tok.TK_STRING, b, text, tok.ValueStr(co.Share(decode_string(text, qw))))
+        kind := qw == 3 ? tok.TK_TRIPLE_STRING : tok.TK_STRING
+        emit_val(L, kind, b, text, tok.ValueStr(co.Share(decode_string(text, qw))))
     end
     str.BufFree(piece)
 end
@@ -297,6 +316,21 @@ func scan_triple(L &: Lx):
             closed = true
             break
         end
+        if blk_is_escape(L, L.pos):
+            repeat 4:
+                adv(L)
+            end
+            continue
+        end
+        if blk_is_open(L, L.pos):
+            e := blk_inj_end(L, L.pos + 3, blk_line_end(L, L.pos))
+            if e >= 0:
+                until L.pos < e + 2:
+                    adv(L)
+                end
+                continue
+            end
+        end
         adv(L)
     end
     if not closed:
@@ -308,9 +342,29 @@ func scan_triple(L &: Lx):
         emit_val(L, tok.TK_TRIPLE_STRING, b, lex_slice(L, start), tok.ValueStr(""))
         ret
     end
-    check_escapes(L, b, start + 3, closed ? L.pos - 3 : L.pos, ESC_IN_STRING)
+    stop := L.pos - 3
+    mut has_inj := false
+    mut bad_at := -1
+    _scan := str_prescan(L, keep_pos, 3, has_inj, bad_at)
+    if bad_at >= stop:
+        bad_at = -1
+    end
+    L.pos = keep_pos
+    L.line = keep_line
+    L.col = keep_col
+    str_report_bad_open(L, keep_pos, bad_at)
+    if has_inj:
+        scan_interp_string(L, start, b, 3, stop)
+        ret
+    end
+    until L.pos < stop + 3:
+        adv(L)
+    end
+    check_escapes(L, b, start + 3, stop, ESC_IN_STRING)
     text := lex_slice(L, start)
-    emit_val(L, tok.TK_TRIPLE_STRING, b, text, tok.ValueStr(decode_string(text, 3)))
+    emit_val(
+        L, tok.TK_TRIPLE_STRING, b, text, tok.ValueStr(co.Share(str_unescape_dollar(decode_string(text, 3))))
+    )
 end
 
 func scan_char(L &: Lx):
@@ -324,6 +378,12 @@ func scan_char(L &: Lx):
             esc := advc(L)
             if esc == 120:
                 consume_hex(L, LX_ESC_HEX_X)
+            else esc == 117 and peek(L) == 123:
+                adv(L)
+                consume_hex(L, 8)
+                if peek(L) == 125:
+                    adv(L)
+                end
             else esc == 117:
                 consume_hex(L, LX_ESC_HEX_U)
             else esc == 85:

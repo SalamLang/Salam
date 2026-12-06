@@ -170,6 +170,20 @@ func phi_range(g &: Ng, v: int, depth: int, lo &: i64, hi &: i64): bool:
     ret true
 end
 
+func nsw_fit_bits(g &: Ng, ty: int): int:
+    if ty < 0 or g.t_kind[ty] != TK_INT:
+        ret 0
+    end
+    b := int_bits(g, ty)
+    if b == 32:
+        ret 32
+    end
+    if b == 64:
+        ret 63
+    end
+    ret 0
+end
+
 func val_range(g &: Ng, v: int, blk: int, depth: int, lo &: i64, hi &: i64): bool:
     if v >= 0 and v == g.vr_phi:
         lo = g.vr_lo
@@ -185,7 +199,7 @@ func val_range(g &: Ng, v: int, blk: int, depth: int, lo &: i64, hi &: i64): boo
         hi = lo
         ret lo > (0 as i64) - big and lo < big
     end
-    if g.v_kind[v] != VK_INS or depth > 6:
+    if g.v_kind[v] != VK_INS or depth > (g.off_bigmul ? 6 : 12):
         ret false
     end
     d := g.v_def[v]
@@ -209,7 +223,32 @@ func val_range(g &: Ng, v: int, blk: int, depth: int, lo &: i64, hi &: i64): boo
         ret true
     end
     if op == OP_ZEXT:
-        ret val_range(g, g.i_a[d], blk, depth + 1, lo, hi) and lo >= (0 as i64)
+        if val_range(g, g.i_a[d], blk, depth + 1, lo, hi) and lo >= (0 as i64):
+            ret true
+        end
+        zb := int_bits(g, g.v_ty[g.i_a[d]])
+        if g.t_kind[g.v_ty[g.i_a[d]]] != TK_INT or zb < 8 or zb > 32:
+            ret false
+        end
+        lo = 0 as i64
+        hi = ((1 as i64) << (zb as i64)) - (1 as i64)
+        ret true
+    end
+    if op == OP_SELECT:
+        mut sl := 0 as i64
+        mut sh := 0 as i64
+        if not val_range(g, g.i_b[d], blk, depth + 1, lo, hi) or not val_range(
+            g, g.i_c[d], blk, depth + 1, sl, sh
+        ):
+            ret false
+        end
+        if sl < lo:
+            lo = sl
+        end
+        if sh > hi:
+            hi = sh
+        end
+        ret true
     end
     if op == OP_TRUNC:
         tb := int_bits(g, g.i_ty[d])
@@ -223,7 +262,8 @@ func val_range(g &: Ng, v: int, blk: int, depth: int, lo &: i64, hi &: i64): boo
     mut hi_a := 0 as i64
     mut lo_b := 0 as i64
     mut hi_b := 0 as i64
-    if (op == OP_ADD or op == OP_SUB or op == OP_MUL) and (g.i_f[d] & IF_NSW) != 0:
+    if (op == OP_ADD or op == OP_SUB or op == OP_MUL) and
+        ((g.i_f[d] & IF_NSW) != 0 or (not g.off_bigmul and nsw_fit_bits(g, g.i_ty[d]) > 0)):
         if not val_range(
             g, g.i_a[d], blk, depth + 1, lo_a, hi_a
         ) or not val_range(g, g.i_b[d], blk, depth + 1, lo_b, hi_b):
@@ -242,6 +282,16 @@ func val_range(g &: Ng, v: int, blk: int, depth: int, lo &: i64, hi &: i64): boo
             end
             lo = lo_a * lo_b
             hi = hi_a * hi_b
+        end
+        if (g.i_f[d] & IF_NSW) == 0:
+            fl := (1 as i64) << ((nsw_fit_bits(g, g.i_ty[d]) - 1) as i64)
+            if lo < (0 as i64) - fl or hi >= fl:
+                ret false
+            end
+        end
+        if not g.off_bigmul:
+            wide := (1 as i64) << (62 as i64)
+            ret lo >= (0 as i64) - wide and hi < wide
         end
         ret lo > (0 as i64) - big and hi < big
     end

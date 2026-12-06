@@ -110,11 +110,81 @@ The native backend writes machine code and the object file itself (ELF,
 COFF or Mach-O). It takes the same IR as the LLVM backend, so `usize` and
 every other width come out the same way. Targets:
 
-| OS      | Architectures                                        |
-| ------- | ---------------------------------------------------- |
-| Linux   | x86-64, i686, AArch64, 32-bit ARM (armhf), RISC-V 64 |
-| Windows | x86-64, i686, AArch64                                |
-| macOS   | x86-64, arm64 (and `universal-apple-macos`)          |
+| OS      | Architectures                                              |
+| ------- | ---------------------------------------------------------- |
+| Linux   | x86-64, i686, AArch64, 32-bit ARM (armhf), RISC-V 64       |
+| Windows | x86-64, i686, AArch64                                      |
+| macOS   | x86-64, arm64 (and `universal-apple-macos`)                |
+| FreeBSD | x86-64, AArch64                                            |
+| OpenBSD | x86-64, AArch64                                            |
+| NetBSD  | x86-64                                                     |
+| Android | AArch64, x86-64, armv7, i686 (explicit `--backend=native`) |
+
+FreeBSD (`x86_64-unknown-freebsd` and `aarch64-unknown-freebsd`) links
+dynamically against `libc.so.7` from a FreeBSD base sysroot that you supply
+(an unpacked `base.txz`, named by `SALAM_FREEBSD_SYSROOT`); a missing sysroot
+is an error.
+What was verified: executables built on Linux with the built-in linker ran
+correctly on FreeBSD 14.4-RELEASE amd64, booted under qemu-system-x86_64 (TCG,
+no KVM), for hello world and about 40 programs from `tests/en` (threads,
+files, directories, JSON, compression, time zones, runtime panics) whose
+output matched the expected files. The same was done for AArch64: 599
+programs from `tests/en` (`basics`, `features`, `data`, `general`) built for
+`aarch64-unknown-freebsd14.4` ran on FreeBSD 14.4-RELEASE arm64 booted from
+the release's `bootonly.iso` under qemu-system-aarch64 (TCG, UEFI firmware),
+and 577 matched their expected output. The other 22 need compiler flags or a
+different build mode (the same programs fail the same way when built for
+x86-64 Linux with the plain command), and two
+more (`fileio`, `termcore`) failed in the first run only because of where
+the live system ran them, and passed from `/tmp` with a redirected stdin
+(counted among the 577). Not verified: real hardware, other FreeBSD releases
+(15.x splits out `libsys`), a static link (not implemented), sockets and
+TLS, and riscv64 FreeBSD, which is not selected automatically and has never
+been linked or run (there is no qemu-system-riscv64 to run it with).
+OpenBSD (`x86_64-unknown-openbsd`) links dynamically against `libc.so` from an
+OpenBSD base sysroot that you supply (the `usr/lib` and `usr/libexec` files of
+`base80.tgz`, named by `SALAM_OPENBSD_SYSROOT`); a missing sysroot is an
+error. What was verified: executables built on Linux with the built-in linker
+ran on OpenBSD 8.0 amd64, booted from `miniroot80.img` under qemu-system-x86_64
+(TCG, no KVM) with the sysroot's `ld.so` and libraries copied into the
+installer's RAM disk. Hello world and 47 programs from `tests/en` (`basics`,
+`features`, `data`, `general`) printed exactly the expected output, and 20 of 24
+programs from `tests/en/stdlib` did. Of the four others, three fail because the
+standard library has no OpenBSD layouts for `stat` (file mode and times read
+as -1 or false) and for the system information calls, and `reality_time_diff`
+crashes with SIGSEGV (not investigated). Not verified: real hardware, other
+OpenBSD releases, CPUs that enforce indirect-branch tracking (qemu TCG does not emulate it, so the
+`PT_OPENBSD_NOBTCFI` opt-out is untested), sockets and TLS, and threads
+(`libpthread`).
+
+AArch64 OpenBSD (`aarch64-unknown-openbsd`) is linked the same way against an
+arm64 sysroot. It was run on OpenBSD 8.0 arm64, booted from the arm64
+`miniroot80.img` under qemu-system-aarch64 (TCG, `cortex-a72`, UEFI firmware)
+with the same RAM disk procedure: 47 programs from `tests/en` (`basics`,
+`features`, `data`, `general`) matched exactly, and 20 of 24 programs from
+`tests/en/stdlib` matched, the same four failures as on amd64. Branch target
+identification is not emulated by `cortex-a72`, so it is untested here.
+
+NetBSD (`x86_64-unknown-netbsd`) links dynamically against `libc.so.12` from a
+NetBSD sysroot that you supply (`base.tar.xz` and `comp.tar.xz`, named by
+`SALAM_NETBSD_SYSROOT`); a missing sysroot is an error. What was verified:
+executables built on Linux with the built-in linker ran on NetBSD 11.0 amd64,
+booted from `boot-com.iso` under qemu-system-x86_64 (TCG, no KVM), using the
+installer's own root file system and libraries. Hello world and 47 programs from
+`tests/en` (`basics`, `features`, `data`, `general`) printed exactly the
+expected output, and 22 of 24 programs from `tests/en/stdlib` did. The two
+others: `env_demo` reports one failed check (not investigated) and
+`reality_time_diff` did not finish within 20 seconds. Not verified: real
+hardware, other NetBSD releases, PaX MPROTECT enforcement (the default is off),
+sockets and TLS, threads, static links (not implemented), and AArch64 NetBSD,
+which is not supported.
+
+Android executables are linked against the NDK stub libraries. The i686
+target was run on the Android 6.0 x86 system image under the SDK emulator
+(576 of 607 programs from `tests/en` matched, the rest are explained in
+[NATIVE_LINKER.md](NATIVE_LINKER.md)). AArch64, x86-64 and armv7 are verified
+by their ELF structure and against the NDK clang's output only; they were
+never started under bionic's linker.
 
 Any other `--target` (wasm32, for example) is rejected with a pointer to
 `--backend=llvm`. See [NATIVE_BACKEND.md](NATIVE_BACKEND.md).
@@ -134,10 +204,12 @@ salam build kernel.salam --target=i686-unknown-none \
     --link-object=boot.o --output=kernel.elf
 ```
 
-The built-in runtime covers `x86_64`, `i686`, `aarch64` and `riscv64`.
+The built-in runtime covers `x86_64`, `i686`, `aarch64`, `riscv64` and `riscv32`.
 See [FREESTANDING.md](FREESTANDING.md) for the runtime, the `std/baremetal`
 API, a bootable Multiboot example in `tests/kernel/` and the same kernel for
-the RISC-V `virt` board in `tests/kernel/riscv64/`.
+the RISC-V `virt` board in `tests/kernel/riscv64/` and `tests/kernel/riscv32/`.
+`riscv32` (rv32imc, no FPU) also builds with `--backend=native`, with floats done
+through soft-float library calls; see [NATIVE_BACKEND.md](NATIVE_BACKEND.md).
 
 ## 📦 Release Matrix
 

@@ -26,6 +26,7 @@ export GIT_COMMITTER_NAME=salam GIT_COMMITTER_EMAIL=salam@example.com
 unset SALAM_NO_GIT SALAM_REGISTRY
 : >"$work/sums.txt"
 export SALAM_SUMDB="$work/sums.txt"
+export SALAM_SIGDB=off
 
 fails=0
 check() {
@@ -214,7 +215,7 @@ run "$salam" deps sums
 check "deps sums prints the lines to publish" "$(grep -q '^github.com/fixture/dep@v1.0.0 sha256:[0-9a-f]\{64\}$' "$work/last.log" && echo 0 || echo 1)"
 run "$salam" deps audit
 audit_warn=1
-if has 'has no checksum in the Salam registry list' "$work/last.log" && has '1 package(s) checked, 0 problem(s), 1 warning(s)' "$work/last.log"; then
+if has 'has no checksum in the Salam registry list' "$work/last.log" && has '1 package(s) checked, 0 problem(s), 2 warning(s)' "$work/last.log"; then
     audit_warn=0
 fi
 check "audit warns about a package missing from the registry list" "$audit_warn"
@@ -222,11 +223,84 @@ run "$salam" deps audit --error-lang=fa
 check "audit speaks Persian with --error-lang=fa" "$(grep -q 'بازرسی' "$work/last.log" && echo 0 || echo 1)"
 "$salam" deps sums | tr -d '\r' >"$work/sums.txt"
 run "$salam" deps audit
-check "audit verifies a package whose checksum is published" "$(has 'is verified' "$work/last.log" && has '0 problem(s), 0 warning(s)' "$work/last.log" && echo 0 || echo 1)"
+check "audit accepts a package whose checksum is published and warns it is unsigned" "$(has 'is not signed' "$work/last.log" && has '0 problem(s), 1 warning(s)' "$work/last.log" && echo 0 || echo 1)"
 echo "// tampered" >>"$SALAM_PKG/github.com/fixture/dep@v1.0.0/dep.salam"
 run "$salam" deps audit
 audit_rc=$?
 check "audit fails when a locked package changed" "$(has 'changed after it was locked' "$work/last.log" && [ "$audit_rc" = 1 ] && echo 0 || echo 1)"
+cd "$work" || exit 1
+
+repo github.com/fixture/signed
+printf 'package signed\n\npub func Mark(): str:\n    ret "signed"\nend\n' >"$work/remote/github.com/fixture/signed/signed.salam"
+commit_tag github.com/fixture/signed v1.0.0
+
+mkdir -p "$work/app5"
+cd "$work/app5" || exit 1
+printf '[package]\nname = "app5"\n' >salam.toml
+run "$salam" add github.com/fixture/signed@v1.0.0
+check "an unsigned package is a warning, not an error" "$(has 'warning: github.com/fixture/signed v1.0.0 is not signed' "$work/last.log" && echo 0 || echo 1)"
+run "$salam" deps keygen fixture --key="$work/fixture.key"
+seed=$(sed -n 's/^seed = //p' "$work/fixture.key")
+check "keygen writes a key file and never prints the seed" "$(has '^\[\[publisher\]\]$' "$work/last.log" && ! has "$seed" "$work/last.log" && [ -n "$seed" ] && echo 0 || echo 1)"
+mode=$(stat -c %a "$work/fixture.key" 2>/dev/null || echo 600)
+check "the key file is private to its owner" "$([ "$mode" = 600 ] && echo 0 || echo 1)"
+run "$salam" deps keygen fixture --key="$work/fixture.key"
+check "keygen never overwrites a key file" "$(has 'already exists' "$work/last.log" && echo 0 || echo 1)"
+"$salam" deps keygen fixture --key="$work/fixture2.key" >"$work/pub1.txt" 2>&1
+publine=$(sed -n 's/^key = //p' "$work/pub1.txt")
+"$salam" deps keygen fixture --key="$work/other.key" >"$work/pub2.txt" 2>&1
+otherline=$(sed -n 's/^key = //p' "$work/pub2.txt")
+printf '[[publisher]]\nname = "fixture"\nkey = %s\nmodules = ["github.com/fixture/"]\n' "$publine" >"$work/reg.toml"
+printf '[[publisher]]\nname = "fixture"\nkey = %s\nmodules = ["github.com/fixture/"]\n' "$otherline" >"$work/reg_wrong.toml"
+"$salam" deps sign github.com/fixture/signed@v1.0.0 --key="$work/fixture2.key" >"$work/sigs.txt" 2>"$work/sign.err"
+check "sign prints one registry line" "$(grep -q '^github.com/fixture/signed@v1.0.0 fixture [0-9a-f]\{40\} ed25519:[0-9a-f]\{128\}$' "$work/sigs.txt" && echo 0 || echo 1)"
+export SALAM_REGISTRY="$work/reg.toml" SALAM_SIGDB="$work/sigs.txt"
+run "$salam" remove github.com/fixture/signed
+run "$salam" add github.com/fixture/signed@v1.0.0
+check "a valid signature is recorded in salam.lock" "$(has 'signer = "fixture"' salam.lock && has 'signature = "ed25519:' salam.lock && ! has 'is not signed' "$work/last.log" && echo 0 || echo 1)"
+run "$salam" deps audit
+check "audit names the signer and the trust" "$(has 'is signed by fixture, a publisher listed in the Salam registry' "$work/last.log" && has '0 problem(s)' "$work/last.log" && echo 0 || echo 1)"
+run "$salam" deps audit --error-lang=fa
+check "audit reports signatures in Persian" "$(grep -q 'امضا' "$work/last.log" && echo 0 || echo 1)"
+export SALAM_SIGDB=off SALAM_REGISTRY="$work/missing.toml"
+run "$salam" deps audit
+check "offline, audit verifies from the lock and the cached tree" "$(has 'is signed by fixture' "$work/last.log" && has 'pinned by salam.lock' "$work/last.log" && echo 0 || echo 1)"
+run "$salam" deps
+rc=$?
+check "offline, deps verifies the signature from the lock" "$([ $rc = 0 ] && ! has 'not signed' "$work/last.log" && echo 0 || echo 1)"
+export SALAM_REGISTRY="$work/reg.toml" SALAM_SIGDB="$work/sigs.txt"
+echo "// tampered" >>"$SALAM_PKG/github.com/fixture/signed@v1.0.0/signed.salam"
+run "$salam" deps audit
+audit_rc=$?
+check "a tampered tree fails the signature check" "$(has 'does not verify' "$work/last.log" && [ "$audit_rc" = 1 ] && echo 0 || echo 1)"
+rm -rf "$SALAM_PKG/github.com/fixture/signed@v1.0.0"
+run "$salam" deps
+rc=$?
+check "a fresh download of the signed tag passes" "$([ $rc = 0 ] && has 'signer = "fixture"' salam.lock && echo 0 || echo 1)"
+export SALAM_REGISTRY="$work/reg_wrong.toml"
+run "$salam" deps audit
+audit_rc=$?
+check "a signature made with another key fails" "$(has 'does not verify' "$work/last.log" && [ "$audit_rc" = 1 ] && echo 0 || echo 1)"
+run "$salam" deps
+rc=$?
+check "deps refuses a package signed with another key" "$([ $rc != 0 ] && has 'signature of fixture' "$work/last.log" && echo 0 || echo 1)"
+export SALAM_REGISTRY="$work/reg.toml" SALAM_SIGDB=off
+cd "$work" || exit 1
+
+mkdir -p "$work/app6" "$work/app7"
+: >"$work/sums.txt"
+cd "$work/app6" || exit 1
+printf '[package]\nname = "app6"\n' >salam.toml
+run "$salam" add github.com/fixture/greet@v1.1.0 --require-signatures
+rc=$?
+check "--require-signatures makes an unsigned package an error" "$([ $rc != 0 ] && has 'signatures are required' "$work/last.log" && echo 0 || echo 1)"
+cd "$work/app7" || exit 1
+printf '[package]\nname = "app7"\n\n[build]\nrequire-signatures = true\n' >salam.toml
+run "$salam" add github.com/fixture/greet@v1.1.0
+rc=$?
+check "require-signatures in salam.toml does the same" "$([ $rc != 0 ] && has 'signatures are required' "$work/last.log" && echo 0 || echo 1)"
+unset SALAM_REGISTRY
+export SALAM_SIGDB=off
 cd "$work" || exit 1
 
 run "$salam" deps clean

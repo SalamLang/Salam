@@ -12,11 +12,11 @@ date: 2026-11-11
 
 ## The four commands at a glance {#short-answer}
 
-| Command                              | What it does                                   | Produces               | Typical use                                      |
-| ------------------------------------ | ---------------------------------------------- | ---------------------- | ------------------------------------------------ |
-| `salam check app.salam`              | Lex, parse and fully analyze, imports included | Diagnostics only       | After every edit                                 |
-| `salam run app.salam`                | Check, compile, run, delete the executable     | Program output         | Trying a program, scripts, examples              |
-| `salam build app.salam`              | Check, compile, link                           | An executable you keep | Releases, benchmarks, deployment                 |
+| Command                            | What it does                                   | Produces               | Typical use                                      |
+| ---------------------------------- | ---------------------------------------------- | ---------------------- | ------------------------------------------------ |
+| `salam check app.salam`            | Lex, parse and fully analyze, imports included | Diagnostics only       | After every edit                                 |
+| `salam run app.salam`              | Check, compile, run, delete the executable     | Program output         | Trying a program, scripts, examples              |
+| `salam build app.salam`            | Check, compile, link                           | An executable you keep | Releases, benchmarks, deployment                 |
 | `salam run app.salam --backend=vm` | Check, then run in the interpreter             | Program output         | Machines without a toolchain, quick logic checks |
 
 The REPL (`salam cli`) is a fifth way in, covered below. One program can go through all of them unchanged. Here is a prime sieve that we will use throughout:
@@ -135,7 +135,7 @@ The classic distinction is that a **compiled** language is translated to machine
 
 Salam's case is clear, though. The language is designed for ahead-of-time compilation: static types, no runtime reflection needed for ordinary code, no garbage collector in the compiled output. The interpreter is a convenience built on the same frontend, not a second runtime with its own semantics. For Salam programs, the practical differences are:
 
-|                      | Compiled (`build`, `run`)                                          | Interpreted (`--backend=vm`)                  |
+|                      | Compiled (`build`, `run`)                                          | Interpreted (`--backend=vm`)                    |
 | -------------------- | ------------------------------------------------------------------ | ----------------------------------------------- |
 | Needs                | A backend toolchain (built into release binaries, or a C compiler) | Only the `salam` binary                         |
 | Speed of the program | Native speed, [on par with or ahead of C and Rust](/speed/)        | Much slower on heavy computation                |

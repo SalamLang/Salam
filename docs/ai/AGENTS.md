@@ -655,6 +655,8 @@ In a Persian program the entry function is `تابع ریشه:` (English: `func 
 Never write `تابع اصلی` or `بسته اصلی`: `تابع اصلی` compiles as an ordinary
 function, so the program builds and then has no entry point.
 
+In Persian prose and names, `font` is `قلم` (`خانواده قلم`, `اندازه قلم`, `قلم = ...`), never the loanword `فونت`. Use the same Persian words the standard library does; `salam_stdlib_search` and `salam_layout` list them.
+
 Compile non-English source with `--lang=fa`, or start a Persian file with
 `// زبان: فارسی` (English files: `// lang: en`). Mixed forms such as
 `// lang: fa` are rejected.

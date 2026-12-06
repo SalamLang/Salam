@@ -252,10 +252,13 @@ end
 
 func _tag_text(body: str, tag: str): str:
     open := "<" + tag + ">"
+    defer mem.Free(open as void*)
     at := body.Find(open)
     if at < 0: ret "" end
     start := at + open.Len()
-    stop := str.IndexFrom(body, "</" + tag + ">", start)
+    close := "</" + tag + ">"
+    defer mem.Free(close as void*)
+    stop := str.IndexFrom(body, close, start)
     if stop < 0: ret "" end
     ret body.Substr(start, stop - start)
 end
@@ -344,6 +347,12 @@ func _payload_hash(r: Request): str:
     ret EMPTY_SHA256
 end
 
+func _free_payload_hash(r: Request, hash: str):
+    if r.body_hash.Len() == 0 and r.body_len > 0 and r.body != null:
+        mem.Free(hash as void*)
+    end
+end
+
 func _dispatch(
     cfg: Config,
     ep: http.Endpoint,
@@ -393,9 +402,11 @@ func _send_once(cfg: Config, r: Request, at: i64): http.RawResponse:
     defer mem.Free(query as void*)
     host := _wire_host(cfg, ep, bucket)
     path := _wire_path(cfg, bucket, r.key)
+    payload_hash := _payload_hash(r)
     raw := _dispatch(
-        cfg, ep, r.method, host, path, query, r.headers, r.body, r.body_len, _payload_hash(r), at
+        cfg, ep, r.method, host, path, query, r.headers, r.body, r.body_len, payload_hash, at
     )
+    _free_payload_hash(r, payload_hash)
     if (host as void*) != (ep.host as void*): mem.Free(host as void*) end
     mem.Free(path as void*)
     mem.Free(ep.host as void*)
@@ -417,6 +428,13 @@ func _do_raw(cfg: Config, r: Request): http.RawResponse:
     ret http.RawResponse { error = "the request was never attempted" }
 end
 
+func _unquoted_header(head: str, name: str): str:
+    raw := http.HeaderValue(head, name)
+    out := Unquote(raw)
+    if (out as void*) != (raw as void*): mem.Free(raw as void*) end
+    ret out
+end
+
 func _fill_common(
     raw: http.RawResponse,
     status: int,
@@ -427,7 +445,7 @@ func _fill_common(
     body: str
 ):
     ok = raw.ok
-    etag = Unquote(http.HeaderValue(raw.head, "ETag"))
+    etag = _unquoted_header(raw.head, "ETag")
     if raw.error.Len() > 0:
         error = raw.error
         code = "Transport"
@@ -580,7 +598,10 @@ pub func Do(cfg: Config, r: Request): Result:
     out.request_id = http.HeaderValue(raw.head, "x-amz-request-id")
     out.version_id = http.HeaderValue(raw.head, "x-amz-version-id")
     length := http.HeaderValue(raw.head, "Content-Length")
-    if length.Len() > 0: out.length = conv.ParseIntOr(length, 0) end
+    if length.Len() > 0:
+        out.length = conv.ParseIntOr(length, 0)
+        mem.Free(length as void*)
+    end
     ret out
 end
 
@@ -603,10 +624,11 @@ pub func DoBytes(cfg: Config, r: Request): Bytes:
         http.FreeRaw(raw)
         out.code = _tag_text(body, "Code")
         out.error = _describe(raw.status, body)
+        if body.Len() > 0: mem.Free(body as void*) end
         ret out
     end
     out.ok = true
-    out.etag = Unquote(http.HeaderValue(raw.head, "ETag"))
+    out.etag = _unquoted_header(raw.head, "ETag")
     out.data = raw.data
     out.len = raw.len
     ret out
@@ -668,12 +690,24 @@ pub func CanonicalRequest(cfg: Config, r: Request, at: i64): str:
     bucket := _bucket_of(cfg, r)
     host := _wire_host(cfg, ep, bucket)
     payload_hash := _payload_hash(r)
-    signed_set := _signing_set(cfg, r.headers, host, AmzDate(at), payload_hash)
+    amz_date := AmzDate(at)
+    mut signed_set := _signing_set(cfg, r.headers, host, amz_date, payload_hash)
     mut signed_names := ""
     canonical := _canon_headers(signed_set, signed_names)
-    ret r.method + "\n" + _wire_path(
-        cfg, bucket, r.key
-    ) + "\n" + _canon_query(r.query) + "\n" + canonical + "\n" + signed_names + "\n" + payload_hash
+    path := _wire_path(cfg, bucket, r.key)
+    query := _canon_query(r.query)
+    out := r.method + "\n" + path + "\n" + query + "\n" + canonical + "\n" + signed_names + "\n" +
+        payload_hash
+    _hdr_free(signed_set)
+    if (host as void*) != (ep.host as void*): mem.Free(host as void*) end
+    if ep.ok: mem.Free(ep.host as void*) end
+    mem.Free(amz_date as void*)
+    mem.Free(signed_names as void*)
+    mem.Free(canonical as void*)
+    mem.Free(path as void*)
+    mem.Free(query as void*)
+    _free_payload_hash(r, payload_hash)
+    ret out
 end
 
 @en "PreparedHead"
@@ -686,16 +720,29 @@ pub func PreparedHead(cfg: Config, r: Request, at: i64): str:
     query := _canon_query(r.query)
     payload_hash := _payload_hash(r)
     amz_date := AmzDate(at)
-    signed_set := _signing_set(cfg, r.headers, host, amz_date, payload_hash)
+    mut signed_set := _signing_set(cfg, r.headers, host, amz_date, payload_hash)
     mut signed_names := ""
     canonical := _canon_headers(signed_set, signed_names)
     s := SignRequest(
         cfg, r.method, path, query, canonical, signed_names, payload_hash, at
     )
-    if cfg.anonymous:
-        ret _head_block(r.method, path, query, "", signed_set, r.body_len)
-    end
-    ret _head_block(
-        r.method, path, query, s.authorization, signed_set, r.body_len
+    mut authorization := s.authorization
+    if cfg.anonymous: authorization = "" end
+    out := _head_block(
+        r.method, path, query, authorization, signed_set, r.body_len
     )
+    if s.ok:
+        mem.Free(s.authorization as void*)
+        mem.Free(s.amz_date as void*)
+    end
+    _hdr_free(signed_set)
+    if (host as void*) != (ep.host as void*): mem.Free(host as void*) end
+    if ep.ok: mem.Free(ep.host as void*) end
+    mem.Free(amz_date as void*)
+    mem.Free(signed_names as void*)
+    mem.Free(canonical as void*)
+    mem.Free(path as void*)
+    mem.Free(query as void*)
+    _free_payload_hash(r, payload_hash)
+    ret out
 end

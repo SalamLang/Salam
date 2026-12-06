@@ -87,20 +87,20 @@ Parentheses in `(perms & WRITE) != 0` are optional: `&`, `^` and `|` bind more t
 
 From the tightest binding to the loosest. Operators on the same row are worked out from left to right, except `**`.
 
-| Operators                | Example                            |
-| ------------------------ | ---------------------------------- |
-| `as`                     | `x / 2 as f64` converts only the 2 |
-| `**` (right to left)     | `2 ** 3 ** 2` is 512               |
-| unary `-`, `~`, `not`    | `-2 ** 2` is -4                    |
-| `*`, `/`, `%`            | `2 + 3 * 4` is 14                  |
-| `+`, `-`                 | `1 << 4 + 1` is 32                 |
-| `<<`, `>>`               | `1 << 2 < 5` is true               |
-| `&`, then `^`, then `\|` | `6 & 3 \| 8` is 10                 |
+| Operators                | Example                                       |
+| ------------------------ | --------------------------------------------- |
+| `as`                     | `x / 2 as f64` converts only the 2            |
+| `**` (right to left)     | `2 ** 3 ** 2` is 512                          |
+| unary `-`, `~`, `not`    | `-2 ** 2` is -4                               |
+| `*`, `/`, `%`            | `2 + 3 * 4` is 14                             |
+| `+`, `-`                 | `1 << 4 + 1` is 32                            |
+| `<<`, `>>`               | `1 << 2 < 5` is true                          |
+| `&`, then `^`, then `\|` | `6 & 3 \| 8` is 10                            |
 | `<`, `<=`, `>`, `>=`     | `1 \| 2 < 4` is true; `a < b < c` is an error |
-| `==`, `!=`               | `flags & 8 == 8` tests a bit       |
-| `and`                    |                                    |
-| `or`                     | `true or true and false` is true   |
-| `? :`                    | `ok ? 1 : 2 + 10` is 1 or 12       |
+| `==`, `!=`               | `flags & 8 == 8` tests a bit                  |
+| `and`                    |                                               |
+| `or`                     | `true or true and false` is true              |
+| `? :`                    | `ok ? 1 : 2 + 10` is 1 or 12                  |
 
 When you have to stop and think about the order, add parentheses. They cost nothing and the next reader will not have to think either.
 

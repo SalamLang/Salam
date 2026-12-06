@@ -26,6 +26,29 @@ In Persian code both are `پرتاب خطا`:
 The signature form is accepted wherever it was accepted before: functions,
 methods, interface methods and function types.
 
+## Lambdas
+
+A lambda marks itself the same way, after its parameters, and may use `throw`
+and `try`:
+
+```salam
+half := (n: int) throw:
+    if n % 2 != 0:
+        throw "odd: " + n
+    end
+    ret n / 2
+end
+```
+
+Its type is the function type with the marker, `func (int) int throw`, and a
+call needs `try` or a `try:` block (E155). A lambda without the marker passes
+where a throwing function type is expected, and takes the marker implicitly
+there; a throwing lambda passed where a plain function type is expected is
+E012. The return type is inferred from the first `ret` (or from the expected
+function type); a `throw` that comes first is typed once the first `ret` is
+seen. Lowering is the same enum rewrite as for functions, so every backend
+supports it.
+
 ## The old spelling
 
 `throws` (Persian `خطادار`) used to mark the signature. It is not a keyword

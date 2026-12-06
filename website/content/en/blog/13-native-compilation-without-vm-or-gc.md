@@ -14,13 +14,13 @@ date: 2026-11-11
 
 A few terms get mixed up, so here they are side by side:
 
-| Term                            | Meaning                                                                          | Examples                                 |
-| ------------------------------- | -------------------------------------------------------------------------------- | ---------------------------------------- |
+| Term                            | Meaning                                                                          | Examples                               |
+| ------------------------------- | -------------------------------------------------------------------------------- | -------------------------------------- |
 | Interpreter                     | Reads the program (or its bytecode) and performs it step by step                 | CPython, PHP, `salam run --backend=vm` |
-| Virtual machine (VM)            | A runtime that executes a portable bytecode, usually with a JIT and a GC         | JVM, .NET CLR                            |
-| JIT compilation                 | Compiles bytecode to machine code while the program runs, using what it observes | HotSpot, V8, RyuJIT                      |
-| AOT (ahead-of-time) compilation | Compiles to machine code before the program runs                                 | C, C++, Rust, Go, Zig, Salam             |
-| Garbage collector (GC)          | Finds memory the program can no longer reach and frees it automatically          | Java, C#, Go, JavaScript, Python         |
+| Virtual machine (VM)            | A runtime that executes a portable bytecode, usually with a JIT and a GC         | JVM, .NET CLR                          |
+| JIT compilation                 | Compiles bytecode to machine code while the program runs, using what it observes | HotSpot, V8, RyuJIT                    |
+| AOT (ahead-of-time) compilation | Compiles to machine code before the program runs                                 | C, C++, Rust, Go, Zig, Salam           |
+| Garbage collector (GC)          | Finds memory the program can no longer reach and frees it automatically          | Java, C#, Go, JavaScript, Python       |
 
 The two axes are independent. Go compiles ahead of time to native code but has a garbage collector and a runtime with its own goroutine scheduler. Java and C# now have AOT options (GraalVM Native Image, .NET Native AOT) that keep the garbage collector. Swift compiles natively and uses reference counting rather than a tracing collector. Salam sits with C, C++, Rust and Zig: native code, ahead of time, no collector.
 

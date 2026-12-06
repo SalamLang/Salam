@@ -37,7 +37,12 @@ if [ ! -f "$want" ]; then
     exit 1
 fi
 
-if ! got=$("$SALAM" run "$root/$src" --no-color --log-level=error 2>&1 </dev/null); then
+flags=""
+if [ -f "$root/${src%.salam}.flags" ]; then
+    flags=$(tr -d '\r' <"$root/${src%.salam}.flags")
+fi
+
+if ! got=$("$SALAM" run "$root/$src" $flags --no-color --log-level=error 2>&1 </dev/null); then
     printf 'FAIL %s\n%s\n' "$src" "$got"
     exit 1
 fi

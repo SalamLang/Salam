@@ -63,7 +63,7 @@ The `track` element adds text to a video or an audio file from a WebVTT file. It
 
 ## Frames and embedded objects {#frames}
 
-`iframe` shows another page inside yours. The page can be an address in `url` or a short document written in `srcdoc`. Give it a `title` so screen readers can announce it, and a `width` and `height`. Use `loading = "lazy"` for frames far down the page.
+`web view` shows another page inside yours. The page can be an address in `url` or a short document written in `srcdoc`. Give it a `title` so screen readers can announce it, and a `width` and `height`. Use `loading = "lazy"` for frames far down the page.
 
 {{example.web-media-iframe}}
 
@@ -1054,12 +1054,12 @@ end
 
 ### Frames and embedded objects {#ref-frames}
 
-### `iframe` _(Persian: `قاب درونی`; HTML: `<iframe>`)_ {#el-iframe}
+### `web view` _(Persian: `نمایش وب`; HTML: `<iframe>`)_ {#el-iframe}
 
 A frame that shows another page inside this one. The page is an address in `url` or a short document in `srcdoc`. Give it a `title` and a size, and lock it down with `sandbox`.
 
 ```salam
-iframe: url = "https://example.com/widget" title = "Widget" width = 400 height = 240 sandbox = "allow-scripts" end
+web view: url = "https://example.com/widget" title = "Widget" width = 400 height = 240 sandbox = "allow-scripts" end
 ```
 
 #### `width` {#at-iframe-width}
@@ -1072,7 +1072,7 @@ accepts: [ulength]
 The width of the frame. A bare number means pixels. Browsers give a frame 300 pixels by default.
 
 ```salam
-iframe: url = "https://example.com/embed" title = "Embedded" width = 480 height = 270 end
+web view: url = "https://example.com/embed" title = "Embedded" width = 480 height = 270 end
 ```
 
 #### `height` {#at-iframe-height}
@@ -1085,7 +1085,7 @@ accepts: [ulength]
 The height of the frame. A bare number means pixels. The default is 150 pixels.
 
 ```salam
-iframe: url = "https://example.com/embed" title = "Embedded" width = 480 height = 270 end
+web view: url = "https://example.com/embed" title = "Embedded" width = 480 height = 270 end
 ```
 
 #### `name` {#at-iframe-name}
@@ -1098,7 +1098,7 @@ accepts: [string]
 A name for the frame, so that scripts can find it as a named window. The page language accepts only the four words (`new`, `same`, `parent`, `top`) as the `target` of a link.
 
 ```salam
-iframe: name = "preview" title = "Preview" width = 300 height = 160 srcdoc = "<p>Empty</p>" end
+web view: name = "preview" title = "Preview" width = 300 height = 160 srcdoc = "<p>Empty</p>" end
 ```
 
 #### `referrer policy` {#at-iframe-referrer-policy}
@@ -1111,7 +1111,7 @@ accepts: [enum: referrer_policy]
 How much of this page's address is sent when the frame's page is requested, with the same words as for a link.
 
 ```salam
-iframe: url = "https://example.com/embed" title = "Embedded" width = 300 height = 160 referrer policy = "no-referrer" end
+web view: url = "https://example.com/embed" title = "Embedded" width = 300 height = 160 referrer policy = "no-referrer" end
 ```
 
 #### `loading` {#at-iframe-loading}
@@ -1124,7 +1124,7 @@ accepts: [enum: loading]
 When to load the frame: `eager` at once or `lazy` when the reader scrolls close to it. Use `lazy` for a frame far down the page.
 
 ```salam
-iframe: url = "https://example.com/map" title = "Map" width = 400 height = 240 loading = "lazy" end
+web view: url = "https://example.com/map" title = "Map" width = 400 height = 240 loading = "lazy" end
 ```
 
 #### `srcdoc` {#at-iframe-srcdoc}
@@ -1137,7 +1137,7 @@ accepts: [string]
 A complete small document, written as HTML text, to show in the frame instead of loading an address. It is escaped for you.
 
 ```salam
-iframe: title = "Note" width = 300 height = 80 srcdoc = "<p style='font-family:sans-serif'>Hello from the frame</p>" end
+web view: title = "Note" width = 300 height = 80 srcdoc = "<p style='font-family:sans-serif'>Hello from the frame</p>" end
 ```
 
 #### `allow fullscreen` {#at-iframe-allow-fullscreen}
@@ -1150,7 +1150,7 @@ accepts: [bool]
 A boolean. With `true` the page in the frame may go full screen.
 
 ```salam
-iframe: url = "https://example.com/player" title = "Player" width = 400 height = 240 allow fullscreen = true end
+web view: url = "https://example.com/player" title = "Player" width = 400 height = 240 allow fullscreen = true end
 ```
 
 #### `sandbox` {#at-iframe-sandbox}
@@ -1163,7 +1163,7 @@ accepts: [string]
 Restrictions for the frame. An empty value removes every permission. Words separated by spaces give some back: `allow-scripts`, `allow-forms`, `allow-popups`, `allow-same-origin` and others. Do not give `allow-scripts` and `allow-same-origin` together to a page you do not trust.
 
 ```salam
-iframe: url = "https://example.com/form" title = "Form" width = 400 height = 240 sandbox = "allow-forms allow-scripts" end
+web view: url = "https://example.com/form" title = "Form" width = 400 height = 240 sandbox = "allow-forms allow-scripts" end
 ```
 
 #### `allow` {#at-iframe-allow}
@@ -1176,7 +1176,7 @@ accepts: [string]
 A list of browser features the frame may use, separated by semicolons, such as `fullscreen`, `camera`, `microphone` or `geolocation`. The default is to allow none for pages from another site.
 
 ```salam
-iframe: url = "https://example.com/call" title = "Video call" width = 400 height = 300 allow = "camera; microphone" end
+web view: url = "https://example.com/call" title = "Video call" width = 400 height = 300 allow = "camera; microphone" end
 ```
 
 #### `url` {#at-iframe-url}
@@ -1189,7 +1189,7 @@ accepts: [url]
 The address of the page to show in the frame. Use `srcdoc` instead for a short document written right here.
 
 ```salam
-iframe: url = "https://example.com/embed" title = "Embedded page" width = 400 height = 200 end
+web view: url = "https://example.com/embed" title = "Embedded page" width = 400 height = 200 end
 ```
 
 ### `embed` _(Persian: `جاسازی`; HTML: `<embed>`)_ {#el-embed}

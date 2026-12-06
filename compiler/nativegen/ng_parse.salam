@@ -285,6 +285,8 @@ func parse_const_scalar(g &: Ng, ty: int):
     if is_dig(c) or c == 45:
         if is_flt(g, ty):
             g.ce_off = read_float_bits(g)
+        else g.soft_float and (ty == T_I32 or ty == T_I64) and soft_lit(g):
+            g.ce_off = soft_bits(g, ty)
         else:
             g.ce_off += read_i64(g)
         end
@@ -642,6 +644,17 @@ func define_sym(g &: Ng, start: int): int:
     ret tab_get(g.syms, g.src, s, q - s)
 end
 
+func define_reads_only(g &: Ng, st: int): bool:
+    mut q := st
+    until q < g.sn and g.src[q] != (10 as u8):
+        if src_at(g, q, "memory(read)") or src_at(g, q, "memory(none)"):
+            ret true
+        end
+        q++
+    end
+    ret false
+end
+
 func compile_order(
     g &: Ng, starts: Vector<int>, ends: Vector<int>, fsyms: Vector<int>, order &: Vector<int>
 ):
@@ -848,29 +861,42 @@ func scan_readonly(g &: Ng, starts: Vector<int>, ends: Vector<int>):
         en := ends[f]
         until q < en:
             ls := q
+            mut at := -1
             until q < en and g.src[q] != (10 as u8):
+                if at < 0 and g.src[q] == (64 as u8):
+                    at = q
+                end
                 q++
             end
             le := q
             q++
-            mut kind := 0
+            if at < 0:
+                continue
+            end
+            mut ld := false
+            mut st := false
             mut x := ls
             until x < le:
-                if src_at(g, x, " store ") or src_at(
-                    g, x, "store atomic"
-                ) or (x == ls and src_at(g, x, "store")):
-                    kind = 2
-                    break
+                cx := g.src[x]
+                if cx == (32 as u8) or cx == (115 as u8):
+                    if src_at(g, x, " store ") or src_at(g, x, "store atomic"):
+                        st = true
+                        break
+                    end
+                    if x == ls and src_at(g, x, "store"):
+                        st = true
+                        break
+                    end
                 end
-                if src_at(g, x, "= load "):
-                    kind = 1
+                if cx == (61 as u8) and src_at(g, x, "= load "):
+                    ld = true
                 end
                 x++
             end
-            if kind == 1:
+            if ld and not st:
                 continue
             end
-            mut y := ls
+            mut y := at
             until y < le:
                 if g.src[y] == (64 as u8) and y + 1 < le and g.src[y + 1] == (34 as u8):
                     repeat nsym in s2:
@@ -929,6 +955,12 @@ pub func ParseModule(g &: Ng):
             end
             if fsy >= 0:
                 g.sy_body[fsy] = true
+                if not g.off_fnro and define_reads_only(g, st):
+                    until g.sy_rofn.Len() <= fsy:
+                        g.sy_rofn.Push(false)
+                    end
+                    g.sy_rofn[fsy] = true
+                end
             end
             skip_function(g)
             starts.Push(st)

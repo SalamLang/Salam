@@ -20,6 +20,7 @@ salam build app.salam --backend=native --target=i686-linux-musl
 salam build app.salam --backend=native --target=i686-w64-windows-gnu
 salam build app.salam --backend=native --target=arm-linux-musleabihf
 salam build app.salam --backend=native --target=riscv64-linux-musl
+salam build k.salam --backend=native --target=riscv32-unknown-none --entry=_start --link-object=boot.o
 salam build app.salam --backend=native --target=arm64-apple-macos
 salam build app.salam --backend=native --target=universal-apple-macos  # arm64 + x86_64
 salam build app.salam --backend=native --emit-asm     # also writes app.s
@@ -32,7 +33,8 @@ Targets: x86-64 Linux (System V ABI, ELF), x86-64 Windows (Win64 ABI,
 COFF with `.pdata`/`.xdata` unwind tables) and x86-64 macOS (System V ABI,
 Mach-O), 32-bit x86 Linux (i386 System V ABI, ELF32) and Windows (cdecl and
 stdcall, COFF), 32-bit ARM Linux (armhf: ARMv7-A, VFPv3-D16, AAPCS-VFP,
-ELF32), RISC-V 64 Linux (RV64GC, LP64D, ELF), AArch64 Linux
+ELF32), RISC-V 64 Linux (RV64GC, LP64D, ELF), RISC-V 32 freestanding
+(rv32imc, ilp32, no FPU, `riscv32-*-none`), AArch64 Linux
 (AAPCS64, ELF) and arm64 macOS (Apple's AAPCS64 variant, Mach-O). Any other
 `--target` is rejected
 with a message that points at `--backend=llvm`.
@@ -313,44 +315,148 @@ Built with the built-in linker against a musl sysroot and run under
 qemu-riscv64, the test groups listed for i686 match their expected output
 with the same exceptions.
 
+## RISC-V 32
+
+`riscv32-unknown-none` (and boards such as `riscv32-esp32c3-none`) produce
+rv32imc code for the ilp32 ABI. There is no hosted riscv32 target: the output
+is a freestanding image linked by the built-in linker (see
+[FREESTANDING.md](FREESTANDING.md)), so the runtime, the boot code and the
+linker script come in the same way as for the LLVM backend.
+
+The code generator is the RV64 one with a 32-bit mode (`g.wsz == 4`, and the
+encoder's `x32` flag): 32-bit immediates and sign extensions, `lw`/`sw` for
+pointer-sized and spilled values, 12-byte `Elf32_Rela` entries in a `.rela`
+section and `EF_RISCV_RVC` when compressed code is used. 64-bit integers are
+split into register pairs as on i686; as clang does for fixed arguments, the
+pair takes the next two `a` registers (an odd one is not skipped), only
+variadic arguments start on an even register, and a pair that goes entirely
+to the stack sits at 8-byte alignment. Variable 64-bit shifts
+are expanded inline, and `__divdi3` and its relatives come from the runtime.
+
+The target has no FPU and no A extension. `ng_softfp.salam` runs before
+instruction selection: `float` and `double` are retyped to `i32` and `i64`
+(literals become their bit patterns), and every floating point operation
+becomes a call to the compiler-rt style helper (`__addsf3`, `__muldf3`,
+`__ltdf2`, `__floatsidf`, `__fixdfdi`, `__extendsfdf2`, and so on; `fmod` for
+remainder). Negation flips the sign bit. Atomic read-modify-write operations
+are plain loads and stores, which is correct for one hart (the helpers
+`__salam_rmw8_*` and `__salam_cas8` for 64-bit ones are emitted into the object).
+C structs go by value the ilp32 way: up to 8 bytes in one or two `a` registers
+(the first word in a register and the rest on the stack when only one is left),
+larger ones by reference to a caller copy, and returned in `a0`/`a1` or through
+a hidden pointer; the LLVM IR for riscv32 is split the same way, so calls through
+function pointers and exported callbacks follow it on both backends. A 128-bit integer has no C ABI on riscv32, so an extern that
+takes or returns one is rejected with a message that points at
+`--backend=llvm`; inside Salam code they work.
+
+The math functions that `std/math` calls (`sqrt`, `sin`, `cos`, `tan`, `asin`,
+`acos`, `atan`, `atan2`, `log`, `log10`, `exp`, `floor`, `ceil`, `fabs`, `fmod`,
+`pow`) and the `f` versions the AI packages use come from `std/baremetal/libm.c`,
+which `runtime.c` includes on riscv32. It is plain double arithmetic on top of
+the soft-float routines. `sqrt`, `floor`, `ceil`, `fmod` and `fabs` are exact;
+`exp`, `log` and `pow` are computed in double-double and agree with glibc to
+the last digit except in rare half-way cases; `sin`, `cos`, `tan`, `atan`,
+`asin` and `acos` stay within 1 to 2 units in the last place, and `sin`, `cos`
+and `tan` lose accuracy for arguments above about 2^50 (there is no
+Payne-Hanek reduction). `tools/bash/softfp-check.sh` compares all of them with
+the host libm.
+
+`tools/bash/native-rv32-check.sh <salam>` builds `tests/kernel/main.salam`
+with both backends and compares what the two images print in the Unicorn
+emulator (`tools/riscv/run_elf.py`), then runs a set of `tests/en` programs
+and compares them with their `.out` files.
+
+## UEFI applications
+
+`--target=x86_64-unknown-uefi` (and `aarch64-unknown-uefi`) builds a UEFI
+application with the native backend and the built-in PE linker, with no C
+compiler and no sysroot:
+
+```sh
+salam build app.salam --backend=native --target=x86_64-unknown-uefi --output=BOOTX64.EFI
+```
+
+The output is a PE32+ image with subsystem 10 (EFI application), no import
+table and a `.reloc` section, so the firmware can load it at any address. Put
+it at `EFI/BOOT/BOOTX64.EFI` on a FAT disk. The code uses the Microsoft x64
+calling convention, which is what UEFI specifies, so the generator runs in its
+Windows mode with stack probes (`__chkstk`) turned off, since the firmware
+stack is already committed.
+
+There is no C library to link, so `ng_uefi.salam` holds a small runtime as
+LLVM IR text that the driver appends to the program before it goes through
+the generator:
+
+- `efi_main(ImageHandle, SystemTable)` stores both in globals, calls the
+  Salam `main` and returns success for 0 and `EFI_ABORTED` for any other
+  value;
+- `write` converts UTF-8 to UTF-16 (a newline becomes CR LF) and calls
+  `OutputString` of `ConOut`, or of `StdErr` for descriptor 2, so `println`
+  and `printerrln` reach the firmware console;
+- `malloc`, `calloc`, `realloc` and `free` sit on `AllocatePool` and
+  `FreePool` and return 16-byte aligned memory;
+- `memcpy`, `memmove`, `memset`, `memcmp`, `strlen`, `strcmp`, `strncmp`,
+  `abort`, `exit` (through `BootServices->Exit`), `isatty`, `fflush` and
+  `atexit`;
+- `salam_efi_systab`, `salam_efi_handle` and `salam_efi_call`, which
+  `std/uefi` uses to read the tables and call firmware services.
+
+The copy-loop recognizer is switched off inside the `mem*` routines so a copy
+loop does not turn into a call to itself. A program that needs a C function
+this runtime lacks (`snprintf`, `strtod` and the like) fails at link time with
+the name of the undefined symbol.
+
+`tools/bash/native-uefi-check.sh <salam>` builds `examples/uefi/hello.salam`,
+checks the PE header and boots the image under QEMU with OVMF, then compares
+the serial output.
+
 ## How it works
 
 The frontend is shared with the LLVM backend. `llvmgen` lowers the checked
 AST to textual LLVM IR exactly as it does for `--backend=llvm`, and nativegen
 reads that text instead of handing it to LLVM. Every language feature, std
 package and platform quirk llvmgen already handles therefore works here too,
-and the two backends cannot drift apart on semantics.
+and the two backends cannot drift apart on semantics. nativegen does not use
+the LLVM library; it reads the part of the IR text that llvmgen writes, which
+[design/SALAM_IR.md](design/SALAM_IR.md) lists. llvmgen writes that text
+through the builder in `compiler/irb/irb.salam`, and nativegen builds its own
+instructions through `ng_build.salam`; a second sink that hands records to
+nativegen without printing is planned (see "The builder and its two sinks" in
+that document), so the text is still the interface today.
 
 All of it lives in `compiler/nativegen/`:
 
-| File                                                               | Job                                                                                                                                                                         |
-| ------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `ng_lex.salam`, `ng_type.salam`, `ng_parse.salam`, `ng_func.salam` | Read the IR text into a compact SSA form (struct-of-arrays). GEPs become `base + index*scale + disp` address nodes. Globals and constants go straight into section buffers. |
-| `ng_cfg.salam`                                                     | CFG, reverse postorder, dominators, dominance frontiers, mem2reg                                                                                                            |
-| `ng_sroa.salam`                                                    | Splits struct locals into one scalar per field                                                                                                                              |
-| `ng_inline.salam`                                                  | Inlines small functions from a cache of already optimized bodies                                                                                                            |
-| `ng_tailrec.salam`                                                 | Turns self tail calls into loops, with an add or multiply accumulator                                                                                                       |
-| `ng_opt.salam`                                                     | Constant folding, block merging, jump threading, if-conversion, dead code elimination                                                                                       |
-| `ng_unroll.salam`                                                  | Fully unrolls small loops whose trip count is a constant                                                                                                                    |
-| `ng_licm.salam`                                                    | Loop discovery, preheaders, loop-invariant code motion, loop weights and live-range splitting for the allocator                                                             |
-| `ng_lpro.salam`                                                    | Promotes loop-invariant loads to registers, reloading after calls                                                                                                           |
-| `ng_lsr.salam`                                                     | Strength-reduces affine array addresses into pointer induction variables                                                                                                    |
-| `ng_gvn.salam`, `ng_slp.salam`                                     | Value numbering with redundant load elimination, and SLP vectorization                                                                                                      |
-| `ng_isel.salam`                                                    | Instruction selection into machine instructions on virtual registers                                                                                                        |
-| `ng_ra.salam`                                                      | Linear-scan register allocation with lifetime holes, spilling, frame layout                                                                                                 |
-| `ng_rasp.salam`                                                    | Splits a value's range between registers and its stack slot, with the moves at split points and block edges                                                                 |
-| `ng_enc.salam`                                                     | x86-64 encoder, prologues and epilogues, branch relaxation, Windows unwind info                                                                                             |
-| `ng_a64.salam`                                                     | AArch64 encoder: machine instructions to A64 words, flag translation, frame records, relocations                                                                            |
-| `ng_legal.salam`                                                   | Splits 64-bit integers into 32-bit pairs for the 32-bit targets, and turns ARM divisions into library calls                                                                 |
-| `ng_w128.salam`                                                    | Splits 128-bit integers into 64-bit halves on every target, before optimization                                                                                             |
-| `ng_arm.salam`                                                     | 32-bit ARM encoder: machine instructions to A32/VFP words, frame, atomics, relocations                                                                                      |
-| `ng_rv64.salam`                                                    | RISC-V 64 encoder: machine instructions to RV64GC words, flag emulation, frame, atomics, relocations                                                                        |
-| `ng_elf.salam`, `ng_coff.salam`, `ng_macho.salam`                  | Object file writers                                                                                                                                                         |
-| `ng_gdce.salam`                                                    | Removes functions and data nothing references                                                                                                                               |
-| `ng_fastx.salam`                                                   | The early-return path tested before the prologue                                                                                                                            |
-| `ng_scale.salam`                                                   | Shares one multiply between addresses that scale the same index by a size x86 cannot encode                                                                                 |
-| `ng_asm.salam`                                                     | The `--emit-asm` listing                                                                                                                                                    |
-| `ng_dump.salam`                                                    | `SALAM_NG_DUMP=<function>` prints a function's optimized IR to stderr                                                                                                       |
+| File                                                               | Job                                                                                                                                                                                 |
+| ------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ng_lex.salam`, `ng_type.salam`, `ng_parse.salam`, `ng_func.salam` | Read the IR text into a compact SSA form (struct-of-arrays). GEPs become `base + index*scale + disp` address nodes. Globals and constants go straight into section buffers.         |
+| `ng_build.salam`                                                   | The `b_*` builders (`b_load`, `b_store`, `b_bin`, `b_call`, `b_phi`, `b_gep_*`, `b_param`). The reader lexes a line and calls them, so there is one way to construct an instruction |
+| `ng_cfg.salam`                                                     | CFG, reverse postorder, dominators, dominance frontiers, mem2reg                                                                                                                    |
+| `ng_sroa.salam`                                                    | Splits struct locals into one scalar per field                                                                                                                                      |
+| `ng_inline.salam`                                                  | Inlines small functions from a cache of already optimized bodies                                                                                                                    |
+| `ng_tailrec.salam`                                                 | Turns self tail calls into loops, with an add or multiply accumulator                                                                                                               |
+| `ng_opt.salam`                                                     | Constant folding, block merging, jump threading, if-conversion, dead code elimination                                                                                               |
+| `ng_unroll.salam`                                                  | Fully unrolls small loops whose trip count is a constant                                                                                                                            |
+| `ng_licm.salam`                                                    | Loop discovery, preheaders, loop-invariant code motion, loop weights and live-range splitting for the allocator                                                                     |
+| `ng_lpro.salam`                                                    | Promotes loop-invariant loads to registers, reloading after calls                                                                                                                   |
+| `ng_nsw.salam`                                                     | Infers `nsw` on loop counters and range-bounded adds, subtracts and multiplies                                                                                                      |
+| `ng_lsr.salam`                                                     | Strength-reduces affine array addresses into pointer induction variables                                                                                                            |
+| `ng_gvn.salam`, `ng_slp.salam`                                     | Value numbering with redundant load elimination, and SLP vectorization                                                                                                              |
+| `ng_isel.salam`                                                    | Instruction selection into machine instructions on virtual registers                                                                                                                |
+| `ng_ra.salam`                                                      | Linear-scan register allocation with lifetime holes, spilling, frame layout                                                                                                         |
+| `ng_rasp.salam`                                                    | Splits a value's range between registers and its stack slot, with the moves at split points and block edges                                                                         |
+| `ng_enc.salam`                                                     | x86-64 encoder, prologues and epilogues, branch relaxation, Windows unwind info                                                                                                     |
+| `ng_softfp.salam`, `ng_isel_rv32.salam`                            | riscv32: float and double operations as libcalls, and the ilp32 argument placement                                                                                                  |
+| `ng_a64.salam`                                                     | AArch64 encoder: machine instructions to A64 words, flag translation, frame records, relocations                                                                                    |
+| `ng_legal.salam`                                                   | Splits 64-bit integers into 32-bit pairs for the 32-bit targets, and turns ARM divisions into library calls                                                                         |
+| `ng_w128.salam`                                                    | Splits 128-bit integers into 64-bit halves on every target, before optimization                                                                                                     |
+| `ng_arm.salam`                                                     | 32-bit ARM encoder: machine instructions to A32/VFP words, frame, atomics, relocations                                                                                              |
+| `ng_rv64.salam`                                                    | RISC-V 64 encoder: machine instructions to RV64GC words, flag emulation, frame, atomics, relocations                                                                                |
+| `ng_elf.salam`, `ng_coff.salam`, `ng_macho.salam`                  | Object file writers                                                                                                                                                                 |
+| `ng_gdce.salam`                                                    | Removes functions and data nothing references                                                                                                                                       |
+| `ng_fastx.salam`                                                   | The early-return path tested before the prologue                                                                                                                                    |
+| `ng_scale.salam`                                                   | Shares one multiply between addresses that scale the same index by a size x86 cannot encode                                                                                         |
+| `ng_asm.salam`                                                     | The `--emit-asm` listing                                                                                                                                                            |
+| `ng_dump.salam`                                                    | `SALAM_NG_DUMP=<function>` prints a function's optimized IR to stderr                                                                                                               |
 
 A large pass is one main file, which keeps its constants, types and entry
 point, plus part files named after it:
@@ -508,6 +614,59 @@ then goes through:
    Inserting a zero into a struct that is still zero at that offset is
    dropped, so a struct literal stores only its nonzero fields after one
    wide clear.
+   Signed arithmetic wraps in Salam, so llvmgen emits no `nsw` flags and
+   nativegen derives them itself (`ng_nsw.salam`, `SALAM_NG_OFF=nswinf`),
+   before the loop passes and again before index set splitting. An add or
+   subtract of a constant to a loop counter gets `nsw` when it only runs
+   after the loop's own `i < n` (or `i > n`) test passed, with step 1 or -1,
+   or any step when the limit is a constant that leaves room. Any `add`,
+   `sub` or `mul` also gets it when the ranges of its operands (the loop
+   counter bounds, a zero-extended byte, a mask, a select of known values,
+   or a bound from a dominating compare against a constant, such as
+   `j - 4` under `if j >= 4`) keep the result inside the type. Index set
+   splitting, the vectorizer's counter match, widening and the range folds
+   all need that flag. Without it the PNG filter scoring loop (five `int`
+   sums over bytes, `j >= 4` guards) stayed scalar at 89 instructions per
+   byte; with it the loop splits, vectorizes and takes 28.
+   A `define` whose header carries `memory(read)` or `memory(none)` (what
+   llvmgen writes for a `pure` function that returns no owned heap) counts as
+   a read-only call, as a `declare` with those attributes already did: GVN
+   reuses the result of an identical call while no store intervenes, and LICM
+   hoists a call with invariant arguments out of a loop
+   (`SALAM_NG_OFF=fnro` turns it off). A loop that calls a `noinline pure`
+   function twice with the same argument, 2000 times, goes from 175.2 million
+   to 0.24 million instructions under callgrind. None of the 46 benchmark
+   programs has a `pure` function of its own (the three in `std/str` have a
+   single call site), so their counts and outputs do not change.
+   Other Salam facts were tried as prototypes and not kept. Each prototype
+   assumed the fact in nativegen without llvmgen printing it (an upper bound
+   on what the real fact could give, and unsound where noted), and ran all 46
+   benchmark programs with native `--release` under callgrind, outputs
+   compared:
+   - Ranges and Vector length (`!range [0, 2^31)` on the length field, or any
+     `i32` load at displacement 8, fed into value ranges, nsw, widening and
+     trip counts): all 46 programs execute exactly the same number of
+     instructions. No benchmark calls `Len()` in a loop, and a `--release`
+     build has no bounds checks to remove.
+   - `nonnull` (every `ptr == null` compare of a loaded pointer folded):
+     no program improves; `41_matrix_stdlib_smallops` gets 0.7% worse
+     (373.7M to 376.3M). The three hash map programs ran 3 to 4 times fewer
+     instructions only because the assumption is wrong for them and they
+     print different output.
+   - `noalias` for fresh allocations (a call to any function in the module
+     that returns a pointer counted as an allocation site for GVN and LICM,
+     the way `malloc` is): all 46 programs unchanged. nativegen already keeps
+     per-allocation-site epochs, so the loops that matter hold their data
+     pointer in a register already.
+   - Struct copy elision: the benchmark IR has no `llvm.memcpy` in a user
+     function (one in the panic and print runtime only), so there is
+     nothing to elide.
+     Against the LLVM backend, native is slower on 15_matrix_mult (2.3x),
+     10_pi_leibniz, 27_edit_distance and a dozen other loops, but the IR that
+     LLVM gets carries none of these facts either, so the gap is vectorization
+     and unrolling, not missing Salam facts. The compiler self-compile under
+     callgrind was not run (hours per run). The ideas can be revisited when a
+     benchmark shows a loop that still reloads or checks.
 6. Block merging and jump threading, which turns short-circuit `and`/`or`
    chains into direct branches. A block that only compares a phi with a
    constant and branches is bypassed by every predecessor that feeds the phi
@@ -1376,7 +1535,7 @@ ret end` at the top of a recursive AST walk) tests that parameter before
 - `SALAM_NG_DUMP=main salam build app.salam --backend=native` prints the
   optimized IR of `main`. Function names are the mangled ones you see in the
   listing, and a comma-separated list dumps several functions.
-- `SALAM_NG_OFF=gvn,ifc,slp,thread,inline,sroa,tailrec,selfinl,unroll,licm,unswitch,lle,dbits,idiom,rvec,iss,runroll,widen,sink,lhoist,mlp,ipcp,belady,aload,lsr,lcse,range,split,mmchain,inl1,afwd,lpro,lsf,scse,lpre,dtest,fch,p2div,aggbonus,rot,bitsimp,xsplit,lreas,swtab,allocep,dse,sxadd,rmw,mtie,usim,inlunr,chain,selhoist,mpre,dloop,lvec,vnarrow,shoist,asplit,pst,sfld,isite,chst,fastx,sscale,ccse,kstr,nowr,crng,jload,mxun,gbase,bcmp,mreas,dcse,aggres,tiny,kbr,paddr,izero,istore,stfwd,seltie,cpref,llphi,memaddr,vshv,lvhoist,vcount,viv,loopinl,cpelim,tord,vrev,cdown,tfold,mexit,sqself,vsign,redinv,ldcmp,phix,selinc,wweb,wwdep,wwtr,tdup,padjmp,dtst,zins,ndiv,niv,cmp64,adc64,rvc,avx2,rasp,hotpath,inlnest,spromo,ypack,ysum,winv,zxcmp,cpspill,scdead,yzext,uswsel,vex3,vabs,vdemor,lvnsw,vblend,xfree,lvunr,vtail,vkpool,remat,sse41,shbudg,aggphi,spfold,uifz,mulp2,lhloc,runfdiv,eqrng,lpeel,divh,lvfi,andbr`
+- `SALAM_NG_OFF=gvn,ifc,slp,thread,inline,sroa,tailrec,selfinl,unroll,licm,unswitch,lle,dbits,idiom,rvec,iss,runroll,widen,sink,lhoist,mlp,ipcp,belady,aload,lsr,lcse,range,split,mmchain,inl1,afwd,lpro,lsf,scse,lpre,dtest,fch,p2div,aggbonus,rot,bitsimp,xsplit,lreas,swtab,allocep,dse,sxadd,rmw,mtie,usim,inlunr,chain,selhoist,mpre,dloop,lvec,vnarrow,shoist,asplit,pst,sfld,isite,chst,fastx,sscale,ccse,kstr,nowr,crng,jload,mxun,gbase,bcmp,mreas,dcse,aggres,tiny,kbr,paddr,izero,istore,stfwd,seltie,cpref,llphi,memaddr,vshv,lvhoist,vcount,viv,loopinl,cpelim,tord,vrev,cdown,tfold,mexit,sqself,vsign,redinv,ldcmp,phix,selinc,wweb,wwdep,wwtr,tdup,padjmp,dtst,zins,ndiv,niv,cmp64,adc64,rvc,avx2,rasp,hotpath,inlnest,spromo,ypack,ysum,winv,zxcmp,cpspill,scdead,yzext,uswsel,vex3,vabs,vdemor,lvnsw,vblend,xfree,lvunr,vtail,vkpool,remat,sse41,shbudg,aggphi,spfold,uifz,mulp2,lhloc,runfdiv,eqrng,lpeel,divh,lvfi,andbr,nswinf,karr,bigmul,fpneg`
   turns optimizer passes off, which is the quickest way to find the pass
   behind a wrong result. `lcse` is the load part of value numbering and
   `split` the loop live-range splitting in the allocator and `rasp` the
@@ -1588,9 +1747,9 @@ apart from the build timestamp.
 
 ## Where it stands
 
-Measured by CPU time against the LLVM backend at `-O3` on the benchmark suite,
-the native backend comes out at about 0.96x in geometric mean and is faster on
-19 of the 42 programs (among them `fib_recursive`, `fib_iterative`,
+Measured by CPU time against the LLVM backend at `-O3` on the benchmark suite
+(42 programs at the time; `benchmark/programs` has 46 now), the native backend
+comes out at about 0.96x in geometric mean and is faster on 19 of them (among them `fib_recursive`, `fib_iterative`,
 `lcg_random`, `dot_product`, `caesar_cipher`, `counting_sort`,
 `game_of_life` and `knapsack_01`). Counted in executed instructions, which is
 steadier than wall time on a loaded machine, the geometric mean is 0.95x. The
@@ -1600,32 +1759,20 @@ built with the native backend runs within a few percent of one built with
 LLVM on a full self-compile, while the native build itself is several times
 faster than the LLVM path.
 
-Library code is further behind. Counted with callgrind, the image tests
-`apps/image_rtl_card` and `apps/image_basics` run 1.08x and 1.17x the
-instructions of their LLVM builds (142.4 against 132.4 million, 553.5
-against 471.4 million; 143.5 and 555.4 million before the fuller slot
-hoisting, before the constant-pool splats and
-rematerialization 144.9 and 557.3 million, before the AVX2 blends, `xmm14` and the vector loop
-unrolling they were 145.6 and 558.6 million, before the 256-bit widening, per-filter unswitching
-and vector `abs` they were 152.3 and 570.3 million, 1.15x and 1.21x, before
-the narrow byte and 16-bit lanes 163.3 and 587.2 million, 1.23x and 1.25x,
-and before `winv`, `zxcmp`, `cpspill` and `scdead` 174.6 and 608.0 million,
-1.32x and 1.29x). With `--cpu=x86-64-v3` the two take 115.8 and 514.9
-million against LLVM's 101.9 and 415.0, 1.14x and 1.24x (116.0 and 515.2
-million before the fuller slot hoisting, 116.3 and 515.7
-million before the constant-pool splats and rematerialization, 116.4 and
-518.1 million before the 128-bit tail step, 119.7 and 523.3
-million before the blends, `xmm14` and the unrolling, 151.6 and 569.0
-million, 1.49x and 1.37x, before the 256-bit widening). On `image_rtl_card`, `EncodePNG` and
-`RawDeflate` now run 89.3 million instructions against 97.4 million for
-LLVM's `Encode`, which inlines both, and 62.7 million against 67.5 million
-with AVX2 (90.5 and 62.9 million before the fuller slot hoisting, 91.8 and 63.2 million before the rematerialization), where the filter scoring loop
-with its five `int` sums runs eight lanes in both builds. What
-is left is mostly not spilling: LLVM inlines `DrawLine` into a constant
-horizontal span and unswitches the alpha test that keeps native `DrawLine`'s loop at full
-register pressure (about 8 million), and in `image_basics` it inlines
-`_vp8_quant` with constant arguments, peels the DC coefficient and hoists
-the reciprocal division out of the loop.
+Library code is now level with LLVM. Signed arithmetic wraps in Salam, so
+llvmgen emits no `nsw` flags, and for a while that left native without the
+facts its loop passes need; `ng_nsw.salam` infers them again (see
+"Optimizations"). Counted with callgrind on release builds (December 2026),
+the image tests `apps/image_basics` and `apps/image_rtl_card` run 544.2 and
+158.7 million instructions with the native backend against 541.5 and 156.6
+million with LLVM, 1.005x and 1.014x. Before the inference they took 737 and
+259 million. What is left is mostly not spilling: LLVM inlines `DrawLine`
+into a constant horizontal span and unswitches the alpha test that keeps native
+`DrawLine`'s loop at full register pressure, and in `image_basics` it inlines
+`_vp8_quant` with constant arguments, peels the DC coefficient and hoists the
+reciprocal division out of the loop. The numbers below, for `x86-64-v2` and
+`x86-64-v3` and for the individual loops, were taken before the inference
+and show the relative effect of each level, not today's totals.
 
 With `--cpu=x86-64-v2` the two take 130.7 and 534.7 million instructions
 against 143.6 and 555.4 at the default level (135.6 and 542.4 with
@@ -1666,6 +1813,12 @@ Not there yet:
   stack by frame pointer only.
 - The loop and SLP vectorizers run on x86-64 and AArch64 (SLP also on
   i686); armhf and RISC-V baselines have no vector unit to use.
+- The IR still travels as text from llvmgen (through the `irb` builder) to
+  nativegen, which lexes it again. A second sink that hands instruction
+  records over without printing is planned
+  ([design/SALAM_IR.md](design/SALAM_IR.md)).
+- The package object cache covers x86-64 Linux development builds only;
+  release, `-g`, other hosts and native page apps compile the whole program.
 - The loop vectorizer needs a loop body that if-conversion can turn into
   one block (a load inside one arm of a branch keeps it scalar) and
   unit-stride accesses (counting up, or down by one through a second
@@ -1686,3 +1839,101 @@ Not there yet:
   target itself (static musl, glibc PIE, Windows PE), so a native build needs
   no outside tool beyond the C runtime files. It keeps `.debug_*` sections
   and writes `.eh_frame_hdr`.
+
+## Constant tables in locals
+
+A local array of integer constants that is read through a variable index
+(`t := [...]; ret t[i]`) used to be built on the stack at every call: a zero
+fill and one store per element (`_ac_luma_values` in `std/image/jpeg.salam`,
+162 stores per call). `const_arrays` (`ng_karr.salam`, `SALAM_NG_OFF=karr`)
+moves such an array to read-only data when its only uses are one aggregate
+store of constants in the alloca's block and address computations feeding
+plain loads; the array must be 32 to 4096 bytes and have at least one
+non-constant index. With callgrind, `image_jpeg_save` runs 1,052,803
+instructions before and 724,298 after (LLVM -O3: 839,730), and the two table
+functions (112,752 each before) drop out of the profile. Test: `tests/en/general/const_array_table`.
+
+## Wide ranges through multiplies
+
+`val_range` used to give up on any range beyond 2^40 and only followed
+`add`, `sub` and `mul` that already carried `nsw`. A linear congruential step
+`x = (x * 1103515245 + 12345) % 2147483648` therefore never proved `x`
+non-negative: the `nsw` flag needs the range of `x`, and the range of `x`
+needs the flag. `val_range` now follows 32-bit and 64-bit `add`, `sub` and
+`mul` without the flag when it can show the result fits the type (operands of
+a `mul` non-negative and below 2^31, results below 2^62), and keeps results
+up to 2^62. `srem` of a value known to be non-negative then takes the unsigned
+magic number, a power-of-two `srem` becomes an `and`, and the loop-carried
+`x` gets a range through `phi_range`. The depth limit for the walk goes from 6
+to 12 so two chained steps are followed. Switch: `SALAM_NG_OFF=bigmul`. Test:
+`tests/en/general/range_wide_mul`.
+
+Callgrind instruction counts, native `--release` (LLVM -O3 in brackets):
+`07_pow_mod` 5,290,463 to 3,355,473 (3,507,335), `14_lcg_random` 95.1M to
+47.6M (72.7M), `20_monte_carlo_pi` 145.1M to 105.1M (105.2M),
+`23_caesar_cipher` 111.1M to 54.1M (78.2M), `05_sum_mod` 39.1M to 27.1M,
+`29_dot_product` 237.6M to 185.1M, `34_counting_sort` 212.5M to 157.5M,
+`31_binary_search_stress` 1365M to 1320M. The other benchmarks move by under
+2%, and all outputs are identical. Native over LLVM -O3 instruction count
+geometric mean over 44 programs: 1.028 before, 0.956 after.
+
+## Measured and left alone
+
+- `27_edit_distance` reads 1.28 of LLVM only because the copy loop
+  `prev.Set(j, cur.Get(j))` becomes a `memcpy` of 16 KB, which glibc runs as
+  `rep movsb` and callgrind counts per byte (32 million of the 94 million
+  instructions). The loop body outside that call is 62 million against LLVM's
+  74 million in total.
+
+## Negation through division, multiplication and add
+
+`fp_neg_fold` (`ng_fpneg.salam`, `SALAM_NG_OFF=fpneg`) removes `fneg` where
+IEEE arithmetic makes that exact: `x + (-y)` is `x - y`, `x - (-y)` is
+`x + y`, `(-a) / b` and `a * (-b)` are `-(a / b)` and `-(a * b)`, which is
+absorbed into the add or subtract that consumes the single-use result, and
+`-(-x)` is `x`. After the loop is unrolled, the alternating sign of
+`sum += sign / den; sign = -sign` becomes loop invariant. `10_pi_leibniz`
+goes from 20,395,589 to 14,395,457 instructions (LLVM -O3: 13,977,329). The
+other 43 benchmarks do not change. Test: `tests/en/general/fp_neg_fold`.
+
+Tried and dropped: not recording the `rax` register hint on the dividend of a
+division when the value is used after it (`SALAM_NG_OFF=divhint` in the
+experiment). `06_gcd_sum` stayed at 55,450,197 and `28_prime_factorization` at
+9,704,814,728, because the hint that moves `total` into `rax` in
+`28_prime_factorization` comes from the return value, not from the division.
+`nndom` is not in the tree, so it could not be retried.
+
+## Remaining gaps, measured 2026-12-06 and left alone
+
+Callgrind instruction counts, native `--release` against LLVM -O3, after
+`karr`, `bigmul` and `fpneg`. Geometric mean over 44 benchmark programs:
+0.948.
+
+- Constant-argument specialization. `_vp8_pred` is 7.9 million of
+  543.6 million instructions in `image_basics` (1.5%); `_vp8_sse_rect` and
+  `_vp8_store` do not reach 1% of any profile; `DrawLine` is 15.0 million of
+  158.7 million in `image_rtl_card`, which runs at 1.01 of LLVM (158.7 against
+  156.6 million). The most a clone per constant call site could win is 1 to 3%
+  on two tests, so no clone pass was written. `_fdct8x8` is called with
+  variable arguments.
+- SLP without a store seed (`LerpColor`, `_vp8_store`): neither function shows
+  in the `image_basics` or `image_rtl_card` profile above 1%, so there is
+  nothing to measure a gain against.
+- `41_matrix_stdlib_smallops` (1.18): the 4x4 matrices live in stack structs
+  whose `rows` and `cols` are reloaded after every `f64` store, because the
+  stores may alias the struct (its address is passed to `_matmul_into`). LLVM
+  proves they do not and folds every 4x4 loop. The fix is alias information
+  (fresh allocation results against a stack slot), which belongs to the facts
+  work and not to an isel pass.
+- `10_pi_leibniz`, `27_edit_distance`, `06_gcd_sum` and
+  `28_prime_factorization` (1.03, 1.28, 1.17, 1.17): the first two are
+  explained above (`fpneg`, and callgrind counting `rep movsb` per byte). The
+  last two lose two register copies per iteration on the loop-carried value
+  that the return value hints into `rax`; the division-site hint change did
+  not move them.
+- x86-64-v3 shapes: `image_basics` takes 496.0 million at `--cpu=x86-64-v3`
+  against 429.9 million for LLVM (1.15), and 543.6 against 505.7 at the
+  default level (1.08). Turning `lvec` off costs 169 million, `avx2` 19
+  million, `slp` and `lvnsw` nothing, so the vector passes still fire; the gap
+  is in scalar code (`RawDeflate` match loop, `ResizeBilinearFilter`), not in a
+  regressed loop shape.

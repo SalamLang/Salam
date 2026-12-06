@@ -562,6 +562,55 @@ func node_is_f32(a &: at.Ast, n: int): bool:
     ret false
 end
 
+func int_ovf(op: int, rt: int, x: i64, y: i64): bool:
+    if int_ty_is_unsigned(rt) or rt >= ITY_I128 or co.NoOvf():
+        ret false
+    end
+    bits := int_ty_bits(rt)
+    ux := x as u64
+    uy := y as u64
+    negone := (0 as i64) - (1 as i64)
+    if bits < 64:
+        mut w := x
+        if op == tok.TK_PLUS:
+            w = x + y
+        else op == tok.TK_MINUS:
+            w = x - y
+        else op == tok.TK_STAR:
+            w = x * y
+        else op == tok.TK_SLASH or op == tok.TK_PERCENT:
+            w = (y == negone) ? (0 as i64) - x : x
+        end
+        ret int_ty_wrap(rt, w) != w
+    end
+    imin := (0x8000000000000000 as u64) as i64
+    if op == tok.TK_PLUS:
+        r := (ux + uy) as i64
+        ret ((x ^ r) & (y ^ r)) < (0 as i64)
+    end
+    if op == tok.TK_MINUS:
+        r2 := (ux - uy) as i64
+        ret ((x ^ y) & (x ^ r2)) < (0 as i64)
+    end
+    if op == tok.TK_STAR:
+        if x == (0 as i64) or y == (0 as i64):
+            ret false
+        end
+        if x == negone:
+            ret y == imin
+        end
+        if y == negone:
+            ret x == imin
+        end
+        r3 := (ux * uy) as i64
+        ret r3 / x != y
+    end
+    if op == tok.TK_SLASH or op == tok.TK_PERCENT:
+        ret x == imin and y == negone
+    end
+    ret false
+end
+
 func arith(ip &: Interp, a &: at.Ast, n: int, op: int, x0: Value, y0: Value): Value:
     mut x := x0
     mut y := y0
@@ -603,6 +652,11 @@ func arith(ip &: Interp, a &: at.Ast, n: int, op: int, x0: Value, y0: Value): Va
         shmask := (bits - 1) as u64
         negone := (0 as i64) - (1 as i64)
         imin := (0x8000000000000000 as u64) as i64
+        if n != 0 and (op == tok.TK_PLUS or op == tok.TK_MINUS or op == tok.TK_STAR) and
+            int_ovf(op, rt, xi, yi):
+            rt_error(ip, a, n, i18.Tr("signed integer overflow"))
+            ret val_null()
+        end
         if op == tok.TK_PLUS:
             ret val_int_ty((ux + uy) as i64, rt)
         end
@@ -620,6 +674,10 @@ func arith(ip &: Interp, a &: at.Ast, n: int, op: int, x0: Value, y0: Value): Va
             if uns:
                 ret val_int_ty((ux / uy) as i64, rt)
             end
+            if n != 0 and int_ovf(op, rt, xi, yi):
+                rt_error(ip, a, n, i18.Tr("signed integer overflow"))
+                ret val_null()
+            end
             if xi == imin and yi == negone:
                 ret val_int_ty(imin, rt)
             end
@@ -632,6 +690,10 @@ func arith(ip &: Interp, a &: at.Ast, n: int, op: int, x0: Value, y0: Value): Va
             end
             if uns:
                 ret val_int_ty((ux % uy) as i64, rt)
+            end
+            if n != 0 and int_ovf(op, rt, xi, yi):
+                rt_error(ip, a, n, i18.Tr("signed integer overflow"))
+                ret val_null()
             end
             if xi == imin and yi == negone:
                 ret val_int_ty(0 as i64, rt)

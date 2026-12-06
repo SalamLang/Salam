@@ -229,7 +229,8 @@ builds; most are always on, a few are opt-in with `salam check --lint=NAME`.
   lambda (or another lambda) also uses, so the write only changes the lambda's
   own copy. A lambda that is the only user of its state is not reported. Keep
   shared state in a one-element `Vector`, behind a pointer, or return the new
-  value.
+  value. When the lambda only assigns the variable and never reads it, the
+  write is lost for certain and it is error **E348**.
 - **Opt-in checks** are named with `salam check --lint=NAME[,NAME]` or
   `lint-NAME = true` under `[build]` in `salam.toml`. `all` turns on every one.
   `--lint=no-fallthrough` is still accepted and does nothing: the rule it
@@ -255,8 +256,9 @@ builds; most are always on, a few are opt-in with `salam check --lint=NAME`.
   global directly and has no lock or atomic call. A read or an update on
   another task can see a stale value: guard the write with a mutex, use an
   atomic add, or give each task its own result and combine them after
-  `pool.GoWait()`. It is conservative and only looks at the started
-  function's own body.
+  `pool.GoWait()`. It is conservative: it follows plain calls to functions of
+  the same file up to three levels deep, and stays quiet when anything on the
+  way takes a lock, calls an atomic function or uses a channel or `sync` call.
 - **`this-readonly`** (opt-in, W337): a method that changes `this` without
   being `mut func`, in a struct that has no `mut func` yet. Declare it
   `mut func` so callers see that it changes the value; once one method is
@@ -407,9 +409,16 @@ end
 
 - **Named arguments.** After the positional ones, arguments may be written
   `name = value` in any order: `area(h = 5.0)`, `box.Move(dy = 2, dx = 1)`,
-  `pkg.Draw(10, color = 3)`. A named argument may skip a parameter that has a
-  literal default (`1`, `-2.5`, `"x"`, `true`); a default that is not a literal
-  must be passed too. Errors: E330 no parameter of that name, E331 the same
+  `pkg.Draw(10, color = 3)`, and a lambda held in an immutable variable
+  (`area := (w: int, h: int): ... end` then `area(h = 3, w = 4)`) takes its
+  names from the lambda. A parameter or field of a `func` type has no names,
+  so naming an argument there stays E334. A named argument may skip a parameter whose default
+  is made of literals (`1`, `-2.5`, `"x"`, `true`, `2 * 3`); a default that uses
+  a name must be passed too. Calls through an interface value take the names
+  from the interface declaration, and overloads are told apart by the names
+  given (the candidates must accept every name and leave no required parameter
+  unfilled). The intrinsic methods of `str`, `Vector` and `HashMap` have no
+  declared names, so naming an argument there is E334. Errors: E330 no parameter of that name, E331 the same
   argument twice (by position and by name or twice by name), E332 more
   positional arguments than parameters, E333 a positional argument after a
   named one, E334 not a call of a `func` or method (function values, builtins,
@@ -461,9 +470,13 @@ end
     `apply((x): ret x * 2 end, 3)` works when `apply` takes a `func (int) int`;
     for a generic function the earlier arguments decide (`map(v, (x): ret x * 2 end)`
     with `v: Vector<int>`). It works for a call argument of a function, a package
-    function, a method of a local value, or a function-typed variable, and only
-    when every parameter is left out (`(a, b)`); anywhere else write `(x: int)`.
-    Where nothing fixes the type, the error names the parameter (E001).
+    function, a method of a local value, or a function-typed variable. Typed and
+    untyped parameters may be mixed, `(a, b: int)`, when the callee fixes the
+    untyped ones. The same holds for a struct literal field of a `func` type
+    (`Op { f = (a, b): ret a + b end }`), the right side of an assignment to a
+    `func`-typed variable or field, and a `ret` in a function whose result is a
+    `func` type. A `x := (a): ... end` has no expected type, so write `(a: int)`
+    there. Where nothing fixes the type, the error names the parameter (E001).
   - **A bare named function decays to its address**, typed `i64` - the slot
     C-style callback registries take (e.g. the `net.router` router):
     `router.Get(r, "/", home)`. For a `void*` slot, or to cast to a typed C
@@ -631,7 +644,8 @@ surrogate (`\uD800`) or a value above `\U0010FFFF` is E260 too, and so is a
 `\u` escape above 7F in a one-byte `'c'` literal (write `u"\u0645"`).
 `\e` is the ESC byte (27), as in `"\e[1mbold\e[0m"`, and `\u{...}` takes one to
 six hex digits and a closing brace (`"\u{1F600}"`, `"\u{41}"`); both work in
-strings, `\e` in char literals too, `\u{...}` only in strings.
+strings, `\e` in char literals too, and `\u{...}` in a char literal only up to
+`\u{7F}` (a larger value is E260: write `u"\u{...}"`).
 
 **Interpolation in strings.** A `"..."` string (and a Persian `«...»` string)
 takes `${{ expr }}` holes with the same rules as a text block: any expression,
@@ -640,8 +654,10 @@ free spaces inside the braces, `str`, numbers, `bool` and `char` convert like
 `+` chain, so `"n=${{n}}"` means `"n=" + (n)`. `$${{` writes the characters
 `${{`; a lone `$`, `{{`, `}}` or `${x}` is plain text. A hole must close on the
 line it opens, and strings inside a hole may hold quotes (`"x=${{ f("a") }}"`).
-`"""` strings, backtick strings and `u"..."` do not interpolate. Before this
-change a string holding `${{` was plain text: write `$${{` to keep it literal.
+`"""` strings interpolate the same way (newlines and indentation are kept as
+written; a hole still closes on its own line). Backtick strings (raw means raw)
+and `u"..."` do not interpolate. Before this change a string holding `${{` was
+plain text: write `$${{` to keep it literal.
 `std/` and `compiler/` can use it only once a released seed understands it.
 
 **Prefer backtick strings for any text containing literal `"`**: JSON blobs,
@@ -1019,7 +1035,8 @@ data needs at least two members, and members cannot also have `= value`.
 `value.name()` gives the member's name and `Enum.Count()` the number of members.
 A `match` on an integer, `char` or `str` cannot list every value: without an
 `else` arm a value that matches nothing aborts the program at run time, so the
-compiler warns `W342` and offers to add `else: end` to a statement `match`.
+compiler reports error `E342`; `salam check --fix` adds `else: end` to a statement
+`match`, and an expression `match` needs an `else` arm with a value you choose.
 
 ```salam
 enum Shape:
@@ -1081,16 +1098,19 @@ it would run conditionally or repeatedly: the right side of `and`/`or`, a
 arm (E156; store the value first). `func main throw:` prints
 `error: <message>` to stderr and exits 1. `continue` cannot leave a `try:`
 block yet; `break` can. Methods and interface methods may be `throw`;
-lambdas and `extern` functions cannot. `E237` the removed spelling `throws` (write `throw`), `E155` unmarked throwing call, `E156`
+`extern` functions cannot. Lambdas can: `(n: int) throw: ... end` (after the parameters, like `func f throw:`), with `throw`/`try` inside; the type is `func (int) int throw`, calling one needs `try` or a `try:` block (E155), a plain lambda passes where a `throw` function type is expected but not the reverse (E012), and a lambda passed to a `func (...) T throw` parameter needs no marker. A `throw` before the first `ret` of an unhinted lambda is fine. `E237` the removed spelling `throws` (write `throw`), `E155` unmarked throwing call, `E156`
 `try` in a spot that runs conditionally or repeatedly, `E157` `throw` outside a
 `throw` function or a `try:` block, `E142` `try` with nothing that can throw.
 (E139 to E141 are ownership errors: use after free, double free, returning a
 value the function's own `defer` frees. The same mistakes on only some paths
 are E256 and E257, a pointer or copy kept across a call that may grow its
 Vector or HashMap is E258, and a container used after it was handed to another
-name is E259; take `.Copy()` where both names are needed.
-`--ownership=off|on|warn|error`, error by default; `warn` turns E256 to E259
-back into W142, W143, W144 and W163. See `docs/design/OWNERSHIP.md`.)
+name is E259; take `.Copy()` where both names are needed, or use the value
+before handing it over. A new `str` handed on, or a value captured by a lambda
+that escapes, is the same move (W163 by default for now), and a move on only
+some paths is W346; an explicit `--ownership=error` makes both errors (E259,
+E347). `--ownership=off|on|warn|error`, error by default; `warn` turns E256 to
+E259 back into W142, W143, W144 and W163. See `docs/design/OWNERSHIP.md`.)
 
 **Generic enums and `?`:** an enum with data may take type
 parameters (`enum Maybe<T>: Some(v: T), Nothing end`). A generic member is
@@ -1242,6 +1262,15 @@ when you want them explicit. The explicit form needs the `<` to touch the name a
 first type to look like a type (a primitive name, a container, or a capitalised name);
 otherwise `f<a>(b)` stays a comparison.
 
+**Getting the concrete type back from a `dyn`:** match on it with type patterns,
+`match a:` then `Dog d:` ... `end`, `Cat c:` ... `end`, `else:` ... `end` (each arm names
+one concrete struct and a variable that holds a copy of it; no guards, no `else` needed, and
+it is a statement, not an expression), or write the checked cast `a as Dog`, which stops the
+program with a message when the value holds another type. Every vtable carries a type id,
+so the test costs one load and a compare, and code that never downcasts pays only 8 bytes
+per vtable. Only structs can be downcast targets (not `impl ... on int`), and the target must
+implement the interface. This works on every backend (native, LLVM, C, vm, tree, JS).
+
 **`dyn` fields:** a struct field can hold any implementation, e.g.
 `pub shape: dyn Shape = Square {}`. Storing a value copies it into a box, so
 changing the original afterwards does not reach the field. Copying the
@@ -1259,8 +1288,8 @@ another package `deep_copy()` refuses, so give the struct its own
 call on a parameter whose type is a type parameter (or on the element of a
 `Vector<T>` parameter) is checked against the bound: a method the bound does
 not declare is E017, and a method called on a parameter with no bound at all is
-warning W341 (it only works for the types that happen to have it; declare
-`<T: Interface>`). Other uses of `T` are still checked when an instance is made.
+error E341 (an unbounded `T` has no methods; declare an interface with the
+method and write `<T: Interface>`). Other uses of `T` are still checked when an instance is made.
 
 **One interface can `use` another** - the same keyword structs embed with
 (Persian `شامل`). The base's methods, defaults included, become part of the
@@ -1373,6 +1402,7 @@ not the libraries.
   `aws.S3GetBytes`, `Message.data`).
 - Overflow helpers in `math` (no optional types): `CheckedAdd(a, b, out)` returns `false` instead of overflowing and sets `out` only when the result fits (`CheckedSub`, `CheckedMul` likewise); `WrappingAdd/Sub/Mul` wrap; `SaturatingAdd/Sub/Mul` clamp to the `i64` range.
 - A runtime panic in a development build names the place: `salam: array index 5 out of bounds [0,3) at main.salam:7`, `runtime error: division by zero at main.salam:4`, `salam panic: Vector.pop: empty at main.salam:6`, `salam panic: no match arm matched at main.salam:5`. The path is relative to the folder you run in. A `--release` build keeps the short messages.
+- Signed integer overflow traps in a development build: `+ - *`, unary `-`, `++ --`, the compound assignments, and `/ %` of the minimum value by -1 on `i8 i16 i32 i64` (and `size`) stop the program with `runtime error: signed integer overflow in addition at main.salam:4` (also subtraction, multiplication, negation, division, modulo; exit code 1). Unsigned types and explicit casts (`x as i32`) keep wrapping, so hashes and generators use `u32`/`u64` or `math.WrappingAdd/Sub/Mul`; `math.CheckedAdd/Sub/Mul` and `Saturating*` test or clamp. A `--release` build emits no checks and wraps. The C, LLVM, native, vm and tree backends trap; the JS backend still wraps.
 - Almost nothing panics. Failure is an empty string, `0`, `-1`, `false`, an
   empty vector, a `0x0` matrix or an `err &:` out-parameter, so check the
   result: a missing file, an unknown JSON key and a server that refused a
@@ -3353,6 +3383,9 @@ salam remove github.com/owner/repo
 salam deps                                  # after a clone: download what salam.lock lists, verify sums
 salam deps sums                             # module@version sum lines for registry/sums.txt
 salam deps audit                            # re-check the lock against disk and the registry list; exit 1 on a problem
+salam deps keygen alice --key=alice.key     # make a publisher signing key, print its registry entry
+salam deps sign github.com/alice/t@v1.0.0 --key=alice.key   # print the registry/sigs.txt line
+salam add pkg --require-signatures          # unsigned packages become errors (or [build] require-signatures = true)
 salam search words                          # std library + registry/index.toml
 salam test                                  # runs every *_test.salam and *.test.salam (parallel)
 salam test --bench                          # runs bench_ functions (Persian: محک) and prints ns/op

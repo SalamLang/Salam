@@ -155,6 +155,8 @@ exists, so a subgroup is not mistaken for a folder.
 | `salam deps clean`                      | empty the download cache                                                                    |
 | `salam deps sums`                       | print `module@version sum` lines for `registry/sums.txt`                                    |
 | `salam deps audit`                      | check every locked package without changing anything; exit 1 on a mismatch                  |
+| `salam deps keygen <name> [--key=FILE]` | make a signing key for a publisher and print its registry entry                             |
+| `salam deps sign <pkg>@<v> --key=FILE`  | sign a release and print the line for `registry/sigs.txt`                                   |
 | `salam install <pkg>[/cmd][@v]`         | build that program's `main.salam` into `~/.salam/bin`                                       |
 | `salam install`                         | the same for the project you are in                                                         |
 | `salam uninstall [name]`                | remove an installed program; with no name, list them                                        |
@@ -178,7 +180,8 @@ exists, so a subgroup is not mistaken for a folder.
 | `SALAM_BIN`                   | where `salam install` puts programs                                     |
 | `SALAM_NO_GIT=1`              | download GitHub packages as tar.gz even when Git is installed           |
 | `SALAM_SUMDB`                 | the published checksum list (a file or URL; `off` to skip)              |
-| `SALAM_REGISTRY`              | a registry file or URL for `salam search`                               |
+| `SALAM_REGISTRY`              | a registry file or URL for `salam search` and the publisher keys        |
+| `SALAM_SIGDB`                 | the published signature list (a file or URL; `off` to skip)             |
 | `SALAM_NATIVE=source\|system` | build C libraries from source, or always use the system copy            |
 | `GITHUB_TOKEN` / `GH_TOKEN`   | raises GitHub's API rate limit for tag listing                          |
 | `GITLAB_TOKEN`                | sent to gitlab.com without Git, for private projects and the rate limit |
@@ -210,6 +213,48 @@ package, and changes nothing:
 - the lock has a `sum` and a `commit` (a missing one is a warning).
 
 The exit code is 1 when there is at least one problem, so it can run in CI
-after `salam deps`. It does not check signatures: Salam packages are plain Git
-tags, and nothing verifies a tag signature or a publisher identity yet. The
-trust anchors are the published checksum list and the first download.
+after `salam deps`. It also reports who signed each package and whether that
+signer is trusted (see below).
+
+## Signatures and publishers
+
+A package is a plain Git tag, so by itself nothing says who published it. A
+publisher can sign a release with an Ed25519 key:
+
+1. `salam deps keygen alice --key=alice.key` writes the private key (mode 0600,
+   never printed, never overwritten) and prints a `[[publisher]]` block with the
+   public key and the module prefixes the publisher may sign. It goes into
+   `registry/index.toml` by pull request.
+2. After tagging, `salam deps sign github.com/alice/tool@v1.2.0 --key=alice.key`
+   downloads that tag, signs `module`, `version`, `commit` and the tree `sum`
+   (the same sum `salam.lock` records) and prints a line
+   `module@version publisher commit ed25519:signature` for `registry/sigs.txt`.
+   Signing needs Git, so that the commit is known.
+
+When `salam add`, `salam update` or `salam deps` has a package, it looks the
+signature up in `registry/sigs.txt` (fetched once a day like `sums.txt`;
+`SALAM_SIGDB`), finds the publisher in `registry/index.toml`, checks that the
+publisher may sign that module, and verifies the signature against the files it
+downloaded. The result is written to `salam.lock` as `signer`, `signer_key`,
+`signature` and `signed_commit`, so later checks work offline from the lock
+and the cached tree.
+
+- A signature that does not verify (changed files, another key, a publisher
+  who is not listed or not allowed for that module, another commit) is an
+  error. So is a registry key that differs from the one the lock recorded;
+  after checking why, `salam update` accepts the new one.
+- A package with no signature is a warning: `warning: <pkg> <version> is not
+signed`. With `--require-signatures` (on `add`, `update`, `deps`, `install`)
+  or `require-signatures = true` under `[build]` in `salam.toml`, it is an
+  error, and `salam deps audit` counts it as a problem.
+- `salam deps audit` prints the signer and whether the registry lists the key
+  (`trusted`) or only `salam.lock` pins it (a warning).
+
+What this does not cover: there is no key revocation (a leaked key stays valid
+until its `[[publisher]]` entry is removed by a pull request, and old
+signatures made with it keep verifying), no transparency log (nothing proves
+the registry showed everyone the same keys and signatures), and no expiry or
+rotation history. A signature proves that the holder of a registry-listed key
+approved those exact files; it does not say the code is safe. A package whose
+signature was never published, or a registry that is unreachable with an empty
+lock, falls back to the unsigned case.

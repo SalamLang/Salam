@@ -85,6 +85,12 @@ A named slot is `slot: name = "actions" end` (Persian
 `جایگاه: نام = "کنش" پایان`) and the use site fills it with
 `slot = "actions"` (`جایگاه = "کنش"`) on an element. It is expanded at compile
 time like a component, so no runtime cost and the same on both targets.
+A slot the use site does not fill renders its fallback children, or nothing,
+wherever it sits, inside `if` and `each` too.
+
+Because a component is expanded where it is used, it cannot use itself,
+directly or through other components (E430). Draw a tree as a flat list with a
+depth on each row.
 
 `style` parameter: `style = [padding = 4, color = red]` is not added. A
 widget exposes the few attributes it allows (`width`, `grow`, `margin`);
@@ -149,6 +155,7 @@ become typed:
 | code | kind | message |
 | --- | --- | --- |
 | E232 | error | `component 'Hidden' is private to 'parts.salam'; it cannot be used from another file` (hint: `mark it 'pub' where it is defined: 'pub component Hidden'`) |
+| E430 | error | `component 'Tree' includes itself` (hint: names the chain, `Tree > Tree`) |
 | W184 | warning | `component 'Button' hides the standard component of the same name` |
 | E111 | error | `unknown layout element 'content'` (`content:` used outside a component) |
 | E114 | error | `duplicate slot placeholder 'default' in component` |

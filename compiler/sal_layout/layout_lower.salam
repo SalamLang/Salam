@@ -51,6 +51,9 @@ struct LoSlot:
     pub prop: int = 0
     pub state: int = 0
     pub req: bool = false
+    pub bound_cond: bool = false
+    pub hollow_body: bool = false
+    pub hollow_else: bool = false
 end
 
 struct LoLower:
@@ -635,7 +638,8 @@ func lo_walk(lw &: LoLower, a &: at.Ast, container: int, el: int, ei: int):
                 kind = SL_EACH,
                 expr = n.a,
                 item = n.name,
-                key = n.c
+                key = n.c,
+                hollow_body = lo_hollow(a, n.b)
             }
             mark := lo_add_slot(lw, a, cid, sl)
             mut nn := at.Get(a, cid)
@@ -656,6 +660,19 @@ func lo_walk(lw &: LoLower, a &: at.Ast, container: int, el: int, ei: int):
     end
 end
 
+func lo_hollow(a &: at.Ast, nid: int): bool:
+    ret nid != 0 and at.KindOf(a, nid) == at.AST_BLOCK and at.Get(a, nid).synthetic
+end
+
+func lo_mark_synthetic(a &: at.Ast, nid: int):
+    if nid == 0:
+        ret
+    end
+    mut n := at.Get(a, nid)
+    n.synthetic = true
+    at.Put(a, nid, n)
+end
+
 func lo_walk_if(lw &: LoLower, a &: at.Ast, nid: int, el: int, ei: int):
     n := at.Get(a, nid)
     if n.synthetic and str.Equals(n.name, "__salam_component"):
@@ -664,7 +681,13 @@ func lo_walk_if(lw &: LoLower, a &: at.Ast, nid: int, el: int, ei: int):
         end
         ret
     end
-    sl := LoSlot { kind = SL_IF, expr = n.a }
+    sl := LoSlot {
+        kind = SL_IF,
+        expr = n.a,
+        bound_cond = n.value_bool,
+        hollow_body = lo_hollow(a, n.b),
+        hollow_else = lo_hollow(a, n.c)
+    }
     mark := lo_add_slot(lw, a, nid, sl)
     mut nn := at.Get(a, nid)
     nn.a = mark
@@ -956,6 +979,27 @@ func lo_splice(lw &: LoLower, a &: at.Ast, nid: int, chunks: Vector<str>, from: 
         end
         ret nid
     end
+    if n.kind == at.AST_IF and n.a != 0 and at.KindOf(a, n.a) == at.AST_IDENTIFIER:
+        k := lo_placeholder_num(at.Get(a, n.a).name, "__salam_dyn_")
+        if k >= 0 and k < lw.slots.Len():
+            sl := lw.slots.Get(k)
+            if sl.bound_cond:
+                lo_mark_synthetic(a, nid)
+            end
+            if sl.hollow_body:
+                lo_mark_synthetic(a, n.b)
+            end
+            if sl.hollow_else:
+                lo_mark_synthetic(a, n.c)
+            end
+        end
+    end
+    if n.kind == at.AST_EACH:
+        k := lo_placeholder_num(n.name, "__salam_item_")
+        if k >= 0 and k < lw.slots.Len() and lw.slots.Get(k).hollow_body:
+            lo_mark_synthetic(a, n.b)
+        end
+    end
     mut m := at.Get(a, nid)
     m.a = lo_splice(lw, a, n.a, chunks, from)
     m.b = lo_splice(lw, a, n.b, chunks, from)
@@ -971,6 +1015,10 @@ func lo_splice(lw &: LoLower, a &: at.Ast, nid: int, chunks: Vector<str>, from: 
             m.name = sl.item
             if sl.key != 0:
                 m.c = sl.key
+            end
+            if sl.hollow_body:
+                m.name = "_"
+                m.c = 0
             end
         end
     end

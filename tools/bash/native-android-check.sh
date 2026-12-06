@@ -21,8 +21,15 @@ for root in "${ANDROID_NDK_HOME:-}" "${SALAM_ANDROID_NDK:-}"; do
     [ -n "$c" ] && CLANG=$c && break
 done
 fail=0
-for arch in aarch64 x86_64; do
-    t=$arch-linux-android$API
+for arch in aarch64 x86_64 armv7 i686; do
+    case $arch in
+    armv7) t=armv7-linux-androideabi$API ;;
+    *) t=$arch-linux-android$API ;;
+    esac
+    case $arch in
+    armv7 | i686) interp=/system/bin/linker ;;
+    *) interp=/system/bin/linker64 ;;
+    esac
     if ! "$SALAM" build hello.salam --backend=native --target="$t" --output="h-$arch" >"b-$arch.log" 2>&1; then
         cat "b-$arch.log"
         echo "FAIL: $arch build"
@@ -31,7 +38,7 @@ for arch in aarch64 x86_64; do
     fi
     hdr=$(llvm-readelf -h -l -d "h-$arch" 2>&1)
     echo "$hdr" | grep -q "Type:.*DYN" || { echo "FAIL $arch: not ET_DYN"; fail=1; }
-    echo "$hdr" | grep -q "program interpreter: /system/bin/linker64" || { echo "FAIL $arch: interpreter"; fail=1; }
+    echo "$hdr" | grep -q "program interpreter: $interp]" || { echo "FAIL $arch: interpreter, want $interp"; fail=1; }
     echo "$hdr" | grep -q "NEEDED.*libc.so" || { echo "FAIL $arch: libc.so not needed"; fail=1; }
     echo "$hdr" | grep -q "GNU_STACK" || { echo "FAIL $arch: no PT_GNU_STACK"; fail=1; }
     echo "$hdr" | grep -q "FLAGS_1.*PIE" || { echo "FAIL $arch: not marked PIE"; fail=1; }

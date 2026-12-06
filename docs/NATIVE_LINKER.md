@@ -710,6 +710,7 @@ reads whatever the LLVM backend produces, so `--linker=builtin` works with
 | `aarch64-linux-musl` | static ELF64 | bundled musl |
 | `arm-linux-musleabihf` | static ELF32 | bundled musl |
 | `aarch64-linux-android<api>`, `x86_64-linux-android<api>` | dynamic ELF64 PIE, `/system/bin/linker64` | Android NDK stubs (see below) |
+| `armv7-linux-androideabi<api>`, `i686-linux-android<api>` | dynamic ELF32 PIE, `/system/bin/linker` | Android NDK stubs (see below) |
 | `x86_64-w64-windows-gnu` | PE32+ | mingw-w64 |
 | `i686-w64-windows-gnu` | PE32 | mingw-w64 |
 | `aarch64-w64-windows-gnu` | PE32+ (ARM64) | llvm-mingw (UCRT) |
@@ -1085,34 +1086,71 @@ signature and disassembly checks.
 ## Android (bionic)
 
 `salam build --backend=native --target=aarch64-linux-android26` (or
-`x86_64-linux-android26`) links a dynamic PIE against the NDK. The NDK is
+`x86_64-linux-android26`, `armv7-linux-androideabi21`, `i686-linux-android21`)
+links a dynamic PIE against the NDK. The NDK is
 found from `--sysroot`, `SALAM_ANDROID_NDK`, `ANDROID_NDK_HOME`,
 `ANDROID_NDK_ROOT`, or the newest `ndk/` folder under `ANDROID_HOME`,
 `ANDROID_SDK_ROOT` or `~/Android/Sdk`. The API level comes from the triple
 (21 when there is none) and picks the stub libraries from
-`usr/lib/<arch>-linux-android/<api>`, so a program that uses a libc function
+`usr/lib/<arch>-linux-android/<api>` (`arm-linux-androideabi` for ARM), so a
+program that uses a libc function
 newer than that level fails to link with an undefined symbol. The link inputs
 are `crtbegin_dynamic.o`, the program, `libm.so`, `libdl.so` and `libc.so`
 (the NDK stubs), `libclang_rt.builtins-<arch>-android.a` and
-`crtend_android.o`. The interpreter is `/system/bin/linker64`; `DT_NEEDED`
+`crtend_android.o`. The interpreter is `/system/bin/linker64` for the 64-bit
+targets and `/system/bin/linker` for the 32-bit ones; `DT_NEEDED`
 lists only the libraries the program uses, and symbol versions (`LIBC`,
 `LIBC_O`) are carried over as `DT_VERNEED`. `--backend=auto` never picks the
 native backend for Android; ask for it with `--backend=native`.
 
+The data segment starts on a page of its own after the `PT_GNU_RELRO` range:
+bionic's linker rounds the end of that range up to a page and would otherwise
+make the first writable globals read-only (the program died with `SEGV_ACCERR`
+in the linker's relocation loop).
+
+32-bit targets:
+
+- armv7 (`arm-linux-androideabi`) uses the ARM backend with its soft-float
+  mode: Android's ABI passes floating-point values in core registers, so
+  `float` and `double` are handled as integers and arithmetic goes through the
+  compiler-rt routines in `libclang_rt.builtins-arm-android.a`. The code is
+  position independent (the `pic` mode of nativegen), so there are no text
+  relocations.
+- i686 code is not position independent, so the executable has text
+  relocations (`DT_TEXTREL`, text segment `RWE`). The Android 6 linker
+  accepts that and warns; newer releases refuse text relocations in
+  some situations, which is why this is only checked on API 23.
+
 Status, stated plainly:
 
-- Verified: both targets link, and the ELF structure matches what the NDK
-  clang links from the same IR (`ET_DYN`, interpreter, `DT_NEEDED libc.so`,
-  `DF_1_PIE`, `PT_GNU_STACK`, the same symbol version needs). About 40
-  programs from `tests/en` link for both targets at API 21, 24 and 26. `tools/bash/native-android-check.sh` repeats
-  the structural checks.
-- Not verified: running. There is no `/dev/kvm` here and no 64-bit Android
-  image, so no executable was ever started under bionic's linker. Treat the
-  output as unproven at runtime.
+- Verified, all four targets: they link, and the ELF structure matches what
+  the NDK clang links from the same IR (`ET_DYN`, interpreter, `DT_NEEDED
+  libc.so`, `DF_1_PIE`, `PT_GNU_STACK`, the same symbol version needs). About
+  40 programs from `tests/en` link for the 64-bit targets at API 21, 24 and 26.
+  `tools/bash/native-android-check.sh` repeats the structural checks.
+- Verified by running, i686 only: executables ran on the Android 6.0 (API 23)
+  x86 system image under the SDK emulator without KVM (`-accel off`). 576 of
+  607 programs from `tests/en` (`basics`, `features`, `data`, `general`)
+  printed their expected output. The other 31: 20 need compiler flags or a
+  different build mode and fail the same way on x86-64 Linux; 4 also fail
+  when built for `i686-linux-musl` (32-bit `usize` assumptions); 3
+  (`os_dirs`, `os_real_path`, `os_remove_all_links`) print exactly what the
+  NDK clang build of the same IR prints on that emulator, so they depend on
+  the sandbox directory; 2 (`float_int_cast_saturate`, `fmt_spec`) go through
+  compiler-rt's SSE float to integer routines, which rely on `cvttsd2si`
+  returning `0x80000000` on overflow, and the emulator's CPU returns
+  `0x7fffffff`, a difference that also breaks the NDK clang build of the same
+  program in a different column (hardware was not available to confirm).
+- Not verified: running armv7, aarch64 and x86_64. The armv7 image's
+  emulator is refused by the current emulator, the aarch64 and x86_64 images
+  are not installed, and bionic's own `libc.so` from the armv7 image cannot
+  run under `qemu-arm` here (its mutexes keep thread IDs in 16 bits and the
+  host's are larger). Treat those three as unproven at runtime; the
+  `PT_GNU_RELRO` padding above also applies to them and is the likely reason
+  the 64-bit output would have crashed too.
 - Not done: `.note.android.ident` from `crtbegin_dynamic.o` is not copied into
   a `PT_NOTE`, the x86_64 output is aligned to 4 KiB pages (aarch64 uses
-  64 KiB, which also suits 16 KiB devices), and 32-bit Android (armv7, x86) is
-  not supported.
+  64 KiB, which also suits 16 KiB devices), and i686 has text relocations.
 
 ## Static PIE
 

@@ -534,6 +534,7 @@ func lay_mk_literal(a &: at.Ast, from: int, v: LayVal): int:
     else:
         at.SetOp(a, lit, tok.TK_STRING)
         tv.kind = tok.TV_STRING
+        tv.bval = true
         tv.sval = lv_text(v)
         at.SetName(a, lit, tv.sval)
     end
@@ -853,9 +854,11 @@ func lay_item_text(cx &: LayFoldCx, a &: at.Ast, nid: int, out &: str, depth: in
     ret LF_OK
 end
 
-func lay_list_text(cx &: LayFoldCx, a &: at.Ast, vid: int, name: str, out &: str): int:
+func lay_list_text(
+    cx &: LayFoldCx, a &: at.Ast, vid: int, name: str, arr_ok: bool, out &: str
+): int:
     n := at.Get(a, vid)
-    if n.kind != at.AST_TUPLE:
+    if n.kind != at.AST_TUPLE and not (arr_ok and n.kind == at.AST_ARRAY_LIT):
         ret lay_item_text(cx, a, vid, out, 0)
     end
     mut groups := false
@@ -937,7 +940,9 @@ func lay_list_runtime(s &: Sema, a &: at.Ast, nid: int): int:
     ret 0
 end
 
-func lay_fold_list_attr(s &: Sema, a &: at.Ast, attr: int, vid: int, runtime: bool): bool:
+func lay_fold_list_attr(
+    s &: Sema, a &: at.Ast, attr: int, ai: int, vid: int, runtime: bool
+): bool:
     bad := lay_list_runtime(s, a, vid)
     if bad != 0:
         if runtime:
@@ -960,7 +965,9 @@ func lay_fold_list_attr(s &: Sema, a &: at.Ast, attr: int, vid: int, runtime: bo
     defer cx.shadow.Free()
     defer cx.used.Free()
     mut text := ""
-    rc := lay_list_text(cx, a, vid, at.Get(a, attr).name, text)
+    arr_ok := (ai >= 0 and g_lay_attrs.Get(ai).vtype == VT_CSS) or
+        ResolveStyleAttr(at.Get(a, attr).name).ok
+    rc := lay_list_text(cx, a, vid, at.Get(a, attr).name, arr_ok, text)
     repeat cx.used.Len() in ui:
         usid := lay_const_sym(s, cx.used.Get(ui))
         if usid != 0:
@@ -997,17 +1004,71 @@ func lay_fold_list_attr(s &: Sema, a &: at.Ast, attr: int, vid: int, runtime: bo
     ret true
 end
 
+func lay_str_has_top_comma(text: str): bool:
+    mut parts := lay_css_split(text, 44)
+    defer parts.Free()
+    ret parts.Len() > 1
+end
+
+func lay_comma_in_string(s &: Sema, a &: at.Ast, attr: int, shown: str, nid: int): bool:
+    if nid == 0:
+        ret false
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_LITERAL:
+        if n.value_kind == tok.TV_STRING and not n.value_bool and lay_str_has_top_comma(n.value_str):
+            serr(
+                s,
+                18,
+                span_of(a, attr),
+                co.Format1(
+                    i18.Tr(
+                        "invalid value for '%s': a comma cannot be inside a string; write each value on its own (\"a\", \"b\") or in an array [\"a\", \"b\"]"
+                    ),
+                    co.ArgStr(shown)
+                )
+            )
+            ret true
+        end
+        ret false
+    end
+    if n.kind == at.AST_TUPLE or n.kind == at.AST_ARRAY_LIT:
+        mut bad := false
+        repeat at.ChildCount(a, nid) in i:
+            if lay_comma_in_string(s, a, attr, shown, at.Child(a, nid, i)):
+                bad = true
+            end
+        end
+        ret bad
+    end
+    ret false
+end
+
+func lay_comma_in_css(s &: Sema, a &: at.Ast, attr: int, ai: int, nid: int): bool:
+    if ai < 0:
+        ret false
+    end
+    av := g_lay_attrs.Get(ai)
+    if av.vtype != VT_CSS or str.Equals(av.allowed, "font"):
+        ret false
+    end
+    ret lay_comma_in_string(s, a, attr, lay_attr_display(av.key), nid)
+end
+
 func lay_fold_attr(s &: Sema, a &: at.Ast, attr: int, ai: int, runtime: bool): bool:
     vid := at.Get(a, attr).a
     if vid == 0:
         ret true
     end
     v := at.Get(a, vid)
+    if lay_comma_in_css(s, a, attr, ai, vid):
+        ret false
+    end
     if v.kind == at.AST_LITERAL:
         ret true
     end
     if v.kind == at.AST_TUPLE or v.kind == at.AST_ARRAY_LIT:
-        ret lay_fold_list_attr(s, a, attr, vid, runtime)
+        ret lay_fold_list_attr(s, a, attr, ai, vid, runtime)
     end
     if lay_is_css_function(s, a, vid):
         if not runtime and ai >= 0 and g_lay_attrs.Get(ai).dest == LA_CONTENT and
@@ -1190,7 +1251,7 @@ pub func LayoutListText(a &: at.Ast, prog: int, vid: int, name: str): str:
     defer cx.used.Free()
     defer cx.shadow.Free()
     mut out := ""
-    if lay_list_text(cx, a, vid, name, out) != LF_OK:
+    if lay_list_text(cx, a, vid, name, false, out) != LF_OK:
         ret ""
     end
     ret out

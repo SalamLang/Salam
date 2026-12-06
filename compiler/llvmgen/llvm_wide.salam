@@ -31,146 +31,179 @@ func wide_rt(v &: Lv, s &: sm.Sema, a &: at.Ast, name: str):
     ensure_fn(v, s, a, sm.SigAt(s, sig).decl, 0, sm.SymAt(s, pk).members)
 end
 
-func wide_lo(v &: Lv, ref: str): str:
-    r := new_tmp(v)
-    irb.Cast(v.ib, r, "trunc", "i128", ref, "i64")
+func wtmp(v &: Lv): irb.Val:
+    ret irb.NewTmp(v.ib)
+end
+
+func wide_lo(v &: Lv, x: irb.Val): irb.Val:
+    r := wtmp(v)
+    irb.Cast(v.ib, r, "trunc", irb.TI128(), x, irb.TI64())
     ret r
 end
 
-func wide_hi(v &: Lv, ref: str): str:
-    sh := new_tmp(v)
-    irb.Bin(v.ib, sh, "lshr", "i128", ref, "64")
-    r := new_tmp(v)
-    irb.Cast(v.ib, r, "trunc", "i128", sh, "i64")
+func wide_hi(v &: Lv, x: irb.Val): irb.Val:
+    sh := wtmp(v)
+    irb.Bin(v.ib, sh, "lshr", irb.TI128(), x, irb.VInt(v.ib, 64))
+    r := wtmp(v)
+    irb.Cast(v.ib, r, "trunc", irb.TI128(), sh, irb.TI64())
     ret r
 end
 
-func wide_load_pair(v &: Lv, out: str, off: int): str:
-    lp := new_tmp(v)
-    irb.Gep(v.ib, lp, "i64", out, "i32 " + (off as i64))
-    lo := new_tmp(v)
-    irb.Load(v.ib, lo, "i64", lp, "")
-    hp := new_tmp(v)
-    irb.Gep(v.ib, hp, "i64", out, "i32 " + ((off + 1) as i64))
-    hi := new_tmp(v)
-    irb.Load(v.ib, hi, "i64", hp, "")
-    zl := new_tmp(v)
-    irb.Cast(v.ib, zl, "zext", "i64", lo, "i128")
-    zh := new_tmp(v)
-    irb.Cast(v.ib, zh, "zext", "i64", hi, "i128")
-    sh := new_tmp(v)
-    irb.Bin(v.ib, sh, "shl", "i128", zh, "64")
-    r := new_tmp(v)
-    irb.Bin(v.ib, r, "or", "i128", sh, zl)
+func wide_load_pair(v &: Lv, out: irb.Val, off: int): irb.Val:
+    lp := wtmp(v)
+    irb.Gep(v.ib, lp, irb.TI64(), out, "i32 " + (off as i64))
+    lo := wtmp(v)
+    irb.Load(v.ib, lo, irb.TI64(), lp, "")
+    hp := wtmp(v)
+    irb.Gep(v.ib, hp, irb.TI64(), out, "i32 " + ((off + 1) as i64))
+    hi := wtmp(v)
+    irb.Load(v.ib, hi, irb.TI64(), hp, "")
+    zl := wtmp(v)
+    irb.Cast(v.ib, zl, "zext", irb.TI64(), lo, irb.TI128())
+    zh := wtmp(v)
+    irb.Cast(v.ib, zh, "zext", irb.TI64(), hi, irb.TI128())
+    sh := wtmp(v)
+    irb.Bin(v.ib, sh, "shl", irb.TI128(), zh, irb.VInt(v.ib, 64))
+    r := wtmp(v)
+    irb.Bin(v.ib, r, "or", irb.TI128(), sh, zl)
     ret r
 end
 
 func wide_to_float(v &: Lv, s &: sm.Sema, a &: at.Ast, ref: str, sgn: bool, f32: bool): str:
     name := f32 ? "salam_w128_to_f32" : "salam_w128_to_f64"
     wide_rt(v, s, a, name)
-    lo := wide_lo(v, ref)
-    hi := wide_hi(v, ref)
-    r := new_tmp(v)
-    emit(
-        v,
-        r + " = call " + (f32 ? "float @" : "double @") + name + "(i64 " + lo + ", i64 " + hi +
-            ", i32 " + (sgn ? "1" : "0") + ")"
+    x := irb.VFrom(v.ib, ref)
+    lo := wide_lo(v, x)
+    hi := wide_hi(v, x)
+    r := wtmp(v)
+    irb.Call(
+        v.ib,
+        r,
+        f32 ? irb.TFloat() : irb.TDouble(),
+        irb.VSym(v.ib, "@" + name),
+        irb.Arg(v.ib, irb.TI64(), lo) + ", " + irb.Arg(v.ib, irb.TI64(), hi) + ", i32 " + (sgn ? "1" : "0")
     )
-    ret r
+    ret irb.ValText(v.ib, r)
 end
 
 func wide_from_float(v &: Lv, s &: sm.Sema, a &: at.Ast, ref: str, sgn: bool, f32: bool): str:
     wide_rt(v, s, a, "salam_w128_from_f64")
-    mut d := ref
+    mut d := irb.VFrom(v.ib, ref)
     if f32:
-        d = new_tmp(v)
-        irb.Cast(v.ib, d, "fpext", "float", ref, "double")
+        nd := wtmp(v)
+        irb.Cast(v.ib, nd, "fpext", irb.TFloat(), d, irb.TDouble())
+        d = nd
     end
-    out := new_tmp(v)
-    irb.Alloca(v.ib, out, "[2 x i64]", ", align 8")
-    emit(
-        v,
-        "call void @salam_w128_from_f64(double " + d + ", i32 " + (sgn ? "1" : "0") + ", ptr " +
-            out + ")"
+    out := wtmp(v)
+    irb.Alloca(v.ib, out, irb.TArray(v.ib, 2, irb.TI64()), ", align 8")
+    irb.Call(
+        v.ib,
+        irb.VNone(),
+        irb.TVoid(),
+        irb.VSym(v.ib, "@salam_w128_from_f64"),
+        irb.Arg(v.ib, irb.TDouble(), d) + ", i32 " + (sgn ? "1" : "0") + ", " + irb.Arg(v.ib, irb.TPtr(), out)
     )
-    ret wide_load_pair(v, out, 0)
+    ret irb.ValText(v.ib, wide_load_pair(v, out, 0))
 end
 
 func wide_tostr(v &: Lv, s &: sm.Sema, a &: at.Ast, ref: str, sgn: bool): str:
     wide_rt(v, s, a, "salam_w128_str")
-    lo := wide_lo(v, ref)
-    hi := wide_hi(v, ref)
-    r := new_tmp(v)
-    emit(
-        v,
-        r + " = call ptr @salam_w128_str(i64 " + lo + ", i64 " + hi + ", i32 " + (sgn ? "1" : "0") +
-            ")"
+    x := irb.VFrom(v.ib, ref)
+    lo := wide_lo(v, x)
+    hi := wide_hi(v, x)
+    r := wtmp(v)
+    irb.Call(
+        v.ib,
+        r,
+        irb.TPtr(),
+        irb.VSym(v.ib, "@salam_w128_str"),
+        irb.Arg(v.ib, irb.TI64(), lo) + ", " + irb.Arg(v.ib, irb.TI64(), hi) + ", i32 " + (sgn ? "1" : "0")
     )
-    ret r
+    ret irb.ValText(v.ib, r)
 end
 
 func wide_hash(v &: Lv, s &: sm.Sema, a &: at.Ast, ref: str): str:
     wide_rt(v, s, a, "salam_w128_hash")
-    lo := wide_lo(v, ref)
-    hi := wide_hi(v, ref)
-    r := new_tmp(v)
-    irb.Call(v.ib, r, "i64", "@salam_w128_hash", "i64 " + lo + ", i64 " + hi)
-    ret r
+    x := irb.VFrom(v.ib, ref)
+    lo := wide_lo(v, x)
+    hi := wide_hi(v, x)
+    r := wtmp(v)
+    irb.Call(
+        v.ib,
+        r,
+        irb.TI64(),
+        irb.VSym(v.ib, "@salam_w128_hash"),
+        irb.Arg(v.ib, irb.TI64(), lo) + ", " + irb.Arg(v.ib, irb.TI64(), hi)
+    )
+    ret irb.ValText(v.ib, r)
 end
 
 func wide_div_native(v &: Lv): bool:
     ret v.ptr_bits == 64 and not str.StartsWith(v.triple, "wasm")
 end
 
-func wide_divmod(v &: Lv, s &: sm.Sema, a &: at.Ast, op: int, sgn: bool, x: str, y: str): str:
+func wide_divmod(v &: Lv, s &: sm.Sema, a &: at.Ast, op: int, sgn: bool, xs: str, ys: str): str:
     is_mod := op == tok.TK_PERCENT
     wide_rt(v, s, a, "salam_w128_divmod")
+    x := irb.VFrom(v.ib, xs)
+    y := irb.VFrom(v.ib, ys)
     if not wide_div_native(v):
-        out := new_tmp(v)
-        irb.Alloca(v.ib, out, "[4 x i64]", ", align 8")
+        out := wtmp(v)
+        irb.Alloca(v.ib, out, irb.TArray(v.ib, 4, irb.TI64()), ", align 8")
         xl := wide_lo(v, x)
         xh := wide_hi(v, x)
         yl := wide_lo(v, y)
         yh := wide_hi(v, y)
         mode := (sgn ? 1 : 0) + (is_mod ? 2 : 0)
-        emit(
-            v,
-            "call void @salam_w128_divmod(i64 " + xl + ", i64 " + xh + ", i64 " + yl + ", i64 " +
-                yh + ", i32 " + (mode as i64) + ", ptr " + out + ")"
+        i64t := irb.TI64()
+        irb.Call(
+            v.ib,
+            irb.VNone(),
+            irb.TVoid(),
+            irb.VSym(v.ib, "@salam_w128_divmod"),
+            irb.Arg(v.ib, i64t, xl) + ", " + irb.Arg(v.ib, i64t, xh) + ", " + irb.Arg(v.ib, i64t, yl) +
+                ", " + irb.Arg(v.ib, i64t, yh) + ", i32 " + (mode as i64) + ", " +
+                irb.Arg(v.ib, irb.TPtr(), out)
         )
-        ret wide_load_pair(v, out, is_mod ? 2 : 0)
+        ret irb.ValText(v.ib, wide_load_pair(v, out, is_mod ? 2 : 0))
     end
     if not sgn:
-        r := new_tmp(v)
-        irb.Bin(v.ib, r, (is_mod ? "urem" : "udiv"), "i128", x, y)
-        ret r
+        r := wtmp(v)
+        irb.Bin(v.ib, r, (is_mod ? "urem" : "udiv"), irb.TI128(), x, y)
+        ret irb.ValText(v.ib, r)
     end
-    m1 := new_tmp(v)
-    irb.Icmp(v.ib, m1, "eq", "i128", y, "-1")
-    safe := new_tmp(v)
-    irb.Select(v.ib, safe, m1, "i128", "1", y)
-    q := new_tmp(v)
-    irb.Bin(v.ib, q, (is_mod ? "srem" : "sdiv"), "i128", x, safe)
+    m1 := wtmp(v)
+    irb.Icmp(v.ib, m1, "eq", irb.TI128(), y, irb.VInt(v.ib, -1))
+    safe := wtmp(v)
+    irb.Select(v.ib, safe, m1, irb.TI128(), irb.VInt(v.ib, 1), y)
+    q := wtmp(v)
+    irb.Bin(v.ib, q, (is_mod ? "srem" : "sdiv"), irb.TI128(), x, safe)
     if is_mod:
-        ret q
+        ret irb.ValText(v.ib, q)
     end
-    nq := new_tmp(v)
-    irb.Bin(v.ib, nq, "sub", "i128", "0", x)
-    r2 := new_tmp(v)
-    irb.Select(v.ib, r2, m1, "i128", nq, q)
-    ret r2
+    nq := wtmp(v)
+    irb.Bin(v.ib, nq, "sub", irb.TI128(), irb.VInt(v.ib, 0), x)
+    r2 := wtmp(v)
+    irb.Select(v.ib, r2, m1, irb.TI128(), nq, q)
+    ret irb.ValText(v.ib, r2)
 end
 
-func wide_zero_check(v &: Lv, y: str, op: int):
+func wide_zero_check(v &: Lv, ys: str, op: int):
     nzL := new_lbl(v, "dz_ok")
     zL := new_lbl(v, "dz_zero")
-    zc := new_tmp(v)
-    irb.Icmp(v.ib, zc, "eq", "i128", y, "0")
-    irb.CondBr(v.ib, zc, zL, nzL)
+    zc := wtmp(v)
+    irb.Icmp(v.ib, zc, "eq", irb.TI128(), irb.VFrom(v.ib, ys), irb.VInt(v.ib, 0))
+    irb.CondBr(v.ib, zc, irb.VLabel(v.ib, zL), irb.VLabel(v.ib, nzL))
     emit_label(v, zL)
     need(v, LV_H_OUTBUF)
-    irb.Call(v.ib, "", "void", "@salam_out_flush", "")
-    irb.Call(v.ib, new_tmp(v), "i64", "@salam_div0", "i32 " + (op == tok.TK_PERCENT ? "1" : "0"))
+    irb.Call(v.ib, irb.VNone(), irb.TVoid(), irb.VSym(v.ib, "@salam_out_flush"), "")
+    irb.Call(
+        v.ib,
+        wtmp(v),
+        irb.TI64(),
+        irb.VSym(v.ib, "@salam_div0"),
+        "i32 " + (op == tok.TK_PERCENT ? "1" : "0")
+    )
     irb.Unreachable(v.ib)
     emit_label(v, nzL)
 end

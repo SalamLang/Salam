@@ -71,6 +71,31 @@ shows (usually `_404`). There is no `redirect` setting: code that wants to send
 the visitor elsewhere calls `page.route.Redirect(path)`. One more is new: `route`,
 a text that replaces the path derived from the file name (`route = "/کاربر/:id"`).
 
+## Helper functions
+
+A route file, a layout file and a component file can declare functions next to
+their component. They are private to the file: its components, event handlers,
+derived values, `title` and `page.Guard` can call them, and another file can
+declare the same name without a clash. A standard package they use is imported
+in the same file.
+
+```salam
+func describe(n: int): str:
+    ret n == 1 ? "one item" : n + " items"
+end
+
+pub component Home:
+    count := 0
+    button:
+        content = describe(count)
+        click = (): count++ end
+    end
+end
+```
+
+Only functions and imports are taken from such a file. A type, constant or
+global that more than one function needs goes in a package.
+
 ## Layouts
 
 `_layout.salam` declares one `pub component` with an `Outlet`. It wraps every
@@ -173,7 +198,8 @@ end
 Functions are loaded by a top-level `include "lib/format.salam"` (no `=`) in
 `main.salam`. The file starts with `package format` (the filename), only its
 `pub` names are visible, and a page or component calls them as
-`format.Money(n)`. The `=` form does not load functions and the top-level form
+`format.Money(n)`. The `=` form does not share functions with the including file
+(a component file keeps its own, see "Helper functions") and the top-level form
 does not import components.
 
 Using a component that lives outside `components/` without including it is the

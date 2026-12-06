@@ -438,6 +438,10 @@ local that receives it is freed.
 A call through a local that is bound once, without `mut`, to a lambda counts as
 new when every `ret` of the lambda is a new string.
 
+A local only counts as holding a new string when every use of its name is inside
+its own scope. A function that also reads a global or a parameter of the same
+name elsewhere is treated as returning a borrowed string, so nothing is freed.
+
 Still not freed: a `match` where only some arms are new, results of a `throw`
 function that returns a local or a borrowed string on some path, calls through
 function values that are parameters, fields or reassigned, and temporaries

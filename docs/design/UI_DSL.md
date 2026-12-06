@@ -85,6 +85,10 @@ Salam (its type outside page attributes is `str`, holding the same text).
 an operand (space, end of line, `,`, `)`, `]`, `end`), is a percent; `a % b`
 and `7%3` stay the remainder operator.
 
+Viewport lengths are `vw`, `vh`, `vmin`, `vmax` and the browser toolbar aware
+`dvw`, `dvh`, `svw`, `svh`, `lvw`, `lvh` (a native window has no toolbar, so
+there they equal `vw` and `vh`). The kinds cannot be added to each other.
+
 Composite values take their parts in any order where the kinds differ, like
 `border = 2, solid, #3366aa` or `border = red, 1`.
 
@@ -187,7 +191,7 @@ and wrapped onto lines, baseline aligned; text elements use it.
 | `max lines` | integer (with an ellipsis) |
 | `ellipsis` | `true` `false` (single line) |
 | `direction` | `auto` `rtl` `ltr` |
-| `white space` | `normal` `keep` (keep spaces and newlines) |
+| `white space` | `normal` `keep` (keep spaces and newlines) `pre line` (keep newlines, collapse spaces) |
 | `text shadow` | groups of x, y, blur, colour |
 | `font features` | strings like `"tnum"` |
 

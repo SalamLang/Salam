@@ -27,6 +27,12 @@ var __stUnit = {
   vh: "vh",
   vmin: "vmin",
   vmax: "vmax",
+  dvw: "dvw",
+  dvh: "dvh",
+  svw: "svw",
+  svh: "svh",
+  lvw: "lvw",
+  lvh: "lvh",
   fr: "fr",
   سهم: "fr",
   ms: "ms",
@@ -42,11 +48,18 @@ var __stUnit = {
   grad: "grad",
   گراد: "grad",
 };
-var __stLenOrder = ["%", "em", "rem", "vw", "vh", "vmin", "vmax", "fr", "px"];
+var __stVp = ["dvw", "dvh", "svw", "svh", "lvw", "lvh"];
+var __stLenOrder = ["%", "em", "rem", "vw", "vh"].concat(__stVp, [
+  "vmin",
+  "vmax",
+  "fr",
+  "px",
+]);
 function __stKey(s) {
   return String(s)
     .replace(/‌/g, " ")
-    .replace(/[A-Z]/g, (c) => c.toLowerCase());
+    .replace(/[A-Z]/g, (c) => c.toLowerCase())
+    .replace(/^pre-line$/, "pre line");
 }
 function __stNorm(t) {
   var o = "",
@@ -140,6 +153,7 @@ function __stLen(t, fr, pc) {
     sign = 1,
     expect = true,
     sums = {},
+    vp = null,
     i,
     q,
     u,
@@ -163,6 +177,12 @@ function __stLen(t, fr, pc) {
         return null;
       }
       u = q.u === "" ? "px" : q.u;
+      if (/v[wh]$/.test(u)) {
+        if (vp !== null && vp !== u.slice(0, -2)) {
+          return null;
+        }
+        vp = u.slice(0, -2);
+      }
       sums[u] = (sums[u] || 0) + sign * q.v;
       expect = false;
     } else if (toks[i] === "+") {

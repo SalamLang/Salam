@@ -13,6 +13,7 @@
 
 package aws
 
+import mem
 import str
 import conv
 import encoding.xml
@@ -214,6 +215,7 @@ end
 
 func _read_pairs(node: xml.XMLNode, tag: str, out &: Headers):
     rows := xml.Children(node, tag)
+    defer rows.items.Free()
     mut i := 0
     until i < rows.items.Len():
         row := rows.items.Get(i)
@@ -221,9 +223,16 @@ func _read_pairs(node: xml.XMLNode, tag: str, out &: Headers):
         mut value := _xml_text(row, "Value")
         if value.Len() == 0:
             inner := xml.Child(row, "Value")
-            if xml.Found(inner): value = _xml_text(inner, "StringValue") end
+            if xml.Found(inner):
+                mem.Free(value as void*)
+                value = _xml_text(inner, "StringValue")
+            end
         end
-        if name.Len() > 0: HeaderSet(out, name, value) end
+        if name.Len() > 0: HeaderSet(out, name, value)
+        else:
+            mem.Free(name as void*)
+            mem.Free(value as void*)
+        end
         i++
     end
 end
@@ -266,6 +275,7 @@ pub func SqsQueueUrl(cfg: Config, name: str): str:
     mut c := _service_call("GetQueueUrl")
     CallParam(c, "QueueName", name)
     res := Invoke(cfg, c)
+    defer _drop_wire(res)
     CallFree(c)
     if not res.ok: ret "" end
     ret ResultTag(res.body, "QueueUrl").Trim()
@@ -284,6 +294,7 @@ pub func SqsCreateQueue(cfg: Config, name: str, attributes: Headers): str:
         i++
     end
     res := Invoke(cfg, c)
+    defer _drop_wire(res)
     CallFree(c)
     if not res.ok: ret "" end
     ret ResultTag(res.body, "QueueUrl").Trim()
@@ -304,21 +315,30 @@ pub func SqsListQueues(cfg: Config, prefix: str): QueueList:
     mut c := _service_call("ListQueues")
     CallParam(c, "QueueNamePrefix", prefix)
     res := Invoke(cfg, c)
+    defer _drop_wire(res)
     CallFree(c)
     if not res.ok:
         ret QueueList { error = res.error, code = res.code }
     end
     mut ok := false
-    root := _root_of(res, ok)
+    mut root := _root_of(res, ok)
+    defer _xml_free(root)
     mut out := QueueList { ok = true }
     if not ok: ret out end
     holder := xml.Child(root, "ListQueuesResult")
     mut rows := xml.Children(holder, "QueueUrl")
-    if rows.items.Len() == 0: rows = xml.Children(root, "QueueUrl") end
+    if rows.items.Len() == 0:
+        rows.items.Free()
+        rows = xml.Children(root, "QueueUrl")
+    end
+    defer rows.items.Free()
     mut i := 0
     until i < rows.items.Len():
         url := rows.items.Get(i).text.Trim()
-        if url.Len() > 0: out.items.Push(url) end
+        if url.Len() > 0: out.items.Push(url)
+        else:
+            mem.Free(url as void*)
+        end
         i++
     end
     ret out
@@ -353,6 +373,7 @@ pub func SqsSendWith(cfg: Config, url: str, m: OutMessage): SendResult:
     end
     mut c := SqsSendCall(url, m)
     res := Invoke(cfg, c)
+    defer _drop_wire(res)
     CallFree(c)
     if not res.ok:
         ret SendResult { error = res.error, code = res.code }
@@ -382,6 +403,7 @@ end
 pub func SqsReceive(cfg: Config, url: str, o: ReceiveOptions): MessageList:
     mut c := SqsReceiveCall(url, o)
     res := Invoke(cfg, c)
+    defer _drop_wire(res)
     CallFree(c)
     ret ParseReceive(res.body, res.status)
 end
@@ -417,7 +439,8 @@ pub func ParseReceive(body: str, status: int): MessageList:
         }
     end
     mut ok := false
-    root := _root_of(res, ok)
+    mut root := _root_of(res, ok)
+    defer _xml_free(root)
     mut out := MessageList { ok = true, status = status }
     if not ok:
         out.ok = false
@@ -427,7 +450,11 @@ pub func ParseReceive(body: str, status: int): MessageList:
     end
     holder := xml.Child(root, "ReceiveMessageResult")
     mut rows := xml.Children(holder, "Message")
-    if rows.items.Len() == 0: rows = xml.Children(root, "Message") end
+    if rows.items.Len() == 0:
+        rows.items.Free()
+        rows = xml.Children(root, "Message")
+    end
+    defer rows.items.Free()
     mut i := 0
     until i < rows.items.Len():
         out.items.Push(_message_of(rows.items.Get(i)))
@@ -550,11 +577,13 @@ pub func SqsAttributes(cfg: Config, url: str): Headers:
     mut c := _queue_call(url, "GetQueueAttributes")
     CallParam(c, "AttributeName.1", "All")
     res := Invoke(cfg, c)
+    defer _drop_wire(res)
     CallFree(c)
     mut out := Headers {}
     if not res.ok: ret out end
     mut ok := false
-    root := _root_of(res, ok)
+    mut root := _root_of(res, ok)
+    defer _xml_free(root)
     if not ok: ret out end
     holder := xml.Child(root, "GetQueueAttributesResult")
     if xml.Found(holder): _read_pairs(holder, "Attribute", out)

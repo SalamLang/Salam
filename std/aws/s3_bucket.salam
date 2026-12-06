@@ -13,6 +13,7 @@
 
 package aws
 
+import mem
 import str
 import encoding.xml
 
@@ -48,11 +49,13 @@ func _parse_tags(res: Result): Headers:
     mut out := Headers {}
     if not res.ok: ret out end
     mut ok := false
-    root := _xml_decode(res.body, ok)
+    mut root := _xml_decode(res.body, ok)
+    defer _xml_free(root)
     if not ok: ret out end
     set := xml.Child(root, "TagSet")
     if not xml.Found(set): ret out end
     rows := xml.Children(set, "Tag")
+    defer rows.items.Free()
     mut i := 0
     until i < rows.items.Len():
         node := rows.items.Get(i)
@@ -109,11 +112,13 @@ end
 @fa "اس۳ فهرست سطل‌ها"
 pub func S3ListBuckets(cfg: Config): BucketList:
     res := Do(cfg, NewServiceRequest("GET"))
+    defer _drop_wire(res)
     if not res.ok:
         ret BucketList { status = res.status, error = res.error, code = res.code }
     end
     mut ok := false
-    root := _xml_decode(res.body, ok)
+    mut root := _xml_decode(res.body, ok)
+    defer _xml_free(root)
     if not ok:
         ret BucketList {
             status = res.status,
@@ -125,11 +130,15 @@ pub func S3ListBuckets(cfg: Config): BucketList:
     owner := xml.Child(root, "Owner")
     if xml.Found(owner):
         out.owner = _xml_text(owner, "DisplayName")
-        if out.owner.Len() == 0: out.owner = _xml_text(owner, "ID") end
+        if out.owner.Len() == 0:
+            mem.Free(out.owner as void*)
+            out.owner = _xml_text(owner, "ID")
+        end
     end
     holder := xml.Child(root, "Buckets")
     if not xml.Found(holder): ret out end
     rows := xml.Children(holder, "Bucket")
+    defer rows.items.Free()
     mut i := 0
     until i < rows.items.Len():
         node := rows.items.Get(i)
@@ -166,6 +175,7 @@ pub func S3BucketRegion(cfg: Config, bucket: str): str:
     mut r := _bucket_request("GET", bucket)
     SetFlag(r, "location")
     res := Do(cfg, r)
+    defer _drop_wire(res)
     if not res.ok:
         hinted := ResultHeader(res, "x-amz-bucket-region")
         if hinted.Len() > 0: ret hinted end
@@ -187,7 +197,9 @@ pub func S3SetVersioning(cfg: Config, bucket: str, enabled: bool): Result:
     SetText(r, body)
     SetHeader(r, "Content-Type", "application/xml")
     SetHeader(r, "Content-MD5", S3ContentMd5(body as void*, body.Len()))
-    ret Do(cfg, r)
+    res := Do(cfg, r)
+    mem.Free(body as void*)
+    ret res
 end
 
 @en "S3Versioning"
@@ -196,6 +208,7 @@ pub func S3Versioning(cfg: Config, bucket: str): str:
     mut r := _bucket_request("GET", bucket)
     SetFlag(r, "versioning")
     res := Do(cfg, r)
+    defer _drop_wire(res)
     if not res.ok: ret "" end
     ret ResultTag(res.body, "Status").Trim()
 end
@@ -217,7 +230,9 @@ end
 pub func S3BucketTags(cfg: Config, bucket: str): Headers:
     mut r := _bucket_request("GET", bucket)
     SetFlag(r, "tagging")
-    ret _parse_tags(Do(cfg, r))
+    res := Do(cfg, r)
+    defer _drop_wire(res)
+    ret _parse_tags(res)
 end
 
 @en "S3DeleteBucketTags"

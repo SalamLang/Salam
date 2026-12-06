@@ -123,6 +123,21 @@ func _call_headers(c: Call, content_type: str): Headers:
     ret h
 end
 
+func _body_hash(body: str): str:
+    if body.Len() == 0: ret str.Clone(EMPTY_SHA256) end
+    ret Sha256Bytes(body as void*, body.Len())
+end
+
+func _free_call_temps(
+    c: Call, endpoint: str, ep: http.Endpoint, host: str, body: str, payload: str
+):
+    if (host as void*) != (ep.host as void*): mem.Free(host as void*) end
+    mem.Free(ep.host as void*)
+    if c.endpoint.Len() == 0 and endpoint.Len() > 0: mem.Free(endpoint as void*) end
+    if c.params.names.Len() > 0: mem.Free(body as void*) end
+    mem.Free(payload as void*)
+end
+
 func _invoke_once(cfg: Config, c: Call, at: i64): http.RawResponse:
     endpoint := _call_endpoint(cfg, c)
     ep := http.ParseEndpoint(endpoint)
@@ -134,28 +149,21 @@ func _invoke_once(cfg: Config, c: Call, at: i64): http.RawResponse:
     svc.region = _call_region(cfg, c)
     body := _call_body(c)
     content_type := _call_content_type(c)
-    headers := _call_headers(c, content_type)
+    mut headers := _call_headers(c, content_type)
     mut path := c.path
     if path.Len() == 0: path = "/" end
-    mut payload := EMPTY_SHA256
-    if body.Len() > 0: payload = Sha256Bytes(body as void*, body.Len()) end
+    payload := _body_hash(body)
     mut data := null as void*
     if body.Len() > 0: data = body as void* end
     query := _canon_query(c.query)
-    defer mem.Free(query as void*)
-    ret _dispatch(
-        svc,
-        ep,
-        c.method,
-        _call_host(ep),
-        path,
-        query,
-        headers,
-        data,
-        body.Len(),
-        payload,
-        at
+    host := _call_host(ep)
+    raw := _dispatch(
+        svc, ep, c.method, host, path, query, headers, data, body.Len(), payload, at
     )
+    mem.Free(query as void*)
+    _free_call_temps(c, endpoint, ep, host, body, payload)
+    _hdr_free(headers)
+    ret raw
 end
 
 func _invoke_raw(cfg: Config, c: Call): http.RawResponse:
@@ -186,6 +194,7 @@ end
 
 func _json_field(body: str, name: str): str:
     needle := "\"" + name + "\""
+    defer mem.Free(needle as void*)
     at := body.Find(needle)
     if at < 0: ret "" end
     mut i := at + needle.Len()
@@ -380,15 +389,14 @@ pub func PreparedCall(cfg: Config, c: Call, at: i64): str:
     svc.region = _call_region(cfg, c)
     body := _call_body(c)
     content_type := _call_content_type(c)
-    headers := _call_headers(c, content_type)
+    mut headers := _call_headers(c, content_type)
     mut path := c.path
     if path.Len() == 0: path = "/" end
-    mut payload := EMPTY_SHA256
-    if body.Len() > 0: payload = Sha256Bytes(body as void*, body.Len()) end
+    payload := _body_hash(body)
     host := _call_host(ep)
     query := _canon_query(c.query)
     amz_date := AmzDate(at)
-    signed_set := _signing_set(svc, headers, host, amz_date, payload)
+    mut signed_set := _signing_set(svc, headers, host, amz_date, payload)
     mut signed_names := ""
     canonical := _canon_headers(signed_set, signed_names)
     s := SignRequest(
@@ -396,7 +404,21 @@ pub func PreparedCall(cfg: Config, c: Call, at: i64): str:
     )
     mut auth := s.authorization
     if svc.anonymous: auth = "" end
-    ret _head_block(c.method, path, query, auth, signed_set, body.Len()) + body
+    head := _head_block(c.method, path, query, auth, signed_set, body.Len())
+    out := head + body
+    if s.ok:
+        mem.Free(s.authorization as void*)
+        mem.Free(s.amz_date as void*)
+    end
+    mem.Free(head as void*)
+    mem.Free(amz_date as void*)
+    mem.Free(signed_names as void*)
+    mem.Free(canonical as void*)
+    mem.Free(query as void*)
+    _hdr_free(signed_set)
+    _hdr_free(headers)
+    _free_call_temps(c, endpoint, ep, host, body, payload)
+    ret out
 end
 
 @en "CallBodyText"

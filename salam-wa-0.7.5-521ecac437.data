@@ -43967,6 +43967,7 @@ pub func S3StatVersion(cfg: Config, key: str, version_id: str): ObjectInfo:
 mut r := NewRequest("HEAD", key)
 if version_id.Len() > 0: SetQuery(r, "versionId", version_id) end
 res := Do(cfg, r)
+defer _drop_wire(res)
 mut out := ObjectInfo {
 ok = res.ok,
 status = res.status,
@@ -44089,7 +44090,9 @@ if t.Len() == 0: t = "Standard" end
 body := "<RestoreRequest><Days>" + days + "</Days>" + "<GlacierJobParameters><Tier>" + t + "</Tier></GlacierJobParameters>" + "</RestoreRequest>"
 SetText(r, body)
 SetHeader(r, "Content-Type", "application/xml")
-ret Do(cfg, r)
+res := Do(cfg, r)
+mem.Free(body as void*)
+ret res
 end
 @en "S3ContentHash"
 @fa "اس۳ چکیده محتوا"
@@ -44112,10 +44115,12 @@ pub func S3ObjectChecksum(cfg: Config, key: str): str:
 mut r := NewRequest("HEAD", key)
 SetHeader(r, "x-amz-checksum-mode", "ENABLED")
 res := Do(cfg, r)
+defer _drop_wire(res)
 if not res.ok: ret "" end
 ret ResultHeader(res, "x-amz-checksum-sha256")
 end
 package aws
+import mem
 import str
 import encoding.xml
 func _bucket_request(method: str, bucket: str): Request:
@@ -44146,11 +44151,13 @@ func _parse_tags(res: Result): Headers:
 mut out := Headers {}
 if not res.ok: ret out end
 mut ok := false
-root := _xml_decode(res.body, ok)
+mut root := _xml_decode(res.body, ok)
+defer _xml_free(root)
 if not ok: ret out end
 set := xml.Child(root, "TagSet")
 if not xml.Found(set): ret out end
 rows := xml.Children(set, "Tag")
+defer rows.items.Free()
 mut i := 0
 until i < rows.items.Len():
 node := rows.items.Get(i)
@@ -44201,11 +44208,13 @@ end
 @fa "اس۳ فهرست سطل‌ها"
 pub func S3ListBuckets(cfg: Config): BucketList:
 res := Do(cfg, NewServiceRequest("GET"))
+defer _drop_wire(res)
 if not res.ok:
 ret BucketList { status = res.status, error = res.error, code = res.code }
 end
 mut ok := false
-root := _xml_decode(res.body, ok)
+mut root := _xml_decode(res.body, ok)
+defer _xml_free(root)
 if not ok:
 ret BucketList {
 status = res.status,
@@ -44217,11 +44226,15 @@ mut out := BucketList { ok = true, status = res.status }
 owner := xml.Child(root, "Owner")
 if xml.Found(owner):
 out.owner = _xml_text(owner, "DisplayName")
-if out.owner.Len() == 0: out.owner = _xml_text(owner, "ID") end
+if out.owner.Len() == 0:
+mem.Free(out.owner as void*)
+out.owner = _xml_text(owner, "ID")
+end
 end
 holder := xml.Child(root, "Buckets")
 if not xml.Found(holder): ret out end
 rows := xml.Children(holder, "Bucket")
+defer rows.items.Free()
 mut i := 0
 until i < rows.items.Len():
 node := rows.items.Get(i)
@@ -44254,6 +44267,7 @@ pub func S3BucketRegion(cfg: Config, bucket: str): str:
 mut r := _bucket_request("GET", bucket)
 SetFlag(r, "location")
 res := Do(cfg, r)
+defer _drop_wire(res)
 if not res.ok:
 hinted := ResultHeader(res, "x-amz-bucket-region")
 if hinted.Len() > 0: ret hinted end
@@ -44274,7 +44288,9 @@ body := "<VersioningConfiguration><Status>" + state + "</Status></VersioningConf
 SetText(r, body)
 SetHeader(r, "Content-Type", "application/xml")
 SetHeader(r, "Content-MD5", S3ContentMd5(body as void*, body.Len()))
-ret Do(cfg, r)
+res := Do(cfg, r)
+mem.Free(body as void*)
+ret res
 end
 @en "S3Versioning"
 @fa "اس۳ نسخه‌بندی"
@@ -44282,6 +44298,7 @@ pub func S3Versioning(cfg: Config, bucket: str): str:
 mut r := _bucket_request("GET", bucket)
 SetFlag(r, "versioning")
 res := Do(cfg, r)
+defer _drop_wire(res)
 if not res.ok: ret "" end
 ret ResultTag(res.body, "Status").Trim()
 end
@@ -44301,7 +44318,9 @@ end
 pub func S3BucketTags(cfg: Config, bucket: str): Headers:
 mut r := _bucket_request("GET", bucket)
 SetFlag(r, "tagging")
-ret _parse_tags(Do(cfg, r))
+res := Do(cfg, r)
+defer _drop_wire(res)
+ret _parse_tags(res)
 end
 @en "S3DeleteBucketTags"
 @fa "اس۳ حذف برچسب سطل"
@@ -45175,6 +45194,7 @@ end
 ret S3ContentHashMd5(digests, count * _S3_MD5_WIDTH) + "-" + count
 end
 package aws
+import mem
 import str
 import encoding.xml
 const _S3_LIST_MAX := 1000
@@ -45346,9 +45366,9 @@ if o.fetch_owner: SetQuery(r, "fetch-owner", "true") end
 end
 func _entry_of(node: xml.XMLNode, encoded: bool): ObjectEntry:
 mut e := ObjectEntry {
-key = _decoded(_xml_text(node, "Key"), encoded),
+key = _xml_name(node, "Key", encoded),
 size = _xml_int(node, "Size"),
-etag = Unquote(_xml_text(node, "ETag")),
+etag = _xml_unquoted(node, "ETag"),
 last_modified = _xml_text(node, "LastModified"),
 storage_class = _xml_text(node, "StorageClass"),
 version_id = _xml_text(node, "VersionId"),
@@ -45358,16 +45378,23 @@ e.modified_epoch = _iso_epoch(e.last_modified)
 owner := xml.Child(node, "Owner")
 if xml.Found(owner):
 e.owner = _xml_text(owner, "DisplayName")
-if e.owner.Len() == 0: e.owner = _xml_text(owner, "ID") end
+if e.owner.Len() == 0:
+mem.Free(e.owner as void*)
+e.owner = _xml_text(owner, "ID")
+end
 end
 ret e
 end
 func _fill_prefixes(root: xml.XMLNode, out &: ObjectList, encoded: bool):
 group := xml.Children(root, "CommonPrefixes")
+defer group.items.Free()
 mut i := 0
 until i < group.items.Len():
-p := _decoded(_xml_text(group.items.Get(i), "Prefix"), encoded)
-if p.Len() > 0: out.prefixes.Push(p) end
+p := _xml_name(group.items.Get(i), "Prefix", encoded)
+if p.Len() > 0: out.prefixes.Push(p)
+else:
+mem.Free(p as void*)
+end
 i++
 end
 end
@@ -45375,6 +45402,7 @@ func _fill_contents(
 root: xml.XMLNode, tag: str, out &: ObjectList, encoded: bool, marker: bool
 ):
 rows := xml.Children(root, tag)
+defer rows.items.Free()
 mut i := 0
 until i < rows.items.Len():
 mut e := _entry_of(rows.items.Get(i), encoded)
@@ -45394,7 +45422,8 @@ end
 func _parse_list(res: Result): ObjectList:
 if not res.ok: ret _list_failure(res) end
 mut ok := false
-root := _xml_decode(res.body, ok)
+mut root := _xml_decode(res.body, ok)
+defer _xml_free(root)
 if not ok:
 ret ObjectList {
 status = res.status, error = "the listing could not be parsed", code = "MalformedXML"
@@ -45405,15 +45434,16 @@ mut out := ObjectList {
 ok = true,
 status = res.status,
 name = _xml_text(root, "Name"),
-prefix = _decoded(_xml_text(root, "Prefix"), encoded),
-delimiter = _decoded(_xml_text(root, "Delimiter"), encoded),
+prefix = _xml_name(root, "Prefix", encoded),
+delimiter = _xml_name(root, "Delimiter", encoded),
 truncated = _xml_bool(root, "IsTruncated"),
 next_token = _xml_text(root, "NextContinuationToken"),
-next_key_marker = _decoded(_xml_text(root, "NextKeyMarker"), encoded),
+next_key_marker = _xml_name(root, "NextKeyMarker", encoded),
 next_version_marker = _xml_text(root, "NextVersionIdMarker")
 }
 if out.next_token.Len() == 0:
-out.next_token = _decoded(_xml_text(root, "NextMarker"), encoded)
+mem.Free(out.next_token as void*)
+out.next_token = _xml_name(root, "NextMarker", encoded)
 end
 _fill_contents(root, "Contents", out, encoded, false)
 _fill_contents(root, "Version", out, encoded, false)
@@ -45455,7 +45485,9 @@ pub func S3List(cfg: Config, o: ListOptions): ObjectList:
 mut r := NewRequest("GET", "")
 SetQuery(r, "list-type", "2")
 _list_query(r, o, true)
-ret _parse_list(Do(cfg, r))
+res := Do(cfg, r)
+defer _drop_wire(res)
+ret _parse_list(res)
 end
 @en "S3ListPrefix"
 @fa "اس۳ فهرست پیشوند"
@@ -45473,7 +45505,9 @@ pub func S3ListV1(cfg: Config, o: ListOptions, marker: str): ObjectList:
 mut r := NewRequest("GET", "")
 _list_query(r, o, false)
 if marker.Len() > 0: SetQuery(r, "marker", marker) end
-ret _parse_list(Do(cfg, r))
+res := Do(cfg, r)
+defer _drop_wire(res)
+ret _parse_list(res)
 end
 @en "S3ListAll"
 @fa "اس۳ فهرست همه"
@@ -45531,7 +45565,9 @@ if key_marker.Len() > 0: SetQuery(r, "key-marker", key_marker) end
 if version_marker.Len() > 0:
 SetQuery(r, "version-id-marker", version_marker)
 end
-ret _parse_list(Do(cfg, r))
+res := Do(cfg, r)
+defer _drop_wire(res)
+ret _parse_list(res)
 end
 @en "S3Keys"
 @fa "اس۳ کلیدها"
@@ -45876,9 +45912,11 @@ mut r := NewRequest("POST", key)
 SetFlag(r, "uploads")
 _apply_put(r, o)
 res := Do(cfg, r)
+defer _drop_wire(res)
 if not res.ok: ret _upload_failure(res) end
 mut ok := false
-root := _xml_decode(res.body, ok)
+mut root := _xml_decode(res.body, ok)
+defer _xml_free(root)
 id := _xml_text(root, "UploadId")
 if not ok or id.Len() == 0:
 mem.Free(id as void*)
@@ -45991,11 +46029,13 @@ pub func S3ListParts(cfg: Config, key: str, upload_id: str): PartList:
 mut r := NewRequest("GET", key)
 SetQuery(r, "uploadId", upload_id)
 res := Do(cfg, r)
+defer _drop_wire(res)
 if not res.ok:
 ret PartList { status = res.status, error = res.error, code = res.code }
 end
 mut ok := false
-root := _xml_decode(res.body, ok)
+mut root := _xml_decode(res.body, ok)
+defer _xml_free(root)
 if not ok:
 ret PartList {
 status = res.status,
@@ -46010,13 +46050,14 @@ truncated = _xml_bool(root, "IsTruncated"),
 next_marker = _xml_text(root, "NextPartNumberMarker")
 }
 rows := xml.Children(root, "Part")
+defer rows.items.Free()
 mut i := 0
 until i < rows.items.Len():
 node := rows.items.Get(i)
 out.items.Push(
 PartRef {
 number = _xml_text(node, "PartNumber").ToInt(),
-etag = Unquote(_xml_text(node, "ETag")),
+etag = _xml_unquoted(node, "ETag"),
 size = _xml_int(node, "Size")
 }
 )
@@ -46031,11 +46072,13 @@ mut r := NewRequest("GET", "")
 SetFlag(r, "uploads")
 if prefix.Len() > 0: SetQuery(r, "prefix", prefix) end
 res := Do(cfg, r)
+defer _drop_wire(res)
 if not res.ok:
 ret UploadList { status = res.status, error = res.error, code = res.code }
 end
 mut ok := false
-root := _xml_decode(res.body, ok)
+mut root := _xml_decode(res.body, ok)
+defer _xml_free(root)
 if not ok:
 ret UploadList {
 status = res.status,
@@ -46051,6 +46094,7 @@ next_key_marker = _xml_text(root, "NextKeyMarker"),
 next_upload_marker = _xml_text(root, "NextUploadIdMarker")
 }
 rows := xml.Children(root, "Upload")
+defer rows.items.Free()
 mut i := 0
 until i < rows.items.Len():
 node := rows.items.Get(i)
@@ -46636,6 +46680,7 @@ str.BufAppend(sb, "\">\n  <button type=\"submit\">Upload</button>\n</form>")
 ret str.BufStr(sb)
 end
 package aws
+import mem
 import str
 const _S3_TAG_MAX := 50
 func _object_tag_request(method: str, key: str, version_id: str): Request:
@@ -46681,12 +46726,16 @@ end
 @en "S3ObjectTags"
 @fa "اس۳ برچسب شیء"
 pub func S3ObjectTags(cfg: Config, key: str): Headers:
-ret _parse_tags(Do(cfg, _object_tag_request("GET", key, "")))
+res := Do(cfg, _object_tag_request("GET", key, ""))
+defer _drop_wire(res)
+ret _parse_tags(res)
 end
 @en "S3ObjectTagsVersion"
 @fa "اس۳ برچسب نسخه"
 pub func S3ObjectTagsVersion(cfg: Config, key: str, version_id: str): Headers:
-ret _parse_tags(Do(cfg, _object_tag_request("GET", key, version_id)))
+res := Do(cfg, _object_tag_request("GET", key, version_id))
+defer _drop_wire(res)
+ret _parse_tags(res)
 end
 @en "S3DeleteObjectTags"
 @fa "اس۳ حذف برچسب شیء"
@@ -46740,7 +46789,9 @@ body := "<LegalHold><Status>" + state + "</Status></LegalHold>"
 SetText(r, body)
 SetHeader(r, "Content-Type", "application/xml")
 SetHeader(r, "Content-MD5", S3ContentMd5(body as void*, body.Len()))
-ret Do(cfg, r)
+res := Do(cfg, r)
+mem.Free(body as void*)
+ret res
 end
 @en "S3LegalHold"
 @fa "اس۳ توقیف قانونی"
@@ -46748,6 +46799,7 @@ pub func S3LegalHold(cfg: Config, key: str): bool:
 mut r := NewRequest("GET", key)
 SetFlag(r, "legal-hold")
 res := Do(cfg, r)
+defer _drop_wire(res)
 if not res.ok: ret false end
 ret ResultTag(res.body, "Status").Trim().Upper() == "ON"
 end
@@ -46764,7 +46816,9 @@ body := "<Retention><Mode>" + m + "</Mode><RetainUntilDate>" + time.FormatISOUTC
 SetText(r, body)
 SetHeader(r, "Content-Type", "application/xml")
 SetHeader(r, "Content-MD5", S3ContentMd5(body as void*, body.Len()))
-ret Do(cfg, r)
+res := Do(cfg, r)
+mem.Free(body as void*)
+ret res
 end
 package aws
 import mem
@@ -46990,10 +47044,13 @@ ret "/" + bucket + EncodeKey(key)
 end
 func _tag_text(body: str, tag: str): str:
 open := "<" + tag + ">"
+defer mem.Free(open as void*)
 at := body.Find(open)
 if at < 0: ret "" end
 start := at + open.Len()
-stop := str.IndexFrom(body, "</" + tag + ">", start)
+close := "</" + tag + ">"
+defer mem.Free(close as void*)
+stop := str.IndexFrom(body, close, start)
 if stop < 0: ret "" end
 ret body.Substr(start, stop - start)
 end
@@ -47075,6 +47132,11 @@ if r.body_hash.Len() > 0: ret r.body_hash end
 if r.body_len > 0 and r.body != null: ret Sha256Bytes(r.body, r.body_len) end
 ret EMPTY_SHA256
 end
+func _free_payload_hash(r: Request, hash: str):
+if r.body_hash.Len() == 0 and r.body_len > 0 and r.body != null:
+mem.Free(hash as void*)
+end
+end
 func _dispatch(
 cfg: Config,
 ep: http.Endpoint,
@@ -47123,9 +47185,11 @@ query := _canon_query(r.query)
 defer mem.Free(query as void*)
 host := _wire_host(cfg, ep, bucket)
 path := _wire_path(cfg, bucket, r.key)
+payload_hash := _payload_hash(r)
 raw := _dispatch(
-cfg, ep, r.method, host, path, query, r.headers, r.body, r.body_len, _payload_hash(r), at
+cfg, ep, r.method, host, path, query, r.headers, r.body, r.body_len, payload_hash, at
 )
+_free_payload_hash(r, payload_hash)
 if (host as void*) != (ep.host as void*): mem.Free(host as void*) end
 mem.Free(path as void*)
 mem.Free(ep.host as void*)
@@ -47145,6 +47209,12 @@ n++
 end
 ret http.RawResponse { error = "the request was never attempted" }
 end
+func _unquoted_header(head: str, name: str): str:
+raw := http.HeaderValue(head, name)
+out := Unquote(raw)
+if (out as void*) != (raw as void*): mem.Free(raw as void*) end
+ret out
+end
 func _fill_common(
 raw: http.RawResponse,
 status: int,
@@ -47155,7 +47225,7 @@ error &: str,
 body: str
 ):
 ok = raw.ok
-etag = Unquote(http.HeaderValue(raw.head, "ETag"))
+etag = _unquoted_header(raw.head, "ETag")
 if raw.error.Len() > 0:
 error = raw.error
 code = "Transport"
@@ -47288,7 +47358,10 @@ _fill_common(raw, raw.status, out.ok, out.etag, out.code, out.error, body)
 out.request_id = http.HeaderValue(raw.head, "x-amz-request-id")
 out.version_id = http.HeaderValue(raw.head, "x-amz-version-id")
 length := http.HeaderValue(raw.head, "Content-Length")
-if length.Len() > 0: out.length = conv.ParseIntOr(length, 0) end
+if length.Len() > 0:
+out.length = conv.ParseIntOr(length, 0)
+mem.Free(length as void*)
+end
 ret out
 end
 @en "DoBytes"
@@ -47310,10 +47383,11 @@ body := http.RawText(raw)
 http.FreeRaw(raw)
 out.code = _tag_text(body, "Code")
 out.error = _describe(raw.status, body)
+if body.Len() > 0: mem.Free(body as void*) end
 ret out
 end
 out.ok = true
-out.etag = Unquote(http.HeaderValue(raw.head, "ETag"))
+out.etag = _unquoted_header(raw.head, "ETag")
 out.data = raw.data
 out.len = raw.len
 ret out
@@ -47367,12 +47441,23 @@ ep := http.ParseEndpoint(cfg.endpoint)
 bucket := _bucket_of(cfg, r)
 host := _wire_host(cfg, ep, bucket)
 payload_hash := _payload_hash(r)
-signed_set := _signing_set(cfg, r.headers, host, AmzDate(at), payload_hash)
+amz_date := AmzDate(at)
+mut signed_set := _signing_set(cfg, r.headers, host, amz_date, payload_hash)
 mut signed_names := ""
 canonical := _canon_headers(signed_set, signed_names)
-ret r.method + "\n" + _wire_path(
-cfg, bucket, r.key
-) + "\n" + _canon_query(r.query) + "\n" + canonical + "\n" + signed_names + "\n" + payload_hash
+path := _wire_path(cfg, bucket, r.key)
+query := _canon_query(r.query)
+out := r.method + "\n" + path + "\n" + query + "\n" + canonical + "\n" + signed_names + "\n" + payload_hash
+_hdr_free(signed_set)
+if (host as void*) != (ep.host as void*): mem.Free(host as void*) end
+if ep.ok: mem.Free(ep.host as void*) end
+mem.Free(amz_date as void*)
+mem.Free(signed_names as void*)
+mem.Free(canonical as void*)
+mem.Free(path as void*)
+mem.Free(query as void*)
+_free_payload_hash(r, payload_hash)
+ret out
 end
 @en "PreparedHead"
 @fa "سرآیندهای آماده"
@@ -47384,20 +47469,34 @@ path := _wire_path(cfg, bucket, r.key)
 query := _canon_query(r.query)
 payload_hash := _payload_hash(r)
 amz_date := AmzDate(at)
-signed_set := _signing_set(cfg, r.headers, host, amz_date, payload_hash)
+mut signed_set := _signing_set(cfg, r.headers, host, amz_date, payload_hash)
 mut signed_names := ""
 canonical := _canon_headers(signed_set, signed_names)
 s := SignRequest(
 cfg, r.method, path, query, canonical, signed_names, payload_hash, at
 )
-if cfg.anonymous:
-ret _head_block(r.method, path, query, "", signed_set, r.body_len)
-end
-ret _head_block(
-r.method, path, query, s.authorization, signed_set, r.body_len
+mut authorization := s.authorization
+if cfg.anonymous: authorization = "" end
+out := _head_block(
+r.method, path, query, authorization, signed_set, r.body_len
 )
+if s.ok:
+mem.Free(s.authorization as void*)
+mem.Free(s.amz_date as void*)
+end
+_hdr_free(signed_set)
+if (host as void*) != (ep.host as void*): mem.Free(host as void*) end
+if ep.ok: mem.Free(ep.host as void*) end
+mem.Free(amz_date as void*)
+mem.Free(signed_names as void*)
+mem.Free(canonical as void*)
+mem.Free(path as void*)
+mem.Free(query as void*)
+_free_payload_hash(r, payload_hash)
+ret out
 end
 package aws
+import mem
 import str
 import time
 import conv
@@ -47411,11 +47510,35 @@ ok = false
 ret xml.XMLNode {}
 end
 end
+func _xml_free(node &: xml.XMLNode):
+if node.tag.Len() == 0: ret end
+repeat node.children.Len() in i:
+mut child := node.children.Get(i)
+_xml_free(child)
+end
+node.children.Free()
+mut it := node.attrs.Iter()
+until it.HasNext():
+mem.Free(it.Key() as void*)
+mem.Free(it.Value() as void*)
+it.Next()
+end
+node.attrs.Free()
+mem.Free(node.tag as void*)
+mem.Free(node.text as void*)
+node.tag = ""
+node.text = ""
+end
+func _drop_wire(res: Result):
+if res.body.Len() > 0: mem.Free(res.body as void*) end
+if res.head.Len() > 0: mem.Free(res.head as void*) end
+end
 func _xml_text(node: xml.XMLNode, tag: str): str:
 ret xml.Child(node, tag).text.Trim()
 end
 func _xml_int(node: xml.XMLNode, tag: str): i64:
 v := _xml_text(node, tag)
+defer mem.Free(v as void*)
 if v.Len() == 0: ret 0 end
 ret conv.ParseIntOr(v, 0)
 end
@@ -47461,9 +47584,18 @@ out = str.Replace(out, ">", "&gt;")
 out = str.Replace(out, "\"", "&quot;")
 ret str.Replace(out, "'", "&apos;")
 end
-func _decoded(s: str, encoded: bool): str:
-if not encoded: ret s end
-ret _pct_decode(s)
+func _xml_name(node: xml.XMLNode, tag: str, encoded: bool): str:
+raw := _xml_text(node, tag)
+if not encoded or raw.Find("%") < 0: ret raw end
+out := _pct_decode(raw)
+mem.Free(raw as void*)
+ret out
+end
+func _xml_unquoted(node: xml.XMLNode, tag: str): str:
+raw := _xml_text(node, tag)
+out := Unquote(raw)
+if (out as void*) != (raw as void*): mem.Free(raw as void*) end
+ret out
 end
 package aws
 import mem
@@ -47564,6 +47696,19 @@ if content_type.Len() > 0: _hdr_set(h, "Content-Type", content_type) end
 if c.target.Len() > 0: _hdr_set(h, "X-Amz-Target", c.target) end
 ret h
 end
+func _body_hash(body: str): str:
+if body.Len() == 0: ret str.Clone(EMPTY_SHA256) end
+ret Sha256Bytes(body as void*, body.Len())
+end
+func _free_call_temps(
+c: Call, endpoint: str, ep: http.Endpoint, host: str, body: str, payload: str
+):
+if (host as void*) != (ep.host as void*): mem.Free(host as void*) end
+mem.Free(ep.host as void*)
+if c.endpoint.Len() == 0 and endpoint.Len() > 0: mem.Free(endpoint as void*) end
+if c.params.names.Len() > 0: mem.Free(body as void*) end
+mem.Free(payload as void*)
+end
 func _invoke_once(cfg: Config, c: Call, at: i64): http.RawResponse:
 endpoint := _call_endpoint(cfg, c)
 ep := http.ParseEndpoint(endpoint)
@@ -47575,18 +47720,21 @@ svc.service = c.service
 svc.region = _call_region(cfg, c)
 body := _call_body(c)
 content_type := _call_content_type(c)
-headers := _call_headers(c, content_type)
+mut headers := _call_headers(c, content_type)
 mut path := c.path
 if path.Len() == 0: path = "/" end
-mut payload := EMPTY_SHA256
-if body.Len() > 0: payload = Sha256Bytes(body as void*, body.Len()) end
+payload := _body_hash(body)
 mut data := null as void*
 if body.Len() > 0: data = body as void* end
 query := _canon_query(c.query)
-defer mem.Free(query as void*)
-ret _dispatch(
-svc, ep, c.method, _call_host(ep), path, query, headers, data, body.Len(), payload, at
+host := _call_host(ep)
+raw := _dispatch(
+svc, ep, c.method, host, path, query, headers, data, body.Len(), payload, at
 )
+mem.Free(query as void*)
+_free_call_temps(c, endpoint, ep, host, body, payload)
+_hdr_free(headers)
+ret raw
 end
 func _invoke_raw(cfg: Config, c: Call): http.RawResponse:
 mut attempts := cfg.retry
@@ -47614,6 +47762,7 @@ ret ""
 end
 func _json_field(body: str, name: str): str:
 needle := "\"" + name + "\""
+defer mem.Free(needle as void*)
 at := body.Find(needle)
 if at < 0: ret "" end
 mut i := at + needle.Len()
@@ -47791,15 +47940,14 @@ svc.service = c.service
 svc.region = _call_region(cfg, c)
 body := _call_body(c)
 content_type := _call_content_type(c)
-headers := _call_headers(c, content_type)
+mut headers := _call_headers(c, content_type)
 mut path := c.path
 if path.Len() == 0: path = "/" end
-mut payload := EMPTY_SHA256
-if body.Len() > 0: payload = Sha256Bytes(body as void*, body.Len()) end
+payload := _body_hash(body)
 host := _call_host(ep)
 query := _canon_query(c.query)
 amz_date := AmzDate(at)
-signed_set := _signing_set(svc, headers, host, amz_date, payload)
+mut signed_set := _signing_set(svc, headers, host, amz_date, payload)
 mut signed_names := ""
 canonical := _canon_headers(signed_set, signed_names)
 s := SignRequest(
@@ -47807,7 +47955,21 @@ svc, c.method, path, query, canonical, signed_names, payload, at
 )
 mut auth := s.authorization
 if svc.anonymous: auth = "" end
-ret _head_block(c.method, path, query, auth, signed_set, body.Len()) + body
+head := _head_block(c.method, path, query, auth, signed_set, body.Len())
+out := head + body
+if s.ok:
+mem.Free(s.authorization as void*)
+mem.Free(s.amz_date as void*)
+end
+mem.Free(head as void*)
+mem.Free(amz_date as void*)
+mem.Free(signed_names as void*)
+mem.Free(canonical as void*)
+mem.Free(query as void*)
+_hdr_free(signed_set)
+_hdr_free(headers)
+_free_call_temps(c, endpoint, ep, host, body, payload)
+ret out
 end
 @en "CallBodyText"
 @fa "متن بدنه فراخوان"
@@ -48022,6 +48184,7 @@ cfg, method, path, query, "host:" + host + "\n", "host", epoch_seconds
 )
 end
 package aws
+import mem
 import str
 import conv
 import encoding.xml
@@ -48208,6 +48371,7 @@ end
 end
 func _read_pairs(node: xml.XMLNode, tag: str, out &: Headers):
 rows := xml.Children(node, tag)
+defer rows.items.Free()
 mut i := 0
 until i < rows.items.Len():
 row := rows.items.Get(i)
@@ -48215,9 +48379,16 @@ name := _xml_text(row, "Name")
 mut value := _xml_text(row, "Value")
 if value.Len() == 0:
 inner := xml.Child(row, "Value")
-if xml.Found(inner): value = _xml_text(inner, "StringValue") end
+if xml.Found(inner):
+mem.Free(value as void*)
+value = _xml_text(inner, "StringValue")
 end
-if name.Len() > 0: HeaderSet(out, name, value) end
+end
+if name.Len() > 0: HeaderSet(out, name, value)
+else:
+mem.Free(name as void*)
+mem.Free(value as void*)
+end
 i++
 end
 end
@@ -48256,6 +48427,7 @@ pub func SqsQueueUrl(cfg: Config, name: str): str:
 mut c := _service_call("GetQueueUrl")
 CallParam(c, "QueueName", name)
 res := Invoke(cfg, c)
+defer _drop_wire(res)
 CallFree(c)
 if not res.ok: ret "" end
 ret ResultTag(res.body, "QueueUrl").Trim()
@@ -48273,6 +48445,7 @@ CallParam(c, n + ".Value", attributes.values.Get(i))
 i++
 end
 res := Invoke(cfg, c)
+defer _drop_wire(res)
 CallFree(c)
 if not res.ok: ret "" end
 ret ResultTag(res.body, "QueueUrl").Trim()
@@ -48291,21 +48464,30 @@ pub func SqsListQueues(cfg: Config, prefix: str): QueueList:
 mut c := _service_call("ListQueues")
 CallParam(c, "QueueNamePrefix", prefix)
 res := Invoke(cfg, c)
+defer _drop_wire(res)
 CallFree(c)
 if not res.ok:
 ret QueueList { error = res.error, code = res.code }
 end
 mut ok := false
-root := _root_of(res, ok)
+mut root := _root_of(res, ok)
+defer _xml_free(root)
 mut out := QueueList { ok = true }
 if not ok: ret out end
 holder := xml.Child(root, "ListQueuesResult")
 mut rows := xml.Children(holder, "QueueUrl")
-if rows.items.Len() == 0: rows = xml.Children(root, "QueueUrl") end
+if rows.items.Len() == 0:
+rows.items.Free()
+rows = xml.Children(root, "QueueUrl")
+end
+defer rows.items.Free()
 mut i := 0
 until i < rows.items.Len():
 url := rows.items.Get(i).text.Trim()
-if url.Len() > 0: out.items.Push(url) end
+if url.Len() > 0: out.items.Push(url)
+else:
+mem.Free(url as void*)
+end
 i++
 end
 ret out
@@ -48335,6 +48517,7 @@ ret SendResult { error = "an empty message cannot be sent", code = "Config" }
 end
 mut c := SqsSendCall(url, m)
 res := Invoke(cfg, c)
+defer _drop_wire(res)
 CallFree(c)
 if not res.ok:
 ret SendResult { error = res.error, code = res.code }
@@ -48362,6 +48545,7 @@ end
 pub func SqsReceive(cfg: Config, url: str, o: ReceiveOptions): MessageList:
 mut c := SqsReceiveCall(url, o)
 res := Invoke(cfg, c)
+defer _drop_wire(res)
 CallFree(c)
 ret ParseReceive(res.body, res.status)
 end
@@ -48395,7 +48579,8 @@ code = ServiceErrorCode(body)
 }
 end
 mut ok := false
-root := _root_of(res, ok)
+mut root := _root_of(res, ok)
+defer _xml_free(root)
 mut out := MessageList { ok = true, status = status }
 if not ok:
 out.ok = false
@@ -48405,7 +48590,11 @@ ret out
 end
 holder := xml.Child(root, "ReceiveMessageResult")
 mut rows := xml.Children(holder, "Message")
-if rows.items.Len() == 0: rows = xml.Children(root, "Message") end
+if rows.items.Len() == 0:
+rows.items.Free()
+rows = xml.Children(root, "Message")
+end
+defer rows.items.Free()
 mut i := 0
 until i < rows.items.Len():
 out.items.Push(_message_of(rows.items.Get(i)))
@@ -48516,11 +48705,13 @@ pub func SqsAttributes(cfg: Config, url: str): Headers:
 mut c := _queue_call(url, "GetQueueAttributes")
 CallParam(c, "AttributeName.1", "All")
 res := Invoke(cfg, c)
+defer _drop_wire(res)
 CallFree(c)
 mut out := Headers {}
 if not res.ok: ret out end
 mut ok := false
-root := _root_of(res, ok)
+mut root := _root_of(res, ok)
+defer _xml_free(root)
 if not ok: ret out end
 holder := xml.Child(root, "GetQueueAttributesResult")
 if xml.Found(holder): _read_pairs(holder, "Attribute", out)
@@ -48655,7 +48846,8 @@ end
 func _credentials_of(res: Result, source: str): Credentials:
 if not res.ok: ret _sts_failure(res, source) end
 mut ok := false
-root := _xml_decode(res.body, ok)
+mut root := _xml_decode(res.body, ok)
+defer _xml_free(root)
 if not ok:
 ret Credentials {
 error = "the security token service answer could not be parsed",
@@ -48737,6 +48929,7 @@ CallParam(c, "PolicyArns.member.1.arn", policy_arn)
 end
 res := Invoke(cfg, c)
 CallFree(c)
+defer _drop_wire(res)
 ret _credentials_of(res, "AssumeRole " + role_arn)
 end
 @en "AssumeRoleWithWebIdentity"
@@ -48761,6 +48954,7 @@ secs := _duration_of(duration)
 if secs > 0: CallParamInt(c, "DurationSeconds", secs) end
 res := Invoke(anon, c)
 CallFree(c)
+defer _drop_wire(res)
 ret _credentials_of(res, "AssumeRoleWithWebIdentity " + role_arn)
 end
 @en "GetSessionToken"
@@ -48775,6 +48969,7 @@ CallParam(c, "SerialNumber", mfa_serial)
 CallParam(c, "TokenCode", mfa_code)
 res := Invoke(cfg, c)
 CallFree(c)
+defer _drop_wire(res)
 ret _credentials_of(res, "GetSessionToken")
 end
 @en "GetFederationToken"
@@ -48794,6 +48989,7 @@ secs := _duration_of(duration)
 if secs > 0: CallParamInt(c, "DurationSeconds", secs) end
 res := Invoke(cfg, c)
 CallFree(c)
+defer _drop_wire(res)
 ret _credentials_of(res, "GetFederationToken " + name)
 end
 @en "GetCallerIdentity"
@@ -48801,6 +48997,7 @@ end
 pub func GetCallerIdentity(cfg: Config): Identity:
 mut c := _sts_call("GetCallerIdentity")
 res := Invoke(cfg, c)
+defer _drop_wire(res)
 CallFree(c)
 if not res.ok:
 ret Identity { error = res.error, code = res.code }

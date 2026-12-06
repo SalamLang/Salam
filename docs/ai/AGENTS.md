@@ -34,7 +34,7 @@ to the same files:
   `https://github.com/SalamLang/Salam/releases/download/v<version>/<file>`
 - Site: <https://www.salamlang.ir/install/> for the compiler and
   <https://www.salamlang.ir/agent/> for the desktop agent; the English site is
-  <https://salamlang.github.io/Salam/>.
+  <https://en.salamlang.ir/>.
 
 Filenames carry the version, so `releases/latest/download/<file>` does not
 work for them. **Check before you give a direct URL**: the tag must be an
@@ -298,7 +298,7 @@ character is the wrong answer to that request.
 
 The learn course has the same rules with runnable examples, in Persian at
 <https://www.salamlang.ir/learn/best-practices/> and in English at
-<https://salamlang.github.io/Salam/learn/best-practices/>.
+<https://en.salamlang.ir/learn/best-practices/>.
 
 ---
 
@@ -616,7 +616,7 @@ complete the set. Every std package ships with the compiler and needs no
 tag. A library has no `main`; its entry file is at the repository root, named
 after the repository. Users see only `pub` names (`E017` otherwise), and an
 import of a package missing from `salam.toml` is `E008`. See `docs/PACKAGES.md`
-and the guide at <https://salamlang.github.io/Salam/packages/> (Persian:
+and the guide at <https://en.salamlang.ir/packages/> (Persian:
 <https://www.salamlang.ir/packages/>).
 
 Each std page on those sites, `/std/<package>/`, opens with tutorials under

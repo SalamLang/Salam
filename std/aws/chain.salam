@@ -82,50 +82,87 @@ pub struct ChainOptions:
     pub timeout_ms: int = 1000
 end
 
+struct _Held:
+    pub keys: bool = false
+    pub source: bool = false
+    pub error: bool = false
+end
+
+func _drop_set(s: str):
+    if s.Len() > 0: mem.Free(s as void*) end
+end
+
+func _drop_start(c: Credentials, held: _Held):
+    if held.keys:
+        mem.Free(c.access_key as void*)
+        mem.Free(c.secret_key as void*)
+        mem.Free(c.session_token as void*)
+    else:
+        _drop_set(c.access_key)
+        _drop_set(c.secret_key)
+        _drop_set(c.session_token)
+        _drop_set(c.expires)
+    end
+    if held.source: _drop_set(c.source) end
+    if held.error: _drop_set(c.error) end
+end
+
 func _http_get(
     url: str, path: str, headers: str, method: str, timeout_ms: int, status &: int
 ): str:
     ep := http.ParseEndpoint(url)
     status = 0
-    if not ep.ok: ret "" end
+    if not ep.ok: ret str.Clone("") end
     head := method + " " + path + " HTTP/1.1\r\nHost: " + ep.host + "\r\n" + headers +
         "Content-Length: 0\r\nConnection: close\r\n\r\n"
     mut raw := http.SendRawTimeout(ep, head, null, 0, timeout_ms)
     defer http.FreeRaw(raw)
+    mem.Free(head as void*)
     mem.Free(ep.host as void*)
     if raw.head.Len() > 0: mem.Free(raw.head as void*) end
     status = raw.status
-    if raw.error.Len() > 0: ret "" end
+    if raw.error.Len() > 0 or raw.data == null or raw.len == 0: ret str.Clone("") end
     ret http.RawText(raw)
 end
 
 func _imds_disabled(): bool:
-    ret env.Get("AWS_EC2_METADATA_DISABLED").Lower() == "true"
+    if not env.Has("AWS_EC2_METADATA_DISABLED"): ret false end
+    value := env.Get("AWS_EC2_METADATA_DISABLED")
+    lower := value.Lower()
+    mem.Free(value as void*)
+    out := lower == "true"
+    mem.Free(lower as void*)
+    ret out
 end
 
 func _imds_host(): str:
     endpoint := env.Get("AWS_EC2_METADATA_SERVICE_ENDPOINT")
-    ret endpoint.Len() > 0 ? endpoint : _IMDS_HOST
+    if endpoint.Len() > 0: ret endpoint end
+    ret str.Clone(_IMDS_HOST)
 end
 
 func _imds_token(timeout_ms: int, status &: int): str:
+    host := _imds_host()
+    defer mem.Free(host as void*)
     body := _http_get(
-        _imds_host(),
+        host,
         "/latest/api/token",
         "X-aws-ec2-metadata-token-ttl-seconds: " + _IMDS_TTL + "\r\n",
         "PUT",
         timeout_ms,
         status
     )
-    if status != 200: ret "" end
+    defer mem.Free(body as void*)
+    if status != 200: ret str.Clone("") end
     ret body.Trim()
 end
 
 func _imds_get(token: str, path: str, timeout_ms: int, status &: int): str:
-    ret _http_get(
-        _imds_host(), path, "X-aws-ec2-metadata-token: " + token + "\r\n", "GET", timeout_ms,
-        status
-    )
+    host := _imds_host()
+    defer mem.Free(host as void*)
+    headers := "X-aws-ec2-metadata-token: " + token + "\r\n"
+    defer mem.Free(headers as void*)
+    ret _http_get(host, path, headers, "GET", timeout_ms, status)
 end
 
 func _creds_from_json(body: str, source: str): Credentials:
@@ -194,11 +231,29 @@ func _static_from_profile(
     ret out
 end
 
-func _resolve_profile(profile: str, o: ChainOptions, depth: int): Credentials:
+func _assume_with_file(
+    base: Config, role_arn: str, session: str, token_file: str, duration: int
+): Credentials:
+    text := os.ReadFile(token_file)
+    token := text.Trim()
+    mem.Free(text as void*)
+    defer mem.Free(token as void*)
+    ret AssumeRoleWithWebIdentity(base, role_arn, session, token, duration)
+end
+
+func _resolve_profile(
+    profile: str, o: ChainOptions, depth: int, held &: _Held
+): Credentials:
     mut name := profile
-    if name.Len() == 0: name = env.Get("AWS_PROFILE") end
+    mut env_name := ""
+    if name.Len() == 0:
+        env_name = env.Get("AWS_PROFILE")
+        name = env_name
+    end
+    defer _drop_set(env_name)
     if name.Len() == 0: name = "default" end
     if depth > o.max_role_depth:
+        held = _Held { error = true }
         ret Credentials {
             error = "the profile chain from '" + name + "' is longer than " + o.max_role_depth +
                 " steps; it is probably a loop",
@@ -217,24 +272,25 @@ func _resolve_profile(profile: str, o: ChainOptions, depth: int): Credentials:
     role_arn := _config_value(config_text, name, "role_arn")
     if role_arn.Len() == 0 or not o.follow_roles:
         mem.Free(role_arn as void*)
-        ret _static_from_profile(creds_text, config_text, name)
+        found := _static_from_profile(creds_text, config_text, name)
+        held = _Held { keys = true, source = true, error = not found.ok }
+        ret found
     end
+    defer mem.Free(role_arn as void*)
     token_file := _config_value(config_text, name, "web_identity_token_file")
     defer mem.Free(token_file as void*)
-    mut base := Config { region = _config_value(config_text, name, "region") }
-    if base.region.Len() == 0:
-        mem.Free(base.region as void*)
-        base.region = "us-east-1"
-    end
+    region := _config_value(config_text, name, "region")
+    defer mem.Free(region as void*)
+    mut base := Config { region = region }
+    if region.Len() == 0: base.region = "us-east-1" end
     base.timeout_ms = o.timeout_ms
-    mut session := _config_value(config_text, name, "role_session_name")
-    if session.Len() == 0:
-        mem.Free(session as void*)
-        session = o.session_name
-    end
+    role_session := _config_value(config_text, name, "role_session_name")
+    defer mem.Free(role_session as void*)
+    mut session := role_session
+    if role_session.Len() == 0: session = o.session_name end
     if token_file.Len() > 0:
         if not os.Exists(token_file):
-            mem.Free(role_arn as void*)
+            held = _Held { error = true }
             ret Credentials {
                 error = "the web identity token file '" + token_file + "' named by profile '" +
                     name + "' is not there",
@@ -242,10 +298,11 @@ func _resolve_profile(profile: str, o: ChainOptions, depth: int): Credentials:
                 source = SOURCE_WEB_IDENTITY
             }
         end
-        mut got := AssumeRoleWithWebIdentity(
-            base, role_arn, session, os.ReadFile(token_file).Trim(), o.duration
-        )
-        got.source = SOURCE_PROFILE + " " + name + " -> " + got.source
+        mut got := _assume_with_file(base, role_arn, session, token_file, o.duration)
+        inner := got.source
+        got.source = SOURCE_PROFILE + " " + name + " -> " + inner
+        _drop_set(inner)
+        held = _Held { source = true }
         ret got
     end
     source_profile := _config_value(config_text, name, "source_profile")
@@ -255,20 +312,27 @@ func _resolve_profile(profile: str, o: ChainOptions, depth: int): Credentials:
     mem.Free(credential_source as void*)
     defer mem.Free(kind as void*)
     mut start := Credentials {}
+    mut from := _Held {}
     if source_profile.Len() > 0:
-        start = _resolve_profile(source_profile, o, depth + 1)
+        start = _resolve_profile(source_profile, o, depth + 1, from)
     else kind == "ec2instancemetadata":
         start = FromInstanceCredentials(o.timeout_ms)
+        from = _Held { source = start.ok }
     else kind == "ecscontainer":
         start = FromContainerCredentials(o.timeout_ms)
     else kind == "environment":
         start = FromEnvironmentCredentials()
     else:
         start = _static_from_profile(creds_text, config_text, name)
+        from = _Held { keys = true, source = true, error = not start.ok }
     end
     if not start.ok:
-        mem.Free(role_arn as void*)
-        if start.code == "ProfileLoop": ret start end
+        if start.code == "ProfileLoop":
+            held = from
+            ret start
+        end
+        defer _drop_start(start, from)
+        held = _Held { source = true, error = true }
         ret Credentials {
             error = "profile '" + name + "' names a role but its starting " +
                 "credential could not be found: " + start.error,
@@ -277,7 +341,11 @@ func _resolve_profile(profile: str, o: ChainOptions, depth: int): Credentials:
         }
     end
     mut assumed := AssumeRole(Apply(base, start), role_arn, session, o.duration)
-    assumed.source = SOURCE_PROFILE + " " + name + " -> " + assumed.source
+    _drop_start(start, from)
+    inner := assumed.source
+    assumed.source = SOURCE_PROFILE + " " + name + " -> " + inner
+    _drop_set(inner)
+    held = _Held { source = true }
     ret assumed
 end
 
@@ -301,14 +369,17 @@ end
 @en "FromProfileCredentials"
 @fa "اعتبارنامه از نمایه"
 pub func FromProfileCredentials(profile: str, o: ChainOptions): Credentials:
-    ret _resolve_profile(profile, o, 0)
+    mut held := _Held {}
+    ret _resolve_profile(profile, o, 0, held)
 end
 
 @en "FromWebIdentityCredentials"
 @fa "اعتبارنامه از هویت وب"
 pub func FromWebIdentityCredentials(o: ChainOptions): Credentials:
     token_file := env.Get("AWS_WEB_IDENTITY_TOKEN_FILE")
+    defer _drop_set(token_file)
     role_arn := env.Get("AWS_ROLE_ARN")
+    defer _drop_set(role_arn)
     if token_file.Len() == 0 or role_arn.Len() == 0:
         ret Credentials {
             error = "AWS_WEB_IDENTITY_TOKEN_FILE and AWS_ROLE_ARN are not both set",
@@ -323,20 +394,25 @@ pub func FromWebIdentityCredentials(o: ChainOptions): Credentials:
             source = SOURCE_WEB_IDENTITY
         }
     end
-    mut session := env.Get("AWS_ROLE_SESSION_NAME")
-    if session.Len() == 0: session = o.session_name end
-    mut base := Config { region = env.GetOr("AWS_REGION", "us-east-1") }
+    env_session := env.Get("AWS_ROLE_SESSION_NAME")
+    defer _drop_set(env_session)
+    mut session := env_session
+    if env_session.Len() == 0: session = o.session_name end
+    region := env.Get("AWS_REGION")
+    defer _drop_set(region)
+    mut base := Config { region = region }
+    if region.Len() == 0: base.region = "us-east-1" end
     base.timeout_ms = o.timeout_ms
-    ret AssumeRoleWithWebIdentity(
-        base, role_arn, session, os.ReadFile(token_file).Trim(), o.duration
-    )
+    ret _assume_with_file(base, role_arn, session, token_file, o.duration)
 end
 
 @en "FromContainerCredentials"
 @fa "اعتبارنامه از کانتینر"
 pub func FromContainerCredentials(timeout_ms: int): Credentials:
     relative := env.Get("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI")
+    defer _drop_set(relative)
     full := env.Get("AWS_CONTAINER_CREDENTIALS_FULL_URI")
+    defer _drop_set(full)
     if relative.Len() == 0 and full.Len() == 0:
         ret Credentials {
             error = "no container credential address is set",
@@ -344,12 +420,12 @@ pub func FromContainerCredentials(timeout_ms: int): Credentials:
             source = SOURCE_CONTAINER
         }
     end
-    mut headers := ""
-    auth := env.Get("AWS_CONTAINER_AUTHORIZATION_TOKEN")
-    if auth.Len() > 0: headers = "Authorization: " + auth + "\r\n" end
-    mut host := _ECS_HOST
-    mut path := relative
-    if relative.Len() == 0:
+    mut host := ""
+    mut path := ""
+    if relative.Len() > 0:
+        host = str.Clone(_ECS_HOST)
+        path = str.Clone(relative)
+    else:
         ep := http.ParseEndpoint(full)
         if not ep.ok:
             ret Credentials {
@@ -358,16 +434,28 @@ pub func FromContainerCredentials(timeout_ms: int): Credentials:
                 source = SOURCE_CONTAINER
             }
         end
-        host = full
+        mem.Free(ep.host as void*)
         slash := str.IndexFrom(full, "/", full.Find("://") + 3)
-        path = "/"
         if slash >= 0:
             host = full.Substr(0, slash)
             path = full.Substr(slash, full.Len() - slash)
+        else:
+            host = str.Clone(full)
+            path = str.Clone("/")
         end
+    end
+    defer mem.Free(host as void*)
+    defer mem.Free(path as void*)
+    mut headers := ""
+    auth := env.Get("AWS_CONTAINER_AUTHORIZATION_TOKEN")
+    if auth.Len() > 0:
+        headers = "Authorization: " + auth + "\r\n"
+        mem.Free(auth as void*)
     end
     mut status := 0
     body := _http_get(host, path, headers, "GET", timeout_ms, status)
+    defer mem.Free(body as void*)
+    _drop_set(headers)
     if status != 200:
         ret Credentials {
             error = "the container credential provider answered " + status,
@@ -392,6 +480,7 @@ pub func FromInstanceCredentials(timeout_ms: int): Credentials:
     if ms <= 0: ms = _IMDS_TIMEOUT_MS end
     mut status := 0
     token := _imds_token(ms, status)
+    defer mem.Free(token as void*)
     if token.Len() == 0:
         if status != 0 and status != 200:
             ret Credentials {
@@ -406,19 +495,26 @@ pub func FromInstanceCredentials(timeout_ms: int): Credentials:
             source = SOURCE_INSTANCE
         }
     end
-    role := _imds_get(
+    listing := _imds_get(
         token, "/latest/meta-data/iam/security-credentials/", ms, status
-    ).Trim()
+    )
+    role := listing.Trim()
+    mem.Free(listing as void*)
+    defer mem.Free(role as void*)
     if status != 200 or role.Len() == 0:
         ret Credentials {
             error = "the instance carries no role", code = "NoCredentials", source = SOURCE_INSTANCE
         }
     end
     nl := role.Find("\n")
-    first := nl >= 0 ? role.Substr(0, nl).Trim() : role
-    body := _imds_get(
-        token, "/latest/meta-data/iam/security-credentials/" + first, ms, status
-    )
+    line := nl >= 0 ? role.Substr(0, nl) : str.Clone(role)
+    first := line.Trim()
+    mem.Free(line as void*)
+    defer mem.Free(first as void*)
+    asked := "/latest/meta-data/iam/security-credentials/" + first
+    body := _imds_get(token, asked, ms, status)
+    mem.Free(asked as void*)
+    defer mem.Free(body as void*)
     if status != 200:
         ret Credentials {
             error = "the metadata service answered " + status + " for role " + first,
@@ -437,8 +533,10 @@ pub func InstanceRegion(timeout_ms: int): str:
     if ms <= 0: ms = _IMDS_TIMEOUT_MS end
     mut status := 0
     token := _imds_token(ms, status)
+    defer mem.Free(token as void*)
     if token.Len() == 0: ret "" end
     where := _imds_get(token, "/latest/meta-data/placement/region", ms, status)
+    defer mem.Free(where as void*)
     if status != 200: ret "" end
     ret where.Trim()
 end

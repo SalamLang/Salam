@@ -502,8 +502,14 @@ heap string and `Release()` frees it with the other strings. In a chain such as
 the error you keep; the text built by the middle `Wrap` is dropped with the
 temporary error and leaks.
 
-Still not freed: errors that pass through your own functions, and the
-intermediate contexts of a `Wrap` chain longer than two.
+The messages that `encoding`, `encoding.value`, `encoding.url`, `conv`, `time`,
+`csv`, `toml`, `serde`, `msgpack`, `protobuf` wire reading and `onnx` build at
+run time are marked with `OwnMessage()`, so `e.Release()` frees them too.
+
+Still not freed: errors that pass through your own functions, the intermediate
+contexts of a `Wrap` chain longer than two, and messages that a parser keeps in
+its own state before it throws (`protobuf` schema parsing, `xml`, `json`,
+`query`, `envfile` and `regex`).
 
 ### Component state of a server rendered page
 

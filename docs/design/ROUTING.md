@@ -93,6 +93,8 @@ components in it and what was typed or opened start over, as on a first visit.
 That is also true for Back and Forward. A change of the query or the fragment
 alone keeps the page, and the layouts around it keep their state. State that
 should outlive a parameter belongs in a layout or in a global.
+A prerendered parameter page with no variables, components or lists holds no
+state of its own and is updated in place.
 
 ## What the compiler does
 

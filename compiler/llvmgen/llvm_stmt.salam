@@ -21,10 +21,8 @@ func lv_vardecl(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int):
         if v.in_derive and str.Equals(ts, "str") and not lv_dv_owned(s, a, node.a):
             cp := new_tmp(v)
             need(v, LV_H_STRCAT)
-            emit(
-                v,
-                cp + " = call ptr @salam_ll_strcat(ptr " + init_val + ", ptr " + strconst(v, "") +
-                    ")"
+            irb.Call(
+                v.ib, cp, "ptr", "@salam_ll_strcat", "ptr " + init_val + ", ptr " + strconst(v, "")
             )
             init_val = cp
         end
@@ -37,10 +35,12 @@ func lv_vardecl(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int):
         sz := new_tmp(v)
         irb.Gep(v.ib, szp, ty_of(v, s, a, ts), "null", "i32 1")
         irb.Cast(v.ib, sz, "ptrtoint", "ptr", szp, v.usize)
-        emit(
-            v,
-            "call void @llvm.memset.p0." + v.usize + "(ptr " + slot + ", i8 0, " + v.usize + " " +
-                sz + ", i1 false)"
+        irb.Call(
+            v.ib,
+            "",
+            "void",
+            "@llvm.memset.p0." + v.usize,
+            "ptr " + slot + ", i8 0, " + v.usize + " " + sz + ", i1 false"
         )
         lv_str_fill(v, s, a, slot, ts, 0)
         ret
@@ -104,11 +104,7 @@ func lv_str_fill(v &: Lv, s &: sm.Sema, a &: at.Ast, ptr: str, ts: str, depth: i
         irb.CondBr(v.ib, ck, bodyL, endL)
         emit_label(v, bodyL)
         ep := new_tmp(v)
-        emit(
-            v,
-            ep + " = getelementptr inbounds " + ty_of(v, s, a, ts) + ", ptr " + ptr +
-                ", i64 0, i64 " + iv
-        )
+        irb.GepIn(v.ib, ep, ty_of(v, s, a, ts), ptr, "i64 0, i64 " + iv)
         lv_str_fill(v, s, a, ep, array_elem(ts), depth + 1)
         nx := new_tmp(v)
         irb.Bin(v.ib, nx, "add", "i64", iv, "1")
@@ -132,11 +128,7 @@ func lv_str_fill(v &: Lv, s &: sm.Sema, a &: at.Ast, ptr: str, ts: str, depth: i
             fts := sm.ToString(s, f.ty)
             if lv_needs_str_fill(v, s, a, fts, depth + 1):
                 fp := new_tmp(v)
-                emit(
-                    v,
-                    fp + " = getelementptr inbounds " + struct_ltype(ts) + ", ptr " + ptr +
-                        ", i32 0, i32 " + co.I64Toa(idx as i64)
-                )
+                irb.GepIn(v.ib, fp, struct_ltype(ts), ptr, "i32 0, i32 " + co.I64Toa(idx as i64))
                 lv_str_fill(v, s, a, fp, fts, depth + 1)
             end
         end
@@ -249,20 +241,22 @@ func lv_compound_index_set(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int): bool:
     grts := sm.ToString(s, gsg.ret_type)
     get_ix := conv(v, s, a, ix, gp0)
     cur := new_tmp(v)
-    emit(
-        v,
-        cur + " = call " + ty_of(v, s, a, grts) + " " + gsym(
-            mangle(v, s, sname2, "operator_index", gsig)
-        ) + "(ptr " + recv + ", " + ty_of(v, s, a, gp0) + " " + get_ix + ")"
+    irb.Call(
+        v.ib,
+        cur,
+        ty_of(v, s, a, grts),
+        gsym(mangle(v, s, sname2, "operator_index", gsig)),
+        "ptr " + recv + ", " + ty_of(v, s, a, gp0) + " " + get_ix
     )
     rhs := lv_compound_value(v, s, a, n, base_op, cur, grts, p1)
     set_ix := conv(v, s, a, ix, p0)
-    emit(
-        v,
-        "call void " + gsym(
-            mangle(v, s, sname2, "operator_index_set", sig)
-        ) + "(ptr " + recv + ", " + ty_of(v, s, a, p0) + " " + set_ix + ", " + ty_of(v, s, a, p1) +
-            " " + rhs + ")"
+    irb.Call(
+        v.ib,
+        "",
+        "void",
+        gsym(mangle(v, s, sname2, "operator_index_set", sig)),
+        "ptr " + recv + ", " + ty_of(v, s, a, p0) + " " + set_ix + ", " + ty_of(v, s, a, p1) + " " +
+            rhs
     )
     ret true
 end
@@ -450,12 +444,7 @@ func lv_while(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int):
     endL := new_lbl(v, "wend")
     irb.Br(v.ib, condL)
     emit_label(v, condL)
-    emit_term(
-        v,
-        "br i1 " + as_i1(
-            v, s, a, lv_expr(v, s, a, node.a)
-        ) + ", label %" + bodyL + ", label %" + endL
-    )
+    irb.CondBr(v.ib, as_i1(v, s, a, lv_expr(v, s, a, node.a)), bodyL, endL)
     emit_label(v, bodyL)
     if v.nloop >= 64:
         lv_error(v, a, n, "loop nesting too deep")
@@ -481,12 +470,7 @@ func lv_for(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int):
     irb.Br(v.ib, condL)
     emit_label(v, condL)
     if node.b != 0:
-        emit_term(
-            v,
-            "br i1 " + as_i1(
-                v, s, a, lv_expr(v, s, a, node.b)
-            ) + ", label %" + bodyL + ", label %" + endL
-        )
+        irb.CondBr(v.ib, as_i1(v, s, a, lv_expr(v, s, a, node.b)), bodyL, endL)
     else:
         irb.Br(v.ib, bodyL)
     end
@@ -570,9 +554,7 @@ func lv_repeat(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int):
             irb.Icmp(v.ib, going_up, "sle", "i64", start_val, bound_val)
             irb.Bin(v.ib, down_step, "sub", "i64", "0", up_step)
             step_val = new_tmp(v)
-            emit(
-                v, step_val + " = select i1 " + going_up + ", i64 " + up_step + ", i64 " + down_step
-            )
+            irb.Select(v.ib, step_val, going_up, "i64", up_step, down_step)
         end
     else:
         start_val = "0"
@@ -605,9 +587,7 @@ func lv_repeat(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int):
     mut cmp := ""
     if node.c != 0 and dir_is_static:
         cmp = new_tmp(v)
-        emit(
-            v, cmp + " = icmp " + (counts_up ? "sle" : "sge") + " i64 " + cur + ", " + bound_val
-        )
+        irb.Icmp(v.ib, cmp, counts_up ? "sle" : "sge", "i64", cur, bound_val)
     else node.c != 0:
         at_or_below := new_tmp(v)
         at_or_above := new_tmp(v)
@@ -617,11 +597,8 @@ func lv_repeat(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int):
         irb.Select(v.ib, cmp, going_up, "i1", at_or_below, at_or_above)
     else:
         cmp = new_tmp(v)
-        emit(
-            v,
-            cmp + " = icmp " + (repeat_count_unsigned(
-                v, a, node.a
-            ) ? "ult" : "slt") + " i64 " + cur + ", " + bound_val
+        irb.Icmp(
+            v.ib, cmp, repeat_count_unsigned(v, a, node.a) ? "ult" : "slt", "i64", cur, bound_val
         )
     end
     irb.CondBr(v.ib, cmp, bodyL, endL)
@@ -700,11 +677,12 @@ func lv_stmt(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int):
         nf := str.Equals(node.name, sm.SF_MARK_VEC) ? 1 : 3
         repeat nf in fi:
             fp := new_tmp(v)
-            emit(
-                v,
-                fp + " = getelementptr inbounds " + ty_of(
-                    v, s, a, cad.ts
-                ) + ", ptr " + cad.ptr + ", i32 0, i32 " + co.I64Toa(fi as i64)
+            irb.GepIn(
+                v.ib,
+                fp,
+                ty_of(v, s, a, cad.ts),
+                cad.ptr,
+                "i32 0, i32 " + co.I64Toa(fi as i64)
             )
             fl := new_tmp(v)
             irb.Load(v.ib, fl, "ptr", fp, "")

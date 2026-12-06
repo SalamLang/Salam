@@ -27,6 +27,7 @@ pub struct SfCand:
     pub nasg: int = 0
     pub dup: bool = false
     pub drop: bool = false
+    pub moved: bool = false
 end
 
 func sf_is_concat(a &: at.Ast, nid: int): bool:
@@ -2026,7 +2027,7 @@ func sf_acc_rewrite(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, 
             sf_typed(a, rhs, "str", rn.sema_type)
             fresh = true
         else:
-            if sf_dupable(s, a, body, rhs):
+            if not (c.moved and at.KindOf(a, rhs) == at.AST_MATCH) and sf_dupable(s, a, body, rhs):
                 sf_dup_arms(s, a, body, rhs)
             end
             fresh = sf_owned_expr(s, a, body, rhs, 0)
@@ -2325,7 +2326,77 @@ func sf_borrowed_expr(a &: at.Ast, e: int): bool:
         (k == at.AST_LITERAL or k == at.AST_IDENTIFIER or k == at.AST_MEMBER or k == at.AST_INDEX)
 end
 
+func sf_match_yields(a &: at.Ast, m: int, out &: Vector<int>): bool:
+    repeat at.ChildCount(a, m) in i:
+        arm := at.Child(a, m, i)
+        blk := arm == 0 ? 0 : at.At(a, arm).b
+        if blk == 0 or at.KindOf(a, blk) != at.AST_BLOCK or at.ChildCount(a, blk) == 0:
+            ret false
+        end
+        mut inner := Vector {} as Vector<int>
+        su_collect_kind(a, blk, at.AST_MATCH, inner)
+        su_collect_kind(a, blk, at.AST_LAMBDA, inner)
+        nested := inner.Len() > 0
+        inner.Free()
+        last := at.Child(a, blk, at.ChildCount(a, blk) - 1)
+        if nested or last == 0 or
+            (at.KindOf(a, last) != at.AST_EXPR_STMT and at.KindOf(a, last) != at.AST_RETURN):
+            ret false
+        end
+        if at.KindOf(a, last) == at.AST_EXPR_STMT:
+            out.Push(last)
+        end
+        su_collect_kind(a, blk, at.AST_RETURN, out)
+    end
+    ret at.ChildCount(a, m) > 0
+end
+
+func sf_dupable_match(s &: Sema, a &: at.Ast, body: int, m: int): bool:
+    mn := at.At(a, m)
+    if mn.synthetic or not mn.match_is_expr:
+        ret false
+    end
+    mut ys := Vector {} as Vector<int>
+    mut ok := sf_match_yields(a, m, ys)
+    mut owned := 0
+    mut other := 0
+    repeat ys.Len() in i:
+        v := at.At(a, ys.Get(i)).a
+        if v != 0 and sf_owned_expr(s, a, body, v, 0):
+            owned++
+        else v != 0 and (sf_dupable(s, a, body, v) or sf_borrowed_expr(a, v)):
+            other++
+        else:
+            ok = false
+        end
+    end
+    ys.Free()
+    ret ok and owned > 0 and other > 0
+end
+
+func sf_dup_match(s &: Sema, a &: at.Ast, body: int, m: int):
+    mut ys := Vector {} as Vector<int>
+    sf_match_yields(a, m, ys)
+    repeat ys.Len() in i:
+        y := ys.Get(i)
+        v := at.At(a, y).a
+        if sf_dupable(s, a, body, v):
+            sf_dup_arms(s, a, body, v)
+        end
+        if not sf_owned_expr(s, a, body, v, 0):
+            copy := sf_dup(s, a, v)
+            mut yv := at.Get(a, y)
+            yv.a = copy
+            at.Put(a, y, yv)
+        end
+    end
+    ys.Free()
+end
+
 func sf_dupable(s &: Sema, a &: at.Ast, body: int, t: int): bool:
+    if t != 0 and at.KindOf(a, t) == at.AST_MATCH and str.Equals(at.At(a, t).type_str, "str"):
+        ret sf_dupable_match(s, a, body, t)
+    end
     if t == 0 or at.KindOf(a, t) != at.AST_TERNARY or not str.Equals(at.At(a, t).type_str, "str"):
         ret false
     end
@@ -2343,6 +2414,12 @@ func sf_dupable(s &: Sema, a &: at.Ast, body: int, t: int): bool:
 end
 
 func sf_dup_arms(s &: Sema, a &: at.Ast, body: int, t: int):
+    if at.KindOf(a, t) == at.AST_MATCH:
+        if sf_dupable_match(s, a, body, t):
+            sf_dup_match(s, a, body, t)
+        end
+        ret
+    end
     mut tn := at.Get(a, t)
     if tn.kind != at.AST_TERNARY or not str.Equals(tn.type_str, "str"):
         ret
@@ -2676,7 +2753,9 @@ func sf_run(s &: Sema, a &: at.Ast, fnid: int, owner: int, body: int):
     repeat cs.Len() in ci:
         mut c := cs.Get(ci)
         if c.ok and c.acc:
+            before := mvd.Len()
             c = sf_acc_eval(s, a, pm, body, c, ci, mvd, mvs)
+            c.moved = mvd.Len() > before
             cs.Set(ci, c)
         else c.ok:
             mut refs := Vector {} as Vector<int>
@@ -2711,6 +2790,9 @@ func sf_run(s &: Sema, a &: at.Ast, fnid: int, owner: int, body: int):
                 c.kind = 1
             else c.ok and c.kind == 1 and sf_server_list(s, a, pm, fnid, body, c):
                 c.kind = 4
+            end
+            if c.dup and moves > 0 and at.KindOf(a, at.At(a, c.decl).a) == at.AST_MATCH:
+                c.ok = false
             end
             if c.ok and moves > 0:
                 c.drop = sf_drop_ok(a, c)

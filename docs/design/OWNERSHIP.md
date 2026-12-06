@@ -442,14 +442,22 @@ A local only counts as holding a new string when every use of its name is inside
 its own scope. A function that also reads a global or a parameter of the same
 name elsewhere is treated as returning a borrowed string, so nothing is freed.
 
-Still not freed: a `match` where only some arms are new, results of a `throw`
-function that returns a local or a borrowed string on some path, calls through
-function values that are parameters, fields or reassigned, and temporaries
-built inside a `match` arm that yields a value.
+A `match` that yields a value, where only some arms are new strings, gets the
+other arms copied the same way as the ternary above, when it initializes a local
+that is only read, is assigned to a local that is never handed on, or is an
+argument the callee only reads. An arm that holds a lambda or another `match`
+turns this off.
 
-A `throw` function that itself uses `try` or a value `match` never counts as
-returning a new string, because the value such an expression yields is read like
-a `ret`.
+A `throw` function returns a new string when every successful `ret` does: a
+join, a call that returns a new string, `try` of another such function, or a
+local that holds one and is only read or returned. A `ret` inside a `match` that
+yields a value is the value of that arm and is not counted.
+
+Still not freed: results of a `throw` function that returns a borrowed string on
+some path, calls through function values that are parameters, fields or
+reassigned, temporaries built inside a `match` arm that yields a value, a partly
+new `match` whose local is also stored or returned, and a `str` passed by
+reference to a function that does not assign it first on every path.
 
 Lambda bodies are rewritten as units of their own, once per lambda even when
 copies of a component share its statements. Variables captured from the

@@ -76,6 +76,8 @@ struct _Reply:
     pub body: compress.ByteBuf = compress.ByteBuf {}
     pub err: str = ""
     pub url: str = ""
+    pub err_owned: bool = false
+    pub url_owned: bool = false
 end
 
 @en "Response"
@@ -96,6 +98,12 @@ pub struct Response:
     @en "url"
     @fa "نشانی"
     pub url: str = ""
+    @en "err_owned"
+    @fa "خطا از حافظه"
+    pub err_owned: bool = false
+    @en "url_owned"
+    @fa "نشانی از حافظه"
+    pub url_owned: bool = false
 end
 
 @en "BytesResponse"
@@ -116,6 +124,12 @@ pub struct BytesResponse:
     @en "url"
     @fa "نشانی"
     pub url: str = ""
+    @en "err_owned"
+    @fa "خطا از حافظه"
+    pub err_owned: bool = false
+    @en "url_owned"
+    @fa "نشانی از حافظه"
+    pub url_owned: bool = false
 end
 
 @en "RequestOptions"
@@ -454,7 +468,7 @@ pub struct Client:
         method := str.Upper(method_in)
         defer mem.Free(method as void*)
         e := _check_request(method, url_str, block)
-        if e.Len() > 0: ret _Reply { err = e, url = url_str } end
+        if e.Len() > 0: ret _Reply { err = e, url = url_str, err_owned = _request_error_owned(e) } end
         mut deadline := 0 as i64
         if o.timeout_ms > 0: deadline = sync.NowMs() + (o.timeout_ms as i64) end
         mut cur_url := url_str
@@ -465,7 +479,7 @@ pub struct Client:
         try:
             first = url.Parse(url_str)
         catch e:
-            ret _Reply { err = e.ToStr(), url = url_str }
+            ret _Reply { err = e.ToStr(), url = url_str, err_owned = true }
         end
         defer _free_url(first)
         orig_host := str.Lower(first.host)
@@ -477,18 +491,23 @@ pub struct Client:
                 try:
                     u = url.Parse(cur_url)
                 catch e:
-                    ret _Reply { err = e.ToStr(), url = cur_url }
+                    ret _Reply {
+                        err = e.ToStr(),
+                        url = cur_url,
+                        err_owned = true,
+                        url_owned = true
+                    }
                 end
             end
             hop_url := u
             reparsed := hops > 0
             defer _free_hop(hop_url, reparsed)
             se := _scheme_ok(u)
-            if se.Len() > 0: ret _Reply { err = se, url = cur_url } end
+            if se.Len() > 0: ret _Reply { err = se, url = cur_url, err_owned = true, url_owned = hops > 0 } end
             mut total_ms := 0
             if deadline > 0:
                 left := deadline - sync.NowMs()
-                if left <= 0: ret _Reply { err = "the request timed out", url = cur_url } end
+                if left <= 0: ret _Reply { err = "the request timed out", url = cur_url, url_owned = hops > 0 } end
                 total_ms = left as int
             end
             mut bad := ""
@@ -497,7 +516,7 @@ pub struct Client:
             mut hop_block := this._jar_block(
                 low_host, orig_host, str.EqualFold(u.scheme, "https"), cur_block, bad
             )
-            if bad.Len() > 0: ret _Reply { err = bad, url = cur_url } end
+            if bad.Len() > 0: ret _Reply { err = bad, url = cur_url, err_owned = true, url_owned = hops > 0 } end
             if cur_body.Len() == 0 and (cur_method == "GET" or cur_method == "HEAD"):
                 stripped := _strip_body_headers(hop_block)
                 if hop_block.Len() > 0:
@@ -519,7 +538,9 @@ pub struct Client:
             loc := _redirect_target(rep)
             if rep.err.Len() > 0 or loc.Len() == 0 or o.max_redirects <= 0:
                 _free_text(loc)
-                ret _finish(rep, o, cur_url)
+                mut done := _finish(rep, o, cur_url)
+                done.url_owned = hops > 0
+                ret done
             end
             compress.BufFree(rep.body)
             if hops >= o.max_redirects:
@@ -528,7 +549,9 @@ pub struct Client:
                     status = rep.status,
                     head = rep.head,
                     err = "stopped after " + hops + " redirects",
-                    url = cur_url
+                    url = cur_url,
+                    err_owned = true,
+                    url_owned = hops > 0
                 }
             end
             if _has_space_or_control(loc):
@@ -537,7 +560,8 @@ pub struct Client:
                     status = rep.status,
                     head = rep.head,
                     err = "the redirect target is not a valid URL",
-                    url = cur_url
+                    url = cur_url,
+                    url_owned = hops > 0
                 }
             end
             mut next := url.URL {}
@@ -549,7 +573,9 @@ pub struct Client:
                     status = rep.status,
                     head = rep.head,
                     err = "redirect: " + e.ToStr(),
-                    url = cur_url
+                    url = cur_url,
+                    err_owned = true,
+                    url_owned = hops > 0
                 }
             end
             ne := _scheme_ok(next)
@@ -562,7 +588,9 @@ pub struct Client:
                     status = rep.status,
                     head = rep.head,
                     err = why,
-                    url = cur_url
+                    url = cur_url,
+                    err_owned = true,
+                    url_owned = hops > 0
                 }
             end
             if str.EqualFold(u.scheme, "https") and str.EqualFold(next.scheme, "http"):
@@ -572,7 +600,8 @@ pub struct Client:
                     status = rep.status,
                     head = rep.head,
                     err = "refusing to follow a redirect from https to http",
-                    url = cur_url
+                    url = cur_url,
+                    url_owned = hops > 0
                 }
             end
             from_origin := _origin_of(u)
@@ -619,7 +648,9 @@ pub struct Client:
             head = rep.head,
             body = rep.body,
             err = rep.err,
-            url = rep.url
+            url = rep.url,
+            err_owned = rep.err_owned,
+            url_owned = rep.url_owned
         }
     end
 
@@ -628,7 +659,7 @@ pub struct Client:
     pub func RequestWith(method: str, url: str, body: str, extra: HashMap<str, str>): Response:
         mut bad := ""
         block := _block_of(extra, bad)
-        if bad.Len() > 0: ret Response { err = bad, url = url } end
+        if bad.Len() > 0: ret Response { err = bad, url = url, err_owned = true } end
         out := _as_response(this._run(method, url, block, body, this._opts()))
         if block.Len() > 0:
             mem.Free(block as void*)
@@ -988,6 +1019,10 @@ func _check_request(method: str, url_str: str, block: str): str:
     ret _check_block(block)
 end
 
+func _request_error_owned(msg: str): bool:
+    ret msg.StartsWith("a header line has no name: ") or msg.StartsWith("invalid header name: ")
+end
+
 func _scheme_ok(u: url.URL): str:
     if not str.EqualFold(u.scheme, "http") and not str.EqualFold(u.scheme, "https"):
         if u.scheme.Len() == 0: ret str.Clone("the URL has no scheme") end
@@ -1024,6 +1059,7 @@ func _finish(rep: _Reply, o: RequestOptions, url_str: str): _Reply:
             out.err = "the gzip body could not be decoded or is larger than the " + o.max_body +
                 "-byte limit"
             out.body = compress.NewByteBuf()
+            out.err_owned = true
             ret out
         end
         out.body = plain
@@ -1032,6 +1068,7 @@ func _finish(rep: _Reply, o: RequestOptions, url_str: str): _Reply:
         compress.BufFree(out.body)
         out.body = compress.NewByteBuf()
         out.err = "the response body is larger than the " + o.max_body + "-byte limit"
+        out.err_owned = true
     end
     ret out
 end
@@ -1041,7 +1078,9 @@ func _as_response(rep: _Reply): Response:
         status = rep.status,
         head = rep.head,
         err = rep.err,
-        url = rep.url
+        url = rep.url,
+        err_owned = rep.err_owned,
+        url_owned = rep.url_owned
     }
     mut buf := rep.body
     r.body = compress.BufToStrUnsafe(buf)
@@ -1104,7 +1143,7 @@ if SALAM_OS_WINDOWS and not SALAM_NATIVE_TLS:
         conn := WinHttpConnect(sess, whost, _port_of(u), 0)
         mem.Free(whost)
         if conn == null:
-            ret _Reply { err = "could not connect to " + u.host }
+            ret _Reply { err = "could not connect to " + u.host, err_owned = true }
         end
         defer WinHttpCloseHandle(conn)
         mut req_flags := 0
@@ -1194,6 +1233,7 @@ if SALAM_OS_WINDOWS and not SALAM_NATIVE_TLS:
                 if out.body.len > o.max_body + 65536:
                     compress.BufFree(out.body)
                     out.err = "the response body is larger than the " + o.max_body + "-byte limit"
+                    out.err_owned = true
                     reading = false
                 end
             end
@@ -1253,7 +1293,7 @@ else:
             )
         end
         mem.Free(head as void*)
-        if r.error.Len() > 0: ret _Reply { err = r.error } end
+        if r.error.Len() > 0: ret _Reply { err = r.error, err_owned = r.error_owned } end
         mut out := _Reply { status = r.status, head = r.head, body = compress.NewByteBuf() }
         compress.BufPushBytes(out.body, r.data, r.len)
         FreeRaw(r)
@@ -1276,7 +1316,7 @@ end
 func _simple_with(method: str, url_str: str, headers: HashMap<str, str>, body: str): Response:
     mut bad := ""
     block := _block_of(headers, bad)
-    if bad.Len() > 0: ret Response { err = bad, url = url_str } end
+    if bad.Len() > 0: ret Response { err = bad, url = url_str, err_owned = true } end
     defer _free_text(block)
     ret _simple(method, url_str, block, body)
 end
@@ -1324,7 +1364,7 @@ end
 pub func GetBytesWith(url: str, headers: HashMap<str, str>): BytesResponse:
     mut bad := ""
     block := _block_of(headers, bad)
-    if bad.Len() > 0: ret BytesResponse { err = bad, url = url } end
+    if bad.Len() > 0: ret BytesResponse { err = bad, url = url, err_owned = true } end
     defer _free_text(block)
     mut c := Client {}
     defer c.Free()
@@ -1336,7 +1376,7 @@ end
 pub func Do(method: str, url: str, headers: HashMap<str, str>, body: str, opts: RequestOptions): Response:
     mut bad := ""
     block := _block_of(headers, bad)
-    if bad.Len() > 0: ret Response { err = bad, url = url } end
+    if bad.Len() > 0: ret Response { err = bad, url = url, err_owned = true } end
     defer _free_text(block)
     mut c := Client { options = opts }
     defer c.Free()
@@ -1452,6 +1492,28 @@ pub func FreeResponse(r: Response):
     if r.head.Len() > 0:
         mem.Free(r.head as void*)
     end
+end
+
+@en "FreeResponseText"
+@fa "آزادسازی متن پاسخ"
+pub func FreeResponseText(r &: Response):
+    if r.err_owned: mem.Free(r.err as void*) end
+    if r.url_owned: mem.Free(r.url as void*) end
+    r.err_owned = false
+    r.url_owned = false
+    r.err = ""
+    r.url = ""
+end
+
+@en "FreeResponseText"
+@fa "آزادسازی متن پاسخ"
+pub func FreeResponseText(r &: BytesResponse):
+    if r.err_owned: mem.Free(r.err as void*) end
+    if r.url_owned: mem.Free(r.url as void*) end
+    r.err_owned = false
+    r.url_owned = false
+    r.err = ""
+    r.url = ""
 end
 
 @en "Put"

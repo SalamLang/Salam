@@ -61,14 +61,15 @@ func native_target_os(triple: str, err &: str): int:
     ) or str.Contains(triple, "mingw") or str.Contains(triple, "win32"):
         ret ng.NG_OS_WINDOWS
     end
-    if str.Contains(triple, "linux"):
+    if str.Contains(triple, "linux") or is_freebsd(triple):
         ret ng.NG_OS_LINUX
     end
     if is_apple(triple):
         ret ng.NG_OS_MACOS
     end
     err = co.Format1(
-        i18.Tr("the native backend supports Linux and Windows targets, not '%s'"), co.ArgStr(triple)
+        i18.Tr("the native backend supports Linux, FreeBSD and Windows targets, not '%s'"),
+        co.ArgStr(triple)
     )
     ret -1
 end
@@ -138,6 +139,9 @@ func native_auto_target(triple: str): bool:
     end
     if str.Contains(triple, "windows-gnu") or str.Contains(triple, "mingw"):
         ret true
+    end
+    if is_freebsd(triple):
+        ret arch == ng.NG_ARCH_X64
     end
     ret str.Contains(triple, "linux-gnu") or str.Contains(triple, "linux-musl")
 end
@@ -265,6 +269,10 @@ func musl_name(arch: str): str:
         ret "arm-linux-musleabihf"
     end
     ret arch + "-linux-musl"
+end
+
+func is_freebsd(triple: str): bool:
+    ret str.Contains(triple, "freebsd")
 end
 
 func is_apple(triple: str): bool:
@@ -988,6 +996,131 @@ func native_link_glibc(lgr: lg.Logger, obj: str, exe: str, o: lv.Options, triple
     ret 0
 end
 
+func freebsd_has(root: str): bool:
+    ret str.Len(root) > 0 and os.Exists(root + "/lib/libc.so.7") and os.Exists(
+        root + "/usr/lib/Scrt1.o"
+    ) and os.Exists(root + "/usr/lib/crti.o")
+end
+
+func freebsd_root(o: lv.Options, arch: str): str:
+    if freebsd_has(o.sysroot):
+        ret o.sysroot
+    end
+    env := os.Env("SALAM_FREEBSD_SYSROOT")
+    if freebsd_has(env):
+        ret env
+    end
+    base := cache_root() + "/salam/sysroots"
+    names := os.ListDir(base)
+    mut found := ""
+    pre := arch + "-freebsd_"
+    each nm in names:
+        if str.StartsWith(nm, pre) and freebsd_has(base + "/" + nm):
+            found = base + "/" + nm
+        end
+    end
+    names.Free()
+    ret found
+end
+
+func freebsd_lib(root: str, spec: str, kind: str, o: lv.Options): str:
+    st := static_lib_path(spec, kind, o)
+    if str.Len(st) > 0:
+        ret st
+    end
+    each cand in [
+        root + "/usr/lib/lib" + spec + ".so", root + "/lib/lib" + spec + ".so",
+        root + "/usr/lib/lib" + spec + ".a"
+    ]:
+        if os.Exists(cand):
+            ret cand
+        end
+    end
+    ret ""
+end
+
+func freebsd_link_ok(triple: str, o: lv.Options, why &: str): bool:
+    arch := tri_arch(triple)
+    root := freebsd_root(o, arch)
+    if str.Len(root) == 0:
+        why = i18.Tr(
+            "the built-in linker needs a FreeBSD sysroot (lib/libc.so.7, usr/lib/Scrt1.o); pass --sysroot or set SALAM_FREEBSD_SYSROOT to the unpacked base.txz"
+        )
+        ret false
+    end
+    repeat o.link_libs.Len() in i:
+        spec := lib_spec(o.link_libs.Get(i))
+        if str.Len(spec) == 0 or str.Equals(spec, "m") or str.Equals(spec, "c") or str.Equals(
+            spec, "pthread"
+        ):
+            continue
+        end
+        mut kind := ""
+        if i < o.link_kinds.Len():
+            kind = o.link_kinds.Get(i)
+        end
+        if str.Len(freebsd_lib(root, spec, kind, o)) == 0:
+            why = co.Format1(
+                i18.Tr("no FreeBSD library was found for '%s' in the sysroot"), co.ArgStr(spec)
+            )
+            ret false
+        end
+    end
+    ret true
+end
+
+func native_link_freebsd(lgr: lg.Logger, obj: str, exe: str, o: lv.Options, triple: str): int:
+    root := freebsd_root(o, tri_arch(triple))
+    usr := root + "/usr/lib"
+    mut l := nl.New()
+    if g_icf:
+        nl.SetIcf(l)
+    end
+    if o.protect:
+        l.strip = true
+    end
+    nl.SetDynamic(l, "/libexec/ld-elf.so.1")
+    nl.SetOsabi(l, 9)
+    nl.AddExport(l, "environ")
+    nl.AddExport(l, "__progname")
+    nl.SetSysroot(l, root)
+    nl.AddInput(l, usr + "/Scrt1.o")
+    nl.AddInput(l, usr + "/crti.o")
+    nl.AddInput(l, usr + "/crtbeginS.o")
+    nl.AddInput(l, obj)
+    each eo in o.extra_objects:
+        nl.AddInput(l, eo)
+    end
+    repeat o.link_libs.Len() in i:
+        spec := lib_spec(o.link_libs.Get(i))
+        if str.Len(spec) == 0 or str.Equals(spec, "c") or str.Equals(spec, "m") or str.Equals(
+            spec, "pthread"
+        ):
+            continue
+        end
+        mut kind := ""
+        if i < o.link_kinds.Len():
+            kind = o.link_kinds.Get(i)
+        end
+        nl.AddInput(l, freebsd_lib(root, spec, kind, o))
+    end
+    nl.AddInput(l, root + "/lib/libthr.so.3")
+    nl.AddInput(l, root + "/lib/libm.so.5")
+    nl.AddInput(l, root + "/lib/libc.so.7")
+    nl.AddInput(l, usr + "/libc_nonshared.a")
+    if os.Exists(usr + "/libgcc.a"):
+        nl.AddInput(l, usr + "/libgcc.a")
+    end
+    nl.AddInput(l, usr + "/crtendS.o")
+    nl.AddInput(l, usr + "/crtn.o")
+    if not nl.Link(l, exe):
+        lg.Log(lgr, lg.PH_DRIVER, lg.LOG_ERROR, nl.Error(l))
+        ret 1
+    end
+    lg.Log(lgr, lg.PH_DRIVER, lg.LOG_INFO, "built-in link: " + nl.Stats(l))
+    ret 0
+end
+
 func llvm_mingw_root(arch: str): str:
     tri := arch + "-w64-mingw32"
     env := os.Env("SALAM_LLVM_MINGW")
@@ -1488,6 +1621,9 @@ func builtin_pick(triple: str, o: lv.Options, why &: str): int:
     if str.Contains(triple, "windows") or str.Contains(triple, "mingw"):
         ret mingw_link_ok(triple, o, why) ? 2 : 0
     end
+    if is_freebsd(triple):
+        ret freebsd_link_ok(triple, o, why) ? 5 : 0
+    end
     ret glibc_link_ok(triple, o, why) ? 3 : 0
 end
 
@@ -1615,6 +1751,9 @@ func builtin_link_mode(lgr: lg.Logger, obj: str, exe: str, triple: str, o: lv.Op
     if kind == 4:
         ret native_link_macho(lgr, obj, exe, o)
     end
+    if kind == 5:
+        ret native_link_freebsd(lgr, obj, exe, o, tgt)
+    end
     ret native_link_glibc(lgr, obj, exe, o, triple)
 end
 
@@ -1642,6 +1781,14 @@ end
 func native_link(lgr: lg.Logger, obj: str, exe: str, triple: str, o: lv.Options): int:
     if not lib_specs_safe(lgr, o):
         ret 1
+    end
+    if is_freebsd(triple):
+        mut fwhy := ""
+        if builtin_pick(triple, o, fwhy) == 0:
+            lg.Log(lgr, lg.PH_DRIVER, lg.LOG_ERROR, fwhy)
+            ret 1
+        end
+        ret builtin_link_mode(lgr, obj, exe, triple, o, "builtin")
     end
     mut lerr := ""
     mut lrc := -1

@@ -1,0 +1,185 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+import encoding
+import mem
+import net.tcp
+import tls
+
+const ROUNDS := 4
+
+const RSA_PUBLIC := "-----BEGIN PUBLIC KEY-----" + "\n" +
+    "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA5qHnn0ptzRybKzLR1iUa" + "\n" +
+    "cTM3kY54eYVq/DDxWnq9GiLcqP61F54XqZr5uKbiOawJJt8sSVFzjBal8no23fSX" + "\n" +
+    "jSF/ZWbkAktBGP7atLxa2M0Abaq/Hck5QxabXQ9DdcOctUxcXcMR1yTGQ3Hx8naN" + "\n" +
+    "bXlG+XkiZwCsYEux0w6VA2yebi8Tf1nkDsEhJaDB7mcowPgxn9ohGviM4PeN7zif" + "\n" +
+    "rNjwUFhPFCDhIl1OVB34Qn/nE8Rg2llECbjY46qrxXS2sh10Vw1FdO7gs5pexdBP" + "\n" +
+    "AVGsxmp+BdG09RXTMnGqR96Egx8CRimOMgoBzfZnZOIMgwzk0OYFZb8FSbEffB7p" + "\n" + "1wIDAQAB" + "\n" +
+    "-----END PUBLIC KEY-----" + "\n"
+
+mut peer := tcp.Server {}
+mut raw := tcp.Server {}
+mut server_config := tls.ServerConfig {}
+
+func drop(s: str):
+    mem.Free(s as void*)
+end
+
+func serving():
+    repeat ROUNDS:
+        c := tcp.Accept(peer)
+        mut s := tls.WrapServer(c.fd, server_config)
+        if tls.ConnOk(s):
+            got := tls.Read(s, 64)
+            tls.Write(s, got)
+            drop(got)
+        end
+        tls.FreeError(s)
+        tls.Close(s)
+    end
+end
+
+func send(c: tcp.Conn, kind: int):
+    head := mem.Allocate(7 as u64)
+    bytes := head as u8*
+    bytes[0] = kind as u8
+    bytes[1] = 3 as u8
+    bytes[2] = 3 as u8
+    bytes[3] = 0 as u8
+    bytes[4] = 2 as u8
+    bytes[5] = 2 as u8
+    bytes[6] = 80 as u8
+    tcp.WriteBytes(c, head, 7)
+    mem.Free(head)
+end
+
+func drain(c: tcp.Conn):
+    mut more := true
+    until more:
+        part := tcp.Read(c, 4096)
+        more = part.Len() > 0
+        mem.Free(part as void*)
+    end
+end
+
+func rejecting():
+    repeat ROUNDS:
+        a := tcp.Accept(raw)
+        tcp.SetReadDeadline(a, 5000)
+        send(a, 21)
+        drain(a)
+        tcp.Close(a)
+        b := tcp.Accept(raw)
+        tcp.SetReadDeadline(b, 5000)
+        hello := tcp.Read(b, 4096)
+        mem.Free(hello as void*)
+        tcp.Close(b)
+    end
+end
+
+func exchange(port: int): int:
+    mut cfg := tls.NewConfig("localhost")
+    cfg.insecure_skip_verify = true
+    mut c := tls.Dial("127.0.0.1", port, cfg)
+    mut n := 0
+    if tls.ConnOk(c):
+        tls.Write(c, "ping")
+        got := tls.Read(c, 64)
+        n = got.Len()
+        drop(got)
+    end
+    tls.FreeError(c)
+    tls.Close(c)
+    ret n
+end
+
+func failure(port: int, show: bool):
+    mut c := tls.Dial("127.0.0.1", port, tls.NewConfig("localhost"))
+    if show:
+        println tls.ConnError(c)
+    end
+    tls.FreeError(c)
+    tls.FreeError(c)
+    tls.Close(c)
+end
+
+func alerted(show: bool):
+    client := tcp.Dial("127.0.0.1", tcp.Port(raw))
+    c := tcp.Accept(raw)
+    send(client, 21)
+    mut s := tls.WrapServer(c.fd, server_config)
+    if show:
+        println tls.ConnError(s)
+    end
+    tls.FreeError(s)
+    tls.Close(s)
+    tcp.Close(client)
+end
+
+func signatures(): int:
+    mut total := 0
+    mut key := tls.ParsePrivateKeyPEM("")
+    key.ec_scalar = tls.HashDigest(false, "scalar")
+    mut digest := tls.HashDigest(false, "message")
+    mut r := tls.NewZeroBuf(32)
+    mut s := tls.NewZeroBuf(32)
+    if tls.SignECDSA(key, digest, r, s): total++ end
+    mut der := tls.ECDSADerEncode(r, s, 32)
+    if tls.VerifyECDSADERWithKey(key, digest, der): total++ end
+    tls.FreeBuf(digest)
+    tls.FreeBuf(r)
+    tls.FreeBuf(s)
+    tls.FreeBuf(der)
+    tls.FreePrivateKey(key)
+    plain := encoding.Base64Encode("hello")
+    mut good := false
+    cipher := tls.RsaEncryptOaepSha1(RSA_PUBLIC, plain, good)
+    if good: total += cipher.Len() end
+    drop(cipher)
+    drop(plain)
+    ret total
+end
+
+func main:
+    peer = tcp.Bind(0)
+    raw = tcp.Bind(0)
+    unused := tcp.Bind(0)
+    closed := tcp.Port(unused)
+    tcp.CloseServer(unused)
+    server_config = tls.NewServerConfig(
+        "tests/fixtures/ssl/server.crt", "tests/fixtures/ssl/server.key"
+    )
+    println "config", server_config.ok
+    worker := spawn(serving)
+    mut echoed := 0
+    repeat ROUNDS:
+        echoed += exchange(tcp.Port(peer))
+    end
+    join(worker)
+    println "echoed", echoed
+    other := spawn(rejecting)
+    repeat ROUNDS in i:
+        failure(tcp.Port(raw), i == 0)
+        failure(tcp.Port(raw), i == 0)
+    end
+    join(other)
+    repeat ROUNDS in i:
+        failure(closed, i == 0)
+        alerted(i == 0)
+    end
+    println "signatures", signatures()
+    tls.FreeServerConfig(server_config)
+    println "after free", server_config.ok
+    tcp.CloseServer(peer)
+    tcp.CloseServer(raw)
+end

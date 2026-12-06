@@ -45,27 +45,25 @@ func lo_hp_helper(d: at.Node): bool:
         not d.is_server and not str.Equals(d.name, "main") and not str.Equals(d.name, "ریشه")
 end
 
-func lo_hp_declared(a &: at.Ast, nid: int, out &: Vector<str>):
+func lo_hp_binds(a &: at.Ast, nid: int, hidden &: Vector<str>):
     if nid == 0:
         ret
     end
     n := at.Get(a, nid)
-    if n.kind == at.AST_VAR_DECL or n.kind == at.AST_PARAM or n.kind == at.AST_EACH:
-        out.Push(n.name)
+    if n.kind == at.AST_VAR_DECL or n.kind == at.AST_PARAM or n.kind == at.AST_IDENTIFIER or
+        (n.kind == at.AST_FIELD_INIT and n.a == 0):
+        hidden.Push(n.name)
+        ret
     end
-    if n.kind == at.AST_EACH and n.c != 0:
-        out.Push(at.Get(a, n.c).name)
+    if n.kind == at.AST_FIELD_INIT:
+        lo_hp_binds(a, n.a, hidden)
     end
-    lo_hp_declared(a, n.a, out)
-    lo_hp_declared(a, n.b, out)
-    lo_hp_declared(a, n.c, out)
-    lo_hp_declared(a, n.d, out)
     each c in n.list:
-        lo_hp_declared(a, c, out)
+        lo_hp_binds(a, c, hidden)
     end
 end
 
-func lo_hp_rename(a &: at.Ast, nid: int, names: Vector<str>, hidden: Vector<str>, suffix: str):
+func lo_hp_rename(a &: at.Ast, nid: int, names: Vector<str>, hidden &: Vector<str>, suffix: str):
     if nid == 0:
         ret
     end
@@ -73,12 +71,48 @@ func lo_hp_rename(a &: at.Ast, nid: int, names: Vector<str>, hidden: Vector<str>
     if n.kind == at.AST_IDENTIFIER and lo_rt_has(names, n.name) and not lo_rt_has(hidden, n.name):
         at.SetName(a, nid, n.name + suffix)
     end
-    lo_hp_rename(a, n.a, names, hidden, suffix)
-    lo_hp_rename(a, n.b, names, hidden, suffix)
-    lo_hp_rename(a, n.c, names, hidden, suffix)
-    lo_hp_rename(a, n.d, names, hidden, suffix)
-    each c in n.list:
+    mark := hidden.Len()
+    if n.kind == at.AST_REPEAT or n.kind == at.AST_EACH or n.kind == at.AST_TRY_BLOCK:
+        lo_hp_rename(a, n.a, names, hidden, suffix)
+        if n.kind == at.AST_REPEAT:
+            lo_hp_rename(a, n.c, names, hidden, suffix)
+            lo_hp_rename(a, n.d, names, hidden, suffix)
+        end
+        hidden.Push(n.name)
+        if n.kind == at.AST_EACH and n.c != 0:
+            hidden.Push(at.Get(a, n.c).name)
+        end
+        lo_hp_rename(a, n.b, names, hidden, suffix)
+        lo_hp_rename_list(a, n.list, names, hidden, suffix)
+    else n.kind == at.AST_FUNC_DEF or n.kind == at.AST_LAMBDA or n.kind == at.AST_LAYOUT_COMPONENT:
+        lo_hp_rename_list(a, n.list, names, hidden, suffix)
+        lo_hp_rename(a, n.a, names, hidden, suffix)
+    else:
+        if n.kind == at.AST_MATCH_ARM:
+            each p in n.list:
+                lo_hp_binds(a, p, hidden)
+            end
+        end
+        lo_hp_rename(a, n.a, names, hidden, suffix)
+        lo_hp_rename(a, n.b, names, hidden, suffix)
+        lo_hp_rename(a, n.c, names, hidden, suffix)
+        lo_hp_rename(a, n.d, names, hidden, suffix)
+        lo_hp_rename_list(a, n.list, names, hidden, suffix)
+    end
+    until hidden.Len() > mark:
+        _ := hidden.Pop()
+    end
+end
+
+func lo_hp_rename_list(
+    a &: at.Ast, list: Vector<int>, names: Vector<str>, hidden &: Vector<str>, suffix: str
+):
+    each c in list:
         lo_hp_rename(a, c, names, hidden, suffix)
+        k := at.KindOf(a, c)
+        if k == at.AST_VAR_DECL or k == at.AST_PARAM or k == at.AST_DESTRUCT:
+            lo_hp_binds(a, c, hidden)
+        end
     end
 end
 
@@ -137,7 +171,6 @@ func lo_hp_file(a &: at.Ast, path: str, fprog: int):
     repeat at.ChildCount(a, fprog) in j:
         id := at.Child(a, fprog, j)
         mut hidden := Vector {} as Vector<str>
-        lo_hp_declared(a, id, hidden)
         lo_hp_rename(a, id, names, hidden, suffix)
         hidden.Free()
         mut d := at.Get(a, id)

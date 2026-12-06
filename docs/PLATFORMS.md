@@ -115,21 +115,31 @@ every other width come out the same way. Targets:
 | Linux   | x86-64, i686, AArch64, 32-bit ARM (armhf), RISC-V 64              |
 | Windows | x86-64, i686, AArch64                                             |
 | macOS   | x86-64, arm64 (and `universal-apple-macos`)                       |
-| FreeBSD | x86-64                                                            |
+| FreeBSD | x86-64, AArch64                                                   |
 | Android | AArch64, x86-64 (explicit `--backend=native`; links, not yet run) |
 
-FreeBSD (`x86_64-unknown-freebsd`) links dynamically against `libc.so.7`
-from a FreeBSD base sysroot that you supply (an unpacked `base.txz`, named by
-`SALAM_FREEBSD_SYSROOT`); a missing sysroot is an error.
+FreeBSD (`x86_64-unknown-freebsd` and `aarch64-unknown-freebsd`) links
+dynamically against `libc.so.7` from a FreeBSD base sysroot that you supply
+(an unpacked `base.txz`, named by `SALAM_FREEBSD_SYSROOT`); a missing sysroot
+is an error.
 What was verified: executables built on Linux with the built-in linker ran
 correctly on FreeBSD 14.4-RELEASE amd64, booted under qemu-system-x86_64 (TCG,
 no KVM), for hello world and about 40 programs from `tests/en` (threads,
 files, directories, JSON, compression, time zones, runtime panics) whose
-output matched the expected files. Not verified: real hardware, other
-FreeBSD releases (15.x splits out `libsys`), a static link (not
-implemented), sockets and TLS, and aarch64 or riscv64 FreeBSD, which are not
-selected automatically and have never been linked or run. OpenBSD and
-NetBSD are not supported.
+output matched the expected files. The same was done for AArch64: 599
+programs from `tests/en` (`basics`, `features`, `data`, `general`) built for
+`aarch64-unknown-freebsd14.4` ran on FreeBSD 14.4-RELEASE arm64 booted from
+the release's `bootonly.iso` under qemu-system-aarch64 (TCG, UEFI firmware),
+and 577 matched their expected output. The other 22 need compiler flags or a
+different build mode (the same programs fail the same way when built for
+x86-64 Linux with the plain command), and two
+more (`fileio`, `termcore`) failed in the first run only because of where
+the live system ran them, and passed from `/tmp` with a redirected stdin
+(counted among the 577). Not verified: real hardware, other FreeBSD releases
+(15.x splits out `libsys`), a static link (not implemented), sockets and
+TLS, and riscv64 FreeBSD, which is not selected automatically and has never
+been linked or run (there is no qemu-system-riscv64 to run it with).
+OpenBSD and NetBSD are not supported.
 
 Android executables are linked against the NDK stub libraries. They are
 verified by their ELF structure and against the NDK clang's output only; no

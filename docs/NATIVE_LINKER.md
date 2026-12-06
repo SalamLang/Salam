@@ -714,7 +714,7 @@ reads whatever the LLVM backend produces, so `--linker=builtin` works with
 | `i686-w64-windows-gnu` | PE32 | mingw-w64 |
 | `aarch64-w64-windows-gnu` | PE32+ (ARM64) | llvm-mingw (UCRT) |
 | `x86_64-apple-macos`, `arm64-apple-macos` | Mach-O PIE, ad-hoc signed | `libSystem` |
-| `x86_64-unknown-freebsd` | dynamic ELF64 PIE, `EI_OSABI` FreeBSD | FreeBSD base `libc.so.7` (sysroot) |
+| `x86_64-unknown-freebsd`, `aarch64-unknown-freebsd` | dynamic ELF64 PIE, `EI_OSABI` FreeBSD | FreeBSD base `libc.so.7` (sysroot) |
 
 Dynamic links work for every Linux target. x86-64 and AArch64 code is
 position-independent, so those are PIEs; the native backend's i686, ARM and
@@ -764,7 +764,7 @@ way, against musl's `libc.so` with `/lib/ld-musl-<arch>.so.1` as the
 interpreter (`i386` and `armhf` for i686 and ARM).
 `tools/bash/native-musl-dyn-check.sh` checks it.
 
-FreeBSD targets (`x86_64-unknown-freebsd`) link dynamically against the
+FreeBSD targets (`x86_64-unknown-freebsd` and `aarch64-unknown-freebsd`) link dynamically against the
 base system's own libraries, so they need a FreeBSD sysroot: an unpacked
 `base.txz`, given with `--sysroot`, `SALAM_FREEBSD_SYSROOT`, or a
 `<arch>-freebsd_<id>` directory under the sysroot cache. The driver links

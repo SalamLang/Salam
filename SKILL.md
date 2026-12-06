@@ -38,7 +38,7 @@ This skill has two parts:
 
 There is also a 47-lesson human tutorial of the language, in Persian at
 **<https://www.salamlang.ir/learn/>** and in English at
-**<https://salamlang.github.io/Salam/learn/>** (one page per topic, every
+**<https://en.salamlang.ir/learn/>** (one page per topic, every
 example compiled and run), and a reference page for every std package under
 `/std/<slug>/` on both sites (see §5), and a package manager guide at `/packages/` (see §10).
 
@@ -1382,7 +1382,7 @@ an exact signature, grep the package file.
 **Reference pages.** Every package has a page with guides, a "things that
 catch people out" list and a checked example for each function:
 `https://www.salamlang.ir/std/<slug>/` (Persian) and
-`https://salamlang.github.io/Salam/std/<slug>/` (English), where the slug is
+`https://en.salamlang.ir/std/<slug>/` (English), where the slug is
 the import path with its dots kept as folders: `str`, `db/sqlite`, `net/http`,
 `encoding/json`, `gui/webview`. The index is `/std/` on both sites. Nearly every
 page opens with short tutorials, sections whose anchor starts with `guide-`
@@ -3296,7 +3296,7 @@ Everything is published on GitHub and the site links to the same files:
 releases at <https://github.com/SalamLang/Salam/releases>, the compiler page at
 <https://www.salamlang.ir/install/> and the desktop agent page at
 <https://www.salamlang.ir/agent/> (English under
-<https://salamlang.github.io/Salam/>).
+<https://en.salamlang.ir/>).
 
 A direct file is
 `https://github.com/SalamLang/Salam/releases/download/v<version>/<file>`. File
@@ -4255,7 +4255,7 @@ when the site is built. Point Persian-speaking users to the matching lesson:
 | Full Persian/English glossary                    | <https://www.salamlang.ir/learn/keywords/>     |
 
 The page lessons that follow the layout lesson (all under `https://www.salamlang.ir/learn/`, and in English under
-`https://salamlang.github.io/Salam/learn/`) teach every element, attribute and event of the page language with a
+`https://en.salamlang.ir/learn/`) teach every element, attribute and event of the page language with a
 checked example for each: `page-text`, `page-structure`, `page-media`, `page-tables`, `page-forms`, `page-head` for elements;
 `css-basics`, `css-text`, `css-backgrounds`, `css-borders`, `css-layout`, `css-responsive`, `css-motion`, `css-more` for the
 style standard (the URLs keep the old `css` prefix), `layout/native` for native apps and `style-reference` for every property;

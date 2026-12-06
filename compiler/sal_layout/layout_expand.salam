@@ -248,6 +248,145 @@ func frame_free(f &: LoFrame):
     f.slot_provided.Free()
     f.derived.Free()
     f.shadow.Free()
+    repeat f.copy_nodes.Len() in c:
+        mut cv := f.copy_nodes.Get(c)
+        cv.Free()
+    end
+    f.put_group.Free()
+    f.put_node.Free()
+    f.put_whole.Free()
+    f.copy_group.Free()
+    f.copy_nodes.Free()
+    f.stateful.Free()
+    f.placed.Free()
+end
+
+func frame_note_put(f &: LoFrame, group: str, nid: int, whole: bool):
+    f.put_group.Push(is_default_slot_name(group) ? "" : group)
+    f.put_node.Push(nid)
+    f.put_whole.Push(whole)
+end
+
+func lo_placeholder_count(a &: at.Ast, nid: int, group: str): int:
+    if nid == 0:
+        ret 0
+    end
+    n := at.Get(a, nid)
+    mut count := 0
+    if n.kind == at.AST_LAYOUT_ELEMENT and is_slot_placeholder_name(n.name):
+        sname := slot_attr_name(a, nid)
+        if str.Equals(is_default_slot_name(sname) ? "" : sname, group):
+            count++
+        end
+    end
+    if n.kind == at.AST_IF or n.kind == at.AST_EACH:
+        ret count + lo_placeholder_count(a, n.b, group) + lo_placeholder_count(a, n.c, group)
+    end
+    if n.kind == at.AST_LAYOUT_ELEMENT or n.kind == at.AST_BLOCK:
+        repeat at.ChildCount(a, nid) in i:
+            count += lo_placeholder_count(a, at.Child(a, nid, i), group)
+        end
+    end
+    ret count
+end
+
+func lo_state_marks(): int:
+    ret g_lo_wi_mark.Len() + g_lo_ws_decl.Len() + g_lo_state_placed
+end
+
+func lo_expand_copies(
+    ex &: LoExpand,
+    a &: at.Ast,
+    body: int,
+    fr &: LoFrame,
+    caller &: LoFrame,
+    dir: str,
+    depth: int
+):
+    mut done := Vector {} as Vector<str>
+    defer done.Free()
+    repeat fr.put_group.Len() in i:
+        group := fr.put_group.Get(i)
+        if lo_str_in(done, group):
+            continue
+        end
+        done.Push(group)
+        places := lo_placeholder_count(a, body, group)
+        fr.stateful.Push(group)
+        if places < 2:
+            continue
+        end
+        repeat places - 1:
+            mut copy := Vector {} as Vector<int>
+            repeat fr.put_group.Len() in k:
+                if not str.Equals(fr.put_group.Get(k), group):
+                    continue
+                end
+                if fr.put_whole.Get(k):
+                    expand_items(ex, a, copy, fr.put_node.Get(k), caller, dir, depth)
+                else:
+                    expand_item(ex, a, copy, fr.put_node.Get(k), caller, dir, depth)
+                end
+            end
+            fr.copy_group.Push(group)
+            fr.copy_nodes.Push(copy)
+        end
+    end
+end
+
+func lo_str_in(v: Vector<str>, s: str): bool:
+    each x in v:
+        if str.Equals(x, s):
+            ret true
+        end
+    end
+    ret false
+end
+
+func lo_place_again(
+    ex &: LoExpand, a &: at.Ast, out &: Vector<int>, at_node: int, fr &: LoFrame, group: str
+): bool:
+    mut nth := 0
+    each seen in fr.placed:
+        if str.Equals(seen, group):
+            nth++
+        end
+    end
+    fr.placed.Push(group)
+    if not lo_str_in(fr.stateful, group):
+        ret false
+    end
+    g_lo_state_placed++
+    if nth == 0:
+        ret false
+    end
+    mut left := nth - 1
+    repeat fr.copy_group.Len() in i:
+        if not str.Equals(fr.copy_group.Get(i), group):
+            continue
+        end
+        if left == 0:
+            copy := fr.copy_nodes.Get(i)
+            each made in copy:
+                out.Push(made)
+            end
+            ret true
+        end
+        left--
+    end
+    n := at.Get(a, at_node)
+    lg.LogAtHelp(
+        ex.log,
+        lg.PH_DRIVER,
+        lg.LOG_ERROR,
+        ex.cur_file,
+        n.begin_line as int,
+        n.begin_col as int,
+        i18.Tr("keep one 'content:' or 'Outlet:' there and change what surrounds it"),
+        i18.Tr("E431: content that keeps its own state cannot be shown this many times")
+    )
+    ex.errors++
+    ret true
 end
 
 func frame_slot_index(f &: LoFrame, name: str): int:
@@ -1251,6 +1390,7 @@ func expand_component(
     defer bound_params.Free()
     mut named_seen := Vector {} as Vector<str>
     defer named_seen.Free()
+    state_marks := lo_state_marks()
     repeat at.ChildCount(a, invocation) in i2:
         aid := at.Child(a, invocation, i2)
         an := at.Get(a, aid)
@@ -1403,6 +1543,7 @@ func expand_component(
                     )
                 end
                 before := fr.content.Len()
+                frame_note_put(fr, "", aid, true)
                 expand_items(ex, a, fr.content, aid, caller, dir, depth)
                 if fr.content.Len() > before:
                     got_content = true
@@ -1461,6 +1602,7 @@ func expand_component(
                     )
                 end
                 named_seen.Push(sname)
+                frame_note_put(fr, sname, aid, true)
                 mut svec := Vector {} as Vector<int>
                 expand_items(
                     ex, a, svec, aid, caller, dir, depth
@@ -1525,6 +1667,7 @@ func expand_component(
                     stripped := slot_strip_routing_attrs(
                         a, aid
                     )
+                    frame_note_put(fr, routed_name, stripped, false)
                     expand_item(ex, a, cvec2, stripped, caller, dir, depth)
                     repeat cvec2.Len() in ti:
                         tmp.Push(cvec2.Get(ti))
@@ -1543,6 +1686,7 @@ func expand_component(
                 else:
                     before := fr.content.Len()
                     mut cvec := fr.content
+                    frame_note_put(fr, "", aid, false)
                     expand_item(ex, a, cvec, aid, caller, dir, depth)
                     fr.content = cvec
                     if fr.content.Len() > before:
@@ -1553,6 +1697,7 @@ func expand_component(
             end
         else an.kind == at.AST_IF or an.kind == at.AST_EACH:
             before2 := fr.content.Len()
+            frame_note_put(fr, "", aid, false)
             expand_item(ex, a, fr.content, aid, caller, dir, depth)
             if fr.content.Len() > before2:
                 got_content = true
@@ -1608,6 +1753,9 @@ func expand_component(
             )
             ex.errors++
         end
+    end
+    if lo_state_marks() != state_marks:
+        lo_expand_copies(ex, a, at.Get(a, comp_def).a, fr, caller, dir, depth)
     end
     ev_mark := lo_bub_mark()
     defer lo_bub_pop(ev_mark)
@@ -2300,6 +2448,9 @@ func expand_item(
 
         if fr.present and not fr.page and is_slot_placeholder_name(item.name):
             sname := slot_attr_name(a, iid)
+            if lo_place_again(ex, a, out, iid, fr, is_default_slot_name(sname) ? "" : sname):
+                ret
+            end
             if is_default_slot_name(sname):
                 // Default slot precedence: explicit default slot provider/content first,
                 // otherwise fallback to unnamed/default-routed children collected in content.

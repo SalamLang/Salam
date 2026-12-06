@@ -716,7 +716,7 @@ reads whatever the LLVM backend produces, so `--linker=builtin` works with
 | `aarch64-w64-windows-gnu` | PE32+ (ARM64) | llvm-mingw (UCRT) |
 | `x86_64-apple-macos`, `arm64-apple-macos` | Mach-O PIE, ad-hoc signed | `libSystem` |
 | `x86_64-unknown-freebsd`, `aarch64-unknown-freebsd` | dynamic ELF64 PIE, `EI_OSABI` FreeBSD | FreeBSD base `libc.so.7` (sysroot) |
-| `x86_64-unknown-openbsd` | dynamic ELF64 PIE, `EI_OSABI` OpenBSD | OpenBSD base `libc.so.<major>.<minor>` (sysroot) |
+| `x86_64-unknown-openbsd`, `aarch64-unknown-openbsd` | dynamic ELF64 PIE, `EI_OSABI` OpenBSD | OpenBSD base `libc.so.<major>.<minor>` (sysroot) |
 | `x86_64-unknown-netbsd` | dynamic ELF64 PIE, `EI_OSABI` NetBSD | NetBSD base `libc.so.12` (sysroot) |
 
 Dynamic links work for every Linux target. x86-64 and AArch64 code is
@@ -784,7 +784,7 @@ versions (`FBSD_1.0` and so on) go through the same `DT_VERNEED` path as
 glibc's. There is no static FreeBSD link. A missing sysroot is an error;
 the build does not fall back to the host's linker.
 
-The OpenBSD target (`x86_64-unknown-openbsd`) is dynamic only, because OpenBSD
+The OpenBSD targets (`x86_64-unknown-openbsd` and `aarch64-unknown-openbsd`) are dynamic only, because OpenBSD
 accepts system calls only from `libc.so`. It needs an OpenBSD sysroot: the
 `usr/lib` and `usr/libexec` files of `base<NN>.tgz`, given with `--sysroot`,
 `SALAM_OPENBSD_SYSROOT`, or an `<arch>-openbsd_<id>` directory under the

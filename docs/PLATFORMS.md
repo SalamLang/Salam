@@ -117,6 +117,7 @@ every other width come out the same way. Targets:
 | macOS   | x86-64, arm64 (and `universal-apple-macos`)                |
 | FreeBSD | x86-64, AArch64                                            |
 | OpenBSD | x86-64                                                     |
+| NetBSD  | x86-64                                                     |
 | Android | AArch64, x86-64, armv7, i686 (explicit `--backend=native`) |
 
 FreeBSD (`x86_64-unknown-freebsd` and `aarch64-unknown-freebsd`) links
@@ -154,8 +155,21 @@ as -1 or false) and for the system information calls, and `reality_time_diff`
 crashes with SIGSEGV (not investigated). Not verified: real hardware, other
 OpenBSD releases, CPUs that enforce indirect-branch tracking (qemu TCG does not emulate it, so the
 `PT_OPENBSD_NOBTCFI` opt-out is untested), sockets and TLS, threads
-(`libpthread`), and AArch64 OpenBSD, which is not supported. NetBSD is not
-supported.
+(`libpthread`), and AArch64 OpenBSD, which is not supported.
+
+NetBSD (`x86_64-unknown-netbsd`) links dynamically against `libc.so.12` from a
+NetBSD sysroot that you supply (`base.tar.xz` and `comp.tar.xz`, named by
+`SALAM_NETBSD_SYSROOT`); a missing sysroot is an error. What was verified:
+executables built on Linux with the built-in linker ran on NetBSD 11.0 amd64,
+booted from `boot-com.iso` under qemu-system-x86_64 (TCG, no KVM), using the
+installer's own root file system and libraries. Hello world and 47 programs from
+`tests/en` (`basics`, `features`, `data`, `general`) printed exactly the
+expected output, and 22 of 24 programs from `tests/en/stdlib` did. The two
+others: `env_demo` reports one failed check (not investigated) and
+`reality_time_diff` did not finish within 20 seconds. Not verified: real
+hardware, other NetBSD releases, PaX MPROTECT enforcement (the default is off),
+sockets and TLS, threads, static links (not implemented), and AArch64 NetBSD,
+which is not supported.
 
 Android executables are linked against the NDK stub libraries. The i686
 target was run on the Android 6.0 x86 system image under the SDK emulator

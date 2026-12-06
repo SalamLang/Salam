@@ -13,6 +13,7 @@
 
 package aws
 
+import mem
 import str
 import encoding.xml
 
@@ -195,9 +196,9 @@ end
 
 func _entry_of(node: xml.XMLNode, encoded: bool): ObjectEntry:
     mut e := ObjectEntry {
-        key = _decoded(_xml_text(node, "Key"), encoded),
+        key = _xml_name(node, "Key", encoded),
         size = _xml_int(node, "Size"),
-        etag = Unquote(_xml_text(node, "ETag")),
+        etag = _xml_unquoted(node, "ETag"),
         last_modified = _xml_text(node, "LastModified"),
         storage_class = _xml_text(node, "StorageClass"),
         version_id = _xml_text(node, "VersionId"),
@@ -207,17 +208,24 @@ func _entry_of(node: xml.XMLNode, encoded: bool): ObjectEntry:
     owner := xml.Child(node, "Owner")
     if xml.Found(owner):
         e.owner = _xml_text(owner, "DisplayName")
-        if e.owner.Len() == 0: e.owner = _xml_text(owner, "ID") end
+        if e.owner.Len() == 0:
+            mem.Free(e.owner as void*)
+            e.owner = _xml_text(owner, "ID")
+        end
     end
     ret e
 end
 
 func _fill_prefixes(root: xml.XMLNode, out &: ObjectList, encoded: bool):
     group := xml.Children(root, "CommonPrefixes")
+    defer group.items.Free()
     mut i := 0
     until i < group.items.Len():
-        p := _decoded(_xml_text(group.items.Get(i), "Prefix"), encoded)
-        if p.Len() > 0: out.prefixes.Push(p) end
+        p := _xml_name(group.items.Get(i), "Prefix", encoded)
+        if p.Len() > 0: out.prefixes.Push(p)
+        else:
+            mem.Free(p as void*)
+        end
         i++
     end
 end
@@ -226,6 +234,7 @@ func _fill_contents(
     root: xml.XMLNode, tag: str, out &: ObjectList, encoded: bool, marker: bool
 ):
     rows := xml.Children(root, tag)
+    defer rows.items.Free()
     mut i := 0
     until i < rows.items.Len():
         mut e := _entry_of(rows.items.Get(i), encoded)
@@ -247,7 +256,8 @@ end
 func _parse_list(res: Result): ObjectList:
     if not res.ok: ret _list_failure(res) end
     mut ok := false
-    root := _xml_decode(res.body, ok)
+    mut root := _xml_decode(res.body, ok)
+    defer _xml_free(root)
     if not ok:
         ret ObjectList {
             status = res.status, error = "the listing could not be parsed", code = "MalformedXML"
@@ -258,15 +268,16 @@ func _parse_list(res: Result): ObjectList:
         ok = true,
         status = res.status,
         name = _xml_text(root, "Name"),
-        prefix = _decoded(_xml_text(root, "Prefix"), encoded),
-        delimiter = _decoded(_xml_text(root, "Delimiter"), encoded),
+        prefix = _xml_name(root, "Prefix", encoded),
+        delimiter = _xml_name(root, "Delimiter", encoded),
         truncated = _xml_bool(root, "IsTruncated"),
         next_token = _xml_text(root, "NextContinuationToken"),
-        next_key_marker = _decoded(_xml_text(root, "NextKeyMarker"), encoded),
+        next_key_marker = _xml_name(root, "NextKeyMarker", encoded),
         next_version_marker = _xml_text(root, "NextVersionIdMarker")
     }
     if out.next_token.Len() == 0:
-        out.next_token = _decoded(_xml_text(root, "NextMarker"), encoded)
+        mem.Free(out.next_token as void*)
+        out.next_token = _xml_name(root, "NextMarker", encoded)
     end
     _fill_contents(root, "Contents", out, encoded, false)
     _fill_contents(root, "Version", out, encoded, false)
@@ -311,7 +322,9 @@ pub func S3List(cfg: Config, o: ListOptions): ObjectList:
     mut r := NewRequest("GET", "")
     SetQuery(r, "list-type", "2")
     _list_query(r, o, true)
-    ret _parse_list(Do(cfg, r))
+    res := Do(cfg, r)
+    defer _drop_wire(res)
+    ret _parse_list(res)
 end
 
 @en "S3ListPrefix"
@@ -332,7 +345,9 @@ pub func S3ListV1(cfg: Config, o: ListOptions, marker: str): ObjectList:
     mut r := NewRequest("GET", "")
     _list_query(r, o, false)
     if marker.Len() > 0: SetQuery(r, "marker", marker) end
-    ret _parse_list(Do(cfg, r))
+    res := Do(cfg, r)
+    defer _drop_wire(res)
+    ret _parse_list(res)
 end
 
 @en "S3ListAll"
@@ -393,7 +408,9 @@ pub func S3ListVersions(
     if version_marker.Len() > 0:
         SetQuery(r, "version-id-marker", version_marker)
     end
-    ret _parse_list(Do(cfg, r))
+    res := Do(cfg, r)
+    defer _drop_wire(res)
+    ret _parse_list(res)
 end
 
 @en "S3Keys"

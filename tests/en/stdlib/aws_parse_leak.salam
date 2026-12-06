@@ -1,0 +1,128 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package main
+
+import aws
+import mem
+import str
+
+const LISTING := "<?xml version=\"1.0\"?><ListBucketResult kind=\"v2\"><Name>box</Name>" +
+    "<Prefix>a%20b</Prefix><EncodingType>url</EncodingType><IsTruncated>false</IsTruncated>" +
+    "<Contents><Key>one%20two</Key><Size>42</Size><ETag>\"abc\"</ETag>" +
+    "<LastModified>2026-01-02T03:04:05Z</LastModified>" + "<Owner><ID>42</ID></Owner></Contents>" +
+    "<CommonPrefixes><Prefix>dir%2F</Prefix></CommonPrefixes></ListBucketResult>"
+
+const QUEUE := "<ReceiveMessageResponse><ReceiveMessageResult><Message>" +
+    "<MessageId>m1</MessageId><Body>hello</Body><ReceiptHandle>r1</ReceiptHandle>" +
+    "<MD5OfBody>x</MD5OfBody><Attribute><Name>SentTimestamp</Name><Value>1000</Value>" +
+    "</Attribute><Attribute><Name></Name><Value>drop</Value></Attribute>" +
+    "</Message></ReceiveMessageResult></ReceiveMessageResponse>"
+
+const TOKEN := "<AssumeRoleResponse><AssumeRoleResult><Credentials>" +
+    "<AccessKeyId>AKID</AccessKeyId><SecretAccessKey>SECRET</SecretAccessKey>" +
+    "<SessionToken>TOKEN</SessionToken><Expiration>2026-01-02T03:04:05Z</Expiration>" +
+    "</Credentials></AssumeRoleResult></AssumeRoleResponse>"
+
+func drop(s: str):
+    mem.Free(s as void*)
+end
+
+func listing(): bool:
+    mut l := aws.ParseListing(LISTING, 200)
+    e := l.items.Get(0)
+    good := l.ok and l.prefix == "a b" and e.key == "one two" and e.etag == "abc" and
+        e.owner == "42" and e.size == 42 and l.prefixes.Get(0) == "dir/"
+    drop(l.name)
+    drop(l.prefix)
+    drop(l.delimiter)
+    drop(l.next_token)
+    drop(l.next_key_marker)
+    drop(l.next_version_marker)
+    drop(e.key)
+    drop(e.etag)
+    drop(e.last_modified)
+    drop(e.storage_class)
+    drop(e.version_id)
+    drop(e.owner)
+    drop(l.prefixes.Get(0))
+    l.items.Free()
+    l.prefixes.Free()
+    ret good
+end
+
+func queue(): bool:
+    mut got := aws.ParseReceive(QUEUE, 200)
+    mut m := got.items.Get(0)
+    good := got.ok and m.id == "m1" and m.body == "hello" and m.sent_epoch == 1 and aws.HeaderCount(
+        m.attributes
+    ) == 1
+    drop(m.id)
+    drop(m.body)
+    drop(m.receipt)
+    drop(m.md5)
+    drop(aws.HeaderNameAt(m.attributes, 0))
+    drop(aws.HeaderValueAt(m.attributes, 0))
+    aws.HeaderFree(m.attributes)
+    aws.HeaderFree(m.message_attributes)
+    got.items.Free()
+    ret good
+end
+
+func token(): bool:
+    c := aws.ParseCredentials(TOKEN, 200, "AssumeRole")
+    good := c.ok and c.access_key == "AKID" and c.secret_key == "SECRET"
+    drop(c.access_key)
+    drop(c.secret_key)
+    drop(c.session_token)
+    drop(c.expires)
+    ret good
+end
+
+func signing(): bool:
+    mut cfg := aws.NewConfig("http://127.0.0.1:9000", "box")
+    cfg.access_key = "AKID"
+    cfg.secret_key = "SECRET"
+    mut r := aws.NewRequest("PUT", "a/b c")
+    aws.SetQuery(r, "versionId", "7")
+    aws.SetText(r, "payload")
+    canonical := aws.CanonicalRequest(cfg, r, 1000000)
+    head := aws.PreparedHead(cfg, r, 1000000)
+    url := aws.S3PresignAt(cfg, "GET", "a/b c", 60, 1000000)
+    mut c := aws.NewQueryCall("sts", "GetCallerIdentity", aws.STS_VERSION)
+    call := aws.PreparedCall(cfg, c, 1000000)
+    good := str.Contains(
+        canonical, "PUT\n/box/a/b%20c\nversionId=7"
+    ) and str.Contains(
+        head, "Authorization: AWS4-HMAC-SHA256"
+    ) and str.Contains(url, "X-Amz-Signature=") and str.Contains(call, "Action=GetCallerIdentity")
+    drop(canonical)
+    drop(head)
+    drop(url)
+    drop(call)
+    aws.HeaderFree(r.query)
+    aws.HeaderFree(r.headers)
+    aws.CallFree(c)
+    ret good
+end
+
+func main:
+    mut passed := 0
+    repeat 20:
+        if listing(): passed++ end
+        if queue(): passed++ end
+        if token(): passed++ end
+        if signing(): passed++ end
+    end
+    println "passed", passed
+end

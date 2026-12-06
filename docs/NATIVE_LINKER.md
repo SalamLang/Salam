@@ -716,6 +716,7 @@ reads whatever the LLVM backend produces, so `--linker=builtin` works with
 | `aarch64-w64-windows-gnu` | PE32+ (ARM64) | llvm-mingw (UCRT) |
 | `x86_64-apple-macos`, `arm64-apple-macos` | Mach-O PIE, ad-hoc signed | `libSystem` |
 | `x86_64-unknown-freebsd`, `aarch64-unknown-freebsd` | dynamic ELF64 PIE, `EI_OSABI` FreeBSD | FreeBSD base `libc.so.7` (sysroot) |
+| `x86_64-unknown-openbsd` | dynamic ELF64 PIE, `EI_OSABI` OpenBSD | OpenBSD base `libc.so.<major>.<minor>` (sysroot) |
 
 Dynamic links work for every Linux target. x86-64 and AArch64 code is
 position-independent, so those are PIEs; the native backend's i686, ARM and
@@ -781,6 +782,26 @@ executable, are exported in `.dynsym` (`AddExport`). FreeBSD's symbol
 versions (`FBSD_1.0` and so on) go through the same `DT_VERNEED` path as
 glibc's. There is no static FreeBSD link. A missing sysroot is an error;
 the build does not fall back to the host's linker.
+
+The OpenBSD target (`x86_64-unknown-openbsd`) is dynamic only, because OpenBSD
+accepts system calls only from `libc.so`. It needs an OpenBSD sysroot: the
+`usr/lib` and `usr/libexec` files of `base<NN>.tgz`, given with `--sysroot`,
+`SALAM_OPENBSD_SYSROOT`, or an `<arch>-openbsd_<id>` directory under the
+sysroot cache. The driver links `crt0.o`, `crtbegin.o`, the program, the
+versioned `libpthread`, `libm` and `libc` (OpenBSD names them
+`libc.so.104.0` and so on, with no unversioned symlink, so the driver
+globs `usr/lib/<name>.so.*`), `libcompiler_rt.a` and `crtend.o`. The ELF header
+carries `EI_OSABI` 12, `PT_INTERP` is `/usr/libexec/ld.so`, and the file gets
+the `.note.openbsd.ident` note in a `PT_NOTE` (OpenBSD identifies its native
+binaries by it) plus an empty `PT_OPENBSD_NOBTCFI` header, which opts the
+program out of indirect-branch tracking because the native backend does not
+emit `endbr64` landing pads. OpenBSD's `crtbegin.o` walks `__CTOR_LIST__`
+(`-1`, entries, `0`), so the linker keeps `.ctors` and `.dtors` input
+sections in their own contiguous output sections (`KeepCtors`), and it pads
+`RELRO` to a page boundary (`SetRelroPad`) because `ld.so` makes the whole
+relocation-read-only page read-only. `PT_OPENBSD_RANDOMIZE` is not written, so
+the retguard cookies in the start files stay zero, which still passes their
+check.
 
 With the LLVM backend the driver asks LLVM for an object instead of an
 executable and hands it to the same dispatcher the native backend uses.

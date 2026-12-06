@@ -104,7 +104,7 @@ ignored, as is every attribute not named here.
 | `nonnull`                              | Parameters            | Non-null pointer fact                                       |
 | `noreturn`                             | `define`, `call`      | No code after the call                                      |
 | `noinline`, `alwaysinline`             | `define`              | Inliner decisions                                           |
-| `memory(none)`, `memory(read)`, `memory(argmem: read)` | `declare` | Read-only call (GVN and LICM may reuse or hoist it) |
+| `memory(none)`, `memory(read)`, `memory(argmem: read)` | `declare`, `define` (`none` and `read` only) | Read-only call (GVN and LICM may reuse or hoist it) |
 | `x86_stdcallcc`                        | `declare`, `call`     | i686 Windows stdcall                                        |
 | `ccc`                                  | `call`                | Forces the C convention                                     |
 | `"salam-abi"`                          | `declare`             | Function of another package unit, called with the internal convention (`driver_unitsplit.salam`) |

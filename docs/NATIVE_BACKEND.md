@@ -623,6 +623,16 @@ then goes through:
    all need that flag. Without it the PNG filter scoring loop (five `int`
    sums over bytes, `j >= 4` guards) stayed scalar at 89 instructions per
    byte; with it the loop splits, vectorizes and takes 28.
+   A `define` whose header carries `memory(read)` or `memory(none)` (what
+   llvmgen writes for a `pure` function that returns no owned heap) counts as
+   a read-only call, as a `declare` with those attributes already did: GVN
+   reuses the result of an identical call while no store intervenes, and LICM
+   hoists a call with invariant arguments out of a loop
+   (`SALAM_NG_OFF=fnro` turns it off). A loop that calls a `noinline pure`
+   function twice with the same argument, 2000 times, goes from 175.2 million
+   to 0.24 million instructions under callgrind. None of the 46 benchmark
+   programs has a `pure` function of its own (the three in `std/str` have a
+   single call site), so their counts and outputs do not change.
 6. Block merging and jump threading, which turns short-circuit `and`/`or`
    chains into direct branches. A block that only compares a phi with a
    constant and branches is bypassed by every predecessor that feeds the phi

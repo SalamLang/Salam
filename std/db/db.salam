@@ -16,6 +16,9 @@
 package db
 
 import str
+import mem
+
+const _FRESH_SLOTS := 24
 
 @en "SQLITE"
 @fa "اس کیو لایت"
@@ -60,6 +63,12 @@ pub const TYPE_TEXT := 3
 @en "TYPE_BLOB"
 @fa "نوع دودویی"
 pub const TYPE_BLOB := 4
+
+mut _fresh_kinds := [
+    0 as i64, 0 as i64, 0 as i64, 0 as i64, 0 as i64, 0 as i64, 0 as i64, 0 as i64, 0 as i64,
+    0 as i64, 0 as i64, 0 as i64, 0 as i64, 0 as i64, 0 as i64, 0 as i64, 0 as i64, 0 as i64,
+    0 as i64, 0 as i64, 0 as i64, 0 as i64, 0 as i64, 0 as i64
+]
 
 @en "Rows"
 @fa "ردیف ها"
@@ -157,6 +166,71 @@ pub interface Connection:
     func Close(): int
 end
 
+func _rows_parts(r: dyn Rows, data &: void*): i64:
+    cell := mem.AllocateZeroed(64 as u64)
+    typed := cell as dyn Rows* typed[0] = r
+    words := cell as void**
+    data = words[0]
+    kind := words[1] as i64
+    mem.Free(cell)
+    ret kind
+end
+
+func _tx_parts(t: dyn Tx, data &: void*): i64:
+    cell := mem.AllocateZeroed(64 as u64)
+    typed := cell as dyn Tx* typed[0] = t
+    words := cell as void**
+    data = words[0]
+    kind := words[1] as i64
+    mem.Free(cell)
+    ret kind
+end
+
+func _mark(kind: i64):
+    repeat _FRESH_SLOTS in i:
+        if _fresh_kinds[i] == kind: ret end
+        if _fresh_kinds[i] == 0 as i64:
+            _fresh_kinds[i] = kind
+            ret
+        end
+    end
+end
+
+func _marked(kind: i64): bool:
+    repeat _FRESH_SLOTS in i:
+        if _fresh_kinds[i] == kind: ret true end
+    end
+    ret false
+end
+
+func _release(r: dyn Rows):
+    if _fresh_kinds[0] == 0 as i64: ret end
+    mut data := null as void*
+    if _marked(_rows_parts(r, data)): mem.Free(data) end
+end
+
+func _release(t: dyn Tx):
+    if _fresh_kinds[0] == 0 as i64: ret end
+    mut data := null as void*
+    if _marked(_tx_parts(t, data)): mem.Free(data) end
+end
+
+@en "FreshRows"
+@fa "سطرهای تازه"
+pub func FreshRows(r: dyn Rows): dyn Rows:
+    mut data := null as void*
+    _mark(_rows_parts(r, data))
+    ret r
+end
+
+@en "FreshTx"
+@fa "تراکنش تازه"
+pub func FreshTx(t: dyn Tx): dyn Tx:
+    mut data := null as void*
+    _mark(_tx_parts(t, data))
+    ret t
+end
+
 @en "QueryInt"
 @fa "پرسمان عدد"
 pub func QueryInt(c: dyn Connection, sql: str): int:
@@ -168,6 +242,7 @@ pub func QueryInt(c: dyn Connection, sql: str): int:
         end
         r.Close()
     end
+    _release(r)
     ret out
 end
 
@@ -182,6 +257,7 @@ pub func QueryInt64(c: dyn Connection, sql: str): i64:
         end
         r.Close()
     end
+    _release(r)
     ret out
 end
 
@@ -196,6 +272,7 @@ pub func QueryFloat(c: dyn Connection, sql: str): f64:
         end
         r.Close()
     end
+    _release(r)
     ret out
 end
 
@@ -210,6 +287,7 @@ pub func QueryText(c: dyn Connection, sql: str): str:
         end
         r.Close()
     end
+    _release(r)
     ret out
 end
 
@@ -224,6 +302,7 @@ pub func CountRows(c: dyn Connection, sql: str): int:
         end
         r.Close()
     end
+    _release(r)
     ret n
 end
 
@@ -253,17 +332,21 @@ end
 pub func InTx(c: dyn Connection, stmts: Vector<str>): bool:
     t := c.Begin()
     if not t.Ok():
+        _release(t)
         ret false
     end
     mut i := 0
     until i < stmts.Len():
         if t.Exec(stmts.Get(i)) != 0:
             t.Rollback()
+            _release(t)
             ret false
         end
         i++
     end
-    ret t.Commit() == 0
+    done := t.Commit() == 0
+    _release(t)
+    ret done
 end
 
 @en "QuoteLiteral"

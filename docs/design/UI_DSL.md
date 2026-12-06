@@ -221,6 +221,16 @@ section 1); design tokens and themes are in section 2 of that file;
 accessibility and assets are in `UI_COMPONENTS.md`; navigation, forms and
 `bind`, testing, hot reload and gestures are in `UI_BEHAVIOUR.md`.
 
+The logical sides are `margin start`, `margin end`, `padding start`,
+`padding end`, and `start` and `end` for the distance from the edge, which may
+also be written `inset start` and `inset end`.
+
+A state block (`disabled:` ... `end`) may also hold a CSS property outside the
+standard on the web target (it warns W171). A style `if` takes only standard
+properties (page settings such as `title`, written in an `if` outside every
+element, still work): anything else is E255 or E436 at its own line, and a state block
+given something that is not a style property is E435.
+
 ## Reactivity
 
 The page writes plain variables and handlers; the compiler works out who

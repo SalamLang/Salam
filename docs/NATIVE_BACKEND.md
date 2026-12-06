@@ -633,16 +633,35 @@ then goes through:
    to 0.24 million instructions under callgrind. None of the 46 benchmark
    programs has a `pure` function of its own (the three in `std/str` have a
    single call site), so their counts and outputs do not change.
-   Other Salam facts were looked at and not carried. Value ranges from the
-   range-check codes (`!range`) and Vector lengths would only remove bounds
-   checks, and a `--release` build has none: the inner loops of quicksort
-   (16) and matrix multiplication (15) already compile to bare loads from a
-   hoisted data pointer, so there is nothing for them to remove. `nonnull`
-   has no null check to delete in release code, and `noalias` on owned
-   Vector data would not change those loops either, since the data pointer
-   is already loop-invariant under the TBAA classes. A struct copy that
-   could be elided is unmeasured. These can be revisited once llvmgen's typed
-   sink lands and a benchmark shows a loop that still reloads or checks.
+   Other Salam facts were tried as prototypes and not kept. Each prototype
+   assumed the fact in nativegen without llvmgen printing it (an upper bound
+   on what the real fact could give, and unsound where noted), and ran all 46
+   benchmark programs with native `--release` under callgrind, outputs
+   compared:
+   - Ranges and Vector length (`!range [0, 2^31)` on the length field, or any
+     `i32` load at displacement 8, fed into value ranges, nsw, widening and
+     trip counts): all 46 programs execute exactly the same number of
+     instructions. No benchmark calls `Len()` in a loop, and a `--release`
+     build has no bounds checks to remove.
+   - `nonnull` (every `ptr == null` compare of a loaded pointer folded):
+     no program improves; `41_matrix_stdlib_smallops` gets 0.7% worse
+     (373.7M to 376.3M). The three hash map programs ran 3 to 4 times fewer
+     instructions only because the assumption is wrong for them and they
+     print different output.
+   - `noalias` for fresh allocations (a call to any function in the module
+     that returns a pointer counted as an allocation site for GVN and LICM,
+     the way `malloc` is): all 46 programs unchanged. nativegen already keeps
+     per-allocation-site epochs, so the loops that matter hold their data
+     pointer in a register already.
+   - Struct copy elision: the benchmark IR has no `llvm.memcpy` in a user
+     function (one in the panic and print runtime only), so there is
+     nothing to elide.
+   Against the LLVM backend, native is slower on 15_matrix_mult (2.3x),
+   10_pi_leibniz, 27_edit_distance and a dozen other loops, but the IR that
+   LLVM gets carries none of these facts either, so the gap is vectorization
+   and unrolling, not missing Salam facts. The compiler self-compile under
+   callgrind was not run (hours per run). The ideas can be revisited when a
+   benchmark shows a loop that still reloads or checks.
 6. Block merging and jump threading, which turns short-circuit `and`/`or`
    chains into direct branches. A block that only compares a phi with a
    constant and branches is bypassed by every predecessor that feeds the phi

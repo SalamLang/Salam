@@ -137348,8 +137348,13 @@ end
 guard++
 mem.Free(line as void*)
 end
-c.last_reply = full
 c.last_code = _code_of(full)
+if full.Len() == 0:
+mem.Free(full as void*)
+c.last_reply = ""
+else:
+c.last_reply = full
+end
 ret c.last_code
 end
 func _send(c &: Client, line: str): int:
@@ -138214,6 +138219,7 @@ import time
 import net.tcp
 import net.internal.rawsock
 import tls
+import sync
 extern:
 func fopen(path: str, mode: str): void*
 func fclose(stream: void*): int
@@ -138291,6 +138297,9 @@ pub require_tls: bool = false
 @en "idle_timeout_ms"
 @fa "مهلت بیکاری میلی‌ثانیه"
 pub idle_timeout_ms: int = 300000
+@en "max_sessions"
+@fa "بیشینه نشست همزمان"
+pub max_sessions: int = 64
 end
 @en "Server"
 @fa "سرور"
@@ -138307,6 +138316,13 @@ pub running: bool = false
 @en "tls_cfg"
 @fa "پیکربندی تی‌ال‌اس"
 pub tls_cfg: tls.ServerConfig = tls.ServerConfig {}
+end
+struct _Job:
+pub fd: i64 = -1
+pub cfg: Config = Config {}
+pub tcfg: tls.ServerConfig = tls.ServerConfig {}
+pub done: i64* = null
+pub thread: i64 = 0
 end
 struct FtpData:
 pub open: bool = false
@@ -138408,8 +138424,9 @@ end
 func _slashed(path: str): str:
 if SALAM_OS_WINDOWS:
 ret str.Replace(path, "\\", "/")
-end
+else:
 ret str.Clone(path)
+end
 end
 func _virt_resolve(cwd: str, arg: str): str:
 if arg.len() == 0:
@@ -138469,8 +138486,9 @@ slashed := str.Replace(p, "\\", "/")
 out := slashed.Lower()
 _free_str(slashed)
 ret out
-end
+else:
 ret str.Clone(p)
+end
 end
 func _under(root: str, r: str): bool:
 if str.Equals(r, root) or str.Equals(root, "/"):
@@ -139924,6 +139942,54 @@ s.secure = true
 end
 _session_serve(s)
 end
+func _job_thread(arg: void*):
+job := arg as _Job*
+_serve_conn(job[0].fd, job[0].cfg, job[0].tcfg)
+atomic_store(job[0].done, 1 as i64)
+end
+func _job_end(address: i64):
+job := (address as void*) as _Job*
+join(job[0].thread)
+mem.Free(job[0].done as void*)
+mem.Free(job as void*)
+end
+func _reap(jobs &: Vector<i64>):
+mut i := 0
+until i < jobs.Len():
+job := (jobs.Get(i) as void*) as _Job*
+if atomic_load(job[0].done) != 0:
+_job_end(jobs.Get(i))
+jobs.Set(i, jobs.Get(jobs.Len() - 1))
+jobs.Pop()
+else:
+i++
+end
+end
+end
+func _turn_away(c: tcp.Conn):
+tcp.Write(c, "421 Too many connections, try again later\r\n")
+tcp.Close(c)
+end
+func _start(jobs &: Vector<i64>, srv: Server, c: tcp.Conn):
+_reap(jobs)
+if srv.config.max_sessions > 0 and jobs.Len() >= srv.config.max_sessions:
+_turn_away(c)
+ret
+end
+job := mem.AllocateZeroed(size(_Job) as u64) as _Job*
+job[0].fd = c.fd
+job[0].cfg = srv.config
+job[0].tcfg = srv.tls_cfg
+job[0].done = mem.AllocateZeroed(8 as u64) as i64*
+job[0].thread = spawn(_job_thread, job as void*)
+if job[0].thread == 0:
+mem.Free(job[0].done as void*)
+mem.Free(job as void*)
+_turn_away(c)
+ret
+end
+jobs.Push(job as i64)
+end
 @en "NewConfig"
 @fa "پیکربندی نو"
 pub func NewConfig(): Config:
@@ -139983,12 +140049,24 @@ end
 @fa "خدمت"
 pub func Serve(srv &: Server):
 srv.running = tcp.Ok(srv.listener)
+mut jobs := Vector {} as Vector<i64>
 until srv.running:
-_served := ServeOnce(srv)
+c := tcp.Accept(srv.listener)
+if not tcp.ConnOk(c):
+sync.SleepMs(5)
+else not srv.running:
+tcp.Close(c)
+else:
+_start(jobs, srv, c)
+end
 if not tcp.Ok(srv.listener):
 srv.running = false
 end
 end
+repeat jobs.Len() in i:
+_job_end(jobs.Get(i))
+end
+jobs.Free()
 end
 @en "google"
 @fa "گوگل"

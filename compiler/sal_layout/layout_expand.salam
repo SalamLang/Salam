@@ -81,6 +81,16 @@ func slot_attr_name(a &: at.Ast, nid: int): str:
     ret ""
 end
 
+func lo_is_placeholder_meta(a &: at.Ast, nid: int): bool:
+    n := at.Get(a, nid)
+    if n.kind != at.AST_LAYOUT_ATTR:
+        ret false
+    end
+    ret str.Equals(n.name, "name") or str.Equals(n.name, "نام") or str.Equals(
+        n.name, "slot"
+    ) or str.Equals(n.name, "جایگاه") or (n.value_bool and lo_row_key_name(n.name))
+end
+
 func slot_strip_routing_attrs(a &: at.Ast, nid: int): int:
     // Clone an element/slot node while removing slot-routing metadata attrs so
     // routing hints do not leak into generated output.
@@ -852,6 +862,45 @@ func report_private_component(ex &: LoExpand, a &: at.Ast, invocation: int, ci: 
     ex.errors++
 end
 
+func lo_report_self_use(ex &: LoExpand, a &: at.Ast, invocation: int, ci: int): bool:
+    mut chain := ""
+    each open in ex.open_comps:
+        if open == ci or chain.Len() > 0:
+            chain += ex.comp_name.Get(open) + " > "
+        end
+    end
+    if chain.Len() == 0:
+        ret false
+    end
+    ex.errors++
+    ex.dropped++
+    n := at.Get(a, invocation)
+    name := ex.comp_name.Get(ci)
+    where := ex.cur_file + ":" + co.U64Toa(n.begin_line as u64) + ":" + co.U64Toa(n.begin_col as u64)
+    each seen in g_lo_self_use:
+        if str.Equals(seen, where):
+            ret true
+        end
+    end
+    g_lo_self_use.Push(where)
+    lg.LogAtHelp(
+        ex.log,
+        lg.PH_DRIVER,
+        lg.LOG_ERROR,
+        ex.cur_file,
+        n.begin_line as int,
+        n.begin_col as int,
+        co.Format1(
+            i18.Tr(
+                "a component cannot use itself yet (%s); for a tree, draw a flat list with a depth on each row"
+            ),
+            co.ArgStr(chain + name)
+        ),
+        co.Format1(i18.Tr("E430: component '%s' includes itself"), co.ArgStr(name))
+    )
+    ret true
+end
+
 func expand_comp_body(
     ex &: LoExpand, a &: at.Ast, out &: Vector<int>, body: int, fr &: LoFrame, ci: int, depth: int
 ):
@@ -859,7 +908,9 @@ func expand_comp_body(
     saved_file := ex.cur_file
     ex.cur_prog = ex.comp_prog.Get(ci)
     ex.cur_file = ex.comp_file.Get(ci)
+    ex.open_comps.Push(ci)
     expand_items(ex, a, out, body, fr, ex.comp_dir.Get(ci), depth)
+    _open := ex.open_comps.Pop()
     ex.cur_prog = saved_prog
     ex.cur_file = saved_file
 end
@@ -1373,6 +1424,9 @@ func expand_component(
     depth: int
 ):
     comp_name := ex.comp_name.Get(ci)
+    if lo_report_self_use(ex, a, invocation, ci):
+        ret
+    end
     if depth > K_LO_MAX_DEPTH:
         lg.Log(
             ex.log,
@@ -2698,7 +2752,9 @@ func expand_item(
             mut fb := Vector {} as Vector<int>
             expand_items(ex, a, fb, iid, fr, dir, depth)
             repeat fb.Len() in fi:
-                out.Push(fb.Get(fi))
+                if not lo_is_placeholder_meta(a, fb.Get(fi)):
+                    out.Push(fb.Get(fi))
+                end
             end
             fb.Free()
             ret
@@ -2756,8 +2812,12 @@ func expand_item(
             fr.shadow.Push(at.Get(a, item.c).name)
         end
         g_lo_each_depth++
+        dropped := ex.dropped
         cn.b = expand_container(ex, a, item.b, fr, dir, depth)
         g_lo_each_depth--
+        if ex.dropped > dropped:
+            cn.value_int = lo_lost_binds(a, item) as u64
+        end
         until fr.shadow.Len() > mark:
             _sh := fr.shadow.Pop()
         end
@@ -2769,13 +2829,26 @@ func expand_item(
     out.Push(iid)
 end
 
+func lo_lost_binds(a &: at.Ast, loop: at.Node): int:
+    mut lost := 0
+    if lo_rt_uses(a, loop.b, loop.name):
+        lost = 1
+    end
+    if loop.c != 0 and lo_rt_uses(a, loop.b, at.Get(a, loop.c).name):
+        lost += 2
+    end
+    ret lost
+end
+
 func expand_container(ex &: LoExpand, a &: at.Ast, cid: int, fr &: LoFrame, dir: str, depth: int): int:
     blk := at.NewNode(a, at.AST_BLOCK)
     copy_span(a, blk, cid)
     mut kids := Vector {} as Vector<int>
+    dropped := ex.dropped
     expand_items(ex, a, kids, cid, fr, dir, depth)
     mut bn := at.Get(a, blk)
     mut old := bn.list
+    bn.synthetic = kids.Len() == 0 and ex.dropped > dropped
     bn.list = kids
     at.Put(a, blk, bn)
     old.Free()
@@ -2800,6 +2873,7 @@ func expand_if(ex &: LoExpand, a &: at.Ast, iid: int, fr &: LoFrame, dir: str, d
     cn.a = cond
     cn.b = then_b
     cn.c = else_b
+    cn.value_bool = cond != item.a
     at.Put(a, cp, cn)
     ret cp
 end
@@ -3112,6 +3186,9 @@ func expand_items(
         expand_item(ex, a, out, cid, fr, dir, depth)
         if ci.kind == at.AST_LAYOUT_ELEMENT and is_slot_placeholder_name(ci.name):
             lo_row_key_slot(a, out, first_out, cid, fr)
+            if fr.present and not fr.page and out.Len() == first_out:
+                ex.dropped++
+            end
         end
     end
 end

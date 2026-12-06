@@ -47,7 +47,7 @@ Style properties are plain attributes, and the standard vocabulary is the same o
 
 ## Components and reuse {#components}
 
-A `component` (`بخش`) is a reusable piece of UI with parameters, used like a custom element. `content: end` marks the slot where nested children are inserted. To share components across files, include them (e.g. `include = "parts.salam"`, path relative to the including file). A component is private to the file that defines it; write `pub component` (`همگانی بخش`) to let other files use it. Using a private component from another file is error E232. The English name of a `pub component` must be written in PascalCase (`MyCard`, not `my_card`); anything else is error E290, and Persian names are exempt. A component with no parameters is written without parentheses, `component Footer:`. Empty parentheses, `component Footer():`, are error E270.
+A `component` (`بخش`) is a reusable piece of UI with parameters, used like a custom element. `content: end` marks the slot where nested children are inserted. To share components across files, include them (e.g. `include = "parts.salam"`, path relative to the including file). A component is private to the file that defines it; write `pub component` (`همگانی بخش`) to let other files use it. Using a private component from another file is error E232. The English name of a `pub component` must be written in PascalCase (`MyCard`, not `my_card`); anything else is error E290, and Persian names are exempt. A component with no parameters is written without parentheses, `component Footer:`. Empty parentheses, `component Footer():`, are error E270. A component cannot use itself, directly or through another component: that is error E430.
 
 {{example.layout-component}}
 

@@ -144,7 +144,7 @@ quoted address, `import "github.com/owner/repo"`. There is no `salam publish`:
 a package is published by pushing a `vX.Y.Z` Git tag. A library's entry file is
 at the repository root and named after the repository; only `pub` names are
 visible to users. Guide: `docs/PACKAGES.md`, or `/packages/` on
-<https://salamlang.github.io/Salam/> and <https://www.salamlang.ir/>.
+<https://en.salamlang.ir/> and <https://www.salamlang.ir/>.
 
 Each page under `/std/<package>/` of those sites opens with tutorials (anchors
 `#guide-...`); read them before using an unfamiliar package. Desktop windows

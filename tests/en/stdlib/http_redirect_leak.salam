@@ -14,6 +14,7 @@
 import net.http
 import net.tcp
 import mem
+import str
 
 const rounds := 10
 
@@ -34,6 +35,11 @@ func answer(c: tcp.Conn):
         )
     else got.StartsWith("GET /c"):
         tcp.Write(c, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+    else got.StartsWith("GET /huge"):
+        filler := str.Repeat("a", 70000)
+        tcp.Write(c, "HTTP/1.1 200 OK\r\nX: ")
+        tcp.Write(c, filler)
+        mem.Free(filler as void*)
     else got.StartsWith("GET /zbad"):
         tcp.Write(
             c,
@@ -50,18 +56,47 @@ func answer(c: tcp.Conn):
 end
 
 func serve():
-    repeat rounds * 7:
+    repeat rounds * 8:
         answer(tcp.Accept(origin))
     end
 end
 
 func fetch(client &: http.Client, url: str): int:
-    r := client.Get(url)
+    mut r := client.Get(url)
     code := r.status
-    if r.err.Len() > 0: mem.Free(r.err as void*) end
-    if (r.url as void*) != (url as void*): mem.Free(r.url as void*) end
     http.FreeResponse(r)
+    http.FreeResponseText(r)
+    http.FreeResponseText(r)
     ret code
+end
+
+func failures(client &: http.Client, url: str): int:
+    mut total := 0
+    mut method := client.Request("B D", url, "")
+    total += method.err.Len()
+    http.FreeResponseText(method)
+    mut header := client.RequestRaw("GET", url, "no name\r\n", "")
+    total += header.err.Len()
+    http.FreeResponseText(header)
+    mut scheme := client.Get("ftp://x/y")
+    total += scheme.err.Len()
+    http.FreeResponseText(scheme)
+    mut refused := client.RequestBytes("GET", "http://127.0.0.1:1/", "", "")
+    total += refused.err.Len()
+    http.FreeResponseText(refused)
+    ep := http.ParseEndpoint("http://127.0.0.1:1/")
+    mut raw := http.SendRawTimeout(ep, "GET / HTTP/1.1\r\n\r\n", null, 0, 2000)
+    total += raw.error.Len()
+    http.FreeRawText(raw)
+    http.FreeRaw(raw)
+    mem.Free(ep.host as void*)
+    big := http.ParseEndpoint(url)
+    mut huge := http.SendRawTimeout(big, "GET /huge HTTP/1.1\r\n\r\n", null, 0, 5000)
+    total += huge.error.Len()
+    http.FreeRawText(huge)
+    http.FreeRaw(huge)
+    mem.Free(big.host as void*)
+    ret total
 end
 
 func main:
@@ -74,12 +109,15 @@ func main:
     bad := "http://127.0.0.1:" + port + "/zbad"
     loop := "http://127.0.0.1:" + port + "/loop"
     mut sum := 0
+    mut failed := 0
     repeat rounds:
         sum += fetch(client, a)
         sum += fetch(client, bad)
         sum += fetch(client, loop)
+        failed += failures(client, a)
     end
     println "redirect statuses: " + sum
+    println "failure texts: " + failed
     join(worker)
     client.Free()
     tcp.CloseServer(origin)

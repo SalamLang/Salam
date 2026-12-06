@@ -11,6 +11,7 @@ var __stSeen = {},
     ":invalid",
     "::placeholder",
     "::selection",
+    ":focus-visible",
   ];
 var __stUnit = {
   px: "px",
@@ -831,10 +832,7 @@ function __stCss(prop, text) {
     }
     if (d.n === "mask image") {
       return (
-        "-webkit-mask-image:" +
-        out.join(",") +
-        ";mask-image:" +
-        out.join(",")
+        "-webkit-mask-image:" + out.join(",") + ";mask-image:" + out.join(",")
       );
     }
     return (

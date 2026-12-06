@@ -408,7 +408,9 @@ as `box-shadow:0 1px 3px 0 #0000001a,0 1px 2px -1px #0000001a`.
 | `backdrop-blur-md`                    | `backdrop blur = 12`                                                              | `تاری پشت`    |
 | `backdrop-brightness-50` and the rest | `backdrop brightness = 0.5`, and the same with `backdrop` in front of each filter | `روشنایی پشت` |
 | `mix-blend-multiply`                  | `blend = "multiply"`                                                              | `آمیختگی`     |
-| `drop-shadow-*`                       | no equivalent yet; use `shadow`                                                   |               |
+| `drop-shadow-lg`                      | `drop shadow = 0, 10, 8, "#0000000a"`                                             | `سایه پیکره`  |
+| `bg-clip-text text-transparent`       | `clip text = true`                                                                | `برش متن`     |
+| `[mask-image:...]`                    | `mask image` with the gradients of `background`                                   | `تصویر نقاب`  |
 
 The filters combine: `blur = 4` and `grayscale = 1` on the same element both
 apply.
@@ -644,9 +646,6 @@ write instead.
 
 | Tailwind                                                                                     | Write instead                                                                                                                                |
 | -------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
-| `group-hover:`, `peer-*:`                                                                    | state in a variable set by `mouse enter`/`mouse leave` or `focus` handlers, then a style `if`; or style the parent itself                    |
-| `focus-visible:`                                                                             | `focus` (also shows on mouse focus), or rely on the base `:focus-visible` ring and colour it with `accent`                                   |
-| `animate-spin`, `animate-pulse`, `@keyframes`                                                | a `transition` between two style values that a state variable switches                                                                       |
 | `last:`, `nth-*:`                                                                            | an `if` on the `each` index                                                                                                                  |
 | `aria-*:`, `data-*:`, `open:`                                                                | a style `if` on the state variable that sets the attribute                                                                                   |
 | `before:`, `after:` (generated content)                                                      | a real child element                                                                                                                         |
@@ -659,42 +658,50 @@ write instead.
 | `float-*`, `clear-*`, `columns-*` (text columns), `table-*` layout                           | `row`, `grid` and the `table` elements                                                                                                       |
 | `list-disc`, `list-none`                                                                     | the list elements' defaults                                                                                                                  |
 | `align-middle`, `indent-*`, `break-words`, `hyphens-*`, `text-balance`, `underline-offset-*` | no equivalent                                                                                                                                |
-| `object-[position]`, `bg-fixed`, `bg-clip-text`                                              | no equivalent                                                                                                                                |
-| `drop-shadow-*`                                                                              | `shadow`                                                                                                                                     |
+| `object-[position]`, `bg-fixed`                                                              | no equivalent                                                                                                                                |
 | `resize`, `appearance-none`, `will-change-*`, `scroll-smooth`, `snap-*`                      | no equivalent                                                                                                                                |
 | `h-dvh`, `h-svh`, `w-[60ch]`, `min()`, `max()`, `clamp()`                                    | `100vh`, `em` and length sums (`100% - 20`); the units are `px`, `%`, `em`, `rem`, `vw`, `vh`, `vmin`, `vmax` and `fr`                       |
-| arbitrary properties (`[mask-image:...]`)                                                    | no equivalent: Salam never takes raw CSS                                                                                                     |
+| arbitrary properties (`[prop:value]`)                                                        | no equivalent: Salam never takes raw CSS                                                                                                     |
 
-`group-hover:` with a variable: the card sets `hot` and its heading reads it.
+`group-hover:`, `peer-*:`, `focus-visible:` and `@keyframes` have their own
+forms. `group = true` marks the element whose state the descendants follow,
+`peer = true` the element whose state the later siblings follow, and
+`animation Name:` with `play = Name` runs keyframes (in web builds).
 
 ```salam
-component Card(title: str):
-    hot := false
-    box:
-        padding = 16
-        border = 1, "solid", "#e5e7eb"
-        mouse enter = (): hot = true end
-        mouse leave = (): hot = false end
-        heading:
-            size = 3
-            margin = 0
-            content = title
-            if hot:
-                color = "#2563eb"
-            end
-        end
+animation Pulse:
+    duration = 2s
+    repeat = forever
+    at 50%:
+        opacity = 0.5
     end
 end
 
 page:
-    Card: title = "Hover the card" end
+    box:
+        group = true
+        padding = 16
+        border = 1, "solid", "#e5e7eb"
+        heading:
+            size = 3
+            margin = 0
+            group hover color = "#2563eb"
+            content = "Hover the card"
+        end
+    end
+    button:
+        focus visible outline = 2, "solid", "#2563eb"
+        play = Pulse
+        content = "Save"
+    end
 end
 ```
 
-Coming: keyframe animations and a `focus visible` state are being built on a
-branch and are not on `main` yet. `container width` conditions and
-group states (`in card hover`) are designed in
-`docs/design/UI_STATES_THEMES.md` but not implemented.
+A group or peer style takes a fixed value. For anything else, keep a variable
+set by `mouse enter` and `mouse leave` and use a style `if`.
+
+`container width` conditions and named group states (`in card hover`) are
+designed in `docs/design/UI_STATES_THEMES.md` but not implemented.
 
 ## Web and native
 

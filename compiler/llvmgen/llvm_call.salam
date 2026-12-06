@@ -6,6 +6,7 @@ include co "../sal_core.salam"
 include tok "../token.salam"
 include at "../ast.salam"
 include sm "../semantic/semantic.salam"
+include irb "../irb/irb.salam"
 
 func param_is_ref(s &: sm.Sema, a &: at.Ast, sig: int, i: int): bool:
     decl := sm.SigAt(s, sig).decl
@@ -99,7 +100,7 @@ func emit_arg(
     end
     if str.Equals(ty, "i64") and not str.Equals(v.usize, "i64") and libc_size_param(cname, i):
         t := new_tmp(v)
-        emit(v, t + " = trunc i64 " + ref2 + " to " + v.usize)
+        irb.Cast(v.ib, t, "trunc", "i64", ref2, v.usize)
         ty = v.usize
         ref2 = t
     end
@@ -237,7 +238,7 @@ func call_user(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int, nm: str): Llv:
     cc := is_ext ? ex_call_cc(v, s, a, sig, fname) : StdcallCc(v, fname)
     iok := is_ext ? lv_extern_io_pre(v, fname) : 0
     if str.Equals(rts, "void"):
-        emit(v, "call" + cc + " void" + callty + " " + gsym(fname) + "(" + argsx + ")")
+        irb.CallX(v.ib, "", cc, "void", callty, gsym(fname), argsx)
         lv_extern_io_post(v, iok)
         ret make_llv("0", "void")
     end
@@ -263,7 +264,7 @@ func call_user(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int, nm: str): Llv:
         ret make_llv(r0, rts)
     end
     r := new_tmp(v)
-    emit(v, r + " = call" + cc + " " + rty + callty + " " + gsym(fname) + "(" + argsx + ")")
+    irb.CallX(v.ib, r, cc, rty, callty, gsym(fname), argsx)
     lv_extern_io_post(v, iok)
     ret make_llv(r, rts)
 end
@@ -279,10 +280,10 @@ func lv_extern_io_pre(v &: Lv, nm: str): int:
     end
     if v.single_threaded:
         need(v, LV_H_OUTBUF)
-        emit(v, "call void @salam_out_flush()")
+        irb.Call(v.ib, "", "void", "@salam_out_flush", "")
     end
     need(v, LV_H_STDIO)
-    emit(v, "call void @salam_stdio_sync()")
+    irb.Call(v.ib, "", "void", "@salam_stdio_sync", "")
     if k == 2 and v.single_threaded:
         ret 2
     end
@@ -291,7 +292,7 @@ end
 
 func lv_extern_io_post(v &: Lv, k: int):
     if k == 2:
-        emit(v, new_tmp(v) + " = call i32 @fflush(ptr null)")
+        irb.Call(v.ib, new_tmp(v), "i32", "@fflush", "ptr null")
     else k == 3:
         emit(v, "store volatile i8 1, ptr @salam_stdio_dirty, align 1")
     end
@@ -320,7 +321,7 @@ func len_of(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int, arg: int): Llv:
     if is_slice(ts):
         val := lv_expr(v, s, a, arg)
         l := new_tmp(v)
-        emit(v, l + " = extractvalue { ptr, i64 } " + val.ref + ", 1")
+        irb.ExtractValue(v.ib, l, "{ ptr, i64 }", val.ref, "1")
         ret make_llv(conv(v, s, a, make_llv(l, "i64"), "i32"), "i32")
     end
     if str.Len(ts) > 0 and idx_byte(ts, 91) >= 0:
@@ -336,7 +337,7 @@ func len_of(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int, arg: int): Llv:
     end
     val2 := lv_expr(v, s, a, arg)
     l2 := new_tmp(v)
-    emit(v, l2 + " = call " + v.usize + " @strlen(ptr " + val2.ref + ")")
+    irb.Call(v.ib, l2, v.usize, "@strlen", "ptr " + val2.ref)
     ret make_llv(usize_to_i32(v, l2), "i32")
 end
 
@@ -367,7 +368,7 @@ func emit_call(
     is_ext := sig_is_extern(s, a, sig)
     cc := is_ext ? ex_call_cc(v, s, a, sig, fname) : ""
     if str.Equals(rts, "void"):
-        emit(v, "call" + cc + " void" + callty + " " + gsym(fname) + "(" + argsx + ")")
+        irb.CallX(v.ib, "", cc, "void", callty, gsym(fname), argsx)
         ret make_llv("0", "void")
     end
     if is_ext:
@@ -478,12 +479,12 @@ func call_runtime(
     co.SbFree(ab)
     rts := sm.ToString(s, sm.SigAt(s, sig).ret_type)
     if str.Equals(rts, "void"):
-        emit(v, "call void " + gsym(rtname) + "(" + argsx + ")")
+        irb.Call(v.ib, "", "void", gsym(rtname), argsx)
         out2 = make_llv("0", "void")
         ret true
     end
     r := new_tmp(v)
-    emit(v, r + " = call " + ty_of(v, s, a, rts) + " " + gsym(rtname) + "(" + argsx + ")")
+    irb.Call(v.ib, r, ty_of(v, s, a, rts), gsym(rtname), argsx)
     out2 = make_llv(r, rts)
     ret true
 end
@@ -499,7 +500,7 @@ func call_runtime_val(
     touch_pkg_named(v, s, a, sm.SymAt(s, pk).pkgname)
     ensure_fn(v, s, a, sm.SigAt(s, sig).decl, 0, sm.SymAt(s, pk).members)
     r := new_tmp(v)
-    emit(v, r + " = call " + retty + " " + gsym(rtname) + "(" + argty + " " + argref + ")")
+    irb.Call(v.ib, r, retty, gsym(rtname), argty + " " + argref)
     ret r
 end
 
@@ -520,7 +521,7 @@ func call_vec_str(
     end
     vty := ty_of(v, s, a, vts)
     cnt := new_tmp(v)
-    emit_alloca(v, cnt + " = alloca i32")
+    irb.Alloca(v.ib, cnt, "i32", "")
     mut ab := co.SbNew()
     if recv != 0:
         co.SbPuts(ab, "ptr " + lv_expr(v, s, a, recv).ref)
@@ -539,15 +540,15 @@ func call_vec_str(
     argsx := co.SbCstr(ab)
     co.SbFree(ab)
     data := new_tmp(v)
-    emit(v, data + " = call ptr " + gsym(rtname) + "(" + argsx + ")")
+    irb.Call(v.ib, data, "ptr", gsym(rtname), argsx)
     ln := new_tmp(v)
-    emit(v, ln + " = load i32, ptr " + cnt)
+    irb.Load(v.ib, ln, "i32", cnt, "")
     v0 := new_tmp(v)
     v1 := new_tmp(v)
     v2 := new_tmp(v)
-    emit(v, v0 + " = insertvalue " + vty + " undef, ptr " + data + ", 0")
-    emit(v, v1 + " = insertvalue " + vty + " " + v0 + ", i32 " + ln + ", 1")
-    emit(v, v2 + " = insertvalue " + vty + " " + v1 + ", i32 " + ln + ", 2")
+    irb.InsertValue(v.ib, v0, vty, "undef", "ptr", data, "0")
+    irb.InsertValue(v.ib, v1, vty, v0, "i32", ln, "1")
+    irb.InsertValue(v.ib, v2, vty, v1, "i32", ln, "2")
     out2 = make_llv(v2, vts)
     ret true
 end
@@ -563,14 +564,14 @@ func lv_split_drop(v &: Lv, s &: sm.Sema, a &: at.Ast, vec: int):
     cad := lv_addr_of(v, s, a, vec)
     vty := ty_of(v, s, a, cad.ts)
     dp := new_tmp(v)
-    emit(v, dp + " = getelementptr inbounds " + vty + ", ptr " + cad.ptr + ", i32 0, i32 0")
+    irb.GepIn(v.ib, dp, vty, cad.ptr, "i32 0, i32 0")
     data := new_tmp(v)
-    emit(v, data + " = load ptr, ptr " + dp)
+    irb.Load(v.ib, data, "ptr", dp, "")
     np := new_tmp(v)
-    emit(v, np + " = getelementptr inbounds " + vty + ", ptr " + cad.ptr + ", i32 0, i32 1")
+    irb.GepIn(v.ib, np, vty, cad.ptr, "i32 0, i32 1")
     ln := new_tmp(v)
-    emit(v, ln + " = load i32, ptr " + np)
-    emit(v, "call void " + gsym("salam_str_split_drop") + "(ptr " + data + ", i32 " + ln + ")")
+    irb.Load(v.ib, ln, "i32", np, "")
+    irb.Call(v.ib, "", "void", gsym("salam_str_split_drop"), "ptr " + data + ", i32 " + ln)
 end
 
 func call_file(
@@ -632,7 +633,7 @@ func pkg_value(
     end
     g := v.globals.Get(gi)
     r := new_tmp(v)
-    emit(v, r + " = load " + ty_of(v, s, a, g.ts) + ", ptr " + g.ptr)
+    irb.Load(v.ib, r, ty_of(v, s, a, g.ts), g.ptr, "")
     out2 = make_llv(r, g.ts)
     ret true
 end

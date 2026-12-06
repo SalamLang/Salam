@@ -110,16 +110,17 @@ The native backend writes machine code and the object file itself (ELF,
 COFF or Mach-O). It takes the same IR as the LLVM backend, so `usize` and
 every other width come out the same way. Targets:
 
-| OS      | Architectures                                        |
-| ------- | ---------------------------------------------------- |
-| Linux   | x86-64, i686, AArch64, 32-bit ARM (armhf), RISC-V 64 |
-| Windows | x86-64, i686, AArch64                                |
-| macOS   | x86-64, arm64 (and `universal-apple-macos`)          |
-| FreeBSD | x86-64                                               |
+| OS | Architectures |
+| ------- | ----------------------------------------------------------------- |
+| Linux | x86-64, i686, AArch64, 32-bit ARM (armhf), RISC-V 64 |
+| Windows | x86-64, i686, AArch64 |
+| macOS | x86-64, arm64 (and `universal-apple-macos`) |
+| FreeBSD | x86-64 |
+| Android | AArch64, x86-64 (explicit `--backend=native`; links, not yet run) |
 
 FreeBSD (`x86_64-unknown-freebsd`) links dynamically against `libc.so.7`
-from a FreeBSD base sysroot that you supply (an unpacked `base.txz`, via
-`SALAM_FREEBSD_SYSROOT` or `--sysroot`); a missing sysroot is an error.
+from a FreeBSD base sysroot that you supply (an unpacked `base.txz`, named by
+`SALAM_FREEBSD_SYSROOT`); a missing sysroot is an error.
 What was verified: executables built on Linux with the built-in linker ran
 correctly on FreeBSD 14.4-RELEASE amd64, booted under qemu-system-x86_64 (TCG,
 no KVM), for hello world and about 40 programs from `tests/en` (threads,
@@ -129,6 +130,11 @@ FreeBSD releases (15.x splits out `libsys`), a static link (not
 implemented), sockets and TLS, and aarch64 or riscv64 FreeBSD, which are not
 selected automatically and have never been linked or run. OpenBSD and
 NetBSD are not supported.
+
+Android executables are linked against the NDK stub libraries. They are
+verified by their ELF structure and against the NDK clang's output only; no
+Android device or emulator was available to run them. Details are in
+[NATIVE_LINKER.md](NATIVE_LINKER.md).
 
 Any other `--target` (wasm32, for example) is rejected with a pointer to
 `--backend=llvm`. See [NATIVE_BACKEND.md](NATIVE_BACKEND.md).

@@ -6,6 +6,7 @@ include co "../sal_core.salam"
 include tok "../token.salam"
 include at "../ast.salam"
 include sm "../semantic/semantic.salam"
+include irb "../irb/irb.salam"
 
 func int_bits(v &: Lv, ts: str): int:
     if str.Equals(ts, "bool"):
@@ -41,7 +42,7 @@ func usize_to_i32(v &: Lv, ref2: str): str:
         ret ref2
     end
     r := new_tmp(v)
-    emit(v, r + " = trunc " + v.usize + " " + ref2 + " to i32")
+    irb.Cast(v.ib, r, "trunc", v.usize, ref2, "i32")
     ret r
 end
 
@@ -843,26 +844,26 @@ func float_to_int_sat(v &: Lv, x: str, lf: str, ity: str, sgn: bool, bits: int):
     t := new_tmp(v)
     emit(v, t + " = " + (sgn ? "fptosi" : "fptoui") + " " + lf + " " + x + " to " + ity)
     hic := new_tmp(v)
-    emit(v, hic + " = fcmp oge " + lf + " " + x + ", " + pow2_text(sgn ? bits - 1 : bits))
+    irb.Fcmp(v.ib, hic, "oge", lf, x, pow2_text(sgn ? bits - 1 : bits))
     loc := new_tmp(v)
     if sgn:
-        emit(v, loc + " = fcmp olt " + lf + " " + x + ", -" + pow2_text(bits - 1))
+        irb.Fcmp(v.ib, loc, "olt", lf, x, "-" + pow2_text(bits - 1))
     else:
-        emit(v, loc + " = fcmp ult " + lf + " " + x + ", 0.0")
+        irb.Fcmp(v.ib, loc, "ult", lf, x, "0.0")
     end
     mx := sgn ? co.U64Toa(((1 as u64) << ((bits - 1) as u64)) - (1 as u64)) : "-1"
     mn := sgn ? "-" + co.U64Toa((1 as u64) << ((bits - 1) as u64)) : "0"
     r1 := new_tmp(v)
-    emit(v, r1 + " = select i1 " + loc + ", " + ity + " " + mn + ", " + ity + " " + t)
+    irb.Select(v.ib, r1, loc, ity, mn, t)
     r2 := new_tmp(v)
-    emit(v, r2 + " = select i1 " + hic + ", " + ity + " " + mx + ", " + ity + " " + r1)
+    irb.Select(v.ib, r2, hic, ity, mx, r1)
     if not sgn:
         ret r2
     end
     nanc := new_tmp(v)
-    emit(v, nanc + " = fcmp uno " + lf + " " + x + ", 0.0")
+    irb.Fcmp(v.ib, nanc, "uno", lf, x, "0.0")
     r3 := new_tmp(v)
-    emit(v, r3 + " = select i1 " + nanc + ", " + ity + " 0, " + ity + " " + r2)
+    irb.Select(v.ib, r3, nanc, ity, "0", r2)
     ret r3
 end
 
@@ -887,11 +888,11 @@ func conv(v &: Lv, s &: sm.Sema, a &: at.Ast, val: Llv, to_ts: str): str:
     r := new_tmp(v)
     if is_bool(to_ts) and not is_bool(from) and (fi or ff or fp):
         if ff:
-            emit(v, r + " = fcmp une " + lf + " " + val.ref + ", 0.0")
+            irb.Fcmp(v.ib, r, "une", lf, val.ref, "0.0")
         else fp:
-            emit(v, r + " = icmp ne ptr " + val.ref + ", null")
+            irb.Icmp(v.ib, r, "ne", "ptr", val.ref, "null")
         else:
-            emit(v, r + " = icmp ne " + lf + " " + val.ref + ", 0")
+            irb.Icmp(v.ib, r, "ne", lf, val.ref, "0")
         end
         ret r
     end
@@ -902,11 +903,11 @@ func conv(v &: Lv, s &: sm.Sema, a &: at.Ast, val: Llv, to_ts: str): str:
             ret val.ref
         end
         if bt < bf:
-            emit(v, r + " = trunc " + lf + " " + val.ref + " to " + lt_at)
+            irb.Cast(v.ib, r, "trunc", lf, val.ref, lt_at)
         else is_signed_ts(from):
-            emit(v, r + " = sext " + lf + " " + val.ref + " to " + lt_at)
+            irb.Cast(v.ib, r, "sext", lf, val.ref, lt_at)
         else:
-            emit(v, r + " = zext " + lf + " " + val.ref + " to " + lt_at)
+            irb.Cast(v.ib, r, "zext", lf, val.ref, lt_at)
         end
         ret r
     end
@@ -915,9 +916,9 @@ func conv(v &: Lv, s &: sm.Sema, a &: at.Ast, val: Llv, to_ts: str): str:
             ret val.ref
         end
         if str.Equals(lf, "float"):
-            emit(v, r + " = fpext float " + val.ref + " to " + lt_at)
+            irb.Cast(v.ib, r, "fpext", "float", val.ref, lt_at)
         else:
-            emit(v, r + " = fptrunc " + lf + " " + val.ref + " to " + lt_at)
+            irb.Cast(v.ib, r, "fptrunc", lf, val.ref, lt_at)
         end
         ret r
     end
@@ -939,11 +940,11 @@ func conv(v &: Lv, s &: sm.Sema, a &: at.Ast, val: Llv, to_ts: str): str:
         ret float_to_int_sat(v, val.ref, lf, lt_at, is_signed_ts(to_ts), int_bits(v, to_ts))
     end
     if fi and tp:
-        emit(v, r + " = inttoptr " + lf + " " + val.ref + " to ptr")
+        irb.Cast(v.ib, r, "inttoptr", lf, val.ref, "ptr")
         ret r
     end
     if fp and ti:
-        emit(v, r + " = ptrtoint ptr " + val.ref + " to " + lt_at)
+        irb.Cast(v.ib, r, "ptrtoint", "ptr", val.ref, lt_at)
         ret r
     end
     if fp and tp:

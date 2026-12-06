@@ -423,6 +423,24 @@ func builtin_link_ok(triple: str, o: lv.Options, why &: str): bool:
         )
         ret false
     end
+    if o.static_pie:
+        if not (str.Equals(arch, "x86_64") or str.Equals(arch, "aarch64")):
+            why = co.Format1(
+                "--static-pie is supported for x86_64 and aarch64 musl targets only, not '%s'",
+                co.ArgStr(triple)
+            )
+            ret false
+        end
+        pdir := musl_libdir(musl_root(o, arch))
+        if not os.Exists(pdir + "/rcrt1.o"):
+            why = "--static-pie needs rcrt1.o in the musl sysroot, and none was found"
+            ret false
+        end
+        if musl_needs_dyn(o, pdir):
+            why = "--static-pie cannot link shared libraries; every library must be a static archive"
+            ret false
+        end
+    end
     repeat o.link_libs.Len() in i:
         spec := lib_spec(o.link_libs.Get(i))
         if str.Len(spec) == 0 or str.Equals(spec, "m") or str.Equals(spec, "c") or str.Equals(
@@ -461,7 +479,10 @@ func native_link_builtin(lgr: lg.Logger, obj: str, exe: str, o: lv.Options, trip
     if o.protect:
         l.strip = true
     end
-    if dyn:
+    if o.static_pie:
+        nl.SetStaticPie(l)
+        nl.AddInput(l, dir + "/rcrt1.o")
+    else dyn:
         nl.SetDynamic(l, musl_ld_name(arch))
         nl.AddInput(l, dir + "/Scrt1.o")
     else:
@@ -1044,7 +1065,7 @@ func freebsd_link_ok(triple: str, o: lv.Options, why &: str): bool:
     root := freebsd_root(o, arch)
     if str.Len(root) == 0:
         why = i18.Tr(
-            "the built-in linker needs a FreeBSD sysroot (lib/libc.so.7, usr/lib/Scrt1.o); pass --sysroot or set SALAM_FREEBSD_SYSROOT to the unpacked base.txz"
+            "the built-in linker needs a FreeBSD sysroot (lib/libc.so.7, usr/lib/Scrt1.o); set SALAM_FREEBSD_SYSROOT to the unpacked base.txz"
         )
         ret false
     end
@@ -1615,6 +1636,9 @@ func builtin_pick(triple: str, o: lv.Options, why &: str): int:
     if is_apple(triple):
         ret macho_link_ok(triple, o, why) ? 4 : 0
     end
+    if str.Contains(triple, "linux-android"):
+        ret android_link_ok(triple, o, why) ? 6 : 0
+    end
     if str.Contains(triple, "linux-musl"):
         ret builtin_link_ok(triple, o, why) ? 1 : 0
     end
@@ -1723,6 +1747,10 @@ func builtin_link_mode(lgr: lg.Logger, obj: str, exe: str, triple: str, o: lv.Op
     if native_none_target(triple):
         ret native_link_free(lgr, obj, exe, o, mode)
     end
+    if o.static_pie and str.Equals(mode, "system"):
+        lg.Log(lgr, lg.PH_DRIVER, lg.LOG_ERROR, "--static-pie needs the built-in linker; --linker=system is not supported")
+        ret 1
+    end
     if str.Equals(mode, "system"):
         ret -1
     end
@@ -1735,8 +1763,15 @@ func builtin_link_mode(lgr: lg.Logger, obj: str, exe: str, triple: str, o: lv.Op
         tgt = non_linux_host_triple()
     end
     kind := builtin_pick(tgt, o, why)
+    if o.static_pie and kind != 1:
+        if kind != 0:
+            why = "--static-pie is supported for x86_64 and aarch64 musl targets only"
+        end
+        lg.Log(lgr, lg.PH_DRIVER, lg.LOG_ERROR, why)
+        ret 1
+    end
     if kind == 0:
-        if str.Equals(mode, "builtin"):
+        if str.Equals(mode, "builtin") or str.Contains(tgt, "linux-android"):
             lg.Log(lgr, lg.PH_DRIVER, lg.LOG_ERROR, why)
             ret 1
         end
@@ -1753,6 +1788,9 @@ func builtin_link_mode(lgr: lg.Logger, obj: str, exe: str, triple: str, o: lv.Op
     end
     if kind == 5:
         ret native_link_freebsd(lgr, obj, exe, o, tgt)
+    end
+    if kind == 6:
+        ret native_link_android(lgr, obj, exe, o, tgt)
     end
     ret native_link_glibc(lgr, obj, exe, o, triple)
 end

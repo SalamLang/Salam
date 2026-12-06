@@ -165,3 +165,29 @@ instead of concatenating strings:
    instead of its text.
 4. Typed facts from sema, printed as LLVM attributes and metadata for the LLVM
    backend and read directly by nativegen.
+
+## The builder and its two sinks
+
+`compiler/irb/irb.salam` is the builder llvmgen calls. Its text sink writes
+the module as LLVM IR text for `--backend=llvm` and, today, for nativegen.
+
+Step 1 (done): nativegen builds every instruction through the `b_*` functions in
+`compiler/nativegen/ng_build.salam` (`b_load`, `b_store`, `b_bin`, `b_call`,
+`b_phi`, `b_gep_begin`/`b_gep_index`/`b_gep_end`, `b_param`, and so on). The text
+reader (`ng_func.salam`) only lexes the line and calls them, so there is one
+construction path and the reader is its first front.
+
+Step 2 (planned): a second sink on the builder calls the same `b_*` functions
+without printing. It has to keep each function body until the module is complete,
+because `ParseModule` prescans every body (`prescan_dbg`, `prescan_tbaa`,
+`scan_readonly`, `konst_ro`, `ip_prescan`) and orders compilation with
+`compile_order`; those read the text today and need record based versions that
+reproduce its quirks (any `@"` operand clears the read-only facts, `= load`
+lines are skipped by `scan_readonly`, every `@name` in a body is a call graph
+edge). Locals and blocks must be numbered in the order the reader first meets
+them, or register allocation and layout change.
+
+Step 3 (planned): `SALAM_NG_TEXT=1` forces print and read as the oracle. The
+direct sink becomes the default only when objects from both are identical.
+Unit splitting and the unit cache keep the text path until a binary form
+reaches the same hit rate.

@@ -7,6 +7,7 @@ include tok "../token.salam"
 include at "../ast.salam"
 include sm "../semantic/semantic.salam"
 include lp "../langpack.salam"
+include irb "../irb/irb.salam"
 
 func ovr_find(v &: Lv, n: int): int:
     mut i := v.ovr_node.Len() - 1
@@ -25,8 +26,8 @@ func lv_addr_of(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int): LvAddr:
         if oi >= 0:
             ots := v.ovr_ts.Get(oi)
             oslot := new_tmp(v)
-            emit_alloca(v, oslot + " = alloca " + ty_of(v, s, a, ots))
-            emit(v, "store " + ty_of(v, s, a, ots) + " " + v.ovr_ref.Get(oi) + ", ptr " + oslot)
+            irb.Alloca(v.ib, oslot, ty_of(v, s, a, ots), "")
+            irb.Store(v.ib, ty_of(v, s, a, ots), v.ovr_ref.Get(oi), oslot, "")
             mut oa := LvAddr {}
             oa.ptr = oslot
             oa.ts = ots
@@ -37,7 +38,7 @@ func lv_addr_of(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int): LvAddr:
     if k == at.AST_IDENTIFIER and at.Get(a, n).unwrap_subj and v.match_subj_ref.Len() > 0:
         sts := v.match_subj_ts.Get(v.match_subj_ts.Len() - 1)
         slot := new_tmp(v)
-        emit_alloca(v, slot + " = alloca " + ty_of(v, s, a, sts))
+        irb.Alloca(v.ib, slot, ty_of(v, s, a, sts), "")
         emit(
             v,
             "store " + ty_of(v, s, a, sts) + " " + v.match_subj_ref.Get(
@@ -183,10 +184,10 @@ func lv_addr_of(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int): LvAddr:
         ret index_addr(v, s, a, n)
     end
     val := lv_expr(v, s, a, n)
-    p := "%agg." + co.I64Toa(v.tmp as i64)
-    v.tmp++
-    emit_alloca(v, p + " = alloca " + ty_of(v, s, a, val.ts))
-    emit(v, "store " + ty_of(v, s, a, val.ts) + " " + val.ref + ", ptr " + p)
+    p := "%agg." + co.I64Toa(v.ib.tmp as i64)
+    v.ib.tmp++
+    irb.Alloca(v.ib, p, ty_of(v, s, a, val.ts), "")
+    irb.Store(v.ib, ty_of(v, s, a, val.ts), val.ref, p, "")
     mut ra5 := LvAddr {}
     ra5.ptr = p
     ra5.ts = val.ts
@@ -251,13 +252,13 @@ func lv_null_check(v &: Lv, a &: at.Ast, n: int, ptr: str):
     okL := new_lbl(v, "np_ok")
     badL := new_lbl(v, "np_bad")
     ck := new_tmp(v)
-    emit(v, ck + " = icmp ne ptr " + ptr + ", null")
-    emit_term(v, "br i1 " + ck + ", label %" + okL + ", label %" + badL)
+    irb.Icmp(v.ib, ck, "ne", "ptr", ptr, "null")
+    irb.CondBr(v.ib, ck, okL, badL)
     emit_label(v, badL)
     need(v, LV_H_OUTBUF)
-    emit(v, "call void @salam_out_flush()")
-    emit(v, new_tmp(v) + " = call i64 @salam_nullderef_at(ptr " + loc + ")")
-    emit_term(v, "unreachable")
+    irb.Call(v.ib, "", "void", "@salam_out_flush", "")
+    irb.Call(v.ib, new_tmp(v), "i64", "@salam_nullderef_at", "ptr " + loc)
+    irb.Unreachable(v.ib)
     emit_label(v, okL)
 end
 
@@ -314,19 +315,19 @@ func index_addr(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int): LvAddr:
         ets := slice_elem(ots)
         sv := lv_expr(v, s, a, nn.a)
         data := new_tmp(v)
-        emit(v, data + " = extractvalue { ptr, i64 } " + sv.ref + ", 0")
+        irb.ExtractValue(v.ib, data, "{ ptr, i64 }", sv.ref, "0")
         idxv := conv(v, s, a, lv_expr(v, s, a, nn.b), "i64")
         if v.safe:
             slen := new_tmp(v)
-            emit(v, slen + " = extractvalue { ptr, i64 } " + sv.ref + ", 1")
+            irb.ExtractValue(v.ib, slen, "{ ptr, i64 }", sv.ref, "1")
             sinL := new_lbl(v, "bc_in")
             soobL := new_lbl(v, "bc_oob")
             sck := new_tmp(v)
-            emit(v, sck + " = icmp ult i64 " + idxv + ", " + slen)
-            emit_term(v, "br i1 " + sck + ", label %" + sinL + ", label %" + soobL)
+            irb.Icmp(v.ib, sck, "ult", "i64", idxv, slen)
+            irb.CondBr(v.ib, sck, sinL, soobL)
             emit_label(v, soobL)
             need(v, LV_H_OUTBUF)
-            emit(v, "call void @salam_out_flush()")
+            irb.Call(v.ib, "", "void", "@salam_out_flush", "")
             sloc := loc_ref(v, a, n)
             if str.Len(sloc) > 0:
                 emit(
@@ -335,9 +336,9 @@ func index_addr(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int): LvAddr:
                         ", ptr " + sloc + ")"
                 )
             else:
-                emit(v, new_tmp(v) + " = call i64 @salam_idx(i64 " + idxv + ", i64 " + slen + ")")
+                irb.Call(v.ib, new_tmp(v), "i64", "@salam_idx", "i64 " + idxv + ", i64 " + slen)
             end
-            emit_term(v, "unreachable")
+            irb.Unreachable(v.ib)
             emit_label(v, sinL)
         end
         r := new_tmp(v)
@@ -404,7 +405,7 @@ func index_addr(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int): LvAddr:
                 dp + " = getelementptr inbounds " + struct_ltype(ots) + ", ptr " + vb.ptr +
                     ", i32 0, i32 " + co.I64Toa(didx as i64)
             )
-            emit(v, data4 + " = load ptr, ptr " + dp)
+            irb.Load(v.ib, data4, "ptr", dp, "")
             vr := new_tmp(v)
             emit(
                 v,
@@ -427,11 +428,11 @@ func index_addr(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int): LvAddr:
         inL := new_lbl(v, "bc_in")
         oobL := new_lbl(v, "bc_oob")
         ck := new_tmp(v)
-        emit(v, ck + " = icmp ult i64 " + idxv3 + ", " + co.I64Toa(arr_count))
-        emit_term(v, "br i1 " + ck + ", label %" + inL + ", label %" + oobL)
+        irb.Icmp(v.ib, ck, "ult", "i64", idxv3, co.I64Toa(arr_count))
+        irb.CondBr(v.ib, ck, inL, oobL)
         emit_label(v, oobL)
         need(v, LV_H_OUTBUF)
-        emit(v, "call void @salam_out_flush()")
+        irb.Call(v.ib, "", "void", "@salam_out_flush", "")
         bad := new_tmp(v)
         aloc := loc_ref(v, a, n)
         if str.Len(aloc) > 0:
@@ -446,7 +447,7 @@ func index_addr(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int): LvAddr:
                 bad + " = call i64 @salam_idx(i64 " + idxv3 + ", i64 " + co.I64Toa(arr_count) + ")"
             )
         end
-        emit_term(v, "br label %" + inL)
+        irb.Br(v.ib, inL)
         emit_label(v, inL)
     end
     r3 := new_tmp(v)
@@ -466,7 +467,7 @@ end
 func load_addr(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int): Llv:
     addr := lv_addr_of(v, s, a, n)
     r := new_tmp(v)
-    emit(v, r + " = load " + ty_of(v, s, a, addr.ts) + ", ptr " + addr.ptr + addr.tbaa)
+    irb.Load(v.ib, r, ty_of(v, s, a, addr.ts), addr.ptr, addr.tbaa)
     ret make_llv(r, addr.ts)
 end
 
@@ -554,21 +555,21 @@ func lv_slice_check(v &: Lv, lo: str, hi: str, blen: str):
     c1 := new_tmp(v)
     c2 := new_tmp(v)
     ok := new_tmp(v)
-    emit(v, c1 + " = icmp ule i64 " + lo + ", " + hi)
-    emit(v, c2 + " = icmp ule i64 " + hi + ", " + blen)
-    emit(v, ok + " = and i1 " + c1 + ", " + c2)
+    irb.Icmp(v.ib, c1, "ule", "i64", lo, hi)
+    irb.Icmp(v.ib, c2, "ule", "i64", hi, blen)
+    irb.Bin(v.ib, ok, "and", "i1", c1, c2)
     inL := new_lbl(v, "sl_in")
     oobL := new_lbl(v, "sl_oob")
-    emit_term(v, "br i1 " + ok + ", label %" + inL + ", label %" + oobL)
+    irb.CondBr(v.ib, ok, inL, oobL)
     emit_label(v, oobL)
     need(v, LV_H_OUTBUF)
-    emit(v, "call void @salam_out_flush()")
+    irb.Call(v.ib, "", "void", "@salam_out_flush", "")
     emit(
         v,
         new_tmp(v) + " = call i64 @salam_slice_oob(i64 " + lo + ", i64 " + hi + ", i64 " + blen +
             ")"
     )
-    emit_term(v, "unreachable")
+    irb.Unreachable(v.ib)
     emit_label(v, inL)
 end
 
@@ -586,9 +587,9 @@ func lv_slice_expr(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int): Llv:
     if is_slice(bts):
         bv := lv_expr(v, s, a, nn.a)
         bp := new_tmp(v)
-        emit(v, bp + " = extractvalue { ptr, i64 } " + bv.ref + ", 0")
+        irb.ExtractValue(v.ib, bp, "{ ptr, i64 }", bv.ref, "0")
         blen = new_tmp(v)
-        emit(v, blen + " = extractvalue { ptr, i64 } " + bv.ref + ", 1")
+        irb.ExtractValue(v.ib, blen, "{ ptr, i64 }", bv.ref, "1")
         data = new_tmp(v)
         emit(
             v, data + " = getelementptr inbounds " + let2 + ", ptr " + bp + ", i64 " + lo
@@ -610,12 +611,12 @@ func lv_slice_expr(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int): Llv:
         lv_slice_check(v, lo, hi, blen)
     end
     len2 := new_tmp(v)
-    emit(v, len2 + " = sub i64 " + hi + ", " + lo)
+    irb.Bin(v.ib, len2, "sub", "i64", hi, lo)
 
     a0 := new_tmp(v)
     a1 := new_tmp(v)
-    emit(v, a0 + " = insertvalue { ptr, i64 } zeroinitializer, ptr " + data + ", 0")
-    emit(v, a1 + " = insertvalue { ptr, i64 } " + a0 + ", i64 " + len2 + ", 1")
+    irb.InsertValue(v.ib, a0, "{ ptr, i64 }", "zeroinitializer", "ptr", data, "0")
+    irb.InsertValue(v.ib, a1, "{ ptr, i64 }", a0, "i64", len2, "1")
     ret make_llv(a1, sts)
 end
 
@@ -633,15 +634,15 @@ func lv_lambda_value(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int): Llv:
     szp := new_tmp(v)
     sz := new_tmp(v)
     env := new_tmp(v)
-    emit(v, szp + " = getelementptr " + envty + ", ptr null, i32 1")
-    emit(v, sz + " = ptrtoint ptr " + szp + " to " + v.usize)
+    irb.Gep(v.ib, szp, envty, "null", "i32 1")
+    irb.Cast(v.ib, sz, "ptrtoint", "ptr", szp, v.usize)
     need(v, LV_H_ALLOC)
-    emit(v, env + " = call ptr @salam_ll_alloc(" + v.usize + " " + sz + ")")
+    irb.Call(v.ib, env, "ptr", "@salam_ll_alloc", v.usize + " " + sz)
     f0 := new_tmp(v)
     emit(
         v, f0 + " = getelementptr inbounds " + envty + ", ptr " + env + ", i32 0, i32 0"
     )
-    emit(v, "store ptr @" + name + ", ptr " + f0)
+    irb.Store(v.ib, "ptr", "@" + name, f0, "")
     mut i := 0
     until i < ncap:
         c := at.Get(a, at.Captures(a, node.ext).Get(i))
@@ -717,8 +718,8 @@ func match_pat_eq(
     if is_str(s, subj.ts):
         c := new_tmp(v)
         r := new_tmp(v)
-        emit(v, c + " = call i32 @strcmp(ptr " + subj.ref + ", ptr " + pv.ref + ")")
-        emit(v, r + " = icmp eq i32 " + c + ", 0")
+        irb.Call(v.ib, c, "i32", "@strcmp", "ptr " + subj.ref + ", ptr " + pv.ref)
+        irb.Icmp(v.ib, r, "eq", "i32", c, "0")
         ret r
     end
     cv := conv(v, s, a, pv, subj.ts)
@@ -743,7 +744,7 @@ func match_variant_tag_cond(
     emit(
         v, t + " = extractvalue " + ty_of(v, s, a, subj.ts) + " " + subj.ref + ", 0"
     )
-    emit(v, r + " = icmp eq i32 " + t + ", " + co.I64Toa(tag as i64))
+    irb.Icmp(v.ib, r, "eq", "i32", t, co.I64Toa(tag as i64))
     ret r
 end
 
@@ -792,8 +793,8 @@ func match_pat_rel(
     if is_str(s, subj.ts):
         c := new_tmp(v)
         r := new_tmp(v)
-        emit(v, c + " = call i32 @strcmp(ptr " + subj.ref + ", ptr " + pv.ref + ")")
-        emit(v, r + " = icmp " + llvm_icmp_pred(op, true) + " i32 " + c + ", 0")
+        irb.Call(v.ib, c, "i32", "@strcmp", "ptr " + subj.ref + ", ptr " + pv.ref)
+        irb.Icmp(v.ib, r, llvm_icmp_pred(op, true), "i32", c, "0")
         ret r
     end
     cv := conv(v, s, a, pv, subj.ts)
@@ -822,7 +823,7 @@ func lv_case_item_cond(v &: Lv, s &: sm.Sema, a &: at.Ast, item: int, subj: Llv)
         lo := match_pat_rel(v, s, a, subj, itn.a, tok.TK_GE)
         hi := match_pat_rel(v, s, a, subj, itn.c, tok.TK_LE)
         r := new_tmp(v)
-        emit(v, r + " = and i1 " + lo + ", " + hi)
+        irb.Bin(v.ib, r, "and", "i1", lo, hi)
         ret r
     end
     if itn.op == 0:
@@ -843,7 +844,7 @@ func lv_case_cond(v &: Lv, s &: sm.Sema, a &: at.Ast, cs: int, subj: Llv): str:
             acc = c
         else:
             r := new_tmp(v)
-            emit(v, r + " = or i1 " + acc + ", " + c)
+            irb.Bin(v.ib, r, "or", "i1", acc, c)
             acc = r
         end
     end
@@ -870,7 +871,7 @@ func lv_match_arm_cond(
             acc = c
         else:
             r := new_tmp(v)
-            emit(v, r + " = or i1 " + acc + ", " + c)
+            irb.Bin(v.ib, r, "or", "i1", acc, c)
             acc = r
         end
     end
@@ -882,14 +883,14 @@ func lv_match_branch(
 ):
     guard := at.Get(a, arm).c
     if guard == 0:
-        emit_term(v, "br i1 " + cond + ", label %" + bodyL + ", label %" + nextL)
+        irb.CondBr(v.ib, cond, bodyL, nextL)
         ret
     end
     guardL := new_lbl(v, "mguard")
-    emit_term(v, "br i1 " + cond + ", label %" + guardL + ", label %" + nextL)
+    irb.CondBr(v.ib, cond, guardL, nextL)
     emit_label(v, guardL)
     gc := as_i1(v, s, a, lv_expr(v, s, a, guard))
-    emit_term(v, "br i1 " + gc + ", label %" + bodyL + ", label %" + nextL)
+    irb.CondBr(v.ib, gc, bodyL, nextL)
 end
 
 func lv_match_expr(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int): Llv:
@@ -897,14 +898,14 @@ func lv_match_expr(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int): Llv:
     subj := lv_expr(v, s, a, nn.a)
     is_variant := str.StartsWith(subj.ts, "Variant<")
     rts := str.Len(nn.type_str) > 0 ? nn.type_str : "i32"
-    resptr := "%mres." + co.I64Toa(v.tmp as i64)
-    v.tmp++
+    resptr := "%mres." + co.I64Toa(v.ib.tmp as i64)
+    v.ib.tmp++
     endL := new_lbl(v, "mend")
     fallbackL := new_lbl(v, "mtrap")
     saved_ptr := v.match_result_ptr
     saved_ts := v.match_result_ts
     saved_merge := v.match_merge_block
-    emit_alloca(v, resptr + " = alloca " + ty_of(v, s, a, rts))
+    irb.Alloca(v.ib, resptr, ty_of(v, s, a, rts), "")
     v.match_result_ptr = resptr.Copy()
     v.match_result_ts = rts
     v.match_merge_block = endL
@@ -918,27 +919,27 @@ func lv_match_expr(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int): Llv:
         lv_match_branch(v, s, a, arm, cond, bodyL, nextL)
         emit_label(v, bodyL)
         lv_stmt(v, s, a, at.Get(a, arm).b)
-        emit_term(v, "br label %" + endL)
+        irb.Br(v.ib, endL)
         emit_label(v, nextL)
     end
     if nn.list.Len() == 0:
-        emit_term(v, "br label %" + fallbackL)
+        irb.Br(v.ib, fallbackL)
         emit_label(v, fallbackL)
     end
     mloc := v.safe ? loc_ref(v, a, n) : ""
     if str.Len(mloc) > 0:
         need(v, LV_H_OUTBUF)
-        emit(v, "call void @salam_out_flush()")
+        irb.Call(v.ib, "", "void", "@salam_out_flush", "")
         mmsg := strconst(
             v,
             "no match arm matched at " + co.ShortPath(at.Get(a, n).src_file) + ":" +
                 co.U64Toa(at.Get(a, n).begin_line as u64)
         )
-        emit(v, "call void @salam_panic(ptr " + mmsg + ")")
+        irb.Call(v.ib, "", "void", "@salam_panic", "ptr " + mmsg)
     else:
-        emit(v, "call void @llvm.trap()")
+        irb.Call(v.ib, "", "void", "@llvm.trap", "")
     end
-    emit_term(v, "unreachable")
+    irb.Unreachable(v.ib)
     emit_label(v, endL)
     _msr := v.match_subj_ref.Pop()
     _mst := v.match_subj_ts.Pop()
@@ -946,7 +947,7 @@ func lv_match_expr(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int): Llv:
     v.match_result_ts = saved_ts
     v.match_merge_block = saved_merge
     r := new_tmp(v)
-    emit(v, r + " = load " + ty_of(v, s, a, rts) + ", ptr " + resptr)
+    irb.Load(v.ib, r, ty_of(v, s, a, rts), resptr, "")
     ret make_llv(r, rts)
 end
 
@@ -1029,8 +1030,8 @@ func gep_from_int_add(
     if idx != 0 and ptr_base and flt_off:
         szp := new_tmp(v)
         sz := new_tmp(v)
-        emit(v, szp + " = getelementptr " + ty_of(v, s, a, pointee) + ", ptr null, i32 1")
-        emit(v, sz + " = ptrtoint ptr " + szp + " to " + v.usize)
+        irb.Gep(v.ib, szp, ty_of(v, s, a, pointee), "null", "i32 1")
+        irb.Cast(v.ib, sz, "ptrtoint", "ptr", szp, v.usize)
         mul := new_tmp(v)
         emit(
             v,
@@ -1048,7 +1049,7 @@ func gep_from_int_add(
         mut o := conv(v, s, a, off, v.usize)
         if bin.op == tok.TK_MINUS:
             neg := new_tmp(v)
-            emit(v, neg + " = sub " + u + " 0, " + o)
+            irb.Bin(v.ib, neg, "sub", u, "0", o)
             o = neg
         end
         emit(
@@ -1069,12 +1070,12 @@ func gep_from_int_add(
         else:
             opc = flt ? "fadd" : "add"
         end
-        emit(v, sum + " = " + opc + " " + ty_of(v, s, a, cty) + " " + b + ", " + o2)
+        irb.Bin(v.ib, sum, opc, ty_of(v, s, a, cty), b, o2)
         mut ip := sum
         if flt:
             ip = conv(v, s, a, make_llv(sum, cty), v.usize)
         end
-        emit(v, r + " = inttoptr " + ty_of(v, s, a, v.usize) + " " + ip + " to ptr")
+        irb.Cast(v.ib, r, "inttoptr", ty_of(v, s, a, v.usize), ip, "ptr")
     end
     out = r
     ret true
@@ -1158,12 +1159,12 @@ func lv_expr(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int): Llv:
                 ret poison("i64")
             end
             rfv := new_tmp(v)
-            emit(v, rfv + " = ptrtoint ptr " + gsym(fvsym) + " to i64")
+            irb.Cast(v.ib, rfv, "ptrtoint", "ptr", gsym(fvsym), "i64")
             ret make_llv(rfv, "i64")
         end
         addr := lv_addr_of(v, s, a, n)
         r := new_tmp(v)
-        emit(v, r + " = load " + ty_of(v, s, a, addr.ts) + ", ptr " + addr.ptr)
+        irb.Load(v.ib, r, ty_of(v, s, a, addr.ts), addr.ptr, "")
         ret make_llv(r, addr.ts)
     end
     if k == at.AST_FUNC_ADDR:
@@ -1221,17 +1222,17 @@ func lv_expr(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int): Llv:
         tjoinL := new_lbl(v, "tern_tjoin")
         fjoinL := new_lbl(v, "tern_fjoin")
         endL := new_lbl(v, "tern_end")
-        emit_term(v, "br i1 " + cond + ", label %" + thenL + ", label %" + elseL)
+        irb.CondBr(v.ib, cond, thenL, elseL)
         emit_label(v, thenL)
         tv := conv(v, s, a, lv_expr(v, s, a, node.b), rt)
-        emit_term(v, "br label %" + tjoinL)
+        irb.Br(v.ib, tjoinL)
         emit_label(v, tjoinL)
-        emit_term(v, "br label %" + endL)
+        irb.Br(v.ib, endL)
         emit_label(v, elseL)
         fv := conv(v, s, a, lv_expr(v, s, a, node.c), rt)
-        emit_term(v, "br label %" + fjoinL)
+        irb.Br(v.ib, fjoinL)
         emit_label(v, fjoinL)
-        emit_term(v, "br label %" + endL)
+        irb.Br(v.ib, endL)
         emit_label(v, endL)
         r3 := new_tmp(v)
         emit(
@@ -1297,7 +1298,7 @@ func lv_expr(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int): Llv:
                 ret poison("i64")
             end
             rmf := new_tmp(v)
-            emit(v, rmf + " = ptrtoint ptr " + gsym(mfsym) + " to i64")
+            irb.Cast(v.ib, rmf, "ptrtoint", "ptr", gsym(mfsym), "i64")
             ret make_llv(rmf, "i64")
         end
         em := sm.EnumOfMember(s, a, n)
@@ -1334,7 +1335,7 @@ func lv_expr(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int): Llv:
             if is_slice(ots):
                 sv := lv_expr(v, s, a, node.a)
                 lr := new_tmp(v)
-                emit(v, lr + " = extractvalue { ptr, i64 } " + sv.ref + ", 1")
+                irb.ExtractValue(v.ib, lr, "{ ptr, i64 }", sv.ref, "1")
                 rts := str.Len(node.type_str) > 0 ? node.type_str : "i64"
                 ret make_llv(conv(v, s, a, make_llv(lr, "i64"), rts), rts)
             end
@@ -1346,7 +1347,7 @@ func lv_expr(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int): Llv:
             if str.Equals(ots, "str"):
                 sv2 := lv_expr(v, s, a, node.a)
                 lr2 := new_tmp(v)
-                emit(v, lr2 + " = call " + v.usize + " @strlen(ptr " + sv2.ref + ")")
+                irb.Call(v.ib, lr2, v.usize, "@strlen", "ptr " + sv2.ref)
                 rts := str.Len(node.type_str) > 0 ? node.type_str : "i64"
                 ret make_llv(conv(v, s, a, make_llv(lr2, v.usize), rts), rts)
             end
@@ -1399,7 +1400,7 @@ func lv_expr(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int): Llv:
                 if v.safe:
                     ixloc := vec_index_loc(v, a, n, at.Get(a, node.a).type_str)
                     if str.Len(ixloc) > 0:
-                        emit(v, "call void @salam_set_here(ptr " + ixloc + ")")
+                        irb.Call(v.ib, "", "void", "@salam_set_here", "ptr " + ixloc)
                     end
                 end
                 if op_call(
@@ -1427,7 +1428,7 @@ func lv_expr(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int): Llv:
         lv_assign(v, s, a, n)
         ad := lv_addr_of(v, s, a, node.a)
         r2 := new_tmp(v)
-        emit(v, r2 + " = load " + ty_of(v, s, a, ad.ts) + ", ptr " + ad.ptr)
+        irb.Load(v.ib, r2, ty_of(v, s, a, ad.ts), ad.ptr, "")
         ret make_llv(r2, ad.ts)
     end
     lv_error(v, a, n, at.KindName(k) + " expression")

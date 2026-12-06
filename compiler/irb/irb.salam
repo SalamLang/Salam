@@ -15,6 +15,42 @@ package irb
 
 import str
 
+pub const TK_VOID := 0
+pub const TK_INT := 1
+pub const TK_FLOAT := 2
+pub const TK_DOUBLE := 3
+pub const TK_PTR := 4
+pub const TK_LABEL := 5
+pub const TK_ARRAY := 6
+pub const TK_STRUCT := 7
+pub const TK_NAMED := 8
+pub const TK_FUNC := 9
+pub const TK_OTHER := 10
+
+pub const VK_NONE := 0
+pub const VK_REG := 1
+pub const VK_INT := 2
+pub const VK_TXT := 3
+pub const VK_SYM := 4
+pub const VK_NAMED := 5
+pub const VK_LBL := 6
+pub const VK_NULL := 7
+pub const VK_UNDEF := 8
+pub const VK_TRUE := 9
+pub const VK_FALSE := 10
+pub const VK_ZERO := 11
+
+const TY_FIRST_DYN := 16
+const VAL_INT_LIMIT := 288230376151711744
+
+pub struct Ty:
+    pub id: int = 0
+end
+
+pub struct Val:
+    pub id: i64 = 0
+end
+
 pub struct Ib:
     pub bg: str.StringBuilder = str.NewBuilder()
     pub bb: str.StringBuilder = str.NewBuilder()
@@ -27,6 +63,13 @@ pub struct Ib:
     pub cur_dbg: str = ""
     pub tmp: int = 0
     pub lbl: int = 0
+    pub sc: str.StringBuilder = str.NewBuilder()
+    pub ty_text: Vector<str> = Vector {}
+    pub ty_kind: Vector<int> = Vector {}
+    pub ty_n: Vector<i64> = Vector {}
+    pub ty_elem: Vector<int> = Vector {}
+    pub ty_ix: HashMap<str, int> = HashMap {}
+    pub vtext: Vector<str> = Vector {}
 end
 
 func dbg_suffix(b &: Ib): str:
@@ -43,12 +86,92 @@ func def(r: str): str:
     ret r + " = "
 end
 
+func val_kind(v: Val): int:
+    ret (v.id & 15) as int
+end
+
+func val_payload(v: Val): i64:
+    ret (v.id - (v.id & 15)) / 16
+end
+
+func mkval(kind: int, payload: i64): Val:
+    ret Val { id = payload * 16 + (kind as i64) }
+end
+
+func ty_dyn(b &: Ib, text: str, kind: int, n: i64, elem: int): Ty:
+    if b.ty_ix.Has(text):
+        ret Ty { id = b.ty_ix.Get(text) }
+    end
+    id := TY_FIRST_DYN + b.ty_text.Len()
+    b.ty_text.Push(text.Copy())
+    b.ty_kind.Push(kind)
+    b.ty_n.Push(n)
+    b.ty_elem.Push(elem)
+    b.ty_ix.Put(text.Copy(), id)
+    ret Ty { id = id }
+end
+
+func put_ty(b &: Ib, t: Ty):
+    str.BufAppend(b.sc, TyText(b, t))
+end
+
+func put_val(b &: Ib, v: Val):
+    k := val_kind(v)
+    if k == VK_REG:
+        str.BufAppend(b.sc, "%t")
+        str.BufAppendInt(b.sc, val_payload(v))
+    else k == VK_INT:
+        str.BufAppendInt(b.sc, val_payload(v))
+    else k != VK_NONE:
+        str.BufAppend(b.sc, ValText(b, v))
+    end
+end
+
+func begin(b &: Ib): bool:
+    if b.term:
+        ret false
+    end
+    str.BufReset(b.sc)
+    ret true
+end
+
+func put(b &: Ib, sx: str):
+    str.BufAppend(b.sc, sx)
+end
+
+func finish(b &: Ib):
+    str.BufAppendChar(b.sc, 0)
+    OutB(b, "  ")
+    OutB(b, b.sc.data as str)
+    OutB(b, dbg_suffix(b))
+    OutB(b, "\n")
+end
+
+func finish_term(b &: Ib):
+    finish(b)
+    b.term = true
+end
+
+func put_def(b &: Ib, r: Val):
+    if val_kind(r) != VK_NONE:
+        put_val(b, r)
+        put(b, " = ")
+    end
+end
+
 pub func Free(b &: Ib):
     str.BufFree(b.bg)
     str.BufFree(b.bb)
     str.BufFree(b.ba)
     str.BufFree(b.bhg)
     str.BufFree(b.bmeta)
+    str.BufFree(b.sc)
+    b.ty_text.Free()
+    b.ty_kind.Free()
+    b.ty_n.Free()
+    b.ty_elem.Free()
+    b.ty_ix.Free()
+    b.vtext.Free()
 end
 
 pub func OutG(b &: Ib, sx: str):
@@ -183,4 +306,549 @@ end
 
 pub func Unreachable(b &: Ib):
     RawTerm(b, "unreachable")
+end
+
+pub func TVoid(): Ty:
+    ret Ty { id = 0 }
+end
+
+pub func TI1(): Ty:
+    ret Ty { id = 1 }
+end
+
+pub func TI8(): Ty:
+    ret Ty { id = 2 }
+end
+
+pub func TI16(): Ty:
+    ret Ty { id = 3 }
+end
+
+pub func TI32(): Ty:
+    ret Ty { id = 4 }
+end
+
+pub func TI64(): Ty:
+    ret Ty { id = 5 }
+end
+
+pub func TI128(): Ty:
+    ret Ty { id = 6 }
+end
+
+pub func TPtr(): Ty:
+    ret Ty { id = 7 }
+end
+
+pub func TFloat(): Ty:
+    ret Ty { id = 8 }
+end
+
+pub func TDouble(): Ty:
+    ret Ty { id = 9 }
+end
+
+pub func TLabel(): Ty:
+    ret Ty { id = 10 }
+end
+
+pub func TInt(b &: Ib, bits: int): Ty:
+    if bits == 1:
+        ret TI1()
+    else bits == 8:
+        ret TI8()
+    else bits == 16:
+        ret TI16()
+    else bits == 32:
+        ret TI32()
+    else bits == 64:
+        ret TI64()
+    else bits == 128:
+        ret TI128()
+    end
+    ret ty_dyn(b, "i" + str.FromInt(bits as i64), TK_INT, bits as i64, 0)
+end
+
+pub func TArray(b &: Ib, n: i64, elem: Ty): Ty:
+    ret ty_dyn(b, "[" + str.FromInt(n) + " x " + TyText(b, elem) + "]", TK_ARRAY, n, elem.id)
+end
+
+pub func TNamed(b &: Ib, text: str): Ty:
+    ret ty_dyn(b, text, TK_NAMED, 0, 0)
+end
+
+pub func TStruct(b &: Ib, text: str): Ty:
+    ret ty_dyn(b, text, TK_STRUCT, 0, 0)
+end
+
+pub func TFunc(b &: Ib, text: str): Ty:
+    ret ty_dyn(b, text, TK_FUNC, 0, 0)
+end
+
+pub func TyOf(b &: Ib, text: str): Ty:
+    if str.Equals(text, "ptr"):
+        ret TPtr()
+    else str.Equals(text, "i32"):
+        ret TI32()
+    else str.Equals(text, "i64"):
+        ret TI64()
+    else str.Equals(text, "i8"):
+        ret TI8()
+    else str.Equals(text, "i1"):
+        ret TI1()
+    else str.Equals(text, "void"):
+        ret TVoid()
+    else str.Equals(text, "double"):
+        ret TDouble()
+    else str.Equals(text, "float"):
+        ret TFloat()
+    else str.Equals(text, "i16"):
+        ret TI16()
+    else str.Equals(text, "i128"):
+        ret TI128()
+    else str.Equals(text, "label"):
+        ret TLabel()
+    end
+    ret ty_dyn(b, text, TK_OTHER, 0, 0)
+end
+
+pub func TyText(b &: Ib, t: Ty): str:
+    id := t.id
+    if id == 0:
+        ret "void"
+    else id == 1:
+        ret "i1"
+    else id == 2:
+        ret "i8"
+    else id == 3:
+        ret "i16"
+    else id == 4:
+        ret "i32"
+    else id == 5:
+        ret "i64"
+    else id == 6:
+        ret "i128"
+    else id == 7:
+        ret "ptr"
+    else id == 8:
+        ret "float"
+    else id == 9:
+        ret "double"
+    else id == 10:
+        ret "label"
+    end
+    ret b.ty_text.Get(id - TY_FIRST_DYN)
+end
+
+pub func TyKind(b &: Ib, t: Ty): int:
+    id := t.id
+    if id == 0:
+        ret TK_VOID
+    else id <= 6:
+        ret TK_INT
+    else id == 7:
+        ret TK_PTR
+    else id == 8:
+        ret TK_FLOAT
+    else id == 9:
+        ret TK_DOUBLE
+    else id == 10:
+        ret TK_LABEL
+    end
+    ret b.ty_kind.Get(id - TY_FIRST_DYN)
+end
+
+pub func TyBits(b &: Ib, t: Ty): int:
+    id := t.id
+    if id == 1:
+        ret 1
+    else id == 2:
+        ret 8
+    else id == 3:
+        ret 16
+    else id == 4:
+        ret 32
+    else id == 5:
+        ret 64
+    else id == 6:
+        ret 128
+    end
+    if id >= TY_FIRST_DYN and TyKind(b, t) == TK_INT:
+        ret b.ty_n.Get(id - TY_FIRST_DYN) as int
+    end
+    ret 0
+end
+
+pub func TyCount(b &: Ib, t: Ty): i64:
+    if t.id < TY_FIRST_DYN:
+        ret 0
+    end
+    ret b.ty_n.Get(t.id - TY_FIRST_DYN)
+end
+
+pub func TyElem(b &: Ib, t: Ty): Ty:
+    if t.id < TY_FIRST_DYN:
+        ret Ty { id = 0 }
+    end
+    ret Ty { id = b.ty_elem.Get(t.id - TY_FIRST_DYN) }
+end
+
+pub func VNone(): Val:
+    ret mkval(VK_NONE, 0)
+end
+
+pub func VReg(n: int): Val:
+    ret mkval(VK_REG, n as i64)
+end
+
+pub func VNull(): Val:
+    ret mkval(VK_NULL, 0)
+end
+
+pub func VUndef(): Val:
+    ret mkval(VK_UNDEF, 0)
+end
+
+pub func VTrue(): Val:
+    ret mkval(VK_TRUE, 0)
+end
+
+pub func VFalse(): Val:
+    ret mkval(VK_FALSE, 0)
+end
+
+pub func VZero(): Val:
+    ret mkval(VK_ZERO, 0)
+end
+
+pub func VText(b &: Ib, text: str): Val:
+    b.vtext.Push(text.Copy())
+    ret mkval(VK_TXT, (b.vtext.Len() - 1) as i64)
+end
+
+pub func VInt(b &: Ib, n: i64): Val:
+    if n > (0 as i64) - VAL_INT_LIMIT and n < VAL_INT_LIMIT:
+        ret mkval(VK_INT, n)
+    end
+    ret VText(b, str.FromInt(n))
+end
+
+pub func VSym(b &: Ib, text: str): Val:
+    b.vtext.Push(text.Copy())
+    ret mkval(VK_SYM, (b.vtext.Len() - 1) as i64)
+end
+
+pub func VNamed(b &: Ib, text: str): Val:
+    b.vtext.Push(text.Copy())
+    ret mkval(VK_NAMED, (b.vtext.Len() - 1) as i64)
+end
+
+pub func VLabel(b &: Ib, text: str): Val:
+    b.vtext.Push(text.Copy())
+    ret mkval(VK_LBL, (b.vtext.Len() - 1) as i64)
+end
+
+pub func NewTmp(b &: Ib): Val:
+    r := VReg(b.tmp)
+    b.tmp++
+    ret r
+end
+
+pub func ValKind(v: Val): int:
+    ret val_kind(v)
+end
+
+pub func ValInt(v: Val): i64:
+    ret val_payload(v)
+end
+
+pub func ValText(b &: Ib, v: Val): str:
+    k := val_kind(v)
+    if k == VK_REG:
+        ret "%t" + str.FromInt(val_payload(v))
+    else k == VK_INT:
+        ret str.FromInt(val_payload(v))
+    else k == VK_NONE:
+        ret ""
+    else k == VK_NULL:
+        ret "null"
+    else k == VK_UNDEF:
+        ret "undef"
+    else k == VK_TRUE:
+        ret "true"
+    else k == VK_FALSE:
+        ret "false"
+    else k == VK_ZERO:
+        ret "zeroinitializer"
+    end
+    ret b.vtext.Get(val_payload(v) as int)
+end
+
+pub func Bin(b &: Ib, r: Val, op: str, ty: Ty, x: Val, y: Val):
+    if not begin(b):
+        ret
+    end
+    put_val(b, r)
+    put(b, " = ")
+    put(b, op)
+    put(b, " ")
+    put_ty(b, ty)
+    put(b, " ")
+    put_val(b, x)
+    put(b, ", ")
+    put_val(b, y)
+    finish(b)
+end
+
+pub func Icmp(b &: Ib, r: Val, pred: str, ty: Ty, x: Val, y: Val):
+    if not begin(b):
+        ret
+    end
+    put_val(b, r)
+    put(b, " = icmp ")
+    put(b, pred)
+    put(b, " ")
+    put_ty(b, ty)
+    put(b, " ")
+    put_val(b, x)
+    put(b, ", ")
+    put_val(b, y)
+    finish(b)
+end
+
+pub func Fcmp(b &: Ib, r: Val, pred: str, ty: Ty, x: Val, y: Val):
+    if not begin(b):
+        ret
+    end
+    put_val(b, r)
+    put(b, " = fcmp ")
+    put(b, pred)
+    put(b, " ")
+    put_ty(b, ty)
+    put(b, " ")
+    put_val(b, x)
+    put(b, ", ")
+    put_val(b, y)
+    finish(b)
+end
+
+pub func Cast(b &: Ib, r: Val, op: str, from_ty: Ty, x: Val, to_ty: Ty):
+    if not begin(b):
+        ret
+    end
+    put_val(b, r)
+    put(b, " = ")
+    put(b, op)
+    put(b, " ")
+    put_ty(b, from_ty)
+    put(b, " ")
+    put_val(b, x)
+    put(b, " to ")
+    put_ty(b, to_ty)
+    finish(b)
+end
+
+pub func Load(b &: Ib, r: Val, ty: Ty, ptr: Val, tail: str):
+    if not begin(b):
+        ret
+    end
+    put_val(b, r)
+    put(b, " = load ")
+    put_ty(b, ty)
+    put(b, ", ptr ")
+    put_val(b, ptr)
+    put(b, tail)
+    finish(b)
+end
+
+pub func Store(b &: Ib, ty: Ty, val: Val, ptr: Val, tail: str):
+    if not begin(b):
+        ret
+    end
+    put(b, "store ")
+    put_ty(b, ty)
+    put(b, " ")
+    put_val(b, val)
+    put(b, ", ptr ")
+    put_val(b, ptr)
+    put(b, tail)
+    finish(b)
+end
+
+pub func Select(b &: Ib, r: Val, c: Val, ty: Ty, x: Val, y: Val):
+    if not begin(b):
+        ret
+    end
+    put_val(b, r)
+    put(b, " = select i1 ")
+    put_val(b, c)
+    put(b, ", ")
+    put_ty(b, ty)
+    put(b, " ")
+    put_val(b, x)
+    put(b, ", ")
+    put_ty(b, ty)
+    put(b, " ")
+    put_val(b, y)
+    finish(b)
+end
+
+pub func Gep(b &: Ib, r: Val, ty: Ty, base: Val, idx: str):
+    if not begin(b):
+        ret
+    end
+    put_val(b, r)
+    put(b, " = getelementptr ")
+    put_ty(b, ty)
+    put(b, ", ptr ")
+    put_val(b, base)
+    put(b, ", ")
+    put(b, idx)
+    finish(b)
+end
+
+pub func GepIn(b &: Ib, r: Val, ty: Ty, base: Val, idx: str):
+    if not begin(b):
+        ret
+    end
+    put_val(b, r)
+    put(b, " = getelementptr inbounds ")
+    put_ty(b, ty)
+    put(b, ", ptr ")
+    put_val(b, base)
+    put(b, ", ")
+    put(b, idx)
+    finish(b)
+end
+
+pub func Call(b &: Ib, r: Val, rty: Ty, callee: Val, args: str):
+    if not begin(b):
+        ret
+    end
+    put_def(b, r)
+    put(b, "call ")
+    put_ty(b, rty)
+    put(b, " ")
+    put_val(b, callee)
+    put(b, "(")
+    put(b, args)
+    put(b, ")")
+    finish(b)
+end
+
+pub func Br(b &: Ib, label: Val):
+    if not begin(b):
+        ret
+    end
+    put(b, "br label %")
+    put_val(b, label)
+    finish_term(b)
+end
+
+pub func CondBr(b &: Ib, c: Val, yes: Val, no: Val):
+    if not begin(b):
+        ret
+    end
+    put(b, "br i1 ")
+    put_val(b, c)
+    put(b, ", label %")
+    put_val(b, yes)
+    put(b, ", label %")
+    put_val(b, no)
+    finish_term(b)
+end
+
+pub func Ret(b &: Ib, ty: Ty, val: Val):
+    if not begin(b):
+        ret
+    end
+    put(b, "ret ")
+    put_ty(b, ty)
+    put(b, " ")
+    put_val(b, val)
+    finish_term(b)
+end
+
+pub func Arg(b &: Ib, ty: Ty, v: Val): str:
+    ret TyText(b, ty) + " " + ValText(b, v)
+end
+
+pub func VFrom(b &: Ib, text: str): Val:
+    n := text.Len()
+    if n == 0:
+        ret VNone()
+    end
+    p := text as i8*
+    c0 := p[0] as int
+    if c0 == 37:
+        if n > 2 and p[1] as int == 116 and (p[2] as int != 48 or n == 3) and n < 12:
+            mut ok := true
+            mut acc := 0 as i64
+            mut i := 2
+            until i < n and ok:
+                c := p[i] as int
+                if c < 48 or c > 57:
+                    ok = false
+                else:
+                    acc = acc * 10 + ((c - 48) as i64)
+                end
+                i++
+            end
+            if ok:
+                ret VReg(acc as int)
+            end
+        end
+        ret VNamed(b, text)
+    else c0 == 64:
+        ret VSym(b, text)
+    end
+    if str.Equals(text, "null"):
+        ret VNull()
+    else str.Equals(text, "undef"):
+        ret VUndef()
+    else str.Equals(text, "true"):
+        ret VTrue()
+    else str.Equals(text, "false"):
+        ret VFalse()
+    else str.Equals(text, "zeroinitializer"):
+        ret VZero()
+    end
+    mut start := 0
+    if c0 == 45:
+        start = 1
+    end
+    left := n - start
+    if left > 0 and left < 16:
+        first := p[start] as int
+        if first >= 49 and first <= 57 or left == 1 and first == 48 and start == 0:
+            mut dig := true
+            mut acc2 := 0 as i64
+            mut j := start
+            until j < n and dig:
+                d := p[j] as int
+                if d < 48 or d > 57:
+                    dig = false
+                else:
+                    acc2 = acc2 * 10 + ((d - 48) as i64)
+                end
+                j++
+            end
+            if dig:
+                ret VInt(b, start == 1 ? (0 as i64) - acc2 : acc2)
+            end
+        end
+    end
+    ret VText(b, text)
+end
+
+pub func Alloca(b &: Ib, r: Val, ty: Ty, tail: str):
+    str.BufReset(b.sc)
+    put_val(b, r)
+    put(b, " = alloca ")
+    put_ty(b, ty)
+    put(b, tail)
+    str.BufAppendChar(b.sc, 0)
+    OutAl(b, "  ")
+    OutAl(b, b.sc.data as str)
+    OutAl(b, "\n")
 end

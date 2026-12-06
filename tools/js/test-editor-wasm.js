@@ -153,12 +153,13 @@ global.Module.onRuntimeInitialized = () => {
       rebuilt = rebuilt && Module._salam_web_last_failed() === 0;
       heap.push(_sbrk(0) >>> 0);
     }
-    const grown = Math.min(...heap.slice(25)) - Math.min(...heap.slice(10, 25));
+    const grown = Math.max(...heap.slice(10)) - heap[9];
+    const peak = Math.max(...heap);
     console.log("heap in MB: " + heap.map((n) => n >> 20).join(" "));
     check(
       "rebuilding a UI page does not keep growing the heap",
-      rebuilt && grown < 4194304,
-      grown + " bytes of floor growth over 15 builds",
+      rebuilt && grown < 8388608 && peak < 536870912,
+      grown + " bytes of growth over 30 builds, peak " + peak,
     );
     const cards =
       'page:\n    title = "Cards"\n    design = "shadcn"\n    card:\n        card header:\n            card title: content = "Title" end\n        end\n    end\nend\n';

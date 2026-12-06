@@ -148,11 +148,11 @@ ran on OpenBSD 8.0 amd64, booted from `miniroot80.img` under qemu-system-x86_64
 (TCG, no KVM) with the sysroot's `ld.so` and libraries copied into the
 installer's RAM disk. Hello world and 47 programs from `tests/en` (`basics`,
 `features`, `data`, `general`) printed exactly the expected output, and 20 of 24
-programs from `tests/en/stdlib` did. Of the four others, two fail because the
+programs from `tests/en/stdlib` did. Of the four others, three fail because the
 standard library has no OpenBSD layouts for `stat` (file mode and times read
 as -1 or false) and for the system information calls, and `reality_time_diff`
-crashes with SIGSEGV (not investigated). Not verified: real hardware, other OpenBSD releases, CPUs that
-enforce indirect-branch tracking (qemu TCG does not emulate it, so the
+crashes with SIGSEGV (not investigated). Not verified: real hardware, other
+OpenBSD releases, CPUs that enforce indirect-branch tracking (qemu TCG does not emulate it, so the
 `PT_OPENBSD_NOBTCFI` opt-out is untested), sockets and TLS, threads
 (`libpthread`), and AArch64 OpenBSD, which is not supported. NetBSD is not
 supported.

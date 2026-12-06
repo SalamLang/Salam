@@ -426,37 +426,37 @@ that document), so the text is still the interface today.
 
 All of it lives in `compiler/nativegen/`:
 
-| File                                                               | Job                                                                                                                                                                         |
-| ------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `ng_lex.salam`, `ng_type.salam`, `ng_parse.salam`, `ng_func.salam` | Read the IR text into a compact SSA form (struct-of-arrays). GEPs become `base + index*scale + disp` address nodes. Globals and constants go straight into section buffers. |
+| File                                                               | Job                                                                                                                                                                                 |
+| ------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ng_lex.salam`, `ng_type.salam`, `ng_parse.salam`, `ng_func.salam` | Read the IR text into a compact SSA form (struct-of-arrays). GEPs become `base + index*scale + disp` address nodes. Globals and constants go straight into section buffers.         |
 | `ng_build.salam`                                                   | The `b_*` builders (`b_load`, `b_store`, `b_bin`, `b_call`, `b_phi`, `b_gep_*`, `b_param`). The reader lexes a line and calls them, so there is one way to construct an instruction |
-| `ng_cfg.salam`                                                     | CFG, reverse postorder, dominators, dominance frontiers, mem2reg                                                                                                            |
-| `ng_sroa.salam`                                                    | Splits struct locals into one scalar per field                                                                                                                              |
-| `ng_inline.salam`                                                  | Inlines small functions from a cache of already optimized bodies                                                                                                            |
-| `ng_tailrec.salam`                                                 | Turns self tail calls into loops, with an add or multiply accumulator                                                                                                       |
-| `ng_opt.salam`                                                     | Constant folding, block merging, jump threading, if-conversion, dead code elimination                                                                                       |
-| `ng_unroll.salam`                                                  | Fully unrolls small loops whose trip count is a constant                                                                                                                    |
-| `ng_licm.salam`                                                    | Loop discovery, preheaders, loop-invariant code motion, loop weights and live-range splitting for the allocator                                                             |
-| `ng_lpro.salam`                                                    | Promotes loop-invariant loads to registers, reloading after calls                                                                                                           |
-| `ng_nsw.salam`                                                     | Infers `nsw` on loop counters and range-bounded adds, subtracts and multiplies                                                                                              |
-| `ng_lsr.salam`                                                     | Strength-reduces affine array addresses into pointer induction variables                                                                                                    |
-| `ng_gvn.salam`, `ng_slp.salam`                                     | Value numbering with redundant load elimination, and SLP vectorization                                                                                                      |
-| `ng_isel.salam`                                                    | Instruction selection into machine instructions on virtual registers                                                                                                        |
-| `ng_ra.salam`                                                      | Linear-scan register allocation with lifetime holes, spilling, frame layout                                                                                                 |
-| `ng_rasp.salam`                                                    | Splits a value's range between registers and its stack slot, with the moves at split points and block edges                                                                 |
-| `ng_enc.salam`                                                     | x86-64 encoder, prologues and epilogues, branch relaxation, Windows unwind info                                                                                             |
-| `ng_softfp.salam`, `ng_isel_rv32.salam`                            | riscv32: float and double operations as libcalls, and the ilp32 argument placement                                                                                          |
-| `ng_a64.salam`                                                     | AArch64 encoder: machine instructions to A64 words, flag translation, frame records, relocations                                                                            |
-| `ng_legal.salam`                                                   | Splits 64-bit integers into 32-bit pairs for the 32-bit targets, and turns ARM divisions into library calls                                                                 |
-| `ng_w128.salam`                                                    | Splits 128-bit integers into 64-bit halves on every target, before optimization                                                                                             |
-| `ng_arm.salam`                                                     | 32-bit ARM encoder: machine instructions to A32/VFP words, frame, atomics, relocations                                                                                      |
-| `ng_rv64.salam`                                                    | RISC-V 64 encoder: machine instructions to RV64GC words, flag emulation, frame, atomics, relocations                                                                        |
-| `ng_elf.salam`, `ng_coff.salam`, `ng_macho.salam`                  | Object file writers                                                                                                                                                         |
-| `ng_gdce.salam`                                                    | Removes functions and data nothing references                                                                                                                               |
-| `ng_fastx.salam`                                                   | The early-return path tested before the prologue                                                                                                                            |
-| `ng_scale.salam`                                                   | Shares one multiply between addresses that scale the same index by a size x86 cannot encode                                                                                 |
-| `ng_asm.salam`                                                     | The `--emit-asm` listing                                                                                                                                                    |
-| `ng_dump.salam`                                                    | `SALAM_NG_DUMP=<function>` prints a function's optimized IR to stderr                                                                                                       |
+| `ng_cfg.salam`                                                     | CFG, reverse postorder, dominators, dominance frontiers, mem2reg                                                                                                                    |
+| `ng_sroa.salam`                                                    | Splits struct locals into one scalar per field                                                                                                                                      |
+| `ng_inline.salam`                                                  | Inlines small functions from a cache of already optimized bodies                                                                                                                    |
+| `ng_tailrec.salam`                                                 | Turns self tail calls into loops, with an add or multiply accumulator                                                                                                               |
+| `ng_opt.salam`                                                     | Constant folding, block merging, jump threading, if-conversion, dead code elimination                                                                                               |
+| `ng_unroll.salam`                                                  | Fully unrolls small loops whose trip count is a constant                                                                                                                            |
+| `ng_licm.salam`                                                    | Loop discovery, preheaders, loop-invariant code motion, loop weights and live-range splitting for the allocator                                                                     |
+| `ng_lpro.salam`                                                    | Promotes loop-invariant loads to registers, reloading after calls                                                                                                                   |
+| `ng_nsw.salam`                                                     | Infers `nsw` on loop counters and range-bounded adds, subtracts and multiplies                                                                                                      |
+| `ng_lsr.salam`                                                     | Strength-reduces affine array addresses into pointer induction variables                                                                                                            |
+| `ng_gvn.salam`, `ng_slp.salam`                                     | Value numbering with redundant load elimination, and SLP vectorization                                                                                                              |
+| `ng_isel.salam`                                                    | Instruction selection into machine instructions on virtual registers                                                                                                                |
+| `ng_ra.salam`                                                      | Linear-scan register allocation with lifetime holes, spilling, frame layout                                                                                                         |
+| `ng_rasp.salam`                                                    | Splits a value's range between registers and its stack slot, with the moves at split points and block edges                                                                         |
+| `ng_enc.salam`                                                     | x86-64 encoder, prologues and epilogues, branch relaxation, Windows unwind info                                                                                                     |
+| `ng_softfp.salam`, `ng_isel_rv32.salam`                            | riscv32: float and double operations as libcalls, and the ilp32 argument placement                                                                                                  |
+| `ng_a64.salam`                                                     | AArch64 encoder: machine instructions to A64 words, flag translation, frame records, relocations                                                                                    |
+| `ng_legal.salam`                                                   | Splits 64-bit integers into 32-bit pairs for the 32-bit targets, and turns ARM divisions into library calls                                                                         |
+| `ng_w128.salam`                                                    | Splits 128-bit integers into 64-bit halves on every target, before optimization                                                                                                     |
+| `ng_arm.salam`                                                     | 32-bit ARM encoder: machine instructions to A32/VFP words, frame, atomics, relocations                                                                                              |
+| `ng_rv64.salam`                                                    | RISC-V 64 encoder: machine instructions to RV64GC words, flag emulation, frame, atomics, relocations                                                                                |
+| `ng_elf.salam`, `ng_coff.salam`, `ng_macho.salam`                  | Object file writers                                                                                                                                                                 |
+| `ng_gdce.salam`                                                    | Removes functions and data nothing references                                                                                                                                       |
+| `ng_fastx.salam`                                                   | The early-return path tested before the prologue                                                                                                                                    |
+| `ng_scale.salam`                                                   | Shares one multiply between addresses that scale the same index by a size x86 cannot encode                                                                                         |
+| `ng_asm.salam`                                                     | The `--emit-asm` listing                                                                                                                                                            |
+| `ng_dump.salam`                                                    | `SALAM_NG_DUMP=<function>` prints a function's optimized IR to stderr                                                                                                               |
 
 A large pass is one main file, which keeps its constants, types and entry
 point, plus part files named after it:
@@ -661,12 +661,12 @@ then goes through:
    - Struct copy elision: the benchmark IR has no `llvm.memcpy` in a user
      function (one in the panic and print runtime only), so there is
      nothing to elide.
-   Against the LLVM backend, native is slower on 15_matrix_mult (2.3x),
-   10_pi_leibniz, 27_edit_distance and a dozen other loops, but the IR that
-   LLVM gets carries none of these facts either, so the gap is vectorization
-   and unrolling, not missing Salam facts. The compiler self-compile under
-   callgrind was not run (hours per run). The ideas can be revisited when a
-   benchmark shows a loop that still reloads or checks.
+     Against the LLVM backend, native is slower on 15_matrix_mult (2.3x),
+     10_pi_leibniz, 27_edit_distance and a dozen other loops, but the IR that
+     LLVM gets carries none of these facts either, so the gap is vectorization
+     and unrolling, not missing Salam facts. The compiler self-compile under
+     callgrind was not run (hours per run). The ideas can be revisited when a
+     benchmark shows a loop that still reloads or checks.
 6. Block merging and jump threading, which turns short-circuit `and`/`or`
    chains into direct branches. A block that only compares a phi with a
    constant and branches is bypassed by every predecessor that feeds the phi

@@ -39,6 +39,9 @@ mut g_lo_routes_static := Vector {} as Vector<str>
 mut g_lo_routes_static_title := Vector {} as Vector<str>
 mut g_lo_routes_static_pattern := Vector {} as Vector<str>
 mut g_lo_rt_file := ""
+mut g_lo_rt_fresh := false
+mut g_lo_rt_fresh_key := 0
+mut g_lo_rt_regions := Vector {} as Vector<int>
 mut g_lo_pg_path := Vector {} as Vector<str>
 mut g_lo_pg_prog := Vector {} as Vector<int>
 
@@ -816,6 +819,50 @@ func lo_rt_outlet_source(
     ret t
 end
 
+func lo_rt_fresh_pages(routes: Vector<LoRoute>): Vector<str>:
+    mut out := Vector {} as Vector<str>
+    each r in routes:
+        names := lo_rt_pattern_params(r.pattern)
+        if names.Len() > 0:
+            out.Push((r.pre.Len() > 0 ? "?" : "") + r.comp)
+        end
+    end
+    ret out
+end
+
+func lo_rt_mark_fresh(a &: at.Ast, nid: int, pages: Vector<str>):
+    if nid == 0:
+        ret
+    end
+    mut n := at.Get(a, nid)
+    if n.kind == at.AST_LAYOUT_ELEMENT:
+        if lo_rt_has(pages, n.name):
+            n.is_static = true
+            at.Put(a, nid, n)
+        else lo_rt_has(pages, "?" + n.name):
+            n.is_static = true
+            n.is_pure = true
+            at.Put(a, nid, n)
+        end
+    end
+    lo_rt_mark_fresh(a, n.a, pages)
+    lo_rt_mark_fresh(a, n.b, pages)
+    lo_rt_mark_fresh(a, n.c, pages)
+    each c in n.list:
+        lo_rt_mark_fresh(a, c, pages)
+    end
+end
+
+func lo_rt_path_expr(a &: at.Ast, nm: LoRouteNames, from: int): int:
+    m := at.NewNode(a, at.AST_MEMBER)
+    copy_span(a, m, from)
+    at.SetName(a, m, nm.path)
+    mut n := at.Get(a, m)
+    n.a = lo_ident(a, nm.route, from)
+    at.Put(a, m, n)
+    ret m
+end
+
 func lo_rt_glue_source(nm: LoRouteNames): str:
     s := nm.t_str
     i := nm.t_int
@@ -866,6 +913,9 @@ func lo_rt_glue_source(nm: LoRouteNames): str:
     t += "    __salam_next := __salam_route_make(__salam_u" + nm.sep + "__salam_url)\n"
     t += "    " + r + " = __salam_next\n"
     if g_lo_routes_web:
+        if g_lo_rt_fresh:
+            t += "    salamRoutePage(" + r + "." + nm.pattern + nm.sep + r + "." + nm.path + ")\n"
+        end
         t += "    if __salam_how < 2:\n"
         t += "        salamRouteWrite(__salam_url" + nm.sep + "__salam_how)\n"
         t += "    else __salam_url != __salam_u:\n"
@@ -977,6 +1027,9 @@ func lo_rt_header_source(nm: LoRouteNames, need_import: bool, home: str): str:
             t += "    func salamRouteWrite(__salam_u: " + s + nm.sep + "__salam_how: " + i + ")\n"
             t += "    func salamRouteMove(__salam_d: " + i + ")\n"
             t += "    func salamRouteTitle(__salam_t: " + s + ")\n"
+            if g_lo_rt_fresh:
+                t += "    func salamRoutePage(__salam_t: " + s + nm.sep + "__salam_u: " + s + ")\n"
+            end
             t += "end\n\n"
         end
         t += "mut " + nm.route + " := " + nm.pkg + "." + nm.route_t + " { " + nm.path + " = \"/\"" +
@@ -1469,6 +1522,41 @@ if (typeof window !== "undefined") {
 `
 end
 
+func lo_rt_fresh_runtime(): str:
+    if not g_lo_rt_fresh:
+        ret ""
+    end
+    mut ids := ""
+    each id in g_lo_rt_regions:
+        if ids.Len() > 0:
+            ids += ", "
+        end
+        ids += co.I64Toa(id as i64)
+    end
+    ret "var __salam_rt_pages = [" + ids + "], __salam_rt_page = null;\n" + `function salamRoutePage(pattern, path) {
+    var was = __salam_rt_page;
+    __salam_rt_page = [pattern, path];
+    if (!was || was[0] !== pattern || was[1] === path || typeof __salam_find !== "function") {
+        return;
+    }
+    __salam_rt_pages.forEach(function (i) {
+        var s = __salam_find(i), e = s ? __salam_end(s) : null;
+        if (!e) {
+            return;
+        }
+        while (s.nextSibling && s.nextSibling !== e) {
+            __salam_cleanup(s.nextSibling);
+            s.parentNode.removeChild(s.nextSibling);
+        }
+        __salam_release(String(i));
+        delete __salam_rf[i];
+        delete __salam_ready[i];
+        salamWsTouch(i);
+    });
+}
+`
+end
+
 pub func RoutesActive(): bool:
     ret g_lo_routes_on and g_lo_routes_web
 end
@@ -1536,6 +1624,9 @@ pub func LowerRoutes(
     g_lo_rt_file = ""
     g_lo_pg_path.Clear()
     g_lo_pg_prog.Clear()
+    g_lo_rt_fresh = false
+    g_lo_rt_fresh_key = 0
+    g_lo_rt_regions.Clear()
     sm.LayoutSetKnownComponents(Vector {} as Vector<str>)
     mut errs := 0
     lb := lo_pg_page(a, prog)
@@ -1640,6 +1731,8 @@ pub func LowerRoutes(
         end
     end
     g_lo_routes_home_static = str.Equals(home, "/")
+    fresh := lo_rt_fresh_pages(routes)
+    g_lo_rt_fresh = fresh.Len() > 0
     mut text := lo_rt_header_source(nm, not lo_rt_imports_nav(a, prog, nm), home)
     text += lo_rt_pick_source(nm, routes, a, prog, exprs)
     text += lo_rt_title_source(nm, routes, a, prog, exprs)
@@ -1669,10 +1762,16 @@ pub func LowerRoutes(
         cid := at.Child(a, sp, k)
         lo_span_tree(a, cid, anchor, base)
         _s := lo_rt_subst(a, cid, exprs)
+        if at.KindOf(a, cid) == at.AST_LAYOUT_COMPONENT:
+            lo_rt_mark_fresh(a, at.Get(a, cid).a, fresh)
+        end
         at.AddChild(a, prog, cid)
         mine.Push(cid)
     end
     lo_rt_order(a, prog, mine)
+    if g_lo_rt_fresh:
+        g_lo_rt_fresh_key = lo_rt_path_expr(a, nm, anchor)
+    end
     ret errs
 end
 
@@ -1686,6 +1785,7 @@ pub func RouteRuntime(set_fn: str, check_fn: str): str:
     quoted := str.Replace(lo_rt_quote(b), "<", "\\u003c")
     mut t := "var __salam_rt_hash = " + hash + ", __salam_rt_base = " + quoted +
         ", __salam_rt_slash = " + slash + ", __salam_rt_last = null;\n"
+    t += lo_rt_fresh_runtime()
     t += `function __salam_rt_dec(s) {
     return String(s).split(/(%(?:2[fF]|25|26|3[dD]|23|3[fF]|2[bB]))/).map(function (part, i) {
         if (i % 2) {

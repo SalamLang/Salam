@@ -1,0 +1,79 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+import net.httpproxy
+import net.tcp
+import net.tunnel
+
+const ROUNDS := 5
+
+mut server := tcp.Server {}
+mut failed := 0
+mut config := httpproxy.NewServerConfig(0)
+
+func check(ok: bool):
+    if not ok: failed++ end
+end
+
+func parsed():
+    mut request := httpproxy.ParseRequestHead("GET http://a/ HTTP/1.1\r\nHost: a\r\nX-B: 2\r\n\r\n")
+    check(request.ok and httpproxy.HeaderGet(request, "x-b") == "2")
+    httpproxy.FreeHead(request)
+    httpproxy.FreeHead(request)
+    mut response := httpproxy.ParseResponseHead("HTTP/1.1 204 No Content\r\nX-A: 1\r\n\r\n")
+    check(response.ok and response.status == 204)
+    httpproxy.FreeHead(response)
+    mut broken := httpproxy.ParseResponseHead("nonsense")
+    check(not broken.ok)
+    httpproxy.FreeHead(broken)
+end
+
+func inbound(request: str, plain: bool):
+    client := tcp.Dial("127.0.0.1", tcp.Port(server))
+    accepted := tcp.Accept(server)
+    tcp.Write(client, request)
+    proto := httpproxy.NewInbound(config)
+    stream := tunnel.TcpStream { conn = accepted } as dyn tunnel.Stream
+    mut session := proto.Handshake(stream)
+    check(session.ok and session.target.port == 80)
+    check((session.initial.Len() > 0) == plain)
+    httpproxy.FreeSession(session)
+    httpproxy.FreeSession(session)
+    tcp.Close(client)
+    tcp.Close(accepted)
+end
+
+func refused():
+    client := tcp.Dial("127.0.0.1", tcp.Port(server))
+    accepted := tcp.Accept(server)
+    tcp.Write(accepted, "HTTP/1.1 403 Forbidden\r\n\r\n")
+    stream := tunnel.TcpStream { conn = client } as dyn tunnel.Stream
+    mut result := httpproxy.ClientHandshake(stream, httpproxy.NewClient("127.0.0.1", 1), "a", 80)
+    check(not result.ok and result.status == 403)
+    httpproxy.FreeHandshakeResult(result)
+    httpproxy.FreeHandshakeResult(result)
+    tcp.Close(accepted)
+    tcp.Close(client)
+end
+
+func main:
+    server = tcp.Bind(0)
+    repeat ROUNDS:
+        parsed()
+        inbound("CONNECT example.com:80 HTTP/1.1\r\n\r\n", false)
+        inbound("GET http://example.com/x HTTP/1.1\r\nHost: example.com\r\n\r\n", true)
+        refused()
+    end
+    tcp.CloseServer(server)
+    println "proxy heads and sessions: " + failed + " failed"
+end

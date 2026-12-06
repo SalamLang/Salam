@@ -110,12 +110,12 @@ The native backend writes machine code and the object file itself (ELF,
 COFF or Mach-O). It takes the same IR as the LLVM backend, so `usize` and
 every other width come out the same way. Targets:
 
-| OS | Architectures |
+| OS      | Architectures                                                     |
 | ------- | ----------------------------------------------------------------- |
-| Linux | x86-64, i686, AArch64, 32-bit ARM (armhf), RISC-V 64 |
-| Windows | x86-64, i686, AArch64 |
-| macOS | x86-64, arm64 (and `universal-apple-macos`) |
-| FreeBSD | x86-64 |
+| Linux   | x86-64, i686, AArch64, 32-bit ARM (armhf), RISC-V 64              |
+| Windows | x86-64, i686, AArch64                                             |
+| macOS   | x86-64, arm64 (and `universal-apple-macos`)                       |
+| FreeBSD | x86-64                                                            |
 | Android | AArch64, x86-64 (explicit `--backend=native`; links, not yet run) |
 
 FreeBSD (`x86_64-unknown-freebsd`) links dynamically against `libc.so.7`

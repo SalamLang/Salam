@@ -1,0 +1,126 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package main
+
+import db.clickhouse
+import db.meilisearch
+import db.typesense
+import mem
+import net.http
+import net.tcp
+import str
+import sync
+
+mut PORT := 0
+mut wg := sync.NewWaitGroup()
+
+func drop(s: str):
+    mem.Free(s as void*)
+end
+
+func read_request(c: tcp.Conn): str:
+    buf := mem.Allocate(4096 as u64)
+    defer mem.Free(buf)
+    mut sb := str.NewBuilder()
+    defer str.BufFree(sb)
+    mut done := false
+    until not done:
+        got := tcp.ReadBytes(c, buf, 4096)
+        if got <= 0: break end
+        repeat got in i:
+            str.BufAppendChar(sb, (buf as u8*)[i] as int)
+        end
+        text := str.BufStr(sb)
+        at := text.Find("\r\n\r\n")
+        if at >= 0:
+            length := http.HeaderValue(text, "Content-Length")
+            done = text.Len() - at - 4 >= length.ToInt()
+            if length.Len() > 0: drop(length) end
+        end
+        drop(text)
+    end
+    ret str.BufStr(sb)
+end
+
+func answer(c: tcp.Conn, status: str, reply: str):
+    full := "HTTP/1.1 " + status + "\r\nContent-Length: " + str.FromInt(
+        reply.Len() as i64
+    ) + "\r\nConnection: close\r\n\r\n" + reply
+    tcp.Write(c, full)
+    drop(full)
+end
+
+func serve():
+    srv := tcp.Bind(0)
+    PORT = tcp.Port(srv)
+    sync.Done(wg)
+    mut running := true
+    until running:
+        c := tcp.Accept(srv)
+        head := read_request(c)
+        if str.StartsWith(head, "GET /__stop "):
+            running = false
+        else str.StartsWith(head, "GET /ok "):
+            answer(c, "200 OK", "{\"ok\":true}")
+        else str.StartsWith(head, "GET /missing "):
+            answer(c, "404 Not Found", "{\"message\":\"nothing here\"}")
+        else:
+            answer(c, "500 Internal Server Error", "Code: 60. DB::Exception: no such table")
+        end
+        drop(head)
+        tcp.Close(c)
+    end
+    tcp.CloseServer(srv)
+end
+
+func main:
+    sync.Add(wg, 1 as i64)
+    t := spawn(serve)
+    sync.Wait(wg)
+    base := "http://127.0.0.1:" + str.FromInt(PORT as i64)
+    meili := meilisearch.New(base, "key")
+    sense := typesense.New(base, "key")
+    mut house := clickhouse.OpenURL(base)
+    mut passed := 0
+    repeat 20:
+        mut merr := meilisearch.Error {}
+        first := meilisearch.Request(meili, "GET", "/ok", "", merr)
+        if first == "{\"ok\":true}": passed++ end
+        drop(first)
+        mut terr := typesense.Error {}
+        second := typesense.Request(sense, "GET", "/ok", "", terr)
+        if second == "{\"ok\":true}": passed++ end
+        drop(second)
+        typesense.Request(sense, "GET", "/missing", "", terr)
+        if terr.status == 404 and terr.message == "nothing here": passed++ end
+        drop(terr.message)
+        if not house.ExecParams("SELECT 1", HashMap {} as HashMap<str, str>) and house.Code() == 60:
+            passed++
+        end
+        drop(house.err)
+        house.err = ""
+        mut batch := house.PrepareBatch("INSERT INTO t (a)")
+        mut row := Vector {} as Vector<str>
+        row.Push("1")
+        if batch.Append(row): passed++ end
+        row.Free()
+        batch.Abort()
+        drop(batch.head)
+    end
+    c := tcp.Dial("127.0.0.1", PORT)
+    tcp.Write(c, "GET /__stop HTTP/1.1\r\n\r\n")
+    tcp.Close(c)
+    join(t)
+    println "passed", passed
+end

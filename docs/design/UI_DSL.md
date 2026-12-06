@@ -80,8 +80,11 @@ validation is identical.
 | any Salam expression         | `width = w`, `gap = n * 2`, `color = c`   | static values are checked at compile time; dynamic ones at run time |
 
 The arguments of a call may be runtime values as well (a parameter or a state
-variable), as in `linear(180, tint, white)` and `repeat(cols, 1fr)`; the
-finished text is checked when it is applied.
+variable), as in `linear(180, tint, white)`, `repeat(cols, 1fr)` and
+`fr(cols)`; the finished text is checked when it is applied. Length arithmetic
+keeps its units with a runtime value too: `100% - gap` becomes `100% - 20px`.
+A part that is multiplied or divided is computed first, with the number type
+of its operands, so `100% / 3` there is `33%`.
 
 `#` followed by 3, 4, 6 or 8 hex digits is a colour literal anywhere in
 Salam (its type outside page attributes is `str`, holding the same text).

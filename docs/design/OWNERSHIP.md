@@ -505,7 +505,7 @@ error already had a context before the chain or a text is not a literal.
 
 The messages that `encoding`, `encoding.value`, `encoding.url`, `conv`, `time`,
 `csv`, `toml`, `serde`, `msgpack`, `protobuf` wire reading and `onnx` build at
-run time are marked with `OwnMessage()`, so `e.Release()` frees them too.
+runtime are marked with `OwnMessage()`, so `e.Release()` frees them too.
 
 Still not freed: errors that pass through your own functions, and messages that
 a parser keeps in its own state before it throws (`protobuf` schema parsing,

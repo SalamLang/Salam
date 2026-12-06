@@ -116,7 +116,7 @@ every other width come out the same way. Targets:
 | Windows | x86-64, i686, AArch64                                      |
 | macOS   | x86-64, arm64 (and `universal-apple-macos`)                |
 | FreeBSD | x86-64, AArch64                                            |
-| OpenBSD | x86-64                                                     |
+| OpenBSD | x86-64, AArch64                                            |
 | NetBSD  | x86-64                                                     |
 | Android | AArch64, x86-64, armv7, i686 (explicit `--backend=native`) |
 
@@ -154,8 +154,16 @@ standard library has no OpenBSD layouts for `stat` (file mode and times read
 as -1 or false) and for the system information calls, and `reality_time_diff`
 crashes with SIGSEGV (not investigated). Not verified: real hardware, other
 OpenBSD releases, CPUs that enforce indirect-branch tracking (qemu TCG does not emulate it, so the
-`PT_OPENBSD_NOBTCFI` opt-out is untested), sockets and TLS, threads
-(`libpthread`), and AArch64 OpenBSD, which is not supported.
+`PT_OPENBSD_NOBTCFI` opt-out is untested), sockets and TLS, and threads
+(`libpthread`).
+
+AArch64 OpenBSD (`aarch64-unknown-openbsd`) is linked the same way against an
+arm64 sysroot. It was run on OpenBSD 8.0 arm64, booted from the arm64
+`miniroot80.img` under qemu-system-aarch64 (TCG, `cortex-a72`, UEFI firmware)
+with the same RAM disk procedure: 47 programs from `tests/en` (`basics`,
+`features`, `data`, `general`) matched exactly, and 20 of 24 programs from
+`tests/en/stdlib` matched, the same four failures as on amd64. Branch target
+identification is not emulated by `cortex-a72`, so it is untested here.
 
 NetBSD (`x86_64-unknown-netbsd`) links dynamically against `libc.so.12` from a
 NetBSD sysroot that you supply (`base.tar.xz` and `comp.tar.xz`, named by

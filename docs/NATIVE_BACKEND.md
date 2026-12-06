@@ -633,6 +633,16 @@ then goes through:
    to 0.24 million instructions under callgrind. None of the 46 benchmark
    programs has a `pure` function of its own (the three in `std/str` have a
    single call site), so their counts and outputs do not change.
+   Other Salam facts were looked at and not carried. Value ranges from the
+   range-check codes (`!range`) and Vector lengths would only remove bounds
+   checks, and a `--release` build has none: the inner loops of quicksort
+   (16) and matrix multiplication (15) already compile to bare loads from a
+   hoisted data pointer, so there is nothing for them to remove. `nonnull`
+   has no null check to delete in release code, and `noalias` on owned
+   Vector data would not change those loops either, since the data pointer
+   is already loop-invariant under the TBAA classes. A struct copy that
+   could be elided is unmeasured. These can be revisited once llvmgen's typed
+   sink lands and a benchmark shows a loop that still reloads or checks.
 6. Block merging and jump threading, which turns short-circuit `and`/`or`
    chains into direct branches. A block that only compares a phi with a
    constant and branches is bypassed by every predecessor that feeds the phi

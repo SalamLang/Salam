@@ -69,7 +69,7 @@ func emit_arg(
     v &: Lv,
     s &: sm.Sema,
     a &: at.Ast,
-    ab &: str.StringBuilder,
+    ab &: irb.Args,
     arg: int,
     call: int,
     sig: int,
@@ -79,11 +79,11 @@ func emit_arg(
     if param_is_ref(s, a, sig, i):
         if at.Get(a, arg).ref_arg_ptr:
             pv := lv_expr(v, s, a, arg)
-            co.SbPuts(ab, "ptr " + pv.ref)
+            irb.ArgAdd(ab, "ptr", pv.ref)
             ret
         end
         addr := lv_addr_of(v, s, a, arg)
-        co.SbPuts(ab, "ptr " + addr.ptr)
+        irb.ArgAdd(ab, "ptr", addr.ptr)
         ret
     end
     val := lv_expr(v, s, a, arg)
@@ -105,7 +105,7 @@ func emit_arg(
         ref2 = t
     end
     if str.Equals(ty, "i1") and i < sg.params.Len() and sig_is_extern(s, a, sig):
-        co.SbPuts(ab, "i1 zeroext " + ref2)
+        irb.ArgAddAttr(ab, "i1", "zeroext", ref2)
         ret
     end
     if i >= sg.params.Len() and sig_is_extern(s, a, sig) and struct_sym(
@@ -128,10 +128,10 @@ func emit_arg(
     if i >= sg.params.Len() and sig_is_extern(s, a, sig):
         mut pty := ""
         pref := ex_va_promote(v, ty, ref2, is_signed_ts(pts), pty)
-        co.SbPuts(ab, pty + " " + pref)
+        irb.ArgAdd(ab, pty, pref)
         ret
     end
-    co.SbPuts(ab, ty + " " + ref2)
+    irb.ArgAdd(ab, ty, ref2)
 end
 
 func lv_decl_enter(v &: Lv, s &: sm.Sema, c &: LvDeclCtx, home: int):
@@ -158,7 +158,7 @@ func lv_decl_leave(v &: Lv, c &: LvDeclCtx):
 end
 
 func fill_defaults(
-    v &: Lv, s &: sm.Sema, a &: at.Ast, ab &: str.StringBuilder, n: int, sig: int, first0: bool
+    v &: Lv, s &: sm.Sema, a &: at.Ast, ab &: irb.Args, n: int, sig: int
 ):
     if sig == 0:
         ret
@@ -170,7 +170,6 @@ func fill_defaults(
     dn := at.Get(a, decl)
     np := dn.list.Len()
     nn := at.Get(a, n)
-    mut first := first0
     mut i := nn.list.Len()
     if i >= np:
         ret
@@ -184,11 +183,7 @@ func fill_defaults(
     until i < np:
         param := at.Get(a, dn.list.Get(i))
         if param.a != 0:
-            if not first:
-                co.SbPuts(ab, ", ")
-            end
             emit_arg(v, s, a, ab, param.a, 0, sig, i, "")
-            first = false
         end
         i++
     end
@@ -220,16 +215,12 @@ func call_user(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int, nm: str): Llv:
     ensure_fn(v, s, a, sm.SigAt(s, sig).decl, 0, v.pkg_scope)
     nn := at.Get(a, n)
     cname := sig_is_extern(s, a, sig) ? at.Get(a, sm.SigAt(s, sig).decl).name : ""
-    mut ab := co.SbNew()
+    mut ab := irb.NewArgs()
     repeat nn.list.Len() in i:
-        if i > 0:
-            co.SbPuts(ab, ", ")
-        end
         emit_arg(v, s, a, ab, nn.list.Get(i), n, sig, i, cname)
     end
-    fill_defaults(v, s, a, ab, n, sig, nn.list.Len() == 0)
-    argsx := co.SbCstr(ab)
-    co.SbFree(ab)
+    fill_defaults(v, s, a, ab, n, sig)
+    argsx := ab
     rts := sm.ToString(s, sm.SigAt(s, sig).ret_type)
 
     is_ext := sm.SigAt(s, sig).decl != 0 and at.Get(a, sm.SigAt(s, sig).decl).is_extern
@@ -277,10 +268,10 @@ func lv_extern_io_pre(v &: Lv, nm: str): int:
     end
     if v.single_threaded:
         need(v, LV_H_OUTBUF)
-        irb.Call(v.ib, "", "void", "@salam_out_flush", "")
+        irb.Call(v.ib, "", "void", "@salam_out_flush", irb.NewArgs())
     end
     need(v, LV_H_STDIO)
-    irb.Call(v.ib, "", "void", "@salam_stdio_sync", "")
+    irb.Call(v.ib, "", "void", "@salam_stdio_sync", irb.NewArgs())
     if k == 2 and v.single_threaded:
         ret 2
     end
@@ -289,7 +280,7 @@ end
 
 func lv_extern_io_post(v &: Lv, k: int):
     if k == 2:
-        irb.Call(v.ib, new_tmp(v), "i32", "@fflush", "ptr null")
+        irb.Call(v.ib, new_tmp(v), "i32", "@fflush", irb.Args1("ptr", "null"))
     else k == 3:
         irb.StoreVolatile(v.ib, "i8", "1", "@salam_stdio_dirty", ", align 1")
     end
@@ -334,7 +325,7 @@ func len_of(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int, arg: int): Llv:
     end
     val2 := lv_expr(v, s, a, arg)
     l2 := new_tmp(v)
-    irb.Call(v.ib, l2, v.usize, "@strlen", "ptr " + val2.ref)
+    irb.Call(v.ib, l2, v.usize, "@strlen", irb.Args1("ptr", val2.ref))
     ret make_llv(usize_to_i32(v, l2), "i32")
 end
 
@@ -343,24 +334,18 @@ func call_len(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int): Llv:
 end
 
 func emit_call(
-    v &: Lv, s &: sm.Sema, a &: at.Ast, n: int, sig: int, lead: str, fname: str, rts: str
+    v &: Lv, s &: sm.Sema, a &: at.Ast, n: int, sig: int, lty: str, lval: str, fname: str, rts: str
 ): Llv:
     nn := at.Get(a, n)
-    mut ab := co.SbNew()
-    mut first := str.Len(lead) == 0
-    if not first:
-        co.SbPuts(ab, lead)
+    mut ab := irb.NewArgs()
+    if str.Len(lty) > 0:
+        irb.ArgAdd(ab, lty, lval)
     end
     repeat nn.list.Len() in i:
-        if not first:
-            co.SbPuts(ab, ", ")
-        end
         emit_arg(v, s, a, ab, nn.list.Get(i), n, sig, i, fname)
-        first = false
     end
-    fill_defaults(v, s, a, ab, n, sig, first)
-    argsx := co.SbCstr(ab)
-    co.SbFree(ab)
+    fill_defaults(v, s, a, ab, n, sig)
+    argsx := ab
     callty := ex_va_callty(v, s, a, sig, fname)
     is_ext := sig_is_extern(s, a, sig)
     cc := is_ext ? ex_call_cc(v, s, a, sig, fname) : ""
@@ -407,7 +392,7 @@ func call_pkg(
     )
     iok := is_ext ? lv_extern_io_pre(v, fname) : 0
     rv := emit_call(
-        v, s, a, n, sig, "", fname, sm.ToString(s, sm.SigAt(s, sig).ret_type)
+        v, s, a, n, sig, "", "", fname, sm.ToString(s, sm.SigAt(s, sig).ret_type)
     )
     lv_extern_io_post(v, iok)
     ret rv
@@ -444,7 +429,7 @@ func call_runtime(
     touch_pkg_named(v, s, a, sm.SymAt(s, pk).pkgname)
     ensure_fn(v, s, a, sm.SigAt(s, sig).decl, 0, sm.SymAt(s, pk).members)
     params := sm.SigAt(s, sig).params
-    mut ab := co.SbNew()
+    mut ab := irb.NewArgs()
     mut base := 0
     if recv != 0:
         rv := lv_expr(v, s, a, recv)
@@ -452,7 +437,7 @@ func call_runtime(
         if params.Len() > 0:
             pts0 = sm.ToString(s, params.Get(0))
         end
-        co.SbPuts(ab, ty_of(v, s, a, pts0) + " " + conv(v, s, a, rv, pts0))
+        irb.ArgAdd(ab, ty_of(v, s, a, pts0), conv(v, s, a, rv, pts0))
         base = 1
     end
     nn := at.Get(a, n)
@@ -462,13 +447,9 @@ func call_runtime(
         if i + base < params.Len():
             pts = sm.ToString(s, params.Get(i + base))
         end
-        if base > 0 or i > 0:
-            co.SbPuts(ab, ", ")
-        end
-        co.SbPuts(ab, ty_of(v, s, a, pts) + " " + conv(v, s, a, av, pts))
+        irb.ArgAdd(ab, ty_of(v, s, a, pts), conv(v, s, a, av, pts))
     end
-    argsx := co.SbCstr(ab)
-    co.SbFree(ab)
+    argsx := ab
     rts := sm.ToString(s, sm.SigAt(s, sig).ret_type)
     if str.Equals(rts, "void"):
         irb.Call(v.ib, "", "void", gsym(rtname), argsx)
@@ -492,7 +473,7 @@ func call_runtime_val(
     touch_pkg_named(v, s, a, sm.SymAt(s, pk).pkgname)
     ensure_fn(v, s, a, sm.SigAt(s, sig).decl, 0, sm.SymAt(s, pk).members)
     r := new_tmp(v)
-    irb.Call(v.ib, r, retty, gsym(rtname), argty + " " + argref)
+    irb.Call(v.ib, r, retty, gsym(rtname), irb.Args1(argty, argref))
     ret r
 end
 
@@ -514,23 +495,16 @@ func call_vec_str(
     vty := ty_of(v, s, a, vts)
     cnt := new_tmp(v)
     irb.Alloca(v.ib, cnt, "i32", "")
-    mut ab := co.SbNew()
+    mut ab := irb.NewArgs()
     if recv != 0:
-        co.SbPuts(ab, "ptr " + lv_expr(v, s, a, recv).ref)
+        irb.ArgAdd(ab, "ptr", lv_expr(v, s, a, recv).ref)
     end
     repeat nn.list.Len() in i:
         av := lv_expr(v, s, a, nn.list.Get(i))
-        if recv != 0 or i > 0:
-            co.SbPuts(ab, ", ")
-        end
-        co.SbPuts(ab, "ptr " + av.ref)
+        irb.ArgAdd(ab, "ptr", av.ref)
     end
-    if recv != 0 or nn.list.Len() > 0:
-        co.SbPuts(ab, ", ")
-    end
-    co.SbPuts(ab, "ptr " + cnt)
-    argsx := co.SbCstr(ab)
-    co.SbFree(ab)
+    irb.ArgAdd(ab, "ptr", cnt)
+    argsx := ab
     data := new_tmp(v)
     irb.Call(v.ib, data, "ptr", gsym(rtname), argsx)
     ln := new_tmp(v)
@@ -563,7 +537,7 @@ func lv_split_drop(v &: Lv, s &: sm.Sema, a &: at.Ast, vec: int):
     irb.GepIn(v.ib, np, vty, cad.ptr, "i32 0, i32 1")
     ln := new_tmp(v)
     irb.Load(v.ib, ln, "i32", np, "")
-    irb.Call(v.ib, "", "void", gsym("salam_str_split_drop"), "ptr " + data + ", i32 " + ln)
+    irb.Call(v.ib, "", "void", gsym("salam_str_split_drop"), irb.Args2("ptr", data, "i32", ln))
 end
 
 func call_file(

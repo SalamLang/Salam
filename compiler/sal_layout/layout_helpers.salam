@@ -1,0 +1,222 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package layout
+
+import str
+
+include co "../sal_core.salam"
+include lg "../logger.salam"
+include at "../ast.salam"
+include tok "../token.salam"
+
+mut g_lo_hp_uid := -1
+mut g_lo_hp_root := 0
+mut g_lo_hp_files := Vector {} as Vector<str>
+mut g_lo_hp_wait := Vector {} as Vector<int>
+mut g_lo_hp_imports := Vector {} as Vector<int>
+
+func lo_hp_reset(a &: at.Ast, root: int):
+    g_lo_hp_uid = a.uid
+    g_lo_hp_root = root
+    g_lo_hp_files.Clear()
+    g_lo_hp_wait.Clear()
+    g_lo_hp_imports.Clear()
+end
+
+func lo_hp_enter(a &: at.Ast, root: int):
+    if g_lo_hp_uid != a.uid or g_lo_hp_root != root:
+        lo_hp_reset(a, root)
+    end
+end
+
+func lo_hp_helper(d: at.Node): bool:
+    ret d.kind == at.AST_FUNC_DEF and d.a != 0 and d.name.Len() > 0 and not d.is_extern and
+        not d.is_server and not str.Equals(d.name, "main") and not str.Equals(d.name, "ریشه")
+end
+
+func lo_hp_binds(a &: at.Ast, nid: int, hidden &: Vector<str>):
+    if nid == 0:
+        ret
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_VAR_DECL or n.kind == at.AST_PARAM or n.kind == at.AST_IDENTIFIER or
+        (n.kind == at.AST_FIELD_INIT and n.a == 0):
+        hidden.Push(n.name)
+        ret
+    end
+    if n.kind == at.AST_FIELD_INIT:
+        lo_hp_binds(a, n.a, hidden)
+    end
+    each c in n.list:
+        lo_hp_binds(a, c, hidden)
+    end
+end
+
+func lo_hp_rename(a &: at.Ast, nid: int, names: Vector<str>, hidden &: Vector<str>, suffix: str):
+    if nid == 0:
+        ret
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_IDENTIFIER and lo_rt_has(names, n.name) and not lo_rt_has(hidden, n.name):
+        at.SetName(a, nid, n.name + suffix)
+    end
+    mark := hidden.Len()
+    if n.kind == at.AST_REPEAT or n.kind == at.AST_EACH or n.kind == at.AST_TRY_BLOCK:
+        lo_hp_rename(a, n.a, names, hidden, suffix)
+        if n.kind == at.AST_REPEAT:
+            lo_hp_rename(a, n.c, names, hidden, suffix)
+            lo_hp_rename(a, n.d, names, hidden, suffix)
+        end
+        hidden.Push(n.name)
+        if n.kind == at.AST_EACH and n.c != 0:
+            hidden.Push(at.Get(a, n.c).name)
+        end
+        lo_hp_rename(a, n.b, names, hidden, suffix)
+        lo_hp_rename_list(a, n.list, names, hidden, suffix)
+    else n.kind == at.AST_FUNC_DEF or n.kind == at.AST_LAMBDA or n.kind == at.AST_LAYOUT_COMPONENT:
+        lo_hp_rename_list(a, n.list, names, hidden, suffix)
+        lo_hp_rename(a, n.a, names, hidden, suffix)
+    else:
+        if n.kind == at.AST_MATCH_ARM:
+            each p in n.list:
+                lo_hp_binds(a, p, hidden)
+            end
+        end
+        lo_hp_rename(a, n.a, names, hidden, suffix)
+        lo_hp_rename(a, n.b, names, hidden, suffix)
+        lo_hp_rename(a, n.c, names, hidden, suffix)
+        lo_hp_rename(a, n.d, names, hidden, suffix)
+        lo_hp_rename_list(a, n.list, names, hidden, suffix)
+    end
+    until hidden.Len() > mark:
+        _ := hidden.Pop()
+    end
+end
+
+func lo_hp_rename_list(
+    a &: at.Ast, list: Vector<int>, names: Vector<str>, hidden &: Vector<str>, suffix: str
+):
+    each c in list:
+        lo_hp_rename(a, c, names, hidden, suffix)
+        k := at.KindOf(a, c)
+        if k == at.AST_VAR_DECL or k == at.AST_PARAM or k == at.AST_DESTRUCT:
+            lo_hp_binds(a, c, hidden)
+        end
+    end
+end
+
+func lo_hp_import(a &: at.Ast, id: int):
+    name := at.Get(a, id).name
+    each w in g_lo_hp_imports:
+        if str.Equals(at.Get(a, w).name, name):
+            ret
+        end
+    end
+    if not lo_has_import(a, g_lo_hp_root, name):
+        mut d := at.Get(a, id)
+        d.file_boundary = true
+        at.Put(a, id, d)
+        g_lo_hp_imports.Push(id)
+    end
+end
+
+func lo_hp_file(a &: at.Ast, path: str, fprog: int):
+    mut names := Vector {} as Vector<str>
+    defer names.Free()
+    mut view := false
+    repeat at.ChildCount(a, fprog) in i:
+        d := at.Get(a, at.Child(a, fprog, i))
+        if d.kind == at.AST_LAYOUT_COMPONENT or d.kind == at.AST_LAYOUT_BLOCK:
+            view = true
+        else lo_hp_helper(d):
+            names.Push(d.name)
+        end
+    end
+    if not view or g_lo_hp_root == 0:
+        ret
+    end
+    repeat at.ChildCount(a, fprog) in m:
+        id := at.Child(a, fprog, m)
+        d := at.Get(a, id)
+        if d.kind == at.AST_IMPORT and d.value_kind != tok.TV_STRING:
+            lo_hp_import(a, id)
+        end
+    end
+    if names.Len() == 0:
+        ret
+    end
+    mut file := -1
+    repeat g_lo_hp_files.Len() in k:
+        if str.Equals(g_lo_hp_files.Get(k), path):
+            file = k
+        end
+    end
+    first := file < 0
+    if first:
+        file = g_lo_hp_files.Len()
+        g_lo_hp_files.Push(str.Clone(path))
+    end
+    suffix := lg.FILE_SCOPE_MARK + co.I64Toa(file as i64)
+    repeat at.ChildCount(a, fprog) in j:
+        id := at.Child(a, fprog, j)
+        mut hidden := Vector {} as Vector<str>
+        lo_hp_rename(a, id, names, hidden, suffix)
+        hidden.Free()
+        mut d := at.Get(a, id)
+        if not lo_hp_helper(d):
+            continue
+        end
+        d.name += suffix
+        d.file_boundary = true
+        at.Put(a, id, d)
+        if first:
+            g_lo_hp_wait.Push(id)
+        end
+    end
+end
+
+func lo_hp_insert(a &: at.Ast, list: Vector<int>, nodes: Vector<int>, phase: int): Vector<int>:
+    mut out := Vector {} as Vector<int>
+    mut placed := false
+    each item in list:
+        if not placed and at.ToplevelOrderPhase(a, item) >= phase:
+            each h in nodes:
+                out.Push(h)
+            end
+            placed = true
+        end
+        out.Push(item)
+    end
+    if not placed:
+        each h2 in nodes:
+            out.Push(h2)
+        end
+    end
+    ret out
+end
+
+func lo_hp_attach(a &: at.Ast, root: int):
+    if g_lo_hp_root != root or (g_lo_hp_wait.Len() == 0 and g_lo_hp_imports.Len() == 0):
+        ret
+    end
+    mut pn := at.Get(a, root)
+    mut old := pn.list
+    mut with_imports := lo_hp_insert(a, old, g_lo_hp_imports, at.AST_ORDER_CONST)
+    pn.list = lo_hp_insert(a, with_imports, g_lo_hp_wait, at.AST_ORDER_FUNC)
+    at.Put(a, root, pn)
+    old.Free()
+    with_imports.Free()
+    g_lo_hp_wait.Clear()
+    g_lo_hp_imports.Clear()
+end

@@ -418,13 +418,18 @@ reads that text instead of handing it to LLVM. Every language feature, std
 package and platform quirk llvmgen already handles therefore works here too,
 and the two backends cannot drift apart on semantics. nativegen does not use
 the LLVM library; it reads the part of the IR text that llvmgen writes, which
-[design/SALAM_IR.md](design/SALAM_IR.md) lists.
+[design/SALAM_IR.md](design/SALAM_IR.md) lists. llvmgen writes that text
+through the builder in `compiler/irb/irb.salam`, and nativegen builds its own
+instructions through `ng_build.salam`; a second sink that hands records to
+nativegen without printing is planned (see "The builder and its two sinks" in
+that document), so the text is still the interface today.
 
 All of it lives in `compiler/nativegen/`:
 
 | File                                                               | Job                                                                                                                                                                         |
 | ------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `ng_lex.salam`, `ng_type.salam`, `ng_parse.salam`, `ng_func.salam` | Read the IR text into a compact SSA form (struct-of-arrays). GEPs become `base + index*scale + disp` address nodes. Globals and constants go straight into section buffers. |
+| `ng_build.salam`                                                   | The `b_*` builders (`b_load`, `b_store`, `b_bin`, `b_call`, `b_phi`, `b_gep_*`, `b_param`). The reader lexes a line and calls them, so there is one way to construct an instruction |
 | `ng_cfg.salam`                                                     | CFG, reverse postorder, dominators, dominance frontiers, mem2reg                                                                                                            |
 | `ng_sroa.salam`                                                    | Splits struct locals into one scalar per field                                                                                                                              |
 | `ng_inline.salam`                                                  | Inlines small functions from a cache of already optimized bodies                                                                                                            |

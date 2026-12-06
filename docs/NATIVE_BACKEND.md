@@ -1511,7 +1511,7 @@ ret end` at the top of a recursive AST walk) tests that parameter before
 - `SALAM_NG_DUMP=main salam build app.salam --backend=native` prints the
   optimized IR of `main`. Function names are the mangled ones you see in the
   listing, and a comma-separated list dumps several functions.
-- `SALAM_NG_OFF=gvn,ifc,slp,thread,inline,sroa,tailrec,selfinl,unroll,licm,unswitch,lle,dbits,idiom,rvec,iss,runroll,widen,sink,lhoist,mlp,ipcp,belady,aload,lsr,lcse,range,split,mmchain,inl1,afwd,lpro,lsf,scse,lpre,dtest,fch,p2div,aggbonus,rot,bitsimp,xsplit,lreas,swtab,allocep,dse,sxadd,rmw,mtie,usim,inlunr,chain,selhoist,mpre,dloop,lvec,vnarrow,shoist,asplit,pst,sfld,isite,chst,fastx,sscale,ccse,kstr,nowr,crng,jload,mxun,gbase,bcmp,mreas,dcse,aggres,tiny,kbr,paddr,izero,istore,stfwd,seltie,cpref,llphi,memaddr,vshv,lvhoist,vcount,viv,loopinl,cpelim,tord,vrev,cdown,tfold,mexit,sqself,vsign,redinv,ldcmp,phix,selinc,wweb,wwdep,wwtr,tdup,padjmp,dtst,zins,ndiv,niv,cmp64,adc64,rvc,avx2,rasp,hotpath,inlnest,spromo,ypack,ysum,winv,zxcmp,cpspill,scdead,yzext,uswsel,vex3,vabs,vdemor,lvnsw,vblend,xfree,lvunr,vtail,vkpool,remat,sse41,shbudg,aggphi,spfold,uifz,mulp2,lhloc,runfdiv,eqrng,lpeel,divh,lvfi,andbr,nswinf,karr`
+- `SALAM_NG_OFF=gvn,ifc,slp,thread,inline,sroa,tailrec,selfinl,unroll,licm,unswitch,lle,dbits,idiom,rvec,iss,runroll,widen,sink,lhoist,mlp,ipcp,belady,aload,lsr,lcse,range,split,mmchain,inl1,afwd,lpro,lsf,scse,lpre,dtest,fch,p2div,aggbonus,rot,bitsimp,xsplit,lreas,swtab,allocep,dse,sxadd,rmw,mtie,usim,inlunr,chain,selhoist,mpre,dloop,lvec,vnarrow,shoist,asplit,pst,sfld,isite,chst,fastx,sscale,ccse,kstr,nowr,crng,jload,mxun,gbase,bcmp,mreas,dcse,aggres,tiny,kbr,paddr,izero,istore,stfwd,seltie,cpref,llphi,memaddr,vshv,lvhoist,vcount,viv,loopinl,cpelim,tord,vrev,cdown,tfold,mexit,sqself,vsign,redinv,ldcmp,phix,selinc,wweb,wwdep,wwtr,tdup,padjmp,dtst,zins,ndiv,niv,cmp64,adc64,rvc,avx2,rasp,hotpath,inlnest,spromo,ypack,ysum,winv,zxcmp,cpspill,scdead,yzext,uswsel,vex3,vabs,vdemor,lvnsw,vblend,xfree,lvunr,vtail,vkpool,remat,sse41,shbudg,aggphi,spfold,uifz,mulp2,lhloc,runfdiv,eqrng,lpeel,divh,lvfi,andbr,nswinf,karr,bigmul`
   turns optimizer passes off, which is the quickest way to find the pass
   behind a wrong result. `lcse` is the load part of value numbering and
   `split` the loop live-range splitting in the allocator and `rasp` the
@@ -1834,3 +1834,35 @@ plain loads; the array must be 32 to 4096 bytes and have at least one
 non-constant index. With callgrind, `image_jpeg_save` runs 1,052,803
 instructions before and 724,298 after (LLVM -O3: 839,730), and the two table
 functions (112,752 each before) drop out of the profile. Test: `tests/en/general/const_array_table`.
+
+## Wide ranges through multiplies
+
+`val_range` used to give up on any range beyond 2^40 and only followed
+`add`, `sub` and `mul` that already carried `nsw`. A linear congruential step
+`x = (x * 1103515245 + 12345) % 2147483648` therefore never proved `x`
+non-negative: the `nsw` flag needs the range of `x`, and the range of `x`
+needs the flag. `val_range` now follows 32-bit and 64-bit `add`, `sub` and
+`mul` without the flag when it can show the result fits the type (operands of
+a `mul` non-negative and below 2^31, results below 2^62), and keeps results
+up to 2^62. `srem` of a value known to be non-negative then takes the unsigned
+magic number, a power-of-two `srem` becomes an `and`, and the loop-carried
+`x` gets a range through `phi_range`. The depth limit for the walk goes from 6
+to 12 so two chained steps are followed. Switch: `SALAM_NG_OFF=bigmul`. Test:
+`tests/en/general/range_wide_mul`.
+
+Callgrind instruction counts, native `--release` (LLVM -O3 in brackets):
+`07_pow_mod` 5,290,463 to 3,355,473 (3,507,335), `14_lcg_random` 95.1M to
+47.6M (72.7M), `20_monte_carlo_pi` 145.1M to 105.1M (105.2M),
+`23_caesar_cipher` 111.1M to 54.1M (78.2M), `05_sum_mod` 39.1M to 27.1M,
+`29_dot_product` 237.6M to 185.1M, `34_counting_sort` 212.5M to 157.5M,
+`31_binary_search_stress` 1365M to 1320M. The other benchmarks move by under
+2%, and all outputs are identical. Native over LLVM -O3 instruction count
+geometric mean over 44 programs: 1.028 before, 0.956 after.
+
+## Measured and left alone
+
+- `27_edit_distance` reads 1.28 of LLVM only because the copy loop
+  `prev.Set(j, cur.Get(j))` becomes a `memcpy` of 16 KB, which glibc runs as
+  `rep movsb` and callgrind counts per byte (32 million of the 94 million
+  instructions). The loop body outside that call is 62 million against LLVM's
+  74 million in total.

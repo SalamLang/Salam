@@ -805,7 +805,7 @@ the retguard cookies in the start files stay zero, which still passes their
 check.
 
 The NetBSD target (`x86_64-unknown-netbsd`) is dynamic only and needs a NetBSD
-sysroot: `usr/lib` and `libexec/ld.elf_so` from `base.tar.xz`, plus the start
+sysroot: `lib`, `usr/lib` and `libexec/ld.elf_so` from `base.tar.xz`, plus the start
 files and `libgcc.a` that NetBSD ships in `comp.tar.xz` (`crt0.o`, `crti.o`,
 `crtbeginS.o`, `crtendS.o`, `crtn.o`). It is given with `--sysroot`,
 `SALAM_NETBSD_SYSROOT`, or an `<arch>-netbsd_<id>` directory under the sysroot

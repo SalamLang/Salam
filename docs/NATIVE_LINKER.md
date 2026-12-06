@@ -717,6 +717,7 @@ reads whatever the LLVM backend produces, so `--linker=builtin` works with
 | `x86_64-apple-macos`, `arm64-apple-macos` | Mach-O PIE, ad-hoc signed | `libSystem` |
 | `x86_64-unknown-freebsd`, `aarch64-unknown-freebsd` | dynamic ELF64 PIE, `EI_OSABI` FreeBSD | FreeBSD base `libc.so.7` (sysroot) |
 | `x86_64-unknown-openbsd` | dynamic ELF64 PIE, `EI_OSABI` OpenBSD | OpenBSD base `libc.so.<major>.<minor>` (sysroot) |
+| `x86_64-unknown-netbsd` | dynamic ELF64 PIE, `EI_OSABI` NetBSD | NetBSD base `libc.so.12` (sysroot) |
 
 Dynamic links work for every Linux target. x86-64 and AArch64 code is
 position-independent, so those are PIEs; the native backend's i686, ARM and
@@ -802,6 +803,22 @@ sections in their own contiguous output sections (`KeepCtors`), and it pads
 relocation-read-only page read-only. `PT_OPENBSD_RANDOMIZE` is not written, so
 the retguard cookies in the start files stay zero, which still passes their
 check.
+
+The NetBSD target (`x86_64-unknown-netbsd`) is dynamic only and needs a NetBSD
+sysroot: `usr/lib` and `libexec/ld.elf_so` from `base.tar.xz`, plus the start
+files and `libgcc.a` that NetBSD ships in `comp.tar.xz` (`crt0.o`, `crti.o`,
+`crtbeginS.o`, `crtendS.o`, `crtn.o`). It is given with `--sysroot`,
+`SALAM_NETBSD_SYSROOT`, or an `<arch>-netbsd_<id>` directory under the sysroot
+cache. The link order is `crt0.o`, `crti.o`, `crtbeginS.o`, the program,
+`libpthread.so.1`, `libm.so.0`, `libc.so.12`, `libgcc.a`, `crtendS.o`, `crtn.o`;
+the driver picks the `lib<name>.so.<major>` entry in `usr/lib`, which is a
+symlink into `lib/`. The ELF header carries `EI_OSABI` 2, `PT_INTERP` is
+`/libexec/ld.elf_so`, and two notes are written into a `PT_NOTE`:
+`.note.netbsd.ident` (`NetBSD`, type 1, version 1100000000) and
+`.note.netbsd.pax` (`PaX`, type 3, flags 0, meaning the system defaults for
+PaX). `environ`, `__progname` and `__ps_strings`, which `crt0.o` defines and
+`libc.so.12` uses, are exported in `.dynsym`. `.ctors`/`.dtors` ordering and
+the padded `RELRO` are the same as for OpenBSD.
 
 With the LLVM backend the driver asks LLVM for an object instead of an
 executable and hands it to the same dispatcher the native backend uses.

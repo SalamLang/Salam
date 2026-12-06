@@ -1902,3 +1902,38 @@ experiment). `06_gcd_sum` stayed at 55,450,197 and `28_prime_factorization` at
 9,704,814,728, because the hint that moves `total` into `rax` in
 `28_prime_factorization` comes from the return value, not from the division.
 `nndom` is not in the tree, so it could not be retried.
+
+## Remaining gaps, measured 2026-12-06 and left alone
+
+Callgrind instruction counts, native `--release` against LLVM -O3, after
+`karr`, `bigmul` and `fpneg`. Geometric mean over 44 benchmark programs:
+0.948.
+
+- Constant-argument specialization. `_vp8_pred` is 7.9 million of
+  543.6 million instructions in `image_basics` (1.5%); `_vp8_sse_rect` and
+  `_vp8_store` do not reach 1% of any profile; `DrawLine` is 15.0 million of
+  158.7 million in `image_rtl_card`, which runs at 1.01 of LLVM (158.7 against
+  156.6 million). The most a clone per constant call site could win is 1 to 3%
+  on two tests, so no clone pass was written. `_fdct8x8` is called with
+  variable arguments.
+- SLP without a store seed (`LerpColor`, `_vp8_store`): neither function shows
+  in the `image_basics` or `image_rtl_card` profile above 1%, so there is
+  nothing to measure a gain against.
+- `41_matrix_stdlib_smallops` (1.18): the 4x4 matrices live in stack structs
+  whose `rows` and `cols` are reloaded after every `f64` store, because the
+  stores may alias the struct (its address is passed to `_matmul_into`). LLVM
+  proves they do not and folds every 4x4 loop. The fix is alias information
+  (fresh allocation results against a stack slot), which belongs to the facts
+  work and not to an isel pass.
+- `10_pi_leibniz`, `27_edit_distance`, `06_gcd_sum` and
+  `28_prime_factorization` (1.03, 1.28, 1.17, 1.17): the first two are
+  explained above (`fpneg`, and callgrind counting `rep movsb` per byte). The
+  last two lose two register copies per iteration on the loop-carried value
+  that the return value hints into `rax`; the division-site hint change did
+  not move them.
+- x86-64-v3 shapes: `image_basics` takes 496.0 million at `--cpu=x86-64-v3`
+  against 429.9 million for LLVM (1.15), and 543.6 against 505.7 at the
+  default level (1.08). Turning `lvec` off costs 169 million, `avx2` 19
+  million, `slp` and `lvnsw` nothing, so the vector passes still fire; the gap
+  is in scalar code (`RawDeflate` match loop, `ResizeBilinearFilter`), not in a
+  regressed loop shape.

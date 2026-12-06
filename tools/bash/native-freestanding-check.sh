@@ -247,11 +247,11 @@ else
     echo "$out" | tail -3
     bad "default script build failed"
 fi
-echo "MEMORY { rom : ORIGIN = 0, LENGTH = 1K }" >bad1.ld
+echo "PHDRS { text PT_LOAD; }" >bad1.ld
 if out=$(nb --linker-script="$PWD/bad1.ld"); then
-    bad "a script with MEMORY was accepted"
+    bad "a script with PHDRS was accepted"
 else
-    echo "$out" | grep -q "unsupported linker script construct 'MEMORY'" || bad "MEMORY error not named: $out"
+    echo "$out" | grep -q "unsupported linker script construct 'PHDRS'" || bad "PHDRS error not named: $out"
 fi
 echo "SECTIONS { . = 1M; .text : { *(.text*) } }" >bad2.ld
 if out=$(nb --linker-script="$PWD/bad2.ld"); then

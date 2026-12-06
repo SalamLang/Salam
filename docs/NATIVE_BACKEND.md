@@ -633,7 +633,32 @@ then goes through:
    a read-only call, as a `declare` with those attributes already did: GVN
    reuses the result of an identical call while no store intervenes, and LICM
    hoists a call with invariant arguments out of a loop
-   (`SALAM_NG_OFF=fnro` turns it off). A loop that calls a `noinline pure`
+   (`SALAM_NG_OFF=fnro` turns it off).
+   Three range gaps against LLVM were closed. `fneg(fneg x)` is `x`, and an
+   add or subtract of a negation is the opposite operation (`SALAM_NG_OFF=fnegf`);
+   the unrolled Leibniz series had a sign flip per term. `val_range` now
+   derives the range of an add, subtract or multiply that has no `nsw` yet
+   when the result fits its type (`rnsw`), accepts values up to 2^62 instead
+   of 2^40 (`rbig`) and follows chains ten values deep instead of six
+   (`rdepth`). Before, a linear congruential generator
+   `x = (x * 1103515245 + 12345) % 2147483648` kept its signed remainder
+   (six instructions); now it is one `and`, the way LLVM does it. Callgrind
+   over the 46 benchmarks, native `--release`, outputs identical, geomean
+   0.928:
+   | program | before | after |
+   | ------- | ------ | ----- |
+   | 05_sum_mod | 39.1M | 27.1M |
+   | 07_pow_mod | 5.29M | 3.36M |
+   | 10_pi_leibniz | 20.4M | 15.9M |
+   | 14_lcg_random | 95.1M | 47.6M |
+   | 20_monte_carlo_pi | 145.1M | 105.1M |
+   | 23_caesar_cipher | 111.1M | 54.1M |
+   | 29_dot_product | 237.6M | 185.1M |
+   | 34_counting_sort | 212.5M | 157.5M |
+   Smaller gains: quicksort 0.981, merge sort 0.992, heap sort 0.992,
+   binary search 0.967. No program got slower. Tests: `fneg_fold` and
+   `range_lcg` in `tests/en/general`.
+ A loop that calls a `noinline pure`
    function twice with the same argument, 2000 times, goes from 175.2 million
    to 0.24 million instructions under callgrind. None of the 46 benchmark
    programs has a `pure` function of its own (the three in `std/str` have a
@@ -661,12 +686,13 @@ then goes through:
    - Struct copy elision: the benchmark IR has no `llvm.memcpy` in a user
      function (one in the panic and print runtime only), so there is
      nothing to elide.
-   Against the LLVM backend, native is slower on 15_matrix_mult (2.3x),
-   10_pi_leibniz, 27_edit_distance and a dozen other loops, but the IR that
-   LLVM gets carries none of these facts either, so the gap is vectorization
-   and unrolling, not missing Salam facts. The compiler self-compile under
-   callgrind was not run (hours per run). The ideas can be revisited when a
-   benchmark shows a loop that still reloads or checks.
+   An earlier comparison against the LLVM backend showed native 2.3x
+   behind on `15_matrix_mult`; that was a 0.7.4 native build, which predates
+   the nsw inference. With a compiler built from main, native over LLVM
+   (callgrind instructions, 46 programs, identical output) has a geomean of
+   1.028, and `15_matrix_mult` is level (9.7 ms against 7.4 to 18.7 ms
+   wall, min of 5 to 12, a loaded machine). The compiler self-compile under
+   callgrind was not run (hours per run).
 6. Block merging and jump threading, which turns short-circuit `and`/`or`
    chains into direct branches. A block that only compares a phi with a
    constant and branches is bypassed by every predecessor that feeds the phi

@@ -98,7 +98,8 @@ global that more than one function needs goes in a package.
 
 ## Layouts
 
-`_layout.salam` declares one `pub component` with an `Outlet`. It wraps every
+`_layout.salam` declares one `pub component` with an `Outlet`, or with several
+in different elements or `if` branches (each shows the page with its own state). It wraps every
 route file in its folder and below, nested from the outside in. Its `page.Guard`
 applies to the whole subtree, so a section is protected once.
 

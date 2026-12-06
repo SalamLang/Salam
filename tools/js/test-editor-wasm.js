@@ -145,19 +145,20 @@ global.Module.onRuntimeInitialized = () => {
       );
     }
     const ui = cases.find((c) => c.name.indexOf("shipped std cache") >= 0).src;
-    let early = 0;
+    const heap = [];
     let rebuilt = true;
     for (let i = 0; i < 40; i++) {
       const line = "    println ui.ScopeRuns()\n";
       lay(ui.replace(line, line.repeat(i + 1)), "en");
       rebuilt = rebuilt && Module._salam_web_last_failed() === 0;
-      if (i === 9) early = _sbrk(0) >>> 0;
+      heap.push(_sbrk(0) >>> 0);
     }
-    const grown = (_sbrk(0) >>> 0) - early;
+    const grown = Math.min(...heap.slice(25)) - Math.min(...heap.slice(10, 25));
+    console.log("heap in MB: " + heap.map((n) => n >> 20).join(" "));
     check(
       "rebuilding a UI page does not keep growing the heap",
-      rebuilt && Math.abs(grown) < 8388608,
-      grown + " bytes over 30 builds",
+      rebuilt && grown < 4194304,
+      grown + " bytes of floor growth over 15 builds",
     );
     const cards =
       'page:\n    title = "Cards"\n    design = "shadcn"\n    card:\n        card header:\n            card title: content = "Title" end\n        end\n    end\nend\n';

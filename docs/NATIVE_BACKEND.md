@@ -1728,9 +1728,9 @@ apart from the build timestamp.
 
 ## Where it stands
 
-Measured by CPU time against the LLVM backend at `-O3` on the benchmark suite,
-the native backend comes out at about 0.96x in geometric mean and is faster on
-19 of the 42 programs (among them `fib_recursive`, `fib_iterative`,
+Measured by CPU time against the LLVM backend at `-O3` on the benchmark suite
+(42 programs at the time; `benchmark/programs` has 46 now), the native backend
+comes out at about 0.96x in geometric mean and is faster on 19 of them (among them `fib_recursive`, `fib_iterative`,
 `lcg_random`, `dot_product`, `caesar_cipher`, `counting_sort`,
 `game_of_life` and `knapsack_01`). Counted in executed instructions, which is
 steadier than wall time on a loaded machine, the geometric mean is 0.95x. The
@@ -1740,32 +1740,20 @@ built with the native backend runs within a few percent of one built with
 LLVM on a full self-compile, while the native build itself is several times
 faster than the LLVM path.
 
-Library code is further behind. Counted with callgrind, the image tests
-`apps/image_rtl_card` and `apps/image_basics` run 1.08x and 1.17x the
-instructions of their LLVM builds (142.4 against 132.4 million, 553.5
-against 471.4 million; 143.5 and 555.4 million before the fuller slot
-hoisting, before the constant-pool splats and
-rematerialization 144.9 and 557.3 million, before the AVX2 blends, `xmm14` and the vector loop
-unrolling they were 145.6 and 558.6 million, before the 256-bit widening, per-filter unswitching
-and vector `abs` they were 152.3 and 570.3 million, 1.15x and 1.21x, before
-the narrow byte and 16-bit lanes 163.3 and 587.2 million, 1.23x and 1.25x,
-and before `winv`, `zxcmp`, `cpspill` and `scdead` 174.6 and 608.0 million,
-1.32x and 1.29x). With `--cpu=x86-64-v3` the two take 115.8 and 514.9
-million against LLVM's 101.9 and 415.0, 1.14x and 1.24x (116.0 and 515.2
-million before the fuller slot hoisting, 116.3 and 515.7
-million before the constant-pool splats and rematerialization, 116.4 and
-518.1 million before the 128-bit tail step, 119.7 and 523.3
-million before the blends, `xmm14` and the unrolling, 151.6 and 569.0
-million, 1.49x and 1.37x, before the 256-bit widening). On `image_rtl_card`, `EncodePNG` and
-`RawDeflate` now run 89.3 million instructions against 97.4 million for
-LLVM's `Encode`, which inlines both, and 62.7 million against 67.5 million
-with AVX2 (90.5 and 62.9 million before the fuller slot hoisting, 91.8 and 63.2 million before the rematerialization), where the filter scoring loop
-with its five `int` sums runs eight lanes in both builds. What
-is left is mostly not spilling: LLVM inlines `DrawLine` into a constant
-horizontal span and unswitches the alpha test that keeps native `DrawLine`'s loop at full
-register pressure (about 8 million), and in `image_basics` it inlines
-`_vp8_quant` with constant arguments, peels the DC coefficient and hoists
-the reciprocal division out of the loop.
+Library code is now level with LLVM. Signed arithmetic wraps in Salam, so
+llvmgen emits no `nsw` flags, and for a while that left native without the
+facts its loop passes need; `ng_nsw.salam` infers them again (see
+"Optimizations"). Counted with callgrind on release builds (December 2026),
+the image tests `apps/image_basics` and `apps/image_rtl_card` run 544.2 and
+158.7 million instructions with the native backend against 541.5 and 156.6
+million with LLVM, 1.005x and 1.014x. Before the inference they took 737 and
+259 million. What is left is mostly not spilling: LLVM inlines `DrawLine`
+into a constant horizontal span and unswitches the alpha test that keeps native
+`DrawLine`'s loop at full register pressure, and in `image_basics` it inlines
+`_vp8_quant` with constant arguments, peels the DC coefficient and hoists the
+reciprocal division out of the loop. The numbers below, for `x86-64-v2` and
+`x86-64-v3` and for the individual loops, were taken before the inference
+and show the relative effect of each level, not today's totals.
 
 With `--cpu=x86-64-v2` the two take 130.7 and 534.7 million instructions
 against 143.6 and 555.4 at the default level (135.6 and 542.4 with
@@ -1806,6 +1794,12 @@ Not there yet:
   stack by frame pointer only.
 - The loop and SLP vectorizers run on x86-64 and AArch64 (SLP also on
   i686); armhf and RISC-V baselines have no vector unit to use.
+- The IR still travels as text from llvmgen (through the `irb` builder) to
+  nativegen, which lexes it again. A second sink that hands instruction
+  records over without printing is planned
+  ([design/SALAM_IR.md](design/SALAM_IR.md)).
+- The package object cache covers x86-64 Linux development builds only;
+  release, `-g`, other hosts and native page apps compile the whole program.
 - The loop vectorizer needs a loop body that if-conversion can turn into
   one block (a load inside one arm of a branch keeps it scalar) and
   unit-stride accesses (counting up, or down by one through a second

@@ -110,13 +110,13 @@ The native backend writes machine code and the object file itself (ELF,
 COFF or Mach-O). It takes the same IR as the LLVM backend, so `usize` and
 every other width come out the same way. Targets:
 
-| OS      | Architectures                                                     |
-| ------- | ----------------------------------------------------------------- |
-| Linux   | x86-64, i686, AArch64, 32-bit ARM (armhf), RISC-V 64              |
-| Windows | x86-64, i686, AArch64                                             |
-| macOS   | x86-64, arm64 (and `universal-apple-macos`)                       |
-| FreeBSD | x86-64, AArch64                                                   |
-| Android | AArch64, x86-64 (explicit `--backend=native`; links, not yet run) |
+| OS      | Architectures                                              |
+| ------- | ---------------------------------------------------------- |
+| Linux   | x86-64, i686, AArch64, 32-bit ARM (armhf), RISC-V 64       |
+| Windows | x86-64, i686, AArch64                                      |
+| macOS   | x86-64, arm64 (and `universal-apple-macos`)                |
+| FreeBSD | x86-64, AArch64                                            |
+| Android | AArch64, x86-64, armv7, i686 (explicit `--backend=native`) |
 
 FreeBSD (`x86_64-unknown-freebsd` and `aarch64-unknown-freebsd`) links
 dynamically against `libc.so.7` from a FreeBSD base sysroot that you supply
@@ -141,10 +141,12 @@ TLS, and riscv64 FreeBSD, which is not selected automatically and has never
 been linked or run (there is no qemu-system-riscv64 to run it with).
 OpenBSD and NetBSD are not supported.
 
-Android executables are linked against the NDK stub libraries. They are
-verified by their ELF structure and against the NDK clang's output only; no
-Android device or emulator was available to run them. Details are in
-[NATIVE_LINKER.md](NATIVE_LINKER.md).
+Android executables are linked against the NDK stub libraries. The i686
+target was run on the Android 6.0 x86 system image under the SDK emulator
+(576 of 607 programs from `tests/en` matched, the rest are explained in
+[NATIVE_LINKER.md](NATIVE_LINKER.md)). AArch64, x86-64 and armv7 are verified
+by their ELF structure and against the NDK clang's output only; they were
+never started under bionic's linker.
 
 Any other `--target` (wasm32, for example) is rejected with a pointer to
 `--backend=llvm`. See [NATIVE_BACKEND.md](NATIVE_BACKEND.md).

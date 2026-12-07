@@ -28,6 +28,7 @@ struct ReadFail:
     pub code: str = ""
     pub message: str = ""
     pub offset: int = 0
+    pub owned: bool = false
 end
 
 @en "ParseOptions"
@@ -188,6 +189,25 @@ func fail_end(err &: ReadFail, rd &: Reader, offset: int, code: str, message: st
     fail_kind(err, offset, kind, code, message)
 end
 
+func fail_owned_kind(err &: ReadFail, offset: int, kind: ErrorKind, code: str, message: str):
+    if not err.ok:
+        mem.Free(message as void*)
+        ret
+    end
+    fail_kind(err, offset, kind, code, message)
+    err.owned = true
+end
+
+func fail_owned_at(err &: ReadFail, offset: int, message: str):
+    fail_owned_kind(err, offset, ErrorKind.Syntax, "", message)
+end
+
+func fail_owned_end(err &: ReadFail, rd &: Reader, offset: int, code: str, message: str):
+    mut kind := ErrorKind.Syntax
+    if offset >= rd.n: kind = ErrorKind.UnexpectedEnd end
+    fail_owned_kind(err, offset, kind, code, message)
+end
+
 func offset_of(rd &: Reader, line: int, col: int): int:
     if line < 1 or line > rd.line_starts.Len(): ret 0 end
     ret rd.line_starts.Get(line - 1) + col - 1
@@ -337,11 +357,11 @@ func expand_entities(
                 end
             end
             if not good:
-                fail_at(err, at + i, "\"&" + body + ";\" is not a character reference")
+                fail_owned_at(err, at + i, "\"&" + body + ";\" is not a character reference")
                 break
             end
             if not valid_char_cp(cp):
-                fail_at(
+                fail_owned_at(
                     err,
                     at + i,
                     "the character reference \"&" + body + ";\" is not a legal XML character"
@@ -369,7 +389,7 @@ func expand_entities(
                 e++
             end
             if not known:
-                fail_kind(
+                fail_owned_kind(
                     err,
                     at + i,
                     ErrorKind.NotFound,
@@ -379,7 +399,7 @@ func expand_entities(
                 break
             end
             if in_attribute and str.Contains(value, "<"):
-                fail_at(
+                fail_owned_at(
                     err, at + i, "the entity \"&" + body + ";\" puts a '<' in an attribute value"
                 )
                 break
@@ -478,7 +498,7 @@ end
 
 func read_quoted(rd &: Reader, p: i8*, at: int, stop &: int, err &: ReadFail, what: str): str:
     if at >= rd.n or (xub(p, at) != 34 and xub(p, at) != 39):
-        fail_at(err, at, what + " must be in quotes")
+        fail_owned_at(err, at, what + " must be in quotes")
         stop = at
         ret ""
     end
@@ -488,7 +508,7 @@ func read_quoted(rd &: Reader, p: i8*, at: int, stop &: int, err &: ReadFail, wh
         i++
     end
     if i >= rd.n:
-        fail_kind(err, at, ErrorKind.UnexpectedEnd, "xml.unclosed", what + " is never closed")
+        fail_owned_kind(err, at, ErrorKind.UnexpectedEnd, "xml.unclosed", what + " is never closed")
         stop = rd.n
         ret ""
     end
@@ -522,7 +542,7 @@ func read_declaration(d &: Document, rd &: Reader, p: i8*, at: int, err &: ReadF
         end
         i = skip_space(rd, p, stop)
         if i >= rd.n or xub(p, i) != 61:
-            fail_at(err, i, "the XML declaration is missing '=' after " + field)
+            fail_owned_at(err, i, "the XML declaration is missing '=' after " + field)
             ret rd.n
         end
         i = skip_space(rd, p, i + 1)
@@ -536,7 +556,7 @@ func read_declaration(d &: Document, rd &: Reader, p: i8*, at: int, err &: ReadF
             end
             d.standalone = text
         else:
-            fail_at(err, i, "the XML declaration has no field called " + field)
+            fail_owned_at(err, i, "the XML declaration has no field called " + field)
             ret rd.n
         end
         i = skip_space(rd, p, stop)
@@ -614,7 +634,7 @@ func read_doctype(d &: Document, rd &: Reader, p: i8*, at: int, err &: ReadFail)
         if not err.ok: ret rd.n end
         i = skip_space(rd, p, stop)
     else str.Len(word) > 0:
-        fail_at(err, i, "a document type declaration takes SYSTEM or PUBLIC, not " + word)
+        fail_owned_at(err, i, "a document type declaration takes SYSTEM or PUBLIC, not " + word)
         ret rd.n
     end
     if i < rd.n and xub(p, i) == 91:
@@ -847,7 +867,7 @@ func read_attributes(
             ret rd.n
         end
         if HasAttribute(d, id, name):
-            fail_kind(
+            fail_owned_kind(
                 err,
                 i,
                 ErrorKind.AlreadyExists,
@@ -859,7 +879,7 @@ func read_attributes(
         name_at := i
         i = skip_space(rd, p, stop)
         if i >= rd.n or xub(p, i) != 61:
-            fail_at(err, i, "the attribute \"" + name + "\" has no value")
+            fail_owned_at(err, i, "the attribute \"" + name + "\" has no value")
             ret rd.n
         end
         i = skip_space(rd, p, i + 1)
@@ -870,7 +890,7 @@ func read_attributes(
         end
         if str.Contains(raw, "<"):
             release(raw)
-            fail_at(err, i, "the attribute \"" + name + "\" holds a literal '<'")
+            fail_owned_at(err, i, "the attribute \"" + name + "\" holds a literal '<'")
             ret rd.n
         end
         value := own(d, expand_entities(d, rd, raw, i + 1, true, opts, 0, err))
@@ -880,7 +900,7 @@ func read_attributes(
         mut local := ""
         if opts.namespaces:
             if not split_qname(name, prefix, local):
-                fail_at(err, name_at, "\"" + name + "\" is not a valid qualified name")
+                fail_owned_at(err, name_at, "\"" + name + "\" is not a valid qualified name")
                 ret rd.n
             end
             if str.Len(prefix) > 0: _kept := own(d, prefix) end
@@ -909,7 +929,7 @@ func read_attributes(
                 scope_bind(sc, "", value)
             else prefix == "xmlns":
                 if str.Len(value) == 0:
-                    fail_at(
+                    fail_owned_at(
                         err,
                         name_at,
                         "the prefix \"" + local + "\" cannot be bound to an empty namespace"
@@ -943,7 +963,7 @@ func resolve_names(d &: Document, rd &: Reader, id: int, sc &: Scope, err &: Rea
     mut found := false
     uri := scope_lookup(sc, n.prefix, found)
     if not found:
-        fail_kind(
+        fail_owned_kind(
             err,
             offset_of(rd, n.line, n.col),
             ErrorKind.NotFound,
@@ -962,7 +982,7 @@ func resolve_names(d &: Document, rd &: Reader, id: int, sc &: Scope, err &: Rea
             mut ok := false
             au := scope_lookup(sc, a.prefix, ok)
             if not ok:
-                fail_kind(
+                fail_owned_kind(
                     err,
                     offset_of(rd, a.line, a.col),
                     ErrorKind.NotFound,
@@ -978,7 +998,7 @@ func resolve_names(d &: Document, rd &: Reader, id: int, sc &: Scope, err &: Rea
         until err.ok and j < i:
             b := d.attributes.Get(n.attrs.Get(j))
             if str.Len(a.uri) > 0 and b.uri == a.uri and b.local == a.local:
-                fail_kind(
+                fail_owned_kind(
                     err,
                     offset_of(rd, a.line, a.col),
                     ErrorKind.AlreadyExists,
@@ -1059,7 +1079,7 @@ func parse_into(d &: Document, rd &: Reader, opts: ParseOptions, err &: ReadFail
             mut stop := i + 2
             name := scan_name(rd, p, i + 2, stop)
             if stack.Len() == 0:
-                fail_kind(
+                fail_owned_kind(
                     err,
                     i,
                     ErrorKind.Syntax,
@@ -1071,7 +1091,7 @@ func parse_into(d &: Document, rd &: Reader, opts: ParseOptions, err &: ReadFail
             end
             top := stack.Get(stack.Len() - 1)
             if d.nodes.Get(top).name != name:
-                fail_kind(
+                fail_owned_kind(
                     err,
                     i,
                     ErrorKind.Syntax,
@@ -1083,7 +1103,7 @@ func parse_into(d &: Document, rd &: Reader, opts: ParseOptions, err &: ReadFail
             end
             j := skip_space(rd, p, stop)
             if j >= rd.n or xub(p, j) != 62:
-                fail_end(
+                fail_owned_end(
                     err, rd, j, "xml.unclosed_tag", "the end tag </" + name + "> is never closed"
                 )
                 release(name)
@@ -1108,7 +1128,7 @@ func parse_into(d &: Document, rd &: Reader, opts: ParseOptions, err &: ReadFail
             break
         end
         if parent == 0 and seen_root:
-            fail_kind(
+            fail_owned_kind(
                 err,
                 i,
                 ErrorKind.Syntax,
@@ -1132,7 +1152,7 @@ func parse_into(d &: Document, rd &: Reader, opts: ParseOptions, err &: ReadFail
             mut prefix := ""
             mut local := ""
             if not split_qname(name, prefix, local):
-                fail_at(err, i + 1, "\"" + name + "\" is not a valid qualified name")
+                fail_owned_at(err, i + 1, "\"" + name + "\" is not a valid qualified name")
                 break
             end
             mut e := d.nodes.Get(id)
@@ -1160,7 +1180,7 @@ func parse_into(d &: Document, rd &: Reader, opts: ParseOptions, err &: ReadFail
 
     if err.ok and stack.Len() > 0:
         last := stack.Get(stack.Len() - 1)
-        fail_kind(
+        fail_owned_kind(
             err,
             offset_of(rd, d.nodes.Get(last).line, d.nodes.Get(last).col),
             ErrorKind.UnexpectedEnd,
@@ -1209,9 +1229,11 @@ pub func ParseWith(text: str, opts: ParseOptions): Document throw:
     mut d := read_document(text, opts, err)
     if not err.ok:
         Free(d)
-        throw Error.At(
+        mut out := Error.At(
             err.kind, err.message, err.offset
         ).WithCode(err.code).Locate(text).Wrap("xml")
+        if err.owned: out = out.OwnMessage() end
+        throw out
     end
     ret d
 end
@@ -1228,5 +1250,6 @@ pub func WellFormed(text: str): bool:
     mut err := ReadFail {}
     mut d := read_document(text, DefaultOptions(), err)
     Free(d)
+    if err.owned: mem.Free(err.message as void*) end
     ret err.ok
 end

@@ -128,6 +128,109 @@ func th_error_type(s &: Sema): int:
     ret es != 0 ? sym_at(s, es).ty : TYPE_NONE
 end
 
+func th_local_init(s &: Sema, a &: at.Ast, nid: int, fixed: bool): int:
+    sid := scope_lookup(s, s.cur, at.Get(a, nid).name)
+    if sid == 0 or sid == scope_lookup_local(s, s.global, at.Get(a, nid).name):
+        ret 0
+    end
+    sv := sym_at(s, sid)
+    if sv.decl == 0 or (fixed and sv.is_mut):
+        ret 0
+    end
+    dk := at.KindOf(a, sv.decl)
+    if dk != at.AST_VAR_DECL and dk != at.AST_CONST_DECL:
+        ret 0
+    end
+    ret at.Get(a, sv.decl).a
+end
+
+func th_heap_copy(s &: Sema, a &: at.Ast, nid: int):
+    if nid == 0:
+        ret
+    end
+    mut lit := lit_str(a, nid)
+    if not lit and at.KindOf(a, nid) == at.AST_IDENTIFIER:
+        lit = lit_str(a, const_ref_node(s, a, nid)) or lit_str(a, th_local_init(s, a, nid, true))
+    end
+    if not lit:
+        ret
+    end
+    sp := span_of(a, nid)
+    str_ty := sema_ty(s, TY_STR)
+    kept := new_node_at(a, at.AST_LITERAL, sp)
+    th_move(a, kept, nid)
+    empty := new_node_at(a, at.AST_LITERAL, sp)
+    mut ev := at.Get(a, empty)
+    ev.op = tok.TK_STRING
+    ev.value_kind = tok.TV_STRING
+    ev.value_str = ""
+    at.Put(a, empty, ev)
+    _et := sema_decorate(s, a, empty, str_ty)
+    mut jv := at.Get(a, nid)
+    jv.kind = at.AST_BINARY
+    jv.op = tok.TK_PLUS
+    jv.a = kept
+    jv.b = empty
+    jv.name = ""
+    at.Put(a, nid, jv)
+    _jt := sema_decorate(s, a, nid, str_ty)
+end
+
+func th_own_text(s &: Sema, a &: at.Ast, nid: int, field: str, depth: int):
+    if nid == 0 or depth > 16:
+        ret
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_IDENTIFIER:
+        th_own_text(s, a, th_local_init(s, a, nid, false), field, depth + 1)
+        ret
+    end
+    if n.kind == at.AST_STRUCT_LIT:
+        repeat n.list.Len() in i:
+            fi := at.Get(a, n.list.Get(i))
+            if str.Equals(fi.name, field):
+                th_heap_copy(s, a, fi.a)
+            end
+        end
+        ret
+    end
+    if n.kind != at.AST_CALL or n.a == 0:
+        ret
+    end
+    callee := at.Get(a, n.a)
+    if str.Equals(callee.name, "__Error__New") or str.Equals(callee.name, "__Error__At"):
+        if str.Equals(field, "message") and n.list.Len() > 1:
+            th_heap_copy(s, a, n.list.Get(1))
+        end
+        ret
+    end
+    if callee.kind != at.AST_MEMBER:
+        ret
+    end
+    if str.Equals(field, "path") and str.Equals(callee.name, "WithPath"):
+        if n.list.Len() > 0:
+            th_heap_copy(s, a, n.list.Get(0))
+        end
+        ret
+    end
+    th_own_text(s, a, callee.a, field, depth + 1)
+end
+
+func th_own_call(s &: Sema, a &: at.Ast, callee: int, objt: int, method: str):
+    mut field := ""
+    if str.Equals(method, "OwnMessage"):
+        field = "message"
+    else str.Equals(method, "OwnPath"):
+        field = "path"
+    else:
+        ret
+    end
+    errt := th_error_type(s)
+    if errt >= 0 and type_assignable(s, errt, objt):
+        th_own_text(s, a, at.Get(a, callee).a, field, 0)
+    end
+end
+
 func th_lam_throws(s &: Sema, a &: at.Ast): bool:
     ret s.lam.Len() > 0 and at.At(a, s.lam.Get(s.lam.Len() - 1).node).is_throws
 end

@@ -517,8 +517,8 @@ error already had a context before the chain or a text is not a literal.
 
 The messages that `encoding`, `encoding.value`, `encoding.url`, `conv`, `time`,
 `csv`, `toml`, `serde`, `msgpack`, `protobuf`, `xml`, `xpath` and `onnx` build at
-runtime are marked with `OwnMessage()`, so `e.Release()` frees them too. A
-parser that records its failure before throwing keeps a flag beside the text, so
+runtime are marked with `OwnMessage()`, so `e.Release()` frees them too. An
+`xml` or `xpath` parser that records its failure before throwing keeps a flag beside the text, so
 only a text it built itself is marked and a literal one is never freed. The
 messages of `json`, `query`, `envfile` and `regex` are literals.
 

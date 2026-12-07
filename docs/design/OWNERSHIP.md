@@ -509,13 +509,19 @@ literal or a variable is not owned and is left alone. A catch that does not call
 applies.
 
 `Wrap` on an error that already has a context joins the two texts into a new
-heap string and `Release()` frees it with the other strings. In a chain such as
-`e.Wrap("a").Wrap("b").Wrap("c")` only the context of the last `Wrap` belongs to
-the error you keep; the text built by the middle `Wrap` is dropped with the
-temporary error and leaks.
+heap string and `Release()` frees it with the other strings. In a chain of three
+or more calls with literal texts, such as `e.Wrap("a").Wrap("b").Wrap("c")`, the
+compiler joins all but the last text itself (`e.Wrap("b: a").Wrap("c")`), so no
+middle context is built. A middle context is still dropped, and leaks, when the
+error already had a context before the chain or a text is not a literal.
 
-Still not freed: errors that pass through your own functions, and the
-intermediate contexts of a `Wrap` chain longer than two.
+The messages that `encoding`, `encoding.value`, `encoding.url`, `conv`, `time`,
+`csv`, `toml`, `serde`, `msgpack`, `protobuf` wire reading and `onnx` build at
+runtime are marked with `OwnMessage()`, so `e.Release()` frees them too.
+
+Still not freed: errors that pass through your own functions, and messages that
+a parser keeps in its own state before it throws (`protobuf` schema parsing,
+`xml`, `json`, `query`, `envfile` and `regex`).
 
 ### Component state of a server rendered page
 

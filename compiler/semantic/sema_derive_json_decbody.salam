@@ -31,7 +31,14 @@ func jd_dec_temp(s &: Sema, t: int, name: str, ind: str): str:
 end
 
 func jd_dec_field_arm(
-    s &: Sema, a &: at.Ast, f: int, keyvar: str, first: bool, ctr &: int, home: int, sp: co.SrcSpan
+    s &: Sema,
+    a &: at.Ast,
+    f: int,
+    sel: str,
+    names &: Vector<str>,
+    ctr &: int,
+    home: int,
+    sp: co.SrcSpan
 ): str:
     fa := jd_attr_of(s, a, f, sp)
     if not fa.ok:
@@ -48,8 +55,9 @@ func jd_dec_field_arm(
         jd_field_err(s, a, f, fv.ty, sp)
         ret ""
     end
-    head := first ? "if" : "else"
-    mut out := ind + head + " " + keyvar + " == " + jd_quote(fa.name) + ":\n"
+    head := names.Len() == 0 ? "if" : "else"
+    mut out := ind + head + " " + sel + " == " + names.Len() + ":\n"
+    names.Push(fa.name)
     out = out + deep + "if " + flag + " and " + JD_STRICT + ":\n"
     out += jd_fail(deep + JIND, "duplicate key '" + fa.name + "'", JD_POS)
     out = out + deep + "end\n" + deep + flag + " = true\n"
@@ -60,7 +68,8 @@ func jd_dec_struct_keys(
     s &: Sema,
     a &: at.Ast,
     sym: int,
-    keyvar: str,
+    sel: str,
+    names &: Vector<str>,
     ctr &: int,
     flags &: Vector<str>,
     needs &: Vector<str>,
@@ -69,7 +78,6 @@ func jd_dec_struct_keys(
 ): str:
     mems := scope_at(s, sym_at(s, sym).members).symbols
     mut out := ""
-    mut first := true
     repeat mems.Len() in i:
         f := mems.Get(i)
         if sym_at(s, f).kind == SYM_FIELD:
@@ -85,16 +93,15 @@ func jd_dec_struct_keys(
                         a, sym_at(s, sym).decl, sym_at(s, f).name
                     ) ? "" : fa.name
                 )
-                arm := jd_dec_field_arm(s, a, f, keyvar, first, ctr, home, sp)
+                arm := jd_dec_field_arm(s, a, f, sel, names, ctr, home, sp)
                 if str.Len(arm) == 0:
                     ret ""
                 end
                 out += arm
-                first = false
             end
         end
     end
-    ret jd_dec_struct_tail(out, first)
+    ret jd_dec_struct_tail(out, names.Len() == 0)
 end
 
 func jd_dec_struct_tail(arms: str, first: bool): str:
@@ -114,10 +121,12 @@ func jd_dec_struct(
     end
     keyvar := jd_fresh(ctr, "k")
     ke := jd_fresh(ctr, "q")
+    sel := jd_fresh(ctr, "w")
+    mut names := Vector {} as Vector<str>
     mut flags := Vector {} as Vector<str>
     mut needs := Vector {} as Vector<str>
     body := jd_dec_struct_keys(
-        s, a, sym, keyvar, ctr, flags, needs, home, sp
+        s, a, sym, sel, names, ctr, flags, needs, home, sp
     )
     if str.Len(body) == 0:
         ret ""
@@ -126,7 +135,7 @@ func jd_dec_struct(
     repeat flags.Len() in i:
         out = out + JIND + "mut " + flags.Get(i) + " := false\n"
     end
-    out += jd_dec_object(keyvar, body, ke)
+    out += jd_dec_object(keyvar, body, ke, jd_pick(keyvar, sel, names), "")
     ret out + jd_dec_missing(flags, needs) + jd_dec_rules(s, a, sym, flags, sp)
 end
 
@@ -163,7 +172,7 @@ func jd_dec_map(
         ret ""
     end
     put := ind + JD_OUT + ".Put(" + keyvar + ", " + tmp + ")\n"
-    ret jd_dec_object(keyvar, decl + body + put, ke)
+    ret jd_dec_object(keyvar, decl + body + put, ke, "", jd_drop(ind + JIND, keyvar))
 end
 
 func jd_dec_seq(
@@ -282,6 +291,8 @@ func jd_dec_enum_data(
     ke := jd_fresh(ctr, "q")
     nm := jd_fresh(ctr, "en")
     q := jd_fresh(ctr, "q")
+    sel := jd_fresh(ctr, "w")
+    mut names := Vector {} as Vector<str>
     repeat enum_case_count(s, vt) in i:
         cs := enum_case_struct(s, vt, i)
         mname := enum_case_member(s, cs)
@@ -304,8 +315,9 @@ func jd_dec_enum_data(
         if str.Len(val) == 0:
             ret ""
         end
-        head2 := str.Len(arms) == 0 ? "if" : "else"
-        arms = arms + i3 + head2 + " " + keyvar + " == " + jd_quote(mname) + ":\n"
+        head2 := names.Len() == 0 ? "if" : "else"
+        arms = arms + i3 + head2 + " " + sel + " == " + names.Len() + ":\n"
+        names.Push(mname)
         arms = arms + i4 + "mut " + tmp + " := " + cspell + " {}\n" + val
         arms = arms + i4 + JD_OUT + " = " + tmp + " as " + spelling + "\n"
     end
@@ -316,13 +328,13 @@ func jd_dec_enum_data(
     else:
         out = out + i2 + "mut " + q + " := 0\n"
         out = out + i2 + nm + " := __jdgstr(" + JD_TEXT + ", " + JD_POS + ", " + q + ")\n"
-        out = out + i2 + "if " + q + " < 0:\n" + jd_fail(
+        out = out + i2 + "if " + q + " < 0:\n" + jd_drop(i3, nm) + jd_fail(
             i3, "expected a string naming an enum member", JD_POS
         ) + i2 + "end\n"
-        out = out + units + i2 + "else:\n" + jd_fail(
+        out = out + units + i2 + "else:\n" + jd_drop(i3, nm) + jd_fail(
             i3, "no enum member with that name", JD_POS
         ) + i2 + "end\n"
-        out = out + i2 + JD_POS + " = " + q + "\n"
+        out = out + jd_drop(i2, nm) + i2 + JD_POS + " = " + q + "\n"
     end
     out = out + JIND + "else:\n"
     if str.Len(arms) == 0:
@@ -331,7 +343,7 @@ func jd_dec_enum_data(
         body := arms + i3 + "else:\n" + jd_fail(
             i4, "no enum member with that name", JD_POS
         ) + i3 + "end\n"
-        out += jd_dec_object(keyvar, body, ke)
+        out += jd_dec_object(keyvar, body, ke, jd_pick(keyvar, sel, names), "")
     end
     ret out + JIND + "end\n"
 end

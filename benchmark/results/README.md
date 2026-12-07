@@ -6,8 +6,8 @@ Python, PHP, and Salam. Salam is measured four ways: the LLVM backend at
 by `gcc -O3`, and the default `tcc` toolchain (no optimizer) as the
 out-of-the-box reference. C and C++ run at `-O3` too.
 
-- Date: 2026-12-07T05:18:09Z (took 29 min)
-- Commit: `24becf6d`
+- Date: 2026-12-07T06:28:12Z (took 47 min)
+- Commit: `abfa27b7`
 
 ## Methodology
 
@@ -23,7 +23,7 @@ samples), see [`results.json`](results.json) and [`results.csv`](results.csv).
 
 ## Environment
 
-- **CPU**: Intel(R) Xeon(R) 6975P-C
+- **CPU**: AMD EPYC 7763 64-Core Processor
 - **gcc**: gcc (Alpine 15.2.0) 15.2.0
 - **g++**: g++ (Alpine 15.2.0) 15.2.0
 - **rustc**: rustc 1.96.1 (31fca3adb 2026-06-26) (Alpine Linux Rust 1.96.1-r0)
@@ -51,41 +51,41 @@ optimizer, the out-of-the-box default).
 
 | Rank | Language | Geomean | vs C | vs Salam | Programs | Fastest / tied-fastest on |
 |---|---|---|---|---|---|---|
-| 1 | **Salam-n** | 10.52 ms | 0.86x | 1.00x | 42 / 46 | 28 / 46 |
-| 2 | **Salam-t** | 10.58 ms | 0.87x | 1.01x | 42 / 46 | 27 / 46 |
-| 3 | **Salam-l** | 11.14 ms | 0.91x | 1.06x | 42 / 46 | 21 / 46 |
-| 4 | **Salam-g** | 12.03 ms | 0.98x | 1.14x | 42 / 46 | 14 / 46 |
-| 5 | C | 12.22 ms | 1.00x | 1.16x | 42 / 46 | 18 / 46 |
-| 6 | Rust | 12.25 ms | 1.00x | 1.16x | 42 / 46 | 17 / 46 |
-| 7 | C++ | 13.47 ms | 1.10x | 1.28x | 42 / 46 | 6 / 46 |
-| 8 | Go | 16.27 ms | 1.33x | 1.55x | 42 / 46 | 2 / 46 |
-| 9 | PHP | 123.93 ms | 10.14x | 11.78x | 42 / 46 | 0 / 46 |
-| 10 | Python | 571.72 ms | 46.79x | 54.35x | 42 / 46 | 0 / 46 |
+| 1 | **Salam-n** | 14.42 ms | 0.88x | 1.00x | 42 / 46 | 24 / 46 |
+| 2 | **Salam-t** | 14.44 ms | 0.88x | 1.00x | 42 / 46 | 26 / 46 |
+| 3 | **Salam-l** | 14.82 ms | 0.90x | 1.03x | 42 / 46 | 22 / 46 |
+| 4 | **Salam-g** | 15.73 ms | 0.96x | 1.09x | 42 / 46 | 17 / 46 |
+| 5 | C | 16.43 ms | 1.00x | 1.14x | 42 / 46 | 18 / 46 |
+| 6 | Rust | 16.46 ms | 1.00x | 1.14x | 42 / 46 | 15 / 46 |
+| 7 | C++ | 18.03 ms | 1.10x | 1.25x | 42 / 46 | 2 / 46 |
+| 8 | Go | 21.37 ms | 1.30x | 1.48x | 42 / 46 | 1 / 46 |
+| 9 | PHP | 193.36 ms | 11.77x | 13.41x | 42 / 46 | 0 / 46 |
+| 10 | Python | 970.73 ms | 59.07x | 67.31x | 42 / 46 | 0 / 46 |
 
 ```
-Salam-n      █████████████████████████████                   10.52 ms  0.86x C
-Salam-t      █████████████████████████████                   10.58 ms  0.87x C
-Salam-l      ███████████████████████████████                 11.14 ms  0.91x C
-Salam-g      █████████████████████████████████               12.03 ms  0.98x C
-C            ██████████████████████████████████              12.22 ms  1.00x C  <- baseline
-Rust         ██████████████████████████████████              12.25 ms  1.00x C
-C++          █████████████████████████████████████           13.47 ms  1.10x C
-Go           █████████████████████████████████████████████   16.27 ms  1.33x C
-PHP          (off scale)                                    123.93 ms  10.14x C
-Python       (off scale)                                    571.72 ms  46.79x C
+Salam-n      ██████████████████████████████                  14.42 ms  0.88x C
+Salam-t      ██████████████████████████████                  14.44 ms  0.88x C
+Salam-l      ███████████████████████████████                 14.82 ms  0.90x C
+Salam-g      █████████████████████████████████               15.73 ms  0.96x C
+C            ███████████████████████████████████             16.43 ms  1.00x C  <- baseline
+Rust         ███████████████████████████████████             16.46 ms  1.00x C
+C++          ██████████████████████████████████████          18.03 ms  1.10x C
+Go           █████████████████████████████████████████████   21.37 ms  1.30x C
+PHP          (off scale)                                    193.36 ms  11.77x C
+Python       (off scale)                                    970.73 ms  59.07x C
 ```
 
 Takeaways:
 
-- **Fastest Salam backend:** Salam-n, geomean 10.52 ms
-  (0.86x C's geomean, 0.86x Rust's).
-- **Salam-n is fastest or tied-fastest on the most programs** (
-  28/46); see the per-program table below.
-- **`salam build` with no flags** (Salam-t, tcc, no optimizer) is 1.01x slower than the
+- **Fastest Salam backend:** Salam-n, geomean 14.42 ms
+  (0.88x C's geomean, 0.88x Rust's).
+- **Salam-t is fastest or tied-fastest on the most programs** (
+  26/46); see the per-program table below.
+- **`salam build` with no flags** (Salam-t, tcc, no optimizer) is 1.00x slower than the
   fastest Salam backend, so it is the out-of-the-box baseline, not the number
   to compare against other optimized languages -- pass `-O3` / use the LLVM
   backend for like-for-like comparisons.
-- **Python and PHP are 10-47x slower** than the compiled languages on
+- **Python and PHP are 12-59x slower** than the compiled languages on
   this suite and are included for scale only.
 - "Fastest / tied-fastest on" counts ties on every side (e.g. a 4-way tie
   adds 1 to all 4 languages), so the column does not sum to 46.
@@ -136,48 +136,48 @@ is in `results.json`.
 
 | Program | C | C++ | Rust | Go | Salam-l | Salam-n | Salam-g | Salam-t | PHP | Python | Fastest |
 |---|---|---|---|---|---|---|---|---|---|---|---|
-| 01_fib_recursive | 2 | 3 | 3 | 5 | 3 | 2 | 2 | 2 | 40 | 70 | **C / Salam (2)** |
-| 02_fib_iterative | 17 | 18 | 18 | 18 | 18 | 18 | 17 | 18 | 51 | 494 | **C / Salam-g (17)** |
-| 03_primes_count | 5 | 6 | 4 | 6 | 4 | 3 | 5 | 3 | 15 | 122 | **Salam (3)** |
-| 04_collatz | 5 | 6 | 4 | 7 | 4 | 4 | 5 | 4 | 49 | 269 | **Rust / Salam (4)** |
-| 05_sum_mod | 11 | 11 | 11 | 11 | 11 | 9 | 11 | 9 | 26 | 300 | **Salam (9)** |
-| 06_gcd_sum | 20 | 20 | 15 | 20 | 17 | 17 | 20 | 17 | 40 | 113 | Rust (15) |
-| 07_pow_mod | 2 | 3 | 2 | 3 | 2 | 2 | 2 | 2 | 15 | 49 | **C / Rust / Salam (2)** |
-| 08_digit_sum | 3 | 4 | 3 | 4 | 3 | 3 | 3 | 3 | 44 | 270 | **C / Rust / Salam (3)** |
-| 09_perfect_numbers | 11 | 12 | 7 | 12 | 8 | 7 | 11 | 7 | 28 | 304 | **Rust / Salam (7)** |
-| 10_pi_leibniz | 4 | 5 | 4 | 5 | 4 | 4 | 4 | 4 | 39 | 381 | **C / Rust / Salam (4)** |
-| 11_loop_count | 5 | 5 | 5 | 5 | 5 | 5 | 5 | 5 | 11 | 85 | **C / C++ / Rust / Go / Salam (5)** |
-| 12_hello_print | 13 | 15 | 2 | 5 | 2 | 2 | 3 | 2 | 162 | 64 | **Rust / Salam (2)** |
-| 13_array_rw | 21 | 22 | 22 | 22 | 22 | 22 | 19 | 22 | 63 | 702 | **Salam-g (19)** |
-| 14_lcg_random | 17 | 17 | 18 | 21 | 18 | 13 | 17 | 13 | 69 | 1069 | **Salam (13)** |
-| 15_matrix_mult | 4 | 5 | 4 | 9 | 4 | 4 | 4 | 5 | 154 | 839 | **C / Rust / Salam (4)** |
-| 16_quicksort | 25 | 25 | 24 | 24 | 24 | 23 | 26 | 23 | 138 | 416 | **Salam (23)** |
-| 17_n_queens | 39 | 39 | 41 | 42 | 42 | 45 | 45 | 45 | 392 | 520 | C / C++ (39) |
-| 18_sieve_eratosthenes | 8 | 9 | 8 | 9 | 8 | 8 | 8 | 8 | 127 | 715 | **C / Rust / Salam (8)** |
-| 19_mandelbrot | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 96 | 892 | **C / C++ / Rust / Go / Salam (9)** |
-| 20_monte_carlo_pi | 27 | 27 | 15 | 32 | 15 | 13 | 27 | 13 | 276 | 2755 | **Salam (13)** |
-| 21_coin_change_dp | 2 | 3 | 2 | 3 | 2 | 2 | 2 | 2 | 13 | 83 | **C / Rust / Salam (2)** |
-| 22_knapsack_01 | 3 | 4 | 4 | 5 | 5 | 4 | 5 | 4 | 86 | 991 | C (3) |
-| 23_caesar_cipher | 11 | 12 | 11 | 14 | 11 | 8 | 11 | 8 | 75 | 900 | **Salam (8)** |
-| 24_merge_sort | 28 | 28 | 29 | 33 | 28 | 29 | 32 | 29 | 232 | 618 | **C / C++ / Salam-l (28)** |
-| 25_palindrome_count | 11 | 11 | 10 | 13 | 10 | 12 | 11 | 12 | 196 | 1309 | **Rust / Salam-l (10)** |
-| 26_ackermann | 1 | 2 | 1 | 2 | 1 | 1 | 1 | 1 | 8 | 17 | **C / Rust / Salam (1)** |
-| 27_edit_distance | 6 | 7 | 6 | 12 | 5 | 4 | 5 | 4 | 184 | 1900 | **Salam (4)** |
-| 28_prime_factorization | 1324 | 1321 | 817 | 1311 | 820 | 800 | 1321 | 800 | 3437 | 41761 | **Salam (800)** |
-| 29_dot_product | 33 | 33 | 34 | 33 | 33 | 24 | 33 | 24 | 186 | 2101 | **Salam (24)** |
-| 30_heap_sort | 32 | 32 | 36 | 39 | 34 | 33 | 33 | 33 | 396 | 835 | C / C++ (32) |
-| 31_binary_search_stress | 1038 | 1038 | 727 | 1034 | 1058 | 1061 | 1035 | 1063 | 3390 | 18306 | Rust (727) |
-| 32_longest_increasing_subsequence | 9 | 10 | 22 | 10 | 8 | 8 | 10 | 8 | 211 | 1850 | **Salam (8)** |
-| 33_subset_sum_reachability | 9 | 10 | 19 | 15 | 18 | 16 | 16 | 15 | 261 | 1838 | C (9) |
-| 34_counting_sort | 31 | 32 | 24 | 35 | 24 | 24 | 31 | 24 | 188 | 1886 | **Rust / Salam (24)** |
-| 35_run_length_stats | 7 | 8 | 6 | 8 | 5 | 6 | 7 | 6 | 88 | 644 | **Salam-l (5)** |
-| 36_array_rotation_reversal | 24 | 28 | 26 | 26 | 24 | 24 | 24 | 25 | 182 | 717 | **C / Salam (24)** |
-| 37_sqrt_decomposition | 12 | 12 | 11 | 18 | 11 | 11 | 13 | 11 | 244 | 871 | **Rust / Salam (11)** |
-| 38_game_of_life | 8 | 9 | 27 | 38 | 6 | 6 | 7 | 6 | 864 | 6665 | **Salam (6)** |
-| 39_trapezoidal_integration | 12 | 12 | 12 | 12 | 12 | 12 | 12 | 11 | 294 | 1950 | **Salam-t (11)** |
-| 40_matrix_stdlib_matmul | 34 | 32 | 54 | 85 | 10 | 11 | 11 | 11 | 1337 | 95 | **Salam-l (10)** |
-| 41_matrix_stdlib_smallops | 4 | 4 | 5 | 19 | 37 | 38 | 53 | 38 | 408 | 1074 | C / C++ (4) |
-| 42_tensor_stdlib_matmul | 33 | 32 | 53 | 85 | 5 | 5 | 5 | 5 | 1377 | 95 | **Salam (5)** |
+| 01_fib_recursive | 4 | 5 | 4 | 7 | 5 | 3 | 3 | 3 | 69 | 111 | **Salam (3)** |
+| 02_fib_iterative | 21 | 22 | 21 | 22 | 21 | 22 | 21 | 22 | 64 | 832 | **C / Rust / Salam (21)** |
+| 03_primes_count | 5 | 6 | 5 | 6 | 5 | 5 | 5 | 5 | 24 | 197 | **C / Rust / Salam (5)** |
+| 04_collatz | 5 | 7 | 5 | 8 | 5 | 5 | 5 | 5 | 72 | 439 | **C / Rust / Salam (5)** |
+| 05_sum_mod | 13 | 14 | 14 | 14 | 14 | 11 | 13 | 11 | 37 | 527 | **Salam (11)** |
+| 06_gcd_sum | 17 | 18 | 16 | 18 | 17 | 17 | 17 | 17 | 58 | 173 | Rust (16) |
+| 07_pow_mod | 3 | 4 | 4 | 5 | 3 | 3 | 3 | 3 | 27 | 78 | **C / Salam (3)** |
+| 08_digit_sum | 4 | 5 | 5 | 6 | 4 | 4 | 4 | 4 | 79 | 448 | **C / Salam (4)** |
+| 09_perfect_numbers | 10 | 11 | 9 | 11 | 9 | 9 | 10 | 9 | 45 | 495 | **Rust / Salam (9)** |
+| 10_pi_leibniz | 6 | 7 | 6 | 7 | 6 | 6 | 6 | 6 | 57 | 735 | **C / Rust / Salam (6)** |
+| 11_loop_count | 6 | 7 | 7 | 7 | 7 | 7 | 6 | 6 | 16 | 152 | **C / Salam (6)** |
+| 12_hello_print | 22 | 22 | 4 | 9 | 3 | 3 | 3 | 3 | 474 | 121 | **Salam (3)** |
+| 13_array_rw | 27 | 28 | 28 | 29 | 28 | 29 | 25 | 29 | 95 | 1250 | **Salam-g (25)** |
+| 14_lcg_random | 21 | 22 | 23 | 27 | 23 | 16 | 21 | 16 | 83 | 1672 | **Salam (16)** |
+| 15_matrix_mult | 8 | 9 | 7 | 13 | 7 | 8 | 8 | 8 | 210 | 1416 | **Rust / Salam-l (7)** |
+| 16_quicksort | 27 | 28 | 26 | 30 | 27 | 28 | 28 | 28 | 188 | 660 | Rust (26) |
+| 17_n_queens | 42 | 43 | 42 | 46 | 44 | 45 | 47 | 45 | 580 | 795 | C / Rust (42) |
+| 18_sieve_eratosthenes | 8 | 9 | 8 | 11 | 8 | 7 | 8 | 7 | 162 | 1136 | **Salam (7)** |
+| 19_mandelbrot | 12 | 13 | 12 | 14 | 12 | 12 | 12 | 12 | 161 | 1650 | **C / Rust / Salam (12)** |
+| 20_monte_carlo_pi | 31 | 32 | 17 | 38 | 16 | 15 | 31 | 15 | 398 | 4607 | **Salam (15)** |
+| 21_coin_change_dp | 3 | 4 | 4 | 5 | 4 | 4 | 4 | 4 | 20 | 151 | C (3) |
+| 22_knapsack_01 | 6 | 7 | 5 | 8 | 7 | 7 | 7 | 8 | 135 | 1747 | Rust (5) |
+| 23_caesar_cipher | 17 | 18 | 14 | 25 | 14 | 11 | 20 | 11 | 105 | 1428 | **Salam (11)** |
+| 24_merge_sort | 33 | 33 | 34 | 39 | 33 | 35 | 37 | 35 | 328 | 1079 | **C / C++ / Salam-l (33)** |
+| 25_palindrome_count | 15 | 16 | 15 | 19 | 14 | 15 | 15 | 15 | 373 | 2187 | **Salam-l (14)** |
+| 26_ackermann | 2 | 3 | 2 | 4 | 2 | 2 | 2 | 2 | 13 | 29 | **C / Rust / Salam (2)** |
+| 27_edit_distance | 8 | 9 | 10 | 13 | 8 | 8 | 8 | 8 | 331 | 3105 | **C / Salam (8)** |
+| 28_prime_factorization | 1117 | 1119 | 970 | 1106 | 968 | 955 | 1117 | 954 | 6228 | 69443 | **Salam-t (954)** |
+| 29_dot_product | 40 | 41 | 43 | 43 | 41 | 34 | 40 | 34 | 275 | 3663 | **Salam (34)** |
+| 30_heap_sort | 37 | 37 | 40 | 48 | 40 | 40 | 37 | 40 | 639 | 1392 | **C / C++ / Salam-g (37)** |
+| 31_binary_search_stress | 1017 | 1008 | 886 | 992 | 976 | 1009 | 1018 | 1014 | 5944 | 31542 | Rust (886) |
+| 32_longest_increasing_subsequence | 16 | 16 | 12 | 13 | 12 | 12 | 16 | 12 | 314 | 3129 | **Rust / Salam (12)** |
+| 33_subset_sum_reachability | 19 | 20 | 21 | 19 | 19 | 21 | 21 | 21 | 424 | 3460 | **C / Go / Salam-l (19)** |
+| 34_counting_sort | 42 | 42 | 32 | 45 | 33 | 31 | 44 | 31 | 327 | 3177 | **Salam (31)** |
+| 35_run_length_stats | 9 | 10 | 8 | 10 | 8 | 8 | 10 | 8 | 153 | 1056 | **Rust / Salam (8)** |
+| 36_array_rotation_reversal | 37 | 41 | 39 | 40 | 37 | 37 | 37 | 37 | 265 | 1236 | **C / Salam (37)** |
+| 37_sqrt_decomposition | 19 | 19 | 19 | 39 | 18 | 18 | 21 | 18 | 377 | 1753 | **Salam (18)** |
+| 38_game_of_life | 12 | 13 | 39 | 59 | 10 | 10 | 11 | 10 | 1423 | 10510 | **Salam (10)** |
+| 39_trapezoidal_integration | 15 | 16 | 16 | 18 | 16 | 15 | 15 | 15 | 541 | 3827 | **C / Salam (15)** |
+| 40_matrix_stdlib_matmul | 54 | 55 | 93 | 91 | 15 | 16 | 15 | 16 | 1617 | 154 | **Salam (15)** |
+| 41_matrix_stdlib_smallops | 6 | 7 | 8 | 23 | 51 | 56 | 71 | 56 | 608 | 1887 | C (6) |
+| 42_tensor_stdlib_matmul | 53 | 55 | 93 | 90 | 7 | 8 | 8 | 8 | 1615 | 154 | **Salam-l (7)** |
 | 43_vector_collections | - | - | - | - | - | - | - | - | - | - |  (-1) |
 | 44_hashmap_collections | - | - | - | - | - | - | - | - | - | - |  (-1) |
 | 45_hashmap_string_keys | - | - | - | - | - | - | - | - | - | - |  (-1) |
@@ -195,16 +195,16 @@ they mostly track how big each program's workload is.
 
 | Rank | Program | Salam-l (ms) | Best other language | vs best other |
 |---|---|---|---|---|
-| 1 | 42_tensor_stdlib_matmul | 5 | C++ (32) | 0.16x |
-| 2 | 40_matrix_stdlib_matmul | 10 | C++ (32) | 0.31x |
-| 3 | 38_game_of_life | 6 | C (8) | 0.75x |
-| 4 | 27_edit_distance | 5 | C (6) | 0.83x |
-| 5 | 35_run_length_stats | 5 | Rust (6) | 0.83x |
-| 6 | 32_longest_increasing_subsequence | 8 | C (9) | 0.89x |
-| 7 | 26_ackermann | 1 | C (1) | 1.00x |
-| 8 | 12_hello_print | 2 | Rust (2) | 1.00x |
-| 9 | 21_coin_change_dp | 2 | C (2) | 1.00x |
-| 10 | 07_pow_mod | 2 | C (2) | 1.00x |
+| 1 | 42_tensor_stdlib_matmul | 7 | C (53) | 0.13x |
+| 2 | 40_matrix_stdlib_matmul | 15 | C (54) | 0.28x |
+| 3 | 12_hello_print | 3 | Rust (4) | 0.75x |
+| 4 | 38_game_of_life | 10 | C (12) | 0.83x |
+| 5 | 25_palindrome_count | 14 | C (15) | 0.93x |
+| 6 | 20_monte_carlo_pi | 16 | Rust (17) | 0.94x |
+| 7 | 37_sqrt_decomposition | 18 | C (19) | 0.95x |
+| 8 | 28_prime_factorization | 968 | Rust (970) | 1.00x |
+| 9 | 26_ackermann | 2 | C (2) | 1.00x |
+| 10 | 07_pow_mod | 3 | C (3) | 1.00x |
 
 ### Top 20 slowest programs in Salam-l
 
@@ -215,35 +215,35 @@ non-Salam timing.
 
 | Rank | Program | Salam-l (ms) | Best other language | vs best other |
 |---|---|---|---|---|
-| 1 | 41_matrix_stdlib_smallops | 37 | C (4) | 9.25x |
-| 2 | 33_subset_sum_reachability | 18 | C (9) | 2.00x |
-| 3 | 22_knapsack_01 | 5 | C (3) | 1.67x |
-| 4 | 01_fib_recursive | 3 | C (2) | 1.50x |
-| 5 | 31_binary_search_stress | 1058 | Rust (727) | 1.46x |
-| 6 | 09_perfect_numbers | 8 | Rust (7) | 1.14x |
-| 7 | 06_gcd_sum | 17 | Rust (15) | 1.13x |
-| 8 | 17_n_queens | 42 | C (39) | 1.08x |
-| 9 | 30_heap_sort | 34 | C (32) | 1.06x |
-| 10 | 02_fib_iterative | 18 | C (17) | 1.06x |
-| 11 | 14_lcg_random | 18 | C (17) | 1.06x |
-| 12 | 13_array_rw | 22 | C (21) | 1.05x |
-| 13 | 28_prime_factorization | 820 | Rust (817) | 1.00x |
-| 14 | 29_dot_product | 33 | C (33) | 1.00x |
-| 15 | 24_merge_sort | 28 | C (28) | 1.00x |
-| 16 | 16_quicksort | 24 | Rust (24) | 1.00x |
-| 17 | 36_array_rotation_reversal | 24 | C (24) | 1.00x |
-| 18 | 34_counting_sort | 24 | Rust (24) | 1.00x |
-| 19 | 20_monte_carlo_pi | 15 | Rust (15) | 1.00x |
-| 20 | 39_trapezoidal_integration | 12 | C (12) | 1.00x |
+| 1 | 41_matrix_stdlib_smallops | 51 | C (6) | 8.50x |
+| 2 | 22_knapsack_01 | 7 | Rust (5) | 1.40x |
+| 3 | 21_coin_change_dp | 4 | C (3) | 1.33x |
+| 4 | 01_fib_recursive | 5 | C (4) | 1.25x |
+| 5 | 11_loop_count | 7 | C (6) | 1.17x |
+| 6 | 31_binary_search_stress | 976 | Rust (886) | 1.10x |
+| 7 | 14_lcg_random | 23 | C (21) | 1.10x |
+| 8 | 30_heap_sort | 40 | C (37) | 1.08x |
+| 9 | 05_sum_mod | 14 | C (13) | 1.08x |
+| 10 | 39_trapezoidal_integration | 16 | C (15) | 1.07x |
+| 11 | 06_gcd_sum | 17 | Rust (16) | 1.06x |
+| 12 | 17_n_queens | 44 | C (42) | 1.05x |
+| 13 | 16_quicksort | 27 | Rust (26) | 1.04x |
+| 14 | 13_array_rw | 28 | C (27) | 1.04x |
+| 15 | 34_counting_sort | 33 | Rust (32) | 1.03x |
+| 16 | 29_dot_product | 41 | C (40) | 1.02x |
+| 17 | 36_array_rotation_reversal | 37 | C (37) | 1.00x |
+| 18 | 24_merge_sort | 33 | C (33) | 1.00x |
+| 19 | 02_fib_iterative | 21 | C (21) | 1.00x |
+| 20 | 33_subset_sum_reachability | 19 | C (19) | 1.00x |
 
 ## Summary
 
 Taking the **best Salam backend per program** against the best of the other
 compiled languages (C / C++ / Rust / Go):
 
-- **Fastest outright (16):** 03_primes_count, 05_sum_mod, 13_array_rw, 14_lcg_random, 16_quicksort, 20_monte_carlo_pi, 23_caesar_cipher, 27_edit_distance, 28_prime_factorization, 29_dot_product, 32_longest_increasing_subsequence, 35_run_length_stats, 38_game_of_life, 39_trapezoidal_integration, 40_matrix_stdlib_matmul, 42_tensor_stdlib_matmul.
-- **Tied for fastest (19):** 01_fib_recursive, 02_fib_iterative, 04_collatz, 07_pow_mod, 08_digit_sum, 09_perfect_numbers, 10_pi_leibniz, 11_loop_count, 12_hello_print, 15_matrix_mult, 18_sieve_eratosthenes, 19_mandelbrot, 21_coin_change_dp, 24_merge_sort, 25_palindrome_count, 26_ackermann, 34_counting_sort, 36_array_rotation_reversal, 37_sqrt_decomposition.
-- **Trailing the fastest (7):** 06_gcd_sum (+2 vs Rust); 17_n_queens (+3 vs C/C++); 22_knapsack_01 (+1 vs C); 30_heap_sort (+1 vs C/C++); 31_binary_search_stress (+308 vs Rust); 33_subset_sum_reachability (+6 vs C); 41_matrix_stdlib_smallops (+33 vs C/C++).
+- **Fastest outright (16):** 01_fib_recursive, 05_sum_mod, 12_hello_print, 13_array_rw, 14_lcg_random, 18_sieve_eratosthenes, 20_monte_carlo_pi, 23_caesar_cipher, 25_palindrome_count, 28_prime_factorization, 29_dot_product, 34_counting_sort, 37_sqrt_decomposition, 38_game_of_life, 40_matrix_stdlib_matmul, 42_tensor_stdlib_matmul.
+- **Tied for fastest (19):** 02_fib_iterative, 03_primes_count, 04_collatz, 07_pow_mod, 08_digit_sum, 09_perfect_numbers, 10_pi_leibniz, 11_loop_count, 15_matrix_mult, 19_mandelbrot, 24_merge_sort, 26_ackermann, 27_edit_distance, 30_heap_sort, 32_longest_increasing_subsequence, 33_subset_sum_reachability, 35_run_length_stats, 36_array_rotation_reversal, 39_trapezoidal_integration.
+- **Trailing the fastest (7):** 06_gcd_sum (+1 vs Rust); 16_quicksort (+1 vs Rust); 17_n_queens (+2 vs C/Rust); 21_coin_change_dp (+1 vs C); 22_knapsack_01 (+2 vs Rust); 31_binary_search_stress (+90 vs Rust); 41_matrix_stdlib_smallops (+45 vs C).
 
 Salam matches or beats the fastest other compiled language on 35 of 46 programs.
 

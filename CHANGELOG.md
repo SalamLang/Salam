@@ -54,7 +54,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Behaviour changes
 
-- `nav.Query` and `page.route.Query` return decoded text (#4801): code that puts a value back into an address must encode it again.
+- `nav.Query` and `page.route.Query` return decoded text (#4803): code that puts a value back into an address must encode it again.
 - `mask image` is a standard style property now: it takes `none` or the gradients and `image("a.png")` that `background` takes. A raw CSS text such as `"url(a.png)"` or `"linear-gradient(...)"` is E018.
 - A `"""` string holding `${{` now interpolates; write `$${{` to keep the characters. No such string existed in the repository.
 

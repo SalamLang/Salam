@@ -140,7 +140,7 @@ echo "output : $OUT"
 
 if [ -n "$EMBED_DIR" ] && [ "$SEED_IS_BUILDER" = 0 ]; then
     echo "stage 1: a plain compiler, to build the embedded one with"
-    "$SEED" build --backend=c "$ROOT/compiler/main.salam" --output="$OUT.stage1" --spelling=off $OWN
+    "$SEED" build --backend=c "$ROOT/compiler/main.salam" --output="$OUT.stage1" --spelling=off --log-level=warn $OWN
     BUILDER=$OUT.stage1
 else
     if [ "$SEED_IS_BUILDER" = 1 ]; then
@@ -154,7 +154,7 @@ if [ -n "$EMBED_DIR" ] && [ "$(getconf LONG_BIT 2>/dev/null)" != 32 ]; then
 fi
 # An explicit -O2 keeps the compiler itself on the LLVM or C backend: the
 # native backend is only the default of a build that names no optimization.
-"$BUILDER" build "$ROOT/compiler/main.salam" --output="$OUT" -O2 "$@" --spelling=off $OWN
+"$BUILDER" build "$ROOT/compiler/main.salam" --output="$OUT" -O2 "$@" --spelling=off --log-level=warn $OWN
 rm -f "$OUT.stage1"
 
 [ -x "$OUT" ] || {

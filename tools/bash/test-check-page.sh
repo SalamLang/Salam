@@ -30,7 +30,7 @@ check "clean entry file" main.salam --platform=web
 find . -type f | sort
 
 cp pages/index.salam "$work/index.keep"
-printf 'pub component Home:\n    paragraph: content = nothing_here end\nend\n' >pages/index.salam
+printf 'pub component Home:\n    if nothing_here:\n        paragraph: content = "x" end\n    end\nend\n' >pages/index.salam
 check "error in a page, project" .
 check "error in a page, file" main.salam --platform=web
 cp "$work/index.keep" pages/index.salam

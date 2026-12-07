@@ -484,21 +484,28 @@ frees it. The code that receives an owned error owns it, copies share the same
 text, and only one copy may release it. Throwing one stored owned `Error` more
 than once is not supported.
 
-A `catch e:` block calls `e.Release()` by itself, as its last step, when both
-of these are proven:
+A program that adds an `impl` on `Error` gets no automatic release at all,
+because its own `ToStr`, `KindName`, `Is` or `Release` may keep one of the
+strings. Otherwise a `catch e:` block calls `e.Release()` by itself, as its last
+step, when both of these are proven:
 
 - Every failure that can reach it comes from a direct call to a function in
-  `encoding.binary`, `npy`, `data`, `ai.gguf`, `ai.tensor`, `ai.nn` or `jwt`.
-  A `throw` in the block, or any other throwing call in it (including one of
-  your own functions that only passes a std error on), turns this off, because
-  that code may have kept a copy of the error.
+  `encoding.binary`, `npy`, `data`, `ai.gguf`, `ai.tensor`, `ai.nn` or `jwt`,
+  or to a function or method of your own that has no `try` of any kind and
+  whose every `throw` is a text literal or a join that starts with one
+  (`throw "bad id " + id`). Such an error is built at the `throw`, so nothing
+  else holds it. A `throw` in the block, or any other throwing call in it (one
+  of your own functions that passes an error on or throws a stored `Error`, a
+  call on a `dyn` value or through a function value, a generic function),
+  turns this off, because that code may have kept a copy of the error.
 - The catch body keeps nothing of `e`. It may read `e.kind`, `e.offset`,
   `e.line` and `e.column`, call `e.Is`, `e.ToStr` and `e.KindName`, pass
   `e.message`, `e.code`, `e.context` or `e.path` straight to `print` and its
   variants, and join or compare those strings with other text. It uses only
   plain statements, `if`, `until` and `repeat`.
 
-Anything else leaves the error as it is: copying or passing on `e`, storing one
+Anything else leaves the error as it is, including a method call on one of its
+strings such as `e.message.Len()`: copying or passing on `e`, storing one
 of its strings, freeing one by hand, calling `Release()` yourself, `throw`,
 `match`, `switch`, `each`, `defer` or a lambda. A body that always ends in
 `ret`, `break`, `continue` or `throw` is also left alone, and a path that

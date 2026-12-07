@@ -13,6 +13,7 @@ case "$salam" in /* | [A-Za-z]:*) ;; *) salam="$root/$salam" ;; esac
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT INT TERM
 unset SALAM_STD
+cd "$work" || exit 1
 
 leaky() {
     printf 'package %s\n\nstruct Hidden:\n    pub n: int = 0\nend\n\npub struct Holder:\n    pub inner: Hidden = Hidden {}\nend\n' "$1"

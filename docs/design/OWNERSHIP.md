@@ -457,7 +457,10 @@ Still not freed: results of a `throw` function that returns a borrowed string on
 some path, calls through function values that are parameters, fields or
 reassigned, temporaries built inside a `match` arm that yields a value, a partly
 new `match` whose local is also stored or returned, and a `str` passed by
-reference to a function that does not assign it first on every path.
+reference to a function that does not assign it first on every path. A function
+assigns it first when the first statement that names it is a plain assignment of
+a new string, or an `if` chain with an `else` where every branch does that, with
+no `ret` before it and no condition reading it.
 
 Lambda bodies are rewritten as units of their own, once per lambda even when
 copies of a component share its statements. Variables captured from the

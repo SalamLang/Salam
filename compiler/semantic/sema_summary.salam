@@ -1040,6 +1040,57 @@ func su_throw_facts(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, 
     ret not fresh
 end
 
+func su_sets_first(a &: at.Ast, nid: int, name: str): bool:
+    if nid == 0:
+        ret false
+    end
+    k := at.KindOf(a, nid)
+    if k == at.AST_EXPR_STMT:
+        ret su_sets_first(a, at.At(a, nid).a, name)
+    end
+    mut refs := Vector {} as Vector<int>
+    if k == at.AST_IF:
+        su_collect_refs(a, at.At(a, nid).a, name, refs)
+        in_cond := refs.Len() > 0
+        refs.Free()
+        ret not in_cond and su_sets_first(
+            a, at.At(a, nid).b, name
+        ) and su_sets_first(a, at.At(a, nid).c, name)
+    end
+    if k == at.AST_ASSIGN:
+        lhs := at.At(a, nid).a
+        if at.At(a, nid).op != tok.TK_ASSIGN or lhs == 0 or at.KindOf(a, lhs) != at.AST_IDENTIFIER:
+            ret false
+        end
+        su_collect_refs(a, at.At(a, nid).b, name, refs)
+        reads := refs.Len() > 0
+        refs.Free()
+        ret not reads and str.Equals(at.At(a, lhs).name, name) and
+            str.Equals(at.At(a, lhs).type_str, "str")
+    end
+    if k != at.AST_BLOCK:
+        ret false
+    end
+    repeat at.ChildCount(a, nid) in i:
+        st := at.Child(a, nid, i)
+        mut found := Vector {} as Vector<int>
+        su_collect_refs(a, st, name, found)
+        used := found.Len() > 0
+        found.Free()
+        if used:
+            ret su_sets_first(a, st, name)
+        end
+        mut rets := Vector {} as Vector<int>
+        su_collect_kind(a, st, at.AST_RETURN, rets)
+        leaves := rets.Len() > 0
+        rets.Free()
+        if leaves:
+            ret false
+        end
+    end
+    ret false
+end
+
 func su_out_param(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, fnid: int, slot: int): bool:
     if slot < 1 or at.At(a, fnid).is_throws:
         ret false
@@ -1051,44 +1102,16 @@ func su_out_param(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, fnid: int, sl
         ret false
     end
     name := pn.name
-    mut first := 0
-    repeat at.ChildCount(a, body) in i:
-        st := at.Child(a, body, i)
-        mut refs := Vector {} as Vector<int>
-        su_collect_refs(a, st, name, refs)
-        used := refs.Len() > 0
-        refs.Free()
-        if used:
-            first = st
-            break
-        end
-        mut rets := Vector {} as Vector<int>
-        su_collect_kind(a, st, at.AST_RETURN, rets)
-        leaves := rets.Len() > 0
-        rets.Free()
-        if leaves:
-            ret false
+    mut decls := Vector {} as Vector<int>
+    su_collect_kind(a, body, at.AST_VAR_DECL, decls)
+    mut shadowed := false
+    repeat decls.Len() in i:
+        if str.Equals(at.At(a, decls.Get(i)).name, name):
+            shadowed = true
         end
     end
-    if first != 0 and at.KindOf(a, first) == at.AST_EXPR_STMT:
-        first = at.At(a, first).a
-    end
-    if first == 0 or at.KindOf(a, first) != at.AST_ASSIGN or at.At(a, first).op != tok.TK_ASSIGN:
-        ret false
-    end
-    lhs := at.At(a, first).a
-    if lhs == 0 or at.KindOf(a, lhs) != at.AST_IDENTIFIER or not str.Equals(
-        at.At(a, lhs).name, name
-    ) or not str.Equals(
-        at.At(a, lhs).type_str, "str"
-    ):
-        ret false
-    end
-    mut inner := Vector {} as Vector<int>
-    su_collect_refs(a, at.At(a, first).b, name, inner)
-    reads := inner.Len() > 0
-    inner.Free()
-    if reads:
+    decls.Free()
+    if shadowed or not su_sets_first(a, body, name):
         ret false
     end
     mut all := Vector {} as Vector<int>

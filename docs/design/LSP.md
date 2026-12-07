@@ -198,7 +198,7 @@ each. The phase column refers to the roadmap at the end.
     itself; the server asks for the English code and the Persian message
     separately.
   - `codeDescription.href`: a page per code on the site,
-    `https://salamlang.github.io/Salam/errors/E085/`, generated from the same
+    `https://en.salamlang.ir/errors/E085/`, generated from the same
     text `salam_docs` serves for `E085`.
   - `source: "salam"`, `severity` from the level.
   - `tags`: `Unnecessary` for unused imports, functions and parameters (they

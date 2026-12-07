@@ -122,6 +122,7 @@ struct XPEngine:
     pub offset: int = 0
     pub kind: ErrorKind = ErrorKind.Syntax
     pub code: str = ""
+    pub owned: bool = false
 end
 
 @en "XPathValue"
@@ -229,6 +230,19 @@ end
 
 func xp_fail(e &: XPEngine, offset: int, message: str):
     xp_fail_kind(e, offset, ErrorKind.Syntax, "", message)
+end
+
+func xp_fail_owned_kind(e &: XPEngine, offset: int, kind: ErrorKind, code: str, message: str):
+    if e.failed:
+        mem.Free(message as void*)
+        ret
+    end
+    xp_fail_kind(e, offset, kind, code, message)
+    e.owned = true
+end
+
+func xp_fail_owned(e &: XPEngine, offset: int, message: str):
+    xp_fail_owned_kind(e, offset, ErrorKind.Syntax, "", message)
 end
 
 func xp_op_expected(text: str, prev_kind: int, prev_text: str): bool:
@@ -361,7 +375,7 @@ func xp_lex(e &: XPEngine, src: str):
             i++
             continue
         end
-        xp_fail(e, i, "\"" + str.Substr(src, i, 1) + "\" has no meaning in an XPath expression")
+        xp_fail_owned(e, i, "\"" + str.Substr(src, i, 1) + "\" has no meaning in an XPath expression")
         ret
     end
     xp_push_token(e, TK_END, "", 0.0, n)
@@ -398,7 +412,7 @@ end
 
 func tk_expect(e &: XPEngine, text: str):
     if not tk_is_op(e, text):
-        xp_fail(e, tk_offset(e), "\"" + text + "\" was expected here")
+        xp_fail_owned(e, tk_offset(e), "\"" + text + "\" was expected here")
         ret
     end
     tk_take(e)
@@ -463,7 +477,7 @@ func parse_step(e &: XPEngine): int:
     else tk_kind(e, 0) == TK_NAME and tk_kind(e, 1) == TK_OP and tk_text(e, 1) == "::":
         code := axis_code(tk_text(e, 0))
         if code < 0:
-            xp_fail(e, tk_offset(e), "\"" + tk_text(e, 0) + "\" is not an axis this engine knows")
+            xp_fail_owned(e, tk_offset(e), "\"" + tk_text(e, 0) + "\" is not an axis this engine knows")
             ret id
         end
         node.axis = code
@@ -481,7 +495,7 @@ func parse_step(e &: XPEngine): int:
             else word == "comment": node.test = NT_COMMENT
             else word == "processing-instruction": node.test = NT_INSTRUCTION
             else:
-                xp_fail(e, tk_offset(e), "\"" + word + "()\" is not a node test")
+                xp_fail_owned(e, tk_offset(e), "\"" + word + "()\" is not a node test")
                 ret id
             end
             tk_take(e)
@@ -1327,7 +1341,7 @@ func call_function(
     if name == "starts-with" or name == "contains" or name == "ends-with" or
         name == "substring-before" or name == "substring-after":
         if count != 2:
-            xp_fail_kind(
+            xp_fail_owned_kind(
                 e, 0, ErrorKind.InvalidArgument, "xpath.arity", name + "() takes two arguments"
             )
             ret string_val("")
@@ -1414,7 +1428,7 @@ func call_function(
     end
     if name == "floor" or name == "ceiling" or name == "round":
         if count != 1:
-            xp_fail_kind(
+            xp_fail_owned_kind(
                 e, 0, ErrorKind.InvalidArgument, "xpath.arity", name + "() takes one argument"
             )
             ret number_val(0.0)
@@ -1424,7 +1438,7 @@ func call_function(
         if name == "ceiling": ret number_val(math.Ceil(v)) end
         ret number_val(math.Floor(v + 0.5))
     end
-    xp_fail_kind(
+    xp_fail_owned_kind(
         e,
         0,
         ErrorKind.NotFound,
@@ -1530,7 +1544,7 @@ func evaluate(e &: XPEngine, d: Document, id: int, ctx: int, position: int, size
     if node.kind == XP_VARIABLE:
         idx := e.vars.IndexOf(node.name)
         if idx < 0:
-            xp_fail_kind(
+            xp_fail_owned_kind(
                 e,
                 0,
                 ErrorKind.NotFound,
@@ -1646,7 +1660,7 @@ func evaluate(e &: XPEngine, d: Document, id: int, ctx: int, position: int, size
             if b == 0.0: ret number_val(math.NaN()) end
             ret number_val(math.Mod(a, b))
         end
-        xp_fail_kind(
+        xp_fail_owned_kind(
             e, 0, ErrorKind.Internal, "", "\"" + op + "\" is not an operator this engine knows"
         )
         ret string_val("")
@@ -1722,6 +1736,7 @@ func run_query(
         err = Error.At(
             e.kind, e.message, e.offset
         ).WithCode(e.code).Locate(expression).Wrap("xpath")
+        if e.owned: err = err.OwnMessage() end
     end
     engine_free(e)
 end

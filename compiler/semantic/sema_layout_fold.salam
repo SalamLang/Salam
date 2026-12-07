@@ -24,6 +24,7 @@ struct LayVal:
     pub f: f64 = 0.0
     pub b: bool = false
     pub s: str = ""
+    pub bare: bool = false
 end
 
 struct LayFoldCx:
@@ -393,7 +394,7 @@ func lay_fold(cx &: LayFoldCx, a &: at.Ast, nid: int, out &: LayVal, depth: int)
             if urc != LF_OK:
                 ret urc
             end
-            out = LayVal { kind = LV_STR, s = (n.op == tok.TK_MINUS ? "-" : "") + utext }
+            out = LayVal { kind = LV_STR, s = (n.op == tok.TK_MINUS ? "-" : "") + utext, bare = true }
             ret LF_OK
         end
         ret lay_fold_unary(cx, a, nid, out, depth)
@@ -541,7 +542,7 @@ func lay_mk_literal(a &: at.Ast, from: int, v: LayVal): int:
     at.SetTokenValue(a, lit, tv)
     // A negative or fractional number is text only because the literal kind
     // has no room for it; it is not a quoted size the author wrote.
-    if v.kind == LV_INT or v.kind == LV_FLOAT:
+    if v.kind == LV_INT or v.kind == LV_FLOAT or v.bare:
         mut ln := at.Get(a, lit)
         ln.synthetic = true
         at.Put(a, lit, ln)
@@ -1238,6 +1239,38 @@ func lay_op_text(op: int): str:
         end
     end
     ret "?"
+end
+
+func lay_attr_is_written_text(a &: at.Ast, nid: int): bool:
+    n := at.Get(a, nid)
+    ret n.kind == at.AST_LITERAL and n.value_kind == tok.TV_STRING and not n.synthetic and
+        str.Len(n.value_str) > 0
+end
+
+func lay_known_branch(cx &: LayFoldCx, a &: at.Ast, nid: int): int:
+    mut cur := nid
+    until cur != 0 and at.KindOf(a, cur) == at.AST_TERNARY:
+        t := at.Get(a, cur)
+        mut out := LayVal {}
+        if lay_fold(cx, a, t.a, out, 0) != LF_OK or out.kind != LV_BOOL:
+            break
+        end
+        cur = out.b ? t.b : t.c
+    end
+    if cur != 0 and lay_attr_is_written_text(a, cur):
+        ret nid
+    end
+    ret cur
+end
+
+pub func LayoutKnownBranch(a &: at.Ast, prog: int, nid: int, shadow: Vector<str>): int:
+    mut cx := LayFoldCx { prog = prog }
+    defer cx.used.Free()
+    repeat shadow.Len() in i:
+        cx.shadow.Push(shadow.Get(i))
+    end
+    defer cx.shadow.Free()
+    ret lay_known_branch(cx, a, nid)
 end
 
 pub func LayoutFoldLiteral(a &: at.Ast, prog: int, nid: int, shadow: Vector<str>): int:

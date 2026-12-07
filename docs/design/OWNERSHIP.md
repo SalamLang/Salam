@@ -484,8 +484,10 @@ frees it. The code that receives an owned error owns it, copies share the same
 text, and only one copy may release it. Throwing one stored owned `Error` more
 than once is not supported.
 
-A `catch e:` block calls `e.Release()` by itself, as its last step, when both
-of these are proven:
+A program that adds an `impl` on `Error` gets no automatic release at all,
+because its own `ToStr`, `KindName`, `Is` or `Release` may keep one of the
+strings. Otherwise a `catch e:` block calls `e.Release()` by itself, as its last
+step, when both of these are proven:
 
 - Every failure that can reach it comes from a direct call to a function in
   `encoding.binary`, `npy`, `data`, `ai.gguf`, `ai.tensor`, `ai.nn` or `jwt`,

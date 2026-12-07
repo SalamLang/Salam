@@ -43,6 +43,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 ### Fixed
 
 - `-9223372036854775808` and `-170141183460469231731687303715884105728` are now the smallest `i64` and `i128`. They were silently read as positive unsigned numbers.
+- The compiler no longer panics when a print argument negates the largest `i64` magnitude, such as `println -(9223372036854775808 as u64)`.
 - `salam explain` finds W154, W344 and W346 again.
 - The E148 and W149 help no longer says a release build assumes signed arithmetic never overflows: it skips the check and the value wraps.
 - `page.route.Query` and `nav.Query` decode every `%XX` of a name or value as a UTF-8 byte, so `q=%D8%A8%D8%A7%D8%B2%D8%A7%D8%B1` reads as `بازار` and `%20` as a space. Only `/ % & = # ? +` were decoded before. A web page hid this by decoding the address first, but it gave up on the whole address when any escape in it was not valid UTF-8 (`&x=%E9`), and then every value showed percent encoded. `+` is still a space, and a malformed escape and `%00` stay as written. `nav.Unescape` and `nav.Param` are unchanged. (#4801)

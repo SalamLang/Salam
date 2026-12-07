@@ -70,7 +70,8 @@ run_case() {
         return
     fi
     d="$W/$name"
-    mkdir -p "$d"
+    mkdir -p "$d/tests"
+    ln -s "$ROOT/tests/fixtures" "$d/tests/fixtures"
     if ! (cd "$d" && "$BIN" build "$src" ${uiflag:+"$uiflag"} --output="$d/prog" --asan \
         --cc="$SALAM_CC" --log-level=error >"$d/build.log" 2>&1); then
         printf '  %-24s BUILD FAILED (see %s)\n' "$name" "$d/build.log"

@@ -43,6 +43,7 @@ rm -rf "$W"
 mkdir -p "$W"
 trap 'rm -rf "$W"' EXIT INT TERM
 cp "$ROOT/tests/en/basics/hello.salam" "$W/hello.salam"
+cp "$ROOT/tests/fa/general/ident_normalize_forms.salam" "$W/forms.salam"
 
 LEAK_ASAN_OPTIONS='detect_leaks=1:exitcode=0:max_leaks=1:print_suppressions=0'
 
@@ -101,6 +102,23 @@ run_case() {
     fi
 }
 
+memory_case() {
+    name=$1
+    shift
+    (
+        cd "$W" || exit 1
+        ASAN_OPTIONS=detect_leaks=0 "$BIN" "$@" >/dev/null 2>"$W/$name.err"
+    )
+    status=$?
+    if [ "$status" -ne 0 ] || grep -q 'ERROR: AddressSanitizer' "$W/$name.err"; then
+        printf '  %-14s MEMORY ERROR\n' "$name"
+        sed 40q "$W/$name.err"
+        BROKE=$((BROKE + 1))
+    else
+        printf '  %-14s no memory errors\n' "$name"
+    fi
+}
+
 OVER=0
 UNDER=0
 MISSING=0
@@ -122,6 +140,7 @@ if [ -n "${SALAM_CC:-}" ]; then
 else
     echo "  build          skipped (no C compiler on this host)"
 fi
+memory_case fa-names inspect forms.salam --emit-ast
 
 echo
 if [ "$BROKE" -gt 0 ]; then

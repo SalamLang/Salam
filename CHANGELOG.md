@@ -40,6 +40,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- `page.route.Query` and `nav.Query` decode every `%XX` of a name or value as a UTF-8 byte, so `q=%D8%A8%D8%A7%D8%B2%D8%A7%D8%B1` reads as `بازار` and `%20` as a space. Only `/ % & = # ? +` were decoded before. A web page hid this by decoding the address first, but it gave up on the whole address when any escape in it was not valid UTF-8 (`&x=%E9`), and then every value showed percent encoded. `+` is still a space, and a malformed escape and `%00` stay as written. `nav.Unescape` and `nav.Param` are unchanged. (#4801)
+- A component in a keyed `each` that keeps a variable made from a parameter (`all := preview(item.media) as Vector<Media>`) and also reads that parameter in a handler no longer stops the first render with `Cannot read properties of undefined`. The parameter is now stored for the row before the variable is made. (#4795)
 - A component instance that leaves out a callback parameter whose only use is a handler calling it (`click = (): close() end` with no `close` given) builds. The handler used to become an empty function, which was E061.
 - A negative size written in a layout (`top = -160`, `margin top = 0 - 8`) was refused as a quoted size (E018) because the folded value is stored as text. It is a plain size now.
 - A component variable set once from a call that reads no parameter or other variable (`id := next_id("x") as str`) is made once per instance instead of on every render, so an id built that way stays the same across renders.
@@ -52,6 +54,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Behaviour changes
 
+- `nav.Query` and `page.route.Query` return decoded text (#4803): code that puts a value back into an address must encode it again.
 - `mask image` is a standard style property now: it takes `none` or the gradients and `image("a.png")` that `background` takes. A raw CSS text such as `"url(a.png)"` or `"linear-gradient(...)"` is E018.
 - A `"""` string holding `${{` now interpolates; write `$${{` to keep the characters. No such string existed in the repository.
 

@@ -42,6 +42,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- A `--ui=native` build stops when a page reports an error while its components are expanded, such as an unknown component parameter. It used to print the error, exit with 0 and still write the program.
+- `salam explain` finds `E348`, `W154`, `W344` and `W346` again: a stray line in the catalog had shifted every entry after `E339`.
 - `page.route.Query` and `nav.Query` decode every `%XX` of a name or value as a UTF-8 byte, so `q=%D8%A8%D8%A7%D8%B2%D8%A7%D8%B1` reads as `بازار` and `%20` as a space. Only `/ % & = # ? +` were decoded before. A web page hid this by decoding the address first, but it gave up on the whole address when any escape in it was not valid UTF-8 (`&x=%E9`), and then every value showed percent encoded. `+` is still a space, and a malformed escape and `%00` stay as written. `nav.Unescape` and `nav.Param` are unchanged. (#4801)
 - A component in a keyed `each` that keeps a variable made from a parameter (`all := preview(item.media) as Vector<Media>`) and also reads that parameter in a handler no longer stops the first render with `Cannot read properties of undefined`. The parameter is now stored for the row before the variable is made. (#4795)
 - A component instance that leaves out a callback parameter whose only use is a handler calling it (`click = (): close() end` with no `close` given) builds. The handler used to become an empty function, which was E061.
@@ -56,6 +58,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Behaviour changes
 
+- A component is not an element, so an attribute written directly in its body, or in an `if` or `each` of the body, is now E437: `content`, events, styles and state blocks such as `hover:`. A component with variables that change used to drop its events and styles without a message, and one without them put the attributes on whatever element was around the use. Move them into an element, such as `box:`. Page settings such as `title` and `description` stay allowed, except in a component with variables that change or a hook outside a route file, where they were never applied and are now E437 too.
 - `nav.Query` and `page.route.Query` return decoded text (#4803): code that puts a value back into an address must encode it again.
 - `mask image` is a standard style property now: it takes `none` or the gradients and `image("a.png")` that `background` takes. A raw CSS text such as `"url(a.png)"` or `"linear-gradient(...)"` is E018.
 - A `"""` string holding `${{` now interpolates; write `$${{` to keep the characters. No such string existed in the repository.

@@ -20,6 +20,10 @@ When one state changes several properties, write the state name with a colon and
 
 {{example.dsl-state-blocks}}
 
+## Group and peer states {#group-peer}
+
+To style a child when its parent is hovered, write `group = true` on the parent and put `group` in front of the state on the child: `group hover scale = 1.1`, `group focus visible opacity = 1`, or a block such as `group hover:`. The rule is `.marker:hover .child`, where the marker is a class the compiler adds to the parent, so two uses of one component never share it. A sibling that comes after an element with `peer = true` can write `peer checked background = "#4ecde2"` or `peer focus visible outline = 2, "solid", "#4ecde2"`, which becomes `.marker:checked ~ .sibling`. The value must be fixed text, not a variable or a condition.
+
 ## Smooth changes {#transition}
 
 `transition = 300ms, "ease out"` makes every animatable property take 300 milliseconds to change. `transition properties = "background", "scale"` limits it to some. Easing is `linear`, `ease`, `ease in`, `ease out` or `ease in out`. The reference marks which properties animate.

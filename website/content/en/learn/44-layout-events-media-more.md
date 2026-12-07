@@ -54,7 +54,7 @@ A `track` element inside an audio or video element holds captions in the WebVTT 
 
 ## Animation events {#animation}
 
-A CSS animation moves an element by itself, and four events tell what stage it is at. The page language does not write keyframe animations yet, so the example here uses a transition: a change of style moves the element from one state to the other, and the transition events tell what stage it is at. `transition start` fires when the change begins to move, `transition end` when it arrives, and `transition cancel` when it is interrupted, for instance when the pointer leaves before the ball has arrived. Hover the ball to start it and move away quickly to see the cancel event.
+A CSS animation moves an element by itself, and four events tell what stage it is at. The page language writes one with `animation Name:` and `play = Name`, shown in the lesson on style and motion. The example here uses a transition: a change of style moves the element from one state to the other, and the transition events tell what stage it is at. `transition start` fires when the change begins to move, `transition end` when it arrives, and `transition cancel` when it is interrupted, for instance when the pointer leaves before the ball has arrived. Hover the ball to start it and move away quickly to see the cancel event.
 
 The end handler removes the class, which lets the button start it again. That is the usual job of `animation end`. An animation that never ends (`infinite`) never fires it.
 

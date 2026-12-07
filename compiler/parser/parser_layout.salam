@@ -11,13 +11,13 @@ mut g_layout_if_rejected := false
 mut g_layout_element_depth := 0
 
 k_state_en := [
-    "hover", "focus within", "focus", "active", "disabled", "checked", "invalid", "placeholder",
-    "selection"
+    "hover", "focus within", "focus visible", "focus", "active", "disabled", "checked", "invalid",
+    "placeholder", "selection"
 ]
 
 k_state_fa := [
-    "اشاره", "تمرکز درون", "تمرکز", "فشردن", "غیرفعال", "تیک\xE2\x80\x8Cخورده", "نامعتبر",
-    "جای\xE2\x80\x8Cنوشته", "گزینش"
+    "اشاره", "تمرکز درون", "تمرکز آشکار", "تمرکز", "فشردن", "غیرفعال", "تیک\xE2\x80\x8Cخورده",
+    "نامعتبر", "جای\xE2\x80\x8Cنوشته", "گزینش"
 ]
 
 func layout_body(p &: Ps, a &: at.Ast, parent: int):
@@ -44,20 +44,59 @@ func state_loose(name: str): str:
     ret str.Replace(t, "-", "")
 end
 
-func state_block_name(name: str): str:
-    key := state_loose(name)
+func state_plain_name(key: str, fa: bool): str:
     repeat len(k_state_en) in i:
-        if str.Equals(key, state_loose(k_state_en[i])):
+        if not fa and str.Equals(key, state_loose(k_state_en[i])):
             ret k_state_en[i]
         end
-        if str.Equals(key, state_loose(k_state_fa[i])):
+        if fa and str.Equals(key, state_loose(k_state_fa[i])):
             ret k_state_fa[i]
         end
     end
     ret ""
 end
 
+// "group hover" or "peer checked": a relation word followed by a state of the
+// same language, but not placeholder or selection.
+func state_rel_block_name(key: str): str:
+    words := ["group", "peer", "همتا", "گروه"]
+    repeat len(words) in w:
+        loose := state_loose(words[w])
+        if str.Len(key) > str.Len(loose) and str.StartsWith(key, loose):
+            fa := w >= 2
+            canon := state_plain_name(str.Substr(key, str.Len(loose), str.Len(key) - str.Len(loose)), fa)
+            if str.Len(canon) > 0 and not str.Equals(canon, "placeholder") and
+                not str.Equals(canon, k_state_fa[8]) and not str.Equals(canon, "selection") and
+                not str.Equals(canon, k_state_fa[9]):
+                ret words[w] + " " + canon
+            end
+        end
+    end
+    ret ""
+end
+
+func state_block_name(name: str): str:
+    key := state_loose(name)
+    mut plain := state_plain_name(key, false)
+    if str.Len(plain) > 0:
+        ret plain
+    end
+    plain = state_plain_name(key, true)
+    if str.Len(plain) > 0:
+        ret plain
+    end
+    ret state_rel_block_name(key)
+end
+
 func state_has_prefix(name: str): bool:
+    each rw in ["group", "peer", "همتا", "گروه"]:
+        if str.Len(name) > str.Len(rw) + 1 and str.StartsWith(name, rw):
+            rsep := byte_at(name, str.Len(rw))
+            if rsep == 95 or rsep == 32 or rsep == 45:
+                ret true
+            end
+        end
+    end
     repeat len(k_state_en) in i:
         mut w := k_state_en[i]
         repeat 2:
@@ -151,8 +190,9 @@ end
 
 func if_state_strip(name: str): str:
     prefixes := [
-        "hover", "focus within", "focus", "active", "disabled", "checked", "invalid", "placeholder",
-        "selection", "اشاره", "تمرکز درون", "تمرکز", "فشردن", "غیرفعال", "نامعتبر", "گزینش"
+        "hover", "focus within", "focus visible", "focus", "active", "disabled", "checked",
+        "invalid", "placeholder", "selection", "اشاره", "تمرکز درون", "تمرکز آشکار", "تمرکز",
+        "فشردن", "غیرفعال", "نامعتبر", "گزینش"
     ]
     key := ifs_key(name)
     repeat len(prefixes) in i:
@@ -560,6 +600,8 @@ func layout_body_loop(p &: Ps, a &: at.Ast, parent: int, stop_else: bool):
             end
         else p_at(p, tok.TK_LAYOUT_ATTR_NAME):
             at.AddChild(a, parent, layout_attribute(p, a))
+        else p_at(p, tok.TK_KW_ON):
+            at.AddChild(a, parent, layout_hook(p, a))
         else p_at(p, tok.TK_KW_MUT) or layout_decl_ahead(p):
             vd := parse_var_decl(p, a)
             env_reserved_node(p, a, vd)
@@ -578,6 +620,34 @@ func layout_body_loop(p &: Ps, a &: at.Ast, parent: int, stop_else: bool):
             break
         end
     end
+end
+
+// layout_hook reads a component hook: the event in name ("mount",
+// "unmount" or "change"), the names a change hook watches as identifiers in
+// list, and the body as a lambda without parameters in a.
+func layout_hook(p &: Ps, a &: at.Ast): int:
+    n := p_mk(p, a, at.AST_LAYOUT_HOOK)
+    at.SetName(a, n, tok.HookEvent(p_peek(p).lexeme))
+    p_advance(p)
+    until not p_at(p, tok.TK_COLON) and not p_at_eof(p) and not p_at(p, tok.TK_STMT_END):
+        id := p_mk(p, a, at.AST_IDENTIFIER)
+        nm := p_munch_name(p)
+        if nm.Len() == 0:
+            break
+        end
+        at.SetName(a, id, nm)
+        p_fin(p, a, id)
+        at.AddChild(a, n, id)
+        if not p_match(p, tok.TK_COMMA):
+            break
+        end
+    end
+    lam := p_mk(p, a, at.AST_LAMBDA)
+    ps_set_a(a, lam, parse_block(p, a))
+    p_fin(p, a, lam)
+    ps_set_a(a, n, lam)
+    p_fin(p, a, n)
+    ret n
 end
 
 func layout_if_tail(p &: Ps, a &: at.Ast, n: int):
@@ -759,6 +829,25 @@ func component_empty_parens(p &: Ps, open: tok.Token, word: str, head: str, name
         )
     )
     p.had_error = true
+end
+
+// parse_animation reads `animation Name:` and its frames (`at 0%:`,
+// `from:`, `to:`, each a block of style attributes) into a LayoutAnimation
+// node: the name, and the frames as layout elements in a block in a.
+func parse_animation(p &: Ps, a &: at.Ast): int:
+    p_rule(p, "animation")
+    n := p_mk(p, a, at.AST_LAYOUT_ANIMATION)
+    p_advance(p)
+    at.SetName(a, n, parse_decl_name(p))
+    p_expect(p, tok.TK_COLON, "':' after the animation name")
+    p_skip_terminators(p)
+    body := p_mk(p, a, at.AST_BLOCK)
+    layout_body(p, a, body)
+    p_expect(p, tok.TK_KW_END, "'end' to close the animation")
+    p_fin(p, a, body)
+    ps_set_a(a, n, body)
+    p_fin(p, a, n)
+    ret n
 end
 
 func parse_component(p &: Ps, a &: at.Ast): int:

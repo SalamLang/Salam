@@ -795,6 +795,131 @@ func js_string_literal(s: str): str:
     ret "\"" + s + "\""
 end
 
+func js_runtime_gate(text: str, mark: str, keep: bool): str:
+    mut out := str.NewBuilder()
+    defer str.BufFree(out)
+    mut off := false
+    lines := str.Split(text, "\n")
+    defer lines.Free()
+    each line in lines:
+        if str.Equals(line, "//<" + mark):
+            off = not keep
+        else str.Equals(line, "//>" + mark):
+            off = false
+        else not off:
+            str.BufAppend(out, line)
+            str.BufAppend(out, "\n")
+        end
+    end
+    ret str.BufStr(out)
+end
+
+func js_runtime_name(line: str): str:
+    mut from := 0
+    if str.StartsWith(line, "function "):
+        from = 9
+    else str.StartsWith(line, "var __salam_") and (
+        str.EndsWith(line, "= {};") or str.EndsWith(line, "= [];") or str.EndsWith(
+            line, "= false;"
+        ) or str.EndsWith(line, "= null;") or str.EndsWith(line, "= 0;") or str.EndsWith(
+            line, "= -1;"
+        ) or str.EndsWith(line, "= \"\";") or str.EndsWith(line, "= new Map();")
+    ):
+        from = 4
+    else:
+        ret ""
+    end
+    mut stop := from
+    until stop < str.Len(line) and js_word_byte(byte_at(line, stop)):
+        stop++
+    end
+    ret str.Substr(line, from, stop - from)
+end
+
+func js_braces_close(line: str): bool:
+    mut depth := 0
+    mut seen := false
+    repeat str.Len(line) in i:
+        c := byte_at(line, i)
+        if c == 123:
+            depth++
+            seen = true
+        else c == 125:
+            depth--
+        end
+    end
+    ret seen and depth == 0 and str.EndsWith(line, "}")
+end
+
+func js_shake_runtime(runtime: str, page: str): str:
+    rows := js_refs(page, "salamWsRow") or js_refs(page, "salamWsRowIn") or js_refs(
+        page, "salamWsRowOut"
+    )
+    gated := js_runtime_gate(runtime, "rows", rows)
+    text := js_runtime_gate(gated, "calls", str.Contains(page, "__salam_call_"))
+    lines := str.Split(text, "\n")
+    defer lines.Free()
+    mut names := Vector {} as Vector<str>
+    defer names.Free()
+    mut texts := Vector {} as Vector<str>
+    defer texts.Free()
+    mut used := Vector {} as Vector<int>
+    defer used.Free()
+    mut order := Vector {} as Vector<int>
+    defer order.Free()
+    mut plain := Vector {} as Vector<str>
+    defer plain.Free()
+    mut roots := str.NewBuilder()
+    defer str.BufFree(roots)
+    str.BufAppend(roots, page)
+    str.BufAppend(roots, "\n")
+    mut i := 0
+    until i < lines.Len():
+        line := lines.Get(i)
+        name := js_runtime_name(line)
+        mut last := i
+        if str.Len(name) > 0 and str.StartsWith(line, "function ") and not js_braces_close(line):
+            until last < lines.Len() and not str.Equals(lines.Get(last), "}"):
+                last++
+            end
+        end
+        if str.Len(name) == 0 or last >= lines.Len():
+            order.Push(-1 - plain.Len())
+            plain.Push(line)
+            str.BufAppend(roots, line)
+            str.BufAppend(roots, "\n")
+            i++
+            continue
+        end
+        mut body := str.NewBuilder()
+        mut k := i
+        until k <= last:
+            str.BufAppend(body, lines.Get(k))
+            str.BufAppend(body, "\n")
+            k++
+        end
+        order.Push(names.Len())
+        names.Push(name)
+        texts.Push(str.BufStr(body))
+        used.Push(0)
+        str.BufFree(body)
+        i = last + 1
+    end
+    all_roots := str.BufStr(roots)
+    js_mark_used(all_roots, names, texts, used)
+    mut out := str.NewBuilder()
+    defer str.BufFree(out)
+    each at_index in order:
+        if at_index < 0:
+            str.BufAppend(out, plain.Get(-1 - at_index))
+            str.BufAppend(out, "\n")
+        else used.Get(at_index) != 0:
+            str.BufAppend(out, texts.Get(at_index))
+        end
+    end
+    ret str.BufStr(out)
+end
+
 func js_take_runtime(js &: str.StringBuilder, text: str, minify_ws: bool):
     if minify_ws:
         small := mn.Js(text)
@@ -925,18 +1050,16 @@ func collect_event_js(
         str.BufAppend(js, out.fn_texts.Get(fi2))
         str.BufAppendChar(js, minify_ws ? 32 : 10)
     end
+    mut runtime := str.NewBuilder()
+    defer str.BufFree(runtime)
     if lo.WebStateCount() > 0:
-        mut crt := lo.WebStateCacheRuntime()
-        if minify_ws:
-            crt = mn.Js(crt)
-        end
-        str.BufAppend(js, crt)
-        str.BufAppendChar(js, minify_ws ? 32 : 10)
+        str.BufAppend(runtime, lo.WebStateCacheRuntime())
+        str.BufAppendChar(runtime, 10)
     end
     if lo.RoutesActive():
         rrt := lo.RouteRuntime(jg.Ident("__salam_route_set"), jg.Ident("__salam_route_check"))
-        js_take_runtime(js, rrt, minify_ws)
-        str.BufAppendChar(js, minify_ws ? 32 : 10)
+        str.BufAppend(runtime, rrt)
+        str.BufAppendChar(runtime, 10)
     end
     wcount := lo.WebStateCount()
     if wcount > 0:
@@ -957,11 +1080,23 @@ func collect_event_js(
             )
         end
         wrt := lo.WebStateRuntime(wviews, winits, whooks)
-        js_take_runtime(js, wrt, minify_ws)
-        str.BufAppendChar(js, minify_ws ? 32 : 10)
+        str.BufAppend(runtime, wrt)
+        str.BufAppendChar(runtime, 10)
         wviews.Free()
         winits.Free()
         whooks.Free()
+    end
+    mut rt := str.BufStr(runtime)
+    if str.Len(rt) > 0:
+        page_text := str.BufStr(js)
+        lo.PruneNote(page_text)
+        if minify_ws and not lo.LazyActive():
+            rt = js_shake_runtime(rt, page_text)
+        end
+        js_take_runtime(js, rt, minify_ws)
+        str.BufAppendChar(js, minify_ws ? 32 : 10)
+    else:
+        lo.PruneNote(page_code)
     end
     mut exposed := Vector {} as Vector<str>
     defer exposed.Free()

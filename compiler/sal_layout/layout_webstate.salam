@@ -57,6 +57,8 @@ struct WsCtx:
     pub rm_dyn: Vector<str> = Vector {}
     pub rm_cur: Vector<str> = Vector {}
     pub rm_pm: Vector<int> = Vector {}
+    pub path: str = ""
+    pub made: Vector<int> = Vector {}
 end
 
 func ws_free(c &: WsCtx):
@@ -70,6 +72,7 @@ func ws_free(c &: WsCtx):
     c.multi.Free()
     c.wsd_inst.Free()
     c.wsd_n.Free()
+    c.made.Free()
 end
 
 func ws_name(n: int): str:
@@ -501,6 +504,9 @@ func ws_split_each(a &: at.Ast, nid: int, holder: int): int:
         ret nid
     end
     n := at.Get(a, nid)
+    if lo_is_rec(a, nid):
+        ret nid
+    end
     if ln_rx_is_comp(a, nid):
         idx := ws_mark_index(nid)
         if ws_kind(idx) == WS_MULTI:
@@ -601,6 +607,9 @@ func ws_has_multi(a &: at.Ast, nid: int): bool:
     if nid == 0:
         ret false
     end
+    if lo_is_rec(a, nid):
+        ret true
+    end
     if ln_rx_is_comp(a, nid):
         ret ws_kind(ws_mark_index(nid)) == WS_MULTI
     end
@@ -621,6 +630,14 @@ func ws_deps_in(r &: LnReact, lw &: LoLower, a &: at.Ast, nid: int, out &: Vecto
         ret
     end
     n := at.Get(a, nid)
+    if lo_is_rec(a, nid):
+        each value in n.list:
+            ln_rx_scan(r, a, value, out)
+        end
+        ln_rx_scan(r, a, n.d, out)
+        ws_deps_in(r, lw, a, n.b, out)
+        ret
+    end
     if n.kind == at.AST_LAYOUT_ATTR:
         if n.a != 0:
             ln_rx_markers(r, lw, a, val_str(a, n.a), out)
@@ -695,6 +712,14 @@ func ws_ws_deps_in(lw &: LoLower, a &: at.Ast, nid: int, out &: Vector<int>):
         ret
     end
     n := at.Get(a, nid)
+    if lo_is_rec(a, nid):
+        each value in n.list:
+            ws_ws_scan(a, value, out)
+        end
+        ws_ws_scan(a, n.d, out)
+        ws_ws_deps_in(lw, a, n.b, out)
+        ret
+    end
     if n.kind == at.AST_LAYOUT_ATTR:
         if n.a != 0:
             ws_ws_markers(lw, a, val_str(a, n.a), out)
@@ -808,6 +833,12 @@ func ws_row_key(lw &: LoLower, a &: at.Ast, body: int): int:
             key := ws_key_attr(lw, a, cid)
             if key != 0:
                 ret key
+            end
+            continue
+        end
+        if k == at.AST_IF and lo_is_rec(a, cid):
+            if at.Get(a, cid).d != 0:
+                ret at.Get(a, cid).d
             end
             continue
         end
@@ -1085,9 +1116,8 @@ func ws_stores(lw &: LoLower, a &: at.Ast, nm: LnNames, inst: int, tn: str, rend
     ret s
 end
 
-func ws_enter(lw &: LoLower, wc &: WsCtx, a &: at.Ast, nm: LnNames, inst: int): str:
-    is := co.U64Toa(inst as u64)
-    mut parts := ""
+func ws_path(lw &: LoLower, wc &: WsCtx, a &: at.Ast): str:
+    mut parts := wc.path
     each mi in wc.multi:
         if str.Len(parts) > 0:
             parts += " + \"/\" + "
@@ -1110,6 +1140,51 @@ func ws_enter(lw &: LoLower, wc &: WsCtx, a &: at.Ast, nm: LnNames, inst: int): 
     if str.Len(parts) == 0:
         parts = "\"\""
     end
+    ret parts
+end
+
+func ws_rec_call(lw &: LoLower, wc &: WsCtx, a &: at.Ast, nm: LnNames, node: int): str:
+    n := at.Get(a, node)
+    t := n.value_int as int
+    ws_rm_off(wc)
+    g_lo_rec_serial++
+    serial := co.U64Toa(g_lo_rec_serial as u64)
+    mut s := ""
+    each mi in wc.multi:
+        ms := co.U64Toa(mi as u64)
+        s += "__salam_at_" + serial + "_" + ms + " := salamWsCur(" + ms + ")\n"
+    end
+    mut args := ""
+    each value in n.list:
+        args += ws_slot(lw, at.Clone(a, value)) + ", "
+    end
+    path := ws_path(lw, wc, a) + " + \"/" + co.U64Toa(node as u64) + "\""
+    mut depth := "__salam_depth + 1"
+    mut left := "__salam_left"
+    if str.Len(wc.path) == 0:
+        depth = "1"
+        left = "__salam_left_" + serial
+        s += nm.kw_mut + " " + left + " := " + K_LO_REC_USES + "\n"
+    end
+    mut call := lo_rec_func_name(t) + "(" + args + path + ", " + depth + ", " + left + ")"
+    if n.d != 0:
+        call = "salamWsKeyed(" + call + ", \"\" + " + ws_slot(lw, at.Clone(a, n.d)) + ")"
+    end
+    if g_lo_ssr:
+        s += "__salam_h = salamWsJoin(__salam_h, " + call + ")\n"
+    else:
+        s += "__salam_h += " + call + "\n"
+    end
+    each mi2 in wc.multi:
+        ms2 := co.U64Toa(mi2 as u64)
+        s += "salamWsAt(" + ms2 + ", __salam_at_" + serial + "_" + ms2 + ")\n"
+    end
+    ret s
+end
+
+func ws_enter(lw &: LoLower, wc &: WsCtx, a &: at.Ast, nm: LnNames, inst: int): str:
+    is := co.U64Toa(inst as u64)
+    parts := ws_path(lw, wc, a)
     tn := "__salam_t_" + is
     mut s := "salamWsSlot(" + is + ", " + parts + ")\n"
     s += tn + " := salamWsCur(" + is + ")\n"
@@ -1365,6 +1440,13 @@ func ws_view_source(
     wc.rm_dyn.Clear()
     wc.rm_cur.Clear()
     wc.rm_pm.Clear()
+    wc.path = ""
+    mut open_nodes := Vector {} as Vector<int>
+    mut open_body := Vector {} as Vector<str>
+    mut open_path := Vector {} as Vector<str>
+    mut open_ctl := Vector {} as Vector<Vector<int>>
+    mut open_rm := Vector {} as Vector<int>
+    mut funcs := ""
     mut body := "mut __salam_h := \"\"\n"
     if ws_kind(i) == WS_SINGLE or ws_kind(i) == WS_REGION:
         repeat g_lo_ws_inst.Len() in rn:
@@ -1554,6 +1636,33 @@ func ws_view_source(
             if wc.multi.Len() > 0:
                 _m := wc.multi.Pop()
             end
+        else str.Equals(tag, "recin"):
+            ws_rm_off(wc)
+            open_nodes.Push(num)
+            open_body.Push(body)
+            open_path.Push(wc.path)
+            open_ctl.Push(wc.ctl)
+            open_rm.Push(wc.rm_at.Len())
+            wc.ctl = Vector {} as Vector<int>
+            wc.path = "__salam_path"
+            body = "mut __salam_h := \"\"\n"
+        else str.Equals(tag, "recout") and open_nodes.Len() > 0:
+            node := open_nodes.Pop()
+            t := at.Get(a, node).value_int as int
+            if not lo_rec_made(wc.made, t):
+                wc.made.Push(t)
+                funcs += "func " + lo_rec_func_name(t) + "(" + lo_rec_signature(a, t, nm.t_int) +
+                    "__salam_path: " + nm.t_str + ", __salam_depth: " + nm.t_int +
+                    ", __salam_left &: " + nm.t_int + "): " + nm.t_str + ":\n" +
+                    lo_rec_guard(t, "salamWsDeep") + body + "ret __salam_h\nend\n\n"
+            end
+            body = open_body.Pop()
+            wc.path = open_path.Pop()
+            wc.ctl = open_ctl.Pop()
+            _r := open_rm.Pop()
+            body += ws_rec_call(lw, wc, a, nm, node)
+        else str.Equals(tag, "rec"):
+            body += ws_rec_call(lw, wc, a, nm, num)
         end
         p = after
         start = after
@@ -1565,7 +1674,12 @@ func ws_view_source(
     if start < n:
         body += ws_text(wc, chunks, str.Substr(doc, start, n - start))
     end
-    ret "func __salam_view_" + co.U64Toa(i as u64) + "(): " + nm.t_str + ":\n" + body +
+    open_nodes.Free()
+    open_body.Free()
+    open_path.Free()
+    open_ctl.Free()
+    open_rm.Free()
+    ret funcs + "func __salam_view_" + co.U64Toa(i as u64) + "(): " + nm.t_str + ":\n" + body +
         "ret __salam_h\nend\n\n"
 end
 
@@ -1702,6 +1816,11 @@ func ws_header(lw &: LoLower, a &: at.Ast, nm: LnNames, count: int, wu: WsUse): 
             t += "    func salamWsCur(__salam_i: " + nm.t_int + "): " + nm.t_int + "\n"
             t += "    func salamWsSlot(__salam_i: " + nm.t_int + ", __salam_k: " + s + ")\n"
             t += "    func salamWsFresh(): " + nm.t_bool + "\n"
+        end
+        if g_lo_rec_web:
+            t += "    func salamWsAt(__salam_i: " + nm.t_int + ", __salam_s: " + nm.t_int + ")\n"
+            t += "    func salamWsKeyed(__salam_s: " + s + ", __salam_k: " + s + "): " + s + "\n"
+            t += "    func salamWsDeep(__salam_s: " + s + ")\n"
         end
         if ws_has_bound(a):
             t += "    func salamWsStale(__salam_i: " + nm.t_int + ", __salam_n: " + nm.t_int +
@@ -2150,6 +2269,7 @@ pub func PrepareWebState(log: lg.Logger, pack: lp.Langpack, a &: at.Ast, prog: i
             ws_zero_global(a, cid)
             gvars.Push(cid)
         else cn.kind == at.AST_FUNC_DEF and cn.a != 0:
+            lo_rec_fix_params(a, cid)
             fbody := lo_splice(lw, a, cn.a, chunks, lb)
             mut fn := at.Get(a, cid)
             fn.a = fbody
@@ -2272,6 +2392,7 @@ pub func WebStateRuntime(views: Vector<str>, inits: Vector<str>, hooks: Vector<s
     if g_lo_ws_std:
         s += StyleRuntimeJs()
     end
+    s += lo_rec_runtime_js()
     // Component hooks (`on mount:`, `on unmount:`, `on change ...:`) run from
     // ws_hook_js. window.__salam_lifecycle = { mount, update, unmount, cleanup }
     // stays as an optional host integration per region.

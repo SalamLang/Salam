@@ -239,7 +239,8 @@ matched only against the lines the page adds to the empty page's output, so
 the base style sheet cannot satisfy it; `// EXPECT-BASE:` (Persian `انتظار پایه`)
 checks the whole output, for defaults such as `<html lang="en" dir="ltr">`. Tests
 build with `--no-minify`; a `// MINIFIED` line builds the page minified and pruned,
-the way a normal build does. A failure test is
+the way a normal build does. A minified page has no empty page to compare with,
+so such a test uses `// EXPECT-BASE:` and `// EXPECT-NOT:` only. A failure test is
 `// EXPECT: E0xx` plus `// EXPECT-MSG:`. A `.salam` file left directly in
 `tests/{en,fa}/layout/` belongs to no subdirectory and so would never run;
 the runner reports that as a failure rather than skipping it. Run the lot, or

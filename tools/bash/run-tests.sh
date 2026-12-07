@@ -711,7 +711,9 @@ run_worker() {
             lfirst=""
             if [ -f "$html" ]; then
                 novel="$html.novel"
-                if [ -f "$WORK/page_empty_$lang.html" ]; then
+                if [ -z "$pmin" ]; then
+                    : >"$novel"
+                elif [ -f "$WORK/page_empty_$lang.html" ]; then
                     grep -vxFf "$WORK/page_empty_$lang.html" "$html" >"$novel"
                 else
                     : >"$novel"

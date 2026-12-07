@@ -155,6 +155,9 @@ request scoped free list that `PageEnd` empties: they are valid for the request
 only, so clone one that must outlive it. A function call endpoint frees the raw
 argument text, and a `str` argument unless the server function keeps or returns
 it. `ssrpage.PageDrop` frees a non empty string and ignores literals.
+When a later argument is missing or has the wrong type, the request is
+rejected and the arguments decoded before it are freed first. An empty string
+made by the JSON decoder is still left behind, one byte for each.
 
 A component variable that holds a server function result
 (`post := Article(slug) as Article`) is evaluated once per component instance

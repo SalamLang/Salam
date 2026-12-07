@@ -408,17 +408,28 @@ func jsg_copy_expr(g &: Jg, s &: sm.Sema, ts: str, expr: str, depth: int): str:
         if not jsg_needs_copy(s, ets):
             ret "(" + expr + ").slice()"
         end
-        ev := jsg_fresh(g, "__e")
-        ret "(" + expr + ").map((" + ev + ") => " + jsg_copy_expr(g, s, ets, ev, depth + 1) + ")"
+        ret "(" + expr + ").map((e) => " + jsg_copy_expr(g, s, ets, "e", depth + 1) + ")"
     end
     if not jsg_is_value_struct_ts(s, ts):
         ret expr
     end
+    ret jsg_copy_helper(g, s, ts, depth) + "(" + expr + ")"
+end
+
+func jsg_text_hash(text: str): u64:
+    mut h := 5381 as u64
+    repeat str.Len(text) in i:
+        h = (h * (131 as u64) + (byte_at(text, i) as u64)) % (2147483647 as u64)
+    end
+    ret h
+end
+
+func jsg_copy_helper(g &: Jg, s &: sm.Sema, ts: str, depth: int): str:
     mut sname := ""
     ssym := cg_struct_of(s, ts, sname)
-    ov := jsg_fresh(g, "__o")
     mut b := str.NewBuilder()
-    str.BufAppend(b, "((" + ov + ") => ({ ")
+    defer str.BufFree(b)
+    str.BufAppend(b, g.compact ? "(o){return{" : "(o) {\n    return { ")
     msc := sm.ScopeAt(s, sm.SymAt(s, ssym).members)
     mut first := true
     repeat msc.symbols.Len() in i:
@@ -427,17 +438,24 @@ func jsg_copy_expr(g &: Jg, s &: sm.Sema, ts: str, expr: str, depth: int): str:
             continue
         end
         if not first:
-            str.BufAppend(b, ", ")
+            str.BufAppend(b, g.compact ? "," : ", ")
         end
         first = false
         fname := cg_cident(f.name)
         fts := sm.ToString(s, f.ty)
-        str.BufAppend(b, fname + ": " + jsg_copy_expr(g, s, fts, ov + "." + fname, depth + 1))
+        str.BufAppend(b, fname + (g.compact ? ":" : ": ") + jsg_copy_expr(g, s, fts, "o." + fname, depth + 1))
     end
-    str.BufAppend(b, " }))(" + expr + ")")
-    r := str.BufStr(b)
-    str.BufFree(b)
-    ret r
+    str.BufAppend(b, g.compact ? "};}" : " };\n}\n")
+    body := str.BufStr(b)
+    name := "__salc_" + cg_cident(sname) + "_" + co.U64Toa(jsg_text_hash(body))
+    each known in g.copy_names:
+        if str.Equals(known, name):
+            ret name
+        end
+    end
+    g.copy_names.Push(name)
+    g.copy_texts.Push("function " + name + body)
+    ret name
 end
 
 func jsg_is_fresh_value(a &: at.Ast, id: int): bool:

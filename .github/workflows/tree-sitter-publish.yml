@@ -1,0 +1,111 @@
+---
+name: 🧩 Extensions - Publish Zed grammar
+
+on:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  generate:
+    if: github.repository == 'SalamLang/Salam' && github.ref == 'refs/heads/main'
+    name: Generate and test the grammar
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Select the latest stable release for manual runs
+        if: github.event_name == 'workflow_dispatch'
+        id: release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          tag=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "ref=refs/tags/$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout the release source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.release.outputs.ref || github.sha }}
+          persist-credentials: false
+
+      - name: Build and stage the standalone grammar
+        run: |
+          set -eu
+          cli="$RUNNER_TEMP/tree-sitter"
+          curl -fsSL --retry 3 -o "$cli.gz" \
+            https://github.com/tree-sitter/tree-sitter/releases/download/v0.24.7/tree-sitter-linux-x64.gz
+          echo "628fa0e1c4d78b5d4f7de64b6ab42fc050e3bee14cb92a076beb82d762d76d69  $cli.gz" | sha256sum -c -
+          gunzip "$cli.gz"
+          chmod +x "$cli"
+
+          grammar=extensions/tree-sitter-salam
+          TREE_SITTER="$cli" sh "$grammar/build.sh"
+          abi=$(awk '$1 == "#define" && $2 == "LANGUAGE_VERSION" { print $3 }' "$grammar/src/parser.c")
+          test "$abi" = 14
+
+          stage="$RUNNER_TEMP/grammar"
+          mkdir "$stage"
+          cp -R "$grammar"/{LICENSE,grammar.js,keywords.json,queries,src,test,tree-sitter.json} "$stage/"
+          "$cli" build -o "$RUNNER_TEMP/salam.so" "$stage"
+          {
+            printf 'source_commit=%s\n' "$(git rev-parse HEAD)"
+            printf 'salam_version=%s\n' "$(cat VERSION)"
+            printf 'tree_sitter_cli=%s\n' "$("$cli" --version)"
+            printf 'parser_abi=%s\n' "$abi"
+          } > "$stage/PROVENANCE"
+
+      - name: Upload the tested grammar
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: zed-grammar
+          path: ${{ runner.temp }}/grammar
+          if-no-files-found: error
+          overwrite: true
+
+  publish:
+    needs: generate
+    name: Publish to zed-grammar
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download the tested grammar
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: zed-grammar
+          path: ${{ runner.temp }}/grammar
+
+      - name: Append the grammar snapshot
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/grammar"
+          source_commit=$(sed -n 's/^source_commit=//p' PROVENANCE)
+          subject="Publish Salam grammar from $source_commit"
+          branch=refs/heads/zed-grammar
+
+          git init -q
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          parents=()
+          existing=$(git ls-remote origin "$branch")
+          if [ -n "$existing" ]; then
+            git fetch --no-tags origin "$branch"
+            if git log --format=%s FETCH_HEAD | grep -Fx "$subject" >/dev/null; then
+              echo "Grammar from $source_commit is already published." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            parents=(-p FETCH_HEAD)
+          fi
+
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add --all
+          snapshot=$(git commit-tree "$(git write-tree)" "${parents[@]}" -m "$subject")
+          # A concurrent update must fail the push and preserve both histories.
+          git -c credential.helper= -c 'credential.helper=!gh auth git-credential' \
+            push origin "$snapshot:$branch"
+          printf 'Published grammar snapshot %s from Salam %s.\n' "$snapshot" "$source_commit" >> "$GITHUB_STEP_SUMMARY"

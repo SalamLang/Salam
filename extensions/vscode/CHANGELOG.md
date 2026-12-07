@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.7.5
+
 - `Salam: Run File` compiles and runs the program (`salam run`) by default instead of interpreting it. With Salam 0.7.4 that is the native code generator.
 - New setting `salam.run.backend` (`auto`, `native`, `llvm`, `c`, `vm`, `tree`). `salam.run.command` is deprecated and its value `exec` still selects the interpreter.
 - `salam exec` was removed from the compiler. `Salam: Run with Interpreter` now runs `salam run --backend=vm` and needs Salam 0.7.4 or newer.

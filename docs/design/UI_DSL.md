@@ -79,6 +79,14 @@ validation is identical.
 | string                       | `"red"`, `"8, 16"`, `"#fff"`              | parsed with this same syntax; never CSS     |
 | any Salam expression         | `width = w`, `gap = n * 2`, `color = c`   | static values are checked at compile time; dynamic ones at run time |
 
+The arguments of a call may be runtime values as well (a parameter or a state
+variable), as in `linear(180, tint, white)`, `repeat(cols, 1fr)` and
+`fr(cols)`; the finished text is checked when it is applied. Length arithmetic
+keeps its units with a runtime value too: `100% - gap` becomes `100% - 20px`.
+A part that is multiplied or divided is computed as one number, with the number
+type of its operands, so `100% / 3` there is `33%`. When it mixes units, as in
+`(100% - gap) / 2`, the factor applies to each term.
+
 `#` followed by 3, 4, 6 or 8 hex digits is a colour literal anywhere in
 Salam (its type outside page attributes is `str`, holding the same text).
 `%` directly after a number literal, followed by something that cannot start
@@ -566,7 +574,12 @@ because inference cannot express them; none is implemented until decided.
    component, and `on change name, other:` for an effect that names its
    inputs, written like the existing `on saved` event handlers. Cleanup is
    the returned lambda of the block. The alternative is attributes
-   (`mount = ...`) on the first element.
+   (`mount = ...`) on the first element. Decided: the blocks, with the
+   Persian `هنگام ورود:`, `هنگام خروج:` and `هنگام تغییر الف، ب:`. They run
+   in web builds (`ws_hook_js` in the runtime); the native toolkit and
+   static pages report E294 until they implement them, and SSR leaves them
+   out. A change hook compares the text of its values, so it watches
+   scalars.
 3. **Async values.** `load(func)` returning a value with `.loading`, `.error`,
    `.ready`, `.value`, and `every(ms, func)` / `after(ms, func)` timers owned
    by the instance. All are ordinary std functions; only the owner link

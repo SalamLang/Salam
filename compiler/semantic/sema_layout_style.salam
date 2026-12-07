@@ -40,6 +40,12 @@ pub const STYLE_STATE_PLACEHOLDER := 8
 
 pub const STYLE_STATE_SELECTION := 9
 
+pub const STYLE_STATE_FOCUS_VISIBLE := 10
+
+pub const STYLE_REL_NONE := 0
+pub const STYLE_REL_GROUP := 1
+pub const STYLE_REL_PEER := 2
+
 mut g_style_attr_ast := Vector {} as Vector<int>
 
 mut g_style_attr_node := Vector {} as Vector<int>
@@ -52,6 +58,7 @@ mut g_style_attr_css := Vector {} as Vector<str>
 
 mut g_style_quote_strs := false
 mut g_style_prefix_fa := false
+mut g_style_rel := 0
 mut g_style_quote_prop := -1
 
 mut g_style_src_path := ""
@@ -70,6 +77,7 @@ pub struct StyleAttr:
     pub ok: bool = false
     pub prop: int = 0
     pub state: int = STYLE_STATE_BASE
+    pub rel: int = 0
     pub is_static: bool = false
     pub value: style.Value = style.Value {}
     pub expr: int = 0
@@ -113,6 +121,7 @@ func style_state_words(fa: bool): Vector<str>:
     if fa:
         out.Push("اشاره")
         out.Push("تمرکز درون")
+        out.Push("تمرکز آشکار")
         out.Push("تمرکز")
         out.Push("فشردن")
         out.Push("غیرفعال")
@@ -123,6 +132,7 @@ func style_state_words(fa: bool): Vector<str>:
     else:
         out.Push("hover")
         out.Push("focus within")
+        out.Push("focus visible")
         out.Push("focus")
         out.Push("active")
         out.Push("disabled")
@@ -134,19 +144,65 @@ func style_state_words(fa: bool): Vector<str>:
     ret out
 end
 
+// "group hover x" or "peer checked x": the relation word and the state that
+// follows it, written in one language. Returns the relation (0 when the name
+// has none), and the rest after the relation word.
+func style_rel_prefix(name: str, rest &: str): int:
+    mut rel := STYLE_REL_NONE
+    mut skip := 0
+    mut fa := false
+    each w in ["group", "peer", "گروه", "همتا"]:
+        if skip > 0:
+            continue
+        end
+        k := style_state_word(name, w)
+        if k > 0:
+            skip = k
+            fa = byte_at(w, 0) >= 128
+            rel = (w == "group" or w == "گروه") ? STYLE_REL_GROUP : STYLE_REL_PEER
+        end
+    end
+    if skip == 0:
+        rest = name
+        ret STYLE_REL_NONE
+    end
+    rest = str.Substr(name, skip, str.Len(name) - skip)
+    g_style_prefix_fa = fa
+    ret rel
+end
+
 func style_state_prefix(name: str, rest &: str): int:
+    mut tail := ""
+    rel := style_rel_prefix(name, tail)
+    if rel == STYLE_REL_NONE:
+        ret style_state_plain(name, rest)
+    end
+    rel_fa := g_style_prefix_fa
+    st := style_state_plain(tail, rest)
+    if st == STYLE_STATE_BASE or st == STYLE_STATE_PLACEHOLDER or st == STYLE_STATE_SELECTION or
+        g_style_prefix_fa != rel_fa:
+        rest = name
+        g_style_rel = 0
+        ret STYLE_STATE_BASE
+    end
+    g_style_rel = rel
+    ret st
+end
+
+func style_state_plain(name: str, rest &: str): int:
+    g_style_rel = 0
     prefixes := [
-        "hover", "focus within", "focus", "active", "disabled", "checked", "invalid", "placeholder",
-        "selection"
+        "hover", "focus within", "focus visible", "focus", "active", "disabled", "checked",
+        "invalid", "placeholder", "selection"
     ]
     states := [
-        STYLE_STATE_HOVER, STYLE_STATE_FOCUS_WITHIN, STYLE_STATE_FOCUS, STYLE_STATE_ACTIVE,
-        STYLE_STATE_DISABLED, STYLE_STATE_CHECKED, STYLE_STATE_INVALID, STYLE_STATE_PLACEHOLDER,
-        STYLE_STATE_SELECTION
+        STYLE_STATE_HOVER, STYLE_STATE_FOCUS_WITHIN, STYLE_STATE_FOCUS_VISIBLE, STYLE_STATE_FOCUS,
+        STYLE_STATE_ACTIVE, STYLE_STATE_DISABLED, STYLE_STATE_CHECKED, STYLE_STATE_INVALID,
+        STYLE_STATE_PLACEHOLDER, STYLE_STATE_SELECTION
     ]
     fa_prefixes := [
-        "اشاره", "تمرکز درون", "تمرکز", "فشردن", "غیرفعال", "تیک\xE2\x80\x8Cخورده", "نامعتبر",
-        "جای\xE2\x80\x8Cنوشته", "گزینش"
+        "اشاره", "تمرکز درون", "تمرکز آشکار", "تمرکز", "فشردن", "غیرفعال", "تیک\xE2\x80\x8Cخورده",
+        "نامعتبر", "جای\xE2\x80\x8Cنوشته", "گزینش"
     ]
     g_style_prefix_fa = false
     repeat len(prefixes) in i:
@@ -211,6 +267,20 @@ func style_word_byte(c: int): bool:
         ret true
     end
     ret c >= 48 and c <= 57
+end
+
+func style_loose_function(name: str): str:
+    mut t := str.Replace(name, "\xE2\x80\x8C", "")
+    t = str.Replace(t, " ", "")
+    ret str.Lower(str.Replace(t, "_", ""))
+end
+
+func style_name_in(name: str, list: str): bool:
+    ret str.Contains(list, "|" + style_loose_function(name) + "|")
+end
+
+func style_gradient_name(name: str): bool:
+    ret style_name_in(name, "|linear|radial|conic|خطی|شعاعی|مخروطی|")
 end
 
 func style_word_arg(fname: str, text: str): bool:
@@ -289,7 +359,9 @@ func style_attr_item_text(a &: at.Ast, nid: int): str:
             if arg.kind == at.AST_LITERAL and arg.value_kind == tok.TV_STRING and
                 not str.StartsWith(
                     arg.value_str, "#"
-                ) and not style_word_arg(at.Get(a, n.a).name, arg.value_str):
+                ) and not style_gradient_name(at.Get(a, n.a).name) and not style_word_arg(
+                    at.Get(a, n.a).name, arg.value_str
+                ):
                 call += `"` + arg.value_str + `"`
             else:
                 call += style_attr_item_text(a, argid)
@@ -434,6 +506,12 @@ func style_source_marks(a &: at.Ast, nid: int): bool:
     ret style_has_fa_marks(str.Substr(g_style_src_text, b, e - b))
 end
 
+// The encoded state of a styled attribute: 0..10 for the plain states, plus
+// 16 for a group state and 32 for a peer state.
+pub func StyleStateCode(state: int, rel: int): int:
+    ret state + rel * 16
+end
+
 pub func StyleAttrOf(a &: at.Ast, attr: int, prop &: int, state &: int): bool:
     repeat g_style_attr_node.Len() in i:
         if g_style_attr_node[i] == attr and g_style_attr_ast[i] == a.uid:
@@ -469,6 +547,7 @@ pub func ResolveStyleAttr(name: str): StyleAttr:
     mut sa := StyleAttr {}
     mut rest := ""
     sa.state = style_state_prefix(name, rest)
+    sa.rel = g_style_rel
     sa.prop = style.PropByName(rest)
     if sa.prop < 0:
         sa.prop = style_prop_loose(rest)
@@ -672,15 +751,19 @@ pub func StyleAttrSpelling(name: str, fa: bool): str:
         ret prop
     end
     order := [
-        STYLE_STATE_HOVER, STYLE_STATE_FOCUS_WITHIN, STYLE_STATE_FOCUS, STYLE_STATE_ACTIVE,
-        STYLE_STATE_DISABLED, STYLE_STATE_CHECKED, STYLE_STATE_INVALID, STYLE_STATE_PLACEHOLDER,
-        STYLE_STATE_SELECTION
+        STYLE_STATE_HOVER, STYLE_STATE_FOCUS_WITHIN, STYLE_STATE_FOCUS_VISIBLE, STYLE_STATE_FOCUS,
+        STYLE_STATE_ACTIVE, STYLE_STATE_DISABLED, STYLE_STATE_CHECKED, STYLE_STATE_INVALID,
+        STYLE_STATE_PLACEHOLDER, STYLE_STATE_SELECTION
     ]
     words := style_state_words(fa)
     defer words.Free()
+    mut relwords := ["", "group ", "peer "]
+    if fa:
+        relwords = ["", "گروه ", "همتا "]
+    end
     repeat len(order) in i:
         if order[i] == sa.state:
-            ret words.Get(i) + " " + prop
+            ret relwords[sa.rel] + words.Get(i) + " " + prop
         end
     end
     ret ""
@@ -719,4 +802,59 @@ pub func StyleValueSpelling(attr: str, words: str, fa: bool): str:
         ret ""
     end
     ret spelled
+end
+
+pub func StyleIsImageFunction(name: str): bool:
+    ret style_name_in(name, "|image|تصویر|")
+end
+
+pub func StyleIsGradientFunction(name: str): bool:
+    ret style_gradient_name(name)
+end
+
+pub func StyleFunctionUnit(name: str): str:
+    want := style_loose(name)
+    names := [
+        "px", "پیکسل", "percent", "pct", "درصد", "em", "ام", "rem", "رم", "vw", "vh", "vmin",
+        "vmax", "dvw", "dvh", "svw", "svh", "lvw", "lvh", "fr", "سهم", "ms", "میلیثانیه", "s",
+        "ثانیه", "deg", "درجه", "turn", "دور", "rad", "رادیان", "grad", "گراد"
+    ]
+    units := [
+        "px", "px", "%", "%", "%", "em", "em", "rem", "rem", "vw", "vh", "vmin", "vmax", "dvw",
+        "dvh", "svw", "svh", "lvw", "lvh", "fr", "fr", "ms", "ms", "s", "s", "deg", "deg", "turn",
+        "turn", "rad", "rad", "grad", "grad"
+    ]
+    repeat len(names) in i:
+        if str.Equals(want, names[i]):
+            ret units[i]
+        end
+    end
+    ret ""
+end
+
+pub func StyleFunctionCanon(name: str): str:
+    want := style_loose(name)
+    names := [
+        "linear", "خطی", "radial", "شعاعی", "conic", "مخروطی", "image", "تصویر", "repeat",
+        "چندبار", "minmax", "کمینهبیشینه", "fit", "متناسب", "ease", "نرم", "steps", "گامها",
+        "spring", "فنر", "rgb", "rgba", "hsl", "hsla", "hwb", "lab", "lch", "oklab", "oklch",
+        "cmyk", "devicecmyk", "color", "mix", "ترکیب", "ترکیبرنگ", "lightdark", "روشنتیره",
+        "روشنتاریک"
+    ]
+    canon := [
+        "linear", "linear", "radial", "radial", "conic", "conic", "image", "image", "repeat",
+        "repeat", "minmax", "minmax", "fit", "fit", "ease", "ease", "steps", "steps", "spring",
+        "spring", "rgb", "rgba", "hsl", "hsla", "hwb", "lab", "lch", "oklab", "oklch", "cmyk",
+        "device cmyk", "color", "mix", "mix", "mix", "light dark", "light dark", "light dark"
+    ]
+    repeat len(names) in i:
+        if str.Equals(want, names[i]):
+            ret canon[i]
+        end
+    end
+    ret ""
+end
+
+pub func StyleIsFunctionName(name: str): bool:
+    ret str.Len(StyleFunctionCanon(name)) > 0 or str.Len(StyleFunctionUnit(name)) > 0
 end

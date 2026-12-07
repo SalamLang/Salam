@@ -1,0 +1,526 @@
+package layout
+
+import str
+import gui.style
+
+include co "../sal_core.salam"
+include lg "../logger.salam"
+include i18 "../i18n.salam"
+include at "../ast.salam"
+include sm "../semantic/semantic.salam"
+
+// Keyframe animations: `animation Name:` at the top level holds settings
+// (duration, delay, easing, repeat, alternate, fill) and frames (`from:`,
+// `to:`, `at 50%:`, `at 0%, 100%:`) of animatable style attributes. Each one
+// becomes a CSS @keyframes rule; an element runs it with `play = Name`.
+
+// lo_anim_err reports an error at a node of an animation.
+func lo_anim_err(ex &: LoExpand, a &: at.Ast, n: int, file: str, msg: str):
+    d := at.Get(a, n)
+    lg.LogAt(ex.log, lg.PH_DRIVER, lg.LOG_ERROR, file, d.begin_line as int, d.begin_col as int, msg)
+    ex.errors++
+end
+
+// lo_anim_ascii writes Persian and Arabic digits, the Persian percent sign,
+// comma and decimal mark the English way, so frames parse the same in
+// both languages.
+func lo_anim_ascii(s: str): str:
+    mut t := str.ToEnglishDigits(s)
+    t = str.Replace(t, "٪", "%")
+    t = str.Replace(t, "،", ",")
+    t = str.Replace(t, "٫", ".")
+    ret str.Trim(t)
+end
+
+// lo_anim_number reports a plain decimal number: digits with at most one
+// point.
+func lo_anim_number(t: str): bool:
+    if str.Len(t) == 0:
+        ret false
+    end
+    mut dots := 0
+    repeat str.Len(t) in i:
+        c := str.Substr(t, i, 1)
+        if str.Equals(c, "."):
+            dots++
+        else str.IndexOf("0123456789", c) < 0:
+            ret false
+        end
+    end
+    ret dots <= 1 and not str.Equals(t, ".")
+end
+
+// lo_anim_pct_ok reports a percentage from 0 to 100.
+func lo_anim_pct_ok(num: str): bool:
+    if not lo_anim_number(num):
+        ret false
+    end
+    dot := str.IndexOf(num, ".")
+    whole := dot < 0 ? num : str.Substr(num, 0, dot)
+    w := str.Len(whole) == 0 ? 0 : str.ToInt(whole)
+    if w > 100:
+        ret false
+    end
+    if w == 100 and dot >= 0:
+        frac := str.Substr(num, dot + 1, str.Len(num) - dot - 1)
+        ret str.Len(str.Replace(frac, "0", "")) == 0
+    end
+    ret true
+end
+
+// lo_anim_frame_sel turns a frame name into its keyframe selector ("0%",
+// "0%,100%"), or "" when the name is not a frame. bad is set to the
+// percentage when one is outside 0 to 100.
+func lo_anim_frame_sel(name: str, bad &: str): str:
+    t := lo_anim_ascii(name)
+    if str.Equals(t, "from") or str.Equals(t, "از"):
+        ret "0%"
+    end
+    if str.Equals(t, "to") or str.Equals(t, "تا"):
+        ret "100%"
+    end
+    mut rest := ""
+    if str.StartsWith(t, "at "):
+        rest = str.Substr(t, 3, str.Len(t) - 3)
+    else str.StartsWith(t, "در "):
+        rest = str.Substr(t, str.Len("در "), str.Len(t) - str.Len("در "))
+    else:
+        ret ""
+    end
+    parts := str.Split(rest, ",")
+    mut out := ""
+    each p in parts:
+        q := str.Trim(p)
+        if not str.EndsWith(q, "%"):
+            ret ""
+        end
+        num := str.Trim(str.Substr(q, 0, str.Len(q) - 1))
+        if not lo_anim_number(num):
+            ret ""
+        end
+        if not lo_anim_pct_ok(num):
+            bad = q
+            ret ""
+        end
+        if str.Len(out) > 0:
+            out += ","
+        end
+        out += num + "%"
+    end
+    ret out
+end
+
+// lo_anim_time reports a time: a number with ms or s.
+func lo_anim_time(t: str): bool:
+    if str.EndsWith(t, "ms"):
+        ret lo_anim_number(str.Substr(t, 0, str.Len(t) - 2))
+    end
+    if str.EndsWith(t, "s"):
+        ret lo_anim_number(str.Substr(t, 0, str.Len(t) - 1))
+    end
+    ret false
+end
+
+// lo_anim_ease maps an easing word (English or Persian, as the style
+// standard names them) or a CSS easing function to CSS, or "".
+func lo_anim_ease(t: str): str:
+    if str.IndexOf(t, "(") > 0 and str.EndsWith(t, ")"):
+        open := str.IndexOf(t, "(")
+        fname := str.Trim(str.Substr(t, 0, open))
+        args := str.Substr(t, open, str.Len(t) - open)
+        if str.Equals(fname, "ease") or str.Equals(fname, "نرم"):
+            ret "cubic-bezier" + str.Replace(args, " ", "")
+        end
+        if str.Equals(fname, "steps") or str.Equals(fname, "گام ها"):
+            ret "steps" + str.Replace(args, " ", "")
+        end
+        ret t
+    end
+    names := ["linear", "ease", "ease in", "ease out", "ease in out"]
+    css := ["linear", "ease", "ease-in", "ease-out", "ease-in-out"]
+    repeat len(names) in i:
+        id := style.KeywordByName(names[i])
+        if str.Equals(t, names[i]) or str.Equals(t, css[i]) or
+            (id >= 0 and str.Equals(t, style.KeywordFaName(id))):
+            ret css[i]
+        end
+    end
+    ret ""
+end
+
+func lo_anim_fill(t: str): str:
+    if str.Equals(t, "none") or str.Equals(t, "هیچ"):
+        ret "none"
+    end
+    if str.Equals(t, "start") or str.Equals(t, "backwards") or str.Equals(t, "آغاز"):
+        ret "backwards"
+    end
+    if str.Equals(t, "end") or str.Equals(t, "forwards") or str.Equals(t, "انجام"):
+        ret "forwards"
+    end
+    if str.Equals(t, "both") or str.Equals(t, "هردو"):
+        ret "both"
+    end
+    ret ""
+end
+
+// lo_anim_setting reads one setting of an animation into the slots;
+// false for an unknown setting or a bad value.
+func lo_anim_setting(
+    ex &: LoExpand,
+    a &: at.Ast,
+    sid: int,
+    file: str,
+    aname: str,
+    dur &: str,
+    ease &: str,
+    delay &: str,
+    iter &: str,
+    dir &: str,
+    fill &: str
+):
+    s := at.Get(a, sid)
+    nm := str.Trim(s.name)
+    t := lo_anim_ascii(val_str(a, s.a))
+    mut ok := true
+    if str.Equals(nm, "duration") or str.Equals(nm, "مدت"):
+        ok = lo_anim_time(t)
+        dur = t
+    else str.Equals(nm, "delay") or str.Equals(nm, "تاخیر"):
+        ok = lo_anim_time(t)
+        delay = t
+    else str.Equals(nm, "easing") or str.Equals(nm, "نرمش"):
+        ease = lo_anim_ease(t)
+        ok = str.Len(ease) > 0
+    else str.Equals(nm, "repeat") or str.Equals(nm, "تکرار"):
+        if str.Equals(t, "forever") or str.Equals(t, "همیشه"):
+            iter = "infinite"
+        else:
+            ok = lo_anim_number(t)
+            iter = t
+        end
+    else str.Equals(nm, "alternate") or str.Equals(nm, "رفت و برگشت"):
+        ok = str.Equals(t, "true") or str.Equals(t, "false")
+        dir = str.Equals(t, "true") ? "alternate" : "normal"
+    else str.Equals(nm, "fill") or str.Equals(nm, "پرکردن"):
+        fill = lo_anim_fill(t)
+        ok = str.Len(fill) > 0
+    else:
+        lo_anim_err(
+            ex,
+            a,
+            sid,
+            file,
+            co.Format2(
+                "E295: " +
+                    i18.Tr(
+                        "unknown setting '%s' in animation '%s'; use duration, delay, easing, repeat, alternate or fill"
+                    ),
+                co.ArgStr(nm),
+                co.ArgStr(aname)
+            )
+        )
+        ret
+    end
+    if not ok:
+        lo_anim_err(
+            ex,
+            a,
+            sid,
+            file,
+            co.Format3(
+                "E295: " + i18.Tr("invalid value '%s' for '%s' in animation '%s'"),
+                co.ArgStr(t),
+                co.ArgStr(nm),
+                co.ArgStr(aname)
+            )
+        )
+    end
+end
+
+// lo_anim_frame builds the declarations of one frame, reporting attributes
+// that are not animatable style properties.
+func lo_anim_frame(ex &: LoExpand, a &: at.Ast, fid: int, file: str, aname: str): str:
+    mut out := ""
+    repeat at.ChildCount(a, fid) in i:
+        cid := at.Child(a, fid, i)
+        c := at.Get(a, cid)
+        if c.kind != at.AST_LAYOUT_ATTR:
+            lo_anim_err(
+                ex,
+                a,
+                cid,
+                file,
+                co.Format1(
+                    "E295: " + i18.Tr("a frame of animation '%s' holds only style attributes"),
+                    co.ArgStr(aname)
+                )
+            )
+            continue
+        end
+        sa := sm.ResolveStyleAttr(c.name)
+        if not sa.ok or sa.state != 0:
+            lo_anim_err(
+                ex,
+                a,
+                cid,
+                file,
+                co.Format2(
+                    "E295: " +
+                        i18.Tr(
+                            "'%s' is not a style property, so it cannot be in a frame of animation '%s'"
+                        ),
+                    co.ArgStr(c.name),
+                    co.ArgStr(aname)
+                )
+            )
+            continue
+        end
+        if not style.Animatable(sa.prop):
+            lo_anim_err(
+                ex,
+                a,
+                cid,
+                file,
+                co.Format2(
+                    "E200: " +
+                        i18.Tr("'%s' cannot be animated, so it cannot be in a frame of animation '%s'"),
+                    co.ArgStr(c.name),
+                    co.ArgStr(aname)
+                )
+            )
+            continue
+        end
+        text := sm.StyleAttrTextFor(a, c.a, sa.prop)
+        mut v := style.Value {}
+        if not style.Parse(sa.prop, text, v):
+            lo_anim_err(
+                ex,
+                a,
+                cid,
+                file,
+                co.Format3(
+                    i18.Tr("invalid value for '%s': '%s' is not %s"),
+                    co.ArgStr(c.name),
+                    co.ArgStr(text),
+                    co.ArgStr(style.Error(sa.prop, text))
+                )
+            )
+            continue
+        end
+        decl := style.Css(sa.prop, v)
+        if str.Len(decl) == 0:
+            continue
+        end
+        if str.Len(out) > 0:
+            out += ";"
+        end
+        out += decl
+    end
+    ret out
+end
+
+func lo_anim_find(name: str): int:
+    want := str.Trim(name)
+    repeat g_lo_anim_name.Len() in i:
+        if str.Equals(g_lo_anim_name.Get(i), want) or str.Equals(g_lo_anim_cssname.Get(i), want):
+            ret i
+        end
+    end
+    ret -1
+end
+
+func lo_anim_reset():
+    g_lo_anim_name.Clear()
+    g_lo_anim_cssname.Clear()
+    g_lo_anim_node.Clear()
+    g_lo_anim_dur.Clear()
+    g_lo_anim_ease.Clear()
+    g_lo_anim_delay.Clear()
+    g_lo_anim_tail.Clear()
+    g_lo_anim_css = ""
+    g_lo_anim_emitted = false
+end
+
+// lo_anim_register reads one `animation Name:` declaration: its settings
+// are kept for `play`, its frames are added to the page CSS as @keyframes.
+func lo_anim_register(ex &: LoExpand, a &: at.Ast, did: int, file: str):
+    d := at.Get(a, did)
+    aname := str.Trim(d.name)
+    prev := lo_anim_find(aname)
+    if prev >= 0:
+        if g_lo_anim_node.Get(prev) != did:
+            lo_anim_err(
+                ex,
+                a,
+                did,
+                file,
+                co.Format1("E295: " + i18.Tr("animation '%s' is declared twice"), co.ArgStr(aname))
+            )
+        end
+        ret
+    end
+    mut dur := "1s"
+    mut ease := "ease"
+    mut delay := "0s"
+    mut iter := "1"
+    mut dir := "normal"
+    mut fill := "none"
+    mut frames := ""
+    body := d.a
+    repeat at.ChildCount(a, body) in i:
+        cid := at.Child(a, body, i)
+        c := at.Get(a, cid)
+        if c.kind == at.AST_LAYOUT_ATTR:
+            lo_anim_setting(ex, a, cid, file, aname, dur, ease, delay, iter, dir, fill)
+            continue
+        end
+        if c.kind != at.AST_LAYOUT_ELEMENT:
+            lo_anim_err(
+                ex,
+                a,
+                cid,
+                file,
+                co.Format1(
+                    "E295: " +
+                        i18.Tr(
+                            "animation '%s' holds only settings and frames ('from:', 'to:', 'at' with percentages)"
+                        ),
+                    co.ArgStr(aname)
+                )
+            )
+            continue
+        end
+        mut bad := ""
+        sel := lo_anim_frame_sel(c.name, bad)
+        if str.Len(sel) == 0:
+            if str.Len(bad) > 0:
+                lo_anim_err(
+                    ex,
+                    a,
+                    cid,
+                    file,
+                    co.Format2(
+                        "E295: " + i18.Tr("frame '%s' of animation '%s' is outside 0 to 100"),
+                        co.ArgStr(bad),
+                        co.ArgStr(aname)
+                    )
+                )
+            else:
+                lo_anim_err(
+                    ex,
+                    a,
+                    cid,
+                    file,
+                    co.Format2(
+                        "E295: " +
+                            i18.Tr(
+                                "'%s' is not a frame of animation '%s'; write 'from:', 'to:' or 'at' with percentages"
+                            ),
+                        co.ArgStr(c.name),
+                        co.ArgStr(aname)
+                    )
+                )
+            end
+            continue
+        end
+        frames += sel + "{" + lo_anim_frame(ex, a, cid, file, aname) + "}"
+    end
+    if str.Len(frames) == 0:
+        lo_anim_err(
+            ex,
+            a,
+            did,
+            file,
+            co.Format1("E295: " + i18.Tr("animation '%s' has no frames"), co.ArgStr(aname))
+        )
+    end
+    cname := str.Replace(aname, " ", "-")
+    g_lo_anim_name.Push(aname)
+    g_lo_anim_cssname.Push(cname)
+    g_lo_anim_node.Push(did)
+    g_lo_anim_dur.Push(dur)
+    g_lo_anim_ease.Push(ease)
+    g_lo_anim_delay.Push(delay)
+    g_lo_anim_tail.Push(iter + " " + dir + " " + fill)
+    g_lo_anim_css += "@keyframes " + cname + "{" + frames + "}"
+end
+
+// lo_play_text reads a `play` value as the parts joined by \x1f: the
+// semantic pass leaves one string, but a component's view copy can still
+// hold the written word or list.
+func lo_play_text(a &: at.Ast, vid: int): str:
+    if vid == 0:
+        ret ""
+    end
+    v := at.Get(a, vid)
+    if v.kind == at.AST_TUPLE:
+        mut out := ""
+        repeat at.ChildCount(a, vid) in i:
+            if i > 0:
+                out += char_from_code(31)
+            end
+            out += str.Trim(val_str(a, at.Child(a, vid, i)))
+        end
+        ret out
+    end
+    ret str.Trim(val_str(a, vid))
+end
+
+func lo_is_play(name: str): bool:
+    ret str.Equals(name, "play") or str.Equals(name, "پخش")
+end
+
+// lo_play_rule turns `play = Name[, duration[, delay]]` (checked and joined
+// by \x1f in the semantic pass) into an animation declaration. It is kept
+// to users who allow motion, as a media rule on the element's class.
+func lo_play_rule(cx &: LoCtx, la &: LoAttrs, v: str):
+    parts := str.Split(v, char_from_code(31))
+    if parts.Len() == 0:
+        ret
+    end
+    k := lo_anim_find(parts.Get(0))
+    if k < 0:
+        lg.Log(
+            cx.log,
+            lg.PH_CODEGEN,
+            lg.LOG_ERROR,
+            co.Format1(
+                "E295: " + i18.Tr("'play' names animation '%s', but no animation has that name"),
+                co.ArgStr(parts.Get(0))
+            )
+        )
+        g_lo_expand_errors++
+        ret
+    end
+    mut dur := g_lo_anim_dur.Get(k)
+    mut delay := g_lo_anim_delay.Get(k)
+    if parts.Len() > 1:
+        dur = lo_anim_ascii(parts.Get(1))
+    end
+    if parts.Len() > 2:
+        delay = lo_anim_ascii(parts.Get(2))
+    end
+    if not lo_anim_time(dur) or not lo_anim_time(delay):
+        lg.Log(
+            cx.log,
+            lg.PH_CODEGEN,
+            lg.LOG_ERROR,
+            co.Format1(
+                "E295: " + i18.Tr("'play = %s': the duration and the delay are times, as in 2s or 300ms"),
+                co.ArgStr(str.Replace(v, char_from_code(31), ", "))
+            )
+        )
+        g_lo_expand_errors++
+        ret
+    end
+    decl := g_lo_anim_cssname.Get(k) + " " + dur + " " + g_lo_anim_ease.Get(k) + " " + delay +
+        " " + g_lo_anim_tail.Get(k)
+    sel := char_from_code(29) + char_from_code(30)
+    if cx.compact:
+        la.media += "@media (prefers-reduced-motion:no-preference){" + sel + "{animation:" + decl + "}}"
+    else:
+        la.media += "@media (prefers-reduced-motion: no-preference) { " + sel + " { animation: " + decl +
+            "; } }"
+    end
+end

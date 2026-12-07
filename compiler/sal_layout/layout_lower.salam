@@ -29,6 +29,7 @@ const SL_BAD := 9
 const SL_STD := 10
 const SL_URL_TEXT := 11
 const SL_JSON := 12
+const SL_SVG := 13
 
 const LO_HIDDEN := "display:none!important"
 
@@ -197,6 +198,9 @@ func lo_slot_kind(el: int, ei: int, name: str): int:
     if dest == sm.LA_CONTENT:
         k := ei >= 0 ? sm.LayoutElemKind(ei) : sm.LK_NORMAL
         g := ei >= 0 ? sm.LayoutElemGenerator(ei) : ""
+        if k == sm.LK_RAW and str.Equals(sm.LayoutElemTag(ei), "svg"):
+            ret SL_SVG
+        end
         if k == sm.LK_RAW or str.Equals(g, "style") or str.Equals(g, "script"):
             ret SL_BAD
         end
@@ -326,17 +330,190 @@ func lo_cat(a &: at.Ast, l: int, r: int, from: int): int:
     ret n
 end
 
-func lo_std_text(lw &: LoLower, a &: at.Ast, nid: int, from: int): int:
+func lo_style_function(lw &: LoLower, a &: at.Ast, nid: int): str:
+    n := at.Get(a, nid)
+    if n.kind != at.AST_CALL or n.a == 0 or at.KindOf(a, n.a) != at.AST_IDENTIFIER:
+        ret ""
+    end
+    name := at.Get(a, n.a).name
+    if lo_is_prog_func(lw, name) or lo_in_shadow(lw, name) or not sm.StyleIsFunctionName(name):
+        ret ""
+    end
+    ret name
+end
+
+func lo_std_call(
+    lw &: LoLower, a &: at.Ast, nid: int, name: str, from: int, lengths: bool
+): int:
+    unit := sm.StyleFunctionUnit(name)
+    if str.Len(unit) > 0 and at.ChildCount(a, nid) == 1:
+        amount := lo_std_text(lw, a, at.Child(a, nid, 0), from, false)
+        ret lo_cat(a, lo_cat(a, mk_str(a, "", from), amount, from), mk_str(a, unit, from), from)
+    end
+    quote := sm.StyleIsImageFunction(name)
+    mut out := mk_str(a, sm.StyleFunctionCanon(name) + (quote ? "(\"" : "("), from)
+    repeat at.ChildCount(a, nid) in i:
+        if i > 0:
+            out = lo_cat(a, out, mk_str(a, ", ", from), from)
+        end
+        out = lo_cat(a, out, lo_std_text(lw, a, at.Child(a, nid, i), from, lengths), from)
+    end
+    ret lo_cat(a, out, mk_str(a, quote ? "\")" : ")", from), from)
+end
+
+func lo_takes_lengths(prop: int): bool:
+    ret (style.Info(prop).items & ((1 << style.ITEM_LEN) | (1 << style.ITEM_TRACK))) != 0
+end
+
+func lo_length_unit(unit: str): bool:
+    ret str.Len(unit) > 0 and not str.Equals(unit, "ms") and not str.Equals(unit, "s") and
+        not str.Equals(unit, "deg") and not str.Equals(unit, "turn") and
+        not str.Equals(unit, "rad") and not str.Equals(unit, "grad")
+end
+
+func lo_call_unit(lw &: LoLower, a &: at.Ast, nid: int): str:
+    name := lo_style_function(lw, a, nid)
+    if str.Len(name) == 0 or at.ChildCount(a, nid) != 1:
+        ret ""
+    end
+    ret sm.StyleFunctionUnit(name)
+end
+
+func lo_has_unit(lw &: LoLower, a &: at.Ast, nid: int): bool:
+    if nid == 0:
+        ret false
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_LITERAL and (n.op == tok.TK_INT or n.op == tok.TK_FLOAT):
+        ret lo_length_unit(sm.LayoutNumUnit(n.name))
+    end
+    if n.kind == at.AST_CALL:
+        ret lo_length_unit(lo_call_unit(lw, a, nid))
+    end
+    if n.kind == at.AST_UNARY:
+        ret lo_has_unit(lw, a, n.a)
+    end
+    if n.kind == at.AST_BINARY and (n.op == tok.TK_PLUS or n.op == tok.TK_MINUS or
+        n.op == tok.TK_STAR or n.op == tok.TK_SLASH):
+        ret lo_has_unit(lw, a, n.a) or lo_has_unit(lw, a, n.b)
+    end
+    ret false
+end
+
+func lo_one_unit(lw &: LoLower, a &: at.Ast, nid: int): str:
+    n := at.Get(a, nid)
+    if n.kind == at.AST_LITERAL and str.Len(sm.LayoutNumUnit(n.name)) > 0:
+        ret sm.LayoutNumUnit(n.name)
+    end
+    if n.kind == at.AST_CALL and lo_has_unit(lw, a, nid):
+        ret ""
+    end
+    if n.kind == at.AST_UNARY:
+        ret lo_one_unit(lw, a, n.a)
+    end
+    if n.kind != at.AST_BINARY or not lo_has_unit(lw, a, nid):
+        ret "px"
+    end
+    if n.op == tok.TK_PLUS or n.op == tok.TK_MINUS:
+        left := lo_one_unit(lw, a, n.a)
+        ret str.Equals(left, lo_one_unit(lw, a, n.b)) ? left : ""
+    end
+    if lo_has_unit(lw, a, n.a) and lo_has_unit(lw, a, n.b):
+        ret ""
+    end
+    ret lo_one_unit(lw, a, lo_has_unit(lw, a, n.a) ? n.a : n.b)
+end
+
+func lo_unit_term(
+    lw &: LoLower,
+    a &: at.Ast,
+    nid: int,
+    known: str,
+    minus: bool,
+    scale &: Vector<int>,
+    out: int,
+    from: int
+): int:
+    n := at.Get(a, nid)
+    mut value := nid
+    mut unit := known
+    called := n.kind == at.AST_CALL ? lo_call_unit(lw, a, nid) : ""
+    if str.Len(called) > 0:
+        value = at.Child(a, nid, 0)
+        unit = called
+    else str.Len(unit) == 0:
+        literal := n.kind == at.AST_LITERAL ? sm.LayoutNumUnit(n.name) : ""
+        unit = str.Len(literal) > 0 ? literal : "px"
+    end
+    repeat scale.Len() in i:
+        by_node := at.Get(a, scale.Get(scale.Len() - 1 - i))
+        t := at.NewNode(a, at.AST_BINARY)
+        copy_span(a, t, from)
+        mut tm := at.Get(a, t)
+        tm.op = by_node.op
+        tm.a = value
+        tm.b = lo_has_unit(lw, a, by_node.a) ? by_node.b : by_node.a
+        at.Put(a, t, tm)
+        value = t
+    end
+    mut sign := minus ? " - " : " + "
+    if out == 0:
+        sign = minus ? "0px - " : ""
+    end
+    mut text := mk_str(a, sign, from)
+    if out != 0:
+        text = lo_cat(a, out, text, from)
+    end
+    ret lo_cat(a, lo_cat(a, text, value, from), mk_str(a, unit, from), from)
+end
+
+func lo_unit_sum(
+    lw &: LoLower, a &: at.Ast, nid: int, minus: bool, scale &: Vector<int>, out: int, from: int
+): int:
+    n := at.Get(a, nid)
+    if n.kind == at.AST_UNARY and n.op == tok.TK_MINUS and lo_has_unit(lw, a, n.a):
+        ret lo_unit_sum(lw, a, n.a, not minus, scale, out, from)
+    end
+    if n.kind == at.AST_BINARY and (n.op == tok.TK_PLUS or n.op == tok.TK_MINUS):
+        left := lo_unit_sum(lw, a, n.a, minus, scale, out, from)
+        ret lo_unit_sum(lw, a, n.b, minus != (n.op == tok.TK_MINUS), scale, left, from)
+    end
+    if n.kind == at.AST_BINARY and (n.op == tok.TK_STAR or n.op == tok.TK_SLASH) and
+        lo_has_unit(lw, a, nid):
+        whole := lo_one_unit(lw, a, nid)
+        if str.Len(whole) > 0:
+            ret lo_unit_term(lw, a, nid, whole, minus, scale, out, from)
+        end
+        scale.Push(nid)
+        inner := lo_unit_sum(
+            lw, a, lo_has_unit(lw, a, n.a) ? n.a : n.b, minus, scale, out, from
+        )
+        _done := scale.Pop()
+        ret inner
+    end
+    ret lo_unit_term(lw, a, nid, "", minus, scale, out, from)
+end
+
+func lo_std_text(lw &: LoLower, a &: at.Ast, nid: int, from: int, lengths: bool): int:
     n := at.Get(a, nid)
     if n.kind == at.AST_TERNARY:
         t := at.NewNode(a, at.AST_TERNARY)
         copy_span(a, t, from)
         mut tm := at.Get(a, t)
         tm.a = n.a
-        tm.b = lo_std_text(lw, a, n.b, from)
-        tm.c = lo_std_text(lw, a, n.c, from)
+        tm.b = lo_std_text(lw, a, n.b, from, lengths)
+        tm.c = lo_std_text(lw, a, n.c, from, lengths)
         at.Put(a, t, tm)
         ret t
+    end
+    fname := lo_style_function(lw, a, nid)
+    if str.Len(fname) > 0:
+        ret lo_std_call(lw, a, nid, fname, from, lengths)
+    end
+    if lengths and n.kind == at.AST_BINARY and lo_has_unit(lw, a, nid):
+        mut scale := Vector {} as Vector<int>
+        defer scale.Free()
+        ret lo_unit_sum(lw, a, nid, false, scale, 0, from)
     end
     if n.kind != at.AST_TUPLE and n.kind != at.AST_ARRAY_LIT and lo_list_runtime(lw, a, nid) != 0:
         ret nid
@@ -347,7 +524,7 @@ func lo_std_text(lw &: LoLower, a &: at.Ast, nid: int, from: int): int:
             if i > 0:
                 out = lo_cat(a, out, mk_str(a, ", ", from), from)
             end
-            out = lo_cat(a, out, lo_std_text(lw, a, at.Child(a, nid, i), from), from)
+            out = lo_cat(a, out, lo_std_text(lw, a, at.Child(a, nid, i), from, lengths), from)
         end
         if n.kind == at.AST_ARRAY_LIT:
             out = lo_cat(a, out, mk_str(a, "]", from), from)
@@ -365,12 +542,12 @@ func lo_std_slot(lw &: LoLower, a &: at.Ast, attr: int, el: int, vid: int): bool
         ret false
     end
     sa := sm.ResolveStyleAttr(at.Get(a, attr).name)
-    if not sa.ok:
+    if not sa.ok or sa.rel != 0:
         ret false
     end
     mark := lo_add_slot(lw, a, vid, LoSlot {
         kind = SL_STD,
-        expr = lo_std_text(lw, a, vid, vid),
+        expr = lo_std_text(lw, a, vid, vid, lo_takes_lengths(sa.prop)),
         prop = sa.prop,
         state = sa.state
     })
@@ -440,6 +617,8 @@ func lo_list_value(lw &: LoLower, a &: at.Ast, attr: int, el: int, ei: int, vid:
                 eg := ei >= 0 ? sm.LayoutElemGenerator(ei) : ""
                 if ek != sm.LK_RAW and not str.Equals(eg, "style") and not str.Equals(eg, "script"):
                     k = SL_TEXT
+                else ek == sm.LK_RAW and str.Equals(sm.LayoutElemTag(ei), "svg"):
+                    k = SL_SVG
                 else:
                     k = SL_ATTR
                 end
@@ -532,7 +711,7 @@ func lo_value(lw &: LoLower, a &: at.Ast, attr: int, el: int, ei: int):
         ret
     end
     v := at.Get(a, vid)
-    if v.kind == at.AST_LITERAL:
+    if v.kind == at.AST_LITERAL or (lo_is_play(an.name) and v.kind != at.AST_LAMBDA):
         ret
     end
     if v.kind == at.AST_TUPLE or v.kind == at.AST_ARRAY_LIT:
@@ -563,7 +742,7 @@ func lo_value(lw &: LoLower, a &: at.Ast, attr: int, el: int, ei: int):
         ret
     end
     if sm.LayoutNativeTarget() and sm.ResolveStyleAttr(an.name).ok:
-        vid = lo_std_text(lw, a, vid, vid)
+        vid = lo_std_text(lw, a, vid, vid, lo_takes_lengths(sm.ResolveStyleAttr(an.name).prop))
     end
     mut k := lo_attr_slot_kind(lw, el, ei, an.name)
     if (k == SL_URL or k == SL_URL_TEXT) and lo_safe_path(a, vid):
@@ -585,6 +764,8 @@ func lo_value(lw &: LoLower, a &: at.Ast, attr: int, el: int, ei: int):
             eg := ei >= 0 ? sm.LayoutElemGenerator(ei) : ""
             if ek != sm.LK_RAW and not str.Equals(eg, "style") and not str.Equals(eg, "script"):
                 k = SL_TEXT
+            else ek == sm.LK_RAW and str.Equals(sm.LayoutElemTag(ei), "svg"):
+                k = SL_SVG
             else str.Equals(eg, "script") and lo_json_script(a, el):
                 k = SL_JSON
             else:
@@ -747,6 +928,9 @@ func lo_slot_writer(kind: int): str:
     end
     if kind == SL_JSON:
         ret "PageJson"
+    end
+    if kind == SL_SVG:
+        ret "PageSvg"
     end
     ret "PageText"
 end
@@ -1671,6 +1855,9 @@ func lo_em_owner(a &: at.Ast, prog: int, owner: int, names: Vector<str>):
         base_empty := sm.LayoutHasEmptyFallback(a, an.a) and str.Len(val_str(a, cur)) == 0
         computed := ok and not base_empty and not lo_em_value_ok(a, prog, cur, names, sa0.prop)
         if computed and shows:
+            ok = false
+        end
+        if ok and sa0.rel != 0:
             ok = false
         end
         if ok and sa0.state != 0 and str.Len(lo_state_suffix(sa0.state)) == 0:

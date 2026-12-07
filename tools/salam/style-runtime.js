@@ -11,6 +11,7 @@ var __stSeen = {},
     ":invalid",
     "::placeholder",
     "::selection",
+    ":focus-visible",
   ];
 var __stUnit = {
   px: "px",
@@ -507,6 +508,41 @@ function __stTrack(t) {
   }
   return null;
 }
+function __stSpring(k, c, t) {
+  var w0, z, settle, tau, wd, r, r1, r2, slow;
+  if (t >= 1) {
+    return 1;
+  }
+  if (t <= 0) {
+    return 0;
+  }
+  w0 = Math.sqrt(k);
+  z = c / (2 * w0);
+  slow = z > 1 ? 1 / (z + Math.sqrt(z * z - 1)) : 1;
+  if (z <= 0) {
+    settle = (8 * Math.PI) / w0;
+  } else if (z < 1) {
+    settle = 6.907755278982137 / (z * w0);
+  } else {
+    settle = 6.907755278982137 / (w0 * slow);
+  }
+  tau = t * settle;
+  if (z < 1) {
+    wd = w0 * Math.sqrt(1 - z * z);
+    return (
+      1 -
+      Math.exp(-(z * w0 * tau)) *
+        (Math.cos(wd * tau) + ((z * w0) / wd) * Math.sin(wd * tau))
+    );
+  }
+  if (z === 1) {
+    return 1 - Math.exp(-(w0 * tau)) * (1 + w0 * tau);
+  }
+  r = Math.sqrt(z * z - 1);
+  r1 = -(w0 * slow);
+  r2 = -(w0 * (z + r));
+  return 1 + (r2 * Math.exp(r1 * tau) - r1 * Math.exp(r2 * tau)) / (r1 - r2);
+}
 function __stEase(t) {
   var w = __stK[__stKey(t)],
     c,
@@ -542,6 +578,13 @@ function __stEase(t) {
   ) {
     return "steps(" + p[0] + ")";
   }
+  if (c.n === "spring" && p.length === 2 && p[0] > 0 && p[1] >= 0) {
+    x = [];
+    for (i = 0; i <= 40; i++) {
+      x.push(__stFmt(__stSpring(p[0], p[1], i / 40)));
+    }
+    return "linear(" + x.join(",") + ")";
+  }
   return null;
 }
 function __stPaint(t) {
@@ -556,6 +599,9 @@ function __stPaint(t) {
     p,
     w,
     at,
+    toks,
+    sz,
+    x,
     a;
   col = __stColor(t, 0);
   if (col) {
@@ -584,11 +630,39 @@ function __stPaint(t) {
     }
     m = "linear-gradient";
   } else if (c.n === "radial") {
-    w = __stK[__stKey(parts[0])];
+    toks = parts.length ? parts[0].replace(/^"([^"]*)"$/, "$1").split(" ") : [];
+    w = __stK[__stKey(toks[0] || "")];
     head = "ellipse";
+    sz = null;
     if (w === "circle" || w === "ellipse") {
       head = w;
       from = 1;
+      sz = toks.slice(1);
+    }
+    if ((!sz || !sz.length) && parts.length > from) {
+      toks = parts[from].replace(/^"([^"]*)"$/, "$1").split(" ");
+      for (i = 0; i < toks.length; i++) {
+        if (__stLen(toks[i], false, true) === null) {
+          break;
+        }
+      }
+      if (i === toks.length && toks.length <= 2) {
+        sz = toks;
+        from++;
+      }
+    }
+    if (sz && sz.length) {
+      if (sz.length !== (head === "circle" ? 1 : 2)) {
+        return null;
+      }
+      for (i = 0; i < sz.length; i++) {
+        x = __stLen(sz[i], false, true);
+        if (x === null) {
+          return null;
+        }
+        sz[i] = x;
+      }
+      head += " " + sz.join(" ");
     }
     m = "radial-gradient";
   } else if (c.n === "conic") {
@@ -809,11 +883,19 @@ function __stCss(prop, text) {
       if (!x) {
         return null;
       }
+      if (d.n === "mask image" && __stColor(parts[i], 0)) {
+        return null;
+      }
       if (i === parts.length - 1 && __stColor(parts[i], 0)) {
         css = __stColor(parts[i], 0);
       } else {
         out.push(x);
       }
+    }
+    if (d.n === "mask image") {
+      return (
+        "-webkit-mask-image:" + out.join(",") + ";mask-image:" + out.join(",")
+      );
     }
     return (
       "background-color:" +

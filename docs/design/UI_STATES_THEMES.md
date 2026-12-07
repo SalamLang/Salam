@@ -257,6 +257,49 @@ A state block holds style attributes only (E230) and does not nest (E231).
 `before` and `after` are not state blocks: they are web-only pseudo content, not
 part of the state table, and have no native meaning.
 
+### Group and peer states
+
+React and Tailwind style a child by the state of an ancestor (`group-hover`) or
+of an earlier sibling (`peer-checked`). The page language has the same, with
+no class names to invent:
+
+```salam
+box:
+    group = true
+    box:
+        group hover scale = 1.1
+        group focus visible opacity = 1
+        group focus within:
+            color = "#4ecde2"
+        end
+    end
+end
+input:
+    peer = true
+end
+label:
+    peer focus visible outline = 2, "solid", "#4ecde2"
+    peer checked background = "#4ecde2"
+end
+```
+
+`group = true` (Persian `گروه = درست`) and `peer = true` (`همتا = درست`) give
+the element a generated marker class, taken from the same sequence as the other
+generated classes, so every use of a component gets its own marker. A style
+attribute may start with `group` or `peer` (`گروه`, `همتا`) followed by any
+state except `placeholder` and `selection`, in the same language as the state
+word, and the block form (`group hover:`) works like the other state blocks.
+`group` emits `.marker:hover .child{...}` for every enclosing element with
+`group = true` (any of them lights the child, as in Tailwind). `peer` emits
+`.marker:checked ~ .child{...}` for every earlier sibling with `peer = true`.
+The specificity is that of the state rule of the element itself plus one class.
+
+Limits: the value must be fixed text (a variable, a runtime expression or an
+`if` condition is error E018), a group or peer style without a matching marker
+is a build error, and the native toolkit ignores these attributes. `group = card`
+and `in card hover`, the named form listed in the table of conditions, is still
+planned; `group` takes only `true` or `false` today.
+
 ### Diagnostics
 
 | code | kind | message |

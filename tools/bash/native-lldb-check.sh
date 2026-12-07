@@ -143,7 +143,7 @@ lim() {
 out="$DIR/lldb_arm64.txt"
 chmod +x "$DIR/dg_arm64"
 (cd "$DIR" && lim 300 lldb --batch --no-lldbinit \
-    -o "breakpoint set -n salam_main_area_Pt_f64" -o "breakpoint set -f dg.salam -l 9" \
+    -o "breakpoint set -n salam__main_area_Pt_f64" -o "breakpoint set -f dg.salam -l 9" \
     -o "breakpoint set -f dg.salam -l 21" -o "breakpoint set -n salam_panic" \
     -o run -o "frame variable" -o continue -o "frame variable" -o continue -o "frame variable" \
     -o continue -o "thread backtrace" -o kill -- "$DIR/dg_arm64" >"$out" 2>&1)
@@ -162,7 +162,7 @@ fi
 f0=$fail
 xo="$DIR/lldb_x86_64.txt"
 (cd "$DIR" && lim 120 lldb --batch --no-lldbinit \
-    -o "breakpoint set -n salam_main_area_Pt_f64" -o "breakpoint set -f dg.salam -l 21" \
+    -o "breakpoint set -n salam__main_area_Pt_f64" -o "breakpoint set -f dg.salam -l 21" \
     -o "image dump sections dg_x86_64" -- "$DIR/dg_x86_64" >"$xo" 2>&1)
 check "$xo" "\`area + " "x86_64 function breakpoint"
 check "$xo" "__TEXT.__eh_frame" "x86_64 unwind table"

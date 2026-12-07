@@ -235,6 +235,12 @@ properties (page settings such as `title`, written in an `if` outside every
 element, still work): anything else is E255 or E436 at its own line, and a state block
 given something that is not a style property is E435.
 
+A component is not an element: it puts its body where it is used. An attribute
+therefore goes inside an element of that body, and one written directly in the
+component, or in an `if` or `each` of its body, is E437. Page settings such as
+`title` and `description` are the exception. In a component with variables that
+change or a hook they work only in a route file.
+
 ## Reactivity
 
 The page writes plain variables and handlers; the compiler works out who

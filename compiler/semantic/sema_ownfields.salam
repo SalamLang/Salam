@@ -522,6 +522,21 @@ func of_mentions(a &: at.Ast, nid: int, name: str): bool:
     ret refs.Len() > 0
 end
 
+func of_reads_field(a &: at.Ast, st: int, field: str): bool:
+    if st == 0 or at.KindOf(a, st) != at.AST_ASSIGN:
+        ret false
+    end
+    mut members := Vector {} as Vector<int>
+    defer members.Free()
+    su_collect_kind(a, at.At(a, st).b, at.AST_MEMBER, members)
+    each m in members:
+        if str.Equals(at.At(a, m).name, field):
+            ret true
+        end
+    end
+    ret false
+end
+
 func of_line_indent(s &: Sema, a &: at.Ast, nid: int, out &: str): bool:
     n := at.Get(a, nid)
     if str.Len(n.src_file) > 0 and not str.Equals(n.src_file, s.file):
@@ -598,7 +613,12 @@ func of_report(
     if callee != 0:
         of_label(s, a, inner, i18.Tr("the method assigns here without freeing the old value"))
         mname := at.At(a, callee).name
-        help := i18.Tr("free the old value inside the method before it assigns the new one, for example with mem.Free(this.field as void*)")
+        mut help := i18.Tr("free the old value inside the method before it assigns the new one, for example with mem.Free(this.field as void*)")
+        if not all:
+            help = i18.Tr("do not just add a free: on some paths the field was already freed or holds a value that is not its own, so freeing it can crash. Free it only on the paths where it still owns the string")
+        else of_reads_field(a, inner, field):
+            help = i18.Tr("the new value is made from the old one, so do not free it first: inside the method, put the new value in a temporary variable, then free the old one with mem.Free(this.field as void*), then assign the temporary")
+        end
         if all:
             serr_help(
                 s,
@@ -631,7 +651,12 @@ func of_report(
     if all:
         of_free_fix(s, a, node, at.At(a, node).a)
     end
-    help2 := i18.Tr("free the old value first with mem.Free(x.field as void*), then assign the new one")
+    mut help2 := i18.Tr("free the old value first with mem.Free(x.field as void*), then assign the new one")
+    if not all:
+        help2 = i18.Tr("do not just add a free: on some paths the field was already freed or holds a value that is not its own, so freeing it can crash. Free it only on the paths where it still owns the string")
+    else of_reads_field(a, node, field):
+        help2 = i18.Tr("the new value is made from the old one, so do not free it first: put the new value in a temporary variable, then free the old one with mem.Free(x.field as void*), then assign the temporary")
+    end
     if all:
         serr_help(
             s,
@@ -1012,7 +1037,7 @@ func of_report_exits(s &: Sema, a &: at.Ast, f &: OfFlow):
                 co.ArgStr(f.names.Get(i)),
                 co.ArgStr(f.fields.Get(i))
             ),
-            i18.Tr("free it on every path before the function returns, for example with a defer right after the declaration")
+            i18.Tr("free it on the paths that do not, before the function returns; if you add a defer right after the declaration, remove the other frees of it")
         )
     end
 end

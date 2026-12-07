@@ -23,6 +23,7 @@ const LK_W_LOOP := 3
 pub struct LkSt:
     pub live: bool = false
     pub site: Vector<int> = Vector {}
+    pub maybe: Vector<bool> = Vector {}
 end
 
 pub struct Lk:
@@ -251,6 +252,7 @@ end
 
 func lk_st_free(st &: LkSt):
     st.site.Free()
+    st.maybe.Free()
 end
 
 func lk_st_clone(st: LkSt): LkSt:
@@ -258,6 +260,7 @@ func lk_st_clone(st: LkSt): LkSt:
     out.live = st.live
     repeat st.site.Len() in i:
         out.site.Push(st.site.Get(i))
+        out.maybe.Push(st.maybe.Get(i))
     end
     ret out
 end
@@ -269,8 +272,10 @@ func lk_st_join(dst &: LkSt, src &: LkSt): bool:
     if not dst.live:
         dst.live = true
         dst.site.Clear()
+        dst.maybe.Clear()
         repeat src.site.Len() in i:
             dst.site.Push(src.site.Get(i))
+            dst.maybe.Push(src.maybe.Get(i))
         end
         ret true
     end
@@ -283,6 +288,10 @@ func lk_st_join(dst &: LkSt, src &: LkSt): bool:
             changed = true
         else x < 0 and d == 0:
             dst.site.Set(i, x)
+            changed = true
+        end
+        if src.maybe.Get(i) and not dst.maybe.Get(i):
+            dst.maybe.Set(i, true)
             changed = true
         end
     end
@@ -361,8 +370,127 @@ func lk_site_span(a &: at.Ast, site: int): co.SrcSpan:
     )
 end
 
+func lk_maybe_borrowed(s &: Sema, l &: Lk, a &: at.Ast, ci: int): bool:
+    kind := l.kinds.Get(ci)
+    if lk_fresh(s, a, l.body, kind, at.At(a, l.decls.Get(ci)).a) == 0:
+        ret true
+    end
+    mut asg := Vector {} as Vector<int>
+    defer asg.Free()
+    su_collect_kind(a, l.body, at.AST_ASSIGN, asg)
+    each x in asg:
+        xn := at.At(a, x)
+        if xn.a == 0 or at.KindOf(a, xn.a) != at.AST_IDENTIFIER or
+            not str.Equals(at.At(a, xn.a).name, l.names.Get(ci)):
+            continue
+        end
+        if not (xn.op == tok.TK_PLUS_EQ and kind == 0) and lk_fresh(s, a, l.body, kind, xn.b) == 0:
+            ret true
+        end
+    end
+    ret false
+end
+
+func lk_over_help(
+    s &: Sema, l &: Lk, a &: at.Ast, ci: int, where: int, borrowed: bool, free_code: str
+): str:
+    name := l.names.Get(ci)
+    kind := l.kinds.Get(ci)
+    wn := at.At(a, where)
+    plus := wn.op == tok.TK_PLUS_EQ
+    if borrowed:
+        if kind != 0:
+            ret co.Format1(
+                i18.Tr(
+                    "do not free '%s' here: on some path it holds a value that is not its own, or one already freed or handed on. Keep each new value in its own variable instead"
+                ),
+                co.ArgStr(name)
+            )
+        end
+        if plus:
+            ret co.Format2(
+                i18.Tr(
+                    "do not free '%s' here: on some path it holds a value that is not its own (such as a parameter or a literal), and '+=' still reads it. Collect the text in a 'str.StringBuilder' ('%s', then 'BufAppend' and 'BufStr')"
+                ),
+                co.ArgStr(name),
+                co.ArgStr(code_disp(s, a, "str.NewBuilder()"))
+            )
+        end
+        ret co.Format2(
+            i18.Tr(
+                "do not free '%s' here: on some path it holds a value that is not its own, or one already freed or handed on. Keep the new value in its own variable, or make every value '%s' gets a new copy with 'str.Clone'"
+            ),
+            co.ArgStr(name),
+            co.ArgStr(name)
+        )
+    end
+    mut refs := Vector {} as Vector<int>
+    su_collect_refs(a, wn.b, name, refs)
+    reads := plus or refs.Len() > 0
+    refs.Free()
+    if not reads:
+        ret co.Format1(
+            i18.Tr("free the old value with '%s' before giving it a new one"), co.ArgStr(free_code)
+        )
+    end
+    if plus or lk_fresh(s, a, l.body, kind, wn.b) != 0:
+        ret co.Format2(
+            i18.Tr(
+                "the new value is made from the old one, so do not free it first: put the new value in a temporary variable, then free the old one with '%s', then assign the temporary to '%s'"
+            ),
+            co.ArgStr(free_code),
+            co.ArgStr(name)
+        )
+    end
+    ret co.Format1(
+        i18.Tr(
+            "do not free '%s' here: the new value is made from the old one and may still point into it. Keep the new value in its own variable instead"
+        ),
+        co.ArgStr(name)
+    )
+end
+
+func lk_exit_help(
+    s &: Sema, l &: Lk, a &: at.Ast, ci: int, site: int, why: int, free_code: str
+): str:
+    name := l.names.Get(ci)
+    kind := l.kinds.Get(ci)
+    if lk_maybe_borrowed(s, l, a, ci):
+        ret co.Format1(
+            i18.Tr(
+                "'%s' can also hold a value that is not its own (such as a parameter or a literal), so freeing it can crash. Make every value it gets a new one before you free it, or keep the new value in its own variable"
+            ),
+            co.ArgStr(name)
+        )
+    end
+    if l.gone.Get(ci):
+        ret co.Format1(
+            i18.Tr("free it with '%s' after its last use, only on the paths that do not hand it on"),
+            co.ArgStr(free_code)
+        )
+    end
+    if why != LK_W_LOOP and site != l.decls.Get(ci):
+        ret co.Format1(i18.Tr("free it with '%s' after its last use on every path"), co.ArgStr(free_code))
+    end
+    ret co.Format2(
+        i18.Tr(
+            "free it with '%s' after its last use on every path, or add '%s' right after it is made when no path hands it on"
+        ),
+        co.ArgStr(free_code),
+        co.ArgStr(lk_free_code(s, a, kind, name, true))
+    )
+end
+
 func lk_report(
-    s &: Sema, l &: Lk, a &: at.Ast, pm &: HashMap<int, int>, ci: int, site: int, where: int, why: int
+    s &: Sema,
+    l &: Lk,
+    a &: at.Ast,
+    pm &: HashMap<int, int>,
+    ci: int,
+    site: int,
+    where: int,
+    why: int,
+    borrowed: bool
 ):
     if not l.report or site <= 0 or ow_has(l.done, ci):
         ret
@@ -385,7 +513,7 @@ func lk_report(
             co.ArgStr(name),
             co.ArgUint(at.At(a, where).begin_line as u64)
         )
-        help = co.Format1(i18.Tr("free the old value with '%s' before giving it a new one"), co.ArgStr(free_code))
+        help = lk_over_help(s, l, a, ci, where, borrowed, free_code)
         label2 = i18.Tr("the old value is overwritten here")
         line2 = at.At(a, where).begin_line as int
         col2 = at.At(a, where).begin_col as int
@@ -402,13 +530,7 @@ func lk_report(
         else:
             msg = co.Format1(i18.Tr("'%s' owns heap memory that is never freed"), co.ArgStr(name))
         end
-        help = co.Format2(
-            i18.Tr(
-                "free it with '%s' after its last use on every path, or add '%s' right after it is made when no path hands it on"
-            ),
-            co.ArgStr(free_code),
-            co.ArgStr(lk_free_code(s, a, kind, name, true))
-        )
+        help = lk_exit_help(s, l, a, ci, site, why, free_code)
         if why == LK_W_RET:
             label2 = i18.Tr("returns here without freeing it")
             line2 = at.At(a, where).begin_line as int
@@ -456,6 +578,7 @@ func lk_walk(l &: Lk, a &: at.Ast, st &: LkSt, nid: int):
         u := l.uses.Get(nid)
         if u == LK_GONE or u == LK_ASG:
             st.site.Set(ci, 0)
+            st.maybe.Set(ci, true)
         else u == LK_GROW and cur < 0:
             st.site.Set(ci, -cur)
         end
@@ -493,10 +616,11 @@ func lk_stmt(s &: Sema, l &: Lk, a &: at.Ast, pm &: HashMap<int, int>, st &: LkS
         if ci >= 0:
             old := st.site.Get(ci)
             if old > 0:
-                lk_report(s, l, a, pm, ci, old, nid, LK_W_LOOP)
+                lk_report(s, l, a, pm, ci, old, nid, LK_W_LOOP, false)
             end
             fr := lk_fresh(s, a, l.body, l.kinds.Get(ci), init)
             st.site.Set(ci, fr == 0 ? 0 : fr * nid)
+            st.maybe.Set(ci, fr == 0)
         end
         ret
     end
@@ -511,13 +635,14 @@ func lk_stmt(s &: Sema, l &: Lk, a &: at.Ast, pm &: HashMap<int, int>, st &: LkS
                 lk_walk(l, a, st, rhs)
                 old := st.site.Get(ci)
                 if old > 0:
-                    lk_report(s, l, a, pm, ci, old, nid, LK_W_OVER)
+                    lk_report(s, l, a, pm, ci, old, nid, LK_W_OVER, st.maybe.Get(ci))
                 end
                 mut fr := lk_fresh(s, a, l.body, l.kinds.Get(ci), rhs)
                 if at.At(a, nid).op == tok.TK_PLUS_EQ:
                     fr = l.kinds.Get(ci) == 0 ? 1 : 0
                 end
                 st.site.Set(ci, fr == 0 ? 0 : fr * nid)
+                st.maybe.Set(ci, fr == 0)
                 ret
             end
         end
@@ -554,9 +679,9 @@ func lk_run_block(
             blk := l.blks.Get(ci)
             bn := at.At(a, blk)
             if last_ret != 0 and ow_in_span(a, last_ret, bn.begin_index, bn.end_index):
-                lk_report(s, l, a, pm, ci, site, last_ret, LK_W_RET)
+                lk_report(s, l, a, pm, ci, site, last_ret, LK_W_RET, false)
             else:
-                lk_report(s, l, a, pm, ci, site, 0, LK_W_END)
+                lk_report(s, l, a, pm, ci, site, 0, LK_W_END, false)
             end
         end
     end
@@ -572,6 +697,7 @@ func lk_solve(s &: Sema, l &: Lk, g &: OwCfg, a &: at.Ast, pm &: HashMap<int, in
     e0.live = true
     repeat l.names.Len():
         e0.site.Push(0)
+        e0.maybe.Push(false)
     end
     ins.Set(OW_ENTRY, e0)
     mut wl := Vector {} as Vector<int>

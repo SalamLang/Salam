@@ -493,7 +493,13 @@ func th_call_result(s &: Sema, a &: at.Ast, nid: int, t: int): int:
         ret sema_err_ty(s)
     end
     if ci >= 0:
-        th_note_source(s, ci, th_releasable_callee(s, a, nid))
+        user := th_user_callee(s, a, nid)
+        th_note_source(s, ci, user != 0 or th_releasable_callee(s, a, nid))
+        if user != 0:
+            mut uc := s.try_ctx.Get(ci)
+            uc.user_calls.Push(user)
+            s.try_ctx.Set(ci, uc)
+        end
     end
     tag := str.FromInt(nid as i64)
     tname := "__tt" + tag
@@ -583,7 +589,8 @@ func th_check_fallback(s &: Sema, a &: at.Ast, nid: int): int:
         lam_n = s.lam.Len()
     })
     et := sema_check_expr(s, a, n.a)
-    _c := s.try_ctx.Pop()
+    mut done := s.try_ctx.Pop()
+    done.user_calls.Free()
     s.loop_depth--
     mut group := s.pre_stmts
     s.pre_stmts = saved_pre
@@ -807,6 +814,106 @@ func th_releasable_callee(s &: Sema, a &: at.Ast, call: int): bool:
     ret false
 end
 
+func th_user_callee(s &: Sema, a &: at.Ast, call: int): int:
+    if not s.call_decl.Has(call):
+        ret 0
+    end
+    callee := at.At(a, call).a
+    if callee != 0 and at.KindOf(a, callee) == at.AST_MEMBER and at.At(a, callee).a != 0:
+        recv := at.At(a, at.At(a, callee).a).sema_type
+        if recv >= 0 and ty_at(s, recv).kind == TY_DYN:
+            ret 0
+        end
+    end
+    d := s.call_decl.Get(call)
+    if d <= 0 or at.TyparamCount(a, d) > 0 or pkg_in_stdlib(at.At(a, d).src_file):
+        ret 0
+    end
+    ret d
+end
+
+func th_leftmost_text(a &: at.Ast, nid: int): bool:
+    if nid == 0:
+        ret false
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_BINARY:
+        ret n.op == tok.TK_PLUS and th_leftmost_text(a, n.a)
+    end
+    ret n.kind == at.AST_LITERAL and n.value_kind == tok.TV_STRING
+end
+
+func th_throws_own_text(a &: at.Ast, nid: int): bool:
+    if nid == 0:
+        ret true
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_TRY or n.kind == at.AST_TRY_PREFIX or n.kind == at.AST_TRY_BLOCK:
+        ret false
+    end
+    if n.kind == at.AST_THROW and not th_leftmost_text(a, n.a):
+        ret false
+    end
+    if not (th_throws_own_text(a, n.a) and th_throws_own_text(a, n.b) and th_throws_own_text(
+        a, n.c
+    ) and th_throws_own_text(a, n.d)):
+        ret false
+    end
+    repeat n.list.Len() in i:
+        if not th_throws_own_text(a, n.list.Get(i)):
+            ret false
+        end
+    end
+    ret true
+end
+
+func th_note_fresh_thrower(s &: Sema, a &: at.Ast, fnid: int):
+    fn := at.At(a, fnid)
+    if not pkg_in_stdlib(fn.src_file) and th_throws_own_text(a, fn.a):
+        s.fresh_throwers.Put(fnid, 1)
+    end
+end
+
+func th_set_flag(a &: at.Ast, id: int, val: bool):
+    mut v := at.Get(a, id)
+    v.op = val ? tok.TK_KW_TRUE : tok.TK_KW_FALSE
+    v.value_bool = val
+    v.value_int = val ? 1 as u64 : 0 as u64
+    at.Put(a, id, v)
+end
+
+func th_decide_releases(s &: Sema, a &: at.Ast):
+    repeat s.rel_flags.Len() in i:
+        th_set_flag(a, s.rel_flags.Get(i), true)
+    end
+    repeat s.rel_flags.Len() in i:
+        if not s.fresh_throwers.Has(s.rel_decls.Get(i)):
+            th_set_flag(a, s.rel_flags.Get(i), false)
+        end
+    end
+    s.rel_flags.Clear()
+    s.rel_decls.Clear()
+end
+
+func th_gate_release(s &: Sema, a &: at.Ast, stmt: int, callees: Vector<int>):
+    sp := span_of(a, stmt)
+    flag := sf_bool_lit(s, a, false, sp)
+    inner := new_node_at(a, at.AST_EXPR_STMT, sp)
+    at.Put(a, inner, at.Get(a, stmt))
+    mut stmts := Vector {} as Vector<int>
+    stmts.Push(inner)
+    gate := th_if(a, sp, flag, th_block_of(a, sp, stmts))
+    stmts.Free()
+    mut gv := at.Get(a, gate)
+    gv.synthetic = true
+    gv.view_glue = true
+    at.Put(a, stmt, gv)
+    repeat callees.Len() in i:
+        s.rel_flags.Push(flag)
+        s.rel_decls.Push(callees.Get(i))
+    end
+end
+
 func th_note_source(s &: Sema, ci: int, owned: bool):
     mut c := s.try_ctx.Get(ci)
     if owned:
@@ -961,13 +1068,13 @@ func th_err_all_stay(a &: at.Ast, ids: Vector<int>, name: str, uses &: int): boo
     ret true
 end
 
-func th_release_after_catch(s &: Sema, a &: at.Ast, body: int, name: str):
+func th_release_after_catch(s &: Sema, a &: at.Ast, body: int, name: str): int:
     if str.Len(name) == 0 or sema_stmt_terminates(s, a, body):
-        ret
+        ret 0
     end
     mut uses := 0
     if not th_err_stays(a, body, name, uses) or uses == 0:
-        ret
+        ret 0
     end
     sp := span_of(a, body)
     mem := new_node_at(a, at.AST_MEMBER, sp)
@@ -982,6 +1089,7 @@ func th_release_after_catch(s &: Sema, a &: at.Ast, body: int, name: str):
     ev.view_glue = true
     at.Put(a, es, ev)
     at.AddChild(a, body, es)
+    ret es
 end
 
 func th_check_try_block(s &: Sema, a &: at.Ast, nid: int):
@@ -1043,8 +1151,13 @@ func th_check_try_block(s &: Sema, a &: at.Ast, nid: int):
     ctx := s.try_ctx.Pop()
     s.pre_stmts.Push(loop)
     if ctx.owned_errs and not ctx.other_errs and not n.view_glue:
-        th_release_after_catch(s, a, n.b, n.name)
+        released := th_release_after_catch(s, a, n.b, n.name)
+        if released != 0 and ctx.user_calls.Len() > 0:
+            th_gate_release(s, a, released, ctx.user_calls)
+        end
     end
+    mut used := ctx.user_calls
+    used.Free()
     if str.Len(errv) > 0:
         bind := th_decl(a, sp, n.name, try_ident(a, sp, errv), false)
         mut hv := at.Get(a, n.b)

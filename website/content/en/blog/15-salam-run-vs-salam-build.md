@@ -88,7 +88,7 @@ The cost of `run` is the compile step on every invocation. The C backend caches 
 
 The options that matter most:
 
-- **Development and release builds.** By default a build keeps the safety checks: array and `Vector` indices are checked at runtime, and signed overflow stops the program. `--release` removes those checks, so an overflowing value wraps, and raises LLVM's optimization from `-O2` to `-O3`. Test with the default, ship with `--release` when you need the speed.
+- **Development and release builds.** By default a build keeps the safety checks: array and `Vector` indices are checked at runtime, and signed overflow up to 64 bits stops the program (JavaScript builds and `i128` wrap instead). `--release` removes those checks, so an overflowing value wraps, and raises LLVM's optimization from `-O2` to `-O3`. Test with the default, ship with `--release` when you need the speed.
 - **Debugging.** `-g` embeds DWARF debug information, and `salam debug app.salam` builds that way and starts GDB or LLDB. `salam memcheck` builds and runs the program under Valgrind or AddressSanitizer.
 - **Backends.** `--backend=c`, `llvm` or `native` picks the code generator; the article [Three ways to generate code](/blog/salam-code-generation-c-llvm-native/) explains the trade-offs.
 - **Targets.** `--target=TRIPLE` cross-compiles, for example to Windows from Linux. See [cross-compiling Salam](/blog/cross-compilation-salam/).

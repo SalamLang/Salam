@@ -40,4 +40,23 @@ for src in examples/ui/calculator.salam tests/en/page/components/component_singl
     done
 done
 
+for lang in en fa; do
+    src=tests/$lang/page/errors/_native_component_recursion.salam
+    out=$(SALAM_STD="$ROOT/std" "$SALAM" check "$src" --ui=native --lang="$lang" --no-color --log-level=error 2>&1)
+    rc=$?
+    case "$rc:$out" in
+    0:*) bad=1 ;;
+    *E455* | *خطا*۴۵۵* | *خطا*455*) bad=0 ;;
+    *) bad=1 ;;
+    esac
+    case "$out" in *E104*) bad=1 ;; esac
+    if [ "$bad" -ne 0 ]; then
+        echo "FAIL $src: expected E455 only"
+        echo "$out" | head -5
+        fail=1
+    else
+        echo "ok   $src rejects a component that uses itself"
+    fi
+done
+
 exit $fail

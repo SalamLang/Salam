@@ -702,14 +702,18 @@ run_worker() {
             html="$WORK/page_${jobid}_$$.html"
             buildlog="$WORK/page_${jobid}_$$.log"
             pflags=$(grep -oE '(FLAGS|پرچم): .*' "$f" | head -1 | sed -E 's/^(FLAGS|پرچم): //' | tr -d '\r')
+            pmin=--no-minify
+            grep -qE '^// MINIFIED' "$f" && pmin=
             # shellcheck disable=SC2086
-            "$SALAM_ABS" build "$f" --platform=web --inline --no-minify --output="$html" --no-color --log-level=error --lang="$lang" $pflags >"$buildlog" 2>&1
+            "$SALAM_ABS" build "$f" --platform=web --inline $pmin --output="$html" --no-color --log-level=error --lang="$lang" $pflags >"$buildlog" 2>&1
             lmiss=""
             lbad=""
             lfirst=""
             if [ -f "$html" ]; then
                 novel="$html.novel"
-                if [ -f "$WORK/page_empty_$lang.html" ]; then
+                if [ -z "$pmin" ]; then
+                    : >"$novel"
+                elif [ -f "$WORK/page_empty_$lang.html" ]; then
                     grep -vxFf "$WORK/page_empty_$lang.html" "$html" >"$novel"
                 else
                     : >"$novel"

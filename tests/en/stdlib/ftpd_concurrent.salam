@@ -1,0 +1,95 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+import ftp
+import ftpd
+import fs.dir
+import mem
+import sync
+
+const root := "/tmp/salam_ftpd_concurrent_en"
+const rounds := 3
+
+mut server := ftpd.Server {}
+mut ready := sync.NewWaitGroup()
+
+func serving():
+    mut cfg := ftpd.NewConfig()
+    cfg.host = "127.0.0.1"
+    cfg.port = 0
+    cfg.root = root
+    cfg.allow_anonymous = true
+    cfg.passive_start = 45200
+    cfg.passive_end = 45260
+    cfg.max_sessions = 2
+    server = ftpd.New(cfg)
+    listening := ftpd.Listen(server)
+    sync.Done(ready)
+    if listening:
+        ftpd.Serve(server)
+    end
+end
+
+func open(): ftp.Client:
+    mut c := ftp.DialTimeout("127.0.0.1", ftpd.Port(server), 3000)
+    if ftp.Ok(c):
+        ftp.FreeLastReply(c)
+        if not ftp.Login(c, "anonymous", ""): c.ok = false end
+        ftp.FreeLastReply(c)
+    end
+    ret c
+end
+
+func finish(c &: ftp.Client):
+    ftp.FreeLastReply(c)
+    ftp.Quit(c)
+    ftp.FreeClient(c)
+end
+
+func transfer(c &: ftp.Client, name: str): bool:
+    wrote := ftp.Write(c, name, name)
+    ftp.FreeLastReply(c)
+    back := ftp.Read(c, name)
+    ftp.FreeLastReply(c)
+    same := back == name
+    if back.Len() > 0: mem.Free(back as void*) end
+    ret wrote and same
+end
+
+func main:
+    dir.MkdirAll(root)
+    sync.Add(ready, 1 as i64)
+    worker := spawn(serving)
+    sync.Wait(ready)
+    mut passed := 0
+    repeat rounds:
+        mut first := open()
+        mut second := open()
+        if ftp.Ok(first) and ftp.Ok(second): passed++ end
+        if transfer(second, "second.txt"): passed++ end
+        if transfer(first, "first.txt"): passed++ end
+        mut third := open()
+        if not ftp.Ok(third) and ftp.LastCode(third) == 421: passed++ end
+        ftp.FreeClient(third)
+        finish(first)
+        finish(second)
+        sync.SleepMs(200)
+    end
+    server.running = false
+    mut wake := open()
+    ftp.FreeClient(wake)
+    join(worker)
+    ftpd.Close(server)
+    dir.RemoveAll(root)
+    println "passed", passed
+end

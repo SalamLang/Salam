@@ -2,6 +2,7 @@ package semantic
 
 import str
 import os
+import mem
 
 include co "../sal_core.salam"
 include tok "../token.salam"
@@ -15,6 +16,57 @@ include lx "../lexer/lexer.salam"
 include ps "../parser/parser.salam"
 include pth "../sal_path.salam"
 
+func unit_package_of(path: str): str:
+    key := co.Share(pth.PathNormalize(path))
+    repeat g_sm_unit_paths.Len() in i:
+        if str.Equals(g_sm_unit_paths.Get(i), key):
+            ret g_sm_unit_names.Get(i)
+        end
+    end
+    ret ""
+end
+
+func unnamed_package(name: str): bool:
+    ret str.Len(name) == 0 or str.Equals(name, "main")
+end
+
+func unit_name_taken(name: str): bool:
+    repeat g_sm_unit_names.Len() in i:
+        if str.Equals(g_sm_unit_names.Get(i), name):
+            ret true
+        end
+    end
+    ret false
+end
+
+func unit_package_assign(path: str): str:
+    known := unit_package_of(path)
+    if str.Len(known) > 0:
+        ret known
+    end
+    stem := pth.PathStem(path)
+    mut base := ""
+    repeat str.Len(stem) in i:
+        b := byte_at(stem, i)
+        if b >= 128 or b == 95 or (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or
+            (b >= 97 and b <= 122):
+            base += str.Substr(stem, i, 1)
+        else:
+            base += "_"
+        end
+    end
+    base += K_SM_UNIT_MARK
+    mut name := base
+    mut n := 2
+    until unit_name_taken(name):
+        name = base + n
+        n++
+    end
+    g_sm_unit_paths.Push(co.Share(pth.PathNormalize(path)))
+    g_sm_unit_names.Push(name)
+    ret name
+end
+
 func scratch_import_node(a &: at.Ast): int:
     id := at.NewNode(a, at.AST_IMPORT)
     mut n := at.Get(a, id)
@@ -24,9 +76,9 @@ func scratch_import_node(a &: at.Ast): int:
 end
 
 func pkg_cache_get(s &: Sema, path: str): int:
-    repeat s.pkg_cache_paths.len() in i:
-        if str.Equals(s.pkg_cache_paths.get(i), path):
-            ret s.pkg_cache_syms.get(i)
+    repeat s.pkg_cache_paths.Len() in i:
+        if str.Equals(s.pkg_cache_paths.Get(i), path):
+            ret s.pkg_cache_syms.Get(i)
         end
     end
     ret 0
@@ -36,7 +88,50 @@ func pkg_in_stdlib(path: str): bool:
     if str.Len(g_sm_stdlib_root) == 0:
         ret str.StartsWith(path, "std/")
     end
-    ret str.StartsWith(path, g_sm_stdlib_root + "/std/")
+    if not str.Equals(g_sm_std_norm_of, g_sm_stdlib_root) or str.Len(g_sm_std_norm) == 0:
+        joined := pth.PathJoin(g_sm_stdlib_root, "std")
+        g_sm_std_norm = pth.PathNormalize(joined)
+        g_sm_std_norm_of = co.Share(str.Clone(g_sm_stdlib_root))
+        mem.Free(joined as void*)
+    end
+    root := g_sm_std_norm
+    mine := pth.PathNormalize(path)
+    found := str.StartsWith(mine, root) and str.Len(mine) > str.Len(root) and byte_at(
+        mine, str.Len(root)
+    ) == 47
+    mem.Free(mine as void*)
+    ret found
+end
+
+func sema_record_links(s &: Sema, a &: at.Ast, prog: int, path: str, pack: int):
+    if s.flink_idx.Has(path):
+        ret
+    end
+    mut f := FileLinks {}
+    dir := dir_of(path)
+    pn := at.Get(a, prog)
+    repeat pn.list.Len() in i:
+        id := pn.list.Get(i)
+        d := at.Get(a, id)
+        if d.kind == at.AST_LINK:
+            mut lib := ""
+            if d.value_kind == tok.TV_STRING:
+                lib = d.value_str
+            end
+            f.libs.Push(lib)
+            f.kinds.Push(d.name)
+        else d.kind == at.AST_IMPORT:
+            mut ipath := d.type_str
+            if str.Len(ipath) == 0:
+                ipath = resolve_import_node(a, dir, id, lp.Code(pack))
+            end
+            if str.Len(ipath) > 0:
+                f.imports.Push(ipath)
+            end
+        end
+    end
+    s.flink_idx.Put(path, s.flinks.Len())
+    s.flinks.Push(f)
 end
 
 func load_package(s &: Sema, a &: at.Ast, path: str, imp: int): int:
@@ -44,10 +139,13 @@ func load_package(s &: Sema, a &: at.Ast, path: str, imp: int): int:
     if cached != 0:
         ret cached
     end
-    repeat s.loading.len() in li:
-        if str.Equals(s.loading.get(li), path):
+    repeat s.loading.Len() in li:
+        if str.Equals(s.loading.Get(li), path):
             serr(
-                s, 8, span_of(a, imp), co.Format1(
+                s,
+                8,
+                span_of(a, imp),
+                co.Format1(
                     i18.Tr("circular import detected: '%s'"), co.ArgStr(path)
                 )
             )
@@ -55,13 +153,33 @@ func load_package(s &: Sema, a &: at.Ast, path: str, imp: int): int:
         end
     end
     mut sf := src.New()
-    if not src.Load(path, sf):
+    if not src.LoadShared(path, sf):
         if os.Exists(path):
             serr(s, 8, span_of(a, imp), co.Format1(i18.Tr("cannot read '%s'"), co.ArgStr(path)))
+        else str.Len(
+            g_sm_stdlib_root
+        ) > 0 and misnamed_std_folder(g_sm_stdlib_root) and pkg_in_stdlib(path):
+            serr(
+                s,
+                8,
+                span_of(a, imp),
+                co.Format1(
+                    i18.Tr(
+                        "the standard library folder '%s' is not named 'std'; rename it to 'std', or give the folder that contains it"
+                    ),
+                    co.ArgStr(g_sm_stdlib_root)
+                )
+            )
         else str.Len(g_sm_stdlib_root) == 0 and str.StartsWith(path, "std/"):
             serr(
-                s, 8, span_of(a, imp), co.Format1(
-                    i18.Tr("the Salam standard library was not found (needed '%s'); reinstall Salam or set SALAM_STD to its 'std' folder"), co.ArgStr(path)
+                s,
+                8,
+                span_of(a, imp),
+                co.Format1(
+                    i18.Tr(
+                        "the Salam standard library was not found (needed '%s'); reinstall Salam or set SALAM_STD to its 'std' folder"
+                    ),
+                    co.ArgStr(path)
                 )
             )
         else:
@@ -92,15 +210,16 @@ func load_package(s &: Sema, a &: at.Ast, path: str, imp: int): int:
     if not lx_ok or not ps_ok or not cc_ok:
         s.pkg_source_failed = true
     end
+    sema_record_links(s, a, prog, path, pack)
     sema_check_toplevel_order_in_file(s, a, prog, path)
 
     files := package_files(path)
-    defer files.free()
+    defer files.Free()
     mut fi := 1
-    until fi < files.len():
-        fpath := files.get(fi)
+    until fi < files.Len():
+        fpath := files.Get(fi)
         mut fsf := src.New()
-        if src.Load(fpath, fsf):
+        if src.LoadShared(fpath, fsf):
             mut s_log2 := s.log
             lg.AddDiagSource(s_log2, fpath, fsf.text, fsf.len)
             s.log = s_log2
@@ -117,13 +236,19 @@ func load_package(s &: Sema, a &: at.Ast, path: str, imp: int): int:
             if not f_lx_ok or not f_ps_ok or not f_cc_ok:
                 s.pkg_source_failed = true
             end
+            sema_record_links(s, a, fprog, fpath, pack)
             sema_check_toplevel_order_in_file(s, a, fprog, fpath)
             merge_program(a, prog, fprog)
         end
         fi++
     end
-    lg.Log(s.log, lg.PH_SEMANTIC, lg.LOG_DEBUG, "resolving package " + path)
+    if lg.Enabled(s.log, lg.LOG_DEBUG):
+        lg.Log(s.log, lg.PH_SEMANTIC, lg.LOG_DEBUG, "resolving package " + path)
+    end
 
+    if unnamed_package(at.Get(a, prog).name) and not pkg_in_stdlib(path):
+        at.SetName(a, prog, unit_package_assign(path))
+    end
     prog_name := at.Get(a, prog).name
     pkgscope := scope_new(s, SCOPE_GLOBAL, 0)
     mut pgv := scope_at(s, pkgscope)
@@ -139,6 +264,8 @@ func load_package(s &: Sema, a &: at.Ast, path: str, imp: int): int:
     save_prog := s.program
     save_pending := s.pending
     save_in_pkg := s.in_pkg
+    save_skip_bodies := s.skip_bodies
+    save_lazy_cur := s.lazy_cur
     save_gen_pkg := s.gen_pkg
     save_self_type := s.self_type
     save_cur_func := s.cur_func
@@ -178,6 +305,21 @@ func load_package(s &: Sema, a &: at.Ast, path: str, imp: int): int:
     s.lam = Vector {} as Vector<LambdaCtx>
     s.match_yield_collect = Vector {} as Vector<MatchYield>
     s.in_pkg = true
+    s.skip_bodies = s.skip_std and pkg_in_stdlib(path)
+    if s.skip_bodies:
+        if lg.Enabled(s.log, lg.LOG_DEBUG):
+            lg.Log(
+                s.log, lg.PH_SEMANTIC, lg.LOG_DEBUG, "deferring body checks of std package " + path
+            )
+        end
+        s.lazy_cur = s.lazy_global.Len()
+        s.lazy_global.Push(pkgscope)
+        s.lazy_prog.Push(prog)
+        s.lazy_dir.Push(dir_of(path))
+        s.lazy_pkg.Push(str.Len(prog_name) > 0 ? prog_name : "main")
+        s.lazy_lang.Push(lp.Code(pack))
+        s.lazy_file.Push(path)
+    end
     s.global = pkgscope
     s.cur = pkgscope
     s.dir = dir_of(path)
@@ -186,7 +328,7 @@ func load_package(s &: Sema, a &: at.Ast, path: str, imp: int): int:
     s.file = path
     s.program = prog
     s.pending = Vector {} as Vector<int>
-    s.loading.push(path)
+    s.loading.Push(path)
     load_imports(s, a, prog)
     err_prelude_scan(s, a, prog)
     sema_collect(s, a, prog)
@@ -198,8 +340,10 @@ func load_package(s &: Sema, a &: at.Ast, path: str, imp: int): int:
             sema_check_unused_imports(s, a)
         end
     end
-    _lp0 := s.loading.pop()
+    _lp0 := s.loading.Pop()
     s.in_pkg = save_in_pkg
+    s.skip_bodies = save_skip_bodies
+    s.lazy_cur = save_lazy_cur
     s.global = save_global
     s.cur = save_cur
     s.dir = save_dir
@@ -207,17 +351,17 @@ func load_package(s &: Sema, a &: at.Ast, path: str, imp: int): int:
     s.lang = save_lang
     s.file = save_file
     s.program = save_prog
-    s.pending.free()
+    s.pending.Free()
     s.pending = save_pending
-    s.lam.free()
+    s.lam.Free()
     s.lam = save_lam
-    s.match_yield_collect.free()
+    s.match_yield_collect.Free()
     s.match_yield_collect = save_yield
-    s.pre_stmts.free()
+    s.pre_stmts.Free()
     s.pre_stmts = save_pre
     s.pre_ok = save_pre_ok
     s.try_marks = save_try_marks
-    s.try_ctx.free()
+    s.try_ctx.Free()
     s.try_ctx = save_try_ctx
     s.gen_pkg = save_gen_pkg
     s.self_type = save_self_type
@@ -238,21 +382,285 @@ func load_package(s &: Sema, a &: at.Ast, path: str, imp: int): int:
     pkv.pkgname = str.Len(prog_name) > 0 ? prog_name : "main"
     pkv.decl = prog
     sym_put(s, pk, pkv)
-    s.pkg_cache_paths.push(path)
-    s.pkg_cache_syms.push(pk)
+    check_package_name_clash(s, a, path, pkv.pkgname, imp)
+    s.pkg_cache_paths.Push(path)
+    s.pkg_cache_syms.Push(pk)
     ret pk
+end
+
+func lazy_demand(s &: Sema, decl: int):
+    if not s.skip_std or decl == 0 or s.lazy_wanted.Has(decl):
+        ret
+    end
+    s.lazy_wanted.Put(decl, true)
+    s.lazy_queue.Push(decl)
+end
+
+func lazy_drain(s &: Sema, a &: at.Ast):
+    n0 := s.own_fns.Len()
+    mut kpos := Vector {} as Vector<int>
+    mut ke := Vector {} as Vector<int>
+    defer kpos.Free()
+    defer ke.Free()
+    mut qi := 0
+    until qi < s.lazy_queue.Len():
+        decl := s.lazy_queue.Get(qi)
+        qi++
+        if not s.lazy_idx.Has(decl):
+            continue
+        end
+        e := s.lazy_idx.Get(decl)
+        if sig_at(s, s.lazy_sig.Get(e)).checked:
+            continue
+        end
+        before := s.own_fns.Len()
+        lazy_check_entry(s, a, e)
+        mut pos := s.lazy_ownpos.Get(e)
+        if pos < s.own_done:
+            pos = s.own_done
+        end
+        repeat s.own_fns.Len() - before:
+            kpos.Push(pos)
+            ke.Push(e)
+        end
+    end
+    if s.own_fns.Len() > n0:
+        lazy_reorder_own(s, n0, kpos, ke)
+    end
+end
+
+func lazy_key_less(kpos: Vector<int>, ke: Vector<int>, x: int, y: int): bool:
+    if kpos.Get(x) != kpos.Get(y):
+        ret kpos.Get(x) < kpos.Get(y)
+    end
+    if ke.Get(x) != ke.Get(y):
+        ret ke.Get(x) < ke.Get(y)
+    end
+    ret x < y
+end
+
+func lazy_reorder_own(s &: Sema, n0: int, kpos: Vector<int>, ke: Vector<int>):
+    m := s.own_fns.Len() - n0
+    mut order := Vector {} as Vector<int>
+    defer order.Free()
+    repeat m in i:
+        order.Push(i)
+    end
+    mut i := 1
+    until i < m:
+        cur := order.Get(i)
+        mut j := i - 1
+        until j >= 0 and lazy_key_less(kpos, ke, cur, order.Get(j)):
+            order.Set(j + 1, order.Get(j))
+            j--
+        end
+        order.Set(j + 1, cur)
+        i++
+    end
+    mut nf := Vector {} as Vector<int>
+    mut ng := Vector {} as Vector<int>
+    mut nfile := Vector {} as Vector<str>
+    mut nder := Vector {} as Vector<bool>
+    mut t := 0
+    repeat n0 + 1 in p:
+        until t < m and kpos.Get(order.Get(t)) <= p:
+            src_i := n0 + order.Get(t)
+            nf.Push(s.own_fns.Get(src_i))
+            ng.Push(s.own_glob.Get(src_i))
+            nfile.Push(s.own_file.Get(src_i))
+            nder.Push(s.own_derive.Get(src_i))
+            t++
+        end
+        if p < n0:
+            nf.Push(s.own_fns.Get(p))
+            ng.Push(s.own_glob.Get(p))
+            nfile.Push(s.own_file.Get(p))
+            nder.Push(s.own_derive.Get(p))
+        end
+    end
+    s.own_fns.Free()
+    s.own_glob.Free()
+    s.own_file.Free()
+    s.own_derive.Free()
+    s.own_fns = nf
+    s.own_glob = ng
+    s.own_file = nfile
+    s.own_derive = nder
+    repeat s.own_fns.Len() in k:
+        s.own_idx.Put(s.own_fns.Get(k), k)
+    end
+end
+
+func lazy_check_entry(s &: Sema, a &: at.Ast, e: int):
+    ctx := s.lazy_ctx.Get(e)
+    decl := s.lazy_decl.Get(e)
+    save_global := s.global
+    save_cur := s.cur
+    save_dir := s.dir
+    save_pkg := s.pkg
+    save_lang := s.lang
+    save_file := s.file
+    save_prog := s.program
+    save_pending := s.pending
+    save_in_pkg := s.in_pkg
+    save_skip_bodies := s.skip_bodies
+    save_gen_pkg := s.gen_pkg
+    save_self_type := s.self_type
+    save_static_owner := s.static_owner
+    save_cur_func := s.cur_func
+    save_expected := s.expected
+    save_loop_depth := s.loop_depth
+    save_switch_depth := s.switch_depth
+    save_each_n := s.each_n
+    save_arm_depth := s.match_arm_depth
+    save_yield_exp := s.match_yield_expected
+    save_yield_act := s.match_yield_active
+    save_gen_inst := s.in_generic_inst
+    save_in_derive := s.in_derive
+    save_requal := s.requal
+    save_lam := s.lam
+    save_yield := s.match_yield_collect
+    save_pre := s.pre_stmts
+    save_pre_ok := s.pre_ok
+    save_try_marks := s.try_marks
+    save_try_ctx := s.try_ctx
+    s.pre_stmts = Vector {} as Vector<int>
+    s.pre_ok = false
+    s.try_marks = 0
+    s.try_ctx = Vector {} as Vector<TryCtx>
+    s.gen_pkg = 0
+    s.self_type = TYPE_NONE
+    s.static_owner = 0
+    s.cur_func = 0
+    s.expected = TYPE_NONE
+    s.loop_depth = 0
+    s.switch_depth = 0
+    s.each_n = 0
+    s.match_arm_depth = 0
+    s.match_yield_expected = TYPE_NONE
+    s.match_yield_active = false
+    s.in_generic_inst = false
+    s.in_derive = false
+    s.requal = false
+    s.lam = Vector {} as Vector<LambdaCtx>
+    s.match_yield_collect = Vector {} as Vector<MatchYield>
+    s.in_pkg = true
+    s.skip_bodies = false
+    s.global = s.lazy_global.Get(ctx)
+    s.cur = s.global
+    s.dir = s.lazy_dir.Get(ctx)
+    s.pkg = s.lazy_pkg.Get(ctx)
+    s.lang = s.lazy_lang.Get(ctx)
+    s.file = s.lazy_file.Get(ctx)
+    s.program = s.lazy_prog.Get(ctx)
+    s.pending = Vector {} as Vector<int>
+    _sf := sema_use_decl_file(s, a, decl)
+    check_function(s, a, decl, s.lazy_owner.Get(e), s.lazy_sig.Get(e))
+    sema_check_pending(s, a)
+    s.in_pkg = save_in_pkg
+    s.skip_bodies = save_skip_bodies
+    s.global = save_global
+    s.cur = save_cur
+    s.dir = save_dir
+    s.pkg = save_pkg
+    s.lang = save_lang
+    s.file = save_file
+    s.program = save_prog
+    s.pending.Free()
+    s.pending = save_pending
+    s.lam.Free()
+    s.lam = save_lam
+    s.match_yield_collect.Free()
+    s.match_yield_collect = save_yield
+    s.pre_stmts.Free()
+    s.pre_stmts = save_pre
+    s.pre_ok = save_pre_ok
+    s.try_marks = save_try_marks
+    s.try_ctx.Free()
+    s.try_ctx = save_try_ctx
+    s.gen_pkg = save_gen_pkg
+    s.self_type = save_self_type
+    s.static_owner = save_static_owner
+    s.cur_func = save_cur_func
+    s.expected = save_expected
+    s.loop_depth = save_loop_depth
+    s.switch_depth = save_switch_depth
+    s.each_n = save_each_n
+    s.match_arm_depth = save_arm_depth
+    s.match_yield_expected = save_yield_exp
+    s.match_yield_active = save_yield_act
+    s.in_generic_inst = save_gen_inst
+    s.in_derive = save_in_derive
+    s.requal = save_requal
+end
+
+func check_package_name_clash(s &: Sema, a &: at.Ast, path: str, name: str, imp: int):
+    if str.Equals(name, "main") or str.Equals(path, s.pkg_prelude_path):
+        ret
+    end
+    npath := co.Share(pth.PathNormalize(path))
+    repeat s.pkg_cache_paths.Len() in i:
+        other := s.pkg_cache_paths.Get(i)
+        if str.Equals(other, s.pkg_prelude_path) or str.Equals(
+            co.Share(pth.PathNormalize(other)), npath
+        ):
+            continue
+        end
+        if str.Equals(sym_at(s, s.pkg_cache_syms.Get(i)).pkgname, name):
+            msg := co.Format3(
+                i18.Tr(
+                    "package name '%s' is claimed by two different files ('%s' and '%s'); rename one of them"
+                ),
+                co.ArgStr(name),
+                co.ArgStr(other),
+                co.ArgStr(path)
+            )
+            if str.Contains(other, "@v") and str.Contains(path, "@v"):
+                serr_help(
+                    s,
+                    8,
+                    span_of(a, imp),
+                    msg,
+                    str.Trim(
+                        i18.Tr(
+                            "  two major versions of one package are in this build; to be used beside the older one, the newer major needs its own entry file and package name (for example greet2.salam with 'package greet2')"
+                        )
+                    )
+                )
+            else:
+                serr(s, 8, span_of(a, imp), msg)
+            end
+            ret
+        end
+    end
 end
 
 func report_package_import(s &: Sema, sp: co.SrcSpan, spec: str, path: str, code: int):
     mut msg := ""
     if code == pm.RES_NO_PROJECT:
-        msg = co.Format2(i18.Tr("package '%s' can only be imported inside a project; run 'salam init', then: salam add %s"), co.ArgStr(spec), co.ArgStr(spec))
+        msg = co.Format2(
+            i18.Tr(
+                "package '%s' can only be imported inside a project; run 'salam init', then: salam add %s"
+            ),
+            co.ArgStr(spec),
+            co.ArgStr(spec)
+        )
     else code == pm.RES_NOT_DEPENDENCY:
-        msg = co.Format2(i18.Tr("package '%s' is not a dependency of this project; run: salam add %s"), co.ArgStr(spec), co.ArgStr(spec))
+        msg = co.Format2(
+            i18.Tr("package '%s' is not a dependency of this project; run: salam add %s"),
+            co.ArgStr(spec),
+            co.ArgStr(spec)
+        )
     else code == pm.RES_NOT_FETCHED:
-        msg = co.Format1(i18.Tr("package '%s' is not downloaded yet; run: salam deps"), co.ArgStr(spec))
+        msg = co.Format1(
+            i18.Tr("package '%s' is not downloaded yet; run: salam deps"), co.ArgStr(spec)
+        )
     else code == pm.RES_NO_ENTRY:
-        msg = co.Format2(i18.Tr("package '%s' has no entry file (looked for '%s')"), co.ArgStr(spec), co.ArgStr(path))
+        msg = co.Format2(
+            i18.Tr("package '%s' has no entry file (looked for '%s')"),
+            co.ArgStr(spec),
+            co.ArgStr(path)
+        )
     else:
         msg = co.Format1(i18.Tr("cannot read salam.toml in '%s'"), co.ArgStr(pm.ProjectRoot()))
     end
@@ -273,8 +681,16 @@ func load_import_file(s &: Sema, a &: at.Ast, imp: int):
     if is_file and str.StartsWith(spec, "./"):
         rest := str.Substr(spec, 2, str.Len(spec) - 2)
         serr(
-            s, 8, sp, co.Format3(
-                i18.Tr("include path '%s' must not start with './'; write '%s' for a file next to this one, or '@/%s' from the project root"), co.ArgStr(spec), co.ArgStr(rest), co.ArgStr(rest)
+            s,
+            8,
+            sp,
+            co.Format3(
+                i18.Tr(
+                    "include path '%s' must not start with './'; write '%s' for a file next to this one, or '@/%s' from the project root"
+                ),
+                co.ArgStr(spec),
+                co.ArgStr(rest),
+                co.ArgStr(rest)
             )
         )
         ret
@@ -292,15 +708,23 @@ func load_import_file(s &: Sema, a &: at.Ast, imp: int):
     end
     if is_file and not src.HasOverlay(path) and not os.Exists(path):
         serr(
-            s, 8, sp, co.Format2(
-                i18.Tr("included file not found: '%s' (looked for '%s')"), co.ArgStr(spec), co.ArgStr(path)
+            s,
+            8,
+            sp,
+            co.Format2(
+                i18.Tr("included file not found: '%s' (looked for '%s')"),
+                co.ArgStr(spec),
+                co.ArgStr(path)
             )
         )
         ret
     end
     if is_file and not src.HasOverlay(path) and os.IsDir(path):
         serr(
-            s, 8, sp, co.Format1(i18.Tr("'%s' is a directory, not a file to include"), co.ArgStr(spec))
+            s,
+            8,
+            sp,
+            co.Format1(i18.Tr("'%s' is a directory, not a file to include"), co.ArgStr(spec))
         )
         ret
     end
@@ -313,7 +737,7 @@ func load_import_file(s &: Sema, a &: at.Ast, imp: int):
         ret
     end
     at.SetTypeStr(a, imp, path)
-    s.pkg_imported.push(path)
+    s.pkg_imported.Push(path)
     pk := load_package(s, a, path, imp)
     if pk == 0:
         ret
@@ -333,7 +757,9 @@ func load_import_file(s &: Sema, a &: at.Ast, imp: int):
     else:
         _b1 := scope_define(s, s.cur, bind)
     end
-    if str.Len(pkv.pkgname) > 0 and not str.Equals(pkv.pkgname, local) and scope_lookup_local(s, s.cur, pkv.pkgname) == 0:
+    if str.Len(pkv.pkgname) > 0 and not str.Equals(pkv.pkgname, local) and scope_lookup_local(
+        s, s.cur, pkv.pkgname
+    ) == 0:
         mut pkgname_ok := lang0(s.lang) == 0 or lang0(s.lang) == 101
         if not pkgname_ok and pkv.decl != 0:
             want := alias_for_lang(at.Aliases(a, at.Get(a, pkv.decl).ext), s.lang)
@@ -352,10 +778,12 @@ func load_import_file(s &: Sema, a &: at.Ast, imp: int):
     if pkv.decl != 0:
         al := at.Aliases(a, at.Get(a, pkv.decl).ext)
         mut ai := 0
-        until ai + 1 < al.len():
-            if str.Equals(al.get(ai), s.lang):
-                alias := norm_ident(al.get(ai + 1))
-                if str.Len(alias) > 0 and not str.Equals(alias, local) and scope_lookup_local(s, s.cur, alias) == 0:
+        until ai + 1 < al.Len():
+            if str.Equals(al.Get(ai), s.lang):
+                alias := norm_ident(al.Get(ai + 1))
+                if str.Len(alias) > 0 and not str.Equals(alias, local) and scope_lookup_local(
+                    s, s.cur, alias
+                ) == 0:
                     b2 := symbol_new(s, SYM_PACKAGE, alias)
                     mut b2v := sym_at(s, b2)
                     b2v.members = pkv.members
@@ -373,8 +801,8 @@ end
 func load_imports(s &: Sema, a &: at.Ast, program: int):
     save_file := s.file
     pl := at.Get(a, program).list
-    repeat pl.len() in i:
-        did := pl.get(i)
+    repeat pl.Len() in i:
+        did := pl.Get(i)
         if at.KindOf(a, did) == at.AST_IMPORT:
             _sfi := sema_use_decl_file(s, a, did)
             load_import_file(s, a, did)
@@ -385,7 +813,8 @@ end
 
 func std_package_path(name: str): str:
     root := get_stdlib_root()
-    if str.Len(root) == 0 or str.Len(name) == 0 or str.IndexOf(name, " ") >= 0 or str.IndexOf(name, ".") >= 0:
+    if str.Len(root) == 0 or str.Len(name) == 0 or str.IndexOf(name, " ") >= 0 or
+        str.IndexOf(name, ".") >= 0:
         ret ""
     end
     base := pth.PathJoin(root, "std")
@@ -393,7 +822,7 @@ func std_package_path(name: str): str:
         ret name
     end
     mut dirs := os.ListDir(base)
-    defer dirs.free()
+    defer dirs.Free()
     each d in dirs:
         if os.Exists(pth.PathJoin(pth.PathJoin(pth.PathJoin(base, d), name), name + ".salam")):
             ret d + "." + name
@@ -414,8 +843,8 @@ func queue_import_fix(s &: Sema, a &: at.Ast, name: str):
     mut last := 0
     mut first := 0
     repeat 2 in pass:
-        repeat pl.len() in i:
-            nid := pl.get(i)
+        repeat pl.Len() in i:
+            nid := pl.Get(i)
             n := at.Get(a, nid)
             same := pass == 0 ? str.Equals(n.src_file, s.file) : str.Len(n.src_file) == 0
             if not same or n.synthetic:
@@ -458,9 +887,11 @@ func sema_check_unused_imports(s &: Sema, a &: at.Ast):
     entry := lp.EntryFor(s.lang)
     gsc := scope_at(s, s.global)
     mut has_entry := false
-    repeat gsc.symbols.len() in i:
-        f := sym_at(s, gsc.symbols.get(i))
-        if f.kind == SYM_FUNC and str.Len(f.name) > 0 and (str.Equals(f.name, "main") or str.Equals(f.name, entry)):
+    repeat gsc.symbols.Len() in i:
+        f := sym_at(s, gsc.symbols.Get(i))
+        if f.kind == SYM_FUNC and str.Len(f.name) > 0 and (str.Equals(
+            f.name, "main"
+        ) or str.Equals(f.name, entry)):
             has_entry = true
             break
         end
@@ -470,10 +901,10 @@ func sema_check_unused_imports(s &: Sema, a &: at.Ast):
     end
     save_file := s.file
     pl := at.Get(a, s.program).list
-    repeat pl.len() in i2:
-        iid := pl.get(i2)
+    repeat pl.Len() in i2:
+        iid := pl.Get(i2)
         imp := at.Get(a, iid)
-        if imp.kind != at.AST_IMPORT:
+        if imp.kind != at.AST_IMPORT or imp.synthetic:
             continue
         end
         _sfui := sema_use_decl_file(s, a, iid)
@@ -500,8 +931,14 @@ func sema_check_unused_imports(s &: Sema, a &: at.Ast):
         rf.safe = true
         queue_fix(rf)
         serr(
-            s, 82, span_of(a, iid), co.Format1(
-                i18.Tr("unused import '%s': none of its members are used; remove the import, or use the member you imported it for; starting the name with '_' hides this error but is not advised"), co.ArgStr(local)
+            s,
+            82,
+            span_of(a, iid),
+            co.Format1(
+                i18.Tr(
+                    "unused import '%s': none of its members are used; remove the import, or use the member you imported it for; starting the name with '_' hides this error but is not advised"
+                ),
+                co.ArgStr(local)
             )
         )
     end
@@ -524,22 +961,6 @@ func sema_load_err_prelude(s &: Sema, a &: at.Ast):
         s.prelude_err_pkg = pk
         err_prelude_aliases(s, a)
         s.throws_sym = scope_lookup_local(s, s.prelude_err, "Throws")
-    end
-end
-
-func sema_load_opt_prelude(s &: Sema, a &: at.Ast):
-    if s.prelude_opt != 0 or s.prelude_opt_tried:
-        ret
-    end
-    s.prelude_opt_tried = true
-    path := resolve_import("", "option")
-    if str.Len(path) == 0:
-        ret
-    end
-    imp := scratch_import_node(a)
-    pk := load_package(s, a, path, imp)
-    if pk != 0:
-        s.prelude_opt = sym_at(s, pk).members
     end
 end
 

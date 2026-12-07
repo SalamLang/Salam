@@ -1,0 +1,127 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+import net.http
+import net.tcp
+import mem
+import str
+
+const rounds := 10
+
+mut origin := tcp.Server {}
+
+func answer(c: tcp.Conn):
+    tcp.SetReadDeadline(c, 3000)
+    got := tcp.Read(c, 4096)
+    if got.StartsWith("GET /a "):
+        tcp.Write(
+            c,
+            "HTTP/1.1 302 Found\r\nLocation: /b?x=1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+    else got.StartsWith("GET /b"):
+        tcp.Write(
+            c,
+            "HTTP/1.1 301 Moved\r\nLocation: c#f\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+    else got.StartsWith("GET /c"):
+        tcp.Write(c, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+    else got.StartsWith("GET /huge"):
+        filler := str.Repeat("a", 70000)
+        tcp.Write(c, "HTTP/1.1 200 OK\r\nX: ")
+        tcp.Write(c, filler)
+        mem.Free(filler as void*)
+    else got.StartsWith("GET /zbad"):
+        tcp.Write(
+            c,
+            "HTTP/1.1 302 Found\r\nLocation: ftp://x/y\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+    else:
+        tcp.Write(
+            c,
+            "HTTP/1.1 302 Found\r\nLocation: /loop\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+    end
+    mem.Free(got as void*)
+    tcp.Close(c)
+end
+
+func serve():
+    repeat rounds * 8:
+        answer(tcp.Accept(origin))
+    end
+end
+
+func fetch(client &: http.Client, url: str): int:
+    mut r := client.Get(url)
+    code := r.status
+    http.FreeResponse(r)
+    http.FreeResponseText(r)
+    http.FreeResponseText(r)
+    ret code
+end
+
+func failures(client &: http.Client, url: str): int:
+    mut total := 0
+    mut method := client.Request("B D", url, "")
+    total += method.err.Len()
+    http.FreeResponseText(method)
+    mut header := client.RequestRaw("GET", url, "no name\r\n", "")
+    total += header.err.Len()
+    http.FreeResponseText(header)
+    mut scheme := client.Get("ftp://x/y")
+    total += scheme.err.Len()
+    http.FreeResponseText(scheme)
+    mut refused := client.RequestBytes("GET", "http://127.0.0.1:1/", "", "")
+    total += refused.err.Len()
+    http.FreeResponseText(refused)
+    ep := http.ParseEndpoint("http://127.0.0.1:1/")
+    mut raw := http.SendRawTimeout(ep, "GET / HTTP/1.1\r\n\r\n", null, 0, 2000)
+    total += raw.error.Len()
+    http.FreeRawText(raw)
+    http.FreeRaw(raw)
+    mem.Free(ep.host as void*)
+    big := http.ParseEndpoint(url)
+    mut huge := http.SendRawTimeout(big, "GET /huge HTTP/1.1\r\n\r\n", null, 0, 5000)
+    total += huge.error.Len()
+    http.FreeRawText(huge)
+    http.FreeRaw(huge)
+    mem.Free(big.host as void*)
+    ret total
+end
+
+func main:
+    origin = tcp.Bind(0)
+    port := tcp.Port(origin)
+    worker := spawn(serve)
+    mut client := http.NewClient()
+    client.SetMaxRedirects(2)
+    a := "http://127.0.0.1:" + port + "/a"
+    bad := "http://127.0.0.1:" + port + "/zbad"
+    loop := "http://127.0.0.1:" + port + "/loop"
+    mut sum := 0
+    mut failed := 0
+    repeat rounds:
+        sum += fetch(client, a)
+        sum += fetch(client, bad)
+        sum += fetch(client, loop)
+        failed += failures(client, a)
+    end
+    println "redirect statuses: " + sum
+    println "failure texts: " + failed
+    join(worker)
+    client.Free()
+    tcp.CloseServer(origin)
+    mem.Free(a as void*)
+    mem.Free(bad as void*)
+    mem.Free(loop as void*)
+end

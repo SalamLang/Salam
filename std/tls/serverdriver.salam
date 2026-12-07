@@ -14,7 +14,9 @@ pub struct ServerConfig:
     pub ok: bool = false
 end
 
-func _do_server_handshake13(c &: Conn, h &: Handshake, cfg: ServerConfig, chi: ClientHelloInfo, suite: int, buf &: Buf): bool:
+func _do_server_handshake13(
+    c &: Conn, h &: Handshake, cfg: ServerConfig, chi: ClientHelloInfo, suite: int, buf &: Buf
+): bool:
     scheme := _pick_sig_scheme(chi, cfg.key)
     if scheme == 0:
         ret _conn_fail(c, "no compatible signature scheme for this server key")
@@ -142,14 +144,14 @@ func _do_server_handshake(c &: Conn, cfg: ServerConfig): bool:
         guard++
         if not _rec_read(h.rec, rtyp, frag):
             c.h = h
-            ret _conn_fail(c, "no ClientHello: " + h.rec.err)
+            ret _conn_fail_text(c, "no ClientHello: " + h.rec.err)
         end
         if rtyp == REC_CHANGE_CIPHER_SPEC:
             continue
         end
         if rtyp == REC_ALERT:
             c.h = h
-            ret _conn_fail(c, _alert_text(frag))
+            ret _conn_fail_msg(c, _alert_text(frag))
         end
         if rtyp != REC_HANDSHAKE:
             c.h = h
@@ -162,6 +164,18 @@ func _do_server_handshake(c &: Conn, cfg: ServerConfig): bool:
         ret _conn_fail(c, "expected ClientHello")
     end
     chlen := (_bufat(frag, 1) << 16) | (_bufat(frag, 2) << 8) | _bufat(frag, 3)
+    mut more := _newbuf(REC_MAX_PLAINTEXT)
+    defer _buf_free(more)
+    mut spill := 0
+    until frag.len < 4 + chlen and spill < 64:
+        spill++
+        mut mtyp := 0
+        if not _rec_read(h.rec, mtyp, more) or mtyp != REC_HANDSHAKE:
+            c.h = h
+            ret _conn_fail(c, "truncated ClientHello")
+        end
+        _putbuf(frag, more)
+    end
     if frag.len < 4 + chlen:
         c.h = h
         ret _conn_fail(c, "truncated ClientHello")
@@ -198,7 +212,7 @@ func _do_server_handshake(c &: Conn, cfg: ServerConfig): bool:
             _putraw(buf, _bufptr(frag, 4 + chlen), frag.len - (4 + chlen))
         end
         ok = _do_server_handshake13(c, h, cfg, chi, suite13, buf)
-    else if suite12 != 0:
+    else  suite12 != 0:
         h.ver = TLS12
         h.suite = suite12
         h.cipher = _tls12_cipher(suite12)

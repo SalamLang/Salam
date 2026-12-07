@@ -1,12 +1,11 @@
 /*
- * Salam Programming Language (2024-2026)
+ * Salam Programming Language (2018-2026)
  *
  *   +-------------------+
  *   |     S A L A M     |
  *   +-------------------+
  *
  * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
- * Born from a decade of language design experience (since 2018)
  *
  * Repository: https://github.com/SalamLang/Salam
  *
@@ -34,7 +33,7 @@ pub struct SMTPClient:
     pub secure: bool = false
     @en "tls_idx"
     @fa "شناسه درونی تی‌ال‌اس"
-    pub tls_idx: int = 0 - 1
+    pub tls_idx: int = -1
     @en "ok"
     @fa "سالم"
     pub ok: bool = false
@@ -47,16 +46,16 @@ pub struct SMTPClient:
 end
 
 func _smtp_tls_store(tc: tls.Conn): int:
-    _smtp_tls_slots.push(tc)
-    ret _smtp_tls_slots.len() - 1
+    _smtp_tls_slots.Push(tc)
+    ret _smtp_tls_slots.Len() - 1
 end
 
 func _smtp_tls_get(idx: int): tls.Conn:
-    ret _smtp_tls_slots.get(idx)
+    ret _smtp_tls_slots.Get(idx)
 end
 
 func _smtp_tls_put(idx: int, tc: tls.Conn):
-    _smtp_tls_slots.set(idx, tc)
+    _smtp_tls_slots.Set(idx, tc)
 end
 
 func _smtp_fill(c &: SMTPClient):
@@ -68,24 +67,39 @@ func _smtp_fill(c &: SMTPClient):
     else:
         chunk = tcp.Read(c.conn, 4096)
     end
-    c.rxbuf += chunk
+    if chunk.Len() == 0:
+        if not c.secure: mem.Free(chunk as void*) end
+        ret
+    end
+    old := c.rxbuf
+    c.rxbuf = old + chunk
+    if old.Len() > 0: mem.Free(old as void*) end
+    mem.Free(chunk as void*)
 end
 
 func _smtp_read_line(c &: SMTPClient): str:
-    mut idx := c.rxbuf.find("\r\n")
+    mut idx := c.rxbuf.Find("\r\n")
     mut tries := 0
     until idx < 0 and tries < 200:
         _smtp_fill(c)
-        idx = c.rxbuf.find("\r\n")
+        idx = c.rxbuf.Find("\r\n")
         tries++
     end
     if idx < 0:
         line := c.rxbuf
         c.rxbuf = ""
+        if line.Len() == 0: ret str.Clone("") end
         ret line
     end
-    line := c.rxbuf.substr(0, idx)
-    c.rxbuf = c.rxbuf.substr(idx + 2, c.rxbuf.len() - idx - 2)
+    old := c.rxbuf
+    line := old.Substr(0, idx)
+    mut rest := old.Substr(idx + 2, old.Len() - idx - 2)
+    if rest.Len() == 0:
+        mem.Free(rest as void*)
+        rest = ""
+    end
+    c.rxbuf = rest
+    mem.Free(old as void*)
     ret line
 end
 
@@ -95,28 +109,36 @@ func _smtp_read_reply(c &: SMTPClient): str:
     until not done:
         line := _smtp_read_line(c)
         full += line + "\r\n"
-        if line.len() == 0:
+        if line.Len() == 0:
             done = true
-        else line.len() >= 4 and line.substr(3, 1) == " ":
+        else line.Len() >= 4 and ((line as void*) as u8*)[3] == 32:
             done = true
         end
+        mem.Free(line as void*)
     end
     ret full
 end
 
 func _smtp_send_line(c &: SMTPClient, line: str): int:
+    data := line + "\r\n"
+    mut n := 0
     if c.secure:
         mut tc := _smtp_tls_get(c.tls_idx)
-        n := tls.Write(tc, line + "\r\n")
+        n = tls.Write(tc, data)
         _smtp_tls_put(c.tls_idx, tc)
-        ret n
+    else:
+        n = tcp.Write(c.conn, data)
     end
-    ret tcp.Write(c.conn, line + "\r\n")
+    mem.Free(data as void*)
+    ret n
 end
 
 func _smtp_code(reply: str): int:
-    if reply.len() < 3: ret 0 end
-    ret reply.substr(0, 3).to_int()
+    if reply.Len() < 3: ret 0 end
+    digits := reply.Substr(0, 3)
+    code := digits.ToInt()
+    mem.Free(digits as void*)
+    ret code
 end
 
 func _smtp_command(c &: SMTPClient, line: str): bool:
@@ -130,17 +152,21 @@ func _dot_stuff(body: str): str:
     lines := str.Split(body, "\r\n")
     mut out := ""
     mut i := 0
-    until i < lines.len():
-        line := lines.get(i)
-        if line.len() > 0 and line.substr(0, 1) == ".":
+    until i < lines.Len():
+        line := lines.Get(i)
+        if line.StartsWith("."):
             out += "."
         end
         out += line
-        if i < lines.len() - 1:
+        if i < lines.Len() - 1:
             out += "\r\n"
         end
         i++
     end
+    repeat lines.Len() in k:
+        mem.Free(lines.Get(k) as void*)
+    end
+    lines.Free()
     ret out
 end
 
@@ -159,6 +185,41 @@ func _smtp_connect_common(conn: tcp.Conn): SMTPClient:
     ret c
 end
 
+func _send_session(
+    c &: SMTPClient,
+    host: str,
+    use_tls: bool,
+    username: str,
+    password: str,
+    from: str,
+    to_addr: str,
+    subject: str,
+    text_body: str,
+    html_body: str
+): bool:
+    FreeLastReply(c)
+    if not Hello(c, "localhost"): ret false end
+    FreeLastReply(c)
+    if not use_tls:
+        if not StartTLS(c, host): ret false end
+        FreeLastReply(c)
+        if not Hello(c, "localhost"): ret false end
+        FreeLastReply(c)
+    end
+    if username.Len() > 0:
+        if not AuthPlain(c, username, password): ret false end
+        FreeLastReply(c)
+    end
+    if not MailFrom(c, from): ret false end
+    FreeLastReply(c)
+    if not RcptTo(c, to_addr): ret false end
+    FreeLastReply(c)
+    msg := BuildMessage(from, to_addr, subject, text_body, html_body)
+    ok := Data(c, msg)
+    mem.Free(msg as void*)
+    ret ok
+end
+
 @en "DialSMTP"
 @fa "اتصال اس‌ام‌تی‌پی"
 pub func DialSMTP(host: str, port: int): SMTPClient:
@@ -172,11 +233,15 @@ pub func DialSMTPTLS(host: str, port: int): SMTPClient:
     tc := tls.Dial(host, port, cfg)
     mut c := SMTPClient {}
     c.secure = true
-    c.tls_idx = _smtp_tls_store(tc)
     if not tls.ConnOk(tc):
+        mut dead := tc
+        tls.FreeError(dead)
+        tls.Close(dead)
+        c.tls_idx = _smtp_tls_store(tls.Conn {})
         c.ok = false
         ret c
     end
+    c.tls_idx = _smtp_tls_store(tc)
     c.last_reply = _smtp_read_reply(c)
     c.ok = _smtp_code(c.last_reply) == 220
     ret c
@@ -194,9 +259,15 @@ pub func StartTLS(c &: SMTPClient, host: str): bool:
     if not _smtp_command(c, "STARTTLS"): ret false end
     cfg := tls.NewConfig(host)
     tc := tls.WrapClient(c.conn.fd, cfg)
-    if not tls.ConnOk(tc): ret false end
+    if not tls.ConnOk(tc):
+        mut dead := tc
+        tls.FreeError(dead)
+        tls.Detach(dead)
+        ret false
+    end
     c.secure = true
     c.tls_idx = _smtp_tls_store(tc)
+    if c.rxbuf.Len() > 0: mem.Free(c.rxbuf as void*) end
     c.rxbuf = ""
     ret true
 end
@@ -205,7 +276,9 @@ end
 @fa "ورود با احراز هویت"
 pub func AuthLogin(c &: SMTPClient, username: str, password: str): bool:
     if not _smtp_command(c, "AUTH LOGIN"): ret false end
+    FreeLastReply(c)
     if not _smtp_command(c, encoding.Base64Encode(username)): ret false end
+    FreeLastReply(c)
     ret _smtp_command(c, encoding.Base64Encode(password))
 end
 
@@ -243,7 +316,10 @@ end
 @fa "داده"
 pub func Data(c &: SMTPClient, raw_message: str): bool:
     if not _smtp_command(c, "DATA"): ret false end
-    _smtp_send_line(c, _dot_stuff(raw_message))
+    stuffed := _dot_stuff(raw_message)
+    _smtp_send_line(c, stuffed)
+    if stuffed.Len() > 0: mem.Free(stuffed as void*) end
+    FreeLastReply(c)
     ret _smtp_command(c, ".")
 end
 
@@ -260,6 +336,21 @@ pub func Quit(c &: SMTPClient):
     end
 end
 
+@en "FreeLastReply"
+@fa "آزادسازی آخرین پاسخ"
+pub func FreeLastReply(c &: SMTPClient):
+    if c.last_reply.Len() > 0: mem.Free(c.last_reply as void*) end
+    c.last_reply = ""
+end
+
+@en "FreeSMTP"
+@fa "آزادسازی اس‌ام‌تی‌پی"
+pub func FreeSMTP(c &: SMTPClient):
+    FreeLastReply(c)
+    if c.rxbuf.Len() > 0: mem.Free(c.rxbuf as void*) end
+    c.rxbuf = ""
+end
+
 @en "BuildMessage"
 @fa "ساخت پیام"
 pub func BuildMessage(from: str, to_addr: str, subject: str, text_body: str, html_body: str): str:
@@ -268,11 +359,11 @@ pub func BuildMessage(from: str, to_addr: str, subject: str, text_body: str, htm
     headers += _hdr_line("Subject", subject)
     headers += _hdr_line("MIME-Version", "1.0")
 
-    if html_body.len() == 0:
+    if html_body.Len() == 0:
         headers += _hdr_line("Content-Type", "text/plain; charset=utf-8")
         ret headers + "\r\n" + text_body
     end
-    if text_body.len() == 0:
+    if text_body.Len() == 0:
         headers += _hdr_line("Content-Type", "text/html; charset=utf-8")
         ret headers + "\r\n" + html_body
     end
@@ -291,32 +382,32 @@ end
 
 @en "Send"
 @fa "ارسال"
-pub func Send(host: str, port: int, use_tls: bool, username: str, password: str, from: str, to_addr: str, subject: str, text_body: str, html_body: str): bool:
+pub func Send(
+    host: str,
+    port: int,
+    use_tls: bool,
+    username: str,
+    password: str,
+    from: str,
+    to_addr: str,
+    subject: str,
+    text_body: str,
+    html_body: str
+): bool:
     mut c := SMTPClient {}
     if use_tls:
         c = DialSMTPTLS(host, port)
     else:
         c = DialSMTP(host, port)
     end
-    if not c.ok: ret false end
-    if not Hello(c, "localhost"): ret false end
-    if not use_tls:
-        if not StartTLS(c, host):
-            Quit(c)
-            ret false
-        end
-        if not Hello(c, "localhost"):
-            Quit(c)
-            ret false
-        end
+    mut sent := false
+    if c.ok:
+        sent = _send_session(
+            c, host, use_tls, username, password, from, to_addr, subject, text_body, html_body
+        )
+        FreeLastReply(c)
+        Quit(c)
     end
-    if username.len() > 0:
-        if not AuthPlain(c, username, password): ret false end
-    end
-    if not MailFrom(c, from): ret false end
-    if not RcptTo(c, to_addr): ret false end
-    msg := BuildMessage(from, to_addr, subject, text_body, html_body)
-    ok := Data(c, msg)
-    Quit(c)
-    ret ok
+    FreeSMTP(c)
+    ret sent
 end

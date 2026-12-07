@@ -61,7 +61,12 @@ func schema_dest_of(d: str): int:
 end
 
 func schema_vtype_of(t: str): int:
-    names := ["string", "int", "float", "bool", "email", "url", "color", "dir", "lang", "enum", "length", "token", "uint", "ufloat", "number", "absolute_url", "relative_url", "mime", "date", "time", "datetime", "duration", "idref", "charset", "srcset", "media_query", "code", "ulength", "bool_enum", "css"]
+    names := [
+        "string", "int", "float", "bool", "email", "url", "color", "dir", "lang", "enum", "length",
+        "token", "uint", "ufloat", "number", "absolute_url", "relative_url", "mime", "date", "time",
+        "datetime", "duration", "idref", "charset", "srcset", "media_query", "code", "ulength",
+        "bool_enum", "css"
+    ]
     if str.Len(t) == 0:
         ret VT_STRING
     end
@@ -164,7 +169,28 @@ func schema_load_category(a &: at.Ast, did: int, lit: int):
     if str.Len(name) == 0 or lay_cat_index(name) >= 0:
         ret
     end
-    g_lay_cats.push(lay_loose(name))
+    g_lay_cats.Push(lay_loose(name))
+end
+
+func schema_native_of(name: str, v: str): int:
+    if str.Len(v) == 0:
+        ret LN_PORTABLE
+    end
+    if str.Equals(v, "skip"):
+        ret LN_SKIP
+    end
+    if str.Equals(v, "no"):
+        ret LN_WEB_ONLY
+    end
+    lay_schema_error("'" + name + "' has native = \"" + v + "\"; expected \"skip\" or \"no\"")
+    ret LN_PORTABLE
+end
+
+func schema_lang_bit(lang: str): int:
+    if str.Equals(lang, "fa"):
+        ret 2
+    end
+    ret 1
 end
 
 func schema_load_element(a &: at.Ast, did: int, lit: int):
@@ -212,12 +238,15 @@ func schema_load_element(a &: at.Ast, did: int, lit: int):
     e.first = str.Equals(schema_field_atom(a, lit, "position"), "first")
     e.styled = schema_field_bool(a, lit, "styled", e.kind != LK_VIRTUAL or str.Len(e.generator) > 0)
     e.fa_name = alias_for_lang(at.Aliases(a, d.ext), "fa")
-    ei := g_lay_elems.len()
-    g_lay_elems.push(e)
-    lay_elem_add_alias(name, ei)
+    e.native = schema_native_of(name, schema_field_atom(a, lit, "native"))
+    ei := g_lay_elems.Len()
+    g_lay_elems.Push(e)
+    lay_elem_add_alias(name, ei, 1)
     mut i := 0
-    until i + 1 < at.Aliases(a, d.ext).len():
-        lay_elem_add_alias(at.Aliases(a, d.ext).get(i + 1), ei)
+    until i + 1 < at.Aliases(a, d.ext).Len():
+        lay_elem_add_alias(
+            at.Aliases(a, d.ext).Get(i + 1), ei, schema_lang_bit(at.Aliases(a, d.ext).Get(i))
+        )
         i += 2
     end
 end
@@ -239,31 +268,35 @@ func schema_load_attribute(a &: at.Ast, did: int, lit: int):
     at_.allowed = schema_field_csv(a, lit, "allowed")
     at_.scope = schema_field_csv(a, lit, "elements")
     at_.multiple = schema_field_bool(a, lit, "multiple", false)
+    at_.open = schema_field_bool(a, lit, "open", false)
     if schema_field_node(a, lit, "default") != 0:
         at_.has_default = true
         at_.defval = schema_field_atom(a, lit, "default")
     end
     at_.fa_name = alias_for_lang(at.Aliases(a, d.ext), "fa")
-    repeat g_lay_attrs.len() in k:
-        prev := g_lay_attrs.get(k)
+    at_.native = schema_native_of(name, schema_field_atom(a, lit, "native"))
+    repeat g_lay_attrs.Len() in k:
+        prev := g_lay_attrs.Get(k)
         if str.Equals(prev.key, name) and str.Equals(prev.scope, at_.scope):
             lay_schema_error("duplicate attribute '" + name + "' for scope '" + at_.scope + "'")
             ret
         end
     end
-    g_lay_attrs.push(at_)
+    g_lay_attrs.Push(at_)
     pattern := str.IndexOf(at_.out, "*") >= 0
     if pattern:
         lay_attr_add_pattern(name, name)
     else:
-        lay_attr_add_alias(name, name)
+        lay_attr_add_alias(name, name, 1)
     end
     mut i := 0
-    until i + 1 < at.Aliases(a, d.ext).len():
+    until i + 1 < at.Aliases(a, d.ext).Len():
         if pattern:
-            lay_attr_add_pattern(at.Aliases(a, d.ext).get(i + 1), name)
+            lay_attr_add_pattern(at.Aliases(a, d.ext).Get(i + 1), name)
         else:
-            lay_attr_add_alias(at.Aliases(a, d.ext).get(i + 1), name)
+            lay_attr_add_alias(
+                at.Aliases(a, d.ext).Get(i + 1), name, schema_lang_bit(at.Aliases(a, d.ext).Get(i))
+            )
         end
         i += 2
     end
@@ -279,21 +312,33 @@ func schema_load_value(a &: at.Ast, did: int, lit: int):
     lay_add_value(group, gen, gen, false)
     generator := schema_field_atom(a, lit, "generator")
     if str.Len(generator) > 0:
-        g_lay_valgen_group.push(group)
-        g_lay_valgen_canon.push(gen)
-        g_lay_valgen_gen.push(generator)
+        g_lay_valgen_group.Push(group)
+        g_lay_valgen_canon.Push(gen)
+        g_lay_valgen_gen.Push(generator)
     end
     mut j := 0
-    until j + 1 < at.Aliases(a, d.ext).len():
-        lang := at.Aliases(a, d.ext).get(j)
-        spelling := at.Aliases(a, d.ext).get(j + 1)
+    mut has_fa := false
+    until j + 1 < at.Aliases(a, d.ext).Len():
+        lang := at.Aliases(a, d.ext).Get(j)
+        spelling := at.Aliases(a, d.ext).Get(j + 1)
         j += 2
         if str.Equals(lang, "en"):
             lay_add_value(group, spelling, gen, false)
             i18.RegisterLayoutValue("*", spelling, gen)
         else str.Equals(lang, "fa"):
+            has_fa = true
             lay_add_value(group, spelling, gen, true)
             i18.RegisterLayoutValue(lang, spelling, gen)
+        end
+    end
+    if not has_fa:
+        lay_add_value(group, gen, gen, true)
+        j = 0
+        until j + 1 < at.Aliases(a, d.ext).Len():
+            if str.Equals(at.Aliases(a, d.ext).Get(j), "en"):
+                lay_add_value(group, at.Aliases(a, d.ext).Get(j + 1), gen, true)
+            end
+            j += 2
         end
     end
 end
@@ -304,14 +349,14 @@ func schema_load_function(a &: at.Ast, did: int, lit: int):
     if str.Len(gen) == 0:
         ret
     end
-    g_lay_fn_canon.push(gen)
-    g_lay_fn_args.push(schema_field_atom(a, lit, "args"))
+    g_lay_fn_canon.Push(gen)
+    g_lay_fn_args.Push(schema_field_atom(a, lit, "args"))
     lay_add_value("css_fn", gen, gen, false)
     mut j := 0
-    until j + 1 < at.Aliases(a, d.ext).len():
-        lang := at.Aliases(a, d.ext).get(j)
+    until j + 1 < at.Aliases(a, d.ext).Len():
+        lang := at.Aliases(a, d.ext).Get(j)
         if str.Equals(lang, "en") or str.Equals(lang, "fa"):
-            lay_add_value("css_fn", at.Aliases(a, d.ext).get(j + 1), gen, str.Equals(lang, "fa"))
+            lay_add_value("css_fn", at.Aliases(a, d.ext).Get(j + 1), gen, str.Equals(lang, "fa"))
         end
         j += 2
     end
@@ -354,11 +399,11 @@ end
 func schema_list_files(dir: str): Vector<str>:
     mut out := Vector {} as Vector<str>
     mut names := os.ListDir(dir)
-    defer names.free()
-    repeat names.len() in i:
-        nm := names.get(i)
-        if str.EndsWith(nm, ".salam") and str.Len(nm) > 6 and out.len() < K_SM_SCHEMA_MAX:
-            out.push(pth.PathJoin(dir, nm))
+    defer names.Free()
+    repeat names.Len() in i:
+        nm := names.Get(i)
+        if str.EndsWith(nm, ".salam") and str.Len(nm) > 6 and out.Len() < K_SM_SCHEMA_MAX:
+            out.Push(pth.PathJoin(dir, nm))
         end
     end
     sort_strings(out)
@@ -366,16 +411,16 @@ func schema_list_files(dir: str): Vector<str>:
 end
 
 func sort_strings(v &: Vector<str>):
-    n := v.len()
+    n := v.Len()
     mut i := 1
     until i < n:
-        x := v.get(i)
+        x := v.Get(i)
         mut j := i - 1
-        until j >= 0 and str.Compare(v.get(j), x) > 0:
-            v.set(j + 1, v.get(j))
+        until j >= 0 and str.Compare(v.Get(j), x) > 0:
+            v.Set(j + 1, v.Get(j))
             j--
         end
-        v.set(j + 1, x)
+        v.Set(j + 1, x)
         i++
     end
 end
@@ -385,9 +430,9 @@ func schema_check_list(owner: str, field: str, csv: str):
         ret
     end
     mut parts := str.Split(csv, ",")
-    defer parts.free()
-    repeat parts.len() in i:
-        t := parts.get(i)
+    defer parts.Free()
+    repeat parts.Len() in i:
+        t := parts.Get(i)
         if str.Len(t) == 0 or str.Equals(t, "*") or str.Equals(t, "text") or str.Equals(t, "none"):
             continue
         end
@@ -403,16 +448,17 @@ func schema_check_list(owner: str, field: str, csv: str):
 end
 
 func schema_has_context(e: LayElem): bool:
-    ret str.Len(e.parents) > 0 or str.Len(e.path) > 0 or str.Len(e.ancestors) > 0 or str.Len(e.when_attr) > 0
+    ret str.Len(e.parents) > 0 or str.Len(e.path) > 0 or str.Len(e.ancestors) > 0 or
+        str.Len(e.when_attr) > 0
 end
 
 func schema_finish():
-    repeat g_lay_elems.len() in i:
-        mut e := g_lay_elems.get(i)
+    repeat g_lay_elems.Len() in i:
+        mut e := g_lay_elems.Get(i)
         mut bits := 0 as u64
         mut parts := str.Split(e.cat_names, ",")
-        repeat parts.len() in k:
-            cn := parts.get(k)
+        repeat parts.Len() in k:
+            cn := parts.Get(k)
             if str.Len(cn) == 0:
                 continue
             end
@@ -426,12 +472,12 @@ func schema_finish():
             end
             bits |= bit
         end
-        parts.free()
+        parts.Free()
         e.cats = bits
-        g_lay_elems.set(i, e)
+        g_lay_elems.Set(i, e)
     end
-    repeat g_lay_elems.len() in j:
-        e := g_lay_elems.get(j)
+    repeat g_lay_elems.Len() in j:
+        e := g_lay_elems.Get(j)
         schema_check_list(e.key, "parents", e.parents)
         schema_check_list(e.key, "path", e.path)
         schema_check_list(e.key, "ancestors", e.ancestors)
@@ -439,18 +485,23 @@ func schema_finish():
         schema_check_list(e.key, "forbidden", e.forbidden)
         schema_check_list(e.key, "forbidden_descendants", e.forbidden_desc)
     end
-    repeat g_lay_attrs.len() in m:
-        av := g_lay_attrs.get(m)
+    repeat g_lay_attrs.Len() in m:
+        av := g_lay_attrs.Get(m)
         schema_check_list("attribute " + av.key, "elements", av.scope)
     end
-    repeat g_lay_ealias_loose.len() in x:
+    repeat g_lay_ealias_loose.Len() in x:
         mut y := x + 1
-        until y < g_lay_ealias_loose.len():
-            if str.Equals(g_lay_ealias_loose.get(x), g_lay_ealias_loose.get(y)):
-                ex := g_lay_elems.get(g_lay_ealias_idx.get(x))
-                ey := g_lay_elems.get(g_lay_ealias_idx.get(y))
-                if not str.Equals(ex.key, ey.key) and not schema_has_context(ex) and not schema_has_context(ey):
-                    lay_schema_error("elements '" + ex.key + "' and '" + ey.key + "' share the name '" + g_lay_ealias_loose.get(x) + "' and neither has a context rule")
+        until y < g_lay_ealias_loose.Len():
+            if str.Equals(g_lay_ealias_loose.Get(x), g_lay_ealias_loose.Get(y)):
+                ex := g_lay_elems.Get(g_lay_ealias_idx.Get(x))
+                ey := g_lay_elems.Get(g_lay_ealias_idx.Get(y))
+                if not str.Equals(
+                    ex.key, ey.key
+                ) and not schema_has_context(ex) and not schema_has_context(ey):
+                    lay_schema_error(
+                        "elements '" + ex.key + "' and '" + ey.key + "' share the name '" +
+                            g_lay_ealias_loose.Get(x) + "' and neither has a context rule"
+                    )
                 end
             end
             y++
@@ -458,7 +509,11 @@ func schema_finish():
     end
 end
 
-func layout_schema_init(root: str):
+func layout_schema_init(root0: str):
+    mut root := root0
+    if str.Len(root) > 0:
+        root = derive_root(root)
+    end
     if g_lay_loaded and str.Len(root) > 0 and not str.Equals(root, g_lay_root):
         layout_schema_reset()
         g_lay_loaded = false
@@ -487,35 +542,37 @@ func lay_ensure():
     repeat 2 in pass:
         repeat len(dirs) in di:
             mut files := schema_list_files(base + "/" + dirs[di])
-            repeat files.len() in fi:
-                schema_load_file(files.get(fi), pass)
+            repeat files.Len() in fi:
+                schema_load_file(files.Get(fi), pass)
             end
-            files.free()
+            files.Free()
         end
     end
     schema_finish()
 end
 
 func layout_schema_reset():
-    g_lay_elems.clear()
-    g_lay_attrs.clear()
-    g_lay_cats.clear()
-    g_lay_ealias_loose.clear()
-    g_lay_ealias_idx.clear()
-    g_lay_aalias_loose.clear()
-    g_lay_aalias_key.clear()
-    g_lay_apat_prefix.clear()
-    g_lay_apat_key.clear()
-    g_sm_lay_val_group.clear()
-    g_sm_lay_val_spell.clear()
-    g_sm_lay_val_canon.clear()
-    g_sm_lay_val_loose.clear()
-    g_sm_lay_val_fa.clear()
-    g_lay_fn_canon.clear()
-    g_lay_fn_args.clear()
-    g_lay_valgen_group.clear()
-    g_lay_valgen_canon.clear()
-    g_lay_valgen_gen.clear()
-    g_lay_schema_errors.clear()
+    g_lay_elems.Clear()
+    g_lay_attrs.Clear()
+    g_lay_cats.Clear()
+    g_lay_ealias_loose.Clear()
+    g_lay_ealias_idx.Clear()
+    g_lay_ealias_lang.Clear()
+    g_lay_aalias_loose.Clear()
+    g_lay_aalias_key.Clear()
+    g_lay_aalias_lang.Clear()
+    g_lay_apat_prefix.Clear()
+    g_lay_apat_key.Clear()
+    g_sm_lay_val_group.Clear()
+    g_sm_lay_val_spell.Clear()
+    g_sm_lay_val_canon.Clear()
+    g_sm_lay_val_loose.Clear()
+    g_sm_lay_val_fa.Clear()
+    g_lay_fn_canon.Clear()
+    g_lay_fn_args.Clear()
+    g_lay_valgen_group.Clear()
+    g_lay_valgen_canon.Clear()
+    g_lay_valgen_gen.Clear()
+    g_lay_schema_errors.Clear()
     g_lay_schema_reported = false
 end

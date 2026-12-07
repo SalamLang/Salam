@@ -56,7 +56,8 @@ end
 
 func nt_cpu_flag(opts: Options): str:
     t := opts.target_triple
-    if str.Len(opts.cpu) == 0 or opts.native_cpu or (str.Len(t) > 0 and not str.StartsWith(t, "x86_64")):
+    if str.Len(opts.cpu) == 0 or opts.native_cpu or
+        (str.Len(t) > 0 and not str.StartsWith(t, "x86_64")):
         ret ""
     end
     ret " -march=" + opts.cpu
@@ -227,7 +228,11 @@ func nt_bare_arch(t: str): str:
     mut arch := dash > 0 ? str.Substr(t, 0, dash) : t
     if str.Equals(arch, "amd64"):
         arch = "x86_64"
-    else str.Equals(arch, "i386") or str.Equals(arch, "i486") or str.Equals(arch, "i586") or str.Equals(arch, "i686") or str.Equals(arch, "x86"):
+    else str.Equals(
+        arch, "i386"
+    ) or str.Equals(
+        arch, "i486"
+    ) or str.Equals(arch, "i586") or str.Equals(arch, "i686") or str.Equals(arch, "x86"):
         arch = "i686"
     else str.Equals(arch, "arm64"):
         arch = "aarch64"
@@ -240,6 +245,17 @@ func nt_clang_target(t: str): str:
         ret t
     end
     ret nt_bare_arch(t) + "-unknown-none-elf"
+end
+
+func nt_bare_cmodel(t: str): str:
+    arch := nt_bare_arch(t)
+    if str.Equals(arch, "riscv64"):
+        ret " -march=rv64gc -mabi=lp64d -mcmodel=medany"
+    end
+    if str.Equals(arch, "riscv32"):
+        ret " -march=rv32imc -mabi=ilp32 -mcmodel=medany"
+    end
+    ret ""
 end
 
 func nt_lld_emulation(t: str): str:
@@ -287,8 +303,8 @@ func nt_emit_tool_cmd(opts: Options): str:
     clang_triple := freestanding ? nt_clang_target(triple) : triple
     mut jit_args := ""
     mut ai := 1
-    until ai < opts.run_args.len():
-        jit_args += " " + nt_shell_arg(opts.run_args.get(ai))
+    until ai < opts.run_args.Len():
+        jit_args += " " + nt_shell_arg(opts.run_args.Get(ai))
         ai++
     end
 
@@ -306,7 +322,7 @@ func nt_emit_tool_cmd(opts: Options): str:
         end
         out += nt_cpu_flag(opts)
         if freestanding:
-            out += " -ffreestanding -fno-stack-protector -fno-pic"
+            out += " -ffreestanding -fno-stack-protector -fno-pic" + nt_bare_cmodel(triple)
         end
         out += " -S \"$IN\" -o \"$OUT\"\n"
     else opts.output_mode == LV_OUT_OBJ:
@@ -318,7 +334,7 @@ func nt_emit_tool_cmd(opts: Options): str:
         end
         out += nt_cpu_flag(opts)
         if freestanding:
-            out += " -ffreestanding -fno-stack-protector -fno-pic"
+            out += " -ffreestanding -fno-stack-protector -fno-pic" + nt_bare_cmodel(triple)
         end
         out += " -c \"$IN\" -o \"$OUT\"\n"
     else opts.output_mode == LV_OUT_BITCODE:
@@ -330,8 +346,8 @@ func nt_emit_tool_cmd(opts: Options): str:
         if bare:
             entry := str.Len(opts.entry_symbol) > 0 ? opts.entry_symbol : "_start"
             mut extras := ""
-            repeat opts.extra_objects.len() in eo:
-                extras += " " + nt_shell_arg(opts.extra_objects.get(eo))
+            repeat opts.extra_objects.Len() in eo:
+                extras += " " + nt_shell_arg(opts.extra_objects.Get(eo))
             end
             mut script := ""
             if str.Len(opts.linker_script) > 0:
@@ -340,15 +356,20 @@ func nt_emit_tool_cmd(opts: Options): str:
             emu := nt_lld_emulation(triple)
             if win or str.Len(emu) == 0:
                 out += `"` + clang_tool + `" ` + clang_flags + " --target=" + clang_triple
-                out += " -nostdlib -static -ffreestanding -fno-stack-protector -fno-pic"
+                out += " -nostdlib -static -ffreestanding -fno-stack-protector -fno-pic" +
+                    nt_bare_cmodel(triple)
                 out += " -Wl,--build-id=none -Wl,-e," + nt_shell_arg(entry)
                 if str.Len(script) > 0:
                     out += " -Wl,-T," + script
                 end
                 out += ` "$IN"` + extras + ` -o "$OUT"` + "\n"
             else:
-                out += `"` + clang_tool + `" ` + clang_flags + " --target=" + clang_triple + " -ffreestanding -fno-stack-protector -fno-pic -c \"$IN\" -o \"$IN.o\"" + "\n"
-                out += `"` + nt_resolve_tool("ld.lld", "ld.lld-22") + `" -m ` + emu + " -static --build-id=none -e " + nt_shell_arg(entry)
+                out += `"` + clang_tool + `" ` + clang_flags + " --target=" + clang_triple +
+                    " -ffreestanding -fno-stack-protector -fno-pic" + nt_bare_cmodel(triple) +
+                    " -c \"$IN\" -o \"$IN.o\"" + "\n"
+                out += `"` + nt_resolve_tool(
+                    "ld.lld", "ld.lld-22"
+                ) + `" -m ` + emu + " -static --build-id=none -e " + nt_shell_arg(entry)
                 if str.Len(script) > 0:
                     out += " -T " + script
                 end
@@ -373,19 +394,26 @@ func nt_emit_tool_cmd(opts: Options): str:
                 out += " -fuse-ld=lld"
                 out += " -Wl,--stack,8388608"
             end
-            repeat opts.lib_paths.len() in lp2:
-                out += ` -L"` + opts.lib_paths.get(lp2) + `"`
+            if opts.win_gui:
+                out += " -mwindows"
+            end
+            repeat opts.lib_paths.Len() in lp2:
+                out += ` -L"` + opts.lib_paths.Get(lp2) + `"`
             end
             out += ` "$IN"`
-            repeat opts.link_libs.len() in li:
-                spec := opts.link_libs.get(li)
+            mut has_libm := false
+            repeat opts.link_libs.Len() in li:
+                spec := opts.link_libs.Get(li)
+                if str.Equals(spec, "m"):
+                    has_libm = true
+                end
                 mut kind := ""
-                if li < opts.link_kinds.len():
-                    kind = opts.link_kinds.get(li)
+                if li < opts.link_kinds.Len():
+                    kind = opts.link_kinds.Get(li)
                 end
                 out += nt_emit_llvm_link(spec, kind)
             end
-            if not win and not wasm:
+            if not win and not wasm and not has_libm:
                 out += " -lm"
             end
             if wasm:
@@ -401,7 +429,8 @@ func nt_emit_tool_cmd(opts: Options): str:
         end
     else opts.output_mode == LV_OUT_JIT:
         if opts.opt_level != LV_OPT_O0:
-            out += `"` + opt_tool + `" ` + o_flag + ` "$IN" -o - | "` + lli_tool + "\" -" + jit_args + "\n"
+            out += `"` + opt_tool + `" ` + o_flag + ` "$IN" -o - | "` + lli_tool + "\" -" +
+                jit_args + "\n"
         else:
             out += `"` + lli_tool + "\" \"$IN\"" + jit_args + "\n"
         end

@@ -3,12 +3,14 @@ package driver
 import os
 import str
 import fs
+import mem
 
 include lg "../logger.salam"
 include i18 "../i18n.salam"
 include co "../sal_core.salam"
 include pth "../sal_path.salam"
 include sm "../semantic/semantic.salam"
+include src "../source.salam"
 
 inline func byte_at(s: str, i: int): int: ret co.ByteAt(s, i) end
 
@@ -84,7 +86,10 @@ end
 func write_file(lgr: lg.Logger, path: str, content: str): bool:
     if os.WriteFile(path, content) < 0:
         lg.Log(
-            lgr, lg.PH_DRIVER, lg.LOG_ERROR, co.Format1(i18.Tr("cannot write '%s'"), co.ArgStr(path))
+            lgr,
+            lg.PH_DRIVER,
+            lg.LOG_ERROR,
+            co.Format1(i18.Tr("cannot write '%s'"), co.ArgStr(path))
         )
         ret false
     end
@@ -109,34 +114,273 @@ func scratch_dir(): str:
     ret dir
 end
 
+if SALAM_OS_WINDOWS:
+    func lock_dir_open(path: str): int:
+        ret -1
+    end
+
+    func lock_fd_take(fd: int): bool:
+        ret true
+    end
+
+    func lock_fd_drop(fd: int):
+        _kept := fd
+    end
+else:
+    func lock_dir_open(path: str): int:
+        mut flags := 0o100 | 2 | 0o2000000
+        if SALAM_OS_MAC:
+            flags = 0x200 | 2 | 0x1000000
+        end
+        ret open(path, flags, 0o600)
+    end
+
+    func lock_fd_take(fd: int): bool:
+        ret flock(fd, 2) == 0
+    end
+
+    func lock_fd_drop(fd: int):
+        if fd >= 0:
+            _u := flock(fd, 8)
+            _c := close(fd)
+        end
+    end
+end
+
+if SALAM_OS_WINDOWS:
+    func host_is_windows(): bool:
+        ret true
+    end
+else:
+    func host_is_windows(): bool:
+        ret false
+    end
+end
+
+func lock_scratch(scratch: str): int:
+    ret lock_scratch_named(scratch, ".build.lock")
+end
+
+func unlock_scratch(fd: int):
+    if fd >= 0:
+        lock_fd_drop(fd)
+    end
+end
+
+func abs_of(p: str): str:
+    if pth.PathIsAbs(p):
+        ret pth.PathNormalize(p)
+    end
+    ret pth.PathNormalize(pth.PathJoin(os.Cwd(), p))
+end
+
+func entry_key(entry: str): str:
+    mut h1 := 2166136261 as u64
+    mut h2 := 5381 as u64
+    repeat str.Len(entry) in i:
+        b := byte_at(entry, i) as u64
+        h1 = ((h1 ^ b) * (16777619 as u64)) & (4294967295 as u64)
+        h2 = ((h2 * (33 as u64)) + b) & (4294967295 as u64)
+    end
+    ret str.FromInt(h1 as i64) + "-" + str.FromInt(h2 as i64)
+end
+
+func scratch_for(opt &: Dr): str:
+    if str.Len(os.Env("SALAM_BUILD_DIR")) > 0 or opt.inputs.Len() == 0:
+        ret scratch_dir()
+    end
+    base := scratch_dir()
+    key := entry_key(abs_of(opt.inputs.Get(0)))
+    claim := lock_scratch_named(base, ".claim.lock")
+    owner := pth.PathJoin(base, ".owner")
+    mut cur := ""
+    if os.Exists(owner):
+        cur = os.ReadFile(owner)
+    end
+    mut dir := base
+    if str.Len(cur) == 0 or str.Equals(cur, key):
+        if not str.Equals(cur, key):
+            _w := os.WriteFile(owner, key)
+        end
+    else:
+        dir = pth.PathJoin(base, key)
+        if os.MkdirAll(dir) != 0:
+            dir = base
+        end
+    end
+    unlock_scratch(claim)
+    ret dir
+end
+
+func lock_scratch_named(scratch: str, name: str): int:
+    fd := lock_dir_open(pth.PathJoin(scratch, name))
+    if fd < 0:
+        ret -1
+    end
+    if not lock_fd_take(fd):
+        lock_fd_drop(fd)
+        ret -1
+    end
+    ret fd
+end
+
 func manifest_path(scratch: str): str:
     ret pth.PathJoin(scratch, "salam_build.manifest")
 end
 
 func build_signature(opt &: Dr): str:
-    mut sig := opt.cc + "|" + (opt.debug_info ? "g" + str.FromInt(opt.dwarf_version as i64) : "") + "|" + (opt.asan ? "a" : "") + "|" + (opt.lto ? "l" : "") + "|" + (opt.safe ? "s" : "") + "|" + opt.stdlib_path + "|" + opt.lang + "|" + opt.output
-    repeat opt.defines.len() in di:
-        sig = sig + "|D" + opt.defines.get(di)
+    mut sig := opt.cc + "|" + (opt.debug_info ? "g" + str.FromInt(
+        opt.dwarf_version as i64
+    ) : "") + "|" + (opt.asan ? "a" : "") + "|" + (opt.lto ? "l" : "") + "|" + (opt.safe ? "s" : "") + (opt.no_ovf ? "w" : "") +
+        "|" + opt.stdlib_path + "|" + opt.lang + "|" + opt.output
+    sig = sig + "|" + (opt.protect ? "p" : "") + (opt.static_pie ? "P" : "") + "|" + opt.backend + "|" + opt.llvm_target + "|O" +
+        str.FromInt(
+            opt.llvm_opt_level as i64
+        ) + "|" + opt.cpu + "|" + opt.linker + "|" + opt.lib_kind + "|" + opt.entry_symbol + "|" +
+        opt.linker_script + "|" + opt.image_base + "|u" + str.FromInt(
+            opt.ui_target as i64
+        )
+    sig = sig + "|w" + opt.win_subsystem + (opt.for_run ? "|run" : "") + (opt.sign.on ? "|sign" : "")
+    each res in [opt.win_icon, opt.win_manifest]:
+        if str.Len(res) > 0:
+            sig = sig + "|I" + res + ":" + str.FromInt(
+                os.FileSize(res)
+            ) + ":" + str.FromInt(fs.ModTime(res))
+        end
     end
-    repeat opt.exports.len() in ei:
-        sig = sig + "|E" + opt.exports.get(ei)
+    each kv in opt.win_version:
+        sig = sig + "|v" + kv
     end
-    repeat opt.inputs.len() in ii:
-        sig = sig + "|I" + opt.inputs.get(ii)
+    sig = sig + "|" + (opt.fast_math ? "f" : "") + (opt.llvm_native_cpu ? "n" : "") +
+        (opt.llvm_fp_contract ? "c" : "") + (opt.icf ? "i" : "") +
+        (opt.no_freestanding_runtime ? "r" : "")
+    sig = sig + "|R" + str.FromInt(
+        opt.range_checks as i64
+    ) + "|W" + str.FromInt(opt.ownership as i64) + (opt.ownership_explicit ? "x" : "") + (
+        str.Equals(os.Env("SALAM_LEAK_STD"), "1") ? "l" : ""
+    ) + "|S" + str.FromInt(
+        opt.spelling_checks as i64
+    ) + "|X" + str.FromInt(opt.switch_lint as i64) + "." + str.FromInt(
+        opt.switch_lint_min as i64
+    ) + (opt.strict_values ? "|V" : "") + (str.Len(opt.lints) > 0 ? "|N" + opt.lints : "") + (pkg_cache_wanted(opt) ? "|K" : "")
+    each obj in opt.link_objects:
+        sig = sig + "|L" + obj + ":" + str.FromInt(
+            os.FileSize(obj)
+        ) + ":" + str.FromInt(fs.ModTime(obj))
+    end
+    repeat opt.lib_paths.Len() in lpi:
+        sig = sig + "|P" + opt.lib_paths.Get(lpi)
+    end
+    repeat opt.defines.Len() in di:
+        sig = sig + "|D" + opt.defines.Get(di)
+    end
+    repeat opt.consts.Len() in ci:
+        sig = sig + "|d" + opt.consts.Get(ci)
+    end
+    repeat opt.exports.Len() in ei:
+        sig = sig + "|E" + opt.exports.Get(ei)
+    end
+    repeat opt.inputs.Len() in ii:
+        sig = sig + "|I" + opt.inputs.Get(ii)
     end
     ret sig
 end
 
-func write_build_manifest(scratch: str, sig: str, sources: Vector<str>): bool:
+func digest_file(path: str): str:
+    fp := fopen(path, "rb")
+    if fp == null:
+        ret ""
+    end
+    cap := 65536
+    buf := mem.Allocate(cap as u64)
+    if buf == null:
+        _c0 := fclose(fp)
+        ret ""
+    end
+    mut h1 := 0 as u64
+    mut h2 := 0 as u64
+    src.DigestSeed(h1, h2)
+    mut total := 0 as i64
+    mut got := fread(buf, 1 as u64, cap as u64, fp)
+    until got > (0 as u64):
+        src.DigestFeed(buf, got as int, h1, h2)
+        total += got as i64
+        got = fread(buf, 1 as u64, cap as u64, fp)
+    end
+    mem.Free(buf)
+    _c := fclose(fp)
+    ret src.DigestFormat(total, h1, h2)
+end
+
+func tool_identity(path: str): str:
+    if str.Len(path) == 0 or not os.Exists(path):
+        ret path
+    end
+    ret path + ":" + str.FromInt(os.FileSize(path)) + ":" + str.FromInt(fs.ModTime(path))
+end
+
+func compiler_identity(): str:
+    mut exe := ""
+    if not sm.ExePath(exe):
+        ret ""
+    end
+    ret tool_identity(abs_of(exe))
+end
+
+func obj_key_path(cfile: str): str:
+    ret str.Substr(cfile, 0, str.Len(cfile) - 2) + ".key"
+end
+
+func obj_key_base(cfiles: Vector<str>, cmd: str): str:
+    mut sb := str.NewBuilder()
+    repeat cfiles.Len() in i:
+        cf := cfiles.Get(i)
+        hp := str.Substr(cf, 0, str.Len(cf) - 2) + ".h"
+        if os.Exists(hp):
+            str.BufAppend(sb, pth.PathBase(hp))
+            str.BufAppendChar(sb, 32)
+            str.BufAppend(sb, digest_file(hp))
+            str.BufAppendChar(sb, 10)
+        end
+    end
+    hdrs := str.BufStr(sb)
+    str.BufFree(sb)
+    hkey := src.DigestText(hdrs)
+    mem.Free(hdrs as void*)
+    ret cmd + "\n" + tool_identity(unquote_tool(cmd)) + "\nh " + hkey + "\n"
+end
+
+func unquote_tool(cmd: str): str:
+    if str.StartsWith(cmd, "\""):
+        end_q := str.IndexOf(str.Substr(cmd, 1, str.Len(cmd) - 1), "\"")
+        if end_q >= 0:
+            ret str.Substr(cmd, 1, end_q)
+        end
+        ret ""
+    end
+    sp := str.IndexOf(cmd, " ")
+    ret sp < 0 ? cmd : str.Substr(cmd, 0, sp)
+end
+
+func write_build_manifest(
+    scratch: str, sig: str, output: str, sources: Vector<str>, digests: Vector<str>
+): bool:
+    out_digest := digest_file(resolve_output_path(output))
+    if str.Len(out_digest) == 0:
+        _rm := os.Remove(manifest_path(scratch))
+        ret false
+    end
     mut sb := str.NewBuilder()
     str.BufAppend(sb, sig)
     str.BufAppendChar(sb, 10)
+    str.BufAppend(sb, out_digest)
+    str.BufAppendChar(sb, 10)
     mut seen := Vector {} as Vector<str>
-    repeat sources.len() in i:
-        p := sources.get(i)
+    repeat sources.Len() in i:
+        p := abs_of(sources.Get(i))
         mut dup := false
-        repeat seen.len() in j:
-            if str.Equals(seen.get(j), p):
+        repeat seen.Len() in j:
+            if str.Equals(seen.Get(j), p):
                 dup = true
                 break
             end
@@ -144,11 +388,13 @@ func write_build_manifest(scratch: str, sig: str, sources: Vector<str>): bool:
         if dup:
             continue
         end
-        seen.push(p)
+        seen.Push(p)
+        str.BufAppend(sb, i < digests.Len() ? digests.Get(i) : "-")
+        str.BufAppendChar(sb, 32)
         str.BufAppend(sb, p)
         str.BufAppendChar(sb, 10)
     end
-    seen.free()
+    seen.Free()
     txt := str.BufStr(sb)
     str.BufFree(sb)
     ret write_file(lg.New(lg.LOG_OFF, false), manifest_path(scratch), txt)
@@ -174,30 +420,34 @@ func build_up_to_date(scratch: str, sig: str, output0: str): bool:
     end
     txt := os.ReadFile(mpath)
     lines := str.Split(txt, "\n")
-    if lines.len() < 2:
+    if lines.Len() < 3:
         ret false
     end
-    if not str.Equals(lines.get(0), sig):
+    if not str.Equals(lines.Get(0), sig):
         ret false
     end
-    out_mtime := fs.ModTime(output)
-    mut exe := ""
-    if sm.ExePath(exe) and os.Exists(exe) and fs.ModTime(exe) > out_mtime:
+    if not str.Equals(lines.Get(1), digest_file(output)):
         ret false
     end
     mut saw_source := false
-    repeat lines.len() in li:
-        if li == 0:
+    repeat lines.Len() in li:
+        if li < 2:
             continue
         end
-        src_path := lines.get(li)
-        if str.Len(src_path) == 0:
+        line := lines.Get(li)
+        if str.Len(line) == 0:
             continue
         end
+        sp := str.IndexOf(line, " ")
+        if sp <= 0:
+            ret false
+        end
+        want := str.Substr(line, 0, sp)
+        src_path := str.Substr(line, sp + 1, str.Len(line) - sp - 1)
         if not os.Exists(src_path):
             ret false
         end
-        if fs.ModTime(src_path) > out_mtime:
+        if not str.Equals(want, digest_file(src_path)):
             ret false
         end
         saw_source = true

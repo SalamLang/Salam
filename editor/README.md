@@ -10,11 +10,16 @@ true [right-to-left](https://en.wikipedia.org/wiki/Right-to-left_script); Englis
 
 **The editor itself is written entirely in Salam**, not hand-authored HTML/CSS/JS:
 
-- `page.salam` - the page structure and all styling (toolbar, panes, dropdown,
-  theming, responsive layout), compiled by the **layout DSL** (`salam web`).
+- `page.salam` - the page itself: colour constants, the page block and the few
+  rules the standard vocabulary cannot express yet (state classes set by the
+  script, injected highlighter markup, mask icons, the mobile menu media rule),
+  compiled by the **layout DSL** (`salam build --platform=web`).
+- `ui.salam` - the components of the page (`Toolbar`, `Segmented`, `SegButton`,
+  `Toggle`, `IconButton`, `Pane`, ...), written with standard attributes and
+  `light dark(a, b)` colours.
 - `app.salam` - all interactivity (state, i18n, the live syntax highlighter,
   line numbers, Wasm boot, run/compile dispatch, keyboard shortcuts, resizable
-  split, mobile menu), compiled by the **JS backend** (`salam js`).
+  split, mobile menu), compiled by the **JS backend** (`salam build --platform=js`).
 - `anim.salam` + `anim_frames.salam` - the output pane's animation player and
   its frame detector (see [🎬 Animated output](#-animated-output) below), also
   compiled by the JS backend.
@@ -46,9 +51,21 @@ Emscripten and driven from `app.salam` via `Module.cwrap`:
 | **App**    | `salam_web_run_app(source, lang)`      | the interpreter; returns the program output |
 | **Layout** | `salam_web_build_layout(source, lang)` | the layout backend; returns an HTML page    |
 
+Programs and pages are compiled in a Web Worker (`worker.js`, a second copy of
+the same module), so typing and scrolling stay smooth during a build. Until the
+worker is ready, or if it cannot start, the page compiles on its own thread. Only
+one build runs at a time and the newest text is built next. A build that takes
+longer than 20 seconds is stopped and the worker is started again. The syntax
+check behind auto-indent and the code translation stay on the page.
+
 The selected UI language (`lang`) is also the language the source is lexed in -
 switching to فارسی/العربية and compiling English-keyword source now correctly
 fails with a real diagnostic, rather than silently auto-detecting English.
+
+One call serves every output tab. In Layout mode the HTML, CSS and JS tabs are
+cut out of the page that `salam_web_build_layout` returns (`page_parts.salam`),
+so they match `salam_web_emit` without compiling again. The result is kept until
+the source, the mode or the language changes, or Run is pressed.
 
 ## 🎬 Animated output
 
@@ -141,6 +158,29 @@ The vocabulary lives in `complete.salam` (keywords from `compiler/langpack.salam
 layout names from `std/layout`). The scan that decides where the caret is works on
 the text before it, tracking `layout:`, element and `end` blocks.
 
+## Opening a program from a link
+
+A link can load a program into the editor and run it. The program travels in
+the fragment of the address, so it never reaches a server:
+
+```
+https://editor.salamlang.ir/#code=<base64url of the UTF-8 source>&lang=fa&mode=app
+```
+
+| Key    | Value                                                                                                                                        |
+| ------ | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| `code` | The source as UTF-8, encoded as base64url (`-` and `_`, no padding; the standard alphabet with padding is accepted too). Required for a load |
+| `lang` | `en`, `fa` or `ar`: the language of the editor (labels and direction). Without it the saved choice, or English, is used                      |
+| `mode` | `app` (console program, the default) or `layout` (a page)                                                                                    |
+
+The code is loaded as a custom example, the output view is shown and the
+program runs once even when auto-run is off. The fragment is then cleared, so
+a reload keeps what you edited. A link with only `lang` changes the language
+and keeps the current program. If the editor is already open, following another
+link replaces the program in the same way. The site puts a "Try it" button
+on every code block that is a whole program or page; The decoder is `snippet.salam`, and `tests/*/features/editor_snippet_hash.salam`
+and `tools/js/test-editor-page.js` cover it.
+
 ## Caching the compiler
 
 The compiler bundle is about 5.7 MB (`salam-wa-<version>.wasm` and `.data`, plus
@@ -161,6 +201,12 @@ the `.js` loader). It is cached so a reload does not download it again:
 `SW_VERSION` in `sw.js` and `VERSION` in `build_info.salam` start from the release
 version via `tools/salam/update-version.salam`, which CI checks; the build then
 appends the hash.
+
+The server deploy also uploads a brotli copy of each of the three files
+(`<name>.br`). The web server sends that copy to browsers that accept `br` and
+the original to others, which cuts the download from about 4.7 MB with gzip to
+about 3.3 MB. This is plain nginx configuration on the server (a `map` on
+`Accept-Encoding` and `try_files`), with no brotli module.
 
 ## 🔨 Building
 
@@ -199,6 +245,6 @@ Or serve it directly: `salam serve editor --port=8080`.
 The same interpreter runs natively:
 
 ```sh
-salam exec tests/fa/types/struct.salam --lang=fa
-salam run  --interp tests/en/apps/brainfuck.salam
+salam run tests/fa/types/struct.salam --backend=vm --lang=fa
+salam run tests/en/apps/brainfuck.salam --backend=tree
 ```

@@ -1,9 +1,11 @@
 package lexer
 
+import mem
 import str
 
 include tok "../token.salam"
 include lp "../langpack.salam"
+include i18n "../i18n.salam"
 
 k_lx_spaced_head := "اندازه"
 k_lx_spaced_tail := "مثبت"
@@ -17,19 +19,42 @@ func is_haraka(b1: int): bool:
     ret (b1 >= 139 and b1 <= 146) or b1 == 176
 end
 
+func norm_digit_at(text: str, i: int): int:
+    b0 := byte_at(text, i)
+    b1 := byte_at(text, i + 1)
+    if b0 == 217 and b1 >= 160 and b1 <= 169:
+        ret b1 - 160
+    end
+    if b0 == 219 and b1 >= 176 and b1 <= 185:
+        ret b1 - 176
+    end
+    ret -1
+end
+
 func norm_ident(text: str): str:
-    n := text.len()
+    n := text.Len()
     mut need := false
+    mut plain := true
     mut i := 0
     until i < n:
         b0 := byte_at(text, i)
-        if b0 == 226 and byte_at(text, i + 1) == 128 and byte_at(text, i + 2) == 140:
-            need = true
-            break
+        if b0 < 128:
+            i++
+            continue
         end
-        if b0 == 217 and (byte_at(text, i + 1) == 138 or byte_at(text, i + 1) == 131 or is_haraka(byte_at(text, i + 1))):
+        if norm_digit_at(text, i) >= 0:
             need = true
-            break
+            i += 2
+            continue
+        end
+        plain = false
+        b1 := byte_at(text, i + 1)
+        if b0 == 226 and b1 == 128 and byte_at(text, i + 2) == 140:
+            need = true
+        end
+        if b0 == 217 and (b1 == 138 or b1 == 131 or b1 == 128 or b1 == 137 or
+            (b1 >= 147 and b1 <= 149) or is_haraka(b1)):
+            need = true
         end
         i++
     end
@@ -41,16 +66,35 @@ func norm_ident(text: str): str:
     until i < n:
         c0 := byte_at(text, i)
         c1 := byte_at(text, i + 1)
-        if c0 == 226 and c1 == 128 and byte_at(text, i + 2) == 140:
+        c2 := byte_at(text, i + 2)
+        c3 := byte_at(text, i + 3)
+        dg := c0 >= 128 ? norm_digit_at(text, i) : (-1)
+        if c0 == 226 and c1 == 128 and c2 == 140:
             str.BufAppendChar(out, 32)
             i += 3
-        else c0 == 217 and c1 == 138:
+        else dg >= 0 and plain:
+            str.BufAppendChar(out, 48 + dg)
+            i += 2
+        else c0 == 216 and c1 == 167 and c2 == 217 and c3 >= 147 and c3 <= 149:
+            str.BufAppendChar(out, 216)
+            str.BufAppendChar(out, c3 == 147 ? 162 : (c3 == 148 ? 163 : 165))
+            i += 4
+        else c0 == 217 and c1 == 136 and c2 == 217 and c3 == 148:
+            str.BufAppend(out, "\xD8\xA4")
+            i += 4
+        else (c0 == 217 and (c1 == 138 or c1 == 137)) and c2 == 217 and c3 == 148:
+            str.BufAppend(out, "\xD8\xA6")
+            i += 4
+        else c0 == 219 and c1 == 140 and c2 == 217 and c3 == 148:
+            str.BufAppend(out, "\xD8\xA6")
+            i += 4
+        else c0 == 217 and (c1 == 138 or c1 == 137):
             str.BufAppend(out, "\xDB\x8C")
             i += 2
         else c0 == 217 and c1 == 131:
             str.BufAppend(out, "\xDA\xA9")
             i += 2
-        else c0 == 217 and is_haraka(c1):
+        else c0 == 217 and (c1 == 128 or is_haraka(c1)):
             i += 2
         else:
             str.BufAppendChar(out, c0)
@@ -63,7 +107,14 @@ func norm_ident(text: str): str:
 end
 
 func spaced_keyword_end(L &: Lx, k: int, raw: str): int:
-    if k != tok.TK_KW_FALSE and k != tok.TK_LT and k != tok.TK_GT and not (k == tok.TK_IDENT and (str.Equals(raw, k_lx_spaced_in) or str.Equals(raw, k_lx_spaced_out) or str.Equals(raw, k_lx_spaced_catch) or str.Equals(raw, k_lx_spaced_throw))):
+    if k != tok.TK_KW_FALSE and k != tok.TK_LT and k != tok.TK_GT and
+        not (k == tok.TK_IDENT and (str.Equals(
+            raw, k_lx_spaced_in
+        ) or str.Equals(
+            raw, k_lx_spaced_out
+        ) or str.Equals(
+            raw, k_lx_spaced_catch
+        ) or str.Equals(raw, k_lx_spaced_throw))):
         ret 0
     end
     mut j := 0
@@ -74,7 +125,8 @@ func spaced_keyword_end(L &: Lx, k: int, raw: str): int:
         ret 0
     end
     mut e := L.pos + j
-    until e < L.n and is_ident_cont(byte_at(L.s, e)):
+    until e < L.n and is_ident_cont(byte_at(L.s, e)) and not (byte_at(L.s, e) == 216 and
+        (byte_at(L.s, e + 1) == 140 or byte_at(L.s, e + 1) == 159)):
         e++
     end
     ret e
@@ -91,13 +143,14 @@ func spaced_name_end(L &: Lx, raw: str): int:
     if j == 0:
         ret 0
     end
-    tl := k_lx_spaced_tail.len()
+    tl := k_lx_spaced_tail.Len()
     e := L.pos + j + tl
-    if e > L.n or not str.Equals(str.SubstrIn(L.s, L.pos + j, tl), k_lx_spaced_tail):
+    if e > L.n or not lx_eq_at(L, L.pos + j, k_lx_spaced_tail):
         ret 0
     end
     if e < L.n and is_ident_cont(byte_at(L.s, e)):
-        punct := byte_at(L.s, e) == 216 and e + 1 < L.n and (byte_at(L.s, e + 1) == 140 or byte_at(L.s, e + 1) == 159)
+        punct := byte_at(L.s, e) == 216 and e + 1 < L.n and
+            (byte_at(L.s, e + 1) == 140 or byte_at(L.s, e + 1) == 159)
         if not punct:
             ret 0
         end
@@ -110,23 +163,33 @@ func input_starts_name(L &: Lx): bool:
     until L.pos + j < L.n and byte_at(L.s, L.pos + j) == 32:
         j++
     end
-    if j == 0 or L.pos + j >= L.n or not is_ident_start(byte_at(L.s, L.pos + j)) or at_digit(L, j) > 0:
+    if j == 0 or L.pos + j >= L.n or not is_ident_start(
+        byte_at(L.s, L.pos + j)
+    ) or at_digit(L, j) > 0:
         ret false
     end
     mut e := L.pos + j
     until e < L.n and is_ident_cont(byte_at(L.s, e)):
         e++
     end
-    word := str.SubstrIn(L.s, L.pos + j, e - L.pos - j)
-    ret lp.LookupKeywordIn(L.pack, word, false) == tok.TK_IDENT
+    word := lx_sub(L, L.pos + j, e - L.pos - j)
+    is_name := lp.LookupKeywordIn(L.pack, word, false) == tok.TK_IDENT
+    mem.Free(word as void*)
+    ret is_name
 end
 
 func lx_at_value_end(L &: Lx): bool:
     if not L.has_last:
         ret false
     end
+    if L.toks.Len() > 0 and (L.toks.Get(L.toks.Len() - 1).end_line as int) < L.line:
+        ret false
+    end
     k := L.last
-    ret k == tok.TK_INT or k == tok.TK_FLOAT or k == tok.TK_STRING or k == tok.TK_TRIPLE_STRING or k == tok.TK_RAW_STRING or k == tok.TK_CHAR or k == tok.TK_UTF8_CHAR or k == tok.TK_IDENT or k == tok.TK_RPAREN or k == tok.TK_RBRACKET or k == tok.TK_KW_TRUE or k == tok.TK_KW_FALSE or k == tok.TK_KW_NULL or k == tok.TK_KW_THIS
+    ret k == tok.TK_INT or k == tok.TK_FLOAT or k == tok.TK_STRING or k == tok.TK_TRIPLE_STRING or
+        k == tok.TK_RAW_STRING or k == tok.TK_CHAR or k == tok.TK_UTF8_CHAR or k == tok.TK_IDENT or
+        k == tok.TK_RPAREN or k == tok.TK_RBRACKET or k == tok.TK_KW_TRUE or k == tok.TK_KW_FALSE or
+        k == tok.TK_KW_NULL or k == tok.TK_KW_THIS
 end
 
 func soft_layout_header(L &: Lx, start: int): bool:
@@ -146,7 +209,8 @@ func soft_layout_header(L &: Lx, start: int): bool:
         until j < L.n and (byte_at(L.s, j) == 32 or byte_at(L.s, j) == 9 or byte_at(L.s, j) == 13):
             j++
         end
-        ret j >= L.n or byte_at(L.s, j) == 10 or (byte_at(L.s, j) == 47 and j + 1 < L.n and byte_at(L.s, j + 1) == 47)
+        ret j >= L.n or byte_at(L.s, j) == 10 or
+            (byte_at(L.s, j) == 47 and j + 1 < L.n and byte_at(L.s, j + 1) == 47)
     end
     if j >= L.n or not is_ident_start(byte_at(L.s, j)):
         ret false
@@ -192,9 +256,6 @@ func other_lang_form(L &: Lx, raw: str): str:
 end
 
 func report_other_lang(L &: Lx, b: co.SrcPos, used: str, want: str, annotation: bool):
-    if g_lx_probe:
-        ret
-    end
     mut msg := "identifier '%s' must be English in an English file"
     mut hint := "the English name is '%s'"
     if annotation:
@@ -216,8 +277,54 @@ func report_other_lang(L &: Lx, b: co.SrcPos, used: str, want: str, annotation: 
     help := co.Format1(i18n.Tr(hint), co.ArgStr(want))
     text := co.Format1(i18n.Tr(msg), co.ArgStr(used))
     lg.LogSpanHelp(
-        L.lgr, lg.PH_LEXER, lg.LOG_ERROR, L.file, b.line as int, b.col as int, b.index as int, str.Len(used), help, text
+        L.lgr,
+        lg.PH_LEXER,
+        lg.LOG_ERROR,
+        L.file,
+        b.line as int,
+        b.col as int,
+        b.index as int,
+        str.Len(used),
+        help,
+        text
     )
+end
+
+// animation_header reports a top-level line `animation Name:`: the word just
+// read starts the line, a name follows after a space, and the line ends with
+// the ':' that opens the frames.
+func animation_header(L &: Lx): bool:
+    if L.layout_mode or L.group_depth != 0 or (L.has_last and L.last != tok.TK_STMT_END):
+        ret false
+    end
+    b0 := peek(L)
+    if b0 != 32 and b0 != 9:
+        ret false
+    end
+    mut j := 0
+    until peek2(L, j) == 32 or peek2(L, j) == 9:
+        j++
+    end
+    if not is_ident_start(peek2(L, j)):
+        ret false
+    end
+    mut colon := -1
+    until true:
+        c := peek2(L, j)
+        if c == 0 or c == 10:
+            break
+        end
+        if c == 61 or c == 40 or c == 46:
+            ret false
+        end
+        if c == 58:
+            colon = j
+        else c != 32 and c != 9 and c != 13 and colon >= 0:
+            ret false
+        end
+        j++
+    end
+    ret colon > 0
 end
 
 func scan_ident(L &: Lx):
@@ -236,17 +343,26 @@ func scan_ident(L &: Lx):
             end
         end
     end
-    if k == tok.TK_KW_INPUT and input_starts_name(L):
+    if k == tok.TK_KW_INPUT and L.pack == lp.LP_FA and input_starts_name(L):
+        k = tok.TK_IDENT
+    end
+    if k == tok.TK_KW_COMPONENT and not input_starts_name(L):
         k = tok.TK_IDENT
     end
     if k == tok.TK_KW_LAYOUT and lp.IsSoftLayout(L.pack, raw) and not soft_layout_header(L, start):
         k = tok.TK_IDENT
     end
+    if k == tok.TK_IDENT and tok.IsAnimationWord(raw) and animation_header(L):
+        k = tok.TK_KW_COMPONENT
+    end
     e := spaced_keyword_end(L, k, raw)
     if e > 0:
-        cand := str.SubstrIn(L.s, start, e - start)
+        cand := lx_sub(L, start, e - start)
         k2 := lp.LookupKeywordIn(L.pack, cand, false)
-        if k2 == tok.TK_KW_PRINTERR or k2 == tok.TK_KW_PRINTERRLN or k2 == tok.TK_KW_EXTERN or k2 == tok.TK_KW_EXPORT or k2 == tok.TK_KW_CATCH or k2 == tok.TK_KW_THROW or (k == tok.TK_LT and k2 == tok.TK_LE) or (k == tok.TK_GT and k2 == tok.TK_GE):
+        mem.Free(cand as void*)
+        if k2 == tok.TK_KW_PRINTERR or k2 == tok.TK_KW_PRINTERRLN or k2 == tok.TK_KW_EXTERN or
+            k2 == tok.TK_KW_EXPORT or k2 == tok.TK_KW_CATCH or k2 == tok.TK_KW_THROW or
+            (k == tok.TK_LT and k2 == tok.TK_LE) or (k == tok.TK_GT and k2 == tok.TK_GE):
             k = k2
             repeat e - L.pos:
                 adv(L)
@@ -270,7 +386,19 @@ func scan_ident(L &: Lx):
         text = k_lx_spaced_name
     else k == tok.TK_IDENT and not L.keep_comments:
         canon := lp.CanonWord(L.pack, raw)
-        text = canon.len() > 0 ? canon : norm_ident(raw)
+        text = canon.Len() > 0 ? canon : norm_ident(raw)
+        if text.Len() == 0:
+            text = raw
+        end
+        if canon.Len() == 0 and not str.Equals(text, raw):
+            i18n.RegisterWritten(text, raw)
+        end
+    end
+    if k == tok.TK_IDENT and lp.IsReservedCmpWord(L.pack, raw):
+        sym := lp.CmpWordSymbol(raw)
+        if sym.Len() > 0:
+            error_at(L, b, "'" + raw + "' is not used in English Salam; use '" + sym + "' instead")
+        end
     end
     if k == tok.TK_KW_TRUE or k == tok.TK_KW_FALSE:
         emit_val(L, k, b, text, tok.ValueBool(k == tok.TK_KW_TRUE))
@@ -308,7 +436,7 @@ func scan_meta(L &: Lx):
         end
     else not L.keep_comments:
         canon := lp.CanonWord(L.pack, name)
-        if canon.len() > 0:
+        if canon.Len() > 0:
             name = canon
         end
     end

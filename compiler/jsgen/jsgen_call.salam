@@ -5,12 +5,17 @@ import str
 include co "../sal_core.salam"
 include lg "../logger.salam"
 include i18 "../i18n.salam"
+include tok "../token.salam"
 include at "../ast.salam"
 include sm "../semantic/semantic.salam"
+include lp "../langpack.salam"
 
 func jsg_unsupported(g &: Jg, what: str): str:
     lg.Log(
-        g.log, lg.PH_CODEGEN, lg.LOG_WARN, co.Format1(i18.Tr("js backend: '%s' is not supported yet"), co.ArgStr(what))
+        g.log,
+        lg.PH_CODEGEN,
+        lg.LOG_WARN,
+        co.Format1(i18.Tr("js backend: '%s' is not supported yet"), co.ArgStr(what))
     )
     ret `__salam_unsupported("` + what + `")`
 end
@@ -18,10 +23,18 @@ end
 func jsg_decl_enter(g &: Jg, c &: JgDeclCtx, home: int):
     c.fn_home = g.cur_fn_home
     c.owner = g.cur_struct
-    repeat g.locals.len() in i:
-        c.locals.push(g.locals.get(i))
+    repeat g.locals.Len() in i:
+        c.locals.Push(g.locals.Get(i))
     end
-    g.locals.clear()
+    repeat g.local_muts.Len() in i2:
+        c.muts.Push(g.local_muts.Get(i2))
+    end
+    repeat g.local_emit.Len() in i3:
+        c.emits.Push(g.local_emit.Get(i3))
+    end
+    g.locals.Clear()
+    g.local_muts.Clear()
+    g.local_emit.Clear()
     g.cur_struct = 0
     if home != 0:
         g.cur_fn_home = home
@@ -31,11 +44,21 @@ end
 func jsg_decl_leave(g &: Jg, c &: JgDeclCtx):
     g.cur_fn_home = c.fn_home
     g.cur_struct = c.owner
-    g.locals.clear()
-    repeat c.locals.len() in i:
-        g.locals.push(c.locals.get(i))
+    g.locals.Clear()
+    repeat c.locals.Len() in i:
+        g.locals.Push(c.locals.Get(i))
     end
-    c.locals.free()
+    c.locals.Free()
+    g.local_muts.Clear()
+    repeat c.muts.Len() in i2:
+        g.local_muts.Push(c.muts.Get(i2))
+    end
+    c.muts.Free()
+    g.local_emit.Clear()
+    repeat c.emits.Len() in i3:
+        g.local_emit.Push(c.emits.Get(i3))
+    end
+    c.emits.Free()
 end
 
 func jsg_call_args(
@@ -43,20 +66,20 @@ func jsg_call_args(
 ): str:
     mut b := str.NewBuilder()
     cv := at.Get(a, call)
-    nargs := cv.list.len()
+    nargs := cv.list.Len()
     mut i := 0
     until i < nargs:
         if i > 0:
             str.BufAppend(b, ", ")
         end
-        str.BufAppend(b, jsg_expr_p(g, s, a, cv.list.get(i), 0))
+        str.BufAppend(b, jsg_expr_p(g, s, a, cv.list.Get(i), 0))
         i++
     end
     if sig != 0:
         sgv := sm.SigAt(s, sig)
         if sgv.decl != 0:
             dv := at.Get(a, sgv.decl)
-            np := dv.list.len()
+            np := dv.list.Len()
             if nargs < np:
                 mut emitted := nargs
                 mut i2 := nargs
@@ -67,7 +90,7 @@ func jsg_call_args(
                 mut dctx := JgDeclCtx {}
                 jsg_decl_enter(g, dctx, dhome)
                 until i2 < np:
-                    pv := at.Get(a, dv.list.get(i2))
+                    pv := at.Get(a, dv.list.Get(i2))
                     if pv.a == 0:
                         i2++
                         continue
@@ -96,8 +119,8 @@ func jsg_call_finish(
     mut any_ref := false
     if decl != 0:
         mut i := 0
-        until i < cv.list.len() and i < at.Get(a, decl).list.len():
-            p := at.Get(a, at.Get(a, decl).list.get(i))
+        until i < cv.list.Len() and i < at.Get(a, decl).list.Len():
+            p := at.Get(a, at.Get(a, decl).list.Get(i))
             if p.kind == at.AST_PARAM and p.is_ref:
                 any_ref = true
                 break
@@ -117,23 +140,25 @@ func jsg_call_finish(
     if str.Len(recv) > 0:
         str.BufAppend(argb, recv)
     end
-    repeat cv.list.len() in i2:
+    repeat cv.list.Len() in i2:
         mut p2 := 0
-        if decl != 0 and i2 < at.Get(a, decl).list.len():
-            p2 = at.Get(a, decl).list.get(i2)
+        if decl != 0 and i2 < at.Get(a, decl).list.Len():
+            p2 = at.Get(a, decl).list.Get(i2)
         end
-        argid := cv.list.get(i2)
+        argid := cv.list.Get(i2)
         argv2 := at.Get(a, argid)
         if i2 > 0 or str.Len(recv) > 0:
             str.BufAppend(argb, ", ")
         end
-        if p2 != 0 and at.Get(a, p2).kind == at.AST_PARAM and at.Get(a, p2).is_ref and argv2.ref_arg_ptr:
+        if p2 != 0 and at.Get(a, p2).kind == at.AST_PARAM and at.Get(a, p2).is_ref and
+            argv2.ref_arg_ptr:
             if jsg_ptr_struct(s, argv2.type_str) != 0:
                 str.BufAppend(argb, "[" + jsg_expr_p(g, s, a, argid, 0) + "]")
             else:
                 str.BufAppend(argb, jsg_expr_p(g, s, a, argid, 0))
             end
-        else p2 != 0 and at.Get(a, p2).kind == at.AST_PARAM and at.Get(a, p2).is_ref and jsg_ref_boxable(argv2.kind):
+        else p2 != 0 and at.Get(a, p2).kind == at.AST_PARAM and at.Get(a, p2).is_ref and
+            jsg_ref_boxable(argv2.kind):
             box := jsg_fresh(g, "__ref")
             str.BufAppend(pre, "const " + box + " = [" + jsg_expr_p(g, s, a, argid, 0) + "]; ")
             str.BufAppend(argb, box)
@@ -150,10 +175,10 @@ func jsg_call_finish(
     end
     if decl != 0:
         dv := at.Get(a, decl)
-        np := dv.list.len()
-        mut i3 := cv.list.len()
+        np := dv.list.Len()
+        mut i3 := cv.list.Len()
         until i3 < np:
-            param3 := at.Get(a, dv.list.get(i3))
+            param3 := at.Get(a, dv.list.Get(i3))
             if param3.a == 0:
                 i3++
                 continue
@@ -165,7 +190,8 @@ func jsg_call_finish(
             i3++
         end
     end
-    r := "(() => { " + str.BufStr(pre) + "const " + rvar + " = " + fn_expr + "(" + str.BufStr(argb) + ");" + str.BufStr(post) + " return " + rvar + "; })()"
+    r := "(() => { " + str.BufStr(pre) + "const " + rvar + " = " + fn_expr + "(" +
+        str.BufStr(argb) + ");" + str.BufStr(post) + " return " + rvar + "; })()"
     str.BufFree(pre)
     str.BufFree(argb)
     str.BufFree(post)
@@ -178,10 +204,10 @@ end
 
 func jsg_handler_base(a &: at.Ast, extname: str, args: Vector<int>): str:
     mut ev := ""
-    n := args.len()
+    n := args.Len()
     mut i := 0
     until i < n:
-        aid := args.get(i)
+        aid := args.Get(i)
         if jsg_is_str_lit(a, aid):
             vs := at.Get(a, aid).value_str
             if str.Len(vs) > 0:
@@ -239,11 +265,11 @@ func jsg_should_hoist(a &: at.Ast, id: int): bool:
         ret false
     end
     bv := at.Get(a, n.a)
-    ret bv.kind == at.AST_BLOCK and bv.list.len() >= 2
+    ret bv.kind == at.AST_BLOCK and bv.list.Len() >= 2
 end
 
 func no_browser_equivalent(name: str): bool:
-    repeat k_js_no_browser.len() in i:
+    repeat k_js_no_browser.Len() in i:
         if str.Equals(k_js_no_browser[i], name):
             ret true
         end
@@ -251,22 +277,41 @@ func no_browser_equivalent(name: str): bool:
     ret false
 end
 
+func jsg_ext_big_ok(name: str): bool:
+    ret str.Equals(name, "salam_hash_int") or str.Equals(name, "salam_str_hash") or
+        str.Equals(name, "labs") or str.Equals(name, "llabs")
+end
+
 func jsg_emit_extern_call(
+    g &: Jg, s &: sm.Sema, a &: at.Ast, extname: str, args: Vector<int>, rts: str
+): str:
+    r := jsg_emit_extern_raw(g, s, a, extname, args)
+    if jsg_wide_ts(rts) and not jsg_ext_big_ok(extname) and not str.StartsWith(r, "__salam_unsupported"):
+        ret "__sal_hb(" + r + ")"
+    end
+    ret r
+end
+
+func jsg_emit_extern_raw(
     g &: Jg, s &: sm.Sema, a &: at.Ast, extname: str, args: Vector<int>
 ): str:
     mut rendered := Vector {} as Vector<str>
-    defer rendered.free()
-    nargs := args.len()
+    defer rendered.Free()
+    nargs := args.Len()
     mut i := 0
     until i < nargs and i < 12:
-        aid := args.get(i)
+        aid := args.Get(i)
         if jsg_should_hoist(a, aid):
             name := jsg_fresh(g, jsg_handler_base(a, extname, args))
             _lv := jsg_local(g, name, false)
             cg_line(g, "const " + name + " = " + jsg_lambda(g, s, a, aid) + ";")
-            rendered.push(name)
+            rendered.Push(name)
+        else jsg_ext_big_ok(extname):
+            rendered.Push(jsg_expr_p(g, s, a, aid, 0))
+        else jsg_wide_ts(at.Get(a, aid).type_str):
+            rendered.Push("__sal_hn(" + jsg_expr_p(g, s, a, aid, 0) + ")")
         else:
-            rendered.push(jsg_expr_p(g, s, a, aid, 0))
+            rendered.Push(jsg_expr_p(g, s, a, aid, 0))
         end
         i++
     end
@@ -279,14 +324,14 @@ func jsg_emit_extern_call(
     end
     if str.Len(tmpl) == 0:
         mut b := str.NewBuilder()
-        str.BufAppend(b, cg_cident(extname))
+        str.BufAppend(b, jsg_is_runtime(extname) ? extname : cg_cident(extname))
         str.BufAppendChar(b, 40)
         mut i2 := 0
         until i2 < nargs and i2 < 12:
             if i2 > 0:
                 str.BufAppend(b, ", ")
             end
-            str.BufAppend(b, rendered.get(i2))
+            str.BufAppend(b, rendered.Get(i2))
             i2++
         end
         str.BufAppendChar(b, 41)
@@ -319,13 +364,13 @@ func jsg_emit_extern_call(
                 if k > start:
                     str.BufAppend(b2, ", ")
                 end
-                str.BufAppend(b2, rendered.get(k))
+                str.BufAppend(b2, rendered.Get(k))
                 k++
             end
         else c2 >= 48 and c2 <= 57:
             idx := c2 - 48
             if idx < nargs and idx < 12:
-                str.BufAppend(b2, rendered.get(idx))
+                str.BufAppend(b2, rendered.Get(idx))
             else:
                 str.BufAppend(b2, "undefined")
             end
@@ -348,17 +393,17 @@ func jsg_try_inline(
         ret ""
     end
     dv := at.Get(a, decl)
-    if dv.is_extern or dv.synthetic or at.Typarams(a, dv.ext).len() > 0:
+    if dv.is_extern or dv.synthetic or at.Typarams(a, dv.ext).Len() > 0:
         ret ""
     end
     if dv.a == 0:
         ret ""
     end
     bodyv := at.Get(a, dv.a)
-    if bodyv.kind != at.AST_BLOCK or bodyv.list.len() != 1:
+    if bodyv.kind != at.AST_BLOCK or bodyv.list.Len() != 1:
         ret ""
     end
-    st := bodyv.list.get(0)
+    st := bodyv.list.Get(0)
     stv := at.Get(a, st)
     if stv.kind != at.AST_RETURN and stv.kind != at.AST_EXPR_STMT:
         ret ""
@@ -376,21 +421,21 @@ func jsg_try_inline(
     if calleev.kind != at.AST_IDENTIFIER or str.Len(calleev.name) == 0:
         ret ""
     end
-    nparams := dv.list.len()
-    if nparams > 12 or innerv.list.len() > 12:
+    nparams := dv.list.Len()
+    if nparams > 12 or innerv.list.Len() > 12:
         ret ""
     end
     callv := at.Get(a, call)
-    if callv.list.len() > nparams:
+    if callv.list.Len() > nparams:
         ret ""
     end
     es := home != 0 ? sm.Lookup(s, home, calleev.name) : 0
     if es != 0:
         esv := sm.SymAt(s, es)
-        if esv.kind != sm.SYM_FUNC or esv.overloads.len() != 1:
+        if esv.kind != sm.SYM_FUNC or esv.overloads.Len() != 1:
             ret ""
         end
-        esig := esv.overloads.get(0)
+        esig := esv.overloads.Get(0)
         if esig == 0:
             ret ""
         end
@@ -406,41 +451,41 @@ func jsg_try_inline(
     mut map := Vector {} as Vector<int>
     mut used := Vector {} as Vector<int>
     repeat nparams:
-        used.push(0)
+        used.Push(0)
     end
-    ninner := innerv.list.len()
+    ninner := innerv.list.Len()
     mut k := 0
     until k < ninner:
-        argv := at.Get(a, innerv.list.get(k))
+        argv := at.Get(a, innerv.list.Get(k))
         if argv.kind != at.AST_IDENTIFIER or str.Len(argv.name) == 0:
-            map.free()
-            used.free()
+            map.Free()
+            used.Free()
             ret ""
         end
         mut found := false
         mut i := 0
         until i < nparams:
-            pv := at.Get(a, dv.list.get(i))
-            if str.Len(pv.name) > 0 and str.Equals(pv.name, argv.name) and used.get(i) == 0:
-                map.push(i)
-                used.set(i, 1)
+            pv := at.Get(a, dv.list.Get(i))
+            if str.Len(pv.name) > 0 and str.Equals(pv.name, argv.name) and used.Get(i) == 0:
+                map.Push(i)
+                used.Set(i, 1)
                 found = true
                 break
             end
             i++
         end
         if not found:
-            map.free()
-            used.free()
+            map.Free()
+            used.Free()
             ret ""
         end
         k++
     end
     mut i2 := 0
     until i2 < nparams:
-        if used.get(i2) == 0:
-            map.free()
-            used.free()
+        if used.Get(i2) == 0:
+            map.Free()
+            used.Free()
             ret ""
         end
         i2++
@@ -448,31 +493,31 @@ func jsg_try_inline(
     mut outer := Vector {} as Vector<int>
     mut i3 := 0
     until i3 < nparams:
-        if i3 < callv.list.len():
-            outer.push(callv.list.get(i3))
+        if i3 < callv.list.Len():
+            outer.Push(callv.list.Get(i3))
         else:
-            pv3 := at.Get(a, dv.list.get(i3))
+            pv3 := at.Get(a, dv.list.Get(i3))
             if pv3.a == 0:
-                map.free()
-                used.free()
-                outer.free()
+                map.Free()
+                used.Free()
+                outer.Free()
                 ret ""
             end
-            outer.push(pv3.a)
+            outer.Push(pv3.a)
         end
         i3++
     end
     mut slots := Vector {} as Vector<int>
     mut k2 := 0
     until k2 < ninner:
-        slots.push(outer.get(map.get(k2)))
+        slots.Push(outer.Get(map.Get(k2)))
         k2++
     end
-    result := jsg_emit_extern_call(g, s, a, calleev.name, slots)
-    slots.free()
-    outer.free()
-    used.free()
-    map.free()
+    result := jsg_emit_extern_call(g, s, a, calleev.name, slots, at.Get(a, inner).type_str)
+    slots.Free()
+    outer.Free()
+    used.Free()
+    map.Free()
     ret result
 end
 
@@ -481,14 +526,14 @@ func jsg_call_extern_direct(
 ): str:
     mut args := Vector {} as Vector<int>
     nv := at.Get(a, n)
-    cnt := nv.list.len()
+    cnt := nv.list.Len()
     mut i := 0
     until i < cnt and i < 12:
-        args.push(nv.list.get(i))
+        args.Push(nv.list.Get(i))
         i++
     end
-    result := jsg_emit_extern_call(g, s, a, name, args)
-    args.free()
+    result := jsg_emit_extern_call(g, s, a, name, args, nv.type_str)
+    args.Free()
     ret result
 end
 
@@ -498,7 +543,7 @@ func jsg_print(
     mut b := str.NewBuilder()
     str.BufAppend(b, "__sal_out(")
     nv := at.Get(a, n)
-    cnt := nv.list.len()
+    cnt := nv.list.Len()
     if cnt == 0:
         str.BufAppend(b, `""`)
     end
@@ -510,9 +555,13 @@ func jsg_print(
         if i > 0:
             str.BufAppend(b, ", ")
         end
-        aid := nv.list.get(i)
+        aid := nv.list.Get(i)
         ats := at.Get(a, aid).type_str
-        if str.Equals(ats, "f64") or str.Equals(ats, "f32"):
+        if str.Equals(ats, "f32"):
+            str.BufAppend(
+                b, "__sal_fmtf32(" + jsg_expr_p(g, s, a, aid, 0) + ")"
+            )
+        else str.Equals(ats, "f64"):
             str.BufAppend(
                 b, "__sal_fmtf(" + jsg_expr_p(g, s, a, aid, 0) + ")"
             )
@@ -539,11 +588,11 @@ end
 
 func jsg_home_kind(g &: Jg, s &: sm.Sema, name: str, kind: int): int:
     mut homes := Vector {} as Vector<int>
-    defer homes.free()
-    homes.push(g.cur_fn_home)
-    homes.push(g.cur_struct != 0 ? sm.SymAt(s, g.cur_struct).home : 0)
-    repeat homes.len() in i:
-        h := homes.get(i)
+    defer homes.Free()
+    homes.Push(g.cur_fn_home)
+    homes.Push(g.cur_struct != 0 ? sm.SymAt(s, g.cur_struct).home : 0)
+    repeat homes.Len() in i:
+        h := homes.Get(i)
         if h != 0 and h != s.global:
             hs := sm.LookupLocal(s, h, name)
             if hs != 0 and sm.SymAt(s, hs).kind == kind:
@@ -580,28 +629,42 @@ func jsg_call_ident(
         )
     end
     if str.Equals(nm, "input"):
-        if nv.list.len() == 1:
-            ret "(__sal_out(" + jsg_expr(g, s, a, nv.list.get(0)) + ", false, false), salam_input())"
+        if nv.list.Len() == 1:
+            ret "(__sal_out(" + jsg_expr(
+                g, s, a, nv.list.Get(0)
+            ) + ", false, false), salam_input())"
         end
         ret "salam_input()"
     end
-    ushadow := sm.ShadowsBuiltin(s, nm, g.cur_fn_home, g.cur_struct != 0 ? sm.SymAt(s, g.cur_struct).home : 0)
+    home2 := g.cur_struct != 0 ? sm.SymAt(s, g.cur_struct).home : 0
+    effglobal := home2 != 0 ? home2 : s.global
+    ushadow := sm.ShadowsBuiltin(s, nm, g.cur_fn_home, home2)
+    if lp.IsSizeSpelling(nm) and nv.list.Len() == 1 and at.KindOf(a, nv.list.Get(0)) == at.AST_TYPE:
+        szts := at.Get(a, nv.list.Get(0)).type_str
+        if str.Len(szts) > 0:
+            ret co.I64Toa(jsg_type_size(s, szts) as i64)
+        end
+        ret jsg_unsupported(g, nm)
+    end
     if not ushadow and str.Equals(nm, "lang"):
+        g.uses_lang = true
         ret `"` + i18.Lang() + `"`
     end
-    if not ushadow and str.Equals(nm, "callhandler") and nv.list.len() == 2:
-        ret jsg_expr_p(g, s, a, nv.list.get(0), JSP_MEMBER) + "(" + jsg_expr_p(g, s, a, nv.list.get(1), 0) + ")"
+    if not ushadow and str.Equals(nm, "callhandler") and nv.list.Len() == 2:
+        ret jsg_expr_p(
+            g, s, a, nv.list.Get(0), JSP_MEMBER
+        ) + "(" + jsg_expr_p(g, s, a, nv.list.Get(1), 0) + ")"
     end
-    if not ushadow and str.Equals(nm, "len") and nv.list.len() == 1:
-        arg := nv.list.get(0)
+    if not ushadow and str.Equals(nm, "len") and nv.list.Len() == 1:
+        arg := nv.list.Get(0)
         klen := jsg_lit_len(a, arg)
         if klen >= 0:
             ret co.I64Toa(klen)
         end
         ret "__sal_len(" + jsg_expr_p(g, s, a, arg, JSP_MEMBER) + ")"
     end
-    if not ushadow and str.Equals(nm, "char_code") and nv.list.len() == 1:
-        ret jsg_expr_p(g, s, a, nv.list.get(0), JSP_MEMBER) + ".charCodeAt(0)"
+    if not ushadow and str.Equals(nm, "char_code") and nv.list.Len() == 1:
+        ret jsg_expr_p(g, s, a, nv.list.Get(0), JSP_MEMBER) + ".charCodeAt(0)"
     end
     if jsg_std_replaced(g, nm):
         rep := jsg_call_std_replaced(g, s, a, n, nm)
@@ -609,26 +672,29 @@ func jsg_call_ident(
             ret rep
         end
     end
-    if not ushadow and sm.Lookup(s, s.global, nm) == 0:
-        if str.Equals(nm, "hash") and nv.list.len() == 1:
-            a0 := nv.list.get(0)
+    if not ushadow and sm.Lookup(s, effglobal, nm) == 0:
+        if str.Equals(nm, "hash") and nv.list.Len() == 1:
+            a0 := nv.list.Get(0)
             ats := at.Get(a, a0).type_str
             if str.Equals(ats, "str"):
                 ret "salam_str_hash(" + jsg_expr_p(g, s, a, a0, 0) + ")"
             end
-            if jsg_wide_ts(ats):
+            if jsg_w128_ts(ats):
                 ret "__sal_whash(" + jsg_expr_p(g, s, a, a0, 0) + ")"
+            end
+            if str.Equals(ats, "f32") or str.Equals(ats, "f64"):
+                ret "__sal_fhash(" + jsg_expr_p(g, s, a, a0, 0) + ")"
             end
             ret "salam_hash_int(" + jsg_expr_p(g, s, a, a0, 0) + ")"
         end
-        if sm.AtomicArity(nm) > 0 and nv.list.len() == sm.AtomicArity(nm) and sm.Lookup(
-            s, s.global, nm
+        if sm.AtomicArity(nm) > 0 and nv.list.Len() == sm.AtomicArity(nm) and sm.Lookup(
+            s, effglobal, nm
         ) == 0:
-            pj := jsg_expr_p(g, s, a, nv.list.get(0), 0)
+            pj := jsg_expr_p(g, s, a, nv.list.Get(0), 0)
             if str.Equals(nm, "atomic_load"):
                 ret "(" + pj + ")[0]"
             end
-            vj := jsg_expr_p(g, s, a, nv.list.get(1), 0)
+            vj := jsg_expr_p(g, s, a, nv.list.Get(1), 0)
             if str.Equals(nm, "atomic_store"):
                 ret "((a,b)=>{a[0]=b;})(" + pj + "," + vj + ")"
             end
@@ -638,20 +704,16 @@ func jsg_call_ident(
             if str.Equals(nm, "atomic_swap"):
                 ret "((a,b)=>{const o=a[0];a[0]=b;return o;})(" + pj + "," + vj + ")"
             end
-            dj := jsg_expr_p(g, s, a, nv.list.get(2), 0)
-            ret "((a,e,d)=>{if(a[0]===e){a[0]=d;return true;}return false;})(" + pj + "," + vj + "," + dj + ")"
+            dj := jsg_expr_p(g, s, a, nv.list.Get(2), 0)
+            ret "((a,e,d)=>{if(a[0]===e){a[0]=d;return true;}return false;})(" + pj + "," + vj +
+                "," + dj + ")"
         end
-        if str.Equals(nm, "sizeof") and nv.list.len() == 1:
-            szts := at.Get(a, nv.list.get(0)).type_str
-            if str.Len(szts) > 0:
-                ret co.I64Toa(jsg_sizeof(s, szts) as i64)
-            end
+        if str.Equals(nm, "env") and nv.list.Len() == 1:
+            ej := jsg_expr_p(g, s, a, nv.list.Get(0), 0)
+            ret `((n)=>{const p=typeof process!=="undefined"&&process.env?process.env[n]:undefined;return p===undefined?"":String(p);})(` +
+                ej + ")"
         end
-        if str.Equals(nm, "env") and nv.list.len() == 1:
-            ej := jsg_expr_p(g, s, a, nv.list.get(0), 0)
-            ret `((n)=>{const p=typeof process!=="undefined"&&process.env?process.env[n]:undefined;return p===undefined?"":String(p);})(` + ej + ")"
-        end
-        if str.Equals(nm, "sizeof") or str.Equals(nm, "spawn") or str.Equals(nm, "args"):
+        if str.Equals(nm, "spawn") or str.Equals(nm, "args"):
             ret jsg_unsupported(g, nm)
         end
     end
@@ -743,11 +805,11 @@ func jsg_call_strbuf(
     if str.Equals(name, "NewBuilder"):
         ret `({ s: "" })`
     end
-    if nv.list.len() == 0:
+    if nv.list.Len() == 0:
         ret ""
     end
-    b := jsg_expr_p(g, s, a, nv.list.get(0), JSP_MEMBER)
-    a1 := nv.list.len() > 1 ? jsg_expr_p(g, s, a, nv.list.get(1), 0) : `""`
+    b := jsg_expr_p(g, s, a, nv.list.Get(0), JSP_MEMBER)
+    a1 := nv.list.Len() > 1 ? jsg_expr_p(g, s, a, nv.list.Get(1), 0) : `""`
     if str.Equals(name, "BufAppend"):
         ret "(" + b + ".s += " + a1 + ")"
     end
@@ -758,7 +820,9 @@ func jsg_call_strbuf(
         ret "__sal_bch(" + b + ", " + a1 + ")"
     end
     if str.Equals(name, "BufAppendCp"):
-        ret "(" + b + ".s += String.fromCodePoint(((__c) => __c < 0 || __c > 0x10FFFF ? 0xFFFD : __c)(" + a1 + ")))"
+        ret "(" + b +
+            ".s += String.fromCodePoint(((__c) => __c < 0 || __c > 0x10FFFF ? 0xFFFD : __c)(" + a1 +
+            ")))"
     end
     if str.Equals(name, "BufStr"):
         ret b + ".s"
@@ -783,7 +847,7 @@ func jsg_std_replaced_name(pkg: str, name: str): bool:
         ret str.StartsWith(name, "Buf") or str.Equals(name, "NewBuilder")
     end
     if str.Equals(pkg, "conv") or str.Equals(pkg, "numfmt"):
-        ret str.Equals(name, "FormatFloat") or str.Equals(
+        ret str.Equals(name, "FormatFloat") or str.Equals(name, "FormatFloat32") or str.Equals(
             name, "FormatInt"
         ) or str.Equals(name, "FormatUint") or str.Equals(name, "ScanFloat")
     end
@@ -807,18 +871,24 @@ func jsg_call_conv(
     g &: Jg, s &: sm.Sema, a &: at.Ast, n: int, name: str
 ): str:
     nv := at.Get(a, n)
-    if nv.list.len() != 1:
+    if nv.list.Len() != 1:
         ret ""
     end
-    a0 := jsg_expr_p(g, s, a, nv.list.get(0), 0)
+    a0 := jsg_expr_p(g, s, a, nv.list.Get(0), 0)
     if str.Equals(name, "FormatFloat"):
         ret "__sal_fmtf(" + a0 + ")"
     end
+    if str.Equals(name, "FormatFloat32"):
+        ret "__sal_fmtf32(" + a0 + ")"
+    end
     if str.Equals(name, "FormatInt") or str.Equals(name, "FormatUint"):
+        if jsg_wide_ts(at.Get(a, nv.list.Get(0)).type_str):
+            ret "String(" + a0 + ")"
+        end
         ret "String(Math.trunc(" + a0 + "))"
     end
     if str.Equals(name, "ScanFloat"):
-        ret "((__s) => { const __t = " + js_ascii_digits("__s") + ".trim(); if (/^[+-]?inf(inity)?$/i.test(__t)) return __t[0] === " + `"-"` + " ? -Infinity : Infinity; if (/^[+-]?nan/i.test(__t)) return NaN; const __v = parseFloat(__t); return Number.isNaN(__v) ? 0 : __v; })(" + a0 + ")"
+        ret "__sal_strtod(" + js_ascii_digits(a0) + ", false)"
     end
     ret ""
 end
@@ -877,14 +947,15 @@ func jsg_call_array(
 end
 
 func js_ascii_digits(recv: str): str:
-    ret "String(" + recv + ").replace(/[\\u06F0-\\u06F9\\u0660-\\u0669]/g, (d) => String(d.charCodeAt(0) & 15)).replace(/\\u066B/g, \".\")"
+    ret "String(" + recv +
+        ").replace(/[\\u06F0-\\u06F9\\u0660-\\u0669]/g, (d) => String(d.charCodeAt(0) & 15)).replace(/\\u066B/g, \".\")"
 end
 
 func jsg_call_str(
     g &: Jg, s &: sm.Sema, a &: at.Ast, n: int, obj: int, callee: int
 ): str:
     m := at.Get(a, callee).name
-    if str.Equals(m, "len"):
+    if str.Equals(m, "len") or str.Equals(m, "Len"):
         klen := jsg_lit_len(a, obj)
         if klen >= 0:
             ret co.I64Toa(klen)
@@ -892,9 +963,9 @@ func jsg_call_str(
     end
     nv := at.Get(a, n)
     recv := jsg_expr_p(g, s, a, obj, JSP_MEMBER)
-    a0 := nv.list.len() > 0 ? jsg_expr_p(g, s, a, nv.list.get(0), 0) : "0"
-    a1 := nv.list.len() > 1 ? jsg_expr_p(g, s, a, nv.list.get(1), 0) : "0"
-    if str.Equals(m, "len"):
+    a0 := nv.list.Len() > 0 ? jsg_num(g, s, a, nv.list.Get(0), 0) : "0"
+    a1 := nv.list.Len() > 1 ? jsg_num(g, s, a, nv.list.Get(1), 0) : "0"
+    if str.Equals(m, "len") or str.Equals(m, "Len"):
         ret "__sal_len(" + recv + ")"
     end
     if str.Equals(m, "concat"):
@@ -907,10 +978,12 @@ func jsg_call_str(
         ret "(Array.from(" + recv + ")[" + a0 + "] || " + `""` + ")"
     end
     if str.Equals(m, "char_substr"):
-        ret "Array.from(" + recv + ").slice(Math.max(0, " + a0 + ")).slice(0, Math.max(0, " + a1 + ")).join(" + `""` + ")"
+        ret "Array.from(" + recv + ").slice(Math.max(0, " + a0 + ")).slice(0, Math.max(0, " + a1 +
+            ")).join(" + `""` + ")"
     end
     if str.Equals(m, "char_find"):
-        ret "((__h, __x) => { const __i = __h.indexOf(__x); return __i < 0 ? -1 : Array.from(__h.slice(0, __i)).length; })(" + recv + ", " + a0 + ")"
+        ret "((__h, __x) => { const __i = __h.indexOf(__x); return __i < 0 ? -1 : Array.from(__h.slice(0, __i)).length; })(" +
+            recv + ", " + a0 + ")"
     end
     if str.Equals(m, "substr") or str.Equals(m, "__piece"):
         ret "__sal_bsub(" + recv + ", " + a0 + ", " + a1 + ")"
@@ -930,17 +1003,19 @@ func jsg_call_str(
     if str.Equals(m, "trim"):
         ret recv + ".trim()"
     end
-    if str.Equals(m, "to_int"):
-        ret "Math.max(-2147483648, Math.min(2147483647, parseInt(" + js_ascii_digits(recv) + ", 10) || 0))"
+    if str.Equals(m, "to_int") or str.Equals(m, "ToInt"):
+        ret "Math.max(-2147483648, Math.min(2147483647, parseInt(" + js_ascii_digits(recv) +
+            ", 10) || 0))"
     end
-    if str.Equals(m, "to_float"):
-        ret "(parseFloat(" + js_ascii_digits(recv) + ") || 0)"
+    if str.Equals(m, "to_float") or str.Equals(m, "ToFloat"):
+        ret "__sal_strtod(" + js_ascii_digits(recv) + ", true)"
     end
     if str.Equals(m, "split"):
-        if at.StrLitLen(a, nv.list.get(0)) > (0 as i64):
+        if at.StrLitLen(a, nv.list.Get(0)) > (0 as i64):
             ret recv + ".split(" + a0 + ")"
         end
-        ret "((__s, __d) => __d === " + `""` + " ? [__s] : __s.split(__d))(" + recv + ", " + a0 + ")"
+        ret "((__s, __d) => __d === " + `""` + " ? [__s] : __s.split(__d))(" + recv + ", " + a0 +
+            ")"
     end
     if str.Equals(m, "lower"):
         ret recv + ".replace(/[A-Z]/g, (__c) => __c.toLowerCase())"
@@ -954,42 +1029,64 @@ func jsg_call_str(
     ret "0"
 end
 
+func jsg_method_key(name: str): str:
+    mut out := ""
+    repeat str.Len(name) in i:
+        c := str.Substr(name, i, 1)
+        lc := str.Lower(c)
+        if not str.Equals(c, lc) and i > 0:
+            out += "_"
+        end
+        out += lc
+    end
+    ret out
+end
+
+func jsg_vec_big_zero(ts: str): str:
+    if str.Equals(ts, "Vector_i64") or str.Equals(ts, "Vector_u64") or
+        str.Equals(ts, "Vector_i128") or str.Equals(ts, "Vector_u128"):
+        ret ", 0n"
+    end
+    ret ""
+end
+
 func jsg_call_vec(
     g &: Jg, s &: sm.Sema, a &: at.Ast, n: int, obj: int, callee: int
 ): str:
-    m := at.Get(a, callee).name
+    m := jsg_method_key(at.Get(a, callee).name)
     nv := at.Get(a, n)
     recv := jsg_expr_p(g, s, a, obj, JSP_MEMBER)
-    a0 := nv.list.len() > 0 ? jsg_expr_p(g, s, a, nv.list.get(0), 0) : "0"
-    a1 := nv.list.len() > 1 ? jsg_expr_p(g, s, a, nv.list.get(1), 0) : "0"
+    if (str.Equals(m, "push") or str.Equals(m, "Push")) and nv.list.Len() > 0:
+        ret recv + ".push(" + jsg_expr_p(g, s, a, nv.list.Get(0), 0) + ")"
+    end
+    a0 := nv.list.Len() > 0 ? jsg_num(g, s, a, nv.list.Get(0), 0) : "0"
+    a1 := nv.list.Len() > 1 ? jsg_expr_p(g, s, a, nv.list.Get(1), 0) : "0"
+    vz := jsg_vec_big_zero(at.Get(a, obj).type_str)
     if str.Equals(m, "len") or str.Equals(m, "cap"):
         ret "__sal_len(" + recv + ")"
-    end
-    if str.Equals(m, "push"):
-        ret recv + ".push(" + a0 + ")"
     end
     if str.Equals(m, "pop"):
         ret recv + ".pop()"
     end
-    if str.Equals(m, "get") or str.Equals(m, "operator_index"):
+    if str.Equals(m, "get") or str.Equals(m, "Get") or str.Equals(m, "operator_index"):
         ret recv + "[" + a0 + "]"
     end
     if str.Equals(m, "set") or str.Equals(m, "operator_index_set"):
         ret "(" + recv + "[" + a0 + "] = " + a1 + ")"
     end
     if str.Equals(m, "resize_set"):
-        ret "__sal_vset(" + recv + ", " + a0 + ", " + a1 + ")"
+        ret "__sal_vset(" + recv + ", " + a0 + ", " + a1 + vz + ")"
     end
-    if str.Equals(m, "is_empty"):
+    if str.Equals(m, "is_empty") or str.Equals(m, "IsEmpty"):
         ret "(" + recv + ".length === 0)"
     end
-    if str.Equals(m, "first"):
+    if str.Equals(m, "first") or str.Equals(m, "First"):
         ret recv + "[0]"
     end
-    if str.Equals(m, "last"):
+    if str.Equals(m, "last") or str.Equals(m, "Last"):
         ret "__sal_vlast(" + recv + ")"
     end
-    if str.Equals(m, "clear"):
+    if str.Equals(m, "clear") or str.Equals(m, "Clear"):
         ret "__sal_vclear(" + recv + ")"
     end
     if str.Equals(m, "insert"):
@@ -999,7 +1096,7 @@ func jsg_call_vec(
         ret "__sal_vremove(" + recv + ", " + a0 + ")"
     end
     if str.Equals(m, "zeros") or str.Equals(m, "alloc"):
-        ret "__sal_vzeros(" + recv + ", " + a0 + ")"
+        ret "__sal_vzeros(" + recv + ", " + a0 + vz + ")"
     end
     if str.Equals(m, "ref"):
         if jsg_ptr_struct(s, nv.type_str) != 0:
@@ -1007,11 +1104,14 @@ func jsg_call_vec(
         end
         ret "__sal_vref(" + recv + ", " + a0 + ")"
     end
-    if str.Equals(m, "iter"):
+    if str.Equals(m, "iter") or str.Equals(m, "Iter"):
         ret "__sal_viter(" + recv + ")"
     end
-    if str.Equals(m, "reserve") or str.Equals(m, "free"):
-        ret "undefined"
+    if str.Equals(m, "reserve"):
+        ret "(" + recv + ", " + a0 + ", undefined)"
+    end
+    if str.Equals(m, "free"):
+        ret "(" + recv + ", undefined)"
     end
     ret jsg_unsupported(g, "Vector." + m)
 end
@@ -1019,18 +1119,18 @@ end
 func jsg_call_map(
     g &: Jg, s &: sm.Sema, a &: at.Ast, n: int, obj: int, callee: int
 ): str:
-    m := at.Get(a, callee).name
+    m := jsg_method_key(at.Get(a, callee).name)
     nv := at.Get(a, n)
     recv := jsg_expr_p(g, s, a, obj, JSP_MEMBER)
-    a0 := nv.list.len() > 0 ? jsg_expr_p(g, s, a, nv.list.get(0), 0) : "0"
-    a1 := nv.list.len() > 1 ? jsg_expr_p(g, s, a, nv.list.get(1), 0) : "0"
+    a0 := nv.list.Len() > 0 ? jsg_expr_p(g, s, a, nv.list.Get(0), 0) : "0"
+    a1 := nv.list.Len() > 1 ? jsg_expr_p(g, s, a, nv.list.Get(1), 0) : "0"
     if str.Equals(m, "put") or str.Equals(m, "insert"):
         ret recv + ".set(" + a0 + ", " + a1 + ")"
     end
-    if str.Equals(m, "has"):
+    if str.Equals(m, "has") or str.Equals(m, "Has"):
         ret recv + ".has(" + a0 + ")"
     end
-    if str.Equals(m, "get"):
+    if str.Equals(m, "get") or str.Equals(m, "Get"):
         ret "__sal_mget(" + recv + ", " + a0 + ", " + jsg_zero(s, nv.type_str) + ")"
     end
     if str.Equals(m, "get_or"):
@@ -1042,31 +1142,38 @@ func jsg_call_map(
     if str.Equals(m, "size"):
         ret "__sal_len(" + recv + ")"
     end
-    if str.Equals(m, "is_empty"):
+    if str.Equals(m, "is_empty") or str.Equals(m, "IsEmpty"):
         ret "(" + recv + ".size === 0)"
     end
-    if str.Equals(m, "iter"):
+    if str.Equals(m, "iter") or str.Equals(m, "Iter"):
         ret "__sal_miter(" + recv + ")"
     end
     if str.Equals(m, "free"):
-        ret "undefined"
+        ret "(" + recv + ", undefined)"
     end
     ret jsg_unsupported(g, "HashMap." + m)
+end
+
+func jsg_once(recv: str, tpl: str): str:
+    if str.IndexOf(recv, "(") < 0 and str.IndexOf(recv, "[") < 0 and str.IndexOf(recv, "=") < 0:
+        ret str.Replace(tpl, "$", recv)
+    end
+    ret "((__it) => " + str.Replace(tpl, "$", "__it") + ")(" + recv + ")"
 end
 
 func jsg_call_veciter(
     g &: Jg, s &: sm.Sema, a &: at.Ast, obj: int, callee: int
 ): str:
-    m := at.Get(a, callee).name
+    m := jsg_method_key(at.Get(a, callee).name)
     recv := jsg_expr_p(g, s, a, obj, JSP_MEMBER)
     if str.Equals(m, "has_next"):
-        ret "(" + recv + ".pos < " + recv + ".len)"
+        ret jsg_once(recv, "($.pos < $.len)")
     end
     if str.Equals(m, "value"):
-        ret recv + ".data[" + recv + ".pos]"
+        ret jsg_once(recv, "$.data[$.pos]")
     end
     if str.Equals(m, "next"):
-        ret "(" + recv + ".pos += 1)"
+        ret jsg_once(recv, "($.pos += 1)")
     end
     ret jsg_unsupported(g, "VectorIter." + m)
 end
@@ -1074,19 +1181,19 @@ end
 func jsg_call_mapiter(
     g &: Jg, s &: sm.Sema, a &: at.Ast, obj: int, callee: int
 ): str:
-    m := at.Get(a, callee).name
+    m := jsg_method_key(at.Get(a, callee).name)
     recv := jsg_expr_p(g, s, a, obj, JSP_MEMBER)
     if str.Equals(m, "has_next"):
-        ret "(" + recv + ".pos < " + recv + ".ks.length)"
+        ret jsg_once(recv, "($.pos < $.ks.length)")
     end
     if str.Equals(m, "key"):
-        ret recv + ".ks[" + recv + ".pos]"
+        ret jsg_once(recv, "$.ks[$.pos]")
     end
     if str.Equals(m, "value"):
-        ret recv + ".m.get(" + recv + ".ks[" + recv + ".pos])"
+        ret jsg_once(recv, "$.m.get($.ks[$.pos])")
     end
     if str.Equals(m, "next"):
-        ret "(" + recv + ".pos += 1)"
+        ret jsg_once(recv, "($.pos += 1)")
     end
     ret jsg_unsupported(g, "MapIter." + m)
 end
@@ -1098,23 +1205,23 @@ func jsg_iface_sym(s &: sm.Sema, name: str): int:
     end
     gsc := sm.ScopeAt(s, s.global)
     mut i := 0
-    until i < gsc.symbols.len():
-        pv := sm.SymAt(s, gsc.symbols.get(i))
+    until i < gsc.symbols.Len():
+        pv := sm.SymAt(s, gsc.symbols.Get(i))
         i++
         if pv.kind != sm.SYM_PACKAGE or pv.members == 0:
             continue
         end
         msc := sm.ScopeAt(s, pv.members)
         mut j := 0
-        until j < msc.symbols.len():
-            sy := msc.symbols.get(j)
+        until j < msc.symbols.Len():
+            sy := msc.symbols.Get(j)
             sv := sm.SymAt(s, sy)
             j++
             if sv.members == 0:
                 continue
             end
             if str.Equals(sv.name, name) or str.Equals(
-                str.Len(pv.pkgname) > 0 ? pv.pkgname + "_" + sv.name : sv.name, name
+                sm.QualTypeName(pv.pkgname, sv.name), name
             ):
                 ret sy
             end
@@ -1126,9 +1233,11 @@ func jsg_iface_sym(s &: sm.Sema, name: str): int:
     end
     repeat sm.PackageCount(s) in p:
         pv := sm.SymAt(s, sm.PackageAt(s, p))
-        prefix := pv.pkgname + "_"
+        prefix := pv.pkgname + "."
         if pv.members != 0 and str.Len(pv.pkgname) > 0 and str.StartsWith(name, prefix):
-            sy := sm.LookupLocal(s, pv.members, str.Substr(name, str.Len(prefix), str.Len(name) - str.Len(prefix)))
+            sy := sm.LookupLocal(
+                s, pv.members, str.Substr(name, str.Len(prefix), str.Len(name) - str.Len(prefix))
+            )
             if sy != 0 and sm.SymAt(s, sy).kind == sm.SYM_INTERFACE:
                 ret sy
             end
@@ -1156,11 +1265,11 @@ func jsg_dyn_box(g &: Jg, s &: sm.Sema, a &: at.Ast, id: int, dts: str): str:
     if jsg_needs_copy(s, concrete):
         boxed = jsg_copy_expr(g, s, concrete, boxed, 0)
     end
-    str.BufAppend(b, "{ __d: " + boxed)
+    str.BufAppend(b, "{ __d: " + boxed + `, __t: "` + concrete + `"`)
     imems := sm.ScopeAt(s, sm.SymAt(s, isym).members)
     mut i := 0
-    until i < imems.symbols.len():
-        msym0 := imems.symbols.get(i)
+    until i < imems.symbols.Len():
+        msym0 := imems.symbols.Get(i)
         mv := sm.SymAt(s, msym0)
         i++
         if mv.kind != sm.SYM_METHOD and mv.kind != sm.SYM_FUNC:
@@ -1172,7 +1281,7 @@ func jsg_dyn_box(g &: Jg, s &: sm.Sema, a &: at.Ast, id: int, dts: str): str:
             csym = 0
         end
         if csym != 0:
-            csig := sm.SymAt(s, csym).overloads.len() > 0 ? sm.SymAt(s, csym).overloads.get(
+            csig := sm.SymAt(s, csym).overloads.Len() > 0 ? sm.SymAt(s, csym).overloads.Get(
                 0
             ) : 0
             spkg := str.Len(sm.SymAt(s, ssym).pkgname) > 0 ? sm.SymAt(s, ssym).pkgname : g.pkg
@@ -1197,6 +1306,21 @@ func jsg_dyn_box(g &: Jg, s &: sm.Sema, a &: at.Ast, id: int, dts: str): str:
     ret "(" + r + ")"
 end
 
+func jsg_dyn_cast(g &: Jg, s &: sm.Sema, a &: at.Ast, id: int, concrete: str): str:
+    n := at.Get(a, id)
+    recv := jsg_expr_p(g, s, a, n.a, 0)
+    if n.op == tok.TK_KW_IF:
+        ret "((" + recv + `).__t === "` + concrete + `")`
+    end
+    mut body := "__v.__d"
+    if jsg_needs_copy(s, concrete):
+        body = jsg_copy_expr(g, s, concrete, body, 0)
+    end
+    ret "((__v) => { if (__v.__t !== \"" + concrete +
+        "\") { throw new Error(\"dyn downcast to " + concrete +
+        " failed: the value holds another type\"); } return " + body + "; })(" + recv + ")"
+end
+
 func jsg_call_dyn(
     g &: Jg, s &: sm.Sema, a &: at.Ast, n: int, obj: int, callee: int
 ): str:
@@ -1207,8 +1331,8 @@ func jsg_call_dyn(
         isym := sm.LookupLocal(s, s.global, str.Substr(its, 4, str.Len(its) - 4))
         if isym != 0 and sm.SymAt(s, isym).members != 0:
             msym := sm.LookupLocal(s, sm.SymAt(s, isym).members, at.Get(a, callee).name)
-            if msym != 0 and sm.SymAt(s, msym).overloads.len() > 0:
-                isig := sm.SymAt(s, msym).overloads.get(0)
+            if msym != 0 and sm.SymAt(s, msym).overloads.Len() > 0:
+                isig := sm.SymAt(s, msym).overloads.Get(0)
                 if isig != 0:
                     ret jsg_call_finish(g, s, a, n, isig, "__sal_dyn", recv + `, "` + m + `"`)
                 end
@@ -1263,7 +1387,7 @@ func jsg_call_impl(
     msym := ov.members != 0 ? sm.LookupLocal(s, ov.members, calleev.name) : 0
     sig := msym != 0 ? pick_overload(s, a, msym, n) : 0
     mut fn := ""
-    if msym != 0 and sig != 0 and sm.SymAt(s, msym).overloads.len() > 1:
+    if msym != 0 and sig != 0 and sm.SymAt(s, msym).overloads.Len() > 1:
         fn = cg_mangle_ti(s, objts, calleev.name, sm.SigAt(s, sig).params)
     else:
         fn = jsg_ident(cg_cident(objts) + "_" + calleev.name)
@@ -1299,7 +1423,9 @@ func jsg_call_member(
     impl_sym := sm.FindImplOwner(s, objts)
     if impl_sym != 0:
         iv := sm.SymAt(s, impl_sym)
-        if iv.kind == sm.SYM_TYPEIMPL and iv.members != 0 and sm.LookupLocal(s, iv.members, calleev.name) != 0:
+        if iv.kind == sm.SYM_TYPEIMPL and iv.members != 0 and sm.LookupLocal(
+            s, iv.members, calleev.name
+        ) != 0:
             ret jsg_call_impl(g, s, a, n, obj, callee, objts, impl_sym)
         end
     end
@@ -1337,7 +1463,9 @@ func jsg_call(g &: Jg, s &: sm.Sema, a &: at.Ast, n: int): str:
         if str.StartsWith(cv.type_str, "func(") and cv.kind != at.AST_IDENTIFIER:
             ret "(" + jsg_expr_p(g, s, a, callee, 0) + ")(" + jsg_call_args(g, s, a, n, 0) + ")"
         end
-        if cv.kind == at.AST_IDENTIFIER and str.StartsWith(cv.type_str, "func(") and local_known(g, cv.name):
+        if cv.kind == at.AST_IDENTIFIER and str.StartsWith(
+            cv.type_str, "func("
+        ) and local_known(g, cv.name):
             ret jsg_local_ref(g, cv.name) + "(" + jsg_call_args(g, s, a, n, 0) + ")"
         end
         if cv.kind == at.AST_IDENTIFIER:

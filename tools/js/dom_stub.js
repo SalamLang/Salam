@@ -146,6 +146,7 @@ class Element {
     const i = l.indexOf(handler);
     if (i >= 0) l.splice(i, 1);
   }
+  select() {}
   dispatchEvent(ev) {
     const l = this.listeners.get(ev.type);
     if (l) for (const h of l.slice()) h(ev);
@@ -187,6 +188,9 @@ const document = {
   listeners: new Map(),
   createElement(tag) {
     return new Element(tag);
+  },
+  execCommand(_command) {
+    return false;
   },
   getElementById(id) {
     let found = null;
@@ -269,6 +273,75 @@ global.getComputedStyle = (el) => ({
   getPropertyValue: (name) => el.style.getPropertyValue(name),
 });
 global.Image = class {};
+
+const callSeen = {};
+const callCache = {};
+{
+  let h = 2166136261;
+  for (const b of Buffer.from('{"a":41,"b":2}')) {
+    h ^= b;
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  callCache["Add:" + ("00000000" + h.toString(16)).slice(-8) + ":0"] = 4242;
+}
+global.__salam_call_key = (name, args) => {
+  let h = 2166136261;
+  for (const b of Buffer.from(String(args))) {
+    h ^= b;
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  const base = name + ":" + ("00000000" + h.toString(16)).slice(-8);
+  const n = callSeen[base] || 0;
+  callSeen[base] = n + 1;
+  return base + ":" + n;
+};
+global.__salam_call_cache_get = (key) =>
+  Object.hasOwn(callCache, key) ? callCache[key] : undefined;
+global.__salam_call_cache_text = (key) =>
+  Object.hasOwn(callCache, key) ? JSON.stringify(callCache[key]) : undefined;
+global.XMLHttpRequest = class {
+  open(method, url, isAsync) {
+    this.method = method;
+    this.url = url;
+    this.isAsync = isAsync;
+    this.headers = {};
+    this.status = 0;
+    this.responseText = "";
+  }
+  setRequestHeader(name, value) {
+    this.headers[name] = value;
+  }
+  reply(status, body) {
+    this.status = status;
+    this.responseText = JSON.stringify(body);
+  }
+  send(body) {
+    const path = this.url.replace(/^https?:\/\/[^/]+/, "");
+    if (path === "/_salam/session") {
+      this.reply(200, { token: "stub-token" });
+      return;
+    }
+    const m = path.match(/^\/_salam\/fn\/(.+)$/);
+    if (!m || this.method !== "POST") {
+      this.reply(404, { ok: false, error: "not found" });
+      return;
+    }
+    if (this.headers["X-Salam-Token"] !== "stub-token") {
+      this.reply(403, { ok: false, error: "forbidden" });
+      return;
+    }
+    const args = JSON.parse(body).args;
+    if (m[1] === "Add") this.reply(200, { ok: true, value: args.a + args.b });
+    else if (m[1] === "Greet")
+      this.reply(200, { ok: true, value: "hello " + args.name });
+    else if (m[1] === "Fetch")
+      this.reply(200, {
+        ok: true,
+        value: { id: args.id, name: "item" + args.id, tags: ["x", "y"] },
+      });
+    else this.reply(200, { ok: false, error: "no stock" });
+  }
+};
 
 function fireAutoEvents() {
   for (const el of allElements) {

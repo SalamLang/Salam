@@ -1,6 +1,6 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 
 type SalamBridge = {
   invoke<T>(command: string, args?: Record<string, unknown>): Promise<T>;
@@ -41,6 +41,8 @@ export type AgentInfo = {
   version: string;
   os: "windows" | "macos" | "linux" | "other";
   os_version: string;
+  os_id?: string;
+  os_build?: string;
   arch: string;
   device: { id: string; name: string } | null;
   connected: boolean;
@@ -67,6 +69,7 @@ export type PathStatus = "ok" | "missing" | "not_folder" | "invalid";
 export const agent = {
   info: () => call<AgentInfo>("agent_info"),
   openUrl: (url: string) => call<void>("agent_open_url", { url }),
+  payUrl: (url: string) => call<void>("agent_pay", { url }),
   link: (token: string) => call<AgentInfo>("agent_link", { token }),
   unlink: (token: string) => call<AgentInfo>("agent_unlink", { token }),
   pickFolder: () => call<string | null>("agent_pick_folder"),
@@ -87,6 +90,25 @@ export const agent = {
   notifyPrefs: () => call<NotifyPrefs>("agent_notify_prefs"),
   setNotifyPrefs: (prefs: NotifyPrefs) =>
     call<NotifyPrefs>("agent_set_notify_prefs", { prefs }),
+};
+
+export type ChatgptProgress = {
+  phase: "reading" | "uploading" | "processing";
+  done: number;
+  total: number;
+  bytes: number;
+};
+
+export const nativeChatgptImport = isTauri();
+
+export const chatgptExport = {
+  pick: () => call<string | null>("chatgpt_pick_export"),
+  run: (path: string, token: string) =>
+    call<{ import: { id: number } }>("chatgpt_import", { path, token }),
+  onProgress: async (
+    handler: (p: ChatgptProgress) => void,
+  ): Promise<() => void> =>
+    listen<ChatgptProgress>("chatgpt-import", (e) => handler(e.payload)),
 };
 
 export type MentionHit = {
@@ -224,8 +246,12 @@ export function savedMode(chat: string): AgentMode {
   return m === "auto" || m === "readonly" || m === "everything" ? m : "ask";
 }
 
+export function hasSavedMode(chat: string): boolean {
+  return read(MODE_KEY + chat) !== "";
+}
+
 export function saveMode(chat: string, mode: AgentMode) {
-  write(MODE_KEY + chat, mode === "ask" ? "" : mode);
+  write(MODE_KEY + chat, mode);
 }
 
 export function savedWorkspace(): string {
@@ -239,6 +265,110 @@ export function saveWorkspace(path: string) {
 export function folderName(path: string): string {
   const parts = path.split(/[\\/]+/).filter(Boolean);
   return parts[parts.length - 1] || path;
+}
+
+export type AgentUpdate = { version: string; url: string };
+
+const DOWNLOADS_URL = "https://cdn.salamlang.ir/releases";
+const AGENT_TAG = /^agent-v(\d+\.\d+\.\d+)$/;
+const LATEST_CACHE_KEY = "salam-agent-latest-check";
+const LATEST_CACHE_TTL = 6 * 60 * 60 * 1000;
+
+function parseVersion(v: string): number[] {
+  return v.split(".").map((n) => parseInt(n, 10) || 0);
+}
+
+function isNewerVersion(latest: string, current: string): boolean {
+  const a = parseVersion(latest);
+  const b = parseVersion(current);
+  for (let i = 0; i < Math.max(a.length, b.length); i++) {
+    const x = a[i] || 0;
+    const y = b[i] || 0;
+    if (x !== y) return x > y;
+  }
+  return false;
+}
+
+async function fetchLatestAgentVersion(): Promise<string | null> {
+  try {
+    const raw = localStorage.getItem(LATEST_CACHE_KEY);
+    if (raw) {
+      const cached = JSON.parse(raw) as { version: string; checkedAt: number };
+      if (cached.version && Date.now() - cached.checkedAt < LATEST_CACHE_TTL) {
+        return cached.version;
+      }
+    }
+  } catch {}
+  try {
+    const res = await fetch(`${DOWNLOADS_URL}/index.json`);
+    if (!res.ok) return null;
+    const data = (await res.json()) as { releases?: { tag?: string }[] };
+    let version = "";
+    for (const release of data.releases || []) {
+      const found = AGENT_TAG.exec(release.tag || "")?.[1];
+      if (found && (!version || isNewerVersion(found, version))) {
+        version = found;
+      }
+    }
+    if (!version) return null;
+    try {
+      localStorage.setItem(
+        LATEST_CACHE_KEY,
+        JSON.stringify({ version, checkedAt: Date.now() }),
+      );
+    } catch {}
+    return version;
+  } catch {
+    return null;
+  }
+}
+
+/** The 32-bit/aarch64 names agent-release.yml publishes differ from Rust's
+ * own target_arch (`x86` there is `i686` here); macOS always ships a
+ * universal binary, so its arch never needs to match. */
+function agentAssetArch(arch: string): string {
+  return arch === "x86" ? "i686" : arch;
+}
+
+function agentDownloadUrl(
+  version: string,
+  os: AgentInfo["os"],
+  arch: string,
+): string | null {
+  const base = `${DOWNLOADS_URL}/agent-v${version}/salam-agent-${version}-`;
+  if (os === "windows") return `${base}windows-${agentAssetArch(arch)}.exe`;
+  if (os === "macos") return `${base}macos-universal.dmg`;
+  if (os === "linux") {
+    const a = agentAssetArch(arch);
+    return a === "i686"
+      ? `${base}linux-i686.tar.gz`
+      : `${base}linux-${a}.AppImage`;
+  }
+  return null;
+}
+
+/** Desktop-only: null until the current agent version and the latest
+ * release are both known, then null again if there is nothing newer. */
+export function useAgentUpdate(): AgentUpdate | null {
+  const [update, setUpdate] = useState<AgentUpdate | null>(null);
+  useEffect(() => {
+    if (!isDesktop) return;
+    let cancelled = false;
+    (async () => {
+      const [info, latest] = await Promise.all([
+        agent.info().catch(() => null),
+        fetchLatestAgentVersion(),
+      ]);
+      if (cancelled || !info || !latest) return;
+      if (!isNewerVersion(latest, info.version)) return;
+      const url = agentDownloadUrl(latest, info.os, info.arch);
+      if (url) setUpdate({ version: latest, url });
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+  return update;
 }
 
 export function useReturnReset(

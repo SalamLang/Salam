@@ -6,6 +6,7 @@ include co "../sal_core.salam"
 include tok "../token.salam"
 include at "../ast.salam"
 include sm "../semantic/semantic.salam"
+include irb "../irb/irb.salam"
 
 func emit_lambda(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int):
     node := at.Get(a, n)
@@ -18,45 +19,43 @@ func emit_lambda(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int):
     envty := "%lam." + co.I64Toa(idx as i64) + ".env"
     at.SetName(a, n, name)
     rts := func_ret(node.type_str)
-    ncap := at.Captures(a, node.ext).len()
+    ncap := at.Captures(a, node.ext).Len()
 
     mut et := co.SbNew()
     co.SbPuts(et, envty + " = type { ptr")
     repeat ncap in ci:
-        cap := at.Get(a, at.Captures(a, node.ext).get(ci))
+        cap := at.Get(a, at.Captures(a, node.ext).Get(ci))
         co.SbPuts(et, ", " + ty_of(v, s, a, cap.type_str))
     end
     co.SbPuts(et, " }\n")
     out_g(v, co.SbCstr(et))
     co.SbFree(et)
     if ncap == 0:
-        out_g(
-            v, "@" + name + ".env = internal global " + envty + " { ptr @" + name + " }\n"
-        )
+        irb.GlobalLine(v.ib, "@" + name + ".env", "internal global", envty, "{ ptr @" + name + " }")
     end
 
-    saved_bb := v.bb
-    saved_ba := v.ba
-    saved_in_fn := v.in_fn
-    saved_tmp := v.tmp
-    saved_lbl := v.lbl
+    saved_bb := v.ib.bb
+    saved_ba := v.ib.ba
+    saved_in_fn := v.ib.in_fn
+    saved_tmp := v.ib.tmp
+    saved_lbl := v.ib.lbl
     saved_nloop := v.nloop
     mut saved_dmk2 := Vector {} as Vector<int>
     mut saved_brk2 := Vector {} as Vector<str>
     mut saved_cont2 := Vector {} as Vector<str>
     repeat saved_nloop in sbi2:
-        saved_brk2.push(v.brk.get(sbi2))
-        saved_cont2.push(v.cont.get(sbi2))
-        saved_dmk2.push(v.loop_dmark.get(sbi2))
+        saved_brk2.Push(v.brk.Get(sbi2))
+        saved_cont2.Push(v.cont.Get(sbi2))
+        saved_dmk2.Push(v.loop_dmark.Get(sbi2))
     end
     saved_main := v.is_main
-    saved_term := v.term
+    saved_term := v.ib.term
     saved_ret := v.ret_ts
     saved_self := v.self_ts
     saved_this := v.this_ref
     saved_sp := v.cur_sp
     saved_scope := v.cur_scope
-    saved_dbg := v.cur_dbg
+    saved_dbg := v.ib.cur_dbg
     saved_lam := v.cur_lambda
     saved_env := v.env_ref
     saved_envty := v.env_ty
@@ -66,13 +65,13 @@ func emit_lambda(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int):
     saved_mts := v.match_result_ts
     saved_mmerge := v.match_merge_block
 
-    v.bb = str.NewBuilder()
-    v.ba = str.NewBuilder()
-    v.in_fn = true
-    v.tmp = 0
-    v.lbl = 0
+    v.ib.bb = str.NewBuilder()
+    v.ib.ba = str.NewBuilder()
+    v.ib.in_fn = true
+    v.ib.tmp = 0
+    v.ib.lbl = 0
     v.nloop = 0
-    v.term = false
+    v.ib.term = false
     v.is_main = false
     v.ret_ts = rts
     v.self_ts = ""
@@ -91,7 +90,7 @@ func emit_lambda(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int):
         hdr, "define internal " + ty_of(v, s, a, rts) + " @" + name + "(ptr noundef %env"
     )
     repeat at.ChildCount(a, n) in i:
-        p := at.Get(a, node.list.get(i))
+        p := at.Get(a, node.list.Get(i))
         if p.is_ref:
             co.SbPuts(hdr, ", ptr %arg" + co.I64Toa(i as i64))
         else:
@@ -100,9 +99,9 @@ func emit_lambda(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int):
             )
         end
     end
-    if v.debug:
+    if v.ib.debug:
         lsp := debug_subprogram(v, name, node.begin_line as int, node.src_file)
-        v.cur_dbg = debug_location(v, node.begin_line as int, node.begin_col as int)
+        v.ib.cur_dbg = debug_location(v, node.begin_line as int, node.begin_col as int)
         co.SbPuts(hdr, ") nounwind !dbg " + lsp + " {\n")
     else:
         co.SbPuts(hdr, ") nounwind {\n")
@@ -111,16 +110,23 @@ func emit_lambda(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int):
     co.SbFree(hdr)
 
     repeat at.ChildCount(a, n) in i2:
-        p2 := at.Get(a, node.list.get(i2))
+        p2 := at.Get(a, node.list.Get(i2))
         if p2.is_ref:
             local_add(v, p2.name, "%arg" + co.I64Toa(i2 as i64), p2.type_str)
-            debug_declare(v, s, a, p2.name, "%arg" + co.I64Toa(i2 as i64), p2.type_str, p2.begin_line as int, i2 + 1)
+            debug_declare(
+                v,
+                s,
+                a,
+                p2.name,
+                "%arg" + co.I64Toa(i2 as i64),
+                p2.type_str,
+                p2.begin_line as int,
+                i2 + 1
+            )
         else:
             ptr2 := "%p." + safe_name(p2.name)
-            emit_alloca(v, ptr2 + " = alloca " + ty_of(v, s, a, p2.type_str))
-            emit(
-                v, "store " + ty_of(v, s, a, p2.type_str) + " %arg" + co.I64Toa(i2 as i64) + ", ptr " + ptr2
-            )
+            irb.Alloca(v.ib, ptr2, ty_of(v, s, a, p2.type_str), "")
+            irb.Store(v.ib, ty_of(v, s, a, p2.type_str), "%arg" + co.I64Toa(i2 as i64), ptr2, "")
             local_add(v, p2.name, ptr2, p2.type_str)
             debug_declare(v, s, a, p2.name, ptr2, p2.type_str, p2.begin_line as int, i2 + 1)
         end
@@ -128,45 +134,42 @@ func emit_lambda(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int):
     if node.a != 0:
         lv_block_top(v, s, a, node.a)
     end
-    if not v.term:
+    if not v.ib.term:
         emit_return(v, s, a, 0)
     end
 
-    out_g(v, header)
-    out_g(v, "entry:\n")
-    out_g(v, co.SbCstr(v.ba))
-    out_g(v, co.SbCstr(v.bb))
-    out_g(v, "}\n\n")
-    str.BufFree(v.bb)
-    str.BufFree(v.ba)
+    out_unit_mark(v)
+    irb.EndFunction(v.ib, header)
+    str.BufFree(v.ib.bb)
+    str.BufFree(v.ib.ba)
 
-    v.bb = saved_bb
-    v.ba = saved_ba
-    v.in_fn = saved_in_fn
-    v.tmp = saved_tmp
-    v.lbl = saved_lbl
+    v.ib.bb = saved_bb
+    v.ib.ba = saved_ba
+    v.ib.in_fn = saved_in_fn
+    v.ib.tmp = saved_tmp
+    v.ib.lbl = saved_lbl
     v.nloop = saved_nloop
     repeat saved_nloop in rbi2:
-        v.brk.set(rbi2, saved_brk2.get(rbi2))
-        v.cont.set(rbi2, saved_cont2.get(rbi2))
-        v.loop_dmark.set(rbi2, saved_dmk2.get(rbi2))
+        v.brk.Set(rbi2, saved_brk2.Get(rbi2))
+        v.cont.Set(rbi2, saved_cont2.Get(rbi2))
+        v.loop_dmark.Set(rbi2, saved_dmk2.Get(rbi2))
     end
-    defer saved_brk2.free()
-    defer saved_dmk2.free()
-    defer saved_cont2.free()
+    defer saved_brk2.Free()
+    defer saved_dmk2.Free()
+    defer saved_cont2.Free()
     v.is_main = saved_main
-    v.term = saved_term
+    v.ib.term = saved_term
     v.ret_ts = saved_ret
     v.self_ts = saved_self
     v.this_ref = saved_this
     v.cur_sp = saved_sp
     v.cur_scope = saved_scope
-    v.cur_dbg = saved_dbg
+    v.ib.cur_dbg = saved_dbg
     v.cur_lambda = saved_lam
     v.env_ref = saved_env
     v.env_ty = saved_envty
-    v.locals.free()
-    v.defers.free()
+    v.locals.Free()
+    v.defers.Free()
     v.locals = saved_locals
     v.defers = saved_defers
     v.match_result_ptr = saved_mres
@@ -178,7 +181,8 @@ func fp_text(vtext: str): str:
     if str.Len(vtext) == 0:
         ret "0.0"
     end
-    if str.Contains(vtext, ".") or str.Contains(vtext, "n") or str.Contains(vtext, "N") or str.Contains(vtext, "i") or str.Contains(vtext, "I"):
+    if str.Contains(vtext, ".") or str.Contains(vtext, "n") or str.Contains(vtext, "N") or
+        str.Contains(vtext, "i") or str.Contains(vtext, "I"):
         ret vtext
     end
     mut epos := str.IndexOf(vtext, "e")
@@ -238,11 +242,17 @@ func const_value(
     end
     node := at.Get(a, n)
     if node.kind == at.AST_CAST:
+        if node.a != 0 and is_float(at.Get(a, node.a).type_str) and is_int_ts(node.type_str):
+            ret false
+        end
         ret const_value(v, s, a, node.a, out2)
     end
     if node.kind == at.AST_LITERAL:
         op := node.op
-        if op == tok.TK_INT or op == tok.TK_FLOAT or op == tok.TK_STRING or op == tok.TK_TRIPLE_STRING or op == tok.TK_RAW_STRING or op == tok.TK_UTF8_CHAR or op == tok.TK_CHAR or op == tok.TK_KW_TRUE or op == tok.TK_KW_FALSE or op == tok.TK_KW_NULL:
+        if op == tok.TK_INT or op == tok.TK_FLOAT or op == tok.TK_STRING or
+            op == tok.TK_TRIPLE_STRING or op == tok.TK_RAW_STRING or op == tok.TK_UTF8_CHAR or
+            op == tok.TK_CHAR or op == tok.TK_KW_TRUE or op == tok.TK_KW_FALSE or
+            op == tok.TK_KW_NULL:
             out2 = lv_expr(v, s, a, n).ref
             ret true
         end
@@ -263,7 +273,7 @@ func const_agg(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int, out2 &: str): bool:
         end
         ety := array_elem(ats)
         lety := ty_of(v, s, a, ety)
-        if node.list.len() == 0:
+        if node.list.Len() == 0:
             out2 = "zeroinitializer"
             ret true
         end
@@ -271,15 +281,17 @@ func const_agg(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int, out2 &: str): bool:
         co.SbPuts(b, "[")
         mut okall := true
         mut i := 0
-        until i < node.list.len() and okall:
+        until i < node.list.Len() and okall:
             mut vtext := ""
-            if not const_value(v, s, a, node.list.get(i), vtext):
+            if not const_value(v, s, a, node.list.Get(i), vtext):
                 okall = false
             else:
                 if i != 0:
                     co.SbPuts(b, ", ")
                 end
-                co.SbPuts(b, lety + " " + const_fpfix(lety, vtext))
+                co.SbPuts(b, lety)
+                co.SbPuts(b, " ")
+                co.SbPuts(b, const_fpfix(lety, vtext))
             end
             i++
         end
@@ -288,7 +300,7 @@ func const_agg(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int, out2 &: str): bool:
             ret false
         end
         co.SbPuts(b, "]")
-        out2 = co.SbCstr(b)
+        out2 = co.Share(co.SbCstr(b))
         co.SbFree(b)
         ret true
     end
@@ -305,15 +317,15 @@ func const_agg(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int, out2 &: str): bool:
         mut okall2 := true
         fsyms := sm.ScopeAt(s, sm.SymAt(s, ss).members).symbols
         mut fi := 0
-        until fi < fsyms.len() and okall2:
-            f := sm.SymAt(s, fsyms.get(fi))
+        until fi < fsyms.Len() and okall2:
+            f := sm.SymAt(s, fsyms.Get(fi))
             if f.kind == sm.SYM_FIELD:
                 fts := sm.ToString(s, f.ty)
                 mut prov := 0
-                repeat node.list.len() in j:
-                    fld := at.Get(a, node.list.get(j))
+                repeat node.list.Len() in j:
+                    fld := at.Get(a, node.list.Get(j))
                     if prov == 0 and str.Len(fld.name) > 0 and str.Equals(fld.name, f.name):
-                        prov = node.list.get(j)
+                        prov = node.list.Get(j)
                     end
                 end
                 mut vtext2 := ""
@@ -333,7 +345,9 @@ func const_agg(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int, out2 &: str): bool:
                     if idx != 0:
                         co.SbPuts(b2, ", ")
                     end
-                    co.SbPuts(b2, flety + " " + const_fpfix(flety, vtext2))
+                    co.SbPuts(b2, flety)
+                    co.SbPuts(b2, " ")
+                    co.SbPuts(b2, const_fpfix(flety, vtext2))
                     idx++
                 end
             end
@@ -349,7 +363,7 @@ func const_agg(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int, out2 &: str): bool:
             ret true
         end
         co.SbPuts(b2, " }")
-        out2 = co.SbCstr(b2)
+        out2 = co.Share(co.SbCstr(b2))
         co.SbFree(b2)
         ret true
     end
@@ -372,26 +386,28 @@ func emit_globals(v &: Lv, s &: sm.Sema, a &: at.Ast, program: int):
         if not skip and dn.is_extern:
             ets := str.Len(dn.type_str) > 0 ? dn.type_str : "i32"
             eref := gsym(dn.name)
-            out_g(v, eref + " = external global " + ty_of(v, s, a, ets) + "\n")
+            irb.ExternalGlobal(v.ib, eref, ty_of(v, s, a, ets))
             mut ev := LvVar {}
             ev.name = dn.name
             ev.ptr = eref
             ev.ts = ets
             ev.pkg = ""
             ev.init = 0
-            v.globals.push(ev)
+            v.globals.Push(ev)
             any = true
             skip = true
         end
         if not skip:
             ts := str.Len(dn.type_str) > 0 ? dn.type_str : "i32"
-            gref := "@g." + safe_name(gpkg) + "." + str.TrimPrefix(struct_ltype(dn.name), "%struct.")
+            gref := "@g." + safe_name(gpkg) + "." + str.TrimPrefix(
+                struct_ltype(dn.name), "%struct."
+            )
             lty := ty_of(v, s, a, ts)
             mut init := ""
             mut cv := ""
             mut gv := LvVar {}
             gv.name = dn.name
-            gv.ptr = gref
+            gv.ptr = gref.Copy()
             gv.ts = ts
             gv.pkg = gpkg
             gv.init = 0
@@ -401,13 +417,20 @@ func emit_globals(v &: Lv, s &: sm.Sema, a &: at.Ast, program: int):
                 init = zero_of(s, ts)
                 if dn.a != 0:
                     gv.init = dn.a
-                    v.gdefer.push(v.globals.len())
+                    v.gdefer.Push(v.globals.Len())
                 else dn.kind == at.AST_VAR_DECL and lv_needs_str_fill(v, s, a, ts, 0):
-                    v.gdefer.push(v.globals.len())
+                    v.gdefer.Push(v.globals.Len())
                 end
             end
-            out_g(v, gref + " = internal global " + lty + " " + init + debug_global(v, s, a, dn.name, ts, dn.begin_line as int, dn.src_file) + "\n")
-            v.globals.push(gv)
+            irb.GlobalDef(
+                v.ib,
+                gref,
+                "internal global",
+                lty,
+                init,
+                debug_global(v, s, a, dn.name, ts, dn.begin_line as int, dn.src_file)
+            )
+            v.globals.Push(gv)
             any = true
         end
     end
@@ -420,13 +443,16 @@ func extern_seen(v &: Lv, name: str): bool:
     if str.Equals(name, "_write") and target_is_windows_of(v.triple):
         ret true
     end
-    repeat k_lv_prologue_externs.len() in p:
+    if (str.Equals(name, "sigaction") or str.Equals(name, "sigaltstack")) and crash_on(v):
+        ret true
+    end
+    repeat k_lv_prologue_externs.Len() in p:
         if str.Equals(name, k_lv_prologue_externs[p]):
             ret true
         end
     end
-    repeat v.extern_names.len() in i:
-        if str.Equals(name, v.extern_names.get(i)):
+    repeat v.extern_names.Len() in i:
+        if str.Equals(name, v.extern_names.Get(i)):
             ret true
         end
     end
@@ -438,8 +464,8 @@ func body_sig_for(s &: sm.Sema, a &: at.Ast, name: str, owner &: int): int:
     if gs != 0 and sm.SymAt(s, gs).kind == sm.SYM_FUNC:
         gov := sm.SymAt(s, gs).overloads
         mut gi := 0
-        until gi < gov.len():
-            gsig := gov.get(gi)
+        until gi < gov.Len():
+            gsig := gov.Get(gi)
             gi++
             gd := sm.SigAt(s, gsig).decl
             if gd != 0 and at.Get(a, gd).a != 0 and at.Get(a, gd).is_extern:
@@ -465,8 +491,8 @@ func body_sig_for(s &: sm.Sema, a &: at.Ast, name: str, owner &: int): int:
         end
         ov := sm.SymAt(s, fs).overloads
         mut o := 0
-        until o < ov.len():
-            sgid := ov.get(o)
+        until o < ov.Len():
+            sgid := ov.Get(o)
             o++
             d := sm.SigAt(s, sgid).decl
             if d != 0 and at.Get(a, d).a != 0 and at.Get(a, d).is_extern:
@@ -475,7 +501,7 @@ func body_sig_for(s &: sm.Sema, a &: at.Ast, name: str, owner &: int): int:
             end
         end
     end
-    ret 0 - 1
+    ret -1
 end
 
 func StdcallCc(v &: Lv, name: str): str:
@@ -489,7 +515,9 @@ func StdcallCc(v &: Lv, name: str): str:
 end
 
 func StdcallPtrCc(v &: Lv, ts: str): str:
-    if str.StartsWith(ts, "stdcallfunc(") and target_is_windows_of(v.triple) and target_ptr_bits_of(v.triple) == 32:
+    if str.StartsWith(
+        ts, "stdcallfunc("
+    ) and target_is_windows_of(v.triple) and target_ptr_bits_of(v.triple) == 32:
         ret " x86_stdcallcc"
     end
     ret ""
@@ -500,8 +528,8 @@ func declare_extern(v &: Lv, s &: sm.Sema, a &: at.Ast, name: str, sigid: int):
     if sg.decl == 0 or extern_seen(v, name):
         ret
     end
-    repeat v.emitted.len() in ke:
-        if str.Equals(name, v.emitted.get(ke)):
+    repeat v.emitted.Len() in ke:
+        if str.Equals(name, v.emitted.Get(ke)):
             ret
         end
     end
@@ -511,7 +539,7 @@ func declare_extern(v &: Lv, s &: sm.Sema, a &: at.Ast, name: str, sigid: int):
         ensure_fn(v, s, a, sm.SigAt(s, bsig).decl, 0, sm.SymAt(s, bowner).members)
         ret
     end
-    v.extern_names.push(name)
+    v.extern_names.Push(name)
     dn2 := at.Get(a, sg.decl)
     narrow := not str.Equals(v.usize, "i64")
     mut rty := ty_of(v, s, a, sm.ToString(s, sg.ret_type))
@@ -532,12 +560,12 @@ func declare_extern(v &: Lv, s &: sm.Sema, a &: at.Ast, name: str, sigid: int):
         co.SbPuts(b, sret_p)
         nparam++
     end
-    repeat sg.params.len() in j:
+    repeat sg.params.Len() in j:
         if nparam != 0:
             co.SbPuts(b, ", ")
         end
         nparam++
-        pts := sm.ToString(s, sg.params.get(j))
+        pts := sm.ToString(s, sg.params.Get(j))
         pex := ex_param(v, s, a, sigid, j)
         if param_is_ref(s, a, sigid, j):
             co.SbPuts(b, "ptr")
@@ -555,7 +583,7 @@ func declare_extern(v &: Lv, s &: sm.Sema, a &: at.Ast, name: str, sigid: int):
         co.SbPuts(b, nparam > 0 ? ", ..." : "...")
     end
     co.SbPuts(b, ")")
-    if dn2.is_pure:
+    if sm.PureAttrOk(s, dn2.is_pure, sg.ret_type):
         co.SbPuts(b, " nounwind willreturn nofree nosync memory(read)")
     end
     if dn2.is_noret:
@@ -568,13 +596,13 @@ end
 
 func emit_externs_in(v &: Lv, s &: sm.Sema, a &: at.Ast, gsc: int):
     syms := sm.ScopeAt(s, gsc).symbols
-    repeat syms.len() in i:
-        symid := syms.get(i)
+    repeat syms.Len() in i:
+        symid := syms.Get(i)
         sy := sm.SymAt(s, symid)
-        mut skip := sy.kind != sm.SYM_FUNC or sy.overloads.len() == 0
+        mut skip := sy.kind != sm.SYM_FUNC or sy.overloads.Len() == 0
         mut sigid := 0
         if not skip:
-            sigid = sy.overloads.get(0)
+            sigid = sy.overloads.Get(0)
             d := sm.SigAt(s, sigid).decl
             if d == 0:
                 skip = true
@@ -603,12 +631,12 @@ func touch_pkg(v &: Lv, s &: sm.Sema, a &: at.Ast, pk: int):
     if py.kind != sm.SYM_PACKAGE or py.decl == 0:
         ret
     end
-    repeat v.pkg_touched.len() in i:
-        if v.pkg_touched.get(i) == pk:
+    repeat v.pkg_touched.Len() in i:
+        if v.pkg_touched.Get(i) == pk:
             ret
         end
     end
-    v.pkg_touched.push(pk)
+    v.pkg_touched.Push(pk)
     prog := py.decl
     saved := v.pkg_scope
     v.pkg_scope = py.members
@@ -621,6 +649,34 @@ func touch_pkg(v &: Lv, s &: sm.Sema, a &: at.Ast, pk: int):
         emit_impls_in(v, s, a, py.members)
     end
     v.pkg_scope = saved
+end
+
+func lv_use_tracked_mem(v &: Lv, s &: sm.Sema, a &: at.Ast):
+    repeat sm.PackageCount(s) in i:
+        pk := sm.PackageAt(s, i)
+        if pk == 0 or not str.Equals(sm.SymAt(s, pk).pkgname, "mem"):
+            continue
+        end
+        scope := sm.SymAt(s, pk).members
+        if scope == 0:
+            continue
+        end
+        fa := sm.LookupLocal(s, scope, "Allocate")
+        ff := sm.LookupLocal(s, scope, "Free")
+        if fa == 0 or ff == 0 or sm.SymAt(s, fa).overloads.Len() == 0 or
+            sm.SymAt(s, ff).overloads.Len() == 0:
+            continue
+        end
+        sa := sm.SymAt(s, fa).overloads.Get(0)
+        sf := sm.SymAt(s, ff).overloads.Get(0)
+        v.alloc_fn = gsym(mangle_in(v, s, "mem", "", "Allocate", sa))
+        v.free_fn = gsym(mangle_in(v, s, "mem", "", "Free", sf))
+        v.mem_tracked = true
+        touch_pkg(v, s, a, pk)
+        ensure_fn(v, s, a, sm.SigAt(s, sa).decl, 0, scope)
+        ensure_fn(v, s, a, sm.SigAt(s, sf).decl, 0, scope)
+        ret
+    end
 end
 
 func touch_pkg_named(v &: Lv, s &: sm.Sema, a &: at.Ast, pkgname: str):
@@ -637,15 +693,13 @@ func touch_pkg_named(v &: Lv, s &: sm.Sema, a &: at.Ast, pkgname: str):
 end
 
 func emit_global_inits(v &: Lv, s &: sm.Sema, a &: at.Ast):
-    repeat v.gdefer.len() in i:
-        gi := v.gdefer.get(i)
-        if gi >= 0 and gi < v.globals.len():
-            g := v.globals.get(gi)
+    repeat v.gdefer.Len() in i:
+        gi := v.gdefer.Get(i)
+        if gi >= 0 and gi < v.globals.Len():
+            g := v.globals.Get(gi)
             if g.init != 0:
                 val := conv(v, s, a, lv_expr(v, s, a, g.init), g.ts)
-                emit(
-                    v, "store " + ty_of(v, s, a, g.ts) + " " + val + ", ptr " + g.ptr
-                )
+                irb.Store(v.ib, ty_of(v, s, a, g.ts), val, g.ptr, "")
             else:
                 lv_str_fill(v, s, a, g.ptr, g.ts, 0)
             end

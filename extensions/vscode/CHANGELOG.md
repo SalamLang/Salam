@@ -2,6 +2,41 @@
 
 ## Unreleased
 
+## 0.7.5
+
+- `Salam: Run File` compiles and runs the program (`salam run`) by default instead of interpreting it. With Salam 0.7.4 that is the native code generator.
+- New setting `salam.run.backend` (`auto`, `native`, `llvm`, `c`, `vm`, `tree`). `salam.run.command` is deprecated and its value `exec` still selects the interpreter.
+- `salam exec` was removed from the compiler. `Salam: Run with Interpreter` now runs `salam run --backend=vm` and needs Salam 0.7.4 or newer.
+- The status bar shows which blocks the cursor is in, the opening and closing line of the innermost block are highlighted, and `Salam: Show Blocks Around the Cursor` jumps to any of them.
+- In a project with `[project] platforms` in `salam.toml` (made by `salam init`), Run and Build use `--platform=` with the platform shown in the status bar; `Salam: Choose Platform for Run and Build` changes it.
+- `Salam: New Project` runs `salam init`, so the wizard asks for the type, platforms and design in the terminal.
+
+## 0.7.0
+
+- The extension itself is unchanged in this version.
+- This version is built and published without changes to the extension.
+- Nothing in the extension changed since the previous entry; the compiler release carries the fixes.
+- The extension needs no changes for the compiler fixes in this version.
+- The language changes in this version are listed with the compiler release.
+- Persian page attributes that take several words, such as `مسدودکننده`, accept the Persian value names without an error.
+- The outline no longer lists the compiler's generated try names, and symbol ranges stay nested.
+- Fixed "selectionRange must be contained in fullRange" in the outline: bad symbol ranges from an older language server are repaired in the editor before they are shown.
+- Fixed "s2.Slice is not a function" from the Run button and the other commands. The 0.6.16 package was built by a compiler that emitted `Slice`, `Trim` and `Len` as JavaScript method names; a build from current sources runs. `bun run test` now loads the built `out/extension.js` under a stub `vscode` module and drives every command.
+
+## 0.6.19
+
+## 0.6.18
+
+## 0.6.17
+
+### Editing and highlighting
+
+- Expanded snippets for control flow, loops, declarations, imports/exports, collections and I/O, with English and Persian triggers.
+- Added TODO/FIXME highlighting in comments and improved language configuration (guillemet pairs, block-comment continuation, on-enter rules).
+- Added Salam file defaults, a `salam` problem matcher and task definition for build/run integration.
+- Added semantic token scopes and improved editor suggestion defaults for richer LSP-driven coloring/completion.
+- Highlight `:=` as an assignment operator in the TextMate grammar.
+
 ### Language server
 
 - The extension starts the Salam language server (`salam lsp`) and gets diagnostics, completion, hover, go to definition, references, rename, outline, folding, semantic highlighting, signature help, quick fixes and formatting from it.

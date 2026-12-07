@@ -1,0 +1,86 @@
+---
+name: ⏱️ Compile time and memory - salam check against a baseline
+on:
+  schedule:
+    - cron: '27 3 * * *'
+  workflow_dispatch:
+    inputs:
+      reset:
+        description: 'Ignore the stored baseline and record a new one'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: compile-perf-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  perf:
+    if: github.repository == 'SalamLang/Salam'
+    name: Time and peak memory of salam check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install dependencies
+        run: |
+          set -eu
+          sudo apt-get update
+          sudo apt-get install -y build-essential
+
+      - name: Install a seed compiler
+        uses: ./.github/actions/setup-salam # zizmor: ignore[self-repository]
+
+      - name: Build the compiler from this checkout
+        run: sh tools/bash/build-selfhost.sh
+
+      - name: Restore the last good baseline
+        if: ${{ !inputs.reset }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/compile-perf
+          key: compile-perf-${{ runner.os }}-${{ github.run_id }}
+          restore-keys: compile-perf-${{ runner.os }}-
+
+      - name: Measure and compare
+        env:
+          SALAM_STD: ${{ github.workspace }}/std
+          RESET: ${{ inputs.reset && '1' || '' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/compile-perf"
+          set --
+          [ -z "$RESET" ] || set -- --update
+          rc=0
+          python3 -I tools/ci/compile-perf.py ./salam --baseline "$RUNNER_TEMP/compile-perf/baseline.json" \
+            --output "$RUNNER_TEMP/compile-perf/latest.json" "$@" | tee "$RUNNER_TEMP/compile-perf/report.txt" || rc=$?
+          {
+            echo '### Compile time and peak memory'
+            echo '```'
+            cat "$RUNNER_TEMP/compile-perf/report.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$rc"
+
+      - name: Save the baseline
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/compile-perf
+          key: compile-perf-${{ runner.os }}-${{ github.run_id }}
+
+      - name: Upload the measurements
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: compile-perf
+          path: ${{ runner.temp }}/compile-perf/latest.json
+          retention-days: 90
+          if-no-files-found: ignore

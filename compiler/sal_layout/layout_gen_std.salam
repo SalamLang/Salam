@@ -1,6 +1,7 @@
 package layout
 
 import str
+import mem
 
 include co "../sal_core.salam"
 include tok "../token.salam"
@@ -17,6 +18,13 @@ include sm "../semantic/semantic.salam"
 include ip "../interp/interp.salam"
 
 const K_LO_GEN_FIELDS := 6
+const K_LO_GEN_SLOTS := 16
+const K_LO_VIEW_PAGE_ATTRS := "data-design,data-theme,data-palette,data-tokens,lang,dir"
+
+mut g_lo_gen_reuse := false
+mut g_lo_gen_sources := Vector {} as Vector<str>
+mut g_lo_gen_outputs := Vector {} as Vector<str>
+mut g_lo_gen_next := 0
 
 func gen_std_quote(s: str): str:
     mut out := `"`
@@ -43,17 +51,49 @@ func gen_std_quote(s: str): str:
     ret out + `"`
 end
 
+func gen_std_reset_views():
+    g_lo_view_gen_src = ""
+    g_lo_view_ds_first = ""
+    g_lo_view_ds_any = false
+end
+
+func gen_std_view_page(a &: at.Ast, page: int, view: int):
+    ei := sm.LayoutElemLookup("page")
+    repeat at.ChildCount(a, page) in i:
+        id := at.Child(a, page, i)
+        item := at.Get(a, id)
+        if item.kind != at.AST_LAYOUT_ATTR:
+            continue
+        end
+        mut key := sm.LayoutAttrKeyFor(ei, item.name)
+        if str.Len(key) == 0:
+            key = item.name
+        end
+        ai := sm.LayoutAttrFor(ei, key)
+        if ai >= 0 and sm.LayoutCsvHas(K_LO_VIEW_PAGE_ATTRS, sm.LayoutAttrOut(ai)):
+            at.AddChild(a, view, at.Clone(a, id))
+        end
+    end
+end
+
 func gen_std_marker(idx: int): str:
     ret char_from_code(2) + "salam-gen-" + co.U64Toa(idx as u64) + char_from_code(3)
 end
 
 func gen_std(
-    cx &: LoCtx, diag &: dg.Engine, a &: at.Ast, el: int, gen: str, la &: LoAttrs, klass: str, has_klass: bool, tag: str
+    cx &: LoCtx,
+    diag &: dg.Engine,
+    a &: at.Ast,
+    el: int,
+    gen: str,
+    la &: LoAttrs,
+    klass: str,
+    has_klass: bool,
+    tag: str
 ):
-    idx := cx.gen_count
-    cx.gen_count++
     cx.uid_next++
-    uid := "elm_" + co.U64Toa(cx.uid_next as u64)
+    scope := g_lo_skip_base ? str.Replace(g_lo_cls_prefix, "-", "_") : ""
+    uid := "elm_" + scope + co.U64Toa(cx.uid_next as u64)
     save_html := cx.html
     save_indent := cx.indent
     cx.html = ""
@@ -62,29 +102,64 @@ func gen_std(
     inner := cx.html
     cx.html = save_html
     cx.indent = save_indent
-    v := "n" + co.U64Toa(idx as u64)
+    idx := cx.gen_count
+    cx.gen_count++
+    v := "n" + scope + co.U64Toa(idx as u64)
     mut b := "    mut " + v + " := layoutgen.Node {}\n"
     b += "    " + v + ".name = " + gen_std_quote(at.Get(a, el).name) + "\n"
     b += "    " + v + ".tag = " + gen_std_quote(tag) + "\n"
     b += "    " + v + ".uid = " + gen_std_quote(uid) + "\n"
-    b += "    " + v + ".class_name = " + gen_std_quote(has_klass ? klass : "") + "\n"
+    mut cls := ""
+    if has_klass and la.has_dynclass:
+        cls = klass + " " + la.dynclass
+    else has_klass:
+        cls = klass
+    else la.has_dynclass:
+        cls = la.dynclass
+    end
+    b += "    " + v + ".class_name = " + gen_std_quote(cls) + "\n"
     b += "    " + v + ".attrs = " + gen_std_quote(la.first + la.rest) + "\n"
     b += "    " + v + ".content = " + gen_std_quote(la.content) + "\n"
     b += "    " + v + ".inner = " + gen_std_quote(inner) + "\n"
     b += "    " + v + ".parents = " + gen_std_quote(cx.parents) + "\n"
     b += "    " + v + ".compact = " + (cx.compact ? "true" : "false") + "\n"
-    repeat la.keys.len() in i:
-        k := la.keys.get(i)
-        b += "    layoutgen.Set(" + v + ", " + gen_std_quote(k) + ", " + gen_std_quote(la.vals.get(i)) + ")\n"
+    repeat la.keys.Len() in i:
+        k := la.keys.Get(i)
+        b += "    layoutgen.Set(" + v + ", " + gen_std_quote(k) + ", " + gen_std_quote(
+            la.vals.Get(i)
+        ) + ")\n"
     end
-    b += "    layoutgen.Emit(layoutgen." + gen + "(" + v + "))\n"
+    b += "    layoutgen.EmitFor(" + v + ", layoutgen." + gen + "(" + v + "))\n"
     cx.gen_src += b
-    cx.gen_nodes.push(el)
-    cx.gen_names.push(gen)
+    cx.gen_nodes.Push(el)
+    cx.gen_names.Push(gen)
     html_line(cx, gen_std_marker(idx))
 end
 
+func gen_std_remember(source: str, output: str):
+    if g_lo_gen_sources.Len() < K_LO_GEN_SLOTS:
+        g_lo_gen_sources.Push(str.Clone(source))
+        g_lo_gen_outputs.Push(str.Clone(output))
+        ret
+    end
+    old_source := g_lo_gen_sources.Get(g_lo_gen_next)
+    old_output := g_lo_gen_outputs.Get(g_lo_gen_next)
+    g_lo_gen_sources.Set(g_lo_gen_next, str.Clone(source))
+    g_lo_gen_outputs.Set(g_lo_gen_next, str.Clone(output))
+    mem.Free(old_source as void*)
+    mem.Free(old_output as void*)
+    g_lo_gen_next = (g_lo_gen_next + 1) % K_LO_GEN_SLOTS
+end
+
 func gen_std_compile_run(lgr: lg.Logger, source: str, out &: str, err &: str): bool:
+    if g_lo_gen_reuse:
+        repeat g_lo_gen_sources.Len() in i:
+            if str.Equals(source, g_lo_gen_sources.Get(i)):
+                out = str.Clone(g_lo_gen_outputs.Get(i))
+                ret true
+            end
+        end
+    end
     pack := lp.Load("en")
     mut sf := src.New()
     sf.path = "<layout generators>"
@@ -96,7 +171,7 @@ func gen_std_compile_run(lgr: lg.Logger, source: str, out &: str, err &: str): b
     mut prog := 0
     pok := ps.Run(lgr, toks, a2, prog)
     tok.StreamFree(toks)
-    table := cc.TableBuild("", Vector {} as Vector<str>)
+    table := cc.TableBuild("", cc.InterpDefines(Vector {} as Vector<str>))
     _pr := cc.PruneProgram(a2, lgr, sf.path, table, prog)
     mut s := sm.New(lgr, sf.path, "en")
     sm.SetCc(s, table)
@@ -122,7 +197,11 @@ func gen_std_compile_run(lgr: lg.Logger, source: str, out &: str, err &: str): b
     if not ok:
         err = fail + vm.err_text
     end
+    if ok and g_lo_gen_reuse:
+        gen_std_remember(source, out)
+    end
     ip.Free(vm)
+    sm.DropDiagSources(s)
     sm.Free(s)
     at.FreeAst(a2)
     ret ok
@@ -132,12 +211,12 @@ func gen_std_append_unique(cx &: LoCtx, piece: str, css: bool):
     if str.Len(piece) == 0:
         ret
     end
-    repeat cx.css_seen.len() in i:
-        if str.Equals(cx.css_seen.get(i), piece):
+    repeat cx.css_seen.Len() in i:
+        if str.Equals(cx.css_seen.Get(i), piece):
             ret
         end
     end
-    cx.css_seen.push(piece)
+    cx.css_seen.Push(piece)
     if css:
         cx.css += piece
         if not cx.compact and not str.EndsWith(piece, "\n"):
@@ -151,18 +230,85 @@ func gen_std_append_unique(cx &: LoCtx, piece: str, css: bool):
     end
 end
 
-func gen_std_finish(cx &: LoCtx, diag &: dg.Engine, a &: at.Ast):
-    if cx.gen_count == 0:
+func gen_std_append_head(cx &: LoCtx, piece: str):
+    if str.Len(piece) == 0:
         ret
     end
-    program := "import layoutgen\n\nfunc main:\n" + cx.gen_src + "end\n"
+    if str.Contains(cx.head, piece):
+        ret
+    end
+    cx.head += piece
+end
+
+func gen_std_append_record(cx &: LoCtx, record: str, node_js: bool):
+    mut f := str.Split(record, char_from_code(31))
+    defer f.Free()
+    until f.Len() < K_LO_GEN_FIELDS:
+        f.Push("")
+    end
+    gen_std_append_unique(cx, f.Get(4), true)
+    gen_std_append_unique(cx, f.Get(1), true)
+    gen_std_append_unique(cx, f.Get(5), false)
+    if node_js:
+        gen_std_append_unique(cx, f.Get(2), false)
+    end
+    gen_std_append_head(cx, f.Get(3))
+end
+
+func gen_std_page_node(cx: LoCtx): str:
+    mut b := "    mut np := layoutgen.Node {}\n"
+    b += "    np.name = \"page\"\n"
+    b += "    np.attrs = " + gen_std_quote(cx.body_attr) + "\n"
+    b += "    np.compact = " + (cx.compact ? "true" : "false") + "\n"
+    b += "    layoutgen.Set(np, \"lang\", " + gen_std_quote(cx.lang) + ")\n"
+    b += "    layoutgen.Set(np, \"dir\", " + gen_std_quote(cx.dir) + ")\n"
+    b += "    layoutgen.Set(np, \"file\", " + gen_std_quote(cx.file) + ")\n"
+    if cx.ds_any:
+        b += "    layoutgen.Set(np, \"ds-scoped\", \"1\")\n"
+        b += "    layoutgen.Set(np, \"ds-first\", " + gen_std_quote(cx.ds_first) + ")\n"
+    end
+    b += "    layoutgen.Emit(layoutgen.design_page(np))\n"
+    ret b
+end
+
+func gen_std_finish(cx &: LoCtx, diag &: dg.Engine, a &: at.Ast):
+    whole_page := not g_lo_skip_base and str.Len(
+        g_lo_cls_prefix
+    ) == 0 and not sm.LayoutNativeTarget()
+    mut view_src := ""
+    if g_lo_skip_base:
+        g_lo_view_gen_src += cx.gen_src
+        if cx.ds_any:
+            g_lo_view_ds_any = true
+            if str.Len(g_lo_view_ds_first) == 0:
+                g_lo_view_ds_first = str.Clone(cx.ds_first)
+            end
+        end
+    else whole_page:
+        view_src = g_lo_view_gen_src
+        if g_lo_view_ds_any:
+            cx.ds_any = true
+            if str.Len(cx.ds_first) == 0:
+                cx.ds_first = g_lo_view_ds_first
+            end
+        end
+    end
+    program := "import layoutgen\n\nfunc main:\n" + gen_std_page_node(cx) + cx.gen_src + view_src +
+        "end\n"
     quiet := lg.New(lg.LOG_OFF, false)
     mut out := ""
     mut err := ""
     if not gen_std_compile_run(quiet, program, out, err):
         dg.Report(
-            diag, dg.SEV_ERROR, 123, cx.file, span_of(a, cx.gen_nodes.get(0)), co.Format2(
-                i18.Tr("layout generator '%s' failed: %s"), co.ArgStr(cx.gen_names.get(0)), co.ArgStr(err)
+            diag,
+            dg.SEV_ERROR,
+            123,
+            cx.file,
+            span_of(a, cx.gen_count > 0 ? cx.gen_nodes.Get(0) : 0),
+            co.Format2(
+                i18.Tr("layout generator '%s' failed: %s"),
+                co.ArgStr(cx.gen_count > 0 ? cx.gen_names.Get(0) : "design_page"),
+                co.ArgStr(err)
             )
         )
         repeat cx.gen_count in k:
@@ -171,33 +317,55 @@ func gen_std_finish(cx &: LoCtx, diag &: dg.Engine, a &: at.Ast):
         ret
     end
     mut recs := str.Split(out, char_from_code(30))
-    defer recs.free()
-    repeat cx.gen_count in i:
-        if i >= recs.len():
+    defer recs.Free()
+    if recs.Len() > 0 and not g_lo_skip_base:
+        gen_std_append_record(cx, recs.Get(0), true)
+    end
+    repeat cx.gen_count in step:
+        i := cx.gen_count - 1 - step
+        if i + 1 >= recs.Len():
             dg.Report(
-                diag, dg.SEV_ERROR, 123, cx.file, span_of(a, cx.gen_nodes.get(i)), co.Format2(
-                    i18.Tr("layout generator '%s' failed: %s"), co.ArgStr(cx.gen_names.get(i)), co.ArgStr("no output")
+                diag,
+                dg.SEV_ERROR,
+                123,
+                cx.file,
+                span_of(a, cx.gen_nodes.Get(i)),
+                co.Format2(
+                    i18.Tr("layout generator '%s' failed: %s"),
+                    co.ArgStr(cx.gen_names.Get(i)),
+                    co.ArgStr("no output")
                 )
             )
             cx.html = str.Replace(cx.html, gen_std_marker(i), "")
             continue
         end
-        mut rec := recs.get(i)
+        mut rec := recs.Get(i + 1)
         if str.StartsWith(rec, "\n"):
             rec = str.Substr(rec, 1, str.Len(rec) - 1)
         end
         mut f := str.Split(rec, char_from_code(31))
-        until f.len() < K_LO_GEN_FIELDS:
-            f.push("")
+        until f.Len() < K_LO_GEN_FIELDS:
+            f.Push("")
         end
-        cx.html = str.Replace(cx.html, gen_std_marker(i), f.get(0))
-        gen_std_append_unique(cx, f.get(4), true)
-        gen_std_append_unique(cx, f.get(1), true)
-        gen_std_append_unique(cx, f.get(5), false)
-        gen_std_append_unique(cx, f.get(2), false)
-        if str.Len(f.get(3)) > 0:
-            cx.head += f.get(3)
+        cx.html = str.Replace(cx.html, gen_std_marker(i), f.Get(0))
+        if not g_lo_skip_base:
+            gen_std_append_record(cx, rec, true)
         end
-        f.free()
+        f.Free()
     end
+    if whole_page:
+        mut k := cx.gen_count + 1
+        until k < recs.Len():
+            mut extra := recs.Get(k)
+            if str.StartsWith(extra, "\n"):
+                extra = str.Substr(extra, 1, str.Len(extra) - 1)
+            end
+            gen_std_append_record(cx, extra, false)
+            k++
+        end
+    end
+end
+
+pub func ReuseGeneratorOutput(enabled: bool):
+    g_lo_gen_reuse = enabled
 end

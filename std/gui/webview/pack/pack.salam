@@ -1,12 +1,11 @@
 /*
- * Salam Programming Language (2024-2026)
+ * Salam Programming Language (2018-2026)
  *
  *   +-------------------+
  *   |     S A L A M     |
  *   +-------------------+
  *
  * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
- * Born from a decade of language design experience (since 2018)
  *
  * Repository: https://github.com/SalamLang/Salam
  *
@@ -66,7 +65,7 @@ pub struct Pack:
     @en "Count"
     @fa "شمار"
     pub func Count(): int:
-        ret this.entries.len()
+        ret this.entries.Len()
     end
 
     @en "Read"
@@ -145,8 +144,11 @@ end
 func _worth_compressing(path: str): bool:
     ext := filepath.Ext(path)
     defer mem.Free(ext as void*)
-    each skip in ["png", "jpg", "jpeg", "gif", "webp", "woff", "woff2", "mp3", "mp4", "webm", "zip", "gz", "ico"]:
-        if str.EqualFold(ext, skip) or str.EqualFold(ext, ".".concat(skip)):
+    each skip in [
+        "png", "jpg", "jpeg", "gif", "webp", "woff", "woff2", "mp3", "mp4", "webm", "zip", "gz",
+        "ico"
+    ]:
+        if str.EqualFold(ext, skip) or str.EqualFold(ext, ".".Concat(skip)):
             ret false
         end
     end
@@ -154,20 +156,85 @@ func _worth_compressing(path: str): bool:
 end
 
 func _walk_assets(root: str, rel: str, out &: Vector<str>):
-    full := rel.len() == 0 ? root : filepath.Join(root, rel)
+    full := rel.Len() == 0 ? root : filepath.Join(root, rel)
     names := os.ListDir(full)
-    defer names.free()
+    defer names.Free()
     each name in names:
         if name == "." or name == ".." or name == ".DS_Store":
             continue
         end
-        child := rel.len() == 0 ? str.Clone(name) : rel.concat("/").concat(name)
+        child := rel.Len() == 0 ? str.Clone(name) : rel.Concat("/").Concat(name)
         if os.IsDir(filepath.Join(root, child)):
             _walk_assets(root, child, out)
         else:
-            out.push(child)
+            out.Push(child)
         end
     end
+end
+
+func _signed_data_end(path: str, size: i64): i64:
+    if size < 256:
+        ret size
+    end
+    dos := ReadRange(path, 0 as i64, 64 as i64)
+    if dos == null:
+        ret size
+    end
+    defer mem.Free(dos)
+    mz := dos as u8*
+    if mz[0] != (77 as u8) or mz[1] != (90 as u8):
+        ret size
+    end
+    at := _get_u32(mz, 60 as i64)
+    if at < 0 or at + 192 > size:
+        ret size
+    end
+    head := ReadRange(path, at, 192 as i64)
+    if head == null:
+        ret size
+    end
+    defer mem.Free(head)
+    pe := head as u8*
+    if _get_u32(pe, 0 as i64) != (0x4550 as i64):
+        ret size
+    end
+    wide := pe[24] == (0x0B as u8) and pe[25] == (0x02 as u8)
+    entry := (wide ? 24 + 112 : 24 + 96) + 32
+    start := _get_u32(pe, entry as i64)
+    length := _get_u32(pe, (entry + 4) as i64)
+    if start <= 0 or length <= 0 or start + length > size or size - start - length >= 8:
+        ret size
+    end
+    ret start
+end
+
+func _footer_end(path: str, end_at: i64, size: i64): i64:
+    if end_at == size:
+        ret size
+    end
+    repeat 8 in pad:
+        stop := end_at - (pad as i64)
+        if stop < (_FOOTER_SIZE as i64):
+            break
+        end
+        tail := ReadRange(path, stop - 8, 8 as i64)
+        if tail == null:
+            break
+        end
+        found := tail as u8*
+        magic := _PACK_MAGIC as u8*
+        mut same := true
+        repeat 8 in i:
+            if found[i] != magic[i]:
+                same = false
+            end
+        end
+        mem.Free(tail)
+        if same:
+            ret stop
+        end
+    end
+    ret size
 end
 
 @en "ReadRange"
@@ -177,9 +244,9 @@ pub func ReadRange(path: str, offset: i64, n: i64): void*:
     if f == null:
         ret null
     end
-    defer f.close()
+    defer f.Close()
     if offset > 0:
-        _moved := f.seek(offset, 0)
+        _moved := f.Seek(offset, 0)
     end
     buf := mem.Allocate((n + 1) as u64)
     got := fread(buf, 1 as u64, n as u64, f as void*)
@@ -194,7 +261,8 @@ end
 @en "Open"
 @fa "باز کردن"
 pub func Open(path: str, key: str, out &: Pack): bool:
-    size := os.FileSize(path)
+    whole := os.FileSize(path)
+    size := _footer_end(path, _signed_data_end(path, whole), whole)
     if size < (_FOOTER_SIZE as i64) + 4:
         ret false
     end
@@ -238,29 +306,37 @@ pub func Open(path: str, key: str, out &: Pack): bool:
     mut n := 0 as i64
     until n < count:
         if at + 4 > table_size:
-            entries.free()
+            entries.Free()
             ret false
         end
         name_size := _get_u32(bytes, at)
         at += 4
         if name_size <= 0 or at + name_size + 28 > table_size:
-            entries.free()
+            entries.Free()
             ret false
         end
         name := mem.Allocate((name_size + 1) as u64)
         mem.Copy(name, ((bytes as i64) + at) as void*, name_size as u64)
         (name as u8*)[name_size] = 0 as u8
         at += name_size
-        entries.push(
+        entries.Push(
             _PackEntry {
-                path = name as str, offset = _get_u64(bytes, at), stored = _get_u64(bytes, at + 8),
-                plain = _get_u64(bytes, at + 16), method = _get_u32(bytes, at + 24) as int
+                path = name as str,
+                offset = _get_u64(bytes, at),
+                stored = _get_u64(bytes, at + 8),
+                plain = _get_u64(bytes, at + 16),
+                method = _get_u32(bytes, at + 24) as int
             }
         )
         at += 28
         n++
     end
-    out = Pack { path = str.Clone(path), key = str.Clone(key), start = start + 4 + table_size, entries = entries }
+    out = Pack {
+        path = str.Clone(path),
+        key = str.Clone(key),
+        start = start + 4 + table_size,
+        entries = entries
+    }
     ret true
 end
 
@@ -271,13 +347,13 @@ pub func PackDir(dir: str, out_path: str, key: str): int:
         ret -1
     end
     mut names := Vector {} as Vector<str>
-    defer names.free()
+    defer names.Free()
     _walk_assets(dir, "", names)
     mut body := compress.NewByteBuf()
     mut table := compress.NewByteBuf()
     defer compress.BufFree(body)
     defer compress.BufFree(table)
-    _put_u32(table, names.len() as i64)
+    _put_u32(table, names.Len() as i64)
     seed := _fnv(key)
     each name in names:
         full := filepath.Join(dir, name)
@@ -327,14 +403,14 @@ pub func PackDir(dir: str, out_path: str, key: str): int:
     if f == null:
         ret -1
     end
-    defer f.close()
+    defer f.Close()
     fp := f as void*
     fwrite(head.data, 1 as u64, 4 as u64, fp)
     fwrite(table.data, 1 as u64, table_size as u64, fp)
     fwrite(body.data, 1 as u64, compress.BufLen(body) as u64, fp)
     fwrite(foot.data, 1 as u64, 8 as u64, fp)
     fwrite(_PACK_MAGIC as void*, 1 as u64, 8 as u64, fp)
-    ret names.len()
+    ret names.Len()
 end
 
 @en "AppendPack"
@@ -350,6 +426,6 @@ pub func AppendPack(exe_path: str, pack_path: str): bool:
     if f == null:
         ret false
     end
-    defer f.close()
+    defer f.Close()
     ret fwrite(data, 1 as u64, size as u64, f as void*) == (size as u64)
 end

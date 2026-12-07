@@ -17,6 +17,8 @@ pub struct Info {
     version: &'static str,
     os: &'static str,
     os_version: &'static str,
+    os_id: &'static str,
+    os_build: &'static str,
     arch: &'static str,
     device: Option<Device>,
     connected: bool,
@@ -27,6 +29,8 @@ fn info(app: &AppHandle) -> Info {
         version: env!("CARGO_PKG_VERSION"),
         os: config::os_name(),
         os_version: config::os_version(),
+        os_id: config::os_id(),
+        os_build: config::os_build(),
         arch: config::arch(),
         device: app.state::<DeviceStore>().device(),
         connected: app.state::<Status>().connected(),
@@ -93,6 +97,26 @@ pub async fn agent_pick_folder(app: AppHandle) -> Option<String> {
             .ok()
             .flatten()?;
     picked.into_path().ok().map(|p| p.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+pub async fn chatgpt_pick_export(app: AppHandle) -> Option<String> {
+    let picked = tauri::async_runtime::spawn_blocking(move || {
+        app.dialog()
+            .file()
+            .set_title("ChatGPT export")
+            .add_filter("ChatGPT export (zip)", &["zip"])
+            .blocking_pick_file()
+    })
+    .await
+    .ok()
+    .flatten()?;
+    picked.into_path().ok().map(|p| p.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+pub async fn chatgpt_import(app: AppHandle, path: String, token: String) -> Result<serde_json::Value, String> {
+    crate::chatgpt::run(app, path, token).await
 }
 
 #[tauri::command]
@@ -219,6 +243,17 @@ pub fn agent_open_url(app: AppHandle, url: String) -> Result<(), String> {
     app.opener()
         .open_url(link, None::<&str>)
         .map_err(|e| format!("could not open the link: {e}"))
+}
+
+/// Opens a payment gateway page in a window inside the app instead of the
+/// system browser, so the user never leaves the agent to pay.
+#[tauri::command]
+pub fn agent_pay(app: AppHandle, url: String) -> Result<(), String> {
+    let parsed = tauri::Url::parse(&url).map_err(|_| "invalid payment url".to_string())?;
+    if parsed.scheme() != "https" {
+        return Err("payment links must be https".to_string());
+    }
+    crate::open_payment_window(&app, parsed).map_err(|e| format!("could not open the payment window: {e}"))
 }
 
 #[cfg(test)]

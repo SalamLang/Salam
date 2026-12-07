@@ -1,0 +1,111 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+
+package semantic
+
+import str
+
+include co "../sal_core.salam"
+include at "../ast.salam"
+include i18 "../i18n.salam"
+
+pub const MUST_USE_CODE := 334
+
+func has_marker(a &: at.Ast, did: int, want: str): bool:
+    if did == 0:
+        ret false
+    end
+    al := at.Aliases(a, at.Get(a, did).ext)
+    mut i := 0
+    until i + 1 < al.Len():
+        if str.Equals(al.Get(i), want):
+            ret true
+        end
+        i += 2
+    end
+    ret false
+end
+
+func must_use_reason(a &: at.Ast, did: int): str:
+    al := at.Aliases(a, at.Get(a, did).ext)
+    mut i := 0
+    until i + 1 < al.Len():
+        if str.Equals(al.Get(i), "must_use"):
+            ret al.Get(i + 1)
+        end
+        i += 2
+    end
+    ret ""
+end
+
+func callee_decls_have_marker(s &: Sema, a &: at.Ast, sym: int): int:
+    if sym == 0 or (sym_at(s, sym).kind != SYM_FUNC and sym_at(s, sym).kind != SYM_METHOD):
+        ret 0
+    end
+    ovs := sym_at(s, sym).overloads
+    repeat ovs.Len() in i:
+        d := sig_at(s, ovs.Get(i)).decl
+        if has_marker(a, d, "must_use"):
+            ret d
+        end
+    end
+    ret 0
+end
+
+func must_use_note(s &: Sema, a &: at.Ast, call: int):
+    if s.requal or s.in_derive or call == 0 or at.KindOf(a, call) != at.AST_CALL:
+        ret
+    end
+    cn := at.Get(a, call)
+    callee := at.Get(a, cn.a)
+    mut decl := 0
+    if callee.kind == at.AST_IDENTIFIER:
+        decl = callee_decls_have_marker(s, a, scope_lookup(s, s.cur, callee.name))
+    else callee.kind == at.AST_MEMBER and callee.a != 0:
+        base := at.Get(a, callee.a)
+        if base.kind == at.AST_IDENTIFIER:
+            bsym := scope_lookup(s, s.cur, base.name)
+            if bsym != 0 and sym_at(s, bsym).kind == SYM_PACKAGE and sym_at(s, bsym).members != 0:
+                decl = callee_decls_have_marker(
+                    s, a, scope_lookup_local(s, sym_at(s, bsym).members, callee.name)
+                )
+            end
+        end
+        if decl == 0 and base.sema_type >= 0:
+            ssym := struct_sym_of(s, base.sema_type)
+            if ssym != 0 and sym_at(s, ssym).members != 0:
+                decl = callee_decls_have_marker(
+                    s, a, scope_lookup_local(s, sym_at(s, ssym).members, callee.name)
+                )
+            end
+        end
+    end
+    if decl == 0:
+        ret
+    end
+    dn := at.Get(a, decl)
+    if dn.ty == 0 and not block_has_valued_ret(a, dn.a):
+        ret
+    end
+    reason := must_use_reason(a, decl)
+    swarn_soft_help(
+        s,
+        MUST_USE_CODE,
+        span_of(a, call),
+        co.Format1(
+            i18.Tr("the result of '%s' is dropped"), co.ArgStr(at.Get(a, decl).name)
+        ),
+        str.Len(reason) > 0 ? reason : i18.Tr("use the value, or write '_ := call' to ignore it on purpose")
+    )
+end

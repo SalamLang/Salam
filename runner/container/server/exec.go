@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"log"
 	"net/http"
@@ -9,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -112,11 +114,27 @@ func buildArgs(req runRequest, srcPath string) []string {
 	if req.Engine == engineLLVM {
 		return []string{engineLLVM, srcPath, "--jit", lang, "--log-level=warn"}
 	}
+	return interpretArgs(hasRunBackend(), srcPath, lang)
+}
+
+var hasRunBackend = sync.OnceValue(func() bool {
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
+	defer cancel()
+	// #nosec G204 -- salamBin comes from the server's own configuration.
+	out, err := exec.CommandContext(ctx, salamBin, "help").Output()
+	return err != nil || bytes.Contains(out, []byte("--backend=vm"))
+})
+
+func interpretArgs(generator bool, srcPath, lang string) []string {
+	if generator {
+		return []string{"run", srcPath, "--backend=vm", lang, "--log-level=warn"}
+	}
 	return []string{"exec", srcPath, lang, "--log-level=warn"}
 }
 
 func childEnv(jobDir string) []string {
-	env := []string{"HOME=" + jobDir}
+	limit := maxTimeout + 5*time.Second
+	env := []string{"HOME=" + jobDir, "SALAM_EXEC_TIMEOUT_MS=" + strconv.FormatInt(limit.Milliseconds(), 10)}
 	if salamStdDir != "" {
 		env = append(env, "SALAM_STD="+salamStdDir)
 	}

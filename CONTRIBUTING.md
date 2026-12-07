@@ -81,6 +81,70 @@ in all the relevant sections so maintainers can triage your report quickly.
 
 10. **Submit a Pull Request**: On GitHub, open a pull request from your feature branch to `SalamLang/Salam:main`, follow the pull-request template, link any related issues, and explain how you validated the change.
 
+## 🗺️ Map of the repository
+
+Most changes touch `compiler/`, `std/`, `tests/` and `docs/`. The other
+directories are separate products that live in the same repository.
+
+| Directory                            | What is in it                                                                                                                                                                   |
+| ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `compiler/`                          | The self-hosted compiler, written in Salam: lexer, parser, semantic analysis, the native, LLVM, C and JavaScript backends, the interpreters, the driver and the language server |
+| `std/`                               | The standard library, one directory per package (see [docs/STD_TIERS.md](docs/STD_TIERS.md))                                                                                    |
+| `tests/`                             | Test programs and expected output, in `en/` and `fa/` twins, plus `fixtures/`, `kernel/` and `lsp/`                                                                             |
+| `tools/`                             | Test runners and checks (`bash/`), fuzzers, interop harnesses, the MCP server, Salam tools written in Salam (`salam/`) and CI helpers                                           |
+| `docs/`                              | Language, platform and design documents; `docs/design/` holds the design notes and `docs/rfcs/` the proposals                                                                   |
+| `website/`                           | The source of the Salam site (generator in Salam, content in English and Persian)                                                                                               |
+| `books/`                             | The books, as LaTeX, in English and Persian                                                                                                                                     |
+| `editor/`                            | The browser playground, the compiler built to WebAssembly                                                                                                                       |
+| `extensions/`                        | Editor support: Visual Studio Code, JetBrains, Sublime Text, Emacs, Geany and others                                                                                            |
+| `ai/`                                | The Salam AI assistant: web frontend, Salam backend and speech to text                                                                                                          |
+| `agent/`                             | The desktop agent app                                                                                                                                                           |
+| `android/`, `ios/`, `mobile/`        | The native mobile apps and the engine they embed                                                                                                                                |
+| `kids/`                              | A browser app for children, written in Salam                                                                                                                                    |
+| `examples/`                          | Larger example programs (native desktop, UI, terminal, VPN)                                                                                                                     |
+| `benchmark/`                         | Benchmark programs and runners                                                                                                                                                  |
+| `packaging/`, `docker/`, `registry/` | Release packaging for package managers, the Docker image, and the package registry index                                                                                        |
+| `runner/`, `sandbox/`                | The code runner service and the sandbox image                                                                                                                                   |
+| `design/`, `presentations/`          | Logos, posters and talks                                                                                                                                                        |
+
+`.github/CODEOWNERS` assigns every path to the maintainers team; the commit
+history shows the same single maintainer for every directory, so no finer split
+is recorded there.
+
+## 🧩 Working on the compiler without the whole repository
+
+The repository is about 280 MB of files without history. `books/`, `tests/` and
+`website/` are the largest parts. A contributor who only changes the compiler
+or the standard library needs `compiler/`, `std/`, `tests/`, `tools/` and
+`docs/`, and Git can check out just those.
+
+```sh
+git clone --filter=blob:none --sparse https://github.com/your-user-name/Salam.git
+cd Salam
+git sparse-checkout set compiler std tests tools docs
+```
+
+With those five directories the working tree is about 96 MB instead of 280 MB,
+and the clone's `.git` is about 36 MB. Files in the repository root (`VERSION`, `salam.cfg`, `SKILL.md` and the
+configuration files) are always included. `--filter=blob:none` makes Git fetch
+file contents only for the directories you check out. If your Git server does
+not support that filter, the clone still works and just downloads everything,
+so the checkout is smaller but the download is not.
+
+Point the compiler at the checked out standard library and run a section of
+the tests:
+
+```sh
+export SALAM_STD="$PWD/std"
+salam check compiler/main.salam
+SALAM=salam sh tools/bash/run-tests.sh switch
+```
+
+A test that reads from a directory you left out (the examples, the site
+content, the editor) fails with a missing file; add the directory with
+`git sparse-checkout add examples` (or the one the error names), and
+`git sparse-checkout disable` brings back the full tree.
+
 ## 🏁 Basic Usage
 
 After building the compiler (see the [Build section in the readme](README.md#build)), you can run Salam programs right away.
@@ -116,7 +180,7 @@ salam build hello.salam --output=hello
 **Layout DSL** - compile a `.salam` layout page to HTML/CSS/JS:
 
 ```bash
-salam page build page.salam --inline
+salam build page.salam --platform=web --inline
 ```
 
 For a full list of commands and flags, see the [Usage section in the readme](README.md#usage) or run:
@@ -282,12 +346,12 @@ To maintain consistency and readability, please follow these coding conventions 
 
 ### 🎨 C Code Formatting (clang-format)
 
-All C code under `compiler/` is formatted with [`clang-format`](https://clang.llvm.org/docs/ClangFormat.html) using the style defined in the repo-root [`.clang-format`](.clang-format). CI enforces this through the `clang-format` prek hook (which pins clang-format from **LLVM 22**), so please format your C changes before pushing.
+All C code under `compiler/` is formatted with [`clang-format`](https://clang.llvm.org/docs/ClangFormat.html) using the style defined in the repo-root [`.clang-format`](https://github.com/SalamLang/Salam/blob/main/.clang-format). CI enforces this through the `clang-format` prek hook (which pins clang-format from **LLVM 23**), so please format your C changes before pushing.
 
-Use **clang-format 22** to match CI exactly (any `22.1.x` is fine; `clang-format --version` should print `22`). If you do not have it, install a pinned copy with pip:
+Use **clang-format 23** to match CI exactly (any `23.1.x` is fine; `clang-format --version` should print `23`). If you do not have it, install a pinned copy with pip:
 
 ```bash
-python3 -m venv .venv-cf && .venv-cf/bin/pip install "clang-format==22.1.5"
+python3 -m venv .venv-cf && .venv-cf/bin/pip install "clang-format==23.1.5"
 # then use .venv-cf/bin/clang-format below
 ```
 
@@ -422,6 +486,20 @@ prek clean
 
 `prek clean` removes cached hook data so the next run recreates hook environments. This is useful after upgrading `prek`, changing hook definitions, or recovering from a broken local hook cache.
 
+#### Updating hook versions
+
+Dependabot cannot update TOML based `prek` configs yet ([dependabot-core#14624](https://github.com/dependabot/dependabot-core/issues/14624)), so hook versions are updated by hand. Each config is updated separately:
+
+```bash
+prek update --freeze --config prek.toml
+prek update --freeze --config prek-audit.toml
+prek update --freeze --config prek-infra.toml
+```
+
+`--freeze` pins every hook to a commit hash. The `[update]` table in each config also sets it, together with `cooldown_days`, which ignores releases younger than 7 days. `prek-infra.toml` only has local hooks today, so it has nothing to update until a remote hook is added.
+
+Then run the four hook modes above, review the upstream changes, and open a pull request. The **Prek Hook Updates** workflow runs every Monday, and on pull requests that touch these configs. It fails when a config has an eligible update waiting.
+
 #### Hook priority in this repository
 
 Hooks run from the lowest `priority` value to the highest value, within the active config and stage.
@@ -437,6 +515,10 @@ Current priorities in this repository are:
 - `50`: validation and security checks (`codespell`, `markdownlint`, `yamllint`, `detect-private-key`, `gitleaks`, and other safety checks)
 
 Because the `manual` stage, `prek-audit.toml`, and `prek-infra.toml` run separately, only hooks in the command you execute are considered for ordering.
+
+## 🧭 Breaking changes and design proposals
+
+Salam is before 1.0. [docs/STABILITY.md](docs/STABILITY.md) says what a release may break, how a breaking change is announced under "Behaviour changes" in `CHANGELOG.md`, and when a `salam check --fix` migration is expected. A change to the language, a new top-level std package or an incompatible change to the command line starts with an RFC: see [docs/design/RFC_PROCESS.md](docs/design/RFC_PROCESS.md).
 
 ## 📦 Adding to the standard library
 
@@ -464,22 +546,24 @@ Gaps that already existed when the check was added are listed in `tools/salam/st
 
 Every pull request triggers a suite of automated checks. Understanding what runs helps you resolve failures quickly.
 
-| Workflow                          | What it checks                                                                                                                                                                                  |
-| --------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Compiler - Build & Test**       | Builds the compiler inside an Alpine + LLVM Docker image and runs the test suite.                                                                                                               |
-| **Compiler - Clone & Build**      | Verifies that a fresh clone can build on Windows, macOS, and Linux.                                                                                                                             |
-| **Compiler - Build & Release**    | Compiles release binaries for the supported distribution targets.                                                                                                                               |
-| **Memory Leaks**                  | Runs the whole test corpus through AddressSanitizer/LeakSanitizer builds of both compilers. See [Memory leak checks](#-memory-leak-checks) below.                                               |
-| **Editor - Build Playground**     | Builds the WebAssembly playground bundle on pull requests to catch editor or compiler integration regressions before merge.                                                                     |
-| **Books - Build & Validate PDFs** | Builds the language books and verifies the generated PDFs.                                                                                                                                      |
-| **Prek Standard Hooks**           | Runs `prek run --all-files` on Ubuntu, macOS, and Windows to verify formatting, spelling, linting, and security checks defined in `prek.toml`.                                                  |
-| **Prek Manual Hooks**             | Runs the `manual`-stage hooks (e.g. `shfmt`, `chmod`) across the same platform matrix.                                                                                                          |
-| **Prek Audit Hooks**              | Runs `prek run --all-files --config prek-audit.toml` across the same platform matrix to perform security-focused audit checks defined in `prek-audit.toml`.                                     |
-| **Prek Infra Hooks**              | Runs `prek run --all-files --config prek-infra.toml` across the same platform matrix to perform infrastructure and dependency audit checks defined in `prek-infra.toml`.                        |
-| **Std Tests and Docs**            | Fails when a std symbol has no `@fa` name, no test in `tests/en` and `tests/fa`, or no `doc.`/`ex.` in both site pages. See [Adding to the standard library](#-adding-to-the-standard-library). |
-| **Super-Linter**                  | Runs a broad set of language-specific linters across the repository.                                                                                                                            |
-| **PR - Auto-Labeler**             | Applies labels automatically based on the files changed in the pull request.                                                                                                                    |
-| **PR - Salam AI Review**          | Posts an automated summary and merge verdict on every pull request. See [AI pull request review](#-ai-pull-request-review) below.                                                               |
+| Workflow                          | What it checks                                                                                                                                                                                                                                           |
+| --------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Compiler - Build & Test**       | Builds the compiler inside an Alpine + LLVM Docker image and runs the test suite.                                                                                                                                                                        |
+| **Compiler - Clone & Build**      | Verifies that a fresh clone can build on Windows, macOS, and Linux.                                                                                                                                                                                      |
+| **Compiler - Build & Release**    | Compiles release binaries for the supported distribution targets.                                                                                                                                                                                        |
+| **Memory Leaks**                  | Runs the whole test corpus through AddressSanitizer/LeakSanitizer builds of both compilers. See [Memory leak checks](#-memory-leak-checks) below.                                                                                                        |
+| **Editor - Build Playground**     | Builds the WebAssembly playground bundle on pull requests to catch editor or compiler integration regressions before merge.                                                                                                                              |
+| **Books - Build & Validate PDFs** | Builds the language books and verifies the generated PDFs.                                                                                                                                                                                               |
+| **Prek Standard Hooks**           | Runs `prek run --all-files` on Ubuntu, macOS, and Windows to verify formatting, spelling, linting, and security checks defined in `prek.toml`.                                                                                                           |
+| **Prek Manual Hooks**             | Runs the `manual`-stage hooks (e.g. `shfmt`, `chmod`) across the same platform matrix.                                                                                                                                                                   |
+| **Prek Audit Hooks**              | Runs `prek run --all-files --config prek-audit.toml` across the same platform matrix to perform security-focused audit checks defined in `prek-audit.toml`.                                                                                              |
+| **Prek Infra Hooks**              | Runs `prek run --all-files --config prek-infra.toml` across the same platform matrix to perform infrastructure and dependency audit checks defined in `prek-infra.toml`.                                                                                 |
+| **Prek Hook Updates**             | Runs `prek update --freeze --check` on each prek config every Monday and on pull requests that change them, and fails when a hook has a newer release past the cooldown.                                                                                 |
+| **Std Tests and Docs**            | Fails when a std symbol has no `@fa` name, no test in `tests/en` and `tests/fa`, or no `doc.`/`ex.` in both site pages. See [Adding to the standard library](#-adding-to-the-standard-library).                                                          |
+| **Std - compiler check**          | When `std/` or `compiler/` changes, type checks `compiler/main.salam` with the released compiler against the std of the pull request (about a minute). A std change that the compiler can no longer be built with fails here instead of after the merge. |
+| **Super-Linter**                  | Runs a broad set of language-specific linters across the repository.                                                                                                                                                                                     |
+| **PR - Auto-Labeler**             | Applies labels automatically based on the files changed in the pull request.                                                                                                                                                                             |
+| **PR - Salam AI Review**          | Posts an automated summary and merge verdict on every pull request. See [AI pull request review](#-ai-pull-request-review) below.                                                                                                                        |
 
 All checks must pass before a pull request can be merged. If a check fails:
 
@@ -515,6 +599,18 @@ sh compiler/tools/bash/leakcheck-selfhost.sh ./salam-selfhost-asan
 The counts are exactly reproducible, so the check fails on a regression and tells you to lower the number when you improve one. Lower it in the same pull request that earned it. To find out _where_ a leak came from, rebuild with `--asan -g` as well: the stacks then name the `.salam` file and line that allocated.
 
 Add a line to `tools/lsan.supp` only when an allocation genuinely is not the compiler's to free, and say why in the file. A suppression hides a finding forever.
+
+### 🧱 Keeping main buildable
+
+A change to `std/` can pass every pull request check and still break the bootstrap, because the compiler itself imports std and is built by the previous release. The **Std - compiler check** workflow catches the common case cheaply: it runs only when `std/` or `compiler/` changes and type checks `compiler/main.salam` with the released compiler and the std of the pull request. The same command works locally:
+
+```sh
+SALAM_STD="$PWD/std" salam check compiler/main.salam
+```
+
+It does not build a compiler, so it will not see a code generation or a runtime failure of the new compiler. The full three stage bootstrap and the parity checks (`compiler/tools/bash/bootstrap.sh`, the **Self-Host** workflow) take much longer and run on main, on `release:` commits, on purpose: running them on every pull request made the queue unusable.
+
+Proposal, not enabled: turn on the GitHub merge queue for `main` and give the **Self-Host** and **Memory Leaks** workflows a `merge_group` trigger restricted to `std/**` and `compiler/**`. Pull requests keep the fast checks above; only a change that touches those folders waits for the bootstrap, once, in the queue, and a change that breaks it never reaches `main`. This needs a repository setting (branch protection with the queue and the required checks), so a maintainer has to decide it. Until then, a std pull request that changes something the compiler imports should be bootstrapped locally with `sh tools/bash/build-selfhost.sh` before it is merged.
 
 ### 🏷️ Markers in error tests
 

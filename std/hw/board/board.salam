@@ -1,0 +1,867 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+@en "board"
+@fa "برد"
+package board
+
+import time
+
+if SALAM_FREESTANDING:
+    extern:
+        func salam_rt_gpio_mode(pin: int, mode: int)
+        func salam_rt_gpio_write(pin: int, level: int)
+        func salam_rt_gpio_read(pin: int): int
+        func salam_rt_micros(): u64
+        func salam_rt_pulse_in(pin: int, level: int, timeout_us: u64): u64
+        func salam_rt_i2c_write(bus: int, addr: int, reg: int, value: int): int
+        func salam_rt_i2c_read(bus: int, addr: int, reg: int): int
+        func salam_rt_uart_config(port: int, baud: int)
+        func salam_rt_uart_write(port: int, value: int)
+        func salam_rt_uart_read(port: int): int
+        func salam_rt_uart_peek(port: int): int
+        func salam_rt_wifi_init(): int
+        func salam_rt_wifi_scan(): int
+        func salam_rt_wifi_scan_field(index: int, field: int, pos: int): int
+        func salam_rt_wifi_connect(ssid: str, password: str): int
+        func salam_rt_wifi_disconnect(): int
+        func salam_rt_wifi_state(): int
+        func salam_rt_wifi_info(field: int, pos: int): int
+        func salam_rt_wifi_ap_start(ssid: str, password: str, channel: int): int
+        func salam_rt_wifi_tcp_open(host: str, port: int): int
+        func salam_rt_wifi_tcp_write(sock: int, value: int): int
+        func salam_rt_wifi_tcp_flush(sock: int): int
+        func salam_rt_wifi_tcp_read(sock: int, timeout_ms: int): int
+        func salam_rt_wifi_tcp_close(sock: int): int
+        func salam_rt_ble_init(name: str): int
+        func salam_rt_ble_advertise(enable: int): int
+        func salam_rt_ble_scan(timeout_ms: int): int
+        func salam_rt_ble_scan_field(index: int, field: int, pos: int): int
+        func salam_rt_ble_service(uuid: str): int
+        func salam_rt_ble_characteristic(service: int, uuid: str, props: int): int
+        func salam_rt_ble_value_clear(handle: int): int
+        func salam_rt_ble_value_push(handle: int, value: int): int
+        func salam_rt_ble_value_get(handle: int, pos: int): int
+        func salam_rt_ble_notify(handle: int): int
+        func salam_rt_ble_poll(): int
+        func salam_rt_ble_event_byte(pos: int): int
+        func salam_rt_ble_event_pop(): int
+        func salam_rt_ble_connected(): int
+        func salam_rt_ble_connect(address: str): int
+        func salam_rt_ble_disconnect(): int
+        func salam_rt_ble_read(uuid: str): int
+        func salam_rt_ble_read_byte(pos: int): int
+        func salam_rt_ble_tx_clear(): int
+        func salam_rt_ble_tx_push(value: int): int
+        func salam_rt_ble_write(uuid: str): int
+    end
+end
+
+@en "MAX_PINS"
+@fa "بیشینه پایه"
+pub const MAX_PINS := 64
+
+if not SALAM_FREESTANDING:
+    mut _levels := Vector {} as Vector<int>
+    mut _modes := Vector {} as Vector<int>
+    mut _regs := HashMap {} as HashMap<int, int>
+    mut _rx := Vector {} as Vector<int>
+    mut _tx := Vector {} as Vector<int>
+    mut _clock := 0 as u64
+    mut _baud := 0
+    mut _pulses := HashMap {} as HashMap<int, u64>
+    mut _ow_pin := -1
+    mut _ow_low := false
+    mut _ow_fall := 0 as i64
+    mut _ow_state := 0
+    mut _ow_bits := 0
+    mut _ow_cur := 0
+    mut _ow_pos := 0
+    mut _ow_rx := 0
+    mut _ow_pres := 0 as i64
+    mut _ow_pres_end := 0 as i64
+    mut _ow_slot_bit := 1
+    mut _ow_slot_end := 0 as i64
+    mut _ow_done := 0 as i64
+    mut _ow_pending := false
+    mut _ow_th := 75
+    mut _ow_tl := 70
+    mut _ow_cfg := 127
+    mut _ow_milli := 25000
+    mut _ow_latched := 1360
+    mut _ow_rom := Vector {} as Vector<int>
+    mut _ow_tx := Vector {} as Vector<int>
+    mut _dht_pin := -1
+    mut _dht_kind := 22
+    mut _dht_hum := 0
+    mut _dht_temp := 0
+    mut _dht_bad := false
+    mut _dht_low := false
+    mut _dht_fall := 0 as i64
+    mut _dht_q := Vector {} as Vector<int>
+    mut _dht_pos := 0
+    mut _links := HashMap {} as HashMap<int, int>
+end
+
+func _fit(pin: int): bool:
+    ret pin >= 0 and pin < MAX_PINS
+end
+
+func _find(q: Vector<int>, port: int): int:
+    repeat q.Len() in i:
+        if q.Get(i) / 256 == port:
+            ret i
+        end
+    end
+    ret -1
+end
+
+func _ensure():
+    if not SALAM_FREESTANDING:
+        until _levels.Len() < MAX_PINS:
+            _levels.Push(0)
+            _modes.Push(0)
+        end
+    end
+    ret
+end
+
+func _ow_crc(data: Vector<int>): int:
+    mut crc := 0
+    each b in data:
+        mut x := b
+        repeat 8:
+            mix := (crc ^ x) & 1
+            crc >>= 1
+            if mix != 0:
+                crc ^= 140
+            end
+            x >>= 1
+        end
+    end
+    ret crc
+end
+
+func _ow_res(): int:
+    if SALAM_FREESTANDING:
+        ret 12
+    else:
+        ret ((_ow_cfg >> 5) & 3) + 9
+    end
+end
+
+func _ow_raw(): int:
+    if SALAM_FREESTANDING:
+        ret 0
+    else:
+        mut r := 0
+        if _ow_milli >= 0:
+            r = (_ow_milli * 16 + 500) / 1000
+        else:
+            r = (_ow_milli * 16 - 500) / 1000
+        end
+        v := r & 65535
+        drop := 12 - _ow_res()
+        ret v & (65535 ^ ((1 << drop) - 1))
+    end
+end
+
+func _ow_settle():
+    if not SALAM_FREESTANDING:
+        if _ow_pending and (_clock as i64) >= _ow_done:
+            _ow_latched = _ow_raw()
+            _ow_pending = false
+        end
+    end
+    ret
+end
+
+func _ow_pad(): Vector<int>:
+    pad := Vector {} as Vector<int>
+    if not SALAM_FREESTANDING:
+        _ow_settle()
+        pad.Push(_ow_latched & 255)
+        pad.Push((_ow_latched >> 8) & 255)
+        pad.Push(_ow_th)
+        pad.Push(_ow_tl)
+        pad.Push(_ow_cfg)
+        pad.Push(255)
+        pad.Push(12)
+        pad.Push(16)
+        pad.Push(_ow_crc(pad))
+    end
+    ret pad
+end
+
+func _ow_convert_us(): int:
+    res := _ow_res()
+    if res == 9:
+        ret 94000
+    else res == 10:
+        ret 188000
+    else res == 11:
+        ret 375000
+    end
+    ret 750000
+end
+
+func _ow_byte(b: int):
+    if not SALAM_FREESTANDING:
+        s := _ow_state
+        if s == 1:
+            if b == 51:
+                _ow_tx = _ow_rom
+                _ow_pos = 0
+                _ow_state = 8
+            else b == 204:
+                _ow_state = 2
+            else b == 85:
+                _ow_rx = 0
+                _ow_state = 6
+            else:
+                _ow_state = 0
+            end
+        else s == 6:
+            if b == _ow_rom.Get(_ow_rx):
+                _ow_rx++
+                if _ow_rx == 8:
+                    _ow_state = 2
+                end
+            else:
+                _ow_state = 0
+            end
+        else s == 2:
+            if b == 68:
+                _ow_settle()
+                _ow_done = (_clock as i64) + _ow_convert_us()
+                _ow_pending = true
+                _ow_state = 7
+            else b == 190:
+                _ow_tx = _ow_pad()
+                _ow_pos = 0
+                _ow_state = 8
+            else b == 78:
+                _ow_rx = 0
+                _ow_state = 5
+            else:
+                _ow_state = 0
+            end
+        else s == 5:
+            if _ow_rx == 0:
+                _ow_th = b
+            else _ow_rx == 1:
+                _ow_tl = b
+            else:
+                _ow_settle()
+                _ow_cfg = b | 31
+            end
+            _ow_rx++
+            if _ow_rx == 3:
+                _ow_state = 0
+            end
+        end
+    end
+    ret
+end
+
+func _ow_edge():
+    if not SALAM_FREESTANDING:
+        low := _modes.Get(_ow_pin) == 1 and _levels.Get(_ow_pin) == 0
+        if low != _ow_low:
+            _ow_low = low
+            now := _clock as i64
+            if low:
+                _ow_fall = now
+                _ow_slot_bit = 1
+                if _ow_state == 8:
+                    i := _ow_pos / 8
+                    if i < _ow_tx.Len():
+                        _ow_slot_bit = (_ow_tx.Get(i) >> (_ow_pos % 8)) & 1
+                    end
+                    _ow_slot_end = now + 60
+                else _ow_state == 7:
+                    _ow_settle()
+                    _ow_slot_bit = _ow_pending ? 0 : 1
+                    _ow_slot_end = now + 60
+                end
+            else:
+                dur := now - _ow_fall
+                if dur >= 480:
+                    _ow_state = 1
+                    _ow_bits = 0
+                    _ow_cur = 0
+                    _ow_pres = now + 30
+                    _ow_pres_end = now + 150
+                else _ow_state == 8:
+                    _ow_pos++
+                    if _ow_pos / 8 >= _ow_tx.Len():
+                        _ow_state = 0
+                    end
+                else _ow_state == 1 or _ow_state == 2 or _ow_state == 5 or _ow_state == 6:
+                    if dur < 30:
+                        _ow_cur |= (1 << _ow_bits)
+                    end
+                    _ow_bits++
+                    if _ow_bits == 8:
+                        b := _ow_cur
+                        _ow_bits = 0
+                        _ow_cur = 0
+                        _ow_byte(b)
+                    end
+                end
+            end
+        end
+    end
+    ret
+end
+
+func _ow_level(): int:
+    if SALAM_FREESTANDING:
+        ret 1
+    else:
+        now := _clock as i64
+        if _ow_low:
+            ret 0
+        end
+        if now >= _ow_pres and now < _ow_pres_end:
+            ret 0
+        end
+        if _ow_slot_bit == 0 and now < _ow_slot_end:
+            ret 0
+        end
+        ret 1
+    end
+end
+
+func _dht_edge():
+    if not SALAM_FREESTANDING:
+        low := _modes.Get(_dht_pin) == 1 and _levels.Get(_dht_pin) == 0
+        if low != _dht_low:
+            _dht_low = low
+            now := _clock as i64
+            if low:
+                _dht_fall = now
+            else:
+                need := _dht_kind == 11 ? 18000 : 800
+                if now - _dht_fall >= need:
+                    t := _dht_temp < 0 ? -_dht_temp : _dht_temp
+                    mut b := Vector {} as Vector<int>
+                    if _dht_kind == 11:
+                        b.Push(_dht_hum / 10)
+                        b.Push(_dht_hum % 10)
+                        b.Push(t / 10)
+                        b.Push((t % 10) | (_dht_temp < 0 ? 128 : 0))
+                    else:
+                        b.Push((_dht_hum >> 8) & 255)
+                        b.Push(_dht_hum & 255)
+                        b.Push(((t >> 8) & 127) | (_dht_temp < 0 ? 128 : 0))
+                        b.Push(t & 255)
+                    end
+                    b.Push((b.Get(0) + b.Get(1) + b.Get(2) + b.Get(3) + (_dht_bad ? 1 : 0)) & 255)
+                    q := Vector {} as Vector<int>
+                    q.Push(160)
+                    q.Push(161)
+                    each v in b:
+                        repeat 8 in i:
+                            q.Push(100)
+                            q.Push(((v >> (7 - i)) & 1) == 1 ? 141 : 55)
+                        end
+                    end
+                    q.Push(100)
+                    _dht_q = q
+                    _dht_pos = 0
+                end
+            end
+        end
+    end
+    ret
+end
+
+func _dht_pulse(level: int, timeout_us: u64): u64:
+    if SALAM_FREESTANDING:
+        ret 0
+    else:
+        until _dht_pos < _dht_q.Len():
+            e := _dht_q.Get(_dht_pos)
+            _dht_pos++
+            if e % 2 == level:
+                w := (e / 2) as u64
+                if w > timeout_us:
+                    ret 0
+                end
+                ret w
+            end
+        end
+        ret 0
+    end
+end
+
+func _wire(pin: int):
+    if not SALAM_FREESTANDING:
+        if pin == _ow_pin:
+            _ow_edge()
+        end
+        if pin == _dht_pin:
+            _dht_edge()
+        end
+    end
+    ret
+end
+
+@en "Simulated"
+@fa "شبیه‌سازی شده"
+pub func Simulated(): bool:
+    if SALAM_FREESTANDING:
+        ret false
+    else:
+        ret true
+    end
+end
+
+@en "GpioMode"
+@fa "حالت پایه"
+pub func GpioMode(pin: int, mode: int):
+    if not _fit(pin):
+        ret
+    end
+    if SALAM_FREESTANDING:
+        salam_rt_gpio_mode(pin, mode)
+    else:
+        _ensure()
+        _modes.Set(pin, mode)
+        if mode == 2:
+            _levels.Set(pin, 1)
+        end
+        _wire(pin)
+    end
+end
+
+@en "GpioWrite"
+@fa "نوشتن پایه"
+pub func GpioWrite(pin: int, level: int):
+    if not _fit(pin):
+        ret
+    end
+    if SALAM_FREESTANDING:
+        salam_rt_gpio_write(pin, level)
+    else:
+        _ensure()
+        _levels.Set(pin, level != 0 ? 1 : 0)
+        _wire(pin)
+    end
+end
+
+@en "GpioRead"
+@fa "خواندن پایه"
+pub func GpioRead(pin: int): int:
+    if not _fit(pin):
+        ret 0
+    end
+    if SALAM_FREESTANDING:
+        ret salam_rt_gpio_read(pin)
+    else:
+        _ensure()
+        if pin == _ow_pin:
+            ret _ow_level()
+        end
+        if _links.Has(pin):
+            ret _levels.Get(_links.Get(pin))
+        end
+        ret _levels.Get(pin)
+    end
+end
+
+@en "Micros"
+@fa "میکروثانیه"
+pub func Micros(): u64:
+    if SALAM_FREESTANDING:
+        ret salam_rt_micros()
+    else:
+        ret _clock + time.MonoMicros() as u64
+    end
+end
+
+@en "DelayUs"
+@fa "تاخیر میکروثانیه"
+pub func DelayUs(us: u64):
+    if SALAM_FREESTANDING:
+        start := salam_rt_micros()
+        until salam_rt_micros() - start < us:
+            continue
+        end
+    else:
+        _clock += us
+    end
+end
+
+@en "PulseIn"
+@fa "عرض پالس"
+pub func PulseIn(pin: int, level: int, timeout_us: u64): u64:
+    if SALAM_FREESTANDING:
+        ret salam_rt_pulse_in(pin, level, timeout_us)
+    else:
+        if pin == _dht_pin:
+            ret _dht_pulse(level, timeout_us)
+        end
+        if not _pulses.Has(pin):
+            ret 0
+        end
+        w := _pulses.Get(pin)
+        if w > timeout_us:
+            ret 0
+        end
+        ret w
+    end
+end
+
+@en "SimSetPulse"
+@fa "تنظیم پالس شبیه‌سازی"
+pub func SimSetPulse(pin: int, width_us: u64):
+    if not SALAM_FREESTANDING:
+        _pulses.Put(pin, width_us)
+    end
+    ret
+end
+
+@en "I2cWrite"
+@fa "نوشتن آی‌دو‌سی"
+pub func I2cWrite(bus: int, addr: int, reg: int, value: int): int:
+    if SALAM_FREESTANDING:
+        ret salam_rt_i2c_write(bus, addr, reg, value)
+    else:
+        _regs.Put(bus * 16777216 + addr * 65536 + reg, value & 255)
+        ret 0
+    end
+end
+
+@en "I2cRead"
+@fa "خواندن آی‌دو‌سی"
+pub func I2cRead(bus: int, addr: int, reg: int): int:
+    if SALAM_FREESTANDING:
+        ret salam_rt_i2c_read(bus, addr, reg)
+    else:
+        key := bus * 16777216 + addr * 65536 + reg
+        if not _regs.Has(key):
+            ret -1
+        end
+        ret _regs.Get(key)
+    end
+end
+
+@en "UartConfig"
+@fa "پیکربندی یوآرت"
+pub func UartConfig(port: int, baud: int):
+    if SALAM_FREESTANDING:
+        salam_rt_uart_config(port, baud)
+    else:
+        _baud = baud
+    end
+end
+
+@en "UartWrite"
+@fa "نوشتن یوآرت"
+pub func UartWrite(port: int, value: int):
+    if SALAM_FREESTANDING:
+        salam_rt_uart_write(port, value)
+    else:
+        _tx.Push(port * 256 + (value & 255))
+    end
+end
+
+@en "UartRead"
+@fa "خواندن یوآرت"
+pub func UartRead(port: int): int:
+    if SALAM_FREESTANDING:
+        ret salam_rt_uart_read(port)
+    else:
+        i := _find(_rx, port)
+        if i < 0:
+            ret -1
+        end
+        ret _rx.RemoveAt(i) & 255
+    end
+end
+
+@en "UartPeek"
+@fa "نگاه یوآرت"
+pub func UartPeek(port: int): bool:
+    if SALAM_FREESTANDING:
+        ret salam_rt_uart_peek(port) != 0
+    else:
+        ret _find(_rx, port) >= 0
+    end
+end
+
+@en "SimInject"
+@fa "تزریق شبیه‌سازی"
+pub func SimInject(port: int, value: int):
+    if not SALAM_FREESTANDING:
+        _rx.Push(port * 256 + (value & 255))
+    end
+    ret
+end
+
+@en "SimTaken"
+@fa "برداشت شبیه‌سازی"
+pub func SimTaken(port: int): int:
+    if SALAM_FREESTANDING:
+        ret -1
+    else:
+        i := _find(_tx, port)
+        if i < 0:
+            ret -1
+        end
+        ret _tx.RemoveAt(i) & 255
+    end
+end
+
+@en "SimSetPin"
+@fa "تنظیم پایه شبیه‌سازی"
+pub func SimSetPin(pin: int, level: int):
+    GpioWrite(pin, level)
+end
+
+@en "SimOneWire"
+@fa "تنظیم یک‌سیم شبیه‌سازی"
+pub func SimOneWire(pin: int, serial: u64):
+    if not SALAM_FREESTANDING:
+        _ensure()
+        _ow_low = false
+        _ow_state = 0
+        _ow_pres_end = 0
+        _ow_slot_end = 0
+        _ow_pending = false
+        _ow_latched = 1360
+        _ow_th = 75
+        _ow_tl = 70
+        _ow_cfg = 127
+        if _fit(pin):
+            _ow_pin = pin
+            rom := Vector {} as Vector<int>
+            rom.Push(40)
+            repeat 6 in i:
+                rom.Push(((serial >> (8 * i) as u64) & 255 as u64) as int)
+            end
+            rom.Push(_ow_crc(rom))
+            _ow_rom = rom
+        else:
+            _ow_pin = -1
+        end
+    end
+    ret
+end
+
+@en "SimTemperature"
+@fa "تنظیم دمای شبیه‌سازی"
+pub func SimTemperature(milli_celsius: int):
+    if not SALAM_FREESTANDING:
+        _ow_settle()
+        _ow_milli = milli_celsius
+    end
+    ret
+end
+
+@en "SimDht"
+@fa "تنظیم دی‌اچ‌تی شبیه‌سازی"
+pub func SimDht(pin: int, kind: int, humidity_tenths: int, temperature_tenths: int):
+    if not SALAM_FREESTANDING:
+        _dht_low = false
+        _dht_q = Vector {} as Vector<int>
+        _dht_pos = 0
+        _dht_bad = false
+        if _fit(pin):
+            _dht_pin = pin
+            _dht_kind = kind
+            _dht_hum = humidity_tenths
+            _dht_temp = temperature_tenths
+        else:
+            _dht_pin = -1
+        end
+    end
+    ret
+end
+
+@en "SimDhtBadChecksum"
+@fa "تنظیم جمع کنترلی بد شبیه‌سازی"
+pub func SimDhtBadChecksum(bad: bool):
+    if not SALAM_FREESTANDING:
+        _dht_bad = bad
+    end
+    ret
+end
+
+@en "SimLink"
+@fa "اتصال شبیه‌سازی"
+pub func SimLink(source: int, reader: int):
+    if not SALAM_FREESTANDING:
+        _ensure()
+        if _fit(reader):
+            if _fit(source):
+                _links.Put(reader, source)
+            else:
+                _links.Remove(reader)
+            end
+        end
+    end
+    ret
+end
+
+@en "WifiCall"
+@fa "فراخوانی وای‌فای"
+pub func WifiCall(op: int, a: int, b: int, c: int): int:
+    if SALAM_FREESTANDING:
+        switch op:
+            0:
+                ret salam_rt_wifi_init()
+            end
+            1:
+                ret salam_rt_wifi_scan()
+            end
+            2:
+                ret salam_rt_wifi_scan_field(a, b, c)
+            end
+            3:
+                ret salam_rt_wifi_disconnect()
+            end
+            4:
+                ret salam_rt_wifi_state()
+            end
+            5:
+                ret salam_rt_wifi_info(a, b)
+            end
+            6:
+                ret salam_rt_wifi_tcp_write(a, b)
+            end
+            7:
+                ret salam_rt_wifi_tcp_flush(a)
+            end
+            8:
+                ret salam_rt_wifi_tcp_read(a, b)
+            end
+            9:
+                ret salam_rt_wifi_tcp_close(a)
+            end
+        end
+        ret -1
+    else:
+        ret -1
+    end
+end
+
+@en "WifiCallStr"
+@fa "فراخوانی متنی وای‌فای"
+pub func WifiCallStr(op: int, s: str, t: str, a: int): int:
+    if SALAM_FREESTANDING:
+        switch op:
+            0:
+                ret salam_rt_wifi_connect(s, t)
+            end
+            1:
+                ret salam_rt_wifi_ap_start(s, t, a)
+            end
+            2:
+                ret salam_rt_wifi_tcp_open(s, a)
+            end
+        end
+        ret -1
+    else:
+        ret -1
+    end
+end
+
+@en "BleCall"
+@fa "فراخوانی بلوتوث"
+pub func BleCall(op: int, a: int, b: int, c: int): int:
+    if SALAM_FREESTANDING:
+        switch op:
+            0:
+                ret salam_rt_ble_advertise(a)
+            end
+            1:
+                ret salam_rt_ble_scan(a)
+            end
+            2:
+                ret salam_rt_ble_scan_field(a, b, c)
+            end
+            3:
+                ret salam_rt_ble_value_clear(a)
+            end
+            4:
+                ret salam_rt_ble_value_push(a, b)
+            end
+            5:
+                ret salam_rt_ble_value_get(a, b)
+            end
+            6:
+                ret salam_rt_ble_notify(a)
+            end
+            7:
+                ret salam_rt_ble_poll()
+            end
+            8:
+                ret salam_rt_ble_event_byte(a)
+            end
+            9:
+                ret salam_rt_ble_disconnect()
+            end
+            10:
+                ret salam_rt_ble_read_byte(a)
+            end
+            11:
+                ret salam_rt_ble_tx_clear()
+            end
+            12:
+                ret salam_rt_ble_tx_push(a)
+            end
+            13:
+                ret salam_rt_ble_event_pop()
+            end
+            14:
+                ret salam_rt_ble_connected()
+            end
+        end
+        ret -1
+    else:
+        ret -1
+    end
+end
+
+@en "BleCallStr"
+@fa "فراخوانی متنی بلوتوث"
+pub func BleCallStr(op: int, s: str, a: int, b: int): int:
+    if SALAM_FREESTANDING:
+        switch op:
+            0:
+                ret salam_rt_ble_init(s)
+            end
+            1:
+                ret salam_rt_ble_service(s)
+            end
+            2:
+                ret salam_rt_ble_characteristic(a, s, b)
+            end
+            3:
+                ret salam_rt_ble_connect(s)
+            end
+            4:
+                ret salam_rt_ble_read(s)
+            end
+            5:
+                ret salam_rt_ble_write(s)
+            end
+        end
+        ret -1
+    else:
+        ret -1
+    end
+end

@@ -5,6 +5,7 @@ import encoding.value
 import encoding
 import conv
 import str
+import mem
 
 @en "JSONOptions"
 @fa "گزینه‌های جیسون"
@@ -124,7 +125,9 @@ func _pval_d_n(s: str, n: int, i: int, endpos &: int, err &: Error, depth: int):
         until true:
             q = _skip_ws_n(s, n, q)
             if q >= n or _ub(bp, q) != 34:
-                err = q >= n ? Error.At(ErrorKind.UnexpectedEnd, "unexpected end of input", q) : Error.At(ErrorKind.Syntax, "expected object key", q)
+                err = q >= n ? Error.At(
+                    ErrorKind.UnexpectedEnd, "unexpected end of input", q
+                ) : Error.At(ErrorKind.Syntax, "expected object key", q)
                 endpos = q
                 ret out
             end
@@ -133,7 +136,9 @@ func _pval_d_n(s: str, n: int, i: int, endpos &: int, err &: Error, depth: int):
             if err.message != "": endpos = kend ret out end
             q = _skip_ws_n(s, n, kend)
             if q >= n or _ub(bp, q) != 58:
-                err = q >= n ? Error.At(ErrorKind.UnexpectedEnd, "unexpected end of input", q) : Error.At(ErrorKind.Syntax, "expected ':'", q)
+                err = q >= n ? Error.At(
+                    ErrorKind.UnexpectedEnd, "unexpected end of input", q
+                ) : Error.At(ErrorKind.Syntax, "expected ':'", q)
                 endpos = q
                 ret out
             end
@@ -150,7 +155,9 @@ func _pval_d_n(s: str, n: int, i: int, endpos &: int, err &: Error, depth: int):
                 endpos = q + 1
                 ret out
             end
-            err = q >= n ? Error.At(ErrorKind.UnexpectedEnd, "unexpected end of input", q) : Error.At(ErrorKind.Syntax, "expected ',' or '}'", q)
+            err = q >= n ? Error.At(
+                ErrorKind.UnexpectedEnd, "unexpected end of input", q
+            ) : Error.At(ErrorKind.Syntax, "expected ',' or '}'", q)
             endpos = q
             ret out
         end
@@ -176,7 +183,9 @@ func _pval_d_n(s: str, n: int, i: int, endpos &: int, err &: Error, depth: int):
                 endpos = q + 1
                 ret out
             end
-            err = q >= n ? Error.At(ErrorKind.UnexpectedEnd, "unexpected end of input", q) : Error.At(ErrorKind.Syntax, "expected ',' or ']'", q)
+            err = q >= n ? Error.At(
+                ErrorKind.UnexpectedEnd, "unexpected end of input", q
+            ) : Error.At(ErrorKind.Syntax, "expected ',' or ']'", q)
             endpos = q
             ret out
         end
@@ -201,15 +210,21 @@ func _pval_d_n(s: str, n: int, i: int, endpos &: int, err &: Error, depth: int):
     end
     numtext := __jdslice(s, p0, ep)
     endpos = ep
-    if str.Contains(numtext, ".") or str.Contains(numtext, "e") or str.Contains(numtext, "E"):
-        ret value.ValueFloat(numtext.to_float())
-    end
     mut fits := true
-    v := _parse_i64(numtext, fits)
-    if not fits:
-        ret value.ValueFloat(numtext.to_float())
+    mut v := 0 as i64
+    if str.Contains(numtext, ".") or str.Contains(numtext, "e") or str.Contains(numtext, "E"):
+        fits = false
+    else:
+        v = _parse_i64(numtext, fits)
     end
-    ret value.ValueInt(v)
+    if fits: ret value.ValueInt(v) end
+    f := numtext.ToFloat()
+    if f != 0.0 and f / 2.0 == f:
+        err = Error.At(ErrorKind.OutOfRange, "number does not fit in a 64-bit float", p0)
+        endpos = p0
+        ret value.ValueNull()
+    end
+    ret value.ValueFloat(f)
 end
 
 func _parse_i64(text: str, fits &: bool): i64:
@@ -227,7 +242,7 @@ func _parse_i64(text: str, fits &: bool): i64:
     end
     mut acc := 0 as u64
     until i < n:
-        d := (str.ByteSub(text, i, 1).to_int()) as u64
+        d := (str.ByteSub(text, i, 1).ToInt()) as u64
         if acc > (limit - d) / 10:
             fits = false
             ret 0
@@ -242,32 +257,39 @@ func _parse_i64(text: str, fits &: bool): i64:
 end
 
 func _sort_keys(keys &: Vector<str>):
-    n := keys.len()
+    n := keys.Len()
     mut i := 1
     until i < n:
         mut j := i
         until j > 0:
-            a := keys.get(j - 1)
-            b := keys.get(j)
+            a := keys.Get(j - 1)
+            b := keys.Get(j)
             if a <= b: break end
-            keys.set(j - 1, b)
-            keys.set(j, a)
+            keys.Set(j - 1, b)
+            keys.Set(j, a)
             j--
         end
         i++
     end
 end
 
+func _free_parts(parts &: Vector<str>):
+    repeat parts.Len() in i:
+        mem.Free(parts.Get(i) as void*)
+    end
+    parts.Free()
+end
+
 func _encode_value(v: value.Value, opts: JSONOptions): str:
-    if value.IsNull(v): ret "null" end
+    if value.IsNull(v): ret str.Clone("null") end
     if value.IsBool(v):
-        if value.AsBool(v): ret "true" end
-        ret "false"
+        if value.AsBool(v): ret str.Clone("true") end
+        ret str.Clone("false")
     end
     if value.IsInt(v): ret conv.FormatInt(value.AsInt(v)) end
     if value.IsFloat(v):
         if SALAM_KERNEL:
-            ret "null"
+            ret str.Clone("null")
         else:
             ret conv.FormatFloat(value.AsFloat(v))
         end
@@ -284,54 +306,68 @@ func _encode_value(v: value.Value, opts: JSONOptions): str:
         data := encoding.Base64EncodeBytes(b.data, b.len)
         compress.BufFree(b)
         mut parts := Vector {} as Vector<str>
-        parts.push(MemberInt("$ext_type", value.ExtType(v) as i64))
-        parts.push(Member("$ext_data", data))
-        ret Object(parts)
+        parts.Push(
+            MemberInt("$ext_type", value.ExtType(v) as i64)
+        )
+        parts.Push(Member("$ext_data", data))
+        mem.Free(data as void*)
+        out := Object(parts)
+        _free_parts(parts)
+        ret out
     end
     if value.IsArray(v):
         mut parts := Vector {} as Vector<str>
         mut i := 0
         n := value.ArrayLen(v)
         until i < n:
-            parts.push(_encode_value(value.ArrayGet(v, i), opts))
+            parts.Push(_encode_value(value.ArrayGet(v, i), opts))
             i++
         end
-        ret Array(parts)
+        out := Array(parts)
+        _free_parts(parts)
+        ret out
     end
     if value.IsObject(v):
         mut keys := value.ObjectKeys(v)
         if opts.sort_keys: _sort_keys(keys) end
         mut parts := Vector {} as Vector<str>
         mut i := 0
-        until i < keys.len():
-            k := keys.get(i)
+        until i < keys.Len():
+            k := keys.Get(i)
             fv := value.ObjectGet(v, k)
             if opts.ignore_null and value.IsNull(fv):
                 i++
                 continue
             end
-            parts.push(MemberRaw(k, _encode_value(fv, opts)))
+            raw := _encode_value(fv, opts)
+            parts.Push(MemberRaw(k, raw))
+            mem.Free(raw as void*)
             i++
         end
-        ret Object(parts)
+        keys.Free()
+        out := Object(parts)
+        _free_parts(parts)
+        ret out
     end
-    ret "null"
+    ret str.Clone("null")
 end
 
 @en "Decode"
 @fa "کدگشایی"
-pub func Decode(text: str): value.Value throws:
+pub func Decode(text: str): value.Value throw:
     mut err := Error {}
     mut endpos := 0
     v := _pval(text, 0, endpos, err)
     if err.message == "":
         p := _skip_ws(text, endpos)
         if p < str.ByteLen(text):
-            err = Error.At(ErrorKind.Syntax, "trailing data after JSON value", p).with_code("json.trailing_data")
+            err = Error.At(
+                ErrorKind.Syntax, "trailing data after JSON value", p
+            ).WithCode("json.trailing_data")
         end
     end
     if err.message != "":
-        throw err.locate(text).wrap("json")
+        throw err.Locate(text).Wrap("json")
     end
     ret v
 end
@@ -340,7 +376,11 @@ end
 @fa "کدگذاری"
 pub func Encode(v: value.Value, opts: JSONOptions): str:
     text := _encode_value(v, opts)
-    if opts.indent != "": ret IndentWith(text, opts.indent) end
+    if opts.indent != "":
+        out := IndentWith(text, opts.indent)
+        mem.Free(text as void*)
+        ret out
+    end
     ret text
 end
 

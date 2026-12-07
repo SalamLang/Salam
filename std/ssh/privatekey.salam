@@ -1,12 +1,11 @@
 /*
- * Salam Programming Language (2024-2026)
+ * Salam Programming Language (2018-2026)
  *
  *   +-------------------+
  *   |     S A L A M     |
  *   +-------------------+
  *
  * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
- * Born from a decade of language design experience (since 2018)
  *
  * Repository: https://github.com/SalamLang/Salam
  *
@@ -14,6 +13,7 @@
 
 package ssh
 
+import mem
 import str
 import io
 import os
@@ -28,6 +28,9 @@ struct Identity:
     pub e: Buf = Buf {}
     pub d: Buf = Buf {}
     pub phi: Buf = Buf {}
+    pub ed: bool = false
+    pub ed_seed: Buf = Buf {}
+    pub ed_pub: Buf = Buf {}
 end
 
 func _identity_bad(): Identity:
@@ -37,13 +40,16 @@ end
 func _identity_free(k &: Identity):
     WipeBuf(k.d)
     WipeBuf(k.phi)
+    WipeBuf(k.ed_seed)
+    FreeBuf(k.ed_pub)
     FreeBuf(k.n)
     FreeBuf(k.e)
     k.ok = false
 end
 
 func _load_pem(pem: str): Identity:
-    tk := tls.ParsePrivateKeyPEM(pem)
+    mut tk := tls.ParsePrivateKeyPEM(pem)
+    defer tls.FreePrivateKey(tk)
     if not tk.ok or tk.rsa_n.len == 0:
         ret _identity_bad()
     end
@@ -87,12 +93,38 @@ func _phi_from_pq(p: Buf, q: Buf): Buf:
     ret out
 end
 
+func _parse_openssh_ed25519(pr &: Reader): Identity:
+    pubv := RGetStringView(pr)
+    privv := RGetStringView(pr)
+    if pr.bad or pubv.len != 32 or privv.len != 64:
+        ret _identity_bad()
+    end
+    mut id := Identity {}
+    id.ed = true
+    id.ed_seed = NewBuf(32)
+    BufPutBytes(id.ed_seed, privv.p, 32)
+    id.ed_pub = NewBuf(32)
+    BufPutZeros(id.ed_pub, 32)
+    tls.Ed25519PublicKey(id.ed_seed.p, id.ed_pub.p)
+    stored := (privv.p as i64 + 32) as void*
+    id.ok = ConstantTimeEqual(
+        id.ed_pub.p, pubv.p, 32
+    ) and ConstantTimeEqual(id.ed_pub.p, stored, 32)
+    if not id.ok:
+        _identity_free(id)
+        ret _identity_bad()
+    end
+    ret id
+end
+
 func _parse_openssh_body(r &: Reader): Identity:
-    mut magic := NewBuf(_OPENSSH_MAGIC.len() + 1)
-    repeat _OPENSSH_MAGIC.len() + 1:
+    mut magic := NewBuf(_OPENSSH_MAGIC.Len() + 1)
+    repeat _OPENSSH_MAGIC.Len() + 1:
         BufPutByte(magic, RGetByte(r))
     end
-    magic_ok := not r.bad and ConstantTimeEqual(magic.p, _OPENSSH_MAGIC as void*, _OPENSSH_MAGIC.len())
+    magic_ok := not r.bad and ConstantTimeEqual(
+        magic.p, _OPENSSH_MAGIC as void*, _OPENSSH_MAGIC.Len()
+    )
     FreeBuf(magic)
     if not magic_ok:
         ret _identity_bad()
@@ -102,7 +134,10 @@ func _parse_openssh_body(r &: Reader): Identity:
     _kdfname := RGetStringAsStr(r)
     _kdfopts := RGetStringView(r)
     nkeys := RGetUint32(r) as int
-    if r.bad or nkeys != 1 or not str.Equals(_ciphername, "none"):
+    plain := str.Equals(_ciphername, "none")
+    _free_name_list(_ciphername)
+    _free_name_list(_kdfname)
+    if r.bad or nkeys != 1 or not plain:
         ret _identity_bad()
     end
     _pubblob := RGetStringView(r)
@@ -118,7 +153,13 @@ func _parse_openssh_body(r &: Reader): Identity:
         ret _identity_bad()
     end
     keytype := RGetStringAsStr(pr)
-    if not str.Equals(keytype, "ssh-rsa"):
+    ed := str.Equals(keytype, "ssh-ed25519")
+    rsa := str.Equals(keytype, "ssh-rsa")
+    _free_name_list(keytype)
+    if ed:
+        ret _parse_openssh_ed25519(pr)
+    end
+    if not rsa:
         ret _identity_bad()
     end
     mut n := RGetMpintCopy(pr)
@@ -156,17 +197,17 @@ end
 func _load_openssh(pem: str): Identity:
     begintag := "-----BEGIN OPENSSH PRIVATE KEY-----"
     endtag := "-----END OPENSSH PRIVATE KEY-----"
-    b := pem.find(begintag)
+    b := pem.Find(begintag)
     if b < 0:
         ret _identity_bad()
     end
-    bodystart := b + begintag.len()
+    bodystart := b + begintag.Len()
     e := str.IndexFrom(pem, endtag, bodystart)
     if e < 0:
         ret _identity_bad()
     end
-    b64 := pem.substr(bodystart, e - bodystart)
-    room := b64.len() / 4 * 3 + 8
+    b64 := pem.Substr(bodystart, e - bodystart)
+    room := b64.Len() / 4 * 3 + 8
     mut der := NewBuf(room)
     BufPutZeros(der, room)
     mut good := false
@@ -177,6 +218,7 @@ func _load_openssh(pem: str): Identity:
     catch:
         good = false
     end
+    mem.Free(b64 as void*)
     if not good or got <= 0:
         FreeBuf(der)
         ret _identity_bad()
@@ -199,5 +241,7 @@ func _load_identity_file(path: str): Identity:
         ret _identity_bad()
     end
     pem := io.ReadFile(path)
-    ret _load_identity_pem(pem)
+    id := _load_identity_pem(pem)
+    if pem.Len() > 0: mem.Free(pem as void*) end
+    ret id
 end

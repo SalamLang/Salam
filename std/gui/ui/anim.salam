@@ -1,0 +1,207 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package ui
+
+import str
+import mem
+import gui.reactive
+import gui.style
+
+func _transition_for(s &: style.Style, prop: int, out &: style.Transition): bool:
+    if s.transition.Len() == 0:
+        ret false
+    end
+    if s.transition_props.Len() == 0:
+        out = s.transition[0]
+        ret true
+    end
+    repeat s.transition_props.Len() in i:
+        if s.transition_props[i] == prop and i < s.transition.Len():
+            out = s.transition[i]
+            ret true
+        end
+    end
+    ret false
+end
+
+func _now(): i64:
+    ret reactive.Now()
+end
+
+func _anim_index(node: int, prop: int): int:
+    repeat _e.anims.Len() in i:
+        a := _e.anims[i]
+        if a.node == node and a.prop == prop and not a.done:
+            ret i
+        end
+    end
+    ret -1
+end
+
+func _anim_progress(a: _Anim): f64:
+    el := (_now() - a.start) as f64 - a.delay
+    if el <= 0.0:
+        ret 0.0
+    end
+    if a.duration <= 0.0 or el >= a.duration:
+        ret 1.0
+    end
+    ret style.EaseAt(a.ease, el / a.duration)
+end
+
+func _anim_finish(k: int):
+    mut a := _e.anims.Ref(k)
+    a.done = true
+end
+
+func _free_value(v &: style.Value):
+    v.items.Free()
+    v.starts.Free()
+end
+
+func _free_owned(v &: style.Value):
+    each x in v.items:
+        if x.kind == style.ITEM_PAINT:
+            mut st := x.paint.stops
+            st.Free()
+            if x.paint.path.Len() > 0:
+                mem.Free(x.paint.path as void*)
+            end
+        end
+    end
+    _free_value(v)
+end
+
+func _clone_owned(v: style.Value): style.Value:
+    mut out := style.Value {}
+    each x in v.items:
+        mut y := x
+        if x.kind == style.ITEM_PAINT:
+            y.paint.stops = Vector {} as Vector<style.Stop>
+            each st in x.paint.stops:
+                y.paint.stops.Push(st)
+            end
+            if x.paint.path.Len() > 0:
+                y.paint.path = str.Clone(x.paint.path)
+            end
+        end
+        out.items.Push(y)
+    end
+    each g in v.starts:
+        out.starts.Push(g)
+    end
+    ret out
+end
+
+noinline func _style_copy(s &: style.Style): style.Style:
+    ret s
+end
+
+noinline func _prop_of(s &: style.Style, prop: int): style.Value:
+    ret style.Get(_style_copy(s), prop)
+end
+
+func _anim_start(node: int, old &: style.Style, target &: style.Style):
+    repeat style.PROP_COUNT in prop:
+        if not style.Animatable(prop):
+            continue
+        end
+        mut tr := style.Transition {}
+        if not _transition_for(target, prop, tr) or tr.duration <= 0.0:
+            continue
+        end
+        mut ov0 := _prop_of(old, prop)
+        mut nv0 := _prop_of(target, prop)
+        mut ov := _clone_owned(ov0)
+        mut nv := _clone_owned(nv0)
+        _free_value(ov0)
+        _free_value(nv0)
+        before := style.Format(prop, ov)
+        after := style.Format(prop, nv)
+        unchanged := before == after
+        _sfree(before)
+        _sfree(after)
+        if unchanged:
+            _free_owned(ov)
+            _free_owned(nv)
+            continue
+        end
+        k := _anim_index(node, prop)
+        mut from := ov
+        if k >= 0:
+            a := _e.anims[k]
+            t := _anim_progress(a)
+            _free_owned(from)
+            from = style.Lerp(prop, a.from, a.to, t)
+            _anim_finish(k)
+        end
+        _e.anims.Push(_Anim {
+            node = node,
+            uid = _e.ctl[node].uid,
+            prop = prop,
+            start = _now(),
+            duration = tr.duration,
+            delay = tr.delay,
+            ease = tr.easing,
+            from = from,
+            to = nv
+        })
+    end
+end
+
+func _anim_apply(node: int, s &: style.Style):
+    if _e.anims.Len() == 0:
+        ret
+    end
+    repeat _e.anims.Len() in i:
+        a := _e.anims[i]
+        if a.node != node or a.done:
+            continue
+        end
+        t := _anim_progress(a)
+        if t >= 1.0:
+            continue
+        end
+        mut v := style.Lerp(a.prop, a.from, a.to, t)
+        style.Set(s, a.prop, v)
+        _adopt_frame(s, a.prop)
+        _free_value(v)
+    end
+end
+
+func _anims_running(): bool:
+    mut any := false
+    repeat _e.anims.Len() in i:
+        a := _e.anims[i]
+        if not a.done:
+            if (_now() - a.start) as f64 >= a.delay + a.duration:
+                mut ak := _e.anims.Ref(i)
+                ak.done = true
+                _damage_node(a.node)
+            else:
+                any = true
+                _damage_node(a.node)
+            end
+        end
+    end
+    if not any and _e.anims.Len() > 0:
+        repeat _e.anims.Len() in i:
+            mut done := _e.anims.Ref(i)
+            _free_owned(done.from)
+            _free_owned(done.to)
+        end
+        _e.anims.Clear()
+    end
+    ret any
+end

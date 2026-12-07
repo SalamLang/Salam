@@ -27,7 +27,9 @@ so that a native build needs no tool beyond `salam` itself.
   client, a GUI toolkit) keeps using the system linker. The driver decides per
   build (see "Driver integration"). Both are supported now: see phase 2 for
   programs that use a `.so` and "Shared libraries" for building one.
-- Linker scripts, versioned symbols, symbol interposition, `--wrap`.
+- General linker scripts, versioned symbols, symbol interposition, `--wrap`.
+  A small subset of linker scripts is supported for freestanding programs: see
+  "Freestanding programs".
 - Debug information was left out of the first phase. It is supported now:
   see "Debug sections" under Writing.
 
@@ -276,6 +278,16 @@ the in-memory object hand-off:
 | `nl_icf.salam` | identical code folding |
 | `nl_api.salam` | `Link(inputs, options) -> result` with diagnostics |
 
+A large file is split into a main file, which keeps its constants, types and
+entry point, plus part files named after it:
+
+| Main file         | Parts (`<main>_<part>.salam`)                                                                                                                                                                                            |
+| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `nl_dynout.salam` | `_needs` what a symbol needs, `_tables` table helpers, `_scan` relocation scan, `_place` section placement, `_apply` relocations and PLT, `_write` table writers                                                         |
+| `nl_pe.salam`     | `_items` section items, `_layout` classification and placement, `_reloc` relocations, `_write` image writer                                                                                                              |
+| `nl_pdb.salam`    | `_util` streams and strings, `_module` module streams, `_msf` symbol index and MSF container, `_types` type streams, `_dbi` info, publics and DBI                                                                        |
+| `nl_macho.salam`  | `_input` object reader, `_scan` section classes and relocation scan, `_dylib` dylibs and `.tbd`, `_reloc` stubs, GOT and relocations, `_dyld` rebase and bind opcodes, `_cmds` load commands, `_write` executable writer |
+
 ## Testing
 
 - **Differential**: build every test of the suite with `--backend=native`
@@ -487,8 +499,21 @@ handles `.rsrc` itself.
 `--subsystem=windows` sets `IMAGE_SUBSYSTEM_WINDOWS_GUI` and makes
 `WinMainCRTStartup` (`_WinMainCRTStartup` on i386) the entry point. mingw's
 `crt2.o` defines it next to `mainCRTStartup`; it marks the program as a GUI
-one for the runtime's error reporting and then calls `main` as usual. With
-the system linker the driver passes `-mwindows`.
+one for the runtime's error reporting and then calls `main` as usual. The
+in-process LLD gets `--subsystem windows`, a mingw `gcc` or `clang`
+`-mwindows`, and `tcc` `-Wl,-subsystem=windows`.
+
+### Which programs are GUI programs
+
+`--subsystem` and `[windows].subsystem` apply to every MinGW (`*-gnu`) link
+path and always win. They have no effect when `clang` links an `*-msvc` triple,
+since `-mwindows` is a MinGW option. Without them, a Windows executable gets the
+GUI subsystem when it is built for the native UI (`--ui=native`, or
+`--platform=windows` in a UI project) and has a `page:` block. Everything else
+stays a console program,
+including one that imports `gui.window` or the tray directly and has no
+`page:` block. `salam run` also builds a console program unless the option or
+the project setting says otherwise, so the output stays in the terminal.
 
 `tools/bash/native-windows-gui-check.sh` builds a program with all four
 options and as a project with a `[windows]` table, checks the header and
@@ -542,6 +567,117 @@ linked by mingw `gcc`, from a Salam program linked by the built-in linker,
 and as a second, rebased copy loaded with `LoadLibrary`. ARM64 DLLs are
 checked with `llvm-readobj`.
 
+## Freestanding programs
+
+`salam build kernel.salam --backend=native --target=i686-unknown-none
+--entry=_start --linker-script=linker.ld --link-object=boot.o` links a
+program that owns the machine: a static `ET_EXEC` with no libc, no CRT
+files, no dynamic sections and no interpreter. It works for the `x86_64`,
+`i686`, `aarch64` and `riscv64` `*-none` targets. Without `--backend=native`
+the driver keeps choosing LLVM for these targets, and `--backend=native` with
+any other freestanding triple (`*-uefi`, `*-salamos*`) is an error.
+
+The inputs are the program object, the objects given with `--link-object`, and
+the bare-metal runtime (`std/baremetal/runtime.c`, compiled with clang exactly
+as for the LLVM path unless `--no-freestanding-runtime` is given). The
+built-in linker does not link `libc`, `-lm` or `libgcc`.
+
+Options:
+
+| Option | Effect |
+| --- | --- |
+| `--entry=SYMBOL` | Entry symbol. It beats `ENTRY()` in the script. Default `_start` |
+| `--linker-script=FILE` | The linker script subset below |
+| `--image-base=ADDRESS` | Initial location counter, used when the script does not set one. Default `0x100000` on x86, `0x40000000` on aarch64, `0x80000000` on riscv64 |
+| `--link-object=FILE` | Extra object, repeatable |
+
+Without `--linker-script` the linker uses a built-in script: `.text`
+(`.text.boot` first), `.rodata` (with `.srodata`), `.data` (with `.sdata`),
+`.bss` (with `.sbss` and common symbols), and `/DISCARD/` for `.comment`,
+`.note*`, `.eh_frame*` and the architecture attribute sections. It provides
+`__bss_start`, `__bss_end`, `_end` and, for riscv, `__global_pointer$`.
+
+### The linker script subset
+
+Supported:
+
+- `ENTRY(symbol)`. `OUTPUT_FORMAT` and `OUTPUT_ARCH` are read and ignored.
+- `MEMORY { name (attrs) : ORIGIN = expression, LENGTH = expression ... }`.
+  An output section followed by `> name` is placed at the next free address
+  of that region, and it is an error when it runs past the end. `ORIGIN(name)`
+  and `LENGTH(name)` work in expressions.
+- `ASSERT(expression, "message")` at the top level or in `SECTIONS`, checked
+  where it appears; a zero result stops the link with the message.
+- `SECTIONS { ... }` with these statements:
+  - `. = expression;` anywhere (the location counter can only move forward);
+  - `symbol = expression;` and `PROVIDE(symbol = expression);` (also
+    `PROVIDE_HIDDEN`). `PROVIDE` defines the symbol only when something
+    refers to it. A plain assignment to a symbol an object already defines is
+    an error;
+  - output sections `name [(NOLOAD)] : [ALIGN(expression)] { ... }` and
+    `/DISCARD/ : { ... }`;
+  - inside an output section: `*(pattern ...)`, `KEEP(*(pattern ...))`,
+    `*(COMMON)`, `. = expression;`, `symbol = expression;` and `PROVIDE`.
+- Patterns use `*` and `?`. The file part must be `*`.
+- Expressions: numbers (decimal, `0x` hex, `K` and `M` suffixes), `.`,
+  symbols assigned earlier in the script, `ALIGN(x)` (aligns `.`),
+  `ALIGN(x, y)`, parentheses, unary minus, `+ - * / % & |` and the
+  comparisons `< <= > >= == !=` (true is 1).
+- `/* */` comments.
+
+An input section goes to the first statement whose pattern matches it, in
+script order, `/DISCARD/` included. Inputs in one statement keep the order of
+the object files on the link line: the program object, then `--link-object`
+files in order, then the runtime.
+
+Everything else is an error that names the construct, with the script file and
+line: `PHDRS`, `INCLUDE`, `AT(...)`, section
+address expressions, `SORT*`, `EXCLUDE_FILE`, `BYTE`/`SHORT`/`LONG`/`QUAD`,
+`FILL`, `SIZEOF`, `ADDR`, filename patterns other than `*`, `[` in a pattern,
+and symbols from objects inside an expression. A live section that no pattern
+matches is an error that names the section and its object.
+
+### Freestanding layout
+
+Like `ld.lld`, the linker keeps an output section's address at the
+location counter, rounded up to the largest input alignment. It writes one
+`PT_LOAD` for each run of output sections with the same permissions, with
+`p_offset` congruent to `p_vaddr` modulo the page size (4 KiB, 64 KiB on
+aarch64), so a script that starts at 1 MiB puts the first section at file
+offset `0x1000`, inside the first 8 KiB that Multiboot needs. A
+`NOLOAD` section, or one that holds only `.bss`-style input, is `SHT_NOBITS`;
+it is an error to put initialized data in a `NOLOAD` section. No
+`PT_GNU_STACK` or `PT_GNU_RELRO` is written. The output has section headers
+for the output sections, a `.symtab` and a `.strtab`. Symbols assigned by the
+script are written as absolute symbols.
+
+### Differences from `ld.lld`
+
+- Sections are collected from the entry symbol and from `KEEP`: an input
+  section that nothing reaches is dropped, as with `--gc-sections`. `lld`
+  without `--gc-sections` keeps everything. List a section in `KEEP` (or
+  refer to it) to keep it.
+- Thread-local sections, global offset tables (so position-independent
+  code), range-extension thunks and `.eh_frame_hdr` are not supported in this
+  mode. TLS and GOT references are errors.
+- The built-in linker does not relax riscv64 code, so `.text` is larger than
+  `lld`'s unless `lld` runs with `--no-relax`.
+- String-merge sections (`SHF_MERGE`) are deduplicated, so `.rodata` can be
+  smaller than the `lld` output.
+- Debug sections are not copied.
+
+### Testing freestanding links
+
+`tools/bash/native-freestanding-check.sh <salam>` builds the i686 kernel in
+`tests/kernel` with `--backend=native` and with `--backend=llvm`, boots both
+in `qemu-system-x86_64` and compares the output, then compares section
+layout against the `ld.lld` link of the same objects. For x86_64,
+aarch64 and riscv64 there is no emulator in the check: it builds with a small
+boot stub, compares the layout with `ld.lld` (riscv64 against `--no-relax`),
+and compares every branch and call target (as function plus offset) with the
+`lld` result. Data references (`auipc`/`addi`, `adrp`/`add`, RIP-relative) are
+not compared, and no x86_64, aarch64 or riscv64 image is executed.
+
 ## Later phases
 
 1. **Dynamic ELF against glibc**: see phase 2 above.
@@ -573,10 +709,15 @@ reads whatever the LLVM backend produces, so `--linker=builtin` works with
 | `i686-linux-musl` | static ELF32 | bundled musl |
 | `aarch64-linux-musl` | static ELF64 | bundled musl |
 | `arm-linux-musleabihf` | static ELF32 | bundled musl |
+| `aarch64-linux-android<api>`, `x86_64-linux-android<api>` | dynamic ELF64 PIE, `/system/bin/linker64` | Android NDK stubs (see below) |
+| `armv7-linux-androideabi<api>`, `i686-linux-android<api>` | dynamic ELF32 PIE, `/system/bin/linker` | Android NDK stubs (see below) |
 | `x86_64-w64-windows-gnu` | PE32+ | mingw-w64 |
 | `i686-w64-windows-gnu` | PE32 | mingw-w64 |
 | `aarch64-w64-windows-gnu` | PE32+ (ARM64) | llvm-mingw (UCRT) |
 | `x86_64-apple-macos`, `arm64-apple-macos` | Mach-O PIE, ad-hoc signed | `libSystem` |
+| `x86_64-unknown-freebsd`, `aarch64-unknown-freebsd` | dynamic ELF64 PIE, `EI_OSABI` FreeBSD | FreeBSD base `libc.so.7` (sysroot) |
+| `x86_64-unknown-openbsd`, `aarch64-unknown-openbsd` | dynamic ELF64 PIE, `EI_OSABI` OpenBSD | OpenBSD base `libc.so.<major>.<minor>` (sysroot) |
+| `x86_64-unknown-netbsd` | dynamic ELF64 PIE, `EI_OSABI` NetBSD | NetBSD base `libc.so.12` (sysroot) |
 
 Dynamic links work for every Linux target. x86-64 and AArch64 code is
 position-independent, so those are PIEs; the native backend's i686, ARM and
@@ -625,6 +766,59 @@ no static archive but a `.so` exists and the musl sysroot has `libc.so` and
 way, against musl's `libc.so` with `/lib/ld-musl-<arch>.so.1` as the
 interpreter (`i386` and `armhf` for i686 and ARM).
 `tools/bash/native-musl-dyn-check.sh` checks it.
+
+FreeBSD targets (`x86_64-unknown-freebsd` and `aarch64-unknown-freebsd`) link dynamically against the
+base system's own libraries, so they need a FreeBSD sysroot: an unpacked
+`base.txz`, given with `--sysroot`, `SALAM_FREEBSD_SYSROOT`, or a
+`<arch>-freebsd_<id>` directory under the sysroot cache. The driver links
+`usr/lib/Scrt1.o` (the PIE start file; `crt1.o` holds an absolute
+relocation inside `_start`), `crti.o`, `crtbeginS.o`, the program,
+`lib/libthr.so.3`, `lib/libm.so.5`, `lib/libc.so.7`, `libc_nonshared.a`,
+`libgcc.a`, `crtendS.o` and `crtn.o`. `usr/lib/libc.so` is a linker script
+(`GROUP ( /lib/libc.so.7 ... )`), which the linker does not read, so the
+driver names the real library. The ELF header carries `EI_OSABI` 9
+(`ELFOSABI_FREEBSD`), `PT_INTERP` is `/libexec/ld-elf.so.1`, and the
+symbols `environ` and `__progname`, which `libc.so.7` imports from the
+executable, are exported in `.dynsym` (`AddExport`). FreeBSD's symbol
+versions (`FBSD_1.0` and so on) go through the same `DT_VERNEED` path as
+glibc's. There is no static FreeBSD link. A missing sysroot is an error;
+the build does not fall back to the host's linker.
+
+The OpenBSD targets (`x86_64-unknown-openbsd` and `aarch64-unknown-openbsd`) are dynamic only, because OpenBSD
+accepts system calls only from `libc.so`. It needs an OpenBSD sysroot: the
+`usr/lib` and `usr/libexec` files of `base<NN>.tgz`, given with `--sysroot`,
+`SALAM_OPENBSD_SYSROOT`, or an `<arch>-openbsd_<id>` directory under the
+sysroot cache. The driver links `crt0.o`, `crtbegin.o`, the program, the
+versioned `libpthread`, `libm` and `libc` (OpenBSD names them
+`libc.so.104.0` and so on, with no unversioned symlink, so the driver
+globs `usr/lib/<name>.so.*`), `libcompiler_rt.a` and `crtend.o`. The ELF header
+carries `EI_OSABI` 12, `PT_INTERP` is `/usr/libexec/ld.so`, and the file gets
+the `.note.openbsd.ident` note in a `PT_NOTE` (OpenBSD identifies its native
+binaries by it) plus an empty `PT_OPENBSD_NOBTCFI` header, which opts the
+program out of indirect-branch tracking because the native backend does not
+emit `endbr64` landing pads. OpenBSD's `crtbegin.o` walks `__CTOR_LIST__`
+(`-1`, entries, `0`), so the linker keeps `.ctors` and `.dtors` input
+sections in their own contiguous output sections (`KeepCtors`), and it pads
+`RELRO` to a page boundary (`SetRelroPad`) because `ld.so` makes the whole
+relocation-read-only page read-only. `PT_OPENBSD_RANDOMIZE` is not written, so
+the retguard cookies in the start files stay zero, which still passes their
+check.
+
+The NetBSD target (`x86_64-unknown-netbsd`) is dynamic only and needs a NetBSD
+sysroot: `lib`, `usr/lib` and `libexec/ld.elf_so` from `base.tar.xz`, plus the start
+files and `libgcc.a` that NetBSD ships in `comp.tar.xz` (`crt0.o`, `crti.o`,
+`crtbeginS.o`, `crtendS.o`, `crtn.o`). It is given with `--sysroot`,
+`SALAM_NETBSD_SYSROOT`, or an `<arch>-netbsd_<id>` directory under the sysroot
+cache. The link order is `crt0.o`, `crti.o`, `crtbeginS.o`, the program,
+`libpthread.so.1`, `libm.so.0`, `libc.so.12`, `libgcc.a`, `crtendS.o`, `crtn.o`;
+the driver picks the `lib<name>.so.<major>` entry in `usr/lib`, which is a
+symlink into `lib/`. The ELF header carries `EI_OSABI` 2, `PT_INTERP` is
+`/libexec/ld.elf_so`, and two notes are written into a `PT_NOTE`:
+`.note.netbsd.ident` (`NetBSD`, type 1, version 1100000000) and
+`.note.netbsd.pax` (`PaX`, type 3, flags 0, meaning the system defaults for
+PaX). `environ`, `__progname` and `__ps_strings`, which `crt0.o` defines and
+`libc.so.12` uses, are exported in `.dynsym`. `.ctors`/`.dtors` ordering and
+the padded `RELRO` are the same as for OpenBSD.
 
 With the LLVM backend the driver asks LLVM for an object instead of an
 executable and hands it to the same dispatcher the native backend uses.
@@ -926,6 +1120,98 @@ from run to run with either linker. All 1238 Mach-O links matched
 `ld64.lld`. `tools/linker/cross-check.sh` runs the same comparison for one
 target at a time, and `tools/linker/macho_check.salam` holds the Mach-O
 signature and disassembly checks.
+
+## Android (bionic)
+
+`salam build --backend=native --target=aarch64-linux-android26` (or
+`x86_64-linux-android26`, `armv7-linux-androideabi21`, `i686-linux-android21`)
+links a dynamic PIE against the NDK. The NDK is
+found from `--sysroot`, `SALAM_ANDROID_NDK`, `ANDROID_NDK_HOME`,
+`ANDROID_NDK_ROOT`, or the newest `ndk/` folder under `ANDROID_HOME`,
+`ANDROID_SDK_ROOT` or `~/Android/Sdk`. The API level comes from the triple
+(21 when there is none) and picks the stub libraries from
+`usr/lib/<arch>-linux-android/<api>` (`arm-linux-androideabi` for ARM), so a
+program that uses a libc function
+newer than that level fails to link with an undefined symbol. The link inputs
+are `crtbegin_dynamic.o`, the program, `libm.so`, `libdl.so` and `libc.so`
+(the NDK stubs), `libclang_rt.builtins-<arch>-android.a` and
+`crtend_android.o`. The interpreter is `/system/bin/linker64` for the 64-bit
+targets and `/system/bin/linker` for the 32-bit ones; `DT_NEEDED`
+lists only the libraries the program uses, and symbol versions (`LIBC`,
+`LIBC_O`) are carried over as `DT_VERNEED`. `--backend=auto` never picks the
+native backend for Android; ask for it with `--backend=native`.
+
+The data segment starts on a page of its own after the `PT_GNU_RELRO` range:
+bionic's linker rounds the end of that range up to a page and would otherwise
+make the first writable globals read-only (the program died with `SEGV_ACCERR`
+in the linker's relocation loop).
+
+32-bit targets:
+
+- armv7 (`arm-linux-androideabi`) uses the ARM backend with its soft-float
+  mode: Android's ABI passes floating-point values in core registers, so
+  `float` and `double` are handled as integers and arithmetic goes through the
+  compiler-rt routines in `libclang_rt.builtins-arm-android.a`. The code is
+  position independent (the `pic` mode of nativegen), so there are no text
+  relocations.
+- i686 code is not position independent, so the executable has text
+  relocations (`DT_TEXTREL`, text segment `RWE`). The Android 6 linker
+  accepts that and warns; newer releases refuse text relocations in
+  some situations, which is why this is only checked on API 23.
+
+Status, stated plainly:
+
+- Verified, all four targets: they link, and the ELF structure matches what
+  the NDK clang links from the same IR (`ET_DYN`, interpreter, `DT_NEEDED
+  libc.so`, `DF_1_PIE`, `PT_GNU_STACK`, the same symbol version needs). About
+  40 programs from `tests/en` link for the 64-bit targets at API 21, 24 and 26.
+  `tools/bash/native-android-check.sh` repeats the structural checks.
+- Verified by running, i686 only: executables ran on the Android 6.0 (API 23)
+  x86 system image under the SDK emulator without KVM (`-accel off`). 576 of
+  607 programs from `tests/en` (`basics`, `features`, `data`, `general`)
+  printed their expected output. The other 31: 20 need compiler flags or a
+  different build mode and fail the same way on x86-64 Linux; 4 also fail
+  when built for `i686-linux-musl` (32-bit `usize` assumptions); 3
+  (`os_dirs`, `os_real_path`, `os_remove_all_links`) print exactly what the
+  NDK clang build of the same IR prints on that emulator, so they depend on
+  the sandbox directory; 2 (`float_int_cast_saturate`, `fmt_spec`) go through
+  compiler-rt's SSE float to integer routines, which rely on `cvttsd2si`
+  returning `0x80000000` on overflow, and the emulator's CPU returns
+  `0x7fffffff`, a difference that also breaks the NDK clang build of the same
+  program in a different column (hardware was not available to confirm).
+- Not verified: running armv7, aarch64 and x86_64. The armv7 image's
+  emulator is refused by the current emulator, the aarch64 and x86_64 images
+  are not installed, and bionic's own `libc.so` from the armv7 image cannot
+  run under `qemu-arm` here (its mutexes keep thread IDs in 16 bits and the
+  host's are larger). Treat those three as unproven at runtime; the
+  `PT_GNU_RELRO` padding above also applies to them and is the likely reason
+  the 64-bit output would have crashed too.
+- Not done: `.note.android.ident` from `crtbegin_dynamic.o` is not copied into
+  a `PT_NOTE`, the x86_64 output is aligned to 4 KiB pages (aarch64 uses
+  64 KiB, which also suits 16 KiB devices), and i686 has text relocations.
+
+## Static PIE
+
+`salam build --backend=native --target=x86_64-linux-musl --static-pie` (or
+`aarch64-linux-musl`) links a static position-independent executable: type
+`ET_DYN`, `PT_PHDR`, `PT_DYNAMIC`, `PT_GNU_RELRO` and `PT_GNU_STACK`, no
+`PT_INTERP` and no `DT_NEEDED`. It reuses the PIE writer of phase 2 (every
+absolute address in data and in the GOT becomes an `R_*_RELATIVE` entry in
+`.rela.dyn`), starts from musl's `rcrt1.o` instead of `crt1.o`, and the
+program relocates itself in `__dls2` before `main`, with `_DYNAMIC` defined by
+the linker. The musl sysroot must contain `rcrt1.o`; `fetch-musl-sysroots.sh`
+and `stage-sysroots.sh` now copy it.
+
+Other targets are refused with an error instead of being linked as a non-PIE
+executable: i686, armhf and riscv64 have no PIE output in the linker, and
+`--linker=system` and shared library inputs are refused too.
+
+`tools/bash/native-static-pie-check.sh` checks the structure and, given a
+runner, runs the result. Verified: x86_64 builds, runs natively and passes 44
+programs of `tests/en/basics` and thread tests with the same output as the
+static build. aarch64 was checked only by structure (`llvm-readelf`: `DYN`, no
+interpreter, `RELA` and `RELACOUNT` present), because this host has no
+aarch64 emulator.
 
 ## Shared libraries
 

@@ -4,6 +4,7 @@ import str
 
 include co "../sal_core.salam"
 include at "../ast.salam"
+include ps "../parser/parser.salam"
 include dg "../diag.salam"
 include lg "../logger.salam"
 include i18 "../i18n.salam"
@@ -12,44 +13,52 @@ include pth "../sal_path.salam"
 inline func byte_at(s: str, i: int): int: ret co.ByteAt(s, i) end
 
 func ty_at(s &: Sema, t: int): Type:
-    if t < 0 or t >= s.types.len():
-        ret s.types.get(TY_ERROR)
+    if t < 0 or t >= s.types.Len():
+        ret s.types.Get(TY_ERROR)
     end
-    ret s.types.get(t)
+    ret s.types.Get(t)
 end
 
 func ty_put(s &: Sema, t: int, v: Type):
-    s.types.set(t, v)
+    s.types.Set(t, v)
 end
 
 func scope_at(s &: Sema, sc: int): Scope:
-    ret s.scopes.get(sc)
+    ret s.scopes.Get(sc)
 end
 
 func scope_put(s &: Sema, sc: int, v: Scope):
-    s.scopes.set(sc, v)
+    s.scopes.Set(sc, v)
 end
 
 func sym_at(s &: Sema, id: int): Symbol:
-    ret s.syms.get(id)
+    ret s.syms.Get(id)
 end
 
 func sym_put(s &: Sema, id: int, v: Symbol):
-    s.syms.set(id, v)
+    old := s.syms.Ref(id).name
+    if s.scx_maps.Len() > 0 and not str.Equals(old, v.name):
+        s.syms.Set(id, v)
+        scope_index_reset(s)
+        ret
+    end
+    s.syms.Set(id, v)
 end
 
 func sig_at(s &: Sema, id: int): Sig:
-    ret s.sigs.get(id)
+    ret s.sigs.Get(id)
 end
 
 func sig_put(s &: Sema, id: int, v: Sig):
-    s.sigs.set(id, v)
+    s.sigs.Set(id, v)
 end
 
 func span_of(a &: at.Ast, id: int): co.SrcSpan:
     n := at.Get(a, id)
     ret co.MakeSpan(
-        co.MakePos(n.begin_line, n.begin_col, n.begin_index), co.MakePos(n.end_line, n.end_col, n.end_index), n.length
+        co.MakePos(n.begin_line, n.begin_col, n.begin_index),
+        co.MakePos(n.end_line, n.end_col, n.end_index),
+        n.length
     )
 end
 
@@ -61,10 +70,28 @@ func lang0(lang: str): int:
 end
 
 func dir_of(path: str): str:
-    ret pth.PathDir(path)
+    dir := pth.PathDir(path)
+    if str.Len(dir) == 0:
+        ret ""
+    end
+    ret co.Share(dir)
+end
+
+func cascade_code(code: int): bool:
+    ret code == 1 or code == 56 or code == 59 or code == 62 or code == 70 or code == 71 or code == 110
 end
 
 func serr(s &: Sema, code: int, sp: co.SrcSpan, msg: str):
+    if s.quiet_fn and cascade_code(code):
+        ret
+    end
+    if code == 60 and sp.begin.col == 1 as u32 and ps.LayoutIfRejected():
+        ret
+    end
+    if str.Len(s.inst_note) > 0:
+        serr_help(s, code, sp, msg, s.inst_note)
+        ret
+    end
     stage_fixes(sp, msg)
     mut e := s.diag
     dg.Report(e, dg.SEV_ERROR, code, s.file, sp, distinct_display_names(msg))
@@ -72,18 +99,64 @@ func serr(s &: Sema, code: int, sp: co.SrcSpan, msg: str):
 end
 
 func serr_help(s &: Sema, code: int, sp: co.SrcSpan, msg: str, help: str):
+    if s.quiet_fn and cascade_code(code):
+        ret
+    end
     stage_fixes(sp, msg + "\n" + help)
     mut e := s.diag
     dg.ReportHelp(e, dg.SEV_ERROR, code, s.file, sp, distinct_display_names(msg), help)
     s.diag = e
 end
 
+func serr_label(s &: Sema, code: int, sp: co.SrcSpan, msg: str, help: str, label: str):
+    dg.SetLabel(label)
+    if str.Len(help) > 0:
+        serr_help(s, code, sp, msg, help)
+    else:
+        serr(s, code, sp, msg)
+    end
+end
+
+func label_decl(s &: Sema, a &: at.Ast, decl: int):
+    if decl <= 0:
+        ret
+    end
+    n := at.Get(a, decl)
+    if str.Len(n.src_file) > 0 and not str.Equals(n.src_file, s.file):
+        ret
+    end
+    if n.begin_line == (0 as u32):
+        ret
+    end
+    dg.AddLabelAt(
+        n.begin_line as int, n.begin_col as int, -2, i18.Tr("defined here")
+    )
+end
+
+func serr_arity(s &: Sema, a &: at.Ast, decl: int, code: int, sp: co.SrcSpan, msg: str):
+    label_decl(s, a, decl)
+    serr_label(s, code, sp, msg, "", i18.Tr("wrong number of arguments"))
+end
+
+func serr_mismatch(s &: Sema, sp: co.SrcSpan, msg: str, want: str, found: str):
+    lbl := co.Format2(i18.Tr("expected '%s', found '%s'"), co.ArgStr(want), co.ArgStr(found))
+    serr_label(s, 2, sp, msg, "", lbl)
+end
+
+func serr_range(s &: Sema, code: int, sp: co.SrcSpan, msg: str, label: str):
+    dg.SetLabelRange(sp, label)
+    serr(s, code, sp, msg)
+end
+
 func method_alias(recv: str, m: str): str:
     if str.Equals(recv, "HashMap"):
-        if str.Equals(m, "set") or str.Equals(m, "insert") or str.Equals(m, "add") or str.Equals(m, "store"):
+        if str.Equals(m, "set") or str.Equals(m, "insert") or str.Equals(m, "add") or
+            str.Equals(m, "store"):
             ret "put"
         end
-        if str.Equals(m, "contains") or str.Equals(m, "containsKey") or str.Equals(m, "contains_key") or str.Equals(m, "has_key") or str.Equals(m, "exists"):
+        if str.Equals(m, "contains") or str.Equals(m, "containsKey") or str.Equals(
+            m, "contains_key"
+        ) or str.Equals(m, "has_key") or str.Equals(m, "exists"):
             ret "has"
         end
         if str.Equals(m, "delete") or str.Equals(m, "erase") or str.Equals(m, "del"):
@@ -95,7 +168,11 @@ func method_alias(recv: str, m: str): str:
         ret ""
     end
     if str.Equals(recv, "Vector"):
-        if str.Equals(m, "append") or str.Equals(m, "add") or str.Equals(m, "push_back") or str.Equals(m, "emplace_back"):
+        if str.Equals(m, "append") or str.Equals(m, "add") or str.Equals(
+            m, "push_back"
+        ) or str.Equals(
+            m, "emplace_back"
+        ):
             ret "push"
         end
         if str.Equals(m, "length") or str.Equals(m, "size") or str.Equals(m, "count"):
@@ -113,10 +190,14 @@ func method_alias(recv: str, m: str): str:
         if str.Equals(m, "length") or str.Equals(m, "size") or str.Equals(m, "count"):
             ret "len"
         end
-        if str.Equals(m, "toUpperCase") or str.Equals(m, "to_upper") or str.Equals(m, "uppercase") or str.Equals(m, "toUpper"):
+        if str.Equals(
+            m, "toUpperCase"
+        ) or str.Equals(m, "to_upper") or str.Equals(m, "uppercase") or str.Equals(m, "toUpper"):
             ret "upper"
         end
-        if str.Equals(m, "toLowerCase") or str.Equals(m, "to_lower") or str.Equals(m, "lowercase") or str.Equals(m, "toLower"):
+        if str.Equals(
+            m, "toLowerCase"
+        ) or str.Equals(m, "to_lower") or str.Equals(m, "lowercase") or str.Equals(m, "toLower"):
             ret "lower"
         end
         if str.Equals(m, "strip") or str.Equals(m, "trimSpace") or str.Equals(m, "trim_space"):
@@ -134,7 +215,9 @@ func method_alias(recv: str, m: str): str:
         if str.Equals(m, "indexOf") or str.Equals(m, "index") or str.Equals(m, "index_of"):
             ret "find"
         end
-        if str.Equals(m, "toInt") or str.Equals(m, "parseInt") or str.Equals(m, "parse_int") or str.Equals(m, "atoi"):
+        if str.Equals(m, "toInt") or str.Equals(m, "parseInt") or str.Equals(
+            m, "parse_int"
+        ) or str.Equals(m, "atoi"):
             ret "to_int"
         end
         if str.Equals(m, "toFloat") or str.Equals(m, "parseFloat") or str.Equals(m, "parse_float"):
@@ -143,22 +226,113 @@ func method_alias(recv: str, m: str): str:
         if str.Equals(m, "substring") or str.Equals(m, "slice"):
             ret "substr"
         end
+        if str.Equals(m, "Len") or str.Equals(m, "Length") or str.Equals(m, "Count"):
+            ret "len"
+        end
+        if str.Equals(m, "Push") or str.Equals(m, "Append"):
+            ret "push"
+        end
+        if str.Equals(m, "Pop"):
+            ret "pop"
+        end
+        if str.Equals(m, "Get"):
+            ret "get"
+        end
+        if str.Equals(m, "Set"):
+            ret "set"
+        end
+        if str.Equals(m, "Has") or str.Equals(m, "ContainsKey"):
+            ret "has"
+        end
+        if str.Equals(m, "Put"):
+            ret "put"
+        end
+        if str.Equals(m, "Remove") or str.Equals(m, "Delete"):
+            ret "remove"
+        end
+        if str.Equals(m, "Free"):
+            ret "free"
+        end
+        if str.Equals(m, "Size"):
+            ret "size"
+        end
+        if str.Equals(m, "Cap") or str.Equals(m, "Capacity"):
+            ret "cap"
+        end
+        if str.Equals(m, "Iter") or str.Equals(m, "Iterator"):
+            ret "iter"
+        end
+        if str.Equals(m, "IsEmpty"):
+            ret "is_empty"
+        end
+        if str.Equals(m, "Clear"):
+            ret "clear"
+        end
+        if str.Equals(m, "Insert"):
+            ret "insert"
+        end
+        if str.Equals(m, "First"):
+            ret "first"
+        end
+        if str.Equals(m, "Last"):
+            ret "last"
+        end
+        if str.Equals(m, "Reserve"):
+            ret "reserve"
+        end
+        if str.Equals(m, "RemoveAt"):
+            ret "remove_at"
+        end
+        if str.Equals(m, "HasNext"):
+            ret "has_next"
+        end
+        if str.Equals(m, "Next"):
+            ret "next"
+        end
+        if str.Equals(m, "Value"):
+            ret "value"
+        end
+        if str.Equals(m, "Key"):
+            ret "key"
+        end
+        if str.Equals(m, "GetOr"):
+            ret "get_or"
+        end
+        if str.Equals(m, "Ref"):
+            ret "ref"
+        end
         ret ""
     end
     ret ""
 end
 
+func alias_pascal(alt: str): str:
+    mut out := ""
+    parts := str.Split(alt, "_")
+    each part in parts:
+        if str.Len(part) > 0:
+            out = out + part.Substr(0, 1).Upper() + part.Substr(1, str.Len(part) - 1)
+        end
+    end
+    parts.Free()
+    ret out
+end
+
 func method_alias_help(recv: str, m: str): str:
-    alt := method_alias(recv, m)
+    alt := alias_pascal(method_alias(recv, su_method_key(m)))
     if str.Len(alt) > 0:
         hint := co.Format1(i18.Tr("did you mean '.%s(...)'?"), co.ArgStr(alt))
         mut one := Vector {} as Vector<str>
-        one.push(alt)
+        one.Push(alt)
         sug_remember(m, one, 1, hint)
-        one.free()
+        one.Free()
         ret hint
     end
-    if str.Equals(recv, "str") and (str.Equals(m, "replace") or str.Equals(m, "replaceAll") or str.Equals(m, "replace_all")):
+    if str.Equals(recv, "str") and (str.Equals(m, "replace") or str.Equals(
+        m, "replaceAll"
+    ) or str.Equals(
+        m, "replace_all"
+    )):
         ret i18.Tr("use 'str.Replace(s, old, new)' from the str package")
     end
     if str.Equals(recv, "str") and (str.Equals(m, "join")):
@@ -168,26 +342,47 @@ func method_alias_help(recv: str, m: str): str:
 end
 
 func undefined_function_help(nm: str): str:
-    if str.Equals(nm, "str") or str.Equals(nm, "string") or str.Equals(nm, "String") or str.Equals(nm, "toString") or str.Equals(nm, "to_string"):
+    if str.Equals(nm, "str") or str.Equals(nm, "string") or str.Equals(nm, "String") or str.Equals(
+        nm, "toString"
+    ) or str.Equals(
+        nm, "to_string"
+    ):
         ret i18.Tr("convert with 'str.FromInt(n)' or 'str.FromFloat(x)' (import str)")
     end
-    if str.Equals(nm, "int") or str.Equals(nm, "parseInt") or str.Equals(nm, "atoi") or str.Equals(nm, "Int"):
-        ret i18.Tr("parse text with 's.to_int()', or cast a number with 'x as int'")
+    if str.Equals(nm, "int") or str.Equals(
+        nm, "parseInt"
+    ) or str.Equals(nm, "atoi") or str.Equals(nm, "Int"):
+        ret i18.Tr("parse text with 's.ToInt()' or 's.ToInt()', or cast a number with 'x as int'")
     end
-    if str.Equals(nm, "float") or str.Equals(nm, "parseFloat") or str.Equals(nm, "atof") or str.Equals(nm, "Float"):
-        ret i18.Tr("parse text with 's.to_float()', or cast a number with 'x as f64'")
+    if str.Equals(nm, "float") or str.Equals(
+        nm, "parseFloat"
+    ) or str.Equals(nm, "atof") or str.Equals(nm, "Float"):
+        ret i18.Tr(
+            "parse text with 's.ToFloat()' or 's.ToFloat()', or cast a number with 'x as f64'"
+        )
     end
-    if str.Equals(nm, "len") or str.Equals(nm, "length") or str.Equals(nm, "size") or str.Equals(nm, "count"):
-        ret i18.Tr("sizes are methods: 'x.len()' on str, Vector and arrays, 'm.size()' on a HashMap")
+    if str.Equals(nm, "len") or str.Equals(
+        nm, "length"
+    ) or str.Equals(nm, "size") or str.Equals(nm, "count"):
+        ret i18.Tr(
+            "sizes are methods: 'x.Len()' on str, Vector and arrays, 'm.Size()' on a HashMap"
+        )
     end
-    if str.Equals(nm, "printf") or str.Equals(nm, "puts") or str.Equals(nm, "echo") or str.Equals(nm, "Println") or str.Equals(nm, "print_line"):
+    if str.Equals(nm, "printf") or str.Equals(nm, "puts") or str.Equals(nm, "echo") or str.Equals(
+        nm, "Println"
+    ) or str.Equals(
+        nm, "print_line"
+    ):
         ret i18.Tr("print with the statement 'println a, b' (no parentheses)")
     end
     if str.Equals(nm, "range"):
         ret i18.Tr("count with 'repeat a to b in i:' or 'repeat n in i:'")
     end
-    if str.Equals(nm, "abs") or str.Equals(nm, "sqrt") or str.Equals(nm, "pow") or str.Equals(nm, "floor") or str.Equals(nm, "min") or str.Equals(nm, "max"):
-        ret i18.Tr("math functions live in the math package: 'math.Abs', 'math.Sqrt', 'math.Pow', 'math.Floor', 'math.Min', 'math.Max' (import math)")
+    if str.Equals(nm, "abs") or str.Equals(nm, "sqrt") or str.Equals(nm, "pow") or
+        str.Equals(nm, "floor") or str.Equals(nm, "min") or str.Equals(nm, "max"):
+        ret i18.Tr(
+            "math functions live in the math package: 'math.Abs', 'math.Sqrt', 'math.Pow', 'math.Floor', 'math.Min', 'math.Max' (import math)"
+        )
     end
     if str.Equals(nm, "exit"):
         ret i18.Tr("return the exit code from main with 'ret code'")
@@ -202,6 +397,26 @@ func swarn_help(s &: Sema, code: int, sp: co.SrcSpan, msg: str, help: str):
     stage_fixes(sp, msg + "\n" + help)
     mut e := s.diag
     dg.ReportHelp(e, dg.SEV_WARNING, code, s.file, sp, distinct_display_names(msg), help)
+    s.diag = e
+end
+
+func swarn_soft_help(s &: Sema, code: int, sp: co.SrcSpan, msg: str, help: str):
+    if s.requal:
+        ret
+    end
+    stage_fixes(sp, msg + "\n" + help)
+    mut e := s.diag
+    dg.ReportSoftHelp(e, code, s.file, sp, distinct_display_names(msg), help)
+    s.diag = e
+end
+
+func swarn_soft(s &: Sema, code: int, sp: co.SrcSpan, msg: str):
+    if s.requal:
+        ret
+    end
+    stage_fixes(sp, msg)
+    mut e := s.diag
+    dg.ReportSoft(e, code, s.file, sp, distinct_display_names(msg))
     s.diag = e
 end
 

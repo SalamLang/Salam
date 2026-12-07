@@ -2,8 +2,13 @@ package cli
 
 import io
 import os
+import env
 import str
+import filepath
 import mem
+import crypto
+import compress
+import archive
 import net.http
 
 include pth "../sal_path.salam"
@@ -23,9 +28,14 @@ else:
 end
 
 const UPD_RELEASES := "https://github.com/SalamLang/Salam/releases"
-const UPD_API := "https://api.github.com/repos/SalamLang/Salam/releases/latest"
+const UPD_API := "https://api.github.com/repos/SalamLang/Salam/releases?per_page=30"
 const UPD_RAW := "https://raw.githubusercontent.com/SalamLang/Salam/refs/heads/main/"
 const UPD_AGENT := "SalamUpdate/1.0"
+const STD_TARBALL := "https://codeload.github.com/SalamLang/Salam/tar.gz/"
+const STD_COMMITS := "https://api.github.com/repos/SalamLang/Salam/commits/"
+const STD_RECEIPT := ".salam-std"
+const UPD_CDN := "https://cdn.salamlang.ir"
+const UPD_CDN_MS := 8000
 
 if SALAM_OS_WINDOWS:
     func upd_real(p: str): str:
@@ -117,7 +127,9 @@ func upd_valid_version(v: str): bool:
         if c == 45:
             in_suffix = true
         else c == 46 and not in_suffix:
-            if not str.IsAsciiDigit(co.ByteAt(v, i - 1)) or i + 1 >= n or not str.IsAsciiDigit(co.ByteAt(v, i + 1)):
+            if not str.IsAsciiDigit(
+                co.ByteAt(v, i - 1)
+            ) or i + 1 >= n or not str.IsAsciiDigit(co.ByteAt(v, i + 1)):
                 ret false
             end
             dots++
@@ -129,7 +141,51 @@ func upd_valid_version(v: str): bool:
     ret dots == 2
 end
 
+func upd_cdn(): str:
+    off := os.Env("SALAM_NO_CDN")
+    if str.Len(off) > 0 and not str.Equals(off, "0"):
+        ret ""
+    end
+    mut base := UPD_CDN
+    if env.Has("SALAM_CDN"):
+        base = str.Trim(os.Env("SALAM_CDN"))
+    end
+    until str.EndsWith(base, "/"):
+        base = str.Substr(base, 0, str.Len(base) - 1)
+    end
+    local := str.StartsWith(base, "http://127.0.0.1") or str.StartsWith(base, "http://localhost")
+    if not str.StartsWith(base, "https://") and not local:
+        ret ""
+    end
+    ret base
+end
+
+func upd_cdn_get(url: str, why &: str): str:
+    mut opts := http.RequestOptions {}
+    opts.timeout_ms = UPD_CDN_MS
+    opts.idle_ms = UPD_CDN_MS
+    opts.max_body = 1048576
+    r := http.Do("GET", url, upd_headers(), "", opts)
+    if r.status == 200:
+        ret r.body
+    end
+    if str.Len(r.err) > 0:
+        why = r.err
+    else:
+        why = co.Format1(i18.Tr("it answered HTTP %s"), co.ArgStr(str.FromInt(r.status as i64)))
+    end
+    ret ""
+end
+
 func upd_release_missing(version: str): bool:
+    base := upd_cdn()
+    if str.Len(base) > 0:
+        mut why := ""
+        sums := upd_cdn_get(base + "/releases/v" + version + "/SHA256SUMS", why)
+        if str.Len(sums) > 0:
+            ret false
+        end
+    end
     r := http.GetWith(UPD_RELEASES + "/tag/v" + version, upd_headers())
     ret r.status == 404
 end
@@ -138,11 +194,11 @@ func upd_part(v: str, idx: int): int:
     dash := str.Find(v, "-")
     core := dash >= 0 ? str.Substr(v, 0, dash) : v
     parts := str.Split(core, ".")
-    defer parts.free()
-    if idx >= parts.len():
+    defer parts.Free()
+    if idx >= parts.Len():
         ret 0
     end
-    ret str.ToInt(parts.get(idx))
+    ret str.ToInt(parts.Get(idx))
 end
 
 func upd_compare(a0: str, b0: str): int:
@@ -152,7 +208,7 @@ func upd_compare(a0: str, b0: str): int:
         x := upd_part(a, i)
         y := upd_part(b, i)
         if x < y:
-            ret 0 - 1
+            ret -1
         end
         if x > y:
             ret 1
@@ -161,7 +217,7 @@ func upd_compare(a0: str, b0: str): int:
     pre_a := str.Find(a, "-") >= 0
     pre_b := str.Find(b, "-") >= 0
     if pre_a and not pre_b:
-        ret 0 - 1
+        ret -1
     end
     if pre_b and not pre_a:
         ret 1
@@ -189,29 +245,47 @@ func upd_tag_after(s: str, marker: str): str:
     ret str.Substr(s, start, e - start)
 end
 
-func upd_json_tag(body: str): str:
-    at := str.Find(body, "\"tag_name\"")
-    if at < 0:
-        ret ""
+func upd_is_compiler_tag(tag: str): bool:
+    if str.Len(tag) == 0 or str.Contains(tag, "nightly"):
+        ret false
     end
-    colon := str.IndexFrom(body, ":", at)
-    if colon < 0:
-        ret ""
+    if str.StartsWith(tag, "v") or str.StartsWith(tag, "V"):
+        core := str.Substr(tag, 1, str.Len(tag) - 1)
+        ret upd_valid_version(core)
     end
-    q1 := str.IndexFrom(body, "\"", colon)
-    if q1 < 0:
-        ret ""
+    ret upd_valid_version(tag)
+end
+
+func upd_first_compiler_tag(body: str): str:
+    mut from := 0
+    until true:
+        at := str.IndexFrom(body, "\"tag_name\"", from)
+        if at < 0:
+            ret ""
+        end
+        colon := str.IndexFrom(body, ":", at)
+        if colon < 0:
+            ret ""
+        end
+        q1 := str.IndexFrom(body, "\"", colon)
+        if q1 < 0:
+            ret ""
+        end
+        q2 := str.IndexFrom(body, "\"", q1 + 1)
+        if q2 < 0:
+            ret ""
+        end
+        tag := str.Substr(body, q1 + 1, q2 - q1 - 1)
+        if upd_is_compiler_tag(tag):
+            ret tag
+        end
+        from = q2 + 1
     end
-    q2 := str.IndexFrom(body, "\"", q1 + 1)
-    if q2 < 0:
-        ret ""
-    end
-    ret str.Substr(body, q1 + 1, q2 - q1 - 1)
 end
 
 func upd_headers(): HashMap<str, str>:
     h := http.NewHeaders()
-    h.put("User-Agent", UPD_AGENT)
+    h.Put("User-Agent", UPD_AGENT)
     ret h
 end
 
@@ -227,7 +301,7 @@ func upd_latest_native(why &: str): str:
     r := http.GetWith(UPD_RELEASES + "/latest", upd_headers())
     if r.status >= 300 and r.status < 400:
         tag := upd_tag_after(http.GetHeader(r, "Location"), "/releases/tag/")
-        if str.Len(tag) > 0:
+        if upd_is_compiler_tag(tag):
             ret tag
         end
     end
@@ -235,14 +309,14 @@ func upd_latest_native(why &: str): str:
         why = r.err
     end
     ah := upd_headers()
-    ah.put("Accept", "application/vnd.github+json")
+    ah.Put("Accept", "application/vnd.github+json")
     tok := upd_token()
     if str.Len(tok) > 0:
-        ah.put("Authorization", "Bearer " + tok)
+        ah.Put("Authorization", "Bearer " + tok)
     end
     a := http.GetWith(UPD_API, ah)
     if a.status == 200:
-        tag := upd_json_tag(a.body)
+        tag := upd_first_compiler_tag(a.body)
         if str.Len(tag) > 0:
             ret tag
         end
@@ -262,7 +336,12 @@ func upd_latest_curl(): str:
     if not sm.FindPathTool("curl", curl):
         ret ""
     end
-    cmd := shell_arg(curl) + " -fsS -o " + upd_null_dev() + " -A " + shell_arg(UPD_AGENT) + " -w " + shell_arg("%{redirect_url}") + " --connect-timeout 20 --max-time 30 " + shell_arg(UPD_RELEASES + "/latest")
+    cmd := shell_arg(curl) + " -fsS -o " + upd_null_dev() + " -A " + shell_arg(UPD_AGENT) + " -w " +
+        shell_arg(
+            "%{redirect_url}"
+        ) + " --connect-timeout 20 --max-time 30 " + shell_arg(
+            UPD_RELEASES + "/latest"
+        )
     res := os.RunCapture(upd_shell(cmd))
     if res.code != 0:
         ret ""
@@ -270,7 +349,24 @@ func upd_latest_curl(): str:
     ret upd_tag_after(res.out, "/releases/tag/")
 end
 
+func upd_latest_cdn(): str:
+    base := upd_cdn()
+    if str.Len(base) == 0:
+        ret ""
+    end
+    mut why := ""
+    tag := str.Trim(upd_cdn_get(base + "/releases/latest", why))
+    if upd_is_compiler_tag(tag):
+        ret tag
+    end
+    ret ""
+end
+
 func upd_latest_tag(why &: str): str:
+    mirrored := upd_latest_cdn()
+    if str.Len(mirrored) > 0:
+        ret mirrored
+    end
     tag := upd_latest_native(why)
     if str.Len(tag) > 0:
         ret tag
@@ -279,16 +375,20 @@ func upd_latest_tag(why &: str): str:
 end
 
 func upd_looks_like_installer(text: str): bool:
-    ret str.Len(text) > 1024 and str.Contains(text, "Salam") and not str.StartsWith(str.Trim(text), "<")
+    ret str.Len(text) > 1024 and str.Contains(text, "Salam") and not str.StartsWith(
+        str.Trim(text), "<"
+    )
 end
 
 func upd_fetch_tool(url: str, dest: str): bool:
     mut tool := ""
     mut cmd := ""
     if sm.FindPathTool("curl", tool):
-        cmd = shell_arg(tool) + " -fsSL --connect-timeout 20 --max-time 120 -A " + shell_arg(UPD_AGENT) + " -o " + shell_arg(dest) + " " + shell_arg(url)
+        cmd = shell_arg(tool) + " -fsSL --connect-timeout 20 --max-time 120 -A " +
+            shell_arg(UPD_AGENT) + " -o " + shell_arg(dest) + " " + shell_arg(url)
     else sm.FindPathTool("wget", tool):
-        cmd = shell_arg(tool) + " -q -T 60 -U " + shell_arg(UPD_AGENT) + " -O " + shell_arg(dest) + " " + shell_arg(url)
+        cmd = shell_arg(tool) + " -q -T 60 -U " + shell_arg(UPD_AGENT) + " -O " + shell_arg(dest) +
+            " " + shell_arg(url)
     else:
         ret false
     end
@@ -346,7 +446,9 @@ func upd_managed_by(dir: str, installer: str): str:
         ret ""
     end
     d := str.Lower(pth.PathToSlash(dir)) + "/"
-    if str.Contains(d, "/cellar/") or str.Contains(d, "/homebrew/") or str.Contains(d, "/linuxbrew/"):
+    if str.Contains(d, "/cellar/") or str.Contains(d, "/homebrew/") or str.Contains(
+        d, "/linuxbrew/"
+    ):
         ret "brew upgrade salam"
     end
     if str.StartsWith(d, "/nix/store/"):
@@ -370,7 +472,9 @@ func upd_managed_by(dir: str, installer: str): str:
     if str.Contains(d, "/.asdf/"):
         ret "asdf install salam latest"
     end
-    if str.Equals(d, "/usr/bin/") or str.StartsWith(d, "/usr/lib/") or str.StartsWith(d, "/usr/libexec/") or str.StartsWith(d, "/usr/share/"):
+    if str.Equals(d, "/usr/bin/") or str.StartsWith(d, "/usr/lib/") or str.StartsWith(
+        d, "/usr/libexec/"
+    ) or str.StartsWith(d, "/usr/share/"):
         ret i18.Tr("your system package manager (apt, dnf, pacman, apk, ...)")
     end
     ret ""
@@ -390,7 +494,8 @@ end
 func upd_installer_cmd(script: str, dir: str, version: str): str:
     tail := " --dir " + shell_arg(dir) + " --version " + shell_arg(version) + " --no-modify-path"
     if SALAM_OS_WINDOWS:
-        ret upd_powershell() + " -NoProfile -ExecutionPolicy Bypass -File " + shell_arg(script) + tail
+        ret upd_powershell() + " -NoProfile -ExecutionPolicy Bypass -File " + shell_arg(script) +
+            tail
     else:
         ret "sh " + shell_arg(script) + tail
     end
@@ -398,23 +503,39 @@ end
 
 func upd_get_installer(tmp: str, why &: str): str:
     local := os.Env("SALAM_INSTALLER")
-    if str.Len(local) > 0 and not str.StartsWith(local, "https://") and not str.StartsWith(local, "http://"):
+    if str.Len(local) > 0 and not str.StartsWith(
+        local, "https://"
+    ) and not str.StartsWith(local, "http://"):
         if not os.Exists(local):
-            why = co.Format1(i18.Tr("SALAM_INSTALLER names %s, which does not exist"), co.ArgStr(local))
+            why = co.Format1(
+                i18.Tr("SALAM_INSTALLER names %s, which does not exist"), co.ArgStr(local)
+            )
+            mem.Free(local as void*)
             ret ""
         end
         ret local
     end
-    url := str.Len(local) > 0 ? local : UPD_RAW + upd_script_name()
+    remote := str.Len(local) > 0
+    url := remote ? str.Clone(local) : UPD_RAW + upd_script_name()
+    mem.Free(local as void*)
     dest := pth.PathJoin(tmp, upd_script_name())
     upd_info(i18.Tr("installer"), url)
     if not upd_fetch(url, dest, why):
-        ret ""
+        mirror := upd_cdn()
+        if remote or str.Len(mirror) == 0:
+            ret ""
+        end
+        murl := mirror + "/" + upd_script_name()
+        upd_info(i18.Tr("mirror"), murl)
+        mut mwhy := ""
+        if not upd_fetch(murl, dest, mwhy):
+            ret ""
+        end
     end
     ret dest
 end
 
-func upd_install(exe: str, dir: str, version: str): int:
+func upd_install(dir: str, version: str): int:
     tmp := pth.PathJoin(os.TempDir(), "salam-update-" + str.FromInt(os.Pid() as i64))
     _mk := os.MkdirAll(tmp)
     mut why := ""
@@ -424,20 +545,16 @@ func upd_install(exe: str, dir: str, version: str): int:
         if str.Len(why) > 0:
             io.EPrintln("  " + why)
         end
-        io.EPrintln(co.Format1(i18.Tr("  check your connection, or install by hand from %s"), co.ArgStr(UPD_RELEASES)))
+        io.EPrintln(
+            co.Format1(
+                i18.Tr("  check your connection, or install by hand from %s"),
+                co.ArgStr(UPD_RELEASES)
+            )
+        )
         _rm := os.RemoveAll(tmp)
         ret 1
     end
-    old := exe + ".old"
-    mut moved := false
-    if SALAM_OS_WINDOWS:
-        _rm_old := os.Remove(old)
-        moved = os.Move(exe, old) == 0
-    end
     rc := os.Run(upd_shell(upd_installer_cmd(script, dir, version)))
-    if moved and not os.Exists(exe):
-        _back := os.Move(old, exe)
-    end
     _rm_tmp := os.RemoveAll(tmp)
     ret rc
 end
@@ -469,7 +586,11 @@ func update_cmd(opt &: dr.Dr): int:
     upd_info(i18.Tr("location"), dir)
 
     if upd_source_checkout(dir):
-        upd_err(i18.Tr("this salam was built from a source checkout, so a release would overwrite your tree"))
+        upd_err(
+            i18.Tr(
+                "this salam was built from a source checkout, so a release would overwrite your tree"
+            )
+        )
         io.EPrintln(i18.Tr("  update it with 'git pull', then rebuild the compiler"))
         ret 1
     end
@@ -484,14 +605,19 @@ func update_cmd(opt &: dr.Dr): int:
     explicit := str.Len(opt.update_version) > 0
     mut target := upd_core(opt.update_version)
     if explicit and not upd_valid_version(target):
-        upd_err(co.Format1(i18.Tr("'%s' is not a release version (expected something like 0.5.4)"), co.ArgStr(opt.update_version)))
+        upd_err(
+            co.Format1(
+                i18.Tr("'%s' is not a release version (expected something like 0.5.4)"),
+                co.ArgStr(opt.update_version)
+            )
+        )
         ret 2
     end
     if not explicit:
         mut why := ""
         tag := upd_latest_tag(why)
         if str.Len(tag) == 0:
-            upd_err(i18.Tr("could not ask GitHub for the latest release"))
+            upd_err(i18.Tr("could not ask the mirror or GitHub for the latest release"))
             if str.Len(why) > 0:
                 io.EPrintln("  " + why)
             end
@@ -501,7 +627,12 @@ func update_cmd(opt &: dr.Dr): int:
         target = upd_core(tag)
     end
     if not upd_valid_version(target):
-        upd_err(co.Format1(i18.Tr("'%s' is not a release version (expected something like 0.5.4)"), co.ArgStr(target)))
+        upd_err(
+            co.Format1(
+                i18.Tr("'%s' is not a release version (expected something like 0.5.4)"),
+                co.ArgStr(target)
+            )
+        )
         ret 2
     end
     upd_info(explicit ? i18.Tr("requested") : i18.Tr("latest"), target)
@@ -509,47 +640,487 @@ func update_cmd(opt &: dr.Dr): int:
     cmp := upd_compare(current, target)
     if opt.update_check:
         if cmp < 0:
-            println co.Format2(i18.Tr("an update is available: %s -> %s; run 'salam upgrade' to install it"), co.ArgStr(current), co.ArgStr(target))
+            println co.Format2(
+                i18.Tr("an update is available: %s -> %s; run 'salam upgrade' to install it"),
+                co.ArgStr(current),
+                co.ArgStr(target)
+            )
         else cmp == 0:
             println co.Format1(i18.Tr("salam %s is up to date"), co.ArgStr(current))
         else:
-            println co.Format2(i18.Tr("this salam (%s) is newer than the latest release (%s)"), co.ArgStr(current), co.ArgStr(target))
+            println co.Format2(
+                i18.Tr("this salam (%s) is newer than the latest release (%s)"),
+                co.ArgStr(current),
+                co.ArgStr(target)
+            )
         end
         ret 0
     end
     if cmp == 0 and not opt.force:
-        println co.Format1(i18.Tr("salam %s is up to date (--force reinstalls it)"), co.ArgStr(current))
+        println co.Format1(
+            i18.Tr("salam %s is up to date (--force reinstalls it)"), co.ArgStr(current)
+        )
         ret 0
     end
     if cmp > 0 and not explicit and not opt.force:
-        println co.Format2(i18.Tr("this salam (%s) is newer than the latest release (%s); nothing to do"), co.ArgStr(current), co.ArgStr(target))
+        println co.Format2(
+            i18.Tr("this salam (%s) is newer than the latest release (%s); nothing to do"),
+            co.ArgStr(current),
+            co.ArgStr(target)
+        )
         println i18.Tr("pass a version to switch to that release: salam upgrade X.Y.Z")
         ret 0
     end
     if not str.Equals(pth.PathBase(exe), upd_exe_name()):
-        upd_err(co.Format2(i18.Tr("this binary is named '%s', but the installer only writes '%s'"), co.ArgStr(pth.PathBase(exe)), co.ArgStr(upd_exe_name())))
-        io.EPrintln(i18.Tr("  rename it back, or reinstall with the installer from the releases page"))
+        upd_err(
+            co.Format2(
+                i18.Tr("this binary is named '%s', but the installer only writes '%s'"),
+                co.ArgStr(pth.PathBase(exe)),
+                co.ArgStr(upd_exe_name())
+            )
+        )
+        io.EPrintln(
+            i18.Tr("  rename it back, or reinstall with the installer from the releases page")
+        )
         ret 1
     end
     if explicit and upd_release_missing(target):
         upd_err(co.Format1(i18.Tr("there is no release v%s"), co.ArgStr(target)))
-        io.EPrintln(co.Format1(i18.Tr("  the published versions are listed at %s"), co.ArgStr(UPD_RELEASES)))
+        io.EPrintln(
+            co.Format1(i18.Tr("  the published versions are listed at %s"), co.ArgStr(UPD_RELEASES))
+        )
         ret 1
     end
 
-    println co.Format2(i18.Tr("updating salam %s -> %s, with its standard library"), co.ArgStr(current), co.ArgStr(target))
-    rc := upd_install(exe, dir, target)
+    println co.Format2(
+        i18.Tr("updating salam %s -> %s, with its standard library"),
+        co.ArgStr(current),
+        co.ArgStr(target)
+    )
+    rc := upd_install(dir, target)
     if rc != 0:
-        upd_err(co.Format2(i18.Tr("the installer failed (exit %s); salam %s is still installed"), co.ArgStr(str.FromInt(rc as i64)), co.ArgStr(current)))
+        upd_err(
+            co.Format2(
+                i18.Tr("the installer failed (exit %s); salam %s is still installed"),
+                co.ArgStr(str.FromInt(rc as i64)),
+                co.ArgStr(current)
+            )
+        )
         ret 1
     end
     now := upd_installed_version(exe)
     if str.Len(now) > 0 and upd_compare(now, target) != 0:
-        upd_err(co.Format2(i18.Tr("the installer finished, but %s still reports version %s"), co.ArgStr(exe), co.ArgStr(now)))
+        upd_err(
+            co.Format2(
+                i18.Tr("the installer finished, but %s still reports version %s"),
+                co.ArgStr(exe),
+                co.ArgStr(now)
+            )
+        )
         ret 1
     end
     println co.Format2(i18.Tr("salam is now %s (was %s)"), co.ArgStr(target), co.ArgStr(current))
     ret 0
+end
+
+func std_ref_ok(ref: str): bool:
+    n := str.Len(ref)
+    if n == 0 or n > 100 or str.Contains(ref, "..") or str.Contains(ref, "//"):
+        ret false
+    end
+    if str.StartsWith(ref, "-") or str.StartsWith(ref, "/") or str.EndsWith(ref, "/"):
+        ret false
+    end
+    repeat n in i:
+        c := co.ByteAt(ref, i)
+        digit := str.IsAsciiDigit(c)
+        alpha := (c >= 65 and c <= 90) or (c >= 97 and c <= 122)
+        if not digit and not alpha and c != 45 and c != 46 and c != 95 and c != 47:
+            ret false
+        end
+    end
+    ret true
+end
+
+func std_is_sha(s: str): bool:
+    if str.Len(s) != 40:
+        ret false
+    end
+    repeat 40 in i:
+        c := co.ByteAt(s, i)
+        if not str.IsAsciiDigit(c) and not (c >= 97 and c <= 102):
+            ret false
+        end
+    end
+    ret true
+end
+
+func std_is_sha256(s: str): bool:
+    if str.Len(s) != 64:
+        ret false
+    end
+    repeat 64 in i:
+        c := co.ByteAt(s, i)
+        if not str.IsAsciiDigit(c) and not (c >= 97 and c <= 102):
+            ret false
+        end
+    end
+    ret true
+end
+
+func std_file_sha256(path: str): str:
+    mut ok := false
+    mut buf := archive.ReadBinaryFile(path, ok)
+    digest := mem.Allocate(32 as u64)
+    defer mem.Free(digest)
+    crypto.Sha256Bytes(buf.data, buf.len, digest)
+    compress.BufFree(buf)
+    digits := "0123456789abcdef"
+    mut out := ""
+    bp := digest as u8*
+    repeat 32 in i:
+        b := bp[i] as int
+        out += str.Substr(digits, b / 16, 1) + str.Substr(digits, b % 16, 1)
+    end
+    ret out
+end
+
+func std_top_dir(listing: str): str:
+    nl := str.Find(listing, "\n")
+    line := nl >= 0 ? str.Substr(listing, 0, nl) : str.Clone(listing)
+    first := str.Trim(line)
+    mem.Free(line as void*)
+    slash := str.Find(first, "/")
+    top := slash >= 0 ? str.Substr(first, 0, slash) : str.Clone(first)
+    mem.Free(first as void*)
+    if str.Len(top) == 0 or str.Contains(top, "..") or str.Contains(top, "\\"):
+        mem.Free(top as void*)
+        ret ""
+    end
+    ret top
+end
+
+func std_remote_commit(ref: str, why &: str): str:
+    h := upd_headers()
+    h.Put("Accept", "application/vnd.github.sha")
+    tok := upd_token()
+    if str.Len(tok) > 0:
+        h.Put("Authorization", "Bearer " + tok)
+    end
+    r := http.GetWith(STD_COMMITS + ref, h)
+    if r.status == 200:
+        sha := str.Trim(r.body)
+        if std_is_sha(sha):
+            ret sha
+        end
+        why = i18.Tr("GitHub's answer was not a commit id")
+    else r.status == 404 or r.status == 422:
+        why = co.Format1(i18.Tr("there is no branch, tag or commit '%s'"), co.ArgStr(ref))
+    else r.status == 403 or r.status == 429:
+        why = i18.Tr("GitHub's API rate limit was reached (setting GITHUB_TOKEN raises it)")
+    else r.status > 0:
+        why = co.Format1(i18.Tr("GitHub answered HTTP %s"), co.ArgStr(str.FromInt(r.status as i64)))
+    else:
+        why = r.err
+    end
+    ret ""
+end
+
+func std_download_with(url: str, dest: str, connect: int, total: int): bool:
+    mut tool := ""
+    mut cmd := ""
+    if sm.FindPathTool("curl", tool):
+        cmd = shell_arg(tool) + " -fsSL --connect-timeout " + str.FromInt(connect as i64) +
+            " --max-time " + str.FromInt(total as i64) + " -A " + shell_arg(UPD_AGENT) + " -o " +
+            shell_arg(dest) + " " + shell_arg(url)
+    else sm.FindPathTool("wget", tool):
+        cmd = shell_arg(tool) + " -q -T " + str.FromInt((connect * 6) as i64) + " -U " +
+            shell_arg(UPD_AGENT) + " -O " + shell_arg(dest) + " " + shell_arg(url)
+    else:
+        ret false
+    end
+    ret os.Run(upd_shell(cmd)) == 0 and os.Exists(dest)
+end
+
+func std_download(url: str, dest: str): bool:
+    ret std_download_with(url, dest, 20, 900)
+end
+
+func std_download_mirror(base: str, commit: str, dest: str, why &: str): bool:
+    url := base + "/std/" + commit + ".tar.gz"
+    mut sumwhy := ""
+    sumtext := str.Trim(upd_cdn_get(url + ".sha256", sumwhy))
+    if str.Len(sumtext) == 0:
+        why = sumwhy
+        ret false
+    end
+    sp := str.Find(sumtext, " ")
+    want := str.Lower(sp >= 0 ? str.Substr(sumtext, 0, sp) : sumtext)
+    if not std_is_sha256(want):
+        why = i18.Tr("it published no checksum")
+        ret false
+    end
+    if not std_download_with(url, dest, 8, 120):
+        why = i18.Tr("the download failed")
+        ret false
+    end
+    if not str.Equals(std_file_sha256(dest), want):
+        why = i18.Tr("the copy failed its sha256 check")
+        ret false
+    end
+    ret true
+end
+
+func std_cdn_commit(ref: str): str:
+    base := upd_cdn()
+    if str.Len(base) == 0:
+        ret ""
+    end
+    mut why := ""
+    sha := str.Trim(upd_cdn_get(base + "/std/" + ref + ".commit", why))
+    if std_is_sha(sha):
+        ret sha
+    end
+    ret ""
+end
+
+func std_smoke(exe: str, root: str, tmp: str): bool:
+    src := pth.PathJoin(tmp, "smoke.salam")
+    text := "import str\nimport os\nimport net.http\n\nfunc main():\n    h := http.NewHeaders()\n    h.Put(\"a\", os.Cwd())\n    println str.Len(\"ok\")\nend\n"
+    if io.WriteFile(src, text) != str.Len(text):
+        ret false
+    end
+    cmd := shell_arg(exe) + " check " + shell_arg(src) + " " + shell_arg("--stdlib-path=" + root)
+    res := os.RunCapture(upd_shell(cmd + " 2>&1"))
+    ret res.code == 0
+end
+
+func std_receipt_text(ref: str, commit: str): str:
+    ret "ref=" + ref + "\ncommit=" + commit + "\ncompiler=" + co.VERSION + "\n"
+end
+
+func std_short(sha: str): str:
+    ret str.Len(sha) > 12 ? str.Substr(sha, 0, 12) : sha
+end
+
+func std_update_cmd(opt &: dr.Dr): int:
+    mut exe := ""
+    if not upd_exe_path(exe):
+        upd_err(i18.Tr("cannot tell where this salam is installed"))
+        ret 1
+    end
+    root := sm.GetStdlibRoot()
+    if str.Len(root) == 0 or not os.Exists(pth.PathJoin(root, "std/core/core.salam")):
+        upd_err(i18.Tr("cannot find the standard library of this salam"))
+        ret 1
+    end
+    stddir := pth.PathJoin(root, "std")
+    explicit := str.Len(opt.update_version) > 0
+    ref := explicit ? opt.update_version : "main"
+    if not std_ref_ok(ref):
+        upd_err(co.Format1(i18.Tr("'%s' is not a branch, tag or commit name"), co.ArgStr(ref)))
+        ret 2
+    end
+    receipt_path := pth.PathJoin(root, STD_RECEIPT)
+    receipt := os.Exists(receipt_path) ? os.ReadFile(receipt_path) : ""
+    have := receipt_field(receipt, "commit")
+    upd_info(i18.Tr("installed"), str.Len(have) > 0 ? receipt_field(
+        receipt, "ref"
+    ) + " " + std_short(have) : co.VERSION + " " + i18.Tr("(as shipped with the compiler)"))
+    upd_info(i18.Tr("location"), stddir)
+
+    if upd_source_checkout(root):
+        upd_err(i18.Tr("this standard library is part of a source checkout, so it would be overwritten"))
+        io.EPrintln(i18.Tr("  update it with 'git pull'"))
+        ret 1
+    end
+    installer := receipt_field(
+        os.Exists(pth.PathJoin(root, ".salam-release")) ? os.ReadFile(
+            pth.PathJoin(root, ".salam-release")
+        ) : "",
+        "installer"
+    )
+    manager := upd_managed_by(root, installer)
+    if str.Len(manager) > 0 and not opt.force:
+        upd_err(i18.Tr("this standard library belongs to a package manager, which would lose track of it"))
+        io.EPrintln(co.Format1(i18.Tr("  update it with: %s"), co.ArgStr(manager)))
+        io.EPrintln(i18.Tr("  or pass --force to replace it anyway"))
+        ret 1
+    end
+
+    mut why := ""
+    mut commit := std_cdn_commit(ref)
+    if str.Len(commit) == 0:
+        commit = std_remote_commit(ref, why)
+    end
+    if str.Len(commit) == 0:
+        upd_err(co.Format1(i18.Tr("could not look up '%s' on the mirror or GitHub"), co.ArgStr(ref)))
+        if str.Len(why) > 0:
+            io.EPrintln("  " + why)
+        end
+        ret 1
+    end
+    upd_info(i18.Tr("latest"), ref + " " + std_short(commit))
+    current := str.Equals(have, commit)
+    if opt.update_check:
+        if current:
+            println i18.Tr("the standard library is up to date")
+        else:
+            println co.Format1(
+                i18.Tr("a newer standard library is available; run 'salam upgrade-std%s' to install it"),
+                co.ArgStr(explicit ? " " + ref : "")
+            )
+        end
+        ret 0
+    end
+    if current and not opt.force:
+        println i18.Tr("the standard library is up to date (--force reinstalls it)")
+        ret 0
+    end
+
+    tmp := pth.PathJoin(root, ".std-update-" + str.FromInt(os.Pid() as i64))
+    _rm0 := os.RemoveAll(tmp)
+    if os.MkdirAll(tmp) != 0:
+        upd_err(co.Format1(i18.Tr("cannot write to %s"), co.ArgStr(root)))
+        io.EPrintln(i18.Tr("  run it as a user who owns that folder, or with sudo"))
+        ret 1
+    end
+    rc := std_install(opt, exe, root, tmp, ref, commit)
+    _rm1 := os.RemoveAll(tmp)
+    ret rc
+end
+
+func std_install(opt &: dr.Dr, exe: str, root: str, tmp: str, ref: str, commit: str): int:
+    stddir := pth.PathJoin(root, "std")
+    archive := pth.PathJoin(tmp, "std.tar.gz")
+    println co.Format1(i18.Tr("downloading the standard library at %s"), co.ArgStr(std_short(commit)))
+    mut got := false
+    base := upd_cdn()
+    if str.Len(base) > 0:
+        upd_info(i18.Tr("mirror"), base)
+        mut mwhy := ""
+        if std_download_mirror(base, commit, archive, mwhy):
+            got = true
+        else:
+            println co.Format2(
+                i18.Tr("the mirror %s did not work (%s); trying GitHub instead"),
+                co.ArgStr(base),
+                co.ArgStr(mwhy)
+            )
+            _rm_mirror := os.Remove(archive)
+        end
+    end
+    if not got and not std_download(STD_TARBALL + commit, archive):
+        upd_err(i18.Tr("could not download the standard library"))
+        io.EPrintln(i18.Tr("  it needs curl or wget, and a connection to cdn.salamlang.ir or codeload.github.com"))
+        ret 1
+    end
+    listing := os.RunCapture(upd_shell("tar -tzf " + shell_arg(archive)))
+    top := listing.code == 0 ? std_top_dir(listing.out) : ""
+    if str.Len(top) == 0:
+        upd_err(i18.Tr("the download is not a readable archive (is tar installed?)"))
+        ret 1
+    end
+    xcmd := "tar -xzf " + shell_arg(archive) + " -C " + shell_arg(tmp) + " --strip-components=1 " +
+        shell_arg(top + "/std")
+    if os.Run(upd_shell(xcmd)) != 0 or not os.Exists(pth.PathJoin(tmp, "std/core/core.salam")):
+        upd_err(i18.Tr("could not unpack the standard library"))
+        ret 1
+    end
+    if not opt.force and not std_smoke(exe, tmp, tmp):
+        upd_err(
+            co.Format1(
+                i18.Tr("the new standard library does not work with this compiler (%s)"),
+                co.ArgStr(co.VERSION)
+            )
+        )
+        io.EPrintln(i18.Tr("  it may need a newer compiler: salam upgrade"))
+        io.EPrintln(i18.Tr("  or pass --force to install it anyway; the old one stays in std.prev"))
+        ret 1
+    end
+    prev := pth.PathJoin(root, "std.prev")
+    _rm_prev := os.RemoveAll(prev)
+    if os.Move(stddir, prev) != 0:
+        upd_err(co.Format1(i18.Tr("cannot replace %s"), co.ArgStr(stddir)))
+        ret 1
+    end
+    if os.Move(pth.PathJoin(tmp, "std"), stddir) != 0:
+        _back := os.Move(prev, stddir)
+        upd_err(i18.Tr("could not put the new standard library in place; the old one is back"))
+        ret 1
+    end
+    _w := io.WriteFile(pth.PathJoin(root, STD_RECEIPT), std_receipt_text(ref, commit))
+    println co.Format2(
+        i18.Tr("standard library is now %s (the previous one is kept in %s)"),
+        co.ArgStr(ref + " " + std_short(commit)),
+        co.ArgStr(prev)
+    )
+    ret 0
+end
+
+func src_git(root: str, args: str): str:
+    res := os.RunCapture(
+        upd_shell(
+            "git -C " + shell_arg(root) + " " + args + " 2>" +
+                (SALAM_OS_WINDOWS ? "NUL" : "/dev/null")
+        )
+    )
+    if res.code != 0:
+        ret ""
+    end
+    ret str.Trim(res.out)
+end
+
+func has_const(opt: dr.Dr, name: str): bool:
+    each def in opt.consts:
+        if str.Equals(def, name) or str.StartsWith(def, name + "="):
+            ret true
+        end
+    end
+    ret false
+end
+
+func stamp_source_build(opt &: dr.Dr):
+    if str.Len(opt.input) == 0 or not str.Equals(pth.PathBase(opt.input), "main.salam"):
+        ret
+    end
+    cdir := pth.PathDir(filepath.Abs(opt.input))
+    if not str.Equals(pth.PathBase(cdir), "compiler"):
+        ret
+    end
+    root := pth.PathDir(cdir)
+    vfile := pth.PathJoin(root, "VERSION")
+    if not os.Exists(vfile) or not os.Exists(pth.PathJoin(cdir, "sal_core.salam")):
+        ret
+    end
+    if not has_const(opt, "SALAM_VERSION"):
+        version := str.Trim(os.ReadFile(vfile))
+        if str.Len(version) > 0:
+            opt.consts.Push("SALAM_VERSION=\"" + version + "\"")
+        end
+    end
+    if has_const(opt, "SALAM_GIT_COMMIT"):
+        ret
+    end
+    commit := src_git(root, "rev-parse HEAD")
+    if str.Len(commit) == 0:
+        opt.consts.Push("SALAM_GIT_COMMIT=\"unknown\"")
+        opt.consts.Push("SALAM_GIT_DATE=\"unknown\"")
+        opt.consts.Push("SALAM_GIT_DIRTY=\"\"")
+        ret
+    end
+    opt.consts.Push("SALAM_GIT_COMMIT=\"" + commit + "\"")
+    if not has_const(opt, "SALAM_GIT_DATE"):
+        opt.consts.Push("SALAM_GIT_DATE=\"" + src_git(root, "show -s --format=%cI HEAD") + "\"")
+    end
+    if not has_const(opt, "SALAM_GIT_DIRTY"):
+        dirty := str.Len(src_git(root, "status --porcelain")) > 0
+        opt.consts.Push("SALAM_GIT_DIRTY=\"" + (dirty ? "-dirty" : "") + "\"")
+    end
+end
+
+pub func StampSourceBuild(opt &: dr.Dr):
+    stamp_source_build(opt)
 end
 
 pub func UpdateCompareVersions(a: str, b: str): int:

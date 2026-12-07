@@ -1,12 +1,11 @@
 /*
- * Salam Programming Language (2024-2026)
+ * Salam Programming Language (2018-2026)
  *
  *   +-------------------+
  *   |     S A L A M     |
  *   +-------------------+
  *
  * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
- * Born from a decade of language design experience (since 2018)
  *
  * Repository: https://github.com/SalamLang/Salam
  *
@@ -97,6 +96,9 @@ pub struct MultipartParts:
     @en "items"
     @fa "اقلام"
     pub items: Vector<MultipartPart> = Vector {}
+    @en "owned"
+    @fa "رشته های متعلق"
+    pub owned: Vector<i64> = Vector {}
 end
 
 @en "MultipartWriter"
@@ -114,7 +116,7 @@ pub struct MultipartWriter:
 end
 
 func _wbytes(b &: compress.ByteBuf, s: str):
-    compress.BufPushBytes(b, s as void*, s.len())
+    compress.BufPushBytes(b, s as void*, s.Len())
 end
 
 func _bytes_to_str(p: void*, n: int): str:
@@ -128,7 +130,7 @@ end
 
 func _mem_find(hay: void*, hay_len: int, needle: void*, needle_len: int, start: int): int:
     if needle_len == 0: ret start end
-    if needle_len > hay_len: ret 0 - 1 end
+    if needle_len > hay_len: ret -1 end
     hp := hay as i64
     np := needle as i64
     limit := hay_len - needle_len
@@ -149,52 +151,49 @@ func _mem_find(hay: void*, hay_len: int, needle: void*, needle_len: int, start: 
         if matched: ret i end
         i++
     end
-    ret 0 - 1
+    ret -1
 end
 
-func _ltrim(s: str): str:
-    mut a := 0
-    n := s.len()
-    until a < n:
-        c := s.substr(a, 1)
-        if c == " " or c == "\t":
-            a++
-        else:
-            ret s.substr(a, n - a)
-        end
+func _is_pad(c: int, tail: bool): bool:
+    if c == 32 or c == 9: ret true end
+    ret tail and (c == 13 or c == 10)
+end
+
+func _strip_span(s: str, from: int, n: int): str:
+    p := s as u8 *
+    mut a := from
+    mut b := from + n
+    until a < b and _is_pad(p[a] as int, false):
+        a++
     end
-    ret ""
-end
-
-func _rtrim(s: str): str:
-    mut b := s.len()
-    until b > 0:
-        c := s.substr(b - 1, 1)
-        if c == " " or c == "\t" or c == "\r" or c == "\n":
-            b--
-        else:
-            ret s.substr(0, b)
-        end
+    until b > a and _is_pad(p[b - 1] as int, true):
+        b--
     end
-    ret ""
+    ret s.Substr(a, b - a)
 end
 
-func _strip(s: str): str:
-    ret _rtrim(_ltrim(s))
-end
-
-func _unquote(s: str): str:
-    if s.len() >= 2 and s.substr(0, 1) == "\"" and s.substr(s.len() - 1, 1) == "\"":
-        ret s.substr(1, s.len() - 2)
+func _unquoted_span(s: str, from: int, n: int): str:
+    v := _strip_span(s, from, n)
+    if v.Len() >= 2 and v.StartsWith("\"") and v.EndsWith("\""):
+        inner := v.Substr(1, v.Len() - 2)
+        mem.Free(v as void*)
+        ret inner
     end
-    ret s
+    ret v
+end
+
+func _free_strs(v &: Vector<str>):
+    repeat v.Len() in i:
+        mem.Free(v.Get(i) as void*)
+    end
+    v.Free()
 end
 
 func _header_value(headers: MultipartHeaders, key: str): str:
-    n := headers.items.len()
+    n := headers.items.Len()
     mut i := 0
     until i < n:
-        h := headers.items.get(i)
+        h := headers.items.Get(i)
         if h.key == key:
             ret h.value
         end
@@ -205,19 +204,19 @@ end
 
 func _cd_quoted_param(cd: str, key: str): str:
     needle := key + "=\""
-    idx := cd.find(needle)
-    if idx < 0: ret "" end
-    start := idx + needle.len()
-    rest := cd.substr(start, cd.len() - start)
-    close := rest.find("\"")
-    if close < 0: ret "" end
-    ret rest.substr(0, close)
+    idx := cd.Find(needle)
+    start := idx + needle.Len()
+    mem.Free(needle as void*)
+    if idx < 0: ret str.Clone("") end
+    close := str.IndexFrom(cd, "\"", start)
+    if close < 0: ret str.Clone("") end
+    ret cd.Substr(start, close - start)
 end
 
 func _write_part_header(w &: MultipartWriter, disposition: str, content_type: str):
     _wbytes(w.buf, "--" + w.boundary + "\r\n")
     _wbytes(w.buf, "Content-Disposition: " + disposition + "\r\n")
-    if content_type.len() > 0:
+    if content_type.Len() > 0:
         _wbytes(w.buf, "Content-Type: " + content_type + "\r\n")
     end
     _wbytes(w.buf, "\r\n")
@@ -258,11 +257,11 @@ end
 @fa "رده مایم"
 pub func MimeType(p: str): str:
     e := filepath.Ext(p)
-    if e.len() == 0:
+    if e.Len() == 0:
         mem.Free(e as void*)
         ret "application/octet-stream"
     end
-    bare := e.substr(1, e.len() - 1)
+    bare := e.Substr(1, e.Len() - 1)
     out := MimeExt(bare)
     mem.Free(bare as void*)
     mem.Free(e as void*)
@@ -343,30 +342,34 @@ end
 @fa "تجزیه نوع محتوا"
 pub func ParseContentType(header: str): ContentType:
     mut out := ContentType {}
-    parts := str.Split(header, ";")
-    if parts.len() == 0: ret out end
-    out.media_type = _strip(parts.get(0))
+    mut parts := str.Split(header, ";")
+    if parts.Len() == 0: ret out end
+    first := parts.Get(0)
+    out.media_type = _strip_span(first, 0, first.Len())
     mut i := 1
-    until i < parts.len():
-        piece := _strip(parts.get(i))
-        eq_at := piece.find("=")
+    until i < parts.Len():
+        raw := parts.Get(i)
+        piece := _strip_span(raw, 0, raw.Len())
+        eq_at := piece.Find("=")
         if eq_at >= 0:
-            k := _strip(piece.substr(0, eq_at))
-            v := _unquote(_strip(piece.substr(eq_at + 1, piece.len() - eq_at - 1)))
-            out.params.items.push(ContentTypeParam { key = k, value = v })
+            k := _strip_span(piece, 0, eq_at)
+            v := _unquoted_span(piece, eq_at + 1, piece.Len() - eq_at - 1)
+            out.params.items.Push(ContentTypeParam { key = k, value = v })
         end
+        mem.Free(piece as void*)
         i++
     end
+    _free_strs(parts)
     ret out
 end
 
 @en "ParamGet"
 @fa "دریافت پارامتر"
 pub func ParamGet(ct: ContentType, key: str): str:
-    n := ct.params.items.len()
+    n := ct.params.items.Len()
     mut i := 0
     until i < n:
-        p := ct.params.items.get(i)
+        p := ct.params.items.Get(i)
         if p.key == key:
             ret p.value
         end
@@ -381,7 +384,8 @@ pub func ParseMultipart(data: void*, n: int, boundary: str): MultipartParts:
     mut out := MultipartParts {}
     delim := "--" + boundary
     dbytes := delim as void*
-    dlen := delim.len()
+    dlen := delim.Len()
+    defer mem.Free(delim as void*)
     mut pos := _mem_find(data, n, dbytes, dlen, 0)
     if pos < 0: ret out end
     pos += dlen
@@ -416,22 +420,29 @@ pub func ParseMultipart(data: void*, n: int, boundary: str): MultipartParts:
 
         header_text := _bytes_to_str((data as i64 + header_start) as void*, sep - header_start)
         mut part := MultipartPart {}
-        lines := str.Split(header_text, "\r\n")
+        mut lines := str.Split(header_text, "\r\n")
         mut li := 0
-        until li < lines.len():
-            line := lines.get(li)
-            colon := line.find(":")
+        until li < lines.Len():
+            line := lines.Get(li)
+            colon := line.Find(":")
             if colon >= 0:
-                hk := _strip(line.substr(0, colon))
-                hv := _strip(line.substr(colon + 1, line.len() - colon - 1))
-                part.headers.items.push(MultipartHeader { key = hk, value = hv })
+                hk := _strip_span(line, 0, colon)
+                hv := _strip_span(line, colon + 1, line.Len() - colon - 1)
+                out.owned.Push((hk as void*) as i64)
+                out.owned.Push((hv as void*) as i64)
+                part.headers.items.Push(MultipartHeader { key = hk, value = hv })
             end
             li++
         end
         cd := _header_value(part.headers, "Content-Disposition")
         part.name = _cd_quoted_param(cd, "name")
         part.filename = _cd_quoted_param(cd, "filename")
-        part.content_type = _header_value(part.headers, "Content-Type")
+        part.content_type = str.Clone(_header_value(part.headers, "Content-Type"))
+        out.owned.Push((part.name as void*) as i64)
+        out.owned.Push((part.filename as void*) as i64)
+        out.owned.Push((part.content_type as void*) as i64)
+        _free_strs(lines)
+        mem.Free(header_text as void*)
 
         body_start := sep + 4
         mut body_end := next_boundary
@@ -443,7 +454,7 @@ pub func ParseMultipart(data: void*, n: int, boundary: str): MultipartParts:
             src := (data as i64 + body_start) as void*
             compress.BufPushBytes(part.body, src, blen)
         end
-        out.items.push(part)
+        out.items.Push(part)
         pos = next_boundary + dlen
     end
     ret out
@@ -453,13 +464,13 @@ end
 @en "PartIndex"
 @fa "اندیس بخش"
 pub func PartIndex(parts: MultipartParts, name: str): int:
-    n := parts.items.len()
+    n := parts.items.Len()
     mut i := 0
     until i < n:
-        if parts.items.get(i).name == name: ret i end
+        if parts.items.Get(i).name == name: ret i end
         i++
     end
-    ret 0 - 1
+    ret -1
 end
 
 // Text value of the first part named name, or "" when absent.
@@ -467,23 +478,28 @@ end
 @fa "مقدار بخش"
 pub func PartValue(parts: MultipartParts, name: str): str:
     i := PartIndex(parts, name)
-    if i < 0: ret "" end
-    b := parts.items.get(i).body
-    if b.len == 0: ret "" end
+    if i < 0: ret str.Clone("") end
+    b := parts.items.Get(i).body
+    if b.len == 0: ret str.Clone("") end
     ret _bytes_to_str(b.data, b.len)
 end
 
 @en "FreeMultipart"
 @fa "آزادسازی چندبخشی"
 pub func FreeMultipart(parts &: MultipartParts):
-    n := parts.items.len()
+    n := parts.items.Len()
     mut i := 0
     until i < n:
-        mut part := parts.items.get(i)
+        mut part := parts.items.Get(i)
         compress.BufFree(part.body)
+        part.headers.items.Free()
         i++
     end
-    parts.items.free()
+    parts.items.Free()
+    repeat parts.owned.Len() in k:
+        mem.Free(parts.owned.Get(k) as void*)
+    end
+    parts.owned.Free()
 end
 
 @en "NewMultipartWriter"
@@ -512,9 +528,11 @@ end
 
 @en "WriteFileBytes"
 @fa "نوشتن پرونده"
-pub func WriteFileBytes(w &: MultipartWriter, name: str, filename: str, content_type: str, data: void*, n: int):
+pub func WriteFileBytes(
+    w &: MultipartWriter, name: str, filename: str, content_type: str, data: void*, n: int
+):
     mut ct := content_type
-    if ct.len() == 0: ct = MimeType(filename) end
+    if ct.Len() == 0: ct = MimeType(filename) end
     _write_part_header(w, "form-data; name=\"" + name + "\"; filename=\"" + filename + "\"", ct)
     compress.BufPushBytes(w.buf, data, n)
     _wbytes(w.buf, "\r\n")
@@ -523,7 +541,7 @@ end
 @en "WriteFileStr"
 @fa "نوشتن پرونده متنی"
 pub func WriteFileStr(w &: MultipartWriter, name: str, filename: str, content_type: str, data: str):
-    WriteFileBytes(w, name, filename, content_type, data as void*, data.len())
+    WriteFileBytes(w, name, filename, content_type, data as void*, data.Len())
 end
 
 @en "CloseWriter"

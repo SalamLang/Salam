@@ -1,12 +1,11 @@
 /*
- * Salam Programming Language (2024-2026)
+ * Salam Programming Language (2018-2026)
  *
  *   +-------------------+
  *   |     S A L A M     |
  *   +-------------------+
  *
  * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
- * Born from a decade of language design experience (since 2018)
  *
  * Repository: https://github.com/SalamLang/Salam
  *
@@ -17,8 +16,10 @@
 package testing
 
 import conv
+import io
 import os
 import str
+import time
 
 mut _tpass := 0
 mut _tfail := 0
@@ -30,6 +31,11 @@ mut _tlast := ""
 mut _tcount := 0
 mut _tbad := 0
 mut _tfilter := ""
+mut _tafter := ""
+mut _bn := 0 as i64
+mut _bi := 0 as i64
+mut _bstart := 0 as i64
+mut _cov := Vector {} as Vector<int>
 
 func record(cond: bool, msg: str):
     if cond:
@@ -38,6 +44,10 @@ func record(cond: bool, msg: str):
         _tfail++
         _tlast = msg
         printerr "FAIL: "
+        if str.Len(_tname) > 0:
+            printerr _tname
+            printerr ": "
+        end
         printerrln msg
     end
 end
@@ -55,10 +65,24 @@ func fail_pair(label: str, got: str, want: str):
     _tfail++
     _tlast = label + got + " want " + want
     printerr "FAIL: "
+    if str.Len(_tname) > 0:
+        printerr _tname
+        printerr ": "
+    end
     printerr label
     printerr got
     printerr " want "
     printerrln want
+end
+
+func bench_report(n: i64, elapsed: i64):
+    tenths := elapsed * 10 / n
+    shown := conv.FormatInt(tenths / 10) + "." + conv.FormatInt(tenths % 10)
+    if _tformat == 1:
+        println "##teamcity[buildStatisticValue key='" + tc_escape(_tname) + " ns/op' value='" +
+            shown + "']"
+    end
+    println "bench " + _tname + ": " + shown + " ns/op (" + conv.FormatInt(n) + " runs)"
 end
 
 @en "Assert"
@@ -101,7 +125,7 @@ end
 @fa "ادعای برابری اعشار"
 pub func AssertEqFloat(got: f64, want: f64, eps: f64):
     mut diff := got - want
-    if diff < 0.0: diff = 0.0 - diff end
+    if diff < 0.0: diff = -diff end
     if diff <= eps:
         _tpass++
         ret
@@ -112,7 +136,7 @@ end
 @en "AssertContains"
 @fa "ادعای شامل بودن"
 pub func AssertContains(hay: str, needle: str):
-    if hay.find(needle) >= 0:
+    if hay.Find(needle) >= 0:
         _tpass++
         ret
     end
@@ -197,17 +221,23 @@ end
 @en "Selected"
 @fa "انتخاب شده"
 pub func Selected(name: str): bool:
+    if str.Len(_tafter) > 0:
+        if str.Equals(name, _tafter):
+            _tafter = ""
+        end
+        ret false
+    end
     if str.Len(_tfilter) == 0:
         ret true
     end
     mut f := _tfilter
     at_start := str.StartsWith(f, "^")
     if at_start:
-        f = f.substr(1, str.Len(f) - 1)
+        f = f.Substr(1, str.Len(f) - 1)
     end
     at_end := str.EndsWith(f, "$")
     if at_end:
-        f = f.substr(0, str.Len(f) - 1)
+        f = f.Substr(0, str.Len(f) - 1)
     end
     if at_start and at_end:
         ret str.Equals(name, f)
@@ -225,8 +255,19 @@ pub func SuiteStart(file: str):
     _tfile = file
     _tcount = 0
     _tbad = 0
-    if _tformat == 1:
-        println "##teamcity[testSuiteStarted name='" + tc_escape(file) + "' locationHint='salam://" + tc_escape(file) + "']"
+    _tafter = os.Env("SALAM_TEST_AFTER")
+    prior := os.Env("SALAM_TEST_PRIOR")
+    if str.Len(prior) > 0:
+        parts := str.Split(prior, " ")
+        defer parts.Free()
+        if parts.Len() == 2:
+            _tcount = conv.ParseIntOr(parts.Get(0), 0) as int
+            _tbad = conv.ParseIntOr(parts.Get(1), 0) as int
+        end
+    end
+    if _tformat == 1 and str.Len(_tafter) == 0:
+        println "##teamcity[testSuiteStarted name='" + tc_escape(file) +
+            "' locationHint='salam://" + tc_escape(file) + "']"
     end
 end
 
@@ -237,10 +278,13 @@ pub func Begin(name: str, line: int):
     _tfail_at = _tfail
     _tlast = ""
     if _tformat == 1:
-        println "##teamcity[testStarted name='" + tc_escape(name) + "' locationHint='salam://" + tc_escape(_tfile) + ":" + conv.FormatInt(line as i64) + "' captureStandardOutput='true']"
+        println "##teamcity[testStarted name='" + tc_escape(name) + "' locationHint='salam://" +
+            tc_escape(_tfile) + ":" + conv.FormatInt(line as i64) +
+            "' captureStandardOutput='true']"
     else:
         println "=== RUN   " + name
     end
+    io.Flush()
 end
 
 @en "End"
@@ -253,13 +297,15 @@ pub func End():
     end
     if _tformat == 1:
         if failed:
-            println "##teamcity[testFailed name='" + tc_escape(_tname) + "' message='" + tc_escape(_tlast) + "']"
+            println "##teamcity[testFailed name='" + tc_escape(_tname) + "' message='" +
+                tc_escape(_tlast) + "']"
         end
         println "##teamcity[testFinished name='" + tc_escape(_tname) + "']"
     else:
         verdict := failed ? "--- FAIL: " : "--- PASS: "
         println verdict + _tname
     end
+    _tname = ""
 end
 
 @en "Finish"
@@ -269,7 +315,11 @@ pub func Finish():
         println "##teamcity[testSuiteFinished name='" + tc_escape(_tfile) + "']"
     else:
         if _tbad > 0:
-            println "FAIL " + _tfile + ": " + conv.FormatInt(_tbad as i64) + " of " + conv.FormatInt(_tcount as i64) + " tests failed"
+            println "FAIL " + _tfile + ": " + conv.FormatInt(
+                _tbad as i64
+            ) + " of " + conv.FormatInt(
+                _tcount as i64
+            ) + " tests failed"
         else:
             println "ok   " + _tfile + ": " + conv.FormatInt(_tcount as i64) + " tests passed"
         end
@@ -277,4 +327,78 @@ pub func Finish():
     if _tbad > 0:
         os.Exit(1)
     end
+end
+
+@en "BenchStart"
+@fa "شروع محک"
+pub func BenchStart():
+    _bn = 1
+    _bi = 0
+    _bstart = time.MonoNanos()
+end
+
+@en "BenchMore"
+@fa "محک ادامه دارد"
+pub func BenchMore(): bool:
+    if _bi < _bn:
+        _bi++
+        ret true
+    end
+    elapsed := time.MonoNanos() - _bstart
+    if elapsed >= 100000000 or _bn >= 1000000000:
+        bench_report(_bn, elapsed)
+        ret false
+    end
+    mut next := _bn * 2
+    if elapsed > 0:
+        want := _bn * 120000000 / elapsed
+        if want > next:
+            next = want
+        end
+        if next > _bn * 100:
+            next = _bn * 100
+        end
+    end
+    _bn = next
+    _bi = 1
+    _bstart = time.MonoNanos()
+    ret true
+end
+
+@en "CoverInit"
+@fa "آماده سازی پوشش"
+pub func CoverInit(n: int):
+    _cov = Vector {} as Vector<int>
+    repeat n:
+        _cov.Push(0)
+    end
+end
+
+@en "CoverHit"
+@fa "ثبت پوشش"
+pub func CoverHit(id: int):
+    if id >= 0 and id < _cov.Len():
+        _cov.Set(id, _cov.Get(id) + 1)
+    end
+end
+
+@en "CoverDump"
+@fa "ذخیره پوشش"
+pub func CoverDump(path: str):
+    mut text := ""
+    if os.Exists(path):
+        text = os.ReadFile(path)
+    end
+    repeat _cov.Len() in i:
+        if _cov.Get(i) > 0:
+            text = text + conv.FormatInt(i as i64) + " " + conv.FormatInt(_cov.Get(i) as i64) + "\n"
+        end
+    end
+    _w := os.WriteFile(path, text)
+end
+
+@en "BenchSkipped"
+@fa "محک نادیده"
+pub func BenchSkipped(): bool:
+    ret false
 end

@@ -11,38 +11,58 @@ Language support for [Salam](https://github.com/SalamLang/Salam), in English and
   - go to definition (into `std/` as well), go to type definition, find references, highlight, rename
   - outline, workspace symbols, folding, semantic highlighting that understands multi-word Persian names
   - signature help, quick fixes (did-you-mean, remove `mut`), and formatting through the compiler's formatter
+- **Where am I**: the status bar shows the blocks around the cursor (for example `page › box › button`, or `func main › if true`), the lines that open and close the innermost block are highlighted, and `Salam: Show Blocks Around the Cursor` lists them to jump to one
+- **Projects made by `salam init`**: a rocket in the status bar shows the platform that Run and Build use (web, `android`, `ios`, `linux`, `macos`, windows). Click it to switch. In such a project Run is `salam run --platform=...` and Build is `salam build --platform=...` from the project folder; other folders keep running the current file. `Salam: New Project` runs the `salam init` questions in the terminal
 - **Debugging** with `salam dap`: press F5 in a Salam file to build it with debug information and debug it with gdb or lldb, with breakpoints, stepping and locals in the Salam source
-- **Syntax highlighting** for `.salam`, covering both keyword packs (English, Persian)
-- **Snippets** for the constructs you type most
-- **Run and build commands** that shell out to the `salam` compiler
-- **Language configuration**: comment toggling, bracket matching, auto-closing pairs
+- **Rich syntax highlighting** for `.salam` (English & Persian): keywords, types, built-ins, annotations, strings (including guillemets/text blocks), layout elements, operators, and TODO/FIXME markers
+- **Comprehensive snippets** for declarations, control flow, loops, imports/exports, collections, I/O and docs with English and Persian triggers
+- **Smart editing**: bracket/quote auto-closing (including `« »`), block-comment continuation, indentation/on-enter rules, and Salam file defaults
+- **Run, build, debug and task integration** via `salam` commands, LSP, DAP, problem matcher and task definitions
 
 ## Requirements
 
-The extension calls the `salam` compiler for its run and build commands. Install it from [the releases page](https://github.com/SalamLang/Salam/releases), or with:
+The extension calls the `salam` compiler for its run and build commands, and needs Salam 0.7.4 or newer for the interpreter and the generator setting. Install it from [the releases page](https://github.com/SalamLang/Salam/releases), or with:
 
 ```sh
 # Linux / macOS
 curl -fsSL https://raw.githubusercontent.com/SalamLang/Salam/main/install.sh | sh
 
-# Windows (PowerShell)
-irm https://raw.githubusercontent.com/SalamLang/Salam/main/install.ps1 | iex
+# Windows (Command Prompt or PowerShell)
+powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/SalamLang/Salam/main/install.ps1 | iex"
 ```
 
 If `salam` is not on your `PATH`, set `salam.compilerPath` to its absolute location.
 
 Getting `Could not create SSL/TLS secure channel` from the PowerShell command (common on older Windows Server builds)? See the [installer troubleshooting note](https://github.com/SalamLang/Salam#quick-installing) in the main readme.
 
+## Running a program
+
+`Salam: Run File` is `salam run`: the program is compiled to machine code and started. Since Salam 0.7.4 the default generator is the native one, and the compiler falls back to LLVM or C for what native cannot build. `Salam: Run with Interpreter` runs the file with `salam run --backend=vm` instead, and `salam.run.backend` can make that, or a particular backend, the default for Run File. The old `salam.run.command` value `exec` still selects the interpreter.
+
+## Format on save
+
+Turn on VS Code's own setting for Salam files only; the formatter is the language server (or `salam format` with an older compiler):
+
+```json
+"[salam]": {
+  "editor.defaultFormatter": "salamlanguage.salam-programming-language",
+  "editor.formatOnSave": true
+}
+```
+
+Formatting is idempotent (a second pass changes nothing) and keeps every comment, so format on save never produces a diff on the next save.
+
 ## Settings
 
-| Setting              | Default | Description                                                |
-| -------------------- | ------- | ---------------------------------------------------------- |
-| `salam.compilerPath` | `salam` | Path to the `salam` executable                             |
-| `salam.languagePack` | `auto`  | Keyword pack passed as `--lang` (`auto`, `en`, `fa`, `ar`) |
-| `salam.run.command`  | `run`   | Subcommand used by the run command                         |
-| `salam.lsp.enable`   | `true`  | Run the language server                                    |
-| `salam.lsp.messages` | `auto`  | Language of server messages: `auto`, `en`, `fa`            |
-| `salam.trace.server` | `off`   | Log the protocol traffic to the output panel               |
+| Setting                  | Default | Description                                                                      |
+| ------------------------ | ------- | -------------------------------------------------------------------------------- |
+| `salam.compilerPath`     | `salam` | Path to the `salam` executable                                                   |
+| `salam.languagePack`     | `auto`  | Keyword pack passed as `--lang` (`en`, `fa`); `auto` lets the compiler detect it |
+| `salam.run.backend`      | `auto`  | `auto`, `native`, `llvm`, `c`, or the interpreters `vm` and `tree`               |
+| `salam.blocks.highlight` | `true`  | Highlight the opening and closing line of the block at the cursor                |
+| `salam.lsp.enable`       | `true`  | Run the language server                                                          |
+| `salam.lsp.messages`     | `auto`  | Language of server messages: `auto`, `en`, `fa`                                  |
+| `salam.trace.server`     | `off`   | Log the protocol traffic to the output panel                                     |
 
 The language server needs a Salam release that has `salam lsp`. With an older compiler the extension falls back to formatting through `salam format` and says so in the Salam output panel. `Salam: Restart Language Server` restarts it after you update the compiler.
 
@@ -51,7 +71,7 @@ The language server needs a Salam release that has `salam lsp`. With an older co
 `syntaxes/salam.tmLanguage.json` is not edited by hand. It is produced from the compiler's own keyword and type tables, so it cannot drift from the language:
 
 ```sh
-salam exec extensions/tools/gen_syntaxes.salam --timeout=180000
+salam run --backend=vm extensions/tools/gen_syntaxes.salam --timeout=180000
 ```
 
 That one generator also produces the Sublime Text, Vim, Emacs, Kate, GtkSourceView, Notepad++, JetBrains, nano and micro definitions, so every editor stays in step. Change the generator and rerun it; a direct edit to the JSON will be overwritten.

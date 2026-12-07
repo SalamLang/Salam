@@ -7,8 +7,9 @@ include tok "../token.salam"
 include at "../ast.salam"
 include sm "../semantic/semantic.salam"
 include cg "../codegen/codegen.salam"
+include irb "../irb/irb.salam"
 
-func nowrap_flag(v &: Lv, k: int, isflt: bool, issigned: bool): str:
+func nowrap_flag(v &: Lv, k: int, isflt: bool): str:
     if isflt:
         if not v.fp_contract and not v.fast_math:
             ret ""
@@ -17,12 +18,6 @@ func nowrap_flag(v &: Lv, k: int, isflt: bool, issigned: bool): str:
             ret v.fast_math ? " reassoc nsz contract" : " contract"
         end
         ret ""
-    end
-    if not v.nowrap or not issigned:
-        ret ""
-    end
-    if k == tok.TK_PLUS or k == tok.TK_MINUS or k == tok.TK_STAR:
-        ret " nsw"
     end
     ret ""
 end
@@ -33,6 +28,10 @@ func lv_is_int_lit(a &: at.Ast, n: int): bool:
     end
     nn := at.Get(a, n)
     ret nn.kind == at.AST_LITERAL and nn.op == tok.TK_INT
+end
+
+func lv_is_lit_not_m1(a &: at.Ast, n: int): bool:
+    ret lv_is_int_lit(a, n) and at.Get(a, n).value_int != (-1) as u64
 end
 
 func arith_op(k: int, isflt: bool, issigned: bool): str:
@@ -92,7 +91,8 @@ func cmp_pred(k: int, isflt: bool, issigned: bool): str:
 end
 
 func is_cmp_op(k: int): bool:
-    ret k == tok.TK_EQ or k == tok.TK_NE or k == tok.TK_LT or k == tok.TK_GT or k == tok.TK_LE or k == tok.TK_GE
+    ret k == tok.TK_EQ or k == tok.TK_NE or k == tok.TK_LT or k == tok.TK_GT or k == tok.TK_LE or
+        k == tok.TK_GE
 end
 
 func to_ptr(v &: Lv, s &: sm.Sema, a &: at.Ast, val: Llv): str:
@@ -100,7 +100,7 @@ func to_ptr(v &: Lv, s &: sm.Sema, a &: at.Ast, val: Llv): str:
         ret val.ref
     end
     r := new_tmp(v)
-    emit(v, r + " = inttoptr " + ty_of(v, s, a, val.ts) + " " + val.ref + " to ptr")
+    irb.Cast(v.ib, r, "inttoptr", ty_of(v, s, a, val.ts), val.ref, "ptr")
     ret r
 end
 
@@ -127,13 +127,28 @@ func lv_concat_parts(s &: sm.Sema, a &: at.Ast, n: int, out &: Vector<int>):
             ret
         end
     end
-    out.push(n)
+    out.Push(n)
+end
+
+func lv_part_raw(s &: sm.Sema, a &: at.Ast, n: int): bool:
+    ts := at.Get(a, n).type_str
+    if str.Len(ts) == 0 or not is_float(ts):
+        ret false
+    end
+    mut pk := 0
+    sig := runtime_fn(s, str.Equals(ts, "f32") ? "salam_fmt_f32" : "salam_fmt_f64", pk)
+    ret sig != 0 and sm.SigAt(s, sig).decl != 0
+end
+
+func lv_free_part(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int, ref: str):
+    if lv_part_raw(s, a, n):
+        irb.Call(v.ib, "", "void", "@free", irb.Args1("ptr", ref))
+    else:
+        lv_free(v, ref)
+    end
 end
 
 func lv_part_owned(s &: sm.Sema, a &: at.Ast, n: int): bool:
-    if sm.MemDebug(s):
-        ret false
-    end
     ts := at.Get(a, n).type_str
     if str.Len(ts) == 0:
         ret false
@@ -151,63 +166,65 @@ func lv_concat_chain(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int): str:
     lv_concat_parts(s, a, node.b, parts)
     need(v, LV_H_STRCAT)
     mut any_own := false
-    repeat parts.len() in i:
-        if lv_part_owned(s, a, parts.get(i)):
+    repeat parts.Len() in i:
+        if lv_part_owned(s, a, parts.Get(i)):
             any_own = true
         end
     end
-    if parts.len() == 2 and not any_own:
-        l := str_operand(v, s, a, parts.get(0))
-        r2 := str_operand(v, s, a, parts.get(1))
-        parts.free()
+    if parts.Len() == 2 and not any_own:
+        l := str_operand(v, s, a, parts.Get(0))
+        r2 := str_operand(v, s, a, parts.Get(1))
+        parts.Free()
         r := new_tmp(v)
-        emit(v, r + " = call ptr @salam_ll_strcat(ptr " + l + ", ptr " + r2 + ")")
+        irb.Call(v.ib, r, "ptr", "@salam_ll_strcat", irb.Args2("ptr", l, "ptr", r2))
         ret r
     end
     u := v.usize
     mut refs := Vector {} as Vector<str>
     mut lens := Vector {} as Vector<str>
-    repeat parts.len() in j:
-        pr := str_operand(v, s, a, parts.get(j))
-        refs.push(pr)
+    repeat parts.Len() in j:
+        pr := str_operand(v, s, a, parts.Get(j))
+        refs.Push(pr)
         ln := new_tmp(v)
-        emit(v, ln + " = call " + u + " @strlen(ptr " + pr + ")")
-        lens.push(ln)
+        irb.Call(v.ib, ln, u, "@strlen", irb.Args1("ptr", pr))
+        lens.Push(ln)
     end
-    mut sum := lens.get(0)
+    mut sum := lens.Get(0)
     mut k := 1
-    until k < lens.len():
+    until k < lens.Len():
         nx := new_tmp(v)
-        emit(v, nx + " = add " + u + " " + sum + ", " + lens.get(k))
+        irb.Bin(v.ib, nx, "add", u, sum, lens.Get(k))
         sum = nx
         k++
     end
     tot := new_tmp(v)
-    emit(v, tot + " = add " + u + " " + sum + ", 1")
+    irb.Bin(v.ib, tot, "add", u, sum, "1")
     buf := new_tmp(v)
     need(v, LV_H_ALLOC)
-    emit(v, buf + " = call ptr @salam_ll_alloc(" + u + " " + tot + ")")
+    irb.Call(v.ib, buf, "ptr", "@salam_ll_alloc", irb.Args1(u, tot))
     mut off := "0"
-    repeat refs.len() in q:
+    repeat refs.Len() in q:
         dst := new_tmp(v)
-        emit(v, dst + " = getelementptr i8, ptr " + buf + ", " + u + " " + off)
+        irb.Gep(v.ib, dst, "i8", buf, u + " " + off)
         cp := new_tmp(v)
-        emit(v, cp + " = call ptr @memcpy(ptr " + dst + ", ptr " + refs.get(q) + ", " + u + " " + lens.get(q) + ")")
+        irb.Call(
+            v.ib, cp, "ptr", "@memcpy", irb.Args3("ptr", dst, "ptr", refs.Get(q), u, lens.Get(q))
+        )
         no := new_tmp(v)
-        emit(v, no + " = add " + u + " " + off + ", " + lens.get(q))
+        irb.Bin(v.ib, no, "add", u, off, lens.Get(q))
         off = no
     end
     endp := new_tmp(v)
-    emit(v, endp + " = getelementptr i8, ptr " + buf + ", " + u + " " + off)
-    emit(v, "store i8 0, ptr " + endp)
-    repeat parts.len() in f:
-        if lv_part_owned(s, a, parts.get(f)):
-            emit(v, "call void @free(ptr " + refs.get(f) + ")")
+    irb.Gep(v.ib, endp, "i8", buf, u + " " + off)
+    irb.Store(v.ib, "i8", "0", endp, "")
+    repeat parts.Len() in f:
+        if lv_part_owned(s, a, parts.Get(f)):
+            lv_free_part(v, s, a, parts.Get(f), refs.Get(f))
         end
     end
-    parts.free()
-    refs.free()
-    lens.free()
+    parts.Free()
+    refs.Free()
+    lens.Free()
     ret buf
 end
 
@@ -247,40 +264,43 @@ func str_operand(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int): str:
     if is_bool(ts):
         t := strconst(v, "true")
         f := strconst(v, "false")
-        emit(v, r + " = select i1 " + val.ref + ", ptr " + t + ", ptr " + f)
+        irb.Select(v.ib, r, val.ref, "ptr", t, f)
     else str.Equals(ts, "char"):
         need(v, LV_H_CHARSTR)
-        emit(
-            v, r + " = call ptr @salam_ll_charstr(i32 " + conv(v, s, a, val, "i32") + ")"
-        )
+        irb.Call(v.ib, r, "ptr", "@salam_ll_charstr", irb.Args1("i32", conv(v, s, a, val, "i32")))
     else is_float(ts):
-        dref := conv(v, s, a, val, "f64")
-        fref := call_runtime_val(v, s, a, "salam_fmt_f64", "double", dref, "ptr")
+        f32 := str.Equals(ts, "f32")
+        dref := conv(v, s, a, val, f32 ? "f32" : "f64")
+        fref := call_runtime_val(
+            v, s, a, f32 ? "salam_fmt_f32" : "salam_fmt_f64", f32 ? "float" : "double", dref, "ptr"
+        )
         if str.Len(fref) > 0:
-            emit(v, r + " = select i1 true, ptr " + fref + ", ptr " + fref)
+            irb.Select(v.ib, r, "true", "ptr", fref, fref)
         else:
             need(v, LV_H_F64STR)
-            emit(
-                v, r + " = call ptr @salam_ll_f64str(double " + dref + ")"
-            )
+            irb.Call(v.ib, r, "ptr", "@salam_ll_f64str", irb.Args1("double", dref))
         end
     else is_wide_ts(ts):
         r = wide_tostr(v, s, a, val.ref, str.Equals(ts, "i128"))
     else is_int_ts(ts):
         if is_signed_ts(ts):
             need(v, LV_H_I64STR)
-            emit(
-                v, r + " = call ptr @salam_ll_i64str(i64 " + conv(v, s, a, val, "i64") + ")"
+            irb.Call(
+                v.ib, r, "ptr", "@salam_ll_i64str", irb.Args1("i64", conv(v, s, a, val, "i64"))
             )
         else:
             need(v, LV_H_U64STR)
-            emit(
-                v, r + " = call ptr @salam_ll_u64str(i64 " + conv(v, s, a, val, "u64") + ")"
+            irb.Call(
+                v.ib, r, "ptr", "@salam_ll_u64str", irb.Args1("i64", conv(v, s, a, val, "u64"))
             )
         end
     else:
         lv_error(
-            v, a, n, "string concatenation with an unsupported operand type '" + (str.Len(ts) > 0 ? ts : "?") + "'"
+            v,
+            a,
+            n,
+            "string concatenation with an unsupported operand type '" +
+                (str.Len(ts) > 0 ? ts : "?") + "'"
         )
         r = val.ref
     end
@@ -304,13 +324,13 @@ func binary_string(
         r2 := str_operand(v, s, a, node.b)
         r := new_tmp(v)
         need(v, LV_H_STRCAT)
-        emit(v, r + " = call ptr @salam_ll_strcat(ptr " + l + ", ptr " + r2 + ")")
+        irb.Call(v.ib, r, "ptr", "@salam_ll_strcat", irb.Args2("ptr", l, "ptr", r2))
         if v.in_derive:
             if lv_dv_owned(s, a, node.a):
-                emit(v, "call void @free(ptr " + l + ")")
+                lv_free_part(v, s, a, node.a, l)
             end
             if lv_dv_owned(s, a, node.b):
-                emit(v, "call void @free(ptr " + r2 + ")")
+                lv_free_part(v, s, a, node.b, r2)
             end
         end
         out2 = make_llv(r, "str")
@@ -323,7 +343,7 @@ func binary_string(
         nv := conv(v, s, a, lv_expr(v, s, a, nop), "i32")
         r3 := new_tmp(v)
         need(v, LV_H_REPEAT)
-        emit(v, r3 + " = call ptr @salam_ll_repeat(ptr " + sv + ", i32 " + nv + ")")
+        irb.Call(v.ib, r3, "ptr", "@salam_ll_repeat", irb.Args2("ptr", sv, "i32", nv))
         out2 = make_llv(r3, "str")
         ret true
     end
@@ -332,8 +352,8 @@ func binary_string(
         r4 := lv_expr(v, s, a, node.b)
         c := new_tmp(v)
         r5 := new_tmp(v)
-        emit(v, c + " = call i32 @strcmp(ptr " + l2.ref + ", ptr " + r4.ref + ")")
-        emit(v, r5 + " = icmp " + cmp_pred(op, false, true) + " i32 " + c + ", 0")
+        irb.Call(v.ib, c, "i32", "@strcmp", irb.Args2("ptr", l2.ref, "ptr", r4.ref))
+        irb.Icmp(v.ib, r5, cmp_pred(op, false, true), "i32", c, "0")
         out2 = make_llv(r5, "bool")
         ret true
     end
@@ -345,7 +365,7 @@ func binary_pow(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int): Llv:
     l := conv(v, s, a, lv_expr(v, s, a, node.a), "f64")
     r2 := conv(v, s, a, lv_expr(v, s, a, node.b), "f64")
     r := new_tmp(v)
-    emit(v, r + " = call double @llvm.pow.f64(double " + l + ", double " + r2 + ")")
+    irb.Call(v.ib, r, "double", "@llvm.pow.f64", irb.Args2("double", l, "double", r2))
     if str.Len(node.type_str) > 0 and not is_float(node.type_str):
         ret make_llv(conv(v, s, a, make_llv(r, "f64"), node.type_str), node.type_str)
     end
@@ -409,9 +429,9 @@ end
 
 func pick_arity(s &: sm.Sema, symid: int, want: int): int:
     sy := sm.SymAt(s, symid)
-    repeat sy.overloads.len() in i:
-        sigid := sy.overloads.get(i)
-        if sm.SigAt(s, sigid).params.len() == want:
+    repeat sy.overloads.Len() in i:
+        sigid := sy.overloads.Get(i)
+        if sm.SigAt(s, sigid).params.Len() == want:
             ret sigid
         end
     end
@@ -419,7 +439,15 @@ func pick_arity(s &: sm.Sema, symid: int, want: int): int:
 end
 
 func op_call(
-    v &: Lv, s &: sm.Sema, a &: at.Ast, recv: int, sname2: str, ss: int, mname: str, rhs: int, out2 &: Llv
+    v &: Lv,
+    s &: sm.Sema,
+    a &: at.Ast,
+    recv: int,
+    sname2: str,
+    ss: int,
+    mname: str,
+    rhs: int,
+    out2 &: Llv
 ): bool:
     ms := sm.LookupLocal(s, sm.SymAt(s, ss).members, mname)
     if ms == 0 or sm.SymAt(s, ms).kind != sm.SYM_METHOD:
@@ -436,25 +464,25 @@ func op_call(
     ensure_fn(v, s, a, sm.SigAt(s, sig).decl, ss, osc)
     recvn := at.Get(a, recv)
     recvref := is_ptr_ts(recvn.type_str) ? lv_expr(v, s, a, recv).ref : lv_addr_of(v, s, a, recv).ptr
-    mut argsb := "ptr " + recvref
+    mut argsb := irb.Args1("ptr", recvref)
     if rhs != 0:
         sg := sm.SigAt(s, sig)
-        mut pts := sg.params.len() > 0 ? sm.ToString(s, sg.params.get(0)) : ""
+        mut pts := sg.params.Len() > 0 ? sm.ToString(s, sg.params.Get(0)) : ""
         rv := lv_expr(v, s, a, rhs)
         if str.Len(pts) == 0:
             pts = rv.ts
         end
-        argsb = argsb + ", " + ty_of(v, s, a, pts) + " " + conv(v, s, a, rv, pts)
+        irb.ArgAdd(argsb, ty_of(v, s, a, pts), conv(v, s, a, rv, pts))
     end
     rts := sm.ToString(s, sm.SigAt(s, sig).ret_type)
     fname := mangle(v, s, sname2, mname, sig)
     if str.Equals(rts, "void"):
-        emit(v, "call void " + gsym(fname) + "(" + argsb + ")")
+        irb.Call(v.ib, "", "void", gsym(fname), argsb)
         out2 = make_llv("0", "void")
         ret true
     end
     r := new_tmp(v)
-    emit(v, r + " = call " + ty_of(v, s, a, rts) + " " + gsym(fname) + "(" + argsb + ")")
+    irb.Call(v.ib, r, ty_of(v, s, a, rts), gsym(fname), argsb)
     out2 = make_llv(r, rts)
     ret true
 end
@@ -488,15 +516,125 @@ func lv_index_set(v &: Lv, s &: sm.Sema, a &: at.Ast, idx: int, value: int): boo
     an := at.Get(a, idxn.a)
     recv := is_ptr_ts(an.type_str) ? lv_expr(v, s, a, idxn.a).ref : lv_addr_of(v, s, a, idxn.a).ptr
     sg := sm.SigAt(s, sig)
-    p0 := sm.ToString(s, sg.params.get(0))
-    p1 := sm.ToString(s, sg.params.get(1))
+    p0 := sm.ToString(s, sg.params.Get(0))
+    p1 := sm.ToString(s, sg.params.Get(1))
     iv := conv(v, s, a, lv_expr(v, s, a, idxn.b), p0)
     vv := conv(v, s, a, lv_expr(v, s, a, value), p1)
     fname := mangle(v, s, sname2, "operator_index_set", sig)
-    emit(
-        v, "call void " + gsym(fname) + "(ptr " + recv + ", " + ty_of(v, s, a, p0) + " " + iv + ", " + ty_of(v, s, a, p1) + " " + vv + ")"
+    irb.Call(
+        v.ib,
+        "",
+        "void",
+        gsym(fname),
+        irb.Args3("ptr", recv, ty_of(v, s, a, p0), iv, ty_of(v, s, a, p1), vv)
     )
     ret true
+end
+
+func lv_ovf_ts_ok(v &: Lv, ts: str): bool:
+    ret v.safe and not co.NoOvf() and is_int_ts(ts) and is_signed_ts(ts) and not is_wide_ts(ts) and
+        not str.Equals(ts, "char") and not str.Equals(ts, "bool")
+end
+
+func lv_ovf_min(bits: int): str:
+    if bits == 8:
+        ret "-128"
+    end
+    if bits == 16:
+        ret "-32768"
+    end
+    if bits == 32:
+        ret "-2147483648"
+    end
+    ret "-9223372036854775808"
+end
+
+func lv_ovf_branch(v &: Lv, a &: at.Ast, n: int, kind: int, bad: str):
+    okL := new_lbl(v, "ov_ok")
+    badL := new_lbl(v, "ov_bad")
+    irb.CondBr(v.ib, bad, badL, okL)
+    emit_label(v, badL)
+    lv_ovf_die(v, a, n, kind)
+    emit_label(v, okL)
+end
+
+func lv_ovf_die(v &: Lv, a &: at.Ast, n: int, kind: int):
+    need(v, LV_H_OUTBUF)
+    irb.Call(v.ib, "", "void", "@salam_out_flush", irb.NewArgs())
+    loc := loc_ref(v, a, n)
+    irb.Call(
+        v.ib,
+        "",
+        "void",
+        "@salam_ovf_at",
+        irb.Args2("i32", co.I64Toa(kind as i64), "ptr", (str.Len(loc) > 0 ? loc : "null"))
+    )
+    irb.Unreachable(v.ib)
+end
+
+func lv_ovf_arith(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int, op: int, ts: str, x: str, y: str): str:
+    ity := ty_of(v, s, a, ts)
+    bits := int_bits(v, ts)
+    r := new_tmp(v)
+    if op == tok.TK_PLUS or op == tok.TK_MINUS:
+        add := op == tok.TK_PLUS
+        irb.Bin(v.ib, r, add ? "add" : "sub", ity, x, y)
+        t1 := new_tmp(v)
+        t2 := new_tmp(v)
+        t3 := new_tmp(v)
+        c := new_tmp(v)
+        if add:
+            irb.Bin(v.ib, t1, "xor", ity, x, r)
+            irb.Bin(v.ib, t2, "xor", ity, y, r)
+        else:
+            irb.Bin(v.ib, t1, "xor", ity, x, y)
+            irb.Bin(v.ib, t2, "xor", ity, x, r)
+        end
+        irb.Bin(v.ib, t3, "and", ity, t1, t2)
+        irb.Icmp(v.ib, c, "slt", ity, t3, "0")
+        lv_ovf_branch(v, a, n, add ? 0 : 1, c)
+        ret r
+    end
+    if bits < 64:
+        wty := "i" + co.I64Toa((bits * 2) as i64)
+        wx := new_tmp(v)
+        wy := new_tmp(v)
+        wm := new_tmp(v)
+        tr := new_tmp(v)
+        back := new_tmp(v)
+        c2 := new_tmp(v)
+        irb.Cast(v.ib, wx, "sext", ity, x, wty)
+        irb.Cast(v.ib, wy, "sext", ity, y, wty)
+        irb.Bin(v.ib, wm, "mul", wty, wx, wy)
+        irb.Cast(v.ib, tr, "trunc", wty, wm, ity)
+        irb.Cast(v.ib, back, "sext", ity, tr, wty)
+        irb.Icmp(v.ib, c2, "ne", wty, back, wm)
+        lv_ovf_branch(v, a, n, 2, c2)
+        ret tr
+    end
+    a1 := new_tmp(v)
+    b1 := new_tmp(v)
+    o1 := new_tmp(v)
+    small := new_tmp(v)
+    slowL := new_lbl(v, "ov_slow")
+    badL := new_lbl(v, "ov_bad")
+    okL := new_lbl(v, "ov_ok")
+    irb.Bin(v.ib, r, "mul", "i64", x, y)
+    irb.Bin(v.ib, a1, "add", "i64", x, "2147483648")
+    irb.Bin(v.ib, b1, "add", "i64", y, "2147483648")
+    irb.Bin(v.ib, o1, "or", "i64", a1, b1)
+    irb.Icmp(v.ib, small, "ult", "i64", o1, "4294967296")
+    irb.CondBr(v.ib, small, okL, slowL)
+    emit_label(v, slowL)
+    sc := new_tmp(v)
+    sb := new_tmp(v)
+    irb.Call(v.ib, sc, "i64", "@salam_smul64_ovf", irb.Args2("i64", x, "i64", y))
+    irb.Icmp(v.ib, sb, "ne", "i64", sc, "0")
+    irb.CondBr(v.ib, sb, badL, okL)
+    emit_label(v, badL)
+    lv_ovf_die(v, a, n, 2)
+    emit_label(v, okL)
+    ret r
 end
 
 func lv_binary(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int): Llv:
@@ -519,7 +657,7 @@ func lv_binary(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int): Llv:
                 ret out2
             end
             r := new_tmp(v)
-            emit(v, r + " = xor i1 " + out2.ref + ", true")
+            irb.Bin(v.ib, r, "xor", "i1", out2.ref, "true")
             ret make_llv(r, "bool")
         end
     end
@@ -537,22 +675,20 @@ func lv_binary(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int): Llv:
         endL := new_lbl(v, "sc_end")
         la := as_i1(v, s, a, lv_expr(v, s, a, node.a))
         if is_and:
-            emit_term(v, "br i1 " + la + ", label %" + rhsL + ", label %" + scL)
+            irb.CondBr(v.ib, la, rhsL, scL)
         else:
-            emit_term(v, "br i1 " + la + ", label %" + scL + ", label %" + rhsL)
+            irb.CondBr(v.ib, la, scL, rhsL)
         end
         emit_label(v, scL)
-        emit_term(v, "br label %" + endL)
+        irb.Br(v.ib, endL)
         emit_label(v, rhsL)
         lb := as_i1(v, s, a, lv_expr(v, s, a, node.b))
-        emit_term(v, "br label %" + joinL)
+        irb.Br(v.ib, joinL)
         emit_label(v, joinL)
-        emit_term(v, "br label %" + endL)
+        irb.Br(v.ib, endL)
         emit_label(v, endL)
         r2 := new_tmp(v)
-        emit(
-            v, r2 + " = phi i1 [ " + (is_and ? "false" : "true") + ", %" + scL + " ], [ " + lb + ", %" + joinL + " ]"
-        )
+        irb.Phi2(v.ib, r2, "i1", is_and ? "false" : "true", scL, lb, joinL)
         ret make_llv(r2, "bool")
     end
     if op == tok.TK_POWER:
@@ -567,9 +703,7 @@ func lv_binary(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int): Llv:
             lc := to_ptr(v, s, a, lval)
             rc := to_ptr(v, s, a, rval)
             r3 := new_tmp(v)
-            emit(
-                v, r3 + " = icmp " + cmp_pred(op, false, false) + " ptr " + lc + ", " + rc
-            )
+            irb.Icmp(v.ib, r3, cmp_pred(op, false, false), "ptr", lc, rc)
             ret make_llv(r3, "bool")
         end
         common := common_ts(v, lval.ts, rval.ts)
@@ -577,9 +711,13 @@ func lv_binary(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int): Llv:
         rc2 := conv(v, s, a, rval, common)
         flt := is_float(common)
         r4 := new_tmp(v)
-        emit(
-            v, r4 + " = " + (flt ? "fcmp" : "icmp") + " " + cmp_pred(op, flt, is_signed_ts(common)) + " " + ty_of(v, s, a, common) + " " + lc2 + ", " + rc2
-        )
+        cpred := cmp_pred(op, flt, is_signed_ts(common))
+        cty := ty_of(v, s, a, common)
+        if flt:
+            irb.Fcmp(v.ib, r4, cpred, cty, lc2, rc2)
+        else:
+            irb.Icmp(v.ib, r4, cpred, cty, lc2, rc2)
+        end
         ret make_llv(r4, "bool")
     end
 
@@ -595,10 +733,8 @@ func lv_binary(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int): Llv:
     mut rcs := rc3
     if (op == tok.TK_SHL or op == tok.TK_SHR) and is_int_ts(rt):
         rmask := new_tmp(v)
-        emit(
-            v, rmask + " = and " + ty_of(v, s, a, rt) + " " + rc3 + ", " + co.I64Toa(
-                (int_bits(v, rt) - 1) as i64
-            )
+        irb.Bin(
+            v.ib, rmask, "and", ty_of(v, s, a, rt), rc3, co.I64Toa((int_bits(v, rt) - 1) as i64)
         )
         rcs = rmask
     end
@@ -606,22 +742,68 @@ func lv_binary(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int): Llv:
         wide_zero_check(v, rcs, op)
         ret make_llv(wide_divmod(v, s, a, op, str.Equals(rt, "i128"), lc3, rcs), rt)
     end
-    if v.div_check and (op == tok.TK_SLASH or op == tok.TK_PERCENT) and is_int_ts(rt) and not lv_is_int_lit(a, node.b):
+    if v.div_check and (op == tok.TK_SLASH or op == tok.TK_PERCENT) and is_int_ts(rt) and
+        not lv_is_int_lit(a, node.b):
         nzL := new_lbl(v, "dz_ok")
         zL := new_lbl(v, "dz_zero")
         zc := new_tmp(v)
-        emit(v, zc + " = icmp eq " + ty_of(v, s, a, rt) + " " + rcs + ", 0")
-        emit_term(v, "br i1 " + zc + ", label %" + zL + ", label %" + nzL)
+        irb.Icmp(v.ib, zc, "eq", ty_of(v, s, a, rt), rcs, "0")
+        irb.CondBr(v.ib, zc, zL, nzL)
         emit_label(v, zL)
         need(v, LV_H_OUTBUF)
-        emit(v, "call void @salam_out_flush()")
-        emit(v, new_tmp(v) + " = call i64 @salam_div0(i32 " + (op == tok.TK_PERCENT ? "1" : "0") + ")")
-        emit_term(v, "unreachable")
+        irb.Call(v.ib, "", "void", "@salam_out_flush", irb.NewArgs())
+        dzloc := v.safe ? loc_ref(v, a, n) : ""
+        if str.Len(dzloc) > 0:
+            irb.Call(
+                v.ib,
+                new_tmp(v),
+                "i64",
+                "@salam_div0_at",
+                irb.Args2("i32", (op == tok.TK_PERCENT ? "1" : "0"), "ptr", dzloc)
+            )
+        else:
+            irb.Call(
+                v.ib,
+                new_tmp(v),
+                "i64",
+                "@salam_div0",
+                irb.Args1("i32", (op == tok.TK_PERCENT ? "1" : "0"))
+            )
+        end
+        irb.Unreachable(v.ib)
         emit_label(v, nzL)
     end
+    if (op == tok.TK_SLASH or op == tok.TK_PERCENT) and is_int_ts(rt) and is_signed_ts(rt) and
+        not lv_is_lit_not_m1(a, node.b):
+        ity := ty_of(v, s, a, rt)
+        m1 := new_tmp(v)
+        irb.Icmp(v.ib, m1, "eq", ity, rcs, "-1")
+        if lv_ovf_ts_ok(v, rt):
+            im := new_tmp(v)
+            ib := new_tmp(v)
+            irb.Icmp(v.ib, im, "eq", ity, lc3, lv_ovf_min(int_bits(v, rt)))
+            irb.Bin(v.ib, ib, "and", "i1", m1, im)
+            lv_ovf_branch(v, a, n, op == tok.TK_PERCENT ? 5 : 4, ib)
+        end
+        dsafe := new_tmp(v)
+        irb.Select(v.ib, dsafe, m1, ity, "1", rcs)
+        q := new_tmp(v)
+        irb.Bin(v.ib, q, o, ity, lc3, dsafe)
+        if op == tok.TK_PERCENT:
+            ret make_llv(q, rt)
+        end
+        nq := new_tmp(v)
+        irb.Bin(v.ib, nq, "sub", ity, "0", lc3)
+        r6 := new_tmp(v)
+        irb.Select(v.ib, r6, m1, ity, nq, q)
+        ret make_llv(r6, rt)
+    end
+    if (op == tok.TK_PLUS or op == tok.TK_MINUS or op == tok.TK_STAR) and lv_ovf_ts_ok(v, rt):
+        ret make_llv(lv_ovf_arith(v, s, a, n, op, rt, lc3, rcs), rt)
+    end
     r5 := new_tmp(v)
-    nw := nowrap_flag(v, op, flt2, is_signed_ts(rt))
-    emit(v, r5 + " = " + o + nw + " " + ty_of(v, s, a, rt) + " " + lc3 + ", " + rcs)
+    nw := nowrap_flag(v, op, flt2)
+    irb.Bin(v.ib, r5, o + nw, ty_of(v, s, a, rt), lc3, rcs)
     ret make_llv(r5, rt)
 end
 
@@ -641,7 +823,7 @@ func lv_unary(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int): Llv:
     if node.op == tok.TK_NOT:
         vv := as_i1(v, s, a, lv_expr(v, s, a, node.a))
         r := new_tmp(v)
-        emit(v, r + " = xor i1 " + vv + ", true")
+        irb.Bin(v.ib, r, "xor", "i1", vv, "true")
         ret make_llv(r, "bool")
     end
     if node.op == tok.TK_MINUS:
@@ -650,9 +832,15 @@ func lv_unary(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int): Llv:
         cv := conv(v, s, a, val, rt)
         r2 := new_tmp(v)
         if is_float(rt):
-            emit(v, r2 + " = fneg " + ty_of(v, s, a, rt) + " " + cv)
+            irb.Fneg(v.ib, r2, ty_of(v, s, a, rt), cv)
         else:
-            emit(v, r2 + " = sub " + ty_of(v, s, a, rt) + " 0, " + cv)
+            if lv_ovf_ts_ok(v, rt) and at.KindOf(a, node.a) != at.AST_LITERAL:
+                nity := ty_of(v, s, a, rt)
+                nm := new_tmp(v)
+                irb.Icmp(v.ib, nm, "eq", nity, cv, lv_ovf_min(int_bits(v, rt)))
+                lv_ovf_branch(v, a, n, 3, nm)
+            end
+            irb.Bin(v.ib, r2, "sub", ty_of(v, s, a, rt), "0", cv)
         end
         ret make_llv(r2, rt)
     end
@@ -661,7 +849,7 @@ func lv_unary(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int): Llv:
         rt2 := str.Len(node.type_str) > 0 ? node.type_str : val2.ts
         cv2 := conv(v, s, a, val2, rt2)
         r3 := new_tmp(v)
-        emit(v, r3 + " = xor " + ty_of(v, s, a, rt2) + " " + cv2 + ", -1")
+        irb.Bin(v.ib, r3, "xor", ty_of(v, s, a, rt2), cv2, "-1")
         ret make_llv(r3, rt2)
     end
     lv_error(v, a, n, "unary operator")
@@ -671,7 +859,7 @@ end
 func lv_incdec(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int): Llv:
     node := at.Get(a, n)
     tgt := node.a
-    tk := tgt != 0 ? at.KindOf(a, tgt) : 0 - 1
+    tk := tgt != 0 ? at.KindOf(a, tgt) : -1
     if tgt == 0 or (
         tk != at.AST_IDENTIFIER and tk != at.AST_MEMBER and tk != at.AST_INDEX
     ):
@@ -681,34 +869,42 @@ func lv_incdec(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int): Llv:
     addr := lv_addr_of(v, s, a, tgt)
     ts := addr.ts
     oldv := new_tmp(v)
-    emit(v, oldv + " = load " + ty_of(v, s, a, ts) + ", ptr " + addr.ptr + addr.tbaa)
+    irb.Load(v.ib, oldv, ty_of(v, s, a, ts), addr.ptr, addr.tbaa)
     flt := is_float(ts)
     step := flt ? "1.0" : "1"
     ik := node.op == tok.TK_PLUS_PLUS ? tok.TK_PLUS : tok.TK_MINUS
     op2 := arith_op(ik, flt, is_signed_ts(ts))
-    newv := new_tmp(v)
-    nw2 := nowrap_flag(v, ik, flt, is_signed_ts(ts))
-    emit(v, newv + " = " + op2 + nw2 + " " + ty_of(v, s, a, ts) + " " + oldv + ", " + step)
-    emit(v, "store " + ty_of(v, s, a, ts) + " " + newv + ", ptr " + addr.ptr + addr.tbaa)
+    mut newv := new_tmp(v)
+    nw2 := nowrap_flag(v, ik, flt)
+    if lv_ovf_ts_ok(v, ts):
+        newv = lv_ovf_arith(v, s, a, n, ik, ts, oldv, "1")
+    else:
+        irb.Bin(v.ib, newv, op2 + nw2, ty_of(v, s, a, ts), oldv, step)
+    end
+    irb.Store(v.ib, ty_of(v, s, a, ts), newv, addr.ptr, addr.tbaa)
     ret make_llv(node.is_prefix ? newv : oldv, ts)
 end
 
 func write_free(v &: Lv, ref: str, err: bool):
     ln := new_tmp(v)
-    emit(v, ln + " = call " + v.usize + " @strlen(ptr " + ref + ")")
+    irb.Call(v.ib, ln, v.usize, "@strlen", irb.Args1("ptr", ref))
     if err:
-        emit(
-            v, new_tmp(v) + " = call " + v.usize + " @" + write_name(v) + "(i32 2, ptr " + ref + ", " + v.usize + " " + ln + ")"
+        irb.Call(
+            v.ib,
+            new_tmp(v),
+            v.usize,
+            "@" + write_name(v),
+            irb.Args3("i32", "2", "ptr", ref, v.usize, ln)
         )
     else:
         mut n64 := ln
         if not str.Equals(v.usize, "i64"):
             z := new_tmp(v)
-            emit(v, z + " = zext " + v.usize + " " + ln + " to i64")
+            irb.Cast(v.ib, z, "zext", v.usize, ln, "i64")
             n64 = z
         end
         need(v, LV_H_OUTBUF)
-        emit(v, "call void @salam_out_write(ptr " + ref + ", i64 " + n64 + ")")
+        irb.Call(v.ib, "", "void", "@salam_out_write", irb.Args2("ptr", ref, "i64", n64))
     end
 end
 
@@ -716,19 +912,29 @@ func lower_print_free(
     v &: Lv, s &: sm.Sema, a &: at.Ast, segs &: Vector<cg.PfSeg>, err: bool
 ):
     mut i := 0
-    until i < segs.len():
-        sg := segs.get(i)
+    until i < segs.Len():
+        sg := segs.Get(i)
         if sg.kind == cg.PF_LIT:
             n := str.Len(sg.text)
             if n > 0:
                 lit := strconst(v, sg.text)
                 if err:
-                    emit(
-                        v, new_tmp(v) + " = call " + v.usize + " @" + write_name(v) + "(i32 2, ptr " + lit + ", " + v.usize + " " + co.I64Toa(n as i64) + ")"
+                    irb.Call(
+                        v.ib,
+                        new_tmp(v),
+                        v.usize,
+                        "@" + write_name(v),
+                        irb.Args3("i32", "2", "ptr", lit, v.usize, co.I64Toa(n as i64))
                     )
                 else:
                     need(v, LV_H_OUTBUF)
-                    emit(v, "call void @salam_out_write(ptr " + lit + ", i64 " + co.I64Toa(n as i64) + ")")
+                    irb.Call(
+                        v.ib,
+                        "",
+                        "void",
+                        "@salam_out_write",
+                        irb.Args2("ptr", lit, "i64", co.I64Toa(n as i64))
+                    )
                 end
             end
             i++
@@ -741,17 +947,38 @@ func lower_print_free(
         else sg.kind == cg.PF_BOOL:
             ref = call_runtime_val(v, s, a, "salam_tostr_bool", "i1", val.ref, "ptr")
         else sg.kind == cg.PF_CHAR:
-            ref = call_runtime_val(v, s, a, "salam_char_from_code", "i32", conv(v, s, a, val, "i32"), "ptr")
+            ref = call_runtime_val(
+                v, s, a, "salam_char_from_code", "i32", conv(v, s, a, val, "i32"), "ptr"
+            )
         else sg.kind == cg.PF_I32:
-            ref = call_runtime_val(v, s, a, "salam_tostr_i32", "i32", conv(v, s, a, val, "i32"), "ptr")
+            ref = call_runtime_val(
+                v, s, a, "salam_tostr_i32", "i32", conv(v, s, a, val, "i32"), "ptr"
+            )
         else sg.kind == cg.PF_U32:
-            ref = call_runtime_val(v, s, a, "salam_tostr_u32", "i32", conv(v, s, a, val, "u32"), "ptr")
+            ref = call_runtime_val(
+                v, s, a, "salam_tostr_u32", "i32", conv(v, s, a, val, "u32"), "ptr"
+            )
         else sg.kind == cg.PF_I64:
-            ref = call_runtime_val(v, s, a, "salam_tostr_i64", "i64", conv(v, s, a, val, "i64"), "ptr")
+            ref = call_runtime_val(
+                v, s, a, "salam_tostr_i64", "i64", conv(v, s, a, val, "i64"), "ptr"
+            )
         else sg.kind == cg.PF_U64 or sg.kind == cg.PF_SIZE:
-            ref = call_runtime_val(v, s, a, "salam_tostr_u64", "i64", conv(v, s, a, val, "u64"), "ptr")
+            ref = call_runtime_val(
+                v, s, a, "salam_tostr_u64", "i64", conv(v, s, a, val, "u64"), "ptr"
+            )
         else sg.kind == cg.PF_I128 or sg.kind == cg.PF_U128:
             ref = wide_tostr(v, s, a, val.ref, sg.kind == cg.PF_I128)
+        else sg.kind == cg.PF_F64:
+            f32 := str.Equals(at.Get(a, sg.expr).type_str, "f32")
+            ref = call_runtime_val(
+                v,
+                s,
+                a,
+                f32 ? "salam_tostr_f32" : "salam_tostr_f64",
+                f32 ? "float" : "double",
+                conv(v, s, a, val, f32 ? "f32" : "f64"),
+                "ptr"
+            )
         else:
             ref = strconst(v, "<f64>")
         end
@@ -760,7 +987,7 @@ func lower_print_free(
         end
         write_free(v, ref, err)
         if sg.kind == cg.PF_STR and lv_is_derived_call(a, sg.expr):
-            emit(v, "call void @free(ptr " + ref + ")")
+            lv_free(v, ref)
         end
         i++
     end
@@ -771,66 +998,88 @@ func lower_print_buf(
 ):
     need(v, LV_H_OUTBUF)
     mut refs := Vector {} as Vector<str>
-    defer refs.free()
-    repeat segs.len() in i:
-        sg := segs.get(i)
+    defer refs.Free()
+    repeat segs.Len() in i:
+        sg := segs.Get(i)
         if sg.kind == cg.PF_LIT:
-            refs.push("")
+            refs.Push("")
             continue
         end
         val := lv_expr(v, s, a, sg.expr)
         if sg.kind == cg.PF_STR or sg.kind == cg.PF_BOOL:
-            refs.push(val.ref)
+            refs.Push(val.ref)
         else sg.kind == cg.PF_CHAR:
-            refs.push(conv(v, s, a, val, "i32"))
+            refs.Push(conv(v, s, a, val, "i32"))
         else sg.kind == cg.PF_F64:
-            refs.push(call_runtime_val(v, s, a, "salam_fmt_f64", "double", conv(v, s, a, val, "f64"), "ptr"))
+            f32 := str.Equals(at.Get(a, sg.expr).type_str, "f32")
+            refs.Push(
+                call_runtime_val(
+                    v,
+                    s,
+                    a,
+                    f32 ? "salam_fmt_f32" : "salam_fmt_f64",
+                    f32 ? "float" : "double",
+                    conv(v, s, a, val, f32 ? "f32" : "f64"),
+                    "ptr"
+                )
+            )
         else sg.kind == cg.PF_I128 or sg.kind == cg.PF_U128:
-            refs.push(wide_tostr(v, s, a, val.ref, sg.kind == cg.PF_I128))
+            refs.Push(wide_tostr(v, s, a, val.ref, sg.kind == cg.PF_I128))
         else sg.kind == cg.PF_U32 or sg.kind == cg.PF_U64 or sg.kind == cg.PF_SIZE:
-            refs.push(conv(v, s, a, val, "u64"))
+            refs.Push(conv(v, s, a, val, "u64"))
         else:
-            refs.push(conv(v, s, a, val, "i64"))
+            refs.Push(conv(v, s, a, val, "i64"))
         end
     end
-    emit(v, "call void @salam_out_lock()")
+    irb.Call(v.ib, "", "void", "@salam_out_lock", irb.NewArgs())
     if err:
-        emit(v, "call void @salam_out_flush_l()")
+        irb.Call(v.ib, "", "void", "@salam_out_flush_l", irb.NewArgs())
     end
-    repeat segs.len() in j:
-        sg := segs.get(j)
-        r := refs.get(j)
+    repeat segs.Len() in j:
+        sg := segs.Get(j)
+        r := refs.Get(j)
         if sg.kind == cg.PF_LIT:
             tn := str.Len(sg.text)
             if tn > 0:
-                emit(v, "call void @salam_out_write(ptr " + strconst(v, sg.text) + ", i64 " + co.I64Toa(tn as i64) + ")")
+                irb.Call(
+                    v.ib,
+                    "",
+                    "void",
+                    "@salam_out_write",
+                    irb.Args2("ptr", strconst(v, sg.text), "i64", co.I64Toa(tn as i64))
+                )
             end
-        else sg.kind == cg.PF_STR or sg.kind == cg.PF_F64 or sg.kind == cg.PF_I128 or sg.kind == cg.PF_U128:
-            emit(v, "call void @salam_out_str(ptr " + r + ")")
+        else sg.kind == cg.PF_STR or sg.kind == cg.PF_F64 or sg.kind == cg.PF_I128 or
+            sg.kind == cg.PF_U128:
+            irb.Call(v.ib, "", "void", "@salam_out_str", irb.Args1("ptr", r))
         else sg.kind == cg.PF_BOOL:
             sp := new_tmp(v)
-            emit(v, sp + " = select i1 " + r + ", ptr " + strconst(v, "true") + ", ptr " + strconst(v, "false"))
+            irb.Select(v.ib, sp, r, "ptr", strconst(v, "true"), strconst(v, "false"))
             sl := new_tmp(v)
-            emit(v, sl + " = select i1 " + r + ", i64 4, i64 5")
-            emit(v, "call void @salam_out_write(ptr " + sp + ", i64 " + sl + ")")
+            irb.Select(v.ib, sl, r, "i64", "4", "5")
+            irb.Call(v.ib, "", "void", "@salam_out_write", irb.Args2("ptr", sp, "i64", sl))
         else sg.kind == cg.PF_CHAR:
-            emit(v, "call void @salam_out_byte(i32 " + r + ")")
+            irb.Call(v.ib, "", "void", "@salam_out_byte", irb.Args1("i32", r))
         else sg.kind == cg.PF_U32 or sg.kind == cg.PF_U64 or sg.kind == cg.PF_SIZE:
-            emit(v, "call void @salam_out_u64(i64 " + r + ")")
+            irb.Call(v.ib, "", "void", "@salam_out_u64", irb.Args1("i64", r))
         else:
-            emit(v, "call void @salam_out_i64(i64 " + r + ")")
+            irb.Call(v.ib, "", "void", "@salam_out_i64", irb.Args1("i64", r))
         end
     end
     if err:
-        emit(v, "call void @salam_out_flush_fd_l(i32 2)")
+        irb.Call(v.ib, "", "void", "@salam_out_flush_fd_l", irb.Args1("i32", "2"))
     else:
-        emit(v, "call void @salam_out_end1()")
+        irb.Call(v.ib, "", "void", "@salam_out_end1", irb.NewArgs())
     end
-    emit(v, "call void @salam_out_unlock()")
-    repeat segs.len() in fi:
-        fsg := segs.get(fi)
-        if (fsg.kind == cg.PF_STR and lv_is_derived_call(a, fsg.expr)) or fsg.kind == cg.PF_I128 or fsg.kind == cg.PF_U128:
-            emit(v, "call void @free(ptr " + refs.get(fi) + ")")
+    irb.Call(v.ib, "", "void", "@salam_out_unlock", irb.NewArgs())
+    repeat segs.Len() in fi:
+        fsg := segs.Get(fi)
+        tracked := (fsg.kind == cg.PF_STR and lv_is_derived_call(a, fsg.expr)) or
+            fsg.kind == cg.PF_I128 or fsg.kind == cg.PF_U128
+        if tracked:
+            lv_free(v, refs.Get(fi))
+        else fsg.kind == cg.PF_F64 and str.Len(refs.Get(fi)) > 0:
+            irb.Call(v.ib, "", "void", "@free", irb.Args1("ptr", refs.Get(fi)))
         end
     end
 end
@@ -839,15 +1088,15 @@ func lv_lower_print(
     v &: Lv, s &: sm.Sema, a &: at.Ast, n: int, nl: bool, err: bool
 ):
     mut segs := Vector {} as Vector<cg.PfSeg>
-    defer segs.free()
+    defer segs.Free()
     cg.PfBuild(a, n, nl, segs)
-    if segs.len() == 0:
+    if segs.Len() == 0:
         ret
     end
 
     if v.freestanding:
         lower_print_free(v, s, a, segs, err)
-        emit(v, "call void @salam_out_flush()")
+        irb.Call(v.ib, "", "void", "@salam_out_flush", irb.NewArgs())
         ret
     end
 
@@ -856,28 +1105,32 @@ func lv_lower_print(
     if buffered:
         mut all_lit := true
         mut i := 0
-        until i < segs.len() and all_lit:
-            if segs.get(i).kind != cg.PF_LIT:
+        until i < segs.Len() and all_lit:
+            if segs.Get(i).kind != cg.PF_LIT:
                 all_lit = false
             end
             i++
         end
         if all_lit:
             mut raw := co.SbNew()
-            repeat segs.len() in j:
-                co.SbPuts(raw, segs.get(j).text)
+            repeat segs.Len() in j:
+                co.SbPuts(raw, segs.Get(j).text)
             end
             rawlen := co.SbLen(raw)
             lit := strconst(v, co.SbCstr(raw))
             co.SbFree(raw)
             if rawlen > (0 as i64):
                 need(v, LV_H_OUTBUF)
-                emit(v, "call void @salam_out_lock()")
-                emit(
-                    v, "call void @salam_out_write(ptr " + lit + ", i64 " + co.I64Toa(rawlen) + ")"
+                irb.Call(v.ib, "", "void", "@salam_out_lock", irb.NewArgs())
+                irb.Call(
+                    v.ib,
+                    "",
+                    "void",
+                    "@salam_out_write",
+                    irb.Args2("ptr", lit, "i64", co.I64Toa(rawlen))
                 )
-                emit(v, "call void @salam_out_end1()")
-                emit(v, "call void @salam_out_unlock()")
+                irb.Call(v.ib, "", "void", "@salam_out_end1", irb.NewArgs())
+                irb.Call(v.ib, "", "void", "@salam_out_unlock", irb.NewArgs())
             end
             ret
         end
@@ -889,11 +1142,13 @@ func lv_lower_print(
     end
 
     mut fmt := co.SbNew()
-    mut argsb := co.SbNew()
+    mut argsb := irb.NewArgs()
     mut dfree := Vector {} as Vector<str>
-    defer dfree.free()
-    repeat segs.len() in k:
-        sg := segs.get(k)
+    defer dfree.Free()
+    mut rawfree := Vector {} as Vector<str>
+    defer rawfree.Free()
+    repeat segs.Len() in k:
+        sg := segs.Get(k)
         if sg.kind == cg.PF_LIT:
             tn := str.Len(sg.text)
             mut ti := 0
@@ -908,88 +1163,121 @@ func lv_lower_print(
         else:
             val := lv_expr(v, s, a, sg.expr)
             co.SbPuts(fmt, cg.PfSpec(sg.kind))
-            mut av := ""
+            mut avt := ""
+            mut avv := ""
             if sg.kind == cg.PF_STR:
-                av = ", ptr " + val.ref
+                avt = "ptr"
+                avv = val.ref
                 if lv_is_derived_call(a, sg.expr):
-                    dfree.push(val.ref)
+                    dfree.Push(val.ref)
                 end
             else sg.kind == cg.PF_I128 or sg.kind == cg.PF_U128:
                 wide_s := wide_tostr(v, s, a, val.ref, sg.kind == cg.PF_I128)
-                av = ", ptr " + wide_s
-                dfree.push(wide_s)
+                avt = "ptr"
+                avv = wide_s
+                dfree.Push(wide_s)
             else sg.kind == cg.PF_BOOL:
                 t2 := strconst(v, "true")
                 f2 := strconst(v, "false")
                 sel := new_tmp(v)
-                emit(
-                    v, sel + " = select i1 " + val.ref + ", ptr " + t2 + ", ptr " + f2
-                )
-                av = ", ptr " + sel
+                irb.Select(v.ib, sel, val.ref, "ptr", t2, f2)
+                avt = "ptr"
+                avv = sel
             else sg.kind == cg.PF_CHAR:
-                av = ", i32 " + conv(v, s, a, val, "i32")
+                avt = "i32"
+                avv = conv(v, s, a, val, "i32")
             else sg.kind == cg.PF_F64:
-                dref := conv(v, s, a, val, "f64")
+                f32 := str.Equals(at.Get(a, sg.expr).type_str, "f32")
+                dref := conv(v, s, a, val, f32 ? "f32" : "f64")
                 fref := call_runtime_val(
-                    v, s, a, "salam_fmt_f64", "double", dref, "ptr"
+                    v,
+                    s,
+                    a,
+                    f32 ? "salam_fmt_f32" : "salam_fmt_f64",
+                    f32 ? "float" : "double",
+                    dref,
+                    "ptr"
                 )
-                av = ", ptr " + fref
+                avt = "ptr"
+                avv = fref
+                if str.Len(fref) > 0:
+                    rawfree.Push(fref)
+                end
             else sg.kind == cg.PF_I32:
-                av = ", i32 " + conv(v, s, a, val, "i32")
+                avt = "i32"
+                avv = conv(v, s, a, val, "i32")
             else sg.kind == cg.PF_U32:
-                av = ", i32 " + conv(v, s, a, val, "u32")
+                avt = "i32"
+                avv = conv(v, s, a, val, "u32")
             else sg.kind == cg.PF_I64:
-                av = ", i64 " + conv(v, s, a, val, "i64")
+                avt = "i64"
+                avv = conv(v, s, a, val, "i64")
             else sg.kind == cg.PF_U64:
-                av = ", i64 " + val.ref
+                avt = "i64"
+                avv = val.ref
             else sg.kind == cg.PF_SIZE:
-                av = ", " + v.usize + " " + conv(v, s, a, val, "usize")
+                avt = v.usize
+                avv = conv(v, s, a, val, "usize")
             end
-            co.SbPuts(argsb, av)
+            irb.ArgAdd(argsb, avt, avv)
         end
     end
     f := strconst(v, co.SbCstr(fmt))
     if v.single_threaded:
         need(v, LV_H_OUTBUF)
-        emit(v, "call void @salam_out_flush()")
+        irb.Call(v.ib, "", "void", "@salam_out_flush", irb.NewArgs())
     end
     t := new_tmp(v)
     if err and target_is_windows_of(v.triple):
         u := v.usize
-        emit(v, t + " = call i32 (ptr, " + u + ", ptr, ...) @snprintf(ptr null, " + u + " 0, ptr " + f + co.SbCstr(argsb) + ")")
+        mut ap0 := irb.Args3("ptr", "null", u, "0", "ptr", f)
+        irb.ArgsAppend(ap0, irb.ArgsClone(argsb))
+        irb.CallX(
+            v.ib, t, "", "i32", " (ptr, " + u + ", ptr, ...)", "@snprintf", ap0
+        )
         en := new_tmp(v)
-        emit(v, en + " = " + (str.Equals(u, "i32") ? "add i32 " + t + ", 0" : "sext i32 " + t + " to " + u))
+        if str.Equals(u, "i32"):
+            irb.Bin(v.ib, en, "add", "i32", t, "0")
+        else:
+            irb.Cast(v.ib, en, "sext", "i32", t, u)
+        end
         ecap := new_tmp(v)
-        emit(v, ecap + " = add " + u + " " + en + ", 1")
+        irb.Bin(v.ib, ecap, "add", u, en, "1")
         ebuf := new_tmp(v)
-        emit(v, ebuf + " = call ptr @malloc(" + u + " " + ecap + ")")
+        irb.Call(v.ib, ebuf, "ptr", "@malloc", irb.Args1(u, ecap))
         ebufok := new_tmp(v)
-        emit(v, ebufok + " = icmp ne ptr " + ebuf + ", null")
+        irb.Icmp(v.ib, ebufok, "ne", "ptr", ebuf, "null")
         wrL := new_lbl(v, "werr_ok")
         skL := new_lbl(v, "werr_skip")
-        emit_term(v, "br i1 " + ebufok + ", label %" + wrL + ", label %" + skL)
+        irb.CondBr(v.ib, ebufok, wrL, skL)
         emit_label(v, wrL)
         ef := new_tmp(v)
-        emit(v, ef + " = call i32 (ptr, " + u + ", ptr, ...) @snprintf(ptr " + ebuf + ", " + u + " " + ecap + ", ptr " + f + co.SbCstr(argsb) + ")")
+        mut ap1 := irb.Args3("ptr", ebuf, u, ecap, "ptr", f)
+        irb.ArgsAppend(ap1, argsb)
+        irb.CallX(v.ib, ef, "", "i32", " (ptr, " + u + ", ptr, ...)", "@snprintf", ap1)
         ew := new_tmp(v)
-        emit(v, ew + " = call " + u + " @" + write_name(v) + "(i32 2, ptr " + ebuf + ", " + u + " " + en + ")")
-        emit(v, "call void @free(ptr " + ebuf + ")")
-        emit_term(v, "br label %" + skL)
+        irb.Call(
+            v.ib, ew, u, "@" + write_name(v), irb.Args3("i32", "2", "ptr", ebuf, u, en)
+        )
+        irb.Call(v.ib, "", "void", "@free", irb.Args1("ptr", ebuf))
+        irb.Br(v.ib, skL)
         emit_label(v, skL)
     else err:
-        emit(
-            v, t + " = call i32 (i32, ptr, ...) @dprintf(i32 2, ptr " + f + co.SbCstr(argsb) + ")"
-        )
+        mut ap2 := irb.Args2("i32", "2", "ptr", f)
+        irb.ArgsAppend(ap2, argsb)
+        irb.CallX(v.ib, t, "", "i32", " (i32, ptr, ...)", "@dprintf", ap2)
     else:
-        emit(
-            v, t + " = call i32 (ptr, ...) @printf(ptr " + f + co.SbCstr(argsb) + ")"
-        )
+        mut ap3 := irb.Args1("ptr", f)
+        irb.ArgsAppend(ap3, argsb)
+        irb.CallX(v.ib, t, "", "i32", " (ptr, ...)", "@printf", ap3)
         t2b := new_tmp(v)
-        emit(v, t2b + " = call i32 @fflush(ptr null)")
+        irb.Call(v.ib, t2b, "i32", "@fflush", irb.Args1("ptr", "null"))
     end
-    repeat dfree.len() in di:
-        emit(v, "call void @free(ptr " + dfree.get(di) + ")")
+    repeat dfree.Len() in di:
+        lv_free(v, dfree.Get(di))
+    end
+    repeat rawfree.Len() in ri:
+        irb.Call(v.ib, "", "void", "@free", irb.Args1("ptr", rawfree.Get(ri)))
     end
     co.SbFree(fmt)
-    co.SbFree(argsb)
 end

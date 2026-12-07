@@ -1,5 +1,6 @@
 package semantic
 
+import math
 import str
 
 include tok "../token.salam"
@@ -18,17 +19,17 @@ end
 
 func cv_int_range(ts: str, lo &: i64, hi &: i64): bool:
     if str.Equals(ts, "i8"):
-        lo = 0 - 128
+        lo = -128
         hi = 127 as i64
         ret true
     end
     if str.Equals(ts, "i16"):
-        lo = 0 - 32768
+        lo = -32768
         hi = 32767 as i64
         ret true
     end
     if str.Equals(ts, "i32"):
-        lo = 0 - 2147483648
+        lo = -2147483648
         hi = 2147483647 as i64
         ret true
     end
@@ -61,6 +62,9 @@ func cv_int_range(ts: str, lo &: i64, hi &: i64): bool:
 end
 
 func cv_fits(ts: str, v: i64): bool:
+    if str.Equals(ts, "u64") or str.Equals(ts, "usize"):
+        ret true
+    end
     mut lo := 0 as i64
     mut hi := 0 as i64
     if not cv_int_range(ts, lo, hi):
@@ -101,11 +105,21 @@ func cv_set_bool(out &: ConstVal, v: bool):
     out.b = v
 end
 
+func cv_cmp_unsigned(a &: at.Ast, nid: int): bool:
+    opn := at.Get(a, nid).a
+    if opn == 0:
+        ret false
+    end
+    ts := cv_type_str(a, opn)
+    ret str.StartsWith(ts, "u") or str.Equals(ts, "char")
+end
+
 func const_binary_int(
     a &: at.Ast, nid: int, va: i64, vb: i64, out &: ConstVal
 ): bool:
     op := at.Get(a, nid).op
     mut r := 0 as i64
+    unsigned_cmp := cv_cmp_unsigned(a, nid)
     if op == tok.TK_EQ:
         cv_set_bool(out, va == vb)
         ret true
@@ -113,16 +127,16 @@ func const_binary_int(
         cv_set_bool(out, va != vb)
         ret true
     else op == tok.TK_LT:
-        cv_set_bool(out, va < vb)
+        cv_set_bool(out, unsigned_cmp ? (va as u64) < (vb as u64) : va < vb)
         ret true
     else op == tok.TK_GT:
-        cv_set_bool(out, va > vb)
+        cv_set_bool(out, unsigned_cmp ? (va as u64) > (vb as u64) : va > vb)
         ret true
     else op == tok.TK_LE:
-        cv_set_bool(out, va <= vb)
+        cv_set_bool(out, unsigned_cmp ? (va as u64) <= (vb as u64) : va <= vb)
         ret true
     else op == tok.TK_GE:
-        cv_set_bool(out, va >= vb)
+        cv_set_bool(out, unsigned_cmp ? (va as u64) >= (vb as u64) : va >= vb)
         ret true
     else op == tok.TK_PLUS:
         if not add_ok(va, vb):
@@ -140,10 +154,19 @@ func const_binary_int(
         end
         r = va * vb
     else op == tok.TK_SLASH or op == tok.TK_PERCENT:
-        if vb == 0 as i64 or (va == fold_i64_min() and vb == (0 - 1)):
+        if vb == 0 as i64:
             ret false
         end
-        r = op == tok.TK_SLASH ? va / vb : va % vb
+        ts := cv_type_str(a, nid)
+        if str.Equals(ts, "u64") or str.Equals(ts, "usize"):
+            uv := op == tok.TK_SLASH ? ((va as u64) / (vb as u64)) : ((va as u64) % (vb as u64))
+            r = uv as i64
+        else:
+            if va == fold_i64_min() and vb == (-1):
+                ret false
+            end
+            r = op == tok.TK_SLASH ? va / vb : va % vb
+        end
     else op == tok.TK_AMP:
         r = ((va as u64) & (vb as u64)) as i64
     else op == tok.TK_PIPE:
@@ -159,7 +182,12 @@ func const_binary_int(
         if vb < 0 as i64 or vb >= 64 as i64:
             ret false
         end
-        r = va >> (vb as int)
+        ts := cv_type_str(a, nid)
+        if str.Equals(ts, "u64") or str.Equals(ts, "usize"):
+            r = ((va as u64) >> (vb as int)) as i64
+        else:
+            r = va >> (vb as int)
+        end
     else:
         ret false
     end
@@ -204,6 +232,11 @@ func const_binary_flt(
             ret false
         end
         r = fa / fb
+    else op == tok.TK_PERCENT:
+        if fb == 0.0 or not flt_finite(fa):
+            ret false
+        end
+        r = math.Mod(fa, fb)
     else:
         ret false
     end
@@ -281,16 +314,16 @@ func const_unary(
     end
     if n.op == tok.TK_MINUS:
         if v.kind == CV_FLOAT:
-            cv_set_flt(out, 0.0 - v.f)
+            cv_set_flt(out, -v.f)
             ret true
         end
         if v.kind != CV_INT or v.i == fold_i64_min():
             ret false
         end
-        if not cv_fits(cv_type_str(a, nid), 0 - v.i):
+        if not cv_fits(cv_type_str(a, nid), -v.i):
             ret false
         end
-        cv_set_int(out, 0 - v.i)
+        cv_set_int(out, -v.i)
         ret true
     end
     if n.op == tok.TK_TILDE:
@@ -337,13 +370,37 @@ func const_cast(
         ret false
     end
     if v.kind == CV_FLOAT:
-        if v.f != ((v.f as i64) as f64):
-            ret false
+        mut fv := v.f
+        if fv != fv:
+            fv = 0.0
         end
-        if not cv_fits(ts, v.f as i64):
-            ret false
+        mut lo := 0 as i64
+        mut hi := 0 as i64
+        if str.Equals(ts, "u64") or str.Equals(ts, "usize"):
+            if fv >= 9223372036854775808.0:
+                ret false
+            end
+            hi = 9223372036854775807
+        else:
+            if not cv_int_range(ts, lo, hi):
+                ret false
+            end
         end
-        cv_set_int(out, v.f as i64)
+        mut iv := 0 as i64
+        if fv >= 9223372036854775808.0:
+            iv = 9223372036854775807
+        else fv < -9223372036854775808.0:
+            iv = (0 as i64) - 9223372036854775807 - 1
+        else:
+            iv = fv as i64
+        end
+        if iv < lo:
+            iv = lo
+        end
+        if iv > hi:
+            iv = hi
+        end
+        cv_set_int(out, iv)
         ret true
     end
     if not cv_fits(ts, v.i):

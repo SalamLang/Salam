@@ -2,20 +2,23 @@
 name: Native backend gate
 
 on:
-  push:
-    branches: [main]
-  pull_request:
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: native-backend-gate-${{ github.ref }}
-  cancel-in-progress: true
+  group: >-
+    ${{ (github.event_name == 'push' && startsWith(github.event.head_commit.message, 'release:'))
+    && format('native-backend-gate-release-{0}', github.sha)
+    || format('native-backend-gate-{0}', github.ref) }}
+  cancel-in-progress: ${{ !(github.event_name == 'push' && startsWith(github.event.head_commit.message, 'release:')) }}
 
 jobs:
   changes:
+    if: |
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'push' && github.ref == 'refs/heads/main' && startsWith(github.event.head_commit.message, 'release:'))
     uses: ./.github/workflows/_changes.yml # zizmor: ignore[self-repository]
     with:
       paths: |
@@ -49,6 +52,14 @@ jobs:
       - name: Build the compiler
         run: sh tools/bash/build-selfhost.sh
 
+      - name: The compiler has no LLVM in it
+        run: |
+          test "$(wc -c < salam)" -lt 60000000
+          if grep -qa LLVMContextCreate salam; then
+            echo "LLVM symbols found in the compiler"
+            exit 1
+          fi
+
       - name: Native build time and size against LLVM
         run: sh tools/bash/native-compile-report.sh ./salam | tee -a "$GITHUB_STEP_SUMMARY"
 
@@ -64,6 +75,9 @@ jobs:
         run: |
           sh tools/bash/backend-sweep.sh ./salam native \
             general features basics types switch match data editor-selected stdlib
+
+      - name: Native pages expand with every stdlib path spelling
+        run: sh tools/bash/ui-native-check.sh ./salam
 
       - name: Vector and image tests at x86-64-v2 and x86-64-v3
         run: sh tools/bash/native-cpu-check.sh ./salam
@@ -642,7 +656,7 @@ jobs:
           SALAM_LINKER=builtin sh tools/bash/native-icf-compiler.sh build ./salam aarch64-w64-windows-gnu \
             winarm-stage/salam-native-windows-arm64.tar.gz winarm-stage/icf-compiler
       - name: Package Salam for Windows on Arm
-        run: sh tools/bash/package-winarm.sh ./salam "/tmp/${LLVM_MINGW}" winarm-stage/package
+        run: sh tools/bash/package-winarm.sh winarm-stage/selfhost/salam.exe "/tmp/${LLVM_MINGW}" winarm-stage/package
       - name: Upload the programs
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

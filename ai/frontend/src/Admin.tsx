@@ -1,9 +1,9 @@
 import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent } from "react";
-import { api, ApiError, PAGE_SIZE, type AdminApp, type AdminChatRow, type AdminPlan, type AdminTelegram, type AdminKey, type AdminPlatforms, type AdminSubscription, type AdminGuest, type AdminSession, type AdminSummary, type GuestMessage, type AdminUpload, type AdminUser, type ApiRequest, type AppEvent, type Chat, type EventFilters, type Payment, type PlanId, type RequestFilters, type UsagePeriod, type UsagePeriodKey, type UsageTotals } from "./api";
+import { api, ApiError, PAGE_SIZE, type AdminApp, type AdminChatRow, type AdminPlan, type AdminTelegram, type AdminKey, type AdminPlatforms, type AdminSubscription, type AdminGuest, type AdminSession, type AdminSummary, type Campaign, type CampaignDay, type Discount, type DiscountKind, type GuestMessage, type AdminUpload, type AdminUser, type ApiRequest, type AppEvent, type Chat, type EventFilters, type Payment, type PlanId, type RequestFilters, type UsagePeriod, type UsagePeriodKey, type UsageTotals } from "./api";
 import { EventList } from "./Events";
 import { fmtCompact, fmtCost, fmtDate, fmtDateTime, fmtDay, fmtMonth, fmtNum, fmtRelative, tokenSplit } from "./format";
 import { Select } from "./Select";
-import { IconActivity, IconBadgeCheck, IconChart, IconChat, IconClose, IconKey, IconSearch, IconShield, IconUsers } from "./icons";
+import { IconActivity, IconBadgeCheck, IconChart, IconChat, IconClose, IconDownload, IconKey, IconSearch, IconShield, IconUsers } from "./icons";
 import { fmtSize } from "./Attach";
 import { Markdown } from "./Markdown";
 import { RequestList } from "./Requests";
@@ -12,6 +12,8 @@ import { t } from "./i18n";
 import { autoDir } from "./dir";
 import { planName, registerPlans } from "./Plans";
 import { Checkbox } from "./Checkbox";
+import { SearchField } from "./SearchField";
+import { Registrations } from "./Registrations";
 
 export type Picked = { id: number; name: string } | null;
 type UsageMode = "all" | "chat" | "api";
@@ -800,15 +802,16 @@ const PAY_WORDS: Record<Payment["status"], string> = {
   paid: t("پرداخت شده", "Paid"),
   failed: t("ناموفق", "Failed"),
   canceled: t("لغو شده", "Canceled"),
+  reversed: t("برگشت‌خورده", "Reversed"),
 };
 
-const GATEWAY_WORDS: Record<string, string> = { zarinpal: t("زرین‌پال", "Zarinpal"), zibal: t("زیبال", "Zibal") };
+const GATEWAY_WORDS: Record<string, string> = { citydesign: t("سیتی‌دیزاین‌پی", "CityDesign Pay"), zarinpal: t("زرین‌پال", "Zarinpal"), zibal: t("زیبال", "Zibal") };
 
 function toman(n: number): string {
   return t(`${fmtNum(n)} تومان`, `${fmtNum(n)} toman`);
 }
 
-const PLAN_NUMBERS: { key: "price" | "usd" | "days" | "hours" | "chat_5h" | "chat_daily" | "chat_weekly" | "api_5h" | "api_daily" | "api_weekly" | "parallel" | "sort"; fa: string; en: string }[] = [
+const PLAN_NUMBERS: { key: "price" | "usd" | "days" | "hours" | "chat_5h" | "chat_daily" | "chat_weekly" | "api_5h" | "api_daily" | "api_weekly" | "parallel" | "sort" | "max_input" | "max_output"; fa: string; en: string }[] = [
   { key: "price", fa: "قیمت (تومان)", en: "Price (toman)" },
   { key: "usd", fa: "قیمت (دلار)", en: "Price (USD)" },
   { key: "days", fa: "مدت (روز، ۰ بدون انقضا)", en: "Days (0 never expires)" },
@@ -820,16 +823,34 @@ const PLAN_NUMBERS: { key: "price" | "usd" | "days" | "hours" | "chat_5h" | "cha
   { key: "api_daily", fa: "درخواست API در روز (۰ نامحدود)", en: "API requests per day (0 unlimited)" },
   { key: "api_weekly", fa: "درخواست API در هفته (۰ نامحدود)", en: "API requests per week (0 unlimited)" },
   { key: "parallel", fa: "درخواست هم‌زمان (۰ نامحدود)", en: "In flight (0 unlimited)" },
+  { key: "max_input", fa: "حداکثر حجم پیام ورودی (نویسه، ۰ نامحدود)", en: "Max input size (characters, 0 unlimited)" },
+  { key: "max_output", fa: "حداکثر حجم پاسخ خروجی (نویسه، ۰ نامحدود)", en: "Max output size (characters, 0 unlimited)" },
   { key: "sort", fa: "ترتیب نمایش", en: "Sort order" },
 ];
 
-type PlanDraft = { id: string; name: string; name_en: string; note: string; note_en: string; enabled: boolean; salam_only: boolean } & Record<(typeof PLAN_NUMBERS)[number]["key"], string>;
+const TIER_PARALLELS = [1, 2, 3, 5, 10] as const;
+type TierDraft = { parallel: number; price: string; usd: string; off: string; chat_5h: string; chat_daily: string; chat_weekly: string; api_5h: string; api_daily: string; api_weekly: string; max_input: string; max_output: string };
+type PlanDraft = { id: string; name: string; name_en: string; note: string; note_en: string; enabled: boolean; salam_only: boolean; tiers: TierDraft[] } & Record<(typeof PLAN_NUMBERS)[number]["key"], string>;
+
+function defaultTiers(): TierDraft[] {
+  const base = [30000000, 55000000, 75000000, 110000000, 180000000];
+  const usd = [200, 367, 500, 733, 1200];
+  return TIER_PARALLELS.map((p, i) => ({ parallel: p, price: String(base[i]), usd: String(usd[i]), off: "0", chat_5h: "0", chat_daily: "0", chat_weekly: "0", api_5h: "0", api_daily: "0", api_weekly: "0", max_input: "0", max_output: "0" }));
+}
 
 function draftOf(p: Partial<AdminPlan>): PlanDraft {
-  const d = { id: p.id ?? "", name: p.name ?? "", name_en: p.name_en ?? "", note: p.note ?? "", note_en: p.note_en ?? "", enabled: p.enabled ?? false, salam_only: p.salam_only ?? false } as PlanDraft;
-  for (const f of PLAN_NUMBERS) d[f.key] = String(p[f.key] ?? 0);
+  const d = { id: p.id ?? "", name: p.name ?? "", name_en: p.name_en ?? "", note: p.note ?? "", note_en: p.note_en ?? "", enabled: p.enabled ?? false, salam_only: p.salam_only ?? false, tiers: [] as TierDraft[] } as PlanDraft;
+  for (const f of PLAN_NUMBERS) d[f.key] = String((p as any)[f.key] ?? 0);
+  if (p.tiers && p.tiers.length > 0) {
+    d.tiers = TIER_PARALLELS.map((par) => {
+      const t = p.tiers!.find((x) => x.parallel === par) ?? { parallel: par, price: 0, usd: 0, off: 0, chat_5h: 0, chat_daily: 0, chat_weekly: 0, api_5h: 0, api_daily: 0, api_weekly: 0, max_input: 0, max_output: 0 } as any;
+      return { parallel: par, price: String(t.price ?? 0), usd: String(t.usd ?? 0), off: String(t.off ?? 0), chat_5h: String(t.chat_5h ?? 0), chat_daily: String(t.chat_daily ?? 0), chat_weekly: String(t.chat_weekly ?? 0), api_5h: String(t.api_5h ?? 0), api_daily: String(t.api_daily ?? 0), api_weekly: String(t.api_weekly ?? 0), max_input: String(t.max_input ?? 0), max_output: String(t.max_output ?? 0) };
+    });
+  }
   return d;
 }
+
+const PROTECTED_PLANS = ["free", "plus", "trial", "pro", "unlimited", "unlimited2", "unlimited3"];
 
 function PlanEditor({ plan, onSaved, notify, move }: { plan: AdminPlan | null; onSaved: () => void; notify: (msg: string, ok?: boolean) => void; move?: { up: (() => void) | null; down: (() => void) | null; busy: boolean } }) {
   const [d, setD] = useState<PlanDraft>(() => draftOf(plan ?? {}));
@@ -837,6 +858,35 @@ function PlanEditor({ plan, onSaved, notify, move }: { plan: AdminPlan | null; o
   const fresh = plan === null;
   const free = plan?.id === "free";
   const set = <K extends keyof PlanDraft>(k: K, v: PlanDraft[K]) => setD((old) => ({ ...old, [k]: v }));
+  const setTier = (i: number, k: keyof TierDraft, v: string) => setD((old) => {
+    const tiers = old.tiers.slice();
+    tiers[i] = { ...tiers[i], [k]: v };
+    return { ...old, tiers };
+  });
+
+  const remove = async (mode: "retire" | "cancel") => {
+    if (!plan) return;
+    const ok = await confirmDialog({
+      title: mode === "cancel" ? t("حذف پلن و لغو مشترک‌ها", "Remove plan and cancel subscribers") : t("حذف پلن از فروش", "Remove plan from sale"),
+      subject: plan.name,
+      message: mode === "cancel"
+        ? t("پلن حذف می‌شود و اشتراک همه‌ی کاربرانی که آن را دارند همین حالا لغو می‌شود.", "The plan is removed and every active subscription on it is canceled right now.")
+        : t("پلن حذف و از فروش برداشته می‌شود و کسی نمی‌تواند آن را بخرد یا تمدید کند، ولی مشترک‌های فعلی تا پایان مدت از آن استفاده می‌کنند.", "The plan is removed and no one can buy or extend it, but current subscribers keep using it until it expires."),
+      confirmLabel: t("حذف", "Remove"),
+      icon: "alert",
+    });
+    if (!ok) return;
+    setSaving(true);
+    try {
+      await api.adminPlanDelete(plan.id, mode);
+      notify(t("پلن حذف شد.", "Plan removed."), true);
+      onSaved();
+    } catch (e) {
+      notify(errText(e, t("حذف پلن ناموفق بود.", "Could not remove the plan.")));
+    } finally {
+      setSaving(false);
+    }
+  };
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
@@ -844,12 +894,17 @@ function PlanEditor({ plan, onSaved, notify, move }: { plan: AdminPlan | null; o
     try {
       const body: Record<string, unknown> = { name: d.name, name_en: d.name_en, note: d.note, note_en: d.note_en, enabled: d.enabled, salam_only: d.salam_only };
       for (const f of PLAN_NUMBERS) body[f.key] = Number(d[f.key]) || 0;
+      if (d.tiers.length > 0) {
+        body.tiers = JSON.stringify(d.tiers.map((t) => ({ parallel: t.parallel, price: Number(t.price) || 0, usd: Number(t.usd) || 0, off: Number(t.off) || 0, chat_5h: Number(t.chat_5h) || 0, chat_daily: Number(t.chat_daily) || 0, chat_weekly: Number(t.chat_weekly) || 0, api_5h: Number(t.api_5h) || 0, api_daily: Number(t.api_daily) || 0, api_weekly: Number(t.api_weekly) || 0, max_input: Number(t.max_input) || 0, max_output: Number(t.max_output) || 0 })));
+      } else {
+        body.tiers = "";
+      }
       if (fresh) {
         body.id = d.id;
-        await api.adminPlanCreate(body as Partial<AdminPlan>);
+        await api.adminPlanCreate(body as any);
         setD(draftOf({}));
       } else {
-        await api.adminPlanSave(plan.id, body as Partial<AdminPlan>);
+        await api.adminPlanSave(plan!.id, body as any);
       }
       notify(t("پلن ذخیره شد و همین حالا برای همه اعمال می‌شود.", "Plan saved and applied to everyone right now."), true);
       onSaved();
@@ -910,11 +965,60 @@ function PlanEditor({ plan, onSaved, notify, move }: { plan: AdminPlan | null; o
       </div>
       <Checkbox checked={d.salam_only} onChange={(v) => set("salam_only", v)} label={t("فقط سلام", "Salam only")} hint={t("روشن: دستیار با این پلن فقط به زبان سلام کد می‌نویسد. خاموش: به هر زبان و فناوری هم کد می‌نویسد. پلن رایگان باید روشن بماند.", "On: the assistant writes code in Salam only on this plan. Off: it writes code in any language too. Keep it on for the free plan.")} />
       {!free && <Checkbox checked={d.enabled} onChange={(v) => set("enabled", v)} label={t("فعال و قابل خرید", "Active and on sale")} hint={t("پلن غیرفعال از صفحه‌ی اشتراک‌ها پنهان می‌شود، ولی مشترک‌های فعلی آن می‌مانند.", "A disabled plan is hidden from the plans page, but current subscribers keep it.")} />}
+      <div className="plan-tier-editor">
+        <div className="panel-head">
+          <h5>{t("گزینه‌های نشست هم‌زمان (پلن ترکیبی)", "Concurrent session options (merged plan)")}</h5>
+          {d.tiers.length === 0 ? (
+            <button type="button" className="button small" onClick={() => setD((old) => ({ ...old, tiers: defaultTiers() }))}>{t("افزودن گزینه‌ها (۱،۲،۳،۵،۱۰)", "Add options (1,2,3,5,10)")}</button>
+          ) : (
+            <button type="button" className="button small ghost" onClick={() => setD((old) => ({ ...old, tiers: [] }))}>{t("حذف گزینه‌ها", "Remove options")}</button>
+          )}
+        </div>
+        {d.tiers.length > 0 && (
+          <div className="table-wrap">
+            <table className="data-table">
+              <thead>
+                <tr>
+                  <th>{t("نشست هم‌زمان", "Concurrent sessions")}</th>
+                  <th>{t("قیمت (تومان)", "Price (toman)")}</th>
+                  <th>{t("تخفیف/آف (تومان)", "Off discount (toman)")}</th>
+                  <th>{t("قیمت دلاری", "USD")}</th>
+                  <th>{t("پیام/روز (۰ نامحدود)", "Chat/day (0∞)")}</th>
+                  <th>{t("API/روز (۰ نامحدود)", "API/day (0∞)")}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {d.tiers.map((trow, i) => (
+                  <tr key={trow.parallel}>
+                    <td><b>{fmtNum(trow.parallel)}</b></td>
+                    <td><input type="number" min={0} dir="ltr" value={trow.price} onChange={(e) => setTier(i, "price", e.target.value)} /></td>
+                    <td><input type="number" min={0} dir="ltr" value={trow.off} onChange={(e) => setTier(i, "off", e.target.value)} /></td>
+                    <td><input type="number" min={0} dir="ltr" value={trow.usd} onChange={(e) => setTier(i, "usd", e.target.value)} /></td>
+                    <td><input type="number" min={0} dir="ltr" value={trow.chat_daily} onChange={(e) => setTier(i, "chat_daily", e.target.value)} /></td>
+                    <td><input type="number" min={0} dir="ltr" value={trow.api_daily} onChange={(e) => setTier(i, "api_daily", e.target.value)} /></td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            <p className="muted small">{t("هر گزینه می‌تواند قیمت، تخفیف (آف) و محدودیت‌های جداگانه داشته باشد. ۰ یعنی نامحدود.", "Each option can have its own price, off discount, and limits. 0 means unlimited.")}</p>
+          </div>
+        )}
+      </div>
       <div className="grant-actions">
         <button type="submit" className="button primary" disabled={saving}>
           {saving ? <span className="spinner" /> : null}
           {fresh ? t("ساخت پلن", "Create plan") : t("ذخیره", "Save")}
         </button>
+        {!fresh && !PROTECTED_PLANS.includes(plan.id) && (
+          <>
+            <button type="button" className="button" disabled={saving} onClick={() => void remove("retire")}>
+              {t("حذف از فروش (مشترک‌ها می‌مانند)", "Remove from sale (subscribers keep it)")}
+            </button>
+            <button type="button" className="button danger" disabled={saving} onClick={() => void remove("cancel")}>
+              {t("حذف و لغو همه‌ی مشترک‌ها", "Remove and cancel all subscribers")}
+            </button>
+          </>
+        )}
       </div>
     </form>
   );
@@ -987,6 +1091,242 @@ function PlansAdmin({ notify }: { notify: (msg: string, ok?: boolean) => void })
             move={{ up: i > 0 ? () => void shift(i, i - 1) : null, down: i < plans.length - 1 ? () => void shift(i, i + 1) : null, busy: moving }}
           />
         ))
+      )}
+    </section>
+  );
+}
+
+function epochFromDtLocal(s: string): number {
+  if (!s) return 0;
+  const d = new Date(s);
+  return Number.isNaN(d.getTime()) ? 0 : Math.floor(d.getTime() / 1000);
+}
+
+const DISCOUNT_KIND_OPTIONS: { value: DiscountKind; label: string }[] = [
+  { value: "percent", label: t("درصدی", "Percent") },
+  { value: "amount", label: t("مقدار ثابت", "Fixed amount") },
+];
+
+type DiscountDraft = { code: string; kind: DiscountKind; value: string; email: string; maxUsers: string; maxUses: string; expires: string; note: string };
+
+const EMPTY_DISCOUNT_DRAFT: DiscountDraft = { code: "", kind: "percent", value: "", email: "", maxUsers: "", maxUses: "", expires: "", note: "" };
+
+function discountAmount(d: Discount): string {
+  return d.kind === "percent" ? t(`${fmtNum(d.value)}٪`, `${fmtNum(d.value)}%`) : toman(d.value);
+}
+
+function DiscountsAdmin({ notify }: { notify: (msg: string, ok?: boolean) => void }) {
+  const [discounts, setDiscounts] = useState<Discount[] | null>(null);
+  const [error, setError] = useState("");
+  const [adding, setAdding] = useState(false);
+  const [draft, setDraft] = useState<DiscountDraft>(EMPTY_DISCOUNT_DRAFT);
+  const [saving, setSaving] = useState(false);
+  const [busy, setBusy] = useState<number | null>(null);
+
+  const load = useCallback(() => {
+    setError("");
+    api
+      .adminDiscounts()
+      .then((r) => setDiscounts(r.discounts))
+      .catch((e) => setError(errText(e, t("بارگذاری کدهای تخفیف ناموفق بود.", "Could not load discount codes."))));
+  }, []);
+
+  useEffect(() => {
+    load();
+  }, [load]);
+
+  const set = <K extends keyof DiscountDraft>(k: K, v: DiscountDraft[K]) => setDraft((old) => ({ ...old, [k]: v }));
+
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    setSaving(true);
+    try {
+      await api.adminDiscountCreate({
+        code: draft.code.trim(),
+        kind: draft.kind,
+        value: Number(draft.value) || 0,
+        email: draft.email.trim() || undefined,
+        max_users: draft.maxUsers.trim() ? Number(draft.maxUsers) : undefined,
+        max_uses: draft.maxUses.trim() ? Number(draft.maxUses) : undefined,
+        expires: epochFromDtLocal(draft.expires) || undefined,
+        note: draft.note.trim() || undefined,
+      });
+      notify(t("کد تخفیف ساخته شد.", "Discount code created."), true);
+      setDraft(EMPTY_DISCOUNT_DRAFT);
+      setAdding(false);
+      load();
+    } catch (err) {
+      notify(errText(err, t("ساخت کد تخفیف ناموفق بود.", "Could not create the discount code.")));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const deactivate = async (row: Discount) => {
+    const ok = await confirmDialog({
+      title: t("غیرفعال‌سازی کد تخفیف", "Deactivate discount code"),
+      subject: row.code,
+      message: (
+        <>
+          {t("کد", "The code")} <Subject>{row.code}</Subject> {t("غیرفعال می‌شود و دیگر قابل استفاده نخواهد بود.", "will be deactivated and can no longer be used.")}
+        </>
+      ),
+      confirmLabel: t("غیرفعال‌سازی", "Deactivate"),
+      icon: "alert",
+    });
+    if (!ok) return;
+    setBusy(row.id);
+    try {
+      await api.adminDiscountDelete(row.id);
+      notify(t("کد تخفیف غیرفعال شد.", "Discount code deactivated."), true);
+      load();
+    } catch (e) {
+      notify(errText(e, t("غیرفعال‌سازی کد تخفیف ناموفق بود.", "Could not deactivate the discount code.")));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const reactivate = async (row: Discount) => {
+    setBusy(row.id);
+    try {
+      await api.adminDiscountSave(row.id, { active: true });
+      notify(t("کد تخفیف دوباره فعال شد.", "Discount code reactivated."), true);
+      load();
+    } catch (e) {
+      notify(errText(e, t("فعال‌سازی کد تخفیف ناموفق بود.", "Could not reactivate the discount code.")));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  return (
+    <section className="card panel">
+      <div className="panel-head">
+        <h3>{t("کدهای تخفیف", "Discount codes")}</h3>
+        <button type="button" className="button" onClick={() => setAdding((v) => !v)}>
+          {adding ? t("بستن", "Close") : t("کد تازه", "New code")}
+        </button>
+      </div>
+      {error && (
+        <div className="form-error" role="alert">
+          {error}
+        </div>
+      )}
+      {adding && (
+        <form className="grant" onSubmit={submit}>
+          <div className="grant-grid">
+            <label className="grant-field">
+              <span>{t("کد (انگلیسی، یکتا)", "Code (latin, unique)")}</span>
+              <input dir="ltr" value={draft.code} onChange={(e) => set("code", e.target.value.toUpperCase())} placeholder="SUMMER50" required />
+            </label>
+            <div className="grant-field">
+              <span>{t("نوع تخفیف", "Discount type")}</span>
+              <Select<DiscountKind> value={draft.kind} options={DISCOUNT_KIND_OPTIONS} ariaLabel={t("نوع تخفیف", "Discount type")} onChange={(v) => set("kind", v)} />
+            </div>
+            <label className="grant-field">
+              <span>{draft.kind === "percent" ? t("درصد تخفیف (۰ تا ۱۰۰)", "Discount percent (0-100)") : t("مقدار تخفیف (تومان)", "Discount amount (toman)")}</span>
+              <input type="number" min={0} inputMode="numeric" dir="ltr" value={draft.value} onChange={(e) => set("value", e.target.value)} required />
+            </label>
+            <label className="grant-field">
+              <span>
+                {t("فقط برای این کاربر", "Only for this user")} <span className="opt">{t("اختیاری", "optional")}</span>
+              </span>
+              <input type="email" dir="ltr" value={draft.email} onChange={(e) => set("email", e.target.value)} placeholder="user@example.com" />
+            </label>
+            <label className="grant-field">
+              <span>
+                {t("حداکثر تعداد نفرات", "Max number of different people")} <span className="opt">{t("اختیاری", "optional")}</span>
+              </span>
+              <input type="number" min={0} inputMode="numeric" dir="ltr" value={draft.maxUsers} onChange={(e) => set("maxUsers", e.target.value)} />
+              <span className="muted small">{t("تعداد افراد متفاوتی که می‌توانند از این کد استفاده کنند، نه تعداد دفعات.", "How many different people can redeem this code, not how many times.")}</span>
+            </label>
+            <label className="grant-field">
+              <span>
+                {t("حداکثر تعداد دفعات استفاده", "Max number of total uses")} <span className="opt">{t("اختیاری", "optional")}</span>
+              </span>
+              <input type="number" min={0} inputMode="numeric" dir="ltr" value={draft.maxUses} onChange={(e) => set("maxUses", e.target.value)} />
+              <span className="muted small">{t("هر استفاده را می‌شمارد، حتی استفاده‌های تکراری یک نفر.", "Counts every use, including repeats by the same person.")}</span>
+            </label>
+            <label className="grant-field">
+              <span>
+                {t("تاریخ انقضا", "Expiry date")} <span className="opt">{t("اختیاری", "optional")}</span>
+              </span>
+              <input type="datetime-local" dir="ltr" value={draft.expires} onChange={(e) => set("expires", e.target.value)} />
+            </label>
+            <label className="grant-field">
+              <span>
+                {t("یادداشت", "Note")} <span className="opt">{t("اختیاری", "optional")}</span>
+              </span>
+              <input type="text" dir="auto" value={draft.note} onChange={(e) => set("note", e.target.value)} />
+            </label>
+          </div>
+          <div className="grant-actions">
+            <button type="submit" className="button primary" disabled={saving}>
+              {saving ? <span className="spinner" /> : null}
+              {t("ساخت کد", "Create code")}
+            </button>
+          </div>
+        </form>
+      )}
+      {discounts === null && !error ? (
+        <div className="list-loading" role="status">
+          <span className="spinner" />
+          <span className="sr-only">{t("در حال بارگذاری", "Loading")}</span>
+        </div>
+      ) : (
+        <div className="table-wrap">
+          <table className="data-table">
+            <thead>
+              <tr>
+                <th scope="col">{t("کد", "Code")}</th>
+                <th scope="col">{t("تخفیف", "Discount")}</th>
+                <th scope="col">{t("محدودیت", "Restriction")}</th>
+                <th scope="col">{t("استفاده", "Usage")}</th>
+                <th scope="col">{t("انقضا", "Expiry")}</th>
+                <th scope="col">{t("وضعیت", "Status")}</th>
+                <th scope="col">
+                  <span className="sr-only">{t("کارها", "Actions")}</span>
+                </th>
+              </tr>
+            </thead>
+            <tbody>
+              {discounts?.map((d) => (
+                <tr key={d.id}>
+                  <td dir="ltr">{d.code}</td>
+                  <td>{discountAmount(d)}</td>
+                  <td>{d.user?.email ? <span dir="ltr">{d.user.email}</span> : t("همه", "Everyone")}</td>
+                  <td>
+                    <div>{t(`${fmtNum(d.uses)} استفاده از ${d.max_uses ? fmtNum(d.max_uses) : "∞"}`, `${fmtNum(d.uses)} of ${d.max_uses ? fmtNum(d.max_uses) : "∞"} uses`)}</div>
+                    <div className="cell-sub">{t(`${fmtNum(d.users)} نفر از ${d.max_users ? fmtNum(d.max_users) : "∞"}`, `${fmtNum(d.users)} of ${d.max_users ? fmtNum(d.max_users) : "∞"} people`)}</div>
+                  </td>
+                  <td>{d.expires === 0 ? t("بدون انقضا", "No expiry") : fmtDate(d.expires)}</td>
+                  <td>
+                    <span className={`badge ${d.active ? "ok" : ""}`}>{d.active ? t("فعال", "Active") : t("غیرفعال", "Inactive")}</span>
+                  </td>
+                  <td className="cell-actions">
+                    {d.active ? (
+                      <button type="button" className="link danger" disabled={busy === d.id} onClick={() => void deactivate(d)}>
+                        {t("لغو", "Deactivate")}
+                      </button>
+                    ) : (
+                      <button type="button" className="link" disabled={busy === d.id} onClick={() => void reactivate(d)}>
+                        {t("فعال‌سازی دوباره", "Reactivate")}
+                      </button>
+                    )}
+                  </td>
+                </tr>
+              ))}
+              {discounts?.length === 0 && (
+                <tr>
+                  <td colSpan={7} className="muted">
+                    {t("هنوز کد تخفیفی ساخته نشده است.", "No discount codes yet.")}
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
       )}
     </section>
   );
@@ -1172,7 +1512,7 @@ export function Subscriptions({ picked, notify, history, userEmail }: { picked: 
                   <td>
                     <bdi>{r.note}</bdi>
                   </td>
-                  <td>
+                  <td className="cell-actions">
                     {r.status === "active" && (
                       <button type="button" className="link danger" disabled={busy === r.id} onClick={() => void cancel(r)}>
                         {t("لغو", "Cancel")}
@@ -1300,6 +1640,264 @@ export function Payments({ picked }: { picked: Picked }) {
   );
 }
 
+const APP_ORIGIN = "https://ai.salamlang.ir";
+
+function campaignLink(source: string, medium: string, campaign: string, term: string, content: string): string {
+  const p = new URLSearchParams();
+  if (source) p.set("utm_source", source);
+  if (medium) p.set("utm_medium", medium);
+  if (campaign) p.set("utm_campaign", campaign);
+  if (term) p.set("utm_term", term);
+  if (content) p.set("utm_content", content);
+  const q = p.toString();
+  return q ? `${APP_ORIGIN}/?${q}` : APP_ORIGIN;
+}
+
+function LinkBuilder() {
+  const [source, setSource] = useState("");
+  const [medium, setMedium] = useState("");
+  const [campaign, setCampaign] = useState("");
+  const [term, setTerm] = useState("");
+  const [content, setContent] = useState("");
+  const [copied, setCopied] = useState(false);
+  const url = campaignLink(source, medium, campaign, term, content);
+
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(url);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1500);
+    } catch {}
+  };
+
+  return (
+    <details className="card panel chart-table">
+      <summary>{t("ساخت لینک ردیابی تازه", "Build a new tracking link")}</summary>
+      <div className="campaign-builder-grid">
+        <label>
+          {t("منبع (utm_source)", "Source (utm_source)")}
+          <input value={source} onChange={(e) => setSource(e.target.value)} placeholder={t("مثلا اینستاگرام", "e.g. instagram")} />
+        </label>
+        <label>
+          {t("رسانه (utm_medium)", "Medium (utm_medium)")}
+          <input value={medium} onChange={(e) => setMedium(e.target.value)} placeholder={t("مثلا استوری", "e.g. story")} />
+        </label>
+        <label>
+          {t("نام کمپین (utm_campaign)", "Campaign name (utm_campaign)")}
+          <input value={campaign} onChange={(e) => setCampaign(e.target.value)} placeholder={t("مثلا تخفیف-بهمن", "e.g. winter-sale")} />
+        </label>
+        <label>
+          {t("عبارت (utm_term)", "Term (utm_term)")}
+          <input value={term} onChange={(e) => setTerm(e.target.value)} />
+        </label>
+        <label>
+          {t("محتوا (utm_content)", "Content (utm_content)")}
+          <input value={content} onChange={(e) => setContent(e.target.value)} />
+        </label>
+      </div>
+      <div className="campaign-builder-url">
+        <code dir="ltr">{url}</code>
+        <button type="button" className="button ghost" onClick={copy} disabled={!campaign && !source}>
+          {copied ? t("کپی شد", "Copied") : t("کپی", "Copy")}
+        </button>
+      </div>
+    </details>
+  );
+}
+
+function CampaignChart({ days }: { days: CampaignDay[] }) {
+  const max = Math.max(1, ...days.flatMap((d) => [d.visits, d.signups, d.payments]));
+  const W = 920;
+  const H = 230;
+  const PAD = 34;
+  const BOTTOM = 26;
+  const height = H - PAD - BOTTOM;
+  const step = (W - PAD * 2) / Math.max(1, days.length - 1 || 1);
+  const pointsFor = (pick: (d: CampaignDay) => number) =>
+    days.map((d, i) => `${PAD + i * step},${H - BOTTOM - Math.round((pick(d) / max) * height)}`).join(" ");
+  const labelEvery = Math.max(1, Math.ceil(days.length / 7));
+  return (
+    <div className="usage-chart">
+      <svg viewBox={`0 0 ${W} ${H}`} role="img" style={{ direction: "ltr" }} aria-label={t("روند روزانه کمپین", "Daily campaign trend")}>
+        {[0, 0.25, 0.5, 0.75, 1].map((r) => {
+          const y = H - BOTTOM - height * r;
+          return (
+            <g key={r}>
+              <line className="chart-grid" x1={PAD} x2={W - PAD} y1={y} y2={y} />
+              <text className="chart-label" x={4} y={y + 4}>
+                {fmtCompact(Math.round(max * r))}
+              </text>
+            </g>
+          );
+        })}
+        <polyline fill="none" stroke="var(--brand)" strokeWidth={2} points={pointsFor((d) => d.visits)} />
+        <polyline fill="none" stroke="var(--tk-f)" strokeWidth={2} points={pointsFor((d) => d.signups)} />
+        <polyline fill="none" stroke="var(--danger)" strokeWidth={2} points={pointsFor((d) => d.payments)} />
+        {days.map((d, i) =>
+          i % labelEvery === 0 ? (
+            <text key={d.day} className="chart-label" x={PAD + i * step} y={H - 6} textAnchor="middle">
+              {fmtDay(d.day)}
+            </text>
+          ) : null,
+        )}
+        <line className="chart-axis" x1={PAD} x2={W - PAD} y1={H - BOTTOM} y2={H - BOTTOM} />
+      </svg>
+      <div className="usage-legend">
+        <span>
+          <i className="swatch" style={{ background: "var(--brand)" }} /> {t("بازدید", "Visits")}
+        </span>
+        <span>
+          <i className="swatch" style={{ background: "var(--tk-f)" }} /> {t("ثبت‌نام", "Signups")}
+        </span>
+        <span>
+          <i className="swatch" style={{ background: "var(--danger)" }} /> {t("پرداخت", "Payments")}
+        </span>
+      </div>
+    </div>
+  );
+}
+
+function CampaignDetail({ campaign, days }: { campaign: string; days: number }) {
+  const [series, setSeries] = useState<CampaignDay[] | null>(null);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    let live = true;
+    setSeries(null);
+    setError("");
+    api
+      .adminCampaignSeries(campaign, days)
+      .then((r) => live && setSeries(r.days))
+      .catch((e) => live && setError(errText(e, t("بارگذاری روند کمپین ناموفق بود.", "Could not load the campaign trend."))));
+    return () => {
+      live = false;
+    };
+  }, [campaign, days]);
+
+  return (
+    <section className="card panel">
+      <div className="panel-head">
+        <h3>
+          <bdi>{campaign}</bdi>
+        </h3>
+      </div>
+      {error && (
+        <div className="form-error" role="alert">
+          {error}
+        </div>
+      )}
+      {series === null && !error && (
+        <div className="list-loading" role="status">
+          <span className="spinner" />
+          <span className="sr-only">{t("در حال بارگذاری", "Loading")}</span>
+        </div>
+      )}
+      {series && series.length === 0 && <p className="muted">{t("برای این کمپین هنوز داده‌ای نیست.", "No data yet for this campaign.")}</p>}
+      {series && series.length > 0 && <CampaignChart days={series} />}
+    </section>
+  );
+}
+
+function Campaigns() {
+  const [rows, setRows] = useState<Campaign[] | null>(null);
+  const [ready, setReady] = useState(true);
+  const [error, setError] = useState("");
+  const [days, setDays] = useState("30");
+  const [selected, setSelected] = useState<string | null>(null);
+
+  useEffect(() => {
+    let live = true;
+    setRows(null);
+    setError("");
+    api
+      .adminCampaigns(Number(days))
+      .then((r) => {
+        if (!live) return;
+        setRows(r.campaigns);
+        setReady(r.ready);
+      })
+      .catch((e) => live && setError(errText(e, t("بارگذاری کمپین‌ها ناموفق بود.", "Could not load campaigns."))));
+    return () => {
+      live = false;
+    };
+  }, [days]);
+
+  return (
+    <>
+      <LinkBuilder />
+      <section className="card panel">
+        <div className="panel-head">
+          <h3>{t("کمپین‌های بازاریابی", "Marketing campaigns")}</h3>
+          <Segmented
+            label={t("بازه", "Range")}
+            options={[
+              { id: "7", label: t("۷ روز", "7 days") },
+              { id: "30", label: t("۳۰ روز", "30 days") },
+              { id: "90", label: t("۹۰ روز", "90 days") },
+            ]}
+            value={days}
+            onChange={setDays}
+          />
+        </div>
+        {!ready && <p className="muted">{t("پایگاه داده‌ی ClickHouse برای کمپین‌ها هنوز وصل نشده است.", "The ClickHouse database for campaigns is not connected yet.")}</p>}
+        {error && (
+          <div className="form-error" role="alert">
+            {error}
+          </div>
+        )}
+        {rows === null && !error ? (
+          <div className="list-loading" role="status">
+            <span className="spinner" />
+            <span className="sr-only">{t("در حال بارگذاری", "Loading")}</span>
+          </div>
+        ) : (
+          <div className="table-wrap">
+            <table className="data-table">
+              <thead>
+                <tr>
+                  <th scope="col">{t("کمپین", "Campaign")}</th>
+                  <th scope="col">{t("منبع / رسانه", "Source / medium")}</th>
+                  <th scope="col">{t("بازدید", "Visits")}</th>
+                  <th scope="col">{t("بازدیدکننده یکتا", "Unique visitors")}</th>
+                  <th scope="col">{t("ثبت‌نام", "Signups")}</th>
+                  <th scope="col">{t("پرداخت", "Payments")}</th>
+                  <th scope="col">{t("درآمد", "Revenue")}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {rows?.map((r) => (
+                  <tr key={`${r.campaign}:${r.source}:${r.medium}`} className="row-click" onClick={() => setSelected(r.campaign)}>
+                    <td>
+                      <bdi>{r.campaign || t("(بدون نام)", "(none)")}</bdi>
+                    </td>
+                    <td className="cell-sub" dir="ltr">
+                      {r.source}
+                      {r.medium ? ` / ${r.medium}` : ""}
+                    </td>
+                    <td>{fmtNum(r.visits)}</td>
+                    <td>{fmtNum(r.uniques)}</td>
+                    <td>{fmtNum(r.signups)}</td>
+                    <td>{fmtNum(r.payments)}</td>
+                    <td>{toman(r.revenue)}</td>
+                  </tr>
+                ))}
+                {rows?.length === 0 && (
+                  <tr>
+                    <td colSpan={7} className="muted">
+                      {t("هنوز بازدیدی از لینک‌های ردیابی ثبت نشده.", "No visits from tracking links yet.")}
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+      {selected !== null && <CampaignDetail campaign={selected} days={Number(days)} />}
+    </>
+  );
+}
+
 function LatestChats() {
   const [rows, setRows] = useState<AdminChatRow[] | null>(null);
   const [more, setMore] = useState(false);
@@ -1341,7 +1939,7 @@ function LatestChats() {
             setApplied(query.trim());
           }}
         >
-          <input className="input" type="search" dir="auto" value={query} onChange={(e) => setQuery(e.target.value)} placeholder={t("جست‌وجوی کاربر یا عنوان", "Search user or title")} aria-label={t("جست‌وجوی گفت‌وگوها", "Search chats")} />
+          <SearchField value={query} onChange={setQuery} onSubmit={setApplied} placeholder={t("جست‌وجوی کاربر یا عنوان", "Search user or title")} ariaLabel={t("جست‌وجوی گفت‌وگوها", "Search chats")} />
         </form>
       </div>
       {error && (
@@ -1952,6 +2550,49 @@ export function TelegramSessions({ picked, onPick }: { picked: Picked; onPick: (
   );
 }
 
+const OS_BADGE: Record<string, string> = {
+  Windows: "Win",
+  macOS: "mac",
+  Linux: "Lin",
+  Android: "And",
+  iOS: "iOS",
+  iPadOS: "iPad",
+  ChromeOS: "Chr",
+  Tizen: "TV",
+  webOS: "TV",
+};
+
+function kindName(kind: string): string {
+  switch (kind) {
+    case "desktop":
+      return t("رایانه", "Desktop");
+    case "mobile":
+      return t("موبایل", "Mobile");
+    case "tablet":
+      return t("تبلت", "Tablet");
+    case "tv":
+      return t("تلویزیون", "TV");
+    case "bot":
+      return t("ربات", "Bot");
+    case "cli":
+      return t("ابزار خط فرمان", "Command-line tool");
+    default:
+      return t("نامشخص", "Unknown");
+  }
+}
+
+function deviceKey(s: AdminSession): string {
+  const d = s.device;
+  if (!d || (!d.os && !d.browser)) return "";
+  return [s.user.id, s.client, d.os_label, d.model, d.browser, d.arch, s.ip].join("|");
+}
+
+function osTitle(s: AdminSession): string {
+  const d = s.device;
+  const parts = [s.os_version, d?.build ? `build ${d.build}` : "", d?.arch || s.arch].filter(Boolean);
+  return Array.from(new Set(parts)).join(", ");
+}
+
 function shortAgent(ua: string): string {
   const browser = /Edg\/[\d.]+|OPR\/[\d.]+|Firefox\/[\d.]+|Chrome\/[\d.]+|Version\/[\d.]+ Safari|Safari\/[\d.]+/.exec(ua)?.[0] ?? "";
   const os = /Windows NT [\d.]+|Mac OS X [\d_]+|Android [\d.]+|iPhone OS [\d_]+|Linux/.exec(ua)?.[0]?.replace(/_/g, ".") ?? "";
@@ -2282,6 +2923,11 @@ export function Sessions({ picked, notify }: { picked: Picked; notify: (msg: str
     }
   };
 
+  const sameCount = new Map<string, number>();
+  for (const s of rows ?? []) {
+    const key = deviceKey(s);
+    if (key) sameCount.set(key, (sameCount.get(key) ?? 0) + 1);
+  }
   return (
     <>
     {!picked && <PlatformsPanel />}
@@ -2325,7 +2971,7 @@ export function Sessions({ picked, notify }: { picked: Picked; notify: (msg: str
                   <th scope="col">{t("از", "Client")}</th>
                   <th scope="col">{t("نسخه", "Version")}</th>
                   <th scope="col">{t("سیستم‌عامل", "System")}</th>
-                  <th scope="col">{t("مرورگر یا سیستم", "Browser or system")}</th>
+                  <th scope="col">{t("مرورگر یا ابزار", "Browser or tool")}</th>
                   <th scope="col">IP</th>
                   <th scope="col">{t("ورود", "Signed in")}</th>
                   <th scope="col">{t("آخرین استفاده", "Last used")}</th>
@@ -2337,24 +2983,60 @@ export function Sessions({ picked, notify }: { picked: Picked; notify: (msg: str
               <tbody>
                 {rows.map((s) => (
                   <tr key={s.id}>
-                    <td title={s.user.email}>
+                    <td title={s.user.email} data-label={t("کاربر", "User")}>
                       <bdi>{s.user.name}</bdi>
+                      {(sameCount.get(deviceKey(s)) ?? 0) > 1 && (
+                        <span className="sess-tag" title={t("این کاربر با همین دستگاه و IP چند نشست دارد.", "This user has several sessions from the same device and IP.")}>
+                          {t("همان دستگاه", "Same device")} {fmtNum(sameCount.get(deviceKey(s)) ?? 0)}
+                        </span>
+                      )}
                     </td>
-                    <td>{s.client === "agent" ? t("ایجنت", "Agent") : t("وب", "Web")}</td>
-                    <td dir="ltr" className="cell-ltr">
+                    <td data-label={t("از", "Client")}>{s.client === "agent" ? t("ایجنت", "Agent") : t("وب", "Web")}</td>
+                    <td dir="ltr" className="cell-ltr" data-label={t("نسخه", "Version")}>
                       {s.client_version || "-"}
                     </td>
-                    <td dir="ltr" className="cell-ltr" title={s.arch}>
-                      {s.os ? s.os_version || platformName(s.os) : "-"}
+                    <td dir="ltr" className="cell-ltr" data-label={t("سیستم‌عامل", "System")} title={osTitle(s)}>
+                      <span className="cell-stack">
+                      {s.device?.os_label ? (
+                        <>
+                          <span className="os-line">
+                            <span className="os-badge" data-os={s.device.os} aria-hidden="true">
+                              {OS_BADGE[s.device.os] ?? "OS"}
+                            </span>
+                            <span>{s.device.os_label}</span>
+                          </span>
+                          <span className="cell-sub" dir="auto">
+                            {[kindName(s.device.kind), s.device.model, s.device.arch].filter(Boolean).join(" · ")}
+                          </span>
+                        </>
+                      ) : s.device && s.device.kind !== "unknown" ? (
+                        <span className="cell-sub" dir="auto">
+                          {kindName(s.device.kind)}
+                        </span>
+                      ) : (
+                        "-"
+                      )}
+                      </span>
                     </td>
-                    <td dir="ltr" className="cell-ltr cell-clip" title={s.agent}>
-                      {shortAgent(s.agent)}
+                    <td dir="ltr" className="cell-ltr cell-clip" data-label={t("مرورگر یا ابزار", "Browser or tool")} title={s.agent || t("بدون user agent", "No user agent")}>
+                      <span className="cell-stack">
+                        <span>
+                          {s.device?.browser_label || (s.agent ? shortAgent(s.agent) : "-")}
+                          {s.device?.tool && <span className="sess-tag warn">{s.device.kind === "bot" ? t("ربات", "Bot") : t("ابزار", "Tool")}</span>}
+                          {s.device?.webview && <span className="sess-tag">{t("وب‌ویو", "WebView")}</span>}
+                        </span>
+                        {s.device?.engine && !s.device.tool && <span className="cell-sub">{s.device.engine}</span>}
+                      </span>
                     </td>
-                    <td dir="ltr" className="cell-ltr">
+                    <td dir="ltr" className="cell-ltr" data-label="IP">
                       {s.ip || "-"}
                     </td>
-                    <td title={fmtDateTime(s.created)}>{fmtRelative(s.created)}</td>
-                    <td title={s.last_used ? fmtDateTime(s.last_used) : undefined}>{s.last_used ? fmtRelative(s.last_used) : "-"}</td>
+                    <td title={fmtDateTime(s.created)} data-label={t("ورود", "Signed in")}>
+                      {fmtRelative(s.created)}
+                    </td>
+                    <td title={s.last_used ? fmtDateTime(s.last_used) : undefined} data-label={t("آخرین استفاده", "Last used")}>
+                      {s.last_used ? fmtRelative(s.last_used) : "-"}
+                    </td>
                     <td className="cell-actions">
                       {s.current ? (
                         <span className="muted">{t("نشست فعلی شما", "Your current session")}</span>
@@ -2522,11 +3204,11 @@ export function Uploads({ picked, notify }: { picked: Picked; notify?: (msg: str
                       </td>
                       <td className="cell-actions">
                         <div className="row-actions">
-                          <button type="button" className="button ghost small" onClick={() => saveUpload(f, tell)}>
-                            {t("دریافت", "Download")}
+                          <button type="button" className="button ghost small icon-only" onClick={() => saveUpload(f, tell)} title={t("دریافت", "Download")} aria-label={t("دریافت", "Download")}>
+                            <IconDownload width={16} height={16} />
                           </button>
-                          <a className="button ghost small" href={`/admin/chats/${f.chat_id}`} target="_blank" rel="noopener">
-                            {t("گفت‌وگو", "Chat")}
+                          <a className="button ghost small icon-only" href={`/admin/chats/${f.chat_id}`} target="_blank" rel="noopener" title={t("گفت‌وگو", "Chat")} aria-label={t("گفت‌وگو", "Chat")}>
+                            <IconChat width={16} height={16} />
                           </a>
                         </div>
                       </td>
@@ -2607,6 +3289,7 @@ const SECTIONS: { id: Section; icon: typeof IconActivity; label: () => string; h
     hint: () => t("حساب‌ها، تلگرام و نشست‌ها", "Accounts, Telegram and sessions"),
     subs: [
       { id: "accounts", label: () => t("حساب‌ها", "Accounts"), hint: () => t("همه‌ی کاربران ثبت‌نام‌شده", "Every registered user") },
+      { id: "registrations", label: () => t("ثبت‌نام آموزش", "Course sign-ups"), hint: () => t("ثبت‌نام دانش‌آموزان و مدرس‌ها از سایت", "Student and teacher sign-ups from the website") },
       { id: "telegram", label: () => t("تلگرام", "Telegram"), hint: () => t("کاربران و مهمان‌های ربات تلگرام", "Telegram bot users and guests") },
       { id: "sessions", label: () => t("نشست‌ها", "Sessions"), hint: () => t("نشست‌های ورود و سیستم‌عامل‌ها", "Sign-in sessions and platforms") },
     ],
@@ -2631,6 +3314,8 @@ const SECTIONS: { id: Section; icon: typeof IconActivity; label: () => string; h
       { id: "plans", label: () => t("پلن‌ها", "Plans"), hint: () => t("ساخت و ویرایش پلن‌ها", "Create and edit plans") },
       { id: "subscriptions", label: () => t("اشتراک‌ها", "Subscriptions"), hint: () => t("اشتراک‌های فعال و اعطای پلن", "Active subscriptions and grants") },
       { id: "payments", label: () => t("پرداخت‌ها", "Payments"), hint: () => t("تراکنش‌های پرداخت", "Payment transactions") },
+      { id: "discounts", label: () => t("کدهای تخفیف", "Discount codes"), hint: () => t("ساخت و مدیریت کدهای تخفیف", "Create and manage discount codes") },
+      { id: "campaigns", label: () => t("کمپین‌ها", "Campaigns"), hint: () => t("بازدید، ثبت‌نام و پرداخت لینک‌های ردیابی", "Visits, signups and payments from tracking links") },
     ],
   },
   {
@@ -2854,6 +3539,7 @@ export function Admin({ notify, onNavigate }: { notify: (msg: string, ok?: boole
           </>
         )}
         {section === "users" && sub?.id === "accounts" && <Users picked={picked} onNavigate={onNavigate} />}
+        {section === "users" && sub?.id === "registrations" && <Registrations notify={notify} />}
         {section === "users" && sub?.id === "telegram" && <TelegramSessions picked={picked} onPick={setPicked} />}
         {section === "users" && sub?.id === "sessions" && <Sessions picked={picked} notify={notify} />}
         {section === "chats" && sub?.id === "latest" && (picked ? <Conversations picked={picked} /> : <LatestChats />)}
@@ -2873,6 +3559,8 @@ export function Admin({ notify, onNavigate }: { notify: (msg: string, ok?: boole
         {section === "billing" && sub?.id === "plans" && <PlansAdmin notify={notify} />}
         {section === "billing" && sub?.id === "subscriptions" && <Subscriptions picked={picked} notify={notify} />}
         {section === "billing" && sub?.id === "payments" && <Payments picked={picked} />}
+        {section === "billing" && sub?.id === "discounts" && <DiscountsAdmin notify={notify} />}
+        {section === "billing" && sub?.id === "campaigns" && <Campaigns />}
         {section === "api" && sub?.id === "requests" && <RequestsFeed picked={picked} onPick={setPicked} />}
         {section === "api" && sub?.id === "keys" && <KeyPolicies picked={picked} notify={notify} />}
         {section === "api" && sub?.id === "apps" && <AppsTable picked={picked} notify={notify} />}

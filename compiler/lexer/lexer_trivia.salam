@@ -1,31 +1,110 @@
 package lexer
 
 include tok "../token.salam"
+include co "../sal_core.salam"
 include lg "../logger.salam"
 
 func token_continues(k: int): bool:
-    ret k == tok.TK_PLUS or k == tok.TK_MINUS or k == tok.TK_SLASH or k == tok.TK_PERCENT or k == tok.TK_POWER or k == tok.TK_EQ or k == tok.TK_NE or k == tok.TK_LT or k == tok.TK_GT or k == tok.TK_LE or k == tok.TK_GE or k == tok.TK_AND or k == tok.TK_OR or k == tok.TK_NOT or k == tok.TK_ASSIGN or k == tok.TK_PLUS_EQ or k == tok.TK_MINUS_EQ or k == tok.TK_STAR_EQ or k == tok.TK_SLASH_EQ or k == tok.TK_PERCENT_EQ or k == tok.TK_POWER_EQ or k == tok.TK_COMMA or k == tok.TK_DOT or k == tok.TK_COLON or k == tok.TK_KW_AS or k == tok.TK_LPAREN or k == tok.TK_LBRACKET or k == tok.TK_LBRACE
+    ret k == tok.TK_PLUS or k == tok.TK_MINUS or k == tok.TK_SLASH or k == tok.TK_PERCENT or
+        k == tok.TK_POWER or k == tok.TK_EQ or k == tok.TK_NE or k == tok.TK_LT or k == tok.TK_GT or
+        k == tok.TK_LE or k == tok.TK_GE or k == tok.TK_AND or k == tok.TK_OR or k == tok.TK_NOT or
+        k == tok.TK_ASSIGN or k == tok.TK_PLUS_EQ or k == tok.TK_MINUS_EQ or k == tok.TK_STAR_EQ or
+        k == tok.TK_SLASH_EQ or k == tok.TK_PERCENT_EQ or k == tok.TK_POWER_EQ or
+        k == tok.TK_AMP_EQ or k == tok.TK_PIPE_EQ or k == tok.TK_CARET_EQ or k == tok.TK_SHL_EQ or
+        k == tok.TK_SHR_EQ or k == tok.TK_PIPE or k == tok.TK_CARET or k == tok.TK_COMMA or
+        k == tok.TK_DOT or k == tok.TK_COLON or k == tok.TK_KW_AS or k == tok.TK_LPAREN or
+        k == tok.TK_LBRACKET or k == tok.TK_LBRACE
 end
 
-func newline_terminator(L &: Lx):
-    if L.group_depth != 0 or not L.has_last or L.last == tok.TK_STMT_END or token_continues(L.last):
+func type_suffix_end(L &: Lx): bool:
+    n := L.toks.Len()
+    mut i := n - 2
+    until i >= 0 and L.toks.Get(i).kind == tok.TK_STAR:
+        i--
+    end
+    if i >= 0 and (L.toks.Get(i).kind == tok.TK_GT or L.toks.Get(i).kind == tok.TK_SHR):
+        mut depth := L.toks.Get(i).kind == tok.TK_SHR ? 2 : 1
+        i--
+        until i >= 0 and depth > 0:
+            k := L.toks.Get(i).kind
+            if k == tok.TK_GT:
+                depth++
+            else k == tok.TK_SHR:
+                depth += 2
+            else k == tok.TK_LT:
+                depth--
+            else k == tok.TK_STMT_END:
+                ret false
+            end
+            i--
+        end
+        if depth != 0:
+            ret false
+        end
+    end
+    if i < 0 or L.toks.Get(i).kind != tok.TK_IDENT:
+        ret false
+    end
+    until i >= 2 and L.toks.Get(i - 1).kind == tok.TK_DOT and
+        L.toks.Get(i - 2).kind == tok.TK_IDENT:
+        i -= 2
+    end
+    if i < 1:
+        ret false
+    end
+    pk := L.toks.Get(i - 1).kind
+    ret pk == tok.TK_KW_AS or pk == tok.TK_COLON
+end
+
+func space_before_last(L &: Lx): bool:
+    at := L.toks.Get(L.toks.Len() - 1).begin_index as int
+    if at <= 0:
+        ret false
+    end
+    c := byte_at(L.s, at - 1)
+    ret c == 32 or c == 9
+end
+
+func spaced_operator_end(L &: Lx): bool:
+    k := L.last
+    if k == tok.TK_STAR or k == tok.TK_AMP:
+        ret not type_suffix_end(L)
+    end
+    if k == tok.TK_SHL or k == tok.TK_SHR:
+        ret space_before_last(L)
+    end
+    if k == tok.TK_QUESTION:
+        ret space_before_last(L) and not type_suffix_end(L)
+    end
+    ret false
+end
+
+func newline_terminator(L &: Lx, at: co.SrcPos):
+    if L.group_depth != 0 or not L.has_last or L.last == tok.TK_STMT_END or
+        token_continues(L.last) or spaced_operator_end(L):
         ret
     end
     mut t := tok.New(tok.TK_STMT_END, "\\n")
-    t.begin_line = L.line as u32
-    t.begin_col = L.col as u32
-    t.begin_index = L.pos as u32
-    t.end_line = L.line as u32
-    t.end_col = L.col as u32
-    t.end_index = L.pos as u32
+    t.begin_line = at.line
+    t.begin_col = at.col
+    t.begin_index = at.index
+    t.end_line = at.line
+    t.end_col = at.col
+    t.end_index = at.index
     t.length = 0 as u32
-    L.toks.push(t)
+    L.toks.Push(t)
     L.last = tok.TK_STMT_END
     L.has_last = true
     L.comp_header = false
     if lg.Enabled(L.lgr, lg.LOG_TRACE):
         lg.LogAt(
-            L.lgr, lg.PH_LEXER, lg.LOG_TRACE, L.file, L.line, L.col, "statement terminator (newline)"
+            L.lgr,
+            lg.PH_LEXER,
+            lg.LOG_TRACE,
+            L.file,
+            at.line as int,
+            at.col as int,
+            "statement terminator (newline)"
         )
     end
 end
@@ -37,9 +116,12 @@ func try_line_comment(L &: Lx): bool:
     start := L.pos
     b := lx_pos(L)
     skip_to_eol(L)
+    if L.bidi:
+        bidi_check(L, b, L.pos, BIDI_IN_COMMENT, false)
+    end
     if L.keep_comments:
         stop := trim_ws_end(L.s, start, L.pos)
-        emit(L, tok.TK_COMMENT_LINE, b, str.SubstrIn(L.s, start, stop - start))
+        emit(L, tok.TK_COMMENT_LINE, b, lx_sub(L, start, stop - start))
     end
     ret true
 end
@@ -75,11 +157,14 @@ func scan_block_comment(L &: Lx):
     if depth != 0:
         error_at(L, b, "unterminated block comment")
     end
+    if L.bidi:
+        bidi_check(L, b, L.pos, BIDI_IN_COMMENT, false)
+    end
     if L.keep_comments:
         emit(L, tok.TK_COMMENT_BLOCK, b, lex_slice(L, start))
     end
     if saw_newline:
-        newline_terminator(L)
+        newline_terminator(L, lx_pos(L))
     end
 end
 
@@ -94,8 +179,9 @@ func skip_trivia(L &: Lx):
             continue
         end
         if c == 10:
+            nl_at := lx_pos(L)
             adv(L)
-            newline_terminator(L)
+            newline_terminator(L, nl_at)
             continue
         end
         if try_line_comment(L):

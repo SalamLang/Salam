@@ -1,0 +1,76 @@
+#!/bin/sh
+# Opt in leak check for the generated SSR server: builds tests/en/ssr/own with
+# the C backend, runs it under valgrind, and compares what is definitely lost
+# after a few requests with what is lost after many. The page keeps a new string
+# and a new Vector from server functions in component state, so a state that is
+# not freed shows up as bytes per request. Skipped when valgrind is missing.
+#   usage: test-ssr-leak.sh [salam] [requests] [limit-bytes]
+
+set -u
+
+salam=${1:-}
+requests=${2:-100}
+limit=${3:-64}
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd)
+[ -n "$salam" ] || salam="$root/salam"
+case "$salam" in /* | [A-Za-z]:*) ;; *) salam="$root/$salam" ;; esac
+command -v valgrind >/dev/null 2>&1 || {
+    echo "valgrind is missing, skipped"
+    exit 0
+}
+
+work=$(mktemp -d)
+pid=""
+cleanup() {
+    [ -z "$pid" ] || kill "$pid" 2>/dev/null
+    rm -rf "$work"
+}
+trap cleanup EXIT INT TERM
+export SALAM_STD="$root/std"
+cd "$work" || exit 1
+cp -R "$root/tests/en/ssr/own" site
+"$salam" build site --platform=web --ssr="$work/dist" --no-color --log-level=error -g --backend=c >build.log 2>&1 || {
+    cat build.log
+    exit 1
+}
+
+lost() {
+    round=$1
+    count=$2
+    SALAM_PUBLIC="$work/dist/public" PORT=0 HOST=127.0.0.1 valgrind --leak-check=full \
+        --log-file="$work/vg$round.log" "$work/dist/server" >"$work/srv$round.log" 2>&1 &
+    pid=$!
+    tries=0
+    until grep -q "listening on" "$work/srv$round.log" 2>/dev/null; do
+        tries=$((tries + 1))
+        [ "$tries" -lt 300 ] || {
+            echo "the server did not start"
+            exit 1
+        }
+        sleep 0.2
+    done
+    port=$(sed -n 's/.*127.0.0.1:\([0-9]*\).*/\1/p' "$work/srv$round.log" | head -1)
+    i=0
+    while [ "$i" -lt "$count" ]; do
+        curl -s -m 20 -o /dev/null "http://127.0.0.1:$port/"
+        i=$((i + 1))
+    done
+    kill "$pid"
+    wait "$pid" 2>/dev/null
+    pid=""
+    sed -n 's/.*definitely lost: \([0-9,]*\) bytes.*/\1/p' "$work/vg$round.log" | head -1 | tr -d ','
+}
+
+few=$(lost 1 5)
+many=$(lost 2 "$requests")
+[ -n "$few" ] && [ -n "$many" ] || {
+    echo "valgrind gave no leak summary"
+    exit 1
+}
+growth=$((many - few))
+echo "own site: lost $few bytes after 5 rounds, $many after $requests rounds, growth $growth bytes (limit $limit)"
+[ "$growth" -le "$limit" ] || {
+    echo "memory grows with requests"
+    exit 1
+}
+echo "ok"

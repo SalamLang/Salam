@@ -1,6 +1,8 @@
 package layout
 
+import mem
 import str
+import gui.style
 
 include co "../sal_core.salam"
 include tok "../token.salam"
@@ -17,13 +19,23 @@ struct LoAttrs:
     pub css: str = ""
     pub hover: str = ""
     pub focus: str = ""
+    pub focus_within: str = ""
+    pub focus_visible: str = ""
     pub active: str = ""
+    pub disabled: str = ""
+    pub checked: str = ""
+    pub invalid: str = ""
+    pub placeholder: str = ""
+    pub selection: str = ""
     pub before: str = ""
     pub after: str = ""
+    pub media: str = ""
     pub content: str = ""
     pub has_content: bool = false
     pub userclass: str = ""
     pub has_userclass: bool = false
+    pub dynclass: str = ""
+    pub has_dynclass: bool = false
     pub emitted: Vector<str> = Vector {}
     pub keys: Vector<str> = Vector {}
     pub vals: Vector<str> = Vector {}
@@ -31,6 +43,12 @@ struct LoAttrs:
     pub gen_skip: str = ""
     pub inline_style: str = ""
     pub dynstyle: str = ""
+    pub ds_set: bool = false
+    pub rel_keys: Vector<int> = Vector {}
+    pub rel_bodies: Vector<str> = Vector {}
+    pub own_group: bool = false
+    pub own_peer: bool = false
+    pub rel_err: str = ""
 end
 
 func repeat_count(a &: at.Ast, el: int): i64:
@@ -61,6 +79,7 @@ end
 func gen_items(
     cx &: LoCtx, diag &: dg.Engine, a &: at.Ast, el: int, klass: str, has_klass: bool
 ):
+    saved_peers := cx.peers.Len()
     repeat at.ChildCount(a, el) in i:
         cid := at.Child(a, el, i)
         k := at.KindOf(a, cid)
@@ -70,12 +89,32 @@ func gen_items(
             gen_control(cx, diag, a, cid, klass, has_klass)
         end
     end
+    until cx.peers.Len() > saved_peers:
+        _gone := cx.peers.Pop()
+    end
 end
 
 func gen_control(
     cx &: LoCtx, diag &: dg.Engine, a &: at.Ast, nid: int, klass: str, has_klass: bool
 ):
     n := at.Get(a, nid)
+    if lo_is_rec(a, nid):
+        html_line(cx, val_str(a, n.a))
+        if n.value_bool:
+            gen_items(cx, diag, a, n.b, klass, has_klass)
+            html_line(cx, dyn_marker("recout"))
+        end
+        ret
+    end
+    if n.kind == at.AST_IF and n.synthetic and str.Equals(n.name, "__salam_component"):
+        mv := val_str(a, n.a)
+        html_line(cx, mv)
+        if str.StartsWith(mv, char_from_code(2) + "salam-wsin-"):
+            gen_items(cx, diag, a, n.b, klass, has_klass)
+            html_line(cx, dyn_marker("wsout"))
+        end
+        ret
+    end
     html_line(cx, val_str(a, n.a))
     gen_items(cx, diag, a, n.b, klass, has_klass)
     if n.kind == at.AST_IF and n.c != 0:
@@ -133,9 +172,9 @@ func gen_element_n(
 end
 
 func lo_attr_get(la: LoAttrs, key: str, out &: str): bool:
-    repeat la.keys.len() in i:
-        if str.Equals(la.keys.get(i), key):
-            out = la.vals.get(i)
+    repeat la.keys.Len() in i:
+        if str.Equals(la.keys.Get(i), key):
+            out = la.vals.Get(i)
             ret true
         end
     end
@@ -143,18 +182,147 @@ func lo_attr_get(la: LoAttrs, key: str, out &: str): bool:
 end
 
 func lo_emit_attr(la &: LoAttrs, out: str, value: str, primary: bool, bare: bool):
-    repeat la.emitted.len() in i:
-        if str.Equals(la.emitted.get(i), out):
+    if str.Len(out) == 0:
+        ret
+    end
+    repeat la.emitted.Len() in i:
+        if str.Equals(la.emitted.Get(i), out):
             ret
         end
     end
-    la.emitted.push(out)
+    la.emitted.Push(out)
     piece := bare ? " " + out : " " + out + `="` + html_escape(value) + `"`
     if primary:
         la.first += piece
     else:
         la.rest += piece
     end
+end
+
+func lo_rel_append(la &: LoAttrs, code: int, decl: str):
+    repeat la.rel_keys.Len() in i:
+        if la.rel_keys.Get(i) == code:
+            la.rel_bodies.Set(i, la.rel_bodies.Get(i) + decl)
+            ret
+        end
+    end
+    la.rel_keys.Push(code)
+    la.rel_bodies.Push(decl)
+end
+
+func lo_rel_selector(cx: LoCtx, code: int, target: str): str:
+    rel := code / 16
+    suffix := lo_state_suffix(code - rel * 16)
+    mut out := ""
+    mut markers := cx.peers
+    if rel == sm.STYLE_REL_GROUP:
+        markers = cx.groups
+    end
+    each m in markers:
+        if str.Len(out) > 0:
+            out += cx.compact ? "," : ", "
+        end
+        out += "." + m + suffix + (rel == sm.STYLE_REL_GROUP ? " " : " ~ ") + target
+    end
+    ret out
+end
+
+func lo_new_marker(cx &: LoCtx): str:
+    cx.marker_next++
+    ret class_for_key(cx, char_from_code(30) + "marker" + co.I64Toa(cx.marker_next as i64))
+end
+
+func lo_state_append(la &: LoAttrs, state: int, decl: str):
+    if state >= 16:
+        lo_rel_append(la, state, decl)
+        ret
+    end
+    if state == sm.STYLE_STATE_HOVER:
+        la.hover += decl
+    else state == sm.STYLE_STATE_FOCUS:
+        la.focus += decl
+    else state == sm.STYLE_STATE_FOCUS_WITHIN:
+        la.focus_within += decl
+    else state == sm.STYLE_STATE_FOCUS_VISIBLE:
+        la.focus_visible += decl
+    else state == sm.STYLE_STATE_ACTIVE:
+        la.active += decl
+    else state == sm.STYLE_STATE_DISABLED:
+        la.disabled += decl
+    else state == sm.STYLE_STATE_CHECKED:
+        la.checked += decl
+    else state == sm.STYLE_STATE_INVALID:
+        la.invalid += decl
+    else state == sm.STYLE_STATE_PLACEHOLDER:
+        la.placeholder += decl
+    else state == sm.STYLE_STATE_SELECTION:
+        la.selection += decl
+    else:
+        la.css += decl
+    end
+end
+
+func lo_state_text(la: LoAttrs, state: int): str:
+    if state == sm.STYLE_STATE_HOVER:
+        ret la.hover
+    end
+    if state == sm.STYLE_STATE_FOCUS:
+        ret la.focus
+    end
+    if state == sm.STYLE_STATE_FOCUS_WITHIN:
+        ret la.focus_within
+    end
+    if state == sm.STYLE_STATE_FOCUS_VISIBLE:
+        ret la.focus_visible
+    end
+    if state == sm.STYLE_STATE_ACTIVE:
+        ret la.active
+    end
+    if state == sm.STYLE_STATE_DISABLED:
+        ret la.disabled
+    end
+    if state == sm.STYLE_STATE_CHECKED:
+        ret la.checked
+    end
+    if state == sm.STYLE_STATE_INVALID:
+        ret la.invalid
+    end
+    if state == sm.STYLE_STATE_PLACEHOLDER:
+        ret la.placeholder
+    end
+    if state == sm.STYLE_STATE_SELECTION:
+        ret la.selection
+    end
+    ret la.css
+end
+
+func lo_state_suffix(state: int): str:
+    suffixes := [
+        "", ":hover", ":focus", ":focus-within", ":active", ":disabled", ":checked", ":invalid",
+        "::placeholder", "::selection", ":focus-visible"
+    ]
+    if state < 0 or state >= len(suffixes):
+        ret ""
+    end
+    ret suffixes[state]
+end
+
+func lo_pseudo_state(nm: str): int:
+    names := [
+        "hover_", "focus_within_", "focus_visible_", "focus_", "active_", "disabled_", "checked_",
+        "invalid_", "placeholder_", "selection_"
+    ]
+    states := [
+        sm.STYLE_STATE_HOVER, sm.STYLE_STATE_FOCUS_WITHIN, sm.STYLE_STATE_FOCUS_VISIBLE, sm.STYLE_STATE_FOCUS,
+        sm.STYLE_STATE_ACTIVE, sm.STYLE_STATE_DISABLED, sm.STYLE_STATE_CHECKED, sm.STYLE_STATE_INVALID,
+        sm.STYLE_STATE_PLACEHOLDER, sm.STYLE_STATE_SELECTION
+    ]
+    repeat len(names) in i:
+        if str.StartsWith(nm, names[i]):
+            ret states[i]
+        end
+    end
+    ret -1
 end
 
 func lo_pseudo(cx &: LoCtx, la &: LoAttrs, ei: int, nm: str, v: str): bool:
@@ -170,32 +338,90 @@ func lo_pseudo(cx &: LoCtx, la &: LoAttrs, ei: int, nm: str, v: str): bool:
         if str.Len(sm.LayoutAttrOut(ai)) > 0:
             prop = sm.LayoutAttrOut(ai)
         end
-        val = attr_value_map(ai, v)
+        if not is_dyn(v):
+            val = attr_value_map(ai, v)
+        end
     end
-    if str.Equals(rest, "content"):
-        val = css_string(v)
-    else str.Equals(prop, "font-family"):
-        val = css_font_family(val)
-    else ai < 0 or sm.LayoutAttrVtype(ai) != sm.VT_CSS:
-        val = quote_css_value_if_needed(val)
+    if not is_dyn(val) and str.Equals(rest, "content"):
+        quoted := css_string(v)
+        cdecl := css_decl(cx.compact, prop, quoted)
+        mem.Free(quoted as void*)
+        ret lo_pseudo_put(la, nm, cdecl)
     end
-    decl := css_decl(cx.compact, prop, val)
-    if str.StartsWith(nm, "hover_"):
-        la.hover += decl
-    else str.StartsWith(nm, "focus_"):
-        la.focus += decl
-    else str.StartsWith(nm, "active_"):
-        la.active += decl
+    if not is_dyn(val):
+        if str.Equals(prop, "font-family"):
+            val = css_font_family(val)
+        else ai < 0 or sm.LayoutAttrVtype(ai) != sm.VT_CSS:
+            val = quote_css_value_if_needed(val)
+        end
+    end
+    ret lo_pseudo_put(la, nm, css_decl(cx.compact, prop, val))
+end
+
+func lo_pseudo_put(la &: LoAttrs, nm: str, decl: str): bool:
+    st := lo_pseudo_state(nm)
+    if st >= 0:
+        lo_state_append(la, st, decl)
     else str.StartsWith(nm, "before_"):
         la.before += decl
-    else:
+    else str.StartsWith(nm, "after_"):
         la.after += decl
+    else:
+        ret false
     end
     ret true
 end
 
+func lo_std_class(la &: LoAttrs, v: str):
+    if not la.has_dynclass:
+        la.dynclass = v
+        la.has_dynclass = true
+    else:
+        la.dynclass += " " + v
+    end
+    la.emitted.Push("class")
+end
+
+func lo_drop_bg_none(la &: LoAttrs):
+    if la.has_dynclass or str.Len(la.dynstyle) > 0 or la.has_userclass:
+        ret
+    end
+    bg_none := "background-image:none;"
+    joined := la.css + la.hover + la.focus + la.focus_within + la.focus_visible + la.active +
+        la.disabled + la.checked + la.invalid + la.placeholder + la.selection
+    if str.IndexOf(str.Replace(joined, bg_none, ""), "background-image:") >= 0:
+        ret
+    end
+    la.css = str.Replace(la.css, bg_none, "")
+    la.hover = str.Replace(la.hover, bg_none, "")
+    la.focus = str.Replace(la.focus, bg_none, "")
+    la.focus_within = str.Replace(la.focus_within, bg_none, "")
+    la.focus_visible = str.Replace(la.focus_visible, bg_none, "")
+    la.active = str.Replace(la.active, bg_none, "")
+    la.disabled = str.Replace(la.disabled, bg_none, "")
+    la.checked = str.Replace(la.checked, bg_none, "")
+    la.invalid = str.Replace(la.invalid, bg_none, "")
+    la.placeholder = str.Replace(la.placeholder, bg_none, "")
+    la.selection = str.Replace(la.selection, bg_none, "")
+end
+
+func lo_design_scope(cx &: LoCtx, la &: LoAttrs, mapped: str):
+    la.ds_set = true
+    cx.ds_any = true
+    if str.Equals(mapped, "none"):
+        cx.ds_scope = "off"
+    else:
+        cx.ds_scope = "on"
+        if str.Len(cx.ds_first) == 0:
+            cx.ds_first = mapped
+        end
+    end
+    lo_emit_attr(la, "data-ds-" + cx.ds_scope, "", false, true)
+end
+
 func lo_collect_attrs(cx &: LoCtx, a &: at.Ast, el: int, ei: int, tag: str, la &: LoAttrs):
     required := ei >= 0 ? sm.LayoutElemRequired(ei) : ""
+    la.media = lo_em_rules(a, el, cx.compact)
     repeat at.ChildCount(a, el) in i:
         aid := at.Child(a, el, i)
         an := at.Get(a, aid)
@@ -204,24 +430,93 @@ func lo_collect_attrs(cx &: LoCtx, a &: at.Ast, el: int, ei: int, tag: str, la &
         end
         nm := an.name
         v := val_str(a, an.a)
+        if lo_is_play(nm) and sm.LayoutPlayIsAnimation(a, an.a):
+            lo_play_rule(cx, la, lo_play_text(a, an.a))
+            continue
+        end
+        if str.Len(v) == 0 and sm.LayoutHasEmptyFallback(a, an.a):
+            continue
+        end
+        mut sprop := 0
+        mut sstate := 0
+        if sm.StyleAttrOf(a, aid, sprop, sstate):
+            css := sm.StyleAttrCss(a, aid)
+            if str.Equals(css, LO_HIDDEN):
+                unless := lo_em_hidden_base(a, el, sstate, cx.compact)
+                if str.Len(unless) > 0:
+                    la.media = unless + la.media
+                    continue
+                end
+            end
+            lo_state_append(la, sstate, css + ";")
+            continue
+        end
+        if sm.StyleAttrDynOf(a, aid, sprop, sstate):
+            lo_std_class(la, v)
+            continue
+        end
+        sa := sm.ResolveStyleAttr(nm)
+        if sa.ok and not sm.StyleAttrIsEvent(a, aid) and not sm.StyleAttrIsIntrinsicSize(
+            a, aid, ei, sa
+        ) and not sm.StyleAttrIsOwnEnum(a, aid, ei, sa) and not sm.LayoutNativeTarget() and ei >= 0:
+            if sm.StyleTextIsRuntime(v):
+                lo_std_class(la, v)
+                continue
+            end
+            mut sval := style.Value {}
+            if style.Parse(sa.prop, sm.StyleStaticText(sa.prop, v), sval):
+                lo_state_append(la, sm.StyleStateCode(sa.state, sa.rel), style.Css(sa.prop, sval) + ";")
+            else:
+                lg.Log(
+                    cx.log,
+                    lg.PH_CODEGEN,
+                    lg.LOG_ERROR,
+                    co.Format3(
+                        i18.Tr("invalid value for '%s': '%s' is not %s"),
+                        co.ArgStr(nm),
+                        co.ArgStr(v),
+                        co.ArgStr(style.Error(sa.prop, sm.StyleStaticText(sa.prop, v)))
+                    )
+                )
+            end
+            continue
+        end
         if lo_pseudo(cx, la, ei, nm, v):
             continue
         end
-        mut key := sm.LayoutAttrKey(nm)
+        if str.Equals(tag, "body") and lo_is_page_meta(nm):
+            continue
+        end
+        mut key := sm.LayoutAttrKeyFor(ei, nm)
         if str.Len(key) == 0:
             key = nm
         end
-        la.keys.push(key)
-        la.vals.push(v)
+        if str.Equals(key, "group") or str.Equals(key, "peer"):
+            enabled := not is_dyn(v) and not str.Equals(v, "false") and str.Len(v) > 0
+            if str.Equals(key, "group"):
+                la.own_group = enabled
+            else:
+                la.own_peer = enabled
+            end
+            continue
+        end
+        la.keys.Push(key)
+        la.vals.Push(v)
         ai := sm.LayoutAttrFor(ei, key)
         if ai < 0:
             lg.Log(
-                cx.log, lg.PH_CODEGEN, lg.LOG_TRACE, co.Format1("skipping unknown layout attribute '%s'", co.ArgStr(nm))
+                cx.log,
+                lg.PH_CODEGEN,
+                lg.LOG_TRACE,
+                co.Format1("skipping unknown layout attribute '%s'", co.ArgStr(nm))
             )
             continue
         end
         dest := sm.LayoutAttrDest(ai)
         mapped := attr_value_map(ai, v)
+        if str.Equals(key, "design") and not str.Equals(tag, "body") and not is_dyn(v):
+            lo_design_scope(cx, la, mapped)
+        end
         if sm.LayoutAttrVtype(ai) == sm.VT_ENUM:
             g := sm.LayoutValueGenerator(sm.LayoutAttrAllowed(ai), mapped)
             if str.Len(g) > 0:
@@ -235,44 +530,91 @@ func lo_collect_attrs(cx &: LoCtx, a &: at.Ast, el: int, ei: int, tag: str, la &
             la.content = v
             la.has_content = true
         else dest == sm.LA_CLASS:
-            la.userclass = v
-            la.has_userclass = true
+            if is_dyn(v):
+                if not la.has_dynclass:
+                    la.dynclass = v
+                    la.has_dynclass = true
+                else:
+                    la.dynclass += " " + v
+                end
+                la.emitted.Push("class")
+            else:
+                la.userclass = v
+                la.has_userclass = true
+            end
         else dest == sm.LA_STYLE:
-            la.inline_style = v
+            if is_dyn(v):
+                if str.Len(la.dynstyle) > 0 and byte_at(
+                    la.dynstyle, str.Len(la.dynstyle) - 1
+                ) != 59:
+                    la.dynstyle += ";"
+                end
+                la.dynstyle += v
+            else:
+                if str.Len(la.inline_style) > 0 and str.Len(v) > 0 and byte_at(
+                    la.inline_style, str.Len(la.inline_style) - 1
+                ) != 59:
+                    la.inline_style += ";"
+                end
+                la.inline_style = str.Len(la.inline_style) > 0 ? la.inline_style + v : v
+            end
         else dest == sm.LA_DIR or dest == sm.LA_LANG:
-            lo_emit_attr(la, sm.LayoutAttrOut(ai), mapped, primary, false)
+            lo_emit_attr(la, sm.LayoutAttrOut(ai), is_dyn(v) ? v : mapped, primary, false)
         else dest == sm.LA_SOURCE:
-            lo_emit_attr(la, str.Equals(tag, "a") ? "href" : "src", v, true, false)
-        else dest == sm.LA_HTML:
+            mut src_attr := "src"
+            if str.Equals(tag, "a") or str.Equals(tag, "area") or str.Equals(tag, "base") or
+                str.Equals(tag, "link"):
+                src_attr = "href"
+            end
+            lo_emit_attr(la, src_attr, v, true, false)
+        else dest == sm.LA_HTML or dest == sm.LA_META:
             mut out := sm.LayoutAttrOut(ai)
             if str.IndexOf(out, "*") >= 0:
                 out = nm
             end
             vtb := sm.LayoutAttrVtype(ai)
-            if vtb == sm.VT_BOOL and is_dyn(v):
+            if (vtb == sm.VT_BOOL or vtb == sm.VT_BOOL_ENUM) and is_dyn(v):
                 if primary:
                     la.first += v
                 else:
                     la.rest += v
                 end
-            else vtb == sm.VT_BOOL or (vtb == sm.VT_BOOL_ENUM and (str.Equals(v, "true") or str.Equals(v, "false"))):
+                la.emitted.Push(out)
+            else vtb == sm.VT_BOOL or
+                (vtb == sm.VT_BOOL_ENUM and (str.Equals(v, "true") or str.Equals(v, "false"))):
                 if not str.Equals(v, "false"):
                     lo_emit_attr(la, out, "", primary, true)
                 end
             else:
-                lo_emit_attr(la, out, mapped, primary, false)
+                lo_emit_attr(la, out, is_dyn(v) ? v : mapped, primary, false)
             end
-        else (dest == sm.LA_HTML_OR_CSS or dest == sm.LA_CSS) and is_dyn(v):
+        else dest == sm.LA_HTML_OR_CSS and is_dyn(v):
             mut dprop := sm.LayoutAttrOut(ai)
             if str.Len(dprop) == 0:
                 dprop = hyphenate(key)
+            end
+            if str.Len(la.dynstyle) > 0 and byte_at(la.dynstyle, str.Len(la.dynstyle) - 1) != 59:
+                la.dynstyle += ";"
+            end
+            la.dynstyle += dprop + ":" + v + ";"
+        else dest == sm.LA_CSS and is_dyn(v):
+            mut dprop := sm.LayoutAttrOut(ai)
+            if str.Len(dprop) == 0:
+                dprop = hyphenate(key)
+            end
+            if str.Len(la.dynstyle) > 0 and byte_at(la.dynstyle, str.Len(la.dynstyle) - 1) != 59:
+                la.dynstyle += ";"
             end
             la.dynstyle += dprop + ":" + v + ";"
         else dest == sm.LA_HTML_OR_CSS:
             if lo_all_digits(v):
                 lo_emit_attr(la, sm.LayoutAttrOut(ai), v, primary, false)
             else:
-                la.css += css_decl(cx.compact, sm.LayoutAttrOut(ai), quote_css_value_if_needed(map_length(i18.LayoutValue(v))))
+                la.css += css_decl(
+                    cx.compact,
+                    sm.LayoutAttrOut(ai),
+                    quote_css_value_if_needed(map_length(i18.LayoutValue(v)))
+                )
             end
         else dest == sm.LA_CSS:
             mut prop := sm.LayoutAttrOut(ai)
@@ -302,6 +644,10 @@ func lo_collect_attrs(cx &: LoCtx, a &: at.Ast, el: int, ei: int, tag: str, la &
         end
         lo_emit_attr(la, "style", st + la.dynstyle, false, false)
     end
+    lo_drop_bg_none(la)
+    if not la.ds_set and not str.Equals(tag, "body") and str.Len(cx.ds_scope) > 0:
+        lo_emit_attr(la, "data-ds-" + cx.ds_scope, "", false, true)
+    end
     if ei < 0:
         ret
     end
@@ -319,51 +665,156 @@ end
 func lo_class_for(cx &: LoCtx, la &: LoAttrs, klass &: str): bool:
     klass = la.userclass
     mut has := la.has_userclass
-    needs := str.Len(la.css) > 0 or str.Len(la.hover) > 0 or str.Len(la.focus) > 0 or str.Len(la.active) > 0 or str.Len(la.before) > 0 or str.Len(la.after) > 0
-    if needs and not has:
+    needs := str.Len(la.css) > 0 or str.Len(la.hover) > 0 or str.Len(la.focus) > 0 or str.Len(
+        la.focus_within
+    ) > 0 or str.Len(
+        la.focus_visible
+    ) > 0 or str.Len(la.active) > 0 or str.Len(la.disabled) > 0 or str.Len(la.checked) > 0 or
+        str.Len(la.invalid) > 0 or str.Len(
+            la.placeholder
+        ) > 0 or str.Len(
+            la.selection
+        ) > 0 or str.Len(la.before) > 0 or str.Len(la.after) > 0 or str.Len(la.media) > 0 or
+        la.rel_keys.Len() > 0
+    if needs and (not has or str.Len(la.media) > 0):
         sep := char_from_code(31)
-        key := la.css + sep + la.hover + sep + la.focus + sep + la.active + sep + la.before + sep + la.after
-        klass = class_for_key(cx, key)
+        mut rels := ""
+        repeat la.rel_keys.Len() in i:
+            code := la.rel_keys.Get(i)
+            sel := lo_rel_selector(cx, code, "&")
+            if str.Len(sel) == 0 and str.Len(la.rel_err) == 0:
+                la.rel_err = code / 16 == sm.STYLE_REL_GROUP ? i18.Tr(
+                    "a group style needs an enclosing element with 'group = true'"
+                ) : i18.Tr("a peer style needs an earlier sibling with 'peer = true'")
+            end
+            rels += sep + sel + sep + la.rel_bodies.Get(i)
+        end
+        key := la.css + sep + la.hover + sep + la.focus + sep + la.focus_within + sep +
+            la.focus_visible + sep + la.active + sep + la.disabled + sep + la.checked + sep +
+            la.invalid + sep + la.placeholder + sep + la.selection + sep + la.before + sep +
+            la.after + sep + la.media + rels
+        gen_klass := class_for_key(cx, key)
+        klass = has ? la.userclass + " " + gen_klass : gen_klass
         has = true
     end
     ret has
 end
 
+func lo_em_apply(media: str, sel: str): str:
+    mk := char_from_code(29)
+    ek := char_from_code(30)
+    mut parts := css_split_top(sel)
+    defer parts.Free()
+    mut out := ""
+    mut i := 0
+    n := str.Len(media)
+    until i < n:
+        s := str.IndexFrom(media, mk, i)
+        if s < 0:
+            out += str.Substr(media, i, n - i)
+            break
+        end
+        e := str.IndexFrom(media, ek, s)
+        if e < 0:
+            out += str.Substr(media, i, n - i)
+            break
+        end
+        out += str.Substr(media, i, s - i)
+        mut suffix := str.Substr(media, s + 1, e - s - 1)
+        mut scope := ""
+        if str.StartsWith(suffix, char_from_code(31)):
+            suffix = str.Substr(suffix, 1, str.Len(suffix) - 1)
+            scope = ":root "
+        end
+        mut first := true
+        each p in parts:
+            t := str.Trim(p)
+            if str.Len(t) == 0:
+                continue
+            end
+            if not first:
+                out += ", "
+            end
+            out += scope + t + suffix
+            first = false
+        end
+        i = e + 1
+    end
+    ret out
+end
+
+func lo_class_sel(klass: str): str:
+    ret "." + str.Replace(str.Trim(klass), " ", ".")
+end
+
 func lo_emit_rules(cx &: LoCtx, la: LoAttrs, klass: str):
-    if str.Len(la.css) > 0:
-        emit_rule(cx, css_rule(cx.compact, "." + klass, la.css))
-    end
-    if str.Len(la.hover) > 0:
-        emit_rule(cx, css_rule(cx.compact, "." + klass + ":hover", la.hover))
-    end
-    if str.Len(la.focus) > 0:
-        emit_rule(cx, css_rule(cx.compact, "." + klass + ":focus", la.focus))
-    end
-    if str.Len(la.active) > 0:
-        emit_rule(cx, css_rule(cx.compact, "." + klass + ":active", la.active))
+    csel := "." + str.Replace(str.Trim(klass), " ", ".")
+    repeat 11 in st:
+        body := lo_state_text(la, st)
+        if str.Len(body) > 0:
+            emit_rule(cx, css_rule(cx.compact, csel + lo_state_suffix(st), body))
+        end
     end
     if str.Len(la.before) > 0:
-        emit_rule(cx, css_rule(cx.compact, "." + klass + "::before", la.before))
+        emit_rule(cx, css_rule(cx.compact, csel + "::before", la.before))
     end
     if str.Len(la.after) > 0:
-        emit_rule(cx, css_rule(cx.compact, "." + klass + "::after", la.after))
+        emit_rule(cx, css_rule(cx.compact, csel + "::after", la.after))
+    end
+    repeat la.rel_keys.Len() in i:
+        sel := lo_rel_selector(cx, la.rel_keys.Get(i), csel)
+        if str.Len(sel) > 0:
+            emit_rule(cx, css_rule(cx.compact, sel, la.rel_bodies.Get(i)))
+        end
+    end
+    if str.Len(la.media) > 0:
+        emit_rule(cx, lo_em_apply(la.media, csel))
     end
 end
 
 func lo_free_attrs(la &: LoAttrs):
-    la.emitted.free()
-    la.keys.free()
-    la.vals.free()
+    la.emitted.Free()
+    la.keys.Free()
+    la.vals.Free()
+    la.rel_keys.Free()
+    la.rel_bodies.Free()
 end
 
 func gen_native(
-    cx &: LoCtx, diag &: dg.Engine, a &: at.Ast, el: int, gen: str, la &: LoAttrs, klass: str, has_klass: bool, parent_class: str, parent_has_class: bool, tag &: str
+    cx &: LoCtx,
+    diag &: dg.Engine,
+    a &: at.Ast,
+    el: int,
+    gen: str,
+    la &: LoAttrs,
+    klass: str,
+    has_klass: bool,
+    parent_class: str,
+    parent_has_class: bool,
+    tag &: str
 ): bool:
     if str.Equals(gen, "heading"):
         mut sv := ""
         mut sz := 1
         if lo_attr_get(la, "size", sv) and str.Len(sv) > 0:
-            sz = lo_atoi(sv)
+            if is_dyn(sv):
+                dg.Report(
+                    diag,
+                    dg.SEV_ERROR,
+                    132,
+                    cx.file,
+                    span_of(a, el),
+                    co.Format2(
+                        i18.Tr(
+                            "'%s' on '%s' must be known at compile time; choose between fixed values with 'if' instead"
+                        ),
+                        co.ArgStr("size"),
+                        co.ArgStr("heading")
+                    )
+                )
+            else:
+                sz = lo_atoi(sv)
+            end
         end
         if sz < 1:
             sz = 1
@@ -375,14 +826,17 @@ func gen_native(
         ret false
     end
     if str.Equals(gen, "media"):
-        sel := parent_has_class ? parent_class : "body"
+        psel := parent_has_class ? lo_class_sel(parent_class) : "body"
         mut cond := "all"
         _hc := lo_attr_get(la, "condition", cond)
-        inner := css_rule(cx.compact, "." + sel, la.css)
+        inner := css_rule(cx.compact, psel, la.css)
         if cx.compact:
             emit_rule(cx, "@media " + cond + "{" + inner + "}")
         else:
             emit_rule(cx, "@media " + cond + " { " + inner + " }")
+        end
+        if str.Len(la.media) > 0:
+            emit_rule(cx, "@media " + cond + "{" + lo_em_apply(la.media, psel) + "}")
         end
         ret true
     end
@@ -390,7 +844,8 @@ func gen_native(
         sattrs := la.first + la.rest
         if str.Len(sattrs) > 0:
             body := cx.compact ? mn.Css(la.content) : la.content
-            cx.head += (cx.compact ? "" : "  ") + "<style" + sattrs + ">" + body + "</style>" + (cx.compact ? "" : "\n")
+            cx.head += (cx.compact ? "" : "  ") + "<style" + sattrs + ">" + body + "</style>" +
+                (cx.compact ? "" : "\n")
         else la.has_content:
             cx.css += cx.compact ? mn.Css(la.content) : la.content
             if not cx.compact:
@@ -403,6 +858,9 @@ func gen_native(
         mut sel := "*"
         _hs := lo_attr_get(la, "selector", sel)
         emit_rule(cx, css_rule(cx.compact, sel, la.css))
+        if str.Len(la.media) > 0:
+            emit_rule(cx, lo_em_apply(la.media, sel))
+        end
         ret true
     end
     if str.Equals(gen, "script"):
@@ -414,7 +872,7 @@ func gen_native(
             html_line(cx, "<script" + jattrs + ">" + la.content + "</script>")
         else la.has_content:
             cx.js += cx.compact ? mn.Js(la.content) : la.content
-            cx.js += cx.compact ? " " : "\n"
+            cx.js += cx.compact ? ";" : "\n;\n"
         end
         ret true
     end
@@ -455,10 +913,27 @@ func lo_atoi(v: str): int:
 end
 
 func is_native_generator(g: str): bool:
-    ret str.Equals(g, "heading") or str.Equals(g, "media") or str.Equals(g, "style") or str.Equals(g, "global") or str.Equals(g, "script") or str.Equals(g, "font_face")
+    ret str.Equals(
+        g, "heading"
+    ) or str.Equals(g, "media") or str.Equals(g, "style") or str.Equals(g, "global") or
+        str.Equals(g, "script") or str.Equals(
+            g, "font_face"
+        )
 end
 
 func gen_element(
+    cx &: LoCtx, diag &: dg.Engine, a &: at.Ast, el: int, parent_class: str, parent_has_class: bool
+):
+    saved_scope := cx.ds_scope
+    saved_groups := cx.groups.Len()
+    gen_element_scoped(cx, diag, a, el, parent_class, parent_has_class)
+    until cx.groups.Len() > saved_groups:
+        _gone := cx.groups.Pop()
+    end
+    cx.ds_scope = saved_scope
+end
+
+func gen_element_scoped(
     cx &: LoCtx, diag &: dg.Engine, a &: at.Ast, el: int, parent_class: str, parent_has_class: bool
 ):
     name := at.Get(a, el).name
@@ -481,14 +956,33 @@ func gen_element(
         gen = la.gen
     end
     mut klass := ""
-    has_klass := lo_class_for(cx, la, klass)
+    mut has_klass := lo_class_for(cx, la, klass)
+    if str.Len(la.rel_err) > 0:
+        dg.Report(diag, dg.SEV_ERROR, 18, cx.file, span_of(a, el), la.rel_err)
+    end
     lg.Log(
-        cx.log, lg.PH_CODEGEN, lg.LOG_TRACE, co.Format2("layout <%s> -> <%s>", co.ArgStr(name), co.ArgStr(tag))
+        cx.log,
+        lg.PH_CODEGEN,
+        lg.LOG_TRACE,
+        co.Format2("layout <%s> -> <%s>", co.ArgStr(name), co.ArgStr(tag))
     )
     if has_klass and not str.Equals(gen, "media") and not str.Equals(gen, "global"):
         lo_emit_rules(cx, la, klass)
     end
-    if str.Len(gen) > 0 and gen_native(cx, diag, a, el, gen, la, klass, has_klass, parent_class, parent_has_class, tag):
+    if la.own_group or la.own_peer:
+        mark := lo_new_marker(cx)
+        if la.own_group:
+            cx.groups.Push(mark)
+        end
+        if la.own_peer:
+            cx.peers.Push(mark)
+        end
+        klass = has_klass ? klass + " " + mark : mark
+        has_klass = true
+    end
+    if str.Len(gen) > 0 and gen_native(
+        cx, diag, a, el, gen, la, klass, has_klass, parent_class, parent_has_class, tag
+    ):
         lo_free_attrs(la)
         ret
     end
@@ -497,7 +991,14 @@ func gen_element(
         lo_free_attrs(la)
         ret
     end
-    classattr := has_klass ? ` class="` + klass + `"` : ""
+    mut classattr := ""
+    if has_klass and la.has_dynclass:
+        classattr = ` class="` + klass + " " + la.dynclass + `"`
+    else has_klass:
+        classattr = ` class="` + klass + `"`
+    else la.has_dynclass:
+        classattr = ` class="` + la.dynclass + `"`
+    end
     open := "<" + tag + la.first + classattr + la.rest + ">"
     if in_head:
         cx.head += cx.compact ? open : "  " + open + "\n"
@@ -514,18 +1015,21 @@ func gen_element(
         lo_free_attrs(la)
         ret
     end
-    esc := la.has_content ? html_escape(la.content) : ""
+    mut body := ""
+    if la.has_content:
+        body = is_dyn(la.content) ? la.content : html_escape(la.content)
+    end
     if has_child_elements(a, el):
         html_line(cx, open)
         cx.indent++
-        if la.has_content:
-            html_line(cx, esc)
+        if str.Len(body) > 0:
+            html_line(cx, body)
         end
         gen_children(cx, diag, a, el, klass, has_klass)
         cx.indent--
         html_line(cx, "</" + tag + ">")
     else:
-        html_line(cx, open + esc + "</" + tag + ">")
+        html_line(cx, open + body + "</" + tag + ">")
     end
     lo_free_attrs(la)
 end
@@ -542,7 +1046,10 @@ func lo_font_value(la: LoAttrs, key: str, group: str): str:
     if str.Len(group) == 0:
         ret v
     end
-    m := sm.LayoutDynValue(group, i18.LayoutValue(v))
+    mut m := sm.LayoutDynValue(group, v)
+    if str.Len(m) == 0:
+        m = sm.LayoutDynValue(group, i18.LayoutValue(v))
+    end
     ret str.Len(m) > 0 ? m : v
 end
 
@@ -550,10 +1057,10 @@ func gen_font_face(cx &: LoCtx, la: LoAttrs):
     declared := lo_font_value(la, "type", "font_format")
     dir := lo_dir_of(cx.file)
     mut urls := str.Fields(lo_font_value(la, "url", ""))
-    defer urls.free()
+    defer urls.Free()
     mut src := ""
-    repeat urls.len() in i:
-        u := urls.get(i)
+    repeat urls.Len() in i:
+        u := urls.Get(i)
         fmt := sm.LayoutFontFormat(u, declared, dir)
         if str.Len(src) > 0:
             src += cx.compact ? "," : ", "
@@ -585,12 +1092,16 @@ func gen_font_face(cx &: LoCtx, la: LoAttrs):
 end
 
 func css_font_family(v: str): str:
-    generic := ["serif", "sans-serif", "monospace", "cursive", "fantasy", "system-ui", "ui-serif", "ui-sans-serif", "ui-monospace", "ui-rounded", "emoji", "math", "fangsong", "inherit", "initial", "unset", "revert"]
+    generic := [
+        "serif", "sans-serif", "monospace", "cursive", "fantasy", "system-ui", "ui-serif",
+        "ui-sans-serif", "ui-monospace", "ui-rounded", "emoji", "math", "fangsong", "inherit",
+        "initial", "unset", "revert"
+    ]
     mut parts := css_split_top(v)
-    defer parts.free()
+    defer parts.Free()
     mut out := ""
-    repeat parts.len() in i:
-        p := str.Trim(parts.get(i))
+    repeat parts.Len() in i:
+        p := str.Trim(parts.Get(i))
         if str.Len(p) == 0:
             continue
         end
@@ -628,11 +1139,11 @@ func css_split_top(v: str): Vector<str>:
         else b == 41 and depth > 0:
             depth--
         else b == 44 and depth == 0:
-            out.push(str.Substr(v, start, i - start))
+            out.Push(str.Substr(v, start, i - start))
             start = i + 1
         end
     end
-    out.push(str.Substr(v, start, n - start))
+    out.Push(str.Substr(v, start, n - start))
     ret out
 end
 
@@ -647,7 +1158,8 @@ func css_is_ident(p: str): bool:
     end
     repeat n in i:
         b := byte_at(p, i)
-        ok := (b >= 97 and b <= 122) or (b >= 65 and b <= 90) or (b >= 48 and b <= 57) or b == 45 or b == 95 or b >= 128
+        ok := (b >= 97 and b <= 122) or (b >= 65 and b <= 90) or (b >= 48 and b <= 57) or b == 45 or
+            b == 95 or b >= 128
         if not ok:
             ret false
         end

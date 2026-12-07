@@ -1,0 +1,4309 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package layout
+
+import os
+import str
+
+include co "../sal_core.salam"
+include tok "../token.salam"
+include lg "../logger.salam"
+include dg "../diag.salam"
+include at "../ast.salam"
+include lp "../langpack.salam"
+include sm "../semantic/semantic.salam"
+
+const WS_SINGLE := 0
+const WS_MULTI := 1
+const WS_REGION := 2
+
+mut g_lo_ws_std := false
+mut g_lo_dev_names := ""
+
+struct WsUse:
+    pub url: bool = false
+    pub css: bool = false
+    pub json: bool = false
+    pub svg: bool = false
+    pub std: bool = false
+    pub opt: bool = false
+end
+
+struct WsCtx:
+    pub owner: Vector<int> = Vector {}
+    pub done: Vector<bool> = Vector {}
+    pub dep_inst: Vector<int> = Vector {}
+    pub dep_id: Vector<int> = Vector {}
+    pub ekey_num: Vector<int> = Vector {}
+    pub ekey_expr: Vector<int> = Vector {}
+    pub ctl: Vector<int> = Vector {}
+    pub multi: Vector<int> = Vector {}
+    pub wsd_inst: Vector<int> = Vector {}
+    pub wsd_n: Vector<int> = Vector {}
+    pub rm_at: Vector<int> = Vector {}
+    pub rm_num: Vector<int> = Vector {}
+    pub rm_ok: Vector<bool> = Vector {}
+    pub rm_dyn: Vector<str> = Vector {}
+    pub rm_cur: Vector<str> = Vector {}
+    pub rm_pm: Vector<int> = Vector {}
+    pub path: str = ""
+    pub made: Vector<int> = Vector {}
+end
+
+func ws_free(c &: WsCtx):
+    c.owner.Free()
+    c.done.Free()
+    c.dep_inst.Free()
+    c.dep_id.Free()
+    c.ekey_num.Free()
+    c.ekey_expr.Free()
+    c.ctl.Free()
+    c.multi.Free()
+    c.wsd_inst.Free()
+    c.wsd_n.Free()
+    c.made.Free()
+end
+
+func ws_name(n: int): str:
+    ret "__salam_ws_" + co.U64Toa(n as u64)
+end
+
+func ws_kind(i: int): int:
+    if i >= 0 and i < g_lo_wi_kind.Len():
+        ret g_lo_wi_kind.Get(i)
+    end
+    ret WS_SINGLE
+end
+
+func ws_has_multi_inst(): bool:
+    each k in g_lo_wi_kind:
+        if k == WS_MULTI:
+            ret true
+        end
+    end
+    ret false
+end
+
+func ws_placeholder(i: int): str:
+    s := co.U64Toa(i as u64)
+    ret "<!--salam:" + s + "--><!--/salam:" + s + "-->"
+end
+
+func ws_int(a &: at.Ast, v: int, from: int): int:
+    n := at.NewNode(a, at.AST_LITERAL)
+    copy_span(a, n, from)
+    at.SetOp(a, n, tok.TK_INT)
+    at.SetName(a, n, co.U64Toa(v as u64))
+    at.SetTokenValue(a, n, tok.ValueInt(v as u64))
+    ret n
+end
+
+func ws_call1(a &: at.Ast, fname: str, v: int, from: int): int:
+    call := at.NewNode(a, at.AST_CALL)
+    copy_span(a, call, from)
+    mut args := Vector {} as Vector<int>
+    args.Push(ws_int(a, v, from))
+    mut cn := at.Get(a, call)
+    cn.a = lo_ident(a, fname, from)
+    mut old := cn.list
+    cn.list = args
+    at.Put(a, call, cn)
+    old.Free()
+    ret call
+end
+
+func ws_cur_ref(a &: at.Ast, gi: int, wi: int, from: int): int:
+    ix := at.NewNode(a, at.AST_INDEX)
+    copy_span(a, ix, from)
+    mut n := at.Get(a, ix)
+    n.a = lo_ident(a, ws_name(gi), from)
+    n.b = ws_call1(a, "salamWsCur", wi, from)
+    n.synthetic = true
+    at.Put(a, ix, n)
+    ret ix
+end
+
+func ws_touch_stmt(a &: at.Ast, inst: int, from: int): int:
+    call := ws_call1(a, "salamWsTouch", inst, from)
+    st := at.NewNode(a, at.AST_EXPR_STMT)
+    copy_span(a, st, from)
+    mut sn := at.Get(a, st)
+    sn.a = call
+    at.Put(a, st, sn)
+    ret st
+end
+
+func ws_mark_index(nid: int): int:
+    repeat g_lo_wi_mark.Len() in i:
+        if g_lo_wi_mark.Get(i) == nid:
+            ret i
+        end
+    end
+    ret -1
+end
+
+func ws_owner_of(wc &: WsCtx, inst0: int): int:
+    mut inst := inst0
+    if ws_kind(inst) == WS_MULTI:
+        inst = inst < wc.owner.Len() ? wc.owner.Get(inst) : -1
+    end
+    ret inst
+end
+
+func ws_note(
+    r &: LnReact, wc &: WsCtx, a &: at.Ast, target: int, locals: Vector<str>, insts &: Vector<int>
+):
+    root := ln_rx_root(a, target)
+    if root == 0:
+        ret
+    end
+    name := at.Get(a, root).name
+    if str.StartsWith(name, "__salam_ws_"):
+        n := str.Substr(name, 11, str.Len(name) - 11).ToInt()
+        if n >= 0 and n < g_lo_ws_inst.Len():
+            if n < g_lo_ws_kind.Len() and g_lo_ws_kind.Get(n) != LI_STATE:
+                ret
+            end
+            inst := ws_owner_of(wc, g_lo_ws_inst.Get(n))
+            if inst >= 0:
+                ln_rx_add(insts, inst)
+            end
+            repeat wc.wsd_n.Len() in k:
+                if wc.wsd_n.Get(k) == n:
+                    ln_rx_add(insts, wc.wsd_inst.Get(k))
+                end
+            end
+        end
+        ret
+    end
+    if ln_rx_local(locals, name):
+        ret
+    end
+    repeat r.ids.Len() in i:
+        if str.Equals(r.ids.Get(i), name):
+            repeat wc.dep_id.Len() in k:
+                if wc.dep_id.Get(k) == i:
+                    ln_rx_add(insts, wc.dep_inst.Get(k))
+                end
+            end
+        end
+    end
+end
+
+func ws_writes(
+    r &: LnReact, wc &: WsCtx, a &: at.Ast, nid: int, locals: Vector<str>, insts &: Vector<int>
+):
+    if nid == 0:
+        ret
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_BLOCK or n.kind == at.AST_LAMBDA:
+        ret
+    end
+    if n.kind == at.AST_ASSIGN or n.kind == at.AST_INCDEC:
+        ws_note(r, wc, a, n.a, locals, insts)
+    end
+    if n.kind == at.AST_CALL and n.a != 0:
+        callee := at.Get(a, n.a)
+        if callee.kind == at.AST_MEMBER:
+            mut ro := false
+            each m in k_ln_rx_readonly:
+                if str.Equals(m, callee.name):
+                    ro = true
+                end
+            end
+            if not ro:
+                ws_note(r, wc, a, callee.a, locals, insts)
+            end
+        end
+        repeat n.list.Len() in i:
+            arg := n.list.Get(i)
+            if ln_rx_root(a, arg) == 0:
+                continue
+            end
+            mut refp := -1
+            if callee.kind == at.AST_IDENTIFIER:
+                refp = ln_rx_ref_param(r, a, callee.name, i)
+                if refp < 0:
+                    refp = 1
+                end
+            else callee.kind == at.AST_LAMBDA:
+                refp = 0
+            end
+            if refp != 0 and not (callee.kind == at.AST_MEMBER and ln_rx_ro_name(callee.name)):
+                ws_note(r, wc, a, arg, locals, insts)
+            end
+        end
+    end
+    ws_writes(r, wc, a, n.a, locals, insts)
+    ws_writes(r, wc, a, n.b, locals, insts)
+    ws_writes(r, wc, a, n.c, locals, insts)
+    ws_writes(r, wc, a, n.d, locals, insts)
+    repeat n.list.Len() in j:
+        ws_writes(r, wc, a, n.list.Get(j), locals, insts)
+    end
+end
+
+func ws_block(r &: LnReact, wc &: WsCtx, a &: at.Ast, blk: int, locals0: Vector<str>):
+    mut locals := ln_rx_clone_locals(locals0)
+    defer locals.Free()
+    b := at.Get(a, blk)
+    mut items := Vector {} as Vector<int>
+    mut changed := false
+    repeat b.list.Len() in i:
+        sid := b.list.Get(i)
+        mut insts := Vector {} as Vector<int>
+        ws_writes(r, wc, a, sid, locals, insts)
+        each inst in insts:
+            items.Push(ws_touch_stmt(a, inst, sid))
+            changed = true
+        end
+        insts.Free()
+        items.Push(sid)
+        s := at.Get(a, sid)
+        if s.kind == at.AST_VAR_DECL and str.Len(s.name) > 0:
+            locals.Push(s.name)
+        end
+        ws_visit(r, wc, a, sid, locals)
+    end
+    if changed:
+        mut bn := at.Get(a, blk)
+        mut old := bn.list
+        bn.list = items
+        at.Put(a, blk, bn)
+        old.Free()
+    else:
+        items.Free()
+    end
+end
+
+func ws_visit(r &: LnReact, wc &: WsCtx, a &: at.Ast, nid: int, locals0: Vector<str>):
+    if nid == 0:
+        ret
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_BLOCK:
+        ws_block(r, wc, a, nid, locals0)
+        ret
+    end
+    if n.kind == at.AST_LAMBDA:
+        mut locals := ln_rx_clone_locals(locals0)
+        defer locals.Free()
+        ln_rx_params(a, nid, locals)
+        ws_visit(r, wc, a, n.a, locals)
+        ret
+    end
+    if n.kind == at.AST_EACH or n.kind == at.AST_REPEAT:
+        mut locals2 := ln_rx_clone_locals(locals0)
+        defer locals2.Free()
+        if str.Len(n.name) > 0:
+            locals2.Push(n.name)
+        end
+        if n.kind == at.AST_EACH and n.c != 0 and at.KindOf(a, n.c) == at.AST_IDENTIFIER:
+            locals2.Push(at.Get(a, n.c).name)
+        end
+        ws_visit(r, wc, a, n.a, locals0)
+        ws_visit(r, wc, a, n.b, locals2)
+        if n.kind == at.AST_REPEAT:
+            ws_visit(r, wc, a, n.c, locals0)
+            ws_visit(r, wc, a, n.d, locals0)
+        end
+        ret
+    end
+    ws_visit(r, wc, a, n.a, locals0)
+    ws_visit(r, wc, a, n.b, locals0)
+    ws_visit(r, wc, a, n.c, locals0)
+    ws_visit(r, wc, a, n.d, locals0)
+    repeat n.list.Len() in i:
+        ws_visit(r, wc, a, n.list.Get(i), locals0)
+    end
+end
+
+func ws_func(r &: LnReact, wc &: WsCtx, a &: at.Ast, fid: int):
+    f := at.Get(a, fid)
+    if f.a == 0:
+        ret
+    end
+    mut locals := Vector {} as Vector<str>
+    defer locals.Free()
+    ln_rx_params(a, fid, locals)
+    ws_visit(r, wc, a, f.a, locals)
+end
+
+func ws_mark_program(r &: LnReact, wc &: WsCtx, a &: at.Ast, prog: int):
+    repeat at.ChildCount(a, prog) in i:
+        did := at.Child(a, prog, i)
+        k := at.KindOf(a, did)
+        if k == at.AST_FUNC_DEF:
+            // The function of an 'on change' hook that reports its values
+            // only reads them, and runs after every flush: it must not ask
+            // for another one.
+            if not str.StartsWith(at.Get(a, did).name, "__salam_hookw_"):
+                ws_func(r, wc, a, did)
+            end
+        else k == at.AST_STRUCT_DEF:
+            repeat at.ChildCount(a, did) in j:
+                mid := at.Child(a, did, j)
+                if at.KindOf(a, mid) == at.AST_FUNC_DEF:
+                    ws_func(r, wc, a, mid)
+                end
+            end
+        end
+    end
+end
+
+func ws_reads(r &: LnReact, a &: at.Ast, nid: int): bool:
+    mut out := Vector {} as Vector<int>
+    ln_rx_scan(r, a, nid, out)
+    got := out.Len() > 0
+    out.Free()
+    ret got
+end
+
+func ws_counts_runs(a &: at.Ast, nid: int): bool:
+    if nid == 0:
+        ret false
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_LAMBDA:
+        ret false
+    end
+    if n.kind == at.AST_CALL and n.a != 0 and at.KindOf(a, n.a) == at.AST_MEMBER:
+        m := at.Get(a, n.a).name
+        if str.Equals(m, "ScopeRuns") or str.Equals(m, "شمار اجرای دامنه"):
+            ret true
+        end
+    end
+    if ws_counts_runs(a, n.a) or ws_counts_runs(a, n.b) or ws_counts_runs(a, n.c):
+        ret true
+    end
+    repeat n.list.Len() in i:
+        if ws_counts_runs(a, n.list.Get(i)):
+            ret true
+        end
+    end
+    ret false
+end
+
+func ws_own_reads(r &: LnReact, a &: at.Ast, nid: int): bool:
+    n := at.Get(a, nid)
+    if n.kind == at.AST_LAYOUT_ELEMENT:
+        repeat at.ChildCount(a, nid) in i:
+            cid := at.Child(a, nid, i)
+            if at.KindOf(a, cid) == at.AST_LAYOUT_ATTR:
+                v := at.Get(a, cid).a
+                if ws_reads(r, a, v) or ws_counts_runs(a, v):
+                    ret true
+                end
+            end
+        end
+        ret false
+    end
+    if n.kind == at.AST_EACH:
+        ret ws_reads(r, a, n.a)
+    end
+    if n.kind == at.AST_IF:
+        if ws_reads(r, a, n.a):
+            ret true
+        end
+        if n.c != 0 and at.KindOf(a, n.c) == at.AST_IF:
+            ret ws_own_reads(r, a, n.c)
+        end
+    end
+    ret false
+end
+
+func ws_region(a &: at.Ast, item: int): int:
+    mark := at.NewNode(a, at.AST_IF)
+    copy_span(a, mark, item)
+    blk := at.NewNode(a, at.AST_BLOCK)
+    copy_span(a, blk, item)
+    at.AddChild(a, blk, item)
+    mut mn := at.Get(a, mark)
+    mn.name = "__salam_component"
+    mn.synthetic = true
+    mn.a = mk_str(a, "", item)
+    mn.b = blk
+    at.Put(a, mark, mn)
+    g_lo_wi_mark.Push(mark)
+    g_lo_wi_kind.Push(WS_REGION)
+    ret mark
+end
+
+func ws_regions(r &: LnReact, a &: at.Ast, container: int):
+    repeat at.ChildCount(a, container) in i:
+        cid := at.Child(a, container, i)
+        k := at.KindOf(a, cid)
+        if k == at.AST_LAYOUT_ELEMENT or k == at.AST_EACH or
+            (k == at.AST_IF and not ln_rx_is_comp(a, cid)):
+            if ws_own_reads(r, a, cid):
+                mark := ws_region(a, cid)
+                mut cn := at.Get(a, container)
+                cn.list.Set(i, mark)
+                at.Put(a, container, cn)
+            else k == at.AST_LAYOUT_ELEMENT:
+                ws_regions(r, a, cid)
+            end
+        end
+    end
+end
+
+func ws_row_state(a &: at.Ast, nid: int): bool:
+    if nid == 0:
+        ret false
+    end
+    if ln_rx_is_comp(a, nid):
+        idx := ws_mark_index(nid)
+        repeat g_lo_ws_inst.Len() in n:
+            if g_lo_ws_inst.Get(n) == idx and g_lo_ws_kind.Get(n) == LI_STATE:
+                ret true
+            end
+        end
+    end
+    n := at.Get(a, nid)
+    if ws_row_state(a, n.b) or ws_row_state(a, n.c):
+        ret true
+    end
+    repeat n.list.Len() in i:
+        if ws_row_state(a, n.list.Get(i)):
+            ret true
+        end
+    end
+    ret false
+end
+
+func ws_split_children(a &: at.Ast, container: int, holder: int):
+    repeat at.ChildCount(a, container) in i:
+        cid := at.Child(a, container, i)
+        made := ws_split_each(a, cid, holder)
+        if made != cid:
+            mut cn := at.Get(a, container)
+            cn.list.Set(i, made)
+            at.Put(a, container, cn)
+        end
+    end
+end
+
+// A row has no region of its own, so a write to its state re-runs whatever
+// holds the each. An each with stateful rows therefore gets a region, which
+// keeps that run to the list. The region follows its holder: it runs again
+// whenever the holder does, because rows may read what the holder computed.
+func ws_split_each(a &: at.Ast, nid: int, holder: int): int:
+    if nid == 0:
+        ret nid
+    end
+    n := at.Get(a, nid)
+    if lo_is_rec(a, nid):
+        ret nid
+    end
+    if ln_rx_is_comp(a, nid):
+        idx := ws_mark_index(nid)
+        if ws_kind(idx) == WS_MULTI:
+            ret nid
+        end
+        if ws_kind(idx) == WS_REGION and at.ChildCount(a, n.b) == 1 and at.KindOf(
+            a, at.Child(a, n.b, 0)
+        ) == at.AST_EACH:
+            ret nid
+        end
+        ws_split_children(a, n.b, idx)
+        ret nid
+    end
+    if n.kind == at.AST_EACH:
+        if holder < 0 or not ws_row_state(a, n.b):
+            ret nid
+        end
+        g_lo_wi_follow.Push(holder)
+        g_lo_wi_follow.Push(g_lo_wi_mark.Len())
+        ret ws_region(a, nid)
+    end
+    if n.kind == at.AST_IF:
+        _then := ws_split_each(a, n.b, holder)
+        _else := ws_split_each(a, n.c, holder)
+        ret nid
+    end
+    if n.kind == at.AST_LAYOUT_ELEMENT or n.kind == at.AST_LAYOUT_BLOCK or n.kind == at.AST_BLOCK:
+        ws_split_children(a, nid, holder)
+    end
+    ret nid
+end
+
+func ws_follow_js(): str:
+    mut s := ""
+    mut i := 0
+    until i + 1 < g_lo_wi_follow.Len():
+        parent := co.U64Toa(g_lo_wi_follow.Get(i) as u64)
+        child := co.U64Toa(g_lo_wi_follow.Get(i + 1) as u64)
+        s += "(__salam_follow[" + parent + "] || (__salam_follow[" + parent + "] = [])).push(" +
+            child + ");\n"
+        i += 2
+    end
+    ret s
+end
+
+func ws_order_in(wc &: WsCtx, a &: at.Ast, nid: int, order &: Vector<int>):
+    if nid == 0:
+        ret
+    end
+    if ln_rx_is_comp(a, nid):
+        idx := ws_mark_index(nid)
+        if idx >= 0 and ws_kind(idx) != WS_MULTI:
+            ws_order(wc, a, idx, order)
+            ret
+        end
+    end
+    n := at.Get(a, nid)
+    ws_order_in(wc, a, n.b, order)
+    ws_order_in(wc, a, n.c, order)
+    repeat n.list.Len() in i:
+        ws_order_in(wc, a, n.list.Get(i), order)
+    end
+end
+
+func ws_order(wc &: WsCtx, a &: at.Ast, i: int, order &: Vector<int>):
+    if wc.done.Get(i):
+        ret
+    end
+    wc.done.Set(i, true)
+    m := g_lo_wi_mark.Get(i)
+    if m == 0 or ws_kind(i) == WS_MULTI:
+        ret
+    end
+    ws_order_in(wc, a, at.Get(a, m).b, order)
+    order.Push(i)
+end
+
+func ws_owned(wc &: WsCtx, a &: at.Ast, nid: int, owner: int):
+    if nid == 0:
+        ret
+    end
+    if ln_rx_is_comp(a, nid):
+        idx := ws_mark_index(nid)
+        if idx < 0 or ws_kind(idx) != WS_MULTI:
+            ret
+        end
+        wc.owner.Set(idx, owner)
+    end
+    n := at.Get(a, nid)
+    ws_owned(wc, a, n.b, owner)
+    ws_owned(wc, a, n.c, owner)
+    repeat n.list.Len() in i:
+        ws_owned(wc, a, n.list.Get(i), owner)
+    end
+end
+
+func ws_has_multi(a &: at.Ast, nid: int): bool:
+    if nid == 0:
+        ret false
+    end
+    if lo_is_rec(a, nid):
+        ret true
+    end
+    if ln_rx_is_comp(a, nid):
+        ret ws_kind(ws_mark_index(nid)) == WS_MULTI
+    end
+    n := at.Get(a, nid)
+    if ws_has_multi(a, n.b) or ws_has_multi(a, n.c):
+        ret true
+    end
+    repeat n.list.Len() in i:
+        if ws_has_multi(a, n.list.Get(i)):
+            ret true
+        end
+    end
+    ret false
+end
+
+func ws_deps_in(r &: LnReact, lw &: LoLower, a &: at.Ast, nid: int, out &: Vector<int>):
+    if nid == 0:
+        ret
+    end
+    n := at.Get(a, nid)
+    if lo_is_rec(a, nid):
+        each value in n.list:
+            ln_rx_scan(r, a, value, out)
+        end
+        ln_rx_scan(r, a, n.d, out)
+        ws_deps_in(r, lw, a, n.b, out)
+        ret
+    end
+    if n.kind == at.AST_LAYOUT_ATTR:
+        if n.a != 0:
+            ln_rx_markers(r, lw, a, val_str(a, n.a), out)
+        end
+        ret
+    end
+    if n.kind == at.AST_VAR_DECL:
+        ln_rx_scan(r, a, n.a, out)
+        ret
+    end
+    if ln_rx_is_comp(a, nid):
+        if ws_kind(ws_mark_index(nid)) != WS_MULTI:
+            ret
+        end
+    else n.kind == at.AST_IF or n.kind == at.AST_EACH:
+        ln_rx_markers(r, lw, a, val_str(a, n.a), out)
+    end
+    ws_deps_in(r, lw, a, n.b, out)
+    ws_deps_in(r, lw, a, n.c, out)
+    repeat n.list.Len() in i:
+        ws_deps_in(r, lw, a, n.list.Get(i), out)
+    end
+end
+
+func ws_ws_scan(a &: at.Ast, nid: int, out &: Vector<int>):
+    if nid == 0:
+        ret
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_LAMBDA:
+        ret
+    end
+    if n.kind == at.AST_IDENTIFIER:
+        if str.StartsWith(n.name, "__salam_ws_"):
+            ln_rx_add(out, str.Substr(n.name, 11, str.Len(n.name) - 11).ToInt())
+        end
+        ret
+    end
+    ws_ws_scan(a, n.a, out)
+    ws_ws_scan(a, n.b, out)
+    ws_ws_scan(a, n.c, out)
+    ws_ws_scan(a, n.d, out)
+    repeat n.list.Len() in i:
+        ws_ws_scan(a, n.list.Get(i), out)
+    end
+end
+
+func ws_ws_markers(lw &: LoLower, a &: at.Ast, v: str, out &: Vector<int>):
+    stx := char_from_code(2)
+    mut p := 0
+    until true:
+        q := str.IndexFrom(v, stx, p)
+        if q < 0:
+            break
+        end
+        mut tag := ""
+        mut num := 0
+        after := lo_marker_at(v, q, tag, num)
+        if after < 0:
+            p = q + 1
+            continue
+        end
+        if num >= 0 and num < lw.slots.Len():
+            ws_ws_scan(a, lw.slots.Get(num).expr, out)
+        end
+        p = after
+    end
+end
+
+func ws_ws_deps_in(lw &: LoLower, a &: at.Ast, nid: int, out &: Vector<int>):
+    if nid == 0:
+        ret
+    end
+    n := at.Get(a, nid)
+    if lo_is_rec(a, nid):
+        each value in n.list:
+            ws_ws_scan(a, value, out)
+        end
+        ws_ws_scan(a, n.d, out)
+        ws_ws_deps_in(lw, a, n.b, out)
+        ret
+    end
+    if n.kind == at.AST_LAYOUT_ATTR:
+        if n.a != 0:
+            ws_ws_markers(lw, a, val_str(a, n.a), out)
+        end
+        ret
+    end
+    if n.kind == at.AST_VAR_DECL:
+        if n.a != 0:
+            ws_ws_markers(lw, a, val_str(a, n.a), out)
+        end
+        ret
+    end
+    if ln_rx_is_comp(a, nid):
+        if ws_kind(ws_mark_index(nid)) != WS_MULTI:
+            ret
+        end
+    else n.kind == at.AST_IF or n.kind == at.AST_EACH:
+        ws_ws_markers(lw, a, val_str(a, n.a), out)
+    end
+    ws_ws_deps_in(lw, a, n.b, out)
+    ws_ws_deps_in(lw, a, n.c, out)
+    repeat n.list.Len() in i:
+        ws_ws_deps_in(lw, a, n.list.Get(i), out)
+    end
+end
+
+func ws_refs_state(lw &: LoLower, a &: at.Ast, nid: int): bool:
+    if nid == 0:
+        ret false
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_IDENTIFIER:
+        if str.StartsWith(n.name, "__salam_ws_") or str.Equals(n.name, "salamWsCur"):
+            ret true
+        end
+        ret lo_is_mut_global(lw, a, n.name)
+    end
+    if ws_refs_state(lw, a, n.a) or ws_refs_state(lw, a, n.b) or ws_refs_state(lw, a, n.c) or
+        ws_refs_state(lw, a, n.d):
+        ret true
+    end
+    repeat n.list.Len() in i:
+        if ws_refs_state(lw, a, n.list.Get(i)):
+            ret true
+        end
+    end
+    ret false
+end
+
+func ws_key_param(lw &: LoLower, a &: at.Ast, ex: int): int:
+    if ex == 0:
+        ret 0
+    end
+    mut id := ex
+    if at.KindOf(a, id) == at.AST_INDEX:
+        id = at.Get(a, id).a
+    end
+    if id == 0 or at.KindOf(a, id) != at.AST_IDENTIFIER:
+        ret 0
+    end
+    nm := at.Get(a, id).name
+    if not str.StartsWith(nm, "__salam_ws_"):
+        ret 0
+    end
+    n := str.Substr(nm, 11, str.Len(nm) - 11).ToInt()
+    if n < 0 or n >= g_lo_ws_decl.Len() or not ws_is_render(n):
+        ret 0
+    end
+    init := at.Get(a, g_lo_ws_decl.Get(n)).a
+    if init == 0 or ws_refs_state(lw, a, init):
+        ret 0
+    end
+    ret init
+end
+
+func ws_key_attr(lw &: LoLower, a &: at.Ast, el: int): int:
+    repeat at.ChildCount(a, el) in i:
+        aid := at.Child(a, el, i)
+        an := at.Get(a, aid)
+        if an.kind != at.AST_LAYOUT_ATTR or an.a == 0 or not lo_row_key_name(an.name):
+            continue
+        end
+        num := ln_dyn_num(val_str(a, an.a))
+        if num >= 0 and num < lw.slots.Len():
+            ex := lw.slots.Get(num).expr
+            // Keyed-each lifecycle/parity contract (webstate, source-level):
+            // - Prefer static or otherwise stable keys for reconciliation identity.
+            // - Runtime/state-dependent key expressions are rejected here to avoid excessive churn/remounts without runtime lifecycle guarantees.
+            // - When no stable key is found, lowering falls back to the each key variable or synthetic index (see ws_keys/ws_ekey usage), which is weaker for moves.
+            // TODO(runtime/toolchain): support stable derived/dynamic keys with explicit mount/update/unmount/cleanup hook semantics and uniqueness validation,
+            //   and align behavior with native keyed scopes for cross-target parity.
+            if ws_refs_state(lw, a, ex):
+                ret ws_key_param(lw, a, ex)
+            end
+            ret ex
+        end
+        // Literal/non-dynamic attribute values are treated as stable enough for keyed rows at source level.
+        ret an.a
+    end
+    ret 0
+end
+
+func ws_row_key(lw &: LoLower, a &: at.Ast, body: int): int:
+    if body == 0:
+        ret 0
+    end
+    repeat at.ChildCount(a, body) in i:
+        cid := at.Child(a, body, i)
+        k := at.KindOf(a, cid)
+        if k == at.AST_LAYOUT_ELEMENT:
+            key := ws_key_attr(lw, a, cid)
+            if key != 0:
+                ret key
+            end
+            continue
+        end
+        if k == at.AST_IF and lo_is_rec(a, cid):
+            if at.Get(a, cid).d != 0:
+                ret at.Get(a, cid).d
+            end
+            continue
+        end
+        if (k == at.AST_IF and ln_rx_is_comp(a, cid)) or k == at.AST_LAYOUT_BLOCK:
+            key2 := ws_row_key(
+                lw, a, at.KindOf(a, cid) == at.AST_LAYOUT_BLOCK ? cid : at.Get(a, cid).b
+            )
+            if key2 != 0:
+                ret key2
+            end
+        else k == at.AST_IF:
+            // Transparent control wrappers in expanded output: search branches conservatively.
+            key3 := ws_row_key(lw, a, at.Get(a, cid).b)
+            if key3 != 0:
+                ret key3
+            end
+            c := at.Get(a, cid).c
+            if c != 0:
+                if at.KindOf(a, c) == at.AST_IF:
+                    key4 := ws_row_key(lw, a, c)
+                    if key4 != 0:
+                        ret key4
+                    end
+                else:
+                    key5 := ws_row_key(lw, a, c)
+                    if key5 != 0:
+                        ret key5
+                    end
+                end
+            end
+        end
+    end
+    ret 0
+end
+
+func ws_keys(lw &: LoLower, wc &: WsCtx, a &: at.Ast, nid: int):
+    if nid == 0:
+        ret
+    end
+    n := at.Get(a, nid)
+    if ln_rx_is_comp(a, nid) and ws_kind(ws_mark_index(nid)) != WS_MULTI:
+        ret
+    end
+    if n.kind == at.AST_EACH and ws_has_multi(a, n.b):
+        num := ln_dyn_num(val_str(a, n.a))
+        if num >= 0 and num < lw.slots.Len():
+            mut key := ws_row_key(lw, a, n.b)
+            if key == 0:
+                mut sl := lw.slots.Get(num)
+                if sl.key != 0 and at.KindOf(a, sl.key) == at.AST_IDENTIFIER and str.Equals(
+                    at.Get(a, sl.key).name, "_"
+                ):
+                    sl.key = 0
+                end
+                if sl.key == 0:
+                    if n.c != 0 and at.KindOf(a, n.c) == at.AST_IDENTIFIER and not str.Equals(
+                        at.Get(a, n.c).name, "_"
+                    ):
+                        sl.key = n.c
+                    else:
+                        sl.key = lo_ident(a, "__salam_ix_" + co.U64Toa(num as u64), nid)
+                    end
+                    lw.slots.Set(num, sl)
+                end
+                key = sl.key
+            end
+            wc.ekey_num.Push(num)
+            wc.ekey_expr.Push(key)
+        end
+    end
+    ws_keys(lw, wc, a, n.b)
+    ws_keys(lw, wc, a, n.c)
+    repeat n.list.Len() in i:
+        ws_keys(lw, wc, a, n.list.Get(i))
+    end
+end
+
+func ws_ekey(wc &: WsCtx, num: int): int:
+    repeat wc.ekey_num.Len() in i:
+        if wc.ekey_num.Get(i) == num:
+            ret wc.ekey_expr.Get(i)
+        end
+    end
+    ret 0
+end
+
+func ws_ids(a &: at.Ast, nid: int):
+    if nid == 0:
+        ret
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_LAYOUT_ATTR:
+        mut key := sm.LayoutAttrKey(n.name)
+        if str.Len(key) == 0:
+            key = n.name
+        end
+        if n.a != 0 and str.Equals(key, "id") and at.KindOf(a, n.a) == at.AST_LITERAL:
+            v := at.Get(a, n.a)
+            if v.value_kind == tok.TV_STRING:
+                mut seen := false
+                each old in g_lo_ws_ids:
+                    if str.Equals(old, v.value_str):
+                        seen = true
+                    end
+                end
+                if not seen:
+                    g_lo_ws_ids.Push(v.value_str)
+                end
+            end
+        end
+        ret
+    end
+    ws_ids(a, n.b)
+    ws_ids(a, n.c)
+    repeat n.list.Len() in i:
+        ws_ids(a, n.list.Get(i))
+    end
+end
+
+func ws_slot(lw &: LoLower, expr: int): str:
+    idx := lw.slots.Len()
+    lw.slots.Push(LoSlot { kind = SL_TEXT, expr = expr })
+    ret ln_dyn_name(idx)
+end
+
+func ws_add(expr: str): str:
+    if g_lo_ssr:
+        ret "__salam_h = salamWsAdd(__salam_h, " + expr + ")\n"
+    end
+    ret "__salam_h += " + expr + "\n"
+end
+
+func ws_take(expr: str): str:
+    if g_lo_ssr:
+        ret "__salam_h = salamWsTake(__salam_h, " + expr + ")\n"
+    end
+    ret "__salam_h += " + expr + "\n"
+end
+
+func ws_chunk(chunks &: Vector<str>, text: str): str:
+    line := ws_add("__salam_chunk_" + co.U64Toa(chunks.Len() as u64))
+    chunks.Push(text)
+    ret line
+end
+
+func ws_text(wc &: WsCtx, chunks &: Vector<str>, text: str): str:
+    if wc.multi.Len() == 0:
+        ret ws_chunk(chunks, text)
+    end
+    pat := "=\"__sl_ev_"
+    mut out := ""
+    mut p := 0
+    n := str.Len(text)
+    guarded := "=\"" + K_LO_EV_NO_RELOAD + "__sl_ev_"
+    until p < n:
+        mut q := str.IndexFrom(text, pat, p)
+        g := str.IndexFrom(text, guarded, p)
+        if g >= 0 and (q < 0 or g < q):
+            q = g
+        end
+        if q < 0:
+            break
+        end
+        out += ws_chunk(chunks, str.Substr(text, p, q + 2 - p))
+        each mi in wc.multi:
+            ms := co.U64Toa(mi as u64)
+            out += ws_add("\"salamWsAt(" + ms + ",\" + salamWsCur(" + ms + ") + \");\"")
+        end
+        p = q + 2
+    end
+    if p < n:
+        out += ws_chunk(chunks, str.Substr(text, p, n - p))
+    end
+    ret out
+end
+
+func ws_is_render(n: int): bool:
+    ret n < g_lo_ws_kind.Len() and g_lo_ws_kind.Get(n) == LI_RENDER
+end
+
+func ws_is_bound(a &: at.Ast, n: int): bool:
+    ret not g_lo_ssr and ws_is_render(n) and
+        li_server_type(a, at.Get(a, g_lo_ws_decl.Get(n)).a) != 0
+end
+
+func ws_has_bound(a &: at.Ast): bool:
+    repeat g_lo_ws_decl.Len() in n:
+        if ws_is_bound(a, n):
+            ret true
+        end
+    end
+    ret false
+end
+
+func ws_stale(lw &: LoLower, a &: at.Ast, inst: int, n: int, slot: str): str:
+    mut call := at.Get(a, at.Get(a, g_lo_ws_decl.Get(n)).a)
+    if call.kind == at.AST_CAST:
+        call = at.Get(a, call.a)
+    end
+    mut s := "salamWsStale(" + co.U64Toa(inst as u64) + ", " + co.U64Toa(n as u64) + ", " + slot
+    repeat call.list.Len() in i:
+        s += ", " + ws_slot(lw, at.Clone(a, call.list.Get(i)))
+    end
+    ret s + ")"
+end
+
+func ws_own_ok(n: int): bool:
+    if not g_lo_ssr or n >= g_lo_ws_inst.Len() or ws_kind(g_lo_ws_inst.Get(n)) == WS_MULTI:
+        ret false
+    end
+    lit := n < g_lo_ws_lit.Len() ? g_lo_ws_lit.Get(n) : ""
+    ret not (str.Equals(lit, "int") or str.Equals(lit, "f64") or str.Equals(lit, "bool"))
+end
+
+func ws_own_guard(n: int): str:
+    ns := co.U64Toa(n as u64)
+    ret "if salamWsOwned(" + ns + "):\nsalamWsFreeOld(" + ns + ", " + ws_name(n) + ")\nend\n"
+end
+
+func ws_release_source(): str:
+    mut t := ""
+    repeat g_lo_ws_inst.Len() in n:
+        if ws_own_ok(n):
+            t += ws_own_guard(n)
+        end
+    end
+    ret t
+end
+
+func ws_assign(lw &: LoLower, a &: at.Ast, inst: int, n: int): str:
+    mut s := ws_name(n) + " = " + ws_slot(
+        lw, at.Clone(a, at.Get(a, g_lo_ws_decl.Get(n)).a)
+    ) + "\n"
+    if ws_own_ok(n):
+        s = ws_own_guard(n) + s + "salamWsOwn(" + co.U64Toa(n as u64) + ", false)\n"
+    end
+    if not ws_is_bound(a, n):
+        ret s
+    end
+    ret "if " + ws_stale(lw, a, inst, n, "0") + ":\n" + s + "salamWsKept()\nend\n"
+end
+
+func ws_inst_has(inst: int, render: bool): bool:
+    repeat g_lo_ws_inst.Len() in n:
+        if g_lo_ws_inst.Get(n) == inst and ws_is_render(n) == render:
+            ret true
+        end
+    end
+    ret false
+end
+
+func ws_stores(lw &: LoLower, a &: at.Ast, nm: LnNames, inst: int, tn: str, render: bool): str:
+    mut s := ""
+    repeat g_lo_ws_inst.Len() in n:
+        if g_lo_ws_inst.Get(n) != inst or ws_is_render(n) != render:
+            continue
+        end
+        decl := g_lo_ws_decl.Get(n)
+        wn := ws_name(n)
+        tmp := "__salam_i_" + co.U64Toa(n as u64)
+        bound := ws_is_bound(a, n)
+        if bound:
+            s += "if " + ws_stale(lw, a, inst, n, tn) + ":\n"
+        end
+        s += tmp + " := " + ws_slot(lw, at.Clone(a, at.Get(a, decl).a)) + "\n"
+        s += "if " + tn + " < " + wn + "." + nm.len + "():\n"
+        s += wn + "[" + tn + "] = " + tmp + "\n"
+        s += "else:\n"
+        s += wn + "." + nm.push + "(" + tmp + ")\n"
+        s += "end\n"
+        if bound:
+            s += "salamWsKept()\nend\n"
+        end
+    end
+    ret s
+end
+
+func ws_path(lw &: LoLower, wc &: WsCtx, a &: at.Ast): str:
+    mut parts := wc.path
+    each mi in wc.multi:
+        if str.Len(parts) > 0:
+            parts += " + \"/\" + "
+        end
+        parts += "(\"\" + salamWsCur(" + co.U64Toa(mi as u64) + "))"
+    end
+    each en in wc.ctl:
+        if en < 0:
+            continue
+        end
+        ke := ws_ekey(wc, en)
+        if ke == 0:
+            continue
+        end
+        if str.Len(parts) > 0:
+            parts += " + \"/\" + "
+        end
+        parts += "(\"\" + " + ws_slot(lw, at.Clone(a, ke)) + ")"
+    end
+    if str.Len(parts) == 0:
+        parts = "\"\""
+    end
+    ret parts
+end
+
+func ws_rec_call(lw &: LoLower, wc &: WsCtx, a &: at.Ast, nm: LnNames, node: int): str:
+    n := at.Get(a, node)
+    t := n.value_int as int
+    ws_rm_off(wc)
+    g_lo_rec_serial++
+    serial := co.U64Toa(g_lo_rec_serial as u64)
+    mut s := ""
+    each mi in wc.multi:
+        ms := co.U64Toa(mi as u64)
+        s += "__salam_at_" + serial + "_" + ms + " := salamWsCur(" + ms + ")\n"
+    end
+    mut args := ""
+    each value in n.list:
+        args += ws_slot(lw, at.Clone(a, value)) + ", "
+    end
+    path := ws_path(lw, wc, a) + " + \"/" + co.U64Toa(node as u64) + "\""
+    mut depth := "__salam_depth + 1"
+    mut left := "__salam_left"
+    if str.Len(wc.path) == 0:
+        depth = "1"
+        left = "__salam_left_" + serial
+        s += nm.kw_mut + " " + left + " := " + K_LO_REC_USES + "\n"
+    end
+    mut call := lo_rec_func_name(t) + "(" + args + path + ", " + depth + ", " + left + ")"
+    if n.d != 0:
+        call = "salamWsKeyed(" + call + ", \"\" + " + ws_slot(lw, at.Clone(a, n.d)) + ")"
+    end
+    if g_lo_ssr:
+        s += "__salam_h = salamWsJoin(__salam_h, " + call + ")\n"
+    else:
+        s += "__salam_h += " + call + "\n"
+    end
+    each mi2 in wc.multi:
+        ms2 := co.U64Toa(mi2 as u64)
+        s += "salamWsAt(" + ms2 + ", __salam_at_" + serial + "_" + ms2 + ")\n"
+    end
+    ret s
+end
+
+func ws_enter(lw &: LoLower, wc &: WsCtx, a &: at.Ast, nm: LnNames, inst: int): str:
+    is := co.U64Toa(inst as u64)
+    parts := ws_path(lw, wc, a)
+    tn := "__salam_t_" + is
+    mut s := "salamWsSlot(" + is + ", " + parts + ")\n"
+    s += tn + " := salamWsCur(" + is + ")\n"
+    if ws_inst_has(inst, false):
+        s += "if salamWsFresh():\n"
+        s += ws_stores(lw, a, nm, inst, tn, false)
+        s += "end\n"
+    end
+    s += ws_stores(lw, a, nm, inst, tn, true)
+    ret s
+end
+
+func ws_rm_off(wc &: WsCtx):
+    repeat wc.rm_ok.Len() in k:
+        wc.rm_ok[k] = false
+    end
+end
+
+func ws_rm_token(ns: str): str:
+    ret char_from_code(1) + "D" + ns + char_from_code(1)
+end
+
+func ws_rm_close(
+    num: int, ok: bool, memo: int, fixed: str, dyns: str, curs: str, seg: str
+): str:
+    soh := char_from_code(1)
+    ens := soh + "E" + soh
+    ene := soh + "e" + soh
+    mut enter := ""
+    mut rest := ""
+    mut p := 0
+    n := str.Len(seg)
+    until p < n:
+        q := str.IndexFrom(seg, ens, p)
+        if q < 0:
+            rest += str.Substr(seg, p, n - p)
+            break
+        end
+        rest += str.Substr(seg, p, q - p)
+        r := str.IndexFrom(seg, ene, q + 3)
+        if r < 0:
+            rest += str.Substr(seg, q + 3, n - q - 3)
+            break
+        end
+        enter += str.Substr(seg, q + 3, r - q - 3)
+        p = r + 3
+    end
+    mut names := Vector {} as Vector<str>
+    mut kinds := Vector {} as Vector<str>
+    mut d := 0
+    dn := str.Len(dyns)
+    until d < dn:
+        c := str.IndexFrom(dyns, ",", d)
+        if c < 0:
+            break
+        end
+        kinds.Push(str.Substr(dyns, d, 1))
+        names.Push(str.Substr(dyns, d + 1, c - d - 1))
+        d = c + 1
+    end
+    repeat names.Len() in k:
+        rest = str.Replace(rest, ws_rm_token(names[k]), (ok ? "__salam_v_" : "__salam_dyn_") + names[k])
+    end
+    if not ok:
+        names.Free()
+        kinds.Free()
+        ret enter + rest
+    end
+    if memo >= 0:
+        is := co.U64Toa(memo as u64)
+        mut m := str.Replace(enter, "salamWsSlot(" + is + ", ", "salamWsMemo(" + is + ", ")
+        mut late := ""
+        repeat names.Len() in k:
+            v := "__salam_v_" + names[k]
+            if str.IndexOf(fixed, "," + names[k] + ",") >= 0:
+                late += v + " := __salam_dyn_" + names[k] + "\n"
+                continue
+            end
+            m += v + " := __salam_dyn_" + names[k] + "\n"
+            if str.Equals(kinds[k], "b"):
+                m += "salamWsArgB(" + v + ")\n"
+            else:
+                m += "salamWsArgS(" + ws_key_text(kinds[k], v) + ")\n"
+            end
+        end
+        names.Free()
+        kinds.Free()
+        m += "if salamWsSame():\n"
+        m += "__salam_h = salamWsGot()\n"
+        m += "else:\n"
+        m += late
+        m += rest
+        m += "salamWsSave(__salam_h)\n"
+        m += "end\n"
+        ret m
+    end
+    ns := co.U64Toa(num as u64)
+    mk := "__salam_mk_" + ns
+    mut s := enter
+    mut key := "\"\""
+    mut first := "-1"
+    mut c2 := 0
+    cn := str.Len(curs)
+    until c2 < cn:
+        c := str.IndexFrom(curs, ",", c2)
+        if c < 0:
+            break
+        end
+        cur1 := "salamWsCur(" + str.Substr(curs, c2, c - c2) + ")"
+        key += " + \",\" + " + cur1
+        if str.Equals(first, "-1"):
+            first = cur1
+        end
+        c2 = c + 1
+    end
+    repeat names.Len() in k:
+        s += "__salam_v_" + names[k] + " := __salam_dyn_" + names[k] + "\n"
+        if str.Equals(kinds[k], "b"):
+            key += " + (__salam_v_" + names[k] + " ? \"1\" : \"0\")"
+        else:
+            key += " + salamWsMk(" + ws_key_text(kinds[k], "__salam_v_" + names[k]) + ")"
+        end
+    end
+    names.Free()
+    kinds.Free()
+    s += mk + " := " + key + "\n"
+    s += "if salamWsHit(" + ns + ", " + first + ", " + mk + "):\n"
+    s += "__salam_h = salamWsGot()\n"
+    s += "else:\n"
+    s += rest
+    s += "salamWsPut(" + ns + ", " + first + ", " + mk + ", __salam_h)\n"
+    s += "end\n"
+    ret s
+end
+
+func ws_has_each_key(wc &: WsCtx): bool:
+    each en in wc.ctl:
+        if en >= 0 and ws_ekey(wc, en) != 0:
+            ret true
+        end
+    end
+    ret false
+end
+
+func ws_pm_key_name(wc &: WsCtx, a &: at.Ast, name: str): bool:
+    each en in wc.ctl:
+        if en < 0:
+            continue
+        end
+        ke := ws_ekey(wc, en)
+        if ke != 0 and at.KindOf(a, ke) == at.AST_IDENTIFIER and str.Equals(at.Get(a, ke).name, name):
+            ret true
+        end
+    end
+    ret false
+end
+
+func ws_pm_stable(lw &: LoLower, wc &: WsCtx, a &: at.Ast, nid: int, inst: int): bool:
+    if nid == 0:
+        ret true
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_LAMBDA or n.kind == at.AST_MEMBER or n.kind == at.AST_INDEX:
+        ret false
+    end
+    if n.kind == at.AST_IDENTIFIER:
+        if not str.StartsWith(n.name, "__salam_ws_"):
+            ret false
+        end
+        k := str.Substr(n.name, 11, str.Len(n.name) - 11).ToInt()
+        if k < 0 or k >= g_lo_ws_inst.Len() or g_lo_ws_inst.Get(k) != inst or not ws_is_render(k):
+            ret false
+        end
+        init := at.Get(a, g_lo_ws_decl.Get(k)).a
+        ret init != 0 and at.KindOf(a, init) == at.AST_IDENTIFIER and
+            ws_pm_key_name(wc, a, at.Get(a, init).name)
+    end
+    if n.kind == at.AST_CALL:
+        if n.a == 0 or at.KindOf(a, n.a) != at.AST_IDENTIFIER or
+            not str.Equals(at.Get(a, n.a).name, "salamWsCur") or n.list.Len() != 1:
+            ret false
+        end
+        arg := at.Get(a, n.list.Get(0))
+        ret arg.kind == at.AST_LITERAL and arg.name.ToInt() == inst
+    end
+    if not ws_pm_stable(lw, wc, a, n.a, inst) or not ws_pm_stable(lw, wc, a, n.b, inst) or
+        not ws_pm_stable(lw, wc, a, n.c, inst) or not ws_pm_stable(lw, wc, a, n.d, inst):
+        ret false
+    end
+    repeat n.list.Len() in i:
+        if not ws_pm_stable(lw, wc, a, n.list.Get(i), inst):
+            ret false
+        end
+    end
+    ret true
+end
+
+func ws_pm_fixed(lw &: LoLower, wc &: WsCtx, a &: at.Ast, inst: int, dyns: str): str:
+    mut out := ","
+    if inst < 0:
+        ret out
+    end
+    mut d := 0
+    dn := str.Len(dyns)
+    until d < dn:
+        c := str.IndexFrom(dyns, ",", d)
+        if c < 0:
+            break
+        end
+        name := str.Substr(dyns, d + 1, c - d - 1)
+        num := name.ToInt()
+        if num >= 0 and num < lw.slots.Len() and ws_pm_stable(lw, wc, a, lw.slots.Get(num).expr, inst):
+            out += name + ","
+        end
+        d = c + 1
+    end
+    ret out
+end
+
+func ws_may_be_null(a &: at.Ast, sl: LoSlot): bool:
+    if sl.req or
+        (sl.kind != SL_TEXT and sl.kind != SL_ATTR and sl.kind != SL_URL and
+            sl.kind != SL_URL_TEXT):
+        ret false
+    end
+    k := at.KindOf(a, sl.expr)
+    ret k == at.AST_IDENTIFIER or k == at.AST_MEMBER or k == at.AST_INDEX or k == at.AST_CALL or
+        k == at.AST_TERNARY or k == at.AST_MATCH
+end
+
+func ws_key_text(kind: str, v: str): str:
+    if str.Equals(kind, "o"):
+        ret "(salamWsHas(" + v + ") ? \"\" + salamWsVal(" + v + ") : \"\\x01\")"
+    end
+    ret "\"\" + " + v
+end
+
+func ws_view_source(
+    lw &: LoLower,
+    wc &: WsCtx,
+    a &: at.Ast,
+    nm: LnNames,
+    i: int,
+    doc: str,
+    chunks &: Vector<str>,
+    wu &: WsUse
+): str:
+    wc.ctl.Clear()
+    wc.multi.Clear()
+    wc.rm_at.Clear()
+    wc.rm_num.Clear()
+    wc.rm_ok.Clear()
+    wc.rm_dyn.Clear()
+    wc.rm_cur.Clear()
+    wc.rm_pm.Clear()
+    wc.path = ""
+    mut open_nodes := Vector {} as Vector<int>
+    mut open_body := Vector {} as Vector<str>
+    mut open_path := Vector {} as Vector<str>
+    mut open_ctl := Vector {} as Vector<Vector<int>>
+    mut open_rm := Vector {} as Vector<int>
+    mut funcs := ""
+    mut body := "mut __salam_h := \"\"\n"
+    if ws_kind(i) == WS_SINGLE or ws_kind(i) == WS_REGION:
+        repeat g_lo_ws_inst.Len() in rn:
+            if g_lo_ws_inst.Get(rn) == i and ws_is_render(rn):
+                body += ws_assign(lw, a, i, rn)
+            end
+        end
+    end
+    mut p := 0
+    mut start := 0
+    n := str.Len(doc)
+    stx := char_from_code(2)
+    until p < n:
+        q := str.IndexFrom(doc, stx, p)
+        if q < 0:
+            break
+        end
+        mut tag := ""
+        mut num := 0
+        after := lo_marker_at(doc, q, tag, num)
+        if after < 0:
+            p = q + 1
+            continue
+        end
+        mut cutp := q
+        mut head := ""
+        mut tail := ""
+        mut did_cut := false
+        mut opt := false
+        if str.Equals(tag, "dyn") and num >= 0 and num < lw.slots.Len():
+            os := lw.slots.Get(num)
+            keyed := q >= 10 and str.Equals(str.Substr(doc, q - 10, 10), "data-key=\"")
+            opt = not keyed and ws_may_be_null(a, os)
+            if opt:
+                did_cut = lo_opt_cut(doc, os.kind, q, after, start, cutp, head, tail)
+            end
+        end
+        if cutp > start:
+            body += ws_text(wc, chunks, str.Substr(doc, start, cutp - start))
+        end
+        if (str.Equals(tag, "dyn") or str.Equals(tag, "bad")) and num >= 0 and num < lw.slots.Len():
+            sl := lw.slots.Get(num)
+            ns := co.U64Toa(num as u64)
+            mut dn := "__salam_dyn_" + ns
+            if wc.rm_at.Len() > 0:
+                if str.Equals(tag, "bad") or sl.kind == SL_IF or sl.kind == SL_EACH or
+                    sl.kind == SL_STD:
+                    ws_rm_off(wc)
+                else:
+                    dn = ws_rm_token(ns)
+                    top := wc.rm_dyn.Len() - 1
+                    wc.rm_dyn[top] = wc.rm_dyn[top] + (sl.kind == SL_BOOL ? "b" : (opt ? "o" : "t")) +
+                        ns + ","
+                end
+            end
+            if opt:
+                wu.opt = true
+                body += "__salam_ov_" + ns + " := " + dn + "\n"
+                body += "if salamWsHas(__salam_ov_" + ns + "):\n"
+                if did_cut:
+                    body += ws_text(wc, chunks, head)
+                end
+                dn = "salamWsVal(__salam_ov_" + ns + ")"
+            end
+            switch sl.kind:
+                SL_IF:
+                    body += "if " + dn + ":\n"
+                    wc.ctl.Push(-1)
+                    break
+                end
+                SL_EACH:
+                    mut head := "each "
+                    if sl.key != 0:
+                        head += "__salam_key_" + ns + ", "
+                    end
+                    body += head + "__salam_item_" + ns + " in " + dn + ":\n"
+                    body += "__salam_ro_" + ns + " := __salam_h\n__salam_h = \"\"\nsalamWsRowIn()\n"
+                    wc.ctl.Push(num)
+                    wc.rm_at.Push(str.Len(body))
+                    wc.rm_num.Push(num)
+                    wc.rm_ok.Push(true)
+                    wc.rm_dyn.Push("")
+                    mut cur := ""
+                    each mi in wc.multi:
+                        cur += co.U64Toa(mi as u64) + ","
+                    end
+                    wc.rm_cur.Push(cur)
+                    wc.rm_pm.Push(-1)
+                    break
+                end
+                SL_BAD:
+                    break
+                end
+                SL_BOOL:
+                    body += "if " + dn + ":\n"
+                    body += ws_chunk(chunks, " " + sl.out)
+                    body += "end\n"
+                    break
+                end
+                SL_URL:
+                    wu.url = true
+                    body += ws_take("salamWsUrl(\"\" + " + dn + ")")
+                    break
+                end
+                SL_STD:
+                    wu.std = true
+                    g_lo_ws_std = true
+                    body += ws_add(
+                        "salamWsStyle(" + co.I64Toa(sl.prop as i64) + ", " + co.I64Toa(
+                            sl.state as i64
+                        ) + ", \"\" + " + dn + ")"
+                    )
+                    break
+                end
+                SL_JSON:
+                    wu.json = true
+                    body += ws_take("salamWsJson(\"\" + " + dn + ")")
+                    break
+                end
+                SL_SVG:
+                    wu.svg = true
+                    body += ws_take("salamWsSvg(\"\" + " + dn + ")")
+                    break
+                end
+                SL_CSS, SL_CSSURL:
+                    wu.css = true
+                    body += ws_take("salamWsCss(\"\" + " + dn + ")")
+                    break
+                end
+                else:
+                    body += ws_take("salamWsHtml(\"\" + " + dn + ")")
+                end
+            end
+            if opt:
+                if did_cut and str.Len(tail) > 0:
+                    body += ws_text(wc, chunks, tail)
+                end
+                body += "end\n"
+            end
+        else str.Equals(tag, "else"):
+            body += "else:\n"
+        else str.Equals(tag, "end"):
+            if wc.ctl.Len() > 0 and wc.ctl.Get(wc.ctl.Len() - 1) >= 0:
+                en := co.U64Toa(wc.ctl.Get(wc.ctl.Len() - 1) as u64)
+                if wc.rm_at.Len() > 0:
+                    at0 := wc.rm_at.Pop()
+                    rn := wc.rm_num.Pop()
+                    ok := wc.rm_ok.Pop() and not g_lo_ssr
+                    dl := wc.rm_dyn.Pop()
+                    cl := wc.rm_cur.Pop()
+                    pm := wc.rm_pm.Pop()
+                    fixed := ws_pm_fixed(lw, wc, a, pm, dl)
+                    body = str.Substr(body, 0, at0) + ws_rm_close(
+                        rn, ok, pm, fixed, dl, cl, str.Substr(body, at0, str.Len(body) - at0)
+                    )
+                end
+                if g_lo_ssr:
+                    body += "__salam_h = salamWsJoin(__salam_ro_" + en + ", salamWsRowOut(__salam_h))\n"
+                else:
+                    body += "__salam_h = __salam_ro_" + en + " + salamWsRowOut(__salam_h)\n"
+                end
+            end
+            body += "end\n"
+            if wc.ctl.Len() > 0:
+                _c := wc.ctl.Pop()
+            end
+        else str.Equals(tag, "wsin") and num >= 0:
+            if wc.rm_at.Len() > 0:
+                if ws_inst_has(num, false):
+                    ws_rm_off(wc)
+                end
+                top2 := wc.rm_cur.Len() - 1
+                wc.rm_cur[top2] = wc.rm_cur[top2] + co.U64Toa(num as u64) + ","
+                if wc.rm_pm[top2] == -1 and wc.multi.Len() == 0 and ws_has_each_key(wc) and
+                    not ws_inst_has(num, false):
+                    wc.rm_pm[top2] = num
+                else:
+                    wc.rm_pm[top2] = -2
+                end
+                body += char_from_code(1) + "E" + char_from_code(1) + ws_enter(lw, wc, a, nm, num) +
+                    char_from_code(1) + "e" + char_from_code(1)
+            else:
+                body += ws_enter(lw, wc, a, nm, num)
+            end
+            wc.multi.Push(num)
+        else str.Equals(tag, "wsout"):
+            if wc.multi.Len() > 0:
+                _m := wc.multi.Pop()
+            end
+        else str.Equals(tag, "recin"):
+            ws_rm_off(wc)
+            open_nodes.Push(num)
+            open_body.Push(body)
+            open_path.Push(wc.path)
+            open_ctl.Push(wc.ctl)
+            open_rm.Push(wc.rm_at.Len())
+            wc.ctl = Vector {} as Vector<int>
+            wc.path = "__salam_path"
+            body = "mut __salam_h := \"\"\n"
+        else str.Equals(tag, "recout") and open_nodes.Len() > 0:
+            node := open_nodes.Pop()
+            t := at.Get(a, node).value_int as int
+            if not lo_rec_made(wc.made, t):
+                wc.made.Push(t)
+                funcs += "func " + lo_rec_func_name(t) + "(" + lo_rec_signature(a, t, nm.t_int) +
+                    "__salam_path: " + nm.t_str + ", __salam_depth: " + nm.t_int +
+                    ", __salam_left &: " + nm.t_int + "): " + nm.t_str + ":\n" +
+                    lo_rec_guard(t, "salamWsDeep") + body + "ret __salam_h\nend\n\n"
+            end
+            body = open_body.Pop()
+            wc.path = open_path.Pop()
+            wc.ctl = open_ctl.Pop()
+            _r := open_rm.Pop()
+            body += ws_rec_call(lw, wc, a, nm, node)
+        else str.Equals(tag, "rec"):
+            body += ws_rec_call(lw, wc, a, nm, num)
+        end
+        p = after
+        start = after
+        if did_cut:
+            start += str.Len(tail)
+            p = start
+        end
+    end
+    if start < n:
+        body += ws_text(wc, chunks, str.Substr(doc, start, n - start))
+    end
+    open_nodes.Free()
+    open_body.Free()
+    open_path.Free()
+    open_ctl.Free()
+    open_rm.Free()
+    ret funcs + "func __salam_view_" + co.U64Toa(i as u64) + "(): " + nm.t_str + ":\n" + body +
+        "ret __salam_h\nend\n\n"
+end
+
+func ws_type_text(nm: LnNames, n: int): str:
+    lit := n < g_lo_ws_lit.Len() ? g_lo_ws_lit.Get(n) : ""
+    if str.Equals(lit, "int"):
+        ret nm.t_int
+    end
+    if str.Equals(lit, "f64"):
+        ret nm.t_f64
+    end
+    if str.Equals(lit, "str"):
+        ret nm.t_str
+    end
+    if str.Equals(lit, "bool"):
+        ret nm.t_bool
+    end
+    ret "__salam_wtype_" + co.U64Toa(n as u64)
+end
+
+func ws_synthetic_type(a &: at.Ast, nid: int):
+    if nid == 0:
+        ret
+    end
+    mut n := at.Get(a, nid)
+    if n.kind == at.AST_TYPE:
+        n.synthetic = true
+        at.Put(a, nid, n)
+    end
+    ws_synthetic_type(a, n.ty)
+    ws_synthetic_type(a, n.a)
+    ws_synthetic_type(a, n.b)
+    ws_synthetic_type(a, n.c)
+    repeat n.list.Len() in i:
+        ws_synthetic_type(a, n.list.Get(i))
+    end
+end
+
+func ws_fix_types(a &: at.Ast, nid: int):
+    if nid == 0:
+        ret
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_TYPE and str.StartsWith(n.name, "__salam_wtype_"):
+        gi := str.Substr(n.name, 14, str.Len(n.name) - 14).ToInt()
+        if gi >= 0 and gi < g_lo_ws_type.Len() and g_lo_ws_type.Get(gi) != 0:
+            cp := at.Clone(a, g_lo_ws_type.Get(gi))
+            at.Put(a, nid, at.Get(a, cp))
+            mut cn := at.Get(a, cp)
+            cn.list = Vector {} as Vector<int>
+            cn.ext = 0
+            at.Put(a, cp, cn)
+            ws_synthetic_type(a, nid)
+        end
+        ret
+    end
+    ws_fix_types(a, n.ty)
+    ws_fix_types(a, n.a)
+    ws_fix_types(a, n.b)
+    ws_fix_types(a, n.c)
+    repeat n.list.Len() in i:
+        ws_fix_types(a, n.list.Get(i))
+    end
+end
+
+func ws_constant_init(a &: at.Ast, nid: int): bool:
+    if nid == 0:
+        ret false
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_UNARY:
+        ret ws_constant_init(a, n.a)
+    end
+    ret n.kind == at.AST_LITERAL and n.value_kind != tok.TV_STRING
+end
+
+func ws_zero_global(a &: at.Ast, vid: int):
+    mut vn := at.Get(a, vid)
+    late := vn.a
+    if late == 0 or at.KindOf(a, late) != at.AST_CAST or at.KindOf(
+        a, at.Get(a, late).a
+    ) != at.AST_LITERAL:
+        ret
+    end
+    vn.ty = at.Get(a, late).ty
+    vn.a = 0
+    at.Put(a, vid, vn)
+end
+
+func ws_header(lw &: LoLower, a &: at.Ast, nm: LnNames, count: int, wu: WsUse): str:
+    s := nm.t_str
+    mut t := ""
+    if not g_lo_ssr:
+        t += "extern:\n"
+        t += "    func salamWsHtml(__salam_s: " + s + "): " + s + "\n"
+        if wu.url:
+            t += "    func salamWsUrl(__salam_s: " + s + "): " + s + "\n"
+        end
+        if wu.css:
+            t += "    func salamWsCss(__salam_s: " + s + "): " + s + "\n"
+        end
+        if wu.json:
+            t += "    func salamWsJson(__salam_s: " + s + "): " + s + "\n"
+        end
+        if wu.svg:
+            t += "    func salamWsSvg(__salam_s: " + s + "): " + s + "\n"
+        end
+        if wu.std:
+            t += "    func salamWsStyle(__salam_p: " + nm.t_int + ", __salam_t: " + nm.t_int +
+                ", __salam_s: " + s + "): " + s + "\n"
+        end
+        t += "    func salamWsTouch(__salam_i: " + nm.t_int + ")\n"
+        t += "    func salamWsRow(__salam_o: " + nm.t_bool + "): " + s + "\n"
+        t += "    func salamWsRowIn()\n"
+        t += "    func salamWsRowOut(__salam_s: " + s + "): " + s + "\n"
+        t += "    func salamWsHit(__salam_i: " + nm.t_int + ", __salam_c: " + nm.t_int + ", __salam_k: " + s + "): " +
+            nm.t_bool + "\n"
+        t += "    func salamWsGot(): " + s + "\n"
+        t += "    func salamWsPut(__salam_i: " + nm.t_int + ", __salam_c: " + nm.t_int + ", __salam_k: " + s +
+            ", __salam_v: " + s + ")\n"
+        t += "    func salamWsMk(__salam_s: " + s + "): " + s + "\n"
+        if g_lo_hk_wi.Len() > 0:
+            t += "    func salamHookOff(__salam_f: func ())\n"
+            t += "    func salamHookSee(__salam_k: " + s + ")\n"
+        end
+        if ws_has_multi_inst():
+            t += "    func salamWsMemo(__salam_i: " + nm.t_int + ", __salam_k: " + s + ")\n"
+            t += "    func salamWsArgB(__salam_v: " + nm.t_bool + ")\n"
+            t += "    func salamWsArgS(__salam_v: " + s + ")\n"
+            t += "    func salamWsSame(): " + nm.t_bool + "\n"
+            t += "    func salamWsSave(__salam_s: " + s + ")\n"
+        end
+        if ws_has_multi_inst():
+            t += "    func salamWsCur(__salam_i: " + nm.t_int + "): " + nm.t_int + "\n"
+            t += "    func salamWsSlot(__salam_i: " + nm.t_int + ", __salam_k: " + s + ")\n"
+            t += "    func salamWsFresh(): " + nm.t_bool + "\n"
+        end
+        if g_lo_rec_web:
+            t += "    func salamWsAt(__salam_i: " + nm.t_int + ", __salam_s: " + nm.t_int + ")\n"
+            t += "    func salamWsKeyed(__salam_s: " + s + ", __salam_k: " + s + "): " + s + "\n"
+            t += "    func salamWsDeep(__salam_s: " + s + ")\n"
+        end
+        if ws_has_bound(a):
+            t += "    func salamWsStale(__salam_i: " + nm.t_int + ", __salam_n: " + nm.t_int +
+                ", __salam_s: " + nm.t_int + ", ...): " + nm.t_bool + "\n"
+            t += "    func salamWsKept()\n"
+        end
+        t += "end\n\n"
+    end
+    if wu.opt:
+        t += "func salamWsHas<T>(__salam_o: T?): " + nm.t_bool +
+            ":\n    ret __salam_o.present\nend\n\n"
+        t += "func salamWsHas<T>(_o: T): " + nm.t_bool + ":\n    ret true\nend\n\n"
+        t += "func salamWsVal<T>(__salam_o: T?): T:\n    ret __salam_o.value\nend\n\n"
+        t += "func salamWsVal<T>(__salam_o: T): T:\n    ret __salam_o\nend\n\n"
+    end
+    repeat g_lo_ws_inst.Len() in n:
+        if ws_kind(g_lo_ws_inst.Get(n)) == WS_MULTI:
+            t += "mut " + ws_name(n) + " := " + nm.vec + " {} as " + nm.vec + "<" +
+                ws_type_text(nm, n) + ">\n"
+            continue
+        end
+        decl := g_lo_ws_decl.Get(n)
+        if ws_constant_init(a, at.Get(a, decl).a):
+            t += "mut " + ws_name(n) + " := " + ws_slot(lw, at.Clone(a, at.Get(a, decl).a)) + "\n"
+        else:
+            t += "mut " + ws_name(n) + " := 0 as " + ws_type_text(nm, n) + "\n"
+        end
+    end
+    t += "\n"
+    repeat count in i:
+        if ws_kind(i) != WS_SINGLE:
+            continue
+        end
+        t += "func __salam_init_" + co.U64Toa(i as u64) + "():\n"
+        repeat g_lo_ws_inst.Len() in n2:
+            if g_lo_ws_inst.Get(n2) == i and ws_init_needs(a, i, n2):
+                t += ws_assign(lw, a, i, n2)
+            end
+        end
+        t += "end\n\n"
+    end
+    ret t
+end
+
+func ws_mentions(a &: at.Ast, nid: int, name: str): bool:
+    if nid == 0:
+        ret false
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_IDENTIFIER and str.Equals(n.name, name):
+        ret true
+    end
+    if ws_mentions(a, n.a, name) or ws_mentions(a, n.b, name) or ws_mentions(a, n.c, name) or
+        ws_mentions(a, n.d, name):
+        ret true
+    end
+    repeat at.ChildCount(a, nid) in i:
+        if ws_mentions(a, at.Child(a, nid, i), name):
+            ret true
+        end
+    end
+    ret false
+end
+
+func ws_init_needs(a &: at.Ast, inst: int, n: int): bool:
+    if not ws_is_render(n) or li_server_type(a, at.Get(a, g_lo_ws_decl.Get(n)).a) == 0:
+        ret true
+    end
+    repeat g_lo_ws_inst.Len() in k:
+        if k != n and g_lo_ws_inst.Get(k) == inst and ws_mentions(
+            a, at.Get(a, g_lo_ws_decl.Get(k)).a, ws_name(n)
+        ) and ws_init_needs(a, inst, k):
+            ret true
+        end
+    end
+    ret false
+end
+
+func ws_home_file(a &: at.Ast, nid: int, root: str): str:
+    if nid == 0:
+        ret ""
+    end
+    n := at.Get(a, nid)
+    if n.src_file.Len() > 0 and n.src_file != root and str.EndsWith(n.src_file, ".salam"):
+        ret n.src_file
+    end
+    mut found := ws_home_file(a, n.a, root)
+    if found.Len() == 0:
+        found = ws_home_file(a, n.b, root)
+    end
+    if found.Len() == 0:
+        found = ws_home_file(a, n.c, root)
+    end
+    if found.Len() == 0:
+        found = ws_home_file(a, n.d, root)
+    end
+    mut i := 0
+    until found.Len() == 0 and i < at.ChildCount(a, nid):
+        found = ws_home_file(a, at.Child(a, nid, i), root)
+        i++
+    end
+    ret found
+end
+
+func ws_insert(list &: Vector<int>, a &: at.Ast, items: Vector<int>, min_phase: int):
+    mut out := Vector {} as Vector<int>
+    mut placed := false
+    each item in list:
+        ph := at.ToplevelOrderPhase(a, item)
+        if not placed and ph >= min_phase:
+            each x in items:
+                out.Push(x)
+            end
+            placed = true
+        end
+        out.Push(item)
+    end
+    if not placed:
+        each x2 in items:
+            out.Push(x2)
+        end
+    end
+    list.Clear()
+    each y in out:
+        list.Push(y)
+    end
+    out.Free()
+end
+
+func ws_dev_ident(name: str): bool:
+    if str.Len(name) == 0 or str.StartsWith(name, "__"):
+        ret false
+    end
+    repeat str.Len(name) in i:
+        c := str.CharAt(name, i)
+        digit := str.Contains("0123456789", c)
+        alpha := str.Contains("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_", c)
+        if not alpha and not (digit and i > 0):
+            ret false
+        end
+    end
+    ret true
+end
+
+func ws_dev_snippet(): str:
+    names := str.Split(g_lo_dev_names, ",")
+    mut get := ""
+    mut set := ""
+    each n in names:
+        get += "o." + n + "=" + n + ";"
+        set += "if(__salamFit(o." + n + "," + n + ")){" + n + "=o." + n + ";}"
+    end
+    mut t := "function __salamFit(x,y){if(typeof x!==typeof y){return false;}if(Array.isArray(x)!==Array.isArray(y)){return false;}"
+    t += "if(Array.isArray(x)){if(x.length>0&&y.length>0){return __salamFit(x[0],y[0]);}return true;}"
+    t += "if(x&&y&&typeof x===\"object\"){return Object.keys(x).sort().join()===Object.keys(y).sort().join();}return true;}\n"
+    t += "window.__salamDev={get:function(){var o={};" + get +
+        "return o;},set:function(o){if(!o){return;}" + set + "}};\n"
+    t += "if(window.__salamDevRestore){try{window.__salamDev.set(window.__salamDevRestore);}catch(x){}window.__salamDevRestore=null;}\n"
+    ret t
+end
+
+// ws_hook_js is the runtime of component hooks. A record per live instance
+// with hooks (key "instance:slot", slot 0 for a single instance) keeps the
+// slots of the instances around it as they were when it was made, the
+// cleanups its hooks returned and the last values each change hook saw.
+// Mount and change hooks run after the tick's patch (__salam_hk_tick, at the
+// end of a flush); unmount runs as soon as the instance is freed, before its
+// slot can be given to a new one.
+func ws_hook_js(): str:
+    ret `var __salam_hk_by = {};
+(function () {
+    for (var k = 0; k < __salam_hooks.length; k++) {
+        var i = __salam_hooks[k][0];
+        (__salam_hk_by[i] || (__salam_hk_by[i] = [])).push(k);
+    }
+})();
+var __salam_hk_live = new Map();
+var __salam_hk_pend = [];
+var __salam_hk_at = null;
+var __salam_hk_key = "";
+function salamHookOff(f) {
+    if (__salam_hk_at && typeof f === "function") {
+        __salam_hk_at[0].offs.push([__salam_hk_at[1], f]);
+    }
+}
+function salamHookSee(k) {
+    __salam_hk_key = String(k);
+}
+function __salam_hk_new(i, s) {
+    if (!__salam_hk_by[i]) {
+        return;
+    }
+    var key = i + ":" + s;
+    if (__salam_hk_live.has(key)) {
+        __salam_unhook(i, s);
+    }
+    var r = { i: i, s: s, cur: Object.assign({}, __salam_cur), offs: [], w: {}, up: false, live: true };
+    __salam_hk_live.set(key, r);
+    __salam_hk_pend.push(r);
+}
+function __salam_hk_run(r, k, f) {
+    var old = {}, n, pa = __salam_hk_at;
+    for (n in r.cur) {
+        old[n] = __salam_cur[n];
+        __salam_cur[n] = r.cur[n];
+    }
+    __salam_hk_at = [r, k];
+    try {
+        f();
+    } catch (x) {
+        if (typeof console !== "undefined" && console.error) {
+            console.error(x);
+        }
+    } finally {
+        __salam_hk_at = pa;
+        for (n in old) {
+            __salam_cur[n] = old[n];
+        }
+    }
+}
+function __salam_hk_offs(r, k) {
+    for (var j = r.offs.length - 1; j >= 0; j--) {
+        var o = r.offs[j];
+        if (k < 0 || o[0] === k) {
+            r.offs.splice(j, 1);
+            __salam_hk_run(r, o[0], o[1]);
+        }
+    }
+}
+function __salam_unhook(i, s) {
+    var key = i + ":" + s, r = __salam_hk_live.get(key);
+    if (!r) {
+        return;
+    }
+    __salam_hk_live.delete(key);
+    r.live = false;
+    if (!r.up) {
+        return;
+    }
+    var hs = __salam_hk_by[i];
+    for (var j = 0; j < hs.length; j++) {
+        if (__salam_hooks[hs[j]][1] === 1) {
+            __salam_hk_run(r, hs[j], __salam_hooks[hs[j]][2]);
+        }
+    }
+    __salam_hk_offs(r, -1);
+}
+function __salam_hk_seen(r, k) {
+    __salam_hk_key = "";
+    __salam_hk_run(r, k, __salam_hooks[k][3]);
+    return __salam_hk_key;
+}
+function __salam_hk_tick() {
+    var guard = 0, r, hs, j, h;
+    while (__salam_hk_pend.length && guard++ < 100000) {
+        r = __salam_hk_pend.shift();
+        if (!r.live) {
+            continue;
+        }
+        r.up = true;
+        hs = __salam_hk_by[r.i];
+        for (j = 0; j < hs.length && r.live; j++) {
+            h = __salam_hooks[hs[j]];
+            if (h[1] === 2 && h[3]) {
+                r.w[hs[j]] = __salam_hk_seen(r, hs[j]);
+            }
+            if (h[1] !== 1) {
+                __salam_hk_run(r, hs[j], h[2]);
+            }
+        }
+    }
+    __salam_hk_live.forEach(function (r) {
+        if (!r.up || !r.live) {
+            return;
+        }
+        var hs = __salam_hk_by[r.i], j, k, h, v;
+        for (j = 0; j < hs.length && r.live; j++) {
+            k = hs[j];
+            h = __salam_hooks[k];
+            if (h[1] !== 2 || !h[3]) {
+                continue;
+            }
+            v = __salam_hk_seen(r, k);
+            if (v !== r.w[k]) {
+                r.w[k] = v;
+                __salam_hk_offs(r, k);
+                __salam_hk_run(r, k, h[2]);
+            }
+        }
+    });
+}
+`
+end
+
+pub func WebStateCount(): int:
+    ret g_lo_wi_mark.Len()
+end
+
+pub func WebStateKind(i: int): int:
+    ret ws_kind(i)
+end
+
+pub func WebStateIds(): Vector<str>:
+    ret g_lo_ws_ids
+end
+
+pub func WebStateCss(): str:
+    ret g_lo_ws_css
+end
+
+pub func PrepareWebState(log: lg.Logger, pack: lp.Langpack, a &: at.Ast, prog: int, file: str): int:
+    if prog == 0:
+        ret 0
+    end
+    lo_em_reset()
+    g_lo_em_keep = true
+    lo_env_inject(log, a, prog)
+    lb := find_layout_block(a, prog)
+    if lb == 0:
+        ret 0
+    end
+    mut lw := LoLower { prog = prog }
+    defer lw.slots.Free()
+    defer lw.shadow.Free()
+    defer lw.funcs.Free()
+    lo_collect_funcs(lw, a, prog)
+    lo_shadow_globals(lw, a, prog)
+    repeat g_lo_ws_inst.Len() in n:
+        lw.shadow.Push(ws_name(n))
+    end
+    mut r := LnReact {}
+    defer ln_rx_free(r)
+    ln_rx_init(r, a, prog)
+    g_lo_dev_names = ""
+    if str.Len(os.Env("SALAM_DEV_HMR")) > 0:
+        each sn in r.states:
+            if ws_dev_ident(sn):
+                g_lo_dev_names += (str.Len(g_lo_dev_names) > 0 ? "," : "") + sn
+            end
+        end
+    end
+    if r.states.Len() > 0 or ws_counts_runs(a, lb):
+        ws_regions(r, a, lb)
+    end
+    ws_split_children(a, lb, -1)
+    count := g_lo_wi_mark.Len()
+    if count == 0:
+        ret 0
+    end
+    nm := ln_names(pack)
+    is_fa := str.Equals(lp.Code(pack), "fa")
+    mut wc := WsCtx {}
+    defer ws_free(wc)
+    repeat count:
+        wc.owner.Push(-1)
+        wc.done.Push(false)
+    end
+    mut order := Vector {} as Vector<int>
+    defer order.Free()
+    repeat count in oi:
+        ws_order(wc, a, oi, order)
+    end
+    mut chunks := Vector {} as Vector<str>
+    defer chunks.Free()
+    mut wu := WsUse {}
+    mut views := ""
+    mut quiet := dg.NewDefault(0, false, 0)
+    lw.live = true
+    each i in order:
+        m := g_lo_wi_mark.Get(i)
+        body := at.Get(a, m).b
+        sm.LayoutResolve(a, body)
+        lo_walk(lw, a, body, 0, -1)
+        ws_owned(wc, a, body, i)
+        mut deps := Vector {} as Vector<int>
+        ws_deps_in(r, lw, a, body, deps)
+        each d in deps:
+            wc.dep_inst.Push(i)
+            wc.dep_id.Push(d)
+        end
+        deps.Free()
+        mut wdeps := Vector {} as Vector<int>
+        ws_ws_deps_in(lw, a, body, wdeps)
+        each wd in wdeps:
+            if wd >= 0 and wd < g_lo_ws_inst.Len() and ws_owner_of(wc, g_lo_ws_inst.Get(wd)) != i:
+                wc.wsd_inst.Push(i)
+                wc.wsd_n.Push(wd)
+            end
+        end
+        wdeps.Free()
+        ws_keys(lw, wc, a, body)
+        ws_ids(a, body)
+        vb := at.NewNode(a, at.AST_LAYOUT_BLOCK)
+        copy_span(a, vb, m)
+        at.SetName(a, vb, "__salam_view_" + co.U64Toa(i as u64))
+        gen_std_view_page(a, lb, vb)
+        mut kept := Vector {} as Vector<int>
+        repeat at.ChildCount(a, body) in c:
+            cid := at.Child(a, body, c)
+            if at.KindOf(a, cid) != at.AST_VAR_DECL:
+                kept.Push(cid)
+                at.AddChild(a, vb, cid)
+            end
+        end
+        sm.LayoutResolve(a, vb)
+        g_lo_cls_prefix = "s" + co.U64Toa(i as u64) + "-"
+        g_lo_skip_base = true
+        res := Generate(log, quiet, file, a, vb, true, lp.Code(pack))
+        g_lo_skip_base = false
+        g_lo_cls_prefix = ""
+        g_lo_ws_css += res.css
+        views += ws_view_source(lw, wc, a, nm, i, res.html, chunks, wu)
+        mut bn := at.Get(a, body)
+        mut oldk := bn.list
+        bn.list = kept
+        at.Put(a, body, bn)
+        oldk.Free()
+        mut mn := at.Get(a, m)
+        mn.a = mk_str(a, ws_placeholder(i), m)
+        at.Put(a, m, mn)
+    end
+    dg.Free(quiet)
+    ws_mark_program(r, wc, a, prog)
+    mut text := ws_header(lw, a, nm, count, wu) + views
+    if is_fa:
+        text = ln_to_fa(text, pack)
+    end
+    base := at.Count(a)
+    sp := ln_parse(log, a, text, file, is_fa ? pack : lp.Load("en"))
+    if sp == 0:
+        ret 0
+    end
+    mut front := Vector {} as Vector<int>
+    defer front.Free()
+    mut gvars := Vector {} as Vector<int>
+    defer gvars.Free()
+    mut funcs := Vector {} as Vector<int>
+    defer funcs.Free()
+    repeat at.ChildCount(a, sp) in ci:
+        cid := at.Child(a, sp, ci)
+        cn := at.Get(a, cid)
+        if cn.kind == at.AST_VAR_DECL:
+            ws_fix_types(a, cid)
+            _vs := lo_splice(lw, a, cid, chunks, lb)
+            lo_span_tree(a, cid, lb, base)
+            ws_zero_global(a, cid)
+            gvars.Push(cid)
+        else cn.kind == at.AST_FUNC_DEF and cn.a != 0:
+            lo_rec_fix_params(a, cid)
+            fbody := lo_splice(lw, a, cn.a, chunks, lb)
+            mut fn := at.Get(a, cid)
+            fn.a = fbody
+            at.Put(a, cid, fn)
+            lo_fix_glue_spans(lw, a, fbody, base)
+            lo_span_tree(a, cid, lb, base)
+            mut fn2 := at.Get(a, cid)
+            fn2.file_boundary = funcs.Len() == 0
+            home := ws_home_file(a, fbody, file)
+            if home.Len() > 0:
+                fn2.src_file = home
+            end
+            at.Put(a, cid, fn2)
+            funcs.Push(cid)
+        else:
+            lo_span_tree(a, cid, lb, base)
+            front.Push(cid)
+        end
+    end
+    mut pn := at.Get(a, prog)
+    mut list := Vector {} as Vector<int>
+    repeat pn.list.Len() in li:
+        list.Push(pn.list.Get(li))
+    end
+    ws_insert(list, a, front, at.AST_ORDER_CONST)
+    ws_insert(list, a, gvars, at.AST_ORDER_VAR)
+    each f in funcs:
+        list.Push(f)
+    end
+    mut oldl := pn.list
+    pn.list = list
+    at.Put(a, prog, pn)
+    oldl.Free()
+    ret count
+end
+
+pub func WebStateCacheRuntime(): str:
+    ret `var __salam_hydrating = false;
+var __salam_calls = {};
+var __salam_call_seen = {};
+(function () {
+    if (typeof document === "undefined" || !document.getElementById) {
+        return;
+    }
+    var el = document.getElementById("__salam");
+    if (!el) {
+        return;
+    }
+    try {
+        var st = JSON.parse(el.textContent);
+        window.__salam_state = st;
+        __salam_calls = st && st.calls ? st.calls : {};
+        __salam_hydrating = true;
+    } catch (x) {
+        if (typeof console !== "undefined" && console.warn) {
+            console.warn("salam: the embedded page state is not valid, the page renders from scratch");
+        }
+    }
+})();
+function __salam_call_hash(text) {
+    var h = 2166136261;
+    var bytes = unescape(encodeURIComponent(String(text)));
+    for (var i = 0; i < bytes.length; i++) {
+        h ^= bytes.charCodeAt(i);
+        h = Math.imul(h, 16777619) >>> 0;
+    }
+    return ("00000000" + h.toString(16)).slice(-8);
+}
+function __salam_call_key(name, args) {
+    var base = name + ":" + __salam_call_hash(args);
+    var n = __salam_call_seen[base] || 0;
+    __salam_call_seen[base] = n + 1;
+    return base + ":" + n;
+}
+function __salam_call_cache_get(key) {
+    if (!Object.prototype.hasOwnProperty.call(__salam_calls, key)) {
+        return undefined;
+    }
+    var value = __salam_calls[key];
+    delete __salam_calls[key];
+    return value;
+}
+window.__salam_call_key = __salam_call_key;
+function __salam_call_cache_text(key) {
+    var value = __salam_call_cache_get(key);
+    return value === undefined ? undefined : JSON.stringify(value);
+}
+window.__salam_call_cache_get = __salam_call_cache_get;
+window.__salam_call_cache_text = __salam_call_cache_text;
+`
+end
+
+pub func WebStateRuntime(views: Vector<str>, inits: Vector<str>, hooks: Vector<str>): str:
+    mut s := "var __salam_views = ["
+    repeat views.Len() in i:
+        if i > 0:
+            s += ", "
+        end
+        s += views.Get(i)
+    end
+    s += "];\nvar __salam_inits = ["
+    repeat inits.Len() in j:
+        if j > 0:
+            s += ", "
+        end
+        s += inits.Get(j)
+    end
+    s += "];\nvar __salam_hooks = ["
+    repeat hooks.Len() in h:
+        if h > 0:
+            s += ", "
+        end
+        s += hooks.Get(h)
+    end
+    s += "];\nvar __salam_hk_n = " + co.U64Toa(hooks.Len() as u64) + ";\n"
+    if hooks.Len() > 0:
+        s += ws_hook_js()
+    end
+    s += "var __salam_follow = {};\n" + ws_follow_js()
+    if g_lo_ws_std:
+        s += StyleRuntimeJs()
+    end
+    s += lo_rec_runtime_js()
+    // Component hooks (`on mount:`, `on unmount:`, `on change ...:`) run from
+    // ws_hook_js. window.__salam_lifecycle = { mount, update, unmount, cleanup }
+    // stays as an optional host integration per region.
+    if os.Env("SALAM_UI_TRACE").Len() > 0:
+        s += "window.__salam_trace = true;\n"
+    end
+    s += `window.__salam_runs = 0;
+window.__salam_inplace = 0;
+var __salam_dirty = [];
+var __salam_queued = false;
+var __salam_marks = {};
+var __salam_cur = {};
+var __salam_slots = new Map();
+var __salam_free = {};
+var __salam_next = {};
+var __salam_rendering = "";
+var __salam_seen = new Map();
+var __salam_wasfresh = false;
+var __salam_ready = {};
+var __salam_last = {};
+var __salam_marked = false;
+var __salam_rows = {};
+var __salam_keep = [];
+var __salam_keeping = false;
+var __salam_rf = {};
+var __salam_rowbuf = null;
+var __salam_rowdep = 0;
+var __salam_mm = {};
+var __salam_gen = 0;
+var __salam_got = "";
+var __salam_tabs = {};
+var __salam_tab = null;
+var __salam_tab_r = null;
+var __salam_tab_i = -1;
+var __salam_ent = null;
+var __salam_argi = 0;
+var __salam_miss = false;
+var __salam_okc = new Map();
+var __salam_pfx = "";
+var __salam_pfx_i = -1;
+var __salam_pfx_r = null;
+var __salam_scnt = {};
+var __salam_seen_n = 0;
+var __salam_bound = new Map();
+var __salam_binding = null;
+var __salam_srv = 0;
+function __salam_json(k, v) {
+    if (typeof v === "bigint") {
+        return v.toString() + "n";
+    }
+    return v instanceof Map ? Array.from(v) : v;
+}
+function salamWsStale(i, n, s) {
+    var args = Array.prototype.slice.call(arguments, 3);
+    var here = typeof location === "undefined" ? "" : location.pathname + location.search;
+    var key = here + "\n" + JSON.stringify(args, __salam_json);
+    var id = i + ":" + s, u = __salam_bound.get(id), e = u && u[n];
+    if (e && e.k === key && e.g === __salam_srv) {
+        return false;
+    }
+    if (u) {
+        delete u[n];
+    }
+    __salam_binding = { id: id, n: n, k: key, failed: false };
+    return true;
+}
+function salamWsKept() {
+    var b = __salam_binding;
+    __salam_binding = null;
+    if (!b || b.failed) {
+        return;
+    }
+    var u = __salam_bound.get(b.id);
+    if (!u) {
+        u = {};
+        __salam_bound.set(b.id, u);
+    }
+    u[b.n] = { k: b.k, g: __salam_srv };
+}
+window.__salam_server_called = function () {
+    if (!__salam_binding && !__salam_busy) {
+        __salam_srv++;
+    }
+};
+window.__salam_server_failed = function () {
+    if (__salam_binding) {
+        __salam_binding.failed = true;
+    }
+};
+var __salam_busy = 0;
+function __salam_strip(list) {
+    var box = document.createElement("div");
+    for (var a = 0; a < list.length; a++) {
+        box.appendChild(list[a].cloneNode(true));
+    }
+    var w = document.createTreeWalker(box, NodeFilter.SHOW_COMMENT), c, starts = [];
+    while ((c = w.nextNode())) {
+        if (/^salam:\d+$/.test(c.data)) {
+            starts.push(c);
+        }
+    }
+    for (var k = 0; k < starts.length; k++) {
+        var st = starts[k], en = st.parentNode ? __salam_end(st) : null;
+        while (en && st.nextSibling && st.nextSibling !== en) {
+            st.parentNode.removeChild(st.nextSibling);
+        }
+    }
+    var quiet = box.querySelectorAll("noscript");
+    for (var q = 0; q < quiet.length; q++) {
+        quiet[q].textContent = "";
+    }
+    return box;
+}
+function __salam_check(i, s, e, fresh) {
+    var old = [], n = s.nextSibling;
+    while (n && n !== e) {
+        old.push(n);
+        n = n.nextSibling;
+    }
+    if (!old.length) {
+        return;
+    }
+    if (!__salam_strip(old).isEqualNode(__salam_strip(fresh))) {
+        if (typeof console !== "undefined" && console.warn) {
+            console.warn("salam: hydration mismatch in region " + i + ", it is rendered again from the state");
+        }
+    }
+}
+function salamWsHtml(s) {
+    s = String(s);
+    if (!/[&<>"'\u0001\u0003\u0004]/.test(s)) {
+        return s;
+    }
+    return s.replace(/[&<>"'\u0001\u0003\u0004]/g, function (c) {
+        return c === "&" ? "&amp;" : c === "<" ? "&lt;" : c === ">" ? "&gt;" : c === "\"" ? "&quot;" : c === "'" ? "&#39;" : "&#" + c.charCodeAt(0) + ";";
+    });
+}
+function salamWsUrl(s) {
+    var t = String(s).replace(/[\u0000- ]/g, "").toLowerCase();
+    return /^(javascript|vbscript|data):/.test(t) ? "#" : salamWsHtml(s);
+}
+function salamWsJson(s) {
+    return String(s).replace(/[\u0001\u0003\u0004]/g, "").replace(/[<>&]/g, function (c) {
+        return c === "<" ? "\\u003c" : c === ">" ? "\\u003e" : "\\u0026";
+    });
+}
+function salamWsSvg(s) {
+    s = String(s);
+    var VOIDS = "|img|image|input|link|meta|base|embed|frame|source|track|area|col|param|wbr|hr|br|";
+    var BLOCKED = "|script|foreignobject|iframe|object|embed|style|link|meta|base|form|input|textarea|button|select|option|audio|video|img|image|frame|frameset|noscript|template|";
+    var nameRe = /[A-Za-z0-9\-_:.]/, sp = /[ \t\n\r\f]/;
+    var out = "", depth = 0, i = 0, n = s.length;
+    function badUrl(v) {
+        var t = v.replace(/[\u0000- ]/g, "").toLowerCase();
+        return /^(javascript|vbscript|data):/.test(t);
+    }
+    function esc(v) {
+        return v.replace(/[&"<>]/g, function (c) {
+            return c === "&" ? "&amp;" : c === "\"" ? "&quot;" : c === "<" ? "&lt;" : "&gt;";
+        });
+    }
+    function skipBlock(lname, from) {
+        var k = from;
+        while (k < n) {
+            if (s.charAt(k) === "<" && s.charAt(k + 1) === "/") {
+                var j = k + 2;
+                while (j < n && nameRe.test(s.charAt(j))) {
+                    j++;
+                }
+                if (s.slice(k + 2, j).toLowerCase() === lname) {
+                    while (j < n && s.charAt(j) !== ">") {
+                        j++;
+                    }
+                    return j < n ? j + 1 : n;
+                }
+            }
+            k++;
+        }
+        return n;
+    }
+    while (i < n) {
+        var c = s.charAt(i);
+        if (c === ">") {
+            out += "&gt;";
+            i++;
+            continue;
+        }
+        if (c !== "<") {
+            out += c;
+            i++;
+            continue;
+        }
+        if (s.substr(i, 4) === "<!--") {
+            var e = s.indexOf("-->", i + 4);
+            i = e < 0 ? n : e + 3;
+            continue;
+        }
+        if (s.charAt(i + 1) === "!" || s.charAt(i + 1) === "?") {
+            var e2 = s.indexOf(">", i + 1);
+            i = e2 < 0 ? n : e2 + 1;
+            continue;
+        }
+        var closing = s.charAt(i + 1) === "/";
+        var j = closing ? i + 2 : i + 1, from = j;
+        while (j < n && nameRe.test(s.charAt(j))) {
+            j++;
+        }
+        if (j === from) {
+            out += "&lt;";
+            i++;
+            continue;
+        }
+        var name = s.slice(from, j), lname = name.toLowerCase(), attrs = [], selfClose = false;
+        while (j < n && s.charAt(j) !== ">") {
+            var ch = s.charAt(j);
+            if (sp.test(ch)) {
+                j++;
+                continue;
+            }
+            if (ch === "/") {
+                selfClose = true;
+                j++;
+                continue;
+            }
+            selfClose = false;
+            var af = j;
+            while (j < n && !sp.test(s.charAt(j)) && "=>/".indexOf(s.charAt(j)) < 0) {
+                j++;
+            }
+            var an = s.slice(af, j);
+            while (j < n && sp.test(s.charAt(j))) {
+                j++;
+            }
+            if (s.charAt(j) === "=") {
+                j++;
+                while (j < n && sp.test(s.charAt(j))) {
+                    j++;
+                }
+                var v = "";
+                if (s.charAt(j) === "\"" || s.charAt(j) === "'") {
+                    var q = s.charAt(j), vf = j + 1;
+                    j++;
+                    while (j < n && s.charAt(j) !== q) {
+                        j++;
+                    }
+                    v = s.slice(vf, j);
+                    if (j < n) {
+                        j++;
+                    }
+                } else {
+                    var vf2 = j;
+                    while (j < n && !sp.test(s.charAt(j)) && s.charAt(j) !== ">") {
+                        j++;
+                    }
+                    v = s.slice(vf2, j);
+                }
+                attrs.push([an, v, true]);
+            } else if (an.length) {
+                attrs.push([an, "", false]);
+            }
+        }
+        var after = j < n ? j + 1 : n;
+        if (BLOCKED.indexOf("|" + lname + "|") >= 0) {
+            i = (closing || selfClose || VOIDS.indexOf("|" + lname + "|") >= 0) ? after : skipBlock(lname, after);
+            continue;
+        }
+        if (closing) {
+            if (lname === "svg") {
+                if (depth === 0) {
+                    i = after;
+                    continue;
+                }
+                depth--;
+            }
+            out += "</" + name + ">";
+            i = after;
+            continue;
+        }
+        if (lname === "svg" && !selfClose) {
+            depth++;
+        }
+        out += "<" + name;
+        for (var a = 0; a < attrs.length; a++) {
+            var al = attrs[a][0].toLowerCase();
+            if (!al.length || al.indexOf("on") === 0) {
+                continue;
+            }
+            if ((al === "href" || /:href$/.test(al) || al === "src" || al === "action" || al === "formaction") && badUrl(attrs[a][1])) {
+                continue;
+            }
+            if (al === "attributename" && /^on|href$/.test(attrs[a][1].trim().toLowerCase())) {
+                continue;
+            }
+            if (al === "style" && attrs[a][1].toLowerCase().indexOf("url(") >= 0) {
+                continue;
+            }
+            out += " " + attrs[a][0] + (attrs[a][2] ? "=\"" + esc(attrs[a][1]) + "\"" : "");
+        }
+        out += selfClose ? "/>" : ">";
+        i = after;
+    }
+    return out;
+}
+function salamWsCss(s) {
+    return salamWsHtml(String(s).replace(/[;{}<>\r\n]/g, ""));
+}
+function salamWsCur(i) {
+    var s = __salam_cur[i];
+    return s === undefined ? 0 : s;
+}
+function salamWsSlot(i, key) {
+    var k = key === undefined || key === null ? "" : String(key);
+    if (__salam_pfx_i !== i || __salam_pfx_r !== __salam_rendering) {
+        __salam_pfx_i = i;
+        __salam_pfx_r = __salam_rendering;
+        __salam_pfx = (__salam_rendering || "root") + "/" + i + "/";
+    }
+    var fk = __salam_pfx + k;
+    if (__salam_seen.has(fk)) {
+        var dup = 2;
+        while (__salam_seen.has(fk + "#" + dup)) {
+            dup++;
+        }
+        fk = fk + "#" + dup;
+    }
+    var e = __salam_slots.get(fk);
+    __salam_seen.set(fk, 1);
+    __salam_seen_n++;
+    __salam_wasfresh = !e;
+    if (!e) {
+        var fl = __salam_free[i] || (__salam_free[i] = []);
+        if (fl.length) {
+            e = { i: i, s: fl.pop() };
+        } else {
+            e = { i: i, s: __salam_next[i] || 0 };
+            __salam_next[i] = e.s + 1;
+        }
+        __salam_slots.set(fk, e);
+        var rk = __salam_rendering || "root";
+        __salam_scnt[rk] = (__salam_scnt[rk] || 0) + 1;
+    }
+    __salam_cur[i] = e.s;
+    if (__salam_wasfresh && __salam_hk_n) {
+        __salam_hk_new(i, e.s);
+    }
+}
+function salamWsFresh() {
+    return __salam_wasfresh;
+}
+function salamWsMemo(i, key) {
+    var r = __salam_rendering || "root", t = __salam_tab, k = key, e, d, fl;
+    if (t === null || __salam_tab_r !== r || __salam_tab_i !== i) {
+        var byInst = __salam_tabs[r] || (__salam_tabs[r] = {});
+        t = byInst[i] || (byInst[i] = { m: new Map(), i: i, g: -1, seen: 0, old: [], cur: [], at: 0 });
+        __salam_tab = t;
+        __salam_tab_r = r;
+        __salam_tab_i = i;
+    }
+    if (t.g !== __salam_gen) {
+        t.g = __salam_gen;
+        t.seen = 0;
+        d = t.old;
+        t.old = t.cur;
+        t.cur = d;
+        d.length = 0;
+        t.at = 0;
+    }
+    e = t.old[t.at];
+    if (e !== undefined && e.k === k) {
+        t.at++;
+    } else if ((e = t.old[t.at + 1]) !== undefined && e.k === k) {
+        t.at += 2;
+    } else {
+        e = t.m.get(k);
+        if (e !== undefined) {
+            t.at = e.p + 1;
+        }
+    }
+    if (e !== undefined && e.g === __salam_gen) {
+        d = 2;
+        while ((e = t.m.get(k + "\u0000" + d)) !== undefined && e.g === __salam_gen) {
+            d++;
+        }
+        k = k + "\u0000" + d;
+    }
+    var made = e === undefined;
+    if (e === undefined) {
+        fl = __salam_free[i] || (__salam_free[i] = []);
+        e = { s: 0, a: [], h: undefined, g: 0, k: k, p: -1 };
+        if (fl.length) {
+            e.s = fl.pop();
+        } else {
+            e.s = __salam_next[i] || 0;
+            __salam_next[i] = e.s + 1;
+        }
+        t.m.set(k, e);
+    }
+    e.g = __salam_gen;
+    e.p = t.seen;
+    t.cur[t.seen] = e;
+    t.seen++;
+    __salam_cur[i] = e.s;
+    if (made && __salam_hk_n) {
+        __salam_hk_new(i, e.s);
+    }
+    __salam_ent = e;
+    __salam_argi = 0;
+    __salam_miss = e.h === undefined;
+}
+function salamWsArgS(v) {
+    var a = __salam_ent.a, n = __salam_argi++;
+    if (a[n] !== v) {
+        a[n] = v;
+        __salam_miss = true;
+    }
+}
+var salamWsArgB = salamWsArgS;
+function salamWsSame() {
+    if (__salam_miss) {
+        __salam_ent.h = undefined;
+        return false;
+    }
+    __salam_got = __salam_ent.h;
+    return true;
+}
+function salamWsSave(h) {
+    __salam_ent.h = h;
+}
+function __salam_sweep(r) {
+    var byInst = __salam_tabs[r], i, t, fl;
+    if (!byInst) {
+        return;
+    }
+    for (i in byInst) {
+        t = byInst[i];
+        if (t.g === __salam_gen && t.seen === t.m.size) {
+            continue;
+        }
+        fl = __salam_free[t.i] || (__salam_free[t.i] = []);
+        if (t.g !== __salam_gen) {
+            t.cur.length = 0;
+        }
+        t.m.forEach(function (e, k) {
+            if (t.g !== __salam_gen || e.g !== __salam_gen) {
+                if (__salam_hk_n) {
+                    __salam_unhook(t.i, e.s);
+                }
+                fl.push(e.s);
+                __salam_bound.delete(t.i + ":" + e.s);
+                t.m.delete(k);
+            }
+        });
+    }
+}
+function __salam_untab(r) {
+    var byInst = __salam_tabs[r], i, t, fl;
+    if (!byInst) {
+        return;
+    }
+    for (i in byInst) {
+        t = byInst[i];
+        fl = __salam_free[t.i] || (__salam_free[t.i] = []);
+        t.m.forEach(function (e) {
+            if (__salam_hk_n) {
+                __salam_unhook(t.i, e.s);
+            }
+            fl.push(e.s);
+            __salam_bound.delete(t.i + ":" + e.s);
+        });
+    }
+    delete __salam_tabs[r];
+    __salam_tab = null;
+}
+function __salam_drop(prefix, keep) {
+    var gone = [];
+    __salam_slots.forEach(function (e, fk) {
+        if (fk.indexOf(prefix) === 0 && !(keep && keep.has(fk))) {
+            gone.push(fk);
+        }
+    });
+    for (var g = 0; g < gone.length; g++) {
+        var fk = gone[g], e = __salam_slots.get(fk), dk = fk.slice(0, fk.indexOf("/"));
+        if (__salam_hk_n) {
+            __salam_unhook(e.i, e.s);
+        }
+        (__salam_free[e.i] || (__salam_free[e.i] = [])).push(e.s);
+        __salam_bound.delete(e.i + ":" + e.s);
+        __salam_slots.delete(fk);
+        if (__salam_scnt[dk]) {
+            __salam_scnt[dk]--;
+        }
+    }
+}
+function __salam_release(j) {
+    __salam_drop(j + "/", null);
+    __salam_untab(String(j));
+    delete __salam_last[j];
+    delete __salam_rows[j];
+    delete __salam_marks[j];
+    delete __salam_cur[j];
+    __salam_bound.delete(j + ":0");
+    if (__salam_hk_n) {
+        __salam_unhook(j, 0);
+    }
+}
+function __salam_cleanup(n) {
+    // lifecycle:unmount/cleanup placeholder for removed DOM regions keyed by salam markers.
+    if (!n) {
+        return;
+    }
+    if (n.nodeType === 8) {
+        var m = /^salam:(\d+)$/.exec(n.data);
+        if (m) {
+            if (window.__salam_lifecycle && typeof window.__salam_lifecycle.unmount === "function") {
+                try { window.__salam_lifecycle.unmount(+m[1], n); } catch (x) {}
+            }
+            if (window.__salam_lifecycle && typeof window.__salam_lifecycle.cleanup === "function") {
+                try { window.__salam_lifecycle.cleanup(+m[1], n); } catch (x2) {}
+            }
+            __salam_release(m[1]);
+        }
+        return;
+    }
+    if (n.nodeType !== 1) {
+        return;
+    }
+    var w = document.createTreeWalker(n, NodeFilter.SHOW_COMMENT), c, m2;
+    while ((c = w.nextNode())) {
+        m2 = /^salam:(\d+)$/.exec(c.data);
+        if (m2) {
+            __salam_release(m2[1]);
+        }
+    }
+}
+window.salamWsAt = function (i, s) {
+    __salam_cur[i] = s;
+};
+window.__salam_bind = function (f) {
+    var at = Object.assign({}, __salam_cur);
+    return function () {
+        var old = {}, k;
+        for (k in at) {
+            old[k] = __salam_cur[k];
+            __salam_cur[k] = at[k];
+        }
+        try {
+            return f.apply(this, arguments);
+        } finally {
+            for (k in at) {
+                __salam_cur[k] = old[k];
+            }
+        }
+    };
+};
+function salamWsTouch(i) {
+    if (!__salam_dirty) {
+        return;
+    }
+    if (__salam_dirty.indexOf(i) < 0) {
+        __salam_dirty.push(i);
+        var also = __salam_follow[i], f;
+        if (also) {
+            for (f = 0; f < also.length; f++) {
+                salamWsTouch(also[f]);
+            }
+        }
+    }
+    if (!__salam_queued) {
+        __salam_queued = true;
+        if (typeof queueMicrotask === "function") {
+            queueMicrotask(__salam_flush);
+        } else {
+            Promise.resolve().then(__salam_flush);
+        }
+    }
+}
+function __salam_find(i) {
+    var c = __salam_marks[i];
+    if (c && c.parentNode) {
+        return c;
+    }
+    if (typeof document === "undefined" || !document.body) {
+        return null;
+    }
+    var w = document.createTreeWalker(document.body, NodeFilter.SHOW_COMMENT), n, m;
+    while ((n = w.nextNode())) {
+        m = /^salam:(\d+)$/.exec(n.data);
+        if (m) {
+            __salam_marks[m[1]] = n;
+        }
+    }
+    c = __salam_marks[i];
+    return c && c.parentNode ? c : null;
+}
+function __salam_end(start) {
+    var n = start ? start.nextSibling : null, d = start ? "/" + start.data : "", c = start ? start.__salam_e : null;
+    if (c && c.parentNode === start.parentNode && c.data === d) {
+        return c;
+    }
+    while (n && !(n.nodeType === 8 && n.data === d)) {
+        n = n.nextSibling;
+    }
+    if (n) {
+        start.__salam_e = n;
+    }
+    return n;
+}
+function __salam_key(n) {
+    if (n.nodeType !== 1) {
+        return null;
+    }
+    var k = n.getAttribute("data-key");
+    if (k !== null) {
+        return k;
+    }
+    k = n.getAttribute("key");
+    if (k !== null) {
+        return k;
+    }
+    return n.id ? "#" + n.id : null;
+}
+function __salam_rid(n) {
+    if (n.nodeType !== 8) {
+        return null;
+    }
+    var d = n.data;
+    if (d.length < 7 || d.charCodeAt(0) !== 115 || d.slice(0, 6) !== "salam:") {
+        return null;
+    }
+    var r = d.slice(6);
+    return /^\d+$/.test(r) ? r : null;
+}
+function __salam_scan(n, fresh) {
+    if (n.nodeType === 8) {
+        var r0 = __salam_rid(n);
+        if (r0 !== null) {
+            fresh.push(+r0);
+        }
+        return;
+    }
+    if (n.nodeType !== 1 || !__salam_marked || !n.firstChild) {
+        return;
+    }
+    var w = document.createTreeWalker(n, NodeFilter.SHOW_COMMENT), c, r;
+    while ((c = w.nextNode())) {
+        r = __salam_rid(c);
+        if (r !== null) {
+            fresh.push(+r);
+        }
+    }
+}
+function __salam_hold(el) {
+    var x = el.querySelectorAll("option[selected]"), d = x.length ? x[x.length - 1] : el.size > 1 ? null : Array.prototype.find.call(el.options, function (y) {
+        return !y.matches(":disabled");
+    });
+    if (d ? el.value !== d.value : el.selectedIndex >= 0) {
+        el.__salam_held = true;
+    }
+}
+function __salam_declared(root) {
+    var x = root.querySelectorAll("details,dialog"), i;
+    for (i = 0; i < x.length; i++) {
+        x[i].__salam_open = x[i].hasAttribute("open");
+    }
+}
+function __salam_patch(o, n, fresh) {
+    if (o.nodeType !== n.nodeType) {
+        return;
+    }
+    if (o.nodeType !== 1) {
+        if (o.data !== n.data) {
+            o.data = n.data;
+        }
+        return;
+    }
+    if (o.nodeName !== n.nodeName) {
+        return;
+    }
+    var nm0 = o.nodeName, form = nm0 === "INPUT" || nm0 === "OPTION" || nm0 === "SELECT" || nm0 === "TEXTAREA" || nm0 === "BUTTON" || nm0 === "FIELDSET" || nm0 === "OPTGROUP";
+    var opens = nm0 === "DETAILS" || nm0 === "DIALOG", openKept = false;
+    if (opens) {
+        var dec = n.hasAttribute("open"), was = o.__salam_open === undefined ? dec : o.__salam_open;
+        openKept = was === dec;
+        o.__salam_open = dec;
+        if (!openKept && !dec && nm0 === "DIALOG" && o.open) {
+            o.close();
+        }
+    }
+    if (!opens && nm0 !== "INPUT" && nm0 !== "OPTION" && nm0 !== "SELECT" && nm0 !== "TEXTAREA" && o.isEqualNode(n) && !(n.firstElementChild && n.querySelector("input,option,select,textarea,details,dialog"))) {
+        return;
+    }
+    var oa = o.attributes, na = n.attributes, k, nm, val, same = oa.length === na.length;
+    if (same && !form) {
+        for (k = 0; k < na.length; k++) {
+            if (oa[k].name !== na[k].name) {
+                same = false;
+                break;
+            }
+        }
+        if (same) {
+            for (k = 0; k < na.length; k++) {
+                val = na[k].value;
+                if (oa[k].value !== val) {
+                    oa[k].value = val;
+                }
+            }
+        }
+    }
+    if (!same || form) {
+        var count = 0, cur = "";
+        if (nm0 === "SELECT") {
+            __salam_hold(o);
+            count = o.options.length;
+            cur = o.value;
+        }
+        for (k = oa.length - 1; k >= 0; k--) {
+            nm = oa[k].name;
+            if (!n.hasAttribute(nm) && !(openKept && nm === "open")) {
+                o.removeAttribute(nm);
+                if (nm === "checked") {
+                    o.checked = false;
+                } else if (nm === "selected") {
+                    o.selected = false;
+                } else if (nm === "disabled") {
+                    o.disabled = false;
+                } else if (nm === "value" && "value" in o && o.nodeName !== "BUTTON" && o.nodeName !== "SELECT" && o.nodeName !== "TEXTAREA") {
+                    o.value = "";
+                }
+            }
+        }
+        for (k = 0; k < na.length; k++) {
+            nm = na[k].name;
+            val = na[k].value;
+            if (openKept && nm === "open") {
+                continue;
+            }
+            var moved = o.getAttribute(nm) !== val;
+            if (moved) {
+                o.setAttribute(nm, val);
+            }
+            if (nm === "checked") {
+                if (moved) {
+                    o.checked = true;
+                }
+            } else if (nm === "selected") {
+                if (moved) {
+                    o.selected = true;
+                }
+            } else if (nm === "disabled") {
+                o.disabled = true;
+            } else if (nm === "value" && "value" in o && o.nodeName !== "BUTTON" && o.nodeName !== "SELECT" && o.nodeName !== "TEXTAREA") {
+                if (moved && o.value !== val) {
+                    o.value = val;
+                }
+            }
+        }
+        if (form) {
+            if (!n.hasAttribute("disabled") && "disabled" in o) {
+                o.disabled = false;
+            }
+        }
+        if (o.nodeName === "TEXTAREA") {
+            var nv = n.value, redeclared = o.defaultValue !== n.defaultValue;
+            __salam_kids(o, o.firstChild, null, Array.prototype.slice.call(n.childNodes), fresh);
+            if (redeclared && o.value !== nv) {
+                o.value = nv;
+            }
+            return;
+        }
+        if (o.nodeName === "SELECT") {
+            var sv = n.value;
+            __salam_kids(o, o.firstChild, null, Array.prototype.slice.call(n.childNodes), fresh);
+            if (o.multiple) {
+                return;
+            }
+            var keep = o.__salam_held && o.options.length === count && (cur === "" || Array.prototype.some.call(o.options, function (x) {
+                return x.value === cur;
+            }));
+            o.__salam_held = keep;
+            if (!keep) {
+                o.__salam_loose = undefined;
+            }
+            var want = keep ? cur : sv;
+            if (o.value !== want) {
+                o.value = want;
+            }
+            return;
+        }
+    }
+    if (o.firstChild || n.firstChild) {
+        __salam_kids(o, o.firstChild, null, Array.prototype.slice.call(n.childNodes), fresh);
+    }
+}
+function salamWsRowIn() {
+    __salam_rowdep++;
+}
+function salamWsRowOut(h) {
+    __salam_rowdep--;
+    if (__salam_rowbuf && __salam_rowdep === 0) {
+        __salam_rowbuf.push(h);
+        return "\u0003";
+    }
+    return "\u0001" + h + "\u0004";
+}
+function salamWsMk(v) {
+    return v.length + ":" + v;
+}
+function salamWsHit(n, c, k) {
+    var m = __salam_mm[n], h;
+    if (!m) {
+        m = __salam_mm[n] = { c: new Map(), p: new Map(), g: __salam_gen, a: [] };
+    }
+    if (c >= 0) {
+        h = m.a[c];
+        if (h !== undefined && h.k === k) {
+            __salam_got = h.h;
+            return true;
+        }
+        return false;
+    }
+    if (m.g !== __salam_gen) {
+        m.p = m.c;
+        m.c = new Map();
+        m.g = __salam_gen;
+    }
+    h = m.c.get(k);
+    if (h === undefined) {
+        h = m.p.get(k);
+        if (h === undefined) {
+            return false;
+        }
+        m.c.set(k, h);
+    }
+    __salam_got = h;
+    return true;
+}
+function salamWsGot() {
+    var h = __salam_got;
+    __salam_got = "";
+    return h;
+}
+function salamWsPut(n, c, k, h) {
+    var m = __salam_mm[n];
+    if (m && c >= 0) {
+        m.a[c] = { k: k, h: h };
+    } else if (m) {
+        m.c.set(k, h);
+    }
+}
+function __salam_rows_make(i, html, rows) {
+    var segs = html.split("\u0003"), pr = __salam_rf[i], keys = new Array(rows.length), j, r, k, d = 0, o;
+    if (segs.length !== rows.length + 1 || html.indexOf("<!--salam:") >= 0) {
+        return null;
+    }
+    for (j = 0; j < rows.length; j++) {
+        r = rows[j];
+        if (pr) {
+            o = j + d;
+            if (pr.rows[o] !== r) {
+                if (pr.rows[o + 1] === r) {
+                    o++;
+                } else if (o > 0 && pr.rows[o - 1] === r) {
+                    o--;
+                }
+            }
+            if (pr.rows[o] === r) {
+                d = o - j;
+                keys[j] = pr.keys[o];
+                continue;
+            }
+        }
+        if (r.indexOf("<!--salam:") >= 0) {
+            return null;
+        }
+        k = __salam_row_key(r);
+        if (k === null) {
+            return null;
+        }
+        keys[j] = k;
+    }
+    return { segs: segs, keys: keys, rows: rows, els: null };
+}
+function __salam_rows_join(html, rows) {
+    var segs = html.split("\u0003"), out = segs[0], j;
+    for (j = 0; j < rows.length; j++) {
+        out += "\u0001" + rows[j] + "\u0004" + (j + 1 < segs.length ? segs[j + 1] : "");
+    }
+    return out;
+}
+function salamWsRow(open) {
+    return open ? "\u0001" : "\u0004";
+}
+function __salam_row_ok(r) {
+    var v = __salam_okc.get(r);
+    if (v === undefined) {
+        v = !__salam_forms(r) && __salam_one_root(r.indexOf("\u0001") >= 0 ? r.replace(/[\u0001\u0004]/g, "") : r);
+        if (__salam_okc.size > 400000) {
+            __salam_okc.clear();
+        }
+        __salam_okc.set(r, v);
+    }
+    return v;
+}
+function __salam_one_root(r) {
+    var n = r.length, i = 0, depth = 0, roots = 0, c, j, name, close;
+    while (i < n) {
+        c = r.charCodeAt(i);
+        if (c !== 60) {
+            if (depth === 0 && c > 32) {
+                return false;
+            }
+            i++;
+            continue;
+        }
+        if (r.startsWith("<!--", i)) {
+            j = r.indexOf("-->", i + 4);
+            if (j < 0) {
+                return false;
+            }
+            if (depth === 0) {
+                return false;
+            }
+            i = j + 3;
+            continue;
+        }
+        j = r.indexOf(">", i);
+        if (j < 0) {
+            return false;
+        }
+        close = r.charCodeAt(i + 1) === 47;
+        name = r.slice(close ? i + 2 : i + 1, j).split(/[\s/>]/)[0].toUpperCase();
+        if (close) {
+            depth--;
+        } else if (!/^(AREA|BASE|BR|COL|EMBED|HR|IMG|INPUT|LINK|META|SOURCE|TRACK|WBR)$/.test(name) && r.charCodeAt(j - 1) !== 47) {
+            if (depth === 0) {
+                roots++;
+            }
+            depth++;
+        } else if (depth === 0) {
+            roots++;
+        }
+        if (name === "SCRIPT" || name === "STYLE" || name === "TEXTAREA") {
+            return false;
+        }
+        i = j + 1;
+    }
+    return depth === 0 && roots === 1;
+}
+function __salam_row_key(r) {
+    var gt = r.indexOf(">"), dk = r.indexOf(" data-key=\""), sp, q;
+    if (r.charCodeAt(0) === 60 && gt > 0 && dk > 0 && dk < gt) {
+        sp = r.indexOf(" ");
+        q = r.indexOf("\"", dk + 11);
+        if (sp > 1 && q > 0 && q < gt && /^[a-zA-Z][\w-]*$/.test(r.slice(1, sp))) {
+            return r.slice(1, sp).toUpperCase() + "\u0001" + r.slice(dk + 11, q);
+        }
+    }
+    var m = /^<([a-zA-Z][\w-]*)[^>]*?\sdata-key="([^"]*)"/.exec(r);
+    return m ? m[1].toUpperCase() + "\u0001" + m[2] : null;
+}
+function __salam_rows_prep(i, html) {
+    var prev = __salam_prev_rows(i), next = {}, out = "", n = html.length, p = 0, depth = 0, start = 0, c, row, k, stored;
+    var n1 = html.indexOf("\u0001"), n4 = html.indexOf("\u0004"), q;
+    while (n1 >= 0 || n4 >= 0) {
+        if (n4 < 0 || (n1 >= 0 && n1 < n4)) {
+            q = n1;
+            n1 = html.indexOf("\u0001", q + 1);
+            c = 1;
+        } else {
+            q = n4;
+            n4 = html.indexOf("\u0004", q + 1);
+            c = 4;
+        }
+        if (c === 1) {
+            if (depth === 0) {
+                out += html.slice(p, q);
+                start = q + 1;
+            }
+            depth++;
+        } else if (c === 4) {
+            depth--;
+            if (depth < 0) {
+                break;
+            }
+            if (depth === 0) {
+                row = html.slice(start, q);
+                k = __salam_row_key(row);
+                stored = k !== null ? prev && prev[k] : undefined;
+                if (k !== null && stored !== undefined && stored === row && __salam_row_ok(row)) {
+                    next[k] = row;
+                    out += "<!--salam-k:" + __salam_keep.length + "-->";
+                    __salam_keep.push({ k: k, h: row });
+                    __salam_keeping = true;
+                } else {
+                    if (k !== null) {
+                        next[k] = row;
+                    }
+                    out += row.replace(/[\u0001\u0004]/g, "");
+                }
+                p = q + 1;
+            }
+        }
+    }
+    if (depth !== 0) {
+        delete __salam_rows[i];
+        __salam_keep = [];
+        __salam_keeping = false;
+        return html.replace(/[\u0001\u0004]/g, "");
+    }
+    out += html.slice(p);
+    __salam_rows[i] = next;
+    return out;
+}
+function __salam_keep_of(n) {
+    if (n.nodeType !== 8) {
+        return null;
+    }
+    var d = n.data;
+    return d.length > 8 && d.slice(0, 8) === "salam-k:" ? __salam_keep[+d.slice(8)] : null;
+}
+function __salam_unkeep(n) {
+    var kp = __salam_keep_of(n);
+    if (kp) {
+        var t = document.createElement("template");
+        t.innerHTML = kp.h.replace(/[\u0001\u0004]/g, "");
+        __salam_declared(t.content);
+        var f = t.content.firstChild;
+        n.parentNode ? n.parentNode.replaceChild(t.content, n) : null;
+        return f;
+    }
+    if (n.nodeType !== 1 || !n.firstChild) {
+        return n;
+    }
+    var w = document.createTreeWalker(n, NodeFilter.SHOW_COMMENT), c, list = [];
+    while ((c = w.nextNode())) {
+        if (__salam_keep_of(c)) {
+            list.push(c);
+        }
+    }
+    for (var x = 0; x < list.length; x++) {
+        __salam_unkeep(list[x]);
+    }
+    return n;
+}
+function __salam_forms(h) {
+    return /<(input|textarea|select)\b/i.test(h);
+}
+function __salam_row_els(s, e, keys) {
+    var out = [], n = s.nextSibling, list, j, el, last;
+    while (n && n !== e) {
+        if (n.nodeType === 1) {
+            if (n.hasAttribute("data-key")) {
+                out.push(n);
+            } else {
+                list = n.querySelectorAll("[data-key]");
+                last = null;
+                for (j = 0; j < list.length; j++) {
+                    el = list[j];
+                    if (last && last.contains(el)) {
+                        continue;
+                    }
+                    out.push(el);
+                    last = el;
+                }
+            }
+        }
+        n = n.nextSibling;
+    }
+    if (out.length !== keys.length) {
+        return null;
+    }
+    for (j = 0; j < out.length; j++) {
+        if (out[j].nodeName + "\u0001" + out[j].getAttribute("data-key") !== keys[j]) {
+            return null;
+        }
+    }
+    return out;
+}
+function __salam_rows_fast(i, nw, s, e, fresh) {
+    var pr = __salam_rf[i], j, t, f, r;
+    __salam_rf[i] = nw;
+    if (!pr) {
+        return false;
+    }
+    if (pr.keys.length !== nw.keys.length) {
+        return __salam_rows_moved(i, pr, nw, s, e, fresh);
+    }
+    for (j = 0; j < nw.keys.length; j++) {
+        if (pr.keys[j] !== nw.keys[j] || pr.segs[j] !== nw.segs[j]) {
+            return __salam_rows_moved(i, pr, nw, s, e, fresh);
+        }
+    }
+    if (pr.segs[j] !== nw.segs[j]) {
+        return false;
+    }
+    var els = pr.els || __salam_row_els(s, e, pr.keys), ch = [], made = [];
+    if (!els) {
+        return false;
+    }
+    var buf = "", spotted = [];
+    for (j = 0; j < nw.rows.length; j++) {
+        if (nw.rows[j] === pr.rows[j]) {
+            continue;
+        }
+        if (!els[j].isConnected) {
+            return false;
+        }
+        if (__salam_spot(els[j], pr.rows[j], nw.rows[j])) {
+            spotted.push(j);
+            continue;
+        }
+        ch.push(j);
+        buf += nw.rows[j];
+    }
+    if (ch.length > 0) {
+        t = document.createElement("template");
+        t.innerHTML = buf.replace(/[\u0001\u0004]/g, "");
+        __salam_declared(t.content);
+        f = t.content.firstChild;
+        for (j = 0; j < ch.length; j++) {
+            if (!f || f.nodeType !== 1 || f.nodeName !== els[ch[j]].nodeName) {
+                return false;
+            }
+            made.push(f);
+            f = f.nextSibling;
+        }
+        if (f) {
+            return false;
+        }
+    }
+    for (j = 0; j < ch.length; j++) {
+        __salam_patch(els[ch[j]], made[j], fresh);
+    }
+    nw.els = els;
+    __salam_rows[i] = nw;
+    return true;
+}
+function __salam_pairs(cur, stop, list) {
+    var x = cur, q = 0, y, a, b;
+    while (x && x !== stop) {
+        if (q >= list.length) {
+            return false;
+        }
+        y = list[q];
+        if (x.nodeType !== y.nodeType || x.nodeName !== y.nodeName || x.nodeType === 8) {
+            return false;
+        }
+        if (x.nodeType === 1) {
+            a = x.getAttribute("data-key");
+            b = y.getAttribute("data-key");
+            if (a !== b) {
+                return false;
+            }
+        }
+        x = x.nextSibling;
+        q++;
+    }
+    return q === list.length;
+}
+function __salam_prev_rows(i) {
+    var p = __salam_rows[i], m, j;
+    if (!p || p.keys === undefined) {
+        return p || null;
+    }
+    m = {};
+    for (j = 0; j < p.keys.length; j++) {
+        m[p.keys[j]] = p.rows[j];
+    }
+    __salam_rows[i] = m;
+    return m;
+}
+function __salam_rows_build(i, nw) {
+    var parts = nw.segs, prev = __salam_prev_rows(i), next = {}, out = parts[0], j, row, k;
+    for (j = 0; j < nw.rows.length; j++) {
+        row = nw.rows[j];
+        k = nw.keys[j];
+        if (prev && prev[k] === row && __salam_row_ok(row)) {
+            next[k] = row;
+            out += "<!--salam-k:" + __salam_keep.length + "-->";
+            __salam_keep.push({ k: k, h: row });
+            __salam_keeping = true;
+        } else {
+            next[k] = row;
+            out += row.indexOf("\u0001") >= 0 ? row.replace(/[\u0001\u0004]/g, "") : row;
+        }
+        out += parts[j + 1];
+    }
+    __salam_rows[i] = next;
+    return out;
+}
+function __salam_rows_moved(i, pr, nw, s, e, fresh) {
+    var n0 = pr.keys.length, n1 = nw.keys.length, j, k, oi, el, t, f, buf = "", need = [], keep, before;
+    if (n0 === 0 || n1 === 0 || pr.segs[0] !== nw.segs[0] || pr.segs[n0] !== nw.segs[n1]) {
+        return false;
+    }
+    for (j = 1; j < n0; j++) {
+        if (pr.segs[j] !== "") {
+            return false;
+        }
+    }
+    for (j = 1; j < n1; j++) {
+        if (nw.segs[j] !== "") {
+            return false;
+        }
+    }
+    var els = pr.els, p;
+    if (!els) {
+        els = __salam_row_els(s, e, pr.keys);
+        if (!els) {
+            return false;
+        }
+        p = els[0].parentNode;
+        for (j = 0; j < n0; j++) {
+            if (els[j].parentNode !== p || (j > 0 && els[j - 1].nextSibling !== els[j])) {
+                return false;
+            }
+        }
+    }
+    p = els[0].parentNode;
+    if (!p) {
+        return false;
+    }
+    var lim = n0 < n1 ? n0 : n1, a = 0, b = 0;
+    while (a < lim && pr.keys[a] === nw.keys[a]) {
+        a++;
+    }
+    while (b < lim - a && pr.keys[n0 - 1 - b] === nw.keys[n1 - 1 - b]) {
+        b++;
+    }
+    var src = new Int32Array(n1), used = new Uint8Array(n0), om = new Map();
+    for (j = a; j < n0 - b; j++) {
+        if (om.has(pr.keys[j])) {
+            return false;
+        }
+        om.set(pr.keys[j], j);
+    }
+    for (j = 0; j < a; j++) {
+        src[j] = j;
+        used[j] = 1;
+    }
+    for (j = n1 - b; j < n1; j++) {
+        src[j] = j + n0 - n1;
+        used[j + n0 - n1] = 1;
+    }
+    for (j = a; j < n1 - b; j++) {
+        oi = om.get(nw.keys[j]);
+        if (oi === undefined) {
+            src[j] = -1;
+            continue;
+        }
+        if (oi < a || oi >= n0 - b || used[oi]) {
+            return false;
+        }
+        src[j] = oi;
+        used[oi] = 1;
+    }
+    for (j = 0; j < n1; j++) {
+        oi = src[j];
+        if (oi < 0 || (pr.rows[oi] !== nw.rows[j] && !__salam_spot(els[oi], pr.rows[oi], nw.rows[j]))) {
+            need.push(j);
+            buf += nw.rows[j];
+        }
+    }
+    var made = new Array(n1);
+    if (need.length > 0) {
+        t = document.createElement("template");
+        t.innerHTML = buf.replace(/[\u0001\u0004]/g, "");
+        __salam_declared(t.content);
+        f = t.content.firstChild;
+        for (j = 0; j < need.length; j++) {
+            oi = src[need[j]];
+            if (!f || f.nodeType !== 1 || (oi >= 0 && f.nodeName !== els[oi].nodeName)) {
+                return false;
+            }
+            made[need[j]] = f;
+            f = f.nextSibling;
+        }
+        if (f) {
+            return false;
+        }
+    }
+    var anchor = els[n0 - 1].nextSibling, out = new Array(n1);
+    for (j = a; j < n0 - b; j++) {
+        if (!used[j]) {
+            __salam_cleanup(els[j]);
+            p.removeChild(els[j]);
+        }
+    }
+    for (j = 0; j < n1; j++) {
+        oi = src[j];
+        if (oi >= 0) {
+            out[j] = els[oi];
+            if (made[j]) {
+                __salam_patch(els[oi], made[j], fresh);
+            }
+        } else {
+            out[j] = made[j];
+        }
+    }
+    if (n1 - b > a) {
+        keep = __salam_lis(src.subarray(a, n1 - b));
+        before = b > 0 ? els[n0 - b] : anchor;
+        for (j = n1 - b - 1; j >= a; j--) {
+            el = out[j];
+            if (src[j] < 0 || !keep[j - a]) {
+                p.insertBefore(el, before);
+            }
+            before = el;
+        }
+    }
+    nw.els = out;
+    __salam_rows[i] = nw;
+    return true;
+}
+function __salam_tag_at(root, k) {
+    var c = 0, voids = /^(AREA|BASE|BR|COL|EMBED|HR|IMG|INPUT|LINK|META|SOURCE|TRACK|WBR)$/;
+    var walk = function (el) {
+        var x, r;
+        c++;
+        if (c === k) {
+            return { el: el, open: true };
+        }
+        if (voids.test(el.nodeName)) {
+            return null;
+        }
+        for (x = el.firstChild; x; x = x.nextSibling) {
+            if (x.nodeType === 1) {
+                r = walk(x);
+                if (r) {
+                    return r;
+                }
+            } else if (x.nodeType !== 3) {
+                c = -1e9;
+                return null;
+            }
+        }
+        c++;
+        if (c === k) {
+            return { el: el, open: false };
+        }
+        return null;
+    };
+    return walk(root);
+}
+function __salam_spot(el, o, n) {
+    var lo = o.length, ln = n.length, p = 0, s = 0, a, b, k, t, nm, hit, x, j, was, now, q;
+    while (p < lo && p < ln && o.charCodeAt(p) === n.charCodeAt(p)) {
+        p++;
+    }
+    while (s < lo - p && s < ln - p && o.charCodeAt(lo - 1 - s) === n.charCodeAt(ln - 1 - s)) {
+        s++;
+    }
+    a = o.lastIndexOf(">", p - 1);
+    q = o.lastIndexOf("<", p - 1);
+    if (a > q) {
+        b = o.indexOf("<", lo - s);
+        if (b < 0 || o.lastIndexOf(">", b - 1) !== a) {
+            return false;
+        }
+        was = o.slice(a + 1, b);
+        now = n.slice(a + 1, b + ln - lo);
+        if (was.indexOf("&") >= 0 || now.indexOf("&") >= 0 || now.indexOf("<") >= 0 || was === "" || now === "") {
+            return false;
+        }
+        k = 0;
+        for (j = o.indexOf("<"); j >= 0 && j <= a; j = o.indexOf("<", j + 1)) {
+            k++;
+        }
+        hit = __salam_tag_at(el, k);
+        if (!hit) {
+            return false;
+        }
+        x = hit.open ? hit.el.firstChild : hit.el.nextSibling;
+        if (!x || x.nodeType !== 3 || x.data !== was || x.parentNode.nodeName === "TEXTAREA" || (x.nextSibling && x.nextSibling.nodeType === 3)) {
+            return false;
+        }
+        x.data = now;
+        return true;
+    }
+    if (q < 0) {
+        return false;
+    }
+    a = o.lastIndexOf("\"", p - 1);
+    b = o.indexOf("\"", lo - s);
+    if (a <= q || b < 0 || o.lastIndexOf("\"", b - 1) !== a || o.indexOf(">", q) < b) {
+        return false;
+    }
+    t = o.slice(q, a);
+    nm = /\s([^\s"'=<>\/]+)=$/.exec(t);
+    if (!nm || /^on/i.test(nm[1]) || nm[1] === "value" || nm[1] === "checked" || nm[1] === "selected") {
+        return false;
+    }
+    was = o.slice(a + 1, b);
+    now = n.slice(a + 1, b + ln - lo);
+    if (was.indexOf("&") >= 0 || now.indexOf("&") >= 0 || now.indexOf("\"") >= 0 || now.indexOf("<") >= 0) {
+        return false;
+    }
+    k = 0;
+    for (j = o.indexOf("<"); j >= 0 && j <= q; j = o.indexOf("<", j + 1)) {
+        k++;
+    }
+    hit = __salam_tag_at(el, k);
+    if (!hit || !hit.open || hit.el.getAttribute(nm[1]) !== was) {
+        return false;
+    }
+    hit.el.setAttribute(nm[1], now);
+    return true;
+}
+function __salam_lis(a) {
+    var n = a.length, p = new Int32Array(n), m = [], i, lo, hi, mid, out;
+    for (i = 0; i < n; i++) {
+        if (a[i] < 0) {
+            continue;
+        }
+        if (m.length === 0 || a[m[m.length - 1]] < a[i]) {
+            p[i] = m.length ? m[m.length - 1] : -1;
+            m.push(i);
+            continue;
+        }
+        lo = 0;
+        hi = m.length - 1;
+        while (lo < hi) {
+            mid = (lo + hi) >> 1;
+            if (a[m[mid]] < a[i]) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        p[i] = lo > 0 ? m[lo - 1] : -1;
+        m[lo] = i;
+    }
+    out = new Uint8Array(n);
+    i = m.length ? m[m.length - 1] : -1;
+    while (i >= 0) {
+        out[i] = 1;
+        i = p[i];
+    }
+    return out;
+}
+function __salam_units(first, stop, list) {
+    var u = [], n, i, r, k, last, close;
+    if (list) {
+        for (i = 0; i < list.length; i++) {
+            n = list[i];
+            r = __salam_rid(n);
+            if (r !== null) {
+                close = "/" + n.data;
+                k = i;
+                while (k + 1 < list.length && !(list[k + 1].nodeType === 8 && list[k + 1].data === close)) {
+                    k++;
+                }
+                if (k + 1 < list.length) {
+                    k++;
+                }
+                u.push({ t: 2, k: "r" + r, a: n, b: list[k], i: i, j: k });
+                i = k;
+                continue;
+            }
+            var kp = __salam_keeping ? __salam_keep_of(n) : null;
+            if (kp) {
+                u.push({ t: 1, k: kp.k, a: n, b: n, i: i, j: i, keep: kp });
+                continue;
+            }
+            k = __salam_key(n);
+            u.push({ t: k === null ? 0 : 1, k: k === null ? null : n.nodeName + "\u0001" + k, a: n, b: n, i: i, j: i });
+        }
+        return u;
+    }
+    n = first;
+    while (n && n !== stop) {
+        r = __salam_rid(n);
+        if (r !== null) {
+            last = __salam_end(n) || n;
+            u.push({ t: 2, k: "r" + r, a: n, b: last });
+            n = last.nextSibling;
+            continue;
+        }
+        k = __salam_key(n);
+        u.push({ t: k === null ? 0 : 1, k: k === null ? null : n.nodeName + "\u0001" + k, a: n, b: n });
+        n = n.nextSibling;
+    }
+    return u;
+}
+function __salam_drop_unit(p, u) {
+    var x = u.a, nx;
+    for (;;) {
+        nx = x.nextSibling;
+        __salam_cleanup(x);
+        p.removeChild(x);
+        if (x === u.b || !nx) {
+            break;
+        }
+        x = nx;
+    }
+}
+function __salam_move_unit(p, u, before) {
+    var x = u.a, nx;
+    for (;;) {
+        nx = x.nextSibling;
+        p.insertBefore(x, before);
+        if (x === u.b || !nx) {
+            break;
+        }
+        x = nx;
+    }
+}
+function __salam_kids(p, cur, stop, list, fresh) {
+    var olds = __salam_units(cur, stop, null), ol = olds.length, nl = list.length, i, j, u, o, n;
+    if (ol === 0) {
+        if (nl === 0) {
+            return;
+        }
+        if (__salam_keeping) {
+            for (i = 0; i < nl; i++) {
+                list[i] = __salam_unkeep(list[i]);
+            }
+        }
+        if (__salam_marked) {
+            for (i = 0; i < nl; i++) {
+                __salam_scan(list[i], fresh);
+            }
+        }
+        if (nl === 1) {
+            p.insertBefore(list[0], stop);
+            return;
+        }
+        var fr = document.createDocumentFragment();
+        for (i = 0; i < nl; i++) {
+            fr.appendChild(list[i]);
+        }
+        p.insertBefore(fr, stop);
+        return;
+    }
+    if (!__salam_keeping && nl === ol && __salam_pairs(cur, stop, list)) {
+        for (i = 0, o = cur; i < nl; i++) {
+            n = o.nextSibling;
+            __salam_patch(o, list[i], fresh);
+            o = n;
+        }
+        return;
+    }
+    var news = __salam_units(null, null, list), ul = news.length;
+    if (ul === 0) {
+        for (i = 0; i < ol; i++) {
+            __salam_drop_unit(p, olds[i]);
+        }
+        return;
+    }
+    var map = null, src = new Int32Array(ul), used = new Uint8Array(ol), uq = 0, moved = false, lastIdx = -1;
+    for (i = 0; i < ol; i++) {
+        if (olds[i].k !== null) {
+            if (!map) {
+                map = new Map();
+            }
+            if (!map.has(olds[i].k)) {
+                map.set(olds[i].k, i);
+            }
+        }
+    }
+    for (i = 0; i < ul; i++) {
+        u = news[i];
+        j = -1;
+        if (u.k !== null) {
+            if (map) {
+                var hit = map.get(u.k);
+                if (hit !== undefined && !used[hit]) {
+                    j = hit;
+                }
+            }
+        } else {
+            while (uq < ol && (olds[uq].k !== null || used[uq])) {
+                uq++;
+            }
+            if (uq < ol) {
+                o = olds[uq];
+                if (o.a.nodeType === u.a.nodeType && o.a.nodeName === u.a.nodeName) {
+                    j = uq;
+                    uq++;
+                }
+            }
+        }
+        src[i] = j;
+        if (j >= 0) {
+            used[j] = 1;
+            if (j < lastIdx) {
+                moved = true;
+            } else {
+                lastIdx = j;
+            }
+        }
+    }
+    for (i = 0; i < ol; i++) {
+        if (!used[i]) {
+            __salam_drop_unit(p, olds[i]);
+        }
+    }
+    var keep = moved ? __salam_lis(src) : null, before = stop;
+    for (i = ul - 1; i >= 0; i--) {
+        u = news[i];
+        j = src[i];
+        if (j < 0) {
+            if (__salam_keeping) {
+                for (var rk = u.i; rk <= u.j; rk++) {
+                    list[rk] = __salam_unkeep(list[rk]);
+                }
+                u.a = list[u.i];
+                u.b = list[u.j];
+            }
+            for (var r = u.i; r <= u.j; r++) {
+                __salam_scan(list[r], fresh);
+            }
+            if (u.a === u.b) {
+                p.insertBefore(u.a, before);
+            } else {
+                for (var r2 = u.i; r2 <= u.j; r2++) {
+                    p.insertBefore(list[r2], before);
+                }
+            }
+            before = u.a;
+            continue;
+        }
+        o = olds[j];
+        if (keep && !keep[i]) {
+            __salam_move_unit(p, o, before);
+        }
+        if (o.t !== 2 && !u.keep) {
+            __salam_patch(o.a, u.a, fresh);
+        }
+        before = o.a;
+    }
+}
+function __salam_render(i, fresh) {
+    if (!__salam_views || typeof __salam_views[i] !== "function") {
+        return;
+    }
+    var s = __salam_find(i), e = s ? __salam_end(s) : null;
+    if (!s || !e || !s.parentNode) {
+        return;
+    }
+    if (!__salam_ready[i]) {
+        __salam_ready[i] = true;
+        if (__salam_inits && typeof __salam_inits[i] === "function") {
+            try {
+                __salam_inits[i]();
+            } catch (x) {
+                if (typeof console !== "undefined" && console.error) {
+                    console.error(x);
+                }
+            }
+        }
+        if (__salam_hk_n) {
+            __salam_hk_new(i, 0);
+        }
+    }
+    var pr = __salam_rendering, ps = __salam_seen, pn = __salam_seen_n, pb = __salam_rowbuf, pd = __salam_rowdep, html = "", rows = null;
+    window.__salam_runs++;
+    if (window.__salam_trace && typeof console !== "undefined" && console.log) {
+        console.log("ui trace: run instance " + i + (pr === "" ? " because state touched" : " because parent ran"));
+    }
+    __salam_rendering = String(i);
+    __salam_seen = new Map();
+    __salam_seen_n = 0;
+    __salam_rowbuf = [];
+    __salam_rowdep = 0;
+    __salam_gen++;
+    __salam_busy++;
+    try {
+        html = String(__salam_views[i]() || "");
+        __salam_sweep(__salam_rendering);
+    } catch (x) {
+        if (typeof console !== "undefined" && console.error) {
+            console.error(x);
+        }
+        html = "";
+    } finally {
+        __salam_busy--;
+        __salam_binding = null;
+        if (__salam_seen_n !== (__salam_scnt[__salam_rendering] || 0)) {
+            __salam_drop(__salam_rendering + "/", __salam_seen);
+        }
+        __salam_rendering = pr;
+        __salam_seen = ps;
+        __salam_seen_n = pn;
+        rows = __salam_rowbuf;
+        __salam_rowbuf = pb;
+        __salam_rowdep = pd;
+    }
+    if (typeof __salam_page === "function" && html.lastIndexOf("<!--salam-lazy:", 0) === 0) {
+        html = __salam_page(i, html, s, e);
+        if (html === null) {
+            return;
+        }
+    }
+    var nw = null;
+    if (rows && rows.length > 0) {
+        nw = __salam_hydrating ? null : __salam_rows_make(i, html, rows);
+        if (nw === null) {
+            html = __salam_rows_join(html, rows);
+        }
+    }
+    if (nw !== null) {
+        __salam_last[i] = undefined;
+        if (__salam_rows_fast(i, nw, s, e, fresh)) {
+            window.__salam_inplace++;
+            return;
+        }
+    } else {
+        var prev = __salam_last[i];
+        if (prev === html && !__salam_hydrating && s.nextSibling !== e) {
+            return;
+        }
+        __salam_last[i] = __salam_forms(html) ? undefined : html;
+        delete __salam_rf[i];
+    }
+    var pm = __salam_marked;
+    __salam_marked = nw === null && html.indexOf("<!--salam:") >= 0;
+    __salam_keep = [];
+    __salam_keeping = false;
+    if (nw !== null) {
+        html = __salam_rows_build(i, nw);
+    } else if (html.indexOf("\u0001") >= 0) {
+        html = __salam_rows_prep(i, html);
+    }
+    var t = document.createElement("template");
+    t.innerHTML = html;
+    __salam_declared(t.content);
+    var made = Array.prototype.slice.call(t.content.childNodes);
+    if (__salam_hydrating) {
+        __salam_check(i, s, e, made);
+    }
+    __salam_kids(s.parentNode, s.nextSibling, e, made, fresh);
+    __salam_keeping = false;
+    __salam_keep = [];
+    __salam_marked = pm;
+}
+function __salam_mount(i) {
+    // lifecycle:mount/update placeholder; __salam_render performs patch/reconcile for region i.
+    if (!__salam_views || typeof __salam_views[i] !== "function") {
+        return;
+    }
+    var fresh = [], guard = 0;
+    var __salam_before = __salam_marks ? __salam_marks[i] : null;
+    __salam_render(i, fresh);
+    if (window.__salam_lifecycle) {
+        var __salam_hook = __salam_before ? "update" : "mount";
+        if (typeof window.__salam_lifecycle[__salam_hook] === "function") {
+            try { window.__salam_lifecycle[__salam_hook](i); } catch (xlh) {}
+        }
+    }
+    while (fresh.length && guard++ < 10000) {
+        var j = fresh.shift();
+        if (j === undefined || j === null) {
+            continue;
+        }
+        __salam_drop(j + "/", null);
+        __salam_untab(String(j));
+        delete __salam_last[j];
+        delete __salam_rows[j];
+        delete __salam_rf[j];
+        delete __salam_ready[j];
+        __salam_render(j, fresh);
+        if (window.__salam_lifecycle && typeof window.__salam_lifecycle.mount === "function") {
+            try { window.__salam_lifecycle.mount(j); } catch (xm) {}
+        }
+    }
+}
+function __salam_flush() {
+    __salam_queued = false;
+    if (typeof document === "undefined") {
+        __salam_dirty = [];
+        return;
+    }
+    var act = document.activeElement, ss = null, se = null, actId = act && act.id ? act.id : "", sx = 0, sy = 0;
+    try {
+        ss = act && act.selectionStart;
+        se = act && act.selectionEnd;
+    } catch (x) {
+        ss = null;
+        se = null;
+    }
+    try {
+        if (act && typeof act.scrollLeft === "number") {
+            sx = act.scrollLeft;
+            sy = act.scrollTop;
+        }
+    } catch (x4) {
+        sx = 0;
+        sy = 0;
+    }
+    var list = (__salam_dirty || []).filter(function (v, idx, a) {
+        return a.indexOf(v) === idx;
+    }).sort(function (a, b) {
+        return a - b;
+    });
+    __salam_dirty = [];
+    for (var k = 0; k < list.length; k++) {
+        try {
+            __salam_mount(list[k]);
+        } catch (x5) {
+            if (typeof console !== "undefined" && console.error) {
+                console.error(x5);
+            }
+        }
+    }
+    var target = act && act.isConnected ? act : (actId && document.getElementById ? document.getElementById(actId) : null);
+    if (target && target !== document.activeElement && target.focus) {
+        try {
+            target.focus({ preventScroll: true });
+        } catch (x3) {
+            try {
+                target.focus();
+            } catch (x6) {
+            }
+        }
+        try {
+            if (typeof target.scrollLeft === "number") {
+                target.scrollLeft = sx;
+                target.scrollTop = sy;
+            }
+        } catch (x7) {
+        }
+        try {
+            if (ss !== null && se !== null && typeof target.setSelectionRange === "function") {
+                target.setSelectionRange(ss, se);
+            }
+        } catch (x2) {
+        }
+    }
+    if (__salam_hk_n) {
+        __salam_hk_tick();
+    }
+    if (typeof __salam_after_flush === "function") {
+        __salam_after_flush();
+    }
+}
+`
+    if g_lo_env_injected:
+        s += `var __salam_env_key = "";
+function __salam_env_q(q) {
+    try {
+        return window.matchMedia(q).matches;
+    } catch (x) {
+        return false;
+    }
+}
+function __salam_env_sync() {
+    var w = window.innerWidth, h = window.innerHeight;
+    envx_dark = __salam_env_q("(prefers-color-scheme: dark)");
+    envx_light = !envx_dark;
+    envx_touch = __salam_env_q("(pointer: coarse)");
+    envx_mouse = !envx_touch;
+    envx_reduced = __salam_env_q("(prefers-reduced-motion: reduce)");
+    envx_contrast = __salam_env_q("(prefers-contrast: more)");
+    envx_rtl = document.documentElement.dir === "rtl" || getComputedStyle(document.documentElement).direction === "rtl";
+    envx_ltr = !envx_rtl;
+    envx_w = w;
+    envx_h = h;
+    envx_compact = w < 600;
+    envx_regular = w >= 600 && w <= 1024;
+    envx_wide = w > 1024;
+    envx_landscape = w >= h;
+    envx_portrait = !envx_landscape;
+    var k = [envx_dark, envx_touch, envx_reduced, envx_contrast, envx_rtl, envx_w, envx_h].join(",");
+    var changed = k !== __salam_env_key;
+    __salam_env_key = k;
+    return changed;
+}
+function __salam_env_update() {
+    if (__salam_env_sync()) {
+        for (var i = 0; i < __salam_views.length; i++) {
+            salamWsTouch(i);
+        }
+    }
+}
+__salam_env_sync();
+window.addEventListener("resize", __salam_env_update);
+try {
+    window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", __salam_env_update);
+    window.matchMedia("(prefers-reduced-motion: reduce)").addEventListener("change", __salam_env_update);
+    window.matchMedia("(pointer: coarse)").addEventListener("change", __salam_env_update);
+    window.matchMedia("(prefers-contrast: more)").addEventListener("change", __salam_env_update);
+} catch (x) {
+}
+`
+    end
+    if str.Len(g_lo_dev_names) > 0:
+        s += ws_dev_snippet()
+        s += "if (window.__salamDevRestore === null) {\n    __salam_hydrating = false;\n}\n"
+    end
+    if g_lo_lazy_count > 0:
+        s += lo_lazy_runtime()
+    end
+    s += `if (typeof document !== "undefined") {
+    __salam_declared(document);
+}
+for (var __salam_i = 0; __salam_i < __salam_views.length; __salam_i++) {
+    __salam_mount(__salam_i);
+}
+if (__salam_hk_n) {
+    __salam_hk_tick();
+}
+window.__salam_base = window.__salam_runs;
+window.__salam_invalidate = function () {
+    for (var i = 0; i < __salam_views.length; i++) {
+        salamWsTouch(i);
+    }
+};
+__salam_hydrating = false;
+__salam_calls = {};
+__salam_call_seen = {};
+`
+    ret s
+end

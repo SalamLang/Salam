@@ -20,7 +20,7 @@ func base_typename(ts: str): str:
     if i == n:
         ret ts
     end
-    ret str.Substr(ts, 0, i)
+    ret co.Share(str.Substr(ts, 0, i))
 end
 
 func ptr_elem_from_typestr(ts: str): int:
@@ -108,7 +108,12 @@ func ptr_load(pa: i64, elem: int, idx: i64): Value:
     end
     if elem == PTR_I128 or elem == PTR_U128:
         pw := pa as i64*
-        ret Value { kind = VAL_INT, ity = elem == PTR_I128 ? ITY_I128 : ITY_U128, i = pw[idx * 2], pa = pw[idx * 2 + 1] }
+        ret Value {
+            kind = VAL_INT,
+            ity = elem == PTR_I128 ? ITY_I128 : ITY_U128,
+            i = pw[idx * 2],
+            pa = pw[idx * 2 + 1]
+        }
     end
     if elem == PTR_F32:
         p8 := pa as f32*
@@ -223,7 +228,11 @@ func ptr_store(pa: i64, elem: int, idx: i64, v: Value):
 end
 
 func is_int_typename(b0: str): bool:
-    ret str.Equals(b0, "i8") or str.Equals(b0, "i16") or str.Equals(b0, "i32") or str.Equals(b0, "i64") or str.Equals(b0, "u8") or str.Equals(b0, "u16") or str.Equals(b0, "u32") or str.Equals(b0, "u64") or str.Equals(b0, "int") or str.Equals(b0, "byte") or str.Equals(b0, "char") or str.Equals(b0, "usize") or str.Equals(b0, "size") or str.Equals(b0, "i128") or str.Equals(b0, "u128")
+    ret str.Equals(b0, "i8") or str.Equals(b0, "i16") or str.Equals(b0, "i32") or
+        str.Equals(b0, "i64") or str.Equals(b0, "u8") or str.Equals(b0, "u16") or
+        str.Equals(b0, "u32") or str.Equals(b0, "u64") or str.Equals(b0, "int") or
+        str.Equals(b0, "byte") or str.Equals(b0, "char") or str.Equals(b0, "usize") or
+        str.Equals(b0, "size") or str.Equals(b0, "i128") or str.Equals(b0, "u128")
 end
 
 func is_float_typename(b0: str): bool:
@@ -407,7 +416,7 @@ func try_struct_op(
     if str.Len(mname) == 0:
         ret val_null()
     end
-    stv := ip.sts.get(va.id)
+    stv := ip.sts.Get(va.id)
     m := struct_method_arity(a, stv.def, mname, has_b ? 1 : 0)
     if m == 0 and op == tok.TK_NE:
         eqm := struct_method_arity(a, stv.def, "operator_eq", 1)
@@ -415,11 +424,11 @@ func try_struct_op(
             denv := find_def_env(ip, eqm)
             found = true
             mut args1 := Vector {} as Vector<Value>
-            args1.push(vb)
+            args1.Push(vb)
             r := call_func(
                 ip, a, eqm, denv != 0 ? denv : ip.globals, true, va, args1
             )
-            args1.free()
+            args1.Free()
             ret val_bool(not to_bool(r))
         end
     end
@@ -429,9 +438,9 @@ func try_struct_op(
     found = true
     denv2 := find_def_env(ip, m)
     mut args2 := Vector {} as Vector<Value>
-    defer args2.free()
+    defer args2.Free()
     if has_b:
-        args2.push(vb)
+        args2.Push(vb)
     end
     r2 := call_func(ip, a, m, denv2 != 0 ? denv2 : ip.globals, true, va, args2)
     ret r2
@@ -553,6 +562,55 @@ func node_is_f32(a &: at.Ast, n: int): bool:
     ret false
 end
 
+func int_ovf(op: int, rt: int, x: i64, y: i64): bool:
+    if int_ty_is_unsigned(rt) or rt >= ITY_I128 or co.NoOvf():
+        ret false
+    end
+    bits := int_ty_bits(rt)
+    ux := x as u64
+    uy := y as u64
+    negone := (0 as i64) - (1 as i64)
+    if bits < 64:
+        mut w := x
+        if op == tok.TK_PLUS:
+            w = x + y
+        else op == tok.TK_MINUS:
+            w = x - y
+        else op == tok.TK_STAR:
+            w = x * y
+        else op == tok.TK_SLASH or op == tok.TK_PERCENT:
+            w = (y == negone) ? (0 as i64) - x : x
+        end
+        ret int_ty_wrap(rt, w) != w
+    end
+    imin := (0x8000000000000000 as u64) as i64
+    if op == tok.TK_PLUS:
+        r := (ux + uy) as i64
+        ret ((x ^ r) & (y ^ r)) < (0 as i64)
+    end
+    if op == tok.TK_MINUS:
+        r2 := (ux - uy) as i64
+        ret ((x ^ y) & (x ^ r2)) < (0 as i64)
+    end
+    if op == tok.TK_STAR:
+        if x == (0 as i64) or y == (0 as i64):
+            ret false
+        end
+        if x == negone:
+            ret y == imin
+        end
+        if y == negone:
+            ret x == imin
+        end
+        r3 := (ux * uy) as i64
+        ret r3 / x != y
+    end
+    if op == tok.TK_SLASH or op == tok.TK_PERCENT:
+        ret x == imin and y == negone
+    end
+    ret false
+end
+
 func arith(ip &: Interp, a &: at.Ast, n: int, op: int, x0: Value, y0: Value): Value:
     mut x := x0
     mut y := y0
@@ -564,7 +622,9 @@ func arith(ip &: Interp, a &: at.Ast, n: int, op: int, x0: Value, y0: Value): Va
         end
     end
     if op == tok.TK_PLUS and (x.kind == VAL_STR or y.kind == VAL_STR):
-        ret val_str(to_str(ip, x) + to_str(ip, y))
+        xn := n != 0 ? at.At(a, n).a : 0
+        yn := n != 0 ? at.At(a, n).b : 0
+        ret val_str(to_str_at(ip, a, xn, x) + to_str_at(ip, a, yn, y))
     end
     if op == tok.TK_STAR and (x.kind == VAL_STR or y.kind == VAL_STR):
         x_str := x.kind == VAL_STR
@@ -576,7 +636,8 @@ func arith(ip &: Interp, a &: at.Ast, n: int, op: int, x0: Value, y0: Value): Va
         pw := math.Pow(to_float(x), to_float(y))
         ret val_float(node_is_f32(a, n) ? f32_narrow(pw) : pw)
     end
-    if is_intlike(x) and is_intlike(y) and (x.ity >= ITY_I128 or (y.ity >= ITY_I128 and op != tok.TK_SHL and op != tok.TK_SHR)):
+    if is_intlike(x) and is_intlike(y) and
+        (x.ity >= ITY_I128 or (y.ity >= ITY_I128 and op != tok.TK_SHL and op != tok.TK_SHR)):
         ret wide_arith(ip, a, n, op, x, y)
     end
     if is_intlike(x) and is_intlike(y):
@@ -591,6 +652,11 @@ func arith(ip &: Interp, a &: at.Ast, n: int, op: int, x0: Value, y0: Value): Va
         shmask := (bits - 1) as u64
         negone := (0 as i64) - (1 as i64)
         imin := (0x8000000000000000 as u64) as i64
+        if n != 0 and (op == tok.TK_PLUS or op == tok.TK_MINUS or op == tok.TK_STAR) and
+            int_ovf(op, rt, xi, yi):
+            rt_error(ip, a, n, i18.Tr("signed integer overflow"))
+            ret val_null()
+        end
         if op == tok.TK_PLUS:
             ret val_int_ty((ux + uy) as i64, rt)
         end
@@ -608,6 +674,10 @@ func arith(ip &: Interp, a &: at.Ast, n: int, op: int, x0: Value, y0: Value): Va
             if uns:
                 ret val_int_ty((ux / uy) as i64, rt)
             end
+            if n != 0 and int_ovf(op, rt, xi, yi):
+                rt_error(ip, a, n, i18.Tr("signed integer overflow"))
+                ret val_null()
+            end
             if xi == imin and yi == negone:
                 ret val_int_ty(imin, rt)
             end
@@ -620,6 +690,10 @@ func arith(ip &: Interp, a &: at.Ast, n: int, op: int, x0: Value, y0: Value): Va
             end
             if uns:
                 ret val_int_ty((ux % uy) as i64, rt)
+            end
+            if n != 0 and int_ovf(op, rt, xi, yi):
+                rt_error(ip, a, n, i18.Tr("signed integer overflow"))
+                ret val_null()
             end
             if xi == imin and yi == negone:
                 ret val_int_ty(0 as i64, rt)
@@ -670,7 +744,7 @@ end
 func value_cmp(x: Value, y: Value): int:
     if x.kind == VAL_STR and y.kind == VAL_STR:
         c := str.Compare(x.s, y.s)
-        ret c < 0 ? (0 - 1) : (c > 0 ? 1 : 0)
+        ret c < 0 ? (-1) : (c > 0 ? 1 : 0)
     end
     if is_intlike(x) and is_intlike(y) and (x.ity >= ITY_I128 or y.ity >= ITY_I128):
         ret wide_cmp(x, y)
@@ -682,13 +756,13 @@ func value_cmp(x: Value, y: Value): int:
         if int_ty_is_unsigned(rt):
             ux := xi as u64
             uy := yi as u64
-            ret ux < uy ? (0 - 1) : (ux > uy ? 1 : 0)
+            ret ux < uy ? (-1) : (ux > uy ? 1 : 0)
         end
-        ret xi < yi ? (0 - 1) : (xi > yi ? 1 : 0)
+        ret xi < yi ? (-1) : (xi > yi ? 1 : 0)
     end
     xf := to_float(x)
     yf := to_float(y)
-    ret xf < yf ? (0 - 1) : (xf > yf ? 1 : 0)
+    ret xf < yf ? (-1) : (xf > yf ? 1 : 0)
 end
 
 func value_eq(x: Value, y: Value): bool:
@@ -712,7 +786,10 @@ func value_eq(x: Value, y: Value): bool:
         ret x.kind == y.kind
     end
     if x.kind == VAL_BOOL or y.kind == VAL_BOOL:
-        ret to_bool(x) == to_bool(y)
+        if x.kind != y.kind:
+            ret false
+        end
+        ret x.b == y.b
     end
     if is_intlike(x) and is_intlike(y) and (x.ity >= ITY_I128 or y.ity >= ITY_I128):
         ret wide_cmp(x, y) == 0

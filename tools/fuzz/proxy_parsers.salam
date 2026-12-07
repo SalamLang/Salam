@@ -1,0 +1,572 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+import mem
+import os
+import str
+import compress
+import net.dns
+import net.socks
+import net.trojan
+import net.vless
+import net.vmess
+import net.shadowsocks
+import net.censor
+import net.httpproxy
+import net.doh
+import net.reality
+import net.transport
+import net.tunnel
+import net.http2
+
+const FUZZ_UUID := "b831381d-6324-4d53-ad4f-8cda48b30811"
+
+mut state := 88172645463325252 as i64
+
+struct MemStream:
+    pub cell: i64* = null
+
+    pub func Read(max: int): str:
+        buf := mem.AllocateZeroed((max + 1) as u64)
+        n := this.ReadBytes(buf, max)
+        if n <= 0:
+            mem.Free(buf)
+            ret ""
+        end
+        ret buf as str
+    end
+
+    pub func ReadBytes(buf: void*, max: int): int:
+        c := this.cell
+        left := (c[1] - c[2]) as int
+        mut n := max
+        if n > left: n = left end
+        if n <= 0: ret 0 end
+        mem.Copy(buf, (c[0] + c[2]) as void*, n as u64)
+        c[2] += n as i64
+        ret n
+    end
+
+    pub func Write(data: str): int:
+        ret this.WriteBytes(data as void*, data.Len())
+    end
+
+    pub func WriteBytes(ptr: void*, n: int): int:
+        c := this.cell
+        if c[4] + (n as i64) > c[5]:
+            cap := (c[4] + (n as i64)) * (2 as i64) + (64 as i64)
+            nb := mem.AllocateZeroed(cap as u64)
+            if c[3] != 0:
+                mem.Copy(nb, c[3] as void*, c[4] as u64)
+                mem.Free(c[3] as void*)
+            end
+            c[3] = nb as i64
+            c[5] = cap
+        end
+        mem.Copy((c[3] + c[4]) as void*, ptr, n as u64)
+        c[4] += n as i64
+        ret n
+    end
+
+    pub func SetDeadline(_millis: int):
+        this.cell[6] = 1
+    end
+
+    pub func Shutdown():
+        this.cell[6] = 1
+    end
+
+    pub func CloseWrite():
+        this.cell[6] = 1
+    end
+
+    pub func Close():
+        this.cell[6] = 1
+    end
+
+    pub func Ok(): bool:
+        ret true
+    end
+end
+
+func next(): int:
+    state ^= state << 13
+    state ^= (state >> 7) & 72057594037927935
+    state ^= state << 17
+    r := (state >> 11) & 2147483647
+    ret r as int
+end
+
+func below(n: int): int:
+    if n <= 1:
+        ret 0
+    end
+    ret next() % n
+end
+
+func hexbytes(text: str): Vector<int>:
+    mut out := Vector {} as Vector<int>
+    digits := "0123456789abcdef"
+    mut i := 0
+    until i + 1 < text.Len():
+        hi := digits.Find(text.Substr(i, 1))
+        lo := digits.Find(text.Substr(i + 1, 1))
+        out.Push(hi * 16 + lo)
+        i += 2
+    end
+    ret out
+end
+
+func textbytes(text: str): Vector<int>:
+    mut out := Vector {} as Vector<int>
+    p := text as u8*
+    repeat text.Len() in i:
+        out.Push(p[i] as int)
+    end
+    ret out
+end
+
+func mutate(seed: Vector<int>, textual: bool): Vector<int>:
+    mut v := Vector {} as Vector<int>
+    repeat seed.Len() in i:
+        v.Push(seed.Get(i))
+    end
+    rounds := 1 + below(4)
+    repeat rounds:
+        kind := below(7)
+        n := v.Len()
+        if kind == 0 and n > 0:
+            v.Set(below(n), below(256))
+        else kind == 1 and n > 0:
+            idx := below(n)
+            v.Set(idx, v.Get(idx) ^ (1 << below(8)))
+        else kind == 2 and n > 1:
+            keep := below(n)
+            mut cut := Vector {} as Vector<int>
+            repeat keep in i:
+                cut.Push(v.Get(i))
+            end
+            v.Free()
+            v = cut
+        else kind == 3:
+            at := below(n + 1)
+            mut grown := Vector {} as Vector<int>
+            repeat at in i:
+                grown.Push(v.Get(i))
+            end
+            extra := 1 + below(8)
+            repeat extra:
+                grown.Push(below(256))
+            end
+            repeat n - at in i:
+                grown.Push(v.Get(at + i))
+            end
+            v.Free()
+            v = grown
+        else kind == 4 and n > 0:
+            idx := below(n)
+            v.Set(idx, 255)
+        else kind == 5 and n > 0:
+            idx := below(n)
+            v.Set(idx, 0)
+        else n > 2:
+            mut dup := Vector {} as Vector<int>
+            a := below(n)
+            b := a + below(n - a)
+            repeat n in i:
+                dup.Push(v.Get(i))
+                if i == b:
+                    repeat b - a + 1 in j:
+                        dup.Push(v.Get(a + j))
+                    end
+                end
+            end
+            v.Free()
+            v = dup
+        end
+    end
+    if textual:
+        repeat v.Len() in i:
+            if v.Get(i) == 0:
+                v.Set(i, 32)
+            end
+        end
+    end
+    ret v
+end
+
+func load(v: Vector<int>): void*:
+    p := mem.AllocateZeroed((v.Len() + 16) as u64) as u8*
+    repeat v.Len() in i:
+        p[i] = v.Get(i) as u8
+    end
+    ret p as void*
+end
+
+func as_text(v: Vector<int>): str:
+    p := load(v)
+    s := str.Clone(p as str)
+    mem.Free(p)
+    ret s
+end
+
+func as_bytes(v: Vector<int>): transport.Bytes:
+    mut b := transport.NewBytes(v.Len() + 1)
+    repeat v.Len() in i:
+        transport.Put8(b, v.Get(i))
+    end
+    ret b
+end
+
+func binary_seeds(): Vector<Vector<int>>:
+    mut s := Vector {} as Vector<Vector<int>>
+    s.Push(hexbytes("050100010a0000010050"))
+    s.Push(hexbytes("0501000303676f6f676c6503636f6d01bb"))
+    s.Push(hexbytes("0501000420010db8000000000000000000000001001f"))
+    s.Push(hexbytes("000000010a000001005068656c6c6f"))
+    s.Push(hexbytes("0001bb5000000001000a00506c7573746564"))
+    s.Push(hexbytes("04010050c0a80101757365720000"))
+    s.Push(hexbytes("0401005000000001757365720065786d706c652e636f6d00"))
+    s.Push(hexbytes("005a0000000a000001"))
+    s.Push(hexbytes("03616263020b6578616d706c652e636f6d0050"))
+    s.Push(hexbytes("0103646f6d61696e00500d0a68656c6c6f"))
+    s.Push(hexbytes("00b831381d63244d53ad4f8cda48b3081100010050020b6578616d706c652e636f6d"))
+    s.Push(
+        hexbytes(
+            "00b831381d63244d53ad4f8cda48b30811120a107874" +
+                "6c732d727072782d766973696f6e0101bb0201010a000001"
+        )
+    )
+    s.Push(
+        hexbytes(
+            "1603010200010001fc0303000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2000000200ff0100" +
+                "0191000b00040300010200000014001200000f7777772e6578616d706c652e636f6d"
+        )
+    )
+    s.Push(
+        hexbytes(
+            "12340100000100000000000003777777076578616d706c6503636f6d0000010001c00c000100010000003c0004" +
+                "5db8d822c00c001c00010000003c001020010db800000000000000000000000100"
+        )
+    )
+    ret s
+end
+
+func text_seeds(): Vector<Vector<int>>:
+    mut s := Vector {} as Vector<Vector<int>>
+    s.Push(
+        textbytes(
+            "vless://b831381d-6324-4d53-ad4f-8cda48b30811@example.com:443?encryption=none&security=tls&sni=a.example&type=ws&host=b.example&path=%2Fws&fp=chrome&alpn=h2%2Chttp%2F1.1#remark%20x"
+        )
+    )
+    s.Push(
+        textbytes(
+            "vless://b831381d-6324-4d53-ad4f-8cda48b30811@[2001:db8::1]:443?security=reality&pbk=abc&sid=01ab&sni=www.example.com&flow=xtls-rprx-vision&type=grpc&serviceName=svc#r"
+        )
+    )
+    s.Push(
+        textbytes(
+            "vmess://eyJ2IjoiMiIsInBzIjoieCIsImFkZCI6ImV4YW1wbGUuY29tIiwicG9ydCI6IjQ0MyIsImlkIjoiYjgzMTM4MWQtNjMyNC00ZDUzLWFkNGYtOGNkYTQ4YjMwODExIiwiYWlkIjoiMCIsIm5ldCI6IndzIiwidHlwZSI6Im5vbmUiLCJob3N0IjoiIiwicGF0aCI6Ii8iLCJ0bHMiOiJ0bHMifQ=="
+        )
+    )
+    s.Push(textbytes("trojan://pass%20word@example.com:443?security=tls&sni=x.example&type=tcp#t"))
+    s.Push(
+        textbytes(
+            "ss://YWVzLTI1Ni1nY206cGFzc3dvcmQ@example.com:8388/?plugin=obfs-local%3Bobfs%3Dhttp%3Bobfs-host%3Dx.example#ss"
+        )
+    )
+    s.Push(
+        textbytes(
+            "ss://2022-blake3-aes-256-gcm:MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIzNDU2Nzg5MDE@example.com:8388"
+        )
+    )
+    s.Push(
+        textbytes(
+            "c3M6Ly9ZV1Z6TFRJMU5pMW5ZMjA2Y0dGemMzZHZjbVFAZXhhbXBsZS5jb206ODM4OA==\nvless://b831381d-6324-4d53-ad4f-8cda48b30811@h:1#a\n"
+        )
+    )
+    s.Push(
+        textbytes(
+            "{\"inbounds\":[{\"tag\":\"in\",\"port\":1080,\"protocol\":\"socks\",\"settings\":{\"auth\":\"noauth\"}}],\"outbounds\":[{\"tag\":\"direct\",\"protocol\":\"freedom\"}],\"routing\":{\"rules\":[{\"type\":\"field\",\"domain\":[\"geosite:ir\",\"suffix:ir\"],\"ip\":[\"geoip:private\",\"10.0.0.0/8\"],\"outboundTag\":\"direct\"}]}}"
+        )
+    )
+    s.Push(
+        textbytes(
+            "domain:example.com\nfull:www.example.org\nkeyword:ads\nregexp:^a.*\\.test$\n10.0.0.0/8\n2001:db8::/32\ngeoip:private\n"
+        )
+    )
+    s.Push(
+        textbytes(
+            "pbk=abcdefghijklmnopqrstuvwxyzabcdefghijklmnopq&sid=0123abcd&sni=www.example.com&fp=chrome&spx=%2F"
+        )
+    )
+    s.Push(
+        textbytes(
+            "GET http://user:pw@example.com:8080/a/b?c=d HTTP/1.1\r\nHost: example.com\r\nProxy-Authorization: Basic dXNlcjpwdw==\r\nContent-Length: 4\r\n\r\n"
+        )
+    )
+    s.Push(textbytes("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"))
+    s.Push(textbytes("[2001:db8::1]:8443"))
+    s.Push(textbytes("https://dns.example/dns-query?x=1"))
+    ret s
+end
+
+func run_binary(which: int, v: Vector<int>):
+    p := load(v)
+    n := v.Len()
+    if which == 0:
+        mut u8v := Vector {} as Vector<u8>
+        repeat n in i:
+            u8v.Push(v.Get(i) as u8)
+        end
+        mut a := socks.Address {}
+        socks.DecodeAddress(u8v, 0, a)
+        mut rq := socks.Request {}
+        socks.DecodeRequest(u8v, rq)
+        mut rp := socks.Reply {}
+        socks.DecodeReply(u8v, rp)
+        mut uh := socks.UDPHeader {}
+        socks.DecodeUDPHeader(u8v, uh)
+        mut r4 := socks.Request {}
+        socks.Decode4Request(u8v, r4)
+        mut p4 := socks.Reply {}
+        socks.Decode4Reply(u8v, p4)
+        u8v.Free()
+    else which == 1:
+        trojan.ParseRequest(p, n)
+        trojan.ParseUDPPacket(p, n)
+        mut atyp := 0
+        mut host := ""
+        mut port := 0
+        trojan.ParseAddr(p, n, 0, atyp, host, port)
+    else which == 2:
+        tunnel.DecodeSocks(p, n)
+        tunnel.DecodeVless(p, n)
+        mut t := shadowsocks.Target {}
+        shadowsocks.ParseTarget(p, n, t)
+    else which == 3:
+        mut b := as_bytes(v)
+        mut r := vless.Request {}
+        vless.DecodeRequest(b, r)
+        mut vr := vmess.Request {}
+        vmess.DecodeRequest(b, vr)
+        mut a := transport.Addr {}
+        transport.ReadAddr(b, 0, a)
+        transport.FreeBytes(b)
+    else which == 4:
+        censor.Sniff(p, n)
+        censor.ParseClientHello(p, n)
+        censor.ExtractSNI(p, n)
+    else which == 5:
+        m := dns.Decode(p, n)
+        doh.ParseIPv4(as_text(v), compress.NewByteBuf())
+        if m.answers.items.Len() > 100000:
+            println "impossible"
+        end
+    else:
+        names := Vector {} as Vector<str>
+        tunnel.ClearGeo()
+        tunnel.LoadGeoSiteDat(p, n, names)
+        tunnel.LoadGeoIpDat(p, n, names)
+    end
+    mem.Free(p)
+end
+
+func run_text(which: int, v: Vector<int>):
+    t := as_text(v)
+    if which == 0:
+        tunnel.ParseLink(t)
+        vless.ParseLink(t)
+        vmess.ParseLink(t)
+    else which == 1:
+        tunnel.ParseSubscription(t)
+    else which == 2:
+        shadowsocks.ParseUri(t)
+        shadowsocks.ParsePlugin(t)
+    else which == 3:
+        tunnel.ParseConfig(t)
+    else which == 4:
+        tunnel.ParseRules(t, "direct")
+        tunnel.ParseDomainList(t, "")
+        tunnel.ParseIpList(t)
+        tunnel.ParseCidr(t)
+    else which == 5:
+        tunnel.ParseAddr(t)
+        tunnel.ParseIP(t)
+        tunnel.PctDecode(t)
+        transport.ParseUUID(t)
+        reality.ParseParams(t)
+        doh.ParseURL(t)
+    else:
+        httpproxy.ParseRequestHead(t)
+        httpproxy.ParseResponseHead(t)
+        httpproxy.ParseURL(t)
+        httpproxy.SplitHostPort(t, 80)
+        mut u := ""
+        mut pw := ""
+        httpproxy.BasicCredentials(t, u, pw)
+    end
+end
+
+func mem_stream(bytes: Vector<int>): MemStream:
+    c := mem.AllocateZeroed(64 as u64) as i64*
+    c[0] = load(bytes) as i64
+    c[1] = bytes.Len() as i64
+    ret MemStream { cell = c }
+end
+
+func mem_free(m: MemStream):
+    c := m.cell
+    if c[0] != 0: mem.Free(c[0] as void*) end
+    if c[3] != 0: mem.Free(c[3] as void*) end
+    mem.Free(c as void*)
+end
+
+func captured(m: MemStream): Vector<int>:
+    c := m.cell
+    mut v := Vector {} as Vector<int>
+    p := c[3] as u8*
+    repeat c[4] as int in i:
+        v.Push(p[i] as int)
+    end
+    ret v
+end
+
+func stream_seeds(): Vector<Vector<int>>:
+    mut seeds := Vector {} as Vector<Vector<int>>
+    payload := "hello stateful fuzzing"
+    sink1 := mem_stream(Vector {} as Vector<int>)
+    cfg := shadowsocks.ToConfig(shadowsocks.Uri {
+        host = "127.0.0.1",
+        port = 1,
+        method = "aes-256-gcm",
+        password = "pw"
+    })
+    c1 := shadowsocks.DialOver(sink1, cfg, "example.com", 80)
+    shadowsocks.WriteStr(c1, payload)
+    shadowsocks.WriteStr(c1, payload)
+    seeds.Push(captured(sink1))
+    sink2 := mem_stream(Vector {} as Vector<int>)
+    mut c2 := vmess.Client(
+        transport.FromStream(sink2, true),
+        FUZZ_UUID,
+        vmess.SecAES128GCM,
+        vmess.DefaultOption(vmess.SecAES128GCM),
+        vmess.CmdTCP,
+        transport.NewAddr("example.com", 80)
+    )
+    vmess.Write(c2, payload as void*, payload.Len())
+    vmess.Write(c2, payload as void*, payload.Len())
+    seeds.Push(captured(sink2))
+    sink3 := mem_stream(Vector {} as Vector<int>)
+    mux := transport.NewMuxClient(sink3)
+    ms := transport.MuxOpen(mux, transport.NewAddr("example.com", 80), false)
+    ms.Write(payload)
+    ms.Write(payload)
+    seeds.Push(captured(sink3))
+    seeds.Push(hexbytes("828684410f7777772e6578616d706c652e636f6d"))
+    seeds.Push(hexbytes("c1d3e7f5400a637573746f6d2d6b65790d637573746f6d2d76616c7565"))
+    ret seeds
+end
+
+func run_stream(which: int, v: Vector<int>):
+    if which == 0:
+        srv := shadowsocks.Listen(0, "aes-256-gcm", "pw")
+        m := mem_stream(v)
+        c := shadowsocks.AcceptOver(srv, m)
+        if shadowsocks.Ok(c):
+            buf := mem.Allocate(4096 as u64)
+            repeat 8:
+                if shadowsocks.Read(c, buf, 4096) <= 0: break end
+            end
+            mem.Free(buf)
+        end
+        shadowsocks.Close(c)
+        mem_free(m)
+    else which == 1:
+        m := mem_stream(v)
+        mut users := Vector {} as Vector<vmess.User>
+        users.Push(vmess.NewUser(FUZZ_UUID))
+        mut rf := vmess.NewReplayFilter()
+        mut c := vmess.Accept(transport.FromStream(m, false), users, rf)
+        if c.ok:
+            buf := mem.Allocate(4096 as u64)
+            repeat 8:
+                if vmess.Read(c, buf, 4096) <= 0: break end
+            end
+            mem.Free(buf)
+        end
+        mem_free(m)
+    else which == 2:
+        m := mem_stream(v)
+        mux := transport.NewMuxServer(m)
+        mut inc := transport.MuxIncoming {}
+        if transport.MuxAccept(mux, inc):
+            inc.stream.SetDeadline(50)
+            _t := inc.stream.Read(256)
+        end
+        transport.MuxClose(mux)
+    else:
+        mut table := http2.NewDynTable(4096)
+        mut block := compress.NewByteBuf()
+        compress.BufPushBytes(block, load(v), v.Len())
+        mut ok := false
+        _hl := http2.DecodeHeaderList(table, block, ok)
+    end
+end
+
+func main():
+    args := os.Args()
+    mut rounds := 3000
+    if args.Len() > 1:
+        rounds = args.Get(1).ToInt()
+    end
+    if args.Len() > 2:
+        state = (args.Get(2).ToInt() as i64) * 2654435761 + 88172645463325252
+    end
+    bin := binary_seeds()
+    txt := text_seeds()
+    mut done := 0
+    repeat 7 in which:
+        repeat rounds:
+            seed := bin.Get(below(bin.Len()))
+            m := mutate(seed, false)
+            run_binary(which, m)
+            m.Free()
+            done++
+        end
+    end
+    println "binary parsers", done
+    done = 0
+    repeat 7 in which:
+        repeat rounds:
+            seed := txt.Get(below(txt.Len()))
+            m := mutate(seed, true)
+            run_text(which, m)
+            m.Free()
+            done++
+        end
+    end
+    println "text parsers", done
+    seeds := stream_seeds()
+    done = 0
+    repeat 4 in which:
+        repeat rounds / 20:
+            m := mutate(seeds.Get(which), false)
+            run_stream(which, m)
+            m.Free()
+            done++
+        end
+    end
+    println "stream parsers", done
+end

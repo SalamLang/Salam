@@ -1,12 +1,11 @@
 /*
- * Salam Programming Language (2024-2026)
+ * Salam Programming Language (2018-2026)
  *
  *   +-------------------+
  *   |     S A L A M     |
  *   +-------------------+
  *
  * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
- * Born from a decade of language design experience (since 2018)
  *
  * Repository: https://github.com/SalamLang/Salam
  *
@@ -34,6 +33,10 @@ pub const DIAG_FORMAT_HUMAN := 0
 pub const DIAG_FORMAT_JSON := 1
 pub const DIAG_FORMAT_XML := 2
 
+pub const CH_ASCII := 0
+pub const CH_UNICODE := 1
+pub const CH_PLAIN := 2
+
 pub type Severity = int
 pub type DiagStyle = int
 pub type DiagFormat = int
@@ -45,6 +48,7 @@ pub struct Diag:
     pub file: str = ""
     pub message: str = ""
     pub body: str = ""
+    pub warned: bool = false
 end
 
 pub struct Engine:
@@ -63,8 +67,8 @@ func source_for(e: Engine, file: str, src_text: str, cache &: HashMap<str, str>)
     if str.Len(file) == 0:
         ret src_text
     end
-    if cache.has(file):
-        ret cache.get(file)
+    if cache.Has(file):
+        ret cache.Get(file)
     end
     mut text := src_text
     mut found := false
@@ -81,7 +85,7 @@ func source_for(e: Engine, file: str, src_text: str, cache &: HashMap<str, str>)
     if not found and is_std_path(file):
         text = ""
     end
-    cache.put(file, text)
+    cache.Put(file, text)
     ret text
 end
 
@@ -95,6 +99,132 @@ func ub(bp: i8*, i: int): int:
         v += 256
     end
     ret v
+end
+
+func record(
+    e &: Engine,
+    sev: Severity,
+    code: int,
+    file: str,
+    span: co.SrcSpan,
+    msg: str,
+    help: str,
+    soft: bool
+):
+    body := lg.SourceNames(tr(msg))
+    letter_error := sev == SEV_ERROR
+    full := co.Format3(
+        "%c%03d: %s", co.ArgChar(letter_error ? 69 : 87), co.ArgInt(code as i64), co.ArgStr(body)
+    )
+    want := soft ? SEV_WARNING : SEV_ERROR
+    mut seen := e.items.Len() - 1
+    mut checked := 0
+    until seen >= 0 and checked < 64:
+        it := e.items[seen]
+        if it.code == code and it.sev == want and it.span.begin.line == span.begin.line and
+            it.span.begin.col == span.begin.col and str.Equals(it.file, file) and
+            str.Equals(it.message, full):
+            ret
+        end
+        seen--
+        checked++
+    end
+    mut d := Diag {}
+    d.sev = want
+    d.warned = not letter_error
+    d.code = code
+    d.span = span
+    d.file = file
+    d.message = full
+    d.body = body
+    e.items.Push(d)
+    if soft:
+        e.warnings++
+    else:
+        e.errors++
+    end
+    has_span := span.begin.line > (0 as u32) or span.begin.col > (0 as u32) or
+        span.length > (0 as u32)
+    mut logfile := ""
+    if has_span:
+        logfile = file
+    end
+    lvl := soft ? lg.LOG_WARN : lg.LOG_ERROR
+    mut help_text := ""
+    if str.Len(help) > 0:
+        help_text = tr(help)
+    end
+    mut length := span.length as int
+    if length == 0 and span.finish.index > span.begin.index:
+        length = (span.finish.index - span.begin.index) as int
+    end
+    if has_span and not lg.HasLabel():
+        lg.StageLabel(dr.CodeLabel(code))
+    end
+    lg.LogSpanHelp(
+        e.log,
+        e.phase,
+        lvl,
+        logfile,
+        span.begin.line as int,
+        span.begin.col as int,
+        has_span ? span.begin.index as int : -1,
+        length,
+        help_text,
+        d.message
+    )
+end
+
+pub func SetLabel(text: str):
+    lg.StageLabel(tr(text))
+end
+
+pub func AddLabel(span: co.SrcSpan, text: str):
+    mut l := dr.Label {}
+    l.line = span.begin.line as int
+    l.col = span.begin.col as int
+    l.length = span.length as int
+    l.text = tr(text)
+    lg.StageExtra(l)
+end
+
+pub func AddLabelLine(span: co.SrcSpan, text: str):
+    mut l := dr.Label {}
+    l.line = span.begin.line as int
+    l.col = span.begin.col as int
+    l.length = -1
+    l.text = tr(text)
+    lg.StageExtra(l)
+end
+
+pub func AddLabelAt(line: int, col: int, length: int, text: str):
+    mut l := dr.Label {}
+    l.line = line
+    l.col = col
+    l.length = length
+    l.text = tr(text)
+    lg.StageExtra(l)
+end
+
+pub func SetLabelRange(span: co.SrcSpan, text: str):
+    lg.StageLabel(tr(text))
+    mut l := dr.Label {}
+    l.line = span.begin.line as int
+    l.col = span.begin.col as int
+    l.end_line = span.finish.line as int
+    l.end_col = span.finish.col as int
+    l.primary = true
+    lg.StageExtra(l)
+end
+
+pub func AddLabelRange(span: co.SrcSpan, text: str):
+    mut l := dr.Label {}
+    l.line = span.begin.line as int
+    l.col = span.begin.col as int
+    l.end_line = span.finish.line as int
+    l.end_col = span.finish.col as int
+    l.text = tr(text)
+    lg.StageExtra(l)
 end
 
 pub func New(log: lg.Logger, phase: int): Engine:
@@ -126,42 +256,20 @@ pub func Report(e &: Engine, sev: Severity, code: int, file: str, span: co.SrcSp
     ReportHelp(e, sev, code, file, span, msg, "")
 end
 
-pub func ReportHelp(e &: Engine, sev: Severity, code: int, file: str, span: co.SrcSpan, msg: str, help: str):
-    body := tr(msg)
-    is_error := sev == SEV_ERROR
-    full := co.Format3(
-        "%c%03d: %s", co.ArgChar(is_error ? 69 : 87), co.ArgInt(code as i64), co.ArgStr(body)
-    )
-    mut d := Diag {}
-    d.sev = sev
-    d.code = code
-    d.span = span
-    d.file = file
-    d.message = full
-    d.body = body
-    e.items.push(d)
-    if is_error:
-        e.errors++
-    else:
-        e.warnings++
-    end
-    has_span := span.begin.line > (0 as u32) or span.begin.col > (0 as u32) or span.length > (0 as u32)
-    mut logfile := ""
-    if has_span:
-        logfile = file
-    end
-    lvl := is_error ? lg.LOG_ERROR : lg.LOG_WARN
-    mut help_text := ""
-    if str.Len(help) > 0:
-        help_text = tr(help)
-    end
-    mut length := span.length as int
-    if length == 0 and span.finish.index > span.begin.index:
-        length = (span.finish.index - span.begin.index) as int
-    end
-    lg.LogSpanHelp(
-        e.log, e.phase, lvl, logfile, span.begin.line as int, span.begin.col as int, has_span ? span.begin.index as int : 0 - 1, length, help_text, full
-    )
+pub func ReportHelp(
+    e &: Engine, sev: Severity, code: int, file: str, span: co.SrcSpan, msg: str, help: str
+):
+    record(e, sev, code, file, span, msg, help, sev == SEV_WARNING)
+end
+
+pub func ReportSoft(e &: Engine, code: int, file: str, span: co.SrcSpan, msg: str):
+    record(e, SEV_WARNING, code, file, span, msg, "", true)
+end
+
+pub func ReportSoftHelp(
+    e &: Engine, code: int, file: str, span: co.SrcSpan, msg: str, help: str
+):
+    record(e, SEV_WARNING, code, file, span, msg, help, true)
 end
 
 pub func ReportNoSpan(e &: Engine, sev: Severity, code: int, file: str, msg: str):
@@ -181,7 +289,7 @@ pub func WarningCount(e: Engine): int:
 end
 
 pub func Count(e: Engine): int:
-    ret e.items.len()
+    ret e.items.Len()
 end
 
 pub func ItemAt(e: Engine, i: int): Diag:
@@ -189,7 +297,7 @@ pub func ItemAt(e: Engine, i: int): Diag:
 end
 
 pub func Free(e &: Engine):
-    e.items.free()
+    e.items.Free()
 end
 
 pub func SplitCodePrefix(msg: str, is_error &: bool, code &: int): str:
@@ -213,7 +321,7 @@ pub func SplitCodePrefix(msg: str, is_error &: bool, code &: int): str:
     end
     is_error = c0 == 69
     code = (d1 - 48) * 100 + (d2 - 48) * 10 + (d3 - 48)
-    ret msg.substr(6, n - 6)
+    ret msg.Substr(6, n - 6)
 end
 
 pub func RenderAll(
@@ -221,12 +329,12 @@ pub func RenderAll(
 ): str:
     mut out := ""
     mut cache := HashMap {} as HashMap<str, str>
-    defer cache.free()
-    n := e.items.len()
+    defer cache.Free()
+    n := e.items.Len()
     mut i := 0
     until i < n:
         d := e.items[i]
-        is_error := d.sev == SEV_ERROR
+        is_error := d.sev == SEV_ERROR and not d.warned
         lvl := is_error ? "error" : "warning"
         text := source_for(e, d.file, src_text, cache)
         text_len := str.Equals(text, src_text) ? src_len : str.Len(text)
@@ -246,8 +354,31 @@ pub func FormatFromString(s: str, out &: int): bool:
     ret dr.FormatFromString(s, out)
 end
 
+pub func CharsFromString(s: str, out &: int): bool:
+    ret dr.CharsFromString(s, out)
+end
+
+pub func SetChars(mode: int):
+    dr.SetChars(mode)
+end
+
+pub func SetAutoChars(mode: int, cols: int):
+    dr.SetAutoChars(mode, cols)
+end
+
 pub func Render(
-    level: str, code: int, is_error: bool, file: str, span: co.SrcSpan, src_text: str, src_len: int, msg: str, help: str, style: DiagStyle, format: DiagFormat, color: bool
+    level: str,
+    code: int,
+    is_error: bool,
+    file: str,
+    span: co.SrcSpan,
+    src_text: str,
+    src_len: int,
+    msg: str,
+    help: str,
+    style: DiagStyle,
+    format: DiagFormat,
+    color: bool
 ): str:
     ret dr.Render(
         level, code, is_error, file, span, src_text, src_len, msg, help, style, format, color
@@ -255,27 +386,80 @@ pub func Render(
 end
 
 pub func RenderAt(
-    level: str, code: int, is_error: bool, file: str, line: int, col: int, length: int, src_text: str, src_len: int, msg: str, help: str, style: DiagStyle, format: DiagFormat, color: bool
+    level: str,
+    code: int,
+    is_error: bool,
+    file: str,
+    line: int,
+    col: int,
+    length: int,
+    src_text: str,
+    src_len: int,
+    msg: str,
+    help: str,
+    style: DiagStyle,
+    format: DiagFormat,
+    color: bool
 ): str:
     ret dr.RenderAt(
-        level, code, is_error, file, line, col, length, src_text, src_len, msg, help, style, format, color
+        level,
+        code,
+        is_error,
+        file,
+        line,
+        col,
+        length,
+        src_text,
+        src_len,
+        msg,
+        help,
+        style,
+        format,
+        color
     )
 end
 
 pub func RenderJson(
-    level: str, code: int, is_error: bool, file: str, line: int, col: int, length: int, body: str, help: str
+    level: str,
+    code: int,
+    is_error: bool,
+    file: str,
+    line: int,
+    col: int,
+    length: int,
+    body: str,
+    help: str
 ): str:
     ret dr.RenderJson(level, code, is_error, file, line, col, length, body, help)
 end
 
 pub func RenderXml(
-    level: str, code: int, is_error: bool, file: str, line: int, col: int, length: int, body: str, help: str
+    level: str,
+    code: int,
+    is_error: bool,
+    file: str,
+    line: int,
+    col: int,
+    length: int,
+    body: str,
+    help: str
 ): str:
     ret dr.RenderXml(level, code, is_error, file, line, col, length, body, help)
 end
 
 pub func RenderRust(
-    level: str, code: int, is_error: bool, file: str, line: int, col: int, length: int, src_text: str, src_len: int, body: str, help: str, color: bool
+    level: str,
+    code: int,
+    is_error: bool,
+    file: str,
+    line: int,
+    col: int,
+    length: int,
+    src_text: str,
+    src_len: int,
+    body: str,
+    help: str,
+    color: bool
 ): str:
     ret dr.RenderRust(
         level, code, is_error, file, line, col, length, src_text, src_len, body, help, color
@@ -283,7 +467,18 @@ pub func RenderRust(
 end
 
 pub func RenderGcc(
-    level: str, code: int, is_error: bool, file: str, line: int, col: int, length: int, src_text: str, src_len: int, body: str, help: str, color: bool
+    level: str,
+    code: int,
+    is_error: bool,
+    file: str,
+    line: int,
+    col: int,
+    length: int,
+    src_text: str,
+    src_len: int,
+    body: str,
+    help: str,
+    color: bool
 ): str:
     ret dr.RenderGcc(
         level, code, is_error, file, line, col, length, src_text, src_len, body, help, color
@@ -291,7 +486,18 @@ pub func RenderGcc(
 end
 
 pub func RenderClang(
-    level: str, code: int, is_error: bool, file: str, line: int, col: int, length: int, src_text: str, src_len: int, body: str, help: str, color: bool
+    level: str,
+    code: int,
+    is_error: bool,
+    file: str,
+    line: int,
+    col: int,
+    length: int,
+    src_text: str,
+    src_len: int,
+    body: str,
+    help: str,
+    color: bool
 ): str:
     ret dr.RenderClang(
         level, code, is_error, file, line, col, length, src_text, src_len, body, help, color

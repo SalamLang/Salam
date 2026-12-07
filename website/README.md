@@ -108,7 +108,18 @@ whatever the page direction.
 
 Each file in `content/<lang>/learn/` is one lesson, published at
 `/learn/<name>/` (the file `07-loops.txt` becomes `/learn/loops/`; the number
-only sets the order). A lesson defines `lesson.part`, `lesson.title`,
+only sets the order). Lessons about the page language have names that start
+with `layout-` and live under `/learn/layout/`. After that prefix, `page-`,
+`style-`, `events-` and `design-` open one more level, so
+`34-layout-style-text.txt` becomes `/learn/layout/style/text/` and
+`40-layout-state.txt` becomes `/learn/layout/state/`. Each lesson has a `.txt`
+file for this generator and a `.md` file of the same name for the app.
+
+When a lesson changes its address, add the old and the new one to
+`content/moved.tsv` and to the address maps in `deploy/nginx/`, which answer
+the old address with a permanent redirect. The generator also writes a redirect
+page at every old address, for the time before nginx is updated. A lesson
+defines `lesson.part`, `lesson.title`,
 `lesson.summary`, `lesson.seo_title`, `lesson.description`, `lesson.lead` and a
 `lesson.body` block. The body is HTML: every `<h2 id="...">` becomes an entry
 in the lesson's contents list, and `{{example.name}}` inserts a checked
@@ -116,10 +127,10 @@ example. The generator builds the `/learn/` overview, the sidebar and the
 previous/next links from the lesson files, grouped by `lesson.part`.
 
 An example without a `.out` file is not run: a `page:` program is built with
-`salam page build`, anything else is type-checked with `salam inspect`.
+`salam build --platform=web`, anything else is type-checked with `salam inspect`.
 
 A `page:` example (one whose source has a line that is exactly `page:` or
-`صفحه:`) also gets a live preview: the generator builds it with `$SALAM page build
+`صفحه:`) also gets a live preview: the generator builds it with `$SALAM build --platform=web
 --inline` and puts the result in a sandboxed `<iframe srcdoc>` under the code,
 sized to its content. Scripts run in the preview, but links and form submits
 are blocked, so a click can never load the site into the frame. The compiler
@@ -127,7 +138,7 @@ is taken from `SALAM`, which `build.sh` always exports.
 
 ### Reference snippets
 
-The web lessons (`page-*`, `css-*`, `events-*`) end with a reference of every
+The web lessons (under `/learn/layout/`: `page`, `style` and `events`) end with a reference of every
 element, attribute, CSS property and event. Each row has a short example in an
 element with `class="snip"` (`<code class="snip">` in a table cell,
 `<pre class="code snip">` for a block). `tools/salam/check-snippets.salam` compiles all of
@@ -139,6 +150,47 @@ contains its own `page:` line is built as it stands.
 
 `SALAM="$PWD/salam" ./salam run tools/salam/check-snippets.salam [lesson.txt ...]` runs the
 check by hand.
+
+## Magazine
+
+Each file in `content/<lang>/blog/` is one article in Markdown, published at
+`/blog/<name>/` (`18-is-salam-faster-than-c-and-rust.md` becomes
+`/blog/is-salam-faster-than-c-and-rust/`; the number only sets the order). A
+Persian article uses the same filename as its English twin, so the two pages
+get each other's `hreflang` link. The file starts with a front matter block:
+
+```
+---
+title: The H1 of the article
+seo_title: The <title> tag, about 60 characters
+description: The meta description, about 150 characters
+keywords: phrase one, phrase two
+category: compiler
+summary: One or two sentences for the cards and the lead
+date: 2026-11-11
+updated: 2026-12-01
+---
+```
+
+`category` must be one of the words in `blog.categories` (in `blog.txt`),
+whose labels are `blog.cat.<word>`. `updated` is optional. The body supports
+`##`/`###` headings (give every `##` an id, `## Heading {#id}`, and keep the
+IDs the same in both languages; they build the contents list), paragraphs,
+`**bold**`, `*italic*`, `` `code` ``, links, `-` and `1.` lists, pipe tables,
+`> [!NOTE]`, `> [!TIP]` and `> [!WARNING]` callouts, `---`, a few inline tags
+(`<bdi>`, `<kbd>`, `<sub>`, `<sup>`) and `{{example.name}}` on a line of its own.
+
+A ` ```salam ` block must be a whole program. `check-blog-code.sh` (run by
+`build.sh` with the examples) compiles every one of them, and when the block
+is followed by a ` ```output ` block it runs the program and compares the
+output. Mark a partial snippet ` ```salam fragment ` to skip the check. Other
+languages (` ```rust `, ` ```go `, ` ```python `, ...) are highlighted and not
+compiled. Salam code in Persian script is laid out right to left.
+
+The generator also writes `/blog/` (cards grouped by category, with the
+`blog.featured` articles first), `/blog/atom.xml`, the `BlogPosting` JSON-LD
+of every article, and adds the articles to `sitemap.xml`, the site map page and
+`llms.txt`. `blog.home_posts` picks the cards shown on the home page.
 
 ## Adding English (salamlang.org)
 
@@ -156,23 +208,12 @@ and so on), so the same design works in both directions.
 ## Deploy
 
 `.github/workflows/website-deploy.yml` builds on every pull request that
-touches the site. On `main` it also uploads `dist/fa` to `SSH_PATH_SITE` on the
-server through `.github/actions/deploy-ssh`, using the `SSH_*` secrets.
+touches the site. On `main` it publishes the server rendered app in
+`website/app/` for both languages; see [deploy/README.md](deploy/README.md).
+The pages this generator writes are the fallback of that app.
 
 The site is served from `www.salamlang.ir`; the bare `salamlang.ir` redirects
-there. On the server, nginx needs a `www` block rooted at the deploy folder and
-a redirect for the bare domain, for example:
-
-```nginx
-server { listen 80; server_name salamlang.ir; return 301 https://www.salamlang.ir$request_uri; }
-server {
-    listen 80;
-    server_name www.salamlang.ir;
-    root /hosts/salamlang.ir;
-    error_page 404 /404.html;
-    location / { try_files $uri $uri/ =404; }
-    location /assets/ { add_header Cache-Control "public, max-age=2592000"; }
-}
-```
+there, and English is at `en.salamlang.ir`. The nginx configuration is in
+`deploy/nginx/`.
 
 CSS and JS URLs carry a content hash (`?v=...`), so long caching is safe.

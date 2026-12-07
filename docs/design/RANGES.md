@@ -10,18 +10,18 @@ with a wrong answer:
 
 | Bug                                   | Before this pass                                      |
 | ------------------------------------- | ----------------------------------------------------- |
-| `repeat 0 to 3 in i: xs[i]` on 3 items | aborts at run time on the fourth pass                 |
-| `i := 5` then `xs[i]`                 | aborts at run time                                    |
-| `v.push(1)` twice, then `v[5]`        | panics at run time                                    |
+| `repeat 0 to 3 in i: xs[i]` on 3 items | aborts at runtime on the fourth pass                  |
+| `i := 5` then `xs[i]`                 | aborts at runtime                                     |
+| `v.Push(1)` twice, then `v[5]`        | panics at runtime                                     |
 | `a := 2147483647 as i32; a + 1`       | prints `-2147483648`; undefined in a `--release` build |
 | 13! in an `int` (`i32`)                | prints a wrong number                                 |
-| `d := 0` then `10 / d`                | stops at run time                                     |
+| `d := 0` then `10 / d`                | stops at runtime                                      |
 | `p := null as Node*; p.key`           | prints `0` (the C compiler folds the undefined read)  |
 | `mem.Allocate(32) as i64*`, then `p[4]` | writes past the block, silently                     |
 
 The only compile-time checks were for literal indices (`xs[3]`), constant
 division by zero and shift widths. Everything that went through a variable,
-a loop counter or a length waited for the run-time checks, which a
+a loop counter or a length waited for the runtime checks, which a
 `--release` build removes.
 
 ## The goal
@@ -35,7 +35,7 @@ error[E146]: index out of bounds: 'i' is 3, but 'xs' has 3 elements (on pass 4 o
           'repeat xs.len() in i:' or 'each i, x in xs:'
 ```
 
-with no annotations, no new syntax, and no run-time cost.
+with no annotations, no new syntax, and no runtime cost.
 
 ## How it works
 
@@ -63,7 +63,7 @@ local and parameter, an abstract value (`RgV`):
 - A path that ends in `ret`, `throw`, `break`, `continue` or a call to a
   `noret` function (`panic`, `os.Exit`) does not reach the code after it, so
   `if i >= n: panic("bad index") end` protects what follows.
-- `switch` arms fall through to the next arm, as at run time; `break` leaves
+- `switch` arms fall through to the next arm, as at runtime; `break` leaves
   the switch.
 - Loops are solved to a fixpoint with widening, then analyzed once more with
   reporting on.
@@ -89,6 +89,8 @@ wrong. A warning (W147, W149, W151, W153, W154) means some value the analysis
 can see makes it go wrong, but other values do not; a check before the line
 silences it. A value the analysis knows nothing about (a parameter, a call
 result) is never reported, so the pass does not guess.
+
+A warning is only a warning: `salam check`, `salam run` and `salam build` print it and carry on, and the exit status stays 0. Only an error (E146, E148, E150, E152) stops the build.
 
 W147 is held to a stricter standard than the others, because index code is
 full of invariants the analysis cannot see. The first sweep over `compiler/`
@@ -119,15 +121,49 @@ shapes, each now excluded:
 | W153 | a pointer that is null on some paths reaching the read                       |
 | W154 | an explicit cast of a known value that does not fit and loses bits          |
 | W158 | memory from `mem.Allocate` that nothing frees, returns, stores or passes on |
+| E251 | a loop condition that only reads locals nothing changes and is always false |
+| E252 | the same, always true, in a loop whose body has no call and no way out       |
+
+A literal index or slice bound on a fixed array, or a literal index into a
+constant string (`xs[3]` on three elements, `xs[2:1]`, `"ab"[7]`), is checked
+by the type checker, not by this pass, so it is reported as E168 even with
+`--range-checks=off`.
 
 Unsigned arithmetic is not reported: it wraps by definition, and hashes rely
 on that. Signed overflow is reported because a `--release` build lets the
 backend assume it never happens. The constant folder (`sema_fold.salam`)
 reports E148 too, so `const B := A * 4096` no longer folds to `0` in silence
 when `A` is `1 << 20`; this is the rule Go, Swift and Rust apply to
-constants. Tests that check how each backend wraps at run time now pass
-their operands through a function, which is what code that wants run-time
+constants. Tests that check how each backend wraps at runtime now pass
+their operands through a function, which is what code that wants runtime
 wrapping looks like.
+
+### Loops that never run or never stop (E251, E252)
+
+`sema_fakeloop.salam` runs right after the range pass, once per function, and
+looks at every `until` and `for` loop whose condition is made only of
+`true`/`false`, integer literals, local variables, `not`, `and`, `or`,
+comparisons and `+ - *`. A variable counts only when all of these hold:
+
+- the function binds that name exactly once (no parameter, loop variable,
+  pattern or lambda parameter shares it), as a local with an initializer
+  the same rules can evaluate, declared in a scope that encloses the loop;
+- every write to it (assignment, `++`, `--`, a `&:` argument, a method call
+  or index on it, a tuple assignment) sits after the end of the loop in the
+  source and outside every loop that also contains this one. A write before
+  or inside the loop, in a lambda that precedes it, or in an outer loop's
+  later iterations leaves the condition unknown.
+
+A condition that evaluates to false is E251: the body never runs. One that
+evaluates to true is E252 only if the body also has no way out and no call:
+no `break`, `ret`, `throw`, `try`, `defer`, lambda or call of any kind,
+and is not just `continue` (the deliberate spin loop that E104 asks for, used by
+`noret` functions that never return), since
+a call can block, exit or panic. That keeps `until true:` with an `accept`
+or `Sleep` in it, and every spin on a global, a field or a `&:` parameter,
+out of the check. Constant conditions such as `until false:` are still
+reported by the type checker as E068 first; these codes cover conditions that
+only become constant through a variable. `--range-checks=off` turns both off.
 
 ### `repeat a to b` counts down
 
@@ -151,9 +187,9 @@ errors. Messages exist in English and Persian (`compiler/i18n.salam`).
   block, or bound by a `match` pattern is not tracked.
 - Calls are crossed in one way only: a function whose every `ret` returns
   `null` makes its result null at the call, so `p := find(3)` followed by
-  `p.key` is E152. A function that indexes a parameter with another
-  parameter, `xs[i]`, in a top-level statement that runs before anything
-  can return, makes each call check its arguments: `get(a, 4)` on a
+  `p.key` is E152. A function that reads one parameter at an index
+  taken from another, `xs[i]`, in a top-level statement that runs before
+  anything can return, makes each call check its arguments: `get(a, 4)` on a
   4-element `a` is E146 at the call, and the help names the line in `get`.
   Neither parameter may be assigned or passed by `&:` in the callee. An
   index that the callee guards first is not checked at the call.

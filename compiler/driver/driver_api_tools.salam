@@ -16,6 +16,22 @@ include cc "../condcomp.salam"
 include sm "../semantic/semantic.salam"
 include co "../sal_core.salam"
 include i18 "../i18n.salam"
+include pm "../pkgmgr/pkgmgr.salam"
+
+func bundle_usage(): str:
+    text := io.ReadFile(filepath.Join(sm.GetStdlibRoot(), "std/gui/webview/bundle/bundle.salam"))
+    open_mark := "const USAGE := `"
+    mark_at := str.IndexOf(text, open_mark)
+    if mark_at < 0:
+        ret ""
+    end
+    body_at := mark_at + str.Len(open_mark)
+    stop := str.IndexFrom(text, "`", body_at)
+    if stop < 0:
+        ret ""
+    end
+    ret str.Substr(text, body_at, stop - body_at)
+end
 
 pub func MaterializeSysroot(name: str, tar: void*, tar_len: i64, out &: str): bool:
     if tar == null or tar_len < (512 as i64):
@@ -37,26 +53,24 @@ pub func MaterializeSysroot(name: str, tar: void*, tar_len: i64, out &: str): bo
 end
 
 pub func Debug(opt &: Dr): int:
-    if opt.inputs.len() == 0:
+    if opt.inputs.Len() == 0:
         io.EPrintln("salam debug: no input file")
         ret 2
     end
     opt.debug_info = true
     if not opt.safe:
         opt.safe = true
-        opt.defines.push("SALAM_SAFE")
+        opt.defines.Push("SALAM_SAFE")
     end
     opt.command = CMD_BUILD
-    mut exe := opt.output
-    if str.Len(exe) == 0:
-        exe = module_of(opt.inputs.get(0)) + exe_suffix_for(opt.llvm_target)
-        opt.output = exe
+    if str.Len(opt.output) == 0:
+        opt.output = module_of(opt.inputs.Get(0)) + exe_suffix_for(opt.llvm_target)
     end
     rc := build_impl(opt)
     if rc != 0:
         ret rc
     end
-    target := str.Len(opt.exe_path) > 0 ? opt.exe_path : exe
+    target := str.Len(opt.exe_path) > 0 ? opt.exe_path : opt.output
 
     dbg := debug_tool_name()
     mut cmd := ""
@@ -96,7 +110,7 @@ pub func Debug(opt &: Dr): int:
 end
 
 pub func Memcheck(opt &: Dr): int:
-    if opt.inputs.len() == 0:
+    if opt.inputs.Len() == 0:
         io.EPrintln("salam memcheck: no input file")
         ret 2
     end
@@ -111,7 +125,7 @@ pub func Memcheck(opt &: Dr): int:
         io.EPrintln("salam memcheck: tcc does not support AddressSanitizer, and no")
         io.EPrintln("  Valgrind was found to check the binary instead.")
         io.EPrintln("  Use --cc=gcc or --cc=clang:")
-        io.EPrintln("    salam memcheck " + opt.inputs.get(0) + " --cc=gcc")
+        io.EPrintln("    salam memcheck " + opt.inputs.Get(0) + " --cc=gcc")
         io.EPrintln("  or install Valgrind: sudo apt-get install valgrind")
         ret 2
     end
@@ -119,13 +133,11 @@ pub func Memcheck(opt &: Dr): int:
     opt.asan = not use_valgrind
     if not opt.safe:
         opt.safe = true
-        opt.defines.push("SALAM_SAFE")
+        opt.defines.Push("SALAM_SAFE")
     end
     opt.command = CMD_BUILD
-    mut exe := opt.output
-    if str.Len(exe) == 0:
-        exe = module_of(opt.inputs.get(0)) + exe_suffix_for(opt.llvm_target)
-        opt.output = exe
+    if str.Len(opt.output) == 0:
+        opt.output = module_of(opt.inputs.Get(0)) + exe_suffix_for(opt.llvm_target)
     end
     if use_valgrind:
         println "salam memcheck: building with debug symbols for Valgrind..."
@@ -136,7 +148,7 @@ pub func Memcheck(opt &: Dr): int:
     if rc != 0:
         ret rc
     end
-    built := str.Len(opt.exe_path) > 0 ? opt.exe_path : exe
+    built := str.Len(opt.exe_path) > 0 ? opt.exe_path : opt.output
     mut target := ""
     if SALAM_OS_WINDOWS:
         target = built
@@ -150,7 +162,8 @@ pub func Memcheck(opt &: Dr): int:
     mut cmd := ""
     if use_valgrind:
         print "salam memcheck: running under Valgrind...\n\n"
-        cmd = "valgrind --leak-check=full --track-origins=yes --show-leak-kinds=all " + "--error-exitcode=1 " + shell_arg(target)
+        cmd = "valgrind --leak-check=full --track-origins=yes --show-leak-kinds=all " +
+            "--error-exitcode=1 " + shell_arg(target)
     else:
         if SALAM_OS_WINDOWS:
             println "salam memcheck: Valgrind is not available on Windows."
@@ -166,7 +179,8 @@ pub func Memcheck(opt &: Dr): int:
         println "\nsalam memcheck: no memory errors detected."
     else:
         io.EPrintln(
-            "\nsalam memcheck: errors detected (exit " + co.I64Toa(rc2 as i64) + "). Review the output above."
+            "\nsalam memcheck: errors detected (exit " + co.I64Toa(rc2 as i64) +
+                "). Review the output above."
         )
     end
     ret rc2 == 0 ? 0 : 1
@@ -176,7 +190,12 @@ pub func Repl(opt &: Dr): int:
     lgr := lg.New(opt.log_level, resolve_color(opt.color))
     pack := lp.Load(opt.lang)
     if pack == lp.LP_NONE:
-        lg.Log(lgr, lg.PH_DRIVER, lg.LOG_ERROR, co.Format1(i18.Tr("unknown language pack '%s'"), co.ArgStr(opt.lang)))
+        lg.Log(
+            lgr,
+            lg.PH_DRIVER,
+            lg.LOG_ERROR,
+            co.Format1(i18.Tr("unknown language pack '%s'"), co.ArgStr(opt.lang))
+        )
         ret 2
     end
     mut which := "general"
@@ -201,15 +220,37 @@ pub func Repl(opt &: Dr): int:
         if str.Len(line) == 0:
             continue
         end
-        if str.Equals(line, ":quit") or str.Equals(line, ":q") or str.Equals(line, "quit") or str.Equals(line, "exit") or str.Equals(line, "q"):
+        if str.Equals(
+            line, ":quit"
+        ) or str.Equals(line, ":q") or str.Equals(
+            line, "quit"
+        ) or str.Equals(line, "exit") or str.Equals(line, "q"):
             break
         end
 
         if str.Equals(line, ":help"):
             if opt.command == CMD_REPL_LAYOUT:
-                print "Layout REPL commands:\n" + "  :clear  erase accumulated session\n" + "  :defs   show current session\n" + "  :quit   exit  (also: :q  quit  exit  q  Ctrl-D)\n" + "\nType a 'layout: ... end' block to render HTML inline.\n" + "Blocks can span multiple lines - the REPL waits until every\n" + "':' opener has a matching 'end' (always lowercase) before running.\n" + "\nRoot-level attributes: title, lang, dir\n" + "Common elements:  box  heading  p  link  image  input  button\n" + "Element attrs:    content  color  background  font-size  ...\n" + "\nExample:\n" + `  layout: title = "Hi" box: heading: size = 1 content = "Hello" ` + "end end end\n"
+                print "Layout REPL commands:\n" + "  :clear  erase accumulated session\n" +
+                    "  :defs   show current session\n" +
+                    "  :quit   exit  (also: :q  quit  exit  q  Ctrl-D)\n" +
+                    "\nType a 'layout: ... end' block to render HTML inline.\n" +
+                    "Blocks can span multiple lines - the REPL waits until every\n" +
+                    "':' opener has a matching 'end' (always lowercase) before running.\n" +
+                    "\nRoot-level attributes: title, lang, dir\n" +
+                    "Common elements:  box  heading  p  link  image  input  button\n" +
+                    "Element attrs:    content  color  background  font-size  ...\n" +
+                    "\nExample:\n" +
+                    `  layout: title = "Hi" box: heading: size = 1 content = "Hello" ` +
+                    "end end end\n"
             else:
-                print "Commands:\n" + "  :run    compile + run the session (requires func main:)\n" + "  :clear  erase all accumulated definitions\n" + "  :defs   print current session\n" + "  :quit   exit  (also: :q  quit  exit  q  Ctrl-D)\n" + "\nTop-level defs (func/struct/enum/type) are accumulated.\n" + "Statements are wrapped in func main: and executed immediately.\n" + "Any block opened with ':' waits for a matching 'end' (lowercase).\n"
+                print "Commands:\n" +
+                    "  :run    compile + run the session (requires func main:)\n" +
+                    "  :clear  erase all accumulated definitions\n" +
+                    "  :defs   print current session\n" +
+                    "  :quit   exit  (also: :q  quit  exit  q  Ctrl-D)\n" +
+                    "\nTop-level defs (func/struct/enum/type) are accumulated.\n" +
+                    "Statements are wrapped in func main: and executed immediately.\n" +
+                    "Any block opened with ':' waits for a matching 'end' (lowercase).\n"
             end
             continue
         end
@@ -316,37 +357,53 @@ pub func Repl(opt &: Dr): int:
     ret 0
 end
 
+pub func BundleUsage(): str:
+    ret bundle_usage()
+end
+
 pub func Bundle(args: Vector<str>): int:
+    repeat args.Len() in hi:
+        if hi >= 2 and (str.Equals(args.Get(hi), "--help") or str.Equals(args.Get(hi), "-h")):
+            usage := bundle_usage()
+            if str.Len(usage) > 0:
+                println usage
+                ret 0
+            end
+        end
+    end
     work := os.TempDir() + "/salam-bundle-tool"
     if os.MkdirAll(work) != 0 and not os.IsDir(work):
         io.EPrintln("salam: cannot create " + work)
         ret 1
     end
-    if io.WriteFile(work + "/main.salam", "import gui.webview.bundle\nimport os\n\nfunc main:\n    ret bundle.Main(os.Args())\nend\n") < 0:
+    if io.WriteFile(
+        work + "/main.salam",
+        "import gui.webview.bundle\nimport os\n\nfunc main:\n    ret bundle.Main(os.Args())\nend\n"
+    ) < 0:
         io.EPrintln("salam: cannot write " + work + "/main.salam")
         ret 1
     end
     here := os.Cwd()
-    mut self_path := args.get(0)
+    mut self_path := args.Get(0)
     if str.Contains(self_path, "/") or str.Contains(self_path, "\\"):
         if not filepath.IsAbs(self_path):
             self_path = filepath.Join(here, self_path)
         end
     end
     mut run_args := Vector {} as Vector<str>
-    defer run_args.free()
-    run_args.push("run")
-    run_args.push("main.salam")
-    run_args.push("--log-level=error")
+    defer run_args.Free()
+    run_args.Push("run")
+    run_args.Push("main.salam")
+    run_args.Push("--log-level=error")
     if not SALAM_ARCH_ARM:
-        run_args.push("--backend=native")
+        run_args.Push("--backend=native")
     end
-    run_args.push("--")
-    run_args.push("--cwd=" + here)
-    run_args.push("--salam=" + self_path)
-    repeat args.len() in i:
+    run_args.Push("--")
+    run_args.Push("--cwd=" + here)
+    run_args.Push("--salam=" + self_path)
+    repeat args.Len() in i:
         if i >= 2:
-            run_args.push(args.get(i))
+            run_args.Push(args.Get(i))
         end
     end
     if os.Chdir(work) != 0:
@@ -362,4 +419,12 @@ pub func Bundle(args: Vector<str>): int:
     process.Cleanup(child)
     _back := os.Chdir(here)
     ret code
+end
+
+pub func WarnProject(opt: Dr, dir: str):
+    warn_project(opt, dir)
+end
+
+pub func WinFromProject(opt &: Dr, info: pm.PkgInfo, dir: str):
+    win_from_project(opt, info, dir)
 end

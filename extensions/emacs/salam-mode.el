@@ -2,7 +2,7 @@
 
 ;; Author: The Salam Team
 ;; URL: https://github.com/SalamLang/Salam
-;; Version: 0.6.3
+;; Version: 0.7.5
 ;; Package-Requires: ((emacs "26.1"))
 ;; Keywords: languages salam
 ;; SPDX-License-Identifier: MIT
@@ -29,8 +29,7 @@
 
 (defcustom salam-lang "auto"
   "Keyword pack passed to the compiler as --lang.
-\"auto\" reads a language directive from the buffer, then falls back to
-detecting the script the buffer is written in."
+\"auto\" passes nothing, so the compiler detects the language of each file."
   :type '(choice (const "auto") (const "en") (const "fa"))
   :group 'salam)
 
@@ -60,16 +59,36 @@ An empty string lets the compiler find it."
   :type '(choice (const "auto") (const "en") (const "fa"))
   :group 'salam)
 
-(defcustom salam-run-command "exec"
+(defcustom salam-backend "auto"
+  "How ‘salam-run’ and ‘salam-build’ work when no platform is chosen.
+\"auto\" is the compiler default, the native code generator.  \"native\",
+\"llvm\" and \"c\" name a backend; \"vm\" and \"tree\" interpret the
+program (run only).  Any value but \"auto\" needs Salam 0.7.4 or newer."
+  :type '(choice (const "auto") (const "native") (const "llvm") (const "c")
+                 (const "vm") (const "tree"))
+  :group 'salam)
+
+(defcustom salam-run-command "run"
   "Subcommand ‘salam-run’ uses.
-\"exec\" is the tree-walking interpreter and needs no C toolchain."
+Older setting.  \"exec\" is the same as ‘salam-backend’ \"vm\"."
   :type '(choice (const "exec") (const "run"))
+  :group 'salam)
+
+(defcustom salam-switch-lint "off"
+  "Style check for if-chains that could be a switch (W145).
+Accepted values: \"off\", \"warn\", \"error\", \"fix\"."
+  :type '(choice (const "off") (const "warn") (const "error") (const "fix"))
+  :group 'salam)
+
+(defcustom salam-switch-lint-min 4
+  "Minimum number of if-cases to report when ‘salam-switch-lint’ is enabled."
+  :type 'integer
   :group 'salam)
 
 (defconst salam-conditional-keywords '("if" "else" "match" "switch" "اگر" "وگرنه" "همخوان" "ترابرد"))
 (defconst salam-loop-keywords '("until" "repeat" "each" "تا" "تکرار" "هر"))
 (defconst salam-statement-keywords '("ret" "end" "break" "continue" "defer" "to" "by" "in" "try" "catch" "throw" "برگشت" "پایان" "بشکن" "گذر" "دیرکن" "تا" "هر" "در" "تلاش" "گرفتن خطا" "پرتاب خطا"))
-(defconst salam-storage-keywords '("mut" "const" "extern" "pub" "inline" "noinline" "pure" "noret" "deprecated" "export" "throws" "ناپایا" "پایا" "درون‌داد" "همگانی" "درخط" "نادرخط" "ناب" "نابرگشت" "بی‌کاره" "برون‌داد" "خطادار"))
+(defconst salam-storage-keywords '("mut" "const" "extern" "pub" "inline" "noinline" "pure" "noret" "deprecated" "export" "ناپایا" "پایا" "درون‌داد" "همگانی" "درخط" "نادرخط" "ناب" "نابرگشت" "بی‌کاره" "برون‌داد"))
 (defconst salam-other-keywords '("on" "as" "page" "impl" "بر" "برگردان" "صفحه" "کاربست"))
 (defconst salam-function-keywords '("func" "تابع"))
 (defconst salam-structure-keywords '("type" "struct" "enum" "interface" "component" "گونه" "ساختار" "جداشمار" "میانجی" "بخش"))
@@ -80,14 +99,14 @@ An empty string lets the compiler find it."
 (defconst salam-type-keywords '("void" "bool" "char" "str" "uchar" "i8" "i16" "i32" "int" "i64" "u8" "u16" "u32" "uint" "u64" "usize" "size" "f32" "float" "f64" "i128" "u128" "تهی" "منطقی" "نویسه" "رشته" "یونیکد" "صحیح۸" "صحیح۱۶" "صحیح۳۲" "صحیح" "صحیح۶۴" "صحیح8" "صحیح16" "صحیح32" "صحیح64" "طبیعی۸" "طبیعی۱۶" "طبیعی۳۲" "طبیعی" "طبیعی۶۴" "طبیعی8" "طبیعی16" "طبیعی32" "طبیعی64" "اندازه مثبت" "اندازه" "اعشار۳۲" "اعشار" "اعشار۶۴" "اعشار32" "اعشار64" "صحیح۱۲۸" "صحیح128" "طبیعی۱۲۸" "طبیعی128"))
 (defconst salam-auto-keywords '("auto" "خودکار" "تلقائي"))
 (defconst salam-builtin-type-keywords '("وکتور" "Vector" "نگاشت" "HashMap" "پیمایشگرنگاشت" "MapIter" "پرونده" "File" "گوناگون" "Variant"))
-(defconst salam-builtin-keywords '("print" "println" "printerr" "printerrln" "input" "چاپ" "سرچاپ" "نادرست‌چاپ" "نادرست‌سرچاپ" "ورودی"))
-(defconst salam-word-operators '("and" "or" "not" "eq" "neq" "lt" "gt" "lte" "gte" "و" "یا" "برابر" "نابرابر" "وارونه" "کوچکتر" "بزرگتر" "کوچکتربرابر" "بزرگتربرابر"))
-(defconst salam-contextual-keywords '("link" "static" "dynamic" "framework" "پیوند" "ایستا" "پویا" "چارچوب" "dyn" "go" "برو"))
+(defconst salam-builtin-keywords '("print" "println" "printerr" "printerrln" "input" "چاپ" "سرچاپ" "نادرست‌چاپ" "نادرست‌سرچاپ" "ورودی" "size" "اندازه"))
+(defconst salam-word-operators '("and" "or" "not" "و" "یا" "برابر" "نابرابر" "وارونه" "کوچکتر" "بزرگتر" "کوچکتربرابر" "بزرگتربرابر"))
+(defconst salam-contextual-keywords '("link" "static" "dynamic" "framework" "پیوند" "ایستا" "پویا" "چارچوب" "dyn" "go" "برو" "server" "سرور"))
 (defconst salam-directive-keywords '("mode" "title" "lang" "dir" "name" "version"))
-(defconst salam-builtin-methods '("بیفزا" "push" "دربیاور" "pop" "بگیر" "get" "ارجاع" "ref" "بنشان" "set" "طول" "len" "ظرفیت" "cap" "آزادکن" "free" "درج" "put" "دارد" "has" "حذف" "remove" "اندازه" "size" "پیمایش" "iter" "داردبعدی" "has_next" "کلید" "key" "مقدار" "value" "بعدی" "next" "خواندن" "read" "خواندن خط" "readline" "نوشتن" "write" "جابجایی" "seek" "ببند" "close" "پیوست" "concat" "زیررشته" "substr" "بیاب" "find" "بشکاف" "split" "پیراست" "trim" "به صحیح" "to_int" "به اعشار" "to_float" "شمارنویسه" "char_count" "نویسه شماره" "char_at" "زیررشته نویسه" "char_substr" "بیاب نویسه" "char_find" "شروع با" "starts_with" "ختم با" "ends_with" "دربردارد" "includes" "رونوشت" "copy" "رونوشت عمیق" "deep_copy" "بایت ها" "bytes" "کوچک" "lower" "بزرگ" "upper" "تکرار" "repeat"))
+(defconst salam-builtin-methods '("بیفزا" "push" "دربیاور" "pop" "بگیر" "get" "دریافت با پیش فرض" "get_or" "ارجاع" "ref" "بنشان" "set" "طول" "len" "ظرفیت" "cap" "آزادکن" "free" "درج" "put" "دارد" "has" "حذف" "remove" "اندازه" "size" "خالی است" "is_empty" "پیمایش" "iter" "داردبعدی" "has_next" "کلید" "key" "مقدار" "value" "بعدی" "next" "خواندن" "read" "خواندن خط" "readline" "نوشتن" "write" "جابجایی" "seek" "ببند" "close" "پیوست" "concat" "زیررشته" "substr" "بیاب" "find" "بشکاف" "split" "پیراست" "trim" "به صحیح" "to_int" "به اعشار" "to_float" "شمارنویسه" "char_count" "نویسه شماره" "char_at" "زیررشته نویسه" "char_substr" "بیاب نویسه" "char_find" "شروع با" "starts_with" "ختم با" "ends_with" "دربردارد" "includes" "رونوشت" "copy" "رونوشت عمیق" "deep_copy" "بایت ها" "bytes" "کوچک" "lower" "بزرگ" "upper" "تکرار" "repeat" "به رشته" "to_str"))
 (defconst salam-end-keywords '("end" "پایان"))
 (defconst salam-else-keywords '("else" "catch" "وگرنه" "گرفتن خطا"))
-(defconst salam-all-keywords '("ret" "if" "else" "until" "end" "break" "continue" "defer" "repeat" "to" "by" "each" "in" "match" "switch" "try" "catch" "throw" "برگشت" "اگر" "وگرنه" "تا" "پایان" "بشکن" "گذر" "دیرکن" "تکرار" "هر" "در" "همخوان" "ترابرد" "تلاش" "گرفتن خطا" "پرتاب خطا" "func" "on" "mut" "const" "type" "struct" "enum" "import" "as" "page" "package" "extern" "interface" "pub" "inline" "noinline" "pure" "noret" "deprecated" "component" "impl" "include" "export" "throws" "بر" "ناپایا" "پایا" "گونه" "ساختار" "جداشمار" "واردسازی" "برگردان" "صفحه" "بسته" "درون‌داد" "میانجی" "همگانی" "درخط" "نادرخط" "ناب" "نابرگشت" "بی‌کاره" "بخش" "کاربست" "فراخوانی" "برون‌داد" "تابع" "خطادار" "true" "false" "null" "درست" "نادرست" "پوچ" "this" "این" "print" "println" "printerr" "printerrln" "input" "چاپ" "سرچاپ" "نادرست‌چاپ" "نادرست‌سرچاپ" "ورودی" "and" "or" "not" "eq" "neq" "lt" "gt" "lte" "gte" "و" "یا" "برابر" "نابرابر" "وارونه" "کوچکتر" "بزرگتر" "کوچکتربرابر" "بزرگتربرابر"))
+(defconst salam-all-keywords '("ret" "if" "else" "until" "end" "break" "continue" "defer" "repeat" "to" "by" "each" "in" "match" "switch" "try" "catch" "throw" "برگشت" "اگر" "وگرنه" "تا" "پایان" "بشکن" "گذر" "دیرکن" "تکرار" "هر" "در" "همخوان" "ترابرد" "تلاش" "گرفتن خطا" "پرتاب خطا" "func" "on" "mut" "const" "type" "struct" "enum" "import" "as" "page" "package" "extern" "interface" "pub" "inline" "noinline" "pure" "noret" "deprecated" "component" "impl" "include" "export" "بر" "ناپایا" "پایا" "گونه" "ساختار" "جداشمار" "واردسازی" "برگردان" "صفحه" "بسته" "درون‌داد" "میانجی" "همگانی" "درخط" "نادرخط" "ناب" "نابرگشت" "بی‌کاره" "بخش" "کاربست" "فراخوانی" "برون‌داد" "تابع" "true" "false" "null" "درست" "نادرست" "پوچ" "this" "این" "print" "println" "printerr" "printerrln" "input" "چاپ" "سرچاپ" "نادرست‌چاپ" "نادرست‌سرچاپ" "ورودی" "size" "اندازه" "and" "or" "not" "و" "یا" "برابر" "نابرابر" "وارونه" "کوچکتر" "بزرگتر" "کوچکتربرابر" "بزرگتربرابر"))
 
 (defconst salam--ident-chars "[[:alnum:]_؀-ۿݐ-ݿࢠ-ࣿﭐ-﷿ﹰ-﻿‌‍]"
   "Character class matching one identifier character, Arabic script included.")
@@ -240,6 +259,9 @@ one is cut out of the string so that its code is highlighted as code."
    (cons (salam--words salam-builtin-keywords) 'font-lock-builtin-face)
    (cons (concat "\\.\\(" (regexp-opt salam-builtin-methods) "\\)\\>") '(1 font-lock-builtin-face))
    (cons (concat "\\(" salam--ident "\\)\\s-*(") '(1 font-lock-function-name-face))
+   (cons "#\\(?:[0-9A-Fa-f]\\{8\\}\\|[0-9A-Fa-f]\\{6\\}\\|[0-9A-Fa-f]\\{3,4\\}\\)\\>" 'font-lock-constant-face)
+   (cons (concat "\\<" salam--digit "[0-9٠-٩۰-۹_]*\\(?:\\." salam--digit "[0-9٠-٩۰-۹_]*\\)?\\(?:vmin\\|vmax\\|turn\\|rem\\|deg\\|rad\\|px\\|em\\|vw\\|vh\\|fr\\|ms\\|s\\)\\>") 'font-lock-constant-face)
+   (cons (concat "\\<" salam--digit "[0-9٠-٩۰-۹_]*\\(?:\\." salam--digit "[0-9٠-٩۰-۹_]*\\)?[%٪]\\(?:[[:space:],)}]\\|$\\)") 'font-lock-constant-face)
    (cons (concat "\\<" salam--digit "[" "0-9٠-٩۰-۹" "_]*\\(\\." salam--digit "[0-9٠-٩۰-۹_]*\\)?\\(?:[eE][+-]?" salam--digit "+\\)?f?\\>")
          'font-lock-constant-face)
    (cons "\\<0[xX][0-9A-Fa-f][0-9A-Fa-f_]*\\>" 'font-lock-constant-face)
@@ -290,25 +312,23 @@ Return nil when there is none."
       (setq target (- target salam-indent-offset)))
     (indent-line-to (max target 0))))
 
-(defun salam--detect-lang ()
-  "Return the keyword pack this buffer is written in: \"en\" or \"fa\"."
-  (if (member salam-lang '("en" "fa"))
-      salam-lang
-    (save-excursion
-      (goto-char (point-min))
-      (let ((head (buffer-substring-no-properties
-                   (point-min) (min (point-max) (+ (point-min) 4000)))))
-        (cond
-         ((string-match "\\(?:lang\\|LANG\\|\u0632\u0628\u0627\u0646\\)[ \t]*:[ \t]*\\([A-Za-z][A-Za-z]\\)" head)
-          (downcase (match-string 1 head)))
-         ((>= (length (replace-regexp-in-string "[^\u0600-\u06ff\ufb50-\ufeff]" "" head)) 3) "fa")
-         (t "en"))))))
+(defun salam--lang-args ()
+  "Return the --lang option, or nil to let the compiler detect the language."
+  (when (member salam-lang '("en" "fa"))
+    (list (concat "--lang=" salam-lang))))
 
 (defun salam--common-args ()
   "Return the compiler options every invocation carries."
-  (append (list (concat "--lang=" (salam--detect-lang)))
+  (append (salam--lang-args)
           (unless (string-empty-p salam-stdlib-path)
             (list (concat "--stdlib-path=" salam-stdlib-path)))))
+
+(defun salam--switch-lint-args ()
+  "Return switch-lint options when enabled."
+  (if (member salam-switch-lint '("warn" "error" "fix"))
+      (list (concat "--switch-lint=" salam-switch-lint)
+            (concat "--switch-lint-min=" (number-to-string salam-switch-lint-min)))
+    nil))
 
 (defun salam--null-device ()
   "Return the platform's bit bucket."
@@ -330,17 +350,11 @@ command line containing nil."
     (save-buffer))
   (buffer-file-name))
 
-(defun salam-run ()
-  "Run the current buffer's file."
-  (interactive)
-  (salam--compile (append (list salam-run-command (salam--current-file) "--error-style=gcc")
-                          (salam--common-args))))
-
-(defun salam-build ()
-  "Compile the current buffer's file to an executable."
-  (interactive)
-  (salam--compile (append (list "build" (salam--current-file) "--error-style=gcc")
-                          (salam--common-args))))
+(declare-function salam-run "salam-project")
+(declare-function salam-build "salam-project")
+(declare-function salam-select-platform "salam-project")
+(declare-function salam-new-project "salam-project")
+(declare-function salam-goto-enclosing-block "salam-project")
 
 (defun salam-check ()
   "Type-check the current buffer's file without running it."
@@ -350,7 +364,8 @@ command line containing nil."
                                 (concat "--xml-out=" (salam--null-device))
                                 "--error-style=gcc"
                                 "--log-level=error")
-                          (salam--common-args))))
+                          (salam--common-args)
+                          (salam--switch-lint-args))))
 
 (defun salam-format-buffer ()
   "Reformat the buffer with ‘salam format’, keeping point where it is."
@@ -475,5 +490,7 @@ command line containing nil."
       (add-to-list 'yas-snippet-dirs directory t))))
 
 (provide 'salam-mode)
+
+(require 'salam-project)
 
 ;;; salam-mode.el ends here

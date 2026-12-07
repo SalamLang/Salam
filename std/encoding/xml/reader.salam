@@ -28,6 +28,7 @@ struct ReadFail:
     pub code: str = ""
     pub message: str = ""
     pub offset: int = 0
+    pub owned: bool = false
 end
 
 @en "ParseOptions"
@@ -118,13 +119,13 @@ func decode_cp(p: i8*, n: int, at: int, width &: int): int:
     width = 1
     b0 := xub(p, at)
     if b0 < 0x80: ret b0 end
-    if b0 < 0xC0 or b0 >= 0xF8: ret 0 - 1 end
+    if b0 < 0xC0 or b0 >= 0xF8: ret -1 end
     mut need := 1
     if b0 >= 0xE0: need = 2 end
     if b0 >= 0xF0: need = 3 end
-    if at + need >= n: ret 0 - 1 end
+    if at + need >= n: ret -1 end
     repeat need in k:
-        if (xub(p, at + 1 + k) & 0xC0) != 0x80: ret 0 - 1 end
+        if (xub(p, at + 1 + k) & 0xC0) != 0x80: ret -1 end
     end
     if b0 >= 0xC0 and b0 < 0xE0 and at + 1 < n:
         width = 2
@@ -136,19 +137,21 @@ func decode_cp(p: i8*, n: int, at: int, width &: int): int:
     end
     if b0 >= 0xF0 and at + 3 < n:
         width = 4
-        ret ((b0 & 0x07) << 18) | ((xub(p, at + 1) & 0x3F) << 12) | ((xub(p, at + 2) & 0x3F) << 6) | (xub(p, at + 3) & 0x3F)
+        ret ((b0 & 0x07) << 18) | ((xub(p, at + 1) & 0x3F) << 12) | ((xub(p, at +
+            2) & 0x3F) << 6) | (xub(p, at +
+            3) & 0x3F)
     end
-    ret 0 - 1
+    ret -1
 end
 
 func index_lines(text: str): Vector<int>:
     mut out := Vector {} as Vector<int>
-    out.push(0)
+    out.Push(0)
     n := str.Len(text)
     p := xbp(text)
     mut i := 0
     until i < n:
-        if xub(p, i) == 10: out.push(i + 1) end
+        if xub(p, i) == 10: out.Push(i + 1) end
         i++
     end
     ret out
@@ -156,10 +159,10 @@ end
 
 func line_of(starts &: Vector<int>, offset: int): int:
     mut lo := 0
-    mut hi := starts.len() - 1
+    mut hi := starts.Len() - 1
     until lo < hi:
         mid := (lo + hi + 1) / 2
-        if starts.get(mid) <= offset: lo = mid
+        if starts.Get(mid) <= offset: lo = mid
         else:
             hi = mid - 1
         end
@@ -186,9 +189,28 @@ func fail_end(err &: ReadFail, rd &: Reader, offset: int, code: str, message: st
     fail_kind(err, offset, kind, code, message)
 end
 
+func fail_owned_kind(err &: ReadFail, offset: int, kind: ErrorKind, code: str, message: str):
+    if not err.ok:
+        mem.Free(message as void*)
+        ret
+    end
+    fail_kind(err, offset, kind, code, message)
+    err.owned = true
+end
+
+func fail_owned_at(err &: ReadFail, offset: int, message: str):
+    fail_owned_kind(err, offset, ErrorKind.Syntax, "", message)
+end
+
+func fail_owned_end(err &: ReadFail, rd &: Reader, offset: int, code: str, message: str):
+    mut kind := ErrorKind.Syntax
+    if offset >= rd.n: kind = ErrorKind.UnexpectedEnd end
+    fail_owned_kind(err, offset, kind, code, message)
+end
+
 func offset_of(rd &: Reader, line: int, col: int): int:
-    if line < 1 or line > rd.line_starts.len(): ret 0 end
-    ret rd.line_starts.get(line - 1) + col - 1
+    if line < 1 or line > rd.line_starts.Len(): ret 0 end
+    ret rd.line_starts.Get(line - 1) + col - 1
 end
 
 func encode_cp(sb &: str.StringBuilder, cp: int):
@@ -240,19 +262,38 @@ func skip_space(rd &: Reader, p: i8*, at: int): int:
 end
 
 func expand_entities(
-    d &: Document, rd &: Reader, raw: str, at: int, in_attribute: bool, opts: ParseOptions, depth: int, err &: ReadFail
+    d &: Document,
+    rd &: Reader,
+    raw: str,
+    at: int,
+    in_attribute: bool,
+    opts: ParseOptions,
+    depth: int,
+    err &: ReadFail
 ): str:
     if not str.Contains(raw, "&"): ret str.Clone(raw) end
     mut ceiling := opts.max_entity_depth
     if ceiling <= 0: ceiling = EntityDepthLimit end
     if depth > ceiling:
-        fail_kind(err, at, ErrorKind.OutOfRange, "xml.entity_limit", "an entity expands into itself, or nests deeper than the parser allows")
+        fail_kind(
+            err,
+            at,
+            ErrorKind.OutOfRange,
+            "xml.entity_limit",
+            "an entity expands into itself, or nests deeper than the parser allows"
+        )
         ret ""
     end
     mut budget := opts.max_entity_expansion
     if budget <= 0: budget = EntityExpansionLimit end
     if rd.expanded > budget:
-        fail_kind(err, at, ErrorKind.OutOfRange, "xml.entity_limit", "the entities in this document expand to more text than the parser allows")
+        fail_kind(
+            err,
+            at,
+            ErrorKind.OutOfRange,
+            "xml.entity_limit",
+            "the entities in this document expand to more text than the parser allows"
+        )
         ret ""
     end
     mut sb := str.NewBuilder()
@@ -316,11 +357,15 @@ func expand_entities(
                 end
             end
             if not good:
-                fail_at(err, at + i, "\"&" + body + ";\" is not a character reference")
+                fail_owned_at(err, at + i, "\"&" + body + ";\" is not a character reference")
                 break
             end
             if not valid_char_cp(cp):
-                fail_at(err, at + i, "the character reference \"&" + body + ";\" is not a legal XML character")
+                fail_owned_at(
+                    err,
+                    at + i,
+                    "the character reference \"&" + body + ";\" is not a legal XML character"
+                )
                 break
             end
             encode_cp(sb, cp)
@@ -336,19 +381,27 @@ func expand_entities(
             mut known := false
             mut value := ""
             mut e := 0
-            until e < d.entity_names.len():
-                if d.entity_names.get(e) == body:
+            until e < d.entity_names.Len():
+                if d.entity_names.Get(e) == body:
                     known = true
-                    value = d.entity_values.get(e)
+                    value = d.entity_values.Get(e)
                 end
                 e++
             end
             if not known:
-                fail_kind(err, at + i, ErrorKind.NotFound, "xml.undeclared_entity", "the entity \"&" + body + ";\" is not declared")
+                fail_owned_kind(
+                    err,
+                    at + i,
+                    ErrorKind.NotFound,
+                    "xml.undeclared_entity",
+                    "the entity \"&" + body + ";\" is not declared"
+                )
                 break
             end
             if in_attribute and str.Contains(value, "<"):
-                fail_at(err, at + i, "the entity \"&" + body + ";\" puts a '<' in an attribute value")
+                fail_owned_at(
+                    err, at + i, "the entity \"&" + body + ";\" puts a '<' in an attribute value"
+                )
                 break
             end
             if opts.expand_entities:
@@ -358,7 +411,13 @@ func expand_entities(
                 str.BufAppend(sb, piece)
                 release(piece)
                 if rd.expanded > budget:
-                    fail_kind(err, at + i, ErrorKind.OutOfRange, "xml.entity_limit", "the entities in this document expand to more text than the parser allows")
+                    fail_kind(
+                        err,
+                        at + i,
+                        ErrorKind.OutOfRange,
+                        "xml.entity_limit",
+                        "the entities in this document expand to more text than the parser allows"
+                    )
                     break
                 end
             else:
@@ -373,22 +432,22 @@ func expand_entities(
 end
 
 func scope_push(sc &: Scope):
-    sc.marks.push(sc.prefixes.len())
+    sc.marks.Push(sc.prefixes.Len())
 end
 
 func scope_pop(sc &: Scope):
-    if sc.marks.len() == 0: ret end
-    mark := sc.marks.get(sc.marks.len() - 1)
-    sc.marks.pop()
-    until sc.prefixes.len() > mark:
-        sc.prefixes.pop()
-        sc.uris.pop()
+    if sc.marks.Len() == 0: ret end
+    mark := sc.marks.Get(sc.marks.Len() - 1)
+    sc.marks.Pop()
+    until sc.prefixes.Len() > mark:
+        sc.prefixes.Pop()
+        sc.uris.Pop()
     end
 end
 
 func scope_bind(sc &: Scope, prefix: str, uri: str):
-    sc.prefixes.push(prefix)
-    sc.uris.push(uri)
+    sc.prefixes.Push(prefix)
+    sc.uris.Push(uri)
 end
 
 func scope_lookup(sc &: Scope, prefix: str, found &: bool): str:
@@ -401,11 +460,11 @@ func scope_lookup(sc &: Scope, prefix: str, found &: bool): str:
         found = true
         ret XMLNSNamespaceURI
     end
-    mut i := sc.prefixes.len() - 1
+    mut i := sc.prefixes.Len() - 1
     until i >= 0:
-        if sc.prefixes.get(i) == prefix:
+        if sc.prefixes.Get(i) == prefix:
             found = true
-            ret sc.uris.get(i)
+            ret sc.uris.Get(i)
         end
         i--
     end
@@ -417,9 +476,9 @@ func scope_lookup(sc &: Scope, prefix: str, found &: bool): str:
 end
 
 func scope_free(sc &: Scope):
-    sc.prefixes.free()
-    sc.uris.free()
-    sc.marks.free()
+    sc.prefixes.Free()
+    sc.uris.Free()
+    sc.marks.Free()
 end
 
 func split_qname(name: str, prefix &: str, local &: str): bool:
@@ -439,7 +498,7 @@ end
 
 func read_quoted(rd &: Reader, p: i8*, at: int, stop &: int, err &: ReadFail, what: str): str:
     if at >= rd.n or (xub(p, at) != 34 and xub(p, at) != 39):
-        fail_at(err, at, what + " must be in quotes")
+        fail_owned_at(err, at, what + " must be in quotes")
         stop = at
         ret ""
     end
@@ -449,7 +508,7 @@ func read_quoted(rd &: Reader, p: i8*, at: int, stop &: int, err &: ReadFail, wh
         i++
     end
     if i >= rd.n:
-        fail_kind(err, at, ErrorKind.UnexpectedEnd, "xml.unclosed", what + " is never closed")
+        fail_owned_kind(err, at, ErrorKind.UnexpectedEnd, "xml.unclosed", what + " is never closed")
         stop = rd.n
         ret ""
     end
@@ -483,7 +542,7 @@ func read_declaration(d &: Document, rd &: Reader, p: i8*, at: int, err &: ReadF
         end
         i = skip_space(rd, p, stop)
         if i >= rd.n or xub(p, i) != 61:
-            fail_at(err, i, "the XML declaration is missing '=' after " + field)
+            fail_owned_at(err, i, "the XML declaration is missing '=' after " + field)
             ret rd.n
         end
         i = skip_space(rd, p, i + 1)
@@ -497,7 +556,7 @@ func read_declaration(d &: Document, rd &: Reader, p: i8*, at: int, err &: ReadF
             end
             d.standalone = text
         else:
-            fail_at(err, i, "the XML declaration has no field called " + field)
+            fail_owned_at(err, i, "the XML declaration has no field called " + field)
             ret rd.n
         end
         i = skip_space(rd, p, stop)
@@ -540,8 +599,8 @@ func register_entities(d &: Document, subset: str):
                 k++
             end
             if str.Len(name) > 0:
-                d.entity_names.push(name)
-                d.entity_values.push(own(d, str.Substr(subset, vstart, k - vstart)))
+                d.entity_names.Push(name)
+                d.entity_values.Push(own(d, str.Substr(subset, vstart, k - vstart)))
             end
             i = k + 1
         else:
@@ -575,7 +634,7 @@ func read_doctype(d &: Document, rd &: Reader, p: i8*, at: int, err &: ReadFail)
         if not err.ok: ret rd.n end
         i = skip_space(rd, p, stop)
     else str.Len(word) > 0:
-        fail_at(err, i, "a document type declaration takes SYSTEM or PUBLIC, not " + word)
+        fail_owned_at(err, i, "a document type declaration takes SYSTEM or PUBLIC, not " + word)
         ret rd.n
     end
     if i < rd.n and xub(p, i) == 91:
@@ -589,7 +648,13 @@ func read_doctype(d &: Document, rd &: Reader, p: i8*, at: int, err &: ReadFail)
             j++
         end
         if depth > 0:
-            fail_kind(err, i, ErrorKind.UnexpectedEnd, "xml.unclosed", "the internal subset is never closed")
+            fail_kind(
+                err,
+                i,
+                ErrorKind.UnexpectedEnd,
+                "xml.unclosed",
+                "the internal subset is never closed"
+            )
             ret rd.n
         end
         d.internal_subset = own(d, str.Substr(rd.text, i + 1, j - i - 2))
@@ -640,13 +705,19 @@ func read_instruction(
         ret rd.n
     end
     mut i := stop
-    mut close := 0 - 1
+    mut close := -1
     until i + 1 < rd.n and close < 0:
         if xub(p, i) == 63 and xub(p, i + 1) == 62: close = i end
         i++
     end
     if close < 0:
-        fail_kind(err, at, ErrorKind.UnexpectedEnd, "xml.unclosed", "a processing instruction is never closed")
+        fail_kind(
+            err,
+            at,
+            ErrorKind.UnexpectedEnd,
+            "xml.unclosed",
+            "a processing instruction is never closed"
+        )
         ret rd.n
     end
     raw_data := str.Substr(rd.text, stop, close - stop)
@@ -662,13 +733,15 @@ end
 func read_cdata(d &: Document, rd &: Reader, p: i8*, at: int, parent: int, err &: ReadFail): int:
     start := at + 9
     mut i := start
-    mut close := 0 - 1
+    mut close := -1
     until i + 2 < rd.n and close < 0:
         if xub(p, i) == 93 and xub(p, i + 1) == 93 and xub(p, i + 2) == 62: close = i end
         i++
     end
     if close < 0:
-        fail_kind(err, at, ErrorKind.UnexpectedEnd, "xml.unclosed", "a CDATA section is never closed")
+        fail_kind(
+            err, at, ErrorKind.UnexpectedEnd, "xml.unclosed", "a CDATA section is never closed"
+        )
         ret rd.n
     end
     id := CreateCData(d, own(d, str.Substr(rd.text, start, close - start)))
@@ -678,10 +751,10 @@ end
 
 func place(d &: Document, rd &: Reader, id: int, parent: int, offset: int):
     idx := line_of(rd.line_starts, offset)
-    mut n := d.nodes.get(id)
+    mut n := d.nodes.Get(id)
     n.line = idx + 1
-    n.col = offset - rd.line_starts.get(idx) + 1
-    d.nodes.set(id, n)
+    n.col = offset - rd.line_starts.Get(idx) + 1
+    d.nodes.Set(id, n)
     attach(d, parent, id)
 end
 
@@ -708,11 +781,20 @@ func read_text_run(
         mut width := 0
         cp := decode_cp(p, rd.n, i, width)
         if cp < 0:
-            fail_kind(err, i, ErrorKind.InvalidUtf8, "xml.invalid_utf8", "the document is not valid UTF-8")
+            fail_kind(
+                err, i, ErrorKind.InvalidUtf8, "xml.invalid_utf8",
+                "the document is not valid UTF-8"
+            )
             ret rd.n
         end
         if not valid_char_cp(cp):
-            fail_kind(err, i, ErrorKind.Syntax, "xml.invalid_char", "the document holds a character XML does not allow")
+            fail_kind(
+                err,
+                i,
+                ErrorKind.Syntax,
+                "xml.invalid_char",
+                "the document holds a character XML does not allow"
+            )
             ret rd.n
         end
         i += width
@@ -743,7 +825,15 @@ func read_text_run(
 end
 
 func read_attributes(
-    d &: Document, rd &: Reader, p: i8*, at: int, id: int, sc &: Scope, opts: ParseOptions, self_closing &: bool, err &: ReadFail
+    d &: Document,
+    rd &: Reader,
+    p: i8*,
+    at: int,
+    id: int,
+    sc &: Scope,
+    opts: ParseOptions,
+    self_closing &: bool,
+    err &: ReadFail
 ): int:
     mut i := at
     self_closing = false
@@ -751,7 +841,9 @@ func read_attributes(
         before := i
         i = skip_space(rd, p, i)
         if i >= rd.n:
-            fail_kind(err, at, ErrorKind.UnexpectedEnd, "xml.unclosed_tag", "a start tag is never closed")
+            fail_kind(
+                err, at, ErrorKind.UnexpectedEnd, "xml.unclosed_tag", "a start tag is never closed"
+            )
             ret rd.n
         end
         c := xub(p, i)
@@ -775,13 +867,19 @@ func read_attributes(
             ret rd.n
         end
         if HasAttribute(d, id, name):
-            fail_kind(err, i, ErrorKind.AlreadyExists, "xml.duplicate_attribute", "the attribute \"" + name + "\" is given twice")
+            fail_owned_kind(
+                err,
+                i,
+                ErrorKind.AlreadyExists,
+                "xml.duplicate_attribute",
+                "the attribute \"" + name + "\" is given twice"
+            )
             ret rd.n
         end
         name_at := i
         i = skip_space(rd, p, stop)
         if i >= rd.n or xub(p, i) != 61:
-            fail_at(err, i, "the attribute \"" + name + "\" has no value")
+            fail_owned_at(err, i, "the attribute \"" + name + "\" has no value")
             ret rd.n
         end
         i = skip_space(rd, p, i + 1)
@@ -792,7 +890,7 @@ func read_attributes(
         end
         if str.Contains(raw, "<"):
             release(raw)
-            fail_at(err, i, "the attribute \"" + name + "\" holds a literal '<'")
+            fail_owned_at(err, i, "the attribute \"" + name + "\" holds a literal '<'")
             ret rd.n
         end
         value := own(d, expand_entities(d, rd, raw, i + 1, true, opts, 0, err))
@@ -802,7 +900,7 @@ func read_attributes(
         mut local := ""
         if opts.namespaces:
             if not split_qname(name, prefix, local):
-                fail_at(err, name_at, "\"" + name + "\" is not a valid qualified name")
+                fail_owned_at(err, name_at, "\"" + name + "\" is not a valid qualified name")
                 ret rd.n
             end
             if str.Len(prefix) > 0: _kept := own(d, prefix) end
@@ -812,20 +910,30 @@ func read_attributes(
             local = name
         end
         idx := line_of(rd.line_starts, name_at)
-        d.attributes.push(
+        d.attributes.Push(
             Attribute {
-                owner = id, name = name, prefix = prefix, local = local, value = value, line = idx + 1, col = name_at - rd.line_starts.get(idx) + 1
+                owner = id,
+                name = name,
+                prefix = prefix,
+                local = local,
+                value = value,
+                line = idx + 1,
+                col = name_at - rd.line_starts.Get(idx) + 1
             }
         )
-        mut owner := d.nodes.get(id)
-        owner.attrs.push(d.attributes.len() - 1)
-        d.nodes.set(id, owner)
+        mut owner := d.nodes.Get(id)
+        owner.attrs.Push(d.attributes.Len() - 1)
+        d.nodes.Set(id, owner)
         if opts.namespaces:
             if name == "xmlns":
                 scope_bind(sc, "", value)
             else prefix == "xmlns":
                 if str.Len(value) == 0:
-                    fail_at(err, name_at, "the prefix \"" + local + "\" cannot be bound to an empty namespace")
+                    fail_owned_at(
+                        err,
+                        name_at,
+                        "the prefix \"" + local + "\" cannot be bound to an empty namespace"
+                    )
                     ret rd.n
                 end
                 if local == "xmlns":
@@ -833,7 +941,9 @@ func read_attributes(
                     ret rd.n
                 end
                 if local == "xml" and value != XMLNamespaceURI:
-                    fail_at(err, name_at, "the prefix \"xml\" can only be bound to " + XMLNamespaceURI)
+                    fail_at(
+                        err, name_at, "the prefix \"xml\" can only be bound to " + XMLNamespaceURI
+                    )
                     ret rd.n
                 end
                 if value == XMLNSNamespaceURI:
@@ -849,34 +959,52 @@ func read_attributes(
 end
 
 func resolve_names(d &: Document, rd &: Reader, id: int, sc &: Scope, err &: ReadFail):
-    mut n := d.nodes.get(id)
+    mut n := d.nodes.Get(id)
     mut found := false
     uri := scope_lookup(sc, n.prefix, found)
     if not found:
-        fail_kind(err, offset_of(rd, n.line, n.col), ErrorKind.NotFound, "xml.undeclared_prefix", "the namespace prefix \"" + n.prefix + "\" is not declared")
+        fail_owned_kind(
+            err,
+            offset_of(rd, n.line, n.col),
+            ErrorKind.NotFound,
+            "xml.undeclared_prefix",
+            "the namespace prefix \"" + n.prefix + "\" is not declared"
+        )
         ret
     end
     n.uri = uri
-    d.nodes.set(id, n)
+    d.nodes.Set(id, n)
     mut i := 0
-    until err.ok and i < n.attrs.len():
-        aid := n.attrs.get(i)
-        mut a := d.attributes.get(aid)
+    until err.ok and i < n.attrs.Len():
+        aid := n.attrs.Get(i)
+        mut a := d.attributes.Get(aid)
         if str.Len(a.prefix) > 0 and a.prefix != "xmlns":
             mut ok := false
             au := scope_lookup(sc, a.prefix, ok)
             if not ok:
-                fail_kind(err, offset_of(rd, a.line, a.col), ErrorKind.NotFound, "xml.undeclared_prefix", "the namespace prefix \"" + a.prefix + "\" is not declared")
+                fail_owned_kind(
+                    err,
+                    offset_of(rd, a.line, a.col),
+                    ErrorKind.NotFound,
+                    "xml.undeclared_prefix",
+                    "the namespace prefix \"" + a.prefix + "\" is not declared"
+                )
                 ret
             end
             a.uri = au
-            d.attributes.set(aid, a)
+            d.attributes.Set(aid, a)
         end
         mut j := 0
         until err.ok and j < i:
-            b := d.attributes.get(n.attrs.get(j))
+            b := d.attributes.Get(n.attrs.Get(j))
             if str.Len(a.uri) > 0 and b.uri == a.uri and b.local == a.local:
-                fail_kind(err, offset_of(rd, a.line, a.col), ErrorKind.AlreadyExists, "xml.duplicate_attribute", "the attribute \"" + a.local + "\" is given twice in the same namespace")
+                fail_owned_kind(
+                    err,
+                    offset_of(rd, a.line, a.col),
+                    ErrorKind.AlreadyExists,
+                    "xml.duplicate_attribute",
+                    "the attribute \"" + a.local + "\" is given twice in the same namespace"
+                )
                 ret
             end
             j++
@@ -895,7 +1023,9 @@ func parse_into(d &: Document, rd &: Reader, opts: ParseOptions, err &: ReadFail
     mut i := 0
 
     if rd.n >= 3 and xub(p, 0) == 0xEF and xub(p, 1) == 0xBB and xub(p, 2) == 0xBF: i = 3 end
-    if i + 5 <= rd.n and str.Substr(rd.text, i, 5) == "<?xml" and (i + 5 >= rd.n or xml_space(xub(p, i + 5)) or xub(p, i + 5) == 63):
+    if i + 5 <= rd.n and str.Substr(
+        rd.text, i, 5
+    ) == "<?xml" and (i + 5 >= rd.n or xml_space(xub(p, i + 5)) or xub(p, i + 5) == 63):
         i = read_declaration(d, rd, p, i, err)
     end
 
@@ -929,7 +1059,9 @@ func parse_into(d &: Document, rd &: Reader, opts: ParseOptions, err &: ReadFail
                     break
                 end
                 if seen_root:
-                    fail_at(err, i, "the document type declaration must come before the root element")
+                    fail_at(
+                        err, i, "the document type declaration must come before the root element"
+                    )
                     break
                 end
                 seen_doctype = true
@@ -946,27 +1078,41 @@ func parse_into(d &: Document, rd &: Reader, opts: ParseOptions, err &: ReadFail
         if c1 == 47:
             mut stop := i + 2
             name := scan_name(rd, p, i + 2, stop)
-            if stack.len() == 0:
-                fail_kind(err, i, ErrorKind.Syntax, "xml.unexpected_end_tag", "</" + name + "> closes an element that never opened")
+            if stack.Len() == 0:
+                fail_owned_kind(
+                    err,
+                    i,
+                    ErrorKind.Syntax,
+                    "xml.unexpected_end_tag",
+                    "</" + name + "> closes an element that never opened"
+                )
                 release(name)
                 break
             end
-            top := stack.get(stack.len() - 1)
-            if d.nodes.get(top).name != name:
-                fail_kind(err, i, ErrorKind.Syntax, "xml.mismatched_tag", "</" + name + "> closes <" + d.nodes.get(top).name + ">")
+            top := stack.Get(stack.Len() - 1)
+            if d.nodes.Get(top).name != name:
+                fail_owned_kind(
+                    err,
+                    i,
+                    ErrorKind.Syntax,
+                    "xml.mismatched_tag",
+                    "</" + name + "> closes <" + d.nodes.Get(top).name + ">"
+                )
                 release(name)
                 break
             end
             j := skip_space(rd, p, stop)
             if j >= rd.n or xub(p, j) != 62:
-                fail_end(err, rd, j, "xml.unclosed_tag", "the end tag </" + name + "> is never closed")
+                fail_owned_end(
+                    err, rd, j, "xml.unclosed_tag", "the end tag </" + name + "> is never closed"
+                )
                 release(name)
                 break
             end
             release(name)
-            stack.pop()
+            stack.Pop()
             if opts.namespaces: scope_pop(sc) end
-            parent = d.nodes.get(top).parent
+            parent = d.nodes.Get(top).parent
             i = j + 1
             continue
         end
@@ -974,15 +1120,31 @@ func parse_into(d &: Document, rd &: Reader, opts: ParseOptions, err &: ReadFail
         mut stop := i + 1
         name := own(d, scan_name(rd, p, i + 1, stop))
         if str.Len(name) == 0:
-            fail_at(err, i + 1, "an element name is missing or starts with a character XML does not allow")
+            fail_at(
+                err,
+                i + 1,
+                "an element name is missing or starts with a character XML does not allow"
+            )
             break
         end
         if parent == 0 and seen_root:
-            fail_kind(err, i, ErrorKind.Syntax, "xml.multiple_roots", "a document may hold only one root element, and <" + name + "> is a second")
+            fail_owned_kind(
+                err,
+                i,
+                ErrorKind.Syntax,
+                "xml.multiple_roots",
+                "a document may hold only one root element, and <" + name + "> is a second"
+            )
             break
         end
-        if stack.len() >= opts.max_depth:
-            fail_kind(err, i, ErrorKind.OutOfRange, "xml.too_deep", "the element nesting is deeper than the parser allows")
+        if stack.Len() >= opts.max_depth:
+            fail_kind(
+                err,
+                i,
+                ErrorKind.OutOfRange,
+                "xml.too_deep",
+                "the element nesting is deeper than the parser allows"
+            )
             break
         end
         id := new_element(d, name)
@@ -990,13 +1152,13 @@ func parse_into(d &: Document, rd &: Reader, opts: ParseOptions, err &: ReadFail
             mut prefix := ""
             mut local := ""
             if not split_qname(name, prefix, local):
-                fail_at(err, i + 1, "\"" + name + "\" is not a valid qualified name")
+                fail_owned_at(err, i + 1, "\"" + name + "\" is not a valid qualified name")
                 break
             end
-            mut e := d.nodes.get(id)
+            mut e := d.nodes.Get(id)
             if str.Len(prefix) > 0: e.prefix = own(d, prefix) end
             e.local = own(d, local)
-            d.nodes.set(id, e)
+            d.nodes.Set(id, e)
             scope_push(sc)
         end
         place(d, rd, id, parent, i)
@@ -1011,19 +1173,27 @@ func parse_into(d &: Document, rd &: Reader, opts: ParseOptions, err &: ReadFail
         if self_closing:
             if opts.namespaces: scope_pop(sc) end
         else:
-            stack.push(id)
+            stack.Push(id)
             parent = id
         end
     end
 
-    if err.ok and stack.len() > 0:
-        last := stack.get(stack.len() - 1)
-        fail_kind(err, offset_of(rd, d.nodes.get(last).line, d.nodes.get(last).col), ErrorKind.UnexpectedEnd, "xml.unclosed_tag", "<" + d.nodes.get(last).name + "> is never closed")
+    if err.ok and stack.Len() > 0:
+        last := stack.Get(stack.Len() - 1)
+        fail_owned_kind(
+            err,
+            offset_of(rd, d.nodes.Get(last).line, d.nodes.Get(last).col),
+            ErrorKind.UnexpectedEnd,
+            "xml.unclosed_tag",
+            "<" + d.nodes.Get(last).name + "> is never closed"
+        )
     end
     if err.ok and not seen_root:
-        fail_kind(err, rd.n, ErrorKind.UnexpectedEnd, "xml.no_root", "the document has no root element")
+        fail_kind(
+            err, rd.n, ErrorKind.UnexpectedEnd, "xml.no_root", "the document has no root element"
+        )
     end
-    stack.free()
+    stack.Free()
     scope_free(sc)
 end
 
@@ -1034,7 +1204,7 @@ func read_document(text: str, opts: ParseOptions, err &: ReadFail): Document:
     mut rd := Reader { text = text, n = str.Len(text) }
     rd.line_starts = index_lines(text)
     parse_into(d, rd, opts, err)
-    rd.line_starts.free()
+    rd.line_starts.Free()
     ret d
 end
 
@@ -1042,25 +1212,35 @@ end
 @fa "گزینه‌های پیش فرض"
 pub func DefaultOptions(): ParseOptions:
     ret ParseOptions {
-        keep_comments = true, keep_instructions = true, namespaces = true, expand_entities = true, max_depth = 1024, max_entity_depth = EntityDepthLimit, max_entity_expansion = EntityExpansionLimit
+        keep_comments = true,
+        keep_instructions = true,
+        namespaces = true,
+        expand_entities = true,
+        max_depth = 1024,
+        max_entity_depth = EntityDepthLimit,
+        max_entity_expansion = EntityExpansionLimit
     }
 end
 
 @en "ParseWith"
 @fa "تجزیه سفارشی"
-pub func ParseWith(text: str, opts: ParseOptions): Document throws:
+pub func ParseWith(text: str, opts: ParseOptions): Document throw:
     mut err := ReadFail {}
     mut d := read_document(text, opts, err)
     if not err.ok:
         Free(d)
-        throw Error.At(err.kind, err.message, err.offset).with_code(err.code).locate(text).wrap("xml")
+        mut out := Error.At(
+            err.kind, err.message, err.offset
+        ).WithCode(err.code).Locate(text).Wrap("xml")
+        if err.owned: out = out.OwnMessage() end
+        throw out
     end
     ret d
 end
 
 @en "Parse"
 @fa "تجزیه"
-pub func Parse(text: str): Document throws:
+pub func Parse(text: str): Document throw:
     ret try ParseWith(text, DefaultOptions())
 end
 
@@ -1070,5 +1250,6 @@ pub func WellFormed(text: str): bool:
     mut err := ReadFail {}
     mut d := read_document(text, DefaultOptions(), err)
     Free(d)
+    if err.owned: mem.Free(err.message as void*) end
     ret err.ok
 end

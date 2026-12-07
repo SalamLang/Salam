@@ -1,0 +1,269 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+import os
+import str
+import encoding.json
+
+const NEED := [
+    "description", "viewport", "robots", "theme-color", "color-scheme", "og:type", "og:site_name",
+    "og:title", "og:description", "og:url", "og:image", "og:image:width", "og:image:height",
+    "og:image:alt", "og:image:type", "og:locale", "twitter:card", "twitter:title",
+    "twitter:description", "twitter:image", "twitter:image:alt"
+]
+
+struct Page:
+    pub meta: HashMap<str, Vector<str>>
+    pub links: Vector<str>
+    pub title: str = ""
+    pub ld: Vector<str>
+end
+
+func flat(s: str): str:
+    ret str.Replace(str.Replace(s, "\n", " "), "\t", " ")
+end
+
+func attr(tag: str, key: str): str:
+    needle := " " + key + "=\""
+    at := str.IndexOf(tag, needle)
+    if at < 0:
+        ret ""
+    end
+    from := at + needle.Len()
+    rest := tag.Substr(from, tag.Len() - from)
+    stop := str.IndexOf(rest, "\"")
+    if stop < 0:
+        ret ""
+    end
+    ret rest.Substr(0, stop)
+end
+
+func tags_of(html: str, open: str): Vector<str>:
+    mut out := Vector {} as Vector<str>
+    parts := str.Split(html, open)
+    repeat parts.Len() - 1 in i:
+        part := parts.Get(i + 1)
+        end_at := str.IndexOf(part, ">")
+        if end_at >= 0:
+            out.Push(" " + flat(part.Substr(0, end_at)))
+        end
+    end
+    ret out
+end
+
+func between(html: str, a: str, b: str): Vector<str>:
+    mut out := Vector {} as Vector<str>
+    parts := str.Split(html, a)
+    repeat parts.Len() - 1 in i:
+        part := parts.Get(i + 1)
+        stop := str.IndexOf(part, b)
+        if stop >= 0:
+            out.Push(part.Substr(0, stop))
+        end
+    end
+    ret out
+end
+
+func parse(html: str): Page:
+    mut p := Page {
+        meta = HashMap {} as HashMap<str,
+        Vector<str>>,
+        links = Vector {} as Vector<str>,
+        ld = Vector {} as Vector<str>
+    }
+    each tag in tags_of(html, "<meta"):
+        mut key := attr(tag, "name")
+        if key.Len() == 0:
+            key = attr(tag, "property")
+        end
+        if key.Len() > 0:
+            if not p.meta.Has(key):
+                p.meta.Put(key, Vector {} as Vector<str>)
+            end
+            mut list := p.meta.Get(key)
+            list.Push(attr(tag, "content"))
+            p.meta.Put(key, list)
+        end
+    end
+    p.links = tags_of(html, "<link")
+    each t in between(html, "<title>", "</title>"):
+        p.title = t
+    end
+    p.ld = between(html, "<script type=\"application/ld+json\">", "</script>")
+    ret p
+end
+
+func first(p: Page, key: str): str:
+    if not p.meta.Has(key):
+        ret ""
+    end
+    list := p.meta.Get(key)
+    if list.Len() == 0:
+        ret ""
+    end
+    ret list.Get(0)
+end
+
+func valid_json(text: str): bool:
+    try:
+        json.Decode(text)
+        ret true
+    catch _e:
+        ret false
+    end
+end
+
+func exists_in(root: str, base: str, url: str): bool:
+    if str.StartsWith(url, "http") and not str.StartsWith(url, base):
+        ret true
+    end
+    mut rel := url
+    if str.StartsWith(rel, base):
+        rel = rel.Substr(base.Len(), rel.Len() - base.Len())
+    end
+    q := str.IndexOf(rel, "?")
+    if q >= 0:
+        rel = rel.Substr(0, q)
+    end
+    rel = str.TrimPrefix(rel, "/")
+    if rel.Len() == 0:
+        ret true
+    end
+    ret os.Exists(root + "/" + rel) and not os.IsDir(root + "/" + rel)
+end
+
+func has_dash(s: str): bool:
+    ret str.IndexOf(s, "\xe2\x80\x93") >= 0 or str.IndexOf(s, "\xe2\x80\x94") >= 0
+end
+
+func check(page_path: str, root: str, base: str): Vector<str>:
+    mut bad := Vector {} as Vector<str>
+    p := parse(os.ReadFile(page_path))
+    each k in NEED:
+        if not p.meta.Has(k):
+            bad.Push("missing meta " + k)
+        else:
+            each v in p.meta.Get(k):
+                if str.Trim(v).Len() == 0:
+                    bad.Push("empty meta " + k)
+                end
+            end
+        end
+    end
+    if str.Trim(p.title).Len() == 0:
+        bad.Push("missing title")
+    end
+    mut urls := Vector {} as Vector<str>
+    mut manifest := ""
+    each rel in ["canonical", "icon", "apple-touch-icon", "manifest"]:
+        mut found := false
+        each l in p.links:
+            if attr(l, "rel") == rel:
+                found = true
+            end
+        end
+        if not found:
+            bad.Push("missing link " + rel)
+        end
+    end
+    each l in p.links:
+        href := attr(l, "href")
+        if href.Len() > 0:
+            urls.Push(href)
+        end
+        if attr(l, "rel") == "manifest":
+            manifest = href
+        end
+    end
+    if first(p, "twitter:card") != "summary_large_image":
+        bad.Push("twitter:card is not summary_large_image")
+    end
+    each k in ["description", "og:title"]:
+        if has_dash(first(p, k)):
+            bad.Push("dash in " + k)
+        end
+    end
+    if has_dash(p.title):
+        bad.Push("dash in title")
+    end
+    if p.ld.Len() == 0:
+        bad.Push("no JSON-LD")
+    end
+    each j in p.ld:
+        if not valid_json(j):
+            bad.Push("bad JSON-LD")
+        end
+    end
+    urls.Push(first(p, "og:image"))
+    urls.Push(first(p, "twitter:image"))
+    urls.Push(first(p, "og:url"))
+    if manifest.Len() > 0 and os.Exists(root + "/" + str.TrimPrefix(manifest, "/")):
+        text := os.ReadFile(root + "/" + str.TrimPrefix(manifest, "/"))
+        if not valid_json(text):
+            bad.Push("manifest is not valid JSON")
+        end
+        each k in ["name", "short_name", "theme_color", "background_color", "icons", "screenshots"]:
+            if json.Get(text, k).Len() == 0:
+                bad.Push("manifest lacks " + k)
+            end
+        end
+        each key in ["icons", "screenshots"]:
+            each item in json.Items(json.Get(text, key)):
+                urls.Push(json.Get(item, "src"))
+            end
+        end
+    else:
+        bad.Push("manifest file missing")
+    end
+    each u in urls:
+        if not exists_in(root, base, u):
+            bad.Push("not in build output: " + u)
+        end
+    end
+    img := first(p, "og:image")
+    f := root + "/" + str.TrimPrefix(str.TrimPrefix(img, base), "/")
+    if os.Exists(f):
+        size := str.Trim(os.Output("identify -format '%w %h' " + f))
+        want := first(p, "og:image:width") + " " + first(p, "og:image:height")
+        if size != want:
+            bad.Push("og:image is " + size + " but the tags say " + want)
+        end
+        if os.FileSize(f) > 300000:
+            bad.Push("og:image over 300KB")
+        end
+    end
+    ret bad
+end
+
+func main:
+    args := os.Args()
+    defer args.Free()
+    if args.Len() < 4:
+        println "usage: salam run tools/seo/check_meta.salam <page.html> <site-root> <base-url>"
+        ret 1
+    end
+    if not os.Exists(args.Get(1)):
+        println "FAIL page not found:", args.Get(1)
+        ret 1
+    end
+    bad := check(args.Get(1), args.Get(2), str.TrimSuffix(args.Get(3), "/"))
+    each b in bad:
+        println "FAIL", b
+    end
+    if bad.Len() == 0:
+        println "ok"
+        ret 0
+    end
+    println bad.Len(), "problems"
+    ret 1
+end

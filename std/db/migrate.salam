@@ -1,12 +1,11 @@
 /*
- * Salam Programming Language (2024-2026)
+ * Salam Programming Language (2018-2026)
  *
  *   +-------------------+
  *   |     S A L A M     |
  *   +-------------------+
  *
  * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
- * Born from a decade of language design experience (since 2018)
  *
  * Repository: https://github.com/SalamLang/Salam
  *
@@ -15,6 +14,8 @@
 package db
 
 import conv
+import mem
+import str
 
 @en "MIGRATION_TABLE"
 @fa "جدول مهاجرت"
@@ -57,24 +58,39 @@ func _TrimSpace(s: str): str:
     until stop > start and _IsSpace(s[stop - 1]):
         stop--
     end
-    mut out := ""
-    mut i := start
-    until i < stop:
-        out += s[i]
-        i++
-    end
-    ret out
+    ret s.Substr(start, stop - start)
 end
 
 func _IsSpace(c: char): bool:
     ret c == ' ' or c == '\t' or c == '\n' or c == '\r'
 end
 
+func _PushStatement(out &: Vector<str>, current &: str.StringBuilder):
+    text := str.BufStr(current)
+    trimmed := _TrimSpace(text)
+    mem.Free(text as void*)
+    if trimmed != "":
+        out.Push(trimmed)
+    else:
+        mem.Free(trimmed as void*)
+    end
+    str.BufReset(current)
+end
+
+func _FreeStatements(statements &: Vector<str>):
+    repeat statements.Len() in i:
+        mem.Free(statements.Get(i) as void*)
+    end
+    statements.Free()
+end
+
 func _ApplyUp(m: Migrator, c: dyn Connection, step: Migration): bool:
-    stmts := SplitStatements(step.up)
-    defer stmts.free()
-    stmts.push(
-        "INSERT INTO " + m.table + " (version, name, applied_at) VALUES (" + conv.FormatInt(step.version as i64) + ", " + QuoteLiteral(step.name) + ", CURRENT_TIMESTAMP)"
+    mut stmts := SplitStatements(step.up)
+    defer _FreeStatements(stmts)
+    stmts.Push(
+        "INSERT INTO " + m.table + " (version, name, applied_at) VALUES (" + conv.FormatInt(
+            step.version as i64
+        ) + ", " + c.Quote(step.name) + ", CURRENT_TIMESTAMP)"
     )
     ret InTx(c, stmts)
 end
@@ -83,9 +99,9 @@ func _ApplyDown(m: Migrator, c: dyn Connection, step: Migration): bool:
     if step.down == "":
         ret false
     end
-    stmts := SplitStatements(step.down)
-    defer stmts.free()
-    stmts.push("DELETE FROM " + m.table + " WHERE version = " + conv.FormatInt(step.version as i64))
+    mut stmts := SplitStatements(step.down)
+    defer _FreeStatements(stmts)
+    stmts.Push("DELETE FROM " + m.table + " WHERE version = " + conv.FormatInt(step.version as i64))
     ret InTx(c, stmts)
 end
 
@@ -104,57 +120,54 @@ end
 @en "FreeMigrator"
 @fa "آزادکردن مهاجرت گر"
 pub func FreeMigrator(m &: Migrator):
-    m.items.free()
+    m.items.Free()
 end
 
 @en "AddMigration"
 @fa "افزودن مهاجرت"
 pub func AddMigration(m &: Migrator, version: int, name: str, up: str, down: str):
-    step := Migration { version = version, name = name, up = up, down = down }
+    step := Migration {
+        version = version,
+        name = name,
+        up = up,
+        down = down
+    }
     mut i := 0
-    until i < m.items.len():
-        if m.items.get(i).version > version:
-            m.items.insert(i, step)
+    until i < m.items.Len():
+        if m.items.Get(i).version > version:
+            m.items.Insert(i, step)
             ret
         end
         i++
     end
-    m.items.push(step)
+    m.items.Push(step)
 end
 
 @en "MigrationCount"
 @fa "تعداد مهاجرت"
-pub func MigrationCount(m: Migrator): int: ret m.items.len() end
+pub func MigrationCount(m: Migrator): int: ret m.items.Len() end
 
 @en "SplitStatements"
 @fa "جداکردن دستورها"
 pub func SplitStatements(sql: str): Vector<str>:
     mut out := Vector {} as Vector<str>
-    mut cur := ""
+    mut cur := str.NewBuilder()
+    defer str.BufFree(cur)
     mut inquote := false
     mut i := 0
     until i < len(sql):
         ch := sql[i]
-        if ch == '\'':
-            inquote = not inquote
-            cur += ch
+        if ch == ';' and not inquote:
+            _PushStatement(out, cur)
         else:
-            if ch == ';' and not inquote:
-                trimmed := _TrimSpace(cur)
-                if trimmed != "":
-                    out.push(trimmed)
-                end
-                cur = ""
-            else:
-                cur += ch
+            if ch == '\'':
+                inquote = not inquote
             end
+            str.BufAppendChar(cur, ch as int)
         end
         i++
     end
-    last := _TrimSpace(cur)
-    if last != "":
-        out.push(last)
-    end
+    _PushStatement(out, cur)
     ret out
 end
 
@@ -162,7 +175,8 @@ end
 @fa "ساخت جدول"
 pub func EnsureTable(m: Migrator, c: dyn Connection): int:
     ret c.Exec(
-        "CREATE TABLE IF NOT EXISTS " + m.table + " (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL)"
+        "CREATE TABLE IF NOT EXISTS " + m.table +
+            " (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL)"
     )
 end
 
@@ -188,8 +202,8 @@ pub func PendingCount(m: Migrator, c: dyn Connection): int:
     at := SchemaVersion(m, c)
     mut n := 0
     mut i := 0
-    until i < m.items.len():
-        if m.items.get(i).version > at:
+    until i < m.items.Len():
+        if m.items.Get(i).version > at:
             n++
         end
         i++
@@ -203,8 +217,8 @@ pub func MigrateUp(m: Migrator, c: dyn Connection): int:
     at := SchemaVersion(m, c)
     mut done := 0
     mut i := 0
-    until i < m.items.len():
-        step := m.items.get(i)
+    until i < m.items.Len():
+        step := m.items.Get(i)
         if step.version > at:
             if not _ApplyUp(m, c, step):
                 ret done
@@ -223,9 +237,9 @@ pub func Rollback(m: Migrator, c: dyn Connection): bool:
     if at == 0:
         ret false
     end
-    mut i := m.items.len() - 1
+    mut i := m.items.Len() - 1
     until i >= 0:
-        step := m.items.get(i)
+        step := m.items.Get(i)
         if step.version == at:
             ret _ApplyDown(m, c, step)
         end
@@ -242,15 +256,15 @@ pub func MigrateTo(m: Migrator, c: dyn Connection, target: int): int:
     until at < target:
         mut i := 0
         mut ran := false
-        until i < m.items.len():
-            step := m.items.get(i)
+        until i < m.items.Len():
+            step := m.items.Get(i)
             if step.version > at and step.version <= target:
                 if not _ApplyUp(m, c, step):
                     ret moved
                 end
                 moved++
                 ran = true
-                i = m.items.len()
+                i = m.items.Len()
             else:
                 i++
             end

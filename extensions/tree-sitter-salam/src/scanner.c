@@ -19,6 +19,8 @@
  *
  * 'page', 'component' and 'dyn' are soft keywords: they are names wherever
  * the parser cannot take the keyword, which is what valid_symbols says.
+ * A name followed by ':=' at the start of a line in a component body or a
+ * page block declares a variable, the same test the compiler's lexer makes.
  */
 
 #include "tree_sitter/parser.h"
@@ -36,7 +38,8 @@ enum TokenType {
     IMPORT_PATH,
     LAYOUT_KEYWORD,
     COMPONENT_KEYWORD,
-    DYN_KEYWORD
+    DYN_KEYWORD,
+    LAYOUT_VAR_NAME
 };
 
 #define MAX_WORD 256
@@ -226,7 +229,7 @@ static bool scan_import_path(TSLexer *lexer)
     return true;
 }
 
-static bool scan_layout_name(TSLexer *lexer)
+static bool scan_layout_name(TSLexer *lexer, bool var_ok)
 {
     char word[MAX_WORD];
     int words = 0;
@@ -246,6 +249,13 @@ static bool scan_layout_name(TSLexer *lexer)
         }
         int32_t c = lexer->lookahead;
         if (c == ':' || c == '=') {
+            if (var_ok && c == ':') {
+                lexer->advance(lexer, false);
+                if (lexer->lookahead == '=') {
+                    lexer->result_symbol = LAYOUT_VAR_NAME;
+                    return true;
+                }
+            }
             lexer->result_symbol = LAYOUT_NAME;
             return true;
         }
@@ -359,7 +369,7 @@ bool tree_sitter_salam_external_scanner_scan(void *payload, TSLexer *lexer,
         return scan_member_name(lexer);
     }
     if (!recovering && valid_symbols[LAYOUT_NAME]) {
-        return scan_layout_name(lexer);
+        return scan_layout_name(lexer, valid_symbols[LAYOUT_VAR_NAME]);
     }
     if (valid_symbols[NAME] || valid_symbols[LAYOUT_KEYWORD] ||
         valid_symbols[COMPONENT_KEYWORD] || valid_symbols[DYN_KEYWORD]) {

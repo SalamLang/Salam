@@ -41,7 +41,8 @@ func p_star_pair_is_power(p &: Ps): bool:
         ret false
     end
     k := p_peekn(p, 2).kind
-    ret k == tok.TK_INT or k == tok.TK_FLOAT or k == tok.TK_IDENT or k == tok.TK_LPAREN or k == tok.TK_MINUS
+    ret k == tok.TK_INT or k == tok.TK_FLOAT or k == tok.TK_IDENT or k == tok.TK_LPAREN or
+        k == tok.TK_MINUS
 end
 
 func parse_ptr_suffix(p &: Ps, a &: at.Ast, n: int):
@@ -87,6 +88,14 @@ func parse_type_dyn(p &: Ps, a &: at.Ast, n: int): int:
         at.SetName(a, n, nn.name + "." + p_peek(p).lexeme)
         p_advance(p)
     end
+    if p_at(p, tok.TK_LT):
+        p_advance(p)
+        at.AddChild(a, n, parse_type_decl(p, a))
+        until p.angle_pending == 0 and p_match(p, tok.TK_COMMA):
+            at.AddChild(a, n, parse_type_decl(p, a))
+        end
+        p_close_angle(p, "'>' to close type arguments")
+    end
     parse_ptr_and_dims(p, a, n)
     p_fin(p, a, n)
     ret n
@@ -105,7 +114,9 @@ func parse_type_func(p &: Ps, a &: at.Ast, n: int): int:
     end
     p_expect(p, tok.TK_RPAREN, "')' in function type")
     mut rt := 0
-    if p_at(p, tok.TK_IDENT) or p_at(p, tok.TK_KW_FUNC) or p_at(p, tok.TK_LPAREN):
+    if (p_at(p, tok.TK_IDENT) and not p_at_old_throws(p)) or p_at(
+        p, tok.TK_KW_FUNC
+    ) or p_at(p, tok.TK_LPAREN):
         rt = parse_type_decl(p, a)
     end
     rt = p_apply_throws(p, a, n, rt)
@@ -130,30 +141,37 @@ func pkg_words_before_dot(p &: Ps): int:
 end
 
 func parse_type_named(p &: Ps, a &: at.Ast, n: int): int:
+    head := p_peek(p)
     mut nm := p_name(p, "expected type name")
     extra := pkg_words_before_dot(p)
     repeat extra:
         nm = nm + " " + p_peek(p).lexeme
         p_advance(p)
     end
+    p_check_en_name(p, head, nm)
     at.SetName(a, n, nm)
-    if nm.len() == 0:
+    if nm.Len() == 0:
         ret n
     end
 
     if p_at(p, tok.TK_DOT) and tok.IsKeyword(p_peek2(p).kind):
         p_advance(p)
-        at.SetName(a, n, nm + "." + p_member_name(p, "expected a type name after '.'"))
+        at.SetName(a, n, co.Share(nm + "." + p_member_name(p, "expected a type name after '.'")))
     else p_at(p, tok.TK_DOT) and p_peek2(p).kind == tok.TK_IDENT:
         p_advance(p)
-        line := p_peek(p).begin_line
-        mut tname := p_peek(p).lexeme
+        thead := p_peek(p)
+        line := thead.begin_line
+        mut tname := thead.lexeme
         p_advance(p)
-        until p_at(p, tok.TK_IDENT) and p_peek(p).begin_line == line and (p.ret_type or p_peek2(p).kind != tok.TK_COLON):
+        until p_at(
+            p, tok.TK_IDENT
+        ) and p_peek(p).begin_line == line and not p_at_old_throws(p) and
+            (p.ret_type or p_peek2(p).kind != tok.TK_COLON):
             tname = tname + " " + p_peek(p).lexeme
             p_advance(p)
         end
-        at.SetName(a, n, nm + "." + tname)
+        p_check_en_name(p, thead, tname)
+        at.SetName(a, n, co.Share(nm + "." + tname))
     end
 
     if p_at(p, tok.TK_LT):
@@ -190,9 +208,19 @@ func p_callconv(p &: Ps, nw: int): int:
     end
     t := p_peek(p)
     lg.LogAtHelp(
-        p.lgr, lg.PH_PARSER, lg.LOG_ERROR, p.file, t.begin_line as int, t.begin_col as int,
-        co.Format1(i18.Tr("the calling convention Salam knows is '%s'"), co.ArgStr(p.toks.pack == lp.LP_FA ? lp.STDCALL_FA : "stdcall")),
-        co.Format1(i18.Tr("unknown calling convention '%s' in an extern function type"), co.ArgStr(w))
+        p.lgr,
+        lg.PH_PARSER,
+        lg.LOG_ERROR,
+        p.file,
+        t.begin_line as int,
+        t.begin_col as int,
+        co.Format1(
+            i18.Tr("the calling convention Salam knows is '%s'"),
+            co.ArgStr(p.toks.pack == lp.LP_FA ? lp.STDCALL_FA : "stdcall")
+        ),
+        co.Format1(
+            i18.Tr("unknown calling convention '%s' in an extern function type"), co.ArgStr(w)
+        )
     )
     p.had_error = true
     ret 0
@@ -202,7 +230,22 @@ func parse_type_tuple(p &: Ps, a &: at.Ast, n: int): int:
     start := p_peek(p)
     p_advance(p)
     p_skip_terminators(p)
-    mut go := true
+    mut first := parse_type(p, a)
+    p_skip_terminators(p)
+    if p_at(p, tok.TK_QUESTION):
+        first = parse_type_optional(p, a, first)
+        p_skip_terminators(p)
+    end
+    if p_at(p, tok.TK_OR):
+        un := parse_type_union(p, a, first)
+        p_skip_terminators(p)
+        p_expect(p, tok.TK_RPAREN, "')' to close the grouped type")
+        parse_ptr_and_dims(p, a, un)
+        p_fin(p, a, un)
+        ret un
+    end
+    at.AddChild(a, n, first)
+    mut go := p_match(p, tok.TK_COMMA)
     until go:
         p_skip_terminators(p)
         at.AddChild(a, n, parse_type(p, a))
@@ -248,7 +291,11 @@ func parse_type(p &: Ps, a &: at.Ast): int:
         nn.is_extern = true
         nn.op = cc
         at.Put(a, n, nn)
-    else p_at(p, tok.TK_IDENT) and (str.Equals(p_peek(p).lexeme, "dyn") or str.Equals(p_peek(p).lexeme, "dynamic")) and p_peek2(p).kind == tok.TK_IDENT:
+    else p_at(
+        p, tok.TK_IDENT
+    ) and (str.Equals(p_peek(p).lexeme, "dyn") or str.Equals(
+        p_peek(p).lexeme, "dynamic"
+    )) and p_peek2(p).kind == tok.TK_IDENT:
         n = parse_type_dyn(p, a, n)
     else p_at(p, tok.TK_KW_FUNC):
         n = parse_type_func(p, a, n)
@@ -266,15 +313,18 @@ func type_is_optional(a &: at.Ast, t: int): bool:
         ret false
     end
     n := at.Get(a, t)
-    ret n.is_tuple and n.list.len() == 1
+    ret n.is_tuple and n.list.Len() == 1
 end
 
 func parse_type_decl(p &: Ps, a &: at.Ast): int:
-    inner := parse_type(p, a)
-    if not p_at(p, tok.TK_QUESTION):
+    mut inner := parse_type(p, a)
+    if p_at(p, tok.TK_QUESTION):
+        inner = parse_type_optional(p, a, inner)
+    end
+    if not p_at(p, tok.TK_OR):
         ret inner
     end
-    ret parse_type_optional(p, a, inner)
+    ret parse_type_union(p, a, inner)
 end
 
 func parse_type_optional(p &: Ps, a &: at.Ast, inner: int): int:
@@ -285,6 +335,24 @@ func parse_type_optional(p &: Ps, a &: at.Ast, inner: int): int:
     at.Put(a, n, nn)
     at.AddChild(a, n, inner)
     p_advance(p)
+    p_fin(p, a, n)
+    ret n
+end
+
+func parse_type_union(p &: Ps, a &: at.Ast, first: int): int:
+    n := mk_from_node(a, at.AST_TYPE, first)
+    at.SetName(a, n, p.toks.pack == lp.LP_FA ? "گوناگون" : "Variant")
+    mut nn := at.Get(a, n)
+    nn.synthetic = true
+    at.Put(a, n, nn)
+    at.AddChild(a, n, first)
+    until p_match(p, tok.TK_OR):
+        mut mem := parse_type(p, a)
+        if p_at(p, tok.TK_QUESTION):
+            mem = parse_type_optional(p, a, mem)
+        end
+        at.AddChild(a, n, mem)
+    end
     p_fin(p, a, n)
     ret n
 end

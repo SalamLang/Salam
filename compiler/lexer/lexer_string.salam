@@ -1,26 +1,260 @@
 package lexer
 
 include tok "../token.salam"
+include co "../sal_core.salam"
+
+func str_dollar_open(): str:
+    ret "$" + "{{"
+end
+
+func str_dollar_esc(): str:
+    ret "$$" + "{{"
+end
+
+func str_msg_unterminated(): str:
+    ret "unterminated " + str_dollar_open() + " injection: close it with }} on the same line"
+end
+
+func str_msg_empty(): str:
+    ret "empty " + str_dollar_open() + " }} injection: put an expression between " +
+        str_dollar_open() + " and }}"
+end
+
+func str_at_close(L &: Lx, i: int, qw: int): bool:
+    if qw == 3:
+        ret byte_at(L.s, i) == 34 and byte_at(L.s, i + 1) == 34 and byte_at(L.s, i + 2) == 34
+    end
+    if qw == 1:
+        ret byte_at(L.s, i) == 34
+    end
+    ret byte_at(L.s, i) == 194 and byte_at(L.s, i + 1) == 187
+end
+
+func str_prescan(L &: Lx, from: int, qw: int, has_inj &: bool, bad_at &: int): int:
+    mut i := from
+    has_inj = false
+    bad_at = -1
+    until i < L.n:
+        c := byte_at(L.s, i)
+        if (c == 10 and qw != 3) or str_at_close(L, i, qw):
+            break
+        end
+        if c == 92:
+            if byte_at(L.s, i + 1) == 13 and byte_at(L.s, i + 2) == 10:
+                i += 3
+            else:
+                i += 2
+            end
+            continue
+        end
+        if blk_is_escape(L, i):
+            i += 4
+            continue
+        end
+        if blk_is_open(L, i):
+            e := blk_inj_end(L, i + 3, blk_line_end(L, i))
+            if e < 0:
+                if bad_at < 0:
+                    bad_at = i
+                end
+                i += 3
+                continue
+            end
+            has_inj = true
+            i = e + 2
+            continue
+        end
+        i++
+    end
+    if i > L.n:
+        i = L.n
+    end
+    ret i
+end
+
+func str_unescape_dollar(v: str): str:
+    if str.Contains(v, str_dollar_esc()):
+        ret str.Replace(v, str_dollar_esc(), str_dollar_open())
+    end
+    ret v
+end
+
+func str_flush_piece(L &: Lx, piece &: str.StringBuilder, pb: co.SrcPos, ctx: int, qw: int):
+    raw := str.BufStr(piece)
+    check_escapes(L, pb, pb.index as int, L.pos, ctx)
+    q := qw == 3 ? "\"\"\"" : "\""
+    wrapped := q + raw + q
+    kind := qw == 3 ? tok.TK_TRIPLE_STRING : tok.TK_STRING
+    emit_val(L, kind, pb, wrapped, tok.ValueStr(co.Share(decode_string(wrapped, qw == 3 ? 3 : 1))))
+    str.BufReset(piece)
+end
+
+func str_report_bad_open(L &: Lx, from: int, bad_at: int):
+    if bad_at < 0:
+        ret
+    end
+    mut line := L.line
+    mut col := L.col
+    mut k := from
+    until k < bad_at:
+        if byte_at(L.s, k) == 10:
+            line++
+            col = 1
+        else:
+            col++
+        end
+        k++
+    end
+    error_at(
+        L,
+        co.MakePos(line as u32, col as u32, bad_at as u32),
+        str_msg_unterminated()
+    )
+end
+
+func scan_interp_string(L &: Lx, start: int, b: co.SrcPos, qw: int, stop: int):
+    ctx := qw == 2 ? ESC_IN_GUILLEMET : ESC_IN_STRING
+    desugar := not L.keep_comments
+    split := L.keep_comments and L.split_blocks
+    mut seg_start := start
+    mut seg_b := b
+    mut piece := str.NewBuilder()
+    mut pb := lx_pos(L)
+    if desugar:
+        emit(L, tok.TK_LPAREN, lx_pos(L), "(")
+    end
+    until L.pos < stop:
+        c := peek(L)
+        if c == 92:
+            str.BufAppendChar(piece, c)
+            adv(L)
+            if peek(L) == 13 and peek2(L, 1) == 10:
+                str.BufAppendChar(piece, peek(L))
+                adv(L)
+            end
+            if not at_end(L):
+                str.BufAppendChar(piece, peek(L))
+                adv(L)
+            end
+            continue
+        end
+        if blk_is_escape(L, L.pos):
+            str.BufAppend(piece, str_dollar_open())
+            repeat 4:
+                adv(L)
+            end
+            continue
+        end
+        if blk_is_open(L, L.pos):
+            ib := lx_pos(L)
+            e := blk_inj_end(L, L.pos + 3, blk_line_end(L, L.pos))
+            if e < 0:
+                str.BufAppend(piece, str_dollar_open())
+                repeat 3:
+                    adv(L)
+                end
+                continue
+            end
+            mut empty := true
+            mut q := L.pos + 3
+            until q < e:
+                if not blk_ws(byte_at(L.s, q)):
+                    empty = false
+                    break
+                end
+                q++
+            end
+            if empty:
+                error_at(L, ib, str_msg_empty())
+                until L.pos < e + 2:
+                    adv(L)
+                end
+                continue
+            end
+            if desugar:
+                str_flush_piece(L, piece, pb, ctx, qw)
+            end
+            repeat 3:
+                adv(L)
+            end
+            if desugar:
+                emit(L, tok.TK_PLUS, lx_pos(L), "+")
+                emit(L, tok.TK_LPAREN, lx_pos(L), "(")
+                blk_lex_injection(L, e)
+                emit(L, tok.TK_RPAREN, lx_pos(L), ")")
+                emit(L, tok.TK_PLUS, lx_pos(L), "+")
+            else split:
+                emit_val(L, tok.TK_RAW_STRING, seg_b, lex_slice(L, seg_start), tok.ValueStr(""))
+                blk_lex_injection(L, e)
+            else:
+                until L.pos < e:
+                    adv(L)
+                end
+            end
+            if split:
+                seg_start = L.pos
+                seg_b = lx_pos(L)
+            end
+            adv(L)
+            adv(L)
+            pb = lx_pos(L)
+            continue
+        end
+        str.BufAppendChar(piece, c)
+        adv(L)
+    end
+    closed := L.pos < L.n and str_at_close(L, L.pos, qw)
+    if desugar:
+        str_flush_piece(L, piece, pb, ctx, qw)
+    end
+    if closed:
+        repeat qw:
+            adv(L)
+        end
+    else qw == 3:
+        error_at(L, b, "unterminated triple-quoted string")
+    else qw == 1:
+        error_at(L, b, "unterminated string literal")
+    else:
+        error_at(
+            L, b, "unterminated '«' string: close it with '»', not with a double quote"
+        )
+    end
+    if desugar:
+        emit(L, tok.TK_RPAREN, lx_pos(L), ")")
+    else split:
+        emit_val(L, tok.TK_RAW_STRING, seg_b, lex_slice(L, seg_start), tok.ValueStr(""))
+    else:
+        text := lex_intern(L, start)
+        kind := qw == 3 ? tok.TK_TRIPLE_STRING : tok.TK_STRING
+        emit_val(L, kind, b, text, tok.ValueStr(co.Share(decode_string(text, qw))))
+    end
+    str.BufFree(piece)
+end
 
 func scan_string(L &: Lx):
     start := L.pos
     b := lx_pos(L)
     adv(L)
-    until not at_end(L) and peek(L) != 34:
-        if peek(L) == 92:
-            adv(L)
-            if not at_end(L):
-                adv(L)
-            end
-        else peek(L) == 10:
-            break
-        else:
-            adv(L)
-        end
+    mut has_inj := false
+    mut bad_at := -1
+    body := L.pos
+    stop := str_prescan(L, body, 1, has_inj, bad_at)
+    str_report_bad_open(L, body, bad_at)
+    if has_inj:
+        scan_interp_string(L, start, b, 1, stop)
+        ret
     end
+    until L.pos < stop:
+        adv(L)
+    end
+    closed := peek(L) == 34
     expect(L, 34, b, "unterminated string literal")
-    text := lex_slice(L, start)
-    emit_val(L, tok.TK_STRING, b, text, tok.ValueStr(decode_string(text, 1)))
+    check_escapes(L, b, start + 1, closed ? L.pos - 1 : L.pos, ESC_IN_STRING)
+    text := lex_intern(L, start)
+    emit_val(
+        L, tok.TK_STRING, b, text, tok.ValueStr(co.Share(str_unescape_dollar(decode_string(text, 1))))
+    )
 end
 
 func scan_guillemet_string(L &: Lx):
@@ -28,18 +262,19 @@ func scan_guillemet_string(L &: Lx):
     b := lx_pos(L)
     adv(L)
     adv(L)
-    until not at_end(L) and not (peek(L) == 194 and peek2(L, 1) == 187):
-        if peek(L) == 92:
-            adv(L)
-            if not at_end(L):
-                adv(L)
-            end
-        else peek(L) == 10:
-            break
-        else:
-            adv(L)
-        end
+    mut has_inj := false
+    mut bad_at := -1
+    body := L.pos
+    stop := str_prescan(L, body, 2, has_inj, bad_at)
+    str_report_bad_open(L, body, bad_at)
+    if has_inj:
+        scan_interp_string(L, start, b, 2, stop)
+        ret
     end
+    until L.pos < stop:
+        adv(L)
+    end
+    check_escapes(L, b, start + 2, L.pos, ESC_IN_GUILLEMET)
     if peek(L) == 194 and peek2(L, 1) == 187:
         adv(L)
         adv(L)
@@ -48,8 +283,10 @@ func scan_guillemet_string(L &: Lx):
             L, b, "unterminated '«' string: close it with '»', not with a double quote"
         )
     end
-    text := lex_slice(L, start)
-    emit_val(L, tok.TK_STRING, b, text, tok.ValueStr(decode_string(text, 2)))
+    text := lex_intern(L, start)
+    emit_val(
+        L, tok.TK_STRING, b, text, tok.ValueStr(co.Share(str_unescape_dollar(decode_string(text, 2))))
+    )
 end
 
 func scan_stray_guillemet(L &: Lx):
@@ -67,6 +304,9 @@ func scan_triple(L &: Lx):
     adv(L)
     adv(L)
     adv(L)
+    keep_pos := L.pos
+    keep_line := L.line
+    keep_col := L.col
     mut closed := false
     until not at_end(L):
         if peek(L) == 34 and peek2(L, 1) == 34 and peek2(L, 2) == 34:
@@ -76,13 +316,55 @@ func scan_triple(L &: Lx):
             closed = true
             break
         end
+        if blk_is_escape(L, L.pos):
+            repeat 4:
+                adv(L)
+            end
+            continue
+        end
+        if blk_is_open(L, L.pos):
+            e := blk_inj_end(L, L.pos + 3, blk_line_end(L, L.pos))
+            if e >= 0:
+                until L.pos < e + 2:
+                    adv(L)
+                end
+                continue
+            end
+        end
         adv(L)
     end
     if not closed:
+        L.pos = keep_pos
+        L.line = keep_line
+        L.col = keep_col
+        skip_to_eol(L)
         error_at(L, b, "unterminated triple-quoted string")
+        emit_val(L, tok.TK_TRIPLE_STRING, b, lex_slice(L, start), tok.ValueStr(""))
+        ret
     end
+    stop := L.pos - 3
+    mut has_inj := false
+    mut bad_at := -1
+    _scan := str_prescan(L, keep_pos, 3, has_inj, bad_at)
+    if bad_at >= stop:
+        bad_at = -1
+    end
+    L.pos = keep_pos
+    L.line = keep_line
+    L.col = keep_col
+    str_report_bad_open(L, keep_pos, bad_at)
+    if has_inj:
+        scan_interp_string(L, start, b, 3, stop)
+        ret
+    end
+    until L.pos < stop + 3:
+        adv(L)
+    end
+    check_escapes(L, b, start + 3, stop, ESC_IN_STRING)
     text := lex_slice(L, start)
-    emit_val(L, tok.TK_TRIPLE_STRING, b, text, tok.ValueStr(decode_string(text, 3)))
+    emit_val(
+        L, tok.TK_TRIPLE_STRING, b, text, tok.ValueStr(co.Share(str_unescape_dollar(decode_string(text, 3))))
+    )
 end
 
 func scan_char(L &: Lx):
@@ -90,16 +372,24 @@ func scan_char(L &: Lx):
     b := lx_pos(L)
     adv(L)
     if peek(L) == 92:
+        esc_at := lx_pos(L)
         adv(L)
         if not at_end(L):
             esc := advc(L)
             if esc == 120:
                 consume_hex(L, LX_ESC_HEX_X)
+            else esc == 117 and peek(L) == 123:
+                adv(L)
+                consume_hex(L, 8)
+                if peek(L) == 125:
+                    adv(L)
+                end
             else esc == 117:
                 consume_hex(L, LX_ESC_HEX_U)
             else esc == 85:
                 consume_hex(L, LX_ESC_HEX_BIG_U)
             end
+            check_char_escape(L, esc_at, esc, L.pos)
         end
     else not at_end(L) and peek(L) != 39:
         if peek(L) >= 192:
@@ -111,12 +401,30 @@ func scan_char(L &: Lx):
                 repeat k + 1:
                     adv(L)
                 end
-                error_at(L, b, "a char literal holds one byte; write u'...' for a Unicode character")
+                error_at(
+                    L, b, "a char literal holds one byte; write u'...' for a Unicode character"
+                )
                 emit_val(L, tok.TK_CHAR, b, lex_slice(L, start), tok.ValueChar(0 as u64))
                 ret
             end
         end
         adv(L)
+        if peek(L) != 39:
+            mut q := 0
+            until peek2(L, q) != 39 and peek2(L, q) != 10 and peek2(L, q) != 0:
+                q++
+            end
+            if peek2(L, q) == 39:
+                repeat q + 1:
+                    adv(L)
+                end
+                error_at(
+                    L, b, "a char literal holds exactly one character; write a string in double quotes for several"
+                )
+                emit_val(L, tok.TK_CHAR, b, lex_slice(L, start), tok.ValueChar(0 as u64))
+                ret
+            end
+        end
     end
     expect(L, 39, b, "unterminated char literal")
     text := lex_slice(L, start)
@@ -127,16 +435,28 @@ func scan_raw_string(L &: Lx):
     start := L.pos
     b := lx_pos(L)
     adv(L)
+    keep_pos := L.pos
+    keep_line := L.line
+    keep_col := L.col
     until not at_end(L) and peek(L) != 96:
         adv(L)
     end
-    expect(L, 96, b, "unterminated raw string literal")
-    text := lex_slice(L, start)
-    tlen := text.len()
+    if at_end(L):
+        L.pos = keep_pos
+        L.line = keep_line
+        L.col = keep_col
+        skip_to_eol(L)
+        error_at(L, b, "unterminated raw string literal")
+        emit_val(L, tok.TK_RAW_STRING, b, lex_slice(L, start), tok.ValueStr(""))
+        ret
+    end
+    adv(L)
+    text := lex_intern(L, start)
+    tlen := text.Len()
     inner := tlen >= 2 ? tlen - 2 : 0
     mut sval := ""
     if inner > 0:
-        sval = text.substr(1, inner)
+        sval = co.Share(drop_cr(text.Substr(1, inner)))
     end
     emit_val(L, tok.TK_RAW_STRING, b, text, tok.ValueStr(sval))
 end
@@ -152,6 +472,9 @@ func scan_utf8_char(L &: Lx):
         until not at_end(L) and peek(L) != 34:
             if peek(L) == 92:
                 adv(L)
+                if peek(L) == 13 and peek2(L, 1) == 10:
+                    adv(L)
+                end
                 if not at_end(L):
                     adv(L)
                 end
@@ -167,15 +490,18 @@ func scan_utf8_char(L &: Lx):
         end
     end
     content_len := L.pos - content_start
+    if quote == 34:
+        check_escapes(L, b, content_start, L.pos, ESC_IN_STRING)
+    end
     expect(L, quote, b, "unterminated unicode char literal")
     text := lex_slice(L, start)
     mut bytes := ""
     mut nbytes := 0
     if quote == 34:
-        bytes = decode_string(text.substr(1, text.len() - 1), 1)
-        nbytes = bytes.len()
+        bytes = decode_string(text.Substr(1, text.Len() - 1), 1)
+        nbytes = bytes.Len()
     else:
-        bytes = str.SubstrIn(L.s, content_start, content_len)
+        bytes = lx_sub(L, content_start, content_len)
         nbytes = content_len
     end
     if nbytes == 0:
@@ -208,7 +534,8 @@ func blk_find_close(L &: Lx, from: int, line_start &: int, close_at &: int): boo
         until j < L.n and (byte_at(L.s, j) == 32 or byte_at(L.s, j) == 9):
             j++
         end
-        if j + 2 < L.n and byte_at(L.s, j) == 96 and byte_at(L.s, j + 1) == 96 and byte_at(L.s, j + 2) == 96:
+        if j + 2 < L.n and byte_at(L.s, j) == 96 and byte_at(L.s, j + 1) == 96 and
+            byte_at(L.s, j + 2) == 96:
             line_start = i
             close_at = j
             ret true
@@ -233,7 +560,7 @@ func blk_skip_quoted(L &: Lx, from: int, line_end: int): int:
         until g + 1 < line_end and not (byte_at(L.s, g) == 194 and byte_at(L.s, g + 1) == 187):
             g++
         end
-        ret g + 1 < line_end ? g + 2 : (0 - 1)
+        ret g + 1 < line_end ? g + 2 : (-1)
     end
     mut i := from + 1
     until i < line_end:
@@ -247,7 +574,7 @@ func blk_skip_quoted(L &: Lx, from: int, line_end: int): int:
         end
         i++
     end
-    ret 0 - 1
+    ret -1
 end
 
 func blk_inj_end(L &: Lx, from: int, line_end: int): int:
@@ -258,7 +585,7 @@ func blk_inj_end(L &: Lx, from: int, line_end: int): int:
         if c == 34 or c == 39 or c == 96 or (c == 194 and byte_at(L.s, i + 1) == 171):
             i = blk_skip_quoted(L, i, line_end)
             if i < 0:
-                ret 0 - 1
+                ret -1
             end
             continue
         end
@@ -266,13 +593,13 @@ func blk_inj_end(L &: Lx, from: int, line_end: int): int:
             depth++
         else c == 125:
             if depth == 0:
-                ret byte_at(L.s, i + 1) == 125 ? i : (0 - 1)
+                ret byte_at(L.s, i + 1) == 125 ? i : (-1)
             end
             depth--
         end
         i++
     end
-    ret 0 - 1
+    ret -1
 end
 
 func blk_has_injection(L &: Lx, from: int, upto: int): bool:
@@ -315,7 +642,11 @@ func scan_block(L &: Lx):
     mut bad_open := false
     until not at_end(L) and peek(L) != 10:
         if not blk_ws(peek(L)) and not bad_open:
-            error_at(L, lx_pos(L), "a ``` text block starts on the next line: put nothing after the opening ```")
+            error_at(
+                L,
+                lx_pos(L),
+                "a ``` text block starts on the next line: put nothing after the opening ```"
+            )
             bad_open = true
         end
         adv(L)
@@ -323,7 +654,9 @@ func scan_block(L &: Lx):
     mut line_start := 0
     mut close_at := 0
     if at_end(L) or not blk_find_close(L, L.pos + 1, line_start, close_at):
-        error_at(L, b, "unterminated ``` text block: close it with ``` at the start of its own line")
+        error_at(
+            L, b, "unterminated ``` text block: close it with ``` at the start of its own line"
+        )
         until not at_end(L):
             adv(L)
         end
@@ -331,7 +664,6 @@ func scan_block(L &: Lx):
         ret
     end
     adv(L)
-    indent := str.SubstrIn(L.s, line_start, close_at - line_start)
     ilen := close_at - line_start
     has_inj := blk_has_injection(L, L.pos, line_start)
     desugar := not L.keep_comments and has_inj
@@ -367,8 +699,12 @@ func scan_block(L &: Lx):
             adv(L)
             continue
         end
-        if ilen > 0 and not str.Equals(str.SubstrIn(L.s, L.pos, ilen), indent):
-            error_at(L, lx_pos(L), "this line of the ``` text block is indented less than its closing ```")
+        if ilen > 0 and not lx_same_run(L, L.pos, line_start, ilen):
+            error_at(
+                L,
+                lx_pos(L),
+                "this line of the ``` text block is indented less than its closing ```"
+            )
             until not (L.pos < le and blk_ws(peek(L))):
                 adv(L)
             end
@@ -384,8 +720,8 @@ func scan_block(L &: Lx):
                 continue
             end
             if blk_is_escape(L, L.pos):
-                str.BufAppend(piece, "${{")
-                str.BufAppend(whole, "${{")
+                str.BufAppend(piece, str_dollar_open())
+                str.BufAppend(whole, str_dollar_open())
                 repeat 4:
                     adv(L)
                 end
@@ -395,7 +731,7 @@ func scan_block(L &: Lx):
                 ib := lx_pos(L)
                 e := blk_inj_end(L, L.pos + 3, le)
                 if e < 0:
-                    error_at(L, ib, "unterminated ${{ injection: close it with }} on the same line")
+                    error_at(L, ib, str_msg_unterminated())
                     until L.pos < le:
                         adv(L)
                     end
@@ -411,7 +747,7 @@ func scan_block(L &: Lx):
                     q++
                 end
                 if empty:
-                    error_at(L, ib, "empty ${{ }} injection: put an expression between ${{ and }}")
+                    error_at(L, ib, str_msg_empty())
                     until L.pos < e + 2:
                         adv(L)
                     end
@@ -443,6 +779,9 @@ func scan_block(L &: Lx):
                 adv(L)
                 continue
             end
+            if desugar and L.bidi:
+                bidi_check(L, lx_pos(L), L.pos + 1, BIDI_IN_STRING, false)
+            end
             str.BufAppendChar(piece, c)
             str.BufAppendChar(whole, c)
             adv(L)
@@ -458,7 +797,9 @@ func scan_block(L &: Lx):
     else split:
         emit_val(L, tok.TK_RAW_STRING, seg_b, lex_slice(L, seg_start), tok.ValueStr(""))
     else:
-        emit_val(L, tok.TK_RAW_STRING, b, lex_slice(L, start), tok.ValueStr(str.BufStr(whole)))
+        emit_val(
+            L, tok.TK_RAW_STRING, b, lex_intern(L, start), tok.ValueStr(co.Share(str.BufStr(whole)))
+        )
     end
     str.BufFree(piece)
     str.BufFree(whole)

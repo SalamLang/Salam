@@ -25,7 +25,11 @@ end
 
 func rv_set_s(buf: u8*, place: i64, lo: i64):
     w := rd32(buf, place)
-    wr32(buf, place, (w & (0x1FFF07F as i64)) | (((lo >> (5 as i64)) & (0x7F as i64)) << (25 as i64)) | ((lo & (31 as i64)) << (7 as i64)))
+    wr32(
+        buf,
+        place,
+        (w & (0x1FFF07F as i64)) | (((lo >> (5 as i64)) & (0x7F as i64)) << (25 as i64)) | ((lo & (31 as i64)) << (7 as i64))
+    )
 end
 
 func rv_set_b(buf: u8*, place: i64, d: i64):
@@ -83,26 +87,35 @@ func rv_uleb_write(buf: u8*, place: i64, v0: i64):
     end
 end
 
+func rv_w32(l &: Nl, v: i64): i64:
+    if l.elf32:
+        ret ((v & (0xFFFFFFFF as i64)) ^ (0x80000000 as i64)) - (0x80000000 as i64)
+    end
+    ret v
+end
+
 func rv_pcrel_hi(l &: Nl, s2: int, at: i64): i64:
     r0 := l.s_rel0[s2]
     repeat l.s_nrel[s2] in k:
         r := r0 + k
         ty := l.r_type[r]
-        if (ty == 23 or ty == 20 or ty == 21 or ty == 22) and l.s_addr[s2] + l.r_off[r] == at:
+        if (ty == 23 or ty == 20 or ty == 21 or ty == 22) and rv_w32(l, l.s_addr[s2] + l.r_off[r]) == rv_w32(l, at):
             if ty == 20:
-                ret got_entry(l, l.r_sym[r]) - at
+                ret rv_w32(l, got_entry(l, l.r_sym[r]) - at)
             end
             if ty == 21 or ty == 22:
-                ret tls_slot_addr(l, l.r_sym[r], ty == 21 ? TG_TP : TG_MOD) - at
+                ret rv_w32(l, tls_slot_addr(l, l.r_sym[r], ty == 21 ? TG_TP : TG_MOD) - at)
             end
-            ret sym_addr(l, l.r_sym[r]) + l.r_add[r] - at
+            ret rv_w32(l, sym_addr(l, l.r_sym[r]) + l.r_add[r] - at)
         end
     end
-    ret 0 - 0x7FFFFFFFFFFF as i64
+    ret -0x7FFFFFFFFFFF
 end
 
-func reloc_riscv(l &: Nl, buf: u8*, s2: int, r: int, ty: int, place: i64, pc: i64, a: i64, sv: i64, os: int): bool:
-    x := sv + a
+func reloc_riscv(
+    l &: Nl, buf: u8*, s2: int, r: int, ty: int, place: i64, pc: i64, a: i64, sv: i64, os: int
+): bool:
+    x := rv_w32(l, sv + a)
     switch ty:
         1:
             wr32(buf, place, x)
@@ -113,15 +126,27 @@ func reloc_riscv(l &: Nl, buf: u8*, s2: int, r: int, ty: int, place: i64, pc: i6
             ret true
         end
         16:
-            rv_set_b(buf, place, x - pc)
+            if not th_in_range(rv_w32(l, x - pc), 13):
+                nl_fail(l, "RISC-V branch out of range at " + reloc_where(l, s2, r))
+                ret false
+            end
+            rv_set_b(buf, place, rv_w32(l, x - pc))
             ret true
         end
         17:
-            rv_set_j(buf, place, x - pc)
+            if not th_in_range(rv_w32(l, x - pc), 21):
+                nl_fail(l, "RISC-V jump out of range at " + reloc_where(l, s2, r))
+                ret false
+            end
+            rv_set_j(buf, place, rv_w32(l, x - pc))
             ret true
         end
         18, 19:
-            d := x - pc
+            d := rv_w32(l, x - pc)
+            if not fits32s(d + (0x800 as i64)):
+                nl_fail(l, "RISC-V pc-relative relocation out of range at " + reloc_where(l, s2, r))
+                ret false
+            end
             rv_set_u(buf, place, rv_hi(d))
             rv_set_i(buf, place + (4 as i64), rv_lo(d))
             ret true
@@ -129,17 +154,19 @@ func reloc_riscv(l &: Nl, buf: u8*, s2: int, r: int, ty: int, place: i64, pc: i6
         20:
             ga := got_or_fail(l, os, s2, r)
             if ga < (0 as i64): ret false end
-            rv_set_u(buf, place, rv_hi(ga + a - pc))
+            rv_set_u(buf, place, rv_hi(rv_w32(l, ga + a - pc)))
             ret true
         end
         23:
-            rv_set_u(buf, place, rv_hi(x - pc))
+            rv_set_u(buf, place, rv_hi(rv_w32(l, x - pc)))
             ret true
         end
         24, 25:
             v := rv_pcrel_hi(l, s2, x)
-            if v == (0 - 0x7FFFFFFFFFFF as i64):
-                nl_fail(l, "RISC-V %pcrel_lo without a matching %pcrel_hi at " + reloc_where(l, s2, r))
+            if v == (-0x7FFFFFFFFFFF as i64):
+                nl_fail(
+                    l, "RISC-V %pcrel_lo without a matching %pcrel_hi at " + reloc_where(l, s2, r)
+                )
                 ret false
             end
             if ty == 24:
@@ -150,6 +177,14 @@ func reloc_riscv(l &: Nl, buf: u8*, s2: int, r: int, ty: int, place: i64, pc: i6
             ret true
         end
         26:
+            if not fits32s(x + (0x800 as i64)):
+                nl_fail(
+                    l,
+                    "RISC-V absolute address " + str.FromInt(x) +
+                        " does not fit lui and addi at " + reloc_where(l, s2, r)
+                )
+                ret false
+            end
             rv_set_u(buf, place, rv_hi(x))
             ret true
         end
@@ -197,11 +232,19 @@ func reloc_riscv(l &: Nl, buf: u8*, s2: int, r: int, ty: int, place: i64, pc: i6
             ret true
         end
         44:
-            rv_set_cb(buf, place, x - pc)
+            if not th_in_range(rv_w32(l, x - pc), 9):
+                nl_fail(l, "RISC-V compressed branch out of range at " + reloc_where(l, s2, r))
+                ret false
+            end
+            rv_set_cb(buf, place, rv_w32(l, x - pc))
             ret true
         end
         45:
-            rv_set_cj(buf, place, x - pc)
+            if not th_in_range(rv_w32(l, x - pc), 12):
+                nl_fail(l, "RISC-V compressed jump out of range at " + reloc_where(l, s2, r))
+                ret false
+            end
+            rv_set_cj(buf, place, rv_w32(l, x - pc))
             ret true
         end
         52:
@@ -227,7 +270,7 @@ func reloc_riscv(l &: Nl, buf: u8*, s2: int, r: int, ty: int, place: i64, pc: i6
             ret true
         end
         57:
-            wr32(buf, place, x - pc)
+            wr32(buf, place, rv_w32(l, x - pc))
             ret true
         end
         60:
@@ -239,6 +282,10 @@ func reloc_riscv(l &: Nl, buf: u8*, s2: int, r: int, ty: int, place: i64, pc: i6
             ret true
         end
     end
-    nl_fail(l, "unsupported RISC-V relocation type " + str.FromInt(ty as i64) + " at " + reloc_where(l, s2, r))
+    nl_fail(
+        l,
+        "unsupported RISC-V relocation type " + str.FromInt(ty as i64) + " at " +
+            reloc_where(l, s2, r)
+    )
     ret false
 end

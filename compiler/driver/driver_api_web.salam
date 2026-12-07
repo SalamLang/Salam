@@ -1,6 +1,7 @@
 package driver
 
 import os
+import mem
 import str
 import time
 import net.http
@@ -21,6 +22,182 @@ include sm "../semantic/semantic.salam"
 include co "../sal_core.salam"
 include lo "../sal_layout/sal_layout.salam"
 
+const k_ssr_shell := ".shell.html"
+const k_embed_js := `(function(){if(typeof window==="undefined"||window.parent===window)return;var last=0;function size(){var d=document.documentElement,b=document.body,c=getComputedStyle(b),h=Math.ceil(b.getBoundingClientRect().height+(parseFloat(c.marginTop)||0)+(parseFloat(c.marginBottom)||0));if(d.scrollHeight>window.innerHeight)h=Math.max(h,d.scrollHeight);if(h===last)return;last=h;window.parent.postMessage({salamPreview:1,n:window.name,h:h},"*")}addEventListener("load",size);addEventListener("resize",size);if(window.ResizeObserver)new ResizeObserver(size).observe(document.body);size();document.addEventListener("click",function(e){var a=e.target&&e.target.closest&&e.target.closest("a[href]");if(a&&a.getAttribute("href").charAt(0)!=="#")e.preventDefault()},true);document.addEventListener("submit",function(e){e.preventDefault()},true)})();`
+
+func embed_font_css(address: str): str:
+    if str.Contains(address, "\"") or str.Contains(address, "<") or str.Contains(address, "\\"):
+        ret ""
+    end
+    ret "@font-face{font-family:\"Vazirmatn\";font-weight:100 900;src:url(\"" + address +
+        "\") format(\"woff2\")}html body{font-family:Vazirmatn,ui-sans-serif,system-ui,-apple-system,\"Segoe UI\",Roboto,Arial,sans-serif}"
+end
+
+func ui_web_only(lgr: lg.Logger, opt: Dr): bool:
+    if opt.ui_target == 0:
+        ret true
+    end
+    lg.Log(
+        lgr,
+        lg.PH_DRIVER,
+        lg.LOG_ERROR,
+        i18.Tr(
+            "this command builds web pages only; native output is not available yet, so use 'salam check --ui=native' to see what a native window cannot show"
+        )
+    )
+    ret false
+end
+
+func spa_htaccess(base: str, html_name: str): str:
+    mut b := base
+    if not str.EndsWith(b, "/"):
+        b += "/"
+    end
+    mut t := "# Written by salam for a page router in history mode: every path that\n"
+    t += "# is not a file or a folder gets the app, so /users/3 loads it.\n"
+    t += "<IfModule mod_rewrite.c>\n"
+    t += "    RewriteEngine On\n"
+    t += "    RewriteBase " + b + "\n"
+    t += "    RewriteRule ^" + str.Replace(html_name, ".", "\\.") + "$ - [L]\n"
+    t += "    RewriteCond %{REQUEST_FILENAME} !-f\n"
+    t += "    RewriteCond %{REQUEST_FILENAME} !-d\n"
+    t += "    RewriteRule . " + b + html_name + " [L]\n"
+    t += "</IfModule>\n"
+    ret t
+end
+
+func ssr_asset_dir(base: str): str:
+    mut t := base
+    until str.StartsWith(t, "/"):
+        t = str.Substr(t, 1, str.Len(t) - 1)
+    end
+    until str.EndsWith(t, "/"):
+        t = str.Substr(t, 0, str.Len(t) - 1)
+    end
+    ret t
+end
+
+func write_fallback_page(lgr &: lg.Logger, root: str, html: str): bool:
+    nf := join_path2(root, "404.html")
+    if os.Exists(nf) and not str.Contains(io.ReadFile(nf), co.ROUTER_HISTORY_META):
+        ret true
+    end
+    ret write_file(lgr, nf, html)
+end
+
+func write_ssr_pages(lgr &: lg.Logger, shell_path: str): bool:
+    html := io.ReadFile(shell_path)
+    pats := lo.RoutesStatic()
+    mut ok := true
+    if str.Contains(html, co.ROUTER_HISTORY_META):
+        ok = write_fallback_page(lgr, ".", html)
+    end
+    repeat pats.Len() in i:
+        rel := str.Substr(pats.Get(i), 1, str.Len(pats.Get(i)) - 1)
+        pdir := join_path2(".", rel)
+        if os.MkdirAll(pdir) != 0 or not write_file(
+            lgr,
+            join_path2(pdir, "index.html"),
+            route_page(html, i)
+        ):
+            ok = false
+        end
+    end
+    if (lo.RoutesHomeStatic() or prerender_any()) and not write_file(
+        lgr, "index.html", home_page(html)
+    ):
+        ok = false
+    end
+    ret ok
+end
+
+func route_title_copy(html: str, title: str): str:
+    if str.Len(title) == 0:
+        ret html
+    end
+    esc := str.Replace(str.Replace(str.Replace(title, "&", "&amp;"), "<", "&lt;"), ">", "&gt;")
+    ret head_title(html, esc)
+end
+
+func route_page(html: str, i: int): str:
+    path := lo.RoutesStatic().Get(i)
+    titled := route_title_copy(html, prerender_title(path, lo.RoutesStaticTitle(i)))
+    ret head_apply(prerender_fill(titled, path))
+end
+
+func home_page(html: str): str:
+    ret head_apply(prerender_fill(route_title_copy(html, prerender_title("/", "")), "/"))
+end
+
+func write_route_pages(lgr &: lg.Logger, html_path: str):
+    dir := dir_of(html_path)
+    root := str.Len(dir) > 0 ? dir : "."
+    html := io.ReadFile(html_path)
+    if lo.RoutesActive() and lo.RoutesHash():
+        if prerender_any():
+            _wh := write_file(lgr, html_path, prerender_hash_head(home_page(html)))
+        end
+        ret
+    end
+    if not str.Contains(html, co.ROUTER_HISTORY_META):
+        ret
+    end
+    _w0 := write_fallback_page(lgr, root, html)
+    pats := lo.RoutesStatic()
+    repeat pats.Len() in i:
+        rel := str.Substr(pats.Get(i), 1, str.Len(pats.Get(i)) - 1)
+        pdir := join_path2(root, rel)
+        _mk := os.MkdirAll(pdir)
+        _w := write_file(
+            lgr,
+            join_path2(pdir, "index.html"),
+            route_page(html, i)
+        )
+    end
+    if prerender_any():
+        _wi := write_file(lgr, html_path, home_page(html))
+    end
+end
+
+func write_spa_files(lgr &: lg.Logger, html_path: str): bool:
+    if not lo.RoutesActive() or lo.RoutesHash():
+        ret true
+    end
+    dir := dir_of(html_path)
+    target := join_path2(str.Len(dir) > 0 ? dir : ".", ".htaccess")
+    if os.Exists(target):
+        old := io.ReadFile(target)
+        if not str.Contains(old, "Written by salam for a page router"):
+            lg.Log(
+                lgr,
+                lg.PH_DRIVER,
+                lg.LOG_WARN,
+                co.Format1(
+                    i18.Tr(
+                        "%s exists and was not written by salam; add a fallback to index.html yourself for history mode routes"
+                    ),
+                    co.ArgStr(target)
+                )
+            )
+            ret true
+        end
+    end
+    ret write_file(
+        lgr,
+        target,
+        spa_htaccess(lo.RoutesBase(), prerender_any() ? "404.html" : base_name(html_path))
+    )
+end
+
+func serve_index_wants_spa(dir: str): bool:
+    idx := join_path2(dir, "index.html")
+    if not os.Exists(idx) or os.IsDir(idx):
+        ret false
+    end
+    text := io.ReadFile(idx)
+    ret str.Contains(text, co.ROUTER_HISTORY_META)
+end
+
 pub func Js(opt &: Dr): int:
     mut lgr := lg.New(opt.log_level, resolve_color(opt.color))
     mut module := ""
@@ -40,51 +217,64 @@ pub func Js(opt &: Dr): int:
             ret 2
         end
         lg.Log(
-            lgr, lg.PH_DRIVER, lg.LOG_INFO, co.Format1(i18.Tr("built self-contained page: %s"), co.ArgStr(output))
+            lgr,
+            lg.PH_DRIVER,
+            lg.LOG_INFO,
+            co.Format1(i18.Tr("built self-contained page: %s"), co.ArgStr(output))
         )
     else:
         if not write_file(lgr, output, text):
             ret 2
         end
         lg.Log(
-            lgr, lg.PH_DRIVER, lg.LOG_INFO, co.Format1(i18.Tr("built JavaScript: %s"), co.ArgStr(output))
+            lgr,
+            lg.PH_DRIVER,
+            lg.LOG_INFO,
+            co.Format1(i18.Tr("built JavaScript: %s"), co.ArgStr(output))
         )
     end
     ret 0
 end
 
 pub func LayoutBuild(opt &: Dr): int:
-    lgr := lg.New(opt.log_level, resolve_color(opt.color))
+    mut lgr := lg.New(opt.log_level, resolve_color(opt.color))
+    pre_reset()
     pack := lp.Load(opt.lang)
     if pack == lp.LP_NONE:
         lg.Log(
-            lgr, lg.PH_DRIVER, lg.LOG_ERROR, co.Format1(i18.Tr("unknown language pack '%s'"), co.ArgStr(opt.lang))
+            lgr,
+            lg.PH_DRIVER,
+            lg.LOG_ERROR,
+            co.Format1(i18.Tr("unknown language pack '%s'"), co.ArgStr(opt.lang))
         )
         ret 2
     end
+    if not ui_web_only(lgr, opt):
+        ret 2
+    end
     mut resolved := Vector {} as Vector<str>
-    defer resolved.free()
-    if opt.inputs.len() == 0 or (opt.inputs.len() == 1 and os.IsDir(opt.inputs.get(0))):
+    defer resolved.Free()
+    if opt.inputs.Len() == 0 or (opt.inputs.Len() == 1 and os.IsDir(opt.inputs.Get(0))):
         mut rdir := "."
-        if opt.inputs.len() == 1:
-            rdir = opt.inputs.get(0)
+        if opt.inputs.Len() == 1:
+            rdir = opt.inputs.Get(0)
         end
         resolved = resolve_dir_layout(lgr, pack, rdir, false)
-        if resolved.len() == 0:
+        if resolved.Len() == 0:
             ret 2
         end
-        repeat resolved.len() in ri:
-            if ri == 0 and opt.inputs.len() > 0:
-                opt.inputs.set(0, resolved.get(0))
+        repeat resolved.Len() in ri:
+            if ri == 0 and opt.inputs.Len() > 0:
+                opt.inputs.Set(0, resolved.Get(0))
             else:
-                opt.inputs.push(resolved.get(ri))
+                opt.inputs.Push(resolved.Get(ri))
             end
         end
     end
     sm.SetStdlibRoot(opt.stdlib_path)
     sm.LayoutSchemaInit(sm.GetStdlibRoot())
 
-    multi := opt.inputs.len() > 1
+    multi := opt.inputs.Len() > 1
     minify_ws := not opt.no_minify
     mut diag := dg.NewDefault(opt.log_level, resolve_color(opt.color), lg.PH_CODEGEN)
     mut rc := 0
@@ -99,21 +289,36 @@ pub func LayoutBuild(opt &: Dr): int:
     mut titles := Vector {} as Vector<str>
     mut langs := Vector {} as Vector<str>
     mut dirs := Vector {} as Vector<str>
-    defer modules.free()
-    defer htmls.free()
-    defer csss.free()
-    defer jss.free()
-    defer heads.free()
-    defer titles.free()
-    defer langs.free()
-    defer dirs.free()
+    mut charsets := Vector {} as Vector<str>
+    mut viewports := Vector {} as Vector<str>
+    mut body_attrs := Vector {} as Vector<str>
+    mut routers := Vector {} as Vector<str>
+    defer routers.Free()
+    defer modules.Free()
+    defer htmls.Free()
+    defer csss.Free()
+    defer jss.Free()
+    defer heads.Free()
+    defer titles.Free()
+    defer langs.Free()
+    defer dirs.Free()
+    defer charsets.Free()
+    defer viewports.Free()
+    defer body_attrs.Free()
 
-    repeat opt.inputs.len() in ii:
-        path := opt.inputs.get(ii)
+    repeat opt.inputs.Len() in ii:
+        path := opt.inputs.Get(ii)
         mut sf := src.New()
         if not src.Load(path, sf):
             lg.Log(
-                lgr, lg.PH_DRIVER, lg.LOG_ERROR, co.Format1(i18.Tr("cannot read source file '%s'"), co.ArgStr(path))
+                lgr,
+                lg.PH_DRIVER,
+                lg.LOG_ERROR,
+                co.Format2(
+                    i18.Tr("cannot read source file '%s': %s"),
+                    co.ArgStr(path),
+                    co.ArgStr(i18.Tr(src.ReadError()))
+                )
             )
             rc = 2
             nerr++
@@ -127,7 +332,7 @@ pub func LayoutBuild(opt &: Dr): int:
         mut prog := 0
         pok := ps.Run(lgr, toks, a, prog)
         tok.StreamFree(toks)
-        mut table := cc.TableBuild("", opt.defines)
+        mut table := cc.TableBuild(cc.JS_TARGET, opt.defines)
         cc.TableSetPack(table, modpack)
         ck := cc.PruneProgram(a, lgr, sf.path, table, prog)
         if not lok or not pok or not ck:
@@ -138,21 +343,35 @@ pub func LayoutBuild(opt &: Dr): int:
         end
 
         base_dir := dir_of(path)
-        eerr := lo.Expand(lgr, modpack, table, a, prog, base_dir)
+        lo.SetRootFile(path)
+        eerr := lo.ExpandPage(lgr, modpack, table, a, prog, base_dir)
         if eerr > 0:
             rc = 1
             nerr += eerr
         end
         mut ev_names := lo.HoistEventHandlers(a, prog)
+        _ws := lo.PrepareWebState(lgr, modpack, a, prog, path)
+        view_before := lo.ExpandErrors()
         _vw := lo.PrepareViews(lgr, modpack, table, a, prog, path)
+        view_errors := lo.ExpandErrors() - view_before
+        lo.LazyScan(a, prog)
+        if view_errors > 0:
+            rc = 1
+            nerr += view_errors
+        end
         mut s := sm.New(lgr, path, lp.Code(modpack))
         sm.SetCc(s, table)
+        each wid in lo.WebStateIds():
+            s.layout_ids.Push(wid)
+        end
+        sm.SetServerMode(1)
+        sm.SetServerStatic(opt.ssr ? -1 : (lo.PageServerSetting(a, prog) ? 1 : 0))
         sema_ok := sm.Run(s, a, prog)
         nerr += dg.ErrorCount(s.diag)
         nwarn += dg.WarningCount(s.diag)
-        if not sema_ok or eerr > 0:
+        if not sema_ok or eerr > 0 or view_errors > 0:
             rc = 1
-            ev_names.free()
+            ev_names.Free()
             sm.Free(s)
             at.FreeAst(a)
             continue
@@ -161,39 +380,86 @@ pub func LayoutBuild(opt &: Dr): int:
         lb := lo.FindLayout(a, prog)
         if lb == 0:
             lg.Log(
-                lgr, lg.PH_DRIVER, lg.LOG_WARN, co.Format1(i18.Tr("%s has no page block"), co.ArgStr(path))
+                lgr,
+                lg.PH_DRIVER,
+                lg.LOG_WARN,
+                co.Format1(i18.Tr("%s has no page block"), co.ArgStr(path))
             )
-            ev_names.free()
+            ev_names.Free()
             sm.Free(s)
             at.FreeAst(a)
             continue
         end
+        gen_before := lo.ExpandErrors()
         mut r := lo.Generate(lgr, diag, path, a, lb, minify_ws, lp.Code(modpack))
-        if ev_names.len() > 0:
-            ev_js := collect_event_js(lgr, a, s, prog, minify_ws, opt.safe, ev_names)
+        r.css += lo.WebStateCss()
+        if lo.ExpandErrors() > gen_before:
+            rc = 1
+            nerr += lo.ExpandErrors() - gen_before
+        end
+        if ev_names.Len() > 0 or lo.WebStateCount() > 0:
+            draw := not multi and not opt.check_only and (opt.inline_mode or opt.ssr)
+            if draw and opt.ssr:
+                prerender_page(lgr, a, s, prog, r.html)
+                prerender_lazy(a)
+            end
+            mut ev_ok := true
+            ev_js := collect_event_js(lgr, opt, a, s, prog, path, minify_ws, ev_names, ev_ok)
+            if not ev_ok:
+                rc = 1
+                nerr++
+            end
             if str.Len(ev_js) > 0:
                 r.js = str.Len(r.js) > 0 ? r.js + (minify_ws ? " " : "\n") + ev_js : ev_js
             end
+            if draw and not opt.ssr:
+                prerender_page(lgr, a, s, prog, r.html)
+            end
         end
-        ev_names.free()
-        modules.push(page_stem_of(path))
-        htmls.push(r.html)
-        csss.push(r.css)
-        jss.push(r.js)
-        heads.push(r.head)
-        titles.push(r.title)
-        langs.push(r.lang)
-        dirs.push(r.dir)
+        ev_names.Free()
+        if minify_ws:
+            lo.Minify(r, true)
+        end
+        if opt.embed:
+            if str.Len(opt.embed_font) > 0 and str.Equals(r.dir, "rtl"):
+                r.css += embed_font_css(opt.embed_font)
+            end
+            r.js = str.Len(r.js) > 0 ? r.js + "\n;" + k_embed_js : k_embed_js
+        end
+        modules.Push(page_stem_of(path))
+        htmls.Push(r.html)
+        csss.Push(r.css)
+        jss.Push(r.js)
+        heads.Push(r.head)
+        titles.Push(r.title)
+        langs.Push(r.lang)
+        dirs.Push(r.dir)
+        charsets.Push(r.charset)
+        viewports.Push(r.viewport)
+        body_attrs.Push(r.body_attr)
+        routers.Push(r.router)
         sm.Free(s)
         at.FreeAst(a)
     end
 
     nerr += diag.errors
     nwarn += diag.warnings
+    if opt.check_only:
+        dg.Free(diag)
+        if nerr > 0 and rc == 0:
+            rc = 1
+        end
+        ret rc
+    end
     if nerr > 0:
         lg.Log(
-            lgr, lg.PH_DRIVER, lg.LOG_ERROR, co.Format2(
-                i18.Tr("page build failed with %d error%s; no output written"), co.ArgInt(nerr as i64), co.ArgStr(plural_suffix(nerr))
+            lgr,
+            lg.PH_DRIVER,
+            lg.LOG_ERROR,
+            co.Format2(
+                i18.Tr("page build failed with %d error%s; no output written"),
+                co.ArgInt(nerr as i64),
+                co.ArgStr(plural_suffix(nerr))
             )
         )
         dg.Free(diag)
@@ -202,22 +468,35 @@ pub func LayoutBuild(opt &: Dr): int:
 
     mut mcss := ""
     mut mjs := ""
-    repeat modules.len() in oi:
-        mod := modules.get(oi)
+    repeat modules.Len() in oi:
+        mod := modules.Get(oi)
         mut r := lo.NewResult()
-        r.html = htmls.get(oi)
-        r.css = csss.get(oi)
-        r.js = jss.get(oi)
-        r.head = heads.get(oi)
-        r.title = titles.get(oi)
-        r.lang = langs.get(oi)
-        r.dir = dirs.get(oi)
+        r.html = htmls.Get(oi)
+        r.css = csss.Get(oi)
+        r.js = jss.Get(oi)
+        r.head = heads.Get(oi)
+        r.title = titles.Get(oi)
+        r.lang = langs.Get(oi)
+        r.dir = dirs.Get(oi)
+        r.charset = charsets.Get(oi)
+        r.viewport = viewports.Get(oi)
+        r.body_attr = body_attrs.Get(oi)
+        r.router = routers.Get(oi)
         mut html_path := mod + ".html"
         if not multi and str.Len(opt.output) > 0:
             html_path = opt.output
         end
+        if opt.ssr:
+            html_path = k_ssr_shell
+        end
+        if not multi and not opt.ssr and not write_spa_files(lgr, html_path):
+            rc = 2
+        end
         if opt.inline_mode:
             _w := write_file(lgr, html_path, lo.Document(r, true, "", "", minify_ws))
+            if not multi:
+                write_route_pages(lgr, html_path)
+            end
         else multi:
             _w := write_file(
                 lgr, html_path, lo.Document(r, false, "style.css", "script.js", minify_ws)
@@ -226,6 +505,9 @@ pub func LayoutBuild(opt &: Dr): int:
                 mcss += r.css
             end
             if str.Len(r.js) > 0:
+                if str.Len(mjs) > 0 and not str.EndsWith(str.TrimRight(mjs), ";"):
+                    mjs += minify_ws ? ";" : ";\n"
+                end
                 mjs += r.js
             end
         else:
@@ -237,14 +519,43 @@ pub func LayoutBuild(opt &: Dr): int:
             if str.Len(r.js) > 0:
                 js_href = mod + ".js"
             end
-            _w := write_file(
-                lgr, html_path, lo.Document(r, false, css_href, js_href, minify_ws)
-            )
-            if str.Len(css_href) > 0:
-                _w1 := write_file(lgr, css_href, r.css)
+            mut doc_css := css_href
+            mut doc_js := js_href
+            if opt.ssr:
+                href_root := str.EndsWith(
+                    lo.RoutesBase(), "/"
+                ) ? lo.RoutesBase() : lo.RoutesBase() + "/"
+                if str.Len(css_href) > 0:
+                    doc_css = href_root + css_href
+                end
+                if str.Len(js_href) > 0:
+                    doc_js = href_root + js_href
+                end
             end
-            if str.Len(js_href) > 0:
-                _w2 := write_file(lgr, js_href, r.js)
+            mut asset_dir := ""
+            if opt.ssr and str.Len(lo.RoutesBase()) > 0:
+                asset_dir = ssr_asset_dir(lo.RoutesBase())
+                if str.Len(asset_dir) > 0 and os.MkdirAll(asset_dir) != 0:
+                    rc = 2
+                end
+            end
+            if not write_file(
+                lgr, html_path, lo.Document(r, false, doc_css, doc_js, minify_ws)
+            ):
+                rc = 2
+            end
+            if str.Len(css_href) > 0 and not write_file(
+                lgr, join_path2(str.Len(asset_dir) > 0 ? asset_dir : ".", css_href), r.css
+            ):
+                rc = 2
+            end
+            if str.Len(js_href) > 0 and not write_file(
+                lgr, join_path2(str.Len(asset_dir) > 0 ? asset_dir : ".", js_href), r.js
+            ):
+                rc = 2
+            end
+            if opt.ssr and not multi and rc == 0 and not write_ssr_pages(lgr, html_path):
+                rc = 2
             end
         end
     end
@@ -257,8 +568,15 @@ pub func LayoutBuild(opt &: Dr): int:
         end
     end
     lg.Log(
-        lgr, lg.PH_DRIVER, lg.LOG_INFO, co.Format4(
-            "page build complete (%d error%s, %d warning%s)", co.ArgInt(nerr as i64), co.ArgStr(plural_suffix(nerr)), co.ArgInt(nwarn as i64), co.ArgStr(plural_suffix(nwarn))
+        lgr,
+        lg.PH_DRIVER,
+        lg.LOG_INFO,
+        co.Format4(
+            "page build complete (%d error%s, %d warning%s)",
+            co.ArgInt(nerr as i64),
+            co.ArgStr(plural_suffix(nerr)),
+            co.ArgInt(nwarn as i64),
+            co.ArgStr(plural_suffix(nwarn))
         )
     )
     dg.Free(diag)
@@ -270,38 +588,52 @@ pub func Web(opt &: Dr): int:
     pack := lp.Load(opt.lang)
     if pack == lp.LP_NONE:
         lg.Log(
-            lgr, lg.PH_DRIVER, lg.LOG_ERROR, co.Format1(i18.Tr("unknown language pack '%s'"), co.ArgStr(opt.lang))
+            lgr,
+            lg.PH_DRIVER,
+            lg.LOG_ERROR,
+            co.Format1(i18.Tr("unknown language pack '%s'"), co.ArgStr(opt.lang))
         )
         ret 2
     end
+    if not ui_web_only(lgr, opt):
+        ret 2
+    end
     mut resolved := Vector {} as Vector<str>
-    defer resolved.free()
-    if opt.inputs.len() == 0 or (opt.inputs.len() == 1 and os.IsDir(opt.inputs.get(0))):
+    defer resolved.Free()
+    if opt.inputs.Len() == 0 or (opt.inputs.Len() == 1 and os.IsDir(opt.inputs.Get(0))):
         mut rdir := "."
-        if opt.inputs.len() == 1:
-            rdir = opt.inputs.get(0)
+        if opt.inputs.Len() == 1:
+            rdir = opt.inputs.Get(0)
         end
         resolved = resolve_dir_layout(lgr, pack, rdir, true)
-        if resolved.len() != 1:
+        if resolved.Len() != 1:
             ret 2
         end
-        if opt.inputs.len() == 0:
-            opt.inputs.push(resolved.get(0))
+        if opt.inputs.Len() == 0:
+            opt.inputs.Push(resolved.Get(0))
         else:
-            opt.inputs.set(0, resolved.get(0))
+            opt.inputs.Set(0, resolved.Get(0))
         end
     end
-    path := opt.inputs.get(0)
+    path := opt.inputs.Get(0)
     sm.SetStdlibRoot(opt.stdlib_path)
     sm.LayoutSchemaInit(sm.GetStdlibRoot())
     mut sf := src.New()
     if not src.Load(path, sf):
         lg.Log(
-            lgr, lg.PH_DRIVER, lg.LOG_ERROR, co.Format1(i18.Tr("cannot read source file '%s'"), co.ArgStr(path))
+            lgr,
+            lg.PH_DRIVER,
+            lg.LOG_ERROR,
+            co.Format2(
+                i18.Tr("cannot read source file '%s': %s"),
+                co.ArgStr(path),
+                co.ArgStr(i18.Tr(src.ReadError()))
+            )
         )
         ret 2
     end
     lg.Log(lgr, lg.PH_DRIVER, lg.LOG_INFO, "web build " + path)
+    pre_reset()
 
     modpack := lx.Detect(sf, pack)
     mut toks := tok.StreamNew(path)
@@ -310,7 +642,7 @@ pub func Web(opt &: Dr): int:
     mut prog := 0
     pok := ps.Run(lgr, toks, a, prog)
     tok.StreamFree(toks)
-    mut table := cc.TableBuild("", opt.defines)
+    mut table := cc.TableBuild(cc.JS_TARGET, opt.defines)
     cc.TableSetPack(table, modpack)
     base_dir := dir_of(path)
     lg.SetDiagSource(lgr, sf.text, sf.len, opt.diag_style, opt.diag_format)
@@ -331,14 +663,25 @@ pub func Web(opt &: Dr): int:
 
     mut diag := dg.NewDefault(opt.log_level, resolve_color(opt.color), lg.PH_CODEGEN)
     mut rc := 0
-    eerr := lo.Expand(lgr, modpack, table, a, prog, base_dir)
+    lo.SetRootFile(path)
+    eerr := lo.ExpandPage(lgr, modpack, table, a, prog, base_dir)
     if eerr > 0:
         rc = 1
     end
     mut ev_names := lo.HoistEventHandlers(a, prog)
+    _ws := lo.PrepareWebState(lgr, modpack, a, prog, path)
+    view_before := lo.ExpandErrors()
     _vw := lo.PrepareViews(lgr, modpack, table, a, prog, path)
+    if lo.ExpandErrors() > view_before:
+        rc = 1
+    end
     mut s := sm.New(lgr, path, lp.Code(modpack))
     sm.SetCc(s, table)
+    each wid in lo.WebStateIds():
+        s.layout_ids.Push(wid)
+    end
+    sm.SetServerMode(1)
+    sm.SetServerStatic(opt.ssr ? -1 : (lo.PageServerSetting(a, prog) ? 1 : 0))
     if not sm.RunCached(s, a, prog):
         rc = 1
     end
@@ -346,23 +689,26 @@ pub func Web(opt &: Dr): int:
     lo.LocalizeNames(a, lb)
 
     mut scripts := Vector {} as Vector<str>
-    defer scripts.free()
+    defer scripts.Free()
     collect_scripts(a, lb, scripts)
 
     minify_ws := not opt.no_minify
     mut bundles := ""
     mut si := 0
-    until si < scripts.len() and rc == 0:
-        sp := join_path2(base_dir, scripts.get(si))
+    until si < scripts.Len() and rc == 0:
+        sp := join_path2(base_dir, scripts.Get(si))
         mut entry1 := Vector {} as Vector<str>
-        entry1.push(sp)
+        entry1.Push(sp)
         lg.Log(
-            lgr, lg.PH_DRIVER, lg.LOG_INFO, co.Format1(i18.Tr("compiling page script %s"), co.ArgStr(sp))
+            lgr,
+            lg.PH_DRIVER,
+            lg.LOG_INFO,
+            co.Format1(i18.Tr("compiling page script %s"), co.ArgStr(sp))
         )
         mut brc := 0
         mut mo := ""
         bundle := js_build_bundle(lgr, opt, entry1, mo, brc)
-        entry1.free()
+        entry1.Free()
         if str.Len(bundle) == 0 and brc != 0:
             rc = brc
             break
@@ -374,24 +720,36 @@ pub func Web(opt &: Dr): int:
 
     mut r := lo.NewResult()
     if rc == 0:
+        gen_before := lo.ExpandErrors()
         r = lo.Generate(lgr, diag, path, a, lb, minify_ws, lp.Code(modpack))
-        if dg.HasErrors(diag):
+        r.css += lo.WebStateCss()
+        if dg.HasErrors(diag) or lo.ExpandErrors() > gen_before:
             rc = 1
         end
     end
-    if rc == 0 and ev_names.len() > 0:
-        ev_js := collect_event_js(lgr, a, s, prog, minify_ws, opt.safe, ev_names)
+    if rc == 0 and (ev_names.Len() > 0 or lo.WebStateCount() > 0):
+        mut ev_ok := true
+        ev_js := collect_event_js(lgr, opt, a, s, prog, path, minify_ws, ev_names, ev_ok)
+        if not ev_ok:
+            rc = 1
+        end
         if str.Len(ev_js) > 0:
             r.js = str.Len(r.js) > 0 ? r.js + (minify_ws ? " " : "\n") + ev_js : ev_js
         end
+        if rc == 0 and not opt.split:
+            prerender_page(lgr, a, s, prog, r.html)
+        end
     end
-    ev_names.free()
+    ev_names.Free()
     if rc == 0 and str.Len(bundles) > 0:
         if str.Len(r.js) > 0:
             r.js = r.js + (minify_ws ? " " : "\n") + bundles
         else:
             r.js = bundles
         end
+    end
+    if rc == 0 and minify_ws:
+        lo.Minify(r, true)
     end
     if rc == 0:
         mod := page_stem_of(path)
@@ -402,7 +760,9 @@ pub func Web(opt &: Dr): int:
         if opt.split:
             stem := strip_ext(html_path)
             css_path := path_ext2(stem, "css")
+            defer mem.Free(css_path as void*)
             js_path := path_ext2(stem, "js")
+            defer mem.Free(js_path as void*)
             mut css_href := ""
             mut js_href := ""
             if str.Len(r.css) > 0:
@@ -425,10 +785,22 @@ pub func Web(opt &: Dr): int:
                 rc = 2
             end
         end
+        if rc == 0 and not write_spa_files(lgr, html_path):
+            rc = 2
+        end
+        if rc == 0 and not opt.split:
+            write_route_pages(lgr, html_path)
+        end
         if rc == 0:
             lg.Log(
-                lgr, lg.PH_DRIVER, lg.LOG_INFO, co.Format3(
-                    "web build complete: %s (%d page script%s)", co.ArgStr(html_path), co.ArgInt(scripts.len() as i64), co.ArgStr(plural_suffix(scripts.len()))
+                lgr,
+                lg.PH_DRIVER,
+                lg.LOG_INFO,
+                co.Format3(
+                    "web build complete: %s (%d page script%s)",
+                    co.ArgStr(html_path),
+                    co.ArgInt(scripts.Len() as i64),
+                    co.ArgStr(plural_suffix(scripts.Len()))
                 )
             )
         end
@@ -440,6 +812,13 @@ pub func Web(opt &: Dr): int:
 end
 
 pub func Serve(opt &: Dr): int:
+    if opt.serve_render:
+        if str.Len(opt.serve_config) > 0 or opt.serve_test:
+            io.EPrintln("salam: --render cannot be combined with --config or --test")
+            ret 2
+        end
+        ret ServeRender(opt)
+    end
     if str.Len(opt.serve_config) > 0:
         if opt.serve_test:
             ret httpd.Check(opt.serve_config)
@@ -450,21 +829,73 @@ pub func Serve(opt &: Dr): int:
             end
             ret 2
         end
-        println "salam: serving " + co.I64Toa(httpd.SiteCount() as i64) + " site(s) from " + opt.serve_config + " (Ctrl+C to stop)"
+        println "salam: serving " + co.I64Toa(
+            httpd.SiteCount() as i64
+        ) + " site(s) from " + opt.serve_config + " (Ctrl+C to stop)"
         ret httpd.Run()
     end
     if opt.serve_test:
         io.EPrintln(i18.Tr("salam: --test needs --config=FILE"))
         ret 2
     end
+    dev_entry := dev_entry_of(opt.input)
+    if str.Len(dev_entry) > 0:
+        if str.Len(opt.serve_spa) > 0:
+            io.EPrintln(
+                "salam: --spa does not apply when serving a page source, the page handles its own routes"
+            )
+            ret 2
+        end
+        mut dhost := opt.serve_host
+        if str.Len(dhost) == 0:
+            dhost = "127.0.0.1"
+        end
+        mut more := ""
+        repeat opt.inputs.Len() in mi:
+            if mi > 0:
+                more += (str.Len(more) > 0 ? "\n" : "") + opt.inputs.Get(mi)
+            end
+        end
+        ret dev_serve(
+            dev_entry,
+            more,
+            dev_pick_lang(opt, dev_entry, ""),
+            dev_forward(opt),
+            dhost,
+            opt.serve_port > 0 ? opt.serve_port : 8000
+        )
+    end
     mut dir := opt.input
     if str.Len(dir) == 0:
         dir = "."
     end
+    if opt.serve_watch and os.IsDir(dir):
+        mut whost := opt.serve_host
+        if str.Len(whost) == 0:
+            whost = "127.0.0.1"
+        end
+        mut wspa := opt.serve_spa
+        if str.Len(wspa) == 0 and serve_index_wants_spa(dir):
+            wnf := join_path2(dir, "404.html")
+            wspa = os.Exists(wnf) and str.Contains(
+                io.ReadFile(wnf), co.ROUTER_HISTORY_META
+            ) ? "404.html" : "index.html"
+        end
+        ret dev_serve_dir(
+            dir,
+            wspa,
+            dev_pick_lang(opt, "", join_path2(dir, str.Len(wspa) > 0 ? wspa : "index.html")),
+            whost,
+            opt.serve_port > 0 ? opt.serve_port : 8000
+        )
+    end
     if not os.IsDir(dir):
         lgr := lg.New(opt.log_level, resolve_color(opt.color))
         lg.Log(
-            lgr, lg.PH_DRIVER, lg.LOG_ERROR, co.Format1(
+            lgr,
+            lg.PH_DRIVER,
+            lg.LOG_ERROR,
+            co.Format1(
                 i18.Tr("salam: serve directory '%s' does not exist"), co.ArgStr(dir)
             )
         )
@@ -479,9 +910,19 @@ pub func Serve(opt &: Dr): int:
         port = 8000
     end
 
+    mut spa := opt.serve_spa
+    if str.Len(spa) == 0 and serve_index_wants_spa(dir):
+        nf := join_path2(dir, "404.html")
+        spa = os.Exists(nf) and str.Contains(
+            io.ReadFile(nf), co.ROUTER_HISTORY_META
+        ) ? "404.html" : "index.html"
+    end
     mut r := router.NewRouter()
     router.EnableListing(r)
     router.Static(r, "/", dir)
+    if str.Len(spa) > 0:
+        router.SpaFallback(r, spa)
+    end
     mut s := http.NewServer(port)
     http.SetHost(s, host)
     http.EnableAccessLog(s)
@@ -491,11 +932,16 @@ pub func Serve(opt &: Dr): int:
     if not http.RunBackground(s):
         lgr := lg.New(opt.log_level, resolve_color(opt.color))
         lg.Log(
-            lgr, lg.PH_DRIVER, lg.LOG_ERROR, co.Format1(i18.Tr("salam: cannot listen on %s"), co.ArgStr(addr))
+            lgr,
+            lg.PH_DRIVER,
+            lg.LOG_ERROR,
+            co.Format1(i18.Tr("salam: cannot listen on %s"), co.ArgStr(addr))
         )
         ret 2
     end
-    println "salam: serving " + dir + " at http://" + addr + "/ (Ctrl+C to stop)"
+    println "salam: serving " + dir + " at http://" + addr + "/" +
+        (str.Len(spa) > 0 ? " (single-page app, unknown pages get " + spa + ")" : "") +
+        " (Ctrl+C to stop)"
     until true:
         time.Sleep(60000)
     end

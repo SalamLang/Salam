@@ -2,8 +2,7 @@
 
 Native Salam IDEs for Android (`android/`) and iOS (`ios/`). Both carry the
 whole Salam compiler inside the app, so code is highlighted, checked and run
-offline. The old WebView wrapper around the online editor lives in
-`android-webview/` for reference.
+offline.
 
 ## How it fits together
 

@@ -1,12 +1,11 @@
 /*
- * Salam Programming Language (2024-2026)
+ * Salam Programming Language (2018-2026)
  *
  *   +-------------------+
  *   |     S A L A M     |
  *   +-------------------+
  *
  * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
- * Born from a decade of language design experience (since 2018)
  *
  * Repository: https://github.com/SalamLang/Salam
  *
@@ -21,6 +20,7 @@ import sync
 import atomic
 import pool
 import net.tcp
+import net.internal.rawsock
 
 @en "CMD_CONNECT"
 @fa "فرمان اتصال"
@@ -73,6 +73,12 @@ pub struct Session:
     @en "initial"
     @fa "داده آغازین"
     pub initial: str = ""
+    @en "initial_data"
+    @fa "بایت های آغازین"
+    pub initial_data: void* = null
+    @en "initial_size"
+    @fa "اندازه بایت های آغازین"
+    pub initial_size: int = 0
     @en "error"
     @fa "خطا"
     pub error: str = ""
@@ -82,6 +88,9 @@ pub struct Session:
     @en "stream"
     @fa "جریان"
     pub stream: dyn Stream = ClosedStream {}
+    @en "refused"
+    @fa "ممنوع"
+    pub refused: bool = false
 end
 
 @en "InboundProtocol"
@@ -128,7 +137,7 @@ pub struct NullProtocol:
     @en "Reply"
     @fa "پاسخ"
     pub func Reply(_s: dyn Stream, _sess: Session, _ok: bool):
-        this.unused += 1
+        this.unused++
     end
 end
 
@@ -211,27 +220,44 @@ pub struct ForwardHandler:
     @en "idle_ms"
     @fa "مهلت بیکاری"
     pub idle_ms: int = 300000
+    @en "guard"
+    @fa "نگهبان"
+    pub guard: GuardDialer = GuardDialer {}
+    @en "has_guard"
+    @fa "نگهبان دارد"
+    pub has_guard: bool = false
 
     @en "Handle"
     @fa "رسیدگی"
     pub func Handle(s: dyn Stream, sess: Session):
         atomic.Add(this.stats.total, 1 as i64)
-        out := this.dialer.Dial(sess.target)
+        mut gr := GuardResult {}
+        if this.has_guard:
+            gr = this.guard.DialChecked(sess.target)
+        else:
+            gr.stream = this.dialer.Dial(sess.target)
+        end
+        out := gr.stream
         if not out.Ok():
             atomic.Add(this.stats.failed, 1 as i64)
-            this.proto.Reply(s, sess, false)
+            mut failed := sess
+            failed.refused = gr.denied
+            this.proto.Reply(s, failed, false)
             s.Close()
             ret
         end
         this.proto.Reply(s, sess, true)
-        if sess.initial.len() > 0:
+        if sess.initial_size > 0:
+            out.WriteBytes(sess.initial_data, sess.initial_size)
+            mem.Free(sess.initial_data)
+        else sess.initial.Len() > 0:
             out.Write(sess.initial)
         end
         mut near := s
         if sess.wrapped: near = sess.stream end
         atomic.Add(this.stats.active, 1 as i64)
         RelayWith(near, out, this.stats, this.idle_ms)
-        atomic.Add(this.stats.active, 0 - 1 as i64)
+        atomic.Add(this.stats.active, -1 as i64)
     end
 end
 
@@ -241,6 +267,9 @@ pub struct TcpInbound:
     @en "port"
     @fa "درگاه"
     pub port: int = 0
+    @en "host"
+    @fa "میزبان"
+    pub host: str = ""
     @en "listener"
     @fa "شنونده"
     pub listener: tcp.Server = tcp.Server {}
@@ -252,7 +281,13 @@ pub struct TcpInbound:
     pub workers: pool.Pool = pool.Pool {}
     @en "handshake_ms"
     @fa "مهلت دست‌دهی"
-    pub handshake_ms: int = 15000
+    pub handshake_ms: int = 8000
+    @en "per_source"
+    @fa "سقف مبدا"
+    pub per_source: int = 0
+    @en "sources"
+    @fa "مبداها"
+    pub sources: SourceTable = SourceTable {}
 
     @en "Ok"
     @fa "معتبر"
@@ -271,7 +306,13 @@ pub struct TcpInbound:
                 break
             end
             hs := this.handshake_ms
-            pool.Submit(this.workers, (): _serve_conn(c, proto, h, hs) end)
+            host := rawsock.PeerHost(rawsock.FromFd(c.fd))
+            table := this.sources
+            if not SourceEnter(table, host, this.per_source):
+                tcp.Close(c)
+                continue
+            end
+            pool.Submit(this.workers, (): _serve_conn(c, proto, h, hs, table, host) end)
         end
     end
 
@@ -279,17 +320,24 @@ pub struct TcpInbound:
     @fa "توقف"
     pub func Stop():
         atomic.Set(this.running, false)
-        wake := tcp.Dial("127.0.0.1", this.port)
-        if tcp.ConnOk(wake): tcp.Close(wake) end
+        tcp.WakeServer(this.host, this.port)
         tcp.CloseServer(this.listener)
     end
 end
 
-func _serve_conn(c: tcp.Conn, proto: dyn InboundProtocol, h: dyn Handler, handshake_ms: int):
+func _serve_conn(
+    c: tcp.Conn,
+    proto: dyn InboundProtocol,
+    h: dyn Handler,
+    handshake_ms: int,
+    sources: SourceTable,
+    host: str
+):
     s := WrapTcp(c)
     tcp.SetNoDelay(c, true)
     s.SetDeadline(handshake_ms)
     sess := proto.Handshake(s)
+    SourceLeave(sources, host)
     if not sess.ok:
         s.Close()
         ret
@@ -354,14 +402,42 @@ pub func ListenTcp(port: int): TcpInbound:
     srv := tcp.Bind(port)
     mut p := 0
     if tcp.Ok(srv): p = tcp.Port(srv) end
-    ret TcpInbound { port = p, listener = srv, running = atomic.NewFlag(false), workers = pool.NewElastic(2 as i64, 512 as i64, 1024 as i64) }
+    ret TcpInbound {
+        port = p,
+        listener = srv,
+        running = atomic.NewFlag(false),
+        workers = pool.NewElastic(2 as i64, 512 as i64, 1024 as i64),
+        sources = NewSourceTable()
+    }
+end
+
+@en "ListenTcpAt"
+@fa "شنود تی سی پی در نشانی"
+pub func ListenTcpAt(host: str, port: int): TcpInbound:
+    srv := tcp.BindOn(host, port)
+    mut p := 0
+    if tcp.Ok(srv): p = tcp.Port(srv) end
+    ret TcpInbound {
+        port = p,
+        host = host,
+        listener = srv,
+        running = atomic.NewFlag(false),
+        workers = pool.NewElastic(2 as i64, 512 as i64, 1024 as i64),
+        sources = NewSourceTable()
+    }
+end
+
+@en "ListenTcpDualInbound"
+@fa "شنود تی سی پی دوگانه درون‌سو"
+pub func ListenTcpDualInbound(port: int): TcpInbound:
+    ret ListenTcpAt("::", port)
 end
 
 @en "ServeBackground"
 @fa "سرویس‌دهی پس‌زمینه"
 pub func ServeBackground(inb: TcpInbound, proto: dyn InboundProtocol, h: dyn Handler):
     atomic.Set(inb.running, true)
-    jp := mem.AllocateZeroed(sizeof(_ServeJob) as u64) as _ServeJob*
+    jp := mem.AllocateZeroed(size(_ServeJob) as u64) as _ServeJob*
     jp[0] = _ServeJob { inbound = inb, proto = proto, handler = h }
     _t := spawn(_serve_thread, jp)
 end
@@ -377,4 +453,16 @@ end
 @fa "انتقال‌دهنده جدید"
 pub func NewForwarder(dialer: dyn Dialer, proto: dyn InboundProtocol): ForwardHandler:
     ret ForwardHandler { dialer = dialer, proto = proto, stats = NewStats() }
+end
+
+@en "NewGuardedForwarder"
+@fa "انتقال‌دهنده نگهبان‌دار جدید"
+pub func NewGuardedForwarder(guard: GuardDialer, proto: dyn InboundProtocol): ForwardHandler:
+    ret ForwardHandler {
+        dialer = guard,
+        proto = proto,
+        stats = NewStats(),
+        guard = guard,
+        has_guard = true
+    }
 end

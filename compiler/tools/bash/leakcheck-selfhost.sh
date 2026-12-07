@@ -65,6 +65,12 @@ run_case() {
     name=$1
     shift
     got=$(measure "$name" "$@")
+    if grep -q 'ERROR: AddressSanitizer' "$W/$name.err"; then
+        printf '  %-14s MEMORY ERROR\n' "$name"
+        sed -n '/ERROR: AddressSanitizer/,/^SUMMARY/p' "$W/$name.err" | sed 40q
+        BROKE=$((BROKE + 1))
+        return
+    fi
     if [ -z "$got" ]; then
         bytes=0
         allocs=0
@@ -98,6 +104,7 @@ run_case() {
 OVER=0
 UNDER=0
 MISSING=0
+BROKE=0
 
 echo "salam  : $BIN"
 echo "budget : $BUDGET"
@@ -109,7 +116,7 @@ run_case version version
 run_case help help
 run_case format format hello.salam --check
 run_case inspect inspect hello.salam --emit-ast
-run_case exec exec hello.salam
+run_case exec run hello.salam --backend=vm
 if [ -n "${SALAM_CC:-}" ]; then
     run_case build build hello.salam --output=hello.out --cc="$SALAM_CC"
 else
@@ -117,6 +124,10 @@ else
 fi
 
 echo
+if [ "$BROKE" -gt 0 ]; then
+    echo "leakcheck-selfhost: FAILED - $BROKE case(s) hit a memory error" >&2
+    exit 1
+fi
 if [ "$MISSING" -gt 0 ]; then
     echo "leakcheck-selfhost: $MISSING case(s) have no budget line" >&2
     exit 1

@@ -1,0 +1,137 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+import net.email
+import net.httpproxy
+import net.websocket
+import net.tcp
+import mem
+import str
+import sync
+
+const rounds := 5
+
+mut peer := tcp.Server {}
+mut failed := 0
+
+func check(ok: bool):
+    if not ok: failed++ end
+end
+
+func junk(c: tcp.Conn):
+    body := str.Repeat("a", 257)
+    head := mem.Allocate(5 as u64)
+    bytes := head as u8*
+    bytes[0] = 23 as u8
+    bytes[1] = 3 as u8
+    bytes[2] = 3 as u8
+    bytes[3] = 1 as u8
+    bytes[4] = 1 as u8
+    tcp.WriteBytes(c, head, 5)
+    tcp.Write(c, body)
+    mem.Free(head)
+    mem.Free(body as void*)
+end
+
+func drain(c: tcp.Conn):
+    mut more := true
+    until more:
+        part := tcp.Read(c, 4096)
+        more = part.Len() > 0
+        mem.Free(part as void*)
+    end
+end
+
+func answer(c: tcp.Conn, line: str):
+    tcp.Write(c, line)
+    got := tcp.Read(c, 4096)
+    mem.Free(got as void*)
+end
+
+func serving():
+    repeat rounds:
+        repeat 5:
+            c := tcp.Accept(peer)
+            tcp.SetReadDeadline(c, 5000)
+            junk(c)
+            drain(c)
+            tcp.Close(c)
+        end
+        c := tcp.Accept(peer)
+        tcp.SetReadDeadline(c, 5000)
+        answer(c, "220 ready\r\n")
+        answer(c, "220 go\r\n")
+        junk(c)
+        drain(c)
+        tcp.Close(c)
+    end
+end
+
+func clients(port: int):
+    mut proxy := httpproxy.NewClient("127.0.0.1", port)
+    proxy.tls = true
+    mut p := httpproxy.Connect(proxy, "127.0.0.1", 80)
+    check(not p.ok)
+    httpproxy.FreeConnectResult(p)
+    mut w := websocket.DialWSS("127.0.0.1", port, "/")
+    check(not websocket.IsOpen(w))
+    websocket.Close(w)
+    mut s := email.DialSMTPTLS("127.0.0.1", port)
+    check(not s.ok)
+    email.Quit(s)
+    email.FreeSMTP(s)
+    mut o := email.DialPOP3TLS("127.0.0.1", port)
+    check(not o.ok)
+    email.POP3Quit(o)
+    email.FreePOP3(o)
+    mut m := email.DialIMAPTLS("127.0.0.1", port)
+    check(not m.ok)
+    email.Logout(m)
+    email.FreeIMAP(m)
+    mut up := email.DialSMTP("127.0.0.1", port)
+    check(up.ok)
+    email.FreeLastReply(up)
+    check(not email.StartTLS(up, "localhost"))
+    email.FreeLastReply(up)
+    tcp.Close(up.conn)
+    email.FreeSMTP(up)
+end
+
+func listener(port: int):
+    c := tcp.Dial("127.0.0.1", port)
+    tcp.SetReadDeadline(c, 5000)
+    junk(c)
+    drain(c)
+    tcp.Close(c)
+end
+
+func main:
+    peer = tcp.Bind(0)
+    port := tcp.Port(peer)
+    worker := spawn(serving)
+    mut cfg := httpproxy.NewServerConfig(0)
+    cfg.use_tls = true
+    cfg.tls_config.ok = true
+    server := httpproxy.Start(cfg)
+    check(server.ok)
+    repeat rounds:
+        clients(port)
+        listener(server.port)
+    end
+    join(worker)
+    sync.SleepMs(300)
+    httpproxy.Stop(server)
+    tcp.CloseServer(peer)
+    sync.SleepMs(300)
+    println "failed handshakes: " + failed + " failed"
+end

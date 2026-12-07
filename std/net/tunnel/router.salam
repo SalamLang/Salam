@@ -1,12 +1,11 @@
 /*
- * Salam Programming Language (2024-2026)
+ * Salam Programming Language (2018-2026)
  *
  *   +-------------------+
  *   |     S A L A M     |
  *   +-------------------+
  *
  * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
- * Born from a decade of language design experience (since 2018)
  *
  * Repository: https://github.com/SalamLang/Salam
  *
@@ -19,6 +18,7 @@ package tunnel
 import str
 import io
 import regex
+import sync
 
 @en "M_DOMAIN"
 @fa "تطبیق دامنه"
@@ -44,6 +44,67 @@ pub const M_CIDR := 5
 @fa "تطبیق درگاه"
 pub const M_PORT := 6
 
+@en "M_GEOSITE"
+@fa "تطبیق جی‌او‌سایت"
+pub const M_GEOSITE := 7
+
+@en "M_GEOIP"
+@fa "تطبیق جی‌او‌آی‌پی"
+pub const M_GEOIP := 8
+
+@en "LookupResult"
+@fa "نتیجه جستجو"
+pub struct LookupResult:
+    @en "ips"
+    @fa "آی‌پی‌ها"
+    pub ips: Vector<str> = Vector {}
+end
+
+@en "HostResolver"
+@fa "حل‌کننده میزبان"
+pub interface HostResolver:
+    @en "Lookup"
+    @fa "جستجو"
+    func Lookup(host: str): LookupResult
+end
+
+@en "NullResolver"
+@fa "حل‌کننده خالی"
+pub struct NullResolver:
+    @en "unused"
+    @fa "بی‌کاربرد"
+    pub unused: int = 0
+
+    @en "Lookup"
+    @fa "جستجو"
+    pub func Lookup(_host: str): LookupResult:
+        ret LookupResult {}
+    end
+end
+
+@en "ResolveCache"
+@fa "حافظه نهان حل نام"
+pub struct ResolveCache:
+    @en "mu"
+    @fa "قفل"
+    pub mu: sync.Mutex = sync.Mutex {}
+    @en "ips"
+    @fa "آی‌پی‌ها"
+    pub ips: HashMap<str, Vector<str>> = HashMap {}
+    @en "expires"
+    @fa "انقضا"
+    pub expires: HashMap<str, i64> = HashMap {}
+    @en "ttl_ms"
+    @fa "ماندگاری"
+    pub ttl_ms: i64 = 300000
+    @en "max"
+    @fa "بیشینه"
+    pub max: int = 4096
+    @en "lookups"
+    @fa "جستجوها"
+    pub lookups: int = 0
+end
+
 @en "Matcher"
 @fa "تطبیق‌دهنده"
 pub struct Matcher:
@@ -65,6 +126,12 @@ pub struct Matcher:
     @en "hi"
     @fa "بیشینه"
     pub hi: int = 0
+    @en "dset"
+    @fa "مجموعه دامنه"
+    pub dset: DomainSet = DomainSet {}
+    @en "iset"
+    @fa "مجموعه آی‌پی"
+    pub iset: IpSet = IpSet {}
 end
 
 @en "Rule"
@@ -90,13 +157,74 @@ pub struct Router:
     @en "default_tag"
     @fa "برچسب پیش‌فرض"
     pub default_tag: str = "direct"
+    @en "resolver"
+    @fa "حل‌کننده"
+    pub resolver: dyn HostResolver = NullResolver {}
+    @en "has_resolver"
+    @fa "حل‌کننده دارد"
+    pub has_resolver: bool = false
+    @en "cache"
+    @fa "حافظه نهان"
+    pub cache: ResolveCache = ResolveCache {}
+
+    @en "Resolve"
+    @fa "حل نام"
+    pub func Resolve(host: str): Vector<Vector<int>>:
+        mut out := Vector {} as Vector<Vector<int>>
+        if not this.has_resolver: ret out end
+        now := sync.NowMs()
+        mut names := Vector {} as Vector<str>
+        mut hit := false
+        sync.Lock(this.cache.mu)
+        if this.cache.ips.Has(host) and this.cache.expires.Get(host) > now:
+            names = this.cache.ips.Get(host)
+            hit = true
+        end
+        sync.Unlock(this.cache.mu)
+        if not hit:
+            names = this.resolver.Lookup(host).ips
+            sync.Lock(this.cache.mu)
+            if this.cache.ips.Size() >= this.cache.max:
+                this.cache.ips.Free()
+                this.cache.expires.Free()
+                this.cache.ips = HashMap {} as HashMap<str, Vector<str>>
+                this.cache.expires = HashMap {} as HashMap<str, i64>
+            end
+            mut keep := Vector {} as Vector<str>
+            repeat names.Len() in k:
+                keep.Push(names[k])
+            end
+            this.cache.ips.Put(host, keep)
+            this.cache.expires.Put(host, now + this.cache.ttl_ms)
+            this.cache.lookups++
+            sync.Unlock(this.cache.mu)
+        end
+        repeat names.Len() in i:
+            ip := ParseIP(names[i])
+            if ip.Len() > 0: out.Push(ip) end
+        end
+        ret out
+    end
 
     @en "Match"
     @fa "تطبیق"
     pub func Match(target: Addr): str:
-        n := this.rules.len()
+        n := this.rules.Len()
+        mut ips := Vector {} as Vector<Vector<int>>
+        defer _free_ip_lists(ips)
+        mut resolved := false
         repeat n in i:
-            if RuleMatches(this.rules[i], target):
+            if not resolved and this.has_resolver and target.kind == ADDR_DOMAIN and _rule_has_ip(
+                this.rules[i]
+            ):
+                found := this.Resolve(_strip_dot(target.host))
+                each ip in found:
+                    ips.Push(ip)
+                end
+                found.Free()
+                resolved = true
+            end
+            if RuleMatchesResolved(this.rules[i], target, ips):
                 ret this.rules[i].tag
             end
         end
@@ -122,7 +250,7 @@ pub struct RuleSet:
 end
 
 func _ip_in(net: Vector<int>, prefix: int, ip: Vector<int>): bool:
-    if net.len() != ip.len(): ret false end
+    if net.Len() != ip.Len(): ret false end
     full := prefix / 8
     rem := prefix % 8
     repeat full in i:
@@ -136,20 +264,35 @@ func _ip_in(net: Vector<int>, prefix: int, ip: Vector<int>): bool:
 end
 
 func _strip_dot(s: str): str:
-    mut h := s
-    if h.len() > 0 and h.ends_with("."): h = h.substr(0, h.len() - 1) end
-    ret str.Lower(h)
+    if s.Len() > 0 and s.EndsWith("."):
+        cut := s.Substr(0, s.Len() - 1)
+        out := str.Lower(cut)
+        mem.Free(cut as void*)
+        ret out
+    end
+    ret str.Lower(s)
+end
+
+func _rule_has_ip(r: Rule): bool:
+    repeat r.dest.Len() in i:
+        if r.dest[i].kind == M_CIDR or r.dest[i].kind == M_GEOIP: ret true end
+    end
+    ret false
 end
 
 func _domain_match(m: Matcher, host: str): bool:
-    if m.kind == M_DOMAIN:
+    if m.kind == M_GEOSITE:
+        ret DomainSetContains(m.dset, host)
+    else m.kind == M_DOMAIN:
         ret host == m.value
     else m.kind == M_SUFFIX:
         if host == m.value: ret true end
         dotted := "." + m.value
-        ret host.len() > dotted.len() and host.ends_with(dotted)
+        hit := host.Len() > dotted.Len() and host.EndsWith(dotted)
+        mem.Free(dotted as void*)
+        ret hit
     else m.kind == M_KEYWORD:
-        ret host.includes(m.value)
+        ret host.Includes(m.value)
     else m.kind == M_REGEX:
         ret regex.Match(regex.Regex { pattern = m.value }, host)
     end
@@ -161,25 +304,25 @@ func _trim(s: str): str:
 end
 
 func _line_rule(line: str, set &: RuleSet, num: int):
-    first := line.find(",")
+    first := line.Find(",")
     if first < 0:
-        set.errors.push("line " + num + ": expected KIND,VALUE,TAG")
+        set.errors.Push("line " + num + ": expected KIND,VALUE,TAG")
         ret
     end
-    kind := str.Upper(_trim(line.substr(0, first)))
+    kind := str.Upper(_trim(line.Substr(0, first)))
     if kind == "FINAL" or kind == "MATCH":
-        set.router.default_tag = _trim(line.substr(first + 1, line.len() - first - 1))
+        set.router.default_tag = _trim(line.Substr(first + 1, line.Len() - first - 1))
         ret
     end
     last := str.LastIndex(line, ",")
     if last <= first:
-        set.errors.push("line " + num + ": expected KIND,VALUE,TAG")
+        set.errors.Push("line " + num + ": expected KIND,VALUE,TAG")
         ret
     end
-    value := _trim(line.substr(first + 1, last - first - 1))
-    tag := _trim(line.substr(last + 1, line.len() - last - 1))
-    if value.len() == 0 or tag.len() == 0:
-        set.errors.push("line " + num + ": empty value or tag")
+    value := _trim(line.Substr(first + 1, last - first - 1))
+    tag := _trim(line.Substr(last + 1, line.Len() - last - 1))
+    if value.Len() == 0 or tag.Len() == 0:
+        set.errors.Push("line " + num + ": empty value or tag")
         ret
     end
     mut r := NewRule(tag)
@@ -203,10 +346,23 @@ func _line_rule(line: str, set &: RuleSet, num: int):
         ok = false
     end
     if not ok:
-        set.errors.push("line " + num + ": bad rule " + kind + "," + value)
+        set.errors.Push("line " + num + ": bad rule " + kind + "," + value)
         ret
     end
-    set.router.rules.push(r)
+    set.router.rules.Push(r)
+end
+
+func _ip_hit(m: Matcher, ip: Vector<int>): bool:
+    if m.kind == M_CIDR: ret _ip_in(m.net, m.prefix, ip) end
+    if m.kind == M_GEOIP: ret IpSetContains(m.iset, ip) end
+    ret false
+end
+
+func _free_ip_lists(lists: Vector<Vector<int>>):
+    each ip in lists:
+        ip.Free()
+    end
+    lists.Free()
 end
 
 @en "NewRule"
@@ -218,29 +374,37 @@ end
 @en "RuleDomain"
 @fa "قاعده دامنه"
 pub func RuleDomain(r &: Rule, host: str):
-    r.dest.push(Matcher { kind = M_DOMAIN, value = _strip_dot(host) })
+    r.dest.Push(Matcher { kind = M_DOMAIN, value = _strip_dot(host) })
 end
 
 @en "RuleSuffix"
 @fa "قاعده پسوند"
 pub func RuleSuffix(r &: Rule, suffix: str):
     mut s := _strip_dot(suffix)
-    if s.starts_with("*."): s = s.substr(2, s.len() - 2) end
-    if s.starts_with("."): s = s.substr(1, s.len() - 1) end
-    r.dest.push(Matcher { kind = M_SUFFIX, value = s })
+    if s.StartsWith("*."):
+        cut := s.Substr(2, s.Len() - 2)
+        mem.Free(s as void*)
+        s = cut
+    end
+    if s.StartsWith("."):
+        cut := s.Substr(1, s.Len() - 1)
+        mem.Free(s as void*)
+        s = cut
+    end
+    r.dest.Push(Matcher { kind = M_SUFFIX, value = s })
 end
 
 @en "RuleKeyword"
 @fa "قاعده کلیدواژه"
 pub func RuleKeyword(r &: Rule, word: str):
-    r.dest.push(Matcher { kind = M_KEYWORD, value = str.Lower(word) })
+    r.dest.Push(Matcher { kind = M_KEYWORD, value = str.Lower(word) })
 end
 
 @en "RuleRegex"
 @fa "قاعده عبارت باقاعده"
 pub func RuleRegex(r &: Rule, pattern: str): bool:
     if not regex.IsValid(pattern): ret false end
-    r.dest.push(Matcher { kind = M_REGEX, value = pattern })
+    r.dest.Push(Matcher { kind = M_REGEX, value = pattern })
     ret true
 end
 
@@ -248,23 +412,23 @@ end
 @fa "تجزیه سی‌آی‌دی‌آر"
 pub func ParseCidr(text: str): Matcher:
     mut m := Matcher { kind = 0 }
-    slash := text.find("/")
+    slash := text.Find("/")
     mut ip := text
-    mut prefix := 0 - 1
+    mut prefix := -1
     if slash >= 0:
-        ip = text.substr(0, slash)
-        ps := text.substr(slash + 1, text.len() - slash - 1)
-        if ps.len() == 0 or ps.len() > 3: ret m end
-        repeat ps.len() in i:
+        ip = text.Substr(0, slash)
+        ps := text.Substr(slash + 1, text.Len() - slash - 1)
+        if ps.Len() == 0 or ps.Len() > 3: ret m end
+        repeat ps.Len() in i:
             c := (ps as u8*)[i] as int
             if c < 48 or c > 57: ret m end
         end
-        prefix = ps.to_int()
+        prefix = ps.ToInt()
     end
     bytes := ParseIP(ip)
-    if bytes.len() == 0: ret m end
-    if prefix < 0: prefix = bytes.len() * 8 end
-    if prefix > bytes.len() * 8: ret m end
+    if bytes.Len() == 0: ret m end
+    if prefix < 0: prefix = bytes.Len() * 8 end
+    if prefix > bytes.Len() * 8: ret m end
     m.kind = M_CIDR
     m.value = text
     m.net = bytes
@@ -277,14 +441,17 @@ end
 pub func RuleCidr(r &: Rule, text: str): bool:
     m := ParseCidr(text)
     if m.kind == 0: ret false end
-    r.dest.push(m)
+    r.dest.Push(m)
     ret true
 end
 
 @en "RulePrivate"
 @fa "قاعده آدرس‌های خصوصی"
 pub func RulePrivate(r &: Rule):
-    list := ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8", "169.254.0.0/16", "100.64.0.0/10", "0.0.0.0/8", "::1/128", "fc00::/7", "fe80::/10"]
+    list := [
+        "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8", "169.254.0.0/16",
+        "100.64.0.0/10", "0.0.0.0/8", "::1/128", "fc00::/7", "fe80::/10"
+    ]
     each c in list:
         RuleCidr(r, c)
     end
@@ -295,39 +462,47 @@ end
 @fa "قاعده درگاه"
 pub func RulePort(r &: Rule, spec: str): bool:
     mut ok := true
-    parts := spec.split(",")
-    defer parts.free()
-    repeat parts.len() in i:
+    parts := spec.Split(",")
+    defer parts.Free()
+    repeat parts.Len() in i:
         p := _trim(parts[i])
-        if p.len() == 0:
+        if p.Len() == 0:
+            mem.Free(p as void*)
             ok = false
             continue
         end
-        dash := p.find("-")
+        dash := p.Find("-")
         mut lo := 0
         mut hi := 0
+        mut digits := true
         if dash > 0:
-            a := p.substr(0, dash)
-            b := p.substr(dash + 1, p.len() - dash - 1)
-            if not _all_digits(a) or not _all_digits(b):
-                ok = false
-                continue
+            a := p.Substr(0, dash)
+            b := p.Substr(dash + 1, p.Len() - dash - 1)
+            digits = _all_digits(a) and _all_digits(b)
+            if digits:
+                lo = a.ToInt()
+                hi = b.ToInt()
             end
-            lo = a.to_int()
-            hi = b.to_int()
+            mem.Free(a as void*)
+            mem.Free(b as void*)
         else:
-            if not _all_digits(p):
-                ok = false
-                continue
+            digits = _all_digits(p)
+            if digits:
+                lo = p.ToInt()
+                hi = lo
             end
-            lo = p.to_int()
-            hi = lo
         end
-        if lo > hi or hi > 65535:
+        if not digits or lo > hi or hi > 65535:
+            mem.Free(p as void*)
             ok = false
             continue
         end
-        r.ports.push(Matcher { kind = M_PORT, value = p, lo = lo, hi = hi })
+        r.ports.Push(Matcher {
+            kind = M_PORT,
+            value = p,
+            lo = lo,
+            hi = hi
+        })
     end
     ret ok
 end
@@ -335,15 +510,17 @@ end
 @en "RuleDomainSpec"
 @fa "قاعده دامنه با پیشوند"
 pub func RuleDomainSpec(r &: Rule, spec: str): bool:
-    if spec.starts_with("domain:"): RuleSuffix(r, spec.substr(7, spec.len() - 7))
-    else spec.starts_with("full:"): RuleDomain(r, spec.substr(5, spec.len() - 5))
-    else spec.starts_with("suffix:"): RuleSuffix(r, spec.substr(7, spec.len() - 7))
-    else spec.starts_with("keyword:"): RuleKeyword(r, spec.substr(8, spec.len() - 8))
-    else spec.starts_with("regexp:"): ret RuleRegex(r, spec.substr(7, spec.len() - 7))
-    else spec.starts_with("regex:"): ret RuleRegex(r, spec.substr(6, spec.len() - 6))
-    else: RuleKeyword(r, spec)
-end
-ret true
+    if spec.StartsWith("domain:"): RuleSuffix(r, spec.Substr(7, spec.Len() - 7))
+    else spec.StartsWith("full:"): RuleDomain(r, spec.Substr(5, spec.Len() - 5))
+    else spec.StartsWith("suffix:"): RuleSuffix(r, spec.Substr(7, spec.Len() - 7))
+    else spec.StartsWith("keyword:"): RuleKeyword(r, spec.Substr(8, spec.Len() - 8))
+    else spec.StartsWith("regexp:"): ret RuleRegex(r, spec.Substr(7, spec.Len() - 7))
+    else spec.StartsWith("regex:"): ret RuleRegex(r, spec.Substr(6, spec.Len() - 6))
+    else spec.StartsWith("geosite:"): ret RuleGeoSite(r, spec.Substr(8, spec.Len() - 8))
+    else:
+        RuleKeyword(r, spec)
+    end
+    ret true
 end
 
 @en "RuleIpSpec"
@@ -353,29 +530,40 @@ pub func RuleIpSpec(r &: Rule, spec: str): bool:
         RulePrivate(r)
         ret true
     end
+    if spec.StartsWith("geoip:"): ret RuleGeoIp(r, spec.Substr(6, spec.Len() - 6)) end
     ret RuleCidr(r, spec)
 end
 
 @en "RuleMatches"
 @fa "قاعده مطابقت دارد"
 pub func RuleMatches(r: Rule, target: Addr): bool:
-    if r.dest.len() == 0 and r.ports.len() == 0: ret false end
-    if r.dest.len() > 0:
+    ret RuleMatchesResolved(r, target, Vector {} as Vector<Vector<int>>)
+end
+
+@en "RuleMatchesResolved"
+@fa "قاعده با آی‌پی‌های حل‌شده مطابقت دارد"
+pub func RuleMatchesResolved(r: Rule, target: Addr, ips: Vector<Vector<int>>): bool:
+    if r.dest.Len() == 0 and r.ports.Len() == 0: ret false end
+    if r.dest.Len() > 0:
         mut hit := false
         if target.kind == ADDR_DOMAIN:
             host := _strip_dot(target.host)
-            repeat r.dest.len() in i:
-                if _domain_match(r.dest[i], host):
+            repeat r.dest.Len() in i:
+                m := r.dest[i]
+                if m.kind == M_CIDR or m.kind == M_GEOIP:
+                    repeat ips.Len() in k:
+                        if _ip_hit(m, ips[k]): hit = true end
+                    end
+                else _domain_match(m, host):
                     hit = true
-                    break
                 end
+                if hit: break end
             end
         else:
             ip := ParseIP(target.host)
-            defer ip.free()
-            repeat r.dest.len() in i:
-                m := r.dest[i]
-                if m.kind == M_CIDR and _ip_in(m.net, m.prefix, ip):
+            defer ip.Free()
+            repeat r.dest.Len() in i:
+                if _ip_hit(r.dest[i], ip):
                     hit = true
                     break
                 end
@@ -383,9 +571,9 @@ pub func RuleMatches(r: Rule, target: Addr): bool:
         end
         if not hit: ret false end
     end
-    if r.ports.len() > 0:
+    if r.ports.Len() > 0:
         mut hit := false
-        repeat r.ports.len() in i:
+        repeat r.ports.Len() in i:
             if target.port >= r.ports[i].lo and target.port <= r.ports[i].hi:
                 hit = true
                 break
@@ -393,6 +581,32 @@ pub func RuleMatches(r: Rule, target: Addr): bool:
         end
         if not hit: ret false end
     end
+    ret true
+end
+
+@en "SetResolver"
+@fa "تنظیم حل‌کننده"
+pub func SetResolver(rt &: Router, r: dyn HostResolver, ttl_ms: i64):
+    rt.resolver = r
+    rt.has_resolver = true
+    rt.cache = ResolveCache { mu = sync.NewMutex(), ttl_ms = ttl_ms }
+end
+
+@en "RuleGeoSite"
+@fa "قاعده جی‌او‌سایت"
+pub func RuleGeoSite(r &: Rule, name: str): bool:
+    set := LookupGeoSite(name)
+    if set.count == 0: ret false end
+    r.dest.Push(Matcher { kind = M_GEOSITE, value = name, dset = set })
+    ret true
+end
+
+@en "RuleGeoIp"
+@fa "قاعده جی‌او‌آی‌پی"
+pub func RuleGeoIp(r &: Rule, name: str): bool:
+    set := LookupGeoIp(name)
+    if set.count == 0: ret false end
+    r.dest.Push(Matcher { kind = M_GEOIP, value = name, iset = set })
     ret true
 end
 
@@ -405,18 +619,18 @@ end
 @en "RouterAdd"
 @fa "افزودن قاعده"
 pub func RouterAdd(rt &: Router, r: Rule):
-    rt.rules.push(r)
+    rt.rules.Push(r)
 end
 
 @en "ParseRules"
 @fa "تجزیه قاعده‌ها"
 pub func ParseRules(text: str, default_tag: str): RuleSet:
     mut set := RuleSet { router = NewRouter(default_tag) }
-    lines := text.split("\n")
-    defer lines.free()
-    repeat lines.len() in i:
+    lines := text.Split("\n")
+    defer lines.Free()
+    repeat lines.Len() in i:
         line := _trim(lines[i])
-        if line.len() == 0 or line.starts_with("#") or line.starts_with("//"): continue end
+        if line.Len() == 0 or line.StartsWith("#") or line.StartsWith("//"): continue end
         _line_rule(line, set, i + 1)
     end
     ret set
@@ -426,9 +640,9 @@ end
 @fa "بارگذاری قاعده‌ها"
 pub func LoadRules(path: str, default_tag: str): RuleSet:
     text := io.ReadFile(path)
-    if text.len() == 0:
+    if text.Len() == 0:
         mut set := RuleSet { router = NewRouter(default_tag) }
-        set.errors.push("cannot read " + path)
+        set.errors.Push("cannot read " + path)
         ret set
     end
     ret ParseRules(text, default_tag)
@@ -447,7 +661,10 @@ pub func IranRouter(direct_tag: str, proxy_tag: str): Router:
     RulePrivate(local)
     RouterAdd(rt, local)
     mut known := NewRule(direct_tag)
-    each d in ["digikala.com", "aparat.com", "snapp.taxi", "tapsi.cab", "bale.ai", "eitaa.com", "telewebion.com", "namava.ir"]:
+    each d in [
+        "digikala.com", "aparat.com", "snapp.taxi", "tapsi.cab", "bale.ai", "eitaa.com",
+        "telewebion.com", "namava.ir"
+    ]:
         RuleSuffix(known, d)
     end
     RouterAdd(rt, known)

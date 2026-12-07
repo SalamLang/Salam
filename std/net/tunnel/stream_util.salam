@@ -1,12 +1,11 @@
 /*
- * Salam Programming Language (2024-2026)
+ * Salam Programming Language (2018-2026)
  *
  *   +-------------------+
  *   |     S A L A M     |
  *   +-------------------+
  *
  * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
- * Born from a decade of language design experience (since 2018)
  *
  * Repository: https://github.com/SalamLang/Salam
  *
@@ -70,7 +69,7 @@ pub struct PipeStream:
     @en "Write"
     @fa "نوشتن"
     pub func Write(data: str): int:
-        ret _ring_write(this.tx, data as void*, data.len(), this.deadline)
+        ret _ring_write(this.tx, data as void*, data.Len(), this.deadline)
     end
 
     @en "WriteBytes"
@@ -90,6 +89,12 @@ pub struct PipeStream:
     pub func Shutdown():
         _ring_end_write(this.tx)
         _ring_end_read(this.rx)
+    end
+
+    @en "CloseWrite"
+    @fa "بستن نوشتن"
+    pub func CloseWrite():
+        _ring_end_write(this.tx)
     end
 
     @en "Close"
@@ -133,10 +138,10 @@ pub struct PrefixStream:
     @en "Read"
     @fa "خواندن"
     pub func Read(max: int): str:
-        if this.off < this.prefix.len():
-            mut n := this.prefix.len() - this.off
+        if this.off < this.prefix.Len():
+            mut n := this.prefix.Len() - this.off
             if n > max: n = max end
-            out := this.prefix.substr(this.off, n)
+            out := this.prefix.Substr(this.off, n)
             this.off += n
             ret out
         end
@@ -146,8 +151,8 @@ pub struct PrefixStream:
     @en "ReadBytes"
     @fa "خواندن بایت"
     pub func ReadBytes(buf: void*, max: int): int:
-        if this.off < this.prefix.len():
-            mut n := this.prefix.len() - this.off
+        if this.off < this.prefix.Len():
+            mut n := this.prefix.Len() - this.off
             if n > max: n = max end
             mem.Copy(buf, ((this.prefix as void*) as i64 + this.off) as void*, n as u64)
             this.off += n
@@ -180,6 +185,12 @@ pub struct PrefixStream:
         this.inner.Shutdown()
     end
 
+    @en "CloseWrite"
+    @fa "بستن نوشتن"
+    pub func CloseWrite():
+        this.inner.CloseWrite()
+    end
+
     @en "Close"
     @fa "بستن"
     pub func Close():
@@ -195,7 +206,12 @@ end
 
 func _ring_new(): _Ring:
     cells := mem.AllocateZeroed(32 as u64) as i64*
-    ret _Ring { mu = sync.NewMutex(), cv = sync.NewCondVar(), buf = mem.Allocate(_RING_CAP as u64) as u8*, cells = cells }
+    ret _Ring {
+        mu = sync.NewMutex(),
+        cv = sync.NewCondVar(),
+        buf = mem.Allocate(_RING_CAP as u64) as u8*,
+        cells = cells
+    }
 end
 
 func _ring_write(r: _Ring, ptr: void*, n: int, deadline: int): int:
@@ -207,7 +223,7 @@ func _ring_write(r: _Ring, ptr: void*, n: int, deadline: int): int:
         if c[3] != 0 or c[2] != 0:
             sync.Unlock(r.mu)
             if done > 0: ret done end
-            ret 0 - 1
+            ret -1
         end
         space := _RING_CAP - (c[0] as int)
         if space == 0:
@@ -223,11 +239,14 @@ func _ring_write(r: _Ring, ptr: void*, n: int, deadline: int): int:
         end
         mut chunk := n - done
         if chunk > space: chunk = space end
-        repeat chunk in i:
-            pos := ((c[1] as int) + (c[0] as int)) % _RING_CAP
-            r.buf[pos] = src[done + i]
-            c[0] = c[0] + 1
+        pos := ((c[1] as int) + (c[0] as int)) % _RING_CAP
+        mut first := chunk
+        if first > _RING_CAP - pos: first = _RING_CAP - pos end
+        mem.Copy((r.buf as i64 + pos) as void*, (src as i64 + done) as void*, first as u64)
+        if chunk > first:
+            mem.Copy(r.buf as void*, (src as i64 + done + first) as void*, (chunk - first) as u64)
         end
+        c[0] += (chunk as i64)
         done += chunk
         sync.Broadcast(r.cv)
     end
@@ -236,7 +255,6 @@ func _ring_write(r: _Ring, ptr: void*, n: int, deadline: int): int:
 end
 
 func _ring_read(r: _Ring, ptr: void*, max: int, deadline: int): int:
-    dst := ptr as u8*
     c := r.cells
     sync.Lock(r.mu)
     until c[0] == 0:
@@ -248,7 +266,7 @@ func _ring_read(r: _Ring, ptr: void*, max: int, deadline: int): int:
             if not sync.WaitCondTimeout(r.cv, r.mu, deadline as i64):
                 if c[0] == 0:
                     sync.Unlock(r.mu)
-                    ret 0 - 1
+                    ret -1
                 end
             end
         else:
@@ -257,11 +275,15 @@ func _ring_read(r: _Ring, ptr: void*, max: int, deadline: int): int:
     end
     mut n := c[0] as int
     if n > max: n = max end
-    repeat n in i:
-        dst[i] = r.buf[c[1] as int]
-        c[1] = (c[1] + 1) % (_RING_CAP as i64)
-        c[0] = c[0] - 1
+    head := c[1] as int
+    mut first := n
+    if first > _RING_CAP - head: first = _RING_CAP - head end
+    mem.Copy(ptr, (r.buf as i64 + head) as void*, first as u64)
+    if n > first:
+        mem.Copy((ptr as i64 + first) as void*, r.buf as void*, (n - first) as u64)
     end
+    c[1] = ((head + n) % _RING_CAP) as i64
+    c[0] -= (n as i64)
     sync.Broadcast(r.cv)
     sync.Unlock(r.mu)
     ret n
@@ -286,7 +308,10 @@ end
 pub func NewPipe(): PipePair:
     ab := _ring_new()
     ba := _ring_new()
-    ret PipePair { a = PipeStream { rx = ba, tx = ab, live = true }, b = PipeStream { rx = ab, tx = ba, live = true } }
+    ret PipePair {
+        a = PipeStream { rx = ba, tx = ab, live = true },
+        b = PipeStream { rx = ab, tx = ba, live = true }
+    }
 end
 
 @en "PipeA"
@@ -346,7 +371,7 @@ end
 @en "WriteAll"
 @fa "نوشتن همه"
 pub func WriteAll(s: dyn Stream, data: str): bool:
-    n := data.len()
+    n := data.Len()
     ret s.WriteBytes(data as void*, n) == n
 end
 
@@ -361,7 +386,7 @@ end
 pub func ReadByte(s: dyn Stream): int:
     b := mem.Allocate(1 as u64)
     defer mem.Free(b)
-    if not ReadFull(s, b, 1): ret 0 - 1 end
+    if not ReadFull(s, b, 1): ret -1 end
     ret (b as u8*)[0] as int
 end
 
@@ -372,7 +397,7 @@ pub func ReadUntil(s: dyn Stream, delim: str, max: int): str:
     defer str.BufFree(sb)
     mut got := 0
     mut hit := false
-    dl := delim.len()
+    dl := delim.Len()
     dp := delim as u8*
     mut m := 0
     until not hit:

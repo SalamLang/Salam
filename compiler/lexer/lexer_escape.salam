@@ -1,6 +1,14 @@
 package lexer
 
+import mem
 import str
+
+include co "../sal_core.salam"
+include lg "../logger.salam"
+include i18n "../i18n.salam"
+
+const ESC_IN_STRING := 0
+const ESC_IN_GUILLEMET := 1
 
 func simple_escape(e: int): int:
     if e == 110:
@@ -24,6 +32,9 @@ func simple_escape(e: int): int:
     if e == 102:
         ret 12
     end
+    if e == 101:
+        ret 27
+    end
     if e == 118:
         ret 11
     end
@@ -36,7 +47,7 @@ func simple_escape(e: int): int:
     if e == 39:
         ret 39
     end
-    ret 0 - 1
+    ret -1
 end
 
 func decode_hex_run(s: str, from: int, avail: int, maxn: int, cp &: u32): int:
@@ -54,35 +65,90 @@ func decode_hex_run(s: str, from: int, avail: int, maxn: int, cp &: u32): int:
     ret n
 end
 
+func drop_cr(s: str): str:
+    if str.Find(s, "\r\n") < 0:
+        ret s
+    end
+    n := s.Len()
+    mut out := str.NewBuilder()
+    repeat n in i:
+        c := byte_at(s, i)
+        if c == 13 and i + 1 < n and byte_at(s, i + 1) == 10:
+            continue
+        end
+        str.BufAppendChar(out, c)
+    end
+    r := str.BufStr(out)
+    str.BufFree(out)
+    mem.Free(s as void*)
+    ret r
+end
+
+func decode_braced(s: str, from: int, avail: int, cp &: u32): int:
+    mut v := 0 as u32
+    mut n := 0
+    until n < avail and n < 8:
+        d := hexval(byte_at(s, from + n))
+        if d < 0:
+            break
+        end
+        v = v * (16 as u32) + (d as u32)
+        n++
+    end
+    if n == 0 or n > 6 or n >= avail or byte_at(s, from + n) != 125:
+        cp = 0 as u32
+        ret 0
+    end
+    cp = v
+    ret n + 1
+end
+
 func decode_string(lex: str, qwidth: int): str:
-    lexlen := lex.len()
+    lexlen := lex.Len()
     q := qwidth
     if lexlen < 2 * q:
-        ret ""
+        ret str.Clone("")
     end
     content_len := lexlen - 2 * q
     mut out := str.NewBuilder()
     mut i := 0
     until i < content_len:
         ch := byte_at(lex, q + i)
+        if ch == 13 and i + 1 < content_len and byte_at(lex, q + i + 1) == 10:
+            i++
+            continue
+        end
         if ch != 92 or i + 1 >= content_len:
             str.BufAppendChar(out, ch)
             i++
             continue
         end
         i++
-        e := byte_at(lex, q + i)
+        mut e := byte_at(lex, q + i)
+        if e == 13 and i + 1 < content_len and byte_at(lex, q + i + 1) == 10:
+            i++
+            e = 10
+        end
         simple := simple_escape(e)
         if simple >= 0:
             str.BufAppendChar(out, simple)
         else e == 120:
-            hi := i + 1 < content_len ? hexval(byte_at(lex, q + i + 1)) : (0 - 1)
-            lo := i + 2 < content_len ? hexval(byte_at(lex, q + i + 2)) : (0 - 1)
+            hi := i + 1 < content_len ? hexval(byte_at(lex, q + i + 1)) : (-1)
+            lo := i + 2 < content_len ? hexval(byte_at(lex, q + i + 2)) : (-1)
             if hi >= 0 and lo >= 0:
                 str.BufAppendChar(out, hi * 16 + lo)
                 i += 2
             else:
                 str.BufAppendChar(out, 120)
+            end
+        else e == 117 and i + 1 < content_len and byte_at(lex, q + i + 1) == 123:
+            mut cp := 0 as u32
+            n := decode_braced(lex, q + i + 2, content_len - (i + 2), cp)
+            if n > 0:
+                i += 1 + n
+                utf8_append(out, cp)
+            else:
+                str.BufAppendChar(out, e)
             end
         else e == 117 or e == 85:
             mut cp := 0 as u32
@@ -101,7 +167,7 @@ func decode_string(lex: str, qwidth: int): str:
 end
 
 func decode_char(lex: str): u64:
-    lexlen := lex.len()
+    lexlen := lex.Len()
     if lexlen < 3:
         ret 0
     end
@@ -115,12 +181,17 @@ func decode_char(lex: str): u64:
         ret simple as u64
     end
     if c1 == 120:
-        hi := lexlen > 3 ? hexval(byte_at(lex, 3)) : (0 - 1)
-        lo := lexlen > 4 ? hexval(byte_at(lex, 4)) : (0 - 1)
+        hi := lexlen > 3 ? hexval(byte_at(lex, 3)) : (-1)
+        lo := lexlen > 4 ? hexval(byte_at(lex, 4)) : (-1)
         if hi >= 0 and lo >= 0:
             ret (hi * 16 + lo) as u64
         end
         ret 0
+    end
+    if c1 == 117 and lexlen > 4 and byte_at(lex, 3) == 123:
+        mut bcp := 0 as u32
+        _bn := decode_braced(lex, 4, lexlen - 4, bcp)
+        ret bcp
     end
     if c1 == 117 or c1 == 85:
         avail := lexlen > 3 ? lexlen - 3 : 0
@@ -130,4 +201,248 @@ func decode_char(lex: str): u64:
         ret cp
     end
     ret c1 as u64
+end
+
+func esc_error(L &: Lx, at_i: int, line: int, col: int, width: int, help: str, msg: str):
+    L.had_error = true
+    lg.LogSpanHelp(
+        L.lgr, lg.PH_LEXER, lg.LOG_ERROR, L.file, line, col, at_i, width, help, msg
+    )
+end
+
+func esc_hex_count(L &: Lx, from: int, stop: int, maxn: int): int:
+    mut n := 0
+    until n < maxn and from + n < stop and hexval(byte_at(L.s, from + n)) >= 0:
+        n++
+    end
+    ret n
+end
+
+func esc_hex_value(L &: Lx, from: int, n: int): u32:
+    mut v := 0 as u32
+    repeat n in k:
+        v = v * (16 as u32) + (hexval(byte_at(L.s, from + k)) as u32)
+    end
+    ret v
+end
+
+func esc_is_scalar(cp: u32): bool:
+    ret cp <= (0x10FFFF as u32) and (cp < (0xD800 as u32) or cp > (0xDFFF as u32))
+end
+
+func esc_hex_digits_msg(e: int): str:
+    if e == 120:
+        ret "E260: '\\x' needs exactly two hex digits, as in '\\x41'"
+    end
+    if e == 117:
+        ret "E260: '\\u' needs exactly four hex digits, as in '\\u0645'; write '\\U' and eight digits for a code point above FFFF"
+    end
+    ret "E260: '\\U' needs exactly eight hex digits, as in '\\U0001F600'"
+end
+
+func esc_check_hex(L &: Lx, i: int, stop: int, line: int, col: int, e: int, in_char: bool): int:
+    want := e == 120 ? LX_ESC_HEX_X : (e == 117 ? LX_ESC_HEX_U : LX_ESC_HEX_BIG_U)
+    n := esc_hex_count(L, i + 2, stop, want)
+    if n != want:
+        esc_error(L, i, line, col, 2 + n, "", i18n.Tr(esc_hex_digits_msg(e)))
+        ret 2 + n
+    end
+    if e == 120:
+        ret 2 + n
+    end
+    cp := esc_hex_value(L, i + 2, n)
+    text := lx_sub(L, i, 2 + n)
+    if not esc_is_scalar(cp):
+        esc_error(
+            L,
+            i,
+            line,
+            col,
+            2 + n,
+            "",
+            co.Format1(
+                i18n.Tr(
+                    "E260: '%s' is not a Unicode character: surrogates D800 to DFFF and values above 10FFFF are not allowed"
+                ),
+                co.ArgStr(text)
+            )
+        )
+    else in_char and cp > (127 as u32):
+        esc_error(
+            L,
+            i,
+            line,
+            col,
+            2 + n,
+            "",
+            co.Format2(
+                i18n.Tr(
+                    "E260: a char literal holds one byte, so '%s' does not fit; write u\"%s\" for a Unicode character"
+                ),
+                co.ArgStr(text),
+                co.ArgStr(text)
+            )
+        )
+    end
+    ret 2 + n
+end
+
+func esc_check_braced(L &: Lx, i: int, stop: int, line: int, col: int): int:
+    n := esc_hex_count(L, i + 3, stop, 8)
+    close := i + 3 + n
+    has_close := close < stop and byte_at(L.s, close) == 125
+    if n == 0 or n > 6 or not has_close:
+        w := has_close ? 4 + n : 3 + n
+        esc_error(
+            L,
+            i,
+            line,
+            col,
+            w,
+            "",
+            i18n.Tr("E260: '\\u{' needs one to six hex digits and a closing '}', as in '\\u{1F600}'")
+        )
+        ret w
+    end
+    cp := esc_hex_value(L, i + 3, n)
+    if not esc_is_scalar(cp):
+        text := lx_sub(L, i, 4 + n)
+        esc_error(
+            L,
+            i,
+            line,
+            col,
+            4 + n,
+            "",
+            co.Format1(
+                i18n.Tr(
+                    "E260: '%s' is not a Unicode character: surrogates D800 to DFFF and values above 10FFFF are not allowed"
+                ),
+                co.ArgStr(text)
+            )
+        )
+    end
+    ret 4 + n
+end
+
+func esc_char_width(L &: Lx, i: int): int:
+    mut k := 1
+    if byte_at(L.s, i) >= 192:
+        until k < 4 and i + k < L.n and byte_at(L.s, i + k) >= 128 and byte_at(L.s, i + k) < 192:
+            k++
+        end
+    end
+    ret k
+end
+
+func esc_check_one(L &: Lx, i: int, stop: int, line: int, col: int, ctx: int): int:
+    e := byte_at(L.s, i + 1)
+    if simple_escape(e) >= 0:
+        ret 2
+    end
+    if e == 10 or e == 13:
+        ret 1
+    end
+    if e == 117 and byte_at(L.s, i + 2) == 123:
+        ret esc_check_braced(L, i, stop, line, col)
+    end
+    if e == 120 or e == 117 or e == 85:
+        ret esc_check_hex(L, i, stop, line, col, e, false)
+    end
+    if ctx == ESC_IN_GUILLEMET and e == 194 and
+        (byte_at(L.s, i + 2) == 171 or byte_at(L.s, i + 2) == 187):
+        ret 3
+    end
+    if bidi_at(L.s, L.n, i + 1) != 0:
+        ret 1
+    end
+    width := 1 + esc_char_width(L, i + 1)
+    mut f := lg.Fix {}
+    f.title = i18n.Tr("Double the backslash")
+    f.index = i
+    f.length = 0
+    f.text = "\\"
+    f.preferred = true
+    lg.StageFix(f)
+    esc_error(
+        L,
+        i,
+        line,
+        col,
+        width,
+        i18n.Tr("write '\\\\' for a backslash, or put the text in a raw `...` string"),
+        co.Format1(i18n.Tr("E260: unknown escape '%s' in a string"), co.ArgStr(lx_sub(L, i, width)))
+    )
+    ret width
+end
+
+func check_escapes(L &: Lx, b: co.SrcPos, from: int, stop: int, ctx: int):
+    mut i := b.index as int
+    mut line := b.line as int
+    mut col := b.col as int
+    until i < stop:
+        c := byte_at(L.s, i)
+        if c == 92 and i >= from and i + 1 < stop:
+            w := esc_check_one(L, i, stop, line, col, ctx)
+            i += w
+            col += w
+            continue
+        end
+        if c == 10:
+            line++
+            col = 1
+        else:
+            col++
+        end
+        i++
+    end
+end
+
+func check_char_escape(L &: Lx, epos: co.SrcPos, esc: int, stop: int):
+    i := epos.index as int
+    line := epos.line as int
+    col := epos.col as int
+    if esc == 117 and byte_at(L.s, i + 2) == 123:
+        w := esc_check_braced(L, i, stop, line, col)
+        n := esc_hex_count(L, i + 3, stop, 8)
+        if n > 0 and n <= 6 and esc_is_scalar(esc_hex_value(L, i + 3, n)) and
+            esc_hex_value(L, i + 3, n) > (127 as u32):
+            text := lx_sub(L, i, w)
+            esc_error(
+                L,
+                i,
+                line,
+                col,
+                w,
+                "",
+                co.Format2(
+                    i18n.Tr(
+                        "E260: a char literal holds one byte, so '%s' does not fit; write u\"%s\" for a Unicode character"
+                    ),
+                    co.ArgStr(text),
+                    co.ArgStr(text)
+                )
+            )
+        end
+        ret
+    end
+    if esc == 120 or esc == 117 or esc == 85:
+        _w := esc_check_hex(L, i, stop, line, col, esc, true)
+        ret
+    end
+    if simple_escape(esc) >= 0 or esc == 10 or esc == 13:
+        ret
+    end
+    width := 1 + esc_char_width(L, i + 1)
+    esc_error(
+        L,
+        i,
+        line,
+        col,
+        width,
+        i18n.Tr(
+            "a char escape is one of \\n \\t \\r \\0 \\a \\b \\f \\v \\\\ \\' \\\" or \\x and two hex digits"
+        ),
+        co.Format1(i18n.Tr("E260: unknown escape '%s' in a char literal"), co.ArgStr(lx_sub(L, i, width)))
+    )
 end

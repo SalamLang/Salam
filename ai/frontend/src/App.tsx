@@ -1,6 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { api, ApiError, getToken, handleUnauthorized, setClientPlatform, setClientVersion, setToken, streamMessage, uiText, type Chat, type ChatStart, type FileMeta, type Message, type OutgoingFile, type Project, type ProjectInput, type QueueItem, type User } from "./api";
+import { api, ApiError, getToken, handleUnauthorized, setClientPlatform, setClientVersion, setToken, streamMessage, uiText, type Chat, type ChatStart, type FileMeta, type Message, type OutgoingFile, type Project, type ProjectInput, type QueueItem, type Subscription, type User } from "./api";
 import { Admin, NoAccess } from "./Admin";
+import { captureFromUrl } from "./campaign";
 import { AdminChat } from "./AdminChat";
 import { AdminUser } from "./AdminUser";
 import { confirmDialog } from "./Confirm";
@@ -14,19 +15,19 @@ import { QueuePanel } from "./Queue";
 import { Connect } from "./Connect";
 import { Connections, TelegramLink, integrationsLoader } from "./Telegram";
 import { OAuthCallback, providerFromPath } from "./OAuthCallback";
-import { agent, isDesktop, saveMode, savedMode, savedWorkspace, saveWorkspace, mention, type AgentMode, type PathStatus } from "./desktop";
+import { agent, hasSavedMode, isDesktop, saveMode, savedMode, savedWorkspace, saveWorkspace, mention, type AgentMode, type PathStatus } from "./desktop";
 import { extraPathProblem, pathErrorText, projectPathProblem, projectPathUnset } from "./paths";
 import { Keys } from "./Keys";
 import { announce, announceGuest } from "./Notify";
 import { Plans } from "./Plans";
 import { Usage } from "./Usage";
 import { Select } from "./Select";
-import { IconArrowLeft, IconBook, IconBug, IconCode, IconFolder, IconGlobe, IconMenu, IconMoon, IconPlus, IconSearch, IconShare, IconSun, IconSwap, IconTerminal } from "./icons";
+import { IconArrowLeft, IconBook, IconBug, IconCode, IconFolder, IconGlobe, IconLogout, IconMenu, IconMoon, IconPlus, IconSearch, IconShare, IconSun, IconSwap, IconTerminal } from "./icons";
 import { MessageView } from "./Messages";
 import { Sidebar } from "./Sidebar";
 import { ProjectDialog, ProjectPage, ProjectsHome, confirmDeleteProject } from "./Projects";
 import { useTheme } from "./theme";
-import { t } from "./i18n";
+import { isFa, setLang, t } from "./i18n";
 import { Checkbox } from "./Checkbox";
 import { pushToast } from "./Toasts";
 
@@ -99,6 +100,8 @@ const INITIAL_PLACE: Place = new URLSearchParams(location.search).has("q")
   ? { route: "chat", chat: null, project: null }
   : placeFromPath();
 
+captureFromUrl();
+
 const PAGE_TITLES: Record<Route, string> = {
   share: t("گفت‌وگوی اشتراکی", "Shared chat"),
   chat: t("دستیار سلام", "Salam AI"),
@@ -160,6 +163,7 @@ function goNew(project: string | null, replace = false) {
 export function App() {
   const [theme, toggleTheme] = useTheme();
   const [user, setUser] = useState<User | null>(null);
+  const [plan, setPlan] = useState<Subscription | null>(null);
   const [draft, setDraft] = useState(takeDraft);
   const dropDraft = useCallback(() => {
     try {
@@ -170,8 +174,15 @@ export function App() {
   const [route, setRoute] = useState<Route>(INITIAL_PLACE.route);
   const [booting, setBooting] = useState(true);
   const [chats, setChats] = useState<Chat[]>([]);
+  const activeChats = useMemo(
+    () => chats.filter((c) => c.state === "working" || c.state === "waiting" || c.state === "queued"),
+    [chats],
+  );
   const [projects, setProjects] = useState<Project[]>([]);
   const [projectsReady, setProjectsReady] = useState(false);
+  const projectsRef = useRef<Project[]>([]);
+  projectsRef.current = projects;
+  const [newLang, setNewLang] = useState(false);
   const [projectScope, setProjectScope] = useState<string | null>(INITIAL_PLACE.project);
   const [projectDialog, setProjectDialog] = useState<{ mode: "create" } | { mode: "edit"; project: Project } | null>(null);
   const [projectBusy, setProjectBusy] = useState(false);
@@ -236,15 +247,29 @@ export function App() {
   const signOut = useCallback(() => {
     setToken("");
     setUser(null);
+    setPlan(null);
     setChats([]);
     setMessages([]);
     setActiveId(null);
     if (routeFromPath() === "chat") goUrl("/", true);
   }, []);
 
+  const loadPlan = useCallback((announceFree: boolean) => {
+    api
+      .subscription()
+      .then((r) => {
+        setPlan(r.subscription);
+        if (announceFree && r.subscription.plan.id === "free") {
+          notify(t("حساب شما روی پلن رایگان است. از منوی «اشتراک‌ها» می‌توانید پلن‌های پولی را ببینید.", "Your account is on the free plan. See the paid plans under Plans in the menu."), true);
+        }
+      })
+      .catch(() => {});
+  }, [notify]);
+
   const onAuth = useCallback((u: User) => {
     setUser(u);
-  }, []);
+    loadPlan(true);
+  }, [loadPlan]);
 
   useEffect(() => {
     handleUnauthorized(signOut);
@@ -254,7 +279,10 @@ export function App() {
     }
     api
       .me()
-      .then((r) => setUser(r.user))
+      .then((r) => {
+        setUser(r.user);
+        loadPlan(false);
+      })
       .catch(() => {})
       .finally(() => setBooting(false));
   }, [signOut]);
@@ -494,10 +522,15 @@ export function App() {
       if (id) goChat(id, known, replace);
       else goNew(known ?? null, replace);
       stick.current = true;
+      const home = projectsRef.current.find((p) => p.id === known);
+      if (!id) setNewLang(home?.any_lang === true);
       if (isDesktop) {
-        const m = id ? savedMode(id) : "ask";
+        const m = id && hasSavedMode(id) ? savedMode(id) : (home?.agent_mode ?? "ask");
         setMode(m);
-        if (id) agent.setMode(id, m).catch(() => {});
+        if (id) {
+          saveMode(id, m);
+          agent.setMode(id, m).catch(() => {});
+        }
       }
       if (!id) {
         setMessages([]);
@@ -620,9 +653,11 @@ export function App() {
   const agentOs = tools.info?.os ?? "";
   const agentOsVersion = tools.info?.os_version ?? "";
   const agentArch = tools.info?.arch ?? "";
+  const agentOsId = tools.info?.os_id ?? "";
+  const agentOsBuild = tools.info?.os_build ?? "";
   useEffect(() => {
-    if (agentOs) setClientPlatform(agentOs, agentOsVersion, agentArch);
-  }, [agentOs, agentOsVersion, agentArch]);
+    if (agentOs) setClientPlatform(agentOs, agentOsVersion, agentArch, agentOsId, agentOsBuild);
+  }, [agentOs, agentOsVersion, agentArch, agentOsId, agentOsBuild]);
 
   useEffect(() => {
     if (!signedIn) return;
@@ -748,6 +783,29 @@ export function App() {
       saveMode(activeId, m);
       agent.setMode(activeId, m).catch(() => {});
     }
+    rememberForProject({ agent_mode: m });
+  };
+
+  const rememberForProject = (patch: { agent_mode?: AgentMode; any_lang?: boolean }) => {
+    const home = activeChat ? activeChat.project_id : projectScope;
+    if (!home) return;
+    setProjects((ps) => ps.map((p) => (p.id === home ? { ...p, ...patch } : p)));
+    api.projectDefaults(home, patch).catch(() => {});
+  };
+
+  const changeLang = async (on: boolean) => {
+    if (activeId) {
+      try {
+        await api.setChatLang(activeId, on);
+      } catch {
+        notify(t("ذخیره‌ی این گزینه ناموفق بود.", "Could not save this option."));
+        return;
+      }
+      setChats((cs) => cs.map((c) => (c.id === activeId ? { ...c, any_lang: on } : c)));
+    } else {
+      setNewLang(on);
+    }
+    rememberForProject({ any_lang: on });
   };
 
   const send = async (text: string, files: OutgoingFile[] = [], previews: Pending[] = []): Promise<boolean> => {
@@ -775,6 +833,7 @@ export function App() {
           start.cloud = true;
         }
         if (projectScope) start.project_id = projectScope;
+        else if (newLang) start.any_lang = true;
         const r = await api.createChat(start);
         id = r.chat.id;
         if (r.chat.agent) {
@@ -1035,17 +1094,19 @@ export function App() {
     <div className="app">
       <Sidebar
         user={user}
+        plan={plan}
         projects={projects}
+        activeChats={activeChats}
         activeProject={projectScope}
         page={route === "admin-chat" || route === "admin-user" ? "admin" : route}
         onNavigate={navigate}
         open={sidebar}
         onClose={() => setSidebar(false)}
         onNew={newChatHere}
-        onLogout={logout}
         onOpenProjects={() => navigate("/")}
         onOpenProject={openProject}
         onOpenOthers={openOthers}
+        onOpenChat={(id, pid) => openChat(id, false, pid)}
         onNewProject={() => setProjectDialog({ mode: "create" })}
       />
       <main className="main">
@@ -1091,6 +1152,18 @@ export function App() {
           </button>
           <button type="button" className="icon-button" onClick={toggleTheme} aria-label={t("تغییر پوسته", "Toggle theme")}>
             {theme === "dark" ? <IconSun /> : <IconMoon />}
+          </button>
+          <button
+            type="button"
+            className="icon-button"
+            onClick={() => setLang(isFa ? "en" : "fa")}
+            aria-label={t("تغییر زبان به انگلیسی", "Switch to Persian")}
+            title={isFa ? "English" : "فارسی"}
+          >
+            <IconGlobe />
+          </button>
+          <button type="button" className="icon-button" onClick={logout} aria-label={t("خروج", "Sign out")} title={t("خروج", "Sign out")}>
+            <IconLogout />
           </button>
         </header>
         {route === "projects" ? (
@@ -1229,7 +1302,8 @@ export function App() {
               placeholder={agentChat ? t("بگویید روی این پروژه چه کاری انجام شود…", "Tell me what to do in this project…") : undefined}
               note={agentChat ? t("دستیار پیش از تغییر فایل یا اجرای فرمان از شما اجازه می‌گیرد، مگر حالت خودکار یا «همه‌چیز» را انتخاب کنید.", "The assistant asks before changing files or running commands, unless you choose automatic or \"everything\" mode.") : undefined}
               bar={
-                isDesktop && (!activeChat || activeChat.agent) ? (
+                <>
+                {isDesktop && (!activeChat || activeChat.agent) ? (
                   <AgentBar
                     info={tools.info}
                     workspace={effWorkspace}
@@ -1248,7 +1322,18 @@ export function App() {
                     }}
                     onMode={changeMode}
                   />
-                ) : undefined
+                ) : undefined}
+                {user?.general && (
+                  <div className="agent-bar">
+                    <Checkbox
+                      checked={activeChat ? activeChat.any_lang === true : newLang}
+                      onChange={changeLang}
+                      label={t("اجازه‌ی نوشتن به زبان‌های دیگر", "Allow other languages than Salam")}
+                      hint={t("پیش‌فرض خاموش است و فقط سلام نوشته می‌شود. با خاموش ماندن، توکن ورودی کمتری مصرف می‌شود.", "Off by default: only Salam is written, which saves input tokens.")}
+                    />
+                  </div>
+                )}
+                </>
               }
             />
           </>
@@ -1258,6 +1343,7 @@ export function App() {
         <ProjectDialog
           project={projectDialog.mode === "edit" ? projectDialog.project : null}
           busy={projectBusy}
+          general={user?.general === true}
           running={projectDialog.mode === "edit" && (projects.find((p) => p.id === projectDialog.project.id)?.live ?? 0) > 0}
           onSave={saveProject}
           onClose={() => setProjectDialog(null)}

@@ -75,7 +75,7 @@ class Salam < Formula
       end
     SALAM
 
-    assert_equal "salam", shell_output("#{bin}/salam exec #{testpath}/hello.salam").strip
+    assert_equal "salam", shell_output("#{bin}/salam run #{testpath}/hello.salam --backend=vm").strip
     assert_match version.to_s, shell_output("#{bin}/salam version")
   end
 end

@@ -1,0 +1,1959 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package layout
+
+import mem
+import str
+import nav
+import os
+import io
+
+include co "../sal_core.salam"
+include lg "../logger.salam"
+include i18 "../i18n.salam"
+include lp "../langpack.salam"
+include at "../ast.salam"
+include tok "../token.salam"
+include cc "../condcomp.salam"
+include sm "../semantic/semantic.salam"
+
+mut g_lo_routes_on := false
+mut g_lo_routes_head := false
+mut g_lo_routes_hash := false
+mut g_lo_routes_base := ""
+mut g_lo_routes_slash := false
+mut g_lo_routes_web := false
+mut g_lo_routes_home_static := false
+mut g_lo_routes_static := Vector {} as Vector<str>
+mut g_lo_routes_static_title := Vector {} as Vector<str>
+mut g_lo_routes_static_pattern := Vector {} as Vector<str>
+mut g_lo_rt_file := ""
+mut g_lo_rt_fresh := false
+mut g_lo_rt_fresh_key := 0
+mut g_lo_rt_regions := Vector {} as Vector<int>
+mut g_lo_pg_path := Vector {} as Vector<str>
+mut g_lo_pg_prog := Vector {} as Vector<int>
+
+struct LoRoute:
+    pub pattern: str = ""
+    pub comp: str = ""
+    pub node: int = 0
+    pub gs: Vector<int> = Vector {}
+    pub own: int = -1
+    pub lay: str = ""
+    pub title: int = -1
+    pub rank: int = 0
+    pub pre: Vector<str> = Vector {}
+    pub pre_node: int = 0
+    pub file: str = ""
+end
+
+struct LoRouteNames:
+    pub fa: bool = false
+    pub pkg: str = "nav"
+    pub route_t: str = "Route"
+    pub path: str = "path"
+    pub query: str = "query"
+    pub pattern: str = "pattern"
+    pub match_f: str = "Match"
+    pub param_f: str = "Param"
+    pub param_int_f: str = "ParamInt"
+    pub is_int_f: str = "IsInt"
+    pub split_f: str = "SplitUrl"
+    pub norm_f: str = "Normalize"
+    pub slash_f: str = "Slash"
+    pub resolve_f: str = "Resolve"
+    pub query_f: str = "Query"
+    pub new_hist_f: str = "NewHistory"
+    pub push_f: str = "Push"
+    pub replace_f: str = "Replace"
+    pub back_f: str = "Back"
+    pub forward_f: str = "Forward"
+    pub current_f: str = "Current"
+    pub len: str = "Len"
+    pub route: str = "__salam_route"
+    pub go: str = "__salam_go"
+    pub replace: str = "__salam_redirect"
+    pub back: str = "__salam_back"
+    pub forward: str = "__salam_forward"
+    pub route_param: str = "__salam_param"
+    pub route_query: str = "__salam_query"
+    pub sep: str = ", "
+    pub t_str: str = "str"
+    pub t_int: str = "int"
+end
+
+func lo_rt_names(pack: lp.Langpack): LoRouteNames:
+    mut n := LoRouteNames {}
+    if not str.Equals(lp.Code(pack), "fa"):
+        ret n
+    end
+    n.fa = true
+    n.pkg = "ناوبری"
+    n.route_t = "مسیر"
+    n.path = "نشانی"
+    n.query = "پرسمان"
+    n.pattern = "الگو"
+    n.match_f = "تطبیق"
+    n.param_f = "پارامتر"
+    n.param_int_f = "پارامتر عددی"
+    n.is_int_f = "عدد صحیح است"
+    n.split_f = "جداسازی نشانی"
+    n.norm_f = "یکسان سازی"
+    n.slash_f = "اسلش پایانی"
+    n.resolve_f = "حل نشانی"
+    n.query_f = "مقدار پرسمان"
+    n.new_hist_f = "تاریخچه جدید"
+    n.push_f = "افزودن"
+    n.replace_f = "جایگزینی"
+    n.back_f = "عقب"
+    n.forward_f = "جلو"
+    n.current_f = "کنونی"
+    n.len = "طول"
+    n.sep = "، "
+    n.t_str = "رشته"
+    n.t_int = "صحیح"
+    ret n
+end
+
+func lo_rt_quote(s: str): str:
+    ret "\"" + str.Replace(str.Replace(s, "\\", "\\\\"), "\"", "\\\"") + "\""
+end
+
+func lo_rt_lit(a &: at.Ast, nid: int): str:
+    if nid == 0:
+        ret ""
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_LITERAL and n.value_kind == tok.TV_STRING:
+        ret n.value_str
+    end
+    if n.kind == at.AST_IDENTIFIER:
+        ret n.name
+    end
+    ret ""
+end
+
+func lo_rt_error(log: lg.Logger, a &: at.Ast, nid: int, help: str, msg: str):
+    n := at.Get(a, nid)
+    mut file := g_lo_root_file
+    if g_lo_rt_file.Len() > 0:
+        file = g_lo_rt_file
+    end
+    lg.LogAtHelp(
+        log, lg.PH_DRIVER, lg.LOG_ERROR, file, n.begin_line as int, n.begin_col as int, help, msg
+    )
+end
+
+func lo_rt_attr(a &: at.Ast, el: int, name: str): int:
+    repeat at.ChildCount(a, el) in i:
+        c := at.Child(a, el, i)
+        cn := at.Get(a, c)
+        if cn.kind == at.AST_LAYOUT_ATTR and str.Equals(cn.name, name):
+            ret c
+        end
+    end
+    ret 0
+end
+
+func lo_rt_find_comp(a &: at.Ast, prog: int, name: str): int:
+    repeat at.ChildCount(a, prog) in i:
+        c := at.Child(a, prog, i)
+        cn := at.Get(a, c)
+        if cn.kind == at.AST_LAYOUT_COMPONENT and str.Equals(cn.name, name):
+            ret c
+        end
+    end
+    each fp in g_lo_pg_prog:
+        repeat at.ChildCount(a, fp) in j:
+            c := at.Child(a, fp, j)
+            cn := at.Get(a, c)
+            if cn.kind == at.AST_LAYOUT_COMPONENT and cn.is_pub and str.Equals(cn.name, name):
+                ret c
+            end
+        end
+    end
+    ret 0
+end
+
+func lo_rt_is_int_type(t: str): bool:
+    ret str.Equals(t, "int") or str.Equals(t, "i64") or str.Equals(t, "i32") or
+        str.Equals(t, "صحیح") or str.Equals(t, "صحیح۶۴") or str.Equals(t, "صحیح۳۲")
+end
+
+func lo_rt_is_str_type(t: str): bool:
+    ret str.Equals(t, "str") or str.Equals(t, "رشته")
+end
+
+func lo_rt_pattern_params(pattern: str): Vector<str>:
+    mut out := Vector {} as Vector<str>
+    mut i := 0
+    n := pattern.Len()
+    until i < n:
+        mut e := str.IndexFrom(pattern, "/", i)
+        if e < 0:
+            e = n
+        end
+        seg := str.Substr(pattern, i, e - i)
+        if str.StartsWith(seg, ":"):
+            mut nm := str.Substr(seg, 1, seg.Len() - 1)
+            if str.EndsWith(nm, "?"):
+                nm = str.Substr(nm, 0, nm.Len() - 1)
+            end
+            out.Push(nm)
+        else str.StartsWith(seg, "*") and seg.Len() > 1:
+            out.Push(str.Substr(seg, 1, seg.Len() - 1))
+        end
+        i = e + 1
+    end
+    ret out
+end
+
+func lo_rt_optional_names(pattern: str): Vector<str>:
+    mut out := Vector {} as Vector<str>
+    mut i := 0
+    n := pattern.Len()
+    until i < n:
+        mut e := str.IndexFrom(pattern, "/", i)
+        if e < 0:
+            e = n
+        end
+        seg := str.Substr(pattern, i, e - i)
+        if str.StartsWith(seg, ":") and str.EndsWith(seg, "?") and seg.Len() > 2:
+            out.Push(str.Substr(seg, 1, seg.Len() - 2))
+        end
+        i = e + 1
+    end
+    ret out
+end
+
+func lo_rt_unnamed_param(pattern: str): bool:
+    mut i := 0
+    n := pattern.Len()
+    until i < n:
+        mut e := str.IndexFrom(pattern, "/", i)
+        if e < 0:
+            e = n
+        end
+        seg := str.Substr(pattern, i, e - i)
+        if str.Equals(seg, ":") or str.Equals(seg, ":?"):
+            ret true
+        end
+        i = e + 1
+    end
+    ret false
+end
+
+func lo_rt_has(v: Vector<str>, s: str): bool:
+    each x in v:
+        if str.Equals(x, s):
+            ret true
+        end
+    end
+    ret false
+end
+
+func lo_rt_subst(a &: at.Ast, nid: int, exprs: Vector<int>): int:
+    if nid == 0:
+        ret 0
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_IDENTIFIER and str.StartsWith(n.name, "__salam_rx_"):
+        repeat exprs.Len() in k:
+            if str.Equals(n.name, "__salam_rx_" + co.I64Toa(k as i64)):
+                ret at.Clone(a, exprs.Get(k))
+            end
+        end
+        ret nid
+    end
+    mut m := at.Get(a, nid)
+    m.a = lo_rt_subst(a, n.a, exprs)
+    m.b = lo_rt_subst(a, n.b, exprs)
+    m.c = lo_rt_subst(a, n.c, exprs)
+    m.d = lo_rt_subst(a, n.d, exprs)
+    repeat n.list.Len() in i:
+        m.list.Set(i, lo_rt_subst(a, n.list.Get(i), exprs))
+    end
+    at.Put(a, nid, m)
+    ret nid
+end
+
+func lo_rt_is_link(name: str): bool:
+    ret str.Equals(name, "link") or str.Equals(name, "Link") or str.Equals(name, "پیوند")
+end
+
+func lo_rt_is_outlet(name: str): bool:
+    ret str.Equals(name, "Outlet") or str.Equals(name, "outlet") or str.Equals(name, "نمای مسیر")
+end
+
+func lo_rt_call1(a &: at.Ast, fname: str, arg: int): int:
+    callee := at.NewNode(a, at.AST_IDENTIFIER)
+    copy_span(a, callee, arg)
+    at.SetName(a, callee, fname)
+    call := at.NewNode(a, at.AST_CALL)
+    copy_span(a, call, arg)
+    mut args := Vector {} as Vector<int>
+    args.Push(arg)
+    mut n := at.Get(a, call)
+    n.a = callee
+    n.list = args
+    at.Put(a, call, n)
+    ret call
+end
+
+func lo_rt_href_expr(a &: at.Ast, val: int): int:
+    if not g_lo_routes_web:
+        ret val
+    end
+    lit := at.Get(a, val)
+    if lit.kind == at.AST_LITERAL and lit.value_kind == tok.TV_STRING:
+        target := lit.value_str
+        if str.StartsWith(target, "/") or str.StartsWith(target, "?"):
+            slashed := g_lo_routes_slash ? nav.Slash(target) : target
+            ret mk_str(a, nav.Href(g_lo_routes_hash, g_lo_routes_base, slashed), val)
+        end
+        ret val
+    end
+    if g_lo_routes_hash:
+        ret lo_cat(a, mk_str(a, "#", val), val, val)
+    end
+    mut path := val
+    if g_lo_routes_slash:
+        path = lo_rt_call1(a, "__salam_route_href", val)
+    end
+    if g_lo_routes_base.Len() > 0:
+        mut b := g_lo_routes_base
+        if str.EndsWith(b, "/"):
+            b = str.Substr(b, 0, b.Len() - 1)
+        end
+        ret lo_cat(a, mk_str(a, b, val), path, val)
+    end
+    ret path
+end
+
+func lo_rt_nav_member(name: str): str:
+    if str.Equals(name, "GoTo") or lp.IdentEqual(name, "برو"):
+        ret "__salam_go"
+    end
+    if str.Equals(name, "Redirect") or lp.IdentEqual(name, "هدایت"):
+        ret "__salam_redirect"
+    end
+    if str.Equals(name, "Back") or lp.IdentEqual(name, "عقب"):
+        ret "__salam_back"
+    end
+    if str.Equals(name, "Forward") or lp.IdentEqual(name, "جلو"):
+        ret "__salam_forward"
+    end
+    ret ""
+end
+
+func lo_rt_moved_read(name: str): str:
+    if str.Equals(name, "Param") or str.Equals(name, "Query"):
+        ret name
+    end
+    if lp.IdentEqual(name, "پارامتر"):
+        ret "پارامتر"
+    end
+    if lp.IdentEqual(name, "پرسمان") or lp.IdentEqual(name, "مقدار پرسمان"):
+        ret "مقدار پرسمان"
+    end
+    ret ""
+end
+
+func lo_rt_is_page(a &: at.Ast, nid: int): bool:
+    if nid == 0:
+        ret false
+    end
+    n := at.Get(a, nid)
+    ret n.kind == at.AST_IDENTIFIER and (str.Equals(n.name, "page") or str.Equals(n.name, "صفحه"))
+end
+
+func lo_rt_is_route_word(name: str): bool:
+    ret str.Equals(name, "route") or lp.IdentEqual(name, "مسیر")
+end
+
+func lo_rt_to_ident(a &: at.Ast, nid: int, name: str):
+    mut m := at.Get(a, nid)
+    m.kind = at.AST_IDENTIFIER
+    m.name = name
+    m.a = 0
+    at.Put(a, nid, m)
+end
+
+func lo_rt_no_router(log: lg.Logger, a &: at.Ast, nid: int, what: str):
+    lo_rt_error(
+        log,
+        a,
+        nid,
+        i18.Tr(
+            "add a 'pages' folder next to main.salam with one file per route, for example pages/index.salam"
+        ),
+        co.Format1(i18.Tr("E265: 'page.%s' works with the router, but this program has no pages folder"), co.ArgStr(what))
+    )
+end
+
+func lo_rt_page_walk(log: lg.Logger, a &: at.Ast, nid: int, errs &: int):
+    if nid == 0:
+        ret
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_MEMBER and n.a != 0:
+        base := at.Get(a, n.a)
+        nav_fn := lo_rt_nav_member(n.name)
+        if nav_fn.Len() > 0 and base.kind == at.AST_MEMBER and lo_rt_is_route_word(base.name) and
+            lo_rt_is_page(a, base.a):
+            if not g_lo_routes_on:
+                lo_rt_no_router(log, a, nid, base.name + "." + n.name)
+                errs++
+                ret
+            end
+            lo_rt_to_ident(a, nid, nav_fn)
+            ret
+        end
+        if g_lo_ssr and g_lo_routes_on and base.kind == at.AST_MEMBER and
+            lo_rt_is_route_word(base.name) and lo_rt_is_page(a, base.a):
+            read := lo_rt_moved_read(n.name)
+            if read.Len() > 0:
+                lo_rt_to_ident(
+                    a,
+                    nid,
+                    str.Equals(read, "Query") or str.Equals(
+                        read, "مقدار پرسمان"
+                    ) ? "__salam_query" : "__salam_param"
+                )
+                ret
+            end
+        end
+        if lo_rt_is_page(a, n.a):
+            if lo_rt_is_route_word(n.name):
+                if not g_lo_routes_on:
+                    lo_rt_no_router(log, a, nid, n.name)
+                    errs++
+                    ret
+                end
+                lo_rt_to_ident(a, nid, "__salam_route")
+                ret
+            end
+            moved := nav_fn.Len() > 0 ? n.name : lo_rt_moved_read(n.name)
+            if moved.Len() > 0:
+                lo_rt_error(
+                    log,
+                    a,
+                    nid,
+                    co.Format1(i18.Tr("write page.route.%s"), co.ArgStr(moved)),
+                    co.Format2(
+                        i18.Tr("E265: 'page.%s' moved to 'page.route.%s'"),
+                        co.ArgStr(n.name),
+                        co.ArgStr(moved)
+                    )
+                )
+                errs++
+                ret
+            end
+        end
+    end
+    lo_rt_page_walk(log, a, n.a, errs)
+    lo_rt_page_walk(log, a, n.b, errs)
+    lo_rt_page_walk(log, a, n.c, errs)
+    lo_rt_page_walk(log, a, n.d, errs)
+    repeat at.ChildCount(a, nid) in k:
+        lo_rt_page_walk(log, a, at.Child(a, nid, k), errs)
+    end
+end
+
+func lo_rt_guard_walk(log: lg.Logger, a &: at.Ast, nid: int, errs &: int):
+    if nid == 0:
+        ret
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_LAYOUT_ATTR and (str.Equals(n.name, "page.Guard") or str.Equals(
+        n.name, "صفحه.نگهبان"
+    )):
+        lo_rt_error(
+            log,
+            a,
+            nid,
+            i18.Tr("move page.Guard(...) above every setting, style and element of the component"),
+            i18.Tr(
+                "E268: 'page.Guard' belongs on the first line of a route file's component, not inside 'if', 'each' or an element"
+            )
+        )
+        errs++
+        ret
+    end
+    lo_rt_guard_walk(log, a, n.a, errs)
+    lo_rt_guard_walk(log, a, n.b, errs)
+    lo_rt_guard_walk(log, a, n.c, errs)
+    lo_rt_guard_walk(log, a, n.d, errs)
+    repeat at.ChildCount(a, nid) in k:
+        lo_rt_guard_walk(log, a, at.Child(a, nid, k), errs)
+    end
+end
+
+func lo_rt_walk(log: lg.Logger, a &: at.Ast, nid: int, outlets &: int, errs &: int):
+    if nid == 0:
+        ret
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_LAYOUT_ELEMENT:
+        if lo_rt_is_outlet(n.name):
+            outlets++
+            if not g_lo_routes_on:
+                lo_rt_error(
+                    log,
+                    a,
+                    nid,
+                    i18.Tr(
+                        "add a 'pages' folder next to main.salam with one file per route, for example pages/index.salam"
+                    ),
+                    i18.Tr("E265: 'Outlet' shows the component of the current route, but this program has no pages folder")
+                )
+                errs++
+            else errs == 0:
+                at.SetName(a, nid, "__salam_outlet")
+            end
+        else lo_rt_is_link(n.name):
+            if str.Equals(n.name, "Link"):
+                at.SetName(a, nid, "link")
+            end
+            mut mark := 0
+            repeat at.ChildCount(a, nid) in i:
+                c := at.Child(a, nid, i)
+                cn := at.Get(a, c)
+                if cn.kind == at.AST_LAYOUT_ATTR and (str.Equals(cn.name, "to") or str.Equals(
+                    cn.name, "مقصد"
+                )) and cn.a != 0:
+                    en := str.Equals(cn.name, "to")
+                    if g_lo_routes_web and mark == 0:
+                        mark = at.Clone(a, c)
+                        mut k := at.Get(a, mark)
+                        k.name = en ? "data route" : "داده مسیریاب"
+                        k.a = mk_str(a, "1", c)
+                        at.Put(a, mark, k)
+                    end
+                    mut m := at.Get(a, c)
+                    m.name = en ? "url" : "نشانی"
+                    m.a = lo_rt_href_expr(a, cn.a)
+                    at.Put(a, c, m)
+                end
+            end
+            if mark != 0:
+                at.AddChild(a, nid, mark)
+            end
+        end
+    end
+    if n.kind == at.AST_LAYOUT_ATTR:
+        ret
+    end
+    w := at.Get(a, nid)
+    lo_rt_walk(log, a, w.a, outlets, errs)
+    lo_rt_walk(log, a, w.b, outlets, errs)
+    lo_rt_walk(log, a, w.c, outlets, errs)
+    repeat at.ChildCount(a, nid) in k:
+        lo_rt_walk(log, a, at.Child(a, nid, k), outlets, errs)
+    end
+end
+
+func lo_rt_keep(expr: str): str:
+    if g_lo_ssr:
+        ret "salamWsKeep(" + expr + ")"
+    end
+    ret expr
+end
+
+func lo_rt_bound(expr: str, keep: bool): str:
+    if keep and g_lo_ssr:
+        ret "salamWsKeep(" + expr + ")"
+    end
+    ret str.Clone(expr)
+end
+
+func lo_rt_guard_params(r: LoRoute, a &: at.Ast, prog: int, exprs: Vector<int>): Vector<int>:
+    mut found := Vector {} as Vector<int>
+    cdef := lo_rt_find_comp(a, prog, r.comp)
+    if cdef == 0 or r.own < 0:
+        ret found
+    end
+    names := lo_rt_pattern_params(r.pattern)
+    repeat at.ChildCount(a, cdef) in pi:
+        pid := at.Child(a, cdef, pi)
+        pn := at.Get(a, pid)
+        if pn.kind == at.AST_PARAM and lo_rt_has(names, pn.name) and lo_rt_uses(
+            a, exprs.Get(r.own), pn.name
+        ):
+            found.Push(pid)
+        end
+    end
+    ret found
+end
+
+func lo_rt_pick_source(
+    nm: LoRouteNames, routes: Vector<LoRoute>, a &: at.Ast, prog: int, exprs: Vector<int>
+): str:
+    s := nm.t_str
+    mut t := "func __salam_route_pick(__salam_p: " + s + "): " + s + ":\n"
+    each r in routes:
+        q := lo_rt_quote(r.pattern)
+        mut cond := nm.pkg + "." + nm.match_f + "(" + q + nm.sep + "__salam_p)"
+        cdef := lo_rt_find_comp(a, prog, r.comp)
+        if cdef != 0:
+            names := lo_rt_pattern_params(r.pattern)
+            repeat at.ChildCount(a, cdef) in pi:
+                pid := at.Child(a, cdef, pi)
+                pn := at.Get(a, pid)
+                if pn.kind == at.AST_PARAM and pn.ty != 0 and lo_rt_has(
+                    names, pn.name
+                ) and lo_rt_is_int_type(
+                    at.Get(a, pn.ty).name
+                ):
+                    pv := lo_rt_keep(
+                        nm.pkg + "." + nm.param_f + "(" + q + nm.sep + "__salam_p" + nm.sep +
+                            lo_rt_quote(pn.name) + ")"
+                    )
+                    if lo_rt_has(lo_rt_optional_names(r.pattern), pn.name):
+                        cond += " and (" + pv + " == \"\" or " + nm.pkg + "." + nm.is_int_f + "(" +
+                            pv + "))"
+                    else:
+                        cond += " and " + nm.pkg + "." + nm.is_int_f + "(" + pv + ")"
+                    end
+                end
+            end
+        end
+        t += "    if " + cond + ":\n"
+        mut ind := "        "
+        mut opened := 0
+        each gi in r.gs:
+            if gi == r.own:
+                used := lo_rt_guard_params(r, a, prog, exprs)
+                q2 := lo_rt_quote(r.pattern)
+                each pid in used:
+                    pn := at.Get(a, pid)
+                    tn := pn.ty != 0 ? at.Get(a, pn.ty).name : ""
+                    pf := lo_rt_is_int_type(tn) ? nm.param_int_f : nm.param_f
+                    pc := nm.pkg + "." + pf + "(" + q2 + nm.sep + "__salam_p" + nm.sep +
+                        lo_rt_quote(pn.name) + ")"
+                    bound := lo_rt_bound(pc, str.Equals(pf, nm.param_f))
+                    t += ind + pn.name + " := " + bound + "\n"
+                    mem.Free(bound as void*)
+                    mem.Free(pc as void*)
+                end
+            end
+            t += ind + "if __salam_rx_" + co.I64Toa(gi as i64) + ":\n"
+            ind += "    "
+            opened++
+        end
+        t += ind + "ret " + q + "\n"
+        repeat opened:
+            ind = str.Substr(ind, 0, ind.Len() - 4)
+            t += ind + "end\n"
+        end
+        t += "    end\n"
+    end
+    t += "    ret \"\"\nend\n\n"
+    ret t
+end
+
+func lo_rt_uses(a &: at.Ast, nid: int, name: str): bool:
+    if nid == 0:
+        ret false
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_IDENTIFIER and str.Equals(n.name, name):
+        ret true
+    end
+    if lo_rt_uses(
+        a, n.a, name
+    ) or lo_rt_uses(a, n.b, name) or lo_rt_uses(a, n.c, name) or lo_rt_uses(a, n.d, name):
+        ret true
+    end
+    each c in n.list:
+        if lo_rt_uses(a, c, name):
+            ret true
+        end
+    end
+    ret false
+end
+
+func lo_rt_title_source(
+    nm: LoRouteNames, routes: Vector<LoRoute>, a &: at.Ast, prog: int, exprs: Vector<int>
+): str:
+    s := nm.t_str
+    mut t := "func __salam_route_title(__salam_p: " + s + nm.sep + "__salam_a: " + s + "): " + s +
+        ":\n"
+    each r in routes:
+        if r.title >= 0:
+            q := lo_rt_quote(r.pattern)
+            t += "    if __salam_p == " + q + ":\n"
+            cdef := lo_rt_find_comp(a, prog, r.comp)
+            if cdef != 0:
+                names := lo_rt_pattern_params(r.pattern)
+                repeat at.ChildCount(a, cdef) in pi:
+                    pn := at.Get(a, at.Child(a, cdef, pi))
+                    if pn.kind == at.AST_PARAM and lo_rt_has(names, pn.name) and lo_rt_uses(
+                        a, exprs.Get(r.title), pn.name
+                    ):
+                        tn := pn.ty != 0 ? at.Get(a, pn.ty).name : ""
+                        pf := lo_rt_is_int_type(tn) ? nm.param_int_f : nm.param_f
+                        pc := nm.pkg + "." + pf + "(" + q + nm.sep + "__salam_a" + nm.sep +
+                            lo_rt_quote(pn.name) + ")"
+                        bound := lo_rt_bound(pc, str.Equals(pf, nm.param_f))
+                        t += "        " + pn.name + " := " + bound + "\n"
+                        mem.Free(bound as void*)
+                        mem.Free(pc as void*)
+                    end
+                end
+            end
+            title := "__salam_rx_" + co.I64Toa(r.title as i64)
+            t += "        ret " + (
+                g_lo_ssr ? lo_rt_keep("salamWsCopy(" + title + ")") : title
+            ) + "\n"
+            t += "    end\n"
+        end
+    end
+    t += "    ret \"\"\nend\n\n"
+    ret t
+end
+
+func lo_rt_outlet_source(
+    nm: LoRouteNames, routes: Vector<LoRoute>, a &: at.Ast, prog: int, exprs: Vector<int>
+): str:
+    mut t := "component __salam_outlet:\n"
+    mut first := true
+    each r in routes:
+        q := lo_rt_quote(r.pattern)
+        mut base_cond := nm.route + "." + nm.pattern + " == " + q
+        bound := lo_rt_guard_params(r, a, prog, exprs)
+        each gi in r.gs:
+            if gi >= 0 and not (gi == r.own and bound.Len() > 0):
+                base_cond += " and (__salam_rx_" + co.I64Toa(gi as i64) + ")"
+            end
+        end
+        names := lo_rt_pattern_params(r.pattern)
+        opts := lo_rt_optional_names(r.pattern)
+        mut pnames := Vector {} as Vector<str>
+        mut pfuncs := Vector {} as Vector<str>
+        mut vary := Vector {} as Vector<str>
+        cdef := lo_rt_find_comp(
+            a, prog, r.comp
+        )
+        if cdef != 0:
+            repeat at.ChildCount(a, cdef) in pi:
+                pid := at.Child(a, cdef, pi)
+                pn := at.Get(a, pid)
+                if pn.kind != at.AST_PARAM or not lo_rt_has(names, pn.name):
+                    continue
+                end
+                tn := pn.ty != 0 ? at.Get(a, pn.ty).name : ""
+                pnames.Push(pn.name)
+                pfuncs.Push(lo_rt_is_int_type(tn) ? nm.param_int_f : nm.param_f)
+                if pn.a != 0 and lo_rt_has(opts, pn.name) and vary.Len() < 3:
+                    vary.Push(pn.name)
+                end
+            end
+        end
+        mut combos := 1
+        repeat vary.Len():
+            combos *= 2
+        end
+        repeat combos in mask:
+            mut cond := base_cond.Copy()
+            mut call := "        "
+            mut closers := ""
+            if r.lay.Len() > 0:
+                each ln in str.Split(r.lay, "\n"):
+                    call += ln + ": "
+                    closers += " end"
+                end
+            end
+            call += r.comp + ":"
+            repeat pnames.Len() in k:
+                pname := pnames.Get(k)
+                pv := lo_rt_keep(
+                    nm.pkg + "." + nm.param_f + "(" + q + nm.sep + nm.route + "." + nm.path +
+                        nm.sep + lo_rt_quote(pname) + ")"
+                )
+                mut vk := -1
+                repeat vary.Len() in vj:
+                    if str.Equals(vary.Get(vj), pname):
+                        vk = vj
+                    end
+                end
+                if vk >= 0:
+                    mut bit := mask
+                    repeat vk:
+                        bit /= 2
+                    end
+                    if bit % 2 == 0:
+                        cond += " and " + pv + " == \"\""
+                        continue
+                    end
+                    cond += " and " + pv + " != \"\""
+                end
+                pa := nm.pkg + "." + pfuncs.Get(k) + "(" + q + nm.sep + nm.route + "." + nm.path +
+                    nm.sep + lo_rt_quote(pname) + ")"
+                bound := lo_rt_bound(pa, str.Equals(pfuncs.Get(k), nm.param_f))
+                call += " " + pname + " = " + bound
+                mem.Free(bound as void*)
+                mem.Free(pa as void*)
+            end
+            t += (first ? "    if " : "    else ") + cond + ":\n"
+            first = false
+            t += call + " end" + closers + "\n"
+        end
+    end
+    if not first:
+        t += "    end\n"
+    end
+    t += "end\n\n"
+    ret t
+end
+
+func lo_rt_fresh_pages(routes: Vector<LoRoute>): Vector<str>:
+    mut out := Vector {} as Vector<str>
+    each r in routes:
+        names := lo_rt_pattern_params(r.pattern)
+        if names.Len() > 0:
+            out.Push((r.pre.Len() > 0 ? "?" : "") + r.comp)
+        end
+    end
+    ret out
+end
+
+func lo_rt_mark_fresh(a &: at.Ast, nid: int, pages: Vector<str>):
+    if nid == 0:
+        ret
+    end
+    mut n := at.Get(a, nid)
+    if n.kind == at.AST_LAYOUT_ELEMENT:
+        if lo_rt_has(pages, n.name):
+            n.is_static = true
+            at.Put(a, nid, n)
+        else lo_rt_has(pages, "?" + n.name):
+            n.is_static = true
+            n.is_pure = true
+            at.Put(a, nid, n)
+        end
+    end
+    lo_rt_mark_fresh(a, n.a, pages)
+    lo_rt_mark_fresh(a, n.b, pages)
+    lo_rt_mark_fresh(a, n.c, pages)
+    each c in n.list:
+        lo_rt_mark_fresh(a, c, pages)
+    end
+end
+
+func lo_rt_path_expr(a &: at.Ast, nm: LoRouteNames, from: int): int:
+    m := at.NewNode(a, at.AST_MEMBER)
+    copy_span(a, m, from)
+    at.SetName(a, m, nm.path)
+    mut n := at.Get(a, m)
+    n.a = lo_ident(a, nm.route, from)
+    at.Put(a, m, n)
+    ret m
+end
+
+func lo_rt_glue_source(nm: LoRouteNames): str:
+    s := nm.t_str
+    i := nm.t_int
+    r := nm.route
+    rt := nm.pkg + "." + nm.route_t
+    mut t := ""
+    t += "func __salam_route_make(__salam_u: " + s + ", __salam_out &: " + s + "): " + rt + ":\n"
+    if g_lo_ssr:
+        t += "    if __salam_route_own and __salam_u != " + r + "." + nm.path + ":\n"
+        t += "        salamWsDrop(" + r + "." + nm.path + ")\n"
+        t += "        salamWsDrop(" + r + "." + nm.query + ")\n"
+        t += "    end\n"
+        t += "    __salam_route_own = true\n"
+    end
+    t += "    mut __salam_p := \"\"\n"
+    t += "    mut __salam_q := \"\"\n"
+    t += "    " + nm.pkg + "." + nm.split_f + "(__salam_u" + nm.sep + "__salam_p" + nm.sep +
+        "__salam_q)\n"
+    if g_lo_ssr:
+        t += "    __salam_np := " + nm.pkg + "." + nm.norm_f + "(__salam_p)\n"
+        t += "    if __salam_p != __salam_u:\n        salamWsDrop(__salam_p)\n    end\n"
+        t += "    __salam_p = __salam_np\n"
+    else:
+        t += "    __salam_p = " + nm.pkg + "." + nm.norm_f + "(__salam_p)\n"
+    end
+    t += "    " + r + " = " + rt + " { " + nm.path + " = __salam_p" + nm.sep + nm.query +
+        " = __salam_q" + nm.sep + nm.pattern + " = " + r + "." + nm.pattern + " }\n"
+    t += "    __salam_pat := __salam_route_pick(__salam_p)\n"
+    mut shown := "__salam_p"
+    if g_lo_routes_slash:
+        shown = "__salam_sp"
+        t += "    __salam_sp := " + nm.pkg + "." + nm.slash_f + "(__salam_p)\n"
+    end
+    t += "    __salam_out = __salam_q." + nm.len + "() > 0 ? " + shown + " + \"?\" + __salam_q : " +
+        shown + "\n"
+    if g_lo_routes_slash and g_lo_ssr:
+        t += "    if __salam_q." + nm.len + "() > 0:\n        salamWsDrop(__salam_sp)\n    end\n"
+    end
+    t += "    ret " + rt + " { " + nm.path + " = __salam_p" + nm.sep + nm.query + " = __salam_q" +
+        nm.sep + nm.pattern + " = __salam_pat }\n"
+    t += "end\n\n"
+    t += "func __salam_route_url(): " + s + ":\n"
+    t += "    ret " + r + "." + nm.query + "." + nm.len + "() > 0 ? " + r + "." + nm.path +
+        " + \"?\" + " + r + "." + nm.query + " : " + r + "." + nm.path + "\n"
+    t += "end\n\n"
+    t += "func __salam_route_set(__salam_u: " + s + ", __salam_how: " + i + "):\n"
+    t += "    mut __salam_url := \"\"\n"
+    t += "    __salam_next := __salam_route_make(__salam_u" + nm.sep + "__salam_url)\n"
+    t += "    " + r + " = __salam_next\n"
+    if g_lo_routes_web:
+        if g_lo_rt_fresh:
+            t += "    salamRoutePage(" + r + "." + nm.pattern + nm.sep + r + "." + nm.path + ")\n"
+        end
+        t += "    if __salam_how < 2:\n"
+        t += "        salamRouteWrite(__salam_url" + nm.sep + "__salam_how)\n"
+        t += "    else __salam_url != __salam_u:\n"
+        t += "        salamRouteWrite(__salam_url" + nm.sep + "1)\n"
+        t += "    end\n"
+        t += "    salamRouteTitle(__salam_route_title(" + r + "." + nm.pattern + nm.sep + r + "." +
+            nm.path + "))\n"
+        if g_lo_ssr:
+            if g_lo_routes_slash:
+                t += "    salamWsDrop(__salam_url)\n"
+            else:
+                t += "    if __salam_next." + nm.query + "." + nm.len + "() > 0:\n"
+                t += "        salamWsDrop(__salam_url)\n    end\n"
+            end
+        end
+    else:
+        t += "    if __salam_how == 0:\n"
+        t += "        " + nm.pkg + "." + nm.push_f + "(__salam_hist" + nm.sep + "__salam_url)\n"
+        t += "    else:\n"
+        t += "        " + nm.pkg + "." + nm.replace_f + "(__salam_hist" + nm.sep + "__salam_url)\n"
+        t += "    end\n"
+    end
+    t += "end\n\n"
+    t += "func __salam_route_check():\n"
+    t += "    __salam_pat := __salam_route_pick(" + r + "." + nm.path + ")\n"
+    t += "    if __salam_pat != " + r + "." + nm.pattern + ":\n"
+    t += "        " + r + " = " + rt + " { " + nm.path + " = " + r + "." + nm.path + nm.sep +
+        nm.query + " = " + r + "." + nm.query + nm.sep + nm.pattern + " = __salam_pat }\n"
+    if g_lo_routes_web:
+        t += "        salamRouteTitle(__salam_route_title(__salam_pat" + nm.sep + r + "." +
+            nm.path + "))\n"
+    end
+    t += "    end\n"
+    t += "end\n\n"
+    t += "func " + nm.go + "(__salam_u: " + s + "):\n"
+    t += "    __salam_route_set(" + nm.pkg + "." + nm.resolve_f + "(__salam_route_url()" + nm.sep +
+        "__salam_u)" + nm.sep + "0)\n"
+    t += "end\n\n"
+    t += "func " + nm.replace + "(__salam_u: " + s + "):\n"
+    t += "    __salam_route_set(" + nm.pkg + "." + nm.resolve_f + "(__salam_route_url()" + nm.sep +
+        "__salam_u)" + nm.sep + "1)\n"
+    t += "end\n\n"
+    if g_lo_routes_web:
+        t += "func " + nm.back + "():\n    salamRouteMove(-1)\nend\n\n"
+        t += "func " + nm.forward + "():\n    salamRouteMove(1)\nend\n\n"
+    else:
+        t += "func " + nm.back + "():\n"
+        t += "    if " + nm.pkg + "." + nm.back_f + "(__salam_hist):\n"
+        t += "        __salam_route_set(" + nm.pkg + "." + nm.current_f + "(__salam_hist)" +
+            nm.sep + "2)\n"
+        t += "    end\nend\n\n"
+        t += "func " + nm.forward + "():\n"
+        t += "    if " + nm.pkg + "." + nm.forward_f + "(__salam_hist):\n"
+        t += "        __salam_route_set(" + nm.pkg + "." + nm.current_f + "(__salam_hist)" +
+            nm.sep + "2)\n"
+        t += "    end\nend\n\n"
+    end
+    if g_lo_routes_slash:
+        t += "func __salam_route_href(__salam_h: " + s + "): " + s + ":\n"
+        t += "    ret " + lo_rt_keep(nm.pkg + "." + nm.slash_f + "(__salam_h)") + "\n"
+        t += "end\n\n"
+    end
+    t += "func " + nm.route_param + "(__salam_n: " + s + "): " + s + ":\n"
+    t += "    __salam_pt := " + r + "." + nm.pattern + "\n"
+    t += "    __salam_pp := " + r + "." + nm.path + "\n"
+    t += "    ret " + lo_rt_keep(
+        nm.pkg + "." + nm.param_f + "(__salam_pt" + nm.sep + "__salam_pp" + nm.sep + "__salam_n)"
+    ) + "\n"
+    t += "end\n\n"
+    t += "func " + nm.route_query + "(__salam_n: " + s + "): " + s + ":\n"
+    t += "    __salam_pq := " + r + "." + nm.query + "\n"
+    t += "    ret " + lo_rt_keep(
+        nm.pkg + "." + nm.query_f + "(__salam_pq" + nm.sep + "__salam_n)"
+    ) + "\n"
+    t += "end\n\n"
+    if g_lo_ssr:
+        t += "func __salam_route_pattern(): " + s + ":\n"
+        t += "    ret " + r + "." + nm.pattern + "\n"
+        t += "end\n\n"
+        t += "func __salam_route_free():\n"
+        t += "    salamWsDrop(" + r + "." + nm.path + ")\n"
+        t += "    salamWsDrop(" + r + "." + nm.query + ")\n"
+        t += "    " + r + " = " + rt + " { " + nm.path + " = \"/\"" + nm.sep + nm.query +
+            " = \"\"" + nm.sep + nm.pattern + " = " + r + "." + nm.pattern + " }\n"
+        t += "    __salam_route_own = false\n"
+        t += "end\n\n"
+    end
+    t += "func __salam_route_keep():\n"
+    t += "    " + nm.go + "(\"/\")\n"
+    t += "    " + nm.replace + "(\"/\")\n"
+    t += "    " + nm.back + "()\n"
+    t += "    " + nm.forward + "()\n"
+    t += "    __salam_k1 := " + nm.route_param + "(\"\")\n"
+    t += "    __salam_k2 := " + nm.route_query + "(\"\")\n"
+    t += "end\n\n"
+    ret t
+end
+
+func lo_rt_header_source(nm: LoRouteNames, need_import: bool, home: str): str:
+    s := nm.t_str
+    i := nm.t_int
+    mut t := ""
+    if need_import:
+        t += "import " + nm.pkg + "\n\n"
+    end
+    if g_lo_routes_web:
+        if not g_lo_ssr:
+            t += "extern:\n"
+            t += "    func salamRouteWrite(__salam_u: " + s + nm.sep + "__salam_how: " + i + ")\n"
+            t += "    func salamRouteMove(__salam_d: " + i + ")\n"
+            t += "    func salamRouteTitle(__salam_t: " + s + ")\n"
+            if g_lo_rt_fresh:
+                t += "    func salamRoutePage(__salam_t: " + s + nm.sep + "__salam_u: " + s + ")\n"
+            end
+            t += "end\n\n"
+        end
+        t += "mut " + nm.route + " := " + nm.pkg + "." + nm.route_t + " { " + nm.path + " = \"/\"" +
+            nm.sep + nm.pattern + " = " + lo_rt_quote(home) + " }\n"
+        if g_lo_ssr:
+            t += "mut __salam_route_own := false\n"
+        end
+    else:
+        t += "mut " + nm.route + " := " + nm.pkg + "." + nm.route_t + " { " + nm.path + " = \"/\"" +
+            nm.sep + nm.pattern + " = " + lo_rt_quote(home) + " }\n"
+        t += "mut __salam_hist := " + nm.pkg + "." + nm.new_hist_f + "(\"/\")\n"
+    end
+    ret t + "\n"
+end
+
+func lo_rt_order(a &: at.Ast, prog: int, mine: Vector<int>):
+    mut my_imports := Vector {} as Vector<int>
+    defer my_imports.Free()
+    mut my_externs := Vector {} as Vector<int>
+    defer my_externs.Free()
+    mut vars := Vector {} as Vector<int>
+    defer vars.Free()
+    mut tail := Vector {} as Vector<int>
+    defer tail.Free()
+    each id in mine:
+        kd := at.KindOf(a, id)
+        if kd == at.AST_IMPORT:
+            my_imports.Push(id)
+        else kd == at.AST_FUNC_DEF and at.Get(a, id).is_extern:
+            my_externs.Push(id)
+        else kd == at.AST_VAR_DECL:
+            vars.Push(id)
+        else:
+            tail.Push(id)
+        end
+    end
+    mut front := Vector {} as Vector<int>
+    defer front.Free()
+    mut consts := Vector {} as Vector<int>
+    defer consts.Free()
+    mut rest := Vector {} as Vector<int>
+    defer rest.Free()
+    repeat at.ChildCount(a, prog) in i:
+        id := at.Child(a, prog, i)
+        mut is_mine := false
+        each m in mine:
+            if m == id:
+                is_mine = true
+            end
+        end
+        if is_mine:
+            continue
+        end
+        kd := at.KindOf(a, id)
+        if kd == at.AST_IMPORT or kd == at.AST_LINK or
+            (kd == at.AST_FUNC_DEF and at.Get(a, id).is_extern):
+            front.Push(id)
+        else kd == at.AST_CONST_DECL:
+            consts.Push(id)
+        else:
+            rest.Push(id)
+        end
+    end
+    mut order := Vector {} as Vector<int>
+    defer order.Free()
+    each id in my_imports:
+        order.Push(id)
+    end
+    each id in front:
+        order.Push(id)
+    end
+    each id in my_externs:
+        order.Push(id)
+    end
+    each id in consts:
+        order.Push(id)
+    end
+    each id in vars:
+        order.Push(id)
+    end
+    each id in rest:
+        order.Push(id)
+    end
+    each id in tail:
+        if at.KindOf(a, id) != at.AST_FUNC_DEF:
+            order.Push(id)
+        end
+    end
+    mut first_fn := true
+    each id in tail:
+        if at.KindOf(a, id) == at.AST_FUNC_DEF:
+            if first_fn:
+                mut fd := at.Get(a, id)
+                fd.file_boundary = true
+                at.Put(a, id, fd)
+                first_fn = false
+            end
+            order.Push(id)
+        end
+    end
+    mut pn := at.Get(a, prog)
+    pn.list = Vector {} as Vector<int>
+    each id in order:
+        pn.list.Push(id)
+    end
+    at.Put(a, prog, pn)
+end
+
+func lo_rt_imports_nav(a &: at.Ast, prog: int, nm: LoRouteNames): bool:
+    repeat at.ChildCount(a, prog) in i:
+        d := at.Get(a, at.Child(a, prog, i))
+        if d.kind == at.AST_IMPORT and (str.Equals(
+            d.name, nm.pkg
+        ) or str.Equals(d.name, "nav") or str.Equals(
+            d.name, "ناوبری"
+        )):
+            ret true
+        end
+    end
+    ret false
+end
+
+func lo_rt_setting(log: lg.Logger, a &: at.Ast, prog: int, c: int): int:
+    cn := at.Get(a, c)
+    v := lo_rt_lit(a, cn.a)
+    if str.Equals(cn.name, "mode"):
+        if str.Equals(v, "hash") or str.Equals(v, "هش"):
+            g_lo_routes_hash = true
+        else str.Equals(v, "history") or str.Equals(v, "تاریخچه"):
+            g_lo_routes_hash = false
+        else:
+            lo_rt_error(
+                log,
+                a,
+                c,
+                i18.Tr(
+                    "write mode = history (clean paths, needs a server fallback) or mode = hash (#/path, works on any static host)"
+                ),
+                i18.Tr("E264: unknown routes setting value")
+            )
+            ret 1
+        end
+    else str.Equals(cn.name, "base"):
+        if cn.a == 0 or at.Get(a, cn.a).kind != at.AST_LITERAL or
+            at.Get(a, cn.a).value_kind != tok.TV_STRING:
+            lo_rt_error(
+                log,
+                a,
+                c,
+                i18.Tr("write base = \"/app\" with a text value"),
+                i18.Tr("E264: unknown routes setting value")
+            )
+            ret 1
+        end
+        g_lo_routes_base = nav.Normalize(v)
+        if str.Equals(g_lo_routes_base, "/"):
+            g_lo_routes_base = ""
+        end
+    else str.Equals(cn.name, "slash"):
+        mut slashed := false
+        if not lo_rt_const_bool(a, prog, cn.a, slashed, 0):
+            lo_rt_error(
+                log,
+                a,
+                c,
+                i18.Tr("write trailing slash = true or trailing slash = false"),
+                i18.Tr("E264: unknown routes setting value")
+            )
+            ret 1
+        end
+        g_lo_routes_slash = slashed
+    else:
+        lo_rt_error(
+            log,
+            a,
+            c,
+            i18.Tr("the page block takes mode, base and trailing slash"),
+            co.Format1(i18.Tr("E264: unknown routes setting '%s'"), co.ArgStr(cn.name))
+        )
+        ret 1
+    end
+    ret 0
+end
+
+func lo_rt_pattern_ok(log: lg.Logger, a &: at.Ast, c: int, pattern: str): int:
+    if str.Equals(pattern, "*"):
+        ret 0
+    end
+    if not str.StartsWith(pattern, "/"):
+        lo_rt_error(
+            log,
+            a,
+            c,
+            i18.Tr(
+                "a route pattern starts with /, as in \"/users/:id\", or is \"*\" for every other path"
+            ),
+            co.Format1(i18.Tr("E266: route pattern '%s' does not start with /"), co.ArgStr(pattern))
+        )
+        ret 1
+    end
+    if lo_rt_unnamed_param(nav.Normalize(pattern)):
+        lo_rt_error(
+            log,
+            a,
+            c,
+            i18.Tr("name every parameter, as in /users/:id or /users/:id?"),
+            co.Format1(
+                i18.Tr("E266: route pattern '%s' has a parameter with no name"),
+                co.ArgStr(nav.Normalize(pattern))
+            )
+        )
+        ret 1
+    end
+    ret 0
+end
+
+func lo_rt_check_comp(log: lg.Logger, a &: at.Ast, c: int, r: LoRoute, cdef: int): int:
+    mut errs := 0
+    if cdef == 0:
+        ret 0
+    end
+    names := lo_rt_pattern_params(r.pattern)
+    opts := lo_rt_optional_names(r.pattern)
+    mut defaults := 0
+    repeat at.ChildCount(a, cdef) in pi:
+        pid := at.Child(a, cdef, pi)
+        pn := at.Get(a, pid)
+        if pn.kind != at.AST_PARAM:
+            continue
+        end
+        tn := pn.ty != 0 ? at.Get(a, pn.ty).name : ""
+        if pn.a != 0 and lo_rt_has(opts, pn.name):
+            defaults++
+            if defaults == 4:
+                lo_rt_error(
+                    log,
+                    a,
+                    c,
+                    i18.Tr(
+                        "give a default value to at most three of the optional parameters; the others get an empty text or 0 when their segment is missing"
+                    ),
+                    co.Format1(i18.Tr("E263: route '%s' has more than three optional parameters with default values"), co.ArgStr(r.pattern))
+                )
+                errs++
+            end
+        end
+        if lo_rt_has(names, pn.name):
+            if tn.Len() > 0 and not lo_rt_is_int_type(tn) and not lo_rt_is_str_type(tn):
+                lo_rt_error(
+                    log,
+                    a,
+                    c,
+                    i18.Tr("route parameters fill str and int component parameters"),
+                    co.Format2(
+                        i18.Tr(
+                            "E267: parameter '%s' of component '%s' must be str or int to come from the path"
+                        ),
+                        co.ArgStr(pn.name),
+                        co.ArgStr(r.comp)
+                    )
+                )
+                errs++
+            end
+        else pn.a == 0:
+            lo_rt_error(
+                log,
+                a,
+                c,
+                co.Format1(
+                    i18.Tr("add :%s to the pattern, or give the parameter a default value"),
+                    co.ArgStr(pn.name)
+                ),
+                co.Format3(
+                    i18.Tr(
+                        "E267: component '%s' needs parameter '%s', but route '%s' does not provide it"
+                    ),
+                    co.ArgStr(r.comp),
+                    co.ArgStr(pn.name),
+                    co.ArgStr(r.pattern)
+                )
+            )
+            errs++
+        end
+    end
+    ret errs
+end
+
+func lo_rt_insert(routes &: Vector<LoRoute>, r: LoRoute):
+    mut placed := false
+    mut sorted := Vector {} as Vector<LoRoute>
+    each prev in routes:
+        if not placed and r.rank > prev.rank:
+            sorted.Push(r)
+            placed = true
+        end
+        sorted.Push(prev)
+    end
+    if not placed:
+        sorted.Push(r)
+    end
+    routes = sorted
+end
+
+func lo_rt_const_in(a &: at.Ast, prog: int, name: str): int:
+    if prog == 0:
+        ret 0
+    end
+    repeat at.ChildCount(a, prog) in i:
+        d := at.Get(a, at.Child(a, prog, i))
+        if d.kind == at.AST_CONST_DECL and str.Equals(d.name, name):
+            ret d.a
+        end
+    end
+    ret 0
+end
+
+func lo_rt_const_bool(a &: at.Ast, prog: int, nid: int, v &: bool, depth: int): bool:
+    if nid == 0 or depth > 8:
+        ret false
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_LITERAL and n.value_kind == tok.TV_BOOL:
+        v = n.value_bool
+        ret true
+    end
+    if n.kind == at.AST_UNARY and n.op == tok.TK_NOT:
+        mut inner := false
+        if lo_rt_const_bool(a, prog, n.a, inner, depth + 1):
+            v = not inner
+            ret true
+        end
+        ret false
+    end
+    if n.kind == at.AST_BINARY and (n.op == tok.TK_AND or n.op == tok.TK_OR):
+        mut l := false
+        mut r := false
+        if lo_rt_const_bool(
+            a, prog, n.a, l, depth + 1
+        ) and lo_rt_const_bool(a, prog, n.b, r, depth + 1):
+            v = n.op == tok.TK_AND ? (l and r) : (l or r)
+            ret true
+        end
+        ret false
+    end
+    if n.kind == at.AST_IDENTIFIER:
+        mut init := lo_rt_const_in(a, prog, n.name)
+        if init == 0:
+            each fp in g_lo_pg_prog:
+                if init == 0:
+                    init = lo_rt_const_in(a, fp, n.name)
+                end
+            end
+        end
+        ret lo_rt_const_bool(a, prog, init, v, depth + 1)
+    end
+    ret false
+end
+
+func lo_rt_fold_guards(a &: at.Ast, prog: int, routes &: Vector<LoRoute>, exprs: Vector<int>):
+    mut kept := Vector {} as Vector<LoRoute>
+    each r in routes:
+        mut gs := Vector {} as Vector<int>
+        mut off := false
+        each gi in r.gs:
+            mut v := false
+            if lo_rt_const_bool(a, prog, exprs.Get(gi), v, 0):
+                if not v:
+                    off = true
+                end
+            else:
+                gs.Push(gi)
+            end
+        end
+        if off:
+            gs.Free()
+            continue
+        end
+        mut nr := r
+        nr.gs = gs
+        kept.Push(nr)
+    end
+    routes = kept
+end
+
+func lo_rt_pre_ints_ok(a &: at.Ast, prog: int, r: LoRoute, path: str): bool:
+    cdef := lo_rt_find_comp(a, prog, r.comp)
+    if cdef == 0:
+        ret true
+    end
+    names := lo_rt_pattern_params(r.pattern)
+    opt := lo_rt_optional_names(r.pattern)
+    repeat at.ChildCount(a, cdef) in pi:
+        pn := at.Get(a, at.Child(a, cdef, pi))
+        if pn.kind == at.AST_PARAM and pn.ty != 0 and lo_rt_has(
+            names, pn.name
+        ) and lo_rt_is_int_type(
+            at.Get(a, pn.ty).name
+        ):
+            v := nav.Param(r.pattern, path, pn.name)
+            if not nav.IsInt(v) and not (v.Len() == 0 and lo_rt_has(opt, pn.name)):
+                ret false
+            end
+        end
+    end
+    ret true
+end
+
+func lo_rt_head_runtime(): str:
+    ret `var __salam_head_titled = false;
+function __salam_head_restore(el) {
+    var old = el.getAttribute("data-salam-default");
+    if (old === null) {
+        el.parentNode.removeChild(el);
+        return;
+    }
+    el.setAttribute(el.tagName === "LINK" ? "href" : "content", old);
+    el.removeAttribute("data-salam-default");
+    el.removeAttribute("data-salam-head");
+}
+function __salam_head_apply() {
+    if (typeof document === "undefined" || !document.head || !document.body) {
+        return;
+    }
+    var want = {}, other = [], title = "", i, el;
+    var marks = document.body.querySelectorAll("[data-salam-meta]");
+    for (i = 0; i < marks.length; i++) {
+        var kind = marks[i].getAttribute("data-salam-meta"), value = marks[i].getAttribute("data-salam-text") || "";
+        if (!value || kind === "status") {
+            continue;
+        }
+        if (kind === "title") {
+            title = value;
+        } else if (kind === "alt") {
+            other.push(value.trim());
+        } else {
+            want[kind] = value;
+        }
+    }
+    if (title) {
+        document.title = title;
+        __salam_head_titled = true;
+    } else if (__salam_head_titled) {
+        __salam_head_titled = false;
+        if (__salam_rt_title_now !== null) {
+            document.title = __salam_rt_title_now;
+        }
+    }
+    var old = document.head.querySelectorAll("[data-salam-head]");
+    for (i = 0; i < old.length; i++) {
+        var key = old[i].getAttribute("data-salam-head");
+        if (key === "alt") {
+            old[i].parentNode.removeChild(old[i]);
+        } else if (!Object.prototype.hasOwnProperty.call(want, key)) {
+            __salam_head_restore(old[i]);
+        }
+    }
+    Object.keys(want).forEach(function (kind) {
+        var type = kind.slice(0, 4), name = kind.slice(5), tag = type === "link" ? "link" : "meta";
+        var by = type === "link" ? "rel" : type === "prop" ? "property" : "name";
+        var attr = type === "link" ? "href" : "content";
+        var found = document.head.querySelector(tag + "[" + by + "=\"" + name + "\"]");
+        if (!found) {
+            found = document.createElement(tag);
+            found.setAttribute(by, name);
+            document.head.appendChild(found);
+        } else if (!found.hasAttribute("data-salam-head")) {
+            found.setAttribute("data-salam-default", found.getAttribute(attr) || "");
+        }
+        found.setAttribute("data-salam-head", kind);
+        if (found.getAttribute(attr) !== want[kind]) {
+            found.setAttribute(attr, want[kind]);
+        }
+    });
+    other.forEach(function (pair) {
+        var space = pair.indexOf(" ");
+        if (space < 0) {
+            return;
+        }
+        el = document.createElement("link");
+        el.setAttribute("rel", "alternate");
+        el.setAttribute("hreflang", pair.slice(0, space));
+        el.setAttribute("href", pair.slice(space + 1).trim());
+        el.setAttribute("data-salam-head", "alt");
+        document.head.appendChild(el);
+    });
+}
+if (typeof window !== "undefined") {
+    setTimeout(__salam_head_apply, 0);
+}
+`
+end
+
+func lo_rt_fresh_runtime(): str:
+    if not g_lo_rt_fresh:
+        ret ""
+    end
+    mut ids := ""
+    each id in g_lo_rt_regions:
+        if ids.Len() > 0:
+            ids += ", "
+        end
+        ids += co.I64Toa(id as i64)
+    end
+    ret "var __salam_rt_pages = [" + ids + "], __salam_rt_page = null;\n" + `function salamRoutePage(pattern, path) {
+    var was = __salam_rt_page;
+    __salam_rt_page = [pattern, path];
+    if (!was || was[0] !== pattern || was[1] === path || typeof __salam_find !== "function") {
+        return;
+    }
+    __salam_rt_pages.forEach(function (i) {
+        var s = __salam_find(i), e = s ? __salam_end(s) : null;
+        if (!e) {
+            return;
+        }
+        while (s.nextSibling && s.nextSibling !== e) {
+            __salam_cleanup(s.nextSibling);
+            s.parentNode.removeChild(s.nextSibling);
+        }
+        __salam_release(String(i));
+        delete __salam_rf[i];
+        delete __salam_ready[i];
+        salamWsTouch(i);
+    });
+}
+`
+end
+
+pub func RoutesActive(): bool:
+    ret g_lo_routes_on and g_lo_routes_web
+end
+
+pub func RoutesHash(): bool:
+    ret g_lo_routes_hash
+end
+
+pub func RoutesBase(): str:
+    ret g_lo_routes_base
+end
+
+pub func RoutesHomeStatic(): bool:
+    ret g_lo_routes_home_static
+end
+
+pub func RoutesStatic(): Vector<str>:
+    ret g_lo_routes_static
+end
+
+pub func RoutesStaticPattern(i: int): str:
+    if i < 0 or i >= g_lo_routes_static_pattern.Len():
+        ret ""
+    end
+    ret g_lo_routes_static_pattern.Get(i)
+end
+
+pub func RoutesStaticTitle(i: int): str:
+    if i < 0 or i >= g_lo_routes_static_title.Len():
+        ret ""
+    end
+    ret g_lo_routes_static_title.Get(i)
+end
+
+pub func LowerRoutesIn(log: lg.Logger, a &: at.Ast, prog: int): int:
+    mut outlets := 0
+    mut errs := 0
+    repeat at.ChildCount(a, prog) in j:
+        lo_rt_walk(log, a, at.Child(a, prog, j), outlets, errs)
+        lo_rt_page_walk(log, a, at.Child(a, prog, j), errs)
+        lo_rt_guard_walk(log, a, at.Child(a, prog, j), errs)
+    end
+    ret errs
+end
+
+pub func LowerRoutes(
+    log: lg.Logger,
+    pack: lp.Langpack,
+    ct: cc.Table,
+    a &: at.Ast,
+    prog: int,
+    web: bool,
+    base_dir: str
+): int:
+    g_lo_routes_on = false
+    g_lo_rt_fresh = false
+    g_lo_rt_fresh_key = 0
+    g_lo_rt_regions.Clear()
+    g_lo_routes_head = false
+    g_lo_routes_hash = false
+    g_lo_routes_base = ""
+    g_lo_routes_slash = false
+    g_lo_routes_web = web
+    g_lo_routes_home_static = false
+    g_lo_routes_static.Clear()
+    g_lo_routes_static_title.Clear()
+    g_lo_routes_static_pattern.Clear()
+    g_lo_rt_file = ""
+    g_lo_pg_path.Clear()
+    g_lo_pg_prog.Clear()
+    lo_hp_reset(a, prog)
+    sm.LayoutSetKnownComponents(Vector {} as Vector<str>)
+    mut errs := 0
+    lb := lo_pg_page(a, prog)
+    pdir := lb != 0 ? lo_pg_dir(base_dir) : ""
+    nm := lo_rt_names(pack)
+    mut routes := Vector {} as Vector<LoRoute>
+    mut exprs := Vector {} as Vector<int>
+    mut anchor := 0
+    if pdir.Len() > 0:
+        g_lo_routes_on = true
+        anchor = lb
+        errs += lo_pg_collect(log, pack, ct, a, lb, base_dir, pdir, routes, exprs)
+        errs += lo_pg_page_settings(log, a, prog, lb)
+        mut known := Vector {} as Vector<str>
+        defer known.Free()
+        each fp in g_lo_pg_prog:
+            repeat at.ChildCount(a, fp) in j:
+                kc := at.Get(a, at.Child(a, fp, j))
+                if kc.kind == at.AST_LAYOUT_COMPONENT and kc.is_pub:
+                    known.Push(kc.name)
+                end
+            end
+        end
+        sm.LayoutSetKnownComponents(known)
+    end
+    mut outlets := 0
+    repeat at.ChildCount(a, prog) in j:
+        lo_rt_walk(log, a, at.Child(a, prog, j), outlets, errs)
+        lo_rt_page_walk(log, a, at.Child(a, prog, j), errs)
+        lo_rt_guard_walk(log, a, at.Child(a, prog, j), errs)
+    end
+    each ex in exprs:
+        lo_rt_page_walk(log, a, ex, errs)
+    end
+    each fp in g_lo_pg_prog:
+        repeat at.ChildCount(a, fp) in j:
+            lo_rt_walk(log, a, at.Child(a, fp, j), outlets, errs)
+            lo_rt_page_walk(log, a, at.Child(a, fp, j), errs)
+            lo_rt_guard_walk(log, a, at.Child(a, fp, j), errs)
+        end
+    end
+    if not g_lo_routes_on or errs > 0:
+        ret errs
+    end
+    lo_hp_attach(a, prog)
+    lo_rt_fold_guards(a, prog, routes, exprs)
+    each r in routes:
+        if r.gs.Len() == 0 and not str.Equals(r.pattern, "/") and str.IndexFrom(
+            r.pattern, ":", 0
+        ) < 0 and str.IndexFrom(r.pattern, "*", 0) < 0:
+            g_lo_routes_static.Push(r.pattern)
+            g_lo_routes_static_title.Push(r.title >= 0 ? lo_rt_lit(a, exprs.Get(r.title)) : "")
+            g_lo_routes_static_pattern.Push(r.pattern)
+        end
+        if r.pre.Len() > 0:
+            g_lo_rt_file = r.file
+        end
+        if r.pre.Len() > 0 and r.gs.Len() > 0:
+            lo_rt_error(
+                log,
+                a,
+                r.pre_node,
+                i18.Tr("remove prerender; the server or the browser draws a guarded page"),
+                i18.Tr("E269: a page with page.Guard cannot be pre-rendered")
+            )
+            errs++
+            continue
+        end
+        each pp in r.pre:
+            np := nav.Normalize(pp)
+            if not str.StartsWith(pp, "/") or not nav.Match(r.pattern, np) or not lo_rt_pre_ints_ok(
+                a, prog, r, np
+            ):
+                lo_rt_error(
+                    log,
+                    a,
+                    r.pre_node,
+                    i18.Tr("list paths this page's route matches, such as /user/1"),
+                    co.Format2(
+                        i18.Tr("E269: '%s' does not match the route '%s'"),
+                        co.ArgStr(pp),
+                        co.ArgStr(r.pattern)
+                    )
+                )
+                errs++
+                continue
+            end
+            if np.Len() > 1 and not lo_rt_has(g_lo_routes_static, np):
+                g_lo_routes_static.Push(np)
+                g_lo_routes_static_title.Push("")
+                g_lo_routes_static_pattern.Push(r.pattern)
+            end
+        end
+    end
+    g_lo_rt_file = ""
+    if errs > 0:
+        ret errs
+    end
+    mut home := ""
+    each r in routes:
+        if home.Len() == 0 and r.gs.Len() == 0 and nav.Match(r.pattern, "/"):
+            home = r.pattern
+        end
+    end
+    g_lo_routes_home_static = str.Equals(home, "/")
+    fresh := lo_rt_fresh_pages(routes)
+    g_lo_rt_fresh = fresh.Len() > 0
+    mut text := lo_rt_header_source(nm, not lo_rt_imports_nav(a, prog, nm), home)
+    text += lo_rt_pick_source(nm, routes, a, prog, exprs)
+    text += lo_rt_title_source(nm, routes, a, prog, exprs)
+    text += lo_rt_glue_source(nm)
+    text += lo_rt_outlet_source(nm, routes, a, prog, exprs)
+    if nm.fa:
+        text = ln_to_fa(text, pack)
+    end
+    if str.Len(os.Env("SALAM_ROUTES_DUMP")) > 0:
+        io.EPrintln(text)
+    end
+    base := at.Count(a)
+    sp := ln_parse(log, a, text, "<salam-routes>", pack)
+    if sp == 0:
+        lo_rt_error(
+            log,
+            a,
+            anchor,
+            i18.Tr("this is a compiler bug; please report it with the pages folder"),
+            i18.Tr("E264: the pages folder could not be lowered")
+        )
+        ret errs + 1
+    end
+    mut mine := Vector {} as Vector<int>
+    defer mine.Free()
+    repeat at.ChildCount(a, sp) in k:
+        cid := at.Child(a, sp, k)
+        lo_span_tree(a, cid, anchor, base)
+        _s := lo_rt_subst(a, cid, exprs)
+        if at.KindOf(a, cid) == at.AST_LAYOUT_COMPONENT:
+            lo_rt_mark_fresh(a, at.Get(a, cid).a, fresh)
+        end
+        at.AddChild(a, prog, cid)
+        mine.Push(cid)
+    end
+    lo_rt_order(a, prog, mine)
+    if g_lo_rt_fresh:
+        g_lo_rt_fresh_key = lo_rt_path_expr(a, nm, anchor)
+    end
+    ret errs
+end
+
+pub func RouteRuntime(set_fn: str, check_fn: str): str:
+    mut b := g_lo_routes_base
+    if str.EndsWith(b, "/"):
+        b = str.Substr(b, 0, b.Len() - 1)
+    end
+    hash := g_lo_routes_hash ? "true" : "false"
+    slash := g_lo_routes_slash and not g_lo_routes_hash ? "true" : "false"
+    quoted := str.Replace(lo_rt_quote(b), "<", "\\u003c")
+    mut t := "var __salam_rt_hash = " + hash + ", __salam_rt_base = " + quoted +
+        ", __salam_rt_slash = " + slash + ", __salam_rt_last = null;\n"
+    t += lo_rt_fresh_runtime()
+    t += `function __salam_rt_dec(s) {
+    return String(s).split(/(%(?:2[fF]|25|26|3[dD]|23|3[fF]|2[bB]))/).map(function (part, i) {
+        if (i % 2) {
+            return part.toUpperCase();
+        }
+        try {
+            return decodeURIComponent(part);
+        } catch (x) {
+            return part;
+        }
+    }).join("");
+}
+function __salam_rt_app(pathname, search, hash) {
+    if (__salam_rt_hash) {
+        return hash.length > 1 && hash.charAt(1) === "/" ? hash.slice(1) : "/";
+    }
+    var p = __salam_rt_dec(pathname), b = __salam_rt_base;
+    if (b) {
+        if (p === b) {
+            p = "/";
+        } else if (p.indexOf(b + "/") === 0) {
+            p = p.slice(b.length);
+        } else {
+            return null;
+        }
+    }
+    return p + search;
+}
+function __salam_rt_here() {
+    return __salam_rt_dec(__salam_rt_app(location.pathname, location.search, location.hash) || "/");
+}
+function salamRouteWrite(u, how) {
+    var url = __salam_rt_hash ? "#" + u : __salam_rt_base + u;
+    __salam_rt_last = u;
+    try {
+        if (how === 0) {
+            history.replaceState({ salam: 1, x: window.scrollX, y: window.scrollY }, "");
+            history.pushState({ salam: 1 }, "", url);
+            window.scrollTo(0, 0);
+        } else {
+            history.replaceState(history.state, "", url);
+        }
+    } catch (x) {
+        try {
+            if (how === 0) {
+                location.assign(url);
+            } else {
+                location.replace(url);
+            }
+        } catch (x2) {
+            __salam_rt_last = null;
+        }
+    }
+}
+function salamRouteMove(d) {
+    history.go(d);
+}
+var __salam_rt_title0 = null, __salam_rt_title_now = null;
+function salamRouteTitle(t) {
+    if (typeof document === "undefined") {
+        return;
+    }
+    if (__salam_rt_title0 === null) {
+        var kept = document.querySelector ? document.querySelector("meta[name=\"salam-title\"]") : null;
+        __salam_rt_title0 = kept ? kept.getAttribute("content") : document.title;
+    }
+    __salam_rt_title_now = t ? t : __salam_rt_title0;
+    document.title = __salam_rt_title_now;
+}
+function __salam_rt_arrive(e) {
+    var u = __salam_rt_here();
+    var st = e && e.state;
+    if (st && typeof st.x === "number") {
+        setTimeout(function () {
+            window.scrollTo(st.x, st.y);
+        }, 0);
+    }
+    if (u === __salam_rt_last) {
+        return;
+    }
+    __salam_rt_last = u;
+    SETFN(u, 2);
+}
+function __salam_rt_doc(u) {
+    return !__salam_rt_hash || (u.pathname === location.pathname && u.search === location.search);
+}
+function __salam_rt_bare(p) {
+    var q = p.indexOf("?");
+    if (q >= 0) {
+        p = p.slice(0, q);
+    }
+    return __salam_rt_slash && p.length > 1 && p.charAt(p.length - 1) === "/" ? p.slice(0, -1) : p;
+}
+function __salam_rt_mark() {
+    var cur = __salam_rt_bare(__salam_rt_here());
+    var links = document.querySelectorAll("a[href]");
+    for (var i = 0; i < links.length; i++) {
+        var a = links[i], u = null;
+        try {
+            u = new URL(a.getAttribute("href"), location.href);
+        } catch (x) {
+        }
+        var p = u && u.origin === location.origin && __salam_rt_doc(u) ? __salam_rt_app(u.pathname, "", u.hash) : null;
+        if (p !== null && (__salam_rt_hash ? u.hash.length > 1 : !u.hash) && __salam_rt_bare(__salam_rt_dec(p)) === cur) {
+            a.setAttribute("aria-current", "page");
+        } else if (a.getAttribute("aria-current") === "page") {
+            a.removeAttribute("aria-current");
+        }
+    }
+}
+function __salam_after_flush() {
+    CHECKFN();
+    __salam_rt_mark();
+    if (typeof __salam_head_apply === "function") {
+        __salam_head_apply();
+    }
+}
+if (typeof window !== "undefined") {
+    window.addEventListener("popstate", __salam_rt_arrive);
+    if (__salam_rt_hash) {
+        window.addEventListener("hashchange", __salam_rt_arrive);
+    }
+    document.addEventListener("click", function (e) {
+        if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) {
+            return;
+        }
+        var a = e.target && e.target.closest ? e.target.closest("a[href]") : null;
+        if (!a || !a.hasAttribute("data-route") || (a.target && a.target !== "_self") || a.hasAttribute("download") || /\bexternal\b/.test(a.getAttribute("rel") || "")) {
+            return;
+        }
+        var u = null;
+        try {
+            u = new URL(a.getAttribute("href"), location.href);
+        } catch (x) {
+            return;
+        }
+        if (u.origin !== location.origin || !__salam_rt_doc(u)) {
+            return;
+        }
+        if (!__salam_rt_hash && u.pathname === location.pathname && u.search === location.search && u.hash) {
+            return;
+        }
+        if (!__salam_rt_hash && /\.[^\/]+$/.test(u.pathname.slice(u.pathname.lastIndexOf("/") + 1))) {
+            return;
+        }
+        var p = __salam_rt_app(u.pathname, u.search, u.hash);
+        if (p === null || (__salam_rt_hash && !(u.hash.length > 1 && u.hash.charAt(1) === "/"))) {
+            return;
+        }
+        e.preventDefault();
+        p = __salam_rt_dec(p);
+        if (p === __salam_rt_last) {
+            return;
+        }
+        SETFN(p, 0);
+    });
+    __salam_rt_last = __salam_rt_here();
+    SETFN(__salam_rt_last, 2);
+    setTimeout(__salam_rt_mark, 0);
+    setTimeout(function () {
+        document.documentElement.classList.remove("salam-pending");
+    }, 0);
+}
+`
+    if g_lo_routes_head:
+        t += lo_rt_head_runtime()
+    end
+    ret str.Replace(str.Replace(t, "SETFN", set_fn), "CHECKFN", check_fn)
+end

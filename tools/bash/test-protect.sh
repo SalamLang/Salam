@@ -84,6 +84,45 @@ else
     echo "protect: symbols skipped (no nm tool)"
 fi
 
+case "$(uname -s)-$(uname -m)" in
+Linux-x86_64 | Linux-aarch64 | Darwin-arm64 | Darwin-x86_64) native=1 ;;
+*) native=0 ;;
+esac
+echo "== --protect without --cc"
+if [ "$native" = 0 ]; then
+    echo "protect: default backend ok"
+    echo "protect: default backend strings hidden"
+elif "$salam" build secret.salam --protect -o plain --force --no-color >plain.log 2>&1 &&
+    [ "$(./plain 2>&1)" = "$want" ]; then
+    echo "protect: default backend ok"
+    if command -v strings >/dev/null 2>&1 && strings ./plain | grep -F -e "$secret" -e "$message" >/dev/null 2>&1; then
+        echo "protect: default backend leaves a literal readable"
+        exit 1
+    fi
+    if command -v nm >/dev/null 2>&1 && nm ./plain 2>/dev/null | grep -F "secret_message" >/dev/null 2>&1; then
+        echo "protect: default backend keeps symbol names"
+        exit 1
+    fi
+    echo "protect: default backend strings hidden"
+else
+    echo "protect: default backend build or run failed"
+    sed 's/^/  /' plain.log | head -20
+    exit 1
+fi
+
+if [ "$native" = 1 ] && command -v clang >/dev/null 2>&1 && command -v strings >/dev/null 2>&1; then
+    if ! "$salam" build secret.salam --protect --backend=llvm --release -o optimized --force --no-color >opt.log 2>&1 ||
+        [ "$(./optimized 2>&1)" != "$want" ]; then
+        echo "protect: llvm release build or run failed"
+        sed 's/^/  /' opt.log | head -20
+        exit 1
+    fi
+    if strings ./optimized | grep -F -e "$secret" -e "$message" >/dev/null 2>&1; then
+        echo "protect: llvm release build leaves a literal readable"
+        exit 1
+    fi
+fi
+
 echo "== --obfuscate alias"
 if ! "$salam" build secret.salam --obfuscate --cc="$cc" -o flagged --no-color >flag.log 2>&1; then
     echo "protect: --obfuscate build failed"

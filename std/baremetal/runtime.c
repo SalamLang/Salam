@@ -13,6 +13,15 @@
 #include <stddef.h>
 #include <stdarg.h>
 
+#ifdef SALAM_BOARD_ESP32C3
+#  include "boards/esp32c3.h"
+#endif
+
+#if defined(__riscv) && __riscv_xlen == 32 && !defined(__riscv_flen)
+#  include "softfp.c"
+#  include "libm.c"
+#endif
+
 #ifndef SALAM_RT_HEAP_SIZE
 #  define SALAM_RT_HEAP_SIZE (16u * 1024u * 1024u)
 #endif
@@ -37,6 +46,20 @@
 #  define SALAM_RT_ARM64 1
 #else
 #  define SALAM_RT_ARM64 0
+#endif
+
+#if defined(__riscv)
+#  define SALAM_RT_RISCV64 1
+#else
+#  define SALAM_RT_RISCV64 0
+#endif
+
+#ifndef SALAM_RT_UART_BASE
+#  define SALAM_RT_UART_BASE 0x10000000u
+#endif
+
+#ifndef SALAM_RT_TEST_BASE
+#  define SALAM_RT_TEST_BASE 0x100000u
 #endif
 
 static inline void rt_outb(uint16_t port, uint8_t value)
@@ -66,7 +89,7 @@ static void rt_halt_forever(void)
     for (;;) {
 #if SALAM_RT_X86
         __asm__ volatile("cli; hlt");
-#elif SALAM_RT_ARM64
+#elif SALAM_RT_ARM64 || SALAM_RT_RISCV64
         __asm__ volatile("wfi");
 #endif
     }
@@ -105,6 +128,16 @@ static void arm64_serial_putc(char c)
 }
 #endif
 
+#if SALAM_RT_RISCV64
+static void riscv_serial_putc(char c)
+{
+    volatile uint8_t *uart = (volatile uint8_t *)(uintptr_t)SALAM_RT_UART_BASE;
+    while ((uart[5] & 0x20) == 0) {
+    }
+    uart[0] = (uint8_t)c;
+}
+#endif
+
 static int serial_ready = 0;
 
 static void serial_init(void)
@@ -126,12 +159,16 @@ static void serial_init(void)
 
 static void serial_putc(char c)
 {
-#if SALAM_RT_X86
+#if defined(SALAM_BOARD_ESP32C3)
+    salam_rt_uart_write(0, (unsigned char)c);
+#elif SALAM_RT_X86
     while ((rt_inb(SALAM_RT_SERIAL_PORT + 5) & 0x20) == 0) {
     }
     rt_outb(SALAM_RT_SERIAL_PORT, (uint8_t)c);
 #elif SALAM_RT_ARM64
     arm64_serial_putc(c);
+#elif SALAM_RT_RISCV64
+    riscv_serial_putc(c);
 #else
     (void)c;
 #endif
@@ -182,6 +219,10 @@ static void vga_scroll(void)
 
 static void vga_putc(char c)
 {
+    if (!SALAM_RT_X86) {
+        (void)c;
+        return;
+    }
     vga_init();
     if (c == '\n') {
         vga_col = 0;
@@ -228,6 +269,13 @@ SALAM_WEAK void salam_rt_write(int32_t fd, void *buf, uint64_t n)
 SALAM_WEAK void salam_rt_write_at(int32_t row, int32_t col, const char *text,
                                   uint8_t color)
 {
+    if (!SALAM_RT_X86) {
+        (void)row;
+        (void)col;
+        (void)text;
+        (void)color;
+        return;
+    }
     vga_init();
     if (row < 0 || row >= VGA_ROWS || col < 0 || col >= VGA_COLS || !text) {
         return;
@@ -242,6 +290,9 @@ SALAM_WEAK void salam_rt_write_at(int32_t row, int32_t col, const char *text,
 
 SALAM_WEAK void salam_rt_clear(void)
 {
+    if (!SALAM_RT_X86) {
+        return;
+    }
     vga_ready = 0;
     vga_row = 0;
     vga_col = 0;
@@ -260,9 +311,418 @@ SALAM_WEAK void salam_rt_serial_write(const char *text)
     }
 }
 
+#ifndef SALAM_BOARD_HW
+SALAM_WEAK void salam_rt_board_init(void)
+{
+}
+
+SALAM_WEAK uint64_t salam_rt_micros(void)
+{
+    static uint64_t fake_clock;
+    fake_clock += 1;
+    return fake_clock;
+}
+
+SALAM_WEAK void salam_rt_gpio_mode(int pin, int mode)
+{
+    (void)pin;
+    (void)mode;
+}
+
+SALAM_WEAK void salam_rt_gpio_write(int pin, int level)
+{
+    (void)pin;
+    (void)level;
+}
+
+SALAM_WEAK int salam_rt_gpio_read(int pin)
+{
+    (void)pin;
+    return 0;
+}
+
+SALAM_WEAK uint64_t salam_rt_pulse_in(int pin, int level, uint64_t timeout_us)
+{
+    (void)pin;
+    (void)level;
+    (void)timeout_us;
+    return 0;
+}
+
+SALAM_WEAK void salam_rt_uart_config(int port, int baud)
+{
+    (void)port;
+    (void)baud;
+}
+
+SALAM_WEAK void salam_rt_uart_write(int port, int value)
+{
+    if (port == 0) {
+        serial_putc((char)value);
+    }
+}
+
+SALAM_WEAK int salam_rt_uart_peek(int port)
+{
+    (void)port;
+    return 0;
+}
+
+SALAM_WEAK int salam_rt_uart_read(int port)
+{
+    (void)port;
+    return -1;
+}
+#endif
+
+/* Radio hooks: boards without a Wi-Fi or Bluetooth stack answer -1 (unsupported). */
+SALAM_WEAK int salam_rt_wifi_init(void)
+{
+    return -1;
+}
+
+SALAM_WEAK int salam_rt_wifi_scan(void)
+{
+    return -1;
+}
+
+SALAM_WEAK int salam_rt_wifi_scan_field(int index, int field, int pos)
+{
+    (void)index;
+    (void)field;
+    (void)pos;
+    return -1;
+}
+
+SALAM_WEAK int salam_rt_wifi_connect(const char *ssid, const char *password)
+{
+    (void)ssid;
+    (void)password;
+    return -1;
+}
+
+SALAM_WEAK int salam_rt_wifi_disconnect(void)
+{
+    return -1;
+}
+
+SALAM_WEAK int salam_rt_wifi_state(void)
+{
+    return -1;
+}
+
+SALAM_WEAK int salam_rt_wifi_info(int field, int pos)
+{
+    (void)field;
+    (void)pos;
+    return -1;
+}
+
+SALAM_WEAK int salam_rt_wifi_ap_start(const char *ssid, const char *password, int channel)
+{
+    (void)ssid;
+    (void)password;
+    (void)channel;
+    return -1;
+}
+
+SALAM_WEAK int salam_rt_wifi_tcp_open(const char *host, int port)
+{
+    (void)host;
+    (void)port;
+    return -1;
+}
+
+SALAM_WEAK int salam_rt_wifi_tcp_write(int sock, int value)
+{
+    (void)sock;
+    (void)value;
+    return -1;
+}
+
+SALAM_WEAK int salam_rt_wifi_tcp_flush(int sock)
+{
+    (void)sock;
+    return -1;
+}
+
+SALAM_WEAK int salam_rt_wifi_tcp_read(int sock, int timeout_ms)
+{
+    (void)sock;
+    (void)timeout_ms;
+    return -1;
+}
+
+SALAM_WEAK int salam_rt_wifi_tcp_close(int sock)
+{
+    (void)sock;
+    return -1;
+}
+
+SALAM_WEAK int salam_rt_ble_init(const char *name)
+{
+    (void)name;
+    return -1;
+}
+
+SALAM_WEAK int salam_rt_ble_advertise(int enable)
+{
+    (void)enable;
+    return -1;
+}
+
+SALAM_WEAK int salam_rt_ble_scan(int timeout_ms)
+{
+    (void)timeout_ms;
+    return -1;
+}
+
+SALAM_WEAK int salam_rt_ble_scan_field(int index, int field, int pos)
+{
+    (void)index;
+    (void)field;
+    (void)pos;
+    return -1;
+}
+
+SALAM_WEAK int salam_rt_ble_service(const char *uuid)
+{
+    (void)uuid;
+    return -1;
+}
+
+SALAM_WEAK int salam_rt_ble_characteristic(int service, const char *uuid, int props)
+{
+    (void)service;
+    (void)uuid;
+    (void)props;
+    return -1;
+}
+
+SALAM_WEAK int salam_rt_ble_value_clear(int handle)
+{
+    (void)handle;
+    return -1;
+}
+
+SALAM_WEAK int salam_rt_ble_value_push(int handle, int value)
+{
+    (void)handle;
+    (void)value;
+    return -1;
+}
+
+SALAM_WEAK int salam_rt_ble_value_get(int handle, int pos)
+{
+    (void)handle;
+    (void)pos;
+    return -1;
+}
+
+SALAM_WEAK int salam_rt_ble_notify(int handle)
+{
+    (void)handle;
+    return -1;
+}
+
+SALAM_WEAK int salam_rt_ble_poll(void)
+{
+    return -1;
+}
+
+SALAM_WEAK int salam_rt_ble_event_byte(int pos)
+{
+    (void)pos;
+    return -1;
+}
+
+SALAM_WEAK int salam_rt_ble_event_pop(void)
+{
+    return -1;
+}
+
+SALAM_WEAK int salam_rt_ble_connected(void)
+{
+    return -1;
+}
+
+SALAM_WEAK int salam_rt_ble_connect(const char *address)
+{
+    (void)address;
+    return -1;
+}
+
+SALAM_WEAK int salam_rt_ble_disconnect(void)
+{
+    return -1;
+}
+
+SALAM_WEAK int salam_rt_ble_read(const char *uuid)
+{
+    (void)uuid;
+    return -1;
+}
+
+SALAM_WEAK int salam_rt_ble_read_byte(int pos)
+{
+    (void)pos;
+    return -1;
+}
+
+SALAM_WEAK int salam_rt_ble_tx_clear(void)
+{
+    return -1;
+}
+
+SALAM_WEAK int salam_rt_ble_tx_push(int value)
+{
+    (void)value;
+    return -1;
+}
+
+SALAM_WEAK int salam_rt_ble_write(const char *uuid)
+{
+    (void)uuid;
+    return -1;
+}
+
+#ifndef SALAM_RT_I2C0_SDA
+#  define SALAM_RT_I2C0_SDA 8
+#endif
+#ifndef SALAM_RT_I2C0_SCL
+#  define SALAM_RT_I2C0_SCL 9
+#endif
+#ifndef SALAM_RT_I2C_HALF_US
+#  define SALAM_RT_I2C_HALF_US 5u
+#endif
+
+static void i2c_wait(void)
+{
+    uint64_t t = salam_rt_micros();
+    while (salam_rt_micros() - t < SALAM_RT_I2C_HALF_US) {
+    }
+}
+
+static void i2c_low(int pin)
+{
+    salam_rt_gpio_write(pin, 0);
+    salam_rt_gpio_mode(pin, 1);
+}
+
+static void i2c_release(int pin)
+{
+    salam_rt_gpio_mode(pin, 2);
+}
+
+static void i2c_scl_high(void)
+{
+    i2c_release(SALAM_RT_I2C0_SCL);
+    int guard = 1000;
+    while (salam_rt_gpio_read(SALAM_RT_I2C0_SCL) == 0 && guard-- > 0) {
+    }
+}
+
+static void i2c_start(void)
+{
+    i2c_release(SALAM_RT_I2C0_SDA);
+    i2c_scl_high();
+    i2c_wait();
+    i2c_low(SALAM_RT_I2C0_SDA);
+    i2c_wait();
+    i2c_low(SALAM_RT_I2C0_SCL);
+}
+
+static void i2c_stop(void)
+{
+    i2c_low(SALAM_RT_I2C0_SDA);
+    i2c_wait();
+    i2c_scl_high();
+    i2c_wait();
+    i2c_release(SALAM_RT_I2C0_SDA);
+    i2c_wait();
+}
+
+static int i2c_put(int byte)
+{
+    for (int bit = 7; bit >= 0; bit--) {
+        if ((byte >> bit) & 1) {
+            i2c_release(SALAM_RT_I2C0_SDA);
+        } else {
+            i2c_low(SALAM_RT_I2C0_SDA);
+        }
+        i2c_wait();
+        i2c_scl_high();
+        i2c_wait();
+        i2c_low(SALAM_RT_I2C0_SCL);
+    }
+    i2c_release(SALAM_RT_I2C0_SDA);
+    i2c_wait();
+    i2c_scl_high();
+    i2c_wait();
+    int ack = salam_rt_gpio_read(SALAM_RT_I2C0_SDA) == 0;
+    i2c_low(SALAM_RT_I2C0_SCL);
+    return ack;
+}
+
+static int i2c_get(int ack)
+{
+    int byte = 0;
+    i2c_release(SALAM_RT_I2C0_SDA);
+    for (int bit = 0; bit < 8; bit++) {
+        i2c_wait();
+        i2c_scl_high();
+        i2c_wait();
+        byte = (byte << 1) | (salam_rt_gpio_read(SALAM_RT_I2C0_SDA) ? 1 : 0);
+        i2c_low(SALAM_RT_I2C0_SCL);
+    }
+    if (ack) {
+        i2c_low(SALAM_RT_I2C0_SDA);
+    } else {
+        i2c_release(SALAM_RT_I2C0_SDA);
+    }
+    i2c_wait();
+    i2c_scl_high();
+    i2c_wait();
+    i2c_low(SALAM_RT_I2C0_SCL);
+    i2c_release(SALAM_RT_I2C0_SDA);
+    return byte;
+}
+
+SALAM_WEAK int salam_rt_i2c_write(int bus, int addr, int reg, int value)
+{
+    (void)bus;
+    i2c_start();
+    int ok = i2c_put((addr << 1) & 0xFE) && i2c_put(reg & 255) && i2c_put(value & 255);
+    i2c_stop();
+    return ok ? 0 : -1;
+}
+
+SALAM_WEAK int salam_rt_i2c_read(int bus, int addr, int reg)
+{
+    (void)bus;
+    i2c_start();
+    if (!i2c_put((addr << 1) & 0xFE) || !i2c_put(reg & 255)) {
+        i2c_stop();
+        return -1;
+    }
+    i2c_start();
+    if (!i2c_put(((addr << 1) & 0xFE) | 1)) {
+        i2c_stop();
+        return -1;
+    }
+    int byte = i2c_get(0);
+    i2c_stop();
+    return byte;
+}
+
 SALAM_WEAK void salam_rt_exit_qemu(int code)
 {
+#if SALAM_RT_RISCV64
+    volatile uint32_t *test = (volatile uint32_t *)(uintptr_t)SALAM_RT_TEST_BASE;
+    *test = code == 0 ? 0x5555u : (((uint32_t)code << 16) | 0x3333u);
+#else
     rt_outb(0xF4, (uint8_t)code);
+#endif
     rt_halt_forever();
 }
 
@@ -563,6 +1023,81 @@ double strtod(const char *s, char **endptr)
     value /= scale;
     return neg ? -value : value;
 }
+
+#if defined(__i386__) || defined(__arm__) || (defined(__riscv) && __riscv_xlen == 32)
+static uint64_t rt_udivmod64(uint64_t n, uint64_t d, uint64_t *rem)
+{
+    uint64_t q = 0;
+    uint64_t r = 0;
+    if (d == 0) {
+        if (rem) {
+            *rem = 0;
+        }
+        return 0;
+    }
+    for (int bit = 63; bit >= 0; bit--) {
+        r = (r << 1) | ((n >> bit) & 1u);
+        if (r >= d) {
+            r -= d;
+            q |= (uint64_t)1 << bit;
+        }
+    }
+    if (rem) {
+        *rem = r;
+    }
+    return q;
+}
+
+SALAM_WEAK uint64_t __udivdi3(uint64_t n, uint64_t d)
+{
+    return rt_udivmod64(n, d, 0);
+}
+
+SALAM_WEAK uint64_t __umoddi3(uint64_t n, uint64_t d)
+{
+    uint64_t r = 0;
+    (void)rt_udivmod64(n, d, &r);
+    return r;
+}
+
+SALAM_WEAK int64_t __divdi3(int64_t n, int64_t d)
+{
+    int neg = (n < 0) != (d < 0);
+    uint64_t un = n < 0 ? (uint64_t)0 - (uint64_t)n : (uint64_t)n;
+    uint64_t ud = d < 0 ? (uint64_t)0 - (uint64_t)d : (uint64_t)d;
+    uint64_t q = rt_udivmod64(un, ud, 0);
+    return neg ? (int64_t)((uint64_t)0 - q) : (int64_t)q;
+}
+
+SALAM_WEAK int64_t __moddi3(int64_t n, int64_t d)
+{
+    uint64_t un = n < 0 ? (uint64_t)0 - (uint64_t)n : (uint64_t)n;
+    uint64_t ud = d < 0 ? (uint64_t)0 - (uint64_t)d : (uint64_t)d;
+    uint64_t r = 0;
+    (void)rt_udivmod64(un, ud, &r);
+    return n < 0 ? (int64_t)((uint64_t)0 - r) : (int64_t)r;
+}
+
+SALAM_WEAK uint64_t __ashldi3(uint64_t n, int b)
+{
+    return n << (b & 63);
+}
+
+SALAM_WEAK uint64_t __lshrdi3(uint64_t n, int b)
+{
+    return n >> (b & 63);
+}
+
+SALAM_WEAK int64_t __ashrdi3(int64_t n, int b)
+{
+    return n >> (b & 63);
+}
+
+SALAM_WEAK int64_t __muldi3(int64_t a, int64_t b)
+{
+    return (int64_t)((uint64_t)a * (uint64_t)b);
+}
+#endif
 
 static uint64_t rt_udiv64(uint64_t value, uint32_t base, uint32_t *rem)
 {
@@ -980,16 +1515,38 @@ SALAM_WEAK const char *salam_tostr_char(int c)
     return salam_char_from_code(c);
 }
 
+SALAM_WEAK const char *salam_tostr_f32(float x)
+{
+    char buf[64];
+    if (x != x)
+        return rt_static_str("nan");
+    snprintf(buf, sizeof(buf), "%g", (double)x);
+    return rt_static_str(buf);
+}
+
 SALAM_WEAK const char *salam_tostr_f64(double x)
 {
     char buf[64];
+    if (x != x)
+        return rt_static_str("nan");
     snprintf(buf, sizeof(buf), "%g", x);
+    return rt_static_str(buf);
+}
+
+SALAM_WEAK const char *salam_fmt_f32(float x)
+{
+    char buf[64];
+    if (x != x)
+        return rt_static_str("nan");
+    snprintf(buf, sizeof(buf), "%g", (double)x);
     return rt_static_str(buf);
 }
 
 SALAM_WEAK const char *salam_fmt_f64(double x)
 {
     char buf[64];
+    if (x != x)
+        return rt_static_str("nan");
     snprintf(buf, sizeof(buf), "%g", x);
     return rt_static_str(buf);
 }

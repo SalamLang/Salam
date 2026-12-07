@@ -6,6 +6,7 @@ include co "../sal_core.salam"
 include tok "../token.salam"
 include at "../ast.salam"
 include sm "../semantic/semantic.salam"
+include irb "../irb/irb.salam"
 
 func int_bits(v &: Lv, ts: str): int:
     if str.Equals(ts, "bool"):
@@ -41,7 +42,7 @@ func usize_to_i32(v &: Lv, ref2: str): str:
         ret ref2
     end
     r := new_tmp(v)
-    emit(v, r + " = trunc " + v.usize + " " + ref2 + " to i32")
+    irb.Cast(v.ib, r, "trunc", v.usize, ref2, "i32")
     ret r
 end
 
@@ -115,7 +116,7 @@ func array_elem(ts: str): str:
         ret ts
     end
     n := str.Len(ts)
-    mut rb := 0 - 1
+    mut rb := -1
     mut p := lb
     until p < n and rb < 0:
         if byte_at(ts, p) == 93:
@@ -126,7 +127,7 @@ func array_elem(ts: str): str:
     if rb < 0:
         ret ts
     end
-    ret str.Substr(ts, 0, lb) + str.Substr(ts, rb + 1, n - rb - 1)
+    ret co.Share(str.Substr(ts, 0, lb) + str.Substr(ts, rb + 1, n - rb - 1))
 end
 
 func is_slice(ts: str): bool:
@@ -153,7 +154,7 @@ func struct_ltype(name: str): str:
         i++
     end
     if ascii:
-        ret "%struct." + name
+        ret co.Share("%struct." + name)
     end
     mut b := co.SbNew()
     co.SbPuts(b, "%struct.")
@@ -186,14 +187,14 @@ func variant_push_trimmed(ts: str, start0: int, end0: int, out2 &: Vector<str>):
     until e0 > s0 and byte_at(ts, e0 - 1) == 32:
         e0--
     end
-    if out2.len() >= 64:
+    if out2.Len() >= 64:
         ret
     end
     mut l := e0 - s0
     if l >= 160:
         l = 159
     end
-    out2.push(str.Substr(ts, s0, l))
+    out2.Push(str.Substr(ts, s0, l))
 end
 
 func variant_members(ts: str): Vector<str>:
@@ -224,13 +225,13 @@ end
 
 func variant_tag_of(variant_ts: str, member_ts: str): int:
     mut members := variant_members(variant_ts)
-    defer members.free()
-    repeat members.len() in i:
-        if str.Equals(members.get(i), member_ts):
+    defer members.Free()
+    repeat members.Len() in i:
+        if str.Equals(members.Get(i), member_ts):
             ret i
         end
     end
-    ret 0 - 1
+    ret -1
 end
 
 func put_ident_byte(b &: str.StringBuilder, c: int):
@@ -272,12 +273,12 @@ end
 
 func variant_cname(ts: str): str:
     mut members := variant_members(ts)
-    defer members.free()
+    defer members.Free()
     mut b := co.SbNew()
     co.SbPuts(b, "%_Salam_variant")
-    repeat members.len() in i:
+    repeat members.Len() in i:
         co.SbPutc(b, 95)
-        put_type_code(b, members.get(i))
+        put_type_code(b, members.Get(i))
     end
     r := co.SbCstr(b)
     co.SbFree(b)
@@ -298,8 +299,8 @@ func struct_layout(
     end
     members := sm.SymAt(s, ssym).members
     syms := sm.ScopeAt(s, members).symbols
-    repeat syms.len() in j:
-        f := sm.SymAt(s, syms.get(j))
+    repeat syms.Len() in j:
+        f := sm.SymAt(s, syms.Get(j))
         if f.kind == sm.SYM_FIELD:
             mut fsz := 0 as i64
             mut fal := 0 as i64
@@ -326,13 +327,13 @@ func variant_layout_size(
     v &: Lv, s &: sm.Sema, a &: at.Ast, ts: str, out_size &: i64, out_align &: i64
 ):
     mut members := variant_members(ts)
-    defer members.free()
+    defer members.Free()
     mut maxsz := 1 as i64
     mut maxal := 1 as i64
-    repeat members.len() in i:
+    repeat members.Len() in i:
         mut sz := 0 as i64
         mut al := 0 as i64
-        type_layout(v, s, a, members.get(i), sz, al)
+        type_layout(v, s, a, members.Get(i), sz, al)
         if sz > maxsz:
             maxsz = sz
         end
@@ -398,12 +399,12 @@ end
 
 func ensure_variant_type(v &: Lv, s &: sm.Sema, a &: at.Ast, ts: str):
     cn := variant_cname(ts)
-    repeat v.emitted.len() in i:
-        if str.Equals(cn, v.emitted.get(i)):
+    repeat v.emitted.Len() in i:
+        if str.Equals(cn, v.emitted.Get(i)):
             ret
         end
     end
-    v.emitted.push(cn)
+    v.emitted.Push(cn)
     mut sz := 0 as i64
     mut al := 0 as i64
     variant_layout_size(v, s, a, ts, sz, al)
@@ -412,7 +413,7 @@ func ensure_variant_type(v &: Lv, s &: sm.Sema, a &: at.Ast, ts: str):
     if k < (1 as i64):
         k = 1 as i64
     end
-    out_g(v, cn + " = type { i32, [" + co.I64Toa(k) + " x i64] }\n")
+    irb.NamedTypeText(v.ib, cn, "{ i32, [" + co.I64Toa(k) + " x i64] }")
 end
 
 func sym_plain(v &: Lv, s &: sm.Sema, a &: at.Ast, name: str): int:
@@ -444,6 +445,15 @@ end
 
 func sym_qualified(v &: Lv, s &: sm.Sema, a &: at.Ast, name: str): int:
     n := str.Len(name)
+    dot := idx_byte(name, 46)
+    if dot >= 0:
+        s1 := sym_plain(v, s, a, str.Substr(name, dot + 1, n - dot - 1))
+        if s1 != 0 and sm.SymAt(s, s1).ty != sm.TYPE_NONE and str.Equals(
+            sm.ToString(s, sm.SymAt(s, s1).ty), name
+        ):
+            ret s1
+        end
+    end
     mut us := idx_byte(name, 95)
     until us >= 0:
         cand := str.Substr(name, us + 1, n - us - 1)
@@ -456,7 +466,7 @@ func sym_qualified(v &: Lv, s &: sm.Sema, a &: at.Ast, name: str): int:
                 end
             end
         end
-        mut nxt := 0 - 1
+        mut nxt := -1
         mut q := us + 1
         until q < n and nxt < 0:
             if byte_at(name, q) == 95:
@@ -489,11 +499,11 @@ func scan_mangled(s &: sm.Sema, sc: int, name: str): int:
         ret 0
     end
     syms := sm.ScopeAt(s, sc).symbols
-    repeat syms.len() in i:
-        sid := syms.get(i)
+    repeat syms.Len() in i:
+        sid := syms.Get(i)
         sy := sm.SymAt(s, sid)
         if sy.kind == sm.SYM_INTERFACE:
-            if str.Len(sy.pkgname) > 0 and str.Equals(sy.pkgname + "_" + sy.name, name):
+            if str.Len(sy.pkgname) > 0 and str.Equals(sm.QualTypeName(sy.pkgname, sy.name), name):
                 ret sid
             end
         else sy.kind == sm.SYM_STRUCT or sy.kind == sm.SYM_ENUM:
@@ -512,7 +522,7 @@ func sym_of(v &: Lv, s &: sm.Sema, a &: at.Ast, name: str): int:
         ret 0
     end
     mut r := sym_plain(v, s, a, name)
-    if r == 0 and idx_byte(name, 95) >= 0:
+    if r == 0 and (idx_byte(name, 95) >= 0 or idx_byte(name, 46) >= 0):
         r = sym_qualified(v, s, a, name)
     end
     ret r
@@ -564,8 +574,8 @@ func scope_holds(s &: sm.Sema, sc: int, want: int): bool:
         ret false
     end
     syms := sm.ScopeAt(s, sc).symbols
-    repeat syms.len() in i:
-        if syms.get(i) == want:
+    repeat syms.Len() in i:
+        if syms.Get(i) == want:
             ret true
         end
     end
@@ -615,8 +625,8 @@ func field_index(s &: sm.Sema, ssym: int, field: str, out_field &: int): int:
     mut idx := 0
     members := sm.SymAt(s, ssym).members
     syms := sm.ScopeAt(s, members).symbols
-    repeat syms.len() in i:
-        fid := syms.get(i)
+    repeat syms.Len() in i:
+        fid := syms.Get(i)
         f := sm.SymAt(s, fid)
         if f.kind == sm.SYM_FIELD:
             if str.Equals(f.name, field):
@@ -626,7 +636,7 @@ func field_index(s &: sm.Sema, ssym: int, field: str, out_field &: int): int:
             idx++
         end
     end
-    ret 0 - 1
+    ret -1
 end
 
 func fn_prefix(ts: str): int:
@@ -712,7 +722,7 @@ func func_params(ts: str): Vector<str>:
                 ln--
             end
             if ln > 0:
-                out2.push(str.Substr(ts, st, ln))
+                out2.Push(str.Substr(ts, st, ln))
             end
             if c == 41 or c == 0:
                 fin = true
@@ -782,7 +792,7 @@ func ty_of(v &: Lv, s &: sm.Sema, a &: at.Ast, ts: str): str:
         ret "{ ptr, i64 }"
     end
     if idx_byte(ts, 91) >= 0:
-        ret "[" + co.I64Toa(array_dim(ts)) + " x " + ty_of(v, s, a, array_elem(ts)) + "]"
+        ret co.Share("[" + co.I64Toa(array_dim(ts)) + " x " + ty_of(v, s, a, array_elem(ts)) + "]")
     end
     if str.Equals(ts, "f32"):
         ret "float"
@@ -791,7 +801,7 @@ func ty_of(v &: Lv, s &: sm.Sema, a &: at.Ast, ts: str): str:
         ret "double"
     end
     if is_int_ts(ts):
-        ret "i" + co.I64Toa(int_bits(v, ts) as i64)
+        ret co.Share("i" + co.I64Toa(int_bits(v, ts) as i64))
     end
     if struct_sym(v, s, a, ts) != 0:
         ret struct_ltype(ts)
@@ -808,12 +818,53 @@ end
 
 func enum_backed_int(v &: Lv, s &: sm.Sema, a &: at.Ast, ts: str): bool:
     e := enum_sym(v, s, a, ts)
-    ret e != 0 and sm.SymAt(s, e).enum_val_kind != tok.TV_STRING and sm.SymAt(s, e).enum_val_kind != tok.TV_FLOAT
+    ret e != 0 and sm.SymAt(s, e).enum_val_kind != tok.TV_STRING and
+        sm.SymAt(s, e).enum_val_kind != tok.TV_FLOAT
 end
 
 func enum_backed_float(v &: Lv, s &: sm.Sema, a &: at.Ast, ts: str): bool:
     e := enum_sym(v, s, a, ts)
     ret e != 0 and sm.SymAt(s, e).enum_val_kind == tok.TV_FLOAT
+end
+
+func pow2_text(k: int): str:
+    switch k:
+        7: ret "128.0" end
+        8: ret "256.0" end
+        15: ret "32768.0" end
+        16: ret "65536.0" end
+        31: ret "2147483648.0" end
+        32: ret "4294967296.0" end
+        63: ret "9223372036854775808.0" end
+    end
+    ret "18446744073709551616.0"
+end
+
+func float_to_int_sat(v &: Lv, x: str, lf: str, ity: str, sgn: bool, bits: int): str:
+    t := new_tmp(v)
+    irb.Cast(v.ib, t, sgn ? "fptosi" : "fptoui", lf, x, ity)
+    hic := new_tmp(v)
+    irb.Fcmp(v.ib, hic, "oge", lf, x, pow2_text(sgn ? bits - 1 : bits))
+    loc := new_tmp(v)
+    if sgn:
+        irb.Fcmp(v.ib, loc, "olt", lf, x, "-" + pow2_text(bits - 1))
+    else:
+        irb.Fcmp(v.ib, loc, "ult", lf, x, "0.0")
+    end
+    mx := sgn ? co.U64Toa(((1 as u64) << ((bits - 1) as u64)) - (1 as u64)) : "-1"
+    mn := sgn ? "-" + co.U64Toa((1 as u64) << ((bits - 1) as u64)) : "0"
+    r1 := new_tmp(v)
+    irb.Select(v.ib, r1, loc, ity, mn, t)
+    r2 := new_tmp(v)
+    irb.Select(v.ib, r2, hic, ity, mx, r1)
+    if not sgn:
+        ret r2
+    end
+    nanc := new_tmp(v)
+    irb.Fcmp(v.ib, nanc, "uno", lf, x, "0.0")
+    r3 := new_tmp(v)
+    irb.Select(v.ib, r3, nanc, ity, "0", r2)
+    ret r3
 end
 
 func conv(v &: Lv, s &: sm.Sema, a &: at.Ast, val: Llv, to_ts: str): str:
@@ -837,11 +888,11 @@ func conv(v &: Lv, s &: sm.Sema, a &: at.Ast, val: Llv, to_ts: str): str:
     r := new_tmp(v)
     if is_bool(to_ts) and not is_bool(from) and (fi or ff or fp):
         if ff:
-            emit(v, r + " = fcmp une " + lf + " " + val.ref + ", 0.0")
+            irb.Fcmp(v.ib, r, "une", lf, val.ref, "0.0")
         else fp:
-            emit(v, r + " = icmp ne ptr " + val.ref + ", null")
+            irb.Icmp(v.ib, r, "ne", "ptr", val.ref, "null")
         else:
-            emit(v, r + " = icmp ne " + lf + " " + val.ref + ", 0")
+            irb.Icmp(v.ib, r, "ne", lf, val.ref, "0")
         end
         ret r
     end
@@ -852,11 +903,11 @@ func conv(v &: Lv, s &: sm.Sema, a &: at.Ast, val: Llv, to_ts: str): str:
             ret val.ref
         end
         if bt < bf:
-            emit(v, r + " = trunc " + lf + " " + val.ref + " to " + lt_at)
+            irb.Cast(v.ib, r, "trunc", lf, val.ref, lt_at)
         else is_signed_ts(from):
-            emit(v, r + " = sext " + lf + " " + val.ref + " to " + lt_at)
+            irb.Cast(v.ib, r, "sext", lf, val.ref, lt_at)
         else:
-            emit(v, r + " = zext " + lf + " " + val.ref + " to " + lt_at)
+            irb.Cast(v.ib, r, "zext", lf, val.ref, lt_at)
         end
         ret r
     end
@@ -865,9 +916,9 @@ func conv(v &: Lv, s &: sm.Sema, a &: at.Ast, val: Llv, to_ts: str): str:
             ret val.ref
         end
         if str.Equals(lf, "float"):
-            emit(v, r + " = fpext float " + val.ref + " to " + lt_at)
+            irb.Cast(v.ib, r, "fpext", "float", val.ref, lt_at)
         else:
-            emit(v, r + " = fptrunc " + lf + " " + val.ref + " to " + lt_at)
+            irb.Cast(v.ib, r, "fptrunc", lf, val.ref, lt_at)
         end
         ret r
     end
@@ -878,23 +929,18 @@ func conv(v &: Lv, s &: sm.Sema, a &: at.Ast, val: Llv, to_ts: str): str:
         ret wide_from_float(v, s, a, val.ref, str.Equals(to_ts, "i128"), str.Equals(lf, "float"))
     end
     if fi and tf:
-        emit(
-            v, r + " = " + (is_signed_ts(from) ? "sitofp" : "uitofp") + " " + lf + " " + val.ref + " to " + lt_at
-        )
+        irb.Cast(v.ib, r, is_signed_ts(from) ? "sitofp" : "uitofp", lf, val.ref, lt_at)
         ret r
     end
     if ff and ti:
-        emit(
-            v, r + " = " + (is_signed_ts(to_ts) ? "fptosi" : "fptoui") + " " + lf + " " + val.ref + " to " + lt_at
-        )
-        ret r
+        ret float_to_int_sat(v, val.ref, lf, lt_at, is_signed_ts(to_ts), int_bits(v, to_ts))
     end
     if fi and tp:
-        emit(v, r + " = inttoptr " + lf + " " + val.ref + " to ptr")
+        irb.Cast(v.ib, r, "inttoptr", lf, val.ref, "ptr")
         ret r
     end
     if fp and ti:
-        emit(v, r + " = ptrtoint ptr " + val.ref + " to " + lt_at)
+        irb.Cast(v.ib, r, "ptrtoint", "ptr", val.ref, lt_at)
         ret r
     end
     if fp and tp:
@@ -935,13 +981,9 @@ func as_i1(v &: Lv, s &: sm.Sema, a &: at.Ast, val: Llv): str:
     end
     r := new_tmp(v)
     if is_float(val.ts):
-        emit(
-            v, r + " = fcmp une " + ty_of(v, s, a, val.ts) + " " + val.ref + ", 0.0"
-        )
+        irb.Fcmp(v.ib, r, "une", ty_of(v, s, a, val.ts), val.ref, "0.0")
     else:
-        emit(
-            v, r + " = icmp ne " + ty_of(v, s, a, val.ts) + " " + val.ref + ", 0"
-        )
+        irb.Icmp(v.ib, r, "ne", ty_of(v, s, a, val.ts), val.ref, "0")
     end
     ret r
 end

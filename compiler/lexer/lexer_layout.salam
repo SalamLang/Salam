@@ -65,8 +65,21 @@ func layout_value_operand(L &: Lx): bool:
         scan_number(L)
         ret true
     end
+    if c == 35:
+        scan_color(L)
+        ret true
+    end
     if is_ident_start(c) and not (c >= 128 and layout_at_unicode_op(L)):
         if layout_css_word(L):
+            ret true
+        end
+        w := layout_word_at(L)
+        if lp.LookupKeyword(L.pack, w) == tok.TK_KW_END or str.Equals(w, "end"):
+            wb := lx_pos(L)
+            repeat str.Len(w):
+                adv(L)
+            end
+            emit(L, tok.TK_IDENT, wb, w)
             ret true
         end
         scan_ident(L)
@@ -93,7 +106,7 @@ func layout_css_word(L &: Lx): bool:
         ret false
     end
     b0 := lx_pos(L)
-    text := str.SubstrIn(L.s, L.pos, j)
+    text := lx_sub(L, L.pos, j)
     repeat j:
         adv(L)
     end
@@ -105,19 +118,21 @@ func layout_at_unicode_op(L &: Lx): bool:
     c := peek(L)
     c1 := peek2(L, 1)
     c2 := peek2(L, 2)
-    ret (c == 239 and c1 == 188 and (c2 == 139 or c2 == 141)) or (c == 226 and c1 == 136 and c2 == 146) or (c == 216 and c1 == 159)
+    ret (c == 239 and c1 == 188 and (c2 == 139 or c2 == 141)) or
+        (c == 226 and c1 == 136 and c2 == 146) or (c == 216 and c1 == 159)
 end
 
 func layout_word_at(L &: Lx): str:
     mut j := 0
     until L.pos + j < L.n:
         b := peek2(L, j)
-        if b == 32 or b == 9 or b == 13 or b == 10 or b == 0 or b == 58 or b == 61 or b == 40 or b == 41:
+        if b == 32 or b == 9 or b == 13 or b == 10 or b == 0 or b == 58 or b == 61 or b == 40 or
+            b == 41:
             break
         end
         j++
     end
-    ret str.SubstrIn(L.s, L.pos, j)
+    ret lx_sub(L, L.pos, j)
 end
 
 func layout_is_word_op(L &: Lx, w: str): bool:
@@ -153,13 +168,23 @@ func layout_words_continue(L &: Lx): bool:
 end
 
 func layout_continues(c: int, c1: int): bool:
-    if c == 43 or c == 45 or c == 42 or c == 47 or c == 37 or c == 46 or c == 91 or c == 40 or c == 60 or c == 62 or c == 38 or c == 124 or c == 94 or c == 63:
+    if c == 43 or c == 45 or c == 42 or c == 47 or c == 37 or c == 46 or c == 91 or c == 40 or
+        c == 60 or c == 62 or c == 38 or c == 124 or c == 94 or c == 63:
         ret true
     end
     ret (c == 61 or c == 33) and c1 == 61
 end
 
 func layout_lambda_header_here(L &: Lx): bool:
+    // A '(' right after a name, ')' or ']' is a call or an index, never a
+    // lambda: `if n < items.Len():` ends with a call before its ':', which
+    // would otherwise look like the header `():`.
+    if L.pos > 0:
+        pb := byte_at(L.s, L.pos - 1)
+        if is_ident_cont(pb) or pb == 41 or pb == 93:
+            ret false
+        end
+    end
     mut j := 1
     until true:
         b := peek2(L, j)
@@ -175,13 +200,19 @@ func layout_lambda_header_here(L &: Lx): bool:
         shape_ok = true
     else is_ident_start(b0):
         mut k := j
-        until not is_ident_cont(peek2(L, k)):
+        until is_ident_cont(peek2(L, k)):
             k++
         end
         until true:
             b := peek2(L, k)
             if b == 32 or b == 9:
                 k++
+                continue
+            end
+            if is_ident_start(b):
+                until is_ident_cont(peek2(L, k)):
+                    k++
+                end
                 continue
             end
             break
@@ -245,10 +276,156 @@ func layout_scan_embedded_lambda(L &: Lx):
             end
             continue
         end
-        if L.last == tok.TK_KW_IF or L.last == tok.TK_KW_UNTIL or L.last == tok.TK_KW_EACH or L.last == tok.TK_KW_REPEAT or L.last == tok.TK_KW_MATCH or L.last == tok.TK_KW_SWITCH:
+        if L.last == tok.TK_KW_IF or L.last == tok.TK_KW_UNTIL or L.last == tok.TK_KW_EACH or
+            L.last == tok.TK_KW_REPEAT or L.last == tok.TK_KW_MATCH or L.last == tok.TK_KW_SWITCH:
             depth++
         end
     end
+end
+
+// layout_hook_gap is the offset of the first byte at or after j0 that is not
+// a space, a tab or a zero width non-joiner.
+func layout_hook_gap(L &: Lx, j0: int): int:
+    mut j := j0
+    until true:
+        b := peek2(L, j)
+        if b == 32 or b == 9:
+            j++
+            continue
+        end
+        if b == 226 and peek2(L, j + 1) == 128 and peek2(L, j + 2) == 140:
+            j += 3
+            continue
+        end
+        break
+    end
+    ret j
+end
+
+// layout_hook_prefix is the byte length of the `on` (Persian `هنگام`) that
+// starts the word w, without the gap after it, or 0. A Persian prefix may be
+// joined to the event by a zero width non-joiner, so w is `هنگام` and the
+// non-joiner then: the gap starts inside w.
+func layout_hook_prefix(w: str): int:
+    if str.Equals(w, "on"):
+        ret 2
+    end
+    fa := "هنگام"
+    if str.Equals(w, fa) or str.StartsWith(w, fa + "\u200c"):
+        ret str.Len(fa)
+    end
+    ret 0
+end
+
+// layout_hook_event reads a component hook header: `on mount:`, `on unmount:`
+// or `on change a, b:` (Persian `هنگام ورود:`, `هنگام خروج:`,
+// `هنگام تغییر الف، ب:`). It returns "mount", "unmount" or "change", or ""
+// when the line is something else, such as an `on saved = ...` handler.
+func layout_hook_event(L &: Lx, w: str): str:
+    pre := layout_hook_prefix(w)
+    if pre == 0:
+        ret ""
+    end
+    j := layout_hook_gap(L, pre)
+    if j == pre:
+        ret ""
+    end
+    mut k := j
+    until true:
+        b := peek2(L, k)
+        if b == 32 or b == 9 or b == 13 or b == 10 or b == 0 or b == 58 or b == 61:
+            break
+        end
+        k++
+    end
+    ev := lx_sub(L, L.pos + j, k - j)
+    mut kind := ""
+    if str.Equals(ev, "mount") or str.Equals(ev, "ورود"):
+        kind = "mount"
+    else str.Equals(ev, "unmount") or str.Equals(ev, "خروج"):
+        kind = "unmount"
+    else str.Equals(ev, "change") or str.Equals(ev, "تغییر"):
+        kind = "change"
+    end
+    if kind.Len() == 0:
+        ret ""
+    end
+    until true:
+        b := peek2(L, k)
+        if b == 58:
+            ret kind
+        end
+        if b == 61 or b == 10 or b == 0:
+            ret ""
+        end
+        k++
+    end
+end
+
+// layout_hook emits a hook header (`on mount`, `هنگام ورود`) as one TK_KW_ON
+// token whose lexeme is that text (tok.HookEvent reads the event from it),
+// the names a `change` hook watches, and ':', then lexes the body as code up
+// to its own `end`, as a lambda body in an attribute value is.
+func layout_hook(L &: Lx):
+    b := lx_pos(L)
+    start := L.pos
+    repeat layout_hook_gap(L, layout_hook_prefix(layout_word_at(L))):
+        adv(L)
+    end
+    ev := layout_word_at(L)
+    repeat str.Len(ev):
+        adv(L)
+    end
+    emit(L, tok.TK_KW_ON, b, lx_sub(L, start, L.pos - start))
+    mut last := -1
+    until true:
+        layout_skip_inline_ws(L)
+        if L.pos == last:
+            sb := lx_pos(L)
+            error_at(L, sb, "unexpected character in a component hook line")
+            adv(L)
+            continue
+        end
+        last = L.pos
+        c := peek(L)
+        if c == 58:
+            layout_emit_punct(L, tok.TK_COLON, ":")
+            break
+        end
+        if c == 0 or c == 10:
+            eb := lx_pos(L)
+            error_at(L, eb, "expected ':' at the end of this hook line")
+            ret
+        end
+        scan_one(L)
+    end
+    mut depth := 1
+    until true:
+        skip_trivia(L)
+        if at_end(L):
+            eb2 := lx_pos(L)
+            error_at(L, eb2, "unclosed component hook: add 'end'")
+            ret
+        end
+        is_open := peek(L) == 40 and layout_lambda_header_here(L)
+        scan_one(L)
+        if is_open:
+            depth++
+            continue
+        end
+        if L.last == tok.TK_KW_END:
+            depth--
+            if depth <= 0:
+                break
+            end
+            continue
+        end
+        if L.last == tok.TK_KW_IF or L.last == tok.TK_KW_UNTIL or L.last == tok.TK_KW_EACH or
+            L.last == tok.TK_KW_REPEAT or L.last == tok.TK_KW_MATCH or L.last == tok.TK_KW_SWITCH:
+            depth++
+        end
+    end
+    L.layout_sub = LX_SUB_NAME
 end
 
 func layout_value(L &: Lx):
@@ -263,11 +440,14 @@ func layout_value(L &: Lx):
         layout_scan_embedded_lambda(L)
         ret
     end
+    st := L.layout_decl
+    L.layout_decl = false
+    L.layout_attr = not st
     mut depth := 0
     mut want := true
     mut quest := 0
     mut prev_ident := false
-    mut last := 0 - 1
+    mut last := -1
     until true:
         layout_skip_inline_ws(L)
         if L.pos == last:
@@ -286,13 +466,40 @@ func layout_value(L &: Lx):
             ret
         end
         if depth > 0:
-            if c == 40 or c == 91:
+            if c == 40 or c == 91 or (st and c == 123):
                 depth++
-            else c == 41 or c == 93:
+            else c == 41 or c == 93 or (st and c == 125):
                 depth--
             end
             scan_one(L)
             want = false
+            continue
+        end
+        if st and not want and c == 123:
+            depth++
+            scan_one(L)
+            continue
+        end
+        if st and not want and is_ident_start(c) and lp.LookupKeyword(
+            L.pack, layout_word_at(L)
+        ) == tok.TK_KW_AS:
+            scan_ident(L)
+            want = true
+            prev_ident = false
+            continue
+        end
+        comma := c == 44 or (c == 216 and peek2(L, 1) == 140)
+        if want and comma and not st:
+            eb := lx_pos(L)
+            error_at(L, eb, "a value is missing before ','")
+            scan_one(L)
+            continue
+        end
+        if not want and comma and not st:
+            scan_one(L)
+            want = true
+            prev_ident = false
+            layout_list_continue(L)
             continue
         end
         if want:
@@ -343,7 +550,11 @@ func layout_value(L &: Lx):
             w := layout_word_at(L)
             if layout_is_word_op(L, w):
                 eb := lx_pos(L)
-                error_at(L, eb, "a word operator inside a layout value needs parentheses, for example (a and b)")
+                error_at(
+                    L,
+                    eb,
+                    "a word operator inside a layout value needs parentheses, for example (a and b)"
+                )
                 repeat str.Len(w):
                     adv(L)
                 end
@@ -355,12 +566,72 @@ func layout_value(L &: Lx):
     end
 end
 
+func layout_value_line(L &: Lx): bool:
+    c := peek(L)
+    if c == 0:
+        ret false
+    end
+    if not is_ident_start(c) or layout_at_unicode_op(L):
+        ret true
+    end
+    w := layout_word_at(L)
+    if lp.LookupKeyword(L.pack, w) == tok.TK_KW_END or str.Equals(w, "end"):
+        ret false
+    end
+    mut j := 0
+    until L.pos + j < L.n:
+        b := peek2(L, j)
+        if b == 61:
+            ret peek2(L, j + 1) == 61
+        end
+        if b == 58:
+            ret false
+        end
+        if b == 10:
+            ret true
+        end
+        if is_ident_cont(b) or b == 32 or b == 9:
+            j++
+            continue
+        end
+        ret true
+    end
+    ret true
+end
+
+func layout_list_continue(L &: Lx):
+    layout_skip_inline_ws(L)
+    if peek(L) != 10:
+        ret
+    end
+    until peek(L) == 10:
+        adv(L)
+        layout_skip_inline_ws(L)
+    end
+    b := lx_pos(L)
+    if not layout_value_line(L):
+        error_at(
+            L,
+            b,
+            "a value is missing after ','; a list continues on the next line only with another value"
+        )
+    end
+end
+
+func layout_assign_after(L &: Lx, k: int): bool:
+    mut j := k
+    until peek2(L, j) == 32 or peek2(L, j) == 9:
+        j++
+    end
+    ret peek2(L, j) == 61 and peek2(L, j + 1) != 61
+end
+
 func layout_try_end_inline(L &: Lx, b: co.SrcPos): bool:
     end_kw := lp.EndSpelling(L.pack)
-    klen := end_kw.len()
+    klen := end_kw.Len()
     mut matched_kw := ""
     mut matched_len := 0
-    if L.pos + klen <= L.n and str.Equals(str.SubstrIn(L.s, L.pos, klen), end_kw):
+    if lx_eq_at(L, L.pos, end_kw):
         after := peek2(L, klen)
         if after == 32 or after == 9 or after == 13 or after == 10 or after == 0:
             matched_kw = end_kw
@@ -372,12 +643,13 @@ func layout_try_end_inline(L &: Lx, b: co.SrcPos): bool:
         c1 := peek2(L, 1)
         c2 := peek2(L, 2)
         c3 := peek2(L, 3)
-        if c0 == 101 and c1 == 110 and c2 == 100 and (c3 == 32 or c3 == 9 or c3 == 13 or c3 == 10 or c3 == 0):
+        if c0 == 101 and c1 == 110 and c2 == 100 and
+            (c3 == 32 or c3 == 9 or c3 == 13 or c3 == 10 or c3 == 0):
             matched_kw = "end"
             matched_len = 3
         end
     end
-    if matched_len == 0:
+    if matched_len == 0 or layout_assign_after(L, matched_len):
         ret false
     end
     repeat matched_len:
@@ -410,7 +682,7 @@ func layout_control(L &: Lx, k: int, word: str):
     end
     emit(L, k, b, word)
     mut depth := 0
-    mut last := 0 - 1
+    mut last := -1
     until true:
         layout_skip_inline_ws(L)
         if L.pos == last:
@@ -447,19 +719,120 @@ func layout_control(L &: Lx, k: int, word: str):
     L.layout_sub = LX_SUB_NAME
 end
 
+func layout_skip_gap(L &: Lx, j0: int): int:
+    mut j := j0
+    until peek2(L, j) == 32 or peek2(L, j) == 9:
+        j++
+    end
+    ret j
+end
+
+func layout_ident_len(L &: Lx, j0: int): int:
+    if not is_ident_start(peek2(L, j0)):
+        ret 0
+    end
+    mut j := j0
+    until L.pos + j < L.n and is_ident_cont(peek2(L, j)):
+        j++
+    end
+    ret j - j0
+end
+
+func layout_decl_line(L &: Lx, w: str): int:
+    mut j := 0
+    mut lead := 0
+    if lp.LookupKeyword(L.pack, w) == tok.TK_KW_MUT:
+        lead = str.Len(w)
+        j = layout_skip_gap(L, lead)
+        if j == lead:
+            ret 0
+        end
+    end
+    mut k := j
+    mut words := 0
+    until true:
+        n := layout_ident_len(L, k)
+        if n == 0:
+            break
+        end
+        words++
+        k = layout_skip_gap(L, k + n)
+    end
+    if words > 0 and peek2(L, k) == 58 and peek2(L, k + 1) == 61:
+        ret lead > 0 ? 2 : 1
+    end
+    ret 0
+end
+
+func layout_decl(L &: Lx, w: str, kind: int):
+    if kind == 2:
+        b := lx_pos(L)
+        repeat str.Len(w):
+            adv(L)
+        end
+        emit(L, tok.TK_KW_MUT, b, w)
+        layout_skip_inline_ws(L)
+    end
+    until is_ident_start(peek(L)):
+        scan_ident(L)
+        layout_skip_inline_ws(L)
+    end
+    cb := lx_pos(L)
+    adv(L)
+    adv(L)
+    emit(L, tok.TK_COLON_ASSIGN, cb, ":=")
+    L.layout_sub = LX_SUB_VALUE
+    L.layout_decl = true
+end
+
+func layout_guard_call(L &: Lx): int:
+    each c in ["page.Guard", "صفحه.نگهبان"]:
+        k := str.Len(c)
+        if lx_eq_at(L, L.pos, c):
+            mut j := k
+            until peek2(L, j) == 32 or peek2(L, j) == 9:
+                j++
+            end
+            if peek2(L, j) == 40:
+                ret k
+            end
+        end
+    end
+    ret 0
+end
+
 func layout_name(L &: Lx):
     b := lx_pos(L)
     if layout_try_end_inline(L, b):
         ret
     end
+    gl := layout_guard_call(L)
+    if gl > 0:
+        gname := lx_sub(L, L.pos, gl)
+        repeat gl:
+            adv(L)
+        end
+        emit(L, tok.TK_LAYOUT_ATTR_NAME, b, gname)
+        L.layout_sub = LX_SUB_VALUE
+        ret
+    end
     if is_ident_start(peek(L)):
         w := layout_word_at(L)
+        dk := layout_decl_line(L, w)
+        if dk > 0:
+            layout_decl(L, w, dk)
+            ret
+        end
         mut ck := lp.LookupKeyword(L.pack, w)
         if ck == tok.TK_KW_STEP:
             ck = tok.TK_KW_EACH
         end
         if ck == tok.TK_KW_IF or ck == tok.TK_KW_ELSE or ck == tok.TK_KW_EACH:
             layout_control(L, ck, w)
+            ret
+        end
+        if layout_hook_event(L, w).Len() > 0:
+            layout_hook(L)
             ret
         end
     end
@@ -473,7 +846,6 @@ func layout_name(L &: Lx):
     end
     stop := trim_ws_end(L.s, start, L.pos)
     namelen := stop - start
-    name := str.SubstrIn(L.s, start, namelen)
     term := peek(L)
     if namelen == 0:
         if term == 58:
@@ -484,6 +856,7 @@ func layout_name(L &: Lx):
         end
         ret
     end
+    name := lx_sub(L, start, namelen)
     if (term == 10 or term == 0) and lp.LookupKeyword(L.pack, name) == tok.TK_KW_END:
         emit(L, tok.TK_KW_END, b, name)
         layout_close_block(L)
@@ -524,6 +897,7 @@ func layout_step(L &: Lx):
     end
     if L.layout_sub == LX_SUB_VALUE:
         layout_value(L)
+        L.layout_attr = false
         L.layout_sub = LX_SUB_NAME
         ret
     end

@@ -1,0 +1,288 @@
+/*
+ * Salam Programming Language (2024-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ * Born from a decade of language design experience (since 2018)
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package markdown
+
+import str
+
+func _frontmatter(d &: Document, src: str, n: int): int:
+    bp := src as u8*
+    mut st := 0
+    if n >= 3 and (bp[0] as int) == 0xEF and (bp[1] as int) == 0xBB and (bp[2] as int) == 0xBF: st = 3 end
+    if not d.opts.frontmatter: ret st end
+    c := _at(bp, n, st)
+    if (c != 45 and c != 43) or _at(bp, n, st + 1) != c or _at(bp, n, st + 2) != c: ret st end
+    mut j := st + 3
+    until j < n and _issp(bp[j] as int):
+        j++
+    end
+    if j < n and (bp[j] as int) != 10 and (bp[j] as int) != 13: ret st end
+    mut i := j
+    if _at(bp, n, i) == 13: i++ end
+    if _at(bp, n, i) == 10: i++ end
+    body := i
+    until i < n:
+        mut e := i
+        until e < n and (bp[e] as int) != 10 and (bp[e] as int) != 13:
+            e++
+        end
+        mut isclose := false
+        if e - i >= 3:
+            if (bp[i] as int) == c and (bp[i + 1] as int) == c and (bp[i + 2] as int) == c and _allblank(src, i + 3, e):
+                isclose = true
+            end
+            if c == 45 and (bp[i] as int) == 46 and (bp[i + 1] as int) == 46 and (bp[i + 2] as int) == 46 and _allblank(src, i + 3, e):
+                isclose = true
+            end
+        end
+        if isclose:
+            d.meta = _own(d, _sub(src, body, i - body))
+            d.meta_kind = c == 45 ? "yaml" : "toml"
+            mut nx := e
+            if _at(bp, n, nx) == 13: nx++ end
+            if _at(bp, n, nx) == 10: nx++ end
+            ret nx
+        end
+        i = e
+        if _at(bp, n, i) == 13: i++ end
+        if _at(bp, n, i) == 10: i++ end
+    end
+    ret st
+end
+
+func _task(d &: Document, it: int):
+    fc := d.fst.Get(it)
+    if fc < 0 or d.kind.Get(fc) != kind_paragraph: ret end
+    s := d.s1.Get(fc)
+    n := s.Len()
+    bp := s as u8*
+    if n < 5 or (bp[0] as int) != 91 or (bp[2] as int) != 93: ret end
+    c := bp[1] as int
+    if c != 32 and c != 120 and c != 88: ret end
+    if not _issp(bp[3] as int): ret end
+    rest := _sub(s, 4, n - 4)
+    if _allblank(rest, 0, rest.Len()):
+        _fs(rest)
+        ret
+    end
+    _setbit(d, it, ST_TASK, true)
+    _setbit(d, it, ST_DONE, c != 32)
+    mut e := 4
+    d.s1.Set(fc, _own(d, rest))
+    if e > 0: e = 0 end
+end
+
+func _alert(d &: Document, bq: int):
+    fc := d.fst.Get(bq)
+    if fc < 0 or d.kind.Get(fc) != kind_paragraph: ret end
+    s := d.s1.Get(fc)
+    n := s.Len()
+    bp := s as u8*
+    if n < 4 or (bp[0] as int) != 91 or (bp[1] as int) != 33: ret end
+    mut e := 2
+    until e < n and (bp[e] as int) != 93 and _isalpha(bp[e] as int):
+        e++
+    end
+    if _at(bp, n, e) != 93: ret end
+    mut t := ""
+    if _ieq(bp, n, 2, "note") and e == 6: t = "note" end
+    if _ieq(bp, n, 2, "tip") and e == 5: t = "tip" end
+    if _ieq(bp, n, 2, "important") and e == 11: t = "important" end
+    if _ieq(bp, n, 2, "warning") and e == 9: t = "warning" end
+    if _ieq(bp, n, 2, "caution") and e == 9: t = "caution" end
+    if t == "": ret end
+    mut q := e + 1
+    until q < n and _issp(bp[q] as int):
+        q++
+    end
+    if q < n and (bp[q] as int) != 10: ret end
+    d.kind.Set(bq, kind_alert)
+    d.s2.Set(bq, t)
+    if q >= n:
+        _unlink(d, fc)
+    else:
+        rest := _sub(s, q + 1, n - q - 1)
+        d.s1.Set(fc, _own(d, rest))
+    end
+end
+
+func _head_attrs(d &: Document, h: int):
+    s := d.s1.Get(h)
+    n := s.Len()
+    bp := s as u8*
+    if n < 3 or (bp[n - 1] as int) != 125: ret end
+    mut j := n - 2
+    until j >= 0 and (bp[j] as int) != 123:
+        j--
+    end
+    if j < 0: ret end
+    mut e := 0
+    at := _parse_attrs(s, bp, n, j, e)
+    if at == "" or e != n: ret end
+    _sets3(d, h, at)
+    raw := _sub(s, 0, j)
+    t := raw.Trim()
+    _fs(raw)
+    _sets1(d, h, t)
+end
+
+func _post(d &: Document):
+    repeat d.kind.Len() in nd:
+        if d.parent.Get(nd) < 0 and nd != d.root: continue end
+        k := d.kind.Get(nd)
+        if k == kind_item and d.opts.tasklists:
+            _task(d, nd)
+        else k == kind_block_quote and d.opts.alerts:
+            _alert(d, nd)
+        else k == kind_heading and d.opts.attributes:
+            _head_attrs(d, nd)
+        end
+    end
+end
+
+func _text_blocks(d: Document, sb &: str.StringBuilder, nd: int, prefix: str):
+    mut c := d.fst.Get(nd)
+    mut idx := 0
+    until c >= 0:
+        k := d.kind.Get(c)
+        idx++
+        if k == kind_list or k == kind_def_list or k == kind_block_quote or k == kind_alert or k == kind_container or k == kind_footnote_def or k == kind_item or k == kind_def_desc:
+            if k == kind_item:
+                if _has(d, nd, ST_ORDERED):
+                    str.BufAppend(sb, str.FromInt((d.num.Get(nd) + idx - 1) as i64) + ". ")
+                else:
+                    str.BufAppend(sb, "- ")
+                end
+            end
+            _text_blocks(d, sb, c, prefix)
+        else k == kind_code_block or k == kind_math_block or k == kind_html_block:
+            str.BufAppend(sb, d.s1.Get(c))
+            str.BufAppendChar(sb, 10)
+        else k == kind_thematic_break:
+            str.BufAppend(sb, "---\n")
+        else k == kind_table:
+            mut row := d.fst.Get(c)
+            until row >= 0:
+                mut cell := d.fst.Get(row)
+                mut first := true
+                until cell >= 0:
+                    if not first: str.BufAppend(sb, "\t") end
+                    first = false
+                    _plain(d, cell, sb)
+                    cell = d.nxt.Get(cell)
+                end
+                str.BufAppendChar(sb, 10)
+                row = d.nxt.Get(row)
+            end
+        else:
+            _plain(d, c, sb)
+            str.BufAppendChar(sb, 10)
+        end
+        c = d.nxt.Get(c)
+    end
+end
+
+func _kname(k: int): str:
+    if k == kind_document: ret "document" end
+    if k == kind_block_quote: ret "block_quote" end
+    if k == kind_list: ret "list" end
+    if k == kind_item: ret "item" end
+    if k == kind_paragraph: ret "paragraph" end
+    if k == kind_heading: ret "heading" end
+    if k == kind_thematic_break: ret "thematic_break" end
+    if k == kind_code_block: ret "code_block" end
+    if k == kind_html_block: ret "html_block" end
+    if k == kind_table: ret "table" end
+    if k == kind_table_row: ret "table_row" end
+    if k == kind_table_cell: ret "table_cell" end
+    if k == kind_footnote_def: ret "footnote_definition" end
+    if k == kind_def_list: ret "definition_list" end
+    if k == kind_def_term: ret "definition_term" end
+    if k == kind_def_desc: ret "definition_description" end
+    if k == kind_math_block: ret "math_block" end
+    if k == kind_container: ret "container" end
+    if k == kind_alert: ret "alert" end
+    if k == kind_text: ret "text" end
+    if k == kind_soft_break: ret "softbreak" end
+    if k == kind_line_break: ret "linebreak" end
+    if k == kind_code: ret "code" end
+    if k == kind_html_inline: ret "html_inline" end
+    if k == kind_emph: ret "emph" end
+    if k == kind_strong: ret "strong" end
+    if k == kind_link: ret "link" end
+    if k == kind_image: ret "image" end
+    if k == kind_strike: ret "strikethrough" end
+    if k == kind_foot_ref: ret "footnote_reference" end
+    if k == kind_math_inline: ret "math" end
+    if k == kind_highlight: ret "highlight" end
+    if k == kind_insert: ret "insert" end
+    if k == kind_sub: ret "subscript" end
+    if k == kind_sup: ret "superscript" end
+    if k == kind_inline_note: ret "inline_note" end
+    if k == kind_wiki_link: ret "wikilink" end
+    if k == kind_abbr: ret "abbreviation" end
+    ret "unknown"
+end
+
+func _dump(d: Document, sb &: str.StringBuilder, nd: int, depth: int):
+    repeat depth:
+        str.BufAppend(sb, "  ")
+    end
+    k := d.kind.Get(nd)
+    str.BufAppend(sb, "(" + _kname(k))
+    if k == kind_heading:
+        str.BufAppend(sb, " level=" + str.FromInt(d.num.Get(nd) as i64))
+    end
+    if k == kind_list:
+        mut t := " bullet"
+        if _has(d, nd, ST_ORDERED): t = " ordered start=" + str.FromInt(d.num.Get(nd) as i64) end
+        if _has(d, nd, ST_TIGHT): t += " tight" end
+        str.BufAppend(sb, t)
+    end
+    s1 := d.s1.Get(nd)
+    if s1 != "" and d.fst.Get(nd) < 0:
+        str.BufAppend(sb, " \"")
+        mut q := 0
+        sp := s1 as u8*
+        sn := s1.Len()
+        until q < sn:
+            c := sp[q] as int
+            if c == 10:
+                str.BufAppend(sb, "\\n")
+            else c == 34 or c == 92:
+                str.BufAppendChar(sb, 92)
+                str.BufAppendChar(sb, c)
+            else:
+                str.BufAppendChar(sb, c)
+            end
+            q++
+        end
+        str.BufAppend(sb, "\"")
+    end
+    if (k == kind_link or k == kind_image) and d.s1.Get(nd) != "":
+        str.BufAppend(sb, " dest=" + d.s1.Get(nd))
+    end
+    mut c := d.fst.Get(nd)
+    if c >= 0:
+        str.BufAppendChar(sb, 10)
+        until c >= 0:
+            _dump(d, sb, c, depth + 1)
+            c = d.nxt.Get(c)
+        end
+        repeat depth:
+            str.BufAppend(sb, "  ")
+        end
+    end
+    str.BufAppend(sb, ")\n")
+end

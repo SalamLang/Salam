@@ -1,12 +1,11 @@
 /*
- * Salam Programming Language (2024-2026)
+ * Salam Programming Language (2018-2026)
  *
  *   +-------------------+
  *   |     S A L A M     |
  *   +-------------------+
  *
  * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
- * Born from a decade of language design experience (since 2018)
  *
  * Repository: https://github.com/SalamLang/Salam
  *
@@ -20,8 +19,12 @@ import net.internal.rawsock
 import pool
 import chan
 import net.tunnel
+import tls
 
 const RELAY_BUF := 16384
+const RELAY_HALF_MS := 120000
+const PROBE_MIN_MS := 1500
+const PROBE_SPAN_MS := 3000
 
 struct _PipeJob:
     pub st: ConnState* = null
@@ -34,6 +37,9 @@ pub struct ServerState:
     @en "ls"
     @fa "شنونده"
     pub ls: tcp.Server = tcp.Server {}
+    @en "host"
+    @fa "میزبان شنود"
+    pub host: str = ""
     @en "method"
     @fa "روش"
     pub method: Method = Method {}
@@ -55,6 +61,15 @@ pub struct ServerState:
     @en "obfs_mode"
     @fa "حالت پوشش"
     pub obfs_mode: str = ""
+    @en "users"
+    @fa "کاربران"
+    pub users: HashMap<str, Buf> = HashMap {} as HashMap<str, Buf>
+    @en "user_names"
+    @fa "نام کاربران"
+    pub user_names: HashMap<str, str> = HashMap {} as HashMap<str, str>
+    @en "user_n"
+    @fa "تعداد کاربران"
+    pub user_n: int = 0
 end
 
 @en "Server"
@@ -63,6 +78,33 @@ pub struct Server:
     @en "st"
     @fa "وضعیت"
     pub st: ServerState* = null
+end
+
+func _take_eih(ss: ServerState*, st: ConnState*): int:
+    if st.dec.inb.len - st.dec.off < 16:
+        ret 0
+    end
+    kl := st.method.key_len
+    h := mem.AllocateZeroed(16 as u64)
+    defer mem.Free(h)
+    if not EihOpen(
+        ss.key.p, kl, st.dec.salt.p, st.method.salt_len, _at(st.dec.inb.p, st.dec.off), h
+    ):
+        ret -1
+    end
+    id := HexOf(h, 16)
+    if not ss.users.Has(id):
+        ret -1
+    end
+    uk := ss.users.Get(id)
+    st.user = ss.user_names.Get(id)
+    st.dec.off += 16
+    tls.AeadFree(st.dec.ctx)
+    st.dec.ctx = _open_ctx(st.method, uk.p, st.dec.salt.p)
+    EncoderFree(st.enc)
+    st.enc = NewEncoderRandom(st.method, uk.p)
+    st.eih_done = true
+    ret 1
 end
 
 func _handshake(ss: ServerState*, st: ConnState*): bool:
@@ -76,11 +118,20 @@ func _handshake(ss: ServerState*, st: ConnState*): bool:
             Feed(st.dec, st.rd, n)
             if not checked and TakeSalt(st.dec):
                 checked = true
-                if not FilterCheck(ss.filter, st.dec.salt.p, st.method.salt_len):
+                if FilterSeen(ss.filter, st.dec.salt.p, st.method.salt_len):
                     res = 0
                 end
             end
-            if res == 2:
+            mut ready := true
+            if res == 2 and ss.user_n > 0 and st.dec.have_salt and not st.eih_done:
+                er := _take_eih(ss, st)
+                if er < 0:
+                    res = 0
+                else er == 0:
+                    ready = false
+                end
+            end
+            if res == 2 and ready:
                 mut more := true
                 until more:
                     r := _next(st)
@@ -107,6 +158,9 @@ func _handshake(ss: ServerState*, st: ConnState*): bool:
             end
         end
     end
+    if res == 1 and not FilterCheck(ss.filter, st.dec.salt.p, st.method.salt_len):
+        res = 0
+    end
     ret res == 1
 end
 
@@ -119,10 +173,26 @@ func _server_state(ss: ServerState*): ConnState*:
     ret st
 end
 
-func _server_conn(ss: ServerState*, raw: tcp.Conn): Conn:
+func _probe_drain(st: ConnState*):
+    tcp.SetReadDeadline(st.sock, PROBE_MIN_MS + _rand_int(PROBE_SPAN_MS))
+    limit := 4096 + _rand_int(60000)
+    mut total := 0
+    until total < limit:
+        n := tcp.ReadBytes(st.sock, st.rd, RD_SIZE)
+        if n <= 0:
+            break
+        end
+        total += n
+    end
+end
+
+func _server_conn(ss: ServerState*, raw: tcp.Conn, drain: bool): Conn:
     st := _server_state(ss)
     st.sock = raw
     if not _handshake(ss, st):
+        if drain:
+            _probe_drain(st)
+        end
         _raw_shutdown(st)
         tcp.Close(raw)
         _free_state(st)
@@ -147,12 +217,16 @@ func _pipe_down(job: _PipeJob*):
         end
     end
     mem.Free(buf)
-    _raw_shutdown(st)
-    rawsock.Shutdown(rawsock.Socket { fd = job.tgt.fd })
+    if st.use_up:
+        _raw_shutdown(st)
+    else:
+        _shut_wr(st.sock.fd)
+        tcp.SetReadDeadline(st.sock, RELAY_HALF_MS)
+    end
 end
 
 func _serve_one(ss: ServerState*, raw: tcp.Conn, handler: func (Conn)):
-    c := _server_conn(ss, raw)
+    c := _server_conn(ss, raw, true)
     if c.st != null:
         handler(c)
     end
@@ -160,21 +234,13 @@ end
 
 func _serve_next(ss: ServerState*, handler: func (Conn), jobs: chan.Chan<i64>):
     mut ok := true
-    fd := jobs.recv(ok)
+    fd := jobs.Recv(ok)
     if ok:
         _serve_one(ss, tcp.Conn { fd = fd }, handler)
     end
 end
 
-@en "Listen"
-@fa "گوش دادن"
-pub func Listen(port: int, method: str, password: str): Server:
-    ret ListenObfs(port, method, password, "")
-end
-
-@en "ListenObfs"
-@fa "گوش دادن با پوشش"
-pub func ListenObfs(port: int, method: str, password: str, obfs: str): Server:
+func _listen(host: str, port: int, method: str, password: str, obfs: str): Server:
     m := LookupMethod(method)
     if not m.ok:
         ret Server {}
@@ -183,23 +249,72 @@ pub func ListenObfs(port: int, method: str, password: str, obfs: str): Server:
     if key.bad:
         ret Server {}
     end
-    ls := tcp.Bind(port)
+    mut ls := tcp.Server {}
+    if host == "":
+        ls = tcp.Bind(port)
+    else:
+        ls = tcp.Server { fd = rawsock.ListenOn(host, port, rawsock.SOCK_STREAM).fd, port = port }
+    end
     if not tcp.Ok(ls):
         mut k := key
         BufFree(k)
         ret Server {}
     end
-    ss := mem.AllocateZeroed(sizeof(ServerState) as u64) as ServerState*
+    ss := mem.AllocateZeroed(size(ServerState) as u64) as ServerState*
     ss.ls = ls
+    ss.host = host
     ss.method = m
     ss.key = key
     ss.filter = NewSaltFilter(100000)
     ss.workers = pool.NewElastic(2 as i64, 512 as i64, 64 as i64)
     ss.jobs = chan.Chan {} as chan.Chan<i64>
-    ss.jobs.init(1024 as i64)
+    ss.users = HashMap {} as HashMap<str, Buf>
+    ss.user_names = HashMap {} as HashMap<str, str>
+    ss.jobs.Init(
+        1024 as i64
+    )
     ss.stop = mem.AllocateZeroed(8 as u64) as i64*
     ss.obfs_mode = obfs
     ret Server { st = ss }
+end
+
+@en "Listen"
+@fa "گوش دادن"
+pub func Listen(port: int, method: str, password: str): Server:
+    ret ListenObfs(port, method, password, "")
+end
+
+@en "ListenOn"
+@fa "گوش دادن روی نشانی"
+pub func ListenOn(host: str, port: int, method: str, password: str, obfs: str): Server:
+    ret _listen(host, port, method, password, obfs)
+end
+
+@en "ListenObfs"
+@fa "گوش دادن با پوشش"
+pub func ListenObfs(port: int, method: str, password: str, obfs: str): Server:
+    ret _listen("", port, method, password, obfs)
+end
+
+@en "AddUser"
+@fa "افزودن کاربر"
+pub func AddUser(s: Server, name: str, password: str): bool:
+    ss := s.st
+    if ss == null or not ss.method.v2022 or ss.method.kind == tls.AEAD_CHACHA20_POLY1305:
+        ret false
+    end
+    k := MakeKey(ss.method, password)
+    if k.bad:
+        ret false
+    end
+    h := mem.AllocateZeroed(16 as u64)
+    IdentityHash(k.p, ss.method.key_len, h)
+    id := HexOf(h, 16)
+    mem.Free(h)
+    ss.users.Put(id, k)
+    ss.user_names.Put(id, name)
+    ss.user_n = ss.users.Size()
+    ret true
 end
 
 @en "ServerOk"
@@ -225,7 +340,7 @@ pub func Accept(s: Server): Conn:
         if not tcp.ConnOk(raw):
             done = true
         else:
-            res = _server_conn(ss, raw)
+            res = _server_conn(ss, raw, false)
             if res.st != null:
                 done = true
             end
@@ -261,12 +376,13 @@ pub func Relay(c: Conn):
         Close(c)
         ret
     end
-    job := mem.AllocateZeroed(sizeof(_PipeJob) as u64) as _PipeJob*
+    job := mem.AllocateZeroed(size(_PipeJob) as u64) as _PipeJob*
     job.st = st
     job.tgt = tgt
     th := spawn(_pipe_down, job)
     buf := mem.Allocate(RELAY_BUF as u64)
     mut go := true
+    mut hard := false
     until go:
         n := Read(c, buf, RELAY_BUF)
         if n <= 0:
@@ -275,12 +391,18 @@ pub func Relay(c: Conn):
             w := tcp.WriteBytes(tgt, buf, n)
             if w < n:
                 go = false
+                hard = true
             end
         end
     end
     mem.Free(buf)
-    _raw_shutdown(st)
-    rawsock.Shutdown(rawsock.Socket { fd = tgt.fd })
+    if hard:
+        _raw_shutdown(st)
+        rawsock.Shutdown(rawsock.Socket { fd = tgt.fd })
+    else:
+        _shut_wr(tgt.fd)
+        tcp.SetReadDeadline(tgt, RELAY_HALF_MS)
+    end
     join(th)
     mem.Free(job as void*)
     tcp.Close(tgt)
@@ -296,7 +418,7 @@ pub func Serve(s: Server, handler: func (Conn)):
     until atomic_load(ss.stop) == 0 as i64:
         raw := tcp.Accept(ss.ls)
         if tcp.ConnOk(raw) and atomic_load(ss.stop) == 0 as i64:
-            jobs.send(raw.fd)
+            jobs.Send(raw.fd)
             pool.Submit(ss.workers, task)
         else tcp.ConnOk(raw):
             tcp.Close(raw)
@@ -319,10 +441,7 @@ pub func Stop(s: Server):
     end
     atomic_store(ss.stop, 1 as i64)
     rawsock.Shutdown(rawsock.Socket { fd = ss.ls.fd })
-    wake := tcp.Dial("127.0.0.1", tcp.Port(ss.ls))
-    if tcp.ConnOk(wake):
-        tcp.Close(wake)
-    end
+    tcp.WakeServer(ss.host, tcp.Port(ss.ls))
 end
 
 @en "Destroy"
@@ -334,9 +453,17 @@ pub func Destroy(s: Server):
     end
     tcp.CloseServer(ss.ls)
     pool.Stop(ss.workers)
-    ss.jobs.close()
-    ss.jobs.free()
+    ss.jobs.Close()
+    ss.jobs.Free()
     FilterFree(ss.filter)
+    each uid, uk in ss.users:
+        mut kk := uk
+        BufWipe(kk)
+        BufFree(kk)
+        mem.Free(uid as void*)
+    end
+    ss.users.Free()
+    ss.user_names.Free()
     BufWipe(ss.key)
     BufFree(ss.key)
     mem.Free(ss.stop as void*)

@@ -10,7 +10,14 @@ exp="$6"
 shift 6
 if [ "$#" -eq 1 ] && [ "$1" = "-" ]; then shift; fi
 
-case "$f" in /* | [A-Za-z]:*) : ;; *) f="$(pwd)/$f" ;; esac
+frel=""
+case "$f" in
+/* | [A-Za-z]:*) : ;;
+*)
+    frel="$f"
+    f="$(pwd)/$f"
+    ;;
+esac
 case "$WORK" in /* | [A-Za-z]:*) : ;; *) WORK="$(pwd)/$WORK" ;; esac
 
 jobid=$(echo "$label" | tr '/ ' '__')
@@ -22,6 +29,17 @@ mkdir -p "$jobdir"
 exe="$WORK/exe_$jobid.exe"
 rm -f "$exe"
 
+if [ -n "$frel" ]; then
+    top="${frel%%/*}"
+    root="${f%"/$frel"}"
+    if [ ! -e "$jobdir/$top" ] && ln -s "$root/$top" "$jobdir/$top" 2>/dev/null; then
+        f="$frel"
+        for entry in "$root"/*; do
+            name="${entry##*/}"
+            [ -e "$jobdir/$name" ] || ln -s "$entry" "$jobdir/$name" 2>/dev/null
+        done
+    fi
+fi
 buildlog="$jobdir/build.log"
 build_once() {
     if [ -n "${SALAM_CC:-}" ]; then
@@ -49,16 +67,27 @@ if [ ! -x "$exe" ]; then
 fi
 
 want=$(tr -d '\r' <"$exp")
+limit=30
+if [ -f "${f%.salam}.timeout" ]; then
+    limit=$(tr -d '\r\n' <"${f%.salam}.timeout")
+fi
+limit=${SALAM_TEST_TIMEOUT:-$limit}
 got=""
 _timedout=0
 _try=1
 _runout="$jobdir/run.out"
+# shellcheck disable=SC3045
+ulimit -c 0 2>/dev/null
 while [ "$_try" -le 4 ]; do
     exec 3>&2 2>/dev/null
-    (timeout "${SALAM_TEST_TIMEOUT:-30}" "$exe" 2>&1 3>&-) >"$_runout"
+    if [ -f "${f%.salam}.x11" ] && [ -z "${DISPLAY:-}" ]; then
+        (timeout "$limit" xvfb-run -a "$exe" 2>&1 3>&-) >"$_runout"
+    else
+        (timeout "$limit" "$exe" 2>&1 3>&-) >"$_runout"
+    fi
     _rc=$?
     exec 2>&3 3>&-
-    got=$(tr -d '\r' <"$_runout" 2>/dev/null)
+    got=$(tr -d '\r' <"$_runout" 2>/dev/null | sed -E 's|(<meta name="generator" content="Salam/)[^"]*"|\1VERSION"|g;/^timeout: the monitored command dumped core$/d;/^Aborted( \(core dumped\))?$/d')
     _timedout=0
     [ "$_rc" -eq 124 ] && _timedout=1
     if [ "$got" = "$want" ]; then break; fi
@@ -78,7 +107,7 @@ else
         echo "  exit $_rc, want $(tr -d '\r\n' <"$_rcfile")"
     fi
     if [ "$_timedout" -eq 1 ]; then
-        echo "  timed out after ${SALAM_TEST_TIMEOUT:-30}s on attempt $_try of 4 - it hung, it did not finish and print this"
+        echo "  timed out after ${limit}s on attempt $_try of 4 - it hung, it did not finish and print this"
         echo "  anything it had not flushed died with it, so the text below may be short"
     fi
     echo "  expected: $(echo "$want" | tr '\n' '|')"

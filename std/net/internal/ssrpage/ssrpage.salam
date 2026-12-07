@@ -1,0 +1,1293 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+@en "net/internal/ssrpage"
+@fa "برگه رندر"
+package ssrpage
+
+import net.ssr
+import net.http
+import encoding.json
+import sync
+import str
+import fs
+import filepath
+import os
+import io
+import env
+import time
+import conv
+import net.router
+import net.devreload
+import mem
+import gui.style
+import web.svgsafe
+
+if SALAM_OS_WINDOWS:
+    extern:
+        func GetCurrentThreadId(): u32
+    end
+else:
+    if not SALAM_OS_WASM:
+        extern:
+            func pthread_self(): usize
+        end
+    end
+end
+
+const _SHELL_FILE := ".shell.html"
+
+const _STATE_OPEN := "<script type=\"application/json\" id=\"__salam\">"
+
+const _PG_STYLE_CAP := 512
+
+mut _pg_mu := sync.NewMutex()
+
+mut _pg_active := false
+
+mut _pg_owner := 0 as i64
+
+mut _pg_start := 0 as i64
+
+mut _pg_shell := ""
+
+mut _pg_base := ""
+
+mut _pg_title := ""
+
+mut _pg_title_heap := false
+
+mut _pg_write := ""
+
+mut _pg_write_heap := false
+
+mut _pg_skip := false
+
+mut _pg_num := 0
+
+mut _pg_nop := 0
+
+mut _pg_owned := Vector {} as Vector<int>
+
+mut _pg_call_keys := Vector {} as Vector<str>
+
+mut _pg_call_vals := Vector {} as Vector<str>
+
+mut _pg_temps := Vector {} as Vector<str>
+
+mut _pg_style_index := HashMap {} as HashMap<str, int>
+
+mut _pg_style_keys := Vector {} as Vector<str>
+
+mut _pg_style_names := Vector {} as Vector<str>
+
+mut _pg_style_rules := Vector {} as Vector<str>
+
+mut _pg_style_used := Vector {} as Vector<int>
+
+mut _pg_row_next := Vector {} as Vector<int>
+
+mut _pg_row_cur := Vector {} as Vector<int>
+
+if SALAM_OS_WINDOWS:
+    func _pg_tid(): i64:
+        ret GetCurrentThreadId() as i64
+    end
+else:
+    if SALAM_OS_WASM:
+        func _pg_tid(): i64:
+            ret 1
+        end
+    else:
+        func _pg_tid(): i64:
+            ret pthread_self() as i64
+        end
+    end
+end
+
+func _pg_clear_text():
+    if _pg_title_heap: mem.Free(_pg_title as void*) end
+    if _pg_write_heap: mem.Free(_pg_write as void*) end
+    _pg_title = ""
+    _pg_write = ""
+    _pg_title_heap = false
+    _pg_write_heap = false
+end
+
+func _pg_free_temps():
+    each t in _pg_temps:
+        mem.Free(t as void*)
+    end
+    _pg_temps.Clear()
+end
+
+func _pg_free_styles():
+    _pg_style_used.Clear()
+    if _pg_style_keys.Len() < _PG_STYLE_CAP:
+        ret
+    end
+    each name in _pg_style_names:
+        mem.Free(name as void*)
+    end
+    each rule in _pg_style_rules:
+        mem.Free(rule as void*)
+    end
+    _pg_style_index.Free()
+    each key in _pg_style_keys:
+        mem.Free(key as void*)
+    end
+    _pg_style_keys.Clear()
+    _pg_style_names.Clear()
+    _pg_style_rules.Clear()
+end
+
+func _pg_free_calls():
+    each k in _pg_call_keys:
+        mem.Free(k as void*)
+    end
+    each v in _pg_call_vals:
+        mem.Free(v as void*)
+    end
+    _pg_call_keys.Clear()
+    _pg_call_vals.Clear()
+    _pg_free_temps()
+    _pg_free_styles()
+    _pg_row_next.Clear()
+    _pg_row_cur.Clear()
+end
+
+func _pg_budget_ms(): int:
+    text := env.Get("SALAM_RENDER_TIMEOUT_MS")
+    if text.Len() == 0:
+        ret 3000
+    end
+    ret conv.ParseIntOr(text, 3000) as int
+end
+
+func _pg_over_budget(): bool:
+    budget := _pg_budget_ms()
+    if budget <= 0 or _pg_call_keys.Len() == 0:
+        ret false
+    end
+    ret (time.NowNanos() - _pg_start) / (1000000 as i64) > (budget as i64)
+end
+
+func _pg_byte(s: str, i: int): int:
+    p := (s as void*) as u8*
+    ret p[i] as int
+end
+
+func _pg_style_hash(text: str): str:
+    mut h := 2166136261 as u64
+    n := str.ByteLen(text)
+    mut i := 0
+    until i < n:
+        lead := _pg_byte(text, i)
+        mut cp := lead
+        mut width := 1
+        if lead >= 240:
+            cp = lead & 7
+            width = 4
+        else lead >= 224:
+            cp = lead & 15
+            width = 3
+        else lead >= 192:
+            cp = lead & 31
+            width = 2
+        end
+        mut k := 1
+        until k < width:
+            cp = (cp << 6) | (_pg_byte(text, i + k) & 63)
+            k++
+        end
+        i += width
+        if cp > 65535:
+            cp -= 65536
+            h = ((h ^ ((55296 + (cp >> 10)) as u64)) * (16777619 as u64)) & (4294967295 as u64)
+            cp = 56320 + (cp & 1023)
+        end
+        h = ((h ^ (cp as u64)) * (16777619 as u64)) & (4294967295 as u64)
+    end
+    ret str.FromInt(h as i64)
+end
+
+func _pg_style_head(html: str): str:
+    at := html.Find("</head>")
+    if _pg_style_used.Len() == 0 or at < 0:
+        ret ""
+    end
+    p1 := html.Substr(0, at)
+    p2 := html.Substr(at, html.Len() - at)
+    mut sb := str.NewBuilder()
+    str.BufAppend(sb, p1)
+    str.BufAppend(sb, "<style data-salam=\"ssr\">")
+    each i in _pg_style_used:
+        str.BufAppend(sb, _pg_style_rules.Get(i))
+    end
+    str.BufAppend(sb, "</style>")
+    str.BufAppend(sb, p2)
+    out := str.BufStr(sb)
+    str.BufFree(sb)
+    mem.Free(p1 as void*)
+    mem.Free(p2 as void*)
+    ret out
+end
+
+func _pg_style_key(prop: int, state: int, text: str): str:
+    mut sb := str.NewBuilder()
+    pt := str.FromInt(prop as i64)
+    st := str.FromInt(state as i64)
+    str.BufAppend(sb, pt)
+    str.BufAppend(sb, "/")
+    str.BufAppend(sb, st)
+    str.BufAppend(sb, "/")
+    str.BufAppend(sb, text)
+    out := str.BufStr(sb)
+    str.BufFree(sb)
+    mem.Free(pt as void*)
+    mem.Free(st as void*)
+    ret out
+end
+
+func _pg_style_name(key: str): str:
+    hash := _pg_style_hash(key)
+    mut nb := str.NewBuilder()
+    str.BufAppend(nb, "s")
+    str.BufAppend(nb, hash)
+    out := str.BufStr(nb)
+    str.BufFree(nb)
+    mem.Free(hash as void*)
+    ret out
+end
+
+func _pg_style_add(prop: int, state: int, text: str, key: str): int:
+    mut v := style.Value {}
+    if not style.Parse(prop, text, v):
+        ret -1
+    end
+    css := style.Css(prop, v)
+    v.items.Free()
+    v.starts.Free()
+    if css.Len() == 0:
+        ret -1
+    end
+    name := _pg_style_name(key)
+    _pg_style_names.Push(name)
+    _pg_style_rules.Push(_pg_style_rule(name, state, css))
+    at := _pg_style_names.Len() - 1
+    kept := str.Clone(key)
+    _pg_style_keys.Push(kept)
+    _pg_style_index.Put(kept, at)
+    ret at
+end
+
+func _pg_style_rule(name: str, state: int, css: str): str:
+    suffixes := [
+        "", ":hover", ":focus", ":focus-within", ":active", ":disabled", ":checked", ":invalid",
+        "::placeholder", "::selection", ":focus-visible"
+    ]
+    mut sb := str.NewBuilder()
+    str.BufAppend(sb, ".")
+    str.BufAppend(sb, name)
+    if state >= 0 and state < len(suffixes):
+        str.BufAppend(sb, suffixes[state])
+    end
+    str.BufAppend(sb, "{")
+    safe := str.Replace(css, "</", "<\\/")
+    str.BufAppend(sb, safe)
+    str.BufAppend(sb, "}")
+    out := str.BufStr(sb)
+    str.BufFree(sb)
+    mem.Free(safe as void*)
+    ret out
+end
+
+func _pg_hex(b: int): int:
+    if b >= 48 and b <= 57: ret b - 48 end
+    if b >= 65 and b <= 70: ret b - 55 end
+    if b >= 97 and b <= 102: ret b - 87 end
+    ret -1
+end
+
+func _pg_decode(s: str): str:
+    mut sb := str.NewBuilder()
+    defer str.BufFree(sb)
+    n := s.Len()
+    mut i := 0
+    until i < n:
+        b := _pg_byte(s, i)
+        if b == 37 and i + 2 < n + 0 and _pg_hex(
+            _pg_byte(s, i + 1)
+        ) >= 0 and _pg_hex(_pg_byte(s, i + 2)) >= 0:
+            v := _pg_hex(_pg_byte(s, i + 1)) * 16 + _pg_hex(_pg_byte(s, i + 2))
+            if v == 47 or v == 37 or v == 38 or v == 61 or v == 35 or v == 63 or v == 43:
+                str.BufAppendChar(sb, 37)
+                str.BufAppendChar(
+                    sb, _pg_byte(s, i + 1) >= 97 ? _pg_byte(s, i + 1) - 32 : _pg_byte(s, i + 1)
+                )
+                str.BufAppendChar(
+                    sb, _pg_byte(s, i + 2) >= 97 ? _pg_byte(s, i + 2) - 32 : _pg_byte(s, i + 2)
+                )
+            else:
+                str.BufAppendChar(sb, v)
+            end
+            i += 3
+        else:
+            str.BufAppendChar(sb, b)
+            i++
+        end
+    end
+    ret str.BufStr(sb)
+end
+
+func _pg_encode(s: str): str:
+    mut sb := str.NewBuilder()
+    defer str.BufFree(sb)
+    digits := "0123456789ABCDEF"
+    n := s.Len()
+    mut i := 0
+    until i < n:
+        b := _pg_byte(s, i)
+        keep := (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or
+            b == 45 or b == 46 or b == 95 or b == 126 or b == 47 or b == 63 or b == 38 or b == 61 or
+            b == 37 or b == 43 or b == 58 or b == 64 or b == 44 or b == 59 or b == 36 or b == 33 or
+            b == 42
+        if keep:
+            str.BufAppendChar(sb, b)
+        else:
+            str.BufAppendChar(sb, 37)
+            str.BufAppendChar(sb, _pg_byte(digits, b / 16))
+            str.BufAppendChar(sb, _pg_byte(digits, b % 16))
+        end
+        i++
+    end
+    ret str.BufStr(sb)
+end
+
+func _pg_at(html: str, at: int, want: str): bool:
+    n := want.Len()
+    if at < 0 or at + n > html.Len(): ret false end
+    mut i := 0
+    until i < n:
+        if _pg_byte(html, at + i) != _pg_byte(want, i): ret false end
+        i++
+    end
+    ret true
+end
+
+func _pg_swap(s: str, find: str, with: str): str:
+    r := str.Replace(s, find, with)
+    mem.Free(s as void*)
+    ret r
+end
+
+func _pg_attr(tag: str, lead: str): str:
+    from := tag.Find(lead)
+    if from < 0: ret str.Clone("") end
+    start := from + lead.Len()
+    rest := tag.Substr(start, tag.Len() - start)
+    stop := rest.Find("\"")
+    out := rest.Substr(0, stop >= 0 ? stop : 0)
+    mem.Free(rest as void*)
+    ret out
+end
+
+func _pg_join(parts: Vector<str>): str:
+    mut sb := str.NewBuilder()
+    each part in parts:
+        str.BufAppend(sb, part)
+    end
+    out := str.BufStr(sb)
+    str.BufFree(sb)
+    ret out
+end
+
+func _pg_head_put(head: str, kind: str, value: str): str:
+    link := kind.StartsWith("link:")
+    name := kind.Substr(5, kind.Len() - 5)
+    keyed := link ? "rel" : (kind.StartsWith("prop:") ? "property" : "name")
+    holds := link ? " href=\"" : " content=\""
+    mut pieces := Vector {} as Vector<str>
+    defer pieces.Free()
+    pieces.Push(link ? "<link " : "<meta ")
+    pieces.Push(keyed)
+    pieces.Push("=\"")
+    pieces.Push(name)
+    pieces.Push("\" ")
+    lead := _pg_join(pieces)
+    from := head.Find(lead)
+    mut stop := -1
+    mut old := str.Clone("")
+    if from >= 0:
+        rest := head.Substr(from, head.Len() - from)
+        k := rest.Find("\">")
+        if k >= 0:
+            stop = from + k
+            tag := rest.Substr(0, k + 1)
+            mem.Free(old as void*)
+            old = _pg_attr(tag, holds)
+            mem.Free(tag as void*)
+        end
+        mem.Free(rest as void*)
+    end
+    mut front := ""
+    mut back := ""
+    if stop >= 0:
+        front = head.Substr(0, from)
+        back = head.Substr(stop + 2, head.Len() - stop - 2)
+    end
+    mut sb := str.NewBuilder()
+    str.BufAppend(sb, stop >= 0 ? front : head)
+    str.BufAppend(sb, lead)
+    str.BufAppend(sb, link ? "href=\"" : "content=\"")
+    str.BufAppend(sb, value)
+    str.BufAppend(sb, "\" data-salam-head=\"")
+    str.BufAppend(sb, kind)
+    str.BufAppend(sb, "\"")
+    if stop >= 0:
+        str.BufAppend(sb, " data-salam-default=\"")
+        str.BufAppend(sb, old)
+        str.BufAppend(sb, "\">")
+        str.BufAppend(sb, back)
+    else:
+        str.BufAppend(sb, ">")
+    end
+    out := str.BufStr(sb)
+    str.BufFree(sb)
+    mem.Free(lead as void*)
+    mem.Free(name as void*)
+    mem.Free(old as void*)
+    if stop >= 0:
+        mem.Free(front as void*)
+        mem.Free(back as void*)
+    end
+    ret out
+end
+
+func _pg_view(doc: str, own: str, styled: str, tagged: str): str:
+    if tagged.Len() > 0: ret tagged end
+    if styled.Len() > 0: ret styled end
+    if own.Len() > 0: ret own end
+    ret doc
+end
+
+func _pg_head_title(head: str, title: str): str:
+    a := head.Find("<title>")
+    b := head.Find("</title>")
+    if a < 0 or b < a: ret str.Clone(head) end
+    front := head.Substr(0, a + 7)
+    old := head.Substr(a + 7, b - a - 7)
+    safe := str.Replace(old, "\"", "&quot;")
+    back := head.Substr(b + 8, head.Len() - b - 8)
+    mut sb := str.NewBuilder()
+    str.BufAppend(sb, front)
+    str.BufAppend(sb, title)
+    str.BufAppend(sb, "</title>")
+    if back.Find("<meta name=\"salam-title\" ") < 0:
+        str.BufAppend(sb, "<meta name=\"salam-title\" content=\"")
+        str.BufAppend(sb, safe)
+        str.BufAppend(sb, "\">")
+    end
+    str.BufAppend(sb, back)
+    out := str.BufStr(sb)
+    str.BufFree(sb)
+    mem.Free(safe as void*)
+    mem.Free(front as void*)
+    mem.Free(old as void*)
+    mem.Free(back as void*)
+    ret out
+end
+
+func _pg_unscripted(doc: str, from: int): str:
+    mut sb := str.NewBuilder()
+    mut at := from
+    until at < doc.Len():
+        mut open := str.IndexFrom(doc, "<script", at)
+        if open < 0:
+            open = doc.Len()
+        end
+        piece := doc.Substr(at, open - at)
+        str.BufAppend(sb, piece)
+        mem.Free(piece as void*)
+        close := str.IndexFrom(doc, "</script>", open)
+        at = close < 0 ? doc.Len() : close + 9
+    end
+    out := str.BufStr(sb)
+    str.BufFree(sb)
+    ret out
+end
+
+func _pg_head_apply(doc: str): str:
+    body := doc.Find("<body")
+    cut := doc.Find("</head>")
+    if body < 0 or cut < 0 or doc.Find(" data-salam-meta=\"") < 0: ret "" end
+    mut head := doc.Substr(0, cut)
+    markup := _pg_unscripted(doc, body)
+    mut parts := markup.Split("<")
+    mut kinds := Vector {} as Vector<str>
+    mut values := Vector {} as Vector<str>
+    mut others := str.NewBuilder()
+    each part in parts:
+        tag_end := part.Find(">")
+        if tag_end < 0: continue end
+        tag := part.Substr(0, tag_end)
+        kind := _pg_attr(tag, " data-salam-meta=\"")
+        value := _pg_attr(tag, " data-salam-text=\"")
+        mem.Free(tag as void*)
+        if kind.Len() == 0 or value.Len() == 0 or kind == "status":
+            mem.Free(kind as void*)
+            mem.Free(value as void*)
+            continue
+        end
+        if kind == "alt":
+            space := value.Find(" ")
+            if space > 0:
+                code := value.Substr(0, space)
+                address := value.Substr(space + 1, value.Len() - space - 1)
+                str.BufAppend(others, "<link rel=\"alternate\" hreflang=\"")
+                str.BufAppend(others, code)
+                str.BufAppend(others, "\" href=\"")
+                str.BufAppend(others, address)
+                str.BufAppend(others, "\" data-salam-head=\"alt\">")
+                mem.Free(code as void*)
+                mem.Free(address as void*)
+            end
+            mem.Free(value as void*)
+            mem.Free(kind as void*)
+            continue
+        end
+        mut known := false
+        repeat kinds.Len() in k:
+            if not known and kinds.Get(k) == kind:
+                stale := values.Get(k)
+                mem.Free(stale as void*)
+                values.Set(k, value)
+                known = true
+            end
+        end
+        if known:
+            mem.Free(kind as void*)
+        else:
+            kinds.Push(kind)
+            values.Push(value)
+        end
+    end
+    repeat kinds.Len() in k:
+        kind := kinds.Get(k)
+        next := kind == "title" ? _pg_head_title(head, values.Get(k)) : _pg_head_put(head, kind, values.Get(k))
+        mem.Free(head as void*)
+        head = next
+    end
+    added := str.BufStr(others)
+    str.BufFree(others)
+    rest := doc.Substr(cut, doc.Len() - cut)
+    mut sb := str.NewBuilder()
+    str.BufAppend(sb, head)
+    str.BufAppend(sb, added)
+    str.BufAppend(sb, rest)
+    out := str.BufStr(sb)
+    str.BufFree(sb)
+    each part in parts:
+        mem.Free(part as void*)
+    end
+    parts.Free()
+    each used in kinds:
+        mem.Free(used as void*)
+    end
+    each used_value in values:
+        mem.Free(used_value as void*)
+    end
+    kinds.Free()
+    values.Free()
+    mem.Free(head as void*)
+    mem.Free(markup as void*)
+    mem.Free(added as void*)
+    mem.Free(rest as void*)
+    ret out
+end
+
+func _pg_status(doc: str, usual: int): int:
+    lead := " data-salam-meta=\"status\" data-salam-text=\""
+    from := doc.Find(lead)
+    if from < 0: ret usual end
+    start := from + lead.Len()
+    mut value := 0
+    mut i := start
+    until i < doc.Len() and i < start + 3 and _pg_byte(doc, i) >= 48 and _pg_byte(doc, i) <= 57:
+        value = value * 10 + _pg_byte(doc, i) - 48
+        i++
+    end
+    if value < 200 or value > 599 or (value >= 300 and value < 400): ret usual end
+    ret value
+end
+
+func _pg_json_text(s: str): str:
+    mut t := json.Escape(s)
+    t = _pg_swap(t, "<", "\\u003c")
+    t = _pg_swap(t, ">", "\\u003e")
+    t = _pg_swap(t, "&", "\\u0026")
+    t = _pg_swap(t, " ", "\\u2028")
+    t = _pg_swap(t, " ", "\\u2029")
+    ret t
+end
+
+func _pg_script_safe(json_text: str): str:
+    mut t := str.Replace(json_text, "<", "\\u003c")
+    t = _pg_swap(t, ">", "\\u003e")
+    t = _pg_swap(t, "&", "\\u0026")
+    t = _pg_swap(t, " ", "\\u2028")
+    ret _pg_swap(t, " ", "\\u2029")
+end
+
+func _pg_public_dir(): str:
+    given := env.Get("SALAM_PUBLIC")
+    if given.Len() > 0: ret given end
+    args := os.Args()
+    if args.Len() > 0:
+        exe := args.Get(0)
+        mut k := exe.Len() - 1
+        until k >= 0 and exe.Substr(k, 1) != "/":
+            k--
+        end
+        if k >= 0:
+            beside := exe.Substr(0, k) + "/public"
+            if os.Exists(beside + "/" + _SHELL_FILE): ret beside end
+        end
+    end
+    if os.Exists("public/" + _SHELL_FILE): ret "public" end
+    ret "dist/public"
+end
+
+@en "PageInit"
+@fa "آماده سازی صفحه"
+pub func PageInit(dir: str, base: str): bool:
+    shell := filepath.Join(dir, _SHELL_FILE)
+    if not os.Exists(shell):
+        mem.Free(shell as void*)
+        ret false
+    end
+    _pg_shell = fs.ReadText(shell)
+    mem.Free(shell as void*)
+    if str.EndsWith(base, "/"):
+        _pg_base = base.Substr(0, base.Len() - 1)
+    else:
+        _pg_base = str.Clone(base)
+    end
+    ssr.SetStaticDir(dir)
+    ret true
+end
+
+@en "PageShell"
+@fa "پوسته صفحه"
+pub func PageShell(): str:
+    ret _pg_shell
+end
+
+@en "PageNop"
+@fa "بی اثر"
+pub func PageNop(n: int):
+    _pg_nop = n
+end
+
+@en "PageOwn"
+@fa "تصاحب حالت"
+pub func PageOwn(n: int, fresh: bool):
+    if fresh:
+        _pg_owned.Push(n)
+    end
+end
+
+@en "PageOwned"
+@fa "حالت تصاحب شده"
+pub func PageOwned(n: int): bool:
+    mut at := -1
+    repeat _pg_owned.Len() in i:
+        if _pg_owned.Get(i) == n:
+            at = i
+        end
+    end
+    if at < 0:
+        ret false
+    end
+    last := _pg_owned.Len() - 1
+    _pg_owned.Set(at, _pg_owned.Get(last))
+    _pg_owned.Pop()
+    ret true
+end
+
+@en "PageCallKey"
+@fa "کلید صدازدن"
+pub func PageCallKey(name: str, args: str): str:
+    mut h := 2166136261 as u64
+    n := str.ByteLen(args)
+    mut i := 0
+    until i < n:
+        h ^= (_pg_byte(args, i) as u64)
+        h *= (16777619 as u64)
+        h %= (4294967296 as u64)
+        i++
+    end
+    hex := "0123456789abcdef"
+    mut digits := ""
+    mut k := 0
+    until k < 8:
+        digits = hex.Substr((h % (16 as u64)) as int, 1) + digits
+        h /= (16 as u64)
+        k++
+    end
+    base := name + ":" + digits
+    mut seen := 0
+    each key in _pg_call_keys:
+        if str.StartsWith(key, base + ":"): seen++ end
+    end
+    ret base + ":" + str.FromInt(seen as i64)
+end
+
+@en "PageCallPut"
+@fa "ثبت صدازدن"
+pub func PageCallPut(key: str, value: str):
+    if not PageActive():
+        ret
+    end
+    _pg_call_keys.Push(str.Clone(key))
+    _pg_call_vals.Push(str.Clone(value))
+end
+
+@en "PageCalls"
+@fa "فراخوانی ها"
+pub func PageCalls(): str:
+    mut out := "{"
+    mut i := 0
+    until i < _pg_call_keys.Len():
+        if i > 0: out += "," end
+        v := _pg_call_vals.Get(i)
+        out += json.Str(_pg_call_keys.Get(i)) + ":" + (json.Valid(v) ? v : "null")
+        i++
+    end
+    ret out + "}"
+end
+
+@en "PageActive"
+@fa "صفحه فعال"
+pub func PageActive(): bool:
+    ret _pg_active and _pg_owner == _pg_tid()
+end
+
+@en "PageBegin"
+@fa "آغاز صفحه"
+pub func PageBegin():
+    sync.Lock(_pg_mu)
+    _pg_owner = _pg_tid()
+    _pg_start = time.NowNanos()
+    _pg_active = true
+    _pg_clear_text()
+    _pg_skip = false
+    _pg_num = 0
+    _pg_owned.Clear()
+    _pg_free_calls()
+end
+
+@en "PageEnd"
+@fa "پایان صفحه"
+pub func PageEnd():
+    _pg_active = false
+    _pg_owner = 0 as i64
+    _pg_free_calls()
+    sync.Unlock(_pg_mu)
+end
+
+@en "PageUrl"
+@fa "نشانی صفحه"
+pub func PageUrl(c: i64): str:
+    path := http.Path(c)
+    mut rel := path
+    mut cut := ""
+    mut cut_owned := false
+    if _pg_base.Len() > 0:
+        if path == _pg_base:
+            rel = "/"
+        else _pg_at(path, 0, _pg_base) and path.Len() > _pg_base.Len() and _pg_byte(
+            path, _pg_base.Len()
+        ) == 47:
+            cut = path.Substr(_pg_base.Len(), path.Len() - _pg_base.Len())
+            cut_owned = true
+            rel = cut
+        end
+    end
+    q := http.RawQuery(c)
+    mut out := ""
+    if q.Len() > 0:
+        mut sb := str.NewBuilder()
+        str.BufAppend(sb, rel)
+        str.BufAppend(sb, "?")
+        str.BufAppend(sb, q)
+        joined := str.BufStr(sb)
+        str.BufFree(sb)
+        out = _pg_decode(joined)
+        mem.Free(joined as void*)
+    else:
+        out = _pg_decode(rel)
+    end
+    if cut_owned: mem.Free(cut as void*) end
+    ret out
+end
+
+@en "PageTitle"
+@fa "عنوان صفحه"
+pub func PageTitle(t: str):
+    if _pg_title_heap: mem.Free(_pg_title as void*) end
+    _pg_title = str.Clone(t)
+    _pg_title_heap = true
+end
+
+@en "PageWrite"
+@fa "نوشتن نشانی"
+pub func PageWrite(u: str):
+    if _pg_write_heap: mem.Free(_pg_write as void*) end
+    _pg_write = str.Clone(u)
+    _pg_write_heap = true
+end
+
+@en "PageStyle"
+@fa "سبک استاندارد صفحه"
+pub func PageStyle(prop: int, state: int, text: str): str:
+    if text.Len() == 0 or not PageActive():
+        ret ""
+    end
+    key := _pg_style_key(prop, state, text)
+    defer mem.Free(key as void*)
+    mut at := -1
+    if _pg_style_index.Has(key):
+        at = _pg_style_index.Get(key)
+    else:
+        parsed := PageKeep(str.Clone(text))
+        at = _pg_style_add(prop, state, parsed, key)
+        if at < 0:
+            missed := str.Clone(key)
+            _pg_style_keys.Push(missed)
+            _pg_style_index.Put(missed, at)
+        end
+    end
+    if at < 0:
+        ret ""
+    end
+    mut known := false
+    each used in _pg_style_used:
+        if used == at:
+            known = true
+        end
+    end
+    if not known:
+        _pg_style_used.Push(at)
+    end
+    ret PageKeep(str.Clone(_pg_style_names.Get(at)))
+end
+
+@en "PageSlot"
+@fa "جایگاه ردیف"
+pub func PageSlot(i: int):
+    until i >= _pg_row_next.Len():
+        _pg_row_next.Push(0)
+        _pg_row_cur.Push(0)
+    end
+    _pg_row_cur[i] = _pg_row_next.Get(i)
+    _pg_row_next[i] = _pg_row_next.Get(i) + 1
+end
+
+@en "PageCur"
+@fa "ردیف جاری"
+pub func PageCur(i: int): int:
+    ret i < _pg_row_cur.Len() ? _pg_row_cur.Get(i) : 0
+end
+
+@en "PageBack"
+@fa "بازگشت به ردیف"
+pub func PageBack(i: int, row: int):
+    if i >= 0 and i < _pg_row_cur.Len():
+        _pg_row_cur[i] = row
+    end
+end
+
+@en "PageKeyed"
+@fa "ردیف کلیددار"
+pub func PageKeyed(html: str, key: str): str:
+    n := html.Len()
+    if n < 3 or _pg_byte(html, 0) != 60:
+        ret html
+    end
+    mut cut := 1
+    until cut < n and _pg_byte(html, cut) != 32 and _pg_byte(html, cut) != 62:
+        cut++
+    end
+    out := str.Substr(html, 0, cut) + " data-key=\"" + PageHtml(key) + "\"" + str.Substr(
+        html, cut, n - cut
+    )
+    PageDrop(html)
+    ret out
+end
+
+@en "PageDeep"
+@fa "توقف تودرتویی"
+pub func PageDeep(message: str):
+    printerrln "salam: " + message
+end
+
+@en "PageSkip"
+@fa "پرش از ناحیه"
+pub func PageSkip():
+    _pg_skip = true
+end
+
+@en "PageSkipped"
+@fa "ناحیه پریده شد"
+pub func PageSkipped(): bool:
+    r := _pg_skip
+    _pg_skip = false
+    ret r
+end
+
+@en "PageHtml"
+@fa "امن سازی اچ تی ام ال"
+pub func PageHtml(s: str): str:
+    mut t := str.Replace(s, "&", "&amp;")
+    t = _pg_swap(t, "<", "&lt;")
+    t = _pg_swap(t, ">", "&gt;")
+    t = _pg_swap(t, "\"", "&quot;")
+    ret _pg_swap(t, "'", "&#39;")
+end
+
+@en "PageUrlAttr"
+@fa "امن سازی نشانی"
+pub func PageUrlAttr(s: str): str:
+    mut sb := str.NewBuilder()
+    n := s.Len()
+    mut i := 0
+    until i < n:
+        b := _pg_byte(s, i)
+        if b > 32: str.BufAppendChar(sb, b) end
+        i++
+    end
+    joined := str.BufStr(sb)
+    str.BufFree(sb)
+    t := str.Lower(joined)
+    mem.Free(joined as void*)
+    bad := str.StartsWith(
+        t, "javascript:"
+    ) or str.StartsWith(t, "vbscript:") or str.StartsWith(t, "data:")
+    mem.Free(t as void*)
+    if bad:
+        ret str.Clone("#")
+    end
+    ret PageHtml(s)
+end
+
+@en "PageJson"
+@fa "امن سازی جیسون"
+pub func PageJson(s: str): str:
+    mut t := str.Replace(s, "<", "\\u003c")
+    t = _pg_swap(t, ">", "\\u003e")
+    ret _pg_swap(t, "&", "\\u0026")
+end
+
+@en "PageSvg"
+@fa "امن سازی اس وی جی"
+pub func PageSvg(s: str): str:
+    ret svgsafe.Clean(s)
+end
+
+@en "PageCss"
+@fa "امن سازی سی اس اس"
+pub func PageCss(s: str): str:
+    mut t := str.Replace(s, ";", "")
+    t = _pg_swap(t, "{", "")
+    t = _pg_swap(t, "}", "")
+    t = _pg_swap(t, "<", "")
+    t = _pg_swap(t, ">", "")
+    t = _pg_swap(t, "\r", "")
+    t = _pg_swap(t, "\n", "")
+    out := PageHtml(t)
+    mem.Free(t as void*)
+    ret out
+end
+
+@en "PageNext"
+@fa "ناحیه بعدی"
+pub func PageNext(html: str, from: int): int:
+    mut p := from
+    n := html.Len()
+    until p < n:
+        k := str.IndexFrom(html, "<!--salam:", p)
+        if k < 0: ret -1 end
+        mut j := k + 10
+        mut num := 0
+        mut digits := 0
+        until j < n and _pg_byte(html, j) >= 48 and _pg_byte(html, j) <= 57:
+            num = num * 10 + _pg_byte(html, j) - 48
+            digits++
+            j++
+        end
+        open_end := j + 3
+        if digits > 0 and open_end <= n and _pg_at(html, j, "-->"):
+            digits_text := str.FromInt(num as i64)
+            close := "<!--/salam:" + digits_text + "-->"
+            mem.Free(digits_text as void*)
+            found := _pg_at(html, open_end, close)
+            mem.Free(close as void*)
+            if found:
+                _pg_num = num
+                ret k
+            end
+        end
+        p = k + 1
+    end
+    ret -1
+end
+
+@en "PageDrop"
+@fa "رها سازی متن"
+pub func PageDrop(s: str):
+    if s.Len() > 0:
+        mem.Free(s as void*)
+    end
+end
+
+@en "PageAdd"
+@fa "پیوست متن"
+pub func PageAdd(page: str, piece: str): str:
+    n := piece.Len()
+    if n == 0:
+        ret page
+    end
+    m := page.Len()
+    mut old := null as void*
+    if m > 0:
+        old = page as void*
+    end
+    p := mem.MustReallocate(old, (m + n + 1) as u64)
+    mem.Copy(((p as u64) + (m as u64)) as void*, piece as void*, (n + 1) as u64)
+    ret p as str
+end
+
+@en "PageTake"
+@fa "جذب متن"
+pub func PageTake(page: str, piece: str): str:
+    out := PageAdd(page, piece)
+    mem.Free(piece as void*)
+    ret out
+end
+
+@en "PageJoin"
+@fa "پیوند متن"
+pub func PageJoin(head: str, tail: str): str:
+    out := PageAdd(head, tail)
+    PageDrop(tail)
+    ret out
+end
+
+@en "PageDropFrom"
+@fa "رها سازی متن تازه"
+pub func PageDropFrom(s: str, start: str):
+    if (s as void*) != (start as void*):
+        mem.Free(s as void*)
+    end
+end
+
+@en "PageArgFrom"
+@fa "متن آرگومان تازه"
+pub func PageArgFrom(s: str, start: str): str:
+    r := str.Clone(s)
+    PageDropFrom(s, start)
+    ret r
+end
+
+@en "PageArg"
+@fa "متن آرگومان"
+pub func PageArg(s: str): str:
+    r := str.Clone(s)
+    PageDrop(s)
+    ret r
+end
+
+@en "PageKeep"
+@fa "ثبت متن موقت"
+pub func PageKeep(s: str): str:
+    if s.Len() > 0 and _pg_active and _pg_owner == _pg_tid():
+        _pg_temps.Push(s)
+    end
+    ret s
+end
+
+@en "PageCopy"
+@fa "رونویس متن"
+pub func PageCopy(s: str): str:
+    if s.Len() == 0:
+        ret ""
+    end
+    ret str.Clone(s)
+end
+
+@en "PageNum"
+@fa "شماره ناحیه"
+pub func PageNum(): int:
+    ret _pg_num
+end
+
+@en "PageSplice"
+@fa "جایگذاری ناحیه"
+pub func PageSplice(html: str, at: int, num: int, inner: str): str:
+    nt := str.FromInt(num as i64)
+    open := "<!--salam:" + nt + "-->"
+    pos := at + open.Len()
+    mem.Free(nt as void*)
+    mem.Free(open as void*)
+    head := html.Substr(0, pos)
+    tail := html.Substr(pos, html.Len() - pos)
+    mut sb := str.NewBuilder()
+    str.BufAppend(sb, head)
+    str.BufAppend(sb, inner)
+    str.BufAppend(sb, tail)
+    out := str.BufStr(sb)
+    str.BufFree(sb)
+    mem.Free(head as void*)
+    mem.Free(tail as void*)
+    ret out
+end
+
+@en "PageAfter"
+@fa "پس از ناحیه"
+pub func PageAfter(at: int, num: int, inner: str): int:
+    n := str.FromInt(num as i64)
+    digits := n.Len()
+    mem.Free(n as void*)
+    ret at + 27 + digits * 2 + inner.Len()
+end
+
+@en "PageRespond"
+@fa "پاسخ صفحه کامل"
+pub func PageRespond(c: i64, path: str, pattern: str, doc: str, calls: str):
+    if _pg_over_budget():
+        ssr.Respond(
+            c,
+            504,
+            "<!doctype html><title>504</title><h1>504</h1><p>The page took too long to render.</p>",
+            ""
+        )
+        ret
+    end
+    if _pg_write.Len() > 0:
+        target := _pg_encode(_pg_base + _pg_write)
+        ssr.Respond(c, 302, "", target)
+        mem.Free(target as void*)
+        ret
+    end
+    mut status := 200
+    if pattern == "" or pattern == "*": status = 404 end
+    status = _pg_status(doc, status)
+    mut cj := calls
+    if cj.Len() == 0 or not json.Valid(cj): cj = "{}" end
+    pj := _pg_json_text(path)
+    pp := _pg_json_text(pattern)
+    cs := _pg_script_safe(cj)
+    st := str.FromInt(status as i64)
+    mut sb := str.NewBuilder()
+    str.BufAppend(sb, _STATE_OPEN)
+    str.BufAppend(sb, "{\"path\":\"")
+    str.BufAppend(sb, pj)
+    str.BufAppend(sb, "\",\"pattern\":\"")
+    str.BufAppend(sb, pp)
+    str.BufAppend(sb, "\",\"status\":")
+    str.BufAppend(sb, st)
+    str.BufAppend(sb, ",\"calls\":")
+    str.BufAppend(sb, cs)
+    str.BufAppend(sb, "}</script>")
+    script := str.BufStr(sb)
+    str.BufFree(sb)
+    mem.Free(pj as void*)
+    mem.Free(pp as void*)
+    mem.Free(cs as void*)
+    mem.Free(st as void*)
+    mut head_own := ""
+    if _pg_title.Len() > 0 and doc.Find("</title>") > 0:
+        ht := PageHtml(_pg_title)
+        head_own = _pg_head_title(doc, ht)
+        mem.Free(ht as void*)
+    end
+    styled := _pg_style_head(_pg_view(doc, head_own, "", ""))
+    tagged := _pg_head_apply(_pg_view(doc, head_own, styled, ""))
+    head := _pg_view(doc, head_own, styled, tagged)
+    mut at := head.Find("<script src=")
+    if at < 0: at = head.Find("</body>") end
+    mut out := ""
+    if at < 0:
+        out = head + script
+    else:
+        p1 := head.Substr(0, at)
+        p2 := head.Substr(at, head.Len() - at)
+        mut ob := str.NewBuilder()
+        str.BufAppend(ob, p1)
+        str.BufAppend(ob, script)
+        str.BufAppend(ob, p2)
+        out = str.BufStr(ob)
+        str.BufFree(ob)
+        mem.Free(p1 as void*)
+        mem.Free(p2 as void*)
+    end
+    if devreload.Enabled():
+        shown := devreload.Inject(out)
+        ssr.Respond(c, status, shown, "")
+        mem.Free(shown as void*)
+    else:
+        ssr.Respond(c, status, out, "")
+    end
+    mem.Free(out as void*)
+    mem.Free(script as void*)
+    if head_own.Len() > 0: mem.Free(head_own as void*) end
+    if styled.Len() > 0: mem.Free(styled as void*) end
+    if tagged.Len() > 0: mem.Free(tagged as void*) end
+end
+
+@en "PageServe"
+@fa "اجرای سرور صفحه"
+pub func PageServe(render: i64, base: str):
+    dir := _pg_public_dir()
+    if not PageInit(dir, base):
+        io.EPrintln(
+            "salam server: no page shell in '" + dir + "' (set SALAM_PUBLIC to the public folder)"
+        )
+        os.Exit(2)
+    end
+    ssr.SetRender(render)
+    mut r := router.NewRouter()
+    if devreload.InitFromEnv():
+        router.Get(r, "/__salam_hmr", devreload.Handler)
+    end
+    ssr.Mount(r)
+    mut host := env.Get("HOST")
+    if host.Len() == 0: host = "127.0.0.1" end
+    port_text := env.Get("PORT")
+    mut want := 8080
+    if port_text.Len() > 0: want = conv.ParseIntOr(port_text, 8080) as int end
+    mut s := http.NewServer(want)
+    http.SetHost(s, host)
+    http.Use(s, r)
+    port := http.RunBackgroundPort(s)
+    if port <= 0:
+        io.EPrintln("salam server: cannot listen on " + host + ":" + str.FromInt(want as i64))
+        os.Exit(2)
+    end
+    println "listening on http://" + host + ":" + str.FromInt(port as i64)
+    io.Flush()
+    until true:
+        time.Sleep(60000)
+    end
+end

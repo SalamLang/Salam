@@ -6,6 +6,9 @@ include co "../sal_core.salam"
 include at "../ast.salam"
 include tok "../token.salam"
 include i18 "../i18n.salam"
+include dg "../diag.salam"
+include lg "../logger.salam"
+include lp "../langpack.salam"
 
 const OW_IT_STMT := 0
 const OW_IT_EXPR := 1
@@ -22,6 +25,9 @@ const OW_FREED := 1
 const OW_MOVED := 2
 const OW_MAYBE := 3
 const OW_WEAK := 4
+
+const OW_MAYBE_MOVED_W := 346
+const OW_MAYBE_MOVED_E := 347
 
 const OW_ENTRY := 0
 const OW_EXIT := 1
@@ -40,6 +46,8 @@ pub struct OwSt:
     pub sq: Vector<int> = Vector {}
     pub mv: Vector<int> = Vector {}
     pub mvs: Vector<int> = Vector {}
+    pub mvf: Vector<int> = Vector {}
+    pub own: Vector<int> = Vector {}
 end
 
 pub struct OwBlk:
@@ -72,16 +80,19 @@ pub struct Ow:
     pub locals: Vector<str> = Vector {}
     pub krel: Vector<int> = Vector {}
     pub rel: Vector<str> = Vector {}
-    pub owned: Vector<int> = Vector {}
     pub mvrep: Vector<int> = Vector {}
+    pub body: int = 0
+    pub pm: HashMap<int, int> = HashMap {}
+    pub pm_ready: bool = false
+    pub lesc: HashMap<int, int> = HashMap {}
     pub in_defer: bool = false
     pub report: bool = false
     pub mode: int = 1
 end
 
 func ow_has(v: Vector<int>, x: int): bool:
-    repeat v.len() in i:
-        if v.get(i) == x:
+    repeat v.Len() in i:
+        if v.Get(i) == x:
             ret true
         end
     end
@@ -92,15 +103,15 @@ func ow_add(v &: Vector<int>, x: int): bool:
     if ow_has(v, x):
         ret false
     end
-    v.push(x)
+    v.Push(x)
     ret true
 end
 
 func ow_del(v &: Vector<int>, x: int):
     mut i := 0
-    until i < v.len():
-        if v.get(i) == x:
-            _gone := v.remove_at(i)
+    until i < v.Len():
+        if v.Get(i) == x:
+            _gone := v.RemoveAt(i)
         else:
             i++
         end
@@ -109,24 +120,26 @@ end
 
 func ow_vclone(v: Vector<int>): Vector<int>:
     mut out := Vector {} as Vector<int>
-    repeat v.len() in i:
-        out.push(v.get(i))
+    repeat v.Len() in i:
+        out.Push(v.Get(i))
     end
     ret out
 end
 
 func ow_st_free(st &: OwSt):
-    st.pk.free()
-    st.pt.free()
-    st.pf.free()
-    st.fr.free()
-    st.fm.free()
-    st.rt.free()
-    st.sl.free()
-    st.sn.free()
-    st.sq.free()
-    st.mv.free()
-    st.mvs.free()
+    st.pk.Free()
+    st.pt.Free()
+    st.pf.Free()
+    st.fr.Free()
+    st.fm.Free()
+    st.rt.Free()
+    st.sl.Free()
+    st.sn.Free()
+    st.sq.Free()
+    st.mv.Free()
+    st.mvs.Free()
+    st.mvf.Free()
+    st.own.Free()
     st.live = false
 end
 
@@ -144,15 +157,17 @@ func ow_st_clone(st: OwSt): OwSt:
     out.sq = ow_vclone(st.sq)
     out.mv = ow_vclone(st.mv)
     out.mvs = ow_vclone(st.mvs)
+    out.mvf = ow_vclone(st.mvf)
+    out.own = ow_vclone(st.own)
     ret out
 end
 
 func ow_lb(st &: OwSt, k: int): int:
     mut lo := 0
-    mut hi := st.pk.len()
+    mut hi := st.pk.Len()
     until lo < hi:
         mid := (lo + hi) / 2
-        if st.pk.get(mid) < k:
+        if st.pk.Get(mid) < k:
             lo = mid + 1
         else:
             hi = mid
@@ -163,9 +178,9 @@ end
 
 func ow_pair_has(st &: OwSt, k: int, t: int, f: int): bool:
     mut i := ow_lb(st, k)
-    n := st.pk.len()
-    until i < n and st.pk.get(i) == k:
-        if st.pt.get(i) == t and st.pf.get(i) == f:
+    n := st.pk.Len()
+    until i < n and st.pk.Get(i) == k:
+        if st.pt.Get(i) == t and st.pf.Get(i) == f:
             ret true
         end
         i++
@@ -178,29 +193,29 @@ func ow_pair_add(st &: OwSt, k: int, t: int, f: int): bool:
         ret false
     end
     pos := ow_lb(st, k + 1)
-    if pos >= st.pk.len():
-        st.pk.push(k)
-        st.pt.push(t)
-        st.pf.push(f)
+    if pos >= st.pk.Len():
+        st.pk.Push(k)
+        st.pt.Push(t)
+        st.pf.Push(f)
     else:
-        st.pk.insert(pos, k)
-        st.pt.insert(pos, t)
-        st.pf.insert(pos, f)
+        st.pk.Insert(pos, k)
+        st.pt.Insert(pos, t)
+        st.pf.Insert(pos, f)
     end
     ret true
 end
 
 func ow_key_explicit(st &: OwSt, k: int): bool:
     i := ow_lb(st, k)
-    ret i < st.pk.len() and st.pk.get(i) == k
+    ret i < st.pk.Len() and st.pk.Get(i) == k
 end
 
 func ow_same(a: Vector<int>, b: Vector<int>): bool:
-    if a.len() != b.len():
+    if a.Len() != b.Len():
         ret false
     end
-    repeat a.len() in i:
-        if a.get(i) != b.get(i):
+    repeat a.Len() in i:
+        if a.Get(i) != b.Get(i):
             ret false
         end
     end
@@ -208,39 +223,39 @@ func ow_same(a: Vector<int>, b: Vector<int>): bool:
 end
 
 func ow_key(o &: Ow, par: int, name: str): int:
-    repeat o.kpar.len() in i:
-        if o.kpar.get(i) == par and str.Equals(o.kname.get(i), name):
+    repeat o.kpar.Len() in i:
+        if o.kpar.Get(i) == par and str.Equals(o.kname.Get(i), name):
             ret i
         end
     end
-    o.kpar.push(par)
-    o.kname.push(name)
-    o.krel.push(0 - 1)
-    ret o.kpar.len() - 1
+    o.kpar.Push(par)
+    o.kname.Push(name)
+    o.krel.Push(-1)
+    ret o.kpar.Len() - 1
 end
 
 func ow_under(o &: Ow, k: int, base: int): bool:
-    mut p := o.kpar.get(k)
+    mut p := o.kpar.Get(k)
     until p >= 0:
         if p == base:
             ret true
         end
-        p = o.kpar.get(p)
+        p = o.kpar.Get(p)
     end
     ret false
 end
 
 func ow_root_name(o &: Ow, key: int): str:
     mut r := key
-    until o.kpar.get(r) >= 0:
-        r = o.kpar.get(r)
+    until o.kpar.Get(r) >= 0:
+        r = o.kpar.Get(r)
     end
-    ret o.kname.get(r)
+    ret o.kname.Get(r)
 end
 
 func ow_str_in(v: Vector<str>, x: str): bool:
-    repeat v.len() in i:
-        if str.Equals(v.get(i), x):
+    repeat v.Len() in i:
+        if str.Equals(v.Get(i), x):
             ret true
         end
     end
@@ -248,12 +263,12 @@ func ow_str_in(v: Vector<str>, x: str): bool:
 end
 
 func ow_rel(o &: Ow, key: int): bool:
-    c := o.krel.get(key)
+    c := o.krel.Get(key)
     if c >= 0:
         ret c == 1
     end
     r := ow_str_in(o.rel, ow_root_name(o, key))
-    o.krel.set(key, r ? 1 : 0)
+    o.krel.Set(key, r ? 1 : 0)
     ret r
 end
 
@@ -262,8 +277,8 @@ func ow_key_local(o &: Ow, key: int): bool:
     if str.Equals(name, "this"):
         ret true
     end
-    repeat o.locals.len() in i:
-        if str.Equals(o.locals.get(i), name):
+    repeat o.locals.Len() in i:
+        if str.Equals(o.locals.Get(i), name):
             ret true
         end
     end
@@ -271,8 +286,8 @@ func ow_key_local(o &: Ow, key: int): bool:
 end
 
 func ow_key_str(o &: Ow, key: int): str:
-    par := o.kpar.get(key)
-    name := o.kname.get(key)
+    par := o.kpar.Get(key)
+    name := o.kname.Get(key)
     if par < 0:
         ret name
     end
@@ -286,29 +301,29 @@ func ow_rebase(o &: Ow, k: int, orig: int, dest: int): int:
     if k == orig:
         ret dest
     end
-    ret ow_key(o, ow_rebase(o, o.kpar.get(k), orig, dest), o.kname.get(k))
+    ret ow_key(o, ow_rebase(o, o.kpar.Get(k), orig, dest), o.kname.Get(k))
 end
 
 func ow_tok(o &: Ow, kind: int, arg: int, name: str): int:
-    repeat o.tkind.len() in i:
-        if o.tkind.get(i) == kind and o.targ.get(i) == arg and str.Equals(o.tname.get(i), name):
+    repeat o.tkind.Len() in i:
+        if o.tkind.Get(i) == kind and o.targ.Get(i) == arg and str.Equals(o.tname.Get(i), name):
             ret i
         end
     end
-    o.tkind.push(kind)
-    o.targ.push(arg)
-    o.tname.push(name)
-    o.tsite.push(0)
-    o.tsk.push(0)
-    o.tsumm.push(false)
-    o.tstrong.push(false)
-    ret o.tkind.len() - 1
+    o.tkind.Push(kind)
+    o.targ.Push(arg)
+    o.tname.Push(name)
+    o.tsite.Push(0)
+    o.tsk.Push(0)
+    o.tsumm.Push(false)
+    o.tstrong.Push(false)
+    ret o.tkind.Len() - 1
 end
 
 func ow_tok_under(o &: Ow, t: int, base: int): bool:
     mut p := t
-    until o.tkind.get(p) == OW_TK_FIELD:
-        p = o.targ.get(p)
+    until o.tkind.Get(p) == OW_TK_FIELD:
+        p = o.targ.Get(p)
         if p == base:
             ret true
         end
@@ -319,30 +334,30 @@ end
 func ow_tok_summary(o &: Ow, t: int): bool:
     mut p := t
     until true:
-        if o.tsumm.get(p) or o.tkind.get(p) == OW_TK_OLD:
+        if o.tsumm.Get(p) or o.tkind.Get(p) == OW_TK_OLD:
             ret true
         end
-        if o.tkind.get(p) != OW_TK_FIELD:
+        if o.tkind.Get(p) != OW_TK_FIELD:
             ret false
         end
-        p = o.targ.get(p)
+        p = o.targ.Get(p)
     end
 end
 
 func ow_field_tok(o &: Ow, par: int, name: str): int:
     mut depth := 0
     mut p := par
-    until o.tkind.get(p) == OW_TK_FIELD:
-        if str.Equals(o.tname.get(p), name):
-            o.tsumm.set(p, true)
+    until o.tkind.Get(p) == OW_TK_FIELD:
+        if str.Equals(o.tname.Get(p), name):
+            o.tsumm.Set(p, true)
             ret p
         end
         depth++
         if depth >= 6:
-            o.tsumm.set(par, true)
+            o.tsumm.Set(par, true)
             ret par
         end
-        p = o.targ.get(p)
+        p = o.targ.Get(p)
     end
     ret ow_tok(o, OW_TK_FIELD, par, name)
 end
@@ -364,36 +379,36 @@ func ow_rank(f: int): int:
 end
 
 func ow_site_set(o &: Ow, st &: OwSt, t: int, nid: int, kind: int):
-    o.tsite.set(t, nid)
-    o.tsk.set(t, kind)
-    repeat st.sl.len() in i:
-        if st.sl.get(i) == t:
-            st.sn.set(i, nid)
-            st.sq.set(i, kind)
+    o.tsite.Set(t, nid)
+    o.tsk.Set(t, kind)
+    repeat st.sl.Len() in i:
+        if st.sl.Get(i) == t:
+            st.sn.Set(i, nid)
+            st.sq.Set(i, kind)
             ret
         end
     end
-    st.sl.push(t)
-    st.sn.push(nid)
-    st.sq.push(kind)
+    st.sl.Push(t)
+    st.sn.Push(nid)
+    st.sq.Push(kind)
 end
 
 func ow_site_nid(o &: Ow, st &: OwSt, t: int): int:
-    repeat st.sl.len() in i:
-        if st.sl.get(i) == t:
-            ret st.sn.get(i)
+    repeat st.sl.Len() in i:
+        if st.sl.Get(i) == t:
+            ret st.sn.Get(i)
         end
     end
-    ret o.tsite.get(t)
+    ret o.tsite.Get(t)
 end
 
 func ow_site_kind(o &: Ow, st &: OwSt, t: int): int:
-    repeat st.sl.len() in i:
-        if st.sl.get(i) == t:
-            ret st.sq.get(i)
+    repeat st.sl.Len() in i:
+        if st.sl.Get(i) == t:
+            ret st.sq.Get(i)
         end
     end
-    ret o.tsk.get(t)
+    ret o.tsk.Get(t)
 end
 
 func ow_tflag(o &: Ow, st &: OwSt, t: int): int:
@@ -406,7 +421,7 @@ func ow_tflag(o &: Ow, st &: OwSt, t: int): int:
     if ow_has(st.fm, t):
         ret OW_FREED
     end
-    if o.tstrong.get(t):
+    if o.tstrong.Get(t):
         ret OW_MAYBE
     end
     ret OW_WEAK
@@ -419,34 +434,34 @@ func ow_retire(o &: Ow, st &: OwSt, t: int, old: int):
     old_fm := ow_has(st.fm, old)
     mut t_ref := false
     mut old_ref := old_fr
-    repeat st.pk.len() in r:
-        if st.pt.get(r) == t:
+    repeat st.pk.Len() in r:
+        if st.pt.Get(r) == t:
             t_ref = true
         end
-        if st.pt.get(r) == old:
+        if st.pt.Get(r) == old:
             old_ref = true
         end
     end
     if t_ref or t_fr:
         mut dup := Vector {} as Vector<int>
-        repeat st.pk.len() in i:
-            if st.pt.get(i) == t:
-                if ow_pair_has(st, st.pk.get(i), old, st.pf.get(i)):
-                    dup.push(i)
+        repeat st.pk.Len() in i:
+            if st.pt.Get(i) == t:
+                if ow_pair_has(st, st.pk.Get(i), old, st.pf.Get(i)):
+                    dup.Push(i)
                 else:
-                    st.pt.set(i, old)
+                    st.pt.Set(i, old)
                 end
             end
         end
-        mut di := dup.len()
+        mut di := dup.Len()
         until di > 0:
             di--
-            idx := dup.get(di)
-            _dk := st.pk.remove_at(idx)
-            _dt := st.pt.remove_at(idx)
-            _df := st.pf.remove_at(idx)
+            idx := dup.Get(di)
+            _dk := st.pk.RemoveAt(idx)
+            _dt := st.pt.RemoveAt(idx)
+            _df := st.pf.RemoveAt(idx)
         end
-        dup.free()
+        dup.Free()
         if t_fr:
             _of := ow_add(st.fr, old)
             ow_site_set(o, st, old, ow_site_nid(o, st, t), ow_site_kind(o, st, t))
@@ -466,10 +481,10 @@ func ow_retire(o &: Ow, st &: OwSt, t: int, old: int):
         end
     end
     mut i2 := 0
-    until i2 < st.fr.len():
-        ft := st.fr.get(i2)
+    until i2 < st.fr.Len():
+        ft := st.fr.Get(i2)
         if ft != t and ow_tok_under(o, ft, t):
-            _gone := st.fr.remove_at(i2)
+            _gone := st.fr.RemoveAt(i2)
             ow_del(st.fm, ft)
         else:
             i2++
@@ -489,27 +504,27 @@ end
 func ow_toks(o &: Ow, st &: OwSt, key: int, out &: Vector<int>):
     mut found := false
     mut i := ow_lb(st, key)
-    n := st.pk.len()
-    until i < n and st.pk.get(i) == key:
-        _added := ow_add(out, st.pt.get(i))
+    n := st.pk.Len()
+    until i < n and st.pk.Get(i) == key:
+        _added := ow_add(out, st.pt.Get(i))
         found = true
         i++
     end
     if found:
         ret
     end
-    par := o.kpar.get(key)
+    par := o.kpar.Get(key)
     if par < 0:
         _root := ow_add(out, ow_tok(o, OW_TK_INIT, key, ""))
         ret
     end
     mut pts := Vector {} as Vector<int>
     ow_toks(o, st, par, pts)
-    nm := o.kname.get(key)
-    repeat pts.len() in j:
-        _field := ow_add(out, ow_field_tok(o, pts.get(j), nm))
+    nm := o.kname.Get(key)
+    repeat pts.Len() in j:
+        _field := ow_add(out, ow_field_tok(o, pts.Get(j), nm))
     end
-    pts.free()
+    pts.Free()
 end
 
 func ow_materialize(o &: Ow, st &: OwSt, key: int):
@@ -518,16 +533,16 @@ func ow_materialize(o &: Ow, st &: OwSt, key: int):
     end
     mut ts := Vector {} as Vector<int>
     ow_toks(o, st, key, ts)
-    repeat ts.len() in i:
-        _m := ow_pair_add(st, key, ts.get(i), ow_tflag(o, st, ts.get(i)))
+    repeat ts.Len() in i:
+        _m := ow_pair_add(st, key, ts.Get(i), ow_tflag(o, st, ts.Get(i)))
     end
-    ts.free()
+    ts.Free()
 end
 
 func ow_tok_root(o &: Ow, t: int): int:
     mut p := t
-    until o.tkind.get(p) == OW_TK_FIELD:
-        p = o.targ.get(p)
+    until o.tkind.Get(p) == OW_TK_FIELD:
+        p = o.targ.Get(p)
     end
     ret p
 end
@@ -542,45 +557,45 @@ func ow_reach(o &: Ow, st &: OwSt, t: int): bool:
         if ow_held(st, p):
             ret true
         end
-        k := o.tkind.get(p)
+        k := o.tkind.Get(p)
         if k == OW_TK_INIT:
-            ret not ow_key_explicit(st, o.targ.get(p))
+            ret not ow_key_explicit(st, o.targ.Get(p))
         end
         if k != OW_TK_FIELD:
             ret false
         end
-        p = o.targ.get(p)
+        p = o.targ.Get(p)
     end
 end
 
 func ow_gc(o &: Ow, st &: OwSt):
     mut roots := Vector {} as Vector<int>
-    repeat st.pt.len() in i:
-        _r := ow_add(roots, ow_tok_root(o, st.pt.get(i)))
+    repeat st.pt.Len() in i:
+        _r := ow_add(roots, ow_tok_root(o, st.pt.Get(i)))
     end
-    repeat st.rt.len() in j:
-        _r2 := ow_add(roots, ow_tok_root(o, st.rt.get(j)))
+    repeat st.rt.Len() in j:
+        _r2 := ow_add(roots, ow_tok_root(o, st.rt.Get(j)))
     end
     mut k := 0
-    until k < st.fr.len():
-        t := st.fr.get(k)
+    until k < st.fr.Len():
+        t := st.fr.Get(k)
         r := ow_tok_root(o, t)
-        rk := o.tkind.get(r)
+        rk := o.tkind.Get(r)
         mut dead := (rk == OW_TK_FRESH or rk == OW_TK_OLD) and not ow_has(roots, r)
-        if rk == OW_TK_INIT and not ow_has(roots, r) and ow_key_explicit(st, o.targ.get(r)):
+        if rk == OW_TK_INIT and not ow_has(roots, r) and ow_key_explicit(st, o.targ.Get(r)):
             dead = true
         end
         if not dead and not ow_reach(o, st, t):
             dead = true
         end
         if dead:
-            _gone := st.fr.remove_at(k)
+            _gone := st.fr.RemoveAt(k)
             ow_del(st.fm, t)
         else:
             k++
         end
     end
-    roots.free()
+    roots.Free()
 end
 
 func ow_st_join(o &: Ow, dst &: OwSt, src &: OwSt): bool:
@@ -602,76 +617,77 @@ func ow_st_join(o &: Ow, dst &: OwSt, src &: OwSt): bool:
         dst.sq = ow_vclone(src.sq)
         dst.mv = ow_vclone(src.mv)
         dst.mvs = ow_vclone(src.mvs)
+        dst.mvf = ow_vclone(src.mvf)
+        dst.own = ow_vclone(src.own)
         ret true
     end
-    if ow_same(dst.pk, src.pk) and ow_same(dst.pt, src.pt) and ow_same(dst.pf, src.pf) and ow_same(dst.fr, src.fr) and ow_same(dst.fm, src.fm) and ow_same(dst.rt, src.rt):
+    mut changed := ow_mv_join(dst, src)
+    if not changed and ow_same(
+        dst.pk, src.pk
+    ) and ow_same(
+        dst.pt, src.pt
+    ) and ow_same(
+        dst.pf, src.pf
+    ) and ow_same(dst.fr, src.fr) and ow_same(dst.fm, src.fm) and ow_same(dst.rt, src.rt):
         ret false
     end
     ow_gc(o, src)
-    mut changed := false
     mut only_dst := Vector {} as Vector<int>
-    repeat dst.pk.len() in d:
-        dk := dst.pk.get(d)
+    repeat dst.pk.Len() in d:
+        dk := dst.pk.Get(d)
         if not ow_key_explicit(src, dk):
             _od := ow_add(only_dst, dk)
         end
     end
-    mut lastk := 0 - 1
-    repeat src.pk.len() in sk:
-        kk := src.pk.get(sk)
+    mut lastk := -1
+    repeat src.pk.Len() in sk:
+        kk := src.pk.Get(sk)
         if kk != lastk:
             ow_materialize(o, dst, kk)
             lastk = kk
         end
     end
-    repeat only_dst.len() in q:
-        k2 := only_dst.get(q)
+    repeat only_dst.Len() in q:
+        k2 := only_dst.Get(q)
         mut ts := Vector {} as Vector<int>
         ow_toks(o, src, k2, ts)
-        repeat ts.len() in ti:
-            if ow_pair_add(dst, k2, ts.get(ti), ow_tflag(o, src, ts.get(ti))):
+        repeat ts.Len() in ti:
+            if ow_pair_add(dst, k2, ts.Get(ti), ow_tflag(o, src, ts.Get(ti))):
                 changed = true
             end
         end
-        ts.free()
+        ts.Free()
     end
-    only_dst.free()
-    repeat src.pk.len() in i:
-        if ow_pair_add(dst, src.pk.get(i), src.pt.get(i), src.pf.get(i)):
+    only_dst.Free()
+    repeat src.pk.Len() in i:
+        if ow_pair_add(dst, src.pk.Get(i), src.pt.Get(i), src.pf.Get(i)):
             changed = true
         end
     end
-    repeat src.fr.len() in j:
-        if ow_add(dst.fr, src.fr.get(j)):
+    repeat src.fr.Len() in j:
+        if ow_add(dst.fr, src.fr.Get(j)):
             changed = true
         end
     end
     mut m := 0
-    until m < dst.fm.len():
-        if not ow_has(src.fm, dst.fm.get(m)):
-            _gone := dst.fm.remove_at(m)
+    until m < dst.fm.Len():
+        if not ow_has(src.fm, dst.fm.Get(m)):
+            _gone := dst.fm.RemoveAt(m)
             changed = true
         else:
             m++
         end
     end
-    repeat src.rt.len() in r:
-        if ow_add(dst.rt, src.rt.get(r)):
+    repeat src.rt.Len() in r:
+        if ow_add(dst.rt, src.rt.Get(r)):
             changed = true
         end
     end
-    repeat src.mv.len() in mq:
-        if not ow_has(dst.mv, src.mv.get(mq)):
-            dst.mv.push(src.mv.get(mq))
-            dst.mvs.push(src.mvs.get(mq))
-            changed = true
-        end
-    end
-    repeat src.sl.len() in q2:
-        if not ow_has(dst.sl, src.sl.get(q2)):
-            dst.sl.push(src.sl.get(q2))
-            dst.sn.push(src.sn.get(q2))
-            dst.sq.push(src.sq.get(q2))
+    repeat src.sl.Len() in q2:
+        if not ow_has(dst.sl, src.sl.Get(q2)):
+            dst.sl.Push(src.sl.Get(q2))
+            dst.sn.Push(src.sn.Get(q2))
+            dst.sq.Push(src.sq.Get(q2))
         end
     end
     ret changed
@@ -683,18 +699,18 @@ func ow_write(o &: Ow, st &: OwSt, key: int, toks: Vector<int>):
         ret
     end
     mut i := 0
-    until i < st.pk.len():
-        k := st.pk.get(i)
+    until i < st.pk.Len():
+        k := st.pk.Get(i)
         if k == key or ow_under(o, k, key):
-            _ka := st.pk.remove_at(i)
-            _ta := st.pt.remove_at(i)
-            _fa := st.pf.remove_at(i)
+            _ka := st.pk.RemoveAt(i)
+            _ta := st.pt.RemoveAt(i)
+            _fa := st.pf.RemoveAt(i)
         else:
             i++
         end
     end
-    repeat toks.len() in j:
-        _w := ow_pair_add(st, key, toks.get(j), ow_tflag(o, st, toks.get(j)))
+    repeat toks.Len() in j:
+        _w := ow_pair_add(st, key, toks.Get(j), ow_tflag(o, st, toks.Get(j)))
     end
 end
 
@@ -706,43 +722,44 @@ func ow_write_from(o &: Ow, st &: OwSt, key: int, src: int):
     ow_materialize(o, st, src)
     mut ts := Vector {} as Vector<int>
     mut fs := Vector {} as Vector<int>
-    repeat st.pk.len() in i:
-        if st.pk.get(i) == src:
-            ts.push(st.pt.get(i))
-            fs.push(st.pf.get(i))
+    repeat st.pk.Len() in i:
+        if st.pk.Get(i) == src:
+            ts.Push(st.pt.Get(i))
+            fs.Push(st.pf.Get(i))
         end
     end
     mut j := 0
-    until j < st.pk.len():
-        k := st.pk.get(j)
+    until j < st.pk.Len():
+        k := st.pk.Get(j)
         if k == key or ow_under(o, k, key):
-            _ka := st.pk.remove_at(j)
-            _ta := st.pt.remove_at(j)
-            _fa := st.pf.remove_at(j)
+            _ka := st.pk.RemoveAt(j)
+            _ta := st.pt.RemoveAt(j)
+            _fa := st.pf.RemoveAt(j)
         else:
             j++
         end
     end
-    repeat ts.len() in q:
-        _w := ow_pair_add(st, key, ts.get(q), fs.get(q))
+    repeat ts.Len() in q:
+        _w := ow_pair_add(st, key, ts.Get(q), fs.Get(q))
     end
-    ts.free()
-    fs.free()
+    ts.Free()
+    fs.Free()
 end
 
 func ow_write_fresh(o &: Ow, st &: OwSt, key: int, nid: int):
     mut one := Vector {} as Vector<int>
-    one.push(ow_fresh(o, st, nid))
+    one.Push(ow_fresh(o, st, nid))
     ow_write(o, st, key, one)
-    one.free()
+    one.Free()
 end
 
 func ow_mark(st &: OwSt, t: int, f: int, only_live: bool):
-    repeat st.pk.len() in i:
-        if st.pt.get(i) == t:
-            cur := st.pf.get(i)
-            if (only_live and (cur == 0 or cur == OW_WEAK)) or (not only_live and (f == 0 or ow_rank(f) > ow_rank(cur))):
-                st.pf.set(i, f)
+    repeat st.pk.Len() in i:
+        if st.pt.Get(i) == t:
+            cur := st.pf.Get(i)
+            if (only_live and (cur == 0 or cur == OW_WEAK)) or
+                (not only_live and (f == 0 or ow_rank(f) > ow_rank(cur))):
+                st.pf.Set(i, f)
             end
         end
     end
@@ -752,55 +769,55 @@ func ow_unfree_under(o &: Ow, st &: OwSt, key: int):
     mut base := Vector {} as Vector<int>
     ow_toks(o, st, key, base)
     mut i := 0
-    until i < st.fr.len():
-        t := st.fr.get(i)
+    until i < st.fr.Len():
+        t := st.fr.Get(i)
         mut hit := false
-        repeat base.len() in j:
-            if ow_tok_under(o, t, base.get(j)):
+        repeat base.Len() in j:
+            if ow_tok_under(o, t, base.Get(j)):
                 hit = true
                 break
             end
         end
         if hit:
-            _gone := st.fr.remove_at(i)
+            _gone := st.fr.RemoveAt(i)
             ow_del(st.fm, t)
             ow_mark(st, t, 0, false)
         else:
             i++
         end
     end
-    base.free()
+    base.Free()
 end
 
 func ow_path(o &: Ow, a &: at.Ast, nid: int): int:
     if nid == 0:
-        ret 0 - 1
+        ret -1
     end
     n := at.At(a, nid)
     k := n.kind
     if k == at.AST_IDENTIFIER:
         if str.Len(n.name) == 0:
-            ret 0 - 1
+            ret -1
         end
-        ret ow_key(o, 0 - 1, n.name)
+        ret ow_key(o, -1, n.name)
     end
     if k == at.AST_THIS:
-        ret ow_key(o, 0 - 1, "this")
+        ret ow_key(o, -1, "this")
     end
     if k == at.AST_CAST:
         ret ow_path(o, a, n.a)
     end
     if k == at.AST_MEMBER:
         if n.a == 0 or str.Len(n.name) == 0:
-            ret 0 - 1
+            ret -1
         end
         p := ow_path(o, a, n.a)
         if p < 0:
-            ret 0 - 1
+            ret -1
         end
         ret ow_key(o, p, n.name)
     end
-    ret 0 - 1
+    ret -1
 end
 
 func ow_strip_cast(a &: at.Ast, nid: int): int:
@@ -831,9 +848,14 @@ func ow_is_container(ts: str): bool:
     ret ow_is_vec(ts) or ow_is_map(ts)
 end
 
-func ow_is_grow(name: str, ts: str): bool:
+func ow_is_grow(name0: str, ts: str): bool:
+    name := su_method_key(name0)
     if ow_is_vec(ts):
-        ret str.Equals(name, "push") or str.Equals(name, "reserve") or str.Equals(name, "insert") or str.Equals(name, "resize_set") or str.Equals(name, "zeros") or str.Equals(name, "alloc")
+        ret str.Equals(name, "push") or str.Equals(
+            name, "reserve"
+        ) or str.Equals(name, "insert") or str.Equals(
+            name, "resize_set"
+        ) or str.Equals(name, "zeros") or str.Equals(name, "alloc")
     end
     if ow_is_map(ts):
         ret str.Equals(name, "put") or str.Equals(name, "insert") or str.Equals(name, "_resize")
@@ -848,9 +870,20 @@ func ow_line(a &: at.Ast, nid: int): u64:
     ret at.At(a, nid).begin_line
 end
 
+func ow_error_code(code: int): int:
+    switch code:
+        142: ret 256 end
+        143: ret 257 end
+        144: ret 258 end
+        163: ret 259 end
+        else: ret code end
+    end
+    ret code
+end
+
 func ow_diag(s &: Sema, o &: Ow, err: bool, code: int, nid: int, a &: at.Ast, msg: str, help: str):
     if err or o.mode >= 3:
-        serr_help(s, code, span_of(a, nid), msg, help)
+        serr_help(s, err ? code : ow_error_code(code), span_of(a, nid), msg, help)
     else:
         if o.mode >= 2 or code == 142 or code == 143:
             swarn_help(s, code, span_of(a, nid), msg, help)
@@ -858,73 +891,110 @@ func ow_diag(s &: Sema, o &: Ow, err: bool, code: int, nid: int, a &: at.Ast, ms
     end
 end
 
-func ow_report_use(s &: Sema, o &: Ow, a &: at.Ast, st &: OwSt, nid: int, key: int, t: int, flag: int):
+func ow_report_use(
+    s &: Sema, o &: Ow, a &: at.Ast, st &: OwSt, nid: int, key: int, t: int, flag: int
+):
     if not o.report or ow_has(o.rep, t):
         ret
     end
     if flag == OW_MOVED and o.mode < 2:
         ret
     end
-    o.rep.push(t)
+    o.rep.Push(t)
     name := ow_key_str(o, key)
     site := ow_site_nid(o, st, t)
     if flag == OW_MOVED:
         ow_diag(
-            s, o, false, 144, nid, a, co.Format2(
-                i18.Tr("'%s' points into storage that the call on line %u may have moved; growing a Vector or HashMap reallocates its buffer"), co.ArgStr(name), co.ArgUint(ow_line(a, site))
-            ), i18.Tr("take the pointer or copy again after the call, or keep an index instead of a pointer")
+            s,
+            o,
+            false,
+            144,
+            nid,
+            a,
+            co.Format2(
+                i18.Tr(
+                    "'%s' points into storage that the call on line %u may have moved; growing a Vector or HashMap reallocates its buffer"
+                ),
+                co.ArgStr(name),
+                co.ArgUint(ow_line(a, site))
+            ),
+            i18.Tr("take the pointer or copy again after the call, or keep an index instead of a pointer")
         )
         ret
     end
     if flag == OW_FREED:
         ow_diag(
-            s, o, true, 139, nid, a, co.Format2(
-                i18.Tr("'%s' is used after its storage was freed on line %u"), co.ArgStr(name), co.ArgUint(ow_line(a, site))
-            ), i18.Tr("a copy of a Vector, HashMap, str or pointer shares the same heap storage; free it only after the last use of every copy")
+            s,
+            o,
+            true,
+            139,
+            nid,
+            a,
+            co.Format2(
+                i18.Tr("'%s' is used after its storage was freed on line %u"),
+                co.ArgStr(name),
+                co.ArgUint(ow_line(a, site))
+            ),
+            i18.Tr(
+                "a copy of a Vector, HashMap, str or pointer shares the same heap storage; free it only after the last use of every copy"
+            )
         )
         ret
     end
     ow_diag(
-        s, o, false, 142, nid, a, co.Format2(
-            i18.Tr("'%s' may be used after its storage was freed on line %u (on some paths)"), co.ArgStr(name), co.ArgUint(ow_line(a, site))
-        ), i18.Tr("a copy of a Vector, HashMap, str or pointer shares the same heap storage; free it only after the last use of every copy")
+        s,
+        o,
+        false,
+        142,
+        nid,
+        a,
+        co.Format2(
+            i18.Tr("'%s' may be used after its storage was freed on line %u (on some paths)"),
+            co.ArgStr(name),
+            co.ArgUint(ow_line(a, site))
+        ),
+        i18.Tr(
+            "a copy of a Vector, HashMap, str or pointer shares the same heap storage; free it only after the last use of every copy"
+        )
     )
 end
 
 func ow_key_verdict(o &: Ow, st &: OwSt, key: int, tok_out &: int): int:
     mut flags := Vector {} as Vector<int>
     mut toks := Vector {} as Vector<int>
-    if ow_key_explicit(st, key):
-        repeat st.pk.len() in i:
-            if st.pk.get(i) == key:
-                flags.push(st.pf.get(i))
-                toks.push(st.pt.get(i))
+    if ow_key_explicit(
+        st, key
+    ):
+        repeat st.pk.Len() in i:
+            if st.pk.Get(i) == key:
+                flags.Push(st.pf.Get(i))
+                toks.Push(st.pt.Get(i))
             end
         end
     else:
         ow_toks(o, st, key, toks)
-        repeat toks.len() in j:
-            flags.push(ow_tflag(o, st, toks.get(j)))
+        repeat toks.Len() in j:
+            flags.Push(ow_tflag(o, st, toks.Get(j)))
         end
     end
     mut n_freed := 0
-    mut t_freed := 0 - 1
-    mut t_maybe := 0 - 1
-    mut t_moved := 0 - 1
-    repeat flags.len() in k:
-        f := flags.get(k)
+    mut t_freed := -1
+    mut t_maybe := -1
+    mut t_moved := -1
+    repeat flags.Len() in k:
+        f := flags.Get(k)
         if f == OW_FREED:
             n_freed++
-            t_freed = toks.get(k)
+            t_freed = toks.Get(k)
         else f == OW_MAYBE:
-            t_maybe = toks.get(k)
+            t_maybe = toks.Get(k)
         else f == OW_MOVED:
-            t_moved = toks.get(k)
+            t_moved = toks.Get(k)
         end
     end
-    total := flags.len()
-    flags.free()
-    toks.free()
+    total := flags.Len()
+    flags.Free()
+    toks.Free()
     if n_freed > 0 and n_freed == total:
         tok_out = t_freed
         ret OW_FREED
@@ -941,12 +1011,12 @@ func ow_key_verdict(o &: Ow, st &: OwSt, key: int, tok_out &: int): int:
         tok_out = t_moved
         ret OW_MOVED
     end
-    tok_out = 0 - 1
+    tok_out = -1
     ret 0
 end
 
 func ow_check_key(s &: Sema, o &: Ow, a &: at.Ast, st &: OwSt, nid: int, key: int):
-    mut t := 0 - 1
+    mut t := -1
     v := ow_key_verdict(o, st, key, t)
     if v != 0 and t >= 0:
         ow_report_use(s, o, a, st, nid, key, t, v)
@@ -955,68 +1025,318 @@ end
 
 func ow_mv_del(st &: OwSt, key: int):
     mut i := 0
-    until i < st.mv.len():
-        if st.mv.get(i) == key:
-            _a := st.mv.remove_at(i)
-            _b := st.mvs.remove_at(i)
+    until i < st.mv.Len():
+        if st.mv.Get(i) == key:
+            _a := st.mv.RemoveAt(i)
+            _b := st.mvs.RemoveAt(i)
+            _c := st.mvf.RemoveAt(i)
         else:
             i++
         end
     end
 end
 
-func ow_mv_add(o &: Ow, st &: OwSt, key: int, site: int):
-    if o.mode < 2 or not ow_has(o.owned, key) or ow_has(st.mv, key):
+func ow_idx(v: Vector<int>, x: int): int:
+    repeat v.Len() in i:
+        if v.Get(i) == x:
+            ret i
+        end
+    end
+    ret -1
+end
+
+func ow_mv_join(dst &: OwSt, src &: OwSt): bool:
+    mut changed := false
+    mut i := 0
+    until i < dst.own.Len():
+        if not ow_has(src.own, dst.own.Get(i)):
+            _g := dst.own.RemoveAt(i)
+            changed = true
+        else:
+            i++
+        end
+    end
+    repeat dst.mv.Len() in d:
+        f := dst.mvf.Get(d)
+        j := ow_idx(src.mv, dst.mv.Get(d))
+        if j < 0:
+            if f % 2 == 0:
+                dst.mvf.Set(d, f + 1)
+                changed = true
+            end
+        else:
+            f2 := src.mvf.Get(j)
+            s1 := dst.mvs.Get(d)
+            s2 := src.mvs.Get(j)
+            take := f / 2 % 2 == 1 and f2 / 2 % 2 == 0
+            base := take ? f2 : f
+            mut nf := base / 2 % 2 * 2 + base / 4 % 2 * 4
+            if f % 2 == 1 or f2 % 2 == 1:
+                nf++
+            end
+            if f / 8 % 2 == 1 or f2 / 8 % 2 == 1 or s1 != s2:
+                nf += 8
+            end
+            if take and s1 != s2:
+                dst.mvs.Set(d, s2)
+                changed = true
+            end
+            if nf != f:
+                dst.mvf.Set(d, nf)
+                changed = true
+            end
+        end
+    end
+    repeat src.mv.Len() in q:
+        if not ow_has(dst.mv, src.mv.Get(q)):
+            f2 := src.mvf.Get(q)
+            dst.mv.Push(src.mv.Get(q))
+            dst.mvs.Push(src.mvs.Get(q))
+            dst.mvf.Push(f2 % 2 == 1 ? f2 : f2 + 1)
+            changed = true
+        end
+    end
+    ret changed
+end
+
+func ow_own_set(o &: Ow, st &: OwSt, key: int, owned: bool):
+    if o.mode < 2:
         ret
     end
-    st.mv.push(key)
-    st.mvs.push(site)
+    if owned:
+        _a := ow_add(st.own, key)
+    else:
+        ow_del(st.own, key)
+    end
+end
+
+func ow_fresh_str(s &: Sema, a &: at.Ast, e: int): bool:
+    x := ow_strip_cast(a, e)
+    if x == 0 or not str.Equals(at.At(a, x).type_str, "str"):
+        ret false
+    end
+    k := at.KindOf(a, x)
+    if k == at.AST_BINARY:
+        ret at.At(a, x).op == tok.TK_PLUS
+    end
+    if k == at.AST_TERNARY:
+        ret ow_fresh_str(s, a, at.At(a, x).b) and ow_fresh_str(s, a, at.At(a, x).c)
+    end
+    ret k == at.AST_CALL and su_call_fresh(s, a, x)
+end
+
+func ow_owned_init(s &: Sema, a &: at.Ast, name: str, init: int): bool:
+    if init == 0 or str.StartsWith(name, "__") or at.At(a, init).synthetic:
+        ret false
+    end
+    if ow_is_container(at.At(a, init).type_str):
+        ret sf_empty_lit(a, init) or (at.KindOf(a, init) == at.AST_CALL and su_call_fresh(s, a, init))
+    end
+    ret ow_fresh_str(s, a, init)
+end
+
+func ow_mv_add(o &: Ow, a &: at.Ast, st &: OwSt, key: int, site: int, captured: bool):
+    if o.mode < 2 or not ow_has(st.own, key):
+        ret
+    end
+    mut f := 0
+    if captured:
+        f = 6
+    else str.Equals(at.At(a, site).type_str, "str"):
+        f = 2
+    end
+    j := ow_idx(st.mv, key)
+    if j >= 0:
+        st.mvs.Set(j, site)
+        st.mvf.Set(j, f)
+        ret
+    end
+    st.mv.Push(key)
+    st.mvs.Push(site)
+    st.mvf.Push(f)
+end
+
+func ow_copy_fix(s &: Sema, a &: at.Ast, site: int):
+    if site == 0 or at.KindOf(a, site) != at.AST_IDENTIFIER or at.At(a, site).synthetic:
+        ret
+    end
+    n := at.At(a, site)
+    if n.length == (0 as u32):
+        ret
+    end
+    mut text := ".Copy()"
+    if FilePack(s, s.file) == lp.LP_FA:
+        text = code_lang(text, "fa")
+    end
+    mut f := lg.Fix {}
+    f.index = (n.begin_index + n.length) as int
+    f.length = 0
+    f.title = co.Format1(i18.Tr("Add '%s'"), co.ArgStr(text))
+    f.text = text
+    f.preferred = true
+    queue_fix(f)
+end
+
+func ow_mv_report(s &: Sema, o &: Ow, a &: at.Ast, nid: int, name: str, site: int, flags: int):
+    maybe := flags % 2 == 1
+    soft := flags / 2 % 2 == 1
+    strict := o.mode == 3 and (g_sm_leak_strict or (not maybe and not soft))
+    mut code := maybe ? OW_MAYBE_MOVED_W : 163
+    if strict:
+        code = maybe ? OW_MAYBE_MOVED_E : 259
+    end
+    held := co.ArgStr(name + code_lang(".Copy()", s.lang))
+    mut msg := ""
+    if maybe:
+        msg = co.Format3(
+            i18.Tr(
+                "'%s' may be used after its buffer was moved on line %u (on some paths); take '%s' where both are needed"
+            ),
+            co.ArgStr(name),
+            co.ArgUint(ow_line(a, site)),
+            held
+        )
+    else:
+        msg = co.Format3(
+            i18.Tr(
+                "'%s' is used after its buffer was moved on line %u; both names now share one buffer, so take '%s' where both are needed"
+            ),
+            co.ArgStr(name),
+            co.ArgUint(ow_line(a, site)),
+            held
+        )
+    end
+    mut help := i18.Tr("use the new name from here on, or copy the Vector or HashMap before handing it over")
+    if soft:
+        help = i18.Tr("use the new name from here on, or take a copy before handing the value over")
+    end
+    dg.SetLabel(maybe ? i18.Tr("used after a move on some paths") : i18.Tr("used after move"))
+    if site != 0 and at.At(a, site).begin_line > (0 as u32):
+        dg.AddLabel(span_of(a, site), i18.Tr("value moved here"))
+    end
+    if flags / 4 % 2 == 0 and flags / 8 % 2 == 0:
+        ow_copy_fix(s, a, site)
+    end
+    if strict:
+        serr_help(s, code, span_of(a, nid), msg, help)
+    else:
+        swarn_help(s, code, span_of(a, nid), msg, help)
+    end
 end
 
 func ow_mv_check(s &: Sema, o &: Ow, a &: at.Ast, st &: OwSt, nid: int, key: int):
-    if o.mode < 2 or not o.report or o.in_defer or st.mv.len() == 0:
+    if o.mode < 2 or not o.report or o.in_defer or st.mv.Len() == 0:
         ret
     end
     mut r := key
-    until o.kpar.get(r) >= 0:
-        r = o.kpar.get(r)
+    until o.kpar.Get(r) >= 0:
+        r = o.kpar.Get(r)
     end
-    repeat st.mv.len() in i:
-        if st.mv.get(i) == r and not ow_has(o.mvrep, r):
-            o.mvrep.push(r)
-            nm := o.kname.get(r)
-            ow_diag(
-                s, o, false, 163, nid, a, co.Format3(
-                    i18.Tr("'%s' is used after its buffer was moved on line %u; both names now share one buffer, so take '%s.copy()' where both are needed"), co.ArgStr(nm), co.ArgUint(ow_line(a, st.mvs.get(i))), co.ArgStr(nm)
-                ), i18.Tr("use the new name from here on, or copy the Vector or HashMap before handing it over")
-            )
+    j := ow_idx(st.mv, r)
+    if j < 0:
+        ret
+    end
+    site := st.mvs.Get(j)
+    mut q := 0
+    until q + 1 < o.mvrep.Len():
+        if o.mvrep.Get(q) == r and o.mvrep.Get(q + 1) == site:
             ret
         end
+        q += 2
     end
+    o.mvrep.Push(r)
+    o.mvrep.Push(site)
+    ow_mv_report(s, o, a, nid, o.kname.Get(r), site, st.mvf.Get(j))
 end
 
-func ow_mv_src(o &: Ow, a &: at.Ast, e: int): int:
+func ow_mv_src(o &: Ow, a &: at.Ast, st &: OwSt, e: int): int:
     x := ow_strip_cast(a, e)
-    if x == 0 or at.KindOf(a, x) != at.AST_IDENTIFIER:
-        ret 0 - 1
+    if x == 0 or at.KindOf(a, x) != at.AST_IDENTIFIER or not str.Equals(
+        at.At(a, x).type_str, at.At(a, e).type_str
+    ):
+        ret -1
     end
-    k := ow_key(o, 0 - 1, at.At(a, x).name)
-    ret ow_has(o.owned, k) ? k : 0 - 1
+    k := ow_key(o, -1, at.At(a, x).name)
+    ret ow_has(st.own, k) ? k : -1
 end
 
-func ow_mv_lit(o &: Ow, a &: at.Ast, st &: OwSt, e: int):
+func ow_mv_tern(o &: Ow, a &: at.Ast, st &: OwSt, e: int, self: int, strs: bool):
+    x := ow_strip_cast(a, e)
+    if x == 0 or at.KindOf(a, x) != at.AST_TERNARY or not str.Equals(
+        at.At(a, x).type_str, at.At(a, e).type_str
+    ):
+        ret
+    end
+    repeat 2 in i:
+        arm := i == 0 ? at.At(a, x).b : at.At(a, x).c
+        mk := ow_mv_src(o, a, st, arm)
+        if mk >= 0 and mk != self and (strs or not str.Equals(at.At(a, arm).type_str, "str")):
+            ow_mv_add(o, a, st, mk, ow_strip_cast(a, arm), false)
+            j := ow_idx(st.mv, mk)
+            if j >= 0 and st.mvf.Get(j) % 2 == 0:
+                st.mvf.Set(j, st.mvf.Get(j) + 1)
+            end
+        end
+        ow_mv_tern(o, a, st, arm, self, strs)
+    end
+end
+
+func ow_mv_lit(o &: Ow, a &: at.Ast, st &: OwSt, e: int, strs: bool):
     if e == 0 or at.KindOf(a, e) != at.AST_STRUCT_LIT:
         ret
     end
     repeat at.ChildCount(a, e) in i:
         fi := at.Child(a, e, i)
         if fi != 0 and at.KindOf(a, fi) == at.AST_FIELD_INIT:
-            mk := ow_mv_src(o, a, at.At(a, fi).a)
-            if mk >= 0:
-                ow_mv_add(o, st, mk, fi)
+            fv := at.At(a, fi).a
+            mk := ow_mv_src(o, a, st, fv)
+            if mk >= 0 and (strs or not str.Equals(at.At(a, fv).type_str, "str")):
+                ow_mv_add(o, a, st, mk, ow_strip_cast(a, fv), false)
             end
+            ow_mv_tern(o, a, st, fv, -1, strs)
+            ow_mv_lit(o, a, st, fv, strs)
         end
     end
+end
+
+func ow_store_call(a &: at.Ast, call: int): bool:
+    callee := at.At(a, call).a
+    if callee == 0 or at.KindOf(a, callee) != at.AST_MEMBER:
+        ret false
+    end
+    recv := at.At(a, callee).a
+    if recv == 0 or not ow_is_container(at.At(a, recv).type_str):
+        ret false
+    end
+    mk := su_method_key(at.At(a, callee).name)
+    ret str.Equals(mk, "push") or str.Equals(mk, "insert") or str.Equals(mk, "set") or str.Equals(mk, "put")
+end
+
+func ow_arg_keeps(s &: Sema, a &: at.Ast, call: int, slot: int, arg: int): bool:
+    if ow_reader_call(s, a, call) or su_arg_effect(s, a, call, slot) != SU_KEEP:
+        ret false
+    end
+    ret not str.Equals(at.At(a, arg).type_str, "str")
+end
+
+func ow_lambda_escapes(s &: Sema, o &: Ow, a &: at.Ast, lam: int): bool:
+    if o.lesc.Has(lam):
+        ret o.lesc.Get(lam) != 0
+    end
+    if not o.pm_ready:
+        su_par_build(a, o.body, 0, o.pm)
+        o.pm_ready = true
+    end
+    p := su_parent(o.pm, lam)
+    mut esc := false
+    if p != 0 and at.KindOf(a, p) == at.AST_CALL and at.At(a, p).a != lam:
+        esc = ow_store_call(a, p)
+    else:
+        c := su_classify(s, a, o.pm, lam)
+        esc = c == SU_KEEP or c == SU_RET
+    end
+    o.lesc.Put(lam, esc ? 1 : 0)
+    ret esc
 end
 
 func ow_use(s &: Sema, o &: Ow, a &: at.Ast, st &: OwSt, nid: int, key: int):
@@ -1027,7 +1347,7 @@ func ow_use(s &: Sema, o &: Ow, a &: at.Ast, st &: OwSt, nid: int, key: int):
     mut k := key
     until k >= 0:
         ow_check_key(s, o, a, st, nid, k)
-        k = o.kpar.get(k)
+        k = o.kpar.Get(k)
     end
 end
 
@@ -1035,57 +1355,91 @@ func ow_use_prefix(s &: Sema, o &: Ow, a &: at.Ast, st &: OwSt, nid: int, key: i
     if not ow_rel(o, key):
         ret
     end
-    mut k := o.kpar.get(key)
+    mut k := o.kpar.Get(key)
     until k >= 0:
         ow_check_key(s, o, a, st, nid, k)
-        k = o.kpar.get(k)
+        k = o.kpar.Get(k)
     end
 end
 
-func ow_free(s &: Sema, o &: Ow, a &: at.Ast, st &: OwSt, nid: int, key: int, reset: bool, weak: bool):
+func ow_free(
+    s &: Sema, o &: Ow, a &: at.Ast, st &: OwSt, nid: int, key: int, reset: bool, weak: bool
+):
     ow_materialize(o, st, key)
-    mut dt := 0 - 1
+    mut dt := -1
     dv := ow_key_verdict(o, st, key, dt)
     mut ts := Vector {} as Vector<int>
     ow_toks(o, st, key, ts)
     must_ok := ow_key_local(o, key)
     if o.report:
-        mut ret_hit := 0 - 1
-        repeat ts.len() in r:
-            if ow_has(st.rt, ts.get(r)) and o.tkind.get(ts.get(r)) != OW_TK_NULL:
-                ret_hit = ts.get(r)
+        mut ret_hit := -1
+        repeat ts.Len() in r:
+            if ow_has(st.rt, ts.Get(r)) and o.tkind.Get(ts.Get(r)) != OW_TK_NULL:
+                ret_hit = ts.Get(r)
             end
         end
         if ret_hit >= 0 and not ow_has(o.rep, ret_hit):
-            o.rep.push(ret_hit)
+            o.rep.Push(ret_hit)
             ow_diag(
-                s, o, true, 141, nid, a, co.Format2(
-                    i18.Tr("'%s' is returned, but the deferred free on line %u releases its storage before the caller can use it"), co.ArgStr(ow_key_str(o, key)), co.ArgUint(ow_line(a, nid))
-                ), i18.Tr("return a copy with .copy(), or drop the 'defer' and let the caller free it")
+                s,
+                o,
+                true,
+                141,
+                nid,
+                a,
+                co.Format2(
+                    i18.Tr(
+                        "'%s' is returned, but the deferred free on line %u releases its storage before the caller can use it"
+                    ),
+                    co.ArgStr(ow_key_str(o, key)),
+                    co.ArgUint(ow_line(a, nid))
+                ),
+                co.Format2(i18.Tr("return a copy with %s, or drop the '%s' and let the caller free it"), co.ArgStr(code_lang(".Copy()", s.lang)), co.ArgStr(code_lang("defer", s.lang)))
             )
-        else dt >= 0 and dv != OW_MOVED and not ow_has(o.rep, dt) and (dv == OW_FREED or dv == OW_MAYBE or o.mode >= 2):
-            o.rep.push(dt)
+        else dt >= 0 and dv != OW_MOVED and not ow_has(o.rep, dt) and
+            (dv == OW_FREED or dv == OW_MAYBE or o.mode >= 2):
+            o.rep.Push(dt)
             if dv == OW_FREED:
                 ow_diag(
-                    s, o, true, 140, nid, a, co.Format2(
-                        i18.Tr("'%s' is freed twice: its storage was already freed on line %u"), co.ArgStr(ow_key_str(o, key)), co.ArgUint(ow_line(a, ow_site_nid(o, st, dt)))
-                    ), i18.Tr("remove one of the frees, or give it a new value in between")
+                    s,
+                    o,
+                    true,
+                    140,
+                    nid,
+                    a,
+                    co.Format2(
+                        i18.Tr("'%s' is freed twice: its storage was already freed on line %u"),
+                        co.ArgStr(ow_key_str(o, key)),
+                        co.ArgUint(ow_line(a, ow_site_nid(o, st, dt)))
+                    ),
+                    i18.Tr("remove one of the frees, or give it a new value in between")
                 )
             else:
                 ow_diag(
-                    s, o, false, 143, nid, a, co.Format2(
-                        i18.Tr("'%s' may be freed twice: its storage may already be freed on line %u"), co.ArgStr(ow_key_str(o, key)), co.ArgUint(ow_line(a, ow_site_nid(o, st, dt)))
-                    ), i18.Tr("remove one of the frees, or give it a new value in between")
+                    s,
+                    o,
+                    false,
+                    143,
+                    nid,
+                    a,
+                    co.Format2(
+                        i18.Tr(
+                            "'%s' may be freed twice: its storage may already be freed on line %u"
+                        ),
+                        co.ArgStr(ow_key_str(o, key)),
+                        co.ArgUint(ow_line(a, ow_site_nid(o, st, dt)))
+                    ),
+                    i18.Tr("remove one of the frees, or give it a new value in between")
                 )
             end
         end
     end
     mut live_n := 0
     mut summary := false
-    repeat ts.len() in c:
-        if o.tkind.get(ts.get(c)) != OW_TK_NULL:
+    repeat ts.Len() in c:
+        if o.tkind.Get(ts.Get(c)) != OW_TK_NULL:
             live_n++
-            if ow_tok_summary(o, ts.get(c)):
+            if ow_tok_summary(o, ts.Get(c)):
                 summary = true
             end
         end
@@ -1097,9 +1451,9 @@ func ow_free(s &: Sema, o &: Ow, a &: at.Ast, st &: OwSt, nid: int, key: int, re
     else live_n == 1 and not summary:
         flag = OW_MAYBE
     end
-    repeat ts.len() in i:
-        t := ts.get(i)
-        if o.tkind.get(t) == OW_TK_NULL:
+    repeat ts.Len() in i:
+        t := ts.Get(i)
+        if o.tkind.Get(t) == OW_TK_NULL:
             continue
         end
         _f := ow_add(st.fr, t)
@@ -1108,22 +1462,22 @@ func ow_free(s &: Sema, o &: Ow, a &: at.Ast, st &: OwSt, nid: int, key: int, re
         end
         ow_mark(st, t, flag, false)
         el := ow_tok(o, OW_TK_FIELD, t, "[]")
-        o.tsumm.set(el, true)
+        o.tsumm.Set(el, true)
         ow_mark(st, el, flag, false)
         _fe := ow_add(st.fr, el)
         ow_site_set(o, st, el, nid, OW_FREED)
         ow_site_set(o, st, t, nid, OW_FREED)
         if flag != OW_WEAK:
-            o.tstrong.set(t, true)
-            o.tstrong.set(el, true)
+            o.tstrong.Set(t, true)
+            o.tstrong.Set(el, true)
         end
     end
-    ts.free()
+    ts.Free()
     if reset:
         mut one := Vector {} as Vector<int>
-        one.push(ow_tok(o, OW_TK_NULL, 0, ""))
+        one.Push(ow_tok(o, OW_TK_NULL, 0, ""))
         ow_write(o, st, key, one)
-        one.free()
+        one.Free()
     end
 end
 
@@ -1131,13 +1485,13 @@ func ow_move(o &: Ow, st &: OwSt, nid: int, key: int):
     ow_materialize(o, st, key)
     mut ts := Vector {} as Vector<int>
     ow_toks(o, st, key, ts)
-    repeat ts.len() in i:
-        t := ts.get(i)
-        if o.tkind.get(t) == OW_TK_NULL:
+    repeat ts.Len() in i:
+        t := ts.Get(i)
+        if o.tkind.Get(t) == OW_TK_NULL:
             continue
         end
         el := ow_tok(o, OW_TK_FIELD, t, "[]")
-        o.tsumm.set(el, true)
+        o.tsumm.Set(el, true)
         if ow_tok_summary(o, t):
             ow_mark(st, t, OW_WEAK, true)
             ow_mark(st, el, OW_WEAK, true)
@@ -1145,16 +1499,16 @@ func ow_move(o &: Ow, st &: OwSt, nid: int, key: int):
         end
         ow_mark(st, t, OW_MOVED, true)
         if not ow_has(st.fr, t):
-            st.fr.push(t)
+            st.fr.Push(t)
             ow_site_set(o, st, t, nid, OW_MOVED)
         end
         ow_mark(st, el, OW_MOVED, true)
         if not ow_has(st.fr, el):
-            st.fr.push(el)
+            st.fr.Push(el)
             ow_site_set(o, st, el, nid, OW_MOVED)
         end
     end
-    ts.free()
+    ts.Free()
     ow_write_fresh(o, st, key, nid)
 end
 
@@ -1179,19 +1533,19 @@ func ow_copy_sub(o &: Ow, st &: OwSt, a &: at.Ast, rhs: int, key: int):
         mut nk := Vector {} as Vector<int>
         mut nt := Vector {} as Vector<int>
         mut nf := Vector {} as Vector<int>
-        repeat st.pk.len() in i:
-            if ow_under(o, st.pk.get(i), r):
-                nk.push(st.pk.get(i))
-                nt.push(st.pt.get(i))
-                nf.push(st.pf.get(i))
+        repeat st.pk.Len() in i:
+            if ow_under(o, st.pk.Get(i), r):
+                nk.Push(st.pk.Get(i))
+                nt.Push(st.pt.Get(i))
+                nf.Push(st.pf.Get(i))
             end
         end
-        repeat nk.len() in j:
-            _c := ow_pair_add(st, ow_rebase(o, nk.get(j), r, key), nt.get(j), nf.get(j))
+        repeat nk.Len() in j:
+            _c := ow_pair_add(st, ow_rebase(o, nk.Get(j), r, key), nt.Get(j), nf.Get(j))
         end
-        nk.free()
-        nt.free()
-        nf.free()
+        nk.Free()
+        nt.Free()
+        nf.Free()
         ret
     end
     if at.KindOf(a, rhs) != at.AST_STRUCT_LIT:
@@ -1203,10 +1557,10 @@ func ow_copy_sub(o &: Ow, st &: OwSt, a &: at.Ast, rhs: int, key: int):
             fv := at.At(a, fi).a
             fname := at.At(a, fi).name
             mut vk := ow_peek(o, st, a, fv)
-            if vk.len() > 0 and str.Len(fname) > 0:
+            if vk.Len() > 0 and str.Len(fname) > 0:
                 ow_write(o, st, ow_key(o, key, fname), vk)
             end
-            vk.free()
+            vk.Free()
         end
     end
 end
@@ -1233,33 +1587,33 @@ func ow_move_deep(o &: Ow, st &: OwSt, nid: int, key: int, self_too: bool):
     ow_toks(o, st, key, base)
     mut hit := Vector {} as Vector<int>
     mut weak := Vector {} as Vector<bool>
-    repeat st.pt.len() in i:
-        t := st.pt.get(i)
-        pk := st.pk.get(i)
-        if o.tkind.get(t) == OW_TK_NULL or ow_has(hit, t):
+    repeat st.pt.Len() in i:
+        t := st.pt.Get(i)
+        pk := st.pk.Get(i)
+        if o.tkind.Get(t) == OW_TK_NULL or ow_has(hit, t):
             continue
         end
         if not self_too and (pk == key or ow_under(o, pk, key)):
             continue
         end
-        repeat base.len() in j:
-            b := base.get(j)
+        repeat base.Len() in j:
+            b := base.Get(j)
             if t == b or ow_tok_under(o, t, b):
-                hit.push(t)
-                weak.push(ow_tok_summary(o, b) or base.len() > 1)
+                hit.Push(t)
+                weak.Push(ow_tok_summary(o, b) or base.Len() > 1)
                 break
             end
         end
     end
-    repeat hit.len() in k:
-        t2 := hit.get(k)
-        f2 := weak.get(k) ? OW_WEAK : OW_MOVED
-        repeat st.pk.len() in m:
-            mk := st.pk.get(m)
-            if st.pt.get(m) == t2 and (self_too or (mk != key and not ow_under(o, mk, key))):
-                cur := st.pf.get(m)
+    repeat hit.Len() in k:
+        t2 := hit.Get(k)
+        f2 := weak.Get(k) ? OW_WEAK : OW_MOVED
+        repeat st.pk.Len() in m:
+            mk := st.pk.Get(m)
+            if st.pt.Get(m) == t2 and (self_too or (mk != key and not ow_under(o, mk, key))):
+                cur := st.pf.Get(m)
                 if cur == 0 or cur == OW_WEAK:
-                    st.pf.set(m, f2)
+                    st.pf.Set(m, f2)
                 end
             end
         end
@@ -1269,20 +1623,20 @@ func ow_move_deep(o &: Ow, st &: OwSt, nid: int, key: int, self_too: bool):
     end
     if not self_too:
         mut q := 0
-        until q < st.pk.len():
-            qk := st.pk.get(q)
+        until q < st.pk.Len():
+            qk := st.pk.Get(q)
             if ow_under(o, qk, key):
-                _a := st.pk.remove_at(q)
-                _b := st.pt.remove_at(q)
-                _c := st.pf.remove_at(q)
+                _a := st.pk.RemoveAt(q)
+                _b := st.pt.RemoveAt(q)
+                _c := st.pf.RemoveAt(q)
             else:
                 q++
             end
         end
     end
-    hit.free()
-    weak.free()
-    base.free()
+    hit.Free()
+    weak.Free()
+    base.Free()
 end
 
 func ow_is_pkg_obj(s &: Sema, a &: at.Ast, nid: int): bool:
@@ -1324,7 +1678,17 @@ func ow_arg_kept(s &: Sema, call: int, slot: int): bool:
     ret su_flag(s.sp_keep, s, fi, slot)
 end
 
-func ow_apply(s &: Sema, o &: Ow, a &: at.Ast, st &: OwSt, call: int, key: int, eff: int, byval: bool, slot: int):
+func ow_apply(
+    s &: Sema,
+    o &: Ow,
+    a &: at.Ast,
+    st &: OwSt,
+    call: int,
+    key: int,
+    eff: int,
+    byval: bool,
+    slot: int
+):
     if key < 0 or not ow_rel(o, key):
         ret
     end
@@ -1338,17 +1702,20 @@ func ow_apply(s &: Sema, o &: Ow, a &: at.Ast, st &: OwSt, call: int, key: int, 
             ow_move_deep(o, st, call, key, byval)
         else:
             mut parts := str.Split(gf, ",")
-            repeat parts.len() in i:
-                if str.Len(parts.get(i)) > 0:
-                    ow_move_deep(o, st, call, ow_key(o, key, parts.get(i)), false)
+            repeat parts.Len() in i:
+                field := co.Share(parts.Get(i))
+                if str.Len(field) > 0:
+                    ow_move_deep(o, st, call, ow_key(o, key, field), false)
                 end
             end
-            parts.free()
+            parts.Free()
         end
     end
 end
 
-func ow_alias_result(s &: Sema, o &: Ow, a &: at.Ast, st &: OwSt, call: int, rkey: int, out &: Vector<int>):
+func ow_alias_result(
+    s &: Sema, o &: Ow, a &: at.Ast, st &: OwSt, call: int, rkey: int, out &: Vector<int>
+):
     if not s.sum_ready:
         ret
     end
@@ -1356,11 +1723,11 @@ func ow_alias_result(s &: Sema, o &: Ow, a &: at.Ast, st &: OwSt, call: int, rke
     if fi < 0:
         ret
     end
-    slot := s.sum_ralias.get(fi)
+    slot := s.sum_ralias.Get(fi)
     if slot < 0:
         ret
     end
-    mut key := 0 - 1
+    mut key := -1
     if slot == 0:
         key = rkey
     else slot - 1 < at.ChildCount(a, call):
@@ -1371,28 +1738,28 @@ func ow_alias_result(s &: Sema, o &: Ow, a &: at.Ast, st &: OwSt, call: int, rke
     end
     mut cur := Vector {} as Vector<int>
     ow_toks(o, st, key, cur)
-    chain := s.sum_rchain.get(fi)
+    chain := s.sum_rchain.Get(fi)
     if str.Len(chain) > 0:
         mut names := str.Split(chain, ".")
-        repeat names.len() in i:
+        repeat names.Len() in i:
             mut nx := Vector {} as Vector<int>
-            repeat cur.len() in j:
-                _f := ow_add(nx, ow_field_tok(o, cur.get(j), names.get(i)))
+            repeat cur.Len() in j:
+                _f := ow_add(nx, ow_field_tok(o, cur.Get(j), names.Get(i)))
             end
-            cur.free()
+            cur.Free()
             cur = nx
         end
-        names.free()
+        names.Free()
     end
-    repeat cur.len() in k:
-        mut t := cur.get(k)
-        if s.sum_rref.get(fi):
+    repeat cur.Len() in k:
+        mut t := cur.Get(k)
+        if s.sum_rref.Get(fi):
             t = ow_field_tok(o, t, "[]")
-            o.tsumm.set(t, true)
+            o.tsumm.Set(t, true)
         end
         _a := ow_add(out, t)
     end
-    cur.free()
+    cur.Free()
 end
 
 func ow_frees_name(a &: at.Ast, nid: int, name: str): bool:
@@ -1403,13 +1770,20 @@ func ow_frees_name(a &: at.Ast, nid: int, name: str): bool:
     if n.kind == at.AST_LAMBDA:
         ret false
     end
-    if n.kind == at.AST_CALL and n.a != 0 and at.KindOf(a, n.a) == at.AST_MEMBER and str.Equals(at.At(a, n.a).name, "free") and at.ChildCount(a, nid) == 0:
+    if n.kind == at.AST_CALL and n.a != 0 and at.KindOf(a, n.a) == at.AST_MEMBER and
+        su_is_free_name(
+            at.At(a, n.a).name
+        ) and at.ChildCount(a, nid) == 0:
         recv := at.At(a, n.a).a
-        if recv != 0 and at.KindOf(a, recv) == at.AST_IDENTIFIER and str.Equals(at.At(a, recv).name, name):
+        if recv != 0 and at.KindOf(a, recv) == at.AST_IDENTIFIER and str.Equals(
+            at.At(a, recv).name, name
+        ):
             ret true
         end
     end
-    if ow_frees_name(a, n.a, name) or ow_frees_name(a, n.b, name) or ow_frees_name(a, n.c, name) or ow_frees_name(a, n.d, name):
+    if ow_frees_name(
+        a, n.a, name
+    ) or ow_frees_name(a, n.b, name) or ow_frees_name(a, n.c, name) or ow_frees_name(a, n.d, name):
         ret true
     end
     repeat at.ChildCount(a, nid) in i:
@@ -1422,7 +1796,8 @@ end
 
 func ow_param_reset(s &: Sema, a &: at.Ast, call: int, idx: int): bool:
     d := su_call_decl(s, call)
-    if d == 0 or at.KindOf(a, d) != at.AST_FUNC_DEF or at.At(a, d).a == 0 or idx >= at.ChildCount(a, d):
+    if d == 0 or at.KindOf(a, d) != at.AST_FUNC_DEF or at.At(a, d).a == 0 or
+        idx >= at.ChildCount(a, d):
         ret false
     end
     pn := at.Child(a, d, idx)
@@ -1430,6 +1805,17 @@ func ow_param_reset(s &: Sema, a &: at.Ast, call: int, idx: int): bool:
         ret false
     end
     ret ow_frees_name(a, at.At(a, d).a, at.At(a, pn).name)
+end
+
+func ow_reader_call(s &: Sema, a &: at.Ast, call: int): bool:
+    callee := at.At(a, call).a
+    if sf_is_print(a, callee):
+        ret true
+    end
+    ret callee != 0 and at.KindOf(a, callee) == at.AST_IDENTIFIER and at.At(a, callee).synthetic and
+        derive_registry_find(
+            s, at.At(a, callee).name
+        ) != 0
 end
 
 func ow_args(s &: Sema, o &: Ow, a &: at.Ast, st &: OwSt, nid: int):
@@ -1442,12 +1828,13 @@ func ow_args(s &: Sema, o &: Ow, a &: at.Ast, st &: OwSt, nid: int):
         if at.At(a, arg).ref_arg:
             key := ow_path(o, a, arg)
             if key >= 0:
+                ow_mv_check(s, o, a, st, arg, key)
                 ow_use_prefix(s, o, a, st, arg, key)
                 continue
             end
         end
         mut t := ow_expr(s, o, a, st, arg)
-        t.free()
+        t.Free()
     end
     repeat n in j:
         arg2 := at.Child(a, nid, j)
@@ -1456,13 +1843,18 @@ func ow_args(s &: Sema, o &: Ow, a &: at.Ast, st &: OwSt, nid: int):
         end
         eff := ow_effect(s, nid, j + 1)
         key2 := ow_path(o, a, arg2)
-        if at.At(a, arg2).ref_arg and key2 >= 0 and (eff == SU_FREE or eff == SU_FREE + 100) and ow_is_container(at.At(a, arg2).type_str) and ow_param_reset(s, a, nid, j):
+        if at.At(a, arg2).ref_arg and key2 >= 0 and (eff == SU_FREE or eff == SU_FREE + 100) and
+            ow_is_container(
+                at.At(a, arg2).type_str
+            ) and ow_param_reset(s, a, nid, j):
             ow_free(s, o, a, st, nid, key2, true, eff == SU_FREE)
             continue
         end
         if at.At(a, arg2).ref_arg and key2 >= 0:
             ow_apply(s, o, a, st, nid, key2, eff, false, j + 1)
-            freed := (eff == SU_FREE or eff == SU_FREE + 100) and not ow_is_container(at.At(a, arg2).type_str)
+            freed := (eff == SU_FREE or eff == SU_FREE + 100) and not ow_is_container(
+                at.At(a, arg2).type_str
+            )
             if not freed or ow_arg_kept(s, nid, j + 1):
                 ow_write_fresh(o, st, key2, arg2)
             end
@@ -1471,9 +1863,15 @@ func ow_args(s &: Sema, o &: Ow, a &: at.Ast, st &: OwSt, nid: int):
         if eff != SU_READ:
             ow_apply(s, o, a, st, nid, key2, eff, ow_is_container(at.At(a, arg2).type_str), j + 1)
         end
-        gmk := ow_mv_src(o, a, arg2)
-        if gmk >= 0 and su_arg_effect(s, a, nid, j + 1) == SU_KEEP:
-            ow_mv_add(o, st, gmk, nid)
+        if o.mode >= 2 and ow_arg_keeps(s, a, nid, j + 1, arg2):
+            gmk := ow_mv_src(o, a, st, arg2)
+            if gmk >= 0:
+                ow_mv_add(o, a, st, gmk, ow_strip_cast(a, arg2), false)
+            end
+            ow_mv_tern(o, a, st, arg2, -1, false)
+            if ow_store_call(a, nid):
+                ow_mv_lit(o, a, st, ow_strip_cast(a, arg2), false)
+            end
         end
         if str.EndsWith(at.At(a, arg2).type_str, "*") and key2 >= 0:
             ow_unfree_under(o, st, key2)
@@ -1484,8 +1882,12 @@ end
 func ow_call(s &: Sema, o &: Ow, a &: at.Ast, st &: OwSt, nid: int): Vector<int>:
     mut out := Vector {} as Vector<int>
     callee := at.At(a, nid).a
-    if callee == 0 or at.KindOf(a, callee) != at.AST_MEMBER or ow_is_pkg_obj(s, a, at.At(a, callee).a):
-        if callee != 0 and at.KindOf(a, callee) == at.AST_MEMBER and str.Equals(at.At(a, callee).name, "Free") and at.ChildCount(a, nid) == 1 and ow_is_mem_pkg(s, a, at.At(a, callee).a):
+    if callee == 0 or at.KindOf(a, callee) != at.AST_MEMBER or ow_is_pkg_obj(
+        s, a, at.At(a, callee).a
+    ):
+        if callee != 0 and at.KindOf(a, callee) == at.AST_MEMBER and str.Equals(
+            at.At(a, callee).name, "Free"
+        ) and at.ChildCount(a, nid) == 1 and ow_is_mem_pkg(s, a, at.At(a, callee).a):
             farg := ow_strip_cast(a, at.Child(a, nid, 0))
             fk := ow_path(o, a, farg)
             if fk >= 0:
@@ -1495,7 +1897,7 @@ func ow_call(s &: Sema, o &: Ow, a &: at.Ast, st &: OwSt, nid: int): Vector<int>
             end
         end
         ow_args(s, o, a, st, nid)
-        ow_alias_result(s, o, a, st, nid, 0 - 1, out)
+        ow_alias_result(s, o, a, st, nid, -1, out)
         ret out
     end
     mname := at.At(a, callee).name
@@ -1513,7 +1915,7 @@ func ow_call(s &: Sema, o &: Ow, a &: at.Ast, st &: OwSt, nid: int): Vector<int>
     rkey := ow_path(o, a, obj)
     if rkey < 0:
         mut ro := ow_expr(s, o, a, st, obj)
-        ro.free()
+        ro.Free()
         ow_args(s, o, a, st, nid)
         ret out
     end
@@ -1523,7 +1925,7 @@ func ow_call(s &: Sema, o &: Ow, a &: at.Ast, st &: OwSt, nid: int): Vector<int>
         eff = ow_key(o, rkey, "*")
     end
     cont := ow_is_container(rts)
-    if str.Equals(mname, "free") and argc == 0 and (cont or str.StartsWith(rts, "dyn ")):
+    if su_is_free_name(mname) and argc == 0 and (cont or str.StartsWith(rts, "dyn ")):
         ow_mv_check(s, o, a, st, nid, rkey)
         ow_use_prefix(s, o, a, st, nid, eff)
         ow_free(s, o, a, st, nid, eff, cont, false)
@@ -1534,17 +1936,17 @@ func ow_call(s &: Sema, o &: Ow, a &: at.Ast, st &: OwSt, nid: int): Vector<int>
     if cont:
         if ow_is_grow(mname, rts):
             ow_move(o, st, nid, eff)
-        else str.Equals(mname, "iter"):
+        else str.Equals(su_method_key(mname), "iter"):
             ow_toks(o, st, eff, out)
-        else str.Equals(mname, "ref"):
+        else str.Equals(su_method_key(mname), "ref"):
             mut bufs := Vector {} as Vector<int>
             ow_toks(o, st, eff, bufs)
-            repeat bufs.len() in bi:
-                el := ow_field_tok(o, bufs.get(bi), "[]")
-                o.tsumm.set(el, true)
+            repeat bufs.Len() in bi:
+                el := ow_field_tok(o, bufs.Get(bi), "[]")
+                o.tsumm.Set(el, true)
                 _ae := ow_add(out, el)
             end
-            bufs.free()
+            bufs.Free()
         end
     else:
         ow_unfree_under(o, st, rkey)
@@ -1557,17 +1959,17 @@ end
 func ow_branch(s &: Sema, o &: Ow, a &: at.Ast, st &: OwSt, nid: int, out &: Vector<int>):
     mut br := ow_st_clone(st)
     mut t := ow_expr(s, o, a, br, nid)
-    repeat t.len() in i:
-        _x := ow_add(out, t.get(i))
+    repeat t.Len() in i:
+        _x := ow_add(out, t.Get(i))
     end
-    t.free()
+    t.Free()
     _j := ow_st_join(o, st, br)
     ow_st_free(br)
 end
 
 func ow_match_expr(s &: Sema, o &: Ow, a &: at.Ast, st &: OwSt, nid: int):
     mut t0 := ow_expr(s, o, a, st, at.At(a, nid).a)
-    t0.free()
+    t0.Free()
     mut acc := OwSt {}
     mut has_else := false
     repeat at.ChildCount(a, nid) in j:
@@ -1580,7 +1982,7 @@ func ow_match_expr(s &: Sema, o &: Ow, a &: at.Ast, st &: OwSt, nid: int):
         end
         mut br := ow_st_clone(st)
         mut tg := ow_expr(s, o, a, br, at.At(a, arm).c)
-        tg.free()
+        tg.Free()
         ow_region(s, o, a, br, at.At(a, arm).b)
         _c := ow_st_join(o, acc, br)
         ow_st_free(br)
@@ -1606,15 +2008,15 @@ func ow_expr(s &: Sema, o &: Ow, a &: at.Ast, st &: OwSt, nid: int): Vector<int>
             ret out
         end
         mut tm := ow_expr(s, o, a, st, at.At(a, nid).a)
-        tm.free()
+        tm.Free()
         ret out
     end
     if k == at.AST_CAST:
-        out.free()
+        out.Free()
         ret ow_expr(s, o, a, st, at.At(a, nid).a)
     end
     if k == at.AST_CALL:
-        out.free()
+        out.Free()
         ret ow_call(s, o, a, st, nid)
     end
     if k == at.AST_FUNC_ADDR or k == at.AST_LITERAL or k == at.AST_TYPE:
@@ -1622,10 +2024,19 @@ func ow_expr(s &: Sema, o &: Ow, a &: at.Ast, st &: OwSt, nid: int): Vector<int>
     end
     if k == at.AST_LAMBDA:
         caps := at.Captures(a, at.At(a, nid).ext)
-        repeat caps.len() in ci:
-            ck := ow_path(o, a, caps.get(ci))
+        repeat caps.Len() in ci:
+            ck := ow_path(o, a, caps.Get(ci))
             if ck >= 0:
                 ow_use(s, o, a, st, nid, ck)
+            end
+        end
+        if o.mode >= 2 and st.own.Len() > 0:
+            repeat caps.Len() in cj:
+                cap := caps.Get(cj)
+                mk := ow_mv_src(o, a, st, cap)
+                if mk >= 0 and ow_lambda_escapes(s, o, a, nid):
+                    ow_mv_add(o, a, st, mk, cap, true)
+                end
             end
         end
         ret out
@@ -1638,32 +2049,32 @@ func ow_expr(s &: Sema, o &: Ow, a &: at.Ast, st &: OwSt, nid: int): Vector<int>
             ret out
         end
         mut tl := ow_expr(s, o, a, st, lhs)
-        tl.free()
+        tl.Free()
         if op == tok.TK_AND or op == tok.TK_OR:
             ow_branch(s, o, a, st, rhs, out)
-            out.clear()
+            out.Clear()
             ret out
         end
         mut tr := ow_expr(s, o, a, st, rhs)
-        tr.free()
+        tr.Free()
         ret out
     end
     if k == at.AST_TERNARY:
         mut tc := ow_expr(s, o, a, st, at.At(a, nid).a)
-        tc.free()
+        tc.Free()
         mut other := ow_st_clone(st)
         mut t1 := ow_expr(s, o, a, st, at.At(a, nid).b)
         mut t2 := ow_expr(s, o, a, other, at.At(a, nid).c)
         _j := ow_st_join(o, st, other)
         ow_st_free(other)
-        repeat t1.len() in i1:
-            _a1 := ow_add(out, t1.get(i1))
+        repeat t1.Len() in i1:
+            _a1 := ow_add(out, t1.Get(i1))
         end
-        repeat t2.len() in i2:
-            _a2 := ow_add(out, t2.get(i2))
+        repeat t2.Len() in i2:
+            _a2 := ow_add(out, t2.Get(i2))
         end
-        t1.free()
-        t2.free()
+        t1.Free()
+        t2.Free()
         ret out
     end
     if k == at.AST_MATCH:
@@ -1680,22 +2091,26 @@ func ow_expr(s &: Sema, o &: Ow, a &: at.Ast, st &: OwSt, nid: int): Vector<int>
     nc := n.c
     nd := n.d
     mut ta := ow_expr(s, o, a, st, na)
-    ta.free()
+    ta.Free()
     mut tb := ow_expr(s, o, a, st, nb)
-    tb.free()
+    tb.Free()
     mut tcc := ow_expr(s, o, a, st, nc)
-    tcc.free()
+    tcc.Free()
     mut td := ow_expr(s, o, a, st, nd)
-    td.free()
+    td.Free()
     repeat at.ChildCount(a, nid) in i:
         mut tx := ow_expr(s, o, a, st, at.Child(a, nid, i))
-        tx.free()
+        tx.Free()
     end
     ret out
 end
 
 func ow_scalar_ts(ts: str): bool:
-    ret str.Equals(ts, "int") or str.Equals(ts, "i64") or str.Equals(ts, "i32") or str.Equals(ts, "bool") or str.Equals(ts, "u8") or str.Equals(ts, "u64") or str.Equals(ts, "u32") or str.Equals(ts, "f64") or str.Equals(ts, "f32") or str.Equals(ts, "char") or str.Equals(ts, "i8") or str.Equals(ts, "i16") or str.Equals(ts, "u16") or str.Equals(ts, "usize") or wide_ts(ts)
+    ret str.Equals(ts, "int") or str.Equals(ts, "i64") or str.Equals(ts, "i32") or
+        str.Equals(ts, "bool") or str.Equals(ts, "u8") or str.Equals(ts, "u64") or
+        str.Equals(ts, "u32") or str.Equals(ts, "f64") or str.Equals(ts, "f32") or
+        str.Equals(ts, "char") or str.Equals(ts, "i8") or str.Equals(ts, "i16") or
+        str.Equals(ts, "u16") or str.Equals(ts, "usize") or wide_ts(ts)
 end
 
 func ow_decl(s &: Sema, o &: Ow, a &: at.Ast, st &: OwSt, nid: int):
@@ -1703,34 +2118,33 @@ func ow_decl(s &: Sema, o &: Ow, a &: at.Ast, st &: OwSt, nid: int):
     init := at.At(a, nid).a
     if str.Len(name) == 0:
         mut tz := ow_expr(s, o, a, st, init)
-        tz.free()
+        tz.Free()
         ret
     end
-    o.locals.push(name)
-    key := ow_key(o, 0 - 1, name)
+    o.locals.Push(name)
+    key := ow_key(o, -1, name)
     mut ts := ow_expr(s, o, a, st, init)
-    mvk := ow_mv_src(o, a, init)
+    mvk := ow_mv_src(o, a, st, init)
     if mvk >= 0 and mvk != key:
-        ow_mv_add(o, st, mvk, nid)
+        ow_mv_add(o, a, st, mvk, ow_strip_cast(a, init), false)
     end
-    ow_mv_lit(o, a, st, init)
-    if init != 0 and ow_is_container(at.At(a, init).type_str) and (sf_empty_lit(a, init) or (at.KindOf(a, init) == at.AST_CALL and su_call_fresh(s, a, init))):
-        _ow := ow_add(o.owned, key)
-    end
+    ow_mv_tern(o, a, st, init, key, true)
+    ow_mv_lit(o, a, st, init, true)
     src := ow_path(o, a, init)
     if init != 0 and ow_scalar_ts(at.At(a, init).type_str):
-        ts.clear()
+        ts.Clear()
     end
-    if src >= 0 and src != key and ts.len() > 0 and not ow_scalar_ts(at.At(a, init).type_str):
+    if src >= 0 and src != key and ts.Len() > 0 and not ow_scalar_ts(at.At(a, init).type_str):
         ow_write_from(o, st, key, src)
     else:
-        if ts.len() == 0:
-            ts.push(ow_fresh(o, st, nid))
+        if ts.Len() == 0:
+            ts.Push(ow_fresh(o, st, nid))
         end
         ow_write(o, st, key, ts)
     end
-    ts.free()
+    ts.Free()
     ow_copy_sub(o, st, a, init, key)
+    ow_own_set(o, st, key, ow_owned_init(s, a, name, init))
 end
 
 func ow_assign(s &: Sema, o &: Ow, a &: at.Ast, st &: OwSt, nid: int):
@@ -1741,37 +2155,43 @@ func ow_assign(s &: Sema, o &: Ow, a &: at.Ast, st &: OwSt, nid: int):
     key := ow_path(o, a, lhs)
     if key < 0 or at.KindOf(a, lhs) == at.AST_CAST:
         mut tl := ow_expr(s, o, a, st, lhs)
-        tl.free()
-        ts.free()
+        tl.Free()
+        ts.Free()
         ret
     end
     ow_use_prefix(s, o, a, st, lhs, key)
     if op != tok.TK_ASSIGN:
         ow_check_key(s, o, a, st, lhs, key)
-        ts.clear()
+        ts.Clear()
     end
     if op == tok.TK_ASSIGN:
-        amk := ow_mv_src(o, a, rhs)
+        amk := ow_mv_src(o, a, st, rhs)
         if amk >= 0 and amk != key:
-            ow_mv_add(o, st, amk, nid)
+            ow_mv_add(o, a, st, amk, ow_strip_cast(a, rhs), false)
         end
-        ow_mv_lit(o, a, st, rhs)
+        ow_mv_tern(o, a, st, rhs, key, true)
+        ow_mv_lit(o, a, st, rhs, true)
     end
     src := ow_path(o, a, rhs)
     if rhs != 0 and ow_scalar_ts(at.At(a, rhs).type_str):
-        ts.clear()
+        ts.Clear()
     end
-    if op == tok.TK_ASSIGN and src >= 0 and src != key and ts.len() > 0 and not ow_scalar_ts(at.At(a, rhs).type_str):
+    if op == tok.TK_ASSIGN and src >= 0 and src != key and ts.Len() > 0 and not ow_scalar_ts(
+        at.At(a, rhs).type_str
+    ):
         ow_write_from(o, st, key, src)
     else:
-        if ts.len() == 0:
-            ts.push(ow_fresh(o, st, nid))
+        if ts.Len() == 0:
+            ts.Push(ow_fresh(o, st, nid))
         end
         ow_write(o, st, key, ts)
     end
-    ts.free()
+    ts.Free()
     if op == tok.TK_ASSIGN:
         ow_copy_sub(o, st, a, rhs, key)
+        if o.kpar.Get(key) < 0:
+            ow_own_set(o, st, key, ow_owned_init(s, a, o.kname.Get(key), rhs))
+        end
     end
 end
 
@@ -1786,42 +2206,43 @@ func ow_stmt(s &: Sema, o &: Ow, a &: at.Ast, st &: OwSt, nid: int):
         ow_assign(s, o, a, st, nid)
     else k == at.AST_EXPR_STMT:
         mut te := ow_expr(s, o, a, st, at.At(a, nid).a)
-        te.free()
-    else k == at.AST_BLOCK or k == at.AST_IF or k == at.AST_SWITCH or k == at.AST_UNTIL or k == at.AST_FOR or k == at.AST_REPEAT or k == at.AST_EACH:
+        te.Free()
+    else k == at.AST_BLOCK or k == at.AST_IF or k == at.AST_SWITCH or k == at.AST_UNTIL or
+        k == at.AST_FOR or k == at.AST_REPEAT or k == at.AST_EACH:
         ow_region(s, o, a, st, nid)
     else:
         mut tx := ow_expr(s, o, a, st, nid)
-        tx.free()
+        tx.Free()
     end
 end
 
 func ow_ret(s &: Sema, o &: Ow, a &: at.Ast, st &: OwSt, nid: int):
     ts := ow_expr(s, o, a, st, at.At(a, nid).a)
-    st.rt.free()
+    st.rt.Free()
     st.rt = ts
 end
 
 func ow_blk_new(g &: OwCfg): int:
-    g.blocks.push(OwBlk {})
-    g.hloop.push(0)
-    ret g.blocks.len() - 1
+    g.blocks.Push(OwBlk {})
+    g.hloop.Push(0)
+    ret g.blocks.Len() - 1
 end
 
 func ow_emit(g &: OwCfg, kind: int, nid: int):
     if nid == 0:
         ret
     end
-    mut b := g.blocks.get(g.cur)
-    b.items.push(nid * 8 + kind)
-    g.blocks.set(g.cur, b)
+    mut b := g.blocks.Get(g.cur)
+    b.items.Push(nid * 8 + kind)
+    g.blocks.Set(g.cur, b)
 end
 
 func ow_edge(g &: OwCfg, orig: int, dest: int):
-    mut b := g.blocks.get(orig)
+    mut b := g.blocks.Get(orig)
     if not ow_has(b.succ, dest):
-        b.succ.push(dest)
+        b.succ.Push(dest)
     end
-    g.blocks.set(orig, b)
+    g.blocks.Set(orig, b)
 end
 
 func ow_goto(g &: OwCfg, dest: int):
@@ -1830,16 +2251,29 @@ func ow_goto(g &: OwCfg, dest: int):
 end
 
 func ow_run_defers(g &: OwCfg, mark: int):
-    mut i := g.defers.len()
+    mut i := g.defers.Len()
     until i > mark:
         i--
-        ow_emit(g, OW_IT_DEFER, g.defers.get(i))
+        ow_emit(g, OW_IT_DEFER, g.defers.Get(i))
     end
 end
 
+func ow_once(a &: at.Ast, nid: int): bool:
+    if at.KindOf(a, nid) != at.AST_REPEAT or at.At(a, nid).c != 0:
+        ret false
+    end
+    cnt := at.At(a, nid).a
+    if cnt == 0 or at.KindOf(a, cnt) != at.AST_LITERAL:
+        ret false
+    end
+    cn := at.At(a, cnt)
+    ret cn.value_kind == tok.TV_INT and cn.value_int == (1 as u64)
+end
+
 func ow_b_loop(g &: OwCfg, a &: at.Ast, lnid: int, cond: int, body: int, post: int):
+    once := ow_once(a, lnid)
     head := ow_blk_new(g)
-    g.hloop.set(head, lnid)
+    g.hloop.Set(head, lnid)
     ow_edge(g, g.cur, head)
     g.cur = head
     ow_emit(g, OW_IT_EXPR, cond)
@@ -1847,19 +2281,21 @@ func ow_b_loop(g &: OwCfg, a &: at.Ast, lnid: int, cond: int, body: int, post: i
     exitb := ow_blk_new(g)
     postb := ow_blk_new(g)
     ow_edge(g, g.cur, bodyb)
-    ow_edge(g, g.cur, exitb)
-    g.brk.push(exitb)
-    g.cont.push(postb)
-    g.lmark.push(g.defers.len())
+    if not once:
+        ow_edge(g, g.cur, exitb)
+    end
+    g.brk.Push(exitb)
+    g.cont.Push(postb)
+    g.lmark.Push(g.defers.Len())
     g.cur = bodyb
     ow_b_stmt(g, a, body)
     ow_edge(g, g.cur, postb)
-    _b := g.brk.pop()
-    _c := g.cont.pop()
-    _m := g.lmark.pop()
+    _b := g.brk.Pop()
+    _c := g.cont.Pop()
+    _m := g.lmark.Pop()
     g.cur = postb
     ow_b_stmt(g, a, post)
-    ow_edge(g, g.cur, head)
+    ow_edge(g, g.cur, once ? exitb : head)
     g.cur = exitb
 end
 
@@ -1892,7 +2328,7 @@ func ow_b_switch(g &: OwCfg, a &: at.Ast, nid: int):
     mut has_else := false
     repeat cnt in j:
         eb := ow_blk_new(g)
-        entries.push(eb)
+        entries.Push(eb)
         ow_edge(g, head, eb)
         cs := at.Child(a, nid, j)
         if cs != 0 and at.At(a, cs).op == tok.TK_KW_ELSE:
@@ -1902,25 +2338,25 @@ func ow_b_switch(g &: OwCfg, a &: at.Ast, nid: int):
     if not has_else:
         ow_edge(g, head, exitb)
     end
-    g.brk.push(exitb)
-    g.cont.push(0 - 1)
-    g.lmark.push(g.defers.len())
+    g.brk.Push(exitb)
+    g.cont.Push(-1)
+    g.lmark.Push(g.defers.Len())
     repeat cnt in k:
-        g.cur = entries.get(k)
+        g.cur = entries.Get(k)
         cs2 := at.Child(a, nid, k)
         if cs2 != 0:
             ow_b_stmt(g, a, at.At(a, cs2).b)
         end
         if k + 1 < cnt:
-            ow_edge(g, g.cur, entries.get(k + 1))
+            ow_edge(g, g.cur, entries.Get(k + 1))
         else:
             ow_edge(g, g.cur, exitb)
         end
     end
-    _b := g.brk.pop()
-    _c := g.cont.pop()
-    _m := g.lmark.pop()
-    entries.free()
+    _b := g.brk.Pop()
+    _c := g.cont.Pop()
+    _m := g.lmark.Pop()
+    entries.Free()
     g.cur = exitb
 end
 
@@ -1950,16 +2386,20 @@ func ow_b_match(g &: OwCfg, a &: at.Ast, nid: int):
     g.cur = exitb
 end
 
-func ow_b_jump(g &: OwCfg, want_cont: bool):
-    mut j := g.brk.len()
+func ow_b_jump(g &: OwCfg, want_cont: bool, levels: int):
+    mut j := g.brk.Len()
+    mut left := levels
     until j > 0:
         j--
-        if not want_cont or g.cont.get(j) >= 0:
-            ow_run_defers(g, g.lmark.get(j))
+        if not want_cont:
+            left--
+        end
+        if (not want_cont and left <= 0) or (want_cont and g.cont.Get(j) >= 0):
+            ow_run_defers(g, g.lmark.Get(j))
             if want_cont:
-                ow_goto(g, g.cont.get(j))
+                ow_goto(g, g.cont.Get(j))
             else:
-                ow_goto(g, g.brk.get(j))
+                ow_goto(g, g.brk.Get(j))
             end
             ret
         end
@@ -1968,13 +2408,13 @@ func ow_b_jump(g &: OwCfg, want_cont: bool):
 end
 
 func ow_b_block(g &: OwCfg, a &: at.Ast, nid: int):
-    mark := g.defers.len()
+    mark := g.defers.Len()
     repeat at.ChildCount(a, nid) in i:
         ow_b_stmt(g, a, at.Child(a, nid, i))
     end
     ow_run_defers(g, mark)
-    until g.defers.len() > mark:
-        _d := g.defers.pop()
+    until g.defers.Len() > mark:
+        _d := g.defers.Pop()
     end
 end
 
@@ -2004,18 +2444,20 @@ func ow_b_stmt(g &: OwCfg, a &: at.Ast, nid: int):
         ow_b_switch(g, a, nid)
     else k == at.AST_MATCH:
         ow_b_match(g, a, nid)
-    else k == at.AST_EXPR_STMT and at.At(a, nid).a != 0 and at.KindOf(a, at.At(a, nid).a) == at.AST_MATCH:
+    else k == at.AST_EXPR_STMT and at.At(a, nid).a != 0 and at.KindOf(
+        a, at.At(a, nid).a
+    ) == at.AST_MATCH:
         ow_b_match(g, a, at.At(a, nid).a)
     else k == at.AST_RETURN:
         ow_emit(g, OW_IT_RET, nid)
         ow_run_defers(g, 0)
         ow_goto(g, g.ret_to)
     else k == at.AST_BREAK:
-        ow_b_jump(g, false)
+        ow_b_jump(g, false, at.BreakLevels(a, nid))
     else k == at.AST_CONTINUE:
-        ow_b_jump(g, true)
+        ow_b_jump(g, true, 1)
     else k == at.AST_DEFER:
-        g.defers.push(nid)
+        g.defers.Push(nid)
     else:
         ow_emit(g, OW_IT_STMT, nid)
     end
@@ -2031,33 +2473,33 @@ func ow_build(g &: OwCfg, a &: at.Ast, body: int):
 end
 
 func ow_cfg_free(g &: OwCfg):
-    repeat g.blocks.len() in i:
-        mut b := g.blocks.get(i)
-        b.items.free()
-        b.succ.free()
+    repeat g.blocks.Len() in i:
+        mut b := g.blocks.Get(i)
+        b.items.Free()
+        b.succ.Free()
     end
-    g.blocks.free()
-    g.brk.free()
-    g.cont.free()
-    g.lmark.free()
-    g.defers.free()
-    g.hloop.free()
+    g.blocks.Free()
+    g.brk.Free()
+    g.cont.Free()
+    g.lmark.Free()
+    g.defers.Free()
+    g.hloop.Free()
 end
 
 func ow_run_block(s &: Sema, o &: Ow, g &: OwCfg, a &: at.Ast, bi: int, st &: OwSt):
-    items := g.blocks.get(bi).items
-    repeat items.len() in i:
+    items := g.blocks.Get(bi).items
+    repeat items.Len() in i:
         if not st.live:
             ret
         end
-        code := items.get(i)
+        code := items.Get(i)
         kind := code % 8
         nid := code / 8
         if kind == OW_IT_STMT:
             ow_stmt(s, o, a, st, nid)
         else kind == OW_IT_EXPR:
             mut te := ow_expr(s, o, a, st, nid)
-            te.free()
+            te.Free()
         else kind == OW_IT_DEFER:
             o.in_defer = true
             ow_stmt(s, o, a, st, at.At(a, nid).a)
@@ -2080,108 +2522,117 @@ func ow_retire_loop(o &: Ow, a &: at.Ast, st &: OwSt, lnid: int):
     lo := at.At(a, lnid).begin_index
     hi := at.At(a, lnid).end_index
     mut cand := Vector {} as Vector<int>
-    repeat st.pt.len() in i:
-        t := st.pt.get(i)
-        if o.tkind.get(t) == OW_TK_FRESH and ow_in_span(a, o.targ.get(t), lo, hi):
+    repeat st.pt.Len() in i:
+        t := st.pt.Get(i)
+        if o.tkind.Get(t) == OW_TK_FRESH and ow_in_span(a, o.targ.Get(t), lo, hi):
             _c1 := ow_add(cand, t)
         end
     end
-    repeat st.fr.len() in j:
-        r := ow_tok_root(o, st.fr.get(j))
-        if o.tkind.get(r) == OW_TK_FRESH and ow_in_span(a, o.targ.get(r), lo, hi):
+    repeat st.fr.Len() in j:
+        r := ow_tok_root(o, st.fr.Get(j))
+        if o.tkind.Get(r) == OW_TK_FRESH and ow_in_span(a, o.targ.Get(r), lo, hi):
             _c2 := ow_add(cand, r)
         end
     end
-    repeat cand.len() in k:
-        t2 := cand.get(k)
-        ow_retire(o, st, t2, ow_tok(o, OW_TK_OLD, o.targ.get(t2), ""))
+    repeat cand.Len() in k:
+        t2 := cand.Get(k)
+        ow_retire(o, st, t2, ow_tok(o, OW_TK_OLD, o.targ.Get(t2), ""))
     end
-    cand.free()
+    cand.Free()
 end
 
-func ow_flow(s &: Sema, o &: Ow, g &: OwCfg, a &: at.Ast, ins &: Vector<OwSt>, bi: int, wl &: Vector<int>, inq &: Vector<bool>):
-    if not ins.get(bi).live:
+func ow_flow(
+    s &: Sema,
+    o &: Ow,
+    g &: OwCfg,
+    a &: at.Ast,
+    ins &: Vector<OwSt>,
+    bi: int,
+    wl &: Vector<int>,
+    inq &: Vector<bool>
+):
+    if not ins.Get(bi).live:
         ret
     end
-    mut st := ow_st_clone(ins.get(bi))
+    mut st := ow_st_clone(ins.Get(bi))
     ow_run_block(s, o, g, a, bi, st)
-    succ := g.blocks.get(bi).succ
-    repeat succ.len() in si:
-        dest := succ.get(si)
-        mut tgt := ins.get(dest)
-        lnid := g.hloop.get(dest)
+    succ := g.blocks.Get(bi).succ
+    repeat succ.Len() in si:
+        dest := succ.Get(si)
+        mut tgt := ins.Get(dest)
+        lnid := g.hloop.Get(dest)
         if lnid != 0:
             mut lst := ow_st_clone(st)
             ow_retire_loop(o, a, lst, lnid)
-            if ow_st_join(o, tgt, lst) and not inq.get(dest):
-                wl.push(dest)
-                inq.set(dest, true)
+            if ow_st_join(o, tgt, lst) and not inq.Get(dest):
+                wl.Push(dest)
+                inq.Set(dest, true)
             end
             ow_st_free(lst)
         else:
-            if ow_st_join(o, tgt, st) and not inq.get(dest):
-                wl.push(dest)
-                inq.set(dest, true)
+            if ow_st_join(o, tgt, st) and not inq.Get(dest):
+                wl.Push(dest)
+                inq.Set(dest, true)
             end
         end
-        ins.set(dest, tgt)
+        ins.Set(dest, tgt)
     end
     ow_st_free(st)
 end
 
 func ow_solve(s &: Sema, o &: Ow, g &: OwCfg, a &: at.Ast, init &: OwSt): OwSt:
-    n := g.blocks.len()
+    n := g.blocks.Len()
     mut ins := Vector {} as Vector<OwSt>
     repeat n:
-        ins.push(OwSt {})
+        ins.Push(OwSt {})
     end
-    mut e0 := ins.get(OW_ENTRY)
+    mut e0 := ins.Get(OW_ENTRY)
     _j := ow_st_join(o, e0, init)
-    ins.set(OW_ENTRY, e0)
+    ins.Set(OW_ENTRY, e0)
     saved := o.report
     o.report = false
     mut wl := Vector {} as Vector<int>
     mut inq := Vector {} as Vector<bool>
     repeat n:
-        inq.push(false)
+        inq.Push(false)
     end
-    wl.push(OW_ENTRY)
-    inq.set(OW_ENTRY, true)
+    wl.Push(OW_ENTRY)
+    inq.Set(OW_ENTRY, true)
     mut head := 0
     budget := n * 64
-    until head < wl.len() and head < budget:
-        bi := wl.get(head)
+    until head < wl.Len() and head < budget:
+        bi := wl.Get(head)
         head++
-        inq.set(bi, false)
+        inq.Set(bi, false)
         ow_flow(s, o, g, a, ins, bi, wl, inq)
     end
-    converged := head >= wl.len()
-    wl.free()
-    inq.free()
+    converged := head >= wl.Len()
+    wl.Free()
+    inq.Free()
     o.report = saved
     if saved and converged:
         repeat n in fi:
-            if ins.get(fi).live:
-                mut fst := ow_st_clone(ins.get(fi))
+            if ins.Get(fi).live:
+                mut fst := ow_st_clone(ins.Get(fi))
                 ow_run_block(s, o, g, a, fi, fst)
                 ow_st_free(fst)
             end
         end
     end
-    mut out := ow_st_clone(ins.get(OW_EXIT))
+    mut out := ow_st_clone(ins.Get(OW_EXIT))
     if not converged:
-        out.fm.clear()
-        repeat out.pf.len() in pi:
-            if out.pf.get(pi) == OW_FREED:
-                out.pf.set(pi, OW_MAYBE)
+        out.fm.Clear()
+        repeat out.pf.Len() in pi:
+            if out.pf.Get(pi) == OW_FREED:
+                out.pf.Set(pi, OW_MAYBE)
             end
         end
     end
     repeat n in di:
-        mut dv := ins.get(di)
+        mut dv := ins.Get(di)
         ow_st_free(dv)
     end
-    ins.free()
+    ins.Free()
     ret out
 end
 
@@ -2214,29 +2665,31 @@ func ow_scan(s &: Sema, a &: at.Ast, nid: int, in_defer: bool, warn: bool, flags
     if k == at.AST_RETURN and n.a != 0:
         rk := at.KindOf(a, n.a)
         if rk == at.AST_IDENTIFIER or rk == at.AST_MEMBER or rk == at.AST_CALL:
-            flags.set(2, 1)
+            flags.Set(2, 1)
         end
     end
     if k == at.AST_CALL and not dfr:
         repeat at.ChildCount(a, nid) in mi:
             if SuArgMustFree(s, nid, mi + 1):
-                flags.set(0, 1)
+                flags.Set(0, 1)
             end
         end
         if SuArgMustFree(s, nid, 0):
-            flags.set(0, 1)
+            flags.Set(0, 1)
         end
     end
     if k == at.AST_CALL and n.a != 0 and at.KindOf(a, n.a) == at.AST_MEMBER:
         mn := at.At(a, n.a).name
         if str.Equals(mn, "free") or str.Equals(mn, "Free"):
             if dfr:
-                flags.set(1, 1)
+                flags.Set(1, 1)
             else:
-                flags.set(0, 1)
+                flags.Set(0, 1)
             end
-        else warn and (str.Equals(mn, "ref") or str.Equals(mn, "iter")):
-            flags.set(0, 1)
+        else warn and (str.Equals(su_method_key(mn), "ref") or str.Equals(
+            su_method_key(mn), "iter"
+        )):
+            flags.Set(0, 1)
         end
     end
     na := n.a
@@ -2254,12 +2707,12 @@ end
 
 func ow_worth(s &: Sema, a &: at.Ast, body: int, warn: bool): bool:
     mut flags := Vector {} as Vector<int>
-    flags.push(0)
-    flags.push(0)
-    flags.push(0)
+    flags.Push(0)
+    flags.Push(0)
+    flags.Push(0)
     ow_scan(s, a, body, false, warn, flags)
-    hit := flags.get(0) != 0 or (flags.get(1) != 0 and flags.get(2) != 0)
-    flags.free()
+    hit := flags.Get(0) != 0 or (flags.Get(1) != 0 and flags.Get(2) != 0)
+    flags.Free()
     ret hit
 end
 
@@ -2288,24 +2741,24 @@ func ow_rhs_roots(s &: Sema, a &: at.Ast, nid: int, out &: Vector<str>):
     k := at.KindOf(a, nid)
     r := ow_path_root(a, nid)
     if str.Len(r) > 0:
-        out.push(r)
+        out.Push(r)
         ret
     end
     if k == at.AST_CALL:
         cal := at.At(a, nid).a
         if cal != 0 and at.KindOf(a, cal) == at.AST_MEMBER:
             mn := at.At(a, cal).name
-            if str.Equals(mn, "ref") or str.Equals(mn, "iter"):
+            if str.Equals(su_method_key(mn), "ref") or str.Equals(su_method_key(mn), "iter"):
                 rr := ow_path_root(a, at.At(a, cal).a)
                 if str.Len(rr) > 0:
-                    out.push(rr)
+                    out.Push(rr)
                 end
             end
         end
         if s.sum_ready:
             fi := su_fn_idx(s, su_call_decl(s, nid))
-            if fi >= 0 and s.sum_ralias.get(fi) >= 0:
-                sl := s.sum_ralias.get(fi)
+            if fi >= 0 and s.sum_ralias.Get(fi) >= 0:
+                sl := s.sum_ralias.Get(fi)
                 mut src := 0
                 if sl == 0 and cal != 0 and at.KindOf(a, cal) == at.AST_MEMBER:
                     src = at.At(a, cal).a
@@ -2314,7 +2767,7 @@ func ow_rhs_roots(s &: Sema, a &: at.Ast, nid: int, out &: Vector<str>):
                 end
                 ar := ow_path_root(a, src)
                 if src != 0 and str.Len(ar) > 0:
-                    out.push(ar)
+                    out.Push(ar)
                 end
             end
         end
@@ -2335,7 +2788,9 @@ func ow_rhs_roots(s &: Sema, a &: at.Ast, nid: int, out &: Vector<str>):
     end
 end
 
-func ow_rel_walk(s &: Sema, o &: Ow, a &: at.Ast, nid: int, warn: bool, el &: Vector<str>, er &: Vector<str>):
+func ow_rel_walk(
+    s &: Sema, o &: Ow, a &: at.Ast, nid: int, warn: bool, el &: Vector<str>, er &: Vector<str>
+):
     if nid == 0:
         ret
     end
@@ -2350,13 +2805,17 @@ func ow_rel_walk(s &: Sema, o &: Ow, a &: at.Ast, nid: int, warn: bool, el &: Ve
         if str.Equals(mn, "Free") and at.ChildCount(a, nid) == 1:
             fr := ow_path_root(a, at.Child(a, nid, 0))
             if str.Len(fr) > 0 and not ow_str_in(o.rel, fr):
-                o.rel.push(fr)
+                o.rel.Push(fr)
             end
         end
-        if str.Equals(mn, "free") or (warn and (str.Equals(mn, "ref") or str.Equals(mn, "iter") or ow_is_grow(mn, at.At(a, recv).type_str))):
+        if su_is_free_name(mn) or (warn and (str.Equals(su_method_key(mn), "ref") or str.Equals(
+            su_method_key(mn), "iter"
+        ) or ow_is_grow(
+            mn, at.At(a, recv).type_str
+        ))):
             rv := ow_path_root(a, recv)
             if str.Len(rv) > 0 and not ow_str_in(o.rel, rv):
-                o.rel.push(rv)
+                o.rel.Push(rv)
             end
         end
     end
@@ -2366,16 +2825,18 @@ func ow_rel_walk(s &: Sema, o &: Ow, a &: at.Ast, nid: int, warn: bool, el &: Ve
             if (warn and (ce == SU_GROW or ce == SU_FREE)) or SuArgMustFree(s, nid, ci + 1):
                 cr := ow_path_root(a, at.Child(a, nid, ci))
                 if str.Len(cr) > 0 and not ow_str_in(o.rel, cr):
-                    o.rel.push(cr)
+                    o.rel.Push(cr)
                 end
             end
         end
-        if n.a != 0 and at.KindOf(a, n.a) == at.AST_MEMBER and not ow_is_pkg_obj(s, a, at.At(a, n.a).a):
+        if n.a != 0 and at.KindOf(a, n.a) == at.AST_MEMBER and not ow_is_pkg_obj(
+            s, a, at.At(a, n.a).a
+        ):
             te := su_arg_effect(s, a, nid, 0)
             if (warn and (te == SU_GROW or te == SU_FREE)) or SuArgMustFree(s, nid, 0):
                 tr := ow_path_root(a, at.At(a, n.a).a)
                 if str.Len(tr) > 0 and not ow_str_in(o.rel, tr):
-                    o.rel.push(tr)
+                    o.rel.Push(tr)
                 end
             end
         end
@@ -2390,18 +2851,18 @@ func ow_rel_walk(s &: Sema, o &: Ow, a &: at.Ast, nid: int, warn: bool, el &: Ve
         if str.Len(lroot) > 0 and rhs != 0:
             mut rs := Vector {} as Vector<str>
             ow_rhs_roots(s, a, rhs, rs)
-            repeat rs.len() in i:
-                el.push(lroot)
-                er.push(rs.get(i))
+            repeat rs.Len() in i:
+                el.Push(lroot)
+                er.Push(rs.Get(i))
             end
-            rs.free()
+            rs.Free()
         end
     end
     if k == at.AST_RETURN and n.a != 0:
         rt := ow_path_root(a, n.a)
         if str.Len(rt) > 0:
-            el.push("")
-            er.push(rt)
+            el.Push("")
+            er.Push(rt)
         end
     end
     na := n.a
@@ -2420,48 +2881,51 @@ end
 func ow_relevance(s &: Sema, o &: Ow, a &: at.Ast, body: int, warn: bool):
     mut el := Vector {} as Vector<str>
     mut er := Vector {} as Vector<str>
-    ow_rel_walk(s, o, a, body, warn, el, er)
+    ow_rel_walk(
+        s, o, a, body, warn, el, er
+    )
     mut grew := true
     until grew:
         grew = false
-        repeat el.len() in i:
-            l := el.get(i)
-            r := er.get(i)
+        repeat el.Len() in i:
+            l := el.Get(i)
+            r := er.Get(i)
             l_in := str.Len(l) > 0 and ow_str_in(o.rel, l)
             r_in := ow_str_in(o.rel, r)
             if l_in and not r_in:
-                o.rel.push(r)
+                o.rel.Push(r)
                 grew = true
             else r_in and not l_in and str.Len(l) > 0:
-                o.rel.push(l)
+                o.rel.Push(l)
                 grew = true
             end
         end
     end
-    el.free()
-    er.free()
+    el.Free()
+    er.Free()
 end
 
 func ow_free_ctx(o &: Ow):
-    o.kpar.free()
-    o.kname.free()
-    o.tkind.free()
-    o.targ.free()
-    o.tname.free()
-    o.tsite.free()
-    o.tsk.free()
-    o.tsumm.free()
-    o.tstrong.free()
-    o.rep.free()
-    o.locals.free()
-    o.krel.free()
-    o.rel.free()
-    o.owned.free()
-    o.mvrep.free()
+    o.kpar.Free()
+    o.kname.Free()
+    o.tkind.Free()
+    o.targ.Free()
+    o.tname.Free()
+    o.tsite.Free()
+    o.tsk.Free()
+    o.tsumm.Free()
+    o.tstrong.Free()
+    o.rep.Free()
+    o.locals.Free()
+    o.krel.Free()
+    o.rel.Free()
+    o.mvrep.Free()
+    o.pm.Free()
+    o.lesc.Free()
 end
 
 pub func SemaCheckOwnership(s &: Sema, a &: at.Ast, fnid: int):
-    if g_sm_ownership == 0 or fnid == 0 or s.requal:
+    if g_sm_ownership == 0 or not s.lints or fnid == 0 or s.requal:
         ret
     end
     body := at.At(a, fnid).a
@@ -2474,11 +2938,12 @@ pub func SemaCheckOwnership(s &: Sema, a &: at.Ast, fnid: int):
     mut o := Ow {}
     o.mode = g_sm_ownership
     o.report = true
+    o.body = body
     ow_relevance(s, o, a, body, g_sm_ownership >= 2)
     repeat at.ChildCount(a, fnid) in i:
         c := at.Child(a, fnid, i)
         if c != 0 and at.KindOf(a, c) == at.AST_PARAM:
-            o.locals.push(at.At(a, c).name)
+            o.locals.Push(at.At(a, c).name)
         end
     end
     mut g := OwCfg {}

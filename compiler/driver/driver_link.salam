@@ -9,6 +9,8 @@ include lg "../logger.salam"
 include co "../sal_core.salam"
 include i18 "../i18n.salam"
 include pm "../pkgmgr/pkgmgr.salam"
+include sm "../semantic/semantic.salam"
+include lv "../llvmgen/llvmgen.salam"
 
 mut g_native_keys := Vector {} as Vector<str>
 mut g_native_vals := Vector {} as Vector<str>
@@ -16,13 +18,83 @@ mut g_native_failed := false
 mut g_native_skip := false
 mut g_native_target := ""
 mut g_native_cc := ""
+mut g_native_bundled := ""
 mut g_native_extra := Vector {} as Vector<str>
 
 func abort_message(base: str, failed: Vector<str>): str:
-    if failed.len() == 0:
+    if failed.Len() == 0:
         ret base
     end
     ret base + " (" + str.Join(failed, ", ") + ")"
+end
+
+func host_linker_present(): bool:
+    if SALAM_OS_WINDOWS:
+        ret true
+    else:
+        mut path := ""
+        ret sm.FindPathTool("cc", path)
+    end
+end
+
+func c_compiler_present(opt &: Dr): bool:
+    if opt.cc_explicit:
+        ret true
+    end
+    mut path := ""
+    each name in ["clang", "gcc", "tcc", "cc"]:
+        if sm.FindBundledTool(name, path) or sm.FindPathTool(name, path):
+            ret true
+        end
+    end
+    ret false
+end
+
+if SALAM_OS_LINUX:
+    func host_libc_dev_missing(o: lv.Options): bool:
+        if musl_host():
+            ret false
+        end
+        dirs := glibc_dirs(o, glibc_arch(""))
+        ret str.Len(find_in(dirs, "Scrt1.o")) == 0
+    end
+else:
+    func host_libc_dev_missing(_o: lv.Options): bool:
+        ret false
+    end
+end
+
+func host_toolchain_gap(o: lv.Options): bool:
+    ret not host_linker_present() or host_libc_dev_missing(o)
+end
+
+if SALAM_OS_WINDOWS:
+    func toolchain_install_hint(): str:
+        ret "  MinGW-w64 gcc: https://www.mingw-w64.org"
+    end
+else:
+    if SALAM_OS_MAC:
+        func toolchain_install_hint(): str:
+            ret "  xcode-select --install"
+        end
+    else:
+        func toolchain_install_hint(): str:
+            ret "  Debian, Ubuntu: apt install gcc libc6-dev\n" +
+                "  Fedora, RHEL: dnf install gcc glibc-devel\n" + "  Arch Linux: pacman -S gcc\n" +
+                "  openSUSE: zypper install gcc glibc-devel\n" + "  Alpine: apk add build-base"
+        end
+    end
+end
+
+func report_toolchain_gap(lgr: lg.Logger):
+    lg.Log(
+        lgr,
+        lg.PH_DRIVER,
+        lg.LOG_ERROR,
+        i18.Tr(
+            "cannot build the program: this system is missing the C toolchain (the 'cc' command and the C library development files); install it and build again:"
+        ) + "\n" + toolchain_install_hint()
+    )
 end
 
 func link_spec_is_path(spec: str): bool:
@@ -32,7 +104,9 @@ func link_spec_is_path(spec: str): bool:
     exts := [".a", ".o", ".obj", ".so", ".dll", ".lib", ".dylib", ".tbd"]
     repeat 8 in i:
         ext := exts[i]
-        if str.Len(spec) > str.Len(ext) and (str.EndsWith(spec, ext) or str.Contains(spec, ext + ".")):
+        if str.Len(spec) > str.Len(ext) and (str.EndsWith(spec, ext) or str.Contains(
+            spec, ext + "."
+        )):
             ret true
         end
     end
@@ -90,16 +164,18 @@ func sanitize_ident(lib: str): str:
 end
 
 func native_lookup(spec: str): str:
-    repeat g_native_keys.len() in i:
-        if str.Equals(g_native_keys.get(i), spec):
-            ret g_native_vals.get(i)
+    repeat g_native_keys.Len() in i:
+        if str.Equals(g_native_keys.Get(i), spec):
+            ret g_native_vals.Get(i)
         end
     end
     ret ""
 end
 
 func native_prepare(lgr: lg.Logger, dir: str, spec: str, kind: str, cc: str): bool:
-    if str.Equals(kind, "framework") or str.Len(spec) == 0 or byte_at(spec, 0) == 45 or link_spec_is_path(spec):
+    if str.Equals(
+        kind, "framework"
+    ) or str.Len(spec) == 0 or byte_at(spec, 0) == 45 or link_spec_is_path(spec):
         ret true
     end
     if g_native_skip or str.Len(native_lookup(spec)) > 0:
@@ -116,57 +192,79 @@ func native_prepare(lgr: lg.Logger, dir: str, spec: str, kind: str, cc: str): bo
     end
     if not cross and pm.SystemHas(n, cc):
         mut sys := Vector {} as Vector<str>
-        defer sys.free()
+        defer sys.Free()
         pm.SystemLinkArgs(n, sys)
-        if sys.len() > 0:
+        if sys.Len() > 0:
             mut sj := ""
-            repeat sys.len() in si:
-                sj = sj + sys.get(si) + "\n"
+            repeat sys.Len() in si:
+                sj = sj + sys.Get(si) + "\n"
             end
-            g_native_keys.push(spec)
-            g_native_vals.push(sj)
+            g_native_keys.Push(spec)
+            g_native_vals.Push(sj)
         end
+        ret true
+    end
+    if str.Len(g_native_bundled) > 0 and not str.Equals(pm.NativeMode(), "source") and os.Exists(
+        g_native_bundled + "/lib" + spec + ".a"
+    ):
         ret true
     end
     if str.Len(n.pre_url) > 0 and not str.Equals(pm.NativeMode(), "source"):
         mut pobjs := Vector {} as Vector<str>
-        defer pobjs.free()
+        defer pobjs.Free()
         mut pwhy := ""
         if pm.NativePrebuilt(n, pobjs, pwhy):
             mut pj := ""
-            repeat pobjs.len() in pk:
-                pj = pj + pobjs.get(pk) + "\n"
+            repeat pobjs.Len() in pk:
+                pj = pj + pobjs.Get(pk) + "\n"
             end
-            repeat n.libs.len() in pl:
-                pj = pj + "-l" + n.libs.get(pl) + "\n"
+            repeat n.libs.Len() in pl:
+                pj = pj + "-l" + n.libs.Get(pl) + "\n"
             end
-            g_native_keys.push(spec)
-            g_native_vals.push(pj)
+            g_native_keys.Push(spec)
+            g_native_vals.Push(pj)
             ret true
         end
         lg.Log(lgr, lg.PH_DRIVER, lg.LOG_WARN, pwhy)
     end
-    if n.sources.len() > 0:
-        lg.Log(lgr, lg.PH_DRIVER, lg.LOG_INFO, co.Format1(i18.Tr("building the native library '%s' from source (only the first build does this)"), co.ArgStr(spec)))
+    if n.sources.Len() > 0:
+        lg.Log(
+            lgr,
+            lg.PH_DRIVER,
+            lg.LOG_INFO,
+            co.Format1(
+                i18.Tr(
+                    "building the native library '%s' from source (only the first build does this)"
+                ),
+                co.ArgStr(spec)
+            )
+        )
         mut objs := Vector {} as Vector<str>
-        defer objs.free()
+        defer objs.Free()
         mut why := ""
         if not pm.NativeObjects(n, dir, use_cc, g_native_extra, objs, why):
             lg.Log(lgr, lg.PH_DRIVER, lg.LOG_ERROR, why)
             ret false
         end
         mut joined := ""
-        repeat objs.len() in i:
-            joined = joined + objs.get(i) + "\n"
+        repeat objs.Len() in i:
+            joined = joined + objs.Get(i) + "\n"
         end
-        repeat n.libs.len() in j:
-            joined = joined + "-l" + n.libs.get(j) + "\n"
+        repeat n.libs.Len() in j:
+            joined = joined + "-l" + n.libs.Get(j) + "\n"
         end
-        g_native_keys.push(spec)
-        g_native_vals.push(joined)
+        g_native_keys.Push(spec)
+        g_native_vals.Push(joined)
         ret true
     end
-    lg.Log(lgr, lg.PH_DRIVER, lg.LOG_ERROR, co.Format1(i18.Tr("the native library '%s' is not installed on this system"), co.ArgStr(spec)))
+    lg.Log(
+        lgr,
+        lg.PH_DRIVER,
+        lg.LOG_ERROR,
+        co.Format1(
+            i18.Tr("the native library '%s' is not installed on this system"), co.ArgStr(spec)
+        )
+    )
     hint := pm.NativeHint(n)
     if str.Len(hint) > 0:
         io.EPrintln("  install it with: " + hint)
@@ -178,26 +276,26 @@ end
 func native_expand(links &: Vector<str>, kinds &: Vector<str>):
     mut nl := Vector {} as Vector<str>
     mut nk := Vector {} as Vector<str>
-    defer nl.free()
-    defer nk.free()
-    repeat links.len() in i:
+    defer nl.Free()
+    defer nk.Free()
+    repeat links.Len() in i:
         mut mapped := Vector {} as Vector<str>
-        defer mapped.free()
-        if native_args(links.get(i), mapped):
-            repeat mapped.len() in j:
-                nl.push(mapped.get(j))
-                nk.push("")
+        defer mapped.Free()
+        if native_args(links.Get(i), mapped):
+            repeat mapped.Len() in j:
+                nl.Push(mapped.Get(j))
+                nk.Push("")
             end
         else:
-            nl.push(links.get(i))
-            nk.push(kinds.get(i))
+            nl.Push(links.Get(i))
+            nk.Push(kinds.Get(i))
         end
     end
-    links.clear()
-    kinds.clear()
-    repeat nl.len() in k:
-        links.push(nl.get(k))
-        kinds.push(nk.get(k))
+    links.Clear()
+    kinds.Clear()
+    repeat nl.Len() in k:
+        links.Push(nl.Get(k))
+        kinds.Push(nk.Get(k))
     end
 end
 
@@ -207,10 +305,10 @@ func native_args(spec: str, out &: Vector<str>): bool:
         ret false
     end
     parts := str.Split(v, "\n")
-    defer parts.free()
-    repeat parts.len() in i:
-        if str.Len(parts.get(i)) > 0:
-            out.push(parts.get(i))
+    defer parts.Free()
+    repeat parts.Len() in i:
+        if str.Len(parts.Get(i)) > 0:
+            out.Push(parts.Get(i))
         end
     end
     ret true
@@ -220,8 +318,24 @@ func link_define(lib: str): str:
     ret "SALAM_LINK_" + sanitize_ident(lib)
 end
 
+func static_archive_in(dirs: Vector<str>, spec: str): str:
+    each dir in dirs:
+        found := pth.PathJoin(dir, "lib" + spec + ".a")
+        if os.Exists(found):
+            ret found
+        end
+        mem.Free(found as void*)
+    end
+    ret ""
+end
+
 func emit_link(
-    cmdb &: str.StringBuilder, lgr: lg.Logger, spec: str, kind: str, use_tcc: bool
+    cmdb &: str.StringBuilder,
+    lgr: lg.Logger,
+    spec: str,
+    kind: str,
+    use_tcc: bool,
+    lib_paths: Vector<str>
 ):
     framework := str.Equals(kind, "framework")
     is_static := str.Equals(kind, "static")
@@ -231,7 +345,13 @@ func emit_link(
             str.BufAppend(cmdb, spec)
         else:
             lg.Log(
-                lgr, lg.PH_DRIVER, lg.LOG_WARN, co.Format1(i18.Tr("ignoring framework link '%s' (frameworks are macOS-only)"), co.ArgStr(spec))
+                lgr,
+                lg.PH_DRIVER,
+                lg.LOG_WARN,
+                co.Format1(
+                    i18.Tr("ignoring framework link '%s' (frameworks are macOS-only)"),
+                    co.ArgStr(spec)
+                )
             )
         end
         ret
@@ -242,18 +362,32 @@ func emit_link(
         ret
     end
     mut mapped := Vector {} as Vector<str>
-    defer mapped.free()
+    defer mapped.Free()
     if native_args(spec, mapped):
-        repeat mapped.len() in mi:
+        repeat mapped.Len() in mi:
             str.BufAppendChar(cmdb, 32)
-            str.BufAppend(cmdb, shell_arg(mapped.get(mi)))
+            str.BufAppend(cmdb, shell_arg(mapped.Get(mi)))
         end
         ret
     end
     if is_static and not use_tcc:
         if SALAM_OS_MAC:
+            archive := static_archive_in(lib_paths, spec)
+            if str.Len(archive) > 0:
+                str.BufAppendChar(cmdb, 32)
+                str.BufAppend(cmdb, shell_arg(archive))
+                ret
+            end
             lg.Log(
-                lgr, lg.PH_DRIVER, lg.LOG_WARN, co.Format1(i18.Tr("static link of bare name '%s' is unsupported by the macOS linker; pass an explicit .a path. Linking it normally."), co.ArgStr(spec))
+                lgr,
+                lg.PH_DRIVER,
+                lg.LOG_WARN,
+                co.Format1(
+                    i18.Tr(
+                        "static link of bare name '%s' is unsupported by the macOS linker; pass an explicit .a path. Linking it normally."
+                    ),
+                    co.ArgStr(spec)
+                )
             )
             str.BufAppend(cmdb, " -l")
             str.BufAppend(cmdb, shell_arg(spec))

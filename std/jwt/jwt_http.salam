@@ -1,12 +1,11 @@
 /*
- * Salam Programming Language (2024-2026)
+ * Salam Programming Language (2018-2026)
  *
  *   +-------------------+
  *   |     S A L A M     |
  *   +-------------------+
  *
  * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
- * Born from a decade of language design experience (since 2018)
  *
  * Repository: https://github.com/SalamLang/Salam
  *
@@ -39,7 +38,7 @@ pure func _lower_ascii(c: int): int:
 end
 
 func _strip_bearer(value: str): str:
-    n := value.len()
+    n := value.Len()
     if n < 7: ret "" end
     want := "bearer"
     p := (value as void*) as i8*
@@ -51,26 +50,45 @@ func _strip_bearer(value: str): str:
         if b < 0: b += 256 end
         if _lower_ascii(a) != b: ret "" end
     end
-    if value.substr(6, 1) != " ": ret "" end
+    if (p[6] as int) != 32: ret "" end
     mut start := 6
-    until start < n and value.substr(start, 1) == " ":
+    until start < n and (p[start] as int) == 32:
         start++
     end
     if start >= n: ret "" end
-    ret value.substr(start, n - start)
+    ret value.Substr(start, n - start)
 end
 
 func _json_error(code: str, reason: str): str:
-    ret `{"error":"`.concat(code).concat(`","reason":"`).concat(reason).concat(`"}`)
+    mut sb := str.NewBuilder()
+    defer str.BufFree(sb)
+    str.BufAppend(sb, `{"error":"`)
+    str.BufAppend(sb, code)
+    str.BufAppend(sb, `","reason":"`)
+    str.BufAppend(sb, reason)
+    str.BufAppend(sb, `"}`)
+    ret str.BufStr(sb)
 end
 
 func _challenge(ctx: i64, g: Guard, token_was_offered: bool):
     http.SetStatus(ctx, 401)
-    mut value := `Bearer realm="`.concat(g.realm).concat(`"`)
+    mut value := str.NewBuilder()
+    defer str.BufFree(value)
+    str.BufAppend(value, `Bearer realm="`)
+    str.BufAppend(value, g.realm)
+    str.BufAppend(value, `"`)
     if token_was_offered:
-        value = value.concat(`, error="invalid_token"`)
+        str.BufAppend(value, `, error="invalid_token"`)
     end
-    http.SetHeader(ctx, "WWW-Authenticate", value)
+    text := str.BufStr(value)
+    http.SetHeader(ctx, "WWW-Authenticate", text)
+    mem.Free(text as void*)
+end
+
+func _send_error(ctx: i64, code: str, reason: str):
+    body := _json_error(code, reason)
+    http.Json(ctx, body)
+    mem.Free(body as void*)
 end
 
 @en "NewGuard"
@@ -95,17 +113,18 @@ end
 @fa "توکن از"
 pub func TokenFrom(ctx: i64, g: Guard): str:
     bearer := BearerToken(ctx)
-    if bearer.len() > 0: ret bearer end
-    if g.cookie.len() > 0: ret http.CookieValue(ctx, g.cookie) end
+    if bearer.Len() > 0: ret bearer end
+    if g.cookie.Len() > 0: ret http.CookieValue(ctx, g.cookie) end
     ret ""
 end
 
 @en "Check"
 @fa "بررسی"
-pub func Check(ctx: i64, g: Guard): Token throws:
+pub func Check(ctx: i64, g: Guard): Token throw:
     raw := TokenFrom(ctx, g)
-    if raw.len() == 0:
-        throw _jwt_err(ErrorKind.NotFound, "missing_token", "missing bearer token")
+    defer _free_text(raw)
+    if raw.Len() == 0:
+        throw _jwt_err(ErrorKind.NotFound, "jwt.missing_token", "missing bearer token")
     end
     ret try Verify(raw, g.secret, g.opts)
 end
@@ -114,28 +133,29 @@ end
 @fa "غیرمجاز"
 pub func Unauthorized(ctx: i64, g: Guard, reason: str):
     _challenge(ctx, g, true)
-    http.Json(ctx, _json_error("unauthorized", reason))
+    _send_error(ctx, "unauthorized", reason)
 end
 
 @en "MissingCredential"
 @fa "بدون گواهی"
 pub func MissingCredential(ctx: i64, g: Guard):
     _challenge(ctx, g, false)
-    http.Json(ctx, _json_error("unauthorized", "missing bearer token"))
+    _send_error(ctx, "unauthorized", "missing bearer token")
 end
 
 @en "Forbidden"
 @fa "ممنوع"
 pub func Forbidden(ctx: i64, reason: str):
     http.SetStatus(ctx, 403)
-    http.Json(ctx, _json_error("forbidden", reason))
+    _send_error(ctx, "forbidden", reason)
 end
 
 @en "Require"
 @fa "نیاز"
 pub func Require(ctx: i64, g: Guard, t &: Token): bool:
     raw := TokenFrom(ctx, g)
-    if raw.len() == 0:
+    defer _free_text(raw)
+    if raw.Len() == 0:
         MissingCredential(ctx, g)
         ret false
     end
@@ -153,7 +173,9 @@ end
 pub func RequireScope(ctx: i64, g: Guard, scope: str, t &: Token): bool:
     if not Require(ctx, g, t): ret false end
     if not HasScope(t, scope):
-        Forbidden(ctx, "missing scope: ".concat(scope))
+        why := "missing scope: ".Concat(scope)
+        Forbidden(ctx, why)
+        mem.Free(why as void*)
         ret false
     end
     ret true
@@ -164,7 +186,9 @@ end
 pub func RequireClaim(ctx: i64, g: Guard, key: str, value: str, t &: Token): bool:
     if not Require(ctx, g, t): ret false end
     if not ListHas(t, key, value):
-        Forbidden(ctx, "missing ".concat(key).concat(": ").concat(value))
+        why := "missing " + key + ": " + value
+        Forbidden(ctx, why)
+        mem.Free(why as void*)
         ret false
     end
     ret true

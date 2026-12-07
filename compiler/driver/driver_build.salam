@@ -17,6 +17,9 @@ include cg "../codegen/codegen.salam"
 include co "../sal_core.salam"
 include pm "../pkgmgr/pkgmgr.salam"
 include pf "../prof_self.salam"
+include lv "../llvmgen/llvmgen.salam"
+
+mut g_project_warned := false
 
 func cc_is_bare_name(name: str): bool:
     if str.Len(name) == 0:
@@ -51,35 +54,140 @@ func target_is_freestanding(triple: str): bool:
     if str.Len(triple) == 0:
         ret false
     end
-    ret str.Contains(triple, "uefi") or str.Contains(triple, "salamos") or str.Contains(triple, "-none")
+    ret str.Contains(triple, "uefi") or str.Contains(
+        triple, "salamos"
+    ) or str.Contains(triple, "-none")
+end
+
+func win_has_key(vs: Vector<str>, key: str): bool:
+    each kv in vs:
+        if str.StartsWith(kv, key + "="):
+            ret true
+        end
+    end
+    ret false
 end
 
 func win_from_project(opt &: Dr, pinfo: pm.PkgInfo, rdir: str):
     if str.Len(opt.win_subsystem) == 0:
         opt.win_subsystem = pinfo.win_subsystem
     end
-    if str.Len(opt.win_icon) == 0 and str.Len(pinfo.win_icon) > 0:
-        opt.win_icon = pth.PathIsAbs(pinfo.win_icon) ? pinfo.win_icon : pth.PathJoin(rdir, pinfo.win_icon)
+    use_app := pinfo.has_app
+    mut icon := pinfo.win_icon
+    app_icon := str.Lower(pinfo.app_icon)
+    if str.Len(icon) == 0 and use_app and (str.EndsWith(app_icon, ".ico") or str.EndsWith(
+        app_icon, ".png"
+    )):
+        icon = pinfo.app_icon
+    end
+    if str.Len(opt.win_icon) == 0 and str.Len(icon) > 0:
+        opt.win_icon = pth.PathIsAbs(icon) ? icon : pth.PathJoin(rdir, icon)
     end
     if str.Len(opt.win_manifest) == 0 and str.Len(pinfo.win_manifest) > 0:
-        opt.win_manifest = pth.PathIsAbs(pinfo.win_manifest) ? pinfo.win_manifest : pth.PathJoin(rdir, pinfo.win_manifest)
+        opt.win_manifest = pth.PathIsAbs(pinfo.win_manifest) ? pinfo.win_manifest : pth.PathJoin(
+            rdir, pinfo.win_manifest
+        )
     end
-    if pinfo.win_version.len() == 0:
+    if pinfo.win_version.Len() == 0 and not use_app:
         ret
     end
     mut vs := Vector {} as Vector<str>
-    mut has_ver := false
     each kv in pinfo.win_version:
-        vs.push(kv)
-        has_ver = has_ver or str.StartsWith(kv, "version=")
+        vs.Push(kv)
     end
-    if not has_ver and str.Len(pinfo.version) > 0:
-        vs.push("version=" + pinfo.version)
+    if use_app:
+        mut ver := pinfo.app_version
+        if str.Len(ver) == 0:
+            ver = pinfo.version
+        end
+        if not win_has_key(vs, "version") and str.Len(ver) > 0:
+            vs.Push("version=" + ver)
+        end
+        if not win_has_key(vs, "product") and str.Len(pinfo.app_name) > 0:
+            vs.Push("product=" + pinfo.app_name)
+        end
+        if not win_has_key(vs, "description") and str.Len(pinfo.app_description) > 0:
+            vs.Push("description=" + pinfo.app_description)
+        end
+        if not win_has_key(vs, "company") and str.Len(pinfo.app_author) > 0:
+            vs.Push("company=" + pinfo.app_author)
+        end
+        if not win_has_key(vs, "copyright") and str.Len(pinfo.app_copyright) > 0:
+            vs.Push("copyright=" + pinfo.app_copyright)
+        end
+    end
+    if not win_has_key(vs, "version") and str.Len(pinfo.version) > 0:
+        vs.Push("version=" + pinfo.version)
     end
     each kv2 in opt.win_version:
-        vs.push(kv2)
+        vs.Push(kv2)
     end
     opt.win_version = vs
+end
+
+func warn_project(opt: Dr, dir: str):
+    if g_project_warned:
+        ret
+    end
+    g_project_warned = true
+    lgr := lg.New(opt.log_level, resolve_color(opt.color))
+    mut issues := Vector {} as Vector<str>
+    defer issues.Free()
+    pm.ProjectIssues(dir, issues)
+    each item in issues:
+        f := str.Split(item, "\t")
+        defer f.Free()
+        if f.Len() < 4:
+            continue
+        end
+        if str.Equals(f.Get(0), "unknown"):
+            lg.Log(
+                lgr,
+                lg.PH_DRIVER,
+                lg.LOG_WARN,
+                co.Format2(
+                    i18.Tr("salam.toml: unknown key '%s' in [%s]"),
+                    co.ArgStr(f.Get(2)),
+                    co.ArgStr(f.Get(1))
+                )
+            )
+        else str.Equals(f.Get(0), "secret"):
+            lg.Log(
+                lgr,
+                lg.PH_DRIVER,
+                lg.LOG_WARN,
+                co.Format2(
+                    i18.Tr(
+                        "salam.toml: the key '%s' in [%s] is ignored; secrets do not belong in the project file"
+                    ),
+                    co.ArgStr(f.Get(2)),
+                    co.ArgStr(f.Get(1))
+                )
+            )
+        else:
+            mut want := i18.Tr("a list of text in quotes")
+            if str.Equals(f.Get(3), "s"):
+                want = i18.Tr("text in quotes")
+            else str.Equals(f.Get(3), "v"):
+                want = i18.Tr("text in quotes or a number")
+            else str.Equals(f.Get(3), "i"):
+                want = i18.Tr("a whole number")
+            else str.Equals(f.Get(3), "b"):
+                want = i18.Tr("true or false")
+            end
+            lg.Log(
+                lgr,
+                lg.PH_DRIVER,
+                lg.LOG_WARN,
+                co.Format3(
+                    i18.Tr("salam.toml: '%s' in [%s] must be %s"),
+                    co.ArgStr(f.Get(2)),
+                    co.ArgStr(f.Get(1)),
+                    co.ArgStr(want)
+                )
+            )
+        end
+    end
 end
 
 func protect_binary(lgr: lg.Logger, opt &: Dr, output: str):
@@ -89,49 +197,108 @@ func protect_binary(lgr: lg.Logger, opt &: Dr, output: str):
     mut sp := ""
     if not sm.FindPathTool("strip", sp):
         lg.Log(
-            lgr, lg.PH_DRIVER, lg.LOG_WARN, i18.Tr("--protect: 'strip' not found; the executable keeps its symbol names (install binutils, or use a build without --protect)")
+            lgr,
+            lg.PH_DRIVER,
+            lg.LOG_WARN,
+            i18.Tr(
+                "--protect: 'strip' not found; the executable keeps its symbol names (install binutils, or use a build without --protect)"
+            )
         )
         ret
     end
-    mut cmd := ""
-    if SALAM_OS_MAC:
-        cmd = shell_arg(sp) + " " + shell_arg(output)
-    else:
-        cmd = shell_arg(sp) + " --strip-all " + shell_arg(output)
+    if not SALAM_OS_MAC and is_apple(opt.llvm_target):
+        lg.Log(
+            lgr,
+            lg.PH_DRIVER,
+            lg.LOG_WARN,
+            i18.Tr("--protect: could not strip the symbol names from the executable")
+        )
+        ret
     end
+    mut other := ""
+    cross := str.Len(opt.llvm_target) > 0 and sm.FindPathTool("llvm-strip", other)
+    mut cmd := shell_arg(cross ? other : sp)
+    if not SALAM_OS_MAC:
+        cmd += " --strip-all"
+    end
+    cmd += " " + shell_arg(output)
     if shell.System(cmd) != 0:
         lg.Log(
-            lgr, lg.PH_DRIVER, lg.LOG_WARN, i18.Tr("--protect: could not strip the symbol names from the executable")
+            lgr,
+            lg.PH_DRIVER,
+            lg.LOG_WARN,
+            i18.Tr("--protect: could not strip the symbol names from the executable")
         )
         ret
     end
     if SALAM_OS_MAC:
         mut cs := ""
         if sm.FindPathTool("codesign", cs):
-            _r_cs := shell.System(shell_arg(cs) + " --force --sign - " + shell_arg(output) + " >/dev/null 2>&1")
+            _r_cs := shell.System(
+                shell_arg(cs) + " --force --sign - " + shell_arg(output) + " >/dev/null 2>&1"
+            )
         end
     end
 end
 
 func build_impl(opt &: Dr): int:
+    if opt.sign.on and opt.command == CMD_BUILD and not opt.for_run:
+        ret build_signed(opt)
+    end
+    ret build_unsigned(opt)
+end
+
+func warn_hosted_image_base(opt &: Dr):
+    if str.Len(opt.image_base) > 0 and not (str.Equals(opt.backend, "native") and
+        native_none_target(opt.llvm_target)):
+        io.EPrintln(
+            "salam: warning: --image-base only applies to freestanding native builds and is ignored"
+        )
+    end
+end
+
+func warn_hosted_entry(opt &: Dr):
+    if (str.Len(opt.entry_symbol) > 0 or str.Len(
+        opt.linker_script
+    ) > 0) and not target_is_freestanding(
+        opt.llvm_target
+    ):
+        io.EPrintln(
+            i18.Tr(
+                "salam: warning: --entry and --linker-script only apply to freestanding targets and are ignored"
+            )
+        )
+    end
+end
+
+func build_unsigned(opt &: Dr): int:
+    explicit_res := str.Len(opt.win_icon) > 0 or str.Len(
+        opt.win_manifest
+    ) > 0 or opt.win_version.Len() > 0
     mut lib_stem := ""
     mut lib_export_pub := false
-    if opt.inputs.len() == 0 or (opt.inputs.len() == 1 and os.IsDir(opt.inputs.get(0))):
+    if opt.inputs.Len() == 0 or (opt.inputs.Len() == 1 and os.IsDir(opt.inputs.Get(0))):
         rlgr := lg.New(opt.log_level, resolve_color(opt.color))
         rpack := lp.Load(opt.lang)
         if rpack == lp.LP_NONE:
             lg.Log(
-                rlgr, lg.PH_DRIVER, lg.LOG_ERROR, co.Format1(i18.Tr("unknown language pack '%s'"), co.ArgStr(opt.lang))
+                rlgr,
+                lg.PH_DRIVER,
+                lg.LOG_ERROR,
+                co.Format1(i18.Tr("unknown language pack '%s'"), co.ArgStr(opt.lang))
             )
             ret 2
         end
         mut rdir := "."
-        if opt.inputs.len() == 1:
-            rdir = opt.inputs.get(0)
+        if opt.inputs.Len() == 1:
+            rdir = opt.inputs.Get(0)
         end
         mut pinfo := pm.PkgInfo {}
         _pi := pm.ReadPackageInfo(rdir, pinfo)
-        if str.Equals(pinfo.kind, "lib") and str.Len(opt.lib_kind) == 0 and opt.command == CMD_BUILD:
+        warn_project(opt, rdir)
+        if str.Equals(
+            pinfo.kind, "lib"
+        ) and str.Len(opt.lib_kind) == 0 and opt.command == CMD_BUILD:
             opt.lib_kind = "shared"
         end
         mut first := ""
@@ -143,10 +310,10 @@ func build_impl(opt &: Dr): int:
         if str.Len(first) == 0:
             ret 2
         end
-        if opt.inputs.len() == 0:
-            opt.inputs.push(first)
+        if opt.inputs.Len() == 0:
+            opt.inputs.Push(first)
         else:
-            opt.inputs.set(0, first)
+            opt.inputs.Set(0, first)
         end
         opt.input = first
         mut pname := pinfo.name
@@ -163,8 +330,8 @@ func build_impl(opt &: Dr): int:
         end
     end
 
-    if str.Len(opt.input) == 0 and opt.inputs.len() > 0:
-        opt.input = opt.inputs.get(0)
+    if str.Len(opt.input) == 0 and opt.inputs.Len() > 0:
+        opt.input = opt.inputs.Get(0)
     end
 
     werr := win_settings(opt)
@@ -172,20 +339,46 @@ func build_impl(opt &: Dr): int:
         io.EPrintln("salam: " + werr)
         ret 2
     end
-    if win_settings_used() and not str.Equals(opt.backend, "native") and not str.Equals(linker_mode(opt), "builtin") and not (str.Equals(opt.backend, "auto") and native_by_default()):
-        io.EPrintln(i18.Tr("salam: warning: --subsystem, --icon, --manifest and --version-info only apply to Windows builds with --backend=native or --linker=builtin"))
+    if explicit_res and not str.Equals(sign_target_platform(opt), "windows"):
+        io.EPrintln(
+            i18.Tr(
+                "salam: warning: --icon, --manifest and --version-info only apply to Windows builds"
+            )
+        )
     end
+
+    warn_hosted_entry(opt)
+    warn_hosted_image_base(opt)
 
     if mac_is_universal(opt.llvm_target):
         ret mac_universal_build(opt)
     end
 
-    if str.Len(opt.lib_kind) > 0 and not str.Equals(opt.backend, "c"):
-        llvm_lib := not lib_export_pub and (str.Equals(opt.backend, "llvm") or str.Equals(opt.backend, "native") or (str.Len(opt.llvm_target) > 0 and not opt.cc_explicit))
+    if str.Len(opt.lib_kind) > 0 and not str.Equals(
+        opt.backend, "c"
+    ) and not (not lib_export_pub and native_auto_wanted(opt)):
+        llvm_lib := not lib_export_pub and (str.Equals(opt.backend, "llvm") or str.Equals(
+            opt.backend, "native"
+        ) or (str.Len(opt.llvm_target) > 0 and not opt.cc_explicit))
         if llvm_lib:
             ret LlvmBuild(opt)
         end
         opt.backend = "c"
+    end
+
+    if native_auto_wanted(opt):
+        nrc := build_native_auto(opt)
+        if nrc != RC_LLVM_UNSUPPORTED and nrc != RC_LLVM_LINK_FAILED:
+            ret nrc
+        end
+        lg.Log(
+            lg.New(opt.log_level, resolve_color(opt.color)),
+            lg.PH_DRIVER,
+            lg.LOG_WARN,
+            i18.Tr(
+                "salam: the native backend could not build this program; trying the other backends (build with --backend=native to make this an error)"
+            )
+        )
     end
 
     if str.Len(opt.llvm_target) > 0 and not str.Equals(opt.backend, "c"):
@@ -196,21 +389,26 @@ func build_impl(opt &: Dr): int:
         ret 2
     end
 
-    if str.Equals(opt.backend, "auto") and native_by_default():
-        opt.backend = "native"
-    end
-
     if str.Equals(opt.backend, "native"):
         ret LlvmBuild(opt)
     end
 
+    mut link_failed := false
     if use_llvm_backend(opt):
         lrc := LlvmBuild(opt)
         if lrc != RC_LLVM_UNSUPPORTED and lrc != RC_LLVM_LINK_FAILED:
             ret lrc
         end
+        link_failed = lrc == RC_LLVM_LINK_FAILED
         if str.Equals(opt.backend, "llvm"):
+            if link_failed:
+                report_gap_if_any(opt)
+            end
             ret lrc
+        end
+        if not c_compiler_present(opt):
+            report_toolchain_gap(lg.New(opt.log_level, resolve_color(opt.color)))
+            ret 1
         end
         io.EPrintln(
             i18.Tr(
@@ -219,20 +417,95 @@ func build_impl(opt &: Dr): int:
         )
     end
 
+    scratch := scratch_for(opt)
+    lk := lock_scratch(scratch)
+    brc := build_c_with_fallback(opt, scratch, lib_stem, lib_export_pub)
+    unlock_scratch(lk)
+    if brc != 0 and link_failed:
+        report_gap_if_any(opt)
+    end
+    ret brc
+end
+
+func build_native_auto(opt &: Dr): int:
+    nlibs := opt.lib_paths.Len()
+    opt.backend = "native"
+    opt.native_auto = true
+    rc := LlvmBuild(opt)
+    opt.native_auto = false
+    opt.backend = "auto"
+    until opt.lib_paths.Len() > nlibs:
+        _dropped := opt.lib_paths.Pop()
+    end
+    ret rc
+end
+
+func build_c_with_fallback(opt &: Dr, scratch: str, lib_stem: str, lib_export_pub: bool): int:
+    cc_asked := opt.cc
+    nlibs := opt.lib_paths.Len()
+    cache_asked := opt.pkg_cache
+    opt.pkg_cache_failed = false
+    rc := build_c(opt, scratch, lib_stem, lib_export_pub)
+    if rc == 0 or not opt.pkg_cache_failed:
+        ret rc
+    end
+    io.EPrintln(
+        i18.Tr("salam: the build with the package cache failed; building again without it")
+    )
+    opt.cc = cc_asked
+    until opt.lib_paths.Len() > nlibs:
+        _dropped := opt.lib_paths.Pop()
+    end
+    opt.pkg_cache = false
+    again := build_c(opt, scratch, lib_stem, lib_export_pub)
+    opt.pkg_cache = cache_asked
+    ret again
+end
+
+func cc_unit_cmd(
+    cc: str, mode: str, scratch: str, flags: str, unit: str, output: str
+): str:
+    mut sb := str.NewBuilder()
+    defer str.BufFree(sb)
+    str.BufAppend(sb, cc)
+    str.BufAppend(sb, mode)
+    str.BufAppend(sb, " -I. -I")
+    str.BufAppend(sb, shell_arg(scratch))
+    str.BufAppend(sb, flags)
+    str.BufAppendChar(sb, 32)
+    str.BufAppend(sb, shell_arg(unit))
+    str.BufAppend(sb, " -o ")
+    str.BufAppend(sb, shell_arg(output))
+    ret str.BufStr(sb)
+end
+
+func report_gap_if_any(opt &: Dr):
+    mut o := lv.Options {}
+    o.lib_paths = opt.lib_paths
+    if host_toolchain_gap(o):
+        report_toolchain_gap(lg.New(opt.log_level, resolve_color(opt.color)))
+    end
+end
+
+func build_c(opt &: Dr, scratch: str, lib_stem0: str, lib_export_pub: bool): int:
+    mut lib_stem := lib_stem0
     mut lgr := lg.New(opt.log_level, resolve_color(opt.color))
     mut rc := 0
-    scratch := scratch_dir()
 
     pack := lp.Load(opt.lang)
     if pack == lp.LP_NONE:
         lg.Log(
-            lgr, lg.PH_DRIVER, lg.LOG_ERROR, co.Format1(i18.Tr("unknown language pack '%s'"), co.ArgStr(opt.lang))
+            lgr,
+            lg.PH_DRIVER,
+            lg.LOG_ERROR,
+            co.Format1(i18.Tr("unknown language pack '%s'"), co.ArgStr(opt.lang))
         )
         ret 2
     end
-    build_sig := build_signature(opt) + "|" + co.VERSION + "|" + co.GIT_COMMIT + co.GIT_DIRTY
+    build_sig := build_signature(opt) + "|" + co.VERSION + "|" + co.GIT_COMMIT + co.GIT_DIRTY +
+        "|" + compiler_identity() + "|" + os.Cwd()
     if opt.command == CMD_BUILD and not opt.force and str.Len(opt.lib_kind) == 0:
-        predicted_name := str.Len(opt.output) > 0 ? opt.output : output_stem_of(opt.inputs.get(0))
+        predicted_name := str.Len(opt.output) > 0 ? opt.output : output_stem_of(opt.inputs.Get(0))
         predicted_output := exe_name_for(predicted_name, opt.llvm_target)
         if build_up_to_date(scratch, build_sig, predicted_output):
             lg.Log(lgr, lg.PH_DRIVER, lg.LOG_INFO, "up to date: " + predicted_output)
@@ -248,38 +521,43 @@ func build_impl(opt &: Dr): int:
 
     mut export_names := Vector {} as Vector<str>
     mut export_cnames := Vector {} as Vector<str>
-    defer export_names.free()
-    defer export_cnames.free()
-    repeat opt.exports.len() in exi:
-        spec := opt.exports.get(exi)
+    defer export_names.Free()
+    defer export_cnames.Free()
+    repeat opt.exports.Len() in exi:
+        spec := opt.exports.Get(exi)
         colon := str.IndexOf(spec, ":")
         if colon <= 0 or colon >= str.Len(spec) - 1:
             lg.Log(
-                lgr, lg.PH_DRIVER, lg.LOG_ERROR, co.Format1(i18.Tr("invalid --export value '%s' (want Fn:CName)"), co.ArgStr(spec))
+                lgr,
+                lg.PH_DRIVER,
+                lg.LOG_ERROR,
+                co.Format1(i18.Tr("invalid --export value '%s' (want Fn:CName)"), co.ArgStr(spec))
             )
             ret 2
         end
         fname := str.Substr(spec, 0, colon)
         cname := str.Substr(spec, colon + 1, str.Len(spec) - colon - 1)
-        export_names.push(fname)
-        export_cnames.push(cname)
+        export_names.Push(fname)
+        export_cnames.Push(cname)
     end
 
+    cc_asked := opt.cc
     mut musl_tcc := MuslTcc {}
     mut resolved := ""
     mut bundled := false
     mut found := false
     if not opt.cc_explicit and str.Equals(opt.cc, "tcc"):
-        ladder := ["clang", "gcc", "tcc"]
-        repeat ladder.len() in i:
+        ladder := ["clang", "gcc", "tcc", "cc"]
+        repeat ladder.Len() in i:
             if not found:
                 found = sm.FindBundledTool(ladder[i], resolved)
                 bundled = found
             end
         end
-        repeat ladder.len() in j:
+        repeat ladder.Len() in j:
             if not found:
                 found = sm.FindPathTool(ladder[j], resolved)
+                bundled = false
             end
         end
     else opt.cc_explicit and cc_is_bare_name(opt.cc):
@@ -287,7 +565,15 @@ func build_impl(opt &: Dr): int:
         bundled = found
         if not found:
             found = sm.FindPathTool(opt.cc, resolved)
+            bundled = false
         end
+        if not found:
+            found = sm.FindPathTool("cc", resolved)
+            bundled = false
+        end
+    else:
+        found = sm.FindPathTool("cc", resolved)
+        bundled = false
     end
     if found:
         mut origin := "host"
@@ -301,7 +587,12 @@ func build_impl(opt &: Dr): int:
             if bundled:
                 musl_tcc = detect_bundled_musl_tcc(resolved)
                 if musl_tcc.active:
-                    lg.Log(lgr, lg.PH_DRIVER, lg.LOG_INFO, "using bundled musl sysroot: " + musl_tcc.musl_dir)
+                    lg.Log(
+                        lgr,
+                        lg.PH_DRIVER,
+                        lg.LOG_INFO,
+                        "using bundled musl sysroot: " + musl_tcc.musl_dir
+                    )
                 end
             end
         end
@@ -312,38 +603,48 @@ func build_impl(opt &: Dr): int:
         end
     end
 
+    pkgc := pkg_cache_open(lgr, opt, cc_asked, musl_tcc.active)
+
     mut cfiles := Vector {} as Vector<str>
+    mut cfile_lib := Vector {} as Vector<bool>
     mut generated := Vector {} as Vector<str>
-    mut cdirty := Vector {} as Vector<int>
-    defer cfiles.free()
-    defer generated.free()
-    defer cdirty.free()
+    defer cfile_lib.Free()
+    defer cfiles.Free()
+    defer generated.Free()
     mut first_module := ""
     mut all_ok := true
     mut failed_files := Vector {} as Vector<str>
-    defer failed_files.free()
+    defer failed_files.Free()
 
     entry := lp.Entry(pack)
     mut has_entry := false
+    mut has_page := false
 
     mut links := Vector {} as Vector<str>
     mut link_kinds := Vector {} as Vector<str>
-    defer links.free()
-    defer link_kinds.free()
+    defer links.Free()
+    defer link_kinds.Free()
     mut lib_exports := Vector {} as Vector<str>
-    defer lib_exports.free()
+    mut lib_params := Vector {} as Vector<str>
+    defer lib_exports.Free()
+    defer lib_params.Free()
     if str.Len(opt.llvm_target) > 0:
         pm.SetNativePlatform(pm.PlatformOfTriple(opt.llvm_target))
     end
 
     mut hostlibs := ""
     if EmbeddedExtralibs("", hostlibs):
-        opt.lib_paths.push(hostlibs)
-        lg.Log(lgr, lg.PH_DRIVER, lg.LOG_INFO, "using embedded static third-party libs: " + hostlibs)
+        opt.lib_paths.Push(hostlibs)
+        if str.Len(opt.llvm_target) == 0:
+            g_native_bundled = hostlibs
+        end
+        lg.Log(
+            lgr, lg.PH_DRIVER, lg.LOG_INFO, "using embedded static third-party libs: " + hostlibs
+        )
     end
 
     mut defs := Vector {} as Vector<str>
-    defer defs.free()
+    defer defs.Free()
     front_defs(opt, defs)
     use_tcc := str.Contains(opt.cc, "tcc")
     mut cc_def := "SALAM_CC_GCC"
@@ -352,24 +653,24 @@ func build_impl(opt &: Dr): int:
     else str.Contains(opt.cc, "clang"):
         cc_def = "SALAM_CC_CLANG"
     end
-    defs.push(cc_def)
+    defs.Push(cc_def)
 
     mut work := Vector {} as Vector<str>
-    defer work.free()
-    repeat opt.inputs.len() in ii:
-        work.push(opt.inputs.get(ii))
+    defer work.Free()
+    repeat opt.inputs.Len() in ii:
+        work.Push(opt.inputs.Get(ii))
     end
     memp := sm.ResolveImport("", "mem")
     if str.Len(memp) > 0 and os.Exists(memp):
-        work.push(memp)
+        work.Push(memp)
     end
     corep := sm.ResolveImport("", "core")
     if str.Len(corep) > 0 and os.Exists(corep):
-        work.push(corep)
+        work.Push(corep)
     end
 
-    if opt.inputs.len() > 0:
-        sm.SetProjectRootFrom(opt.inputs.get(0))
+    if opt.inputs.Len() > 0:
+        sm.SetProjectRootFrom(opt.inputs.Get(0))
     end
     defer sm.UnpinProjectRoot()
     mut a := at.NewAst()
@@ -380,22 +681,22 @@ func build_impl(opt &: Dr): int:
     mut w_entry := Vector {} as Vector<str>
     mut w_pkg := Vector {} as Vector<str>
     mut w_path := Vector {} as Vector<str>
-    defer w_global.free()
-    defer w_prog.free()
-    defer w_module.free()
-    defer w_entry.free()
-    defer w_pkg.free()
-    defer w_path.free()
+    defer w_global.Free()
+    defer w_prog.Free()
+    defer w_module.Free()
+    defer w_entry.Free()
+    defer w_pkg.Free()
+    defer w_path.Free()
 
     sm.DceReset()
     sm.DceEnable()
 
     mut wi := 0
-    until wi < work.len():
-        path := work.get(wi)
+    until wi < work.Len():
+        path := work.Get(wi)
         mut dup := false
         repeat wi in j:
-            if str.Equals(work.get(j), path):
+            if str.Equals(work.Get(j), path):
                 dup = true
             end
         end
@@ -405,10 +706,13 @@ func build_impl(opt &: Dr): int:
         end
 
         mut fm := FrontModule {}
-        sok := front_module(opt, lgr, s, a, pack, defs, path, true, failed_files, all_ok, fm)
+        sok := front_module(opt, lgr, s, a, pack, defs, path, failed_files, all_ok, fm)
         if not sok:
             wi++
             continue
+        end
+        if fm.page:
+            has_page = true
         end
         modpack := fm.pack
         modentry := lp.Entry(modpack)
@@ -416,7 +720,7 @@ func build_impl(opt &: Dr): int:
         gscope := fm.gscope
         module := module_of(path)
         if str.Len(first_module) == 0:
-            first_module = module
+            first_module = module.Copy()
         end
 
         prog_n := at.Get(a, prog)
@@ -424,8 +728,8 @@ func build_impl(opt &: Dr): int:
         if wi == 0:
             cg.SetRootPackage(modpkg)
         end
-        repeat prog_n.list.len() in di3:
-            d := at.Get(a, prog_n.list.get(di3))
+        repeat prog_n.list.Len() in di3:
+            d := at.Get(a, prog_n.list.Get(di3))
             if d.kind == at.AST_FUNC_DEF and str.Equals(d.name, modentry):
                 has_entry = true
                 sm.DceMarkRoot(modpkg, modentry)
@@ -437,36 +741,39 @@ func build_impl(opt &: Dr): int:
             if str.Len(cprefix) == 0:
                 cprefix = lib_c_prefix(output_stem_of(path))
             end
-            repeat prog_n.list.len() in dpx:
-                d6 := at.Get(a, prog_n.list.get(dpx))
+            repeat prog_n.list.Len() in dpx:
+                d6 := at.Get(a, prog_n.list.Get(dpx))
                 if d6.kind == at.AST_FUNC_DEF and d6.is_pub and not d6.is_extern and d6.a != 0:
                     cname := cprefix + "_" + d6.name
                     sm.DceMarkRoot(modpkg, d6.name)
                     cg.AddExportOverride(modpkg, d6.name, cname)
-                    lib_exports.push(cname)
+                    lib_exports.Push(cname)
+                    lib_params.Push(lib_param_names(a, d6))
                 end
             end
         end
         if wi == 0 and str.Len(opt.lib_kind) > 0:
-            repeat prog_n.list.len() in dlx:
-                d5 := at.Get(a, prog_n.list.get(dlx))
+            repeat prog_n.list.Len() in dlx:
+                d5 := at.Get(a, prog_n.list.Get(dlx))
                 if d5.kind == at.AST_FUNC_DEF and d5.is_extern and d5.a != 0:
                     sm.DceMarkRoot(modpkg, d5.name)
-                    lib_exports.push(d5.name)
+                    lib_exports.Push(d5.name)
+                    lib_params.Push(lib_param_names(a, d5))
                 end
             end
-            repeat export_cnames.len() in ecx:
-                lib_exports.push(export_cnames.get(ecx))
+            repeat export_cnames.Len() in ecx:
+                lib_exports.Push(export_cnames.Get(ecx))
+                lib_params.Push(lib_func_param_names(a, prog, export_names.Get(ecx)))
             end
         end
-        if wi == 0 and export_names.len() > 0:
-            repeat prog_n.list.len() in di3x:
-                d4 := at.Get(a, prog_n.list.get(di3x))
+        if wi == 0 and export_names.Len() > 0:
+            repeat prog_n.list.Len() in di3x:
+                d4 := at.Get(a, prog_n.list.Get(di3x))
                 if d4.kind == at.AST_FUNC_DEF:
-                    repeat export_names.len() in exj:
-                        if str.Equals(d4.name, export_names.get(exj)):
+                    repeat export_names.Len() in exj:
+                        if str.Equals(d4.name, export_names.Get(exj)):
                             sm.DceMarkRoot(modpkg, d4.name)
-                            cg.AddExportOverride(modpkg, d4.name, export_cnames.get(exj))
+                            cg.AddExportOverride(modpkg, d4.name, export_cnames.Get(exj))
                         end
                     end
                 end
@@ -474,14 +781,14 @@ func build_impl(opt &: Dr): int:
         end
 
         idir := dir_of(path)
-        repeat prog_n.list.len() in di4:
-            did := prog_n.list.get(di4)
+        repeat prog_n.list.Len() in di4:
+            did := prog_n.list.Get(di4)
             d2 := at.Get(a, did)
             if d2.kind == at.AST_LINK:
                 if d2.value_kind == tok.TV_STRING and str.Len(d2.value_str) > 0:
                     mut seen := false
-                    repeat links.len() in lj:
-                        if str.Equals(links.get(lj), d2.value_str):
+                    repeat links.Len() in lj:
+                        if str.Equals(links.Get(lj), d2.value_str):
                             seen = true
                         end
                     end
@@ -489,17 +796,17 @@ func build_impl(opt &: Dr): int:
                         if not native_prepare(lgr, idir, d2.value_str, d2.name, opt.cc):
                             ret 2
                         end
-                        link_kinds.push(d2.name)
-                        links.push(d2.value_str)
+                        link_kinds.Push(d2.name)
+                        links.Push(d2.value_str)
                         def := link_define(d2.value_str)
                         mut dseen := false
-                        repeat defs.len() in dj:
-                            if str.Equals(defs.get(dj), def):
+                        repeat defs.Len() in dj:
+                            if str.Equals(defs.Get(dj), def):
                                 dseen = true
                             end
                         end
                         if not dseen:
-                            defs.push(def)
+                            defs.Push(def)
                         end
                     end
                 end
@@ -517,22 +824,22 @@ func build_impl(opt &: Dr): int:
             end
             ipath = pth.PathNormalize(ipath)
             mut known := false
-            repeat work.len() in wj:
-                if str.Equals(work.get(wj), ipath):
+            repeat work.Len() in wj:
+                if str.Equals(work.Get(wj), ipath):
                     known = true
                 end
             end
             if not known:
-                work.push(ipath)
+                work.Push(ipath)
             end
         end
 
-        w_global.push(gscope)
-        w_prog.push(prog)
-        w_module.push(module)
-        w_entry.push(modentry)
-        w_pkg.push(modpkg)
-        w_path.push(path)
+        w_global.Push(gscope)
+        w_prog.Push(prog)
+        w_module.Push(module)
+        w_entry.Push(modentry)
+        w_pkg.Push(modpkg)
+        w_path.Push(path)
         wi++
     end
 
@@ -541,58 +848,118 @@ func build_impl(opt &: Dr): int:
     end
 
     sm.DceFinish()
+    win_c := win_target(opt.llvm_target) or (str.Len(
+        opt.llvm_target
+    ) == 0 and str.Contains(opt.cc, "mingw"))
+    g_win_gui = win_gui_for(opt, win_c, has_page)
+    mut res := ""
+    if win_c and win_resources_used() and not str.Equals(opt.lib_kind, "static"):
+        if str.Contains(opt.cc, "tcc"):
+            if not opt.for_run:
+                lg.Log(
+                    lgr,
+                    lg.PH_DRIVER,
+                    lg.LOG_WARN,
+                    i18.Tr(
+                        "tcc cannot embed the Windows icon, version info or manifest; build with --cc=gcc, --cc=clang or the LLVM backend"
+                    )
+                )
+            end
+        else:
+            mut ro := lv.Options {}
+            named := str.Len(opt.output) > 0 ? opt.output : output_stem_of(opt.inputs.Get(0))
+            mut res_triple := opt.llvm_target
+            if str.Len(res_triple) == 0:
+                res_triple = SALAM_ARCH_ARM64 ? "aarch64-w64-windows-gnu" : (SALAM_ARCH_X86 ? "i686-w64-windows-gnu" : "x86_64-w64-windows-gnu")
+                if str.Contains(opt.cc, "i686-w64"):
+                    res_triple = "i686-w64-windows-gnu"
+                end
+            end
+            is_dll := str.Len(opt.lib_kind) > 0
+            res_name := is_dll ? lib_output_name(
+                opt, str.Len(lib_stem) > 0 ? lib_stem : output_stem_of(opt.inputs.Get(0))
+            ) : exe_name_for(named, res_triple)
+            if not win_res_attach(lgr, ro, res_name, res_triple, is_dll, res):
+                ret 1
+            end
+        end
+    end
+    defer win_res_drop(res)
+
+    mut w_lib := Vector {} as Vector<bool>
+    defer w_lib.Free()
+    each wp in w_path:
+        w_lib.Push(pkgc.active and pkg_is_library(opt, wp))
+    end
+    cg.SetUniformPrelude(pkgc.active)
 
     mut cg_status := Vector {} as Vector<int>
-    emit_modules(lgr, s, a, opt, scratch, w_global, w_prog, w_module, w_entry, w_pkg, w_path, cg_status)
-    mut header_changed := false
-    repeat w_prog.len() in bi:
-        cpath := mod_c_path(scratch, w_module.get(bi))
-        hpath := mod_h_path(scratch, w_module.get(bi))
-        st := cg_status.get(bi)
+    emit_modules(
+        lgr,
+        s,
+        a,
+        opt,
+        scratch,
+        w_global,
+        w_prog,
+        w_module,
+        w_entry,
+        w_pkg,
+        w_path,
+        w_lib,
+        cg_status
+    )
+    repeat w_prog.Len() in bi:
+        cpath := mod_c_path(scratch, w_module.Get(bi))
+        hpath := mod_h_path(scratch, w_module.Get(bi))
+        st := cg_status.Get(bi)
         if st < 0:
             all_ok = false
-            failed_files.push(w_path.get(bi))
+            failed_files.Push(w_path.Get(bi))
+            opt.pkg_cache_failed = pkgc.active
         else:
-            cfiles.push(cpath)
-            cdirty.push(st)
-            if st == 2:
-                header_changed = true
-            end
-            generated.push(cpath)
-            generated.push(hpath)
+            cfiles.Push(cpath)
+            cfile_lib.Push(w_lib.Get(bi))
+            generated.Push(cpath)
+            generated.Push(hpath)
         end
     end
-    cg_status.free()
-    if header_changed:
-        repeat cdirty.len() in hd:
-            cdirty.set(hd, 1)
-        end
-    end
+    cg_status.Free()
     sm.Free(s)
     at.FreeAst(a)
 
     if not all_ok:
         lg.Log(
-            lgr, lg.PH_DRIVER, lg.LOG_ERROR, abort_message(i18.Tr("build aborted: errors in source"), failed_files)
+            lgr,
+            lg.PH_DRIVER,
+            lg.LOG_ERROR,
+            abort_message(i18.Tr("build aborted: errors in source"), failed_files)
         )
         if not opt.keep_temp:
-            repeat generated.len() in gi1:
-                _rm1 := os.Remove(generated.get(gi1))
+            repeat generated.Len() in gi1:
+                _rm1 := os.Remove(generated.Get(gi1))
             end
         end
         ret 1
     end
 
-    needs_entry := opt.command != CMD_OBJ and str.Len(opt.lib_kind) == 0 and not target_is_freestanding(opt.llvm_target)
+    needs_entry := opt.command != CMD_OBJ and str.Len(
+        opt.lib_kind
+    ) == 0 and not target_is_freestanding(
+        opt.llvm_target
+    )
     if needs_entry and not has_entry:
         lg.Log(
-            lgr, lg.PH_DRIVER, lg.LOG_ERROR, co.Format1(
+            lgr,
+            lg.PH_DRIVER,
+            lg.LOG_ERROR,
+            co.Format1(
                 i18.Tr("no entry point: define a '%s' function"), co.ArgStr(entry)
             )
         )
         if not opt.keep_temp:
-            repeat generated.len() in gi2:
-                _rm2 := os.Remove(generated.get(gi2))
+            repeat generated.Len() in gi2:
+                _rm2 := os.Remove(generated.Get(gi2))
             end
         end
         ret 1
@@ -600,6 +967,20 @@ func build_impl(opt &: Dr): int:
 
     if opt.emit_c:
         ret 0
+    end
+
+    mut cc_probe := ""
+    if not sm.FindBundledTool(opt.cc, cc_probe) and not sm.FindPathTool(opt.cc, cc_probe):
+        mut bare_cc := opt.cc
+        if str.StartsWith(bare_cc, "\"") and str.EndsWith(bare_cc, "\"") and str.Len(bare_cc) > 2:
+            bare_cc = str.Substr(bare_cc, 1, str.Len(bare_cc) - 2)
+        end
+        if str.Len(bare_cc) == 0 or (cc_is_bare_name(bare_cc) and not sm.FindPathTool(
+            bare_cc, cc_probe
+        )):
+            report_toolchain_gap(lgr)
+            ret 1
+        end
     end
 
     if str.Len(opt.lib_kind) > 0 and opt.command != CMD_OBJ:
@@ -612,8 +993,7 @@ func build_impl(opt &: Dr): int:
             io.EPrintln(co.Format1(i18.Tr("salam: cannot write '%s'"), co.ArgStr(initc)))
             ret 2
         end
-        cfiles.push(initc)
-        cdirty.push(1)
+        cfiles.Push(initc)
     end
 
     mut crc := 0
@@ -622,7 +1002,9 @@ func build_impl(opt &: Dr): int:
     rel_opt := opt.safe ? " -O2" : " -O3"
     opt_flag := (not opt.debug_info and not opt.asan and no_tcc_opt and no_o_flag) ? rel_opt : ""
     finite_flag := cc_assumes_finite_loops(opt.cc, no_tcc_opt) ? " -fno-finite-loops" : ""
-    alias_flag := no_tcc_opt ? " -fno-strict-aliasing -fwrapv" + finite_flag : ""
+    fp_fused := opt.llvm_fp_contract or opt.fast_math
+    contract_flag := fp_fused ? " -ffp-contract=fast" : " -ffp-contract=off"
+    alias_flag := no_tcc_opt ? " -fno-strict-aliasing -fwrapv" + finite_flag + contract_flag : ""
     quiet_flag := " -Wno-div-by-zero -Wno-deprecated-declarations"
     werror_flag := (str.Equals(os.Env("SALAM_C_STRICT"), "1") ? " -Werror" : "") + quiet_flag
     no_o0 := not str.Contains(opt.cc, "-O0")
@@ -631,9 +1013,10 @@ func build_impl(opt &: Dr): int:
     if opt.command == CMD_OBJ:
         dbg_flag := (opt.debug_info and no_tcc_opt) ? cc_debug_flag(opt) : ""
         mut oi := 0
-        until oi < cfiles.len() and crc == 0:
-            cf := cfiles.get(oi)
+        until oi < cfiles.Len() and crc == 0:
+            cf := cfiles.Get(oi)
             obj := str.Substr(cf, 0, str.Len(cf) - 2) + ".o"
+            _rmk := os.Remove(obj_key_path(cf))
             mut cmdb := str.NewBuilder()
             str.BufAppend(cmdb, opt.cc)
             if musl_tcc.active:
@@ -663,8 +1046,13 @@ func build_impl(opt &: Dr): int:
         end
         if crc != 0:
             lg.Log(
-                lgr, lg.PH_DRIVER, lg.LOG_ERROR, co.Format2(
-                    i18.Tr("C compiler '%s' failed (exit %d)"), co.ArgStr(opt.cc), co.ArgInt(crc as i64)
+                lgr,
+                lg.PH_DRIVER,
+                lg.LOG_ERROR,
+                co.Format2(
+                    i18.Tr("C compiler '%s' failed (exit %d)"),
+                    co.ArgStr(opt.cc),
+                    co.ArgInt(crc as i64)
                 )
             )
             rc = 3
@@ -674,19 +1062,21 @@ func build_impl(opt &: Dr): int:
     else:
         mut output := opt.output
         if str.Len(output) == 0:
-            output = output_stem_of(opt.inputs.get(0))
+            output = output_stem_of(opt.inputs.Get(0))
         end
         output = exe_name_for(output, opt.llvm_target)
         is_lib := str.Len(opt.lib_kind) > 0
         if is_lib:
             mut stem := lib_stem
             if str.Len(stem) == 0:
-                stem = output_stem_of(opt.inputs.get(0))
+                stem = output_stem_of(opt.inputs.Get(0))
             end
             lib_stem = stem
             output = lib_output_name(opt, stem)
         end
-        pic_flag := (str.Equals(opt.lib_kind, "shared") and not lib_targets_windows(opt)) ? " -fPIC" : ""
+        pic_flag := (str.Equals(
+            opt.lib_kind, "shared"
+        ) and not lib_targets_windows(opt)) ? " -fPIC" : ""
         mut lm := " -lm"
         if SALAM_OS_WINDOWS:
             if use_tcc:
@@ -702,20 +1092,32 @@ func build_impl(opt &: Dr): int:
 
         if opt.debug_info and use_tcc:
             lg.Log(
-                lgr, lg.PH_DRIVER, lg.LOG_WARN, i18.Tr("tcc has limited debug-symbol support; prefer --cc=gcc or --cc=clang with -g")
+                lgr,
+                lg.PH_DRIVER,
+                lg.LOG_WARN,
+                i18.Tr(
+                    "tcc has limited debug-symbol support; prefer --cc=gcc or --cc=clang with -g"
+                )
             )
         end
         dbg_flag2 := (opt.debug_info and no_tcc_opt) ? cc_debug_flag(opt) : ""
+        mut gui_flag := ""
+        if g_win_gui:
+            gui_flag = use_tcc ? " -Wl,-subsystem=windows" : " -mwindows"
+        end
 
         mut asan_flag := ""
         if opt.asan:
             if use_tcc:
                 lg.Log(
-                    lgr, lg.PH_DRIVER, lg.LOG_ERROR, i18.Tr("tcc does not support AddressSanitizer; use --cc=gcc or --cc=clang")
+                    lgr,
+                    lg.PH_DRIVER,
+                    lg.LOG_ERROR,
+                    i18.Tr("tcc does not support AddressSanitizer; use --cc=gcc or --cc=clang")
                 )
                 if not opt.keep_temp:
-                    repeat generated.len() in gi3:
-                        _rm3 := os.Remove(generated.get(gi3))
+                    repeat generated.Len() in gi3:
+                        _rm3 := os.Remove(generated.Get(gi3))
                     end
                 end
                 ret 2
@@ -724,69 +1126,139 @@ func build_impl(opt &: Dr): int:
         end
 
         mut link_defines := ""
-        repeat links.len() in li:
-            link_defines = link_defines + " -DSALAM_LINK_" + sanitize_ident(links.get(li))
+        repeat links.Len() in li:
+            link_defines = link_defines + " -DSALAM_LINK_" + sanitize_ident(links.Get(li))
+        end
+
+        each extra in opt.link_objects:
+            links.Push(pth.PathIsAbs(extra) ? extra : pth.PathJoin(os.Cwd(), extra))
+            link_kinds.Push("")
         end
 
         if (not opt.lto or is_lib) and not musl_tcc.active:
             mut objs := Vector {} as Vector<str>
             mut jobs := Vector {} as Vector<str>
             mut job_sizes := Vector {} as Vector<i64>
-            sigpath := scratch + "/salam_build.flags"
-            sigtext := opt.cc + " " + opt_flag + pic_flag + " " + alias_flag + " " + dbg_flag2 + " " + asan_flag + " " + link_defines
-            mut sig_pending := false
-            if not file_unchanged(sigpath, sigtext):
-                repeat cfiles.len() in cd0:
-                    cdirty.set(cd0, 1)
-                end
-                sig_pending = true
-            end
-            repeat cfiles.len() in ci2:
-                cf2 := cfiles.get(ci2)
+            mut key_paths := Vector {} as Vector<str>
+            mut key_texts := Vector {} as Vector<str>
+            section_flags := pkgc.active ? " -ffunction-sections -fdata-sections" : ""
+            code_flags := opt_flag + pic_flag + alias_flag + werror_flag + dbg_flag2 + asan_flag +
+                section_flags
+            unit_flags := code_flags + link_defines
+            key_base := obj_key_base(
+                cfiles, opt.cc + " -c -I. -I" + shell_arg(scratch) + unit_flags
+            )
+            mut lib_units := Vector {} as Vector<int>
+            mut pre_jobs := Vector {} as Vector<str>
+            mut pre_sizes := Vector {} as Vector<i64>
+            mut store_units := Vector {} as Vector<str>
+            mut store_keys := Vector {} as Vector<str>
+            mut store_objs := Vector {} as Vector<str>
+            mut cache_hits := 0
+            repeat cfiles.Len() in ci2:
+                cf2 := cfiles.Get(ci2)
                 obj2 := str.Substr(cf2, 0, str.Len(cf2) - 2) + ".o"
-                objs.push(obj2)
-                if cdirty.get(ci2) == 0:
+                objs.Push(obj2)
+                kpath := obj_key_path(cf2)
+                ktext := digest_file(cf2) + "\n" + key_base
+                if not opt.force and os.Exists(obj2) and file_unchanged(kpath, ktext):
+                    mem.Free(kpath as void*)
                     continue
                 end
-                mut jb := str.NewBuilder()
-                str.BufAppend(jb, opt.cc)
-                str.BufAppend(jb, " -c -I. -I")
-                str.BufAppend(jb, shell_arg(scratch))
-                str.BufAppend(jb, opt_flag)
-                str.BufAppend(jb, pic_flag)
-                str.BufAppend(jb, alias_flag)
-                str.BufAppend(jb, werror_flag)
-                str.BufAppend(jb, dbg_flag2)
-                str.BufAppend(jb, asan_flag)
-                str.BufAppend(jb, link_defines)
-                str.BufAppendChar(jb, 32)
-                str.BufAppend(jb, shell_arg(cf2))
-                str.BufAppend(jb, " -o ")
-                str.BufAppend(jb, shell_arg(obj2))
-                jobs.push(str.BufStr(jb))
-                job_sizes.push(os.FileSize(cf2))
-                str.BufFree(jb)
+                _rmk2 := os.Remove(kpath)
+                key_paths.Push(kpath)
+                key_texts.Push(ktext)
+                if pkgc.active and cfile_lib.Get(ci2):
+                    lib_units.Push(ci2)
+                    pre_jobs.Push(
+                        cc_unit_cmd(opt.cc, " -E -P", scratch, unit_flags, cf2, cf2 + ".i")
+                    )
+                    pre_sizes.Push(os.FileSize(cf2))
+                    continue
+                end
+                jobs.Push(cc_unit_cmd(opt.cc, " -c", scratch, unit_flags, cf2, obj2))
+                job_sizes.Push(os.FileSize(cf2))
+            end
+            _pt_cc := pf.Begin(pf.TP_CC, "")
+            crc = compile_parallel(pre_jobs, pre_sizes)
+            each li in lib_units:
+                lib_c := cfiles.Get(li)
+                lib_obj := objs.Get(li)
+                expanded := lib_c + ".i"
+                if crc == 0:
+                    okey := pkg_object_key(pkgc, opt.cc + code_flags, expanded)
+                    if not opt.force and pkg_fetch(pkgc, okey, lib_obj):
+                        cache_hits++
+                    else:
+                        jobs.Push(
+                            cc_unit_cmd(opt.cc, " -c", scratch, unit_flags, lib_c, lib_obj)
+                        )
+                        job_sizes.Push(os.FileSize(lib_c))
+                        store_units.Push(lib_c)
+                        store_keys.Push(okey)
+                        store_objs.Push(lib_obj)
+                    end
+                end
+                if not opt.keep_temp:
+                    _rmi := os.Remove(expanded)
+                end
+            end
+            if pkgc.active:
+                lg.Log(
+                    lgr,
+                    lg.PH_DRIVER,
+                    lg.LOG_INFO,
+                    "package cache: reused " + str.FromInt(
+                        cache_hits as i64
+                    ) + ", compiled " + str.FromInt(
+                        store_objs.Len() as i64
+                    ) + " (" + pkgc.dir + ")"
+                )
             end
             lg.Log(
-                lgr, lg.PH_DRIVER, lg.LOG_INFO, "compiling " + str.FromInt(jobs.len() as i64) + " object file" + plural_suffix(jobs.len()) + " in parallel, reused " + str.FromInt((cfiles.len() - jobs.len()) as i64) + " cached object" + plural_suffix(cfiles.len() - jobs.len())
+                lgr,
+                lg.PH_DRIVER,
+                lg.LOG_INFO,
+                "compiling " + str.FromInt(
+                    jobs.Len() as i64
+                ) + " object file" + plural_suffix(jobs.Len()) + " in parallel, reused " +
+                    str.FromInt(
+                        (cfiles.Len() - jobs.Len()) as i64
+                ) + " cached object" + plural_suffix(cfiles.Len() - jobs.Len())
             )
-            _pt_cc := pf.Begin(pf.TP_CC, "")
-            crc = compile_parallel(jobs, job_sizes)
+            if crc == 0:
+                crc = compile_parallel(jobs, job_sizes)
+            end
             pf.End(pf.TP_CC, _pt_cc)
-            pf.Count(pf.TC_MODULES_BUILT, jobs.len() as i64)
-            pf.Count(pf.TC_MODULES_CACHED, (cfiles.len() - jobs.len()) as i64)
-            jobs.free()
-            job_sizes.free()
+            pf.Count(pf.TC_MODULES_BUILT, jobs.Len() as i64)
+            pf.Count(pf.TC_MODULES_CACHED, (cfiles.Len() - jobs.Len()) as i64)
+            if crc == 0:
+                pkg_publish_units(
+                    pkgc, opt, scratch, unit_flags, code_flags, store_units, store_keys, store_objs
+                )
+            end
+            jobs.Free()
+            job_sizes.Free()
+            lib_units.Free()
+            pre_sizes.Free()
+            store_units.Free()
+            store_keys.Free()
+            store_objs.Free()
             if crc != 0:
                 lg.Log(
-                    lgr, lg.PH_DRIVER, lg.LOG_ERROR, co.Format2(
-                        i18.Tr("C compiler '%s' failed (exit %d)"), co.ArgStr(opt.cc), co.ArgInt(crc as i64)
+                    lgr,
+                    lg.PH_DRIVER,
+                    lg.LOG_ERROR,
+                    co.Format2(
+                        i18.Tr("C compiler '%s' failed (exit %d)"),
+                        co.ArgStr(opt.cc),
+                        co.ArgInt(crc as i64)
                     )
                 )
                 rc = 3
             else:
-                if sig_pending:
-                    _wsig := write_file(lgr, sigpath, sigtext)
+                repeat key_paths.Len() in kw:
+                    _wk := os.WriteFile(key_paths.Get(kw), key_texts.Get(kw))
                 end
                 mut cmdtext2 := ""
                 if str.Equals(opt.lib_kind, "static"):
@@ -796,6 +1268,9 @@ func build_impl(opt &: Dr): int:
                     mut cmdb2 := str.NewBuilder()
                     str.BufAppend(cmdb2, is_lib ? lib_linker(opt) : opt.cc)
                     str.BufAppend(cmdb2, asan_flag)
+                    if pkgc.active:
+                        str.BufAppend(cmdb2, " -Wl,--gc-sections")
+                    end
                     if is_lib:
                         str.BufAppend(cmdb2, lib_link_flags(opt, output, lib_stem))
                     end
@@ -809,17 +1284,26 @@ func build_impl(opt &: Dr): int:
                             str.BufAppend(cmdb2, " -Wl,--allow-multiple-definition")
                         end
                     end
-                    repeat objs.len() in oi2:
+                    if not is_lib:
+                        str.BufAppend(cmdb2, gui_flag)
+                    end
+                    repeat objs.Len() in oi2:
                         str.BufAppendChar(cmdb2, 32)
-                        str.BufAppend(cmdb2, shell_arg(objs.get(oi2)))
+                        str.BufAppend(cmdb2, shell_arg(objs.Get(oi2)))
                     end
                     str.BufAppend(cmdb2, lm)
-                    repeat opt.lib_paths.len() in lp2:
+                    repeat opt.lib_paths.Len() in lp2:
                         str.BufAppend(cmdb2, " -L")
-                        str.BufAppend(cmdb2, shell_arg(opt.lib_paths.get(lp2)))
+                        str.BufAppend(cmdb2, shell_arg(opt.lib_paths.Get(lp2)))
                     end
-                    repeat links.len() in li2:
-                        emit_link(cmdb2, lgr, links.get(li2), link_kinds.get(li2), use_tcc)
+                    repeat links.Len() in li2:
+                        emit_link(
+                            cmdb2, lgr, links.Get(li2), link_kinds.Get(li2), use_tcc, opt.lib_paths
+                        )
+                    end
+                    if str.Len(res) > 0:
+                        str.BufAppendChar(cmdb2, 32)
+                        str.BufAppend(cmdb2, shell_arg(res))
                     end
                     cmdtext2 = str.BufStr(cmdb2)
                     str.BufFree(cmdb2)
@@ -828,24 +1312,78 @@ func build_impl(opt &: Dr): int:
                 _pt_lk2 := pf.Begin(pf.TP_LINK, output)
                 crc = shell.System(cmdtext2)
                 pf.End(pf.TP_LINK, _pt_lk2)
+                if crc != 0 and not is_lib and objs.Len() > 0:
+                    mut lo := lv.Options {}
+                    mut flinks := Vector {} as Vector<str>
+                    mut fkinds := Vector {} as Vector<str>
+                    repeat links.Len() in fi:
+                        flinks.Push(links.Get(fi))
+                        fkinds.Push(link_kinds.Get(fi))
+                    end
+                    if str.Len(res) > 0:
+                        flinks.Push(res)
+                        fkinds.Push("")
+                    end
+                    lo.link_libs = flinks
+                    lo.link_kinds = fkinds
+                    lo.lib_paths = opt.lib_paths
+                    lo.sysroot = ""
+                    lo.target_triple = opt.llvm_target
+                    lo.debug_info = opt.debug_info
+                    if objs.Len() > 1:
+                        mut eo := Vector {} as Vector<str>
+                        repeat objs.Len() - 1 in ei:
+                            eo.Push(objs.Get(ei + 1))
+                        end
+                        lo.extra_objects = eo
+                    end
+                    lg.Log(
+                        lgr,
+                        lg.PH_DRIVER,
+                        lg.LOG_WARN,
+                        "system linker unavailable or failed, trying built-in linker fallback: " +
+                            cmdtext2
+                    )
+                    brc := builtin_link_mode(
+                        lgr, objs.Get(0), output, opt.llvm_target, lo, "builtin"
+                    )
+                    if brc == 0:
+                        crc = 0
+                    end
+                end
                 if crc != 0:
                     lg.Log(
-                        lgr, lg.PH_DRIVER, lg.LOG_ERROR, co.Format2(
-                            i18.Tr("C compiler '%s' failed (exit %d)"), co.ArgStr(opt.cc), co.ArgInt(crc as i64)
+                        lgr,
+                        lg.PH_DRIVER,
+                        lg.LOG_ERROR,
+                        co.Format2(
+                            i18.Tr("C compiler '%s' failed (exit %d)"),
+                            co.ArgStr(opt.cc),
+                            co.ArgInt(crc as i64)
                         )
                     )
                     rc = 3
                 else is_lib:
                     hdr := pth.PathJoin(pth.PathDir(output), lib_stem + ".h")
-                    _wh := write_lib_header(hdr, lib_header_guard(lib_stem), cfiles, lib_exports)
+                    _wh := write_lib_header(
+                        hdr, lib_header_guard(lib_stem), cfiles, lib_exports, lib_params
+                    )
                     if str.Equals(opt.lib_kind, "shared") and lib_targets_windows(opt):
                         implib := lib_write_msvc_import(opt, output, lib_stem, lib_exports)
                         if str.Len(implib) > 0:
                             lg.Log(lgr, lg.PH_DRIVER, lg.LOG_INFO, "MSVC import: " + implib)
                         end
                     end
-                    lg.Log(lgr, lg.PH_DRIVER, lg.LOG_INFO, "built library: " + output + " (header: " + hdr + ")")
+                    lg.Log(
+                        lgr,
+                        lg.PH_DRIVER,
+                        lg.LOG_INFO,
+                        "built library: " + output + " (header: " + hdr + ")"
+                    )
                     println co.Format2(i18.Tr("built %s and %s"), co.ArgStr(output), co.ArgStr(hdr))
+                    if str.Equals(opt.lib_kind, "shared"):
+                        opt.built_path = output
+                    end
                 else:
                     lg.Log(lgr, lg.PH_DRIVER, lg.LOG_INFO, "built executable: " + output)
                     if str.Len(opt.exe_path) == 0:
@@ -853,11 +1391,16 @@ func build_impl(opt &: Dr): int:
                     end
                     protect_binary(lgr, opt, output)
                     if opt.command == CMD_BUILD:
-                        _wm := write_build_manifest(scratch, build_sig, src.LoadedPaths())
+                        _wm := write_build_manifest(
+                            scratch, build_sig, output, src.LoadedPaths(), src.LoadedDigests()
+                        )
                     end
                 end
             end
-            objs.free()
+            opt.pkg_cache_failed = pkgc.active and crc != 0
+            objs.Free()
+            key_paths.Free()
+            key_texts.Free()
         else:
             mut lto_flag := ""
             if optimizing_build and not use_tcc:
@@ -897,6 +1440,7 @@ func build_impl(opt &: Dr): int:
                     str.BufAppend(cmdb, " -Wl,--allow-multiple-definition")
                 end
             end
+            str.BufAppend(cmdb, gui_flag)
             str.BufAppend(cmdb, dbg_flag2)
             str.BufAppend(cmdb, asan_flag)
             str.BufAppend(cmdb, link_defines)
@@ -908,19 +1452,26 @@ func build_impl(opt &: Dr): int:
                 str.BufAppend(cmdb, shell_arg(musl_tcc.musl_dir + "/lib/crti.o"))
             end
 
-            repeat cfiles.len() in ci:
+            repeat cfiles.Len() in ci:
                 str.BufAppendChar(cmdb, 32)
-                str.BufAppend(cmdb, shell_arg(cfiles.get(ci)))
+                str.BufAppend(cmdb, shell_arg(cfiles.Get(ci)))
             end
             str.BufAppend(cmdb, lm)
 
-            repeat opt.lib_paths.len() in lp2b:
+            repeat opt.lib_paths.Len() in lp2b:
                 str.BufAppend(cmdb, " -L")
-                str.BufAppend(cmdb, shell_arg(opt.lib_paths.get(lp2b)))
+                str.BufAppend(cmdb, shell_arg(opt.lib_paths.Get(lp2b)))
             end
 
-            repeat links.len() in li2b:
-                emit_link(cmdb, lgr, links.get(li2b), link_kinds.get(li2b), use_tcc)
+            repeat links.Len() in li2b:
+                emit_link(
+                    cmdb, lgr, links.Get(li2b), link_kinds.Get(li2b), use_tcc, opt.lib_paths
+                )
+            end
+
+            if str.Len(res) > 0:
+                str.BufAppendChar(cmdb, 32)
+                str.BufAppend(cmdb, shell_arg(res))
             end
 
             if musl_tcc.active:
@@ -945,8 +1496,13 @@ func build_impl(opt &: Dr): int:
             pf.End(pf.TP_LINK, _pt_lk)
             if crc != 0:
                 lg.Log(
-                    lgr, lg.PH_DRIVER, lg.LOG_ERROR, co.Format2(
-                        i18.Tr("C compiler '%s' failed (exit %d)"), co.ArgStr(opt.cc), co.ArgInt(crc as i64)
+                    lgr,
+                    lg.PH_DRIVER,
+                    lg.LOG_ERROR,
+                    co.Format2(
+                        i18.Tr("C compiler '%s' failed (exit %d)"),
+                        co.ArgStr(opt.cc),
+                        co.ArgInt(crc as i64)
                     )
                 )
                 rc = 3
@@ -957,7 +1513,9 @@ func build_impl(opt &: Dr): int:
                 end
                 protect_binary(lgr, opt, output)
                 if opt.command == CMD_BUILD:
-                    _wm2 := write_build_manifest(scratch, build_sig, src.LoadedPaths())
+                    _wm2 := write_build_manifest(
+                        scratch, build_sig, output, src.LoadedPaths(), src.LoadedDigests()
+                    )
                 end
             end
         end

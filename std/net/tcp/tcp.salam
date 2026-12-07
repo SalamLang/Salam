@@ -1,12 +1,11 @@
 /*
- * Salam Programming Language (2024-2026)
+ * Salam Programming Language (2018-2026)
  *
  *   +-------------------+
  *   |     S A L A M     |
  *   +-------------------+
  *
  * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
- * Born from a decade of language design experience (since 2018)
  *
  * Repository: https://github.com/SalamLang/Salam
  *
@@ -16,6 +15,7 @@
 @fa "تی سی پی"
 package tcp
 
+import mem
 import net.internal.rawsock
 import conv
 import sync
@@ -26,7 +26,7 @@ import tls
 pub struct Server:
     @en "fd"
     @fa "توصیفگر"
-    pub fd: i64 = 0 - 1
+    pub fd: i64 = -1
     @en "port"
     @fa "درگاه"
     pub port: int = 0
@@ -37,7 +37,7 @@ end
 pub struct Conn:
     @en "fd"
     @fa "توصیفگر"
-    pub fd: i64 = 0 - 1
+    pub fd: i64 = -1
 end
 
 @en "PoolEntry"
@@ -93,6 +93,18 @@ pub func BindOn(host: str, port: int): Server:
     ret Server { fd = rawsock.ListenOn(host, port, rawsock.SOCK_STREAM).fd, port = port }
 end
 
+@en "BindDual"
+@fa "پیوند دوگانه"
+pub func BindDual(port: int): Server:
+    ret Server { fd = rawsock.ListenDual(port, rawsock.SOCK_STREAM).fd, port = port }
+end
+
+@en "BindV6"
+@fa "پیوند آی‌پی۶"
+pub func BindV6(host: str, port: int, v6only: bool): Server:
+    ret Server { fd = rawsock.ListenV6(host, port, rawsock.SOCK_STREAM, v6only).fd, port = port }
+end
+
 @en "Ok"
 @fa "معتبر"
 pub func Ok(srv: Server): bool:
@@ -109,6 +121,41 @@ end
 @fa "پذیرش"
 pub func Accept(srv: Server): Conn:
     ret Conn { fd = rawsock.Accept(_sock(srv.fd)).fd }
+end
+
+@en "LocalAddr"
+@fa "نشانی سرور"
+pub func LocalAddr(srv: Server): str:
+    mut port := 0
+    ret rawsock.LocalAddr(_sock(srv.fd), port)
+end
+
+@en "PeerAddr"
+@fa "نشانی همتای اتصال"
+pub func PeerAddr(c: Conn): str:
+    mut port := 0
+    ret rawsock.PeerAddr(_sock(c.fd), port)
+end
+
+@en "PeerPort"
+@fa "درگاه همتای اتصال"
+pub func PeerPort(c: Conn): int:
+    mut port := 0
+    rawsock.PeerAddr(_sock(c.fd), port)
+    ret port
+end
+
+@en "ConnLocalAddr"
+@fa "نشانی محلی اتصال"
+pub func ConnLocalAddr(c: Conn): str:
+    mut port := 0
+    ret rawsock.LocalAddr(_sock(c.fd), port)
+end
+
+@en "JoinHostPort"
+@fa "ساخت نشانی میزبان درگاه"
+pub func JoinHostPort(host: str, port: int): str:
+    ret rawsock.HostPort(host, port)
 end
 
 @en "CloseServer"
@@ -196,6 +243,36 @@ pub func DialTimeout(host: str, port: int, millis: int): Conn:
     ret Conn { fd = rawsock.ConnectTimeout(host, port, millis).fd }
 end
 
+@en "DialAnyTimeout"
+@fa "شماره گیری چند نشانی با مهلت"
+pub func DialAnyTimeout(hosts &: Vector<str>, port: int, millis: int): Conn:
+    ret Conn { fd = rawsock.ConnectAnyTimeout(hosts, port, millis).fd }
+end
+
+@en "WakeServer"
+@fa "بیدار کردن سرور"
+pub func WakeServer(host: str, port: int):
+    h := rawsock.CanonIP(host)
+    mut targets := Vector {} as Vector<str>
+    if h.Len() == 0 or h == "0.0.0.0":
+        targets.Push("127.0.0.1")
+    else h == "::":
+        targets.Push("127.0.0.1")
+        targets.Push("::1")
+    else:
+        targets.Push(h)
+    end
+    repeat targets.Len() in i:
+        c := DialTimeout(targets.Get(i), port, 1000)
+        if ConnOk(c):
+            Close(c)
+            break
+        end
+    end
+    targets.Free()
+    mem.Free(h as void*)
+end
+
 @en "DialTLS"
 @fa "شماره گیری امن"
 pub func DialTLS(host: str, port: int): tls.Conn:
@@ -219,7 +296,8 @@ end
 @fa "نوشتن اچ تی تی پی"
 pub func WriteHTTP(c: Conn, status_line: str, content_type: str, body: str):
     blen := conv.FormatInt(len(body) as i64)
-    resp := "HTTP/1.1 " + status_line + "\r\n" + "Content-Type: " + content_type + "\r\n" + "Content-Length: " + blen + "\r\n" + "Connection: close\r\n\r\n" + body
+    resp := "HTTP/1.1 " + status_line + "\r\n" + "Content-Type: " + content_type + "\r\n" +
+        "Content-Length: " + blen + "\r\n" + "Connection: close\r\n\r\n" + body
     rawsock.Send(_sock(c.fd), resp)
 end
 
@@ -263,12 +341,12 @@ end
 @fa "دریافت اتصال"
 pub func Get(p &: Pool, host: str, port: int, now_ms: i64): Conn:
     key := _pool_key(host, port)
-    n := p.entries.items.len()
+    n := p.entries.items.Len()
     mut i := 0
     until i < n:
-        e := p.entries.items.get(i)
+        e := p.entries.items.Get(i)
         if e.key == key:
-            p.entries.items.remove_at(i)
+            p.entries.items.RemoveAt(i)
             if ConnOk(e.conn) and (now_ms - e.put_at_ms) < p.idle_ttl_ms:
                 ret e.conn
             end
@@ -287,11 +365,11 @@ pub func Put(p &: Pool, host: str, port: int, c: Conn, now_ms: i64):
         ret
     end
     entry := PoolEntry { key = _pool_key(host, port), conn = c, put_at_ms = now_ms }
-    p.entries.items.push(entry)
+    p.entries.items.Push(entry)
 end
 
 @en "PoolLen"
 @fa "تعداد استخر"
 pub func PoolLen(p: Pool): int:
-    ret p.entries.items.len()
+    ret p.entries.items.Len()
 end

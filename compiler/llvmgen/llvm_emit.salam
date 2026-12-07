@@ -5,6 +5,7 @@ import str
 include co "../sal_core.salam"
 include at "../ast.salam"
 include lg "../logger.salam"
+include irb "../irb/irb.salam"
 
 func safe_name(raw: str): str:
     if str.Len(raw) == 0:
@@ -43,46 +44,19 @@ func safe_name(raw: str): str:
     ret r
 end
 
-func dbg_suffix(v &: Lv): str:
-    if v.debug and str.Len(v.cur_dbg) > 0:
-        ret ", !dbg " + v.cur_dbg
-    end
-    ret ""
-end
-
-func emit(v &: Lv, text: str):
-    if v.term:
-        ret
-    end
-    out_b(v, "  " + text + dbg_suffix(v) + "\n")
-end
-
-func emit_alloca(v &: Lv, text: str):
-    out_al(v, "  " + text + "\n")
-end
-
 func emit_label(v &: Lv, label: str):
-    out_b(v, label + ":\n")
-    v.term = false
-end
-
-func emit_term(v &: Lv, text: str):
-    if v.term:
-        ret
-    end
-    out_b(v, "  " + text + dbg_suffix(v) + "\n")
-    v.term = true
+    irb.Label(v.ib, label)
 end
 
 func new_tmp(v &: Lv): str:
-    r := "%t" + co.I64Toa(v.tmp as i64)
-    v.tmp++
+    r := co.Share("%t" + co.I64Toa(v.ib.tmp as i64))
+    v.ib.tmp++
     ret r
 end
 
 func new_lbl(v &: Lv, tag: str): str:
-    r := "L" + co.I64Toa(v.lbl as i64) + "_" + tag
-    v.lbl++
+    r := co.Share("L" + co.I64Toa(v.ib.lbl as i64) + "_" + tag)
+    v.ib.lbl++
     ret r
 end
 
@@ -96,10 +70,10 @@ func lv_error(v &: Lv, a &: at.Ast, n: int, msg: str):
             full = "LLVM backend (line " + co.U64Toa(node.begin_line as u64) + "): " + body
         end
     end
+    lg.Log(v.log, lg.PH_CODEGEN, lg.LOG_ERROR, full)
     if str.Len(v.first_error) == 0:
         v.first_error = full
     end
-    lg.Log(v.log, lg.PH_CODEGEN, lg.LOG_ERROR, full)
 end
 
 func escape_bytes(sx: str, arr_len &: int):
@@ -125,6 +99,61 @@ func escape_text(sx: str): str:
     ret r
 end
 
+func protected_text(sx: str, key: u64): str:
+    n := str.Len(sx)
+    mut b := co.SbNew()
+    repeat n + 1 in i:
+        c := i < n ? byte_at(sx, i) : 0
+        mask := ((key >> ((i & 7) * 8) as u64) & (0xFF as u64)) as int
+        co.SbPuts(b, "\\" + hex2_upper(c ^ mask))
+    end
+    r := co.SbCstr(b)
+    co.SbFree(b)
+    ret r
+end
+
+func protect_init_call(v &: Lv):
+    irb.Call(v.ib, "", "void", "@salam_protect_init", irb.NewArgs())
+end
+
+func emit_protect_init(v &: Lv):
+    mut b := co.SbNew()
+    co.SbPuts(
+        b, "define internal void @salam_unprotect(ptr %p, i64 %n, i64 %k) nounwind noinline {\n"
+    )
+    co.SbPuts(b, "entry:\n  %slot = alloca i64\n  store volatile i64 %k, ptr %slot\n")
+    co.SbPuts(b, "  %key = load volatile i64, ptr %slot\n  br label %loop\n")
+    co.SbPuts(b, "loop:\n  %i = phi i64 [ 0, %entry ], [ %next, %body ]\n")
+    co.SbPuts(b, "  %more = icmp ult i64 %i, %n\n  br i1 %more, label %body, label %done\n")
+    co.SbPuts(b, "body:\n  %q = getelementptr i8, ptr %p, i64 %i\n  %c = load i8, ptr %q\n")
+    co.SbPuts(b, "  %m = and i64 %i, 7\n  %sh = shl i64 %m, 3\n  %kb = lshr i64 %key, %sh\n")
+    co.SbPuts(b, "  %kt = trunc i64 %kb to i8\n  %x = xor i8 %c, %kt\n  store i8 %x, ptr %q\n")
+    co.SbPuts(b, "  %next = add i64 %i, 1\n  br label %loop\ndone:\n  ret void\n}\n\n")
+    co.SbPuts(b, "@salam_protect_done = internal global i8 0\n\n")
+    co.SbPuts(b, "define internal void @salam_protect_init() nounwind {\nentry:\n")
+    co.SbPuts(b, "  %done = load i8, ptr @salam_protect_done\n  %first = icmp eq i8 %done, 0\n")
+    co.SbPuts(b, "  br i1 %first, label %work, label %out\nwork:\n")
+    co.SbPuts(b, "  store i8 1, ptr @salam_protect_done\n")
+    repeat v.strings.Len() in i:
+        e := v.strings.Get(i)
+        co.SbPuts(
+            b,
+            "  call void @salam_unprotect(ptr " + e.gref + ", i64 " + co.I64Toa(
+                (e.len + 1) as i64
+            ) + ", i64 " + co.I64Toa(e.key as i64) + ")\n"
+        )
+    end
+    co.SbPuts(b, "  br label %out\nout:\n  ret void\n}\n\n")
+    if not v.lib_mode:
+        co.SbPuts(
+            b,
+            "@llvm.global_ctors = appending global [1 x { i32, ptr, ptr }] [{ i32, ptr, ptr } { i32 65535, ptr @salam_protect_init, ptr null }]\n\n"
+        )
+    end
+    out_g(v, co.SbCstr(b))
+    co.SbFree(b)
+end
+
 func str_hash(sx: str): u64:
     mut h := 0xCBF29CE484222325 as u64
     n := str.Len(sx)
@@ -140,26 +169,48 @@ end
 func strconst(v &: Lv, sx: str): str:
     n := str.Len(sx)
     h := str_hash(sx)
-    repeat v.strings.len() in i:
-        e := v.strings.get(i)
+    repeat v.strings.Len() in i:
+        e := v.strings.Get(i)
         if e.hash == h and e.len == n and str.Equals(e.bytes, sx):
             ret e.gref
         end
     end
     mut arr := 0
     escape_bytes(sx, arr)
-    esc := escape_text(sx)
-    gref := "@.str." + co.I64Toa(v.strings.len() as i64)
-    out_g(
-        v, gref + " = private unnamed_addr constant [" + co.I64Toa(arr as i64) + ` x i8] c"` + esc + "\"\n"
-    )
+    gref := co.Share("@.str." + co.I64Toa(v.strings.Len() as i64))
     mut e2 := LvStr {}
+    if v.protect:
+        nth := v.strings.Len() as u64 + (1 as u64)
+        e2.key = (h ^ (nth * (0x9E3779B97F4A7C15 as u64))) | (0x0101010101010101 as u64)
+        out_g(
+            v,
+            gref + " = internal global [" + co.I64Toa(arr as i64) + ` x i8] c"` +
+                protected_text(sx, e2.key) + "\"\n"
+        )
+    else:
+        out_g(
+            v,
+            gref + " = private unnamed_addr constant [" + co.I64Toa(arr as i64) + ` x i8] c"` +
+                escape_text(sx) + "\"\n"
+        )
+    end
     e2.bytes = sx
     e2.len = n
     e2.hash = h
     e2.gref = gref
-    v.strings.push(e2)
+    v.strings.Push(e2)
     ret gref
+end
+
+func loc_ref(v &: Lv, a &: at.Ast, nid: int): str:
+    if v.protect or nid == 0:
+        ret ""
+    end
+    n := at.Get(a, nid)
+    if n.begin_line == (0 as u32) or str.Len(n.src_file) == 0:
+        ret ""
+    end
+    ret strconst(v, co.ShortPath(n.src_file) + ":" + co.U64Toa(n.begin_line as u64))
 end
 
 func local_add(v &: Lv, name: str, ptr2: str, ts: str):
@@ -167,32 +218,32 @@ func local_add(v &: Lv, name: str, ptr2: str, ts: str):
     lvv.name = name
     lvv.ptr = ptr2
     lvv.ts = ts
-    v.locals.push(lvv)
+    v.locals.Push(lvv)
 end
 
 func local_find(v &: Lv, name: str): int:
-    mut i := v.locals.len()
+    mut i := v.locals.Len()
     until i > 0:
-        if str.Equals(v.locals.get(i - 1).name, name):
+        if str.Equals(v.locals.Get(i - 1).name, name):
             ret i - 1
         end
         i--
     end
-    ret 0 - 1
+    ret -1
 end
 
 func global_find(v &: Lv, name: str): int:
-    repeat v.globals.len() in i:
-        if str.Equals(v.globals.get(i).name, name):
+    repeat v.globals.Len() in i:
+        if str.Equals(v.globals.Get(i).name, name):
             ret i
         end
     end
-    ret 0 - 1
+    ret -1
 end
 
 func global_find_in(v &: Lv, pkg: str, name: str): int:
-    repeat v.globals.len() in i:
-        gv := v.globals.get(i)
+    repeat v.globals.Len() in i:
+        gv := v.globals.Get(i)
         if not str.Equals(gv.name, name):
             continue
         end
@@ -201,5 +252,5 @@ func global_find_in(v &: Lv, pkg: str, name: str): int:
         end
         ret i
     end
-    ret 0 - 1
+    ret -1
 end

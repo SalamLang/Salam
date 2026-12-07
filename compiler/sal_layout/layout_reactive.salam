@@ -1,0 +1,762 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package layout
+
+import str
+
+include co "../sal_core.salam"
+include tok "../token.salam"
+include at "../ast.salam"
+
+const LN_RX_BITS := 31
+
+k_ln_rx_readonly := [
+    "len", "get", "has", "size", "cap", "is_empty", "first", "last", "iter", "contains", "index_of",
+    "count_of", "copy", "deep_copy", "find", "starts_with", "ends_with", "includes", "substr",
+    "split", "trim", "to_int", "ToInt", "to_float", "ToFloat", "char_count", "char_at",
+    "char_substr", "char_find", "concat", "lower", "upper", "bytes", "to_str", "ToStr", "طول",
+    "بگیر", "دارد", "اندازه", "ظرفیت", "پیمایش", "زیررشته", "بیاب", "بشکاف", "پیراست", "به صحیح",
+    "به اعشار", "شمارنویسه", "نویسه شماره", "زیررشته نویسه", "بیاب نویسه", "شروع با", "ختم با",
+    "دربردارد", "رونوشت", "رونوشت عمیق", "پیوست", "Len", "Get", "Has", "Size", "Cap", "IsEmpty",
+    "First", "Last", "Iter", "Contains", "IndexOf", "CountOf", "Copy", "DeepCopy", "Find",
+    "StartsWith", "EndsWith", "Includes", "Substr", "Split", "Trim", "CharCount", "CharAt",
+    "CharSubstr", "CharFind", "Concat", "Lower", "Upper", "Bytes", "کوچک", "بزرگ", "به رشته",
+    "تکرار", "بایت ها", "Repeat", "دریافت", "دریافت با پیش فرض", "خالی است", "اول", "اولین", "آخر",
+    "آخرین", "نمایه کلید", "شمارش", "GetOr", "get_or"
+]
+
+mut g_ln_rx_vars := Vector {} as Vector<int>
+mut g_ln_rx_wvars := Vector {} as Vector<int>
+
+struct LnReact:
+    pub states: Vector<str> = Vector {}
+    pub ids: Vector<str> = Vector {}
+    pub fnames: Vector<str> = Vector {}
+    pub fnodes: Vector<int> = Vector {}
+    pub fvisit: Vector<str> = Vector {}
+    pub site_comp: Vector<int> = Vector {}
+    pub dep_site: Vector<int> = Vector {}
+    pub dep_id: Vector<int> = Vector {}
+    pub st_comps: Vector<int> = Vector {}
+    pub tmpl: Vector<int> = Vector {}
+    pub st_vars: Vector<int> = Vector {}
+    pub vs_site: Vector<int> = Vector {}
+    pub vs_comp: Vector<int> = Vector {}
+    pub vs_mask: Vector<int> = Vector {}
+    pub unc: Vector<int> = Vector {}
+    pub memo_gi: Vector<int> = Vector {}
+    pub memo_comp: Vector<int> = Vector {}
+    pub memo_slot: Vector<int> = Vector {}
+    pub memo_mask: Vector<int> = Vector {}
+end
+
+func ln_rx_free(r &: LnReact):
+    r.states.Free()
+    r.ids.Free()
+    r.fnames.Free()
+    r.fnodes.Free()
+    r.fvisit.Free()
+    r.site_comp.Free()
+    r.dep_site.Free()
+    r.dep_id.Free()
+    r.st_comps.Free()
+    r.tmpl.Free()
+    r.st_vars.Free()
+    r.vs_site.Free()
+    r.vs_comp.Free()
+    r.vs_mask.Free()
+    r.unc.Free()
+    r.memo_gi.Free()
+    r.memo_comp.Free()
+    r.memo_slot.Free()
+    r.memo_mask.Free()
+end
+
+func ln_rx_ro_name(name: str): bool:
+    each m in k_ln_rx_readonly:
+        if str.Equals(m, name):
+            ret true
+        end
+    end
+    ret false
+end
+
+func ln_rx_has(v: Vector<str>, name: str): bool:
+    each s in v:
+        if str.Equals(s, name):
+            ret true
+        end
+    end
+    ret false
+end
+
+func ln_rx_init(r &: LnReact, a &: at.Ast, prog: int):
+    repeat at.ChildCount(a, prog) in i:
+        did := at.Child(a, prog, i)
+        d := at.Get(a, did)
+        if d.kind == at.AST_VAR_DECL and d.is_mut and str.Len(d.name) > 0:
+            r.states.Push(d.name)
+        else d.kind == at.AST_FUNC_DEF and str.Len(d.name) > 0:
+            r.fnames.Push(d.name)
+            r.fnodes.Push(did)
+        end
+    end
+end
+
+func ln_rx_id(r &: LnReact, name: str): int:
+    repeat r.ids.Len() in i:
+        if str.Equals(r.ids.Get(i), name):
+            ret i
+        end
+    end
+    r.ids.Push(name)
+    ret r.ids.Len() - 1
+end
+
+func ln_rx_add(out &: Vector<int>, id: int):
+    each x in out:
+        if x == id:
+            ret
+        end
+    end
+    out.Push(id)
+end
+
+func ln_rx_scan(r &: LnReact, a &: at.Ast, nid: int, out &: Vector<int>):
+    if nid == 0:
+        ret
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_LAMBDA:
+        ret
+    end
+    if n.kind == at.AST_IDENTIFIER:
+        // Align reactive dependency tracking with web/native state naming conventions.
+        // Keyed-each/lifecycle contract (source-level): ln_rx_* tracks invalidation dependencies for reactive scopes/sites only.
+        // - It does not model per-row mount/update/unmount/cleanup hooks, keyed row identity transitions, or handler rebinding lifecycles.
+        // - State reads inside keyed bodies invalidate the owning scope/site; fine-grained row-level dependency isolation requires runtime/toolchain support.
+        // TODO(runtime/toolchain): model keyed-each identity, row move/reuse, and mount/update/unmount/cleanup hook scheduling consistently for webstate and native.
+        // Cross-target parity: webstate reconciliation and native keyed scopes must converge on key stability, update ordering, and cleanup guarantees.
+        if ln_rx_has(r.states, n.name):
+            ln_rx_add(out, ln_rx_id(r, n.name))
+        else str.StartsWith(n.name, "__salam_st_"):
+            vgi := str.Substr(n.name, 11, str.Len(n.name) - 11).ToInt()
+            if vgi >= 0:
+                ln_rx_add(g_ln_rx_vars, vgi)
+            end
+        end
+        ret
+    end
+    if n.kind == at.AST_CALL and n.a != 0 and at.KindOf(a, n.a) == at.AST_IDENTIFIER:
+        fname := at.Get(a, n.a).name
+        repeat r.fnames.Len() in fi:
+            if str.Equals(r.fnames.Get(fi), fname) and not ln_rx_has(r.fvisit, fname):
+                r.fvisit.Push(fname)
+                ln_rx_scan(r, a, at.Get(a, r.fnodes.Get(fi)).a, out)
+                _p := r.fvisit.Pop()
+            end
+        end
+    end
+    if n.kind == at.AST_MEMBER or n.kind == at.AST_INDEX or n.kind == at.AST_SLICE:
+        ln_rx_scan(r, a, n.a, out)
+        ln_rx_scan(r, a, n.b, out)
+        ln_rx_scan(r, a, n.c, out)
+        ret
+    end
+    ln_rx_scan(r, a, n.a, out)
+    ln_rx_scan(r, a, n.b, out)
+    ln_rx_scan(r, a, n.c, out)
+    ln_rx_scan(r, a, n.d, out)
+    repeat n.list.Len() in i:
+        ln_rx_scan(r, a, n.list.Get(i), out)
+    end
+end
+
+func ln_rx_markers(r &: LnReact, lw &: LoLower, a &: at.Ast, v: str, out &: Vector<int>):
+    stx := char_from_code(2)
+    mut p := 0
+    until true:
+        q := str.IndexFrom(v, stx, p)
+        if q < 0:
+            break
+        end
+        mut tag := ""
+        mut num := 0
+        after := lo_marker_at(v, q, tag, num)
+        if after < 0:
+            p = q + 1
+            continue
+        end
+        if num >= 0 and num < lw.slots.Len():
+            ln_rx_scan(r, a, lw.slots.Get(num).expr, out)
+        end
+        p = after
+    end
+end
+
+func ln_rx_own(r &: LnReact, lw &: LoLower, a &: at.Ast, el: int, out &: Vector<int>):
+    repeat at.ChildCount(a, el) in i:
+        cid := at.Child(a, el, i)
+        if at.KindOf(a, cid) == at.AST_LAYOUT_ATTR:
+            ln_rx_markers(r, lw, a, val_str(a, at.Get(a, cid).a), out)
+        end
+    end
+end
+
+func ln_rx_is_comp(a &: at.Ast, nid: int): bool:
+    n := at.Get(a, nid)
+    ret n.kind == at.AST_IF and n.synthetic and str.Equals(n.name, "__salam_component")
+end
+
+func ln_rx_cond(r &: LnReact, lw &: LoLower, a &: at.Ast, nid: int, out &: Vector<int>):
+    n := at.Get(a, nid)
+    ln_rx_markers(r, lw, a, val_str(a, n.a), out)
+    if n.c != 0 and at.KindOf(a, n.c) == at.AST_IF:
+        ln_rx_cond(r, lw, a, n.c, out)
+    end
+end
+
+func ln_rx_tree_if(r &: LnReact, lw &: LoLower, a &: at.Ast, nid: int, out &: Vector<int>):
+    n := at.Get(a, nid)
+    ln_rx_markers(r, lw, a, val_str(a, n.a), out)
+    ln_rx_tree(r, lw, a, n.b, out)
+    if n.c != 0:
+        if at.KindOf(a, n.c) == at.AST_IF:
+            ln_rx_tree_if(r, lw, a, n.c, out)
+        else:
+            ln_rx_tree(r, lw, a, n.c, out)
+        end
+    end
+end
+
+func ln_rx_tree(r &: LnReact, lw &: LoLower, a &: at.Ast, container: int, out &: Vector<int>):
+    if container == 0:
+        ret
+    end
+    repeat at.ChildCount(a, container) in i:
+        cid := at.Child(a, container, i)
+        k := at.KindOf(a, cid)
+        if k == at.AST_LAYOUT_ATTR:
+            ln_rx_markers(r, lw, a, val_str(a, at.Get(a, cid).a), out)
+        else k == at.AST_LAYOUT_ELEMENT:
+            ln_rx_tree(r, lw, a, cid, out)
+        else k == at.AST_IF:
+            if not ln_rx_is_comp(a, cid):
+                ln_rx_tree_if(r, lw, a, cid, out)
+            end
+        else k == at.AST_EACH:
+            ln_rx_markers(r, lw, a, val_str(a, at.Get(a, cid).a), out)
+            ln_rx_tree(r, lw, a, at.Get(a, cid).b, out)
+        else k == at.AST_VAR_DECL:
+            ln_rx_scan(r, a, at.Get(a, cid).a, out)
+        end
+    end
+end
+
+func ln_rx_site(r &: LnReact, comp: int, deps: Vector<int>): int:
+    id := r.site_comp.Len()
+    r.site_comp.Push(comp)
+    each d in deps:
+        r.dep_site.Push(id)
+        r.dep_id.Push(d)
+    end
+    ret id
+end
+
+func ln_rx_state_vars(r &: LnReact):
+    r.st_vars.Clear()
+    repeat g_lo_st_comp.Len() in gi:
+        if ln_rx_comp_has_state(
+            r, g_lo_st_comp.Get(gi)
+        ) and (gi >= g_lo_st_kind.Len() or g_lo_st_kind.Get(gi) == LI_STATE):
+            r.st_vars.Push(gi)
+        end
+    end
+end
+
+func ln_rx_var_bit(gi: int): int:
+    mut idx := 0
+    repeat gi in j:
+        if g_lo_st_comp.Get(j) == g_lo_st_comp.Get(gi) and
+            (j >= g_lo_st_kind.Len() or g_lo_st_kind.Get(j) == LI_STATE or
+                g_lo_st_kind.Get(j) == LI_MEMO):
+            idx++
+        end
+    end
+    ret 1 << (idx % 62)
+end
+
+func ln_rx_vs_add(r &: LnReact, site: int, comp: int, mask: int):
+    repeat r.vs_site.Len() in i:
+        if r.vs_site.Get(i) == site and r.vs_comp.Get(i) == comp:
+            r.vs_mask.Set(i, r.vs_mask.Get(i) | mask)
+            ret
+        end
+    end
+    r.vs_site.Push(site)
+    r.vs_comp.Push(comp)
+    r.vs_mask.Push(mask)
+end
+
+func ln_rx_vars_split(vars: Vector<int>): bool:
+    each gi in vars:
+        if gi < g_lo_st_kind.Len() and g_lo_st_kind.Get(gi) == LI_RENDER:
+            ret true
+        end
+    end
+    ret false
+end
+
+func ln_rx_site_vars(r &: LnReact, site: int, vars: Vector<int>):
+    each gi in vars:
+        if gi >= g_lo_st_comp.Len():
+            continue
+        end
+        k := gi < g_lo_st_kind.Len() ? g_lo_st_kind.Get(gi) : LI_STATE
+        if k == LI_STATE or k == LI_MEMO:
+            ln_rx_vs_add(r, site, g_lo_st_comp.Get(gi), ln_rx_var_bit(gi))
+        else k == LI_RENDER:
+            ln_rx_vs_add(r, site, g_lo_st_comp.Get(gi), -1)
+        end
+    end
+end
+
+func ln_rx_site_ids(r &: LnReact, site: int, deps: Vector<int>):
+    each d in deps:
+        r.dep_site.Push(site)
+        r.dep_id.Push(d)
+    end
+end
+
+func ln_rx_unc_add(r &: LnReact, deps: Vector<int>, vars: Vector<int>):
+    if r.unc.Len() == 0:
+        ret
+    end
+    site := r.unc.Get(r.unc.Len() - 1)
+    ln_rx_site_ids(r, site, deps)
+    ln_rx_site_vars(r, site, vars)
+end
+
+func ln_rx_words(r &: LnReact): int:
+    w := (r.ids.Len() + LN_RX_BITS - 1) / LN_RX_BITS
+    ret w < 1 ? 1 : w
+end
+
+func ln_rx_word_name(w: int): str:
+    ret "__salam_touched_" + co.U64Toa(w as u64)
+end
+
+func ln_rx_mask(id: int): int:
+    ret 1 << (id % LN_RX_BITS)
+end
+
+func ln_rx_comp_has_state(r &: LnReact, ci: int): bool:
+    each c in r.st_comps:
+        if c == ci:
+            ret true
+        end
+    end
+    ret false
+end
+
+func ln_rx_root(a &: at.Ast, nid: int): int:
+    mut n := nid
+    until n != 0:
+        k := at.KindOf(a, n)
+        if k == at.AST_IDENTIFIER:
+            ret n
+        end
+        if k == at.AST_MEMBER or k == at.AST_INDEX or k == at.AST_SLICE:
+            n = at.Get(a, n).a
+            continue
+        end
+        ret 0
+    end
+    ret 0
+end
+
+func ln_rx_local(locals: Vector<str>, name: str): bool:
+    ret ln_rx_has(locals, name)
+end
+
+func ln_rx_note(
+    r &: LnReact,
+    a &: at.Ast,
+    target: int,
+    locals: Vector<str>,
+    ids &: Vector<int>,
+    comps &: Vector<int>
+):
+    root := ln_rx_root(a, target)
+    if root == 0:
+        ret
+    end
+    name := at.Get(a, root).name
+    if ln_rx_local(locals, name):
+        ret
+    end
+    if str.StartsWith(name, "__salam_st_"):
+        gi := str.Substr(name, 11, str.Len(name) - 11).ToInt()
+        if gi >= 0 and gi < g_lo_st_comp.Len() and
+            (gi >= g_lo_st_kind.Len() or g_lo_st_kind.Get(gi) == LI_STATE):
+            ln_rx_add(comps, g_lo_st_comp.Get(gi))
+            ln_rx_add(g_ln_rx_wvars, gi)
+        end
+        ret
+    end
+    repeat r.ids.Len() in i:
+        if str.Equals(r.ids.Get(i), name):
+            ln_rx_add(ids, i)
+        end
+    end
+end
+
+func ln_rx_ref_param(r &: LnReact, a &: at.Ast, fname: str, idx: int): int:
+    repeat r.fnames.Len() in fi:
+        if str.Equals(r.fnames.Get(fi), fname):
+            f := at.Get(a, r.fnodes.Get(fi))
+            mut pi := 0
+            repeat f.list.Len() in k:
+                pid := f.list.Get(k)
+                if at.KindOf(a, pid) == at.AST_PARAM:
+                    if pi == idx:
+                        ret at.Get(a, pid).is_ref ? 1 : 0
+                    end
+                    pi++
+                end
+            end
+            ret 0
+        end
+    end
+    ret -1
+end
+
+func ln_rx_writes(
+    r &: LnReact,
+    a &: at.Ast,
+    nid: int,
+    locals: Vector<str>,
+    ids &: Vector<int>,
+    comps &: Vector<int>
+):
+    if nid == 0:
+        ret
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_LAMBDA:
+        ret
+    end
+    if n.kind == at.AST_BLOCK:
+        mut bl := ln_rx_clone_locals(locals)
+        defer bl.Free()
+        each cid in n.list:
+            ln_rx_writes(r, a, cid, bl, ids, comps)
+            if at.KindOf(a, cid) == at.AST_VAR_DECL:
+                bl.Push(at.Get(a, cid).name)
+            end
+        end
+        ret
+    end
+    if n.kind == at.AST_IF:
+        ln_rx_writes(r, a, n.a, locals, ids, comps)
+        if n.b != 0:
+            mut tb := ln_rx_clone_locals(locals)
+            defer tb.Free()
+            ln_rx_writes(r, a, n.b, tb, ids, comps)
+        end
+        if n.c != 0:
+            mut eb := ln_rx_clone_locals(locals)
+            defer eb.Free()
+            ln_rx_writes(r, a, n.c, eb, ids, comps)
+        end
+        ret
+    end
+    if n.kind == at.AST_UNTIL or n.kind == at.AST_REPEAT:
+        ln_rx_writes(r, a, n.a, locals, ids, comps)
+        ln_rx_writes(r, a, n.c, locals, ids, comps)
+        ln_rx_writes(r, a, n.d, locals, ids, comps)
+        mut lb := ln_rx_clone_locals(locals)
+        defer lb.Free()
+        if n.kind == at.AST_REPEAT and str.Len(n.name) > 0:
+            lb.Push(n.name)
+        end
+        ln_rx_writes(r, a, n.b, lb, ids, comps)
+        ret
+    end
+    if n.kind == at.AST_EACH:
+        ln_rx_writes(r, a, n.a, locals, ids, comps)
+        mut eb := ln_rx_clone_locals(locals)
+        defer eb.Free()
+        if str.Len(n.name) > 0:
+            eb.Push(n.name)
+        end
+        if n.c != 0 and at.KindOf(a, n.c) == at.AST_IDENTIFIER:
+            eb.Push(at.Get(a, n.c).name)
+        end
+        ln_rx_writes(r, a, n.b, eb, ids, comps)
+        ret
+    end
+    if n.kind == at.AST_ASSIGN or n.kind == at.AST_INCDEC:
+        ln_rx_note(r, a, n.a, locals, ids, comps)
+    end
+    if n.kind == at.AST_CALL and n.a != 0:
+        callee := at.Get(a, n.a)
+        if callee.kind == at.AST_MEMBER:
+            mut ro := false
+            each m in k_ln_rx_readonly:
+                if str.Equals(m, callee.name):
+                    ro = true
+                end
+            end
+            if not ro:
+                ln_rx_note(r, a, callee.a, locals, ids, comps)
+            end
+        else callee.kind == at.AST_IDENTIFIER:
+            fname := callee.name
+            repeat r.fnames.Len() in fi:
+                if str.Equals(r.fnames.Get(fi), fname) and not ln_rx_has(r.fvisit, fname):
+                    r.fvisit.Push(fname)
+                    mut fl := Vector {} as Vector<str>
+                    defer fl.Free()
+                    ln_rx_params(a, r.fnodes.Get(fi), fl)
+                    ln_rx_writes(r, a, at.Get(a, r.fnodes.Get(fi)).a, fl, ids, comps)
+                    _pw := r.fvisit.Pop()
+                end
+            end
+        end
+        repeat n.list.Len() in i:
+            arg := n.list.Get(i)
+            if ln_rx_root(a, arg) == 0:
+                continue
+            end
+            mut refp := -1
+            if callee.kind == at.AST_IDENTIFIER:
+                refp = ln_rx_ref_param(r, a, callee.name, i)
+                if refp < 0:
+                    refp = li_ref_param(a, callee.name, i)
+                end
+                if refp < 0:
+                    refp = 1
+                end
+            else callee.kind == at.AST_LAMBDA:
+                refp = 0
+            end
+            if refp != 0 and not (callee.kind == at.AST_MEMBER and ln_rx_ro_name(callee.name)):
+                ln_rx_note(r, a, arg, locals, ids, comps)
+            end
+        end
+    end
+    ln_rx_writes(r, a, n.a, locals, ids, comps)
+    ln_rx_writes(r, a, n.b, locals, ids, comps)
+    ln_rx_writes(r, a, n.c, locals, ids, comps)
+    ln_rx_writes(r, a, n.d, locals, ids, comps)
+    repeat n.list.Len() in j:
+        ln_rx_writes(r, a, n.list.Get(j), locals, ids, comps)
+    end
+end
+
+func ln_rx_clone_locals(v: Vector<str>): Vector<str>:
+    mut out := Vector {} as Vector<str>
+    each s in v:
+        out.Push(s)
+    end
+    ret out
+end
+
+func ln_rx_one(a &: at.Ast, from: int): int:
+    n := at.NewNode(a, at.AST_LITERAL)
+    copy_span(a, n, from)
+    at.SetOp(a, n, tok.TK_INT)
+    at.SetName(a, n, "1")
+    at.SetTokenValue(a, n, tok.ValueInt(1 as u64))
+    ret n
+end
+
+func ln_rx_fix_incdec(a &: at.Ast, stmt: int):
+    s := at.Get(a, stmt)
+    if s.kind != at.AST_EXPR_STMT or s.a == 0 or at.KindOf(a, s.a) != at.AST_INCDEC:
+        ret
+    end
+    e := at.Get(a, s.a)
+    root := ln_rx_root(a, e.a)
+    if root == 0 or at.KindOf(a, e.a) != at.AST_INDEX or not str.StartsWith(
+        at.Get(a, root).name, "__salam_st_"
+    ):
+        ret
+    end
+    mut m := at.Get(a, s.a)
+    m.kind = at.AST_ASSIGN
+    m.op = e.op == tok.TK_PLUS_PLUS ? tok.TK_PLUS_EQ : tok.TK_MINUS_EQ
+    m.b = ln_rx_one(a, s.a)
+    m.is_prefix = false
+    at.Put(a, stmt, m)
+end
+
+func ln_rx_block(r &: LnReact, a &: at.Ast, blk: int, locals0: Vector<str>):
+    mut locals := ln_rx_clone_locals(locals0)
+    defer locals.Free()
+    b := at.Get(a, blk)
+    mut items := Vector {} as Vector<int>
+    mut changed := false
+    repeat b.list.Len() in i:
+        sid := b.list.Get(i)
+        ln_rx_fix_incdec(a, sid)
+        s := at.Get(a, sid)
+        if s.kind == at.AST_BLOCK:
+            ln_rx_visit(r, a, sid, locals)
+            items.Push(sid)
+            continue
+        end
+        mut ids := Vector {} as Vector<int>
+        mut comps := Vector {} as Vector<int>
+        g_ln_rx_wvars.Clear()
+        ln_rx_writes(r, a, sid, locals, ids, comps)
+        each id in ids:
+            if id < r.tmpl.Len():
+                items.Push(at.Clone(a, r.tmpl.Get(id)))
+                changed = true
+            end
+        end
+        each wg in g_ln_rx_wvars:
+            repeat r.st_vars.Len() in k:
+                if r.st_vars.Get(k) == wg and r.ids.Len() + k < r.tmpl.Len():
+                    items.Push(at.Clone(a, r.tmpl.Get(r.ids.Len() + k)))
+                    changed = true
+                end
+            end
+        end
+        ids.Free()
+        comps.Free()
+        items.Push(sid)
+        if s.kind == at.AST_VAR_DECL and str.Len(s.name) > 0:
+            locals.Push(s.name)
+        end
+        ln_rx_visit(r, a, sid, locals)
+    end
+    if changed:
+        mut bn := at.Get(a, blk)
+        mut old := bn.list
+        bn.list = items
+        at.Put(a, blk, bn)
+        old.Free()
+    else:
+        items.Free()
+    end
+end
+
+func ln_rx_params(a &: at.Ast, nid: int, locals &: Vector<str>):
+    n := at.Get(a, nid)
+    repeat n.list.Len() in i:
+        pid := n.list.Get(i)
+        if at.KindOf(a, pid) == at.AST_PARAM:
+            locals.Push(at.Get(a, pid).name)
+        end
+    end
+end
+
+func ln_rx_visit(r &: LnReact, a &: at.Ast, nid: int, locals0: Vector<str>):
+    if nid == 0:
+        ret
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_BLOCK:
+        ln_rx_block(r, a, nid, locals0)
+        ret
+    end
+    if n.kind == at.AST_LAMBDA:
+        mut locals := ln_rx_clone_locals(locals0)
+        defer locals.Free()
+        ln_rx_params(a, nid, locals)
+        ln_rx_visit(r, a, n.a, locals)
+        ret
+    end
+    if n.kind == at.AST_EACH or n.kind == at.AST_REPEAT:
+        mut locals2 := ln_rx_clone_locals(locals0)
+        defer locals2.Free()
+        if str.Len(n.name) > 0:
+            locals2.Push(n.name)
+        end
+        if n.kind == at.AST_EACH and n.c != 0 and at.KindOf(a, n.c) == at.AST_IDENTIFIER:
+            locals2.Push(at.Get(a, n.c).name)
+        end
+        ln_rx_visit(r, a, n.a, locals0)
+        ln_rx_visit(r, a, n.b, locals2)
+        if n.kind == at.AST_REPEAT:
+            ln_rx_visit(r, a, n.c, locals0)
+            ln_rx_visit(r, a, n.d, locals0)
+        end
+        ret
+    end
+    ln_rx_visit(r, a, n.a, locals0)
+    ln_rx_visit(r, a, n.b, locals0)
+    ln_rx_visit(r, a, n.c, locals0)
+    ln_rx_visit(r, a, n.d, locals0)
+    repeat n.list.Len() in i:
+        ln_rx_visit(r, a, n.list.Get(i), locals0)
+    end
+end
+
+func ln_rx_func(r &: LnReact, a &: at.Ast, fid: int):
+    f := at.Get(a, fid)
+    if f.a == 0:
+        ret
+    end
+    mut locals := Vector {} as Vector<str>
+    defer locals.Free()
+    ln_rx_params(a, fid, locals)
+    ln_rx_visit(r, a, f.a, locals)
+end
+
+func ln_rx_mark_program(r &: LnReact, a &: at.Ast, prog: int):
+    repeat at.ChildCount(a, prog) in i:
+        did := at.Child(a, prog, i)
+        k := at.KindOf(a, did)
+        if k == at.AST_FUNC_DEF:
+            ln_rx_func(r, a, did)
+        else k == at.AST_STRUCT_DEF:
+            repeat at.ChildCount(a, did) in j:
+                mid := at.Child(a, did, j)
+                if at.KindOf(a, mid) == at.AST_FUNC_DEF:
+                    ln_rx_func(r, a, mid)
+                end
+            end
+        end
+    end
+end
+
+func ln_rx_fix_types(a &: at.Ast, nid: int):
+    if nid == 0:
+        ret
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_TYPE and str.StartsWith(n.name, "__salam_type_"):
+        gi := str.Substr(n.name, 13, str.Len(n.name) - 13).ToInt()
+        if gi >= 0 and gi < g_lo_st_type.Len() and g_lo_st_type.Get(gi) != 0:
+            cp := at.Clone(a, g_lo_st_type.Get(gi))
+            at.Put(a, nid, at.Get(a, cp))
+            mut cn := at.Get(a, cp)
+            cn.list = Vector {} as Vector<int>
+            cn.ext = 0
+            at.Put(a, cp, cn)
+        end
+        ret
+    end
+    ln_rx_fix_types(a, n.ty)
+    ln_rx_fix_types(a, n.a)
+    ln_rx_fix_types(a, n.b)
+    ln_rx_fix_types(a, n.c)
+    repeat n.list.Len() in i:
+        ln_rx_fix_types(a, n.list.Get(i))
+    end
+end

@@ -1,6 +1,7 @@
 package driver
 
 import os
+import mem
 import str
 import time
 
@@ -13,6 +14,7 @@ include lb "../llvm_bridge.salam"
 include ng "../nativegen/nativegen.salam"
 include nl "../nativelink/nativelink.salam"
 include at "../ast.salam"
+include sm "../semantic/semantic.salam"
 include pth "../sal_path.salam"
 
 mut g_win_res := nl.WinRes {}
@@ -30,28 +32,55 @@ func native_target_os(triple: str, err &: str): int:
             host = ng.NG_OS_MACOS
         end
         if not SALAM_OS_LINUX and not SALAM_OS_WINDOWS and not SALAM_OS_MAC:
-            host = 0 - 1
+            host = -1
         end
         if host < 0:
-            err = i18.Tr("the native backend generates x86-64 code for Linux and Windows; use --backend=llvm or --backend=c on this host")
+            err = i18.Tr(
+                "the native backend generates x86-64 code for Linux and Windows; use --backend=llvm or --backend=c on this host"
+            )
         end
         ret host
     end
-    if native_target_arch(triple) < 0:
-        err = co.Format1(i18.Tr("the native backend does not generate code for '%s'; use --backend=llvm for this target"), co.ArgStr(triple))
-        ret 0 - 1
+    if native_none_target(triple):
+        ret ng.NG_OS_LINUX
     end
-    if str.Contains(triple, "windows") or str.Contains(triple, "mingw") or str.Contains(triple, "win32"):
+    if native_target_arch(triple) < 0:
+        err = co.Format1(
+            i18.Tr(
+                "the native backend does not generate code for '%s'; use --backend=llvm for this target"
+            ),
+            co.ArgStr(triple)
+        )
+        ret -1
+    end
+    if native_is_uefi(triple):
+        ret native_uefi_os(triple, err)
+    end
+    if str.Contains(
+        triple, "windows"
+    ) or str.Contains(triple, "mingw") or str.Contains(triple, "win32"):
         ret ng.NG_OS_WINDOWS
     end
-    if str.Contains(triple, "linux"):
+    if str.Contains(triple, "linux") or is_freebsd(triple) or is_openbsd(triple) or is_netbsd(triple):
         ret ng.NG_OS_LINUX
     end
     if is_apple(triple):
         ret ng.NG_OS_MACOS
     end
-    err = co.Format1(i18.Tr("the native backend supports Linux and Windows targets, not '%s'"), co.ArgStr(triple))
-    ret 0 - 1
+    err = co.Format1(
+        i18.Tr("the native backend supports Linux and Windows targets, not '%s'"),
+        co.ArgStr(triple)
+    )
+    ret -1
+end
+
+func native_none_target(triple: str): bool:
+    if not target_is_freestanding(triple) or not str.Contains(triple, "-none"):
+        ret false
+    end
+    ta := tri_arch(triple)
+    ret str.Equals(ta, "x86_64") or str.Equals(ta, "i686") or str.Equals(ta, "aarch64") or
+        str.Equals(ta, "riscv64") or str.Equals(ta, "riscv32")
 end
 
 func native_target_arch(triple: str): int:
@@ -71,21 +100,107 @@ func native_target_arch(triple: str): int:
     if str.Equals(ta, "riscv64"):
         ret ng.NG_ARCH_RV64
     end
+    if str.Equals(ta, "riscv32"):
+        ret ng.NG_ARCH_RV32
+    end
     if str.Equals(ta, "x86_64"):
         ret ng.NG_ARCH_X64
     end
-    ret 0 - 1
+    ret -1
 end
 
-func native_by_default(): bool:
-    ret SALAM_OS_WINDOWS and SALAM_ARCH_ARM64
+func native_host(): bool:
+    ret (SALAM_OS_LINUX or SALAM_OS_WINDOWS or SALAM_OS_MAC) and
+        (SALAM_ARCH_X64 or SALAM_ARCH_ARM64)
+end
+
+func native_auto_target(triple: str): bool:
+    if str.Len(triple) == 0:
+        ret true
+    end
+    arch := native_target_arch(triple)
+    if arch < 0 or target_is_freestanding(triple) or str.Contains(
+        triple, "android"
+    ) or str.Contains(triple, "x32"):
+        ret false
+    end
+    if str.StartsWith(triple, "aarch64_be") or str.StartsWith(triple, "armv7eb"):
+        ret false
+    end
+    if arch == ng.NG_ARCH_ARM and not (str.StartsWith(triple, "armv7") and str.Contains(
+        triple, "eabihf"
+    )):
+        ret false
+    end
+    if is_apple(triple):
+        ret (str.Contains(triple, "macos") or str.Contains(
+            triple, "darwin"
+        )) and (arch == ng.NG_ARCH_X64 or arch == ng.NG_ARCH_A64)
+    end
+    if str.Contains(triple, "windows-gnu") or str.Contains(triple, "mingw"):
+        ret true
+    end
+    if is_freebsd(triple):
+        ret arch == ng.NG_ARCH_X64 or arch == ng.NG_ARCH_A64
+    end
+    if is_openbsd(triple):
+        ret arch == ng.NG_ARCH_X64 or arch == ng.NG_ARCH_A64
+    end
+    if is_netbsd(triple):
+        ret arch == ng.NG_ARCH_X64
+    end
+    ret str.Contains(triple, "linux-gnu") or str.Contains(triple, "linux-musl")
+end
+
+func native_auto_wanted(opt &: Dr): bool:
+    if not str.Equals(opt.backend, "auto") or not native_host():
+        ret false
+    end
+    if opt.cc_explicit or opt.emit_c or opt.asan or opt.lto:
+        ret false
+    end
+    if opt.llvm_opt_set or opt.llvm_verify or opt.llvm_native_cpu or opt.llvm_fp_contract:
+        ret false
+    end
+    if opt.emit_tokens_xml or opt.emit_ast_xml or opt.emit_symbol_xml:
+        ret false
+    end
+    if str.Len(opt.lib_kind) > 0 and (opt.exports.Len() > 0 or opt.link_objects.Len() > 0):
+        ret false
+    end
+    if entry_exported(opt):
+        ret false
+    end
+    if opt.ui_target == 1 and not opt.safe and lv.NativeAvailable():
+        ret false
+    end
+    if not native_auto_target(opt.llvm_target):
+        ret false
+    end
+    if opt.inputs.Len() > 1:
+        ret not opt.check_only and extra_inputs_included(opt)
+    end
+    ret true
+end
+
+func entry_exported(opt &: Dr): bool:
+    each spec in opt.exports:
+        if str.StartsWith(spec, "main:") or str.StartsWith(spec, "ریشه:"):
+            ret true
+        end
+    end
+    ret false
 end
 
 func native_linker(triple: str): str:
     mut cc := "cc"
     if str.Contains(triple, "windows") or str.Contains(triple, "mingw"):
         ta := tri_arch(triple)
-        cc = str.Equals(ta, "aarch64") ? "aarch64-w64-mingw32-clang" : (str.Equals(ta, "i686") ? "i686-w64-mingw32-gcc" : "x86_64-w64-mingw32-gcc")
+        cc = str.Equals(
+            ta, "aarch64"
+        ) ? "aarch64-w64-mingw32-clang" : (str.Equals(
+            ta, "i686"
+        ) ? "i686-w64-mingw32-gcc" : "x86_64-w64-mingw32-gcc")
     end
     if SALAM_OS_WINDOWS and not str.Equals(tri_arch(triple), "aarch64"):
         cc = "gcc"
@@ -94,22 +209,25 @@ func native_linker(triple: str): str:
 end
 
 func native_link_cmd(obj: str, exe: str, triple: str, o: lv.Options): str:
-    mut cmd := `"` + native_linker(triple) + `" "` + obj + `" -o "` + exe + `"`
-    each lp in o.lib_paths:
-        cmd += ` -L"` + lp + `"`
+    mut cmd := shell_arg(native_linker(triple)) + " " + shell_arg(obj) + " -o " + shell_arg(exe)
+    each eo in o.extra_objects:
+        cmd += " " + shell_arg(eo)
     end
-    repeat o.link_libs.len() in i:
-        spec := lib_spec(o.link_libs.get(i))
+    each lp in o.lib_paths:
+        cmd += " -L" + shell_arg(lp)
+    end
+    repeat o.link_libs.Len() in i:
+        spec := lib_spec(o.link_libs.Get(i))
         if str.Len(spec) == 0:
             continue
         end
         if str.StartsWith(spec, "-") or link_spec_is_path(spec):
-            cmd += ` "` + spec + `"`
+            cmd += " " + shell_arg(spec)
             continue
         end
         mut kind := ""
-        if i < o.link_kinds.len():
-            kind = o.link_kinds.get(i)
+        if i < o.link_kinds.Len():
+            kind = o.link_kinds.Get(i)
         end
         if str.Equals(kind, "framework"):
             continue
@@ -130,7 +248,11 @@ func tri_arch(triple: str): str:
     if str.StartsWith(triple, "x86_64") or str.StartsWith(triple, "amd64"):
         ret "x86_64"
     end
-    if str.StartsWith(triple, "i686") or str.StartsWith(triple, "i586") or str.StartsWith(triple, "i486") or str.StartsWith(triple, "i386"):
+    if str.StartsWith(
+        triple, "i686"
+    ) or str.StartsWith(
+        triple, "i586"
+    ) or str.StartsWith(triple, "i486") or str.StartsWith(triple, "i386"):
         ret "i686"
     end
     if str.StartsWith(triple, "aarch64") or str.StartsWith(triple, "arm64"):
@@ -142,6 +264,9 @@ func tri_arch(triple: str): str:
     if str.StartsWith(triple, "riscv64"):
         ret "riscv64"
     end
+    if str.StartsWith(triple, "riscv32"):
+        ret "riscv32"
+    end
     ret ""
 end
 
@@ -152,8 +277,22 @@ func musl_name(arch: str): str:
     ret arch + "-linux-musl"
 end
 
+func is_freebsd(triple: str): bool:
+    ret str.Contains(triple, "freebsd")
+end
+
+func is_netbsd(triple: str): bool:
+    ret str.Contains(triple, "netbsd")
+end
+
+func is_openbsd(triple: str): bool:
+    ret str.Contains(triple, "openbsd")
+end
+
 func is_apple(triple: str): bool:
-    ret str.Contains(triple, "apple") or str.Contains(triple, "darwin") or str.Contains(triple, "macos")
+    ret str.Contains(triple, "apple") or str.Contains(
+        triple, "darwin"
+    ) or str.Contains(triple, "macos")
 end
 
 func lib_spec(spec: str): str:
@@ -206,8 +345,10 @@ func musl_root(o: lv.Options, arch: str): str:
             found = base + "/" + nm
         end
     end
-    names.free()
-    if str.Len(found) == 0 and musl_host() and str.Equals(arch, glibc_host_arch()) and str.Len(musl_libdir("/usr")) > 0:
+    names.Free()
+    if str.Len(found) == 0 and musl_host() and str.Equals(
+        arch, glibc_host_arch()
+    ) and str.Len(musl_libdir("/usr")) > 0:
         found = "/usr"
     end
     ret found
@@ -262,16 +403,20 @@ func musl_can_dyn(dir: str): bool:
 end
 
 func musl_needs_dyn(o: lv.Options, dir: str): bool:
-    repeat o.link_libs.len() in i:
-        spec := lib_spec(o.link_libs.get(i))
-        if str.Len(spec) == 0 or str.Equals(spec, "m") or str.Equals(spec, "c") or str.Equals(spec, "pthread"):
+    repeat o.link_libs.Len() in i:
+        spec := lib_spec(o.link_libs.Get(i))
+        if str.Len(spec) == 0 or str.Equals(spec, "m") or str.Equals(spec, "c") or str.Equals(
+            spec, "pthread"
+        ):
             continue
         end
         mut kind := ""
-        if i < o.link_kinds.len():
-            kind = o.link_kinds.get(i)
+        if i < o.link_kinds.Len():
+            kind = o.link_kinds.Get(i)
         end
-        if str.Len(static_lib_path(spec, kind, o)) == 0 and str.Len(musl_shared_lib(spec, kind, o, dir)) > 0:
+        if str.Len(static_lib_path(spec, kind, o)) == 0 and str.Len(
+            musl_shared_lib(spec, kind, o, dir)
+        ) > 0:
             ret true
         end
     end
@@ -281,26 +426,55 @@ end
 func builtin_link_ok(triple: str, o: lv.Options, why &: str): bool:
     arch := tri_arch(triple)
     if not str.Contains(triple, "linux-musl") or str.Len(arch) == 0:
-        why = co.Format1(i18.Tr("the built-in linker does not handle target '%s'"), co.ArgStr(triple))
+        why = co.Format1(
+            i18.Tr("the built-in linker does not handle target '%s'"), co.ArgStr(triple)
+        )
         ret false
     end
     if str.Len(musl_libdir(musl_root(o, arch))) == 0:
-        why = i18.Tr("the built-in linker needs the musl sysroot (crt1.o, libc.a), and none was found")
+        why = i18.Tr(
+            "the built-in linker needs the musl sysroot (crt1.o, libc.a), and none was found"
+        )
         ret false
     end
-    repeat o.link_libs.len() in i:
-        spec := lib_spec(o.link_libs.get(i))
-        if str.Len(spec) == 0 or str.Equals(spec, "m") or str.Equals(spec, "c") or str.Equals(spec, "pthread"):
+    if o.static_pie:
+        if not (str.Equals(arch, "x86_64") or str.Equals(arch, "aarch64")):
+            why = co.Format1(
+                "--static-pie is supported for x86_64 and aarch64 musl targets only, not '%s'",
+                co.ArgStr(triple)
+            )
+            ret false
+        end
+        pdir := musl_libdir(musl_root(o, arch))
+        if not os.Exists(pdir + "/rcrt1.o"):
+            why = "--static-pie needs rcrt1.o in the musl sysroot, and none was found"
+            ret false
+        end
+        if musl_needs_dyn(o, pdir):
+            why = "--static-pie cannot link shared libraries; every library must be a static archive"
+            ret false
+        end
+    end
+    repeat o.link_libs.Len() in i:
+        spec := lib_spec(o.link_libs.Get(i))
+        if str.Len(spec) == 0 or str.Equals(spec, "m") or str.Equals(spec, "c") or str.Equals(
+            spec, "pthread"
+        ):
             continue
         end
         mut kind := ""
-        if i < o.link_kinds.len():
-            kind = o.link_kinds.get(i)
+        if i < o.link_kinds.Len():
+            kind = o.link_kinds.Get(i)
         end
         if str.Len(static_lib_path(spec, kind, o)) == 0:
             mdir := musl_libdir(musl_root(o, arch))
             if not musl_can_dyn(mdir) or str.Len(musl_shared_lib(spec, kind, o, mdir)) == 0:
-                why = co.Format1(i18.Tr("the built-in linker links statically, and no static archive was found for library '%s'"), co.ArgStr(spec))
+                why = co.Format1(
+                    i18.Tr(
+                        "the built-in linker links statically, and no static archive was found for library '%s'"
+                    ),
+                    co.ArgStr(spec)
+                )
                 ret false
             end
         end
@@ -316,7 +490,13 @@ func native_link_builtin(lgr: lg.Logger, obj: str, exe: str, o: lv.Options, trip
     if g_icf:
         nl.SetIcf(l)
     end
-    if dyn:
+    if o.protect:
+        l.strip = true
+    end
+    if o.static_pie:
+        nl.SetStaticPie(l)
+        nl.AddInput(l, dir + "/rcrt1.o")
+    else dyn:
         nl.SetDynamic(l, musl_ld_name(arch))
         nl.AddInput(l, dir + "/Scrt1.o")
     else:
@@ -324,14 +504,19 @@ func native_link_builtin(lgr: lg.Logger, obj: str, exe: str, o: lv.Options, trip
     end
     nl.AddInput(l, dir + "/crti.o")
     nl.AddInput(l, obj)
-    repeat o.link_libs.len() in i:
-        spec := lib_spec(o.link_libs.get(i))
-        if str.Len(spec) == 0 or str.Equals(spec, "m") or str.Equals(spec, "c") or str.Equals(spec, "pthread"):
+    each eo in o.extra_objects:
+        nl.AddInput(l, eo)
+    end
+    repeat o.link_libs.Len() in i:
+        spec := lib_spec(o.link_libs.Get(i))
+        if str.Len(spec) == 0 or str.Equals(spec, "m") or str.Equals(spec, "c") or str.Equals(
+            spec, "pthread"
+        ):
             continue
         end
         mut kind := ""
-        if i < o.link_kinds.len():
-            kind = o.link_kinds.get(i)
+        if i < o.link_kinds.Len():
+            kind = o.link_kinds.Get(i)
         end
         mut lib := static_lib_path(spec, kind, o)
         if dyn and str.Len(lib) == 0:
@@ -363,7 +548,11 @@ func mac_sdk(): str:
     if str.Len(env) > 0 and os.Exists(env):
         ret env
     end
-    each c in ["/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk", "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk"]:
+    mem.Free(env as void*)
+    each c in [
+        "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk",
+        "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk"
+    ]:
         if os.Exists(c):
             ret c
         end
@@ -388,10 +577,10 @@ func mac_lib(o: lv.Options, spec0: str, kind: str): str:
     end
     mut dirs := Vector {} as Vector<str>
     each lp in o.lib_paths:
-        dirs.push(lp)
+        dirs.Push(lp)
     end
     if str.Len(sdk) > 0:
-        dirs.push(sdk + "/usr/lib")
+        dirs.Push(sdk + "/usr/lib")
     end
     each d in dirs:
         each ext in [".tbd", ".dylib", ".a"]:
@@ -405,7 +594,9 @@ func mac_lib(o: lv.Options, spec0: str, kind: str): str:
 end
 
 func mac_system_lib(spec: str): bool:
-    ret str.Len(spec) == 0 or str.Equals(spec, "m") or str.Equals(spec, "c") or str.Equals(spec, "pthread") or str.Equals(spec, "System") or str.Equals(spec, "dl")
+    ret str.Len(spec) == 0 or str.Equals(spec, "m") or str.Equals(spec, "c") or str.Equals(
+        spec, "pthread"
+    ) or str.Equals(spec, "System") or str.Equals(spec, "dl")
 end
 
 func mac_ver_of(s: str, at: int): i64:
@@ -428,14 +619,14 @@ func mac_ver_of(s: str, at: int): i64:
         k++
     end
     if not digits:
-        ret 0 - 1
+        ret -1
     end
     ret ((part[0] as i64) << (16 as i64)) | (((part[1] & 255) as i64) << (8 as i64)) | ((part[2] & 255) as i64)
 end
 
 func mac_version(triple: str): i64:
     t := str.Lower(triple)
-    mut v := 0 - 1 as i64
+    mut v := -1 as i64
     i := str.Find(t, "macos")
     if i >= 0:
         mut at := i + 5
@@ -467,7 +658,14 @@ end
 func mac_universal_build(opt &: Dr): int:
     lgr := lg.New(opt.log_level, resolve_color(opt.color))
     if opt.command == CMD_OBJ or str.Len(opt.lib_kind) > 0 or str.Equals(opt.backend, "c"):
-        lg.Log(lgr, lg.PH_DRIVER, lg.LOG_ERROR, i18.Tr("a universal macOS target builds executables with --backend=native or --backend=llvm; build objects and libraries once per architecture"))
+        lg.Log(
+            lgr,
+            lg.PH_DRIVER,
+            lg.LOG_ERROR,
+            i18.Tr(
+                "a universal macOS target builds executables with --backend=native or --backend=llvm; build objects and libraries once per architecture"
+            )
+        )
         ret 2
     end
     if str.Equals(opt.backend, "auto"):
@@ -487,7 +685,12 @@ func mac_universal_build(opt &: Dr): int:
     each arch in ["x86_64", "arm64"]:
         sdir := dir + "/" + arch
         if os.MkdirAll(sdir) != 0:
-            lg.Log(lgr, lg.PH_DRIVER, lg.LOG_ERROR, co.Format1(i18.Tr("cannot write '%s'"), co.ArgStr(sdir)))
+            lg.Log(
+                lgr,
+                lg.PH_DRIVER,
+                lg.LOG_ERROR,
+                co.Format1(i18.Tr("cannot write '%s'"), co.ArgStr(sdir))
+            )
             rc = 2
             break
         end
@@ -498,7 +701,7 @@ func mac_universal_build(opt &: Dr): int:
         if rc != 0:
             break
         end
-        slices.push(opt.output)
+        slices.Push(opt.output)
     end
     opt.llvm_target = full
     opt.output = out0
@@ -522,20 +725,24 @@ end
 func macho_link_ok(triple: str, o: lv.Options, why &: str): bool:
     arch := tri_arch(triple)
     if not is_apple(triple) or not (str.Equals(arch, "x86_64") or str.Equals(arch, "aarch64")):
-        why = co.Format1(i18.Tr("the built-in linker does not handle target '%s'"), co.ArgStr(triple))
+        why = co.Format1(
+            i18.Tr("the built-in linker does not handle target '%s'"), co.ArgStr(triple)
+        )
         ret false
     end
-    repeat o.link_libs.len() in i:
-        spec := lib_spec(o.link_libs.get(i))
+    repeat o.link_libs.Len() in i:
+        spec := lib_spec(o.link_libs.Get(i))
         if mac_system_lib(spec):
             continue
         end
         mut kind := ""
-        if i < o.link_kinds.len():
-            kind = o.link_kinds.get(i)
+        if i < o.link_kinds.Len():
+            kind = o.link_kinds.Get(i)
         end
         if str.Len(mac_lib(o, spec, kind)) == 0 and str.Len(mac_sdk()) > 0:
-            why = co.Format1(i18.Tr("the built-in linker could not find library '%s'"), co.ArgStr(spec))
+            why = co.Format1(
+                i18.Tr("the built-in linker could not find library '%s'"), co.ArgStr(spec)
+            )
             ret false
         end
     end
@@ -554,22 +761,30 @@ func native_link_macho_as(lgr: lg.Logger, obj: str, exe: str, o: lv.Options, ins
     if str.Len(install) > 0:
         nl.SetShared(l, install)
     end
+    if o.protect:
+        l.strip = true
+    end
     nl.SetMacosVersion(l, mac_version(o.target_triple))
     nl.AddInput(l, obj)
-    repeat o.link_libs.len() in i:
-        spec := lib_spec(o.link_libs.get(i))
+    each eo in o.extra_objects:
+        nl.AddInput(l, eo)
+    end
+    repeat o.link_libs.Len() in i:
+        spec := lib_spec(o.link_libs.Get(i))
         if mac_system_lib(spec):
             continue
         end
         mut kind := ""
-        if i < o.link_kinds.len():
-            kind = o.link_kinds.get(i)
+        if i < o.link_kinds.Len():
+            kind = o.link_kinds.Get(i)
         end
         path := mac_lib(o, spec, kind)
         if str.Len(path) > 0:
             nl.AddInput(l, path)
         else str.Equals(kind, "framework"):
-            nl.AddSystemDylib(l, "/System/Library/Frameworks/" + spec + ".framework/Versions/A/" + spec)
+            nl.AddSystemDylib(
+                l, "/System/Library/Frameworks/" + spec + ".framework/Versions/A/" + spec
+            )
         else:
             nl.AddSystemDylib(l, "/usr/lib/lib" + spec + ".dylib")
         end
@@ -614,17 +829,17 @@ func glibc_tuples(arch: str): Vector<str>:
     mut tuples := Vector {} as Vector<str>
     switch arch:
         "i686":
-            tuples.push("i386-linux-gnu")
-            tuples.push("i686-linux-gnu")
+            tuples.Push("i386-linux-gnu")
+            tuples.Push("i686-linux-gnu")
             break
         end
         "arm":
-            tuples.push("arm-linux-gnueabihf")
+            tuples.Push("arm-linux-gnueabihf")
             break
         end
     end
-    if tuples.len() == 0:
-        tuples.push(arch + "-linux-gnu")
+    if tuples.Len() == 0:
+        tuples.Push(arch + "-linux-gnu")
     end
     ret tuples
 end
@@ -634,7 +849,7 @@ func glibc_libgcc(o: lv.Options, arch: str): str:
     mut tuples := glibc_tuples(arch)
     mut sub := ""
     if str.Equals(arch, "i686") and str.Equals(glibc_host_arch(), "x86_64"):
-        tuples.push("x86_64-linux-gnu")
+        tuples.Push("x86_64-linux-gnu")
         sub = "/32"
     end
     mut best := ""
@@ -653,30 +868,30 @@ func glibc_libgcc(o: lv.Options, arch: str): str:
                     bestv = v
                 end
             end
-            vers.free()
+            vers.Free()
         end
     end
-    tuples.free()
+    tuples.Free()
     ret best
 end
 
 func glibc_dirs(o: lv.Options, arch: str): Vector<str>:
     mut d := Vector {} as Vector<str>
     each lp in o.lib_paths:
-        d.push(lp)
+        d.Push(lp)
     end
     sr := glibc_sysroot(o)
     tuples := glibc_tuples(arch)
     each t in tuples:
         each s in ["/usr/lib/" + t, "/lib/" + t, "/usr/" + t + "/lib"]:
-            d.push(sr + s)
+            d.Push(sr + s)
         end
     end
-    tuples.free()
+    tuples.Free()
     if str.Len(sr) > 0 or str.Equals(arch, glibc_host_arch()):
         each s2 in ["/usr/lib64", "/lib64", "/usr/local/lib", "/usr/lib", "/lib"]:
             if str.Len(sr) == 0 or not str.Equals(s2, "/usr/local/lib"):
-                d.push(sr + s2)
+                d.Push(sr + s2)
             end
         end
     end
@@ -712,11 +927,16 @@ end
 func glibc_link_ok(triple: str, o: lv.Options, why &: str): bool:
     arch := glibc_arch(triple)
     if str.Len(triple) == 0 and musl_host():
-        why = co.Format1(i18.Tr("the built-in linker does not handle target '%s'"), co.ArgStr(arch + "-linux-musl"))
+        why = co.Format1(
+            i18.Tr("the built-in linker does not handle target '%s'"),
+            co.ArgStr(arch + "-linux-musl")
+        )
         ret false
     end
     if (str.Len(triple) > 0 and not str.Contains(triple, "linux-gnu")) or str.Len(arch) == 0:
-        why = co.Format1(i18.Tr("the built-in linker does not handle target '%s'"), co.ArgStr(triple))
+        why = co.Format1(
+            i18.Tr("the built-in linker does not handle target '%s'"), co.ArgStr(triple)
+        )
         ret false
     end
     mut host_ok := true
@@ -724,31 +944,43 @@ func glibc_link_ok(triple: str, o: lv.Options, why &: str): bool:
         host_ok = false
     end
     if not host_ok:
-        why = co.Format1(i18.Tr("the built-in linker does not handle target '%s'"), co.ArgStr(triple))
+        why = co.Format1(
+            i18.Tr("the built-in linker does not handle target '%s'"), co.ArgStr(triple)
+        )
         ret false
     end
     dirs := glibc_dirs(o, arch)
-    if (str.Equals(arch, "i686") or str.Equals(arch, "arm")) and str.Len(glibc_libgcc(o, arch)) == 0:
-        why = co.Format1(i18.Tr("the built-in linker could not find the C library file '%s'"), co.ArgStr("libgcc.a"))
+    if (str.Equals(arch, "i686") or str.Equals(arch, "arm")) and str.Len(
+        glibc_libgcc(o, arch)
+    ) == 0:
+        why = co.Format1(
+            i18.Tr("the built-in linker could not find the C library file '%s'"),
+            co.ArgStr("libgcc.a")
+        )
         ret false
     end
     each need in ["Scrt1.o", "crti.o", "crtn.o", "libc.so"]:
         if str.Len(find_in(dirs, need)) == 0:
-            why = co.Format1(i18.Tr("the built-in linker could not find the C library file '%s'"), co.ArgStr(need))
+            why = co.Format1(
+                i18.Tr("the built-in linker could not find the C library file '%s'"),
+                co.ArgStr(need)
+            )
             ret false
         end
     end
-    repeat o.link_libs.len() in i:
-        spec := lib_spec(o.link_libs.get(i))
+    repeat o.link_libs.Len() in i:
+        spec := lib_spec(o.link_libs.Get(i))
         if str.Len(spec) == 0 or str.Equals(spec, "c"):
             continue
         end
         mut kind := ""
-        if i < o.link_kinds.len():
-            kind = o.link_kinds.get(i)
+        if i < o.link_kinds.Len():
+            kind = o.link_kinds.Get(i)
         end
         if str.Len(glibc_lib(dirs, spec, kind)) == 0:
-            why = co.Format1(i18.Tr("the built-in linker could not find library '%s'"), co.ArgStr(spec))
+            why = co.Format1(
+                i18.Tr("the built-in linker could not find library '%s'"), co.ArgStr(spec)
+            )
             ret false
         end
     end
@@ -761,19 +993,27 @@ func native_link_glibc(lgr: lg.Logger, obj: str, exe: str, o: lv.Options, triple
     if g_icf:
         nl.SetIcf(l)
     end
+    if o.protect:
+        l.strip = true
+    end
     nl.SetDynamic(l, "")
     nl.SetSysroot(l, glibc_sysroot(o))
     nl.AddInput(l, find_in(dirs, "Scrt1.o"))
     nl.AddInput(l, find_in(dirs, "crti.o"))
     nl.AddInput(l, obj)
-    repeat o.link_libs.len() in i:
-        spec := lib_spec(o.link_libs.get(i))
-        if str.Len(spec) == 0 or str.Equals(spec, "c") or str.Equals(spec, "m") or str.Equals(spec, "pthread"):
+    each eo in o.extra_objects:
+        nl.AddInput(l, eo)
+    end
+    repeat o.link_libs.Len() in i:
+        spec := lib_spec(o.link_libs.Get(i))
+        if str.Len(spec) == 0 or str.Equals(spec, "c") or str.Equals(spec, "m") or str.Equals(
+            spec, "pthread"
+        ):
             continue
         end
         mut kind := ""
-        if i < o.link_kinds.len():
-            kind = o.link_kinds.get(i)
+        if i < o.link_kinds.Len():
+            kind = o.link_kinds.Get(i)
         end
         nl.AddInput(l, glibc_lib(dirs, spec, kind))
     end
@@ -784,6 +1024,441 @@ func native_link_glibc(lgr: lg.Logger, obj: str, exe: str, o: lv.Options, triple
         nl.AddInput(l, gcc)
     end
     nl.AddInput(l, find_in(dirs, "crtn.o"))
+    if not nl.Link(l, exe):
+        lg.Log(lgr, lg.PH_DRIVER, lg.LOG_ERROR, nl.Error(l))
+        ret 1
+    end
+    lg.Log(lgr, lg.PH_DRIVER, lg.LOG_INFO, "built-in link: " + nl.Stats(l))
+    ret 0
+end
+
+func freebsd_has(root: str): bool:
+    ret str.Len(root) > 0 and os.Exists(root + "/lib/libc.so.7") and os.Exists(
+        root + "/usr/lib/Scrt1.o"
+    ) and os.Exists(root + "/usr/lib/crti.o")
+end
+
+func freebsd_root(o: lv.Options, arch: str): str:
+    if freebsd_has(o.sysroot):
+        ret o.sysroot
+    end
+    env := os.Env("SALAM_FREEBSD_SYSROOT")
+    if freebsd_has(env):
+        ret env
+    end
+    base := cache_root() + "/salam/sysroots"
+    names := os.ListDir(base)
+    mut found := ""
+    pre := arch + "-freebsd_"
+    each nm in names:
+        if str.StartsWith(nm, pre) and freebsd_has(base + "/" + nm):
+            found = base + "/" + nm
+        end
+    end
+    names.Free()
+    ret found
+end
+
+func freebsd_lib(root: str, spec: str, kind: str, o: lv.Options): str:
+    st := static_lib_path(spec, kind, o)
+    if str.Len(st) > 0:
+        ret st
+    end
+    if str.Contains(spec, ".so") and os.Exists(spec) and not str.Equals(kind, "static"):
+        ret spec
+    end
+    if str.Equals(kind, "static"):
+        a := root + "/usr/lib/lib" + spec + ".a"
+        ret os.Exists(a) ? a : ""
+    end
+    each cand in [
+        root + "/usr/lib/lib" + spec + ".so", root + "/lib/lib" + spec + ".so",
+        root + "/usr/lib/lib" + spec + ".a"
+    ]:
+        if os.Exists(cand):
+            ret cand
+        end
+    end
+    ret ""
+end
+
+func freebsd_link_ok(triple: str, o: lv.Options, why &: str): bool:
+    arch := tri_arch(triple)
+    root := freebsd_root(o, arch)
+    if str.Len(root) == 0:
+        why = i18.Tr(
+            "the built-in linker needs a FreeBSD sysroot (lib/libc.so.7, usr/lib/Scrt1.o); set SALAM_FREEBSD_SYSROOT to the unpacked base.txz"
+        )
+        ret false
+    end
+    repeat o.link_libs.Len() in i:
+        spec := lib_spec(o.link_libs.Get(i))
+        if str.Len(spec) == 0 or str.Equals(spec, "m") or str.Equals(spec, "c") or str.Equals(
+            spec, "pthread"
+        ):
+            continue
+        end
+        mut kind := ""
+        if i < o.link_kinds.Len():
+            kind = o.link_kinds.Get(i)
+        end
+        if str.Len(freebsd_lib(root, spec, kind, o)) == 0:
+            why = co.Format1(
+                i18.Tr("no FreeBSD library was found for '%s' in the sysroot"), co.ArgStr(spec)
+            )
+            ret false
+        end
+    end
+    ret true
+end
+
+func native_link_freebsd(lgr: lg.Logger, obj: str, exe: str, o: lv.Options, triple: str): int:
+    root := freebsd_root(o, tri_arch(triple))
+    usr := root + "/usr/lib"
+    mut l := nl.New()
+    if g_icf:
+        nl.SetIcf(l)
+    end
+    if o.protect:
+        l.strip = true
+    end
+    nl.SetDynamic(l, "/libexec/ld-elf.so.1")
+    nl.SetOsabi(l, 9)
+    nl.AddExport(l, "environ")
+    nl.AddExport(l, "__progname")
+    nl.SetSysroot(l, root)
+    nl.AddInput(l, usr + "/Scrt1.o")
+    nl.AddInput(l, usr + "/crti.o")
+    nl.AddInput(l, usr + "/crtbeginS.o")
+    nl.AddInput(l, obj)
+    each eo in o.extra_objects:
+        nl.AddInput(l, eo)
+    end
+    repeat o.link_libs.Len() in i:
+        spec := lib_spec(o.link_libs.Get(i))
+        if str.Len(spec) == 0 or str.Equals(spec, "c") or str.Equals(spec, "m") or str.Equals(
+            spec, "pthread"
+        ):
+            continue
+        end
+        mut kind := ""
+        if i < o.link_kinds.Len():
+            kind = o.link_kinds.Get(i)
+        end
+        nl.AddInput(l, freebsd_lib(root, spec, kind, o))
+    end
+    nl.AddInput(l, root + "/lib/libthr.so.3")
+    nl.AddInput(l, root + "/lib/libm.so.5")
+    nl.AddInput(l, root + "/lib/libc.so.7")
+    nl.AddInput(l, usr + "/libc_nonshared.a")
+    if os.Exists(usr + "/libgcc.a"):
+        nl.AddInput(l, usr + "/libgcc.a")
+    end
+    nl.AddInput(l, usr + "/crtendS.o")
+    nl.AddInput(l, usr + "/crtn.o")
+    if not nl.Link(l, exe):
+        lg.Log(lgr, lg.PH_DRIVER, lg.LOG_ERROR, nl.Error(l))
+        ret 1
+    end
+    lg.Log(lgr, lg.PH_DRIVER, lg.LOG_INFO, "built-in link: " + nl.Stats(l))
+    ret 0
+end
+
+func openbsd_lib(root: str, base: str): str:
+    dir := root + "/usr/lib"
+    names := os.ListDir(dir)
+    mut found := ""
+    pre := base + ".so."
+    each nm in names:
+        if str.StartsWith(nm, pre):
+            found = dir + "/" + nm
+        end
+    end
+    names.Free()
+    ret found
+end
+
+func openbsd_has(root: str): bool:
+    ret str.Len(root) > 0 and os.Exists(root + "/usr/lib/crt0.o") and os.Exists(
+        root + "/usr/libexec/ld.so"
+    ) and str.Len(openbsd_lib(root, "libc")) > 0
+end
+
+func openbsd_root(o: lv.Options, arch: str): str:
+    if openbsd_has(o.sysroot):
+        ret o.sysroot
+    end
+    env := os.Env("SALAM_OPENBSD_SYSROOT")
+    if openbsd_has(env):
+        ret env
+    end
+    base := cache_root() + "/salam/sysroots"
+    names := os.ListDir(base)
+    mut found := ""
+    pre := arch + "-openbsd_"
+    each nm in names:
+        if str.StartsWith(nm, pre) and openbsd_has(base + "/" + nm):
+            found = base + "/" + nm
+        end
+    end
+    names.Free()
+    ret found
+end
+
+func openbsd_ext_lib(root: str, spec: str, kind: str, o: lv.Options): str:
+    st := static_lib_path(spec, kind, o)
+    if str.Len(st) > 0:
+        ret st
+    end
+    if str.Contains(spec, ".so") and os.Exists(spec) and not str.Equals(kind, "static"):
+        ret spec
+    end
+    a := root + "/usr/lib/lib" + spec + ".a"
+    if str.Equals(kind, "static"):
+        ret os.Exists(a) ? a : ""
+    end
+    so := openbsd_lib(root, "lib" + spec)
+    if str.Len(so) > 0:
+        ret so
+    end
+    if os.Exists(a):
+        ret a
+    end
+    ret ""
+end
+
+func openbsd_link_ok(triple: str, o: lv.Options, why &: str): bool:
+    root := openbsd_root(o, tri_arch(triple))
+    if str.Len(root) == 0:
+        why = i18.Tr(
+            "the built-in linker needs an OpenBSD sysroot (usr/lib/crt0.o, usr/lib/libc.so.*, usr/libexec/ld.so); pass --sysroot or set SALAM_OPENBSD_SYSROOT to a directory holding them from base.tgz"
+        )
+        ret false
+    end
+    repeat o.link_libs.Len() in i:
+        spec := lib_spec(o.link_libs.Get(i))
+        if str.Len(spec) == 0 or str.Equals(spec, "m") or str.Equals(spec, "c") or str.Equals(
+            spec, "pthread"
+        ):
+            continue
+        end
+        mut kind := ""
+        if i < o.link_kinds.Len():
+            kind = o.link_kinds.Get(i)
+        end
+        if str.Len(openbsd_ext_lib(root, spec, kind, o)) == 0:
+            why = co.Format1(
+                i18.Tr("no OpenBSD library was found for '%s' in the sysroot"), co.ArgStr(spec)
+            )
+            ret false
+        end
+    end
+    ret true
+end
+
+func native_link_openbsd(lgr: lg.Logger, obj: str, exe: str, o: lv.Options, triple: str): int:
+    root := openbsd_root(o, tri_arch(triple))
+    usr := root + "/usr/lib"
+    mut l := nl.New()
+    if g_icf:
+        nl.SetIcf(l)
+    end
+    if o.protect:
+        l.strip = true
+    end
+    nl.SetDynamic(l, "/usr/libexec/ld.so")
+    nl.SetOsabi(l, 12)
+    nl.KeepCtors(l)
+    nl.SetRelroPad(l)
+    nl.AddNote(l, "OpenBSD", 1, 0 as i64)
+    nl.AddPhdr(l, 0x65a3dbe8 as i64)
+    nl.SetSysroot(l, root)
+    nl.AddInput(l, usr + "/crt0.o")
+    nl.AddInput(l, usr + "/crtbegin.o")
+    nl.AddInput(l, obj)
+    each eo in o.extra_objects:
+        nl.AddInput(l, eo)
+    end
+    repeat o.link_libs.Len() in i:
+        spec := lib_spec(o.link_libs.Get(i))
+        if str.Len(spec) == 0 or str.Equals(spec, "c") or str.Equals(spec, "m") or str.Equals(
+            spec, "pthread"
+        ):
+            continue
+        end
+        mut kind := ""
+        if i < o.link_kinds.Len():
+            kind = o.link_kinds.Get(i)
+        end
+        nl.AddInput(l, openbsd_ext_lib(root, spec, kind, o))
+    end
+    pth := openbsd_lib(root, "libpthread")
+    if str.Len(pth) > 0:
+        nl.AddInput(l, pth)
+    end
+    mlib := openbsd_lib(root, "libm")
+    if str.Len(mlib) > 0:
+        nl.AddInput(l, mlib)
+    end
+    nl.AddInput(l, openbsd_lib(root, "libc"))
+    if os.Exists(usr + "/libcompiler_rt.a"):
+        nl.AddInput(l, usr + "/libcompiler_rt.a")
+    end
+    nl.AddInput(l, usr + "/crtend.o")
+    if not nl.Link(l, exe):
+        lg.Log(lgr, lg.PH_DRIVER, lg.LOG_ERROR, nl.Error(l))
+        ret 1
+    end
+    lg.Log(lgr, lg.PH_DRIVER, lg.LOG_INFO, "built-in link: " + nl.Stats(l))
+    ret 0
+end
+
+func netbsd_lib(root: str, base: str): str:
+    dir := root + "/usr/lib"
+    names := os.ListDir(dir)
+    mut found := ""
+    pre := base + ".so."
+    each nm in names:
+        if str.StartsWith(nm, pre) and not str.Contains(str.Substr(nm, str.Len(pre), str.Len(nm) - str.Len(pre)), "."):
+            found = dir + "/" + nm
+        end
+    end
+    names.Free()
+    ret found
+end
+
+func netbsd_has(root: str): bool:
+    ret str.Len(root) > 0 and os.Exists(root + "/usr/lib/crt0.o") and os.Exists(
+        root + "/libexec/ld.elf_so"
+    ) and str.Len(netbsd_lib(root, "libc")) > 0
+end
+
+func netbsd_root(o: lv.Options, arch: str): str:
+    if netbsd_has(o.sysroot):
+        ret o.sysroot
+    end
+    env := os.Env("SALAM_NETBSD_SYSROOT")
+    if netbsd_has(env):
+        ret env
+    end
+    base := cache_root() + "/salam/sysroots"
+    names := os.ListDir(base)
+    mut found := ""
+    pre := arch + "-netbsd_"
+    each nm in names:
+        if str.StartsWith(nm, pre) and netbsd_has(base + "/" + nm):
+            found = base + "/" + nm
+        end
+    end
+    names.Free()
+    ret found
+end
+
+func netbsd_ext_lib(root: str, spec: str, kind: str, o: lv.Options): str:
+    st := static_lib_path(spec, kind, o)
+    if str.Len(st) > 0:
+        ret st
+    end
+    if str.Contains(spec, ".so") and os.Exists(spec) and not str.Equals(kind, "static"):
+        ret spec
+    end
+    a := root + "/usr/lib/lib" + spec + ".a"
+    if str.Equals(kind, "static"):
+        ret os.Exists(a) ? a : ""
+    end
+    so := netbsd_lib(root, "lib" + spec)
+    if str.Len(so) > 0:
+        ret so
+    end
+    if os.Exists(a):
+        ret a
+    end
+    ret ""
+end
+
+func netbsd_link_ok(triple: str, o: lv.Options, why &: str): bool:
+    root := netbsd_root(o, tri_arch(triple))
+    if str.Len(root) == 0:
+        why = i18.Tr(
+            "the built-in linker needs a NetBSD sysroot (usr/lib/crt0.o, usr/lib/libc.so.12, libexec/ld.elf_so); pass --sysroot or set SALAM_NETBSD_SYSROOT to a directory with base.tar.xz and the start files and libgcc.a from comp.tar.xz"
+        )
+        ret false
+    end
+    repeat o.link_libs.Len() in i:
+        spec := lib_spec(o.link_libs.Get(i))
+        if str.Len(spec) == 0 or str.Equals(spec, "m") or str.Equals(spec, "c") or str.Equals(
+            spec, "pthread"
+        ):
+            continue
+        end
+        mut kind := ""
+        if i < o.link_kinds.Len():
+            kind = o.link_kinds.Get(i)
+        end
+        if str.Len(netbsd_ext_lib(root, spec, kind, o)) == 0:
+            why = co.Format1(
+                i18.Tr("no NetBSD library was found for '%s' in the sysroot"), co.ArgStr(spec)
+            )
+            ret false
+        end
+    end
+    ret true
+end
+
+func native_link_netbsd(lgr: lg.Logger, obj: str, exe: str, o: lv.Options, triple: str): int:
+    root := netbsd_root(o, tri_arch(triple))
+    usr := root + "/usr/lib"
+    mut l := nl.New()
+    if g_icf:
+        nl.SetIcf(l)
+    end
+    if o.protect:
+        l.strip = true
+    end
+    nl.SetDynamic(l, "/libexec/ld.elf_so")
+    nl.SetOsabi(l, 2)
+    nl.KeepCtors(l)
+    nl.SetRelroPad(l)
+    nl.AddNote(l, "NetBSD", 1, 1100000000 as i64)
+    nl.AddNote(l, "PaX", 3, 0 as i64)
+    nl.AddExport(l, "environ")
+    nl.AddExport(l, "__progname")
+    nl.AddExport(l, "__ps_strings")
+    nl.SetSysroot(l, root)
+    nl.AddInput(l, usr + "/crt0.o")
+    nl.AddInput(l, usr + "/crti.o")
+    nl.AddInput(l, usr + "/crtbeginS.o")
+    nl.AddInput(l, obj)
+    each eo in o.extra_objects:
+        nl.AddInput(l, eo)
+    end
+    repeat o.link_libs.Len() in i:
+        spec := lib_spec(o.link_libs.Get(i))
+        if str.Len(spec) == 0 or str.Equals(spec, "c") or str.Equals(spec, "m") or str.Equals(
+            spec, "pthread"
+        ):
+            continue
+        end
+        mut kind := ""
+        if i < o.link_kinds.Len():
+            kind = o.link_kinds.Get(i)
+        end
+        nl.AddInput(l, netbsd_ext_lib(root, spec, kind, o))
+    end
+    pth := netbsd_lib(root, "libpthread")
+    if str.Len(pth) > 0:
+        nl.AddInput(l, pth)
+    end
+    mlib := netbsd_lib(root, "libm")
+    if str.Len(mlib) > 0:
+        nl.AddInput(l, mlib)
+    end
+    nl.AddInput(l, netbsd_lib(root, "libc"))
+    if os.Exists(usr + "/libgcc.a"):
+        nl.AddInput(l, usr + "/libgcc.a")
+    end
+    nl.AddInput(l, usr + "/crtendS.o")
+    nl.AddInput(l, usr + "/crtn.o")
     if not nl.Link(l, exe):
         lg.Log(lgr, lg.PH_DRIVER, lg.LOG_ERROR, nl.Error(l))
         ret 1
@@ -804,16 +1479,20 @@ func llvm_mingw_root(arch: str): str:
     end
     mut root := ""
     dirs := str.Split(os.Env("PATH"), sep)
-    repeat dirs.len() in i:
-        d := dirs.get(i)
-        if str.Len(root) == 0 and str.Len(d) > 0 and (os.Exists(d + "/" + tri + "-clang") or os.Exists(d + "/" + tri + "-clang.exe")):
+    repeat dirs.Len() in i:
+        d := dirs.Get(i)
+        if str.Len(root) == 0 and str.Len(d) > 0 and (os.Exists(
+            d + "/" + tri + "-clang"
+        ) or os.Exists(
+            d + "/" + tri + "-clang.exe"
+        )):
             up := d + "/.."
             if os.Exists(up + "/" + tri + "/lib/crt2.o"):
                 root = up
             end
         end
     end
-    dirs.free()
+    dirs.Free()
     ret root
 end
 
@@ -829,11 +1508,13 @@ func clang_rt_dir(root: str, arch: str): str:
     mut best := ""
     vers := os.ListDir(base)
     each v in vers:
-        if os.Exists(base + "/" + v + "/lib/windows/libclang_rt.builtins-" + clang_rt_arch(arch) + ".a") and str.Compare(v, best) > 0:
+        if os.Exists(
+            base + "/" + v + "/lib/windows/libclang_rt.builtins-" + clang_rt_arch(arch) + ".a"
+        ) and str.Compare(v, best) > 0:
             best = v
         end
     end
-    vers.free()
+    vers.Free()
     if str.Len(best) == 0:
         ret ""
     end
@@ -845,15 +1526,15 @@ func mingw_dirs_beside_gcc(d &: Vector<str>, arch: str):
     each folder in folders:
         if str.Len(folder) > 0 and os.Exists(folder + "/gcc.exe"):
             root := folder + "/.."
-            d.push(root + "/" + arch + "-w64-mingw32/lib")
+            d.Push(root + "/" + arch + "-w64-mingw32/lib")
             gcc := root + "/lib/gcc/" + arch + "-w64-mingw32"
             vers := os.ListDir(gcc)
             each v in vers:
                 if os.Exists(gcc + "/" + v + "/crtbegin.o"):
-                    d.push(gcc + "/" + v)
+                    d.Push(gcc + "/" + v)
                 end
             end
-            vers.free()
+            vers.Free()
             ret
         end
     end
@@ -862,15 +1543,15 @@ end
 func mingw_dirs(o: lv.Options, arch: str): Vector<str>:
     mut d := Vector {} as Vector<str>
     each lp in o.lib_paths:
-        d.push(lp)
+        d.Push(lp)
     end
     if str.Len(o.sysroot) > 0:
-        d.push(o.sysroot + "/lib")
-        d.push(o.sysroot + "/" + arch + "-w64-mingw32/lib")
+        d.Push(o.sysroot + "/lib")
+        d.Push(o.sysroot + "/" + arch + "-w64-mingw32/lib")
     end
     mut embedded := ""
     if EmbeddedSysroot(arch + "-w64-mingw32", embedded):
-        d.push(embedded + "/lib")
+        d.Push(embedded + "/lib")
     end
     if SALAM_OS_WINDOWS:
         mingw_dirs_beside_gcc(d, arch)
@@ -878,12 +1559,14 @@ func mingw_dirs(o: lv.Options, arch: str): Vector<str>:
     base := cache_root() + "/salam/sysroots"
     names := os.ListDir(base)
     each nm in names:
-        if str.StartsWith(nm, arch + "-w64-mingw32_") and os.Exists(base + "/" + nm + "/lib/crt2.o"):
-            d.push(base + "/" + nm + "/lib")
+        if str.StartsWith(nm, arch + "-w64-mingw32_") and os.Exists(
+            base + "/" + nm + "/lib/crt2.o"
+        ):
+            d.Push(base + "/" + nm + "/lib")
         end
     end
-    names.free()
-    d.push("/usr/" + arch + "-w64-mingw32/lib")
+    names.Free()
+    d.Push("/usr/" + arch + "-w64-mingw32/lib")
     gcc := "/usr/lib/gcc/" + arch + "-w64-mingw32"
     vers := os.ListDir(gcc)
     mut best := ""
@@ -892,16 +1575,16 @@ func mingw_dirs(o: lv.Options, arch: str): Vector<str>:
             best = v
         end
     end
-    vers.free()
+    vers.Free()
     if str.Len(best) > 0:
-        d.push(gcc + "/" + best)
+        d.Push(gcc + "/" + best)
     end
     lm := llvm_mingw_root(arch)
     if str.Len(lm) > 0:
-        d.push(lm + "/" + arch + "-w64-mingw32/lib")
+        d.Push(lm + "/" + arch + "-w64-mingw32/lib")
         rt := clang_rt_dir(lm, arch)
         if str.Len(rt) > 0:
-            d.push(rt)
+            d.Push(rt)
         end
     end
     ret d
@@ -917,28 +1600,47 @@ end
 
 func mingw_link_ok(triple: str, o: lv.Options, why &: str): bool:
     marc := tri_arch(triple)
-    if not (str.Equals(marc, "x86_64") or str.Equals(marc, "i686") or str.Equals(marc, "aarch64")) or not (str.Contains(triple, "windows") or str.Contains(triple, "mingw")):
-        why = co.Format1(i18.Tr("the built-in linker does not handle target '%s'"), co.ArgStr(triple))
+    if not (str.Equals(marc, "x86_64") or str.Equals(marc, "i686") or str.Equals(
+        marc, "aarch64"
+    )) or not (str.Contains(
+        triple, "windows"
+    ) or str.Contains(triple, "mingw")):
+        why = co.Format1(
+            i18.Tr("the built-in linker does not handle target '%s'"), co.ArgStr(triple)
+        )
         ret false
     end
     dirs := mingw_dirs(o, marc)
-    each need in ["crt2.o", "crtbegin.o", "crtend.o", "libmingw32.a", "libmingwex.a", "libmsvcrt.a", "libkernel32.a"]:
+    each need in [
+        "crt2.o", "crtbegin.o", "crtend.o", "libmingw32.a", "libmingwex.a", "libmsvcrt.a",
+        "libkernel32.a"
+    ]:
         if str.Len(find_in(dirs, need)) == 0:
-            why = co.Format1(i18.Tr("the built-in linker could not find the C library file '%s'"), co.ArgStr(need))
+            why = co.Format1(
+                i18.Tr("the built-in linker could not find the C library file '%s'"),
+                co.ArgStr(need)
+            )
             ret false
         end
     end
     if str.Len(mingw_rtlib(dirs, marc)) == 0:
-        why = co.Format1(i18.Tr("the built-in linker could not find the C library file '%s'"), co.ArgStr("libgcc.a"))
+        why = co.Format1(
+            i18.Tr("the built-in linker could not find the C library file '%s'"),
+            co.ArgStr("libgcc.a")
+        )
         ret false
     end
-    repeat o.link_libs.len() in i:
-        spec := lib_spec(o.link_libs.get(i))
-        if str.Len(spec) == 0 or str.Equals(spec, "m") or str.Equals(spec, "c") or str.Equals(spec, "pthread"):
+    repeat o.link_libs.Len() in i:
+        spec := lib_spec(o.link_libs.Get(i))
+        if str.Len(spec) == 0 or str.Equals(spec, "m") or str.Equals(spec, "c") or str.Equals(
+            spec, "pthread"
+        ):
             continue
         end
         if str.Len(mingw_lib(dirs, spec)) == 0:
-            why = co.Format1(i18.Tr("the built-in linker could not find library '%s'"), co.ArgStr(spec))
+            why = co.Format1(
+                i18.Tr("the built-in linker could not find library '%s'"), co.ArgStr(spec)
+            )
             ret false
         end
     end
@@ -947,7 +1649,9 @@ end
 
 func mingw_lib(dirs: Vector<str>, spec0: str): str:
     spec := lib_spec(spec0)
-    if str.EndsWith(spec, ".a") or str.EndsWith(spec, ".o") or str.EndsWith(spec, ".obj") or str.EndsWith(spec, ".lib"):
+    if str.EndsWith(spec, ".a") or str.EndsWith(spec, ".o") or str.EndsWith(
+        spec, ".obj"
+    ) or str.EndsWith(spec, ".lib"):
         ret spec
     end
     if str.StartsWith(spec, "-"):
@@ -964,7 +1668,9 @@ func native_link_mingw(lgr: lg.Logger, obj: str, exe: str, o: lv.Options, triple
     ret native_link_mingw_as(lgr, obj, exe, o, triple, "")
 end
 
-func native_link_mingw_as(lgr: lg.Logger, obj: str, exe: str, o: lv.Options, triple: str, implib: str): int:
+func native_link_mingw_as(
+    lgr: lg.Logger, obj: str, exe: str, o: lv.Options, triple: str, implib: str
+): int:
     arch := tri_arch(triple)
     dirs := mingw_dirs(o, arch)
     rtlib := mingw_rtlib(dirs, arch)
@@ -974,6 +1680,7 @@ func native_link_mingw_as(lgr: lg.Logger, obj: str, exe: str, o: lv.Options, tri
         nl.SetIcf(l)
     end
     nl.SetWindows(l)
+    l.strip = not o.debug_info
     if dll:
         nl.SetDll(l, pth.PathBase(exe), obj)
     else g_win_gui:
@@ -982,25 +1689,24 @@ func native_link_mingw_as(lgr: lg.Logger, obj: str, exe: str, o: lv.Options, tri
     nl.AddInput(l, find_in(dirs, dll ? "dllcrt2.o" : "crt2.o"))
     nl.AddInput(l, find_in(dirs, "crtbegin.o"))
     nl.AddInput(l, obj)
-    mut rerr := ""
-    res := win_res_object(obj, exe, arch, dll, rerr)
-    if str.Len(rerr) > 0:
-        lg.Log(lgr, lg.PH_DRIVER, lg.LOG_ERROR, rerr)
-        ret 1
+    each eo in o.extra_objects:
+        nl.AddInput(l, eo)
     end
-    if str.Len(res) > 0:
-        nl.AddInput(l, res)
-    end
-    repeat o.link_libs.len() in i:
-        spec := lib_spec(o.link_libs.get(i))
-        if str.Len(spec) == 0 or str.Equals(spec, "m") or str.Equals(spec, "c") or str.Equals(spec, "pthread"):
+    repeat o.link_libs.Len() in i:
+        spec := lib_spec(o.link_libs.Get(i))
+        if str.Len(spec) == 0 or str.Equals(spec, "m") or str.Equals(spec, "c") or str.Equals(
+            spec, "pthread"
+        ):
             continue
         end
         nl.AddInput(l, mingw_lib(dirs, spec))
     end
     nl.AddInput(l, find_in(dirs, "libmingw32.a"))
     nl.AddInput(l, rtlib)
-    each lib in ["libgcc_eh.a", "libmoldname.a", "libmingwex.a", "libmsvcrt.a", "libkernel32.a", "libadvapi32.a", "libshell32.a", "libuser32.a"]:
+    each lib in [
+        "libgcc_eh.a", "libmoldname.a", "libmingwex.a", "libmsvcrt.a", "libkernel32.a",
+        "libadvapi32.a", "libshell32.a", "libuser32.a"
+    ]:
         path := find_in(dirs, lib)
         if str.Len(path) > 0:
             nl.AddInput(l, path)
@@ -1008,15 +1714,17 @@ func native_link_mingw_as(lgr: lg.Logger, obj: str, exe: str, o: lv.Options, tri
     end
     nl.AddInput(l, find_in(dirs, "crtend.o"))
     linked := nl.Link(l, exe)
-    if str.Len(res) > 0:
-        _rr := os.Remove(res)
-    end
     if not linked:
         lg.Log(lgr, lg.PH_DRIVER, lg.LOG_ERROR, nl.Error(l))
         ret 1
     end
     if dll and not nl.WriteImportLib(l, implib):
-        lg.Log(lgr, lg.PH_DRIVER, lg.LOG_ERROR, co.Format1(i18.Tr("cannot write '%s'"), co.ArgStr(implib)))
+        lg.Log(
+            lgr,
+            lg.PH_DRIVER,
+            lg.LOG_ERROR,
+            co.Format1(i18.Tr("cannot write '%s'"), co.ArgStr(implib))
+        )
         ret 1
     end
     lg.Log(lgr, lg.PH_DRIVER, lg.LOG_INFO, "built-in link: " + nl.Stats(l))
@@ -1048,15 +1756,35 @@ func native_dll_path(opt &: Dr): str:
     ret native_dll_stem(opt) + ".dll"
 end
 
-func native_link_dll(lgr: lg.Logger, opt &: Dr, obj: str, dll: str, triple: str, o: lv.Options): int:
+func native_link_dll(
+    lgr: lg.Logger, opt &: Dr, obj: str, dll: str, triple: str, o0: lv.Options
+): int:
+    mut o := o0
+    mut res := ""
+    if not win_res_attach(lgr, o, dll, triple, true, res):
+        ret 1
+    end
+    rc := native_link_dll_with(lgr, opt, obj, dll, triple, o)
+    win_res_drop(res)
+    ret rc
+end
+
+func native_link_dll_with(
+    lgr: lg.Logger, opt &: Dr, obj: str, dll: str, triple: str, o: lv.Options
+): int:
     mode := linker_mode(opt)
     stem := native_dll_stem(opt)
     implib := pth.PathJoin(pth.PathDir(dll), "lib" + stem + ".dll.a")
     if not str.Equals(mode, "system"):
         mut why := ""
         arch := tri_arch(triple)
-        if mingw_link_ok(triple, o, why) and str.Len(find_in(mingw_dirs(o, arch), "dllcrt2.o")) == 0:
-            why = co.Format1(i18.Tr("the built-in linker could not find the C library file '%s'"), co.ArgStr("dllcrt2.o"))
+        if mingw_link_ok(triple, o, why) and str.Len(
+            find_in(mingw_dirs(o, arch), "dllcrt2.o")
+        ) == 0:
+            why = co.Format1(
+                i18.Tr("the built-in linker could not find the C library file '%s'"),
+                co.ArgStr("dllcrt2.o")
+            )
         end
         if str.Len(why) == 0:
             ret native_link_mingw_as(lgr, obj, dll, o, triple, implib)
@@ -1067,25 +1795,34 @@ func native_link_dll(lgr: lg.Logger, opt &: Dr, obj: str, dll: str, triple: str,
         end
     end
     mut cmd := native_link_cmd(obj, dll, triple, o) + ` -shared "-Wl,--out-implib,` + implib + `"`
-    mut rerr := ""
-    res := win_res_object(obj, dll, tri_arch(triple), true, rerr)
-    if str.Len(rerr) > 0:
-        lg.Log(lgr, lg.PH_DRIVER, lg.LOG_ERROR, rerr)
-        ret 1
-    end
-    if str.Len(res) > 0:
-        cmd += ` "` + res + `"`
-    end
+    defer mem.Free(cmd as void*)
     lg.Log(lgr, lg.PH_DRIVER, lg.LOG_INFO, "native link: " + cmd)
     if SALAM_OS_WINDOWS:
-        cmd = `"` + cmd + `"`
+        quoted := `"` + cmd + `"`
+        mem.Free(cmd as void*)
+        cmd = quoted
     end
     rc := os.Run(cmd)
-    if str.Len(res) > 0:
-        _rr := os.Remove(res)
-    end
     if rc != 0:
-        lg.Log(lgr, lg.PH_DRIVER, lg.LOG_ERROR, co.Format1(i18.Tr("linking failed: %s"), co.ArgStr(cmd)))
+        mut why := ""
+        if builtin_pick(triple, o, why) != 0:
+            lg.Log(
+                lgr,
+                lg.PH_DRIVER,
+                lg.LOG_WARN,
+                "system linker unavailable or failed, trying built-in linker fallback: " + cmd
+            )
+            brc := builtin_link_mode(lgr, obj, dll, triple, o, "builtin")
+            if brc == 0:
+                ret 0
+            end
+        end
+        lg.Log(
+            lgr,
+            lg.PH_DRIVER,
+            lg.LOG_ERROR,
+            co.Format1(i18.Tr("linking failed: %s"), co.ArgStr(cmd))
+        )
         ret 1
     end
     ret 0
@@ -1105,13 +1842,59 @@ func win_res_object(obj: str, exe: str, arch: str, dll: bool, err &: str): str:
     ret path
 end
 
+func win_res_attach(
+    lgr: lg.Logger, o &: lv.Options, out: str, triple: str, dll: bool, res &: str
+): bool:
+    res = ""
+    if not win_target(triple) or not win_resources_used():
+        ret true
+    end
+    g_ll_tmp_seq++
+    name := "salam-res-" + driver_pid() + "-" + time.NowMicros() + "-" + g_ll_tmp_seq
+    mut base := pth.PathJoin(os.TempDir(), name)
+    each bad in ["\"", "$", "&", "'", "(", ")", ";", "<", ">", "`", "|"]:
+        if str.Contains(base, bad):
+            base = name
+            break
+        end
+    end
+    mut err := ""
+    res = win_res_object(base, out, tri_arch(triple), dll, err)
+    if str.Len(err) > 0:
+        lg.Log(lgr, lg.PH_DRIVER, lg.LOG_ERROR, err)
+        ret false
+    end
+    mut libs := Vector {} as Vector<str>
+    mut kinds := Vector {} as Vector<str>
+    repeat o.link_libs.Len() in i:
+        libs.Push(o.link_libs.Get(i))
+        kinds.Push(i < o.link_kinds.Len() ? o.link_kinds.Get(i) : "")
+    end
+    libs.Push(res)
+    kinds.Push("")
+    o.link_libs = libs
+    o.link_kinds = kinds
+    o.nlink = o.link_libs.Len()
+    ret true
+end
+
+func win_res_drop(res: str):
+    if str.Len(res) > 0:
+        _rm := os.Remove(res)
+    end
+end
+
 func win_settings(opt &: Dr): str:
     g_win_res = nl.WinRes {}
     g_win_gui = false
-    if str.Len(opt.win_subsystem) > 0 and not str.Equals(opt.win_subsystem, "console") and not str.Equals(opt.win_subsystem, "windows"):
-        ret co.Format1(i18.Tr("the Windows subsystem must be 'console' or 'windows' (got '%s')"), co.ArgStr(opt.win_subsystem))
+    if str.Len(opt.win_subsystem) > 0 and not str.Equals(
+        opt.win_subsystem, "console"
+    ) and not str.Equals(opt.win_subsystem, "windows"):
+        ret co.Format1(
+            i18.Tr("the Windows subsystem must be 'console' or 'windows' (got '%s')"),
+            co.ArgStr(opt.win_subsystem)
+        )
     end
-    g_win_gui = str.Equals(opt.win_subsystem, "windows")
     g_win_res.icon = opt.win_icon
     g_win_res.manifest = opt.win_manifest
     each kv in opt.win_version:
@@ -1132,14 +1915,38 @@ func win_settings(opt &: Dr): str:
         else str.Equals(k, "copyright"):
             g_win_res.copyright = v
         else:
-            ret co.Format1(i18.Tr("unknown version-info key '%s'; use version, company, description, product or copyright"), co.ArgStr(k))
+            ret co.Format1(
+                i18.Tr(
+                    "unknown version-info key '%s'; use version, company, description, product or copyright"
+                ),
+                co.ArgStr(k)
+            )
         end
     end
     ret ""
 end
 
-func win_settings_used(): bool:
-    ret g_win_gui or not nl.ResEmpty(g_win_res)
+func win_resources_used(): bool:
+    ret not nl.ResEmpty(g_win_res)
+end
+
+func win_target(triple: str): bool:
+    if str.Len(triple) == 0:
+        ret SALAM_OS_WINDOWS
+    end
+    ret str.Contains(triple, "windows") or str.Contains(triple, "mingw") or str.Contains(
+        triple, "win32"
+    )
+end
+
+func win_gui_for(opt &: Dr, windows: bool, page: bool): bool:
+    if not windows:
+        ret false
+    end
+    if str.Len(opt.win_subsystem) > 0:
+        ret str.Equals(opt.win_subsystem, "windows")
+    end
+    ret page and not opt.for_run
 end
 
 func linker_mode(opt &: Dr): str:
@@ -1154,11 +1961,23 @@ func builtin_pick(triple: str, o: lv.Options, why &: str): int:
     if is_apple(triple):
         ret macho_link_ok(triple, o, why) ? 4 : 0
     end
+    if str.Contains(triple, "linux-android"):
+        ret android_link_ok(triple, o, why) ? 6 : 0
+    end
     if str.Contains(triple, "linux-musl"):
         ret builtin_link_ok(triple, o, why) ? 1 : 0
     end
     if str.Contains(triple, "windows") or str.Contains(triple, "mingw"):
         ret mingw_link_ok(triple, o, why) ? 2 : 0
+    end
+    if is_freebsd(triple):
+        ret freebsd_link_ok(triple, o, why) ? 5 : 0
+    end
+    if is_openbsd(triple):
+        ret openbsd_link_ok(triple, o, why) ? 7 : 0
+    end
+    if is_netbsd(triple):
+        ret netbsd_link_ok(triple, o, why) ? 8 : 0
     end
     ret glibc_link_ok(triple, o, why) ? 3 : 0
 end
@@ -1177,13 +1996,94 @@ func non_linux_host_triple(): str:
     ret glibc_host_arch() + suffix
 end
 
+func native_image_base_ok(text: str): bool:
+    mut ok := false
+    _v := nl.ParseAddress(text, ok)
+    ret ok
+end
+
+func native_link_free(lgr: lg.Logger, obj: str, exe: str, o: lv.Options, mode: str): int:
+    if str.Equals(mode, "system"):
+        lg.Log(
+            lgr,
+            lg.PH_DRIVER,
+            lg.LOG_ERROR,
+            "freestanding native builds use the built-in linker; --linker=system is not supported"
+        )
+        ret 1
+    end
+    mut l := nl.New()
+    nl.SetFreestanding(l)
+    if o.protect:
+        l.strip = true
+    end
+    nl.AddInput(l, obj)
+    each eo in o.extra_objects:
+        nl.AddInput(l, eo)
+    end
+    each ll in o.link_libs:
+        spec := lib_spec(ll)
+        if str.Len(spec) == 0:
+            continue
+        end
+        if link_spec_is_path(spec) and (str.EndsWith(spec, ".o") or str.EndsWith(spec, ".obj") or
+            str.EndsWith(spec, ".a")) and not str.StartsWith(ll, "-l"):
+            nl.AddInput(l, spec)
+        else:
+            lg.Log(
+                lgr,
+                lg.PH_DRIVER,
+                lg.LOG_ERROR,
+                "freestanding native builds link only object files and archives given by path; cannot link '" +
+                    ll + "'"
+            )
+            ret 1
+        end
+    end
+    if str.Len(o.entry_symbol) > 0:
+        nl.SetEntry(l, o.entry_symbol)
+    end
+    if str.Len(o.linker_script) > 0:
+        nl.SetLinkerScript(l, o.linker_script)
+    end
+    if str.Len(o.image_base) > 0:
+        mut base_ok := false
+        base := nl.ParseAddress(o.image_base, base_ok)
+        if base_ok:
+            nl.SetImageBase(l, base)
+        end
+    end
+    if not nl.Link(l, exe):
+        lg.Log(lgr, lg.PH_DRIVER, lg.LOG_ERROR, nl.Error(l))
+        ret 1
+    end
+    lg.Log(lgr, lg.PH_DRIVER, lg.LOG_INFO, "built-in link: " + nl.Stats(l))
+    ret 0
+end
+
 func builtin_link_mode(lgr: lg.Logger, obj: str, exe: str, triple: str, o: lv.Options, mode: str): int:
-    if not str.Equals(mode, "auto") and not str.Equals(mode, "builtin") and not str.Equals(mode, "system"):
-        lg.Log(lgr, lg.PH_DRIVER, lg.LOG_ERROR, co.Format1(i18.Tr("unknown --linker value '%s'; use auto, builtin or system"), co.ArgStr(mode)))
+    if not str.Equals(mode, "auto") and not str.Equals(
+        mode, "builtin"
+    ) and not str.Equals(mode, "system"):
+        lg.Log(
+            lgr,
+            lg.PH_DRIVER,
+            lg.LOG_ERROR,
+            co.Format1(
+                i18.Tr("unknown --linker value '%s'; use auto, builtin or system"), co.ArgStr(mode)
+            )
+        )
         ret 2
     end
+    if native_none_target(triple):
+        ret native_link_free(lgr, obj, exe, o, mode)
+    end
+    if o.static_pie and str.Equals(mode, "system"):
+        lg.Log(lgr, lg.PH_DRIVER, lg.LOG_ERROR, "--static-pie needs the built-in linker; --linker=system is not supported")
+        ret 1
+    end
     if str.Equals(mode, "system"):
-        ret 0 - 1
+        ret -1
     end
     mut why := ""
     mut tgt := triple
@@ -1194,12 +2094,19 @@ func builtin_link_mode(lgr: lg.Logger, obj: str, exe: str, triple: str, o: lv.Op
         tgt = non_linux_host_triple()
     end
     kind := builtin_pick(tgt, o, why)
+    if o.static_pie and kind != 1:
+        if kind != 0:
+            why = "--static-pie is supported for x86_64 and aarch64 musl targets only"
+        end
+        lg.Log(lgr, lg.PH_DRIVER, lg.LOG_ERROR, why)
+        ret 1
+    end
     if kind == 0:
-        if str.Equals(mode, "builtin"):
+        if str.Equals(mode, "builtin") or str.Contains(tgt, "linux-android"):
             lg.Log(lgr, lg.PH_DRIVER, lg.LOG_ERROR, why)
             ret 1
         end
-        ret 0 - 1
+        ret -1
     end
     if kind == 1:
         ret native_link_builtin(lgr, obj, exe, o, tgt)
@@ -1210,6 +2117,18 @@ func builtin_link_mode(lgr: lg.Logger, obj: str, exe: str, triple: str, o: lv.Op
     if kind == 4:
         ret native_link_macho(lgr, obj, exe, o)
     end
+    if kind == 5:
+        ret native_link_freebsd(lgr, obj, exe, o, tgt)
+    end
+    if kind == 6:
+        ret native_link_android(lgr, obj, exe, o, tgt)
+    end
+    if kind == 7:
+        ret native_link_openbsd(lgr, obj, exe, o, tgt)
+    end
+    if kind == 8:
+        ret native_link_netbsd(lgr, obj, exe, o, tgt)
+    end
     ret native_link_glibc(lgr, obj, exe, o, triple)
 end
 
@@ -1218,8 +2137,15 @@ func lib_specs_safe(lgr: lg.Logger, o: lv.Options): bool:
         bytes := (spec as void*) as u8*
         repeat str.ByteLen(spec) in i:
             code := bytes[i] as int
-            if code == 34 or code == 36 or code == 38 or code == 39 or code == 40 or code == 41 or code == 59 or code == 60 or code == 62 or code == 96 or code == 124 or code == 10 or code == 13:
-                lg.Log(lgr, lg.PH_DRIVER, lg.LOG_ERROR, "the library name '" + spec + "' contains shell characters")
+            if code == 34 or code == 36 or code == 38 or code == 39 or code == 40 or code == 41 or
+                code == 59 or code == 60 or code == 62 or code == 96 or code == 124 or code == 10 or
+                code == 13:
+                lg.Log(
+                    lgr,
+                    lg.PH_DRIVER,
+                    lg.LOG_ERROR,
+                    "the library name '" + spec + "' contains shell characters"
+                )
                 ret false
             end
         end
@@ -1231,41 +2157,72 @@ func native_link(lgr: lg.Logger, obj: str, exe: str, triple: str, o: lv.Options)
     if not lib_specs_safe(lgr, o):
         ret 1
     end
-    win := (str.Contains(triple, "windows") or str.Contains(triple, "mingw")) and win_settings_used()
+    if is_freebsd(triple) or is_openbsd(triple) or is_netbsd(triple):
+        mut fwhy := ""
+        if builtin_pick(triple, o, fwhy) == 0:
+            lg.Log(lgr, lg.PH_DRIVER, lg.LOG_ERROR, fwhy)
+            ret 1
+        end
+        ret builtin_link_mode(lgr, obj, exe, triple, o, "builtin")
+    end
     mut lerr := ""
-    mut lrc := 0 - 1
-    if not win:
-        lrc = lb.LinkObject(obj, exe, triple, o.sysroot, o.link_libs, o.link_kinds, o.lib_paths, lerr)
+    mut lrc := -1
+    if o.extra_objects.Len() == 0:
+        lrc = lb.LinkObject(
+            obj, exe, triple, o.sysroot, o.link_libs, o.link_kinds, o.lib_paths, g_win_gui, lerr
+        )
     end
     if lrc == 0:
         ret 0
     end
     if lrc > 0:
+        mut why0 := ""
+        if builtin_pick(triple, o, why0) != 0:
+            lg.Log(
+                lgr,
+                lg.PH_DRIVER,
+                lg.LOG_WARN,
+                "LLVM linker failed, trying built-in linker fallback: " + lerr
+            )
+            brc0 := builtin_link_mode(lgr, obj, exe, triple, o, "builtin")
+            if brc0 == 0:
+                ret 0
+            end
+        end
         lg.Log(lgr, lg.PH_DRIVER, lg.LOG_ERROR, lerr)
         ret 1
     end
     mut cmd := native_link_cmd(obj, exe, triple, o)
-    mut res := ""
-    if win:
-        res = win_res_object(obj, exe, tri_arch(triple), false, lerr)
-        if str.Len(lerr) > 0:
-            lg.Log(lgr, lg.PH_DRIVER, lg.LOG_ERROR, lerr)
-            ret 1
-        end
-        if str.Len(res) > 0:
-            cmd += ` "` + res + `"`
-        end
-        if g_win_gui:
-            cmd += " -mwindows"
-        end
+    if g_win_gui:
+        cmd += " -mwindows"
     end
     lg.Log(lgr, lg.PH_DRIVER, lg.LOG_INFO, "native link: " + cmd)
-    rc := os.Run(cmd)
-    if str.Len(res) > 0:
-        _rr := os.Remove(res)
-    end
+    have_cc := not str.Equals(native_linker(triple), "cc") or host_linker_present()
+    rc := have_cc ? os.Run(cmd) : 127
     if rc != 0:
-        lg.Log(lgr, lg.PH_DRIVER, lg.LOG_ERROR, co.Format1(i18.Tr("linking failed: %s"), co.ArgStr(cmd)))
+        mut why := ""
+        if builtin_pick(triple, o, why) != 0:
+            lg.Log(
+                lgr,
+                lg.PH_DRIVER,
+                have_cc ? lg.LOG_WARN : lg.LOG_INFO,
+                "system linker unavailable or failed, trying built-in linker fallback: " + cmd
+            )
+            brc := builtin_link_mode(lgr, obj, exe, triple, o, "builtin")
+            if brc == 0:
+                ret 0
+            end
+        end
+        if not have_cc:
+            report_toolchain_gap(lgr)
+            ret 1
+        end
+        lg.Log(
+            lgr,
+            lg.PH_DRIVER,
+            lg.LOG_ERROR,
+            co.Format1(i18.Tr("linking failed: %s"), co.ArgStr(cmd))
+        )
         ret 1
     end
     ret 0
@@ -1295,7 +2252,7 @@ func native_cpu_level(cpu: str): int:
     if str.Equals(cpu, "x86-64-v4"):
         ret 4
     end
-    ret 0 - 1
+    ret -1
 end
 
 func native_set_cpu(lgr: lg.Logger, opt &: Dr, g &: ng.Ng): bool:
@@ -1305,7 +2262,12 @@ func native_set_cpu(lgr: lg.Logger, opt &: Dr, g &: ng.Ng): bool:
     end
     lvl := native_cpu_level(cpu)
     if lvl < 0:
-        lg.Log(lgr, lg.PH_DRIVER, lg.LOG_ERROR, "unknown CPU level '" + cpu + "' (expected x86-64, x86-64-v2, x86-64-v3 or x86-64-v4)")
+        lg.Log(
+            lgr,
+            lg.PH_DRIVER,
+            lg.LOG_ERROR,
+            "unknown CPU level '" + cpu + "' (expected x86-64, x86-64-v2, x86-64-v3 or x86-64-v4)"
+        )
         ret false
     end
     g.avx2 = lvl >= 3
@@ -1315,8 +2277,8 @@ end
 
 func native_finish(lgr: lg.Logger, opt &: Dr, o: lv.Options, ll_src: str, ok: bool, why: str): int:
     if not ok:
-        lg.Log(lgr, lg.PH_DRIVER, lg.LOG_ERROR, why)
-        ret 1
+        lg.Log(lgr, lg.PH_DRIVER, opt.native_auto ? lg.LOG_INFO : lg.LOG_ERROR, why)
+        ret opt.native_auto ? RC_LLVM_UNSUPPORTED : 1
     end
     mut triple := o.target_triple
     if str.Len(triple) == 0:
@@ -1328,26 +2290,52 @@ func native_finish(lgr: lg.Logger, opt &: Dr, o: lv.Options, ll_src: str, ok: bo
         lg.Log(lgr, lg.PH_DRIVER, lg.LOG_ERROR, terr)
         ret 1
     end
+    if o.mark_units:
+        mut out := opt.output
+        if str.Len(out) == 0:
+            out = output_stem_of(opt.input)
+        end
+        out = exe_name_for(out, triple)
+        if unit_cached_build(lgr, opt, o, triple, out, ll_src):
+            lg.Log(lgr, lg.PH_DRIVER, lg.LOG_INFO, co.Format1(i18.Tr("wrote %s"), co.ArgStr(out)))
+            if str.Len(opt.exe_path) == 0:
+                opt.exe_path = out
+            end
+            ret 0
+        end
+    end
     _pt := pf.Begin(pf.TP_CODEGEN, opt.input)
     mut g := ng.New(tos)
     ng.SetArch(g, native_target_arch(triple))
+    if str.Contains(triple, "androideabi"):
+        ng.SetSoftFloat(g)
+        g.pic = true
+    end
     g.release = o.release
+    g.pcrel = native_none_target(triple)
     g.emit_asm = opt.native_asm
     g.fast_math = opt.fast_math
     if not native_set_cpu(lgr, opt, g):
         ret 1
     end
-    built := ng.Run(g, ll_src)
+    built := ng.Run(g, native_uefi_ir(g, triple, ll_src))
     pf.End(pf.TP_CODEGEN, _pt)
     if not built:
-        lg.Log(lgr, lg.PH_DRIVER, lg.LOG_ERROR, ng.Error(g))
-        ret 1
+        lg.Log(
+            lgr, lg.PH_DRIVER, opt.native_auto ? lg.LOG_INFO : lg.LOG_ERROR, ng.Error(g)
+        )
+        ret opt.native_auto ? RC_LLVM_UNSUPPORTED : 1
     end
     stem := output_stem_of(opt.input)
     if opt.native_asm:
         apath := stem + ".s"
         if not ng.WriteAsm(g, apath):
-            lg.Log(lgr, lg.PH_DRIVER, lg.LOG_ERROR, co.Format1(i18.Tr("cannot write '%s'"), co.ArgStr(apath)))
+            lg.Log(
+                lgr,
+                lg.PH_DRIVER,
+                lg.LOG_ERROR,
+                co.Format1(i18.Tr("cannot write '%s'"), co.ArgStr(apath))
+            )
             ret 2
         end
         lg.Log(lgr, lg.PH_DRIVER, lg.LOG_INFO, co.Format1(i18.Tr("wrote %s"), co.ArgStr(apath)))
@@ -1367,7 +2355,9 @@ func native_finish(lgr: lg.Logger, opt &: Dr, o: lv.Options, ll_src: str, ok: bo
         ret 0
     end
     g_ll_tmp_seq++
-    obj := os.TempDir() + "/salam-native-" + driver_pid() + "-" + time.NowMicros() + "-" + g_ll_tmp_seq + (win ? ".obj" : ".o")
+    obj := os.TempDir() + "/salam-native-" + driver_pid() + "-" + time.NowMicros() + "-" +
+        g_ll_tmp_seq + (win ? ".obj" : ".o")
+    defer mem.Free(obj as void*)
     if not ng.WriteObject(g, obj):
         lg.Log(lgr, lg.PH_DRIVER, lg.LOG_ERROR, ng.Error(g))
         ret 2
@@ -1382,26 +2372,41 @@ func native_finish(lgr: lg.Logger, opt &: Dr, o: lv.Options, ll_src: str, ok: bo
     end
     _pl := pf.Begin(pf.TP_LINK, exe)
     g_icf = opt.icf
-    mut rc := is_dll ? native_link_dll(lgr, opt, obj, exe, triple, o) : builtin_link_mode(lgr, obj, exe, triple, o, linker_mode(opt))
+    mut lo := o
+    mut res := ""
+    if not is_dll and not win_res_attach(lgr, lo, exe, triple, false, res):
+        _ro := os.Remove(obj)
+        ret 1
+    end
+    mut rc := is_dll ? native_link_dll(lgr, opt, obj, exe, triple, lo) : native_link_pick(
+        lgr, obj, exe, triple, lo, linker_mode(opt)
+    )
     mut keep := opt.keep_temp
-    if rc == 0 - 1:
-        rc = native_link(lgr, obj, exe, triple, o)
+    if rc == -1:
+        rc = native_link(lgr, obj, exe, triple, lo)
         if rc == 0 and o.debug_info and is_apple(triple) and not mac_dsym(lgr, exe):
-            lg.Log(lgr, lg.PH_DRIVER, lg.LOG_WARN, "no dsymutil found; the debug info stays in " + obj)
+            lg.Log(
+                lgr, lg.PH_DRIVER, lg.LOG_WARN, "no dsymutil found; the debug info stays in " + obj
+            )
             keep = true
         end
     end
     pf.End(pf.TP_LINK, _pl)
+    win_res_drop(res)
     if keep:
         lg.Log(lgr, lg.PH_DRIVER, lg.LOG_INFO, "kept native object: " + obj)
     else:
         _rm := os.Remove(obj)
     end
     if rc != 0:
-        ret rc
+        ret opt.native_auto ? RC_LLVM_LINK_FAILED : rc
+    end
+    if not is_dll:
+        protect_binary(lgr, opt, exe)
     end
     lg.Log(lgr, lg.PH_DRIVER, lg.LOG_INFO, co.Format1(i18.Tr("wrote %s"), co.ArgStr(exe)))
     if is_dll:
+        opt.built_path = exe
         ret 0
     end
     if str.Len(opt.exe_path) == 0:
@@ -1412,7 +2417,7 @@ end
 
 func native_link_shared(lgr: lg.Logger, obj: str, out: str, triple: str, o: lv.Options, mode: str): int:
     if str.Equals(mode, "system"):
-        ret 0 - 1
+        ret -1
     end
     mut tgt := triple
     if str.Len(tgt) == 0 and musl_host():
@@ -1428,7 +2433,9 @@ func native_link_shared(lgr: lg.Logger, obj: str, out: str, triple: str, o: lv.O
         if ok:
             dir = musl_libdir(musl_root(o, tri_arch(tgt)))
             if not os.Exists(dir + "/libc.so"):
-                why = i18.Tr("the built-in linker needs the musl sysroot's libc.so to build a shared library, and none was found")
+                why = i18.Tr(
+                    "the built-in linker needs the musl sysroot's libc.so to build a shared library, and none was found"
+                )
                 ok = false
             end
         end
@@ -1437,7 +2444,16 @@ func native_link_shared(lgr: lg.Logger, obj: str, out: str, triple: str, o: lv.O
             ret native_link_macho_as(lgr, obj, out, o, "@rpath/" + pth.PathBase(out))
         end
     else str.Contains(tgt, "windows") or str.Contains(tgt, "mingw"):
-        why = co.Format1(i18.Tr("the built-in linker does not build shared libraries for '%s' yet"), co.ArgStr(tgt))
+        if str.Equals(mode, "builtin"):
+            msg := co.Format1(
+                i18.Tr("the built-in linker does not build shared libraries for '%s' yet"),
+                co.ArgStr(tgt)
+            )
+            lg.Log(lgr, lg.PH_DRIVER, lg.LOG_ERROR, msg)
+            mem.Free(msg as void*)
+            ret 1
+        end
+        ret -1
     else:
         ok = glibc_link_ok(tgt, o, why)
     end
@@ -1446,7 +2462,7 @@ func native_link_shared(lgr: lg.Logger, obj: str, out: str, triple: str, o: lv.O
             lg.Log(lgr, lg.PH_DRIVER, lg.LOG_ERROR, why)
             ret 1
         end
-        ret 0 - 1
+        ret -1
     end
     mut l := nl.New()
     if g_icf:
@@ -1454,15 +2470,20 @@ func native_link_shared(lgr: lg.Logger, obj: str, out: str, triple: str, o: lv.O
     end
     nl.SetShared(l, pth.PathBase(out))
     nl.AddInput(l, obj)
+    each eo in o.extra_objects:
+        nl.AddInput(l, eo)
+    end
     if musl:
-        repeat o.link_libs.len() in i:
-            spec := lib_spec(o.link_libs.get(i))
-            if str.Len(spec) == 0 or str.Equals(spec, "m") or str.Equals(spec, "c") or str.Equals(spec, "pthread"):
+        repeat o.link_libs.Len() in i:
+            spec := lib_spec(o.link_libs.Get(i))
+            if str.Len(spec) == 0 or str.Equals(spec, "m") or str.Equals(spec, "c") or str.Equals(
+                spec, "pthread"
+            ):
                 continue
             end
             mut kind := ""
-            if i < o.link_kinds.len():
-                kind = o.link_kinds.get(i)
+            if i < o.link_kinds.Len():
+                kind = o.link_kinds.Get(i)
             end
             mut lib := static_lib_path(spec, kind, o)
             if str.Len(lib) == 0:
@@ -1481,14 +2502,17 @@ func native_link_shared(lgr: lg.Logger, obj: str, out: str, triple: str, o: lv.O
         arch := glibc_arch(tgt)
         dirs := glibc_dirs(o, arch)
         nl.SetSysroot(l, glibc_sysroot(o))
-        repeat o.link_libs.len() in j:
-            spec2 := lib_spec(o.link_libs.get(j))
-            if str.Len(spec2) == 0 or str.Equals(spec2, "c") or str.Equals(spec2, "m") or str.Equals(spec2, "pthread"):
+        repeat o.link_libs.Len() in j:
+            spec2 := lib_spec(o.link_libs.Get(j))
+            if str.Len(spec2) == 0 or str.Equals(spec2, "c") or str.Equals(spec2, "m") or
+                str.Equals(
+                    spec2, "pthread"
+                ):
                 continue
             end
             mut kind2 := ""
-            if j < o.link_kinds.len():
-                kind2 = o.link_kinds.get(j)
+            if j < o.link_kinds.Len():
+                kind2 = o.link_kinds.Get(j)
             end
             nl.AddInput(l, glibc_lib(dirs, spec2, kind2))
         end
@@ -1507,10 +2531,19 @@ func native_link_shared(lgr: lg.Logger, obj: str, out: str, triple: str, o: lv.O
     ret 0
 end
 
-func native_lib_finish(lgr: lg.Logger, opt &: Dr, o: lv.Options, ll_src: str, ok: bool, why: str, a &: at.Ast, prog: int): int:
+func native_lib_finish(
+    lgr: lg.Logger,
+    opt &: Dr,
+    o: lv.Options,
+    ll_src: str,
+    ok: bool,
+    why: str,
+    a &: at.Ast,
+    prog: int
+): int:
     if not ok:
-        lg.Log(lgr, lg.PH_DRIVER, lg.LOG_ERROR, why)
-        ret 1
+        lg.Log(lgr, lg.PH_DRIVER, opt.native_auto ? lg.LOG_INFO : lg.LOG_ERROR, why)
+        ret opt.native_auto ? RC_LLVM_UNSUPPORTED : 1
     end
     mut triple := o.target_triple
     if str.Len(triple) == 0:
@@ -1525,6 +2558,9 @@ func native_lib_finish(lgr: lg.Logger, opt &: Dr, o: lv.Options, ll_src: str, ok
     _pt := pf.Begin(pf.TP_CODEGEN, opt.input)
     mut g := ng.New(tos)
     ng.SetArch(g, native_target_arch(triple))
+    if str.Contains(triple, "androideabi"):
+        ng.SetSoftFloat(g)
+    end
     g.release = o.release
     g.fast_math = opt.fast_math
     g.pic = str.Equals(opt.lib_kind, "shared")
@@ -1534,8 +2570,8 @@ func native_lib_finish(lgr: lg.Logger, opt &: Dr, o: lv.Options, ll_src: str, ok
     built := ng.Run(g, ll_src)
     pf.End(pf.TP_CODEGEN, _pt)
     if not built:
-        lg.Log(lgr, lg.PH_DRIVER, lg.LOG_ERROR, ng.Error(g))
-        ret 1
+        lg.Log(lgr, lg.PH_DRIVER, opt.native_auto ? lg.LOG_INFO : lg.LOG_ERROR, ng.Error(g))
+        ret opt.native_auto ? RC_LLVM_UNSUPPORTED : 1
     end
     mut stem := opt.lib_name
     if str.Len(stem) == 0:
@@ -1544,7 +2580,8 @@ func native_lib_finish(lgr: lg.Logger, opt &: Dr, o: lv.Options, ll_src: str, ok
     final := lib_output_name(opt, stem)
     win := tos == ng.NG_OS_WINDOWS
     g_ll_tmp_seq++
-    mut obj := os.TempDir() + "/salam-native-" + driver_pid() + "-" + time.NowMicros() + "-" + g_ll_tmp_seq + (win ? ".obj" : ".o")
+    mut obj := os.TempDir() + "/salam-native-" + driver_pid() + "-" + time.NowMicros() + "-" +
+        g_ll_tmp_seq + (win ? ".obj" : ".o")
     if str.Equals(opt.lib_kind, "static"):
         obj = final + (win ? ".obj" : ".o")
     end
@@ -1553,14 +2590,16 @@ func native_lib_finish(lgr: lg.Logger, opt &: Dr, o: lv.Options, ll_src: str, ok
         ret 2
     end
     if str.Equals(opt.lib_kind, "static") or win:
-        ret llvm_lib_finish(lgr, opt, obj, o.link_libs, a, prog, final, stem)
+        ret native_lib_rc(opt, llvm_lib_finish(lgr, opt, obj, o.link_libs, a, prog, final, stem))
     end
     _pl := pf.Begin(pf.TP_LINK, final)
     g_icf = opt.icf
-    rc := native_link_shared(lgr, obj, final, str.Len(o.target_triple) > 0 ? triple : "", o, linker_mode(opt))
+    rc := native_link_shared(
+        lgr, obj, final, str.Len(o.target_triple) > 0 ? triple : "", o, linker_mode(opt)
+    )
     pf.End(pf.TP_LINK, _pl)
-    if rc == 0 - 1:
-        ret llvm_lib_finish(lgr, opt, obj, o.link_libs, a, prog, final, stem)
+    if rc == -1:
+        ret native_lib_rc(opt, llvm_lib_finish(lgr, opt, obj, o.link_libs, a, prog, final, stem))
     end
     if opt.keep_temp:
         lg.Log(lgr, lg.PH_DRIVER, lg.LOG_INFO, "kept native object: " + obj)
@@ -1568,7 +2607,14 @@ func native_lib_finish(lgr: lg.Logger, opt &: Dr, o: lv.Options, ll_src: str, ok
         _rm := os.Remove(obj)
     end
     if rc != 0:
-        ret rc
+        ret native_lib_rc(opt, rc)
     end
     ret lib_write_api(opt, a, prog, final, stem)
+end
+
+func native_lib_rc(opt &: Dr, rc: int): int:
+    if rc != 0 and opt.native_auto:
+        ret RC_LLVM_LINK_FAILED
+    end
+    ret rc
 end

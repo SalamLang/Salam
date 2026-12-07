@@ -23,6 +23,37 @@ fi
 
 API_TOKEN="${GITHUB_TOKEN:-${GH_TOKEN:-}}"
 
+CDN_BASE="https://cdn.salamlang.ir"
+if [ -n "${SALAM_CDN+x}" ]; then
+    CDN_BASE="$SALAM_CDN"
+fi
+case "${SALAM_NO_CDN:-}" in
+'' | 0) ;;
+*) CDN_BASE="" ;;
+esac
+while :; do
+    case "$CDN_BASE" in
+    */) CDN_BASE="${CDN_BASE%/}" ;;
+    *) break ;;
+    esac
+done
+case "$CDN_BASE" in
+https://* | http://127.0.0.1 | http://127.0.0.1:* | http://localhost | http://localhost:*) ;;
+*) CDN_BASE="" ;;
+esac
+CDN_T="${SALAM_CDN_TIMEOUT:-8}"
+case "$CDN_T" in
+'' | *[!0-9]* | 0) CDN_T=8 ;;
+esac
+MIRROR_MODE=0
+ARCHIVE_FROM="github"
+SWAPPING=0
+STAGE_DIR=""
+BACKUP_DIR=""
+MARKER=""
+MIRROR_URL=""
+MIRROR_WHY=""
+
 MODIFY_PATH=1
 if [ -n "${SALAM_NO_MODIFY_PATH:-}" ]; then
     MODIFY_PATH=0
@@ -189,6 +220,9 @@ Options:
 Environment:
     SALAM_INSTALL_DIR, SALAM_VERSION, SALAM_OS, SALAM_ARCH, SALAM_PLATFORM,
     SALAM_NO_MODIFY_PATH, NO_COLOR, GITHUB_TOKEN
+    SALAM_CDN            mirror tried before GitHub (default
+        https://cdn.salamlang.ir; empty turns the mirror off)
+    SALAM_NO_CDN=1       never use the mirror
 
 USAGE
 }
@@ -318,11 +352,42 @@ progress_line() {
         "$(fmt_size $_done)" "$(fmt_size $_total)" "$_rate" "$_eta"
 }
 
+undo_swap() {
+    if [ -z "$BACKUP_DIR" ] || [ ! -d "$BACKUP_DIR" ]; then
+        return 0
+    fi
+
+    for _old in "$BACKUP_DIR"/*; do
+        if [ ! -e "$_old" ]; then
+            continue
+        fi
+
+        _back="$INSTALL_DIR/$(basename "$_old")"
+
+        if [ -d "$_old" ] || [ -d "$_back" ]; then
+            rm -rf "$_back" || return 1
+        fi
+
+        mv -f "$_old" "$_back" || return 1
+    done
+
+    rm -f "$MARKER"
+}
+
 # shellcheck disable=SC2329  # invoked from the traps below
 cleanup() {
     if [ -n "$DL_PID" ]; then
         kill "$DL_PID" 2>/dev/null || true
         DL_PID=""
+    fi
+
+    if [ "$SWAPPING" = 1 ]; then
+        SWAPPING=0
+        undo_swap || warn "could not put everything back; run the installer again to finish that"
+    fi
+
+    if [ -n "$STAGE_DIR" ] && [ -d "$STAGE_DIR" ]; then
+        rm -rf "$STAGE_DIR" || true
     fi
 
     if [ -n "$WORKDIR" ] && [ -d "$WORKDIR" ]; then
@@ -454,12 +519,54 @@ elif command -v ftp >/dev/null 2>&1; then
 fi
 
 WGET_FLAGS="--tries=3 --timeout=20"
+WGET_MIRROR_FLAGS="--tries=1 --timeout=$CDN_T"
 
 if [ "$DL_TOOL" = "wget" ]; then
     case "$(wget --help 2>&1 | head -n 5 || true)" in
-    *BusyBox* | *busybox*) WGET_FLAGS="-T 20" ;;
+    *BusyBox* | *busybox*)
+        WGET_FLAGS="-T 20"
+        WGET_MIRROR_FLAGS="-T $CDN_T"
+        ;;
     esac
 fi
+
+curl_net() {
+    if [ "$MIRROR_MODE" = 1 ]; then
+        printf '%s' "--retry 0 --proto-redir =https --connect-timeout $CDN_T -y $((CDN_T * 2)) -Y 1024"
+    else
+        printf '%s' "--retry 3 --retry-delay 2 --connect-timeout 20"
+    fi
+}
+
+wget_net() {
+    if [ "$MIRROR_MODE" = 1 ]; then
+        printf '%s' "$WGET_MIRROR_FLAGS"
+    else
+        printf '%s' "$WGET_FLAGS"
+    fi
+}
+
+mirror_usable() {
+    if [ -z "$CDN_BASE" ]; then
+        return 1
+    fi
+
+    case "$DL_TOOL" in
+    curl | wget) return 0 ;;
+    esac
+
+    return 1
+}
+
+mirror_url() {
+    case "$1" in
+    "$RELEASES_URL"/download/*)
+        if mirror_usable; then
+            printf '%s/releases/%s' "$CDN_BASE" "${1#"$RELEASES_URL"/download/}"
+        fi
+        ;;
+    esac
+}
 
 fetch_to_stdout() {
     _auth=""
@@ -475,19 +582,19 @@ fetch_to_stdout() {
     case "$DL_TOOL" in
     curl)
         if [ -n "$_auth" ]; then
-            curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 20 \
+            curl -fsSL $(curl_net) \
                 -A "$USER_AGENT" -H "$_auth" "$1"
         else
-            curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 20 \
+            curl -fsSL $(curl_net) \
                 -A "$USER_AGENT" "$1"
         fi
         ;;
     wget)
         if [ -n "$_auth" ]; then
-            wget $WGET_FLAGS -qO- -U "$USER_AGENT" \
+            wget $(wget_net) -qO- -U "$USER_AGENT" \
                 --header="$_auth" "$1"
         else
-            wget $WGET_FLAGS -qO- -U "$USER_AGENT" "$1"
+            wget $(wget_net) -qO- -U "$USER_AGENT" "$1"
         fi
         ;;
     fetch)
@@ -502,11 +609,11 @@ fetch_to_stdout() {
 fetch_to_file() {
     case "$DL_TOOL" in
     curl)
-        curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 20 \
+        curl -fsSL $(curl_net) \
             -A "$USER_AGENT" -o "$2" "$1"
         ;;
     wget)
-        wget $WGET_FLAGS -q -U "$USER_AGENT" -O "$2" "$1"
+        wget $(wget_net) -q -U "$USER_AGENT" -O "$2" "$1"
         ;;
     fetch)
         fetch -q -o "$2" "$1"
@@ -526,11 +633,16 @@ probe_url() {
     case "$DL_TOOL" in
     curl)
         net_err_reset
-        _headers=$(curl -sSL -I --connect-timeout 20 --max-time 60 \
-            -A "$USER_AGENT" "$1" 2>"${NET_ERR:-/dev/null}" || true)
+        if [ "$MIRROR_MODE" = 1 ]; then
+            _headers=$(curl -sSL -I --connect-timeout "$CDN_T" --max-time $((CDN_T * 3)) \
+                -A "$USER_AGENT" "$1" 2>"${NET_ERR:-/dev/null}" || true)
+        else
+            _headers=$(curl -sSL -I --connect-timeout 20 --max-time 60 \
+                -A "$USER_AGENT" "$1" 2>"${NET_ERR:-/dev/null}" || true)
+        fi
         ;;
     wget)
-        _headers=$(wget $WGET_FLAGS --spider -S -U "$USER_AGENT" "$1" 2>&1 || true)
+        _headers=$(wget $(wget_net) --spider -S -U "$USER_AGENT" "$1" 2>&1 || true)
         ;;
     fetch)
         _len=$(fetch -s "$1" 2>/dev/null || true)
@@ -603,12 +715,91 @@ elapsed_tenths() {
     fi
 }
 
+fetch_resume() {
+    case "$DL_TOOL" in
+    curl)
+        if [ "$MIRROR_MODE" = 1 ]; then
+            curl -fsSL --proto-redir =https --connect-timeout "$CDN_T" -y $((CDN_T * 2)) -Y 1024 \
+                -C - -A "$USER_AGENT" -o "$2" "$1"
+        else
+            curl -fsSL --connect-timeout 20 -y 60 -Y 1 -C - -A "$USER_AGENT" -o "$2" "$1"
+        fi
+        ;;
+    wget)
+        # shellcheck disable=SC2046  # the flags are meant to split
+        wget $(wget_net) -c -q -U "$USER_AGENT" -O "$2" "$1"
+        ;;
+    *)
+        rm -f "$2"
+        fetch_to_file "$1" "$2"
+        ;;
+    esac
+}
+
 download_file() {
+    _stalls=0
+    _limit=4
+
+    if [ "$MIRROR_MODE" = 1 ]; then
+        _limit=1
+    fi
+
+    while :; do
+        _before=0
+
+        if [ -f "$2" ]; then
+            _before=$(file_size "$2")
+        fi
+
+        if [ "$_before" -gt 0 ]; then
+            info "resuming after $(fmt_size "$_before")"
+        fi
+
+        if download_once "$1" "$2" "${3:-0}"; then
+            return 0
+        fi
+
+        case "$(net_error || true)" in
+        *416*)
+            if [ -s "$2" ]; then
+                return 0
+            fi
+            ;;
+        *404*)
+            return 1
+            ;;
+        esac
+
+        if [ "$DL_STATUS" = 33 ] || [ "$DL_STATUS" = 36 ]; then
+            rm -f "$2"
+        fi
+
+        _after=0
+
+        if [ -f "$2" ]; then
+            _after=$(file_size "$2")
+        fi
+
+        if [ "$_after" -gt "$_before" ]; then
+            _stalls=0
+        else
+            _stalls=$((_stalls + 1))
+
+            if [ "$_stalls" -ge "$_limit" ]; then
+                return 1
+            fi
+
+            sleep $((_stalls * 2))
+        fi
+
+        warn "the download was interrupted; trying again"
+    done
+}
+
+download_once() {
     _url=$1
     _dest=$2
     _total=${3:-0}
-
-    rm -f "$_dest"
 
     _start=$(now_seconds)
     _tenths=0
@@ -616,7 +807,7 @@ download_file() {
     net_err_reset
     DL_STATUS=0
 
-    fetch_to_file "$_url" "$_dest" >/dev/null 2>"${NET_ERR:-/dev/null}" &
+    fetch_resume "$_url" "$_dest" >/dev/null 2>"${NET_ERR:-/dev/null}" &
     DL_PID=$!
 
     if [ "$IS_TTY" = 1 ]; then
@@ -639,7 +830,6 @@ download_file() {
 
     if [ "$_rc" != 0 ] || [ ! -s "$_dest" ]; then
         status_end
-        rm -f "$_dest"
         return 1
     fi
 
@@ -725,7 +915,31 @@ tags_via_api() {
         sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' || true
 }
 
+mirror_tags() {
+    MIRROR_MODE=1
+
+    _mt=$(fetch_to_stdout "$CDN_BASE/releases/tags.txt" 2>/dev/null |
+        tr -d '\015' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n "$MAX_TAGS" || true)
+
+    if [ -z "$_mt" ]; then
+        _mt=$(fetch_to_stdout "$CDN_BASE/releases/latest" 2>/dev/null |
+            tr -d '\015' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1 || true)
+    fi
+
+    MIRROR_MODE=0
+    printf '%s\n' "$_mt"
+}
+
 candidate_tags() {
+    if mirror_usable; then
+        _tags=$(mirror_tags)
+
+        if [ -n "$(printf '%s' "$_tags" | tr -d ' \011\012')" ]; then
+            printf '%s\n' "$_tags"
+            return 0
+        fi
+    fi
+
     _tags=$({
         latest_tag_via_redirect
         tags_via_atom
@@ -738,13 +952,181 @@ candidate_tags() {
     printf '%s\n' "$_tags" |
         tr -d ' \011\015' |
         grep -v 'nightly' |
-        grep '.' |
+        grep -E '^v?[0-9]+\.[0-9]+\.[0-9]+' |
         awk '!seen[$0]++' |
         head -n "$MAX_TAGS" || true
 }
 
 asset_url() {
     printf '%s/download/v%s/salam-%s-%s.zip' "$RELEASES_URL" "$1" "$1" "$2"
+}
+
+sha256_of() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | awk '{print $1}'
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$1" | awk '{print $1}'
+    elif command -v sha256 >/dev/null 2>&1; then
+        sha256 -q "$1"
+    elif command -v openssl >/dev/null 2>&1; then
+        openssl dgst -sha256 "$1" | awk '{print $NF}'
+    else
+        return 1
+    fi
+}
+
+is_zip() {
+    [ "$(file_size "$1")" -ge 1024 ] &&
+        [ "$(dd if="$1" bs=1 count=2 2>/dev/null || true)" = "PK" ]
+}
+
+published_checksum() {
+    WANT=""
+    _try=1
+
+    while [ "$_try" -le 5 ]; do
+        _unpublished=0
+
+        for _src in "$URL.sha256" "$(mirror_url "$URL.sha256")"; do
+            if [ -z "$_src" ]; then
+                continue
+            fi
+
+            if [ "$_src" != "$URL.sha256" ]; then
+                MIRROR_MODE=1
+            fi
+
+            net_err_reset
+            _body=$(fetch_to_stdout "$_src" 2>"${NET_ERR:-/dev/null}" || true)
+            MIRROR_MODE=0
+            _sum=$(printf '%s\n' "$_body" | awk 'NF {print $1; exit}' | tr 'A-F' 'a-f')
+
+            case "$_sum" in
+            *[!0-9a-f]* | "") ;;
+            *)
+                if [ "${#_sum}" = 64 ]; then
+                    WANT=$_sum
+                    return 0
+                fi
+                ;;
+            esac
+
+            if [ "$_src" = "$URL.sha256" ]; then
+                case "$DL_TOOL" in
+                curl)
+                    case "$(net_error || true)" in
+                    *404*) _unpublished=1 ;;
+                    esac
+                    ;;
+                wget)
+                    # shellcheck disable=SC2046  # the flags are meant to split
+                    if wget $(wget_net) -S --spider -U "$USER_AGENT" "$_src" 2>&1 | grep -q ' 404 '; then
+                        _unpublished=1
+                    fi
+                    ;;
+                fetch)
+                    if fetch -o /dev/null "$_src" 2>&1 | grep -qi 'not found'; then
+                        _unpublished=1
+                    fi
+                    ;;
+                *)
+                    if ftp -V -o /dev/null "$_src" 2>&1 | grep -qiE '404|not found'; then
+                        _unpublished=1
+                    fi
+                    ;;
+                esac
+            fi
+        done
+
+        if [ "$_unpublished" = 1 ]; then
+            return 1
+        fi
+
+        sleep "$_try"
+        _try=$((_try + 1))
+    done
+
+    return 2
+}
+
+need_sha_tool() {
+    die "could not compute the checksum of $ASSET, so it cannot be verified" \
+        "install sha256sum, shasum or openssl and run the installer again" \
+        "or set SALAM_SKIP_CHECKSUM=1 to install without verifying; nothing was changed"
+}
+
+mirror_archive_ok() {
+    if [ -n "${SALAM_SKIP_CHECKSUM:-}" ]; then
+        return 0
+    fi
+
+    _msum=""
+
+    for _try in 1 2 3; do
+        MIRROR_MODE=1
+        _msum=$(fetch_to_stdout "$1.sha256" 2>/dev/null | awk 'NF {print $1; exit}' | tr 'A-F' 'a-f' || true)
+        MIRROR_MODE=0
+
+        if [ "${#_msum}" = 64 ]; then
+            break
+        fi
+
+        sleep "$_try"
+    done
+
+    case "$_msum" in
+    *[!0-9a-f]* | "") return 2 ;;
+    esac
+
+    if [ "${#_msum}" != 64 ]; then
+        return 2
+    fi
+
+    if ! _got=$(sha256_of "$ARCHIVE") || [ -z "$_got" ]; then
+        need_sha_tool
+    fi
+
+    if [ "$_msum" != "$(printf '%s' "$_got" | tr 'A-F' 'a-f')" ]; then
+        return 1
+    fi
+
+    info "sha256 verified: $_msum (mirror)"
+}
+
+check_archive() {
+    if [ -n "${SALAM_SKIP_CHECKSUM:-}" ]; then
+        warn "SALAM_SKIP_CHECKSUM is set; the archive was not verified"
+        return 0
+    fi
+
+    if published_checksum; then
+        _found=0
+    else
+        _found=$?
+    fi
+
+    if [ "$_found" = 1 ]; then
+        warn "no checksum is published for $ASSET; the archive was not verified"
+        return 0
+    fi
+
+    if [ "$_found" != 0 ]; then
+        die "could not download the checksum of $ASSET, so it cannot be verified" \
+            "nothing was changed; run the installer again, the download is kept"
+    fi
+
+    if ! _got=$(sha256_of "$ARCHIVE") || [ -z "$_got" ]; then
+        need_sha_tool
+    fi
+
+    _got=$(printf '%s' "$_got" | tr 'A-F' 'a-f')
+
+    if [ "$WANT" != "$_got" ]; then
+        MISMATCH="expected $WANT, got $_got"
+        return 1
+    fi
+
+    info "sha256 verified: $_got"
 }
 
 printf '\n' >&2
@@ -863,8 +1245,8 @@ SunOS | AIX | Haiku | GNU | *)
     case "$OS_NAME" in
     MINGW* | MSYS* | CYGWIN* | Windows_NT)
         die "this is a Windows shell, and Windows has its own installer" \
-            "run install.bat, or from PowerShell:" \
-            "  iwr -useb $RAW_URL/install.ps1 | iex"
+            "run install.bat, or from Command Prompt or PowerShell:" \
+            "  powershell -NoProfile -ExecutionPolicy Bypass -Command \"irm $RAW_URL/install.ps1 | iex\""
         ;;
     esac
 
@@ -1062,6 +1444,20 @@ DEFAULT_DIR=$(tidy_path "$HOME/.salam/bin")
 
 field "install to" "$INSTALL_DIR"
 
+STAGE_DIR="$INSTALL_DIR/.salam-new"
+BACKUP_DIR="$INSTALL_DIR/.salam-old"
+MARKER="$BACKUP_DIR/.swapping"
+
+if [ -f "$MARKER" ]; then
+    if ! undo_swap; then
+        die "could not put back the version an interrupted update was replacing" \
+            "its files are kept in $BACKUP_DIR" \
+            "close anything using $INSTALL_DIR and run the installer again"
+    fi
+
+    info "put back the version an interrupted update was replacing"
+fi
+
 PREVIOUS=""
 
 if [ -x "$INSTALL_DIR/salam" ]; then
@@ -1083,7 +1479,7 @@ if [ -z "$WORKDIR" ]; then
     mkdir -p "$WORKDIR" || die "could not create a temporary directory in ${TMPDIR:-/tmp}"
 fi
 
-ARCHIVE="$WORKDIR/salam.zip"
+ARCHIVE=""
 EXTRACT_DIR="$WORKDIR/extracted"
 NET_ERR="$WORKDIR/net.err"
 
@@ -1098,6 +1494,22 @@ PROBE_BLOCKED=0
 try_platforms() {
     for _plat in $PLATFORMS; do
         _try=$(asset_url "$1" "$_plat")
+        _mtry=$(mirror_url "$_try")
+
+        if [ -n "$_mtry" ]; then
+            MIRROR_MODE=1
+
+            if probe_url "$_mtry"; then
+                MIRROR_MODE=0
+                PLATFORM="$_plat"
+                ASSET="salam-$1-$_plat.zip"
+                URL="$_try"
+                TOTAL=$PROBE_SIZE
+                return 0
+            fi
+
+            MIRROR_MODE=0
+        fi
 
         if probe_url "$_try"; then
             PLATFORM="$_plat"
@@ -1231,13 +1643,61 @@ fi
 
 step "Downloading $ASSET"
 
-info "$URL"
+CACHE_DIR="$INSTALL_DIR/.salam-download"
 
-if [ "$TOTAL" -gt 0 ]; then
-    info "size: $(fmt_size "$TOTAL")"
+if ! mkdir -p "$CACHE_DIR" 2>/dev/null || [ ! -w "$CACHE_DIR" ]; then
+    CACHE_DIR="$WORKDIR"
 fi
 
-if ! download_file "$URL" "$ARCHIVE" "$TOTAL"; then
+ARCHIVE="$CACHE_DIR/$ASSET"
+
+MIRROR_URL=$(mirror_url "$URL")
+MIRROR_TRIED=0
+
+if [ -n "$MIRROR_URL" ]; then
+    MIRROR_TRIED=1
+    info "mirror: $MIRROR_URL"
+
+    if [ "$TOTAL" -gt 0 ]; then
+        info "size: $(fmt_size "$TOTAL")"
+    fi
+
+    MIRROR_MODE=1
+    ARCHIVE="$CACHE_DIR/$ASSET.mirror"
+
+    if download_file "$MIRROR_URL" "$ARCHIVE" "$TOTAL"; then
+        MIRROR_MODE=0
+
+        if ! is_zip "$ARCHIVE"; then
+            warn "the mirror did not send a zip archive; trying GitHub instead"
+            rm -f "$ARCHIVE"
+        elif mirror_archive_ok "$MIRROR_URL"; then
+            ARCHIVE_FROM="mirror"
+        elif [ "$?" = 1 ]; then
+            warn "the mirror copy does not match its checksum; trying GitHub instead"
+            rm -f "$ARCHIVE"
+        else
+            warn "the mirror sent no usable checksum; trying GitHub instead"
+        fi
+    else
+        MIRROR_MODE=0
+        MIRROR_WHY=$(net_error | head -n 1 || true)
+        warn "the mirror at $CDN_BASE did not answer${MIRROR_WHY:+ ($MIRROR_WHY)}; trying GitHub instead"
+    fi
+
+    MIRROR_MODE=0
+fi
+
+if [ "$ARCHIVE_FROM" != "mirror" ]; then
+    ARCHIVE="$CACHE_DIR/$ASSET"
+    info "$URL"
+
+    if [ "$TOTAL" -gt 0 ]; then
+        info "size: $(fmt_size "$TOTAL")"
+    fi
+fi
+
+if [ "$ARCHIVE_FROM" != "mirror" ] && ! download_file "$URL" "$ARCHIVE" "$TOTAL"; then
     NET_WHY=$(net_error || true)
 
     if [ -n "$NET_WHY" ]; then
@@ -1250,39 +1710,48 @@ if ! download_file "$URL" "$ARCHIVE" "$TOTAL"; then
         warn "$DL_TOOL exited with status $DL_STATUS"
     fi
 
+    TRIED="$URL"
+
+    if [ "$MIRROR_TRIED" = 1 ]; then
+        TRIED="$MIRROR_URL (mirror) and $URL (GitHub)"
+    fi
+
     case "$NET_WHY" in
     *404*)
         die "could not download $ASSET" \
-            "$URL" \
+            "tried $TRIED" \
             "that release publishes no $PLATFORM asset" \
             "browse what is available at $RELEASES_URL"
         ;;
     esac
 
     die "could not download $ASSET" \
-        "$URL" \
+        "tried $TRIED" \
         "" \
         "release downloads redirect to release-assets.githubusercontent.com," \
         "a different host from github.com - networks that block or proxy it" \
         "fail exactly like this while the rest of the script works" \
         "" \
         "otherwise that release may publish no $PLATFORM asset;" \
-        "browse what is available at $RELEASES_URL"
+        "download it by hand from $RELEASES_URL or ${CDN_BASE:-the mirror}/releases/," \
+        "then run this installer again, or unzip it into the install folder"
 fi
 
 SIZE=$(file_size "$ARCHIVE")
 
-if [ "$SIZE" -lt 1024 ]; then
-    die "the download produced only $(fmt_size "$SIZE"), which is no release archive" \
-        "try again, or download it by hand from $RELEASES_URL"
-fi
-
-MAGIC=$(dd if="$ARCHIVE" bs=1 count=2 2>/dev/null || true)
-
-if [ "$MAGIC" != "PK" ]; then
+if ! is_zip "$ARCHIVE"; then
+    rm -f "$ARCHIVE"
     die "the downloaded file is not a zip archive" \
         "something between here and GitHub replaced it - usually a proxy or a captive portal" \
         "download it by hand from $RELEASES_URL"
+fi
+
+if [ "$ARCHIVE_FROM" != "mirror" ] && ! check_archive; then
+    rm -f "$ARCHIVE"
+    die "the checksum of $ASSET does not match the published one" \
+        "$MISMATCH" \
+        "the download is corrupt or was replaced on the way; nothing was changed" \
+        "try again, or download it by hand from $RELEASES_URL"
 fi
 
 step "Extracting $ASSET"
@@ -1361,39 +1830,84 @@ if [ ! -w "$INSTALL_DIR" ]; then
         "choose a directory you own with --dir DIR, or re-run this under sudo"
 fi
 
-for _entry in "$BUNDLE"/*; do
-    if [ ! -e "$_entry" ]; then
-        continue
-    fi
+{
+    rm -rf "$STAGE_DIR"
+    mkdir -p "$STAGE_DIR" || die "cannot create $STAGE_DIR"
 
-    _name=$(basename "$_entry")
-    _target="$INSTALL_DIR/$_name"
-
-    if [ -d "$_entry" ]; then
-        info "copying $_name/"
-
-        rm -rf "$_target"
-
-        if ! cp -R "$_entry" "$_target" 2>/dev/null; then
-            warn "could not copy $_name/"
+    for _entry in "$BUNDLE"/*; do
+        if [ ! -e "$_entry" ]; then
+            continue
         fi
-    else
+
+        _name=$(basename "$_entry")
         info "copying $_name"
 
-        rm -f "$_target"
+        if ! cp -R "$_entry" "$STAGE_DIR/$_name" 2>/dev/null; then
+            die "could not copy $_name" \
+                "nothing was changed; check the free disk space and run the installer again"
+        fi
+    done
 
-        if ! cp "$_entry" "$_target" 2>/dev/null; then
-            if [ "$_name" = "salam" ]; then
-                die "could not write $_target" \
-                    "close anything still running salam and try again"
-            fi
+    chmod +x "$STAGE_DIR/salam" 2>/dev/null || true
 
-            warn "could not copy $_name"
+    if [ "$KERNEL" = "mac" ] && command -v xattr >/dev/null 2>&1; then
+        xattr -dr com.apple.quarantine "$STAGE_DIR" >/dev/null 2>&1 || true
+    fi
+
+    if [ -e "$INSTALL_DIR/salam" ]; then
+        info "checking that the new salam runs"
+
+        if ! NEW_OUT=$("$STAGE_DIR/salam" version 2>&1); then
+            die "the downloaded salam does not run on this machine; nothing was changed" \
+                "$NEW_OUT"
+        fi
+
+        if ! printf '%s\n' "$NEW_OUT" | tr ' \t\015' '\n\n\n' | grep -qxF "$VERSION"; then
+            die "the downloaded salam does not report version $VERSION; nothing was changed" \
+                "$NEW_OUT"
         fi
     fi
-done
 
-chmod +x "$INSTALL_DIR/salam" 2>/dev/null || true
+    put_in_place() {
+        _target="$INSTALL_DIR/$(basename "$1")"
+
+        if [ -d "$1" ]; then
+            if [ -e "$_target" ]; then
+                mv "$_target" "$BACKUP_DIR/" || die "could not replace $_target"
+            fi
+        elif [ -e "$_target" ]; then
+            cp -p "$_target" "$BACKUP_DIR/.partial" &&
+                mv -f "$BACKUP_DIR/.partial" "$BACKUP_DIR/$(basename "$1")" ||
+                die "could not back up $_target"
+        fi
+
+        mv -f "$1" "$_target" || die "could not replace $_target" \
+            "the previous version is still installed"
+    }
+
+    rm -rf "$BACKUP_DIR"
+    mkdir -p "$BACKUP_DIR" || die "cannot create $BACKUP_DIR"
+    : >"$MARKER"
+    SWAPPING=1
+
+    for _entry in "$STAGE_DIR"/*; do
+        if [ -d "$_entry" ]; then
+            put_in_place "$_entry"
+        fi
+    done
+
+    for _entry in "$STAGE_DIR"/*; do
+        if [ -f "$_entry" ] && [ "$(basename "$_entry")" != "salam" ]; then
+            put_in_place "$_entry"
+        fi
+    done
+
+    put_in_place "$STAGE_DIR/salam"
+
+    SWAPPING=0
+    rm -f "$MARKER"
+    rm -rf "$STAGE_DIR" "$BACKUP_DIR" "$INSTALL_DIR/.salam-download"
+}
 
 {
     printf 'channel=release\n'
@@ -1403,10 +1917,6 @@ chmod +x "$INSTALL_DIR/salam" 2>/dev/null || true
     printf 'installed_at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo unknown)"
     printf 'installer=install.sh\n'
 } >"$INSTALL_DIR/.salam-release" 2>/dev/null || true
-
-if [ "$KERNEL" = "mac" ] && command -v xattr >/dev/null 2>&1; then
-    xattr -dr com.apple.quarantine "$INSTALL_DIR" >/dev/null 2>&1 || true
-fi
 
 if [ -d "$INSTALL_DIR/std" ]; then
     info "standard library: $INSTALL_DIR/std"

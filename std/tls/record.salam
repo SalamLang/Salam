@@ -39,10 +39,10 @@ const ALERT_DECRYPT_ERROR := 51
 const ALERT_PROTOCOL_VERSION := 70
 const ALERT_INTERNAL_ERROR := 80
 
-const HANDSHAKE_READ_TIMEOUT_MS := 15000
+const HANDSHAKE_READ_TIMEOUT_MS := 10000
 
 struct RecordLayer:
-    pub fd: i64 = 0 - 1
+    pub fd: i64 = -1
     pub rx: Buf = Buf {}
     pub rpos: int = 0
     pub tx: Buf = Buf {}
@@ -57,6 +57,13 @@ struct RecordLayer:
     pub failed: bool = false
     pub err: str = ""
     pub read_deadline_ms: int = 0
+    pub frag_tls: bool = false
+    pub frag_tcp: bool = false
+    pub frag_sni: bool = false
+    pub frag_min: int = 5
+    pub frag_max: int = 20
+    pub frag_delay_ms: int = 0
+    pub frag_left: int = 0
 end
 
 func _rec_new(fd: i64): RecordLayer:
@@ -95,6 +102,12 @@ func _rec_flush(r &: RecordLayer): bool:
         ret true
     end
     n := r.tx.len
+    if r.frag_left > 0:
+        r.frag_left--
+        ok := _rec_flush_fragmented(r)
+        r.tx.len = 0
+        ret ok
+    end
     sent := rawsock.SendBytes(rawsock.FromFd(r.fd), r.tx.p, n)
     r.tx.len = 0
     if sent != n:
@@ -157,6 +170,35 @@ func _rec_need(r &: RecordLayer, n: int): bool:
         end
     end
     ret true
+end
+
+func _rec_read_raw(r &: RecordLayer, buf: void*, max: int): int:
+    left := r.rx.len - r.rpos
+    if left > 0:
+        mut take := max
+        if take > left:
+            take = left
+        end
+        mem.Copy(buf, _bufptr(r.rx, r.rpos), take as u64)
+        r.rpos += take
+        ret take
+    end
+    if r.eof:
+        ret 0
+    end
+    if r.read_deadline_ms > 0:
+        if not rawsock.WaitReadable(rawsock.FromFd(r.fd), r.read_deadline_ms):
+            _rec_fail(r, "timed out waiting for the peer")
+            r.eof = true
+            ret 0
+        end
+    end
+    n := rawsock.RecvBytes(rawsock.FromFd(r.fd), buf, max)
+    if n <= 0:
+        r.eof = true
+        ret 0
+    end
+    ret n
 end
 
 func _rec_buffered(r: RecordLayer): int:
@@ -314,7 +356,9 @@ func _rec_append(r &: RecordLayer, typ: int, p: void*, n: int): bool:
         end
         _tk12_aad(r.txk.seq, typ, n, r.taad)
         ctp := _bufptr(r.tx, r.tx.len)
-        _aead_seal(r.txk, r.tnonce, r.taad.p, r.taad.len, p, ctp, n, ((ctp as i64) + (n as i64)) as void*)
+        _aead_seal(
+            r.txk, r.tnonce, r.taad.p, r.taad.len, p, ctp, n, ((ctp as i64) + (n as i64)) as void*
+        )
         r.tx.len += n + 16
     else:
         hdr := _bufptr(r.tx, r.tx.len)
@@ -327,7 +371,16 @@ func _rec_append(r &: RecordLayer, typ: int, p: void*, n: int): bool:
         _bufreset(r.tnonce)
         _putzeros(r.tnonce, 12)
         _tk_nonce(r.txk, r.tnonce)
-        _aead_seal(r.txk, r.tnonce, hdr, REC_HEADER, ctp, ctp, n + 1, ((ctp as i64) + ((n + 1) as i64)) as void*)
+        _aead_seal(
+            r.txk,
+            r.tnonce,
+            hdr,
+            REC_HEADER,
+            ctp,
+            ctp,
+            n + 1,
+            ((ctp as i64) + ((n + 1) as i64)) as void*
+        )
         r.tx.len += n + 17
     end
     if not _tk_advance(r.txk):

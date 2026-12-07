@@ -1,5 +1,6 @@
 package semantic
 
+import mem
 import str
 
 include co "../sal_core.salam"
@@ -8,33 +9,43 @@ include at "../ast.salam"
 include i18 "../i18n.salam"
 include cc "../condcomp.salam"
 include pth "../sal_path.salam"
+include lp "../langpack.salam"
 
 func new_node_at(a &: at.Ast, kind: int, sp: co.SrcSpan): int:
     id := at.NewNode(a, kind)
     at.SetSpan(
-        a, id, sp.begin.line, sp.begin.col, sp.begin.index, sp.finish.line, sp.finish.col, sp.finish.index, sp.length
+        a,
+        id,
+        sp.begin.line,
+        sp.begin.col,
+        sp.begin.index,
+        sp.finish.line,
+        sp.finish.col,
+        sp.finish.index,
+        sp.length
     )
     ret id
 end
 
 func g_sanitize(ts: str): str:
-    mut out := ""
+    mut sb := str.NewBuilder()
+    defer str.BufFree(sb)
     n := str.Len(ts)
     repeat n in i:
         b := byte_at(ts, i)
         if b == 42:
-            out += "_ptr"
+            str.BufAppend(sb, "_ptr")
         else b == 91:
-            out += "_arr"
-        else b == 60 or b == 44:
-            out += "_"
+            str.BufAppend(sb, "_arr")
+        else b == 60 or b == 44 or b == 46:
+            str.BufAppend(sb, "_")
         else b == 62 or b == 32 or b == 93:
             continue
         else:
-            out += str.Substr(ts, i, 1)
+            str.BufAppendChar(sb, b)
         end
     end
-    ret out
+    ret co.Share(str.BufStr(sb))
 end
 
 func g_subst(a &: at.Ast, nid: int, params: Vector<str>, args: Vector<int>):
@@ -47,28 +58,28 @@ func g_subst(a &: at.Ast, nid: int, params: Vector<str>, args: Vector<int>):
     g_subst(a, n.b, params, args)
     g_subst(a, n.c, params, args)
     g_subst(a, n.d, params, args)
-    repeat n.list.len() in i:
-        g_subst(a, n.list.get(i), params, args)
+    repeat n.list.Len() in i:
+        g_subst(a, n.list.Get(i), params, args)
     end
-    repeat at.Dims(a, n.ext).len() in i2:
-        g_subst(a, at.Dims(a, n.ext).get(i2), params, args)
+    repeat at.Dims(a, n.ext).Len() in i2:
+        g_subst(a, at.Dims(a, n.ext).Get(i2), params, args)
     end
     if n.kind == at.AST_TYPE and str.Len(n.name) > 0:
-        repeat params.len() in pi:
-            if not str.Equals(n.name, params.get(pi)):
+        repeat params.Len() in pi:
+            if not str.Equals(n.name, params.Get(pi)):
                 continue
             end
-            ccid := at.Clone(a, args.get(pi))
+            ccid := at.Clone(a, args.Get(pi))
             cc := at.Get(a, ccid)
             mut nv := at.Get(a, nid)
             cc_depth := cc.ptr_depth != 0 ? cc.ptr_depth : (cc.is_pointer ? 1 : 0)
             n_depth := nv.ptr_depth != 0 ? nv.ptr_depth : (nv.is_pointer ? 1 : 0)
             depth := n_depth + cc_depth
             nv.name = cc.name
-            nv.list.free()
+            nv.list.Free()
             nv.list = Vector {} as Vector<int>
-            repeat cc.list.len() in k:
-                nv.list.push(cc.list.get(k))
+            repeat cc.list.Len() in k:
+                nv.list.Push(cc.list.Get(k))
             end
             nv.ptr_depth = depth
             nv.is_pointer = depth > 0
@@ -81,30 +92,32 @@ func g_subst(a &: at.Ast, nid: int, params: Vector<str>, args: Vector<int>):
             if cc.is_slice:
                 nv.is_slice = true
             end
-            if n_depth == 0 and at.Dims(a, nv.ext).len() == 0 and nv.elem_ptr_depth == 0 and not nv.is_slice:
+            if n_depth == 0 and at.Dims(a, nv.ext).Len() == 0 and nv.elem_ptr_depth == 0 and
+                not nv.is_slice:
                 nv.sema_type = cc.sema_type
-            else cc_depth == 0 and at.Dims(a, cc.ext).len() == 0 and cc.elem_ptr_depth == 0:
+            else cc_depth == 0 and at.Dims(a, cc.ext).Len() == 0 and cc.elem_ptr_depth == 0:
                 nv.sema_base_type = cc.sema_type
-            else cc_depth > 0 and at.Dims(a, cc.ext).len() == 0 and cc.elem_ptr_depth == 0 and not cc.is_slice and cc.sema_base_type >= 0:
+            else cc_depth > 0 and at.Dims(a, cc.ext).Len() == 0 and cc.elem_ptr_depth == 0 and
+                not cc.is_slice and cc.sema_base_type >= 0:
                 nv.sema_base_type = cc.sema_base_type
             end
             mut merged := Vector {} as Vector<int>
-            repeat at.Dims(a, cc.ext).len() in k2:
-                merged.push(at.Dims(a, cc.ext).get(k2))
+            repeat at.Dims(a, cc.ext).Len() in k2:
+                merged.Push(at.Dims(a, cc.ext).Get(k2))
             end
-            repeat at.Dims(a, nv.ext).len() in k3:
-                merged.push(at.Dims(a, nv.ext).get(k3))
+            repeat at.Dims(a, nv.ext).Len() in k3:
+                merged.Push(at.Dims(a, nv.ext).Get(k3))
             end
             at.Put(a, nid, nv)
             at.SetDims(a, nid, merged)
             break
         end
     end
-    if n.kind == at.AST_STRUCT_LIT and n.ty == 0 and n.list.len() == 0 and str.Len(n.name) > 0:
-        repeat params.len() in pj:
-            if str.Equals(n.name, params.get(pj)):
+    if n.kind == at.AST_STRUCT_LIT and n.ty == 0 and n.list.Len() == 0 and str.Len(n.name) > 0:
+        repeat params.Len() in pj:
+            if str.Equals(n.name, params.Get(pj)):
                 mut lv := at.Get(a, nid)
-                lv.ty = at.Clone(a, args.get(pj))
+                lv.ty = at.Clone(a, args.Get(pj))
                 lv.name = at.Get(a, lv.ty).name
                 at.Put(a, nid, lv)
                 break
@@ -146,9 +159,11 @@ func enum_ref_base(s &: Sema, a &: at.Ast, esym: int, sp: co.SrcSpan): int:
     mut sc := s.cur
     until sc != 0:
         scv := scope_at(s, sc)
-        repeat scv.symbols.len() in i:
-            pv := sym_at(s, scv.symbols.get(i))
-            if pv.kind == SYM_PACKAGE and pv.members != 0 and scope_lookup_local(s, pv.members, nm) == esym:
+        repeat scv.symbols.Len() in i:
+            pv := sym_at(s, scv.symbols.Get(i))
+            if pv.kind == SYM_PACKAGE and pv.members != 0 and scope_lookup_local(
+                s, pv.members, nm
+            ) == esym:
                 pid := new_node_at(a, at.AST_IDENTIFIER, sp)
                 at.SetName(a, pid, pv.name)
                 base := new_node_at(a, at.AST_MEMBER, sp)
@@ -171,16 +186,22 @@ func str_enum_zero(s &: Sema, a &: at.Ast, nid: int, tt: int): int:
     end
     sp := span_of(a, nid)
     msc := scope_at(s, sym_at(s, esym).members)
-    repeat msc.symbols.len() in i:
-        m := sym_at(s, msc.symbols.get(i))
+    repeat msc.symbols.Len() in i:
+        m := sym_at(s, msc.symbols.Get(i))
         if m.kind != SYM_ENUM_MEMBER:
             continue
         end
         base := enum_ref_base(s, a, esym, sp)
         if base == 0:
             serr(
-                s, 1, sp, co.Format1(
-                    i18.Tr("enum '%s' is not visible here, so '{}' cannot name its first member; import its package"), co.ArgStr(type_disp(s, tt))
+                s,
+                1,
+                sp,
+                co.Format1(
+                    i18.Tr(
+                        "enum '%s' is not visible here, so '{}' cannot name its first member; import its package"
+                    ),
+                    co.ArgStr(type_disp(s, tt))
                 )
             )
             ret sema_decorate(s, a, nid, sema_err_ty(s))
@@ -208,8 +229,8 @@ func check_type_param_zero(s &: Sema, a &: at.Ast, nid: int): int:
         if ssym != 0 and sym_at(s, ssym).members != 0:
             sp := span_of(a, nid)
             msc := scope_at(s, sym_at(s, ssym).members)
-            repeat msc.symbols.len() in fi:
-                f := sym_at(s, msc.symbols.get(fi))
+            repeat msc.symbols.Len() in fi:
+                f := sym_at(s, msc.symbols.Get(fi))
                 if f.kind != SYM_FIELD or f.ty < 0:
                     continue
                 end
@@ -276,8 +297,12 @@ func check_type_param_zero(s &: Sema, a &: at.Ast, nid: int): int:
         zero_lit_into(a, nid, tok.TK_KW_NULL, tok.ValueNone(), "null", true)
     else:
         serr(
-            s, 1, span_of(a, nid), co.Format1(
-                i18.Tr("type '%s' has no zero value to build with '{}'"), co.ArgStr(type_disp(s, tt))
+            s,
+            1,
+            span_of(a, nid),
+            co.Format1(
+                i18.Tr("type '%s' has no zero value to build with '{}'"),
+                co.ArgStr(type_disp(s, tt))
             )
         )
         ret sema_decorate(s, a, nid, sema_err_ty(s))
@@ -285,74 +310,148 @@ func check_type_param_zero(s &: Sema, a &: at.Ast, nid: int): int:
     ret sema_check_expr(s, a, nid)
 end
 
-func g_resolved_targs(a &: at.Ast, targ_nodes: Vector<int>, argtypes: Vector<int>): Vector<int>:
-    mut out := Vector {} as Vector<int>
-    repeat targ_nodes.len() in i:
-        cid := at.Clone(a, targ_nodes.get(i))
-        if i < argtypes.len() and argtypes.get(i) >= 0:
-            mut cv := at.Get(a, cid)
-            cv.sema_type = argtypes.get(i)
-            at.Put(a, cid, cv)
+func g_mark_resolved(s &: Sema, a &: at.Ast, cid: int, t: int):
+    mut cv := at.Get(a, cid)
+    cv.sema_type = t
+    depth := cv.ptr_depth != 0 ? cv.ptr_depth : (cv.is_pointer ? 1 : 0)
+    if depth > 0 and at.Dims(a, cv.ext).Len() == 0 and cv.elem_ptr_depth == 0 and not cv.is_slice:
+        mut base := t
+        mut k := 0
+        until k < depth and ty_at(s, base).kind == TY_PTR:
+            base = ty_at(s, base).pointee
+            k++
         end
-        out.push(cid)
+        cv.sema_base_type = base
+    end
+    at.Put(a, cid, cv)
+end
+
+func g_resolved_targs(s &: Sema, a &: at.Ast, targ_nodes: Vector<int>, argtypes: Vector<int>): Vector<int>:
+    mut out := Vector {} as Vector<int>
+    repeat targ_nodes.Len() in i:
+        cid := at.Clone(a, targ_nodes.Get(i))
+        if i < argtypes.Len() and argtypes.Get(i) >= 0:
+            g_mark_resolved(s, a, cid, argtypes.Get(i))
+        end
+        out.Push(cid)
     end
     ret out
 end
 
 func g_pre_resolve_targs(s &: Sema, a &: at.Ast, targ_nodes: Vector<int>): Vector<int>:
     mut out := Vector {} as Vector<int>
-    repeat targ_nodes.len() in i:
-        node := at.Get(a, targ_nodes.get(i))
-        t := sema_resolve_type(s, a, targ_nodes.get(i))
-        cid := at.Clone(a, targ_nodes.get(i))
+    repeat targ_nodes.Len() in i:
+        t := sema_resolve_type(s, a, targ_nodes.Get(i))
+        cid := at.Clone(a, targ_nodes.Get(i))
         if t >= 0:
-            mut cv := at.Get(a, cid)
-            cv.sema_type = t
-            depth := node.ptr_depth != 0 ? node.ptr_depth : (node.is_pointer ? 1 : 0)
-            if depth > 0 and at.Dims(a, node.ext).len() == 0 and node.elem_ptr_depth == 0 and not node.is_slice:
-                mut base := t
-                mut k := 0
-                until k < depth and ty_at(s, base).kind == TY_PTR:
-                    base = ty_at(s, base).pointee
-                    k++
-                end
-                cv.sema_base_type = base
-            end
-            at.Put(a, cid, cv)
+            g_mark_resolved(s, a, cid, t)
         end
-        out.push(cid)
+        out.Push(cid)
     end
     ret out
 end
 
 func g_instance_name(s &: Sema, base: str, argtypes: Vector<int>): str:
-    mut out := base
-    repeat argtypes.len() in i:
-        at_i := argtypes.get(i)
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    str.BufAppend(b, base)
+    repeat argtypes.Len() in i:
+        at_i := argtypes.Get(i)
         tn := type_distinct_sym(s, at_i) != 0 ? ty_at(s, at_i).name : type_to_string(s, at_i)
-        out = out + "_" + g_sanitize(tn)
+        str.BufAppend(b, "_")
+        str.BufAppend(b, g_sanitize(tn))
     end
-    ret out
+    ret co.Share(str.BufStr(b))
 end
 
 func g_template_key(a &: at.Ast, tmpl: int): str:
     tn := at.Get(a, tmpl)
-    file := pth.PathNormalize(tn.src_file)
+    file := co.Share(pth.PathNormalize(tn.src_file))
     if str.Len(file) == 0:
-        ret "#" + tmpl
+        ret co.Share("#" + tmpl)
     end
-    ret file + "#" + tn.begin_index + "#" + tn.name
+    ret co.Share(file + "#" + tn.begin_index + "#" + tn.name)
+end
+
+func g_type_key(s &: Sema, t: int): str:
+    if t < 0:
+        ret "v"
+    end
+    v := ty_at(s, t)
+    if v.distinct != 0:
+        ret str.Len(v.origin) > 0 ? co.Share("d" + v.origin) : co.Share("d" + v.distinct)
+    end
+    k := v.kind
+    if k == TY_STRUCT and v.decl > 0 and str.Len(sym_at(s, v.decl).generic_base) > 0:
+        ret co.Share("i" + sym_at(s, v.decl).name)
+    end
+    if k == TY_STRUCT or k == TY_ENUM or k == TY_DYN:
+        if str.Len(v.origin) > 0:
+            ret co.Share("o" + k + "." + v.origin)
+        end
+        ret co.Share("n" + k + "." + v.decl)
+    end
+    if k == TY_ARRAY:
+        ret co.Share("a" + v.length + "(" + g_type_key(s, v.elem) + ")")
+    end
+    if k == TY_SLICE or k == TY_VEC:
+        ret co.Share("s" + k + "(" + g_type_key(s, v.elem) + ")")
+    end
+    if k == TY_PTR:
+        ret co.Share("p(" + g_type_key(s, v.pointee) + ")")
+    end
+    if k == TY_MAP or k == TY_MAP_ITER:
+        ret co.Share("m" + k + "(" + g_type_key(s, v.key) + "," + g_type_key(s, v.elem) + ")")
+    end
+    if k == TY_FUNC or k == TY_VARIANT:
+        mut b := str.NewBuilder()
+        defer str.BufFree(b)
+        str.BufAppend(b, co.Share("f" + k + "." + v.length + "("))
+        str.BufAppend(b, g_type_key(s, v.elem))
+        repeat v.params.Len() in i:
+            str.BufAppend(b, ",")
+            str.BufAppend(b, g_type_key(s, v.params.Get(i)))
+        end
+        str.BufAppend(b, ")")
+        ret co.Share(str.BufStr(b))
+    end
+    ret co.Share("k" + k)
+end
+
+func g_instance_key(s &: Sema, a &: at.Ast, tmpl: int, argtypes: Vector<int>): str:
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    str.BufAppend(b, g_template_key(a, tmpl))
+    repeat argtypes.Len() in i:
+        str.BufAppend(b, "|")
+        str.BufAppend(b, g_type_key(s, argtypes.Get(i)))
+    end
+    ret co.Share(str.BufStr(b))
+end
+
+func decl_origin(a &: at.Ast, did: int): str:
+    if did <= 0:
+        ret ""
+    end
+    tn := at.Get(a, did)
+    if tn.synthetic:
+        ret ""
+    end
+    file := co.Share(pth.PathNormalize(tn.src_file))
+    if str.Len(file) == 0:
+        ret ""
+    end
+    ret co.Share(file + "#" + tn.begin_index + "#" + tn.name)
 end
 
 func g_name_taken(s &: Sema, name: str, key: str): bool:
-    if s.g_inst_owner.has(name):
-        ret not str.Equals(s.g_inst_owner.get(name), key)
+    if s.g_inst_owner.Has(name):
+        ret not str.Equals(s.g_inst_owner.Get(name), key)
     end
     ret scope_lookup_local(s, s.global, name) != 0
 end
 
-func g_unique_instance_name(s &: Sema, a &: at.Ast, tmpl: int, base: str): str:
-    key := g_template_key(a, tmpl)
+func g_unique_instance_name(s &: Sema, key: str, base: str): str:
     if not g_name_taken(s, base, key):
         ret base
     end
@@ -361,7 +460,7 @@ func g_unique_instance_name(s &: Sema, a &: at.Ast, tmpl: int, base: str): str:
         pkg = "main"
     end
     stem := base + "_" + g_sanitize(pkg)
-    mut name := stem
+    mut name := stem.Copy()
     mut n := 2
     until g_name_taken(s, name, key):
         name = stem + "_" + n
@@ -418,17 +517,31 @@ func iface_satisfied(
 ): bool:
     mut why := ""
     iface := sema_lookup_iface(s, _a, iface_name, sp, why)
+    if iface == 0 and str.Len(why) == 0 and gb_builtin_bound(iface_name) != 0:
+        ret gb_builtin_satisfied(s, concrete, gb_builtin_bound(iface_name), iface_name, tparam, sp)
+    end
     if iface == 0:
         if str.Len(why) > 0:
             serr(
-                s, 1, sp, co.Format3(
-                    i18.Tr("bound '%s' on type parameter '%s': %s"), co.ArgStr(iface_name), co.ArgStr(tparam), co.ArgStr(why)
+                s,
+                1,
+                sp,
+                co.Format3(
+                    i18.Tr("bound '%s' on type parameter '%s': %s"),
+                    co.ArgStr(iface_name),
+                    co.ArgStr(tparam),
+                    co.ArgStr(why)
                 )
             )
         else:
             serr(
-                s, 1, sp, co.Format2(
-                    i18.Tr("bound '%s' on type parameter '%s' is not an interface"), co.ArgStr(iface_name), co.ArgStr(tparam)
+                s,
+                1,
+                sp,
+                co.Format2(
+                    i18.Tr("bound '%s' on type parameter '%s' is not an interface"),
+                    co.ArgStr(iface_name),
+                    co.ArgStr(tparam)
                 )
             )
         end
@@ -450,23 +563,30 @@ func iface_satisfied(
     end
     if members == 0:
         serr(
-            s, 2, sp, co.Format2(
-                i18.Tr("'%s' does not satisfy '%s': no struct definition or `impl` block provides its methods"), co.ArgStr(type_disp(s, concrete)), co.ArgStr(iface_name)
+            s,
+            2,
+            sp,
+            co.Format2(
+                i18.Tr(
+                    "'%s' does not satisfy '%s': no struct definition or `impl` block provides its methods"
+                ),
+                co.ArgStr(type_disp(s, concrete)),
+                co.ArgStr(iface_name)
             )
         )
         ret false
     end
     mut all_ok := true
     ifm := scope_at(s, sym_at(s, iface).members)
-    repeat ifm.symbols.len() in i:
-        im := sym_at(s, ifm.symbols.get(i))
-        if im.kind != SYM_METHOD or im.overloads.len() == 0:
+    repeat ifm.symbols.Len() in i:
+        im := sym_at(s, ifm.symbols.Get(i))
+        if im.kind != SYM_METHOD or im.overloads.Len() == 0:
             continue
         end
         if str.Equals(im.name, CP_DYN_METHOD):
             continue
         end
-        want := sig_at(s, im.overloads.get(0))
+        want := sig_at(s, im.overloads.Get(0))
         mut smx := scope_lookup_local(s, members, im.name)
         mut have_m := smx != 0
         if have_m and sym_at(s, smx).kind != SYM_METHOD:
@@ -481,8 +601,14 @@ func iface_satisfied(
         end
         if not have_m:
             serr(
-                s, 2, sp, co.Format3(
-                    i18.Tr("'%s' does not implement interface '%s': missing method '%s'"), co.ArgStr(type_disp(s, concrete)), co.ArgStr(iface_name), co.ArgStr(im.name)
+                s,
+                2,
+                sp,
+                co.Format3(
+                    i18.Tr("'%s' does not implement interface '%s': missing method '%s'"),
+                    co.ArgStr(type_disp(s, concrete)),
+                    co.ArgStr(iface_name),
+                    co.ArgStr(im.name)
                 )
             )
             all_ok = false
@@ -490,24 +616,34 @@ func iface_satisfied(
         end
         smv := sym_at(s, smx)
         mut sig_ok := false
-        repeat smv.overloads.len() in k:
-            have := sig_at(s, smv.overloads.get(k))
-            if have.params.len() != want.params.len():
+        repeat smv.overloads.Len() in k:
+            have := sig_at(s, smv.overloads.Get(k))
+            if have.params.Len() != want.params.Len():
                 continue
             end
             mut pm := true
-            repeat want.params.len() in p:
-                if not type_equiv(s, have.params.get(p), want.params.get(p)):
+            repeat want.params.Len() in p:
+                if not type_equiv(s, have.params.Get(p), want.params.Get(p)):
                     pm = false
                     break
                 end
             end
             if pm and type_equiv(s, have.ret_type, want.ret_type):
                 sig_ok = true
-                if have.decl != 0 and want.decl != 0 and at.Get(_a, have.decl).is_mut and not at.Get(_a, want.decl).is_mut:
+                if have.decl != 0 and want.decl != 0 and at.Get(
+                    _a, have.decl
+                ).is_mut and not at.Get(_a, want.decl).is_mut:
                     serr(
-                        s, 2, sp, co.Format3(
-                            i18.Tr("'%s' implements '%s' as 'mut func', but interface '%s' declares it without 'mut'; add 'mut' to the interface method"), co.ArgStr(type_disp(s, concrete)), co.ArgStr(im.name), co.ArgStr(iface_name)
+                        s,
+                        2,
+                        sp,
+                        co.Format3(
+                            i18.Tr(
+                                "'%s' implements '%s' as 'mut func', but interface '%s' declares it without 'mut'; add 'mut' to the interface method"
+                            ),
+                            co.ArgStr(type_disp(s, concrete)),
+                            co.ArgStr(im.name),
+                            co.ArgStr(iface_name)
                         )
                     )
                     all_ok = false
@@ -517,8 +653,16 @@ func iface_satisfied(
         end
         if not sig_ok:
             serr(
-                s, 2, sp, co.Format3(
-                    i18.Tr("'%s' implements method '%s' with a signature that does not match interface '%s'"), co.ArgStr(type_disp(s, concrete)), co.ArgStr(im.name), co.ArgStr(iface_name)
+                s,
+                2,
+                sp,
+                co.Format3(
+                    i18.Tr(
+                        "'%s' implements method '%s' with a signature that does not match interface '%s'"
+                    ),
+                    co.ArgStr(type_disp(s, concrete)),
+                    co.ArgStr(im.name),
+                    co.ArgStr(iface_name)
                 )
             )
             all_ok = false
@@ -532,7 +676,7 @@ func g_check_bounds(
 ): bool:
     mut ok := true
     repeat at.TyparamCount(a, tmpl) in i:
-        if i >= argtypes.len():
+        if i >= argtypes.Len():
             break
         end
         bound := at.TyparamBound(a, tmpl, i)
@@ -540,21 +684,18 @@ func g_check_bounds(
             mut pos := 0
             until pos <= str.Len(bound):
                 nxt := str.IndexFrom(bound, "+", pos)
-                mut piece := ""
-                if nxt < 0:
-                    piece = str.Trim(str.Substr(bound, pos, str.Len(bound) - pos))
-                    pos = str.Len(bound) + 1
-                else:
-                    piece = str.Trim(str.Substr(bound, pos, nxt - pos))
-                    pos = nxt + 1
-                end
+                stop := nxt < 0 ? str.Len(bound) : nxt
+                piece := str.Trim(str.Substr(bound, pos, stop - pos))
+                pos = stop + 1
                 if str.Len(piece) > 0:
+                    subst := gb_subst_text(s, a, piece, tmpl, argtypes)
                     if not iface_satisfied(
-                        s, a, argtypes.get(i), piece, at.Typaram(a, tmpl, i), sp
+                        s, a, argtypes.Get(i), subst, at.Typaram(a, tmpl, i), sp
                     ):
                         ok = false
                     end
                 end
+                mem.Free(piece as void*)
             end
         end
     end
@@ -614,18 +755,18 @@ end
 func coerce_arg_box(s &: Sema, a &: at.Ast, call: int, i: int, pt: int, att: int):
     nb := coerce_box_value(s, a, pt, at.Child(a, call, i), att)
     mut cn := at.Get(a, call)
-    cn.list.set(i, nb)
+    cn.list.Set(i, nb)
     at.Put(a, call, cn)
 end
 
 func note_dyn_default_call(s &: Sema, a &: at.Ast, call: int, sigid: int):
     sg := sig_at(s, sigid)
     mut i := at.ChildCount(a, call)
-    until sg.decl != 0 and i < sg.params.len():
-        pt := sg.params.get(i)
+    until sg.decl != 0 and i < sg.params.Len():
+        pt := sg.params.Get(i)
         if pt >= 0 and ty_at(s, pt).kind == TY_DYN:
-            s.dyn_default_calls.push(call)
-            s.dyn_default_decls.push(sg.decl)
+            s.dyn_default_calls.Push(call)
+            s.dyn_default_decls.Push(sg.decl)
             ret
         end
         i++
@@ -640,9 +781,9 @@ func coerce_call_args(
     end
     sg := sig_at(s, sigid)
     mut i := 0
-    until i < at.ChildCount(a, call) and i < sg.params.len() and i < argtypes.len():
-        pt := sg.params.get(i)
-        att := argtypes.get(i)
+    until i < at.ChildCount(a, call) and i < sg.params.Len() and i < argtypes.Len():
+        pt := sg.params.Get(i)
+        att := argtypes.Get(i)
         if param_is_ref(s, a, sigid, i) or not coerce_arg_to_opt(s, a, call, i, pt, att):
             coerce_arg_box(s, a, call, i, pt, att)
         end
@@ -661,9 +802,9 @@ func coerce_args_to_slice(
     end
     sg := sig_at(s, sigid)
     mut i := 0
-    until i < at.ChildCount(a, call) and i < sg.params.len() and i < argtypes.len():
-        pt := sg.params.get(i)
-        if array_fits_slice(s, pt, argtypes.get(i)) and not param_is_ref(s, a, sigid, i):
+    until i < at.ChildCount(a, call) and i < sg.params.Len() and i < argtypes.Len():
+        pt := sg.params.Get(i)
+        if array_fits_slice(s, pt, argtypes.Get(i)) and not param_is_ref(s, a, sigid, i):
             arg := at.Child(a, call, i)
             sl := new_node_at(a, at.AST_SLICE, span_of(a, arg))
             mut sv := at.Get(a, sl)
@@ -672,7 +813,9 @@ func coerce_args_to_slice(
             at.Put(a, sl, sv)
             _ds := sema_decorate(s, a, sl, pt)
             mut root := arg
-            until root != 0 and (at.KindOf(a, root) == at.AST_MEMBER or at.KindOf(a, root) == at.AST_INDEX or at.KindOf(a, root) == at.AST_SLICE):
+            until root != 0 and
+                (at.KindOf(a, root) == at.AST_MEMBER or at.KindOf(a, root) == at.AST_INDEX or
+                    at.KindOf(a, root) == at.AST_SLICE):
                 root = at.Get(a, root).a
             end
             if root != 0 and at.KindOf(a, root) == at.AST_IDENTIFIER:
@@ -686,7 +829,7 @@ func coerce_args_to_slice(
                 end
             end
             mut cn := at.Get(a, call)
-            cn.list.set(i, sl)
+            cn.list.Set(i, sl)
             at.Put(a, call, cn)
         end
         i++
@@ -697,30 +840,39 @@ func g_instantiate_func(
     s &: Sema, a &: at.Ast, tmpl: int, targ_nodes: Vector<int>, sp: co.SrcSpan
 ): int:
     tn := at.Get(a, tmpl)
-    if targ_nodes.len() != at.Typarams(a, tn.ext).len():
+    if targ_nodes.Len() != at.Typarams(a, tn.ext).Len():
         serr(
-            s, 1, sp, co.Format4(
-                i18.Tr("generic '%s' expects %zu type argument%s, got %zu"), co.ArgStr(tn.name), co.ArgUint(at.Typarams(a, tn.ext).len() as u64), co.ArgStr(plural_suffix(at.Typarams(a, tn.ext).len())), co.ArgUint(targ_nodes.len() as u64)
+            s,
+            1,
+            sp,
+            co.Format4(
+                i18.Tr("generic '%s' expects %zu type argument%s, got %zu"),
+                co.ArgStr(tn.name),
+                co.ArgUint(at.Typarams(a, tn.ext).Len() as u64),
+                co.ArgStr(plural_suffix(at.Typarams(a, tn.ext).Len())),
+                co.ArgUint(targ_nodes.Len() as u64)
             )
         )
         ret 0
     end
     mut argtypes := Vector {} as Vector<int>
-    defer argtypes.free()
-    repeat targ_nodes.len() in i:
-        argtypes.push(g_check_targ(s, a, sema_resolve_type(s, a, targ_nodes.get(i)), sp))
+    defer argtypes.Free()
+    repeat targ_nodes.Len() in i:
+        argtypes.Push(g_check_targ(s, a, sema_resolve_type(s, a, targ_nodes.Get(i)), sp))
     end
     each at_i in argtypes:
         if at_i >= 0 and ty_at(s, at_i).kind == TY_ERROR:
             ret 0
         end
     end
-    iname := g_unique_instance_name(s, a, tmpl, g_instance_name(s, tn.name, argtypes))
+    ikey := g_instance_key(s, a, tmpl, argtypes)
+    iname := g_unique_instance_name(s, ikey, g_instance_name(s, tn.name, argtypes))
     existing := scope_lookup_local(s, s.global, iname)
     if existing != 0:
         ret existing
     end
-    s.g_inst_owner.put(iname, g_template_key(a, tmpl))
+    s.g_inst_owner.Put(iname, ikey)
+    g_note_site(s, iname, sp)
     save_lang := s.lang
     if str.Len(tn.origin_lang) > 0:
         s.lang = tn.origin_lang
@@ -732,9 +884,9 @@ func g_instantiate_func(
     iv.synthetic = true
     iv.home_pkg = derive_pkg_name_of(s, s.gen_pkg != 0 ? s.gen_pkg : s.global)
     at.Put(a, inst, iv)
-    rargs := g_resolved_targs(a, targ_nodes, argtypes)
+    rargs := g_resolved_targs(s, a, targ_nodes, argtypes)
     g_subst(a, inst, at.Typarams(a, tn.ext), rargs)
-    rargs.free()
+    rargs.Free()
     at.ClearTyparams(a, inst)
     at.AddChild(a, s.program, inst)
     fsym := get_or_make_func(s, s.global, iname, SYM_FUNC)
@@ -745,10 +897,10 @@ func g_instantiate_func(
     sym_put(s, fsym, fv)
     fsig := build_sig(s, a, inst, 0)
     mut fv2 := sym_at(s, fsym)
-    fv2.overloads.push(fsig)
+    fv2.overloads.Push(fsig)
     sym_put(s, fsym, fv2)
     if bounds_ok:
-        s.pending.push(inst)
+        s.pending.Push(inst)
     end
     s.lang = save_lang
     ret fsym
@@ -764,7 +916,7 @@ func g_unify(s &: Sema, a &: at.Ast, pty: int, att: int, tname: str): int:
     end
     pn := intrinsic_type_canon(p.name)
     mut v := ty_at(s, att)
-    if str.Equals(p.name, tname) and at.Dims(a, p.ext).len() == 0:
+    if str.Equals(p.name, tname) and at.Dims(a, p.ext).Len() == 0:
         if p.is_slice:
             if v.kind == TY_SLICE or v.kind == TY_ARRAY:
                 ret v.elem
@@ -779,37 +931,53 @@ func g_unify(s &: Sema, a &: at.Ast, pty: int, att: int, tname: str): int:
         end
         ret att
     end
-    if p.is_tuple and p.list.len() == 1:
-        sema_load_opt_prelude(s, a)
+    if str.Equals(p.name, "func") and v.kind == TY_FUNC and not p.is_pointer:
+        mut kf := p.list.Len()
+        if v.params.Len() < kf:
+            kf = v.params.Len()
+        end
+        repeat kf in fi:
+            uf := g_unify(s, a, p.list.Get(fi), v.params.Get(fi), tname)
+            if uf >= 0:
+                ret uf
+            end
+        end
+        if p.ty != 0 and v.elem >= 0:
+            ret g_unify(s, a, p.ty, v.elem, tname)
+        end
+        ret TYPE_NONE
+    end
+    if p.is_tuple and p.list.Len() == 1:
+        sema_load_err_prelude(s, a)
         if v.kind == TY_NULL:
             ret TYPE_NONE
         end
         if opt_inner(s, att) == TYPE_NONE:
-            ret g_unify(s, a, p.list.get(0), att, tname)
+            ret g_unify(s, a, p.list.Get(0), att, tname)
         end
     end
     mut vt := att
-    if p.is_pointer and p.list.len() > 0 and not p.is_slice and p.ptr_depth <= 1:
+    if p.is_pointer and p.list.Len() > 0 and not p.is_slice and p.ptr_depth <= 1:
         if v.kind != TY_PTR or v.pointee < 0:
             ret TYPE_NONE
         end
         vt = v.pointee
         v = ty_at(s, v.pointee)
     end
-    if str.Equals(pn, "Vector") and v.kind == TY_VEC and p.list.len() >= 1:
-        ret g_unify(s, a, p.list.get(0), v.elem, tname)
+    if str.Equals(pn, "Vector") and v.kind == TY_VEC and p.list.Len() >= 1:
+        ret g_unify(s, a, p.list.Get(0), v.elem, tname)
     end
     if str.Equals(pn, "HashMap") and v.kind == TY_MAP:
         mut u := TYPE_NONE
-        if p.list.len() >= 1:
-            u = g_unify(s, a, p.list.get(0), v.key, tname)
+        if p.list.Len() >= 1:
+            u = g_unify(s, a, p.list.Get(0), v.key, tname)
         end
-        if u < 0 and p.list.len() >= 2:
-            u = g_unify(s, a, p.list.get(1), v.elem, tname)
+        if u < 0 and p.list.Len() >= 2:
+            u = g_unify(s, a, p.list.Get(1), v.elem, tname)
         end
         ret u
     end
-    if p.list.len() > 0 and v.kind == TY_VARIANT and enum_data_sym(s, vt) != 0:
+    if p.list.Len() > 0 and v.kind == TY_VARIANT and enum_data_sym(s, vt) != 0:
         esn := sym_at(s, enum_data_sym(s, vt)).name
         mut pbase := p.name
         pdot := str.IndexOf(pbase, ".")
@@ -819,28 +987,30 @@ func g_unify(s &: Sema, a &: at.Ast, pty: int, att: int, tname: str): int:
         cs0 := enum_case_struct(s, vt, 0)
         if str.Equals(pbase, esn) and cs0 != 0:
             eargs := sym_at(s, cs0).generic_args
-            mut k2 := p.list.len()
-            if eargs.len() < k2:
-                k2 = eargs.len()
+            mut k2 := p.list.Len()
+            if eargs.Len() < k2:
+                k2 = eargs.Len()
             end
             repeat k2 in i2:
-                u3 := g_unify(s, a, p.list.get(i2), eargs.get(i2), tname)
+                u3 := g_unify(s, a, p.list.Get(i2), eargs.Get(i2), tname)
                 if u3 >= 0:
                     ret u3
                 end
             end
         end
     end
-    if p.list.len() > 0 and v.kind == TY_STRUCT and v.decl != 0:
+    if p.list.Len() > 0 and v.kind == TY_STRUCT and v.decl != 0:
         isym := sym_at(s, v.decl)
-        if str.Len(isym.generic_base) > 0 and (str.Equals(isym.generic_base, p.name) or str.Equals(isym.generic_base, pn)):
-            mut k := p.list.len()
-            if isym.generic_args.len() < k:
-                k = isym.generic_args.len()
+        if str.Len(
+            isym.generic_base
+        ) > 0 and (str.Equals(isym.generic_base, p.name) or str.Equals(isym.generic_base, pn)):
+            mut k := p.list.Len()
+            if isym.generic_args.Len() < k:
+                k = isym.generic_args.Len()
             end
             repeat k in i:
                 u2 := g_unify(
-                    s, a, p.list.get(i), isym.generic_args.get(i), tname
+                    s, a, p.list.Get(i), isym.generic_args.Get(i), tname
                 )
                 if u2 >= 0:
                     ret u2
@@ -867,8 +1037,8 @@ func g_localize_instance(s &: Sema, a &: at.Ast, t: int, sp: co.SrcSpan): int:
     tv.name = isym.generic_base
     tv.synthetic = true
     at.Put(a, tnid, tv)
-    repeat isym.generic_args.len() in i:
-        at.AddChild(a, tnid, g_type_to_ast(s, a, isym.generic_args.get(i), sp))
+    repeat isym.generic_args.Len() in i:
+        at.AddChild(a, tnid, g_type_to_ast(s, a, isym.generic_args.Get(i), sp))
     end
     lt_at := sema_resolve_type(s, a, tnid)
     if lt_at >= 0 and ty_at(s, lt_at).kind == TY_STRUCT:
@@ -877,16 +1047,16 @@ func g_localize_instance(s &: Sema, a &: at.Ast, t: int, sp: co.SrcSpan): int:
     ret t
 end
 
-func g_infer_call(
-    s &: Sema, a &: at.Ast, tsym: int, argtypes: Vector<int>, sp: co.SrcSpan, expected: int
-): int:
-    tmpl := sym_at(s, tsym).decl
+func g_infer_targs(
+    s &: Sema, a &: at.Ast, tmpl: int, tname: str, argtypes: Vector<int>, sp: co.SrcSpan,
+    expected: int, targ_nodes &: Vector<int>
+): bool:
     tv := at.Get(a, tmpl)
     mut required := 0
     mut total := 0
     mut seen_default := false
-    repeat tv.list.len() in i:
-        param := at.Get(a, tv.list.get(i))
+    repeat tv.list.Len() in i:
+        param := at.Get(a, tv.list.Get(i))
         if param.kind != at.AST_PARAM:
             continue
         end
@@ -897,38 +1067,57 @@ func g_infer_call(
             required++
         end
     end
-    if argtypes.len() < required or (not tv.is_variadic and argtypes.len() > total):
-        tname := sym_at(s, tsym).name
+    if argtypes.Len() < required or (not tv.is_variadic and argtypes.Len() > total):
         if tv.is_variadic:
             serr(
-                s, 12, sp, co.Format4(
-                    i18.Tr("'%s' expects at least %zu argument%s, got %zu"), co.ArgStr(tname), co.ArgUint(required as u64), co.ArgStr(plural_suffix(required)), co.ArgUint(argtypes.len() as u64)
+                s,
+                12,
+                sp,
+                co.Format4(
+                    i18.Tr("'%s' expects at least %zu argument%s, got %zu"),
+                    co.ArgStr(tname),
+                    co.ArgUint(required as u64),
+                    co.ArgStr(plural_suffix(required)),
+                    co.ArgUint(argtypes.Len() as u64)
                 )
             )
         else required == total:
             serr(
-                s, 12, sp, co.Format4(
-                    i18.Tr("'%s' expects %zu argument%s, got %zu"), co.ArgStr(tname), co.ArgUint(total as u64), co.ArgStr(plural_suffix(total)), co.ArgUint(argtypes.len() as u64)
+                s,
+                12,
+                sp,
+                co.Format4(
+                    i18.Tr("'%s' expects %zu argument%s, got %zu"),
+                    co.ArgStr(tname),
+                    co.ArgUint(total as u64),
+                    co.ArgStr(plural_suffix(total)),
+                    co.ArgUint(argtypes.Len() as u64)
                 )
             )
         else:
             serr(
-                s, 12, sp, co.Format4(
-                    i18.Tr("'%s' expects %zu to %zu arguments, got %zu"), co.ArgStr(tname), co.ArgUint(required as u64), co.ArgUint(total as u64), co.ArgUint(argtypes.len() as u64)
+                s,
+                12,
+                sp,
+                co.Format4(
+                    i18.Tr("'%s' expects %zu to %zu arguments, got %zu"),
+                    co.ArgStr(tname),
+                    co.ArgUint(required as u64),
+                    co.ArgUint(total as u64),
+                    co.ArgUint(argtypes.Len() as u64)
                 )
             )
         end
-        ret 0
+        ret false
     end
-    mut targ_nodes := Vector {} as Vector<int>
-    repeat at.Typarams(a, tv.ext).len() in t:
-        tpn := at.Typarams(a, tv.ext).get(t)
+    repeat at.Typarams(a, tv.ext).Len() in t:
+        tpn := at.Typarams(a, tv.ext).Get(t)
         mut bound := TYPE_NONE
         mut pi := 0
-        until pi < tv.list.len() and pi < argtypes.len():
-            p := at.Get(a, tv.list.get(pi))
+        until pi < tv.list.Len() and pi < argtypes.Len():
+            p := at.Get(a, tv.list.Get(pi))
             if p.kind == at.AST_PARAM:
-                u := g_unify(s, a, p.ty, argtypes.get(pi), tpn)
+                u := g_unify(s, a, p.ty, argtypes.Get(pi), tpn)
                 if u >= 0:
                     bound = u
                     if ty_at(s, u).kind == TY_ARRAY and not p.is_ref:
@@ -943,10 +1132,12 @@ func g_infer_call(
             bound = g_unify(s, a, tv.ty, expected, tpn)
         end
         if bound < 0:
-            mut pi2 := argtypes.len()
-            until pi2 < tv.list.len():
-                p2 := at.Get(a, tv.list.get(pi2))
-                if p2.kind == at.AST_PARAM and p2.a != 0 and p2.ty != 0 and str.Equals(at.Get(a, p2.ty).name, tpn):
+            mut pi2 := argtypes.Len()
+            until pi2 < tv.list.Len():
+                p2 := at.Get(a, tv.list.Get(pi2))
+                if p2.kind == at.AST_PARAM and p2.a != 0 and p2.ty != 0 and str.Equals(
+                    at.Get(a, p2.ty).name, tpn
+                ):
                     bound = sema_check_expr(s, a, p2.a)
                     if bound >= 0:
                         break
@@ -957,28 +1148,1031 @@ func g_infer_call(
         end
         if bound < 0:
             serr(
-                s, 1, sp, co.Format2(
-                    i18.Tr("cannot infer type parameter '%s' of generic function '%s'"), co.ArgStr(tpn), co.ArgStr(tv.name)
+                s,
+                1,
+                sp,
+                co.Format2(
+                    i18.Tr("cannot infer type parameter '%s' of generic function '%s'"),
+                    co.ArgStr(tpn),
+                    co.ArgStr(tv.name)
                 )
             )
-            targ_nodes.free()
-            ret 0
+            ret false
         end
-        targ_nodes.push(g_type_to_ast(s, a, bound, sp))
+        targ_nodes.Push(g_type_to_ast(s, a, bound, sp))
+    end
+    ret true
+end
+
+func g_infer_call(
+    s &: Sema, a &: at.Ast, tsym: int, argtypes: Vector<int>, sp: co.SrcSpan, expected: int
+): int:
+    tmpl := sym_at(s, tsym).decl
+    mut targ_nodes := Vector {} as Vector<int>
+    if not g_infer_targs(
+        s, a, tmpl, sym_at(s, tsym).name, argtypes, sp, expected, targ_nodes
+    ):
+        targ_nodes.Free()
+        ret 0
     end
     g_result := g_instantiate_func(s, a, tmpl, targ_nodes, sp)
-    targ_nodes.free()
+    targ_nodes.Free()
     ret g_result
 end
 
 func g_check_targ(s &: Sema, _a &: at.Ast, t: int, sp: co.SrcSpan): int:
     if t >= 0 and ty_at(s, t).kind == TY_ARRAY:
         serr(
-            s, 98, sp, co.Format1(
-                i18.Tr("a fixed array ('%s') cannot be a type argument; wrap it in a struct or use a slice"), co.ArgStr(type_disp(s, t))
+            s,
+            98,
+            sp,
+            co.Format1(
+                i18.Tr(
+                    "a fixed array ('%s') cannot be a type argument; wrap it in a struct or use a slice"
+                ),
+                co.ArgStr(type_disp(s, t))
             )
         )
         ret sema_err_ty(s)
     end
     ret t
+end
+
+func gb_builtin_bound(name: str): int:
+    if str.Equals(name, "Ordered") or lp.IdentEqual(name, "مرتب"):
+        ret 1
+    end
+    if str.Equals(name, "Numeric") or lp.IdentEqual(name, "عددی"):
+        ret 2
+    end
+    if str.Equals(name, "Hashable") or lp.IdentEqual(name, "هش‌پذیر"):
+        ret 3
+    end
+    if str.Equals(name, "Equatable") or lp.IdentEqual(name, "برابرپذیر"):
+        ret 4
+    end
+    ret 0
+end
+
+func gb_builtin_satisfied(
+    s &: Sema, concrete: int, which: int, bound: str, tparam: str, sp: co.SrcSpan
+): bool:
+    if concrete < 0 or type_is_error(s, concrete):
+        ret true
+    end
+    k := ty_at(s, concrete).kind
+    isnum := type_is_numeric(s, concrete)
+    texty := k == TY_STR or k == TY_CHAR or k == TY_UCHAR
+    mut ok := false
+    if which == 1:
+        ok = isnum or texty
+    else which == 2:
+        ok = isnum
+    else which == 3:
+        ok = type_is_integer(s, concrete) or texty or k == TY_BOOL or k == TY_ENUM
+    else:
+        ok = isnum or texty or k == TY_BOOL or k == TY_ENUM or k == TY_VARIANT
+    end
+    if not ok:
+        serr(
+            s,
+            2,
+            sp,
+            co.Format3(
+                i18.Tr("'%s' does not satisfy the built-in constraint '%s' of type parameter '%s'"),
+                co.ArgStr(type_disp(s, concrete)),
+                co.ArgStr(bound),
+                co.ArgStr(tparam)
+            )
+        )
+    end
+    ret ok
+end
+
+func g_note_site(s &: Sema, iname: str, sp: co.SrcSpan):
+    if (sp.begin.line as int) == 0:
+        ret
+    end
+    site := co.Share(co.Format2("%s:%zu", co.ArgStr(s.file), co.ArgUint(sp.begin.line as u64)))
+    s.g_inst_site.Put(iname, site)
+end
+
+func gb_count(names &: Vector<str>, name: str): int:
+    mut c := 0
+    each x in names:
+        if str.Equals(x, name):
+            c++
+        end
+    end
+    ret c
+end
+
+func gb_index_of(names &: Vector<str>, name: str): int:
+    repeat names.Len() in i:
+        if str.Equals(names.Get(i), name):
+            ret i
+        end
+    end
+    ret -1
+end
+
+func gb_collect_decls(a &: at.Ast, nid: int, names &: Vector<str>):
+    if nid == 0:
+        ret
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_VAR_DECL or n.kind == at.AST_EACH or n.kind == at.AST_PARAM or
+        n.kind == at.AST_MATCH_ARM or n.kind == at.AST_MATCH_PATTERN or n.kind == at.AST_TRY:
+        if str.Len(n.name) > 0:
+            names.Push(n.name)
+        end
+    end
+    if n.kind == at.AST_EACH and n.c != 0:
+        names.Push(at.Get(a, n.c).name)
+    end
+    gb_collect_decls(a, n.a, names)
+    gb_collect_decls(a, n.b, names)
+    gb_collect_decls(a, n.c, names)
+    gb_collect_decls(a, n.d, names)
+    repeat n.list.Len() in i:
+        gb_collect_decls(a, n.list.Get(i), names)
+    end
+end
+
+func gb_tparam_of_type(a &: at.Ast, tid: int, tnames &: Vector<str>): int:
+    if tid == 0:
+        ret -1
+    end
+    t := at.Get(a, tid)
+    if t.kind != at.AST_TYPE or t.list.Len() != 0 or at.Dims(a, t.ext).Len() != 0:
+        ret -1
+    end
+    ret gb_index_of(tnames, t.name)
+end
+
+func gb_vec_elem_tparam(a &: at.Ast, tid: int, tnames &: Vector<str>): int:
+    if tid == 0:
+        ret -1
+    end
+    t := at.Get(a, tid)
+    if t.kind != at.AST_TYPE or t.list.Len() != 1 or at.Dims(a, t.ext).Len() != 0:
+        ret -1
+    end
+    if not str.Equals(t.name, "Vector") and not lp.IdentEqual(t.name, "وکتور"):
+        ret -1
+    end
+    ret gb_tparam_of_type(a, t.list.Get(0), tnames)
+end
+
+func gb_find_each(
+    a &: at.Ast, nid: int, evnames &: Vector<str>, evtp &: Vector<int>,
+    decls &: Vector<str>, vnames &: Vector<str>, vtp &: Vector<int>
+):
+    if nid == 0:
+        ret
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_EACH and n.c == 0 and n.a != 0 and at.Get(a, n.a).kind == at.AST_IDENTIFIER:
+        ei := gb_index_of(evnames, at.Get(a, n.a).name)
+        if ei >= 0 and gb_count(decls, n.name) == 1 and gb_index_of(vnames, n.name) < 0:
+            vnames.Push(n.name)
+            vtp.Push(evtp.Get(ei))
+        end
+    end
+    gb_find_each(a, n.a, evnames, evtp, decls, vnames, vtp)
+    gb_find_each(a, n.b, evnames, evtp, decls, vnames, vtp)
+    gb_find_each(a, n.c, evnames, evtp, decls, vnames, vtp)
+    gb_find_each(a, n.d, evnames, evtp, decls, vnames, vtp)
+    repeat n.list.Len() in i:
+        gb_find_each(a, n.list.Get(i), evnames, evtp, decls, vnames, vtp)
+    end
+end
+
+func gb_bound_method(s &: Sema, a &: at.Ast, piece: str, mname: str, sp: co.SrcSpan): int:
+    if str.Contains(piece, "<"):
+        ret -1
+    end
+    mut why := ""
+    iface := sema_lookup_iface(s, a, piece, sp, why)
+    if iface == 0:
+        ret -1
+    end
+    members := sym_at(s, iface).members
+    if members == 0:
+        ret -1
+    end
+    im := scope_member_canon(s, a, members, mname, sp)
+    mut md := scope_lookup_local(s, members, im)
+    if md == 0:
+        alt := su_alt_spelling(im)
+        if not str.Equals(alt, im):
+            md = scope_lookup_local(s, members, alt)
+        end
+    end
+    if md != 0 and sym_at(s, md).kind == SYM_METHOD:
+        ret 1
+    end
+    ret 0
+end
+
+func gb_check_call(
+    s &: Sema, a &: at.Ast, mid: int, mname: str, ti: int, tnames &: Vector<str>,
+    tbounds &: Vector<str>
+):
+    if str.Equals(intrinsic_method_canon(mname), "free"):
+        ret
+    end
+    if str.StartsWith(tnames.Get(ti), "__T"):
+        ret
+    end
+    sp := span_of(a, mid)
+    bound := tbounds.Get(ti)
+    if str.Len(bound) == 0:
+        serr_help(
+            s,
+            341,
+            sp,
+            co.Format2(
+                i18.Tr("method '%s' is called on type parameter '%s', which has no bound"),
+                co.ArgStr(mname),
+                co.ArgStr(tnames.Get(ti))
+            ),
+            co.Format2(
+                i18.Tr(
+                    "declare an interface with '%s' and bound the parameter to it, as in '<%s: Interface>'"
+                ),
+                co.ArgStr(mname),
+                co.ArgStr(tnames.Get(ti))
+            )
+        )
+        ret
+    end
+    mut pos := 0
+    mut known := 0
+    mut all_known := true
+    until pos <= str.Len(bound):
+        nxt := str.IndexFrom(bound, "+", pos)
+        mut piece := ""
+        if nxt < 0:
+            piece = str.Trim(str.Substr(bound, pos, str.Len(bound) - pos))
+            pos = str.Len(bound) + 1
+        else:
+            piece = str.Trim(str.Substr(bound, pos, nxt - pos))
+            pos = nxt + 1
+        end
+        if str.Len(piece) == 0:
+            continue
+        end
+        r := gb_bound_method(s, a, piece, mname, sp)
+        if r == 1:
+            ret
+        end
+        if r < 0:
+            all_known = false
+        end
+        known++
+    end
+    if known > 0 and all_known:
+        serr(
+            s,
+            17,
+            sp,
+            co.Format3(
+                i18.Tr("type parameter '%s' (bound '%s') has no method '%s'"),
+                co.ArgStr(tnames.Get(ti)),
+                co.ArgStr(bound),
+                co.ArgStr(mname)
+            )
+        )
+    end
+end
+
+func gb_scan(
+    s &: Sema, a &: at.Ast, nid: int, vnames &: Vector<str>, vtp &: Vector<int>,
+    tnames &: Vector<str>, tbounds &: Vector<str>
+):
+    if nid == 0:
+        ret
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_CALL and n.a != 0:
+        c := at.Get(a, n.a)
+        if c.kind == at.AST_MEMBER and c.a != 0 and at.Get(a, c.a).kind == at.AST_IDENTIFIER:
+            vi := gb_index_of(vnames, at.Get(a, c.a).name)
+            if vi >= 0:
+                gb_check_call(s, a, n.a, c.name, vtp.Get(vi), tnames, tbounds)
+            end
+        end
+    end
+    gb_scan(s, a, n.a, vnames, vtp, tnames, tbounds)
+    gb_scan(s, a, n.b, vnames, vtp, tnames, tbounds)
+    gb_scan(s, a, n.c, vnames, vtp, tnames, tbounds)
+    gb_scan(s, a, n.d, vnames, vtp, tnames, tbounds)
+    repeat n.list.Len() in i:
+        gb_scan(s, a, n.list.Get(i), vnames, vtp, tnames, tbounds)
+    end
+end
+
+func gb_check_fn(s &: Sema, a &: at.Ast, fid: int, owner: int):
+    f := at.Get(a, fid)
+    if f.synthetic or f.a == 0 or f.is_extern:
+        ret
+    end
+    mut tnames := Vector {} as Vector<str>
+    defer tnames.Free()
+    mut tbounds := Vector {} as Vector<str>
+    defer tbounds.Free()
+    repeat at.TyparamCount(a, owner) in i:
+        tnames.Push(at.Typaram(a, owner, i))
+        tbounds.Push(at.TyparamBound(a, owner, i))
+    end
+    if owner != fid:
+        repeat at.TyparamCount(a, fid) in i2:
+            tnames.Push(at.Typaram(a, fid, i2))
+            tbounds.Push(at.TyparamBound(a, fid, i2))
+        end
+    end
+    mut decls := Vector {} as Vector<str>
+    defer decls.Free()
+    gb_collect_decls(a, f.a, decls)
+    mut vnames := Vector {} as Vector<str>
+    defer vnames.Free()
+    mut vtp := Vector {} as Vector<int>
+    defer vtp.Free()
+    mut evnames := Vector {} as Vector<str>
+    defer evnames.Free()
+    mut evtp := Vector {} as Vector<int>
+    defer evtp.Free()
+    repeat f.list.Len() in pi:
+        p := at.Get(a, f.list.Get(pi))
+        if p.kind != at.AST_PARAM or gb_count(decls, p.name) > 0:
+            continue
+        end
+        ti := gb_tparam_of_type(a, p.ty, tnames)
+        if ti >= 0:
+            vnames.Push(p.name)
+            vtp.Push(ti)
+        else:
+            ei := gb_vec_elem_tparam(a, p.ty, tnames)
+            if ei >= 0:
+                evnames.Push(p.name)
+                evtp.Push(ei)
+            end
+        end
+    end
+    gb_find_each(a, f.a, evnames, evtp, decls, vnames, vtp)
+    if vnames.Len() == 0:
+        ret
+    end
+    save_file := sema_use_decl_file(s, a, owner)
+    save_lang := s.lang
+    if str.Len(at.Get(a, owner).origin_lang) > 0:
+        s.lang = at.Get(a, owner).origin_lang
+    end
+    gb_scan(s, a, f.a, vnames, vtp, tnames, tbounds)
+    s.lang = save_lang
+    s.file = save_file
+end
+
+func gb_check_templates(s &: Sema, a &: at.Ast, program: int):
+    repeat at.ChildCount(a, program) in i:
+        did := at.Child(a, program, i)
+        d := at.Get(a, did)
+        if d.synthetic or at.TyparamCount(a, did) == 0:
+            continue
+        end
+        if d.kind == at.AST_FUNC_DEF:
+            gb_check_fn(s, a, did, did)
+        else d.kind == at.AST_STRUCT_DEF:
+            repeat d.list.Len() in j:
+                mid := d.list.Get(j)
+                if at.KindOf(a, mid) == at.AST_FUNC_DEF:
+                    gb_check_fn(s, a, mid, did)
+                end
+            end
+        end
+    end
+end
+
+func lambda_arg(a &: at.Ast, arg: int): bool:
+    ret arg != 0 and at.KindOf(a, arg) == at.AST_LAMBDA
+end
+
+func quiet_member(s &: Sema, a &: at.Ast, members: int, name: str): int:
+    if members == 0 or str.Len(name) == 0:
+        ret 0
+    end
+    direct := scope_lookup_local(s, members, name)
+    if direct != 0:
+        ret direct
+    end
+    mut lang := s.lang
+    if str.Len(lang) == 0:
+        lang = i18.Lang()
+    end
+    msc := scope_at(s, members)
+    repeat msc.symbols.Len() in i:
+        sid := msc.symbols.Get(i)
+        m := sym_at(s, sid)
+        if m.decl == 0 or m.kind == SYM_PACKAGE:
+            continue
+        end
+        if aliases_have(at.Aliases(a, at.Get(a, m.decl).ext), lang, name):
+            ret sid
+        end
+    end
+    ret 0
+end
+
+func hint_from_overloads(s &: Sema, fsym: int, nargs: int, i: int): int:
+    mut found := TYPE_NONE
+    mut amb := false
+    fv := sym_at(s, fsym)
+    repeat fv.overloads.Len() in k:
+        sg := sig_at(s, fv.overloads.Get(k))
+        if nargs < sg.required or (not sg.variadic and nargs > sg.params.Len()) or
+            i >= sg.params.Len():
+            continue
+        end
+        pt := sg.params.Get(i)
+        if pt < 0 or ty_at(s, pt).kind != TY_FUNC:
+            continue
+        end
+        if found < 0:
+            found = pt
+        else not type_equiv(s, found, pt):
+            amb = true
+        end
+    end
+    ret amb ? TYPE_NONE : found
+end
+
+func hint_from_func_value(s &: Sema, ft: int, i: int): int:
+    if ft < 0 or ty_at(s, ft).kind != TY_FUNC:
+        ret TYPE_NONE
+    end
+    fv := ty_at(s, ft)
+    if i >= fv.params.Len() or fv.params.Get(i) < 0 or ty_at(s, fv.params.Get(i)).kind != TY_FUNC:
+        ret TYPE_NONE
+    end
+    ret fv.params.Get(i)
+end
+
+func type_mentions(a &: at.Ast, nid: int, names: Vector<str>): bool:
+    if nid == 0:
+        ret false
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_TYPE and str.Len(n.name) > 0:
+        repeat names.Len() in i:
+            if str.Equals(n.name, names.Get(i)):
+                ret true
+            end
+        end
+    end
+    if type_mentions(a, n.ty, names):
+        ret true
+    end
+    repeat n.list.Len() in j:
+        if type_mentions(a, n.list.Get(j), names):
+            ret true
+        end
+    end
+    ret false
+end
+
+func hint_generic(s &: Sema, a &: at.Ast, tsym: int, argtypes: Vector<int>, i: int, sp: co.SrcSpan): int:
+    td := sym_at(s, tsym).decl
+    tv := at.Get(a, td)
+    if i >= tv.list.Len():
+        ret TYPE_NONE
+    end
+    pnode := at.Get(a, tv.list.Get(i))
+    if pnode.kind != at.AST_PARAM or pnode.ty == 0 or
+        not str.Equals(at.Get(a, pnode.ty).name, "func"):
+        ret TYPE_NONE
+    end
+    names := at.Typarams(a, tv.ext)
+    mut bnames := Vector {} as Vector<str>
+    mut bargs := Vector {} as Vector<int>
+    mut unbound := Vector {} as Vector<str>
+    repeat names.Len() in t:
+        tpn := names.Get(t)
+        mut bound := TYPE_NONE
+        mut pi := 0
+        until pi < tv.list.Len() and pi < argtypes.Len():
+            p := at.Get(a, tv.list.Get(pi))
+            if p.kind == at.AST_PARAM and argtypes.Get(pi) >= 0:
+                u := g_unify(s, a, p.ty, argtypes.Get(pi), tpn)
+                if u >= 0:
+                    bound = u
+                    break
+                end
+            end
+            pi++
+        end
+        if bound >= 0:
+            bnames.Push(tpn)
+            bargs.Push(g_type_to_ast(s, a, bound, sp))
+        else:
+            unbound.Push(tpn)
+        end
+    end
+    cl := at.Clone(a, pnode.ty)
+    g_subst(a, cl, bnames, bargs)
+    cn := at.Get(a, cl)
+    mut ps := Vector {} as Vector<int>
+    repeat cn.list.Len() in k:
+        node := cn.list.Get(k)
+        if type_mentions(a, node, unbound):
+            ps.Push(TYPE_NONE)
+        else:
+            ps.Push(sema_resolve_type(s, a, node))
+        end
+    end
+    mut rt := sema_ty(s, TY_VOID)
+    if cn.ty != 0:
+        rt = TYPE_NONE
+        if not type_mentions(a, cn.ty, unbound):
+            rt = sema_resolve_type(s, a, cn.ty)
+        end
+    end
+    ft := type_func_new(s, rt, ps)
+    bnames.Free()
+    bargs.Free()
+    unbound.Free()
+    ps.Free()
+    ret ft
+end
+
+func hint_for_symbol(
+    s &: Sema, a &: at.Ast, sym: int, argtypes: Vector<int>, nargs: int, i: int, sp: co.SrcSpan
+): int:
+    if sym == 0:
+        ret TYPE_NONE
+    end
+    sv := sym_at(s, sym)
+    if sv.kind == SYM_FUNC or sv.kind == SYM_METHOD:
+        if sv.decl != 0 and at.TyparamCount(a, sv.decl) > 0:
+            ret hint_generic(s, a, sym, argtypes, i, sp)
+        end
+        ret hint_from_overloads(s, sym, nargs, i)
+    end
+    if sv.kind == SYM_FIELD or sv.kind == SYM_VAR or sv.kind == SYM_PARAM or sv.kind == SYM_CONST:
+        ret hint_from_func_value(s, sv.ty, i)
+    end
+    ret TYPE_NONE
+end
+
+func lam_hint_for_call(
+    s &: Sema, a &: at.Ast, call: int, callee: int, i: int, argtypes: Vector<int>, objt: int
+): int:
+    sp := span_of(a, call)
+    nargs := at.ChildCount(a, call)
+    ck := at.KindOf(a, callee)
+    cn := at.Get(a, callee)
+    if ck == at.AST_IDENTIFIER:
+        mut sym := scope_lookup(s, s.cur, cn.name)
+        if sym == 0:
+            sym = quiet_member(s, a, s.global, cn.name)
+        end
+        ret hint_for_symbol(s, a, sym, argtypes, nargs, i, sp)
+    end
+    if ck != at.AST_MEMBER or cn.a == 0:
+        ret TYPE_NONE
+    end
+    if objt >= 0:
+        ssym := struct_sym_of(s, objt)
+        if ssym == 0:
+            ret TYPE_NONE
+        end
+        m := quiet_member(s, a, sym_at(s, ssym).members, cn.name)
+        ret hint_for_symbol(s, a, m, argtypes, nargs, i, sp)
+    end
+    pk := scope_lookup(s, s.cur, at.Get(a, cn.a).name)
+    if pk == 0 or sym_at(s, pk).kind != SYM_PACKAGE:
+        ret TYPE_NONE
+    end
+    pkv := sym_at(s, pk)
+    fn := quiet_member(s, a, pkv.members, cn.name)
+    save_cur := s.cur
+    save_gp := s.gen_pkg
+    s.cur = pkv.members
+    s.gen_pkg = pkv.members
+    h := hint_for_symbol(s, a, fn, argtypes, nargs, i, sp)
+    s.cur = save_cur
+    s.gen_pkg = save_gp
+    ret h
+end
+
+func g_extract_generic_methods(s &: Sema, a &: at.Ast, inst: int, iname: str):
+    mut iv := at.Get(a, inst)
+    mut keep := Vector {} as Vector<int>
+    repeat iv.list.Len() in i:
+        mid := iv.list.Get(i)
+        m := at.Get(a, mid)
+        if m.kind == at.AST_FUNC_DEF and not m.is_static and at.TyparamCount(a, mid) > 0:
+            s.g_gmethods.Put(iname + "." + m.name, mid)
+        else:
+            keep.Push(mid)
+        end
+    end
+    if keep.Len() == iv.list.Len():
+        keep.Free()
+        ret
+    end
+    mut old := iv.list
+    iv.list = keep
+    at.Put(a, inst, iv)
+    old.Free()
+end
+
+func g_instantiate_method(
+    s &: Sema, a &: at.Ast, ssym: int, tmpl: int, targ_nodes: Vector<int>, sp: co.SrcSpan
+): int:
+    tn := at.Get(a, tmpl)
+    if targ_nodes.Len() != at.Typarams(a, tn.ext).Len():
+        serr(
+            s,
+            1,
+            sp,
+            co.Format4(
+                i18.Tr("generic '%s' expects %zu type argument%s, got %zu"),
+                co.ArgStr(tn.name),
+                co.ArgUint(at.Typarams(a, tn.ext).Len() as u64),
+                co.ArgStr(plural_suffix(at.Typarams(a, tn.ext).Len())),
+                co.ArgUint(targ_nodes.Len() as u64)
+            )
+        )
+        ret -1
+    end
+    mut argtypes := Vector {} as Vector<int>
+    defer argtypes.Free()
+    repeat targ_nodes.Len() in i:
+        argtypes.Push(g_check_targ(s, a, sema_resolve_type(s, a, targ_nodes.Get(i)), sp))
+    end
+    each at_i in argtypes:
+        if at_i >= 0 and ty_at(s, at_i).kind == TY_ERROR:
+            ret -1
+        end
+    end
+    iname := g_instance_name(s, tn.name, argtypes)
+    members := sym_at(s, ssym).members
+    existing := scope_lookup_local(s, members, iname)
+    if existing != 0:
+        ret existing
+    end
+    save_lang := s.lang
+    if str.Len(tn.origin_lang) > 0:
+        s.lang = tn.origin_lang
+    end
+    if not g_check_bounds(s, a, tmpl, argtypes, sp):
+        s.lang = save_lang
+        ret -1
+    end
+    newm := at.Clone(a, tmpl)
+    mut nv := at.Get(a, newm)
+    nv.name = iname
+    nv.is_pub = true
+    at.Put(a, newm, nv)
+    rargs := g_resolved_targs(s, a, targ_nodes, argtypes)
+    g_subst(a, newm, at.Typarams(a, tn.ext), rargs)
+    rargs.Free()
+    at.ClearTyparams(a, newm)
+    at.AddChild(a, sym_at(s, ssym).decl, newm)
+    mm := get_or_make_func(s, members, iname, SYM_METHOD)
+    save_gp := s.gen_pkg
+    s.gen_pkg = sym_at(s, ssym).home
+    sig := build_sig(s, a, newm, ssym)
+    s.gen_pkg = save_gp
+    mut mv := sym_at(s, mm)
+    mv.decl = newm
+    mv.is_pub = true
+    mv.overloads.Push(sig)
+    mv.ty = sym_at(s, ssym).ty
+    sym_put(s, mm, mv)
+    s.g_meth_owner.Put(newm, ssym)
+    s.pending.Push(-newm)
+    s.lang = save_lang
+    ret mm
+end
+
+func g_try_generic_method(
+    s &: Sema, a &: at.Ast, callee: int, ssym: int, mname: str, argtypes: Vector<int>,
+    sp: co.SrcSpan
+): int:
+    key := sym_at(s, ssym).name + "." + mname
+    if not s.g_gmethods.Has(key):
+        ret 0
+    end
+    tmpl := s.g_gmethods.Get(key)
+    mut targ_nodes := Vector {} as Vector<int>
+    defer targ_nodes.Free()
+    if not g_infer_targs(s, a, tmpl, mname, argtypes, sp, TYPE_NONE, targ_nodes):
+        ret -1
+    end
+    r := g_instantiate_method(s, a, ssym, tmpl, targ_nodes, sp)
+    if r > 0:
+        at.SetName(a, callee, sym_at(s, r).name)
+        set_name_written(a, callee, sym_at(s, r).name)
+    end
+    ret r
+end
+
+func gb_is_word_byte(b: int): bool:
+    ret (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 95 or
+        b >= 128
+end
+
+func gb_subst_text(s &: Sema, a &: at.Ast, text: str, tmpl: int, argtypes: Vector<int>): str:
+    if str.IndexOf(text, "<") < 0:
+        ret text
+    end
+    mut out := text
+    repeat at.TyparamCount(a, tmpl) in i:
+        if i >= argtypes.Len():
+            break
+        end
+        name := at.Typaram(a, tmpl, i)
+        rep := type_to_string(s, argtypes.Get(i))
+        mut sb := str.NewBuilder()
+        n := str.Len(out)
+        mut pos := 0
+        until pos < n:
+            nl := str.Len(name)
+            if pos + nl <= n and str.Equals(str.Substr(out, pos, nl), name) and
+                (pos == 0 or not gb_is_word_byte(byte_at(out, pos - 1))) and
+                (pos + nl == n or not gb_is_word_byte(byte_at(out, pos + nl))):
+                str.BufAppend(sb, rep)
+                pos += nl
+            else:
+                str.BufAppendChar(sb, byte_at(out, pos))
+                pos++
+            end
+        end
+        out = co.Share(str.BufStr(sb))
+        str.BufFree(sb)
+    end
+    ret out
+end
+
+func gb_text_type(s &: Sema, text: str, sp: co.SrcSpan): int:
+    t := str.Trim(text)
+    pk := type_prim_kind_from_name(t, "")
+    if pk >= 0:
+        ret sema_ty(s, pk)
+    end
+    mut sym := scope_lookup(s, s.cur, t)
+    if sym == 0:
+        sym = scope_lookup(s, s.global, t)
+    end
+    if sym != 0:
+        k := sym_at(s, sym).kind
+        if (k == SYM_STRUCT or k == SYM_ENUM or k == SYM_ALIAS) and sym_at(s, sym).ty >= 0:
+            ret sym_at(s, sym).ty
+        end
+    end
+    serr(s, 1, sp, co.Format1(i18.Tr("unknown type '%s'"), co.ArgStr(t)))
+    ret sema_err_ty(s)
+end
+
+func g_iface_from_text(s &: Sema, a &: at.Ast, name: str, sp: co.SrcSpan, why &: str): int:
+    lta := str.IndexOf(name, "<")
+    base := str.Trim(str.Substr(name, 0, lta))
+    close := str.Len(name) - 1
+    if close <= lta or byte_at(name, close) != 62:
+        why = "malformed type arguments"
+        ret 0
+    end
+    inner := str.Substr(name, lta + 1, close - lta - 1)
+    mut bwhy := ""
+    tsym := sema_lookup_iface(s, a, base, sp, bwhy)
+    if tsym == 0:
+        why = bwhy
+        ret 0
+    end
+    mut targ_nodes := Vector {} as Vector<int>
+    defer targ_nodes.Free()
+    mut depth := 0
+    mut start := 0
+    repeat str.Len(inner) + 1 in i:
+        mut cut := i == str.Len(inner)
+        if not cut:
+            c := byte_at(inner, i)
+            if c == 60:
+                depth++
+            else c == 62:
+                depth--
+            else c == 44 and depth == 0:
+                cut = true
+            end
+        end
+        if cut:
+            t := gb_text_type(s, str.Substr(inner, start, i - start), sp)
+            targ_nodes.Push(g_type_to_ast(s, a, t, sp))
+            start = i + 1
+        end
+    end
+    ret g_instantiate_iface(s, a, tsym, targ_nodes, sp)
+end
+
+func g_dyn_iface_instance(
+    s &: Sema, a &: at.Ast, tsym: int, targs: Vector<int>, name: str, sp: co.SrcSpan
+): int:
+    tmpl := sym_at(s, tsym).decl
+    if tmpl == 0 or at.TyparamCount(a, tmpl) == 0:
+        serr(
+            s,
+            1,
+            sp,
+            co.Format1(i18.Tr("interface '%s' is not generic and takes no type arguments"), co.ArgStr(name))
+        )
+        ret 0
+    end
+    if targs.Len() == 0:
+        serr(
+            s,
+            1,
+            sp,
+            co.Format1(i18.Tr("generic type '%s' requires type arguments"), co.ArgStr(name))
+        )
+        ret 0
+    end
+    nodes := g_pre_resolve_targs(s, a, targs)
+    r := g_instantiate_iface(s, a, tsym, nodes, sp)
+    nodes.Free()
+    ret r
+end
+
+func g_instantiate_iface(
+    s &: Sema, a &: at.Ast, tsym: int, targ_nodes: Vector<int>, sp: co.SrcSpan
+): int:
+    tmpl := sym_at(s, tsym).decl
+    if tmpl == 0 or at.TyparamCount(a, tmpl) == 0:
+        serr(
+            s,
+            1,
+            sp,
+            co.Format1(
+                i18.Tr("interface '%s' is not generic and takes no type arguments"),
+                co.ArgStr(sym_at(s, tsym).name)
+            )
+        )
+        ret 0
+    end
+    tn := at.Get(a, tmpl)
+    if targ_nodes.Len() != at.Typarams(a, tn.ext).Len():
+        serr(
+            s,
+            1,
+            sp,
+            co.Format4(
+                i18.Tr("generic '%s' expects %zu type argument%s, got %zu"),
+                co.ArgStr(tn.name),
+                co.ArgUint(at.Typarams(a, tn.ext).Len() as u64),
+                co.ArgStr(plural_suffix(at.Typarams(a, tn.ext).Len())),
+                co.ArgUint(targ_nodes.Len() as u64)
+            )
+        )
+        ret 0
+    end
+    mut argtypes := Vector {} as Vector<int>
+    defer argtypes.Free()
+    repeat targ_nodes.Len() in i:
+        argtypes.Push(g_check_targ(s, a, sema_resolve_type(s, a, targ_nodes.Get(i)), sp))
+    end
+    each at_i in argtypes:
+        if at_i >= 0 and ty_at(s, at_i).kind == TY_ERROR:
+            ret 0
+        end
+    end
+    ikey := g_instance_key(s, a, tmpl, argtypes)
+    iname := g_unique_instance_name(s, ikey, g_instance_name(s, tn.name, argtypes))
+    existing := scope_lookup_local(s, s.global, iname)
+    if existing != 0:
+        ret existing
+    end
+    s.g_inst_owner.Put(iname, ikey)
+    save_lang := s.lang
+    if str.Len(tn.origin_lang) > 0:
+        s.lang = tn.origin_lang
+    end
+    inst := at.Clone(a, tmpl)
+    mut iv := at.Get(a, inst)
+    iv.name = iname
+    iv.synthetic = true
+    iv.home_pkg = derive_pkg_name_of(s, s.gen_pkg != 0 ? s.gen_pkg : s.global)
+    at.Put(a, inst, iv)
+    rargs := g_resolved_targs(s, a, targ_nodes, argtypes)
+    g_subst(a, inst, at.Typarams(a, tn.ext), rargs)
+    rargs.Free()
+    at.ClearTyparams(a, inst)
+    at.AddChild(a, s.program, inst)
+    sym := symbol_new(s, SYM_INTERFACE, iname)
+    members := scope_new(s, SCOPE_STRUCT, s.global)
+    mut msc := scope_at(s, members)
+    msc.label = iname
+    scope_put(s, members, msc)
+    mut sv := sym_at(s, sym)
+    sv.decl = inst
+    sv.is_pub = sym_at(s, tsym).is_pub
+    sv.members = members
+    sv.pkgname = sym_at(s, tsym).pkgname
+    sym_put(s, sym, sv)
+    _sd := scope_define(s, s.global, sym)
+    repeat at.ChildCount(a, inst) in j:
+        mid := at.Child(a, inst, j)
+        m := at.Get(a, mid)
+        if m.kind != at.AST_FUNC_DEF:
+            continue
+        end
+        mm := get_or_make_func(s, members, m.name, SYM_METHOD)
+        sig := build_sig(s, a, mid, sym)
+        mut mv := sym_at(s, mm)
+        if mv.decl == 0:
+            mv.decl = mid
+        end
+        sym_put(s, mm, mv)
+        push_overload(s, a, mm, sig, mid)
+    end
+    s.lang = save_lang
+    ret sym
+end
+
+func g_func_value_fail(s &: Sema, a &: at.Ast, nid: int, sp: co.SrcSpan, why: str): int:
+    serr(
+        s,
+        73,
+        sp,
+        co.Format1(
+            i18.Tr("a generic function cannot be used as a value here: %s"), co.ArgStr(why)
+        )
+    )
+    ret sema_decorate(s, a, nid, sema_err_ty(s))
+end
+
+func g_func_value(s &: Sema, a &: at.Ast, nid: int, sym: int, sp: co.SrcSpan): int:
+    tmpl := sym_at(s, sym).decl
+    mut tsv := sym_at(s, sym)
+    tsv.used = true
+    sym_put(s, sym, tsv)
+    targs := g_pre_resolve_targs(s, a, at.Get(a, nid).list)
+    inst := g_instantiate_func(s, a, tmpl, targs, sp)
+    targs.Free()
+    if inst == 0:
+        ret sema_decorate(s, a, nid, sema_err_ty(s))
+    end
+    isig := sig_at(s, sym_at(s, inst).overloads.Get(0))
+    dn := at.Get(a, isig.decl)
+    if isig.infer_ret:
+        ret g_func_value_fail(
+            s, a, nid, sp, i18.Tr("write the return type of the function")
+        )
+    end
+    if isig.variadic:
+        ret g_func_value_fail(
+            s, a, nid, sp, i18.Tr("variadic functions cannot become values")
+        )
+    end
+    mut params := Vector {} as Vector<int>
+    call := new_node_at(a, at.AST_CALL, sp)
+    callee := new_node_at(a, at.AST_IDENTIFIER, sp)
+    at.SetName(a, callee, sym_at(s, inst).name)
+    mut cn := at.Get(a, call)
+    cn.a = callee
+    at.Put(a, call, cn)
+    repeat dn.list.Len() in i:
+        if at.Get(a, dn.list.Get(i)).is_ref:
+            params.Free()
+            ret g_func_value_fail(
+                s, a, nid, sp, i18.Tr("it has a reference parameter")
+            )
+        end
+        pname := "_fv" + str.FromInt(i as i64)
+        pid := new_node_at(a, at.AST_PARAM, sp)
+        at.SetName(a, pid, pname)
+        at.SetTypeNode(a, pid, g_type_to_ast(s, a, isig.params.Get(i), sp))
+        params.Push(pid)
+        arg := new_node_at(a, at.AST_IDENTIFIER, sp)
+        at.SetName(a, arg, pname)
+        at.AddChild(a, call, arg)
+    end
+    body := new_node_at(a, at.AST_BLOCK, sp)
+    mut st := 0
+    if ty_at(s, isig.ret_type).kind == TY_VOID:
+        st = new_node_at(a, at.AST_EXPR_STMT, sp)
+    else:
+        st = new_node_at(a, at.AST_RETURN, sp)
+    end
+    mut sv := at.Get(a, st)
+    sv.a = call
+    at.Put(a, st, sv)
+    at.AddChild(a, body, st)
+    mut nv := at.Get(a, nid)
+    nv.kind = at.AST_LAMBDA
+    nv.a = body
+    nv.list = params
+    nv.name = ""
+    at.Put(a, nid, nv)
+    ret sema_check_expr(s, a, nid)
 end

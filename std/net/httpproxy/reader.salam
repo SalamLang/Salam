@@ -1,12 +1,11 @@
 /*
- * Salam Programming Language (2024-2026)
+ * Salam Programming Language (2018-2026)
  *
  *   +-------------------+
  *   |     S A L A M     |
  *   +-------------------+
  *
  * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
- * Born from a decade of language design experience (since 2018)
  *
  * Repository: https://github.com/SalamLang/Salam
  *
@@ -48,14 +47,14 @@ struct _Sink:
     end
 
     pub func Write(data: str): int:
-        ret this.WriteBytes(data as void*, data.len())
+        ret this.WriteBytes(data as void*, data.Len())
     end
 
     pub func WriteBytes(ptr: void*, n: int): int:
         s := this.st
         if s[0].len + n > s[0].limit:
             s[0].overflow = true
-            ret 0 - 1
+            ret -1
         end
         if s[0].len + n > s[0].cap:
             mut nc := s[0].cap * 2
@@ -76,6 +75,10 @@ struct _Sink:
         this.closed = true
     end
 
+    pub func CloseWrite():
+        this.closed = true
+    end
+
     pub func Close():
         this.closed = true
     end
@@ -93,8 +96,22 @@ func _range_str(p: u8*, off: int, n: int): str:
     ret out
 end
 
+func _drop_stream(s: dyn tunnel.Stream):
+    cell := mem.AllocateZeroed(64 as u64)
+    typed := cell as dyn tunnel.Stream* typed[0] = s
+    words := cell as void**
+    mem.Free(words[0])
+    mem.Free(cell)
+end
+
 func _rd_new(s: dyn tunnel.Stream, cap: int): _Rd:
-    ret _Rd { s = s, buf = mem.Allocate(cap as u64) as u8*, cap = cap, pos = 0, len = 0 }
+    ret _Rd {
+        s = s,
+        buf = mem.Allocate(cap as u64) as u8*,
+        cap = cap,
+        pos = 0,
+        len = 0
+    }
 end
 
 func _rd_free(r: _Rd):
@@ -108,7 +125,9 @@ func _rd_fill(r &: _Rd): bool:
     end
     if r.len == r.cap:
         if r.pos == 0: ret false end
-        mem.MemMove(r.buf as void*, ((r.buf as i64) + (r.pos as i64)) as void*, (r.len - r.pos) as u64)
+        mem.MemMove(
+            r.buf as void*, ((r.buf as i64) + (r.pos as i64)) as void*, (r.len - r.pos) as u64
+        )
         r.len -= r.pos
         r.pos = 0
     end
@@ -119,7 +138,7 @@ func _rd_fill(r &: _Rd): bool:
 end
 
 func _rd_find(r: _Rd, pat: str, from: int): int:
-    pl := pat.len()
+    pl := pat.Len()
     pp := pat as u8*
     mut i := r.pos + from
     until i + pl <= r.len:
@@ -130,7 +149,7 @@ func _rd_find(r: _Rd, pat: str, from: int): int:
         if m == pl: ret i - r.pos end
         i++
     end
-    ret 0 - 1
+    ret -1
 end
 
 func _rd_head(r &: _Rd, max: int, status &: int): str:
@@ -219,11 +238,20 @@ func _hex_val(c: int): int:
     if c >= 48 and c <= 57: ret c - 48 end
     if c >= 97 and c <= 102: ret c - 87 end
     if c >= 65 and c <= 70: ret c - 55 end
-    ret 0 - 1
+    ret -1
+end
+
+func _has_ctl(line: str): bool:
+    n := line.Len()
+    repeat n in i:
+        c := _ch(line, i)
+        if (c < 32 and c != 9) or c == 127: ret true end
+    end
+    ret false
 end
 
 func _chunk_size(line: str): i64:
-    n := line.len()
+    n := line.Len()
     mut size := 0 as i64
     mut digits := 0
     mut i := 0
@@ -231,35 +259,56 @@ func _chunk_size(line: str): i64:
         c := _ch(line, i)
         if c == 59 or c == 32 or c == 9: break end
         d := _hex_val(c)
-        if d < 0: ret 0 - 1 end
+        if d < 0: ret -1 end
         size = size * 16 + (d as i64)
         digits++
-        if digits > 15: ret 0 - 1 end
+        if digits > 15: ret -1 end
         i++
     end
-    if digits == 0: ret 0 - 1 end
+    if digits == 0: ret -1 end
     ret size
+end
+
+func _send_line(dst: dyn tunnel.Stream, line: str): bool:
+    out := line + "\r\n"
+    ok := tunnel.WriteAll(dst, out)
+    mem.Free(out as void*)
+    ret ok
+end
+
+func _rd_trailers(r &: _Rd, dst: dyn tunnel.Stream): bool:
+    until true:
+        mut tl := ""
+        if not _rd_line(r, 8192, tl): ret false end
+        last := tl.Len() == 0
+        ok := not _has_ctl(tl) and _send_line(dst, tl)
+        mem.Free(tl as void*)
+        if not ok: ret false end
+        if last: ret true end
+    end
+end
+
+func _rd_chunk_end(r &: _Rd): bool:
+    mut crlf := ""
+    if not _rd_line(r, 8, crlf): ret false end
+    empty := crlf.Len() == 0
+    mem.Free(crlf as void*)
+    ret empty
 end
 
 func _rd_copy_chunked(r &: _Rd, dst: dyn tunnel.Stream): bool:
     until true:
         mut line := ""
         if not _rd_line(r, 1024, line): ret false end
-        size := _chunk_size(line)
-        if size < 0: ret false end
-        if not tunnel.WriteAll(dst, line + "\r\n"): ret false end
-        if size == 0:
-            until true:
-                mut tl := ""
-                if not _rd_line(r, 8192, tl): ret false end
-                if not tunnel.WriteAll(dst, tl + "\r\n"): ret false end
-                if tl.len() == 0: ret true end
-            end
-        end
+        mut size := -1 as i64
+        if not _has_ctl(line): size = _chunk_size(line) end
+        mut sent := false
+        if size >= 0: sent = _send_line(dst, line) end
+        mem.Free(line as void*)
+        if not sent: ret false end
+        if size == 0: ret _rd_trailers(r, dst) end
         if not _rd_copy(r, dst, size): ret false end
-        mut crlf := ""
-        if not _rd_line(r, 8, crlf): ret false end
-        if crlf.len() != 0: ret false end
+        if not _rd_chunk_end(r): ret false end
         if not tunnel.WriteAll(dst, "\r\n"): ret false end
     end
 end
@@ -273,7 +322,7 @@ func _rd_flush_to(r &: _Rd, dst: dyn tunnel.Stream): bool:
 end
 
 func _sink_new(limit: int): _SinkState*:
-    p := mem.AllocateZeroed(sizeof(_SinkState) as u64) as _SinkState*
+    p := mem.AllocateZeroed(size(_SinkState) as u64) as _SinkState*
     p[0].buf = mem.Allocate(1024 as u64) as u8*
     p[0].cap = 1024
     p[0].limit = limit

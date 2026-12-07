@@ -1,12 +1,11 @@
 /*
- * Salam Programming Language (2024-2026)
+ * Salam Programming Language (2018-2026)
  *
  *   +-------------------+
  *   |     S A L A M     |
  *   +-------------------+
  *
  * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
- * Born from a decade of language design experience (since 2018)
  *
  * Repository: https://github.com/SalamLang/Salam
  *
@@ -46,6 +45,9 @@ pub const ZIP_IO := 7
 @en "ZIP_UNSAFE_PATH"
 @fa "زیپ مسیر ناامن"
 pub const ZIP_UNSAFE_PATH := 8
+@en "ZIP_MULTIVOLUME"
+@fa "زیپ قطعه گم"
+pub const ZIP_MULTIVOLUME := 9
 @en "ZIP_BAD_PASSWORD"
 @fa "زیپ گذرواژه اشتباه"
 pub const ZIP_BAD_PASSWORD := 11
@@ -140,13 +142,21 @@ func _zip_find_eocd(p: void*, n: int, eocd_pos_out &: int): bool:
     end
     mut search_start := n - 22 - 65535
     if search_start < 0: search_start = 0 end
+    mut first := -1
     mut i := n - 22
     until i >= search_start:
         if LEGet32(p, i) == 0x06054b50:
-            eocd_pos_out = i
-            ret true
+            if LEGet16(p, i + 20) == n - i - 22:
+                eocd_pos_out = i
+                ret true
+            end
+            if first < 0: first = i end
         end
         i--
+    end
+    if first >= 0:
+        eocd_pos_out = first
+        ret true
     end
     ret false
 end
@@ -214,7 +224,7 @@ func _zip_free_name(name: str):
 end
 
 func _zip_is_dir_name(name: str): bool:
-    n := name.len()
+    n := name.Len()
     if n == 0: ret false end
     ret str.EndsWith(name, "/")
 end
@@ -347,7 +357,9 @@ func _zip_unix_to_dos(t: i64, dos_date &: int, dos_time &: int):
     dos_time = ((secs / 3600) << 11) | (((secs % 3600) / 60) << 5) | ((secs % 60) / 2)
 end
 
-func _zip_unpack_ext(method: int, dptr: void*, comp_size: int, uncomp_size: int, out &: compress.ByteBuf): int:
+func _zip_unpack_ext(
+    method: int, dptr: void*, comp_size: int, uncomp_size: int, out &: compress.ByteBuf
+): int:
     mut ok := false
     mut res := compress.NewByteBuf()
     mut cap := uncomp_size
@@ -386,7 +398,8 @@ func _zip_readable_method(m: int): bool:
 end
 
 func _zip_known_method(m: int): bool:
-    ret m == ZipMethodStore or m == ZipMethodDeflate or m == ZipMethodBzip2 or m == ZipMethodLzma or m == ZipMethodZstd
+    ret m == ZipMethodStore or m == ZipMethodDeflate or m == ZipMethodBzip2 or m == ZipMethodLzma or
+        m == ZipMethodZstd
 end
 
 func _zip_read_data(p: void*, n: int, r: _ZipRec, max: int, verify: bool, out &: compress.ByteBuf): int:
@@ -499,10 +512,14 @@ func _zip_entry_of(r: _ZipRec): Entry:
         name = r.name
         size = r.uncomp
         compressed_size = r.comp
-        is_dir = _zip_is_dir_name(r.name)
+        is_dir = _zip_is_dir_name(
+            r.name
+        )
         method = r.method
         crc32 = r.crc
-        mtime = _zip_dos_to_unix(r.dos_date, r.dos_time)
+        mtime = _zip_dos_to_unix(
+            r.dos_date, r.dos_time
+        )
     }
 end
 
@@ -531,7 +548,7 @@ func _zip_scan(p: void*, n: int, checked &: int, bad_list &: Vector<Entry>): int
             compress.BufFree(data)
             if st != ZIP_OK:
                 bad++
-                bad_list.push(_zip_entry_of(r))
+                bad_list.Push(_zip_entry_of(r))
             else:
                 _zip_free_name(r.name)
             end
@@ -544,7 +561,7 @@ end
 
 func _zip_has_high(s: str): bool:
     bp := s as u8*
-    n := s.len()
+    n := s.Len()
     mut i := 0
     until i < n:
         if (bp[i] as int) >= 128:
@@ -555,221 +572,41 @@ func _zip_has_high(s: str): bool:
     ret false
 end
 
-func _zip_build(files: Vector<ZipFileInput>, force64: bool): compress.ByteBuf:
-    mut total := 0 as i64
-    mut v := 0
-    until v < files.len():
-        f := files.get(v)
-        if f.path.len() > 0:
-            v++
-            continue
-        end
-        if f.name.len() > 65535 or f.data_len < 0 or (f.data_ptr == null and f.data_len > 0):
-            ret compress.NewByteBuf()
-        end
-        total += (f.data_len as i64) + (f.name.len() as i64) * (2 as i64) + (200 as i64)
-        v++
-    end
-    if total > (1900000000 as i64):
-        ret compress.NewByteBuf()
-    end
-
-    mut body := compress.NewByteBuf()
-    mut central := compress.NewByteBuf()
-    mut count := 0
-    mut i := 0
-    until i < files.len():
-        mut f := files.get(i)
-        mut loaded := compress.NewByteBuf()
-        if f.path.len() > 0:
-            mut rok := false
-            loaded = ReadBinaryFile(f.path, rok)
-            if not rok or f.name.len() > 65535:
-                compress.BufFree(loaded)
-                compress.BufFree(body)
-                compress.BufFree(central)
-                ret compress.NewByteBuf()
-            end
-            f.data_ptr = loaded.data
-            f.data_len = loaded.len
-        end
-        crc := compress.CRC32(f.data_ptr, f.data_len)
-        mut comp_ptr := f.data_ptr
-        mut comp_len := f.data_len
-        mut owned := compress.NewByteBuf()
-        mut has_owned := false
-        mut method := _zip_known_method(f.method) ? f.method : 0
-        if method != ZipMethodDeflate and f.data_len == 0:
-            method = 0
-        end
-        if method == ZipMethodDeflate:
-            owned = compress.RawDeflate(f.data_ptr, f.data_len)
-        else method == ZipMethodBzip2:
-            owned = compress.Bzip2CompressLevel(f.data_ptr, f.data_len, f.level >= 1 and f.level <= 9 ? f.level : 9)
-        else method == ZipMethodZstd:
-            owned = compress.ZstdCompressLevel(f.data_ptr, f.data_len, f.level >= 1 ? f.level : 3)
-        else method == ZipMethodLzma:
-            mut packed := compress.LzmaCompressLevel(f.data_ptr, f.data_len, f.level >= 1 and f.level <= 9 ? f.level : 6)
-            compress.BufPush(owned, 9)
-            compress.BufPush(owned, 4)
-            LEPut16(owned, 5)
-            compress.BufPushBytes(owned, packed.data, 5)
-            compress.BufPushBytes(owned, ((packed.data as i64) + (13 as i64)) as void*, packed.len - 13)
-            compress.BufFree(packed)
-        end
-        if method != 0:
-            comp_ptr = owned.data
-            comp_len = owned.len
-            has_owned = true
-        end
-
-        offset := compress.BufLen(body)
-        name_len := f.name.len()
-        flags := _zip_has_high(f.name) ? 0x800 : 0
-        mut dd := 0
-        mut dt := 0
-        _zip_unix_to_dos(f.mtime, dd, dt)
-        mut version := force64 ? 45 : 20
-        if method == ZipMethodBzip2 and version < 46:
-            version = 46
-        else method == ZipMethodLzma or method == ZipMethodZstd:
-            version = 63
-        end
-
-        LEPut32(body, 0x04034b50)
-        LEPut16(body, version)
-        LEPut16(body, flags)
-        LEPut16(body, method)
-        LEPut16(body, dt)
-        LEPut16(body, dd)
-        LEPut32(body, crc as int)
-        if force64:
-            LEPut32(body, -1)
-            LEPut32(body, -1)
-        else:
-            LEPut32(body, comp_len)
-            LEPut32(body, f.data_len)
-        end
-        LEPut16(body, name_len)
-        LEPut16(body, force64 ? 20 : 0)
-        compress.BufPushBytes(body, f.name as void*, name_len)
-        if force64:
-            LEPut16(body, 1)
-            LEPut16(body, 16)
-            _zip_put64(body, f.data_len as i64)
-            _zip_put64(body, comp_len as i64)
-        end
-        compress.BufPushBytes(body, comp_ptr, comp_len)
-
-        LEPut32(central, 0x02014b50)
-        LEPut16(central, version)
-        LEPut16(central, version)
-        LEPut16(central, flags)
-        LEPut16(central, method)
-        LEPut16(central, dt)
-        LEPut16(central, dd)
-        LEPut32(central, crc as int)
-        if force64:
-            LEPut32(central, -1)
-            LEPut32(central, -1)
-        else:
-            LEPut32(central, comp_len)
-            LEPut32(central, f.data_len)
-        end
-        LEPut16(central, name_len)
-        LEPut16(central, force64 ? 28 : 0)
-        LEPut16(central, 0)
-        LEPut16(central, 0)
-        LEPut16(central, 0)
-        LEPut32(central, 0)
-        if force64:
-            LEPut32(central, -1)
-        else:
-            LEPut32(central, offset)
-        end
-        compress.BufPushBytes(central, f.name as void*, name_len)
-        if force64:
-            LEPut16(central, 1)
-            LEPut16(central, 24)
-            _zip_put64(central, f.data_len as i64)
-            _zip_put64(central, comp_len as i64)
-            _zip_put64(central, offset as i64)
-        end
-
-        if has_owned:
-            compress.BufFree(owned)
-        end
-        compress.BufFree(loaded)
-        count++
-        i++
-    end
-
-    mut out := compress.NewByteBuf()
-    compress.BufPushBuf(out, body)
-    cd_offset := compress.BufLen(out)
-    compress.BufPushBuf(out, central)
-    cd_size := compress.BufLen(central)
-    compress.BufFree(body)
-    compress.BufFree(central)
-
-    wide := force64 or count >= 0xFFFF
-    if wide:
-        z_off := compress.BufLen(out)
-        LEPut32(out, 0x06064b50)
-        _zip_put64(out, 44 as i64)
-        LEPut16(out, 45)
-        LEPut16(out, 45)
-        LEPut32(out, 0)
-        LEPut32(out, 0)
-        _zip_put64(out, count as i64)
-        _zip_put64(out, count as i64)
-        _zip_put64(out, cd_size as i64)
-        _zip_put64(out, cd_offset as i64)
-        LEPut32(out, 0x07064b50)
-        LEPut32(out, 0)
-        _zip_put64(out, z_off as i64)
-        LEPut32(out, 1)
-    end
-
-    LEPut32(out, 0x06054b50)
-    LEPut16(out, 0)
-    LEPut16(out, 0)
-    LEPut16(out, wide ? 0xFFFF : count)
-    LEPut16(out, wide ? 0xFFFF : count)
-    LEPut32(out, wide ? -1 : cd_size)
-    LEPut32(out, wide ? -1 : cd_offset)
-    LEPut16(out, 0)
-    ret out
-end
-
 @en "MakeZipFileInput"
 @fa "ساخت ورودی پرونده زیپ"
 pub func MakeZipFileInput(name: str, data_ptr: void*, data_len: int, method: int): ZipFileInput:
-    ret ZipFileInput { name = name, data_ptr = data_ptr, data_len = data_len, method = method, mtime = 0 as i64 }
+    ret ZipFileInput {
+        name = name,
+        data_ptr = data_ptr,
+        data_len = data_len,
+        method = method,
+        mtime = 0 as i64
+    }
 end
 
 @en "MakeZipFileInputLevel"
 @fa "ساخت ورودی پرونده زیپ با سطح"
 pub func MakeZipFileInputLevel(name: str, data_ptr: void*, data_len: int, method: int, level: int): ZipFileInput:
-    ret ZipFileInput { name = name, data_ptr = data_ptr, data_len = data_len, method = method, mtime = 0 as i64, level = level }
+    ret ZipFileInput {
+        name = name,
+        data_ptr = data_ptr,
+        data_len = data_len,
+        method = method,
+        mtime = 0 as i64,
+        level = level
+    }
 end
 
 @en "ZipCreate"
 @fa "ساخت زیپ"
 pub func ZipCreate(files: Vector<ZipFileInput>): compress.ByteBuf:
-    if _zip_has_secret(files):
-        ret _zip_stream_mem(files, false)
-    end
-    ret _zip_build(files, false)
+    ret _zip_stream_mem(files, false)
 end
 
 @en "ZipCreate64"
 @fa "ساخت زیپ بزرگ"
 pub func ZipCreate64(files: Vector<ZipFileInput>): compress.ByteBuf:
-    if _zip_has_secret(files):
-        ret _zip_stream_mem(files, true)
-    end
-    ret _zip_build(files, true)
+    ret _zip_stream_mem(files, true)
 end
 
 @en "ZipCreateFile"
@@ -787,13 +624,36 @@ end
 @en "MakeZipFilePath"
 @fa "ساخت ورودی پرونده زیپ از مسیر"
 pub func MakeZipFilePath(name: str, path: str, method: int, level: int): ZipFileInput:
-    ret ZipFileInput { name = name, path = path, method = method, mtime = 0 as i64, level = level }
+    ret ZipFileInput {
+        name = name,
+        path = path,
+        method = method,
+        mtime = 0 as i64,
+        level = level
+    }
 end
 
 @en "MakeZipFileInputEncrypted"
 @fa "ساخت ورودی پرونده زیپ رمزدار"
-pub func MakeZipFileInputEncrypted(name: str, data_ptr: void*, data_len: int, method: int, level: int, password: str, encryption: int): ZipFileInput:
-    ret ZipFileInput { name = name, data_ptr = data_ptr, data_len = data_len, method = method, mtime = 0 as i64, level = level, password = password, encryption = encryption }
+pub func MakeZipFileInputEncrypted(
+    name: str,
+    data_ptr: void*,
+    data_len: int,
+    method: int,
+    level: int,
+    password: str,
+    encryption: int
+): ZipFileInput:
+    ret ZipFileInput {
+        name = name,
+        data_ptr = data_ptr,
+        data_len = data_len,
+        method = method,
+        mtime = 0 as i64,
+        level = level,
+        password = password,
+        encryption = encryption
+    }
 end
 
 @en "ZipList"
@@ -812,7 +672,7 @@ pub func ZipList(p: void*, n: int): Vector<Entry>:
         if not _zip_rec(p, n, pos, r):
             break
         end
-        out.push(_zip_entry_of(r))
+        out.Push(_zip_entry_of(r))
         pos = r.next
         k++
     end
@@ -868,6 +728,7 @@ pub func ZipStatusText(status: int): str:
     if status == ZIP_UNSAFE_PATH: ret ArchiveStatusText(ARCHIVE_UNSAFE_PATH) end
     if status == ZIP_BAD_PASSWORD: ret ArchiveStatusText(ARCHIVE_BAD_PASSWORD) end
     if status == ZIP_IO: ret ArchiveStatusText(ARCHIVE_IO_ERROR) end
+    if status == ZIP_MULTIVOLUME: ret ArchiveStatusText(ARCHIVE_MULTIVOLUME) end
     ret ArchiveStatusText(-1)
 end
 
@@ -877,7 +738,7 @@ pub func ZipExtractAll(p: void*, n: int, destdir: str): bool:
     mut cd := 0 as i64
     mut count := 0 as i64
     if not _zip_locate(p, n, cd, count):
-        ret true
+        ret false
     end
     mut all_ok := true
     mut pos := cd as int

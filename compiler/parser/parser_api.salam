@@ -7,18 +7,19 @@ include tok "../token.salam"
 include at "../ast.salam"
 include lg "../logger.salam"
 include i18 "../i18n.salam"
+include lp "../langpack.salam"
 
 func attach_pending(a &: at.Ast, target: int, pending &: Vector<str>):
-    repeat pending.len() in i:
-        at.AddAlias(a, target, pending.get(i))
+    repeat pending.Len() in i:
+        at.AddAlias(a, target, pending.Get(i))
     end
-    pending.clear()
+    pending.Clear()
 end
 
 func metas_have_lang(out: Vector<str>, lang: str): bool:
     mut i := 0
-    until i + 1 < out.len():
-        if str.Equals(out.get(i), lang):
+    until i + 1 < out.Len():
+        if str.Equals(out.Get(i), lang):
             ret true
         end
         i += 2
@@ -32,16 +33,21 @@ func parse_metas(p &: Ps, out &: Vector<str>):
         lang := p_peek(p).lexeme
         if metas_have_lang(out, lang):
             p_error(
-                p, co.Format2(
-                    i18.Tr(`duplicate '@%s' marker on one definition; give one marker several values instead: @%s "a" "b"`), co.ArgStr(lang), co.ArgStr(lang)
+                p,
+                co.Format2(
+                    i18.Tr(
+                        `duplicate '@%s' marker on one definition; give one marker several values instead: @%s "a" "b"`
+                    ),
+                    co.ArgStr(lang),
+                    co.ArgStr(lang)
                 )
             )
         end
         p_advance(p)
         if p_at(p, tok.TK_STRING):
             until p_at(p, tok.TK_STRING):
-                out.push(lang)
-                out.push(p_peek(p).value.sval)
+                out.Push(lang)
+                out.Push(p_peek(p).value.sval)
                 p_advance(p)
             end
         else:
@@ -60,8 +66,16 @@ func parse_package(p &: Ps, a &: at.Ast, prog: int, pending &: Vector<str>): boo
         name_tok := p_peek(p)
         if p.toks.pack == lp.LP_FA and str.Equals(name_tok.lexeme, "main"):
             lg.LogAtHelp(
-                p.lgr, lg.PH_PARSER, lg.LOG_ERROR, p.file, name_tok.begin_line as int, name_tok.begin_col as int,
-                co.Format1(i18.Tr("name the package in Persian, for example '%s'"), co.ArgStr(lp.Entry(lp.LP_FA))),
+                p.lgr,
+                lg.PH_PARSER,
+                lg.LOG_ERROR,
+                p.file,
+                name_tok.begin_line as int,
+                name_tok.begin_col as int,
+                co.Format1(
+                    i18.Tr("name the package in Persian, for example '%s'"),
+                    co.ArgStr(lp.Entry(lp.LP_FA))
+                ),
                 i18.Tr("package name 'main' must be Persian in a Persian file")
             )
             p.had_error = true
@@ -80,37 +94,37 @@ func parse_top_level_item_into(p &: Ps, a &: at.Ast, dest: int, pending &: Vecto
     p_skip_terminators(p)
     parse_metas(p, pending)
     if p_at_eof(p):
-        if pending.len() > 0:
+        if pending.Len() > 0:
             p_error(p, i18.Tr("expected a definition after the '@' annotation"))
         end
         ret
     end
     if p_at(p, tok.TK_KW_IMPORT):
-        pending.clear()
+        pending.Clear()
         parse_imports_into(p, a, dest)
         ret
     end
     if p_at(p, tok.TK_KW_INCLUDE):
-        pending.clear()
+        pending.Clear()
         parse_includes_into(p, a, dest)
         ret
     end
     if p_at(p, tok.TK_KW_EXTERN):
-        pending.clear()
+        pending.Clear()
         parse_extern_into(p, a, dest)
         ret
     end
     if p_at(p, tok.TK_KW_EXPORT):
-        pending.clear()
+        pending.Clear()
         parse_export_into(p, a, dest)
         ret
     end
     if try_link_directive(p, a, dest):
-        pending.clear()
+        pending.Clear()
         ret
     end
     if p_at(p, tok.TK_KW_IF):
-        pending.clear()
+        pending.Clear()
         at.AddChild(a, dest, parse_toplevel_if(p, a))
         ret
     end
@@ -118,65 +132,21 @@ func parse_top_level_item_into(p &: Ps, a &: at.Ast, dest: int, pending &: Vecto
     if def != 0:
         attach_pending(a, def, pending)
         at.AddChild(a, dest, def)
+        repeat p.next_defs.Len() in nd:
+            at.AddChild(a, dest, p.next_defs.Get(nd))
+        end
     end
-    pending.clear()
+    p.next_defs.Clear()
+    pending.Clear()
     if p.panic:
         p_sync(p)
     end
 end
 
-func fill_toplevel_block_body(p &: Ps, a &: at.Ast, n: int):
-    mut pending := Vector {} as Vector<str>
-    defer pending.free()
-    p_skip_terminators(p)
-    until not p_at(p, tok.TK_KW_END) and not p_at(p, tok.TK_KW_ELSE) and not p_at_eof(p):
-        p_skip_terminators(p)
-        if p_at(p, tok.TK_KW_END) or p_at(p, tok.TK_KW_ELSE) or p_at_eof(p):
-            break
-        end
-        parse_top_level_item_into(p, a, n, pending)
-        if p.panic:
-            p_sync(p)
-        end
-    end
-end
-
-func parse_toplevel_if_tail(p &: Ps, a &: at.Ast): int:
-    if not p_recurse_enter(p, "if/else chain nested too deeply"):
-        ret p_mk(p, a, at.AST_IF)
-    end
-    n := p_mk(p, a, at.AST_IF)
-    ps_set_a(a, n, parse_cond_expr(p, a))
-    b := p_mk(p, a, at.AST_BLOCK)
-    ps_set_b(a, n, b)
-    p_expect(p, tok.TK_COLON, "':' after if condition")
-    fill_toplevel_block_body(p, a, b)
-    p_fin(p, a, b)
-    p_skip_terminators(p)
-    if p_match(p, tok.TK_KW_ELSE):
-        p_match(p, tok.TK_KW_IF)
-        if not p_at(p, tok.TK_COLON):
-            ps_set_c(a, n, parse_toplevel_if_tail(p, a))
-        else:
-            c := p_mk(p, a, at.AST_BLOCK)
-            ps_set_c(a, n, c)
-            p_expect(p, tok.TK_COLON, "':' after else")
-            fill_toplevel_block_body(p, a, c)
-            p_expect(p, tok.TK_KW_END, "'end' to close if")
-            p_fin(p, a, c)
-        end
-    else:
-        p_expect(p, tok.TK_KW_END, "'end' to close if")
-    end
-    p_fin(p, a, n)
-    p_recurse_leave(p)
-    ret n
-end
-
 func parse_toplevel_if(p &: Ps, a &: at.Ast): int:
     p_rule(p, "toplevel_if_stmt")
     p_advance(p)
-    ret parse_toplevel_if_tail(p, a)
+    ret parse_if_tail(p, a, true)
 end
 
 func parse_program(p &: Ps, a &: at.Ast): int:
@@ -185,20 +155,24 @@ func parse_program(p &: Ps, a &: at.Ast): int:
     at.SetName(a, prog, "main")
 
     mut pending := Vector {} as Vector<str>
-    defer pending.free()
+    defer pending.Free()
     p_skip_terminators(p)
     parse_metas(p, pending)
     parse_package(p, a, prog, pending)
-    if p_at_eof(p) and pending.len() > 0:
+    if p_at_eof(p) and pending.Len() > 0:
         p_error(p, i18.Tr("expected a definition after the '@' annotation"))
     end
     until not p_at_eof(p):
+        before := p.pos
         parse_top_level_item_into(p, a, prog, pending)
+        if p.pos == before and not p_at_eof(p):
+            p_advance(p)
+        end
     end
-    repeat p.tail_defs.len() in i:
-        at.AddChild(a, prog, p.tail_defs.get(i))
+    repeat p.tail_defs.Len() in i:
+        at.AddChild(a, prog, p.tail_defs.Get(i))
     end
-    p.tail_defs.clear()
+    p.tail_defs.Clear()
     p_fin(p, a, prog)
     ret prog
 end
@@ -244,7 +218,7 @@ func parse_ident_import_entry(p &: Ps, a &: at.Ast): int:
     mut b := p_munch_name(p)
     until p_at(p, tok.TK_DOT):
         p_advance(p)
-        b = b + "." + p_munch_name(p)
+        b = co.Share(b + "." + p_munch_name(p))
     end
     at.SetName(a, n, b)
     p_fin(p, a, n)
@@ -254,7 +228,10 @@ end
 func parse_imports_into(p &: Ps, a &: at.Ast, prog: int):
     p_advance(p)
     if p_at(p, tok.TK_LPAREN):
-        p_error(p, `grouped imports are not supported; write one import per line, and include "a.salam" "b.salam" for files`)
+        p_error(
+            p,
+            `grouped imports are not supported; write one import per line, and include "a.salam" "b.salam" for files`
+        )
         until not p_at(p, tok.TK_RPAREN) and not p_at_eof(p):
             p_advance(p)
         end
@@ -269,7 +246,12 @@ func parse_imports_into(p &: Ps, a &: at.Ast, prog: int):
         at.Put(a, n, nn)
         at.AddChild(a, prog, n)
     else p_at_string_import(p):
-        p_error(p, i18.Tr("'import' loads a library by name; load a file with include, for example include \"util.salam\""))
+        p_error(
+            p,
+            i18.Tr(
+                "'import' loads a library by name; load a file with include, for example include \"util.salam\""
+            )
+        )
         until p_at_string_import(p):
             p_advance(p)
         end
@@ -295,6 +277,36 @@ func parse_includes_into(p &: Ps, a &: at.Ast, prog: int):
     p_term(p)
 end
 
+func line_at_margin(p &: Ps, i: int): bool:
+    mut j := i
+    until j > 0 and p.toks.toks.Get(j - 1).begin_line == p.toks.toks.Get(i).begin_line:
+        j--
+    end
+    ret p.toks.toks.Get(j).begin_col <= 1
+end
+
+func declares_size_func(p &: Ps): bool:
+    repeat p.count - 1 in i:
+        if p.toks.toks.Get(i).kind == tok.TK_KW_FUNC and
+            p.toks.toks.Get(i + 1).kind == tok.TK_IDENT and
+            (i + 2 >= p.count or p.toks.toks.Get(i + 2).kind != tok.TK_IDENT) and
+            line_at_margin(p, i):
+            if lp.IsSizeSpelling(p.toks.toks.Get(i + 1).lexeme):
+                ret true
+            end
+        end
+    end
+    ret false
+end
+
+func ps_free(p &: Ps):
+    p.tail_defs.Free()
+    p.next_defs.Free()
+    p.multi_names.Free()
+    p.sig.Free()
+    p.ord.Free()
+end
+
 pub func NeedsMore(lgr: lg.Logger, toks: tok.TokenStream, a &: at.Ast): bool:
     mut p := Ps {}
     p.toks = toks
@@ -302,29 +314,47 @@ pub func NeedsMore(lgr: lg.Logger, toks: tok.TokenStream, a &: at.Ast): bool:
     p.pos = 0
     p.file = tok.StreamFile(toks)
     p.lgr = lgr
+    g_pack = toks.pack
+    p.user_size = declares_size_func(p)
     _prog := parse_program(p, a)
-    ret p.had_error and p.err_at_eof
+    more := p.had_error and p.err_at_eof
+    ps_free(p)
+    ret more
 end
 
 pub func Run(
     lgr: lg.Logger, toks: tok.TokenStream, a &: at.Ast, out_program &: int
 ): bool:
+    g_env_page_at.Clear()
+    g_pack = toks.pack
     mut p := Ps {}
     p.toks = toks
     p.count = tok.StreamCount(toks)
     p.pos = 0
     p.file = tok.StreamFile(toks)
     p.lgr = lgr
-    lg.Log(lgr, lg.PH_PARSER, lg.LOG_INFO, "parsing " + p.count + " tokens")
+    if lg.Enabled(lgr, lg.LOG_INFO):
+        lg.Log(lgr, lg.PH_PARSER, lg.LOG_INFO, "parsing " + p.count + " tokens")
+    end
+    p.user_size = declares_size_func(p)
+    first := at.Count(a)
     prog := parse_program(p, a)
     at.StampSrcFile(a, prog, p.file)
+    at.StampSrcFileFrom(a, first, p.file)
     out_program = prog
-    mut suffix := ""
-    if p.had_error:
-        suffix = i18.Tr(" (with errors)")
+    if lg.Enabled(lgr, lg.LOG_INFO):
+        mut suffix := ""
+        if p.had_error:
+            suffix = i18.Tr(" (with errors)")
+        end
+        lg.Log(
+            lgr,
+            lg.PH_PARSER,
+            lg.LOG_INFO,
+            "parse complete: " + at.ChildCount(a, prog) + " top-level defs" + suffix
+        )
     end
-    lg.Log(
-        lgr, lg.PH_PARSER, lg.LOG_INFO, "parse complete: " + at.ChildCount(a, prog) + " top-level defs" + suffix
-    )
-    ret not p.had_error
+    ok := not p.had_error
+    ps_free(p)
+    ret ok
 end

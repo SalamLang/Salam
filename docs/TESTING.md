@@ -29,7 +29,7 @@ A file of `test_` functions (Persian: `آزمون_...` or the Persian test prefi
 is compiled together with a generated `main` that runs every test through the
 `testing` package.
 
-```salam
+```salam fragment
 import testing
 
 func test_add():
@@ -61,7 +61,7 @@ end
 A file with a compile-check directive is type-checked instead of run. This is
 how compiler diagnostics are tested.
 
-```salam
+```salam fragment
 // EXPECT-CODE: E059
 func main:
     unused := 1
@@ -113,13 +113,84 @@ Persian digits are accepted in numeric values, so `// انتظار-کد: ۰` and
 | `--fail-fast` | Stop starting new files after the first failure |
 | `--list` | Print the discovered files and exit |
 | `--verbose` | Print the output of passing tests too |
+| `--bench` | Run the `bench_` functions instead of the tests and print `ns/op` for each (see Benchmarks) |
+| `--cover` | Count how often each statement line of the included source files runs and print the lines that never did (see Coverage) |
+| `--cover-out=FILE` | With `--cover`, also write an lcov file |
 | `--timeout=MS` | Deadline for each test file: starting the compiler and running the file, in milliseconds (default: no limit) |
 | `--report=FILE` | Write a machine-readable summary to FILE (one tab-separated line per file) |
-| `--interp` | Run tests with the interpreter instead of compiling them |
+| `--backend=NAME` | `native`, `llvm` or `c` compile the tests (the default is the same as `salam build`: native where it supports the target); `vm` or `tree` interpret them |
 
 Parallel runs are deterministic: each file's output is printed in sorted file
 order after it finishes, so two runs produce the same text. Each test file is
 compiled into its own temporary directory, so parallel builds never share state.
+
+A test that crashes the program (a panic, an out of range index, a fatal
+signal) is reported as `--- FAIL: name` with the panic text, and the tests
+after it in the same file still run. With `--backend=vm` or `tree` the crash fails the file,
+but the remaining tests in that file do not run.
+
+## Benchmarks: `bench_` functions
+
+A function named `bench_...` (Persian: a name starting with `محک`) with no
+parameters in a `*_test.salam` file is a benchmark. A normal `salam test` ignores
+it. `salam test --bench` runs only the benchmarks, each one in a loop that
+doubles until the loop takes at least 100 ms, and prints the mean time:
+
+```
+=== RUN   bench_add
+bench bench_add: 12.4 ns/op (8388608 runs)
+--- PASS: bench_add
+```
+
+The whole body runs on every iteration, setup included, so keep the body to the
+work you want to time. `--run=NAME` picks benchmarks by name and
+`--format=teamcity` also emits a `buildStatisticValue` message per benchmark.
+Use `--backend=c`, `llvm` or `native` for real numbers; the interpreters
+(`vm`, `tree`) run the same code much slower.
+
+## Properties: `testing.Property`
+
+`testing` has a small seeded generator and a property runner that need no
+`Option` or `Result`:
+
+| Function | Meaning |
+| --- | --- |
+| `testing.Seed(n)` | reset the generator; the same seed gives the same numbers |
+| `testing.GenInt(lo, hi)`, `GenInt64(lo, hi)` | a number in `lo..hi` (both ends included) |
+| `testing.GenBool()` | `true` or `false` |
+| `testing.GenStr(maxlen)` | a string of at most `maxlen` printable ASCII characters |
+| `testing.GenInts(maxlen, lo, hi)` | a `Vector<int>` of at most `maxlen` numbers; the caller frees it |
+| `testing.Property(name, runs, prop)` | call `prop(case)` `runs` times, each time with a fresh seed derived from a base seed; the first `false` fails the test and names the case |
+
+```salam fragment
+func test_reverse_twice():
+    testing.Property("reverse twice is the identity", 200, (_k: int):
+        v := testing.GenInts(20, -50, 50)
+        defer v.Free()
+        ret v.Len() <= 20
+    end)
+end
+```
+
+A failure prints the base seed. Set `SALAM_TEST_SEED=<n>` to run the same cases
+again. There is no shrinking: the failing case is not reduced.
+
+## Coverage: `--cover`
+
+`salam test --cover` rewrites the source files a unit test file pulls in with
+`include "file.salam"` (recursively) so that every statement that starts its own
+line counts how often it runs. The test files themselves, the standard library
+and `pure` or `server` functions are not instrumented. After the run it prints
+one line per file with the covered and total statement lines, the lines that
+never ran, and a total. `--cover-out=FILE` also writes the numbers as an lcov
+`.info` file for CI tools.
+
+Limits: it counts statement lines, not branches or conditions inside one line;
+a statement written after another one on the same line is not counted; counts
+reach the report only when the test program exits normally (a crashing test
+loses the counts of its run); files that a test only reaches through `import` of
+a package directory are not instrumented; interpreters (`--backend=vm`, `tree`)
+and `--bench` are refused.
 
 ## Exit codes
 
@@ -136,3 +207,98 @@ writes one tab-separated line per file: status (`pass`/`fail`/`skip`/`nomatch`/
 `notrun`), path, test count, passed, failed, and a reason. It is useful from
 scripts that need a summary without parsing text. A single-file run (`--one`)
 writes the same information in the older three-line form instead.
+
+## Backend conformance
+
+`tests/conformance/` holds small programs for the core semantics (integers,
+strings, structs, vectors, maps, closures, switch and match, errors, generics,
+interfaces, threads, channels). The output of each one is written at the top
+as `// EXPECT: line` comments, one per output line, in order.
+
+```sh
+sh tools/ci/conformance.sh                     # every backend this machine has
+sh tools/ci/conformance.sh --backends "native c" recursion
+sh tools/ci/conformance.sh --update native     # rewrite the EXPECT lines
+```
+
+The runner builds and runs each program on native, c, llvm, vm, tree and js
+and diffs the output with the expected lines. A backend that is not available
+(a compiler without llvm, no node) is skipped. Differences that are understood
+and accepted live in `tests/conformance/known-differences.txt`, one
+`program backend reason` per line; `--strict` also fails when a listed
+difference has started to pass, so the list is removed from as bugs are fixed.
+The `Conformance` workflow runs it nightly on main with a compiler built from
+the checkout. `salam test tests/conformance` runs the same programs on the
+default backend.
+
+## Checking the formatter
+
+`sh compiler/tools/bash/fmt-idempotent.sh <salam> tests examples` copies every
+`.salam` file under the given directories, runs `salam format -r` twice, and
+fails when the second pass changes anything or when a pass drops or edits a
+comment line. All 8573 files under `tests` and `examples` pass.
+
+## Sanitizers
+
+`salam build --asan` builds with AddressSanitizer through the C backend, and
+LeakSanitizer comes with it on Linux. `tools/ci/sanitize.sh` runs a fixed set of
+programs from `tests/en` that way:
+
+```sh
+sh tools/ci/sanitize.sh --salam ./salam                 # both lists, 3 at a time
+sh tools/ci/sanitize.sh --salam ./salam --only clean    # the leak free list
+KEEP=1 sh tools/ci/sanitize.sh --salam ./salam          # keep the build folders
+```
+
+Programs in `tools/ci/sanitize-clean.txt` must report nothing, leaks included.
+Programs in `tools/ci/sanitize-leaky.txt` leak today, so they run with leak
+detection off and still fail on a memory error or a wrong output; when one is
+fixed it moves to the clean list. To reproduce a single failure, build the
+program yourself and run it with the same options:
+
+```sh
+salam build tests/en/features/counter_closure.salam --asan --output=prog
+ASAN_OPTIONS=detect_leaks=1 LSAN_OPTIONS=suppressions=tools/lsan.supp ./prog
+```
+
+The `Sanitizers` workflow runs the set every night on main with a compiler built
+from the checkout. The whole-suite leak ratchets (`tools/bash/leakcheck-programs.sh`
+and the compiler's own budget) stay on the release gate.
+
+## Code blocks in the documents
+
+Every ` ```salam ` block in `docs/*.md` is compiled, as are the blog articles
+and the lessons of the learn pages. A block must be a whole program. A partial
+snippet, a design sketch, a block that only shows a diagnostic or one that
+needs files or flags from elsewhere is marked ` ```salam fragment ` and skipped.
+When a block is followed by an ` ```output ` block it is run and the output is
+compared.
+
+```sh
+SALAM=./salam sh tools/ci/check-docs-code.sh              # every docs/*.md
+SALAM=./salam sh tools/ci/check-docs-code.sh docs/TESTING.md
+```
+
+The `Docs` workflow runs it when `docs/*.md` changes on main. `docs/design/`,
+`docs/ai/`, `SKILL.md` and `README.md` are not covered yet: many of their blocks
+are sketches of syntax that does not exist yet and need a pass to mark them.
+The `books/` folder is archived (see `books/README.md`) and is not compiled.
+
+## Fuzzing
+
+`sh tools/fuzz/fuzz.sh` is the local entry point of the nightly `Fuzz` workflow:
+
+```sh
+sh tools/fuzz/fuzz.sh --salam ./salam --seconds 120 --diff-count 10 --keep /tmp/fuzz-keep
+```
+
+It runs, in order, a set of odd inputs from the frontend audit (unclosed
+brackets and strings, invisible or confusable Unicode in names, invalid UTF-8,
+a NUL byte), a scaling check on a file with an unclosed `println (1` (the CPU
+time for 16000 lines may not exceed 5.5 times that of 8000), mutation fuzzing of
+the programs under `tests/` through `salam check` for `--seconds` seconds
+(`tools/fuzz/frontfuzz.py`), and with `--diff-count` the generated-program
+differential fuzzer `tools/fuzz/salamfuzz.salam`. A crash, a hang, an exit
+status other than 0 or 1, or an internal error fails the run, and the offending
+input is copied to `--keep`. Known failures are listed in
+`tools/fuzz/known-failures.txt` and do not fail the run until they are fixed.

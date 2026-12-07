@@ -18,7 +18,7 @@ public final class SalamRunConfigurationType extends ConfigurationTypeBase {
     super(
         ID,
         "Salam",
-        "Run a Salam program with salam run or salam exec",
+        "Run a Salam program with salam run, compiled or interpreted",
         NotNullLazyValue.lazy(
             () -> IconLoader.getIcon("/icons/salam.svg", SalamRunConfigurationType.class)));
     addFactory(new Factory(this));

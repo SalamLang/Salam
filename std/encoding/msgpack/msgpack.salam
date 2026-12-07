@@ -17,16 +17,16 @@ end
 func _fits_u8(v: i64): bool: ret v >= 0 and v <= 255 end
 func _fits_u16(v: i64): bool: ret v >= 0 and v <= 65535 end
 func _fits_u32(v: i64): bool: ret v >= 0 and v <= 4294967295 end
-func _fits_i8(v: i64): bool: ret v >= (0 - 128) and v <= 127 end
-func _fits_i16(v: i64): bool: ret v >= (0 - 32768) and v <= 32767 end
-func _fits_i32(v: i64): bool: ret v >= (0 - 2147483648) and v <= 2147483647 end
+func _fits_i8(v: i64): bool: ret v >= (-128) and v <= 127 end
+func _fits_i16(v: i64): bool: ret v >= (-32768) and v <= 32767 end
+func _fits_i32(v: i64): bool: ret v >= (-2147483648) and v <= 2147483647 end
 
 func _marshal_int(buf &: compress.ByteBuf, v: i64):
     if v >= 0 and v <= 127:
         binary.WriteU8(buf, v as int)
         ret
     end
-    if v < 0 and v >= (0 - 32):
+    if v < 0 and v >= (-32):
         binary.WriteU8(buf, (v as int) & 255)
         ret
     end
@@ -62,7 +62,7 @@ func _marshal_int(buf &: compress.ByteBuf, v: i64):
 end
 
 func _marshal_str(buf &: compress.ByteBuf, s: str, use_str8: bool):
-    n := s.len()
+    n := s.Len()
     if n <= 31:
         binary.WriteU8(buf, 0xa0 | n)
     else n <= 255 and use_str8:
@@ -180,8 +180,8 @@ func _marshal(buf &: compress.ByteBuf, v: value.Value, opts: MsgpackOptions):
         end
         keys := value.ObjectKeys(v)
         mut i := 0
-        until i < keys.len():
-            k := keys.get(i)
+        until i < keys.Len():
+            k := keys.Get(i)
             _marshal_str(buf, k, opts.use_str8)
             _marshal(buf, value.ObjectGet(v, k), opts)
             i++
@@ -225,10 +225,8 @@ func _unmarshal(r &: compress.ByteReader, err &: Error): value.Value:
     ret _unmarshal_d(r, err, 0)
 end
 
-func _unmarshal_tag(r &: compress.ByteReader, err &: Error, depth: int): value.Value throws:
+func _unmarshal_tag(r &: compress.ByteReader, err &: Error, depth: int): value.Value throw:
     tag := try binary.ReadU8(r)
-    if tag <= 0x7f: ret value.ValueInt(tag as i64) end
-    if tag >= 0xe0: ret value.ValueInt((tag - 256) as i64) end
     if tag >= 0x80 and tag <= 0x8f:
         n := tag & 15
         ret _unmarshal_map(r, n, err, depth)
@@ -237,6 +235,22 @@ func _unmarshal_tag(r &: compress.ByteReader, err &: Error, depth: int): value.V
         n := tag & 15
         ret _unmarshal_array(r, n, err, depth)
     end
+    if tag >= 0xdc and tag <= 0xdf:
+        n := try _container_len(r, tag == 0xdd or tag == 0xdf)
+        if tag <= 0xdd: ret _unmarshal_array(r, n, err, depth) end
+        ret _unmarshal_map(r, n, err, depth)
+    end
+    ret try _unmarshal_leaf(r, tag, err)
+end
+
+func _container_len(r &: compress.ByteReader, wide: bool): int throw:
+    if wide: ret try binary.ReadU32BE(r) end
+    ret try binary.ReadU16BE(r)
+end
+
+func _unmarshal_leaf(r &: compress.ByteReader, tag: int, err &: Error): value.Value throw:
+    if tag <= 0x7f: ret value.ValueInt(tag as i64) end
+    if tag >= 0xe0: ret value.ValueInt((tag - 256) as i64) end
     if tag >= 0xa0 and tag <= 0xbf:
         n := tag & 31
         ret _mp_fits(r, n, 1, err) ? value.ValueString(_read_str(r, n)) : value.ValueNull()
@@ -309,30 +323,15 @@ func _unmarshal_tag(r &: compress.ByteReader, err &: Error, depth: int): value.V
         mut n := 0
         if tag == 0xc7: n = try binary.ReadU8(r)
         else tag == 0xc8: n = try binary.ReadU16BE(r)
-        else: n = try binary.ReadU32BE(r)
+        else:
+            n = try binary.ReadU32BE(r)
         end
         t := try binary.ReadU8(r)
         mut tv := t
         if t > 127: tv -= 256 end
         ret _read_ext(r, tv, n, err)
     end
-    if tag == 0xdc:
-        n := try binary.ReadU16BE(r)
-        ret _unmarshal_array(r, n, err, depth)
-    end
-    if tag == 0xdd:
-        n := try binary.ReadU32BE(r)
-        ret _unmarshal_array(r, n, err, depth)
-    end
-    if tag == 0xde:
-        n := try binary.ReadU16BE(r)
-        ret _unmarshal_map(r, n, err, depth)
-    end
-    if tag == 0xdf:
-        n := try binary.ReadU32BE(r)
-        ret _unmarshal_map(r, n, err, depth)
-    end
-    err = Error.At(ErrorKind.Unsupported, "unsupported msgpack tag " + tag, r.pos)
+    err = Error.At(ErrorKind.Unsupported, "unsupported msgpack tag " + tag, r.pos).OwnMessage()
     ret value.ValueNull()
 end
 
@@ -394,18 +393,18 @@ end
 
 @en "UnmarshalBytes"
 @fa "واسریال سازی بایت‌ها"
-pub func UnmarshalBytes(p: void*, n: int): value.Value throws:
+pub func UnmarshalBytes(p: void*, n: int): value.Value throw:
     mut r := compress.NewByteReader(p, n)
     mut err := Error {}
     v := _unmarshal(r, err)
     if err.message != "":
-        throw err.wrap("msgpack")
+        throw err.Wrap("msgpack")
     end
     ret v
 end
 
 @en "Unmarshal"
 @fa "واسریال سازی"
-pub func Unmarshal(b: compress.ByteBuf): value.Value throws:
+pub func Unmarshal(b: compress.ByteBuf): value.Value throw:
     ret try UnmarshalBytes(b.data, b.len)
 end

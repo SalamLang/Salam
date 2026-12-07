@@ -1,0 +1,1184 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+import sync
+import testing
+import term
+import tui
+
+mut seq_hits := 0
+
+mut activate_hits := 0
+
+struct Root:
+    pub use tui.BaseWidget
+end
+
+struct Field:
+    pub use tui.BaseWidget
+    pub focus: bool = true
+
+    pub func Focusable(): bool:
+        ret this.focus
+    end
+end
+
+struct Grab:
+    pub use tui.BaseWidget
+
+    pub func HandleEvent(event: tui.Event): bool:
+        ret event.IsChar("r")
+    end
+end
+
+struct TabGrab:
+    pub use tui.BaseWidget
+
+    pub func HandleEvent(event: tui.Event): bool:
+        ret event.IsKey(term.KeyTab)
+    end
+end
+
+struct Activate:
+    pub use tui.BaseWidget
+
+    pub func Focusable(): bool:
+        ret true
+    end
+
+    pub func HandleEvent(event: tui.Event): bool:
+        if event.IsKey(term.KeyEnter) or event.IsKey(term.KeySpace):
+            activate_hits++
+            ret true
+        end
+        ret false
+    end
+end
+
+struct Rig:
+    pub screens: Vector<tui.Screen> = Vector {}
+
+    pub func open(w: int, h: int):
+        this.screens.Push(tui.NewScreen(Root {}, w, h))
+    end
+
+    pub func ptr(): tui.Screen*:
+        ret this.screens.Ref(0)
+    end
+
+    pub func add(parent: int, focus: bool): int:
+        ret this.ptr()[0].Add(parent, Field { focus = focus })
+    end
+
+    pub func focus(id: int): bool:
+        ret this.ptr()[0].Focus(id)
+    end
+
+    pub func focused(): int:
+        ret this.ptr()[0].FocusedId()
+    end
+
+    pub func release():
+        this.ptr()[0].Close()
+        this.screens.Free()
+    end
+end
+
+func key(seq: str): tui.Event:
+    ret tui.Event { kind = tui.KeyEvent, key = term.Decode(seq) }
+end
+
+func action_focus(id: int): func (tui.Screen*, tui.Event) bool:
+    ret (screen: tui.Screen*, _event: tui.Event): ret screen[0].Focus(id) end
+end
+
+func focus_next_decline(screen: tui.Screen*): bool:
+    _ := screen[0].FocusNext()
+    ret false
+end
+
+func act_next_decline(): func (tui.Screen*, tui.Event) bool:
+    ret (screen: tui.Screen*, _event: tui.Event): ret focus_next_decline(screen) end
+end
+
+func act_next_consume(): func (tui.Screen*, tui.Event) bool:
+    ret (screen: tui.Screen*, _event: tui.Event): ret screen[0].FocusNext() end
+end
+
+func bump_seq(_screen: tui.Screen*, _event: tui.Event): bool:
+    seq_hits++
+    ret true
+end
+
+func count_action(): func (tui.Screen*, tui.Event) bool:
+    ret (screen: tui.Screen*, event: tui.Event): ret bump_seq(screen, event) end
+end
+
+func vim_search_count(): func (tui.Screen*, tui.Event) bool:
+    ret (screen: tui.Screen*, event: tui.Event): ret bump_seq(screen, event) end
+end
+
+func vim_search_decline(): func (tui.Screen*, tui.Event) bool:
+    ret (_screen: tui.Screen*, _event: tui.Event): ret false end
+end
+
+func new_focus_map(id: int): tui.Keymap:
+    mut km := tui.NewKeymap()
+    km.Bind(term.Decode("b"), action_focus(id))
+    ret km
+end
+
+func swap_consume(screen: tui.Screen*, id: int): bool:
+    screen[0].SetKeymap(new_focus_map(id))
+    ret true
+end
+
+func swap_decline(screen: tui.Screen*, id: int): bool:
+    screen[0].SetKeymap(new_focus_map(id))
+    ret false
+end
+
+func rect(x: int, y: int, w: int, h: int): tui.Rect:
+    ret tui.Rect {
+        x = x,
+        y = y,
+        width = w,
+        height = h
+    }
+end
+
+func grid(): tui.Screen:
+    mut s := tui.NewScreen(Root {}, 8, 3)
+    a := s.Add(tui.RootId, Field {})
+    b := s.Add(tui.RootId, Field {})
+    c := s.Add(tui.RootId, Field {})
+    d := s.Add(tui.RootId, Field {})
+    s.Widget(a).SetBounds(rect(0, 0, 4, 1))
+    s.Widget(b).SetBounds(rect(4, 0, 4, 1))
+    s.Widget(c).SetBounds(rect(0, 1, 4, 1))
+    s.Widget(d).SetBounds(rect(4, 1, 4, 1))
+    ret s
+end
+
+func test_single_hit_and_miss():
+    mut r := Rig {}
+    defer r.release()
+    r.open(20, 5)
+    w1 := r.Add(tui.RootId, true)
+    w2 := r.Add(tui.RootId, true)
+    mut km := tui.NewKeymap()
+    defer km.Free()
+    km.Bind(term.Decode("a"), action_focus(w2))
+
+    testing.AssertEqInt(r.focused(), w1)
+    testing.AssertTrue(km.Handle(r.ptr(), key("a")))
+    testing.AssertEqInt(r.focused(), w2)
+    testing.AssertFalse(km.Handle(r.ptr(), key("b")))
+    testing.AssertEqInt(r.focused(), w2)
+end
+
+func test_rebind_last_write_wins():
+    mut r := Rig {}
+    defer r.release()
+    r.open(20, 5)
+    r.Add(tui.RootId, true)
+    w2 := r.Add(tui.RootId, true)
+    w3 := r.Add(tui.RootId, true)
+    mut km := tui.NewKeymap()
+    defer km.Free()
+    km.Bind(term.Decode("a"), action_focus(w2))
+    km.Bind(term.Decode("a"), action_focus(w3))
+
+    testing.AssertTrue(km.Handle(r.ptr(), key("a")))
+    testing.AssertEqInt(r.focused(), w3)
+end
+
+func test_unbind():
+    mut r := Rig {}
+    defer r.release()
+    r.open(20, 5)
+    w1 := r.Add(tui.RootId, true)
+    w2 := r.Add(tui.RootId, true)
+    mut km := tui.NewKeymap()
+    defer km.Free()
+    km.Bind(term.Decode("a"), action_focus(w2))
+    km.Unbind(term.Decode("a"))
+
+    testing.AssertFalse(km.Handle(r.ptr(), key("a")))
+    testing.AssertEqInt(r.focused(), w1)
+end
+
+func test_unbind_for_drops_only_the_target_override():
+    mut s := tui.NewScreen(Root {}, 20, 5)
+    defer s.Close()
+    w1 := s.Add(tui.RootId, Field {})
+    w2 := s.Add(tui.RootId, Field {})
+    t_global := s.Add(tui.RootId, Field {})
+    t_w1 := s.Add(tui.RootId, Field {})
+    t_w2 := s.Add(tui.RootId, Field {})
+    mut km := tui.NewKeymap()
+    km.Bind(term.Decode("x"), action_focus(t_global))
+    km.BindFor(w1, term.Decode("x"), action_focus(t_w1))
+    km.BindFor(w2, term.Decode("x"), action_focus(t_w2))
+    s.SetKeymap(km)
+
+    testing.AssertTrue(s.Focus(w1))
+    testing.AssertTrue(s.Dispatch(key("x")))
+    testing.AssertEqInt(s.FocusedId(), t_w1)
+    s.keymap.UnbindFor(w1, term.Decode("x"))
+    testing.AssertTrue(s.Focus(w1))
+    testing.AssertTrue(s.Dispatch(key("x")))
+    testing.AssertEqInt(s.FocusedId(), t_global)
+    testing.AssertTrue(s.Focus(w2))
+    testing.AssertTrue(s.Dispatch(key("x")))
+    testing.AssertEqInt(s.FocusedId(), t_w2)
+end
+
+func test_unbind_for_keeps_sibling_overrides():
+    mut s := tui.NewScreen(Root {}, 20, 5)
+    defer s.Close()
+    w1 := s.Add(tui.RootId, Field {})
+    w2 := s.Add(tui.RootId, Field {})
+    t_w1 := s.Add(tui.RootId, Field {})
+    t_w2 := s.Add(tui.RootId, Field {})
+    mut km := tui.NewKeymap()
+    km.BindFor(w1, term.Decode("y"), action_focus(t_w1))
+    km.BindFor(w2, term.Decode("y"), action_focus(t_w2))
+    s.SetKeymap(km)
+
+    s.keymap.UnbindFor(w1, term.Decode("y"))
+    testing.AssertTrue(s.Focus(w2))
+    testing.AssertTrue(s.Dispatch(key("y")))
+    testing.AssertEqInt(s.FocusedId(), t_w2)
+end
+
+func test_unbind_for_missing_key_or_widget_is_inert():
+    mut s := tui.NewScreen(Root {}, 20, 5)
+    defer s.Close()
+    w1 := s.Add(tui.RootId, Field {})
+    t1 := s.Add(tui.RootId, Field {})
+    s.keymap.UnbindFor(w1, term.Decode("z"))
+    testing.AssertFalse(s.Dispatch(key("z")))
+
+    s.keymap.Bind(term.Decode("x"), action_focus(t1))
+    s.keymap.UnbindFor(w1, term.Decode("z"))
+    s.keymap.UnbindFor(99, term.Decode("x"))
+    testing.AssertEqInt(s.FocusedId(), w1)
+    testing.AssertTrue(s.Dispatch(key("x")))
+    testing.AssertEqInt(s.FocusedId(), t1)
+end
+
+func test_unbind_for_clears_pending_sequence():
+    mut s := tui.NewScreen(Root {}, 20, 5)
+    defer s.Close()
+    w1 := s.Add(tui.RootId, Field {})
+    s.keymap.BindSeq("gg", count_action())
+    seq_hits = 0
+
+    testing.AssertFalse(s.Dispatch(key("g")))
+    testing.AssertEqInt(seq_hits, 0)
+    s.keymap.UnbindFor(w1, term.Decode("h"))
+    testing.AssertFalse(s.Dispatch(key("g")))
+    testing.AssertEqInt(seq_hits, 0)
+end
+
+func test_unbind_for_then_rebind():
+    mut s := tui.NewScreen(Root {}, 20, 5)
+    defer s.Close()
+    w1 := s.Add(tui.RootId, Field {})
+    t1 := s.Add(tui.RootId, Field {})
+    t2 := s.Add(tui.RootId, Field {})
+    mut km := tui.NewKeymap()
+    km.BindFor(w1, term.Decode("x"), action_focus(t1))
+    s.SetKeymap(km)
+
+    s.keymap.UnbindFor(w1, term.Decode("x"))
+    s.keymap.BindFor(w1, term.Decode("x"), action_focus(t2))
+    testing.AssertTrue(s.Focus(w1))
+    testing.AssertTrue(s.Dispatch(key("x")))
+    testing.AssertEqInt(s.FocusedId(), t2)
+end
+
+func test_unbind_for_seq_drops_only_the_target_override():
+    mut s := tui.NewScreen(Root {}, 20, 5)
+    defer s.Close()
+    w1 := s.Add(tui.RootId, Field {})
+    w2 := s.Add(tui.RootId, Field {})
+    t_global := s.Add(tui.RootId, Field {})
+    t_w1 := s.Add(tui.RootId, Field {})
+    t_w2 := s.Add(tui.RootId, Field {})
+    mut km := tui.NewKeymap()
+    km.BindSeq("jj", action_focus(t_global))
+    km.BindForSeq(w1, "jj", action_focus(t_w1))
+    km.BindForSeq(w2, "jj", action_focus(t_w2))
+    s.SetKeymap(km)
+
+    testing.AssertTrue(s.Focus(w1))
+    testing.AssertFalse(s.Dispatch(key("j")))
+    testing.AssertTrue(s.Dispatch(key("j")))
+    testing.AssertEqInt(s.FocusedId(), t_w1)
+    s.keymap.UnbindForSeq(w1, "jj")
+    testing.AssertTrue(s.Focus(w1))
+    testing.AssertFalse(s.Dispatch(key("j")))
+    testing.AssertTrue(s.Dispatch(key("j")))
+    testing.AssertEqInt(s.FocusedId(), t_global)
+    testing.AssertTrue(s.Focus(w2))
+    testing.AssertFalse(s.Dispatch(key("j")))
+    testing.AssertTrue(s.Dispatch(key("j")))
+    testing.AssertEqInt(s.FocusedId(), t_w2)
+end
+
+func test_unbind_for_seq_missing_sequence_or_widget_is_inert():
+    mut s := tui.NewScreen(Root {}, 20, 5)
+    defer s.Close()
+    w1 := s.Add(tui.RootId, Field {})
+    t1 := s.Add(tui.RootId, Field {})
+    s.keymap.UnbindForSeq(w1, "jj")
+    testing.AssertFalse(s.Dispatch(key("j")))
+    testing.AssertFalse(s.Dispatch(key("j")))
+
+    s.keymap.BindSeq("jj", action_focus(t1))
+    s.keymap.UnbindForSeq(w1, "qq")
+    s.keymap.UnbindForSeq(99, "jj")
+    testing.AssertEqInt(s.FocusedId(), w1)
+    testing.AssertFalse(s.Dispatch(key("j")))
+    testing.AssertTrue(s.Dispatch(key("j")))
+    testing.AssertEqInt(s.FocusedId(), t1)
+end
+
+func test_unbind_for_seq_clears_pending_sequence():
+    mut s := tui.NewScreen(Root {}, 20, 5)
+    defer s.Close()
+    w1 := s.Add(tui.RootId, Field {})
+    s.keymap.BindSeq("gg", count_action())
+    seq_hits = 0
+
+    testing.AssertFalse(s.Dispatch(key("g")))
+    testing.AssertEqInt(seq_hits, 0)
+    s.keymap.UnbindForSeq(w1, "gg")
+    testing.AssertFalse(s.Dispatch(key("g")))
+    testing.AssertEqInt(seq_hits, 0)
+end
+
+func test_sequence_across_two_events():
+    mut r := Rig {}
+    defer r.release()
+    r.open(20, 5)
+    w1 := r.Add(tui.RootId, true)
+    w2 := r.Add(tui.RootId, true)
+    mut km := tui.NewKeymap()
+    defer km.Free()
+    km.BindSeq("gg", action_focus(w2))
+
+    testing.AssertFalse(km.Handle(r.ptr(), key("g")))
+    testing.AssertEqInt(r.focused(), w1)
+    testing.AssertTrue(km.Handle(r.ptr(), key("g")))
+    testing.AssertEqInt(r.focused(), w2)
+end
+
+func test_deferral_fires_on_break():
+    mut r := Rig {}
+    defer r.release()
+    r.open(20, 5)
+    w1 := r.Add(tui.RootId, true)
+    w2 := r.Add(tui.RootId, true)
+    w3 := r.Add(tui.RootId, true)
+    mut km := tui.NewKeymap()
+    defer km.Free()
+    km.Bind(term.Decode("g"), action_focus(w2))
+    km.BindSeq("gg", action_focus(w3))
+
+    testing.AssertFalse(km.Handle(r.ptr(), key("g")))
+    testing.AssertEqInt(r.focused(), w1)
+    testing.AssertTrue(km.Handle(r.ptr(), key("g")))
+    testing.AssertEqInt(r.focused(), w3)
+    testing.AssertFalse(km.Handle(r.ptr(), key("g")))
+    testing.AssertTrue(km.Handle(r.ptr(), key("x")))
+    testing.AssertEqInt(r.focused(), w2)
+end
+
+func test_mismatch_reprocesses_from_root():
+    mut r := Rig {}
+    defer r.release()
+    r.open(20, 5)
+    r.Add(tui.RootId, true)
+    w2 := r.Add(tui.RootId, true)
+    mut km := tui.NewKeymap()
+    defer km.Free()
+    km.BindSeq("gg", action_focus(w2))
+    km.Bind(term.Decode("x"), action_focus(w2))
+
+    testing.AssertFalse(km.Handle(r.ptr(), key("g")))
+    testing.AssertTrue(km.Handle(r.ptr(), key("x")))
+    testing.AssertEqInt(r.focused(), w2)
+end
+
+func test_direct_two_key_sequence():
+    mut r := Rig {}
+    defer r.release()
+    r.open(20, 5)
+    w1 := r.Add(tui.RootId, true)
+    w2 := r.Add(tui.RootId, true)
+    mut km := tui.NewKeymap()
+    defer km.Free()
+    km.BindSeq("ab", action_focus(w2))
+
+    testing.AssertFalse(km.Handle(r.ptr(), key("a")))
+    testing.AssertEqInt(r.focused(), w1)
+    testing.AssertTrue(km.Handle(r.ptr(), key("b")))
+    testing.AssertEqInt(r.focused(), w2)
+end
+
+func test_nearest_scope_wins():
+    mut r := Rig {}
+    defer r.release()
+    r.open(40, 10)
+    outer := r.Add(tui.RootId, true)
+    inner := r.Add(outer, true)
+    t_inner := r.Add(tui.RootId, true)
+    t_outer := r.Add(tui.RootId, true)
+    t_global := r.Add(tui.RootId, true)
+    mut km := tui.NewKeymap()
+    defer km.Free()
+    km.Bind(term.Decode("a"), action_focus(t_global))
+    km.BindFor(outer, term.Decode("a"), action_focus(t_outer))
+    km.BindFor(inner, term.Decode("a"), action_focus(t_inner))
+
+    testing.AssertTrue(r.focus(inner))
+    testing.AssertTrue(km.Handle(r.ptr(), key("a")))
+    testing.AssertEqInt(r.focused(), t_inner)
+end
+
+func test_outer_scope_beats_global():
+    mut r := Rig {}
+    defer r.release()
+    r.open(40, 10)
+    outer := r.Add(tui.RootId, true)
+    t_outer := r.Add(tui.RootId, true)
+    t_global := r.Add(tui.RootId, true)
+    mut km := tui.NewKeymap()
+    defer km.Free()
+    km.Bind(term.Decode("a"), action_focus(t_global))
+    km.BindFor(outer, term.Decode("a"), action_focus(t_outer))
+
+    testing.AssertTrue(r.focus(outer))
+    testing.AssertTrue(km.Handle(r.ptr(), key("a")))
+    testing.AssertEqInt(r.focused(), t_outer)
+end
+
+func test_global_fallback_when_unscoped():
+    mut r := Rig {}
+    defer r.release()
+    r.open(40, 10)
+    outer := r.Add(tui.RootId, true)
+    other := r.Add(tui.RootId, true)
+    t_outer := r.Add(tui.RootId, true)
+    t_global := r.Add(tui.RootId, true)
+    mut km := tui.NewKeymap()
+    defer km.Free()
+    km.Bind(term.Decode("a"), action_focus(t_global))
+    km.BindFor(outer, term.Decode("a"), action_focus(t_outer))
+
+    testing.AssertTrue(r.focus(other))
+    testing.AssertTrue(km.Handle(r.ptr(), key("a")))
+    testing.AssertEqInt(r.focused(), t_global)
+end
+
+func test_scoped_only_outside_scope_misses():
+    mut r := Rig {}
+    defer r.release()
+    r.open(40, 10)
+    outer := r.Add(tui.RootId, true)
+    other := r.Add(tui.RootId, true)
+    target := r.Add(tui.RootId, true)
+    mut km := tui.NewKeymap()
+    defer km.Free()
+    km.BindFor(outer, term.Decode("a"), action_focus(target))
+
+    testing.AssertTrue(r.focus(other))
+    testing.AssertFalse(km.Handle(r.ptr(), key("a")))
+    testing.AssertEqInt(r.focused(), other)
+end
+
+func test_empty_map_is_inert():
+    mut r := Rig {}
+    defer r.release()
+    r.open(10, 3)
+    w1 := r.Add(tui.RootId, true)
+
+    mut bare := tui.Keymap {}
+    defer bare.Free()
+    testing.AssertFalse(bare.Handle(r.ptr(), key("a")))
+
+    mut empty := tui.NewKeymap()
+    defer empty.Free()
+    testing.AssertFalse(empty.Handle(r.ptr(), key("a")))
+    testing.AssertEqInt(r.focused(), w1)
+end
+
+func test_non_key_event_leaves_pending():
+    mut r := Rig {}
+    defer r.release()
+    r.open(20, 5)
+    r.Add(tui.RootId, true)
+    w2 := r.Add(tui.RootId, true)
+    mut km := tui.NewKeymap()
+    defer km.Free()
+    km.BindSeq("gg", action_focus(w2))
+
+    testing.AssertFalse(km.Handle(r.ptr(), key("g")))
+    testing.AssertFalse(km.Handle(r.ptr(), tui.Event { kind = tui.TickEvent }))
+    testing.AssertTrue(km.Handle(r.ptr(), key("g")))
+    testing.AssertEqInt(r.focused(), w2)
+end
+
+func test_space_is_not_ctrl_space():
+    mut r := Rig {}
+    defer r.release()
+    r.open(20, 5)
+    r.Add(tui.RootId, true)
+    w2 := r.Add(tui.RootId, true)
+    mut km := tui.NewKeymap()
+    defer km.Free()
+    km.Bind(term.Decode(" "), action_focus(w2))
+
+    testing.AssertFalse(
+        km.Handle(r.ptr(), tui.Event { kind = tui.KeyEvent, key = term.Decode("\x00") })
+    )
+    testing.AssertTrue(km.Handle(r.ptr(), key(" ")))
+    testing.AssertEqInt(r.focused(), w2)
+end
+
+func test_declined_mismatch_stops():
+    mut r := Rig {}
+    defer r.release()
+    r.open(20, 5)
+    w1 := r.Add(tui.RootId, true)
+    w2 := r.Add(tui.RootId, true)
+    _ := r.Add(tui.RootId, true)
+    mut km := tui.NewKeymap()
+    defer km.Free()
+    km.Bind(term.Decode("g"), act_next_decline())
+    km.BindSeq("gg", act_next_consume())
+    km.Bind(term.Decode("x"), act_next_consume())
+
+    testing.AssertEqInt(r.focused(), w1)
+    testing.AssertFalse(km.Handle(r.ptr(), key("g")))
+    testing.AssertEqInt(r.focused(), w1)
+    testing.AssertFalse(km.Handle(r.ptr(), key("x")))
+    testing.AssertEqInt(r.focused(), w2)
+end
+
+func test_declined_completion_stops():
+    mut r := Rig {}
+    defer r.release()
+    r.open(20, 5)
+    w1 := r.Add(tui.RootId, true)
+    w2 := r.Add(tui.RootId, true)
+    _ := r.Add(tui.RootId, true)
+    mut km := tui.NewKeymap()
+    defer km.Free()
+    km.BindSeq("gg", act_next_decline())
+
+    testing.AssertFalse(km.Handle(r.ptr(), key("g")))
+    testing.AssertEqInt(r.focused(), w1)
+    testing.AssertFalse(km.Handle(r.ptr(), key("g")))
+    testing.AssertEqInt(r.focused(), w2)
+    testing.AssertFalse(km.Handle(r.ptr(), key("g")))
+    testing.AssertEqInt(r.focused(), w2)
+end
+
+func test_dispatch_empty_keymap_inert():
+    mut s := tui.NewScreen(Root {}, 20, 5)
+    defer s.Close()
+    s.Add(tui.RootId, Field {})
+    s.dirty = false
+
+    testing.AssertFalse(s.Dispatch(key("a")))
+    testing.AssertFalse(s.dirty)
+    s.SetKeymap(tui.NewKeymap())
+    testing.AssertFalse(s.Dispatch(key("a")))
+end
+
+func test_dispatch_keymap_fallback():
+    mut s := tui.NewScreen(Root {}, 20, 5)
+    defer s.Close()
+    w1 := s.Add(tui.RootId, Field {})
+    w2 := s.Add(tui.RootId, Field {})
+    s.keymap.Bind(term.Decode("\t"), action_focus(w2))
+
+    testing.AssertEqInt(s.FocusedId(), w1)
+    s.dirty = false
+    testing.AssertTrue(s.Dispatch(key("\t")))
+    testing.AssertEqInt(s.FocusedId(), w2)
+    testing.AssertTrue(s.dirty)
+    s.dirty = false
+    testing.AssertFalse(s.Dispatch(key("z")))
+    testing.AssertFalse(s.dirty)
+end
+
+func test_widget_consumption_beats_keymap():
+    mut s := tui.NewScreen(Grab {}, 20, 5)
+    defer s.Close()
+    w1 := s.Add(tui.RootId, Field {})
+    w2 := s.Add(tui.RootId, Field {})
+    s.keymap.Bind(term.Decode("r"), action_focus(w2))
+
+    testing.AssertTrue(s.Dispatch(key("r")))
+    testing.AssertEqInt(s.FocusedId(), w1)
+end
+
+func test_scoped_binding_through_dispatch():
+    mut s := tui.NewScreen(Root {}, 40, 10)
+    defer s.Close()
+    outer := s.Add(tui.RootId, Field {})
+    inner := s.Add(outer, Field {})
+    other := s.Add(tui.RootId, Field {})
+    t_inner := s.Add(tui.RootId, Field {})
+    t_outer := s.Add(tui.RootId, Field {})
+    t_global := s.Add(tui.RootId, Field {})
+    mut km := tui.NewKeymap()
+    km.Bind(term.Decode("a"), action_focus(t_global))
+    km.BindFor(outer, term.Decode("a"), action_focus(t_outer))
+    km.BindFor(inner, term.Decode("a"), action_focus(t_inner))
+    s.SetKeymap(km)
+
+    testing.AssertTrue(s.Focus(inner))
+    testing.AssertTrue(s.Dispatch(key("a")))
+    testing.AssertEqInt(s.FocusedId(), t_inner)
+    testing.AssertTrue(s.Focus(outer))
+    testing.AssertTrue(s.Dispatch(key("a")))
+    testing.AssertEqInt(s.FocusedId(), t_outer)
+    testing.AssertTrue(s.Focus(other))
+    testing.AssertTrue(s.Dispatch(key("a")))
+    testing.AssertEqInt(s.FocusedId(), t_global)
+end
+
+func test_ctrl_c_with_pending_is_unconsumed():
+    mut s := tui.NewScreen(Root {}, 20, 5)
+    defer s.Close()
+    w1 := s.Add(tui.RootId, Field {})
+    w2 := s.Add(tui.RootId, Field {})
+    s.keymap.BindSeq("gg", action_focus(w2))
+
+    testing.AssertFalse(s.Dispatch(key("g")))
+    testing.AssertFalse(s.Dispatch(key("\x03")))
+    testing.AssertEqInt(s.FocusedId(), w1)
+    testing.AssertFalse(s.Dispatch(key("g")))
+    testing.AssertTrue(s.Dispatch(key("g")))
+    testing.AssertEqInt(s.FocusedId(), w2)
+end
+
+func test_non_key_events_leave_pending():
+    mut s := tui.NewScreen(Root {}, 20, 5)
+    defer s.Close()
+    w1 := s.Add(tui.RootId, Field {})
+    w2 := s.Add(tui.RootId, Field {})
+    s.keymap.BindSeq("gg", action_focus(w2))
+
+    testing.AssertFalse(s.Dispatch(key("g")))
+    testing.AssertFalse(s.Dispatch(tui.Event { kind = tui.TickEvent }))
+    testing.AssertFalse(s.Dispatch(tui.Event { kind = tui.ResizeEvent, width = 21, height = 6 }))
+    testing.AssertFalse(s.Dispatch(tui.Event { kind = tui.MouseEvent }))
+    testing.AssertEqInt(s.FocusedId(), w1)
+    testing.AssertTrue(s.Dispatch(key("g")))
+    testing.AssertEqInt(s.FocusedId(), w2)
+end
+
+func test_mode_switch_in_action_consumes():
+    mut s := tui.NewScreen(Root {}, 20, 5)
+    defer s.Close()
+    w1 := s.Add(tui.RootId, Field {})
+    w3 := s.Add(tui.RootId, Field {})
+    s.keymap.Bind(term.Decode("a"), (screen: tui.Screen*, _event: tui.Event): ret swap_consume(screen, w3) end)
+
+    testing.AssertTrue(s.Dispatch(key("a")))
+    testing.AssertEqInt(s.FocusedId(), w1)
+    testing.AssertTrue(s.Dispatch(key("b")))
+    testing.AssertEqInt(s.FocusedId(), w3)
+    testing.AssertFalse(s.Dispatch(key("a")))
+end
+
+func test_mode_switch_in_action_declines():
+    mut s := tui.NewScreen(Root {}, 20, 5)
+    defer s.Close()
+    w1 := s.Add(tui.RootId, Field {})
+    w3 := s.Add(tui.RootId, Field {})
+    s.keymap.Bind(term.Decode("a"), (screen: tui.Screen*, _event: tui.Event): ret swap_decline(screen, w3) end)
+
+    testing.AssertFalse(s.Dispatch(key("a")))
+    testing.AssertEqInt(s.FocusedId(), w1)
+    testing.AssertTrue(s.Dispatch(key("b")))
+    testing.AssertEqInt(s.FocusedId(), w3)
+    testing.AssertFalse(s.Dispatch(key("a")))
+end
+
+func test_run_with_tick_uses_keymap():
+    mut s := tui.NewScreen(Root {}, 20, 5)
+    defer s.Close()
+    _ := s.Add(tui.RootId, Field {})
+    w2 := s.Add(tui.RootId, Field {})
+    s.keymap.Bind(term.Decode("\t"), action_focus(w2))
+    _ := s.Post(key("\t"))
+    _ := s.Post(key("\x03"))
+    s.RunWithTick((): ret end)
+
+    testing.AssertFalse(s.running)
+    testing.AssertEqInt(s.FocusedId(), w2)
+end
+
+func test_default_keymap_tab_moves_next():
+    mut s := grid()
+    defer s.Close()
+    s.SetKeymap(tui.NewDefaultKeymap())
+
+    testing.AssertEqInt(s.FocusedId(), 1)
+    testing.AssertTrue(s.Dispatch(key("\t")))
+    testing.AssertEqInt(s.FocusedId(), 2)
+    testing.AssertTrue(s.Dispatch(key("\t")))
+    testing.AssertEqInt(s.FocusedId(), 3)
+end
+
+func test_default_keymap_arrows_move_spatially():
+    mut s := grid()
+    defer s.Close()
+    s.SetKeymap(tui.NewDefaultKeymap())
+
+    testing.AssertEqInt(s.FocusedId(), 1)
+    testing.AssertTrue(s.Dispatch(key("\x1b[B")))
+    testing.AssertEqInt(s.FocusedId(), 3)
+    testing.AssertTrue(s.Dispatch(key("\x1b[C")))
+    testing.AssertEqInt(s.FocusedId(), 4)
+    testing.AssertTrue(s.Dispatch(key("\x1b[A")))
+    testing.AssertEqInt(s.FocusedId(), 2)
+    testing.AssertTrue(s.Dispatch(key("\x1b[D")))
+    testing.AssertEqInt(s.FocusedId(), 1)
+end
+
+func test_default_keymap_not_installed_is_inert():
+    mut s := grid()
+    defer s.Close()
+
+    testing.AssertEqInt(s.FocusedId(), 1)
+    testing.AssertFalse(s.Dispatch(key("\t")))
+    testing.AssertFalse(s.Dispatch(key("\x1b[B")))
+    testing.AssertEqInt(s.FocusedId(), 1)
+end
+
+func test_default_keymap_widget_consumes_tab():
+    mut s := tui.NewScreen(TabGrab {}, 8, 3)
+    defer s.Close()
+    w1 := s.Add(tui.RootId, Field {})
+    _ := s.Add(tui.RootId, Field {})
+    s.SetKeymap(tui.NewDefaultKeymap())
+
+    testing.AssertTrue(s.Dispatch(key("\t")))
+    testing.AssertEqInt(s.FocusedId(), w1)
+end
+
+func test_default_keymap_only_five_bindings():
+    mut s := grid()
+    defer s.Close()
+    s.SetKeymap(tui.NewDefaultKeymap())
+
+    testing.AssertFalse(s.Dispatch(key("q")))
+    testing.AssertFalse(s.Dispatch(key("z")))
+    testing.AssertEqInt(term.Decode("\x1b[Z").code, term.KeyUnknown)
+    testing.AssertFalse(s.Dispatch(key("\x1b[Z")))
+    testing.AssertEqInt(s.FocusedId(), 1)
+end
+
+func test_default_keymap_fresh_per_call():
+    mut r := Rig {}
+    defer r.release()
+    r.open(20, 5)
+    w1 := r.Add(tui.RootId, true)
+    w2 := r.Add(tui.RootId, true)
+    w3 := r.Add(tui.RootId, true)
+    mut a := tui.NewDefaultKeymap()
+    defer a.Free()
+    mut b := tui.NewDefaultKeymap()
+    defer b.Free()
+    a.Bind(term.Decode("\t"), action_focus(w3))
+
+    testing.AssertEqInt(r.focused(), w1)
+    testing.AssertTrue(b.Handle(r.ptr(), key("\t")))
+    testing.AssertEqInt(r.focused(), w2)
+    testing.AssertTrue(r.focus(w1))
+    testing.AssertTrue(a.Handle(r.ptr(), key("\t")))
+    testing.AssertEqInt(r.focused(), w3)
+end
+
+func test_default_keymap_set_keymap_and_replace():
+    mut s := grid()
+    defer s.Close()
+    s.SetKeymap(tui.NewDefaultKeymap())
+    testing.AssertTrue(s.Dispatch(key("\t")))
+    testing.AssertEqInt(s.FocusedId(), 2)
+    s.SetKeymap(tui.NewKeymap())
+    testing.AssertFalse(s.Dispatch(key("\t")))
+end
+
+func test_default_keymap_extend_rebind():
+    mut s := grid()
+    defer s.Close()
+    s.SetKeymap(tui.NewDefaultKeymap())
+    s.keymap.Bind(term.Decode("\t"), action_focus(4))
+
+    testing.AssertTrue(s.Dispatch(key("\t")))
+    testing.AssertEqInt(s.FocusedId(), 4)
+end
+
+func test_backtab_decodes_to_an_unknown_key():
+    k := term.Decode("\x1b[Z")
+
+    testing.AssertEqInt(k.code, term.KeyUnknown)
+    testing.AssertFalse(k.shift)
+    testing.AssertTrue(k.ch == "")
+    testing.AssertTrue(k.raw == "\x1b[Z")
+end
+
+func test_backtab_binding_fires_through_dispatch():
+    mut s := tui.NewScreen(Root {}, 20, 5)
+    defer s.Close()
+    w1 := s.Add(tui.RootId, Field {})
+    w2 := s.Add(tui.RootId, Field {})
+    mut km := tui.NewKeymap()
+    km.Bind(term.Decode("\x1b[Z"), action_focus(w2))
+    s.SetKeymap(km)
+
+    testing.AssertEqInt(s.FocusedId(), w1)
+    testing.AssertTrue(s.Dispatch(key("\x1b[Z")))
+    testing.AssertEqInt(s.FocusedId(), w2)
+end
+
+func test_backtab_variants_are_distinct_keys():
+    mut s := tui.NewScreen(Root {}, 20, 5)
+    defer s.Close()
+    w1 := s.Add(tui.RootId, Field {})
+    w3 := s.Add(tui.RootId, Field {})
+    w4 := s.Add(tui.RootId, Field {})
+    mut km := tui.NewKeymap()
+    km.Bind(term.Decode("\x1b[Z"), action_focus(w3))
+    km.Bind(term.Decode("\x1b[1;2Z"), action_focus(w4))
+    s.SetKeymap(km)
+
+    testing.AssertFalse(term.Decode("\x1b[Z").shift)
+    testing.AssertTrue(term.Decode("\x1b[1;2Z").shift)
+    testing.AssertTrue(term.Decode("\x1b[1;2Z").raw != term.Decode("\x1b[Z").raw)
+
+    testing.AssertEqInt(s.FocusedId(), w1)
+    testing.AssertTrue(s.Dispatch(key("\x1b[Z")))
+    testing.AssertEqInt(s.FocusedId(), w3)
+    testing.AssertTrue(s.Focus(w1))
+    testing.AssertTrue(s.Dispatch(key("\x1b[1;2Z")))
+    testing.AssertEqInt(s.FocusedId(), w4)
+end
+
+func test_default_map_leaves_backtab_unbound():
+    mut s := tui.NewScreen(Root {}, 20, 5)
+    defer s.Close()
+    w1 := s.Add(tui.RootId, Field {})
+    _ := s.Add(tui.RootId, Field {})
+    s.SetKeymap(tui.NewDefaultKeymap())
+
+    testing.AssertFalse(s.Dispatch(key("\x1b[Z")))
+    testing.AssertEqInt(s.FocusedId(), w1)
+end
+
+func test_vim_preset_hjkl_moves_spatially():
+    mut s := grid()
+    defer s.Close()
+    s.SetKeymap(tui.NewVimKeymap(vim_search_count()))
+
+    testing.AssertEqInt(s.FocusedId(), 1)
+    testing.AssertTrue(s.Dispatch(key("j")))
+    testing.AssertEqInt(s.FocusedId(), 3)
+    testing.AssertTrue(s.Dispatch(key("k")))
+    testing.AssertEqInt(s.FocusedId(), 1)
+    testing.AssertTrue(s.Dispatch(key("l")))
+    testing.AssertEqInt(s.FocusedId(), 2)
+    testing.AssertTrue(s.Dispatch(key("h")))
+    testing.AssertEqInt(s.FocusedId(), 1)
+end
+
+func test_vim_preset_keeps_tab_and_arrows():
+    mut s := grid()
+    defer s.Close()
+    s.SetKeymap(tui.NewVimKeymap(vim_search_count()))
+
+    testing.AssertTrue(s.Dispatch(key("\t")))
+    testing.AssertEqInt(s.FocusedId(), 2)
+    testing.AssertTrue(s.Dispatch(key("\x1b[B")))
+    testing.AssertEqInt(s.FocusedId(), 4)
+    testing.AssertTrue(s.Dispatch(key("\x1b[A")))
+    testing.AssertEqInt(s.FocusedId(), 2)
+end
+
+func test_vim_preset_gg_moves_to_the_top_of_the_column():
+    mut s := grid()
+    defer s.Close()
+    s.SetKeymap(tui.NewVimKeymap(vim_search_count()))
+    testing.AssertTrue(s.Focus(4))
+
+    testing.AssertFalse(s.Dispatch(key("g")))
+    testing.AssertEqInt(s.FocusedId(), 4)
+    testing.AssertTrue(s.Dispatch(key("g")))
+    testing.AssertEqInt(s.FocusedId(), 2)
+    testing.AssertFalse(s.Dispatch(key("g")))
+    testing.AssertEqInt(s.FocusedId(), 2)
+end
+
+func test_vim_preset_gg_needs_both_keys():
+    mut s := grid()
+    defer s.Close()
+    s.SetKeymap(tui.NewVimKeymap(vim_search_count()))
+
+    testing.AssertFalse(s.Dispatch(key("g")))
+    testing.AssertEqInt(s.FocusedId(), 1)
+    testing.AssertFalse(s.Dispatch(key("z")))
+    testing.AssertEqInt(s.FocusedId(), 1)
+end
+
+func test_vim_preset_G_moves_to_the_bottom_of_the_column():
+    mut s := grid()
+    defer s.Close()
+    s.SetKeymap(tui.NewVimKeymap(vim_search_count()))
+    testing.AssertTrue(s.Focus(2))
+
+    testing.AssertTrue(s.Dispatch(key("G")))
+    testing.AssertEqInt(s.FocusedId(), 4)
+    testing.AssertFalse(s.Dispatch(key("G")))
+    testing.AssertEqInt(s.FocusedId(), 4)
+end
+
+func test_vim_preset_esc_pops_one_level():
+    mut s := grid()
+    defer s.Close()
+    s.SetKeymap(tui.NewVimKeymap(vim_search_count()))
+    testing.AssertTrue(s.PushFocus(2))
+    testing.AssertEqInt(s.FocusedId(), 2)
+    testing.AssertEqInt(s.focus_stack.Len(), 2)
+
+    testing.AssertTrue(s.Dispatch(key("\x1b")))
+    testing.AssertEqInt(s.FocusedId(), 1)
+    testing.AssertEqInt(s.focus_stack.Len(), 1)
+end
+
+func test_vim_preset_esc_at_root_is_unconsumed():
+    mut s := grid()
+    defer s.Close()
+    s.SetKeymap(tui.NewVimKeymap(vim_search_count()))
+    testing.AssertEqInt(s.focus_stack.Len(), 1)
+
+    testing.AssertFalse(s.Dispatch(key("\x1b")))
+    testing.AssertEqInt(s.FocusedId(), 1)
+    testing.AssertEqInt(s.focus_stack.Len(), 1)
+end
+
+func test_vim_preset_slash_runs_the_app_action():
+    mut s := grid()
+    defer s.Close()
+    s.SetKeymap(tui.NewVimKeymap(vim_search_count()))
+    seq_hits = 0
+
+    testing.AssertTrue(s.Dispatch(key("/")))
+    testing.AssertEqInt(seq_hits, 1)
+    s.SetKeymap(tui.NewVimKeymap(vim_search_decline()))
+    testing.AssertFalse(s.Dispatch(key("/")))
+end
+
+func test_vim_preset_is_opt_in():
+    mut s := grid()
+    defer s.Close()
+
+    testing.AssertFalse(s.Dispatch(key("j")))
+    testing.AssertEqInt(s.FocusedId(), 1)
+    s.SetKeymap(tui.NewKeymap())
+    testing.AssertFalse(s.Dispatch(key("j")))
+    testing.AssertFalse(s.Dispatch(key("\t")))
+    testing.AssertEqInt(s.FocusedId(), 1)
+end
+
+func test_vim_preset_widget_still_takes_enter_and_space():
+    mut s := tui.NewScreen(Root {}, 20, 5)
+    defer s.Close()
+    w := s.Add(tui.RootId, Activate {})
+    _ := s.Add(tui.RootId, Field {})
+    s.SetKeymap(tui.NewVimKeymap(vim_search_count()))
+    activate_hits = 0
+
+    testing.AssertTrue(s.Dispatch(key("\r")))
+    testing.AssertTrue(s.Dispatch(key(" ")))
+    testing.AssertEqInt(activate_hits, 2)
+    testing.AssertEqInt(s.FocusedId(), w)
+end
+
+func test_sequence_timeout_blocks_completion():
+    mut r := Rig {}
+    defer r.release()
+    r.open(20, 5)
+    r.Add(tui.RootId, true)
+    mut km := tui.NewKeymap()
+    defer km.Free()
+    km.pending_timeout_ms = 50
+    km.BindSeq("gg", count_action())
+    seq_hits = 0
+
+    testing.AssertFalse(km.Handle(r.ptr(), key("g")))
+    testing.AssertEqInt(seq_hits, 0)
+    km.pending_since_ms = (sync.NowMs() - 5000) as int
+    testing.AssertFalse(km.Handle(r.ptr(), key("g")))
+    testing.AssertEqInt(seq_hits, 0)
+    testing.AssertTrue(km.Handle(r.ptr(), key("g")))
+    testing.AssertEqInt(seq_hits, 1)
+end
+
+func test_sequence_timeout_fresh_start_fires_single():
+    mut r := Rig {}
+    defer r.release()
+    r.open(20, 5)
+    r.Add(tui.RootId, true)
+    mut km := tui.NewKeymap()
+    defer km.Free()
+    km.pending_timeout_ms = 50
+    km.BindSeq("gg", count_action())
+    km.Bind(term.Decode("x"), count_action())
+    seq_hits = 0
+
+    testing.AssertFalse(km.Handle(r.ptr(), key("g")))
+    km.pending_since_ms = (sync.NowMs() - 5000) as int
+    testing.AssertTrue(km.Handle(r.ptr(), key("x")))
+    testing.AssertEqInt(seq_hits, 1)
+end
+
+func test_sequence_timeout_zero_never_expires():
+    mut r := Rig {}
+    defer r.release()
+    r.open(20, 5)
+    r.Add(tui.RootId, true)
+    mut km := tui.NewKeymap()
+    defer km.Free()
+    km.BindSeq("gg", count_action())
+    seq_hits = 0
+
+    testing.AssertFalse(km.Handle(r.ptr(), key("g")))
+    km.pending_since_ms = (sync.NowMs() - 5000) as int
+    testing.AssertTrue(km.Handle(r.ptr(), key("g")))
+    testing.AssertEqInt(seq_hits, 1)
+end
+
+func test_sequence_timeout_ignores_non_key_events():
+    mut r := Rig {}
+    defer r.release()
+    r.open(20, 5)
+    r.Add(tui.RootId, true)
+    mut km := tui.NewKeymap()
+    defer km.Free()
+    km.pending_timeout_ms = 50
+    km.BindSeq("gg", count_action())
+    seq_hits = 0
+
+    testing.AssertFalse(km.Handle(r.ptr(), key("g")))
+    km.pending_since_ms = (sync.NowMs() - 5000) as int
+    testing.AssertFalse(km.Handle(r.ptr(), tui.Event { kind = tui.TickEvent }))
+    testing.AssertFalse(
+        km.Handle(r.ptr(), tui.Event { kind = tui.ResizeEvent, width = 21, height = 6 })
+    )
+    testing.AssertFalse(km.Handle(r.ptr(), tui.Event { kind = tui.MouseEvent }))
+    km.pending_since_ms = sync.NowMs() as int
+    testing.AssertTrue(km.Handle(r.ptr(), key("g")))
+    testing.AssertEqInt(seq_hits, 1)
+end
+
+func test_widget_consumed_key_clears_pending_sequence():
+    mut s := tui.NewScreen(Root {}, 20, 5)
+    defer s.Close()
+    _ := s.Add(tui.RootId, Activate {})
+    s.keymap.BindSeq("gg", count_action())
+    seq_hits = 0
+    activate_hits = 0
+    testing.AssertFalse(s.Dispatch(key("g")))
+    testing.AssertTrue(
+        s.Dispatch(tui.Event { kind = tui.KeyEvent, key = term.Key { code = term.KeyEnter } })
+    )
+    testing.AssertEqInt(activate_hits, 1)
+    testing.AssertFalse(s.Dispatch(key("g")))
+    testing.AssertEqInt(seq_hits, 0)
+    testing.AssertTrue(s.Dispatch(key("g")))
+    testing.AssertEqInt(seq_hits, 1)
+end
+
+func main:
+    test_single_hit_and_miss()
+    test_rebind_last_write_wins()
+    test_unbind()
+    test_unbind_for_drops_only_the_target_override()
+    test_unbind_for_keeps_sibling_overrides()
+    test_unbind_for_missing_key_or_widget_is_inert()
+    test_unbind_for_clears_pending_sequence()
+    test_unbind_for_then_rebind()
+    test_unbind_for_seq_drops_only_the_target_override()
+    test_unbind_for_seq_missing_sequence_or_widget_is_inert()
+    test_unbind_for_seq_clears_pending_sequence()
+    test_sequence_across_two_events()
+    test_deferral_fires_on_break()
+    test_mismatch_reprocesses_from_root()
+    test_direct_two_key_sequence()
+    test_nearest_scope_wins()
+    test_outer_scope_beats_global()
+    test_global_fallback_when_unscoped()
+    test_scoped_only_outside_scope_misses()
+    test_empty_map_is_inert()
+    test_non_key_event_leaves_pending()
+    test_space_is_not_ctrl_space()
+    test_declined_mismatch_stops()
+    test_declined_completion_stops()
+    test_dispatch_empty_keymap_inert()
+    test_dispatch_keymap_fallback()
+    test_widget_consumption_beats_keymap()
+    test_scoped_binding_through_dispatch()
+    test_ctrl_c_with_pending_is_unconsumed()
+    test_non_key_events_leave_pending()
+    test_mode_switch_in_action_consumes()
+    test_mode_switch_in_action_declines()
+    test_run_with_tick_uses_keymap()
+    test_default_keymap_tab_moves_next()
+    test_default_keymap_arrows_move_spatially()
+    test_default_keymap_not_installed_is_inert()
+    test_default_keymap_widget_consumes_tab()
+    test_default_keymap_only_five_bindings()
+    test_default_keymap_fresh_per_call()
+    test_default_keymap_set_keymap_and_replace()
+    test_default_keymap_extend_rebind()
+    test_backtab_decodes_to_an_unknown_key()
+    test_backtab_binding_fires_through_dispatch()
+    test_backtab_variants_are_distinct_keys()
+    test_default_map_leaves_backtab_unbound()
+    test_vim_preset_hjkl_moves_spatially()
+    test_vim_preset_keeps_tab_and_arrows()
+    test_vim_preset_gg_moves_to_the_top_of_the_column()
+    test_vim_preset_gg_needs_both_keys()
+    test_vim_preset_G_moves_to_the_bottom_of_the_column()
+    test_vim_preset_esc_pops_one_level()
+    test_vim_preset_esc_at_root_is_unconsumed()
+    test_vim_preset_slash_runs_the_app_action()
+    test_vim_preset_is_opt_in()
+    test_vim_preset_widget_still_takes_enter_and_space()
+    test_sequence_timeout_blocks_completion()
+    test_sequence_timeout_fresh_start_fires_single()
+    test_sequence_timeout_zero_never_expires()
+    test_sequence_timeout_ignores_non_key_events()
+    test_widget_consumed_key_clears_pending_sequence()
+    ret testing.Summary()
+end

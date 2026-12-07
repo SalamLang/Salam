@@ -20,10 +20,11 @@ description: >-
 
 Salam is a statically typed, compiled, general-purpose systems language. The
 **general language transpiles to C** and builds to a native executable; embedded
-**`page:`** blocks compile to HTML/CSS/JS. It can also be run with an
-interpreter (`salam exec`, pure compute only) that compiles each function to
-register bytecode on first call (`SALAM_VM=0` falls back to the plain
-tree-walker), and cross-compiled via LLVM. Source can be written in English or Persian, with the same grammar and
+**`page:`** blocks describe a user interface once and compile to two targets, a web
+page (HTML, CSS and JS) or a native desktop window. It can also be run with an
+interpreter (`salam run --backend=vm`, pure compute only; Salam 0.7.3 and
+older: `salam exec`) that compiles each function to register bytecode on first
+call (`--backend=tree` selects the plain tree-walker), and cross-compiled via LLVM. Source can be written in English or Persian, with the same grammar and
 the same compiler rules in both.
 
 This skill has two parts:
@@ -35,9 +36,9 @@ This skill has two parts:
   Persian programs. Read Part I for semantics and Part II for spelling; the
   semantics never differ.
 
-There is also a 46-lesson human tutorial of the language, in Persian at
+There is also a 47-lesson human tutorial of the language, in Persian at
 **<https://www.salamlang.ir/learn/>** and in English at
-**<https://salamlang.github.io/Salam/learn/>** (one page per topic, every
+**<https://en.salamlang.ir/learn/>** (one page per topic, every
 example compiled and run), and a reference page for every std package under
 `/std/<slug>/` on both sites (see §5), and a package manager guide at `/packages/` (see §10).
 
@@ -56,7 +57,7 @@ example compiled and run), and a reference page for every std package under
 6. Compiler rules & top pitfalls ← **read this before writing**
 7. Translating from PHP / TS-JS / Python / C-Go-Rust
 8. FFI, concurrency, conditional compilation
-9. Layout DSL (HTML/CSS/JS)
+9. Layout DSL (one page language: web, desktop, Android, iOS; shadcn design system)
 10. Tooling & verification (downloads, what Salam can do, Cloudflare Workers)
 11. When a detail is missing
 12. **Porting C → Salam & self-hosting the compiler** (bit ops, unions, the module map)
@@ -77,7 +78,7 @@ When asked to convert program `X` (in some other language) into Salam:
 1. **Understand `X`**: its entry point, data types, control flow, external I/O,
    and dependencies.
 2. **Map constructs** to Salam using §7 (class→`struct`, interface→`interface`,
-   generics→`<T>`, exceptions→`throws`/`try`/`catch`, dict→`HashMap`,
+   generics→`<T>`, exceptions→`throw`/`try`/`catch`, dict→`HashMap`,
    list→`Vector`, etc.).
 3. **Pick stdlib packages** from §5 rather than reimplementing (`str`, `json`,
    `http`, `regex`, `math`, `sort`, `collections`, `db`, …). This comes before
@@ -85,7 +86,7 @@ When asked to convert program `X` (in some other language) into Salam:
    loop. Search §5 and `std/` for the job, and write your own function only
    when nothing fits. Unless the user asked for a single file, also design
    with `struct`, `enum`, `interface` and generics, report failure with
-   `throws`, keep functions small, and split a real program into files (see
+   `throw`, keep functions small, and split a real program into files (see
    `docs/ai/AGENTS.md` section 0 and the learn lesson "Best practices").
    Name your own identifiers in the language of the file: Persian names in a
    Persian program, English names in an English one, never mixed. English
@@ -94,9 +95,9 @@ When asked to convert program `X` (in some other language) into Salam:
    half-space where only one word is allowed (type names, constants, loop and
    `catch` variables, lambda and `extern:` parameters).
 4. **Write idiomatic Salam** using §2 to §4, obeying the strict rules in §6
-   (unused = error, `until` = while, manual `.free()`, integer `/` truncates,
-   errors through `throws`/`try`, `mut` to reassign, `pub` to export, top-level ordering).
-5. **Verify** with `salam exec file.salam` (interpreter) or `salam build
+   (unused = error, `until` = while, manual `.Free()`, integer `/` truncates,
+   errors through `throw`/`try`, `mut` to reassign, `pub` to export, top-level ordering).
+5. **Verify** with `salam run file.salam --backend=vm` (interpreter) or `salam build
 file.salam --output=app` (§10). Fix every warning; most are hard errors.
 
 Keep the program's structure and names recognizable, but produce _idiomatic_
@@ -112,7 +113,8 @@ func main:
 end
 ```
 
-Blocks open with `:` and close with `end`. `{ … }` braces are also accepted. A
+Blocks open with `:` and close with `end`; braces do not open blocks
+(`func main {` and `if x {` are parse errors: "expected ':' to open block"). A
 single-statement body may follow the `:` on the same line: `if n < 2: ret n end`.
 Comments: `//` to end of line, `/* … */` across lines.
 
@@ -133,8 +135,12 @@ const MAX := 100         // compile-time constant
 are parse errors ("declarations with a type annotation were removed"). Write
 `name := value` and use `as` when the inferred type is not the one you want.
 `name: Type = value` survives only for struct fields and parameters.
-A `const` name must be a single word (`const MAX VALUE := 3` is a parse
-error); `mut` globals, locals and functions may still have multi-word names.
+A `const` name must be a single word (a spaced name such as `MAX VALUE` is a parse
+error); `mut` globals, locals and functions may still have multi-word names in
+Persian files.
+A top-level `const` must be known at compile time: literals, other constants,
+operators and `size`. A function call there (`const R := math.Sqrt(2.0)`)
+is E167; drop `const` (`R := math.Sqrt(2.0)`) to compute it at start-up.
 
 ### Printing
 
@@ -147,9 +153,14 @@ a bare `println` is an error, so write `println ""` for an empty line.
 rules: it always takes a prompt and never parentheses. Write `input ""` or
 `input "prompt"` (Persian `ورودی ""` / `ورودی "پیام"`); a bare `input` and
 `input()` are errors. The prompt is printed first, with no newline. A
-variable works as the prompt (`input label`), but only that name is the
-prompt: `input label + "x"` appends `"x"` to the line read. For a computed
-prompt, start with a string: `input "> " + label`.
+variable works as the prompt (`input label`). The whole expression after
+`input` is the prompt, so `input label + "x"` prints `label` and then `x`, and
+the line read is not changed; a computed prompt is written the same way
+(`input "> " + label`). `input` may only appear as `name := input "p"`,
+`mut name := input "p"` or `name = input "p"`; anywhere else (`println input "p"`,
+`if input "p" == "y":`, an argument, `ret input "p"`) is error E296. Store the
+answer in a variable first, then use it: `line := input "> "`, then
+`line + "x"`.
 
 ```salam
 println ""
@@ -186,11 +197,14 @@ Rules worth knowing:
 
 ### Operators
 
-`+ - * / %`, `**` (power, float result), `== != < > <= >=`, the comparison
-words `eq neq lt gt lte gte` for `== != < > <= >=` (Persian `برابر نابرابر
-کوچکتر بزرگتر کوچکتربرابر بزرگتربرابر`; `کوچکتر برابر` and `بزرگتر برابر`
-with a space work too), the logical words
-`and or not` (Persian `و یا وارونه`), ternary `cond ? a : b`, compound
+`+ - * / %`, `**` (power, float result), `== != < > <= >=` (Persian files may
+also write the words `برابر نابرابر کوچکتر بزرگتر کوچکتربرابر بزرگتربرابر`;
+`کوچکتر برابر` and `بزرگتر برابر` with a space work too; English files have no
+comparison words, `eq` and `lt` are errors there), the logical words
+`and or not` (Persian `و یا وارونه`), ternary `cond ? a : b`, the `if`
+expression `if cond: a else: b end` (Persian `اگر شرط: الف وگرنه: ب پایان`; the
+`else` is required, `else cond2: c` chains, both branches must have the same
+type, E021 otherwise; it may span lines), compound
 `+= -= *= /= %= **=`, `++`/`--`. Integer `/` **truncates**. Power is `**`,
 right-associative and tighter than unary minus (`2 ** 3 ** 2 == 512`,
 `-2 ** 2 == -4`). `T**` in a type is a pointer to a pointer; after `as`,
@@ -208,10 +222,63 @@ error `E162`: `x = x + 1`, `x = 1 + x`, `x += 1`, `x -= 1` (write `x++` /
 becomes `s += t`; `s = t + s` is a prepend and stays), to plain variables,
 fields (`this.n`, `p.x`), arrays and pointers (`a[i]`, `p[0]`). `x = y - x`,
 `x = x * y + z` and `x = x + y + z` are not self-updates and stay legal.
+**Warnings that never fail a build.** They are reported and the program still
+builds; most are always on, a few are opt-in with `salam check --lint=NAME`.
+
+- **W330**: a lambda writes a captured `mut` local that the code outside the
+  lambda (or another lambda) also uses, so the write only changes the lambda's
+  own copy. A lambda that is the only user of its state is not reported. Keep
+  shared state in a one-element `Vector`, behind a pointer, or return the new
+  value. When the lambda only assigns the variable and never reads it, the
+  write is lost for certain and it is error **E348**.
+- **Opt-in checks** are named with `salam check --lint=NAME[,NAME]` or
+  `lint-NAME = true` under `[build]` in `salam.toml`. `all` turns on every one.
+  `--lint=no-fallthrough` is still accepted and does nothing: the rule it
+  opted into is now always on (see Switch, E339).
+- **W332**: `repeat 0 to n - 1` counts down when `n` is 0 (`repeat a to b` runs
+  backwards when `b` is below `a`), and the end is not a constant. Count with
+  `repeat n in i:` or guard the loop with an `if`. A loop whose body uses its counter as an array index is left to W147 to W158.
+- **W333**: a `pub` function, field or global of a package uses a private type
+  of that package in its signature or type. Other packages receive values of
+  that type but cannot name it: mark the type `pub`, or keep it out of the
+  public signature. Standard library and library files are not checked.
+- Printing a struct (`println a`) from another package skips its private
+  fields, so a value never prints what the package keeps hidden. Inside the
+  package, and for `pub` fields, the output is as before.
+- **W334**: a call whose result is dropped, when the function carries
+  `@must_use "reason"` (Persian `@نتیجه‌لازم`) and returns a value. Use the
+  value, or write `_ := f()` to ignore it on purpose. No standard library
+  function is marked yet.
+- **`shadow`** (opt-in, W335): a `:=` in an inner block that hides a local or
+  parameter of an enclosing block. Use another name so the outer value stays
+  reachable.
+- **W336**: a function started with `go f()` or `spawn(f)` assigns a `mut`
+  global directly and has no lock or atomic call. A read or an update on
+  another task can see a stale value: guard the write with a mutex, use an
+  atomic add, or give each task its own result and combine them after
+  `pool.GoWait()`. It is conservative: it follows plain calls to functions of
+  the same file up to three levels deep, and stays quiet when anything on the
+  way takes a lock, calls an atomic function or uses a channel or `sync` call.
+- **`this-readonly`** (opt-in, W337): a method that changes `this` without
+  being `mut func`, in a struct that has no `mut func` yet. Declare it
+  `mut func` so callers see that it changes the value; once one method is
+  `mut func` the compiler enforces it for the whole struct.
+- A struct or an `enum` with payloads used as a `HashMap` key gets a derived
+  `hash` and `==` over its fields, the same on every backend. Calling
+  `hash(x)` on one gives the same value. **E338** is the error when a field
+  cannot be hashed or compared (a `Vector`, a map, a function, a type with a
+  `free` method): key by a `str`, an integer or a plain enum instead.
+
+**Negate with `-x`, never by subtracting from zero.** `0 - x`, `0 - 1` and
+`0.0 - v` are compile error `E304`: write `-x`, `-1` and `-v`, and
+`-(a * b)` for a longer right side. `salam check --fix` rewrites them. A typed
+zero such as `(0 as u64) - x` is allowed.
+
 **Bitwise operators** (integer operands only): `& | ^ ~` and shifts `<< >>`, with
-compound forms `&= |= ^= <<= >>=`. Precedence follows C: shifts bind tighter than
-comparisons; `&` tighter than `^` tighter than `|`, all looser than `==`
-(so `1 | 2 & 3 == 3` and `1 << 4 + 1 == 32`). `+` on `str` concatenates and coerces
+compound forms `&= |= ^= <<= >>=`. Precedence follows Rust and Go: shifts bind tighter
+than `&`, then `^`, then `|`, and all of them bind tighter than comparisons
+(so `flags & 8 == 8` means `(flags & 8) == 8` and `1 << 4 + 1 == 32`). Comparisons
+do not chain: `1 < n < 9` is an error, write `1 < n and n < 9`. `+` on `str` concatenates and coerces
 numbers to text (`"n=" + 3` → `"n=3"`).
 
 ### Control flow
@@ -232,7 +299,7 @@ repeat 0 to 20 by 2:  ...  end        // step with "by"; must be POSITIVE even d
 each x in xs:  println x  end         // iterate a collection/array/your own type
 each i, x in xs:  println i, x  end   // index + value (or key, value for a map)
 each ch in s:  println ch  end         // a str: one UTF-8 character (code point) per step, ch is a str
-each i, b in s.bytes():  println b  end // the bytes of a str: b is a char, i the byte index
+each i, b in s.Bytes():  println b  end // the bytes of a str: b is a char, i the byte index
 // break: exit the innermost loop (or switch, see below); break N: exit N levels;  continue: next iteration
 ```
 
@@ -269,14 +336,15 @@ each i, b in s.bytes():  println b  end // the bytes of a str: b is a char, i th
 ### Switch
 
 `switch`/`ترابرد` is a **statement** (not an expression like `match`), with
-real **C-style fallthrough**: without `break`, execution falls into the next
-label's body. There are no `case`/`default` keywords - each label is a bare
+C-style fallthrough that must be written: an arm that can reach the next arm
+(no `break`, `ret`, `continue` or `throw` at its end) is compile error `E339`
+unless it ends in `fallthrough`. There are no `case`/`default` keywords - each label is a bare
 value (or comma-list, range, or relational test) closed by its own `end`,
 the same shape as a `match` arm:
 
 ```salam
 switch score:
-    100:       println "perfect"  end         // falls through into the next label unless it breaks
+    100:       println "perfect"  fallthrough  end   // runs on into the next label only because it says so
     90 to 99:  println "A"  break  end        // break exits the switch (only), not an enclosing loop
     70, 80:    println "round"  break  end    // comma list
     > 60:      println "passing"  break  end  // leading relational operator: > >= < <= == !=
@@ -301,6 +369,9 @@ end
   subjects, a `switch` with no matching label and no `else` does nothing.
 - **Not usable on a `Variant`** subject - that is a semantic error that tells
   you to use `match`'s type patterns instead (see §3).
+- **W313** - a declared name that mixes Latin letters with Cyrillic or Greek
+  letters (look-alikes such as a Cyrillic `a` inside `pass`) is a warning; pure
+  Cyrillic, pure Greek and Persian names are never flagged.
 - **W145 (opt-in lint)** - `salam check --switch-lint=warn` flags a run of
   tests (4 or more by default, `--switch-lint-min=N`) that compare the same
   side-effect-free `x` with constants and could be one `switch`: `x == K`,
@@ -314,6 +385,13 @@ end
   enclosing loop, when two equality labels are equal, when a comment sits
   between the tests, or for an enum run that has neither an `else` nor every
   member. Details: `docs/design/SWITCH_LINT.md`.
+- **`fallthrough` (Persian `عبور`)** is a statement that stands alone on the
+  last line of an arm and says the run into the next arm is intended (E331
+  anywhere else, or in the last arm). An arm that can reach the next arm
+  without it is **E339**, and so is an empty arm that only stacks labels (write
+  `1, 2:` instead). `salam check --fix` adds `fallthrough` to such arms, which
+  keeps the program exactly as it behaved. Do not use it inside the compiler or
+  std sources until a release has the keyword. `match` has no fallthrough.
 - Prefer `switch` for C-style fallthrough or open-ended relational/range
   labels; prefer `match` when the subject is an enum or `Variant` and you want
   the compiler to check every case is handled (see §12.2 for the C
@@ -329,6 +407,24 @@ func greet(name: str, prefix: str = "Hello"):     // default arguments allowed
 end
 ```
 
+- **Named arguments.** After the positional ones, arguments may be written
+  `name = value` in any order: `area(h = 5.0)`, `box.Move(dy = 2, dx = 1)`,
+  `pkg.Draw(10, color = 3)`, and a lambda held in an immutable variable
+  (`area := (w: int, h: int): ... end` then `area(h = 3, w = 4)`) takes its
+  names from the lambda. A parameter or field of a `func` type has no names,
+  so naming an argument there stays E334. A named argument may skip a parameter whose default
+  is made of literals (`1`, `-2.5`, `"x"`, `true`, `2 * 3`); a default that uses
+  a name must be passed too. Calls through an interface value take the names
+  from the interface declaration, and overloads are told apart by the names
+  given (the candidates must accept every name and leave no required parameter
+  unfilled). The intrinsic methods of `str`, `Vector` and `HashMap` have no
+  declared names, so naming an argument there is E334. Errors: E330 no parameter of that name, E331 the same
+  argument twice (by position and by name or twice by name), E332 more
+  positional arguments than parameters, E333 a positional argument after a
+  named one, E334 not a call of a `func` or method (function values, builtins,
+  interface methods and overloads that stay ambiguous), E335 a required
+  parameter missing, E336 a skipped parameter whose default is not a literal.
+  Existing positional calls are unchanged.
 - **Pass by value.** Overloading by parameter types is allowed. Functions may
   call each other in any order, but every `struct`/`enum`/`type`/`interface`/
   `impl` must come **before the first function** of the file (E087), and
@@ -336,9 +432,11 @@ end
 - **Default values are constants or expressions of globals**; a default may not
   refer to another parameter (`func f(a: int, b: int = a)` is E001 unknown
   identifier `a`). Use an overload instead.
-- **Multi-word names**: identifiers may contain spaces, e.g.
-  `func make counter()`, `func is weekend(d: Day)`, `pet name: str`. A call is
-  `is weekend(d)`; a field access `dog.pet name`.
+- **Multi-word names**: an English name is one word joined with `_`:
+  `func make_counter()`, `func is_weekend(d: Day)`, `pet_name: str`. Spaces in
+  an English name are the compile error E234. Persian names are written with
+  spaces: `تابع روز تعطیل(ر: روز)`, a call is `روز تعطیل(ر)`, a field access
+  `سگ.نام حیوان`.
 - **Modifiers**: `pub inline noinline pure noret deprecated` (combine freely),
   e.g. `pub inline pure func Area(w: f64, h: f64): f64: ret w * h end`. They
   work on struct methods too, in the same order:
@@ -354,7 +452,7 @@ end
   This is how much of the stdlib mutates its argument (`str.BufAppend(b &: StringBuilder, …)`).
 
 - **`defer stmt`** runs at scope exit, LIFO, which is great for cleanup:
-  `defer v.free()`.
+  `defer v.Free()`.
 - **Closures/lambdas** are first-class typed values, always written
   `(params): ... end` with an explicit `ret` for the value:
   `(x: int): ret x * 2 end`, or several statements
@@ -368,11 +466,28 @@ end
   - **Never write a return type on a lambda.** `(x: int): int: ... end`
     fails to parse; the return type is inferred from the `ret`
     (`(x: int): ret x * 2 end`).
+  - **A lambda's parameter types may be left out when the call fixes them.**
+    `apply((x): ret x * 2 end, 3)` works when `apply` takes a `func (int) int`;
+    for a generic function the earlier arguments decide (`map(v, (x): ret x * 2 end)`
+    with `v: Vector<int>`). It works for a call argument of a function, a package
+    function, a method of a local value, or a function-typed variable. Typed and
+    untyped parameters may be mixed, `(a, b: int)`, when the callee fixes the
+    untyped ones. The same holds for a struct literal field of a `func` type
+    (`Op { f = (a, b): ret a + b end }`), the right side of an assignment to a
+    `func`-typed variable or field, and a `ret` in a function whose result is a
+    `func` type. A `x := (a): ... end` has no expected type, so write `(a: int)`
+    there. Where nothing fixes the type, the error names the parameter (E001).
   - **A bare named function decays to its address**, typed `i64` - the slot
     C-style callback registries take (e.g. the `net.router` router):
     `router.Get(r, "/", home)`. For a `void*` slot, or to cast to a typed C
     function pointer, use **`&fn`** instead. For a _typed_ Salam callback
     (`func (int) int`), pass a **lambda**: `apply((x: int): ret inc(x) end, 3)`.
+  - **A generic function becomes a typed value when its type arguments are
+    written:** `f := id<int>` is a `func (int) int` (so `f(3)`, `apply(id<int>, 4)`,
+    a struct field or `Vector<func (int) int>` all work, on every backend). The
+    type arguments must be explicit (`pair<int, str>`); a bare `id` with no
+    arguments is still E073. Functions with a reference parameter or an inferred
+    return type cannot be used this way.
   - **A variable may not reuse a function's name.** With a bare name being a
     value, `test := 5` next to `func test` is rejected (E090), in both
     directions, so an identifier always means exactly one thing.
@@ -397,8 +512,8 @@ x, y = y, x                   // assign several targets at once (swap)
 
 - A tuple is a value type that works wherever a type does: parameters,
   struct fields (`pos: (int, int)`), `Vector<(int, str)>`,
-  `HashMap<str, (int, int)>`, nested `((int, int), str)`, and with `throws`
-  (`func f(): (i64, bool) throws`, then `a, b := try f()`). Lambdas can return
+  `HashMap<str, (int, int)>`, nested `((int, int), str)`, and with `throw`
+  (`func f(): (i64, bool) throw`, then `a, b := try f()`). Lambdas can return
   one: `(x: int): ret x, x * 2 end`. `ret 1, 2` takes the declared element
   types, so it fits `(i64, u8)`.
 - Destructuring needs exactly as many names as elements (E158); the usual
@@ -407,7 +522,7 @@ x, y = y, x                   // assign several targets at once (swap)
 - There is no implicit spreading: `f(g())` passes one tuple argument, never
   several. Destructure first.
 - `match` takes tuple patterns: literals test, names bind, `_` ignores, and
-  a guard may follow. Nested tuple patterns are not supported.
+  a guard may follow. A pattern may nest: `(1, (x, 2))`.
 
   ```salam
   ret match p:
@@ -418,9 +533,48 @@ x, y = y, x                   // assign several targets at once (swap)
   end
   ```
 
+- Destructuring nests: `a, (b, c) := t`, `(p, q), (r, s) := pairs`, with `_` and
+  `mut` allowed at any depth. A group needs at least 2 names.
 - Under the hood a tuple is the generic struct `Tuple2` ... `Tuple8` from
   `core` (fields `f0`, `f1`, ...), so it copies like a struct and every backend
   handles it as one.
+
+**Struct destructuring** takes named fields out of a struct value. The type
+name is optional; a field is renamed with `field = name`; fields you do not list
+are ignored; the value is evaluated once:
+
+```salam
+P { x, y } := p                    // x := p.x, y := p.y
+P { y = height } := p              // rename: height := p.y
+{ mut x, y } := p                  // no type name: the type comes from the value
+Person { name, home = { x, y } } := person   // nest with { ... } or ( ... ) for a tuple field
+```
+
+The name must match the value's struct (E075), and the value must be a struct
+(E076). Listed fields need `pub` outside their package, as for `p.x`.
+
+**Ranges are values.** `a to b` builds a `Range<T>` (Persian `بازه<T>`) with
+integer bounds of one type; it counts from `a` to `b` inclusive and counts down
+when `b` is smaller, exactly like `repeat a to b in i`. It is a plain value
+(`r.lo`, `r.hi`, `r.Contains(x)`) that `each` walks:
+
+```salam
+r := 1 to 5
+each i in r:  println i  end           // 1 2 3 4 5
+each i in 0 to n - 1:  ...  end        // a range can be written in place
+func total(r: Range<int>): int: ...    // and passed around
+```
+
+Inside a `repeat` header and a `switch` label, `to` keeps its old meaning.
+`each i, x in r` is an error: a range has no index.
+
+**Slices of `str` and `Vector`.** `s[a:b]`, `s[a:]`, `s[:b]` and `s[:]` work on a
+`str` (a new `str`) and on a `Vector<T>` (a new `Vector<T>`, a shallow copy that
+the caller frees like any other vector). A `str` slice counts **bytes**, like
+`Substr`, so a cut inside a multi-byte letter splits it. Bounds are checked: a
+start above the end is E168 at compile time for literals, and a bound outside
+`0..len` stops the program with a "slice [a:b] is out of range" message. (A
+slice of an array or a `T[]` is still a view, not a copy.)
 
 ---
 
@@ -429,36 +583,50 @@ x, y = y, x                   // assign several targets at once (swap)
 **Primitives:** `i8 i16 i32 i64 i128`, `u8 u16 u32 u64 u128`, `usize size`,
 `f32 f64`, `bool`, `char`, `str`, `void`. Aliases: `int`=`i32`, `uint`=`u32`,
 `float`=`f32`. Literals: `42` (int), `3.14` (f64), `true`/`false`, `null`.
+**One promotion rule:** an arithmetic or comparison expression with two numeric
+operands is computed in the wider of the two types: an `f64` operand gives `f64`,
+else an `f32` operand gives `f32`, else the integer type with the larger width
+(`3 * 2.5` is `f64`, `1 as i8 + 300 as i64` is `i64`). Integers of different
+signedness have no common type: cast one side (`a as i64 + b`). Promotion only
+widens: an assignment, argument or `ret` never narrows, so a float cannot go
+into an integer variable, and `y += 1.5` on an integer `y` is E002 for the same
+reason, with a hint to convert (`y += 1.5 as i64`) or to declare `y` as `f64`.
+**Float to integer:** `x as T` for any integer `T` truncates toward zero and
+saturates: a value above or below the range of `T` gives its max or min, and
+NaN gives 0 (`1e20 as i32` is 2147483647, `-1.5 as u8` is 0), the same on every
+backend and in constant expressions.
 **128-bit integers:** `i128` and `u128` work on every backend and target, with
 the same operators as the other widths: `hi := ((a as u128) * (b as u128)) >> 64`
 compiles to one `mul` on 64-bit targets. A literal above `u64` takes the
 smallest of `i128`, `u128` that holds it; `x := 1 as u128 << 100`, `0xFF_FF as
 u128`. Mixed widths follow the usual rule (same signedness widens implicitly).
-Shift counts mask to 0-127. A float cast saturates and NaN gives 0. They cannot
+Shift counts mask to 0-127. A float cast saturates like the other widths. They cannot
 index, size or bound a `repeat` (E159: cast to `i64` first), `json` derive
 refuses them, and an `extern` function can use them only on 64-bit targets
-(E160). On `salam js` they are exact BigInts, but a value that passes through
-`i64`/`u64` there is still limited to 2^53.
+(E160). On `salam build --platform=js` they are exact BigInts, like `i64` and `u64`.
 **Pointer-width integers:** `usize` is unsigned (C `size_t`; Persian
 `اندازه مثبت`), `size` is signed (C `intptr_t`; Persian `اندازه`). Both are 64
-bits on 64-bit targets and 32 bits on 32-bit ones (wasm32, arm32).
-`sizeof(T)` returns `usize`.
+bits on 64-bit targets and 32 bits on 32-bit ones (wasm32, arm32). On
+`salam build --platform=js` they are JS numbers, exact up to 2^53, while `i64`
+and `u64` are exact BigInts there.
+`size(T)` is the size of a type in bytes and returns `usize`. In a file that declares
+its own `size` function, only built-in type names (`size(i32)`) still reach the built-in.
 **Integer bases:** decimal `255`, hex `0xFF`, binary `0b1010`, octal `0o17` (all
 verified). **`str` is UTF-8 bytes**: `str.Len(s)` is the byte count,
 `str.CharCount(s)` the codepoint count; classify with `str.IsDigit(code)` etc.
 Iterate a string with `each`: `each ch in s` gives each code point as a `str`
 (`"س"`, `"👋"`), `each i, ch in s` adds the character number `i` (0, 1, 2, ...,
-the same index `s.char_at(i)` takes), and `each b in s.bytes()` /
-`each i, b in s.bytes()` walk the raw bytes as `char` with the byte index. It is
-one linear pass, so prefer it over `repeat s.char_count() in i: s.char_at(i)`,
+the same index `s.CharAt(i)` takes), and `each b in s.Bytes()` /
+`each i, b in s.Bytes()` walk the raw bytes as `char` with the byte index. It is
+one linear pass, so prefer it over `repeat s.CharCount() in i: s.CharAt(i)`,
 which rescans from the start on every step. Invalid UTF-8 bytes come out one
 byte at a time, so joining every `ch` gives back the original string. A
 character is a code point, not a grapheme cluster: `"👋🏽"` is two steps; use
-`str.Graphemes(s)` for user-perceived characters. `s.bytes()` is only valid as
+`str.Graphemes(s)` for user-perceived characters. `s.Bytes()` is only valid as
 the target of `each` (E065 otherwise); read single bytes with `s[i]`.
 
-**String/char literal forms** (values go into text with a ` ``` ` text block and
-`${{ expr }}`, see below, or with `+` and `fmt.Sprintf`):
+**String/char literal forms** (values go into text with `${{ expr }}` inside a
+string or a ` ``` ` text block, see below, or with `+` and `fmt.Sprintf`):
 
 | Syntax       | Type                     | Escapes (`\n \t \" \\ \xHH \uHHHH \UHHHHHHHH` …) | Multiline | Notes                                                                                                                                                                                            |
 | ------------ | ------------------------ | ------------------------------------------------ | --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -468,6 +636,29 @@ the target of `each` (E065 otherwise); read single bytes with `s[i]`.
 | `` `text` `` | `str`                    | **none, fully raw**                              | **yes**   | backtick string; every byte up to the next `` ` `` is taken literally, including `"`, `'`, `\`, and real newlines. Only a literal backtick can't appear inside it (no escape exists for `` ` ``) |
 | `u'c'`       | `char` (UTF-8 codepoint) | no                                               | -         | must decode to exactly one Unicode codepoint; use for non-ASCII single chars, e.g. `u'م'`, `u'中'`, `u'€'`                                                                                       |
 | `u"c"`       | `char` (UTF-8 codepoint) | yes                                              | -         | same as `u'c'` but escapes are processed first, e.g. `u"\U0001F600"`                                                                                                                             |
+
+An escape the table does not list is the compile error E260 (`"\d"` is not
+`"d"`: write `"\\d"` or a backtick string, which is what `regex` patterns
+want). `\x` takes exactly two hex digits, `\u` four and `\U` eight; a
+surrogate (`\uD800`) or a value above `\U0010FFFF` is E260 too, and so is a
+`\u` escape above 7F in a one-byte `'c'` literal (write `u"\u0645"`).
+`\e` is the ESC byte (27), as in `"\e[1mbold\e[0m"`, and `\u{...}` takes one to
+six hex digits and a closing brace (`"\u{1F600}"`, `"\u{41}"`); both work in
+strings, `\e` in char literals too, and `\u{...}` in a char literal only up to
+`\u{7F}` (a larger value is E260: write `u"\u{...}"`).
+
+**Interpolation in strings.** A `"..."` string (and a Persian `«...»` string)
+takes `${{ expr }}` holes with the same rules as a text block: any expression,
+free spaces inside the braces, `str`, numbers, `bool` and `char` convert like
+`+` on a string, and an unclosed or empty `${{ }}` is an error. It lowers to a
+`+` chain, so `"n=${{n}}"` means `"n=" + (n)`. `$${{` writes the characters
+`${{`; a lone `$`, `{{`, `}}` or `${x}` is plain text. A hole must close on the
+line it opens, and strings inside a hole may hold quotes (`"x=${{ f("a") }}"`).
+`"""` strings interpolate the same way (newlines and indentation are kept as
+written; a hole still closes on its own line). Backtick strings (raw means raw)
+and `u"..."` do not interpolate. Before this change a string holding `${{` was
+plain text: write `$${{` to keep it literal.
+`std/` and `compiler/` can use it only once a released seed understands it.
 
 **Prefer backtick strings for any text containing literal `"`**: JSON blobs,
 `regex` patterns, shell commands, HTML/CSS fragments, instead of escaping:
@@ -539,6 +730,14 @@ big := [0 as i64, 5, 7]          // the first element picks the element type
 v := Vector {} as Vector<int>
 m := HashMap {} as HashMap<str, int>
 ```
+
+**Integer literals follow the expected type.** A literal, or an expression made only
+of literals (`2 * 3`, `-5`), is accepted where a narrower integer type is expected
+when its value fits: a call argument (`f_u8(200)`), a struct field, an array element
+(`[1, 2, 3] as u8[3]`), an assignment, a `ret`, and the `ret` of a lambda passed where a
+`func () i64` is expected (`pool.Async(p, (): ret 42 end)`). A value that does not
+fit (`f_u8(300)`), or any variable, is still an error; arithmetic keeps its own
+types, so `n + (100 + 100)` with `n: u8` is still an `i32`.
 
 **Arrays (fixed size) & slices:**
 
@@ -765,7 +964,7 @@ type Meters: int
         ret ((this as int) * k) as Meters
     end
     func -: Meters:                     // unary minus, no parameters
-        ret (0 - (this as int)) as Meters
+        ret (-(this as int)) as Meters
     end
     func km: f64:                       // ordinary method: m.km()
         ret (this as f64) / 1000.0
@@ -799,6 +998,7 @@ enum Day: Mon, Tue, Wed, Thu, Fri, Sat, Sun end   // Mon=0 … Sun=6
 enum Color: Red, Green = 5, Blue end               // explicit values (Blue=6)
 d := Day.Sat
 println d as int                                   // 5
+println d                                          // Sat (a plain enum prints its member name)
 
 grade := match score / 10:                         // match is an EXPRESSION
     10, 9: "A" end
@@ -813,11 +1013,17 @@ language any more. An arm's block may hold statements, and its value (when
 `match` is used as an expression) is the bare expression it ends with.
 
 **A comma (`,` or Persian `،`) is required between enum members** - a bare
-newline is not enough, because member names may contain spaces
-(`enum Status: not started, in progress, done end`) and a newline alone can't
-tell where one multi-word name ends and the next begins. Leaving out the
+newline is not enough, because Persian member names may contain
+spaces and a newline alone can't tell where one multi-word name ends and the
+next begins (`enum Status: not_started, in_progress, done end`). Leaving out the
 comma is a compile error (`'end'`/EOF right after a member with no comma
 before it).
+
+**Methods inside an enum:** write `func` (or `pub func`) after the members, with
+`this` as the value. It is the same as an `impl` block for that enum, so a plain enum and
+an enum with data both work: `enum Dir: North, South  pub func Flip(): Dir: ... end end`
+then `Dir.North.Flip()`. `mut func` is an error (`this` is a copy), and an enum with type
+parameters takes its methods in an `impl` block.
 
 **Enums with data** (sum types): a member may carry named values. Build one
 with `Enum.Member(values...)` (or `Enum.Member` when it has none) and take it
@@ -827,6 +1033,10 @@ have `else`). Such enums print as `Circle(r = 2)` and compare with `==` when
 every value can. They work across packages (`geo.Token.Num(4)`). An enum with
 data needs at least two members, and members cannot also have `= value`.
 `value.name()` gives the member's name and `Enum.Count()` the number of members.
+A `match` on an integer, `char` or `str` cannot list every value: without an
+`else` arm a value that matches nothing aborts the program at run time, so the
+compiler reports error `E342`; `salam check --fix` adds `else: end` to a statement
+`match`, and an expression `match` needs an `else` arm with a value you choose.
 
 ```salam
 enum Shape:
@@ -845,38 +1055,38 @@ println area(Shape.Rect(3.0, 4.0))
 println Shape.Circle(2.0)          // Circle(r = 2)
 ```
 
-**Errors: `throws`, `throw`, `try`, `catch`.** Add `throws` after the return
+**Errors: `throw`, `try`, `catch`.** Add `throw` after the return
 type (or after the parameters when there is none). `throw` takes an `Error`, or
 a `str` that becomes one of kind `ErrorKind.Other`. `Error` and `ErrorKind`
 need no import (`import error` only for `KindName`, `RetryPolicy`, ...).
 
 ```salam
-func parse port(text: str): int throws:
+func parse_port(text: str): int throw:
     if text == "":
         throw Error.New(ErrorKind.InvalidArgument, "empty port")
     end
     ret text.to_int()
 end
 
-func load(text: str): int throws:
-    p := try parse port(text)          // passes any error to the caller
+func load(text: str): int throw:
+    p := try parse_port(text)          // passes any error to the caller
     ret p * 2
 end
 
-func load config(text: str): int throws:
+func load_config(text: str): int throw:
     try:
         ret load(text)
     catch e:
-        throw e.wrap("loading config")  // rethrow with context
+        throw e.Wrap("loading config")  // rethrow with context
     end
 end
 
 func main:
-    port := try parse port("") catch 8080   // fallback value on error
+    port := try parse_port("") catch 8080   // fallback value on error
     try:                                 // calls inside need no 'try'
-        println load config("80"), port
+        println load_config("80"), port
     catch e:                             // e: Error (kind, message, code, path, line, column)
-        println e.to_str()
+        println e.ToStr()
     end
 end
 ```
@@ -885,33 +1095,47 @@ end
 calls) and may appear anywhere in an expression of a statement, except where
 it would run conditionally or repeatedly: the right side of `and`/`or`, a
 `?:` branch, an `until` or `else` condition, a `defer`, or a match expression
-arm (E140; store the value first). `func main throws:` prints
+arm (E156; store the value first). `func main throw:` prints
 `error: <message>` to stderr and exits 1. `continue` cannot leave a `try:`
-block yet; `break` can. Methods and interface methods may be `throws`;
-lambdas and `extern` functions cannot. `E139` unmarked throwing call, `E140`
-misplaced `try`, `E141` misplaced or mistyped `throw`, `E142` `try` with
-nothing that can throw.
+block yet; `break` can. Methods and interface methods may be `throw`;
+`extern` functions cannot. Lambdas can: `(n: int) throw: ... end` (after the parameters, like `func f throw:`), with `throw`/`try` inside; the type is `func (int) int throw`, calling one needs `try` or a `try:` block (E155), a plain lambda passes where a `throw` function type is expected but not the reverse (E012), and a lambda passed to a `func (...) T throw` parameter needs no marker. A `throw` before the first `ret` of an unhinted lambda is fine. `E237` the removed spelling `throws` (write `throw`), `E155` unmarked throwing call, `E156`
+`try` in a spot that runs conditionally or repeatedly, `E157` `throw` outside a
+`throw` function or a `try:` block, `E142` `try` with nothing that can throw.
+(E139 to E141 are ownership errors: use after free, double free, returning a
+value the function's own `defer` frees. The same mistakes on only some paths
+are E256 and E257, a pointer or copy kept across a call that may grow its
+Vector or HashMap is E258, and a container used after it was handed to another
+name is E259; take `.Copy()` where both names are needed, or use the value
+before handing it over. A new `str` handed on, or a value captured by a lambda
+that escapes, is the same move (W163 by default for now), and a move on only
+some paths is W346; an explicit `--ownership=error` makes both errors (E259,
+E347). `--ownership=off|on|warn|error`, error by default; `warn` turns E256 to
+E259 back into W142, W143, W144 and W163. See `docs/design/OWNERSHIP.md`.)
 
-**Generic enums, `result.Result` and `?`:** an enum with data may take type
+**Generic enums and `?`:** an enum with data may take type
 parameters (`enum Maybe<T>: Some(v: T), Nothing end`). A generic member is
 built where its type is known - returned from a function, or with `as`:
-`Maybe.Nothing as Maybe<int>`. `import result` gives
-`result.Result<T, E>` (`Ok(value)` / `Err(error)`) plus `result.IsOk`,
-`IsErr`, `UnwrapOr(r, fallback)` and `Expect(r, msg)`. Inside a function that
-returns such an enum, a postfix `?` unwraps `Ok` and returns any `Err` early
+`Maybe.Nothing as Maybe<int>`. There is no stdlib `Result` type; declare your
+own `enum Result<T, E>: Ok(value: T), Err(error: E) end` where it is needed
+(or use `throw`/`try`/`catch`, §-on-throw, which covers most error-return
+cases without an enum at all). Inside a function that returns an Ok/Err-shaped
+enum, a postfix `?` unwraps `Ok` and returns any `Err` early
 (running `defer`s): it must be a statement's whole value - `x := f()?`,
 `x = f()?`, `f()?` or `ret f()?`.
 
 ```salam
-import result
-func parse(s: str): result.Result<int, str>:
-    if s == "7": ret result.Result.Ok(7) end
-    ret result.Result.Err("bad " + s)
+enum Result<T, E>:
+    Ok(value: T)
+    Err(error: E)
 end
-func sum(a: str, b: str): result.Result<int, str>:
+func parse(s: str): Result<int, str>:
+    if s == "7": ret Result.Ok(7) end
+    ret Result.Err("bad " + s)
+end
+func sum(a: str, b: str): Result<int, str>:
     x := parse(a)?
     y := parse(b)?
-    ret result.Result.Ok(x + y)
+    ret Result.Ok(x + y)
 end
 ```
 
@@ -926,40 +1150,52 @@ bindings and runs only when the pattern matches; if it is false, matching
 continues with the next arm. A guarded arm does not count toward
 exhaustiveness, so keep an unguarded arm (or `else`) for that case.
 
-**`Variant<A, B, …>`** is a tagged union (one slot sized to the largest member).
-Assign any member type; narrow it back with `match` on **type-name** patterns:
+**`A or B or …`** (Persian `A یا B یا …`) is a tagged union type: a value whose
+type is exactly one of the listed members (one slot sized to the largest
+member). Write it as a chain of member types joined by `or` wherever a type
+is expected - a parameter, a return type, a struct field, a local's declared
+type:
 
 ```salam
-mut v := 21 as Variant<i32, f64, str>   // initial cast is OK from a *member* type (i32)
-v = "offline"                            // then assign member-typed values directly
-label := match v:
-    i32 n: "int " + n end
-    f64 f: "float " + f end
-    str s: "text " + s end
+func describe(v: int or str or bool): str:
+    ret match v:
+        int n: "int " + n end
+        str s: "str " + s end
+        bool b: "bool " + b end
+    end
 end
 ```
 
-Assign a value whose type is exactly one of the members; **do not** write
-`"x" as Variant<…>` (casting a `str` into a Variant fails). Struct fields typed as
-a `Variant` coerce a member-typed literal automatically
-(`Reading { value = "offline" }`). Variant `match` needs the **compiled** backend,
-not `salam exec`; see §10.
+A plain value whose type is exactly one of the members coerces in
+automatically, in struct literals, assignments, arguments, returns and
+defaults (`Reading { value = "offline" }`). Narrow it back with `match` on
+**type-name** patterns (`int n: ... end`, `str s: ... end`). `match` on a
+union works on every backend, `salam run --backend=vm` included.
 
-**`Option<T>`** (via `import option`) for maybe-absent values:
+In an expression position (after `as`), parenthesize the union so it is not
+read as the boolean `or` operator: `x as (int or str)`, not `x as int or str`
+(the latter parses as `(x as int) or str`). No parentheses are needed in a
+type position (`func f(v: int or str): ...`), since there is no expression to
+be ambiguous with there. Use `T?` below for "maybe absent", and a local
+`Result<T, E>` enum (or `throw`) for error returns.
+
+**`Option<T>`** (in `std/core`, `import core`) for maybe-absent values:
 
 ```salam
-o := option.Some(99)
-println option.UnwrapOr(o, 0)         // Some/None/IsSome/IsNone/Unwrap/UnwrapOr/Expect
+import core
+o := core.Some(99)
+println core.UnwrapOr(o, 0)         // Some/None/IsSome/IsNone/Unwrap/UnwrapOr/Expect
 ```
 
-**`T?`** is short for `option.Option<T>` and needs no import. A struct field of
+**`T?`** is short for `core.Option<T>` and needs no import by itself (only the
+free functions above need `import core`). A struct field of
 type `T?` may be omitted from a literal (it starts empty, unless it has its own
 default such as `retries: int? = 3`). Plain values wrap automatically in struct literals, assignments, arguments, returns and defaults,
 and `null` means empty. Locals: `x := 5 as int?`, or `mut x: int?` assigned before
 it is read (reading it first is `E089`). In Persian `صحیح؟` works the same. Read
-with `is_some()`, `is_none()`, `unwrap_or(f)`, `unwrap()`, or the fields `present`
-and `value`. Check `is_some()` before using `value`: on an empty one it means
-nothing, and a `str` from `option.None()` is a null pointer that crashes. A `&: T?`
+with `IsSome()`, `IsNone()`, `UnwrapOr(f)`, `Unwrap()`, or the fields `present`
+and `value`. Check `IsSome()` before using `value`: on an empty one it means
+nothing, and a `str` from `core.None()` is a null pointer that crashes. A `&: T?`
 parameter needs a `T?` variable, not a plain value. JSON:
 a `T?` field is an optional key, `null` decodes to empty, and an empty one
 encodes as `null` (or is left out with `@json "" "omitempty"`).
@@ -970,7 +1206,7 @@ struct Client:
     pub timeout: int?
 end
 c := Client { host = "x", timeout = 30 }
-println c.timeout.unwrap_or(5)
+println c.timeout.UnwrapOr(5)
 ```
 
 **Pointers & `null`:** `T*` is a pointer, `p[0]` dereferences, `null` is the
@@ -1004,18 +1240,56 @@ shapes := [ Circle { r = 1.0 }, Rect { w = 2.0, h = 3.0 } ] as dyn Shape[3]
 reg := Vector {} as Vector<dyn Shape>                            // heterogeneous collection
 ```
 
+**Errors inside a generic body** are reported where the body is written, with
+a trailing `instantiated from file:line` that names the call that created the
+instance, so a mismatch found only for one type argument points at its cause.
+
+**Built-in constraints:** four bounds need no interface. `<T: Ordered>` accepts
+numbers, `str` and `char` (so `a > b` works on `T`), `<T: Numeric>` numbers,
+`<T: Equatable>` numbers, `str`, `char`, `bool` and enums, data enums included (`==`), and
+`<T: Hashable>` integers, `str`, `char`, `bool` and enums (usable as a
+`HashMap` key). A struct fails them with E002 naming the constraint. Persian:
+`مرتب`, `عددی`, `برابرپذیر`, `هش‌پذیر`. An interface of the same name in your
+program wins over the built-in one.
+**Type arguments are inferred, or written explicitly.** `Box { item = 5 }` is a
+`Box<i32>`: each type parameter is taken from the fields that use it (`Pair { first = 1,
+second = "x" }`, `Bag { items = Vector {} as Vector<int> }`). When a parameter appears
+in no field value, write it: `Box<i64> { item = 5 }` (the same as `Box { item = 5 } as
+Box<i64>`) or `Box { ... } as Box<i64>`. A generic function infers its parameters from
+its arguments, including from a lambda's parameters and result (`map(v, (x: int): ret
+"n" + x end)` is a `Vector<str>`); write them with `map<int, str>(v, f)` or `pkg.Fn<T>(x)`
+when you want them explicit. The explicit form needs the `<` to touch the name and the
+first type to look like a type (a primitive name, a container, or a capitalised name);
+otherwise `f<a>(b)` stays a comparison.
+
+**Getting the concrete type back from a `dyn`:** match on it with type patterns,
+`match a:` then `Dog d:` ... `end`, `Cat c:` ... `end`, `else:` ... `end` (each arm names
+one concrete struct and a variable that holds a copy of it; no guards, no `else` needed, and
+it is a statement, not an expression), or write the checked cast `a as Dog`, which stops the
+program with a message when the value holds another type. Every vtable carries a type id,
+so the test costs one load and a compare, and code that never downcasts pays only 8 bytes
+per vtable. Only structs can be downcast targets (not `impl ... on int`), and the target must
+implement the interface. This works on every backend (native, LLVM, C, vm, tree, JS).
+
 **`dyn` fields:** a struct field can hold any implementation, e.g.
 `pub shape: dyn Shape = Square {}`. Storing a value copies it into a box, so
 changing the original afterwards does not reach the field. Copying the
 struct shares the box, the same way copying a Vector shares its storage, so a
 method that changes state through one copy shows in the other. Release the
-box with `field.free()` when you are done with it. `copy()` shares the box
+box with `field.Free()` when you are done with it. `copy()` shares the box
 too, while `deep_copy()` boxes a deep copy of whatever value the field holds
 (a concrete type that holds a raw pointer is copied as a value, so the
 pointer itself is shared).
 That works for interfaces declared in your program; for an interface from
 another package `deep_copy()` refuses, so give the struct its own
 `deep_copy()`.
+
+**Bodies are checked at the declaration.** In a generic function or method, a
+call on a parameter whose type is a type parameter (or on the element of a
+`Vector<T>` parameter) is checked against the bound: a method the bound does
+not declare is E017, and a method called on a parameter with no bound at all is
+error E341 (an unbounded `T` has no methods; declare an interface with the
+method and write `<T: Interface>`). Other uses of `T` are still checked when an instance is made.
 
 **One interface can `use` another** - the same keyword structs embed with
 (Persian `شامل`). The base's methods, defaults included, become part of the
@@ -1033,6 +1307,12 @@ interface Solid:
 end
 ```
 
+**Generic methods:** a method of a generic struct may declare its own type
+parameters, `pub func Map<U>(f: func (T) U): Vector<U>`. `U` is inferred from the
+arguments at each call, so `s.Map((x: int): ret x + 1 end)` on a `Stack<int>`
+makes (and reuses) one specialization per distinct `U`; the result is an
+ordinary method of that instance. Type arguments cannot be written at the call.
+
 **Default methods:** an interface method may carry a body. A struct that
 provides all of the interface's methods without bodies gets a copy of every
 default it does not define itself, and so does an `impl I on T` block, so
@@ -1046,6 +1326,15 @@ interface Shape:
     end
 end
 ```
+
+**Generic interfaces:** `interface Container<T>: func Get(i: int): T end` is a
+template. Give it type arguments where a type or bound is written:
+`dyn Container<int>`, `<C: Container<int>>` (a bound may also use the
+function's own parameters, `<T, C: Container<T>>`). Each distinct argument list
+is one interface, and a struct satisfies it structurally by having methods with
+the substituted signatures. Not supported yet: `impl Container<int> on X`,
+`use Container<int>` inside another interface, and default methods in a generic
+interface.
 
 `impl` adds interface methods to **any** type, including primitives:
 
@@ -1083,8 +1372,9 @@ path (Persian `فراخوانی`): `include "util.salam"` (relative to this file
 `include str` and a path starting with `./` are all compile errors, and a missing
 or unreadable include stops the build. A file may declare `package <name>`
 (default `main`).
-Only `pub` symbols are importable. **Function names are `PascalCase`; collection
-methods are `snake_case`.**
+Only `pub` symbols are importable. **Function and method names are
+`PascalCase`; the old `snake_case` method spellings still compile but warn
+(`W175`).**
 
 **Everything below is real; signatures come from `std/`.** When unsure of
 an exact signature, grep the package file.
@@ -1092,7 +1382,7 @@ an exact signature, grep the package file.
 **Reference pages.** Every package has a page with guides, a "things that
 catch people out" list and a checked example for each function:
 `https://www.salamlang.ir/std/<slug>/` (Persian) and
-`https://salamlang.github.io/Salam/std/<slug>/` (English), where the slug is
+`https://en.salamlang.ir/std/<slug>/` (English), where the slug is
 the import path with its dots kept as folders: `str`, `db/sqlite`, `net/http`,
 `encoding/json`, `gui/webview`. The index is `/std/` on both sites. Nearly every
 page opens with short tutorials, sections whose anchor starts with `guide-`
@@ -1108,8 +1398,11 @@ not the libraries.
 - A `str` ends at its first zero byte. Binary data (images, archives, keys,
   packets) passed through any `str` function or field is silently cut there:
   use the `*Bytes`/`Raw`/`ByteBuf`/pointer-and-length forms the package
-  offers (`archive.ReadBinaryFile`, `crypto.Sha256Bytes`, `tcp.ReadBytes`,
+  offers (`fs.ReadAllBytes`, `crypto.Sha256Bytes`, `tcp.ReadBytes`,
   `aws.S3GetBytes`, `Message.data`).
+- Overflow helpers in `math` (no optional types): `CheckedAdd(a, b, out)` returns `false` instead of overflowing and sets `out` only when the result fits (`CheckedSub`, `CheckedMul` likewise); `WrappingAdd/Sub/Mul` wrap; `SaturatingAdd/Sub/Mul` clamp to the `i64` range.
+- A runtime panic in a development build names the place: `salam: array index 5 out of bounds [0,3) at main.salam:7`, `runtime error: division by zero at main.salam:4`, `salam panic: Vector.pop: empty at main.salam:6`, `salam panic: no match arm matched at main.salam:5`. The path is relative to the folder you run in. A `--release` build keeps the short messages.
+- Signed integer overflow traps in a development build: `+ - *`, unary `-`, `++ --`, the compound assignments, and `/ %` of the minimum value by -1 on `i8 i16 i32 i64` (and `size`) stop the program with `runtime error: signed integer overflow in addition at main.salam:4` (also subtraction, multiplication, negation, division, modulo; exit code 1). Unsigned types and explicit casts (`x as i32`) keep wrapping, so hashes and generators use `u32`/`u64` or `math.WrappingAdd/Sub/Mul`; `math.CheckedAdd/Sub/Mul` and `Saturating*` test or clamp. A `--release` build emits no checks and wraps. The C, LLVM, native, vm and tree backends trap; the JS backend still wraps.
 - Almost nothing panics. Failure is an empty string, `0`, `-1`, `false`, an
   empty vector, a `0x0` matrix or an `err &:` out-parameter, so check the
   result: a missing file, an unknown JSON key and a server that refused a
@@ -1126,12 +1419,12 @@ not the libraries.
   `atomic`, `chan`) crash when used as a zero `{}` literal.
 - `b := a` on a heap value (`Vector`, `HashMap`, `bigint.Int`,
   `decimal.Dec`, `matrix.Matrix`, a struct holding one) shares the storage;
-  take a real copy with `v.copy()`, `collections.clone(v)` or the package's
+  take a real copy with `v.Copy()`, `collections.Clone(v)` or the package's
   `Clone`.
 
 ### Text & formatting
 
-- **`str`**: `Upper Lower Title Trim TrimLeft TrimRight TrimPrefix TrimSuffix Reverse Repeat Concat Substr Split Join Fields Chars CharAt Contains Find IndexOf IndexFrom LastIndex Count StartsWith EndsWith Equals EqualFold CompareFold Compare Replace Len CharCount CharSubstr CharFind CodePoints FromCodePoints Graphemes GraphemeCount ReverseGraphemes NFC NFD NFKC NFKD Clone FromInt(i64) FromFloat(f64) ToInt ToFloat IsEmpty IsDigit IsAlpha IsAlnum IsSpace IsPunct ToEnglishDigits ToPersianDigits ToArabicDigits DigitValue IsAnyDigit IsPersianDigit IsArabicDigit HasEnglishDigits HasPersianDigits HasArabicDigits`; plus a `StringBuilder` (`NewBuilder`,
+- **`str`**: `Upper Lower Title Trim TrimLeft TrimRight TrimPrefix TrimSuffix Reverse Repeat Concat Substr Split Join Fields Chars CharAt Contains Find IndexOf IndexFrom LastIndex Count StartsWith EndsWith StartsWithFold EndsWithFold StartsWithAny EndsWithAny CutPrefix(s, p, ok) CutSuffix(s, p, ok) StartsWithBytes EndsWithBytes Equals EqualFold CompareFold Compare Replace Len CharCount CharSubstr CharFind CodePoints FromCodePoints Graphemes GraphemeCount ReverseGraphemes NFC NFD NFKC NFKD Clone FromInt(i64) FromFloat(f64) ToInt ToFloat IsEmpty IsDigit IsAlpha IsAlnum IsSpace IsPunct ToEnglishDigits ToPersianDigits ToArabicDigits DigitValue IsAnyDigit IsPersianDigit IsArabicDigit HasEnglishDigits HasPersianDigits HasArabicDigits`; plus a `StringBuilder` (`NewBuilder`,
   `BufAppend`, `BufAppendChar`, `BufAppendCp`, `BufAppendInt`, `BufStr`,
   `BufReset`, `BufFree`). `Len`, `Substr`, `IndexOf` count **bytes**;
   `CharCount`, `CharSubstr`, `CharFind` count code points; use those for
@@ -1139,6 +1432,11 @@ not the libraries.
   `CAFé`; use `unicode.ToUpper` per code point, or `EqualFold` to compare),
   and `Trim` strips only ASCII space, tab, CR and LF (a no-break space
   stays). `ToInt` returns a 32-bit `int` and clamps.
+  For prefix, suffix and substring tests write `s.StartsWith(p)`, `s.EndsWith(p)`
+  and `s.Includes(sub)` (no import, same on every backend), not
+  `s.Substr(0, n) == p`, `s.Find(p) == 0` or a byte loop; an empty affix
+  always matches. `CutPrefix`/`CutSuffix` return the rest and set an `ok`
+  flag, the `*Fold` forms ignore case, `*Any` take a `Vector<str>`.
 - **`fmt`**: `Sprintf(tmpl, Vector<str>)` (`{}` placeholders), `Fprintf`,
   `PadLeft PadRight Center` (count characters), and `Int Float FloatPrec Bool Hex Uint` to build the string args you pass to `Sprintf`. There are no
   verbs (`%d`, `{:.2}`): format the value first with `FloatPrec`/`PadLeft`.
@@ -1147,9 +1445,9 @@ not the libraries.
 - **`conv`**: `FormatInt FormatUint FormatHex FormatBool FormatFloat`
   (shortest round-trip) `FormatFloatShort` (6 digits, like `%g`)
   `FormatFloatPrec IsNaNF`. The parsers `ParseInt` (i64), `Atoi` (int),
-  `ParseFloat`, `ParseBool` and `ParseHex` all `throws` (context `conv`):
+  `ParseFloat`, `ParseBool` and `ParseHex` all `throw` (context `conv`):
   `Syntax` for an empty string, a sign with no digits or any stray character
-  (`12abc`, `1_000`, `1,5`, `12.5` in `ParseInt`, `"True"`), with
+  (`12abc`, `1,5`, `1_000` and `12.5` in `ParseInt`, `"True"`; `ParseFloat` takes `_` between digits like a float literal, so `1_000.5` is fine but `1__0`, `_1`, `1_` throw), with
   offset/line/column of that character; `OutOfRange` (`conv.overflow`) past
   64 bits, or 32 for `Atoi`. Codes: `conv.empty`, `conv.no_digits`,
   `conv.invalid_char`, `conv.not_bool`, `conv.overflow`. Spaces around, one
@@ -1189,7 +1487,7 @@ not the libraries.
   base-2^32 magnitude). Build: `Zero One FromInt FromUint Parse ParseBase ParseOr FromBytes Clone`; inspect: `Sign IsZero BitLen Bit IsOdd IsEven Cmp CmpAbs Equals Less Greater Min Max`; arithmetic: `Add Sub Mul Sqr Neg Abs AddInt SubInt MulInt Shl Shr`; division in **both** conventions - `DivMod Div Rem` truncate toward zero (matching Salam's `/` and `%`), `FloorDivMod FloorDiv FloorMod` round toward minus infinity, and `Mod` always lands in
   `[0, |m|)`; number theory `Pow Pow10 ModExp Gcd Lcm ExtGcd ModInverse Sqrt Factorial`; two's-complement bitwise `And Or Xor AndNot Not PopCount TrailingZeros`; out: `ToStr ToStrBase ToHex ToInt ToIntClamped ToFloat ToBytes ByteLen`. In-place forms (`Set SetInt AddTo SubFrom MulBy AddIntTo MulIntBy NegateIn ShlBy ShrBy`) mutate `x &: Int` and free the old value, for loops that
   should not allocate per iteration. **Every returning function hands over a
-  fresh value the caller frees** (`defer x.free()`); operands are taken by
+  fresh value the caller frees** (`defer x.Free()`); operands are taken by
   value and are never mutated, so `Mul(x, x)` is fine. Not constant-time - for
   a secret exponent use the blinded routine in `std/ssh/bigint.salam`.
   `b := a` shares the limbs (an in-place call on `b` then frees what `a`
@@ -1235,7 +1533,7 @@ seed gives the same result on every machine at any thread count). The deep
 learning half is `f32` on `std/ai/tensor`; the classical half is `f64` on
 `std/matrix`. Shape errors return the empty tensor / `0x0` matrix.
 
-- **`ai.tensor`**: n-d `f32` arrays, contiguous row-major, no views. `Tensor {data: Vector<f32>, shape: Vector<int>}` with `rank numel dim at set_at at2 set_at2 reshape_ free`; build `Zeros(shape) Zeros1..4 Ones Full Scalar FromArray Arange Clone CopyInto Shape1..4`. `Add Sub Mul Div` broadcast
+- **`ai.tensor`**: n-d `f32` arrays, contiguous row-major, no views. `Tensor {data: Vector<f32>, shape: Vector<int>}` with `rank numel dim at SetAt at2 SetAt2 Reshape free`; build `Zeros(shape) Zeros1..4 Ones Full Scalar FromArray Arange Clone CopyInto Shape1..4`. `Add Sub Mul Div` broadcast
   (equal, scalar, trailing `[N,D]+[D]`, `[N,1]`; `BroadcastShape Expand` for
   the general case), plus `AddScalar Scale Neg Exp Log Tanh Sigmoid Relu Gelu Sqrt Square PowScalar Clip` and `*InPlace`/`*Into` forms; shape `Reshape Permute SliceAxis0 Narrow Concat2 Stack2 Pad2D`; reduce `SumAll MeanAll MaxAll ArgMaxAll SumAxis MeanAxis ArgMaxAxis Softmax LogSoftmax`; products
   `MatMul MatMulInto BatchMatMul MatVec Dot Transpose2D`; conv
@@ -1245,36 +1543,36 @@ learning half is `f32` on `std/ai/tensor`; the classical half is `f64` on
   (constant) `Watch` (tape-owned grad) `Param(val, grad)` (accumulates into the
   caller's buffer), recorded ops `Add Sub Mul Div Neg Scale AddScalar Exp Log Tanh Sigmoid Relu Gelu Sqrt Square PowScalar MatMul BatchMatMul Sum Mean SumAxis MeanAxis Softmax LogSoftmax Reshape Transpose2D Permute Embedding Dropout LayerNorm RMSNorm BatchNorm GroupNorm Narrow SliceAxis0 Concat2 RoPE Silu Conv2D MaxPool2D AvgPool2D`, `Constant` (an untracked tensor on the tape),
   losses `MSELoss CrossEntropyLogits BCEWithLogits`, then `Backward(tp, loss)`, `Value Grad`,
-  `tp.reset()` per step, `tp.free()`. `GradCheck` does central differences.
+  `tp.reset()` per step, `tp.Free()`. `GradCheck` does central differences.
 - **`ai.nn`**: `ParamStore` (owns values and grads; layers hold int handles)
-  with `add at zero_grad free`, `Bind`; layers `Linear Conv2D MaxPool2D AvgPool2D LayerNorm BatchNorm GroupNorm RMSNorm Embedding Dropout LSTM GRU MultiHeadAttention TransformerEncoderLayer` (`New*` constructors,
+  with `add at ZeroGrad free`, `Bind`; layers `Linear Conv2D MaxPool2D AvgPool2D LayerNorm BatchNorm GroupNorm RMSNorm Embedding Dropout LSTM GRU MultiHeadAttention TransformerEncoderLayer` (`New*` constructors,
   `forward(tp, ps, x)`; `NewTransformerDecoderLayer` sets `attn.causal`, and
   `CausalMask(seq)` is the additive mask it adds), recurrent helper
   `LastStep`, the `Layer` interface with `Sequential` and the
   `ReluLayer GeluLayer TanhLayer` wrappers, `Flatten SinusoidalPositions`,
   init `XavierUniform XavierNormal KaimingUniform KaimingNormal`, checkpoints `SaveCheckpoint LoadCheckpoint`
-  (SLMT, `.gz` aware) and the `*Buf` forms; the loaders `throws` (`nn.crc`,
+  (SLMT, `.gz` aware) and the `*Buf` forms; the loaders `throw` (`nn.crc`,
   `nn.param_count`, `nn.shape`, ...) and write nothing unless the whole file matches.
 - **`ai.optim`**: `SGD` (momentum, nesterov, weight decay) `Adam` `NewAdamW`
   `RMSProp` with `step(ps)`, `ClipGradNorm ClipGradValue`, schedules `StepLR CosineLR WarmupCosine`.
 - **`ai.ml`**: struct-per-estimator over `matrix`; `fit(x, y): bool`, `predict`,
-  `predict_proba`, `transform`, `score`, `free`, hyperparameters as fields
+  `PredictProba`, `transform`, `score`, `free`, hyperparameters as fields
   (`ml.KMeans { k = 3, seed = 7 }`). Preprocessing `StandardScaler MinMaxScaler LabelEncoder OneHotEncoder SimpleImputer PolynomialFeatures`;
   models `LinearReg Ridge Lasso NewElasticNet LogisticRegression KNNClassifier KNNRegressor GaussianNB MultinomialNB DecisionTree RandomForest AdaBoost GradientBoosting HistGradientBoosting LinearSVM SVC LDA QDA KMeans MiniBatchKMeans DBSCAN Agglomerative GaussianMixture PCA TruncatedSVD TSNE` (+ `KDTree`, `workers` on KNN/KMeans); metrics
   `Accuracy ConfusionMatrix Precision Recall F1 RocAuc RocCurve LogLoss MSE MAE RMSE R2Score SilhouetteScore ...`; selection `TrainTestSplit KFold StratifiedKFold CrossValScore GridSearch`. Labels are a one-column matrix of
   0, 1, 2...; `fit` returns false on bad shapes; fit scalers on the training
   rows only.
-- **`data`**: `MakeBlobs MakeMoons MakeCircles MakeRegression MakeClassification` (seeded), `LoadCsv LoadCsvFile` → `Table` (`kinds to_matrix split_xy cat_levels`), `MatrixDataset.batches` → `BatchIter`
+- **`data`**: `MakeBlobs MakeMoons MakeCircles MakeRegression MakeClassification` (seeded), `LoadCsv LoadCsvFile` → `Table` (`kinds ToMatrix SplitXy cat_levels`), `MatrixDataset.batches` → `BatchIter`
   (`next next_tensor reset`), `LoadIdx LoadMnist ParseIdx`, `LoadImageFolder`,
-  `XTensor YLabels`. `LoadCsv LoadCsvFile LoadIdx LoadMnist ParseIdx` are `throws`.
+  `XTensor YLabels`. `LoadCsv LoadCsvFile LoadIdx LoadMnist ParseIdx` are `throw`.
 - **`npy`**: `ReadNpy ReadNpyFile WriteNpy WriteNpyFile ToMatrix FromMatrix NpzList NpzRead NpzWrite`;
-  every reader and `ToMatrix` `throws` (`npy.bad_magic`, `npy.dtype`, `npy.truncated`, `npy.missing_key`).
+  every reader and `ToMatrix` `throw` (`npy.bad_magic`, `npy.dtype`, `npy.truncated`, `npy.missing_key`).
 - **`ai.onnx`**: `LoadOnnx ParseOnnx Run` for MLP, CNN and transformer-style
   graphs (`Conv Gemm MatMul` activations, pooling, the norms, shape ops,
   reductions, `Gather Slice Where Cast` and more, about 65 ops); anything
   else fails with the op named in `model.error`.
 - **`ai.gguf`**: `LoadGguf ParseGguf` (metadata, tensor directory),
-  `LoadTensorF32` dequantizing `F32 F16 Q8_0 Q4_0 Q4_1`; all three `throws`
+  `LoadTensorF32` dequantizing `F32 F16 Q8_0 Q4_0 Q4_1`; all three `throw`
   (`ParseGguf` owns the buffer only on success). `tensor.ReadTensor` throws too.
 - **`ai.llm`**: decoder-only models (Llama layout: RMSNorm, RoPE, GQA,
   SwiGLU). `Config Model RandomModel NewKVCache(cfg) Forward(m, cache, tokens)` (positions continue from `cache.len`), `LogitsRow Greedy`,
@@ -1283,7 +1581,7 @@ learning half is `f32` on `std/ai/tensor`; the classical half is `f64` on
 - Pitfalls across the family: a shape mismatch silently yields an empty
   tensor (check `is_empty()`); the `*InPlace`/`*Into` forms do not
   broadcast; `tp.reset()` frees every value and gradient the tape made, so
-  `tensor.Clone` what you keep; gradients accumulate (`zero_grad` every
+  `tensor.Clone` what you keep; gradients accumulate (`ZeroGrad` every
   step; `step` does not clear them); set `tape.training = false` to
   evaluate; a checkpoint saves the `ParamStore` only (no BatchNorm running
   stats, no optimiser state); `Adam` defaults to lr 0.001, `SGD` 0.01.
@@ -1301,8 +1599,8 @@ learning half is `f32` on `std/ai/tensor`; the classical half is `f64` on
   `os.Exists`). Lines split on `\n` only (a Windows `\r` stays), `Readline`
   returns `""` for a empty line and at EOF alike, and everything is `str`,
   so text only. `print`/`println` to a pipe or file are buffered:
-  `io.Flush()` pushes the buffer out, and a panic loses what is still in it
-  (`printerrln` is unbuffered).
+  `io.Flush()` pushes the buffer out; `printerrln`, a panic and `os.Exit`
+  write out what is still in it first (`printerrln` is unbuffered).
 - **`os`**: `Args Env Cwd Chdir Exit Abort Pid Run RunCapture Output Exists IsDir FileSize Stat ReadFile WriteFile AppendFile Copy CopyTree Move Remove RemoveAll Mkdir MkdirAll Rmdir ListDir ListDirs Walk TempDir Open`.
   `Run`/`RunCapture`/`Output` hand the whole string to `/bin/sh` (never
   splice user input in); `RunCapture` captures stdout only (add `2>&1`).
@@ -1326,15 +1624,26 @@ KillGroup Close`. Reads take a time in ms (0 only looks, negative waits
   timeout (`RunResult`, `Free` it). **`os.pty`** `Open(cmd, rows, cols):
 process.Child` runs a program on a pseudo terminal (POSIX only; type
   `\r` for Enter), `Resize GetSize Supported`.
+  **`os.signal`** (POSIX signals; Windows has safe stubs): block, then
+  wait. `NewSet AddSignal DelSignal IsSignal FillSet Block Unblock SetMask
+  CurrentMask` (sets are `void*`, `mem.Free` them), `WaitSignal(set)`
+  returns the number, `Wait`/`WaitTimeout(set, out, ms)` return
+  `WaitArrived WaitTimedOut WaitInvalid WaitFailed WaitBusy`, `Raise`,
+  `Install(sig, handler)`/`Restore(sig, snapshot)`, and `SigInt SigTerm
+  SigHup SigUsr1 SigWinch` etc. (USR1/USR2/CHLD/CONT/STOP/TSTP differ by OS).
+  Block in `main` **before** spawning threads, which inherit the mask; one
+  waiter per process; `WaitTimeout` needs an `Install` first. SIGWINCH:
+  `InstallWinchHandler NewWinchSet WaitWinch WakeWinch WinchSupported`.
   **`os.shell`** `Run Exec System` (code, stdout and stderr together),
   **`os.temp`** `File Directory Remove RemoveDir` (`Directory` returns `""`
   on failure; `File` always returns a path), **`os.user`** `Username HomeDir ConfigDir CacheDir` (env based; never for permissions), **`os.platform`**
   `IsLinux IsWindows IsMac IsWasm OS Arch IsX64 IsArm64`, **`os.error`**
   `Last LastCode LastMessage HasError Clear` (the last file/process error).
-- **`fs`** (one `import fs` is enough for files): `Open Close ReadText ReadAll ReadBytes ReadLines WriteText WriteBytes Append AtomicWrite Size ModTime AccessedTime CreatedTime Chmod Permissions Stat Copy Move Rename Delete Exists Extension MimeType Md5Hex Sha1Hex Sha256Hex Sha512Hex` (`CreatedTime` is 0 on most Linux file systems). `import fs.file` still works but is deprecated: it forwards every function to `fs`. **Not binary-safe**: every
-  read, write and digest goes through `str` and stops at the first NUL
-  (`ReadBytes` too); use `archive.ReadBinaryFile`/`WriteBinaryFile` and
-  `crypto.Sha256Bytes`. `Exists` is true for directories too; `AtomicWrite`
+- **`fs`** (one `import fs` is enough for files): `Open Close ReadText ReadAll ReadBytes ReadAllBytes ReadLines WriteText WriteBytes WriteAllBytes Append AtomicWrite Size ModTime AccessedTime CreatedTime Chmod Permissions Stat Copy Move Rename Delete Exists Extension MimeType Md5Hex Sha1Hex Sha256Hex Sha512Hex` (`CreatedTime` is 0 on most Linux file systems). `import fs.file` still works but is deprecated: it forwards every function to `fs`. **Binary data**: the `str` reads and writes
+  (`ReadText ReadAll ReadBytes WriteText WriteBytes Append`) stop at the
+  first NUL; use `ReadAllBytes(path): Vector<u8>` (free it; empty when
+  missing) and `WriteAllBytes(path, v)`. The `*Hex` digests hash the real
+  bytes and return `""` for an unreadable file. `Exists` is true for directories too; `AtomicWrite`
   resets permissions to the default.
 - **`fs.dir`**: `Mkdir MkdirAll Remove RemoveAll List ListDirs ListFiles Walk Copy Move Exists IsDir Size`. `Exists` is true only for a directory;
   `Copy`/`Move` merge into an existing target; `RemoveAll Walk Size Copy`
@@ -1397,6 +1706,22 @@ process.Child` runs a program on a pseudo terminal (POSIX only; type
   - Input: `Decode DecodeMouse` (pure, testable without a tty), `ReadKey GetKey ReadByte KeyReady ReadPassword`, `Key`/`MouseEvent`, `Key*` codes.
   - Progress: `NewBar BarSet BarAdd BarDraw BarFinish`, `NewSpinner SpinnerTick SpinnerStop SpinnerFree`, `FormatBytes FormatDuration`; off a
     terminal they write one plain final line.
+- **`tui`**: retained-mode full-screen terminal UI on top of `term`.
+  `NewTerminalScreen(root)` then `start()` and **`defer screen.Close()` on
+  the next line** (restores the terminal); loop `until screen.next_event(ev):
+screen.dispatch(ev) ... screen.present() end`, or `run()`. A widget is a
+  struct with `pub use tui.BaseWidget` overriding `render(buf, bounds)` /
+  `HandleEvent(ev): bool` / `focusable()`; add with `screen.Add(parent, w)`
+  (`RootId`), get back with `screen.widget(id)`. Widgets: `NewText NewInput
+NewButton NewCheckbox NewList NewProgress NewSeparator NewTable
+NewTableView NewModal`, `Panel {}`; layout `NewRow NewColumn NewGrid
+NewStack` with `add` and `set_width(i, LayoutSize {...})`. Draw with
+  `buf.put_str(x, y, text, tui.Style { fg = tui.Cyan, bold = true })`,
+  `fill`, `DrawBorder`. Focus: `focus focus_next push_focus pop_focus`,
+  keys via `set_keymap(NewDefaultKeymap())`. Headless (tests, previews):
+  `NewScreen(root, w, h)`, `post`/`dispatch`, `draw()`,
+  `buffer.row_text(y)`; never `start()` without a terminal. Resizes come
+  from SIGWINCH (`os.signal`), polled on Windows.
 
 ```salam
 import term
@@ -1414,22 +1739,22 @@ func main:
 end
 ```
 
-### Collections (heap-allocated: call `.free()`, idiom `defer x.free()`)
+### Collections (heap-allocated: call `.Free()`, idiom `defer x.Free()`)
 
 - **`Vector<T>`** (built-in; also `import collections`): `push pop get(i) ref(i) set(i,x) len is_empty first last insert remove_at reserve clear iter copy free`; index via `v[i]` (read) / `v[i] = x` (write); free functions
   `contains index_of last_index_of count_of slice clone reverse swap extend`.
-- **`HashMap<K,V>`**: `put(k,v) get(k) get_or(k, def) has(k) remove(k) size is_empty iter copy free`; iterate with `each k, v in m:`. `get` of a
+- **`HashMap<K,V>`**: `put(k,v) get(k) GetOr(k, def) has(k) remove(k) size is_empty iter copy free`; iterate with `each k, v in m:`. `get` of a
   missing key returns the zero value (a **null** `str` that crashes when
-  used), so test `has` or use `get_or`. Iteration is in hash order, which
+  used), so test `has` or use `GetOr`. Iteration is in hash order, which
   changes as the map grows; sort the keys when order shows. `get` returns a
   copy of a struct value: change it and `put` it back.
 - **`Set<T>`** (`add has remove size`), **`Stack<T>`** (`push pop peek size is_empty`), **`Queue<T>`** (`enqueue dequeue peek size`),
-  **`Deque<T>`** (`push_front push_back pop_front pop_back front_val back_val`),
+  **`Deque<T>`** (`PushFront PushBack PopFront PopBack FrontVal BackVal`),
   **`PriorityQueue<T>`** (`push pop peek`, a **min**-heap on `<`),
   **`LinkedList<T>`**, **`Counter<K>`** (`add add_n count distinct`),
-  **`OrderedMap`** (str to str in insertion order: `set get get_or has remove key_at val_at len`), **`Pair`**, **`CircularList`**.
-- Pitfalls: `b := a` shares the elements (`b.set(0, x)` changes `a`, a push on
-  one can move the other's memory); copy with `v.copy()`. `pop peek dequeue first last` and an index past the end stop the program on an empty
+  **`OrderedMap`** (str to str in insertion order: `set get GetOr has remove key_at val_at len`), **`Pair`**, **`CircularList`**.
+- Pitfalls: `b := a` shares the elements (`b.Set(0, x)` changes `a`, a push on
+  one can move the other's memory); copy with `v.Copy()`. `pop peek dequeue first last` and an index past the end stop the program on an empty
   structure (a `--release` build reads garbage instead).
 - **`sort`**: `Sort SortDesc SortBy StableSortBy Sorted SortedBy IsSorted SortIndex BinarySearch LowerBound UpperBound Min Max Reverse Swap` + named
   algorithms (`QuickSort MergeSort HeapSort IntroSort …`). Comparators:
@@ -1439,10 +1764,10 @@ end
   wrongly without error; `Min`/`Max` of an empty vector stop the program.
   Strings sort by code point, which is wrong for Persian (`پ چ ژ ک گ` after
   `و`).
-- **`option`**: `Some None IsSome IsNone Unwrap UnwrapOr Expect`, fields
-  `.present .value`. Never read `.value` unchecked: on an empty
-  `Option<str>` it is a null pointer and printing it segfaults. No `match`
-  and no `?` on an Option.
+- **`core`'s `Option<T>`**: `Some None IsSome IsNone Unwrap UnwrapOr Expect`, fields
+  `.present .value` (and the methods under `T?` above). Never read `.value`
+  unchecked: on an empty `Option<str>` it is a null pointer and printing it
+  segfaults. No `match` and no `?` on an Option.
 - **`dependency`**: dependency injection, google/wire style. Providers are keyed by a
   name you choose (no runtime type identity): `New()`,
   `Provide(c, "Service", "Repo", Service {}, (cx: dependency.Container): ... end)` (the
@@ -1450,9 +1775,12 @@ end
   `Bind(c, "Store", "MemStore")`, `OnClose(c, name, T {}, (v: T): ... end)`,
   `Build(c)` (returns "" or a missing/duplicate/cycle message), `Get(c, name, out)`
   (lazy singleton), `Built Count Error`, `Close` (cleanups in reverse build order).
-- **`result`**: `Result<T, E>` (`Ok`/`Err`) with `IsOk IsErr UnwrapOr Expect`
-  and postfix `?` (error types must match). There is no `Unwrap`, `map` or
-  `and_then`; `Expect` does not print the error.
+- **Error returns**: there is no stdlib `Result`. Prefer `throw`/`try`/`catch`
+  (see the throw section above); for an explicit `Ok`/`Err` value, declare
+  your own `enum Result<T, E>: Ok(value: T), Err(error: E) end` - postfix `?`
+  works on any such enum (error types must match). For "one of several
+  shapes" that are not an error/success pair, prefer an `or` type instead
+  of a hand-rolled enum.
 
 ### Data formats
 
@@ -1461,7 +1789,7 @@ end
   `Object(members) Array(items)`
   `Member/MemberInt/MemberBool/MemberFloat/MemberRaw Str`. Typed codecs the
   compiler derives per type:
-  `Marshal(v) MarshalIndent Unmarshal(text, out) UnmarshalLenient` (both `throws`),
+  `Marshal(v) MarshalIndent Unmarshal(text, out) UnmarshalLenient` (both `throw`),
   with `@json "wire"` to rename a field, `@json "-"` to drop it, and
   `@json "" "omitempty"/"optional"/"string"` for the rest. A Persian file
   spells the marker `@جیسون` and an English file `@json`; the other spelling is
@@ -1473,7 +1801,7 @@ end
   `@doc "..."` marker on a struct, enum or field becomes its `description`
   (one `@doc` per definition); `SchemaEnvelope`/`SchemaMerge` give the parts.
   Also `GetPath(text, "a.b.0.c")`, `Items Unquote`, and the dynamic tree
-  `Decode(text): value.Value throws` / `Encode(v, opts)` / `EncodeDefault`.
+  `Decode(text): value.Value throw` / `Encode(v, opts)` / `EncodeDefault`.
   Pitfalls: **`GetInt` returns a 32-bit `int` and clamps** (3000000000 reads
   as 2147483647): read IDs and timestamps by `Unmarshal` into an `i64`.
   `Get GetInt Has` see only the top level (`GetPath` for nested). `Unmarshal`
@@ -1492,12 +1820,12 @@ end
     `WellFormed` first). Ignores namespaces and mixed-content order: fine
     for a config file.
   - **Full `Document`** (an arena of `int` node handles, strict parsing with
-    line/column errors, namespaces, bounded entity expansion): `Parse(text) ParseWith(text, opts)` (both `throws`), `WellFormed(text): bool`, `ParseOptions`
+    line/column errors, namespaces, bounded entity expansion): `Parse(text) ParseWith(text, opts)` (both `throw`), `WellFormed(text): bool`, `ParseOptions`
     (`preserve_whitespace keep_comments namespaces expand_entities max_depth`; whitespace-only text is dropped by default). Read `Root Kind Name LocalName NamespaceURI Parent ChildCount ChildAt Elements ElementsNamed FirstElementNamed Descendants NextSibling AttributeValue AttributeValueNS Text Line Column`; edit `NewDocument CreateElement CreateText Append InsertBefore RemoveChild SetAttribute SetText`; write
     `Write WriteIndent WriteNode Canonical`. `Free(d)`, `FreeList(list)`.
   - **XPath 1.0**: `Select(d, context, expr): NodeList` (context `-1` =
     document) `SelectFirst SelectString SelectNumber SelectBoolean Evaluate`,
-    all `throws` on a bad expression (context `xpath`, column inside it);
+    all `throw` on a bad expression (context `xpath`, column inside it);
     all axes and the core function library, no variables, no namespace axis.
     Name tests match the name as written, prefix included: use
     `local-name()`/`namespace-uri()` when the prefix may vary. Attributes
@@ -1509,16 +1837,16 @@ end
   `*a`, `<<:`; an anchored map silently drops the rest of the document);
   `yes`/`no`/`on`/`off` are strings; `GetInt` is 32-bit and wraps; every path
   call reparses, so `Decode` once for many reads.
-- **`csv`** (`import encoding.csv`): `ReadLine(str): Vector<str> throws`,
-  `WriteLine(Vector<str>): str`, `ReadAll ToValue` (`throws`) `WriteAll FreeTable FromValue`, and the
+- **`csv`** (`import encoding.csv`): `ReadLine(str): Vector<str> throw`,
+  `WriteLine(Vector<str>): str`, `ReadAll ToValue` (`throw`) `WriteAll FreeTable FromValue`, and the
   `ReadLineWith ReadAllWith WriteLineWith WriteAllWith ToValueWith FromValueWith` forms taking
   `CSVOptions { header separator keep_blank }` (`separator = ";"` or `"\t"`). RFC 4180: quoted
-  fields may hold line breaks. Broken input throws `Syntax` with line/column and a code:
+  fields may hold line breaks. Broken input throw `Syntax` with line/column and a code:
   `csv.unterminated_quote`, `csv.text_after_quote` (`"Pen" ,blue`), `csv.bare_quote` (`5'11"`),
   `csv.multiple_rows` (`ReadLine` got two rows), `csv.duplicate_header` (`ToValue`). Empty lines
   are skipped unless `keep_blank`; spaces are kept; writers never fail.
-- **`toml`** (`import encoding.toml`): `Decode(text): value.Value throws`,
-  `Valid`, `Encode(v): str throws`. `Decode` is strict: duplicate keys and
+- **`toml`** (`import encoding.toml`): `Decode(text): value.Value throw`,
+  `Valid`, `Encode(v): str throw`. `Decode` is strict: duplicate keys and
   tables, bare words (`mode = fast`), bad escapes and numbers and text after a
   value all throw with the line and column. Triple quoted strings throw
   `Unsupported` and dates stay strings; `Encode` throws `Unsupported` for a
@@ -1536,7 +1864,7 @@ end
   `TranscodeStrict` throws, **`msgpack`**
   `Marshal Unmarshal UnmarshalBytes` (the two readers throw; no bin/ext types, string map keys
   only, trailing bytes ignored), **`binary`** `WriteU32BE ReadI64LE ...`
-  (every `Read*` `throws` `UnexpectedEnd`, code `binary.unexpected_end`, with the
+  (every `Read*` `throw` `UnexpectedEnd`, code `binary.unexpected_end`, with the
   offset, and leaves the reader in place; `ReadU32*` comes back in a
   signed `int`, so widen with `(v as i64) & 4294967295`; writers truncate
   silently), **`protobuf`** (`.proto` parser, wire helpers `WriteVarint ReadVarint WriteTag ReadTag SkipField ZigZag*` and Salam code generation;
@@ -1554,9 +1882,10 @@ end
   `Decode`/`DecodeWith` (throw on a bad escape) to a `QueryMap` with
   `Set Add Remove Retain Encode`; missing and empty look the same to `Get`. **`envfile`** (`import encoding.envfile`): `Parse ParseStrict ParseRaw Get GetOr Set Format Expand RefNames`; `Parse` drops bad lines silently (use `ParseStrict`, which throws with the line and column),
   and `${NAME}` only sees lines above it.
+- **`slug`** (`import encoding.slug`): `Make(text)` and `MakeWith(text, opts)` turn a title in any language into a URL slug (Persian, Arabic, Cyrillic, Greek, Latin accents, Hebrew, Hindi, Thai, kana and Hangul are transliterated by tables; emoji dropped; `&` `%` `@` spelled as words). `Transliterate(text, lang)`, `DetectScript`, `Unique(slug, exists)` and `Numbered`, `IsSlug` and `IsSlugWith`. `Options` has `separator lowercase max_length lang keep_unicode keep_han trim collapse allow symbols identifier fallback` plus `AddStopWords` and `AddReplacement` (free with `FreeOptions`); presets `DefaultOptions URL Filename Snake Identifier Unicode`. Pure and thread-safe; every returned `str` is the caller's. `max_length` cuts between words; Persian short vowels are not guessed.
 - **`encoding`**: `Base64Encode Base64EncodeBytes Base64Decode Base64DecodeBytes HexEncode HexDecode URLEncode URLDecode`. The four decoders
   throw: `Base64Decode(s): str` reads both alphabets (`+/` and `-_`),
-  optional padding and whitespace, and throws `Syntax` (bad character, data
+  optional padding and whitespace, and throw `Syntax` (bad character, data
   after `=`, too much `=`) or `UnexpectedEnd` (one char into a group,
   missing `=`); `Base64DecodeBytes(s, out, cap): int` also throws
   `OutOfRange` when `cap` is too small; `HexDecode` throws on an odd length
@@ -1583,23 +1912,23 @@ end
   Big zips: `ZipOpenFile(path)` reads only the central directory; `ZipFileEntries`, `ZipFileExtractTo(zf, name, dest, cap)` and `ZipFileExtractAll(zf, dir, cap)` stream to disk in 64 KiB pieces with 64 bit offsets (zip64), memory stays small; `cap` is a byte limit (0 none), `ZIP_TOO_BIG` only past it; `ZipFileClose`. `ZipFileSetPassword(zf, pw)` unlocks encrypted entries (old ZIP encryption, WinZip AES-128/192/256; `ZIP_BAD_PASSWORD`, `ZIP_ENCRYPTED` without one); stored, DEFLATE, DEFLATE64 and LZMA entries stream, bzip2 and zstd unpack in memory.
   Split zips: `ZipOpenFile` takes any piece (`a.zip`, `a.z01`, `a.zip.001`), finds the rest next to it and reads them in place as one file (disk numbers and zip64 end records included); `ZipCreateFileSplit(files, out, part_size, ZipSplitDisk | ZipSplitByte)` writes `.z01 ... .zip` or `.zip.001 ...` (part size 65536 to under 4 GiB; the whole archive is written to a temp file first).
   Big tars: `TarFileOpen(path)`, `TarFileNext(tf, e)` (64 bit sizes and offsets, `FreeEntry`), `TarFileExtractTo(tf, e, dest, cap)`, `TarFileExtractAll(path, dir, cap)`, `TarGzFileExtractAll`, `GzipDecompressFileCap(in, out, cap)` stream in 64 KiB pieces; `TAR_*` status, `TAR_TOO_BIG` only past your `cap`.
-  Compressed tars stream: `TarGzFileExtractAll(path, dir, cap)`, `TarBz2FileExtractAll`, `TarCompressedFileExtractAll(path, format, dir, cap)` and `TarCompressedFileEntries(path, format, status)` (`FormatTarGz`, `FormatTarBz2`) inflate in pieces straight into the tar reader, no temp tar; `compress.Bzip2FileToSink(fp, off, len, sink)` decodes bzip2 block by block; bzip2 entries in `ZipFileExtractTo` use it.
-  Big RARs: `RarFileOpen(path)` (or `RarFileOpenWith(path, password)`, `RarFileOpenVolumes(first, password)` for `.part1.rar`/`.r00` sets) reads RAR 5 headers only (older formats load whole, under 2 GB); `RarFileEntries`, `RarFileExtractTo(rf, name, dest, cap, memcap)`, `RarFileExtractAll(rf, dir, cap, memcap)` unpack to disk in pieces with CRC check (solid, filters, encrypted data and names, files split across volumes, modes, mtimes, safe symlinks); RAR 5 memory = one block of packed data plus the window, no packed or unpacked size limit; RAR 1.5 to 4.x stream the output too (VM filters, PPMd, passwords, volumes) with the entry's packed data in memory (under 256 MiB, archive or volume under 2 GB, encrypted names load whole); `RAR_TOO_BIG` only past `cap`, `RAR_WINDOW_TOO_BIG` only when the data points back past the window (`memcap` or 1 GiB; a 6 GiB-dictionary RAR 7 archive with near matches unpacks); `RarFileClose`.
+  Compressed tars stream: `TarGzFileExtractAll(path, dir, cap)`, `TarBz2FileExtractAll`, `TarCompressedFileExtractAll(path, format, dir, cap)` and `TarCompressedFileEntries(path, format, status)` (`FormatTarGz`, `FormatTarBz2`) inflate in pieces straight into the tar reader, no temp tar; `TarXzFileExtractAll` and `TarZstdFileExtractAll` do the same for `.tar.xz` and `.tar.zst` (`FormatTarXz`, `FormatTarZstd`); `compress.Bzip2FileToSink(fp, off, len, sink)` decodes bzip2 block by block and `compress.XzFileToSink(fp, off, len, sink, memcap)` xz block by block from the index (Delta/BCJ filters fall back to memory); `compress.ZstdFileToSink(fp, off, len, sink, memcap)` decodes zstd with a sliding window (memory is the frame window); `XzDecompressFileCap`, `ZstdDecompressFileCap` stream too and ZIP zstd entries use it; bzip2 entries in `ZipFileExtractTo` use it.
+  Big RARs: `RarFileOpen(path)` (or `RarFileOpenWith(path, password)`, `RarFileOpenVolumes(first, password)` for `.part1.rar`/`.r00` sets) reads RAR 5 headers only (older formats load whole, under 2 GB); `RarFileEntries`, `RarFileExtractTo(rf, name, dest, cap, memcap)`, `RarFileExtractAll(rf, dir, cap, memcap)` unpack to disk in pieces with CRC check (solid, filters, encrypted data and names, files split across volumes, modes, mtimes, safe symlinks); RAR 5 memory = one block of packed data plus the window, no packed or unpacked size limit; RAR 1.5 to 4.x stream both ways (VM filters, PPMd, passwords, encrypted names, volumes, 64 bit sizes; an entry or volume over 4 GiB works in a few MiB) except the RAR 1.5/2.0 ciphers, which hold the entry's packed data in memory (under 256 MiB); `RAR_TOO_BIG` only past `cap`, `RAR_WINDOW_TOO_BIG` only when the data points back past the window (`memcap` or 1 GiB; a 6 GiB-dictionary RAR 7 archive with near matches unpacks); `RarFileClose`.
   Over a size limit is not corruption: `compress.GzipDecompressWhy/Bzip2DecompressWhy/XzDecompressWhy/LzmaDecompressWhy(p, n, max, why)` set `why` to `DecodeOk`, `DecodeCorrupt` or `DecodeTooBig`; `XzDecompressFileCap/LzmaDecompressFileCap/Bzip2DecompressFileCap(in, out, cap)` return an `ARCHIVE_*` status (`ARCHIVE_TOO_BIG` past `cap`); `Open` reports `ARCHIVE_TOO_BIG` for a gz/bz2/xz/zst over `max_total`. `ZipStatusText`, `RarStatusText`, `SevenZipStatusText`, `TarStatusText` use the `ArchiveStatusText` wording.
   7z: `SevenZipCreate(files)`/`SevenZipCreateFile` write stored archives from `SevenZipFileInput` (`MakeSevenZipFileInput`; modes, mtimes, symlinks). Reading: `IsSevenZip`, `SevenZipList`, `SevenZipExtractByName`, `SevenZipExtractAll`, and `SevenZipOpen(p, n, password)` (also finds a self-extracting prefix) or `SevenZipOpenVolumes(vols, password)` for `.7z.001` sets (`SevenZipReadVolumes`, `SevenZipClose`) with `SevenZipEntries`/`SevenZipRead`/`SevenZipReadAll` (restores modes, mtimes, symlinks) (LZMA, LZMA2, PPMd, BZip2, Deflate, Deflate64, BCJ2, branch/swap/delta filters, AES; `SEVENZIP_*` status, CRC checked).
-  Big 7z files: `SevenZipOpenFile(path, password)` keeps only the header in memory; `SevenZipFileEntries`, `SevenZipFileExtractTo(sf, name, dest, cap, memcap)` and `SevenZipFileExtractAll(sf, dir, cap, memcap)` stream LZMA/LZMA2/DEFLATE/DEFLATE64/copy/delta/swap through a dictionary sized window straight to disk (entries past 2 GiB work, solid blocks are decoded once); `cap` is a byte limit per entry and `memcap` limits decoder memory, 0 for none; BCJ/BCJ2/PPMd/bzip2/AES still unpack in memory (1 GiB per coder); `SevenZipFileClose`. Lower level: `compress.LzmaFileToSink` / `Lzma2FileToSink` with `compress.SinkCallback`. Pass `name.7z.001` and the following volumes are read in place as one file (`compress.MultiOpenRead`), never joined in memory.
+  Big 7z files: `SevenZipOpenFile(path, password)` keeps only the header in memory; `SevenZipFileEntries`, `SevenZipFileExtractTo(sf, name, dest, cap, memcap)` and `SevenZipFileExtractAll(sf, dir, cap, memcap)` stream every method straight to disk: LZMA/LZMA2/DEFLATE/DEFLATE64/bzip2/PPMd/copy through a window or block, delta/swap/the branch filters (BCJ, ARM, ARM64, RISC-V...) and BCJ2 as stages, AES-256 as a reader in front of the next coder (AES then LZMA2 then BCJ chains work, encrypted headers too), so entries past 2 GiB work and memory is the window, one bzip2 block or the PPMd model; solid blocks are decoded once; `cap` is a byte limit per entry and `memcap` limits decoder memory (`SEVENZIP_TOO_BIG` past either), 0 for none; `SevenZipFileClose`. Lower level: `compress.LzmaFileToSink` / `Lzma2FileToSink` / `Bzip2FileToSink` with `compress.SinkCallback`, `compress.BcjStep` (a branch filter step with state), and `compress.CallbackOpenRead` (a file handle backed by a read function, which the file decoders accept). Pass `name.7z.001` and the following volumes are read in place as one file (`compress.MultiOpenRead`), never joined in memory.
   `OpenFile(path, password)` keeps ZIP, tar, tar.gz, 7z and RAR 5 on disk (`arc.disk != 0`, `arc.data` is null): `List`, `Read`, `Extract`, `ExtractAll`, `ListFile` and `ExtractFile` then go through the `*File` readers in pieces, so any size works; other formats are read whole as before.
 - **`excel`**: xlsx, ods and csv workbooks: `Open Save New NewWorkbook NewSheet` with sheet methods `set_string set_number get_cell get_string row_count ...`, `CellRef ParseCellRef SheetToJSON SheetToCSV`. No `.xls`
   (`IsXLS` detects it); the format comes from the file extension; formulas
   are not evaluated; rows and columns count from 0.
 - **`regex`**: `Compile Match Find Replace ReplaceAll` (`Regex` handle) and
   one-shot `MatchStr FindStr ReplaceStr ReplaceAllStr`. `Compile` and every
-  `...Str` function `throws` `Syntax` (code `regex.invalid`, `offset` where the
+  `...Str` function `throw` `Syntax` (code `regex.invalid`, `offset` where the
   pattern breaks); functions taking a `Regex` cannot fail. Captures: `FindMatch`
   returns a `MatchResult` value (`.ok .start .stop .count`) to read with
   `Group GroupStart GroupEnd GroupOk GroupByName GroupIndex GroupCount`, plus
   `FindSubmatch FindAll FindAllN FindAllMatches Split SplitN` (all
-  `Vector`-returning, so `defer v.free()`) and `$1`/`${name}` rewriting with
+  `Vector`-returning, so `defer v.Free()`) and `$1`/`${name}` rewriting with
   `Expand ReplaceExpand ReplaceAllExpand`; `IsValid` checks a pattern. Syntax:
   `. [] \d \w \s \D \W \S ^ $ | (…) (?:…) (?<name>…) (?P<name>…) * + ? {n,m}`
   and the lazy `*? +? ?? {n,m}?`. **No `\b`** (it means `b`), **no `(?i)`**,
@@ -1631,10 +1960,10 @@ end
   `FromUTCParts` rolls over (30 February is 1 March) while the parsers
   throw on impossible days. `Sleep` takes milliseconds.
   - **`Duration`** (nanoseconds, so it cannot be read in the wrong unit):
-    `Nanoseconds Microseconds Milliseconds Seconds Minutes Hours Days SecondsF ZeroDuration`, methods `nanos millis secs seconds minutes hours days add sub mul div ratio neg abs truncate round cmp less equals is_zero`; `FormatDuration` ("1h30m0s") and `ParseDuration(s): Duration throws`/
+    `Nanoseconds Microseconds Milliseconds Seconds Minutes Hours Days SecondsF ZeroDuration`, methods `nanos millis secs seconds minutes hours days add sub mul div ratio neg abs truncate round cmp less equals is_zero`; `FormatDuration` ("1h30m0s") and `ParseDuration(s): Duration throw`/
     `ParseDurationOr(s, fallback)`; `SleepFor SinceDuration DurationBetween AddDuration`.
   - **Parsing**: `ParseISO ParseISOIn ParseHTTPDate ParseFormat(pattern, s)` (strftime `%Y %m %d %H %M %S %f %b %a %z %Z`)
-    return the `i64` epoch and `throws` (`Syntax`, `UnexpectedEnd`, or `OutOfRange`
+    return the `i64` epoch and `throw` (`Syntax`, `UnexpectedEnd`, or `OutOfRange`
     for month 13 / hour 25 / 30 February, with `offset` and a `time.*` code;
     a bad layout is `InvalidArgument`); `ParseISONanos` keeps the fraction
     (nanoseconds since the epoch); `ParseISOOr(s, fallback)` never throws. An unzoned string is
@@ -1847,7 +2176,7 @@ SubscribeReplier` with `NextMsg(nc, sub, ms)`, `Unsubscribe AutoUnsubscribe`,
     `Verify VerifyHS256 IsValid DefaultOptions OptionsFor`; `Decode` (parses,
     verifies **nothing**); claim readers `Str Int Bool Raw Has ListHas HasScope HasAudience SecondsRemaining`; `IsSupportedAlg`.
     `Decode Verify VerifyHS256 Sign* SignJSON Issue IssueFor IssuePair Check B64UrlDecode`
-    are `throws` (`IsValid` is the bool form): the `Error` carries a `jwt.*`
+    are `throw` (`IsValid` is the bool form): the `Error` carries a `jwt.*`
     `code` (`malformed bad_base64 bad_json` are `Syntax`;
     `bad_alg bad_typ crit` are `Unsupported`; `empty_secret` is `InvalidArgument`;
     `alg_mismatch bad_signature expired not_yet_valid issued_in_future bad_claim`
@@ -1921,8 +2250,8 @@ Each driver keeps its own full surface, and `Conn(d)` boxes one as a
   `LibraryInit()` once from `main` before any thread starts, and `ThreadInit()`
   from each thread before its first query - `tests/en/apps/*api/_store.salam`
   is the worked example.
-- **`db.sql`** (read and check SQL without a database, the sqlc idea with your own DDL as the schema): `DialectOf DialectNamed` give a `Dialect` for `SQLITE MYSQL MARIADB POSTGRES`; `Lint(sql, d)` parses one statement or a whole `;` separated script and returns a `Report` of `Diag` values (`code message help line col offset length`, rendered by `ReportText`/`DiagText`); `ParamCount`/`Placeholders` count and list the placeholders. With a schema: `NewCatalog(d)` then `Apply(cat, ddl)` reads `CREATE TABLE`, `ALTER TABLE`, `DROP` and `CREATE VIEW` into a `Catalog` (so the migrations are the schema), `TableCount TableName HasTable ColumnCount ColumnAt HasColumn` look around it, and `Check(sql, cat)` resolves names: unknown table or column with the nearest real name offered, ambiguous column, INSERT arity, a NOT NULL column with no default left out, a write with no WHERE. `Analyze(sql, cat)` adds what the query takes and returns - `Param { marker ordinal table column kind not_null }` and `ResultCol { name table kind nullable }`, with outer joins making a whole side nullable - and `SalamType(kind, not_null)` names the Salam type to read it into (`option.Option<T>` when it can be null). Codes: `SQL0xx` lexical, `SQL1xx` syntax, `SQL2xx` a dialect rule (`?` in postgres, `AUTO_INCREMENT` in sqlite, `ILIKE` outside postgres, `::` outside postgres, `LIMIT a, b` in postgres, `ON DUPLICATE KEY` outside mysql, `TRUNCATE`/`PRAGMA` in the wrong engine), `SQL3xx` the schema. Messages are English in both language modes; match on `code`. Free with `FreeReport`, `FreeCatalog`, `FreeAnalysis`. Putting values in: the three drivers do not all prepare and bind (only `db.sqlite` has `Prepare`/`Bind*`), so `NewArgs` + `AddInt AddFloat AddText AddBool AddNull` + `Fill(query, args, d, err)` writes the values into the SQL properly - the query is lexed first, so a `?` inside a string literal is left alone, the count has to match (`SQL400`), quotes are doubled, backslashes are doubled on MySQL, and a boolean is `TRUE`/`FALSE` on postgres and `1`/`0` elsewhere. It is substitution, not a prepared statement; `ArgCount` and `FreeArgs` round it out. Code generation, the sqlc half: annotate a `.sql` file with `-- name: GetUser :one` (`:one :many :exec :execrows`), then `ParseQueries(src, err)` and `Generate(pkg, queries, cat, err)` write a row struct and a typed function per query - parameters named and typed from the column each placeholder binds against, nullable columns as `option.Option<T>` read through `IsNull`, every query analysed against the catalog first so a typo stops generation with the query's name. One `dyn db.Connection` signature serves all three engines. The command is `salam sql generate queries --schema=db --output=gen/store.salam --package=store`. The `salam sql check` command runs the same checks over `.sql` files and over every SQL string literal in `.salam` files (`--schema=` a file or a directory; without `--dialect=` each file is read with the engine it imports); a literal assembled from pieces (glued with `+` or `.concat`, or one that simply stops mid-statement) is a fragment, so it is counted in the summary and skipped instead of reported.
-- **The whole library is in `std/`** and ships with Salam, so no `salam add` is needed for any of it: `db.sqlite db.postgres db.mysql db.redis db.meilisearch db.elasticsearch db.typesense db.opensearch`, `audio` and every `audio.*`, `ai.tensor ai.autograd ai.nn ai.optim ai.ml ai.gguf ai.llm ai.onnx ai.image data npy`, `net.http.swagger net.http.middleware net.http.session net.http.validate net.http2 net.websocket net.socketio net.email net.proxy`, `grpc rpc graphql ftp ssh aws google webpush telegram.bot`, `gui.webview ai.opencv excel`. `salam add` is only for packages from GitHub and other hosts. Their API notes below still apply.
+- **`db.sql`** (read and check SQL without a database, the sqlc idea with your own DDL as the schema): `DialectOf DialectNamed` give a `Dialect` for `SQLITE MYSQL MARIADB POSTGRES`; `Lint(sql, d)` parses one statement or a whole `;` separated script and returns a `Report` of `Diag` values (`code message help line col offset length`, rendered by `ReportText`/`DiagText`); `ParamCount`/`Placeholders` count and list the placeholders. With a schema: `NewCatalog(d)` then `Apply(cat, ddl)` reads `CREATE TABLE`, `ALTER TABLE`, `DROP` and `CREATE VIEW` into a `Catalog` (so the migrations are the schema), `TableCount TableName HasTable ColumnCount ColumnAt HasColumn` look around it, and `Check(sql, cat)` resolves names: unknown table or column with the nearest real name offered, ambiguous column, INSERT arity, a NOT NULL column with no default left out, a write with no WHERE. `Analyze(sql, cat)` adds what the query takes and returns - `Param { marker ordinal table column kind not_null }` and `ResultCol { name table kind nullable }`, with outer joins making a whole side nullable - and `SalamType(kind, not_null)` names the Salam type to read it into (`T?` when it can be null). Codes: `SQL0xx` lexical, `SQL1xx` syntax, `SQL2xx` a dialect rule (`?` in postgres, `AUTO_INCREMENT` in sqlite, `ILIKE` outside postgres, `::` outside postgres, `LIMIT a, b` in postgres, `ON DUPLICATE KEY` outside mysql, `TRUNCATE`/`PRAGMA` in the wrong engine), `SQL3xx` the schema. Messages are English in both language modes; match on `code`. Free with `FreeReport`, `FreeCatalog`, `FreeAnalysis`. Putting values in: the three drivers do not all prepare and bind (only `db.sqlite` has `Prepare`/`Bind*`), so `NewArgs` + `AddInt AddFloat AddText AddBool AddNull` + `Fill(query, args, d, err)` writes the values into the SQL properly - the query is lexed first, so a `?` inside a string literal is left alone, the count has to match (`SQL400`), quotes are doubled, backslashes are doubled on MySQL, and a boolean is `TRUE`/`FALSE` on postgres and `1`/`0` elsewhere. It is substitution, not a prepared statement; `ArgCount` and `FreeArgs` round it out. Code generation, the sqlc half: annotate a `.sql` file with `-- name: GetUser :one` (`:one :many :exec :execrows`), then `ParseQueries(src, err)` and `Generate(pkg, queries, cat, err)` write a row struct and a typed function per query - parameters named and typed from the column each placeholder binds against, nullable columns as `T?` read through `IsNull`, every query analysed against the catalog first so a typo stops generation with the query's name. One `dyn db.Connection` signature serves all three engines. The command is `salam sql generate queries --schema=db --output=gen/store.salam --package=store`. The `salam sql check` command runs the same checks over `.sql` files and over every SQL string literal in `.salam` files (`--schema=` a file or a directory; without `--dialect=` each file is read with the engine it imports); a literal assembled from pieces (glued with `+` or `.concat`, or one that simply stops mid-statement) is a fragment, so it is counted in the summary and skipped instead of reported.
+- **The whole library is in `std/`** and ships with Salam, so no `salam add` is needed for any of it: `db.sqlite db.postgres db.mysql db.redis db.meilisearch db.elasticsearch db.typesense db.opensearch`, `audio` and every `audio.*`, `ai.tensor ai.autograd ai.nn ai.optim ai.ml ai.gguf ai.llm ai.onnx image data npy`, `net.http.swagger net.http.middleware net.http.session net.http.validate net.http2 net.websocket net.socketio net.email net.proxy`, `grpc rpc graphql ftp ssh aws google webpush telegram.bot`, `gui.webview opencv excel`. `salam add` is only for packages from GitHub and other hosts. Their API notes below still apply.
 - **`db.redis`** (RESP over TCP): `Connect Ok Error Close Ping Auth Select Set SetEx Get Exists Del Expire TTL Incr IncrBy Decr Append Keys HSet HGet HDel HExists HGetAll LPush RPush LPop RPop LLen LRange SAdd SRem SIsMember SMembers Publish`, anything else via `Command` and `Reply*`. Failures come
   back as empty values (`""`, 0, false); `Command` shows the server's
   `REPLY_ERROR` text. A plain `Set` removes a key's TTL; `Auth` sends only
@@ -1974,16 +2303,16 @@ naive port into compile errors (each corresponds to a case in
    callback). Only mark something `mut` if you actually reassign it.
 3. **Reassignment requires `mut`.** `x := 1; x = 2` fails; use `mut x := 1`.
 4. **Heap collections must be freed.** `Vector/HashMap/Set/...` allocate; call
-   `.free()` (idiom: `defer v.free()` right after creation). Also free elements
+   `.Free()` (idiom: `defer v.Free()` right after creation). Also free elements
    when they own memory.
 5. **Integer `/` truncates** toward zero. **Bitwise operators (`& | ^ ~ << >>`)
-   are supported on integers** with C precedence and compound forms
+   are supported on integers** (above comparisons in precedence) with compound forms
    (`&= |= ^= <<= >>=`), but they require integer operands (a bitwise op on a
    float is a compile error).
 6. **Errors are thrown and caught explicitly.** A function that can fail is
-   declared `throws` and fails with `throw`; every call to it is marked `try`
-   (pass the error on, only inside a `throws` function) or sits in a
-   `try: ... catch e: ... end` block. An unmarked call is E139. The error is
+   declared `throw` and fails with `throw`; every call to it is marked `try`
+   (pass the error on, only inside a `throw` function) or sits in a
+   `try: ... catch e: ... end` block. An unmarked call is E155. The error is
    always the prelude type `Error`; nothing is unwound, `defer` runs, and
    panics (out-of-bounds index, `Unwrap` on None) are not caught.
 7. **Privacy.** Struct fields/methods and package symbols are private by default;
@@ -1996,7 +2325,7 @@ naive port into compile errors (each corresponds to a case in
    with the private functions, so it must come before the first `pub func`. A
    top-level `if` must be a **compile-time constant** condition (see §8).
    **No `if` branch may be empty** - not at top level, not in a function, and
-   not in an `else if`. Instead of `if X:` with an empty body followed by
+   not in an `else cond:` branch. Instead of `if X:` with an empty body followed by
    `else:`, negate the condition: `if not X:`.
 9. **`pure` functions are checked**: they may not write globals, call impure
    functions, mutate parameters, or `print`. Only mark a function `pure` if it is.
@@ -2031,30 +2360,30 @@ When the compiler complains, fix the code; do not try to suppress the check.
 
 General mapping that applies to all source languages:
 
-| Source concept               | Salam                                                                                       |
-| ---------------------------- | ------------------------------------------------------------------------------------------- |
-| class                        | `struct` with `pub` fields + methods (`this` receiver)                                      |
-| static method / constructor  | `static func` inside the struct, called as `Type.Name(...)`                                 |
-| interface / protocol / trait | `interface` + structural `pub` methods; add to existing types with `impl I on T`            |
-| inheritance / base class     | embed with `use Base` (fields + methods promoted); override by redefining                   |
-| subtype polymorphism         | `dyn Interface` (dynamic) or `<T: Interface>` (static)                                      |
-| generics / templates         | `<T>`, `struct Box<T>`, `func F<T>(…)`                                                      |
-| dict / map / object          | `HashMap<K,V>` (`put/get/has`)                                                              |
-| list / array / vector        | `Vector<T>` (`push/get(i)/set/len`) or fixed `T[n]`                                         |
-| set                          | `Set<T>`                                                                                    |
-| tuple / record               | small `struct`, or `Pair`, or `Variant` for sum types                                       |
-| string ops                   | `str.*` package + `+` concatenation + `len()`                                               |
-| exception / error            | `func f(): T throws`, `throw`, `try f()`, `try: ... catch e: ... end` (no finally: `defer`) |
-| null / nil / None            | `null` (pointers) or `Option.None()`                                                        |
-| lambda / closure             | `(x: int): ret expr end`; type `func (…) R`                                                 |
-| enum / union                 | `enum` (C-like, or members with data: `Circle(r: f64)`) or `Variant<…>`                     |
-| module / package / import    | `package name` + `import pkg` (only `pub` exported)                                         |
-| free function                | top-level `func`; a bare name is its address (`i64`), `&fn` is a `void*`                    |
-| `while`                      | **`until`** (no `while` keyword exists - same "loop while true" semantics)                  |
-| `switch` / `case`            | `switch`: bare labels, no `case`/`default`, C-style fallthrough (§2, §12.2)                 |
-| `for i in range(n)`          | `repeat n in i:`                                                                            |
-| `for x in xs`                | `each x in xs:`                                                                             |
-| destructor / cleanup         | `defer x.free()`                                                                            |
+| Source concept               | Salam                                                                                      |
+| ---------------------------- | ------------------------------------------------------------------------------------------ |
+| class                        | `struct` with `pub` fields + methods (`this` receiver)                                     |
+| static method / constructor  | `static func` inside the struct, called as `Type.Name(...)`                                |
+| interface / protocol / trait | `interface` + structural `pub` methods; add to existing types with `impl I on T`           |
+| inheritance / base class     | embed with `use Base` (fields + methods promoted); override by redefining                  |
+| subtype polymorphism         | `dyn Interface` (dynamic) or `<T: Interface>` (static)                                     |
+| generics / templates         | `<T>`, `struct Box<T>`, `func F<T>(…)`                                                     |
+| dict / map / object          | `HashMap<K,V>` (`put/get/has`)                                                             |
+| list / array / vector        | `Vector<T>` (`push/get(i)/set/len`) or fixed `T[n]`                                        |
+| set                          | `Set<T>`                                                                                   |
+| tuple / record               | small `struct`, or `Pair`, or `A or B` for sum types                                       |
+| string ops                   | `str.*` package + `+` concatenation + `len()`                                              |
+| exception / error            | `func f(): T throw`, `throw`, `try f()`, `try: ... catch e: ... end` (no finally: `defer`) |
+| null / nil / None            | `null` (pointers) or `core.None()`                                                         |
+| lambda / closure             | `(x: int): ret expr end`; type `func (…) R`                                                |
+| enum / union                 | `enum` (C-like, or members with data: `Circle(r: f64)`) or `A or B or …`                   |
+| module / package / import    | `package name` + `import pkg` (only `pub` exported)                                        |
+| free function                | top-level `func`; a bare name is its address (`i64`), `&fn` is a `void*`                   |
+| `while`                      | **`until`** (no `while` keyword exists - same "loop while true" semantics)                 |
+| `switch` / `case`            | `switch`: bare labels, no `case`/`default`, explicit `fallthrough` (§2, §12.2)             |
+| `for i in range(n)`          | `repeat n in i:`                                                                           |
+| `for x in xs`                | `each x in xs:`                                                                            |
+| destructor / cleanup         | `defer x.Free()`                                                                           |
 
 ### From PHP
 
@@ -2062,7 +2391,7 @@ General mapping that applies to all source languages:
   **`HashMap<K,V>`** (assoc arrays); choose per use.
 - `class`/`interface`/`trait` → `struct`/`interface`/`impl`. Visibility
   `public`→`pub`; everything else is private by default.
-- String interpolation `"$a-$b"` → `a + "-" + b` or `fmt.Sprintf`.
+- String interpolation `"$a-$b"` → `"${{a}}-${{b}}"`, or `a + "-" + b`, or `fmt.Sprintf`.
 - `echo` → `print`/`println`. Superglobals (`$_GET`, `$_POST`) → the
   `net.http` package's `Query`/`Form`/`Body`.
 - Exceptions → return `bool`/`Option`; dynamic typing → pick concrete types or
@@ -2102,7 +2431,7 @@ General mapping that applies to all source languages:
   or `T[]` slices; `map`→`HashMap`.
 - **Rust**: `struct`→`struct`, `enum` with data→`enum` with data (`Circle(r: f64)`); `trait`→`interface`+
   `impl … on …`; `Option`/`Result`→`Option`/`bool`; generics + bounds
-  `<T: Trait>`→`<T: Interface>`; ownership/`Drop`→manual `defer x.free()`
+  `<T: Trait>`→`<T: Interface>`; ownership/`Drop`→manual `defer x.Free()`
   (Salam does not borrow-check). Pattern `match` maps to Salam `match`.
 
 ---
@@ -2185,9 +2514,15 @@ sync.Lock(lock)  /* critical section */  sync.Unlock(lock)
 sync.Wait(wg)  sync.Destroy(lock)  sync.DestroyWaitGroup(wg)
 ```
 
-`go work(x)` (Persian `برو کار(x)`, needs `import pool`) runs the call as a
+`go work(x)` (Persian `برو کار(x)`; each spelling works only in a file of its own language, as do `spawn`, `use`, `operator` and `throws`; the main file imports `pool` by itself,
+other packages and included files still need `import pool`) runs the call as a
 task on a shared bounded pool; arguments are evaluated when `go` runs;
-`pool.GoWait()` waits. Prefer it to `spawn` for many small jobs. `go` is a
+`pool.GoWait()` waits. `pool.StartTask(p, 0, (): ret 42 end)` runs a task
+that returns any type `T` (the second argument is a sample value that fixes
+`T`, as in `dependency.Provide`) and gives a `Task<T>`; `pool.AwaitTask(t)`
+waits and returns the value, `pool.TaskDone(t)` polls, `pool.DiscardTask(t)`
+frees it. It has no error channel: return the status in `T`. Prefer `go` to
+`spawn` for many small jobs. `go` is a
 contextual keyword, so a variable named `go` still works. For results and
 limits see `pool.New/NewElastic/Submit/Group/Async/Map`, `chan.Select/After`
 and `thread.SetLimit`.
@@ -2218,13 +2553,13 @@ import atomic
 import ctx
 
 mut jobs := chan.Chan {} as chan.Chan<i64>
-jobs.init(64 as i64)                          // n >= 1 buffered, 0 = rendezvous
-jobs.send(v)                                  // blocks while full; false if closed
+jobs.Init(64 as i64)                          // n >= 1 buffered, 0 = rendezvous
+jobs.Send(v)                                  // blocks while full; false if closed
 mut ok := true
-v := jobs.recv(ok)                            // ok = false once closed AND drained
-v2 := jobs.recv_timeout(ok, 500 as i64)       // ok = false: timed out OR closed
-jobs.send_timeout(v, 500 as i64)              // false if it could not be delivered
-jobs.close()   jobs.free()                    // also: try_send/try_recv/len/is_closed
+v := jobs.Recv(ok)                            // ok = false once closed AND drained
+v2 := jobs.RecvTimeout(ok, 500 as i64)       // ok = false: timed out OR closed
+jobs.SendTimeout(v, 500 as i64)              // false if it could not be delivered
+jobs.Close()   jobs.Free()                    // also: TrySend/TryRecv/Len/IsClosed
 // constructor and free functions (T on the result):
 c := chan.New(8) as chan.Chan<i64>            // initialized, no separate init
 chan.Send(c, v)   chan.Recv(c, ok)            // Send/SendTimeout/TrySend, Recv/RecvTimeout/TryRecv
@@ -2240,9 +2575,9 @@ pool.ParallelFor(n, 8 as i64, (i: i64): body(i) end)   // self-scheduling worker
 pool.ParallelForAuto(n, (i: i64): body(i) end)         // one worker per CPU
 pool.CPUCount()
 
-mut hits := atomic.NewI64(0 as i64)
+hits := atomic.NewI64(0 as i64)
 _ := atomic.Add(hits, 1 as i64)               // Load/Store/Swap/CompareAndSwap
-mut stop := atomic.NewFlag(false)
+stop := atomic.NewFlag(false)
 if atomic.TestAndSet(stop): /* exactly one caller wins */ end
 
 root := ctx.Background()                      // free the root LAST
@@ -2252,8 +2587,8 @@ ctx.Cancel(job)   ctx.Err(job)                // "" | "cancelled" | "deadline ex
 ctx.Free(job)   ctx.Free(root)
 ```
 
-`init(0)` makes a rendezvous channel: `send` does not return until a receiver
-takes the value, so the two threads meet instead of queueing. `try_send` is
+`Init(0)` makes a rendezvous channel: `Send` does not return until a receiver
+takes the value, so the two threads meet instead of queueing. `TrySend` is
 always false on one - there is no way to know a receiver is parked without
 waiting.
 
@@ -2304,6 +2639,7 @@ way multi-word names already are elsewhere:
 | `SALAM_ARCH_X64` / `_ARM64`                             | `سلام معماری ایکس۶۴` / `آرم۶۴`                   |
 | `SALAM_OS` / `SALAM_ARCH`                               | `سلام سیستم` / `سلام معماری`                     |
 | `SALAM_VERSION` / `SALAM_GIT_COMMIT`                    | `سلام نگارش` / `سلام کامیت گیت`                  |
+| `SALAM_UI_WEB` / `SALAM_UI_NATIVE`                      | `سلام رابط وب` / `سلام رابط بومی`                |
 | `defined(X)`                                            | `تعریف‌شده(X)`                                   |
 
 These names are matched the way Persian keywords are, so a ZWNJ, a space, an
@@ -2328,6 +2664,9 @@ are never translated, in either language.
 backend rather than defaulting to false, so test it with `defined` in either
 language - `اگر تعریف‌شده(سلام جاوااسکریپت):` - the same as you would in
 English. A bare `if SALAM_JS:` is an unknown identifier on a native build.
+On the JS backend (`salam build --platform=js` and page scripts) `SALAM_OS` and `SALAM_ARCH`
+are both `"js"` and every `SALAM_OS_*` / `SALAM_ARCH_*` flag is false, so an
+OS chain falls through to its `else:` there.
 
 Cross-compile by passing an LLVM triple: `salam build app.salam
 --target=x86_64-w64-windows-gnu --output=app.exe` (routes through LLVM;
@@ -2356,12 +2695,90 @@ UEFI object format. See `docs/FREESTANDING.md`.
 
 ---
 
-## 9. Layout DSL (HTML/CSS/JS)
+## 9. Layout DSL (one page language: web, desktop, Android, iOS; shadcn design system)
 
-A `page:` block (either its own `.salam` file built with `salam page build`,
-or embedded after a general program) declares a UI tree that compiles to HTML +
-CSS + JS. Elements open with `:` … `end`; **attributes and style properties are
-`name = value` pairs** (no commas needed) written inside the element.
+A `page:` block (either its own `.salam` file built with `salam build --platform=web`,
+or embedded after a general program) declares a UI tree. One page language, four
+targets, the same file: **web** (HTML, CSS and JS, `salam build --platform=web`),
+**desktop** (a native window drawn by Salam, `--ui=native`), **Android**
+(`salam build --platform=android`) and **iOS** (`salam build --platform=ios`). Never write HTML, CSS,
+Compose, XML layouts or SwiftUI for these: write a `page:`. Elements open with
+`:` … `end`; **attributes and style properties are `name = value` pairs** (no
+commas needed) written inside the element. Every element, attribute and value has
+an English and a Persian name (names may contain spaces: `design tokens`,
+`card header`, `طراحی`); the full lists are `docs/LAYOUT_ELEMENTS.md` and
+`std/layout/{elements,attributes,values}`, and `salam_layout` in the MCP server
+looks a name up. Enum values (`variant = "outline"`) are written in quotes, and
+Persian values must be quoted too. **One language per page:** a Persian page
+uses only Persian names, an English page only English names, for elements,
+attributes, style properties and style keywords (`layout = "ردیف"`, not
+`"row"`); the other language is error E301 (element), E302 (attribute or
+property) or E303 (style keyword) with `write 'X'` giving the replacement, and
+`salam check --fix` applies it. Colours, numbers, units, IDs, content, URLs and
+`data x` / `aria x` are never checked.
+
+**Style standard, not CSS.** Salam has its own style vocabulary in the spirit of
+QML, defined in `docs/design/UI_DSL.md` and listed with values, defaults and
+Persian names in `tools/salam/style-properties.tsv` (site: `/learn/layout/style/reference/`).
+Every property works on both targets. Write the standard names and never raw
+CSS: there is no `style:` element, no `inline style`, no `global:` rules and no
+CSS strings. The web target turns the standard into CSS for you.
+
+```salam
+page:
+    title = "Cards"
+    box:
+        layout = "grid"
+        columns = repeat(fill, minmax(160, 1fr))
+        gap = 12
+        padding = 16
+        max width = 720
+        margin = 0, "auto"
+        box:
+            padding = 8, 16
+            radius = 8
+            border = 1, "solid", "#3366aa"
+            background = linear(90, #eef4ff, white)
+            hover background = "#ffeecc"
+            transition = 200ms, "ease out"
+            paragraph: color = "#1e3a8a" content = "A card" end
+        end
+    end
+end
+```
+
+Vocabulary in short:
+
+- Container: `layout = column|row|grid|stack|flow` (default `column`), `gap`,
+  `align` (cross axis), `justify` (main axis: `start center end between around
+evenly`), `wrap`, `reverse`, `columns`/`rows` (`200, 1fr`,
+  `repeat(fill, minmax(140, 1fr))`), `auto flow`.
+- Child: `grow`, `shrink`, `basis`, `align self`, `column`, `row`, `column span`,
+  `row span`, `order`, `position = absolute`, `top`/`start`/`end`/`bottom`, `layer`.
+- Box: `width`, `height` (length, `fill`, `fit`, `auto`), `min`/`max` versions,
+  `aspect ratio`, `padding`, `margin` (1 to 4 values, or `x`/`y`/side names),
+  `overflow`, `visible`, `clip`. Every box is border-box.
+- Look: `background` (colour, `linear(...)`, `radial(...)`, `image("x.png")`),
+  `border = 2, solid, red`, `radius`, `outline`, `shadow = 0, 4, 8, #00000040`,
+  `opacity`, filters (`blur`, `grayscale`...), transforms (`translate`, `rotate`,
+  `scale`, `skew`), `cursor`.
+- Text (inherited): `color`, `font`, `font size`, `font weight`, `italic`,
+  `line height`, `text align`, `decoration`, `max lines`, `ellipsis`.
+- Motion: `transition = 200ms, ease out`, `transition properties`.
+- States prefix any style property: `hover`, `focus`, `focus within`, `active`,
+  `disabled`, `checked`, `invalid`, `placeholder`, `selection`
+  (`hover background = #ffeecc`).
+- Values: bare numbers use the natural unit (pixels, milliseconds, degrees);
+  `50%`, `12px`, `1.5em`, `1fr`, `200ms`, `45deg`; comma lists (`padding = 8, 16`);
+  `[...]` groups (`shadow = [0, 4, 8, black], [0, 1, 2, red]`); length sums
+  (`100% - 20`); colours unquoted (`red`, `#3366aa`, `rgb(...)`, `hsl(...)`,
+  `mix(red, blue, 30%)`, `light dark(white, black)`); any Salam expression
+  (`width = w`, `gap = n * 2`). Persian names and keywords work everywhere.
+
+Old CSS-only names (`display`, `flex wrap`, `grid template columns`,
+`box sizing`, `border radius`, `box shadow`, `font family`) are not part of the
+standard: the web build still accepts them with warning W171 during the
+migration and the native build rejects them (E170). Use the standard form.
 
 ```salam
 //! mode: layout | title: Web page        // optional editor directive
@@ -2372,11 +2789,11 @@ page:
     header:
         background = "blue"
         color = "white"
-        padding = "24px"
-        heading: size = 1 content = "Welcome to Salam" font_size = "32px" end
+        padding = 24px
+        heading: size = 1 content = "Welcome to Salam" font size = 32 end
     end
     box:                                   // generic container (div)
-        padding = "20px"
+        padding = 20px
         paragraph: content = "Generated from Salam." end
     end
     form:
@@ -2387,16 +2804,204 @@ page:
 end
 ```
 
+**Web and native targets.** Pages are built for the web by default.
+`salam run page.salam --ui=native` (and `salam build ... --ui=native`) runs
+the same page in a native window drawn by Salam (`std/gui/ui`,
+`docs/design/UI_DSL.md`). Only web metadata (SEO, `meta`, `head link`) is web
+only. The rule: handlers only change state, never the
+page. State is mutable globals plus variables declared with a plain
+`name := value` line at the top of a `component` body or of the page block
+(Persian `شمار := ۰`; there is no keyword). The compiler classifies each one
+by use: written somewhere (assignment, `++`, `push`, a handler, a callback)
+and shown by the view (attribute, text, `if`, `each`, a value passed to a
+child component) is state, kept per instance and re-rendered when written;
+written but never shown is an instance variable (kept, never re-renders);
+never written is a derived value worked out again each time the instance
+runs, so `label := "Hi " + name` follows `name`. A variable neither read nor
+written gets a warning. The compiler marks every write and re-runs only the
+scopes that read what changed: a component instance re-runs as a whole,
+outside components an element, `if` or `each` that reads state re-runs
+alone, a child re-runs when only its parameters change, and a handler that
+changes nothing costs no re-render. Every `each` in a page or component needs a
+key (see below), and with it each component instance keeps its variables when
+rows are inserted, removed or reordered. Writes it cannot see (inside another
+package, through a pointer or a second name for a Vector) need
+`ui.Invalidate()`; `ui.ScopeRuns()` counts re-runs for tests. A written
+variable needs a visible type: a literal, a typed parameter or
+`value as Type` (`items := Vector {} as Vector<str>`). It works on the web
+too, in the page block built by `salam build --platform=web`: each instance renders
+itself in the page script, after a handler re-renders only the instances
+whose state it wrote, and patches their DOM in place (focus, typed input
+values and keyed rows survive). On the web a component with variables may
+sit inside `each` (they follow the row's key) and the page block may read
+mutable globals; a handler inside `each` cannot read the row's loop
+variable there, so declare `label := name` in the row's component and read
+that.
+
+**Row keys (E292).** Every row that an `each` renders in a `page:` or a
+`component` must have a key: `key = i` or `key = item.id` (Persian `کلید`).
+It applies to every target (static web, reactive web, SSR, native, mobile).
+
+```salam
+mut names := Vector {} as Vector<str>
+
+func add_name():
+    names.Push("name " + names.Len())
+end
+
+component Row(label: str):
+    item:
+        content = label
+    end
+end
+
+page:
+    button:
+        click = add_name
+        content = "Add"
+    end
+    list:
+        each i, name in names:
+            item:
+                key = i
+                content = name
+            end
+        end
+        each other in names:
+            Row:
+                key = other
+                label = other
+            end
+        end
+    end
+end
+```
+
+- A row is each element or component use written directly in the loop body,
+  including those inside `if` / `else`: every branch that renders needs its
+  key, and so does each row when one turn renders several. The first row's key
+  identifies the turn.
+- The value must use the loop's item or index (`i`, `item.id`, `"row-" + item`).
+  A constant such as `key = "row"` is E292 (text in quotes is never filled with
+  the loop variable), and `id` or `data-key` do not count. A key on an element nested inside the row does not count either.
+- A nested `each` needs its own keys, built from its own item or index. When a
+  loop body holds a nested `each` directly, its rows are the rows of the inner
+  loop; elements written beside it still need the outer key.
+- On a component use inside a loop, `key` is the row key: it is written on the
+  elements the component renders. A component that declares its own `key`
+  parameter receives the value as before, and it is the row key too. Outside a
+  loop `key` on a use is still an unknown parameter.
+- A loop body that renders no element (only attribute lines) is E292: wrap the
+  content in an element.
+- `salam check --fix` adds `key = <index>` to each row, and an index to the
+  `each` header when there is none, which keeps the old by-position behaviour.
+  Prefer an identifier of the item when rows move.
+- `each` in a `func` or a handler is ordinary code and needs no key.
+  `each` is the only loop a page or component body allows.
+
+A `pub component` with an English name must be PascalCase (`MyCard`: capital first letter, no `_`), else E290; Persian names are exempt.
+
+A component without parameters has no parentheses: `component App:` (Persian
+`بخش برنامه:`). With parameters it is `component App(a: str):`. Empty
+parentheses, `component App():`, are error E270. Uses stay `App:`.
+
+**Page projects: routes, rendering, server funcs.** When the entry file is
+`main.salam`, the `pages/` folder next to it is the route table, one file per
+route and exactly one `pub component` in each (E282). `index.salam` is the
+folder, `name.salam` a segment, `[id].salam` the parameter `id`, `[[id]].salam`
+an optional one, `[...rest].salam` the rest of the path, `_404.salam` the
+fallback and `_layout.salam` a component with an `Outlet` that wraps its
+folder and below (E283 without one). A guard is the first line of the component
+body, `page.Guard(condition)` (a false guard skips the route, a layout's guard
+covers its folder; `guard = x` is E268). After it come the settings `title` and
+`route = "/..."`, which replaces the path from the filename (Persian
+`صفحه.نگهبان`, `عنوان`, `مسیر`); a layout takes only the guard. There is no
+`routes:` block and no `redirect` setting. Navigate with `Link: to = "/p"` and
+in code with `page.route.GoTo(path)`, `Redirect`, `Back`, `Forward`; read
+`page.route.path`, `page.route.Param("id")`, `page.route.Query("q")` (Persian
+`صفحه.مسیر.برو`, `هدایت`, `عقب`, `جلو`, `نشانی`, `پارامتر`, `مقدار پرسمان`).
+File errors: E280 same route twice, E281 `[id]` without that parameter, E284
+bad filename. Page project layout: `components/` holds the `pub` components
+(every `.salam` file in it, recursively, imports its `pub components` by name,
+no `include`), `pages/` holds the routes, and everything else is included
+explicitly, in one of two ways. A component file elsewhere needs the line
+`include = "ui/price_card.salam"` inside the `page:` block or a component
+body (Persian `بگنجان`; the path is relative to that file). Functions come from a top-level
+`include "lib/format.salam"` in `main.salam`, without `=` (Persian `فراخوانی`):
+the file starts with `package format` (the filename), only its `pub` names are
+visible, and they are used as `format.Money(n)`. The `=` form does not load
+functions and the top-level form does not import components. Without a
+`components/` folder nothing is imported by name. A `pub component` name used
+outside that rule is the unknown element error E111 with a hint to move it to
+`components/`. Two `pub` components with one name across `components/`,
+`main.salam` and `pages/` are E291.
+
+```
+main.salam
+pages/index.salam         pub component Home
+pages/product/[id].salam  pub component Product(id: int)
+components/card.salam     pub component Card(title)
+components/shop/badge.salam
+ui/price_card.salam       page: include = "ui/price_card.salam" end
+lib/format.salam          include "lib/format.salam" in main.salam
+```
+
+`salam build --platform=web --ssr[=DIR]` writes `DIR/server` (a native program) and
+`DIR/public`; run it with `PORT` and `HOST` (default 8080 and 127.0.0.1).
+`salam serve --render` builds, runs and rebuilds on save. The server answers
+every route with finished HTML and your `_404`, embeds `<script
+type="application/json" id="__salam">` and the browser hydrates the regions
+in place. `mode = hash` and a user `main` are refused with `--ssr`.
+
+`server func Name(args): T:` (Persian `سرور تابع`, after `pub`) is a function
+that runs only on the front server and calls the backend over HTTP; its body
+never reaches the browser or a native app, which get a stub that posts to
+`/_salam/fn/Name`. Parameters and result must be JSON types (E285: no
+pointers, references or closures), top level of the entry file only (E287), one per name (E288).
+Read secrets with `env.Get` inside it; using `env` from browser code is E286.
+A body that imports `db`, `fs`, `os`, process or router warns W280 unless
+`salam.cfg` has `allow_backend = true`. A static build that can reach one is
+E289 unless the page sets `server = "https://front.example.com"` (Persian
+`سرور`). `ssr.Request()` gives the current request; keep the function thin.
+
+**Components talking to each other.** A parent passes a function as a
+parameter and the child calls it from a handler:
+`component Counter(change): ... click = (): count++ change(count) end ...`,
+used as `Counter: change = (v: int): sum += v end end` (or `change = fn_name`).
+A callback the parent did not pass is skipped. For news that should travel
+further, the child writes `emit("saved", value)` (Persian
+`برانگیز("ذخیره"، مقدار)`) and a use site handles it with
+`on saved = (v: T): ... end` (Persian `هنگام ذخیره = ...`); the event goes to
+the nearest handler, then to every level above up to an `on saved` line at the
+top of the page block, until a handler calls `stop()` (Persian `بایست()`).
+Handlers take one typed parameter or none. Both are resolved at compile time
+and work natively and on the web; the writes in a handler mark the instance
+that owns the state, so only the instances that changed re-run. Put the
+statements of a handler on separate lines when a call follows a value
+(`picked = n stop()` reads `n stop` as one name).
+`salam check page.salam --ui=native`
+reports what a native window cannot show: E165 for things that need a browser (`script`, `style`, `iframe`,
+`embed`, `object`, `template`, `slot`, `svg`, `math`, `inline style`,
+`contenteditable`, `popover`, ...) and W166 for web metadata it ignores
+(`meta`, `head link`, `base`, `noscript`, `srcset`, `loading`, `rel`,
+`target`, `data *`, microdata, form `action`/`method`). Keep one page for
+both by wrapping those parts in `if SALAM_UI_WEB:` (`اگر سلام رابط وب:`);
+`SALAM_UI_NATIVE` (`سلام رابط بومی`) is its opposite. Both fold at compile time
+like `SALAM_OS_LINUX`.
+
 **Elements** (`std/layout/elements/`, one `LayoutElement` const per element or
 context variant): every current HTML element, with the full list, Persian
 names and placement rules in `docs/LAYOUT_ELEMENTS.md`. Common ones: `box`
-(div), `paragraph`, `heading` (`size = 1..6`), `span`, `link` (a), `image`
+(div), `paragraph`, `heading` (`size = 1..6`, required), `span`, `link`, `image`
 (img), `list`/`ordered list`/`item`, `table`/`row`/`column`, `form`, `input`,
-`select`/`option`, `text area`, `button`, `label`, `video`/`audio`/`source`,
-`figure`, `details`/`summary`, `dialog`. Every element also accepts its HTML tag
-name (`div`, `a`, `img`, `li`, ...), except the table parts that come from
+`select`/`option`, `input` (`type = "textarea"` is the multi-line box), `button`, `label`, `video`/`audio`/`source`,
+`figure`, `details`/`summary`, `dialog`. Many elements also accept their HTML tag
+name (`div`, `img`, `li`, ...), except the table parts that come from
 context: write `header`/`main`/`footer` and `column` inside `table`, never
-`thead`/`tbody`/`tfoot`/`th`/`td`.
+`thead`/`tbody`/`tfoot`/`th`/`td`. Headings and links have exactly one name
+each: `heading` (`سرتیتر`) with `size` (`اندازه`) from 1 to 6, and `link`
+(`پیوند`). `h1` to `h6` and `a` are error E305, a heading without `size` is an
+error, and a size outside 1 to 6 is E306.
 
 The same name can mean different tags by context. Inside `table`, `header`,
 `main` and `footer` become `<thead>`, `<tbody>` and `<tfoot>`. `column` is `<th>`
@@ -2409,29 +3014,22 @@ name for each element: `url` is `href` on `link`/`head link` and `src` on
 Global attributes (`id`, `class`, `title`, `lang`, `dir`, `hidden`, `tabindex`,
 `role`, `content`, `repeat`), ARIA (`aria label` ... and any `aria <name>`), data
 attributes (`data view`, or any `data <name>` which becomes `data-<name>`),
-and every `on<event>` handler work on all elements. All standard CSS properties
-are registered (`background color`, `z index`, ...), with `hover`/`focus`/
-`active`/`before`/`after` prefixes (`hover color = "red"`; in Persian `اشاره`,
-`تمرکز`, `فشردن`, `پیش‌از`, `پس‌از`).
+and every `on<event>` handler work on all elements. Style properties come from
+the standard vocabulary above, with state prefixes (`hover color = red`).
 
-**CSS values are checked.** Almost every property validates its value
-(keyword, length, number, time, angle, color, ...) and accepts Persian keywords
-and units: `نمایش = "فلکس"`, `فضا = "۱۰ پیکسل"`, `مدت گذار = "0.3 ثانیه"`.
-Shorthands are checked too: `border = "1 solid red"`, `font = "bold 16/1.5
-serif"`, `transition = "opacity 0.3s ease"`, `transform = "rotate(45deg)"`,
-`box shadow = "0 2 4 black"`. Bare numbers in a shorthand get `px`, except zero.
-A wrong value is E018. Only `grid`, `grid template` and `offset` still pass
-through unchecked. The full list with status per property is
-`docs/CSS_PROPERTIES.md`.
+**Style values are checked.** Every standard property validates its value
+(keyword, length, number, time, angle, colour, list shape) at compile time, with
+a message that shows the expected form: `border = 2, solid, #3366aa`,
+`transition = 200ms, ease out`, `radius = 8`. Persian names and keywords work:
+`چیدمان = ردیف`, `شکاف = 8`. A string is parsed with the same syntax
+(`color = "red"` equals `color = red`). A wrong value is an error.
 
 **Values are expressions.** An attribute value can use constants, operators
 and parentheses, and a static layout folds it at compile time:
 `box: content = 4 * 10 end` prints `40`; `title = SITE + " | Home"` reads a
-global `const`; `width = WIDE + "px"`, `margin = -5`, `size = N > 3 ? 2 : 3`.
+global `const`; `width = WIDE`, `margin = -5`, `size = N > 3 ? 2 : 3`.
 Word operators (`and`, `or`, `not`, `و`, `یا`) need parentheses:
-`content = (A and B)`. Unquoted CSS words keep their hyphens
-(`justify content = space-between`, `background = linear-gradient(red, blue)`),
-so write subtraction with spaces (`a - b`). A static layout cannot read a
+`content = (A and B)`. Write subtraction with spaces (`a - b`). A static layout cannot read a
 variable or call a Salam function (E129); a bad fold (division by zero,
 overflow, `true + 1`) is E130. A constant named like a value word
 (`const red := ...` then `color = red`) wins, with W131.
@@ -2460,7 +3058,7 @@ layout Home(user: str, lucky: int, items: Vector<str>, admin: bool):
     end
     list:
         each i, it in items:
-            item: content = i + ": " + it end
+            item: key = i content = i + ": " + it end
         end
     end
     input: type = "checkbox" checked = admin end   // bool attribute toggled at runtime
@@ -2477,16 +3075,20 @@ Rules, all checked at compile time:
 - The layout function is `pure`: no I/O, network, random numbers or global
   writes inside the UI (E012). Fetch data in the handler and pass it in.
   Reading a `Vector`/`HashMap` parameter is fine (`len`, `is_empty`, `get`,
-  `first`, `last`, `xs[i]`, `has`, `get_or`, `size`, `each x in xs`); a
+  `first`, `last`, `xs[i]`, `has`, `GetOr`, `size`, `each x in xs`); a
   method that changes it (`push`, `pop`, `set`, `put`, `remove`, `ref`) is E012.
 - Text and attribute values are always HTML-escaped; there is no raw-HTML type.
 - A runtime value for a URL attribute must be a `web.Url`, and a runtime CSS
   value must be a `web.Color`, a `web.Length` or a number (E135). Build them
   with `web.ParseUrl(s, ok)`, `web.ParseColor`, `web.ParseLength`, `web.Px(n)`,
   `web.Rgb(r, g, b)`. Their fields are private, so they cannot be forged (E017).
-  A runtime CSS value is written as an inline `style`; class CSS stays static.
-- Enum-like attributes, `heading size`, `hover ...` styles and `style`/`script`
-  bodies must be known at compile time (E132); pick between fixed variants with
+- A literal `null` or an empty optional value (`T?`) on an attribute or style
+  leaves it unset: no HTML attribute, no style, no text, on web and native, and
+  it updates when the value changes. On a required attribute (`url` of `link` and
+  `image`) a literal `null` or an optional value is E300; use `.UnwrapOr(d)`,
+  `.Unwrap()` or `.value` inside `if x.IsSome():`.
+- Enum-like attributes, `heading size` and state styles
+  must be known at compile time (E132); pick between fixed variants with
   `if`. `if`/`each` need a runtime layout (E133). A fixed `id` inside `each`
   would repeat (E134). A runtime font `url` needs a static `type`.
 - Typed components can be called directly (`Card("x", 1)`) and return their
@@ -2504,15 +3106,14 @@ E127. The compiler never fetches over the network. Optional: `weight`
 
 ```salam
 page:
-    font: name = "Estedad" url = "fonts/Estedad.woff2" display = swap end
-    box: content = "hi" font family = "Estedad, sans-serif" end
+    font: name = "Estedad" url = "fonts/Estedad.woff2" display = "swap" end
+    box: content = "hi" font = "Estedad", "sans" end
 end
 ```
 
 **Safety.** URL-typed attributes reject `javascript:`, `vbscript:` and any
-`data:` that is not image/font/audio/video. CSS values cannot contain
-`{ } ; < >` or line breaks. A `style`/`script` body cannot contain
-`</style` or `</script`. Quoted CSS strings are escaped.
+`data:` that is not image/font/audio/video. Style values are parsed by the
+standard, so they cannot carry raw CSS or markup.
 
 **Everything is checked at compile time**:
 
@@ -2536,9 +3137,10 @@ end
 | E132 / E133 | value must be static here / `if`/`each` in a static layout                    |
 | E134 / E135 | fixed id inside `each` / runtime value of an unsafe type for this attribute   |
 | E136        | one `class` given different styles on two elements                            |
+| E300        | null or an optional value on a required attribute                             |
 | W124        | the schema in `std/layout` itself has a problem (a std bug, not yours)        |
 
-Void elements print `<img ...>` (never `/>`). `page build` exits non-zero
+Void elements print `<img ...>` (never `/>`). `salam build --platform=web` exits non-zero
 and writes no files on any of these errors.
 
 **Generators.** Most elements use the data-driven default generator. A
@@ -2549,9 +3151,99 @@ a `layoutgen.Output { html, css, js, head, shared_css, shared_js }`. Example:
 the JS that validates and normalises Jalali dates. The schema format is
 documented in `docs/LAYOUT_SCHEMA.md`.
 
-Build: `salam page build page.salam` → `page.html` + `page.css` + `page.js`;
-`--inline` → one self-contained HTML file; multiple files → per-page HTML with
-merged `style.css`/`script.js`.
+Build for the web: `salam build page.salam --platform=web` → `page.html` + `page.css` +
+`page.js`; `--inline` → one self-contained HTML file; multiple files → per-page
+HTML with merged `style.css`/`script.js`. Run natively:
+`salam run page.salam --ui=native`.
+
+`salam --help` prints a short command list, `salam help <command>` the options of one command and `salam help all` everything.
+
+**Commands per target** (all verified against `salam help all`):
+
+| target  | command                                                                                                                                                                                                                    |
+| ------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| web     | `salam build page.salam --platform=web [--inline]`, `salam serve page.salam` (live reload); `script: src=` programs are compiled into the build                                                                            |
+| desktop | `salam run page.salam --ui=native`, `salam build page.salam --ui=native`, `salam check page.salam --ui=native` (E165/W166 list what a window cannot show)                                                                  |
+| Android | `salam build --platform=android app.salam -o DIR -- [--id ID] [--name LABEL] [--icon PNG] [--abi LIST]`, and `salam run` instead of `build` to install and start it (needs the Android SDK, NDK and JDK; `docs/MOBILE.md`) |
+| iOS     | `salam build --platform=ios app.salam -o DIR -- [--device] [--id ID] [--name LABEL]` (needs a Mac with Xcode; `docs/design/MOBILE.md`)                                                                                     |
+
+A mobile app is the desktop native page packed with a prebuilt host shell, so
+a page that passes `salam check page.salam --ui=native` is the one to ship to a
+phone. `salam run` on a phone still uses the interpreter.
+
+### Design system (shadcn, opt in)
+
+No design system is applied unless you ask. The active design is, in order:
+the page's `design = "shadcn"` (Persian code: `طراحی = "شد سی ان"`), then the
+project default in `design.toml` or the `[design]` table of `salam.toml`, else
+none (same as `design = "none"`). The shadcn/ui look (new-york style) is generated by the std package `layoutgen` as CSS (and a
+little JS for behaviour) when the page is built for the **web**; only the
+elements a page uses add CSS, and every rule has zero specificity (`:where()`),
+so a style written on the element always wins. With `design = "none"` the
+components keep their behaviour (open and close, keyboard, ARIA, events) and
+a minimal look. Native and mobile builds accept the same page; the shadcn CSS
+is a web output today. Reference: `docs/design/DESIGN_SYSTEMS.md` plus
+`design-forms.md`, `design-display.md`, `design-overlay.md`,
+`design-extras.md`; site lessons 52 to 56 at `/learn/layout/design/`.
+
+```salam
+page:
+    design = "shadcn"                      // or "none"; no design if left out
+    title = "Pricing"
+    theme = "auto"                         // auto, light, dark; also on any element
+    palette = "zinc"                       // neutral, zinc, stone, slate, gray
+    design tokens = "primary: #2563eb; dark primary: #60a5fa; radius: 0.5rem"
+    card:
+        card header:
+            card title: content = "Pro" end
+            card description: content = "Per month" end
+        end
+        card content:
+            paragraph: content = "Ten users" end
+        end
+        card footer:
+            button: variant = "outline" size = "sm" content = "Choose" end
+            theme toggle: end
+        end
+    end
+end
+```
+
+Settings on `page`: `design` (`shadcn`, `none`; Persian `طراحی`), `theme`
+(`پوسته`), `palette` (`پالت`), `design tokens` (`توکن های طراحی`). Tokens are the
+shadcn variables (`background foreground card popover primary secondary muted
+accent destructive border input ring radius chart-1..chart-5 sidebar-*`,
+`font-sans`, `font-mono`): a bare name sets light and dark, `dark name` or
+`light name` one side. Variants are one-word attributes written in quotes:
+`variant = "destructive"`, `size = "lg"`. `button`: `variant` default,
+destructive, outline, secondary, ghost, link; `size` default, xs, sm, lg, icon,
+icon xs, icon sm, icon lg.
+
+Components by group, each with the parts it nests (the exact names, English and
+Persian, are in `docs/LAYOUT_ELEMENTS.md`):
+
+- Forms: `input`, `text area`, `label`, `select`, `select box`, `combobox`,
+  `switch`, `toggle`, `toggle group`, `radio group`, `field`, `field label`,
+  `field description`, `field error`, `field set`, `input group`,
+  `button group`, `input otp`, `keyboard`.
+  `switch: name = "wifi" checked = true end`.
+- Display: `card`, `badge`, `alert`, `separator`, `progress`, `meter`,
+  `skeleton`, `spinner`, `avatar`, `aspect ratio`, `table`, `typography`,
+  `empty`, `entry`, `breadcrumb`, `pagination`, `scroll area`.
+  `badge: variant = "secondary" content = "New" end`.
+- Overlay: `tabs` (`tab list`, `tab trigger`, `tab content`), `accordion`,
+  `collapsible`, `dialog`, `alert dialog`, `sheet`, `drawer`, `popover`,
+  `tooltip`, `hover card`, `dropdown menu`, `context menu`, `menubar`,
+  `navigation menu`. Open a dialog with `button: opens = "dlg" end` and close it
+  with `closes = true`.
+- Extras: `toaster` (`button: toast = "Saved"`), `command`, `calendar`,
+  `date picker`, `carousel`, `resizable`, `sidebar provider` and the sidebar
+  parts, `chart`, `theme toggle`.
+
+Persian: `صفحه:` with `طراحی = "شد سی ان"` (`هیچ` for none; Persian values are
+their own words, ask `salam_layout`), `کارت:`, `سربرگ کارت:`, `عنوان کارت:`,
+`محتوای کارت:`, `دکمه:` with `گونه = "ثانویه"` and `اندازه = "کوچک"` (values are
+quoted Persian words).
 
 ---
 
@@ -2560,28 +3252,30 @@ merged `style.css`/`script.js`.
 ```sh
 salam check app.salam                   # all of build before code generation, imports included: the fast loop after every edit
 salam check app.salam --switch-lint=warn   # also flag if-chains that could be a switch (W145; off by default)
-salam exec app.salam                    # run with the interpreter (pure compute, no C toolchain)
+salam explain E013                      # what a diagnostic code means and how to fix it (also --lang=fa, --list)
+salam run app.salam --backend=vm      # run with the interpreter (pure compute, no C toolchain)
 salam run app.salam                     # build + run, keep nothing
 salam build app.salam --output=app      # native executable (add --keep-temp to inspect the C)
 salam obj app.salam                     # object file only
 salam build app.salam --target=<triple> # cross-compile via LLVM
-salam page build page.salam [--inline]# layout DSL → HTML/CSS/JS
+salam build page.salam --platform=web [--inline]# layout DSL → web page (run/build a window with --ui=native)
 salam format app.salam                  # reformat in place (--check to verify; --lang=fa for Persian)
 salam sql check src --schema=db/      # check every SQL query in .salam/.sql files against the schema
 salam sql generate q --schema=db/ --output=gen/store.salam   # typed query functions from annotated .sql
 salam new name                          # scaffold a project: name/main.salam + salam.toml
 salam serve [dir] [--port=N]            # serve a folder over HTTP
 salam serve --config=web.salam [--test] # several sites from one config (std/net/httpd); --test only checks it
-salam init                              # same, in the current directory
+salam init                              # here if empty (git files, .DS_Store, README, LICENSE ignored), else ./<name>
 salam new name --desktop                # a desktop app with a web interface (gui.webview, docs/DESKTOP.md)
 salam bundle [dir] [--target=T] [--format=a,b]  # installers from the [app] table of salam.toml
 salam add github.com/owner/repo         # add a GitHub package (import "github.com/owner/repo"); remove/update/deps too
 salam install github.com/owner/tool     # build a program into ~/.salam/bin; salam search <word> finds packages
 salam update / salam update pkg@latest  # same-major updates by default; uninstall, deps clean too (docs/PACKAGES.md)
 salam build --lib[=static]              # .so/.dylib/.dll (or .a) + NAME.h from the entry file's export: block
-salam memcheck app.salam                # build with AddressSanitizer and run
-salam version                           # print the compiler version (NOT --version)
+salam memcheck app.salam                # run under Valgrind if installed, else build with AddressSanitizer
+salam version                           # print the compiler version (--version and -v work too)
 salam upgrade [X.Y.Z] [--check]         # upgrade salam and std/ to the newest release (or X.Y.Z)
+salam upgrade-std [REF] [--check]       # update only std/ from GitHub (main, or a branch/tag/commit); the compiler stays
 salam inspect app.salam --emit-tokens | --emit-ast | --emit-symbol   # dump a stage as XML
 ```
 
@@ -2590,10 +3284,11 @@ salam inspect app.salam --emit-tokens | --emit-ast | --emit-symbol   # dump a st
 The newest release is whatever
 <https://github.com/SalamLang/Salam/releases> lists (v0.6.2 when this was
 written). Linux and macOS: `{ curl -fsSL https://raw.githubusercontent.com/SalamLang/Salam/refs/heads/main/install.sh || wget -qO- https://raw.githubusercontent.com/SalamLang/Salam/refs/heads/main/install.sh; } | sh`
-(add `-s -- --version X.Y.Z` after the final `sh` to pick a release). Windows
-PowerShell: `irm https://raw.githubusercontent.com/SalamLang/Salam/refs/heads/main/install.ps1 | iex`.
+(add `-s -- --version X.Y.Z` after the final `sh` to pick a release). Windows,
+in Command Prompt or PowerShell: `powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/SalamLang/Salam/refs/heads/main/install.ps1 | iex"`.
 Then `salam version`, and `salam upgrade` later. The standard library ships
-with the compiler.
+with the compiler; `salam upgrade-std` refreshes just `std/` from GitHub, tries
+it with your compiler first, and keeps the old folder as `std.prev`.
 
 ### Download links for people
 
@@ -2601,7 +3296,7 @@ Everything is published on GitHub and the site links to the same files:
 releases at <https://github.com/SalamLang/Salam/releases>, the compiler page at
 <https://www.salamlang.ir/install/> and the desktop agent page at
 <https://www.salamlang.ir/agent/> (English under
-<https://salamlang.github.io/Salam/>).
+<https://en.salamlang.ir/>).
 
 A direct file is
 `https://github.com/SalamLang/Salam/releases/download/v<version>/<file>`. File
@@ -2621,9 +3316,12 @@ cannot check, give the releases page and name the asset.
   macOS has `-macos-universal.dmg`, `-macos-arm64.dmg`, `-macos-x86_64.dmg`
   and `.zip`; Linux `x86_64` and `aarch64` have `.AppImage`, `.deb` and `.rpm`;
   Linux `i686` has `.deb` and `.rpm`.
-- Android: `salam-<version>-android-universal.apk`, only in releases that
-  published it; check first and point to the releases page when it is absent
-  (v0.6.2 has no APK).
+- Android: `salam-<version>-android-universal.apk`. Newer versions publish it
+  in their own release, tag `android-v<version>`, so the download path is
+  `releases/download/android-v<version>/salam-<version>-android-universal.apk`;
+  older ones carry it in the `v<version>` release or not at all (v0.6.2 has
+  no APK): check the assets first and point to the releases page when it is
+  absent.
 
 Every published file has a `.sha256` beside it, and the agent release also has
 `salam-agent-<version>-SHA256SUMS` and `-SHA512SUMS`.
@@ -2633,23 +3331,30 @@ Every published file has a `.sha256` beside it, and the agent release also has
 Before calling anything impossible, look in `tests/`, `std/` and `docs/`:
 
 - `salam help` lists every command: `build`, `check`, `test`, `obj`, `llvm`,
-  `js`, `web`, `serve`, `bundle`, `run`, `exec`, `new`, `init`, `add`,
+  `js`, `web`, `serve`, `bundle`, `run`, `new`, `init`, `add`,
   `remove`, `update`, `deps`, `install`, `uninstall`, `search`, `format`,
-  `doc`, `translate`, `page`, `debug`, `memcheck`, `inspect`, `cli`,
+  `doc`, `translate`, `page`, `debug`, `memcheck`, `inspect`, `lsp`
+  (language server), `dap` (debug adapter, not on Windows yet), `cli`,
   `upgrade`, `version`, plus the two SQL commands (schema check and typed
   query generation).
-- Targets: the C backend is the default (`build`, `run`, `obj`, cross-compile
-  with `--target=<triple>`); `salam llvm` emits LLVM IR and `--backend=llvm`
-  builds with it (32-bit aware, `docs/PLATFORMS.md`); `--target=wasm32-wasi`
-  builds WebAssembly; `salam js` and `salam web` target browsers;
+- Targets: LLVM is the default backend when the compiler includes it
+  (the release builds for Linux, macOS and Windows), the C backend
+  (`--backend=c`, through tcc, gcc or clang) otherwise; Windows on Arm
+  defaults to the native backend. `--target=<triple>` cross-compiles with
+  `build`, `run` and `obj`; `salam llvm` emits LLVM IR (32-bit aware,
+  `docs/PLATFORMS.md`); `--backend=native` writes machine code itself for
+  x86-64, i686, AArch64, 32-bit ARM and RISC-V 64 Linux, x86-64, i686 and
+  AArch64 Windows, and x86-64 and arm64 macOS (`docs/NATIVE_BACKEND.md`); `--target=wasm32-wasi`
+  builds WebAssembly; `salam build --platform=js` and `salam build --platform=web` target browsers;
   `--target=<arch>-unknown-none` with `--entry`, `--linker-script` and
   `--link-object` builds freestanding kernels (`docs/FREESTANDING.md`).
 - Beyond the terminal: `gui.webview` for desktop apps (`docs/DESKTOP.md`,
   `salam new name --desktop`, installers with `salam bundle`),
-  `std/gui/raylib` for games, the layout DSL (`salam page build`), the
+  `std/gui/raylib` for games, the layout DSL (`salam build --platform=web`), the
   `android/`, `ios/` and `mobile/` projects.
 - Servers: `net/http` + `net/router`, middleware, cookies, sessions, swagger,
-  validation, `salam serve --config` (virtual hosts, redirects, FastCGI PHP
+  validation, `net.ssr` (server functions at `POST /_salam/fn/<Name>` with
+  origin and token checks, `ssr.Request()`, a page renderer hook), `salam serve --config` (virtual hosts, redirects, FastCGI PHP
   backends), `net.http2`, `net.websocket`, `grpc`, `graphql`, `net.proxy`, and
   the `db.*` drivers.
 - Data and ML: `ml`, `tensor`, `nn`, `autograd`, `onnx`, `gguf`, `opencv`,
@@ -2670,15 +3375,22 @@ manager is only for packages that other people keep in their own Git
 repositories. Full guide: `docs/PACKAGES.md`, `/packages/` on both sites.
 
 ```sh
-salam init                                  # main.salam + salam.toml in this folder
+salam init                                  # main.salam + salam.toml here if empty, else in a subfolder
 salam add github.com/owner/repo             # newest release; writes salam.toml and salam.lock
 salam add github.com/owner/repo@v1.2.0      # exact tag; ranges @^1.2 and @~1.2, and '@>=1.2' (quote it)
 salam update [pkg] / salam update pkg@latest   # newest release, same major / across majors
 salam remove github.com/owner/repo
 salam deps                                  # after a clone: download what salam.lock lists, verify sums
 salam deps sums                             # module@version sum lines for registry/sums.txt
+salam deps audit                            # re-check the lock against disk and the registry list; exit 1 on a problem
+salam deps keygen alice --key=alice.key     # make a publisher signing key, print its registry entry
+salam deps sign github.com/alice/t@v1.0.0 --key=alice.key   # print the registry/sigs.txt line
+salam add pkg --require-signatures          # unsigned packages become errors (or [build] require-signatures = true)
 salam search words                          # std library + registry/index.toml
 salam test                                  # runs every *_test.salam and *.test.salam (parallel)
+salam test --bench                          # runs bench_ functions (Persian: محک) and prints ns/op
+salam test --cover [--cover-out=f.lcov]     # statement line coverage of the files a test file includes
+salam bind foo.h [--link=foo] [-o foo.salam]  # extern declarations from a simple C header
 salam install github.com/owner/tool         # build its main.salam into ~/.salam/bin; salam uninstall
 ```
 
@@ -2746,9 +3458,9 @@ so the host `worker.js` must exchange that data with the Salam module. There is
 no filesystem (`router.Static` has nothing to serve, use Workers static
 assets), and no outbound sockets, so `http.Get` cannot call another server from
 the module. A program that must call out uses a few lines of `fetch` in
-`worker.js` or a native host. `salam js` is for browsers, not a Worker module.
+`worker.js` or a native host. `salam build --platform=js` is for browsers, not a Worker module.
 
-Complete examples, built by CI: `tests/en/apps/cloudflare-worker-router`,
+Complete examples (in the repository, not built by CI for Wasm): `tests/en/apps/cloudflare-worker-router`,
 `-hello`, `-pure` (CGI style, without `net/http`) and `-telegram-bot` (webhook
 answers with the Bot API call itself, so no outbound call and no token at
 runtime; `setup/setup.salam` calls `setWebhook` from a native machine). The
@@ -2757,13 +3469,13 @@ target needs wasi-sdk (`$WASI_SDK_PATH`, `~/.salam/wasi-sdk` or
 
 **Always verify a converted program.** Run `salam check file.salam` after every
 edit (exit 1 on any error, `--error-format=json` for one JSON object per
-diagnostic), then `salam exec file.salam` for a quick check of pure logic; use
+diagnostic), then `salam run file.salam --backend=vm` for a quick check of pure logic; use
 `salam build … --output=…` (or `salam run`) when it uses FFI, threads, or the
 full stdlib. Resolve every diagnostic; in Salam most are hard errors (§6).
 
-> **`salam exec` (the interpreter) is a subset of the compiled language.** Some
+> **The interpreter (`salam run --backend=vm`) is a subset of the compiled language.** Some
 > features (notably `Variant` type-pattern `match`, and parts of FFI/threads)
-> only work through the C/LLVM backend. If `exec` reports a runtime error like
+> only work through the C/LLVM backend. If it reports a runtime error like
 > "undefined variable 'i64'" on a `match` arm, that feature isn't interpreted:
 > verify it with `salam run` / `salam build` instead. Treat the **compiled
 > backend as the source of truth**, which is also what a self-hosting port targets.
@@ -2819,9 +3531,9 @@ compiler's bit-heavy code (UTF-8 encoding, hashing, flag sets, `codegen/print_fm
 | `a &= b`, `\|=`, `^=`, `<<=`, `>>=` | same                | compound assignment                                        |
 
 Operands must be integers (a bitwise op on a float is a compile error). **Precedence
-follows C**: `*  /  %` › `+  -` › `<<  >>` › `<  <=  >  >=` › `==  !=` › `&` › `^` ›
-`|` › `and` › `or`. So `flags & MASK == MASK` parses as `flags & (MASK == MASK)`, so add
-parentheses (`(flags & MASK) == MASK`) exactly as you would in C.
+follows Rust**: `*  /  %` › `+  -` › `<<  >>` › `&` › `^` › `|` › `<  <=  >  >=` ›
+`==  !=` › `and` › `or`. So `flags & MASK == MASK` parses as `(flags & MASK) == MASK`.
+Comparisons of the same level do not chain (`a < b < c` is an error).
 
 `not` (Persian `وارونه`) is a unary prefix that binds tighter than any binary
 operator, so `not a == b` means `(not a) == b`; write `not (a == b)` to negate a
@@ -2847,7 +3559,7 @@ two closing angle brackets, not a shift.
 | C                                            | Salam                                                                                                                       |
 | -------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
 | `typedef struct { … } T;`                    | `struct T: … end` (fields default private → add `pub`)                                                                      |
-| `union { … }` / tagged union                 | **`Variant<A, B, …>`**, narrowed by `match` on type patterns                                                                |
+| `union { … }` / tagged union                 | **`A or B or …`**, narrowed by `match` on type patterns                                                                     |
 | `enum { A, B=5 }`                            | `enum E: A, B = 5 end` (members on one line need commas; one per line needs none)                                           |
 | `#define NAME 3` (const)                     | `const NAME := 3`                                                                                                           |
 | `#define MAX(a,b) …` (macro fn)              | `inline func Max(a: int, b: int): int: … end`                                                                               |
@@ -2858,9 +3570,9 @@ two closing angle brackets, not a shift.
 | `malloc/calloc/realloc/free`                 | `mem.Allocate / AllocateZeroed / Reallocate / Free`                                                                         |
 | `memcpy/memset/memmove`                      | `mem.Copy / mem.Set / mem.MemMove`                                                                                          |
 | `strlen/strcmp/strcpy/strcat`                | `str.Len / str.Compare / str.Clone / str.Concat` (+ `StringBuilder`)                                                        |
-| growable array / `realloc` buffer            | `Vector<T>` (`push/get(i)/set/len`), remember `.free()`                                                                     |
+| growable array / `realloc` buffer            | `Vector<T>` (`push/get(i)/set/len`), remember `.Free()`                                                                     |
 | hash table (symbol table)                    | `HashMap<K, V>`                                                                                                             |
-| `switch (x) { case … }` (fallthrough)        | **`switch x: … end`** - bare labels (no `case`/`default`), same fallthrough, `break` exits it (§2)                          |
+| `switch (x) { case … }` (fallthrough)        | **`switch x: … end`** - bare labels (no `case`/`default`), an arm runs on only with `fallthrough`, `break` exits it (§2)    |
 | `switch` used for exhaustive/tagged dispatch | `match x: … end` instead - exhaustive on enum/`Variant`, no fallthrough (§3)                                                |
 | `goto`                                       | not available; restructure with functions/flags/loops                                                                       |
 | `break` / `continue`                         | `break` / `continue` (innermost loop **or switch** for `break`, `break N` for N levels; `continue` always targets the loop) |
@@ -2891,7 +3603,7 @@ two closing angle brackets, not a shift.
 - **AST nodes**: a `struct` per node kind, or one node `struct` with a `kind`
   `enum` field plus a `Variant` payload; walk with recursion and `match`.
 - **Arenas / lifetime**: `mem.Allocate`/`Free`; or lean on `Vector`/`HashMap`
-  ownership + `defer x.free()`. There is no borrow checker, so free deliberately.
+  ownership + `defer x.Free()`. There is no borrow checker, so free deliberately.
 - **Diagnostics**: return a `bool`/`Option` up the call chain and collect an
   error list (mirror `src/diag`); no exceptions to unwind.
 
@@ -2914,11 +3626,17 @@ in dependency order:
 | `codegen`                             | 4.8k                      | AST → C (the default backend)                                       |
 | `llvm`                                | 5.7k                      | AST → LLVM IR (cross-compile backend)                               |
 | `jsgen` / `layout` / `minify` / `web` | 2.6k / 2.5k / 0.3k / 0.4k | JS + layout-DSL → HTML/CSS/JS                                       |
-| `interp`                              | 3.5k                      | tree-walking interpreter (`salam exec`)                             |
+| `interp`                              | 3.5k                      | interpreter (`salam run --backend=vm`)                              |
 | `driver` / `cli`                      | 4.6k / 0.7k               | command dispatch, build orchestration                               |
 | `diag` / `logger` / `xml`             | 0.8k / 0.3k / 0.2k        | errors, logging, `--emit-tokens/-ast/-symbol`                       |
 | `i18n` / `langpack`                   | 1.6k / 0.4k               | English/Persian keyword & symbol tables                             |
 | `fmt`                                 | 1.0k                      | source formatter (`salam format`)                                   |
+
+The table is the retired C implementation, kept as the shape to port. The
+self-hosted compiler in `compiler/` keeps that shape and has grown past it:
+`nativegen` writes machine code with its own linker, `interp` is a bytecode VM
+with a garbage collector (`SALAM_VM=0` falls back to the tree walker), and
+LLVM is the default backend whenever the compiler includes it.
 
 **Suggested port order:** `core` → `token`/`source` → `lexer` → `ast` →
 `parser` → `semantic` → one backend (`codegen` C) → `driver`/`cli`, then the
@@ -2947,7 +3665,7 @@ course at **<https://www.salamlang.ir/learn/>** (§19 maps its lessons).
 - **Language directive:** a Persian file may state its language with
   `// زبان: فارسی` in its first 8 lines; an English file uses `// lang: en`.
   Mixed forms such as `// lang: fa` or `// زبان: en` are a compile error.
-- **The entry function is `ریشه`**, not `main`: `تابع ریشه:` ... `پایان`. There is no `اصلی` (`تابع اصلی` compiles as an ordinary function but the program has no entry point), and no `بسته اصلی` line is needed.
+- **The entry function is `ریشه`**, not `main`: `تابع ریشه:` ... `پایان`. There is no `اصلی`: a file with `تابع اصلی` and no `ریشه` fails to build with "نقطه‌ی ورود وجود ندارد: یک تابع 'ریشه' تعریف کنید" (no entry point), and no `بسته اصلی` line is needed.
   Its return value is the exit code, as in English (`برگشت ۱` to fail).
 - **Digits:** Persian `۰۱۲۳۴۵۶۷۸۹` and Arabic-Indic `٠١٢٣٤٥٦٧٨٩` digits work in
   number literals, mixed freely with ASCII. The decimal point is always `.`
@@ -2962,6 +3680,14 @@ course at **<https://www.salamlang.ir/learn/>** (§19 maps its lessons).
   (`تابع جمع دو عدد(...)`, `تکه‌ها`). A space and a ZWNJ (U+200C) are the
   same inside a name, so `آرگومان ها` and `آرگومان‌ها` are one name. Arabic
   `ي`/`ك` equal Persian `ی`/`ک`.
+- **Bidi control characters** (U+202A-U+202E, U+2066-U+2069, and the marks
+  U+200E, U+200F, U+061C) are an error in code, in either language. Inside a
+  string or a comment the embeddings, overrides and isolates are a warning,
+  while the marks are allowed there. `check --fix` writes the escape
+  (`"\u202E"`) in a `"..."`, `«...»` or `"""..."""` string and deletes the
+  character from a comment. A backtick string or a text block (where `\u` is
+  not decoded) and a character literal get no automatic fix. ZWNJ and ZWJ
+  are never flagged.
 - **Keywords with ZWNJ** (`نادرست‌چاپ`, `درون‌داد`, `بی‌کاره`, ...) may be
   written with a ZWNJ or a space, but not glued together: `نادرستسرچاپ` is an
   unknown identifier.
@@ -2999,10 +3725,10 @@ course at **<https://www.salamlang.ir/learn/>** (§19 maps its lessons).
 | `component`         | `بخش`               | `inline` / `noinline`     | `درخط` / `نادرخط`             |
 | `pure`              | `ناب`               | `noret`                   | `نابرگشت`                     |
 | `deprecated`        | `بی‌کاره`           | `and` / `or` / `not`      | `و` / `یا` / `وارونه`         |
-| `eq` / `neq`        | `برابر` / `نابرابر` | `main` (entry)            | `ریشه`                        |
-| `lt` / `gt`         | `کوچکتر` / `بزرگتر` | `lte` / `gte`             | `کوچکتربرابر` / `بزرگتربرابر` |
+| `==` / `!=`         | `برابر` / `نابرابر` | `main` (entry)            | `ریشه`                        |
+| `<` / `>`           | `کوچکتر` / `بزرگتر` | `<=` / `>=`               | `کوچکتربرابر` / `بزرگتربرابر` |
 | `try`               | `تلاش`              | `catch`                   | `گرفتن خطا`                   |
-| `throw`             | `پرتاب خطا`         | `throws`                  | `خطادار`                      |
+| `throw`             | `پرتاب خطا`         |                           |                               |
 
 Context words (keywords only in their position, usable as names elsewhere):
 `static` `ایستا` (`ایستا تابع`, `پیوند ایستا`), `dynamic` `پویا`
@@ -3018,7 +3744,7 @@ them** - the English spelling is an error (`E001`):
 | English          | Persian           |
 | ---------------- | ----------------- |
 | `len`            | `طول`             |
-| `sizeof`         | `اندازه‌گونه`     |
+| `size`           | `اندازه`          |
 | `lang`           | `زبان`            |
 | `hash`           | `درهم`            |
 | `char_code`      | `کدنویسه`         |
@@ -3039,13 +3765,17 @@ operators instead. `open` is gone as well: file IO is `import fs`, then
 the interpreter implement them in their own runtimes; prefer `os.Env` and
 `os.Args` in new code.
 
-**Stay English in Persian files:** the compile-time constants (`SALAM_OS`,
-`SALAM_OS_WINDOWS`, ...) and C names declared in `درون‌داد`.
+**Compile-time constants have Persian names** and a Persian file must use
+them: `SALAM_OS_LINUX` is `سلام سیستم لینوکس`, `SALAM_OS_WINDOWS` is
+`سلام سیستم ویندوز`, `SALAM_OS` is `سلام سیستم`, `SALAM_ARCH` is `سلام معماری`
+(the English spelling is E001, and the message names the Persian one;
+`salam translate fa` converts them). **Stay English in Persian files:** only
+the C names declared in `درون‌داد`.
 
 Two Persian words have two meanings, told apart by position:
 
 - `تا` is `until` at the start of a statement and `to` inside a `تکرار`
-  header: `تا ک < ۳:` loops while `ک < ۳`; `تکرار ۱ تا ۵ در ای:` counts 1..5.
+  header: `تا ک کوچکتر ۳:` loops while `ک کوچکتر ۳`; `تکرار ۱ تا ۵ در ای:` counts 1..5.
   Persian `تا` reads naturally as "while", so the §2 polarity trap is less
   likely, but the rule is the same: the loop runs **while** the condition
   holds.
@@ -3070,7 +3800,7 @@ are fine.
 | `float` (`f32`)  | `اعشار` (`اعشار۳۲`)          | `f64`            | `اعشار۶۴`                |
 | `Vector<T>`      | `وکتور<T>`                   | `HashMap<K, V>`  | `نگاشت<K, V>`            |
 | `MapIter`        | `پیمایشگرنگاشت`              | `File`           | `پرونده`                 |
-| `Variant<...>`   | `گوناگون<...>`               |                  |                          |
+| `A or B`         | `A یا B`                     |                  |                          |
 
 Type digits may be Persian or ASCII (`صحیح۶۴` = `صحیح64`). Note that
 `اعشار` is **f32**; a float literal such as `۲.۵` is `اعشار۶۴`, so write
@@ -3128,7 +3858,7 @@ Common packages: `str` `رشته`, `math` `ریاضی`, `os` `سیستم عام�
 `عبارت باقاعده`, `collections` `مجموعه ها`, `mem` `حافظه`, `path` `مسیر`,
 `fs` `سیستم پرونده`, `dir` `پوشه`, `sync` `همگام سازی`,
 `thread` `نخ`, `chan` `کانال`, `testing` `آزمایش`, `template` `قالب`,
-`log` `گزارش`, `result` `نتیجه`, `option` `اختیاری`, `crypto` `رمزنگاری`,
+`log` `گزارش`, `crypto` `رمزنگاری`,
 `bigint` `عدد بزرگ`, `net` `شبکه`, `net/http` `اچ تی تی پی`
 (imported as `شبکه.اچ تی تی پی`), `web` `وب`, `db` `دیتابیس`,
 `db/typesense` `تایپسنس` (imported as `دیتابیس.تایپسنس`),
@@ -3184,14 +3914,14 @@ Give your own `pub` API both spellings the same way:
     نام := "سارا"                        // immutable
     ناپایا ک := ۰                        // mutable
     ع := ۲.۵ برگردان اعشار۶۴             // cast with برگردان
-    اگر ک > ۱۰ و ک < ۲۰:
+    اگر ک بزرگتر ۱۰ و ک کوچکتر ۲۰:
         سرچاپ "بین"
-    وگرنه ک == ۰:                        // else-if
+    وگرنه ک برابر ۰:                        // else-if
         سرچاپ "صفر"
     وگرنه:
         سرچاپ "دیگر"
     پایان
-    تا ک < ۳:                            // while
+    تا ک کوچکتر ۳:                            // while
         ک++
     پایان
     تکرار ۳:                             // three times
@@ -3244,7 +3974,7 @@ More forms, each checked with the current compiler:
 // lambdas: no return type, captured by value
 دوبرابر := (ع: صحیح): برگشت ع * ۲ پایان
 رده := (نمره: صحیح):
-    برگشت نمره >= ۱۰ ? "قبول" : "مردود"
+    برگشت نمره بزرگتربرابر ۱۰ ? "قبول" : "مردود"
 پایان
 تابع به‌کاربردن(ر: تابع (صحیح) صحیح، مقدار: صحیح): صحیح:
     برگشت ر(مقدار)
@@ -3258,18 +3988,18 @@ More forms, each checked with the current compiler:
 تابع مساحت(ش: شکل): اعشار۶۴:
     برگشت همخوان ش:
         دایره(ر): ۳.۱۴ * ر * ر پایان
-        مستطیل(پ، ب) اگر پ == ب: پ * پ پایان
+        مستطیل(پ، ب) اگر پ برابر ب: پ * پ پایان
         مستطیل(پ، ب): پ * ب پایان
     پایان
 پایان
 
 // switch on true replaces an if chain
 ترابرد درست:
-    ک < ۰:
+    ک کوچکتر ۰:
         سرچاپ "منفی"
         بشکن
     پایان
-    ک == ۳ یا ک == ۴:
+    ک برابر ۳ یا ک برابر ۴:
         سرچاپ "سه یا چهار"
         بشکن
     پایان
@@ -3283,7 +4013,7 @@ More forms, each checked with the current compiler:
     تابع رتبه(): صحیح: برگشت طول(این) پایان
 پایان
 تابع بالاتر<ت: رتبه‌دار>(الف: ت، ب: ت): صحیح:
-    اگر الف.رتبه() > ب.رتبه():
+    اگر الف.رتبه() بزرگتر ب.رتبه():
         برگشت الف.رتبه()
     پایان
     برگشت ب.رتبه()
@@ -3308,8 +4038,8 @@ More forms, each checked with the current compiler:
     همگانی نژاد: رشته = ""
 پایان
 
-// Variant
-تابع شرح(م: گوناگون<صحیح، رشته>): رشته:
+// or type
+تابع شرح(م: صحیح یا رشته): رشته:
     برگشت همخوان م:
         صحیح ع: "عدد " + ع پایان
         رشته ر: "متن " + ر پایان
@@ -3343,9 +4073,9 @@ More forms, each checked with the current compiler:
     پایا جداکننده := "/"
 پایان
 
-// threads: spawn and join stay English
-ر := spawn(کارگر)
-join(ر)
+// threads: spawn and join are نخ‌ساز and نخ‌پیوند (the English names are E001)
+ر := نخ‌ساز(کارگر)
+نخ‌پیوند(ر)
 ```
 
 **چند مقدار برگشتی (چندتایی).** گونه‌ی برگشتی `(الف، ب)`، ساختن با `برگشت الف، ب`
@@ -3364,11 +4094,35 @@ join(ر)
 پایان
 ```
 
+**صفحه (the layout DSL in Persian).** The same one page language as §9, with
+Persian names: `صفحه:` ... `پایان`, elements `جعبه`, `پاراگراف`, `دکمه`, `کارت`,
+attributes `محتوا`, `گونه`, `اندازه`, `چیدمان`, `شکاف`, `فضا`. Build and run with
+the same commands (`salam build --platform=web`, `--ui=native`, `salam build --platform=android`,
+`salam build --platform=ios`). Values that are words (`"ردیف"`, `"ثانویه"`, `"شد سی ان"`) are
+written in quotes. Never guess a name: `salam_layout` (MCP) or
+`std/layout/{elements,attributes,values}` give the Persian spelling of each.
+
+```salam
+صفحه:
+    طراحی = "شد سی ان"
+    عنوان = "قیمت"
+    پوسته = "تاریک"
+    کارت:
+        سربرگ کارت:
+            عنوان کارت: محتوا = "طرح تیمی" پایان
+        پایان
+        پاورقی کارت:
+            دکمه: گونه = "ثانویه" اندازه = "کوچک" محتوا = "انتخاب" پایان
+        پایان
+    پایان
+پایان
+```
+
 ## 17. Rules and traps specific to Persian
 
 All of §6 applies. In addition:
 
-1. **Entry is `ریشه`:** `تابع ریشه:` ... `پایان`. A Persian file with `تابع main`, `تابع اصلی` or a `بسته اصلی` line has no entry point (the first two compile as ordinary functions, so the program builds and then does nothing).
+1. **Entry is `ریشه`:** `تابع ریشه:` ... `پایان`. A Persian file with `تابع main`, `تابع اصلی` or a `بسته اصلی` line has no entry point, and the build fails with "نقطه‌ی ورود وجود ندارد" (no entry point).
 2. **`«…»` is a string literal, in Persian files only.** It behaves exactly
    like `"…"`, including `\n` escapes and `+`, so pick whichever reads better:
    `سرچاپ «سلام دنیا»`. It does not nest, for the same reason `"` does not. In
@@ -3386,7 +4140,8 @@ All of §6 applies. In addition:
 4. **Enum patterns in `همخوان` are bare member names** (`سبز:`), not
    `رنگ.سبز:`; the qualified form is a parse error in a pattern.
 5. **`ترابرد` labels are blocks**: each label ends with its own `پایان`, and
-   fallthrough continues into the next label unless you `بشکن`.
+   execution continues into the next label only with `عبور`; otherwise end
+   the label with `بشکن` or `برگردان` (error E339).
 6. **`و` is reserved** and cannot be a name; pick `و۱`, `واحد`, ...
 7. **No `٫` decimal separator**; write `۱۲.۵`.
 8. **Output digits are ASCII** and booleans print as `true`/`false`.
@@ -3422,9 +4177,9 @@ A command-line program with a struct, a vector, a map and a match:
 پایان
 
 تابع سطح از(نمره: صحیح): سطح:
-    اگر نمره >= ۱۷:
+    اگر نمره بزرگتربرابر ۱۷:
         برگشت سطح.زیاد
-    وگرنه نمره >= ۱۲:
+    وگرنه نمره بزرگتربرابر ۱۲:
         برگشت سطح.متوسط
     پایان
     برگشت سطح.کم
@@ -3499,9 +4254,10 @@ when the site is built. Point Persian-speaking users to the matching lesson:
 | Layout DSL `صفحه`                                | <https://www.salamlang.ir/learn/layout/>       |
 | Full Persian/English glossary                    | <https://www.salamlang.ir/learn/keywords/>     |
 
-The web page lessons that follow the layout lesson (all under `https://www.salamlang.ir/learn/`, and in English under
-`https://salamlang.github.io/Salam/learn/`) teach every element, attribute, CSS property and event of the page language with a
-checked example for each: `page-text`, `page-structure`, `page-media`, `page-tables`, `page-forms`, `page-head` for HTML;
-`css-basics`, `css-text`, `css-backgrounds`, `css-borders`, `css-layout`, `css-responsive`, `css-motion`, `css-more` for CSS;
+The page lessons that follow the layout lesson (all under `https://www.salamlang.ir/learn/`, and in English under
+`https://en.salamlang.ir/learn/`) teach every element, attribute and event of the page language with a
+checked example for each: `page-text`, `page-structure`, `page-media`, `page-tables`, `page-forms`, `page-head` for elements;
+`css-basics`, `css-text`, `css-backgrounds`, `css-borders`, `css-layout`, `css-responsive`, `css-motion`, `css-more` for the
+style standard (the URLs keep the old `css` prefix), `layout/native` for native apps and `style-reference` for every property;
 `events-mouse`, `events-keys-forms`, `events-drag-touch`, `events-media-more`, `events-dom` for JavaScript behaviour, and
 `web-projects` for whole pages.

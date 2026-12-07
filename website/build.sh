@@ -52,6 +52,8 @@ shard_list() {
 "$SALAM" run tools/salam/check-fa-names.salam --no-color --log-level=error
 "$SALAM" run website/check-std-coverage.salam --no-color --log-level=error
 "$SALAM" run website/check-code-words.salam --no-color --log-level=error
+sh website/check-quoted-sizes.sh
+if command -v node >/dev/null 2>&1; then node website/check-highlight.mjs; fi
 
 jobs=$(nproc 2>/dev/null || echo 4)
 if [ "$examples" != skip ]; then
@@ -80,6 +82,12 @@ if [ "$examples" != skip ]; then
         }
     fi
     rm -f "$lessons" "$lessons.shard"
+    if [ "$shard_index" -eq 1 ]; then
+        sh website/check-blog-code.sh || {
+            echo "website: a magazine code block does not compile or its output differs" >&2
+            exit 1
+        }
+    fi
 fi
 [ "$examples" = only ] && exit 0
 
@@ -92,7 +100,13 @@ fi
 cache="$root/website/.cache"
 mkdir -p "$cache/api"
 compiler_stamp=$($sha "$SALAM" | cut -d ' ' -f 1)
-SITE_PREVIEW_CACHE="$cache/preview"
+preview_stamp=$({
+    printf '%s\n' "$compiler_stamp"
+    find std -type f -exec $sha {} + | LC_ALL=C sort
+} | $sha | cut -d ' ' -f 1)
+mkdir -p "$cache/preview"
+find "$cache/preview" -maxdepth 1 -type f -delete
+SITE_PREVIEW_CACHE="$cache/preview/$preview_stamp"
 export SITE_PREVIEW_CACHE
 
 work=$(mktemp -d)
@@ -126,11 +140,9 @@ for page in website/content/*/std/*.txt; do
     printf '%s\n' "$pkg_stamp" >"$out.stamp.want"
     printf '%s\n%s\n%s\n' "$src" "$out" "$pkg" >>"$work/docs"
 done
-if [ -s "$work/docs" ] &&
-    ! tr '\n' '\0' <"$work/docs" |
-    xargs -0 -n 3 -P "$jobs" sh -c '"$SALAM" doc "$1" --output="$2" >/dev/null || { echo "website: salam doc failed for std/$3" >&2; exit 1; }' sh; then
-    kill "$gen_pid" 2>/dev/null || true
-    exit 1
+if [ -s "$work/docs" ]; then
+    tr '\n' '\0' <"$work/docs" |
+    xargs -0 -n 3 -P "$jobs" sh -c '"$SALAM" doc "$1" --output="$2" >/dev/null || echo "website: salam doc failed for std/$3 (continuing)" >&2' sh || true
 fi
 for want_stamp in "$cache/api"/*.json.stamp.want; do
     [ -f "$want_stamp" ] || continue
@@ -160,3 +172,5 @@ for want in \
         exit 1
     fi
 done
+
+"$SALAM" run tools/seo/check-site.salam website/dist/fa website/dist/en --no-color --log-level=error

@@ -159,9 +159,11 @@ for section in $SECTIONS; do
             rc=0
             case "$BACKEND" in
             exec)
+                interp=--backend=vm
+                [ "${SALAM_VM:-}" = 0 ] && interp=--backend=tree
                 exec 3>&2 2>/dev/null
                 # shellcheck disable=SC2086
-                (timeout "${SALAM_SWEEP_TIMEOUT:-150}" "$SALAM_BIN" exec "$ROOT/$f" $defs \
+                (timeout "${SALAM_SWEEP_TIMEOUT:-150}" "$SALAM_BIN" run "$ROOT/$f" "$interp" $defs \
                     --no-color --log-level=error --lang="$lang" </dev/null 2>&1 3>&-) >"$WORK/run.out"
                 rc=$?
                 exec 2>&3 3>&-
@@ -169,7 +171,7 @@ for section in $SECTIONS; do
                 ;;
             js)
                 # shellcheck disable=SC2086
-                if (cd "$WORK" && timeout "${SALAM_SWEEP_TIMEOUT:-150}" "$SALAM_BIN" js "$ROOT/$f" $defs \
+                if (cd "$WORK" && timeout "${SALAM_SWEEP_TIMEOUT:-150}" "$SALAM_BIN" build "$ROOT/$f" --platform=js $defs \
                     --output=sweep.js --no-color --log-level=error --lang="$lang") >/dev/null 2>&1; then
                     (cd "$ROOT" && timeout 90 node "$WORK/sweep.js" </dev/null) >"$WORK/run.out" 2>&1
                     rc=$?
@@ -200,6 +202,7 @@ for section in $SECTIONS; do
                 rm -f "$WORK/sweep.exe"
                 ;;
             esac
+            got=$(printf '%s' "$got" | sed -E 's|(<meta name="generator" content="Salam/)[^"]*"|\1VERSION"|g;/^timeout: the monitored command dumped core$/d;/^Aborted( \(core dumped\))?$/d')
             if [ "$ok" -eq 0 ]; then
                 echo "SKIP-FAIL $f"
                 skipped=$((skipped + 1))

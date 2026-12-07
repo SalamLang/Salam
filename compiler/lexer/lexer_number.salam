@@ -7,6 +7,32 @@ include co "../sal_core.salam"
 include tok "../token.salam"
 include wd "../wide.salam"
 
+func note_digit_script(L &: Lx):
+    c := peek(L)
+    mut sc := 1
+    if c == 217:
+        sc = 2
+    else c == 219:
+        sc = 3
+    end
+    if L.num_script == 0:
+        L.num_script = sc
+    else L.num_script != sc:
+        L.num_mixed = true
+    end
+end
+
+func percent_then_digit(L &: Lx, k: int): bool:
+    mut j := k
+    if peek2(L, j) != 32 and peek2(L, j) != 9:
+        ret false
+    end
+    until peek2(L, j) == 32 or peek2(L, j) == 9:
+        j++
+    end
+    ret at_digit(L, j) != 0
+end
+
 func scan_digits(L &: Lx, base: int, bad &: bool): int:
     mut ndig := 0
     mut prev_us := false
@@ -22,6 +48,7 @@ func scan_digits(L &: Lx, base: int, bad &: bool): int:
             if base != 0:
                 adv(L)
             else:
+                note_digit_script(L)
                 _d := take_digit(L)
             end
             ndig++
@@ -63,13 +90,87 @@ func exponent_follows(L &: Lx): bool:
     ret (sign == 43 or sign == 45) and at_digit(L, 2) != 0
 end
 
-func scan_decimal(L &: Lx, b: co.SrcPos, bad &: bool, named &: bool): bool:
+func unit_len_at(L &: Lx, k: int): int:
+    if not is_alpha(peek2(L, k)):
+        ret 0
+    end
+    units := [
+        "px", "em", "rem", "vw", "vh", "vmin", "vmax", "fr", "ms", "s", "deg", "rad", "turn", "dvw",
+        "dvh", "svw", "svh", "lvw", "lvh"
+    ]
+    repeat len(units) in i:
+        u := units[i]
+        ul := str.Len(u)
+        mut same := true
+        repeat ul in j:
+            if peek2(L, k + j) != co.ByteAt(u, j):
+                same = false
+                break
+            end
+        end
+        if same and (not is_ident_cont(peek2(L, k + ul)) or at_persian_punct_at(L, k + ul)):
+            ret ul
+        end
+    end
+    ret 0
+end
+
+func percent_text(clean: str): str:
+    n := str.Len(clean)
+    repeat n in i:
+        c := byte_at(clean, i)
+        if c == 101 or c == 69:
+            mut rest := str.Substr(clean, i + 1, n - i - 1)
+            if str.StartsWith(rest, "+"):
+                rest = str.Substr(rest, 1, str.Len(rest) - 1)
+            end
+            ex := rest.ToInt() - 2
+            ret str.Substr(clean, 0, i) + "e" + ex
+        end
+    end
+    ret clean + "e-2"
+end
+
+func percent_len(L &: Lx): int:
+    mut k := 0
+    if peek(L) == 37:
+        k = 1
+        if not L.layout_attr and percent_then_digit(L, 1):
+            ret 0
+        end
+    else peek(L) == 217 and peek2(L, 1) == 170:
+        k = 2
+    else:
+        ret 0
+    end
+    c := peek2(L, k)
+    if c == 0 or c == 32 or c == 9 or c == 13 or c == 10 or c == 44 or c == 41 or c == 93 or
+        c == 125 or (c == 216 and peek2(L, k + 1) == 140):
+        ret k
+    end
+    ret 0
+end
+
+func scan_decimal(L &: Lx, b: co.SrcPos, bad &: bool, named &: bool, unit &: bool): bool:
     mut is_float := false
     _n1 := scan_digits(L, 0, bad)
     if peek(L) == 46 and at_digit(L, 1) != 0:
         is_float = true
         adv(L)
         _n2 := scan_digits(L, 0, bad)
+    else L.pack == lp.LP_FA and peek(L) == 217 and peek2(L, 1) == 171 and at_digit(L, 2) != 0:
+        is_float = true
+        adv(L)
+        adv(L)
+        _n3 := scan_digits(L, 0, bad)
+    end
+    ulen := unit_len_at(L, 0)
+    if ulen > 0:
+        unit = true
+        repeat ulen:
+            adv(L)
+        end
+        ret is_float
     end
     if (peek(L) == 101 or peek(L) == 69) and (not L.layout_mode or exponent_follows(L)):
         is_float = true
@@ -86,6 +187,7 @@ func scan_decimal(L &: Lx, b: co.SrcPos, bad &: bool, named &: bool): bool:
             if peek(L) == 102:
                 is_float = true
             end
+            named = true
             skip_ident(L)
         else peek(L) == 102 and (not is_ident_cont(peek2(L, 1)) or at_persian_punct_at(L, 1)):
             is_float = true
@@ -99,7 +201,7 @@ func scan_decimal(L &: Lx, b: co.SrcPos, bad &: bool, named &: bool): bool:
 end
 
 func normalize_number(text: str): str:
-    tlen := text.len()
+    tlen := text.Len()
     mut out := str.NewBuilder()
     mut i := 0
     until i < tlen:
@@ -111,6 +213,9 @@ func normalize_number(text: str): str:
         dlen := decimal_digit_at(text, i, tlen - i, val)
         if dlen == 2:
             str.BufAppendChar(out, 48 + val)
+            i += 2
+        else byte_at(text, i) == 217 and byte_at(text, i + 1) == 171:
+            str.BufAppendChar(out, 46)
             i += 2
         else:
             str.BufAppendChar(out, byte_at(text, i))
@@ -125,7 +230,7 @@ end
 func decode_number(clean: str, is_float: bool, overflow &: bool): tok.TokenValue:
     overflow = false
     if is_float:
-        ret tok.ValueFloat(clean.to_float())
+        ret tok.ValueFloat(clean.ToFloat())
     end
     c0 := byte_at(clean, 0)
     c1 := byte_at(clean, 1)
@@ -153,24 +258,57 @@ func scan_number(L &: Lx):
     start := L.pos
     b := lx_pos(L)
     mut bad := false
+    L.num_script = 0
+    L.num_mixed = false
     c1 := peek2(L, 1)
     based := peek(L) == 48 and (
         c1 == 120 or c1 == 88 or c1 == 98 or c1 == 66 or c1 == 111 or c1 == 79
     )
     mut is_float := false
     mut named := false
+    mut unit := false
     if based:
         scan_based_int(L, b, bad)
     else:
-        is_float = scan_decimal(L, b, bad, named)
+        is_float = scan_decimal(L, b, bad, named, unit)
     end
     if bad:
         error_at(L, b, "misplaced '_' separator in numeric literal")
     end
-    text := lex_slice(L, start)
+    if L.num_mixed:
+        error_at(
+            L,
+            b,
+            "a number must use one kind of digits: write all of them as 0-9, as ۰-۹ or as ٠-٩"
+        )
+    end
+    if unit and not L.layout_attr:
+        error_at(
+            L,
+            b,
+            "a unit suffix such as px, em, fr or ms belongs only in a page attribute value; write the plain number here"
+        )
+    end
+    mut pct := 0
+    if not based and not unit and not named:
+        pct = percent_len(L)
+    end
+    text := lex_intern(L, start)
     clean := normalize_number(text)
     mut overflow := false
-    v := decode_number(clean, is_float, overflow)
+    mut v := decode_number(clean, is_float, overflow)
+    if not based and not is_float and not unit and not named and not L.layout_mode and pct == 0 and
+        str.Len(clean) > 1 and byte_at(clean, 0) == 48 and is_digit(byte_at(clean, 1)):
+        error_at(
+            L,
+            b,
+            "a decimal integer cannot start with 0: remove the leading zeros, or write 0o before the digits for an octal number"
+        )
+    end
+    if pct > 0 and not L.layout_attr:
+        v = tok.ValueFloat(percent_text(clean).ToFloat())
+        is_float = true
+    end
     if str.Len(clean) > 0:
         mem.Free(clean as void*)
     end
@@ -180,10 +318,42 @@ func scan_number(L &: Lx):
     if is_float and v.fval * 0.5 == v.fval and v.fval != 0.0:
         error_at(L, b, "floating-point literal is out of range for f64")
     end
-    if not L.layout_mode and (named or at_letter(L)):
-        error_at(L, b, "a name cannot start with a digit; put the digit after a letter, or add a space if you meant a number")
+    if pct > 0:
+        repeat pct:
+            adv(L)
+        end
+        emit_val(L, is_float ? tok.TK_FLOAT : tok.TK_INT, b, lex_intern(L, start), v)
+        ret
+    end
+    if not L.layout_mode and not unit and (named or at_letter(L)):
+        error_at(
+            L,
+            b,
+            "a name cannot start with a digit; put the digit after a letter, or add a space if you meant a number"
+        )
     end
     emit_val(L, is_float ? tok.TK_FLOAT : tok.TK_INT, b, text, v)
+end
+
+func scan_color(L &: Lx):
+    start := L.pos
+    b := lx_pos(L)
+    mut n := 0
+    until hexval(peek2(L, n + 1)) >= 0:
+        n++
+    end
+    after := peek2(L, n + 1)
+    ok := (n == 3 or n == 4 or n == 6 or n == 8) and
+        (not is_ident_cont(after) or at_persian_punct_at(L, n + 1))
+    repeat n + 1:
+        adv(L)
+    end
+    if not ok:
+        skip_ident(L)
+        error_at(L, b, "a colour literal is '#' followed by 3, 4, 6 or 8 hex digits, as in #3366aa")
+    end
+    text := lex_slice(L, start)
+    emit_val(L, tok.TK_STRING, b, text, tok.ValueStr(text))
 end
 
 func at_letter(L &: Lx): bool:
@@ -201,5 +371,6 @@ func at_letter(L &: Lx): bool:
     if cp >= 0x06F0 and cp <= 0x06F9:
         ret false
     end
-    ret (cp >= 0x0620 and cp <= 0x064A) or (cp >= 0x066E and cp <= 0x06D3) or (cp >= 0x06FA and cp <= 0x06FF)
+    ret (cp >= 0x0620 and cp <= 0x064A) or (cp >= 0x066E and cp <= 0x06D3) or
+        (cp >= 0x06FA and cp <= 0x06FF)
 end

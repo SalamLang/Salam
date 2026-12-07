@@ -19,17 +19,44 @@ std/layoutgen/      Salam generator functions (Node in, Output out)
 Any schema file may hold any mix of `LayoutCategory`, `LayoutElement`,
 `LayoutAttribute` and `LayoutValue` consts. Names come from the `@en` and
 `@fa` lines. The first `@en` spelling is the canonical name unless `name` is
-set. Every spelling in either language is accepted in both English and
-Persian files, and spaces, `_`, `-` and ZWNJ are ignored when names are
-compared.
+set. Spaces, `_`, `-` and ZWNJ are ignored when names are compared. A page
+accepts only the names of its own language, see "One language per page"
+below.
+
+An English file has one official spelling for each attribute and element
+name, the one with spaces: `font size`, not `font_size` or `font-size`.
+The loose comparison above still finds the name, and the compiler then
+reports E235 with `help: write 'font size'`, for attributes, state prefixed
+attributes (`hover background`) and elements (`word break`). Only names the
+schema knows are checked, so a component parameter such as `change_value`
+keeps its underscore. Persian files are not checked.
 
 CSS values are the exception. An English file accepts only the `@en`
 spellings of keywords and units, ASCII digits, `,` and `%`. A Persian file
 accepts both, plus Persian digits, `،` and `٪`.
 
+## One language per page
+
+A Persian page (`صفحه:`, a Persian file) writes only Persian names, an
+English page (`page:`) only English names. Three errors report the other
+language, each with `help: write 'X'` (the exact replacement) and a safe fix
+that `salam check --fix` applies:
+
+| code | what                                                                                  |
+| ---- | ------------------------------------------------------------------------------------- |
+| E301 | an element name of the other language (`button` in a Persian page, `دکمه` in English) |
+| E302 | an attribute or style property name of the other language, with its state prefix      |
+| E303 | a style keyword value of the other language (`layout = "row"` in a Persian page)      |
+
+A name spelled the same in both languages passes, and so does a name with no
+spelling in the page language. Free text is never checked: IDs, content, URLs,
+class names, user component names, `data x` and `aria x` attributes, colours,
+numbers and units. The full rule and its exceptions are in
+`docs/design/ONE_LANGUAGE.md`.
+
 ## Elements
 
-```salam
+```salam fragment
 @en "link" "a"
 @fa "پیوند"
 pub const link := LayoutElement {
@@ -60,6 +87,7 @@ pub const link := LayoutElement {
 | `placement`             | `"head"` sends the tag to `<head>`                                                                                                              |
 | `position`              | `"first"`: must be the first element inside its parent (E125)                                                                                   |
 | `styled`                | `false` rejects CSS attributes on this element                                                                                                  |
+| `native`                | `""` (portable), `"skip"` (web metadata, W166 and ignored with `--ui=native`) or `"no"` (needs a browser, E165 with `--ui=native`)              |
 
 ### Context variants
 
@@ -69,7 +97,7 @@ with the most rules, then falls back to the variant with no rules. A schema
 where two rule-less variants share a spelling is rejected. Example: `header`
 is `<header>` by default and `<thead>` inside `table`:
 
-```salam
+```salam fragment
 @en "header" "thead"
 @fa "سرصفحه"
 pub const table_header := LayoutElement {
@@ -83,9 +111,9 @@ pub const table_header := LayoutElement {
 
 ## Attributes
 
-```salam
-@en "url" "source" "href" "src"
-@fa "نشانی" "منبع" "منبع رسانه"
+```salam fragment
+@en "url"
+@fa "نشانی"
 pub const url := LayoutAttribute {
     generated_name = "href"
     value_type = "url"
@@ -102,6 +130,12 @@ pub const url := LayoutAttribute {
 | `elements`       | scope; empty means every element                                                                                                                                                                                        |
 | `multiple`       | the value is a space-separated list, each item validated                                                                                                                                                                |
 | `default`        | emitted when the attribute is absent (scoped attributes only)                                                                                                                                                           |
+| `native`         | `""` (portable), `"skip"` (only matters on the web; W166 with `--ui=native`) or `"no"` (needs a browser; E165 with `--ui=native`)                                                                                       |
+
+`native` only matters when a page is checked for the native target
+(`salam check --ui=native`); the web output never changes. An attribute that
+is scoped only to `"no"` or `"skip"` elements needs no `native` of its own.
+See `docs/design/NATIVE_UI.md`.
 
 The same name may be declared once per scope. Lookup tries the element-scoped
 entry first, then the global one. Unknown attributes are errors, and so are
@@ -120,7 +154,7 @@ Value types: `string`, `token` (one word, no spaces), `int`, `uint`, `float`,
 
 ## Functions
 
-```salam
+```salam fragment
 @en "rotate"
 @fa "چرخش"
 pub const css_fn_rotate := LayoutFunction { generated_name = "rotate" args = "angle" }
@@ -143,7 +177,7 @@ comes after a `/`. `seq:number+percentage*3|/number+percentage` is the modern
 
 ## Values
 
-```salam
+```salam fragment
 @en "jalali date"
 @fa "تاریخ شمسی"
 pub const it_jalali_date := LayoutValue { group = "input_type" generated_value = "jalali date" generator = "jalali_date" }
@@ -157,7 +191,7 @@ attribute itself is not printed.
 
 A std generator is a function in `std/layoutgen`:
 
-```salam
+```salam fragment
 pub func jalali_date(n: Node): Output:
     mut o := Output {}
     o.html = "<input type=\"text\"" + n.attrs + ClassAttr(n, n.uid) + ">"
@@ -175,6 +209,18 @@ raw attribute via `Get`/`Has`. `Output` has `html`, `css`, `js`, `head`, plus
 elements use them. All generator calls on a page run in one batch in the
 compiler's interpreter. If one fails, the build reports E123.
 
+`design` and `theme` are schema attributes with no `elements` list, so they are
+valid on every element; `palette` and `design tokens` list `["page"]`. When an
+element sets `design`, the compiler adds the marker attribute `data-ds-off` (the
+element and everything under it, until a nested `design` says otherwise) or
+`data-ds-on` to each element of that scope, and tells `design_page` through the
+node keys `ds-scoped` and `ds-first`. `layoutgen.Emit` then limits the design
+rules of a generator to elements without `data-ds-off` (or, when the page has no
+design, to elements with `data-ds-on`) and `EmitFor` copies the marker onto the
+parts a generator builds itself (the `data-slot` elements and icons). The
+`*_MIN_CSS` constants hold the rules a component needs with no design, and they
+are never limited. See `docs/design/DESIGN_SYSTEMS.md`.
+
 ## Tests
 
 Every layout test lives under `tests/{en,fa}/layout/`, split by subject:
@@ -188,7 +234,10 @@ Every layout test lives under `tests/{en,fa}/layout/`, split by subject:
 | `errors/`     | everything that must be rejected                            |
 
 A success test is a page build plus `// EXPECT:` substrings, with
-`// EXPECT-NOT:` for text that must not appear. A failure test is
+`// EXPECT-NOT:` for text that must not appear. A success `// EXPECT:` is
+matched only against the lines the page adds to the empty page's output, so
+the base style sheet cannot satisfy it; `// EXPECT-BASE:` (Persian `انتظار پایه`)
+checks the whole output, for defaults such as `<html lang="en" dir="ltr">`. A failure test is
 `// EXPECT: E0xx` plus `// EXPECT-MSG:`. A `.salam` file left directly in
 `tests/{en,fa}/layout/` belongs to no subdirectory and so would never run;
 the runner reports that as a failure rather than skipping it. Run the lot, or

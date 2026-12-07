@@ -1,10 +1,9 @@
 # Design: `salam lsp`, the Salam language server
 
-Status: **phase 1 and most of phase 2 implemented** on the `feat/lsp`
-branch (2026-10-22). `salam lsp` runs today in Visual Studio Code, Neovim,
+Status: **phase 1 and most of phase 2 implemented**. `salam lsp` runs today in Visual Studio Code, Neovim,
 Emacs, Sublime Text, Kate, Helix and JetBrains IDEs (through LSP4IJ); the
 user guide is [`docs/LSP.md`](../LSP.md) and the end-to-end tests are
-`tools/lsp/test_lsp.py`. What is built and what is left is listed under
+`tools/lsp/test_lsp.salam` (`salam run tools/lsp/test_lsp.salam ./salam`). What is built and what is left is listed under
 [Progress](#progress) at the end.
 
 The bar is GoLand: diagnostics as you type, completion that knows types,
@@ -199,7 +198,7 @@ each. The phase column refers to the roadmap at the end.
     itself; the server asks for the English code and the Persian message
     separately.
   - `codeDescription.href`: a page per code on the site,
-    `https://salamlang.github.io/Salam/errors/E085/`, generated from the same
+    `https://en.salamlang.ir/errors/E085/`, generated from the same
     text `salam_docs` serves for `E085`.
   - `source: "salam"`, `severity` from the level.
   - `tags`: `Unnecessary` for unused imports, functions and parameters (they
@@ -345,7 +344,7 @@ Quick fixes:
   `each` / `repeat` / `until`, `return` to `ret`, `elif` to `else`,
   `let` / `var` to `:=` / `mut`, `=>` to `:`, `def` / `class` to `func` /
   `struct`. `p_foreign_error` already knows each case; it gains a fix.
-- Add `defer x.free()` where the ownership checker reports a leak, and remove
+- Add `defer x.Free()` where the ownership checker reports a leak, and remove
   a second `free` it reports as a double free.
 
 Refactorings (`refactor.*`):
@@ -495,7 +494,7 @@ The server is the product; each client is configuration plus a little UI.
 
 | Editor | Client | Work |
 | --- | --- | --- |
-| Visual Studio Code | `vscode-languageclient` from `extensions/vscode` (the extension is Salam compiled with `salam js`, so it needs bindings for the client library) | replaces the hand-written format provider; adds settings UI |
+| Visual Studio Code | `vscode-languageclient` from `extensions/vscode` (the extension is Salam compiled with `salam build --platform=js`, so it needs bindings for the client library) | replaces the hand-written format provider; adds settings UI |
 | JetBrains (IntelliJ IDEA, GoLand, CLion, PyCharm, WebStorm, Rider) | the platform's built-in LSP API, plus LSP4IJ for the free editions | a small plugin: file type, the existing `Salam.xml` highlighting as fallback, the server launcher, run configurations |
 | Neovim | built-in client, an `nvim-lspconfig` entry | replace the `inspect` polling in `lua/salam/init.lua` |
 | Emacs | `eglot` (built-in since 29) and `lsp-mode` | one entry in `salam-mode.el` |
@@ -562,7 +561,7 @@ transcript tests, so a client always sees an honest capability list.
 
 ## Progress
 
-Built, with tests in `tools/lsp/test_lsp.py`:
+Built, with tests in `tools/lsp/test_lsp.salam`:
 
 - `salam lsp` and the `--analyze` worker, one short-lived worker process per
   analysis instead of the long-lived one described above. It sidesteps the
@@ -593,7 +592,7 @@ Built, with tests in `tools/lsp/test_lsp.py`:
   lsp-mode), a JetBrains plugin on LSP4IJ (`extensions/jetbrains/plugin`,
   built with javac alone and smoke-tested in CI without an IDE), and
   documented setups for Sublime Text, Kate and Helix.
-- `tools/lsp/sweep.py` runs the worker on all 6,300 files under `tests/` and
+- `tools/lsp/sweep.salam` runs the worker on all 6,300 files under `tests/` and
   `std/` and checks that every reference spells the symbol it points at;
   it is clean.
 
@@ -602,7 +601,7 @@ Also built since:
 - `salam dap`, a Debug Adapter Protocol server that builds the program with
   debug information and hands the session to gdb (14+) or lldb-dap;
   breakpoints, stepping and locals work in `.salam` files. The Visual Studio Code
-  extension registers it; `tools/lsp/test_dap.py` drives a real gdb session in
+  extension registers it; `tools/lsp/test_dap.salam` drives a real gdb session in
   CI.
 - Pull diagnostics (`textDocument/diagnostic`, `workspace/diagnostic` from the
   index) and colour swatches for hex colours.
@@ -611,7 +610,7 @@ Also built since:
   way the compiler does. It parses 97.8% of the 4,230 valid Salam files in the
   repository with no error node; Neovim gets its queries from the Vim plugin.
 - Salam run configurations in the JetBrains plugin (`salam run` or
-  `salam exec`, arguments, working directory) with a run marker beside
+  `salam run --backend=vm`, arguments, working directory) with a run marker beside
   `func main`. The plugin now compiles against IntelliJ IDEA Community 2024.2
   and CI runs the Plugin Verifier on it.
 - Structured fixes (change 3). The logger records `lg.Fix` entries next to

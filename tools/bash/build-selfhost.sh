@@ -100,6 +100,12 @@ fi
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 
+# The stage 1 compiler is run by this path, so a bare name must not go to PATH.
+case $OUT in
+/* | [A-Za-z]:*) ;;
+*) OUT=$(pwd)/$OUT ;;
+esac
+
 export SALAM_STD="$ROOT/std"
 
 set --
@@ -122,8 +128,8 @@ set -- "$@" "-dSALAM_GIT_DATE=\"$STAMP_DATE\"" "-dSALAM_GIT_DIRTY=\"$STAMP_DIRTY
 
 # A seed older than the incremental summary pass needs about 6 GB to analyse
 # the compiler, more than a 32-bit process can address, so a 32-bit host runs
-# the seed without the ownership checks. A compiler built from this tree needs
-# about 1 GB, so the second stage keeps them.
+# the seed without the ownership checks. The compiler built from this tree has
+# outgrown a 32-bit address space too, so a 32-bit host skips them in every stage.
 OWN=
 if [ "$(getconf LONG_BIT 2>/dev/null)" = 32 ]; then
     OWN=--ownership=off
@@ -134,7 +140,7 @@ echo "output : $OUT"
 
 if [ -n "$EMBED_DIR" ] && [ "$SEED_IS_BUILDER" = 0 ]; then
     echo "stage 1: a plain compiler, to build the embedded one with"
-    "$SEED" build --backend=c "$ROOT/compiler/main.salam" --output="$OUT.stage1" $OWN
+    "$SEED" build --backend=c "$ROOT/compiler/main.salam" --output="$OUT.stage1" --spelling=off --log-level=warn $OWN
     BUILDER=$OUT.stage1
 else
     if [ "$SEED_IS_BUILDER" = 1 ]; then
@@ -143,10 +149,12 @@ else
     BUILDER=$SEED
 fi
 
-if [ -n "$EMBED_DIR" ]; then
+if [ -n "$EMBED_DIR" ] && [ "$(getconf LONG_BIT 2>/dev/null)" != 32 ]; then
     OWN=
 fi
-"$BUILDER" build "$ROOT/compiler/main.salam" --output="$OUT" "$@" $OWN
+# An explicit -O2 keeps the compiler itself on the LLVM or C backend: the
+# native backend is only the default of a build that names no optimization.
+"$BUILDER" build "$ROOT/compiler/main.salam" --output="$OUT" -O2 "$@" --spelling=off --log-level=warn $OWN
 rm -f "$OUT.stage1"
 
 [ -x "$OUT" ] || {

@@ -1,12 +1,11 @@
 /*
- * Salam Programming Language (2024-2026)
+ * Salam Programming Language (2018-2026)
  *
  *   +-------------------+
  *   |     S A L A M     |
  *   +-------------------+
  *
  * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
- * Born from a decade of language design experience (since 2018)
  *
  * Repository: https://github.com/SalamLang/Salam
  *
@@ -14,6 +13,7 @@
 
 package email
 
+import mem
 import str
 import conv
 import net.tcp
@@ -32,7 +32,7 @@ pub struct IMAPClient:
     pub secure: bool = false
     @en "tls_idx"
     @fa "شناسه درونی تی‌ال‌اس"
-    pub tls_idx: int = 0 - 1
+    pub tls_idx: int = -1
     @en "ok"
     @fa "سالم"
     pub ok: bool = false
@@ -59,16 +59,16 @@ pub struct IMAPReply:
 end
 
 func _imap_tls_store(tc: tls.Conn): int:
-    _imap_tls_slots.push(tc)
-    ret _imap_tls_slots.len() - 1
+    _imap_tls_slots.Push(tc)
+    ret _imap_tls_slots.Len() - 1
 end
 
 func _imap_tls_get(idx: int): tls.Conn:
-    ret _imap_tls_slots.get(idx)
+    ret _imap_tls_slots.Get(idx)
 end
 
 func _imap_tls_put(idx: int, tc: tls.Conn):
-    _imap_tls_slots.set(idx, tc)
+    _imap_tls_slots.Set(idx, tc)
 end
 
 func _imap_fill(c &: IMAPClient):
@@ -80,37 +80,56 @@ func _imap_fill(c &: IMAPClient):
     else:
         chunk = tcp.Read(c.conn, 4096)
     end
-    c.rxbuf += chunk
+    if chunk.Len() == 0:
+        if not c.secure: mem.Free(chunk as void*) end
+        ret
+    end
+    old := c.rxbuf
+    c.rxbuf = old + chunk
+    if old.Len() > 0: mem.Free(old as void*) end
+    mem.Free(chunk as void*)
 end
 
 func _imap_read_line(c &: IMAPClient, eof &: bool): str:
     eof = false
-    mut idx := c.rxbuf.find("\r\n")
+    mut idx := c.rxbuf.Find("\r\n")
     mut tries := 0
     until idx < 0 and tries < 200:
         _imap_fill(c)
-        idx = c.rxbuf.find("\r\n")
+        idx = c.rxbuf.Find("\r\n")
         tries++
     end
     if idx < 0:
         line := c.rxbuf
         c.rxbuf = ""
         eof = true
+        if line.Len() == 0: ret str.Clone("") end
         ret line
     end
-    line := c.rxbuf.substr(0, idx)
-    c.rxbuf = c.rxbuf.substr(idx + 2, c.rxbuf.len() - idx - 2)
+    old := c.rxbuf
+    line := old.Substr(0, idx)
+    mut rest := old.Substr(idx + 2, old.Len() - idx - 2)
+    if rest.Len() == 0:
+        mem.Free(rest as void*)
+        rest = ""
+    end
+    c.rxbuf = rest
+    mem.Free(old as void*)
     ret line
 end
 
 func _imap_send_line(c &: IMAPClient, line: str): int:
+    data := line + "\r\n"
+    mut n := 0
     if c.secure:
         mut tc := _imap_tls_get(c.tls_idx)
-        n := tls.Write(tc, line + "\r\n")
+        n = tls.Write(tc, data)
         _imap_tls_put(c.tls_idx, tc)
-        ret n
+    else:
+        n = tcp.Write(c.conn, data)
     end
-    ret tcp.Write(c.conn, line + "\r\n")
+    mem.Free(data as void*)
+    ret n
 end
 
 func _imap_next_tag(c &: IMAPClient): str:
@@ -126,18 +145,31 @@ func _imap_read_reply(c &: IMAPClient, tag: str): IMAPReply:
         safety++
         mut eof := false
         line := _imap_read_line(c, eof)
-        if line.len() >= tag.len() and line.substr(0, tag.len()) == tag:
+        if line.StartsWith(tag):
             r.status = line
             r.ok = str.Contains(line, " OK")
             done = true
         else:
-            r.lines.push(line)
+            r.lines.Push(line)
             if eof or safety > 10000:
                 done = true
             end
         end
     end
     ret r
+end
+
+func _imap_accepted(c &: IMAPClient, cmd: str): bool:
+    mut r := Command(c, cmd)
+    ok := r.ok
+    FreeReply(r)
+    ret ok
+end
+
+func _imap_lines(c &: IMAPClient, cmd: str): Vector<str>:
+    r := Command(c, cmd)
+    if r.status.Len() > 0: mem.Free(r.status as void*) end
+    ret r.lines
 end
 
 func _imap_connect_common(conn: tcp.Conn): IMAPClient:
@@ -149,6 +181,7 @@ func _imap_connect_common(conn: tcp.Conn): IMAPClient:
     mut eof := false
     greeting := _imap_read_line(c, eof)
     c.ok = str.Contains(greeting, "* OK")
+    mem.Free(greeting as void*)
     ret c
 end
 
@@ -165,14 +198,19 @@ pub func DialIMAPTLS(host: str, port: int): IMAPClient:
     tc := tls.Dial(host, port, cfg)
     mut c := IMAPClient {}
     c.secure = true
-    c.tls_idx = _imap_tls_store(tc)
     if not tls.ConnOk(tc):
+        mut dead := tc
+        tls.FreeError(dead)
+        tls.Close(dead)
+        c.tls_idx = _imap_tls_store(tls.Conn {})
         c.ok = false
         ret c
     end
+    c.tls_idx = _imap_tls_store(tc)
     mut eof := false
     greeting := _imap_read_line(c, eof)
     c.ok = str.Contains(greeting, "* OK")
+    mem.Free(greeting as void*)
     ret c
 end
 
@@ -181,48 +219,67 @@ end
 pub func Command(c &: IMAPClient, cmd: str): IMAPReply:
     tag := _imap_next_tag(c)
     _imap_send_line(c, tag + " " + cmd)
-    ret _imap_read_reply(c, tag)
+    reply := _imap_read_reply(c, tag)
+    mem.Free(tag as void*)
+    ret reply
+end
+
+@en "FreeReply"
+@fa "آزادسازی پاسخ"
+pub func FreeReply(r &: IMAPReply):
+    if r.status.Len() > 0: mem.Free(r.status as void*) end
+    r.status = ""
+    repeat r.lines.Len() in i:
+        mem.Free(r.lines.Get(i) as void*)
+    end
+    r.lines.Free()
+    r.ok = false
+end
+
+@en "FreeIMAP"
+@fa "آزادسازی آی‌مپ"
+pub func FreeIMAP(c &: IMAPClient):
+    if c.rxbuf.Len() > 0: mem.Free(c.rxbuf as void*) end
+    c.rxbuf = ""
 end
 
 @en "Login"
 @fa "ورود"
 pub func Login(c &: IMAPClient, username: str, password: str): bool:
-    r := Command(c, "LOGIN \"" + username + "\" \"" + password + "\"")
-    ret r.ok
+    ret _imap_accepted(c, "LOGIN \"" + username + "\" \"" + password + "\"")
 end
 
 @en "LoginXOAuth2"
 @fa "ورود ایکس‌اواث۲"
 pub func LoginXOAuth2(c &: IMAPClient, username: str, access_token: str): bool:
-    r := Command(c, "AUTHENTICATE XOAUTH2 " + BuildXOAuth2(username, access_token))
-    ret r.ok
+    token := BuildXOAuth2(username, access_token)
+    ok := _imap_accepted(c, "AUTHENTICATE XOAUTH2 " + token)
+    mem.Free(token as void*)
+    ret ok
 end
 
 @en "Select"
 @fa "انتخاب"
 pub func Select(c &: IMAPClient, mailbox: str): bool:
-    r := Command(c, "SELECT \"" + mailbox + "\"")
-    ret r.ok
+    ret _imap_accepted(c, "SELECT \"" + mailbox + "\"")
 end
 
 @en "List"
 @fa "فهرست صندوق‌ها"
 pub func List(c &: IMAPClient, reference: str, pattern: str): Vector<str>:
-    r := Command(c, "LIST \"" + reference + "\" \"" + pattern + "\"")
-    ret r.lines
+    ret _imap_lines(c, "LIST \"" + reference + "\" \"" + pattern + "\"")
 end
 
 @en "Fetch"
 @fa "دریافت پیام‌ها"
 pub func Fetch(c &: IMAPClient, seq: str, items: str): Vector<str>:
-    r := Command(c, "FETCH " + seq + " (" + items + ")")
-    ret r.lines
+    ret _imap_lines(c, "FETCH " + seq + " (" + items + ")")
 end
 
 @en "Logout"
 @fa "خروج آی‌مپ"
 pub func Logout(c &: IMAPClient):
-    Command(c, "LOGOUT")
+    _imap_accepted(c, "LOGOUT")
     if c.secure:
         mut tc := _imap_tls_get(c.tls_idx)
         tls.Close(tc)

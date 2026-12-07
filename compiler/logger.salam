@@ -1,12 +1,11 @@
 /*
- * Salam Programming Language (2024-2026)
+ * Salam Programming Language (2018-2026)
  *
  *   +-------------------+
  *   |     S A L A M     |
  *   +-------------------+
  *
  * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
- * Born from a decade of language design experience (since 2018)
  *
  * Repository: https://github.com/SalamLang/Salam
  *
@@ -22,6 +21,9 @@ import time
 include dr "diag_render.salam"
 include co "sal_core.salam"
 include i18 "i18n.salam"
+
+pub const DIAG_SHOW_CAP := 100
+pub const FILE_SCOPE_MARK := "__salamfile"
 
 pub const LOG_TRACE := 0
 pub const LOG_DEBUG := 1
@@ -51,15 +53,21 @@ mut g_record_on := false
 
 mut g_records := Vector {} as Vector<Record>
 mut g_error_total := 0
+mut g_shown_keys := Vector {} as Vector<str>
+mut g_shown_n := Vector {} as Vector<int>
 mut g_fixes := Vector {} as Vector<Fix>
 mut g_staged := Vector {} as Vector<Fix>
+
+mut g_label := ""
+
+mut g_extra := Vector {} as Vector<dr.Label>
 
 pub struct Record:
     pub level: int = 0
     pub file: str = ""
     pub line: int = 0
     pub col: int = 0
-    pub index: int = 0 - 1
+    pub index: int = -1
     pub length: int = 0
     pub help: str = ""
     pub msg: str = ""
@@ -133,14 +141,14 @@ func split_code_prefix(msg: str, is_error &: bool, code &: int): str:
     end
     is_error = c0 == 69
     code = (d1 - 48) * 100 + (d2 - 48) * 10 + (d3 - 48)
-    ret msg.substr(6, n - 6)
+    ret msg.Substr(6, n - 6)
 end
 
 func find_src(lgr: Logger, file: str): str:
-    n := lgr.src_table.len()
+    n := lgr.src_table.Len()
     mut i := 0
     until i < n:
-        e := lgr.src_table.get(i)
+        e := lgr.src_table.Get(i)
         if str.Equals(e.file, file):
             ret e.text
         end
@@ -152,18 +160,70 @@ func find_src(lgr: Logger, file: str): str:
     ret lgr.src_text
 end
 
-func render_rich(lgr: Logger, level: int, file: str, line: int, col: int, help: str, msg: str): str:
+func clear_staged():
+    g_staged.Clear()
+    g_label = ""
+    g_extra.Clear()
+end
+
+func staged_fixes(): str:
+    mut out := ""
+    mut last := ""
+    each f in g_staged:
+        if not str.Equals(f.title, last):
+            if str.Len(out) > 0:
+                out += "\n"
+            end
+            out += f.title
+            last = f.title
+        end
+    end
+    ret out
+end
+
+func render_rich(
+    lgr: Logger,
+    level: int,
+    file: str,
+    line: int,
+    col: int,
+    length: int,
+    help: str,
+    msg: str
+): str:
     mut is_error := level == LOG_ERROR
     mut code := 0
     body := split_code_prefix(msg, is_error, code)
     lvl := is_error ? "error" : "warning"
     src := find_src(lgr, file)
-    ret dr.RenderAt(
-        lvl, code, is_error, file, line, col, 0, src, str.Len(src), body, help, lgr.diag_style, lgr.diag_format, lgr.color
+    mut fixes := ""
+    if lgr.diag_style == 0 and lgr.diag_format == 0:
+        fixes = staged_fixes()
+    end
+    ret dr.RenderAtX(
+        lvl,
+        code,
+        is_error,
+        file,
+        line,
+        col,
+        length,
+        src,
+        str.Len(src),
+        body,
+        help,
+        lgr.diag_style,
+        lgr.diag_format,
+        lgr.color,
+        g_label,
+        fixes,
+        g_extra
     )
 end
 
-func record(level: int, file: str, line: int, col: int, index: int, length: int, help: str, msg: str):
+func record(
+    level: int, file: str, line: int, col: int, index: int, length: int, help: str, msg: str
+):
     if not g_record_on or level < LOG_WARN or level > LOG_ERROR:
         ret
     end
@@ -176,20 +236,21 @@ func record(level: int, file: str, line: int, col: int, index: int, length: int,
     r.length = length
     r.help = help
     r.msg = msg
-    rec := g_records.len()
-    g_records.push(r)
+    rec := g_records.Len()
+    g_records.Push(r)
     each f in g_staged:
         mut x := f
         x.rec = rec
         if str.Len(x.file) == 0:
             x.file = file
         end
-        g_fixes.push(x)
+        g_fixes.Push(x)
     end
 end
 
 func ident_byte(b: int): bool:
-    ret (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 95 or b >= 128
+    ret (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 95 or
+        b >= 128
 end
 
 func find_word(text: str, word: str, b: int, lim: int): int:
@@ -203,7 +264,7 @@ func find_word(text: str, word: str, b: int, lim: int): int:
         end
         i = str.IndexFrom(text, word, i + 1)
     end
-    ret 0 - 1
+    ret -1
 end
 
 func line_start_of(text: str, i: int): int:
@@ -242,17 +303,17 @@ end
 func fixes_json(lgr: Logger, file: str): str:
     mut parts := Vector {} as Vector<str>
     mut k := 0
-    until k < g_staged.len():
-        f0 := g_staged.get(k)
+    until k < g_staged.Len():
+        f0 := g_staged.Get(k)
         mut k2 := k + 1
-        until k2 < g_staged.len() and str.Equals(g_staged.get(k2).title, f0.title):
+        until k2 < g_staged.Len() and str.Equals(g_staged.Get(k2).title, f0.title):
             k2++
         end
         mut edits := Vector {} as Vector<str>
         mut ok := true
         mut q := k
         until q < k2:
-            fq := g_staged.get(q)
+            fq := g_staged.Get(q)
             ffile := str.Len(fq.file) > 0 ? fq.file : file
             text := find_src(lgr, ffile)
             mut b := 0
@@ -262,25 +323,33 @@ func fixes_json(lgr: Logger, file: str): str:
                 mut ln := 0
                 mut col := 0
                 line_no_col(text, b, ln, col)
-                edits.push(`{"file":"` + dr.JsonEscape(ffile) + `","offset":` + b + `,"length":` + (e - b) + `,"line":` + ln + `,"column":` + col + `,"text":"` + dr.JsonEscape(nt) + `"}`)
+                edits.Push(
+                    `{"file":"` + dr.JsonEscape(ffile) + `","offset":` + b + `,"length":` +
+                        (e - b) + `,"line":` + ln + `,"column":` + col + `,"text":"` +
+                        dr.JsonEscape(nt) + `"}`
+                )
             else:
                 ok = false
             end
             q++
         end
-        if ok and edits.len() > 0:
-            parts.push(`{"title":"` + dr.JsonEscape(f0.title) + `","preferred":` + (f0.preferred ? "true" : "false") + `,"safe":` + (f0.safe ? "true" : "false") + `,"edits":[` + str.Join(edits, ",") + "]}")
+        if ok and edits.Len() > 0:
+            parts.Push(
+                `{"title":"` + dr.JsonEscape(f0.title) + `","preferred":` +
+                    (f0.preferred ? "true" : "false") + `,"safe":` + (f0.safe ? "true" : "false") +
+                    `,"edits":[` + str.Join(edits, ",") + "]}"
+            )
         end
-        edits.free()
+        edits.Free()
         k = k2
     end
     out := str.Join(parts, ",")
-    parts.free()
+    parts.Free()
     ret out
 end
 
 func with_fixes(lgr: Logger, file: str, text: str): str:
-    if g_staged.len() == 0:
+    if g_staged.Len() == 0:
         ret text
     end
     if lgr.diag_format == 1:
@@ -291,34 +360,61 @@ func with_fixes(lgr: Logger, file: str, text: str): str:
         end
         ret str.Substr(text, 0, n - 2) + `,"fixes":[` + fj + "]}\n"
     end
-    if lgr.diag_format != 0 or lgr.diag_style != 0:
-        ret text
-    end
-    n := str.Len(text)
-    mut ls := n > 0 ? n - 1 : 0
-    until ls > 0 and byte_at(text, ls - 1) != 10:
-        ls--
-    end
-    bar := str.IndexFrom(text, "|", ls)
-    pad := " ".repeat(bar > ls ? bar - ls : 2)
-    mut out := text
-    mut last := ""
-    each f in g_staged:
-        if not str.Equals(f.title, last):
-            out = out + pad + "= " + i18.Tr("fix") + ": " + f.title + "\n"
-            last = f.title
-        end
-    end
-    ret out
+    ret text
 end
 
-func emit_at(lgr: Logger, phase: int, level: int, file: str, line: int, col: int, help: str, msg: str):
+func over_cap(lgr: Logger, level: int, file: str): bool:
+    if g_capture_on or lgr.diag_format != 0 or (level != LOG_ERROR and level != LOG_WARN):
+        ret false
+    end
+    key := (level == LOG_ERROR ? "e:" : "w:") + file
+    mut slot := -1
+    repeat g_shown_keys.Len() in i:
+        if str.Equals(g_shown_keys.Get(i), key):
+            slot = i
+            break
+        end
+    end
+    if slot < 0:
+        g_shown_keys.Push(key)
+        g_shown_n.Push(0)
+        slot = g_shown_keys.Len() - 1
+    end
+    n := g_shown_n.Get(slot)
+    g_shown_n.Set(slot, n + 1)
+    if n < DIAG_SHOW_CAP:
+        ret false
+    end
+    if n == DIAG_SHOW_CAP:
+        fmt := level == LOG_ERROR ? i18.Tr("too many errors in '%s': only the first %d are shown") : i18.Tr("too many warnings in '%s': only the first %d are shown")
+        io.EPrintln(co.Format2(fmt, co.ArgStr(file), co.ArgInt(DIAG_SHOW_CAP as i64)))
+    end
+    ret true
+end
+
+func emit_at(
+    lgr: Logger,
+    phase: int,
+    level: int,
+    file: str,
+    line: int,
+    col: int,
+    length: int,
+    help: str,
+    msg: str
+):
     if not Enabled(lgr, level):
         ret
     end
+    if over_cap(lgr, level, file):
+        ret
+    end
     if g_capture_on:
-        if lgr.diag_rich and str.Len(file) > 0 and line > 0 and (level == LOG_ERROR or level == LOG_WARN):
-            g_capture_buf += with_fixes(lgr, file, render_rich(lgr, level, file, line, col, help, msg))
+        if lgr.diag_rich and str.Len(file) > 0 and line > 0 and
+            (level == LOG_ERROR or level == LOG_WARN):
+            g_capture_buf += with_fixes(
+                lgr, file, render_rich(lgr, level, file, line, col, length, help, msg)
+            )
         else:
             g_capture_buf += FormatPlain(lgr, phase, level, file, line, col, msg) + "\n"
             if str.Len(help) > 0:
@@ -327,8 +423,9 @@ func emit_at(lgr: Logger, phase: int, level: int, file: str, line: int, col: int
         end
         ret
     end
-    if lgr.diag_rich and str.Len(file) > 0 and line > 0 and (level == LOG_ERROR or level == LOG_WARN):
-        io.EPrint(with_fixes(lgr, file, render_rich(lgr, level, file, line, col, help, msg)))
+    if lgr.diag_rich and str.Len(file) > 0 and line > 0 and
+        (level == LOG_ERROR or level == LOG_WARN):
+        io.EPrint(with_fixes(lgr, file, render_rich(lgr, level, file, line, col, length, help, msg)))
         ret
     end
     io.EPrintln(FormatPlain(lgr, phase, level, file, line, col, msg))
@@ -341,6 +438,48 @@ func note_error(lgr: Logger, level: int):
     if level == LOG_ERROR and Enabled(lgr, level):
         g_error_total++
     end
+end
+
+func plain_col(lgr: Logger, file: str, line: int, col: int): int:
+    if col <= 1 or line <= 0:
+        ret col
+    end
+    each e in lgr.src_table:
+        if str.Equals(e.file, file):
+            ret dr.CharCol(e.text, line, col)
+        end
+    end
+    if os.Exists(file) and not os.IsDir(file):
+        text := io.ReadFile(file)
+        cc := dr.CharCol(text, line, col)
+        ret cc
+    end
+    ret col
+end
+
+func source_names(text: str): str:
+    mut out := text
+    mut from := 0
+    mut hit := str.IndexFrom(out, FILE_SCOPE_MARK, from)
+    until hit >= 0:
+        digits := hit + FILE_SCOPE_MARK.Len()
+        mut end0 := digits
+        until end0 < out.Len() and byte_at(out, end0) >= 48 and byte_at(out, end0) <= 57:
+            end0++
+        end
+        if hit > 0 and ident_byte(byte_at(out, hit - 1)) and end0 > digits:
+            out = str.Substr(out, 0, hit) + str.Substr(out, end0, out.Len() - end0)
+            from = hit
+        else:
+            from = end0
+        end
+        hit = str.IndexFrom(out, FILE_SCOPE_MARK, from)
+    end
+    ret out
+end
+
+pub func SourceNames(text: str): str:
+    ret source_names(text)
 end
 
 pub func New(min_level: int, color: bool): Logger:
@@ -357,6 +496,11 @@ pub func New(min_level: int, color: bool): Logger:
     ret lg
 end
 
+pub func Free(lg &: Logger):
+    lg.src_table.Free()
+    lg.src_table = Vector {} as Vector<DiagSourceEntry>
+end
+
 pub func SetDiagSource(lg &: Logger, src_text: str, src_len: int, style: int, format: int):
     lg.diag_rich = str.Len(src_text) > 0
     lg.src_text = src_text
@@ -366,15 +510,15 @@ pub func SetDiagSource(lg &: Logger, src_text: str, src_len: int, style: int, fo
 end
 
 pub func AddDiagSource(lg &: Logger, file: str, src_text: str, src_len: int):
-    lg.src_table.reserve(LOGGER_MAX_DIAG_SOURCES)
-    n := lg.src_table.len()
+    lg.src_table.Reserve(LOGGER_MAX_DIAG_SOURCES)
+    n := lg.src_table.Len()
     mut i := 0
     until i < n:
-        mut e := lg.src_table.get(i)
+        mut e := lg.src_table.Get(i)
         if str.Equals(e.file, file):
             e.text = src_text
             e.len = src_len
-            lg.src_table.set(i, e)
+            lg.src_table.Set(i, e)
             ret
         end
         i++
@@ -384,7 +528,7 @@ pub func AddDiagSource(lg &: Logger, file: str, src_text: str, src_len: int):
         ne.file = file
         ne.text = src_text
         ne.len = src_len
-        lg.src_table.push(ne)
+        lg.src_table.Push(ne)
     end
 end
 
@@ -471,19 +615,24 @@ pub func Enabled(lgr: Logger, level: int): bool:
     ret true
 end
 
+pub func CharColumn(lgr: Logger, file: str, line: int, col: int): int:
+    ret plain_col(lgr, file, line, col)
+end
+
 pub func FormatPlain(lgr: Logger, phase: int, level: int, file: str, line: int, col: int, msg: str): str:
     mut out := ""
     if lgr.timestamps:
         out = timestamp_str()
     end
     if lgr.color:
-        out = out + "[" + PhaseName(phase) + "][" + level_color(level) + LevelName(level) + "\x1b[0m" + "] "
+        out = out + "[" + PhaseName(phase) + "][" + level_color(level) + LevelName(level) +
+            "\x1b[0m" + "] "
     else:
         out = out + "[" + PhaseName(phase) + "][" + LevelName(level) + "] "
     end
     out += msg
     if str.Len(file) > 0:
-        out = out + " (" + file + ":" + line + ":" + col + ")"
+        out = out + " (" + file + ":" + line + ":" + plain_col(lgr, file, line, col) + ")"
     end
     ret out
 end
@@ -494,16 +643,47 @@ end
 
 pub func SetRecord(enabled: bool):
     g_record_on = enabled
-    g_records.clear()
-    g_fixes.clear()
+    g_records.Clear()
+    g_fixes.Clear()
 end
 
 pub func Recording(): bool:
     ret g_record_on
 end
 
+pub func PauseRecord(): bool:
+    was := g_record_on
+    g_record_on = false
+    ret was
+end
+
+pub func ResumeRecord(was: bool):
+    g_record_on = was
+end
+
+pub func StageLabel(text: str):
+    g_label = text
+end
+
+pub func StageExtraAt(line: int, col: int, length: int, text: str):
+    mut l := dr.Label {}
+    l.line = line
+    l.col = col
+    l.length = length
+    l.text = text
+    g_extra.Push(l)
+end
+
+pub func HasLabel(): bool:
+    ret str.Len(g_label) > 0
+end
+
+pub func StageExtra(l: dr.Label):
+    g_extra.Push(l)
+end
+
 pub func StageFix(f: Fix):
-    g_staged.push(f)
+    g_staged.Push(f)
 end
 
 pub func ResolveFix(text: str, f: Fix, b &: int, e &: int, new_text &: str): bool:
@@ -560,19 +740,19 @@ pub func ResolveFix(text: str, f: Fix, b &: int, e &: int, new_text &: str): boo
 end
 
 pub func FixCount(): int:
-    ret g_fixes.len()
+    ret g_fixes.Len()
 end
 
 pub func FixAt(i: int): Fix:
-    ret g_fixes.get(i)
+    ret g_fixes.Get(i)
 end
 
 pub func RecordCount(): int:
-    ret g_records.len()
+    ret g_records.Len()
 end
 
 pub func RecordAt(i: int): Record:
-    ret g_records.get(i)
+    ret g_records.Get(i)
 end
 
 pub func ErrorTotal(): int:
@@ -581,12 +761,15 @@ end
 
 pub func ResetErrorTotal():
     g_error_total = 0
+    g_shown_keys.Clear()
+    g_shown_n.Clear()
 end
 
-pub func Log(lgr: Logger, phase: int, level: int, msg: str):
+pub func Log(lgr: Logger, phase: int, level: int, raw: str):
+    msg := source_names(raw)
     note_error(lgr, level)
-    record(level, "", 0, 0, 0 - 1, 0, "", msg)
-    g_staged.clear()
+    record(level, "", 0, 0, -1, 0, "", msg)
+    clear_staged()
     if not Enabled(lgr, level):
         ret
     end
@@ -617,18 +800,33 @@ pub func LogAt(lgr: Logger, phase: int, level: int, file: str, line: int, col: i
     LogAtHelp(lgr, phase, level, file, line, col, "", msg)
 end
 
-pub func LogAtHelp(lgr: Logger, phase: int, level: int, file: str, line: int, col: int, help: str, msg: str):
+pub func LogAtHelp(
+    lgr: Logger, phase: int, level: int, file: str, line: int, col: int, tip: str, raw: str
+):
+    help := source_names(tip)
+    msg := source_names(raw)
     note_error(lgr, level)
-    record(level, file, line, col, 0 - 1, 0, help, msg)
-    emit_at(lgr, phase, level, file, line, col, help, msg)
-    g_staged.clear()
+    record(level, file, line, col, -1, 0, help, msg)
+    emit_at(lgr, phase, level, file, line, col, 0, help, msg)
+    clear_staged()
 end
 
 pub func LogSpanHelp(
-    lgr: Logger, phase: int, level: int, file: str, line: int, col: int, index: int, length: int, help: str, msg: str
+    lgr: Logger,
+    phase: int,
+    level: int,
+    file: str,
+    line: int,
+    col: int,
+    index: int,
+    length: int,
+    tip: str,
+    raw: str
 ):
+    help := source_names(tip)
+    msg := source_names(raw)
     note_error(lgr, level)
     record(level, file, line, col, index, length, help, msg)
-    emit_at(lgr, phase, level, file, line, col, help, msg)
-    g_staged.clear()
+    emit_at(lgr, phase, level, file, line, col, length, help, msg)
+    clear_staged()
 end

@@ -1,12 +1,11 @@
 /*
- * Salam Programming Language (2024-2026)
+ * Salam Programming Language (2018-2026)
  *
  *   +-------------------+
  *   |     S A L A M     |
  *   +-------------------+
  *
  * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
- * Born from a decade of language design experience (since 2018)
  *
  * Repository: https://github.com/SalamLang/Salam
  *
@@ -20,6 +19,7 @@ include co "../sal_core.salam"
 include tok "../token.salam"
 include at "../ast.salam"
 include sm "../semantic/semantic.salam"
+include irb "../irb/irb.salam"
 
 const EXA_NONE := 0
 const EXA_SYSV := 1
@@ -28,6 +28,7 @@ const EXA_AARCH64 := 3
 const EXA_X86 := 4
 const EXA_ARM := 5
 const EXA_RV64 := 6
+const EXA_RV32 := 7
 
 const EXM_NONE := 0
 const EXM_REGS := 1
@@ -52,9 +53,9 @@ end
 func ex_sig_of(s &: sm.Sema, a &: at.Ast, sig: int): ExSig:
     sg := sm.SigAt(s, sig)
     mut x := ExSig {}
-    repeat sg.params.len() in i:
-        x.params.push(sm.ToString(s, sg.params.get(i)))
-        x.refs.push(param_is_ref(s, a, sig, i))
+    repeat sg.params.Len() in i:
+        x.params.Push(sm.ToString(s, sg.params.Get(i)))
+        x.refs.Push(param_is_ref(s, a, sig, i))
     end
     x.rts = sm.ToString(s, sg.ret_type)
     x.variadic = sg.variadic
@@ -64,16 +65,16 @@ end
 func ex_sig_ptr(fts: str): ExSig:
     mut x := ExSig {}
     x.params = func_params(fts)
-    repeat x.params.len():
-        x.refs.push(false)
+    repeat x.params.Len():
+        x.refs.Push(false)
     end
     x.rts = func_ret(fts)
     ret x
 end
 
 func ex_sig_free(x &: ExSig):
-    x.params.free()
-    x.refs.free()
+    x.params.Free()
+    x.refs.Free()
 end
 
 func ex_host_arch(): str:
@@ -95,11 +96,18 @@ end
 func ex_arch(v &: Lv): int:
     arch := str.Len(v.triple) > 0 ? outbuf_arch(v) : ex_host_arch()
     if v.ptr_bits != 64:
-        if str.Equals(arch, "i386") or str.Equals(arch, "i486") or str.Equals(arch, "i586") or str.Equals(arch, "i686"):
+        if str.Equals(
+            arch, "i386"
+        ) or str.Equals(arch, "i486") or str.Equals(arch, "i586") or str.Equals(arch, "i686"):
             ret EXA_X86
         end
-        if (str.StartsWith(arch, "arm") or str.StartsWith(arch, "thumb")) and not str.EndsWith(arch, "eb"):
+        if (str.StartsWith(arch, "arm") or str.StartsWith(
+            arch, "thumb"
+        )) and not str.EndsWith(arch, "eb"):
             ret EXA_ARM
+        end
+        if str.StartsWith(arch, "riscv32"):
+            ret EXA_RV32
         end
         ret EXA_NONE
     end
@@ -146,12 +154,12 @@ func ex_scalar_size(v &: Lv, s &: sm.Sema, a &: at.Ast, ts: str): int:
         end
         ret 4
     end
-    ret 0 - 1
+    ret -1
 end
 
 func ex_layout(v &: Lv, s &: sm.Sema, a &: at.Ast, ts: str, align &: int): int:
     if str.Len(ts) == 0:
-        ret 0 - 1
+        ret -1
     end
     if is_slice(ts):
         align = 8
@@ -161,7 +169,7 @@ func ex_layout(v &: Lv, s &: sm.Sema, a &: at.Ast, ts: str, align &: int): int:
         mut ea := 1
         es := ex_layout(v, s, a, array_elem(ts), ea)
         if es < 0:
-            ret 0 - 1
+            ret -1
         end
         align = ea
         ret es * (array_dim(ts) as int)
@@ -173,18 +181,18 @@ func ex_layout(v &: Lv, s &: sm.Sema, a &: at.Ast, ts: str, align &: int): int:
     end
     ssym := struct_sym(v, s, a, ts)
     if ssym == 0 or sm.SymAt(s, ssym).members == 0:
-        ret 0 - 1
+        ret -1
     end
     syms := sm.ScopeAt(s, sm.SymAt(s, ssym).members).symbols
     mut off := 0
     mut mx := 1
-    repeat syms.len() in i:
-        f := sm.SymAt(s, syms.get(i))
+    repeat syms.Len() in i:
+        f := sm.SymAt(s, syms.Get(i))
         if f.kind == sm.SYM_FIELD:
             mut fa := 1
             fs := ex_layout(v, s, a, sm.ToString(s, f.ty), fa)
             if fs < 0:
-                ret 0 - 1
+                ret -1
             end
             off = ex_align_up(off, fa) + fs
             if fa > mx:
@@ -197,18 +205,25 @@ func ex_layout(v &: Lv, s &: sm.Sema, a &: at.Ast, ts: str, align &: int): int:
 end
 
 func ex_flat(
-    v &: Lv, s &: sm.Sema, a &: at.Ast, ts: str, base: int, offs &: Vector<int>, cls &: Vector<int>, szs &: Vector<int>
+    v &: Lv,
+    s &: sm.Sema,
+    a &: at.Ast,
+    ts: str,
+    base: int,
+    offs &: Vector<int>,
+    cls &: Vector<int>,
+    szs &: Vector<int>
 ): bool:
-    if offs.len() > 64:
+    if offs.Len() > 64:
         ret false
     end
     if is_slice(ts):
-        offs.push(base)
-        cls.push(1)
-        szs.push(8)
-        offs.push(base + 8)
-        cls.push(1)
-        szs.push(8)
+        offs.Push(base)
+        cls.Push(1)
+        szs.Push(8)
+        offs.Push(base + 8)
+        cls.Push(1)
+        szs.Push(8)
         ret true
     end
     if is_array_ts(ts):
@@ -227,12 +242,12 @@ func ex_flat(
     end
     sc := ex_scalar_size(v, s, a, ts)
     if sc >= 0:
-        offs.push(base)
-        szs.push(sc)
+        offs.Push(base)
+        szs.Push(sc)
         if str.Equals(ts, "f32") or str.Equals(ts, "f64") or enum_backed_float(v, s, a, ts):
-            cls.push(sc == 4 ? 2 : 3)
+            cls.Push(sc == 4 ? 2 : 3)
         else:
-            cls.push(1)
+            cls.Push(1)
         end
         ret true
     end
@@ -242,8 +257,8 @@ func ex_flat(
     end
     syms := sm.ScopeAt(s, sm.SymAt(s, ssym).members).symbols
     mut off := 0
-    repeat syms.len() in i:
-        f := sm.SymAt(s, syms.get(i))
+    repeat syms.Len() in i:
+        f := sm.SymAt(s, syms.Get(i))
         if f.kind == sm.SYM_FIELD:
             fts := sm.ToString(s, f.ty)
             mut fa := 1
@@ -282,7 +297,9 @@ func ex_sysv(v &: Lv, s &: sm.Sema, a &: at.Ast, ts: str, size: int, r &: ExArg)
     mut offs := Vector {} as Vector<int>
     mut cls := Vector {} as Vector<int>
     mut szs := Vector {} as Vector<int>
-    if not ex_flat(v, s, a, ts, 0, offs, cls, szs):
+    if not ex_flat(
+        v, s, a, ts, 0, offs, cls, szs
+    ):
         ret
     end
     nb := (size + 7) / 8
@@ -290,11 +307,11 @@ func ex_sysv(v &: Lv, s &: sm.Sema, a &: at.Ast, ts: str, size: int, r &: ExArg)
         mut has_int := false
         mut nflt := 0
         mut ndbl := 0
-        repeat offs.len() in k:
-            if offs.get(k) / 8 == eb:
-                if cls.get(k) == 1:
+        repeat offs.Len() in k:
+            if offs.Get(k) / 8 == eb:
+                if cls.Get(k) == 1:
                     has_int = true
-                else cls.get(k) == 2:
+                else cls.Get(k) == 2:
                     nflt++
                 else:
                     ndbl++
@@ -317,8 +334,8 @@ func ex_sysv(v &: Lv, s &: sm.Sema, a &: at.Ast, ts: str, size: int, r &: ExArg)
         else:
             piece = "double"
         end
-        r.pieces.push(piece)
-        r.offs.push(eb * 8)
+        r.pieces.Push(piece)
+        r.offs.Push(eb * 8)
     end
     r.mode = EXM_REGS
 end
@@ -328,17 +345,23 @@ func ex_aarch64(v &: Lv, s &: sm.Sema, a &: at.Ast, ts: str, size: int, r &: ExA
         mut offs := Vector {} as Vector<int>
         mut cls := Vector {} as Vector<int>
         mut szs := Vector {} as Vector<int>
-        if ex_flat(v, s, a, ts, 0, offs, cls, szs) and offs.len() >= 1 and offs.len() <= 4 and cls.get(0) != 1:
+        if ex_flat(
+            v, s, a, ts, 0, offs, cls, szs
+        ) and offs.Len() >= 1 and offs.Len() <= 4 and cls.Get(0) != 1:
             mut same := true
-            repeat cls.len() in k:
-                if cls.get(k) != cls.get(0):
+            repeat cls.Len() in k:
+                if cls.Get(k) != cls.Get(0):
                     same = false
                 end
             end
             if same:
                 r.mode = EXM_REGS
-                r.pieces.push("[" + co.I64Toa(offs.len() as i64) + " x " + (cls.get(0) == 2 ? "float" : "double") + "]")
-                r.offs.push(0)
+                r.pieces.Push(
+                    "[" + co.I64Toa(
+                        offs.Len() as i64
+                    ) + " x " + (cls.Get(0) == 2 ? "float" : "double") + "]"
+                )
+                r.offs.Push(0)
                 ret
             end
         end
@@ -348,8 +371,8 @@ func ex_aarch64(v &: Lv, s &: sm.Sema, a &: at.Ast, ts: str, size: int, r &: ExA
         ret
     end
     r.mode = EXM_REGS
-    r.pieces.push(size <= 8 ? "i64" : "[2 x i64]")
-    r.offs.push(0)
+    r.pieces.Push(size <= 8 ? "i64" : "[2 x i64]")
+    r.offs.Push(0)
 end
 
 func ex_is_win(v &: Lv): bool:
@@ -360,17 +383,21 @@ func ex_hfa(v &: Lv, s &: sm.Sema, a &: at.Ast, ts: str, r &: ExArg): bool:
     mut offs := Vector {} as Vector<int>
     mut cls := Vector {} as Vector<int>
     mut szs := Vector {} as Vector<int>
-    if not ex_flat(v, s, a, ts, 0, offs, cls, szs) or offs.len() < 1 or offs.len() > 4 or cls.get(0) == 1:
+    if not ex_flat(
+        v, s, a, ts, 0, offs, cls, szs
+    ) or offs.Len() < 1 or offs.Len() > 4 or cls.Get(0) == 1:
         ret false
     end
-    repeat cls.len() in k:
-        if cls.get(k) != cls.get(0):
+    repeat cls.Len() in k:
+        if cls.Get(k) != cls.Get(0):
             ret false
         end
     end
     r.mode = EXM_REGS
-    r.pieces.push("[" + co.I64Toa(offs.len() as i64) + " x " + (cls.get(0) == 2 ? "float" : "double") + "]")
-    r.offs.push(0)
+    r.pieces.Push(
+        "[" + co.I64Toa(offs.Len() as i64) + " x " + (cls.Get(0) == 2 ? "float" : "double") + "]"
+    )
+    r.offs.Push(0)
     ret true
 end
 
@@ -384,8 +411,12 @@ func ex_arm(v &: Lv, s &: sm.Sema, a &: at.Ast, ts: str, size: int, al: int, va:
         ret
     end
     r.mode = EXM_REGS
-    r.pieces.push("[" + co.I64Toa(((size + r.align - 1) / r.align) as i64) + " x i" + co.I64Toa((r.align * 8) as i64) + "]")
-    r.offs.push(0)
+    r.pieces.Push(
+        "[" + co.I64Toa(
+            ((size + r.align - 1) / r.align) as i64
+        ) + " x i" + co.I64Toa((r.align * 8) as i64) + "]"
+    )
+    r.offs.Push(0)
 end
 
 func ex_rv_int(size: int, r &: ExArg):
@@ -394,8 +425,18 @@ func ex_rv_int(size: int, r &: ExArg):
         ret
     end
     r.mode = EXM_REGS
-    r.pieces.push(size <= 8 ? "i64" : "[2 x i64]")
-    r.offs.push(0)
+    r.pieces.Push(size <= 8 ? "i64" : "[2 x i64]")
+    r.offs.Push(0)
+end
+
+func ex_rv32(size: int, al: int, r &: ExArg):
+    if size > 8:
+        r.mode = EXM_COPY
+        ret
+    end
+    r.mode = EXM_REGS
+    r.pieces.Push(size <= 4 ? "i32" : (al >= 8 ? "i64" : "[2 x i32]"))
+    r.offs.Push(0)
 end
 
 func ex_rv(v &: Lv, s &: sm.Sema, a &: at.Ast, ts: str, size: int, fp: bool, r &: ExArg):
@@ -403,27 +444,29 @@ func ex_rv(v &: Lv, s &: sm.Sema, a &: at.Ast, ts: str, size: int, fp: bool, r &
         mut offs := Vector {} as Vector<int>
         mut cls := Vector {} as Vector<int>
         mut szs := Vector {} as Vector<int>
-        if ex_flat(v, s, a, ts, 0, offs, cls, szs) and (offs.len() == 1 or offs.len() == 2):
+        if ex_flat(
+            v, s, a, ts, 0, offs, cls, szs
+        ) and (offs.Len() == 1 or offs.Len() == 2):
             mut nf := 0
             mut small := true
-            repeat offs.len() in k:
-                if cls.get(k) != 1:
+            repeat offs.Len() in k:
+                if cls.Get(k) != 1:
                     nf++
                 end
-                if szs.get(k) > 8:
+                if szs.Get(k) > 8:
                     small = false
                 end
             end
-            if small and nf >= 1 and (offs.len() == 2 or nf == 1):
-                repeat offs.len() in k2:
-                    if cls.get(k2) == 2:
-                        r.pieces.push("float")
-                    else cls.get(k2) == 3:
-                        r.pieces.push("double")
+            if small and nf >= 1 and (offs.Len() == 2 or nf == 1):
+                repeat offs.Len() in k2:
+                    if cls.Get(k2) == 2:
+                        r.pieces.Push("float")
+                    else cls.Get(k2) == 3:
+                        r.pieces.Push("double")
                     else:
-                        r.pieces.push("i" + co.I64Toa((szs.get(k2) * 8) as i64))
+                        r.pieces.Push("i" + co.I64Toa((szs.Get(k2) * 8) as i64))
                     end
-                    r.offs.push(offs.get(k2))
+                    r.offs.Push(offs.Get(k2))
                 end
                 r.mode = EXM_REGS
                 ret
@@ -436,7 +479,8 @@ end
 func ex_classify(v &: Lv, s &: sm.Sema, a &: at.Ast, ts: str): ExArg:
     mut r := ExArg {}
     arch := ex_arch(v)
-    if arch == EXA_NONE or is_ptr_ts(ts) or is_slice(ts) or is_array_ts(ts) or struct_sym(v, s, a, ts) == 0:
+    if arch == EXA_NONE or is_ptr_ts(ts) or is_slice(ts) or is_array_ts(ts) or
+        struct_sym(v, s, a, ts) == 0:
         ret r
     end
     if arch == EXA_X86:
@@ -453,8 +497,8 @@ func ex_classify(v &: Lv, s &: sm.Sema, a &: at.Ast, ts: str): ExArg:
     if arch == EXA_WIN64:
         if size == 1 or size == 2 or size == 4 or size == 8:
             r.mode = EXM_REGS
-            r.pieces.push("i" + co.I64Toa((size * 8) as i64))
-            r.offs.push(0)
+            r.pieces.Push("i" + co.I64Toa((size * 8) as i64))
+            r.offs.Push(0)
         else:
             r.mode = EXM_COPY
         end
@@ -470,6 +514,10 @@ func ex_classify(v &: Lv, s &: sm.Sema, a &: at.Ast, ts: str): ExArg:
     end
     if arch == EXA_RV64:
         ex_rv(v, s, a, ts, size, true, r)
+        ret r
+    end
+    if arch == EXA_RV32:
+        ex_rv32(size, al, r)
         ret r
     end
     ex_aarch64(v, s, a, ts, size, r)
@@ -506,8 +554,8 @@ func ex_ret_ts(v &: Lv, s &: sm.Sema, a &: at.Ast, ts: str, variadic: bool): ExA
         end
         if size <= 4:
             r.mode = EXM_REGS
-            r.pieces.push("i32")
-            r.offs.push(0)
+            r.pieces.Push("i32")
+            r.offs.Push(0)
         else:
             r.mode = EXM_COPY
         end
@@ -516,16 +564,18 @@ func ex_ret_ts(v &: Lv, s &: sm.Sema, a &: at.Ast, ts: str, variadic: bool): ExA
     mut offs := Vector {} as Vector<int>
     mut cls := Vector {} as Vector<int>
     mut szs := Vector {} as Vector<int>
-    if ex_flat(v, s, a, ts, 0, offs, cls, szs) and offs.len() == 1 and cls.get(0) != 1 and szs.get(0) == size:
+    if ex_flat(
+        v, s, a, ts, 0, offs, cls, szs
+    ) and offs.Len() == 1 and cls.Get(0) != 1 and szs.Get(0) == size:
         r.mode = EXM_REGS
-        r.pieces.push(size == 4 ? "float" : "double")
-        r.offs.push(0)
+        r.pieces.Push(size == 4 ? "float" : "double")
+        r.offs.Push(0)
         ret r
     end
     if size == 1 or size == 2 or size == 4 or size == 8:
         r.mode = EXM_REGS
-        r.pieces.push("i" + co.I64Toa((size * 8) as i64))
-        r.offs.push(0)
+        r.pieces.Push("i" + co.I64Toa((size * 8) as i64))
+        r.offs.Push(0)
     else:
         r.mode = EXM_COPY
     end
@@ -541,9 +591,9 @@ func ex_rv_param(v &: Lv, s &: sm.Sema, a &: at.Ast, x &: ExSig, j: int): ExArg:
     end
     mut out := ExArg {}
     repeat j + 1 in k:
-        kts := x.params.get(k)
+        kts := x.params.Get(k)
         mut e := ExArg {}
-        if x.refs.get(k):
+        if x.refs.Get(k):
             gl--
         else:
             e = ex_classify(v, s, a, kts)
@@ -577,7 +627,7 @@ func ex_rv_param(v &: Lv, s &: sm.Sema, a &: at.Ast, x &: ExSig, j: int): ExArg:
                     w.size = e.size
                     ex_rv_int(e.size, w)
                     e = w
-                    gl -= e.mode == EXM_REGS and str.Equals(e.pieces.get(0), "[2 x i64]") ? 2 : 1
+                    gl -= e.mode == EXM_REGS and str.Equals(e.pieces.Get(0), "[2 x i64]") ? 2 : 1
                 else:
                     fl -= nf
                     gl -= ni
@@ -645,17 +695,17 @@ func ex_sysv_fixed(v &: Lv, s &: sm.Sema, a &: at.Ast, x &: ExSig, upto: int, gi
         gi--
     end
     repeat upto in k:
-        ex_sysv_take(v, s, a, x.params.get(k), x.refs.get(k), gi, fi)
+        ex_sysv_take(v, s, a, x.params.Get(k), x.refs.Get(k), gi, fi)
     end
 end
 
 func ex_param(v &: Lv, s &: sm.Sema, a &: at.Ast, sig: int, j: int): ExArg:
     arch := ex_arch(v)
     if arch != EXA_RV64 and arch != EXA_SYSV:
-        ret ex_classify(v, s, a, sm.ToString(s, sm.SigAt(s, sig).params.get(j)))
+        ret ex_classify(v, s, a, sm.ToString(s, sm.SigAt(s, sig).params.Get(j)))
     end
     if arch == EXA_SYSV:
-        e := ex_classify(v, s, a, sm.ToString(s, sm.SigAt(s, sig).params.get(j)))
+        e := ex_classify(v, s, a, sm.ToString(s, sm.SigAt(s, sig).params.Get(j)))
         if e.mode != EXM_REGS:
             ret e
         end
@@ -670,7 +720,7 @@ func ex_param_of(v &: Lv, s &: sm.Sema, a &: at.Ast, x &: ExSig, j: int): ExArg:
     if ex_arch(v) == EXA_RV64:
         ret ex_rv_param(v, s, a, x, j)
     end
-    mut e := ex_classify(v, s, a, x.params.get(j))
+    mut e := ex_classify(v, s, a, x.params.Get(j))
     if e.mode != EXM_REGS or ex_arch(v) != EXA_SYSV:
         ret e
     end
@@ -701,13 +751,16 @@ func ex_va_other(v &: Lv, s &: sm.Sema, a &: at.Ast, ts: str): ExArg:
         ex_arm(v, s, a, ts, size, al, true, r)
     else arch == EXA_RV64:
         ex_rv(v, s, a, ts, size, false, r)
+    else arch == EXA_RV32:
+        ex_rv32(size, al, r)
     end
     ret r
 end
 
 func ex_va_arg(v &: Lv, s &: sm.Sema, a &: at.Ast, sig: int, call: int, i: int, ts: str): ExArg:
     arch := ex_arch(v)
-    if arch == EXA_NONE or arch == EXA_X86 or arch == EXA_ARM or arch == EXA_RV64:
+    if arch == EXA_NONE or arch == EXA_X86 or arch == EXA_ARM or arch == EXA_RV64 or
+        arch == EXA_RV32:
         ret ex_va_other(v, s, a, ts)
     end
     mut e := ex_classify(v, s, a, ts)
@@ -722,11 +775,11 @@ func ex_va_arg(v &: Lv, s &: sm.Sema, a &: at.Ast, sig: int, call: int, i: int, 
             ret w
         end
         w.mode = EXM_REGS
-        w.pieces.push("i64")
-        w.offs.push(0)
+        w.pieces.Push("i64")
+        w.offs.Push(0)
         if e.size > 8:
-            w.pieces.push("i64")
-            w.offs.push(8)
+            w.pieces.Push("i64")
+            w.offs.Push(8)
         end
         ret w
     end
@@ -735,7 +788,7 @@ func ex_va_arg(v &: Lv, s &: sm.Sema, a &: at.Ast, sig: int, call: int, i: int, 
     end
     mut gi := 0
     mut fi := 0
-    np := sm.SigAt(s, sig).params.len()
+    np := sm.SigAt(s, sig).params.Len()
     mut x := ex_sig_of(s, a, sig)
     ex_sysv_fixed(v, s, a, x, np, gi, fi)
     ex_sig_free(x)
@@ -743,7 +796,7 @@ func ex_va_arg(v &: Lv, s &: sm.Sema, a &: at.Ast, sig: int, call: int, i: int, 
         cl := at.Get(a, call).list
         mut j := np
         until j < i:
-            ex_sysv_take(v, s, a, at.Get(a, cl.get(j)).type_str, false, gi, fi)
+            ex_sysv_take(v, s, a, at.Get(a, cl.Get(j)).type_str, false, gi, fi)
             j++
         end
     end
@@ -756,11 +809,11 @@ end
 func ex_param_text(e: ExArg, lty: str): str:
     if e.mode == EXM_REGS:
         mut b := co.SbNew()
-        repeat e.pieces.len() in j:
+        repeat e.pieces.Len() in j:
             if j > 0:
                 co.SbPuts(b, ", ")
             end
-            co.SbPuts(b, e.pieces.get(j))
+            co.SbPuts(b, e.pieces.Get(j))
         end
         r := co.SbCstr(b)
         co.SbFree(b)
@@ -783,7 +836,7 @@ func ex_param_ty(v &: Lv, s &: sm.Sema, a &: at.Ast, sig: int, j: int, cname: st
     if pex.mode != EXM_NONE:
         ret "ptr"
     end
-    pty := ty_of(v, s, a, sm.ToString(s, sm.SigAt(s, sig).params.get(j)))
+    pty := ty_of(v, s, a, sm.ToString(s, sm.SigAt(s, sig).params.Get(j)))
     if str.Equals(pty, "i64") and not str.Equals(v.usize, "i64") and libc_size_param(cname, j):
         ret v.usize
     end
@@ -801,7 +854,7 @@ func ex_va_callty(v &: Lv, s &: sm.Sema, a &: at.Ast, sig: int, cname: str): str
     if rmode != EXM_NONE and rmode != EXM_REGS:
         co.SbPuts(b, "ptr, ")
     end
-    repeat sg.params.len() in j:
+    repeat sg.params.Len() in j:
         co.SbPuts(b, ex_param_ty(v, s, a, sig, j, cname) + ", ")
     end
     co.SbPuts(b, "...)")
@@ -813,13 +866,13 @@ end
 func ex_va_promote(v &: Lv, ty: str, ref2: str, sgn: bool, out_ty &: str): str:
     if str.Equals(ty, "float"):
         r := new_tmp(v)
-        emit(v, r + " = fpext float " + ref2 + " to double")
+        irb.Cast(v.ib, r, "fpext", "float", ref2, "double")
         out_ty = "double"
         ret r
     end
     if str.Equals(ty, "i1") or str.Equals(ty, "i8") or str.Equals(ty, "i16"):
         r2 := new_tmp(v)
-        emit(v, r2 + " = " + (sgn and not str.Equals(ty, "i1") ? "sext " : "zext ") + ty + " " + ref2 + " to i32")
+        irb.Cast(v.ib, r2, sgn and not str.Equals(ty, "i1") ? "sext" : "zext", ty, ref2, "i32")
         out_ty = "i32"
         ret r2
     end
@@ -829,10 +882,10 @@ end
 
 func ex_ret_ty(e: ExArg): str:
     if e.mode == EXM_REGS:
-        if e.pieces.len() == 1:
-            ret e.pieces.get(0)
+        if e.pieces.Len() == 1:
+            ret e.pieces.Get(0)
         end
-        ret "{ " + e.pieces.get(0) + ", " + e.pieces.get(1) + " }"
+        ret "{ " + e.pieces.Get(0) + ", " + e.pieces.Get(1) + " }"
     end
     ret "void"
 end
@@ -846,7 +899,7 @@ end
 
 func ex_slot(v &: Lv, size: int): str:
     slot := new_tmp(v)
-    emit_alloca(v, slot + " = alloca [" + co.I64Toa(ex_align_up(size, 16) as i64) + " x i8], align 16")
+    irb.Alloca(v.ib, slot, "[" + co.I64Toa(ex_align_up(size, 16) as i64) + " x i8]", ", align 16")
     ret slot
 end
 
@@ -855,37 +908,42 @@ func ex_at(v &: Lv, slot: str, off: int): str:
         ret slot
     end
     p := new_tmp(v)
-    emit(v, p + " = getelementptr i8, ptr " + slot + ", i64 " + co.I64Toa(off as i64))
+    irb.Gep(v.ib, p, "i8", slot, "i64 " + co.I64Toa(off as i64))
     ret p
 end
 
-func ex_emit_arg(v &: Lv, ab &: str.StringBuilder, e: ExArg, lty: str, ref2: str):
+func ex_emit_arg(v &: Lv, ab &: irb.Args, e: ExArg, lty: str, ref2: str):
     if e.mode == EXM_REGS:
         slot := ex_slot(v, e.size)
-        emit(v, "store " + lty + " " + ref2 + ", ptr " + slot)
-        repeat e.pieces.len() in j:
-            if j > 0:
-                co.SbPuts(ab, ", ")
-            end
-            p := ex_at(v, slot, e.offs.get(j))
+        irb.Store(v.ib, lty, ref2, slot, "")
+        repeat e.pieces.Len() in j:
+            p := ex_at(v, slot, e.offs.Get(j))
             x := new_tmp(v)
-            emit(v, x + " = load " + e.pieces.get(j) + ", ptr " + p)
-            co.SbPuts(ab, e.pieces.get(j) + " " + x)
+            irb.Load(v.ib, x, e.pieces.Get(j), p, "")
+            irb.ArgAdd(ab, e.pieces.Get(j), x)
         end
         ret
     end
     slot2 := new_tmp(v)
-    emit_alloca(v, slot2 + " = alloca " + lty + ", align 8")
-    emit(v, "store " + lty + " " + ref2 + ", ptr " + slot2)
+    irb.Alloca(v.ib, slot2, lty, ", align 8")
+    irb.Store(v.ib, lty, ref2, slot2, "")
     if e.mode == EXM_BYVAL:
-        co.SbPuts(ab, "ptr byval(" + lty + ") align " + co.I64Toa(e.align as i64) + " " + slot2)
+        irb.ArgAddAttr(ab, "ptr", "byval(" + lty + ") align " + co.I64Toa(e.align as i64), slot2)
     else:
-        co.SbPuts(ab, "ptr " + slot2)
+        irb.ArgAdd(ab, "ptr", slot2)
     end
 end
 
 func ex_emit_call(
-    v &: Lv, s &: sm.Sema, a &: at.Ast, e: ExArg, rts: str, cc: str, callty: str, callee: str, argsx: str
+    v &: Lv,
+    s &: sm.Sema,
+    a &: at.Ast,
+    e: ExArg,
+    rts: str,
+    cc: str,
+    callty: str,
+    callee: str,
+    argsx: irb.Args
 ): Llv:
     lty := ty_of(v, s, a, rts)
     res := new_tmp(v)
@@ -893,28 +951,27 @@ func ex_emit_call(
         slot := ex_slot(v, e.size)
         rty := ex_ret_ty(e)
         r := new_tmp(v)
-        emit(v, r + " = call" + cc + " " + rty + callty + " " + callee + "(" + argsx + ")")
-        if e.pieces.len() == 1:
-            emit(v, "store " + rty + " " + r + ", ptr " + slot)
+        irb.CallX(v.ib, r, cc, rty, callty, callee, argsx)
+        if e.pieces.Len() == 1:
+            irb.Store(v.ib, rty, r, slot, "")
         else:
-            repeat e.pieces.len() in j:
+            repeat e.pieces.Len() in j:
                 x := new_tmp(v)
-                emit(v, x + " = extractvalue " + rty + " " + r + ", " + co.I64Toa(j as i64))
-                p := ex_at(v, slot, e.offs.get(j))
-                emit(v, "store " + e.pieces.get(j) + " " + x + ", ptr " + p)
+                irb.ExtractValue(v.ib, x, rty, r, co.I64Toa(j as i64))
+                p := ex_at(v, slot, e.offs.Get(j))
+                irb.Store(v.ib, e.pieces.Get(j), x, p, "")
             end
         end
-        emit(v, res + " = load " + lty + ", ptr " + slot)
+        irb.Load(v.ib, res, lty, slot, "")
         ret make_llv(res, rts)
     end
     slot2 := new_tmp(v)
-    emit_alloca(v, slot2 + " = alloca " + lty + ", align 8")
-    mut full := ex_sret_param(e, lty) + " " + slot2
-    if str.Len(argsx) > 0:
-        full = full + ", " + argsx
-    end
-    emit(v, "call" + cc + " void" + callty + " " + callee + "(" + full + ")")
-    emit(v, res + " = load " + lty + ", ptr " + slot2)
+    irb.Alloca(v.ib, slot2, lty, ", align 8")
+    mut full := irb.NewArgs()
+    irb.ArgAddAttrText(full, ex_sret_param(e, lty), slot2)
+    irb.ArgsAppend(full, argsx)
+    irb.CallX(v.ib, "", cc, "void", callty, callee, full)
+    irb.Load(v.ib, res, lty, slot2, "")
     ret make_llv(res, rts)
 end
 
@@ -926,7 +983,7 @@ func ex_needs_abi(v &: Lv, s &: sm.Sema, a &: at.Ast, sig: int): bool:
     if ex_ret(v, s, a, sig).mode != EXM_NONE:
         ret true
     end
-    repeat sm.SigAt(s, sig).params.len() in j:
+    repeat sm.SigAt(s, sig).params.Len() in j:
         if not param_is_ref(s, a, sig, j) and ex_param(v, s, a, sig, j).mode != EXM_NONE:
             ret true
         end
@@ -960,9 +1017,9 @@ func ex_thunk(v &: Lv, s &: sm.Sema, a &: at.Ast, sig: int, target: str, name: s
         co.SbPuts(hd, ex_sret_param(rex, lrt) + " %sret")
         first = false
     end
-    repeat sg.params.len() in j:
+    repeat sg.params.Len() in j:
         idx := co.I64Toa(j as i64)
-        pts := sm.ToString(s, sg.params.get(j))
+        pts := sm.ToString(s, sg.params.Get(j))
         lty := ty_of(v, s, a, pts)
         if not first:
             co.SbPuts(hd, ", ")
@@ -983,19 +1040,29 @@ func ex_thunk(v &: Lv, s &: sm.Sema, a &: at.Ast, sig: int, target: str, name: s
             continue
         end
         if e.mode == EXM_REGS:
-            co.SbPuts(body, "  %s" + idx + " = alloca [" + co.I64Toa(ex_align_up(e.size, 16) as i64) + " x i8], align 16\n")
-            repeat e.pieces.len() in k:
+            co.SbPuts(
+                body,
+                "  %s" + idx + " = alloca [" + co.I64Toa(
+                    ex_align_up(e.size, 16) as i64
+                ) + " x i8], align 16\n"
+            )
+            repeat e.pieces.Len() in k:
                 pn := "%p" + idx + "." + co.I64Toa(k as i64)
                 if k > 0:
                     co.SbPuts(hd, ", ")
                 end
-                co.SbPuts(hd, e.pieces.get(k) + " " + pn)
+                co.SbPuts(hd, e.pieces.Get(k) + " " + pn)
                 mut at_slot := "%s" + idx
-                if e.offs.get(k) != 0:
+                if e.offs.Get(k) != 0:
                     at_slot = "%g" + idx + "." + co.I64Toa(k as i64)
-                    co.SbPuts(body, "  " + at_slot + " = getelementptr i8, ptr %s" + idx + ", i64 " + co.I64Toa(e.offs.get(k) as i64) + "\n")
+                    co.SbPuts(
+                        body,
+                        "  " + at_slot + " = getelementptr i8, ptr %s" + idx + ", i64 " + co.I64Toa(
+                            e.offs.Get(k) as i64
+                        ) + "\n"
+                    )
                 end
-                co.SbPuts(body, "  store " + e.pieces.get(k) + " " + pn + ", ptr " + at_slot + "\n")
+                co.SbPuts(body, "  store " + e.pieces.Get(k) + " " + pn + ", ptr " + at_slot + "\n")
             end
             co.SbPuts(body, "  %v" + idx + " = load " + lty + ", ptr %s" + idx + "\n")
         else:
@@ -1017,7 +1084,12 @@ func ex_thunk(v &: Lv, s &: sm.Sema, a &: at.Ast, sig: int, target: str, name: s
         if rex.mode == EXM_NONE:
             co.SbPuts(body, "  ret " + lrt + " %r\n")
         else rex.mode == EXM_REGS:
-            co.SbPuts(body, "  %rs = alloca [" + co.I64Toa(ex_align_up(rex.size, 16) as i64) + " x i8], align 16\n")
+            co.SbPuts(
+                body,
+                "  %rs = alloca [" + co.I64Toa(
+                    ex_align_up(rex.size, 16) as i64
+                ) + " x i8], align 16\n"
+            )
             co.SbPuts(body, "  store " + lrt + " %r, ptr %rs\n")
             co.SbPuts(body, "  %x = load " + outer + ", ptr %rs\n  ret " + outer + " %x\n")
         else:
@@ -1040,7 +1112,7 @@ func ex_addr_symbol(v &: Lv, s &: sm.Sema, a &: at.Ast, sig: int, fname: str): s
             ret name
         end
     end
-    v.stdthunks.push(name)
+    v.stdthunks.Push(name)
     ex_thunk(v, s, a, sig, fname, name, true)
     ret name
 end

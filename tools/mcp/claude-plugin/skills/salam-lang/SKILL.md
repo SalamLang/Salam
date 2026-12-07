@@ -26,7 +26,7 @@ not guessable, so verify with tools rather than assuming.
 5. **Standard library before your own helper.** Search for the job first
    (`conv.ParseHex` for `int(s, 16)`, `json`, `regex`, `str`, `sort`) and write
    a function only when nothing fits. Then design with `struct`, `enum`,
-   `interface`, generics and `throws`, keep functions small, and split a real
+   `interface`, generics and `throw`, keep functions small, and split a real
    program into files unless the user asked for one. The full checklist is
    section 0 of `docs/ai/AGENTS.md`. Name your own functions, variables and
    fields in the language of the file: Persian identifiers in a Persian
@@ -99,17 +99,17 @@ end
 - `&:` marks a by-reference parameter.
 - Built-in `str` methods are only: `len concat substr find/search/indexOf trim
 lower upper repeat split to_int to_float`. Everything else is in `str`.
-- `Vector {} as Vector<str>`, `v.get(i)` to read an element, `v.ref(i)` for its address.
+- `Vector {} as Vector<str>`, `v.Get(i)` to read an element, `v.Ref(i)` for its address.
 - `enum E: A, B, C end` - on one line the comma between members is
   **required** (member names can contain spaces); one member per line also works.
 
 ## Traps that fail silently
 
-- Check the compiler version with `salam version`. There is no `--version`
-  flag; `salam --version` fails with `unknown command '--version'`.
-- `salam js` stores `i64`/`u64`/`size`/`usize` as JS numbers: 64-bit math is
-  exact up to 2^53, but larger results or intermediates are rounded.
-  `i128`/`u128` are exact BigInts there, except through `i64`/`u64` casts.
+- Check the compiler version with `salam version` (`salam --version` and
+  `salam -v` work too; `salam version --short` prints just the number).
+- `salam build --platform=js` stores `i64`/`u64`/`i128`/`u128` as exact BigInts, but
+  `usize`/`size` stay JS numbers there, exact only up to 2^53: use `u64`/`i64`
+  for 64-bit math that must be exact.
 - Source files are keyed by **filename**, not package: two files named
   `io.salam` in one program, or your own `shell.salam` next to
   `import os.shell`, are rejected with "package name ... is claimed by two
@@ -118,6 +118,21 @@ lower upper repeat split to_int to_float`. Everything else is in `str`.
   next arm too, including `else:`.
 - A side-effect-free endless loop can be deleted by clang on the C backend, so
   the program segfaults instead of spinning; give a busy-wait a real effect.
+- Page projects (entry `main.salam`): `pages/` is the route table, one `pub
+component` per file (`[id]`, `[[id]]`, `[...rest]`, `_layout` with an
+  `Outlet`, `_404`; settings `title`, `guard`, `route`). No `routes:` block.
+  `components/` holds the `pub` components, which import themselves
+  (duplicates across `components/`, `main.salam` and `pages/` are E291);
+  everything else is included explicitly; an English name must be PascalCase
+  (E290). `salam build --platform=web --ssr` writes a
+  native server (`PORT`, `HOST`) plus `public/`; `salam serve --render` runs
+  it. `server func` runs only on the server and is a stub in the browser and
+  native; its types must be JSON (E285), `env` is server only (E286), backend
+  imports warn W280, a static build that reaches one is E289.
+- Every row of an `each` in a `page:` or `component` needs `key = i` or
+  `key = item.id` (Persian `کلید`) on the row element or component use, using
+  the loop variable or index (E292); `salam check --fix` adds it.
+- `size(T)` is the size of a type in bytes; there is no `sizeof`.
 
 ## Packages and documentation
 
@@ -129,7 +144,7 @@ quoted address, `import "github.com/owner/repo"`. There is no `salam publish`:
 a package is published by pushing a `vX.Y.Z` Git tag. A library's entry file is
 at the repository root and named after the repository; only `pub` names are
 visible to users. Guide: `docs/PACKAGES.md`, or `/packages/` on
-<https://salamlang.github.io/Salam/> and <https://www.salamlang.ir/>.
+<https://en.salamlang.ir/> and <https://www.salamlang.ir/>.
 
 Each page under `/std/<package>/` of those sites opens with tutorials (anchors
 `#guide-...`); read them before using an unfamiliar package. Desktop windows
@@ -144,7 +159,7 @@ Declarations carry aliases:
 ```salam
 @en "Trim"
 @fa "پیرایش"
-pub func Trim(s: str): str: ret s.trim() end
+pub func Trim(s: str): str: ret s.Trim() end
 ```
 
 The language is detected from the keywords; `--lang=fa` forces Persian.
@@ -152,8 +167,8 @@ The language is detected from the keywords; `--lang=fa` forces Persian.
 ## Persian source
 
 Persian Salam has the same grammar and rules with Persian spellings. The
-entry function is `ریشه` (`تابع ریشه:`; `تابع اصلی` builds as an ordinary
-function but leaves the program with no entry point), blocks end with `پایان`, and `،` works as a comma.
+entry function is `ریشه` (`تابع ریشه:`; a file with only `تابع اصلی` fails to
+build with "no entry point"), blocks end with `پایان`, and `،` works as a comma.
 The most used words:
 
 | English                        | Persian                               | English                    | Persian                   |
@@ -170,8 +185,10 @@ The most used words:
 Persian-only traps: enum patterns in `همخوان` are bare member names; `ترابرد`
 labels each end with `پایان`; `و` is reserved; `اعشار` is f32; the decimal
 point is `.` not `٫`; std functions must use their Persian `@fa` names (an
-English name is an error in a Persian file); `spawn`, `join`, `dyn`, `len`
-and `sizeof` stay English.
+English name is an error in a Persian file). The built-ins are Persian too:
+`len` is `طول`, `size` is `اندازه`, `spawn` is `نخ‌ساز`, `join` is
+`نخ‌پیوند`, and the `SALAM_*` constants have Persian names (`SALAM_OS_LINUX` is
+`سلام سیستم لینوکس`); `dyn` may be written `dyn` or `پویا`.
 
 The root `SKILL.md` Part II has the complete tables, and the Persian course
 at <https://www.salamlang.ir/learn/> teaches the whole language with runnable

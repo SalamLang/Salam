@@ -1,12 +1,11 @@
 /*
- * Salam Programming Language (2024-2026)
+ * Salam Programming Language (2018-2026)
  *
  *   +-------------------+
  *   |     S A L A M     |
  *   +-------------------+
  *
  * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
- * Born from a decade of language design experience (since 2018)
  *
  * Repository: https://github.com/SalamLang/Salam
  *
@@ -24,6 +23,7 @@ import fs
 import io
 import mem
 import os
+import os.process
 import os.shell
 import str
 
@@ -36,6 +36,10 @@ Builds the app described by the [app] table of salam.toml into installable packa
                    app, tar, dmg on macOS (default: tar,deb / zip / app,tar)
   --output=DIR     Where the packages go (default: dist)
   --backend=NAME   Compiler backend (default: native for Windows and macOS)
+  --sign           Sign the program before it is packed, the installers and
+                   the disk image, and notarize with --notarize (macOS).
+                   Takes the signing options of salam build; see
+                   salam --help and docs/DESKTOP.md
   --engine=NAME    system (the web view of the operating system, the default)
                    or chromium (Chromium Embedded Framework)
   --runtime=DIR    With chromium: the folder holding the built salam_webview_cef
@@ -53,8 +57,15 @@ salam.toml:
   assets = "www"
   icon = "icon.png"
   description = "Take notes"
-  publisher = "Example"
+  author = "Example"
   category = "Utility"
+
+  [windows]
+  company = "Example Ltd"
+  copyright = "2026 Example Ltd"
+
+Keys of [windows], [macos] and [linux] override the same keys of [app] for that
+system. The full list, with the signing keys, is in docs/PROJECT_FILE.md.
 `
 
 const WINDOWS_MANIFEST := `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -81,6 +92,9 @@ struct _Build:
     pub pack: str = ""
     pub base: str = ""
     pub runtime: str = ""
+    pub sign: bool = false
+    pub sign_args: Vector<str> = Vector {}
+    pub signed_app: str = ""
 end
 
 @en "Manifest"
@@ -122,6 +136,21 @@ pub struct Manifest:
     @en "runtime"
     @fa "پوشه موتور"
     pub runtime: str = ""
+    @en "copyright"
+    @fa "حق نشر"
+    pub copyright: str = ""
+    @en "product"
+    @fa "فرآورده"
+    pub product: str = ""
+    @en "subsystem"
+    @fa "زیرسامانه"
+    pub subsystem: str = "windows"
+    @en "manifest"
+    @fa "مانیفست"
+    pub manifest: str = ""
+    @en "overrides"
+    @fa "جایگزین ها"
+    pub overrides: Vector<str> = Vector {}
 end
 
 func _say(text: str):
@@ -159,15 +188,16 @@ func _slug(name: str): str:
             dash = true
         end
     end
+    mem.Free(lower as void*)
     out := str.BufStr(b)
-    if out.len() == 0:
+    if out.Len() == 0:
         ret str.Clone("app")
     end
     ret out
 end
 
 func _os_of(target: str): str:
-    if target.len() == 0:
+    if target.Len() == 0:
         if SALAM_OS_WINDOWS:
             ret "windows"
         else SALAM_OS_MAC:
@@ -179,7 +209,9 @@ func _os_of(target: str): str:
     if str.Contains(target, "windows") or str.Contains(target, "mingw"):
         ret "windows"
     end
-    if str.Contains(target, "apple") or str.Contains(target, "darwin") or str.Contains(target, "macos"):
+    if str.Contains(target, "apple") or str.Contains(
+        target, "darwin"
+    ) or str.Contains(target, "macos"):
         ret "macos"
     end
     ret "linux"
@@ -187,7 +219,7 @@ end
 
 func _arch_of(target: str): str:
     mut source := target
-    if target.len() == 0:
+    if target.Len() == 0:
         source = SALAM_ARCH_ARM64 ? "aarch64" : (SALAM_ARCH_X86 ? "i686" : "x86_64")
     end
     if str.StartsWith(source, "aarch64") or str.StartsWith(source, "arm64"):
@@ -218,10 +250,10 @@ func _rpm_arch(arch: str): str:
 end
 
 func _on_path(tool: str): bool:
-    folders := os.Env("PATH").split(SALAM_OS_WINDOWS ? ";" : ":")
-    defer folders.free()
+    folders := os.Env("PATH").Split(SALAM_OS_WINDOWS ? ";" : ":")
+    defer folders.Free()
     each folder in folders:
-        if folder.len() > 0:
+        if folder.Len() > 0:
             path := filepath.Join(folder, tool)
             if os.Exists(path) and not os.IsDir(path):
                 ret true
@@ -257,11 +289,16 @@ func _copy_file(from_path: str, to_path: str): bool:
 end
 
 func _tar_add(files &: Vector<archive.TarFileInput>, name: str, data: void*, size: i64, mode: int):
-    files.push(archive.TarFileInput { name = name, data_ptr = data, data_len = size as int, mode = mode })
+    files.Push(archive.TarFileInput {
+        name = name,
+        data_ptr = data,
+        data_len = size as int,
+        mode = mode
+    })
 end
 
 func _tar_add_dir(files &: Vector<archive.TarFileInput>, name: str):
-    files.push(archive.TarFileInput { name = name, is_dir = true })
+    files.Push(archive.TarFileInput { name = name, is_dir = true })
 end
 
 func _tar_add_file(files &: Vector<archive.TarFileInput>, name: str, path: str, mode: int): bool:
@@ -318,38 +355,43 @@ end
 
 func _desktop_entry(b: _Build, exec_path: str, icon_name: str): str:
     m := b.manifest
-    mut out := "[Desktop Entry]\nType=Application\nName=" + _one_line(m.name) + "\nExec=" + exec_path + " %U\nIcon=" + icon_name
-    if m.description.len() > 0:
-        out = out + "\nComment=" + _one_line(m.description)
+    mut out := "[Desktop Entry]\nType=Application\nName=" + _one_line(m.name) + "\nExec=" +
+        exec_path + " %U\nIcon=" + icon_name
+    if m.description.Len() > 0:
+        out += "\nComment=" + _one_line(m.description)
     end
     ret out + "\nCategories=" + m.category + ";\nTerminal=false\nStartupWMClass=" + m.id + "\n"
 end
 
 func _runtime_files(b: _Build): Vector<str>:
     mut out := Vector {} as Vector<str>
-    if b.runtime.len() == 0:
+    if b.runtime.Len() == 0:
         ret out
     end
-    prefix := b.runtime.len() + 1
+    prefix := b.runtime.Len() + 1
     each full in os.Walk(b.runtime):
-        out.push(str.Substr(full, prefix, str.Len(full) - prefix))
+        out.Push(str.Substr(full, prefix, str.Len(full) - prefix))
     end
     ret out
 end
 
 func _package_tar_linux(b: _Build): bool:
     mut files := Vector {} as Vector<archive.TarFileInput>
-    defer files.free()
+    defer files.Free()
     _tar_add_dir(files, b.base + "/")
     if not _tar_add_file(files, b.base + "/" + b.manifest.slug, b.exe, 0o755):
         ret false
     end
-    if b.manifest.icon.len() > 0:
-        if not _tar_add_file(files, b.base + "/icon" + filepath.Ext(b.manifest.icon), b.manifest.icon, 0o644):
+    if b.manifest.icon.Len() > 0:
+        if not _tar_add_file(
+            files, b.base + "/icon" + filepath.Ext(b.manifest.icon), b.manifest.icon, 0o644
+        ):
             ret false
         end
     end
-    _tar_add_text(files, b.base + "/" + b.manifest.id + ".desktop", _desktop_entry(b, b.manifest.slug, "icon"))
+    _tar_add_text(
+        files, b.base + "/" + b.manifest.id + ".desktop", _desktop_entry(b, b.manifest.slug, "icon")
+    )
     each rel in _runtime_files(b):
         mode := rel == "salam_cef_helper" ? 0o755 : 0o644
         if not _tar_add_file(files, b.base + "/" + rel, filepath.Join(b.runtime, rel), mode):
@@ -362,30 +404,40 @@ end
 func _package_deb(b: _Build): bool:
     m := b.manifest
     mut data := Vector {} as Vector<archive.TarFileInput>
-    defer data.free()
+    defer data.Free()
     each dir in ["./", "./usr/", "./usr/bin/", "./usr/share/", "./usr/share/applications/"]:
         _tar_add_dir(data, dir)
     end
     if not _tar_add_file(data, "./usr/bin/" + m.slug, b.exe, 0o755):
         ret false
     end
-    _tar_add_text(data, "./usr/share/applications/" + m.id + ".desktop", _desktop_entry(b, "/usr/bin/" + m.slug, m.id))
-    if m.icon.len() > 0:
-        each dir in ["./usr/share/icons/", "./usr/share/icons/hicolor/", "./usr/share/icons/hicolor/256x256/", "./usr/share/icons/hicolor/256x256/apps/"]:
+    _tar_add_text(
+        data,
+        "./usr/share/applications/" + m.id + ".desktop",
+        _desktop_entry(b, "/usr/bin/" + m.slug, m.id)
+    )
+    if m.icon.Len() > 0:
+        each dir in [
+            "./usr/share/icons/", "./usr/share/icons/hicolor/",
+            "./usr/share/icons/hicolor/256x256/", "./usr/share/icons/hicolor/256x256/apps/"
+        ]:
             _tar_add_dir(data, dir)
         end
-        if not _tar_add_file(data, "./usr/share/icons/hicolor/256x256/apps/" + m.id + ".png", m.icon, 0o644):
+        if not _tar_add_file(
+            data, "./usr/share/icons/hicolor/256x256/apps/" + m.id + ".png", m.icon, 0o644
+        ):
             ret false
         end
     end
     size_kb := os.FileSize(b.exe) / (1024 as i64) + (1 as i64)
-    mut control := "Package: " + m.slug + "\nVersion: " + m.version + "\nArchitecture: " + _deb_arch(b.arch)
-    control = control + "\nMaintainer: " + (m.publisher.len() > 0 ? m.publisher : m.name)
-    control = control + "\nInstalled-Size: " + str.FromInt(size_kb) + "\nSection: utils\nPriority: optional"
+    mut control := "Package: " + m.slug + "\nVersion: " + m.version + "\nArchitecture: " +
+        _deb_arch(b.arch)
+    control += "\nMaintainer: " + (m.publisher.Len() > 0 ? m.publisher : m.name)
+    control += "\nInstalled-Size: " + str.FromInt(size_kb) + "\nSection: utils\nPriority: optional"
     control += "\nDepends: libgtk-3-0t64 | libgtk-3-0, libwebkit2gtk-4.1-0, libsoup-3.0-0, libjavascriptcoregtk-4.1-0"
-    control = control + "\nDescription: " + (m.description.len() > 0 ? m.description : m.name) + "\n"
+    control += "\nDescription: " + (m.description.Len() > 0 ? m.description : m.name) + "\n"
     mut meta := Vector {} as Vector<archive.TarFileInput>
-    defer meta.free()
+    defer meta.Free()
     _tar_add_dir(meta, "./")
     _tar_add_text(meta, "./control", control)
     control_gz := _targz_bytes(meta)
@@ -397,7 +449,9 @@ func _package_deb(b: _Build): bool:
     _ar_member(out, "debian-binary", version_text as void*, 4)
     _ar_member(out, "control.tar.gz", control_gz.data, control_gz.len)
     _ar_member(out, "data.tar.gz", data_gz.data, data_gz.len)
-    ret archive.WriteBinaryFileBuf(filepath.Join(b.output, m.slug + "_" + m.version + "_" + _deb_arch(b.arch) + ".deb"), out)
+    ret archive.WriteBinaryFileBuf(
+        filepath.Join(b.output, m.slug + "_" + m.version + "_" + _deb_arch(b.arch) + ".deb"), out
+    )
 end
 
 func _rpm_text(text: str): str:
@@ -412,10 +466,24 @@ func _package_rpm(b: _Build): bool:
     m := b.manifest
     root := filepath.Join(b.work, "rpm")
     _mk := os.MkdirAll(root)
-    mut spec := "%global _build_id_links none\n%global __strip /bin/true\n%define debug_package %{nil}\nName: " + m.slug + "\nVersion: " + str.Replace(m.version, "-", "_") + "\nRelease: 1\nSummary: " + _rpm_text(m.description.len() > 0 ? m.description : m.name)
-    spec = spec + "\nLicense: Proprietary\nBuildArch: " + _rpm_arch(b.arch) + "\nAutoReqProv: no\nRequires: gtk3, webkit2gtk4.1\n\n%description\n" + _rpm_text(m.description.len() > 0 ? m.description : m.name)
-    spec = spec + "\n\n%install\nmkdir -p %{buildroot}/usr/bin %{buildroot}/usr/share/applications\ncp " + b.exe + " %{buildroot}/usr/bin/" + m.slug + "\ncp " + filepath.Join(b.work, m.id + ".desktop") + " %{buildroot}/usr/share/applications/\n\n%files\n/usr/bin/" + m.slug + "\n/usr/share/applications/" + m.id + ".desktop\n"
-    if not _write(filepath.Join(b.work, m.id + ".desktop"), _desktop_entry(b, "/usr/bin/" + m.slug, m.id)):
+    mut spec := "%global _build_id_links none\n%global __strip /bin/true\n%define debug_package %{nil}\nName: " +
+        m.slug + "\nVersion: " + str.Replace(
+            m.version, "-", "_"
+        ) + "\nRelease: 1\nSummary: " + _rpm_text(
+            m.description.Len() > 0 ? m.description : m.name
+        )
+    spec += "\nLicense: Proprietary\nBuildArch: " + _rpm_arch(b.arch) +
+        "\nAutoReqProv: no\nRequires: gtk3, webkit2gtk4.1\n\n%description\n" + _rpm_text(
+            m.description.Len() > 0 ? m.description : m.name
+        )
+    spec += "\n\n%install\nmkdir -p %{buildroot}/usr/bin %{buildroot}/usr/share/applications\ncp " +
+        b.exe + " %{buildroot}/usr/bin/" + m.slug + "\ncp " + filepath.Join(
+            b.work, m.id + ".desktop"
+        ) + " %{buildroot}/usr/share/applications/\n\n%files\n/usr/bin/" + m.slug +
+        "\n/usr/share/applications/" + m.id + ".desktop\n"
+    if not _write(
+        filepath.Join(b.work, m.id + ".desktop"), _desktop_entry(b, "/usr/bin/" + m.slug, m.id)
+    ):
         ret false
     end
     spec_path := filepath.Join(b.work, m.slug + ".spec")
@@ -423,15 +491,15 @@ func _package_rpm(b: _Build): bool:
         ret false
     end
     mut args := Vector {} as Vector<str>
-    defer args.free()
-    args.push("-bb")
-    args.push("--define")
-    args.push("_topdir " + root)
-    args.push("--define")
-    args.push("_rpmdir " + b.output)
-    args.push("--define")
-    args.push("_build_name_fmt %%{NAME}-%%{VERSION}-%%{RELEASE}.%%{ARCH}.rpm")
-    args.push(spec_path)
+    defer args.Free()
+    args.Push("-bb")
+    args.Push("--define")
+    args.Push("_topdir " + root)
+    args.Push("--define")
+    args.Push("_rpmdir " + b.output)
+    args.Push("--define")
+    args.Push("_build_name_fmt %%{NAME}-%%{VERSION}-%%{RELEASE}.%%{ARCH}.rpm")
+    args.Push(spec_path)
     ret shell.Run("rpmbuild", args).code == 0
 end
 
@@ -449,34 +517,38 @@ func _package_appimage(b: _Build): bool:
     end
     _exec := fs.Chmod(target_exe, 0o755)
     run_path := filepath.Join(dir, "AppRun")
-    if not _write(run_path, "#!/bin/sh\nexec \"$(dirname \"$0\")/usr/bin/" + m.slug + "\" \"$@\"\n"):
+    if not _write(
+        run_path, "#!/bin/sh\nexec \"$(dirname \"$0\")/usr/bin/" + m.slug + "\" \"$@\"\n"
+    ):
         ret false
     end
     _exec2 := fs.Chmod(run_path, 0o755)
     if not _write(filepath.Join(dir, m.id + ".desktop"), _desktop_entry(b, m.slug, m.id)):
         ret false
     end
-    if m.icon.len() > 0:
+    if m.icon.Len() > 0:
         _ok := _copy_file(m.icon, filepath.Join(dir, m.id + ".png"))
     end
     mut args := Vector {} as Vector<str>
-    defer args.free()
-    args.push(dir)
-    args.push(filepath.Join(b.output, b.base + ".AppImage"))
+    defer args.Free()
+    args.Push(dir)
+    args.Push(filepath.Join(b.output, b.base + ".AppImage"))
     ret shell.Run("appimagetool", args).code == 0
 end
 
 func _package_zip_windows(b: _Build): bool:
     mut files := Vector {} as Vector<archive.ZipFileInput>
-    defer files.free()
+    defer files.Free()
     mut size := 0 as i64
     data := _read_bytes(b.exe, size)
     if data == null:
         ret false
     end
-    files.push(archive.MakeZipFileInput(b.base + "/" + b.manifest.slug + ".exe", data, size as int, 8))
+    files.Push(
+        archive.MakeZipFileInput(b.base + "/" + b.manifest.slug + ".exe", data, size as int, 8)
+    )
     mut extra := Vector {} as Vector<void*>
-    defer extra.free()
+    defer extra.Free()
     each rel in _runtime_files(b):
         mut extra_size := 0 as i64
         blob := _read_bytes(filepath.Join(b.runtime, rel), extra_size)
@@ -487,8 +559,8 @@ func _package_zip_windows(b: _Build): bool:
             end
             ret false
         end
-        extra.push(blob)
-        files.push(archive.MakeZipFileInput(b.base + "/" + rel, blob, extra_size as int, 8))
+        extra.Push(blob)
+        files.Push(archive.MakeZipFileInput(b.base + "/" + rel, blob, extra_size as int, 8))
     end
     ok := archive.ZipCreateFile(files, filepath.Join(b.output, b.base + ".zip"))
     mem.Free(data)
@@ -511,14 +583,22 @@ func _package_nsis(b: _Build): bool:
     m := b.manifest
     name := _nsis(m.name)
     script := filepath.Join(b.work, "installer.nsi")
-    mut text := "Unicode true\nName \"" + name + "\"\nOutFile \"" + filepath.Join(b.output, b.base + "-setup.exe") + "\"\nInstallDir \"$LOCALAPPDATA\\Programs\\" + name + "\"\nRequestExecutionLevel user\nPage directory\nPage instfiles\nUninstPage uninstConfirm\nUninstPage instfiles\nSection\nSetOutPath \"$INSTDIR\"\nFile \"/oname=" + m.slug + ".exe\" \"" + b.exe + "\"\n"
-    text = text + "WriteUninstaller \"$INSTDIR\\uninstall.exe\"\nCreateShortcut \"$SMPROGRAMS\\" + name + ".lnk\" \"$INSTDIR\\" + m.slug + ".exe\"\nSectionEnd\nSection Uninstall\nDelete \"$SMPROGRAMS\\" + name + ".lnk\"\nDelete \"$INSTDIR\\" + m.slug + ".exe\"\nDelete \"$INSTDIR\\uninstall.exe\"\nRMDir \"$INSTDIR\"\nSectionEnd\n"
+    mut text := "Unicode true\nName \"" + name + "\"\nOutFile \"" + filepath.Join(
+        b.output, b.base + "-setup.exe"
+    ) + "\"\nInstallDir \"$LOCALAPPDATA\\Programs\\" + name +
+        "\"\nRequestExecutionLevel user\nPage directory\nPage instfiles\nUninstPage uninstConfirm\nUninstPage instfiles\nSection\nSetOutPath \"$INSTDIR\"\nFile \"/oname=" +
+        m.slug + ".exe\" \"" + b.exe + "\"\n"
+    text += "WriteUninstaller \"$INSTDIR\\uninstall.exe\"\nCreateShortcut \"$SMPROGRAMS\\" + name +
+        ".lnk\" \"$INSTDIR\\" + m.slug +
+        ".exe\"\nSectionEnd\nSection Uninstall\nDelete \"$SMPROGRAMS\\" + name +
+        ".lnk\"\nDelete \"$INSTDIR\\" + m.slug +
+        ".exe\"\nDelete \"$INSTDIR\\uninstall.exe\"\nRMDir \"$INSTDIR\"\nSectionEnd\n"
     if not _write(script, text):
         ret false
     end
     mut args := Vector {} as Vector<str>
-    defer args.free()
-    args.push(script)
+    defer args.Free()
+    args.Push(script)
     ret shell.Run("makensis", args).code == 0
 end
 
@@ -614,7 +694,38 @@ func _info_plist(b: _Build, has_icon: bool): str:
     ret out + "</dict></plist>\n"
 end
 
+func _signed_app_files(b: _Build, files &: Vector<archive.TarFileInput>): bool:
+    root := b.manifest.name + ".app"
+    source := filepath.Join(b.signed_app, root)
+    mut seen := HashMap {} as HashMap<str, bool>
+    _tar_add_dir(files, root + "/")
+    skip := source.Len() + 1
+    each full in os.Walk(source):
+        if os.IsDir(full):
+            continue
+        end
+        rel := str.Replace(str.Substr(full, skip, str.Len(full) - skip), "\\", "/")
+        parts := str.Split(rel, "/")
+        mut dir := root + "/"
+        repeat parts.Len() - 1 in i:
+            dir = dir + parts.Get(i) + "/"
+            if not seen.Has(dir):
+                seen.Put(dir, true)
+                _tar_add_dir(files, dir)
+            end
+        end
+        mode := str.StartsWith(rel, "Contents/MacOS/") ? 0o755 : 0o644
+        if not _tar_add_file(files, root + "/" + rel, full, mode):
+            ret false
+        end
+    end
+    ret true
+end
+
 func _mac_app_files(b: _Build, files &: Vector<archive.TarFileInput>): bool:
+    if b.signed_app.Len() > 0:
+        ret _signed_app_files(b, files)
+    end
     m := b.manifest
     root := m.name + ".app/"
     each dir in ["", "Contents/", "Contents/MacOS/", "Contents/Resources/"]:
@@ -623,13 +734,13 @@ func _mac_app_files(b: _Build, files &: Vector<archive.TarFileInput>): bool:
     if not _tar_add_file(files, root + "Contents/MacOS/" + m.slug, b.exe, 0o755):
         ret false
     end
-    if b.pack.len() > 0:
+    if b.pack.Len() > 0:
         if not _tar_add_file(files, root + "Contents/Resources/app.pack", b.pack, 0o644):
             ret false
         end
     end
     mut has_icon := false
-    if m.icon.len() > 0:
+    if m.icon.Len() > 0:
         icns := filepath.Join(b.work, "app.icns")
         made := str.EndsWith(m.icon, ".icns") ? _copy_file(m.icon, icns) : _png_to_icns(m.icon, icns)
         if made:
@@ -642,7 +753,7 @@ end
 
 func _package_tar_mac(b: _Build): bool:
     mut files := Vector {} as Vector<archive.TarFileInput>
-    defer files.free()
+    defer files.Free()
     if not _mac_app_files(b, files):
         ret false
     end
@@ -651,15 +762,20 @@ end
 
 func _package_app_dir(b: _Build): bool:
     mut files := Vector {} as Vector<archive.TarFileInput>
-    defer files.free()
+    defer files.Free()
     if not _mac_app_files(b, files):
         ret false
     end
     tar := archive.TarCreate(files)
+    if b.signed_app.Len() > 0:
+        _old := os.RemoveAll(filepath.Join(b.output, b.manifest.name + ".app"))
+    end
     if not archive.TarExtractAll(tar.data, tar.len, b.output):
         ret false
     end
-    _exec := fs.Chmod(filepath.Join(b.output, b.manifest.name + ".app/Contents/MacOS/" + b.manifest.slug), 0o755)
+    _exec := fs.Chmod(
+        filepath.Join(b.output, b.manifest.name + ".app/Contents/MacOS/" + b.manifest.slug), 0o755
+    )
     ret true
 end
 
@@ -671,7 +787,7 @@ func _package_dmg(b: _Build): bool:
     source := filepath.Join(b.work, "dmg")
     _mk := os.MkdirAll(source)
     mut files := Vector {} as Vector<archive.TarFileInput>
-    defer files.free()
+    defer files.Free()
     if not _mac_app_files(b, files):
         ret false
     end
@@ -679,19 +795,107 @@ func _package_dmg(b: _Build): bool:
     if not archive.TarExtractAll(tar.data, tar.len, source):
         ret false
     end
-    _exec := fs.Chmod(filepath.Join(source, b.manifest.name + ".app/Contents/MacOS/" + b.manifest.slug), 0o755)
+    _exec := fs.Chmod(
+        filepath.Join(source, b.manifest.name + ".app/Contents/MacOS/" + b.manifest.slug), 0o755
+    )
     mut args := Vector {} as Vector<str>
-    defer args.free()
-    args.push("create")
-    args.push("-volname")
-    args.push(b.manifest.name)
-    args.push("-srcfolder")
-    args.push(source)
-    args.push("-ov")
-    args.push("-format")
-    args.push("UDZO")
-    args.push(filepath.Join(b.output, b.base + ".dmg"))
+    defer args.Free()
+    args.Push("create")
+    args.Push("-volname")
+    args.Push(b.manifest.name)
+    args.Push("-srcfolder")
+    args.Push(source)
+    args.Push("-ov")
+    args.Push("-format")
+    args.Push("UDZO")
+    args.Push(filepath.Join(b.output, b.base + ".dmg"))
     ret shell.Run("hdiutil", args).code == 0
+end
+
+func _sign_option(arg: str): bool:
+    each name in [
+        "--sign-tool=", "--sign-cert=", "--sign-key=", "--sign-thumbprint=",
+        "--sign-password-file=", "--sign-command=", "--timestamp-url=", "--sign-identity=",
+        "--entitlements=", "--notary-profile=", "--gpg-key="
+    ]:
+        if str.StartsWith(arg, name):
+            ret true
+        end
+    end
+    ret arg == "--no-timestamp" or arg == "--notarize"
+end
+
+func _run_signer(b: _Build, last: str, check: bool): bool:
+    mut args := Vector {} as Vector<str>
+    defer args.Free()
+    args.Push("sign")
+    args.Push("--project=" + b.project)
+    args.Push("--platform=" + b.os_name)
+    each a in b.sign_args:
+        args.Push(a)
+    end
+    if check:
+        args.Push("--check")
+    else:
+        args.Push(last)
+    end
+    mut child := process.Start(b.salam, args)
+    if child.pid <= 0:
+        printerrln "bundle: cannot run " + b.salam
+        ret false
+    end
+    code := process.Wait(child)
+    process.Cleanup(child)
+    ret code == 0
+end
+
+func _sign_file(b: _Build, path: str): bool:
+    ret not b.sign or _run_signer(b, path, false)
+end
+
+func _sign_app(b &: _Build): bool:
+    mut files := Vector {} as Vector<archive.TarFileInput>
+    defer files.Free()
+    if not _mac_app_files(b, files):
+        ret false
+    end
+    stage := filepath.Join(b.work, "signed")
+    _mk := os.MkdirAll(stage)
+    tar := archive.TarCreate(files)
+    if not archive.TarExtractAll(tar.data, tar.len, stage):
+        ret false
+    end
+    app := filepath.Join(stage, b.manifest.name + ".app")
+    _exec := fs.Chmod(filepath.Join(app, "Contents/MacOS/" + b.manifest.slug), 0o755)
+    if not _run_signer(b, app, false):
+        ret false
+    end
+    b.signed_app = stage
+    ret true
+end
+
+func _signed_output(b: _Build, format: str): str:
+    if b.os_name == "linux":
+        m := b.manifest
+        if format == "tar":
+            ret filepath.Join(b.output, b.base + ".tar.gz")
+        else format == "deb":
+            ret filepath.Join(b.output, m.slug + "_" + m.version + "_" + _deb_arch(b.arch) + ".deb")
+        else format == "rpm":
+            ret filepath.Join(
+                b.output,
+                m.slug + "-" + str.Replace(m.version, "-", "_") + "-1." + _rpm_arch(b.arch) + ".rpm"
+            )
+        end
+        ret filepath.Join(b.output, b.base + ".AppImage")
+    end
+    if b.os_name == "windows" and format == "nsis":
+        ret filepath.Join(b.output, b.base + "-setup.exe")
+    end
+    if b.os_name == "macos" and format == "dmg":
+        ret filepath.Join(b.output, b.base + ".dmg")
+    end
+    ret ""
 end
 
 func _compile(b &: _Build): bool:
@@ -699,41 +903,46 @@ func _compile(b &: _Build): bool:
     exe_name := b.os_name == "windows" ? m.slug + ".exe" : m.slug
     b.exe = filepath.Join(b.work, exe_name)
     mut args := Vector {} as Vector<str>
-    defer args.free()
-    args.push("build")
-    args.push(filepath.Join(b.project, m.main))
-    args.push("--release")
-    args.push("--log-level=error")
-    args.push("--output=" + b.exe)
-    if b.target.len() > 0:
-        args.push("--target=" + b.target)
+    defer args.Free()
+    args.Push("build")
+    args.Push(filepath.Join(b.project, m.main))
+    args.Push("--release")
+    args.Push("--log-level=error")
+    args.Push("--output=" + b.exe)
+    if b.target.Len() > 0:
+        args.Push("--target=" + b.target)
     end
     if m.engine == "chromium":
-        args.push("-DSALAM_WEBVIEW_CEF")
+        args.Push("-DSALAM_WEBVIEW_CEF")
     end
-    backend := b.backend.len() > 0 ? b.backend : (b.os_name == "linux" ? "" : "native")
-    if backend.len() > 0:
-        args.push("--backend=" + backend)
+    backend := b.backend.Len() > 0 ? b.backend : (b.os_name == "linux" ? "" : "native")
+    if backend.Len() > 0:
+        args.Push("--backend=" + backend)
     end
     if b.os_name == "windows":
-        args.push("--subsystem=windows")
+        args.Push("--subsystem=" + m.subsystem)
         manifest_path := filepath.Join(b.work, "app.manifest")
-        if _write(manifest_path, WINDOWS_MANIFEST):
-            args.push("--manifest=" + manifest_path)
+        if m.manifest.Len() > 0:
+            args.Push("--manifest=" + m.manifest)
+        else _write(manifest_path, WINDOWS_MANIFEST):
+            args.Push("--manifest=" + manifest_path)
         end
-        args.push("--version-info=version=" + m.version)
-        args.push("--version-info=product=" + m.name)
-        if m.publisher.len() > 0:
-            args.push("--version-info=company=" + m.publisher)
+        args.Push("--version-info=version=" + m.version)
+        args.Push("--version-info=product=" + (m.product.Len() > 0 ? m.product : m.name))
+        if m.copyright.Len() > 0:
+            args.Push("--version-info=copyright=" + m.copyright)
         end
-        if m.description.len() > 0:
-            args.push("--version-info=description=" + m.description)
+        if m.publisher.Len() > 0:
+            args.Push("--version-info=company=" + m.publisher)
         end
-        if m.icon.len() > 0:
+        if m.description.Len() > 0:
+            args.Push("--version-info=description=" + m.description)
+        end
+        if m.icon.Len() > 0:
             ico := filepath.Join(b.work, "app.ico")
             made := str.EndsWith(m.icon, ".ico") ? _copy_file(m.icon, ico) : _png_to_ico(m.icon, ico)
             if made:
-                args.push("--icon=" + ico)
+                args.Push("--icon=" + ico)
             end
         end
     end
@@ -749,6 +958,81 @@ func _compile(b &: _Build): bool:
     ret os.Exists(b.exe)
 end
 
+func _set_key(out &: Manifest, key: str, value: str): bool:
+    if key == "id":
+        out.id = value
+    else key == "name":
+        out.name = value
+    else key == "version":
+        out.version = value
+    else key == "main":
+        out.main = value
+    else key == "assets":
+        out.assets = value
+    else key == "icon":
+        out.icon = value
+    else key == "description":
+        out.description = value
+    else key == "publisher" or key == "author" or key == "company":
+        out.publisher = value
+    else key == "category":
+        out.category = value
+    else key == "engine":
+        out.engine = value
+    else key == "runtime":
+        out.runtime = value
+    else key == "copyright":
+        out.copyright = value
+    else key == "product":
+        out.product = value
+    else key == "subsystem":
+        out.subsystem = value
+    else key == "manifest":
+        out.manifest = value
+    else:
+        ret false
+    end
+    ret true
+end
+
+func _shared_key(key: str): bool:
+    ret key == "build" or key == "icon_bg" or key == "splash_color" or key == "splash_icon" or
+        key == "orientation" or key == "permissions" or key == "permission" or key == "fonts" or
+        key == "scheme" or key == "link_host"
+end
+
+func _secret_key(key: str): bool:
+    ret key == "password" or key == "keystore_pass" or key == "keystore_password" or
+        key == "key_pass" or key == "key_password" or key == "storepass" or key == "sign_pass" or
+        key == "sign_password" or key == "pfx_password" or key == "cert_password" or
+        key == "certificate_password" or key == "notary_password" or key == "apple_password" or
+        key == "app_password" or key == "sign_token"
+end
+
+func _signing_key(table: str, key: str): bool:
+    if table == "windows":
+        ret key == "sign_tool" or key == "sign_cert" or key == "sign_key" or
+            key == "sign_thumbprint" or key == "sign_command" or key == "timestamp_url"
+    else table == "macos":
+        ret key == "sign_identity" or key == "entitlements" or key == "hardened_runtime" or
+            key == "timestamp_url" or key == "notarize" or key == "notary_profile" or
+            key == "notary_key" or key == "notary_key_id" or key == "notary_issuer"
+    end
+    ret key == "gpg_key"
+end
+
+@en "ApplyOverrides"
+@fa "اعمال جایگزین ها"
+pub func ApplyOverrides(out &: Manifest, os_name: str):
+    each item in out.overrides:
+        parts := str.Split(item, "\t")
+        defer parts.Free()
+        if parts.Len() == 3 and parts.Get(0) == os_name:
+            _unused := _set_key(out, parts.Get(1), parts.Get(2))
+        end
+    end
+end
+
 @en "ReadManifest"
 @fa "خواندن شناسنامه"
 pub func ReadManifest(path: str, out &: Manifest): bool:
@@ -757,47 +1041,41 @@ pub func ReadManifest(path: str, out &: Manifest): bool:
     end
     text := io.ReadFile(path)
     lines := str.Split(text, "\n")
-    defer lines.free()
-    mut inside := false
+    defer lines.Free()
+    mut table := ""
     mut seen := false
     each raw in lines:
         line := str.Trim(raw)
         if str.StartsWith(line, "["):
-            inside = line == "[app]"
-            seen = seen or inside
+            close := str.IndexOf(line, "]")
+            table = str.Trim(str.Substr(line, 1, close > 0 ? close - 1 : str.Len(line) - 1))
+            seen = seen or table == "app"
             continue
         end
         sign := str.IndexOf(line, "=")
-        if not inside or sign <= 0 or str.StartsWith(line, "#"):
+        if sign <= 0 or str.StartsWith(line, "#") or str.StartsWith(line, "\""):
             continue
         end
         key := str.Trim(str.Substr(line, 0, sign))
         value := _unquote(str.Substr(line, sign + 1, str.Len(line) - sign - 1))
-        if key == "id":
-            out.id = value
-        else key == "name":
-            out.name = value
-        else key == "version":
-            out.version = value
-        else key == "main":
-            out.main = value
-        else key == "assets":
-            out.assets = value
-        else key == "icon":
-            out.icon = value
-        else key == "description":
-            out.description = value
-        else key == "publisher":
-            out.publisher = value
-        else key == "category":
-            out.category = value
-        else key == "engine":
-            out.engine = value
-        else key == "runtime":
-            out.runtime = value
+        if table == "app":
+            if not _set_key(out, key, value) and not _shared_key(key):
+                printerrln "bundle: warning: unknown key " + key + " in [app]"
+            end
+        else table == "windows" or table == "macos" or table == "linux":
+            mut probe := Manifest {}
+            if _secret_key(key):
+                printerrln "bundle: warning: " + key +
+                    " is ignored, secrets do not belong in salam.toml"
+            else not _signing_key(table, key):
+                if not _set_key(probe, key, "") and not _shared_key(key):
+                    printerrln "bundle: warning: unknown key " + key + " in [" + table + "]"
+                end
+                out.overrides.Push(table + "\t" + key + "\t" + value)
+            end
         end
     end
-    if out.name.len() == 0:
+    if out.name.Len() == 0:
         out.name = out.id
     end
     out.slug = _slug(out.name)
@@ -808,15 +1086,22 @@ end
 @fa "اجرا"
 pub func Main(args: Vector<str>): int:
     mut project := ""
-    mut target := ""
-    mut backend := ""
+    mut target := str.Clone("")
+    defer mem.Free(target as void*)
+    mut backend := str.Clone("")
+    defer mem.Free(backend as void*)
     mut engine := ""
     mut runtime := ""
-    mut output := "dist"
+    mut output := str.Clone("dist")
+    defer mem.Free(output as void*)
     mut formats := ""
     mut caller := ""
     mut self_path := os.Env("SALAM_SELF")
-    repeat args.len() in i:
+    defer mem.Free(self_path as void*)
+    mut sign := false
+    mut sign_args := Vector {} as Vector<str>
+    defer sign_args.Free()
+    repeat args.Len() in i:
         if i == 0:
             continue
         end
@@ -824,21 +1109,29 @@ pub func Main(args: Vector<str>): int:
         if arg == "--help" or arg == "-h":
             println USAGE
             ret 0
+        else arg == "--sign":
+            sign = true
+        else _sign_option(arg):
+            sign_args.Push(arg)
         else str.StartsWith(arg, "--target="):
+            mem.Free(target as void*)
             target = str.Substr(arg, 9, str.Len(arg) - 9)
         else str.StartsWith(arg, "--backend="):
+            mem.Free(backend as void*)
             backend = str.Substr(arg, 10, str.Len(arg) - 10)
         else str.StartsWith(arg, "--engine="):
             engine = str.Substr(arg, 9, str.Len(arg) - 9)
         else str.StartsWith(arg, "--runtime="):
             runtime = str.Substr(arg, 10, str.Len(arg) - 10)
         else str.StartsWith(arg, "--output="):
+            mem.Free(output as void*)
             output = str.Substr(arg, 9, str.Len(arg) - 9)
         else str.StartsWith(arg, "--format="):
             formats = str.Substr(arg, 9, str.Len(arg) - 9)
         else str.StartsWith(arg, "--cwd="):
             caller = str.Substr(arg, 6, str.Len(arg) - 6)
         else str.StartsWith(arg, "--salam="):
+            mem.Free(self_path as void*)
             self_path = str.Substr(arg, 8, str.Len(arg) - 8)
         else str.StartsWith(arg, "-"):
             printerrln USAGE
@@ -847,38 +1140,44 @@ pub func Main(args: Vector<str>): int:
             project = arg
         end
     end
-    if caller.len() > 0:
+    if sign_args.Len() > 0 and not sign:
+        ret _fail(sign_args.Get(0) + " has no effect without --sign")
+    end
+    if caller.Len() > 0:
         _moved := os.Chdir(caller)
     end
-    if project.len() == 0:
+    if project.Len() == 0:
         project = "."
     end
     root := filepath.Abs(project)
+    defer mem.Free(root as void*)
     mut m := Manifest {}
     if not ReadManifest(filepath.Join(root, "salam.toml"), m):
         ret _fail("no [app] table in " + filepath.Join(root, "salam.toml"))
     end
-    if m.id.len() == 0:
+    if m.id.Len() == 0:
         ret _fail("[app] needs an id, for example id = \"com.example.notes\"")
     end
-    if m.icon.len() > 0:
+    if m.icon.Len() > 0:
         m.icon = filepath.Join(root, m.icon)
     end
-    if engine.len() > 0:
+    if engine.Len() > 0:
         m.engine = engine
     end
     if m.engine != "system" and m.engine != "chromium":
         ret _fail("engine must be system or chromium, not " + m.engine)
     end
-    if runtime.len() > 0:
+    if runtime.Len() > 0:
         m.runtime = runtime
     end
-    if m.runtime.len() == 0:
+    if m.runtime.Len() == 0:
         m.runtime = os.Env("SALAM_CEF_DIR")
     end
     if m.engine == "chromium":
-        if m.runtime.len() == 0:
-            ret _fail("the chromium engine needs the folder with the built salam_webview_cef library and the CEF runtime: runtime = \"dir\" in [app], --runtime=DIR or SALAM_CEF_DIR (see std/gui/webview/native/CMakeLists.txt)")
+        if m.runtime.Len() == 0:
+            ret _fail(
+                "the chromium engine needs the folder with the built salam_webview_cef library and the CEF runtime: runtime = \"dir\" in [app], --runtime=DIR or SALAM_CEF_DIR (see std/gui/webview/native/CMakeLists.txt)"
+            )
         end
         m.runtime = filepath.IsAbs(m.runtime) ? m.runtime : filepath.Join(root, m.runtime)
         if not os.IsDir(m.runtime):
@@ -886,21 +1185,41 @@ pub func Main(args: Vector<str>): int:
         end
     end
     mut b := _Build {
-        manifest = m, project = root, output = filepath.IsAbs(output) ? output : filepath.Join(os.Cwd(), output),
-        target = target, os_name = _os_of(target), arch = _arch_of(target), backend = backend, runtime = m.engine == "chromium" ? m.runtime : "",
-        salam = self_path.len() > 0 ? self_path : "salam"
+        manifest = m,
+        project = str.Clone(root),
+        output = filepath.IsAbs(output) ? str.Clone(output) : filepath.Join(os.Cwd(), output),
+        target = str.Clone(target),
+        os_name = _os_of(target),
+        arch = _arch_of(target),
+        backend = str.Clone(backend),
+        runtime = m.engine == "chromium" ? m.runtime : "",
+        salam = self_path.Len() > 0 ? str.Clone(self_path) : "salam",
+        sign = sign,
+        sign_args = sign_args.Copy()
     }
+    ApplyOverrides(m, b.os_name)
+    if m.icon.Len() > 0 and not filepath.IsAbs(m.icon):
+        m.icon = filepath.Join(b.project, m.icon)
+    end
+    if m.manifest.Len() > 0 and not filepath.IsAbs(m.manifest):
+        m.manifest = filepath.Join(b.project, m.manifest)
+    end
+    m.slug = _slug(m.name)
+    b.manifest = m
     b.base = m.slug + "-" + m.version + "-" + b.os_name + "-" + b.arch
     b.work = filepath.Join(os.TempDir(), "salam-bundle-" + m.slug + "-" + b.os_name + "-" + b.arch)
     _clean := os.RemoveAll(b.work)
     _a := os.MkdirAll(b.work)
     _b := os.MkdirAll(b.output)
+    if b.sign and not _run_signer(b, "", true):
+        ret _fail("signing is not set up")
+    end
     _say("building " + m.name + " " + m.version + " for " + b.os_name + " " + b.arch)
     if not _compile(b):
         ret _fail("the build failed")
     end
-    if m.assets.len() > 0:
-        assets_dir := filepath.Join(root, m.assets)
+    if m.assets.Len() > 0:
+        assets_dir := filepath.Join(b.project, m.assets)
         if not os.IsDir(assets_dir):
             ret _fail("assets folder not found: " + assets_dir)
         end
@@ -916,7 +1235,13 @@ pub func Main(args: Vector<str>): int:
             end
         end
     end
-    if formats.len() == 0:
+    if b.sign and b.os_name == "windows" and not _sign_file(b, b.exe):
+        ret _fail("could not sign " + b.exe)
+    end
+    if b.sign and b.os_name == "macos" and not _sign_app(b):
+        ret _fail("could not sign the application")
+    end
+    if formats.Len() == 0:
         if b.os_name == "linux":
             formats = "tar,deb"
         else b.os_name == "windows":
@@ -926,11 +1251,16 @@ pub func Main(args: Vector<str>): int:
         end
     end
     wanted := str.Split(formats, ",")
-    defer wanted.free()
+    defer wanted.Free()
     each format in wanted:
         mut ok := false
-        if b.runtime.len() > 0 and not ((b.os_name == "linux" and format == "tar") or (b.os_name == "windows" and format == "zip")):
-            ret _fail("the chromium engine can be packed as tar on Linux or zip on Windows, not " + format + " on " + b.os_name)
+        if b.runtime.Len() > 0 and
+            not ((b.os_name == "linux" and format == "tar") or
+                (b.os_name == "windows" and format == "zip")):
+            ret _fail(
+                "the chromium engine can be packed as tar on Linux or zip on Windows, not " +
+                    format + " on " + b.os_name
+            )
         end
         if b.os_name == "linux" and format == "tar":
             ok = _package_tar_linux(b)
@@ -955,6 +1285,10 @@ pub func Main(args: Vector<str>): int:
         end
         if not ok:
             ret _fail("could not make " + format)
+        end
+        made := _signed_output(b, format)
+        if b.sign and made.Len() > 0 and not _sign_file(b, made):
+            ret _fail("could not sign " + made)
         end
         _say("made " + format)
     end

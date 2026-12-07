@@ -43,12 +43,13 @@ const back = (gateway, query) => fetch(`${API}/billing/callback/${gateway}?${que
 console.log("plans");
 const plans = await api("GET", "/plans");
 const ids = (plans.json?.plans ?? []).map((p) => p.id);
-check("the six plans are listed", plans.res.status === 200 && ids.join(",") === "free,plus,pro,unlimited,unlimited2,unlimited3", ids);
+check("the plans are listed", plans.res.status === 200 && ids.join(",") === "free,plus,trial,pro,unlimited", ids);
 const priced = Object.fromEntries((plans.json?.plans ?? []).map((p) => [p.id, p.price]));
 check("the prices are 0, 3, 6 and 30 million toman, and the free plan runs one request at a time", priced.free === 0 && priced.plus === 3000000 && priced.pro === 6000000 && priced.unlimited === 30000000 && plans.json.plans.find((p) => p.id === "free").parallel === 1, priced);
 const unlimited = plans.json.plans.find((p) => p.id === "unlimited");
-check("the unlimited plan has no daily limit", unlimited.api_daily === 0 && unlimited.chat_daily === 0 && unlimited.parallel === 1 && unlimited.days === 30, unlimited);
-check("both gateways are on", (plans.json.gateways ?? []).includes("zarinpal") && plans.json.gateways.includes("zibal"), plans.json.gateways);
+const tierParallels = (unlimited?.tiers ?? []).map((t) => t.parallel).join(",");
+check("the unlimited plan has no daily limit and selectable concurrent sessions", unlimited.api_daily === 0 && unlimited.chat_daily === 0 && unlimited.parallel === 1 && unlimited.days === 30 && tierParallels === "1,2,3,5,10", { unlimited, tierParallels });
+check("all gateways are on and CityDesign Pay comes first", (plans.json.gateways ?? []).includes("zarinpal") && plans.json.gateways.includes("zibal") && plans.json.gateways[0] === "citydesign", plans.json.gateways);
 
 console.log("a new account is free");
 const admin = await account(ADMIN, "Admin");
@@ -98,6 +99,29 @@ const ziBack = await back("zibal", `trackId=${tokenOf(zi.json.url)}&success=1&st
 const afterZi = await api("GET", "/billing/subscription", buyer);
 check("the zibal payment moves the account to the bigger plan", ziBack.status === 302 && afterZi.json.subscription.plan.id === "pro", afterZi.json.subscription);
 
+console.log("paying with CityDesign Pay");
+const GW = process.env.GATEWAY ?? "http://127.0.0.1:18098";
+const cd = await api("POST", "/billing/checkout", buyer, { plan: "plus", gateway: "citydesign" });
+check("checkout returns the CityDesign Pay page", cd.res.status === 200 && cd.json.url.includes("/pay/") && cd.json.amount === 3000000, cd.json);
+const cdToken = tokenOf(cd.json.url);
+const cdPending = (await api("GET", "/billing/payments", buyer)).json.payments.find((p) => p.id === cd.json.payment_id);
+check("the CityDesign payment is written down as pending", cdPending?.status === "pending" && cdPending.gateway === "citydesign", cdPending);
+const cdEarly = await back("citydesign/" + cd.json.payment_id, "cdp_status=paid");
+check("a browser claiming success without a paid status does not pay", cdEarly.status === 302 && (cdEarly.headers.get("location") ?? "").includes("payment=pending"), cdEarly.headers.get("location"));
+const cdStill = (await api("GET", "/billing/payments", buyer)).json.payments.find((p) => p.id === cd.json.payment_id);
+check("the payment waits for the gateway", cdStill?.status === "pending", cdStill);
+await fetch(`${GW}/mock/cdp/pay`, { method: "POST", body: JSON.stringify({ id: cdToken, status: "paid" }) });
+const cdBack = await back("citydesign/" + cd.json.payment_id, "cdp_status=paid");
+check("a paid inquiry settles the payment", cdBack.status === 302 && (cdBack.headers.get("location") ?? "").includes("payment=ok"), cdBack.headers.get("location"));
+const cdPaid = (await api("GET", "/billing/payments", buyer)).json.payments.find((p) => p.id === cd.json.payment_id);
+check("the bank reference and card are kept", cdPaid?.status === "paid" && cdPaid.ref === "778899" && cdPaid.card.endsWith("4321"), cdPaid);
+const cdBad = await back("citydesign/999999999", "");
+check("an unknown order fails safely", cdBad.status === 302 && (cdBad.headers.get("location") ?? "").includes("payment=failed"), cdBad.headers.get("location"));
+const cdFail = await api("POST", "/billing/checkout", buyer, { plan: "plus", gateway: "citydesign" });
+await fetch(`${GW}/mock/cdp/pay`, { method: "POST", body: JSON.stringify({ id: tokenOf(cdFail.json.url), status: "failed" }) });
+const cdFailBack = await back("citydesign/" + cdFail.json.payment_id, "");
+check("a failed inquiry marks the payment failed", (cdFailBack.headers.get("location") ?? "").includes("payment=failed") && (await api("GET", "/billing/payments", buyer)).json.payments.find((p) => p.id === cdFail.json.payment_id)?.status === "failed");
+
 console.log("the hop page");
 const hop = await api("POST", "/billing/checkout", buyer, { plan: "plus", gateway: "zibal" });
 const hopGo = await fetch(`${API}/billing/pay/zibal/${tokenOf(hop.json.url)}`, { redirect: "manual" });
@@ -131,7 +155,7 @@ const grant = await api("POST", "/admin/subscriptions", admin, { email: BUYER, p
 check("an admin can give a paid plan away", grant.res.status === 201 && grant.json.plan === "unlimited", grant.json);
 const granted = await api("GET", "/billing/subscription", buyer);
 check("the gift is unlimited and lasts the plan days", granted.json.subscription.plan.id === "unlimited" && Math.abs(granted.json.subscription.expires - (now + 30 * DAY)) < 300 && granted.json.subscription.source === "admin", granted.json.subscription);
-check("an account on a gifted plan can still buy or renew any plan", (await api("POST", "/billing/checkout", buyer, { plan: "unlimited2", gateway: "zarinpal" })).res.status === 200);
+check("an account on a gifted plan can still buy or renew any plan", (await api("POST", "/billing/checkout", buyer, { plan: "unlimited", gateway: "zarinpal", parallel: 2 })).res.status === 200);
 const active = await api("GET", "/admin/subscriptions", admin);
 const mine = active.json.subscriptions.find((s) => s.user?.email === BUYER);
 check("active subscriptions carry the user and the plan", mine?.plan === "unlimited" && mine.status === "active" && mine.note === "تست مدیر", mine);
@@ -178,6 +202,18 @@ check("a plan id cannot repeat", (await api("POST", "/admin/plans", admin, { id:
 await api("PUT", "/admin/plans/team", admin, { enabled: false });
 const hidden = await api("GET", "/plans", null);
 check("a disabled plan leaves the public list", !hidden.json.plans.some((p) => p.id === "team"));
+const gift = await api("POST", "/admin/plans", admin, { id: "gone", name: "حذف", price: 1000, days: 30, chat_daily: 5, enabled: true });
+await api("POST", "/admin/subscriptions", admin, { email: HEAVY, plan: "gone" });
+check("a main plan cannot be removed", (await api("DELETE", "/admin/plans/plus?mode=retire", admin)).res.status === 400);
+check("a plan needs a removal mode", (await api("DELETE", "/admin/plans/gone", admin)).res.status === 400);
+check("a normal user cannot remove a plan", (await api("DELETE", "/admin/plans/gone?mode=retire", heavy)).res.status === 403);
+const retired = await api("DELETE", "/admin/plans/gone?mode=retire", admin);
+check("a plan can be removed from sale", retired.res.status === 200, retired.json);
+check("a removed plan leaves the public and admin lists", !(await api("GET", "/plans", null)).json.plans.some((p) => p.id === "gone") && !(await api("GET", "/admin/plans", admin)).json.plans.some((p) => p.id === "gone"));
+check("a removed plan cannot be bought", (await api("POST", "/billing/checkout", buyer, { plan: "gone", gateway: "citydesign" })).res.status === 400);
+check("its subscribers keep it until it expires", (await api("GET", "/billing/subscription", heavy)).json.subscription.plan.id === "gone");
+await api("DELETE", "/admin/plans/gone?mode=cancel", admin);
+check("removing with cancel ends its subscriptions", (await api("GET", "/billing/subscription", heavy)).json.subscription.plan.id === "free");
 const freeEdit = await api("PUT", "/admin/plans/free", admin, { price: 5, enabled: false });
 check("the free plan stays free and on", freeEdit.json.plan.price === 0 && freeEdit.json.plan.enabled === true, freeEdit.json);
 console.log(`\n${passed} passed, ${failures.length} failed`);

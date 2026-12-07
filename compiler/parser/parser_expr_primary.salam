@@ -12,10 +12,13 @@ func lambda_ahead(p &: Ps, a &: at.Ast): bool:
     save_pos := p.pos
     save_panic := p.panic
     save_had_error := p.had_error
+    save_nodes := at.Count(a)
     p.panic = true
 
     p_advance(p)
     mut ok := true
+    mut typed_seen := false
+    mut untyped_seen := false
     if not p_at(p, tok.TK_RPAREN):
         mut go := true
         until go:
@@ -23,14 +26,25 @@ func lambda_ahead(p &: Ps, a &: at.Ast): bool:
                 ok = false
                 break
             end
+            pline := p_peek(p).begin_line
             p_advance(p)
-            if not p_at(p, tok.TK_COLON):
+            until p_at(p, tok.TK_IDENT) and p_peek(p).begin_line == pline:
+                p_advance(p)
+            end
+            if p_at(p, tok.TK_COMMA) or p_at(p, tok.TK_RPAREN):
+                untyped_seen = true
+            else p_at(p, tok.TK_COLON):
+                typed_seen = true
+                parse_type_anno(p, a)
+            else:
                 ok = false
                 break
             end
-            parse_type_anno(p, a)
             go = p_match(p, tok.TK_COMMA)
         end
+    end
+    if untyped_seen and not typed_seen:
+        ok = false
     end
     if ok:
         ok = p_at(p, tok.TK_RPAREN)
@@ -42,12 +56,50 @@ func lambda_ahead(p &: Ps, a &: at.Ast): bool:
     if ok:
         next_kind = p_peek(p).kind
     end
-    is_lambda := ok and (next_kind == tok.TK_FAT_ARROW or next_kind == tok.TK_COLON)
+    is_lambda := ok and (next_kind == tok.TK_FAT_ARROW or next_kind == tok.TK_COLON or
+        next_kind == tok.TK_KW_THROW)
 
     p.pos = save_pos
     p.panic = save_panic
     p.had_error = save_had_error
+    at.Truncate(a, save_nodes)
     ret is_lambda
+end
+
+func bare_lambda_ahead(p &: Ps): bool:
+    if not p_at(p, tok.TK_LPAREN):
+        ret false
+    end
+    line := p_peek(p).begin_line
+    mut i := 1
+    mut words := 0
+    until i < 40:
+        t := p_peekn(p, i)
+        if t.begin_line != line:
+            ret false
+        end
+        if t.kind == tok.TK_IDENT:
+            words++
+        else t.kind == tok.TK_COMMA:
+            if words == 0 or p_peekn(p, i - 1).kind != tok.TK_IDENT:
+                ret false
+            end
+        else t.kind == tok.TK_RPAREN:
+            ret words > 0 and p_peekn(p, i - 1).kind == tok.TK_IDENT and
+                (p_peekn(p, i + 1).kind == tok.TK_COLON or p_peekn(p, i + 1).kind == tok.TK_KW_THROW)
+        else:
+            ret false
+        end
+        i++
+    end
+    ret false
+end
+
+func parse_expr_lam(p &: Ps, a &: at.Ast): int:
+    if bare_lambda_ahead(p):
+        ret parse_lambda(p, a)
+    end
+    ret parse_expr(p, a)
 end
 
 func lambda_return_type_ahead(p &: Ps, a &: at.Ast): bool:
@@ -61,17 +113,21 @@ func lambda_return_type_ahead(p &: Ps, a &: at.Ast): bool:
     save_pos := p.pos
     save_panic := p.panic
     save_had_error := p.had_error
+    save_nodes := at.Count(a)
     p.panic = true
     parse_type_anno(p, a)
     found := p_at(p, tok.TK_COLON) and p.pos > save_pos + 1
     p.pos = save_pos
     p.panic = save_panic
     p.had_error = save_had_error
+    at.Truncate(a, save_nodes)
     ret found
 end
 
 func is_container_word(w: str): bool:
-    ret str.Equals(w, "Vector") or str.Equals(w, "HashMap") or str.Equals(w, "وکتور") or str.Equals(w, "بردار") or str.Equals(w, "نگاشت")
+    ret str.Equals(w, "Vector") or str.Equals(
+        w, "HashMap"
+    ) or str.Equals(w, "وکتور") or str.Equals(w, "بردار") or str.Equals(w, "نگاشت")
 end
 
 func generic_ctor_ahead(p &: Ps): bool:
@@ -106,7 +162,11 @@ end
 
 func parse_generic_ctor(p &: Ps, a &: at.Ast): int:
     t := p_peek(p)
-    p_foreign_error(p, "write 'Vector {} as Vector<int>' (or 'HashMap {} as HashMap<str, int>') for an empty container", "a container is not created by calling it")
+    p_foreign_error(
+        p,
+        "write 'Vector {} as Vector<int>' (or 'HashMap {} as HashMap<str, int>') for an empty container",
+        "a container is not created by calling it"
+    )
     lit := p_mk(p, a, at.AST_STRUCT_LIT)
     at.SetName(a, lit, t.lexeme)
     p_fin(p, a, lit)
@@ -148,15 +208,21 @@ func builtin_callable_name(k: int): str:
 end
 
 func tk_is_literal_kind(k: int): bool:
-    ret k == tok.TK_INT or k == tok.TK_FLOAT or k == tok.TK_STRING or k == tok.TK_TRIPLE_STRING or k == tok.TK_RAW_STRING or k == tok.TK_CHAR or k == tok.TK_UTF8_CHAR or k == tok.TK_KW_TRUE or k == tok.TK_KW_FALSE or k == tok.TK_KW_NULL
+    ret k == tok.TK_INT or k == tok.TK_FLOAT or k == tok.TK_STRING or k == tok.TK_TRIPLE_STRING or
+        k == tok.TK_RAW_STRING or k == tok.TK_CHAR or k == tok.TK_UTF8_CHAR or
+        k == tok.TK_KW_TRUE or k == tok.TK_KW_FALSE or k == tok.TK_KW_NULL
 end
 
 func tk_is_binary_only(k: int): bool:
-    ret k == tok.TK_SLASH or k == tok.TK_PERCENT or k == tok.TK_POWER or k == tok.TK_EQ or k == tok.TK_NE or k == tok.TK_LE or k == tok.TK_GE or k == tok.TK_PIPE or k == tok.TK_CARET or k == tok.TK_AND or k == tok.TK_OR or k == tok.TK_SHL or k == tok.TK_SHR
+    ret k == tok.TK_SLASH or k == tok.TK_PERCENT or k == tok.TK_POWER or k == tok.TK_EQ or
+        k == tok.TK_NE or k == tok.TK_LE or k == tok.TK_GE or k == tok.TK_PIPE or
+        k == tok.TK_CARET or k == tok.TK_AND or k == tok.TK_OR or k == tok.TK_SHL or k == tok.TK_SHR
 end
 
 func input_prompt_starts(k: int): bool:
-    ret k == tok.TK_STRING or k == tok.TK_TRIPLE_STRING or k == tok.TK_RAW_STRING or k == tok.TK_IDENT or k == tok.TK_KW_THIS or k == tok.TK_INT or k == tok.TK_FLOAT or k == tok.TK_CHAR or k == tok.TK_UTF8_CHAR
+    ret k == tok.TK_STRING or k == tok.TK_TRIPLE_STRING or k == tok.TK_RAW_STRING or
+        k == tok.TK_IDENT or k == tok.TK_KW_THIS or k == tok.TK_INT or k == tok.TK_FLOAT or
+        k == tok.TK_CHAR or k == tok.TK_UTF8_CHAR
 end
 
 // TODO: drop once the published seed parses 'input ""'; std/io still spells it 'input ()'.
@@ -174,7 +240,10 @@ func parse_input_expr(p &: Ps, a &: at.Ast): int:
     p_fin(p, a, callee)
     if p_at(p, tok.TK_LPAREN):
         if not input_parens_bridge(p):
-            p_error_at(p, p_peek(p), "input takes no parentheses: write 'input \"\"' or 'input \"prompt\"'")
+            p_error_at(
+                p, p_peek(p),
+                "input takes no parentheses: write 'input \"\"' or 'input \"prompt\"'"
+            )
         end
         p_advance(p)
         if not p_at(p, tok.TK_RPAREN):
@@ -214,11 +283,57 @@ func parse_tuple_rest(p &: Ps, a &: at.Ast, first: int, closer: int): int:
 end
 
 func parse_expr_or_tuple(p &: Ps, a &: at.Ast): int:
-    first := parse_expr(p, a)
+    first := parse_expr_lam(p, a)
     if not p_at(p, tok.TK_COMMA):
         ret first
     end
     ret parse_tuple_rest(p, a, first, 0)
+end
+
+func fill_if_expr(p &: Ps, a &: at.Ast, n: int):
+    ps_set_a(a, n, parse_cond_expr(p, a))
+    p_expect(p, tok.TK_COLON, "':' after if condition")
+    p_skip_terminators(p)
+    saved := p.no_struct_lit
+    p.no_struct_lit = false
+    ps_set_b(a, n, parse_expr(p, a))
+    p_skip_terminators(p)
+    if p_at(p, tok.TK_KW_ELSE):
+        p_advance(p)
+        if p_at(p, tok.TK_COLON):
+            p_advance(p)
+            p_skip_terminators(p)
+            ps_set_c(a, n, parse_expr(p, a))
+        else:
+            if p_at(p, tok.TK_KW_IF):
+                p_else_if_error(p)
+                p_advance(p)
+            end
+            m := p_mk(p, a, at.AST_TERNARY)
+            mut mv := at.Get(a, m)
+            mv.is_prefix = true
+            at.Put(a, m, mv)
+            fill_if_expr(p, a, m)
+            p_fin(p, a, m)
+            ps_set_c(a, n, m)
+        end
+    else:
+        p_error(p, "an if expression needs an else branch: write 'if cond: a else: b end'")
+    end
+    p.no_struct_lit = saved
+end
+
+func parse_if_expr(p &: Ps, a &: at.Ast): int:
+    n := p_mk(p, a, at.AST_TERNARY)
+    mut nv := at.Get(a, n)
+    nv.is_prefix = true
+    at.Put(a, n, nv)
+    p_advance(p)
+    fill_if_expr(p, a, n)
+    p_skip_terminators(p)
+    p_expect(p, tok.TK_KW_END, "'end' to close if")
+    p_fin(p, a, n)
+    ret n
 end
 
 func parse_primary(p &: Ps, a &: at.Ast): int:
@@ -241,7 +356,8 @@ func parse_primary(p &: Ps, a &: at.Ast): int:
     if t.kind == tok.TK_KW_INPUT:
         ret parse_input_expr(p, a)
     end
-    if t.kind == tok.TK_KW_PRINT or t.kind == tok.TK_KW_PRINTLN or t.kind == tok.TK_KW_PRINTERR or t.kind == tok.TK_KW_PRINTERRLN:
+    if t.kind == tok.TK_KW_PRINT or t.kind == tok.TK_KW_PRINTLN or t.kind == tok.TK_KW_PRINTERR or
+        t.kind == tok.TK_KW_PRINTERRLN:
         n := p_mk(p, a, at.AST_IDENTIFIER)
         at.SetName(a, n, builtin_callable_name(t.kind))
         p_advance(p)
@@ -262,10 +378,13 @@ func parse_primary(p &: Ps, a &: at.Ast): int:
             ret parse_lambda(p, a)
         end
         p_advance(p)
+        saved_sl := p.no_struct_lit
+        p.no_struct_lit = false
         mut e := parse_expr(p, a)
         if p_at(p, tok.TK_COMMA):
             e = parse_tuple_rest(p, a, e, tok.TK_RPAREN)
         end
+        p.no_struct_lit = saved_sl
         p_expect(p, tok.TK_RPAREN, "')'")
         ret e
     end
@@ -274,6 +393,9 @@ func parse_primary(p &: Ps, a &: at.Ast): int:
     end
     if t.kind == tok.TK_KW_MATCH:
         ret parse_match(p, a)
+    end
+    if t.kind == tok.TK_KW_IF:
+        ret parse_if_expr(p, a)
     end
     if t.kind == tok.TK_AMP:
         n := p_mk(p, a, at.AST_FUNC_ADDR)
@@ -296,6 +418,13 @@ func parse_primary(p &: Ps, a &: at.Ast): int:
         ret parse_generic_ctor(p, a)
     end
     if t.kind == tok.TK_IDENT:
+        gk := generic_use_ahead(p)
+        if gk == 1:
+            ret parse_generic_struct_lit(p, a)
+        end
+        if gk == 2 or gk == 3:
+            ret parse_generic_callee(p, a)
+        end
         if p_peek2(p).kind == tok.TK_LBRACE and not p.no_struct_lit:
             ret parse_struct_lit(p, a)
         end
@@ -309,22 +438,144 @@ func parse_primary(p &: Ps, a &: at.Ast): int:
     end
     if p_at_reserved_word(p) and not p_at(p, tok.TK_KW_END) and not p_at(p, tok.TK_KW_ELSE):
         p_reserved_word_error(p)
-    else p_at(p, tok.TK_STAR) and p_prev(p).kind == tok.TK_STAR and p_prev(p).end_index == p_peek(p).begin_index:
+    else p_at(
+        p, tok.TK_STAR
+    ) and p_prev(p).kind == tok.TK_STAR and p_prev(p).end_index == p_peek(p).begin_index:
         p_error(p, "'***' is not a Salam operator: power is '**' and multiplication is '*'")
     else p_at(p, tok.TK_STAR):
-        p_error(p, "'*' cannot start a value: Salam has no prefix '*'; read through a pointer with 'p[0]'")
+        p_error(
+            p,
+            "'*' cannot start a value: Salam has no prefix '*'; read through a pointer with 'p[0]'"
+        )
     else p_at(p, tok.TK_PLUS):
         p_error(p, "Salam has no unary '+': write the value on its own")
     else tk_is_binary_only(p_peek(p).kind):
         p_error(p, "this operator needs a value on its left")
     else:
-        p_error(p, "expected an expression")
+        p_error_coded(p, 400, "expected an expression")
     end
     n := p_mk(p, a, at.AST_IDENTIFIER)
     at.SetName(a, n, "<error>")
-    if not p_at_eof(p):
+    ek := p_peek(p).kind
+    if not p_at_eof(p) and not tk_starts_statement(ek) and ek != tok.TK_STMT_END and
+        ek != tok.TK_KW_END:
         p_advance(p)
     end
+    p_fin(p, a, n)
+    ret n
+end
+
+func generic_arg_token(k: int): bool:
+    ret k == tok.TK_IDENT or k == tok.TK_COMMA or k == tok.TK_DOT or k == tok.TK_STAR or
+        k == tok.TK_LBRACKET or k == tok.TK_RBRACKET or k == tok.TK_INT or k == tok.TK_KW_FUNC or
+        k == tok.TK_LPAREN or k == tok.TK_RPAREN
+end
+
+func generic_angle_end(p &: Ps, ang: int): int:
+    line := p_peek(p).begin_line
+    mut depth := 0
+    mut i := ang
+    until i < ang + 64:
+        t := p_peekn(p, i)
+        k := t.kind
+        if k == tok.TK_EOF or t.begin_line != line:
+            ret 0
+        end
+        if k == tok.TK_LT:
+            depth++
+        else k == tok.TK_GT:
+            depth--
+            if depth == 0:
+                ret i
+            end
+        else k == tok.TK_SHR:
+            depth -= 2
+            if depth == 0:
+                ret i
+            end
+            if depth < 0:
+                ret 0
+            end
+        else not generic_arg_token(k):
+            ret 0
+        end
+        i++
+    end
+    ret 0
+end
+
+func generic_use_ahead(p &: Ps): int:
+    line := p_peek(p).begin_line
+    mut n := 0
+    until n < 8 and p_peekn(p, n).kind == tok.TK_IDENT and p_peekn(p, n).begin_line == line:
+        n++
+    end
+    mut ang := n
+    mut dotted := false
+    if p_peekn(p, n).kind == tok.TK_DOT and p_peekn(p, n + 1).kind == tok.TK_IDENT:
+        mut m := n + 1
+        until m < n + 9 and p_peekn(p, m).kind == tok.TK_IDENT and p_peekn(p, m).begin_line == line:
+            m++
+        end
+        ang = m
+        dotted = true
+    end
+    if ang == 0 or p_peekn(p, ang).kind != tok.TK_LT:
+        ret 0
+    end
+    if p_peekn(p, ang).begin_index != p_peekn(p, ang - 1).end_index:
+        ret 0
+    end
+    gt_at := generic_angle_end(p, ang)
+    if gt_at == 0:
+        ret 0
+    end
+    nk := p_peekn(p, gt_at + 1).kind
+    if nk == tok.TK_LBRACE and not p.no_struct_lit:
+        ret 1
+    end
+    if nk == tok.TK_LPAREN and not dotted and type_word_like(p_peekn(p, ang + 1).lexeme):
+        ret 2
+    end
+    if not dotted and type_word_like(p_peekn(p, ang + 1).lexeme) and
+        generic_value_end(p_peekn(p, gt_at + 1), p_peekn(p, gt_at).begin_line):
+        ret 3
+    end
+    ret 0
+end
+
+func generic_value_end(t: tok.Token, line: u32): bool:
+    k := t.kind
+    ret k == tok.TK_STMT_END or k == tok.TK_RPAREN or k == tok.TK_COMMA or k == tok.TK_RBRACKET or
+        k == tok.TK_RBRACE or k == tok.TK_EOF or t.begin_line != line
+end
+
+func parse_generic_struct_lit(p &: Ps, a &: at.Ast): int:
+    lit := p_mk(p, a, at.AST_STRUCT_LIT)
+    tn := parse_type(p, a)
+    at.SetName(a, lit, at.Get(a, tn).name)
+    parse_struct_lit_fields(p, a, lit)
+    cast := mk_from_node(a, at.AST_CAST, lit)
+    ps_set_a(a, cast, lit)
+    at.SetTypeNode(a, cast, tn)
+    p_fin(p, a, cast)
+    ret cast
+end
+
+func parse_call_targs(p &: Ps, a &: at.Ast, fn_id: int):
+    p_advance(p)
+    mut go := true
+    until go:
+        at.AddChild(a, fn_id, parse_type(p, a))
+        go = p_match(p, tok.TK_COMMA)
+    end
+    p_close_angle(p, "'>' to close type arguments")
+end
+
+func parse_generic_callee(p &: Ps, a &: at.Ast): int:
+    n := p_mk(p, a, at.AST_IDENTIFIER)
+    at.SetName(a, n, p_munch_value_name(p))
+    parse_call_targs(p, a, n)
     p_fin(p, a, n)
     ret n
 end
@@ -336,20 +587,32 @@ func parse_lambda(p &: Ps, a &: at.Ast): int:
         mut go := true
         until go:
             param := p_mk(p, a, at.AST_PARAM)
-            pname := p_name(p, "expected parameter name")
+            pname := p_munch_name(p)
             at.SetName(a, param, pname)
-            if pname.len() == 0:
+            if pname.Len() == 0:
                 break
             end
-            at.SetTypeNode(a, param, parse_type_anno(p, a))
+            if p_at(p, tok.TK_COLON):
+                at.SetTypeNode(a, param, parse_type_anno(p, a))
+            end
             p_fin(p, a, param)
             at.AddChild(a, n, param)
             go = p_match(p, tok.TK_COMMA)
         end
     end
     p_expect(p, tok.TK_RPAREN, "')' after lambda parameters")
+    if p_at(p, tok.TK_KW_THROW):
+        p_advance(p)
+        mut lv := at.Get(a, n)
+        lv.is_throws = true
+        at.Put(a, n, lv)
+    end
     if lambda_return_type_ahead(p, a):
-        p_foreign_error(p, "remove the return type; it is inferred from the body: '(x: int): ret x * 2 end'", "a lambda cannot declare a return type")
+        p_foreign_error(
+            p,
+            "remove the return type; it is inferred from the body: '(x: int): ret x * 2 end'",
+            "a lambda cannot declare a return type"
+        )
         save_panic := p.panic
         p.panic = true
         parse_type_anno(p, a)
@@ -368,13 +631,20 @@ end
 func parse_array_lit(p &: Ps, a &: at.Ast): int:
     n := p_mk(p, a, at.AST_ARRAY_LIT)
     p_advance(p)
+    saved_sl := p.no_struct_lit
+    p.no_struct_lit = false
 
     p_skip_terminators(p)
     until not p_at(p, tok.TK_RBRACKET) and not p_at_eof(p):
+        before := p.pos
         at.AddChild(a, n, parse_expr(p, a))
         p_match(p, tok.TK_COMMA)
         p_skip_terminators(p)
+        if p.panic or p.pos == before:
+            break
+        end
     end
+    p.no_struct_lit = saved_sl
     p_expect(p, tok.TK_RBRACKET, "']' to close array literal")
     p_fin(p, a, n)
     ret n
@@ -396,7 +666,9 @@ func pkg_struct_lit_words(p &: Ps): int:
     if m > n + 1 and p_peekn(p, m).kind == tok.TK_LBRACE:
         ret n
     end
-    if m == n + 1 and tok.IsKeyword(p_peekn(p, m).kind) and p_peekn(p, m).begin_line == line and p_peekn(p, m + 1).kind == tok.TK_LBRACE:
+    if m == n + 1 and tok.IsKeyword(
+        p_peekn(p, m).kind
+    ) and p_peekn(p, m).begin_line == line and p_peekn(p, m + 1).kind == tok.TK_LBRACE:
         ret n
     end
     ret 0
@@ -408,11 +680,15 @@ func parse_struct_lit(p &: Ps, a &: at.Ast): int:
     at.SetName(a, n, nm)
     if p_at(p, tok.TK_DOT) and p_peek2(p).kind == tok.TK_IDENT:
         p_advance(p)
-        at.SetName(a, n, nm + "." + p_munch_name(p))
+        at.SetName(a, n, co.Share(nm + "." + p_munch_name(p)))
     else p_at(p, tok.TK_DOT) and tok.IsKeyword(p_peek2(p).kind):
         p_advance(p)
-        at.SetName(a, n, nm + "." + p_member_name(p, "expected a type name after '.'"))
+        at.SetName(a, n, co.Share(nm + "." + p_member_name(p, "expected a type name after '.'")))
     end
+    ret parse_struct_lit_fields(p, a, n)
+end
+
+func parse_struct_lit_fields(p &: Ps, a &: at.Ast, n: int): int:
     p_expect(p, tok.TK_LBRACE, "'{' in struct literal")
 
     p_skip_terminators(p)
@@ -426,19 +702,23 @@ func parse_struct_lit(p &: Ps, a &: at.Ast): int:
             fname = p_member_name(p, "expected field name in struct literal")
         end
         at.SetName(a, fi, fname)
-        if fname.len() == 0:
+        if fname.Len() == 0:
             break
         end
         if p_at(p, tok.TK_COLON) or p_at(p, tok.TK_COLON_ASSIGN):
             if not colon_reported:
-                p_foreign_error(p, "write 'Point { x = 1, y = 2 }': struct fields are set with '='", "a struct literal sets fields with '=', not ':'")
+                p_foreign_error(
+                    p,
+                    "write 'Point { x = 1, y = 2 }': struct fields are set with '='",
+                    "a struct literal sets fields with '=', not ':'"
+                )
                 colon_reported = true
             end
             p_advance(p)
         else:
             p_expect(p, tok.TK_ASSIGN, "'=' in field initializer")
         end
-        ps_set_a(a, fi, parse_expr(p, a))
+        ps_set_a(a, fi, parse_expr_lam(p, a))
         p_fin(p, a, fi)
         at.AddChild(a, n, fi)
         p_match(p, tok.TK_COMMA)

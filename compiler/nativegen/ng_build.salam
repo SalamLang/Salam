@@ -1,0 +1,206 @@
+package nativegen
+
+struct GepB:
+    pub cur_v: int = -1
+    pub ty: int = 0
+    pub first: bool = true
+    pub off: i64 = 0 as i64
+    pub last: int = -1
+end
+
+func b_alloca(g &: Ng, ty: int, count: int): int:
+    i := emit_ins(g, OP_ALLOCA, T_PTR, -1, -1, -1)
+    g.i_x[i] = ty
+    if count >= 0 and g.v_kind[count] == VK_INT:
+        g.i_d[i] = g.v_i[count]
+    end
+    ret i
+end
+
+func b_load(g &: Ng, ty: int, ptr: int, fl: int, tb: int): int:
+    i := emit_ins(g, OP_LOAD, ty, ptr, -1, tb)
+    g.i_f[i] = fl
+    ret i
+end
+
+func b_store(g &: Ng, sv: int, ptr: int, fl: int, tb: int): int:
+    i := emit_ins(g, OP_STORE, T_VOID, sv, ptr, tb)
+    g.i_f[i] = fl
+    g.i_x[i] = g.v_ty[sv]
+    ret i
+end
+
+func b_bin(g &: Ng, op: int, ty: int, a: int, b: int, nsw: bool): int:
+    i := emit_ins(g, op, ty, a, b, -1)
+    if nsw:
+        g.i_f[i] = IF_NSW
+    end
+    ret i
+end
+
+func b_fneg(g &: Ng, ty: int, a: int): int:
+    ret emit_ins(g, OP_FNEG, ty, a, -1, -1)
+end
+
+func b_cmp(g &: Ng, op: int, pred: int, a: int, b: int): int:
+    i := emit_ins(g, op, T_I1, a, b, -1)
+    g.i_x[i] = pred
+    ret i
+end
+
+func b_cast(g &: Ng, op: int, src_ty: int, v: int, dst_ty: int): int:
+    i := emit_ins(g, op, dst_ty, v, -1, -1)
+    g.i_x[i] = src_ty
+    ret i
+end
+
+func b_select(g &: Ng, ty: int, c: int, a: int, b: int): int:
+    ret emit_ins(g, OP_SELECT, ty, c, a, b)
+end
+
+func b_phi(g &: Ng, ty: int, ps: int, n: int): int:
+    i := emit_ins(g, OP_PHI, ty, -1, -1, -1)
+    g.i_ps[i] = ps
+    g.i_pcount[i] = n
+    ret i
+end
+
+func b_call(
+    g &: Ng, rt: int, callee: int, ps: int, na: int, nfixed: int, stdc: bool, ccc: bool, nr: bool
+): int:
+    i := emit_ins(g, OP_CALL, rt, callee, -1, -1)
+    g.i_ps[i] = ps
+    g.i_pcount[i] = na
+    g.i_x[i] = nfixed
+    if nfixed >= 0:
+        g.i_f[i] = IF_VARARG
+    end
+    if stdc:
+        g.i_f[i] |= IF_STDCALL
+    end
+    if ccc:
+        g.i_f[i] |= IF_CCC
+    end
+    if nr:
+        g.i_f[i] |= IF_NORET
+    end
+    ret i
+end
+
+func b_br(g &: Ng, target: int): int:
+    ret emit_ins(g, OP_BR, T_VOID, -1, target, -1)
+end
+
+func b_cbr(g &: Ng, c: int, tb: int, fb: int): int:
+    ret emit_ins(g, OP_CBR, T_VOID, c, tb, fb)
+end
+
+func b_ret(g &: Ng, ty: int, v: int): int:
+    if ty == T_VOID:
+        ret emit_ins(g, OP_RET, T_VOID, -1, -1, -1)
+    end
+    ret emit_ins(g, OP_RET, ty, v, -1, -1)
+end
+
+func b_unreach(g &: Ng): int:
+    ret emit_ins(g, OP_UNREACH, T_VOID, -1, -1, -1)
+end
+
+func b_insv(g &: Ng, agg_ty: int, av: int, fv: int, off: i64, fty: int): int:
+    i := emit_ins(g, OP_INSV, agg_ty, av, fv, -1)
+    g.i_d[i] = off
+    g.i_x[i] = fty
+    ret i
+end
+
+func b_extv(g &: Ng, agg_ty: int, av: int, off: i64, fty: int): int:
+    i := emit_ins(g, OP_EXTV, fty, av, -1, -1)
+    g.i_d[i] = off
+    g.i_x[i] = agg_ty
+    ret i
+end
+
+func b_rmw(g &: Ng, ty: int, ptr: int, v: int, rop: int): int:
+    i := emit_ins(g, OP_RMW, ty, ptr, v, -1)
+    g.i_x[i] = rop
+    ret i
+end
+
+func b_cmpxchg(g &: Ng, ty: int, ptr: int, cmp: int, nw: int): int:
+    mut fl := Vector {} as Vector<int>
+    fl.Push(ty)
+    fl.Push(T_I1)
+    st := struct_from_fields(g, fl)
+    fl.Free()
+    ret emit_ins(g, OP_CMPXCHG, st, ptr, cmp, nw)
+end
+
+func b_fence(g &: Ng): int:
+    ret emit_ins(g, OP_FENCE, T_VOID, -1, -1, -1)
+end
+
+func b_gep_begin(gb &: GepB, t0: int, base: int):
+    gb.cur_v = base
+    gb.ty = t0
+    gb.first = true
+    gb.off = 0 as i64
+    gb.last = -1
+end
+
+func b_gep_index(g &: Ng, gb &: GepB, iv: int):
+    mut step := 0 as i64
+    mut is_struct := false
+    if gb.first:
+        step = tsize(g, gb.ty) as i64
+        gb.first = false
+    else g.t_kind[gb.ty] == TK_STRUCT:
+        is_struct = true
+    else g.t_kind[gb.ty] == TK_ARRAY:
+        gb.ty = g.t_elem[gb.ty]
+        step = tsize(g, gb.ty) as i64
+    end
+    if is_struct:
+        fi := g.v_i[iv] as int
+        gb.off += field_off(g, gb.ty, fi) as i64
+        gb.ty = field_ty(g, gb.ty, fi)
+    else g.v_kind[iv] == VK_INT:
+        gb.off += g.v_i[iv] * step
+    else:
+        gb.last = addr_ins(g, gb.cur_v, iv, step, gb.off)
+        gb.cur_v = new_res(g, gb.last)
+        gb.off = 0 as i64
+    end
+end
+
+func b_gep_end(g &: Ng, gb &: GepB): int:
+    if gb.last < 0 or gb.off != (0 as i64):
+        gb.last = addr_ins(g, gb.cur_v, -1, 1 as i64, gb.off)
+    end
+    ret gb.last
+end
+
+func b_label(g &: Ng, blk: int):
+    g.cb = blk
+end
+
+func b_result(g &: Ng, i: int, res: int):
+    if res >= 0 and i >= 0:
+        def_res(g, i, res)
+    end
+end
+
+func b_param(g &: Ng, idx: int, ty: int, flags: int, nm: int, bvt: int):
+    mut v := nm
+    if v < 0:
+        v = new_val(g, VK_ARG, ty, idx as i64)
+    end
+    g.v_kind[v] = VK_ARG
+    g.v_ty[v] = ty
+    g.v_i[v] = idx as i64
+    g.f_args.Push(v)
+    g.f_argf.Push(flags)
+    if bvt >= 0:
+        g.f_bv_val.Push(v)
+        g.f_bv_ty.Push(bvt)
+    end
+end

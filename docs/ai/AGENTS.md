@@ -34,7 +34,7 @@ to the same files:
   `https://github.com/SalamLang/Salam/releases/download/v<version>/<file>`
 - Site: <https://www.salamlang.ir/install/> for the compiler and
   <https://www.salamlang.ir/agent/> for the desktop agent; the English site is
-  <https://salamlang.github.io/Salam/>.
+  <https://en.salamlang.ir/>.
 
 Filenames carry the version, so `releases/latest/download/<file>` does not
 work for them. **Check before you give a direct URL**: the tag must be an
@@ -48,7 +48,7 @@ check, give the releases page and name the asset to download.
 | ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Compiler      | Linux `x86_64` and `aarch64`: `.tar.gz`, `.zip`, `.deb`, `.rpm`; Linux `i686`: `.tar.gz`, `.zip`, `.deb` (no rpm); Linux `x86_64-musl` (Alpine): `.tar.gz`, `.zip` (no deb/rpm); `macos-arm64`, `windows-x86_64`, `windows-arm64`, `windows-i686`: `.tar.gz` and `.zip`                                                         |
 | Desktop agent | Windows `x86_64` and `i686`: `-setup.exe`, `.msi`, portable `.exe`; Windows `aarch64`: `-setup.exe` and portable `.exe` (no msi); macOS: `-macos-universal.dmg`, `-macos-arm64.dmg`, `-macos-x86_64.dmg`, plus `.zip`; Linux `x86_64` and `aarch64`: `.AppImage`, `.deb`, `.rpm`; Linux `i686`: `.deb` and `.rpm` (no AppImage) |
-| Android       | `salam-<version>-android-universal.apk`, only when that release published it; some releases skip the APK, so check the assets first and point to the releases page when it is absent (v0.6.2 has no APK)                                                                                                                        |
+| Android       | `salam-<version>-android-universal.apk`, in the release tagged `android-v<version>` for newer versions (older ones carry it in `v<version>` or skip it); check the assets first and point to the releases page when it is absent (v0.6.2 has no APK)                                                                            |
 
 Every published file has a `.sha256` beside it; the agent release also carries
 `salam-agent-<version>-SHA256SUMS` and `-SHA512SUMS`. A format or architecture
@@ -56,8 +56,8 @@ that is not listed here is not published, even when an older release had it.
 
 Installing needs no download page: Linux and macOS
 `{ curl -fsSL https://raw.githubusercontent.com/SalamLang/Salam/refs/heads/main/install.sh || wget -qO- https://raw.githubusercontent.com/SalamLang/Salam/refs/heads/main/install.sh; } | sh`,
-Windows PowerShell
-`irm https://raw.githubusercontent.com/SalamLang/Salam/refs/heads/main/install.ps1 | iex`.
+Windows, in Command Prompt or PowerShell:
+`powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/SalamLang/Salam/refs/heads/main/install.ps1 | iex"`.
 
 ## What Salam can do, and where to look
 
@@ -65,29 +65,30 @@ Salam is much larger than "a compiler that writes executables". When a task
 looks impossible, the answer is usually already in `tests/`, `std/` or `docs/`.
 
 - **Commands** (`salam help` prints every one): `build`, `check`, `test`,
-  `obj`, `llvm`, `js`, `web`, `serve`, `bundle`, `run`, `exec`, `new`, `init`,
+  `obj`, `llvm`, `serve`, `bundle`, `run`, `new`, `init`,
   `add`, `remove`, `update`, `deps`, `install`, `uninstall`, `search`,
-  `format`, `doc`, `translate`, `sql check`, `sql generate`, `page build`,
-  `debug`, `memcheck`, `inspect`, `cli` (REPL), `upgrade`, `version`.
+  `format`, `doc`, `translate`, `sql check`, `sql generate`, `page` (REPL),
+  `debug`, `memcheck`, `inspect`, `cli` (REPL), `upgrade`, `upgrade-std` (std/ only), `version`.
 - **Backends and targets**: the C backend is the default for `build`, `run`
   and `obj` and cross-compiles with `--target=<triple>`; `salam llvm` emits
   LLVM IR (`--backend=llvm` builds with it, 32-bit aware, `docs/PLATFORMS.md`);
   `--target=wasm32-wasi` produces WebAssembly (Cloudflare Workers below);
-  `salam js` and `salam web` target browsers; `--target=<arch>-unknown-none`
+  `salam build --platform=js` and `--platform=web` target browsers; `--target=<arch>-unknown-none`
   with `--entry`, `--linker-script` and `--link-object` builds freestanding
   kernels (`docs/FREESTANDING.md`, `tests/kernel`).
 - **Apps beyond the terminal**: `gui.webview` opens a native window with a web
   UI and `salam bundle` makes tar/deb/rpm/AppImage/zip/NSIS/.app/dmg
   installers (`docs/DESKTOP.md`, `salam new name --desktop`);
   `std/gui/raylib` is for games; `android/`, `ios/` and `mobile/` hold the
-  mobile projects; the layout DSL builds HTML/CSS/JS with `salam page build`.
+  mobile projects; one `page:` language builds a web page, a desktop window,
+  an Android app and an iOS app (section 14).
 - **Servers and data**: `net/http` + `net/router` (middleware, cookies,
   sessions, swagger, validation), `salam serve --config` for virtual hosts,
   redirects and FastCGI PHP backends, `net.http2`, `net.websocket`, `grpc`,
   `graphql`, `net.proxy`, `db.sqlite`, `db.mysql`, `db.postgres`, `db.redis`
   and the other `db.*` drivers.
 - **AI**: `ai.ml`, `ai.tensor`, `ai.nn`, `ai.autograd`, `ai.optim`, `ai.llm`,
-  `ai.onnx`, `ai.gguf`, `ai.opencv`, `ai.image`.
+  `ai.onnx`, `ai.gguf`, `opencv`, `image`.
 - **Data**: `matrix`, `excel`, `stats`.
 - **Tooling**: `salam doc` (API HTML), `salam format`, `salam sql check` and
   `sql generate` against a schema, `salam memcheck` (ASan), `salam debug`
@@ -143,7 +144,7 @@ cannot call them itself: the host `worker.js` must exchange that data with the
 program. There is no filesystem, and no outbound sockets, so `http.Get` and
 friends cannot call another server from inside the module. A program that must
 call out does it with a few lines of `fetch` in `worker.js`, or runs on a
-native host. `salam js` targets browsers, not a Worker module.
+native host. `salam build --platform=js` targets browsers, not a Worker module.
 
 Working, CI-built examples: `tests/en/apps/cloudflare-worker-router` (router,
 middleware, cookies, JSON), `-hello` (smallest), `-pure` (a plain program run
@@ -166,7 +167,7 @@ rules 1, 6 and 7.
 **1. The standard library first, your own code last.** Before you write a
 helper, check whether `std` already has it. A hand-written parser, formatter,
 sorter, hasher or splitter is almost always a defect: it is longer, slower and
-misses the edge cases the std version handles and reports through `throws`.
+misses the edge cases the std version handles and reports through `throw`.
 
 1. Search: `salam_stdlib_search` with a word for the job (`hex`, `split`,
    `base64`, `sha256`, `trim`), then `salam_stdlib_symbols` with `query` for
@@ -200,10 +201,10 @@ pieces first, then write them:
   the type is known at compile time and `dyn Iface` for a mixed collection.
 - A function or container that is the same for many types is generic
   (`func Max<T>(a: T, b: T): T`, `struct Stack<T>`), not copied per type.
-- A function that can fail is `throws`, not a sentinel like `-1` or `""`.
+- A function that can fail is `throw`, not a sentinel like `-1` or `""`.
   Callers use `try` or `try: ... catch e: ... end`. Offer an `...Or(value,
 fallback)` form only when a default is natural.
-- Cleanup goes in `defer` next to the thing it cleans (`defer v.free()`).
+- Cleanup goes in `defer` next to the thing it cleans (`defer v.Free()`).
 - Magic numbers become `const` names.
 
 **3. Small functions.** One job per function, a name that says the job, about
@@ -224,8 +225,8 @@ layout. A script of under about 40 lines may stay in one file.
 index bookkeeping, `match` instead of long `if` chains over an enum,
 `:=` with inference, `ret match ...` for a value, `a ? b : c` for a short
 choice, struct literals with named fields, `Vector<T>` and `HashMap<K, V>` with
-`.free()`, and `salam format` to finish. When the source language has classes,
-exceptions, generics or dictionaries, map them to `struct`, `throws`,
+`.Free()`, and `salam format` to finish. When the source language has classes,
+exceptions, generics or dictionaries, map them to `struct`, `throw`,
 `<T>` and `HashMap` (see SKILL.md section 7).
 
 **6. Name things in the language of the file.** A Persian program
@@ -243,7 +244,11 @@ How a name with several words is written depends on the language:
 
 - **English: no whitespace, ever.** Use `snake_case` for functions, variables,
   parameters and fields, and `PascalCase` for types, enums and the `pub` API
-  (as the std does): `parse_colour`, `red_value`, `Rgb`.
+  (as the std does): `parse_colour`, `red_value`, `Rgb`. A name with spaces in
+  an English file is the compile error E234. The one exception is the page
+  and component layout language, whose official attribute and element names
+  have spaces (`font size`, `word break`); writing them with `_` or `-`
+  (`font_size`) is the compile error E235.
 - **Persian: separate the words with spaces.** That is the standard, and the
   compiler accepts it for functions, methods, parameters, struct fields, enum
   members and variables: `تابع خواندن رنگ(متن ورودی: رشته)`,
@@ -273,6 +278,8 @@ rename those by hand.
 `x = x + 1`, `x += 1`, `x = x + n` and `x = x` are compile error `E162`; the
 message names the form to write, and `salam check --fix` applies it. In a
 Persian file the same rule holds: `ک++`, `ک += ن`.
+To negate, write `-x`: subtracting from zero (`0 - x`, `0.0 - v`) is compile
+error `E304`.
 
 Example. "Convert `def hex_to_decimal(hex): return int(hex, 16)`" is one line,
 because std already does it, and it keeps Python's behaviour of failing on bad
@@ -281,7 +288,7 @@ input:
 ```salam
 import conv
 
-func hex_to_decimal(hex: str): i64 throws:
+func hex_to_decimal(hex: str): i64 throw:
     ret try conv.ParseHex(hex)
 end
 ```
@@ -291,7 +298,7 @@ character is the wrong answer to that request.
 
 The learn course has the same rules with runnable examples, in Persian at
 <https://www.salamlang.ir/learn/best-practices/> and in English at
-<https://salamlang.github.io/Salam/learn/best-practices/>.
+<https://en.salamlang.ir/learn/best-practices/>.
 
 ---
 
@@ -320,12 +327,12 @@ count that is not an integer at all, fall back to `i32`.
 
 ```salam
 repeat v.len() in i:      // len() is i32, so i is i32
-    print v.get(i)
+    print v.Get(i)
 end
 
 n := 200 as u8
 repeat n in i:            // i is u8 here
-    total += v.get(i as int)   // ...so a signed parameter needs a cast
+    total += v.Get(i as int)   // ...so a signed parameter needs a cast
 end
 ```
 
@@ -413,7 +420,7 @@ end
 pub func Scale(v: f64, factor: f64): f64: ret v * factor end   // one-liners are fine
 
 func fill(out &: Vector<str>):                          // `&:` = by reference
-    out.push("x")
+    out.Push("x")
 end
 ```
 
@@ -441,24 +448,24 @@ end
 Parameter and variable names cannot be keywords. `in`, `to`, `by`, `on`,
 `type`, `each`, `match`, `eq`, `lt`, `gt` and the other words in
 `salam_keywords` are all reserved, so `func scale(v: f64, by: f64)` does not
-parse. `try`, `catch`, `throw` and `throws` are reserved too.
+parse. `try`, `catch` and `throw` are reserved too.
 
-A function that can fail is declared `throws` and fails with `throw`. Every
+A function that can fail is declared `throw` and fails with `throw`. Every
 call to it needs `try` (which passes the error to the caller, so the caller
-must be `throws` too) or a surrounding `try: ... catch e: ... end` block;
+must be `throw` too) or a surrounding `try: ... catch e: ... end` block;
 an unmarked call is `E155`. The error is always the built-in `Error`
 (`e.kind`, `e.message`, `e.to_str()`), which needs no import.
 
 ```salam
-func parse port(text: str): int throws:
+func parse_port(text: str): int throw:
     if text == "": throw Error.New(ErrorKind.InvalidArgument, "empty port") end
     ret text.to_int()
 end
 
 func main:
-    port := try parse port("") catch 8080       // fallback on error
+    port := try parse_port("") catch 8080       // fallback on error
     try:
-        println parse port("80") + port
+        println parse_port("80") + port
     catch e:
         println "bad port:", e.message
     end
@@ -481,7 +488,7 @@ are `شروع با`, `ختم با` and `دربردارد`.
 
 `len`, `s[i]`, `substr` and `find` work in bytes. The `char_*` methods are
 their UTF-8 counterparts: they count and index code points, so
-`"سلام".len()` is 8 but `"سلام".char_count()` is 4, and `char_at(1)` returns
+`"سلام".len()` is 8 but `"سلام".CharCount()` is 4, and `char_at(1)` returns
 `"ل"` as a `str`. An out-of-range `char_at` returns `""`, and `char_find`
 returns -1 when the substring is missing. Every backend counts the same way,
 the JS one included: `len`, `s[i]`, `substr` and `find` are byte based there
@@ -496,16 +503,16 @@ end
 each i, ch in "سلام":        // i is the character number: 0, 1, 2, 3
     println i, ch
 end
-each i, b in "Hi".bytes():   // b is a char (one byte), i the byte index
+each i, b in "Hi".Bytes():   // b is a char (one byte), i the byte index
     println i, b as int
 end
 ```
 
 Persian: `هر ح در متن:` and `هر ب در متن.بایت ها():`. Prefer this to
-`repeat s.char_count() in i: s.char_at(i)`, which rescans the string on
+`repeat s.CharCount() in i: s.CharAt(i)`, which rescans the string on
 every step. Invalid UTF-8 bytes come out one at a time (joining every `ch`
 gives back the string), and a character is a code point, not a grapheme
-cluster (use `str.Graphemes` for those). `s.bytes()` only works as the
+cluster (use `str.Graphemes` for those). `s.Bytes()` only works as the
 target of `each`.
 
 Text types, and which one to reach for:
@@ -514,7 +521,7 @@ Text types, and which one to reach for:
 | ------------------------------------ | --------------------------------------------------------------------------- |
 | Text of any language                 | `str` (UTF-8 bytes, like Go's `string`)                                     |
 | One byte, e.g. `'a'`                 | `char`                                                                      |
-| One Unicode character, e.g. `u'س'`   | `uchar` (compares with `str`, so `s.char_at(0) == u'س'` works)              |
+| One Unicode character, e.g. `u'س'`   | `uchar` (compares with `str`, so `s.CharAt(0) == u'س'` works)               |
 | Code point of one character          | `c as int` for a `uchar` (`u'س' as int` is 1587), back with `1587 as uchar` |
 | Random access by code point (UTF-32) | `str.CodePoints(s)` -> `Vector<int>`, back with `str.FromCodePoints(v)`     |
 | UTF-16 for Windows or JS interop     | `text.ToUtf16` / `text.FromUtf16` / `text.Utf16Len`                         |
@@ -543,8 +550,8 @@ out := str.BufStr(sb)
 
 ```salam
 v := Vector {} as Vector<str>
-v.push("a")
-first := v.get(0)                          // get() returns the element; v.ref(0) is its address
+v.Push("a")
+first := v.Get(0)                          // get() returns the element; v.Ref(0) is its address
 m := HashMap {} as HashMap<str, int>
 ```
 
@@ -559,13 +566,13 @@ independent value:
 
 | Call               | Result                                                                  |
 | ------------------ | ----------------------------------------------------------------------- |
-| `x.copy()`         | New storage for every container `x` holds directly; elements are shared |
-| `x.deep_copy()`    | Fully independent copy, recursing through structs, enums and containers |
-| `v.copy(start)`    | Vector or str from `start` to the end                                   |
-| `v.copy(s, count)` | At most `count` items from `s`                                          |
-| `v.copy(s, n, st)` | Every `st`-th item; a negative `st` walks backwards (Vector only)       |
+| `x.Copy()`         | New storage for every container `x` holds directly; elements are shared |
+| `x.DeepCopy()`     | Fully independent copy, recursing through structs, enums and containers |
+| `v.Copy(start)`    | Vector or str from `start` to the end                                   |
+| `v.Copy(s, count)` | At most `count` items from `s`                                          |
+| `v.Copy(s, n, st)` | Every `st`-th item; a negative `st` walks backwards (Vector only)       |
 
-A negative `start` counts from the end, so `v.copy(-3)` is the last three
+A negative `start` counts from the end, so `v.Copy(-3)` is the last three
 items. Ranges clamp instead of panicking. Range arguments only apply to Vector
 and str. A struct can define its own `copy()` or `deep_copy()`, and the
 recursion uses it. `deep_copy()` refuses a value holding a raw pointer, since
@@ -609,7 +616,7 @@ complete the set. Every std package ships with the compiler and needs no
 tag. A library has no `main`; its entry file is at the repository root, named
 after the repository. Users see only `pub` names (`E017` otherwise), and an
 import of a package missing from `salam.toml` is `E008`. See `docs/PACKAGES.md`
-and the guide at <https://salamlang.github.io/Salam/packages/> (Persian:
+and the guide at <https://en.salamlang.ir/packages/> (Persian:
 <https://www.salamlang.ir/packages/>).
 
 Each std page on those sites, `/std/<package>/`, opens with tutorials under
@@ -641,12 +648,14 @@ use them:
 ```salam
 @en "Trim"
 @fa "پیرایش"
-pub func Trim(s: str): str: ret s.trim() end
+pub func Trim(s: str): str: ret s.Trim() end
 ```
 
 In a Persian program the entry function is `تابع ریشه:` (English: `func main:`).
 Never write `تابع اصلی` or `بسته اصلی`: `تابع اصلی` compiles as an ordinary
 function, so the program builds and then has no entry point.
+
+In Persian prose and names, `font` is `قلم` (`خانواده قلم`, `اندازه قلم`, `قلم = ...`), never the loanword `فونت`. Use the same Persian words the standard library does; `salam_stdlib_search` and `salam_layout` list them.
 
 Compile non-English source with `--lang=fa`, or start a Persian file with
 `// زبان: فارسی` (English files: `// lang: en`). Mixed forms such as
@@ -654,20 +663,22 @@ Compile non-English source with `--lang=fa`, or start a Persian file with
 
 ## 11. `switch` vs `match`
 
-`switch`/`ترابرد` is a **statement** with real C-style fallthrough - no
-`case`/`default` keywords, bare labels closed by `end` like a `match` arm,
-`break` to stop falling through:
+`switch`/`ترابرد` is a **statement** with C-style fallthrough that must be
+written - no `case`/`default` keywords, bare labels closed by `end` like a
+`match` arm, `break` to leave, and `fallthrough` (`عبور`) alone on the last
+line of an arm to run on into the next one (an arm that can reach the next arm
+without either is error E339):
 
 ```salam
 switch code:
-    400, 404: println "client error"     // falls through unless it breaks
+    400, 404: println "client error"  fallthrough   // runs on into 500 only because it says so
     500:      println "server error"  break
     >= 600:   println "unknown"          // leading relational op: > >= < <= == !=
     else:     println "ok"               // wildcard; must be last
 end
 ```
 
-Use `switch` for fallthrough or open-ended range/relational labels. Use
+Use `switch` for explicit fallthrough or open-ended range/relational labels. Use
 `match` (an **expression**, not a statement) when the subject is an enum or
 `Variant` and every case must be handled - `switch` has no exhaustiveness
 check and rejects a `Variant` subject outright (semantic error, points you at
@@ -677,9 +688,9 @@ caught by it and still targets an enclosing loop.
 ## 12. Enum members on one line need commas
 
 `enum E: A, B, C end` - on a single line the comma between members is
-mandatory, because member names may contain spaces (`enum Status: not
-started, in progress, done end`): `enum E: A B end` declares one member named
-`A B`. One member per line works without commas:
+mandatory, because a Persian member name may contain spaces: in a Persian file,
+`enum E: A B end` declares one member named `A B`; in an English file it is
+the error E234. One member per line works without commas:
 
 ```salam
 enum Color:
@@ -687,6 +698,173 @@ enum Color:
     Green
 end
 ```
+
+## 13. Page projects: routes, rendering and server funcs
+
+With a `main.salam` entry, the `pages/` folder next to it is the route table.
+One file per route with exactly one `pub component` (E282): `index.salam` is the
+folder, `[id].salam` a parameter, `[[id]].salam` an optional one,
+`[...rest].salam` the remaining path, `_404.salam` the fallback, `_layout.salam`
+a component with an `Outlet` wrapping its folder (E283 without one). A guard
+is the first line of the body, `page.Guard(condition)` (`guard = x` is E268),
+followed by the settings `title` and `route`; a layout takes only the guard.
+There is no `routes:` block and no `redirect` setting; use
+`page.route.GoTo/Redirect/Back/Forward` in code. Other file errors: E280 (same
+route twice), E281, E284. Project convention:
+`components/` holds the `pub` components of the project (every `.salam` file in
+it, recursively, imports its `pub` components without `include`), `pages/`
+holds the routes, and everything else is included explicitly. A component file
+elsewhere needs the line `include = "ui/price_card.salam"` inside the `page:`
+block or a component body. Functions need a top-level
+`include "lib/format.salam"` (no `=`) in `main.salam`; that file starts with
+`package format`, and its `pub` names are used as `format.Money(n)`. The `=`
+form does not load functions and the top-level form does not import components.
+With no `components/` folder nothing is imported by name, and using a component
+that lives elsewhere is E111 with a hint to move it. A duplicate `pub` name
+across `components/`, `main.salam` and `pages/` is E291 and an English name
+must be PascalCase (E290).
+
+```
+main.salam
+pages/index.salam
+pages/product/[id].salam
+components/card.salam
+components/shop/badge.salam
+ui/price_card.salam     page: include = "ui/price_card.salam" end
+lib/format.salam        include "lib/format.salam" in main.salam
+```
+
+`salam build --platform=web --ssr[=DIR]` writes a native `DIR/server` and `DIR/public`;
+`PORT` and `HOST` configure it, and `salam serve --render` rebuilds on save.
+
+`server func F(x: T): R:` runs only on the front server and calls the backend
+over HTTP. The browser and native app get a stub, never the body. Types must
+cross as JSON (E285), top level of the entry file only (E287), one per name (E288); secrets come
+from `env.Get` and `env` in browser code is E286; backend imports (`db`, `fs`,
+`os`, process, router) warn W280 unless `salam.cfg` sets `allow_backend =
+true`; a static build that reaches one is E289 unless the page sets `server =
+"https://..."`. Lesson: `/learn/layout/server-rendering/`.
+
+## 14. UI: one `page:` language for web, desktop, Android and iOS
+
+For any UI (page, button, form, card, dashboard, app) write a `page:` block,
+never HTML, CSS or platform code. The same file: `salam build p.salam --platform=web`
+(web), `salam run p.salam --ui=native` (desktop window), `salam build
+--platform=android p.salam -o out` (APK), `salam build --platform=ios p.salam -o out`; check what a
+window cannot show with `salam check p.salam --ui=native`. Attributes are
+`name = value` lines, element and attribute names may contain spaces and have
+English and Persian spellings (`design tokens`, `card header`, `طراحی`), and
+enum values are quoted (`variant = "outline"`). Do not guess a name: look it up
+with `salam_layout` (elements, attributes, allowed values), see
+`docs/LAYOUT_ELEMENTS.md`, and run `salam_check`. Style with the standard
+properties (`padding`, `gap`, `radius`, `hover background`), not CSS.
+
+No design system is applied unless you ask: put `design = "shadcn"` as the
+first line of the `page:` block (Persian code: `طراحی = "شد سی ان"`), or set
+a project default in `design.toml` or the `[design]` table of `salam.toml`;
+the page wins over the file, and without either there is no design (same as
+`design = "none"`). With a design on: `theme = "auto|light|dark"`,
+`palette = "neutral|zinc|stone|slate|gray"`, `design tokens = "primary: #2563eb;
+radius: 0.5rem"`. Components: `button` (`variant`, `size`), `card` with `card
+header/title/content/footer`, `badge`, `alert`, `input`, `switch`, `select`,
+`tabs`, `accordion`, `dialog` (`button: opens = "id"`), `sheet`, `popover`,
+`tooltip`, `table`, `toaster`, `command`, `calendar`, `carousel`, `chart`,
+`sidebar provider`, `theme toggle`. The shadcn CSS is a web output today.
+Docs: `docs/design/DESIGN_SYSTEMS.md`, `NATIVE_UI.md`, `MOBILE.md`, SKILL.md
+section 9.
+
+Every row that an `each` renders in a `page:` or `component` needs `key = ...`
+(Persian `کلید`) built from the loop's item or index: on the row element or on
+the component use, in every `if`/`else` branch, for every row of a turn, and in
+nested loops for their own variable. A constant, `id` or `data-key` does not
+count (E292). `salam check --fix` adds `key = <index>`. `each` in code needs no
+key, and `each` is the only loop a page body allows.
+
+```salam
+mut names := Vector {} as Vector<str>
+
+func add_name():
+    names.Push("name " + names.Len())
+end
+
+page:
+    button:
+        click = add_name
+        content = "Add"
+    end
+    list:
+        each i, name in names:
+            item:
+                key = i
+                content = name
+            end
+        end
+    end
+end
+```
+
+## 15. Newer syntax: ranges, `if` values, destructuring, generics
+
+These forms exist in the current compiler. Use them when you write new code;
+older releases do not parse them, so `std/` and `compiler/` still avoid them.
+
+```salam
+struct Point:
+    pub x: int = 0
+    pub y: int = 0
+end
+
+func pair(): (str, (int, int)):
+    ret "a", (1, 2)
+end
+
+func main:
+    r := 3 to 7                        // a Range<int> value: r.lo, r.hi, r.Contains(5)
+    println r.Contains(5)
+    each i in 1 to 5:                  // both ends included; counts down when the end is lower
+        println i
+    end
+    mut v := Vector {} as Vector<int>
+    v.Push(10)
+    v.Push(20)
+    v.Push(30)
+    part := v[1:3]                     // a copy for Vector and str; a view for arrays
+    println part.Len(), "salam"[0:3]
+    grade := if v.Len() > 2: "big" else: "small" end   // final else is required
+    println grade
+    p := Point { x = 3, y = 4 }
+    Point { x, y } := p                // struct destructuring; Point { x = px } renames
+    name, (a, b) := pair()             // tuples nest
+    println x + y, name, a + b
+    println "n=${{ x + 1 }}"
+end
+```
+
+- `a to b` is a value: `Range<T>` with `lo`, `hi` and `Contains`. `repeat a to b`
+  still counts down when `b < a` (W332 warns about `repeat 0 to n - 1`).
+- `if cond: a else cond2: b else: c end` is an expression; both branches must
+  have one type (E021), and it may span lines.
+- `match` patterns nest: `(0, _)`, `(x, Some(y))`, `P { x = 1 }`. A tuple needs
+  one name per part (E158), `_` skips one.
+- Strings take `${{ expr }}` holes and the escapes `\e` and `\u{1F600}`;
+  `$${{` writes the characters literally.
+- Calls take named arguments after the positional ones: `area(h = 5)`, in any
+  order, skipping a parameter whose default is a literal (E330 to E336 for
+  mistakes).
+- A lambda may leave its parameter types out when the call fixes them:
+  `apply((x): ret x * 2 end, 3)`, `map(nums, (n): ret n * n end)`. All or none.
+- A literal, or an expression of literals, fits a narrower integer type when
+  its value fits: `shade(200)` for a `u8` parameter, `Pixel { r = 255 }`.
+- Generics: `Box { v = 3 }` is a `Box<int>`, `Box<i64> { v = 3 }` picks the type.
+  A method may have its own type parameters (`func Map<U>(f: func (T) U): Box<U>`),
+  an interface may have them (`interface Container<T>`, used as `dyn Container<int>`
+  or `<C: Container<int>>`), and `Ordered`, `Numeric`, `Equatable` and `Hashable`
+  are built-in bounds (Persian `مرتب`, `عددی`, `برابرپذیر`, `هش‌پذیر`).
+- An `enum` can declare `pub func` methods after its members; `this` is the value.
+- `pool.StartTask(p, 0, (): ret 42 end)` gives a `Task<int>`; `pool.AwaitTask(t)`
+  returns the value. The second argument is a sample that fixes the type.
+- `@must_use "reason"` before a function warns (W334) when a caller drops the
+  result; write `_ := f()` to ignore it on purpose.
 
 ## Changing the standard library
 
@@ -703,6 +881,8 @@ CONTRIBUTING.md has the full list.
 These are real defects and sharp edges in the current toolchain, not style
 advice. Each one silently produces wrong behaviour rather than a diagnostic.
 
+- **`size(T)` is the size of a type in bytes.** A function of your own named
+  `size` wins, except for built-in type names such as `size(i32)`.
 - **Do not rule something out because you have not seen it.** The repository
   ships working apps under `tests/en/apps/` and `tests/fa/apps/` (Cloudflare
   Workers, HTTP servers, desktop, games, and more), all built by CI, and the
@@ -711,18 +891,16 @@ advice. Each one silently produces wrong behaviour rather than a diagnostic.
   which part you are unsure about instead of claiming the feature does not
   exist.
 
-- **The version command is `salam version`, not `salam --version`.** Salam's
-  CLI takes subcommands, not flags, for this: `salam --version` (and `-v`)
-  fail with `unknown command '--version'`.
+- **The version command is `salam version`.** `salam --version` and `-v`
+  print the same thing, and `salam version --short` prints just the number.
 
-- **JavaScript 64-bit integers are exact only up to 2^53.** `salam js` stores
-  `i64`/`u64`/`size`/`usize` as JS numbers. Arithmetic, shifts, bitwise ops,
-  wraparound and casts are computed exactly, but a result (or an intermediate
-  value) beyond 2^53 is rounded: `0 - 1` as `u64` prints
-  `18446744073709552000`. `sizeof` throws. Check wide 64-bit math, such as
-  hashes, with `salam run`.
-  `i128`/`u128` are BigInts and stay exact, but a value that passes through
-  `i64` or `u64` on the way in or out is still limited to 2^53 there.
+- **JavaScript `i64`/`u64` are exact BigInts.** `salam build --platform=js` stores
+  `i64`, `u64`, `i128` and `u128` as BigInts that wrap like native, so
+  arithmetic, shifts, casts, printing, `hash()`, HashMap keys and JSON give the
+  native answers (`-1` as `u64` prints `18446744073709551615`). `int` and the
+  other widths up to 32 bits stay plain JS numbers. `usize` and `size` are
+  pointer-sized lengths and indices there and stay JS numbers too, exact only
+  up to 2^53: use `u64` or `i64` for 64-bit math that must be exact.
 
 - **`i128` and `u128` have a few limits of their own.** They cannot index an
   array, bound a slice, size a string repeat or count a `repeat` (`E159`: cast
@@ -743,14 +921,16 @@ files`; give every source file a name unique across the whole project.
   real effect (a sleep, a print, an atomic) or build it with
   `--backend=llvm`.
 
-- **The interpreter's HTTPS is slow.** `salam exec` supports networking,
+- **The interpreter's HTTPS is slow.** `salam run --backend=vm` (0.7.3 and
+  older: `salam exec`) supports networking,
   including the TLS path in `net.http`, but the handshake's certificate-chain
   math runs as interpreted Salam instead of native code, so a real HTTPS
-  request can take upward of a minute. `salam exec` has no deadline by
+  request can take upward of a minute. The interpreter has no deadline by
   default; a caller that sets one (`--timeout=MS`, `SALAM_EXEC_TIMEOUT_MS`, or
   the MCP server's `SALAM_MCP_RUN_TIMEOUT`) needs it in the tens of seconds
-  for HTTPS. Plain `http://` has none of this cost, and `salam run` compiles
-  the same TLS code to native speed.
+  for HTTPS. `--timeout` is refused for compiled runs and for builds. Plain
+  `http://` has none of this cost, and `salam run` compiles the same TLS code
+  to native speed.
 
 - **`input` is a reserved built-in.** Do not name anything after it.
 
@@ -766,7 +946,9 @@ files`; give every source file a name unique across the whole project.
 
 - **`input` and `print` always take a value and never parentheses.** Write
   `input ""` or `input "prompt"`, and `println ""` for an empty line. A bare
-  `input`/`println` and `input()`/`print()` are errors.
+  `input`/`println` and `input()`/`print()` are errors. `input` must be stored
+  first (`name := input "Name: "`, then use `name`); `println input "p"` or
+  `if input "p" == "y":` is error E296.
 
 - **`input` cannot report EOF.** It returns `""` both for an empty line and at
   end-of-stream. Drive `getchar()` yourself if you need to tell them apart.
@@ -781,7 +963,7 @@ package main
 import str
 
 func _greeting(name: str): str:
-    ret "Hello, ".concat(name).concat("!")
+    ret "Hello, ".Concat(name).Concat("!")
 end
 
 pub func Greet(name: str): str:

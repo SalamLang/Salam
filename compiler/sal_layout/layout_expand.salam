@@ -13,13 +13,133 @@ include ps "../parser/parser.salam"
 include cc "../condcomp.salam"
 include sm "../semantic/semantic.salam"
 include i18 "../i18n.salam"
+include lp "../langpack.salam"
 
 func is_include_attr(n: str): bool:
     ret str.Equals(n, "include") or str.Equals(n, "بگنجان")
 end
 
 func is_content_word(n: str): bool:
-    ret str.Equals(n, "content") or str.Equals(n, "محتوا")
+    ret str.Equals(n, "content") or str.Equals(
+        n, "children"
+    ) or str.Equals(n, "محتوا") or str.Equals(n, "slot") or str.Equals(n, "جایگاه")
+end
+
+func is_slot_placeholder_name(n: str): bool:
+    ret str.Equals(
+        n, "content"
+    ) or str.Equals(n, "محتوا") or str.Equals(n, "slot") or str.Equals(n, "جایگاه")
+end
+
+func is_default_slot_name(name: str): bool:
+    ret str.Len(name) == 0 or str.Equals(
+        name, "default"
+    ) or str.Equals(name, "content") or str.Equals(
+        name, "children"
+    ) or str.Equals(name, "محتوا")
+end
+
+func slot_attr_name(a &: at.Ast, nid: int): str:
+    if nid == 0:
+        ret ""
+    end
+    // Prefer explicit slot-routing attrs (`slot`/`جایگاه`), then provider/placeholder name (`name`/`نام`).
+    // `name` is only treated as slot metadata for slot placeholder/provider nodes; regular elements must
+    // route via `slot`/`جایگاه` to avoid leaking/conflicting with HTML `name` attributes.
+    // Provider/routing attrs must be simple literal/text values; dynamic names are treated as unknown at expansion time.
+    mut is_placeholder := false
+    if at.KindOf(a, nid) == at.AST_LAYOUT_ELEMENT:
+        is_placeholder = is_slot_placeholder_name(at.Get(a, nid).name)
+    end
+    repeat at.ChildCount(a, nid) in i:
+        cid := at.Child(a, nid, i)
+        c := at.Get(a, cid)
+        if c.kind == at.AST_LAYOUT_ATTR and (str.Equals(c.name, "slot") or str.Equals(
+            c.name, "جایگاه"
+        )):
+            t := node_text(a, c.a)
+            if str.Len(t) > 0:
+                ret t
+            end
+        end
+    end
+    if not is_placeholder:
+        ret ""
+    end
+    repeat at.ChildCount(a, nid) in i:
+        cid := at.Child(a, nid, i)
+        c := at.Get(a, cid)
+        if c.kind == at.AST_LAYOUT_ATTR and (str.Equals(
+            c.name, "name"
+        ) or str.Equals(c.name, "نام")):
+            t := node_text(a, c.a)
+            if str.Len(t) > 0:
+                ret t
+            end
+        end
+    end
+    ret ""
+end
+
+func lo_is_placeholder_meta(a &: at.Ast, nid: int): bool:
+    n := at.Get(a, nid)
+    if n.kind != at.AST_LAYOUT_ATTR:
+        ret false
+    end
+    ret str.Equals(n.name, "name") or str.Equals(n.name, "نام") or str.Equals(
+        n.name, "slot"
+    ) or str.Equals(n.name, "جایگاه") or (n.value_bool and lo_row_key_name(n.name))
+end
+
+func slot_strip_routing_attrs(a &: at.Ast, nid: int): int:
+    // Clone an element/slot node while removing slot-routing metadata attrs so
+    // routing hints do not leak into generated output.
+    // Regular content elements: strip only `slot`/`جایگاه` (preserve HTML `name`).
+    // Slot placeholder/provider wrappers: strip routing/provider metadata attrs.
+    if nid == 0:
+        ret 0
+    end
+    cp := at.Clone(a, nid)
+    if at.KindOf(a, nid) != at.AST_LAYOUT_ELEMENT:
+        ret cp
+    end
+    is_placeholder := is_slot_placeholder_name(at.Get(a, nid).name)
+    mut kept := Vector {} as Vector<int>
+    repeat at.ChildCount(a, nid) in i:
+        cid := at.Child(a, nid, i)
+        c := at.Get(a, cid)
+        if c.kind == at.AST_LAYOUT_ATTR:
+            if str.Equals(c.name, "slot") or str.Equals(c.name, "جایگاه"):
+                continue
+            end
+            if is_placeholder and (str.Equals(c.name, "name") or str.Equals(c.name, "نام")):
+                continue
+            end
+        end
+        kept.Push(at.Clone(a, cid))
+    end
+    mut cn := at.Get(a, cp)
+    mut old := cn.list
+    cn.list = kept
+    at.Put(a, cp, cn)
+    old.Free()
+    ret cp
+end
+
+func slot_provider_kind(a &: at.Ast, nid: int): int:
+    // 0: not a provider, 1: default provider wrapper, 2: named provider wrapper
+    if nid == 0 or at.KindOf(a, nid) != at.AST_LAYOUT_ELEMENT:
+        ret 0
+    end
+    n := at.Get(a, nid)
+    if not is_slot_placeholder_name(n.name):
+        ret 0
+    end
+    sname := slot_attr_name(a, nid)
+    if is_default_slot_name(sname):
+        ret 1
+    end
+    ret 2
 end
 
 func lo_dir_of(path: str): str:
@@ -33,8 +153,17 @@ func mk_str(a &: at.Ast, s: str, span_from: int): int:
     at.SetName(a, n, s)
     mut v := tok.ValueNone()
     v.kind = tok.TV_STRING
+    v.bval = true
     v.sval = s
     at.SetTokenValue(a, n, v)
+    ret n
+end
+
+func mk_marker(a &: at.Ast, s: str, span_from: int): int:
+    n := mk_str(a, s, span_from)
+    mut m := at.Get(a, n)
+    m.is_dyn = true
+    at.Put(a, n, m)
     ret n
 end
 
@@ -72,24 +201,270 @@ func frame_lookup(f &: LoFrame, name: str, found &: bool): int:
     if not f.present:
         ret 0
     end
-    repeat f.names.len() in i:
-        if str.Equals(f.names.get(i), name):
+    each sh in f.shadow:
+        if str.Equals(sh, name):
+            ret 0
+        end
+    end
+    repeat f.names.Len() in i:
+        if str.Equals(f.names.Get(i), name):
             found = true
-            ret f.vals.get(i)
+            ret f.vals.Get(i)
         end
     end
     ret 0
 end
 
+func frame_cut(f &: LoFrame, mark: int):
+    until f.shadow.Len() > mark:
+        _x := f.shadow.Pop()
+    end
+end
+
+func frame_is_derived(f &: LoFrame, name: str): bool:
+    each d in f.derived:
+        if str.Equals(d, name):
+            ret true
+        end
+    end
+    ret false
+end
+
+func frame_derive(a &: at.Ast, f &: LoFrame, body: int):
+    if body == 0:
+        ret
+    end
+    repeat at.ChildCount(a, body) in i:
+        sid := at.Child(a, body, i)
+        if at.KindOf(a, sid) != at.AST_VAR_DECL or li_kind(sid) != LI_DERIVED:
+            continue
+        end
+        sd := at.Get(a, sid)
+        frame_set(f, sd.name, subst_value(a, sd.a, f))
+        f.derived.Push(sd.name)
+    end
+end
+
+func frame_free(f &: LoFrame):
+    f.names.Free()
+    f.vals.Free()
+    f.content.Free()
+    repeat f.slot_nodes.Len() in i:
+        mut v := f.slot_nodes.Get(i)
+        v.Free()
+    end
+    f.slot_names.Free()
+    f.slot_nodes.Free()
+    f.slot_provided.Free()
+    f.derived.Free()
+    f.shadow.Free()
+    repeat f.copy_nodes.Len() in c:
+        mut cv := f.copy_nodes.Get(c)
+        cv.Free()
+    end
+    f.put_group.Free()
+    f.put_node.Free()
+    f.put_whole.Free()
+    f.copy_group.Free()
+    f.copy_nodes.Free()
+    f.stateful.Free()
+    f.placed.Free()
+end
+
+func frame_note_put(f &: LoFrame, group: str, nid: int, whole: bool):
+    f.put_group.Push(is_default_slot_name(group) ? "" : group)
+    f.put_node.Push(nid)
+    f.put_whole.Push(whole)
+end
+
+func lo_placeholder_count(a &: at.Ast, nid: int, group: str): int:
+    if nid == 0:
+        ret 0
+    end
+    n := at.Get(a, nid)
+    mut count := 0
+    if n.kind == at.AST_LAYOUT_ELEMENT and is_slot_placeholder_name(n.name):
+        sname := slot_attr_name(a, nid)
+        if str.Equals(is_default_slot_name(sname) ? "" : sname, group):
+            count++
+        end
+    end
+    if n.kind == at.AST_IF or n.kind == at.AST_EACH:
+        ret count + lo_placeholder_count(a, n.b, group) + lo_placeholder_count(a, n.c, group)
+    end
+    if n.kind == at.AST_LAYOUT_ELEMENT or n.kind == at.AST_BLOCK:
+        repeat at.ChildCount(a, nid) in i:
+            count += lo_placeholder_count(a, at.Child(a, nid, i), group)
+        end
+    end
+    ret count
+end
+
+func lo_state_marks(): int:
+    ret g_lo_wi_mark.Len() + g_lo_ws_decl.Len() + g_lo_state_placed
+end
+
+func lo_expand_copies(
+    ex &: LoExpand,
+    a &: at.Ast,
+    body: int,
+    fr &: LoFrame,
+    caller &: LoFrame,
+    dir: str,
+    depth: int
+):
+    mut done := Vector {} as Vector<str>
+    defer done.Free()
+    repeat fr.put_group.Len() in i:
+        group := fr.put_group.Get(i)
+        if lo_str_in(done, group):
+            continue
+        end
+        done.Push(group)
+        places := lo_placeholder_count(a, body, group)
+        fr.stateful.Push(group)
+        if places < 2:
+            continue
+        end
+        repeat places - 1:
+            mut copy := Vector {} as Vector<int>
+            repeat fr.put_group.Len() in k:
+                if not str.Equals(fr.put_group.Get(k), group):
+                    continue
+                end
+                if fr.put_whole.Get(k):
+                    expand_items(ex, a, copy, fr.put_node.Get(k), caller, dir, depth)
+                else:
+                    expand_item(ex, a, copy, fr.put_node.Get(k), caller, dir, depth)
+                end
+            end
+            fr.copy_group.Push(group)
+            fr.copy_nodes.Push(copy)
+        end
+    end
+end
+
+func lo_str_in(v: Vector<str>, s: str): bool:
+    each x in v:
+        if str.Equals(x, s):
+            ret true
+        end
+    end
+    ret false
+end
+
+func lo_place_again(
+    ex &: LoExpand, a &: at.Ast, out &: Vector<int>, at_node: int, fr &: LoFrame, group: str
+): bool:
+    mut nth := 0
+    each seen in fr.placed:
+        if str.Equals(seen, group):
+            nth++
+        end
+    end
+    fr.placed.Push(group)
+    if not lo_str_in(fr.stateful, group):
+        ret false
+    end
+    g_lo_state_placed++
+    if nth == 0:
+        ret false
+    end
+    mut left := nth - 1
+    repeat fr.copy_group.Len() in i:
+        if not str.Equals(fr.copy_group.Get(i), group):
+            continue
+        end
+        if left == 0:
+            copy := fr.copy_nodes.Get(i)
+            each made in copy:
+                out.Push(made)
+            end
+            ret true
+        end
+        left--
+    end
+    n := at.Get(a, at_node)
+    lg.LogAtHelp(
+        ex.log,
+        lg.PH_DRIVER,
+        lg.LOG_ERROR,
+        ex.cur_file,
+        n.begin_line as int,
+        n.begin_col as int,
+        i18.Tr("keep one 'content:' or 'Outlet:' there and change what surrounds it"),
+        i18.Tr("E431: content that keeps its own state cannot be shown this many times")
+    )
+    ex.errors++
+    ret true
+end
+
+func frame_slot_index(f &: LoFrame, name: str): int:
+    repeat f.slot_names.Len() in i:
+        if str.Equals(f.slot_names.Get(i), name):
+            ret i
+        end
+    end
+    ret -1
+end
+
+func frame_ensure_slot(f &: LoFrame, name: str): int:
+    i := frame_slot_index(f, name)
+    if i >= 0:
+        ret i
+    end
+    f.slot_names.Push(name)
+    f.slot_nodes.Push(Vector {} as Vector<int>)
+    f.slot_provided.Push(false)
+    ret f.slot_names.Len() - 1
+end
+
+func frame_mark_slot(f &: LoFrame, name: str):
+    i := frame_ensure_slot(f, name)
+    f.slot_provided.Set(i, true)
+end
+
+func frame_push_slot(f &: LoFrame, name: str, nid: int):
+    i := frame_ensure_slot(f, name)
+    mut v := f.slot_nodes.Get(i)
+    v.Push(nid)
+    f.slot_nodes.Set(i, v)
+    f.slot_provided.Set(i, true)
+end
+
+func frame_slot_items(f &: LoFrame, name: str, out &: Vector<int>): bool:
+    i := frame_slot_index(f, name)
+    if i < 0 or not f.slot_provided.Get(i):
+        ret false
+    end
+    v := f.slot_nodes.Get(i)
+    repeat v.Len() in j:
+        out.Push(v.Get(j))
+    end
+    ret true
+end
+
+func frame_has_any_content(f &: LoFrame): bool:
+    if f.content.Len() > 0:
+        ret true
+    end
+    repeat f.slot_provided.Len() in i:
+        if f.slot_provided.Get(i):
+            ret true
+        end
+    end
+    ret false
+end
+
 func frame_set(f &: LoFrame, name: str, val: int):
-    repeat f.names.len() in i:
-        if str.Equals(f.names.get(i), name):
-            f.vals.set(i, val)
+    repeat f.names.Len() in i:
+        if str.Equals(f.names.Get(i), name):
+            f.vals.Set(i, val)
             ret
         end
     end
-    f.names.push(name)
-    f.vals.push(val)
+    f.names.Push(name)
+    f.vals.Push(val)
 end
 
 func interpolate(a &: at.Ast, s: str, f &: LoFrame): str:
@@ -107,7 +482,7 @@ func interpolate(a &: at.Ast, s: str, f &: LoFrame): str:
                 key := str.Substr(s, p + 1, close - (p + 1))
                 mut found := false
                 bound := frame_lookup(f, key, found)
-                if found:
+                if found and not str.StartsWith(node_text(a, bound), K_LO_REC_PARAM):
                     out += node_text(a, bound)
                     changed = true
                     p = close + 1
@@ -134,12 +509,31 @@ func subst_value(a &: at.Ast, vid: int, f &: LoFrame): int:
         bound := frame_lookup(f, v.name, found)
         if found:
             if bound != 0:
+                if lo_is_state_ref(a, bound):
+                    ref := at.Clone(a, bound)
+                    lo_mark_use(a, ref, vid)
+                    ret ref
+                end
+                if frame_is_derived(f, v.name) or at.KindOf(a, bound) == at.AST_CALL:
+                    ret at.Clone(a, bound)
+                end
+                if at.KindOf(a, bound) == at.AST_LITERAL:
+                    // A fixed value from the use site stands in for a
+                    // parameter; marked, so a condition it makes constant
+                    // is not reported as a redundant 'if' (E068).
+                    lit := at.Clone(a, bound)
+                    mut ln := at.Get(a, lit)
+                    ln.synthetic = true
+                    at.Put(a, lit, ln)
+                    ret lit
+                end
                 ret bound
             end
             ret mk_str(a, "", vid)
         end
     end
-    if v.kind == at.AST_LITERAL and (v.op == tok.TK_STRING or v.op == tok.TK_TRIPLE_STRING or v.op == tok.TK_RAW_STRING):
+    if v.kind == at.AST_LITERAL and
+        (v.op == tok.TK_STRING or v.op == tok.TK_TRIPLE_STRING or v.op == tok.TK_RAW_STRING):
         interp := interpolate(a, v.value_str, f)
         if not str.Equals(interp, v.value_str):
             ret mk_str(a, interp, vid)
@@ -147,7 +541,14 @@ func subst_value(a &: at.Ast, vid: int, f &: LoFrame): int:
     end
     k := v.kind
     if k == at.AST_LAMBDA:
+        mark := f.shadow.Len()
+        repeat v.list.Len() in li:
+            if at.KindOf(a, v.list.Get(li)) == at.AST_PARAM:
+                f.shadow.Push(at.Get(a, v.list.Get(li)).name)
+            end
+        end
         nbody := subst_block(a, v.a, f)
+        frame_cut(f, mark)
         if nbody == v.a:
             ret vid
         end
@@ -155,30 +556,33 @@ func subst_value(a &: at.Ast, vid: int, f &: LoFrame): int:
         mut cn := v
         cn.a = nbody
         mut params := Vector {} as Vector<int>
-        repeat v.list.len() in pi:
-            params.push(v.list.get(pi))
+        repeat v.list.Len() in pi:
+            params.Push(v.list.Get(pi))
         end
         cn.list = params
         cn.ext = 0
         at.Put(a, cp, cn)
         ret cp
     end
-    if k == at.AST_BINARY or k == at.AST_UNARY or k == at.AST_TERNARY or k == at.AST_INDEX or k == at.AST_MEMBER or k == at.AST_CALL or k == at.AST_CAST or k == at.AST_ASSIGN:
-        na := k == at.AST_CALL ? v.a : subst_value(a, v.a, f)
+    if k == at.AST_BINARY or k == at.AST_UNARY or k == at.AST_TERNARY or k == at.AST_INDEX or
+        k == at.AST_MEMBER or k == at.AST_CALL or k == at.AST_CAST or k == at.AST_ASSIGN or
+        k == at.AST_INCDEC or k == at.AST_SLICE or k == at.AST_ARRAY_LIT or k == at.AST_TUPLE or
+        k == at.AST_STRUCT_LIT or k == at.AST_FIELD_INIT:
+        na := k == at.AST_CALL ? subst_callee(a, v.a, f) : subst_value(a, v.a, f)
         nb := subst_value(a, v.b, f)
         nc := subst_value(a, v.c, f)
         mut args := Vector {} as Vector<int>
         mut changed := na != v.a or nb != v.b or nc != v.c
-        repeat v.list.len() in i:
-            arg := v.list.get(i)
+        repeat v.list.Len() in i:
+            arg := v.list.Get(i)
             sa := subst_value(a, arg, f)
             if sa != arg:
                 changed = true
             end
-            args.push(sa)
+            args.Push(sa)
         end
         if not changed:
-            args.free()
+            args.Free()
             ret vid
         end
         cp := at.NewNode(a, k)
@@ -189,12 +593,55 @@ func subst_value(a &: at.Ast, vid: int, f &: LoFrame): int:
         cn.list = args
         cn.ext = 0
         at.Put(a, cp, cn)
-        repeat at.Dims(a, v.ext).len() in d:
-            at.AddDim(a, cp, at.Dims(a, v.ext).get(d))
+        repeat at.Dims(a, v.ext).Len() in d:
+            at.AddDim(a, cp, at.Dims(a, v.ext).Get(d))
+        end
+        repeat at.Aliases(a, v.ext).Len() in al:
+            at.AddAlias(a, cp, at.Aliases(a, v.ext).Get(al))
         end
         ret cp
     end
     ret vid
+end
+
+func subst_callee(a &: at.Ast, cid: int, f &: LoFrame): int:
+    if cid == 0:
+        ret cid
+    end
+    c := at.Get(a, cid)
+    if c.kind == at.AST_MEMBER:
+        ret subst_value(a, cid, f)
+    end
+    if c.kind != at.AST_IDENTIFIER:
+        ret cid
+    end
+    mut found := false
+    bound := frame_lookup(f, c.name, found)
+    if not found or bound == 0:
+        ret cid
+    end
+    bk := at.KindOf(a, bound)
+    if bk == at.AST_LAMBDA or bk == at.AST_IDENTIFIER:
+        ret at.Clone(a, bound)
+    end
+    ret cid
+end
+
+func subst_missing_callback(a &: at.Ast, sid: int, f &: LoFrame): bool:
+    if not f.present:
+        ret false
+    end
+    call := lo_bub_stmt_call(a, sid)
+    if call == 0:
+        ret false
+    end
+    c := at.Get(a, call)
+    if c.a == 0 or at.KindOf(a, c.a) != at.AST_IDENTIFIER:
+        ret false
+    end
+    mut found := false
+    bound := frame_lookup(f, at.Get(a, c.a).name, found)
+    ret found and bound == 0
 end
 
 func subst_stmt(a &: at.Ast, nid: int, f &: LoFrame): int:
@@ -216,7 +663,8 @@ func subst_stmt(a &: at.Ast, nid: int, f &: LoFrame): int:
         at.Put(a, cp, cn)
         ret cp
     end
-    if n.kind == at.AST_EXPR_STMT or n.kind == at.AST_RETURN or n.kind == at.AST_DEFER or n.kind == at.AST_BREAK or n.kind == at.AST_CONTINUE:
+    if n.kind == at.AST_EXPR_STMT or n.kind == at.AST_RETURN or n.kind == at.AST_DEFER or
+        n.kind == at.AST_BREAK or n.kind == at.AST_CONTINUE:
         na := subst_value(a, n.a, f)
         if na == n.a:
             ret nid
@@ -226,6 +674,9 @@ func subst_stmt(a &: at.Ast, nid: int, f &: LoFrame): int:
         cn.a = na
         at.Put(a, cp, cn)
         ret cp
+    end
+    if n.kind == at.AST_ASSIGN or n.kind == at.AST_INCDEC or n.kind == at.AST_CALL:
+        ret subst_value(a, nid, f)
     end
     if n.kind == at.AST_IF:
         na := subst_value(a, n.a, f)
@@ -257,7 +708,13 @@ func subst_stmt(a &: at.Ast, nid: int, f &: LoFrame): int:
     end
     if n.kind == at.AST_EACH:
         na := subst_value(a, n.a, f)
+        mark := f.shadow.Len()
+        f.shadow.Push(n.name)
+        if n.c != 0 and at.KindOf(a, n.c) == at.AST_IDENTIFIER:
+            f.shadow.Push(at.Get(a, n.c).name)
+        end
         nb := subst_stmt(a, n.b, f)
+        frame_cut(f, mark)
         if na == n.a and nb == n.b:
             ret nid
         end
@@ -272,7 +729,12 @@ func subst_stmt(a &: at.Ast, nid: int, f &: LoFrame): int:
         na := subst_value(a, n.a, f)
         nc := subst_value(a, n.c, f)
         nd := subst_value(a, n.d, f)
+        rmark := f.shadow.Len()
+        if str.Len(n.name) > 0:
+            f.shadow.Push(n.name)
+        end
         nb := subst_stmt(a, n.b, f)
+        frame_cut(f, rmark)
         if na == n.a and nc == n.c and nd == n.d and nb == n.b:
             ret nid
         end
@@ -295,61 +757,190 @@ func subst_block(a &: at.Ast, nid: int, f &: LoFrame): int:
     n := at.Get(a, nid)
     mut changed := false
     mut items := Vector {} as Vector<int>
-    repeat n.list.len() in i:
-        child := n.list.get(i)
+    mark := f.shadow.Len()
+    repeat n.list.Len() in i:
+        child := n.list.Get(i)
+        if subst_missing_callback(a, child, f):
+            changed = true
+            continue
+        end
         s := subst_stmt(a, child, f)
         if s != child:
             changed = true
         end
-        items.push(s)
+        items.Push(s)
+        if at.KindOf(a, child) == at.AST_VAR_DECL:
+            f.shadow.Push(at.Get(a, child).name)
+        end
     end
+    frame_cut(f, mark)
     if not changed:
-        items.free()
+        items.Free()
         ret nid
     end
     cp := at.NewNode(a, at.AST_BLOCK)
     mut cn := n
+    // A body left empty only because the callbacks it called were not
+    // passed is the compiler's, so it is not an empty function (E061).
+    if items.Len() == 0 and n.list.Len() > 0:
+        cn.synthetic = true
+    end
     cn.list = items
     at.Put(a, cp, cn)
     ret cp
 end
 
-func find_comp(ex &: LoExpand, name: str): int:
-    repeat ex.comp_name.len() in i:
-        if lp.IdentEqual(ex.comp_name.get(i), name):
+func lo_ctx_canon(s: str): str:
+    if not str.Contains(s, " "):
+        ret s
+    end
+    fa := lp.Load("fa")
+    parts := s.Split(" ")
+    defer parts.Free()
+    mut out := Vector {} as Vector<str>
+    defer out.Free()
+    each w in parts:
+        c := lp.CanonWord(fa, w)
+        out.Push(c.Len() > 0 ? c : w)
+    end
+    ret str.Join(out, " ")
+end
+
+func lo_comp_eq(a: str, b: str): bool:
+    if lp.IdentEqual(a, b):
+        ret true
+    end
+    ret lp.IdentEqual(lo_ctx_canon(a), lo_ctx_canon(b))
+end
+
+func find_comp_from(ex &: LoExpand, name: str, prog: int): int:
+    mut pubi := -1
+    mut anyi := -1
+    repeat ex.comp_name.Len() in i:
+        if not lo_comp_eq(ex.comp_name.Get(i), name):
+            continue
+        end
+        if ex.comp_prog.Get(i) == prog:
             ret i
         end
+        if pubi < 0 and ex.comp_pub.Get(i):
+            pubi = i
+        end
+        if anyi < 0:
+            anyi = i
+        end
     end
-    ret 0 - 1
+    if pubi >= 0:
+        ret pubi
+    end
+    ret anyi
+end
+
+func report_private_component(ex &: LoExpand, a &: at.Ast, invocation: int, ci: int):
+    n := at.Get(a, invocation)
+    comp_name := ex.comp_name.Get(ci)
+    mut where := pth.PathBase(ex.comp_file.Get(ci))
+    if str.Len(where) == 0:
+        where = "?"
+    end
+    lg.LogAtHelp(
+        ex.log,
+        lg.PH_DRIVER,
+        lg.LOG_ERROR,
+        ex.cur_file,
+        n.begin_line as int,
+        n.begin_col as int,
+        co.Format1(
+            i18.Tr("mark it 'pub' where it is defined: 'pub component %s'"), co.ArgStr(comp_name)
+        ),
+        co.Format2(
+            i18.Tr("E232: component '%s' is private to '%s'; it cannot be used from another file"),
+            co.ArgStr(comp_name),
+            co.ArgStr(where)
+        )
+    )
+    ex.errors++
+end
+
+func expand_comp_body(
+    ex &: LoExpand, a &: at.Ast, out &: Vector<int>, body: int, fr &: LoFrame, ci: int, depth: int
+):
+    saved_prog := ex.cur_prog
+    saved_file := ex.cur_file
+    ex.cur_prog = ex.comp_prog.Get(ci)
+    ex.cur_file = ex.comp_file.Get(ci)
+    expand_items(ex, a, out, body, fr, ex.comp_dir.Get(ci), depth)
+    ex.cur_prog = saved_prog
+    ex.cur_file = saved_file
 end
 
 func body_has_content_sink(a &: at.Ast, node: int): bool:
     repeat at.ChildCount(a, node) in i:
         cid := at.Child(a, node, i)
-        c := at.Get(a, cid)
-        if c.kind != at.AST_LAYOUT_ELEMENT:
+        k := at.KindOf(a, cid)
+        if k == at.AST_LAYOUT_ELEMENT:
+            c := at.Get(a, cid)
+            if is_slot_placeholder_name(c.name):
+                ret true
+            end
+            if body_has_content_sink(a, cid):
+                ret true
+            end
+        else k == at.AST_EACH:
+            if body_has_content_sink(a, at.Get(a, cid).b):
+                ret true
+            end
+        else k == at.AST_IF:
+            n := at.Get(a, cid)
+            if body_has_content_sink(a, n.b):
+                ret true
+            end
+            if n.c != 0 and body_has_content_sink(a, n.c):
+                ret true
+            end
+        end
+    end
+    ret false
+end
+
+func comp_clash(ex &: LoExpand, name: str, prog: int, is_pub: bool): bool:
+    repeat ex.comp_name.Len() in i:
+        if not lo_comp_eq(ex.comp_name.Get(i), name):
             continue
         end
-        if is_content_word(c.name):
-            ret true
-        end
-        if body_has_content_sink(a, cid):
+        if ex.comp_prog.Get(i) == prog or (is_pub and ex.comp_pub.Get(i)):
             ret true
         end
     end
     ret false
 end
 
-func register_components(ex &: LoExpand, a &: at.Ast, program: int, dir: str):
+func register_components(ex &: LoExpand, a &: at.Ast, program: int, dir: str, file: str):
     repeat at.ChildCount(a, program) in i:
         did := at.Child(a, program, i)
         d := at.Get(a, did)
+        if d.kind == at.AST_LAYOUT_ANIMATION:
+            lo_anim_register(ex, a, did, file)
+            continue
+        end
         if d.kind != at.AST_LAYOUT_COMPONENT:
             continue
         end
-        if find_comp(ex, d.name) >= 0:
+        if g_lo_project and d.is_pub:
+            prev := lo_proj_pub_clash(ex, d.name)
+            if prev >= 0 and ex.comp_def.Get(prev) != did:
+                lo_proj_duplicate(
+                    ex, a, prev, d.name, d.begin_line as int, d.begin_col as int, file
+                )
+                continue
+            end
+        end
+        if comp_clash(ex, d.name, program, d.is_pub):
             lg.Log(
-                ex.log, lg.PH_DRIVER, lg.LOG_WARN, co.Format1(
+                ex.log,
+                lg.PH_DRIVER,
+                lg.LOG_WARN,
+                co.Format1(
                     i18.Tr("duplicate component '%s' ignored"), co.ArgStr(d.name)
                 )
             )
@@ -359,8 +950,13 @@ func register_components(ex &: LoExpand, a &: at.Ast, program: int, dir: str):
             p := at.Get(a, at.Child(a, did, j))
             if p.kind == at.AST_PARAM and is_content_word(p.name):
                 lg.Log(
-                    ex.log, lg.PH_DRIVER, lg.LOG_ERROR, co.Format1(
-                        i18.Tr("component '%s': 'content' is reserved and cannot be a parameter"), co.ArgStr(d.name)
+                    ex.log,
+                    lg.PH_DRIVER,
+                    lg.LOG_ERROR,
+                    co.Format2(
+                        i18.Tr("component '%s': '%s' is reserved and cannot be a parameter"),
+                        co.ArgStr(d.name),
+                        co.ArgStr(p.name)
                     )
                 )
                 ex.errors++
@@ -370,13 +966,21 @@ func register_components(ex &: LoExpand, a &: at.Ast, program: int, dir: str):
         if d.a != 0:
             mother = body_has_content_sink(a, d.a)
         end
-        ex.comp_name.push(d.name)
-        ex.comp_def.push(did)
-        ex.comp_dir.push(dir)
-        ex.comp_mother.push(mother)
+        ex.comp_name.Push(d.name)
+        ex.comp_def.Push(did)
+        ex.comp_dir.Push(dir)
+        ex.comp_file.Push(file)
+        ex.comp_prog.Push(program)
+        ex.comp_pub.Push(d.is_pub)
+        ex.comp_mother.Push(mother)
         lg.Log(
-            ex.log, lg.PH_DRIVER, lg.LOG_DEBUG, co.Format2(
-                "registered component '%s' (%s)", co.ArgStr(d.name), co.ArgStr(mother ? "mother" : "single")
+            ex.log,
+            lg.PH_DRIVER,
+            lg.LOG_DEBUG,
+            co.Format2(
+                "registered component '%s' (%s)",
+                co.ArgStr(d.name),
+                co.ArgStr(mother ? "mother" : "single")
             )
         )
     end
@@ -402,71 +1006,141 @@ func has_component_def(a &: at.Ast, program: int): bool:
 end
 
 func find_loaded(ex &: LoExpand, path: str): int:
-    repeat ex.loaded_path.len() in i:
-        if str.Equals(ex.loaded_path.get(i), path):
+    repeat ex.loaded_path.Len() in i:
+        if str.Equals(ex.loaded_path.Get(i), path):
             ret i
         end
     end
-    ret 0 - 1
+    ret -1
 end
 
 func load_include(ex &: LoExpand, a &: at.Ast, path: str): int:
     cached := find_loaded(ex, path)
     if cached >= 0:
-        if ex.loaded_prog.get(cached) != 0:
+        if ex.loaded_prog.Get(cached) != 0:
             ret cached
         end
-        ret 0 - 1
+        ret -1
     end
-    li := ex.loaded_path.len()
-    ex.loaded_path.push(path)
-    ex.loaded_prog.push(0)
-    ex.loaded_dir.push(lo_dir_of(path))
+    li := ex.loaded_path.Len()
+    ex.loaded_path.Push(path)
+    ex.loaded_prog.Push(0)
+    ex.loaded_dir.Push(lo_dir_of(path))
+    pre := PagesProgFor(path)
+    if pre != 0:
+        ex.loaded_prog.Set(li, pre)
+        ret li
+    end
     mut sf := src.New()
-    if not src.Load(path, sf):
+    if not src.LoadShared(path, sf):
         lg.Log(
-            ex.log, lg.PH_DRIVER, lg.LOG_ERROR, co.Format1(i18.Tr("cannot read included layout '%s'"), co.ArgStr(path))
+            ex.log,
+            lg.PH_DRIVER,
+            lg.LOG_ERROR,
+            co.Format1(i18.Tr("cannot read included layout '%s'"), co.ArgStr(path))
         )
         ex.errors++
-        ret 0 - 1
+        ret -1
     end
     mut toks := tok.StreamNew(path)
     _l := lx.Run(ex.log, ex.pack, sf, toks)
     mut prog := 0
-    _p := ps.Run(ex.log, toks, a, prog)
+    pok := ps.Run(ex.log, toks, a, prog)
     tok.StreamFree(toks)
+    if not pok:
+        ex.errors++
+    end
     if prog != 0:
         _c := cc.PruneProgram(a, ex.log, path, ex.cctab, prog)
     end
     if prog == 0:
         lg.Log(
-            ex.log, lg.PH_DRIVER, lg.LOG_ERROR, co.Format1(i18.Tr("cannot parse included layout '%s'"), co.ArgStr(path))
+            ex.log,
+            lg.PH_DRIVER,
+            lg.LOG_ERROR,
+            co.Format1(i18.Tr("cannot parse included layout '%s'"), co.ArgStr(path))
         )
         ex.errors++
-        ret 0 - 1
+        ret -1
     end
-    ex.loaded_prog.set(li, prog)
+    ex.errors += LowerRoutesIn(ex.log, a, prog)
+    lo_hp_file(a, path, prog)
+    ex.loaded_prog.Set(li, prog)
     lg.Log(
         ex.log, lg.PH_DRIVER, lg.LOG_INFO, co.Format1("included layout %s", co.ArgStr(path))
     )
     ret li
 end
 
-func collect(ex &: LoExpand, a &: at.Ast, program: int, dir: str, depth: int):
-    register_components(ex, a, program, dir)
+func check_included_names(ex &: LoExpand, a &: at.Ast, program: int, file: str):
+    repeat at.ChildCount(a, program) in i:
+        did := at.Child(a, program, i)
+        d := at.Get(a, did)
+        if d.kind != at.AST_LAYOUT_COMPONENT or not d.is_pub or sm.lay_pascal_ok(d.name):
+            continue
+        end
+        lg.LogAt(
+            ex.log,
+            lg.PH_DRIVER,
+            lg.LOG_ERROR,
+            file,
+            d.begin_line as int,
+            d.begin_col as int,
+            co.Format2(
+                "E290: " + i18.Tr("pub component name \"%s\" must be written %s"),
+                co.ArgStr(d.name),
+                co.ArgStr(sm.lay_pascal_suggest(d.name))
+            )
+        )
+        ex.errors++
+    end
+end
+
+func collect(ex &: LoExpand, a &: at.Ast, program: int, dir: str, file: str, depth: int):
+    register_components(ex, a, program, dir, file)
+    if depth > 0:
+        check_included_names(ex, a, program, file)
+    end
     repeat at.ChildCount(a, program) in i:
         did := at.Child(a, program, i)
         d := at.Get(a, did)
         if d.kind == at.AST_LAYOUT_BLOCK:
-            scan_includes(ex, a, did, dir, depth)
+            scan_includes(ex, a, did, dir, file, depth)
         else d.kind == at.AST_LAYOUT_COMPONENT:
-            scan_includes(ex, a, d.a, dir, depth)
+            scan_includes(ex, a, d.a, dir, file, depth)
         end
     end
 end
 
+func lo_register_packages(ex &: LoExpand, a &: at.Ast, program: int, base_dir: str):
+    sm.LayoutClearPackages()
+    quiet := lg.New(lg.LOG_OFF, false)
+    repeat at.ChildCount(a, program) in i:
+        item := at.Get(a, at.Child(a, program, i))
+        if item.kind != at.AST_IMPORT or item.is_extern or item.value_kind != tok.TV_STRING:
+            continue
+        end
+        mut sf := src.New()
+        path := sm.ResolveImport(base_dir, item.value_str)
+        if not src.LoadShared(path, sf):
+            continue
+        end
+        mut toks := tok.StreamNew(path)
+        mut prog := 0
+        if lx.Run(quiet, ex.pack, sf, toks):
+            _ok := ps.Run(quiet, toks, a, prog)
+        end
+        tok.StreamFree(toks)
+        if prog == 0 or at.Get(a, prog).name.Len() == 0:
+            continue
+        end
+        _c := cc.PruneProgram(a, quiet, path, ex.cctab, prog)
+        sm.LayoutAddPackage(str.Len(item.name) > 0 ? item.name : at.Get(a, prog).name, prog)
+    end
+end
+
 func scan_includes(
-    ex &: LoExpand, a &: at.Ast, container: int, dir: str, depth: int
+    ex &: LoExpand, a &: at.Ast, container: int, dir: str, file: str, depth: int
 ):
     if container == 0 or depth > K_LO_MAX_DEPTH:
         ret
@@ -492,12 +1166,27 @@ func scan_includes(
                 l := load_include(ex, a, path)
                 if l >= 0:
                     collect(
-                        ex, a, ex.loaded_prog.get(l), ex.loaded_dir.get(l), depth + 1
+                        ex, a, ex.loaded_prog.Get(l), ex.loaded_dir.Get(l), path, depth + 1
                     )
                 end
             end
         else item.kind == at.AST_LAYOUT_ELEMENT:
-            scan_includes(ex, a, iid, dir, depth)
+            scan_includes(ex, a, iid, dir, file, depth)
+        else item.kind == at.AST_EACH:
+            scan_includes(ex, a, item.b, dir, file, depth)
+        else item.kind == at.AST_IF:
+            scan_includes(ex, a, item.b, dir, file, depth)
+            mut else_n := item.c
+            until else_n != 0:
+                if at.KindOf(a, else_n) == at.AST_IF:
+                    en := at.Get(a, else_n)
+                    scan_includes(ex, a, en.b, dir, file, depth)
+                    else_n = en.c
+                else:
+                    scan_includes(ex, a, else_n, dir, file, depth)
+                    else_n = 0
+                end
+            end
         end
     end
 end
@@ -511,6 +1200,25 @@ func comp_param_type(a &: at.Ast, comp_def: int, name: str): int:
         end
     end
     ret 0
+end
+
+func lo_is_func_type(a &: at.Ast, ty: int): bool:
+    if ty == 0:
+        ret false
+    end
+    t := at.Get(a, ty)
+    ret t.kind == at.AST_TYPE and (str.Equals(t.name, "func") or str.Equals(t.name, "تابع"))
+end
+
+func comp_has_param(a &: at.Ast, comp_def: int, name: str): bool:
+    repeat at.ChildCount(a, comp_def) in i:
+        pid := at.Child(a, comp_def, i)
+        p := at.Get(a, pid)
+        if p.kind == at.AST_PARAM and str.Equals(p.name, name):
+            ret true
+        end
+    end
+    ret false
 end
 
 func lit_value_category(a &: at.Ast, nid: int): int:
@@ -582,32 +1290,129 @@ func check_component_arg_type(
     end
     if not ok:
         lg.Log(
-            ex.log, lg.PH_DRIVER, lg.LOG_ERROR, co.Format4(
-                i18.Tr("component '%s' parameter '%s' expects '%s', got %s"), co.ArgStr(comp_name), co.ArgStr(param_name), co.ArgStr(tn.name), co.ArgStr(lit_category_name(cat))
+            ex.log,
+            lg.PH_DRIVER,
+            lg.LOG_ERROR,
+            co.Format4(
+                i18.Tr("component '%s' parameter '%s' expects '%s', got %s"),
+                co.ArgStr(comp_name),
+                co.ArgStr(param_name),
+                co.ArgStr(tn.name),
+                co.ArgStr(lit_category_name(cat))
             )
         )
         ex.errors++
     end
 end
 
+func lo_row_key_name(name: str): bool:
+    ret str.Equals(name, "key") or lp.IdentEqual(name, "کلید")
+end
+
+func lo_row_key_attr(a &: at.Ast, from: int, value: int): int:
+    attr := at.NewNode(a, at.AST_LAYOUT_ATTR)
+    copy_span(a, attr, from)
+    mut n := at.Get(a, attr)
+    n.name = at.Get(a, from).name
+    n.value_bool = true
+    n.a = value
+    at.Put(a, attr, n)
+    ret attr
+end
+
+func lo_row_key_put(a &: at.Ast, nid: int, attr: int):
+    if nid == 0:
+        ret
+    end
+    n := at.Get(a, nid)
+    if lo_is_rec(a, nid):
+        lo_rec_set_key(a, nid, at.Get(a, attr).a)
+    else n.kind == at.AST_IF:
+        lo_row_key_put(a, n.b, attr)
+        lo_row_key_put(a, n.c, attr)
+    else n.kind == at.AST_BLOCK:
+        repeat at.ChildCount(a, nid) in i:
+            lo_row_key_put(a, at.Child(a, nid, i), attr)
+        end
+    else n.kind == at.AST_LAYOUT_ELEMENT:
+        mut kids := Vector {} as Vector<int>
+        kids.Push(at.Clone(a, attr))
+        repeat at.ChildCount(a, nid) in j:
+            cid := at.Child(a, nid, j)
+            c := at.Get(a, cid)
+            if c.kind != at.AST_LAYOUT_ATTR or not lo_row_key_name(c.name):
+                kids.Push(cid)
+            end
+        end
+        mut en := at.Get(a, nid)
+        mut old := en.list
+        en.list = kids
+        at.Put(a, nid, en)
+        old.Free()
+    end
+end
+
+func lo_row_key_from(a &: at.Ast, out &: Vector<int>, first: int, attr: int):
+    if attr == 0:
+        ret
+    end
+    mut i := first
+    until i < out.Len():
+        lo_row_key_put(a, out.Get(i), attr)
+        i++
+    end
+end
+
+func lo_row_key_slot(a &: at.Ast, out &: Vector<int>, first: int, slot: int, fr &: LoFrame):
+    repeat at.ChildCount(a, slot) in i:
+        cid := at.Child(a, slot, i)
+        c := at.Get(a, cid)
+        if c.kind == at.AST_LAYOUT_ATTR and c.value_bool and lo_row_key_name(c.name) and
+            fr.present and not fr.page:
+            lo_row_key_from(a, out, first, lo_row_key_attr(a, cid, subst_value(a, c.a, fr)))
+        end
+    end
+end
+
 func expand_component(
-    ex &: LoExpand, a &: at.Ast, out &: Vector<int>, invocation: int, ci: int, caller &: LoFrame, dir: str, depth: int
+    ex &: LoExpand,
+    a &: at.Ast,
+    out &: Vector<int>,
+    invocation: int,
+    ci: int,
+    caller &: LoFrame,
+    dir: str,
+    depth: int
 ):
-    comp_name := ex.comp_name.get(ci)
+    comp_name := ex.comp_name.Get(ci)
+    recursive := lo_rec_is_recursive(ex, a, ci)
+    if recursive:
+        if g_lo_native_scopes:
+            lo_rec_native(ex, a, invocation, ci)
+            ret
+        end
+        open := lo_rec_open(ex, ci)
+        if open >= 0:
+            lo_rec_call(ex, a, out, invocation, ci, open, caller)
+            ret
+        end
+    end
     if depth > K_LO_MAX_DEPTH:
         lg.Log(
-            ex.log, lg.PH_DRIVER, lg.LOG_ERROR, co.Format1(
-                i18.Tr("component '%s' nested too deeply (cyclic invocation?)"), co.ArgStr(comp_name)
+            ex.log,
+            lg.PH_DRIVER,
+            lg.LOG_ERROR,
+            co.Format1(
+                i18.Tr("component '%s' nested too deeply (cyclic invocation?)"),
+                co.ArgStr(comp_name)
             )
         )
         ex.errors++
         ret
     end
     mut fr := LoFrame { present = true }
-    defer fr.names.free()
-    defer fr.vals.free()
-    defer fr.content.free()
-    comp_def := ex.comp_def.get(ci)
+    defer frame_free(fr)
+    comp_def := ex.comp_def.Get(ci)
 
     repeat at.ChildCount(a, comp_def) in i:
         pid := at.Child(a, comp_def, i)
@@ -617,52 +1422,1181 @@ func expand_component(
         end
     end
 
+    mut row_key := 0
     mut got_content := false
+    mut got_content_attr := false
+    mut got_content_children := false
+    mut got_named_children := false
+    mut ev_names := Vector {} as Vector<str>
+    defer ev_names.Free()
+    mut ev_fns := Vector {} as Vector<int>
+    defer ev_fns.Free()
+    mut bound_params := Vector {} as Vector<str>
+    defer bound_params.Free()
+    mut named_seen := Vector {} as Vector<str>
+    defer named_seen.Free()
+    state_marks := lo_state_marks()
     repeat at.ChildCount(a, invocation) in i2:
         aid := at.Child(a, invocation, i2)
         an := at.Get(a, aid)
         if an.kind == at.AST_LAYOUT_ATTR:
-            if is_content_word(an.name):
-                txt := at.NewNode(a, at.AST_LAYOUT_ATTR)
-                copy_span(a, txt, aid)
-                at.SetName(a, txt, "content")
-                sub := subst_value(a, an.a, caller)
-                mut tn := at.Get(a, txt)
-                tn.a = sub
-                at.Put(a, txt, tn)
-                fr.content.push(txt)
-                got_content = true
+            if lo_bub_is_handler(an.name):
+                ev := lo_bub_event(an.name)
+                mut dup_ev := false
+                repeat ev_names.Len() in ei:
+                    if lp.IdentEqual(ev_names.Get(ei), ev):
+                        dup_ev = true
+                    end
+                end
+                if dup_ev:
+                    lg.Log(
+                        ex.log,
+                        lg.PH_DRIVER,
+                        lg.LOG_ERROR,
+                        co.Format2(
+                            i18.Tr("component '%s' receives handler '%s' more than once"),
+                            co.ArgStr(comp_name),
+                            co.ArgStr(an.name)
+                        )
+                    )
+                    ex.errors++
+                else:
+                    ev_names.Push(ev)
+                    ev_fns.Push(lo_bub_value(ex, a, subst_value(a, an.a, caller)))
+                end
+            else is_content_word(an.name):
+                // Treat content/children attrs as default slot content.
+                // Named slot routing via attrs is not supported; slot providers use element form.
+                mut slot_name := ""
+                if str.Equals(an.name, "slot") or str.Equals(an.name, "جایگاه"):
+                    slot_name = slot_attr_name(a, aid)
+                    if not is_default_slot_name(slot_name) and str.Len(slot_name) > 0:
+                        lg.Log(
+                            ex.log,
+                            lg.PH_DRIVER,
+                            lg.LOG_ERROR,
+                            co.Format2(
+                                i18.Tr(
+                                    "component '%s': named slot '%s' must be provided as a slot element, not as an attribute"
+                                ),
+                                co.ArgStr(comp_name),
+                                co.ArgStr(slot_name)
+                            )
+                        )
+                        ex.errors++
+                        continue
+                    end
+                end
+                if is_default_slot_name(slot_name):
+                    if got_content_attr:
+                        lg.Log(
+                            ex.log,
+                            lg.PH_DRIVER,
+                            lg.LOG_ERROR,
+                            co.Format1(
+                                i18.Tr(
+                                    "component '%s' receives content twice; use either the content attribute or content children, not both"
+                                ),
+                                co.ArgStr(comp_name)
+                            )
+                        )
+                        ex.errors++
+                    else:
+                        txt := at.NewNode(a, at.AST_LAYOUT_ATTR)
+                        copy_span(a, txt, aid)
+                        at.SetName(a, txt, "content")
+                        sub := subst_value(a, an.a, caller)
+                        mut tn := at.Get(a, txt)
+                        tn.a = sub
+                        at.Put(a, txt, tn)
+                        fr.content.Push(txt)
+                        got_content = true
+                        got_content_attr = true
+                    end
+                end
             else:
-                sub_val := subst_value(a, an.a, caller)
-                check_component_arg_type(ex, a, comp_def, comp_name, an.name, sub_val)
-                frame_set(fr, an.name, sub_val)
+                mut dup_param := false
+                repeat bound_params.Len() in bi:
+                    if str.Equals(bound_params.Get(bi), an.name):
+                        dup_param = true
+                    end
+                end
+                if dup_param:
+                    lg.Log(
+                        ex.log,
+                        lg.PH_DRIVER,
+                        lg.LOG_ERROR,
+                        co.Format2(
+                            i18.Tr("component '%s' parameter '%s' is provided more than once"),
+                            co.ArgStr(comp_name),
+                            co.ArgStr(an.name)
+                        )
+                    )
+                    ex.errors++
+                else:
+                    bound_params.Push(an.name)
+                    sub_val := lo_bub_value(ex, a, subst_value(a, an.a, caller))
+                    own := comp_has_param(a, comp_def, an.name)
+                    row := an.value_bool and lo_row_key_name(an.name)
+                    if row:
+                        row_key = lo_row_key_attr(a, aid, sub_val)
+                    end
+                    if not own and not row:
+                        lg.Log(
+                            ex.log,
+                            lg.PH_DRIVER,
+                            lg.LOG_ERROR,
+                            co.Format2(
+                                i18.Tr("component '%s' has no parameter '%s'"),
+                                co.ArgStr(comp_name),
+                                co.ArgStr(an.name)
+                            )
+                        )
+                        ex.errors++
+                    else own:
+                        check_component_arg_type(ex, a, comp_def, comp_name, an.name, sub_val)
+                        frame_set(fr, an.name, sub_val)
+                    end
+                end
             end
         else an.kind == at.AST_LAYOUT_ELEMENT:
-            before := fr.content.len()
-            mut cvec := fr.content
-            expand_item(ex, a, cvec, aid, caller, dir, depth)
-            fr.content = cvec
-            if fr.content.len() > before:
+            pk := slot_provider_kind(a, aid)
+            if pk == 1:
+                // Default slot provider wrapper: contributes to default/content slot.
+                mut has_scoped_meta := false
+                repeat at.ChildCount(a, aid) in sai:
+                    sac := at.Get(a, at.Child(a, aid, sai))
+                    if sac.kind == at.AST_LAYOUT_ATTR and not str.Equals(
+                        sac.name, "slot"
+                    ) and not str.Equals(
+                        sac.name, "جایگاه"
+                    ) and not str.Equals(sac.name, "name") and not str.Equals(sac.name, "نام"):
+                        has_scoped_meta = true
+                    end
+                end
+                if has_scoped_meta:
+                    lg.Log(
+                        ex.log,
+                        lg.PH_DRIVER,
+                        lg.LOG_WARN,
+                        co.Format1(
+                            i18.Tr(
+                                "component '%s': default slot provider has extra attributes treated as scoped slot parameter/binding metadata; full semantics require runtime/toolchain validation"
+                            ),
+                            co.ArgStr(comp_name)
+                        )
+                    )
+                end
+                before := fr.content.Len()
+                frame_note_put(fr, "", aid, true)
+                expand_items(ex, a, fr.content, aid, caller, dir, depth)
+                if fr.content.Len() > before:
+                    got_content = true
+                    got_content_children = true
+                else:
+                    // Explicit empty provider still marks default slot as provided.
+                    frame_mark_slot(fr, "default")
+                    got_content = true
+                    got_content_children = true
+                end
+            else pk == 2:
+                sname := slot_attr_name(a, aid)
+                mut dup_named := false
+                repeat named_seen.Len() in ni:
+                    if str.Equals(named_seen.Get(ni), sname):
+                        dup_named = true
+                    end
+                end
+                if dup_named:
+                    lg.Log(
+                        ex.log,
+                        lg.PH_DRIVER,
+                        lg.LOG_ERROR,
+                        co.Format2(
+                            i18.Tr("component '%s' receives named slot '%s' more than once"),
+                            co.ArgStr(comp_name),
+                            co.ArgStr(sname)
+                        )
+                    )
+                    ex.errors++
+                    continue
+                end
+                mut has_scoped_meta2 := false
+                repeat at.ChildCount(a, aid) in sai2:
+                    sac2 := at.Get(a, at.Child(a, aid, sai2))
+                    if sac2.kind == at.AST_LAYOUT_ATTR and not str.Equals(
+                        sac2.name, "slot"
+                    ) and not str.Equals(
+                        sac2.name, "جایگاه"
+                    ) and not str.Equals(sac2.name, "name") and not str.Equals(sac2.name, "نام"):
+                        has_scoped_meta2 = true
+                    end
+                end
+                if has_scoped_meta2:
+                    lg.Log(
+                        ex.log,
+                        lg.PH_DRIVER,
+                        lg.LOG_WARN,
+                        co.Format2(
+                            i18.Tr(
+                                "component '%s': named slot provider '%s' has extra attributes treated as scoped slot parameter/binding metadata; full semantics require runtime/toolchain validation"
+                            ),
+                            co.ArgStr(comp_name),
+                            co.ArgStr(sname)
+                        )
+                    )
+                end
+                named_seen.Push(sname)
+                frame_note_put(fr, sname, aid, true)
+                mut svec := Vector {} as Vector<int>
+                expand_items(
+                    ex, a, svec, aid, caller, dir, depth
+                )
+                i := frame_ensure_slot(fr, sname)
+                if svec.Len() > 0:
+                    mut cur := fr.slot_nodes.Get(i)
+                    repeat svec.Len() in si:
+                        cur.Push(svec.Get(si))
+                    end
+                    fr.slot_nodes.Set(i, cur)
+                    fr.slot_provided.Set(i, true)
+                    got_content = true
+                    got_named_children = true
+                else:
+                    // Explicit named provider with empty/fallback-only content marks slot provided.
+                    // TODO(runtime): scoped slot params/bindings on provider wrappers need toolchain validation.
+                    fr.slot_provided.Set(i, true)
+                    got_content = true
+                    got_named_children = true
+                end
+                svec.Free()
+            else:
+                // Only explicit `slot`/`جایگاه` attrs route regular elements to named slots.
+                // `name`/`نام` on non-placeholder elements is preserved as a normal HTML attr.
+                mut routed_name := ""
+                mut routed_dynamic := false
+                repeat at.ChildCount(a, aid) in ri:
+                    rcid := at.Child(a, aid, ri)
+                    rc := at.Get(a, rcid)
+                    if rc.kind == at.AST_LAYOUT_ATTR and (str.Equals(rc.name, "slot") or str.Equals(
+                        rc.name, "جایگاه"
+                    )):
+                        t := node_text(a, rc.a)
+                        if str.Len(t) > 0:
+                            routed_name = t
+                        else:
+                            routed_dynamic = true
+                        end
+                    end
+                end
+                if routed_dynamic and str.Len(routed_name) == 0:
+                    lg.Log(
+                        ex.log,
+                        lg.PH_DRIVER,
+                        lg.LOG_ERROR,
+                        co.Format1(
+                            i18.Tr(
+                                "component '%s': slot routing attribute must be a fixed text value"
+                            ),
+                            co.ArgStr(comp_name)
+                        )
+                    )
+                    ex.errors++
+                    continue
+                end
+                if not is_default_slot_name(routed_name) and (str.Len(routed_name) > 0):
+                    // Child explicitly targets a named slot via slot attr.
+                    // Multiple children may contribute to the same named slot.
+                    mut tmp := Vector {} as Vector<int>
+                    mut cvec2 := Vector {} as Vector<int>
+                    stripped := slot_strip_routing_attrs(
+                        a, aid
+                    )
+                    frame_note_put(fr, routed_name, stripped, false)
+                    expand_item(ex, a, cvec2, stripped, caller, dir, depth)
+                    repeat cvec2.Len() in ti:
+                        tmp.Push(cvec2.Get(ti))
+                    end
+                    cvec2.Free()
+                    i2s := frame_ensure_slot(fr, routed_name)
+                    mut cur2 := fr.slot_nodes.Get(i2s)
+                    repeat tmp.Len() in ti2:
+                        cur2.Push(tmp.Get(ti2))
+                    end
+                    fr.slot_nodes.Set(i2s, cur2)
+                    fr.slot_provided.Set(i2s, true)
+                    got_content = true
+                    got_named_children = true
+                    tmp.Free()
+                else:
+                    before := fr.content.Len()
+                    mut cvec := fr.content
+                    frame_note_put(fr, "", aid, false)
+                    expand_item(ex, a, cvec, aid, caller, dir, depth)
+                    fr.content = cvec
+                    if fr.content.Len() > before:
+                        got_content = true
+                        got_content_children = true
+                    end
+                end
+            end
+        else an.kind == at.AST_IF or an.kind == at.AST_EACH:
+            before2 := fr.content.Len()
+            frame_note_put(fr, "", aid, false)
+            expand_item(ex, a, fr.content, aid, caller, dir, depth)
+            if fr.content.Len() > before2:
                 got_content = true
+                got_content_children = true
             end
         end
     end
-    if not ex.comp_mother.get(ci) and got_content:
+    // Default content precedence: attribute and child/default providers cannot both supply content.
+    // Named slots are independent and may coexist with default content.
+    if got_content_attr and got_content_children:
         lg.Log(
-            ex.log, lg.PH_DRIVER, lg.LOG_ERROR, co.Format1(
-                i18.Tr("component '%s' does not accept content (it has no `content:` placeholder)"), co.ArgStr(comp_name)
+            ex.log,
+            lg.PH_DRIVER,
+            lg.LOG_ERROR,
+            co.Format1(
+                i18.Tr(
+                    "component '%s' receives content twice; use either the content attribute or content children, not both"
+                ),
+                co.ArgStr(comp_name)
             )
         )
         ex.errors++
     end
+    _gnc := got_named_children
+    repeat at.ChildCount(a, comp_def) in pi:
+        pid := at.Child(a, comp_def, pi)
+        p := at.Get(a, pid)
+        if p.kind != at.AST_PARAM or is_content_word(p.name):
+            continue
+        end
+        if p.a != 0:
+            continue
+        end
+        if p.ty == 0 or lo_is_func_type(a, p.ty):
+            continue
+        end
+        mut provided := false
+        repeat bound_params.Len() in bi2:
+            if str.Equals(bound_params.Get(bi2), p.name):
+                provided = true
+            end
+        end
+        if not provided:
+            lg.Log(
+                ex.log,
+                lg.PH_DRIVER,
+                lg.LOG_ERROR,
+                co.Format2(
+                    i18.Tr("component '%s' is missing required parameter '%s'"),
+                    co.ArgStr(comp_name),
+                    co.ArgStr(p.name)
+                )
+            )
+            ex.errors++
+        end
+    end
+    if not recursive and lo_state_marks() != state_marks:
+        lo_expand_copies(ex, a, at.Get(a, comp_def).a, fr, caller, dir, depth)
+    end
+    ev_mark := lo_bub_mark()
+    defer lo_bub_pop(ev_mark)
+    repeat ev_names.Len() in evi:
+        lo_bub_push(ev_names.Get(evi), ev_fns.Get(evi))
+    end
+    if not ex.comp_mother.Get(ci) and frame_has_any_content(fr):
+        lg.Log(
+            ex.log,
+            lg.PH_DRIVER,
+            lg.LOG_ERROR,
+            co.Format1(
+                i18.Tr("component '%s' does not accept content (it has no `content:` placeholder)"),
+                co.ArgStr(comp_name)
+            )
+        )
+        ex.errors++
+    end
+    outlet := str.Equals(comp_name, "__salam_outlet")
+    if outlet:
+        g_lo_outlet_depth++
+    end
+    defer lo_leave_outlet(outlet)
     body := at.Get(a, comp_def).a
-    expand_items(ex, a, out, body, fr, ex.comp_dir.get(ci), depth + 1)
+    first_out := out.Len()
+    web := g_lo_web_state and not g_lo_native_scopes
+    if lo_has_hook(a, body) and not web:
+        lg.Log(
+            ex.log,
+            lg.PH_DRIVER,
+            lg.LOG_ERROR,
+            co.Format1(
+                i18.Tr(
+                    "E294: component '%s' has a hook ('on mount:', 'on unmount:' or 'on change ...:'), which runs only in pages built with 'salam build --platform=web' for now"
+                ),
+                co.ArgStr(comp_name)
+            )
+        )
+        ex.errors++
+    end
+    mut rec := LoRecUse {}
+    if recursive:
+        rec = lo_rec_enter(ex, a, invocation, ci, fr)
+    end
+    if not g_lo_native_scopes and not web:
+        if li_has_storage(a, body):
+            lg.Log(
+                ex.log,
+                lg.PH_DRIVER,
+                lg.LOG_ERROR,
+                co.Format1(
+                    i18.Tr(
+                        "component '%s' has variables that change, which work only in pages built with 'salam build --platform=web' or --ui=native; keep the value in a mutable global instead"
+                    ),
+                    co.ArgStr(comp_name)
+                )
+            )
+            ex.errors++
+        end
+        frame_derive(a, fr, body)
+        expand_comp_body(ex, a, out, body, fr, ci, depth + 1)
+        if rec.on:
+            lo_rec_leave(ex, a, out, first_out, rec, row_key)
+        else:
+            lo_row_key_from(a, out, first_out, row_key)
+        end
+        ret
+    end
+    mut hparams := Vector {} as Vector<str>
+    if web and g_lo_each_depth > 0:
+        hparams = lo_handler_params(a, ex.comp_def.Get(ci), body)
+    end
+    defer hparams.Free()
+    if web and not rec.on and not li_has_storage(a, body) and hparams.Len() == 0 and
+        not lo_has_hook(a, body):
+        wrap := not outlet and g_lo_outlet_depth == 0 and g_lo_each_depth == 0 and lo_needs_view(
+            ex, a, body, ci
+        )
+        frame_derive(a, fr, body)
+        expand_comp_body(ex, a, out, body, fr, ci, depth + 1)
+        if g_lo_outlet_depth > 0 and at.Get(a, invocation).is_static:
+            lo_fresh_region(a, out, first_out, invocation)
+        end
+        if wrap:
+            repeat out.Len() - first_out in oi:
+                made := out.Get(first_out + oi)
+                kd := at.KindOf(a, made)
+                if kd == at.AST_LAYOUT_ELEMENT or kd == at.AST_EACH or
+                    (kd == at.AST_IF and not ln_rx_is_comp(a, made)):
+                    out.Set(first_out + oi, ws_region(a, made))
+                end
+            end
+        end
+        lo_row_key_from(a, out, first_out, row_key)
+        ret
+    end
+    wi := g_lo_wi_mark.Len()
+    multi := web and g_lo_each_depth > 0
+    if web:
+        g_lo_wi_mark.Push(0)
+        g_lo_wi_kind.Push(multi ? WS_MULTI : WS_SINGLE)
+    end
+    fresh_page := g_lo_outlet_depth > 0 and at.Get(a, invocation).is_static
+    if fresh_page and web and not multi:
+        g_lo_rt_regions.Push(wi)
+    end
+    mark := at.NewNode(a, at.AST_IF)
+    copy_span(a, mark, invocation)
+    blk := at.NewNode(a, at.AST_BLOCK)
+    copy_span(a, blk, invocation)
+    mut kids := Vector {} as Vector<int>
+    mut sj := 0
+    mut all := Vector {} as Vector<int>
+    each hp in hparams:
+        hd := at.NewNode(a, at.AST_VAR_DECL)
+        copy_span(a, hd, invocation)
+        mut hn := at.Get(a, hd)
+        hn.name = hp
+        hn.a = lo_ident(a, hp, invocation)
+        hn.synthetic = true
+        at.Put(a, hd, hn)
+        all.Push(hd)
+    end
+    nsynth := all.Len()
+    repeat at.ChildCount(a, body) in bi0:
+        all.Push(at.Child(a, body, bi0))
+    end
+    repeat all.Len() in bi:
+        sid := all.Get(bi)
+        if at.KindOf(a, sid) != at.AST_VAR_DECL:
+            continue
+        end
+        sd := at.Get(a, sid)
+        mut kind := li_kind(sid)
+        if bi < nsynth:
+            kind = LI_RENDER
+        end
+        if kind == LI_DERIVED and not web and g_lo_native_scopes and lo_memo_ok(a, sd.a, fr, ci):
+            kind = LI_MEMO
+        end
+        if kind == LI_DERIVED:
+            frame_set(fr, sd.name, subst_value(a, sd.a, fr))
+            fr.derived.Push(sd.name)
+            continue
+        end
+        mut gi := 0
+        if web:
+            gi = lo_web_state_index(ex, a, ci, sid)
+            g_lo_ws_kind.Push(kind)
+        else:
+            gi = lo_state_index(ex, a, ci, sj, sid, kind)
+        end
+        sj++
+        decl := at.NewNode(a, at.AST_VAR_DECL)
+        copy_span(a, decl, sid)
+        init := subst_value(a, sd.a, fr)
+        mut dn := at.Get(a, decl)
+        dn.name = sd.name
+        dn.a = init
+        dn.value_int = gi as u64
+        dn.synthetic = true
+        at.Put(a, decl, dn)
+        kids.Push(decl)
+        if web:
+            g_lo_ws_decl.Push(decl)
+            if multi:
+                frame_set(fr, sd.name, ws_cur_ref(a, gi, wi, sid))
+            else:
+                frame_set(fr, sd.name, lo_ident(a, "__salam_ws_" + co.U64Toa(gi as u64), sid))
+            end
+        else:
+            frame_set(fr, sd.name, lo_state_ref(a, gi, ci, sid))
+        end
+    end
+    if web:
+        lo_hook_record(ex, a, body, fr, wi)
+    end
+    expand_comp_body(ex, a, kids, body, fr, ci, depth + 1)
+    mut bn := at.Get(a, blk)
+    mut oldl := bn.list
+    bn.list = kids
+    at.Put(a, blk, bn)
+    oldl.Free()
+    mut mn := at.Get(a, mark)
+    mn.name = "__salam_component"
+    mn.synthetic = true
+    mn.value_int = ci as u64
+    mn.a = mk_marker(a, multi ? lo_mark("wsin", wi) : "", invocation)
+    mn.b = blk
+    if fresh_page and not web:
+        mn.d = at.Clone(a, g_lo_rt_fresh_key)
+    end
+    at.Put(a, mark, mn)
+    if web:
+        g_lo_wi_mark.Set(wi, mark)
+    end
+    out.Push(mark)
+    if rec.on:
+        lo_rec_leave(ex, a, out, first_out, rec, row_key)
+    else:
+        lo_row_key_from(a, out, first_out, row_key)
+    end
+end
+
+func lo_adopt_state(a &: at.Ast, old: int, made: int):
+    if old == 0 or made == 0:
+        ret
+    end
+    repeat g_lo_wi_mark.Len() in i:
+        if g_lo_wi_mark.Get(i) == old:
+            g_lo_wi_mark.Set(i, made)
+        end
+    end
+    repeat g_lo_ws_decl.Len() in j:
+        if g_lo_ws_decl.Get(j) == old:
+            g_lo_ws_decl.Set(j, made)
+        end
+    end
+    f := at.Get(a, old)
+    t := at.Get(a, made)
+    lo_adopt_state(a, f.a, t.a)
+    lo_adopt_state(a, f.b, t.b)
+    lo_adopt_state(a, f.c, t.c)
+    lo_adopt_state(a, f.d, t.d)
+    repeat f.list.Len() in k:
+        lo_adopt_state(a, f.list.Get(k), t.list.Get(k))
+    end
+end
+
+func lo_slot_copy(a &: at.Ast, id: int): int:
+    copy := at.Clone(a, id)
+    if g_lo_wi_mark.Len() > 0:
+        lo_adopt_state(a, id, copy)
+    end
+    ret copy
+end
+
+func lo_fresh_region(a &: at.Ast, out &: Vector<int>, first: int, invocation: int):
+    count := out.Len() - first
+    if count == 0:
+        ret
+    end
+    mut holds := not at.Get(a, invocation).is_pure
+    repeat count in i:
+        if lo_holds_state(a, out.Get(first + i)):
+            holds = true
+        end
+    end
+    if not holds:
+        ret
+    end
+    region := ws_region(a, out.Get(first))
+    blk := at.Get(a, region).b
+    repeat count - 1 in j:
+        at.AddChild(a, blk, out.Get(first + 1 + j))
+    end
+    repeat count - 1:
+        _x := out.Pop()
+    end
+    out.Set(first, region)
+    g_lo_rt_regions.Push(g_lo_wi_mark.Len() - 1)
+end
+
+func lo_holds_state(a &: at.Ast, nid: int): bool:
+    if nid == 0:
+        ret false
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_EACH or ln_rx_is_comp(a, nid):
+        ret true
+    end
+    if lo_holds_state(a, n.b) or lo_holds_state(a, n.c):
+        ret true
+    end
+    each c in n.list:
+        if lo_holds_state(a, c):
+            ret true
+        end
+    end
+    ret false
+end
+
+func lo_leave_outlet(outlet: bool):
+    if outlet:
+        g_lo_outlet_depth--
+    end
+end
+
+func lo_program_calls(a &: at.Ast, prog: int, callee: int): bool:
+    if prog == 0 or callee == 0:
+        ret false
+    end
+    c := at.Get(a, callee)
+    mut name := c.name
+    mut member := false
+    if c.kind == at.AST_MEMBER and c.a != 0 and at.KindOf(a, c.a) == at.AST_IDENTIFIER:
+        name = at.Get(a, c.a).name
+        member = true
+    else c.kind != at.AST_IDENTIFIER:
+        ret false
+    end
+    repeat at.ChildCount(a, prog) in i:
+        d := at.Get(a, at.Child(a, prog, i))
+        if member and d.kind == at.AST_IMPORT:
+            if str.Equals(d.name, name) or (d.value_kind == tok.TV_STRING and d.name.Len() == 0):
+                ret true
+            end
+        else not member and d.kind == at.AST_FUNC_DEF and str.Equals(d.name, name):
+            ret true
+        end
+    end
+    ret false
+end
+
+func lo_calls_program(ex &: LoExpand, a &: at.Ast, nid: int, ci: int): bool:
+    if nid == 0:
+        ret false
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_LAMBDA:
+        ret false
+    end
+    if n.kind == at.AST_CALL and (lo_program_calls(a, ex.cur_prog, n.a) or lo_program_calls(
+        a, ex.comp_prog.Get(ci), n.a
+    )):
+        ret true
+    end
+    if lo_calls_program(ex, a, n.a, ci) or lo_calls_program(ex, a, n.b, ci) or lo_calls_program(
+        ex, a, n.c, ci
+    ) or lo_calls_program(ex, a, n.d, ci):
+        ret true
+    end
+    each c in n.list:
+        if lo_calls_program(ex, a, c, ci):
+            ret true
+        end
+    end
+    ret false
+end
+
+func lo_each_over_local(a &: at.Ast, nid: int, body: int): bool:
+    if nid == 0:
+        ret false
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_EACH and n.a != 0 and at.KindOf(a, n.a) == at.AST_IDENTIFIER:
+        over := at.Get(a, n.a).name
+        repeat at.ChildCount(a, body) in i:
+            d := at.Get(a, at.Child(a, body, i))
+            if d.kind == at.AST_VAR_DECL and str.Equals(d.name, over):
+                ret true
+            end
+        end
+    end
+    if lo_each_over_local(a, n.b, body) or lo_each_over_local(a, n.c, body):
+        ret true
+    end
+    each c in n.list:
+        if lo_each_over_local(a, c, body):
+            ret true
+        end
+    end
+    ret false
+end
+
+func lo_needs_view(ex &: LoExpand, a &: at.Ast, body: int, ci: int): bool:
+    ret lo_calls_program(ex, a, body, ci) or lo_each_over_local(a, body, body)
+end
+
+func lo_hr_walk(a &: at.Ast, nid: int, out &: Vector<str>):
+    if nid == 0:
+        ret
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_LAMBDA:
+        mut shadow := Vector {} as Vector<str>
+        li_rd_lambda(a, nid, shadow, out)
+        shadow.Free()
+        ret
+    end
+    if n.kind == at.AST_LAYOUT_HOOK:
+        each w in n.list:
+            out.Push(at.Get(a, w).name)
+        end
+    end
+    lo_hr_walk(a, n.a, out)
+    lo_hr_walk(a, n.b, out)
+    lo_hr_walk(a, n.c, out)
+    lo_hr_walk(a, n.d, out)
+    each c in n.list:
+        lo_hr_walk(a, c, out)
+    end
+end
+
+func lo_hr_called(a &: at.Ast, nid: int, name: str): bool:
+    if nid == 0:
+        ret false
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_CALL and n.a != 0 and at.KindOf(a, n.a) == at.AST_IDENTIFIER and
+        str.Equals(at.Get(a, n.a).name, name):
+        ret true
+    end
+    if lo_hr_called(a, n.a, name) or lo_hr_called(a, n.b, name) or lo_hr_called(
+        a, n.c, name
+    ) or lo_hr_called(a, n.d, name):
+        ret true
+    end
+    each c in n.list:
+        if lo_hr_called(a, c, name):
+            ret true
+        end
+    end
+    ret false
+end
+
+func lo_has_hook(a &: at.Ast, body: int): bool:
+    if body == 0:
+        ret false
+    end
+    repeat at.ChildCount(a, body) in i:
+        if at.KindOf(a, at.Child(a, body, i)) == at.AST_LAYOUT_HOOK:
+            ret true
+        end
+    end
+    ret false
+end
+
+// lo_hook_watch builds the lambda of an `on change a, b:` hook that reports
+// its watched values: `(): salamHookSee("" + a + "\x1f" + b) end`, with the
+// names substituted for this instance.
+func lo_hook_watch(a &: at.Ast, hid: int, fr &: LoFrame): int:
+    h := at.Get(a, hid)
+    mut key := mk_str(a, "", hid)
+    repeat h.list.Len() in i:
+        w := h.list.Get(i)
+        if i > 0:
+            key = lo_hook_plus(a, key, mk_str(a, "\x1f", w))
+        end
+        key = lo_hook_plus(a, key, subst_value(a, w, fr))
+    end
+    call := at.NewNode(a, at.AST_CALL)
+    copy_span(a, call, hid)
+    mut cn := at.Get(a, call)
+    cn.a = lo_ident(a, "salamHookSee", hid)
+    at.Put(a, call, cn)
+    at.AddChild(a, call, key)
+    st := at.NewNode(a, at.AST_EXPR_STMT)
+    copy_span(a, st, hid)
+    mut sn := at.Get(a, st)
+    sn.a = call
+    at.Put(a, st, sn)
+    blk := at.NewNode(a, at.AST_BLOCK)
+    copy_span(a, blk, hid)
+    at.AddChild(a, blk, st)
+    lam := at.NewNode(a, at.AST_LAMBDA)
+    copy_span(a, lam, hid)
+    mut ln := at.Get(a, lam)
+    ln.a = blk
+    at.Put(a, lam, ln)
+    ret lam
+end
+
+func lo_hook_plus(a &: at.Ast, l: int, r: int): int:
+    n := at.NewNode(a, at.AST_BINARY)
+    copy_span(a, n, l)
+    mut b := at.Get(a, n)
+    b.op = tok.TK_PLUS
+    b.a = l
+    b.b = r
+    at.Put(a, n, b)
+    ret n
+end
+
+// lo_hook_record keeps the hooks of a component instance (index wi) with
+// their bodies substituted for it; HoistEventHandlers turns them into
+// functions that the web runtime calls. A server rendered page has no
+// instance on the client to run them for, so they are left out there.
+func lo_hook_record(ex &: LoExpand, a &: at.Ast, body: int, fr &: LoFrame, wi: int):
+    if g_lo_ssr:
+        ret
+    end
+    repeat at.ChildCount(a, body) in i:
+        hid := at.Child(a, body, i)
+        if at.KindOf(a, hid) != at.AST_LAYOUT_HOOK:
+            continue
+        end
+        h := at.Get(a, hid)
+        if h.a == 0:
+            continue
+        end
+        mut ev := 0
+        if str.Equals(h.name, "unmount"):
+            ev = 1
+        else str.Equals(h.name, "change"):
+            ev = 2
+        end
+        g_lo_hk_wi.Push(wi)
+        g_lo_hk_ev.Push(ev)
+        // A deep copy per instance: HoistEventHandlers rewrites its 'ret'
+        // statements, and substitution keeps the parts it does not change
+        // shared with the component, which layout checks read after that.
+        g_lo_hk_run.Push(at.Clone(a, lo_bub_value(ex, a, subst_value(a, h.a, fr))))
+        g_lo_hk_watch.Push(ev == 2 and h.list.Len() > 0 ? lo_hook_watch(a, hid, fr) : 0)
+    end
+end
+
+func lo_handler_params(a &: at.Ast, comp_def: int, body: int): Vector<str>:
+    mut seen := Vector {} as Vector<str>
+    lo_hr_walk(a, body, seen)
+    mut out := Vector {} as Vector<str>
+    each name in seen:
+        if not comp_has_param(a, comp_def, name) or is_content_word(name):
+            continue
+        end
+        if lo_hr_called(a, body, name):
+            continue
+        end
+        mut declared := false
+        repeat at.ChildCount(a, body) in i:
+            cid := at.Child(a, body, i)
+            if at.KindOf(a, cid) == at.AST_VAR_DECL and str.Equals(at.Get(a, cid).name, name):
+                declared = true
+            end
+        end
+        mut dup := false
+        each o in out:
+            if str.Equals(o, name):
+                dup = true
+            end
+        end
+        if not declared and not dup:
+            out.Push(name)
+        end
+    end
+    seen.Free()
+    ret out
+end
+
+func lo_has_decls(a &: at.Ast, body: int): bool:
+    if body == 0:
+        ret false
+    end
+    repeat at.ChildCount(a, body) in i:
+        if at.KindOf(a, at.Child(a, body, i)) == at.AST_VAR_DECL:
+            ret true
+        end
+    end
+    ret false
+end
+
+func lo_is_state_ref(a &: at.Ast, nid: int): bool:
+    n := at.Get(a, nid)
+    if n.kind == at.AST_IDENTIFIER:
+        ret str.StartsWith(n.name, "__salam_ws_")
+    end
+    ret n.kind == at.AST_INDEX and n.synthetic
+end
+
+func lo_mark_use(a &: at.Ast, ref: int, use_id: int):
+    r := at.Get(a, ref)
+    if r.kind == at.AST_INDEX:
+        if lo_is_state_ref(a, r.a):
+            copy_span(a, ref, use_id)
+            copy_span(a, r.a, use_id)
+        end
+        ret
+    end
+    copy_span(a, ref, use_id)
+    mut n := at.Get(a, ref)
+    n.synthetic = true
+    at.Put(a, ref, n)
+end
+
+func lo_web_state_index(ex &: LoExpand, a &: at.Ast, ci: int, sid: int): int:
+    sd := at.Get(a, sid)
+    mut lit := ""
+    ty := lo_state_type(a, ex.comp_def.Get(ci), sd.a, lit)
+    if ty == 0 and str.Len(lit) == 0:
+        lg.Log(
+            ex.log,
+            lg.PH_DRIVER,
+            lg.LOG_ERROR,
+            co.Format2(
+                i18.Tr(
+                    "component '%s': give the variable '%s' a type, as in 'items := Vector {} as Vector<str>'"
+                ),
+                co.ArgStr(ex.comp_name.Get(ci)),
+                co.ArgStr(sd.name)
+            )
+        )
+        ex.errors++
+        lit = "int"
+    end
+    g_lo_ws_inst.Push(g_lo_wi_mark.Len() - 1)
+    g_lo_ws_type.Push(ty)
+    g_lo_ws_lit.Push(lit)
+    ret g_lo_ws_inst.Len() - 1
+end
+
+func lo_ident(a &: at.Ast, name: str, from: int): int:
+    id := at.NewNode(a, at.AST_IDENTIFIER)
+    copy_span(a, id, from)
+    at.SetName(a, id, name)
+    ret id
+end
+
+func lo_state_ref(a &: at.Ast, gi: int, ci: int, from: int): int:
+    ix := at.NewNode(a, at.AST_INDEX)
+    copy_span(a, ix, from)
+    mut n := at.Get(a, ix)
+    n.a = lo_ident(a, "__salam_st_" + co.U64Toa(gi as u64), from)
+    n.b = lo_ident(a, "__salam_k_" + co.U64Toa(ci as u64), from)
+    n.synthetic = true
+    at.Put(a, ix, n)
+    ret ix
+end
+
+func lo_state_type(a &: at.Ast, comp_def: int, init: int, lit &: str): int:
+    lit = ""
+    if init == 0:
+        ret 0
+    end
+    v := at.Get(a, init)
+    if v.kind == at.AST_LITERAL:
+        if v.value_kind == tok.TV_INT:
+            lit = "int"
+        else v.value_kind == tok.TV_FLOAT:
+            lit = "f64"
+        else v.value_kind == tok.TV_STRING:
+            lit = "str"
+        else v.value_kind == tok.TV_BOOL:
+            lit = "bool"
+        end
+        ret 0
+    end
+    if v.kind == at.AST_UNARY and v.a != 0 and at.KindOf(a, v.a) == at.AST_LITERAL:
+        ret lo_state_type(a, comp_def, v.a, lit)
+    end
+    if v.kind == at.AST_CAST and v.ty != 0:
+        ret v.ty
+    end
+    if v.kind == at.AST_IDENTIFIER:
+        ret comp_param_type(a, comp_def, v.name)
+    end
+    ret li_server_type(a, init)
+end
+
+func lo_memo_type(a &: at.Ast, nid: int, fr &: LoFrame, ci: int, reads &: int): str:
+    if nid == 0:
+        ret ""
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_LITERAL:
+        if n.value_kind == tok.TV_INT:
+            ret "int"
+        end
+        if n.value_kind == tok.TV_FLOAT:
+            ret "f64"
+        end
+        if n.value_kind == tok.TV_BOOL:
+            ret "bool"
+        end
+        if n.value_kind == tok.TV_STRING and str.IndexOf(n.value_str, "{") < 0:
+            ret "str"
+        end
+        ret ""
+    end
+    if n.kind == at.AST_IDENTIFIER:
+        mut found := false
+        bound := frame_lookup(fr, n.name, found)
+        if not found or bound == 0:
+            ret ""
+        end
+        b := at.Get(a, bound)
+        if b.kind != at.AST_INDEX or not b.synthetic or b.a == 0 or b.b == 0:
+            ret ""
+        end
+        ia := at.Get(a, b.a)
+        ib := at.Get(a, b.b)
+        if not str.Equals(
+            ib.name, "__salam_k_" + co.U64Toa(ci as u64)
+        ) or not str.StartsWith(ia.name, "__salam_st_"):
+            ret ""
+        end
+        gi := str.Substr(ia.name, 11, str.Len(ia.name) - 11).ToInt()
+        if gi < 0 or gi >= g_lo_st_kind.Len() or gi >= g_lo_st_lit.Len():
+            ret ""
+        end
+        k := g_lo_st_kind.Get(gi)
+        if k != LI_STATE and k != LI_MEMO:
+            ret ""
+        end
+        reads++
+        ret g_lo_st_lit.Get(gi)
+    end
+    if n.kind == at.AST_UNARY:
+        t := lo_memo_type(a, n.a, fr, ci, reads)
+        if str.Len(t) == 0:
+            ret ""
+        end
+        if n.op == tok.TK_NOT:
+            ret "bool"
+        end
+        ret t
+    end
+    if n.kind == at.AST_BINARY:
+        l := lo_memo_type(a, n.a, fr, ci, reads)
+        r := lo_memo_type(a, n.b, fr, ci, reads)
+        if str.Len(l) == 0 or str.Len(r) == 0:
+            ret ""
+        end
+        if n.op >= tok.TK_EQ and n.op <= tok.TK_OR:
+            ret "bool"
+        end
+        if str.Equals(l, "str") or str.Equals(r, "str"):
+            ret "str"
+        end
+        if str.Equals(l, "f64") or str.Equals(r, "f64"):
+            ret "f64"
+        end
+        ret l
+    end
+    ret ""
+end
+
+func lo_memo_ok(a &: at.Ast, vid: int, fr &: LoFrame, ci: int): bool:
+    mut reads := 0
+    t := lo_memo_type(a, vid, fr, ci, reads)
+    if str.Len(t) == 0 or reads == 0:
+        ret false
+    end
+    g_lo_memo_lit = t
+    ret true
+end
+
+func lo_state_index(ex &: LoExpand, a &: at.Ast, ci: int, j: int, sid: int, kind: int): int:
+    mut seen := 0
+    repeat g_lo_st_comp.Len() in i:
+        if g_lo_st_comp.Get(i) == ci:
+            if seen == j:
+                ret i
+            end
+            seen++
+        end
+    end
+    sd := at.Get(a, sid)
+    mut lit := ""
+    mut ty := 0
+    if kind == LI_MEMO:
+        lit = g_lo_memo_lit
+    else:
+        ty = lo_state_type(a, ex.comp_def.Get(ci), sd.a, lit)
+    end
+    if ty == 0 and str.Len(lit) == 0:
+        lg.Log(
+            ex.log,
+            lg.PH_DRIVER,
+            lg.LOG_ERROR,
+            co.Format2(
+                i18.Tr(
+                    "component '%s': give the variable '%s' a type, as in 'items := Vector {} as Vector<str>'"
+                ),
+                co.ArgStr(ex.comp_name.Get(ci)),
+                co.ArgStr(sd.name)
+            )
+        )
+        ex.errors++
+        lit = "int"
+    end
+    g_lo_st_comp.Push(ci)
+    g_lo_st_kind.Push(kind)
+    g_lo_st_name.Push(sd.name)
+    g_lo_st_type.Push(ty)
+    g_lo_st_lit.Push(lit)
+    ret g_lo_st_comp.Len() - 1
 end
 
 func expand_item(
     ex &: LoExpand, a &: at.Ast, out &: Vector<int>, iid: int, fr &: LoFrame, dir: str, depth: int
 ):
     item := at.Get(a, iid)
+    if item.kind == at.AST_LAYOUT_HOOK:
+        if not fr.present or fr.page:
+            lg.Log(
+                ex.log,
+                lg.PH_DRIVER,
+                lg.LOG_ERROR,
+                i18.Tr(
+                    "E294: a hook ('on mount:', 'on unmount:', 'on change ...:') belongs to a component; write it directly in a component's body"
+                )
+            )
+            ex.errors++
+        end
+        ret
+    end
     if item.kind == at.AST_LAYOUT_ATTR:
         if is_include_attr(item.name):
             vid := subst_value(a, item.a, fr)
@@ -687,20 +2621,27 @@ func expand_item(
             if l < 0:
                 l = load_include(ex, a, path)
             end
-            if l >= 0 and ex.loaded_prog.get(l) != 0:
-                lprog := ex.loaded_prog.get(l)
+            if l >= 0 and ex.loaded_prog.Get(l) != 0:
+                lprog := ex.loaded_prog.Get(l)
                 lb := find_layout_block(a, lprog)
                 if lb != 0:
                     mut none := LoFrame {}
+                    saved_prog := ex.cur_prog
+                    saved_file := ex.cur_file
+                    ex.cur_prog = lprog
+                    ex.cur_file = path
                     expand_items(
-                        ex, a, out, lb, none, ex.loaded_dir.get(l), depth + 1
+                        ex, a, out, lb, none, ex.loaded_dir.Get(l), depth + 1
                     )
-                    none.names.free()
-                    none.vals.free()
-                    none.content.free()
+                    ex.cur_prog = saved_prog
+                    ex.cur_file = saved_file
+                    frame_free(none)
                 else not has_component_def(a, lprog):
                     lg.Log(
-                        ex.log, lg.PH_DRIVER, lg.LOG_WARN, co.Format1(
+                        ex.log,
+                        lg.PH_DRIVER,
+                        lg.LOG_WARN,
+                        co.Format1(
                             i18.Tr("included file '%s' has no layout block"), co.ArgStr(path)
                         )
                     )
@@ -709,37 +2650,104 @@ func expand_item(
             ret
         end
 
+        if lo_bub_is_handler(item.name):
+            if not lo_bub_is_page_attr(iid):
+                lg.Log(
+                    ex.log,
+                    lg.PH_DRIVER,
+                    lg.LOG_ERROR,
+                    co.Format1(
+                        i18.Tr(
+                            "'%s' handles an event that a component sends; write it where the component is used, or at the top of the page block"
+                        ),
+                        co.ArgStr(item.name)
+                    )
+                )
+                ex.errors++
+            end
+            ret
+        end
         attr := at.Clone(a, iid)
-        sub := subst_value(a, item.a, fr)
+        sub := lo_bub_value(ex, a, subst_value(a, item.a, fr))
         mut an := at.Get(a, attr)
         an.a = sub
         at.Put(a, attr, an)
-        out.push(attr)
+        out.Push(attr)
         ret
     end
     if item.kind == at.AST_LAYOUT_ELEMENT:
-        ci := find_comp(ex, item.name)
+        ci := find_comp_from(ex, item.name, ex.cur_prog)
         if ci >= 0:
+            if not ex.comp_pub.Get(ci) and ex.comp_prog.Get(ci) != ex.cur_prog:
+                report_private_component(ex, a, iid, ci)
+                ret
+            end
             expand_component(ex, a, out, iid, ci, fr, dir, depth)
             ret
         end
 
-        if fr.present and is_content_word(item.name):
-            if fr.content.len() > 0:
-                repeat fr.content.len() in i:
-                    out.push(fr.content.get(i))
+        if fr.present and not fr.page and is_slot_placeholder_name(item.name):
+            sname := slot_attr_name(a, iid)
+            if lo_place_again(ex, a, out, iid, fr, is_default_slot_name(sname) ? "" : sname):
+                ret
+            end
+            if is_default_slot_name(sname):
+                // Default slot precedence: explicit default slot provider/content first,
+                // otherwise fallback to unnamed/default-routed children collected in content.
+                mut tmpd := Vector {} as Vector<int>
+                if frame_slot_items(
+                    fr, "", tmpd
+                ) or frame_slot_items(
+                    fr, "default", tmpd
+                ) or frame_slot_items(fr, "content", tmpd) or frame_slot_items(
+                    fr, "children", tmpd
+                ) or frame_slot_items(fr, "محتوا", tmpd):
+                    repeat tmpd.Len() in ti:
+                        out.Push(lo_slot_copy(a, tmpd.Get(ti)))
+                    end
+                    tmpd.Free()
+                    ret
+                end
+                tmpd.Free()
+                if fr.content.Len() > 0:
+                    repeat fr.content.Len() in i:
+                        out.Push(lo_slot_copy(a, fr.content.Get(i)))
+                    end
+                    ret
                 end
             else:
-                expand_items(ex, a, out, iid, fr, dir, depth)
+                mut named := Vector {} as Vector<int>
+                if frame_slot_items(fr, sname, named):
+                    repeat named.Len() in ni:
+                        out.Push(lo_slot_copy(a, named.Get(ni)))
+                    end
+                    named.Free()
+                    ret
+                end
+                named.Free()
+                // Named slot not provided: render fallback content of the placeholder, if any.
             end
+            // Fallback/default placeholder content: expand children but do not emit routing attrs.
+            // Slot/scoped-slot contract (source-level): named/default routing and fallback content are expanded structurally, but scoped slot
+            // parameter bindings exposed via extra attrs on slot placeholders/providers are metadata-only today (warned in semantics, not forwarded).
+            // TODO(toolchain/runtime): define and implement scoped slot parameter binding/forwarding, payload typing, and target/runtime invocation semantics
+            //   (web/native parity), including fallback precedence when bindings are present.
+            mut fb := Vector {} as Vector<int>
+            expand_items(ex, a, fb, iid, fr, dir, depth)
+            repeat fb.Len() in fi:
+                if not lo_is_placeholder_meta(a, fb.Get(fi)):
+                    out.Push(fb.Get(fi))
+                end
+            end
+            fb.Free()
             ret
         end
 
         el := at.NewNode(a, at.AST_LAYOUT_ELEMENT)
         copy_span(a, el, iid)
         at.SetName(a, el, item.name)
-        repeat at.Aliases(a, item.ext).len() in i2:
-            at.AddAlias(a, el, at.Aliases(a, item.ext).get(i2))
+        repeat at.Aliases(a, item.ext).Len() in i2:
+            at.AddAlias(a, el, at.Aliases(a, item.ext).Get(i2))
         end
         mut kids := Vector {} as Vector<int>
         expand_items(ex, a, kids, iid, fr, dir, depth)
@@ -747,12 +2755,35 @@ func expand_item(
         mut old := en.list
         en.list = kids
         at.Put(a, el, en)
-        old.free()
-        out.push(el)
+        old.Free()
+        out.Push(el)
         ret
     end
     if item.kind == at.AST_IF:
-        out.push(expand_if(ex, a, iid, fr, dir, depth))
+        if lo_is_rec(a, iid):
+            out.Push(iid)
+            ret
+        end
+        ex.cond_depth++
+        out.Push(expand_if(ex, a, iid, fr, dir, depth))
+        ex.cond_depth--
+        ret
+    end
+    if item.kind == at.AST_VAR_DECL:
+        if not li_known(iid):
+            lg.Log(
+                ex.log,
+                lg.PH_DRIVER,
+                lg.LOG_ERROR,
+                co.Format1(
+                    i18.Tr(
+                        "'%s' is declared inside an element, 'if' or 'each'; declare it at the top of the component or the page block"
+                    ),
+                    co.ArgStr(item.name)
+                )
+            )
+            ex.errors++
+        end
         ret
     end
     if item.kind == at.AST_EACH:
@@ -762,25 +2793,56 @@ func expand_item(
         cn.name = item.name
         cn.c = item.c
         cn.a = subst_value(a, item.a, fr)
+        mark := fr.shadow.Len()
+        if str.Len(item.name) > 0:
+            fr.shadow.Push(item.name)
+        end
+        if item.c != 0 and at.KindOf(a, item.c) == at.AST_IDENTIFIER:
+            fr.shadow.Push(at.Get(a, item.c).name)
+        end
+        g_lo_each_depth++
+        ex.cond_depth++
+        dropped := ex.dropped
         cn.b = expand_container(ex, a, item.b, fr, dir, depth)
+        ex.cond_depth--
+        g_lo_each_depth--
+        if ex.dropped > dropped:
+            cn.value_int = lo_lost_binds(a, item) as u64
+        end
+        until fr.shadow.Len() > mark:
+            _sh := fr.shadow.Pop()
+        end
         at.Put(a, cp, cn)
-        out.push(cp)
+        out.Push(cp)
         ret
     end
 
-    out.push(iid)
+    out.Push(iid)
+end
+
+func lo_lost_binds(a &: at.Ast, loop: at.Node): int:
+    mut lost := 0
+    if lo_rt_uses(a, loop.b, loop.name):
+        lost = 1
+    end
+    if loop.c != 0 and lo_rt_uses(a, loop.b, at.Get(a, loop.c).name):
+        lost += 2
+    end
+    ret lost
 end
 
 func expand_container(ex &: LoExpand, a &: at.Ast, cid: int, fr &: LoFrame, dir: str, depth: int): int:
     blk := at.NewNode(a, at.AST_BLOCK)
     copy_span(a, blk, cid)
     mut kids := Vector {} as Vector<int>
+    dropped := ex.dropped
     expand_items(ex, a, kids, cid, fr, dir, depth)
     mut bn := at.Get(a, blk)
     mut old := bn.list
+    bn.synthetic = kids.Len() == 0 and ex.dropped > dropped
     bn.list = kids
     at.Put(a, blk, bn)
-    old.free()
+    old.Free()
     ret blk
 end
 
@@ -802,21 +2864,322 @@ func expand_if(ex &: LoExpand, a &: at.Ast, iid: int, fr &: LoFrame, dir: str, d
     cn.a = cond
     cn.b = then_b
     cn.c = else_b
+    cn.value_bool = cond != item.a
     at.Put(a, cp, cn)
     ret cp
 end
 
-func expand_items(
-    ex &: LoExpand, a &: at.Ast, out &: Vector<int>, container: int, fr &: LoFrame, dir: str, depth: int
+func is_bind_attr(n: str): bool:
+    ret str.Equals(n, "bind") or str.Equals(n, "پیوند")
+end
+
+func lo_bind_borrows(a &: at.Ast, parent: at.Node, slot: int): bool:
+    if parent.kind == at.AST_BINARY:
+        ret (slot == 1 or slot == 2) and
+            (parent.op == tok.TK_PLUS or parent.op == tok.TK_EQ or parent.op == tok.TK_NE)
+    end
+    if parent.kind == at.AST_ASSIGN:
+        ret slot == 1 and parent.op == tok.TK_ASSIGN
+    end
+    if parent.kind == at.AST_MEMBER:
+        ret slot == 1 and (str.Equals(parent.name, "Len") or str.Equals(parent.name, "طول"))
+    end
+    if parent.kind == at.AST_LAYOUT_ATTR:
+        ret slot == 1 and is_bind_attr(parent.name)
+    end
+    if parent.kind == at.AST_CALL and slot == 0 and parent.a != 0:
+        callee := at.Get(a, parent.a)
+        ret callee.kind == at.AST_IDENTIFIER and (str.Equals(callee.name, "print") or str.Equals(
+            callee.name, "println"
+        ) or str.Equals(
+            callee.name, "printerr"
+        ) or str.Equals(
+            callee.name, "printerrln"
+        ))
+    end
+    ret false
+end
+
+func lo_bind_name_index(names: Vector<str>, name: str): int:
+    repeat names.Len() in i:
+        if str.Equals(names.Get(i), name):
+            ret i
+        end
+    end
+    ret -1
+end
+
+func lo_bind_scan(ex &: LoExpand, a &: at.Ast, program: int):
+    mut names := Vector {} as Vector<str>
+    defer names.Free()
+    repeat at.ChildCount(a, program) in i:
+        item := at.Get(a, at.Child(a, program, i))
+        if item.kind == at.AST_IMPORT and not item.is_extern and item.value_kind == tok.TV_STRING:
+            ret
+        end
+        if item.kind == at.AST_VAR_DECL and item.is_mut and not item.is_pub:
+            names.Push(item.name)
+        end
+    end
+    if names.Len() == 0:
+        ret
+    end
+    total := at.Count(a)
+    mut decls := Vector {} as Vector<int>
+    defer decls.Free()
+    mut bad := Vector {} as Vector<bool>
+    defer bad.Free()
+    repeat names.Len():
+        decls.Push(0)
+        bad.Push(false)
+    end
+    mut seen := Vector {} as Vector<bool>
+    defer seen.Free()
+    repeat total:
+        seen.Push(false)
+    end
+    repeat total in id:
+        n := at.Get(a, id)
+        if n.kind == at.AST_LAYOUT_ATTR and is_include_attr(n.name):
+            ret
+        end
+        if n.kind == at.AST_VAR_DECL or n.kind == at.AST_PARAM:
+            d := lo_bind_name_index(names, n.name)
+            if d >= 0:
+                decls.Set(d, decls.Get(d) + 1)
+            end
+        end
+        mut kids := Vector {} as Vector<int>
+        kids.Push(n.a)
+        kids.Push(n.b)
+        kids.Push(n.c)
+        kids.Push(n.d)
+        each item in n.list:
+            kids.Push(item)
+        end
+        each k, kid in kids:
+            if kid <= 0 or kid >= total or at.KindOf(a, kid) != at.AST_IDENTIFIER:
+                continue
+            end
+            x := lo_bind_name_index(names, at.Get(a, kid).name)
+            if x < 0:
+                continue
+            end
+            seen.Set(kid, true)
+            slot := k < 4 ? k + 1 : 0
+            if not lo_bind_borrows(a, n, slot):
+                bad.Set(x, true)
+            end
+        end
+        kids.Free()
+    end
+    repeat total in rid:
+        if at.KindOf(a, rid) == at.AST_IDENTIFIER and not seen.Get(rid):
+            u := lo_bind_name_index(names, at.Get(a, rid).name)
+            if u >= 0:
+                bad.Set(u, true)
+            end
+        end
+    end
+    repeat names.Len() in j:
+        if decls.Get(j) == 1 and not bad.Get(j):
+            ex.private_binds.Push(names.Get(j))
+        end
+    end
+end
+
+func lo_bind_str_ref(a &: at.Ast, nid: int, text: str): int:
+    id := at.NewNode(a, at.AST_IDENTIFIER)
+    copy_span(a, id, nid)
+    at.SetName(a, id, text)
+    ret id
+end
+
+func lo_bind_lambda(
+    a &: at.Ast, from: int, target: int, fa: bool, checkbox: bool, pname: str
+): int:
+    lam := at.NewNode(a, at.AST_LAMBDA)
+    copy_span(a, lam, from)
+    mut rhs := 0
+    if checkbox:
+        rhs = at.NewNode(a, at.AST_UNARY)
+        copy_span(a, rhs, from)
+        at.SetOp(a, rhs, tok.TK_NOT)
+        mut un := at.Get(a, rhs)
+        un.a = at.Clone(a, target)
+        at.Put(a, rhs, un)
+    else:
+        param := at.NewNode(a, at.AST_PARAM)
+        copy_span(a, param, from)
+        at.SetName(a, param, pname)
+        ty := at.NewNode(a, at.AST_TYPE)
+        copy_span(a, ty, from)
+        at.SetName(a, ty, fa ? "رشته" : "str")
+        at.SetTypeNode(a, param, ty)
+        at.AddChild(a, lam, param)
+        rhs = lo_bind_str_ref(a, from, pname)
+    end
+    asg := at.NewNode(a, at.AST_ASSIGN)
+    copy_span(a, asg, from)
+    at.SetOp(a, asg, tok.TK_ASSIGN)
+    mut an := at.Get(a, asg)
+    an.a = at.Clone(a, target)
+    an.b = rhs
+    at.Put(a, asg, an)
+    blk := at.NewNode(a, at.AST_BLOCK)
+    copy_span(a, blk, from)
+    at.AddChild(a, blk, asg)
+    mut lm := at.Get(a, lam)
+    lm.a = blk
+    at.Put(a, lam, lm)
+    ret lam
+end
+
+func lo_bind_type(raw: str): str:
+    mapped := sm.LayoutDynValue("input_type", raw)
+    ret str.Len(mapped) > 0 ? mapped : raw
+end
+
+func lo_bind_expand(
+    ex &: LoExpand,
+    a &: at.Ast,
+    out &: Vector<int>,
+    iid: int,
+    container: int,
+    fr &: LoFrame,
+    dir: str,
+    depth: int
 ):
+    item := at.Get(a, iid)
+    fa := str.Equals(item.name, "پیوند") or ex.pack == lp.LP_FA
+    el := at.Get(a, container)
+    is_input := str.Equals(el.name, "input") or str.Equals(el.name, "ورودی")
+    mut kind := ""
+    repeat at.ChildCount(a, container) in k:
+        c := at.Get(a, at.Child(a, container, k))
+        if c.kind == at.AST_LAYOUT_ATTR and (str.Equals(
+            c.name, "type"
+        ) or str.Equals(c.name, "نوع")) and c.a != 0:
+            v := at.Get(a, subst_value(a, c.a, fr))
+            if v.kind == at.AST_LITERAL and v.value_kind == tok.TV_STRING:
+                kind = lo_bind_type(v.value_str)
+            else v.kind == at.AST_IDENTIFIER:
+                kind = lo_bind_type(v.name)
+            end
+        end
+    end
+    target := item.a
+    tk := target == 0 ? 0 : at.KindOf(a, target)
+    area := is_input and str.Equals(kind, "textarea")
+    textual := str.Len(kind) == 0 or str.Equals(kind, "text") or str.Equals(
+        kind, "password"
+    ) or str.Equals(kind, "email") or str.Equals(
+        kind, "search"
+    ) or str.Equals(kind, "url") or str.Equals(kind, "tel")
+    checkbox := str.Equals(kind, "checkbox")
+    if el.kind != at.AST_LAYOUT_ELEMENT:
+        lg.Log(
+            ex.log,
+            lg.PH_DRIVER,
+            lg.LOG_ERROR,
+            i18.Tr(
+                "'bind' cannot be used inside 'if' or 'each': put it directly on the input, or write 'value = x' and an 'input' handler inside the branch"
+            )
+        )
+        ex.errors++
+        ret
+    end
+    if is_input and (str.Equals(kind, "number") or str.Equals(kind, "range")):
+        lg.Log(
+            ex.log,
+            lg.PH_DRIVER,
+            lg.LOG_ERROR,
+            i18.Tr(
+                "'bind' does not work on a number input because it gives text; write 'value = n' and 'input = (v: str): n = v.ToInt() end' instead"
+            )
+        )
+        ex.errors++
+        ret
+    end
+    if not area and (not is_input or not (textual or checkbox)):
+        lg.Log(
+            ex.log,
+            lg.PH_DRIVER,
+            lg.LOG_ERROR,
+            i18.Tr(
+                "'bind' works on a text field, a text area or a checkbox (an input with no type, text, password, email, search, url, tel or checkbox)"
+            )
+        )
+        ex.errors++
+        ret
+    end
+    if tk != at.AST_IDENTIFIER and tk != at.AST_MEMBER and tk != at.AST_INDEX:
+        lg.Log(
+            ex.log,
+            lg.PH_DRIVER,
+            lg.LOG_ERROR,
+            i18.Tr("'bind' needs a variable, a field or a vector element")
+        )
+        ex.errors++
+        ret
+    end
+    vattr := at.Clone(a, iid)
+    mut vn := at.Get(a, vattr)
+    vn.name = checkbox ? (fa ? "تیک خورده" : "checked") : (area ? (fa ? "محتوا" : "content") : (fa ? "مقدار" : "value"))
+    vn.a = at.Clone(a, target)
+    at.Put(a, vattr, vn)
+    expand_item(ex, a, out, vattr, fr, dir, depth)
+    hattr := at.Clone(a, iid)
+    mut hn := at.Get(a, hattr)
+    hn.name = checkbox ? (fa ? "تغییر" : "change") : (fa ? "ورودی" : "input")
+    mut pname := K_LO_BIND_PARAM
+    if tk == at.AST_IDENTIFIER:
+        tname := at.Get(a, target).name
+        each owned in ex.private_binds:
+            if str.Equals(owned, tname):
+                pname = K_LO_BIND_PRIVATE
+            end
+        end
+    end
+    hn.a = lo_bind_lambda(a, iid, target, fa, checkbox, pname)
+    at.Put(a, hattr, hn)
+    expand_item(ex, a, out, hattr, fr, dir, depth)
+end
+
+func expand_items(
+    ex &: LoExpand,
+    a &: at.Ast,
+    out &: Vector<int>,
+    container: int,
+    fr &: LoFrame,
+    dir: str,
+    depth: int
+):
+    if ex.too_deep:
+        ret
+    end
     if depth > K_LO_MAX_DEPTH:
         lg.Log(
             ex.log, lg.PH_DRIVER, lg.LOG_ERROR, i18.Tr("layout include/component nesting too deep")
         )
         ex.errors++
+        ex.too_deep = true
         ret
     end
     repeat at.ChildCount(a, container) in i:
-        expand_item(ex, a, out, at.Child(a, container, i), fr, dir, depth)
+        cid := at.Child(a, container, i)
+        ci := at.Get(a, cid)
+        if ci.kind == at.AST_LAYOUT_ATTR and is_bind_attr(ci.name) and ci.a != 0:
+            lo_bind_expand(ex, a, out, cid, container, fr, dir, depth)
+            continue
+        end
+        first_out := out.Len()
+        expand_item(ex, a, out, cid, fr, dir, depth)
+        if ci.kind == at.AST_LAYOUT_ELEMENT and is_slot_placeholder_name(ci.name):
+            lo_row_key_slot(a, out, first_out, cid, fr)
+            if fr.present and not fr.page and out.Len() == first_out:
+                ex.dropped++
+            end
+        end
     end
 end

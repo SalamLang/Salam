@@ -1,12 +1,11 @@
 /*
- * Salam Programming Language (2024-2026)
+ * Salam Programming Language (2018-2026)
  *
  *   +-------------------+
  *   |     S A L A M     |
  *   +-------------------+
  *
  * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
- * Born from a decade of language design experience (since 2018)
  *
  * Repository: https://github.com/SalamLang/Salam
  *
@@ -25,8 +24,12 @@ import net.internal.rawsock
 import sync
 import time
 import tls
+import net.http2
+
+const MAX_HTTP_REPLY := 1048576
 
 mut _pool_mu := sync.NewMutex()
+mut _h2_only := HashMap {} as HashMap<str, bool>
 mut _pool_items := Vector {} as Vector<PoolItem>
 mut _pool_reused := 0 as i64
 
@@ -134,18 +137,18 @@ func _pool_take(key: str): Io:
     mut got := Io {}
     _l := sync.Lock(_pool_mu)
     now := sync.NowMs()
-    total := _pool_items.len()
+    total := _pool_items.Len()
     repeat total in k:
         i := total - 1 - k
-        it := _pool_items.get(i)
+        it := _pool_items.Get(i)
         if now - it.at_ms > 30000:
             mut dead := it.io
             _io_close(dead)
-            _gone := _pool_items.remove_at(i)
+            _gone := _pool_items.RemoveAt(i)
         else it.key == key and not got.ok:
             got = it.io
-            _gone := _pool_items.remove_at(i)
-            _pool_reused += 1 as i64
+            _gone := _pool_items.RemoveAt(i)
+            _pool_reused++
         end
     end
     _u := sync.Unlock(_pool_mu)
@@ -154,12 +157,12 @@ end
 
 func _pool_put(key: str, io: Io):
     _l := sync.Lock(_pool_mu)
-    if _pool_items.len() >= 8:
-        mut old := _pool_items.get(0).io
+    if _pool_items.Len() >= 8:
+        mut old := _pool_items.Get(0).io
         _io_close(old)
-        _gone2 := _pool_items.remove_at(0)
+        _gone2 := _pool_items.RemoveAt(0)
     end
-    _pool_items.push(PoolItem { key = key, io = io, at_ms = sync.NowMs() })
+    _pool_items.Push(PoolItem { key = key, io = io, at_ms = sync.NowMs() })
     _u := sync.Unlock(_pool_mu)
 end
 
@@ -172,7 +175,7 @@ func _io_close(io &: Io):
 end
 
 func _find_bytes(b: compress.ByteBuf, pat: str, from: int): int:
-    pl := pat.len()
+    pl := pat.Len()
     mut i := from
     until i + pl <= b.len:
         mut m := true
@@ -187,7 +190,7 @@ func _find_bytes(b: compress.ByteBuf, pat: str, from: int): int:
         end
         i++
     end
-    ret 0 - 1
+    ret -1
 end
 
 func _slice_str(b: compress.ByteBuf, off: int, n: int): str:
@@ -200,30 +203,46 @@ func _slice_str(b: compress.ByteBuf, off: int, n: int): str:
 end
 
 func _header_value(head: str, name: str): str:
-    lower := head.lower()
-    idx := lower.find("\r\n" + name + ":")
+    lower := head.Lower()
+    idx := lower.Find("\r\n" + name + ":")
     if idx < 0:
         ret ""
     end
-    start := idx + 2 + name.len() + 1
-    rest := head.substr(start, head.len() - start)
-    mut e := rest.find("\r\n")
+    start := idx + 2 + name.Len() + 1
+    rest := head.Substr(start, head.Len() - start)
+    mut e := rest.Find("\r\n")
     if e < 0:
-        e = rest.len()
+        e = rest.Len()
     end
-    ret str.Trim(rest.substr(0, e))
+    ret str.Trim(rest.Substr(0, e))
 end
 
 func _hex_num(s: str): int:
     mut v := 0
-    repeat s.len() in i:
+    repeat s.Len() in i:
         h := _hexval((s as u8*)[i] as int)
         if h < 0:
             break
         end
         v = v * 16 + h
+        if v > 16777216:
+            ret -1
+        end
     end
     ret v
+end
+
+func _all_digits(s: str): bool:
+    if s.Len() == 0 or s.Len() > 8:
+        ret false
+    end
+    repeat s.Len() in i:
+        c := (s as u8*)[i] as int
+        if c < 48 or c > 57:
+            ret false
+        end
+    end
+    ret true
 end
 
 func _dechunk(raw: compress.ByteBuf, start: int, out &: compress.ByteBuf): bool:
@@ -235,10 +254,13 @@ func _dechunk(raw: compress.ByteBuf, start: int, out &: compress.ByteBuf): bool:
         end
         size := _hex_num(_slice_str(raw, pos, eol - pos))
         pos = eol + 2
+        if size < 0:
+            ret false
+        end
         if size == 0:
             ret true
         end
-        if pos + size > raw.len:
+        if size > raw.len - pos:
             ret false
         end
         compress.BufPushBytes(out, ((raw.data as i64) + (pos as i64)) as void*, size)
@@ -253,11 +275,14 @@ func _http_done(raw: compress.ByteBuf): bool:
     end
     head := _slice_str(raw, 0, hend)
     cl := _header_value(head, "content-length")
-    if cl.len() > 0:
-        ret raw.len >= hend + 4 + cl.to_int()
+    if cl.Len() > 0:
+        if not _all_digits(cl):
+            ret true
+        end
+        ret raw.len >= hend + 4 + cl.ToInt()
     end
-    te := _header_value(head, "transfer-encoding").lower()
-    if te.find("chunked") >= 0:
+    te := _header_value(head, "transfer-encoding").Lower()
+    if te.Find("chunked") >= 0:
         ret raw.len >= hend + 9 and _find_bytes(raw, "0\r\n\r\n", raw.len - 5) >= 0
     end
     ret false
@@ -276,6 +301,9 @@ func _read_http_body(io &: Io, body &: compress.ByteBuf, keep &: bool): str:
             break
         end
         compress.BufPushBytes(raw, buf, n)
+        if raw.len > MAX_HTTP_REPLY:
+            ret "response too large"
+        end
         if _http_done(raw):
             break
         end
@@ -285,31 +313,35 @@ func _read_http_body(io &: Io, body &: compress.ByteBuf, keep &: bool): str:
         ret "no http response"
     end
     head := _slice_str(raw, 0, hend)
-    sp := head.find(" ")
+    sp := head.Find(" ")
     if sp < 0:
         ret "bad status line"
     end
-    status := head.substr(sp + 1, 3)
+    status := head.Substr(sp + 1, 3)
     if status != "200":
         ret "http " + status
     end
-    te := _header_value(head, "transfer-encoding").lower()
-    conn := _header_value(head, "connection").lower()
+    te := _header_value(head, "transfer-encoding").Lower()
+    conn := _header_value(head, "connection").Lower()
     start := hend + 4
-    if te.find("chunked") >= 0:
+    if te.Find("chunked") >= 0:
         if not _dechunk(raw, start, body):
             ret "bad chunked body"
         end
-        keep = conn.find("close") < 0 and head.starts_with("HTTP/1.1")
+        keep = conn.Find("close") < 0 and head.StartsWith("HTTP/1.1")
         ret ""
     end
     cl := _header_value(head, "content-length")
+    if cl.Len() > 0 and not _all_digits(cl):
+        ret "bad content-length"
+    end
     mut take := raw.len - start
-    if cl.len() > 0 and cl.to_int() < take:
-        take = cl.to_int()
+    if cl.Len() > 0 and cl.ToInt() < take:
+        take = cl.ToInt()
     end
     compress.BufPushBytes(body, ((raw.data as i64) + (start as i64)) as void*, take)
-    keep = cl.len() > 0 and raw.len == start + take and conn.find("close") < 0 and head.starts_with("HTTP/1.1")
+    keep = cl.Len() > 0 and raw.len == start + take and conn.Find("close") < 0 and
+        head.StartsWith("HTTP/1.1")
     ret ""
 end
 
@@ -328,7 +360,7 @@ func _random_id(): int:
     ret ((buf as u8*)[0] as int) * 256 + ((buf as u8*)[1] as int)
 end
 
-func _check_response(raw: compress.ByteBuf, want_id: int, check_id: bool): str:
+func _check_response(raw: compress.ByteBuf, wire: compress.ByteBuf, want_id: int, check_id: bool): str:
     if raw.len < 12:
         ret "short dns message"
     end
@@ -337,6 +369,9 @@ func _check_response(raw: compress.ByteBuf, want_id: int, check_id: bool): str:
     end
     if check_id and compress.BufGet(raw, 0) * 256 + compress.BufGet(raw, 1) != want_id:
         ret "id mismatch"
+    end
+    if not _same_question(wire.data, wire.len, raw.data, raw.len):
+        ret "question mismatch"
     end
     ret ""
 end
@@ -350,14 +385,20 @@ func _doh_request(srv: Server, wire: compress.ByteBuf): compress.ByteBuf:
     mut full := compress.NewByteBuf()
     if srv.kind == KindDoHGet:
         mut sep := "?"
-        if srv.path.find("?") >= 0:
+        if srv.path.Find("?") >= 0:
             sep = "&"
         end
-        req = "GET " + srv.path + sep + "dns=" + _b64url(wire) + " HTTP/1.1\r\nHost: " + host_header + "\r\nAccept: application/dns-message\r\nUser-Agent: salam-doh\r\nConnection: keep-alive\r\n\r\n"
-        compress.BufPushBytes(full, req as void*, req.len())
+        req = "GET " + srv.path + sep + "dns=" + _b64url(wire) + " HTTP/1.1\r\nHost: " +
+            host_header +
+            "\r\nAccept: application/dns-message\r\nUser-Agent: salam-doh\r\nConnection: keep-alive\r\n\r\n"
+        compress.BufPushBytes(full, req as void*, req.Len())
     else:
-        req = "POST " + srv.path + " HTTP/1.1\r\nHost: " + host_header + "\r\nAccept: application/dns-message\r\nContent-Type: application/dns-message\r\nUser-Agent: salam-doh\r\nConnection: keep-alive\r\nContent-Length: " + str.FromInt(wire.len as i64) + "\r\n\r\n"
-        compress.BufPushBytes(full, req as void*, req.len())
+        req = "POST " + srv.path + " HTTP/1.1\r\nHost: " + host_header +
+            "\r\nAccept: application/dns-message\r\nContent-Type: application/dns-message\r\nUser-Agent: salam-doh\r\nConnection: keep-alive\r\nContent-Length: " +
+            str.FromInt(
+                wire.len as i64
+            ) + "\r\n\r\n"
+        compress.BufPushBytes(full, req as void*, req.Len())
         compress.BufPushBuf(full, wire)
     end
     ret full
@@ -370,8 +411,85 @@ func _doh_exchange(io &: Io, full: compress.ByteBuf, out &: compress.ByteBuf, ke
     ret _read_http_body(io, out, keep)
 end
 
-func _query_doh(srv: Server, addr: str, wire: compress.ByteBuf, timeout_ms: int, out &: compress.ByteBuf): str:
+func _h2_required(key: str): bool:
+    sync.Lock(_pool_mu)
+    r := _h2_only.Has(key)
+    sync.Unlock(_pool_mu)
+    ret r
+end
+
+func _query_doh_h2(
+    srv: Server, addr: str, wire: compress.ByteBuf, timeout_ms: int, out &: compress.ByteBuf
+): str:
+    mut cfg := tls.NewConfig(srv.host)
+    cfg.insecure_skip_verify = srv.insecure
+    cfg.alpn = "h2"
+    sec := tls.Dial(addr, srv.port, cfg)
+    if not tls.ConnOk(sec):
+        mut dead := sec
+        tls.FreeError(dead)
+        tls.Close(dead)
+        ret "connect failed"
+    end
+    if timeout_ms > 0:
+        tcp.SetReadDeadline(tcp.ConnFromFd(tls.Fd(sec)), timeout_ms)
+    end
+    mut c := http2.NewConn(http2.TLSTransport(sec), false)
+    defer http2.CloseConn(c)
+    if not http2.ClientHandshake(c):
+        ret "h2 handshake failed"
+    end
+    if http2.Poll(c) == http2.H2_POLL_ERROR:
+        ret "no h2 settings"
+    end
+    sid := http2.NextStreamId(c)
+    mut hl := http2.HeaderList {}
+    get := srv.kind == KindDoHGet
+    mut path := srv.path
+    if get:
+        mut sep := "?"
+        if path.Find("?") >= 0:
+            sep = "&"
+        end
+        path = path + sep + "dns=" + _b64url(wire)
+        http2.HeadersAdd(hl, ":method", "GET")
+    else:
+        http2.HeadersAdd(hl, ":method", "POST")
+    end
+    http2.HeadersAdd(hl, ":scheme", "https")
+    http2.HeadersAdd(hl, ":authority", srv.host)
+    http2.HeadersAdd(hl, ":path", path)
+    http2.HeadersAdd(hl, "accept", "application/dns-message")
+    http2.HeadersAdd(hl, "user-agent", "salam-doh")
+    if not get:
+        http2.HeadersAdd(hl, "content-type", "application/dns-message")
+        http2.HeadersAdd(hl, "content-length", str.FromInt(wire.len as i64))
+    end
+    if not http2.SendHeaders(c, sid, hl, get):
+        ret "h2 write failed"
+    end
+    if not get and not http2.SendData(c, sid, wire, true):
+        ret "h2 write failed"
+    end
+    if not http2.AwaitStreamEnd(c, sid, 400):
+        ret "h2 read failed"
+    end
+    st := http2.StreamAt(c, sid)
+    status := http2.HeadersGet(st.headers, ":status")
+    if status != "200":
+        ret "http " + status
+    end
+    compress.BufPushBuf(out, st.data)
+    ret ""
+end
+
+func _query_doh(
+    srv: Server, addr: str, wire: compress.ByteBuf, timeout_ms: int, out &: compress.ByteBuf
+): str:
     key := _pool_key(srv, addr)
+    if srv.use_tls and _h2_required(key):
+        ret _query_doh_h2(srv, addr, wire, timeout_ms, out)
+    end
     mut full := _doh_request(srv, wire)
     defer compress.BufFree(full)
     mut io := _pool_take(key)
@@ -386,7 +504,7 @@ func _query_doh(srv: Server, addr: str, wire: compress.ByteBuf, timeout_ms: int,
     end
     mut keep := false
     mut err := _doh_exchange(io, full, out, keep)
-    if err.len() > 0 and reused:
+    if err.Len() > 0 and reused:
         _io_close(io)
         compress.BufReset(out)
         io = _dial(addr, srv.port, srv.use_tls, srv.host, srv.insecure, timeout_ms)
@@ -395,15 +513,24 @@ func _query_doh(srv: Server, addr: str, wire: compress.ByteBuf, timeout_ms: int,
         end
         err = _doh_exchange(io, full, out, keep)
     end
-    if err.len() == 0 and keep:
+    if err.Len() == 0 and keep:
         _pool_put(key, io)
     else:
         _io_close(io)
     end
+    if err == "http 505" and srv.use_tls:
+        compress.BufReset(out)
+        sync.Lock(_pool_mu)
+        _h2_only.Put(key, true)
+        sync.Unlock(_pool_mu)
+        ret _query_doh_h2(srv, addr, wire, timeout_ms, out)
+    end
     ret err
 end
 
-func _query_dot(srv: Server, addr: str, wire: compress.ByteBuf, timeout_ms: int, out &: compress.ByteBuf): str:
+func _query_dot(
+    srv: Server, addr: str, wire: compress.ByteBuf, timeout_ms: int, out &: compress.ByteBuf
+): str:
     mut io := _dial(addr, srv.port, true, srv.host, srv.insecure, timeout_ms)
     if not io.ok:
         ret "connect failed"
@@ -439,13 +566,83 @@ func _query_dot(srv: Server, addr: str, wire: compress.ByteBuf, timeout_ms: int,
     ret "dot read failed"
 end
 
-func _query_udp(srv: Server, addr: str, wire: compress.ByteBuf, timeout_ms: int, out &: compress.ByteBuf): str:
-    sock := udp.Open()
+func _question_end(b: void*, n: int): int:
+    p := b as u8*
+    mut i := 12
+    until i < n:
+        l := p[i] as int
+        if l == 0:
+            if i + 5 > n: ret -1 end
+            ret i + 5
+        end
+        if l >= 64: ret -1 end
+        i += l + 1
+    end
+    ret -1
+end
+
+func _lower_byte(c: int): int:
+    if c >= 65 and c <= 90: ret c + 32 end
+    ret c
+end
+
+func _same_question(q: void*, qn: int, r: void*, rn: int): bool:
+    qe := _question_end(q, qn)
+    if qe < 0: ret false end
+    if rn < 12: ret false end
+    rp := r as u8*
+    if ((rp[4] as int) * 256 + (rp[5] as int)) != 1: ret false end
+    if _question_end(r, rn) != qe: ret false end
+    qp := q as u8*
+    mut i := 12
+    until i < qe - 4:
+        l := qp[i] as int
+        if (rp[i] as int) != l: ret false end
+        mut k := 1
+        until k <= l:
+            if _lower_byte(qp[i + k] as int) != _lower_byte(rp[i + k] as int): ret false end
+            k++
+        end
+        i += l + 1
+    end
+    if i < 0: ret false end
+    repeat 4 in j:
+        if qp[i + j] != rp[i + j]: ret false end
+    end
+    ret true
+end
+
+func _udp_reply_ok(wire: compress.ByteBuf, buf: void*, n: int): bool:
+    if n < 12: ret false end
+    rp := buf as u8*
+    if ((rp[2] as int) & 128) == 0: ret false end
+    if (rp[0] as int) != compress.BufGet(wire, 0) or (rp[1] as int) != compress.BufGet(wire, 1): ret false end
+    ret _same_question(wire.data, wire.len, buf, n)
+end
+
+func _open_random_port(addr: str): udp.Socket:
+    v6 := rawsock.IsIPv6(addr)
+    mut host := "0.0.0.0"
+    if v6: host = "::" end
+    rnd := mem.Allocate(2 as u64)
+    defer mem.Free(rnd)
+    repeat 8:
+        crypto.RandomBytes(rnd, 2)
+        port := 20000 + (((rnd as u8*)[0] as int) * 256 + ((rnd as u8*)[1] as int)) % 40000
+        sock := udp.BindOn(host, port)
+        if udp.Ok(sock): ret sock end
+    end
+    ret udp.OpenFor(addr)
+end
+
+func _query_udp(
+    srv: Server, addr: str, wire: compress.ByteBuf, timeout_ms: int, out &: compress.ByteBuf
+): str:
+    sock := _open_random_port(addr)
     if not udp.Ok(sock):
         ret "socket failed"
     end
     defer udp.Close(sock)
-    udp.SetTimeout(sock, timeout_ms)
     mut port := srv.port
     if port <= 0:
         port = 53
@@ -456,17 +653,21 @@ func _query_udp(srv: Server, addr: str, wire: compress.ByteBuf, timeout_ms: int,
     cap := 4096
     buf := mem.Allocate(cap as u64)
     defer mem.Free(buf)
-    mut fh := ""
-    mut fp := 0
-    n := udp.ReceiveBytes(sock, buf, cap, fh, fp)
-    if n <= 0:
-        ret "timeout"
+    want := rawsock.CanonIP(addr)
+    deadline := time.MonoMillis() + (timeout_ms as i64)
+    until true:
+        left := deadline - time.MonoMillis()
+        if left <= (0 as i64): ret "timeout" end
+        udp.SetTimeout(sock, left as int)
+        mut fh := ""
+        mut fp := 0
+        n := udp.ReceiveBytes(sock, buf, cap, fh, fp)
+        if n <= 0: ret "timeout" end
+        if fh == want and fp == port and _udp_reply_ok(wire, buf, n):
+            compress.BufPushBytes(out, buf, n)
+            ret ""
+        end
     end
-    if fh != addr or fp != port:
-        ret "unexpected sender"
-    end
-    compress.BufPushBytes(out, buf, n)
-    ret ""
 end
 
 @en "QueryAddr"
@@ -490,11 +691,11 @@ pub func QueryAddr(srv: Server, addr: str, name: str, qtype: int, timeout_ms: in
     else:
         err = _query_doh(srv, addr, wire, timeout_ms, raw)
     end
-    if err.len() == 0:
-        err = _check_response(raw, wire_id, srv.kind != KindDoH and srv.kind != KindDoHGet)
+    if err.Len() == 0:
+        err = _check_response(raw, wire, wire_id, srv.kind != KindDoH and srv.kind != KindDoHGet)
     end
     r.rtt_ms = time.MonoMillis() - start
-    if err.len() > 0:
+    if err.Len() > 0:
         compress.BufFree(raw)
         r.err = err
         ret r
@@ -509,20 +710,28 @@ end
 @fa "پرسش"
 pub func Query(srv: Server, name: str, qtype: int, timeout_ms: int): Response:
     mut last := Response { server = srv.name, err = "no address" }
-    repeat srv.addrs.len() in i:
-        r := QueryAddr(srv, srv.addrs.get(i), name, qtype, timeout_ms)
+    repeat srv.addrs.Len() in i:
+        r := QueryAddr(srv, srv.addrs.Get(i), name, qtype, timeout_ms)
         if r.ok:
             ret r
         end
         last = r
     end
-    if srv.addrs.len() == 0 and srv.host.len() > 0:
+    if srv.addrs.Len() == 0 and srv.host.Len() > 0:
         mut ip := srv.host
         if not IsIP(ip):
-            ip = rawsock.Resolve(srv.host)
+            ip = rawsock.ResolveAny(srv.host)
         end
-        if ip.len() > 0:
-            ret QueryAddr(srv, ip, name, qtype, timeout_ms)
+        if ip.Len() > 0:
+            r := QueryAddr(srv, ip, name, qtype, timeout_ms)
+            if r.ok or IsIP(srv.host) or rawsock.IsIPv6(ip):
+                ret r
+            end
+            ip6 := rawsock.Resolve6(srv.host)
+            if ip6.Len() > 0:
+                ret QueryAddr(srv, ip6, name, qtype, timeout_ms)
+            end
+            ret r
         end
     end
     ret last
@@ -547,10 +756,10 @@ end
 @fa "بستن اتصال‌های بی‌کار"
 pub func CloseIdleConnections():
     _l := sync.Lock(_pool_mu)
-    until _pool_items.len() > 0:
-        mut io := _pool_items.get(0).io
+    until _pool_items.Len() > 0:
+        mut io := _pool_items.Get(0).io
         _io_close(io)
-        _gone := _pool_items.remove_at(0)
+        _gone := _pool_items.RemoveAt(0)
     end
     _u := sync.Unlock(_pool_mu)
 end

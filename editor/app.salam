@@ -1,35 +1,46 @@
 /*
- * Salam Programming Language (2024-2026)
+ * Salam Programming Language (2018-2026)
  *
  *   +-------------------+
  *   |     S A L A M     |
  *   +-------------------+
  *
  * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
- * Born from a decade of language design experience (since 2018)
  *
  * Repository: https://github.com/SalamLang/Salam
  *
  */
 
 import dom
+import str
 
 include "examples_data.salam"
 include "anim.salam"
 include "history.salam"
 include "complete.salam"
+include "page_parts.salam"
+include "snippet.salam"
 include "build_info.salam"
 
 extern:
     func salam_js_call(obj: i64, method: str, a: str, b: str, c: str[2]): func (str, str) str
     func salam_js_call(obj: i64, method: str, a: str, b: str, c: str[3]): func (str, str, str) str
     func salam_js_call(obj: i64, method: str, a: i64): bool
+    func salam_js_call(obj: i64, method: str, a: func ()): i64
     func salam_js_set_prop(obj: i64, name: str, value: func ())
     func salam_js_global(name: str): func () i64
     func salam_js_get_prop(obj: i64, name: str): bool
+    func salam_js_new(ctor: func () i64, url: str): i64
 end
 
 const STALL_MS := 60000
+const JOB_LIMIT_MS := 20000
+const DEBOUNCE_WORKER_MS := 200
+const DEBOUNCE_INLINE_MS := 500
+const WORKER_NONE := 0
+const WORKER_STARTING := 1
+const WORKER_READY := 2
+const WORKER_RESTARTING := 3
 
 mut g_lang := "en"
 mut g_mode := "app"
@@ -39,10 +50,14 @@ mut g_view := "run"
 mut g_example_id := "hello"
 mut g_wasm_ready := false
 mut g_wasm_error := ""
+mut g_force_run := false
 
 mut el_code := 0 as i64
 mut el_hl := 0 as i64
+mut el_ln := 0 as i64
 mut el_ln_inner := 0 as i64
+mut g_ln_total := -1
+mut g_ln_digits := 0
 mut el_edwrap := 0 as i64
 mut el_output := 0 as i64
 mut el_preview := 0 as i64
@@ -72,19 +87,48 @@ IR_KEYWORDS := "|define|declare|ret|br|switch|indirectbr|invoke|resume|unreachab
 mut g_module := 0 as i64
 mut fn_run_app := (_a: str, _b: str): ret "" end
 mut fn_build_layout := (_a: str, _b: str): ret "" end
-mut fn_emit := (_a: str, _b: str, _c: str): ret "" end
 mut fn_syntax_ok := (_a: str, _b: str): ret "" end
+mut fn_translate := (_a: str, _b: str): ret "" end
 mut run_timer := 0 as i64
 mut dd_open := false
-mut dd_sel := 0 - 1
+mut dd_sel := -1
 mut menu_open := false
 mut copy_flash_timer := 0 as i64
 mut wasm_timer := 0 as i64
 mut dragging := false
+mut drag_pointer := 0.0
 mut ac_list := ""
-mut ac_sel := 0 - 1
+mut ac_sel := -1
 mut ac_on := false
 mut ac_start := 0
+mut g_pending_translate := ""
+mut g_cache := Outputs {}
+mut g_cache_base := ""
+mut g_cache_ready := false
+mut g_shown_key := ""
+mut g_preview_doc := ""
+mut g_run_pending := false
+mut g_run_force := false
+mut g_worker := 0 as i64
+mut g_worker_state := WORKER_NONE
+mut g_job_id := 0
+mut g_job_busy := false
+mut g_job_again := false
+mut g_job_src := ""
+mut g_job_base := ""
+mut g_job_mode := ""
+mut g_job_force := false
+mut job_timer := 0 as i64
+mut boot_timer := 0 as i64
+mut g_worker_gen := 0
+
+struct Outputs:
+    pub run: str = ""
+    pub html: str = ""
+    pub css: str = ""
+    pub js: str = ""
+    pub failed: bool = false
+end
 
 func T(key: str): str:
     switch key:
@@ -127,6 +171,14 @@ func T(key: str): str:
         "stalled":
             if g_lang == "fa": ret "کامپایلر بالا نیامد؛ صفحه را تازه کن" end
             ret "compiler did not start; reload the page"
+        end
+        "compiler_slow":
+            if g_lang == "fa": ret "کامپایل این برنامه بیش از حد طول کشید و متوقف شد" end
+            ret "building this program took too long and was stopped"
+        end
+        "compiler_crashed":
+            if g_lang == "fa": ret "کامپایلر روی این برنامه از کار افتاد" end
+            ret "the compiler crashed on this program"
         end
         "custom":
             if g_lang == "fa": ret "سفارشی" end
@@ -274,9 +326,9 @@ func end_keyword(): str:
     ret "end"
 end
 
-func is_kw(w: str): bool: ret KEYWORDS.find("|" + w + "|") >= 0 end
-func is_ty(w: str): bool: ret TYPES.find("|" + w + "|") >= 0 end
-func is_el(w: str): bool: ret ELEMENTS.find("|" + w + "|") >= 0 end
+func is_kw(w: str): bool: ret KEYWORDS.Find("|" + w + "|") >= 0 end
+func is_ty(w: str): bool: ret TYPES.Find("|" + w + "|") >= 0 end
+func is_el(w: str): bool: ret ELEMENTS.Find("|" + w + "|") >= 0 end
 
 func cc(s: str, idx: int): int: ret s[idx] as int end
 
@@ -290,11 +342,11 @@ func u8_step(s: str, i: int): int:
     else c >= 192:
         k = 2
     end
-    ret i + k > s.len() ? s.len() - i : k
+    ret i + k > s.Len() ? s.Len() - i : k
 end
 
 func u16_to_byte(s: str, u: int): int:
-    n := s.len()
+    n := s.Len()
     mut i := 0
     mut units := 0
     until i < n and units < u:
@@ -308,7 +360,7 @@ end
 func byte_to_u16(s: str, b: int): int:
     mut i := 0
     mut units := 0
-    until i < b and i < s.len():
+    until i < b and i < s.Len():
         k := u8_step(s, i)
         units += k == 4 ? 2 : 1
         i += k
@@ -317,11 +369,11 @@ func byte_to_u16(s: str, b: int): int:
 end
 
 func find_from(s: str, sub: str, from: int): int:
-    n := s.len()
-    if from >= n: ret 0 - 1 end
-    rest := s.substr(from, n - from)
-    idx := rest.find(sub)
-    if idx < 0: ret 0 - 1 end
+    n := s.Len()
+    if from >= n: ret -1 end
+    rest := s.Substr(from, n - from)
+    idx := rest.Find(sub)
+    if idx < 0: ret -1 end
     ret from + idx
 end
 
@@ -333,17 +385,93 @@ func is_digit(c: int): bool:
     ret c >= 48 and c <= 57
 end
 
+func digit_len_at(src: str, i: int, n: int): int:
+    if i >= n:
+        ret 0
+    end
+    c := cc(src, i)
+    if c >= 48 and c <= 57:
+        ret 1
+    end
+    if i + 1 < n:
+        d := cc(src, i + 1)
+        if c == 219 and d >= 176 and d <= 185:
+            ret 2
+        end
+        if c == 217 and d >= 160 and d <= 169:
+            ret 2
+        end
+    end
+    ret 0
+end
+
 func is_alnum(c: int): bool:
     ret is_alpha(c) or is_digit(c)
 end
 
+func is_text_delim_at(src: str, k: int, n: int): bool:
+    if k + 1 >= n:
+        ret false
+    end
+    a := cc(src, k)
+    b := cc(src, k + 1)
+    if a == 216:
+        ret b == 140 or b == 155 or b == 159
+    end
+    if a == 194:
+        ret b == 171 or b == 187 or b == 160
+    end
+    ret false
+end
+
+func unit_end(src: str, j: int, n: int): int:
+    mut k := j
+    until k < n and
+        ((cc(src, k) >= 97 and cc(src, k) <= 122) or (cc(src, k) >= 65 and cc(src, k) <= 90)):
+        k++
+    end
+    if k == j or (k < n and is_alnum(cc(src, k)) and not is_text_delim_at(src, k, n)):
+        ret j
+    end
+    w := src.Substr(j, k - j)
+    if w == "px" or w == "em" or w == "rem" or w == "vw" or w == "vh" or w == "vmin" or
+        w == "vmax" or w == "fr" or w == "ms" or w == "s" or w == "deg" or w == "rad" or
+        w == "turn":
+        ret k
+    end
+    ret j
+end
+
+func percent_end(src: str, j: int, n: int): int:
+    mut k := j
+    if j < n and cc(src, j) == 37:
+        k = j + 1
+    else j + 1 < n and cc(src, j) == 217 and cc(src, j + 1) == 170:
+        k = j + 2
+    else:
+        ret j
+    end
+    if k >= n:
+        ret k
+    end
+    c := cc(src, k)
+    if c == 32 or c == 9 or c == 13 or c == 10 or c == 44 or c == 41 or c == 93 or c == 125:
+        ret k
+    end
+    if c == 216 and k + 1 < n and cc(src, k + 1) == 140:
+        ret k
+    end
+    ret j
+end
+
 func is_op_char(c: int): bool:
-    ret c == 61 or c == 33 or c == 60 or c == 62 or c == 43 or c == 45 or c == 42 or c == 47 or c == 37 or c == 38 or c == 124 or c == 58 or c == 94 or c == 126 or c == 63
+    ret c == 61 or c == 33 or c == 60 or c == 62 or c == 43 or c == 45 or c == 42 or c == 47 or
+        c == 37 or c == 38 or c == 124 or c == 58 or c == 94 or c == 126 or c == 63
 end
 
 func esc_html(s: str): str:
     mut out := ""
-    n := s.len()
+    n := s.Len()
     mut i := 0
     mut plain := 0
     until i < n:
@@ -352,7 +480,7 @@ func esc_html(s: str): str:
             i++
             continue
         end
-        if i > plain: out += s.substr(plain, i - plain) end
+        if i > plain: out += s.Substr(plain, i - plain) end
         plain = i + 1
         switch c:
             38:
@@ -378,7 +506,7 @@ func esc_html(s: str): str:
         end
         i++
     end
-    if n > plain: out += s.substr(plain, n - plain) end
+    if n > plain: out += s.Substr(plain, n - plain) end
     ret out
 end
 
@@ -388,19 +516,19 @@ end
 
 func highlight_salam(src: str): str:
     mut out := ""
-    n := src.len()
+    n := src.Len()
     mut i := 0
     until i < n:
         c := cc(src, i)
         if c == 47 and i + 1 < n and cc(src, i + 1) == 47:
             j := find_from(src, "\n", i)
             e := j < 0 ? n : j
-            out += span("c", src.substr(i, e - i))
+            out += span("c", src.Substr(i, e - i))
             i = e
         else c == 47 and i + 1 < n and cc(src, i + 1) == 42:
             j := find_from(src, "*/", i + 2)
             e := j < 0 ? n : j + 2
-            out += span("c", src.substr(i, e - i))
+            out += span("c", src.Substr(i, e - i))
             i = e
         else c == 34 or c == 39 or c == 96:
             quote := c
@@ -416,21 +544,27 @@ func highlight_salam(src: str): str:
                     j++
                 end
             end
-            out += span("s", src.substr(i, j - i))
+            out += span("s", src.Substr(i, j - i))
             i = j
-        else is_digit(c):
+        else digit_len_at(src, i, n) > 0:
             mut j := i
-            until j < n and (is_digit(cc(src, j)) or cc(src, j) == 46):
-                j++
+            until j < n and
+                (digit_len_at(src, j, n) > 0 or cc(src, j) == 46 or
+                    (cc(src, j) == 217 and j + 1 < n and cc(src, j + 1) == 171)):
+                j += digit_len_at(
+                    src, j, n
+                ) > 0 ? digit_len_at(src, j, n) : (cc(src, j) == 46 ? 1 : 2)
             end
-            out += span("n", src.substr(i, j - i))
+            e := unit_end(src, j, n)
+            j = e > j ? e : percent_end(src, j, n)
+            out += span("n", src.Substr(i, j - i))
             i = j
         else is_alpha(c):
             mut j := i
             until j < n and is_alnum(cc(src, j)):
                 j++
             end
-            w := src.substr(i, j - i)
+            w := src.Substr(i, j - i)
             if is_kw(w) or is_el(w):
                 out += span("k", w)
             else is_ty(w):
@@ -444,11 +578,11 @@ func highlight_salam(src: str): str:
             until j < n and is_op_char(cc(src, j)):
                 j++
             end
-            out += span("o", src.substr(i, j - i))
+            out += span("o", src.Substr(i, j - i))
             i = j
         else:
             w := u8_step(src, i)
-            out += esc_html(src.substr(i, w))
+            out += esc_html(src.Substr(i, w))
             i += w
         end
     end
@@ -460,24 +594,24 @@ func is_tagname_char(c: int): bool:
 end
 
 func highlight_xml_attrs(s: str): str:
-    n := s.len()
+    n := s.Len()
     mut i := 0
     mut out := ""
     until i < n:
         c := cc(s, i)
         if c == 32 or c == 9 or c == 10 or c == 13:
-            out += esc_html(s.substr(i, 1))
+            out += esc_html(s.Substr(i, 1))
             i++
         else is_tagname_char(c):
             mut j := i
             until j < n and is_tagname_char(cc(s, j)):
                 j++
             end
-            out += span("xa", s.substr(i, j - i))
+            out += span("xa", s.Substr(i, j - i))
             mut k := j
             until k < n and (cc(s, k) == 32 or cc(s, k) == 61):
                 wk := u8_step(s, k)
-                out += esc_html(s.substr(k, wk))
+                out += esc_html(s.Substr(k, wk))
                 k += wk
             end
             i = k
@@ -488,12 +622,12 @@ func highlight_xml_attrs(s: str): str:
                     m++
                 end
                 e := m < n ? m + 1 : m
-                out += span("xv", s.substr(i, e - i))
+                out += span("xv", s.Substr(i, e - i))
                 i = e
             end
         else:
             wi := u8_step(s, i)
-            out += esc_html(s.substr(i, wi))
+            out += esc_html(s.Substr(i, wi))
             i += wi
         end
     end
@@ -501,66 +635,66 @@ func highlight_xml_attrs(s: str): str:
 end
 
 func highlight_xml_tag(tag: str): str:
-    n := tag.len()
+    n := tag.Len()
     mut out := ""
     mut p := 1
     if n > 1 and cc(tag, 1) == 47: p = 2 end
-    out += span("xb", tag.substr(0, p))
+    out += span("xb", tag.Substr(0, p))
     mut j := p
     until j < n and is_tagname_char(cc(tag, j)):
         j++
     end
-    out += span("xt", tag.substr(p, j - p))
+    out += span("xt", tag.Substr(p, j - p))
     mut end_p := n - 1
     mut close_len := 1
     if n >= 2 and cc(tag, n - 2) == 47 and cc(tag, n - 1) == 62:
         end_p = n - 2
         close_len = 2
     end
-    out += highlight_xml_attrs(tag.substr(j, end_p - j))
-    out += span("xb", tag.substr(end_p, close_len))
+    out += highlight_xml_attrs(tag.Substr(j, end_p - j))
+    out += span("xb", tag.Substr(end_p, close_len))
     ret out
 end
 
 func highlight_xml(src: str): str:
     mut out := ""
-    n := src.len()
+    n := src.Len()
     mut i := 0
     until i < n:
         c := cc(src, i)
-        if c == 60 and i + 3 < n and src.substr(i, 4) == "<!--":
+        if c == 60 and i + 3 < n and src.Substr(i, 4) == "<!--":
             j := find_from(src, "-->", i + 4)
             e := j < 0 ? n : j + 3
-            out += span("xc", src.substr(i, e - i))
+            out += span("xc", src.Substr(i, e - i))
             i = e
         else c == 60 and i + 1 < n and cc(src, i + 1) == 63:
             j := find_from(src, "?>", i + 2)
             e := j < 0 ? n : j + 2
-            out += span("xp", src.substr(i, e - i))
+            out += span("xp", src.Substr(i, e - i))
             i = e
         else c == 60:
             j := find_from(src, ">", i + 1)
             e := j < 0 ? n : j + 1
-            out += highlight_xml_tag(src.substr(i, e - i))
+            out += highlight_xml_tag(src.Substr(i, e - i))
             i = e
         else:
             mut j := i + 1
             until j < n and cc(src, j) != 60:
                 j++
             end
-            out += esc_html(src.substr(i, j - i))
+            out += esc_html(src.Substr(i, j - i))
             i = j
         end
     end
     ret out
 end
 
-func is_c_kw(w: str): bool: ret C_KEYWORDS.find("|" + w + "|") >= 0 end
-func is_c_ty(w: str): bool: ret C_TYPES.find("|" + w + "|") >= 0 end
+func is_c_kw(w: str): bool: ret C_KEYWORDS.Find("|" + w + "|") >= 0 end
+func is_c_ty(w: str): bool: ret C_TYPES.Find("|" + w + "|") >= 0 end
 
 func highlight_c(src: str): str:
     mut out := ""
-    n := src.len()
+    n := src.Len()
     mut i := 0
     until i < n:
         c := cc(src, i)
@@ -568,17 +702,17 @@ func highlight_c(src: str): str:
         if c == 47 and i + 1 < n and cc(src, i + 1) == 47:
             j := find_from(src, "\n", i)
             e := j < 0 ? n : j
-            out += span("cm", src.substr(i, e - i))
+            out += span("cm", src.Substr(i, e - i))
             i = e
         else c == 47 and i + 1 < n and cc(src, i + 1) == 42:
             j := find_from(src, "*/", i + 2)
             e := j < 0 ? n : j + 2
-            out += span("cm", src.substr(i, e - i))
+            out += span("cm", src.Substr(i, e - i))
             i = e
         else c == 35 and at_line_start:
             j := find_from(src, "\n", i)
             e := j < 0 ? n : j
-            out += span("cpp", src.substr(i, e - i))
+            out += span("cpp", src.Substr(i, e - i))
             i = e
         else c == 34:
             mut j := i + 1
@@ -593,7 +727,7 @@ func highlight_c(src: str): str:
                     j++
                 end
             end
-            out += span("cs", src.substr(i, j - i))
+            out += span("cs", src.Substr(i, j - i))
             i = j
         else c == 39:
             mut j := i + 1
@@ -608,21 +742,21 @@ func highlight_c(src: str): str:
                     j++
                 end
             end
-            out += span("cl", src.substr(i, j - i))
+            out += span("cl", src.Substr(i, j - i))
             i = j
         else is_digit(c):
             mut j := i
             until j < n and (is_alnum(cc(src, j)) or cc(src, j) == 46):
                 j++
             end
-            out += span("cn", src.substr(i, j - i))
+            out += span("cn", src.Substr(i, j - i))
             i = j
         else is_alpha(c):
             mut j := i
             until j < n and is_alnum(cc(src, j)):
                 j++
             end
-            w := src.substr(i, j - i)
+            w := src.Substr(i, j - i)
             if is_c_kw(w):
                 out += span("ck", w)
             else is_c_ty(w):
@@ -633,29 +767,34 @@ func highlight_c(src: str): str:
                 out += esc_html(w)
             end
             i = j
-        else c == 40 or c == 41 or c == 123 or c == 125 or c == 91 or c == 93 or c == 44 or c == 59 or c == 46 or is_op_char(c):
+        else c == 40 or c == 41 or c == 123 or c == 125 or c == 91 or c == 93 or c == 44 or
+            c == 59 or c == 46 or is_op_char(c):
             mut j := i
-            until j < n and (cc(src, j) == 40 or cc(src, j) == 41 or cc(src, j) == 123 or cc(src, j) == 125 or cc(src, j) == 91 or cc(src, j) == 93 or cc(src, j) == 44 or cc(src, j) == 59 or cc(src, j) == 46 or is_op_char(cc(src, j))):
+            until j < n and
+                (cc(src, j) == 40 or cc(src, j) == 41 or cc(src, j) == 123 or cc(src, j) == 125 or
+                    cc(src, j) == 91 or cc(src, j) == 93 or cc(src, j) == 44 or cc(src, j) == 59 or
+                    cc(src, j) == 46 or is_op_char(cc(src, j))):
                 j++
             end
-            out += span("co", src.substr(i, j - i))
+            out += span("co", src.Substr(i, j - i))
             i = j
         else:
-            out += esc_html(src.substr(i, 1))
+            out += esc_html(src.Substr(i, 1))
             i++
         end
     end
     ret out
 end
 
-func is_ir_kw(w: str): bool: ret IR_KEYWORDS.find("|" + w + "|") >= 0 end
+func is_ir_kw(w: str): bool: ret IR_KEYWORDS.Find("|" + w + "|") >= 0 end
 
 func is_ir_type(w: str): bool:
-    if w == "void" or w == "float" or w == "double" or w == "half" or w == "ptr" or w == "token" or w == "x86_fp80" or w == "x86_mmx" or w == "ppc_fp128" or w == "bfloat" or w == "fp128": ret true end
-    if w.len() >= 2 and cc(w, 0) == 105:
+    if w == "void" or w == "float" or w == "double" or w == "half" or w == "ptr" or w == "token" or
+        w == "x86_fp80" or w == "x86_mmx" or w == "ppc_fp128" or w == "bfloat" or w == "fp128": ret true end
+    if w.Len() >= 2 and cc(w, 0) == 105:
         mut j := 1
         mut alldig := true
-        until j < w.len():
+        until j < w.Len():
             if is_digit(cc(w, j)) == false: alldig = false end
             j++
         end
@@ -666,7 +805,7 @@ end
 
 func highlight_ir(src: str): str:
     mut out := ""
-    n := src.len()
+    n := src.Len()
     mut i := 0
     until i < n:
         c := cc(src, i)
@@ -674,7 +813,7 @@ func highlight_ir(src: str): str:
             59:
                 j := find_from(src, "\n", i)
                 e := j < 0 ? n : j
-                out += span("ic", src.substr(i, e - i))
+                out += span("ic", src.Substr(i, e - i))
                 i = e
                 break
             end
@@ -684,25 +823,29 @@ func highlight_ir(src: str): str:
                     j++
                 end
                 e := j < n ? j + 1 : j
-                out += span("is", src.substr(i, e - i))
+                out += span("is", src.Substr(i, e - i))
                 i = e
                 break
             end
             64:
                 mut j := i + 1
-                until j < n and (is_alnum(cc(src, j)) or cc(src, j) == 46 or cc(src, j) == 95 or cc(src, j) == 45 or cc(src, j) == 36):
+                until j < n and
+                    (is_alnum(cc(src, j)) or cc(src, j) == 46 or cc(src, j) == 95 or
+                        cc(src, j) == 45 or cc(src, j) == 36):
                     j++
                 end
-                out += span("ig", src.substr(i, j - i))
+                out += span("ig", src.Substr(i, j - i))
                 i = j
                 break
             end
             37:
                 mut j := i + 1
-                until j < n and (is_alnum(cc(src, j)) or cc(src, j) == 46 or cc(src, j) == 95 or cc(src, j) == 45 or cc(src, j) == 36):
+                until j < n and
+                    (is_alnum(cc(src, j)) or cc(src, j) == 46 or cc(src, j) == 95 or
+                        cc(src, j) == 45 or cc(src, j) == 36):
                     j++
                 end
-                out += span("il", src.substr(i, j - i))
+                out += span("il", src.Substr(i, j - i))
                 i = j
                 break
             end
@@ -711,29 +854,31 @@ func highlight_ir(src: str): str:
                 until j < n and (is_alnum(cc(src, j)) or cc(src, j) == 46 or cc(src, j) == 95):
                     j++
                 end
-                out += span("im", src.substr(i, j - i))
+                out += span("im", src.Substr(i, j - i))
                 i = j
                 break
             end
             44, 42, 123, 125, 40, 41, 60, 62, 91, 93, 61:
-                out += span("io", src.substr(i, 1))
+                out += span("io", src.Substr(i, 1))
                 i++
                 break
             end
             else:
                 if is_digit(c) or (c == 45 and i + 1 < n and is_digit(cc(src, i + 1))):
                     mut j := i + 1
-                    until j < n and (is_digit(cc(src, j)) or cc(src, j) == 46 or cc(src, j) == 120 or is_alpha(cc(src, j))):
+                    until j < n and
+                        (is_digit(cc(src, j)) or cc(src, j) == 46 or cc(src, j) == 120 or
+                            is_alpha(cc(src, j))):
                         j++
                     end
-                    out += span("in", src.substr(i, j - i))
+                    out += span("in", src.Substr(i, j - i))
                     i = j
                 else is_alpha(c):
                     mut j := i
                     until j < n and (is_alnum(cc(src, j)) or cc(src, j) == 46 or cc(src, j) == 95):
                         j++
                     end
-                    w := src.substr(i, j - i)
+                    w := src.Substr(i, j - i)
                     if j < n and cc(src, j) == 58 and (j + 1 >= n or cc(src, j + 1) != 58):
                         out += span("ilbl", w + ":")
                         j++
@@ -746,7 +891,7 @@ func highlight_ir(src: str): str:
                     end
                     i = j
                 else:
-                    out += esc_html(src.substr(i, 1))
+                    out += esc_html(src.Substr(i, 1))
                     i++
                 end
             end
@@ -774,7 +919,7 @@ func find_example(id: str): int:
         if examples_data.EXAMPLES[i].id == id: ret i end
         i++
     end
-    ret 0 - 1
+    ret -1
 end
 
 func default_example_for(mode: str): int:
@@ -789,7 +934,7 @@ end
 
 func line_count(s: str): int:
     mut n := 1
-    len := s.len()
+    len := s.Len()
     mut i := 0
     until i < len:
         if cc(s, i) == 10: n++ end
@@ -798,8 +943,22 @@ func line_count(s: str): int:
     ret n
 end
 
+func fit_line_numbers(total: int):
+    mut digits := ("" + total).Len()
+    if digits < 2: digits = 2 end
+    if digits == g_ln_digits: ret end
+    g_ln_digits = digits
+    dom.SetStyle(el_ln, "width", "calc(" + digits + "ch + 26px)")
+    pad := "calc(" + digits + "ch + 40px)"
+    dom.SetStyle(el_hl, "padding-inline-start", pad)
+    dom.SetStyle(el_code, "padding-inline-start", pad)
+end
+
 func render_line_numbers(src: str):
     total := line_count(src)
+    if total == g_ln_total: ret end
+    g_ln_total = total
+    fit_line_numbers(total)
     mut html := ""
     mut k := 1
     until k <= total:
@@ -853,26 +1012,51 @@ func cycle_theme():
     dom.StoreSetStr("salam_theme", g_theme_pref)
 end
 
+func on_wasm_init():
+    _t := dom.SetTimeout((): ret on_wasm_ready() end, 0)
+end
+
 func on_wasm_ready():
-    fn_run_app = salam_js_call(g_module, "cwrap", "salam_web_run_app", "string", ["string", "string"])
-    fn_build_layout = salam_js_call(g_module, "cwrap", "salam_web_build_layout", "string", ["string", "string"])
-    fn_emit = salam_js_call(g_module, "cwrap", "salam_web_emit", "string", ["string", "string", "string"])
-    fn_syntax_ok = salam_js_call(g_module, "cwrap", "salam_web_syntax_ok", "string", ["string", "string"])
+    fn_run_app = salam_js_call(
+        g_module, "cwrap", "salam_web_run_app", "string", ["string", "string"]
+    )
+    fn_build_layout = salam_js_call(
+        g_module, "cwrap", "salam_web_build_layout", "string", ["string", "string"]
+    )
+    fn_syntax_ok = salam_js_call(
+        g_module, "cwrap", "salam_web_syntax_ok", "string", ["string", "string"]
+    )
+    fn_translate = salam_js_call(
+        g_module, "cwrap", "salam_web_translate", "string", ["string", "string"]
+    )
     g_wasm_ready = true
     g_wasm_error = ""
     dom.SetBool(el_run_btn, "disabled", false)
+    if str.Len(g_pending_translate) > 0 and g_example_id == "custom":
+        src := dom.GetValue(el_code)
+        if str.Len(str.Trim(src)) > 0:
+            translated := fn_translate(src, g_pending_translate)
+            if str.Len(translated) > 0 and not str.Equals(translated, src):
+                dom.SetValue(el_code, translated)
+                set_caret(0)
+                history.Reset(translated, 0, 0)
+                render_highlight()
+            end
+        end
+        g_pending_translate = ""
+    end
     set_status("ready", "ok")
-    if g_autorun: run() end
+    if g_autorun or g_force_run: run() end
+    start_worker(WORKER_STARTING)
 end
 
-func show_phase(src: str):
+func show_phase(view: str, txt: str, failed: bool):
     anim.Hide()
-    txt := fn_emit(src, g_lang, g_view)
-    is_xml_view := g_view == "tokens" or g_view == "ast" or g_view == "symbols" or g_view == "html"
-    is_xml_out := is_xml_view and txt.find("<") == 0
-    is_err := is_xml_out == false and last_failed()
-    is_ir := is_err == false and is_xml_out == false and g_view == "llvm"
-    is_c := is_err == false and is_xml_out == false and g_view == "c"
+    is_xml_view := view == "tokens" or view == "ast" or view == "symbols" or view == "html"
+    is_xml_out := is_xml_view and txt.Find("<") == 0
+    is_err := is_xml_out == false and failed
+    is_ir := is_err == false and is_xml_out == false and view == "llvm"
+    is_c := is_err == false and is_xml_out == false and view == "c"
     mut cls := "output"
     if is_err:
         dom.SetText(el_output, txt)
@@ -892,46 +1076,243 @@ func show_phase(src: str):
     end
     dom.SetAttr(el_output, "class", cls)
     set_output_dir(is_err)
-    set_status(is_err ? "error" : "done", is_err ? "err" : "ok")
 end
 
 func last_failed(): bool:
     ret dom.Call0(g_module, "_salam_web_last_failed") == 1
 end
 
-func run():
-    if g_wasm_ready == false: ret end
-    src := dom.GetValue(el_code)
-    set_status("running", "busy")
-    if g_view != "run":
-        show_phase(src)
-        ret
+func load_preview(doc: str):
+    if g_preview_doc == doc and str.Len(doc) > 0: ret end
+    g_preview_doc = doc
+    fresh := dom.Call1(el_preview, "cloneNode", 0.0)
+    dom.SetStr(fresh, "srcdoc", doc)
+    _r := salam_js_call(el_preview, "replaceWith", fresh)
+    el_preview = fresh
+end
+
+func cache_base(src: str): str:
+    ret g_mode + "|" + g_lang + "|" + src
+end
+
+func cache_has(base: str): bool:
+    ret g_cache_ready and base == g_cache_base
+end
+
+func cache_out(view: str): str:
+    switch view:
+        "html": ret g_cache.html end
+        "css": ret g_cache.css end
+        "js": ret g_cache.js end
     end
-    if g_mode == "layout":
-        anim.Hide()
-        res := fn_build_layout(src, g_lang)
-        if last_failed() == false:
-            dom.SetStr(el_preview, "srcdoc", res)
-            set_status("done", "ok")
-        else:
-            dom.SetStr(el_preview, "srcdoc", "<pre dir=\"auto\" style=\"white-space:pre-wrap;padding:16px;color:#c0392b;text-align:start\">" + esc_html(res) + "</pre>")
-            set_status("error", "err")
-        end
+    ret g_cache.run
+end
+
+func failed_outputs(message: str): Outputs:
+    ret Outputs {
+        run = message,
+        html = message,
+        css = message,
+        js = message,
+        failed = true
+    }
+end
+
+func outputs_of(out: str, failed: bool, mode: str): Outputs:
+    if mode != "layout": ret Outputs { run = out, failed = failed } end
+    if failed: ret failed_outputs(out) end
+    parts := page_parts.Split(out)
+    ret Outputs {
+        run = out,
+        html = parts.html,
+        css = parts.css,
+        js = parts.js
+    }
+end
+
+func call_compiler(src: str, lang: str, mode: str): Outputs:
+    mut out := ""
+    if mode == "layout":
+        out = fn_build_layout(src, lang)
     else:
-        out := fn_run_app(src, g_lang)
-        is_err := last_failed()
-        if is_err:
+        out = fn_run_app(src, lang)
+    end
+    ret outputs_of(out, last_failed(), mode)
+end
+
+func store_outputs(base: str, outputs: Outputs):
+    g_cache = outputs
+    g_cache_base = base
+    g_cache_ready = true
+end
+
+func show_result(view: str, src: str, force: bool):
+    key := view + "|" + cache_base(src)
+    out := cache_out(view)
+    failed := g_cache.failed
+    if view == "run" and g_mode == "layout":
+        anim.Hide()
+        if failed:
+            load_preview(
+                "<pre dir=\"auto\" style=\"white-space:pre-wrap;padding:16px;color:#c0392b;text-align:start\">" +
+                    esc_html(out) + "</pre>"
+            )
+        else:
+            load_preview(out)
+        end
+    else force or key != g_shown_key:
+        g_shown_key = key
+        if view != "run":
+            show_phase(view, out, failed)
+        else failed:
             anim.Hide()
             dom.SetText(el_output, out)
             dom.SetAttr(el_output, "class", "output error")
+            set_output_dir(true)
         else:
             dom.SetAttr(el_output, "class", "output")
             anim.Show(out)
+            set_output_dir(false)
         end
-        set_output_dir(is_err)
-        set_status(is_err ? "error" : "done", is_err ? "err" : "ok")
+    end
+    set_status(failed ? "error" : "done", failed ? "err" : "ok")
+end
+
+func show_fresh(src: str, force: bool):
+    if force: g_preview_doc = "" end
+    show_result(g_view, src, force)
+end
+
+func post_job(src: str, base: str, force: bool):
+    g_job_id++
+    g_job_busy = true
+    g_job_src = src
+    g_job_base = base
+    g_job_mode = g_mode
+    g_job_force = force
+    obj_ctor := salam_js_global("Object")
+    msg := obj_ctor()
+    dom.SetNum(msg, "id", g_job_id as f64)
+    dom.SetStr(msg, "src", src)
+    dom.SetStr(msg, "lang", g_lang)
+    dom.SetStr(msg, "mode", g_mode)
+    _p := salam_js_call(g_worker, "postMessage", msg)
+    job_timer = dom.SetTimeout((): ret fail_worker("compiler_slow") end, JOB_LIMIT_MS)
+end
+
+func run_now():
+    g_run_pending = false
+    if g_wasm_ready == false: ret end
+    src := dom.GetValue(el_code)
+    base := cache_base(src)
+    if g_run_force == false and cache_has(base):
+        if g_job_busy: g_job_again = true end
+        show_fresh(src, false)
+        ret
+    end
+    if g_job_busy or g_worker_state == WORKER_RESTARTING:
+        g_job_again = true
+        ret
+    end
+    force := g_run_force
+    g_run_force = false
+    if g_worker_state == WORKER_READY:
+        post_job(src, base, force)
+        ret
+    end
+    store_outputs(base, call_compiler(src, g_lang, g_mode))
+    show_fresh(src, force)
+end
+
+func run_waiting():
+    if g_job_again == false: ret end
+    g_job_again = false
+    run_now()
+end
+
+func finish_job(outputs: Outputs):
+    dom.ClearTimeout(job_timer)
+    g_job_busy = false
+    store_outputs(g_job_base, outputs)
+    if g_job_again:
+        run_waiting()
+    else g_job_mode == g_mode:
+        show_fresh(g_job_src, g_job_force)
     end
 end
+
+func start_worker(state: int):
+    g_worker_state = state
+    ctor := salam_js_global("Worker")
+    g_worker = salam_js_new(ctor, "worker.js?v=" + build_info.VERSION)
+    g_worker_gen++
+    gen := g_worker_gen
+    dom.OnEventE(g_worker, "message", (ev: i64): ret on_worker_message(gen, ev) end)
+    dom.OnEvent(g_worker, "error", (): ret on_worker_error(gen) end)
+    dom.ClearTimeout(boot_timer)
+    boot_timer = dom.SetTimeout((): ret on_worker_error(gen) end, STALL_MS)
+end
+
+func on_worker_error(gen: int):
+    if gen == g_worker_gen: fail_worker("compiler_crashed") end
+end
+
+func fail_worker(reason: str):
+    was_ready := g_worker_state == WORKER_READY
+    dom.ClearTimeout(job_timer)
+    dom.ClearTimeout(boot_timer)
+    _t := dom.Call0(g_worker, "terminate")
+    g_worker_gen++
+    g_worker_state = WORKER_NONE
+    if was_ready: start_worker(WORKER_RESTARTING) end
+    if g_job_busy:
+        finish_job(failed_outputs(T(reason)))
+    else:
+        run_waiting()
+    end
+end
+
+func on_worker_message(gen: int, ev: i64):
+    if gen != g_worker_gen: ret end
+    data := dom.GetProp(ev, "data")
+    kind := dom.GetStr(data, "type")
+    if kind == "ready":
+        dom.ClearTimeout(boot_timer)
+        g_worker_state = WORKER_READY
+        if g_job_busy == false: run_waiting() end
+    else kind == "crash":
+        fail_worker("compiler_crashed")
+    else g_job_busy and dom.GetNum(data, "id") == (g_job_id as f64):
+        out := dom.GetStr(data, "out")
+        finish_job(outputs_of(out, dom.GetBool(data, "failed"), g_job_mode))
+    end
+end
+
+func run_after_paint():
+    _t := dom.SetTimeout((): ret run_now() end, 0)
+end
+
+func request_run(force: bool):
+    if g_wasm_ready == false: ret end
+    if force: g_run_force = true end
+    src := dom.GetValue(el_code)
+    if g_run_force == false and cache_has(cache_base(src)):
+        run_now()
+        ret
+    end
+    set_status("running", "busy")
+    if g_worker_state != WORKER_NONE and g_worker_state != WORKER_STARTING:
+        run_now()
+        ret
+    end
+    if g_run_pending: ret end
+    g_run_pending = true
+    _f := salam_js_call(dom.Window(), "requestAnimationFrame", (): ret run_after_paint() end)
+end
+
+func run(): request_run(false) end
+
+func run_force(): request_run(true) end
 
 func do_scheduled_run():
     if g_autorun and g_wasm_ready: run() end
@@ -940,7 +1321,8 @@ end
 func schedule_run():
     if g_autorun == false: ret end
     dom.ClearTimeout(run_timer)
-    run_timer = dom.SetTimeout((): ret do_scheduled_run() end, 500)
+    delay := g_worker_state == WORKER_READY ? DEBOUNCE_WORKER_MS : DEBOUNCE_INLINE_MS
+    run_timer = dom.SetTimeout((): ret do_scheduled_run() end, delay)
 end
 
 func save_code_state():
@@ -994,7 +1376,7 @@ func view_allowed(v: str): bool:
     mut i := 0
     until i < count:
         btn := dom.ItemAt(list, i)
-        if dom.GetAttr(btn, "data-view") == v:
+        if dom.GetAttr(btn, "data-value") == v:
             only := dom.GetAttr(btn, "data-only")
             ret only == "" or only == g_mode
         end
@@ -1014,7 +1396,7 @@ func apply_view():
     until i < count:
         btn := dom.ItemAt(list, i)
         only := dom.GetAttr(btn, "data-only")
-        v := dom.GetAttr(btn, "data-view")
+        v := dom.GetAttr(btn, "data-value")
         hide := only != "" and only != g_mode
         dom.SetBool(btn, "hidden", hide)
         if v == g_view:
@@ -1027,7 +1409,10 @@ func apply_view():
         i++
     end
     show_preview := g_view == "run" and g_mode == "layout"
-    if show_preview: anim.Hide() end
+    if show_preview:
+        anim.Hide()
+        g_shown_key = ""
+    end
     dom.SetBool(el_preview, "hidden", show_preview == false)
     dom.SetBool(el_output, "hidden", show_preview)
 end
@@ -1042,7 +1427,7 @@ end
 
 func apply_mode(next: str):
     g_mode = next
-    set_active_by_data("#mode-seg .seg-btn", "data-mode", g_mode)
+    set_active_by_data("#mode-seg .seg-btn", "data-value", g_mode)
     apply_view()
     dom.StoreSetStr("salam_mode", g_mode)
 end
@@ -1056,17 +1441,17 @@ func localize_ui():
     dom.SetAttr(query("#mode-seg"), "aria-label", T("ui_mode"))
     dom.SetAttr(query("#lang-seg"), "aria-label", T("ui_language"))
     dom.SetAttr(query("#view-seg"), "aria-label", T("ui_view"))
-    dom.SetText(query("#mode-seg .seg-btn[data-mode=\"app\"]"), T("mode_app"))
-    dom.SetText(query("#mode-seg .seg-btn[data-mode=\"layout\"]"), T("mode_layout"))
+    dom.SetText(query("#mode-seg .seg-btn[data-value=\"app\"]"), T("mode_app"))
+    dom.SetText(query("#mode-seg .seg-btn[data-value=\"layout\"]"), T("mode_layout"))
     dom.SetText(query("#run span[data-view=\"run\"]"), T("run"))
     dom.SetText(query("#autorun span[data-view=\"autorun\"]"), T("autorun"))
     dom.SetText(query(".editor-pane span[data-view=\"editor\"]"), T("editor"))
     dom.SetText(query("#copy-code .icon-btn-lbl"), T("copy"))
     dom.SetText(query("#copy-out .icon-btn-lbl"), T("copy"))
-    dom.SetText(query("#view-seg .seg-btn[data-view=\"run\"]"), T("view_run"))
-    dom.SetText(query("#view-seg .seg-btn[data-view=\"html\"]"), T("view_html"))
-    dom.SetText(query("#view-seg .seg-btn[data-view=\"css\"]"), T("view_css"))
-    dom.SetText(query("#view-seg .seg-btn[data-view=\"js\"]"), T("view_js"))
+    dom.SetText(query("#view-seg .seg-btn[data-value=\"run\"]"), T("view_run"))
+    dom.SetText(query("#view-seg .seg-btn[data-value=\"html\"]"), T("view_html"))
+    dom.SetText(query("#view-seg .seg-btn[data-value=\"css\"]"), T("view_css"))
+    dom.SetText(query("#view-seg .seg-btn[data-value=\"js\"]"), T("view_js"))
 end
 
 func apply_lang(next: str):
@@ -1077,13 +1462,31 @@ func apply_lang(next: str):
     dom.SetAttr(el_html, "lang", g_lang)
     apply_dir(d)
     localize_ui()
-    set_active_by_data("#lang-seg .seg-btn", "data-lang", g_lang)
+    set_active_by_data("#lang-seg .seg-btn", "data-value", g_lang)
     idx := find_example(g_example_id)
     if g_example_id != "custom" and idx >= 0:
         dom.SetValue(el_code, ex_code(idx))
         set_caret(0)
         history.Reset(ex_code(idx), 0, 0)
         render_highlight()
+    else:
+        src := dom.GetValue(el_code)
+        if str.Len(str.Trim(src)) > 0:
+            if g_wasm_ready:
+                translated := fn_translate(src, next)
+                if str.Len(translated) > 0 and not str.Equals(translated, src):
+                    dom.SetValue(el_code, translated)
+                    set_caret(0)
+                    history.Reset(translated, 0, 0)
+                    render_highlight()
+                end
+                g_pending_translate = ""
+            else:
+                g_pending_translate = next
+            end
+        else:
+            g_pending_translate = ""
+        end
     end
     apply_theme()
     rebuild_dropdown()
@@ -1131,7 +1534,9 @@ func rebuild_dropdown():
         until i < n:
             if examples_data.EXAMPLES[i].mode == "app":
                 sel := examples_data.EXAMPLES[i].id == g_example_id ? " sel" : ""
-                html = html + "<li class=\"dd-item" + sel + "\" id=\"dd-opt-" + examples_data.EXAMPLES[i].id + "\" role=\"menuitem\" data-id=\"" + examples_data.EXAMPLES[i].id + "\">" + esc_html(ex_title(i)) + "</li>"
+                html = html + "<li class=\"dd-item" + sel + "\" id=\"dd-opt-" +
+                    examples_data.EXAMPLES[i].id + "\" role=\"menuitem\" data-id=\"" +
+                    examples_data.EXAMPLES[i].id + "\">" + esc_html(ex_title(i)) + "</li>"
             end
             i++
         end
@@ -1148,13 +1553,18 @@ func rebuild_dropdown():
         until i < n:
             if examples_data.EXAMPLES[i].mode == "layout":
                 sel := examples_data.EXAMPLES[i].id == g_example_id ? " sel" : ""
-                html = html + "<li class=\"dd-item is-web" + sel + "\" id=\"dd-opt-" + examples_data.EXAMPLES[i].id + "\" role=\"menuitem\" data-id=\"" + examples_data.EXAMPLES[i].id + "\">" + esc_html(ex_title(i)) + "<span class=\"dd-badge\">" + T("badge_web") + "</span></li>"
+                html = html + "<li class=\"dd-item is-web" + sel + "\" id=\"dd-opt-" +
+                    examples_data.EXAMPLES[i].id + "\" role=\"menuitem\" data-id=\"" +
+                    examples_data.EXAMPLES[i].id + "\">" + esc_html(ex_title(i)) +
+                    "<span class=\"dd-badge\">" + T("badge_web") + "</span></li>"
             end
             i++
         end
     end
     if g_example_id == "custom":
-        html = html + "<li class=\"dd-item sel custom\" id=\"dd-opt-custom\" role=\"menuitem\" data-id=\"custom\">" + esc_html(T("custom")) + "</li>"
+        html = html +
+            "<li class=\"dd-item sel custom\" id=\"dd-opt-custom\" role=\"menuitem\" data-id=\"custom\">" +
+            esc_html(T("custom")) + "</li>"
     end
     dom.SetHtml(el_dd_list, html)
     idx := find_example(g_example_id)
@@ -1186,7 +1596,9 @@ func dd_pick(idx: int):
         item := dom.ItemAt(items, i)
         if i == pos:
             dom.AddClass(item, "focus")
-            dom.SetAttr(el_dd_list, "aria-activedescendant", "dd-opt-" + dom.GetAttr(item, "data-id"))
+            dom.SetAttr(
+                el_dd_list, "aria-activedescendant", "dd-opt-" + dom.GetAttr(item, "data-id")
+            )
         else:
             dom.RemoveClass(item, "focus")
         end
@@ -1241,6 +1653,21 @@ func on_dd_keydown(ev: i64):
     end
 end
 
+func on_dd_button_keydown(ev: i64):
+    key := dom.EventKey(ev)
+    if (key == "ArrowDown" or key == "ArrowUp") and dd_open == false:
+        dom.PreventDefault(ev)
+        set_dropdown(true)
+    end
+end
+
+func on_document_keydown(ev: i64):
+    if dom.EventKey(ev) == "Escape" and menu_open:
+        set_menu(false)
+        dom.Call0(el_menu_toggle, "focus")
+    end
+end
+
 func set_dropdown(open: bool):
     dd_open = open
     dom.SetBool(el_dd_list, "hidden", open == false)
@@ -1258,7 +1685,7 @@ func set_dropdown(open: bool):
             dom.RemoveClass(dom.ItemAt(items, i), "focus")
             i++
         end
-        dd_sel = 0 - 1
+        dd_sel = -1
     end
 end
 
@@ -1293,6 +1720,7 @@ func set_autorun(enabled: bool):
 end
 
 func copy_text(text: str):
+    back := dom.GetProp(dom.Document(), "activeElement")
     ta := dom.Create("textarea")
     dom.SetValue(ta, text)
     dom.SetStyle(ta, "position", "fixed")
@@ -1303,6 +1731,7 @@ func copy_text(text: str):
     dom.Call0(ta, "select")
     dom.CallS1(dom.Document(), "execCommand", "copy")
     dom.Remove(ta)
+    if back != 0: dom.Call0(back, "focus") end
 end
 
 func do_unflash(btn: i64, lbl: i64):
@@ -1330,8 +1759,8 @@ func set_caret(pos: int): set_sel(pos, pos) end
 func replace_range(start: int, stop: int, text: str, caret: int, kind: str):
     history.Mark(start, stop)
     val := dom.GetValue(el_code)
-    before := val.substr(0, start)
-    after := val.substr(stop, val.len() - stop)
+    before := val.Substr(0, start)
+    after := val.Substr(stop, val.Len() - stop)
     dom.SetValue(el_code, before + text + after)
     set_caret(caret)
     commit_edit(kind)
@@ -1340,20 +1769,20 @@ end
 func needs_block_end(val: str, pos: int, scaffold: str): bool:
     if g_wasm_ready == false: ret false end
     if fn_syntax_ok(val, g_lang) == "1": ret false end
-    cand := val.substr(0, pos) + scaffold + val.substr(pos, val.len() - pos)
+    cand := val.Substr(0, pos) + scaffold + val.Substr(pos, val.Len() - pos)
     ret fn_syntax_ok(cand, g_lang) == "1"
 end
 
 func current_line_prefix(val: str, pos: int): str:
     ls := line_start_of(val, pos)
-    ret val.substr(ls, pos - ls)
+    ret val.Substr(ls, pos - ls)
 end
 
 func leading_indent(line: str): str:
     mut indent := ""
     mut k := 0
-    until k < line.len() and (cc(line, k) == 32 or cc(line, k) == 9):
-        indent += line.substr(k, 1)
+    until k < line.Len() and (cc(line, k) == 32 or cc(line, k) == 9):
+        indent += line.Substr(k, 1)
         k++
     end
     ret indent
@@ -1365,18 +1794,18 @@ func auto_indent_enter():
     stop := get_sel_end()
     line := current_line_prefix(val, pos)
     indent := leading_indent(line)
-    if line.len() == 0 or cc(line, line.len() - 1) != 58:
-        replace_range(pos, stop, "\n" + indent, pos + 1 + indent.len(), "newline")
+    if line.Len() == 0 or cc(line, line.Len() - 1) != 58:
+        replace_range(pos, stop, "\n" + indent, pos + 1 + indent.Len(), "newline")
         ret
     end
     child_indent := indent + "    "
-    base := val.substr(0, pos) + val.substr(stop, val.len() - stop)
+    base := val.Substr(0, pos) + val.Substr(stop, val.Len() - stop)
     scaffold := "\n" + child_indent + "\n" + indent + end_keyword()
     if needs_block_end(base, pos, scaffold):
-        replace_range(pos, stop, scaffold, pos + 1 + child_indent.len(), "newline")
+        replace_range(pos, stop, scaffold, pos + 1 + child_indent.Len(), "newline")
         ret
     end
-    replace_range(pos, stop, "\n" + child_indent, pos + 1 + child_indent.len(), "newline")
+    replace_range(pos, stop, "\n" + child_indent, pos + 1 + child_indent.Len(), "newline")
 end
 
 func maybe_outdent_end():
@@ -1384,11 +1813,11 @@ func maybe_outdent_end():
     pos := get_sel_start()
     line := current_line_prefix(val, pos)
     indent := leading_indent(line)
-    rest := line.substr(indent.len(), line.len() - indent.len())
-    if rest != end_keyword() or indent.len() < 4: ret end
-    line_start := pos - line.len()
-    outdented := line.substr(4, line.len() - 4)
-    dom.SetValue(el_code, val.substr(0, line_start) + outdented + val.substr(pos, val.len() - pos))
+    rest := line.Substr(indent.Len(), line.Len() - indent.Len())
+    if rest != end_keyword() or indent.Len() < 4: ret end
+    line_start := pos - line.Len()
+    outdented := line.Substr(4, line.Len() - 4)
+    dom.SetValue(el_code, val.Substr(0, line_start) + outdented + val.Substr(pos, val.Len() - pos))
     set_caret(pos - 4)
 end
 
@@ -1405,7 +1834,7 @@ func line_start_of(val: str, pos: int): int:
 end
 
 func line_end_of(val: str, pos: int): int:
-    n := val.len()
+    n := val.Len()
     j := find_from(val, "\n", pos)
     if j < 0: ret n end
     ret j
@@ -1420,35 +1849,35 @@ func block_indent(outdent: bool):
     mut e_adj := e
     if e > s and e > 0 and cc(val, e - 1) == 10: e_adj = e - 1 end
     le := line_end_of(val, e_adj)
-    segment := val.substr(ls, le - ls)
-    before := val.substr(0, ls)
-    after := val.substr(le, val.len() - le)
+    segment := val.Substr(ls, le - ls)
+    before := val.Substr(0, ls)
+    after := val.Substr(le, val.Len() - le)
 
     mut out := ""
     mut first_delta := 0
     mut total_delta := 0
     mut is_first_line := true
     mut line_from := 0
-    seg_len := segment.len()
+    seg_len := segment.Len()
     mut idx := 0
     until idx <= seg_len:
         at_end := idx == seg_len
         ch := at_end ? 10 : cc(segment, idx)
         if ch == 10:
             mut delta := 0
-            mut nl := segment.substr(line_from, idx - line_from)
+            mut nl := segment.Substr(line_from, idx - line_from)
             if outdent:
                 mut rm := 0
-                until rm < 4 and rm < nl.len() and cc(nl, rm) == 32:
+                until rm < 4 and rm < nl.Len() and cc(nl, rm) == 32:
                     rm++
                 end
-                if rm == 0 and nl.len() > 0 and cc(nl, 0) == 9: rm = 1 end
+                if rm == 0 and nl.Len() > 0 and cc(nl, 0) == 9: rm = 1 end
                 if rm > 0:
-                    nl = nl.substr(rm, nl.len() - rm)
-                    delta = 0 - rm
+                    nl = nl.Substr(rm, nl.Len() - rm)
+                    delta = -rm
                 end
             else:
-                if nl.len() > 0:
+                if nl.Len() > 0:
                     nl = "    " + nl
                     delta = 4
                 end
@@ -1473,17 +1902,27 @@ end
 
 func on_gutter_move(ev: i64):
     if dragging == false: ret end
-    is_rows := dom.WinWidth() <= 900.0
-    if is_rows:
-        y := dom.EventY(ev)
-        dom.SetStyle(el_split, "--row-a", "" + y + "px")
-    else:
-        mut x := dom.EventX(ev)
-        if dir_of(g_lang) == "rtl":
-            x = dom.GetNum(el_split, "offsetLeft") + dom.GetNum(el_split, "offsetWidth") - x
-        end
-        dom.SetStyle(el_split, "--col-a", "" + x + "px")
+    if dom.GetNum(ev, "pointerId") != drag_pointer: ret end
+    if dom.GetNum(ev, "buttons") == 0.0:
+        on_gutter_up()
+        ret
     end
+    is_rows := dom.GetNum(el_gutter, "offsetWidth") > dom.GetNum(el_gutter, "offsetHeight")
+    size := dom.GetNum(el_split, is_rows ? "offsetHeight" : "offsetWidth")
+    start := dom.GetNum(el_split, is_rows ? "offsetTop" : "offsetLeft")
+    mut at := (is_rows ? dom.EventY(ev) : dom.EventX(ev)) - start
+    if is_rows == false and dir_of(g_lang) == "rtl": at = size - at end
+    room := (size - 6.0) as i64
+    if room < 2: ret end
+    mut first := (at - 3.0) as i64
+    if first < 1: first = 1 end
+    if first > room - 1: first = room - 1 end
+    set_split("" + first + "fr", "" + (room - first) + "fr")
+end
+
+func set_split(first: str, second: str):
+    dom.SetStyle(el_split, "--pane-a", first)
+    dom.SetStyle(el_split, "--pane-b", second)
 end
 
 func on_wasm_stalled():
@@ -1510,7 +1949,7 @@ func boot_wasm():
     set_status("loading", "busy")
     obj_ctor := salam_js_global("Object")
     g_module = obj_ctor()
-    salam_js_set_prop(g_module, "onRuntimeInitialized", (): ret on_wasm_ready() end)
+    salam_js_set_prop(g_module, "onRuntimeInitialized", (): ret on_wasm_init() end)
     salam_js_set_prop(g_module, "onAbort", (): ret on_wasm_failed() end)
     dom.SetProp(dom.Window(), "Module", g_module)
     script_el := dom.Create("script")
@@ -1530,7 +1969,7 @@ func on_run_click():
         g_view = "run"
         apply_view()
     end
-    run()
+    run_force()
 end
 
 func on_copy_code_click():
@@ -1565,21 +2004,21 @@ func edit_kind(ev: i64): str:
         "insertText", "insertCompositionText":
             data := dom.GetStr(ev, "data")
             if data == " " or data == "\t": ret "space" end
-            if data.char_count() != 1: ret "chunk" end
+            if data.CharCount() != 1: ret "chunk" end
             ret "type"
         end
     end
-    if it.find("delete") == 0: ret "delete" end
+    if it.Find("delete") == 0: ret "delete" end
     ret "edit"
 end
 
 func caret_into_view():
-    line_h := dom.GetStyle(el_code, "line-height").to_float()
+    line_h := dom.GetStyle(el_code, "line-height").ToFloat()
     view_h := dom.GetNum(el_code, "clientHeight")
     if line_h <= 0.0 or view_h <= 0.0: ret end
-    before := dom.GetValue(el_code).substr(0, get_sel_start())
+    before := dom.GetValue(el_code).Substr(0, get_sel_start())
     caret_line := (line_count(before) - 1) as f64
-    y := dom.GetStyle(el_code, "padding-top").to_float() + caret_line * line_h
+    y := dom.GetStyle(el_code, "padding-top").ToFloat() + caret_line * line_h
     top := dom.GetNum(el_code, "scrollTop")
     if y >= top and y + line_h <= top + view_h: ret end
     dom.SetNum(el_code, "scrollTop", y - view_h / 2.0 + line_h)
@@ -1610,7 +2049,7 @@ end
 func ac_hide():
     ac_on = false
     ac_list = ""
-    ac_sel = 0 - 1
+    ac_sel = -1
     dom.SetAttr(el_code, "aria-activedescendant", "")
     dom.SetHtml(el_ac, "")
     dom.SetBool(el_ac, "hidden", true)
@@ -1638,7 +2077,11 @@ func ac_render():
         it := complete.Item(ac_list, i)
         sel := i == ac_sel ? " sel" : ""
         idx := "" + i
-        html = html + "<span class=\"ac-item" + sel + "\" id=\"ac-opt-" + idx + "\" role=\"option\" aria-selected=\"" + (i == ac_sel ? "true" : "false") + "\" data-i=\"" + idx + "\"><b data-i=\"" + idx + "\">" + esc_html(complete.Label(it)) + "</b><i data-i=\"" + idx + "\">" + ac_kind_name(complete.Kind(it)) + "</i></span>"
+        html = html + "<span class=\"ac-item" + sel + "\" id=\"ac-opt-" + idx +
+            "\" role=\"option\" aria-selected=\"" + (i == ac_sel ? "true" : "false") +
+            "\" data-i=\"" + idx + "\"><b data-i=\"" + idx + "\">" + esc_html(
+                complete.Label(it)
+            ) + "</b><i data-i=\"" + idx + "\">" + ac_kind_name(complete.Kind(it)) + "</i></span>"
         i++
     end
     dom.SetHtml(el_ac, html)
@@ -1668,14 +2111,14 @@ func ac_refresh(force: bool):
         ac_hide()
         ret
     end
-    list := complete.Build(src.substr(ws, pos - ws), mode, g_lang)
-    if list.len() == 0:
+    list := complete.Build(src.Substr(ws, pos - ws), mode, g_lang)
+    if list.Len() == 0:
         ac_hide()
         ret
     end
     ac_list = list
     ac_start = ws
-    ac_sel = 0 - 1
+    ac_sel = -1
     ac_on = true
     ac_render()
 end
@@ -1702,7 +2145,7 @@ func ac_accept(idx: int):
     we := complete.WordEnd(src, pos)
     text := complete.Insert(complete.Item(ac_list, idx))
     ac_hide()
-    replace_range(ws, we, text, ws + text.len(), "complete")
+    replace_range(ws, we, text, ws + text.Len(), "complete")
 end
 
 func ac_keydown(ev: i64, key: str, ctrl: bool, shift: bool): bool:
@@ -1719,7 +2162,7 @@ func ac_keydown(ev: i64, key: str, ctrl: bool, shift: bool): bool:
     end
     if key == "ArrowUp":
         dom.PreventDefault(ev)
-        ac_move(0 - 1)
+        ac_move(-1)
         ret true
     end
     if key == "Escape":
@@ -1746,7 +2189,7 @@ func on_ac_mousedown(ev: i64):
     dom.PreventDefault(ev)
     s := dom.GetAttr(dom.EventTarget(ev), "data-i")
     if s == "": ret end
-    ac_accept(s.to_int())
+    ac_accept(s.ToInt())
 end
 
 func on_code_input(ev: i64):
@@ -1792,7 +2235,7 @@ func on_code_keydown(ev: i64):
         dom.PreventDefault(ev)
         s0 := get_sel_start()
         e0 := get_sel_end()
-        has_nl := dom.GetValue(el_code).substr(s0, e0 - s0).find("\n") >= 0
+        has_nl := dom.GetValue(el_code).Substr(s0, e0 - s0).Find("\n") >= 0
         if shift:
             block_indent(true)
         else has_nl:
@@ -1808,7 +2251,7 @@ func on_code_keydown(ev: i64):
         block_indent(true)
     else key == "Enter" and ctrl:
         dom.PreventDefault(ev)
-        run()
+        run_force()
     else key == "Enter" and shift == false:
         dom.PreventDefault(ev)
         auto_indent_enter()
@@ -1823,14 +2266,25 @@ func on_code_scroll():
     dom.SetStyle(el_ln_inner, "transform", "translateY(-" + top + "px)")
 end
 
-func on_gutter_down():
+func on_gutter_down(ev: i64):
+    if dragging: ret end
+    dom.PreventDefault(ev)
+    drag_pointer = dom.GetNum(ev, "pointerId")
+    _c := dom.Call1(el_gutter, "setPointerCapture", drag_pointer)
     dragging = true
     dom.AddClass(el_gutter, "dragging")
+    dom.AddClass(el_split, "resizing")
 end
 
 func on_gutter_up():
+    if dragging == false: ret end
     dragging = false
     dom.RemoveClass(el_gutter, "dragging")
+    dom.RemoveClass(el_split, "resizing")
+end
+
+func on_gutter_end(ev: i64):
+    if dom.GetNum(ev, "pointerId") == drag_pointer: on_gutter_up() end
 end
 
 func on_window_resize():
@@ -1842,6 +2296,8 @@ func wire_events():
     dom.OnEvent(el_scrim, "click", (): ret on_scrim_click() end)
     dom.OnEvent(by_id("dd-button"), "click", (): ret on_dd_button_click() end)
     dom.OnEventE(el_dd_list, "keydown", (ev: i64): ret on_dd_keydown(ev) end)
+    dom.OnEventE(query("#dd-button"), "keydown", (ev: i64): ret on_dd_button_keydown(ev) end)
+    dom.OnEventE(dom.Document(), "keydown", (ev: i64): ret on_document_keydown(ev) end)
     dom.OnEvent(el_theme_btn, "click", (): ret on_theme_click() end)
     dom.OnEvent(el_autorun_btn, "click", (): ret on_autorun_click() end)
     dom.OnEvent(el_run_btn, "click", (): ret on_run_click() end)
@@ -1853,7 +2309,7 @@ func wire_events():
     mut mi := 0
     until mi < mode_count:
         btn := dom.ItemAt(mode_list, mi)
-        m := dom.GetAttr(btn, "data-mode")
+        m := dom.GetAttr(btn, "data-value")
         dom.OnEvent(btn, "click", (): ret on_mode_seg_click(m) end)
         mi++
     end
@@ -1863,7 +2319,7 @@ func wire_events():
     mut li := 0
     until li < lang_count:
         btn := dom.ItemAt(lang_list, li)
-        l := dom.GetAttr(btn, "data-lang")
+        l := dom.GetAttr(btn, "data-value")
         dom.OnEvent(btn, "click", (): ret apply_lang(l) end)
         li++
     end
@@ -1873,7 +2329,7 @@ func wire_events():
     mut vi := 0
     until vi < view_count:
         btn := dom.ItemAt(view_list, vi)
-        v := dom.GetAttr(btn, "data-view")
+        v := dom.GetAttr(btn, "data-value")
         dom.OnEvent(btn, "click", (): ret apply_view_change(v) end)
         vi++
     end
@@ -1885,11 +2341,49 @@ func wire_events():
     dom.OnEvent(el_code, "click", (): ret ac_hide() end)
     dom.OnEventE(el_ac, "mousedown", (ev: i64): ret on_ac_mousedown(ev) end)
 
-    dom.OnEventE(el_gutter, "pointerdown", (_ev: i64): ret on_gutter_down() end)
+    dom.OnEventE(el_gutter, "pointerdown", (ev: i64): ret on_gutter_down(ev) end)
+    dom.OnEvent(el_gutter, "dblclick", (): ret set_split("", "") end)
     dom.OnWindowE("pointermove", (ev: i64): ret on_gutter_move(ev) end)
-    dom.OnWindow("pointerup", (): ret on_gutter_up() end)
+    dom.OnEventE(el_gutter, "pointerup", (ev: i64): ret on_gutter_end(ev) end)
+    dom.OnEventE(el_gutter, "pointercancel", (ev: i64): ret on_gutter_end(ev) end)
+    dom.OnEventE(el_gutter, "lostpointercapture", (ev: i64): ret on_gutter_end(ev) end)
+    dom.OnWindowE("pointerup", (ev: i64): ret on_gutter_end(ev) end)
+    dom.OnWindowE("pointercancel", (ev: i64): ret on_gutter_end(ev) end)
+    dom.OnWindow("blur", (): ret on_gutter_up() end)
     dom.OnResize((): ret on_window_resize() end)
+    dom.OnWindow("hashchange", (): ret on_hash_change() end)
     dom.OnEventE(dom.Document(), "click", (ev: i64): ret on_document_click(ev) end)
+end
+
+func read_hash(): str:
+    loc := dom.GetProp(dom.Window(), "location")
+    ret snippet.Body(dom.GetStr(loc, "hash"))
+end
+
+func clear_hash():
+    loc := dom.GetProp(dom.Window(), "location")
+    dom.SetStr(loc, "hash", "")
+end
+
+func on_hash_change():
+    h := read_hash()
+    code := snippet.Decode(snippet.Param(h, "code"))
+    if str.Len(code) == 0: ret end
+    l := snippet.Param(h, "lang")
+    if snippet.ValidLang(l) and l != g_lang: apply_lang(l) end
+    g_example_id = "custom"
+    m := snippet.Param(h, "mode")
+    if snippet.ValidMode(m) and m != g_mode: apply_mode(m) end
+    if g_view != "run":
+        g_view = "run"
+        apply_view()
+    end
+    dom.SetValue(el_code, code)
+    set_caret(0)
+    rebuild_dropdown()
+    clear_hash()
+    commit_edit("load")
+    if g_wasm_ready: run_force() end
 end
 
 func by_id(id: str): i64: ret dom.ById(id) end
@@ -1899,6 +2393,7 @@ func query(sel: str): i64: ret dom.Query(sel) end
 func Init():
     el_code = by_id("code")
     el_hl = by_id("hl")
+    el_ln = by_id("ln")
     el_ln_inner = by_id("ln-inner")
     el_edwrap = by_id("edwrap")
     el_output = by_id("output")
@@ -1935,14 +2430,27 @@ func Init():
     if saved_view != "": g_view = saved_view end
     saved_example := dom.StoreGetStr("salam_example")
     if saved_example != "": g_example_id = saved_example end
-    saved_code := dom.StoreGetStr("salam_code")
+    mut saved_code := dom.StoreGetStr("salam_code")
+    frag := read_hash()
+    shared := snippet.Decode(snippet.Param(frag, "code"))
+    shared_lang := snippet.Param(frag, "lang")
+    if snippet.ValidLang(shared_lang): g_lang = shared_lang end
+    if str.Len(shared) > 0:
+        saved_code = shared
+        g_example_id = "custom"
+        g_view = "run"
+        g_force_run = true
+        shared_mode := snippet.Param(frag, "mode")
+        if snippet.ValidMode(shared_mode): g_mode = shared_mode end
+        clear_hash()
+    end
 
     anim.Init()
     anim.SetLang(g_lang)
     apply_theme()
     dom.SetAttr(el_html, "lang", g_lang)
     apply_dir(dir_of(g_lang))
-    set_active_by_data("#lang-seg .seg-btn", "data-lang", g_lang)
+    set_active_by_data("#lang-seg .seg-btn", "data-value", g_lang)
     localize_ui()
 
     ex_idx := find_example(g_example_id)
@@ -1956,6 +2464,7 @@ func Init():
         dom.SetValue(el_code, saved_code != "" ? saved_code : ex_code(0))
     end
     history.Reset(dom.GetValue(el_code), 0, 0)
+    if g_force_run: save_code_state() end
     apply_mode(g_mode)
     set_autorun(g_autorun)
     render_highlight()

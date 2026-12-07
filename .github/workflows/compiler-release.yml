@@ -2,9 +2,6 @@
 name: 🚀 Compiler - Build & Release Binaries
 # checkov:skip=CKV_GHA_7:inputs are only ever read via env: indirection, never interpolated into a run: script
 on:
-  pull_request:
-    branches:
-      - main
   push:
     branches:
       - main
@@ -37,6 +34,9 @@ concurrency:
 jobs:
   release-guard:
     name: Release version is not taken
+    if: |
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'push' && github.ref == 'refs/heads/main' && startsWith(github.event.head_commit.message, 'release:'))
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout VERSION
@@ -44,8 +44,6 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          sparse-checkout: VERSION
-          sparse-checkout-cone-mode: false
       - name: Refuse to reuse a released version
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && startsWith(github.event.head_commit.message, 'release:')
         env:
@@ -61,6 +59,9 @@ jobs:
           echo "$tag has no published release yet"
   changes:
     needs: release-guard
+    if: |
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'push' && github.ref == 'refs/heads/main' && startsWith(github.event.head_commit.message, 'release:'))
     uses: ./.github/workflows/_changes.yml # zizmor: ignore[self-repository]
     with:
       paths: |
@@ -69,7 +70,6 @@ jobs:
         !books/*
         !editor/*
         !android/*
-        !android-webview/*
         !ios/*
         !mobile/*
         !extensions/*
@@ -308,6 +308,9 @@ jobs:
           key: extralibs-sqlite3-3530400-v6-${{ github.run_id }}
       - name: Install a seed compiler
         uses: ./.github/actions/setup-salam # zizmor: ignore[self-repository]
+        with:
+          version: '0.6.18'
+          strict: 'true'
 
       - name: Stage the musl and mingw sysroots
         run: sh tools/bash/stage-sysroots.sh --out="$GITHUB_WORKSPACE/sysroots"
@@ -364,6 +367,7 @@ jobs:
           echo "[native] embedded LLVM backend"
           ./salam llvm smoke.salam --emit-obj -o smoke.o --log-level=warn
           ./salam llvm smoke.salam --exec -o smoke_exe --log-level=warn && ./smoke_exe
+          sh tools/bash/llvm-hardfloat-check.sh ./salam
           if [ "${SELF_CONTAINED:-0}" = "1" ]; then
             echo "[cross] x86_64-linux-musl, PATH=/nonexistent (in-process LLD + embedded musl)"
             env PATH=/nonexistent SALAM_STD="$SALAM_STD" SALAM_CACHE=/tmp/sc \
@@ -471,6 +475,7 @@ jobs:
           mkdir -p "$DIST"
           cp salam "$DIST/salam"
           cp -r std "$DIST/std"
+          sh tools/bash/stage-mobile.sh "$DIST"
           cp README.md LICENSE "$DIST/" 2>/dev/null || true
           {
             echo "Salam for Linux (x86_64) - flagship self-contained toolchain."
@@ -478,7 +483,7 @@ jobs:
             echo "No installation needed. From this folder:"
             echo ""
             echo "  ./salam version"
-            echo "  ./salam exec  app.salam                               (interpreter)"
+            echo "  ./salam run app.salam --backend=vm   (interpreter)"
             echo "  ./salam llvm  app.salam --jit                         (run via built-in LLVM)"
             echo "  ./salam build app.salam -o app                        (native binary)"
             if [ "${SELF_CONTAINED:-0}" = "1" ]; then
@@ -537,13 +542,17 @@ jobs:
           musl-gcc --version | head -1
       - name: Install a seed compiler
         uses: ./.github/actions/setup-salam # zizmor: ignore[self-repository]
+        with:
+          version: '0.6.18'
+          strict: 'true'
       - name: Build a fully static salam against musl
         run: |
           set -eu
-          printf '#!/bin/sh\nexec musl-gcc -static "$@"\n' > /tmp/musl-static-cc
-          chmod +x /tmp/musl-static-cc
+          mkdir -p /tmp/musl-shim
+          printf '#!/bin/sh\nexec musl-gcc -static "$@"\n' > /tmp/musl-shim/musl-static-cc
+          chmod +x /tmp/musl-shim/musl-static-cc
 
-          sh tools/bash/build-selfhost.sh -- --backend=c --cc=/tmp/musl-static-cc
+          PATH="/tmp/musl-shim:$PATH" sh tools/bash/build-selfhost.sh -- --backend=c --cc=musl-static-cc
       - name: It must be static, and it must run
         run: |
           set -eu
@@ -557,7 +566,7 @@ jobs:
           fi
           SALAM_STD="$PWD/std" ./salam version
           printf 'func main:\n    println "ok-musl"\nend\n' > smoke.salam
-          SALAM_STD="$PWD/std" ./salam exec smoke.salam
+          SALAM_STD="$PWD/std" ./salam run smoke.salam --backend=vm
           rm -f smoke.salam
       - name: Stage versioned archive
         run: |
@@ -567,6 +576,7 @@ jobs:
           mkdir -p "$DIST"
           cp salam "$DIST/salam"
           cp -r std "$DIST/std"
+          sh tools/bash/stage-mobile.sh "$DIST"
           cp README.md LICENSE "$DIST/" 2>/dev/null || true
           {
             echo "Salam for Linux (x86_64, static musl)."
@@ -578,7 +588,7 @@ jobs:
             echo "glibc bundle would not start."
             echo ""
             echo "  ./salam version"
-            echo "  ./salam exec  app.salam            (interpreter)"
+            echo "  ./salam run app.salam --backend=vm   (interpreter)"
             echo "  ./salam build app.salam -o app     (native binary; needs a C compiler)"
             echo ""
             echo "It carries no embedded LLVM or sysroots, so it cannot cross-compile"
@@ -628,7 +638,8 @@ jobs:
           PKGS_BEFORE=$(fingerprint "$HOME/Library/Caches/Homebrew/downloads")
 
           brew untap aws/tap || true
-          brew install llvm@22 ccache
+          brew install ccache
+          brew install --skip-link llvm@22 || brew install llvm@22
 
           brew link --overwrite --force llvm@22 \
             || echo "::warning::brew could not link llvm@22; the absolute prefix below still governs the build"
@@ -678,6 +689,9 @@ jobs:
             ccache-macos-
       - name: Install a seed compiler
         uses: ./.github/actions/setup-salam # zizmor: ignore[self-repository]
+        with:
+          version: '0.6.18'
+          strict: 'true'
 
       - name: Build salam for macOS (embedded static LLVM)
         run: |
@@ -735,12 +749,13 @@ jobs:
           mkdir -p "$DIST"
           cp salam "$DIST/salam"
           cp -r std "$DIST/std"
+          sh tools/bash/stage-mobile.sh "$DIST"
           sh tools/bash/stage-wasi-sysroot.sh --out="$DIST/sysroots/wasm32-wasi"
           cp README.md LICENSE "$DIST/" 2>/dev/null || true
           {
             echo "Salam for macOS - embedded LLVM toolchain."
             echo ""
-            echo "  ./salam exec  app.salam            (interpreter)"
+            echo "  ./salam run app.salam --backend=vm   (interpreter)"
             echo "  ./salam llvm  app.salam --jit      (run via built-in LLVM)"
             echo "  ./salam build app.salam -o app     (native binary; uses the system"
             echo "                                      clang/ld that ship with Xcode CLT)"
@@ -764,6 +779,236 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: salam-macos
+          path: salam
+  build-macos-intel-seed:
+    needs: [changes, build-linux]
+    if: needs.changes.outputs.run == 'true'
+    name: Cross-build the macOS Intel seed compiler
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    continue-on-error: true
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Use this run's Linux salam as the cross compiler
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: salam-linux
+          path: /tmp/host-salam
+      - name: Emit the compiler as C for x86_64 macOS
+        run: |
+          set -eu
+          chmod +x /tmp/host-salam/salam
+          export SALAM_STD="$PWD/std"
+          mkdir -p emit
+          cd emit
+          /tmp/host-salam/salam build --backend=c --emit-c --target=x86_64-apple-darwin \
+            ../compiler/main.salam -o intel-seed --log-level=warn || true
+          n=$(find .salam-build -name 'salam_mod_*.c' | wc -l)
+          echo "emitted $n C files"
+          [ "$n" -gt 50 ] || { echo "::error::too few C files were emitted"; exit 1; }
+          tar -czf ../intel-seed-c.tar.gz .salam-build
+          ls -la ../intel-seed-c.tar.gz
+      - name: Upload the generated C
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: salam-macos-intel-seed-c
+          path: intel-seed-c.tar.gz
+  build-macos-intel:
+    needs: [changes, build-macos-intel-seed]
+    continue-on-error: true
+    if: needs.changes.outputs.run == 'true'
+    name: Build Salam for macOS (Intel)
+    runs-on: macos-15-intel
+    timeout-minutes: 60
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Restore Homebrew downloads
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/Library/Caches/Homebrew/downloads
+          key: brew-dl-intel-${{ runner.arch }}-${{ github.run_id }}
+          restore-keys: |
+            brew-dl-intel-${{ runner.arch }}-
+      - name: Install dependencies (static LLVM)
+        id: brewdeps
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_INSTALL_CLEANUP: '1'
+        run: |
+          fingerprint() {
+            find "$1" -type f 2>/dev/null \
+              | LC_ALL=C sort | shasum -a 256 | cut -d' ' -f1
+          }
+          mkdir -p "$HOME/Library/Caches/Homebrew/downloads"
+          PKGS_BEFORE=$(fingerprint "$HOME/Library/Caches/Homebrew/downloads")
+
+          brew untap aws/tap || true
+          brew install ccache
+          brew install --skip-link llvm@22 || brew install llvm@22
+
+          brew link --overwrite --force llvm@22 \
+            || echo "::warning::brew could not link llvm@22; the absolute prefix below still governs the build"
+
+          LLVM_PREFIX="$(brew --prefix llvm@22)"
+          echo "$LLVM_PREFIX/bin" >> "$GITHUB_PATH"
+
+          LLVM_VER="$("$LLVM_PREFIX/bin/llvm-config" --version)"
+          echo "llvm-config: $LLVM_VER  ($LLVM_PREFIX)"
+          case "$LLVM_VER" in
+          22.*) ;;
+          *)
+              echo "::error::expected LLVM 22 from the llvm@22 keg, got $LLVM_VER"
+              exit 1
+              ;;
+          esac
+
+          if command -v llvm-config >/dev/null 2>&1; then
+              BARE_VER="$(llvm-config --version 2>/dev/null || echo unknown)"
+              echo "bare llvm-config on PATH: $BARE_VER"
+              case "$BARE_VER" in
+              22.*) ;;
+              *) echo "::warning::a bare llvm-config on PATH is $BARE_VER, not 22" ;;
+              esac
+          fi
+
+          PKGS_AFTER=$(fingerprint "$HOME/Library/Caches/Homebrew/downloads")
+          if [ -n "$PKGS_AFTER" ] && [ "$PKGS_BEFORE" = "$PKGS_AFTER" ]; then
+            echo 'changed=false' >> "$GITHUB_OUTPUT"
+            echo 'download cache unchanged; skipping cache save'
+          else
+            echo 'changed=true' >> "$GITHUB_OUTPUT"
+            echo 'download cache changed; a fresh entry will be saved'
+          fi
+      - name: Save Homebrew downloads
+        if: steps.brewdeps.outputs.changed == 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/Library/Caches/Homebrew/downloads
+          key: brew-dl-intel-${{ runner.arch }}-${{ github.run_id }}
+      - name: Cache ccache (macOS)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.ccache
+          key: ccache-macos-intel-${{ github.run_id }}
+          restore-keys: |
+            ccache-macos-intel-
+      - name: Download the generated C for the seed compiler
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: salam-macos-intel-seed-c
+          path: seed-c
+      - name: Compile the seed compiler natively
+        run: |
+          set -eu
+          mkdir -p seed
+          tar -xzf seed-c/intel-seed-c.tar.gz -C seed-c
+          cd seed-c/.salam-build
+          cat > cc-one.sh <<'EOF'
+          #!/bin/sh
+          exec clang -O1 -w -I. -c "$1" -o "${1%.c}.o"
+          EOF
+          chmod +x cc-one.sh
+          find . -maxdepth 1 -name 'salam_mod_*.c' -print0 \
+            | xargs -0 -n 1 -P "$(sysctl -n hw.ncpu)" ./cc-one.sh
+          clang -o "$GITHUB_WORKSPACE/seed/salam" salam_mod_*.o -lm -lpthread \
+            -framework CoreFoundation -framework Security
+          cd "$GITHUB_WORKSPACE"
+          file seed/salam
+          chmod +x seed/salam
+          echo "$PWD/seed" >> "$GITHUB_PATH"
+          seed/salam version
+      - name: Build salam for macOS (embedded static LLVM)
+        run: |
+          set -eu
+          LLVM_PREFIX="$(brew --prefix llvm@22)"
+          sh std/llvm/native/build.sh \
+            --llvm-config "$LLVM_PREFIX/bin/llvm-config" --out "$GITHUB_WORKSPACE"
+          mkdir -p "$GITHUB_WORKSPACE/maclibs"
+          zstd_a="$(brew --prefix zstd)/lib/libzstd.a"
+          [ -f "$zstd_a" ] || {
+            echo "::error::no static libzstd at $zstd_a - the only other thing -lzstd" >&2
+            echo "  could resolve to is the dylib, which the check below rejects." >&2
+            exit 1
+          }
+          cp "$zstd_a" "$GITHUB_WORKSPACE/maclibs/"
+          sh tools/bash/build-selfhost.sh --llvm="$GITHUB_WORKSPACE" \
+            -- --libpath="$GITHUB_WORKSPACE/maclibs"
+          ./salam version
+      - name: Verify salam is self-contained (no Homebrew dylibs)
+        run: |
+          set -eu
+          echo "dylib dependencies of salam:"
+          otool -L salam
+          bad=$(otool -L salam | awk 'NR > 1 { print $1 }' \
+            | grep -E '^(/opt/homebrew/|/usr/local/(opt|Cellar|lib)/|.*/Cellar/)' || true)
+          if [ -n "$bad" ]; then
+            echo "ERROR: salam links non-system dylibs that will not exist on a user's Mac:"
+            echo "$bad"
+            echo ""
+            echo "These are Homebrew Cellar paths, usually versioned. dyld aborts at"
+            echo "startup on any machine without that exact formula version installed."
+            echo "Either drop the library, or link its"
+            echo "static archive instead of the dylib."
+            exit 1
+          fi
+          echo "OK: salam only links macOS system libraries."
+      - name: Smoke-test the embedded LLVM backend
+        run: |
+          export SALAM_STD="$PWD/std"
+          printf 'func main:\n    println "ok-llvm"\nend\n' > smoke.salam
+          ./salam llvm smoke.salam --emit-obj -o smoke.o --log-level=warn
+          ./salam llvm smoke.salam --exec -o smoke_exe --log-level=warn && ./smoke_exe
+          rm -f smoke.salam smoke_exe smoke.o salam_mod_*.c salam_mod_*.h
+      - name: Validate test suite (release gate)
+        if: env.RELEASE_TESTS == 'true' && (startsWith(github.event.head_commit.message, 'release:') || (github.event_name == 'workflow_dispatch' && inputs.nightly))
+        run: |
+          SALAM="$GITHUB_WORKSPACE/salam" sh tools/bash/run-tests.sh exec errors layout llvm 2>&1 | tee /tmp/tests.log || true
+          grep -qE 'RESULT: [0-9]+ passed, 0 failed' /tmp/tests.log \
+            || { echo "::error::macOS test suite failed - blocking release"; exit 1; }
+      - name: Stage versioned archive
+        run: |
+          set -eu
+          VERSION=$(tr -d ' \t\r\n' < VERSION)
+          DIST="salam-macos-x86_64"
+          mkdir -p "$DIST"
+          cp salam "$DIST/salam"
+          cp -r std "$DIST/std"
+          sh tools/bash/stage-mobile.sh "$DIST"
+          sh tools/bash/stage-wasi-sysroot.sh --out="$DIST/sysroots/wasm32-wasi"
+          cp README.md LICENSE "$DIST/" 2>/dev/null || true
+          {
+            echo "Salam for macOS - embedded LLVM toolchain."
+            echo ""
+            echo "  ./salam run app.salam --backend=vm   (interpreter)"
+            echo "  ./salam llvm  app.salam --jit      (run via built-in LLVM)"
+            echo "  ./salam build app.salam -o app     (native binary; uses the system"
+            echo "                                      clang/ld that ship with Xcode CLT)"
+            echo ""
+            echo "Note: macOS cannot be a fully-static, self-contained cross-compiler."
+            echo "Apple does not permit statically linking libSystem and the macOS SDK"
+            echo "is not redistributable, so linking uses Apple's toolchain. Cross-"
+            echo "compiling FROM Linux/Windows TO macOS is likewise not supported."
+          } > "$DIST/RUN-ME.txt"
+          zip -r "salam-${VERSION}-macos-x86_64.zip" "$DIST" >/dev/null
+          tar -czf "salam-${VERSION}-macos-x86_64.tar.gz" "$DIST"
+          ls -la "salam-${VERSION}-macos-x86_64.zip" "salam-${VERSION}-macos-x86_64.tar.gz"
+      - name: Upload versioned archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: salam-macos-intel-zip
+          path: |
+            salam-*-macos-x86_64.zip
+            salam-*-macos-x86_64.tar.gz
+      - name: Upload artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: salam-macos-intel
           path: salam
   build-windows:
     needs: changes
@@ -1007,6 +1252,9 @@ jobs:
       - name: Install a seed compiler
         id: seed
         uses: ./.github/actions/setup-salam # zizmor: ignore[self-repository]
+        with:
+          version: '0.6.18'
+          strict: 'true'
 
       - name: Build salam.exe (embedded LLVM; best-effort LLD + mingw/musl sysroots)
         shell: 'C:\msys64\usr\bin\bash.exe --login -eo pipefail "{0}"'
@@ -1033,7 +1281,8 @@ jobs:
           done
           for x in libbcrypt.a libole32.a liboleaut32.a libuuid.a libgdi32.a \
             libcomdlg32.a libwinspool.a libpsapi.a libiphlpapi.a libsecur32.a \
-            libwinmm.a libversion.a libnetapi32.a libuserenv.a libdbghelp.a; do
+            libwinmm.a libversion.a libnetapi32.a libuserenv.a libdbghelp.a \
+            libimm32.a libpowrprof.a; do
             f=$(find /mingw64 -name "$x" 2>/dev/null | head -1)
             [ -n "$f" ] && cp "$f" "$SR/" || true
           done
@@ -1129,7 +1378,7 @@ jobs:
             echo "No installation needed. From this folder:"
             echo ""
             echo "  salam.exe version"
-            echo "  salam.exe exec  myprogram.salam              (tree-walking interpreter)"
+            echo "  salam.exe run myprogram.salam --backend=vm   (tree-walking interpreter)"
             echo "  salam.exe build myprogram.salam              (C backend via bundled tcc)"
             echo "  salam.exe llvm  myprogram.salam --jit        (run via the built-in LLVM)"
             echo "  salam.exe llvm  myprogram.salam --exec       (native exe via built-in LLVM)"
@@ -1512,7 +1761,7 @@ jobs:
               echo "No installation needed. From this folder:"
               echo ""
               echo "  salam.exe version"
-              echo "  salam.exe exec  myprogram.salam              (tree-walking interpreter)"
+              echo "  salam.exe run myprogram.salam --backend=vm   (tree-walking interpreter)"
               echo "  salam.exe build myprogram.salam              (C backend via bundled tcc)"
               echo "  salam.exe llvm  myprogram.salam --jit        (run via the built-in LLVM)"
               echo "  salam.exe llvm  myprogram.salam --exec       (native exe via built-in LLVM)"
@@ -1526,7 +1775,7 @@ jobs:
               echo "to an interpreter + tcc-only build - see the CI log for why."
               echo ""
               echo "  salam.exe version"
-              echo "  salam.exe exec  myprogram.salam    (tree-walking interpreter)"
+              echo "  salam.exe run myprogram.salam --backend=vm   (tree-walking interpreter)"
               echo "  salam.exe build myprogram.salam    (native exe via bundled 32-bit tcc)"
             fi
           } > "$DIST/RUN-ME.txt"
@@ -1571,47 +1820,195 @@ jobs:
 
   build-windows-arm64:
     if: needs.changes.outputs.run == 'true'
-    name: Build Salam for Windows on Arm (native backend, built-in linker)
+    name: Build Salam for Windows on Arm (cross-compiled static LLVM+LLD)
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 180
     continue-on-error: true
     needs: [changes, build-linux]
     env:
       LLVM_MINGW: llvm-mingw-20261020-ucrt-ubuntu-22.04-x86_64
+      LLVM_BUILD_MINGW: llvm-mingw-20260616-ucrt-ubuntu-22.04-x86_64
+      LLVM_BUILD_MINGW_SHA256: 534b92e067b22a6b4441f48ae9240a3341b17825d04d577eab0cf85c44b4deda
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Install cross-build prerequisites (cmake, ninja)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build cmake
+      - name: Fetch the llvm-mingw toolchains
+        run: |
+          set -eu
+          curl -fsSL --retry 3 -o /tmp/llvm-mingw-arm64.tar.xz \
+            "https://github.com/mstorsjo/llvm-mingw/releases/download/20261020/${LLVM_MINGW}.tar.xz"
+          echo "55064b60b991a1e1e8090b8c2f84e82b22cfe5903d12c159d65064cf5e8ae335  /tmp/llvm-mingw-arm64.tar.xz" | sha256sum -c -
+          tar -xJf /tmp/llvm-mingw-arm64.tar.xz -C /tmp
+          curl -fsSL --retry 3 -o /tmp/llvm-mingw-build.tar.xz \
+            "https://github.com/mstorsjo/llvm-mingw/releases/download/20260616/${LLVM_BUILD_MINGW}.tar.xz"
+          echo "${LLVM_BUILD_MINGW_SHA256}  /tmp/llvm-mingw-build.tar.xz" | sha256sum -c -
+          tar -xJf /tmp/llvm-mingw-build.tar.xz -C /tmp
+          rm -f /tmp/llvm-mingw-arm64.tar.xz /tmp/llvm-mingw-build.tar.xz
+
+      - name: Restore static LLVM+LLD built for aarch64-w64-mingw32
+        id: cache-llvm-arm64
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /tmp/llvm-arm64-install
+          key: llvm-arm64-mingw32-static-llvmorg-22.1.8-v1
+
+      - name: Build static LLVM+LLD for aarch64-w64-mingw32 (cache miss only - slow)
+        if: steps.cache-llvm-arm64.outputs.cache-hit != 'true'
+        run: |
+          set -eu
+          TC="/tmp/${LLVM_BUILD_MINGW}/bin"
+          git clone --depth 1 --branch llvmorg-22.1.8 --filter=blob:none --sparse \
+            https://github.com/llvm/llvm-project.git /tmp/llvm-src
+          git -C /tmp/llvm-src sparse-checkout set llvm lld cmake third-party libunwind
+
+          echo "--- stage 1: native llvm-tblgen (build-time tool, must match the LLVM source tag) ---"
+          cmake -G Ninja -S /tmp/llvm-src/llvm -B /tmp/llvm-native-build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DLLVM_TARGETS_TO_BUILD=X86 \
+            -DLLVM_ENABLE_PROJECTS="" \
+            -DLLVM_INCLUDE_TESTS=OFF -DLLVM_INCLUDE_EXAMPLES=OFF -DLLVM_INCLUDE_BENCHMARKS=OFF
+          ninja -C /tmp/llvm-native-build llvm-tblgen
+
+          echo "--- stage 2: cross-compiled static LLVM+LLD for aarch64-w64-mingw32 ---"
+          cmake -G Ninja -S /tmp/llvm-src/llvm -B /tmp/llvm-cross-build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX=/tmp/llvm-arm64-install \
+            -DCMAKE_SYSTEM_NAME=Windows \
+            -DCMAKE_SYSTEM_PROCESSOR=ARM64 \
+            -DCMAKE_C_COMPILER="$TC/aarch64-w64-mingw32-clang" \
+            -DCMAKE_CXX_COMPILER="$TC/aarch64-w64-mingw32-clang++" \
+            -DCMAKE_AR="$TC/aarch64-w64-mingw32-ar" \
+            -DCMAKE_RANLIB="$TC/aarch64-w64-mingw32-ranlib" \
+            -DLLVM_TABLEGEN=/tmp/llvm-native-build/bin/llvm-tblgen \
+            -DLLVM_HOST_TRIPLE=aarch64-w64-windows-gnu \
+            -DLLVM_DEFAULT_TARGET_TRIPLE=aarch64-w64-windows-gnu \
+            -DLLVM_ENABLE_PROJECTS=lld \
+            -DLLVM_TARGETS_TO_BUILD="X86;AArch64;ARM;RISCV;WebAssembly" \
+            -DLLVM_BUILD_TOOLS=OFF -DLLVM_BUILD_UTILS=OFF -DLLD_BUILD_TOOLS=OFF \
+            -DLLVM_INCLUDE_TESTS=OFF -DLLVM_INCLUDE_EXAMPLES=OFF -DLLVM_INCLUDE_BENCHMARKS=OFF \
+            -DLLVM_ENABLE_ZLIB=OFF -DLLVM_ENABLE_ZSTD=OFF -DLLVM_ENABLE_LIBXML2=OFF \
+            -DLLVM_ENABLE_TERMINFO=OFF -DLLVM_ENABLE_LIBEDIT=OFF \
+            -DBUILD_SHARED_LIBS=OFF -DLLVM_ENABLE_ASSERTIONS=OFF
+          ninja -C /tmp/llvm-cross-build install
+          for f in lib/liblldCommon.a lib/liblldCOFF.a lib/libLLVMCore.a include/lld/Common/Driver.h; do
+            [ -f "/tmp/llvm-arm64-install/$f" ] || { echo "::error::the LLVM install has no $f"; exit 1; }
+          done
+          du -sh /tmp/llvm-arm64-install/lib /tmp/llvm-arm64-install/include
+          rm -rf /tmp/llvm-src /tmp/llvm-native-build /tmp/llvm-cross-build
+
+      - name: Save static LLVM+LLD for aarch64-w64-mingw32
+        if: steps.cache-llvm-arm64.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /tmp/llvm-arm64-install
+          key: ${{ steps.cache-llvm-arm64.outputs.cache-primary-key }}
+
       - name: Use this run's Linux salam as the cross-compiler
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: salam-linux
           path: /tmp/host-salam
-      - name: Fetch llvm-mingw
+
+      - name: Build salam.exe with embedded static LLVM+LLD
         run: |
           set -eu
           chmod +x /tmp/host-salam/salam
-          curl -fsSL --retry 3 -o /tmp/llvm-mingw-arm64.tar.xz \
-            "https://github.com/mstorsjo/llvm-mingw/releases/download/20261020/${LLVM_MINGW}.tar.xz"
-          echo "55064b60b991a1e1e8090b8c2f84e82b22cfe5903d12c159d65064cf5e8ae335  /tmp/llvm-mingw-arm64.tar.xz" | sha256sum -c -
-          tar -xJf /tmp/llvm-mingw-arm64.tar.xz -C /tmp
+          TC="/tmp/${LLVM_BUILD_MINGW}/bin"
+
+          cat > /tmp/fake-llvm-config << 'FAKE_LLVM_CONFIG_EOF'
+          #!/usr/bin/env bash
+          set -eu
+          LIBDIR="/tmp/llvm-arm64-install/lib"
+          INCDIR="/tmp/llvm-arm64-install/include"
+          for arg in "$@"; do
+            case "$arg" in
+              --includedir) echo "$INCDIR" ;;
+              --libdir) echo "$LIBDIR" ;;
+              --bindir) echo "/tmp/llvm-arm64-install/bin" ;;
+              --version) echo "22.1.8" ;;
+              --ldflags) echo "-L$LIBDIR" ;;
+              --system-libs) echo "-lpsapi -lshell32 -lole32 -luuid -ladvapi32 -lws2_32 -lntdll" ;;
+              --cxxflags) echo "-I$INCDIR -std=c++17 -fno-exceptions -fno-rtti" ;;
+              --libs)
+                for f in "$LIBDIR"/lib*.a; do
+                  b=$(basename "$f" .a)
+                  printf -- '-l%s ' "${b#lib}"
+                done
+                echo
+                ;;
+            esac
+          done
+          FAKE_LLVM_CONFIG_EOF
+          chmod +x /tmp/fake-llvm-config
+
+          WITH_LLD=1 AR="$TC/llvm-ar" CC="$TC/aarch64-w64-mingw32-clang" \
+            CXX="$TC/aarch64-w64-mingw32-clang++" \
+            sh std/llvm/native/build.sh --llvm-config /tmp/fake-llvm-config \
+            --out "$RUNNER_TEMP/llvm-arm64-shim"
+
+          sysroot="/tmp/${LLVM_BUILD_MINGW}/aarch64-w64-mingw32/lib"
+          rt=$(find "/tmp/${LLVM_BUILD_MINGW}/lib/clang" -name libclang_rt.builtins-aarch64.a -path '*windows*' | head -1)
+          [ -n "$rt" ] || { echo "::error::no compiler-rt builtins for aarch64 Windows"; exit 1; }
+          cp "$rt" "$sysroot/libgcc.a"
+          "$TC/llvm-ar" rcs "$sysroot/libgcc_eh.a"
+
+          SALAM_SYSROOTS="/tmp/${LLVM_BUILD_MINGW}" sh tools/bash/build-selfhost.sh \
+            --seed=/tmp/host-salam/salam --llvm="$RUNNER_TEMP/llvm-arm64-shim" \
+            --output="$GITHUB_WORKSPACE/salam.exe" \
+            -- --target=aarch64-w64-windows-gnu --linker=system --libpath="$sysroot" \
+            -DSALAM_LLVM_MINGW_CLANG
+          file salam.exe
+          file salam.exe | grep -qi aarch64
+
+      - name: Verify salam.exe imports only Windows system DLLs
+        run: |
+          set -eu
+          OBJDUMP="/tmp/${LLVM_BUILD_MINGW}/bin/llvm-objdump"
+          imports=$("$OBJDUMP" -p salam.exe | grep -i 'DLL Name')
+          echo "$imports"
+          if echo "$imports" | grep -iE 'libzstd|libstdc\+\+|libgcc|libwinpthread|libxml2|libz\.dll|zlib|libz3|libffi|libLLVM|libc\+\+|libunwind'; then
+            echo "::error::salam.exe depends on non-system DLLs"
+            exit 1
+          fi
+
       - name: Package salam.exe, std and the aarch64 runtime
         run: |
           set -eu
-          SALAM_STD="$PWD/std" sh tools/bash/package-winarm.sh /tmp/host-salam/salam "/tmp/${LLVM_MINGW}" salam-windows-arm64
+          sh tools/bash/package-winarm.sh salam.exe "/tmp/${LLVM_MINGW}" salam-windows-arm64
           cp VERSION salam-windows-arm64/
-          file salam-windows-arm64/salam.exe
+          cp README.md salam-windows-arm64/
+          {
+            echo "Salam for Windows on Arm - fully static, embedded LLVM+LLD toolchain."
+            echo ""
+            echo "No installation needed. From this folder:"
+            echo ""
+            echo "  salam.exe version"
+            echo "  salam.exe run myprogram.salam --backend=vm   (tree-walking interpreter)"
+            echo "  salam.exe build myprogram.salam                   (native backend, the default)"
+            echo "  salam.exe build myprogram.salam --backend=llvm    (optimized by the built-in LLVM)"
+            echo "  salam.exe llvm  myprogram.salam --jit             (run via the built-in LLVM)"
+            echo "  salam.exe llvm  myprogram.salam --exec            (native exe via built-in LLVM)"
+            echo ""
+            echo "LLVM + LLD are compiled into salam.exe itself - no clang needed and"
+            echo "no separate DLLs. The C backend needs a C compiler of your own; this"
+            echo "bundle has no tcc."
+          } > salam-windows-arm64/RUN-ME.txt
       - name: Zip the Windows on Arm bundle
         run: |
           VERSION=$(tr -d ' \t\r\n' < VERSION)
           zip -qr "salam-${VERSION}-windows-arm64.zip" salam-windows-arm64
           tar -czf "salam-${VERSION}-windows-arm64.tar.gz" salam-windows-arm64
           ls -la "salam-${VERSION}-windows-arm64.zip" "salam-${VERSION}-windows-arm64.tar.gz"
-      - name: Upload the Windows on Arm bundle
+      - name: Upload the untested Windows on Arm bundle
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: salam-windows-arm64-bundle
+          name: salam-windows-arm64-untested
           path: |
             salam-*-windows-arm64.zip
             salam-*-windows-arm64.tar.gz
@@ -1620,6 +2017,7 @@ jobs:
     if: needs.changes.outputs.run == 'true'
     name: Smoke-test the Windows on Arm bundle on Windows on Arm
     runs-on: windows-11-arm
+    timeout-minutes: 30
     continue-on-error: true
     needs: [changes, build-windows-arm64]
     steps:
@@ -1630,7 +2028,7 @@ jobs:
       - name: Download the bundle
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: salam-windows-arm64-bundle
+          name: salam-windows-arm64-untested
           path: bundle
       - name: Build and run programs with nothing else installed
         shell: bash
@@ -1638,89 +2036,108 @@ jobs:
           set -eu
           cd bundle
           tar -xzf salam-*-windows-arm64.tar.gz
-          ./salam-windows-arm64/salam.exe version
-          sh ../tools/bash/native-host-check.sh salam-windows-arm64/salam.exe ../tests/en/llvm/ll_fib.salam ../tests/en/llvm/ll_hashmap.salam ../tests/en/llvm/ll_float.salam
+          salam="$PWD/salam-windows-arm64/salam.exe"
+          set -- ../tests/en/llvm/ll_fib.salam ../tests/en/llvm/ll_hashmap.salam ../tests/en/llvm/ll_float.salam
+          "$salam" version
+          echo "default backend"
+          sh ../tools/bash/native-host-check.sh "$salam" "$@"
+          echo "LLVM backend and in-process LLD"
+          NATIVE_HOST_FLAGS="--backend=llvm --linker=system" \
+            sh ../tools/bash/native-host-check.sh "$salam" "$@"
+      - name: Run through the embedded LLVM (--exec and --jit)
+        shell: bash
+        run: |
+          set -eu
+          salam="$PWD/bundle/salam-windows-arm64/salam.exe"
+          mkdir smoke
+          cd smoke
+          printf 'func main:\n    println "ok-llvm"\nend\n' > smoke.salam
+          "$salam" llvm smoke.salam --exec -o smoke-exec.exe --log-level=warn
+          got=$(./smoke-exec.exe | tr -d '\r')
+          [ "$got" = ok-llvm ] || { echo "::error::--exec printed '$got'"; exit 1; }
+          got=$("$salam" llvm smoke.salam --jit --log-level=warn | tr -d '\r')
+          [ "$got" = ok-llvm ] || { echo "::error::--jit printed '$got'"; exit 1; }
+          for target in x86_64-w64-windows-gnu i686-w64-windows-gnu aarch64-w64-windows-gnu \
+            x86_64-linux-musl aarch64-linux-musl arm-linux-musleabihf riscv64-linux-musl wasm32-wasi; do
+            echo "emit-obj $target"
+            "$salam" llvm smoke.salam --target="$target" --emit-obj -o "$target.o" --log-level=warn
+            [ -s "$target.o" ] || { echo "::error::no object for $target"; exit 1; }
+          done
+      - name: Upload the tested Windows on Arm bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: salam-windows-arm64-bundle
+          path: |
+            bundle/salam-*-windows-arm64.zip
+            bundle/salam-*-windows-arm64.tar.gz
 
   build-linux-i686:
-    needs: changes
+    needs: [changes, build-linux]
     if: needs.changes.outputs.run == 'true'
-    name: Build Salam for Linux (32-bit / i686, embedded LLVM+LLD)
+    name: Build Salam for Linux (32-bit / i686, cross-compiled static LLVM+LLD)
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 180
     continue-on-error: true
+    env:
+      MUSL_TOOLCHAIN: i686-unknown-linux-musl
+      MUSL_TOOLCHAIN_RELEASE: '20261001'
+      MUSL_TOOLCHAIN_SHA256: d433bfbe9e5f7daea61e76fbe5ba28050750ec853cc69a2311fe3479ec3f7f34
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Stage cross sysroots on host (system musl + mingw-w64) for the i686 container to embed
+      - name: Install cross-build prerequisites (cmake, ninja, mingw-w64)
         run: |
           sudo apt-get update
-          sudo apt-get install -y musl-tools musl-dev mingw-w64
-          sh tools/bash/stage-sysroots.sh --out="$GITHUB_WORKSPACE/sysroots"
-          sh tools/bash/stage-wasi-sysroot.sh --out="$GITHUB_WORKSPACE/sysroots/wasm32-wasi"
-          ls -la sysroots
-      - name: Cache ccache (Linux i686)
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: /tmp/ccache-i686
-          key: ccache-linux-i686-v2-${{ github.run_id }}
-          restore-keys: |
-            ccache-linux-i686-v2-
-      - name: Fetch a seed compiler for the container
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: sh tools/bash/fetch-seed.sh --slug linux-i686 --out "$GITHUB_WORKSPACE/seed"
-
-      - name: Build + smoke-test inside an i386/debian container (native - no QEMU needed for i386 on amd64)
+          sudo apt-get install -y ninja-build cmake mingw-w64
+      - name: Fetch the musl cross toolchain
         run: |
           set -eu
-          mkdir -p /tmp/ccache-i686
-          docker run --rm --platform=linux/386 \
-            -v "$PWD:/work" -w /work \
-            -v /tmp/ccache-i686:/root/.ccache \
-            -e CCACHE_DIR=/root/.ccache \
-            i386/debian:sid bash -euxc '
-              apt-get update
-              PKGS="build-essential ca-certificates ccache file git cmake ninja-build llvm-22-dev liblld-22-dev libpolly-22-dev libzstd-dev zlib1g-dev"
-              if ! apt-get install -y --no-install-recommends $PKGS; then
-                echo "::warning::i386 dependency resolution failed - retrying with the amd64 index as an Architecture: all fallback."
-                printf "deb [arch=amd64] http://deb.debian.org/debian sid main\n" > /etc/apt/sources.list.d/arch-all-fallback.list
-                apt-get update
-                apt-get install -y --no-install-recommends $PKGS
-              fi
-              git config --global --add safe.directory /work
-              ccache --max-size=300M >/dev/null 2>&1 || true
-              MUSL_SR=/work/sysroots/x86_64-linux-musl
-              MINGW_SR=/work/sysroots/x86_64-w64-mingw32
-              sh std/llvm/native/build.sh --llvm-config llvm-config-22 --out /work
-              sh tools/bash/build-embed.sh --out /work \
-                --musl-x86_64 "$MUSL_SR" --mingw-x86_64 "$MINGW_SR" \
-                --wasi /work/sysroots/wasm32-wasi
-              sh tools/bash/build-selfhost.sh --seed=/work/seed/salam \
-                --llvm=/work --embed=/work --output=/work/salam
-              echo 1 > /work/.self_contained
-              file /work/salam
-              /work/salam version
-              export SALAM_STD=/work/std
-              printf "func main:\n    println \"ok-linux32\"\nend\n" > /tmp/smoke.salam
-              /work/salam llvm /tmp/smoke.salam --exec -o /tmp/smoke_exec --log-level=warn && /tmp/smoke_exec
-              if [ "$(cat /work/.self_contained)" = 1 ]; then
-                /work/salam build /tmp/smoke.salam --target=x86_64-linux-musl -o /work/.smoke_x86_64 --log-level=warn
-                /work/salam build /tmp/smoke.salam --target=x86_64-w64-windows-gnu -o /work/.smoke_x86_64.exe --log-level=warn
-              fi
-            '
-          echo "SELF_CONTAINED=$(cat .self_contained)" >> "$GITHUB_ENV"
-          rm -f .self_contained
-      - name: Verify cross-compiled x86_64-linux-musl output runs natively on this host
-        if: env.SELF_CONTAINED == '1'
+          curl -fL --connect-timeout 15 --max-time 600 --retry 3 --retry-delay 10 \
+            -o /tmp/musl-toolchain.tar.xz \
+            "https://github.com/cross-tools/musl-cross/releases/download/${MUSL_TOOLCHAIN_RELEASE}/${MUSL_TOOLCHAIN}.tar.xz"
+          echo "${MUSL_TOOLCHAIN_SHA256}  /tmp/musl-toolchain.tar.xz" | sha256sum -c -
+          mkdir -p /tmp/musl-toolchain
+          tar -xJf /tmp/musl-toolchain.tar.xz -C /tmp/musl-toolchain
+          rm -f /tmp/musl-toolchain.tar.xz
+      - name: Restore static LLVM+LLD built for i686 musl
+        id: cache-llvm
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /tmp/llvm-i686-install
+          key: llvm-i686-musl-static-20261001-${{ hashFiles('tools/bash/build-llvm-musl.sh') }}
+      - name: Build static LLVM+LLD for i686 musl (cache miss only - slow)
+        if: steps.cache-llvm.outputs.cache-hit != 'true'
+        run: sh tools/bash/build-llvm-musl.sh i686 /tmp/musl-toolchain /tmp/llvm-i686-install
+      - name: Save static LLVM+LLD for i686 musl
+        if: steps.cache-llvm.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /tmp/llvm-i686-install
+          key: ${{ steps.cache-llvm.outputs.cache-primary-key }}
+      - name: Use this run's Linux salam as the cross compiler
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: salam-linux
+          path: /tmp/host-salam
+      - name: Cross-build the i686 compiler with embedded LLVM+LLD
         run: |
-          sudo chown "$(id -u):$(id -g)" .smoke_x86_64 .smoke_x86_64.exe
-          file .smoke_x86_64
-          chmod +x .smoke_x86_64
-          ./.smoke_x86_64
-          file .smoke_x86_64.exe
-          rm -f .smoke_x86_64 .smoke_x86_64.exe
+          set -eu
+          chmod +x /tmp/host-salam/salam
+          sh tools/bash/build-linux32.sh i686 /tmp/host-salam/salam /tmp/musl-toolchain \
+            /tmp/llvm-i686-install "$RUNNER_TEMP/linux32"
+      - name: Smoke-test the embedded LLVM backend with nothing installed
+        run: sh tools/bash/smoke-linux32.sh cross i686 ./salam
+      - name: Smoke-test native builds on i686 Debian
+        run: |
+          set -eu
+          docker run --rm --platform=linux/386 -v "$PWD:/work" -w /work \
+            debian:bookworm-slim sh -euc '
+              apt-get update
+              apt-get install -y --no-install-recommends gcc libc6-dev
+              sh tools/bash/smoke-linux32.sh native i686 ./salam
+            '
       - name: Stage versioned archive
         run: |
           set -eu
@@ -1729,26 +2146,24 @@ jobs:
           mkdir -p "$DIST"
           cp salam "$DIST/salam"
           cp -r std "$DIST/std"
+          sh tools/bash/stage-mobile.sh "$DIST"
           cp README.md LICENSE "$DIST/" 2>/dev/null || true
           {
-            if [ "${SELF_CONTAINED:-0}" = "1" ]; then
-              echo "Salam for Linux (32-bit / i686) - flagship self-contained toolchain."
-            else
-              echo "Salam for Linux (32-bit / i686) - embedded LLVM (no in-process linker)."
-            fi
+            echo "Salam for Linux (32-bit / i686) - static build with embedded LLVM+LLD."
             echo ""
             echo "  ./salam version"
-            echo "  ./salam exec  app.salam                       (interpreter)"
-            echo "  ./salam llvm  app.salam --jit                 (run via built-in LLVM)"
-            echo "  ./salam build app.salam -o app                (native binary)"
-            if [ "${SELF_CONTAINED:-0}" = "1" ]; then
-              echo ""
-              echo "Cross-compile with ZERO tools installed (LLVM + LLD + sysroots are"
-              echo "compiled into salam itself):"
-              echo ""
-              echo "  ./salam build app.salam --target=x86_64-linux-musl      -o app"
-              echo "  ./salam build app.salam --target=x86_64-w64-windows-gnu -o app.exe"
-            fi
+            echo "  ./salam run app.salam --backend=vm   (interpreter)"
+            echo "  ./salam run   app.salam                  (compile and run)"
+            echo "  ./salam build app.salam -o app           (LLVM backend; links with the system gcc or clang)"
+            echo "  ./salam llvm  app.salam --jit            (run via the built-in LLVM)"
+            echo ""
+            echo "These targets need nothing else installed (LLD and their C libraries"
+            echo "are inside salam):"
+            echo ""
+            echo "  ./salam build app.salam --target=i686-linux-musl -o app"
+            echo "  ./salam build app.salam --target=x86_64-linux-musl -o app"
+            echo "  ./salam build app.salam --target=x86_64-w64-windows-gnu -o app.exe"
+            echo "  ./salam build app.salam --target=wasm32-wasi -o app.wasm"
           } > "$DIST/RUN-ME.txt"
           zip -r "salam-${VERSION}-linux-i686.zip" "$DIST" >/dev/null
           tar -czf "salam-${VERSION}-linux-i686.tar.gz" "$DIST"
@@ -1765,128 +2180,85 @@ jobs:
         with:
           name: salam-linux-i686
           path: salam
+      - name: Report that this architecture will be missing
+        if: failure()
+        run: |
+          set -eu
+          msg="The Linux i686 build failed. This job is continue-on-error, so the run stays green: a stable release is stopped by the missing files check, but a nightly is published without the i686 files."
+          echo "::error title=No Linux i686 build::$msg"
+          echo "$msg" >> "$GITHUB_STEP_SUMMARY"
 
   build-linux-armhf:
     needs: [changes, build-linux]
     if: needs.changes.outputs.run == 'true'
-    name: Build Salam for Linux (armhf, embedded LLVM+LLD)
+    name: Build Salam for Linux (armhf, cross-compiled static LLVM+LLD)
     runs-on: ubuntu-24.04
-    timeout-minutes: 300
+    timeout-minutes: 180
     continue-on-error: true
+    env:
+      MUSL_TOOLCHAIN: arm-unknown-linux-musleabihf
+      MUSL_TOOLCHAIN_RELEASE: '20261001'
+      MUSL_TOOLCHAIN_SHA256: a2a5785e0b63e78ea36c35fcfe85f76775db31ca5652a25ec41d8fd34f208abd
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Stage cross sysroots on host (system musl + mingw-w64) for the armhf container to embed
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y musl-tools musl-dev mingw-w64
-          sh tools/bash/stage-sysroots.sh --out="$GITHUB_WORKSPACE/sysroots"
-          sh tools/bash/stage-wasi-sysroot.sh --out="$GITHUB_WORKSPACE/sysroots/wasm32-wasi"
-      - name: Set up QEMU (armhf containers need user-mode emulation; i386 doesn't)
+      - name: Set up QEMU (to smoke-test the armhf binary)
         uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
         with:
           platforms: arm
-      - name: Cache ccache (Linux armhf)
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Install cross-build prerequisites (cmake, ninja, mingw-w64)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build cmake mingw-w64
+      - name: Fetch the musl cross toolchain
+        run: |
+          set -eu
+          curl -fL --connect-timeout 15 --max-time 600 --retry 3 --retry-delay 10 \
+            -o /tmp/musl-toolchain.tar.xz \
+            "https://github.com/cross-tools/musl-cross/releases/download/${MUSL_TOOLCHAIN_RELEASE}/${MUSL_TOOLCHAIN}.tar.xz"
+          echo "${MUSL_TOOLCHAIN_SHA256}  /tmp/musl-toolchain.tar.xz" | sha256sum -c -
+          mkdir -p /tmp/musl-toolchain
+          tar -xJf /tmp/musl-toolchain.tar.xz -C /tmp/musl-toolchain
+          rm -f /tmp/musl-toolchain.tar.xz
+      - name: Restore static LLVM+LLD built for armhf musl
+        id: cache-llvm
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: /tmp/ccache-armhf
-          key: ccache-linux-armhf-v2-${{ github.run_id }}
-          restore-keys: |
-            ccache-linux-armhf-v2-
-      - name: Use this run's Linux salam as the seed compiler
+          path: /tmp/llvm-armhf-install
+          key: llvm-armhf-musl-static-20261001-${{ hashFiles('tools/bash/build-llvm-musl.sh') }}
+      - name: Build static LLVM+LLD for armhf musl (cache miss only - slow)
+        if: steps.cache-llvm.outputs.cache-hit != 'true'
+        run: sh tools/bash/build-llvm-musl.sh armhf /tmp/musl-toolchain /tmp/llvm-armhf-install
+      - name: Save static LLVM+LLD for armhf musl
+        if: steps.cache-llvm.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /tmp/llvm-armhf-install
+          key: ${{ steps.cache-llvm.outputs.cache-primary-key }}
+      - name: Use this run's Linux salam as the cross compiler
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: salam-linux
           path: /tmp/host-salam
-
-      - name: Cross-build an armhf seed from this checkout
+      - name: Cross-build the armhf compiler with embedded LLVM+LLD
         run: |
           set -eu
           chmod +x /tmp/host-salam/salam
-          export SALAM_STD="$PWD/std"
-          mkdir -p seed
-          /tmp/host-salam/salam build compiler/main.salam --target=arm-linux-musleabihf \
-            -o seed/salam --log-level=warn
-          chmod +x seed/salam
-          file seed/salam
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-
-      - name: Build the armhf builder image (cached)
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .github/docker/armhf-builder
-          file: .github/docker/armhf-builder/Dockerfile
-          platforms: linux/arm/v7
-          tags: salam-armhf-builder:latest
-          load: true
-          push: false
-          cache-from: type=gha,scope=armhf-builder
-          cache-to: type=gha,mode=max,scope=armhf-builder
-
-      - name: Build + smoke-test inside an arm32v7/debian container (QEMU-emulated compile - slower)
+          sh tools/bash/build-linux32.sh armhf /tmp/host-salam/salam /tmp/musl-toolchain \
+            /tmp/llvm-armhf-install "$RUNNER_TEMP/linux32"
+      - name: Smoke-test the embedded LLVM backend with nothing installed
+        run: sh tools/bash/smoke-linux32.sh cross armhf ./salam
+      - name: Smoke-test native builds on armhf Debian
         run: |
           set -eu
-          mkdir -p /tmp/ccache-armhf
-          log="$RUNNER_TEMP/armhf-build.log"
-          : >"$log"
-          docker run --rm --name armhf-build --platform=linux/arm/v7 \
-            --user "$(id -u):$(id -g)" \
-            -v "$PWD:/work" -w /work \
-            -v /tmp/ccache-armhf:/tmp/ccache \
-            -e CCACHE_DIR=/tmp/ccache -e HOME=/tmp \
-            salam-armhf-builder:latest bash -euxc '
-              git config --global --add safe.directory /work
-              ccache --max-size=300M >/dev/null 2>&1 || true
-              MUSL_SR=/work/sysroots/x86_64-linux-musl
-              MINGW_SR=/work/sysroots/x86_64-w64-mingw32
-              sh std/llvm/native/build.sh --llvm-config llvm-config-22 --out /work
-              sh tools/bash/build-embed.sh --out /work \
-                --musl-x86_64 "$MUSL_SR" --mingw-x86_64 "$MINGW_SR" \
-                --wasi /work/sysroots/wasm32-wasi
-              sh tools/bash/build-selfhost.sh --seed=/work/seed/salam \
-                --llvm=/work --embed=/work --output=/work/salam --seed-is-builder
-              echo 1 > /work/.self_contained
-              file /work/salam
-              /work/salam version
-              export SALAM_STD=/work/std
-              printf "func main:\n    println \"ok-armhf\"\nend\n" > /tmp/smoke.salam
-              /work/salam llvm /tmp/smoke.salam --exec -o /tmp/smoke_exec --log-level=warn
-              /tmp/smoke_exec
-              if [ "$(cat /work/.self_contained)" = 1 ]; then
-                /work/salam build /tmp/smoke.salam --target=x86_64-linux-musl -o /work/.smoke_x86_64 --log-level=warn
-                /work/salam build /tmp/smoke.salam --target=x86_64-w64-windows-gnu -o /work/.smoke_x86_64.exe --log-level=warn
-              fi
-            ' >"$log" 2>&1 &
-          build_pid=$!
-          tail -n +1 -f "$log" &
-          tail_pid=$!
-          while kill -0 "$build_pid" 2>/dev/null; do
-            sleep 30
-            idle=$(( $(date +%s) - $(stat -c %Y "$log") ))
-            if [ "$idle" -gt 1800 ]; then
-              echo "::error::the armhf build printed nothing for 30 minutes, it is stuck"
-              docker kill armhf-build || true
-            fi
-          done
-          build_rc=0
-          wait "$build_pid" || build_rc=$?
-          kill "$tail_pid" 2>/dev/null || true
-          [ "$build_rc" = 0 ] || exit "$build_rc"
-          echo "SELF_CONTAINED=$(cat .self_contained)" >> "$GITHUB_ENV"
-          rm -f .self_contained
-      - name: Verify cross-compiled x86_64-linux-musl output runs natively on this host
-        if: env.SELF_CONTAINED == '1'
-        run: |
-          sudo chown "$(id -u):$(id -g)" .smoke_x86_64 .smoke_x86_64.exe
-          file .smoke_x86_64
-          chmod +x .smoke_x86_64
-          ./.smoke_x86_64
-          file .smoke_x86_64.exe
-          rm -f .smoke_x86_64 .smoke_x86_64.exe
+          docker run --rm --platform=linux/arm/v7 -v "$PWD:/work" -w /work \
+            debian:bookworm-slim sh -euc '
+              apt-get update
+              apt-get install -y --no-install-recommends gcc libc6-dev
+              sh tools/bash/smoke-linux32.sh native armhf ./salam
+            '
       - name: Stage versioned archive
         run: |
           set -eu
@@ -1895,26 +2267,26 @@ jobs:
           mkdir -p "$DIST"
           cp salam "$DIST/salam"
           cp -r std "$DIST/std"
+          sh tools/bash/stage-mobile.sh "$DIST"
           cp README.md LICENSE "$DIST/" 2>/dev/null || true
           {
-            if [ "${SELF_CONTAINED:-0}" = "1" ]; then
-              echo "Salam for Linux (armhf) - flagship self-contained toolchain."
-            else
-              echo "Salam for Linux (armhf) - embedded LLVM (no in-process linker)."
-            fi
+            echo "Salam for Linux (armhf) - static build with embedded LLVM+LLD."
             echo ""
             echo "  ./salam version"
-            echo "  ./salam exec  app.salam                       (interpreter)"
-            echo "  ./salam llvm  app.salam --jit                 (run via built-in LLVM)"
-            echo "  ./salam build app.salam -o app                (native binary)"
-            if [ "${SELF_CONTAINED:-0}" = "1" ]; then
-              echo ""
-              echo "Cross-compile with ZERO tools installed (LLVM + LLD + sysroots are"
-              echo "compiled into salam itself):"
-              echo ""
-              echo "  ./salam build app.salam --target=x86_64-linux-musl      -o app"
-              echo "  ./salam build app.salam --target=x86_64-w64-windows-gnu -o app.exe"
-            fi
+            echo "  ./salam run app.salam --backend=vm   (interpreter)"
+            echo "  ./salam run   app.salam                  (compile and run)"
+            echo "  ./salam build app.salam -o app           (LLVM backend; links with the system gcc or clang)"
+            echo "  ./salam llvm  app.salam --jit            (run via the built-in LLVM)"
+            echo ""
+            echo "These targets need nothing else installed (LLD and their C libraries"
+            echo "are inside salam):"
+            echo ""
+            echo "  ./salam build app.salam --target=arm-linux-musleabihf -o app"
+            echo "  ./salam build app.salam --target=x86_64-linux-musl -o app"
+            echo "  ./salam build app.salam --target=x86_64-w64-windows-gnu -o app.exe"
+            echo "  ./salam build app.salam --target=wasm32-wasi -o app.wasm"
+            echo ""
+            echo "Needs an ARMv6 CPU or newer with a hardware FPU."
           } > "$DIST/RUN-ME.txt"
           zip -r "salam-${VERSION}-linux-armhf.zip" "$DIST" >/dev/null
           tar -czf "salam-${VERSION}-linux-armhf.tar.gz" "$DIST"
@@ -1931,6 +2303,13 @@ jobs:
         with:
           name: salam-linux-armhf
           path: salam
+      - name: Report that this architecture will be missing
+        if: failure()
+        run: |
+          set -eu
+          msg="The Linux armhf build failed. This job is continue-on-error, so the run stays green: a stable release is stopped by the missing files check, but a nightly is published without the armhf files."
+          echo "::error title=No Linux armhf build::$msg"
+          echo "$msg" >> "$GITHUB_STEP_SUMMARY"
 
   build-linux-aarch64:
     needs: changes
@@ -1980,6 +2359,12 @@ jobs:
           if [ -n "$G" ]; then
             mkdir -p /tmp/mingw-sr/lib
             cp /usr/x86_64-w64-mingw32/lib/{crt2.o,dllcrt2.o,libmingw32.a,libmingwex.a,libmoldname.a,libmsvcrt.a,libadvapi32.a,libshell32.a,libuser32.a,libkernel32.a} /tmp/mingw-sr/lib/
+            for x in libws2_32.a libole32.a liboleaut32.a libuuid.a libgdi32.a libcomdlg32.a \
+              libwinspool.a libpsapi.a libiphlpapi.a libcrypt32.a libbcrypt.a libsecur32.a \
+              libwinmm.a libversion.a libnetapi32.a libuserenv.a libdbghelp.a libwinhttp.a \
+              libimm32.a libpowrprof.a; do
+              cp "/usr/x86_64-w64-mingw32/lib/$x" /tmp/mingw-sr/lib/
+            done
             cp "$G"/{crtbegin.o,crtend.o,libgcc.a,libgcc_eh.a} /tmp/mingw-sr/lib/
             echo "SALAM_EMBED_MINGW_DIR=/tmp/mingw-sr" >> "$GITHUB_ENV"
             echo "staged mingw x86_64 sysroot -> /tmp/mingw-sr"
@@ -1995,6 +2380,9 @@ jobs:
             ccache-linux-aarch64-
       - name: Install a seed compiler
         uses: ./.github/actions/setup-salam # zizmor: ignore[self-repository]
+        with:
+          version: '0.6.18'
+          strict: 'true'
 
       - name: Build the flagship self-contained salam (LLVM + LLD + sysroots)
         run: |
@@ -2072,6 +2460,7 @@ jobs:
           mkdir -p "$DIST"
           cp salam "$DIST/salam"
           cp -r std "$DIST/std"
+          sh tools/bash/stage-mobile.sh "$DIST"
           cp README.md LICENSE "$DIST/" 2>/dev/null || true
           {
             echo "Salam for Linux (aarch64) - flagship self-contained toolchain."
@@ -2079,7 +2468,7 @@ jobs:
             echo "No installation needed. From this folder:"
             echo ""
             echo "  ./salam version"
-            echo "  ./salam exec  app.salam                               (interpreter)"
+            echo "  ./salam run app.salam --backend=vm   (interpreter)"
             echo "  ./salam llvm  app.salam --jit                         (run via built-in LLVM)"
             echo "  ./salam build app.salam -o app                        (native binary)"
             if [ "${SELF_CONTAINED:-0}" = "1" ]; then
@@ -2123,59 +2512,245 @@ jobs:
           name: salam-linux-aarch64
           path: salam
 
-  build-android:
-    name: Build & sign Android AAB + APKs
-    if: |
-      github.ref == 'refs/heads/main' &&
-      github.repository == 'SalamLang/Salam' &&
-      ((github.event_name == 'push' && startsWith(github.event.head_commit.message, 'release:')) ||
-       (github.event_name == 'workflow_dispatch' && inputs.nightly))
-    uses: ./.github/workflows/_reusable-android-build.yml # zizmor: ignore[self-repository]
-    secrets:
-      ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-      ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-      ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-      ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-
-  android-gate:
-    name: Android build gate (best-effort)
-    needs: build-android
-    if: always()
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Report Android build result
-        run: echo "build-android result=${{ needs.build-android.result }}"
-
-  create-release:
+  package-deb:
     if: |
       !cancelled() && !failure() &&
       github.ref == 'refs/heads/main' &&
       github.repository == 'SalamLang/Salam' &&
       ((github.event_name == 'push' && startsWith(github.event.head_commit.message, 'release:')) ||
        (github.event_name == 'workflow_dispatch' && inputs.nightly))
-    name: Create Release
+    name: Build .deb packages
+    runs-on: ubuntu-24.04
+    needs:
+      [build-linux, build-linux-i686, build-linux-aarch64, build-linux-armhf]
+    outputs:
+      built: ${{ steps.build_deb.outputs.built }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Read version from VERSION file
+        run: |
+          VERSION=$(sed 's/^[ \t]*//;s/[ \t]*$//' VERSION)
+          echo "VERSION=${VERSION}" >> "$GITHUB_ENV"
+          echo "Salam version: ${VERSION}"
+      - name: Download Linux versioned archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: salam-linux-zip
+          path: ./release
+      - name: Download Linux i686 archive
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: salam-linux-i686-zip
+          path: ./release
+      - name: Download Linux aarch64 archive
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: salam-linux-aarch64-zip
+          path: ./release
+      - name: Download Linux armhf archive
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: salam-linux-armhf-zip
+          path: ./release
+      - name: Build .deb packages
+        id: build_deb
+        run: |
+          set -eu
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq dpkg-dev
+          if sh packaging/debian/build-deb.sh --version "$VERSION" --input ./release --output ./debs; then
+            echo "built=$(find ./debs -name '*.deb' | wc -l)" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::deb packaging failed - the release will ship without .deb files"
+            echo "built=0" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Upload .deb packages
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-deb
+          path: debs/*.deb
+          if-no-files-found: ignore
+          overwrite: true
+
+  package-rpm:
+    if: |
+      !cancelled() && !failure() &&
+      github.ref == 'refs/heads/main' &&
+      github.repository == 'SalamLang/Salam' &&
+      ((github.event_name == 'push' && startsWith(github.event.head_commit.message, 'release:')) ||
+       (github.event_name == 'workflow_dispatch' && inputs.nightly))
+    name: Build .rpm packages
+    runs-on: ubuntu-24.04
+    needs: [build-linux, build-linux-aarch64]
+    outputs:
+      built: ${{ steps.build_rpm.outputs.built }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Read version from VERSION file
+        run: |
+          VERSION=$(sed 's/^[ \t]*//;s/[ \t]*$//' VERSION)
+          echo "VERSION=${VERSION}" >> "$GITHUB_ENV"
+          echo "Salam version: ${VERSION}"
+      - name: Download Linux versioned archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: salam-linux-zip
+          path: ./release
+      - name: Download Linux aarch64 archive
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: salam-linux-aarch64-zip
+          path: ./release
+      - name: Build .rpm packages
+        id: build_rpm
+        run: |
+          set -eu
+          mkdir -p ./rpms
+          RPM_DATE=$(LC_ALL=C date -u +"%a %b %d %Y")
+          sed \
+            -e "s|@VERSION@|$VERSION|g" \
+            -e "s|@RPM_DATE@|$RPM_DATE|g" \
+            packaging/rpm/salam.spec > /tmp/salam.spec
+          if docker run --rm -v "$PWD:/repo:ro" -v /tmp/salam.spec:/tmp/salam.spec:ro \
+              -v "$PWD/rpms:/rpms" -e VERSION="$VERSION" fedora:41 bash -c '
+            set -eu
+            dnf install -y -q rpm-build rpmdevtools >/dev/null
+            rpmdev-setuptree
+            for f in /repo/release/salam-"$VERSION"-linux-x86_64.tar.gz /repo/release/salam-"$VERSION"-linux-aarch64.tar.gz; do
+              [ -f "$f" ] && cp "$f" ~/rpmbuild/SOURCES/
+            done
+            rpmbuild -bb /tmp/salam.spec
+            if [ -f ~/rpmbuild/SOURCES/salam-"$VERSION"-linux-aarch64.tar.gz ]; then
+              rpmbuild -bb --target aarch64 --nocheck /tmp/salam.spec
+            fi
+            for f in ~/rpmbuild/RPMS/*/salam-*.rpm; do
+              arch=$(basename "$(dirname "$f")")
+              cp "$f" "/rpms/salam-$VERSION-linux-$arch.rpm"
+            done
+          '; then
+            n=$(find ./rpms -name '*.rpm' | wc -l)
+            if [ "$n" -eq 0 ]; then
+              echo "::error::rpm packaging produced no .rpm files"
+            fi
+            echo "built=$n" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::rpm packaging failed - the release will ship without .rpm files"
+            echo "built=0" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Upload .rpm packages
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-rpm
+          path: rpms/*.rpm
+          if-no-files-found: ignore
+          overwrite: true
+
+  package-pacman:
+    if: |
+      !cancelled() && !failure() &&
+      github.ref == 'refs/heads/main' &&
+      github.repository == 'SalamLang/Salam' &&
+      ((github.event_name == 'push' && startsWith(github.event.head_commit.message, 'release:')) ||
+       (github.event_name == 'workflow_dispatch' && inputs.nightly))
+    name: Build Arch (pacman) packages
+    runs-on: ubuntu-24.04
+    needs: [build-linux, build-linux-aarch64, build-linux-armhf]
+    outputs:
+      built: ${{ steps.build_pacman.outputs.built }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Read version from VERSION file
+        run: |
+          VERSION=$(sed 's/^[ \t]*//;s/[ \t]*$//' VERSION)
+          echo "VERSION=${VERSION}" >> "$GITHUB_ENV"
+          echo "Salam version: ${VERSION}"
+      - name: Download Linux versioned archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: salam-linux-zip
+          path: ./release
+      - name: Download Linux aarch64 archive
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: salam-linux-aarch64-zip
+          path: ./release
+      - name: Download Linux armhf archive
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: salam-linux-armhf-zip
+          path: ./release
+      - name: Build Arch (pacman) packages
+        id: build_pacman
+        run: |
+          set -eu
+          mkdir -p ./pacman
+          if bash packaging/arch/build-pacman.sh --version "$VERSION" --input ./release --output ./pacman; then
+            n=$(find ./pacman -name '*.pkg.tar.zst' | wc -l)
+            if [ "$n" -eq 0 ]; then
+              echo "::error::pacman packaging produced no files"
+            fi
+            echo "built=$n" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::pacman packaging failed - the release will ship without .pkg.tar.zst files"
+            echo "built=0" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Upload Arch (pacman) packages
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-pacman
+          path: pacman/*.pkg.tar.zst
+          if-no-files-found: ignore
+          overwrite: true
+
+  release-assets:
+    if: |
+      !cancelled() && !failure() &&
+      github.ref == 'refs/heads/main' &&
+      github.repository == 'SalamLang/Salam' &&
+      ((github.event_name == 'push' && startsWith(github.event.head_commit.message, 'release:')) ||
+       (github.event_name == 'workflow_dispatch' && inputs.nightly))
+    name: Stage release files
     runs-on: ubuntu-24.04
     needs:
       [
         build-linux,
         build-macos,
+        build-macos-intel,
         build-windows,
         build-windows-i686,
         build-windows-arm64,
+        smoke-windows-arm64,
         build-linux-i686,
         build-linux-armhf,
         build-linux-aarch64,
         build-linux-musl,
-        android-gate,
-        build-agent,
+        package-deb,
+        package-rpm,
+        package-pacman,
       ]
-    permissions:
-      contents: write
+    outputs:
+      tag: ${{ steps.tag.outputs.TAG }}
+      title: ${{ steps.tag.outputs.RELEASE_TITLE }}
+      prerelease_flag: ${{ steps.tag.outputs.PRERELEASE_FLAG }}
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          token: ${{ secrets.GITHUB_TOKEN }}
           persist-credentials: false
       - name: Read version from VERSION file
         id: get_version
@@ -2184,6 +2759,7 @@ jobs:
           echo "VERSION=${VERSION}" >> "$GITHUB_ENV"
           echo "Salam version: ${VERSION}"
       - name: Compute release tag/title (nightly vs versioned)
+        id: tag
         env:
           NIGHTLY: ${{ inputs.nightly }}
           NIGHTLY_DATE_INPUT: ${{ inputs.nightly_date }}
@@ -2195,13 +2771,13 @@ jobs:
               echo "TAG=v${VERSION}-nightly-${NIGHTLY_DATE}"
               echo "RELEASE_TITLE=Salam Nightly Release v${VERSION}-nightly-${NIGHTLY_DATE}"
               echo "PRERELEASE_FLAG=--prerelease"
-            } >> "$GITHUB_ENV"
+            } | tee -a "$GITHUB_OUTPUT" >> "$GITHUB_ENV"
           else
             {
               echo "TAG=v${VERSION}"
               echo "RELEASE_TITLE=Salam Release v${VERSION}"
               echo "PRERELEASE_FLAG="
-            } >> "$GITHUB_ENV"
+            } | tee -a "$GITHUB_OUTPUT" >> "$GITHUB_ENV"
           fi
       - name: Download Linux artifact
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -2241,6 +2817,12 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: salam-macos-zip
+          path: ./release
+      - name: Download macOS Intel archive
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: salam-macos-intel-zip
           path: ./release
       - name: Download Windows i686 binary
         continue-on-error: true
@@ -2301,12 +2883,6 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: salam-linux-musl-zip
-          path: ./release
-      - name: Download Android AAB + APKs
-        continue-on-error: true
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: salam-android-release
           path: ./release
       - name: Collect 32-bit / cross binaries (rename to avoid name clashes)
         run: |
@@ -2468,80 +3044,30 @@ jobs:
             [ -f "$z" ] || { echo "::error::$(basename "$t") ships without a .zip counterpart"; fail=1; }
           done
           [ "$fail" -eq 0 ] || exit 1
-      - name: Build .deb packages
-        id: build_deb
-        run: |
-          set -eu
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq dpkg-dev
-          if sh packaging/debian/build-deb.sh --version "$VERSION" --input ./release --output ./debs; then
-            cp ./debs/*.deb ./release/
-            echo "built=$(find ./debs -name '*.deb' | wc -l)" >> "$GITHUB_OUTPUT"
-          else
-            echo "::error::deb packaging failed - the release will ship without .deb files"
-            echo "built=0" >> "$GITHUB_OUTPUT"
-          fi
-      - name: Build .rpm packages
-        id: build_rpm
-        run: |
-          set -eu
-          mkdir -p ./rpms
-          RPM_DATE=$(LC_ALL=C date -u +"%a %b %d %Y")
-          sed \
-            -e "s|@VERSION@|$VERSION|g" \
-            -e "s|@RPM_DATE@|$RPM_DATE|g" \
-            packaging/rpm/salam.spec > /tmp/salam.spec
-          if docker run --rm -v "$PWD:/repo:ro" -v /tmp/salam.spec:/tmp/salam.spec:ro \
-              -v "$PWD/rpms:/rpms" -e VERSION="$VERSION" fedora:41 bash -c '
-            set -eu
-            dnf install -y -q rpm-build rpmdevtools >/dev/null
-            rpmdev-setuptree
-            for f in /repo/release/salam-"$VERSION"-linux-x86_64.tar.gz /repo/release/salam-"$VERSION"-linux-aarch64.tar.gz; do
-              [ -f "$f" ] && cp "$f" ~/rpmbuild/SOURCES/
-            done
-            rpmbuild -bb /tmp/salam.spec
-            if [ -f ~/rpmbuild/SOURCES/salam-"$VERSION"-linux-aarch64.tar.gz ]; then
-              rpmbuild -bb --target aarch64 --nocheck /tmp/salam.spec
-            fi
-            for f in ~/rpmbuild/RPMS/*/salam-*.rpm; do
-              arch=$(basename "$(dirname "$f")")
-              cp "$f" "/rpms/salam-$VERSION-linux-$arch.rpm"
-            done
-          '; then
-            n=$(find ./rpms -name '*.rpm' | wc -l)
-            if [ "$n" -gt 0 ]; then
-              cp ./rpms/*.rpm ./release/
-            else
-              echo "::error::rpm packaging produced no .rpm files"
-            fi
-            echo "built=$n" >> "$GITHUB_OUTPUT"
-          else
-            echo "::error::rpm packaging failed - the release will ship without .rpm files"
-            echo "built=0" >> "$GITHUB_OUTPUT"
-          fi
-      - name: Build Arch (pacman) packages
-        id: build_pacman
-        run: |
-          set -eu
-          mkdir -p ./pacman
-          if sh packaging/arch/build-pacman.sh --version "$VERSION" --input ./release --output ./pacman; then
-            n=$(find ./pacman -name '*.pkg.tar.zst' | wc -l)
-            if [ "$n" -gt 0 ]; then
-              cp ./pacman/*.pkg.tar.zst ./release/
-            else
-              echo "::error::pacman packaging produced no files"
-            fi
-            echo "built=$n" >> "$GITHUB_OUTPUT"
-          else
-            echo "::error::pacman packaging failed - the release will ship without .pkg.tar.zst files"
-            echo "built=0" >> "$GITHUB_OUTPUT"
-          fi
+      - name: Download .deb packages
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-deb
+          path: ./release
+      - name: Download .rpm packages
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-rpm
+          path: ./release
+      - name: Download Arch (pacman) packages
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-pacman
+          path: ./release
       - name: Summarize .deb/.rpm/.pkg.tar.zst packaging
         if: always()
         env:
-          DEB_COUNT: ${{ steps.build_deb.outputs.built || 0 }}
-          RPM_COUNT: ${{ steps.build_rpm.outputs.built || 0 }}
-          PACMAN_COUNT: ${{ steps.build_pacman.outputs.built || 0 }}
+          DEB_COUNT: ${{ needs.package-deb.outputs.built || 0 }}
+          RPM_COUNT: ${{ needs.package-rpm.outputs.built || 0 }}
+          PACMAN_COUNT: ${{ needs.package-pacman.outputs.built || 0 }}
         run: |
           {
             echo "### Distro packages"
@@ -2550,25 +3076,194 @@ jobs:
             echo "- .rpm: $RPM_COUNT file(s)"
             echo "- .pkg.tar.zst (Arch): $PACMAN_COUNT file(s)"
           } >> "$GITHUB_STEP_SUMMARY"
-      - name: Delete existing release and tag if found
+      - name: Checksum and check the release files
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HEAD_MSG: ${{ github.event.head_commit.message }}
         run: |
-          pre=$(gh release view "$TAG" --json isPrerelease --jq '.isPrerelease' 2>/dev/null || true)
-          if [ "$pre" = "false" ]; then
-            echo "::error::$TAG is already published as a stable release; refusing to delete it. Bump VERSION and push a new release: commit."
-            exit 1
+          set -eu
+          shopt -s nullglob
+          candidates=(
+            release/salam-*.zip
+            release/salam-*.tar.gz
+            release/salam-*-stdlib-index.json
+            release/salam-*-stdlib-doc.html
+            release/salam-*.deb
+            release/salam-*.rpm
+            release/salam-*.pkg.tar.zst
+          )
+          assets=()
+          for c in "${candidates[@]}"; do
+            for f in $c; do
+              [ -e "$f" ] || continue
+              for a in ${assets[@]+"${assets[@]}"}; do
+                [ "$a" = "$f" ] && continue 2
+              done
+              assets+=("$f")
+            done
+          done
+          [ "${#assets[@]}" -gt 0 ] || { echo "::error::no release assets matched"; exit 1; }
+          GLIBC_FLOOR_NOTE="glibc 2.38"
+
+          : > release/SHA256SUMS
+          sums=()
+          for f in "${assets[@]}"; do
+            b="${f#release/}"
+            ( cd release && sha256sum "$b" > "${b}.sha256" && cat "${b}.sha256" >> SHA256SUMS )
+            sums+=("release/${b}.sha256")
+          done
+          sums+=("release/SHA256SUMS")
+
+          ( cd release && sha256sum -c SHA256SUMS ) \
+            || { echo "::error::SHA256SUMS does not verify against the staged assets"; exit 1; }
+
+          {
+            echo "### Verifying your download"
+            echo ""
+            echo "Every file has a \`.sha256\` beside it, and \`SHA256SUMS\` covers them all."
+            echo ""
+            echo "Check a single file:"
+            echo ""
+            echo '```'
+            echo "sha256sum -c salam-${VERSION}-linux-x86_64.zip.sha256"
+            echo '```'
+            echo ""
+            echo "Check everything you downloaded:"
+            echo ""
+            echo '```'
+            echo "sha256sum --ignore-missing -c SHA256SUMS"
+            echo '```'
+            echo ""
+            echo "On macOS use \`shasum -a 256 -c\` in place of \`sha256sum -c\`."
+            echo "On Windows, \`certutil -hashfile <file> SHA256\` prints the hash to compare by eye."
+            echo ""
+            echo "### Which Linux x86_64 build"
+            echo ""
+            echo "\`linux-x86_64\` is the flagship: embedded LLVM, LLD and sysroots, so"
+            echo "cross-compiles and JITs with nothing else installed. It links glibc"
+            echo "and needs ${GLIBC_FLOOR_NOTE} or newer."
+            echo ""
+            echo "\`linux-x86_64-musl\` is fully static and loads no libc at all, so it"
+            echo "any x86_64 Linux - Amazon Linux, RHEL, Debian stable, Alpine, slim"
+            echo "containers. It has no embedded LLVM, so no cross-compiling and no JIT."
+            echo ""
+            echo "\`install.sh\` reads the local glibc and picks between them."
+            echo ""
+          } > release-notes-preamble.md
+
+          if [ -z "${PRERELEASE_FLAG:-}" ]; then
+            this_names=$(mktemp)
+            for f in "${assets[@]}" "${sums[@]}"; do
+              basename "$f"
+            done | sed "s/${VERSION}/@V@/g" | sort -u > "$this_names"
+
+            missing_required=""
+            prev=$(gh release list --limit 30 --json tagName,isPrerelease,isDraft \
+              --jq "[.[] | select(.isPrerelease == false and .isDraft == false and .tagName != \"$TAG\" and (.tagName | test(\"^v[0-9]+[.][0-9]+[.][0-9]+$\")))][0].tagName // empty")
+            missing_before=""
+            if [ -n "$prev" ]; then
+              prev_names=$(mktemp)
+              gh release view "$prev" --json assets --jq '.assets[].name' \
+                | sed "s/${prev#v}/@V@/g" | sort -u > "$prev_names"
+              missing_before=$(comm -23 "$prev_names" "$this_names" || true)
+            fi
+
+            if [ -n "$missing_required" ] || [ -n "$missing_before" ]; then
+              {
+                echo "### This release is missing files"
+                echo ""
+                if [ -n "$missing_required" ]; then
+                  echo "Always required:"
+                  printf '%s' "$missing_required" | sed 's/^/  - /'
+                fi
+                if [ -n "$missing_before" ]; then
+                  echo "Present in $prev but not here:"
+                  printf '%s\n' "$missing_before" | sed 's/^/  - /'
+                fi
+              } | tee -a "$GITHUB_STEP_SUMMARY"
+              case "$HEAD_MSG" in
+              *"[allow-fewer-assets]"*)
+                echo "::warning::publishing with fewer files because the commit says [allow-fewer-assets]"
+                ;;
+              *)
+                echo "::error::the release is missing files, see the summary. A published release is immutable, so it is stopped here. Put [allow-fewer-assets] in the commit message only when dropping a file on purpose."
+                exit 1
+                ;;
+              esac
+            else
+              echo "complete: every file of ${prev:-the required set} is here"
+            fi
           fi
-          if gh release delete "$TAG" --yes --cleanup-tag 2>/dev/null; then
-            echo "Deleted existing release $TAG (and its tag)."
-          else
-            echo "No existing release $TAG."
+
+          echo "Publishing ${#assets[@]} assets and ${#sums[@]} checksum files:"
+          printf '  %s\n' "${assets[@]}" "${sums[@]}"
+          {
+            echo "### Release checksums (SHA-256)"
+            echo ""
+            echo '```'
+            cat release/SHA256SUMS
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          mkdir -p out/assets
+          cp "${assets[@]}" "${sums[@]}" out/assets/
+          cp release-notes-preamble.md out/
+      - name: Upload the staged release files
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-assets
+          path: out
+          if-no-files-found: error
+          overwrite: true
+          compression-level: 0
+
+  release-tag:
+    if: |
+      !cancelled() && !failure() &&
+      github.ref == 'refs/heads/main' &&
+      github.repository == 'SalamLang/Salam' &&
+      ((github.event_name == 'push' && startsWith(github.event.head_commit.message, 'release:')) ||
+       (github.event_name == 'workflow_dispatch' && inputs.nightly))
+    name: Create release tag
+    runs-on: ubuntu-24.04
+    needs: [release-assets]
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check whether the tag already exists
+        id: existing
+        env:
+          TAG: ${{ needs.release-assets.outputs.tag }}
+        run: |
+          set -eu
+          refs=$(git ls-remote --tags origin "refs/tags/$TAG" "refs/tags/$TAG^{}")
+          if [ -z "$refs" ]; then
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "$TAG does not exist yet"
+            exit 0
           fi
-          gh api -X DELETE "repos/${GITHUB_REPOSITORY}/git/refs/tags/$TAG" >/dev/null 2>&1 || true
-          git tag -d "$TAG" 2>/dev/null || true
+          commit=$(printf '%s\n' "$refs" | awk -v r="refs/tags/$TAG^{}" '$2 == r { print $1 }')
+          if [ -z "$commit" ]; then
+            commit=$(printf '%s\n' "$refs" | awk -v r="refs/tags/$TAG" '$2 == r { print $1 }')
+          fi
+          if [ "$commit" = "$GITHUB_SHA" ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "$TAG already points at $GITHUB_SHA, keeping it"
+            exit 0
+          fi
+          echo "::error::$TAG already exists at ${commit:-an unknown commit}, but this run is for $GITHUB_SHA."
+          echo "::error::Release tags are immutable here, so this job never moves or deletes one. Bump VERSION in a new release: commit, or pick another nightly_date."
+          exit 1
       - name: Create a signed, annotated tag
         id: signtag
+        if: steps.existing.outputs.exists == 'false'
         env:
+          TAG: ${{ needs.release-assets.outputs.tag }}
+          RELEASE_TITLE: ${{ needs.release-assets.outputs.title }}
           GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
           GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
           GPG_SIGNING_KEY_ID: ${{ secrets.GPG_SIGNING_KEY_ID }}
@@ -2578,8 +3273,9 @@ jobs:
         run: |
           set -eu
           if [ -z "${GPG_PRIVATE_KEY:-}" ]; then
+            git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "${GITHUB_SHA}:refs/tags/$TAG"
             echo "signed=false" >> "$GITHUB_OUTPUT"
-            echo "no GPG_PRIVATE_KEY secret; the release will carry an unsigned lightweight tag"
+            echo "no GPG_PRIVATE_KEY secret; pushed an unsigned lightweight tag $TAG"
             exit 0
           fi
 
@@ -2623,182 +3319,87 @@ jobs:
           echo "signed=true" >> "$GITHUB_OUTPUT"
           echo "pushed a signed annotated tag $TAG"
 
-      - name: Download the Salam Agent release set
-        if: needs.build-agent.result == 'success'
+  create-release:
+    if: |
+      !cancelled() && !failure() &&
+      github.ref == 'refs/heads/main' &&
+      github.repository == 'SalamLang/Salam' &&
+      ((github.event_name == 'push' && startsWith(github.event.head_commit.message, 'release:')) ||
+       (github.event_name == 'workflow_dispatch' && inputs.nightly))
+    name: Create Release
+    runs-on: ubuntu-24.04
+    needs: [release-assets, release-tag]
+    permissions:
+      contents: write
+    steps:
+      - name: Download the staged release files
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: salam-agent-*
-          path: agent-release
-          merge-multiple: true
-      - name: Create GitHub Release with auto-generated notes
+          name: release-assets
+          path: ./out
+      - name: Create the GitHub Release, or finish the one an earlier attempt started
         env:
           GH_TOKEN: ${{ secrets.RELEASE_TOKEN || secrets.GITHUB_TOKEN }}
-          TAG_WAS_SIGNED: ${{ steps.signtag.outputs.signed }}
-          HEAD_MSG: ${{ github.event.head_commit.message }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.release-assets.outputs.tag }}
+          RELEASE_TITLE: ${{ needs.release-assets.outputs.title }}
+          PRERELEASE_FLAG: ${{ needs.release-assets.outputs.prerelease_flag }}
         run: |
           set -eu
           shopt -s nullglob
-          candidates=(
-            release/salam-*.zip
-            release/salam-*.tar.gz
-            release/salam-*-stdlib-index.json
-            release/salam-*-stdlib-doc.html
-            release/salam-*-android.aab
-            release/salam-*-android-*.apk
-            release/salam-*.deb
-            release/salam-*.rpm
-            release/salam-*.pkg.tar.zst
-          )
-          assets=()
-          for c in "${candidates[@]}"; do
-            for f in $c; do
-              [ -e "$f" ] || continue
-              for a in ${assets[@]+"${assets[@]}"}; do
-                [ "$a" = "$f" ] && continue 2
-              done
-              assets+=("$f")
+          files=(out/assets/*)
+          [ "${#files[@]}" -gt 0 ] || { echo "::error::no staged release files were downloaded"; exit 1; }
+
+          state=$(gh release list --limit 1000 --json tagName,isDraft \
+            --jq "[.[] | select(.tagName == \"$TAG\")] | if length == 0 then \"none\" elif any(.isDraft | not) then \"published\" else \"draft\" end")
+          echo "release $TAG: $state"
+
+          case "$state" in
+          none)
+            gh release create "$TAG" \
+              --verify-tag \
+              --title "$RELEASE_TITLE" \
+              --notes-file out/release-notes-preamble.md \
+              --generate-notes \
+              ${PRERELEASE_FLAG:+"$PRERELEASE_FLAG"} \
+              "${files[@]}"
+            ;;
+          draft)
+            echo "an earlier attempt left $TAG as a draft; uploading into it and publishing it"
+            gh release upload "$TAG" --clobber "${files[@]}"
+            gh release edit "$TAG" --draft=false
+            ;;
+          published)
+            have=$(gh release view "$TAG" --json assets --jq '.assets[].name')
+            missing=()
+            for f in "${files[@]}"; do
+              printf '%s\n' "$have" | grep -qxF "$(basename "$f")" || missing+=("$f")
             done
-          done
-          [ "${#assets[@]}" -gt 0 ] || { echo "::error::no release assets matched"; exit 1; }
-          GLIBC_FLOOR_NOTE="glibc 2.38"
-
-          : > release/SHA256SUMS
-          sums=()
-          for f in "${assets[@]}"; do
-            b="${f#release/}"
-            ( cd release && sha256sum "$b" > "${b}.sha256" && cat "${b}.sha256" >> SHA256SUMS )
-            sums+=("release/${b}.sha256")
-          done
-          sums+=("release/SHA256SUMS")
-
-          ( cd release && sha256sum -c SHA256SUMS ) \
-            || { echo "::error::SHA256SUMS does not verify against the staged assets"; exit 1; }
-
-          agent=()
-          if [ -d agent-release ]; then
-            mv agent-release/SHA256SUMS "agent-release/salam-agent-${VERSION}-SHA256SUMS"
-            mv agent-release/SHA512SUMS "agent-release/salam-agent-${VERSION}-SHA512SUMS"
-            ( cd agent-release && sha256sum -c "salam-agent-${VERSION}-SHA256SUMS" ) \
-              || { echo "::error::the Salam Agent checksums do not verify"; exit 1; }
-            agent=(agent-release/salam-agent-"${VERSION}"-*)
-            [ "${#agent[@]}" -gt 0 ] || { echo "::error::no salam-agent-${VERSION} files were built"; exit 1; }
-          elif [ "$GITHUB_EVENT_NAME" = "push" ]; then
-            echo "::error::the Salam Agent release set is missing"
+            if [ "${#missing[@]}" -eq 0 ]; then
+              echo "$TAG is already published with all ${#files[@]} files"
+              exit 0
+            fi
+            echo "$TAG is published but lacks ${#missing[@]} file(s), uploading them"
+            gh release upload "$TAG" --clobber "${missing[@]}" || {
+              echo "::error::could not add files to the published release $TAG. Published releases are immutable here, so the missing files need a new VERSION."
+              exit 1
+            }
+            ;;
+          *)
+            echo "::error::could not tell whether $TAG has a release (got: $state)"
             exit 1
-          fi
+            ;;
+          esac
 
-          {
-            echo "### Verifying your download"
-            echo ""
-            echo "Every file has a \`.sha256\` beside it, and \`SHA256SUMS\` covers them all."
-            echo ""
-            echo "Check a single file:"
-            echo ""
-            echo '```'
-            echo "sha256sum -c salam-${VERSION}-linux-x86_64.zip.sha256"
-            echo '```'
-            echo ""
-            echo "Check everything you downloaded:"
-            echo ""
-            echo '```'
-            echo "sha256sum --ignore-missing -c SHA256SUMS"
-            echo '```'
-            echo ""
-            echo "On macOS use \`shasum -a 256 -c\` in place of \`sha256sum -c\`."
-            echo "On Windows, \`certutil -hashfile <file> SHA256\` prints the hash to compare by eye."
-            echo ""
-            echo "### Which Linux x86_64 build"
-            echo ""
-            echo "\`linux-x86_64\` is the flagship: embedded LLVM, LLD and sysroots, so"
-            echo "cross-compiles and JITs with nothing else installed. It links glibc"
-            echo "and needs ${GLIBC_FLOOR_NOTE} or newer."
-            echo ""
-            echo "\`linux-x86_64-musl\` is fully static and loads no libc at all, so it"
-            echo "any x86_64 Linux - Amazon Linux, RHEL, Debian stable, Alpine, slim"
-            echo "containers. It has no embedded LLVM, so no cross-compiling and no JIT."
-            echo ""
-            echo "\`install.sh\` reads the local glibc and picks between them."
-            echo ""
-          } > release-notes-preamble.md
-
-          if [ -z "${PRERELEASE_FLAG:-}" ]; then
-            this_names=$(mktemp)
-            for f in "${assets[@]}" "${sums[@]}" ${agent[@]+"${agent[@]}"}; do
-              basename "$f"
-            done | sed "s/${VERSION}/@V@/g" | sort -u > "$this_names"
-
-            missing_required=""
-            for need in "salam-@V@-android.aab" "salam-@V@-android-universal.apk"; do
-              grep -qx "$need" "$this_names" || missing_required="$missing_required$need"$'\n'
-            done
-
-            prev=$(gh release list --limit 30 --json tagName,isPrerelease,isDraft \
-              --jq "[.[] | select(.isPrerelease == false and .isDraft == false and .tagName != \"$TAG\")][0].tagName // empty")
-            missing_before=""
-            if [ -n "$prev" ]; then
-              prev_names=$(mktemp)
-              gh release view "$prev" --json assets --jq '.assets[].name' \
-                | sed "s/${prev#v}/@V@/g" | sort -u > "$prev_names"
-              missing_before=$(comm -23 "$prev_names" "$this_names" || true)
-            fi
-
-            if [ -n "$missing_required" ] || [ -n "$missing_before" ]; then
-              {
-                echo "### This release is missing files"
-                echo ""
-                if [ -n "$missing_required" ]; then
-                  echo "Always required:"
-                  printf '%s' "$missing_required" | sed 's/^/  - /'
-                fi
-                if [ -n "$missing_before" ]; then
-                  echo "Present in $prev but not here:"
-                  printf '%s\n' "$missing_before" | sed 's/^/  - /'
-                fi
-              } | tee -a "$GITHUB_STEP_SUMMARY"
-              case "$HEAD_MSG" in
-              *"[allow-fewer-assets]"*)
-                echo "::warning::publishing with fewer files because the commit says [allow-fewer-assets]"
-                ;;
-              *)
-                echo "::error::the release is missing files, see the summary. A published release is immutable, so it is stopped here. Put [allow-fewer-assets] in the commit message only when dropping a file on purpose."
-                exit 1
-                ;;
-              esac
-            else
-              echo "complete: every file of ${prev:-the required set} is here, plus the Android files"
-            fi
-          fi
-
-          echo "Publishing ${#assets[@]} assets and ${#sums[@]} checksum files:"
-          printf '  %s\n' "${assets[@]}" "${sums[@]}"
-          {
-            echo "### Release checksums (SHA-256)"
-            echo ""
-            echo '```'
-            cat release/SHA256SUMS
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-
-          TARGET_ARG="--target $GITHUB_SHA"
-          [ "$TAG_WAS_SIGNED" = "true" ] && TARGET_ARG=""
-          # shellcheck disable=SC2086
-          gh release create "$TAG" \
-            $TARGET_ARG \
-            --title "$RELEASE_TITLE" \
-            --notes-file release-notes-preamble.md \
-            --generate-notes \
-            ${PRERELEASE_FLAG:+"$PRERELEASE_FLAG"} \
-            "${assets[@]}" "${sums[@]}" ${agent[@]+"${agent[@]}"}
-
-  build-agent:
+  publish-zed-grammar:
+    name: Publish the Zed grammar
+    needs: [create-release]
     if: |
-      github.ref == 'refs/heads/main' &&
-      github.repository == 'SalamLang/Salam' &&
-      github.event_name == 'push' && startsWith(github.event.head_commit.message, 'release:')
-    name: Build Salam Agent
+      !cancelled() && needs.create-release.result == 'success' &&
+      github.event_name == 'push'
     permissions:
-      contents: read
-    uses: ./.github/workflows/agent-release.yml # zizmor: ignore[self-repository]
+      contents: write
+    uses: ./.github/workflows/tree-sitter-publish.yml # zizmor: ignore[self-repository]
 
   package-distros:
     name: Publish distro packages
@@ -2823,6 +3424,69 @@ jobs:
           gh workflow run packaging-release.yml --ref main -f version="$VERSION"
           echo "started packaging-release.yml for v$VERSION" >> "$GITHUB_STEP_SUMMARY"
 
+  next-version-pr:
+    name: Open the next version bump as a draft PR
+    if: |
+      !cancelled() && needs.create-release.result == 'success' &&
+      github.repository == 'SalamLang/Salam' &&
+      github.event_name == 'push' && startsWith(github.event.head_commit.message, 'release:')
+    needs: [create-release, release-assets]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+      - name: Install the released Salam compiler
+        uses: ./.github/actions/setup-salam # zizmor: ignore[self-repository]
+        with:
+          version: latest
+      - name: Bump VERSION and open a draft PR
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN || secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          RELEASED_TAG: ${{ needs.release-assets.outputs.tag }}
+        run: |
+          set -eu
+          released="${RELEASED_TAG#v}"
+          current="$(tr -d ' \t\r\n' < VERSION)"
+          if [ "$current" != "$released" ]; then
+            echo "main is at $current, not the $released just released; someone already bumped it"
+            exit 0
+          fi
+          next="$(salam run tools/salam/update-version.salam next "$released")"
+          branch="release/version-$next"
+          if [ -n "$(gh pr list -R "$REPO" --head "$branch" --state all --json number --jq '.[].number')" ]; then
+            echo "a pull request for $branch already exists"
+            exit 0
+          fi
+          if git ls-remote --exit-code --heads "https://github.com/${REPO}.git" "$branch" > /dev/null; then
+            echo "$branch is already pushed without a pull request; opening the pull request from it"
+          else
+            salam run tools/salam/update-version.salam "$next"
+            salam run tools/salam/update-version.salam check
+            git config user.name "github-actions[bot]"
+            git config user.email "41898213+github-actions[bot]@users.noreply.github.com"
+            git switch -c "$branch"
+            git add -u
+            git commit -m "release: version: bump to $next" \
+              -m "Bump the version from $released to $next. The README install examples and Dockerfile seed pins point at the latest published release, $released."
+            git push "https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git" "$branch"
+          fi
+          body="$(
+            printf 'Opened automatically after v%s was published. ' "$released"
+            printf 'Bumps the version from %s to %s with tools/salam/update-version.salam.\n\n' "$released" "$next"
+            printf 'Draft on purpose: merge it only when the %s release is ready, ' "$next"
+            printf 'since a push to main with this title starts the release.\n'
+          )"
+          gh pr create -R "$REPO" --draft --base main --head "$branch" \
+            --title "release: version: bump to $next" \
+            --body "$body"
+
   nightly-report:
     name: Report nightly outcome
     if: |
@@ -2836,10 +3500,15 @@ jobs:
         build-windows,
         build-windows-i686,
         build-windows-arm64,
+        smoke-windows-arm64,
         build-linux-i686,
         build-linux-armhf,
         build-linux-aarch64,
-        android-gate,
+        package-deb,
+        package-rpm,
+        package-pacman,
+        release-assets,
+        release-tag,
         create-release,
       ]
     runs-on: ubuntu-24.04

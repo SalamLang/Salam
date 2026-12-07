@@ -1,12 +1,11 @@
 /*
- * Salam Programming Language (2024-2026)
+ * Salam Programming Language (2018-2026)
  *
  *   +-------------------+
  *   |     S A L A M     |
  *   +-------------------+
  *
  * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
- * Born from a decade of language design experience (since 2018)
  *
  * Repository: https://github.com/SalamLang/Salam
  *
@@ -15,7 +14,6 @@
 package http
 
 import encoding
-import conv
 import time
 
 @en "Cookie"
@@ -51,76 +49,117 @@ pub struct Cookie:
 end
 
 func _cookie_string(c: Cookie): str:
-    mut out := c.name.concat("=").concat(encoding.URLEncode(c.value))
-    if c.path.len() > 0:
-        out = out.concat("; Path=").concat(c.path)
+    mut sb := str.NewBuilder()
+    defer str.BufFree(sb)
+    str.BufAppend(sb, c.name)
+    str.BufAppend(sb, "=")
+    value := encoding.URLEncode(c.value)
+    str.BufAppend(sb, value)
+    mem.Free(value as void *)
+    if c.path.Len() > 0:
+        str.BufAppend(sb, "; Path=")
+        str.BufAppend(sb, c.path)
     end
-    if c.domain.len() > 0:
-        out = out.concat("; Domain=").concat(c.domain)
+    if c.domain.Len() > 0:
+        str.BufAppend(sb, "; Domain=")
+        str.BufAppend(sb, c.domain)
     end
     if c.has_max_age:
-        out = out.concat("; Max-Age=").concat(conv.FormatInt(c.max_age as i64))
-        expires_at := time.Now() + (c.max_age as i64)
-        out = out.concat("; Expires=").concat(time.FormatHTTPDate(expires_at))
+        str.BufAppend(sb, "; Max-Age=")
+        str.BufAppendInt(sb, c.max_age as i64)
+        expires := time.FormatHTTPDate(time.Now() + (c.max_age as i64))
+        str.BufAppend(sb, "; Expires=")
+        str.BufAppend(sb, expires)
+        mem.Free(expires as void *)
     end
     mut force_secure := c.secure
-    if c.same_site.len() > 0:
+    if c.same_site.Len() > 0:
         if c.same_site == "None":
             force_secure = true
         end
-        out = out.concat("; SameSite=").concat(c.same_site)
+        str.BufAppend(sb, "; SameSite=")
+        str.BufAppend(sb, c.same_site)
     end
     if force_secure:
-        out = out.concat("; Secure")
+        str.BufAppend(sb, "; Secure")
     end
     if c.http_only:
-        out = out.concat("; HttpOnly")
+        str.BufAppend(sb, "; HttpOnly")
     end
+    ret str.BufStr(sb)
+end
+
+func _trimmed_span(raw: str, from: int, n: int): str:
+    piece := raw.Substr(from, n)
+    out := piece.Trim()
+    mem.Free(piece as void *)
     ret out
 end
 
-func _parse_cookie_header(raw: str): HashMap<str, str>:
+func _ctx_cookies(h: i64): HashMap<str, str>:
     m := HashMap {} as HashMap<str, str>
-    if raw.len() == 0: ret m end
-    mut rest := raw
-    until rest.len() > 0:
-        semi := rest.find(";")
-        mut pair := ""
-        if semi >= 0:
-            pair = rest.substr(0, semi)
-            rest = rest.substr(semi + 1, rest.len() - semi - 1).trim()
-        else:
-            pair = rest
-            rest = ""
-        end
-        eq_at := pair.find("=")
-        if eq_at >= 0:
-            nm := pair.substr(0, eq_at).trim()
-            vl := pair.substr(eq_at + 1, pair.len() - eq_at - 1).trim()
-            if nm.len() > 0:
-                m.put(nm, UrlDecode(vl))
+    raw := salam_ctx_kv_get(h, 0, "Cookie")
+    n := raw.Len()
+    mut start := 0
+    until start < n:
+        mut stop := _scan_byte(raw, start, n, 59)
+        if stop < 0: stop = n end
+        eq_at := _scan_byte(raw, start, stop, 61)
+        if eq_at >= 0 and eq_at < stop:
+            nm := _trimmed_span(raw, start, eq_at - start)
+            if nm.Len() > 0:
+                vl := _trimmed_span(raw, eq_at + 1, stop - eq_at - 1)
+                m.Put(_ctx_own(h, nm), _ctx_own(h, UrlDecode(vl)))
+                mem.Free(vl as void *)
+            else:
+                mem.Free(nm as void *)
             end
         end
+        start = stop + 1
     end
     ret m
 end
 
-func _ctx_cookies(h: i64): HashMap<str, str>:
-    ret _parse_cookie_header(salam_ctx_kv_get(h, 0, "Cookie"))
+func _cookie_span(raw: str, name: str, from &: int, count &: int): bool:
+    bp := (raw as void *) as i8 *
+    n := raw.Len()
+    mut found := false
+    mut start := 0
+    until start < n:
+        mut stop := start
+        until stop < n and (bp[stop] as int) != 59: stop++ end
+        pair := raw.Substr(start, stop - start)
+        eq_at := pair.Find("=")
+        if eq_at >= 0:
+            nm := pair.Substr(0, eq_at).Trim()
+            if nm.Len() > 0 and nm == name:
+                from = start + eq_at + 1
+                count = stop - from
+                found = true
+            end
+        end
+        start = stop + 1
+    end
+    ret found
 end
 
 func _ctx_cookie(h: i64, name: str): str:
-    m := _ctx_cookies(h)
-    if m.has(name): ret m.get(name) end
-    ret ""
+    raw := salam_ctx_kv_get(h, 0, "Cookie")
+    mut from := 0
+    mut count := 0
+    if not _cookie_span(raw, name, from, count): ret str.Clone("") end
+    value := raw.Substr(from, count).Trim()
+    ret UrlDecode(value)
 end
 
 func _ctx_has_cookie(h: i64, name: str): bool:
-    ret _ctx_cookies(h).has(name)
+    mut from := 0
+    mut count := 0
+    ret _cookie_span(salam_ctx_kv_get(h, 0, "Cookie"), name, from, count)
 end
 
 func _ctx_set_cookie(h: i64, c: Cookie):
-    salam_ctx_kv_set_cookie(h, c.name, _cookie_string(c))
+    salam_ctx_kv_set_cookie(h, c.name, _ctx_own(h, _cookie_string(c)))
 end
 
 @en "NewCookie"
@@ -132,13 +171,26 @@ end
 @en "ExpiringCookie"
 @fa "کوکی با انقضا"
 pub func ExpiringCookie(name: str, value: str, max_age_seconds: int): Cookie:
-    ret Cookie { name = name, value = value, max_age = max_age_seconds, has_max_age = true }
+    ret Cookie {
+        name = name,
+        value = value,
+        max_age = max_age_seconds,
+        has_max_age = true
+    }
 end
 
 @en "ExpiredCookie"
 @fa "کوکی منقضی شده"
 pub func ExpiredCookie(name: str, path: str, domain: str): Cookie:
-    ret Cookie { name = name, value = "", path = path, domain = domain, max_age = 0 - 1, has_max_age = true, http_only = true }
+    ret Cookie {
+        name = name,
+        value = "",
+        path = path,
+        domain = domain,
+        max_age = -1,
+        has_max_age = true,
+        http_only = true
+    }
 end
 
 @en "Cookies"

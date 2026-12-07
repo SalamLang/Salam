@@ -1,12 +1,11 @@
 /*
- * Salam Programming Language (2024-2026)
+ * Salam Programming Language (2018-2026)
  *
  *   +-------------------+
  *   |     S A L A M     |
  *   +-------------------+
  *
  * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
- * Born from a decade of language design experience (since 2018)
  *
  * Repository: https://github.com/SalamLang/Salam
  *
@@ -15,8 +14,10 @@
 package llvmgen
 
 import str
+import mem
 
 include co "../sal_core.salam"
+include irb "../irb/irb.salam"
 include tok "../token.salam"
 include at "../ast.salam"
 include lg "../logger.salam"
@@ -63,16 +64,22 @@ pub const LV_H_A64 := 23
 pub const LV_H_COUNT := 24
 
 k_lv_ints := [
-    "bool", "char", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "usize", "size", "i128", "u128"
+    "bool", "char", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "usize", "size", "i128",
+    "u128"
 ]
 
 k_lv_uns := ["u8", "u16", "u32", "u64", "usize", "u128"]
 
 k_lv_prologue_externs := [
-    "printf", "dprintf", "strlen", "strcmp", "malloc", "calloc", "memcpy", "realloc", "free", "memmove", "memset", "abort", "exit", "atexit", "fflush", "signal", "raise", "snprintf", "strtol", "strtod", "strstr", "write", "isatty", "_isatty", "sched_yield"
+    "printf", "dprintf", "strlen", "strcmp", "malloc", "calloc", "memcpy", "realloc", "free",
+    "memmove", "memset", "abort", "exit", "atexit", "fflush", "signal", "raise", "snprintf",
+    "strtol", "strtod", "strstr", "write", "isatty", "_isatty", "sched_yield"
 ]
 
-k_lv_rt_essentials := ["salam_panic", "salam_idx", "salam_div0"]
+k_lv_rt_essentials := [
+    "salam_panic", "salam_idx", "salam_div0", "salam_slice_oob", "salam_idx_at", "salam_div0_at",
+    "salam_set_here", "salam_nullderef_at", "salam_ovf_at", "salam_smul64_ovf"
+]
 
 pub struct Options:
     pub opt_level: int = 0
@@ -83,6 +90,7 @@ pub struct Options:
     pub cpu: str = ""
     pub release: bool = false
     pub fp_contract: bool = false
+    pub cold_size: bool = false
     pub fast_math: bool = false
     pub output_mode: int = 0
     pub output_file: str = ""
@@ -95,8 +103,15 @@ pub struct Options:
     pub extra_objects: Vector<str> = Vector {}
     pub entry_symbol: str = ""
     pub linker_script: str = ""
+    pub image_base: str = ""
     pub run_args: Vector<str> = Vector {}
     pub lib_mode: bool = false
+    pub no_hw: bool = false
+    pub win_gui: bool = false
+    pub mark_units: bool = false
+    pub protect: bool = false
+    pub static_pie: bool = false
+    pub exports: Vector<str> = Vector {}
 end
 
 pub struct Output:
@@ -130,6 +145,7 @@ pub struct LvStr:
     pub len: int = 0
     pub hash: u64 = 0 as u64
     pub gref: str = ""
+    pub key: u64 = 0 as u64
 end
 
 struct LvDeclCtx:
@@ -143,17 +159,9 @@ pub struct Lv:
     pub log: lg.Logger = lg.New(2, false)
     pub module: str = ""
     pub entry: str = ""
-    pub bg: str.StringBuilder = str.NewBuilder()
-    pub bb: str.StringBuilder = str.NewBuilder()
-    pub ba: str.StringBuilder = str.NewBuilder()
-    pub bhg: str.StringBuilder = str.NewBuilder()
-    pub bmeta: str.StringBuilder = str.NewBuilder()
-    pub in_fn: bool = false
+    pub ib: irb.Ib = irb.Ib {}
     pub safe: bool = false
     pub div_check: bool = false
-    pub tmp: int = 0
-    pub lbl: int = 0
-    pub term: bool = false
     pub locals: Vector<LvVar> = Vector {}
     pub strings: Vector<LvStr> = Vector {}
     pub ret_ts: str = ""
@@ -177,9 +185,10 @@ pub struct Lv:
     pub env_ref: str = ""
     pub env_ty: str = ""
     pub lam_n: int = 0
+    pub mark_units: bool = false
+    pub cur_unit: str = ""
     pub ok: bool = false
     pub first_error: str = ""
-    pub debug: bool = false
     pub dwarf_version: int = 5
     pub meta_n: int = 0
     pub tbaa_char: str = ""
@@ -197,7 +206,6 @@ pub struct Lv:
     pub di_subty: str = ""
     pub cur_sp: str = ""
     pub cur_scope: str = ""
-    pub cur_dbg: str = ""
     pub di_flag_dwarf: str = ""
     pub di_flag_debug: str = ""
     pub src_file: str = ""
@@ -205,17 +213,26 @@ pub struct Lv:
     pub triple: str = ""
     pub libc_glibc: bool = false
     pub freestanding: bool = false
+    pub alloc_fn: str = "@malloc"
+    pub free_fn: str = "@free"
+    pub mem_tracked: bool = false
     pub lib_mode: bool = false
+    pub protect: bool = false
+    pub exports: Vector<str> = Vector {}
     pub usize: str = ""
     pub ptr_bits: int = 0
     pub optsize: bool = false
     pub minsize: bool = false
-    pub nowrap: bool = false
+    pub cold_size: bool = false
     pub fp_contract: bool = false
     pub fast_math: bool = false
     pub single_threaded: bool = false
     pub out_locked: bool = true
     pub jit: bool = false
+    pub hw_on: bool = false
+    pub hw_used: bool = false
+    pub hw_decl: int = 0
+    pub hw_names: Vector<str> = Vector {}
     pub hneed: Vector<bool> = Vector {}
     pub stdthunks: Vector<str> = Vector {}
     pub match_result_ptr: str = ""
@@ -293,7 +310,7 @@ func idx_byte(sx: str, want: int): int:
         end
         i++
     end
-    ret 0 - 1
+    ret -1
 end
 
 func last_byte(sx: str, want: int): int:
@@ -304,7 +321,7 @@ func last_byte(sx: str, want: int): int:
         end
         i--
     end
-    ret 0 - 1
+    ret -1
 end
 
 func clamp255(msg: str): str:
@@ -315,31 +332,29 @@ func clamp255(msg: str): str:
 end
 
 func out_g(v &: Lv, sx: str):
-    co.SbPuts(v.bg, sx)
+    irb.OutG(v.ib, sx)
 end
 
 func out_b(v &: Lv, sx: str):
-    if v.in_fn:
-        co.SbPuts(v.bb, sx)
-    else:
-        co.SbPuts(v.bg, sx)
-    end
+    irb.OutB(v.ib, sx)
+end
+
+func out_g_sb(v &: Lv, b &: str.StringBuilder):
+    text := co.SbCstr(b)
+    out_g(v, text)
+    mem.Free(text as void*)
 end
 
 func out_hg(v &: Lv, sx: str):
-    co.SbPuts(v.bhg, sx)
+    irb.OutHg(v.ib, sx)
 end
 
 func out_meta(v &: Lv, sx: str):
-    co.SbPuts(v.bmeta, sx)
+    irb.OutMeta(v.ib, sx)
 end
 
 func out_al(v &: Lv, sx: str):
-    if v.in_fn:
-        co.SbPuts(v.ba, sx)
-    else:
-        out_b(v, sx)
-    end
+    irb.OutAl(v.ib, sx)
 end
 
 func new_lv0(): Lv:
@@ -358,31 +373,27 @@ func new_lv0(): Lv:
     v.hneed = Vector {} as Vector<bool>
     repeat LV_H_COUNT in hi:
         _hi := hi
-        v.hneed.push(false)
+        v.hneed.Push(false)
     end
     ret v
 end
 
 func free_lv(v &: Lv):
-    str.BufFree(v.bg)
-    str.BufFree(v.bb)
-    str.BufFree(v.ba)
-    str.BufFree(v.bhg)
-    str.BufFree(v.bmeta)
-    v.locals.free()
-    v.strings.free()
-    v.brk.free()
-    v.cont.free()
-    v.loop_dmark.free()
-    v.defers.free()
-    v.globals.free()
-    v.gdefer.free()
-    v.extern_names.free()
-    v.emitted.free()
-    v.pkg_touched.free()
-    v.sig_ix.free()
-    v.hneed.free()
-    v.stdthunks.free()
+    irb.Free(v.ib)
+    v.locals.Free()
+    v.strings.Free()
+    v.brk.Free()
+    v.cont.Free()
+    v.loop_dmark.Free()
+    v.defers.Free()
+    v.globals.Free()
+    v.gdefer.Free()
+    v.extern_names.Free()
+    v.emitted.Free()
+    v.pkg_touched.Free()
+    v.sig_ix.Free()
+    v.hneed.Free()
+    v.stdthunks.Free()
 end
 
 func ts_is_string_enum(s &: sm.Sema, ts: str): bool:
@@ -394,19 +405,37 @@ func ts_is_string_enum(s &: sm.Sema, ts: str): bool:
     until esym == 0 and p < sm.PackageCount(s):
         pk := sm.PackageAt(s, p)
         if pk != 0 and sm.SymAt(s, pk).kind == sm.SYM_PACKAGE and sm.SymAt(s, pk).members != 0:
-            pn := str.Len(sm.SymAt(s, pk).pkgname) > 0 ? sm.SymAt(s, pk).pkgname : sm.SymAt(s, pk).name
+            pn := str.Len(
+                sm.SymAt(s, pk).pkgname
+            ) > 0 ? sm.SymAt(s, pk).pkgname : sm.SymAt(s, pk).name
             pl := str.Len(pn)
-            if str.Len(ts) > pl and ts[pl] == '_' and str.StartsWith(ts, pn):
+            if str.Len(ts) > pl and (ts[pl] == '_' or ts[pl] == '.') and str.StartsWith(ts, pn):
                 rest := str.Substr(ts, pl + 1, str.Len(ts) - pl - 1)
                 esym = sm.LookupLocal(s, sm.SymAt(s, pk).members, rest)
             end
         end
         p++
     end
-    ret esym != 0 and sm.SymAt(s, esym).kind == sm.SYM_ENUM and sm.SymAt(s, esym).enum_val_kind == tok.TV_STRING
+    ret esym != 0 and sm.SymAt(s, esym).kind == sm.SYM_ENUM and
+        sm.SymAt(s, esym).enum_val_kind == tok.TV_STRING
+end
+
+func ts_is_prim_name(ts: str): bool:
+    n := str.Len(ts)
+    if n > 5 or n < 2:
+        ret false
+    end
+    ret str.Equals(ts, "int") or str.Equals(ts, "i32") or str.Equals(ts, "i64") or
+        str.Equals(ts, "bool") or str.Equals(ts, "u8") or str.Equals(ts, "i8") or
+        str.Equals(ts, "u32") or str.Equals(ts, "u64") or str.Equals(ts, "f64") or
+        str.Equals(ts, "f32") or str.Equals(ts, "i16") or str.Equals(ts, "u16") or
+        str.Equals(ts, "char") or str.Equals(ts, "void") or str.Equals(ts, "uint")
 end
 
 func is_str(s &: sm.Sema, ts: str): bool:
+    if ts_is_prim_name(ts):
+        ret false
+    end
     ret str.Equals(ts, "str") or str.Equals(ts, "uchar") or ts_is_string_enum(s, ts)
 end
 
@@ -429,6 +458,33 @@ func is_array_ts(ts: str): bool:
         ret false
     end
     ret str.StartsWith(ts, "slice<") == false
+end
+
+func array_len(ts: str): i64:
+    n := str.Len(ts)
+    if n < 3 or byte_at(ts, 0) != 91:
+        ret 0
+    end
+    mut i := 1
+    mut v := 0 as i64
+    mut any := false
+    until i < n:
+        b := byte_at(ts, i)
+        if b == 93:
+            break
+        end
+        if b >= 48 and b <= 57:
+            v = v * (10 as i64) + ((b - 48) as i64)
+            any = true
+        else:
+            ret 0
+        end
+        i++
+    end
+    if not any:
+        ret 0
+    end
+    ret v
 end
 
 func poison(ts: str): Llv:

@@ -7,6 +7,12 @@ include at "../ast.salam"
 include i18 "../i18n.salam"
 
 func finish_struct_lit(s &: Sema, a &: at.Ast, nid: int, ssym: int): int:
+    mut none := Vector {} as Vector<int>
+    defer none.Free()
+    ret finish_struct_lit_pre(s, a, nid, ssym, none)
+end
+
+func finish_struct_lit_pre(s &: Sema, a &: at.Ast, nid: int, ssym: int, pre: Vector<int>): int:
     sp := span_of(a, nid)
     note_ref(nid, ssym)
     ssv := sym_at(s, ssym)
@@ -20,7 +26,10 @@ func finish_struct_lit(s &: Sema, a &: at.Ast, nid: int, ssym: int): int:
         repeat i in j:
             if str.Equals(at.Get(a, at.Child(a, nid, j)).name, fnm):
                 serr(
-                    s, 16, fsp, co.Format1(
+                    s,
+                    16,
+                    fsp,
+                    co.Format1(
                         i18.Tr("field '%s' is given twice in this struct literal"), co.ArgStr(fnm)
                     )
                 )
@@ -39,22 +48,43 @@ func finish_struct_lit(s &: Sema, a &: at.Ast, nid: int, ssym: int): int:
             end
         end
         mut vt := TYPE_NONE
-        if is_field and stamp_empty_intrinsic(s, a, at.Get(a, fid).a, fty):
+        if i < pre.Len() and pre.Get(i) >= 0:
+            vt = pre.Get(i)
+        else is_field and stamp_empty_intrinsic(s, a, at.Get(a, fid).a, fty):
             vt = fty
         else:
-            vt = sema_check_expr(s, a, at.Get(a, fid).a)
+            fval := at.Get(a, fid).a
+            if is_field and fval != 0 and at.KindOf(a, fval) == at.AST_LAMBDA and fty >= 0 and
+                ty_at(s, fty).kind == TY_FUNC:
+                s.expected = fty
+            end
+            vt = sema_check_expr(s, a, fval)
+        end
+        if is_field:
+            vt = retype_const_if_needed(s, a, at.Get(a, fid).a, vt, fty)
         end
         if not is_field:
             serr(
-                s, 16, fsp, co.Format2(
+                s,
+                16,
+                fsp,
+                co.Format2(
                     i18.Tr("struct '%s' has no field '%s'"), co.ArgStr(ssv.name), co.ArgStr(fnm)
                 ) + sema_suggest(s, a, ssv.members, fnm, SUGGEST_FIELD, false)
             )
-        else not sym_at(s, f).is_pub and not s.in_derive and not sema_in_struct(s, ssym) and scope_lookup_local(s, s.global, ssv.name) != ssym:
+        else not sym_at(s, f).is_pub and not s.in_derive and not sema_in_struct(s, ssym) and
+            scope_lookup_local(
+                s, s.global, ssv.name
+            ) != ssym:
             queue_pub_fix(s, a, f)
             serr(
-                s, 17, fsp, co.Format2(
-                    i18.Tr("field '%s' is private in struct '%s' (mark it 'pub')"), co.ArgStr(fnm), co.ArgStr(ssv.name)
+                s,
+                17,
+                fsp,
+                co.Format2(
+                    i18.Tr("field '%s' is private in struct '%s' (mark it 'pub')"),
+                    co.ArgStr(fnm),
+                    co.ArgStr(ssv.name)
                 )
             )
         else opt_wraps(s, fty, vt):
@@ -65,25 +95,50 @@ func finish_struct_lit(s &: Sema, a &: at.Ast, nid: int, ssym: int): int:
         else not type_assignable(s, fty, vt):
             if tuple_arity_of(s, ssv.ty) > 0:
                 serr(
-                    s, 2, fsp, co.Format3(
-                        i18.Tr("tuple element %zu: cannot assign '%s' to '%s'"), co.ArgUint((i + 1) as u64), co.ArgStr(type_disp(s, vt)), co.ArgStr(type_disp(s, fty))
+                    s,
+                    2,
+                    fsp,
+                    co.Format3(
+                        i18.Tr("tuple element %zu: cannot assign '%s' to '%s'"),
+                        co.ArgUint((i + 1) as u64),
+                        co.ArgStr(type_disp(s, vt)),
+                        co.ArgStr(type_disp(s, fty))
+                    )
+                )
+            else at.Get(a, nid).synthetic or str.StartsWith(ssv.name, "__Throws__"):
+                serr(
+                    s,
+                    2,
+                    fsp,
+                    co.Format2(
+                        i18.Tr("return type mismatch: expected '%s', got '%s'"),
+                        co.ArgStr(type_disp(s, fty)),
+                        co.ArgStr(type_disp(s, vt))
                     )
                 )
             else:
                 serr(
-                    s, 2, fsp, co.Format3(
-                        i18.Tr("field '%s': cannot assign '%s' to '%s'"), co.ArgStr(fnm), co.ArgStr(type_disp(s, vt)), co.ArgStr(type_disp(s, fty))
+                    s,
+                    2,
+                    fsp,
+                    co.Format3(
+                        i18.Tr("field '%s': cannot assign '%s' to '%s'"),
+                        co.ArgStr(fnm),
+                        co.ArgStr(type_disp(s, vt)),
+                        co.ArgStr(type_disp(s, fty))
                     )
                 )
             end
-        else type_is_wide(s, fty) or (type_is_wide(s, vt) and type_is_float(s, fty)):
+        else type_is_wide_rep(s, fty) or (type_is_wide_rep(s, vt) and type_is_float(s, fty)) or
+            (wide_js64(s, vt) and type_is_integer(s, fty)):
             wide_coerce(s, a, at.Get(a, fid).a, fty)
         else fty >= 0 and ty_at(s, fty).kind == TY_DYN:
             nb := coerce_to_dyn(s, a, fty, at.Get(a, fid).a, vt)
             mut fnode := at.Get(a, fid)
             fnode.a = nb
             at.Put(a, fid, fnode)
-        else fty >= 0 and ty_at(s, fty).kind == TY_VARIANT and vt >= 0 and ty_at(s, vt).kind != TY_VARIANT:
+        else fty >= 0 and ty_at(s, fty).kind == TY_VARIANT and vt >= 0 and
+            ty_at(s, vt).kind != TY_VARIANT:
             tag := type_variant_tag(s, fty, vt)
             if tag >= 0:
                 nb2 := coerce_to_variant(s, a, fty, at.Get(a, fid).a, tag)
@@ -98,8 +153,8 @@ func finish_struct_lit(s &: Sema, a &: at.Ast, nid: int, ssym: int): int:
     end
 
     msc := scope_at(s, ssv.members)
-    repeat msc.symbols.len() in i2:
-        f2 := sym_at(s, msc.symbols.get(i2))
+    repeat msc.symbols.Len() in i2:
+        f2 := sym_at(s, msc.symbols.Get(i2))
         if f2.kind != SYM_FIELD:
             continue
         end
@@ -117,10 +172,16 @@ func finish_struct_lit(s &: Sema, a &: at.Ast, nid: int, ssym: int): int:
                 break
             end
         end
-        if not provided and not s.in_derive and not (at.Get(a, nid).synthetic and opt_inner(s, ssv.ty) != TYPE_NONE):
+        if not provided and not s.in_derive and
+            not (at.Get(a, nid).synthetic and opt_inner(s, ssv.ty) != TYPE_NONE):
             serr(
-                s, 28, sp, co.Format2(
-                    i18.Tr("struct literal '%s' requires field '%s'"), co.ArgStr(ssv.name), co.ArgStr(f2.name)
+                s,
+                28,
+                sp,
+                co.Format2(
+                    i18.Tr("struct literal '%s' requires field '%s'"),
+                    co.ArgStr(ssv.name),
+                    co.ArgStr(f2.name)
                 )
             )
         end
@@ -138,8 +199,8 @@ func resolve_pkg_struct_lit(s &: Sema, a &: at.Ast, nid: int, name: str, dot: in
     if pl > 63:
         pl = 63
     end
-    pname := str.Substr(name, 0, pl)
-    mut tname := str.Substr(name, dot + 1, str.Len(name) - dot - 1)
+    pname := co.Share(str.Substr(name, 0, pl))
+    mut tname := co.Share(str.Substr(name, dot + 1, str.Len(name) - dot - 1))
     pk := scope_lookup(s, s.cur, pname)
     mut pk_ok := pk != 0
     if pk_ok:
@@ -148,10 +209,19 @@ func resolve_pkg_struct_lit(s &: Sema, a &: at.Ast, nid: int, name: str, dot: in
         end
     end
     if not pk_ok:
+        qual := sym_by_qual_name(s, name, SYM_STRUCT)
+        if qual != 0:
+            ret qual
+        end
         queue_import_fix(s, a, pname)
         serr(
-            s, 1, sp, co.Format2(
-                i18.Tr("unknown package '%s' in struct literal '%s'"), co.ArgStr(pname), co.ArgStr(name)
+            s,
+            1,
+            sp,
+            co.Format2(
+                i18.Tr("unknown package '%s' in struct literal '%s'"),
+                co.ArgStr(pname),
+                co.ArgStr(name)
             )
         )
         ret 0
@@ -166,8 +236,13 @@ func resolve_pkg_struct_lit(s &: Sema, a &: at.Ast, nid: int, name: str, dot: in
     end
     if not tsym_ok:
         serr(
-            s, 1, sp, co.Format2(
-                i18.Tr("package '%s' has no exported struct '%s'"), co.ArgStr(pname), co.ArgStr(tname)
+            s,
+            1,
+            sp,
+            co.Format2(
+                i18.Tr("package '%s' has no exported struct '%s'"),
+                co.ArgStr(pname),
+                co.ArgStr(tname)
             ) + sema_suggest(s, a, sym_at(s, pk).members, tname, SUGGEST_STRUCT, true)
         )
         ret 0
@@ -175,8 +250,13 @@ func resolve_pkg_struct_lit(s &: Sema, a &: at.Ast, nid: int, name: str, dot: in
     tsv := sym_at(s, tsym)
     if not tsv.is_pub:
         serr(
-            s, 17, sp, co.Format2(
-                i18.Tr("'%s' is not exported by package '%s' (mark it 'pub')"), co.ArgStr(tname), co.ArgStr(pname)
+            s,
+            17,
+            sp,
+            co.Format2(
+                i18.Tr("'%s' is not exported by package '%s' (mark it 'pub')"),
+                co.ArgStr(tname),
+                co.ArgStr(pname)
             )
         )
         ret 0
@@ -187,6 +267,92 @@ func resolve_pkg_struct_lit(s &: Sema, a &: at.Ast, nid: int, name: str, dot: in
     end
     at.SetName(a, nid, canon)
     ret tsym
+end
+
+func lit_defers_to_field(a &: at.Ast, init: int): bool:
+    if init == 0:
+        ret false
+    end
+    n := at.Get(a, init)
+    if n.kind != at.AST_STRUCT_LIT or n.list.Len() > 0 or str.Len(n.name) == 0:
+        ret false
+    end
+    c := intrinsic_type_canon(n.name)
+    ret str.Equals(c, "Vector") or str.Equals(c, "HashMap")
+end
+
+func infer_generic_lit(s &: Sema, a &: at.Ast, nid: int, tsym: int, qname: str): int:
+    sp := span_of(a, nid)
+    td := sym_at(s, tsym).decl
+    mut pre := Vector {} as Vector<int>
+    defer pre.Free()
+    repeat at.ChildCount(a, nid) in i:
+        init := at.Get(a, at.Child(a, nid, i)).a
+        if lit_defers_to_field(a, init):
+            pre.Push(TYPE_NONE)
+        else:
+            vt := sema_check_expr(s, a, init)
+            if vt >= 0 and ty_at(s, vt).kind == TY_ERROR:
+                ret sema_decorate(s, a, nid, sema_err_ty(s))
+            end
+            pre.Push(vt)
+        end
+    end
+    tn := new_node_at(a, at.AST_TYPE, sp)
+    mut tv := at.Get(a, tn)
+    tv.synthetic = true
+    at.Put(a, tn, tv)
+    at.SetName(a, tn, qname)
+    repeat at.TyparamCount(a, td) in k:
+        tpn := at.Typaram(a, td, k)
+        mut bound := TYPE_NONE
+        repeat at.ChildCount(a, nid) in i2:
+            if bound >= 0 or i2 >= pre.Len() or pre.Get(i2) < 0:
+                continue
+            end
+            fname := at.Get(a, at.Child(a, nid, i2)).name
+            repeat at.Get(a, td).list.Len() in f:
+                fld := at.Get(a, at.Get(a, td).list.Get(f))
+                if fld.kind == at.AST_FIELD and str.Equals(fld.name, fname) and fld.ty != 0:
+                    bound = g_unify(s, a, fld.ty, pre.Get(i2), tpn)
+                    break
+                end
+            end
+        end
+        if bound < 0:
+            serr(
+                s,
+                71,
+                sp,
+                co.Format4(
+                    i18.Tr(
+                        "cannot infer type parameter '%s' of struct '%s'; write '%s<Type> { ... }' or add 'as %s<Type>' after the literal"
+                    ),
+                    co.ArgStr(tpn),
+                    co.ArgStr(qname),
+                    co.ArgStr(qname),
+                    co.ArgStr(qname)
+                )
+            )
+            ret sema_decorate(s, a, nid, sema_err_ty(s))
+        end
+        at.AddChild(a, tn, g_type_to_ast(s, a, bound, sp))
+    end
+    it := sema_resolve_type(s, a, tn)
+    if it < 0 or ty_at(s, it).kind != TY_STRUCT or ty_at(s, it).decl == 0:
+        ret sema_decorate(s, a, nid, sema_err_ty(s))
+    end
+    isym := ty_at(s, it).decl
+    at.SetName(a, nid, ty_at(s, it).name)
+    ret finish_struct_lit_pre(s, a, nid, isym, pre)
+end
+
+func is_generic_struct_template(s &: Sema, a &: at.Ast, ssym: int): bool:
+    if ssym == 0 or sym_at(s, ssym).kind != SYM_STRUCT:
+        ret false
+    end
+    d := sym_at(s, ssym).decl
+    ret d != 0 and at.TyparamCount(a, d) > 0 and str.Len(sym_at(s, ssym).generic_base) == 0
 end
 
 func check_struct_lit(s &: Sema, a &: at.Ast, nid: int): int:
@@ -209,15 +375,26 @@ func check_struct_lit(s &: Sema, a &: at.Ast, nid: int): int:
         end
         if pexp >= 0 and ty_at(s, pexp).kind == TY_STRUCT:
             esym := ty_at(s, pexp).decl
-            if esym != 0 and sym_at(s, esym).kind == SYM_STRUCT and str.Len(sym_at(s, esym).generic_base) > 0 and sym_at(s, ssym).decl != 0 and at.TyparamCount(a, sym_at(s, ssym).decl) > 0 and str.Equals(sym_at(s, esym).generic_base, sym_at(s, ssym).name) and sym_at(s, esym).home == sym_at(s, ssym).home:
+            if esym != 0 and sym_at(s, esym).kind == SYM_STRUCT and str.Len(
+                sym_at(s, esym).generic_base
+            ) > 0 and sym_at(s, ssym).decl != 0 and at.TyparamCount(
+                a, sym_at(s, ssym).decl
+            ) > 0 and str.Equals(
+                sym_at(s, esym).generic_base, sym_at(s, ssym).name
+            ) and sym_at(s, esym).home == sym_at(s, ssym).home:
                 at.SetName(a, nid, ty_at(s, pexp).name)
                 ret finish_struct_lit(s, a, nid, esym)
             end
         end
+        if is_generic_struct_template(s, a, ssym) and at.ChildCount(a, nid) > 0:
+            ret infer_generic_lit(s, a, nid, ssym, name0)
+        end
         ret finish_struct_lit(s, a, nid, ssym)
     end
     if str.Len(at.Get(a, nid).name) > 0:
-        canon_intrinsic_lit(s, a, nid, intrinsic_type_canon(local_canon(s, a, at.Get(a, nid).name, sp)), sp)
+        canon_intrinsic_lit(
+            s, a, nid, intrinsic_type_canon(local_canon(s, a, at.Get(a, nid).name, sp)), sp
+        )
     end
     exp := s.expected
     s.expected = TYPE_NONE
@@ -276,8 +453,15 @@ func check_struct_lit(s &: Sema, a &: at.Ast, nid: int): int:
                 targs += at.Typaram(a, td, ti)
             end
             serr(
-                s, 71, sp, co.Format4(
-                    i18.Tr("cannot infer the type arguments of '%s'; write '%s {} as %s<%s>'"), co.ArgStr(name), co.ArgStr(name), co.ArgStr(name), co.ArgStr(targs)
+                s,
+                71,
+                sp,
+                co.Format4(
+                    i18.Tr("cannot infer the type arguments of '%s'; write '%s {} as %s<%s>'"),
+                    co.ArgStr(name),
+                    co.ArgStr(name),
+                    co.ArgStr(name),
+                    co.ArgStr(targs)
                 )
             )
             ret sema_decorate(s, a, nid, sema_err_ty(s))
@@ -288,6 +472,9 @@ func check_struct_lit(s &: Sema, a &: at.Ast, nid: int): int:
             s, 1, sp, co.Format1(i18.Tr("unknown struct '%s'"), co.ArgStr(name))
         )
         ret sema_decorate(s, a, nid, sema_err_ty(s))
+    end
+    if is_generic_struct_template(s, a, ssym) and at.ChildCount(a, nid) > 0:
+        ret infer_generic_lit(s, a, nid, ssym, name)
     end
     ret finish_struct_lit(s, a, nid, ssym)
 end
@@ -305,7 +492,12 @@ func check_array_lit(s &: Sema, a &: at.Ast, nid: int): int:
             ret sema_decorate(s, a, nid, type_array(s, exp_elem, 0 as i64))
         end
         serr(
-            s, 52, sp, i18.Tr("cannot infer the type of an empty array; an empty growable list is 'items := Vector {} as Vector<Type>'")
+            s,
+            52,
+            sp,
+            i18.Tr(
+                "cannot infer the type of an empty array; an empty growable list is 'items := Vector {} as Vector<Type>'"
+            )
         )
         ret sema_decorate(s, a, nid, sema_err_ty(s))
     end
@@ -316,7 +508,7 @@ func check_array_lit(s &: Sema, a &: at.Ast, nid: int): int:
             t := sema_check_expr(s, a, eid)
             nb := coerce_to_dyn(s, a, exp_elem, eid, t)
             mut nv := at.Get(a, nid)
-            nv.list.set(i, nb)
+            nv.list.Set(i, nb)
             at.Put(a, nid, nv)
         end
         ret sema_decorate(
@@ -324,9 +516,15 @@ func check_array_lit(s &: Sema, a &: at.Ast, nid: int): int:
         )
     end
     mut elem := sema_check_expr(s, a, at.Child(a, nid, 0))
+    if exp_elem >= 0:
+        elem = retype_const_if_needed(s, a, at.Child(a, nid, 0), elem, exp_elem)
+    end
     mut i2 := 1
     until i2 < at.ChildCount(a, nid):
-        t2 := sema_check_expr(s, a, at.Child(a, nid, i2))
+        mut t2 := sema_check_expr(s, a, at.Child(a, nid, i2))
+        if exp_elem >= 0:
+            t2 = retype_const_if_needed(s, a, at.Child(a, nid, i2), t2, exp_elem)
+        end
         if not type_equiv(s, elem, t2):
             c := type_common_arith(s, elem, t2)
             if c >= 0:
@@ -342,16 +540,20 @@ func check_array_lit(s &: Sema, a &: at.Ast, nid: int): int:
             elem = exp_elem
         else:
             serr(
-                s, 52, sp, co.Format1(
+                s,
+                52,
+                sp,
+                co.Format1(
                     i18.Tr(
                         "cannot infer the element type of an array of nulls; annotate the target, e.g. 'slots: T*[%zu]'"
-                    ), co.ArgUint(at.ChildCount(a, nid) as u64)
+                    ),
+                    co.ArgUint(at.ChildCount(a, nid) as u64)
                 )
             )
             ret sema_decorate(s, a, nid, sema_err_ty(s))
         end
     end
-    if type_is_wide(s, elem):
+    if type_is_wide_rep(s, elem):
         repeat at.ChildCount(a, nid) in wi:
             wide_coerce(s, a, at.Child(a, nid, wi), elem)
         end
@@ -378,16 +580,16 @@ end
 func record_capture(s &: Sema, a &: at.Ast, id: int, t: int):
     cts := type_to_string(s, t)
     name := at.Get(a, id).name
-    mut li := s.lam.len() - 1
+    mut li := s.lam.Len() - 1
     until li >= 0:
-        lc := s.lam.get(li)
+        lc := s.lam.Get(li)
         if defined_within(s, s.cur, lc.boundary, name):
             break
         end
         caps := at.Captures(a, at.Get(a, lc.node).ext)
         mut seen := false
-        repeat caps.len() in i:
-            if str.Equals(at.Get(a, caps.get(i)).name, name):
+        repeat caps.Len() in i:
+            if str.Equals(at.Get(a, caps.Get(i)).name, name):
                 seen = true
                 break
             end
@@ -404,7 +606,35 @@ func record_capture(s &: Sema, a &: at.Ast, id: int, t: int):
     end
 end
 
+func lam_hint_ret(s &: Sema, hint: int): int:
+    if hint < 0 or ty_at(s, hint).kind != TY_FUNC:
+        ret TYPE_NONE
+    end
+    rt := ty_at(s, hint).elem
+    if rt < 0 or not type_is_integer(s, rt) or type_is_wide(s, rt):
+        ret TYPE_NONE
+    end
+    ret rt
+end
+
+func lam_hint_param(s &: Sema, hint: int, i: int, count: int): int:
+    if hint < 0 or ty_at(s, hint).kind != TY_FUNC:
+        ret TYPE_NONE
+    end
+    hv := ty_at(s, hint)
+    if hv.params.Len() != count or i >= hv.params.Len():
+        ret TYPE_NONE
+    end
+    ret hv.params.Get(i)
+end
+
 func check_lambda(s &: Sema, a &: at.Ast, nid: int): int:
+    mut hint := s.lam_hint
+    s.lam_hint = TYPE_NONE
+    if hint < 0 and s.expected >= 0 and ty_at(s, s.expected).kind == TY_FUNC:
+        hint = s.expected
+    end
+    s.expected = TYPE_NONE
     sc := scope_new(s, SCOPE_FUNC, s.cur)
     saved_cur := s.cur
     saved_func := s.cur_func
@@ -414,18 +644,41 @@ func check_lambda(s &: Sema, a &: at.Ast, nid: int): int:
     saved_myact := s.match_yield_active
     s.cur = sc
     s.self_type = TYPE_NONE
-    s.lam.push(LambdaCtx { boundary = sc, node = nid })
+    s.lam.Push(LambdaCtx { boundary = sc, node = nid })
     s.match_arm_depth = 0
     s.match_yield_expected = TYPE_NONE
     s.match_yield_active = false
     at.ClearCaptures(a, nid)
     mut ptypes := Vector {} as Vector<int>
-    defer ptypes.free()
+    defer ptypes.Free()
     repeat at.ChildCount(a, nid) in i:
         pid := at.Child(a, nid, i)
         param := at.Get(a, pid)
         ps := symbol_new(s, SYM_PARAM, param.name)
-        pt := sema_resolve_type(s, a, param.ty)
+        mut pt := TYPE_NONE
+        if param.ty == 0:
+            hp := lam_hint_param(s, hint, i, at.ChildCount(a, nid))
+            if hp >= 0:
+                pt = hp
+                at.SetTypeNode(a, pid, g_type_to_ast(s, a, hp, span_of(a, pid)))
+            else:
+                serr(
+                    s,
+                    1,
+                    span_of(a, pid),
+                    co.Format2(
+                        i18.Tr(
+                            "cannot infer the type of parameter '%s' of this lambda; write it as '(%s: Type)'"
+                        ),
+                        co.ArgStr(param.name),
+                        co.ArgStr(param.name)
+                    )
+                )
+                pt = sema_err_ty(s)
+            end
+        else:
+            pt = sema_resolve_type(s, a, param.ty)
+        end
         mut psv := sym_at(s, ps)
         psv.ty = pt
         psv.is_ref = param.is_ref
@@ -435,21 +688,41 @@ func check_lambda(s &: Sema, a &: at.Ast, nid: int): int:
         sema_check_shadows_func(s, param.name, span_of(a, pid))
         if scope_define(s, sc, ps) != 0:
             serr(
-                s, 1, span_of(a, pid), co.Format1(
+                s,
+                1,
+                span_of(a, pid),
+                co.Format1(
                     i18.Tr("duplicate parameter '%s'"), co.ArgStr(param.name)
                 )
             )
         end
-        ptypes.push(pt)
+        ptypes.Push(pt)
     end
 
-    sigid := s.sigs.len()
-    s.sigs.push(Sig {})
+    sigid := s.sigs.Len()
+    s.sigs.Push(Sig {})
     mut sg := sig_at(s, sigid)
     sg.ret_type = sema_ty(s, TY_VOID)
     sg.infer_ret = true
-    repeat ptypes.len() in pi:
-        sg.params.push(ptypes.get(pi))
+    sg.hint_ret = lam_hint_ret(s, hint)
+    repeat ptypes.Len() in pi:
+        sg.params.Push(ptypes.Get(pi))
+    end
+    mut lam_marked := at.Get(a, nid).is_throws
+    if hint >= 0 and ty_at(s, hint).kind == TY_FUNC and th_is_throws(s, ty_at(s, hint).elem):
+        if not lam_marked:
+            mut lmv := at.Get(a, nid)
+            lmv.is_throws = true
+            at.Put(a, nid, lmv)
+            lam_marked = true
+        end
+        sg.ret_type = ty_at(s, hint).elem
+        sg.infer_ret = false
+        sg.th_void = not th_has_value_ret(a, at.Get(a, nid).a)
+    else lam_marked and not th_has_value_ret(a, at.Get(a, nid).a):
+        sg.th_void = true
+        sg.ret_type = th_throws_of(s, a, span_of(a, nid), TYPE_NONE, true)
+        sg.infer_ret = false
     end
     sig_put(s, sigid, sg)
     s.cur_func = sigid
@@ -459,13 +732,17 @@ func check_lambda(s &: Sema, a &: at.Ast, nid: int): int:
     body := at.Get(a, nid).a
     if body != 0:
         sema_check_block(s, a, body)
+        if lam_marked:
+            th_lam_finish(s, a, nid)
+        end
         check_unused_params(s, a, sc, nid)
+        cw_close(s, a, nid)
     end
     lret := sig_at(s, sigid).ret_type
     s.cur = saved_cur
     s.cur_func = saved_func
     s.self_type = saved_self
-    _lp := s.lam.pop()
+    _lp := s.lam.Pop()
     s.match_arm_depth = saved_mad
     s.match_yield_expected = saved_myexp
     s.match_yield_active = saved_myact

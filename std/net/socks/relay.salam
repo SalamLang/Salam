@@ -1,12 +1,11 @@
 /*
- * Salam Programming Language (2024-2026)
+ * Salam Programming Language (2018-2026)
  *
  *   +-------------------+
  *   |     S A L A M     |
  *   +-------------------+
  *
  * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
- * Born from a decade of language design experience (since 2018)
  *
  * Repository: https://github.com/SalamLang/Salam
  *
@@ -70,19 +69,26 @@ end
 
 if SALAM_OS_WINDOWS:
     export:
-        func salam_vpn_go(fn: i64, arg: i64):
-            _h := _beginthread(fn as void *, 0 as u32, arg as void *)
+        func salam_vpn_go(fn: i64, arg: i64): i64:
+            h := _beginthread(fn as void *, 0 as u32, arg as void *)
+            if h == (0 as usize) or h == (-(1 as usize)):
+                ret 0
+            end
+            ret 1
         end
     end
 else:
     export:
-        func salam_vpn_go(fn: i64, arg: i64):
+        func salam_vpn_go(fn: i64, arg: i64): i64:
             t := mem.Allocate(8 as u64)
-            if pthread_create(t, null, fn as void *, arg as void *) == 0:
-                tp := t as i64 *
-                pthread_detach(tp[0] as u64)
+            if pthread_create(t, null, fn as void *, arg as void *) != 0:
+                mem.Free(t)
+                ret 0
             end
+            tp := t as i64 *
+            pthread_detach(tp[0] as u64)
             mem.Free(t)
+            ret 1
         end
     end
 end
@@ -109,13 +115,29 @@ end
 
 func _pump_thread(arg: void*):
     p := arg as _Pump*
-    _pump_run(p, ((arg as i64) + (sizeof(_Pump) as i64)) as i64*)
+    _pump_run(p, ((arg as i64) + (size(_Pump) as i64)) as i64*)
+end
+
+func _drop_failed(o: Outbound):
+    mem.Free(o.err as void*)
+    cell := mem.AllocateZeroed(64 as u64)
+    typed := cell as dyn tunnel.Stream* typed[0] = o.stream
+    words := cell as void**
+    mem.Free(words[0])
+    mem.Free(cell)
+end
+
+func _free_ips(ips &: Vector<str>):
+    repeat ips.Len() in i:
+        mem.Free(ips.Get(i) as void*)
+    end
+    ips.Free()
 end
 
 @en "Go"
 @fa "برو"
-pub func Go(fn: i64, arg: void*):
-    salam_vpn_go(fn, arg as i64)
+pub func Go(fn: i64, arg: void*): bool:
+    ret salam_vpn_go(fn, arg as i64) != 0
 end
 
 @en "Relay"
@@ -128,7 +150,7 @@ pub func Relay(a: dyn tunnel.Stream, b: dyn tunnel.Stream, idle_ms: int): RelayS
         a.SetDeadline(0)
         b.SetDeadline(0)
     end
-    sz := sizeof(_Pump) as i64
+    sz := size(_Pump) as i64
     block := mem.AllocateZeroed((sz + 8 as i64) as u64)
     pa := block as _Pump*
     pa[0] = _Pump { src = a, dst = b }
@@ -151,20 +173,41 @@ end
 @en "DirectConnect"
 @fa "اتصال مستقیم"
 pub func DirectConnect(host: str, port: int, timeout_ms: int): Outbound:
-    mut o := Outbound {}
     c := tcp.DialTimeout(host, port, timeout_ms)
-    if not tcp.ConnOk(c):
-        o.ok = false
-        o.err = "cannot connect to " + host + ":" + str.FromInt(port as i64)
-        if rawsock.Resolve(host).len() == 0:
-            o.code = RepHostUnreachable
-        else:
-            o.code = RepConnRefused
-        end
-        ret o
+    if tcp.ConnOk(c):
+        ret Outbound {
+            ok = true, code = RepSucceeded, stream = tunnel.TcpStream { conn = c }
+        }
     end
-    o.ok = true
-    o.code = RepSucceeded
-    o.stream = tunnel.TcpStream { conn = c }
+    resolved := rawsock.ResolveAny(host)
+    mut code := RepConnRefused
+    if resolved.Len() == 0:
+        code = RepHostUnreachable
+    else:
+        mem.Free(resolved as void*)
+    end
+    ret Outbound { code = code, err = "cannot connect to " + host + ":" + str.FromInt(port as i64) }
+end
+
+@en "PolicyConnect"
+@fa "اتصال با سیاست"
+pub func PolicyConnect(p: tunnel.DestPolicy, host: str, port: int, timeout_ms: int): Outbound:
+    addr := tunnel.NewAddr(host, port)
+    pl := tunnel.PolicyPlan(p, addr, true)
+    if (addr.host as void*) != (host as void*): mem.Free(addr.host as void*) end
+    defer _free_ips(pl.ips)
+    if not pl.allowed:
+        ret Outbound { code = RepNotAllowed, err = pl.reason }
+    end
+    if pl.ips.Len() == 0:
+        ret Outbound { code = RepHostUnreachable, err = "cannot resolve " + host }
+    end
+    mut o := DirectConnect(pl.ips[0], port, timeout_ms)
+    mut tries := 1
+    until tries < 4 and tries < pl.ips.Len() and not o.ok:
+        _drop_failed(o)
+        o = DirectConnect(pl.ips[tries], port, timeout_ms)
+        tries++
+    end
     ret o
 end

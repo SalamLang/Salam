@@ -1,12 +1,11 @@
 /*
- * Salam Programming Language (2024-2026)
+ * Salam Programming Language (2018-2026)
  *
  *   +-------------------+
  *   |     S A L A M     |
  *   +-------------------+
  *
  * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
- * Born from a decade of language design experience (since 2018)
  *
  * Repository: https://github.com/SalamLang/Salam
  *
@@ -43,16 +42,17 @@ struct ServerState:
     pub tlscfg: tls.ServerConfig = tls.ServerConfig {}
     pub use_tls: bool = true
     pub ws: bool = false
-    pub listen_fd: i64 = 0 - 1
+    pub listen_fd: i64 = -1
     pub port: int = 0
     pub stop: i64* = null
     pub counters: i64* = null
+    pub limits: tunnel.ConnLimits = tunnel.ConnLimits {}
 end
 
 struct ConnArg:
     pub st: ServerState* = null
-    pub fd: i64 = 0 - 1
-    pub wsc: websocket.Conn = websocket.Conn {}
+    pub adm: tunnel.Admit = tunnel.Admit {}
+    pub fd: i64 = -1
 end
 
 struct UdpState:
@@ -91,10 +91,10 @@ pub struct LinkStream:
     @en "Write"
     @fa "نوشتن"
     pub func Write(data: str): int:
-        if LinkWrite(this.link[0], data as void*, data.len()):
-            ret data.len()
+        if LinkWrite(this.link[0], data as void*, data.Len()):
+            ret data.Len()
         end
-        ret 0 - 1
+        ret -1
     end
 
     @en "WriteBytes"
@@ -103,7 +103,7 @@ pub struct LinkStream:
         if LinkWrite(this.link[0], ptr, n):
             ret n
         end
-        ret 0 - 1
+        ret -1
     end
 
     @en "SetDeadline"
@@ -115,6 +115,12 @@ pub struct LinkStream:
     @en "Shutdown"
     @fa "خاموش کردن"
     pub func Shutdown():
+        LinkShutdown(this.link[0])
+    end
+
+    @en "CloseWrite"
+    @fa "بستن نوشتن"
+    pub func CloseWrite():
         LinkShutdown(this.link[0])
     end
 
@@ -149,6 +155,9 @@ pub struct ServerConfig:
     @en "fallback_port"
     @fa "درگاه جایگزین"
     pub fallback_port: int = 0
+    @en "max_per_source"
+    @fa "بیشینه دست دادن مبدا"
+    pub max_per_source: int = 32
     @en "handshake_timeout_ms"
     @fa "مهلت دست‌دهی"
     pub handshake_timeout_ms: int = 5000
@@ -179,6 +188,21 @@ pub struct ServerConfig:
     @en "allow_udp"
     @fa "اجازه یو دی پی"
     pub allow_udp: bool = true
+    @en "policy"
+    @fa "سیاست مقصد"
+    pub policy: tunnel.DestPolicy = tunnel.DestPolicy {}
+    @en "router"
+    @fa "مسیریاب"
+    pub router: tunnel.RouterDialer = tunnel.RouterDialer {}
+    @en "has_router"
+    @fa "دارای مسیریاب"
+    pub has_router: bool = false
+    @en "max_connections"
+    @fa "بیشینه اتصال همزمان"
+    pub max_connections: int = 1024
+    @en "handshake_deadline_ms"
+    @fa "مهلت کل دست‌دهی"
+    pub handshake_deadline_ms: int = 10000
 end
 
 @en "Session"
@@ -231,12 +255,39 @@ end
 
 func _hash_known(cfg: ServerConfig, h: str): bool:
     mut found := false
-    repeat cfg.hashes.len() in i:
-        if crypto.SecretEquals(cfg.hashes.get(i), h):
+    repeat cfg.hashes.Len() in i:
+        if crypto.SecretEquals(cfg.hashes.Get(i), h):
             found = true
         end
     end
     ret found
+end
+
+func _policy_of(cfg: ServerConfig): tunnel.DestPolicy:
+    mut h := cfg.bind_host
+    if h.Len() == 0:
+        if cfg.mode == ModeTLS:
+            h = "0.0.0.0"
+        else:
+            h = "127.0.0.1"
+        end
+    end
+    ret tunnel.PolicyForBind(cfg.policy, h)
+end
+
+func _udp_target(cfg: ServerConfig, host: str, port: int, ip &: str): bool:
+    a := tunnel.NewAddr(host, port)
+    pl := tunnel.PolicyPlan(_policy_of(cfg), a, true)
+    mut ok := pl.allowed and pl.ips.Len() > 0
+    if ok: ip = pl.ips[0] end
+    pl.ips.Free()
+    if ok and cfg.has_router:
+        d := cfg.router.Pick(cfg.router.router.Match(a))
+        if d.Name() == "block": ok = false end
+    else ok and cfg.has_dialer and cfg.dialer.Name() == "block":
+        ok = false
+    end
+    ret ok
 end
 
 func _connect_target(cfg: ServerConfig, host: str, port: int): Link:
@@ -260,24 +311,34 @@ func _udp_reply_pump(us: UdpState*):
     mem.Free(buf)
 end
 
-func _serve_udp(lp: Link*, extra: compress.ByteBuf, stats: tunnel.Stats):
+func _serve_udp(lp: Link*, extra: compress.ByteBuf, stats: tunnel.Stats, cfg: ServerConfig):
     _seed_udp(lp[0], extra.data, extra.len)
-    sock := udp.Open()
+    sock := udp.OpenAny()
     if not udp.Ok(sock):
         ret
     end
     udp.SetTimeout(sock, 300)
-    us := mem.AllocateZeroed(sizeof(UdpState) as u64) as UdpState*
+    us := mem.AllocateZeroed(size(UdpState) as u64) as UdpState*
     stop := mem.AllocateZeroed(8 as u64) as i64*
     atomic_store(stop, 1 as i64)
-    us[0] = UdpState { link = lp, sock = sock, stop = stop, stats = stats }
+    us[0] = UdpState {
+        link = lp,
+        sock = sock,
+        stop = stop,
+        stats = stats
+    }
     t := spawn(_udp_reply_pump, us)
     mut pkt := UDPPacket {}
     mut payload := compress.NewByteBuf()
     until ReadUDPPacket(lp[0], pkt, payload):
-        sent := udp.SendBytes(sock, pkt.host, pkt.port, payload.data, payload.len)
-        if sent > 0:
-            atomic.Add(stats.up, sent as i64)
+        mut dest_ip := ""
+        if _udp_target(cfg, pkt.host, pkt.port, dest_ip):
+            sent := udp.SendBytes(sock, dest_ip, pkt.port, payload.data, payload.len)
+            if sent > 0:
+                atomic.Add(stats.up, sent as i64)
+            end
+        else:
+            atomic.Add(stats.failed, 1 as i64)
         end
     end
     atomic_store(stop, 0 as i64)
@@ -298,12 +359,71 @@ func _count(st: ServerState*, idx: int):
     _added := atomic_add(((st[0].counters as i64) + (idx * 8) as i64) as i64*, 1 as i64)
 end
 
+func _serve_link(lp: Link*, cfg: ServerConfig, lim: tunnel.ConnLimits, adm &: tunnel.Admit): int:
+    mut s := Handshake(lp[0], cfg)
+    tunnel.LimitsHandshakeDone(lim, adm)
+    defer FreeSession(s)
+    if not s.ok:
+        if lp[0].kind != LinkWS:
+            _fb := Fallback(lp, cfg, s.seen)
+        end
+        ret 2
+    end
+    mut stats := cfg.stats
+    if not cfg.has_stats:
+        stats = tunnel.NewStats()
+    end
+    defer _free_stats(cfg, stats)
+    atomic.Add(stats.total, 1 as i64)
+    if s.req.cmd == CmdUDP:
+        if not cfg.allow_udp:
+            atomic.Add(stats.failed, 1 as i64)
+            ret 3
+        end
+        atomic.Add(stats.active, 1 as i64)
+        _serve_udp(lp, s.extra, stats, cfg)
+        atomic.Add(stats.active, -1 as i64)
+        ret 1
+    end
+    mut dialer := cfg.dialer
+    if not cfg.has_dialer:
+        dialer = tunnel.DirectDialer { timeout_ms = cfg.connect_timeout_ms }
+    end
+    mut guard := tunnel.Guard(dialer, _policy_of(cfg))
+    if cfg.has_router:
+        guard = tunnel.GuardRouter(cfg.router, _policy_of(cfg))
+    end
+    out := guard.Dial(tunnel.NewAddr(s.req.host, s.req.port))
+    if not out.Ok():
+        atomic.Add(stats.failed, 1 as i64)
+        ret 3
+    end
+    if s.extra.len > 0:
+        if out.WriteBytes(s.extra.data, s.extra.len) != s.extra.len:
+            out.Close()
+            atomic.Add(stats.failed, 1 as i64)
+            ret 3
+        end
+        atomic.Add(stats.up, s.extra.len as i64)
+    end
+    atomic.Add(stats.active, 1 as i64)
+    _r := tunnel.RelayWith(AsStream(lp), out, stats, cfg.idle_timeout_ms)
+    atomic.Add(stats.active, -1 as i64)
+    ret 1
+end
+
 func _conn_main(a: ConnArg*):
     st := a[0].st
     fd := a[0].fd
+    lim := st[0].limits
+    mut adm := a[0].adm
+    defer tunnel.LimitsRelease(lim, adm)
     mut link := Link {}
     if st[0].ws:
-        link = NewWSLink(a[0].wsc)
+        if st[0].cfg.handshake_timeout_ms > 0:
+            tcp.SetReadDeadline(tcp.ConnFromFd(fd), st[0].cfg.handshake_timeout_ms)
+        end
+        link = NewWSLink(websocket.AcceptConn(fd))
     else st[0].use_tls:
         c := tls.WrapServer(fd, st[0].tlscfg)
         link = NewTLSLink(c)
@@ -312,13 +432,14 @@ func _conn_main(a: ConnArg*):
     end
     mem.Free(a as void*)
     if not LinkOk(link):
+        tunnel.LimitsHandshakeDone(lim, adm)
         LinkClose(link)
         ret
     end
-    lp := mem.AllocateZeroed(sizeof(Link) as u64) as Link*
+    lp := mem.AllocateZeroed(size(Link) as u64) as Link*
     lp[0] = link
     _count(st, 0)
-    r := ServeLink(lp, st[0].cfg)
+    r := _serve_link(lp, st[0].cfg, lim, adm)
     if r == 1:
         _count(st, 1)
     else r == 2:
@@ -330,38 +451,35 @@ end
 
 func _accept_loop(st: ServerState*):
     until atomic_load(st[0].stop) != 0:
-        mut a := mem.AllocateZeroed(sizeof(ConnArg) as u64) as ConnArg*
-        if st[0].ws:
-            wc := websocket.Accept(websocket.Server { fd = st[0].listen_fd, port = st[0].port })
-            if atomic_load(st[0].stop) == 0:
-                mem.Free(a as void*)
-                break
-            end
-            if not wc.open:
-                mem.Free(a as void*)
-                continue
-            end
-            a[0] = ConnArg { st = st, fd = wc.fd, wsc = wc }
-        else:
-            c := tcp.Accept(tcp.Server { fd = st[0].listen_fd, port = st[0].port })
-            if atomic_load(st[0].stop) == 0:
-                tcp.Close(c)
-                mem.Free(a as void*)
-                break
-            end
-            if not tcp.ConnOk(c):
-                mem.Free(a as void*)
-                continue
-            end
-            a[0] = ConnArg { st = st, fd = c.fd }
+        mut a := mem.AllocateZeroed(size(ConnArg) as u64) as ConnArg*
+        c := tcp.Accept(tcp.Server { fd = st[0].listen_fd, port = st[0].port })
+        if atomic_load(st[0].stop) == 0:
+            tcp.Close(c)
+            mem.Free(a as void*)
+            break
         end
-        _t := spawn(_conn_main, a)
+        if not tcp.ConnOk(c):
+            mem.Free(a as void*)
+            continue
+        end
+        mut adm := tunnel.LimitsEnter(st[0].limits, c.fd)
+        if not adm.ok:
+            tcp.Close(c)
+            mem.Free(a as void*)
+            continue
+        end
+        a[0] = ConnArg { st = st, fd = c.fd, adm = adm }
+        if not tunnel.Go(_conn_main, a as void*):
+            tunnel.LimitsRelease(st[0].limits, adm)
+            tcp.Close(c)
+            mem.Free(a as void*)
+        end
     end
 end
 
 func _start(cfg: ServerConfig, host: str, port: int, ws: bool, use_tls: bool): Server:
     mut srv := Server {}
-    st := mem.AllocateZeroed(sizeof(ServerState) as u64) as ServerState*
+    st := mem.AllocateZeroed(size(ServerState) as u64) as ServerState*
     mut tcfg := tls.ServerConfig {}
     if use_tls and not ws:
         tcfg = tls.NewServerConfig(cfg.cert_file, cfg.key_file)
@@ -370,10 +488,12 @@ func _start(cfg: ServerConfig, host: str, port: int, ws: bool, use_tls: bool): S
             ret srv
         end
     end
-    mut lfd := 0 - 1 as i64
+    mut lfd := -1 as i64
     mut lport := 0
     if ws:
-        ls := websocket.Server { fd = rawsock.ListenOn(host, port, rawsock.SOCK_STREAM).fd, port = port }
+        ls := websocket.Server {
+            fd = rawsock.ListenOn(host, port, rawsock.SOCK_STREAM).fd, port = port
+        }
         if not websocket.Ok(ls):
             mem.Free(st as void*)
             ret srv
@@ -392,7 +512,19 @@ func _start(cfg: ServerConfig, host: str, port: int, ws: bool, use_tls: bool): S
     stop := mem.AllocateZeroed(8 as u64) as i64*
     atomic_store(stop, 1 as i64)
     counters := mem.AllocateZeroed(24 as u64) as i64*
-    st[0] = ServerState { cfg = cfg, tlscfg = tcfg, use_tls = use_tls, ws = ws, listen_fd = lfd, port = lport, stop = stop, counters = counters }
+    st[0] = ServerState {
+        cfg = cfg,
+        tlscfg = tcfg,
+        use_tls = use_tls,
+        ws = ws,
+        listen_fd = lfd,
+        port = lport,
+        stop = stop,
+        counters = counters,
+        limits = tunnel.NewConnLimits(
+            cfg.max_connections, cfg.max_per_source, cfg.handshake_deadline_ms
+        )
+    }
     _t := spawn(_accept_loop, st)
     srv.ok = true
     srv.port = lport
@@ -418,13 +550,13 @@ end
 @fa "افزودن گذرواژه"
 pub func AddPassword(cfg &: ServerConfig, password: str):
     h := PasswordHash(password)
-    cfg.hashes.push(h)
+    cfg.hashes.Push(h)
 end
 
 @en "AddPasswordHash"
 @fa "افزودن درهم گذرواژه"
 pub func AddPasswordHash(cfg &: ServerConfig, hash: str):
-    cfg.hashes.push(hash)
+    cfg.hashes.Push(hash)
 end
 
 @en "Handshake"
@@ -455,7 +587,9 @@ pub func Handshake(l &: Link, cfg: ServerConfig): Session:
                 s.req = r
                 rest := s.seen.len - r.consumed
                 if rest > 0:
-                    compress.BufPushBytes(s.extra, ((s.seen.data as i64) + (r.consumed as i64)) as void*, rest)
+                    compress.BufPushBytes(
+                        s.extra, ((s.seen.data as i64) + (r.consumed as i64)) as void*, rest
+                    )
                 end
             end
             break
@@ -481,10 +615,10 @@ pub func Fallback(lp: Link*, cfg: ServerConfig, seen: compress.ByteBuf): bool:
         ret false
     end
     mut host := cfg.fallback_host
-    if host.len() == 0:
+    if host.Len() == 0:
         host = "127.0.0.1"
     end
-    tp := mem.AllocateZeroed(sizeof(Link) as u64) as Link*
+    tp := mem.AllocateZeroed(size(Link) as u64) as Link*
     tp[0] = _connect_target(cfg, host, cfg.fallback_port)
     if not LinkOk(tp[0]):
         LinkClose(tp[0])
@@ -507,51 +641,8 @@ end
 @en "ServeLink"
 @fa "پاسخ به پیوند"
 pub func ServeLink(lp: Link*, cfg: ServerConfig): int:
-    mut s := Handshake(lp[0], cfg)
-    defer FreeSession(s)
-    if not s.ok:
-        if lp[0].kind != LinkWS:
-            _fb := Fallback(lp, cfg, s.seen)
-        end
-        ret 2
-    end
-    mut stats := cfg.stats
-    if not cfg.has_stats:
-        stats = tunnel.NewStats()
-    end
-    defer _free_stats(cfg, stats)
-    atomic.Add(stats.total, 1 as i64)
-    if s.req.cmd == CmdUDP:
-        if not cfg.allow_udp:
-            atomic.Add(stats.failed, 1 as i64)
-            ret 3
-        end
-        atomic.Add(stats.active, 1 as i64)
-        _serve_udp(lp, s.extra, stats)
-        atomic.Add(stats.active, 0 - 1 as i64)
-        ret 1
-    end
-    mut dialer := cfg.dialer
-    if not cfg.has_dialer:
-        dialer = tunnel.DirectDialer { timeout_ms = cfg.connect_timeout_ms }
-    end
-    out := dialer.Dial(tunnel.NewAddr(s.req.host, s.req.port))
-    if not out.Ok():
-        atomic.Add(stats.failed, 1 as i64)
-        ret 3
-    end
-    if s.extra.len > 0:
-        if out.WriteBytes(s.extra.data, s.extra.len) != s.extra.len:
-            out.Close()
-            atomic.Add(stats.failed, 1 as i64)
-            ret 3
-        end
-        atomic.Add(stats.up, s.extra.len as i64)
-    end
-    atomic.Add(stats.active, 1 as i64)
-    _r := tunnel.RelayWith(AsStream(lp), out, stats, cfg.idle_timeout_ms)
-    atomic.Add(stats.active, 0 - 1 as i64)
-    ret 1
+    mut adm := tunnel.Admit { done = true }
+    ret _serve_link(lp, cfg, tunnel.ConnLimits {}, adm)
 end
 
 @en "AsStream"
@@ -584,6 +675,20 @@ end
 pub func SetRouter(cfg &: ServerConfig, rd: tunnel.RouterDialer):
     cfg.dialer = rd
     cfg.has_dialer = true
+    cfg.router = rd
+    cfg.has_router = true
+end
+
+@en "SetPolicy"
+@fa "تعیین سیاست مقصد"
+pub func SetPolicy(cfg &: ServerConfig, p: tunnel.DestPolicy):
+    cfg.policy = p
+end
+
+@en "AllowPrivate"
+@fa "اجازه آدرس‌های خصوصی"
+pub func AllowPrivate(cfg &: ServerConfig, enabled: bool):
+    cfg.policy.allow_private = enabled
 end
 
 @en "SetStats"
@@ -597,7 +702,7 @@ end
 @fa "شنود"
 pub func Listen(cfg: ServerConfig, port: int): Server:
     mut host := cfg.bind_host
-    if host.len() == 0:
+    if host.Len() == 0:
         if cfg.mode == ModeTLS:
             host = "0.0.0.0"
         else:
@@ -644,7 +749,11 @@ pub func Stats(s: Server): ServerStats:
         ret ServerStats {}
     end
     c := s.st[0].counters
-    ret ServerStats { accepted = atomic_load(c), authed = atomic_load(((c as i64) + 8) as i64*), fallbacks = atomic_load(((c as i64) + 16) as i64*) }
+    ret ServerStats {
+        accepted = atomic_load(c),
+        authed = atomic_load(((c as i64) + 8) as i64*),
+        fallbacks = atomic_load(((c as i64) + 16) as i64*)
+    }
 end
 
 @en "Stop"
@@ -654,11 +763,6 @@ pub func Stop(s: Server):
         ret
     end
     atomic_store(s.st[0].stop, 0 as i64)
-    mut wake := s.host
-    if wake.len() == 0 or wake == "0.0.0.0":
-        wake = "127.0.0.1"
-    end
-    w := tcp.Dial(wake, s.port)
-    tcp.Close(w)
+    tcp.WakeServer(s.host, s.port)
     sync.SleepMs(50)
 end

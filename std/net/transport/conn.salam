@@ -1,12 +1,11 @@
 /*
- * Salam Programming Language (2024-2026)
+ * Salam Programming Language (2018-2026)
  *
  *   +-------------------+
  *   |     S A L A M     |
  *   +-------------------+
  *
  * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
- * Born from a decade of language design experience (since 2018)
  *
  * Repository: https://github.com/SalamLang/Salam
  *
@@ -21,10 +20,12 @@ import crypto
 import rand
 import encoding
 import tls
+import chan
 import net.tcp
 import net.internal.rawsock
 import net.websocket
 import net.tunnel
+import net.reality
 
 @en "KindTCP"
 @fa "نوع تی سی پی"
@@ -37,6 +38,73 @@ pub const KindTLS := 1
 @en "KindStream"
 @fa "نوع جریان"
 pub const KindStream := 2
+
+struct _Hs:
+    pub host: str = ""
+    pub fd: i64 = -1
+    pub l: Listener = Listener {}
+    pub st: i64* = null
+    pub mu: sync.Mutex = sync.Mutex {}
+    pub cv: sync.CondVar = sync.CondVar {}
+end
+
+struct _StreamAdapter:
+    pub c: Conn = Conn {}
+
+    pub func Read(max: int): str:
+        buf := mem.Allocate((max + 1) as u64)
+        n := _stream_read(this.c, buf, max)
+        if n <= 0:
+            mem.Free(buf)
+            ret ""
+        end
+        bp := buf as u8*
+        bp[n] = 0 as u8
+        ret buf as str
+    end
+
+    pub func ReadBytes(buf: void*, max: int): int:
+        ret _stream_read(this.c, buf, max)
+    end
+
+    pub func Write(data: str): int:
+        if not _stream_write(this.c, data as void*, data.Len()):
+            ret -1
+        end
+        ret data.Len()
+    end
+
+    pub func WriteBytes(ptr: void*, n: int): int:
+        if not _stream_write(this.c, ptr, n):
+            ret -1
+        end
+        ret n
+    end
+
+    pub func SetDeadline(millis: int):
+        if millis == tunnel.DeadlineDirect:
+            SwitchDirect(this.c)
+            ret
+        end
+        _stream_timeout(this.c, millis)
+    end
+
+    pub func Shutdown():
+        ShutdownConn(this.c)
+    end
+
+    pub func CloseWrite():
+        CloseWriteConn(this.c)
+    end
+
+    pub func Close():
+        _stream_close(this.c)
+    end
+
+    pub func Ok(): bool:
+        ret this.c.open
+    end
+end
 
 @en "Settings"
 @fa "تنظیمات"
@@ -95,6 +163,48 @@ pub struct Settings:
     @en "timeout_ms"
     @fa "مهلت میلی ثانیه"
     pub timeout_ms: int = 0
+    @en "read_timeout_ms"
+    @fa "مهلت بی کاری خواندن"
+    pub read_timeout_ms: int = 0
+    @en "write_timeout_ms"
+    @fa "مهلت بی کاری نوشتن"
+    pub write_timeout_ms: int = 0
+    @en "fragment_mode"
+    @fa "حالت تکه تکه کردن"
+    pub fragment_mode: str = "tcp"
+    @en "fragment_sni"
+    @fa "برش نام سرور"
+    pub fragment_sni: bool = false
+    @en "fragment_writes"
+    @fa "شمار نوشتن های تکه شده"
+    pub fragment_writes: int = 1
+    @en "bind"
+    @fa "نشانی شنود"
+    pub bind: str = "127.0.0.1"
+    @en "handshake_timeout_ms"
+    @fa "مهلت دست دادن"
+    pub handshake_timeout_ms: int = 10000
+    @en "max_handshakes"
+    @fa "بیشینه دست دادن همزمان"
+    pub max_handshakes: int = 128
+    @en "max_per_source"
+    @fa "بیشینه دست دادن مبدا"
+    pub max_per_source: int = 0
+    @en "security"
+    @fa "امنیت"
+    pub security: str = ""
+    @en "reality"
+    @fa "ریلیتی"
+    pub reality: reality.Settings = reality.Settings {}
+    @en "reality_server"
+    @fa "ریلیتی کارساز"
+    pub reality_server: reality.ServerSettings = reality.ServerSettings {}
+    @en "service_name"
+    @fa "نام سرویس"
+    pub service_name: str = ""
+    @en "grpc_mode"
+    @fa "حالت جی آر پی سی"
+    pub grpc_mode: str = "gun"
 end
 
 @en "Conn"
@@ -145,6 +255,15 @@ pub struct Conn:
     @en "request_host"
     @fa "میزبان درخواست"
     pub request_host: str = ""
+    @en "wbuf"
+    @fa "بافر نوشتن"
+    pub wbuf: Bytes = Bytes {}
+    @en "remote"
+    @fa "مبدا"
+    pub remote: str = ""
+    @en "closed"
+    @fa "بسته شده"
+    pub closed: bool = false
 end
 
 @en "Listener"
@@ -159,72 +278,19 @@ pub struct Listener:
     @en "tls_cfg"
     @fa "پیکربندی تی ال اس"
     pub tls_cfg: tls.ServerConfig = tls.ServerConfig {}
+    @en "ready"
+    @fa "آماده"
+    pub ready: chan.Chan<Conn> = chan.Chan {} as chan.Chan<Conn>
+    @en "flags"
+    @fa "پرچم ها"
+    pub flags: i64* = null
+    @en "slots"
+    @fa "جایگاه ها"
+    pub slots: sync.Semaphore = sync.Semaphore {}
+    @en "sources"
+    @fa "مبداها"
+    pub sources: tunnel.SourceTable = tunnel.SourceTable {}
 end
-
-struct _Pump:
-    pub src: i64 = 0 - 1
-    pub dst: i64 = 0 - 1
-    pub fragment: bool = false
-    pub fmin: int = 0
-    pub fmax: int = 0
-    pub delay: int = 0
-    pub alive: i64* = null
-end
-
-struct _StreamAdapter:
-    pub c: Conn = Conn {}
-
-    pub func Read(max: int): str:
-        buf := mem.Allocate((max + 1) as u64)
-        n := _stream_read(this.c, buf, max)
-        if n <= 0:
-            mem.Free(buf)
-            ret ""
-        end
-        bp := buf as u8*
-        bp[n] = 0 as u8
-        ret buf as str
-    end
-
-    pub func ReadBytes(buf: void*, max: int): int:
-        ret _stream_read(this.c, buf, max)
-    end
-
-    pub func Write(data: str): int:
-        if not _stream_write(this.c, data as void*, data.len()):
-            ret 0 - 1
-        end
-        ret data.len()
-    end
-
-    pub func WriteBytes(ptr: void*, n: int): int:
-        if not _stream_write(this.c, ptr, n):
-            ret 0 - 1
-        end
-        ret n
-    end
-
-    pub func SetDeadline(millis: int):
-        _stream_timeout(this.c, millis)
-    end
-
-    pub func Shutdown():
-        if this.c.kind == KindTLS:
-            rawsock.Shutdown(rawsock.FromFd(tls.Fd(this.c.tls)))
-        else this.c.kind == KindTCP:
-            rawsock.Shutdown(rawsock.FromFd(this.c.tcp.fd))
-        end
-    end
-
-    pub func Close():
-        _stream_close(this.c)
-    end
-
-    pub func Ok(): bool:
-        ret this.c.open
-    end
-end
-
 
 func _ub(p: u8*, i: int): int:
     ret p[i] as int
@@ -285,7 +351,9 @@ func _read_headers(c &: Conn): str:
             ret ""
         end
         Put8(b, one[0] as int)
-        if b.len >= 4 and At(b, b.len - 1) == 10 and At(b, b.len - 2) == 13 and At(b, b.len - 3) == 10 and At(b, b.len - 4) == 13:
+        if b.len >= 4 and At(
+            b, b.len - 1
+        ) == 10 and At(b, b.len - 2) == 13 and At(b, b.len - 3) == 10 and At(b, b.len - 4) == 13:
             Put8(b, 0)
             ret str.Clone(b.p as str)
         end
@@ -296,15 +364,19 @@ end
 func _header(h: str, name: str): str:
     lower := str.Lower(h)
     idx := str.Find(lower, "\r\n" + name + ":")
+    mem.Free(lower as void*)
     if idx < 0:
         ret ""
     end
-    start := idx + 2 + name.len() + 1
+    start := idx + 2 + name.Len() + 1
     mut e := str.IndexFrom(h, "\r", start)
     if e < 0:
-        e = h.len()
+        e = h.Len()
     end
-    ret str.Trim(h.substr(start, e - start))
+    part := h.Substr(start, e - start)
+    out := str.Trim(part)
+    mem.Free(part as void*)
+    ret out
 end
 
 func _request_path(h: str): str:
@@ -316,10 +388,10 @@ func _request_path(h: str): str:
     if e < 0:
         ret ""
     end
-    mut p := h.substr(sp + 1, e - sp - 1)
+    mut p := h.Substr(sp + 1, e - sp - 1)
     q := str.Find(p, "?")
     if q >= 0:
-        p = p.substr(0, q)
+        p = p.Substr(0, q)
     end
     ret p
 end
@@ -328,14 +400,14 @@ func _b64url_encode(p: void*, n: int): str:
     s := encoding.Base64EncodeBytes(p, n)
     mut out := ""
     sp := s as u8*
-    repeat s.len() in i:
+    repeat s.Len() in i:
         ch := sp[i] as int
         if ch == 43:
             out += "-"
         else ch == 47:
             out += "_"
         else ch != 61:
-            out += s.substr(i, 1)
+            out += s.Substr(i, 1)
         end
     end
     ret out
@@ -347,15 +419,15 @@ func _b64val(ch: int): int:
     if ch >= 48 and ch <= 57: ret ch + 4 end
     if ch == 45 or ch == 43: ret 62 end
     if ch == 95 or ch == 47: ret 63 end
-    ret 0 - 1
+    ret -1
 end
 
 func _b64url_decode(s: str): Bytes:
-    mut out := NewBytes(s.len())
+    mut out := NewBytes(s.Len())
     sp := s as u8*
     mut acc := 0
     mut bits := 0
-    repeat s.len() in i:
+    repeat s.Len() in i:
         v := _b64val(sp[i] as int)
         if v < 0:
             continue
@@ -365,7 +437,7 @@ func _b64url_decode(s: str): Bytes:
         if bits >= 8:
             bits -= 8
             Put8(out, (acc >> bits) & 255)
-            acc = acc & ((1 << bits) - 1)
+            acc &= ((1 << bits) - 1)
         end
     end
     ret out
@@ -373,54 +445,104 @@ end
 
 func _tls_config(host: str, s: Settings): tls.Config:
     mut cfg := tls.NewConfig(host)
-    if s.sni.len() > 0:
+    if s.sni.Len() > 0:
         cfg.server_name = s.sni
     end
     cfg.insecure_skip_verify = s.allow_insecure
     cfg.alpn = s.alpn
+    if s.network == "grpc" and s.alpn.Len() == 0:
+        cfg.alpn = "h2"
+    end
     cfg.ca_file = s.ca_file
+    if s.fragment:
+        cfg.frag_tcp = s.fragment_mode != "tls"
+        cfg.frag_tls = s.fragment_mode == "tls" or s.fragment_mode == "both"
+        cfg.frag_sni = s.fragment_sni
+        cfg.frag_min = s.fragment_min
+        cfg.frag_max = s.fragment_max
+        cfg.frag_delay_ms = s.fragment_delay_ms
+        cfg.frag_writes = s.fragment_writes
+    end
     ret cfg
 end
 
-func _ws_frame(c: Conn, op: int, p: void*, n: int): Bytes:
-    mut f := NewBytes(n + 16)
-    Put8(f, 0x80 | op)
+func _ws_fill(client: bool, buf &: Bytes, op: int, p: void*, n: int): bool:
+    ResetBytes(buf)
+    Reserve(buf, n + 16)
+    if buf.bad:
+        ret false
+    end
+    Put8(buf, 0x80 | op)
     mut mb := 0
-    if c.client:
+    if client:
         mb = 0x80
     end
     if n < 126:
-        Put8(f, mb | n)
+        Put8(buf, mb | n)
     else n < 65536:
-        Put8(f, mb | 126)
-        Put16(f, n)
+        Put8(buf, mb | 126)
+        Put16(buf, n)
     else:
-        Put8(f, mb | 127)
-        Put64(f, n as u64)
+        Put8(buf, mb | 127)
+        Put64(buf, n as u64)
     end
-    if c.client:
-        mut key := NewBytes(4)
-        defer FreeBytes(key)
-        crypto.RandomBytes(key.p, 4)
-        key.len = 4
-        PutBytes(f, key)
-        Reserve(f, n)
-        dst := ((f.p as i64) + (f.len as i64)) as u8*
+    if client:
+        crypto.RandomBytes(((buf.p as i64) + (buf.len as i64)) as void*, 4)
+        kp := ((buf.p as i64) + (buf.len as i64)) as u8*
+        k0 := kp[0] as int
+        k1 := kp[1] as int
+        k2 := kp[2] as int
+        k3 := kp[3] as int
+        buf.len += 4
+        dst := ((buf.p as i64) + (buf.len as i64)) as u8*
         src := p as u8*
-        repeat n in i:
-            dst[i] = (src[i] as int ^ At(key, i & 3)) as u8
+        mut i := 0
+        until i + 4 <= n:
+            dst[i] = (src[i] as int ^ k0) as u8
+            dst[i + 1] = (src[i + 1] as int ^ k1) as u8
+            dst[i + 2] = (src[i + 2] as int ^ k2) as u8
+            dst[i + 3] = (src[i + 3] as int ^ k3) as u8
+            i += 4
         end
-        f.len += n
+        until i < n:
+            mut k := k0
+            if (i & 3) == 1:
+                k = k1
+            else (i & 3) == 2:
+                k = k2
+            else (i & 3) == 3:
+                k = k3
+            end
+            dst[i] = (src[i] as int ^ k) as u8
+            i++
+        end
+        buf.len += n
     else:
-        PutRaw(f, p, n)
+        PutRaw(buf, p, n)
     end
-    ret f
+    ret not buf.bad
 end
 
 func _ws_send(c &: Conn, op: int, p: void*, n: int): bool:
-    mut f := _ws_frame(c, op, p, n)
-    defer FreeBytes(f)
-    ret _raw_write(c, f.p, f.len)
+    if op >= 8:
+        mut ctl := NewBytes(n + 16)
+        defer FreeBytes(ctl)
+        if not _ws_fill(c.client, ctl, op, p, n):
+            ret false
+        end
+        ret _raw_write(c, ctl.p, ctl.len)
+    end
+    if c.wbuf.p == null:
+        c.wbuf = NewBytes(n + 16)
+    end
+    if not _ws_fill(c.client, c.wbuf, op, p, n):
+        ret false
+    end
+    ok := _raw_write(c, c.wbuf.p, c.wbuf.len)
+    if c.wbuf.cap > 262144:
+        FreeBytes(c.wbuf)
+    end
+    ret ok
 end
 
 func _ws_next_frame(c &: Conn): int:
@@ -446,7 +568,7 @@ func _ws_next_frame(c &: Conn): int:
             repeat 8 in i:
                 v = (v << (8 as i64)) | (_ub(hdr, i) as i64)
             end
-            if v > (1073741824 as i64):
+            if v < (0 as i64) or v > (1073741824 as i64):
                 ret 0
             end
             ln = v as int
@@ -459,13 +581,20 @@ func _ws_next_frame(c &: Conn): int:
                 mem.Free(mk as void*)
                 ret 0
             end
-            c.fr_mask = ((_ub(mk, 0) as i64) << (24 as i64)) | ((_ub(mk, 1) as i64) << (16 as i64)) | ((_ub(mk, 2) as i64) << (8 as i64)) | (_ub(mk, 3) as i64)
+            c.fr_mask = ((_ub(
+                mk, 0
+            ) as i64) << (24 as i64)) | ((_ub(
+                mk, 1
+            ) as i64) << (16 as i64)) | ((_ub(mk, 2) as i64) << (8 as i64)) | (_ub(mk, 3) as i64)
             mem.Free(mk as void*)
         end
         if op == 8:
             ret 0
         end
         if op == 9 or op == 10:
+            if ln > 125:
+                ret 0
+            end
             mut pl := NewBytes(ln + 1)
             pl.len = ln
             if ln > 0 and not _raw_read_full(c, pl.p, ln):
@@ -490,76 +619,49 @@ func _ws_unmask(c &: Conn, p: u8*, n: int):
     if not c.fr_masked:
         ret
     end
-    repeat n in i:
-        sh := ((3 - ((c.fr_pos + i) & 3)) * 8) as i64
-        p[i] = (p[i] as int ^ ((c.fr_mask >> sh) & (255 as i64)) as int) as u8
+    m0 := ((c.fr_mask >> (24 as i64)) & (255 as i64)) as int
+    m1 := ((c.fr_mask >> (16 as i64)) & (255 as i64)) as int
+    m2 := ((c.fr_mask >> (8 as i64)) & (255 as i64)) as int
+    m3 := (c.fr_mask & (255 as i64)) as int
+    mut i := 0
+    until ((c.fr_pos + i) & 3) != 0 and i < n:
+        mut k := m0
+        q := (c.fr_pos + i) & 3
+        if q == 1:
+            k = m1
+        else q == 2:
+            k = m2
+        else q == 3:
+            k = m3
+        end
+        p[i] = (p[i] as int ^ k) as u8
+        i++
+    end
+    until i + 4 <= n:
+        p[i] = (p[i] as int ^ m0) as u8
+        p[i + 1] = (p[i + 1] as int ^ m1) as u8
+        p[i + 2] = (p[i + 2] as int ^ m2) as u8
+        p[i + 3] = (p[i + 3] as int ^ m3) as u8
+        i += 4
+    end
+    until i < n:
+        mut k := m0
+        q := (c.fr_pos + i) & 3
+        if q == 1:
+            k = m1
+        else q == 2:
+            k = m2
+        else q == 3:
+            k = m3
+        end
+        p[i] = (p[i] as int ^ k) as u8
+        i++
     end
     c.fr_pos += n
 end
 
-func _pump(a: _Pump*):
-    me := a[0]
-    src := tcp.ConnFromFd(me.src)
-    dst := tcp.ConnFromFd(me.dst)
-    buf := mem.Allocate(16384 as u64)
-    mut first := me.fragment
-    until true:
-        n := tcp.ReadBytes(src, buf, 16384)
-        if n <= 0:
-            break
-        end
-        if first:
-            first = false
-            if not _write_fragmented_tcp(dst, buf, n, me.fmin, me.fmax, me.delay):
-                break
-            end
-        else:
-            mut done := 0
-            mut bad := false
-            until done < n:
-                w := tcp.WriteBytes(dst, ((buf as i64) + (done as i64)) as void*, n - done)
-                if w <= 0:
-                    bad = true
-                    break
-                end
-                done += w
-            end
-            if bad:
-                break
-            end
-        end
-    end
-    mem.Free(buf)
-    rawsock.Shutdown(rawsock.FromFd(me.src))
-    rawsock.Shutdown(rawsock.FromFd(me.dst))
-    if atomic_add(me.alive, (0 - 1) as i64) == 0 as i64:
-        rawsock.Close(rawsock.FromFd(me.src))
-        rawsock.Close(rawsock.FromFd(me.dst))
-    end
-    mem.Free(a as void*)
-end
-
-func _write_fragmented_tcp(c: tcp.Conn, p: void*, n: int, fmin: int, fmax: int, delay: int): bool:
-    sizes := FragmentSizes(n, fmin, fmax)
-    defer sizes.free()
-    mut off := 0
-    mut idx := 0
-    until idx < sizes.len():
-        part := sizes.get(idx)
-        if tcp.WriteBytes(c, ((p as i64) + (off as i64)) as void*, part) != part:
-            ret false
-        end
-        off += part
-        idx++
-        if idx < sizes.len() and delay > 0:
-            sync.SleepMs(delay)
-        end
-    end
-    ret true
-end
-
 func _norm_headers(h: str): str:
-    if h.len() == 0:
+    if h.Len() == 0:
         ret ""
     end
     if str.EndsWith(h, "\r\n"):
@@ -570,14 +672,15 @@ end
 
 func _client_upgrade(c &: Conn, host: str, s: Settings, early: Bytes): bool:
     mut hostname := host
-    if s.host.len() > 0:
+    if s.host.Len() > 0:
         hostname = s.host
     end
     mut path := s.path
-    if path.len() == 0:
+    if path.Len() == 0:
         path = "/"
     end
-    mut req := "GET " + path + " HTTP/1.1\r\nHost: " + hostname + "\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36\r\n"
+    mut req := "GET " + path + " HTTP/1.1\r\nHost: " + hostname +
+        "\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36\r\n"
     mut key := ""
     if s.network == "ws":
         mut kb := NewBytes(16)
@@ -585,7 +688,8 @@ func _client_upgrade(c &: Conn, host: str, s: Settings, early: Bytes): bool:
         crypto.RandomBytes(kb.p, 16)
         kb.len = 16
         key = encoding.Base64EncodeBytes(kb.p, 16)
-        req += "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: " + key + "\r\nSec-WebSocket-Version: 13\r\n"
+        req += "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: " + key +
+            "\r\nSec-WebSocket-Version: 13\r\n"
         if early.len > 0 and s.early_data > 0:
             req += "Sec-WebSocket-Protocol: " + _b64url_encode(early.p, early.len) + "\r\n"
         end
@@ -593,17 +697,17 @@ func _client_upgrade(c &: Conn, host: str, s: Settings, early: Bytes): bool:
         req += "Connection: Upgrade\r\nUpgrade: websocket\r\n"
     end
     req += _norm_headers(s.headers) + "\r\n"
-    if not _raw_write(c, req as void*, req.len()):
+    if not _raw_write(c, req as void*, req.Len()):
         c.err = "could not send the upgrade request"
         ret false
     end
     h := _read_headers(c)
-    if h.len() == 0:
+    if h.Len() == 0:
         c.err = "no upgrade response"
         ret false
     end
     if not str.Contains(h, " 101 "):
-        c.err = "upgrade refused: " + h.substr(0, 20)
+        c.err = "upgrade refused: " + h.Substr(0, 20)
         ret false
     end
     if s.network == "ws":
@@ -617,9 +721,14 @@ func _client_upgrade(c &: Conn, host: str, s: Settings, early: Bytes): bool:
 end
 
 func _server_reject(c &: Conn, status: str):
-    body := "<html><head><title>" + status + "</title></head><body><center><h1>" + status + "</h1></center><hr><center>nginx</center></body></html>"
-    resp := "HTTP/1.1 " + status + "\r\nServer: nginx\r\nContent-Type: text/html\r\nConnection: close\r\nContent-Length: " + str.FromInt(body.len() as i64) + "\r\n\r\n" + body
-    _raw_write(c, resp as void*, resp.len())
+    body := "<html><head><title>" + status + "</title></head><body><center><h1>" + status +
+        "</h1></center><hr><center>nginx</center></body></html>"
+    resp := "HTTP/1.1 " + status +
+        "\r\nServer: nginx\r\nContent-Type: text/html\r\nConnection: close\r\nContent-Length: " +
+        str.FromInt(
+            body.Len() as i64
+        ) + "\r\n\r\n" + body
+    _raw_write(c, resp as void*, resp.Len())
 end
 
 func _stream_read(c &: Conn, buf: void*, max: int): int:
@@ -636,6 +745,192 @@ end
 
 func _stream_close(c &: Conn):
     Close(c)
+end
+
+func _apply_idle(c &: Conn, s: Settings):
+    if s.read_timeout_ms > 0:
+        tcp.SetReadDeadline(c.tcp, s.read_timeout_ms)
+    end
+    if s.write_timeout_ms > 0:
+        tcp.SetWriteDeadline(c.tcp, s.write_timeout_ms)
+    end
+end
+
+func _finish_accept(l: Listener, tc: tcp.Conn): Conn:
+    mut c := Conn {}
+    tcp.SetNoDelay(tc, true)
+    c.tcp = tc
+    if l.settings.security == "reality":
+        acc := reality.Accept(tc.fd, l.settings.reality_server)
+        if not acc.ok:
+            c.err = "reality: " + acc.err
+            ret c
+        end
+        c.kind = KindTLS
+        c.tls = acc.conn
+    else l.settings.tls:
+        c.kind = KindTLS
+        c.tls = tls.WrapServer(tc.fd, l.tls_cfg)
+        if not tls.ConnOk(c.tls):
+            c.err = "tls: " + tls.ConnError(c.tls)
+            tls.FreeError(c.tls)
+            tcp.Close(tc)
+            ret c
+        end
+    end
+    c.open = true
+    ret c
+end
+
+func _hs_release(a: _Hs*, shares: i64):
+    me := a[0]
+    sync.Lock(me.mu)
+    me.st[1] -= shares
+    left := me.st[1]
+    sync.Unlock(me.mu)
+    if left <= (0 as i64):
+        sync.Destroy(me.mu)
+        sync.DestroyCondVar(me.cv)
+        mem.Free(me.st as void*)
+        mem.Free(a as void*)
+    end
+end
+
+func _hs_work(a: _Hs*):
+    me := a[0]
+    mut c := _finish_accept(me.l, tcp.ConnFromFd(me.fd))
+    c.remote = me.host
+    if c.open:
+        if not Upgrade(c, me.l.settings):
+            c.open = false
+        end
+    end
+    if SALAM_OS_WINDOWS:
+        rawsock.SetTimeout(rawsock.FromFd(me.fd), 0)
+    end
+    sync.Lock(me.mu)
+    mut mine := false
+    if me.st[0] == 0 as i64:
+        me.st[0] = 1 as i64
+        mine = true
+    end
+    sync.Signal(me.cv)
+    sync.Unlock(me.mu)
+    if not mine:
+        if c.open:
+            Close(c)
+        end
+        c.open = false
+        c.err = "handshake timeout"
+    end
+    tunnel.SourceLeave(me.l.sources, me.host)
+    if c.open and me.l.settings.network == "grpc":
+        _grpc_serve(c, me.l)
+    else:
+        if c.open:
+            _apply_idle(c, me.l.settings)
+        end
+        if not chan.TrySend(me.l.ready, c) and c.open:
+            Close(c)
+        end
+    end
+    sync.Release(me.l.slots)
+    _hs_release(a, 1 as i64)
+end
+
+func _hs_limit(s: Settings): int:
+    if s.handshake_timeout_ms <= 0:
+        ret 10000
+    end
+    ret s.handshake_timeout_ms
+end
+
+func _hs_watch(a: _Hs*):
+    me := a[0]
+    limit := _hs_limit(me.l.settings)
+    deadline := sync.NowMs() + (limit as i64)
+    sync.Lock(me.mu)
+    until me.st[0] == 0 as i64:
+        left := deadline - sync.NowMs()
+        if left <= (0 as i64):
+            break
+        end
+        sync.WaitCondTimeout(me.cv, me.mu, left)
+    end
+    mut late := false
+    if me.st[0] == 0 as i64:
+        me.st[0] = 2 as i64
+        late = true
+    end
+    sync.Unlock(me.mu)
+    if late:
+        rawsock.Shutdown(rawsock.FromFd(me.fd))
+    end
+    _hs_release(a, 1 as i64)
+end
+
+func _hs_abandon(a: _Hs*, watching: bool):
+    me := a[0]
+    mut shares := 2 as i64
+    if watching:
+        shares = 1 as i64
+        sync.Lock(me.mu)
+        me.st[0] = 1 as i64
+        sync.Signal(me.cv)
+        sync.Unlock(me.mu)
+    end
+    tcp.Close(tcp.ConnFromFd(me.fd))
+    tunnel.SourceLeave(me.l.sources, me.host)
+    sync.Release(me.l.slots)
+    _hs_release(a, shares)
+end
+
+func _acceptor(a: _Hs*):
+    me := a[0]
+    l := me.l
+    until l.flags[1] == 0 as i64:
+        tc := tcp.Accept(l.server)
+        if not tcp.ConnOk(tc):
+            if l.flags[1] != 0 as i64:
+                break
+            end
+            sync.SleepMs(5)
+            continue
+        end
+        host := rawsock.PeerHost(rawsock.FromFd(tc.fd))
+        if not tunnel.SourceEnter(l.sources, host, l.settings.max_per_source):
+            tcp.Close(tc)
+            continue
+        end
+        if not sync.TryAcquire(l.slots):
+            tunnel.SourceLeave(l.sources, host)
+            tcp.Close(tc)
+            continue
+        end
+        h := mem.AllocateZeroed(size(_Hs) as u64) as _Hs*
+        st := mem.AllocateZeroed(16 as u64) as i64*
+        st[1] = 2 as i64
+        h[0] = _Hs {
+            fd = tc.fd,
+            l = l,
+            st = st,
+            mu = sync.NewMutex(),
+            cv = sync.NewCondVar(),
+            host = host
+        }
+        if SALAM_OS_WINDOWS:
+            rawsock.SetTimeout(rawsock.FromFd(tc.fd), _hs_limit(l.settings) + 500)
+        end
+        if not tunnel.Go(_hs_watch, h as void*):
+            _hs_abandon(h, false)
+            continue
+        end
+        if not tunnel.Go(_hs_work, h as void*):
+            _hs_abandon(h, true)
+        end
+    end
+    chan.Close(l.ready)
+    mem.Free(a as void*)
 end
 
 @en "FragmentSizes"
@@ -659,7 +954,7 @@ pub func FragmentSizes(total: int, min: int, max: int): Vector<int>:
         if n > remaining:
             n = remaining
         end
-        out.push(n)
+        out.Push(n)
         remaining -= n
     end
     ret out
@@ -736,6 +1031,23 @@ pub func WriteBytes(c &: Conn, b: Bytes): bool:
     ret Write(c, b.p, b.len)
 end
 
+@en "SwitchDirect"
+@fa "تغییر به خواندن مستقیم"
+pub func SwitchDirect(c &: Conn): bool:
+    if c.ws:
+        ret false
+    end
+    if c.kind == KindStream:
+        c.up.SetDeadline(tunnel.DeadlineDirect)
+        ret true
+    end
+    if c.kind != KindTLS:
+        ret false
+    end
+    tls.SwitchDirect(c.tls)
+    ret true
+end
+
 @en "SetReadTimeout"
 @fa "مهلت خواندن"
 pub func SetReadTimeout(c &: Conn, ms: int):
@@ -751,10 +1063,15 @@ end
 @en "Close"
 @fa "بستن"
 pub func Close(c &: Conn):
+    if c.closed:
+        ret
+    end
+    c.closed = true
     if c.ws and c.open:
         _ws_send(c, 8, null, 0)
     end
     c.open = false
+    FreeBytes(c.wbuf)
     if c.kind == KindStream:
         c.up.Close()
     else c.kind == KindTLS:
@@ -780,36 +1097,41 @@ pub func DialEarly(host: str, port: int, s: Settings, early: Bytes): Conn:
     end
     tcp.SetNoDelay(tc, true)
     c.tcp = tc
-    if s.tls:
-        mut fd := tc.fd
-        if s.fragment:
-            lsrv := tcp.Bind(0)
-            lport := tcp.Port(lsrv)
-            lc := tcp.Dial("127.0.0.1", lport)
-            ls := tcp.Accept(lsrv)
-            tcp.CloseServer(lsrv)
-            if not tcp.ConnOk(lc) or not tcp.ConnOk(ls):
-                c.err = "fragment relay failed"
-                tcp.Close(tc)
-                ret c
-            end
-            alive := mem.AllocateZeroed(8 as u64) as i64*
-            alive[0] = 1 as i64
-            up := mem.AllocateZeroed(sizeof(_Pump) as u64) as _Pump*
-            up[0] = _Pump { src = ls.fd, dst = tc.fd, fragment = true, fmin = s.fragment_min, fmax = s.fragment_max, delay = s.fragment_delay_ms, alive = alive }
-            down := mem.AllocateZeroed(sizeof(_Pump) as u64) as _Pump*
-            down[0] = _Pump { src = tc.fd, dst = ls.fd, fragment = false, alive = alive }
-            _t1 := spawn(_pump, up)
-            _t2 := spawn(_pump, down)
-            fd = lc.fd
-            c.tcp = lc
+    if s.security == "reality":
+        mut rs := s.reality
+        if rs.server_name.Len() == 0:
+            rs.server_name = s.sni
+        end
+        if rs.server_name.Len() == 0:
+            rs.server_name = host
+        end
+        if s.fingerprint.Len() > 0 and rs.fingerprint.Len() == 0:
+            rs.fingerprint = s.fingerprint
         end
         c.kind = KindTLS
-        c.tls = tls.WrapClient(fd, _tls_config(host, s))
+        c.tls = reality.DialOver(tc.fd, rs)
         if not tls.ConnOk(c.tls):
-            c.err = "tls: " + tls.ConnError(c.tls)
+            c.err = "reality: " + tls.ConnError(c.tls)
+            tls.FreeError(c.tls)
+            tcp.Close(tc)
             ret c
         end
+    else s.tls:
+        c.kind = KindTLS
+        c.tls = tls.WrapClient(tc.fd, _tls_config(host, s))
+        if not tls.ConnOk(c.tls):
+            c.err = "tls: " + tls.ConnError(c.tls)
+            tls.FreeError(c.tls)
+            tcp.Close(tc)
+            ret c
+        end
+    end
+    if s.network == "grpc":
+        gc := _grpc_dial(host, s, c)
+        if not gc.open:
+            Close(c)
+        end
+        ret gc
     end
     if s.network == "ws" or s.network == "httpupgrade":
         if not _client_upgrade(c, host, s, early):
@@ -817,6 +1139,7 @@ pub func DialEarly(host: str, port: int, s: Settings, early: Bytes): Conn:
             ret c
         end
     end
+    _apply_idle(c, s)
     c.open = true
     ret c
 end
@@ -827,16 +1150,64 @@ pub func Dial(host: str, port: int, s: Settings): Conn:
     ret DialEarly(host, port, s, Bytes {})
 end
 
-@en "Listen"
-@fa "شنود"
-pub func Listen(port: int, s: Settings): Listener:
+@en "ListenAt"
+@fa "شنود در نشانی"
+pub func ListenAt(host: str, port: int, s: Settings): Listener:
     mut l := Listener {}
     l.settings = s
-    l.server = tcp.Bind(port)
-    if s.tls:
+    mut h := host
+    if h.Len() == 0:
+        h = "127.0.0.1"
+    end
+    if h == "all":
+        h = "0.0.0.0"
+    end
+    sock := rawsock.ListenOn(h, port, 1)
+    l.server = tcp.Server { fd = sock.fd, port = port }
+    l.ready.Init(64)
+    l.flags = mem.AllocateZeroed(16 as u64) as i64*
+    mut cap := s.max_handshakes
+    if cap <= 0:
+        cap = 128
+    end
+    l.slots = sync.NewSemaphore(cap as i64)
+    l.sources = tunnel.NewSourceTable()
+    if s.tls and s.security != "reality":
         l.tls_cfg = tls.NewServerConfig(s.cert_file, s.key_file)
     end
     ret l
+end
+
+@en "ListenerFrom"
+@fa "شنونده از سرور"
+pub func ListenerFrom(server: tcp.Server, s: Settings): Listener:
+    mut l := Listener {}
+    l.settings = s
+    l.server = server
+    l.ready.Init(64)
+    l.flags = mem.AllocateZeroed(16 as u64) as i64*
+    mut cap := s.max_handshakes
+    if cap <= 0:
+        cap = 128
+    end
+    l.slots = sync.NewSemaphore(cap as i64)
+    l.sources = tunnel.NewSourceTable()
+    if s.tls and s.security != "reality":
+        l.tls_cfg = tls.NewServerConfig(s.cert_file, s.key_file)
+    end
+    ret l
+end
+
+@en "Listen"
+@fa "شنود"
+pub func Listen(port: int, s: Settings): Listener:
+    ret ListenAt(s.bind, port, s)
+end
+
+@en "ListenAll"
+@fa "شنود همه"
+pub func ListenAll(port: int, s: Settings): Listener:
+    ret ListenAt("0.0.0.0", port, s)
 end
 
 @en "ListenerOk"
@@ -844,6 +1215,9 @@ end
 pub func ListenerOk(l: Listener): bool:
     if not tcp.Ok(l.server):
         ret false
+    end
+    if l.settings.security == "reality":
+        ret l.settings.reality_server.private_key.Len() > 0
     end
     if l.settings.tls:
         ret l.tls_cfg.ok
@@ -860,30 +1234,27 @@ end
 @en "CloseListener"
 @fa "بستن شنونده"
 pub func CloseListener(l: Listener):
+    if l.flags != null:
+        l.flags[1] = 1 as i64
+    end
+    rawsock.Shutdown(rawsock.FromFd(l.server.fd))
     tcp.CloseServer(l.server)
 end
 
 @en "AcceptRaw"
 @fa "پذیرش خام"
 pub func AcceptRaw(l: Listener): Conn:
-    mut c := Conn {}
     tc := tcp.Accept(l.server)
     if not tcp.ConnOk(tc):
+        mut c := Conn {}
         c.err = "accept failed"
         ret c
     end
-    tcp.SetNoDelay(tc, true)
-    c.tcp = tc
-    if l.settings.tls:
-        c.kind = KindTLS
-        c.tls = tls.WrapServer(tc.fd, l.tls_cfg)
-        if not tls.ConnOk(c.tls):
-            c.err = "tls: " + tls.ConnError(c.tls)
-            tcp.Close(tc)
-            ret c
-        end
+    mut c := _finish_accept(l, tc)
+    c.remote = rawsock.PeerHost(rawsock.FromFd(tc.fd))
+    if c.open:
+        _apply_idle(c, l.settings)
     end
-    c.open = true
     ret c
 end
 
@@ -897,7 +1268,7 @@ pub func Upgrade(c &: Conn, s: Settings): bool:
         ret true
     end
     h := _read_headers(c)
-    if h.len() == 0:
+    if h.Len() == 0:
         c.err = "no request"
         Close(c)
         ret false
@@ -905,7 +1276,7 @@ pub func Upgrade(c &: Conn, s: Settings): bool:
     c.request_path = _request_path(h)
     c.request_host = _header(h, "host")
     mut want := s.path
-    if want.len() == 0:
+    if want.Len() == 0:
         want = "/"
     end
     if c.request_path != want:
@@ -914,11 +1285,11 @@ pub func Upgrade(c &: Conn, s: Settings): bool:
         Close(c)
         ret false
     end
-    if s.host.len() > 0:
+    if s.host.Len() > 0:
         mut rh := c.request_host
         colon := str.Find(rh, ":")
         if colon >= 0:
-            rh = rh.substr(0, colon)
+            rh = rh.Substr(0, colon)
         end
         if str.Lower(rh) != str.Lower(s.host):
             _server_reject(c, "404 Not Found")
@@ -930,7 +1301,7 @@ pub func Upgrade(c &: Conn, s: Settings): bool:
     mut resp := "HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: websocket\r\n"
     if s.network == "ws":
         key := _header(h, "sec-websocket-key")
-        if key.len() == 0:
+        if key.Len() == 0:
             _server_reject(c, "400 Bad Request")
             c.err = "not a websocket request"
             Close(c)
@@ -938,7 +1309,7 @@ pub func Upgrade(c &: Conn, s: Settings): bool:
         end
         resp += "Sec-WebSocket-Accept: " + websocket.AcceptKey(key) + "\r\n"
         proto := _header(h, "sec-websocket-protocol")
-        if proto.len() > 0 and s.early_data > 0:
+        if proto.Len() > 0 and s.early_data > 0:
             c.pre = _b64url_decode(proto)
             resp += "Sec-WebSocket-Protocol: " + proto + "\r\n"
         end
@@ -952,22 +1323,60 @@ pub func Upgrade(c &: Conn, s: Settings): bool:
         end
     end
     resp += "\r\n"
-    if not _raw_write(c, resp as void*, resp.len()):
+    if not _raw_write(c, resp as void*, resp.Len()):
         Close(c)
         ret false
     end
     ret true
 end
 
+@en "ShutdownConn"
+@fa "خاموش کردن اتصال"
+pub func ShutdownConn(c &: Conn):
+    if c.kind == KindTLS:
+        rawsock.Shutdown(rawsock.FromFd(tls.Fd(c.tls)))
+    else c.kind == KindTCP:
+        rawsock.Shutdown(rawsock.FromFd(c.tcp.fd))
+    end
+end
+
+@en "CloseWriteConn"
+@fa "بستن نوشتن اتصال"
+pub func CloseWriteConn(c &: Conn):
+    if c.kind == KindTLS:
+        tls.CloseWrite(c.tls)
+    else c.kind == KindTCP:
+        rawsock.ShutdownWrite(rawsock.FromFd(c.tcp.fd))
+    else c.kind == KindStream:
+        c.up.CloseWrite()
+    end
+end
+
 @en "Accept"
 @fa "پذیرش"
 pub func Accept(l: Listener): Conn:
-    mut c := AcceptRaw(l)
-    if not c.open:
-        ret c
+    if l.flags == null:
+        mut e := Conn {}
+        e.err = "listener not open"
+        ret e
     end
-    if not Upgrade(c, l.settings):
-        c.open = false
+    if atomic_cas(l.flags, 0 as i64, 1 as i64):
+        h := mem.AllocateZeroed(size(_Hs) as u64) as _Hs*
+        h[0] = _Hs { l = l }
+        if spawn(_acceptor, h) == 0:
+            mem.Free(h as void*)
+            atomic_store(l.flags, 0 as i64)
+            mut e := Conn {}
+            e.err = "could not start the accept thread"
+            ret e
+        end
+    end
+    mut ok := false
+    c := chan.Recv(l.ready, ok)
+    if not ok:
+        mut e := Conn {}
+        e.err = "listener closed"
+        ret e
     end
     ret c
 end

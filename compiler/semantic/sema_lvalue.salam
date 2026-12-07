@@ -31,7 +31,9 @@ func analyze_lvalue(
         if is_lv:
             is_proj = true
         end
-        if not is_lv and n.kind == at.AST_INDEX and n.a != 0 and str.EndsWith(at.Get(a, n.a).type_str, "*"):
+        if not is_lv and n.kind == at.AST_INDEX and n.a != 0 and str.EndsWith(
+            at.Get(a, n.a).type_str, "*"
+        ):
             is_lv = true
             is_proj = true
         end
@@ -49,6 +51,9 @@ func sema_classify_write(s &: Sema, a &: at.Ast, nid: int, root_out &: int): int
     end
     if root != 0 and sym_at(s, root).kind == SYM_CONST:
         ret LV_CONST
+    end
+    if root != 0 and sym_at(s, root).kind == SYM_VAR:
+        cw_note_write(s, a, nid, root, is_proj)
     end
     if is_proj:
         if root != 0:
@@ -72,6 +77,37 @@ func sema_classify_write(s &: Sema, a &: at.Ast, nid: int, root_out &: int): int
     ret LV_IMMUTABLE
 end
 
+func sema_classify_assign(s &: Sema, a &: at.Ast, nid: int, root_out &: int): int:
+    verdict := sema_classify_write(s, a, nid, root_out)
+    pkg := root_out
+    if verdict != LV_OK or pkg == 0 or sym_at(s, pkg).kind != SYM_PACKAGE:
+        ret verdict
+    end
+    mut cur := nid
+    until cur != 0 and at.Get(a, cur).a != 0 and at.KindOf(
+        a, at.Get(a, cur).a
+    ) != at.AST_IDENTIFIER:
+        cur = at.Get(a, cur).a
+    end
+    if cur == 0 or at.KindOf(a, cur) != at.AST_MEMBER:
+        ret verdict
+    end
+    member := scope_lookup_local(s, sym_at(s, pkg).members, at.Get(a, cur).name)
+    if member == 0:
+        ret verdict
+    end
+    mv := sym_at(s, member)
+    if mv.kind == SYM_CONST:
+        root_out = member
+        ret LV_CONST
+    end
+    if mv.kind == SYM_VAR and not mv.is_mut and cur == nid:
+        root_out = member
+        ret LV_IMMUTABLE
+    end
+    ret verdict
+end
+
 func pure_param_escapes(s &: Sema, t: int): bool:
     if t < 0:
         ret false
@@ -93,6 +129,22 @@ func sema_check_pure_write(s &: Sema, a &: at.Ast, target: int, sp: co.SrcSpan):
         below = root
         root = at.Get(a, root).a
     end
+    if root != 0 and at.KindOf(a, root) == at.AST_THIS and below != 0:
+        bname := at.Get(a, below).name
+        serr(
+            s,
+            13,
+            sp,
+            co.Format2(
+                i18.Tr(
+                    "'pure' function '%s' cannot assign to field '%s' of 'this': writing the receiver is a side effect"
+                ),
+                co.ArgStr(at.Get(a, fn).name),
+                co.ArgStr(str.Len(bname) > 0 ? bname : "this")
+            )
+        )
+        ret
+    end
     if root == 0 or at.KindOf(a, root) != at.AST_IDENTIFIER:
         ret
     end
@@ -110,24 +162,45 @@ func sema_check_pure_write(s &: Sema, a &: at.Ast, target: int, sp: co.SrcSpan):
     if sv.kind == SYM_PACKAGE and below != 0 and at.KindOf(a, below) == at.AST_MEMBER:
         bname := at.Get(a, below).name
         serr(
-            s, 13, sp, co.Format2(
-                i18.Tr("'pure' function '%s' cannot assign to global '%s': writing a global variable is a side effect"), co.ArgStr(fname), co.ArgStr(str.Len(bname) > 0 ? bname : rname)
+            s,
+            13,
+            sp,
+            co.Format2(
+                i18.Tr(
+                    "'pure' function '%s' cannot assign to global '%s': writing a global variable is a side effect"
+                ),
+                co.ArgStr(fname),
+                co.ArgStr(str.Len(bname) > 0 ? bname : rname)
             )
         )
         ret
     end
     if sv.kind == SYM_VAR and where != 0 and scope_at(s, where).kind == SCOPE_GLOBAL:
         serr(
-            s, 13, sp, co.Format2(
-                i18.Tr("'pure' function '%s' cannot assign to global '%s': writing a global variable is a side effect"), co.ArgStr(fname), co.ArgStr(rname)
+            s,
+            13,
+            sp,
+            co.Format2(
+                i18.Tr(
+                    "'pure' function '%s' cannot assign to global '%s': writing a global variable is a side effect"
+                ),
+                co.ArgStr(fname),
+                co.ArgStr(rname)
             )
         )
         ret
     end
     if sv.kind == SYM_PARAM and target != root and pure_param_escapes(s, sv.ty):
         serr(
-            s, 13, sp, co.Format2(
-                i18.Tr("'pure' function '%s' cannot write through parameter '%s': the write is visible to the caller"), co.ArgStr(fname), co.ArgStr(rname)
+            s,
+            13,
+            sp,
+            co.Format2(
+                i18.Tr(
+                    "'pure' function '%s' cannot write through parameter '%s': the write is visible to the caller"
+                ),
+                co.ArgStr(fname),
+                co.ArgStr(rname)
             )
         )
     end

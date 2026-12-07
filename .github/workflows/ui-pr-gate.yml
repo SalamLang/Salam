@@ -1,0 +1,415 @@
+---
+name: 🪟 UI and pages - PR gate
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  push:
+    branches:
+      - main
+  schedule:
+    - cron: '23 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ui-pr-gate-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  changes:
+    uses: ./.github/workflows/_changes.yml # zizmor: ignore[self-repository]
+    with:
+      paths: |
+        std/gui/ui/*
+        std/gui/style/*
+        std/gui/flow/*
+        std/gui/color/*
+        std/gui/paint/*
+        std/gui/typeset/*
+        std/gui/window/*
+        std/gui/reactive/*
+        std/layout/*
+        compiler/sal_layout/*
+        compiler/jsgen/*
+        compiler/driver/driver.salam
+        std/dom/*
+        tests/*/js/*
+        tools/js/*
+        tools/bash/run-one-js.sh
+        tools/bash/check-js-method-names.py
+        compiler/docgen/*
+        std/layoutgen/*
+        std/net/http/swagger/*
+        agent/salam/*
+        extensions/vscode/src/*
+        extensions/vscode/test/*
+        compiler/semantic/sema_layout*.salam
+        tools/salam/style-*.tsv
+        tests/*/page/*
+        tests/*/ui/*
+        tools/bash/run-tests.sh
+        tools/bash/run-one-build.sh
+        tools/bash/test-ui-web.sh
+        tools/bash/ui-gate-run.sh
+        tools/ui-gate-known-failures.txt
+        tools/bash/build-selfhost.sh
+        compiler/driver/driver_serve_dev.salam
+        compiler/driver/driver_ssr.salam
+        std/net/devreload/*
+        std/net/internal/ssrpage/*
+        std/fs/watcher/*
+        tools/js/test-serve-hmr.js
+        tools/bash/test-serve-dev.sh
+        .github/workflows/ui-pr-gate.yml
+        .github/workflows/_changes.yml
+        .github/actions/setup-salam/*
+
+  jsnames:
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
+    name: JavaScript method names in emitted code
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Look for PascalCase method names in emitted JavaScript
+        run: python3 tools/bash/check-js-method-names.py
+
+  compiler:
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
+    name: Build the compiler
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Restore the compiler built from this compiler source
+        id: cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: salam
+          key: ui-gate-compiler-0.6.18-${{ hashFiles('compiler/**', 'std/**', 'VERSION', 'tools/bash/build-selfhost.sh') }}
+
+      - name: Install the pinned seed compiler
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: ./.github/actions/setup-salam # zizmor: ignore[self-repository]
+        with:
+          version: '0.6.18'
+
+      - name: Build the compiler
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          set -eu
+          sudo apt-get update
+          sudo apt-get install -y build-essential
+          sh tools/bash/build-selfhost.sh
+
+      - name: Check the compiler runs
+        run: |
+          chmod +x salam
+          ./salam version | head -1
+
+      - name: Upload the compiler
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ui-gate-salam
+          path: salam
+          retention-days: 1
+          if-no-files-found: error
+
+  sections:
+    needs: compiler
+    name: ${{ matrix.section }} ${{ matrix.lang }} ${{ matrix.shard }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { section: page, lang: en, shard: 1/2 }
+          - { section: page, lang: en, shard: 2/2 }
+          - { section: page, lang: fa, shard: 1/2 }
+          - { section: page, lang: fa, shard: 2/2 }
+          - { section: ui, lang: en, shard: '' }
+          - { section: ui, lang: fa, shard: '' }
+          - { section: uiexamples, lang: en, shard: '' }
+          - { section: js, lang: en, shard: '' }
+          - { section: js, lang: fa, shard: '' }
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download the compiler
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ui-gate-salam
+
+      - name: Install a C compiler and the X11 headers
+        run: |
+          set -eu
+          sudo apt-get update
+          sudo apt-get install -y build-essential libx11-dev
+
+      - name: Run the section headless
+        env:
+          SECTION: ${{ matrix.section }}
+          LANG_CODE: ${{ matrix.lang }}
+          SHARD: ${{ matrix.shard }}
+          SALAM_WINDOW_BACKEND: headless
+          GATE_TIMEOUT: '1500'
+        run: |
+          set -eu
+          chmod +x salam
+          SALAM="$GITHUB_WORKSPACE/salam" sh tools/bash/ui-gate-run.sh "$SECTION" "$LANG_CODE" "$SHARD"
+
+  pagestate:
+    needs: compiler
+    name: Stateful page in a browser
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download the compiler
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ui-gate-salam
+
+      - name: Click through a page with components, if, each and lists
+        run: |
+          set -eu
+          chmod +x salam
+          dir="$(mktemp -d)"
+          (cd "$dir" && npm install --no-save --no-audit --no-fund playwright-core@1.49.1)
+          ./salam build tests/en/page/components/component_state_list.salam --platform=web --output="$dir/state.html"
+          NODE_PATH="$dir/node_modules" node tools/js/test-page-state.js "$dir/state.html"
+
+      - name: Submit forms without reloading the page
+        run: |
+          set -eu
+          chmod +x salam
+          dir="$(mktemp -d)"
+          (cd "$dir" && npm install --no-save --no-audit --no-fund playwright-core@1.49.1)
+          ./salam build tests/en/page/components/form_submit.salam --platform=web --output="$dir/form.html"
+          NODE_PATH="$dir/node_modules" node tools/js/test-page-form.js "$dir/form.html"
+          ./salam build tests/fa/page/components/form_submit.salam --platform=web --output="$dir/form-fa.html"
+          NODE_PATH="$dir/node_modules" node tools/js/test-page-form.js "$dir/form-fa.html"
+
+      - name: Style controls that live in components
+        run: |
+          set -eu
+          chmod +x salam
+          sh tools/bash/test-design-components.sh "$PWD/salam"
+
+      - name: Move, drop and reverse keyed rows
+        run: |
+          set -eu
+          chmod +x salam
+          dir="$(mktemp -d)"
+          (cd "$dir" && npm install --no-save --no-audit --no-fund playwright-core@1.49.1)
+          ./salam build tests/en/page/components/keyed_moves.salam --platform=web --output="$dir/keyed.html"
+          NODE_PATH="$dir/node_modules" node tools/js/test-page-keyed.js "$dir/keyed.html"
+          ./salam build tests/en/page/components/keyed_inplace.salam --platform=web --output="$dir/inplace.html"
+          NODE_PATH="$dir/node_modules" node tools/js/test-page-keyed-inplace.js "$dir/inplace.html"
+          ./salam build tests/en/page/components/row_memo.salam --platform=web --output="$dir/memo.html"
+          NODE_PATH="$dir/node_modules" node tools/js/test-page-row-memo.js "$dir/memo.html"
+
+      - name: Click through components that use themselves
+        run: |
+          set -eu
+          chmod +x salam
+          dir="$(mktemp -d)"
+          (cd "$dir" && npm install --no-save --no-audit --no-fund playwright-core@1.49.1)
+          ./salam build tests/en/page/components/component_recursion_state.salam --platform=web --output="$dir/tree.html"
+          NODE_PATH="$dir/node_modules" node tools/js/test-page-recursion.js "$dir/tree.html"
+          ./salam build tests/fa/page/components/component_recursion_state.salam --platform=web --output="$dir/tree-fa.html"
+          NODE_PATH="$dir/node_modules" node tools/js/test-page-recursion.js "$dir/tree-fa.html"
+          for lang in en fa; do
+            src="tests/$lang/page/errors/_native_component_recursion.salam"
+            if ./salam check "$src" --ui=native --lang="$lang" --no-color >"$dir/native.log" 2>&1; then exit 1; fi
+            grep -qE 'E455|خطا۴۵۵' "$dir/native.log"
+          done
+
+      - name: Hydrate a server rendered page
+        run: |
+          set -eu
+          chmod +x salam
+          dir="$(mktemp -d)"
+          (cd "$dir" && npm install --no-save --no-audit --no-fund playwright-core@1.49.1)
+          NODE_PATH="$dir/node_modules" sh tools/bash/test-ssr-hydrate.sh "$PWD/salam"
+
+      - name: Load route state when a server rendered route is entered
+        run: |
+          set -eu
+          chmod +x salam
+          dir="$(mktemp -d)"
+          (cd "$dir" && npm install --no-save --no-audit --no-fund playwright-core@1.49.1)
+          NODE_PATH="$dir/node_modules" sh tools/bash/test-ssr-state.sh "$PWD/salam"
+          SALAM_TEST_LANG=fa NODE_PATH="$dir/node_modules" sh tools/bash/test-ssr-state.sh "$PWD/salam"
+
+      - name: Hydrate a server rendered page in Persian
+        run: |
+          set -eu
+          chmod +x salam
+          dir="$(mktemp -d)"
+          (cd "$dir" && npm install --no-save --no-audit --no-fund playwright-core@1.49.1)
+          SALAM_TEST_LANG=fa NODE_PATH="$dir/node_modules" sh tools/bash/test-ssr-hydrate.sh "$PWD/salam"
+
+      - name: Click through a server rendered dashboard
+        run: |
+          set -eu
+          chmod +x salam
+          dir="$(mktemp -d)"
+          (cd "$dir" && npm install --no-save --no-audit --no-fund playwright-core@1.49.1)
+          NODE_PATH="$dir/node_modules" sh tools/bash/test-ssr-dashboard.sh "$PWD/salam"
+          SALAM_TEST_LANG=fa NODE_PATH="$dir/node_modules" sh tools/bash/test-ssr-dashboard.sh "$PWD/salam"
+
+      - name: Load static routes on demand in a browser
+        run: |
+          set -eu
+          chmod +x salam
+          dir="$(mktemp -d)"
+          (cd "$dir" && npm install --no-save --no-audit --no-fund playwright-core@1.49.1)
+          SALAM_TEST_BROWSER=1 NODE_PATH="$dir/node_modules" sh tools/bash/test-ssr-lazy.sh "$PWD/salam"
+          SALAM_TEST_BROWSER=1 SALAM_TEST_LANG=fa NODE_PATH="$dir/node_modules" sh tools/bash/test-ssr-lazy.sh "$PWD/salam"
+          SALAM_TEST_BROWSER=1 NODE_PATH="$dir/node_modules" sh tools/bash/test-ssr-head.sh "$PWD/salam"
+          SALAM_TEST_BROWSER=1 SALAM_TEST_LANG=fa NODE_PATH="$dir/node_modules" sh tools/bash/test-ssr-head.sh "$PWD/salam"
+
+      - name: Route between pages in history and hash mode
+        run: |
+          set -eu
+          chmod +x salam
+          dir="$(mktemp -d)"
+          (cd "$dir" && npm install --no-save --no-audit --no-fund playwright-core@1.49.1)
+          mkdir -p "$dir/site"
+          ./salam build tests/en/page/pages/routes_history/main.salam --platform=web --output="$dir/site/index.html"
+          ./salam build tests/en/page/pages/routes_hash/main.salam --platform=web --output="$dir/hash.html"
+          ./salam serve "$dir/site" --port=8765 > "$dir/serve.log" 2>&1 &
+          pid=$!
+          for _ in 1 2 3 4 5 6 7 8 9 10; do
+            curl -fsS http://127.0.0.1:8765/ > /dev/null 2>&1 && break
+            sleep 1
+          done
+          status=0
+          NODE_PATH="$dir/node_modules" node tools/js/test-page-router.js http://127.0.0.1:8765 history || status=1
+          NODE_PATH="$dir/node_modules" node tools/js/test-page-router.js "file://$dir/hash.html" hash || status=1
+          kill "$pid"
+          mkdir -p "$dir/remount"
+          ./salam build tests/en/page/pages/routes_remount/main.salam --platform=web --output="$dir/remount/index.html"
+          ./salam serve "$dir/remount" --port=8766 > "$dir/remount.log" 2>&1 &
+          pid=$!
+          for _ in 1 2 3 4 5 6 7 8 9 10; do
+            curl -fsS http://127.0.0.1:8766/ > /dev/null 2>&1 && break
+            sleep 1
+          done
+          NODE_PATH="$dir/node_modules" node tools/js/test-page-remount.js http://127.0.0.1:8766/ || status=1
+          kill "$pid"
+          exit "$status"
+
+      - name: Dev server events and build errors
+        env:
+          SALAM_STD: ${{ github.workspace }}/std
+        run: |
+          set -eu
+          chmod +x salam
+          SALAM="$PWD/salam" sh tools/bash/test-serve-dev.sh 49310
+
+      - name: Hot reload in a browser
+        env:
+          SALAM_STD: ${{ github.workspace }}/std
+        run: |
+          set -eu
+          chmod +x salam
+          dir="$(mktemp -d)"
+          (cd "$dir" && npm install --no-save --no-audit --no-fund playwright-core@1.49.1)
+          NODE_PATH="$dir/node_modules" node tools/js/test-serve-hmr.js "$PWD/salam"
+
+  uiweb:
+    needs: compiler
+    name: gui.ui pages in a browser ${{ matrix.lang }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        lang: [en, fa]
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download the compiler
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ui-gate-salam
+
+      - name: Replay the page scripts against the web build
+        env:
+          SALAM_STD: ${{ github.workspace }}/std
+          LANG_CODE: ${{ matrix.lang }}
+        run: |
+          set -eu
+          chmod +x salam
+          dir="$(mktemp -d)"
+          (cd "$dir" && npm install --no-save --no-audit --no-fund playwright-core@1.49.1)
+          NODE_PATH="$dir/node_modules" sh tools/bash/test-ui-web.sh "$PWD/salam" "$LANG_CODE"
+
+  vscode:
+    needs: compiler
+    name: VS Code extension commands
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download the compiler
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ui-gate-salam
+
+      - name: Compile the extension and drive every command
+        env:
+          SALAM_STD: ${{ github.workspace }}/std
+        run: |
+          set -eu
+          chmod +x salam
+          dir="$(mktemp -d)"
+          ./salam build extensions/vscode/src/extension.salam --platform=js --output="$dir/extension.js"
+          node extensions/vscode/test/smoke.js --lsp "$dir/extension.js"
+          node extensions/vscode/test/smoke.js "$dir/extension.js"
+
+  gate:
+    if: always()
+    needs: [changes, jsnames, compiler, sections, pagestate, uiweb, vscode]
+    name: UI and pages gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check the results
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          set -eu
+          echo "results: $RESULTS"
+          case " $RESULTS " in
+            *" failure "* | *" cancelled "*) exit 1 ;;
+          esac

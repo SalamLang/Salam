@@ -1,10 +1,12 @@
-import { isDesktop, type ProjectContext } from "./desktop";
+import type { CampaignFields } from "./campaign";
+import { type AgentMode, isDesktop, type ProjectContext } from "./desktop";
 import { isFa, lang, t } from "./i18n";
 export type User = {
   id: number;
   name: string;
   email: string;
   admin?: boolean;
+  general?: boolean;
 };
 export type Chat = {
   id: string;
@@ -16,12 +18,14 @@ export type Chat = {
   workspace?: string;
   extra_path?: string;
   project_id?: string;
+  any_lang?: boolean;
   shared?: ShareKind[];
   state?: "working" | "queued" | "waiting" | "idle" | "offline";
   phase?: "thinking" | "writing" | "tool";
   queued?: number;
   online?: boolean;
   last_error?: boolean;
+  langfuse_url?: string;
 };
 export type Project = {
   id: string;
@@ -37,6 +41,8 @@ export type Project = {
   last: number;
   path?: string;
   master_prompt?: string;
+  agent_mode?: AgentMode;
+  any_lang?: boolean;
 };
 export type ProjectInput = {
   name: string;
@@ -45,6 +51,8 @@ export type ProjectInput = {
   color?: string;
   emoji?: string;
   path?: string;
+  agent_mode?: AgentMode;
+  any_lang?: boolean;
 };
 export type ChatStart = {
   device_id?: string;
@@ -52,6 +60,7 @@ export type ChatStart = {
   cloud?: boolean;
   project_id?: string;
   extra_path?: string;
+  any_lang?: boolean;
 };
 export type ShareKind = "view" | "collab";
 export type ShareState =
@@ -189,12 +198,69 @@ export type AdminGuest = {
   updated: number;
   first: string;
 };
+export type Registration = {
+  id: number;
+  role: "student" | "teacher";
+  first_name: string;
+  last_name: string;
+  province: string;
+  city: string;
+  mobile: string;
+  calendar: "jalali" | "gregorian";
+  birth_year: number;
+  birth_month: number;
+  birth_day: number;
+  birth_year_gregorian: number;
+  email: string;
+  teaching_experience: string;
+  coding_experience: string;
+  intro: string;
+  lang: string;
+  ip: string;
+  created: number;
+  agent: string;
+  accept_language: string;
+  os_label: string;
+  browser_label: string;
+  device_kind: string;
+  device_model: string;
+  engine: string;
+  arch: string;
+  client: Partial<Record<"screen" | "viewport" | "pixel_ratio" | "language" | "languages" | "timezone" | "platform" | "cores" | "memory" | "touch_points" | "referrer", string>>;
+};
+export type RegistrationFilters = {
+  role?: string;
+  province?: string;
+  q?: string;
+};
+export type RegistrationList = {
+  registrations: Registration[];
+  total: number;
+  stats: { all: number; students: number; teachers: number; week: number };
+  provinces: { name: string; count: number }[];
+};
 export type GuestMessage = {
   id: number;
   role: "user" | "assistant";
   body: string;
   status: string;
   created: number;
+};
+export type SessionDevice = {
+  os: string;
+  os_ver: string;
+  os_label: string;
+  distro: string;
+  build: string;
+  kind: string;
+  model: string;
+  browser: string;
+  browser_ver: string;
+  browser_label: string;
+  engine: string;
+  arch: string;
+  tool: boolean;
+  webview: boolean;
 };
 export type AdminSession = {
   id: number;
@@ -208,6 +274,7 @@ export type AdminSession = {
   os: string;
   os_version: string;
   arch: string;
+  device: SessionDevice;
   current: boolean;
   user: { id: number; name: string; email: string };
 };
@@ -224,6 +291,7 @@ export type AdminPlatforms = {
   platforms: { id: PlatformId; count: number }[];
   systems: { os: string; version: string; arch: string; count: number }[];
 };
+export type AdminModel = { model: string; alias: string; count: number };
 export type UserProfile = {
   id: number;
   name: string;
@@ -365,6 +433,20 @@ export type AdminChatRow = Chat & {
 };
 
 export type PlanId = string;
+export type PlanTier = {
+  parallel: number;
+  price: number;
+  usd: number;
+  off: number;
+  chat_5h: number;
+  chat_daily: number;
+  chat_weekly: number;
+  api_5h: number;
+  api_daily: number;
+  api_weekly: number;
+  max_input: number;
+  max_output: number;
+};
 export type Plan = {
   id: PlanId;
   name: string;
@@ -385,9 +467,12 @@ export type Plan = {
   sort: number;
   salam_only: boolean;
   hours: number;
+  max_input: number;
+  max_output: number;
+  tiers?: PlanTier[];
 };
 export type AdminPlan = Plan & { subscribers: number };
-export type Gateway = "zarinpal" | "zibal";
+export type Gateway = "citydesign" | "zarinpal" | "zibal";
 export type Subscription = {
   plan: Plan;
   status: string;
@@ -408,7 +493,7 @@ export type Payment = {
   plan_name: string;
   gateway: Gateway;
   amount: number;
-  status: "pending" | "verifying" | "paid" | "failed" | "canceled";
+  status: "pending" | "verifying" | "paid" | "failed" | "canceled" | "reversed";
   token: string;
   ref: string;
   card: string;
@@ -416,6 +501,41 @@ export type Payment = {
   created: number;
   paid: number;
   user?: { id: number; name: string; email: string };
+};
+export type DiscountKind = "percent" | "amount";
+export type Discount = {
+  id: number;
+  code: string;
+  kind: DiscountKind;
+  value: number;
+  user_id: number;
+  max_users: number;
+  max_uses: number;
+  expires: number;
+  active: boolean;
+  note: string;
+  created: number;
+  uses: number;
+  users: number;
+  user?: { id: number; name: string; email: string };
+};
+export type Campaign = {
+  campaign: string;
+  source: string;
+  medium: string;
+  visits: number;
+  uniques: number;
+  signups: number;
+  payments: number;
+  revenue: number;
+};
+export type CampaignDay = {
+  day: string;
+  visits: number;
+  uniques: number;
+  signups: number;
+  payments: number;
+  revenue: number;
 };
 export type AdminSubscription = {
   id: number;
@@ -696,6 +816,42 @@ export type MemoryOverview = {
   index: string;
   chats: MemoryChat[];
 };
+export type ChatgptImportStatus =
+  | "uploading"
+  | "queued"
+  | "running"
+  | "done"
+  | "failed"
+  | "canceled";
+export type ChatgptImport = {
+  id: number;
+  status: ChatgptImportStatus;
+  filename: string;
+  parts: number;
+  received: number;
+  parts_done: number;
+  bytes: number;
+  raw_bytes: number;
+  chats: number;
+  messages: number;
+  memories: number;
+  skipped: number;
+  existing: number;
+  projects: number;
+  instructions: number;
+  error: string;
+  created: number;
+  updated: number;
+  finished: number;
+  have?: { n: number; sha256: string }[];
+};
+export type ChatgptPartBody = {
+  kind: string;
+  name: string;
+  size: number;
+  sha256: string;
+  data: string;
+};
 export type KeyPolicy = {
   salam_prompt?: boolean;
   salam_tools?: boolean;
@@ -794,7 +950,7 @@ export async function awaitProviderLogin(
   while (Date.now() < until) {
     await pause(2000);
     if (!alive()) throw new ApiError(0, "canceled", "");
-    let r;
+    let r: Awaited<ReturnType<typeof api.pollProvider>>;
     try {
       r = await api.pollProvider(poll);
     } catch (e) {
@@ -844,22 +1000,109 @@ export function setClientVersion(v: string) {
   clientVersion = /^[0-9A-Za-z.+-]{1,32}$/.test(v) ? v : "";
 }
 
-let clientPlatform = { os: "", version: "", arch: "" };
-export function setClientPlatform(os: string, version: string, arch: string) {
+let clientPlatform = { os: "", version: "", arch: "", id: "", build: "" };
+export function setClientPlatform(
+  os: string,
+  version: string,
+  arch: string,
+  id = "",
+  build = "",
+) {
   const plain = (v: string, max: number) =>
     /^[0-9A-Za-z.+_() -]+$/.test(v) && v.length <= max ? v : "";
   clientPlatform = {
     os: ["windows", "macos", "linux", "other"].includes(os) ? os : "",
     version: plain(version, 64),
     arch: plain(arch, 16),
+    id: plain(id, 24),
+    build: plain(build, 12),
   };
 }
+
+type UserAgentData = {
+  platform?: string;
+  mobile?: boolean;
+  brands?: { brand: string; version: string }[];
+  getHighEntropyValues?: (hints: string[]) => Promise<Record<string, unknown>>;
+};
+
+const hintValue = (v: unknown, max: number) =>
+  String(v ?? "")
+    .replace(/[^\x20-\x7e]/g, "")
+    .trim()
+    .slice(0, max);
+
+const quoted = (v: unknown, max: number) => {
+  const text = hintValue(v, max).replace(/["\\]/g, "");
+  return text ? `"${text}"` : "";
+};
+
+function brandList(list: unknown): string {
+  if (!Array.isArray(list)) return "";
+  return list
+    .map(
+      (b) =>
+        `"${hintValue(b?.brand, 40).replace(/["\\]/g, "")}";v="${hintValue(b?.version, 24).replace(/["\\]/g, "")}"`,
+    )
+    .join(", ")
+    .slice(0, 400);
+}
+
+let deviceHints: Record<string, string> = {};
+
+function collectDeviceHints(): Promise<void> {
+  const nav = navigator as Navigator & { userAgentData?: UserAgentData };
+  const data = nav.userAgentData;
+  const hints: Record<string, string> = {};
+  if (/Macintosh/.test(nav.userAgent) && nav.maxTouchPoints > 1)
+    hints["X-Salam-CH-Touch"] = "1";
+  if (!data) {
+    deviceHints = hints;
+    return Promise.resolve();
+  }
+  if (data.platform) hints["X-Salam-CH-Platform"] = quoted(data.platform, 30);
+  hints["X-Salam-CH-Mobile"] = data.mobile ? "?1" : "?0";
+  const brands = brandList(data.brands);
+  if (brands) hints["X-Salam-CH-Brands"] = brands;
+  deviceHints = { ...hints };
+  if (!data.getHighEntropyValues) return Promise.resolve();
+  return data
+    .getHighEntropyValues([
+      "platformVersion",
+      "model",
+      "architecture",
+      "bitness",
+      "fullVersionList",
+    ])
+    .then((v) => {
+      const next = { ...hints };
+      const set = (key: string, value: string) => {
+        if (value) next[key] = value;
+      };
+      set("X-Salam-CH-Platform-Version", quoted(v.platformVersion, 24));
+      set("X-Salam-CH-Model", quoted(v.model, 40));
+      set("X-Salam-CH-Arch", quoted(v.architecture, 8));
+      set("X-Salam-CH-Bitness", quoted(v.bitness, 4));
+      set("X-Salam-CH-Brands", brandList(v.fullVersionList) || brands);
+      deviceHints = next;
+    })
+    .catch(() => {});
+}
+
+const hintsReady = collectDeviceHints();
 
 export function handleUnauthorized(fn: () => void) {
   onUnauthorized = fn;
 }
 
-function clientHeaders(anonymous = false): Record<string, string> {
+function carriesHints(path: string): boolean {
+  return path === "/me" || path.startsWith("/auth/");
+}
+
+function clientHeaders(
+  anonymous = false,
+  hints = false,
+): Record<string, string> {
   const headers: Record<string, string> = {
     "X-Salam-Client": isDesktop ? "agent" : "web",
     "X-Salam-Lang": lang,
@@ -869,6 +1112,9 @@ function clientHeaders(anonymous = false): Record<string, string> {
   if (clientPlatform.version)
     headers["X-Salam-OS-Version"] = clientPlatform.version;
   if (clientPlatform.arch) headers["X-Salam-Arch"] = clientPlatform.arch;
+  if (clientPlatform.id) headers["X-Salam-OS-Id"] = clientPlatform.id;
+  if (clientPlatform.build) headers["X-Salam-OS-Build"] = clientPlatform.build;
+  if (hints) Object.assign(headers, deviceHints);
   const token = anonymous ? "" : getToken();
   if (token) headers.Authorization = `Bearer ${token}`;
   return headers;
@@ -889,8 +1135,10 @@ async function call<T>(
   const started = Date.now();
   let wait = 1000;
   const again = () => Date.now() - started + wait < RETRY_WINDOW_MS;
+  const hints = carriesHints(path);
+  if (hints) await hintsReady;
   for (;;) {
-    const headers = clientHeaders(anonymous);
+    const headers = clientHeaders(anonymous, hints);
     if (body !== undefined) headers["Content-Type"] = "application/json";
     let res: Response;
     try {
@@ -1088,12 +1336,20 @@ export async function streamMessage(
 }
 
 export const api = {
-  register: (name: string, email: string, password: string) =>
+  register: (
+    name: string,
+    email: string,
+    password: string,
+    campaign?: CampaignFields,
+  ) =>
     call<{ token: string; user: User }>("POST", "/auth/register", {
       name,
       email,
       password,
+      ...campaign,
     }),
+  recordVisit: (fields: CampaignFields & { path: string; referrer: string }) =>
+    call<void>("POST", "/campaign/visit", fields, true),
   login: (email: string, password: string) =>
     call<{ token: string; user: User }>("POST", "/auth/login", {
       email,
@@ -1114,6 +1370,10 @@ export const api = {
     call<{ project: Project }>("POST", "/projects", body),
   updateProject: (id: string, body: ProjectInput) =>
     call<{ project: Project }>("PATCH", `/projects/${id}`, body),
+  projectDefaults: (
+    id: string,
+    body: { agent_mode?: AgentMode; any_lang?: boolean },
+  ) => call<{ ok: boolean }>("PATCH", `/projects/${id}/defaults`, body),
   deleteProject: (id: string) =>
     call<{ ok: boolean }>("DELETE", `/projects/${id}`),
   moveChat: (id: string, projectId: string) =>
@@ -1220,6 +1480,10 @@ export const api = {
     call<{ ok: boolean; extra_path: string }>("PATCH", `/chats/${id}`, {
       extra_path: extraPath,
     }),
+  setChatLang: (id: string, any_lang: boolean) =>
+    call<{ ok: boolean; any_lang: boolean }>("PATCH", `/chats/${id}`, {
+      any_lang,
+    }),
   renameChat: (id: string, title: string) =>
     call<{ title: string }>("PATCH", `/chats/${id}`, { title }),
   deleteChat: (id: string) => call<{ ok: boolean }>("DELETE", `/chats/${id}`),
@@ -1241,6 +1505,29 @@ export const api = {
       },
     ),
   capabilities: () => call<Capabilities>("GET", "/capabilities"),
+  chatgptImports: () =>
+    call<{ imports: ChatgptImport[] }>("GET", "/imports/chatgpt"),
+  chatgptImport: (id: number) =>
+    call<{ import: ChatgptImport }>("GET", `/imports/chatgpt/${id}`),
+  chatgptImportCreate: (body: {
+    fingerprint: string;
+    filename: string;
+    parts: number;
+    raw_bytes: number;
+  }) => call<{ import: ChatgptImport }>("POST", "/imports/chatgpt", body),
+  chatgptImportPart: (id: number, n: number, body: ChatgptPartBody) =>
+    call<{ import: ChatgptImport }>(
+      "PUT",
+      `/imports/chatgpt/${id}/parts/${n}`,
+      body,
+    ),
+  chatgptImportRun: (id: number) =>
+    call<{ import: ChatgptImport }>("POST", `/imports/chatgpt/${id}/start`),
+  chatgptImportDelete: (id: number, chats: boolean) =>
+    call<{ ok?: boolean; chats_removed?: number; import?: ChatgptImport }>(
+      "DELETE",
+      `/imports/chatgpt/${id}${chats ? "?chats=1" : ""}`,
+    ),
   memory: () => call<MemoryOverview>("GET", "/memory"),
   setMemory: (enabled: boolean) =>
     call<{ enabled: boolean }>("PATCH", "/memory", { enabled }),
@@ -1268,6 +1555,12 @@ export const api = {
     ),
   adminPlatforms: (days: number) =>
     call<AdminPlatforms>("GET", `/admin/platforms?days=${days}`),
+  adminModels: () => call<{ models: AdminModel[] }>("GET", "/admin/models"),
+  adminRegistrations: (f: RegistrationFilters, offset: number, all = false) =>
+    call<RegistrationList>(
+      "GET",
+      `/admin/registrations?${new URLSearchParams({ ...(f.role ? { role: f.role } : {}), ...(f.province ? { province: f.province } : {}), ...(f.q ? { q: f.q } : {}), ...(all ? { all: "1" } : {}), offset: String(offset) })}`,
+    ),
   adminGuests: (offset: number) =>
     call<{ guests: AdminGuest[]; total: number }>(
       "GET",
@@ -1425,11 +1718,29 @@ export const api = {
   plans: () => call<{ plans: Plan[]; gateways: Gateway[] }>("GET", "/plans"),
   subscription: () =>
     call<{ subscription: Subscription }>("GET", "/billing/subscription"),
-  checkout: (plan: PlanId, gateway: Gateway) =>
+  checkout: (
+    plan: PlanId,
+    gateway: Gateway,
+    code?: string,
+    campaign?: CampaignFields,
+    parallel?: number,
+  ) =>
     call<{ payment_id: number; gateway: Gateway; amount: number; url: string }>(
       "POST",
       "/billing/checkout",
-      { plan, gateway },
+      {
+        plan,
+        gateway,
+        code: code || undefined,
+        parallel: parallel || undefined,
+        ...campaign,
+      },
+    ),
+  previewDiscount: (plan: PlanId, code: string, parallel?: number) =>
+    call<{ code: string; price: number; charge: number; discount: number }>(
+      "POST",
+      "/billing/discount/preview",
+      { plan, code, parallel: parallel || undefined },
     ),
   payments: () => call<{ payments: Payment[] }>("GET", "/billing/payments"),
   usage: () => call<UsageReport>("GET", "/usage"),
@@ -1445,6 +1756,8 @@ export const api = {
   adminPlans: () => call<{ plans: AdminPlan[] }>("GET", "/admin/plans"),
   adminPlanSave: (id: string, body: Partial<Plan>) =>
     call<{ plan: Plan }>("PUT", `/admin/plans/${encodeURIComponent(id)}`, body),
+  adminPlanDelete: (id: string, mode: "retire" | "cancel") =>
+    call<{ ok: boolean }>("DELETE", `/admin/plans/${encodeURIComponent(id)}?mode=${mode}`),
   adminPlanCreate: (body: Partial<Plan>) =>
     call<{ plan: Plan }>("POST", "/admin/plans", body),
   adminGrant: (body: {
@@ -1466,6 +1779,45 @@ export const api = {
       "GET",
       `/admin/payments${query({ status: f.status, user: f.user, before: f.before })}`,
     ),
+  adminReversePayment: (id: number) =>
+    call<{ ok: boolean }>("POST", `/admin/payments/${id}/reverse`),
+  adminCampaigns: (days: number) =>
+    call<{ campaigns: Campaign[]; ready: boolean }>(
+      "GET",
+      `/admin/campaigns${query({ days })}`,
+    ),
+  adminCampaignSeries: (campaign: string, days: number) =>
+    call<{ campaign: string; days: CampaignDay[]; ready: boolean }>(
+      "GET",
+      `/admin/campaigns/${encodeURIComponent(campaign)}/series${query({ days })}`,
+    ),
+  adminDiscounts: () =>
+    call<{ discounts: Discount[] }>("GET", "/admin/discounts"),
+  adminDiscountCreate: (body: {
+    code: string;
+    kind: DiscountKind;
+    value: number;
+    email?: string;
+    max_users?: number;
+    max_uses?: number;
+    expires?: number;
+    note?: string;
+  }) => call<{ discount: Discount }>("POST", "/admin/discounts", body),
+  adminDiscountSave: (
+    id: number,
+    body: Partial<{
+      kind: DiscountKind;
+      value: number;
+      email: string;
+      max_users: number;
+      max_uses: number;
+      expires: number;
+      note: string;
+      active: boolean;
+    }>,
+  ) => call<{ discount: Discount }>("PUT", `/admin/discounts/${id}`, body),
+  adminDiscountDelete: (id: number) =>
+    call<{ ok: boolean }>("DELETE", `/admin/discounts/${id}`),
   keys: () => call<{ keys: ApiKey[] }>("GET", "/keys"),
   createKey: (name: string) =>
     call<{ key: ApiKey; secret: string }>("POST", "/keys", { name }),

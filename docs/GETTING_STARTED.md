@@ -11,13 +11,12 @@
 
 ## ✅ Prerequisites
 
-| Requirement                        | Notes                                                                                                                 |
-| ---------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
-| A C compiler                       | [**tcc**](https://bellard.org/tcc/) (bundled, fast), [gcc](https://gcc.gnu.org/), or [clang](https://clang.llvm.org/) |
-| [CMake](https://cmake.org/) ≥ 3.15 | Optional - needed for the CMake build and test suite                                                                  |
-| [Git](https://git-scm.com/)        | To clone the repository                                                                                               |
-
-No other runtime or library is required. `salam build` inlines a small C runtime into every generated file, so programs link only `-lm`.
+| Requirement                 | Notes                                                                                                                                                                                                            |
+| --------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| A Salam release             | The installer below. On x86-64 and AArch64 Linux, Windows and macOS the native backend is the default; Linux, macOS and Windows x86-64 releases also have LLVM linked in                                         |
+| A C compiler (sometimes)    | Only for the C backend (`--backend=c`, or when no other backend can build): [tcc](https://bellard.org/tcc/) (bundled on Windows), [gcc](https://gcc.gnu.org/) or [clang](https://clang.llvm.org/)                |
+| The system C toolchain      | Linux and macOS, to link programs: `apt install gcc libc6-dev` (Debian, Ubuntu), `dnf install gcc glibc-devel` (Fedora), `pacman -S gcc` (Arch), `apk add build-base` (Alpine), `xcode-select --install` (macOS) |
+| [Git](https://git-scm.com/) | To clone the repository                                                                                                                                                                                          |
 
 ## ⚡ Quick Install
 
@@ -39,20 +38,41 @@ processor by itself; `--os` (`linux`, `mac`, `freebsd`, `openbsd`, `netbsd`, `dr
 pick another build, and `--platform` names the exact release file. Run it with `--help` for
 the full list.
 
-**Windows** (PowerShell):
+**Downloads from Iran and other restricted networks.** Where github.com or
+release-assets.githubusercontent.com time out, nothing needs to be configured:
+the installers, `salam upgrade` and `salam upgrade-std` try the mirror at
+`https://cdn.salamlang.ir/releases/` first (about 8 seconds to connect, no long
+stall) and fall back to the same file on GitHub on any failure: a timeout, DNS,
+TLS, a missing file, or a wrong size or checksum. The mirror copies GitHub's
+names, so `https://github.com/SalamLang/Salam/releases/download/<tag>/<asset>`
+is `https://cdn.salamlang.ir/releases/<tag>/<asset>`, the newest
+release is the one line in `https://cdn.salamlang.ir/releases/latest`, and
+`releases/index.json` lists tags, assets, sizes and sha256 values. The mirror is
+served by the Salam project, not by GitHub; the trust model is HTTPS plus the
+published `.sha256` file beside every asset (the installers reject a mirror
+copy that does not match it and fetch from GitHub instead). New releases
+reach the mirror within about 15 minutes. `SALAM_NO_CDN=1` turns the mirror off
+and `SALAM_CDN=https://other.example` points at another one (only https is accepted, never plain http; an empty `SALAM_CDN`
+also turns it off; on Windows use `SALAM_CDN=off`). Not mirrored: Linux
+distribution and package-manager channels, `salam add` / `salam install`
+packages from other repositories (those come from their own hosts), and the
+installer script itself on the first line above, which is fetched from
+raw.githubusercontent.com. Where that is blocked too, fetch
+`https://cdn.salamlang.ir/install.sh` (or `install.ps1`) instead.
 
-```powershell
-irm https://raw.githubusercontent.com/SalamLang/Salam/refs/heads/main/install.ps1 -OutFile "$env:TEMP\salam-install.ps1"; powershell -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\salam-install.ps1"
+**Windows** (Command Prompt or PowerShell, the same line works in both):
+
+```bat
+powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/SalamLang/Salam/refs/heads/main/install.ps1 | iex"
 ```
 
 Getting `Could not create SSL/TLS secure channel` from that `irm` call? That
 happens when PowerShell's default protocol list doesn't include TLS 1.2,
 which is common on older Windows Server builds even though the OS itself
-supports it. Enable it for the session first, then retry:
+supports it. Enable it as part of the command:
 
-```powershell
-[Net.ServicePointManager]::SecurityProtocol = 3072 -bor [Net.ServicePointManager]::SecurityProtocol
-irm https://raw.githubusercontent.com/SalamLang/Salam/refs/heads/main/install.ps1 -OutFile "$env:TEMP\salam-install.ps1"; powershell -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\salam-install.ps1"
+```bat
+powershell -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol = 3072; irm https://raw.githubusercontent.com/SalamLang/Salam/refs/heads/main/install.ps1 | iex"
 ```
 
 If that still fails, use the `cmd.exe` installer below instead - `curl.exe`
@@ -73,7 +93,13 @@ installs somewhere else, `--version X.Y.Z` picks an exact release, and
 (Linux, macOS and the BSDs use `install.sh`, and the error prints the command), and
 `--platform` names the exact release file (`windows-x86_64`, `windows-i686`,
 `windows-arm64`). `SALAM_OS`, `SALAM_ARCH` and `SALAM_PLATFORM` do the same for the
-piped form, for example `$env:SALAM_ARCH = "i686"` before `irm ... | iex`.
+command above: set one first, with `$env:SALAM_ARCH = "i686"` in PowerShell or
+`set SALAM_ARCH=i686` in Command Prompt. Options go to the PowerShell installer
+like this:
+
+```bat
+powershell -NoProfile -ExecutionPolicy Bypass -Command "& ([scriptblock]::Create((irm https://raw.githubusercontent.com/SalamLang/Salam/refs/heads/main/install.ps1))) --arch i686"
+```
 
 On Windows 7 and 8, where `curl.exe` and `irm` do not exist yet, bootstrap
 with `certutil` instead:
@@ -94,7 +120,7 @@ salam upgrade --check   # only say whether a newer release is out
 salam upgrade 0.5.4     # install that exact release, older ones included
 ```
 
-`salam upgrade` asks GitHub for the latest release and runs the same
+`salam upgrade` asks the mirror (and then GitHub) for the latest release and runs the same
 installer as above against the directory `salam` runs from, so the whole
 bundle is replaced at once and an old `std/` never lingers. It leaves PATH
 alone. A copy that Homebrew, Scoop, Chocolatey, winget, npm, Nix, snap or a
@@ -103,35 +129,40 @@ Linux distribution package installed is left to that package manager, and
 A compiler built from a source checkout is updated with `git pull` and a
 rebuild.
 
+To take only the standard library from the mirror or GitHub and keep the compiler as it is:
+
+```sh
+salam upgrade-std            # std/ from the main branch
+salam upgrade-std --check    # only say whether it changed
+salam upgrade-std v0.6.19    # a tag, a branch or a commit
+```
+
+The new `std/` is unpacked next to the old one and tried against this
+compiler first; if it does not pass, nothing is replaced (`--force` installs it
+anyway). The previous folder stays as `std.prev`, so going back is a rename.
+A library from `main` can be newer than the compiler and use things the
+compiler does not know yet, in which case `salam upgrade` is the way forward.
+
 ## 🔨 Build the Compiler from Source
 
-The compiler source lives in [`compiler/`](../compiler/). All build commands are run from that directory.
+The compiler is written in Salam. Its source lives in
+[`compiler/`](../compiler/) and the standard library in [`std/`](../std/).
+Building it needs an existing `salam` as the seed, such as a release from
+the installer above.
 
 ```sh
-cd compiler
+sh tools/bash/build-selfhost.sh                     # seed: the salam on PATH -> ./salam
+sh tools/bash/build-selfhost.sh --seed=/path/to/salam --output=/tmp/salam
 ```
 
-### ⚡ Quick build (tcc)
+`build-selfhost.sh` writes `salam` into the current directory and uses this
+checkout's `std/`. The result has no LLVM linked in, so it compiles with the
+C backend by default; pass `--llvm=DIR` with a `libsalam_llvm.a` built by
+`std/llvm/native/build.sh` to link LLVM in.
 
-```sh
-sh tools/bash/build-selfhost.sh   # produces ./salam
-```
-
-The `salam` binary is also copied to the repository root.
-
-### 🏗️ CMake build (with tests)
-
-```sh
-cmake -B build
-cmake --build build
-ctest --test-dir build   # run the test suite
-```
-
-### 🔧 Makefile build
-
-```sh
-make   # release build -> ../salam at the repo root
-```
+`compiler/tools/bash/bootstrap.sh <seed>` does a three-stage build with a
+fixpoint check, and `tools/bash/run-tests.sh` runs the compiler's test
+suite (`SALAM=./salam sh tools/bash/run-tests.sh <section>` for one section).
 
 ## 👋 Hello, World!
 
@@ -156,13 +187,15 @@ Expected output:
 Hello, World!
 ```
 
+The exact syntax, with a grammar, the operator precedence table and a list of known quirks, is in [LANGUAGE_SPEC.md](LANGUAGE_SPEC.md).
+
 ## 🏗️ Compiling a Program with `salam build`
 
 ```sh
 # compile to a native executable
 salam build app.salam --output=app
 
-# keep the generated C source for inspection
+# keep the generated temp files (C source, or LLVM IR) for inspection
 salam build app.salam --keep-temp
 
 # compile to an object file only
@@ -179,7 +212,7 @@ salam build app.salam -dMAX_USERS=500 -dBUILD_TAG=nightly
 flag, which is only legal in an `if` condition. `-dNAME=VALUE` defines a
 constant, as if the source had written `const NAME := VALUE` at top level:
 
-```salam
+```salam fragment
 func main:
     println MAX_USERS       // 500, an integer
     println BUILD_TAG       // "nightly", a string
@@ -197,6 +230,13 @@ flag needed: `SALAM_VERSION`, `SALAM_VERSION_CODE`, `SALAM_GIT_COMMIT`,
 `SALAM_GIT_DATE`, `SALAM_GIT_DIRTY`, and `SALAM_BUILD_DATE` - the last being
 the moment your program was compiled, so a binary can print its own build
 stamp.
+
+### Finding your way around the commands
+
+`salam --help` prints a short list of the commands. `salam help build` shows
+one command with its options, and `salam help all` prints the whole text with
+every command and option. `salam explain E013` explains a diagnostic code: what
+it means, why it happens and how to fix it (add `--lang=fa` for Persian).
 
 ### 🔎 Checking without building: `salam check`
 
@@ -257,7 +297,7 @@ salam build                 # build the project in the current directory
 salam build .               # same
 salam build ../myproject/   # build the project in ../myproject/
 salam run                   # build + run the project here
-salam exec                  # interpret the project here
+salam run --backend=vm    # interpret the project here
 ```
 
 - `<dir>/main.salam` must exist and define `main` (`ریشه` in Persian).
@@ -266,17 +306,39 @@ salam exec                  # interpret the project here
 - The default executable name for a project is its **directory name**
   (`myproject`, or `myproject.exe` on Windows), not `main`.
 - `salam new <name>` creates `<name>/` with `main.salam`, `salam.toml` and a
-  `.gitignore`. `salam init [dir]` does the same in an existing directory
-  and never overwrites a file that is already there.
+  `.gitignore`. `salam init [dir]` writes a project into `dir` (the current
+  folder by default) when it is empty; `.git`, `.gitignore`, `.DS_Store`,
+  `README*` and `LICENSE*` (the last two in any letter case) do not count, and an
+  existing file is kept. When it holds any
+  other file or folder, the project goes into a new subfolder named after the project, and
+  `init` stops if that subfolder is already in use. In a terminal `init` asks
+  what you are making: the project name, an optional description, the type
+  (`cli`, `http` or `dsl`, the Salam page language), the platforms (`web`,
+  `android`, `ios`, `linux`, `macos`, `windows`, or all), the design system
+  (`shadcn` or `none`, for `dsl`) and the web mode (`page`, `spa` or `ssr`).
+  It writes a small starter project for that choice with a readme that explains
+  each folder, and records the answers in `salam.toml` under `[project]`.
+  The flags `--name=`, `--description=`, `--type=`, `--platforms=a,b|all`,
+  `--design=` and `--web=` answer the questions up front and `-y` accepts the
+  defaults, so scripts and pipes never wait for input. For `dsl` projects it
+  also writes an `[app]` table (`id` made from the name, `name`, `version`) that
+  the installers and the phone apps use; see [PROJECT_FILE.md](PROJECT_FILE.md)
+  for every key of `salam.toml`.
+
+  A project made this way builds and runs through the two usual commands:
+  `salam run` serves a web project with live reload (or starts the first
+  platform), `salam build` builds it, and `--platform=web|js|android|ios|linux|macos|windows|all`
+  picks another target. `--platform=linux|macos|windows` and `--arch=x86_64|aarch64|i686|arm|riscv64`
+  build for another OS or CPU without spelling the whole `--target=` triple (either one alone
+  keeps the other from this machine).
 
 Frontend (layout DSL) projects have no `main` function; there `main.salam`
 is the project page:
 
 ```sh
-salam web                   # build the page project here: main.salam if
-                            # present, else the single .salam page
-salam page build            # main.salam if present, else EVERY layout
-                            # page in the directory (multi-page site)
+salam build --platform=web   # build the page project here: main.salam if
+                             # present, else EVERY layout page in the
+                             # directory (multi-page site)
 ```
 
 A `main.salam` layout page compiles to `index.html` (the web server entry
@@ -314,11 +376,11 @@ The whole library is installed with the compiler: the database clients
 (`db.sqlite`, `db.postgres`, `db.mysql`, `db.redis`, `db.opensearch`, ...),
 machine learning (`ai.tensor`, `ai.nn`, `ai.llm`, ...), audio, the network services
 (`grpc`, `ftp`, `ssh`, `net.websocket`, `net.http.swagger`, ...), `gui.webview`,
-`ai.opencv` and `excel`. [`std/`](../std/) holds them all and `salam search`
+`opencv` and `excel`. [`std/`](../std/) holds them all and `salam search`
 finds them. Import them like any other library; there is nothing to add or
 download first:
 
-```salam
+```salam fragment
 import db.redis
 ```
 
@@ -333,7 +395,7 @@ Native libraries below. Older projects may still list a library package in
 A package outside the standard library, one that somebody else publishes, is
 named by its repository and imported with a string:
 
-```salam
+```salam fragment
 import "github.com/owner/repo"        // binds repo
 import t "github.com/owner/repo/sub"  // the package in the repo's sub/ folder
 ```
@@ -397,12 +459,13 @@ salam build --lib            # libNAME.so, libNAME.dylib, or NAME.dll + libNAME.
 salam build --lib=static     # libNAME.a
 ```
 
-Every backend builds libraries. The C backend is the default; `--backend=llvm`
-(or a `--target` build with no cross `--cc`) produces the object with LLVM and
-links it with `cc -shared` (or archives it for `--lib=static`).
-`--backend=native` links a shared library with the built-in linker, with no
-C compiler, for Linux (glibc and musl) and macOS targets; see "Shared
-libraries" in [docs/NATIVE_LINKER.md](NATIVE_LINKER.md). A Windows DLL
+Every backend builds libraries. The native backend is the default on the hosts
+and targets it covers: it links a shared library with the built-in linker, with
+no C compiler, for Linux (glibc and musl) and macOS targets (see "Shared
+libraries" in [docs/NATIVE_LINKER.md](NATIVE_LINKER.md)), and archives a
+static one with `ar` or `llvm-ar`. A library with `export_pub` in `salam.toml`,
+`--export` or `--link-object` is built with the C backend by default.
+`--backend=llvm` produces the object with LLVM and links it with `cc -shared`. A Windows DLL
 also gets `NAME.def` and, when `llvm-dlltool` is installed, an MSVC import
 library `NAME.lib`, next to the mingw `libNAME.dll.a`. With
 `--backend=native` and a Windows target the compiler's own linker writes the
@@ -417,12 +480,17 @@ set up when the library is loaded. A Windows DLL can be built from Linux with
 
 ### 🪟 Windows programs: icon, manifest and no console
 
-A program built for Windows with `--backend=native` (or with
-`--linker=builtin`) can carry an icon, an application manifest and version
-information, and can be a GUI program that opens no console window:
+A `page:` program built for Windows with `--ui=native` is a GUI program: it
+opens no console window. `--subsystem=console` or `--subsystem=windows` picks
+the other kind for any program, on every backend and linker for MinGW targets.
+`salam run` keeps the console so you can read the output.
+
+A program or DLL built for Windows can also carry an icon (`.ico` or `.png`),
+an application manifest and version information, with every backend and linker
+except the tcc C compiler, which warns instead:
 
 ```sh
-salam build app.salam --backend=native --target=x86_64-w64-windows-gnu \
+salam build app.salam --target=x86_64-w64-windows-gnu \
     --subsystem=windows --icon=app.ico --manifest=app.manifest \
     --version-info=version=1.2.0 --version-info=company="Example Ltd"
 ```
@@ -440,9 +508,15 @@ description = "Salam demo"
 company = "Example Ltd"
 ```
 
+A project build takes the version, product name, description, company,
+copyright and icon from `[app]` when `[windows]` does not set them. `--sign`
+signs the result; see [DESKTOP.md](DESKTOP.md#signing) and
+[PROJECT_FILE.md](PROJECT_FILE.md).
+
 The compiler writes the resources itself, so no `windres` is needed. A GUI
-program still starts in `main`; its output only shows up when it is
-redirected to a file or a pipe.
+program still starts in `main`. Started from a terminal it prints nothing
+there: its output and error messages only show up when redirected to a file or
+a pipe.
 
 More examples live in [`tests/en/`](../tests/en/).
 
@@ -475,20 +549,85 @@ Top-level code is split into sections: `package`, imports, includes, each
 private apart). The formatter puts exactly one empty line between two
 sections. Inside a section your own empty lines are kept, at most one in a row.
 
+### Line width
+
+Lines are kept within 100 columns. A statement that does not fit is broken in
+this order, and a statement that fits is never touched:
+
+- `println a, b, c` breaks after each comma, the later items indented one
+  level.
+- A call, struct literal or array literal that does not fit is broken after
+  its opening bracket, its content is indented one level and the closing
+  bracket gets its own line. Items stay together on one line when they fit
+  there, and go one per line when they do not.
+- A struct literal with more than three fields always puts one field per
+  line. When it is the only argument of a call the call keeps the opening on
+  its own line, as in `window.Inject(window.Event {` ... `})`.
+- Array literals are packed: as many items per line as fit.
+- When no bracket helps, a long `+`, `and` or `or` chain breaks after the
+  operator (Salam continues a line only after an operator), with the rest
+  indented one level.
+- Strings are never split, comments stay where they are, and a one-line block
+  such as `if x: f() end` is left as written.
+
+### Page elements
+
+Inside `page`, `component` and `page Name(params):` blocks every element is
+laid out the same way: `name:` on one line, one `name = value` attribute per
+line, indented, then the nested children, then `end` on its own line.
+
+```salam
+pub component Counter:
+    title = "Counter"
+    n := 0
+    heading:
+        size = 1
+        content = "Counter"
+    end
+    button:
+        id = "inc"
+        click = (): n++ end
+        content = "Add"
+    end
+    box: end
+end
+```
+
+The rules for the edge cases:
+
+- An element with no attributes and no children stays on one line as
+  `name: end`, also when it was written over two lines.
+- An element with at least one attribute or child is always expanded, even
+  with a single short attribute. The attributes are never wrapped.
+- Attributes stay in source order and children keep their place after them.
+- `if`, `else` and `each` blocks inside an element are expanded the same way:
+  the header line, one attribute or element per line, `else:` and `end` on
+  their own lines. This covers style conditions such as `if hover: color = "red" end`.
+- A comment inside an element stays on its own line in the same place, and a
+  comment after a value or after `end` stays on that line. An element that
+  holds a comment is not blank, so its `end` goes on its own line.
+- A function value keeps the line structure of the source. A lambda written on
+  one line, such as `click = (): n++ end`, stays on the attribute line. A lambda
+  whose body spans several lines keeps its body on separate lines, indented one
+  level deeper than the attribute, with `end` aligned to the attribute.
+- Persian files get the same layout with the Persian keywords.
+
 ## 🌐 Layout DSL - compile to HTML/CSS/JS
 
 Salam includes a built-in DSL for describing web layouts.
 
 ```sh
 # compile a layout file to page.html + page.css + page.js
-salam page build page.salam
+salam build page.salam --platform=web
 
 # produce a single self-contained HTML file
-salam page build page.salam --inline
+salam build page.salam --platform=web --inline
 
-# compile multiple pages (merged style.css / script.js)
-salam page build a.salam b.salam
+# compile every page in a folder (merged style.css)
+salam build . --platform=web
 ```
+
+The build also takes the `--ssr` option for a server rendered site.
 
 A page is a tree of elements with `name = value` attributes:
 
@@ -522,14 +661,13 @@ salam page   # layout DSL REPL
 
 ## 🐳 Docker
 
-Run the compiler in Docker without a local toolchain:
+Run a released compiler in Docker without installing anything else:
 
 ```sh
-# production image - compile any .salam file
-docker compose -f compiler/docker/docker-compose.yml run --rm prod build app.salam --output=app
+docker run --rm -v "$PWD":/work basemax/salam build app.salam --output=app
 
-# development mode - live-rebuild on source changes
-docker compose -f compiler/docker/docker-compose.yml up dev
+# or from a checkout, with the repository mounted at /work
+docker compose -f docker/docker-compose.yml run --rm salam build app.salam --output=app
 ```
 
 See the [Docker section in the main README](../README.md#-docker--docker-compose) for full details.
@@ -549,9 +687,45 @@ See the [Docker section in the main README](../README.md#-docker--docker-compose
 | [GitHub Releases](https://github.com/SalamLang/Salam/releases)                                                               | Pre-built binaries for Linux, macOS, and Windows                |
 | [Examples](../tests/en/)                                                                                                     | Ready-to-run programs covering basics, types, stdlib, and more  |
 | [Editor readme](../editor/README.md)                                                                                         | How the WebAssembly playground is built and served              |
-| [Platform & word-size support](PLATFORMS.md)                                                                                 | 32-bit vs 64-bit, C backend vs LLVM backend, release matrix     |
+| [Platform & word-size support](PLATFORMS.md)                                                                                 | 32-bit vs 64-bit, the three backends, release matrix            |
+| [Backend tiers](design/BACKENDS.md)                                                                                          | Which backends are tier 1, and the known differences            |
+| [Standard library tiers](STD_TIERS.md)                                                                                       | Which std packages are stable and which are experimental        |
+| [Stability policy](STABILITY.md)                                                                                             | What a release may break and how it is announced                |
+| [Road to 1.0](ROADMAP_1_0.md)                                                                                                | What has to be true before 1.0, and where each item stands      |
+| [Persian and English terms](GLOSSARY_FA_EN.md)                                                                               | One table of every keyword, type and built-in method name       |
 | [Contributing Guide](../CONTRIBUTING.md)                                                                                     | How to fork, branch, build, and open a pull request             |
 | [Code of Conduct](../CODE_OF_CONDUCT.md)                                                                                     | Community standards                                             |
 | [Visual Studio Code extension](https://marketplace.visualstudio.com/items?itemName=salamlanguage.salam-programming-language) | Syntax highlighting and language support for Visual Studio Code |
 | [Discord](https://discord.gg/HfY3QHDPdv)                                                                                     | Real-time community chat                                        |
 | [Telegram](https://t.me/SalamProgrammingLanguage)                                                                            | Community on Telegram                                           |
+
+## Binding a C library: `salam bind`
+
+`salam bind foo.h` reads a C header and prints Salam declarations for it:
+`pub const` for plain `#define NAME <number or string>` lines and enum members,
+`pub struct` for structs, `pub type` for typedefs of scalars and pointers, and one
+`extern:` block with a `pub func` per function. Use `--link=foo` to add the
+`link dynamic "foo"` line and `-o FILE` (or `--output=FILE`) to write a file
+instead of standard output. Put the result in a file, `include` it, and call the
+functions as `name.Func(...)`, or paste it in front of your code.
+
+```sh
+salam bind sqlite3.h --link=sqlite3 -o sqlite3.salam
+```
+
+What it maps: `int` to `i32`, `unsigned` to `u32`, `long` to `i64` (as on 64-bit
+Linux and macOS; on 64-bit Windows `long` is 32 bits, so edit those), `size_t` and
+the `<stdint.h>` types, `float` and `double`, `bool`, `const char *` parameters to
+`str`, other `char *` to `u8*`, `T *` to `T*`, `void *` to `void*`, function
+pointers to `void*`, and a struct passed by value or pointer to the Salam struct of
+the same name. A struct that is only declared (`typedef struct foo foo;`) is opaque
+and is used as `void*`.
+
+What it skips, with a line on standard error for each: unions, bit fields,
+arrays and nested structs inside structs, `long double`, functions that take a
+type the header does not define (for example one from `<stdio.h>`), anything
+that is a Salam keyword, function-like macros and macros that are not a single
+number or string, and `static` or inline functions with a body. It is a reader of
+simple headers, not a C preprocessor: `#if` blocks are not evaluated, so declarations
+under every branch are read. Check the output against the header before you rely on
+a struct layout.

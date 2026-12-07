@@ -1,0 +1,620 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package ui
+
+import str
+import math
+import mem
+import image
+import os
+import gui.paint
+import gui.typeset
+
+if defined(SALAM_UI_NO_IMAGES):
+    func _load_image(src: str, ok &: bool): paint.Canvas:
+        printerrln "ui: image " + src + ": left out of this build by SALAM_UI_NO_IMAGES"
+        ok = false
+        ret paint.Canvas {}
+    end
+else:
+    func _load_image(src: str, ok &: bool): paint.Canvas:
+        mut path := src
+        if path.StartsWith("file://"):
+            path = path.Substr(7, path.Len() - 7)
+        end
+        if path.StartsWith("asset:"):
+            mut base := os.Env("SALAM_ASSET_DIR")
+            if base.Len() == 0:
+                base = os.Env("HOME") + "/assets"
+            end
+            path = base + "/" + path.Substr(6, path.Len() - 6)
+        end
+        if path.EndsWith(".svg") or path.EndsWith(".SVG") or path.EndsWith(".svgz"):
+            printerrln "ui: image " + src +
+                ": SVG is not supported by the native UI, use png, jpeg, gif, bmp or webp"
+            ok = false
+            ret paint.Canvas {}
+        end
+        if path.StartsWith("http:") or path.StartsWith("https:") or path.StartsWith("data:"):
+            ok = false
+            ret paint.Canvas {}
+        end
+        mut iok := false
+        mut img := image.Open(path, iok)
+        if not iok:
+            printerrln "ui: image " + src + ": cannot read the file or its format is not supported"
+            image.Free(img)
+            ok = false
+            ret paint.Canvas {}
+        end
+        cv := paint.FromImage(img)
+        image.Free(img)
+        ok = true
+        ret cv
+    end
+end
+
+func _option_nodes(node: int, out &: Vector<int>):
+    each k in _e.dom.nodes[node].kids:
+        t := _e.dom.nodes[k].k
+        if t == _K_OPTION:
+            out.Push(k)
+        else t == _K_OPTGROUP:
+            _option_nodes(k, out)
+        end
+    end
+end
+
+func _select_index(node: int): int:
+    c := _e.ctl[node]
+    if c.selected >= 0:
+        ret c.selected
+    end
+    mut opts := Vector {} as Vector<int>
+    defer opts.Free()
+    _option_nodes(node, opts)
+    repeat opts.Len() in i:
+        if _has_attr(_e.dom, opts[i], "selected"):
+            ret i
+        end
+    end
+    v := _attr(_e.dom, node, "value")
+    if v.Len() > 0:
+        repeat opts.Len() in j:
+            ov := _option_value(opts[j])
+            same := ov == v
+            _sfree(ov)
+            if same:
+                ret j
+            end
+        end
+    end
+    ret opts.Len() > 0 ? 0 : -1
+end
+
+func _option_value(opt: int): str:
+    if _has_attr(_e.dom, opt, "value"):
+        ret str.Clone(_attr(_e.dom, opt, "value"))
+    end
+    t := _text_of(_e.dom, opt)
+    r := str.Trim(t)
+    _sfree(t)
+    ret r
+end
+
+func _intern(s: str): str:
+    if s.Len() == 0:
+        ret ""
+    end
+    if _e.interned.Has(s):
+        r := _e.interned.Get(s)
+        _sfree(s)
+        ret r
+    end
+    _e.interned.Put(s, s)
+    ret s
+end
+
+func _control_value(node: int): str:
+    c := _e.ctl[node]
+    if c.has_value:
+        ret c.value
+    end
+    k := _e.dom.nodes[node].k
+    if k == _K_TEXTAREA:
+        if _has_attr(_e.dom, node, "value"):
+            ret _attr(_e.dom, node, "value")
+        end
+        kids := _e.dom.nodes[node].kids
+        if kids.Len() == 0:
+            ret ""
+        end
+        if kids.Len() == 1 and _e.dom.nodes[kids[0]].k == _K_TEXT:
+            ret _e.dom.nodes[kids[0]].text
+        end
+        ret _intern(_text_of(_e.dom, node))
+    end
+    if k == _K_SELECT:
+        mut opts := Vector {} as Vector<int>
+        defer opts.Free()
+        _option_nodes(node, opts)
+        i := _select_index(node)
+        if i >= 0 and i < opts.Len():
+            if _has_attr(_e.dom, opts[i], "value"):
+                ret _attr(_e.dom, opts[i], "value")
+            end
+            ret _intern(_option_value(opts[i]))
+        end
+        ret ""
+    end
+    ret _attr(_e.dom, node, "value")
+end
+
+func _is_open(node: int): bool:
+    if node < 0 or node >= _e.ctl.Len():
+        ret false
+    end
+    if _e.ctl[node].has_open:
+        ret _e.ctl[node].open
+    end
+    ret _has_attr(_e.dom, node, "open")
+end
+
+func _is_checked(node: int): bool:
+    if node < 0 or node >= _e.ctl.Len():
+        ret false
+    end
+    nd := _e.dom.nodes[node]
+    if nd.k == _K_OPTION:
+        sel := _ancestor_k(nd.parent, _K_SELECT)
+        if sel >= 0:
+            mut opts := Vector {} as Vector<int>
+            _option_nodes(sel, opts)
+            i := _select_index(sel)
+            hit := i >= 0 and i < opts.Len() and opts[i] == node
+            opts.Free()
+            ret hit
+        end
+        ret _has_attr(_e.dom, node, "selected")
+    end
+    if nd.k != _K_INPUT:
+        ret false
+    end
+    c := _e.ctl[node]
+    if c.has_checked:
+        ret c.checked
+    end
+    ret _has_attr(_e.dom, node, "checked")
+end
+
+func _control_shows_placeholder(node: int): bool:
+    if not _is_text_input(node):
+        ret false
+    end
+    v := _control_value(node)
+    ret v.Len() == 0 and _e.ctl[node].preedit.Len() == 0 and _attr(
+        _e.dom, node, "placeholder"
+    ).Len() > 0
+end
+
+func _bullets(v: str): str:
+    mut b := str.NewBuilder()
+    n := str.CharCount(v)
+    repeat n:
+        str.BufAppend(b, "•")
+    end
+    r := str.BufStr(b)
+    str.BufFree(b)
+    ret r
+end
+
+func _control_text(node: int): str:
+    k := _e.dom.nodes[node].k
+    if k == _K_SELECT:
+        mut opts := Vector {} as Vector<int>
+        defer opts.Free()
+        _option_nodes(node, opts)
+        i := _select_index(node)
+        if i >= 0 and i < opts.Len():
+            t := _text_of(_e.dom, opts[i])
+            r := str.Trim(t)
+            _sfree(t)
+            ret r
+        end
+        ret str.Clone("")
+    end
+    if _is_button_input(node):
+        if _has_attr(_e.dom, node, "value"):
+            ret str.Clone(_attr(_e.dom, node, "value"))
+        end
+        t := _input_type(node)
+        ret str.Clone(t == "reset" ? "Reset" : (t == "submit" ? "Submit" : ""))
+    end
+    v := _control_value(node)
+    pre := _e.ctl[node].preedit
+    pw := _input_type(node) == "password"
+    if pre.Len() > 0 and _e.ctl[node].focused and not pw:
+        cp := math.MaxI(0, math.MinI(_e.ctl[node].caret, v.Len()))
+        ret v.Substr(0, cp) + pre + v.Substr(cp, v.Len() - cp)
+    end
+    if v.Len() == 0:
+        ret str.Clone(_attr(_e.dom, node, "placeholder"))
+    end
+    if pw:
+        ret _bullets(v)
+    end
+    ret str.Clone(v)
+end
+
+func _preedit_len(node: int): int:
+    c := _e.ctl[node]
+    if c.preedit.Len() == 0 or not c.focused or _input_type(node) == "password":
+        ret 0
+    end
+    ret c.preedit.Len()
+end
+
+func _is_textarea(node: int): bool:
+    ret _e.dom.nodes[node].k == _K_TEXTAREA
+end
+
+func _wraps(node: int): bool:
+    ret _is_textarea(node) and _attr(_e.dom, node, "wrap") != "off"
+end
+
+func _display_offset(node: int, off: int): int:
+    pl := _preedit_len(node)
+    if pl > 0:
+        ret off >= _e.ctl[node].caret ? off + pl : off
+    end
+    if _input_type(node) == "password":
+        v := _control_value(node)
+        n := str.CharCount(v.Substr(0, off))
+        ret n * 3
+    end
+    ret off
+end
+
+func _value_offset(node: int, doff: int): int:
+    pl := _preedit_len(node)
+    if pl > 0:
+        c := _e.ctl[node].caret
+        if doff < c:
+            ret doff
+        end
+        ret doff < c + pl ? c : doff - pl
+    end
+    if _input_type(node) == "password":
+        v := _control_value(node)
+        cps := doff / 3
+        mut i := 0
+        mut k := 0
+        p := (v as void*) as u8*
+        until i < v.Len() and k < cps:
+            i++
+            until i < v.Len() and (_hb(p, i) & 0xC0) == 0x80:
+                i++
+            end
+            k++
+        end
+        ret i
+    end
+    ret doff
+end
+
+func _ctl_run(node: int): int:
+    if node < 0 or node >= _e.node_run.Len():
+        ret -1
+    end
+    ri := _e.node_run[node]
+    if ri >= 0 and _e.runs[ri].control:
+        ret ri
+    end
+    ret -1
+end
+
+func _refresh_control(node: int):
+    ri := _ctl_run(node)
+    if ri < 0:
+        _damage_node(node)
+        ret
+    end
+    _retext_run(ri)
+    _e.dirty_layout = true
+    _e.dirty_place = true
+    if _e.dom.nodes[node].k == _K_TEXTAREA or _e.dom.nodes[node].k == _K_INPUT:
+        _layout()
+    end
+    _scroll_caret(node)
+    _damage_node(node)
+    _e.restyled.Push(node)
+end
+
+func _scroll_caret(node: int):
+    ri := _ctl_run(node)
+    if ri < 0 or not _e.runs[ri].has_lay:
+        ret
+    end
+    f := _e.runs[ri]
+    c := _e.ctl[node]
+    mut x := 0.0
+    mut y := 0.0
+    mut h := 0.0
+    if not _control_shows_placeholder(node):
+        r := typeset.CaretRect(
+            f.para, f.lay, typeset.TextPosition { offset = _display_offset(node, c.caret) }
+        )
+        x = r.x
+        y = r.y
+        h = r.height
+    end
+    mut sc := c.text_scroll
+    mut sy := c.text_scroll_y
+    if not _wraps(node):
+        if x - sc > f.w - 1.0:
+            sc = x - f.w + 1.0
+        end
+        if x - sc < 0.0:
+            sc = x
+        end
+        maxs := math.Max(0.0, f.lay.width - f.w + 1.0)
+        sc = math.Max(0.0, math.Min(sc, maxs))
+    else:
+        sc = 0.0
+    end
+    if _is_textarea(node):
+        if y + h - sy > f.h:
+            sy = y + h - f.h
+        end
+        if y - sy < 0.0:
+            sy = y
+        end
+        maxy := math.Max(0.0, f.lay.height - f.h)
+        sy = math.Max(0.0, math.Min(sy, maxy))
+    else:
+        sy = 0.0
+    end
+    mut cc := _e.ctl.Ref(node)
+    cc.text_scroll = sc
+    cc.text_scroll_y = sy
+end
+
+func _scroll_text(node: int, dx: f64, dy: f64): bool:
+    ri := _ctl_run(node)
+    if ri < 0 or not _e.runs[ri].has_lay:
+        ret false
+    end
+    f := _e.runs[ri]
+    c := _e.ctl[node]
+    maxx := _wraps(node) ? 0.0 : math.Max(0.0, f.lay.width - f.w + 1.0)
+    maxy := math.Max(0.0, f.lay.height - f.h)
+    nx := math.Max(0.0, math.Min(maxx, c.text_scroll + dx))
+    ny := math.Max(0.0, math.Min(maxy, c.text_scroll_y + dy))
+    if nx == c.text_scroll and ny == c.text_scroll_y:
+        ret false
+    end
+    mut cc := _e.ctl.Ref(node)
+    cc.text_scroll = nx
+    cc.text_scroll_y = ny
+    _damage_node(node)
+    ret true
+end
+
+func _word_bounds(node: int, off: int, a &: int, b &: int):
+    b = _grapheme_step(node, off, true, true)
+    a = _grapheme_step(node, b, false, true)
+    if a > off:
+        a = _grapheme_step(node, off, false, true)
+        b = _grapheme_step(node, a, true, true)
+    end
+end
+
+func _line_bounds(node: int, off: int, a &: int, b &: int):
+    v := _control_value(node)
+    if not _is_textarea(node):
+        a = 0
+        b = v.Len()
+        ret
+    end
+    p := (v as void*) as u8*
+    mut i := math.MinI(off, v.Len())
+    until i > 0 and _hb(p, i - 1) != 10:
+        i--
+    end
+    mut j := math.MinI(off, v.Len())
+    until j < v.Len() and _hb(p, j) != 10:
+        j++
+    end
+    a = i
+    b = j < v.Len() ? j + 1 : j
+end
+
+func _line_move(node: int, off: int, dir: int, edge: bool): int:
+    ri := _ctl_run(node)
+    if ri < 0 or not _e.runs[ri].has_lay:
+        ret off
+    end
+    f := _e.runs[ri]
+    pos := typeset.TextPosition { offset = _display_offset(node, off) }
+    r := typeset.CaretRect(f.para, f.lay, pos)
+    if edge:
+        nl := f.lay.lines.Len()
+        if nl == 0:
+            ret off
+        end
+        mut li := 0
+        repeat nl in i:
+            ln := f.lay.lines[i]
+            if r.y >= ln.top and r.y < ln.top + ln.height:
+                li = i
+            end
+        end
+        ln := f.lay.lines[li]
+        mut x := 0.0
+        if (dir > 0) != ln.rtl:
+            x = ln.x + ln.width + 1000.0
+        else:
+            x = ln.x - 1000.0
+        end
+        hp := typeset.HitTest(f.para, f.lay, x, ln.top + ln.height / 2.0)
+        ret _value_offset(node, hp.offset)
+    end
+    ny := dir > 0 ? r.y + r.height + 1.0 : r.y - 1.0
+    if ny < 0.0:
+        ret 0
+    end
+    if ny >= f.lay.height:
+        ret _control_value(node).Len()
+    end
+    hp := typeset.HitTest(f.para, f.lay, r.x, ny)
+    ret _value_offset(node, hp.offset)
+end
+
+func _set_value(node: int, v: str):
+    _adopt_value(node, str.Clone(v))
+end
+
+func _adopt_value(node: int, v: str):
+    mut c := _e.ctl.Ref(node)
+    old := c.value
+    c.value = v
+    c.has_value = true
+    _sfree(old)
+end
+
+func _splice(v: str, a: int, b: int, ins: str): str:
+    n := ins.Len()
+    rest := v.Len() - b
+    out := mem.MustAllocateZeroed((a + n + rest + 1) as u64)
+    mem.Copy(out, v as void*, a as u64)
+    mem.Copy(((out as i64) + (a as i64)) as void*, ins as void*, n as u64)
+    mem.Copy(
+        ((out as i64) + ((a + n) as i64)) as void*,
+        (((v as void*) as i64) + (b as i64)) as void*,
+        rest as u64
+    )
+    ret out as str
+end
+
+func _push_undo(node: int):
+    v := _control_value(node)
+    mut c := _e.ctl.Ref(node)
+    if c.undo.Len() > 100:
+        _sfree(c.undo[0])
+        c.undo.RemoveAt(0)
+    end
+    c.undo.Push(str.Clone(v))
+end
+
+func _next_cp(s: str, i: int): int:
+    p := (s as void*) as u8*
+    mut k := i + 1
+    until k < s.Len() and (_hb(p, k) & 0xC0) == 0x80:
+        k++
+    end
+    ret math.MinI(k, s.Len())
+end
+
+func _prev_cp(s: str, i: int): int:
+    p := (s as void*) as u8*
+    mut k := i - 1
+    until k > 0 and (_hb(p, k) & 0xC0) == 0x80:
+        k--
+    end
+    ret math.MaxI(k, 0)
+end
+
+func _grapheme_step(node: int, off: int, forward: bool, word: bool): int:
+    v := _control_value(node)
+    ri := _ctl_run(node)
+    plain := _input_type(node) != "password" and v.Len() > 0
+    if ri >= 0 and plain and _e.runs[ri].has_para and _e.runs[ri].para.text == v:
+        p := _e.runs[ri].para
+        if word:
+            ret forward ? typeset.NextWordEnd(p, off) : typeset.PrevWordStart(p, off)
+        end
+        ret forward ? typeset.NextGrapheme(p, off) : typeset.PrevGrapheme(p, off)
+    end
+    if forward:
+        ret off >= v.Len() ? v.Len() : _next_cp(v, off)
+    end
+    ret off <= 0 ? 0 : _prev_cp(v, off)
+end
+
+func _replace_selection(node: int, text: str):
+    if _e.dom.nodes[node].k == _K_INPUT:
+        one := str.Replace(text, "\n", "")
+        _insert_selection(node, one)
+        mem.Free(one as void*)
+    else:
+        _insert_selection(node, text)
+    end
+end
+
+func _insert_selection(node: int, ins: str):
+    v := _control_value(node)
+    c := _e.ctl[node]
+    a := math.MaxI(0, math.MinI(math.MinI(c.caret, c.anchor), v.Len()))
+    b := math.MinI(v.Len(), math.MaxI(c.caret, c.anchor))
+    _adopt_value(node, _splice(v, a, b, ins))
+    mut cc := _e.ctl.Ref(node)
+    cc.caret = a + ins.Len()
+    cc.anchor = cc.caret
+end
+
+func _selected_text(node: int): str:
+    v := _control_value(node)
+    c := _e.ctl[node]
+    a := math.MaxI(0, math.MinI(c.caret, c.anchor))
+    b := math.MinI(v.Len(), math.MaxI(c.caret, c.anchor))
+    if b <= a:
+        ret ""
+    end
+    ret v.Substr(a, b - a)
+end
+
+func _caret_from_point(node: int, x: f64, y: f64): int:
+    ri := _ctl_run(node)
+    if ri < 0 or not _e.runs[ri].has_lay or _control_shows_placeholder(node):
+        ret 0
+    end
+    f := _e.runs[ri]
+    mut lx := x
+    mut ly := y
+    _to_local(node, x, y, lx, ly)
+    pos := typeset.HitTest(
+        f.para, f.lay, lx - f.x + _e.ctl[node].text_scroll, ly - f.y + _e.ctl[node].text_scroll_y
+    )
+    ret _value_offset(node, pos.offset)
+end
+
+func _range_frac(node: int): f64:
+    mut mn := 0.0
+    mut mx := 100.0
+    if _has_attr(_e.dom, node, "min"):
+        mn = _attr(_e.dom, node, "min").ToFloat()
+    end
+    if _has_attr(_e.dom, node, "max"):
+        mx = _attr(_e.dom, node, "max").ToFloat()
+    end
+    v := _control_value(node)
+    mut x := (mn + mx) / 2.0
+    if v.Len() > 0:
+        x = v.ToFloat()
+    end
+    if mx <= mn:
+        ret 0.0
+    end
+    ret math.Max(0.0, math.Min(1.0, (x - mn) / (mx - mn)))
+end

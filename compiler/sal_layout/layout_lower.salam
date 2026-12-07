@@ -858,6 +858,16 @@ end
 
 func lo_walk_if(lw &: LoLower, a &: at.Ast, nid: int, el: int, ei: int):
     n := at.Get(a, nid)
+    if lo_is_rec(a, nid):
+        if n.value_bool:
+            pushed := lo_rec_push_shadow(lw, a, nid)
+            lo_walk(lw, a, n.b, el, ei)
+            repeat pushed:
+                _p := lw.shadow.Pop()
+            end
+        end
+        ret
+    end
     if n.synthetic and str.Equals(n.name, "__salam_component"):
         if not str.StartsWith(val_str(a, n.a), "<!--salam:"):
             lo_walk(lw, a, n.b, el, ei)
@@ -1015,7 +1025,7 @@ func lo_opt_cut(
     ret false
 end
 
-func lo_build_source(lw &: LoLower, doc: str, chunks &: Vector<str>): str:
+func lo_build_source(lw &: LoLower, a &: at.Ast, doc: str, chunks &: Vector<str>): str:
     mut body := "mut _salam_b := " + lw.web + ".PageBegin()\n"
     repeat lw.slots.Len() in bi:
         bs := lw.slots.Get(bi)
@@ -1027,6 +1037,13 @@ func lo_build_source(lw &: LoLower, doc: str, chunks &: Vector<str>): str:
     mut p := 0
     mut start := 0
     mut seq := 0
+    mut outer := Vector {} as Vector<str>
+    mut open_nodes := Vector {} as Vector<int>
+    mut funcs := ""
+    mut made := Vector {} as Vector<int>
+    defer outer.Free()
+    defer open_nodes.Free()
+    defer made.Free()
     n := str.Len(doc)
     stx := char_from_code(2)
     until p < n:
@@ -1122,6 +1139,23 @@ func lo_build_source(lw &: LoLower, doc: str, chunks &: Vector<str>): str:
             body += "else:\n"
         else str.Equals(tag, "end"):
             body += "end\n"
+        else str.Equals(tag, "recin"):
+            outer.Push(body)
+            open_nodes.Push(num)
+            body = "mut _salam_b := " + lw.web + ".PageBegin()\n"
+        else str.Equals(tag, "recout") and open_nodes.Len() > 0:
+            node := open_nodes.Pop()
+            t := at.Get(a, node).value_int as int
+            if not lo_rec_made(made, t):
+                made.Push(t)
+                funcs += "func " + lo_rec_func_name(t) + "(" + lo_rec_signature(a, t, "int") +
+                    "__salam_depth: int, __salam_left &: int): str:\n" +
+                    lo_rec_guard(t, lw.web + ".PageDeep") + body + "ret " + lw.web +
+                    ".PagePart(_salam_b)\nend\n\n"
+            end
+            body = outer.Pop() + lo_rec_static_call(lw, a, node, open_nodes.Len() > 0)
+        else str.Equals(tag, "rec"):
+            body += lo_rec_static_call(lw, a, num, open_nodes.Len() > 0)
         end
         p = after
         start = after
@@ -1135,7 +1169,8 @@ func lo_build_source(lw &: LoLower, doc: str, chunks &: Vector<str>): str:
         chunks.Push(str.Substr(doc, start, n - start))
     end
     body += "ret " + lw.web + ".PageEnd(_salam_b)\n"
-    ret "import " + lw.web + "\n\npure func __salam_view(): str:\n" + body + "end\n"
+    head := str.Len(funcs) > 0 ? "func" : "pure func"
+    ret "import " + lw.web + "\n\n" + funcs + head + " __salam_view(): str:\n" + body + "end\n"
 end
 
 func lo_placeholder_num(name: str, prefix: str): int:
@@ -1329,6 +1364,7 @@ func lo_lower_one(
     lb: int,
     file: str,
     imp &: int,
+    recs &: Vector<int>,
     fragment: bool
 ): int:
     g_lo_root_file = file
@@ -1376,20 +1412,26 @@ func lo_lower_one(
     end
     mut chunks := Vector {} as Vector<str>
     defer chunks.Free()
-    text := lo_build_source(lw, doc, chunks)
+    text := lo_build_source(lw, a, doc, chunks)
     base := at.Count(a)
     sp := lo_parse_text(log, a, text, file)
     if sp == 0:
         ret 0
     end
     mut fid := 0
+    first_rec := recs.Len()
     repeat at.ChildCount(a, sp) in ci:
         cid := at.Child(a, sp, ci)
         ck := at.KindOf(a, cid)
         if ck == at.AST_IMPORT and imp == 0:
             imp = cid
         else ck == at.AST_FUNC_DEF:
-            fid = cid
+            if lo_rec_func_index(at.Get(a, cid).name) >= 0:
+                recs.Push(cid)
+                lo_rec_finish_static(lw, a, cid, chunks, lb, base, pack)
+            else:
+                fid = cid
+            end
         end
     end
     if fid == 0:
@@ -1402,7 +1444,7 @@ func lo_lower_one(
     mut fn := at.Get(a, fid)
     fn.name = lbn.name
     fn.a = body
-    fn.is_pure = not native
+    fn.is_pure = not native and recs.Len() == first_rec
     mut params := Vector {} as Vector<int>
     if lbn.b != 0:
         repeat at.ChildCount(a, lbn.b) in pj:
@@ -2135,8 +2177,10 @@ func lo_prepare_views(
     mut imp := 0
     mut fns := Vector {} as Vector<int>
     defer fns.Free()
+    mut recs := Vector {} as Vector<int>
+    defer recs.Free()
     repeat views.Len() in v:
-        fid := lo_lower_one(log, pack, ct, a, prog, views.Get(v), file, imp, false)
+        fid := lo_lower_one(log, pack, ct, a, prog, views.Get(v), file, imp, recs, false)
         if fid != 0:
             fns.Push(fid)
         end
@@ -2147,7 +2191,7 @@ func lo_prepare_views(
         cn.view_glue = true
         at.Put(a, cid2, cn)
         flb := lo_fragment_block(a, cid2)
-        fid2 := lo_lower_one(log, pack, ct, a, prog, flb, file, imp, true)
+        fid2 := lo_lower_one(log, pack, ct, a, prog, flb, file, imp, recs, true)
         if fid2 != 0:
             fns.Push(fid2)
         end
@@ -2161,6 +2205,9 @@ func lo_prepare_views(
     end
     repeat pn.list.Len() in k:
         list.Push(pn.list.Get(k))
+    end
+    each rf in recs:
+        list.Push(rf)
     end
     repeat fns.Len() in f:
         list.Push(fns.Get(f))

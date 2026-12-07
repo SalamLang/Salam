@@ -457,7 +457,10 @@ Still not freed: results of a `throw` function that returns a borrowed string on
 some path, calls through function values that are parameters, fields or
 reassigned, temporaries built inside a `match` arm that yields a value, a partly
 new `match` whose local is also stored or returned, and a `str` passed by
-reference to a function that does not assign it first on every path.
+reference to a function that does not assign it first on every path. A function
+assigns it first when the first statement that names it is a plain assignment of
+a new string, or an `if` chain with an `else` where every branch does that, with
+no `ret` before it and no condition reading it.
 
 Lambda bodies are rewritten as units of their own, once per lambda even when
 copies of a component share its statements. Variables captured from the
@@ -521,12 +524,13 @@ middle context is built. A middle context is still dropped, and leaks, when the
 error already had a context before the chain or a text is not a literal.
 
 The messages that `encoding`, `encoding.value`, `encoding.url`, `conv`, `time`,
-`csv`, `toml`, `serde`, `msgpack`, `protobuf` wire reading and `onnx` build at
-runtime are marked with `OwnMessage()`, so `e.Release()` frees them too.
+`csv`, `toml`, `serde`, `msgpack`, `protobuf`, `xml`, `xpath` and `onnx` build at
+runtime are marked with `OwnMessage()`, so `e.Release()` frees them too. An
+`xml` or `xpath` parser that records its failure before throwing keeps a flag beside the text, so
+only a text it built itself is marked and a literal one is never freed. The
+messages of `json`, `query`, `envfile` and `regex` are literals.
 
-Still not freed: errors that pass through your own functions, and messages that
-a parser keeps in its own state before it throws (`protobuf` schema parsing,
-`xml`, `json`, `query`, `envfile` and `regex`).
+Still not freed: errors that pass through your own functions.
 
 ### Component state of a server rendered page
 

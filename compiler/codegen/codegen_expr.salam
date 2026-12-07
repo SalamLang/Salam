@@ -474,11 +474,65 @@ func cg_part_owned(s &: sm.Sema, a &: at.Ast, n: int): bool:
     ret sm.SuCallFresh(s, a, n)
 end
 
+func cg_binary_needs_order(g &: Cg, s &: sm.Sema, a &: at.Ast, n: int): bool:
+    nn := at.Get(a, n)
+    if nn.a == 0 or nn.b == 0 or nn.op == tok.TK_AND or nn.op == tok.TK_OR or g.arg_ovr.Has(nn.a):
+        ret false
+    end
+    an := at.Get(a, nn.a)
+    if str.Len(an.type_str) == 0 or str.Equals(an.type_str, "void") or
+        str.Len(cg_array_ctype(an.type_str)) > 0:
+        ret false
+    end
+    mut sname := ""
+    if cg_struct_of(s, an.type_str, sname) != 0:
+        ret false
+    end
+    if nn.op == tok.TK_PLUS and not g.in_derive and
+        (cg_is_str_ts(s, an.type_str) or cg_is_str_ts(s, at.Get(a, nn.b).type_str)):
+        ret false
+    end
+    ret (arg_has_effect(a, nn.b, 0) and arg_reads_state(a, nn.a, 0)) or
+        (arg_has_effect(a, nn.a, 0) and arg_reads_state(a, nn.b, 0))
+end
+
+func cg_binary_ordered(g &: Cg, s &: sm.Sema, a &: at.Ast, n: int): str:
+    left := at.Get(a, n).a
+    g.tmpn++
+    tmp := "__o" + g.tmpn
+    mut ty := at.Get(a, left).type_str
+    if str.Equals(ty, "null"):
+        ty = "void*"
+    end
+    pre := cg_decl_cn(ty, tmp) + " = " + cg_expr_value(g, s, a, left) + "; "
+    g.arg_ovr.Put(left, tmp)
+    body := cg_expr(g, s, a, n)
+    g.arg_ovr.Remove(left)
+    ret "({ " + pre + body + "; })"
+end
+
 func cg_concat_chain(g &: Cg, s &: sm.Sema, a &: at.Ast, n: int): str:
     nn := at.Get(a, n)
     mut parts := Vector {} as Vector<int>
     cg_concat_parts(s, a, nn.a, parts)
     cg_concat_parts(s, a, nn.b, parts)
+    upto := cg_order_upto(a, parts)
+    if upto >= 0 and not g.arg_ovr.Has(parts.Get(0)):
+        mut pre := ""
+        repeat upto + 1 in i:
+            pid := parts.Get(i)
+            g.tmpn++
+            tmp := "__o" + g.tmpn
+            pre = pre + cg_decl_cn(at.Get(a, pid).type_str, tmp) + " = " + cg_expr_value(g, s, a, pid) + "; "
+            g.arg_ovr.Put(pid, tmp)
+        end
+        body := cg_concat_chain(g, s, a, n)
+        repeat upto + 1 in j:
+            g.arg_ovr.Remove(parts.Get(j))
+        end
+        parts.Free()
+        ret "({ " + pre + body + "; })"
+    end
     mut any_own := false
     repeat parts.Len() in i:
         if cg_part_owned(s, a, parts.Get(i)):
@@ -1540,6 +1594,9 @@ func cg_expr(g &: Cg, s &: sm.Sema, a &: at.Ast, n: int): str:
         end
         an := at.Get(a, nn.a)
         bn := at.Get(a, nn.b)
+        if cg_binary_needs_order(g, s, a, n):
+            ret cg_binary_ordered(g, s, a, n)
+        end
         if nn.a != 0 and str.Len(an.type_str) > 0:
             mut sname := ""
             ssym := cg_struct_of(s, an.type_str, sname)
@@ -1933,6 +1990,11 @@ func cg_expr(g &: Cg, s &: sm.Sema, a &: at.Ast, n: int): str:
             ec2 := cg_ctype(cg_slice_elem(an3.type_str, 96))
             se := cg_expr(g, s, a, nn.a)
             idx := cg_expr(g, s, a, nn.b)
+            sloc := cg_loc_lit(a, n)
+            if g.safe and str.Len(sloc) > 0:
+                ret "(*(" + ec2 + "*)salam_slice_at_loc(" + se + ", " + idx + ", (int64_t)sizeof(" +
+                    ec2 + "), " + sloc + "))"
+            end
             ret "(*(" + ec2 + "*)salam_slice_at(" + se + ", " + idx + ", (int64_t)sizeof(" + ec2 +
                 "), " + (g.safe ? 1 : 0) + "))"
         end

@@ -60,9 +60,8 @@ SRC
 cat >arm.salam <<'SRC'
 func main:
     n := "5".ToInt()
-    r := match n:
-        1: "one" end
-        2: "two" end
+    r := match n == 0:
+        true: "one" end
     end
     println r
 end

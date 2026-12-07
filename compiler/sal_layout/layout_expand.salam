@@ -482,7 +482,7 @@ func interpolate(a &: at.Ast, s: str, f &: LoFrame): str:
                 key := str.Substr(s, p + 1, close - (p + 1))
                 mut found := false
                 bound := frame_lookup(f, key, found)
-                if found:
+                if found and not str.StartsWith(node_text(a, bound), K_LO_REC_PARAM):
                     out += node_text(a, bound)
                     changed = true
                     p = close + 1
@@ -862,45 +862,6 @@ func report_private_component(ex &: LoExpand, a &: at.Ast, invocation: int, ci: 
     ex.errors++
 end
 
-func lo_report_self_use(ex &: LoExpand, a &: at.Ast, invocation: int, ci: int): bool:
-    mut chain := ""
-    each open in ex.open_comps:
-        if open == ci or chain.Len() > 0:
-            chain += ex.comp_name.Get(open) + " > "
-        end
-    end
-    if chain.Len() == 0:
-        ret false
-    end
-    ex.errors++
-    ex.dropped++
-    n := at.Get(a, invocation)
-    name := ex.comp_name.Get(ci)
-    where := ex.cur_file + ":" + co.U64Toa(n.begin_line as u64) + ":" + co.U64Toa(n.begin_col as u64)
-    each seen in g_lo_self_use:
-        if str.Equals(seen, where):
-            ret true
-        end
-    end
-    g_lo_self_use.Push(where)
-    lg.LogAtHelp(
-        ex.log,
-        lg.PH_DRIVER,
-        lg.LOG_ERROR,
-        ex.cur_file,
-        n.begin_line as int,
-        n.begin_col as int,
-        co.Format1(
-            i18.Tr(
-                "a component cannot use itself yet (%s); for a tree, draw a flat list with a depth on each row"
-            ),
-            co.ArgStr(chain + name)
-        ),
-        co.Format1(i18.Tr("E430: component '%s' includes itself"), co.ArgStr(name))
-    )
-    ret true
-end
-
 func expand_comp_body(
     ex &: LoExpand, a &: at.Ast, out &: Vector<int>, body: int, fr &: LoFrame, ci: int, depth: int
 ):
@@ -908,9 +869,7 @@ func expand_comp_body(
     saved_file := ex.cur_file
     ex.cur_prog = ex.comp_prog.Get(ci)
     ex.cur_file = ex.comp_file.Get(ci)
-    ex.open_comps.Push(ci)
     expand_items(ex, a, out, body, fr, ex.comp_dir.Get(ci), depth)
-    _open := ex.open_comps.Pop()
     ex.cur_prog = saved_prog
     ex.cur_file = saved_file
 end
@@ -1366,7 +1325,9 @@ func lo_row_key_put(a &: at.Ast, nid: int, attr: int):
         ret
     end
     n := at.Get(a, nid)
-    if n.kind == at.AST_IF:
+    if lo_is_rec(a, nid):
+        lo_rec_set_key(a, nid, at.Get(a, attr).a)
+    else n.kind == at.AST_IF:
         lo_row_key_put(a, n.b, attr)
         lo_row_key_put(a, n.c, attr)
     else n.kind == at.AST_BLOCK:
@@ -1424,8 +1385,17 @@ func expand_component(
     depth: int
 ):
     comp_name := ex.comp_name.Get(ci)
-    if lo_report_self_use(ex, a, invocation, ci):
-        ret
+    recursive := lo_rec_is_recursive(ex, a, ci)
+    if recursive:
+        if g_lo_native_scopes:
+            lo_rec_native(ex, a, invocation, ci)
+            ret
+        end
+        open := lo_rec_open(ex, ci)
+        if open >= 0:
+            lo_rec_call(ex, a, out, invocation, ci, open, caller)
+            ret
+        end
     end
     if depth > K_LO_MAX_DEPTH:
         lg.Log(
@@ -1829,7 +1799,7 @@ func expand_component(
             ex.errors++
         end
     end
-    if lo_state_marks() != state_marks:
+    if not recursive and lo_state_marks() != state_marks:
         lo_expand_copies(ex, a, at.Get(a, comp_def).a, fr, caller, dir, depth)
     end
     ev_mark := lo_bub_mark()
@@ -1871,6 +1841,10 @@ func expand_component(
         )
         ex.errors++
     end
+    mut rec := LoRecUse {}
+    if recursive:
+        rec = lo_rec_enter(ex, a, invocation, ci, fr)
+    end
     if not g_lo_native_scopes and not web:
         if li_has_storage(a, body):
             lg.Log(
@@ -1888,7 +1862,11 @@ func expand_component(
         end
         frame_derive(a, fr, body)
         expand_comp_body(ex, a, out, body, fr, ci, depth + 1)
-        lo_row_key_from(a, out, first_out, row_key)
+        if rec.on:
+            lo_rec_leave(ex, a, out, first_out, rec, row_key)
+        else:
+            lo_row_key_from(a, out, first_out, row_key)
+        end
         ret
     end
     mut hparams := Vector {} as Vector<str>
@@ -1896,7 +1874,8 @@ func expand_component(
         hparams = lo_handler_params(a, ex.comp_def.Get(ci), body)
     end
     defer hparams.Free()
-    if web and not li_has_storage(a, body) and hparams.Len() == 0 and not lo_has_hook(a, body):
+    if web and not rec.on and not li_has_storage(a, body) and hparams.Len() == 0 and
+        not lo_has_hook(a, body):
         wrap := not outlet and g_lo_outlet_depth == 0 and g_lo_each_depth == 0 and lo_needs_view(
             ex, a, body, ci
         )
@@ -2019,7 +1998,11 @@ func expand_component(
         g_lo_wi_mark.Set(wi, mark)
     end
     out.Push(mark)
-    lo_row_key_from(a, out, first_out, row_key)
+    if rec.on:
+        lo_rec_leave(ex, a, out, first_out, rec, row_key)
+    else:
+        lo_row_key_from(a, out, first_out, row_key)
+    end
 end
 
 func lo_adopt_state(a &: at.Ast, old: int, made: int):
@@ -2777,7 +2760,13 @@ func expand_item(
         ret
     end
     if item.kind == at.AST_IF:
+        if lo_is_rec(a, iid):
+            out.Push(iid)
+            ret
+        end
+        ex.cond_depth++
         out.Push(expand_if(ex, a, iid, fr, dir, depth))
+        ex.cond_depth--
         ret
     end
     if item.kind == at.AST_VAR_DECL:
@@ -2812,8 +2801,10 @@ func expand_item(
             fr.shadow.Push(at.Get(a, item.c).name)
         end
         g_lo_each_depth++
+        ex.cond_depth++
         dropped := ex.dropped
         cn.b = expand_container(ex, a, item.b, fr, dir, depth)
+        ex.cond_depth--
         g_lo_each_depth--
         if ex.dropped > dropped:
             cn.value_int = lo_lost_binds(a, item) as u64

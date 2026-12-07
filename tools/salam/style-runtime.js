@@ -508,7 +508,7 @@ function __stTrack(t) {
   return null;
 }
 function __stSpring(k, c, t) {
-  var w0, z, settle, tau, wd, r, r1, r2;
+  var w0, z, settle, tau, wd, r, r1, r2, slow;
   if (t >= 1) {
     return 1;
   }
@@ -517,23 +517,28 @@ function __stSpring(k, c, t) {
   }
   w0 = Math.sqrt(k);
   z = c / (2 * w0);
+  slow = z > 1 ? 1 / (z + Math.sqrt(z * z - 1)) : 1;
   if (z <= 0) {
     settle = (8 * Math.PI) / w0;
   } else if (z < 1) {
     settle = 6.907755278982137 / (z * w0);
   } else {
-    settle = 6.907755278982137 / (w0 * (z - Math.sqrt(z * z - 1)));
+    settle = 6.907755278982137 / (w0 * slow);
   }
   tau = t * settle;
   if (z < 1) {
     wd = w0 * Math.sqrt(1 - z * z);
-    return 1 - Math.exp(-(z * w0 * tau)) * (Math.cos(wd * tau) + ((z * w0) / wd) * Math.sin(wd * tau));
+    return (
+      1 -
+      Math.exp(-(z * w0 * tau)) *
+        (Math.cos(wd * tau) + ((z * w0) / wd) * Math.sin(wd * tau))
+    );
   }
   if (z === 1) {
     return 1 - Math.exp(-(w0 * tau)) * (1 + w0 * tau);
   }
   r = Math.sqrt(z * z - 1);
-  r1 = -(w0 * (z - r));
+  r1 = -(w0 * slow);
   r2 = -(w0 * (z + r));
   return 1 + (r2 * Math.exp(r1 * tau) - r1 * Math.exp(r2 * tau)) / (r1 - r2);
 }

@@ -343,7 +343,7 @@ func lo_std_call(
 ): int:
     unit := sm.StyleFunctionUnit(name)
     if str.Len(unit) > 0 and at.ChildCount(a, nid) == 1:
-        amount := lo_std_text(lw, a, at.Child(a, nid, 0), from, lengths)
+        amount := lo_std_text(lw, a, at.Child(a, nid, 0), from, false)
         ret lo_cat(a, lo_cat(a, mk_str(a, "", from), amount, from), mk_str(a, unit, from), from)
     end
     quote := sm.StyleIsImageFunction(name)
@@ -361,36 +361,86 @@ func lo_takes_lengths(prop: int): bool:
     ret (style.Info(prop).items & ((1 << style.ITEM_LEN) | (1 << style.ITEM_TRACK))) != 0
 end
 
-func lo_has_unit(a &: at.Ast, nid: int): bool:
+func lo_length_unit(unit: str): bool:
+    ret str.Len(unit) > 0 and not str.Equals(unit, "ms") and not str.Equals(unit, "s") and
+        not str.Equals(unit, "deg") and not str.Equals(unit, "turn") and
+        not str.Equals(unit, "rad") and not str.Equals(unit, "grad")
+end
+
+func lo_call_unit(lw &: LoLower, a &: at.Ast, nid: int): str:
+    name := lo_style_function(lw, a, nid)
+    if str.Len(name) == 0 or at.ChildCount(a, nid) != 1:
+        ret ""
+    end
+    ret sm.StyleFunctionUnit(name)
+end
+
+func lo_has_unit(lw &: LoLower, a &: at.Ast, nid: int): bool:
     if nid == 0:
         ret false
     end
     n := at.Get(a, nid)
     if n.kind == at.AST_LITERAL and (n.op == tok.TK_INT or n.op == tok.TK_FLOAT):
-        unit := sm.LayoutNumUnit(n.name)
-        ret str.Len(unit) > 0 and not str.Equals(unit, "ms") and not str.Equals(unit, "s") and
-            not str.Equals(unit, "deg") and not str.Equals(unit, "turn") and
-            not str.Equals(unit, "rad") and not str.Equals(unit, "grad")
+        ret lo_length_unit(sm.LayoutNumUnit(n.name))
+    end
+    if n.kind == at.AST_CALL:
+        ret lo_length_unit(lo_call_unit(lw, a, nid))
     end
     if n.kind == at.AST_UNARY:
-        ret lo_has_unit(a, n.a)
+        ret lo_has_unit(lw, a, n.a)
     end
     if n.kind == at.AST_BINARY and (n.op == tok.TK_PLUS or n.op == tok.TK_MINUS or
         n.op == tok.TK_STAR or n.op == tok.TK_SLASH):
-        ret lo_has_unit(a, n.a) or lo_has_unit(a, n.b)
+        ret lo_has_unit(lw, a, n.a) or lo_has_unit(lw, a, n.b)
     end
     ret false
 end
 
+func lo_one_unit(lw &: LoLower, a &: at.Ast, nid: int): str:
+    n := at.Get(a, nid)
+    if n.kind == at.AST_LITERAL and str.Len(sm.LayoutNumUnit(n.name)) > 0:
+        ret sm.LayoutNumUnit(n.name)
+    end
+    if n.kind == at.AST_CALL and lo_has_unit(lw, a, nid):
+        ret ""
+    end
+    if n.kind == at.AST_UNARY:
+        ret lo_one_unit(lw, a, n.a)
+    end
+    if n.kind != at.AST_BINARY or not lo_has_unit(lw, a, nid):
+        ret "px"
+    end
+    if n.op == tok.TK_PLUS or n.op == tok.TK_MINUS:
+        left := lo_one_unit(lw, a, n.a)
+        ret str.Equals(left, lo_one_unit(lw, a, n.b)) ? left : ""
+    end
+    if lo_has_unit(lw, a, n.a) and lo_has_unit(lw, a, n.b):
+        ret ""
+    end
+    ret lo_one_unit(lw, a, lo_has_unit(lw, a, n.a) ? n.a : n.b)
+end
+
 func lo_unit_term(
-    a &: at.Ast, nid: int, minus: bool, scale &: Vector<int>, out: int, from: int
+    lw &: LoLower,
+    a &: at.Ast,
+    nid: int,
+    known: str,
+    minus: bool,
+    scale &: Vector<int>,
+    out: int,
+    from: int
 ): int:
     n := at.Get(a, nid)
-    mut unit := "px"
-    if n.kind == at.AST_LITERAL and str.Len(sm.LayoutNumUnit(n.name)) > 0:
-        unit = sm.LayoutNumUnit(n.name)
-    end
     mut value := nid
+    mut unit := known
+    called := n.kind == at.AST_CALL ? lo_call_unit(lw, a, nid) : ""
+    if str.Len(called) > 0:
+        value = at.Child(a, nid, 0)
+        unit = called
+    else str.Len(unit) == 0:
+        literal := n.kind == at.AST_LITERAL ? sm.LayoutNumUnit(n.name) : ""
+        unit = str.Len(literal) > 0 ? literal : "px"
+    end
     repeat scale.Len() in i:
         by_node := at.Get(a, scale.Get(scale.Len() - 1 - i))
         t := at.NewNode(a, at.AST_BINARY)
@@ -398,7 +448,7 @@ func lo_unit_term(
         mut tm := at.Get(a, t)
         tm.op = by_node.op
         tm.a = value
-        tm.b = lo_has_unit(a, by_node.a) ? by_node.b : by_node.a
+        tm.b = lo_has_unit(lw, a, by_node.a) ? by_node.b : by_node.a
         at.Put(a, t, tm)
         value = t
     end
@@ -414,26 +464,30 @@ func lo_unit_term(
 end
 
 func lo_unit_sum(
-    a &: at.Ast, nid: int, minus: bool, scale &: Vector<int>, out: int, from: int
+    lw &: LoLower, a &: at.Ast, nid: int, minus: bool, scale &: Vector<int>, out: int, from: int
 ): int:
     n := at.Get(a, nid)
-    if n.kind == at.AST_UNARY and n.op == tok.TK_MINUS and lo_has_unit(a, n.a):
-        ret lo_unit_sum(a, n.a, not minus, scale, out, from)
+    if n.kind == at.AST_UNARY and n.op == tok.TK_MINUS and lo_has_unit(lw, a, n.a):
+        ret lo_unit_sum(lw, a, n.a, not minus, scale, out, from)
     end
     if n.kind == at.AST_BINARY and (n.op == tok.TK_PLUS or n.op == tok.TK_MINUS):
-        left := lo_unit_sum(a, n.a, minus, scale, out, from)
-        ret lo_unit_sum(a, n.b, minus != (n.op == tok.TK_MINUS), scale, left, from)
+        left := lo_unit_sum(lw, a, n.a, minus, scale, out, from)
+        ret lo_unit_sum(lw, a, n.b, minus != (n.op == tok.TK_MINUS), scale, left, from)
     end
     if n.kind == at.AST_BINARY and (n.op == tok.TK_STAR or n.op == tok.TK_SLASH) and
-        lo_has_unit(a, nid):
+        lo_has_unit(lw, a, nid):
+        whole := lo_one_unit(lw, a, nid)
+        if str.Len(whole) > 0:
+            ret lo_unit_term(lw, a, nid, whole, minus, scale, out, from)
+        end
         scale.Push(nid)
         inner := lo_unit_sum(
-            a, lo_has_unit(a, n.a) ? n.a : n.b, minus, scale, out, from
+            lw, a, lo_has_unit(lw, a, n.a) ? n.a : n.b, minus, scale, out, from
         )
         _done := scale.Pop()
         ret inner
     end
-    ret lo_unit_term(a, nid, minus, scale, out, from)
+    ret lo_unit_term(lw, a, nid, "", minus, scale, out, from)
 end
 
 func lo_std_text(lw &: LoLower, a &: at.Ast, nid: int, from: int, lengths: bool): int:
@@ -452,10 +506,10 @@ func lo_std_text(lw &: LoLower, a &: at.Ast, nid: int, from: int, lengths: bool)
     if str.Len(fname) > 0:
         ret lo_std_call(lw, a, nid, fname, from, lengths)
     end
-    if lengths and n.kind == at.AST_BINARY and lo_has_unit(a, nid):
+    if lengths and n.kind == at.AST_BINARY and lo_has_unit(lw, a, nid):
         mut scale := Vector {} as Vector<int>
         defer scale.Free()
-        ret lo_unit_sum(a, nid, false, scale, 0, from)
+        ret lo_unit_sum(lw, a, nid, false, scale, 0, from)
     end
     if n.kind != at.AST_TUPLE and n.kind != at.AST_ARRAY_LIT and lo_list_runtime(lw, a, nid) != 0:
         ret nid

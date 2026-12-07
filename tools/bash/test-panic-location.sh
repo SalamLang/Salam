@@ -1,6 +1,6 @@
 #!/bin/sh
 # Tests that a runtime panic in a development build names the source file and
-# line (index out of bounds, divide by zero, empty pop) on the C,
+# line (index out of bounds, divide by zero, empty pop, no match arm) on the C,
 # native and LLVM backends, and that a release build keeps its short message.
 
 set -u
@@ -57,8 +57,18 @@ func main:
 end
 SRC
 
+cat >arm.salam <<'SRC'
+func main:
+    n := "5".ToInt()
+    r := match n == 0:
+        true: "one" end
+    end
+    println r
+end
+SRC
+
 if [ "$lang" = fa ]; then
-    for p in idx vec div pop; do
+    for p in idx vec div pop arm; do
         "$salam" translate fa "$p.salam" --rewrite >/dev/null 2>&1
     done
 fi
@@ -76,7 +86,7 @@ for line in p.stderr.decode("utf-8", "replace").splitlines():
 PY
 
 for backend in c native llvm; do
-    for prog in idx vec div pop; do
+    for prog in idx vec div pop arm; do
         echo "== $backend $prog"
         if ! "$salam" build "$prog.salam" --backend="$backend" --output="$prog-$backend" --log-level=error >build.txt 2>&1; then
             cat build.txt

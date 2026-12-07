@@ -24,6 +24,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Changed
 
+- Smaller JavaScript (#4796): a struct is copied by one generated function per struct instead of an inline function at every use, and consecutive state updates are one call. On the 40 example apps this is 6.5% smaller, 2.5% gzipped.
 - A minified web build now leaves out the CSS and JavaScript a page cannot use: element rules for tags that never appear, design variants and sizes that are never set, unread design tokens, and the parts of the page runtime nothing calls (keyed list code is dropped when there is no keyed list). A counter page with the shadcn design goes from 56 KB to 26 KB (15.4 KB to 8.3 KB gzipped). A page that can create markup the compiler cannot see (raw DOM or JavaScript calls, a `script` element, lazy parts, server rendering) keeps all of its element CSS. `--no-minify` keeps everything.
 - Lambda parameters may be typed and untyped in one list, `(a, b: int)`, when the callee fixes the untyped ones. An untyped lambda also takes its parameter types from a struct literal field, an assignment to a `func`-typed variable or field, and the `ret` of a function that returns a `func` type.
 - Named arguments work for calls through an interface value, pick the overload that accepts the given names, and may skip a parameter whose default is a constant expression of literals (`2 * 3`).

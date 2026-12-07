@@ -835,6 +835,40 @@ func su_fresh_expr(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, e
     ret false
 end
 
+func su_in_scope(a &: at.Ast, pm &: HashMap<int, int>, decl: int, r: int): bool:
+    blk := su_parent(pm, decl)
+    if blk == 0 or at.KindOf(a, blk) != at.AST_BLOCK:
+        ret false
+    end
+    mut cur := r
+    until cur != 0 and su_parent(pm, cur) != blk:
+        cur = su_parent(pm, cur)
+    end
+    mut seen := false
+    repeat at.ChildCount(a, blk) in i:
+        st := at.Child(a, blk, i)
+        if st == cur:
+            ret seen
+        end
+        if st == decl:
+            seen = true
+        end
+    end
+    ret false
+end
+
+func su_ok_payload(a &: at.Ast, pm &: HashMap<int, int>, r: int): bool:
+    mut cur := r
+    until cur != 0 and at.KindOf(a, cur) != at.AST_RETURN:
+        cur = su_parent(pm, cur)
+    end
+    if cur == 0:
+        ret false
+    end
+    rn := at.At(a, cur)
+    ret rn.synthetic and not rn.is_throws and su_ret_payload(a, rn.a) == r
+end
+
 func su_local_fresh(
     s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, name: str, depth: int
 ): bool:
@@ -844,11 +878,13 @@ func su_local_fresh(
     mut decls := Vector {} as Vector<int>
     su_collect_kind(a, body, at.AST_VAR_DECL, decls)
     mut found := 0
+    mut decl := 0
     mut init := 0
     repeat decls.Len() in i:
         if str.Equals(at.At(a, decls.Get(i)).name, name):
             found++
-            init = at.At(a, decls.Get(i)).a
+            decl = decls.Get(i)
+            init = at.At(a, decl).a
         end
     end
     decls.Free()
@@ -860,7 +896,7 @@ func su_local_fresh(
     mut ok := true
     repeat refs.Len() in j:
         r := refs.Get(j)
-        if su_in_lambda(a, pm, r):
+        if su_in_lambda(a, pm, r) or not su_in_scope(a, pm, decl, r):
             ok = false
             break
         end
@@ -870,6 +906,9 @@ func su_local_fresh(
         end
         up := su_parent(pm, r)
         if up != 0 and at.KindOf(a, up) == at.AST_CALL and srv_note_arg(a, up) == r:
+            c = SU_RET
+        end
+        if c == SU_KEEP and su_ok_payload(a, pm, r):
             c = SU_RET
         end
         if c == SU_READ or c == SU_RET:
@@ -987,6 +1026,9 @@ func su_throw_facts(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, 
             continue
         end
         v := su_ret_payload(a, at.At(a, r).a)
+        if v == 0 and su_in_value_match(a, pm, r):
+            continue
+        end
         if v == 0 or not str.Equals(at.At(a, v).type_str, "str") or not su_fresh_expr(
             s, a, pm, body, v, 0
         ):

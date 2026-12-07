@@ -102,9 +102,9 @@ the secret value, and if it does, whether that is acceptable and documented.
 
 Source that looks constant time can stop being so after compilation. For each
 backend that ships (native, LLVM and C), compile the primitives and inspect or
-measure them (see below). Note that `--release` assumes signed arithmetic does
-not overflow on LLVM and that `pure` functions can be merged; neither changes
-secrets handling by itself, but both are checked where a primitive uses them.
+measure them (see below). Note that `--release` removes the signed overflow
+checks and that `pure` functions can be merged; neither changes secrets handling
+by itself, but both are checked where a primitive uses them.
 
 ## Tools
 

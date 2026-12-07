@@ -69,16 +69,16 @@ Going past either end of a type is called overflow. What happens next depends on
 
 `runtime error: signed integer overflow in addition at views.salam:2`
 
-A build with `--release` leaves the check out, and the number wraps around to the other end and carries on without a word. `--no-overflow-trap` removes only this check from a development build.
+A build with `--release` leaves the check out, and the number wraps around to the other end and carries on without a word. `--no-overflow-trap` removes only this check from a development build. Do not build a program on that wrapping: treat signed overflow as a mistake, and when you want a number to wrap, use an unsigned type or the [wrapping functions](#overflow-checked).
 
-| Operation                                              | Development build      | `--release` build                                     |
-| ------------------------------------------------------ | ---------------------- | ----------------------------------------------------- |
-| `+`, `-`, `*` and `-x` on `i8` to `i64`, `int`, `size` | stops with an error    | wraps around                                          |
-| the smallest value of those types `/ -1` or `% -1`     | stops with an error    | `/` gives the smallest value again, `%` gives 0       |
-| `+`, `-`, `*` on unsigned types                        | wraps around           | wraps around                                          |
-| any overflow on `i128`                                 | wraps around, no check | wraps around                                          |
-| whole number `/` or `%` by zero                        | stops with an error    | not checked: it may crash or give a meaningless value |
-| decimal `/ 0.0`                                        | `inf`, `-inf` or `nan` | `inf`, `-inf` or `nan`                                |
+| Operation                                              | Development build      | `--release` build                                                                                                                      |
+| ------------------------------------------------------ | ---------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| `+`, `-`, `*` and `-x` on `i8` to `i64`, `int`, `size` | stops with an error    | wraps around                                                                                                                           |
+| the smallest value of those types `/ -1` or `% -1`     | stops with an error    | `/` gives the smallest value again, `%` gives 0                                                                                        |
+| `+`, `-`, `*` on unsigned types                        | wraps around           | wraps around                                                                                                                           |
+| any overflow on `i128`                                 | wraps around, no check | wraps around                                                                                                                           |
+| whole number `/` or `%` by zero                        | stops with an error    | no promise up to 64 bits: depending on the target it stops, crashes or gives a meaningless value; `i128` and `u128` stop with an error |
+| decimal `/ 0.0`                                        | `inf`, `-inf` or `nan` | `inf`, `-inf` or `nan`                                                                                                                 |
 
 Arithmetic is done in the type of its operands, so two `i8` values of 100 do not add up to 200: the sum is an `i8` too, and it overflows. `+=` and `++` follow the same rules.
 

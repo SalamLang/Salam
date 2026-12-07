@@ -1,0 +1,610 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package layout
+
+import str
+
+include co "../sal_core.salam"
+include lg "../logger.salam"
+include at "../ast.salam"
+include i18 "../i18n.salam"
+include lp "../langpack.salam"
+
+const K_LO_REC := "__salam_rec"
+const K_LO_REC_PARAM := "__salam_p"
+const K_LO_REC_FUNC := "__salam_rec_"
+const K_LO_REC_DEPTH := "128"
+const K_LO_REC_USES := "20000"
+
+mut g_lo_rec_comp := Vector {} as Vector<int>
+mut g_lo_rec_name := Vector {} as Vector<str>
+mut g_lo_rec_seen := Vector {} as Vector<str>
+mut g_lo_rec_web := false
+mut g_lo_rec_serial := 0
+
+struct LoRecUse:
+    pub on: bool = false
+    pub node: int = 0
+    pub region: bool = false
+    pub broken: bool = false
+end
+
+func lo_is_rec(a &: at.Ast, nid: int): bool:
+    n := at.Get(a, nid)
+    ret n.kind == at.AST_IF and n.synthetic and str.Equals(n.name, K_LO_REC)
+end
+
+func lo_rec_uses(ex &: LoExpand, a &: at.Ast, nid: int, prog: int, out &: Vector<int>):
+    if nid == 0:
+        ret
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_LAYOUT_ATTR or n.kind == at.AST_LAMBDA:
+        ret
+    end
+    if n.kind == at.AST_LAYOUT_ELEMENT and not is_slot_placeholder_name(n.name):
+        ci := find_comp_from(ex, n.name, prog)
+        if ci >= 0:
+            out.Push(ci)
+        end
+    end
+    lo_rec_uses(ex, a, n.b, prog, out)
+    lo_rec_uses(ex, a, n.c, prog, out)
+    each c in n.list:
+        lo_rec_uses(ex, a, c, prog, out)
+    end
+end
+
+func lo_rec_cycle(ex &: LoExpand, a &: at.Ast, ci: int): bool:
+    mut todo := Vector {} as Vector<int>
+    defer todo.Free()
+    mut seen := Vector {} as Vector<int>
+    defer seen.Free()
+    lo_rec_uses(ex, a, at.Get(a, ex.comp_def.Get(ci)).a, ex.comp_prog.Get(ci), todo)
+    until todo.Len() > 0:
+        next := todo.Pop()
+        if next == ci:
+            ret true
+        end
+        mut known := false
+        each s in seen:
+            if s == next:
+                known = true
+            end
+        end
+        if not known:
+            seen.Push(next)
+            lo_rec_uses(ex, a, at.Get(a, ex.comp_def.Get(next)).a, ex.comp_prog.Get(next), todo)
+        end
+    end
+    ret false
+end
+
+func lo_rec_is_recursive(ex &: LoExpand, a &: at.Ast, ci: int): bool:
+    until ex.rec_memo.Len() <= ci:
+        ex.rec_memo.Push(0)
+    end
+    if ex.rec_memo.Get(ci) == 0:
+        ex.rec_memo[ci] = lo_rec_cycle(ex, a, ci) ? 2 : 1
+    end
+    ret ex.rec_memo.Get(ci) == 2
+end
+
+func lo_rec_open(ex &: LoExpand, ci: int): int:
+    mut i := ex.rec_ci.Len() - 1
+    until i >= 0:
+        if ex.rec_ci.Get(i) == ci:
+            ret i
+        end
+        i--
+    end
+    ret -1
+end
+
+func lo_rec_report(ex &: LoExpand, a &: at.Ast, nid: int, tip: str, title: str):
+    ex.errors++
+    n := at.Get(a, nid)
+    where := ex.cur_file + ":" + co.U64Toa(n.begin_line as u64) + ":" + co.U64Toa(
+        n.begin_col as u64
+    ) + ":" + title
+    each seen in g_lo_rec_seen:
+        if str.Equals(seen, where):
+            ret
+        end
+    end
+    g_lo_rec_seen.Push(where)
+    lg.LogAtHelp(
+        ex.log,
+        lg.PH_DRIVER,
+        lg.LOG_ERROR,
+        ex.cur_file,
+        n.begin_line as int,
+        n.begin_col as int,
+        tip,
+        title
+    )
+end
+
+func lo_rec_native(ex &: LoExpand, a &: at.Ast, invocation: int, ci: int):
+    ex.dropped++
+    lo_rec_report(
+        ex,
+        a,
+        invocation,
+        i18.Tr(
+            "build it with --platform=web, or draw a flat list with a depth on each row"
+        ),
+        co.Format1(
+            i18.Tr("E455: component '%s' uses itself, which native windows do not support yet"),
+            co.ArgStr(ex.comp_name.Get(ci))
+        )
+    )
+end
+
+func lo_rec_carry(ex &: LoExpand, a &: at.Ast, invocation: int, ci: int, what: str):
+    lo_rec_report(
+        ex,
+        a,
+        invocation,
+        i18.Tr(
+            "pass plain values as typed parameters, and pass a callback on unchanged, as in 'pick = pick'"
+        ),
+        co.Format2(
+            i18.Tr("E457: component '%s' uses itself, so it cannot take '%s' here"),
+            co.ArgStr(ex.comp_name.Get(ci)),
+            co.ArgStr(what)
+        )
+    )
+end
+
+func lo_rec_params(a &: at.Ast, comp_def: int): Vector<int>:
+    mut out := Vector {} as Vector<int>
+    repeat at.ChildCount(a, comp_def) in i:
+        pid := at.Child(a, comp_def, i)
+        p := at.Get(a, pid)
+        if p.kind == at.AST_PARAM and not is_content_word(p.name) and
+            not lo_is_func_type(a, p.ty):
+            out.Push(pid)
+        end
+    end
+    ret out
+end
+
+func lo_rec_param_name(t: int, i: int): str:
+    ret K_LO_REC_PARAM + co.U64Toa(t as u64) + "_" + co.U64Toa(i as u64)
+end
+
+func lo_rec_node(a &: at.Ast, from: int, t: int, is_def: bool, args: Vector<int>): int:
+    nid := at.NewNode(a, at.AST_IF)
+    copy_span(a, nid, from)
+    mark := mk_marker(a, lo_mark(is_def ? "recin" : "rec", nid), from)
+    mut n := at.Get(a, nid)
+    n.name = K_LO_REC
+    n.synthetic = true
+    n.value_bool = is_def
+    n.value_int = t as u64
+    n.a = mark
+    mut old := n.list
+    n.list = args
+    at.Put(a, nid, n)
+    old.Free()
+    ret nid
+end
+
+func lo_rec_set_key(a &: at.Ast, nid: int, value: int):
+    mut n := at.Get(a, nid)
+    n.d = value
+    at.Put(a, nid, n)
+end
+
+func lo_rec_call(
+    ex &: LoExpand,
+    a &: at.Ast,
+    out &: Vector<int>,
+    invocation: int,
+    ci: int,
+    open: int,
+    caller &: LoFrame
+):
+    comp_def := ex.comp_def.Get(ci)
+    comp_name := ex.comp_name.Get(ci)
+    t := ex.rec_t.Get(open)
+    if ex.cond_depth <= ex.rec_cond.Get(open):
+        lo_rec_report(
+            ex,
+            a,
+            invocation,
+            i18.Tr(
+                "put the use inside an 'if' or an 'each' over the data, so the data decides where it stops"
+            ),
+            co.Format1(
+                i18.Tr("E458: component '%s' uses itself with nothing to stop it"),
+                co.ArgStr(comp_name)
+            )
+        )
+        ex.dropped++
+        ret
+    end
+    params := lo_rec_params(a, comp_def)
+    defer params.Free()
+    mut args := Vector {} as Vector<int>
+    repeat params.Len():
+        args.Push(0)
+    end
+    mut key := 0
+    mut passed := Vector {} as Vector<str>
+    defer passed.Free()
+    repeat at.ChildCount(a, invocation) in i2:
+        aid := at.Child(a, invocation, i2)
+        an := at.Get(a, aid)
+        if an.kind != at.AST_LAYOUT_ATTR:
+            lo_rec_carry(ex, a, invocation, ci, "content")
+            continue
+        end
+        if lo_bub_is_handler(an.name) or is_content_word(an.name):
+            lo_rec_carry(ex, a, aid, ci, an.name)
+            continue
+        end
+        each seen in passed:
+            if str.Equals(seen, an.name):
+                lg.Log(
+                    ex.log,
+                    lg.PH_DRIVER,
+                    lg.LOG_ERROR,
+                    co.Format2(
+                        i18.Tr("component '%s' parameter '%s' is provided more than once"),
+                        co.ArgStr(comp_name),
+                        co.ArgStr(an.name)
+                    )
+                )
+                ex.errors++
+            end
+        end
+        passed.Push(an.name)
+        row := an.value_bool and lo_row_key_name(an.name)
+        if row:
+            key = subst_value(a, an.a, caller)
+        end
+        if not comp_has_param(a, comp_def, an.name):
+            if not row:
+                lg.Log(
+                    ex.log,
+                    lg.PH_DRIVER,
+                    lg.LOG_ERROR,
+                    co.Format2(
+                        i18.Tr("component '%s' has no parameter '%s'"),
+                        co.ArgStr(comp_name),
+                        co.ArgStr(an.name)
+                    )
+                )
+                ex.errors++
+            end
+            continue
+        end
+        if lo_is_func_type(a, comp_param_type(a, comp_def, an.name)):
+            v := at.Get(a, an.a)
+            mut found := false
+            mut bound := 0
+            if v.kind == at.AST_IDENTIFIER and str.Equals(v.name, an.name):
+                bound = frame_lookup(caller, v.name, found)
+            end
+            if not found or bound != lo_rec_callback(ex, open, an.name):
+                lo_rec_carry(ex, a, aid, ci, an.name)
+            end
+            continue
+        end
+        sub := lo_bub_value(ex, a, subst_value(a, an.a, caller))
+        check_component_arg_type(ex, a, comp_def, comp_name, an.name, sub)
+        repeat params.Len() in pi:
+            if str.Equals(at.Get(a, params.Get(pi)).name, an.name):
+                args[pi] = sub
+            end
+        end
+    end
+    each fname in ex.rec_fn_name:
+        if comp_has_param(a, comp_def, fname) and lo_rec_callback(ex, open, fname) != 0 and
+            not lo_str_in(passed, fname):
+            lo_rec_carry(ex, a, invocation, ci, fname)
+        end
+    end
+    repeat params.Len() in mi:
+        if args.Get(mi) != 0:
+            continue
+        end
+        p := at.Get(a, params.Get(mi))
+        if p.a == 0:
+            lg.Log(
+                ex.log,
+                lg.PH_DRIVER,
+                lg.LOG_ERROR,
+                co.Format2(
+                    i18.Tr("component '%s' is missing required parameter '%s'"),
+                    co.ArgStr(comp_name),
+                    co.ArgStr(p.name)
+                )
+            )
+            ex.errors++
+            args[mi] = mk_str(a, "", invocation)
+        else:
+            args[mi] = at.Clone(a, p.a)
+        end
+    end
+    made := lo_rec_node(a, invocation, t, false, args)
+    lo_rec_set_key(a, made, key)
+    out.Push(made)
+end
+
+func lo_rec_callback(ex &: LoExpand, open: int, name: str): int:
+    repeat ex.rec_fn_name.Len() in i:
+        if ex.rec_fn_open.Get(i) == open and str.Equals(ex.rec_fn_name.Get(i), name):
+            ret ex.rec_fn_value.Get(i)
+        end
+    end
+    ret 0
+end
+
+func lo_rec_enter(
+    ex &: LoExpand, a &: at.Ast, invocation: int, ci: int, fr &: LoFrame
+): LoRecUse:
+    comp_def := ex.comp_def.Get(ci)
+    comp_name := ex.comp_name.Get(ci)
+    t := g_lo_rec_comp.Len()
+    g_lo_rec_comp.Push(comp_def)
+    g_lo_rec_name.Push(comp_name)
+    if frame_has_any_content(fr):
+        lo_rec_carry(ex, a, invocation, ci, "content")
+    end
+    open := ex.rec_ci.Len()
+    repeat at.ChildCount(a, comp_def) in i:
+        p := at.Get(a, at.Child(a, comp_def, i))
+        if p.kind == at.AST_PARAM and lo_is_func_type(a, p.ty):
+            mut found := false
+            ex.rec_fn_open.Push(open)
+            ex.rec_fn_name.Push(p.name)
+            ex.rec_fn_value.Push(frame_lookup(fr, p.name, found))
+        end
+    end
+    params := lo_rec_params(a, comp_def)
+    defer params.Free()
+    mut args := Vector {} as Vector<int>
+    mut broken := false
+    repeat params.Len() in pi:
+        pid := params.Get(pi)
+        p2 := at.Get(a, pid)
+        if p2.ty == 0:
+            broken = true
+            lo_rec_report(
+                ex,
+                a,
+                pid,
+                i18.Tr("write its type, as in 'node: Node'"),
+                co.Format2(
+                    i18.Tr(
+                        "E456: component '%s' uses itself, so parameter '%s' needs a type"
+                    ),
+                    co.ArgStr(comp_name),
+                    co.ArgStr(p2.name)
+                )
+            )
+        end
+        mut found2 := false
+        mut value := frame_lookup(fr, p2.name, found2)
+        if value == 0:
+            value = mk_str(a, "", invocation)
+        end
+        args.Push(value)
+        frame_set(fr, p2.name, lo_ident(a, lo_rec_param_name(t, pi), pid))
+    end
+    web := g_lo_web_state and not g_lo_native_scopes
+    use := LoRecUse {
+        on = true,
+        node = lo_rec_node(a, invocation, t, true, args),
+        region = web and g_lo_each_depth == 0,
+        broken = broken
+    }
+    ex.rec_ci.Push(ci)
+    ex.rec_t.Push(t)
+    ex.rec_cond.Push(ex.cond_depth)
+    g_lo_each_depth++
+    if web:
+        g_lo_rec_web = true
+    end
+    ret use
+end
+
+func lo_rec_leave(
+    ex &: LoExpand, a &: at.Ast, out &: Vector<int>, first: int, use: LoRecUse, row_key: int
+):
+    g_lo_each_depth--
+    open := ex.rec_ci.Len() - 1
+    _c := ex.rec_ci.Pop()
+    _t := ex.rec_t.Pop()
+    _d := ex.rec_cond.Pop()
+    until ex.rec_fn_open.Len() > 0 and ex.rec_fn_open.Get(ex.rec_fn_open.Len() - 1) == open:
+        _fo := ex.rec_fn_open.Pop()
+        _fn := ex.rec_fn_name.Pop()
+        _fv := ex.rec_fn_value.Pop()
+    end
+    blk := at.NewNode(a, at.AST_BLOCK)
+    copy_span(a, blk, use.node)
+    repeat out.Len() - first in i:
+        at.AddChild(a, blk, out.Get(first + i))
+    end
+    until out.Len() > first:
+        _o := out.Pop()
+    end
+    if use.broken:
+        ex.dropped++
+        ret
+    end
+    mut n := at.Get(a, use.node)
+    n.b = blk
+    at.Put(a, use.node, n)
+    if row_key != 0:
+        lo_rec_set_key(a, use.node, at.Get(a, row_key).a)
+    end
+    out.Push(use.region ? ws_region(a, use.node) : use.node)
+end
+
+func lo_rec_made(list: Vector<int>, t: int): bool:
+    repeat list.Len() in i:
+        if list.Get(i) == t:
+            ret true
+        end
+    end
+    ret false
+end
+
+func lo_rec_push_shadow(lw &: LoLower, a &: at.Ast, nid: int): int:
+    t := at.Get(a, nid).value_int as int
+    params := lo_rec_params(a, g_lo_rec_comp.Get(t))
+    defer params.Free()
+    repeat params.Len() in i:
+        lw.shadow.Push(lo_rec_param_name(t, i))
+    end
+    ret params.Len()
+end
+
+func lo_rec_signature(a &: at.Ast, t: int, int_type: str): str:
+    params := lo_rec_params(a, g_lo_rec_comp.Get(t))
+    defer params.Free()
+    mut s := ""
+    repeat params.Len() in i:
+        s += lo_rec_param_name(t, i) + ": " + int_type + ", "
+    end
+    ret s
+end
+
+func lo_rec_func_name(t: int): str:
+    ret K_LO_REC_FUNC + co.U64Toa(t as u64)
+end
+
+func lo_rec_func_index(name: str): int:
+    if not str.StartsWith(name, K_LO_REC_FUNC):
+        ret -1
+    end
+    n := K_LO_REC_FUNC.Len()
+    ret str.Substr(name, n, str.Len(name) - n).ToInt()
+end
+
+func lo_rec_fix_params(a &: at.Ast, fid: int):
+    t := lo_rec_func_index(at.Get(a, fid).name)
+    if t < 0 or t >= g_lo_rec_comp.Len():
+        ret
+    end
+    params := lo_rec_params(a, g_lo_rec_comp.Get(t))
+    defer params.Free()
+    repeat params.Len() in i:
+        ty := at.Get(a, params.Get(i)).ty
+        if ty != 0 and i < at.ChildCount(a, fid):
+            pid := at.Child(a, fid, i)
+            mut p := at.Get(a, pid)
+            p.ty = at.Clone(a, ty)
+            at.Put(a, pid, p)
+        end
+    end
+end
+
+func lo_rec_guard(t: int, report: str): str:
+    message := co.Format1(
+        i18.Tr(
+            "component '%s' stopped: it nested too deeply or was used too many times; check the data for a cycle"
+        ),
+        co.ArgStr(g_lo_rec_name.Get(t))
+    )
+    mut s := "if __salam_left <= 0 or __salam_depth > " + K_LO_REC_DEPTH + ":\n"
+    s += "if __salam_left >= 0:\n"
+    s += report + "(" + ln_quote(message) + ")\n"
+    s += "__salam_left = -1\n"
+    s += "end\n"
+    s += "ret \"\"\n"
+    s += "end\n"
+    s += "__salam_left--\n"
+    ret s
+end
+
+func lo_rec_static_call(lw &: LoLower, a &: at.Ast, node: int, nested: bool): str:
+    n := at.Get(a, node)
+    mut args := ""
+    each value in n.list:
+        args += ws_slot(lw, at.Clone(a, value)) + ", "
+    end
+    mut s := ""
+    mut depth := "__salam_depth + 1"
+    mut left := "__salam_left"
+    if not nested:
+        g_lo_rec_serial++
+        left = "__salam_left_" + co.U64Toa(g_lo_rec_serial as u64)
+        depth = "1"
+        s = "mut " + left + " := " + K_LO_REC_USES + "\n"
+    end
+    mut call := lo_rec_func_name(n.value_int as int) + "(" + args + depth + ", " + left + ")"
+    if n.d != 0:
+        call = lw.web + ".PageKeyed(" + call + ", \"\" + " + ws_slot(lw, at.Clone(a, n.d)) + ")"
+    end
+    ret s + lo_web_call(lw, "PageStatic", call)
+end
+
+func lo_rec_finish_static(
+    lw &: LoLower,
+    a &: at.Ast,
+    fid: int,
+    chunks: Vector<str>,
+    lb: int,
+    base: int,
+    pack: lp.Langpack
+):
+    body := lo_splice(lw, a, at.Get(a, fid).a, chunks, lb)
+    lo_span_tree(a, fid, lb, base)
+    lo_fix_glue_spans(lw, a, body, base)
+    mut fn := at.Get(a, fid)
+    fn.a = body
+    fn.is_pure = false
+    fn.file_boundary = true
+    at.Put(a, fid, fn)
+    if str.Equals(lp.Code(pack), "fa"):
+        nm := ln_names(pack)
+        if fn.ty != 0:
+            at.SetName(a, fn.ty, nm.t_str)
+        end
+        repeat at.ChildCount(a, fid) in i:
+            ty := at.Get(a, at.Child(a, fid, i)).ty
+            if ty != 0:
+                at.SetName(a, ty, nm.t_int)
+            end
+        end
+    end
+    lo_rec_fix_params(a, fid)
+end
+
+func lo_rec_reset():
+    g_lo_rec_web = false
+end
+
+func lo_rec_runtime_js(): str:
+    if not g_lo_rec_web:
+        ret ""
+    end
+    ret `
+function salamWsKeyed(h, k) {
+    var m = /^<[a-zA-Z][\w-]*/.exec(h);
+    return m ? m[0] + " data-key=\"" + salamWsHtml(String(k)) + "\"" + h.slice(m[0].length) : h;
+}
+function salamWsDeep(message) {
+    if (typeof console !== "undefined" && console.error) {
+        console.error("salam: " + message);
+    }
+}
+`
+end

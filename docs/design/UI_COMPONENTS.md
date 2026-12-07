@@ -89,14 +89,42 @@ time like a component, so no runtime cost and the same on both targets.
 A slot the use site does not fill renders its fallback children, or nothing,
 wherever it sits, inside `if` and `each` too.
 
-Because a component is expanded where it is used, it cannot use itself,
-directly or through other components (E430). Draw a tree as a flat list with a
-depth on each row.
-
 `style` parameter: `style = [padding = 4, color = red]` is not added. A
 widget exposes the few attributes it allows (`width`, `grow`, `margin`);
 everything else is a token, so a widget cannot be broken by a style from
 outside. A user who needs more copies the widget (it is page code).
+
+### A component that uses itself
+
+A component may use itself, directly or through other components, so a tree,
+a comment thread or a folder view is written the natural way:
+
+```salam
+component Tree(node: Node):
+    box:
+        span: content = node.label end
+        each i, kid in node.kids:
+            Tree: key = i node = kid end
+        end
+    end
+end
+```
+
+Every other component is still expanded where it is used. A component that is
+part of a cycle becomes a function that runs when the page is drawn, so the data
+decides how deep it goes.
+
+- The use must sit inside an `if` or an `each` (E458), and every parameter
+  needs a type (E456).
+- Each node has its own state. In a list of children the `key` of the row
+  carries that state when the rows move.
+- Hooks (`on mount:` and the others) run for each node.
+- A callback parameter is passed on unchanged (`pick = pick`). Content, slots
+  and `on` handlers cannot be given to a recursive component (E457).
+- Drawing stops after 128 levels or 20000 uses under one outer use, and says so
+  in the browser console or on the server's error output.
+- Web pages, server rendering and runtime pages support it. Native windows do
+  not yet (E455): draw a flat list with a depth on each row there.
 
 ### Visibility: `pub component`
 
@@ -156,7 +184,10 @@ become typed:
 | code | kind | message |
 | --- | --- | --- |
 | E232 | error | `component 'Hidden' is private to 'parts.salam'; it cannot be used from another file` (hint: `mark it 'pub' where it is defined: 'pub component Hidden'`) |
-| E430 | error | `component 'Tree' includes itself` (hint: names the chain, `Tree > Tree`) |
+| E455 | error | `component 'Tree' uses itself, which native windows do not support yet` |
+| E456 | error | `component 'Tree' uses itself, so parameter 'label' needs a type` |
+| E457 | error | `component 'Tree' uses itself, so it cannot take 'content' here` |
+| E458 | error | `component 'Thread' uses itself with nothing to stop it` |
 | E431 | error | `content that keeps its own state cannot be shown this many times` (stateful content passed on to a component that places it more than once) |
 | W184 | warning | `component 'Button' hides the standard component of the same name` |
 | E111 | error | `unknown layout element 'content'` (`content:` used outside a component) |

@@ -1,0 +1,210 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package main
+
+import db
+import db.clickhouse
+import mem
+import net.http
+import net.tcp
+import str
+import sync
+
+const ONE := "{\"meta\":[{\"name\":\"x\",\"type\":\"Int32\"}],\"data\":[[7]],\"rows\":1}"
+
+mut PORT := 0
+mut wg := sync.NewWaitGroup()
+
+struct OneRow:
+    pub left: int = 1
+
+    pub func Ok(): bool: ret true end
+
+    pub func Next(): bool:
+        if this.left == 0: ret false end
+        this.left = 0
+        ret true
+    end
+
+    pub func ColumnCount(): int: ret 1 end
+
+    pub func ColumnName(_col: int): str: ret "x" end
+
+    pub func ColumnType(_col: int): int: ret 0 end
+
+    pub func IsNull(_col: int): bool: ret false end
+
+    pub func Text(_col: int): str: ret "5" end
+
+    pub func Int(_col: int): int: ret 5 end
+
+    pub func Int64(_col: int): i64: ret 5 end
+
+    pub func Float(_col: int): f64: ret 5.0 end
+
+    pub func Close(): int:
+        this.left = 1
+        ret 0
+    end
+end
+
+struct KeptTx:
+    pub commits: int = 0
+
+    pub func Ok(): bool: ret true end
+
+    pub func Exec(_sql: str): int: ret 0 end
+
+    pub func Query(_sql: str): dyn db.Rows: ret OneRow {} end
+
+    pub func Commit(): int:
+        this.commits++
+        ret 0
+    end
+
+    pub func Rollback(): int: ret 0 end
+end
+
+struct Kept:
+    pub rows: dyn db.Rows = OneRow {}
+    pub tx: dyn db.Tx = KeptTx {}
+
+    pub func Kind(): str: ret "clickhouse" end
+
+    pub func Ok(): bool: ret true end
+
+    pub func Ping(): bool: ret true end
+
+    pub func Exec(_sql: str): int: ret 0 end
+
+    pub func Query(_sql: str): dyn db.Rows: ret this.rows end
+
+    pub func Begin(): dyn db.Tx: ret this.tx end
+
+    pub func LastInsertId(): i64: ret 0 end
+
+    pub func Changes(): i64: ret 0 end
+
+    pub func Error(): str: ret "" end
+
+    pub func Quote(s: str): str: ret s end
+
+    pub func Close(): int: ret 0 end
+end
+
+func drop(s: str):
+    mem.Free(s as void*)
+end
+
+func read_request(c: tcp.Conn): str:
+    buf := mem.Allocate(4096 as u64)
+    defer mem.Free(buf)
+    mut sb := str.NewBuilder()
+    defer str.BufFree(sb)
+    mut done := false
+    until not done:
+        got := tcp.ReadBytes(c, buf, 4096)
+        if got <= 0: break end
+        repeat got in i:
+            str.BufAppendChar(sb, (buf as u8*)[i] as int)
+        end
+        text := str.BufStr(sb)
+        at := text.Find("\r\n\r\n")
+        if at >= 0:
+            length := http.HeaderValue(text, "Content-Length")
+            done = text.Len() - at - 4 >= length.ToInt()
+            if length.Len() > 0: drop(length) end
+        end
+        drop(text)
+    end
+    ret str.BufStr(sb)
+end
+
+func answer(c: tcp.Conn, status: str, reply: str):
+    full := "HTTP/1.1 " + status + "\r\nContent-Length: " + str.FromInt(
+        reply.Len() as i64
+    ) + "\r\nConnection: close\r\n\r\n" + reply
+    tcp.Write(c, full)
+    drop(full)
+end
+
+func serve():
+    srv := tcp.Bind(0)
+    PORT = tcp.Port(srv)
+    sync.Done(wg)
+    mut running := true
+    until running:
+        c := tcp.Accept(srv)
+        head := read_request(c)
+        if str.StartsWith(head, "GET /__stop "):
+            running = false
+        else str.Contains(head, "SELECT 7"):
+            answer(c, "200 OK", ONE)
+        else:
+            answer(c, "500 Internal Server Error", "Code: 60. DB::Exception: no such table")
+        end
+        drop(head)
+        tcp.Close(c)
+    end
+    tcp.CloseServer(srv)
+end
+
+func fresh(c: dyn db.Connection, none: Vector<str>): int:
+    mut passed := 0
+    if db.QueryInt(c, "SELECT 7") == 7: passed++ end
+    if db.QueryInt64(c, "SELECT 7") == 7 as i64: passed++ end
+    if db.QueryFloat(c, "SELECT 7") == 7.0: passed++ end
+    text := db.QueryText(c, "SELECT 7")
+    if text == "7": passed++ end
+    drop(text)
+    if db.CountRows(c, "SELECT 7") == 1: passed++ end
+    if db.InTx(c, none): passed++ end
+    ret passed
+end
+
+func kept(c: dyn db.Connection, none: Vector<str>): int:
+    mut passed := 0
+    if db.QueryInt(c, "q") == 5: passed++ end
+    if db.QueryInt64(c, "q") == 5 as i64: passed++ end
+    if db.QueryFloat(c, "q") == 5.0: passed++ end
+    if db.QueryText(c, "q") == "5": passed++ end
+    if db.CountRows(c, "q") == 1: passed++ end
+    if db.InTx(c, none): passed++ end
+    ret passed
+end
+
+func main:
+    sync.Add(wg, 1 as i64)
+    t := spawn(serve)
+    sync.Wait(wg)
+    base := "http://127.0.0.1:" + str.FromInt(PORT as i64)
+    house := clickhouse.AsDb(clickhouse.OpenURL(base))
+    mine := Kept {} as dyn db.Connection
+    none := Vector {} as Vector<str>
+    mut passed := 0
+    repeat 20:
+        passed += fresh(house, none)
+        passed += kept(mine, none)
+    end
+    rows := db.FreshRows(house.Query("SELECT 7"))
+    if rows.Next(): passed++ end
+    _ := rows.Close()
+    tx := db.FreshTx(house.Begin())
+    if tx.Commit() == 0: passed++ end
+    c := tcp.Dial("127.0.0.1", PORT)
+    tcp.Write(c, "GET /__stop HTTP/1.1\r\n\r\n")
+    tcp.Close(c)
+    join(t)
+    println "passed", passed
+end

@@ -296,6 +296,9 @@ func su_ret_direct(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, r: int): boo
     mut steps := 0
     until steps < 16:
         steps++
+        if su_ok_payload(a, pm, cur):
+            ret true
+        end
         p := su_parent(pm, cur)
         if p == 0:
             ret false
@@ -323,6 +326,50 @@ func su_ret_direct(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, r: int): boo
         ret false
     end
     ret false
+end
+
+func su_payload_dir(a &: at.Ast, pm &: HashMap<int, int>, r: int): bool:
+    mut cur := r
+    mut steps := 0
+    until steps < 8:
+        steps++
+        if su_ok_payload(a, pm, cur):
+            ret true
+        end
+        p := su_parent(pm, cur)
+        if p == 0:
+            ret false
+        end
+        k := at.KindOf(a, p)
+        if k == at.AST_CAST or (k == at.AST_TERNARY and at.At(a, p).a != cur):
+            cur = p
+            continue
+        end
+        ret false
+    end
+    ret false
+end
+
+func su_try_unwrap(a &: at.Ast, u: int, subj: int): bool:
+    ret at.At(a, u).synthetic and at.At(a, u).a == subj and
+        at.KindOf(a, subj) == at.AST_IDENTIFIER and str.StartsWith(at.At(a, subj).name, "__tt")
+end
+
+func su_try_value(a &: at.Ast, pm &: HashMap<int, int>, u: int): int:
+    mut m := su_parent(pm, u)
+    mut steps := 0
+    until m != 0 and at.KindOf(a, m) != at.AST_MATCH and steps < 8:
+        steps++
+        m = su_parent(pm, m)
+    end
+    if m == 0 or at.KindOf(a, m) != at.AST_MATCH or not at.At(a, m).synthetic:
+        ret -1
+    end
+    pp := su_parent(pm, m)
+    if pp == 0 or at.KindOf(a, pp) == at.AST_BLOCK:
+        ret 0
+    end
+    ret m
 end
 
 func su_arg_ret_only(s &: Sema, call: int, slot: int): bool:
@@ -387,6 +434,17 @@ func su_classify0(
                 ret SU_READ
             end
             ret SU_KEEP
+        end
+        if k == at.AST_VARIANT_UNWRAP and su_try_unwrap(a, p, cur):
+            m := su_try_value(a, pm, p)
+            if m < 0:
+                ret SU_KEEP
+            end
+            if m == 0:
+                ret SU_READ
+            end
+            cur = m
+            continue
         end
         if k == at.AST_RETURN:
             ret SU_RET
@@ -528,6 +586,12 @@ func su_classify0(
                     ret SU_RET
                 end
                 gp2 := su_parent(pm, p)
+                if at.At(a, p).is_throws and gp2 != 0 and at.KindOf(a, gp2) == at.AST_VAR_DECL and
+                    at.At(a, gp2).a == p and str.StartsWith(at.At(a, gp2).name, "__tt") and
+                    str.Equals(at.At(a, id).type_str, "str"):
+                    decl_out = gp2
+                    ret SU_ALIAS
+                end
                 if gp2 != 0 and at.KindOf(a, gp2) == at.AST_VAR_DECL and at.At(
                     a, gp2
                 ).a == p and str.Equals(at.At(a, id).type_str, "str") and str.Equals(
@@ -1473,6 +1537,9 @@ func su_analyze(s &: Sema, a &: at.Ast, fi: int): bool:
         repeat refs.Len() in j:
             r := refs.Get(j)
             mut c := su_classify(s, a, g_su_pm, r)
+            if c == SU_KEEP and su_payload_dir(a, g_su_pm, r):
+                c = SU_RET
+            end
             if su_in_lambda(a, g_su_pm, r):
                 c = SU_KEEP
             end

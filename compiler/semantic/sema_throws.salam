@@ -595,6 +595,9 @@ func th_call_result(s &: Sema, a &: at.Ast, nid: int, t: int): int:
     if th_place_error(s, sp, i18.Tr("a call that can throw")):
         ret sema_err_ty(s)
     end
+    if ci < 0:
+        th_note_pass_call(s, a, nid)
+    end
     if ci >= 0:
         user := th_user_callee(s, a, nid)
         th_note_source(s, ci, user != 0 or th_releasable_callee(s, a, nid))
@@ -946,24 +949,27 @@ func th_leftmost_text(a &: at.Ast, nid: int): bool:
     ret n.kind == at.AST_LITERAL and n.value_kind == tok.TV_STRING
 end
 
-func th_throws_own_text(a &: at.Ast, nid: int): bool:
+func th_throws_own_text(a &: at.Ast, nid: int, pass: bool): bool:
     if nid == 0:
         ret true
     end
     n := at.Get(a, nid)
+    if n.kind == at.AST_TRY_PREFIX and pass and n.b == 0:
+        ret th_throws_own_text(a, n.a, pass)
+    end
     if n.kind == at.AST_TRY or n.kind == at.AST_TRY_PREFIX or n.kind == at.AST_TRY_BLOCK:
         ret false
     end
     if n.kind == at.AST_THROW and not th_leftmost_text(a, n.a):
         ret false
     end
-    if not (th_throws_own_text(a, n.a) and th_throws_own_text(a, n.b) and th_throws_own_text(
-        a, n.c
-    ) and th_throws_own_text(a, n.d)):
+    if not (th_throws_own_text(a, n.a, pass) and th_throws_own_text(a, n.b, pass) and th_throws_own_text(
+        a, n.c, pass
+    ) and th_throws_own_text(a, n.d, pass)):
         ret false
     end
     repeat n.list.Len() in i:
-        if not th_throws_own_text(a, n.list.Get(i)):
+        if not th_throws_own_text(a, n.list.Get(i), pass):
             ret false
         end
     end
@@ -972,9 +978,72 @@ end
 
 func th_note_fresh_thrower(s &: Sema, a &: at.Ast, fnid: int):
     fn := at.At(a, fnid)
-    if not pkg_in_stdlib(fn.src_file) and th_throws_own_text(a, fn.a):
-        s.fresh_throwers.Put(fnid, 1)
+    if pkg_in_stdlib(fn.src_file):
+        ret
     end
+    if th_throws_own_text(a, fn.a, false):
+        s.fresh_throwers.Put(fnid, 1)
+    else s.cur_func != 0 and th_throws_own_text(a, fn.a, true):
+        s.pass_throwers.Put(s.cur_func, fnid)
+        s.pass_expect.Put(fnid, th_count_prefix(a, fn.a))
+        s.pass_fns.Push(fnid)
+    end
+end
+
+func th_count_prefix(a &: at.Ast, nid: int): int:
+    if nid == 0:
+        ret 0
+    end
+    n := at.Get(a, nid)
+    mut total := n.kind == at.AST_TRY_PREFIX ? 1 : 0
+    total += th_count_prefix(a, n.a) + th_count_prefix(a, n.b) + th_count_prefix(a, n.c) +
+        th_count_prefix(a, n.d)
+    repeat n.list.Len() in i:
+        total += th_count_prefix(a, n.list.Get(i))
+    end
+    ret total
+end
+
+func th_note_pass_call(s &: Sema, a &: at.Ast, call: int):
+    if not s.pass_throwers.Has(s.cur_func):
+        ret
+    end
+    user := s.lam.Len() == 0 ? th_user_callee(s, a, call) : 0
+    s.pass_from.Push(s.pass_throwers.Get(s.cur_func))
+    s.pass_to.Push(user)
+end
+
+func th_resolve_pass(s &: Sema):
+    mut changed := true
+    until changed:
+        changed = false
+        mut bad := HashMap {} as HashMap<int, int>
+        repeat s.pass_from.Len() in i:
+            target := s.pass_to.Get(i)
+            if target == 0 or not s.fresh_throwers.Has(target):
+                bad.Put(s.pass_from.Get(i), 1)
+            end
+        end
+        mut seen := HashMap {} as HashMap<int, int>
+        repeat s.pass_from.Len() in i:
+            fnid := s.pass_from.Get(i)
+            seen.Put(fnid, seen.Has(fnid) ? seen.Get(fnid) + 1 : 1)
+        end
+        each fnid in s.pass_fns:
+            if seen.Has(fnid) ? seen.Get(fnid) != s.pass_expect.Get(fnid) : s.pass_expect.Get(fnid) != 0:
+                bad.Put(fnid, 1)
+            end
+            if not bad.Has(fnid) and not s.fresh_throwers.Has(fnid):
+                s.fresh_throwers.Put(fnid, 1)
+                changed = true
+            end
+        end
+        seen.Free()
+        bad.Free()
+    end
+    s.pass_fns.Clear()
+    s.pass_from.Clear()
+    s.pass_to.Clear()
 end
 
 func th_set_flag(a &: at.Ast, id: int, val: bool):
@@ -986,6 +1055,7 @@ func th_set_flag(a &: at.Ast, id: int, val: bool):
 end
 
 func th_decide_releases(s &: Sema, a &: at.Ast):
+    th_resolve_pass(s)
     repeat s.rel_flags.Len() in i:
         th_set_flag(a, s.rel_flags.Get(i), true)
     end

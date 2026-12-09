@@ -46,6 +46,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- A `catch` after a function of your own that only passes errors on (`try f()` where `f` throws a joined text) now releases the error, however many levels the error passes through, so the message is no longer left on the heap (#4452).
 - A whole number passed to a `u128` parameter (`f(5)` for `func f(x: u128)`) is accepted, as it already was for `i128` and the narrower types. It was E012 before, although the same number assigned to a `u128` variable worked.
 - W154 (cast loses bits) is the same for every integer width: `200 as i8`, `40000 as i16` and `3000000000 as i32` now warn, and so does a negative number that does not fit a `u8`, `u16` or `u32`, such as `-200 as u8`. A written hex, octal or binary number (`0xC8 as i8`) and `-1 as u8` are still quiet, being the usual way to write a bit pattern.
 - A float literal too large for `f64`, such as `1e400`, is error E425 with a `salam explain E425` page in English and Persian. It had no code before.

@@ -229,8 +229,9 @@ The logical sides are `margin start`, `margin end`, `padding start`,
 `padding end`, and `start` and `end` for the distance from the edge, which may
 also be written `inset start` and `inset end`.
 
-A state block (`disabled:` ... `end`) may also hold a CSS property outside the
-standard on the web target (it warns W171). A style `if` takes only standard
+A state block (`disabled:` ... `end`) takes only standard properties, like a
+style `if`: a CSS property outside the standard is E170 (it was warning W171
+before the pages were migrated). A style `if` takes only standard
 properties (page settings such as `title`, written in an `if` outside every
 element, still work): anything else is E255 or E436 at its own line, and a state block
 given something that is not a style property is E435.
@@ -725,13 +726,11 @@ StyleAttr:          prop (gui.style id), state (0 base, then hover, focus,
   value text (list items joined with `", "`, groups in `[ ]`, Persian
   keywords and digits as written) and parsed with `style.Parse`; a failure is
   a compile error carrying `style.Error`.
-- Transition period: an attribute that is not in the standard but is a
-  known CSS attribute of today's schema, or a string value that the standard
-  rejects but today's CSS check accepts, still builds for the web with
-  warning W171 ("not part of the Salam style standard"; the message shows
-  the standard form when one exists). The native target rejects it (E170).
-  After the pages are migrated, W171 becomes an error and the old CSS
-  attributes are deleted.
+- An attribute that is not in the standard but is a known CSS attribute of
+  the old schema is error E170 ("not part of the Salam style standard"; the
+  message shows the standard form when one exists) on both targets. It was
+  warning W171 on the web during the migration; the pages are migrated and
+  W171 no longer exists.
 
 ### Native builder (owned by the native branch)
 

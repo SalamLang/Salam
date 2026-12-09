@@ -61,6 +61,8 @@ async function open(origin, url, reloads) {
     virtualConsole: vc,
     beforeParse(w) {
       w.scrollTo = () => {};
+      w.TextEncoder = w.TextEncoder || TextEncoder;
+      w.TextDecoder = w.TextDecoder || TextDecoder;
       w.fetch = (u, o) => fetch(new URL(u, origin).href, o);
     },
   });

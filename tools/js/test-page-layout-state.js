@@ -34,6 +34,8 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     pretendToBeVisual: true,
     beforeParse(w) {
       w.scrollTo = () => {};
+      w.TextEncoder = w.TextEncoder || TextEncoder;
+      w.TextDecoder = w.TextDecoder || TextDecoder;
     },
   });
   const w = dom.window;

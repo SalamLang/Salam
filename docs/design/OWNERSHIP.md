@@ -455,12 +455,19 @@ yields a value is the value of that arm and is not counted.
 
 Still not freed: results of a `throw` function that returns a borrowed string on
 some path, calls through function values that are parameters, fields or
-reassigned, temporaries built inside a `match` arm that yields a value, a partly
-new `match` whose local is also stored or returned, and a `str` passed by
+reassigned, a partly new `match` whose local is also stored or returned, and a `str` passed by
 reference to a function that does not assign it first on every path. A function
 assigns it first when the first statement that names it is a plain assignment of
 a new string, or an `if` chain with an `else` where every branch does that, with
 no `ret` before it and no condition reading it.
+
+A `match` arm that yields a value is freed when it is plain: its last statement
+is the yield, and nothing else in the arm returns, breaks, continues, throws,
+uses `try`, defers, or holds a nested `match` or lambda. The yielded value is
+first stored in a temporary, then the arm's fresh `str` locals and call
+temporaries that are only read are freed before the yield. No backend runs
+defers at a yield, so these are plain frees placed in the arm. A local that is
+yielded or handed on is left alone.
 
 Lambda bodies are rewritten as units of their own, once per lambda even when
 copies of a component share its statements. Variables captured from the

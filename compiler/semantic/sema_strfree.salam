@@ -28,6 +28,7 @@ pub struct SfCand:
     pub dup: bool = false
     pub drop: bool = false
     pub moved: bool = false
+    pub armfree: bool = false
 end
 
 func sf_is_concat(a &: at.Ast, nid: int): bool:
@@ -158,6 +159,141 @@ func sf_value_arm(a &: at.Ast, pm &: HashMap<int, int>, arm: int): bool:
         ret true
     end
     ret su_in_value_match(a, pm, m)
+end
+
+func sf_arm_clean(a &: at.Ast, nid: int): bool:
+    if nid == 0:
+        ret true
+    end
+    k := at.KindOf(a, nid)
+    if k == at.AST_RETURN or k == at.AST_BREAK or k == at.AST_CONTINUE or k == at.AST_THROW or
+        k == at.AST_TRY or k == at.AST_TRY_PREFIX or k == at.AST_TRY_BLOCK or k == at.AST_DEFER or
+        k == at.AST_MATCH or k == at.AST_LAMBDA:
+        ret false
+    end
+    n := at.At(a, nid)
+    if not sf_arm_clean(a, n.a) or not sf_arm_clean(a, n.b) or not sf_arm_clean(a, n.c) or
+        not sf_arm_clean(a, n.d):
+        ret false
+    end
+    repeat at.ChildCount(a, nid) in i:
+        if not sf_arm_clean(a, at.Child(a, nid, i)):
+            ret false
+        end
+    end
+    ret true
+end
+
+func sf_simple_arm(a &: at.Ast, pm &: HashMap<int, int>, arm: int): bool:
+    if arm == 0 or at.KindOf(a, arm) != at.AST_MATCH_ARM:
+        ret false
+    end
+    m := su_parent(pm, arm)
+    if m == 0 or at.KindOf(a, m) != at.AST_MATCH or at.At(a, m).synthetic:
+        ret false
+    end
+    p := su_parent(pm, m)
+    if p == 0 or at.KindOf(a, p) == at.AST_BLOCK or at.KindOf(a, p) == at.AST_EXPR_STMT:
+        ret false
+    end
+    if su_in_lambda(a, pm, arm) or su_in_value_match(a, pm, m):
+        ret false
+    end
+    blk := at.At(a, arm).b
+    if blk == 0 or at.KindOf(a, blk) != at.AST_BLOCK or at.ChildCount(a, blk) == 0:
+        ret false
+    end
+    n := at.ChildCount(a, blk)
+    last := at.Child(a, blk, n - 1)
+    if last == 0:
+        ret false
+    end
+    lk := at.KindOf(a, last)
+    if lk == at.AST_EXPR_STMT and str.StartsWith(at.At(a, last).name, SF_MARK):
+        ret false
+    end
+    if (lk != at.AST_EXPR_STMT and lk != at.AST_RETURN) or at.At(a, last).is_throws:
+        ret false
+    end
+    y := at.At(a, last).a
+    if y == 0 or str.Len(at.At(a, y).type_str) == 0:
+        ret false
+    end
+    repeat n - 1 in i:
+        if not sf_arm_clean(a, at.Child(a, blk, i)):
+            ret false
+        end
+    end
+    ret sf_arm_clean(a, y)
+end
+
+func sf_arm_block(a &: at.Ast, pm &: HashMap<int, int>, blk: int): bool:
+    ap := su_parent(pm, blk)
+    ret ap != 0 and at.KindOf(a, ap) == at.AST_MATCH_ARM and at.At(a, ap).b == blk and
+        sf_simple_arm(a, pm, ap)
+end
+
+func sf_arm_insert(a &: at.Ast, c: SfCand, done &: Vector<int>):
+    blk := c.blk
+    mut n := at.ChildCount(a, blk)
+    last := at.Child(a, blk, n - 1)
+    mut split := false
+    each d in done:
+        if d == blk:
+            split = true
+        end
+    end
+    if not split:
+        y := at.At(a, last).a
+        sp := span_of(a, y)
+        tts := at.At(a, y).type_str
+        tst := at.At(a, y).sema_type
+        nm := co.Share("__ay" + str.FromInt(last as i64))
+        decl := ea_decl(a, nm, y, false, sp)
+        mut ydv := at.Get(a, decl)
+        ydv.type_str = tts
+        ydv.sema_type = tst
+        at.Put(a, decl, ydv)
+        yid := ea_ident(a, nm, sp)
+        mut yiv := at.Get(a, yid)
+        yiv.type_str = tts
+        yiv.sema_type = tst
+        at.Put(a, yid, yiv)
+        mut ylv := at.Get(a, last)
+        ylv.a = yid
+        at.Put(a, last, ylv)
+        mut ybv := at.Get(a, blk)
+        ybv.list.Insert(n - 1, decl)
+        at.Put(a, blk, ybv)
+        done.Push(blk)
+        n++
+    end
+    useid := c.use
+    idn := at.NewNode(a, at.AST_IDENTIFIER)
+    mut iv := at.Get(a, useid)
+    iv.list = Vector {} as Vector<int>
+    iv.ext = 0
+    iv.synthetic = true
+    iv.ref_arg = false
+    iv.ref_arg_ptr = false
+    at.Put(a, idn, iv)
+    es := at.NewNode(a, at.AST_EXPR_STMT)
+    mut ev := at.Get(a, c.decl)
+    ev.kind = at.AST_EXPR_STMT
+    ev.name = SF_MARK
+    ev.synthetic = true
+    ev.a = idn
+    ev.b = 0
+    ev.c = 0
+    ev.d = 0
+    ev.ty = 0
+    ev.type_str = ""
+    ev.list = Vector {} as Vector<int>
+    ev.ext = 0
+    at.Put(a, es, ev)
+    mut bv2 := at.Get(a, blk)
+    bv2.list.Insert(n - 1, es)
+    at.Put(a, blk, bv2)
 end
 
 func sf_find(cs &: Vector<SfCand>, name: str): int:
@@ -598,6 +734,7 @@ func sf_collect(
     end
     if k == at.AST_BLOCK and not arm:
         inlam := su_in_lambda(a, pm, nid)
+        armblk := sf_arm_block(a, pm, nid)
         repeat at.ChildCount(a, nid) in j:
             mut c := at.Child(a, nid, j)
             if inlam:
@@ -655,8 +792,22 @@ func sf_collect(
                 end
             end
         end
+        if armblk:
+            repeat cs.Len() in q:
+                mut cq := cs.Get(q)
+                if cq.blk == nid and not cq.armfree:
+                    cq.armfree = true
+                    if cq.acc or cq.dup or cq.kind != 0:
+                        cq.ok = false
+                    end
+                    cs.Set(q, cq)
+                end
+            end
+        end
     end
-    blocked := k == at.AST_MATCH_ARM and (su_in_lambda(a, pm, nid) or sf_value_arm(a, pm, nid))
+    blocked := k == at.AST_MATCH_ARM and (su_in_lambda(a, pm, nid) or (
+        sf_value_arm(a, pm, nid) and not sf_simple_arm(a, pm, nid)
+    ))
     na := at.At(a, nid).a
     nb := at.At(a, nid).b
     nc := at.At(a, nid).c
@@ -1554,6 +1705,13 @@ func sf_hoist(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, nid: i
             hl := sf_hoist_stmt(s, a, nid, j)
             th := sf_tmp_hoist(s, a, body, nid, j + hl)
             sf_elif_hoist(s, a, body, at.Child(a, nid, j + hl + th))
+        end
+    end
+    if k == at.AST_BLOCK and arm and sf_arm_block(a, pm, nid):
+        mut aj := at.ChildCount(a, nid)
+        until aj > 0:
+            aj--
+            sf_tmp_hoist(s, a, body, nid, aj)
         end
     end
     if k == at.AST_UNTIL and not arm:
@@ -2842,6 +3000,9 @@ func sf_run(s &: Sema, a &: at.Ast, fnid: int, owner: int, body: int):
             if c.dup and moves > 0 and at.KindOf(a, at.At(a, c.decl).a) == at.AST_MATCH:
                 c.ok = false
             end
+            if c.armfree and moves > 0:
+                c.ok = false
+            end
             if c.ok and moves > 0:
                 c.drop = sf_drop_ok(a, c)
                 c.ok = c.drop
@@ -2856,12 +3017,15 @@ func sf_run(s &: Sema, a &: at.Ast, fnid: int, owner: int, body: int):
             cs.Set(ci, c)
         end
     end
+    mut armdone := Vector {} as Vector<int>
     mut i := cs.Len()
     until i > 0:
         i--
         c := cs.Get(i)
         if c.ok and c.use != 0:
-            if c.acc:
+            if c.armfree:
+                sf_arm_insert(a, c, armdone)
+            else c.acc:
                 sf_insert_acc(s, a, c)
             else:
                 if c.dup:
@@ -2876,6 +3040,7 @@ func sf_run(s &: Sema, a &: at.Ast, fnid: int, owner: int, body: int):
             end
         end
     end
+    armdone.Free()
     sf_clear_flags(s, a, pm, cs, mvd, mvs)
     mvd.Free()
     mvs.Free()

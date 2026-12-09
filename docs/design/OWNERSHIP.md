@@ -494,10 +494,14 @@ step, when both of these are proven:
   or to a function or method of your own that has no `try` of any kind and
   whose every `throw` is a text literal or a join that starts with one
   (`throw "bad id " + id`). Such an error is built at the `throw`, so nothing
-  else holds it. A `throw` in the block, or any other throwing call in it (one
-  of your own functions that passes an error on or throws a stored `Error`, a
-  call on a `dyn` value or through a function value, a generic function),
-  turns this off, because that code may have kept a copy of the error.
+  else holds it. A function of your own that only passes errors on counts the
+  same when every `try` in its body is a plain `try f()` of such a function,
+  however many levels deep: `try:` blocks, `try ... catch` fallbacks, calls to
+  std, `dyn` values, function values, generics, lambdas and recursion between
+  functions turn it off. A `throw` in the block, or any other throwing call in
+  it (one of your own functions that throws a stored `Error`, a call on a
+  `dyn` value or through a function value, a generic function), turns this
+  off, because that code may have kept a copy of the error.
 - The catch body keeps nothing of `e`. It may read `e.kind`, `e.offset`,
   `e.line` and `e.column`, call `e.Is`, `e.ToStr` and `e.KindName`, pass
   `e.message`, `e.code`, `e.context` or `e.path` straight to `print` and its

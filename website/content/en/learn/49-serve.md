@@ -90,6 +90,25 @@ salam serve . --port=8080
 - Every page path gets the app, so a page with a [routes block](/learn/layout/projects/#routes) works at any address in both modes.
 - The build goes to a temporary folder; nothing is written next to your sources. For a deployable copy use `salam build --platform=web`.
 
+## Forwarding API calls to a backend {#proxy}
+
+A page that calls its own backend with a relative address such as `browser.Get("/api/health", ...)` needs the page and the API on one origin. While developing, `salam serve` can forward those requests to a backend running on your machine, so no nginx is needed in front:
+
+```
+salam serve app.salam --proxy=/api=http://127.0.0.1:8080
+salam serve app.salam --proxy=/api=http://127.0.0.1:8080 --proxy=/auth=http://127.0.0.1:9000
+salam serve dist --watch --proxy=/api=http://127.0.0.1:8080 --proxy-strip
+```
+
+- `--proxy=/PATH=URL` can be repeated. A request whose path is `/PATH` or starts with `/PATH/` is forwarded to `URL` (`/apix` is not). The longest matching path wins. Any other path is served by the dev server as before and is never forwarded. `/` alone is refused.
+- Method, query, headers (`Cookie`, `Content-Type`, `Authorization` and the rest) and the body are forwarded, and binary and multipart bodies arrive unchanged. The status, the body and the headers of the answer come back, with every `Set-Cookie` and a `Location` as the backend wrote them; redirects are not followed.
+- `X-Forwarded-For`, `X-Forwarded-Host` and `X-Forwarded-Proto` are added. The backend sees its own host in `Host`.
+- By default the path is forwarded whole: `/api/users` reaches `URL/api/users`. With `--proxy-strip` the matched path is cut off, so `/api/users` reaches `URL/users`. A path in the URL is kept in front: with `http://127.0.0.1:8080/v1` and `--proxy-strip`, `/api/users` reaches `/v1/users`.
+- When the backend does not answer, the browser gets `502 Bad Gateway` with a line that names the address. A path with a `..` segment gets `400`.
+- The request and the answer are held in memory whole (a request body can be up to 256 MB), so this is meant for development, not for streaming. `https://` targets work. A WebSocket upgrade is not forwarded.
+- It works with a page source and with `--watch`. The plain `salam serve dist` and `--config` do not take it.
+- The same can be kept in `salam.toml`, see [the project file](https://github.com/SalamLang/Salam/blob/main/docs/PROJECT_FILE.md#serve-the-dev-server). A `--proxy` on the command line replaces the list in the file.
+
 ## Building a site with Salam and serving it {#build}
 
 Salam pages compile to HTML. A page project becomes one complete page and a folder of pages becomes one HTML file per page, both with `salam build --platform=web`. Put the output in a folder such as `dist` and serve it:

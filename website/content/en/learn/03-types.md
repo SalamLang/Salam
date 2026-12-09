@@ -61,7 +61,7 @@ A type of `n` bits can hold `2**n` different values. A signed type splits them b
 
 {{example.types-limits}}
 
-Write the smallest `i64` and `i128` with `as`, as the example does: a bare `-9223372036854775808` is not read as an `i64`. A literal passed to a `u128` parameter needs `as u128` too.
+Up to version 0.7.5, write the smallest `i64` and `i128` with `as`, as the example does: there a bare `-9223372036854775808` is not read as an `i64`. A literal passed to a `u128` parameter needs `as u128` too.
 
 ## When a number does not fit {#overflow}
 

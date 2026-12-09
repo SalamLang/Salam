@@ -1096,10 +1096,79 @@ func check_included_names(ex &: LoExpand, a &: at.Ast, program: int, file: str):
     end
 end
 
+func lo_diag_source(ex &: LoExpand, file: str):
+    mut sf := src.New()
+    if src.LoadShared(file, sf):
+        lg.AddDiagSource(ex.log, file, sf.text, sf.len)
+    end
+end
+
+func check_component_attrs(ex &: LoExpand, a &: at.Ast, program: int, file: str):
+    repeat at.ChildCount(a, program) in i:
+        d := at.Get(a, at.Child(a, program, i))
+        if d.kind != at.AST_LAYOUT_COMPONENT:
+            continue
+        end
+        mut loose := Vector {} as Vector<int>
+        sm.LayoutLooseAttrs(a, d.a, false, loose)
+        each aid in loose:
+            an := at.Get(a, aid)
+            lo_diag_source(ex, file)
+            lg.LogAtHelp(
+                ex.log,
+                lg.PH_DRIVER,
+                lg.LOG_ERROR,
+                file,
+                an.begin_line as int,
+                an.begin_col as int,
+                sm.LayoutLooseAttrHelp(an.name),
+                "E437: " + sm.LayoutLooseAttrMessage(an.name, d.name)
+            )
+            ex.errors++
+        end
+        loose.Free()
+    end
+end
+
+func lo_report_lost_settings(ex &: LoExpand, a &: at.Ast, body: int, ci: int):
+    mut lost := Vector {} as Vector<int>
+    defer lost.Free()
+    sm.LayoutLooseAttrs(a, body, true, lost)
+    each aid in lost:
+        mut an := at.Get(a, aid)
+        lo_diag_source(ex, ex.comp_file.Get(ci))
+        lg.LogAtHelp(
+            ex.log,
+            lg.PH_DRIVER,
+            lg.LOG_ERROR,
+            ex.comp_file.Get(ci),
+            an.begin_line as int,
+            an.begin_col as int,
+            co.Format1(
+                i18.Tr("write '%s' in the 'page:' block, or in the component of a route file"),
+                co.ArgStr(an.name)
+            ),
+            "E437: " + co.Format2(
+                i18.Tr(
+                    "the page setting '%s' in component '%s' is never applied: this component updates on its own (it has variables that change or a hook)"
+                ),
+                co.ArgStr(an.name),
+                co.ArgStr(ex.comp_name.Get(ci))
+            )
+        )
+        ex.errors++
+        an.synthetic = true
+        at.Put(a, aid, an)
+    end
+end
+
 func collect(ex &: LoExpand, a &: at.Ast, program: int, dir: str, file: str, depth: int):
     register_components(ex, a, program, dir, file)
     if depth > 0:
         check_included_names(ex, a, program, file)
+    end
+    if depth > 0 or g_lo_native_scopes:
+        check_component_attrs(ex, a, program, file)
     end
     repeat at.ChildCount(a, program) in i:
         did := at.Child(a, program, i)
@@ -1897,6 +1966,9 @@ func expand_component(
         lo_row_key_from(a, out, first_out, row_key)
         ret
     end
+    if web:
+        lo_report_lost_settings(ex, a, body, ci)
+    end
     wi := g_lo_wi_mark.Len()
     multi := web and g_lo_each_depth > 0
     if web:
@@ -1950,6 +2022,7 @@ func expand_component(
         if web:
             gi = lo_web_state_index(ex, a, ci, sid)
             g_lo_ws_kind.Push(kind)
+            g_lo_ws_calc.Push(li_is_computed(sid))
         else:
             gi = lo_state_index(ex, a, ci, sj, sid, kind)
         end

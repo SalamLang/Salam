@@ -1,0 +1,289 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+@en "os/dpapi"
+@fa "دی پی ای پی آی"
+package dpapi
+
+import mem
+import str
+import encoding
+
+if SALAM_OS_WINDOWS:
+    link dynamic "kernel32"
+
+    extern:
+        func LoadLibraryW(name: void*): void*
+        func GetProcAddress(module: void*, name: str): void*
+        func GetLastError(): u32
+        func MultiByteToWideChar(
+            page: u32, flags: u32, text: str, length: int, out: void*, room: int
+        ): int
+    end
+end
+
+@en "Scope"
+@fa "دامنه"
+pub enum Scope:
+    @en "User"
+    @fa "کاربر"
+    User
+    @en "Machine"
+    @fa "ماشین"
+    Machine
+end
+
+@en "Blob"
+@fa "بلوک"
+pub struct Blob:
+    @en "data"
+    @fa "داده"
+    pub data: void* = null
+    @en "size"
+    @fa "اندازه"
+    pub size: int = 0
+end
+
+struct _Req:
+    pub unprotect: bool = false
+    pub data: void* = null
+    pub size: int = 0
+    pub entropy: void* = null
+    pub entropy_size: int = 0
+    pub description: str = ""
+    pub machine: bool = false
+end
+
+struct _Out:
+    pub ok: bool = false
+    pub code: int = 0
+    pub data: void* = null
+    pub size: int = 0
+end
+
+if SALAM_OS_WINDOWS:
+    struct _DataBlob:
+        pub size: u32 = 0
+        pub data: void* = null
+    end
+
+    func _wide(text: str): void*:
+        needed := MultiByteToWideChar(65001 as u32, 0 as u32, text, -1, null, 0)
+        buf := mem.AllocateZeroed(((needed + 1) as u64) * (2 as u64))
+        MultiByteToWideChar(65001 as u32, 0 as u32, text, -1, buf, needed + 1)
+        ret buf
+    end
+
+    func _proc(library: str, name: str): void*:
+        wide := _wide(library)
+        module := LoadLibraryW(wide)
+        mem.Free(wide)
+        if module == null:
+            ret null
+        end
+        ret GetProcAddress(module, name)
+    end
+
+    func _available(): bool:
+        ret _proc("crypt32.dll", "CryptProtectData") != null and _proc(
+            "crypt32.dll", "CryptUnprotectData"
+        ) != null
+    end
+
+    func _run(req: _Req): _Out:
+        mut out := _Out {}
+        entry := _proc("crypt32.dll", req.unprotect ? "CryptUnprotectData" : "CryptProtectData")
+        release := _proc("kernel32.dll", "LocalFree")
+        if entry == null or release == null:
+            out.code = 127
+            ret out
+        end
+        inblob := (mem.AllocateZeroed(size(_DataBlob) as u64)) as _DataBlob*
+        defer mem.Free(inblob as void*)
+        extra := (mem.AllocateZeroed(size(_DataBlob) as u64)) as _DataBlob*
+        defer mem.Free(extra as void*)
+        result := (mem.AllocateZeroed(size(_DataBlob) as u64)) as _DataBlob*
+        defer mem.Free(result as void*)
+        spare := mem.AllocateZeroed(1 as u64)
+        defer mem.Free(spare)
+        inblob[0].size = req.size as u32
+        inblob[0].data = req.data == null ? spare : req.data
+        mut use_extra := null as void*
+        if req.entropy_size > 0 and req.entropy != null:
+            extra[0].size = req.entropy_size as u32
+            extra[0].data = req.entropy
+            use_extra = extra as void*
+        end
+        mut flags := 1 as u32
+        if req.machine:
+            flags = 5 as u32
+        end
+        mut ok := 0
+        if req.unprotect:
+            f := entry as extern stdcall func (void*, void*, void*, void*, void*, u32, void*) i32
+            ok = f(inblob as void*, null, use_extra, null, null, flags, result as void*)
+        else:
+            mut description := null as void*
+            if req.description.Len() > 0:
+                description = _wide(req.description)
+            end
+            f := entry as extern stdcall func (void*, void*, void*, void*, void*, u32, void*) i32
+            ok = f(inblob as void*, description, use_extra, null, null, flags, result as void*)
+            if description != null:
+                mem.Free(description)
+            end
+        end
+        if ok == 0 or result[0].data == null:
+            out.code = GetLastError() as int
+            ret out
+        end
+        n := result[0].size as int
+        copy := mem.Allocate((n + 1) as u64)
+        mem.Copy(copy, result[0].data, n as u64)
+        if req.unprotect:
+            mem.Set(result[0].data, 0, n as u64)
+        end
+        free_fn := release as extern stdcall func (void*) void* free_fn(result[0].data)
+        out.ok = true
+        out.data = copy
+        out.size = n
+        ret out
+    end
+else:
+    func _available(): bool:
+        ret false
+    end
+
+    func _run(req: _Req): _Out:
+        ret _Out { code = req.size }
+    end
+end
+
+func _fail(name: str, code: int): Error:
+    ret Error.New(
+        ErrorKind.PermissionDenied, name + " failed with Windows error " + str.FromInt(code as i64)
+    ).WithCode("dpapi.failed").Wrap("dpapi").OwnMessage()
+end
+
+func _bad(text: str): Error:
+    ret Error.New(ErrorKind.InvalidArgument, text).WithCode("dpapi.bad_argument").Wrap("dpapi")
+end
+
+func _need_windows(): Error:
+    ret Error.New(
+        ErrorKind.Unsupported, "DPAPI is only available on Windows"
+    ).WithCode("dpapi.unsupported").Wrap("dpapi")
+end
+
+@en "Available"
+@fa "در دسترس"
+pub func Available(): bool:
+    ret _available()
+end
+
+@en "Protect"
+@fa "محافظت"
+pub func Protect(
+    data: void*, n: int, entropy: void*, entropy_size: int, description: str, scope: Scope
+): Blob throw:
+    if not _available():
+        throw _need_windows()
+    end
+    if n < 0 or (n > 0 and data == null) or entropy_size < 0 or
+        (entropy_size > 0 and entropy == null):
+        throw _bad("negative size or missing buffer")
+    end
+    out := _run(
+        _Req {
+            data = data,
+            size = n,
+            entropy = entropy,
+            entropy_size = entropy_size,
+            description = description,
+            machine = scope == Scope.Machine
+        }
+    )
+    if not out.ok:
+        throw _fail("CryptProtectData", out.code)
+    end
+    ret Blob { data = out.data, size = out.size }
+end
+
+@en "Unprotect"
+@fa "بازیابی"
+pub func Unprotect(data: void*, n: int, entropy: void*, entropy_size: int): Blob throw:
+    if not _available():
+        throw _need_windows()
+    end
+    if n <= 0 or data == null or entropy_size < 0 or (entropy_size > 0 and entropy == null):
+        throw _bad("empty or missing protected data")
+    end
+    out := _run(
+        _Req {
+            unprotect = true,
+            data = data,
+            size = n,
+            entropy = entropy,
+            entropy_size = entropy_size
+        }
+    )
+    if not out.ok:
+        throw _fail("CryptUnprotectData", out.code)
+    end
+    ret Blob { data = out.data, size = out.size }
+end
+
+@en "FreeBlob"
+@fa "آزادسازی بلوک"
+pub func FreeBlob(b &: Blob):
+    if b.data != null:
+        mem.Set(b.data, 0, b.size as u64)
+        mem.Free(b.data)
+    end
+    b.data = null
+    b.size = 0
+end
+
+@en "ProtectText"
+@fa "محافظت متن"
+pub func ProtectText(text: str, entropy: str, scope: Scope): str throw:
+    if not _available():
+        throw _need_windows()
+    end
+    if (text as void*) == null or (entropy as void*) == null:
+        throw _bad("missing text")
+    end
+    mut blob := try Protect(text as void*, text.Len(), entropy as void*, entropy.Len(), "", scope)
+    defer FreeBlob(blob)
+    ret encoding.Base64EncodeBytes(blob.data, blob.size)
+end
+
+@en "UnprotectText"
+@fa "بازیابی متن"
+pub func UnprotectText(encoded: str, entropy: str): str throw:
+    if not _available():
+        throw _need_windows()
+    end
+    if (encoded as void*) == null or (entropy as void*) == null:
+        throw _bad("missing text")
+    end
+    room := encoded.Len() + 1
+    raw := mem.AllocateZeroed(room as u64)
+    defer mem.Free(raw)
+    n := try encoding.Base64DecodeBytes(encoded, raw, room)
+    mut blob := try Unprotect(raw, n, entropy as void*, entropy.Len())
+    defer FreeBlob(blob)
+    copy := mem.AllocateZeroed((blob.size + 1) as u64)
+    mem.Copy(copy, blob.data, blob.size as u64)
+    ret copy as str
+end

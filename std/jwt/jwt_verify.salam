@@ -271,24 +271,47 @@ func _missing(claim: str): Error:
     ).WithPath(claim)
 end
 
+func _present(t: Token, key: str, value: i64): bool:
+    if value != 0 as i64: ret true end
+    ret _member_count(t.payload_json, key) > 0
+end
+
+func _sat_add(a: i64, b: i64): i64:
+    top := 9223372036854775807 as i64
+    low := (0 as i64) - top - (1 as i64)
+    if b > 0 as i64 and a > top - b: ret top end
+    if b < 0 as i64 and a < low - b: ret low end
+    ret a + b
+end
+
+func _sat_sub(a: i64, b: i64): i64:
+    top := 9223372036854775807 as i64
+    low := (0 as i64) - top - (1 as i64)
+    if b > 0 as i64 and a < low + b: ret low end
+    if b < 0 as i64 and a > top + b: ret top end
+    ret a - b
+end
+
 func _check_time(t: Token, opts: Options) throw:
     mut now := opts.now
     if now == 0 as i64: now = time.Now() end
-    if t.claims.exp != 0 as i64 and now - opts.leeway >= t.claims.exp:
+    late := _sat_sub(now, opts.leeway)
+    early := _sat_add(now, opts.leeway)
+    if _present(t, "exp", t.claims.exp) and late >= t.claims.exp:
         throw _rejected("jwt.expired", "token expired")
     end
-    if t.claims.nbf != 0 as i64 and now + opts.leeway < t.claims.nbf:
+    if _present(t, "nbf", t.claims.nbf) and early < t.claims.nbf:
         throw _rejected("jwt.not_yet_valid", "token not yet valid")
     end
-    if t.claims.iat != 0 as i64 and now + opts.leeway < t.claims.iat:
+    if _present(t, "iat", t.claims.iat) and early < t.claims.iat:
         throw _rejected("jwt.issued_in_future", "token issued in the future")
     end
 end
 
 func _check_required(t: Token, opts: Options) throw:
-    if opts.require_exp and t.claims.exp == 0 as i64: throw _missing("exp") end
-    if opts.require_nbf and t.claims.nbf == 0 as i64: throw _missing("nbf") end
-    if opts.require_iat and t.claims.iat == 0 as i64: throw _missing("iat") end
+    if opts.require_exp and not _present(t, "exp", t.claims.exp): throw _missing("exp") end
+    if opts.require_nbf and not _present(t, "nbf", t.claims.nbf): throw _missing("nbf") end
+    if opts.require_iat and not _present(t, "iat", t.claims.iat): throw _missing("iat") end
     if opts.require_sub and t.claims.sub.Len() == 0: throw _missing("sub") end
     if opts.require_jti and t.claims.jti.Len() == 0: throw _missing("jti") end
 end
@@ -307,6 +330,15 @@ func _check_claims(t: Token, opts: Options) throw:
     try _check_time(t, opts)
 end
 
+func _check_header(t: Token, opts: Options) throw:
+    if opts.check_typ and not _typ_ok(t.typ):
+        throw _jwt_err(ErrorKind.Unsupported, "jwt.bad_typ", "unexpected typ header")
+    end
+    if _member_count(t.header_json, "crit") > 0:
+        throw _jwt_err(ErrorKind.Unsupported, "jwt.crit", "unsupported crit header")
+    end
+end
+
 func _check_token(t: Token, secret: str, opts: Options) throw:
     if secret.Len() == 0:
         throw _jwt_err(ErrorKind.InvalidArgument, "jwt.empty_secret", "empty secret")
@@ -317,18 +349,25 @@ func _check_token(t: Token, secret: str, opts: Options) throw:
     if opts.alg.Len() > 0 and opts.alg != t.alg:
         throw _rejected("jwt.alg_mismatch", "algorithm mismatch")
     end
-    if opts.check_typ and not _typ_ok(t.typ):
-        throw _jwt_err(ErrorKind.Unsupported, "jwt.bad_typ", "unexpected typ header")
-    end
-    if _member_count(t.header_json, "crit") > 0:
-        throw _jwt_err(ErrorKind.Unsupported, "jwt.crit", "unsupported crit header")
-    end
+    try _check_header(t, opts)
     expected := _signature(t.alg, secret, t.signing_input)
     matched := crypto.SecretEquals(expected, t.signature)
     _free_text(expected)
     if not matched:
         throw _rejected("jwt.bad_signature", "signature does not match")
     end
+    try _check_claims(t, opts)
+end
+
+@en "CheckHeader"
+@fa "بررسی سرآیند"
+pub func CheckHeader(t: Token, opts: Options) throw:
+    try _check_header(t, opts)
+end
+
+@en "CheckClaims"
+@fa "بررسی ادعاها"
+pub func CheckClaims(t: Token, opts: Options) throw:
     try _check_claims(t, opts)
 end
 

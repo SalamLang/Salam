@@ -299,6 +299,16 @@ global.__salam_call_cache_get = (key) =>
   Object.hasOwn(callCache, key) ? callCache[key] : undefined;
 global.__salam_call_cache_text = (key) =>
   Object.hasOwn(callCache, key) ? JSON.stringify(callCache[key]) : undefined;
+global.__upload_input = { files: [{ name: "a.xlsx" }, { name: "b.png" }] };
+global.__upload_form = { action: "/api/form", entries: [["title", "hi"]] };
+global.FormData = class {
+  constructor(form) {
+    this.entries = form && form.entries ? form.entries.slice() : [];
+  }
+  append(name, value) {
+    this.entries.push([name, value]);
+  }
+};
 global.XMLHttpRequest = class {
   open(method, url, isAsync) {
     this.method = method;
@@ -307,6 +317,35 @@ global.XMLHttpRequest = class {
     this.headers = {};
     this.status = 0;
     this.responseText = "";
+    this.upload = {};
+    this.withCredentials = false;
+    this.timeout = 0;
+  }
+  getAllResponseHeaders() {
+    return "Location: /done\r\nX-Count: 2\r\n";
+  }
+  upload_reply() {
+    const names = this.sent.entries.map(
+      (e) => e[0] + "=" + (e[1] && e[1].name ? e[1].name : e[1]),
+    );
+    this.status = 201;
+    this.responseText =
+      this.method +
+      " " +
+      this.url +
+      " " +
+      names.join(",") +
+      " auth=" +
+      (this.headers.Authorization || "none") +
+      " type=" +
+      (this.headers["Content-Type"] || "none") +
+      " cred=" +
+      this.withCredentials;
+    setTimeout(() => {
+      if (this.upload.onprogress)
+        this.upload.onprogress({ lengthComputable: true, loaded: 5, total: 12 });
+      this.onload();
+    }, 0);
   }
   setRequestHeader(name, value) {
     this.headers[name] = value;
@@ -316,6 +355,11 @@ global.XMLHttpRequest = class {
     this.responseText = JSON.stringify(body);
   }
   send(body) {
+    if (body instanceof global.FormData) {
+      this.sent = body;
+      this.upload_reply();
+      return;
+    }
     const path = this.url.replace(/^https?:\/\/[^/]+/, "");
     if (path === "/_salam/session") {
       this.reply(200, { token: "stub-token" });

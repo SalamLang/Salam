@@ -944,6 +944,40 @@ func js_take_runtime(js &: str.StringBuilder, text: str, minify_ws: bool):
     mem.Free(text as void*)
 end
 
+func js_expose_text(handlers: Vector<str>, minify_ws: bool): str:
+    mut exposed := Vector {} as Vector<str>
+    defer exposed.Free()
+    mut text := str.NewBuilder()
+    defer str.BufFree(text)
+    each call in handlers:
+        paren := str.IndexOf(call, "(")
+        if paren <= 0:
+            continue
+        end
+        src_name := call.Substr(0, paren)
+        mut seen := false
+        each prev in exposed:
+            if str.Equals(prev, src_name):
+                seen = true
+            end
+        end
+        if seen:
+            continue
+        end
+        exposed.Push(src_name)
+        key := js_string_literal(src_name)
+        ident := jg.Ident(src_name)
+        mut line := "window[" + key + "] = " + ident + ";"
+        if lo.WindowMember(src_name):
+            line = "(window.salamOn || (window.salamOn = {}))[" + key + "] = (...a) => " + ident +
+                "(...a);"
+        end
+        str.BufAppend(text, line)
+        str.BufAppendChar(text, minify_ws ? 32 : 10)
+    end
+    ret str.BufStr(text)
+end
+
 func collect_event_js(
     lgr &: lg.Logger,
     opt &: Dr,
@@ -991,78 +1025,6 @@ func collect_event_js(
         end
     end
 
-    mut seg_names := Vector {} as Vector<str>
-    mut seg_texts := Vector {} as Vector<str>
-    mut seg_used := Vector {} as Vector<int>
-    defer seg_names.Free()
-    defer seg_texts.Free()
-    defer seg_used.Free()
-    repeat len(k_dr_js_prelude_names) in pi:
-        mut ptext := k_dr_js_prelude_texts[pi]
-        if minify_ws:
-            ptext = mn.Js(ptext)
-        end
-        seg_names.Push(k_dr_js_prelude_names[pi])
-        seg_texts.Push(ptext)
-        seg_used.Push(0)
-    end
-    mut m := mods.count - 1
-    until m >= 0:
-        repeat mods.fn_names.Len() in si:
-            if mods.seg_mod.Get(si) == m:
-                seg_names.Push(mods.fn_names.Get(si))
-                seg_texts.Push(mods.fn_texts.Get(si))
-                seg_used.Push(0)
-            end
-        end
-        m--
-    end
-    mut roots := out.globals_src
-    repeat out.fn_texts.Len() in ri:
-        roots += out.fn_texts.Get(ri)
-    end
-    js_shake(mods, roots, seg_names, seg_texts, seg_used, 0)
-
-    mut js := str.NewBuilder()
-    str.BufAppend(
-        js, minify_ws ? `(function(){"use strict";` : "(function () {\n\"use strict\";\n\n"
-    )
-    mut page_code := out.globals_src
-    repeat out.fn_texts.Len() in pi3:
-        page_code += out.fn_texts.Get(pi3)
-    end
-    repeat seg_names.Len() in ui2:
-        if seg_used.Get(ui2) != 0:
-            page_code += seg_texts.Get(ui2)
-        end
-    end
-    mut hoisted := ""
-    pruned := js_prune_globals(mods.globals, page_code, hoisted)
-    repeat seg_names.Len() in sgi2:
-        if seg_used.Get(sgi2) != 0:
-            str.BufAppend(js, seg_texts.Get(sgi2))
-            str.BufAppendChar(js, minify_ws ? 32 : 10)
-        end
-    end
-    if str.Len(hoisted) > 0:
-        str.BufAppend(js, hoisted)
-    end
-    mut gm := mods.count - 1
-    until gm >= 0:
-        if str.Len(pruned.Get(gm)) > 0:
-            str.BufAppend(js, pruned.Get(gm))
-            str.BufAppendChar(js, minify_ws ? 32 : 10)
-        end
-        gm--
-    end
-    if str.Len(out.globals_src) > 0:
-        str.BufAppend(js, out.globals_src)
-        str.BufAppendChar(js, minify_ws ? 32 : 10)
-    end
-    repeat out.fn_texts.Len() in fi2:
-        str.BufAppend(js, out.fn_texts.Get(fi2))
-        str.BufAppendChar(js, minify_ws ? 32 : 10)
-    end
     mut runtime := str.NewBuilder()
     defer str.BufFree(runtime)
     if lo.WebStateCount() > 0:
@@ -1100,6 +1062,98 @@ func collect_event_js(
         winits.Free()
         whooks.Free()
     end
+    expose := js_expose_text(handlers, minify_ws)
+    defer mem.Free(expose as void*)
+    mut seg_names := Vector {} as Vector<str>
+    mut seg_texts := Vector {} as Vector<str>
+    mut seg_used := Vector {} as Vector<int>
+    defer seg_names.Free()
+    defer seg_texts.Free()
+    defer seg_used.Free()
+    repeat len(k_dr_js_prelude_names) in pi:
+        mut ptext := k_dr_js_prelude_texts[pi]
+        if minify_ws:
+            ptext = mn.Js(ptext)
+        end
+        seg_names.Push(k_dr_js_prelude_names[pi])
+        seg_texts.Push(ptext)
+        seg_used.Push(0)
+    end
+    mut m := mods.count - 1
+    until m >= 0:
+        repeat mods.fn_names.Len() in si:
+            if mods.seg_mod.Get(si) == m:
+                seg_names.Push(mods.fn_names.Get(si))
+                seg_texts.Push(mods.fn_texts.Get(si))
+                seg_used.Push(0)
+            end
+        end
+        m--
+    end
+    nbase := seg_names.Len()
+    prune_page := minify_ws and not lo.LazyActive()
+    mut roots := out.globals_src
+    if prune_page:
+        rt_roots := str.BufStr(runtime)
+        roots += rt_roots
+        roots += expose
+        mem.Free(rt_roots as void*)
+        repeat out.fn_texts.Len() in pgi:
+            seg_names.Push(out.fn_names.Get(pgi))
+            seg_texts.Push(out.fn_texts.Get(pgi))
+            seg_used.Push(0)
+        end
+    else:
+        repeat out.fn_texts.Len() in ri:
+            roots += out.fn_texts.Get(ri)
+        end
+    end
+    js_shake(mods, roots, seg_names, seg_texts, seg_used, 0)
+
+    mut js := str.NewBuilder()
+    str.BufAppend(
+        js, minify_ws ? `(function(){"use strict";` : "(function () {\n\"use strict\";\n\n"
+    )
+    mut page_code := out.globals_src
+    repeat out.fn_texts.Len() in pi3:
+        if not prune_page or seg_used.Get(nbase + pi3) != 0:
+            page_code += out.fn_texts.Get(pi3)
+        end
+    end
+    repeat nbase in ui2:
+        if seg_used.Get(ui2) != 0:
+            page_code += seg_texts.Get(ui2)
+        end
+    end
+    mut hoisted := ""
+    pruned := js_prune_globals(mods.globals, page_code, hoisted)
+    repeat nbase in sgi2:
+        if seg_used.Get(sgi2) != 0:
+            str.BufAppend(js, seg_texts.Get(sgi2))
+            str.BufAppendChar(js, minify_ws ? 32 : 10)
+        end
+    end
+    if str.Len(hoisted) > 0:
+        str.BufAppend(js, hoisted)
+    end
+    mut gm := mods.count - 1
+    until gm >= 0:
+        if str.Len(pruned.Get(gm)) > 0:
+            str.BufAppend(js, pruned.Get(gm))
+            str.BufAppendChar(js, minify_ws ? 32 : 10)
+        end
+        gm--
+    end
+    if str.Len(out.globals_src) > 0:
+        str.BufAppend(js, out.globals_src)
+        str.BufAppendChar(js, minify_ws ? 32 : 10)
+    end
+    repeat out.fn_texts.Len() in fi2:
+        if not prune_page or seg_used.Get(nbase + fi2) != 0:
+            str.BufAppend(js, out.fn_texts.Get(fi2))
+            str.BufAppendChar(js, minify_ws ? 32 : 10)
+        end
+    end
     if str.BufLen(runtime) > 0:
         page_text := str.BufStr(js)
         lo.PruneNote(page_text)
@@ -1115,34 +1169,7 @@ func collect_event_js(
     else:
         lo.PruneNote(page_code)
     end
-    mut exposed := Vector {} as Vector<str>
-    defer exposed.Free()
-    each call in handlers:
-        paren := str.IndexOf(call, "(")
-        if paren <= 0:
-            continue
-        end
-        src_name := call.Substr(0, paren)
-        mut seen := false
-        each prev in exposed:
-            if str.Equals(prev, src_name):
-                seen = true
-            end
-        end
-        if seen:
-            continue
-        end
-        exposed.Push(src_name)
-        key := js_string_literal(src_name)
-        ident := jg.Ident(src_name)
-        mut line := "window[" + key + "] = " + ident + ";"
-        if lo.WindowMember(src_name):
-            line = "(window.salamOn || (window.salamOn = {}))[" + key + "] = (...a) => " + ident +
-                "(...a);"
-        end
-        str.BufAppend(js, line)
-        str.BufAppendChar(js, minify_ws ? 32 : 10)
-    end
+    str.BufAppend(js, expose)
     str.BufAppend(js, minify_ws ? "})();" : "})();\n")
     mem.Free(hoisted as void*)
     each rest in pruned:

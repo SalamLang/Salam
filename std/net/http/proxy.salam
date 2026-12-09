@@ -1,0 +1,173 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package http
+
+import mem
+import str
+import compress
+
+func _px_drop_request(low: str): bool:
+    if low == "host" or low == "connection" or low == "keep-alive" or low == "proxy-connection":
+        ret true
+    end
+    if low == "proxy-authorization" or low == "te" or low == "trailer" or low == "upgrade":
+        ret true
+    end
+    if low == "transfer-encoding" or low == "content-length" or low == "accept-encoding":
+        ret true
+    end
+    ret low == "expect" or low == "x-forwarded-for" or low == "x-forwarded-host" or
+        low == "x-forwarded-proto"
+end
+
+func _px_drop_response(low: str): bool:
+    if low == "connection" or low == "keep-alive" or low == "proxy-connection":
+        ret true
+    end
+    if low == "proxy-authenticate" or low == "te" or low == "trailer" or low == "upgrade":
+        ret true
+    end
+    ret low == "transfer-encoding" or low == "content-length" or low == "content-encoding" or
+        low == "server"
+end
+
+func _px_escapes(h: i64, path: str): bool:
+    decoded := _ctx_own(h, UrlDecode(path))
+    flat := _ctx_own(h, str.Replace(decoded, "\\", "/"))
+    if flat == ".." or str.StartsWith(flat, "../") or str.EndsWith(flat, "/.."):
+        ret true
+    end
+    ret str.Contains(flat, "/../")
+end
+
+func _px_request_block(h: i64): str:
+    mut b := str.NewBuilder()
+    c := _rc(h)
+    raw := c.raw
+    e := c.hdr_end
+    mut pos := c.hdr_pos
+    if raw.Len() > 0:
+        until pos < e:
+            line_end := _scan_crlf(raw, pos, e + 2)
+            if line_end < 0 or line_end > e:
+                break
+            end
+            colon := _scan_byte(raw, pos, line_end, 58)
+            if colon > pos and colon < line_end:
+                name := raw.Substr(pos, colon - pos)
+                low := str.Lower(name)
+                if not _px_drop_request(low):
+                    line := raw.Substr(pos, line_end - pos)
+                    str.BufAppend(b, line)
+                    str.BufAppend(b, "\r\n")
+                    mem.Free(line as void*)
+                end
+                mem.Free(low as void*)
+                mem.Free(name as void*)
+            end
+            pos = line_end + 2
+        end
+    end
+    ip := ClientAddr(h)
+    if ip.Len() > 0:
+        before := Header(h, "X-Forwarded-For")
+        str.BufAppend(b, "X-Forwarded-For: ")
+        if before.Len() > 0:
+            str.BufAppend(b, before)
+            str.BufAppend(b, ", ")
+        end
+        str.BufAppend(b, ip)
+        str.BufAppend(b, "\r\n")
+    end
+    host := Header(h, "Host")
+    if host.Len() > 0:
+        str.BufAppend(b, "X-Forwarded-Host: ")
+        str.BufAppend(b, host)
+        str.BufAppend(b, "\r\n")
+    end
+    str.BufAppend(b, "X-Forwarded-Proto: http\r\n")
+    out := str.BufStr(b)
+    str.BufFree(b)
+    ret _ctx_own(h, out)
+end
+
+func _px_answer(h: i64, rep: BytesResponse):
+    SetStatus(h, rep.status)
+    lines := rep.head.Split("\r\n")
+    repeat lines.Len() in i:
+        line := lines.Get(i)
+        colon := line.Find(":")
+        if colon > 0 and not str.StartsWith(line, "HTTP/"):
+            name := line.Substr(0, colon)
+            low := str.Lower(name)
+            if not _px_drop_response(low):
+                value := _trimmed_part(line, colon + 1, line.Len() - colon - 1)
+                AddHeader(h, name, value)
+                mem.Free(value as void*)
+            end
+            mem.Free(low as void*)
+            mem.Free(name as void*)
+        end
+    end
+    _free_lines(lines)
+    Bytes(h, "", rep.body.data, rep.body.len)
+end
+
+@en "ReverseProxy"
+@fa "پروکسی معکوس"
+pub func ReverseProxy(h: i64, base: str, path: str): bool:
+    if _px_escapes(h, path):
+        SetStatus(h, 400)
+        Text(h, "400 Bad Request: the path has a .. segment")
+        ret false
+    end
+    mut root := base
+    until str.EndsWith(root, "/"):
+        root = _ctx_own(h, str.Substr(root, 0, root.Len() - 1))
+    end
+    mut target := _ctx_own(h, root + (path.Len() > 0 ? path : "/"))
+    query := salam_ctx_get(h, 2)
+    if query.Len() > 0:
+        target = _ctx_own(h, target + "?" + query)
+    end
+    block := _px_request_block(h)
+    n := _rc(h).body_len
+    mut body := ""
+    if n > 0:
+        body = salam_ctx_get(h, 3)
+    end
+    mut c := Client { options = RequestOptions { body_len = n } }
+    rep := c.RequestBytes(salam_ctx_get(h, 0), target, block, body)
+    mut ok := true
+    if rep.err.Len() > 0 or rep.status <= 0:
+        SetStatus(h, 502)
+        Text(
+            h,
+            _ctx_own(
+                h, "502 Bad Gateway: the proxy target " + root + " did not answer (" + rep.err + ")"
+            )
+        )
+        ok = false
+    else:
+        _px_answer(h, rep)
+    end
+    compress.BufFree(rep.body)
+    if rep.head.Len() > 0:
+        mem.Free(rep.head as void*)
+    end
+    mut left := rep
+    FreeResponseText(left)
+    c.Free()
+    ret ok
+end

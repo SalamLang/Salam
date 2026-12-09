@@ -177,6 +177,27 @@ func str_lit_node(s &: Sema, a &: at.Ast, nid: int): int:
     ret 0
 end
 
+func negated_signed_min(s &: Sema, a &: at.Ast, nid: int, lit: int, t: int): int:
+    if lit == 0 or t < 0 or at.KindOf(a, lit) != at.AST_LITERAL:
+        ret TYPE_NONE
+    end
+    v := at.Get(a, lit)
+    k := ty_at(s, t).kind
+    top := (1 as u64) << (63 as u64)
+    narrow := k == TY_U64 and v.value_hi == (0 as u64) and v.value_int == top
+    wide := k == TY_U128 and v.value_hi == top and v.value_int == (0 as u64)
+    if v.op != tok.TK_INT or not (narrow or wide):
+        ret TYPE_NONE
+    end
+    mut n := at.Get(a, nid)
+    n.value_kind = tok.TV_INT
+    n.value_int = v.value_int
+    n.value_hi = v.value_hi
+    at.Put(a, nid, n)
+    fold_done(a, nid, tok.TK_INT)
+    ret sema_decorate(s, a, nid, sema_ty(s, narrow ? TY_I64 : TY_I128))
+end
+
 func sema_check_expr(s &: Sema, a &: at.Ast, nid: int): int:
     if nid != 0 and at.Get(a, nid).view_glue:
         s.pure_off++
@@ -526,6 +547,7 @@ func sema_check_expr_body(s &: Sema, a &: at.Ast, nid: int): int:
     end
     if k == at.AST_UNARY:
         n2 := at.Get(a, nid)
+        written := n2.a != 0 and at.KindOf(a, n2.a) == at.AST_LITERAL
         o := sema_check_expr(s, a, n2.a)
         du := distinct_try_unary(s, a, nid, o)
         if du != TYPE_NONE:
@@ -563,6 +585,12 @@ func sema_check_expr_body(s &: Sema, a &: at.Ast, nid: int): int:
             ut := sema_decorate(s, a, nid, o)
             sema_fold_expr(s, a, nid)
             ret ut
+        end
+        if n2.op == tok.TK_MINUS and written:
+            low := negated_signed_min(s, a, nid, n2.a, o)
+            if low != TYPE_NONE:
+                ret low
+            end
         end
         if not type_is_numeric(s, o) and not type_is_error(s, o):
             serr(s, 21, sp, i18.Tr("unary '-' requires a numeric operand"))

@@ -330,7 +330,7 @@ The same idea applies to memory: an **ownership analysis** reports use after fre
 It is worth being exact about what these checks do not do:
 
 - **No borrow checker.** Rust proves at compile time that references never outlive their data. Salam's ownership analysis catches many common mistakes but proves nothing in general, and freeing heap memory is still your job.
-- **Runtime checks are removed by `--release`.** A development build checks array and `Vector` indices at runtime and stops with a panic; a release build strips those checks for speed and assumes signed arithmetic does not overflow.
+- **Runtime checks are removed by `--release`.** A development build checks array and `Vector` indices, and signed overflow up to 64 bits (not in JavaScript builds or for `i128`), at runtime and stops with a panic; a release build strips those checks for speed, and an overflowing value wraps.
 - **Local inference only.** Function signatures must be written out, unlike languages with whole-program inference such as Haskell or OCaml.
 - **Optionals can be unwrapped unsafely**, as described above.
 

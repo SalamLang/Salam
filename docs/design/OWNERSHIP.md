@@ -556,6 +556,19 @@ every use of `r` only reads it, and kept alive when `r` is stored, returned or
 freed by hand. This is what frees the text argument of a server function that
 returns it.
 
+### Optional text parameters
+
+A `str?` parameter counts as read only when every use is `IsSome()`, `IsNone()`,
+`present`, or `UnwrapOr(..)`, `Unwrap()` or `value` whose result is only read,
+stored in a local that is only read, or joined into a new string. Returning,
+storing or handing on the option, or the text taken out of it, keeps it. A `str`
+passed for such a parameter (`f(s)` wraps it in an option) is then freed after
+the call like any other fresh local. A server function with a `str?` argument
+decodes the text, makes one clone and passes it as an option, so the clone is
+freed after the call when the function only reads it. When the function returns
+the text taken from the option (`ret x.UnwrapOr(w)`), the text still leaks:
+there is no returned-only mark for options.
+
 ### Component state of a server rendered page
 
 A component state in a page built with `--ssr` (`names := Names() as

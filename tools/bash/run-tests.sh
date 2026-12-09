@@ -1125,6 +1125,9 @@ if want tools; then
     add_job script "tools/en/platform-entry" "tools/bash/test-platform-entry.sh" "en" "tests/en/tools/platform_entry.out"
     add_job script "tools/en/project-file" "tools/bash/test-project-file.sh" "en" "tests/en/tools/project_file.out"
     add_job script "tools/en/check-page" "tools/bash/test-check-page.sh" "en" "tests/en/tools/check_page.out"
+    case "$(uname -s 2>/dev/null)" in
+    Linux | Darwin) add_job script "tools/en/std-layout-warnings" "tools/bash/test-std-layout-warnings.sh" "en" "tests/en/tools/std_layout_warnings.out" ;;
+    esac
     if command -v curl >/dev/null 2>&1; then
         case "$(uname -s 2>/dev/null)" in
         Linux | Darwin) add_job script "tools/en/exec-page" "tools/bash/test-exec-page.sh" "en" "tests/en/tools/exec_page.out" ;;

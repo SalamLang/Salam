@@ -42,6 +42,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- The web router keeps a `_layout` mounted while the pages inside it change (#4807): routes that share a layout are built as one layout whose `Outlet` swaps the page, nested layouts included, so the layout's variables, input values, focus, scroll position and `on mount:` run once, and a layout only starts again after the route leaves it. A page's own `on mount:` and `on unmount:` still run on every visit, and a page with route parameters still starts fresh. Programs with a stateful layout also lose a copy of the layout per route in the generated JavaScript.
+- The web router no longer removes an `aria-current` the author wrote on a link (#4806): it removes only the `aria-current="page"` it set itself, and sets one only on links that have none, so `aria current = "page"` on a menu link stays on its sub pages.
 - `-9223372036854775808` and `-170141183460469231731687303715884105728` are now the smallest `i64` and `i128`. They were silently read as positive unsigned numbers.
 - The compiler no longer panics when a print argument negates the largest `i64` magnitude, such as `println -(9223372036854775808 as u64)`.
 - The E148 and W149 help no longer says a release build assumes signed arithmetic never overflows: it skips the check and the value wraps.
@@ -61,6 +63,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Behaviour changes
 
+- A `_layout` is no longer rebuilt on every page change (#4807): its variables keep their values, an open menu or drawer stays open, and its `on mount:` does not run again until the route leaves the layout. A layout that must reset when the page changes should clear the variable from the page, or compare `page.route.path` with the path it last saw. Reads of `page.route` inside the layout still update on every change.
 - A component is not an element, so an attribute written directly in its body, or in an `if` or `each` of the body, is now E437: `content`, events, styles and state blocks such as `hover:`. A component with variables that change used to drop its events and styles without a message, and one without them put the attributes on whatever element was around the use. Move them into an element, such as `box:`. Page settings such as `title` and `description` stay allowed, except in a component with variables that change or a hook outside a route file, where they were never applied and are now E437 too.
 - `nav.Query` and `page.route.Query` return decoded text (#4803): code that puts a value back into an address must encode it again.
 - `mask image` is a standard style property now: it takes `none` or the gradients and `image("a.png")` that `background` takes. A raw CSS text such as `"url(a.png)"` or `"linear-gradient(...)"` is E018.

@@ -343,7 +343,11 @@ global.XMLHttpRequest = class {
       this.withCredentials;
     setTimeout(() => {
       if (this.upload.onprogress)
-        this.upload.onprogress({ lengthComputable: true, loaded: 5, total: 12 });
+        this.upload.onprogress({
+          lengthComputable: true,
+          loaded: 5,
+          total: 12,
+        });
       this.onload();
     }, 0);
   }

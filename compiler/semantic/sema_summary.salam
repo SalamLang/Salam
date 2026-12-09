@@ -235,6 +235,55 @@ func su_in_value_match(a &: at.Ast, pm &: HashMap<int, int>, nid: int): bool:
     ret false
 end
 
+func su_ret_direct(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, r: int): bool:
+    if not str.Equals(at.At(a, r).type_str, "str"):
+        ret false
+    end
+    mut cur := r
+    mut steps := 0
+    until steps < 16:
+        steps++
+        p := su_parent(pm, cur)
+        if p == 0:
+            ret false
+        end
+        k := at.KindOf(a, p)
+        if k == at.AST_RETURN:
+            ret true
+        end
+        if k == at.AST_CAST or (k == at.AST_TERNARY and at.At(a, p).a != cur):
+            cur = p
+            continue
+        end
+        if k == at.AST_CALL and at.At(a, p).a != cur and str.Equals(at.At(a, p).type_str, "str"):
+            mut ai := -1
+            repeat at.ChildCount(a, p) in i:
+                if at.Child(a, p, i) == cur:
+                    ai = i
+                end
+            end
+            if ai >= 0 and su_arg_ret_only(s, p, ai + 1):
+                cur = p
+                continue
+            end
+        end
+        ret false
+    end
+    ret false
+end
+
+func su_arg_ret_only(s &: Sema, call: int, slot: int): bool:
+    if not s.sum_ready:
+        ret false
+    end
+    fi := su_fn_idx(s, su_call_decl(s, call))
+    if fi < 0 or slot < 1 or slot >= su_np(s, fi):
+        ret false
+    end
+    idx := s.sum_off.Get(fi) + slot
+    ret s.sp_rt.Get(idx) and not s.sp_hk.Get(idx)
+end
+
 func su_classify0(
     s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, id: int, decl_out &: int, via &: bool
 ): int:
@@ -397,7 +446,25 @@ func su_classify0(
             if su_lit_of_str(a, cur, id) and su_may_take_held(s, a, p):
                 ret SU_KEEP
             end
-            ret su_arg_effect(s, a, p, ai + 1)
+            eff := su_arg_effect(s, a, p, ai + 1)
+            if eff == SU_KEEP and cur == id and su_arg_ret_only(s, p, ai + 1):
+                gp3 := su_parent(pm, p)
+                if gp3 != 0 and at.KindOf(a, gp3) == at.AST_RETURN and str.Equals(
+                    at.At(a, id).type_str, "str"
+                ) and str.Equals(at.At(a, p).type_str, "str"):
+                    ret SU_RET
+                end
+                gp2 := su_parent(pm, p)
+                if gp2 != 0 and at.KindOf(a, gp2) == at.AST_VAR_DECL and at.At(
+                    a, gp2
+                ).a == p and str.Equals(at.At(a, id).type_str, "str") and str.Equals(
+                    at.At(a, p).type_str, "str"
+                ):
+                    decl_out = gp2
+                    ret SU_ALIAS
+                end
+            end
+            ret eff
         end
         ret SU_KEEP
     end
@@ -481,6 +548,10 @@ func su_classify_d(
         end
     end
     refs.Free()
+    dinit := at.At(a, d).a
+    if worst == SU_FREE and dinit != 0 and at.KindOf(a, dinit) == at.AST_CALL:
+        worst = SU_KEEP
+    end
     ret worst
 end
 
@@ -1355,6 +1426,17 @@ func su_analyze(s &: Sema, a &: at.Ast, fi: int): bool:
                 if su_set(s.sp_keep, s, fi, slot):
                     changed = true
                 end
+                if c == SU_RET and slot > 0 and not at.At(
+                    a, at.Child(a, fnid, slot - 1)
+                ).is_ref and su_ret_direct(s, a, g_su_pm, r):
+                    if su_set(s.sp_rt, s, fi, slot):
+                        changed = true
+                    end
+                else:
+                    if su_set(s.sp_hk, s, fi, slot):
+                        changed = true
+                    end
+                end
             else c == SU_FREE:
                 if su_set(s.sp_free, s, fi, slot):
                     changed = true
@@ -1555,6 +1637,8 @@ func su_infer(s &: Sema, a &: at.Ast, start: int):
             s.sp_free.Push(false)
             s.sp_grow.Push(false)
             s.sp_mfree.Push(false)
+            s.sp_rt.Push(false)
+            s.sp_hk.Push(false)
             s.sp_gf.Push("")
         end
         s.sum_fresh.Push(true)
@@ -1596,6 +1680,8 @@ func su_infer(s &: Sema, a &: at.Ast, start: int):
             z2 := sp0 + zk2
             s.sp_keep.Set(z2, true)
             s.sp_mfree.Set(z2, false)
+            s.sp_rt.Set(z2, false)
+            s.sp_hk.Set(z2, true)
             s.sp_out.Set(z2, false)
             s.sp_gf.Set(z2, "*")
         end

@@ -97,18 +97,86 @@ func _rejected(code: str, message: str): Error:
     ret _err(ErrorKind.PermissionDenied, code, message)
 end
 
-func _object_payload(payload: str): bool:
-    n := payload.Len()
-    bp := payload as void* as i8*
+func _object_json(text: str): bool:
+    n := text.Len()
+    bp := text as void* as i8*
     mut i := 0
     until i < n and (bp[i] == 32 or bp[i] == 9 or bp[i] == 10 or bp[i] == 13):
         i++
     end
-    ret i < n and bp[i] == 123
+    if i >= n or bp[i] != 123:
+        ret false
+    end
+    mut depth := 0
+    until i < n:
+        c := bp[i]
+        if c == 34:
+            i++
+            until i < n and bp[i] != 34:
+                if bp[i] == 92:
+                    i++
+                end
+                i++
+            end
+            if i >= n:
+                ret false
+            end
+        else c == 123 or c == 91:
+            depth++
+        else c == 125 or c == 93:
+            depth--
+            if depth < 0:
+                ret false
+            end
+            if depth == 0:
+                i++
+                until i < n and (bp[i] == 32 or bp[i] == 9 or bp[i] == 10 or bp[i] == 13):
+                    i++
+                end
+                ret i == n
+            end
+        end
+        i++
+    end
+    ret false
+end
+
+func _decoded_len(n: int): int:
+    ret n / 4 * 3 + (n % 4 == 2 ? 1 : (n % 4 == 3 ? 2 : 0))
+end
+
+func _segments_intact(t: jwt.Token): bool:
+    total := t.signing_input.Len()
+    bp := t.signing_input as void* as i8*
+    mut dot := 0
+    until dot < total and bp[dot] != 46:
+        dot++
+    end
+    if dot >= total:
+        ret false
+    end
+    if _decoded_len(dot) != t.header_json.Len():
+        ret false
+    end
+    ret _decoded_len(total - dot - 1) == t.payload_json.Len()
+end
+
+func _escaped_nul(text: str): bool:
+    n := text.Len()
+    bp := text as void* as i8*
+    mut i := 0
+    until i + 5 < n:
+        if bp[i] == 92 and bp[i + 1] == 117 and bp[i + 2] == 48 and bp[i + 3] == 48 and
+            bp[i + 4] == 48 and bp[i + 5] == 48:
+            ret true
+        end
+        i++
+    end
+    ret false
 end
 
 func _check_token(t: jwt.Token, pub_text: str, opts: jwt.Options) throw:
-    if t.alg != algorithm:
+    if _escaped_nul(t.header_json) or t.alg != algorithm:
         throw _rejected("jwt.alg_mismatch", "algorithm mismatch")
     end
     pubk := mem.AllocateZeroed(32 as u64)
@@ -117,7 +185,13 @@ func _check_token(t: jwt.Token, pub_text: str, opts: jwt.Options) throw:
         throw _err(ErrorKind.InvalidArgument, "jwt.bad_key", "key is not 32 bytes of base64url")
     end
     try jwt.CheckHeader(t, opts)
-    if not _object_payload(t.payload_json):
+    if not _segments_intact(t):
+        throw _err(ErrorKind.Syntax, "jwt.bad_json", "header or payload holds a NUL byte")
+    end
+    if not _object_json(t.header_json):
+        throw _err(ErrorKind.Syntax, "jwt.bad_json", "header is not a JSON object")
+    end
+    if not _object_json(t.payload_json):
         throw _err(ErrorKind.Syntax, "jwt.bad_json", "payload is not a JSON object")
     end
     if not _check_signature(t, pubk):

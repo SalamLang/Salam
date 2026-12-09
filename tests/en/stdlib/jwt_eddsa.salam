@@ -332,6 +332,84 @@ func fuzz():
     report("fuzz inputs refused with an error", errors == total)
 end
 
+func signed(h: str, p: str): str:
+    sig := try eddsa.SignInput(h + "." + p, RFC_SEED) catch ""
+    ret h + "." + p + "." + sig
+end
+
+func hardening():
+    hd := jwt.B64UrlEncode(`{"alg":"EdDSA"}`)
+    each body in ["{}", " {} ", "\n{\"a\":1}\t", "{", "{\"a\":\"b\"", "{}x", "{}}", "[]", "", "{\"a\":\"}"]:
+        show("payload [" + body + "]", signed(hd, jwt.B64UrlEncode(body)), RFC_PUB, opts())
+    end
+    each head in [`{"alg":"EdDSA"`, `{"alg":"EdDSA"} `, `{"alg":"EdDSA"}}`, `{"alg":"EdDSA","typ":"JWT"`]:
+        show("header [" + head + "]", signed(jwt.B64UrlEncode(head), jwt.B64UrlEncode("{}")), RFC_PUB, opts())
+    end
+    show("alg with escaped NUL", signed(jwt.B64UrlEncode(`{"alg":"EdDSA\u0000suffix"}`), jwt.B64UrlEncode("{}")), RFC_PUB, opts())
+    show("alg with escaped NUL at the end", signed(jwt.B64UrlEncode(`{"alg":"EdDSA\u0000"}`), jwt.B64UrlEncode("{}")), RFC_PUB, opts())
+    show("header with a literal NUL", signed("eyJhbGciOiJFZERTQSJ9AA", jwt.B64UrlEncode("{}")), RFC_PUB, opts())
+    show("payload with a literal NUL", signed(hd, "e30A"), RFC_PUB, opts())
+    show("payload with a NUL inside", signed(hd, "eyJhIjoiYgBjIn0"), RFC_PUB, opts())
+    show("payload without a NUL", signed(hd, "e30"), RFC_PUB, opts())
+end
+
+func exp_presence():
+    hd := jwt.B64UrlEncode(`{"alg":"EdDSA"}`)
+    mut need := opts()
+    need.require_exp = true
+    show("exp 0 present", signed(hd, jwt.B64UrlEncode(`{"exp":0}`)), RFC_PUB, opts())
+    show("exp 0 required", signed(hd, jwt.B64UrlEncode(`{"exp":0}`)), RFC_PUB, need)
+    show("exp absent", signed(hd, jwt.B64UrlEncode(`{}`)), RFC_PUB, opts())
+    show("exp absent required", signed(hd, jwt.B64UrlEncode(`{}`)), RFC_PUB, need)
+    show("exp 1 required", signed(hd, jwt.B64UrlEncode(`{"exp":1}`)), RFC_PUB, need)
+    show("nbf 0 present", signed(hd, jwt.B64UrlEncode(`{"nbf":0}`)), RFC_PUB, opts())
+    need.require_exp = false
+    need.require_nbf = true
+    show("nbf 0 required", signed(hd, jwt.B64UrlEncode(`{"nbf":0}`)), RFC_PUB, need)
+    need.require_nbf = false
+    need.require_iat = true
+    show("iat 0 required", signed(hd, jwt.B64UrlEncode(`{"iat":0}`)), RFC_PUB, need)
+end
+
+func big_numbers():
+    hd := jwt.B64UrlEncode(`{"alg":"EdDSA"}`)
+    each text in ["9223372036854775807", "9223372036854775808", "99999999999999999999999999", "-9223372036854775808", "-99999999999999999999999999"]:
+        show("exp " + text, signed(hd, jwt.B64UrlEncode(`{"exp":` + text + `}`)), RFC_PUB, opts())
+        show("nbf " + text, signed(hd, jwt.B64UrlEncode(`{"nbf":` + text + `}`)), RFC_PUB, opts())
+        show("iat " + text, signed(hd, jwt.B64UrlEncode(`{"iat":` + text + `}`)), RFC_PUB, opts())
+    end
+end
+
+func limits():
+    hd := jwt.B64UrlEncode(`{"alg":"EdDSA"}`)
+    top := 9223372036854775807 as i64
+    low := (0 as i64) - top - (1 as i64)
+    exp_past := signed(hd, jwt.B64UrlEncode(`{"exp":1699999999}`))
+    nbf_future := signed(hd, jwt.B64UrlEncode(`{"nbf":1700000100}`))
+    exp_far := signed(hd, jwt.B64UrlEncode(`{"exp":9223372036854775807}`))
+    mut o := opts()
+    o.leeway = top
+    show("leeway max, exp past", exp_past, RFC_PUB, o)
+    show("leeway max, nbf future", nbf_future, RFC_PUB, o)
+    o.leeway = low
+    show("leeway min, exp past", exp_past, RFC_PUB, o)
+    show("leeway min, nbf future", nbf_future, RFC_PUB, o)
+    o.leeway = 0 as i64
+    o.now = top
+    show("now max, exp far", exp_far, RFC_PUB, o)
+    show("now max, nbf future", nbf_future, RFC_PUB, o)
+    o.leeway = 5 as i64
+    show("now max, leeway 5, nbf future", nbf_future, RFC_PUB, o)
+    show("now max, leeway 5, exp far", exp_far, RFC_PUB, o)
+    o.leeway = low
+    show("now max, leeway min, exp far", exp_far, RFC_PUB, o)
+    o.now = low
+    o.leeway = top
+    show("now min, leeway max, exp past", exp_past, RFC_PUB, o)
+    o.leeway = low
+    show("now min, leeway min, nbf future", nbf_future, RFC_PUB, o)
+end
+
 func main:
     rfc_vectors()
     round_trip()
@@ -342,4 +420,8 @@ func main:
     times()
     tampering()
     fuzz()
+    hardening()
+    exp_presence()
+    big_numbers()
+    limits()
 end

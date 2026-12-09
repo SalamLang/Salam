@@ -37,8 +37,7 @@ CSS shown is what the web build writes.
 - A class chosen by a condition is a style `if` block with that condition.
 - Never write CSS. There is no utility class, no `style:` element and no
   raw CSS string. A CSS name that is not in the standard (`display`,
-  `box shadow`, `border radius`) builds for the web with warning W171 and
-  fails on native with E170.
+  `box shadow`, `border radius`) is error E170 on the web and on native.
 
 ## Base styles: what differs from Tailwind's preflight
 
@@ -715,9 +714,9 @@ same values. The base defaults above come from the same per-element table
 The differences:
 
 - A name that is not in the standard (an old CSS name such as `display`,
-  `flex wrap`, `box shadow`, `border radius` or `font family`) builds for
-  the web with warning W171, which names the standard form when there is
-  one, and is error E170 on native. Use the standard name.
+  `flex wrap`, `box shadow`, `border radius` or `font family`) is error E170
+  on the web and on native, and the message names the standard form when
+  there is one. Use the standard name.
 - On native desktop, `page.touch`, `page.reduced motion` and
   `page.high contrast` are always false for now.
 - On the web, environment conditions become `@media` rules when they can;

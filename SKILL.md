@@ -2777,8 +2777,8 @@ evenly`), `wrap`, `reverse`, `columns`/`rows` (`200, 1fr`,
 
 Old CSS-only names (`display`, `flex wrap`, `grid template columns`,
 `box sizing`, `border radius`, `box shadow`, `font family`) are not part of the
-standard: the web build still accepts them with warning W171 during the
-migration and the native build rejects them (E170). Use the standard form.
+standard: both the web and the native build reject them with error E170,
+which names the standard form when there is one. Use the standard form.
 
 ```salam
 //! mode: layout | title: Web page        // optional editor directive

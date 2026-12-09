@@ -563,11 +563,17 @@ A `str?` parameter counts as read only when every use is `IsSome()`, `IsNone()`,
 stored in a local that is only read, or joined into a new string. Returning,
 storing or handing on the option, or the text taken out of it, keeps it. A `str`
 passed for such a parameter (`f(s)` wraps it in an option) is then freed after
-the call like any other fresh local. A server function with a `str?` argument
-decodes the text, makes one clone and passes it as an option, so the clone is
-freed after the call when the function only reads it. When the function returns
-the text taken from the option (`ret x.UnwrapOr(w)`), the text still leaks:
-there is no returned-only mark for options.
+the call like any other fresh local. Only the option type of the core package
+is recognized: a type of your own that is called `Option_str`, or a generic
+`Option` of your own, keeps today's behavior.
+
+A server function with a `str?` argument decodes the text and, when the
+argument is present, makes one clone and passes it as an option, so the clone is
+freed after the call when the function only reads it. The generated code calls
+the function from one branch per present or absent argument (up to three
+optional text arguments), so a request without the argument allocates nothing.
+When the function returns the text taken from the option (`ret x.UnwrapOr(w)`),
+the text still leaks: there is no returned-only mark for options.
 
 ### Component state of a server rendered page
 

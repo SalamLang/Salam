@@ -505,11 +505,12 @@ step, when both of these are proven:
 - The catch body keeps nothing of `e`. It may read `e.kind`, `e.offset`,
   `e.line` and `e.column`, call `e.Is`, `e.ToStr` and `e.KindName`, pass
   `e.message`, `e.code`, `e.context` or `e.path` straight to `print` and its
-  variants, and join or compare those strings with other text. It uses only
+  variants, and join or compare those strings with other text, or call `Len`, `Includes`,
+  `StartsWith` or `EndsWith` on them (they return a number or a bool). It uses only
   plain statements, `if`, `until` and `repeat`.
 
-Anything else leaves the error as it is, including a method call on one of its
-strings such as `e.message.Len()`: copying or passing on `e`, storing one
+Anything else leaves the error as it is, including any other method call on one of
+its strings such as `e.message.Trim()`: copying or passing on `e`, storing one
 of its strings, freeing one by hand, calling `Release()` yourself, `throw`,
 `match`, `switch`, `each`, `defer` or a lambda. A body that always ends in
 `ret`, `break`, `continue` or `throw` is also left alone, and a path that
@@ -537,6 +538,16 @@ only a text it built itself is marked and a literal one is never freed. The
 messages of `json`, `query`, `envfile` and `regex` are literals.
 
 Still not freed: errors that pass through your own functions that do not meet the conditions above (a stored `Error`, a `try:` block, a call on a `dyn` value or through a function value, a generic function).
+
+### Parameter returned as is
+
+A function whose `str` parameter is only ever returned as it is (`ret s`,
+`ret c ? s : "x"`, or `ret g(s)` where `g` does the same) is marked
+returned-only for that slot. At `r := f(p)` the result `r` then counts as a
+second name for `p`, like `b := a`: `p` is freed at the end of its scope when
+every use of `r` only reads it, and kept alive when `r` is stored, returned or
+freed by hand. This is what frees the text argument of a server function that
+returns it.
 
 ### Component state of a server rendered page
 

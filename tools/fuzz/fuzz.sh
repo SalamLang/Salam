@@ -128,6 +128,9 @@ gen unclosed_backtick 'func main:\n    s := `never closed\n    println s\nend\n'
 gen unclosed_paren 'func main:\n    println (1\n    x := 2\n    println x\nend\n\nfunc other():\n    ret 1\nend\n'
 gen unclosed_bracket 'func main:\n    v := [1, 2\n    println v\nend\n'
 gen missing_end 'func main:\n    if true:\n        println 1\nend\n'
+gen layout_stray_quote_decl 'page:\n    \342\200\235 n := 0\nend\n'
+gen layout_stray_quote_in_decl_name 'page:\n    x \342\200\235 := 0\nend\n'
+gen component_stray_quote_decl 'component Other:\n  \342\200\235  n := 0\n    p   paragraph:\n        id = "other"\n    end\nend\n\npage:\n    title = "x"\nend\n'
 
 echo "fuzz: regress"
 for f in "$W"/regress/*.salam; do

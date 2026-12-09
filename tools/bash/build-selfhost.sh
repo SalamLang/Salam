@@ -21,7 +21,9 @@
 # one compile instead of two (a large saving inside QEMU).
 #
 # Env:
-#   SALAM_SEED   same as --seed
+#   SALAM_SEED             same as --seed
+#   SALAM_REQUIRE_CLEAN    1 fails the build when git status is not empty
+#   SALAM_OFFICIAL_BUILD   release or nightly, shown by `salam version`
 
 set -eu
 
@@ -76,7 +78,7 @@ while [ $# -gt 0 ]; do
         break
         ;;
     -h | --help)
-        sed -n '2,25p' "$0"
+        sed -n '2,27p' "$0"
         exit 0
         ;;
     *)
@@ -122,6 +124,22 @@ if [ -n "$(git -C "$ROOT" status --porcelain 2>/dev/null)" ]; then
 fi
 set -- "$@" "-dSALAM_VERSION=\"$STAMP_VERSION\"" "-dSALAM_GIT_COMMIT=\"$STAMP_COMMIT\""
 set -- "$@" "-dSALAM_GIT_DATE=\"$STAMP_DATE\"" "-dSALAM_GIT_DIRTY=\"$STAMP_DIRTY\""
+
+if [ "${SALAM_REQUIRE_CLEAN:-}" = 1 ]; then
+    changes=$(git -C "$ROOT" status --porcelain) || {
+        echo "error: SALAM_REQUIRE_CLEAN is set and git status failed in $ROOT" >&2
+        exit 1
+    }
+    if [ -n "$changes" ]; then
+        echo "error: SALAM_REQUIRE_CLEAN is set and the source tree is not clean:" >&2
+        printf '%s\n' "$changes" >&2
+        exit 1
+    fi
+fi
+case ${SALAM_OFFICIAL_BUILD:-} in
+release) set -- "$@" -DSALAM_OFFICIAL_RELEASE ;;
+nightly) set -- "$@" -DSALAM_OFFICIAL_NIGHTLY ;;
+esac
 
 # shellcheck disable=SC2086 # a caller-supplied flag list; splitting is wanted
 [ -n "$EXTRA" ] && set -- "$@" $EXTRA

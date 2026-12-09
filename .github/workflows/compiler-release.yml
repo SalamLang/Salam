@@ -18,6 +18,12 @@ on:
 env:
   # Release-gate test suites; set to "false" to ship a release while failing tests are fixed.
   RELEASE_TESTS: 'false'
+  SALAM_REQUIRE_CLEAN: '1'
+  SALAM_OFFICIAL_BUILD: >-
+    ${{ github.repository == 'SalamLang/Salam' && github.ref == 'refs/heads/main'
+    && ((github.event_name == 'workflow_dispatch' && inputs.nightly && 'nightly')
+    || (github.event_name == 'push' && startsWith(github.event.head_commit.message, 'release:') && 'release'))
+    || '' }}
   CCACHE_COMPRESS: '1'
   CCACHE_COMPRESSLEVEL: '9'
 
@@ -144,9 +150,9 @@ jobs:
       - name: Install dependencies (static LLVM + LLD + cross sysroot inputs)
         run: |
           echo 'Acquire::ForceIPv4 "true";' | sudo tee /etc/apt/apt.conf.d/99force-ipv4 >/dev/null
-          wget -4 -qO llvm.sh https://apt.llvm.org/llvm.sh
-          chmod +x llvm.sh
-          sudo ./llvm.sh 22
+          wget -4 -qO "$RUNNER_TEMP/llvm.sh" https://apt.llvm.org/llvm.sh
+          chmod +x "$RUNNER_TEMP/llvm.sh"
+          sudo "$RUNNER_TEMP/llvm.sh" 22
           sudo apt-get update
           sudo apt-get install -y build-essential ccache cmake ninja-build \
             llvm-22-dev liblld-22-dev libpolly-22-dev libclang-rt-22-dev \
@@ -902,13 +908,13 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: salam-macos-intel-seed-c
-          path: seed-c
+          path: ${{ runner.temp }}/seed-c
       - name: Compile the seed compiler natively
         run: |
           set -eu
-          mkdir -p seed
-          tar -xzf seed-c/intel-seed-c.tar.gz -C seed-c
-          cd seed-c/.salam-build
+          mkdir -p "$RUNNER_TEMP/seed"
+          tar -xzf "$RUNNER_TEMP/seed-c/intel-seed-c.tar.gz" -C "$RUNNER_TEMP/seed-c"
+          cd "$RUNNER_TEMP/seed-c/.salam-build"
           cat > cc-one.sh <<'EOF'
           #!/bin/sh
           exec clang -O1 -w -I. -c "$1" -o "${1%.c}.o"
@@ -916,13 +922,13 @@ jobs:
           chmod +x cc-one.sh
           find . -maxdepth 1 -name 'salam_mod_*.c' -print0 \
             | xargs -0 -n 1 -P "$(sysctl -n hw.ncpu)" ./cc-one.sh
-          clang -o "$GITHUB_WORKSPACE/seed/salam" salam_mod_*.o -lm -lpthread \
+          clang -o "$RUNNER_TEMP/seed/salam" salam_mod_*.o -lm -lpthread \
             -framework CoreFoundation -framework Security
           cd "$GITHUB_WORKSPACE"
-          file seed/salam
-          chmod +x seed/salam
-          echo "$PWD/seed" >> "$GITHUB_PATH"
-          seed/salam version
+          file "$RUNNER_TEMP/seed/salam"
+          chmod +x "$RUNNER_TEMP/seed/salam"
+          echo "$RUNNER_TEMP/seed" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/seed/salam" version
       - name: Build salam for macOS (embedded static LLVM)
         run: |
           set -eu
@@ -2326,9 +2332,9 @@ jobs:
       - name: Install dependencies (static LLVM + LLD + cross sysroot inputs)
         run: |
           echo 'Acquire::ForceIPv4 "true";' | sudo tee /etc/apt/apt.conf.d/99force-ipv4 >/dev/null
-          wget -4 -qO llvm.sh https://apt.llvm.org/llvm.sh
-          chmod +x llvm.sh
-          sudo ./llvm.sh 22
+          wget -4 -qO "$RUNNER_TEMP/llvm.sh" https://apt.llvm.org/llvm.sh
+          chmod +x "$RUNNER_TEMP/llvm.sh"
+          sudo "$RUNNER_TEMP/llvm.sh" 22
           sudo apt-get update
           sudo apt-get install -y build-essential ccache cmake ninja-build \
             llvm-22-dev liblld-22-dev libpolly-22-dev libclang-rt-22-dev \
@@ -3076,6 +3082,24 @@ jobs:
             echo "- .rpm: $RPM_COUNT file(s)"
             echo "- .pkg.tar.zst (Arch): $PACMAN_COUNT file(s)"
           } >> "$GITHUB_STEP_SUMMARY"
+      - name: The released compiler must report this commit as an official build
+        run: |
+          set -eu
+          for slug in linux-x86_64 linux-x86_64-musl; do
+            archive="release/salam-${VERSION}-${slug}.tar.gz"
+            if [ "$slug" = linux-x86_64-musl ] && [ ! -f "$archive" ]; then
+              continue
+            fi
+            dir=$(mktemp -d)
+            tar -xzf "$archive" -C "$dir"
+            said=$("$dir/salam-${slug}/salam" version)
+            printf '%s\n' "$said"
+            printf '%s\n' "$said" | grep -qx "commit:  ${GITHUB_SHA}" \
+              || { echo "::error::${slug} does not report commit ${GITHUB_SHA} from a clean tree"; exit 1; }
+            printf '%s\n' "$said" | grep -q '^origin:  official ' \
+              || { echo "::error::${slug} does not say it is an official build"; exit 1; }
+          done
+
       - name: Checksum and check the release files
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

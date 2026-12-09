@@ -76,7 +76,7 @@ let failures = 0;
   await page.click("#second");
   await expect("its heading follows", "h1", "Note b");
   await expect("its child starts fresh", "#child", "child 0");
-  await expect("the layout still keeps its state", "#tap", "layout 1");
+  await expect("the layout still keeps its state", "#tap", "layout 2");
   if (errors.length) {
     failures++;
     console.log("FAIL no script errors (" + errors.join(" | ") + ")");

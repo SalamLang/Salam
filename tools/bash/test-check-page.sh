@@ -30,7 +30,7 @@ check "clean entry file" main.salam --platform=web
 find . -type f | sort
 
 cp pages/index.salam "$work/index.keep"
-printf 'pub component Home:\n    paragraph: content = nothing_here end\nend\n' >pages/index.salam
+printf 'pub component Home:\n    if nothing_here:\n        paragraph: content = "x" end\n    end\nend\n' >pages/index.salam
 check "error in a page, project" .
 check "error in a page, file" main.salam --platform=web
 cp "$work/index.keep" pages/index.salam
@@ -47,3 +47,39 @@ mkdir "$work/persian" && cd "$work/persian" || exit 1
 printf '[package]\nname = "persian"\nversion = "0.1.0"\n\n[project]\ntype = "dsl"\nplatforms = ["web"]\n' >salam.toml
 printf '// زبان: فارسی\nصفحه:\n    پاراگراف:\n        محتوا = "درود"\n    پایان\nپایان\n' >main.salam
 check "persian page project" .
+
+native_project() {
+    mkdir "$work/$1" && cd "$work/$1" || exit 1
+    printf '[project]\ntype = "dsl"\nplatforms = [%s]\n' "$2" >salam.toml
+    cat >main.salam <<'SALAM'
+import gui.ui
+
+func tint(): str:
+    ret "#202020"
+end
+
+page:
+    title = "t"
+    background = tint()
+end
+
+func main:
+    ui.RunPageWith((): ret ui.NoPatches() end,
+        (b: ui.Builder): __salam_page(b) end, ui.Options { title = "t" })
+end
+SALAM
+}
+
+native_project desktop '"linux"'
+check "native project with its own main" .
+check "native project with its own main, file" main.salam
+sed 's/ret "#202020"/ret missing_name/' main.salam >"$work/main.broken"
+cp "$work/main.broken" main.salam
+check "error in a native project with its own main" .
+
+native_project phone '"android"'
+check "phone project with its own main" .
+
+native_project both '"web", "linux"'
+check "web and linux, checked as web" .
+check "web and linux, asked as linux" . --platform=linux

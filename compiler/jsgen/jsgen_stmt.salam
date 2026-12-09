@@ -7,6 +7,56 @@ include tok "../token.salam"
 include at "../ast.salam"
 include sm "../semantic/semantic.salam"
 
+func jsg_own_flag(a &: at.Ast, id: int): bool:
+    if id == 0 or at.KindOf(a, id) != at.AST_IDENTIFIER:
+        ret false
+    end
+    ret at.At(a, id).synthetic and jsg_own_flag_name(at.At(a, id).name)
+end
+
+func jsg_own_flag_name(name: str): bool:
+    n := str.Len(name)
+    if n <= 5 or not str.StartsWith(name, "__own"):
+        ret false
+    end
+    repeat 5 to n - 1 in i:
+        c := byte_at(name, i)
+        if c < 48 or c > 57:
+            ret false
+        end
+    end
+    ret true
+end
+
+func jsg_free_only(a &: at.Ast, id: int): bool:
+    if id == 0:
+        ret false
+    end
+    k := at.KindOf(a, id)
+    if k == at.AST_EXPR_STMT:
+        ret str.StartsWith(at.At(a, id).name, sm.SF_MARK)
+    end
+    if k == at.AST_DEFER:
+        ret jsg_free_only(a, at.At(a, id).a)
+    end
+    if k == at.AST_VAR_DECL:
+        ret at.At(a, id).synthetic and jsg_own_flag_name(at.At(a, id).name)
+    end
+    if k == at.AST_ASSIGN:
+        ret jsg_own_flag(a, at.At(a, id).a)
+    end
+    if k == at.AST_BLOCK:
+        repeat at.ChildCount(a, id) in i:
+            if not jsg_free_only(a, at.Child(a, id, i)):
+                ret false
+            end
+        end
+        ret true
+    end
+    ret k == at.AST_IF and at.At(a, id).c == 0 and jsg_own_flag(a, at.At(a, id).a) and
+        jsg_free_only(a, at.At(a, id).b)
+end
+
 func jsg_emit_defers_from(g &: Jg, s &: sm.Sema, a &: at.Ast, mark: int):
     mut i := g.fn_defers.Len()
     until i > mark:
@@ -227,6 +277,26 @@ func jsg_stmt_expr(g &: Jg, s &: sm.Sema, a &: at.Ast, e: int): str:
     ret sv
 end
 
+func jsg_touch_arg(a &: at.Ast, id: int): int:
+    if id == 0 or at.KindOf(a, id) != at.AST_EXPR_STMT:
+        ret -1
+    end
+    call := at.At(a, id).a
+    if call == 0 or at.KindOf(a, call) != at.AST_CALL or at.ChildCount(a, call) != 1:
+        ret -1
+    end
+    callee := at.At(a, call).a
+    if callee == 0 or at.KindOf(a, callee) != at.AST_IDENTIFIER or
+        not str.Equals(at.At(a, callee).name, "salamWsTouch"):
+        ret -1
+    end
+    mut v := 0 as i64
+    if not jsg_int_lit(a, at.Child(a, call, 0), v) or v < 0 as i64:
+        ret -1
+    end
+    ret v as int
+end
+
 func jsg_stmt_list(g &: Jg, s &: sm.Sema, a &: at.Ast, block: int):
     m := g.locals.Len()
     dmark := g.fn_defers.Len()
@@ -234,8 +304,28 @@ func jsg_stmt_list(g &: Jg, s &: sm.Sema, a &: at.Ast, block: int):
     cnt := bv.list.Len()
     mut i := 0
     until i < cnt:
-        jsg_stmt(g, s, a, bv.list.Get(i))
+        mut touched := g.batch_touch ? jsg_touch_arg(a, bv.list.Get(i)) : -1
+        if touched < 0:
+            jsg_stmt(g, s, a, bv.list.Get(i))
+            i++
+            continue
+        end
+        mut call := "salamWsTouch(" + str.FromInt(touched as i64)
         i++
+        until i < cnt:
+            next := bv.list.Get(i)
+            if jsg_free_only(a, next):
+                i++
+                continue
+            end
+            touched = jsg_touch_arg(a, next)
+            if touched < 0:
+                break
+            end
+            call += ", " + str.FromInt(touched as i64)
+            i++
+        end
+        cg_line(g, call + ");")
     end
     if jsg_list_terminates(a, block) == false:
         jsg_emit_defers_from(g, s, a, dmark)
@@ -504,6 +594,9 @@ func jsg_stmt(g &: Jg, s &: sm.Sema, a &: at.Ast, id: int):
         ret
     end
     n := at.Get(a, id)
+    if n.kind != at.AST_BLOCK and jsg_free_only(a, id):
+        ret
+    end
     if n.kind == at.AST_BLOCK:
         jsg_block(g, s, a, id)
         ret

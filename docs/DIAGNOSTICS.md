@@ -181,6 +181,7 @@ and `salam explain` can name them:
 | E422 | a `;`, which Salam does not use                |
 | E423 | a malformed numeric literal                    |
 | E424 | `else if` written instead of `else cond:`      |
+| E425 | a floating-point literal out of range for f64  |
 
 `tools/ci/audit-diag-codes.sh` lists the parser, lexer and semantic error
 sites that still have no code (`--count` prints only the number, `--max=N`

@@ -1090,11 +1090,16 @@ func ws_inst_has(inst: int, render: bool): bool:
     ret false
 end
 
-func ws_stores(lw &: LoLower, a &: at.Ast, nm: LnNames, inst: int, tn: str, render: bool): str:
+func ws_stores(lw &: LoLower, a &: at.Ast, nm: LnNames, inst: int, tn: str): str:
     mut s := ""
+    mut once := false
     repeat g_lo_ws_inst.Len() in n:
-        if g_lo_ws_inst.Get(n) != inst or ws_is_render(n) != render:
+        if g_lo_ws_inst.Get(n) != inst:
             continue
+        end
+        if ws_is_render(n) == once:
+            s += once ? "end\n" : "if salamWsFresh():\n"
+            once = not once
         end
         decl := g_lo_ws_decl.Get(n)
         wn := ws_name(n)
@@ -1112,6 +1117,9 @@ func ws_stores(lw &: LoLower, a &: at.Ast, nm: LnNames, inst: int, tn: str, rend
         if bound:
             s += "salamWsKept()\nend\n"
         end
+    end
+    if once:
+        s += "end\n"
     end
     ret s
 end
@@ -1188,13 +1196,11 @@ func ws_enter(lw &: LoLower, wc &: WsCtx, a &: at.Ast, nm: LnNames, inst: int): 
     tn := "__salam_t_" + is
     mut s := "salamWsSlot(" + is + ", " + parts + ")\n"
     s += tn + " := salamWsCur(" + is + ")\n"
-    if ws_inst_has(inst, false):
-        s += "if salamWsFresh():\n"
-        s += ws_stores(lw, a, nm, inst, tn, false)
-        s += "end\n"
-    end
-    s += ws_stores(lw, a, nm, inst, tn, true)
-    ret s
+    ret s + ws_stores(lw, a, nm, inst, tn)
+end
+
+func ws_ctl_if(wc &: WsCtx): bool:
+    ret wc.ctl.Len() > 0 and wc.ctl.Get(wc.ctl.Len() - 1) < 0
 end
 
 func ws_rm_off(wc &: WsCtx):
@@ -1614,7 +1620,10 @@ func ws_view_source(
                 _c := wc.ctl.Pop()
             end
         else str.Equals(tag, "wsin") and num >= 0:
-            if wc.rm_at.Len() > 0:
+            if wc.rm_at.Len() > 0 and ws_ctl_if(wc):
+                ws_rm_off(wc)
+                body += ws_enter(lw, wc, a, nm, num)
+            else wc.rm_at.Len() > 0:
                 if ws_inst_has(num, false):
                     ws_rm_off(wc)
                 end
@@ -1886,7 +1895,11 @@ func ws_mentions(a &: at.Ast, nid: int, name: str): bool:
 end
 
 func ws_init_needs(a &: at.Ast, inst: int, n: int): bool:
-    if not ws_is_render(n) or li_server_type(a, at.Get(a, g_lo_ws_decl.Get(n)).a) == 0:
+    if not ws_is_render(n):
+        ret true
+    end
+    if li_server_type(a, at.Get(a, g_lo_ws_decl.Get(n)).a) == 0 and not (n < g_lo_ws_calc.Len() and
+        g_lo_ws_calc.Get(n)):
         ret true
     end
     repeat g_lo_ws_inst.Len() in k:
@@ -2352,6 +2365,7 @@ function __salam_call_cache_get(key) {
     delete __salam_calls[key];
     return value;
 }
+//<calls
 window.__salam_call_key = __salam_call_key;
 function __salam_call_cache_text(key) {
     var value = __salam_call_cache_get(key);
@@ -2359,6 +2373,7 @@ function __salam_call_cache_text(key) {
 }
 window.__salam_call_cache_get = __salam_call_cache_get;
 window.__salam_call_cache_text = __salam_call_cache_text;
+//>calls
 `
 end
 
@@ -2967,6 +2982,9 @@ function salamWsTouch(i) {
         } else {
             Promise.resolve().then(__salam_flush);
         }
+    }
+    for (var n = 1; n < arguments.length; n++) {
+        salamWsTouch(arguments[n]);
     }
 }
 function __salam_find(i) {
@@ -3906,11 +3924,13 @@ function __salam_kids(p, cur, stop, list, fresh) {
         if (nl === 0) {
             return;
         }
+//<rows
         if (__salam_keeping) {
             for (i = 0; i < nl; i++) {
                 list[i] = __salam_unkeep(list[i]);
             }
         }
+//>rows
         if (__salam_marked) {
             for (i = 0; i < nl; i++) {
                 __salam_scan(list[i], fresh);
@@ -3995,6 +4015,7 @@ function __salam_kids(p, cur, stop, list, fresh) {
         u = news[i];
         j = src[i];
         if (j < 0) {
+//<rows
             if (__salam_keeping) {
                 for (var rk = u.i; rk <= u.j; rk++) {
                     list[rk] = __salam_unkeep(list[rk]);
@@ -4002,6 +4023,7 @@ function __salam_kids(p, cur, stop, list, fresh) {
                 u.a = list[u.i];
                 u.b = list[u.j];
             }
+//>rows
             for (var r = u.i; r <= u.j; r++) {
                 __salam_scan(list[r], fresh);
             }
@@ -4088,35 +4110,41 @@ function __salam_render(i, fresh) {
         }
     }
     var nw = null;
+//<rows
     if (rows && rows.length > 0) {
         nw = __salam_hydrating ? null : __salam_rows_make(i, html, rows);
         if (nw === null) {
             html = __salam_rows_join(html, rows);
         }
     }
-    if (nw !== null) {
-        __salam_last[i] = undefined;
-        if (__salam_rows_fast(i, nw, s, e, fresh)) {
-            window.__salam_inplace++;
-            return;
-        }
-    } else {
+//>rows
+    if (nw === null) {
         var prev = __salam_last[i];
         if (prev === html && !__salam_hydrating && s.nextSibling !== e) {
             return;
         }
         __salam_last[i] = __salam_forms(html) ? undefined : html;
         delete __salam_rf[i];
+//<rows
+    } else {
+        __salam_last[i] = undefined;
+        if (__salam_rows_fast(i, nw, s, e, fresh)) {
+            window.__salam_inplace++;
+            return;
+        }
+//>rows
     }
     var pm = __salam_marked;
     __salam_marked = nw === null && html.indexOf("<!--salam:") >= 0;
     __salam_keep = [];
     __salam_keeping = false;
+//<rows
     if (nw !== null) {
         html = __salam_rows_build(i, nw);
     } else if (html.indexOf("\u0001") >= 0) {
         html = __salam_rows_prep(i, html);
     }
+//>rows
     var t = document.createElement("template");
     t.innerHTML = html;
     __salam_declared(t.content);

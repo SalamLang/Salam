@@ -578,7 +578,6 @@ line, indented, then the nested children, then `end` on its own line.
 
 ```salam
 pub component Counter:
-    title = "Counter"
     n := 0
     heading:
         size = 1

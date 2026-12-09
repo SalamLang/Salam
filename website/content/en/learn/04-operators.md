@@ -25,7 +25,7 @@ Dividing two whole numbers gives a whole number: `17 / 5` is 3, and `%` gives wh
 Two details are worth remembering:
 
 - Division cuts toward zero, so `-7 / 2` is -3, and the remainder takes the sign of the left side, so `-7 % 2` is -1. A test such as `n % 2 == 1` therefore misses negative odd numbers; `n % 2 != 0` catches them all.
-- `%` also works on decimals, as C's `fmod` does: the result keeps the sign of the left number, so `-7.5 % 2.0` is `-1.5`, and `x % 0.0` is NaN. Dividing by a literal `0` is a compile error too, but a zero that turns up at runtime is not checked for you and can crash the program, so test the divisor first.
+- `%` also works on decimals, as C's `fmod` does: the result keeps the sign of the left number, so `-7.5 % 2.0` is `-1.5`, and `x % 0.0` is NaN. Dividing a whole number by a literal `0` is a compile error. A zero that turns up at runtime stops a development build with `runtime error: division by zero`, but a `--release` build does not promise that for types up to 64 bits, so test the divisor first; [when a number does not fit](/learn/types/#overflow) has the details.
 
 ## Powers {#power}
 

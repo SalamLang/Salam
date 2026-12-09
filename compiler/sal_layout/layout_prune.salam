@@ -1,0 +1,554 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package layout
+
+import str
+import mem
+
+const K_LO_PRUNE_TAGS := " a abbr article aside audio b bdi bdo blockquote button canvas caption cite code data datalist dd del details dfn dialog dl dt em embed fieldset figcaption figure footer h1 h2 h3 h4 h5 h6 header hr i iframe img input ins kbd label legend li main mark menu meter nav object ol output p picture pre progress q s samp section select small span strong sub summary sup svg table tbody td textarea tfoot th thead time tr u ul var video "
+
+const K_LO_PRUNE_TOKENS := " background foreground card card-foreground popover popover-foreground primary primary-foreground secondary secondary-foreground muted muted-foreground accent accent-foreground destructive destructive-foreground border input ring radius radius-sm radius-md radius-lg radius-xl "
+
+mut g_lo_prune_open := false
+
+struct LoPrune:
+    pub markup: str = ""
+    pub js: str = ""
+    pub dyn_variant: bool = false
+    pub dyn_size: bool = false
+    pub prefixes: Vector<str>
+end
+
+func lo_pr_name_byte(c: int): bool:
+    ret (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or (c >= 48 and c <= 57) or c == 45 or
+        c == 95
+end
+
+func lo_pr_plain_word(s: str): bool:
+    repeat str.Len(s) in i:
+        if not lo_pr_name_byte(byte_at(s, i)):
+            ret false
+        end
+    end
+    ret true
+end
+
+func lo_pr_skip_quote(s: str, from: int, n: int): int:
+    q := byte_at(s, from)
+    mut i := from + 1
+    until i < n:
+        c := byte_at(s, i)
+        if c == 92:
+            i += 2
+            continue
+        end
+        if c == q:
+            ret i + 1
+        end
+        i++
+    end
+    ret n
+end
+
+func lo_pr_find(s: str, from: int, n: int, stop: int): int:
+    mut depth := 0
+    mut i := from
+    until i < n:
+        c := byte_at(s, i)
+        if c == 34 or c == 39:
+            i = lo_pr_skip_quote(s, i, n)
+            continue
+        end
+        if c == 47 and i + 1 < n and byte_at(s, i + 1) == 42:
+            e := str.IndexFrom(s, "*/", i + 2)
+            i = e < 0 ? n : e + 2
+            continue
+        end
+        if depth == 0 and c == stop:
+            ret i
+        end
+        if c == 40 or c == 91 or c == 123:
+            depth++
+        else c == 41 or c == 93 or c == 125:
+            depth--
+        end
+        i++
+    end
+    ret n
+end
+
+func lo_pr_split(s: str, sep: int): Vector<str>:
+    mut out := Vector {} as Vector<str>
+    n := str.Len(s)
+    mut from := 0
+    until from < n:
+        e := lo_pr_find(s, from, n, sep)
+        out.Push(str.Substr(s, from, e - from))
+        from = e + 1
+    end
+    ret out
+end
+
+func lo_pr_free(parts: Vector<str>):
+    each part in parts:
+        mem.Free(part as void*)
+    end
+    parts.Free()
+end
+
+func lo_pr_after_tag(c: int): bool:
+    ret c == 62 or c == 32 or c == 47 or c == 92 or c == 34 or c == 39 or c == 96 or c == 36 or
+        c == 10 or c == 9 or c == 13
+end
+
+func lo_pr_has_tag_open(text: str, tag: str): bool:
+    needle := "<" + tag
+    n := str.Len(text)
+    mut p := 0
+    until true:
+        i := str.IndexFrom(text, needle, p)
+        if i < 0:
+            ret false
+        end
+        j := i + str.Len(needle)
+        if j >= n or lo_pr_after_tag(byte_at(text, j)):
+            ret true
+        end
+        p = i + 1
+    end
+end
+
+func lo_pr_tag_used(pr: LoPrune, tag: str): bool:
+    if lo_pr_has_tag_open(pr.markup, tag) or lo_pr_has_tag_open(pr.js, tag):
+        ret true
+    end
+    if str.Contains(
+        pr.js, "\"" + tag + "\""
+    ) or str.Contains(pr.js, "'" + tag + "'") or str.Contains(pr.js, "`" + tag + "`"):
+        ret true
+    end
+    if str.Len(tag) == 2 and byte_at(tag, 0) == 104 and byte_at(tag, 1) >= 49 and
+        byte_at(tag, 1) <= 54:
+        ret str.Contains(pr.js, "<h${") or str.Contains(
+            pr.js, "<h\"+"
+        ) or str.Contains(pr.js, "<h'+")
+    end
+    if str.Equals(tag, "tbody"):
+        ret lo_pr_tag_used(pr, "table") or lo_pr_tag_used(pr, "tr")
+    end
+    ret false
+end
+
+func lo_pr_literal_at(text: str, from: int): bool:
+    n := str.Len(text)
+    mut i := from
+    if i >= n or byte_at(text, i) != 61:
+        ret false
+    end
+    i++
+    if i < n and byte_at(text, i) == 92:
+        i++
+    end
+    if i >= n:
+        ret false
+    end
+    q := byte_at(text, i)
+    if q != 34 and q != 39:
+        ret false
+    end
+    i++
+    until i < n and lo_pr_name_byte(byte_at(text, i)):
+        i++
+    end
+    if i < n and byte_at(text, i) == 92:
+        i++
+    end
+    ret i < n and byte_at(text, i) == q
+end
+
+func lo_pr_dynamic_attr(text: str, attr: str): bool:
+    mut p := 0
+    until true:
+        i := str.IndexFrom(text, attr, p)
+        if i < 0:
+            ret false
+        end
+        if not lo_pr_literal_at(text, i + str.Len(attr)):
+            ret true
+        end
+        p = i + 1
+    end
+end
+
+func lo_pr_value_used(pr: LoPrune, attr: str, value: str): bool:
+    a := attr + "=\"" + value + "\""
+    b := attr + "=\\\"" + value + "\\\""
+    c := attr + "='" + value + "'"
+    ret str.Contains(
+        pr.markup, a
+    ) or str.Contains(pr.js, a) or str.Contains(pr.js, b) or str.Contains(pr.js, c)
+end
+
+func lo_pr_attr_possible(pr: LoPrune, body: str): bool:
+    sign := str.IndexOf(body, "=")
+    if sign <= 0:
+        ret true
+    end
+    attr := str.Substr(body, 0, sign)
+    variant := str.Equals(attr, "data-variant")
+    if not variant and not str.Equals(attr, "data-size"):
+        ret true
+    end
+    if variant ? pr.dyn_variant : pr.dyn_size:
+        ret true
+    end
+    quoted := str.Trim(str.Substr(body, sign + 1, str.Len(body) - sign - 1))
+    n := str.Len(quoted)
+    wrapped := n > 1 and (byte_at(quoted, 0) == 34 or byte_at(quoted, 0) == 39)
+    if wrapped and byte_at(quoted, n - 1) != byte_at(quoted, 0):
+        ret true
+    end
+    value := wrapped ? str.Substr(quoted, 1, n - 2) : quoted
+    if not lo_pr_plain_word(value):
+        ret true
+    end
+    ret lo_pr_value_used(pr, attr, value)
+end
+
+func lo_pr_selector_possible(pr: LoPrune, sel: str): bool:
+    s := str.Trim(sel)
+    n := str.Len(s)
+    mut i := 0
+    mut compound_start := true
+    until i < n:
+        c := byte_at(s, i)
+        if c == 32 or c == 62 or c == 43 or c == 126:
+            compound_start = true
+            i++
+            continue
+        end
+        if c == 40:
+            e := lo_pr_find(s, i + 1, n, 41)
+            before := str.Substr(s, 0, i)
+            if str.EndsWith(before, ":where") or str.EndsWith(before, ":is"):
+                if not lo_pr_list_possible(pr, str.Substr(s, i + 1, e - i - 1)):
+                    ret false
+                end
+            end
+            i = e + 1
+            compound_start = false
+            continue
+        end
+        if c == 91:
+            e := lo_pr_find(s, i + 1, n, 93)
+            if not lo_pr_attr_possible(pr, str.Substr(s, i + 1, e - i - 1)):
+                ret false
+            end
+            i = e + 1
+            compound_start = false
+            continue
+        end
+        if compound_start and lo_pr_name_byte(c):
+            mut j := i
+            until j < n and lo_pr_name_byte(byte_at(s, j)):
+                j++
+            end
+            tag := str.Substr(s, i, j - i)
+            if str.Contains(K_LO_PRUNE_TAGS, " " + tag + " ") and not lo_pr_tag_used(pr, tag):
+                ret false
+            end
+            i = j
+            compound_start = false
+            continue
+        end
+        compound_start = false
+        i++
+    end
+    ret true
+end
+
+func lo_pr_list_possible(pr: LoPrune, list: str): bool:
+    parts := lo_pr_split(list, 44)
+    defer lo_pr_free(parts)
+    each part in parts:
+        if lo_pr_selector_possible(pr, part):
+            ret true
+        end
+    end
+    ret parts.Len() == 0
+end
+
+func lo_pr_scan_prefixes(pr &: LoPrune, text: str):
+    n := str.Len(text)
+    mut p := 0
+    until true:
+        i := str.IndexFrom(text, "--", p)
+        if i < 0:
+            ret
+        end
+        mut j := i + 2
+        until j < n and lo_pr_name_byte(byte_at(text, j)):
+            j++
+        end
+        p = j
+        if j > i + 2 and j < n and byte_at(text, j - 1) == 45:
+            c := byte_at(text, j)
+            if c == 34 or c == 39 or c == 36 or c == 96:
+                pr.prefixes.Push(str.Substr(text, i, j - i))
+            end
+        end
+    end
+end
+
+func lo_pr_prop_used(pr: LoPrune, refs: str, name: str): bool:
+    each prefix in pr.prefixes:
+        if str.StartsWith(name, prefix):
+            ret true
+        end
+    end
+    n := str.Len(refs)
+    mut p := 0
+    until true:
+        i := str.IndexFrom(refs, name, p)
+        if i < 0:
+            ret false
+        end
+        j := i + str.Len(name)
+        if j >= n or not lo_pr_name_byte(byte_at(refs, j)):
+            mut k := j
+            until k < n and byte_at(refs, k) == 32:
+                k++
+            end
+            if k >= n or byte_at(refs, k) != 58:
+                ret true
+            end
+        end
+        p = i + 1
+    end
+end
+
+func lo_pr_decl_name(decl: str): str:
+    colon := str.IndexOf(decl, ":")
+    ret colon < 0 ? "" : str.Trim(str.Substr(decl, 0, colon))
+end
+
+func lo_pr_known_token(name: str): bool:
+    if str.StartsWith(name, "--ds-") or str.StartsWith(name, "--chart-") or str.StartsWith(
+        name, "--sidebar"
+    ):
+        ret true
+    end
+    ret str.Len(name) > 2 and str.Contains(
+        K_LO_PRUNE_TOKENS, " " + str.Substr(name, 2, str.Len(name) - 2) + " "
+    )
+end
+
+func lo_pr_tokens(pr: LoPrune, body: str, outside: str, user_tokens: str): str:
+    decls := lo_pr_split(body, 59)
+    defer lo_pr_free(decls)
+    mut keep := Vector {} as Vector<int>
+    defer keep.Free()
+    mut refs := outside
+    each d in decls:
+        name := lo_pr_decl_name(d)
+        mut held := not lo_pr_known_token(name)
+        if not held and str.Len(user_tokens) > 0:
+            held = str.Contains(user_tokens, str.Substr(name, 2, str.Len(name) - 2))
+        end
+        keep.Push(held ? 1 : 0)
+        if held:
+            refs += ";" + d
+        end
+    end
+    mut more := true
+    until more:
+        more = false
+        repeat decls.Len() in i:
+            if keep.Get(i) == 0 and lo_pr_prop_used(pr, refs, lo_pr_decl_name(decls.Get(i))):
+                keep.Set(i, 1)
+                refs += ";" + decls.Get(i)
+                more = true
+            end
+        end
+    end
+    mut out := str.NewBuilder()
+    defer str.BufFree(out)
+    mut first := true
+    repeat decls.Len() in i:
+        if keep.Get(i) != 0:
+            if not first:
+                str.BufAppend(out, ";")
+            end
+            str.BufAppend(out, decls.Get(i))
+            first = false
+        end
+    end
+    ret str.BufStr(out)
+end
+
+func lo_pr_resets(pr: LoPrune, body: str, css: str): str:
+    if not str.Contains(body, ":initial"):
+        ret body
+    end
+    decls := lo_pr_split(body, 59)
+    defer lo_pr_free(decls)
+    mut out := str.NewBuilder()
+    defer str.BufFree(out)
+    mut first := true
+    each d in decls:
+        name := lo_pr_decl_name(d)
+        if str.StartsWith(name, "--salam-") and str.EndsWith(
+            str.Trim(d), ":initial"
+        ) and not lo_pr_prop_used(pr, css, name) and not lo_pr_prop_used(
+            pr, pr.js, name
+        ) and not lo_pr_prop_used(
+            pr, pr.markup, name
+        ):
+            continue
+        end
+        if not first:
+            str.BufAppend(out, ";")
+        end
+        str.BufAppend(out, d)
+        first = false
+    end
+    ret str.BufStr(out)
+end
+
+func lo_pr_rules(pr: LoPrune, css: str): str:
+    n := str.Len(css)
+    mut out := str.NewBuilder()
+    defer str.BufFree(out)
+    mut from := 0
+    until from < n:
+        open := lo_pr_find(css, from, n, 123)
+        semi := lo_pr_find(css, from, open, 59)
+        if semi < open:
+            str.BufAppend(out, str.Substr(css, from, semi + 1 - from))
+            from = semi + 1
+            continue
+        end
+        if open >= n:
+            str.BufAppend(out, str.Substr(css, from, n - from))
+            break
+        end
+        close := lo_pr_find(css, open + 1, n, 125)
+        end_at := close < n ? close + 1 : n
+        prelude := str.Trim(str.Substr(css, from, open - from))
+        if str.StartsWith(
+            prelude, "@"
+        ) or str.StartsWith(prelude, "/") or lo_pr_list_possible(pr, prelude):
+            str.BufAppend(out, str.Substr(css, from, end_at - from))
+        end
+        from = end_at
+    end
+    ret str.BufStr(out)
+end
+
+func lo_pr_decls(pr: LoPrune, css: str, tokens: bool, user_tokens: str): str:
+    n := str.Len(css)
+    mut out := str.NewBuilder()
+    defer str.BufFree(out)
+    mut from := 0
+    until from < n:
+        open := lo_pr_find(css, from, n, 123)
+        if open >= n:
+            str.BufAppend(out, str.Substr(css, from, n - from))
+            break
+        end
+        close := lo_pr_find(css, open + 1, n, 125)
+        prelude := str.Trim(str.Substr(css, from, open - from))
+        mut body := str.Substr(css, open + 1, close - open - 1)
+        if not str.StartsWith(prelude, "@"):
+            body = lo_pr_resets(pr, body, css)
+            if tokens and str.Equals(prelude, ":root") and str.Contains(body, "--background:"):
+                outside := str.Substr(css, 0, from) + str.Substr(
+                    css, close, n - close
+                ) + pr.markup + pr.js
+                body = lo_pr_tokens(pr, body, outside, user_tokens)
+            end
+        end
+        str.BufAppend(out, str.Substr(css, from, open + 1 - from))
+        str.BufAppend(out, body)
+        if close >= n:
+            break
+        end
+        str.BufAppend(out, "}")
+        from = close + 1
+    end
+    ret str.BufStr(out)
+end
+
+func lo_pr_user_tokens(body_attr: str): str:
+    key := "data-tokens=\""
+    i := str.IndexOf(body_attr, key)
+    if i < 0:
+        ret ""
+    end
+    start := i + str.Len(key)
+    e := str.IndexFrom(body_attr, "\"", start)
+    ret e < 0 ? "" : str.Substr(body_attr, start, e - start)
+end
+
+func lo_pr_keep_css():
+    g_lo_prune_open = true
+end
+
+pub func PruneReset():
+    g_lo_prune_open = false
+end
+
+pub func PruneNote(page_code: str):
+    each sink in [
+        "salam_js", "salamWsSvg", "innerHTML", "outerHTML", "insertAdjacentHTML", "createElement",
+        "document.", "<${"
+    ]:
+        if str.Contains(page_code, sink):
+            g_lo_prune_open = true
+        end
+    end
+end
+
+pub func PruneCss(r &: Result):
+    if g_lo_prune_open or g_lo_lazy_count > 0 or str.Len(r.css) == 0:
+        ret
+    end
+    markup := r.html + r.head
+    if str.Contains(r.html, "<script") or str.Contains(r.head, "<script src") or str.Contains(
+        markup, "contenteditable"
+    ) or str.Contains(r.js, "contenteditable"):
+        ret
+    end
+    mut pr := LoPrune { prefixes = Vector {} as Vector<str> }
+    defer lo_pr_free(pr.prefixes)
+    pr.markup = markup
+    pr.js = r.js
+    pr.dyn_variant = lo_pr_dynamic_attr(
+        markup, "data-variant"
+    ) or lo_pr_dynamic_attr(r.js, "data-variant") or str.Contains(
+        r.js, "dataset.variant"
+    )
+    pr.dyn_size = lo_pr_dynamic_attr(
+        markup, "data-size"
+    ) or lo_pr_dynamic_attr(r.js, "data-size") or str.Contains(
+        r.js, "dataset.size"
+    )
+    lo_pr_scan_prefixes(pr, r.js)
+    lo_pr_scan_prefixes(pr, markup)
+    rules := lo_pr_rules(pr, r.css)
+    tokens := not str.Contains(r.head, "stylesheet") and not str.Contains(r.head, "@import") and
+        not str.Contains(r.css, "@import")
+    user_tokens := lo_pr_user_tokens(r.body_attr)
+    r.css = lo_pr_decls(pr, rules, tokens, user_tokens)
+end

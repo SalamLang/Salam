@@ -987,6 +987,40 @@ func lay_white_space_instead(text: str): str:
     ret ""
 end
 
+func lay_condition_runtime(s &: Sema, a &: at.Ast, nid: int): bool:
+    if at.KindOf(a, nid) != at.AST_TERNARY:
+        ret false
+    end
+    t := at.Get(a, nid)
+    ret lay_list_runtime(s, a, t.a) != 0 or lay_condition_runtime(s, a, t.b) or lay_condition_runtime(s, a, t.c)
+end
+
+func lay_take_known_branch(s &: Sema, a &: at.Ast, aid: int): int:
+    vid := at.Get(a, aid).a
+    if at.KindOf(a, vid) != at.AST_TERNARY or lay_condition_runtime(s, a, vid):
+        ret vid
+    end
+    mut cx := LayFoldCx { prog = s.program }
+    defer cx.used.Free()
+    defer cx.shadow.Free()
+    chosen := lay_known_branch(cx, a, vid)
+    if chosen == vid or chosen == 0:
+        ret vid
+    end
+    repeat cx.used.Len() in i:
+        usid := lay_const_sym(s, cx.used.Get(i))
+        if usid != 0:
+            mut usy := s.syms.Get(usid)
+            usy.used = true
+            sym_put(s, usid, usy)
+        end
+    end
+    mut picked := at.Get(a, aid)
+    picked.a = chosen
+    at.Put(a, aid, picked)
+    ret chosen
+end
+
 func lay_check_style_attr(
     s &: Sema, a &: at.Ast, aid: int, _ei: int, name: str, sa: StyleAttr, runtime: bool
 ): bool:
@@ -994,6 +1028,7 @@ func lay_check_style_attr(
     if vid == 0:
         ret false
     end
+    vid = lay_take_known_branch(s, a, aid)
     if lay_has_empty_fallback(a, vid):
         vid = lay_text_branch(s, a, vid)
     end
@@ -2729,6 +2764,70 @@ func lay_check_pascal_name(s &: Sema, a &: at.Ast, nid: int):
     )
 end
 
+func lay_is_document_setting(name: str): bool:
+    if str.Equals(name, "title") or str.Equals(name, "عنوان") or str.Equals(
+        name, "page.Guard"
+    ) or str.Equals(
+        name, "صفحه.نگهبان"
+    ) or str.Equals(name, "guard") or str.Equals(name, "نگهبان") or str.Equals(
+        name, "redirect"
+    ) or str.Equals(name, "هدایت") or str.Equals(name, "route") or str.Equals(
+        name, "مسیر"
+    ) or str.Equals(name, "prerender") or lp.IdentEqual(name, "پیش ساخت") or str.Equals(
+        name, "alternate"
+    ) or lp.IdentEqual(
+        name, "زبان جایگزین"
+    ) or str.Equals(name, "status") or lp.IdentEqual(name, "کد وضعیت"):
+        ret true
+    end
+    page := lay_elem_by_key("page")
+    ai := lay_attr_for(page, lay_attr_key_for(page, name))
+    ret ai >= 0 and lay_csv_has(g_lay_attrs.Get(ai).scope, "page")
+end
+
+func lay_loose_attrs(a &: at.Ast, nid: int, settings: bool, out &: Vector<int>):
+    if nid == 0:
+        ret
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_IF:
+        lay_loose_attrs(a, n.b, settings, out)
+        lay_loose_attrs(a, n.c, settings, out)
+        ret
+    end
+    repeat at.ChildCount(a, nid) in i:
+        cid := at.Child(a, nid, i)
+        c := at.Get(a, cid)
+        if c.kind == at.AST_IF:
+            lay_loose_attrs(a, cid, settings, out)
+        else c.kind == at.AST_EACH:
+            lay_loose_attrs(a, c.b, settings, out)
+        else c.kind == at.AST_LAYOUT_ATTR and str.Len(c.name) > 0 and not c.synthetic:
+            if lay_is_handler(c.name) or str.Equals(c.name, "include") or str.Equals(
+                lay_attr_key(c.name), "include"
+            ):
+                continue
+            end
+            if lay_is_document_setting(c.name) == settings:
+                out.Push(cid)
+            end
+        end
+    end
+end
+
+func sema_check_component_attrs(s &: Sema, a &: at.Ast, nid: int):
+    d := at.Get(a, nid)
+    mut loose := Vector {} as Vector<int>
+    defer loose.Free()
+    lay_loose_attrs(a, d.a, false, loose)
+    each aid in loose:
+        name := at.Get(a, aid).name
+        serr_help(
+            s, 437, span_of(a, aid), LayoutLooseAttrMessage(name, d.name), LayoutLooseAttrHelp(name)
+        )
+    end
+end
+
 func sema_check_layout_component(s &: Sema, a &: at.Ast, nid: int):
     if at.KindOf(a, nid) == at.AST_LAYOUT_COMPONENT:
         lay_check_pascal_name(s, a, nid)
@@ -2758,6 +2857,7 @@ func sema_check_layout_component(s &: Sema, a &: at.Ast, nid: int):
     ck.stack.Push(lay_elem_by_key("page"))
     ck.top = at.Get(a, nid).a
     lay_comp_check_items(s, a, at.Get(a, nid).a, ck)
+    sema_check_component_attrs(s, a, nid)
 end
 
 // lay_hook_returns reports a `ret` with a value in the body of a hook,
@@ -3193,4 +3293,24 @@ pub func LayoutPlayIsAnimation(a &: at.Ast, vid: int): bool:
     end
     ret v.value_kind != tok.TV_STRING or
         not (str.Contains(v.value_str, "(") or str.Contains(v.value_str, "="))
+end
+
+pub func LayoutLooseAttrs(a &: at.Ast, body: int, settings: bool, out &: Vector<int>):
+    lay_ensure()
+    lay_loose_attrs(a, body, settings, out)
+end
+
+pub func LayoutLooseAttrMessage(name: str, comp: str): str:
+    ret co.Format2(
+        i18.Tr("'%s' cannot be written directly in component '%s': a component is not an element"),
+        co.ArgStr(str.Replace(name, "_", " ")),
+        co.ArgStr(comp)
+    )
+end
+
+pub func LayoutLooseAttrHelp(name: str): str:
+    ret co.Format1(
+        i18.Tr("put it inside an element, for example 'box: %s = ... end'"),
+        co.ArgStr(str.Replace(name, "_", " "))
+    )
 end

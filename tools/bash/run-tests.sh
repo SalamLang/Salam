@@ -702,14 +702,18 @@ run_worker() {
             html="$WORK/page_${jobid}_$$.html"
             buildlog="$WORK/page_${jobid}_$$.log"
             pflags=$(grep -oE '(FLAGS|پرچم): .*' "$f" | head -1 | sed -E 's/^(FLAGS|پرچم): //' | tr -d '\r')
+            pmin=--no-minify
+            grep -qE '^// MINIFIED' "$f" && pmin=
             # shellcheck disable=SC2086
-            "$SALAM_ABS" build "$f" --platform=web --inline --no-minify --output="$html" --no-color --log-level=error --lang="$lang" $pflags >"$buildlog" 2>&1
+            "$SALAM_ABS" build "$f" --platform=web --inline $pmin --output="$html" --no-color --log-level=error --lang="$lang" $pflags >"$buildlog" 2>&1
             lmiss=""
             lbad=""
             lfirst=""
             if [ -f "$html" ]; then
                 novel="$html.novel"
-                if [ -f "$WORK/page_empty_$lang.html" ]; then
+                if [ -z "$pmin" ]; then
+                    : >"$novel"
+                elif [ -f "$WORK/page_empty_$lang.html" ]; then
                     grep -vxFf "$WORK/page_empty_$lang.html" "$html" >"$novel"
                 else
                     : >"$novel"
@@ -1118,8 +1122,12 @@ if want tools; then
     if [ "$(uname -sm 2>/dev/null)" = "Linux x86_64" ] && command -v clang >/dev/null 2>&1; then
         add_job script "tools/en/llvm-pkg-cache" "tools/bash/test-llvm-pkg-cache.sh" "en" "tests/en/tools/llvm_pkg_cache.out"
     fi
+    add_job script "tools/en/platform-entry" "tools/bash/test-platform-entry.sh" "en" "tests/en/tools/platform_entry.out"
     add_job script "tools/en/project-file" "tools/bash/test-project-file.sh" "en" "tests/en/tools/project_file.out"
     add_job script "tools/en/check-page" "tools/bash/test-check-page.sh" "en" "tests/en/tools/check_page.out"
+    case "$(uname -s 2>/dev/null)" in
+    Linux | Darwin) add_job script "tools/en/std-layout-warnings" "tools/bash/test-std-layout-warnings.sh" "en" "tests/en/tools/std_layout_warnings.out" ;;
+    esac
     if command -v curl >/dev/null 2>&1; then
         case "$(uname -s 2>/dev/null)" in
         Linux | Darwin) add_job script "tools/en/exec-page" "tools/bash/test-exec-page.sh" "en" "tests/en/tools/exec_page.out" ;;

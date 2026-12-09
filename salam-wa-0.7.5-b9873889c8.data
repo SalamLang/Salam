@@ -72247,7 +72247,7 @@ end
 if n < 0 or (n > 0 and msg == null):
 ret false
 end
-ret tls.Ed25519Verify(pubk, msg, n, sig)
+ret tls.Ed25519VerifyStrict(pubk, msg, n, sig)
 end
 @en "GenerateSeedHex"
 @fa "ساخت بذر شانزدهی"
@@ -345487,6 +345487,302 @@ __salc_error_2eOSError_1425010701167
 function __salc_error_2eOSError_1425010701(o) {
     return { code: o.code, message: o.message, operation: o.operation, path: o.path, system__code: o.system__code };
 }
+@en "jwt/eddsa"
+@fa "ای دی دی اس ای"
+package eddsa
+import str
+import mem
+import jwt
+import crypto.ed25519
+@en "algorithm"
+@fa "الگوریتم"
+pub const algorithm := "EdDSA"
+const _KEY_TEXT := 43
+const _SIG_TEXT := 86
+func _err(kind: ErrorKind, code: str, message: str): Error:
+ret Error.New(kind, message).WithCode(code).Wrap("jwt")
+end
+func _release(s: str):
+if s.Len() > 0: mem.Free(s as void*) end
+end
+func _decode(text: str, out: void*, size: int, text_len: int): bool:
+if text.Len() != text_len:
+ret false
+end
+try:
+got := jwt.B64UrlDecodeBytes(text, out, size)
+if got != size:
+ret false
+end
+catch e:
+e.Release()
+ret false
+end
+again := jwt.B64UrlEncodeBytes(out, size)
+same := again == text
+_release(again)
+ret same
+end
+func _load_seed(seed_text: str, seed: void*) throw:
+if not _decode(seed_text, seed, 32, _KEY_TEXT):
+throw _err(ErrorKind.InvalidArgument, "jwt.bad_key", "key is not 32 bytes of base64url")
+end
+end
+func _signing_input(payload_json: str, kid: str): str:
+header := jwt.HeaderJSON(algorithm, kid)
+head64 := jwt.B64UrlEncode(header)
+body64 := jwt.B64UrlEncode(payload_json)
+mut sb := str.NewBuilder()
+defer str.BufFree(sb)
+str.BufAppend(sb, head64)
+str.BufAppend(sb, ".")
+str.BufAppend(sb, body64)
+_release(header)
+_release(head64)
+_release(body64)
+ret str.BufStr(sb)
+end
+func _sign_text(signing_input: str, seed: void*): str:
+sig := mem.AllocateZeroed(64 as u64)
+defer mem.Free(sig)
+ed25519.Sign(seed, signing_input as void*, signing_input.Len(), sig)
+ret jwt.B64UrlEncodeBytes(sig, 64)
+end
+func _check_signature(t: jwt.Token, pubk: void*): bool:
+sig := mem.AllocateZeroed(64 as u64)
+defer mem.Free(sig)
+if not _decode(t.signature, sig, 64, _SIG_TEXT):
+ret false
+end
+ret ed25519.Verify(
+pubk, 32, t.signing_input as void*, t.signing_input.Len(), sig, 64
+)
+end
+func _rejected(code: str, message: str): Error:
+ret _err(ErrorKind.PermissionDenied, code, message)
+end
+func _object_json(text: str): bool:
+n := text.Len()
+bp := text as void* as i8*
+mut i := 0
+until i < n and (bp[i] == 32 or bp[i] == 9 or bp[i] == 10 or bp[i] == 13):
+i++
+end
+if i >= n or bp[i] != 123:
+ret false
+end
+mut depth := 0
+until i < n:
+c := bp[i]
+if c == 34:
+i++
+until i < n and bp[i] != 34:
+if bp[i] == 92:
+i++
+end
+i++
+end
+if i >= n:
+ret false
+end
+else c == 123 or c == 91:
+depth++
+else c == 125 or c == 93:
+depth--
+if depth < 0:
+ret false
+end
+if depth == 0:
+i++
+until i < n and (bp[i] == 32 or bp[i] == 9 or bp[i] == 10 or bp[i] == 13):
+i++
+end
+ret i == n
+end
+end
+i++
+end
+ret false
+end
+func _decoded_len(n: int): int:
+ret n / 4 * 3 + (n % 4 == 2 ? 1 : (n % 4 == 3 ? 2 : 0))
+end
+func _segments_intact(t: jwt.Token): bool:
+total := t.signing_input.Len()
+bp := t.signing_input as void* as i8*
+mut dot := 0
+until dot < total and bp[dot] != 46:
+dot++
+end
+if dot >= total:
+ret false
+end
+if _decoded_len(dot) != t.header_json.Len():
+ret false
+end
+ret _decoded_len(total - dot - 1) == t.payload_json.Len()
+end
+func _escaped_nul(text: str): bool:
+n := text.Len()
+bp := text as void* as i8*
+mut i := 0
+until i + 5 < n:
+if bp[i] == 92 and bp[i + 1] == 117 and bp[i + 2] == 48 and bp[i + 3] == 48 and bp[i + 4] == 48 and bp[i + 5] == 48:
+ret true
+end
+i++
+end
+ret false
+end
+func _check_token(t: jwt.Token, pub_text: str, opts: jwt.Options) throw:
+if _escaped_nul(t.header_json) or t.alg != algorithm:
+throw _rejected("jwt.alg_mismatch", "algorithm mismatch")
+end
+pubk := mem.AllocateZeroed(32 as u64)
+defer mem.Free(pubk)
+if not _decode(pub_text, pubk, 32, _KEY_TEXT):
+throw _err(ErrorKind.InvalidArgument, "jwt.bad_key", "key is not 32 bytes of base64url")
+end
+try jwt.CheckHeader(t, opts)
+if not _segments_intact(t):
+throw _err(ErrorKind.Syntax, "jwt.bad_json", "header or payload holds a NUL byte")
+end
+if not _object_json(t.header_json):
+throw _err(ErrorKind.Syntax, "jwt.bad_json", "header is not a JSON object")
+end
+if not _object_json(t.payload_json):
+throw _err(ErrorKind.Syntax, "jwt.bad_json", "payload is not a JSON object")
+end
+if not _check_signature(t, pubk):
+throw _rejected("jwt.bad_signature", "signature does not match")
+end
+try jwt.CheckClaims(t, opts)
+end
+@en "GenerateSeed"
+@fa "ساخت بذر"
+pub func GenerateSeed(): str:
+seed := mem.AllocateZeroed(32 as u64)
+defer mem.Free(seed)
+ed25519.GenerateSeed(seed)
+out := jwt.B64UrlEncodeBytes(seed, 32)
+mem.Set(seed, 0, 32 as u64)
+ret out
+end
+@en "PublicKey"
+@fa "کلید عمومی"
+pub func PublicKey(seed_text: str): str throw:
+seed := mem.AllocateZeroed(32 as u64)
+defer mem.Free(seed)
+pubk := mem.AllocateZeroed(32 as u64)
+defer mem.Free(pubk)
+try:
+_load_seed(seed_text, seed)
+catch e:
+mem.Set(seed, 0, 32 as u64)
+throw e
+end
+ed25519.PublicKey(seed, pubk)
+mem.Set(seed, 0, 32 as u64)
+ret jwt.B64UrlEncodeBytes(pubk, 32)
+end
+@en "SignInput"
+@fa "امضای ورودی"
+pub func SignInput(signing_input: str, seed_text: str): str throw:
+seed := mem.AllocateZeroed(32 as u64)
+defer mem.Free(seed)
+try:
+_load_seed(seed_text, seed)
+catch e:
+mem.Set(seed, 0, 32 as u64)
+throw e
+end
+out := _sign_text(signing_input, seed)
+mem.Set(seed, 0, 32 as u64)
+ret out
+end
+@en "VerifyInput"
+@fa "تایید ورودی"
+pub func VerifyInput(signing_input: str, signature: str, pub_text: str): bool:
+pubk := mem.AllocateZeroed(32 as u64)
+defer mem.Free(pubk)
+sig := mem.AllocateZeroed(64 as u64)
+defer mem.Free(sig)
+if not _decode(pub_text, pubk, 32, _KEY_TEXT):
+ret false
+end
+if not _decode(signature, sig, 64, _SIG_TEXT):
+ret false
+end
+ret ed25519.Verify(pubk, 32, signing_input as void*, signing_input.Len(), sig, 64)
+end
+@en "SignJSON"
+@fa "امضای جیسون"
+pub func SignJSON(payload_json: str, kid: str, seed_text: str): str throw:
+seed := mem.AllocateZeroed(32 as u64)
+defer mem.Free(seed)
+try:
+_load_seed(seed_text, seed)
+catch e:
+mem.Set(seed, 0, 32 as u64)
+throw e
+end
+signing_input := _signing_input(payload_json, kid)
+signature := _sign_text(signing_input, seed)
+mem.Set(seed, 0, 32 as u64)
+mut sb := str.NewBuilder()
+defer str.BufFree(sb)
+str.BufAppend(sb, signing_input)
+str.BufAppend(sb, ".")
+str.BufAppend(sb, signature)
+_release(signing_input)
+_release(signature)
+ret str.BufStr(sb)
+end
+@en "SignWithKid"
+@fa "امضا با شناسه کلید"
+pub func SignWithKid(c: jwt.Claims, kid: str, seed_text: str): str throw:
+payload := jwt.ClaimsJSON(c)
+defer mem.Free(payload as void*)
+ret try SignJSON(payload, kid, seed_text)
+end
+@en "Sign"
+@fa "امضا"
+pub func Sign(c: jwt.Claims, seed_text: str): str throw:
+payload := jwt.ClaimsJSON(c)
+defer mem.Free(payload as void*)
+ret try SignJSON(payload, "", seed_text)
+end
+@en "DefaultOptions"
+@fa "گزینه های پیش فرض"
+pub func DefaultOptions(): jwt.Options:
+ret jwt.Options { alg = algorithm }
+end
+@en "Verify"
+@fa "تایید"
+pub func Verify(token: str, pub_text: str, opts: jwt.Options): jwt.Token throw:
+mut t := try jwt.Decode(token)
+try:
+_check_token(t, pub_text, opts)
+catch e:
+jwt.FreeToken(t)
+throw e
+end
+t.valid = true
+ret t
+end
+@en "IsValid"
+@fa "معتبر است"
+pub func IsValid(token: str, pub_text: str, opts: jwt.Options): bool:
+try:
+mut t := Verify(token, pub_text, opts)
+valid := t.valid
+jwt.FreeToken(t)
+ret valid
+catch e:
+e.Release()
+ret false
+end
+end
 @en "jwt"
 @fa "جی دبلیو تی"
 package jwt
@@ -345575,6 +345871,21 @@ end
 func _b64url_err(kind: ErrorKind, message: str, offset: int): Error:
 ret Error.At(kind, message, offset).WithCode("jwt.bad_base64").Wrap("base64url")
 end
+func _check_b64url(s: str) throw:
+n := s.Len()
+bp := _bp(s)
+repeat n in i:
+code := _ub(bp, i)
+if not _b64url_ok(code):
+throw _b64url_err(ErrorKind.Syntax, "invalid " + _byte_text(code), i).OwnMessage()
+end
+end
+if n % 4 == 1:
+throw _b64url_err(
+ErrorKind.UnexpectedEnd, "input ends one character into a group of four", n
+)
+end
+end
 @en "B64UrlEncodeBytes"
 @fa "کدگذاری پایه۶۴ نشانی بایت"
 pub func B64UrlEncodeBytes(p: void*, n: int): str:
@@ -345591,20 +345902,14 @@ end
 @en "B64UrlDecode"
 @fa "کدگشایی پایه۶۴ نشانی"
 pub func B64UrlDecode(s: str): str throw:
-n := s.Len()
-bp := _bp(s)
-repeat n in i:
-code := _ub(bp, i)
-if not _b64url_ok(code):
-throw _b64url_err(ErrorKind.Syntax, "invalid " + _byte_text(code), i).OwnMessage()
-end
-end
-if n % 4 == 1:
-throw _b64url_err(
-ErrorKind.UnexpectedEnd, "input ends one character into a group of four", n
-)
-end
+try _check_b64url(s)
 ret try encoding.Base64Decode(s)
+end
+@en "B64UrlDecodeBytes"
+@fa "کدگشایی پایه۶۴ نشانی به بایت"
+pub func B64UrlDecodeBytes(s: str, out: void*, cap: int): int throw:
+try _check_b64url(s)
+ret try encoding.Base64DecodeBytes(s, out, cap)
 end
 package jwt
 @en "Claims"
@@ -346119,10 +346424,16 @@ i = 1
 end
 mut v := 0 as i64
 mut digits := 0
+top := 9223372036854775807 as i64
 until i < n:
 c := _ub(bp, i)
 if c < 48 or c > 57: break end
-v = v * (10 as i64) + ((c - 48) as i64)
+d := (c - 48) as i64
+if v > (top - d) / (10 as i64):
+v = top
+else:
+v = v * (10 as i64) + d
+end
 digits++
 i++
 end
@@ -346401,6 +346712,11 @@ crypto.HmacSha512Bytes(secret, signing_input, out)
 end
 sig := B64UrlEncodeBytes(out, n)
 ret sig
+end
+@en "HeaderJSON"
+@fa "جیسون سرآیند"
+pub func HeaderJSON(alg: str, kid: str): str:
+ret _header_json(alg, kid)
 end
 @en "SignJSON"
 @fa "امضای جیسون"
@@ -346860,23 +347176,43 @@ ret _jwt_err(
 ErrorKind.MissingKey, "jwt.missing_claim", "required claim missing"
 ).WithPath(claim)
 end
+func _present(t: Token, key: str, value: i64): bool:
+if value != 0 as i64: ret true end
+ret _member_count(t.payload_json, key) > 0
+end
+func _sat_add(a: i64, b: i64): i64:
+top := 9223372036854775807 as i64
+low := (0 as i64) - top - (1 as i64)
+if b > 0 as i64 and a > top - b: ret top end
+if b < 0 as i64 and a < low - b: ret low end
+ret a + b
+end
+func _sat_sub(a: i64, b: i64): i64:
+top := 9223372036854775807 as i64
+low := (0 as i64) - top - (1 as i64)
+if b > 0 as i64 and a < low + b: ret low end
+if b < 0 as i64 and a > top + b: ret top end
+ret a - b
+end
 func _check_time(t: Token, opts: Options) throw:
 mut now := opts.now
 if now == 0 as i64: now = time.Now() end
-if t.claims.exp != 0 as i64 and now - opts.leeway >= t.claims.exp:
+late := _sat_sub(now, opts.leeway)
+early := _sat_add(now, opts.leeway)
+if _present(t, "exp", t.claims.exp) and late >= t.claims.exp:
 throw _rejected("jwt.expired", "token expired")
 end
-if t.claims.nbf != 0 as i64 and now + opts.leeway < t.claims.nbf:
+if _present(t, "nbf", t.claims.nbf) and early < t.claims.nbf:
 throw _rejected("jwt.not_yet_valid", "token not yet valid")
 end
-if t.claims.iat != 0 as i64 and now + opts.leeway < t.claims.iat:
+if _present(t, "iat", t.claims.iat) and early < t.claims.iat:
 throw _rejected("jwt.issued_in_future", "token issued in the future")
 end
 end
 func _check_required(t: Token, opts: Options) throw:
-if opts.require_exp and t.claims.exp == 0 as i64: throw _missing("exp") end
-if opts.require_nbf and t.claims.nbf == 0 as i64: throw _missing("nbf") end
-if opts.require_iat and t.claims.iat == 0 as i64: throw _missing("iat") end
+if opts.require_exp and not _present(t, "exp", t.claims.exp): throw _missing("exp") end
+if opts.require_nbf and not _present(t, "nbf", t.claims.nbf): throw _missing("nbf") end
+if opts.require_iat and not _present(t, "iat", t.claims.iat): throw _missing("iat") end
 if opts.require_sub and t.claims.sub.Len() == 0: throw _missing("sub") end
 if opts.require_jti and t.claims.jti.Len() == 0: throw _missing("jti") end
 end
@@ -346893,6 +347229,14 @@ end
 try _check_required(t, opts)
 try _check_time(t, opts)
 end
+func _check_header(t: Token, opts: Options) throw:
+if opts.check_typ and not _typ_ok(t.typ):
+throw _jwt_err(ErrorKind.Unsupported, "jwt.bad_typ", "unexpected typ header")
+end
+if _member_count(t.header_json, "crit") > 0:
+throw _jwt_err(ErrorKind.Unsupported, "jwt.crit", "unsupported crit header")
+end
+end
 func _check_token(t: Token, secret: str, opts: Options) throw:
 if secret.Len() == 0:
 throw _jwt_err(ErrorKind.InvalidArgument, "jwt.empty_secret", "empty secret")
@@ -346903,18 +347247,23 @@ end
 if opts.alg.Len() > 0 and opts.alg != t.alg:
 throw _rejected("jwt.alg_mismatch", "algorithm mismatch")
 end
-if opts.check_typ and not _typ_ok(t.typ):
-throw _jwt_err(ErrorKind.Unsupported, "jwt.bad_typ", "unexpected typ header")
-end
-if _member_count(t.header_json, "crit") > 0:
-throw _jwt_err(ErrorKind.Unsupported, "jwt.crit", "unsupported crit header")
-end
+try _check_header(t, opts)
 expected := _signature(t.alg, secret, t.signing_input)
 matched := crypto.SecretEquals(expected, t.signature)
 _free_text(expected)
 if not matched:
 throw _rejected("jwt.bad_signature", "signature does not match")
 end
+try _check_claims(t, opts)
+end
+@en "CheckHeader"
+@fa "بررسی سرآیند"
+pub func CheckHeader(t: Token, opts: Options) throw:
+try _check_header(t, opts)
+end
+@en "CheckClaims"
+@fa "بررسی ادعاها"
+pub func CheckClaims(t: Token, opts: Options) throw:
 try _check_claims(t, opts)
 end
 @en "DefaultOptions"
@@ -486267,6 +486616,80 @@ ok := _ed_pt_decode(b, bb.p, cx)
 _buf_free(bb)
 ret ok
 end
+func _ed_small_order(p: i64*, cx: i64*): bool:
+q := mem.AllocateZeroed(ED_PT as u64) as i64*
+_ed_pt_add(q, p, p, cx)
+_ed_pt_add(q, q, q, cx)
+_ed_pt_add(q, q, q, cx)
+mut e_b := _newbuf(32)
+defer _buf_wipe(e_b)
+_putzeros(e_b, 32)
+_ed_pt_encode(e_b.p, q, cx)
+mut small := _bget(e_b.p, 0) == 1
+repeat 31 in i:
+if _bget(e_b.p, i + 1) != 0:
+small = false
+end
+end
+mem.Free(q as void*)
+ret small
+end
+func _ed_verify(pubk: void*, msg: void*, n: int, sig: void*, strict: bool): bool:
+if not _ed_less_l(_bptr_off(sig, 32)):
+ret false
+end
+cx := _ed_cx_new()
+b := mem.AllocateZeroed(ED_PT as u64) as i64*
+a := mem.AllocateZeroed(ED_PT as u64) as i64*
+rp := mem.AllocateZeroed(ED_PT as u64) as i64*
+sb := mem.AllocateZeroed(ED_PT as u64) as i64*
+ha := mem.AllocateZeroed(ED_PT as u64) as i64*
+mut ok := _ed_base(cx, b)
+if ok and not _ed_pt_decode(a, pubk, cx):
+ok = false
+end
+if ok and not _ed_pt_decode(rp, sig, cx):
+ok = false
+end
+if ok and strict and (_ed_small_order(a, cx) or _ed_small_order(rp, cx)):
+ok = false
+end
+mut good := false
+if ok:
+mut buf := _newbuf(64 + n + 64)
+_putraw(buf, sig, 32)
+_putraw(buf, pubk, 32)
+_putraw(buf, msg, n)
+mut rh_b := _newbuf(64)
+defer _buf_wipe(rh_b)
+_putzeros(rh_b, 64)
+_sha512(buf.p, buf.len, rh_b.p)
+_buf_free(buf)
+mut k_b := _newbuf(32)
+defer _buf_wipe(k_b)
+_putzeros(k_b, 32)
+_ed_reduce64(k_b.p, rh_b.p)
+_ed_scalarmult(sb, b, _bptr_off(sig, 32), cx)
+_ed_scalarmult(ha, a, k_b.p, cx)
+_ed_pt_add(ha, rp, ha, cx)
+mut e1_b := _newbuf(32)
+defer _buf_wipe(e1_b)
+_putzeros(e1_b, 32)
+mut e2_b := _newbuf(32)
+defer _buf_wipe(e2_b)
+_putzeros(e2_b, 32)
+_ed_pt_encode(e1_b.p, sb, cx)
+_ed_pt_encode(e2_b.p, ha, cx)
+good = _cteq(e1_b.p, e2_b.p, 32)
+end
+mem.Free(b as void*)
+mem.Free(a as void*)
+mem.Free(rp as void*)
+mem.Free(sb as void*)
+mem.Free(ha as void*)
+_ed_cx_free(cx)
+ret good
+end
 @en "Ed25519PublicKey"
 @fa "کلید عمومی ایدی۲۵۵۱۹"
 pub func Ed25519PublicKey(seed: void*, out: void*):
@@ -486350,57 +486773,12 @@ end
 @en "Ed25519Verify"
 @fa "بررسی امضای ایدی۲۵۵۱۹"
 pub func Ed25519Verify(pubk: void*, msg: void*, n: int, sig: void*): bool:
-if not _ed_less_l(_bptr_off(sig, 32)):
-ret false
+ret _ed_verify(pubk, msg, n, sig, false)
 end
-cx := _ed_cx_new()
-b := mem.AllocateZeroed(ED_PT as u64) as i64*
-a := mem.AllocateZeroed(ED_PT as u64) as i64*
-rp := mem.AllocateZeroed(ED_PT as u64) as i64*
-sb := mem.AllocateZeroed(ED_PT as u64) as i64*
-ha := mem.AllocateZeroed(ED_PT as u64) as i64*
-mut ok := _ed_base(cx, b)
-if ok and not _ed_pt_decode(a, pubk, cx):
-ok = false
-end
-if ok and not _ed_pt_decode(rp, sig, cx):
-ok = false
-end
-mut good := false
-if ok:
-mut buf := _newbuf(64 + n + 64)
-_putraw(buf, sig, 32)
-_putraw(buf, pubk, 32)
-_putraw(buf, msg, n)
-mut rh_b := _newbuf(64)
-defer _buf_wipe(rh_b)
-_putzeros(rh_b, 64)
-_sha512(buf.p, buf.len, rh_b.p)
-_buf_free(buf)
-mut k_b := _newbuf(32)
-defer _buf_wipe(k_b)
-_putzeros(k_b, 32)
-_ed_reduce64(k_b.p, rh_b.p)
-_ed_scalarmult(sb, b, _bptr_off(sig, 32), cx)
-_ed_scalarmult(ha, a, k_b.p, cx)
-_ed_pt_add(ha, rp, ha, cx)
-mut e1_b := _newbuf(32)
-defer _buf_wipe(e1_b)
-_putzeros(e1_b, 32)
-mut e2_b := _newbuf(32)
-defer _buf_wipe(e2_b)
-_putzeros(e2_b, 32)
-_ed_pt_encode(e1_b.p, sb, cx)
-_ed_pt_encode(e2_b.p, ha, cx)
-good = _cteq(e1_b.p, e2_b.p, 32)
-end
-mem.Free(b as void*)
-mem.Free(a as void*)
-mem.Free(rp as void*)
-mem.Free(sb as void*)
-mem.Free(ha as void*)
-_ed_cx_free(cx)
-ret good
+@en "Ed25519VerifyStrict"
+@fa "بررسی سخت گیرانه امضای ایدی۲۵۵۱۹"
+pub func Ed25519VerifyStrict(pubk: void*, msg: void*, n: int, sig: void*): bool:
+ret _ed_verify(pubk, msg, n, sig, true)
 end
 package tls
 import mem

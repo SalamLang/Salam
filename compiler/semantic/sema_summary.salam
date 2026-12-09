@@ -183,6 +183,55 @@ func su_prim_ts(ts: str): bool:
         str.Equals(ts, "f32") or str.Equals(ts, "f64")
 end
 
+func su_opt_sym(s &: Sema, name: str): bool:
+    sy := scope_lookup_local(s, s.global, name)
+    if sy == 0 or sym_at(s, sy).kind != SYM_STRUCT:
+        ret false
+    end
+    inner := opt_inner(s, sym_at(s, sy).ty)
+    ret inner != TYPE_NONE and ty_at(s, inner).kind == TY_STR
+end
+
+func su_opt_str(s &: Sema, a &: at.Ast, n: int): bool:
+    ts := at.At(a, n).type_str
+    if not (str.Equals(ts, "Option<str>") or str.Equals(ts, "Option_str") or
+        str.Equals(ts, "Option__str")):
+        ret false
+    end
+    if scope_lookup_local(s, s.global, "Option") != 0:
+        ret false
+    end
+    if su_opt_sym(s, ts):
+        ret true
+    end
+    ret str.Equals(ts, "Option<str>") and
+        (su_opt_sym(s, "Option_str") or su_opt_sym(s, "Option__str"))
+end
+
+func su_opt_method(name: str): int:
+    if str.Equals(name, "IsSome") or str.Equals(name, "IsNone") or str.Equals(
+        name, "دارد"
+    ) or str.Equals(name, "ندارد"):
+        ret 1
+    end
+    if str.Equals(name, "UnwrapOr") or str.Equals(name, "Unwrap") or str.Equals(
+        name, "یابرگردان"
+    ) or str.Equals(name, "بازکن"):
+        ret 2
+    end
+    ret 0
+end
+
+func su_opt_arg_clean(s &: Sema, a &: at.Ast, call: int, value: int): bool:
+    mut ai := -1
+    repeat at.ChildCount(a, call) in i:
+        if at.Child(a, call, i) == value:
+            ai = i
+        end
+    end
+    ret ai >= 0 and su_arg_effect(s, a, call, ai + 1) == SU_READ
+end
+
 func su_lit_of_str(a &: at.Ast, holder: int, id: int): bool:
     ret at.KindOf(a, holder) == at.AST_STRUCT_LIT and str.Equals(at.At(a, id).type_str, "str")
 end
@@ -199,6 +248,10 @@ func su_held_escapes(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, r: int): b
         ret false
     end
     if at.KindOf(a, p) == at.AST_CALL:
+        if at.At(a, p).a != value and su_opt_str(s, a, value) and
+            su_opt_arg_clean(s, a, p, value):
+            ret false
+        end
         ret at.At(a, p).a != value and su_may_take_held(s, a, p)
     end
     q := su_parent(pm, p)
@@ -402,6 +455,17 @@ func su_classify0(
                 rts := at.At(a, recv).type_str
                 mn := at.At(a, top).name
                 deep := recv != cur
+                if not deep and su_opt_str(s, a, recv):
+                    om := su_opt_method(mn)
+                    if om == 1:
+                        ret SU_READ
+                    end
+                    if om == 2:
+                        cur = q2
+                        continue
+                    end
+                    ret SU_KEEP
+                end
                 if ow_is_container(rts):
                     if su_is_free_name(mn):
                         ret deep ? SU_GROW : SU_FREE
@@ -434,6 +498,14 @@ func su_classify0(
                     ret SU_GROW
                 end
                 ret me
+            end
+            if su_opt_str(s, a, cur) and top == p:
+                fname := at.At(a, p).name
+                if str.Equals(fname, "present"):
+                    ret SU_READ
+                end
+                cur = top
+                continue
             end
             if ow_is_container(at.At(a, cur).type_str):
                 q3 := su_parent(pm, top)
@@ -477,7 +549,8 @@ func su_classify0(
                     continue
                 end
             end
-            if su_lit_of_str(a, cur, id) and su_may_take_held(s, a, p):
+            if su_lit_of_str(a, cur, id) and su_may_take_held(s, a, p) and
+                not (su_opt_str(s, a, cur) and su_opt_arg_clean(s, a, p, cur)):
                 ret SU_KEEP
             end
             eff := su_arg_effect(s, a, p, ai + 1)

@@ -281,6 +281,13 @@ func srv_wrapper_source(s &: Sema, a &: at.Ast, fid: int, idx: int): str:
     mut call := derive_ident(fn.name) + "("
     mut texts := ""
     mut lists := ""
+    mut optlist := Vector {} as Vector<int>
+    mut nopt := 0
+    repeat fn.list.Len() in oi:
+        if oi < sg.params.Len() and str.Equals(srv_spell(s, sg.params.Get(oi)), "str?"):
+            nopt++
+        end
+    end
     repeat fn.list.Len() in i:
         if i >= sg.params.Len():
             break
@@ -292,23 +299,52 @@ func srv_wrapper_source(s &: Sema, a &: at.Ast, fid: int, idx: int): str:
         end
         key := jd_quote(pn)
         text := str.Equals(sp, "str")
-        slot := (text ? "__t" : "__p") + i
-        out += "    mut " + slot + " := " + srv_zero(s, sg.params.Get(i), sp) + "\n"
+        optext := str.Equals(sp, "str?")
+        slot := (text or optext ? "__t" : "__p") + i
+        if optext:
+            out += "    mut __t" + i + " := \"\"\n"
+            out += "    __z" + i + " := __t" + i + "\n"
+            out += "    mut __h" + i + " := false\n"
+            if nopt <= 3:
+                optlist.Push(i)
+            else:
+                texts += "    __s" + i + " := " + g_srv_pg + ".PageArgFrom(__t" + i + ", __z" + i +
+                    ")\n"
+                texts += "    __p" + i + " := __h" + i + " ? (__s" + i +
+                    " as str?) : (null as str?)\n"
+            end
+        else:
+            out += "    mut " + slot + " := " + srv_zero(s, sg.params.Get(i), sp) + "\n"
+        end
         if text:
             out += "    __z" + i + " := " + slot + "\n"
             texts += "    __p" + i + " := " + g_srv_pg + ".PageArgFrom(__t" + i + ", __z" + i + ")\n"
         end
         listed := srv_is_str_list(sp)
-        if srv_param_default_present(s, sg.params.Get(i)):
+        if optext:
+            raw := "__w" + i
+            out += "    " + raw + " := " + g_srv_json + ".GetRaw(__a, " + key + ")\n"
+            out += "    if " + g_srv_json + ".Has(__a, " + key + ") and " + raw + " != \"null\":\n"
+            out += "        try:\n"
+            out += "            " + g_srv_json + ".Unmarshal(" + raw + ", __t" + i + ")\n"
+            out += "        catch __e:\n"
+            out += srv_indent(lists, "            ")
+            out += "            " + g_srv_pg + ".PageDropFrom(__t" + i + ", __z" + i + ")\n"
+            out += "            " + g_srv_pg + ".PageDropFrom(" + raw + ", \"\")\n"
+            out += "            " + g_srv_ssr + ".Reject(c, 400, \"bad arguments\")\n"
+            out += "            ret\n"
+            out += "        end\n"
+            out += "        __h" + i + " = true\n"
+            out += "    end\n"
+            out += "    " + g_srv_pg + ".PageDropFrom(" + raw + ", \"\")\n"
+            lists += g_srv_pg + ".PageDropFrom(__t" + i + ", __z" + i + ")\n"
+        else srv_param_default_present(s, sg.params.Get(i)):
             ipt := opt_inner(s, sg.params.Get(i))
             isp := srv_spell(s, ipt)
             raw := "__w" + i
             out += "    " + raw + " := " + g_srv_json + ".GetRaw(__a, " + key + ")\n"
             out += "    if " + g_srv_json + ".Has(__a, " + key + ") and " + raw + " != \"null\":\n"
             out += "        mut __q" + i + " := " + srv_zero(s, ipt, isp) + "\n"
-            if str.Equals(isp, "str"):
-                out += "        __y" + i + " := __q" + i + "\n"
-            end
             out += "        try:\n"
             out += "            " + g_srv_json + ".Unmarshal(" + raw + ", __q" + i + ")\n"
             out += "        catch __e:\n"
@@ -316,19 +352,12 @@ func srv_wrapper_source(s &: Sema, a &: at.Ast, fid: int, idx: int): str:
             if srv_is_str_list(isp):
                 out += srv_indent(srv_drop_list("__q" + i), "            ")
             end
-            if str.Equals(isp, "str"):
-                out += "            " + g_srv_pg + ".PageDropFrom(__q" + i + ", __y" + i + ")\n"
-            end
             out += "            " + g_srv_pg + ".PageDropFrom(" + raw + ", \"\")\n"
             out += "            " + g_srv_ssr + ".Reject(c, 400, \"bad arguments\")\n"
             out += "            ret\n"
             out += "        end\n"
             out += "        " + slot + " = __q" + i + "\n"
             out += "    end\n"
-            if str.Equals(isp, "str"):
-                lists += "if " + slot + ".IsSome():\n    " + g_srv_pg + ".PageDropFrom(" + slot +
-                    ".UnwrapOr(\"\"), \"\")\nend\n"
-            end
             out += "    " + g_srv_pg + ".PageDropFrom(" + raw + ", \"\")\n"
         else:
             out += "    if not " + g_srv_json + ".Has(__a, " + key + "):\n"
@@ -389,20 +418,48 @@ func srv_wrapper_source(s &: Sema, a &: at.Ast, fid: int, idx: int): str:
             inner += "" + g_srv_ssr + ".Ok(c, " + g_srv_json + ".Marshal(__r))\n"
         end
     end
+    mut tail := ""
     if fn.is_throws:
-        out += "    try:\n"
-        out += srv_indent(inner, "        ")
-        out += "    catch __e:\n"
-        out += "        println \"server func " + str.Replace(
+        tail += "    try:\n"
+        tail += srv_indent(inner, "        ")
+        tail += "    catch __e:\n"
+        tail += "        println \"server func " + str.Replace(
             fn.name, "\"", ""
         ) + " failed: \" + __e.message\n"
-        out += "        " + g_srv_ssr + ".Fail(c, \"server function failed\")\n"
-        out += "    end\n"
+        tail += "        " + g_srv_ssr + ".Fail(c, \"server function failed\")\n"
+        tail += "    end\n"
     else:
-        out += srv_indent(inner, "    ")
+        tail += srv_indent(inner, "    ")
     end
+    out += srv_opt_tail(tail, optlist, 0, "")
     out += "end\n"
     ret out
+end
+
+func srv_opt_name(rest: str, i: int, tag: str): str:
+    name := "__p" + i
+    mut out := str.Replace(rest, name + ",", name + tag + ",")
+    out = str.Replace(out, name + ")", name + tag + ")")
+    ret out
+end
+
+func srv_opt_tail(tail: str, opts: Vector<int>, k: int, tag: str): str:
+    if k >= opts.Len():
+        ret str.Replace(tail, "__r", "__r" + tag)
+    end
+    i := opts.Get(k)
+    ty := tag + "y"
+    tn := tag + "n"
+    yrest := srv_opt_name(srv_opt_tail(tail, opts, k + 1, ty), i, ty)
+    nrest := srv_opt_name(srv_opt_tail(tail, opts, k + 1, tn), i, tn)
+    mut yes := "__s" + i + ty + " := " + g_srv_pg + ".PageArgFrom(__t" + i + ", __z" + i + ")\n"
+    yes += "__p" + i + ty + " := __s" + i + ty + " as str?\n"
+    no := "__p" + i + tn + " := null as str?\n"
+    mut out := "    if __h" + i + ":\n"
+    out += srv_indent(yes, "        ") + srv_indent(yrest, "    ")
+    out += "    else:\n"
+    out += srv_indent(no, "        ") + srv_indent(nrest, "    ")
+    ret out + "    end\n"
 end
 
 func srv_indent(block: str, pad: str): str:

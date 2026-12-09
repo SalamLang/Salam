@@ -31,6 +31,7 @@ const LI_MEMO := 4
 mut g_li_decl := Vector {} as Vector<int>
 mut g_li_kind := Vector {} as Vector<int>
 mut g_li_prog := 0
+mut g_li_calc := Vector {} as Vector<int>
 mut g_li_pc := Vector {} as Vector<int>
 mut g_li_pn := Vector {} as Vector<str>
 mut g_li_pf := Vector {} as Vector<int>
@@ -41,6 +42,7 @@ struct LiScan:
     pub view: Vector<str> = Vector {}
     pub used: Vector<str> = Vector {}
     pub lread: Vector<str> = Vector {}
+    pub inloop: Vector<str> = Vector {}
     pub dname: Vector<str> = Vector {}
     pub dinit: Vector<int> = Vector {}
     pub did: Vector<int> = Vector {}
@@ -52,6 +54,7 @@ func li_free(s &: LiScan):
     s.view.Free()
     s.used.Free()
     s.lread.Free()
+    s.inloop.Free()
     s.dname.Free()
     s.dinit.Free()
     s.did.Free()
@@ -94,6 +97,7 @@ end
 func li_reset():
     g_li_decl.Clear()
     g_li_kind.Clear()
+    g_li_calc.Clear()
     g_li_pc.Clear()
     g_li_pn.Clear()
     g_li_pf.Clear()
@@ -106,6 +110,15 @@ func li_kind(did: int): int:
         end
     end
     ret LI_STATE
+end
+
+func li_is_computed(did: int): bool:
+    each d in g_li_calc:
+        if d == did:
+            ret true
+        end
+    end
+    ret false
 end
 
 func li_known(did: int): bool:
@@ -232,6 +245,12 @@ func li_wr_call(s &: LiScan, a &: at.Ast, n: at.Node, locals: Vector<str>):
                 li_note(a, arg, locals, s.hard)
             end
         else callee.kind == at.AST_MEMBER:
+            if callee.a != 0 and at.KindOf(a, callee.a) == at.AST_IDENTIFIER and
+                sm.LayoutPackageFuncRef(
+                    a, at.Get(a, callee.a).name, callee.name, i
+                ) == 0:
+                continue
+            end
             li_note(a, arg, locals, s.soft)
         end
     end
@@ -460,6 +479,7 @@ func li_item(ex &: LoExpand, s &: LiScan, a &: at.Ast, cid: int, shadow &: Vecto
             shadow.Push(at.Get(a, n.c).name)
         end
         li_view(ex, s, a, n.b, shadow)
+        li_used(a, n.b, s.inloop)
         li_cut(shadow, mark)
     else k == at.AST_LAYOUT_HOOK:
         if n.a != 0:
@@ -591,11 +611,107 @@ func li_once(s &: LiScan, a &: at.Ast, comp_def: int, i: int): bool:
     defer reads.Free()
     li_rd(a, inner, shadow, reads)
     each r in reads:
-        if li_has(s.dname, r) or li_is_param(a, comp_def, r):
+        if li_has(s.dname, r) or li_is_param(a, comp_def, r) or li_mut_global(a, r):
             ret false
         end
     end
     ret true
+end
+
+func li_mut_global(a &: at.Ast, name: str): bool:
+    if g_li_prog == 0:
+        ret false
+    end
+    repeat at.ChildCount(a, g_li_prog) in i:
+        d := at.Get(a, at.Child(a, g_li_prog, i))
+        if d.kind == at.AST_VAR_DECL and d.is_mut and str.Equals(d.name, name):
+            ret true
+        end
+    end
+    ret false
+end
+
+func li_user_callee(a &: at.Ast, prog: int, callee: int): bool:
+    if prog == 0 or callee == 0:
+        ret false
+    end
+    c := at.Get(a, callee)
+    mut name := c.name
+    mut member := false
+    if c.kind == at.AST_MEMBER and c.a != 0 and at.KindOf(a, c.a) == at.AST_IDENTIFIER:
+        name = at.Get(a, c.a).name
+        member = true
+    else c.kind != at.AST_IDENTIFIER:
+        ret false
+    end
+    repeat at.ChildCount(a, prog) in i:
+        d := at.Get(a, at.Child(a, prog, i))
+        if member and d.kind == at.AST_IMPORT and d.value_kind == tok.TV_STRING and str.Equals(
+            d.name, name
+        ):
+            ret true
+        else not member and d.kind == at.AST_FUNC_DEF and str.Equals(d.name, name):
+            ret true
+        end
+    end
+    ret false
+end
+
+func li_user_call(ex &: LoExpand, a &: at.Ast, nid: int): bool:
+    if nid == 0:
+        ret false
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_LAMBDA:
+        ret false
+    end
+    if n.kind == at.AST_CALL and (li_user_callee(a, ex.cur_prog, n.a) or li_user_callee(
+        a, g_li_prog, n.a
+    )):
+        ret true
+    end
+    if li_user_call(ex, a, n.a) or li_user_call(ex, a, n.b) or li_user_call(ex, a, n.c) or
+        li_user_call(ex, a, n.d):
+        ret true
+    end
+    each c in n.list:
+        if li_user_call(ex, a, c):
+            ret true
+        end
+    end
+    ret false
+end
+
+func li_stateful(s &: LiScan, a &: at.Ast, comp_def: int): bool:
+    repeat s.did.Len() in k:
+        if li_written(s, a, comp_def, k):
+            ret true
+        end
+    end
+    body := at.Get(a, comp_def).a
+    if body == 0:
+        ret false
+    end
+    repeat at.ChildCount(a, body) in j:
+        if at.KindOf(a, at.Child(a, body, j)) == at.AST_LAYOUT_HOOK:
+            ret true
+        end
+    end
+    ret false
+end
+
+func li_computed(ex &: LoExpand, s &: LiScan, a &: at.Ast, comp_def: int, i: int): bool:
+    if not g_lo_web_state and not g_lo_native_scopes:
+        ret false
+    end
+    init := s.dinit.Get(i)
+    if init == 0 or at.KindOf(a, init) != at.AST_CAST or at.Get(a, init).ty == 0:
+        ret false
+    end
+    if not li_user_call(ex, a, at.Get(a, init).a):
+        ret false
+    end
+    ret li_has(s.inloop, s.dname.Get(i)) or li_stateful(s, a, comp_def)
 end
 
 func li_written(s &: LiScan, a &: at.Ast, comp_def: int, i: int): bool:
@@ -676,6 +792,9 @@ func li_classify(ex &: LoExpand, s &: LiScan, a &: at.Ast, comp_def: int, owner:
             if ty != 0 or str.Len(lit) > 0:
                 kind = LI_RENDER
             end
+        else comp_def != 0 and li_has(s.used, name) and li_computed(ex, s, a, comp_def, i):
+            kind = LI_RENDER
+            g_li_calc.Push(did)
         else not li_has(s.used, name):
             if str.Len(owner) > 0:
                 lg.Log(

@@ -725,6 +725,43 @@ func lo_rt_title_source(
     ret t
 end
 
+func lo_rt_calls_stateful(a &: at.Ast, prog: int, nid: int, depth: int): bool:
+    if nid == 0 or depth > 8:
+        ret false
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_LAYOUT_ELEMENT:
+        c := lo_rt_find_comp(a, prog, n.name)
+        if c != 0 and lo_rt_comp_stateful(a, prog, c, depth + 1):
+            ret true
+        end
+    end
+    if lo_rt_calls_stateful(a, prog, n.a, depth) or lo_rt_calls_stateful(
+        a, prog, n.b, depth
+    ) or lo_rt_calls_stateful(a, prog, n.c, depth):
+        ret true
+    end
+    each k in n.list:
+        if lo_rt_calls_stateful(a, prog, k, depth):
+            ret true
+        end
+    end
+    ret false
+end
+
+func lo_rt_comp_stateful(a &: at.Ast, prog: int, cdef: int, depth: int): bool:
+    body := at.Get(a, cdef).a
+    if li_has_storage(a, body) or lo_has_hook(a, body):
+        ret true
+    end
+    ret lo_rt_calls_stateful(a, prog, body, depth)
+end
+
+func lo_rt_persist(a &: at.Ast, prog: int, name: str): bool:
+    cdef := lo_rt_find_comp(a, prog, name)
+    ret cdef != 0 and lo_rt_comp_stateful(a, prog, cdef, 0)
+end
+
 func lo_rt_outlet_source(
     nm: LoRouteNames, routes: Vector<LoRoute>, a &: at.Ast, prog: int, exprs: Vector<int>
 ): str:
@@ -810,14 +847,23 @@ func lo_rt_outlet_source(
             end
             conds.Push(cond)
             calls.Push(call + " end")
-            lays.Push(shared ? r.lay : "")
-            if not shared and r.lay.Len() > 0:
-                mut wrapped := ""
-                mut closers := ""
+            mut grouping := shared
+            mut kept := ""
+            mut wrapped := ""
+            mut closers := ""
+            if r.lay.Len() > 0:
                 each ln in str.Split(r.lay, "\n"):
-                    wrapped += ln + ": "
-                    closers += " end"
+                    if grouping and lo_rt_persist(a, prog, ln):
+                        kept += (kept.Len() > 0 ? "\n" : "") + ln
+                    else:
+                        grouping = false
+                        wrapped += ln + ": "
+                        closers += " end"
+                    end
                 end
+            end
+            lays.Push(kept)
+            if wrapped.Len() > 0:
                 calls.Set(calls.Len() - 1, wrapped + calls.Get(calls.Len() - 1) + closers)
             end
         end

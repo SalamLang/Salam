@@ -1,4 +1,3 @@
-
 #!/usr/bin/env python3
 """
 Generate an AUTHORS file from Git history.
@@ -19,6 +18,7 @@ import sys
 from collections import Counter
 from pathlib import Path
 
+
 def find_repositories(directory: Path) -> list[Path]:
     """Find Git repositories recursively."""
     repositories = []
@@ -31,6 +31,7 @@ def find_repositories(directory: Path) -> list[Path]:
             dirs.clear()
 
     return repositories
+
 
 def resolve_repository(path: Path) -> Path:
     """Resolve a path to its Git repository root."""
@@ -45,8 +46,9 @@ def resolve_repository(path: Path) -> Path:
 
     return Path(result.stdout.strip()).resolve()
 
+
 def get_authors(repository: Path) -> Counter:
-    """Get commit counts for all authors in a repository."""
+    """Count commits per unique author email."""
     result = subprocess.run(
         [
             "git",
@@ -55,18 +57,29 @@ def get_authors(repository: Path) -> Counter:
             "log",
             "--all",
             "--no-merges",
-            "--format=%aN",
+            "--format=%aE%x09%aN",
         ],
         capture_output=True,
         text=True,
         check=True,
     )
 
-    return Counter(
-        author.strip()
-        for author in result.stdout.splitlines()
-        if author.strip()
-    )
+    authors = Counter()
+
+    for line in result.stdout.splitlines():
+        email, separator, name = line.partition("\t")
+
+        if not separator:
+            continue
+
+        email = email.strip().lower()
+        name = name.strip()
+
+        if email:
+            authors[email] += 1
+
+    return authors
+
 
 def generate_authors(
     repositories: list[Path],
@@ -89,28 +102,32 @@ def generate_authors(
             )
 
     if not include_bots:
-        authors = Counter({
-            author: count
-            for author, count in authors.items()
-            if "bot" not in author.lower()
-        })
+        authors = Counter(
+            {
+                author: count
+                for author, count in authors.items()
+                if "bot" not in author.lower()
+            }
+        )
 
     return authors
 
+
 def write_authors(authors: Counter, output: Path) -> None:
-    """Write sorted authors to the AUTHORS file."""
+    """Write unique authors sorted by commit count."""
     sorted_authors = sorted(
         authors.items(),
-        key=lambda item: (-item[1], item[0].casefold()),
+        key=lambda item: (-item[1], item[0]),
     )
 
     with output.open("w", encoding="utf-8", newline="\n") as file:
-        for author, count in sorted_authors:
-            file.write(f"{count} {author}\n")
+        for email, count in sorted_authors:
+            file.write(f"{count} {email}\n")
 
     print(f"\nGenerated: {output}")
     print(f"Total authors: {len(authors)}")
     print(f"Total commits: {sum(authors.values())}")
+
 
 def main():
     parser = argparse.ArgumentParser(
@@ -157,10 +174,7 @@ def main():
             repositories = [Path.cwd()]
 
         # Resolve paths and remove duplicates.
-        repositories = sorted({
-            resolve_repository(path)
-            for path in repositories
-        })
+        repositories = sorted({resolve_repository(path) for path in repositories})
 
         if not repositories:
             parser.error("No Git repositories found.")
@@ -175,6 +189,7 @@ def main():
     except (ValueError, subprocess.CalledProcessError, OSError) as error:
         print(f"Error: {error}", file=sys.stderr)
         sys.exit(1)
+
 
 if __name__ == "__main__":
     main()

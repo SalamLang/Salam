@@ -1,7 +1,7 @@
 # The project file, salam.toml
 
 `salam.toml` sits in the project folder. `salam build`, `salam run`, `salam bundle`,
-`salam sign` and the phone app scripts read it. Paths in it are relative to the folder
+`salam sign`, `salam serve` and the phone app scripts read it. Paths in it are relative to the folder
 that holds it. Key names are English. A command line option wins over the file.
 
 The Windows and signing settings of `salam build` are read when it builds a project folder
@@ -80,6 +80,23 @@ signature next to each package.
 Take every `[app]` key. `[android]` adds `min_sdk`, `target_sdk`, `abi`, `keystore` and
 `key_alias`; `[ios]` adds `min_ios`, `team`, `profile`, `sign_identity` and `ipa`.
 `[app.mobile]`, `[app.android]` and `[app.ios]` still work. See [MOBILE.md](MOBILE.md).
+
+## [serve]: the dev server
+
+`salam serve` and `salam run` of a page project read these keys. Command line options win: a `--proxy` replaces `proxy`, and `--proxy-strip` turns `proxy_strip` on.
+
+| key           | meaning                                                                                                                                                                               |
+| ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `proxy`       | list of `"/path=URL"` rules, or a table of path to URL; requests under the path go to that backend (see `salam serve --proxy`), every other path is served by the dev server as usual |
+| `proxy_strip` | `true` cuts the matched path off before forwarding, so `/api/users` reaches `URL/users`                                                                                               |
+
+```toml
+[serve]
+proxy = ["/api=http://127.0.0.1:8080", "/auth=http://127.0.0.1:9000"]
+proxy_strip = false
+```
+
+The table form `[serve.proxy]` with `"/api" = "http://127.0.0.1:8080"` lines means the same.
 
 ## Passwords and tokens
 

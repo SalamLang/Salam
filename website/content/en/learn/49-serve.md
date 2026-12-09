@@ -107,6 +107,7 @@ salam serve dist --watch --proxy=/api=http://127.0.0.1:8080 --proxy-strip
 - When the backend does not answer, the browser gets `502 Bad Gateway` with a line that names the address. A path with a `..` segment gets `400`.
 - The request and the answer are held in memory whole (a request body can be up to 256 MB), so this is meant for development, not for streaming. `https://` targets work. A WebSocket upgrade is not forwarded.
 - It works with a page source and with `--watch`. The plain `salam serve dist` and `--config` do not take it.
+- The same can be kept in `salam.toml`, see [the project file](https://github.com/SalamLang/Salam/blob/main/docs/PROJECT_FILE.md#serve-the-dev-server). A `--proxy` on the command line replaces the list in the file.
 
 ## Building a site with Salam and serving it {#build}
 

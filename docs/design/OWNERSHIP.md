@@ -556,6 +556,11 @@ every use of `r` only reads it, and kept alive when `r` is stored, returned or
 freed by hand. This is what frees the text argument of a server function that
 returns it.
 
+The same holds for a `throw` function: in `r := try f(p)` the result `r` is a
+second name for `p` when every successful `ret` of `f` returns that parameter
+as it is. A result that is stored, returned (also as `ret try f(p)`) or freed by
+hand keeps `p` alive, as before.
+
 ### Optional text parameters
 
 A `str?` parameter counts as read only when every use is `IsSome()`, `IsNone()`,

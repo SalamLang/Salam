@@ -728,8 +728,17 @@ end
 func lo_rt_outlet_source(
     nm: LoRouteNames, routes: Vector<LoRoute>, a &: at.Ast, prog: int, exprs: Vector<int>
 ): str:
-    mut t := "component __salam_outlet:\n"
-    mut first := true
+    mut conds := Vector {} as Vector<str>
+    mut calls := Vector {} as Vector<str>
+    mut lays := Vector {} as Vector<str>
+    mut shared := true
+    each r in routes:
+        each o in routes:
+            if r.node != o.node and str.Equals(r.pattern, o.pattern):
+                shared = false
+            end
+        end
+    end
     each r in routes:
         q := lo_rt_quote(r.pattern)
         mut base_cond := nm.route + "." + nm.pattern + " == " + q
@@ -768,15 +777,7 @@ func lo_rt_outlet_source(
         end
         repeat combos in mask:
             mut cond := base_cond.Copy()
-            mut call := "        "
-            mut closers := ""
-            if r.lay.Len() > 0:
-                each ln in str.Split(r.lay, "\n"):
-                    call += ln + ": "
-                    closers += " end"
-                end
-            end
-            call += r.comp + ":"
+            mut call := r.comp + ":"
             repeat pnames.Len() in k:
                 pname := pnames.Get(k)
                 pv := lo_rt_keep(
@@ -807,15 +808,105 @@ func lo_rt_outlet_source(
                 mem.Free(bound as void*)
                 mem.Free(pa as void*)
             end
-            t += (first ? "    if " : "    else ") + cond + ":\n"
-            first = false
-            t += call + " end" + closers + "\n"
+            conds.Push(cond)
+            calls.Push(call + " end")
+            lays.Push(shared ? r.lay : "")
+            if not shared and r.lay.Len() > 0:
+                mut wrapped := ""
+                mut closers := ""
+                each ln in str.Split(r.lay, "\n"):
+                    wrapped += ln + ": "
+                    closers += " end"
+                end
+                calls.Set(calls.Len() - 1, wrapped + calls.Get(calls.Len() - 1) + closers)
+            end
         end
     end
-    if not first:
-        t += "    end\n"
+    mut ids := Vector {} as Vector<int>
+    repeat conds.Len() in k:
+        ids.Push(k)
     end
+    mut t := "component __salam_outlet:\n"
+    t += lo_rt_outlet_emit(conds, calls, lays, ids, 0, "    ", false)
     t += "end\n\n"
+    ret t
+end
+
+func lo_rt_outlet_key(lays: Vector<str>, id: int, depth: int): str:
+    lay := lays.Get(id)
+    if lay.Len() == 0:
+        ret ""
+    end
+    parts := str.Split(lay, "\n")
+    ret parts.Len() > depth ? parts.Get(depth) : ""
+end
+
+func lo_rt_outlet_emit(
+    conds: Vector<str>,
+    calls: Vector<str>,
+    lays: Vector<str>,
+    ids: Vector<int>,
+    depth: int,
+    ind: str,
+    sure: bool
+): str:
+    mut reps := Vector {} as Vector<int>
+    each id in ids:
+        key := lo_rt_outlet_key(lays, id, depth)
+        mut seen := false
+        each rp in reps:
+            if key.Len() > 0 and str.Equals(lo_rt_outlet_key(lays, rp, depth), key):
+                seen = true
+            end
+        end
+        if not seen:
+            reps.Push(id)
+        end
+    end
+    bare := reps.Len() == 1 and sure
+    mut t := ""
+    repeat reps.Len() in k:
+        rep := reps.Get(k)
+        key := lo_rt_outlet_key(lays, rep, depth)
+        mut members := Vector {} as Vector<int>
+        if key.Len() == 0:
+            members.Push(rep)
+        else:
+            each id in ids:
+                if str.Equals(lo_rt_outlet_key(lays, id, depth), key):
+                    members.Push(id)
+                end
+            end
+        end
+        mut cond := conds.Get(rep)
+        if members.Len() > 1:
+            cond = ""
+            each id in members:
+                cond += (cond.Len() > 0 ? " or (" : "(") + conds.Get(id) + ")"
+            end
+        end
+        mut inner := ind
+        if not bare:
+            if k == 0:
+                t += ind + "if " + cond + ":\n"
+            else k < reps.Len() - 1 or not sure:
+                t += ind + "else " + cond + ":\n"
+            else:
+                t += ind + "else:\n"
+            end
+            inner = ind + "    "
+        end
+        if key.Len() == 0:
+            t += inner + calls.Get(rep) + "\n"
+        else:
+            t += inner + key + ":\n"
+            t += lo_rt_outlet_emit(conds, calls, lays, members, depth + 1, inner + "    ", true)
+            t += inner + "end\n"
+        end
+    end
+    if reps.Len() > 0 and not bare:
+        t += ind + "end\n"
+    end
     ret t
 end
 
@@ -1786,7 +1877,7 @@ pub func RouteRuntime(set_fn: str, check_fn: str): str:
     slash := g_lo_routes_slash and not g_lo_routes_hash ? "true" : "false"
     quoted := str.Replace(lo_rt_quote(b), "<", "\\u003c")
     mut t := "var __salam_rt_hash = " + hash + ", __salam_rt_base = " + quoted +
-        ", __salam_rt_slash = " + slash + ", __salam_rt_last = null;\n"
+        ", __salam_rt_slash = " + slash + ", __salam_rt_last = null, __salam_rt_cur = typeof WeakSet === \"function\" ? new WeakSet() : null;\n"
     t += lo_rt_fresh_runtime()
     t += `function __salam_rt_dec(s) {
     return String(s).split(/(%(?:2[fF]|25|26|3[dD]|23|3[fF]|2[bB]))/).map(function (part, i) {
@@ -1892,9 +1983,15 @@ function __salam_rt_mark() {
         }
         var p = u && u.origin === location.origin && __salam_rt_doc(u) ? __salam_rt_app(u.pathname, "", u.hash) : null;
         if (p !== null && (__salam_rt_hash ? u.hash.length > 1 : !u.hash) && __salam_rt_bare(__salam_rt_dec(p)) === cur) {
-            a.setAttribute("aria-current", "page");
-        } else if (a.getAttribute("aria-current") === "page") {
+            if (!a.hasAttribute("aria-current")) {
+                a.setAttribute("aria-current", "page");
+                if (__salam_rt_cur) {
+                    __salam_rt_cur.add(a);
+                }
+            }
+        } else if (__salam_rt_cur && __salam_rt_cur.has(a)) {
             a.removeAttribute("aria-current");
+            __salam_rt_cur.delete(a);
         }
     }
 }

@@ -536,7 +536,7 @@ runtime are marked with `OwnMessage()`, so `e.Release()` frees them too. An
 only a text it built itself is marked and a literal one is never freed. The
 messages of `json`, `query`, `envfile` and `regex` are literals.
 
-Still not freed: errors that pass through your own functions.
+Still not freed: errors that pass through your own functions that do not meet the conditions above (a stored `Error`, a `try:` block, a call on a `dyn` value or through a function value, a generic function).
 
 ### Component state of a server rendered page
 

@@ -17,7 +17,7 @@ cd "$work" || exit 1
 
 cat >segv.salam <<'SRC'
 func ptr(n: int): int*:
-    ret (n as u64) as int*
+    ret ((n + 4096) as u64) as int*
 end
 
 func main:

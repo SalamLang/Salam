@@ -1153,6 +1153,9 @@ if want ssr && command -v curl >/dev/null 2>&1; then
         add_job script "ssr/$lang/lazy" "tools/bash/test-ssr-lazy.sh" "$lang" "tests/$lang/ssr/lazy.out"
         add_job script "ssr/$lang/head" "tools/bash/test-ssr-head.sh" "$lang" "tests/$lang/ssr/head.out"
         add_job script "ssr/$lang/spa-assets" "tools/bash/test-spa-assets.sh" "$lang" "tests/$lang/ssr/spa_assets.out"
+    done
+    add_job script "ssr/en/gzip" "tools/bash/test-ssr-gzip.sh" "en" "tests/en/ssr/gzip.out"
+    for lang in $LANGS; do
         for d in tests/"$lang"/ssr/projects/*/; do
             [ -f "${d}main.salam" ] || continue
             add_job ssrbuild "ssr/$lang/projects/$(basename "$d")" "${d}main.salam" "$lang" -

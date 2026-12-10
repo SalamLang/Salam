@@ -1,0 +1,202 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package http
+
+import compress
+import str
+import mem
+
+const _GZIP_DEFAULT_MIN := 1024
+
+func _gzip_status_ok(status: int): bool:
+    ret status != 204 and status != 304 and status != 206 and status >= 200
+end
+
+func _lc(c: int): int:
+    if c >= 65 and c <= 90:
+        ret c + 32
+    end
+    ret c
+end
+
+func _tok_is(p: u8 *, s: int, e: int, want: str): bool:
+    if e - s != want.Len():
+        ret false
+    end
+    w := want as u8 *
+    mut i := 0
+    until i < e - s:
+        if _lc(p[s + i] as int) != (w[i] as int):
+            ret false
+        end
+        i++
+    end
+    ret true
+end
+
+func _q_is_zero(p: u8 *, s: int, e: int): bool:
+    mut i := s
+    until i + 1 < e:
+        if _lc(p[i] as int) == 113 and (p[i + 1] as int) == 61:
+            mut k := i + 2
+            mut zero := true
+            until k < e and (p[k] as int) != 59 and (p[k] as int) != 32:
+                c := p[k] as int
+                if c >= 49 and c <= 57:
+                    zero = false
+                end
+                k++
+            end
+            ret zero
+        end
+        i++
+    end
+    ret false
+end
+
+func _accepts_gzip_value(v: str): bool:
+    n := v.Len()
+    p := v as u8 *
+    mut i := 0
+    mut gz := false
+    mut gz_set := false
+    mut star := false
+    until i <= n:
+        mut s := i
+        until s < n and ((p[s] as int) == 32 or (p[s] as int) == 9):
+            s++
+        end
+        mut e := s
+        until e < n and (p[e] as int) != 44:
+            e++
+        end
+        mut ne := s
+        until ne < e and (p[ne] as int) != 59 and (p[ne] as int) != 32 and (p[ne] as int) != 9:
+            ne++
+        end
+        zero := _q_is_zero(p, ne, e)
+        if _tok_is(p, s, ne, "gzip") or _tok_is(p, s, ne, "x-gzip"):
+            gz = not zero
+            gz_set = true
+        else _tok_is(p, s, ne, "*"):
+            star = not zero
+        end
+        i = e + 1
+    end
+    if gz_set:
+        ret gz
+    end
+    ret star
+end
+
+@en "AcceptsGzip"
+@fa "پذیرش جی زیپ"
+pub func AcceptsGzip(h: i64): bool:
+    if salam_ctx_kv_get(h, 0, "Range").Len() > 0:
+        ret false
+    end
+    ret _accepts_gzip_value(salam_ctx_kv_get(h, 0, "Accept-Encoding"))
+end
+
+@en "Compressible"
+@fa "فشرده پذیر"
+pub func Compressible(content_type: str): bool:
+    if content_type.Len() == 0:
+        ret false
+    end
+    if str.StartsWith(content_type, "text/"):
+        ret true
+    end
+    if str.StartsWith(content_type, "application/json") or str.StartsWith(
+        content_type, "application/javascript"
+    ) or str.StartsWith(content_type, "application/xml") or str.StartsWith(
+        content_type, "application/manifest+json"
+    ) or str.StartsWith(content_type, "application/ld+json") or str.StartsWith(
+        content_type, "image/svg+xml"
+    ):
+        ret true
+    end
+    ret false
+end
+
+@en "VaryAcceptEncoding"
+@fa "تنوع بر پایه رمزگذاری پذیرفته"
+pub func VaryAcceptEncoding(h: i64):
+    cur := salam_ctx_kv_get(h, 2, "Vary")
+    if cur.Len() == 0:
+        salam_ctx_kv_add(h, 2, "Vary", _ctx_own(h, str.Clone("Accept-Encoding")))
+        ret
+    end
+    if cur == "*":
+        ret
+    end
+    mut have := false
+    mut i := 0
+    p := cur as u8 *
+    until i < cur.Len():
+        mut s := i
+        until s < cur.Len() and ((p[s] as int) == 32 or (p[s] as int) == 44):
+            s++
+        end
+        mut e := s
+        until e < cur.Len() and (p[e] as int) != 44 and (p[e] as int) != 32:
+            e++
+        end
+        if e > s and _tok_is(p, s, e, "accept-encoding"):
+            have = true
+        end
+        i = e + 1
+    end
+    if not have:
+        salam_ctx_kv_add(h, 2, "Vary", _ctx_own(h, cur + ", Accept-Encoding"))
+    end
+end
+
+@en "GzipBody"
+@fa "فشرده سازی بدنه"
+pub func GzipBody(h: i64, min: int): bool:
+    ct := salam_ctx_get(h, 4)
+    if not Compressible(ct):
+        ret false
+    end
+    if salam_ctx_kv_get(h, 2, "Content-Encoding").Len() > 0:
+        ret false
+    end
+    VaryAcceptEncoding(h)
+    c := _rc(h)
+    if not _gzip_status_ok(c.status) or c.resp_file_len >= 0 or not AcceptsGzip(h):
+        ret false
+    end
+    mut limit := min
+    if limit <= 0:
+        limit = _GZIP_DEFAULT_MIN
+    end
+    src := salam_ctx_get(h, 5) as void *
+    mut n := c.resp_body.Len()
+    if c.resp_len >= 0:
+        n = c.resp_len
+    end
+    if n < limit:
+        ret false
+    end
+    mut out := compress.GzipCompress(src, n)
+    if out.len <= 0 or out.len >= n:
+        compress.BufFree(out)
+        ret false
+    end
+    Bytes(h, ct, out.data, out.len)
+    compress.BufFree(out)
+    salam_ctx_kv_add(h, 2, "Content-Encoding", "gzip")
+    ret true
+end

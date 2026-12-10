@@ -389706,7 +389706,7 @@ end
 pub struct RequestOptions:
 @en "idle_ms"
 @fa "میلی‌ثانیه‌بیکاری"
-pub idle_ms: int = 30000
+pub idle_ms: int = 10000
 @en "timeout_ms"
 @fa "میلی‌ثانیه‌زمان‌انتظار"
 pub timeout_ms: int = 0
@@ -390837,6 +390837,17 @@ end
 @en "Get"
 @fa "دریافت"
 pub func Get(url: str): Response: ret _simple("GET", url, "", "") end
+@en "GetTimeout"
+@fa "دریافت با مهلت"
+pub func GetTimeout(url: str, timeout_ms: int): Response:
+ret Do(
+"GET",
+url,
+NewHeaders(),
+"",
+RequestOptions { idle_ms = timeout_ms, timeout_ms = timeout_ms }
+)
+end
 @en "Post"
 @fa "ارسال"
 pub func Post(url: str, body: str): Response: ret _simple("POST", url, "", body) end
@@ -404726,6 +404737,7 @@ ssr.SetRender(render)
 mut r := router.NewRouter()
 if devreload.InitFromEnv():
 router.Get(r, "/__salam_hmr", devreload.Handler)
+ssr.SetDevProxyFromEnv()
 end
 ssr.Mount(r)
 mut host := env.Get("HOST")
@@ -418123,6 +418135,9 @@ end
 end
 const _DEFAULT_MAX_BODY := 1048576
 const _DEFAULT_TTL := 86400
+mut _px_prefix := Vector {} as Vector<str>
+mut _px_target := Vector {} as Vector<str>
+mut _px_strip := false
 mut _mu := sync.NewMutex()
 mut _names := Vector {} as Vector<str>
 mut _fns := Vector {} as Vector<i64>
@@ -418575,9 +418590,39 @@ sent := http.File(c, target, mime.MimeType(target))
 _free(target)
 ret sent
 end
+func _px_find(path: str): int:
+mut best := -1
+mut best_len := 0
+repeat _px_prefix.Len() in i:
+pre := _px_prefix.Get(i)
+n := str.Len(pre)
+bytes := path as u8 *
+if str.StartsWith(path, pre) and (str.Len(path) == n or bytes[n] as int == 47) and n > best_len:
+best = i
+best_len = n
+end
+end
+ret best
+end
+func _px_serve(c: i64, hit: int, path: str):
+target := _px_target.Get(hit)
+if _px_strip:
+cut := str.Len(_px_prefix.Get(hit))
+_ok := http.ReverseProxy(
+c, target, http.Own(c, str.Substr(path, cut, str.Len(path) - cut))
+)
+else:
+_ok2 := http.ReverseProxy(c, target, path)
+end
+end
 func _fallback(c: i64):
 method := http.Method(c)
 path := http.Path(c)
+pxi := _px_find(path)
+if pxi >= 0:
+_px_serve(c, pxi, path)
+ret
+end
 if str.StartsWith(path, "/_salam/"):
 http.SetStatus(c, 404)
 http.Text(c, "not found")
@@ -418598,6 +418643,29 @@ end
 end
 http.SetStatus(c, 404)
 http.Text(c, "not found")
+end
+@en "SetDevProxy"
+@fa "تنظیم پروکسی توسعه"
+pub func SetDevProxy(rules: str, strip: bool):
+_px_strip = strip
+each line in str.Split(rules, "\n"):
+sep := str.IndexOf(line, "=")
+if sep > 0:
+_px_prefix.Push(str.Substr(line, 0, sep))
+_px_target.Push(str.Substr(line, sep + 1, str.Len(line) - sep - 1))
+end
+end
+if _px_prefix.Len() > 0:
+http.SetMaxBodyBytes(268435456)
+end
+end
+@en "SetDevProxyFromEnv"
+@fa "تنظیم پروکسی توسعه از محیط"
+pub func SetDevProxyFromEnv():
+rules := env.Get("SALAM_DEV_PROXY")
+if str.Len(rules) > 0:
+SetDevProxy(rules, str.Equals(env.Get("SALAM_DEV_PROXY_STRIP"), "1"))
+end
 end
 @en "Request"
 @fa "درخواست جاری"

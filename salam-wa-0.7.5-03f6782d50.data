@@ -347523,6 +347523,20 @@ destination = "meta"
 value_type = "string"
 elements = ["page"]
 }
+@en "og_image_width" "og image width"
+@fa "عرض تصویر اوپن گراف"
+pub const og_image_width := LayoutAttribute {
+destination = "meta"
+value_type = "uint"
+elements = ["page"]
+}
+@en "og_image_height" "og image height"
+@fa "ارتفاع تصویر اوپن گراف"
+pub const og_image_height := LayoutAttribute {
+destination = "meta"
+value_type = "uint"
+elements = ["page"]
+}
 @en "twitter_title" "twitter title"
 @fa "عنوان توییتر"
 pub const twitter_title := LayoutAttribute {
@@ -389590,6 +389604,184 @@ ret false
 end
 ret true
 end
+package http
+import compress
+import str
+import mem
+const _GZIP_DEFAULT_MIN := 1024
+func _gzip_status_ok(status: int): bool:
+ret status != 204 and status != 304 and status != 206 and status >= 200
+end
+func _lc(c: int): int:
+if c >= 65 and c <= 90:
+ret c + 32
+end
+ret c
+end
+func _tok_is(p: u8 *, s: int, e: int, want: str): bool:
+if e - s != want.Len():
+ret false
+end
+w := want as u8 *
+mut i := 0
+until i < e - s:
+if _lc(p[s + i] as int) != (w[i] as int):
+ret false
+end
+i++
+end
+ret true
+end
+func _q_is_zero(p: u8 *, s: int, e: int): bool:
+mut i := s
+until i + 1 < e:
+if _lc(p[i] as int) == 113 and (p[i + 1] as int) == 61:
+mut k := i + 2
+mut zero := true
+until k < e and (p[k] as int) != 59 and (p[k] as int) != 32:
+c := p[k] as int
+if c >= 49 and c <= 57:
+zero = false
+end
+k++
+end
+ret zero
+end
+i++
+end
+ret false
+end
+func _accepts_gzip_value(v: str): bool:
+n := v.Len()
+p := v as u8 *
+mut i := 0
+mut gz := false
+mut gz_set := false
+mut star := false
+until i <= n:
+mut s := i
+until s < n and ((p[s] as int) == 32 or (p[s] as int) == 9):
+s++
+end
+mut e := s
+until e < n and (p[e] as int) != 44:
+e++
+end
+mut ne := s
+until ne < e and (p[ne] as int) != 59 and (p[ne] as int) != 32 and (p[ne] as int) != 9:
+ne++
+end
+zero := _q_is_zero(p, ne, e)
+if _tok_is(p, s, ne, "gzip") or _tok_is(p, s, ne, "x-gzip"):
+gz = not zero
+gz_set = true
+else _tok_is(p, s, ne, "*"):
+star = not zero
+end
+i = e + 1
+end
+if gz_set:
+ret gz
+end
+ret star
+end
+@en "AcceptsGzip"
+@fa "پذیرش جی زیپ"
+pub func AcceptsGzip(h: i64): bool:
+if salam_ctx_kv_get(h, 0, "Range").Len() > 0:
+ret false
+end
+ret _accepts_gzip_value(salam_ctx_kv_get(h, 0, "Accept-Encoding"))
+end
+@en "Compressible"
+@fa "فشرده پذیر"
+pub func Compressible(content_type: str): bool:
+if content_type.Len() == 0:
+ret false
+end
+if str.StartsWith(content_type, "text/"):
+ret true
+end
+if str.StartsWith(content_type, "application/json") or str.StartsWith(
+content_type, "application/javascript"
+) or str.StartsWith(content_type, "application/xml") or str.StartsWith(
+content_type, "application/manifest+json"
+) or str.StartsWith(content_type, "application/ld+json") or str.StartsWith(
+content_type, "image/svg+xml"
+):
+ret true
+end
+ret false
+end
+@en "VaryAcceptEncoding"
+@fa "تنوع بر پایه رمزگذاری پذیرفته"
+pub func VaryAcceptEncoding(h: i64):
+cur := salam_ctx_kv_get(h, 2, "Vary")
+if cur.Len() == 0:
+salam_ctx_kv_add(h, 2, "Vary", _ctx_own(h, str.Clone("Accept-Encoding")))
+ret
+end
+if cur == "*":
+ret
+end
+mut have := false
+mut i := 0
+p := cur as u8 *
+until i < cur.Len():
+mut s := i
+until s < cur.Len() and ((p[s] as int) == 32 or (p[s] as int) == 44):
+s++
+end
+mut e := s
+until e < cur.Len() and (p[e] as int) != 44 and (p[e] as int) != 32:
+e++
+end
+if e > s and _tok_is(p, s, e, "accept-encoding"):
+have = true
+end
+i = e + 1
+end
+if not have:
+salam_ctx_kv_add(h, 2, "Vary", _ctx_own(h, cur + ", Accept-Encoding"))
+end
+end
+@en "GzipBody"
+@fa "فشرده سازی بدنه"
+pub func GzipBody(h: i64, min: int): bool:
+ct := salam_ctx_get(h, 4)
+if not Compressible(ct):
+ret false
+end
+if salam_ctx_kv_get(h, 2, "Content-Encoding").Len() > 0:
+ret false
+end
+VaryAcceptEncoding(h)
+c := _rc(h)
+if not _gzip_status_ok(c.status) or c.resp_file_len >= 0 or not AcceptsGzip(h):
+ret false
+end
+mut limit := min
+if limit <= 0:
+limit = _GZIP_DEFAULT_MIN
+end
+src := salam_ctx_get(h, 5) as void *
+mut n := c.resp_body.Len()
+if c.resp_len >= 0:
+n = c.resp_len
+end
+if n < limit:
+ret false
+end
+mut out := compress.GzipCompress(src, n)
+if out.len <= 0 or out.len >= n:
+compress.BufFree(out)
+ret false
+end
+Bytes(h, ct, out.data, out.len)
+compress.BufFree(out)
+salam_ctx_kv_add(h, 2, "Content-Encoding", "gzip")
+ret true
+end
 @en "net/http"
 @fa "اچ تی تی پی"
 package http
@@ -418122,6 +418314,7 @@ import fs
 import filepath
 import mem
 import env
+import compress
 if SALAM_OS_WINDOWS:
 extern:
 func GetCurrentThreadId(): u32
@@ -418135,6 +418328,8 @@ end
 end
 const _DEFAULT_MAX_BODY := 1048576
 const _DEFAULT_TTL := 86400
+const _GZIP_MIN := 1024
+const _GZIP_CACHE_MAX := 16777216
 mut _px_prefix := Vector {} as Vector<str>
 mut _px_target := Vector {} as Vector<str>
 mut _px_strip := false
@@ -418151,6 +418346,14 @@ mut _ttl := _DEFAULT_TTL
 mut _static_dir := ""
 mut _render_fn := 0 as i64
 mut _static_index := true
+mut _gzip_on := true
+mut _gzip_min := _GZIP_MIN
+mut _gz_mu := sync.NewMutex()
+mut _gz_path := Vector {} as Vector<str>
+mut _gz_etag := Vector {} as Vector<str>
+mut _gz_data := Vector {} as Vector<i64>
+mut _gz_len := Vector {} as Vector<int>
+mut _gz_bytes := 0
 @en "RequestInfo"
 @fa "اطلاعات‌درخواست"
 pub struct RequestInfo:
@@ -418528,6 +418731,74 @@ end
 _free_all(parts)
 ret found
 end
+func _etag_gz(etag: str): str:
+ret str.Substr(etag, 0, etag.Len() - 1) + "-gz\""
+end
+func _gz_find(path: str, etag: str): int:
+mut i := 0
+until i < _gz_path.Len():
+if _gz_path.Get(i) == path and _gz_etag.Get(i) == etag:
+ret i
+end
+i++
+end
+ret -1
+end
+func _gz_drop(i: int):
+mem.Free(_gz_path.Get(i) as void *)
+mem.Free(_gz_etag.Get(i) as void *)
+mem.Free(_gz_data.Get(i) as void *)
+_gz_bytes -= _gz_len.Get(i)
+_ga := _gz_path.RemoveAt(i)
+_gb := _gz_etag.RemoveAt(i)
+_gc := _gz_data.RemoveAt(i)
+_gd := _gz_len.RemoveAt(i)
+end
+func _gz_store(path: str, etag: str, out &: compress.ByteBuf):
+sync.Lock(_gz_mu)
+mut i := 0
+until i < _gz_path.Len():
+if _gz_path.Get(i) == path:
+_gz_drop(i)
+else:
+i++
+end
+end
+if _gz_bytes + out.len <= _GZIP_CACHE_MAX:
+_gz_path.Push(str.Clone(path))
+_gz_etag.Push(str.Clone(etag))
+_gz_data.Push(out.data as i64)
+_gz_len.Push(out.len)
+_gz_bytes += out.len
+out.data = null
+out.len = 0
+end
+sync.Unlock(_gz_mu)
+compress.BufFree(out)
+end
+func _gz_serve(c: i64, target: str, ct: str, etag: str): bool:
+sync.Lock(_gz_mu)
+hit := _gz_find(target, etag)
+if hit >= 0:
+http.SetHeader(c, "Content-Encoding", "gzip")
+http.Bytes(c, ct, _gz_data.Get(hit) as void *, _gz_len.Get(hit))
+sync.Unlock(_gz_mu)
+ret true
+end
+sync.Unlock(_gz_mu)
+src := io.ReadFile(target)
+n := src.Len()
+mut out := compress.GzipCompress(src as void *, n)
+_free(src)
+if out.len <= 0 or out.len >= n:
+compress.BufFree(out)
+ret false
+end
+http.SetHeader(c, "Content-Encoding", "gzip")
+http.Bytes(c, ct, out.data, out.len)
+_gz_store(target, etag, out)
+ret true
+end
 func _serve_static(c: i64): bool:
 if _static_dir.Len() == 0: ret false end
 path := http.Path(c)
@@ -418574,7 +418845,18 @@ http.Html(c, http.Own(c, devreload.Inject(io.ReadFile(target))))
 _free(target)
 ret true
 end
-etag := _etag_of(target)
+ct := mime.MimeType(target)
+mut use_gz := false
+if _gzip_on and http.Compressible(ct):
+http.VaryAcceptEncoding(c)
+use_gz = http.AcceptsGzip(c) and os.FileSize(target) >= _gzip_min
+end
+mut etag := _etag_of(target)
+if use_gz:
+plain := etag
+etag = _etag_gz(plain)
+_free(plain)
+end
 http.SetHeader(c, "ETag", http.Own(c, etag))
 http.SetHeader(c, "Cache-Control", "public, max-age=0, must-revalidate")
 if _etag_matches(http.Header(c, "If-None-Match"), etag):
@@ -418586,7 +418868,22 @@ end
 if str.EndsWith(target, ".woff2") or str.EndsWith(target, ".woff") or str.EndsWith(target, ".ttf"):
 http.SetHeader(c, "Access-Control-Allow-Origin", "*")
 end
-sent := http.File(c, target, mime.MimeType(target))
+if use_gz:
+pre := target + ".gz"
+if os.Exists(pre) and not os.IsDir(pre) and fs.ModTime(pre) >= fs.ModTime(target):
+http.SetHeader(c, "Content-Encoding", "gzip")
+sent_pre := http.File(c, pre, ct)
+_free(pre)
+_free(target)
+ret sent_pre
+end
+_free(pre)
+if _gz_serve(c, target, ct, etag):
+_free(target)
+ret true
+end
+end
+sent := http.File(c, target, ct)
 _free(target)
 ret sent
 end
@@ -418637,6 +418934,9 @@ done := _leave()
 if not done:
 http.SetStatus(c, 500)
 http.Text(c, "internal error")
+end
+if _gzip_on:
+_gz_ok := http.GzipBody(c, _gzip_min)
 end
 ret
 end
@@ -418858,9 +419158,28 @@ end
 @en "Mount"
 @fa "نصب"
 pub func Mount(r &: router.Router):
+SetGzipFromEnv()
 router.Post(r, "/_salam/fn/:name", _fn_endpoint)
 router.Get(r, "/_salam/session", _session_endpoint)
 router.SetFallback(r, _fallback)
+end
+@en "SetGzip"
+@fa "تنظیم جی زیپ"
+pub func SetGzip(enabled: bool, min: int):
+_gzip_on = enabled
+_gzip_min = min > 0 ? min : _GZIP_MIN
+end
+@en "SetGzipFromEnv"
+@fa "تنظیم جی زیپ از محیط"
+pub func SetGzipFromEnv():
+mode := env.Get("SALAM_GZIP")
+if mode == "0" or mode == "off" or mode == "false":
+_gzip_on = false
+end
+_gzip_min = conv.AtoiOr(env.Get("SALAM_GZIP_MIN"), _GZIP_MIN)
+if _gzip_min <= 0:
+_gzip_min = _GZIP_MIN
+end
 end
 @en "OutboundOptions"
 @fa "گزینه های بیرونی"
@@ -512262,6 +512581,7 @@ end
 @en "svgsafe"
 @fa "اس وی جی امن"
 package svgsafe
+import mem
 import str
 const VOIDS := "|img|image|input|link|meta|base|embed|frame|source|track|area|col|param|wbr|hr|br|"
 const BLOCKED := "|script|foreignobject|iframe|object|embed|style|link|meta|base|form|input|textarea|button|select|option|audio|video|img|image|frame|frameset|noscript|template|"
@@ -512276,6 +512596,11 @@ ret (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or (c >= 48 and c <= 57) or 
 end
 pure func _space(c: int): bool:
 ret c == 32 or c == 9 or c == 10 or c == 13 or c == 12
+end
+func _free_all(v &: Vector<str>):
+repeat v.Len() in q:
+mem.Free(v[q] as void*)
+end
 end
 func _lower_ascii(s: str): str:
 mut b := str.NewBuilder()
@@ -512393,11 +512718,15 @@ i++
 continue
 end
 name := s.Substr(name_from, j - name_from)
+defer mem.Free(name as void*)
 lname := _lower_ascii(name)
+defer mem.Free(lname as void*)
 mut names := Vector {} as Vector<str>
 defer names.Free()
+defer _free_all(names)
 mut values := Vector {} as Vector<str>
 defer values.Free()
+defer _free_all(values)
 mut has_value := Vector {} as Vector<bool>
 defer has_value.Free()
 mut self_close := false
@@ -512450,7 +512779,7 @@ values.Push(v)
 has_value.Push(true)
 else an.Len() > 0:
 names.Push(an)
-values.Push("")
+values.Push(str.Clone(""))
 has_value.Push(false)
 end
 end
@@ -512477,6 +512806,7 @@ end
 str.BufAppend(out, "<" + name)
 repeat names.Len() in k:
 an := _lower_ascii(names[k])
+defer mem.Free(an as void*)
 if str.StartsWith(an, "on") or an.Len() == 0:
 continue
 end

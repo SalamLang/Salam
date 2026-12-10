@@ -50,6 +50,10 @@ func sf_owned_expr(s &: Sema, a &: at.Ast, body: int, e: int, depth: int): bool:
     if k == at.AST_IDENTIFIER:
         ret s.sf_fb.Has(at.At(a, e).name)
     end
+    if k == at.AST_MEMBER:
+        o := at.At(a, e).a
+        ret o != 0 and at.KindOf(a, o) == at.AST_IDENTIFIER and sf_own_tmp(at.At(a, o).name)
+    end
     if k == at.AST_CALL:
         ret su_call_fresh(s, a, e) or sf_fn_value_fresh(s, a, body, e, depth)
     end
@@ -1181,6 +1185,12 @@ func sf_tmp_recv_ok(s &: Sema, a &: at.Ast, body: int, call: int): bool:
         key := su_method_key(at.At(a, callee).name)
         ret str.Equals(key, "len") or str.Equals(key, "get")
     end
+    if obj != 0 and at.KindOf(a, obj) == at.AST_CALL and sf_cont_kind(at.At(a, obj).type_str) == 1 and
+        su_call_decl(s, obj) != 0 and su_call_fresh(s, a, obj):
+        key := su_method_key(at.At(a, callee).name)
+        ret str.Equals(key, "len") or
+            (str.Equals(key, "get") and su_prim_ts(at.At(a, call).type_str))
+    end
     if obj == 0 or not str.Equals(at.At(a, obj).type_str, "str"):
         ret false
     end
@@ -1508,6 +1518,129 @@ func sf_tmp_valid(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, st: int, t: i
     ret false
 end
 
+func sf_own_tmp(name: str): bool:
+    ret str.StartsWith(name, "__ot_o")
+end
+
+func sf_obj_field(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, m: int): int:
+    if su_in_lambda(a, pm, m) or at.At(a, m).ref_arg or at.At(a, m).ref_arg_ptr:
+        ret 0
+    end
+    obj := at.At(a, m).a
+    if obj == 0 or at.KindOf(a, obj) != at.AST_CALL or su_call_decl(s, obj) == 0:
+        ret 0
+    end
+    ts := at.At(a, m).type_str
+    if not str.Equals(ts, "str") and not su_prim_ts(ts):
+        ret 0
+    end
+    p := su_parent(pm, m)
+    if p == 0:
+        ret 0
+    end
+    pk := at.KindOf(a, p)
+    if (pk == at.AST_CALL and at.At(a, p).a == m) or (pk == at.AST_ASSIGN and at.At(a, p).a == m):
+        ret 0
+    end
+    if pk == at.AST_UNARY or pk == at.AST_INCDEC:
+        ret 0
+    end
+    fields := su_own_fields_expr(s, a, obj)
+    if str.Len(fields) == 0 or str.Equals(fields, "*"):
+        ret 0
+    end
+    ret obj
+end
+
+func sf_obj_free(s &: Sema, a &: at.Ast, m: int, tmp: str, field: str, sp: co.SrcSpan): int:
+    mem := ea_node(a, at.AST_MEMBER, sp)
+    mut mv := at.Get(a, m)
+    mv.a = ea_ident(a, tmp, sp)
+    mv.name = field
+    mv.type_str = "str"
+    mv.sema_type = sema_ty(s, TY_STR)
+    mv.synthetic = true
+    at.Put(a, mem, mv)
+    sf_typed(a, mv.a, at.At(a, at.At(a, m).a).type_str, at.At(a, at.At(a, m).a).sema_type)
+    mk := ea_node(a, at.AST_EXPR_STMT, sp)
+    mut ev := at.Get(a, mk)
+    ev.name = SF_MARK
+    ev.a = mem
+    at.Put(a, mk, ev)
+    ret mk
+end
+
+func sf_obj_hoist(s &: Sema, a &: at.Ast, body: int, blk: int, idx: int): int:
+    st := at.Child(a, blk, idx)
+    if st == 0:
+        ret 0
+    end
+    sk := at.KindOf(a, st)
+    if sk != at.AST_EXPR_STMT and sk != at.AST_VAR_DECL and sk != at.AST_ASSIGN:
+        ret 0
+    end
+    root := sk == at.AST_ASSIGN ? at.At(a, st).b : at.At(a, st).a
+    if root == 0:
+        ret 0
+    end
+    mut ms := Vector {} as Vector<int>
+    su_collect_kind(a, root, at.AST_MEMBER, ms)
+    mut pm := HashMap {} as HashMap<int, int>
+    su_par_build(a, st, 0, pm)
+    mut hit := 0
+    mut obj := 0
+    each m in ms:
+        o := sf_obj_field(s, a, pm, m)
+        if o != 0 and sf_tmp_valid(s, a, pm, st, o):
+            hit = m
+            obj = o
+            break
+        end
+    end
+    ms.Free()
+    if hit == 0:
+        pm.Free()
+        ret 0
+    end
+    pm.Free()
+    sp := span_of(a, obj)
+    fields := su_own_fields_expr(s, a, obj)
+    field := at.At(a, hit).name
+    keep := str.Equals(at.At(a, hit).type_str, "str") and su_fields_has(fields, field)
+    nm := co.Share((keep ? "__ot_o" : "__ot_k") + str.FromInt(obj as i64))
+    tts := at.At(a, obj).type_str
+    tst := at.At(a, obj).sema_type
+    decl := ea_decl(a, nm, obj, false, sp)
+    sf_typed(a, decl, tts, tst)
+    idn := ea_ident(a, nm, sp)
+    sf_typed(a, idn, tts, tst)
+    mut mv := at.Get(a, hit)
+    mv.a = idn
+    at.Put(a, hit, mv)
+    mut frees := Vector {} as Vector<int>
+    parts := str.Split(fields, ",")
+    each f in parts:
+        if not (keep and str.Equals(f, field)):
+            frees.Push(sf_obj_free(s, a, hit, nm, f, sp))
+        end
+    end
+    parts.Free()
+    mut bv := at.Get(a, blk)
+    bv.list.Insert(idx, decl)
+    mut pos := idx + 2
+    each fr in frees:
+        if pos >= bv.list.Len():
+            bv.list.Push(fr)
+        else:
+            bv.list.Insert(pos, fr)
+        end
+        pos++
+    end
+    at.Put(a, blk, bv)
+    frees.Free()
+    ret 1 + sf_obj_hoist(s, a, body, blk, idx + 1)
+end
+
 func sf_tmp_hoist(s &: Sema, a &: at.Ast, body: int, blk: int, idx: int): int:
     st := at.Child(a, blk, idx)
     if st == 0:
@@ -1713,8 +1846,9 @@ func sf_hoist(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, nid: i
                 continue
             end
             hl := sf_hoist_stmt(s, a, nid, j)
-            th := sf_tmp_hoist(s, a, body, nid, j + hl)
-            sf_elif_hoist(s, a, body, at.Child(a, nid, j + hl + th))
+            oh := sf_obj_hoist(s, a, body, nid, j + hl)
+            th := sf_tmp_hoist(s, a, body, nid, j + hl + oh)
+            sf_elif_hoist(s, a, body, at.Child(a, nid, j + hl + oh + th))
         end
     end
     if k == at.AST_BLOCK and arm and sf_arm_block(a, pm, nid):

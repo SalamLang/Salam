@@ -105,4 +105,5 @@ check site "/ /about /user/7 /total/7 /nope /user/abc /about?a=1&b=2 /admin /_sa
     "" "" "${SITE:-$root/tests/en/ssr/site}"
 check memory "/ /?q=a%20b&w=40 /user/7 /user/abc /nope/%2F?x=1 /app.css" \
     Echo '{"args":{"word":"hi"}}' "$root/tests/en/ssr/memory"
+check viewcall "/ /nope" "" "" "$root/tests/en/ssr/viewcall"
 echo "ok"

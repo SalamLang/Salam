@@ -210,7 +210,7 @@ function TextGroupView({ text, live }: { text: string; live: boolean }) {
   const visible = typing ? shown.replace(/(?:^|\n)[ \t]*`{1,3}[^\n`]*$/, "") : shown;
   if (!visible) return null;
   return (
-    <div className={typing ? "streaming" : undefined}>
+    <div className={typing ? "streaming msg-answer" : "msg-answer"}>
       <Markdown text={visible} partial={live} />
     </div>
   );

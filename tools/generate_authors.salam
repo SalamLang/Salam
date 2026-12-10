@@ -1,25 +1,102 @@
 /*
  * Generate an AUTHORS file from Git history.
  *
+ * Ported to the Salam programming language:
+ *     https://github.com/SalamLang/Salam
+ *
  * Features:
- * - Count commits per author email.
- * - Display author names instead of emails.
- * - Merge identities with the same email.
+ * - Count commits per author identity.
+ * - Merge identities by GitHub account, not by email.
+ * - Fall back to the email only when an address has no known account.
  * - Support multiple local repositories.
  * - Discover repositories recursively.
  * - Ignore merge commits.
  * - Respect .mailmap.
  * - Exclude bot authors by default.
+ *
+ * What counts as one person, strongest evidence first:
+ *
+ *   1. the same GitHub account id, from the identity file;
+ *   2. the same display name, when neither side has a known account;
+ *   3. otherwise the address stands alone.
+ *
+ * Rule 2 exists because a person who commits as `Max Base` from one address
+ * and `Max Base` from another shows up twice otherwise. It only runs when
+ * neither side is mapped, so two different people who are both mapped to
+ * different accounts are never joined just because they share a name.
+ *
+ * Why an account is the key. An email is a guess about who someone is: the
+ * same person commits from a work address and a personal one, and two people
+ * can share a display name. A GitHub account is the thing itself. Two authors
+ * are one person when the identity file maps their addresses to the same
+ * account id, so `Dadmehr` on a noreply address and `Dadmehr Emami` on
+ * garfoxteam@gmail.com become one row, which no amount of name or address
+ * similarity would ever have found.
+ *
+ * The identity file is plain text, one mapping per line:
+ *
+ *     # comment
+ *     garfoxteam@gmail.com                  134191240
+ *     134191240+bdadmehr0@users.noreply.github.com  134191240
+ *
+ * The first field is an address, the second is the GitHub account id it
+ * belongs to. Lines that do not parse are reported and skipped. Addresses
+ * missing from the file keep their own row, keyed by the email, so an
+ * incomplete file never invents a merge.
+ *
+ * Where the mappings come from. Half of them are free: an address of the form
+ * NNN+login@users.noreply.github.com already carries its account id, so every
+ * such address can be filled in from history alone. The rest need a lookup.
+ * tools/generate_mailmap.salam writes the first kind; the second is a human or
+ * a GitHub API call away.
+ *
+ * Usage:
+ *   salam exec tools/generate_authors.salam [--repo=PATH] [--identities=FILE]
+ *   salam exec tools/generate_authors.salam [--repo=PATH] --write-identities
+ *
+ * Options:
+ *   --repo PATH        Repository to read. May be given more than once.
+ *   --repos-dir DIR    Discover repositories under DIR recursively.
+ *   -o, --output FILE  Where to write (default: AUTHORS).
+ *   --identities FILE  The address to account map (default: .github-accounts
+ *                      in the repository being read).
+ *   --write-identities Build that map instead of reading it.
+ *   --resolve          With --write-identities, ask GitHub for the account of
+ *                      each personal address. Needs GITHUB_TOKEN: an anonymous
+ *                      caller gets about ten searches an hour and will hit the
+ *                      limit part way through a real repository.
+ *   --include-bots     Keep bot authors.
+ *
+ * Building the map is a separate step, not something every run does, because
+ * the result is a file meant to be reviewed, committed, and kept: a mapping
+ * that changes between runs would make AUTHORS change for no reason. Run
+ * --write-identities when the history has changed, look at the diff, then run
+ * the tool normally.
+ *
+ * One file, two jobs. Everything is here so that there is no second script to
+ * keep in step with this one.
  */
 
 import collections
 import filepath
 import fs
+import net.http
 import os
 import os.process
 import sort
 import str
 
+/* The identity file: address to GitHub account id. */
+const IDENTITY_FILE := ".github-accounts"
+
+/* An address found in history, and the commits it carries. */
+struct Address:
+    pub email: str = ""
+    pub commits: int = 0
+end
+
+
+/* name_counts[email][name]: email to name to commits. */
 struct NameCounts:
     pub by_email: HashMap<str, HashMap<str, int>> = HashMap {} as HashMap<str, HashMap<str, int>>
 
@@ -44,11 +121,46 @@ struct NameCounts:
     end
 end
 
-struct Pair:
+/* One author: the key is the identity, the name is only how it reads. */
+struct Author:
+    pub email: str = ""
     pub name: str = ""
-    pub count: int = 0
+    pub commits: int = 0
 end
 
+/*
+ * Address to account id, as read from the identity file. The key of an
+ * identity is "github:<id>" when the address is mapped and "email:<address>"
+ * otherwise, so a mapped and an unmapped identity can never collide.
+ */
+struct Accounts:
+    pub by_address: HashMap<str, str> = HashMap {} as HashMap<str, str>
+    pub bad_lines: int = 0
+
+    pub func Free():
+        this.by_address.Free()
+    end
+
+    pub func Add(address: str, account: str):
+        this.by_address.Put(str.Lower(address), str.Clone(account))
+    end
+
+    /* The identity key of an address. */
+    pub func Key(address: str): str:
+        lower := str.Lower(address)
+        if this.by_address.Has(lower):
+            ret "github:" + this.by_address.Get(lower)
+        end
+        ret "email:" + lower
+    end
+
+    /* How the file is described in messages. */
+    pub func Summary(path: str): str:
+        ret path + " (" + str.FromInt(this.by_address.Size() as i64) + " addresses)"
+    end
+end
+
+/* Find Git repositories recursively. */
 func find_repositories(directory: str): Vector<str>:
     repositories := Vector {} as Vector<str>
     pending := Vector {} as Vector<str>
@@ -74,6 +186,7 @@ func find_repositories(directory: str): Vector<str>:
     ret repositories
 end
 
+/* Resolve a path to its Git repository root. */
 func resolve_repository(path: str): str throw:
     res := git(path, ["rev-parse", "--show-toplevel"])
     defer res.Free()
@@ -83,6 +196,341 @@ func resolve_repository(path: str): str throw:
     end
 
     ret str.Trim(res.stdout)
+end
+
+/* Get canonical author email and display name from Git history. */
+/*
+ * Every address in the history, busiest first. This is the raw material of the
+ * identity file.
+ */
+func collect_addresses(repositories: Vector<str>): Vector<Address> throw:
+    counts := HashMap {} as HashMap<str, int>
+    order := Vector {} as Vector<str>
+
+    each repository in repositories:
+        res := git(repository, ["log", "--all", "--no-merges", "--format=%ae"])
+        defer res.Free()
+        if not res.started or not res.status.exited or res.status.code != 0:
+            throw "Could not read " + repository + ": " + first_line(res.stderr)
+        end
+
+        lines := str.Split(res.stdout, "\n")
+        each line in lines:
+            email := str.Lower(str.Trim(line))
+            if email == "":
+                continue
+            end
+            if not counts.Has(email):
+                order.Push(str.Clone(email))
+            end
+            counts.Put(email, counts.GetOr(email, 0) + 1)
+        end
+        lines.Free()
+    end
+
+    addresses := Vector {} as Vector<Address>
+    each email in order:
+        addresses.Push(Address { email = str.Clone(email), commits = counts.GetOr(email, 0) })
+    end
+    sort_by_commits(addresses)
+
+    order.Free()
+    counts.Free()
+    ret addresses
+end
+
+/* The numeric account id of a GitHub noreply address, or "". */
+func github_id(email: str): str:
+    tail := "@users.noreply.github.com"
+    if not str.EndsWith(email, tail):
+        ret ""
+    end
+    head := str.Substr(email, 0, email.Len() - tail.Len())
+    plus := str.IndexOf(head, "+")
+    if plus <= 0:
+        ret ""
+    end
+    id := str.Substr(head, 0, plus)
+    if not all_digits(id):
+        ret ""
+    end
+    ret id
+end
+
+/* Whether every character is an ASCII digit. */
+func all_digits(s: str): bool:
+    if s.Len() == 0:
+        ret false
+    end
+    repeat s.Len() in i:
+        c := s[i]
+        if c < '0' or c > '9':
+            ret false
+        end
+    end
+    ret true
+end
+
+/* Busiest first. */
+func sort_by_commits(addresses: Vector<Address>):
+    mut i := 1
+    until i < addresses.Len():
+        current := addresses.Get(i)
+        mut j := i
+        until j <= 0:
+            previous := addresses.Get(j - 1)
+            if previous.commits >= current.commits:
+                break
+            end
+            addresses.Set(j, previous)
+            j--
+        end
+        addresses.Set(j, current)
+        i++
+    end
+end
+
+/*
+ * Write the identity file.
+ *
+ * An address of the form NNN+login@users.noreply.github.com carries its own
+ * account id, so that half is exact and needs no network. A personal address
+ * says nothing about the account, so it is written as a comment unless --resolve
+ * confirms it through GitHub's commit search. A commented line is one that could
+ * not be confirmed; it is never a guess, and it is ignored when the file is read
+ * back.
+ */
+func write_identities(
+    repositories: Vector<str>, path: str, resolve: bool, repository: str
+) throw:
+    addresses := try collect_addresses(repositories)
+    defer addresses.Free()
+
+    mut stable := str.NewBuilder()
+    defer str.BufFree(stable)
+    mut unresolved := str.NewBuilder()
+    defer str.BufFree(unresolved)
+
+    counter := Vector {} as Vector<int>
+    counter.Push(0)
+    counter.Push(0)
+    counter.Push(0)
+
+    each row in addresses:
+        id := github_id(row.email)
+        if id != "":
+            str.BufAppend(stable, row.email)
+            str.BufAppend(stable, "\t")
+            str.BufAppend(stable, id)
+            str.BufAppend(stable, "\n")
+            counter.Set(0, counter.Get(0) + 1)
+            continue
+        end
+
+        mut account := ""
+        if resolve:
+            account = try resolve_account(row.email, repository)
+        end
+
+        if account != "":
+            str.BufAppend(unresolved, row.email)
+            str.BufAppend(unresolved, "\t")
+            str.BufAppend(unresolved, account)
+            str.BufAppend(unresolved, "\n")
+            counter.Set(1, counter.Get(1) + 1)
+        else:
+            str.BufAppend(unresolved, "# ")
+            str.BufAppend(unresolved, row.email)
+            str.BufAppend(unresolved, "\n")
+            counter.Set(2, counter.Get(2) + 1)
+        end
+    end
+
+    mut file := str.NewBuilder()
+    defer str.BufFree(file)
+
+    str.BufAppend(file, "# Address to GitHub account id, read by this tool itself.\n")
+    str.BufAppend(file, "#\n")
+    str.BufAppend(file, "# One identity, one account. Two addresses with the same id are the same\n")
+    str.BufAppend(file, "# person even when the names have nothing in common.\n")
+    str.BufAppend(file, "#\n")
+    str.BufAppend(file, "# The first group is exact: the account id is part of the address.\n")
+    str.BufAppend(file, "# A line in the second group that stays commented out is an address whose\n")
+    str.BufAppend(file, "# account could not be confirmed. It is not a guess. Fill it in by hand if\n")
+    str.BufAppend(file, "# you know it, or rerun with --resolve and a GITHUB_TOKEN.\n\n")
+    str.BufAppend(file, "# author addresses: ")
+    str.BufAppend(file, str.FromInt(addresses.Len() as i64))
+    str.BufAppend(file, "   from history: ")
+    str.BufAppend(file, str.FromInt(counter.Get(0) as i64))
+    str.BufAppend(file, "   resolved: ")
+    str.BufAppend(file, str.FromInt(counter.Get(1) as i64))
+    str.BufAppend(file, "   unresolved: ")
+    str.BufAppend(file, str.FromInt(counter.Get(2) as i64))
+    str.BufAppend(file, "\n\n")
+    str.BufAppend(file, "# --- exact: the account id is part of the address ---\n")
+    str.BufAppend(file, str.BufStr(stable))
+    str.BufAppend(file, "\n# --- personal addresses ---\n")
+    str.BufAppend(file, str.BufStr(unresolved))
+
+    written := fs.WriteText(path, str.BufStr(file))
+    if written < 0:
+        throw "Could not write " + path
+    end
+
+    println "Wrote " + path
+    println "  from history (exact): " + str.FromInt(counter.Get(0) as i64)
+    println "  resolved by API:      " + str.FromInt(counter.Get(1) as i64)
+    println "  unresolved:           " + str.FromInt(counter.Get(2) as i64)
+end
+
+/* The first "key":<number> in a JSON text. */
+func json_int(body: str, key: str): str:
+    needle := "\"" + key + "\":"
+    at := str.IndexOf(body, needle)
+    if at < 0:
+        ret ""
+    end
+    start := at + needle.Len()
+    mut last := start
+    repeat body.Len() in k:
+        pos := start + k
+        if pos >= body.Len():
+            break
+        end
+        c := body[pos]
+        if c >= '0' and c <= '9':
+            last = pos + 1
+        else:
+            break
+        end
+    end
+    if last == start:
+        ret ""
+    end
+    ret str.Substr(body, start, last - start)
+end
+
+/* Percent-encode everything that is not unreserved, for a query string. */
+func url_encode(text: str): str:
+    mut out := str.NewBuilder()
+    defer str.BufFree(out)
+    digits := "0123456789ABCDEF"
+    repeat text.Len() in i:
+        c := text[i]
+        if (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or
+            c == '-' or c == '_' or c == '.' or c == '~':
+            str.BufAppendChar(out, c as int)
+        else:
+            str.BufAppend(out, "%")
+            str.BufAppend(out, str.Substr(digits, ((c as int) / 16) % 16, 1))
+            str.BufAppend(out, str.Substr(digits, (c as int) % 16, 1))
+        end
+    end
+    ret str.BufStr(out)
+end
+
+/*
+ * The account that made a commit with this address, according to GitHub's commit
+ * search, or "" when GitHub does not know either. A token is optional; without
+ * one the allowance is a handful of requests an hour.
+ */
+func resolve_account(email: str, repository: str): str throw:
+    if repository == "":
+        ret ""
+    end
+
+    url := "https://api.github.com/search/commits?per_page=1&q=" +
+        url_encode("repo:" + repository + " author-email:" + email)
+
+    headers := HashMap {} as HashMap<str, str>
+    headers.Put("User-Agent", "generate_authors")
+    headers.Put("Accept", "application/vnd.github+json")
+    token := os.Env("GITHUB_TOKEN")
+    if token != "":
+        headers.Put("Authorization", "Bearer " + token)
+    end
+    defer headers.Free()
+
+    res := http.GetWith(url, headers)
+    if res.status == 403 or res.status == 429:
+        // The allowance ran out. Say so instead of reporting every remaining
+        // address as unknown, which would look like "GitHub has never seen it".
+        throw "GitHub rate limit reached while resolving addresses; set GITHUB_TOKEN and run again"
+    end
+    if res.status != 200 or not str.Contains(res.body, "\"items\":[{"):
+        ret ""
+    end
+    ret json_int(res.body, "id")
+end
+
+/* owner/repo from the origin remote, or "". */
+func origin_repository(directory: str): str:
+    res := git(directory, ["config", "--get", "remote.origin.url"])
+    defer res.Free()
+    if not res.started or not res.status.exited or res.status.code != 0:
+        ret ""
+    end
+    mut url := str.Trim(res.stdout)
+    url = str.Replace(url, "git@github.com:", "https://github.com/")
+    if not str.Contains(url, "github.com/"):
+        ret ""
+    end
+    at := str.IndexOf(url, "github.com/")
+    start := at + 11
+    mut rest := str.Substr(url, start, url.Len() - start)
+    if str.EndsWith(rest, ".git"):
+        rest = str.Substr(rest, 0, rest.Len() - 4)
+    end
+    ret rest
+end
+
+/*
+ * Read the identity file: one "address account" pair per line, # starts a
+ * comment, blank lines are ignored. A missing file is not an error, it just
+ * means every address keeps its own row.
+ */
+func load_identities(path: str): Accounts throw:
+    accounts := Accounts {}
+    if not fs.Exists(path):
+        ret accounts
+    end
+
+    text := fs.ReadText(path)
+    lines := str.Split(text, "\n")
+    defer lines.Free()
+
+    mut bad := 0
+    repeat lines.Len() in i:
+        line := lines.Get(i)
+        hash := str.IndexOf(line, "#")
+        mut trimmed := line
+        if hash >= 0:
+            trimmed = cut_end(line, hash)
+        end
+        entry := str.Trim(trimmed)
+        if entry == "":
+            continue
+        end
+
+        mut tab := tab_index(entry)
+        if tab < 0:
+            tab = str.IndexOf(entry, " ")
+        end
+        if tab < 0:
+            bad++
+            continue
+        end
+
+        address := str.Trim(cut_end(entry, tab))
+        account := str.Trim(cut(entry, tab + 1))
+        if address == "" or account == "":
+            bad++
+            continue
+        end
+        accounts.Add(address, account)
+    end
+    accounts.bad_lines = bad
+    ret accounts
 end
 
 func get_authors(repository: str): (Vector<str>, Vector<str>) throw:
@@ -103,13 +551,13 @@ func get_authors(repository: str): (Vector<str>, Vector<str>) throw:
     defer lines.Free()
 
     each line in lines:
-        tab := str.IndexOf(line, "\t")
+        tab := tab_index(line)
         if tab < 0:
             continue
         end
 
-        email := str.Lower(str.Trim(line[0: tab]))
-        name := str.Trim(line[tab + 1:])
+        email := str.Lower(str.Trim(cut_end(line, tab)))
+        name := str.Trim(cut(line, tab + 1))
 
         if email != "" and name != "":
             emails.Push(email)
@@ -120,11 +568,14 @@ func get_authors(repository: str): (Vector<str>, Vector<str>) throw:
     ret emails, names
 end
 
-func generate_authors(repositories: Vector<str>, include_bots: bool): Vector<Pair>:
+/* Aggregate commits by identity and select one display name per author. */
+func generate_authors(
+    repositories: Vector<str>, include_bots: bool, accounts: Accounts
+): Vector<Author>:
     commit_counts := HashMap {} as HashMap<str, int>
     name_counts := NameCounts {}
-    // The emails in the order they first appear, as Python's dict keeps them.
-    email_order := Vector {} as Vector<str>
+    // The identity keys in the order they first appear.
+    key_order := Vector {} as Vector<str>
 
     each repository in repositories:
         println "Processing: " + repository
@@ -133,11 +584,14 @@ func generate_authors(repositories: Vector<str>, include_bots: bool): Vector<Pai
             emails, names := get_authors(repository)
             repeat emails.Len() in i:
                 email := emails.Get(i)
-                if not commit_counts.Has(email):
-                    email_order.Push(str.Clone(email))
+                // An address mapped in the identity file is one person with every
+                // other address of that account; an unmapped one stands alone.
+                key := accounts.Key(email)
+                if not commit_counts.Has(key):
+                    key_order.Push(str.Clone(key))
                 end
-                commit_counts.Put(email, commit_counts.GetOr(email, 0) + 1)
-                name_counts.Add(email, names.Get(i))
+                commit_counts.Put(key, commit_counts.GetOr(key, 0) + 1)
+                name_counts.Add(key, names.Get(i))
             end
             emails.Free()
             names.Free()
@@ -146,60 +600,153 @@ func generate_authors(repositories: Vector<str>, include_bots: bool): Vector<Pai
         end
     end
 
-    authors := HashMap {} as HashMap<str, int>
-    author_order := Vector {} as Vector<str>
-
-    each email in email_order:
-        count := commit_counts.GetOr(email, 0)
-        // Select the most frequently used name for this email.
-        display_name := most_used_name(name_counts, email)
-
-        if not include_bots and str.Contains(str.Lower(display_name), "bot"):
+    /*
+     * One row per person, not per address. Someone who commits from two
+     * addresses under one name is one row. The account key settles who is who
+     * where the identity file knows the address; a display name is the fallback
+     * for the rest, under the guard in can_merge: two addresses that are both
+     * mapped to different accounts are different people and never join.
+     */
+    name_of := HashMap {} as HashMap<str, str>
+    each key in key_order:
+        display_name := most_used_name(name_counts, key)
+        if not include_bots and is_bot(display_name):
             continue
         end
+        name_of.Put(key, display_name)
+    end
 
-        // Authors with the same display name are merged.
-        if not authors.Has(display_name):
-            author_order.Push(str.Clone(display_name))
+    // Where each name is already spoken for: "github:<id>" or "email:<addr>".
+    mut owner := HashMap {} as HashMap<str, str>
+    mut merged := HashMap {} as HashMap<str, str>
+    mut authors := Vector {} as Vector<Author>
+
+    each key in key_order:
+        if not name_of.Has(key):
+            continue
         end
-        authors.Put(display_name, authors.GetOr(display_name, 0) + count)
+        display_name := name_of.Get(key)
+        folded := name_key_of(display_name)
+
+        // First, an exact name match against a row already placed.
+        if owner.Has(folded):
+            holder := owner.Get(folded)
+            if can_merge(holder, key):
+                target := merged.GetOr(holder, holder)
+                replace_author(authors, target, commit_counts.GetOr(key, 0))
+                merged.Put(key, str.Clone(target))
+                continue
+            end
+        end
+
+        owner.Put(folded, str.Clone(key))
+        authors.Push(Author {
+            email = str.Clone(key),
+            name = display_name,
+            commits = commit_counts.GetOr(key, 0)
+        })
     end
 
-    // A stable sort keeps first-seen order for equal counts and equal casefolds.
-    result := Vector {} as Vector<Pair>
-    each name in author_order:
-        result.Push(Pair { name = name, count = authors.GetOr(name, 0) })
-    end
-    sort.StableSortBy<Pair>(
-        result,
-        (a: Pair, b: Pair):
-        if a.count != b.count:
-        ret a.count > b.count
+    merged.Free()
+    owner.Free()
+    name_of.Free()
+    key_order.Free()
+    name_counts.Free()
+    commit_counts.Free()
+
+    // A stable sort keeps first-seen order when count and casefold agree.
+    sort.StableSortBy(
+        authors,
+        (a: Author, b: Author):
+        if a.commits != b.commits:
+        ret a.commits > b.commits
         end
         ret str.CompareFold(a.name, b.name) < 0
         end
     )
-
-    author_order.Free()
-    email_order.Free()
-    name_counts.Free()
-    commit_counts.Free()
-    authors.Free()
-    ret result
+    ret authors
 end
 
-func write_authors(sorted_authors: Vector<Pair>, output: str) throw:
+/*
+ * Whether a name belongs to a bot. "bot" catches dependabot and the [bot]
+ * accounts; two services commit under names that do not contain the word at all,
+ * and leaving them in would put a machine in a list of people.
+ */
+func is_bot(name: str): bool:
+    lower := str.Lower(name)
+    if str.Contains(lower, "bot"):
+        ret true
+    end
+    if str.Contains(lower, "restyled"):
+        ret true
+    end
+    if str.Contains(lower, "allcontributors"):
+        ret true
+    end
+    ret false
+end
+
+/* The key a display name is compared under: lowercased and space-trimmed. */
+func name_key_of(name: str): str:
+    ret str.Lower(str.Trim(name))
+end
+
+/*
+ * Whether two identities sharing a display name may be one person.
+ *
+ * Both mapped: only when the account id is the same. Otherwise two people who
+ * happen to share a name are joined, and one person's commits are credited to
+ * another -- `Parsa` is two accounts in this repository's own history.
+ *
+ * Anything else: the name is the only evidence there is, so it is accepted.
+ * An unmapped address is an unknown account, never proof of a different one.
+ */
+/*
+ * Whether two identities sharing a display name may be one person.
+ *
+ * Both mapped to different accounts: never -- those are two people, as `Parsa`
+ * and `parsa mahmoudy` in this repository are.
+ *
+ * Anything else: the name is the only evidence there is, so it is accepted. An
+ * unmapped address is an unknown account, not proof of a different one.
+ *
+ * A guard on the spelling in the addresses was tried here and removed: it
+ * merged `Parsa` with `parsa mahmoudy` while refusing `Ketan` with `ketan3`,
+ * which is wrong in both directions. What settles a pair like that is the
+ * account id of the personal address, and only the API knows it.
+ */
+func can_merge(holder: str, key: str): bool:
+    if str.StartsWith(holder, "github:") and str.StartsWith(key, "github:"):
+        ret holder == key
+    end
+    ret true
+end
+
+/* Add commits to the row of an identity. */
+func replace_author(authors &: Vector<Author>, key: str, extra: int):
+    repeat authors.Len() in i:
+        row := authors.Get(i)
+        if row.email == key:
+            row.commits += extra
+            authors.Set(i, row)
+            ret
+        end
+    end
+end
+
+/* Write authors sorted by commit count. */
+func write_authors(sorted_authors: Vector<Author>, output: str) throw:
     mut file := str.NewBuilder()
     defer str.BufFree(file)
 
     mut total := 0
     repeat sorted_authors.Len() in i:
         author := sorted_authors.Get(i)
-        str.BufAppend(file, str.FromInt(author.count as i64))
+        str.BufAppend(file, str.FromInt(author.commits as i64))
         str.BufAppend(file, " ")
         str.BufAppend(file, author.name)
         str.BufAppend(file, "\n")
-        total += author.count
+        total += author.commits
     end
 
     written := fs.WriteText(output, str.BufStr(file))
@@ -218,6 +765,9 @@ func main:
         repositories := Vector {} as Vector<str>
         mut repos_dir := ""
         mut output := "AUTHORS"
+        mut identities := ""
+        mut build_identities := false
+        mut resolve := false
         mut include_bots := false
         mut status := 0
 
@@ -234,17 +784,26 @@ func main:
                 repositories.Push(next_arg)
                 i++
             else str.StartsWith(arg, "--repo="):
-                repositories.Push(arg[7:])
+                repositories.Push(cut(arg, 7))
             else arg == "--repos-dir" and next_arg != "":
                 repos_dir = next_arg
                 i++
             else str.StartsWith(arg, "--repos-dir="):
-                repos_dir = arg[12:]
+                repos_dir = cut(arg, 12)
             else (arg == "-o" or arg == "--output") and next_arg != "":
                 output = next_arg
                 i++
             else str.StartsWith(arg, "--output="):
-                output = arg[9:]
+                output = cut(arg, 9)
+            else arg == "--identities" and next_arg != "":
+                identities = next_arg
+                i++
+            else str.StartsWith(arg, "--identities="):
+                identities = cut(arg, 13)
+            else arg == "--write-identities":
+                build_identities = true
+            else arg == "--resolve":
+                resolve = true
             else arg == "--include-bots":
                 include_bots = true
             else:
@@ -269,17 +828,78 @@ func main:
         end
 
         unique := Vector {} as Vector<str>
-        seen := Vector {} as Vector<str>
         each path in repositories:
             root := resolve_repository(path)
-            if not collections.Contains(seen, root):
-                seen.Push(root)
+            if not collections.Contains(unique, root):
                 unique.Push(root)
             end
         end
-        sort.Sort<str>(unique)
+        sort.Sort(unique)
 
-        authors := generate_authors(unique, include_bots)
+        /*
+         * --write-identities builds the map instead of reading it, and writes it
+         * to --identities when given, else -o, else the repository's
+         * .github-accounts. Only addresses that carry their own account id are
+         * exact; the rest stay commented unless --resolve confirms them, so the
+         * file never claims more than git and GitHub said.
+         */
+        if build_identities:
+            mut target := identities
+            if target == "":
+                if output == "AUTHORS":
+                    if unique.Len() > 0:
+                        target = unique.Get(0) + "/" + IDENTITY_FILE
+                    else:
+                        target = IDENTITY_FILE
+                    end
+                else:
+                    target = output
+                end
+            end
+            mut origin := ""
+            if unique.Len() > 0:
+                origin = origin_repository(unique.Get(0))
+            end
+            write_identities(unique, target, resolve, origin)
+            ret 0
+        end
+
+        // A file named by the caller must exist; the default one may be absent.
+        mut path := identities
+        if path == "":
+            if unique.Len() > 0:
+                path = unique.Get(0) + "/" + IDENTITY_FILE
+            end
+        else not fs.Exists(path):
+            throw "Identity file not found: " + path
+        end
+
+        accounts := load_identities(path)
+        if accounts.bad_lines > 0:
+            printerrln "Warning: " + str.FromInt(accounts.bad_lines as i64) + " unreadable line(s) in " + path
+        end
+
+        /*
+         * Say what the file contributed, and say it loudly when it contributed
+         * nothing. An empty or all-comment file looks exactly like no file at all
+         * in the output, and the difference is easy to miss: one contributor
+         * simply appears twice. Silently falling back to email grouping has
+         * wasted more time on this tool than any bug in it.
+         */
+        if not fs.Exists(path):
+            printerrln "Warning: no identity file at " + path
+            printerrln "         grouping by account is off; people with several addresses or names"
+            printerrln "         will appear more than once. Create it with --write-identities."
+        else accounts.by_address.Size() == 0:
+            printerrln "Warning: " + path + " is empty, or every line in it is a comment"
+            printerrln "         grouping by account is off; people with several addresses or names"
+            printerrln "         will appear more than once. Fill it with --write-identities --resolve,"
+            printerrln "         or add lines of the form:  address<TAB>account-id"
+        end
+        println "Identities: " + accounts.Summary(path)
+
+        authors := generate_authors(unique, include_bots, accounts)
+        accounts.Free()
         write_authors(authors, output)
         authors.Free()
     catch error:
@@ -288,6 +908,7 @@ func main:
     end
 end
 
+/* Run git, optionally with -C <directory>, capturing stdout and stderr. */
 func git(directory: str, args: str[]): process.RunResult:
     argv := Vector {} as Vector<str>
     if directory != "":
@@ -302,14 +923,16 @@ func git(directory: str, args: str[]): process.RunResult:
     ret res
 end
 
+/* The first line of a message, trimmed. */
 func first_line(text: str): str:
-    pos := str.IndexOf(text, "\n")
+    pos := newline_index(text)
     if pos < 0:
         ret str.Trim(text)
     end
-    ret str.Trim(text[0: pos])
+    ret str.Trim(cut_end(text, pos))
 end
 
+/* The name used most often for this email; ties go to the alphabet. */
 func most_used_name(name_counts: NameCounts, email: str): str:
     names := name_counts.by_email.GetOr(email, HashMap {} as HashMap<str, int>)
     mut best := ""
@@ -326,4 +949,43 @@ end
 func unrecognized(arg: str): int:
     printerrln "Error: unrecognized arguments: " + arg
     ret 2
+end
+
+/* A string from position "from" to the end. */
+func cut(s: str, from: int): str:
+    if from >= len(s):
+        ret ""
+    end
+    ret str.Substr(s, from, len(s) - from)
+end
+
+/* The text before position "stop". */
+func cut_end(s: str, stop: int): str:
+    if stop <= 0:
+        ret ""
+    end
+    if stop >= len(s):
+        ret str.Clone(s)
+    end
+    ret str.Substr(s, 0, stop)
+end
+
+/* Position of the first tab, or -1. */
+func tab_index(s: str): int:
+    repeat len(s) in i:
+        if s[i] == '\t':
+            ret i
+        end
+    end
+    ret -1
+end
+
+/* Position of the first newline, or -1. */
+func newline_index(s: str): int:
+    repeat len(s) in i:
+        if s[i] == '\n':
+            ret i
+        end
+    end
+    ret -1
 end

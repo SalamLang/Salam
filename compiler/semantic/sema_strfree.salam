@@ -393,6 +393,9 @@ func sf_split_call(s &: Sema, a &: at.Ast, e: int): bool:
     if sf_std_decl(s, a, e, "Split", "basic.salam"):
         ret true
     end
+    if su_call_decl(s, e) != 0 and su_elem_call(s, e):
+        ret true
+    end
     callee := at.At(a, e).a
     if callee == 0 or at.KindOf(a, callee) != at.AST_MEMBER or su_call_decl(s, e) != 0:
         ret false
@@ -453,6 +456,16 @@ func sf_elem_ok(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, e: int, depth: 
         if k == at.AST_SWITCH or k == at.AST_CASE_ITEM:
             ret true
         end
+        if k == at.AST_FIELD_INIT and str.Equals(pn.name, "value"):
+            olit := su_parent(pm, p)
+            if olit != 0 and at.KindOf(a, olit) == at.AST_STRUCT_LIT and str.StartsWith(
+                at.At(a, olit).type_str, "Option"
+            ):
+                cur = olit
+                continue
+            end
+            ret false
+        end
         if k == at.AST_BINARY:
             ret sf_compare_op(pn.op) or (pn.op == tok.TK_PLUS and str.Equals(pn.type_str, "str"))
         end
@@ -488,6 +501,16 @@ func sf_elem_ok(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, e: int, depth: 
             end
             if ow_reader_call(s, a, p):
                 ret true
+            end
+            vcallee := at.At(a, p).a
+            if vcallee != 0 and at.KindOf(a, vcallee) == at.AST_IDENTIFIER and
+                str.StartsWith(at.At(a, vcallee).name, "salamWsHas") and at.ChildCount(a, p) == 1:
+                ret true
+            end
+            if su_view_val(a, p):
+                vgp := su_parent(pm, p)
+                ret vgp != 0 and at.KindOf(a, vgp) == at.AST_BINARY and
+                    at.At(a, vgp).op == tok.TK_PLUS and str.Equals(at.At(a, vgp).type_str, "str")
             end
             ret su_call_decl(s, p) == 0 and sf_str_builtin(s, a, p)
         end
@@ -1188,8 +1211,7 @@ func sf_tmp_recv_ok(s &: Sema, a &: at.Ast, body: int, call: int): bool:
     if obj != 0 and at.KindOf(a, obj) == at.AST_CALL and sf_cont_kind(at.At(a, obj).type_str) == 1 and
         su_call_decl(s, obj) != 0 and su_call_fresh(s, a, obj):
         key := su_method_key(at.At(a, callee).name)
-        ret str.Equals(key, "len") or
-            (str.Equals(key, "get") and su_prim_ts(at.At(a, call).type_str))
+        ret str.Equals(key, "len") or str.Equals(key, "get")
     end
     if obj == 0 or not str.Equals(at.At(a, obj).type_str, "str"):
         ret false
@@ -1452,6 +1474,18 @@ func sf_cmp_operand(s &: Sema, a &: at.Ast, body: int, t: int): bool:
     ret sf_owned_expr(s, a, body, t, 0)
 end
 
+func sf_vec_method(a &: at.Ast, call: int): bool:
+    if at.KindOf(a, call) != at.AST_CALL:
+        ret false
+    end
+    callee := at.At(a, call).a
+    if callee == 0 or at.KindOf(a, callee) != at.AST_MEMBER:
+        ret false
+    end
+    obj := at.At(a, callee).a
+    ret obj != 0 and at.KindOf(a, obj) == at.AST_CALL and sf_cont_kind(at.At(a, obj).type_str) == 1
+end
+
 func sf_tmp_valid(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, st: int, t: int): bool:
     mut strict := 0
     if not sf_expr_pure(s, a, t):
@@ -1478,7 +1512,9 @@ func sf_tmp_valid(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, st: int, t: i
             ret false
         end
         if k == at.AST_CALL:
-            if pn.a == cur or not sf_callee_ok(s, a, pn.a, strict):
+            recv_chain := pn.a == cur and at.KindOf(a, cur) == at.AST_MEMBER and
+                sf_vec_method(a, t)
+            if not recv_chain and (pn.a == cur or not sf_callee_ok(s, a, pn.a, strict)):
                 ret false
             end
             mut seen := false
@@ -1591,7 +1627,17 @@ func sf_obj_hoist(s &: Sema, a &: at.Ast, body: int, blk: int, idx: int): int:
     mut obj := 0
     each m in ms:
         o := sf_obj_field(s, a, pm, m)
-        if o != 0 and sf_tmp_valid(s, a, pm, st, o):
+        mut top := m
+        until top != 0:
+            tp := su_parent(pm, top)
+            if tp != 0 and (at.KindOf(a, tp) == at.AST_MEMBER or at.KindOf(a, tp) == at.AST_CALL) and
+                at.At(a, tp).a == top:
+                top = tp
+            else:
+                break
+            end
+        end
+        if o != 0 and sf_tmp_valid(s, a, pm, st, top):
             hit = m
             obj = o
             break

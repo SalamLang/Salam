@@ -41,7 +41,7 @@ burst() {
             i=$((i + 1))
         done
     done
-    curl -s -g -m 120 "$@"
+    curl -s -g -m 120 -H 'Accept-Encoding: gzip' "$@"
     [ -n "$call" ] || return 0
     i=0
     set --
@@ -51,7 +51,7 @@ burst() {
             -H "Content-Type: application/json" --data "$body" "$base/_salam/fn/$call"
         i=$((i + 1))
     done
-    curl -s -m 120 "$@"
+    curl -s -m 120 -H 'Accept-Encoding: gzip' "$@"
 }
 
 check() {

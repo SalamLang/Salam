@@ -1,0 +1,329 @@
+/*
+ * Generate an AUTHORS file from Git history.
+ *
+ * Features:
+ * - Count commits per author email.
+ * - Display author names instead of emails.
+ * - Merge identities with the same email.
+ * - Support multiple local repositories.
+ * - Discover repositories recursively.
+ * - Ignore merge commits.
+ * - Respect .mailmap.
+ * - Exclude bot authors by default.
+ */
+
+import collections
+import filepath
+import fs
+import os
+import os.process
+import sort
+import str
+
+struct NameCounts:
+    pub by_email: HashMap<str, HashMap<str, int>> = HashMap {} as HashMap<str, HashMap<str, int>>
+
+    pub func Free():
+        each email, _ in this.by_email:
+            names := this.by_email.GetOr(email, HashMap {} as HashMap<str, int>)
+            names.Free()
+        end
+        this.by_email.Free()
+    end
+
+    pub func Add(email: str, name: str):
+        if this.by_email.Has(email):
+            names := this.by_email.Get(email)
+            names.Put(name, names.GetOr(name, 0) + 1)
+            this.by_email.Put(email, names)
+        else:
+            names := HashMap {} as HashMap<str, int>
+            names.Put(name, 1)
+            this.by_email.Put(email, names)
+        end
+    end
+end
+
+struct Pair:
+    pub name: str = ""
+    pub count: int = 0
+end
+
+func find_repositories(directory: str): Vector<str>:
+    repositories := Vector {} as Vector<str>
+    pending := Vector {} as Vector<str>
+    pending.Push(
+        str.Clone(directory)
+    )
+
+    until pending.Len() > 0:
+        current := pending.Pop()
+
+        if os.Exists(filepath.Join(current, ".git")):
+            repositories.Push(current)
+        else:
+            dirs := os.ListDirs(current)
+            each name in dirs:
+                pending.Push(filepath.Join(current, name))
+            end
+            dirs.Free()
+        end
+    end
+
+    pending.Free()
+    ret repositories
+end
+
+func resolve_repository(path: str): str throw:
+    res := git(path, ["rev-parse", "--show-toplevel"])
+    defer res.Free()
+
+    if not res.started or not res.status.exited or res.status.code != 0:
+        throw "Not a Git repository: " + path
+    end
+
+    ret str.Trim(res.stdout)
+end
+
+func get_authors(repository: str): (Vector<str>, Vector<str>) throw:
+    res := git(repository, [
+        "log", "--all", "--no-merges", "--use-mailmap", "--format=%aE%x09%aN"
+    ])
+    defer res.Free()
+
+    if not res.started or not res.status.exited or res.status.code != 0:
+        throw "Could not read " + repository + ": " + first_line(res.stderr)
+    end
+
+    emails := Vector {} as Vector<str>
+    names := Vector {} as Vector<str>
+    lines := str.Split(
+        res.stdout, "\n"
+    )
+    defer lines.Free()
+
+    each line in lines:
+        tab := str.IndexOf(line, "\t")
+        if tab < 0:
+            continue
+        end
+
+        email := str.Lower(str.Trim(line[0: tab]))
+        name := str.Trim(line[tab + 1:])
+
+        if email != "" and name != "":
+            emails.Push(email)
+            names.Push(name)
+        end
+    end
+
+    ret emails, names
+end
+
+func generate_authors(repositories: Vector<str>, include_bots: bool): Vector<Pair>:
+    commit_counts := HashMap {} as HashMap<str, int>
+    name_counts := NameCounts {}
+    // The emails in the order they first appear, as Python's dict keeps them.
+    email_order := Vector {} as Vector<str>
+
+    each repository in repositories:
+        println "Processing: " + repository
+
+        try:
+            emails, names := get_authors(repository)
+            repeat emails.Len() in i:
+                email := emails.Get(i)
+                if not commit_counts.Has(email):
+                    email_order.Push(str.Clone(email))
+                end
+                commit_counts.Put(email, commit_counts.GetOr(email, 0) + 1)
+                name_counts.Add(email, names.Get(i))
+            end
+            emails.Free()
+            names.Free()
+        catch error:
+            printerrln "Warning: " + error.message
+        end
+    end
+
+    authors := HashMap {} as HashMap<str, int>
+    author_order := Vector {} as Vector<str>
+
+    each email in email_order:
+        count := commit_counts.GetOr(email, 0)
+        // Select the most frequently used name for this email.
+        display_name := most_used_name(name_counts, email)
+
+        if not include_bots and str.Contains(str.Lower(display_name), "bot"):
+            continue
+        end
+
+        // Authors with the same display name are merged.
+        if not authors.Has(display_name):
+            author_order.Push(str.Clone(display_name))
+        end
+        authors.Put(display_name, authors.GetOr(display_name, 0) + count)
+    end
+
+    // A stable sort keeps first-seen order for equal counts and equal casefolds.
+    result := Vector {} as Vector<Pair>
+    each name in author_order:
+        result.Push(Pair { name = name, count = authors.GetOr(name, 0) })
+    end
+    sort.StableSortBy<Pair>(
+        result,
+        (a: Pair, b: Pair):
+        if a.count != b.count:
+        ret a.count > b.count
+        end
+        ret str.CompareFold(a.name, b.name) < 0
+        end
+    )
+
+    author_order.Free()
+    email_order.Free()
+    name_counts.Free()
+    commit_counts.Free()
+    authors.Free()
+    ret result
+end
+
+func write_authors(sorted_authors: Vector<Pair>, output: str) throw:
+    mut file := str.NewBuilder()
+    defer str.BufFree(file)
+
+    mut total := 0
+    repeat sorted_authors.Len() in i:
+        author := sorted_authors.Get(i)
+        str.BufAppend(file, str.FromInt(author.count as i64))
+        str.BufAppend(file, " ")
+        str.BufAppend(file, author.name)
+        str.BufAppend(file, "\n")
+        total += author.count
+    end
+
+    written := fs.WriteText(output, str.BufStr(file))
+    if written < 0:
+        throw "Could not write " + output
+    end
+
+    println ""
+    println "Generated: " + output
+    println "Total authors: " + str.FromInt(sorted_authors.Len() as i64)
+    println "Total commits: " + str.FromInt(total as i64)
+end
+
+func main:
+    try:
+        repositories := Vector {} as Vector<str>
+        mut repos_dir := ""
+        mut output := "AUTHORS"
+        mut include_bots := false
+        mut status := 0
+
+        args := os.Args()
+        mut i := 1
+        until i < args.Len():
+            arg := args.Get(i)
+            mut next_arg := ""
+            if i + 1 < args.Len():
+                next_arg = args.Get(i + 1)
+            end
+
+            if arg == "--repo" and next_arg != "":
+                repositories.Push(next_arg)
+                i++
+            else str.StartsWith(arg, "--repo="):
+                repositories.Push(arg[7:])
+            else arg == "--repos-dir" and next_arg != "":
+                repos_dir = next_arg
+                i++
+            else str.StartsWith(arg, "--repos-dir="):
+                repos_dir = arg[12:]
+            else (arg == "-o" or arg == "--output") and next_arg != "":
+                output = next_arg
+                i++
+            else str.StartsWith(arg, "--output="):
+                output = arg[9:]
+            else arg == "--include-bots":
+                include_bots = true
+            else:
+                status = unrecognized(arg)
+            end
+            i++
+        end
+        if status != 0:
+            ret status
+        end
+
+        if repos_dir != "":
+            found := find_repositories(repos_dir)
+            each repository in found:
+                repositories.Push(repository)
+            end
+            found.Free()
+        end
+
+        if repositories.Len() == 0:
+            repositories.Push(os.Cwd())
+        end
+
+        unique := Vector {} as Vector<str>
+        seen := Vector {} as Vector<str>
+        each path in repositories:
+            root := resolve_repository(path)
+            if not collections.Contains(seen, root):
+                seen.Push(root)
+                unique.Push(root)
+            end
+        end
+        sort.Sort<str>(unique)
+
+        authors := generate_authors(unique, include_bots)
+        write_authors(authors, output)
+        authors.Free()
+    catch error:
+        printerrln "Error: " + error.message
+        ret 1
+    end
+end
+
+func git(directory: str, args: str[]): process.RunResult:
+    argv := Vector {} as Vector<str>
+    if directory != "":
+        argv.Push("-C")
+        argv.Push(directory)
+    end
+    repeat len(args) in i:
+        argv.Push(args[i])
+    end
+    res := process.RunTimeout("git", argv, "", 600000)
+    argv.Free()
+    ret res
+end
+
+func first_line(text: str): str:
+    pos := str.IndexOf(text, "\n")
+    if pos < 0:
+        ret str.Trim(text)
+    end
+    ret str.Trim(text[0: pos])
+end
+
+func most_used_name(name_counts: NameCounts, email: str): str:
+    names := name_counts.by_email.GetOr(email, HashMap {} as HashMap<str, int>)
+    mut best := ""
+    mut best_count := -1
+    each name, count in names:
+        if count > best_count or (count == best_count and str.CompareFold(name, best) < 0):
+            best = name
+            best_count = count
+        end
+    end
+    ret best
+end
+
+func unrecognized(arg: str): int:
+    printerrln "Error: unrecognized arguments: " + arg
+    ret 2
+end

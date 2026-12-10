@@ -52,12 +52,18 @@ end
 func find_repositories(directory: str): Vector<str>:
     repositories := Vector {} as Vector<str>
     pending := Vector {} as Vector<str>
+    visited := Vector {} as Vector<str>
     pending.Push(
         str.Clone(directory)
     )
 
     until pending.Len() > 0:
         current := pending.Pop()
+        real := os.RealPath(current)
+        if collections.Contains(visited, real):
+            continue
+        end
+        visited.Push(real)
 
         if os.Exists(filepath.Join(current, ".git")):
             repositories.Push(current)
@@ -71,6 +77,7 @@ func find_repositories(directory: str): Vector<str>:
     end
 
     pending.Free()
+    visited.Free()
     ret repositories
 end
 
@@ -120,7 +127,7 @@ func get_authors(repository: str): (Vector<str>, Vector<str>) throw:
     ret emails, names
 end
 
-func generate_authors(repositories: Vector<str>, include_bots: bool): Vector<Pair>:
+func generate_authors(repositories: Vector<str>, include_bots: bool): Vector<Pair> throw:
     commit_counts := HashMap {} as HashMap<str, int>
     name_counts := NameCounts {}
     // The emails in the order they first appear, as Python's dict keeps them.
@@ -129,21 +136,17 @@ func generate_authors(repositories: Vector<str>, include_bots: bool): Vector<Pai
     each repository in repositories:
         println "Processing: " + repository
 
-        try:
-            emails, names := get_authors(repository)
-            repeat emails.Len() in i:
-                email := emails.Get(i)
-                if not commit_counts.Has(email):
-                    email_order.Push(str.Clone(email))
-                end
-                commit_counts.Put(email, commit_counts.GetOr(email, 0) + 1)
-                name_counts.Add(email, names.Get(i))
+        emails, names := try get_authors(repository)
+        repeat emails.Len() in i:
+            email := emails.Get(i)
+            if not commit_counts.Has(email):
+                email_order.Push(str.Clone(email))
             end
-            emails.Free()
-            names.Free()
-        catch error:
-            printerrln "Warning: " + error.message
+            commit_counts.Put(email, commit_counts.GetOr(email, 0) + 1)
+            name_counts.Add(email, names.Get(i))
         end
+        emails.Free()
+        names.Free()
     end
 
     authors := HashMap {} as HashMap<str, int>
@@ -154,7 +157,7 @@ func generate_authors(repositories: Vector<str>, include_bots: bool): Vector<Pai
         // Select the most frequently used name for this email.
         display_name := most_used_name(name_counts, email)
 
-        if not include_bots and str.Contains(str.Lower(display_name), "bot"):
+        if not include_bots and is_bot(email, display_name):
             continue
         end
 
@@ -202,9 +205,16 @@ func write_authors(sorted_authors: Vector<Pair>, output: str) throw:
         total += author.count
     end
 
-    written := fs.WriteText(output, str.BufStr(file))
-    if written < 0:
+    data := str.BufStr(file)
+    temp := output + ".tmp"
+    written := fs.WriteText(temp, data)
+    if written != data.Len():
+        os.Remove(temp)
         throw "Could not write " + output
+    end
+    if fs.Rename(temp, output) != 0:
+        os.Remove(temp)
+        throw "Could not replace " + output
     end
 
     println ""
@@ -264,6 +274,10 @@ func main:
             found.Free()
         end
 
+        if repos_dir != "" and repositories.Len() == 0:
+            throw "No Git repositories found in " + repos_dir
+        end
+
         if repositories.Len() == 0:
             repositories.Push(os.Cwd())
         end
@@ -321,6 +335,10 @@ func most_used_name(name_counts: NameCounts, email: str): str:
         end
     end
     ret best
+end
+
+func is_bot(email: str, name: str): bool:
+    ret str.Contains(email, "[bot]") or str.Contains(str.Lower(name), "[bot]")
 end
 
 func unrecognized(arg: str): int:

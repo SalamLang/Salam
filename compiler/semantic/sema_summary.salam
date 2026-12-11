@@ -311,7 +311,8 @@ func su_ret_direct(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, r: int): boo
             cur = p
             continue
         end
-        if k == at.AST_CALL and at.At(a, p).a != cur and str.Equals(at.At(a, p).type_str, "str"):
+        if k == at.AST_CALL and at.At(a, p).a != cur and
+            (str.Equals(at.At(a, p).type_str, "str") or at.At(a, p).is_throws):
             mut ai := -1
             repeat at.ChildCount(a, p) in i:
                 if at.Child(a, p, i) == cur:
@@ -323,9 +324,87 @@ func su_ret_direct(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, r: int): boo
                 continue
             end
         end
+        if k == at.AST_VAR_DECL and at.At(a, p).a == cur and
+            su_numbered(at.At(a, p).name, "__tt") and at.At(a, cur).is_throws:
+            ret su_tt_direct(s, a, pm, at.At(a, p).name, cur)
+        end
         ret false
     end
     ret false
+end
+
+func su_tt_direct(
+    s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, name: str, call: int
+): bool:
+    body := su_root(pm, call)
+    mut refs := Vector {} as Vector<int>
+    su_collect_refs(a, body, name, refs)
+    mut ok := refs.Len() > 0
+    mut unwrapped := false
+    repeat refs.Len() in i:
+        r := refs.Get(i)
+        q := su_parent(pm, r)
+        if q != 0 and at.KindOf(a, q) == at.AST_MATCH and at.At(a, q).a == r:
+            continue
+        end
+        if q != 0 and at.KindOf(a, q) == at.AST_VARIANT_UNWRAP and su_try_unwrap(a, q, r):
+            m := su_try_value(a, pm, q)
+            if m == 0:
+                continue
+            end
+            if m > 0 and su_tail_ok(s, a, pm, m):
+                unwrapped = true
+                continue
+            end
+        end
+        ok = false
+    end
+    refs.Free()
+    ret ok and unwrapped
+end
+
+func su_tail_ok(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, m: int): bool:
+    if su_ret_direct(s, a, pm, m):
+        ret true
+    end
+    p := su_parent(pm, m)
+    if p == 0 or at.KindOf(a, p) != at.AST_VAR_DECL or at.At(a, p).a != m:
+        ret false
+    end
+    name := at.At(a, p).name
+    if str.Len(name) == 0 or not str.Equals(at.At(a, m).type_str, "str"):
+        ret false
+    end
+    body := su_root(pm, m)
+    mut decls := Vector {} as Vector<int>
+    su_collect_kind(a, body, at.AST_VAR_DECL, decls)
+    mut cnt := 0
+    repeat decls.Len() in di:
+        if str.Equals(at.At(a, decls.Get(di)).name, name):
+            cnt++
+        end
+    end
+    decls.Free()
+    if cnt != 1 or at.At(a, p).is_mut:
+        ret false
+    end
+    mut refs := Vector {} as Vector<int>
+    su_collect_refs(a, body, name, refs)
+    mut ok := true
+    repeat refs.Len() in i:
+        r := refs.Get(i)
+        if su_in_lambda(a, pm, r):
+            ok = false
+            break
+        end
+        if su_classify(s, a, pm, r) == SU_READ or su_ret_direct(s, a, pm, r):
+            continue
+        end
+        ok = false
+        break
+    end
+    refs.Free()
+    ret ok
 end
 
 func su_payload_dir(a &: at.Ast, pm &: HashMap<int, int>, r: int): bool:
@@ -348,6 +427,11 @@ func su_payload_dir(a &: at.Ast, pm &: HashMap<int, int>, r: int): bool:
         ret false
     end
     ret false
+end
+
+func su_try_arg(a &: at.Ast, pm &: HashMap<int, int>, r: int): bool:
+    p := su_parent(pm, r)
+    ret p != 0 and at.KindOf(a, p) == at.AST_CALL and at.At(a, p).a != r and at.At(a, p).is_throws
 end
 
 func su_try_unwrap(a &: at.Ast, u: int, subj: int): bool:
@@ -1638,6 +1722,10 @@ func su_analyze(s &: Sema, a &: at.Ast, fi: int): bool:
             r := refs.Get(j)
             mut c := su_classify(s, a, g_su_pm, r)
             if c == SU_KEEP and su_payload_dir(a, g_su_pm, r):
+                c = SU_RET
+            end
+            if c == SU_KEEP and slot > 0 and su_try_arg(a, g_su_pm, r) and
+                su_ret_direct(s, a, g_su_pm, r):
                 c = SU_RET
             end
             if su_in_lambda(a, g_su_pm, r):

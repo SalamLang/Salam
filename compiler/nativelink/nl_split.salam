@@ -231,6 +231,49 @@ func split_funcs(l &: Nl, s: int):
     starts.Free()
 end
 
+func split_eh(l &: Nl, s: int):
+    p := fptr(l, l.o_file[l.s_obj[s]])
+    base := l.s_off[s]
+    size := l.s_size[s]
+    mut starts := Vector {} as Vector<i64>
+    mut cies := HashMap {} as HashMap<i64, int>
+    mut at := 0 as i64
+    mut ok := true
+    until ok and at + (8 as i64) <= size:
+        len := rd32(p, base + at)
+        if len == (0 as i64) or len == (0xffffffff as i64) or at + (4 as i64) + len > size:
+            ok = false
+            break
+        end
+        cp := rd32(p, base + at + (4 as i64))
+        if cp == (0 as i64):
+            cies.Put(at, starts.Len())
+        else not cies.Has(at + (4 as i64) - cp):
+            ok = false
+        end
+        starts.Push(at)
+        at = at + (4 as i64) + len
+    end
+    if ok and at == size and starts.Len() >= 2:
+        first := l.pc_start.Len()
+        l.sp_first[s] = first
+        l.sp_code[s] = true
+        repeat starts.Len() in k:
+            st := starts[k]
+            fin := k + 1 < starts.Len() ? starts[k + 1] : size
+            piece_add(l, s, st, fin - st, 4 as i64)
+            cp2 := rd32(p, base + st + (4 as i64))
+            if cp2 != (0 as i64):
+                ci := cies.Get(st + (4 as i64) - cp2)
+                l.eh_cie.Put(l.pc_sec[first + k], l.pc_sec[first + ci])
+            end
+        end
+        l.sp_count[s] = starts.Len()
+    end
+    starts.Free()
+    cies.Free()
+end
+
 func piece_hash(l &: Nl, k: int, key: i64): int:
     ns := l.pc_sec[k]
     h := nl_hash(fptr(l, l.o_file[l.s_obj[ns]]), l.s_off[ns], l.s_size[ns] as int)
@@ -335,6 +378,9 @@ func split_sections(l &: Nl):
             any = true
         else own[l.s_obj[s]] and icf_text(l, s):
             split_funcs(l, s)
+            any = any or l.sp_first[s] >= 0
+        else own[l.s_obj[s]] and elf and gc_on(l) and name_is(l, l.s_name[s], ".eh_frame"):
+            split_eh(l, s)
             any = any or l.sp_first[s] >= 0
         else own[l.s_obj[s]] and l.pe and name_is(l, l.s_name[s], ".pdata"):
             split_pdata(l, s)

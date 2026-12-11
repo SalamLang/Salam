@@ -358,11 +358,20 @@ development build of a program does not pay for checks inside `strlen`.
 The built-in linker removes the functions a program never calls (x86_64 and
 aarch64; riscv64 keeps whole objects for now). It splits the code of every
 Salam object at function boundaries and keeps only what `_start` reaches.
-`.eh_frame` is not a root: the unwind record of a removed function covers
-no code, and `.eh_frame_hdr` lists only the functions that remain, so
-debuggers and profilers still unwind.
+`.eh_frame` is split the same way, one piece per record: the unwind record
+of a removed function goes with it, and `.eh_frame_hdr` lists only the
+functions that remain, so debuggers and profilers still unwind. A hello
+world is 45 KB (37 KB with `--release`), a static file that needs nothing
+else; with `--libc=system` it is 22 KB plus glibc's shared libraries.
 
-BENCH_PLACEHOLDER
+On the 46 programs in `benchmark/programs` (x86_64, an AMD EPYC virtual
+machine, best of 5 runs pinned to one core), the time a program takes with
+`--libc=salam` divided by the time with `--libc=system` has a geometric
+mean of 0.98 in a default build and 1.02 with `--release`. Every program
+prints the same output with both. Single programs range from 0.7 to 1.6,
+and the same binary moves by 15% or more between runs on that machine,
+so one row says little on its own. glibc's `memcpy` and `memset` are still
+faster on short and medium blocks (they use vector registers).
 
 ## Limits today
 

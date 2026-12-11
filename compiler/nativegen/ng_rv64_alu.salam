@@ -158,19 +158,84 @@ func rv_shift(g &: Ng, a &: Rv, i: int, rd: int, sub: int, sz: int, imm: i64, by
     end
 end
 
-func rv_prod(g &: Ng, i: int): int:
-    mut j := i - 1
+func rv_src_map(g &: Ng, a &: Rv):
+    a.src_first.Clear()
+    a.src_next.Clear()
+    repeat g.mc.nlabels:
+        a.src_first.Push(-1)
+    end
+    n := g.mc.op.Len()
+    repeat n:
+        a.src_next.Push(-1)
+    end
+    mut k := n - 1
+    until k >= 0:
+        op := g.mc.op[k]
+        t := g.mc.tgt[k]
+        if (op == M_JMP or op == M_JCC) and t >= 0 and t < a.src_first.Len():
+            a.src_next[k] = a.src_first[t]
+            a.src_first[t] = k
+        end
+        k--
+    end
+end
+
+func rv_same_prod(g &: Ng, p: int, q: int): bool:
+    ret flag_kind(g, p) == flag_kind(g, q) and g.mc.sz[p] == g.mc.sz[q]
+end
+
+func rv_prod_at(g &: Ng, a &: Rv, from: int, depth: int): int:
+    mut j := from
     until j >= 0:
         op := g.mc.op[j]
         if op == M_CALL or op == M_CALLR or op == M_RET:
             ret -1
         end
-        if flag_kind(g, j) >= 0:
-            ret j
+        if op != M_LABEL:
+            if flag_kind(g, j) >= 0:
+                ret j
+            end
+            j--
+            continue
         end
-        j--
+        mut k := j
+        until k >= 0 and (g.mc.op[k] == M_LABEL or g.mc.op[k] == M_NOP or g.mc.op[k] == M_COPY):
+            k--
+        end
+        falls := k >= 0 and g.mc.op[k] != M_JMP and g.mc.op[k] != M_RET and g.mc.op[k] != M_UD2
+        if depth >= 8:
+            ret falls ? rv_prod_at(g, a, k, depth) : -1
+        end
+        mut found := -1
+        if falls:
+            found = rv_prod_at(g, a, k, depth + 1)
+        end
+        mut q := j
+        until q > k:
+            if g.mc.op[q] == M_LABEL and g.mc.tgt[q] >= 0 and g.mc.tgt[q] < a.src_first.Len():
+                mut s := a.src_first[g.mc.tgt[q]]
+                until s >= 0:
+                    p := rv_prod_at(g, a, s - 1, depth + 1)
+                    if p >= 0:
+                        if found < 0:
+                            found = p
+                        else not rv_same_prod(g, found, p):
+                            fail(g, "native backend: a riscv branch is reached with different conditions")
+                            ret -1
+                        end
+                    end
+                    s = a.src_next[s]
+                end
+            end
+            q--
+        end
+        ret found
     end
     ret -1
+end
+
+func rv_prod(g &: Ng, a &: Rv, i: int): int:
+    ret rv_prod_at(g, a, i - 1, 0)
 end
 
 func rv_feq(a &: Rv, rd: int, x: int, y: int, f3: int, dbl: bool):

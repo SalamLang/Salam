@@ -666,14 +666,14 @@ EOF_LNOTS
         extra_out=""
     }
     interp_flag() {
-    if [ "${SALAM_VM:-}" = 0 ]; then
-        echo --backend=tree
-    else
-        echo --backend=vm
-    fi
-}
+        if [ "${SALAM_VM:-}" = 0 ]; then
+            echo --backend=tree
+        else
+            echo --backend=vm
+        fi
+    }
 
-run_worker() {
+    run_worker() {
         case "$kind" in
         build)
             bflags=$(file_flags "$f")
@@ -1129,6 +1129,7 @@ if want tools; then
     [ "$(uname -s 2>/dev/null)" = Linux ] && add_job script "tools/en/pkg-cache" "tools/bash/test-pkg-cache.sh" "en" "tests/en/tools/pkg_cache.out"
     [ "$(uname -sm 2>/dev/null)" = "Linux x86_64" ] && add_job script "tools/en/native-pkg-cache" "tools/bash/test-native-pkg-cache.sh" "en" "tests/en/tools/native_pkg_cache.out"
     [ "$(uname -sm 2>/dev/null)" = "Linux x86_64" ] && add_job script "tools/en/native-options" "tools/bash/test-native-options.sh" "en" "tests/en/tools/native_options.out"
+    [ "$(uname -sm 2>/dev/null)" = "Linux x86_64" ] && add_job script "tools/en/salam-libc" "tools/bash/test-salam-libc.sh" "en" "tests/en/tools/salam_libc.out"
     if [ "$(uname -sm 2>/dev/null)" = "Linux x86_64" ] && command -v valgrind >/dev/null 2>&1; then
         add_job script "tools/en/native-leaks" "tools/bash/test-native-leaks.sh" "en" "tests/en/tools/native_leaks.out"
     fi

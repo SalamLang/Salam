@@ -1,0 +1,620 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package libc
+
+if SALAM_ARCH_ARM64:
+    const O_DIRECTORY := 0x4000
+else:
+    const O_DIRECTORY := 0x10000
+end
+
+const O_WRONLY := 1
+const O_RDWR := 2
+const O_CREAT := 0x40
+const O_EXCL := 0x80
+const O_TRUNC := 0x200
+const O_APPEND := 0x400
+const O_CLOEXEC := 0x80000
+const TCGETS := 0x5401
+const SEEK_CUR := 1
+const BUFSZ := 4096
+const DIRBUF := 32768
+
+const F_FD := 0
+const F_FLAGS := 8
+const F_BUF := 16
+const F_CAP := 24
+const F_RPOS := 32
+const F_RLEN := 40
+const F_WLEN := 48
+const F_NEXT := 56
+const F_UNGET := 64
+const F_LINE := 72
+const F_SIZE := 80
+
+const FL_READ := 1
+const FL_WRITE := 2
+const FL_EOF := 4
+const FL_ERR := 8
+const FL_STD := 16
+
+const D_FD := 0
+const D_POS := 8
+const D_LEN := 16
+const D_BUF := 24
+
+func _fget(f: i64, off: int): i64:
+    ret _peek(f + (off as i64))
+end
+
+func _fset(f: i64, off: int, v: i64):
+    _poke(f + (off as i64), v)
+end
+
+func _write_all(fd: i64, p: i64, n: i64): i64:
+    mut done := 0 as i64
+    until done < n:
+        r := _sys(SYS_WRITE, fd, p + done, n - done)
+        if r == -EINTR:
+            continue
+        end
+        if _fail(r):
+            _set(ST_ERRNO, -r)
+            ret -1
+        end
+        done += r
+    end
+    ret done
+end
+
+func _file_new(fd: i64, flags: i64, cap: i64): i64:
+    f := _alloc(F_SIZE as i64)
+    if f == 0:
+        ret 0
+    end
+    memset(f as void*, 0, F_SIZE as u64)
+    _fset(f, F_FD, fd)
+    _fset(f, F_FLAGS, flags)
+    _fset(f, F_UNGET, -1)
+    if cap > 0:
+        b := _alloc(cap)
+        if b == 0:
+            _release(f)
+            ret 0
+        end
+        _fset(f, F_BUF, b)
+        _fset(f, F_CAP, cap)
+    end
+    _fset(f, F_NEXT, _get(ST_FILES))
+    _set(ST_FILES, f)
+    ret f
+end
+
+func _std(slot: int, fd: i64): i64:
+    mut f := _get(slot)
+    if f != 0:
+        ret f
+    end
+    if fd == 0:
+        f = _file_new(0, FL_READ | FL_STD, BUFSZ as i64)
+    else fd == 1:
+        f = _file_new(1, FL_WRITE | FL_STD, BUFSZ as i64)
+        if f != 0 and isatty(1) != 0:
+            _fset(f, F_LINE, 1)
+        end
+    else:
+        f = _file_new(2, FL_WRITE | FL_STD, 0)
+    end
+    _set(slot, f)
+    ret f
+end
+
+func _stream(f: i64): i64:
+    if f == 1:
+        ret _std(ST_STDOUT, 1)
+    end
+    if f == 2:
+        ret _std(ST_STDERR, 2)
+    end
+    ret f
+end
+
+func _flush(f: i64): int:
+    w := _fget(f, F_WLEN)
+    if w > 0:
+        _fset(f, F_WLEN, 0)
+        if _write_all(_fget(f, F_FD), _fget(f, F_BUF), w) < 0:
+            _fset(f, F_FLAGS, _fget(f, F_FLAGS) | FL_ERR)
+            ret -1
+        end
+    end
+    ret 0
+end
+
+func _drop_read(f: i64):
+    left := _fget(f, F_RLEN) - _fget(f, F_RPOS)
+    if left > 0:
+        _sys(SYS_LSEEK, _fget(f, F_FD), -left, SEEK_CUR)
+    end
+    _fset(f, F_RPOS, 0)
+    _fset(f, F_RLEN, 0)
+    _fset(f, F_UNGET, -1)
+end
+
+func _fwrite(f: i64, p: i64, n: i64): i64:
+    if n <= 0:
+        ret 0
+    end
+    if _fget(f, F_RLEN) > 0:
+        _drop_read(f)
+    end
+    cap := _fget(f, F_CAP)
+    if cap == 0:
+        r := _write_all(_fget(f, F_FD), p, n)
+        if r < 0:
+            _fset(f, F_FLAGS, _fget(f, F_FLAGS) | FL_ERR)
+            ret 0
+        end
+        ret r
+    end
+    if _fget(f, F_WLEN) + n > cap:
+        if _flush(f) != 0:
+            ret 0
+        end
+    end
+    if n >= cap:
+        r := _write_all(_fget(f, F_FD), p, n)
+        if r < 0:
+            _fset(f, F_FLAGS, _fget(f, F_FLAGS) | FL_ERR)
+            ret 0
+        end
+        ret r
+    end
+    _copy_fwd(_fget(f, F_BUF) + _fget(f, F_WLEN), p, n)
+    _fset(f, F_WLEN, _fget(f, F_WLEN) + n)
+    if _fget(f, F_LINE) != 0 and memchr(p as void*, 10, n as u64) != null:
+        if _flush(f) != 0:
+            ret 0
+        end
+    end
+    ret n
+end
+
+func _fill(f: i64): i64:
+    mut r := 0 as i64
+    until true:
+        r = _sys(SYS_READ, _fget(f, F_FD), _fget(f, F_BUF), _fget(f, F_CAP))
+        if r != -EINTR:
+            break
+        end
+    end
+    if _fail(r):
+        _set(ST_ERRNO, -r)
+        _fset(f, F_FLAGS, _fget(f, F_FLAGS) | FL_ERR)
+        ret -1
+    end
+    if r == 0:
+        _fset(f, F_FLAGS, _fget(f, F_FLAGS) | FL_EOF)
+    end
+    _fset(f, F_RPOS, 0)
+    _fset(f, F_RLEN, r)
+    ret r
+end
+
+func _fread(f: i64, p: i64, n: i64): i64:
+    if n <= 0:
+        ret 0
+    end
+    if _fget(f, F_WLEN) > 0:
+        _flush(f)
+    end
+    mut got := 0 as i64
+    u := _fget(f, F_UNGET)
+    if u >= 0:
+        dp := p as u8*
+        dp[0] = u as u8
+        _fset(f, F_UNGET, -1)
+        got = 1
+    end
+    until got < n:
+        avail := _fget(f, F_RLEN) - _fget(f, F_RPOS)
+        if avail > 0:
+            take := avail < n - got ? avail : n - got
+            _copy_fwd(p + got, _fget(f, F_BUF) + _fget(f, F_RPOS), take)
+            _fset(f, F_RPOS, _fget(f, F_RPOS) + take)
+            got += take
+            continue
+        end
+        if _fget(f, F_CAP) == 0 or n - got >= _fget(f, F_CAP):
+            r := _sys(SYS_READ, _fget(f, F_FD), p + got, n - got)
+            if r == -EINTR:
+                continue
+            end
+            if _fail(r):
+                _set(ST_ERRNO, -r)
+                _fset(f, F_FLAGS, _fget(f, F_FLAGS) | FL_ERR)
+                ret got
+            end
+            if r == 0:
+                _fset(f, F_FLAGS, _fget(f, F_FLAGS) | FL_EOF)
+                ret got
+            end
+            got += r
+            continue
+        end
+        if _fill(f) <= 0:
+            ret got
+        end
+    end
+    ret got
+end
+
+func _mode_flags(mode: u8*, fl &: i64): int:
+    mut o := 0
+    m := mode[0]
+    if m == 114:
+        fl = FL_READ
+    else m == 119:
+        o = O_WRONLY | O_CREAT | O_TRUNC
+        fl = FL_WRITE
+    else m == 97:
+        o = O_WRONLY | O_CREAT | O_APPEND
+        fl = FL_WRITE
+    else:
+        ret -1
+    end
+    mut i := 1
+    until mode[i] != 0:
+        c := mode[i]
+        if c == 43:
+            o = (o & ~3) | O_RDWR
+            fl = FL_READ | FL_WRITE
+        else c == 120:
+            o |= O_EXCL
+        else c == 101:
+            o |= O_CLOEXEC
+        end
+        i++
+    end
+    ret o
+end
+
+export:
+    func read(fd: int, buf: void*, n: u64): i64:
+        ret _ret(_sys(SYS_READ, fd as i64, buf as i64, n as i64))
+    end
+
+    func write(fd: int, buf: void*, n: u64): i64:
+        ret _ret(_sys(SYS_WRITE, fd as i64, buf as i64, n as i64))
+    end
+
+    func openat(dir: int, path: u8*, flags: int, mode: int): int:
+        ret _ret(_sys6(SYS_OPENAT, dir as i64, path as i64, flags as i64, mode as i64, 0, 0)) as int
+    end
+
+    func open(path: u8*, flags: int, mode: int): int:
+        ret openat(AT_FDCWD, path, flags, mode)
+    end
+
+    func close(fd: int): int:
+        ret _ret(_sys(SYS_CLOSE, fd as i64, 0, 0)) as int
+    end
+
+    func lseek(fd: int, off: i64, whence: int): i64:
+        ret _ret(_sys(SYS_LSEEK, fd as i64, off, whence as i64))
+    end
+
+    func isatty(fd: int): int:
+        buf := _st + ST_SCRATCH + SC_TERMIOS
+        r := _sys(SYS_IOCTL, fd as i64, TCGETS, buf)
+        if _fail(r):
+            _set(ST_ERRNO, ENOTTY)
+            ret 0
+        end
+        ret 1
+    end
+
+    func fdopen(fd: int, mode: u8*): void*:
+        mut fl := 0 as i64
+        if _mode_flags(mode, fl) < 0:
+            _set(ST_ERRNO, EINVAL)
+            ret null
+        end
+        ret _file_new(fd as i64, fl, BUFSZ as i64) as void*
+    end
+
+    func fopen(path: u8*, mode: u8*): void*:
+        mut fl := 0 as i64
+        o := _mode_flags(mode, fl)
+        if o < 0:
+            _set(ST_ERRNO, EINVAL)
+            ret null
+        end
+        fd := openat(AT_FDCWD, path, o, 438)
+        if fd < 0:
+            ret null
+        end
+        f := _file_new(fd as i64, fl, BUFSZ as i64)
+        if f == 0:
+            close(fd)
+            ret null
+        end
+        ret f as void*
+    end
+
+    func fflush(fp: void*): int:
+        if fp == null:
+            mut rc := 0
+            mut f := _get(ST_FILES)
+            until f != 0:
+                if _flush(f) != 0:
+                    rc = -1
+                end
+                f = _fget(f, F_NEXT)
+            end
+            ret rc
+        end
+        ret _flush(_stream(fp as i64))
+    end
+
+    func fclose(fp: void*): int:
+        f := fp as i64
+        if f == 0:
+            ret -1
+        end
+        mut rc := _flush(f)
+        if (_fget(f, F_FLAGS) & FL_STD) != 0:
+            ret rc
+        end
+        if close(_fget(f, F_FD) as int) != 0:
+            rc = -1
+        end
+        mut link := _st + ST_FILES
+        until _peek(link) != 0:
+            if _peek(link) == f:
+                _poke(link, _fget(f, F_NEXT))
+                break
+            end
+            link = _peek(link) + F_NEXT
+        end
+        _release(_fget(f, F_BUF))
+        _release(f)
+        ret rc
+    end
+
+    func fwrite(p: void*, size: u64, n: u64, fp: void*): u64:
+        total := (size * n) as i64
+        if total == 0:
+            ret 0
+        end
+        w := _fwrite(_stream(fp as i64), p as i64, total)
+        ret (w / (size as i64)) as u64
+    end
+
+    func fread(p: void*, size: u64, n: u64, fp: void*): u64:
+        total := (size * n) as i64
+        if total == 0:
+            ret 0
+        end
+        r := _fread(fp as i64, p as i64, total)
+        ret (r / (size as i64)) as u64
+    end
+
+    func fputs(s: u8*, fp: void*): int:
+        n := strlen(s) as i64
+        if _fwrite(_stream(fp as i64), s as i64, n) != n:
+            ret -1
+        end
+        ret 1
+    end
+
+    func puts(s: u8*): int:
+        f := _std(ST_STDOUT, 1)
+        n := strlen(s) as i64
+        if _fwrite(f, s as i64, n) != n:
+            ret -1
+        end
+        nl := _st + ST_SCRATCH + SC_BYTE
+        np := nl as u8*
+        np[0] = 10
+        if _fwrite(f, nl, 1) != 1:
+            ret -1
+        end
+        ret 1
+    end
+
+    func fputc(c: int, fp: void*): int:
+        b := _st + ST_SCRATCH + SC_BYTE + 8
+        bp := b as u8*
+        bp[0] = (c & 255) as u8
+        if _fwrite(_stream(fp as i64), b, 1) != 1:
+            ret -1
+        end
+        ret c & 255
+    end
+
+    func putc(c: int, fp: void*): int:
+        ret fputc(c, fp)
+    end
+
+    func putchar(c: int): int:
+        ret fputc(c, 1 as void*)
+    end
+
+    func fgetc(fp: void*): int:
+        b := _st + ST_SCRATCH + SC_BYTE + 16
+        if _fread(fp as i64, b, 1) != 1:
+            ret -1
+        end
+        bp := b as u8*
+        ret bp[0] as int
+    end
+
+    func getc(fp: void*): int:
+        ret fgetc(fp)
+    end
+
+    func getchar(): int:
+        ret fgetc(_std(ST_STDIN, 0) as void*)
+    end
+
+    func ungetc(c: int, fp: void*): int:
+        if c < 0 or fp == null:
+            ret -1
+        end
+        f := fp as i64
+        _fset(f, F_UNGET, (c & 255) as i64)
+        _fset(f, F_FLAGS, _fget(f, F_FLAGS) & ~FL_EOF)
+        ret c & 255
+    end
+
+    func fgets(buf: u8*, n: int, fp: void*): u8*:
+        if n <= 0:
+            ret null
+        end
+        mut i := 0
+        until i < n - 1:
+            c := fgetc(fp)
+            if c < 0:
+                break
+            end
+            buf[i] = c as u8
+            i++
+            if c == 10:
+                break
+            end
+        end
+        if i == 0:
+            ret null
+        end
+        buf[i] = 0
+        ret buf
+    end
+
+    func fseeko(fp: void*, off: i64, whence: int): int:
+        f := fp as i64
+        if _flush(f) != 0:
+            ret -1
+        end
+        mut o := off
+        if whence == SEEK_CUR:
+            o -= _fget(f, F_RLEN) - _fget(f, F_RPOS)
+            if _fget(f, F_UNGET) >= 0:
+                o--
+            end
+        end
+        _fset(f, F_RPOS, 0)
+        _fset(f, F_RLEN, 0)
+        _fset(f, F_UNGET, -1)
+        if lseek(_fget(f, F_FD) as int, o, whence) < 0:
+            ret -1
+        end
+        _fset(f, F_FLAGS, _fget(f, F_FLAGS) & ~FL_EOF)
+        ret 0
+    end
+
+    func fseek(fp: void*, off: i64, whence: int): int:
+        ret fseeko(fp, off, whence)
+    end
+
+    func ftello(fp: void*): i64:
+        f := fp as i64
+        pos := lseek(_fget(f, F_FD) as int, 0, SEEK_CUR)
+        if pos < 0:
+            ret -1
+        end
+        mut adj := pos - (_fget(f, F_RLEN) - _fget(f, F_RPOS)) + _fget(f, F_WLEN)
+        if _fget(f, F_UNGET) >= 0:
+            adj--
+        end
+        ret adj
+    end
+
+    func ftell(fp: void*): i64:
+        ret ftello(fp)
+    end
+
+    func rewind(fp: void*):
+        fseeko(fp, 0, 0)
+        f := fp as i64
+        _fset(f, F_FLAGS, _fget(f, F_FLAGS) & ~(FL_ERR | FL_EOF))
+    end
+
+    func fileno(fp: void*): int:
+        ret _fget(_stream(fp as i64), F_FD) as int
+    end
+
+    func feof(fp: void*): int:
+        ret (_fget(fp as i64, F_FLAGS) & FL_EOF) != 0 ? 1 : 0
+    end
+
+    func ferror(fp: void*): int:
+        ret (_fget(fp as i64, F_FLAGS) & FL_ERR) != 0 ? 1 : 0
+    end
+
+    func clearerr(fp: void*):
+        f := fp as i64
+        _fset(f, F_FLAGS, _fget(f, F_FLAGS) & ~(FL_ERR | FL_EOF))
+    end
+
+    func opendir(path: u8*): void*:
+        fd := openat(AT_FDCWD, path, O_DIRECTORY | O_CLOEXEC, 0)
+        if fd < 0:
+            ret null
+        end
+        d := _alloc((D_BUF + DIRBUF) as i64)
+        if d == 0:
+            close(fd)
+            ret null
+        end
+        _poke(d + D_FD, fd as i64)
+        _poke(d + D_POS, 0)
+        _poke(d + D_LEN, 0)
+        ret d as void*
+    end
+
+    func readdir(dp: void*): void*:
+        d := dp as i64
+        if _peek(d + D_POS) >= _peek(d + D_LEN):
+            r := _sys(SYS_GETDENTS64, _peek(d + D_FD), d + D_BUF, DIRBUF)
+            if _fail(r):
+                _set(ST_ERRNO, -r)
+                ret null
+            end
+            if r == 0:
+                ret null
+            end
+            _poke(d + D_POS, 0)
+            _poke(d + D_LEN, r)
+        end
+        e := d + D_BUF + _peek(d + D_POS)
+        rl := (e + 16) as u16*
+        _poke(d + D_POS, _peek(d + D_POS) + (rl[0] as i64))
+        ret e as void*
+    end
+
+    func closedir(dp: void*): int:
+        if dp == null:
+            ret -1
+        end
+        d := dp as i64
+        rc := close(_peek(d + D_FD) as int)
+        _release(d)
+        ret rc
+    end
+
+    func dirfd(dp: void*): int:
+        ret _peek((dp as i64) + D_FD) as int
+    end
+end

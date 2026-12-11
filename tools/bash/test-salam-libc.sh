@@ -708,6 +708,38 @@ EOS
 build names.salam --libc=salam -o names_own
 TZ=UTC ./names_own
 
+echo "== strtod reads like the system libc"
+cat >sd.salam <<'EOS'
+extern:
+    func strtod(s: str, endp: void*): f64
+end
+
+func main:
+    xs := [
+        "0x10", "-0x1.8p1", "0X1P3", "0x", "0x.p1", "0x1p-1074", "0x1.8p-1075", "0x1p1024",
+        "0x1.fffffffffffff8p1023", "0x123456789abcdef0123p0", "1_000", "1e5_0", "5.", ".5e-1",
+        "nan(12)", "nan(abc_1)", "nan(", "-inf", "infinityx", " 2.5", "1e400", "abc"
+    ]
+    each x in xs:
+        slot := [0 as u64]
+        sp := slot as u64*
+        v := strtod(x, sp as void*)
+        vb := [v]
+        bp := vb as u64*
+        println x, bp[0], (sp[0] - ((x as void*) as u64)) as i64
+    end
+end
+EOS
+build sd.salam --libc=system -o sd_sys
+build sd.salam --libc=salam -o sd_own
+./sd_sys >sd_sys.out
+./sd_own >sd_own.out
+if cmp -s sd_sys.out sd_own.out; then
+    echo "strtod: same as the system libc"
+else
+    diff sd_sys.out sd_own.out
+fi
+
 echo "== cross builds need no sysroot"
 for t in aarch64-linux-gnu riscv64-linux-gnu; do
     build app.salam --libc=salam --target=$t -o app_$t

@@ -61,6 +61,7 @@ mut SESSION_TRY := HashMap {} as HashMap<str, int>
 mut SESSION_RETRY_AT := HashMap {} as HashMap<str, i64>
 mut SESSION_EFFORT := HashMap {} as HashMap<str, str>
 mut SESSION_VARIANT := HashMap {} as HashMap<str, str>
+mut NOTED := HashMap {} as HashMap<str, str>
 mut SESSION_ASK := HashMap {} as HashMap<str, str>
 mut FALLBACKS := Vector {} as Vector<str>
 mut POOL_CAPS_AT := 0 as i64
@@ -101,26 +102,44 @@ pub struct Usage:
 end
 
 func hex_value(s: str): int:
-    mut n := 0
+    n := s.Len()
     mut i := 0
-    digits := "0123456789abcdef"
-    lower := str.Lower(str.Trim(s))
-    until i < lower.Len():
-        c := lower.Substr(i, 1)
-        if c == ";":
-            break
-        end
-        d := digits.Find(c)
-        if d < 0:
-            ret -1
-        end
-        n = n * 16 + d
+    until i < n and (s[i] as int == 32 or s[i] as int == 9):
         i++
     end
-    if i == 0:
+    mut v := 0
+    mut digits := 0
+    until i < n:
+        c := s[i] as int
+        mut d := -1
+        if c >= 48 and c <= 57:
+            d = c - 48
+        else c >= 97 and c <= 102:
+            d = c - 87
+        else c >= 65 and c <= 70:
+            d = c - 55
+        end
+        if d < 0:
+            break
+        end
+        v = v * 16 + d
+        digits++
+        i++
+    end
+    until i < n:
+        c := s[i] as int
+        if c == 59:
+            break
+        end
+        if c != 32 and c != 9 and c != 13 and c != 10:
+            ret -1
+        end
+        i++
+    end
+    if digits == 0:
         ret -1
     end
-    ret n
+    ret v
 end
 
 func release(s: str):
@@ -131,6 +150,32 @@ func drop_body(r: Answer):
     if r.body.Len() > 0:
         mem.Free(r.body as void*)
     end
+end
+
+func with_note(base: str, effort: str): str:
+    key := effort + "\n" + base
+    _l := sync.Lock(LOCK)
+    mut got := ""
+    mut found := false
+    if NOTED.Has(key):
+        got = NOTED.Get(key)
+        found = true
+    end
+    _u := sync.Unlock(LOCK)
+    if found:
+        release(key)
+        ret got
+    end
+    spaced := base + "\n\n"
+    merged := spaced + aieffort.Note(effort)
+    release(spaced)
+    _m := sync.Lock(LOCK)
+    if NOTED.Size() > 64:
+        NOTED = HashMap {} as HashMap<str, str>
+    end
+    NOTED.Put(key, merged)
+    _n := sync.Unlock(LOCK)
+    ret merged
 end
 
 func put_json(b &: str.StringBuilder, s: str):
@@ -158,6 +203,7 @@ func free_deep(v &: value.Value):
         until it.HasNext():
             mut child := it.Value()
             free_deep(child)
+            release(it.Key())
             it.Next()
         end
     end
@@ -554,10 +600,7 @@ func send_as(sid: str, agent: str, text: str, parts: str, system_in: str, tools:
     mut model := ""
     mut variant := ""
     if effort.Len() > 0:
-        spaced := system + "\n\n"
-        note := aieffort.Note(effort)
-        system = spaced + note
-        release(spaced)
+        system = with_note(system_in, effort)
         model = aieffort.Model(effort)
         variant = aieffort.Variant(effort)
     end

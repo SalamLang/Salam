@@ -722,7 +722,8 @@ func activity_raw(s: str): str:
     if str.StartsWith(t, "[") and str.EndsWith(t, "]"):
         ret t
     end
-    ret "[]"
+    aistore.Free(t)
+    ret str.Clone("[]")
 end
 
 func message_json(id: str, role: str, body: str, status: str, created: str, activity: str, ms: str): str:
@@ -930,12 +931,16 @@ func with_files(obj: str, files: str): str:
 end
 
 func own_chat(uid: i64, id: str): str:
+    user := i64s(uid)
+    mut args := Vector {} as Vector<str>
+    args.Push(id)
+    args.Push(user)
     aistore.Lock()
     sid := aistore.OneText(
-        "SELECT CONCAT(engine_sid, '|') FROM chats WHERE id = ?1 AND user_id = ?2",
-        two(id, i64s(uid))
+        "SELECT CONCAT(engine_sid, '|') FROM chats WHERE id = ?1 AND user_id = ?2", args
     )
     aistore.Unlock()
+    aistore.Free(user)
     ret sid
 end
 
@@ -1172,9 +1177,11 @@ func sync_pending(id: str, sid: str):
 end
 
 func turn_seconds(id: str): i64:
+    mut args := Vector {} as Vector<str>
+    args.Push(id)
     aistore.Lock()
-    device := aistore.OneText("SELECT device_id FROM chats WHERE id = ?1", one(id))
-    owner := aistore.OneText("SELECT user_id FROM chats WHERE id = ?1", one(id))
+    device := aistore.OneText("SELECT device_id FROM chats WHERE id = ?1", args)
+    owner := aistore.OneText("SELECT user_id FROM chats WHERE id = ?1", args)
     aistore.Unlock()
     mut plan := "free"
     if owner.Len() > 0:
@@ -1185,13 +1192,16 @@ func turn_seconds(id: str): i64:
             plan = "unlimited"
         end
     end
-    ret ailimits.Pick(
+    seconds := ailimits.Pick(
         device.Len() > 0 and device != "0",
         plan,
         CHAT_TURN_SECONDS,
         AGENT_TURN_SECONDS,
         UNLIMITED_TURN_SECONDS
     )
+    aistore.Free(device)
+    aistore.Free(owner)
+    ret seconds
 end
 
 func output_cap_for(mid: str): int:
@@ -3248,16 +3258,21 @@ func poll_message(ctx: i64):
         fail(ctx, 404, "not_found", "این گفت‌وگو پیدا نشد.")
         ret
     end
+    mut args := Vector {} as Vector<str>
+    args.Push(mid)
+    args.Push(id)
     aistore.Lock()
     mut rows := aistore.Stmt(
-        "SELECT body, status, created FROM messages WHERE id = ?1 AND chat_id = ?2", two(mid, id)
+        "SELECT body, status, created FROM messages WHERE id = ?1 AND chat_id = ?2", args
     )
     mut found := false
-    mut body := ""
-    mut status := ""
+    mut body := str.Clone("")
+    mut status := str.Clone("")
     mut created := 0 as i64
     if aistore.Next(rows):
         found = true
+        aistore.Free(body)
+        aistore.Free(status)
         body = aistore.Text(rows, 0)
         status = aistore.Text(rows, 1)
         created = aistore.Int64(rows, 2)
@@ -3266,17 +3281,25 @@ func poll_message(ctx: i64):
     aistore.Unlock()
     if not found:
         fail(ctx, 404, "not_found", "این پیام پیدا نشد.")
+        aistore.Free(body)
+        aistore.Free(status)
+        aistore.Free(owned)
         ret
     end
     mut phase := "done"
-    mut activity := "[]"
-    body = aiturn.Plain(body)
+    mut activity := str.Clone("[]")
+    body = aistore.Swap(body, aiturn.Plain(body))
     if status == "pending":
-        r := settle(mid, str.TrimSuffix(owned, "|"), created, turn_seconds(id))
-        body = r.text
+        sid := str.TrimSuffix(owned, "|")
+        r := settle(mid, sid, created, turn_seconds(id))
+        aistore.Free(body)
+        aistore.Free(activity)
+        body = str.Clone(r.text)
         activity = activity_raw(r.activity)
+        aistore.FreeIf(r.activity)
         if r.done:
-            status = r.failed ? "error" : "done"
+            aistore.Free(status)
+            status = str.Clone(r.failed ? "error" : "done")
         else:
             phase = r.phase
         end
@@ -3287,7 +3310,14 @@ func poll_message(ctx: i64):
     m.Push(json.Member("status", status))
     m.Push(json.Member("phase", phase))
     m.Push(json.MemberRaw("activity", activity))
-    reply(ctx, 200, json.Object(m))
+    out := json.Object(m)
+    aistore.FreeAll(m)
+    reply(ctx, 200, out)
+    aistore.Free(out)
+    aistore.Free(owned)
+    aistore.Free(body)
+    aistore.Free(status)
+    aistore.Free(activity)
 end
 
 func stop_message(ctx: i64):

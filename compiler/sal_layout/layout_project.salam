@@ -23,11 +23,294 @@ include i18 "../i18n.salam"
 include src "../source.salam"
 include at "../ast.salam"
 include sm "../semantic/semantic.salam"
+include tok "../token.salam"
 
 mut g_lo_project := false
 mut g_lo_proj_dir := ""
 mut g_lo_proj_seen := Vector {} as Vector<str>
 mut g_lo_single_file := false
+mut g_lo_proj_router := ""
+mut g_lo_proj_base := ""
+mut g_lo_proj_server := ""
+mut g_lo_proj_att_uid := -1
+mut g_lo_proj_att_root := 0
+
+func lo_proj_role_dir(name: str): bool:
+    ret str.Equals(name, "pages") or str.Equals(name, "components") or str.Equals(
+        name, "server"
+    ) or str.Equals(name, "stores")
+end
+
+func lo_proj_shaped(dir: str): bool:
+    mut d := dir
+    if d.Len() == 0:
+        d = "."
+    end
+    each name in ["pages", "components", "server", "stores"]:
+        if os.IsDir(pth.PathJoin(d, name)):
+            ret true
+        end
+    end
+    ret false
+end
+
+func lo_proj_note(
+    log: lg.Logger, level: int, file: str, line: int, col: int, help: str, msg: str
+):
+    lg.LogAtHelp(log, lg.PH_DRIVER, level, file, line, col, help, msg)
+end
+
+func lo_proj_ascii(name: str): bool:
+    repeat name.Len() in i:
+        if byte_at(name, i) >= 128:
+            ret false
+        end
+    end
+    ret true
+end
+
+func lo_proj_pascal(stem: str): str:
+    mut out := ""
+    mut up := true
+    repeat stem.Len() in i:
+        c := str.Substr(stem, i, 1)
+        if str.Equals(c, "_") or str.Equals(c, "-") or str.Equals(c, "."):
+            up = true
+            continue
+        end
+        if up:
+            out += str.Upper(c)
+            up = false
+        else:
+            out += c
+        end
+    end
+    ret out
+end
+
+func lo_proj_server_warn(log: lg.Logger, a &: at.Ast, did: int, file: str):
+    d := at.Get(a, did)
+    lo_proj_note(
+        log,
+        lg.LOG_WARN,
+        file,
+        d.begin_line as int,
+        d.begin_col as int,
+        i18.Tr("move it to a file in server/; pages and components call it by the same name"),
+        co.Format1(i18.Tr("W307: server func '%s' belongs in server/"), co.ArgStr(d.name))
+    )
+end
+
+func lo_proj_state_warn(log: lg.Logger, a &: at.Ast, did: int, file: str):
+    d := at.Get(a, did)
+    lo_proj_note(
+        log,
+        lg.LOG_WARN,
+        file,
+        d.begin_line as int,
+        d.begin_col as int,
+        i18.Tr("move it to a file in stores/ with the funcs that change it"),
+        co.Format1(i18.Tr("W311: shared state '%s' belongs in stores/"), co.ArgStr(d.name))
+    )
+end
+
+func lo_proj_check_view(log: lg.Logger, a &: at.Ast, prog: int, file: str, role: str):
+    mut pubs := 0
+    stem := pth.PathStem(file)
+    repeat at.ChildCount(a, prog) in i:
+        did := at.Child(a, prog, i)
+        d := at.Get(a, did)
+        if d.kind == at.AST_FUNC_DEF and d.is_server:
+            lo_proj_server_warn(log, a, did, file)
+        else d.kind == at.AST_VAR_DECL and d.is_mut:
+            lo_proj_state_warn(log, a, did, file)
+        else d.kind == at.AST_LAYOUT_COMPONENT and not d.is_pub and str.Equals(role, "pages"):
+            lo_proj_note(
+                log,
+                lg.LOG_WARN,
+                file,
+                d.begin_line as int,
+                d.begin_col as int,
+                i18.Tr("move it to components/ as a pub component so other pages can use it too"),
+                co.Format1(
+                    i18.Tr("W310: helper component '%s' of a route belongs in components/"),
+                    co.ArgStr(d.name)
+                )
+            )
+        else d.kind == at.AST_LAYOUT_COMPONENT and d.is_pub and str.Equals(role, "components"):
+            pubs++
+            want := lo_proj_pascal(stem)
+            if pubs > 1 or (lo_proj_ascii(d.name) and not str.Equals(d.name, want)):
+                lo_proj_note(
+                    log,
+                    lg.LOG_WARN,
+                    file,
+                    d.begin_line as int,
+                    d.begin_col as int,
+                    co.Format1(
+                        i18.Tr("keep one pub component per file and name the file after it, like '%s'"),
+                        co.ArgStr(pubs > 1 ? "components/" + d.name + ".salam" : want)
+                    ),
+                    co.Format1(
+                        i18.Tr("W309: '%s' should hold one pub component named after the file"),
+                        co.ArgStr(lo_proj_rel(file))
+                    )
+                )
+            end
+        end
+    end
+end
+
+func lo_proj_check_entry(log: lg.Logger, a &: at.Ast, prog: int, file: str):
+    repeat at.ChildCount(a, prog) in i:
+        did := at.Child(a, prog, i)
+        d := at.Get(a, did)
+        if d.synthetic or str.StartsWith(d.name, "__") or
+            (d.src_file.Len() > 0 and not str.EndsWith(d.src_file, "main.salam")):
+            continue
+        end
+        if d.kind == at.AST_FUNC_DEF and d.is_server:
+            lo_proj_server_warn(log, a, did, file)
+        else d.kind == at.AST_LAYOUT_COMPONENT:
+            lo_proj_note(
+                log,
+                lg.LOG_WARN,
+                file,
+                d.begin_line as int,
+                d.begin_col as int,
+                i18.Tr("main.salam holds the page frame; give the component its own file in components/"),
+                co.Format1(i18.Tr("W308: component '%s' belongs in components/"), co.ArgStr(d.name))
+            )
+        end
+    end
+end
+
+func lo_proj_fix_include(a &: at.Ast, did: int, reldir: str):
+    d := at.Get(a, did)
+    if d.kind != at.AST_IMPORT or d.is_extern or d.value_kind != tok.TV_STRING:
+        ret
+    end
+    spec := d.value_str
+    if str.StartsWith(spec, "@/") or str.StartsWith(spec, "/") or not str.Contains(spec, ".salam"):
+        ret
+    end
+    mut m := at.Get(a, did)
+    m.value_str = pth.PathNormalize(pth.PathJoin(reldir, spec))
+    at.Put(a, did, m)
+end
+
+func lo_proj_attach_file(ex &: LoExpand, a &: at.Ast, root: int, path: str, rel: str, folder: str, fprog: int):
+    mut bad := false
+    repeat at.ChildCount(a, fprog) in i:
+        did := at.Child(a, fprog, i)
+        d := at.Get(a, did)
+        if d.kind == at.AST_LAYOUT_COMPONENT or d.kind == at.AST_LAYOUT_BLOCK:
+            what := d.kind == at.AST_LAYOUT_BLOCK ? "page" : d.name
+            lo_proj_note(
+                ex.log,
+                lg.LOG_ERROR,
+                path,
+                d.begin_line as int,
+                d.begin_col as int,
+                i18.Tr("server/ and stores/ hold code without a view; put views in components/ or pages/"),
+                co.Format2(
+                    i18.Tr("E307: '%s' holds server or state code only; move '%s' to components/ or pages/"),
+                    co.ArgStr(rel),
+                    co.ArgStr(what)
+                )
+            )
+            bad = true
+        else d.kind == at.AST_FUNC_DEF and d.is_server and str.Equals(folder, "stores"):
+            lo_proj_server_warn(ex.log, a, did, path)
+        end
+    end
+    if bad:
+        ex.errors++
+        ret
+    end
+    mut names := Vector {} as Vector<str>
+    defer names.Free()
+    repeat at.ChildCount(a, fprog) in j:
+        d := at.Get(a, at.Child(a, fprog, j))
+        if d.kind == at.AST_FUNC_DEF and not d.is_pub and not d.is_server and not d.is_extern and
+            d.name.Len() > 0 and d.a != 0:
+            names.Push(d.name)
+        end
+    end
+    reldir := pth.PathDir(rel)
+    suffix := lo_hp_suffix(path)
+    repeat at.ChildCount(a, fprog) in k:
+        id := at.Child(a, fprog, k)
+        lo_proj_fix_include(a, id, reldir)
+        if names.Len() > 0:
+            mut hidden := Vector {} as Vector<str>
+            lo_hp_rename(a, id, names, hidden, suffix)
+            hidden.Free()
+            mut d := at.Get(a, id)
+            if d.kind == at.AST_FUNC_DEF and lo_rt_has(names, d.name):
+                d.name += suffix
+                at.Put(a, id, d)
+            end
+        end
+    end
+    sm.MergeProgram(a, root, fprog)
+end
+
+func lo_proj_attach_dir(ex &: LoExpand, a &: at.Ast, root: int, dir: str, folder: str):
+    fdir := pth.PathJoin(dir, folder)
+    if not os.IsDir(fdir):
+        ret
+    end
+    _f := lo_proj_seen(fdir)
+    mut files := Vector {} as Vector<str>
+    defer files.Free()
+    lo_proj_list(fdir, folder + "/", 0, files)
+    lo_pg_sort(files)
+    each rel in files:
+        path := sm.ResolveImport(dir, rel)
+        fprog := lo_pg_load(ex.log, ex.pack, ex.cctab, a, path)
+        if fprog == 0:
+            ex.errors++
+            continue
+        end
+        lo_proj_attach_file(ex, a, root, path, rel, folder, fprog)
+    end
+end
+
+func lo_proj_attach(ex &: LoExpand, a &: at.Ast, root: int, dir: str):
+    if g_lo_proj_att_uid == a.uid and g_lo_proj_att_root == root:
+        ret
+    end
+    g_lo_proj_att_uid = a.uid
+    g_lo_proj_att_root = root
+    lo_proj_attach_dir(ex, a, root, dir, "server")
+    lo_proj_attach_dir(ex, a, root, dir, "stores")
+end
+
+func lo_proj_web_inject(a &: at.Ast, lb: int):
+    if lb == 0 or g_lo_proj_server.Len() == 0:
+        ret
+    end
+    repeat at.ChildCount(a, lb) in i:
+        item := at.Get(a, at.Child(a, lb, i))
+        if item.kind == at.AST_LAYOUT_ATTR:
+            mut key := sm.LayoutAttrKey(item.name)
+            if str.Len(key) == 0:
+                key = item.name
+            end
+            if str.Equals(key, "server"):
+                ret
+            end
+        end
+    end
+    n := at.NewNode(a, at.AST_LAYOUT_ATTR)
+    at.SetName(a, n, "server")
+    mut m := at.Get(a, n)
+    m.a = mk_str(a, g_lo_proj_server, lb)
+    at.Put(a, n, m)
+    copy_span(a, n, lb)
+    at.AddChild(a, lb, n)
+end
 
 func lo_proj_enter(base_dir: str):
     g_lo_project = str.Equals(pth.PathBase(g_lo_root_file), "main.salam")
@@ -92,7 +375,7 @@ func lo_proj_list(dir: str, rel: str, depth: int, out &: Vector<str>):
             if lo_proj_skip_dir(name):
                 continue
             end
-            if rel.Len() == 0 and (str.Equals(name, "pages") or str.Equals(name, "components")):
+            if rel.Len() == 0 and lo_proj_role_dir(name):
                 continue
             end
             if os.Exists(pth.PathJoin(full, "main.salam")):
@@ -226,6 +509,11 @@ func lo_proj_import(ex &: LoExpand, a &: at.Ast, base_dir: str):
     _pages := lo_proj_seen(pth.PathJoin(dir, "pages"))
     cdir := pth.PathJoin(dir, "components")
     _comps := lo_proj_seen(cdir)
+    shaped := lo_proj_shaped(dir)
+    if shaped:
+        lo_proj_check_entry(ex.log, a, ex.cur_prog, g_lo_root_file)
+    end
+    lo_proj_attach(ex, a, ex.cur_prog, dir)
     mut known := Vector {} as Vector<str>
     defer known.Free()
     if os.IsDir(cdir):
@@ -246,6 +534,7 @@ func lo_proj_import(ex &: LoExpand, a &: at.Ast, base_dir: str):
             if not lo_proj_has_component(a, prog):
                 continue
             end
+            lo_proj_check_view(ex.log, a, prog, path, "components")
             collect(ex, a, prog, ex.loaded_dir.Get(l), path, 1)
             repeat at.ChildCount(a, prog) in j:
                 kc := at.Get(a, at.Child(a, prog, j))
@@ -286,6 +575,16 @@ pub func ProjectComponentNames(base_dir: str):
     end
     sm.LayoutAddKnownComponents(known)
     g_lo_proj_dir = ""
+end
+
+pub func SetProjectWeb(router: str, base: str, server: str):
+    g_lo_proj_router = str.Clone(router)
+    g_lo_proj_base = str.Clone(base)
+    g_lo_proj_server = str.Clone(server)
+end
+
+pub func ProjectServer(): str:
+    ret g_lo_proj_server
 end
 
 pub func SetSingleFile(enabled: bool):

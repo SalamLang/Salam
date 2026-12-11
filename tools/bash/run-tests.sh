@@ -1146,6 +1146,7 @@ if want tools; then
         Linux | Darwin) add_job script "tools/en/exec-page" "tools/bash/test-exec-page.sh" "en" "tests/en/tools/exec_page.out" ;;
         esac
     fi
+    add_job script "ssr/en/workers" "tools/bash/test-ssr-workers.sh" "en" "tests/en/ssr/workers.out"
     if command -v python3 >/dev/null 2>&1 && command -v curl >/dev/null 2>&1; then
         add_job script "tools/en/installer-mirror" "tools/bash/test-installer-mirror.sh" "en" "tests/en/tools/installer_mirror.out"
         if [ "$(uname -s 2>/dev/null)" = Linux ]; then

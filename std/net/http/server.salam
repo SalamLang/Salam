@@ -16,6 +16,7 @@ package http
 import net.router
 import net.internal.rawsock
 import mem
+import io
 import tls
 
 if SALAM_OS_WINDOWS:
@@ -26,6 +27,16 @@ else:
     extern:
         func pthread_create(thread: void *, attr: void *, start: void *, arg: void *): int
         func pthread_detach(thread: u64): int
+    end
+end
+
+if not SALAM_OS_WINDOWS and not SALAM_OS_WASM:
+    extern:
+        func fork(): int
+        func getppid(): int
+        func getpid(): int
+        func sleep(seconds: u32): u32
+        func _exit(code: int)
     end
 end
 
@@ -81,6 +92,39 @@ func _accept_loop(packed: i64):
                 salam_spawn_fn_i64(_web_conn_handler, _srv_pack(slot, cfd))
             end
         end
+    end
+end
+
+if not SALAM_OS_WINDOWS and not SALAM_OS_WASM:
+    func _worker_watch(parent: i64):
+        until true:
+            sleep(1 as u32)
+            if getppid() as i64 != parent:
+                _exit(0)
+            end
+        end
+    end
+
+    func _fork_workers(count: int): bool:
+        parent := getpid() as i64
+        mut i := 1
+        until i < count:
+            pid := fork()
+            if pid < 0:
+                ret false
+            end
+            if pid == 0:
+                _worker = true
+                salam_spawn_fn_i64(_worker_watch, parent)
+                ret true
+            end
+            i++
+        end
+        ret true
+    end
+else:
+    func _fork_workers(count: int): bool:
+        ret count <= 1
     end
 end
 
@@ -171,6 +215,36 @@ pub func RunBackgroundPort(s: Server): int:
             ret 0
         end
         port := rawsock.LocalPort(rawsock.FromFd(lfd))
+        salam_spawn_fn_i64(_accept_loop, _srv_pack(slot, lfd))
+        ret port
+    end
+end
+
+@en "IsWorker"
+@fa "کارگر است"
+pub func IsWorker(): bool:
+    ret _worker
+end
+
+@en "RunBackgroundWorkers"
+@fa "اجرا در پس زمینه با کارگر"
+pub func RunBackgroundWorkers(s: Server, workers: int): int:
+    if workers <= 1:
+        ret RunBackgroundPort(s)
+    else:
+        lfd := _bind(s)
+        if lfd < 0:
+            ret 0
+        end
+        slot := _srv_claim(s.router, s.hide_tokens, s.access_log)
+        if slot < 0:
+            rawsock.Close(rawsock.FromFd(lfd))
+            ret 0
+        end
+        port := rawsock.LocalPort(rawsock.FromFd(lfd))
+        if not _fork_workers(workers):
+            io.EPrintln("salam server: cannot start worker processes, running with fewer")
+        end
         salam_spawn_fn_i64(_accept_loop, _srv_pack(slot, lfd))
         ret port
     end

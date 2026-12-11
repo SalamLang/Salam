@@ -33,6 +33,8 @@ mut ADMIN_IDS := ","
 mut SECRET := ""
 mut LIVE_LOCK := sync.Mutex {}
 mut LIVE := 0
+mut TOUCHED := HashMap {} as HashMap<str, i64>
+mut TOUCH_LOCK := sync.Mutex {}
 mut EN := HashMap {} as HashMap<str, str>
 
 func one(v: str): Vector<str>:
@@ -381,6 +383,36 @@ func general_user(uid: str): bool:
     ret v.Len() > 0 and v != "0"
 end
 
+func user_of_hash(hash: str): i64:
+    stamp := I64s(aistore.Now())
+    mut args := Vector {} as Vector<str>
+    args.Push(hash)
+    args.Push(stamp)
+    aistore.Lock()
+    id := aistore.OneText("SELECT user_id FROM sessions WHERE token = ?1 AND expires > ?2", args)
+    aistore.Unlock()
+    uid := id.Len() == 0 ? 0 as i64 : id.ToInt() as i64
+    mem.Free(stamp as void*)
+    mem.Free(id as void*)
+    ret uid
+end
+
+func touch_due(hash: str): bool:
+    now := aistore.Now()
+    _l := sync.Lock(TOUCH_LOCK)
+    mut due := true
+    if TOUCHED.Has(hash) and now - TOUCHED.Get(hash) < 30:
+        due = false
+    else:
+        if TOUCHED.Size() > 5000:
+            TOUCHED = HashMap {} as HashMap<str, i64>
+        end
+        TOUCHED.Put(str.Clone(hash), now)
+    end
+    _u := sync.Unlock(TOUCH_LOCK)
+    ret due
+end
+
 pub func ClientDevice(ctx: i64, ua: str): Vector<str>:
     h := client_hints(ctx)
     mut out := Vector {} as Vector<str>
@@ -412,6 +444,7 @@ end
 
 pub func Configure(origins: str, admins: str, admin_ids: str, secret: str):
     LIVE_LOCK = sync.NewMutex()
+    TOUCH_LOCK = sync.NewMutex()
     ORIGINS = "," + str.Replace(origins, " ", "") + ","
     ADMINS = "," + str.Lower(str.Replace(admins, " ", "")) + ","
     ADMIN_IDS = "," + str.Replace(admin_ids, " ", "") + ","
@@ -603,33 +636,30 @@ pub func Bearer(ctx: i64): str:
     if str.StartsWith(h, "Bearer "):
         ret str.Trim(h.Substr(7, h.Len() - 7))
     end
-    ret ""
+    ret str.Clone("")
 end
 
 pub func UserFromToken(token: str): i64:
     if token.Len() < 20:
         ret 0
     end
-    aistore.Lock()
-    id := aistore.OneText(
-        "SELECT user_id FROM sessions WHERE token = ?1 AND expires > ?2",
-        two(Hash(token), I64s(aistore.Now()))
-    )
-    aistore.Unlock()
-    if id.Len() == 0:
-        ret 0
-    end
-    ret id.ToInt()
+    hash := Hash(token)
+    uid := user_of_hash(hash)
+    mem.Free(hash as void*)
+    ret uid
 end
 
 pub func NeedUser(ctx: i64): i64:
     token := Bearer(ctx)
-    uid := UserFromToken(token)
+    hash := Hash(token)
+    uid := token.Len() < 20 ? 0 as i64 : user_of_hash(hash)
     if uid == 0:
         Fail(ctx, 401, "unauthorized", "لطفا دوباره وارد شوید.")
-    else:
-        touch(ctx, Hash(token))
+    else touch_due(hash):
+        touch(ctx, hash)
     end
+    mem.Free(hash as void*)
+    mem.Free(token as void*)
     ret uid
 end
 

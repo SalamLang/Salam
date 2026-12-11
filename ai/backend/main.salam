@@ -712,7 +712,9 @@ func chat_json(id: str, title: str, updated: str, device: str, workspace: str, c
         m.Push(json.MemberRaw("device_id", device))
         m.Push(json.Member("workspace", workspace))
     end
-    ret json.Object(m)
+    out := json.Object(m)
+    aistore.FreeAll(m)
+    ret out
 end
 
 func activity_raw(s: str): str:
@@ -720,7 +722,8 @@ func activity_raw(s: str): str:
     if str.StartsWith(t, "[") and str.EndsWith(t, "]"):
         ret t
     end
-    ret "[]"
+    aistore.Free(t)
+    ret str.Clone("[]")
 end
 
 func message_json(id: str, role: str, body: str, status: str, created: str, activity: str, ms: str): str:
@@ -928,12 +931,16 @@ func with_files(obj: str, files: str): str:
 end
 
 func own_chat(uid: i64, id: str): str:
+    user := i64s(uid)
+    mut args := Vector {} as Vector<str>
+    args.Push(id)
+    args.Push(user)
     aistore.Lock()
     sid := aistore.OneText(
-        "SELECT CONCAT(engine_sid, '|') FROM chats WHERE id = ?1 AND user_id = ?2",
-        two(id, i64s(uid))
+        "SELECT CONCAT(engine_sid, '|') FROM chats WHERE id = ?1 AND user_id = ?2", args
     )
     aistore.Unlock()
+    aistore.Free(user)
     ret sid
 end
 
@@ -977,40 +984,52 @@ func list_chats(ctx: i64):
         "COALESCE((SELECT SUBSTRING_INDEX(SUBSTRING_INDEX(activity, '\"kind\":\"', -1), '\"', 1) FROM messages m WHERE m.chat_id = chats.id AND m.role = 'assistant' AND m.status = 'pending' ORDER BY id DESC LIMIT 1), ''), " + "COALESCE((SELECT COUNT(*) FROM chat_queue q WHERE q.chat_id = chats.id), 0), " + "COALESCE((SELECT COUNT(*) FROM bridge_calls b WHERE b.chat_id = chats.id AND b.state = 'pending'), 0), " + "COALESCE((SELECT status FROM messages m WHERE m.chat_id = chats.id AND m.role = 'assistant' ORDER BY id DESC LIMIT 1), ''), " + "project_id, extra_path, any_lang " + "FROM chats WHERE " + where + " ORDER BY updated DESC LIMIT 200"
     mut rows := aistore.Stmt(sql, args)
     until aistore.Next(rows):
-        mut item := with_lang(
-            with_extra(
-                with_project(
-                    with_shared(
-                        chat_json(
-                            aistore.Text(rows, 0),
-                            aistore.Text(rows, 1),
-                            aistore.Text(rows, 2),
-                            aistore.Text(rows, 3),
-                            aistore.Text(rows, 4),
-                            aistore.Text(rows, 5)
-                        ),
-                        aistore.Text(rows, 6)
-                    ),
-                    aistore.Text(rows, 12)
-                ),
-                aistore.Text(rows, 13)
-            ),
-            aistore.Text(rows, 14)
-        )
-        item = with_chat_state(
-            item,
-            aistore.Text(rows, 7),
-            aistore.Text(rows, 8),
-            aistore.Text(rows, 9),
-            aistore.Text(rows, 10),
-            aistore.Text(rows, 3),
-            aistore.Text(rows, 11)
-        )
+        id := aistore.Text(rows, 0)
+        title := aistore.Text(rows, 1)
+        updated := aistore.Text(rows, 2)
+        device := aistore.Text(rows, 3)
+        workspace := aistore.Text(rows, 4)
+        cloud := aistore.Text(rows, 5)
+        kinds := aistore.Text(rows, 6)
+        pending := aistore.Text(rows, 7)
+        phase := aistore.Text(rows, 8)
+        queued := aistore.Text(rows, 9)
+        waiting := aistore.Text(rows, 10)
+        last := aistore.Text(rows, 11)
+        project := aistore.Text(rows, 12)
+        extra := aistore.Text(rows, 13)
+        any_lang := aistore.Text(rows, 14)
+        mut item := chat_json(id, title, updated, device, workspace, cloud)
+        item = aistore.Swap(item, with_shared(item, kinds))
+        item = aistore.Swap(item, with_project(item, project))
+        item = aistore.Swap(item, with_extra(item, extra))
+        item = aistore.Swap(item, with_lang(item, any_lang))
+        item = aistore.Swap(item, with_chat_state(item, pending, phase, queued, waiting, device, last))
         items.Push(item)
+        aistore.Free(id)
+        aistore.Free(title)
+        aistore.Free(updated)
+        aistore.Free(device)
+        aistore.Free(workspace)
+        aistore.Free(cloud)
+        aistore.Free(kinds)
+        aistore.Free(pending)
+        aistore.Free(phase)
+        aistore.Free(queued)
+        aistore.Free(waiting)
+        aistore.Free(last)
+        aistore.Free(project)
+        aistore.Free(extra)
+        aistore.Free(any_lang)
     end
     aistore.Finish(rows)
     aistore.Unlock()
-    reply(ctx, 200, `{"chats": ` + json.Array(items) + "}")
+    list := json.Array(items)
+    aistore.FreeAll(items)
+    body := `{"chats": ` + list + "}"
+    aistore.Free(list)
+    reply(ctx, 200, body)
+    aistore.Free(body)
 end
 
 func create_chat(ctx: i64):
@@ -1158,9 +1177,11 @@ func sync_pending(id: str, sid: str):
 end
 
 func turn_seconds(id: str): i64:
+    mut args := Vector {} as Vector<str>
+    args.Push(id)
     aistore.Lock()
-    device := aistore.OneText("SELECT device_id FROM chats WHERE id = ?1", one(id))
-    owner := aistore.OneText("SELECT user_id FROM chats WHERE id = ?1", one(id))
+    device := aistore.OneText("SELECT device_id FROM chats WHERE id = ?1", args)
+    owner := aistore.OneText("SELECT user_id FROM chats WHERE id = ?1", args)
     aistore.Unlock()
     mut plan := "free"
     if owner.Len() > 0:
@@ -1171,13 +1192,16 @@ func turn_seconds(id: str): i64:
             plan = "unlimited"
         end
     end
-    ret ailimits.Pick(
+    seconds := ailimits.Pick(
         device.Len() > 0 and device != "0",
         plan,
         CHAT_TURN_SECONDS,
         AGENT_TURN_SECONDS,
         UNLIMITED_TURN_SECONDS
     )
+    aistore.Free(device)
+    aistore.Free(owner)
+    ret seconds
 end
 
 func output_cap_for(mid: str): int:
@@ -1197,16 +1221,22 @@ func settle(mid: str, sid: str, created: i64, limit: i64): aiengine.Reply:
     mut r := aiturn.Progress(sid, created, limit)
     if r.done:
         mut status := "done"
-        mut body := r.text
+        orig := r.text
+        mut body := orig
+        mut fresh := false
         if r.failed and body.Len() == 0:
             status = "error"
             body = r.timed_out ? TIMED_OUT : "دستیار الان نتوانست پاسخ بدهد. چند لحظه بعد دوباره بپرسید."
         else r.timed_out and body.Len() > 0:
-            body += TIMED_OUT_PARTIAL
+            body = orig + TIMED_OUT_PARTIAL
+            fresh = true
         else body.Len() > 0:
             cap := output_cap_for(mid)
             if cap > 0 and body.CharCount() > cap:
-                body = body.CharSubstr(0, cap) + OUTPUT_LIMIT_PARTIAL
+                head := body.CharSubstr(0, cap)
+                body = head + OUTPUT_LIMIT_PARTIAL
+                aistore.Free(head)
+                fresh = true
             end
         end
         aistore.Lock()
@@ -1215,8 +1245,12 @@ func settle(mid: str, sid: str, created: i64, limit: i64): aiengine.Reply:
             four(body, status, mid, activity_raw(r.activity))
         )
         aistore.Unlock()
-        r.text = body
+        r.text = str.Clone(body)
         r.failed = status == "error"
+        if fresh:
+            aistore.Free(body)
+        end
+        aistore.FreeIf(orig)
         if sid.Len() > 0:
             mut usage := aiengine.UsageOf(sid)
             if usage.ms <= 0:
@@ -3234,16 +3268,21 @@ func poll_message(ctx: i64):
         fail(ctx, 404, "not_found", "این گفت‌وگو پیدا نشد.")
         ret
     end
+    mut args := Vector {} as Vector<str>
+    args.Push(mid)
+    args.Push(id)
     aistore.Lock()
     mut rows := aistore.Stmt(
-        "SELECT body, status, created FROM messages WHERE id = ?1 AND chat_id = ?2", two(mid, id)
+        "SELECT body, status, created FROM messages WHERE id = ?1 AND chat_id = ?2", args
     )
     mut found := false
-    mut body := ""
-    mut status := ""
+    mut body := str.Clone("")
+    mut status := str.Clone("")
     mut created := 0 as i64
     if aistore.Next(rows):
         found = true
+        aistore.Free(body)
+        aistore.Free(status)
         body = aistore.Text(rows, 0)
         status = aistore.Text(rows, 1)
         created = aistore.Int64(rows, 2)
@@ -3252,17 +3291,26 @@ func poll_message(ctx: i64):
     aistore.Unlock()
     if not found:
         fail(ctx, 404, "not_found", "این پیام پیدا نشد.")
+        aistore.Free(body)
+        aistore.Free(status)
+        aistore.Free(owned)
         ret
     end
     mut phase := "done"
-    mut activity := "[]"
-    body = aiturn.Plain(body)
+    mut activity := str.Clone("[]")
+    body = aistore.Swap(body, aiturn.Plain(body))
     if status == "pending":
-        r := settle(mid, str.TrimSuffix(owned, "|"), created, turn_seconds(id))
-        body = r.text
+        sid := str.TrimSuffix(owned, "|")
+        r := settle(mid, sid, created, turn_seconds(id))
+        aistore.Free(body)
+        aistore.Free(activity)
+        body = str.Clone(r.text)
         activity = activity_raw(r.activity)
+        aistore.FreeIf(r.text)
+        aistore.FreeIf(r.activity)
         if r.done:
-            status = r.failed ? "error" : "done"
+            aistore.Free(status)
+            status = str.Clone(r.failed ? "error" : "done")
         else:
             phase = r.phase
         end
@@ -3273,7 +3321,14 @@ func poll_message(ctx: i64):
     m.Push(json.Member("status", status))
     m.Push(json.Member("phase", phase))
     m.Push(json.MemberRaw("activity", activity))
-    reply(ctx, 200, json.Object(m))
+    out := json.Object(m)
+    aistore.FreeAll(m)
+    reply(ctx, 200, out)
+    aistore.Free(out)
+    aistore.Free(owned)
+    aistore.Free(body)
+    aistore.Free(status)
+    aistore.Free(activity)
 end
 
 func stop_message(ctx: i64):
@@ -3418,6 +3473,18 @@ func rss_mb(): int:
     ret str.Trim(str.TrimSuffix(line, "kB")).ToInt() / 1024
 end
 
+func pending_turns(): int:
+    aistore.Lock()
+    n := aistore.OneText(
+        "SELECT COUNT(*) FROM messages WHERE role = 'assistant' AND status = 'pending' AND created > ?1",
+        one(i64s(aistore.Now() - 1800))
+    )
+    aistore.Unlock()
+    count := n.Len() == 0 ? 0 : n.ToInt()
+    aistore.Free(n)
+    ret count
+end
+
 func watchdog():
     start := time.NowMillis()
     until true:
@@ -3425,13 +3492,19 @@ func watchdog():
         mb := rss_mb()
         if mb > 0 and time.NowMillis() - start > WATCH_GRACE_MS:
             live := aiweb.Live()
-            if mb >= MEM_HARD_MB or (mb >= MEM_SOFT_MB and live == 0):
-                println "salam-ai: restarting to give memory back at",
-                    mb,
-                    "MB with",
-                    live,
-                    "requests in flight"
-                os.Exit(0)
+            if mb >= MEM_SOFT_MB:
+                turns := pending_turns()
+                if mb >= MEM_HARD_MB + 300 or (mb >= MEM_HARD_MB and turns == 0) or
+                    (live == 0 and turns == 0):
+                    println "salam-ai: restarting to give memory back at",
+                        mb,
+                        "MB with",
+                        live,
+                        "requests and",
+                        turns,
+                        "turns in flight"
+                    os.Exit(0)
+                end
             end
         end
     end
@@ -3649,6 +3722,8 @@ func stream_answer(c: tcp.Conn, origin: str, id: str, mid: str, owned: str):
                     "activity", activity_raw(r.activity)
                 ) + ", " + json.MemberRaw("ms", i64s(took)) + "}"
             )
+            aistore.FreeIf(r.text)
+            aistore.FreeIf(r.activity)
             ret
         end
         sent_before := sent

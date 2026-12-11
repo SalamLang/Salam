@@ -21,6 +21,8 @@ import mem
 import conv
 import sync
 import time
+import os
+import io
 
 include aiact "activity.salam"
 include aieffort "effort.salam"
@@ -33,6 +35,7 @@ const RESUME_MAX := 3
 const RESUME_PREFIX := "(automatic continuation)"
 const RESUME_NOTE := "(automatic continuation) Your previous reply was cut off by a technical interruption, not by the user. Continue exactly where you stopped. Do not repeat what you already wrote or did; if you were in the middle of a task, carry on with it and finish it. Answer in the same language as before."
 const TRACE_FIELD_MAX := 200000
+const STATE_DIR := "/tmp/salam-ai-turns"
 
 mut ENGINE_HOST := "127.0.0.1"
 mut ENGINE_PORT := 4096
@@ -61,6 +64,7 @@ mut SESSION_TRY := HashMap {} as HashMap<str, int>
 mut SESSION_RETRY_AT := HashMap {} as HashMap<str, i64>
 mut SESSION_EFFORT := HashMap {} as HashMap<str, str>
 mut SESSION_VARIANT := HashMap {} as HashMap<str, str>
+mut NOTED := HashMap {} as HashMap<str, str>
 mut SESSION_ASK := HashMap {} as HashMap<str, str>
 mut FALLBACKS := Vector {} as Vector<str>
 mut POOL_CAPS_AT := 0 as i64
@@ -101,30 +105,184 @@ pub struct Usage:
 end
 
 func hex_value(s: str): int:
-    mut n := 0
+    n := s.Len()
     mut i := 0
-    digits := "0123456789abcdef"
-    lower := str.Lower(str.Trim(s))
-    until i < lower.Len():
-        c := lower.Substr(i, 1)
-        if c == ";":
-            break
-        end
-        d := digits.Find(c)
-        if d < 0:
-            ret -1
-        end
-        n = n * 16 + d
+    until i < n and (s[i] as int == 32 or s[i] as int == 9):
         i++
     end
-    if i == 0:
+    mut v := 0
+    mut digits := 0
+    until i < n:
+        c := s[i] as int
+        mut d := -1
+        if c >= 48 and c <= 57:
+            d = c - 48
+        else c >= 97 and c <= 102:
+            d = c - 87
+        else c >= 65 and c <= 70:
+            d = c - 55
+        end
+        if d < 0:
+            break
+        end
+        v = v * 16 + d
+        digits++
+        i++
+    end
+    until i < n:
+        c := s[i] as int
+        if c == 59:
+            break
+        end
+        if c != 32 and c != 9 and c != 13 and c != 10:
+            ret -1
+        end
+        i++
+    end
+    if digits == 0:
         ret -1
     end
-    ret n
+    ret v
 end
 
 func release(s: str):
     mem.Free(s as void*)
+end
+
+func drop_body(r: Answer):
+    if r.body.Len() > 0:
+        mem.Free(r.body as void*)
+    end
+end
+
+func with_note(base: str, effort: str): str:
+    key := effort + "\n" + base
+    _l := sync.Lock(LOCK)
+    mut got := ""
+    mut found := false
+    if NOTED.Has(key):
+        got = NOTED.Get(key)
+        found = true
+    end
+    _u := sync.Unlock(LOCK)
+    if found:
+        release(key)
+        ret got
+    end
+    spaced := base + "\n\n"
+    merged := spaced + aieffort.Note(effort)
+    release(spaced)
+    _m := sync.Lock(LOCK)
+    if NOTED.Size() > 64:
+        NOTED = HashMap {} as HashMap<str, str>
+    end
+    NOTED.Put(key, merged)
+    _n := sync.Unlock(LOCK)
+    ret merged
+end
+
+func state_file(sid: str): str:
+    if sid.Len() == 0 or sid.Len() > 80:
+        ret ""
+    end
+    mut i := 0
+    until i < sid.Len():
+        c := sid[i] as int
+        if not ((c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or
+            c == 95 or c == 45):
+            ret ""
+        end
+        i++
+    end
+    ret STATE_DIR + "/" + sid + ".json"
+end
+
+func save_state(
+    sid: str, agent: str, text: str, model: str, parts: str, system: str, tools: str, variant: str
+):
+    path := state_file(sid)
+    if path.Len() == 0:
+        ret
+    end
+    _d := os.MkdirAll(STATE_DIR)
+    mut m := Vector {} as Vector<str>
+    m.Push(json.Member("agent", agent))
+    m.Push(json.Member("text", text))
+    m.Push(json.Member("model", model))
+    m.Push(json.Member("parts", parts))
+    m.Push(json.Member("system", system))
+    m.Push(json.Member("tools", tools))
+    m.Push(json.Member("variant", variant))
+    body := json.Object(m)
+    _w := io.WriteFile(path, body)
+    for_each_free(m)
+    release(body)
+    release(path)
+end
+
+func for_each_free(items: Vector<str>):
+    each s in items:
+        release(s)
+    end
+end
+
+func drop_state(sid: str):
+    path := state_file(sid)
+    if path.Len() == 0:
+        ret
+    end
+    _r := os.Remove(path)
+    release(path)
+end
+
+func load_state(sid: str): bool:
+    _h := sync.Lock(LOCK)
+    have := SESSION_PROMPT.Has(sid)
+    _i := sync.Unlock(LOCK)
+    if have:
+        ret true
+    end
+    path := state_file(sid)
+    if path.Len() == 0:
+        ret false
+    end
+    data := io.ReadFile(path)
+    release(path)
+    if data.Len() == 0:
+        ret false
+    end
+    text := json.Get(data, "text")
+    if text.Len() == 0:
+        release(data)
+        ret false
+    end
+    agent := json.Get(data, "agent")
+    model := json.Get(data, "model")
+    parts := json.Get(data, "parts")
+    system := json.Get(data, "system")
+    tools := json.Get(data, "tools")
+    variant := json.Get(data, "variant")
+    release(data)
+    _l := sync.Lock(LOCK)
+    if not SESSION_PROMPT.Has(sid):
+        key := str.Clone(sid)
+        SESSION_PROMPT.Put(key, text)
+        SESSION_PARTS.Put(key, parts)
+        SESSION_AGENT.Put(key, agent)
+        SESSION_MODEL.Put(key, model)
+        SESSION_SYSTEM.Put(key, system)
+        SESSION_TOOLS.Put(key, tools)
+        SESSION_VARIANT.Put(key, variant)
+        SESSION_TRY.Put(key, 1)
+    end
+    _u := sync.Unlock(LOCK)
+    ret true
+end
+
+func put_json(b &: str.StringBuilder, s: str):
+    q := json.Str(s)
+    str.BufAppend(b, q)
+    mem.Free(q as void*)
 end
 
 func view_at(s: str, pos: int): str:
@@ -146,6 +304,7 @@ func free_deep(v &: value.Value):
         until it.HasNext():
             mut child := it.Value()
             free_deep(child)
+            release(it.Key())
             it.Next()
         end
     end
@@ -197,16 +356,31 @@ func call(method: str, path: str, body: str, wait_ms: int): Answer:
     end
     tcp.SetReadDeadline(c, wait_ms)
     tcp.SetWriteDeadline(c, wait_ms)
-    mut req := method + " " + ENGINE_BASE + path + " HTTP/1.1\r\nHost: " + ENGINE_HOST +
-        "\r\nUser-Agent: salam-ai\r\nAccept: application/json\r\nConnection: close\r\n"
+    mut rb := str.NewBuilder()
+    str.BufAppend(rb, method)
+    str.BufAppend(rb, " ")
+    str.BufAppend(rb, ENGINE_BASE)
+    str.BufAppend(rb, path)
+    str.BufAppend(rb, " HTTP/1.1\r\nHost: ")
+    str.BufAppend(rb, ENGINE_HOST)
+    str.BufAppend(rb, "\r\nUser-Agent: salam-ai\r\nAccept: application/json\r\nConnection: close\r\n")
     if ENGINE_AUTH.Len() > 0:
-        req = req + "Authorization: " + ENGINE_AUTH + "\r\n"
+        str.BufAppend(rb, "Authorization: ")
+        str.BufAppend(rb, ENGINE_AUTH)
+        str.BufAppend(rb, "\r\n")
     end
     if method != "GET":
-        req = req + "Content-Type: application/json\r\nContent-Length: " + body.Len() + "\r\n"
+        str.BufAppend(rb, "Content-Type: application/json\r\nContent-Length: ")
+        str.BufAppendInt(rb, body.Len() as i64)
+        str.BufAppend(rb, "\r\n")
     end
-    req = req + "\r\n" + body
-    if tcp.Write(c, req) <= 0:
+    str.BufAppend(rb, "\r\n")
+    str.BufAppend(rb, body)
+    req := str.BufStr(rb)
+    str.BufFree(rb)
+    wrote := tcp.Write(c, req)
+    release(req)
+    if wrote <= 0:
         tcp.Close(c)
         ret out
     end
@@ -275,10 +449,12 @@ end
 func busy_now(sid: str, known &: bool): bool:
     r := call("GET", "/session/status", "", CALL_MS)
     known = ok_status(r)
-    if not known:
-        ret true
+    mut busy := true
+    if known:
+        busy = json.Has(r.body, sid)
     end
-    ret json.Has(r.body, sid)
+    drop_body(r)
+    ret busy
 end
 
 func field(v: value.Value, key: str): value.Value:
@@ -381,11 +557,16 @@ func model_json(model: str): str:
     if slash <= 0 or slash >= model.Len() - 1:
         ret ""
     end
-    ret `, "model": {"providerID": ` + json.Str(
-        model.Substr(0, slash)
-    ) + `, "modelID": ` + json.Str(
-        model.Substr(slash + 1, model.Len() - slash - 1)
-    ) + "}"
+    provider := model.Substr(0, slash)
+    name := model.Substr(slash + 1, model.Len() - slash - 1)
+    qp := json.Str(provider)
+    qn := json.Str(name)
+    out := `, "model": {"providerID": ` + qp + `, "modelID": ` + qn + "}"
+    release(provider)
+    release(name)
+    release(qp)
+    release(qn)
+    ret out
 end
 
 func remember(
@@ -425,6 +606,9 @@ func remember(
         _q := SESSION_RESUMES.Remove(sid)
     end
     _u := sync.Unlock(LOCK)
+    if fresh:
+        save_state(sid, agent, text, model, parts, system, tools, variant)
+    end
 end
 
 func post_prompt(
@@ -433,26 +617,37 @@ func post_prompt(
     mut b := str.NewBuilder()
     defer str.BufFree(b)
     str.BufAppend(b, `{"agent": `)
-    str.BufAppend(b, json.Str(agent))
-    str.BufAppend(b, model_json(model))
+    put_json(b, agent)
+    chosen := model_json(model)
+    str.BufAppend(b, chosen)
+    if chosen.Len() > 0:
+        release(chosen)
+    end
     if variant.Len() > 0:
         str.BufAppend(b, `, "variant": `)
-        str.BufAppend(b, json.Str(variant))
+        put_json(b, variant)
     end
     if system.Len() > 0:
         str.BufAppend(b, `, "system": `)
-        str.BufAppend(b, json.Str(system))
+        put_json(b, system)
     end
     if tools.Len() > 0:
         str.BufAppend(b, `, "tools": `)
         str.BufAppend(b, tools)
     end
     str.BufAppend(b, `, "parts": [{"type": "text", "text": `)
-    str.BufAppend(b, json.Str(text))
+    put_json(b, text)
     str.BufAppend(b, "}")
     str.BufAppend(b, parts)
     str.BufAppend(b, "]}")
-    ret ok_status(call("POST", "/session/" + sid + "/prompt_async", str.BufStr(b), SEND_MS))
+    payload := str.BufStr(b)
+    path := "/session/" + sid + "/prompt_async"
+    r := call("POST", path, payload, SEND_MS)
+    release(payload)
+    release(path)
+    sent := ok_status(r)
+    drop_body(r)
+    ret sent
 end
 
 func wants_image(parts: str): bool:
@@ -509,7 +704,7 @@ func send_as(sid: str, agent: str, text: str, parts: str, system_in: str, tools:
     mut model := ""
     mut variant := ""
     if effort.Len() > 0:
-        system = system + "\n\n" + aieffort.Note(effort)
+        system = with_note(system_in, effort)
         model = aieffort.Model(effort)
         variant = aieffort.Variant(effort)
     end
@@ -800,11 +995,18 @@ pub func Configure(url: str, auth: str, agent: str, desktop: str):
 end
 
 pub func NewSession(title: str): str:
-    r := call("POST", "/session", `{"title": ` + json.Str(title) + "}", SEND_MS)
+    quoted := json.Str(title)
+    payload := `{"title": ` + quoted + "}"
+    release(quoted)
+    r := call("POST", "/session", payload, SEND_MS)
+    release(payload)
     if not ok_status(r):
+        drop_body(r)
         ret ""
     end
-    ret json.Get(r.body, "id")
+    id := json.Get(r.body, "id")
+    drop_body(r)
+    ret id
 end
 
 pub func SetPolicy(system: str, plain_agent: str):
@@ -962,6 +1164,7 @@ pub func Fallbacks(): int:
 end
 
 pub func Retry(sid: str): bool:
+    _have := load_state(sid)
     now := time.NowMillis()
     _l := sync.Lock(LOCK)
     if SESSION_RETRY_AT.Has(sid) and now - SESSION_RETRY_AT.Get(sid) < 4000:
@@ -1159,6 +1362,7 @@ pub func Forget(sid: str):
     _p := SESSION_PROMPT.Remove(sid)
     _q := SESSION_PARTS.Remove(sid)
     _u := sync.Unlock(LOCK)
+    drop_state(sid)
 end
 
 pub func Abort(sid: str):
@@ -1286,11 +1490,15 @@ pub func Poll(sid: str): Reply:
     mut out := Reply {}
     mut known := false
     busy := busy_now(sid, known)
-    r := call("GET", "/session/" + sid + "/message", "", SEND_MS)
+    path := "/session/" + sid + "/message"
+    r := call("GET", path, "", SEND_MS)
+    mem.Free(path as void*)
     if r.status == 0 or not known:
+        drop_body(r)
         ret out
     end
     if not ok_status(r):
+        drop_body(r)
         out.failed = not busy
         out.done = out.failed
         ret out
@@ -1341,9 +1549,11 @@ pub func Poll(sid: str): Reply:
                     kind := text_of(p, "type")
                     if kind == "text" and not flag(p, "synthetic"):
                         t := text_of(p, "text")
-                        if str.Trim(t).Len() > 0:
+                        trimmed := str.Trim(t)
+                        if trimmed.Len() > 0:
                             pieces.Push(t)
                         end
+                        mem.Free(trimmed as void*)
                     else kind == "tool":
                         out.acted = true
                         status := text_of(field(p, "state"), "status")
@@ -1360,7 +1570,9 @@ pub func Poll(sid: str): Reply:
     free_value(list)
     release(r.body)
     mut emptied := false
+    pieces.Free()
     if out.text.Len() > 0 and hollow(out.text):
+        mem.Free(out.text as void*)
         out.text = ""
         emptied = true
     end

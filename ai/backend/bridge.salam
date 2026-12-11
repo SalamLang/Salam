@@ -67,7 +67,7 @@ mut HOLD_MS := 40000 as i64
 mut CALL_MS := 600000 as i64
 mut ACTIVE := 0
 mut LOCK := sync.Mutex {}
-mut SEEN := HashMap {} as HashMap<str, str>
+mut SEEN := HashMap {} as HashMap<str, i64>
 mut CALLS := HashMap {} as HashMap<str, str>
 mut OWNER := HashMap {} as HashMap<str, str>
 mut TAKEN := HashMap {} as HashMap<str, str>
@@ -154,6 +154,15 @@ func start_call(id: str, chat: str, dev: str, tool: str, args: str):
     aistore.Unlock()
 end
 
+func clip_own(s: str, max: int): str:
+    if s.Len() <= max:
+        ret s
+    end
+    shorter := clip(s, max)
+    aistore.Free(s)
+    ret shorter
+end
+
 func persist_result(id: str, body: str):
     status := json.Get(body, "status")
     mut state := "error"
@@ -162,20 +171,28 @@ func persist_result(id: str, body: str):
     else status == "denied":
         state = "denied"
     end
+    output := clip_own(json.Get(body, "output"), MAX_OUTPUT)
+    summary := clip_own(json.Get(body, "summary"), 480)
+    detail := json.Get(body, "detail")
+    lang := clip_own(json.Get(body, "lang"), 16)
+    kind := clip_own(json.Get(body, "kind"), 8)
+    cwd := clip_own(json.Get(body, "cwd"), 990)
+    outside := json.Get(body, "outside")
+    stamp := n(aistore.Now())
+    mut mime := ""
+    image := image_of(body, mime)
     mut a := Vector {} as Vector<str>
     a.Push(status)
     a.Push(state)
-    a.Push(clip(json.Get(body, "output"), MAX_OUTPUT))
-    a.Push(clip(json.Get(body, "summary"), 480))
-    a.Push(json.Get(body, "detail"))
-    a.Push(clip(json.Get(body, "lang"), 16))
-    a.Push(clip(json.Get(body, "kind"), 8))
-    a.Push(clip(json.Get(body, "cwd"), 990))
-    a.Push(json.Get(body, "outside") == "true" ? "1" : "0")
-    a.Push(n(aistore.Now()))
+    a.Push(output)
+    a.Push(summary)
+    a.Push(detail)
+    a.Push(lang)
+    a.Push(kind)
+    a.Push(cwd)
+    a.Push(outside == "true" ? "1" : "0")
+    a.Push(stamp)
     a.Push(id)
-    mut mime := ""
-    image := image_of(body, mime)
     a.Push(image)
     a.Push(image.Len() > 0 ? mime : "")
     aistore.Lock()
@@ -184,6 +201,16 @@ func persist_result(id: str, body: str):
         a
     )
     aistore.Unlock()
+    aistore.FreeIf(status)
+    aistore.FreeIf(output)
+    aistore.FreeIf(summary)
+    aistore.FreeIf(detail)
+    aistore.FreeIf(lang)
+    aistore.FreeIf(kind)
+    aistore.FreeIf(cwd)
+    aistore.FreeIf(outside)
+    aistore.FreeIf(stamp)
+    aistore.FreeIf(image)
 end
 
 func persist_late(id: str, dev: str, body: str): bool:
@@ -210,7 +237,14 @@ func wr_all(c: tcp.Conn, data: str): bool:
     mut off := 0
     mut tries := 0
     until off < data.Len():
-        got := tcp.Write(c, data.Substr(off, data.Len() - off))
+        mut got := 0
+        if off == 0:
+            got = tcp.Write(c, data)
+        else:
+            rest := data.Substr(off, data.Len() - off)
+            got = tcp.Write(c, rest)
+            aistore.Free(rest)
+        end
         if got > 0:
             off += got
             tries = 0
@@ -228,7 +262,9 @@ end
 func respond(c: tcp.Conn, status: str, body: str): bool:
     head := "HTTP/1.1 " + status + "\r\nContent-Type: application/json\r\nContent-Length: " +
         body.Len() + "\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n" + body
-    ret wr_all(c, head)
+    sent := wr_all(c, head)
+    aistore.Free(head)
+    ret sent
 end
 
 func fail(c: tcp.Conn, status: str, code: str, message: str):
@@ -273,7 +309,7 @@ end
 
 func touch(dev: str):
     _l := sync.Lock(LOCK)
-    SEEN.Put(dev, n(aistore.Now()))
+    SEEN.Put(dev, aistore.Now())
     _u := sync.Unlock(LOCK)
 end
 
@@ -364,12 +400,12 @@ end
 
 func online(dev: str): bool:
     _l := sync.Lock(LOCK)
-    mut seen := 0
+    mut seen := 0 as i64
     if SEEN.Has(dev):
-        seen = SEEN.Get(dev).ToInt()
+        seen = SEEN.Get(dev)
     end
     _u := sync.Unlock(LOCK)
-    ret seen > 0 and (aistore.Now() as int) - seen <= OFFLINE_SECONDS
+    ret seen > 0 and aistore.Now() - seen <= OFFLINE_SECONDS as i64
 end
 
 func known_tool(name: str): bool:
@@ -385,12 +421,17 @@ func tool_text(text: str, is_error: bool): str:
     mut item := Vector {} as Vector<str>
     item.Push(json.Member("type", "text"))
     item.Push(json.Member("text", text))
+    inner := json.Object(item)
+    aistore.FreeAll(item)
+    wrapped := "[" + inner + "]"
+    aistore.Free(inner)
     mut m := Vector {} as Vector<str>
-    m.Push(
-        json.MemberRaw("content", "[" + json.Object(item) + "]")
-    )
+    m.Push(json.MemberRaw("content", wrapped))
     m.Push(json.MemberBool("isError", is_error))
-    ret json.Object(m)
+    out := json.Object(m)
+    aistore.Free(wrapped)
+    aistore.FreeAll(m)
+    ret out
 end
 
 func tool_shot(text: str, is_error: bool, image: str, mime: str, chat: str): str:
@@ -424,12 +465,20 @@ func tool_shot(text: str, is_error: bool, image: str, mime: str, chat: str): str
     shot.Push(json.Member("type", "image"))
     shot.Push(json.Member("data", image))
     shot.Push(json.Member("mimeType", mime.Len() > 0 ? mime : "image/jpeg"))
+    first := json.Object(item)
+    second := json.Object(shot)
+    aistore.FreeAll(item)
+    aistore.FreeAll(shot)
+    wrapped := "[" + first + ", " + second + "]"
+    aistore.Free(first)
+    aistore.Free(second)
     mut m := Vector {} as Vector<str>
-    m.Push(
-        json.MemberRaw("content", "[" + json.Object(item) + ", " + json.Object(shot) + "]")
-    )
+    m.Push(json.MemberRaw("content", wrapped))
     m.Push(json.MemberBool("isError", is_error))
-    ret json.Object(m)
+    out := json.Object(m)
+    aistore.Free(wrapped)
+    aistore.FreeAll(m)
+    ret out
 end
 
 func image_of(body: str, mime &: str): str:
@@ -558,13 +607,19 @@ func await_call(id: str, dev: str): str:
     end
     forget(id)
     status := json.Get(got, "status")
-    mut output := clip(json.Get(got, "output"), MAX_OUTPUT)
-    if status == "denied" and output.Len() == 0:
-        output = "The user refused this call."
-    end
+    raw_out := json.Get(got, "output")
+    output := clip(raw_out, MAX_OUTPUT)
+    refused := status == "denied" and output.Len() == 0
     mut mime := ""
     image := image_of(got, mime)
-    ret tool_shot(output, status != "ok", image, mime, chat)
+    shown := tool_shot(refused ? "The user refused this call." : output, status != "ok", image, mime, chat)
+    if output != raw_out:
+        aistore.Free(output)
+    end
+    aistore.FreeIf(raw_out)
+    aistore.FreeIf(status)
+    aistore.FreeIf(image)
+    ret shown
 end
 
 func await_cloud(id: str, chat: str): str:

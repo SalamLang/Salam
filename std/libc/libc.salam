@@ -30,7 +30,7 @@ extern:
     mut environ: void*
 end
 
-if SALAM_ARCH_ARM64:
+if SALAM_ARCH_ARM64 or SALAM_ARCH_RISCV64:
     const SYS_READ := 63
     const SYS_WRITE := 64
     const SYS_CLOSE := 57
@@ -384,6 +384,28 @@ func _exit_hook(f: void*, arg: void*): int:
     ret 0
 end
 
+if SALAM_ARCH_RISCV64:
+    func _kact_fill(kact: i64, flags: i64, mask: i64):
+        _poke(kact + 8, flags)
+        _poke(kact + 16, mask)
+    end
+
+    func _kold_read(old: i64, kold: i64):
+        _poke(old + 8, _peek(kold + 16))
+    end
+else:
+    func _kact_fill(kact: i64, flags: i64, mask: i64):
+        _poke(kact + 8, flags | SA_RESTORER)
+        _poke(kact + 16, (&__salam_sigreturn) as i64)
+        _poke(kact + 24, mask)
+    end
+
+    func _kold_read(old: i64, kold: i64):
+        _poke(old + 8, _peek(kold + 24))
+        _poke(old + 144, _peek(kold + 16))
+    end
+end
+
 func _sigaction(sig: int, act: i64, old: i64): int:
     scratch := _scr() + SC_KACT
     mut kact := 0 as i64
@@ -391,9 +413,7 @@ func _sigaction(sig: int, act: i64, old: i64): int:
         kact = scratch
         _poke(kact, _peek(act))
         flags := (act + 136) as i32*
-        _poke(kact + 8, ((flags[0] as i64) & 0xFFFFFFFF) | SA_RESTORER)
-        _poke(kact + 16, (&__salam_sigreturn) as i64)
-        _poke(kact + 24, _peek(act + 8))
+        _kact_fill(kact, (flags[0] as i64) & 0xFFFFFFFF, _peek(act + 8))
     end
     mut kold := 0 as i64
     if old != 0:
@@ -407,10 +427,9 @@ func _sigaction(sig: int, act: i64, old: i64): int:
     if old != 0:
         memset(old as void*, 0, 152 as u64)
         _poke(old, _peek(kold))
-        _poke(old + 8, _peek(kold + 24))
         oflags := (old + 136) as i32*
         oflags[0] = _peek(kold + 8) as i32
-        _poke(old + 144, _peek(kold + 16))
+        _kold_read(old, kold)
     end
     ret 0
 end

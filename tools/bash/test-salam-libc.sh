@@ -708,6 +708,13 @@ EOS
 build names.salam --libc=salam -o names_own
 TZ=UTC ./names_own
 
+echo "== cross builds need no sysroot"
+for t in aarch64-linux-gnu riscv64-linux-gnu; do
+    build app.salam --libc=salam --target=$t -o app_$t
+    echo "$t machine $(od -An -tu2 -j18 -N2 app_$t | tr -d ' ')"
+    static_check app_$t
+done
+
 echo "== --libc=salam refuses system libraries"
 cat >lib.salam <<'EOS'
 link dynamic "z"

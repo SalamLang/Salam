@@ -30,6 +30,11 @@ const LIBC_R_AARCH64_ADR_PAGE := 275
 const LIBC_R_AARCH64_ADD_LO12 := 277
 const LIBC_R_AARCH64_JUMP26 := 282
 const LIBC_R_AARCH64_CALL26 := 283
+const LIBC_EM_RISCV := 243
+const LIBC_EF_RISCV_DOUBLE := 4
+const LIBC_R_RISCV_CALL_PLT := 19
+const LIBC_R_RISCV_PCREL_HI20 := 23
+const LIBC_R_RISCV_PCREL_LO12_I := 24
 
 mut g_libc_tmp_seq := 0
 
@@ -136,7 +141,7 @@ end
 
 func libc_salam_arch(triple: str): str:
     arch := tri_arch(triple)
-    if str.Equals(arch, "x86_64") or str.Equals(arch, "aarch64"):
+    if str.Equals(arch, "x86_64") or str.Equals(arch, "aarch64") or str.Equals(arch, "riscv64"):
         ret arch
     end
     ret ""
@@ -161,7 +166,7 @@ func libc_salam_target(triple: str, why &: str): bool:
         ret false
     end
     if str.Len(libc_salam_arch(t)) == 0:
-        why = "--libc=salam supports x86_64 and aarch64 Linux, not '" + triple + "'"
+        why = "--libc=salam supports x86_64, aarch64 and riscv64 Linux, not '" + triple + "'"
         ret false
     end
     ret true
@@ -199,14 +204,24 @@ func libc_sym(s &: LibcStub, name: str):
     s.offs.Push(s.text.Len())
 end
 
+func libc_label(s &: LibcStub, name: str):
+    s.names.Push(name)
+    s.offs.Push(s.text.Len())
+end
+
 func libc_reloc(s &: LibcStub, at: int, ty: int, target: str, add: int):
     mut idx := -1
+    repeat s.names.Len() in i:
+        if str.Equals(s.names.Get(i), target):
+            idx = -2 - i
+        end
+    end
     repeat s.undef.Len() in i:
         if str.Equals(s.undef.Get(i), target):
             idx = i
         end
     end
-    if idx < 0:
+    if idx == -1:
         idx = s.undef.Len()
         s.undef.Push(target)
     end
@@ -327,6 +342,89 @@ func libc_stub_a64(s &: LibcStub):
     libc_pad(s.text, 8)
 end
 
+func libc_rv_i(op: int, rd: int, f3: int, rs1: int, imm: int): i64:
+    ret (((imm as i64) & 0xFFF) << 20) | ((rs1 as i64) << 15) | ((f3 as i64) << 12) | ((rd as i64) << 7) | (op as i64)
+end
+
+func libc_rv_addi(rd: int, rs1: int, imm: int): i64:
+    ret libc_rv_i(0x13, rd, 0, rs1, imm)
+end
+
+func libc_rv_ld(rd: int, rs1: int, imm: int): i64:
+    ret libc_rv_i(0x03, rd, 3, rs1, imm)
+end
+
+func libc_rv_sd(rs2: int, rs1: int, imm: int): i64:
+    v := (imm as i64) & 0xFFF
+    ret ((v >> 5) << 25) | ((rs2 as i64) << 20) | ((rs1 as i64) << 15) | (3 << 12) | ((v & 31) << 7) | 0x23
+end
+
+func libc_rv_jalr(rd: int, rs1: int): i64:
+    ret libc_rv_i(0x67, rd, 0, rs1, 0)
+end
+
+func libc_rv_auipc(rd: int): i64:
+    ret ((rd as i64) << 7) | 0x17
+end
+
+func libc_stub_rv64(s &: LibcStub):
+    ecall := 0x00000073 as i64
+    ebreak := 0x00100073 as i64
+    rv_ret := 0x00008067 as i64
+    libc_sym(s, "_start")
+    libc_code32(s.text, [libc_rv_addi(1, 0, 0), libc_rv_addi(8, 0, 0), libc_rv_addi(10, 2, 0), libc_rv_i(0x13, 2, 7, 2, -16)])
+    libc_reloc(s, s.text.Len(), LIBC_R_RISCV_CALL_PLT, "__salam_libc_start", 0)
+    libc_code32(s.text, [libc_rv_auipc(1), libc_rv_jalr(1, 1), ebreak])
+    libc_sym(s, "__salam_syscall6")
+    libc_code32(
+        s.text,
+        [
+            libc_rv_addi(17, 10, 0), libc_rv_addi(10, 11, 0), libc_rv_addi(11, 12, 0), libc_rv_addi(12, 13, 0),
+            libc_rv_addi(13, 14, 0), libc_rv_addi(14, 15, 0), libc_rv_addi(15, 16, 0), ecall, rv_ret
+        ]
+    )
+    libc_sym(s, "__salam_sigreturn")
+    libc_code32(s.text, [libc_rv_addi(17, 0, 139), ecall, ebreak])
+    libc_sym(s, "__salam_call_main")
+    libc_reloc(s, s.text.Len(), LIBC_R_RISCV_CALL_PLT, "main", 0)
+    libc_code32(s.text, [libc_rv_auipc(6), libc_rv_jalr(0, 6)])
+    libc_sym(s, "__salam_call0")
+    libc_code32(s.text, [libc_rv_jalr(0, 10)])
+    libc_sym(s, "__salam_call1")
+    libc_code32(s.text, [libc_rv_addi(5, 10, 0), libc_rv_addi(10, 11, 0), libc_rv_jalr(0, 5)])
+    libc_sym(s, "__salam_call1r")
+    libc_code32(s.text, [libc_rv_addi(5, 10, 0), libc_rv_addi(10, 11, 0), libc_rv_jalr(0, 5)])
+    libc_sym(s, "__salam_fsqrt")
+    libc_code32(s.text, [(0x2D << 25) | (10 << 15) | (7 << 12) | (10 << 7) | 0x53, rv_ret])
+    libc_sym(s, "__salam_clone")
+    libc_code32(
+        s.text,
+        [
+            libc_rv_addi(5, 13, 0), libc_rv_addi(13, 14, 0), libc_rv_addi(14, 5, 0), libc_rv_addi(17, 0, 220), ecall,
+            (8 << 7) | (10 << 15) | 0x63, rv_ret, libc_rv_ld(6, 2, 0), libc_rv_ld(10, 2, 8), libc_rv_addi(2, 2, 16),
+            libc_rv_addi(1, 0, 0), libc_rv_addi(8, 0, 0), libc_rv_jalr(1, 6), libc_rv_addi(10, 0, 0), libc_rv_addi(17, 0, 93),
+            ecall, ebreak
+        ]
+    )
+    libc_sym(s, "__salam_tp")
+    libc_code32(s.text, [libc_rv_addi(10, 4, 0), rv_ret])
+    libc_sym(s, "__salam_set_tp")
+    libc_code32(s.text, [libc_rv_addi(4, 10, 0), libc_rv_addi(10, 0, 0), rv_ret])
+    libc_sym(s, "__salam_init_bounds")
+    mut slot := 0
+    each nm in ["__init_array_start", "__init_array_end", "__fini_array_start", "__fini_array_end"]:
+        label := "__salam_rv_hi" + str.FromInt(slot)
+        libc_label(s, label)
+        libc_reloc(s, s.text.Len(), LIBC_R_RISCV_PCREL_HI20, nm, 0)
+        libc_code32(s.text, [libc_rv_auipc(5)])
+        libc_reloc(s, s.text.Len(), LIBC_R_RISCV_PCREL_LO12_I, label, 0)
+        libc_code32(s.text, [libc_rv_addi(5, 5, 0), libc_rv_sd(5, 10, slot * 8)])
+        slot++
+    end
+    libc_code32(s.text, [rv_ret])
+    libc_pad(s.text, 8)
+end
+
 func libc_strtab_add(tab &: Vector<u8>, name: str): int:
     at := tab.Len()
     bp := (name as void*) as u8*
@@ -370,7 +468,7 @@ func libc_symbol(b &: Vector<u8>, name: int, info: int, shndx: int, value: int, 
     libc_put(b, size as i64, 8)
 end
 
-func libc_stub_elf(s &: LibcStub, machine: int): Vector<u8>:
+func libc_stub_elf(s &: LibcStub, machine: int, eflags: int): Vector<u8>:
     mut strtab := Vector {} as Vector<u8>
     strtab.Push(0 as u8)
     mut syms := Vector {} as Vector<u8>
@@ -392,7 +490,8 @@ func libc_stub_elf(s &: LibcStub, machine: int): Vector<u8>:
     mut rela := Vector {} as Vector<u8>
     repeat s.r_off.Len() in r:
         libc_put(rela, s.r_off.Get(r) as i64, 8)
-        sym := (first_undef + s.r_sym.Get(r)) as i64
+        rs := s.r_sym.Get(r)
+        sym := (rs < -1 ? 2 + (-2 - rs) : first_undef + rs) as i64
         libc_put(rela, (sym << 32) | (s.r_type.Get(r) as i64), 8)
         libc_put(rela, s.r_add.Get(r) as i64, 8)
     end
@@ -448,7 +547,7 @@ func libc_stub_elf(s &: LibcStub, machine: int): Vector<u8>:
     libc_put(h, 0 as i64, 8)
     libc_put(h, 0 as i64, 8)
     libc_put(h, sh_off as i64, 8)
-    libc_put(h, 0 as i64, 4)
+    libc_put(h, eflags as i64, 4)
     libc_put(h, 64 as i64, 2)
     libc_put(h, 0 as i64, 2)
     libc_put(h, 0 as i64, 2)
@@ -470,13 +569,18 @@ func libc_stub_object(triple: str, path: str): bool:
     arch := libc_salam_arch(triple)
     mut s := LibcStub {}
     mut machine := LIBC_EM_X86_64
+    mut eflags := 0
     if str.Equals(arch, "aarch64"):
         libc_stub_a64(s)
         machine = LIBC_EM_AARCH64
+    else str.Equals(arch, "riscv64"):
+        libc_stub_rv64(s)
+        machine = LIBC_EM_RISCV
+        eflags = LIBC_EF_RISCV_DOUBLE
     else:
         libc_stub_x64(s)
     end
-    mut bytes := libc_stub_elf(s, machine)
+    mut bytes := libc_stub_elf(s, machine, eflags)
     ok := fs.WriteAllBytes(path, bytes) == bytes.Len()
     bytes.Free()
     ret ok
@@ -513,6 +617,15 @@ func native_link_salam_libc(lgr: lg.Logger, obj: str, exe: str, o: lv.Options, t
         ret 1
     end
     if not libc_links_ok(lgr, o):
+        ret 1
+    end
+    if o.static_pie and str.Equals(libc_salam_arch(triple), "riscv64"):
+        lg.Log(
+            lgr,
+            lg.PH_DRIVER,
+            lg.LOG_ERROR,
+            "--static-pie is supported for x86_64 and aarch64 only, not riscv64"
+        )
         ret 1
     end
     g_libc_tmp_seq++

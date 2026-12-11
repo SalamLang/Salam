@@ -20,8 +20,8 @@ file app        # ELF 64-bit LSB executable, x86-64, statically linked
 The program needs nothing at runtime: no `ld-linux.so`, no `libc.so.6`, no
 `libm`. It runs on any Linux kernel of the last ten years, whatever the
 distribution, glibc version or musl. Cross builds need no sysroot either:
-`--target=aarch64-linux-gnu --libc=salam` works on a machine with no AArch64
-toolchain installed.
+`--target=aarch64-linux-gnu --libc=salam` or `--target=riscv64-linux-gnu
+--libc=salam` works on a machine with no cross toolchain installed.
 
 ## Deploying a Linux program
 
@@ -72,16 +72,17 @@ A C library has two jobs: the C functions themselves (`malloc`, `printf`,
 `strtod`...) and the door into the kernel. Salam can do the first everywhere.
 The second depends on what each kernel promises.
 
-| System                     | `--libc=salam`                 | Why                                                                                                                                     |
-| -------------------------- | ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------- |
-| Linux x86_64               | yes                            | The system call numbers and their ABI are stable                                                                                        |
-| Linux aarch64              | yes (built, not yet run in CI) | Same                                                                                                                                    |
-| Linux i686, armhf, riscv64 | planned                        | Same; each needs its stub and system call table                                                                                         |
-| Android                    | no                             | Bionic is part of the platform; apps must use it                                                                                        |
-| macOS, iOS                 | no, by design                  | Apple changes system call numbers between releases and supports only calls through `libSystem.dylib`; static binaries are not supported |
-| Windows                    | planned                        | The kernel interface is `kernel32.dll`/`ntdll.dll`, not system calls; the plan is a runtime over `kernel32` with no `msvcrt`/`ucrt`     |
-| FreeBSD, NetBSD            | possible later                 | Stable system calls, like Linux                                                                                                         |
-| OpenBSD                    | no                             | The kernel only accepts system calls made from `libc.so`                                                                                |
+| System            | `--libc=salam`                 | Why                                                                                                                                     |
+| ----------------- | ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------- |
+| Linux x86_64      | yes                            | The system call numbers and their ABI are stable                                                                                        |
+| Linux aarch64     | yes (built, not yet run in CI) | Same                                                                                                                                    |
+| Linux riscv64     | yes (built, not yet run in CI) | Same; it shares the generic system call table with aarch64                                                                              |
+| Linux i686, armhf | planned                        | 32-bit `time_t` and `off_t`, time64 system calls and every struct layout in `std/libc` differ from the 64-bit targets                   |
+| Android           | no                             | Bionic is part of the platform; apps must use it                                                                                        |
+| macOS, iOS        | no, by design                  | Apple changes system call numbers between releases and supports only calls through `libSystem.dylib`; static binaries are not supported |
+| Windows           | planned                        | The kernel interface is `kernel32.dll`/`ntdll.dll`, not system calls; the plan is a runtime over `kernel32` with no `msvcrt`/`ucrt`     |
+| FreeBSD, NetBSD   | possible later                 | Stable system calls, like Linux                                                                                                         |
+| OpenBSD           | no                             | The kernel only accepts system calls made from `libc.so`                                                                                |
 
 On macOS and Windows a program always reaches the kernel through the
 system's own library; `--libc=salam` stops with an error that says so.
@@ -108,12 +109,12 @@ the program:
 | `__salam_init_bounds` | Reads the linker's `.init_array` and `.fini_array` bounds                  |
 | `__salam_fsqrt`       | The hardware square root (`sqrtsd`, `fsqrt`)                               |
 | `__salam_clone`       | `clone` for a new thread: the child pops its entry point off the new stack |
-| `__salam_tp`          | Reads the thread pointer (`%fs:0`, `tpidr_el0`)                            |
+| `__salam_tp`          | Reads the thread pointer (`%fs:0`, `tpidr_el0`, `tp`)                      |
 | `__salam_set_tp`      | Sets the thread pointer of the main thread                                 |
 | `environ`             | An 8-byte common symbol: the C `environ` variable, shared with the program |
 
-The object is generated by `compiler/driver/driver_libc.salam` (x86_64 and
-aarch64 today) and linked with the built-in linker, statically, with no crt
+The object is generated by `compiler/driver/driver_libc.salam` (x86_64,
+aarch64 and riscv64 today) and linked with the built-in linker, statically, with no crt
 files and no archives. The LLVM backend writes an object first and then uses
 the same link.
 
@@ -150,7 +151,14 @@ point numbers exactly like the default build.
 The `printf` family reads its variadic arguments the way the System V x86_64
 and AAPCS64 calling conventions pass them: integers and pointers in the
 integer registers and then on the stack, `double`s in the vector registers.
-Up to 16 integer and 8 floating-point arguments are supported.
+Up to 16 integer and 8 floating-point arguments are supported. The RISC-V
+psABI passes a variadic `double` in the next integer register instead, so on
+riscv64 the conversions take every argument, `double`s included, from one
+list of up to 16.
+
+On riscv64 the kernel has no `SA_RESTORER`: its `sigaction` has no restorer
+field, and a handler returns through the vDSO, so `std/libc` passes the
+three-field layout there.
 
 ## Math
 
@@ -185,7 +193,7 @@ call in 400.
 ## Threads
 
 Every thread owns an 8 KiB block, and the thread pointer (`%fs` on x86_64,
-`tpidr_el0` on aarch64) points at it. The block holds the thread's `errno`,
+`tpidr_el0` on aarch64, `tp` on riscv64) points at it. The block holds the thread's `errno`,
 its kernel thread id, its start function and result, and the scratch space
 the libc uses for system call arguments, so none of that is shared. Byte
 offset 0x28 stays free for a stack protector canary. Compiled Salam code

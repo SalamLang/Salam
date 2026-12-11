@@ -64,11 +64,14 @@ func libc_mode(opt &: Dr): str:
     ret mode
 end
 
-func libc_host_triple(): str:
-    if SALAM_OS_LINUX:
+if SALAM_OS_LINUX:
+    func libc_host_triple(): str:
         ret glibc_host_arch() + (musl_host() ? "-linux-musl" : "-linux-gnu")
     end
-    ret non_linux_host_triple()
+else:
+    func libc_host_triple(): str:
+        ret non_linux_host_triple()
+    end
 end
 
 func libc_retarget(opt &: Dr, suffix: str, why &: str): bool:
@@ -355,14 +358,14 @@ func libc_stub_elf(s &: LibcStub, machine: int): Vector<u8>:
         libc_put(rela, (sym << 32) | (s.r_type.Get(r) as i64), 8)
         libc_put(rela, s.r_add.Get(r) as i64, 8)
     end
-    mut shs := Vector {} as Vector<u8>
-    shs.Push(0 as u8)
-    n_text := libc_strtab_add(shs, ".text")
-    n_rela := libc_strtab_add(shs, ".rela.text")
-    n_sym := libc_strtab_add(shs, ".symtab")
-    n_str := libc_strtab_add(shs, ".strtab")
-    n_shs := libc_strtab_add(shs, ".shstrtab")
-    n_note := libc_strtab_add(shs, ".note.GNU-stack")
+    mut secnames := Vector {} as Vector<u8>
+    secnames.Push(0 as u8)
+    n_text := libc_strtab_add(secnames, ".text")
+    n_rela := libc_strtab_add(secnames, ".rela.text")
+    n_sym := libc_strtab_add(secnames, ".symtab")
+    n_str := libc_strtab_add(secnames, ".strtab")
+    n_names := libc_strtab_add(secnames, ".shstrtab")
+    n_note := libc_strtab_add(secnames, ".note.GNU-stack")
     mut b := Vector {} as Vector<u8>
     repeat 64:
         b.Push(0 as u8)
@@ -384,8 +387,8 @@ func libc_stub_elf(s &: LibcStub, machine: int): Vector<u8>:
     each x in strtab:
         b.Push(x)
     end
-    shs_off := b.Len()
-    each x in shs:
+    names_off := b.Len()
+    each x in secnames:
         b.Push(x)
     end
     libc_pad(b, 8)
@@ -395,8 +398,8 @@ func libc_stub_elf(s &: LibcStub, machine: int): Vector<u8>:
     libc_shdr(b, n_rela, 4, 0x40, rela_off, rela.Len(), 3, 1, 8, 24)
     libc_shdr(b, n_sym, 2, 0, sym_off, syms.Len(), 4, 2, 8, 24)
     libc_shdr(b, n_str, 3, 0, str_off, strtab.Len(), 0, 0, 1, 0)
-    libc_shdr(b, n_shs, 3, 0, shs_off, shs.Len(), 0, 0, 1, 0)
-    libc_shdr(b, n_note, 1, 0, shs_off, 0, 0, 0, 1, 0)
+    libc_shdr(b, n_names, 3, 0, names_off, secnames.Len(), 0, 0, 1, 0)
+    libc_shdr(b, n_note, 1, 0, names_off, 0, 0, 0, 1, 0)
     mut h := Vector {} as Vector<u8>
     libc_code8(
         h, [0x7F, 0x45, 0x4C, 0x46, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]
@@ -421,7 +424,7 @@ func libc_stub_elf(s &: LibcStub, machine: int): Vector<u8>:
     strtab.Free()
     syms.Free()
     rela.Free()
-    shs.Free()
+    secnames.Free()
     ret b
 end
 
@@ -441,11 +444,9 @@ func libc_stub_object(triple: str, path: str): bool:
     ret ok
 end
 
-func native_link_salam_libc(lgr: lg.Logger, obj: str, exe: str, o: lv.Options, triple: str): int:
-    mut why := ""
-    if not libc_salam_target(triple, why):
-        lg.Log(lgr, lg.PH_DRIVER, lg.LOG_ERROR, why)
-        ret 1
+func libc_links_ok(lgr: lg.Logger, o: lv.Options): bool:
+    if not str.Equals(o.libc, "salam"):
+        ret true
     end
     each spec0 in o.link_libs:
         spec := lib_spec(spec0)
@@ -459,8 +460,20 @@ func native_link_salam_libc(lgr: lg.Logger, obj: str, exe: str, o: lv.Options, t
                 "--libc=salam cannot link the system library '" + spec0 +
                     "'; use --libc=system for programs that link C libraries"
             )
-            ret 1
+            ret false
         end
+    end
+    ret true
+end
+
+func native_link_salam_libc(lgr: lg.Logger, obj: str, exe: str, o: lv.Options, triple: str): int:
+    mut why := ""
+    if not libc_salam_target(triple, why):
+        lg.Log(lgr, lg.PH_DRIVER, lg.LOG_ERROR, why)
+        ret 1
+    end
+    if not libc_links_ok(lgr, o):
+        ret 1
     end
     g_libc_tmp_seq++
     stub := os.TempDir() + "/salam-libc-" + driver_pid() + "-" + time.NowMicros() + "-" +

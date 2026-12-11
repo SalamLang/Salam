@@ -520,6 +520,57 @@ build proc.salam --libc=salam -o proc_own
 echo "rc=$?"
 cat proc.out
 
+echo "== file status, locks, locale and dlopen"
+cat >more.salam <<'EOS'
+import mem
+import os
+
+extern:
+    func statx(dirfd: int, path: void*, flags: int, mask: u32, buf: void*): int
+    func flock(fd: int, op: int): int
+    func open(path: void*, flags: int, mode: int): int
+    func write(fd: int, buf: void*, n: u64): i64
+    func close(fd: int): int
+    func sigpending(set: void*): int
+    func sigprocmask(how: int, set: void*, old: void*): int
+    func raise(sig: int): int
+    func setlocale(category: int, locale: void*): void*
+    func dlopen(path: void*, flags: int): void*
+    func dlerror(): void*
+end
+
+func main:
+    fd := open("more.txt" as void*, 0x241, 420)
+    write(fd, "abcdefg" as void*, 7 as u64)
+    println "flock", flock(fd, 2), flock(fd, 8)
+    close(fd)
+    sx := mem.AllocateZeroed(256 as u64)
+    println "statx", statx(-100, "more.txt" as void*, 0, 0x7FF as u32, sx)
+    w := sx as u32*
+    q := sx as i64*
+    println "size", q[5], "mode", w[7] & 0xF000
+    println "missing", statx(-100, "no-such-file" as void*, 0, 0x7FF as u32, sx)
+    set := mem.AllocateZeroed(128 as u64)
+    s := set as i64*
+    s[0] = 1 << 9
+    sigprocmask(0, set, null)
+    raise(10)
+    pend := mem.AllocateZeroed(128 as u64)
+    p := pend as i64*
+    println "pending", sigpending(pend), (p[0] >> 9) & 1
+    println "locale", setlocale(6, "" as void*) as str, setlocale(6, "C" as void*) as str, setlocale(6, "xx_YY" as void*) == null
+    h := dlopen("libm.so.6" as void*, 2)
+    println "dlopen", h == null
+    e := dlerror()
+    println "dlerror", e != null, dlerror() == null
+    _ := os.Args()
+end
+EOS
+build more.salam --libc=salam -o more_own
+./more_own >more.out
+echo "rc=$?"
+cat more.out
+
 echo "== --libc=salam refuses system libraries"
 cat >lib.salam <<'EOS'
 link dynamic "z"

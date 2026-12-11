@@ -140,6 +140,7 @@ constructors, calls `main` and passes its result to `exit`, which runs the
 | `spawn.salam`  | `posix_spawn`, `posix_spawnp`, their file actions and attributes, `popen`, `pclose`                                  |
 | `term.salam`   | `termios` (`tcgetattr`, `tcsetattr`, `cfmakeraw`, speeds), pseudo-terminals, `openpty`, `forkpty`, `login_tty`       |
 | `user.salam`   | `getpwuid`, `getpwnam` and their `_r` forms from `/etc/passwd`, `getrlimit`/`setrlimit`/`prlimit`, `truncate`        |
+| `dl.salam`     | `dlopen`, `dlsym`, `dlclose` that fail with a `dlerror` message, and `setlocale` for the C locale                    |
 
 `strtod` and the `%e`/`%f`/`%g` conversions reuse the exact decimal
 conversion in `std/conv/numfmt`, so `--libc=salam` prints and parses floating
@@ -294,7 +295,11 @@ Pseudo-terminals come from `/dev/ptmx`.
 
 - No `pthread_key_*` or `pthread_once` yet; the standard library does not
   use them.
-- No `dlopen` yet.
+- A static program cannot load shared libraries: `dlopen` and `dlsym` return
+  null and `dlerror` says why, so `os.dl` reports `Supported()` as false.
+  `link "dl"`, `link "rt"` and `link "util"` are accepted, since glibc 2.34
+  moved those libraries into libc and `std/libc` has their functions.
+- Only the C locale: `setlocale` accepts `""`, `C`, `POSIX` and `C.UTF-8`.
 - Users come from `/etc/passwd` only; there are no group lookups yet.
 - No `strftime`; the standard library formats dates itself.
 - No `/etc/nsswitch.conf`: hosts are looked up in `/etc/hosts` and DNS only,

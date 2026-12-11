@@ -134,6 +134,8 @@ constructors, calls `main` and passes its result to `exit`, which runs the
 | `math.salam`   | `libm`: `exp`, `log`, `pow`, trigonometric and hyperbolic functions, rounding, `fmod`, `hypot`, `cbrt`               |
 | `thread.salam` | `pthread_*` threads, mutexes and condition variables over `clone` and `futex`, signal sets, `sigwait`, `sigprocmask` |
 | `int128.salam` | `__divti3`, `__udivti3`, `__modti3`, `__umodti3`: the 128-bit division the LLVM backend calls                        |
+| `net.salam`    | Sockets, `epoll`, `inotify`, `getaddrinfo` with a DNS resolver, `gethostbyname`, `inet_pton`/`inet_ntop`, byte order |
+| `time.salam`   | `localtime`, `mktime`, `gmtime`, `timegm`, `tzset`: time zones from TZif files and POSIX `TZ` strings                |
 
 `strtod` and the `%e`/`%f`/`%g` conversions reuse the exact decimal
 conversion in `std/conv/numfmt`, so `--libc=salam` prints and parses floating
@@ -201,11 +203,70 @@ second thread has been started, so single-threaded programs pay a load and
 a branch. `fork` holds the allocator lock across the `clone` and clears
 every lock in the child.
 
+## Names and addresses
+
+`getaddrinfo` answers in the order glibc does: numeric addresses first, then
+`/etc/hosts` (case-insensitive, aliases included), then DNS. DNS reads
+`/etc/resolv.conf` (`nameserver`, `search`/`domain`, `options ndots`,
+`timeout`, `attempts`), asks each server over UDP from a connected socket
+with a random query id, and retries over TCP when the answer is truncated.
+Names with fewer dots than `ndots` try the search domains first. An
+`AF_UNSPEC` lookup asks for `A` and then `AAAA` records.
+
+When both families come back, the results are sorted by two of the RFC 6724
+rules, not the whole algorithm: addresses this host cannot route to (checked
+with a UDP `connect`, which sends nothing) go last, then higher precedence
+first, so `::1` comes before `127.0.0.1` and IPv6 comes first only where it
+works. Each reply must repeat the query's id and question before its records
+are used, and each server gets one deadline for its answer. Service names
+come from `/etc/services`. `gethostbyname` and `inet_ntoa` return per-thread
+buffers.
+
+Scoped IPv6 literals keep their zone (`fe80::1%2` or `fe80::1%eth0`) in
+`sin6_scope_id`. The socket types follow glibc's table: `ai_protocol` alone
+picks the matching type, and an impossible pair such as `SOCK_STREAM` with
+UDP is `EAI_SOCKTYPE`. A numeric service above 65535 is `EAI_SERVICE`, as in
+musl (glibc wraps it).
+
+Against glibc on this machine the results are identical for `localhost`,
+literals, `/etc/hosts` names, service names, the error codes and real DNS
+names (same addresses in the same order), except that glibc lists
+`127.0.0.1` twice for an `AF_INET` lookup of `localhost`.
+
+## Time zones
+
+The zone comes from `TZ` the way glibc reads it: unset means
+`/etc/localtime`, empty means UTC, `:name` or a zone name loads
+`/usr/share/zoneinfo/name`, and anything else is a POSIX string such as
+`EST5EDT,M3.2.0,M11.1.0` or `<+0330>-3:30`. TZif files are read in their
+64-bit form, and the POSIX rule in their footer covers times after the last
+transition. The parsed zone is kept until `TZ` changes.
+
+`localtime` and `mktime` print the same fields, offsets and zone names as
+glibc for 653 times between 1900 and 2100 in 23 zones, including Lord Howe's
+half-hour DST, Dublin's negative DST, Chatham, Kathmandu and southern
+hemisphere POSIX rules (which, like glibc, count as DST all year before
+1970).
+
+`mktime` follows glibc for times that occur twice or not at all: it starts
+from the offset of its previous result, a time in a spring-forward gap
+becomes the one whose `tm_isdst` differs from the requested value (or the
+DST one for `-1`), and a requested `tm_isdst` that does not match is
+honoured with the offset of the nearest time that does, or one hour when
+the zone has none. That gives the same answers as glibc for 22,320 calls
+per zone, in 20 zones, around every transition hour of four years. TZif
+files with type or name indices out of range are rejected, and a file that
+could not be read because of a temporary error (no memory, too many open
+files) is tried again on the next call.
+
 ## Limits today
 
 - No `pthread_key_*` or `pthread_once` yet; the standard library does not
   use them.
-- No sockets, `dlopen`, `getaddrinfo`, `popen` or `posix_spawn` yet.
+- No `dlopen`, `popen`, `posix_spawn`, pseudo-terminals or `termios` yet.
+- No `strftime`; the standard library formats dates itself.
+- No `/etc/nsswitch.conf`: hosts are looked up in `/etc/hosts` and DNS only,
+  and there is no `getnameinfo` yet.
 - `link` libraries cannot be used: a C library is built against a C library.
 - When a program uses a C function `std/libc` does not define, the link fails
   and the error names the function; build that program with `--libc=system`.

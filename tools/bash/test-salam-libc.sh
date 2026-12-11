@@ -200,6 +200,146 @@ build threads.salam --libc=salam -O2 -o threads_opt
 ./threads_opt
 echo "rc=$?"
 
+echo "== sockets, names and time"
+cat >net.salam <<'EOS'
+import mem
+import os
+
+extern:
+    func socket(domain: int, kind: int, proto: int): int
+    func socketpair(domain: int, kind: int, proto: int, fds: void*): int
+    func bind(fd: int, addr: void*, len: u32): int
+    func listen(fd: int, backlog: int): int
+    func accept(fd: int, addr: void*, len: void*): int
+    func connect(fd: int, addr: void*, len: u32): int
+    func getsockname(fd: int, addr: void*, len: void*): int
+    func send(fd: int, buf: void*, n: u64, flags: int): i64
+    func recv(fd: int, buf: void*, n: u64, flags: int): i64
+    func close(fd: int): int
+    func epoll_create1(flags: int): int
+    func epoll_ctl(epfd: int, op: int, fd: int, ev: void*): int
+    func epoll_wait(epfd: int, evs: void*, max: int, timeout: int): int
+    func getaddrinfo(node: void*, service: void*, hints: void*, res: void*): int
+    func freeaddrinfo(res: void*)
+    func inet_ntop(af: int, src: void*, dst: void*, size: u32): void*
+    func localtime(t: void*): void*
+    func mktime(tm: void*): i64
+    func setenv(name: void*, value: void*, overwrite: int): int
+end
+
+mut server_addr := null as void*
+
+func client(arg: void*):
+    _ := arg
+    fd := socket(2, 1, 0)
+    if connect(fd, server_addr, 16 as u32) != 0:
+        println "connect failed"
+        ret
+    end
+    send(fd, "ping" as void*, 4 as u64, 16384)
+    buf := mem.AllocateZeroed(16 as u64)
+    n := recv(fd, buf, 15 as u64, 0)
+    println "client got", n, buf as str
+    close(fd)
+end
+
+func lookup(node: str, service: str, family: int):
+    hints := mem.AllocateZeroed(48 as u64)
+    h := hints as int*
+    h[1] = family
+    h[2] = 1
+    slot := mem.AllocateZeroed(8 as u64)
+    rc := getaddrinfo(node as void*, service as void*, hints, slot)
+    print node, rc
+    if rc == 0:
+        sp := slot as i64*
+        mut cur := sp[0]
+        txt := mem.AllocateZeroed(64 as u64)
+        until cur != 0:
+            ai := cur as int*
+            ap := cur as i64*
+            sa := ap[3] as u8*
+            off := ai[1] == 2 ? 4 : 8
+            inet_ntop(ai[1], (ap[3] + off as i64) as void*, txt, 64 as u32)
+            print " " + (txt as str), ((sa[2] as int) << 8) | (sa[3] as int)
+            cur = ap[5]
+        end
+        freeaddrinfo(sp[0] as void*)
+    end
+    println ""
+end
+
+func clock(zone: str, epoch: i64):
+    setenv("TZ" as void*, zone as void*, 1)
+    tp := mem.AllocateZeroed(8 as u64)
+    tq := tp as i64*
+    tq[0] = epoch
+    tm := localtime(tp)
+    p := tm as int*
+    zp := tm as i64*
+    buf := mem.AllocateZeroed(64 as u64)
+    b := buf as int*
+    repeat 6 in i:
+        b[i] = p[i]
+    end
+    b[8] = -1
+    println zone, p[5] + 1900, p[4] + 1, p[3], p[2], p[1], p[8], zp[5], (zp[6] as void*) as str, mktime(buf) == epoch
+end
+
+func main:
+    fd := socket(2, 1, 0)
+    sa := mem.AllocateZeroed(16 as u64)
+    sb := sa as u8*
+    sb[0] = 2
+    sb[4] = 127
+    sb[7] = 1
+    lenp := mem.AllocateZeroed(8 as u64)
+    lp := lenp as u32*
+    lp[0] = 16 as u32
+    println "bind", bind(fd, sa, 16 as u32), listen(fd, 4), getsockname(fd, sa, lenp)
+    server_addr = sa
+    t := spawn(client, null)
+    c := accept(fd, null, null)
+    buf := mem.AllocateZeroed(16 as u64)
+    n := recv(c, buf, 15 as u64, 0)
+    println "server got", n, buf as str
+    send(c, "pong" as void*, 4 as u64, 16384)
+    join(t)
+    close(c)
+    close(fd)
+    fds := mem.AllocateZeroed(8 as u64)
+    fp := fds as int*
+    println "pair", socketpair(1, 2, 0, fds)
+    ep := epoll_create1(0)
+    ev := mem.AllocateZeroed(16 as u64)
+    ei := ev as u32*
+    ei[0] = 1 as u32
+    epoll_ctl(ep, 1, fp[1], ev)
+    out := mem.AllocateZeroed(64 as u64)
+    println "ready before", epoll_wait(ep, out, 4, 0)
+    send(fp[0], "dgram" as void*, 5 as u64, 0)
+    println "ready after", epoll_wait(ep, out, 4, 1000)
+    got := mem.AllocateZeroed(16 as u64)
+    println "pair got", recv(fp[1], got, 15 as u64, 0), got as str
+    lookup("localhost", "8080", 2)
+    lookup("127.0.0.1", "http", 2)
+    lookup("::1", "443", 10)
+    clock("UTC0", 1767225600 as i64)
+    clock("EST5EDT,M3.2.0,M11.1.0", 1741503600 as i64)
+    clock("<+0330>-3:30", 0 as i64)
+    _ := os.Args()
+end
+EOS
+build net.salam --libc=salam -o net_own
+./net_own >net.out
+echo "rc=$?"
+cat net.out
+build net.salam --libc=salam -O2 -o net_opt
+./net_opt >net_opt.out
+rc=$?
+cmp -s net.out net_opt.out || echo "the -O2 build prints something else"
+echo "rc=$rc"
+
 echo "== --libc=salam refuses system libraries"
 cat >lib.salam <<'EOS'
 link dynamic "z"

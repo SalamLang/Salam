@@ -648,6 +648,66 @@ EOS
 build keys.salam --libc=salam -o keys_own
 ./keys_own
 
+echo "== strftime and getnameinfo"
+cat >names.salam <<'EOS'
+import mem
+
+extern:
+    func strftime(s: void*, max: u64, fmt: void*, tm: void*): u64
+    func gmtime_r(t: i64*, tm: void*): void*
+    func asctime_r(tm: void*, buf: void*): void*
+    func getnameinfo(sa: void*, salen: u32, host: void*, hostlen: u32, serv: void*, servlen: u32, flags: int): int
+    func inet_pton(af: int, src: void*, dst: void*): int
+    func gethostname(name: void*, len: u64): int
+end
+
+func show(f: str, tm: void*, out: void*):
+    n := strftime(out, 128 as u64, f as void*, tm)
+    println n, out as str
+end
+
+func main:
+    t := mem.AllocateZeroed(8 as u64) as i64*
+    t[0] = 1700000000
+    tm := mem.AllocateZeroed(64 as u64)
+    gmtime_r(t, tm)
+    out := mem.AllocateZeroed(128 as u64)
+    show("%c|%F %T %Z %z|%s", tm, out)
+    show("%j %U %W %V %G %g %u %w %a %A %b %B %p %I %l %k", tm, out)
+    show("%10A|%-5d|%_5H|%^b|%#Z|%05s|%Ex %OS %Eu|%q|%", tm, out)
+    println "short", strftime(out, 5 as u64, "%Y-%m" as void*, tm), strftime(out, 8 as u64, "%Y-%m" as void*, tm)
+    println "asctime", asctime_r(tm, out) as str
+    sa := mem.AllocateZeroed(28 as u64) as u8*
+    sa[0] = 2
+    sa[2] = 0x30
+    sa[3] = 0x39
+    inet_pton(2, "127.0.0.1" as void*, (sa as i64 + 4) as void*)
+    host := mem.AllocateZeroed(256 as u64)
+    serv := mem.AllocateZeroed(64 as u64)
+    println "numeric", getnameinfo(sa as void*, 16 as u32, host, 256 as u32, serv, 64 as u32, 3), host as str, serv as str
+    println "named", getnameinfo(sa as void*, 16 as u32, host, 256 as u32, null, 0 as u32, 0), host as str
+    println "serv short", getnameinfo(sa as void*, 16 as u32, null, 0 as u32, serv, 3 as u32, 2), serv as str
+    println "family", getnameinfo(sa as void*, 8 as u32, host, 256 as u32, serv, 64 as u32, 0)
+    sa[0] = 10
+    sa[2] = 0
+    sa[3] = 80
+    memset_zero(sa)
+    inet_pton(10, "fe80::1" as void*, (sa as i64 + 8) as void*)
+    scope := (sa as i64 + 24) as u32*
+    scope[0] = 4000000000 as u32
+    println "scoped", getnameinfo(sa as void*, 28 as u32, host, 256 as u32, serv, 64 as u32, 3), host as str, serv as str
+    println "hostname", gethostname(host, 256 as u64)
+end
+
+func memset_zero(sa: u8*):
+    repeat 16 in i:
+        sa[8 + i] = 0
+    end
+end
+EOS
+build names.salam --libc=salam -o names_own
+TZ=UTC ./names_own
+
 echo "== --libc=salam refuses system libraries"
 cat >lib.salam <<'EOS'
 link dynamic "z"

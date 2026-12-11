@@ -708,6 +708,75 @@ EOS
 build names.salam --libc=salam -o names_own
 TZ=UTC ./names_own
 
+echo "== strtod reads like the system libc"
+cat >sd.salam <<'EOS'
+import str
+
+extern:
+    func strtod(s: str, endp: void*): f64
+    func __errno_location(): i32*
+end
+
+func exact_tiny(): str:
+    mut ds := Vector {} as Vector<int>
+    defer ds.Free()
+    ds.Push(1)
+    repeat 1074:
+        mut carry := 0
+        repeat ds.Len() in k:
+            v := ds[k] * 5 + carry
+            ds[k] = v % 10
+            carry = v / 10
+        end
+        if carry > 0:
+            ds.Push(carry)
+        end
+    end
+    mut s := ""
+    mut k := ds.Len() - 1
+    until k >= 0:
+        s += str.FromInt(ds[k])
+        k--
+    end
+    ret s + "e-1074"
+end
+
+func check(x: str):
+    ep := __errno_location()
+    slot := [0 as u64]
+    sp := slot as u64*
+    ep[0] = 99
+    v := strtod(x, sp as void*)
+    er := ep[0]
+    vb := [v]
+    bp := vb as u64*
+    println x.Len() > 40 ? "exact 2^-1074" : x, bp[0], (sp[0] - ((x as void*) as u64)) as i64, er
+end
+
+func main:
+    xs := [
+        "0x10", "-0x1.8p1", "0X1P3", "0x", "0x.p1", "0x1p-1074", "0x1.8p-1075", "0x1p1024",
+        "0x1.fffffffffffff8p1023", "0x123456789abcdef0123p0", "1_000", "1e5_0", "5.", ".5e-1",
+        "nan(12)", "nan(abc_1)", "nan(", "-inf", "infinityx", " 2.5", "1e400", "abc", "1e-400",
+        "0x1.8p-1074", "0x0.fffffffffffff8p-1022", "1e-310", "0.0", "4.9406564584124654e-324",
+        "2.4703282292062328e-324", "1.5_0"
+    ]
+    each x in xs:
+        check(x)
+    end
+    check(exact_tiny())
+end
+EOS
+build sd.salam --libc=system -o sd_sys
+build sd.salam --libc=salam -o sd_own
+./sd_sys >sd_sys.out
+./sd_own >sd_own.out
+if cmp -s sd_sys.out sd_own.out; then
+    echo "strtod: same as the system libc"
+else
+    diff sd_sys.out sd_own.out
+fi
+
 echo "== cross builds need no sysroot"
 for t in aarch64-linux-gnu riscv64-linux-gnu; do
     build app.salam --libc=salam --target=$t -o app_$t

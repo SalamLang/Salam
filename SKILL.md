@@ -2936,7 +2936,29 @@ functions and the top-level form does not import components. Without a
 `components/` folder nothing is imported by name. A `pub component` name used
 outside that rule is the unknown element error E111 with a hint to move it to
 `components/`. Two `pub` components with one name across `components/`,
-`main.salam` and `pages/` are E291.
+`main.salam` and `pages/` are E291. `server/` and `stores/` are read the same way (no `include`): their
+declarations join the entry program, so server funcs, structs, globals and
+`pub` funcs are used by name, and a func without `pub` stays private to its
+file; a component or `page:` there is E307. Write every page project in this
+one shape, whatever `web` says in `salam.toml` (`static`, `spa` or `ssr`, the
+only difference between the three): `main.salam` holds the `page:` frame
+around `Outlet`, routes go in `pages/`, one `pub component` per file named
+after it in `components/`, server funcs in `server/`, shared state and the
+funcs that change it in `stores/`. Warnings point at code in the wrong place:
+W307 server func outside `server/`, W308 component in `main.salam`, W309 file
+in `components/` not named after its one pub component, W310 helper component
+in a route file, W311 mutable global in a page or component file. Router
+settings live in `salam.toml` `[web]`: `router = "history"|"hash"`, `base`,
+`server` (a different `mode` in `page:` is E264; `hash` with `ssr` is E310).
+`salam new page|component|server|store NAME` writes a starter file.
+A component reads server data with `data := load(Forecast(city))` (Persian
+`بارگذاری`), never a bare call, which is W319: `data` is a `load.State<T>` with
+`loading`, `ready`, `error` and `value` (Persian `در جریان`, `آماده`, `خطا`,
+`مقدار`). The browser fetches without blocking and re-renders when the answer
+arrives; ssr sends the answer in the page. The argument must be one direct
+call of a server func (E308) that returns a value and does not throw (E309).
+Handlers still call server funcs directly to change data, and every `load`
+fetches again after that.
 
 ```
 main.salam

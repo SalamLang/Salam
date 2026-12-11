@@ -184,7 +184,7 @@ $cerrs"
         case "$name" in
         cli) flags="--type=cli --platforms=all" ;;
         http) flags="--type=http --platforms=linux,macos,windows" ;;
-        page) flags="--type=dsl --platforms=web,linux --web=page --design=shadcn" ;;
+        static) flags="--type=dsl --platforms=web,linux --web=static --design=shadcn" ;;
         spa) flags="--type=dsl --platforms=web,android --web=spa --design=shadcn" ;;
         ssr) flags="--type=dsl --platforms=web --web=ssr --design=none" ;;
         *) flags="" ;;
@@ -233,6 +233,21 @@ $cerrs"
         http)
             (cd "$proj" && "$SALAM_ABS" check main.salam --no-color) >>"$buildlog" 2>&1
             ok=$?
+            ;;
+        modes)
+            ok=0
+            for m in static spa ssr; do
+                (cd "$jobdir" && "$SALAM_ABS" init "m_$m" --type=dsl --platforms=web --web="$m" --name=demo --lang="$lang" --no-color) >>"$buildlog" 2>&1 </dev/null || ok=1
+            done
+            for m in spa ssr; do
+                diff -r -x salam.toml -x README.md -x server -x hello.salam "$jobdir/m_static" "$jobdir/m_$m" >>"$buildlog" 2>&1 || ok=1
+            done
+            for m in spa static; do
+                sed "s/^web = .*/web = \"$m\"/" "$jobdir/m_spa/salam.toml" >"$jobdir/m_spa/salam.toml.new" && mv "$jobdir/m_spa/salam.toml.new" "$jobdir/m_spa/salam.toml"
+                [ "$ok" = 0 ] && (cd "$jobdir/m_spa" && "$SALAM_ABS" build --platform=web --no-color --log-level=error) >>"$buildlog" 2>&1 || ok=1
+                [ -f "$jobdir/m_spa/index.html" ] || ok=1
+                rm -f "$jobdir/m_spa/index.html"
+            done
             ;;
         ssr)
             if [ "$HOST_OS" = linux ]; then
@@ -655,6 +670,12 @@ EOF_LNOTS
             elif [ -e "$html" ]; then
                 lfail="page build wrote output despite $lcode"
             fi
+            rm -f "$html"
+            ;;
+        W*)
+            html="$WORK/page_warn_${jobid}_$$.html"
+            # shellcheck disable=SC2086
+            extra_out=$("$SALAM_ABS" build "$f" --platform=web --inline --no-minify --output="$html" --no-color --log-level=warn --lang="$lang" $ptflags 2>&1)
             rm -f "$html"
             ;;
         esac
@@ -1103,6 +1124,7 @@ fi
 if want tools; then
     add_job script "tools/en/migrate-style" "tools/bash/test-migrate-style.sh" "en" "tests/en/tools/migrate.out"
     add_job script "tools/en/include-package" "tools/bash/test-include-package.sh" "en" "tests/en/tools/include_package.out"
+    add_job script "tools/en/project-web" "tools/bash/test-project-web.sh" "en" "tests/en/tools/project_web.out"
     add_job script "tools/en/generate-authors" "tools/bash/test-generate-authors.sh" "en" "tests/en/tools/generate_authors.out"
     add_job script "tools/en/js-std-lints" "tools/bash/test-js-std-lints.sh" "en" "tests/en/tools/js_std_lints.out"
     add_job script "tools/en/source-bytes" "tools/bash/test-source-bytes.sh" "en" "tests/en/tools/source_bytes.out"

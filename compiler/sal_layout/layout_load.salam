@@ -1,0 +1,253 @@
+package layout
+
+import str
+
+include co "../sal_core.salam"
+include lg "../logger.salam"
+include i18 "../i18n.salam"
+include at "../ast.salam"
+
+mut g_lo_load_used := false
+
+mut g_lo_load_fa := false
+
+mut g_lo_load_ty := HashMap {} as HashMap<int, int>
+
+func lo_load_word(name: str): bool:
+    ret str.Equals(name, "load") or str.Equals(name, "بارگذاری")
+end
+
+func lo_load_ref(member: str): str:
+    if not g_lo_load_fa:
+        ret "load." + member
+    end
+    mut fa := "وضعیت"
+    if str.Equals(member, "Of"):
+        fa = "بساز"
+    else str.Equals(member, "Begin"):
+        fa = "آغاز"
+    else str.Equals(member, "Next"):
+        fa = "بعدی"
+    end
+    ret "بارگذاری." + fa
+end
+
+func lo_load_server(a &: at.Ast, prog: int, name: str): int:
+    repeat at.ChildCount(a, prog) in i:
+        did := at.Child(a, prog, i)
+        d := at.Get(a, did)
+        if d.kind == at.AST_FUNC_DEF and d.is_server and str.Equals(d.name, name):
+            ret did
+        end
+    end
+    ret 0
+end
+
+func lo_load_shadowed(a &: at.Ast, prog: int): bool:
+    repeat at.ChildCount(a, prog) in i:
+        d := at.Get(a, at.Child(a, prog, i))
+        if d.kind == at.AST_FUNC_DEF and lo_load_word(d.name):
+            ret true
+        end
+    end
+    ret false
+end
+
+func lo_load_file(d: at.Node): str:
+    ret d.src_file.Len() > 0 ? d.src_file : g_lo_root_file
+end
+
+func lo_load_fail(ex &: LoExpand, v: at.Node, help: str, msg: str):
+    lo_proj_note(
+        ex.log, lg.LOG_ERROR, lo_load_file(v), v.begin_line as int, v.begin_col as int, help, msg
+    )
+    ex.errors++
+end
+
+func lo_load_node(a &: at.Ast, kind: int, name: str, at_node: at.Node): int:
+    id := at.NewNode(a, kind)
+    at.SetName(a, id, name)
+    mut n := at.Get(a, id)
+    n.begin_line = at_node.begin_line
+    n.begin_col = at_node.begin_col
+    n.end_line = at_node.end_line
+    n.end_col = at_node.end_col
+    n.src_file = at_node.src_file
+    n.synthetic = true
+    at.Put(a, id, n)
+    ret id
+end
+
+func lo_load_decl(ex &: LoExpand, a &: at.Ast, prog: int, did: int):
+    d := at.Get(a, did)
+    if d.a == 0 or at.KindOf(a, d.a) != at.AST_CALL:
+        ret
+    end
+    v := at.Get(a, d.a)
+    if v.a == 0 or at.KindOf(a, v.a) != at.AST_IDENTIFIER:
+        ret
+    end
+    callee := at.Get(a, v.a).name
+    if not lo_load_word(callee):
+        ret
+    end
+    help := i18.Tr("load takes one server func call, for example data := load(Forecast(city))")
+    if v.list.Len() != 1 or at.KindOf(a, v.list.Get(0)) != at.AST_CALL:
+        lo_load_fail(ex, v, help, i18.Tr("E308: load() needs a server func call as its argument"))
+        ret
+    end
+    inner := at.Get(a, v.list.Get(0))
+    mut fid := 0
+    if inner.a != 0 and at.KindOf(a, inner.a) == at.AST_IDENTIFIER:
+        fid = lo_load_server(a, prog, at.Get(a, inner.a).name)
+    end
+    if fid == 0:
+        lo_load_fail(ex, v, help, i18.Tr("E308: load() needs a server func call as its argument"))
+        ret
+    end
+    fn := at.Get(a, fid)
+    if fn.is_throws or fn.ty == 0:
+        lo_load_fail(
+            ex,
+            v,
+            i18.Tr("return the error inside the result instead, or call the func from a handler"),
+            co.Format1(
+                i18.Tr("E309: load() needs a server func that returns a value and does not throw; '%s' does not"),
+                co.ArgStr(fn.name)
+            )
+        )
+        ret
+    end
+    if not g_lo_load_used:
+        g_lo_load_fa = not str.Equals(callee, "load")
+    end
+    base := lo_load_node(a, at.AST_IDENTIFIER, g_lo_load_fa ? "بارگذاری" : "load", v)
+    member := lo_load_node(a, at.AST_MEMBER, g_lo_load_fa ? "بساز" : "Of", v)
+    mut mn := at.Get(a, member)
+    mn.a = base
+    at.Put(a, member, mn)
+    mut vn := at.Get(a, d.a)
+    vn.a = member
+    at.Put(a, d.a, vn)
+    g_lo_load_used = true
+end
+
+func lo_load_scan(ex &: LoExpand, a &: at.Ast, prog: int, nid: int):
+    if nid == 0:
+        ret
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_LAMBDA or n.kind == at.AST_LAYOUT_HOOK or n.kind == at.AST_FUNC_DEF:
+        ret
+    end
+    if n.kind == at.AST_CALL and lo_load_inner(a, nid) != 0:
+        ret
+    end
+    if n.kind == at.AST_CALL and n.a != 0 and at.KindOf(a, n.a) == at.AST_IDENTIFIER:
+        callee := at.Get(a, n.a).name
+        if lo_load_server(a, prog, callee) != 0:
+            lo_proj_note(
+                ex.log,
+                lg.LOG_WARN,
+                lo_load_file(n),
+                n.begin_line as int,
+                n.begin_col as int,
+                co.Format1(
+                    i18.Tr("read it with data := load(%s(...)): the view shows loading and errors and never waits"),
+                    co.ArgStr(callee)
+                ),
+                co.Format1(
+                    i18.Tr("W319: '%s' calls the server while the view renders"), co.ArgStr(callee)
+                )
+            )
+        end
+    end
+    lo_load_scan(ex, a, prog, n.a)
+    lo_load_scan(ex, a, prog, n.b)
+    lo_load_scan(ex, a, prog, n.c)
+    lo_load_scan(ex, a, prog, n.d)
+    each k in n.list:
+        lo_load_scan(ex, a, prog, k)
+    end
+end
+
+func lo_load_import(a &: at.Ast, prog: int):
+    repeat at.ChildCount(a, prog) in i:
+        d := at.Get(a, at.Child(a, prog, i))
+        if d.kind == at.AST_IMPORT and (str.Equals(d.name, "web.load") or str.Equals(d.name, "وب.بارگذاری")):
+            ret
+        end
+    end
+    id := at.NewNode(a, at.AST_IMPORT)
+    at.SetName(a, id, g_lo_load_fa ? "وب.بارگذاری" : "web.load")
+    mut pn := at.Get(a, prog)
+    mut merged := Vector {} as Vector<int>
+    merged.Push(id)
+    repeat pn.list.Len() in m:
+        merged.Push(pn.list.Get(m))
+    end
+    mut old := pn.list
+    pn.list = merged
+    at.Put(a, prog, pn)
+    old.Free()
+end
+
+func lo_load_rewrite(ex &: LoExpand, a &: at.Ast, prog: int):
+    g_lo_load_used = false
+    g_lo_load_fa = false
+    g_lo_load_ty.Free()
+    g_lo_load_ty = HashMap {} as HashMap<int, int>
+    if lo_load_shadowed(a, prog):
+        ret
+    end
+    repeat ex.comp_def.Len() in ci:
+        body := at.Get(a, ex.comp_def.Get(ci)).a
+        if body == 0:
+            continue
+        end
+        repeat at.ChildCount(a, body) in i:
+            sid := at.Child(a, body, i)
+            if at.KindOf(a, sid) == at.AST_VAR_DECL:
+                lo_load_decl(ex, a, prog, sid)
+            end
+        end
+        lo_load_scan(ex, a, prog, body)
+    end
+    if g_lo_load_used:
+        lo_load_import(a, prog)
+    end
+end
+
+func lo_load_inner(a &: at.Ast, init: int): int:
+    if init == 0:
+        ret 0
+    end
+    v := at.Get(a, init)
+    if v.kind != at.AST_CALL or v.a == 0 or v.list.Len() != 1:
+        ret 0
+    end
+    callee := at.Get(a, v.a)
+    if callee.kind != at.AST_MEMBER or callee.a == 0 or
+        not (str.Equals(callee.name, "Of") or str.Equals(callee.name, "بساز")):
+        ret 0
+    end
+    base := at.Get(a, callee.a)
+    if base.kind != at.AST_IDENTIFIER or not lo_load_word(base.name):
+        ret 0
+    end
+    ret v.list.Get(0)
+end
+
+func lo_load_type(a &: at.Ast, inner_ty: int): int:
+    if inner_ty == 0:
+        ret 0
+    end
+    if g_lo_load_ty.Has(inner_ty):
+        ret g_lo_load_ty.Get(inner_ty)
+    end
+    t := at.NewNode(a, at.AST_TYPE)
+    at.SetName(a, t, lo_load_ref("State"))
+    at.AddChild(a, t, at.Clone(a, inner_ty))
+    g_lo_load_ty.Put(inner_ty, t)
+    ret t
+end

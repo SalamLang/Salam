@@ -1,0 +1,64 @@
+#!/bin/sh
+# salam.toml [web] settings reach the page build, E310 stops an ssr build with
+# hash routing, a page mode that disagrees with salam.toml is E264, and
+# 'salam new' writes files that the project builds with.
+
+set -u
+
+salam=${1:-}
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd)
+[ -n "$salam" ] || salam="$root/salam"
+case "$salam" in /* | [A-Za-z]:*) ;; *) salam="$root/$salam" ;; esac
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT INT TERM
+export SALAM_STD="$root/std"
+
+project() {
+    rm -rf "$work/app"
+    mkdir -p "$work/app/pages" "$work/app/server"
+    printf '[project]\ntype = "dsl"\nplatforms = ["web"]\nweb = "%s"\n\n[web]\n%s\n' "$1" "$2" >"$work/app/salam.toml"
+    printf 'page:\n    title = "T"\n%s    Outlet: end\nend\n' "$3" >"$work/app/main.salam"
+    printf 'pub component Home:\n    paragraph:\n        content = "home"\n    end\nend\n' >"$work/app/pages/index.salam"
+}
+
+build() {
+    (cd "$work/app" && "$salam" build --platform=web --no-color --log-level=error) >"$work/build.log" 2>&1
+}
+
+project spa 'router = "hash"' ''
+if build && grep -q '__salam_rt_hash=true' "$work/app/index.js"; then echo "router: ok"; else echo "router: failed"; sed 's/^/  /' "$work/build.log" | head; fi
+
+project ssr 'router = "hash"' ''
+if build; then echo "E310: built anyway"; elif grep -q E310 "$work/build.log"; then echo "E310: ok"; else echo "E310: other failure"; sed 's/^/  /' "$work/build.log" | head; fi
+
+project spa 'router = "history"' '    mode = "hash"
+'
+if build; then echo "E264: built anyway"; elif grep -q E264 "$work/build.log"; then echo "E264: ok"; else echo "E264: other failure"; sed 's/^/  /' "$work/build.log" | head; fi
+
+project static 'server = "https://api.example.com"' ''
+printf 'server func Ping(): str:\n    ret "pong"\nend\n' >"$work/app/server/ping.salam"
+printf 'pub component Home:\n    reply := Ping()\n    paragraph:\n        content = reply\n    end\nend\n' >"$work/app/pages/index.salam"
+if build && grep -q 'https://api.example.com' "$work/app/index.html"; then echo "server: ok"; else echo "server: failed"; sed 's/^/  /' "$work/build.log" | head; fi
+
+project static 'router = "history"' ''
+(
+    cd "$work/app" || exit 1
+    "$salam" new page "blog/[slug]" --no-color
+    "$salam" new component SiteFooter --no-color
+    "$salam" new server Weather --no-color
+    "$salam" new store cart --no-color
+) >"$work/new.log" 2>&1
+for f in "pages/blog/[slug].salam" components/site_footer.salam server/weather.salam stores/cart.salam; do
+    [ -f "$work/app/$f" ] || echo "new: no $f"
+done
+if grep -q 'pub component BlogPage(slug: str)' "$work/app/pages/blog/[slug].salam" &&
+    grep -q 'pub component SiteFooter' "$work/app/components/site_footer.salam" &&
+    grep -q 'server func Weather' "$work/app/server/weather.salam" &&
+    grep -q 'pub func AddCart' "$work/app/stores/cart.salam"; then
+    echo "new: ok"
+else
+    echo "new: wrong content"
+    sed 's/^/  /' "$work/new.log" | head
+fi
+if (cd "$work/app" && "$salam" check main.salam --no-color --log-level=error) >"$work/check.log" 2>&1; then echo "check: ok"; else echo "check: failed"; sed 's/^/  /' "$work/check.log" | head; fi

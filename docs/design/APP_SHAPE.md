@@ -41,7 +41,8 @@ Already built and kept as they are:
   in the `__salam` state block, and the browser replays them during
   hydration instead of fetching again.
 - The bound variable: `post := Article(slug)` in a component is fetched again
-  only when an argument or the address changes.
+  when an argument or the address changes, and after a server func was called
+  from a handler or a timer (that call may have changed the data).
 - `on mount`, `on unmount`, `on change` (`component_hooks.salam`).
 
 ## 1. Project layout
@@ -107,7 +108,7 @@ server = ""          # address of the front server when the build has none
 
 | `web` | output | server funcs |
 | --- | --- | --- |
-| `static` | HTML per route, bundle, assets | run once at build time for each prerendered route; the results are in the page. A call that needs a live server (from a handler, or on a route with parameters and no `prerender`) is E289 unless `[web] server` is set |
+| `static` | HTML per route, bundle, assets | run once at build time for each prerendered route; the results are in the page. A call that needs a live server (from a handler, or on a route with parameters and no `prerender`) is E289 unless a server address is set (below) |
 | `spa` | one shell page, bundle, assets, and `server` when the project has a server func | called from the browser; the generated server answers `/_salam/fn` and serves the shell for every route, no rendering |
 | `ssr` | `server` and `public/` | run during the render; the call cache carries the results to the browser |
 
@@ -118,8 +119,22 @@ server = ""          # address of the front server when the build has none
   `base` in `page:`. Both places are read; when both are set and differ, it is
   an error naming both. `hash` with `web = "ssr"` is an error in `salam.toml`
   (E310), not a surprise at build time.
-- Native, Android and iOS builds ignore `web`. Server funcs call `[web] server`
-  (or `SALAM_SERVER`).
+- Native, Android and iOS builds ignore `web`.
+- Server address, first match wins: `server = "..."` in `page:` (as today),
+  then `[web] server` in `salam.toml`, then `SALAM_SERVER` for native builds.
+  `[web] server` is the project wide default; an app that already sets it in
+  `page:` keeps working unchanged.
+
+What the mode switch promises. Changing `web` alone keeps the build working
+when every server func is read through `load` on a route the build can serve:
+
+- `spa` and `ssr` always have a live server, so handlers may call server
+  funcs too.
+- `static` has no server after the build. A handler that calls a server func,
+  or a `load` on a route with parameters and no `prerender`, needs a server
+  address; without one the static build stops with E289, which names the call.
+  `salam check` reports this for every project that is not `static` as well,
+  as warning W327, so the gap is known before the switch.
 
 ## 3. Loading data
 
@@ -169,7 +184,7 @@ and gives a `Load<T>`:
 
 | output | what happens |
 | --- | --- |
-| ssr | awaited during the render (budget of `SERVER.md`); the result is in the call cache, so the first paint is `ready` and the browser does not fetch |
+| ssr | awaited during the render, within the render budget of `SERVER.md`; a result that arrives in time is in the call cache, so the first paint is `ready` and the browser does not fetch. A call that runs out of budget renders the `loading` branch, and the browser starts the call itself after hydration, as in spa |
 | static | resolved at build time for prerendered routes, same as ssr |
 | spa and web after hydration | asynchronous request; the region shows `loading`, then `ready` or `error` |
 | native | the stub call through `ssrclient`, then `ready` or `error` |
@@ -180,12 +195,13 @@ arrives late is dropped. Leaving the component drops a pending answer.
 Rules:
 
 - E308: the argument of `load` must be a direct call of a server func.
-- W319: a server func called directly in a component body or a handler, not
-  through `load`. A direct call blocks the page while it waits. Server code
-  (another server func) calls server funcs directly.
-- `load` is the only reading form. Changing data from a handler is an ordinary
-  call to a server func for now; it moves to an asynchronous form in the same
-  release that makes W319 an error.
+- W319: a server func called directly in a component body, where it reads
+  data. A direct call blocks the page while it waits; `load` does not. Server
+  code (another server func) calls server funcs directly.
+- Handlers change data with a direct call of a server func, once per event,
+  as today. `load` is not used there: it runs again when its arguments change,
+  which is right for reading and wrong for a write. An asynchronous form for
+  writes is a later step with its own design; W319 does not apply to handlers.
 
 Why the argument form and not the `load(() : T: F(x) end)` lambda of R9: the
 compiler already treats `x := F(args)` as a bound value that is fetched again
@@ -208,12 +224,12 @@ max_props = 8
 
 | code | rule |
 | --- | --- |
-| W313 | a component or route has more than `max_elements` elements |
-| W314 | elements nested deeper than `max_depth` |
-| W315 | the same element subtree of 6 or more nodes appears twice in one file |
-| W316 | an event handler lambda has more than `max_handler` statements |
-| W317 | a component has more than `max_props` parameters |
-| W318 | a route component of more than 15 elements uses no component |
+| W321 | a component or route has more than `max_elements` elements |
+| W322 | elements nested deeper than `max_depth` |
+| W323 | the same element subtree of 6 or more nodes appears twice in one file |
+| W324 | an event handler lambda has more than `max_handler` statements |
+| W325 | a component has more than `max_props` parameters |
+| W326 | a route component of more than 15 elements uses no component |
 
 The counts are structural (elements, statements), so formatting and comments
 do not change them. A limit can be raised in `salam.toml`, not turned off.
@@ -226,7 +242,13 @@ do not change them. A limit can be raised in `salam.toml`, not turned off.
 - E286: browser code uses a server only name (built).
 - E289: a server func needs a live server in a static build (narrowed as in
   section 2).
-- E310: `router = "hash"` with `web = "ssr"`.
+- E310: `router = "hash"` with `web = "ssr"`, an error of the ssr build only.
+  Hash routing is a hosting choice for static hosts without a fallback, so it
+  is outside the mode switch promise: a project that sets it can use `static`
+  and `spa`; to move it to `ssr`, set `router = "history"` too. `salam check`
+  on a hash project notes this once (W328) instead of failing.
+- W327: a server func needs a live server, which a `static` build would not
+  have (section 2).
 - W320: a browser only call (`dom`, `web.browser`, timers) runs while a
   component is created, outside `on mount`, a handler or a timer; it fails
   during a server render.
@@ -255,9 +277,11 @@ do not change them. A limit can be raised in `salam.toml`, not turned off.
 | W309 | warning | `'%s' should hold one pub component named after the file` |
 | W310 | warning | `helper component '%s' of a route belongs in components/` |
 | W311 | warning | `shared state '%s' belongs in stores/` |
-| W313 to W318 | warning | section 4 |
-| W319 | warning | `server func '%s' is called directly; use load(...)` |
+| W321 to W326 | warning | section 4 |
+| W319 | warning | `server func '%s' is called directly in a component body; use load(...)` |
 | W320 | warning | `'%s' needs a browser; call it in 'on mount' or a handler` |
+| W327 | warning | `server func '%s' needs a live server, which a static build would not have` |
+| W328 | warning | `router = "hash" keeps this project from switching to web = "ssr"` |
 
 Each message has a Persian text in `compiler/i18n.salam` and an error fixture in
 `tests/en/page/errors/` with its Persian twin.
@@ -269,7 +293,7 @@ Each message has a Persian text in `compiler/i18n.salam` and an error fixture in
 | 1 | `web = static`, `[web]` table, `server/` and `stores/` folders, placement warnings W307 to W311 and E307, `salam new`, one starter for every mode |
 | 2 | `load` (web asynchronous path, ssr and static through the call cache, native), E308, W319 |
 | 3 | static builds run server funcs at build time; spa builds ship the functions only server |
-| 4 | size rules W313 to W318, `[lint]`, portability W320, E310 |
+| 4 | size rules W321 to W326, `[lint]`, portability W320, W327, W328, E310 |
 | 5 | `salam fix --structure`, "Extract component" in the language server |
 | 6 | the site app moves to this layout; the warnings become errors in the next minor release |
 

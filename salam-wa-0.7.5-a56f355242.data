@@ -370980,6 +370980,8 @@ func __salam_clone(flags: i64, stack: i64, ptid: i64, ctid: i64, tls: i64): i64
 func __salam_tp(): i64
 func __salam_set_tp(p: i64): i64
 func __salam_call1r(f: void*, arg: void*): void*
+func __salam_movsq(dst: void*, src: void*, words: u64)
+func __salam_stosq(dst: void*, w: i64, words: u64)
 mut environ: void*
 end
 if SALAM_ARCH_ARM64 or SALAM_ARCH_RISCV64:
@@ -371210,6 +371212,7 @@ const ST_TZ_LOCK := 224
 const ST_TZ_OFF := 232
 const ST_KEY_LOCK := 240
 const ST_KEYS_USED := 248
+const ST_FRESH := 256
 const ST_KEYS := 4096
 const ST_BINS := 1024
 const ST_SCRATCH := 2048
@@ -372989,6 +372992,8 @@ const BIG_CLASS := 127
 const ARENA := 4194304
 const SMALL_MAX := 1024
 const CLASS_MAX := 262144
+const COPY_BULK := 512
+const FILL_BULK := 4096
 func _class_of(n: i64): int:
 if n <= SMALL_MAX:
 c := ((n + 15) >> 4) - 1
@@ -373035,6 +373040,7 @@ _set(ST_HEAP_CUR, cur + need)
 ret cur
 end
 func _alloc_u(n: i64): i64:
+_set(ST_FRESH, 1)
 if n < 0 or n > (1 as i64) << 47:
 _errno(ENOMEM)
 ret 0
@@ -373055,6 +373061,7 @@ bin := _st + ST_BINS + c * 8
 head := _peek(bin)
 if head != 0:
 _poke(bin, _peek(head))
+_set(ST_FRESH, 0)
 ret head
 end
 size := _class_size(c)
@@ -373098,8 +373105,44 @@ bin := _st + ST_BINS + c * 8
 _poke(p, _peek(bin))
 _poke(bin, p)
 end
+if SALAM_ARCH_X64:
+func _bulk_copy(d: i64, s: i64, n: i64): i64:
+if n < COPY_BULK:
+ret 0
+end
+q := n >> 3
+__salam_movsq(d as void*, s as void*, q as u64)
+ret q << 3
+end
+func _bulk_fill(d: i64, w: i64, n: i64): i64:
+if n < FILL_BULK:
+ret 0
+end
+q := n >> 3
+__salam_stosq(d as void*, w, q as u64)
+ret q << 3
+end
+else:
+func _bulk_copy(_d: i64, _s: i64, _n: i64): i64:
+ret 0
+end
+func _bulk_fill(_d: i64, _w: i64, _n: i64): i64:
+ret 0
+end
+end
 func _copy_fwd(d: i64, s: i64, n: i64):
-mut i := 0 as i64
+mut i := _bulk_copy(d, s, n)
+until i + 32 <= n:
+w0 := _peek(s + i)
+w1 := _peek(s + i + 8)
+w2 := _peek(s + i + 16)
+w3 := _peek(s + i + 24)
+_poke(d + i, w0)
+_poke(d + i + 8, w1)
+_poke(d + i + 16, w2)
+_poke(d + i + 24, w3)
+i += 32
+end
 until i + 8 <= n:
 _poke(d + i, _peek(s + i))
 i += 8
@@ -373111,6 +373154,47 @@ dp[i] = sp[i]
 i++
 end
 end
+func _fill(d: i64, w: i64, n: i64):
+mut i := _bulk_fill(d, w, n)
+until i + 32 <= n:
+_poke(d + i, w)
+_poke(d + i + 8, w)
+_poke(d + i + 16, w)
+_poke(d + i + 24, w)
+i += 32
+end
+until i + 8 <= n:
+_poke(d + i, w)
+i += 8
+end
+dp := d as u8*
+until i < n:
+dp[i] = w as u8
+i++
+end
+end
+func _word_cmp(w: i64, v: i64): int:
+x := w ^ v
+nz := (((x & 0x7F7F7F7F7F7F7F7F) + 0x7F7F7F7F7F7F7F7F) | x) & -0x7F7F7F7F7F7F7F80
+stop := nz | ((w - 0x0101010101010101) & ~w & -0x7F7F7F7F7F7F7F80)
+low := stop & -stop
+mask := low | (low - 1)
+a := (w & mask) as u64
+b := (v & mask) as u64
+if a == b:
+ret 0
+end
+ret a < b ? -1 : 1
+end
+func _word_diff(w: i64, v: i64): int:
+x := w ^ v
+low := x & -x
+mask := low | (low - 1)
+ret ((w & mask) as u64) < ((v & mask) as u64) ? -1 : 1
+end
+func _zero_byte(w: i64): bool:
+ret ((w - 0x0101010101010101) & ~w & -0x7F7F7F7F7F7F7F80) != 0
+end
 export:
 func malloc(n: u64): void*:
 ret _alloc(n as i64) as void*
@@ -373121,9 +373205,17 @@ _errno(ENOMEM)
 ret null
 end
 n := (count * size) as i64
-p := _alloc(n)
-if p != 0:
-memset(p as void*, 0, n as u64)
+threaded := _get(ST_THREADED) != 0
+if threaded:
+_mlock(_st + ST_HEAP_LOCK)
+end
+p := _alloc_u(n)
+fresh := _get(ST_FRESH) != 0
+if threaded:
+_munlock(_st + ST_HEAP_LOCK)
+end
+if p != 0 and not fresh:
+_fill(p, 0, n)
 end
 ret p as void*
 end
@@ -373135,6 +373227,15 @@ end
 have := _peek(o - HDR)
 if (n as i64) <= have and (_peek(o - 8) == BIG_CLASS or (n as i64) * 2 > have or have <= 16):
 ret old
+end
+want := n as i64
+if _peek(o - 8) == BIG_CLASS and want > CLASS_MAX and want <= (1 as i64) << 47:
+total := (want + HDR + PAGE - 1) & -(PAGE as i64)
+r := _sys6(SYS_MREMAP, o - HDR, have + HDR, total, 1, 0, 0)
+if not _fail(r):
+_poke(r, total - HDR)
+ret (r + HDR) as void*
+end
 end
 p := _alloc(n as i64)
 if p == 0:
@@ -373183,27 +373284,24 @@ end
 ret dst
 end
 func memset(dst: void*, c: int, n: u64): void*:
-d := dst as i64
-k := n as i64
 b := (c & 255) as i64
-w := ((b as u64) * (0x0101010101010101 as u64)) as i64
-mut i := 0 as i64
-until i + 8 <= k:
-_poke(d + i, w)
-i += 8
-end
-dp := dst as u8*
-until i < k:
-dp[i] = b as u8
-i++
-end
+_fill(dst as i64, b * 0x0101010101010101, n as i64)
 ret dst
 end
 func memcmp(a: void*, b: void*, n: u64): int:
+ai := a as i64
+bi := b as i64
+k := n as i64
+mut i := 0 as i64
+until i + 8 <= k and _peek(ai + i) == _peek(bi + i):
+i += 8
+end
+if i + 8 <= k:
+ret _word_diff(_peek(ai + i), _peek(bi + i))
+end
 ap := a as u8*
 bp := b as u8*
-mut i := 0 as u64
-until i < n:
+until i < k:
 if ap[i] != bp[i]:
 ret (ap[i] as int) - (bp[i] as int)
 end
@@ -373224,11 +373322,21 @@ end
 ret null
 end
 func strlen(s: u8*): u64:
-mut n := 0 as u64
-until s[n] != 0:
-n++
+a := s as i64
+mut p := a
+until (p & 7) != 0:
+if (p as u8*)[0] == 0:
+ret (p - a) as u64
 end
-ret n
+p++
+end
+until not _zero_byte(_peek(p)):
+p += 8
+end
+until (p as u8*)[0] != 0:
+p++
+end
+ret (p - a) as u64
 end
 func strnlen(s: u8*, max: u64): u64:
 mut n := 0 as u64
@@ -373239,6 +373347,24 @@ ret n
 end
 func strcmp(a: u8*, b: u8*): int:
 mut i := 0 as i64
+ai := a as i64
+bi := b as i64
+if ((ai ^ bi) & 7) == 0:
+until ((ai + i) & 7) != 0:
+if a[i] == 0 or a[i] != b[i]:
+ret (a[i] as int) - (b[i] as int)
+end
+i++
+end
+mut w := _peek(ai + i)
+mut v := _peek(bi + i)
+until w == v and not _zero_byte(w):
+i += 8
+w = _peek(ai + i)
+v = _peek(bi + i)
+end
+ret _word_cmp(w, v)
+end
 until a[i] != 0 and a[i] == b[i]:
 i++
 end

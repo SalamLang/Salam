@@ -76,14 +76,18 @@ echo "rc=$?"
 
 echo "== --libc=salam"
 build app.salam --libc=salam -o app_own
-./app_own
-echo "rc=$?"
+./app_own >own.out
+rc=$?
+cat own.out
+echo "rc=$rc"
 static_check app_own
 
 echo "== --libc=salam at -O2"
 build app.salam --libc=salam -O2 -o app_llvm
-./app_llvm >/dev/null
-echo "rc=$?"
+./app_llvm >opt.out
+rc=$?
+cmp -s own.out opt.out || echo "the -O2 build prints something else"
+echo "rc=$rc"
 static_check app_llvm
 
 echo "== stdin and a crash"

@@ -757,3 +757,9 @@ build gap.salam -o gap_auto
 readelf -l gap_auto | grep -q INTERP && echo "a C function the salam libc lacks: system libc"
 build lib.salam -o lib_auto
 readelf -l lib_auto | grep -q INTERP && echo "link dynamic z: system libc"
+
+echo "== the default keeps the system libraries on macOS and Windows"
+build app.salam --target=x86_64-apple-macos -o app_mac
+[ "$(head -c 4 app_mac | od -An -tx1 | tr -d ' ')" = "cffaedfe" ] && echo "macOS: Mach-O"
+build app.salam --target=x86_64-windows-msvc -o app_win.exe
+[ "$(head -c 2 app_win.exe)" = "MZ" ] && echo "Windows: PE"

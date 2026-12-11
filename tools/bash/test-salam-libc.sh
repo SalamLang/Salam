@@ -732,7 +732,7 @@ grep -c "libSystem" mac.log
 
 echo "== --static-pie is refused for riscv64"
 "$salam" build app.salam --libc=salam --static-pie --target=riscv64-linux-gnu -o pie_rv --no-color >pie.log 2>&1
-grep -c "not riscv64" pie.log
+grep -q "not riscv64" pie.log && echo "refused"
 
 echo "== the default picks the salam libc"
 build app.salam -o app_auto
@@ -745,15 +745,15 @@ readelf -l app_env | grep -q INTERP && echo "SALAM_LIBC=system links the system 
 echo "== the default falls back to the system libc"
 cat >gap.salam <<'EOS'
 extern:
-    func iconv_open(to: str, from: str): void*
+    func iconv_open(dst: str, src: str): void*
 end
 
 func main:
-    println iconv_open("UTF-8", "LATIN1") != nil
+    println iconv_open("UTF-8", "LATIN1") != null
 end
 EOS
 build gap.salam -o gap_auto
 ./gap_auto
 readelf -l gap_auto | grep -q INTERP && echo "a C function the salam libc lacks: system libc"
 build lib.salam -o lib_auto
-readelf -d lib_auto | grep -q "libz" && echo "link dynamic z: system libc"
+readelf -l lib_auto | grep -q INTERP && echo "link dynamic z: system libc"

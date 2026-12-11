@@ -81,15 +81,15 @@ constructors, calls `main` and passes its result to `exit`, which runs the
 
 ## What is in `std/libc`
 
-| File           | Contents                                                                                                 |
-| -------------- | -------------------------------------------------------------------------------------------------------- |
-| `libc.salam`   | System call numbers, startup, `exit`, `atexit`, `getenv`, `errno`, `syscall`, signals, `raise`, `abort`  |
-| `memory.salam` | A size-class allocator over `mmap` (`malloc`, `calloc`, `realloc`, `free`), `mem*` and `str*` functions  |
-| `stdio.salam`  | `read`/`write`/`open`/`close`, buffered `FILE` streams, `fgets`, `fseeko`, `opendir`/`readdir`           |
-| `number.salam` | `strtol` family, `strtod`, `printf`/`snprintf`/`dprintf`, `clock_gettime`, `time`                        |
-| `posix.salam`  | Files and directories, `stat`, pipes, `fork`, `execvp`, `waitpid`, `system`, `setenv`, `poll`, `sysconf` |
-| `math.salam`   | `libm`: `exp`, `log`, `pow`, trigonometric and hyperbolic functions, rounding, `fmod`, `hypot`, `cbrt`   |
-| `thread.salam` | `pthread_*` threads, mutexes and condition variables over `clone` and `futex`, `flockfile`, `sigprocmask` |
+| File           | Contents                                                                                                             |
+| -------------- | -------------------------------------------------------------------------------------------------------------------- |
+| `libc.salam`   | System call numbers, startup, `exit`, `atexit`, `getenv`, `errno`, `syscall`, signals, `raise`, `abort`              |
+| `memory.salam` | A size-class allocator over `mmap` (`malloc`, `calloc`, `realloc`, `free`), `mem*` and `str*` functions              |
+| `stdio.salam`  | `read`/`write`/`open`/`close`, buffered `FILE` streams, `fgets`, `fseeko`, `opendir`/`readdir`                       |
+| `number.salam` | `strtol` family, `strtod`, `printf`/`snprintf`/`dprintf`, `clock_gettime`, `time`                                    |
+| `posix.salam`  | Files and directories, `stat`, pipes, `fork`, `execvp`, `waitpid`, `system`, `setenv`, `poll`, `sysconf`             |
+| `math.salam`   | `libm`: `exp`, `log`, `pow`, trigonometric and hyperbolic functions, rounding, `fmod`, `hypot`, `cbrt`               |
+| `thread.salam` | `pthread_*` threads, mutexes and condition variables over `clone` and `futex`, signal sets, `sigwait`, `sigprocmask` |
 
 `strtod` and the `%e`/`%f`/`%g` conversions reuse the exact decimal
 conversion in `std/conv/numfmt`, so `--libc=salam` prints and parses floating

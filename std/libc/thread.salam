@@ -108,17 +108,17 @@ func _iounlock():
 end
 
 func _dead_push(t: i64):
-    _mlock(_st + ST_THR_LOCK)
+    _mlock(_st + ST_THREAD_LOCK)
     _poke(t + T_NEXT, _get(ST_DEAD))
     _set(ST_DEAD, t)
-    _munlock(_st + ST_THR_LOCK)
+    _munlock(_st + ST_THREAD_LOCK)
 end
 
 func _dead_reap():
     if _get(ST_DEAD) == 0:
         ret
     end
-    _mlock(_st + ST_THR_LOCK)
+    _mlock(_st + ST_THREAD_LOCK)
     mut link := _st + ST_DEAD
     until _peek(link) != 0:
         t := _peek(link)
@@ -129,10 +129,10 @@ func _dead_reap():
             link = t + T_NEXT
         end
     end
-    _munlock(_st + ST_THR_LOCK)
+    _munlock(_st + ST_THREAD_LOCK)
 end
 
-func _thr_finish(t: i64, r: i64):
+func _thread_finish(t: i64, r: i64):
     _poke(t + T_RESULT, r)
     if not atomic_cas((t + T_STATE) as i64*, TS_RUN as i64, TS_DONE as i64):
         _dead_push(t)
@@ -189,7 +189,7 @@ func _fork_locks(child: bool):
         _set(ST_IO_LOCK, 0)
         _set(ST_IO_OWNER, 0)
         _set(ST_IO_DEPTH, 0)
-        _set(ST_THR_LOCK, 0)
+        _set(ST_THREAD_LOCK, 0)
         _set(ST_DEAD, 0)
         mut f := _get(ST_FILES)
         until f != 0:
@@ -205,7 +205,7 @@ end
 export:
     func __salam_thread_main(t: i64):
         r := __salam_call1r(_peek(t + T_FN) as void*, _peek(t + T_ARG) as void*)
-        _thr_finish(t, r as i64)
+        _thread_finish(t, r as i64)
     end
 
     func pthread_create(out: void*, attr: void*, start: void*, arg: void*): int:
@@ -275,7 +275,7 @@ export:
     end
 
     func pthread_exit(result: void*):
-        _thr_finish(__salam_tp(), result as i64)
+        _thread_finish(__salam_tp(), result as i64)
     end
 
     func pthread_attr_init(attr: void*): int:
@@ -435,6 +435,64 @@ export:
 
     func sigprocmask(how: int, set: void*, old: void*): int:
         ret _ret(_sys6(SYS_RT_SIGPROCMASK, how as i64, set as i64, old as i64, 8, 0, 0)) as int
+    end
+
+    func sigemptyset(set: void*): int:
+        memset(set, 0, 128 as u64)
+        ret 0
+    end
+
+    func sigfillset(set: void*): int:
+        memset(set, 0, 128 as u64)
+        _poke(set as i64, -1)
+        ret 0
+    end
+
+    func sigaddset(set: void*, sig: int): int:
+        if sig < 1 or sig > 64:
+            _errno(EINVAL)
+            ret -1
+        end
+        p := set as u64*
+        p[0] |= (1 as u64) << ((sig - 1) as u64)
+        ret 0
+    end
+
+    func sigdelset(set: void*, sig: int): int:
+        if sig < 1 or sig > 64:
+            _errno(EINVAL)
+            ret -1
+        end
+        p := set as u64*
+        p[0] &= ~((1 as u64) << ((sig - 1) as u64))
+        ret 0
+    end
+
+    func sigismember(set: void*, sig: int): int:
+        if sig < 1 or sig > 64:
+            _errno(EINVAL)
+            ret -1
+        end
+        p := set as u64*
+        ret ((p[0] >> ((sig - 1) as u64)) & (1 as u64)) as int
+    end
+
+    func sigwait(set: void*, sig: int*): int:
+        until true:
+            r := _sys6(SYS_RT_SIGTIMEDWAIT, set as i64, 0, 0, 8, 0, 0)
+            if r == -EINTR:
+                continue
+            end
+            if _fail(r):
+                ret -r as int
+            end
+            sig[0] = r as int
+            ret 0
+        end
+    end
+
+    func sigtimedwait(set: void*, info: void*, timeout: void*): int:
+        ret _ret(_sys6(SYS_RT_SIGTIMEDWAIT, set as i64, info as i64, timeout as i64, 8, 0, 0)) as int
     end
 
     func flockfile(fp: void*):

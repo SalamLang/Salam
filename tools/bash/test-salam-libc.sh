@@ -113,7 +113,7 @@ build io.salam --libc=salam -o io_own
 cat io.out io.err io.rc
 
 echo "== threads"
-cat >thr.salam <<'EOS'
+cat >threads.salam <<'EOS'
 import str
 import sync
 
@@ -191,11 +191,11 @@ func main:
     println "spawned", total
 end
 EOS
-build thr.salam --libc=salam -o thr_own
-./thr_own
+build threads.salam --libc=salam -o threads_own
+./threads_own
 echo "rc=$?"
-build thr.salam --libc=salam -O2 -o thr_llvm
-./thr_llvm
+build threads.salam --libc=salam -O2 -o threads_opt
+./threads_opt
 echo "rc=$?"
 
 echo "== --libc=salam refuses system libraries"

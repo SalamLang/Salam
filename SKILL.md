@@ -1424,14 +1424,16 @@ not the libraries.
 
 ### Text & formatting
 
-- **`str`**: `Upper Lower Title Trim TrimLeft TrimRight TrimPrefix TrimSuffix Reverse Repeat Concat Substr Split Join Fields Chars CharAt Contains Find IndexOf IndexFrom LastIndex Count StartsWith EndsWith StartsWithFold EndsWithFold StartsWithAny EndsWithAny CutPrefix(s, p, ok) CutSuffix(s, p, ok) StartsWithBytes EndsWithBytes Equals EqualFold CompareFold Compare Replace Len CharCount CharSubstr CharFind CodePoints FromCodePoints Graphemes GraphemeCount ReverseGraphemes NFC NFD NFKC NFKD Clone FromInt(i64) FromFloat(f64) ToInt ToFloat IsEmpty IsDigit IsAlpha IsAlnum IsSpace IsPunct ToEnglishDigits ToPersianDigits ToArabicDigits DigitValue IsAnyDigit IsPersianDigit IsArabicDigit HasEnglishDigits HasPersianDigits HasArabicDigits`; plus a `StringBuilder` (`NewBuilder`,
+- **`str`**: `Upper Lower Title Trim TrimLeft TrimRight TrimPrefix TrimSuffix Reverse Repeat Concat Substr Split Join Fields Chars CharAt Contains Find IndexOf IndexFrom LastIndex Count StartsWith EndsWith StartsWithFold EndsWithFold StartsWithAny EndsWithAny CutPrefix(s, p, ok) CutSuffix(s, p, ok) StartsWithBytes EndsWithBytes Equals EqualFold CompareFold Compare Replace Len CharCount CharSubstr CharFind CodePoints FromCodePoints Graphemes GraphemeCount ReverseGraphemes NFC NFD NFKC NFKD Clone FromInt(i64) FromFloat(f64) ToInt ToInt64(s, ok) ToFloat IsEmpty IsDigit IsAlpha IsAlnum IsSpace IsPunct ToEnglishDigits ToPersianDigits ToArabicDigits DigitValue IsAnyDigit IsPersianDigit IsArabicDigit HasEnglishDigits HasPersianDigits HasArabicDigits`; plus a `StringBuilder` (`NewBuilder`,
   `BufAppend`, `BufAppendChar`, `BufAppendCp`, `BufAppendInt`, `BufStr`,
   `BufReset`, `BufFree`). `Len`, `Substr`, `IndexOf` count **bytes**;
   `CharCount`, `CharSubstr`, `CharFind` count code points; use those for
   Persian. `Upper`/`Lower` change **ASCII only** (`Upper("café")` is
   `CAFé`; use `unicode.ToUpper` per code point, or `EqualFold` to compare),
   and `Trim` strips only ASCII space, tab, CR and LF (a no-break space
-  stays). `ToInt` returns a 32-bit `int` and clamps.
+  stays). `ToInt` returns a 32-bit `int` and clamps; for
+  ids above 2147483647 use `str.ToInt64(s, ok &)` (or `conv.ParseInt(s)`,
+  which throws on bad input).
   For prefix, suffix and substring tests write `s.StartsWith(p)`, `s.EndsWith(p)`
   and `s.Includes(sub)` (no import, same on every backend), not
   `s.Substr(0, n) == p`, `s.Find(p) == 0` or a byte loop; an empty affix

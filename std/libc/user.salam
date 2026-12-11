@@ -17,10 +17,14 @@ const T_PW := 4608
 const T_PWBUF := 4672
 const PW_BUFLEN := 1024
 const PW_CHUNK := 65536
+const T_GR := 7808
+const T_GRBUF := 7840
+const T_GRCAP := 7848
+const GR_BUF_MAX := 1048576
 
-func _pw_load(len &: i64, err &: i64): i64:
+func _db_load(path: u8*, len &: i64, err &: i64): i64:
     err = 0
-    fd := _sys6(SYS_OPENAT, AT_FDCWD, ("/etc/passwd" as void*) as i64, O_CLOEXEC as i64, 0, 0, 0)
+    fd := _sys6(SYS_OPENAT, AT_FDCWD, path as i64, O_CLOEXEC as i64, 0, 0, 0)
     if _fail(fd):
         if fd != -ENOENT:
             err = -fd
@@ -72,7 +76,7 @@ end
 func _pw_find(name: u8*, uid: i64, pwd: i64, out: i64, cap: i64): int:
     mut n := 0 as i64
     mut err := 0 as i64
-    data := _pw_load(n, err)
+    data := _db_load("/etc/passwd" as u8*, n, err)
     if data == 0:
         ret err > 0 ? err as int : -1
     end
@@ -185,7 +189,313 @@ func _pw_static(name: u8*, uid: i64): void*:
     ret null
 end
 
+func _db_cols(d: u8*, from: i64, n: i64, cols: i64[], want: int, nc &: int): i64:
+    cols[0] = from
+    nc = 1
+    mut e := from
+    until e < n and d[e] != 10:
+        if d[e] == 58 and nc < want:
+            cols[nc] = e + 1
+            nc++
+        end
+        e++
+    end
+    ret e
+end
+
+func _db_same(d: u8*, from: i64, stop: i64, name: u8*): bool:
+    mut k := 0 as i64
+    until name[k] != 0 and from + k < stop and d[from + k] == name[k]:
+        k++
+    end
+    ret name[k] == 0 and from + k == stop
+end
+
+func _db_id(d: u8*, from: i64, stop: i64, id &: i64): bool:
+    mut v := 0 as i64
+    mut p := from
+    until p < stop and d[p] >= 48 and d[p] <= 57 and v <= 0xFFFFFFFF:
+        v = v * 10 + (d[p] - 48) as i64
+        p++
+    end
+    id = v
+    ret p > from and p == stop and v <= 0xFFFFFFFF
+end
+
+func _gr_fill(d: u8*, cols: i64[], end_at: i64, grp: i64, out: i64, cap: i64): int:
+    mut members := 0 as i64
+    mut chars := 0 as i64
+    mut p := cols[3]
+    until p < end_at:
+        mut q := p
+        until q < end_at and d[q] != 44:
+            q++
+        end
+        if q > p:
+            members++
+            chars += q - p + 1
+        end
+        p = q + 1
+    end
+    align := (8 - (out & 7)) & 7
+    need := align + (members + 1) * 8 + (cols[2] - 1 - cols[0]) + 1 + (cols[3] - 1 - cols[1]) + 1 + chars
+    if need > cap:
+        ret ERANGE
+    end
+    list := out + align
+    o := out as u8*
+    mut at := align + (members + 1) * 8
+    repeat 2 in f:
+        _poke(grp + (f as i64) * 8, out + at)
+        mut c := cols[f]
+        until c < cols[f + 1] - 1:
+            o[at] = d[c]
+            at++
+            c++
+        end
+        o[at] = 0
+        at++
+    end
+    mut gid := 0 as i64
+    _db_id(d, cols[2], cols[3] - 1, gid)
+    ids := grp as u32*
+    ids[4] = gid as u32
+    _poke(grp + 24, list)
+    mut m := 0 as i64
+    p = cols[3]
+    until p < end_at:
+        mut q := p
+        until q < end_at and d[q] != 44:
+            q++
+        end
+        if q > p:
+            _poke(list + m * 8, out + at)
+            m++
+            mut c := p
+            until c < q:
+                o[at] = d[c]
+                at++
+                c++
+            end
+            o[at] = 0
+            at++
+        end
+        p = q + 1
+    end
+    _poke(list + m * 8, 0)
+    ret 0
+end
+
+func _gr_find(name: u8*, gid: i64, grp: i64, out: i64, cap: i64): int:
+    mut n := 0 as i64
+    mut err := 0 as i64
+    data := _db_load("/etc/group" as u8*, n, err)
+    if data == 0:
+        ret err > 0 ? err as int : -1
+    end
+    d := data as u8*
+    mut rc := -1
+    mut i := 0 as i64
+    mut cols := [0 as i64, 0 as i64, 0 as i64, 0 as i64]
+    until i < n and rc < 0:
+        mut nc := 0
+        e := _db_cols(d, i, n, cols, 4, nc)
+        if nc == 4:
+            mut hit := false
+            mut v := 0 as i64
+            valid := _db_id(d, cols[2], cols[3] - 1, v)
+            if name != null:
+                hit = valid and _db_same(d, cols[0], cols[1] - 1, name)
+            else:
+                hit = valid and v == gid
+            end
+            if hit:
+                rc = _gr_fill(d, cols, e, grp, out, cap)
+            end
+        end
+        i = e + 1
+    end
+    _release(data)
+    ret rc
+end
+
+func _gr_r(name: u8*, gid: i64, grp: void*, buf: u8*, len: u64, result: void*): int:
+    res := result as i64
+    _poke(res, 0)
+    rc := _gr_find(name, gid, grp as i64, buf as i64, len as i64)
+    if rc == 0:
+        _poke(res, grp as i64)
+        ret 0
+    end
+    ret rc > 0 ? rc : 0
+end
+
+func _gr_static(name: u8*, gid: i64): void*:
+    tp := __salam_tp()
+    mut cap := _peek(tp + T_GRCAP)
+    until true:
+        if cap == 0 or _peek(tp + T_GRBUF) == 0:
+            cap = 1024
+            b := _alloc(cap)
+            if b == 0:
+                _errno(ENOMEM)
+                ret null
+            end
+            _poke(tp + T_GRBUF, b)
+            _poke(tp + T_GRCAP, cap)
+        end
+        rc := _gr_find(name, gid, tp + T_GR, _peek(tp + T_GRBUF), cap)
+        if rc == 0:
+            ret (tp + T_GR) as void*
+        end
+        if rc != ERANGE or cap >= GR_BUF_MAX:
+            if rc > 0:
+                _errno(rc as i64)
+            end
+            ret null
+        end
+        grown := realloc(_peek(tp + T_GRBUF) as void*, (cap * 2) as u64) as i64
+        if grown == 0:
+            _errno(ENOMEM)
+            ret null
+        end
+        cap *= 2
+        _poke(tp + T_GRBUF, grown)
+        _poke(tp + T_GRCAP, cap)
+    end
+end
+
+func _gr_member(d: u8*, from: i64, stop: i64, user: u8*): bool:
+    mut p := from
+    until p < stop:
+        mut q := p
+        until q < stop and d[q] != 44:
+            q++
+        end
+        if q > p and _db_same(d, p, q, user):
+            ret true
+        end
+        p = q + 1
+    end
+    ret false
+end
+
+func _gr_list(user: u8*, base: i64, out &: i64, count &: i64): int:
+    mut cap := 32 as i64
+    out = _alloc(cap * 4)
+    if out == 0:
+        ret ENOMEM
+    end
+    ids := out as u32*
+    ids[0] = base as u32
+    count = 1
+    mut n := 0 as i64
+    mut err := 0 as i64
+    data := _db_load("/etc/group" as u8*, n, err)
+    if data == 0:
+        ret err as int
+    end
+    d := data as u8*
+    mut i := 0 as i64
+    mut cols := [0 as i64, 0 as i64, 0 as i64, 0 as i64]
+    until i < n:
+        mut nc := 0
+        e := _db_cols(d, i, n, cols, 4, nc)
+        mut gid := 0 as i64
+        if nc == 4 and _db_id(d, cols[2], cols[3] - 1, gid) and _gr_member(d, cols[3], e, user):
+            cur := out as u32*
+            mut seen := false
+            repeat count in k:
+                if cur[k] == gid as u32:
+                    seen = true
+                    break
+                end
+            end
+            if not seen:
+                if count == cap:
+                    grown := realloc(out as void*, (cap * 8) as u64) as i64
+                    if grown == 0:
+                        _release(data)
+                        ret ENOMEM
+                    end
+                    out = grown
+                    cap *= 2
+                end
+                more := out as u32*
+                more[count] = gid as u32
+                count++
+            end
+        end
+        i = e + 1
+    end
+    _release(data)
+    ret 0
+end
+
 export:
+    func getgrgid(gid: u32): void*:
+        ret _gr_static(null, gid as i64)
+    end
+
+    func getgrnam(name: u8*): void*:
+        ret _gr_static(name, -1)
+    end
+
+    func getgrgid_r(gid: u32, grp: void*, buf: u8*, len: u64, result: void*): int:
+        ret _gr_r(null, gid as i64, grp, buf, len, result)
+    end
+
+    func getgrnam_r(name: u8*, grp: void*, buf: u8*, len: u64, result: void*): int:
+        ret _gr_r(name, -1, grp, buf, len, result)
+    end
+
+    func getgrouplist(user: u8*, group: u32, groups: u32*, ngroups: int*): int:
+        mut list := 0 as i64
+        mut count := 0 as i64
+        rc := _gr_list(user, group as i64, list, count)
+        if rc != 0:
+            _release(list)
+            _errno(rc as i64)
+            ret -1
+        end
+        have := ngroups[0] as i64
+        ids := list as u32*
+        repeat count in k:
+            if k < have:
+                groups[k] = ids[k]
+            end
+        end
+        _release(list)
+        ngroups[0] = count as int
+        ret count > have ? -1 : count as int
+    end
+
+    func getgroups(size: int, list: u32*): int:
+        ret _ret(_sys(SYS_GETGROUPS, size as i64, list as i64, 0)) as int
+    end
+
+    func setgroups(size: u64, list: u32*): int:
+        ret _ret(_sys(SYS_SETGROUPS, size as i64, list as i64, 0)) as int
+    end
+
+    func initgroups(user: u8*, group: u32): int:
+        mut list := 0 as i64
+        mut count := 0 as i64
+        rc := _gr_list(user, group as i64, list, count)
+        if rc != 0:
+            _release(list)
+            _errno(rc as i64)
+            ret -1
+        end
+        r := setgroups(count as u64, list as u32*)
+        _release(list)
+        ret r
+    end
+
+    func getegid(): int:
+        ret _sys(SYS_GETEGID, 0, 0, 0) as int
+    end
+
     func getpwuid(uid: u32): void*:
         ret _pw_static(null, uid as i64)
     end

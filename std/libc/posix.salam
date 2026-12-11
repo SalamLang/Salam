@@ -1,0 +1,546 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package libc
+
+const AT_SYMLINK_NOFOLLOW := 0x100
+const AT_REMOVEDIR := 0x200
+const O_PATH := 0x200000
+const SIGCHLD := 17
+const ENOENT := 2
+const EISDIR := 21
+const ENOTDIR := 20
+const EACCES := 13
+
+func _cstr_len(s: i64): i64:
+    p := s as u8*
+    mut n := 0 as i64
+    until p[n] != 0:
+        n++
+    end
+    ret n
+end
+
+func _env_count(): i64:
+    mut n := 0 as i64
+    ep := _get(ST_ENVIRON)
+    if ep == 0:
+        ret 0
+    end
+    until _peek(ep + n * 8) != 0:
+        n++
+    end
+    ret n
+end
+
+func _env_find(name: u8*, n: i64): i64:
+    ep := _get(ST_ENVIRON)
+    if ep == 0:
+        ret -1
+    end
+    mut i := 0 as i64
+    until _peek(ep + i * 8) != 0:
+        e := _peek(ep + i * 8) as u8*
+        mut k := 0 as i64
+        until k < n and e[k] == name[k]:
+            k++
+        end
+        if k == n and e[n] == 61:
+            ret i
+        end
+        i++
+    end
+    ret -1
+end
+
+func _env_own(): bool:
+    if _get(ST_ENV_OWNED) != 0:
+        ret true
+    end
+    n := _env_count()
+    fresh := _alloc((n + 1) * 8)
+    if fresh == 0:
+        ret false
+    end
+    ep := _get(ST_ENVIRON)
+    repeat n in i:
+        _poke(fresh + i * 8, _peek(ep + i * 8))
+    end
+    _poke(fresh + n * 8, 0)
+    _set(ST_ENVIRON, fresh)
+    _set(ST_ENV_OWNED, 1)
+    ret true
+end
+
+func _exec_path(file: u8*, argv: void*, envp: void*): int:
+    mut slash := false
+    mut fl := 0 as i64
+    until file[fl] != 0:
+        if file[fl] == 47:
+            slash = true
+        end
+        fl++
+    end
+    if slash:
+        ret _ret(_sys(SYS_EXECVE, file as i64, argv as i64, envp as i64)) as int
+    end
+    mut path := getenv("PATH" as u8*)
+    if path == null:
+        path = "/usr/local/bin:/bin:/usr/bin" as u8*
+    end
+    buf := _alloc(4096 + fl)
+    if buf == 0:
+        ret -1
+    end
+    bp := buf as u8*
+    mut i := 0 as i64
+    mut err := ENOENT as i64
+    until true:
+        mut j := 0 as i64
+        until path[i] != 0 and path[i] != 58:
+            if j < 4000:
+                bp[j] = path[i]
+                j++
+            end
+            i++
+        end
+        if j == 0:
+            bp[j] = 46
+            j++
+        end
+        bp[j] = 47
+        j++
+        _copy_fwd(buf + j, file as i64, fl + 1)
+        r := _sys(SYS_EXECVE, buf, argv as i64, envp as i64)
+        if r != -ENOENT and r != -ENOTDIR:
+            err = -r
+        end
+        if path[i] == 0:
+            break
+        end
+        i++
+    end
+    _release(buf)
+    _set(ST_ERRNO, err)
+    ret -1
+end
+
+export:
+    func access(path: u8*, mode: int): int:
+        ret _ret(_sys6(SYS_FACCESSAT, AT_FDCWD, path as i64, mode as i64, 0, 0, 0)) as int
+    end
+
+    func unlink(path: u8*): int:
+        ret _ret(_sys(SYS_UNLINKAT, AT_FDCWD, path as i64, 0)) as int
+    end
+
+    func rmdir(path: u8*): int:
+        ret _ret(_sys(SYS_UNLINKAT, AT_FDCWD, path as i64, AT_REMOVEDIR)) as int
+    end
+
+    func remove(path: u8*): int:
+        r := _sys(SYS_UNLINKAT, AT_FDCWD, path as i64, 0)
+        if r == -EISDIR or r == -1:
+            ret _ret(_sys(SYS_UNLINKAT, AT_FDCWD, path as i64, AT_REMOVEDIR)) as int
+        end
+        ret _ret(r) as int
+    end
+
+    func mkdir(path: u8*, mode: int): int:
+        ret _ret(_sys(SYS_MKDIRAT, AT_FDCWD, path as i64, mode as i64)) as int
+    end
+
+    func rename(old: u8*, nw: u8*): int:
+        ret _ret(_sys6(SYS_RENAMEAT2, AT_FDCWD, old as i64, AT_FDCWD, nw as i64, 0, 0)) as int
+    end
+
+    func chdir(path: u8*): int:
+        ret _ret(_sys(SYS_CHDIR, path as i64, 0, 0)) as int
+    end
+
+    func getcwd(buf: void*, size: u64): void*:
+        mut b := buf as i64
+        mut cap := size as i64
+        if b == 0:
+            cap = cap == 0 ? 4096 as i64 : cap
+            b = _alloc(cap)
+            if b == 0:
+                ret null
+            end
+        end
+        r := _sys(SYS_GETCWD, b, cap, 0)
+        if _fail(r):
+            _set(ST_ERRNO, -r)
+            if buf == null:
+                _release(b)
+            end
+            ret null
+        end
+        ret b as void*
+    end
+
+    func chmod(path: u8*, mode: int): int:
+        ret _ret(_sys(SYS_FCHMODAT, AT_FDCWD, path as i64, mode as i64)) as int
+    end
+
+    func readlink(path: u8*, buf: void*, size: u64): i64:
+        ret _ret(_sys6(SYS_READLINKAT, AT_FDCWD, path as i64, buf as i64, size as i64, 0, 0))
+    end
+
+    func stat(path: u8*, buf: void*): int:
+        ret _ret(_sys6(SYS_NEWFSTATAT, AT_FDCWD, path as i64, buf as i64, 0, 0, 0)) as int
+    end
+
+    func stat64(path: u8*, buf: void*): int:
+        ret stat(path, buf)
+    end
+
+    func lstat(path: u8*, buf: void*): int:
+        ret _ret(
+            _sys6(SYS_NEWFSTATAT, AT_FDCWD, path as i64, buf as i64, AT_SYMLINK_NOFOLLOW, 0, 0)
+        ) as int
+    end
+
+    func fstat(fd: int, buf: void*): int:
+        ret _ret(_sys(SYS_FSTAT, fd as i64, buf as i64, 0)) as int
+    end
+
+    func realpath(path: u8*, out: void*): void*:
+        fd := _sys(SYS_OPENAT, AT_FDCWD, path as i64, O_PATH | O_CLOEXEC)
+        if _fail(fd):
+            _set(ST_ERRNO, -fd)
+            ret null
+        end
+        link := _st + ST_SCRATCH + SC_PUN + 448
+        lp := link as u8*
+        pre := "/proc/self/fd/" as u8*
+        mut n := 0 as i64
+        until pre[n] != 0:
+            lp[n] = pre[n]
+            n++
+        end
+        mut digits := 0 as i64
+        mut x := fd
+        until true:
+            digits++
+            x /= 10
+            if x == 0:
+                break
+            end
+        end
+        x = fd
+        repeat digits in k:
+            lp[n + digits - 1 - k] = (48 + (x % 10)) as u8
+            x /= 10
+        end
+        lp[n + digits] = 0
+        mut dst := out as i64
+        if dst == 0:
+            dst = _alloc(4096)
+            if dst == 0:
+                _sys(SYS_CLOSE, fd, 0, 0)
+                ret null
+            end
+        end
+        r := _sys6(SYS_READLINKAT, AT_FDCWD, link, dst, 4095, 0, 0)
+        _sys(SYS_CLOSE, fd, 0, 0)
+        if _fail(r):
+            _set(ST_ERRNO, -r)
+            if out == null:
+                _release(dst)
+            end
+            ret null
+        end
+        dp := dst as u8*
+        dp[r] = 0
+        ret dst as void*
+    end
+
+    func fsync(fd: int): int:
+        ret _ret(_sys(SYS_FSYNC, fd as i64, 0, 0)) as int
+    end
+
+    func dup(fd: int): int:
+        ret _ret(_sys(SYS_DUP, fd as i64, 0, 0)) as int
+    end
+
+    func dup2(src: int, dst: int): int:
+        if src == dst:
+            r := _sys(SYS_FCNTL, src as i64, 1, 0)
+            if _fail(r):
+                ret _ret(r) as int
+            end
+            ret dst
+        end
+        ret _ret(_sys(SYS_DUP3, src as i64, dst as i64, 0)) as int
+    end
+
+    func pipe2(fds: void*, flags: int): int:
+        ret _ret(_sys(SYS_PIPE2, fds as i64, flags as i64, 0)) as int
+    end
+
+    func pipe(fds: void*): int:
+        ret pipe2(fds, 0)
+    end
+
+    func fcntl(fd: int, cmd: int, arg: i64): int:
+        ret _ret(_sys(SYS_FCNTL, fd as i64, cmd as i64, arg)) as int
+    end
+
+    func ioctl(fd: int, req: u64, arg: i64): int:
+        ret _ret(_sys(SYS_IOCTL, fd as i64, req as i64, arg)) as int
+    end
+
+    func poll(fds: void*, n: u64, timeout: int): int:
+        mut ts := 0 as i64
+        if timeout >= 0:
+            ts = _st + ST_SCRATCH + SC_PUN + 400
+            _poke(ts, (timeout / 1000) as i64)
+            _poke(ts + 8, ((timeout % 1000) as i64) * 1000000)
+        end
+        ret _ret(_sys6(SYS_PPOLL, fds as i64, n as i64, ts, 0, 8, 0)) as int
+    end
+
+    func getuid(): int:
+        ret _sys(SYS_GETUID, 0, 0, 0) as int
+    end
+
+    func geteuid(): int:
+        ret _sys(SYS_GETEUID, 0, 0, 0) as int
+    end
+
+    func getgid(): int:
+        ret _sys(SYS_GETGID, 0, 0, 0) as int
+    end
+
+    func kill(pid: int, sig: int): int:
+        ret _ret(_sys(SYS_KILL, pid as i64, sig as i64, 0)) as int
+    end
+
+    func nanosleep(req: void*, rem: void*): int:
+        ret _ret(_sys(SYS_NANOSLEEP, req as i64, rem as i64, 0)) as int
+    end
+
+    func usleep(us: u32): int:
+        ts := _st + ST_SCRATCH + SC_PUN + 400
+        _poke(ts, (us / 1000000) as i64)
+        _poke(ts + 8, ((us % 1000000) as i64) * 1000)
+        ret _ret(_sys(SYS_NANOSLEEP, ts, 0, 0)) as int
+    end
+
+    func sleep(sec: u32): u32:
+        ts := _st + ST_SCRATCH + SC_PUN + 400
+        _poke(ts, sec as i64)
+        _poke(ts + 8, 0)
+        if _fail(_sys(SYS_NANOSLEEP, ts, ts, 0)):
+            ret _peek(ts) as u32
+        end
+        ret 0
+    end
+
+    func sched_yield(): int:
+        ret _sys(SYS_SCHED_YIELD, 0, 0, 0) as int
+    end
+
+    func getpagesize(): int:
+        ret PAGE
+    end
+
+    func sysconf(name: int): i64:
+        if name == 30:
+            ret PAGE
+        end
+        if name == 84 or name == 83:
+            set := _st + ST_SCRATCH + SC_PUN + 448
+            r := _sys(SYS_SCHED_GETAFFINITY, 0, 128, set)
+            if _fail(r) or r <= 0:
+                ret 1
+            end
+            mut cpus := 0 as i64
+            bp := set as u8*
+            repeat r in i:
+                mut b := bp[i] as int
+                until b != 0:
+                    cpus += (b & 1) as i64
+                    b >>= 1
+                end
+            end
+            ret cpus > 0 ? cpus : 1 as i64
+        end
+        if name == 2:
+            ret 100
+        end
+        _set(ST_ERRNO, EINVAL)
+        ret -1
+    end
+
+    func getauxval(kind: u64): u64:
+        mut ap := _get(ST_AUXV)
+        if ap == 0:
+            ret 0
+        end
+        until _peek(ap) != 0:
+            if _peek(ap) == (kind as i64):
+                ret _peek(ap + 8) as u64
+            end
+            ap += 16
+        end
+        ret 0
+    end
+
+    func mmap(addr: void*, len: u64, prot: int, flags: int, fd: int, off: i64): void*:
+        r := _sys6(SYS_MMAP, addr as i64, len as i64, prot as i64, flags as i64, fd as i64, off)
+        if _fail(r):
+            _set(ST_ERRNO, -r)
+            ret (-1 as i64) as void*
+        end
+        ret r as void*
+    end
+
+    func munmap(addr: void*, len: u64): int:
+        ret _ret(_sys(SYS_MUNMAP, addr as i64, len as i64, 0)) as int
+    end
+
+    func mprotect(addr: void*, len: u64, prot: int): int:
+        ret _ret(_sys(SYS_MPROTECT, addr as i64, len as i64, prot as i64)) as int
+    end
+
+    func getrandom(buf: void*, n: u64, flags: u32): i64:
+        ret _ret(_sys(SYS_GETRANDOM, buf as i64, n as i64, flags as i64))
+    end
+
+    func fork(): int:
+        fflush(null)
+        ret _ret(_sys6(SYS_CLONE, SIGCHLD, 0, 0, 0, 0, 0)) as int
+    end
+
+    func execve(path: u8*, argv: void*, envp: void*): int:
+        ret _ret(_sys(SYS_EXECVE, path as i64, argv as i64, envp as i64)) as int
+    end
+
+    func execvp(file: u8*, argv: void*): int:
+        ret _exec_path(file, argv, _get(ST_ENVIRON) as void*)
+    end
+
+    func execv(path: u8*, argv: void*): int:
+        ret execve(path, argv, _get(ST_ENVIRON) as void*)
+    end
+
+    func waitpid(pid: int, status: void*, options: int): int:
+        mut r := 0 as i64
+        until true:
+            r = _sys6(SYS_WAIT4, pid as i64, status as i64, options as i64, 0, 0, 0)
+            if r != -EINTR:
+                break
+            end
+        end
+        ret _ret(r) as int
+    end
+
+    func setsid(): int:
+        ret _ret(_sys(SYS_SETSID, 0, 0, 0)) as int
+    end
+
+    func setpgid(pid: int, group: int): int:
+        ret _ret(_sys(SYS_SETPGID, pid as i64, group as i64, 0)) as int
+    end
+
+    func getpgid(pid: int): int:
+        ret _ret(_sys(SYS_GETPGID, pid as i64, 0, 0)) as int
+    end
+
+    func system(cmd: u8*): int:
+        if cmd == null:
+            ret 1
+        end
+        argv := _alloc(32)
+        _poke(argv, ("sh" as void*) as i64)
+        _poke(argv + 8, ("-c" as void*) as i64)
+        _poke(argv + 16, cmd as i64)
+        _poke(argv + 24, 0)
+        pid := fork()
+        if pid == 0:
+            _sys(SYS_EXECVE, ("/bin/sh" as void*) as i64, argv, _get(ST_ENVIRON))
+            _exit(127)
+        end
+        _release(argv)
+        if pid < 0:
+            ret -1
+        end
+        st := _st + ST_SCRATCH + SC_PUN + 400
+        _poke(st, 0)
+        if waitpid(pid, st as void*, 0) < 0:
+            ret -1
+        end
+        ret (_peek(st) & 0xFFFFFFFF) as int
+    end
+
+    func setenv(name: u8*, value: u8*, overwrite: int): int:
+        n := _cstr_len(name as i64)
+        if n == 0 or memchr(name as void*, 61, n as u64) != null:
+            _set(ST_ERRNO, EINVAL)
+            ret -1
+        end
+        at := _env_find(name, n)
+        if at >= 0 and overwrite == 0:
+            ret 0
+        end
+        if not _env_own():
+            ret -1
+        end
+        vn := _cstr_len(value as i64)
+        e := _alloc(n + vn + 2)
+        if e == 0:
+            ret -1
+        end
+        _copy_fwd(e, name as i64, n)
+        ep := e as u8*
+        ep[n] = 61
+        _copy_fwd(e + n + 1, value as i64, vn + 1)
+        if at >= 0:
+            _poke(_get(ST_ENVIRON) + at * 8, e)
+            ret 0
+        end
+        cnt := _env_count()
+        grown := realloc(_get(ST_ENVIRON) as void*, ((cnt + 2) * 8) as u64) as i64
+        if grown == 0:
+            ret -1
+        end
+        _poke(grown + cnt * 8, e)
+        _poke(grown + (cnt + 1) * 8, 0)
+        _set(ST_ENVIRON, grown)
+        ret 0
+    end
+
+    func unsetenv(name: u8*): int:
+        n := _cstr_len(name as i64)
+        if n == 0:
+            _set(ST_ERRNO, EINVAL)
+            ret -1
+        end
+        if not _env_own():
+            ret -1
+        end
+        mut at := _env_find(name, n)
+        until at >= 0:
+            ep := _get(ST_ENVIRON)
+            mut i := at
+            until _peek(ep + i * 8) != 0:
+                _poke(ep + i * 8, _peek(ep + (i + 1) * 8))
+                i++
+            end
+            at = _env_find(name, n)
+        end
+        ret 0
+    end
+end

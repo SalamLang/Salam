@@ -286,7 +286,34 @@ func page_may_drop_images(opt &: Dr, a &: at.Ast, prog: int, path: str): bool:
     ret true
 end
 
+func llvm_link_salam_libc(lgr: lg.Logger, opt &: Dr, llpath: str, o &: lv.Options): int:
+    final_exe := o.output_file
+    g_ll_tmp_seq++
+    tobj := os.TempDir() + "/salam-obj-" + driver_pid() + "-" + time.NowMicros() + "-" +
+        g_ll_tmp_seq + ".o"
+    o.output_mode = lv.LV_OUT_OBJ
+    o.output_file = tobj.Copy()
+    mut obj_err := ""
+    orc := lv.NativeRunHeld(lgr, llpath, o, obj_err)
+    o.output_mode = lv.LV_OUT_EXEC
+    o.output_file = final_exe
+    if orc != 0:
+        if str.Len(obj_err) > 0:
+            lg.Log(lgr, lg.PH_DRIVER, lg.LOG_ERROR, obj_err)
+        end
+        ret orc
+    end
+    rc := builtin_link_mode(lgr, tobj, final_exe, opt.llvm_target, o, "builtin")
+    if not opt.keep_temp:
+        _rmo := os.Remove(tobj)
+    end
+    ret rc
+end
+
 func llvm_link_with_fallback(lgr: lg.Logger, opt &: Dr, llpath: str, o &: lv.Options): int:
+    if str.Equals(o.libc, "salam") and o.output_mode == lv.LV_OUT_EXEC and str.Len(opt.lib_kind) == 0:
+        ret llvm_link_salam_libc(lgr, opt, llpath, o)
+    end
     mut held := ""
     mut rc := lv.NativeRunHeld(lgr, llpath, o, held)
     if rc != 0 and o.output_mode == lv.LV_OUT_EXEC and str.Len(
@@ -342,6 +369,9 @@ pub func Llvm(opt &: Dr): int:
             lg.LOG_ERROR,
             co.Format1(i18.Tr("unknown language pack '%s'"), co.ArgStr(opt.lang))
         )
+        ret 2
+    end
+    if not libc_prepare(lgr, opt):
         ret 2
     end
     mut entry := lp.Entry(pack)
@@ -560,6 +590,7 @@ pub func Llvm(opt &: Dr): int:
     o.lib_mode = is_lib
     o.protect = opt.protect
     o.static_pie = opt.static_pie
+    o.libc = opt.libc
     if opt.protect and target_is_freestanding(opt.llvm_target):
         lg.Log(
             lgr,

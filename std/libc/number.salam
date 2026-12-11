@@ -1,0 +1,846 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package libc
+
+extern:
+    func salam_strtod(s: u8*, endp: void*): f64
+    func salam_dtoa_fmt(bits: u64, prec: int, kind: int, out: u8*, cap: int): int
+end
+
+const PF_MINUS := 1
+const PF_PLUS := 2
+const PF_SPACE := 4
+const PF_ALT := 8
+const PF_ZERO := 16
+const NUM_INTS := 16
+const NUM_FLTS := 8
+
+func _is_space(c: u8): bool:
+    ret c == 32 or (c >= 9 and c <= 13)
+end
+
+func _digit_val(c: u8): int:
+    if c >= 48 and c <= 57:
+        ret (c as int) - 48
+    end
+    lc := (c as int) | 32
+    if lc >= 97 and lc <= 122:
+        ret lc - 87
+    end
+    ret 99
+end
+
+func _strtou(s: u8*, endp: void*, base0: int, neg &: bool, over &: bool): u64:
+    mut i := 0 as i64
+    until _is_space(s[i]):
+        i++
+    end
+    neg = false
+    over = false
+    if s[i] == 43 or s[i] == 45:
+        neg = s[i] == 45
+        i++
+    end
+    mut base := base0
+    if (base == 0 or base == 16) and s[i] == 48 and ((s[i + 1] as int) | 32) == 120 and _digit_val(
+        s[i + 2]
+    ) < 16:
+        i += 2
+        base = 16
+    else base == 0:
+        base = s[i] == 48 ? 8 : 10
+    end
+    mut acc := 0 as u64
+    mut any := false
+    if base >= 2 and base <= 36:
+        b := base as u64
+        lim := (0xFFFFFFFFFFFFFFFF as u64) / b
+        until _digit_val(s[i]) < base:
+            d := _digit_val(s[i]) as u64
+            if acc > lim or acc * b > (0xFFFFFFFFFFFFFFFF as u64) - d:
+                over = true
+            else:
+                acc = acc * b + d
+            end
+            any = true
+            i++
+        end
+    end
+    if endp != null:
+        ep := endp as i64*
+        ep[0] = any ? (s as i64) + i : s as i64
+    end
+    ret acc
+end
+
+func _pf_out(buf: u8*, cap: i64, pos: i64, c: u8): i64:
+    if pos < cap - 1:
+        buf[pos] = c
+    end
+    ret pos + 1
+end
+
+func _pf_pad(buf: u8*, cap: i64, pos0: i64, c: u8, n: i64): i64:
+    mut pos := pos0
+    repeat n:
+        pos = _pf_out(buf, cap, pos, c)
+    end
+    ret pos
+end
+
+func _pf_text(buf: u8*, cap: i64, pos0: i64, p: u8*, n: i64): i64:
+    mut pos := pos0
+    mut i := 0 as i64
+    until i < n:
+        pos = _pf_out(buf, cap, pos, p[i])
+        i++
+    end
+    ret pos
+end
+
+func _pf_field(
+    buf: u8*,
+    cap: i64,
+    pos0: i64,
+    pre: u8*,
+    npre: i64,
+    body: u8*,
+    nbody: i64,
+    zeros: i64,
+    width: i64,
+    flags: int
+): i64:
+    total := npre + zeros + nbody
+    pad := width > total ? width - total : 0 as i64
+    mut pos := pos0
+    if (flags & PF_MINUS) == 0 and (flags & PF_ZERO) == 0:
+        pos = _pf_pad(buf, cap, pos, 32, pad)
+    end
+    pos = _pf_text(buf, cap, pos, pre, npre)
+    if (flags & PF_MINUS) == 0 and (flags & PF_ZERO) != 0:
+        pos = _pf_pad(buf, cap, pos, 48, pad)
+    end
+    pos = _pf_pad(buf, cap, pos, 48, zeros)
+    pos = _pf_text(buf, cap, pos, body, nbody)
+    if (flags & PF_MINUS) != 0:
+        pos = _pf_pad(buf, cap, pos, 32, pad)
+    end
+    ret pos
+end
+
+func _pf_int(
+    buf: u8*, cap: i64, pos: i64, v: u64, neg: bool, conv: u8, flags: int, width: i64, prec: i64
+): i64:
+    tmp := (_st + ST_SCRATCH + SC_PUN + 16) as u8*
+    mut base := 10 as u64
+    mut upper := false
+    if conv == 120 or conv == 112:
+        base = 16
+    else conv == 88:
+        base = 16
+        upper = true
+    else conv == 111:
+        base = 8
+    end
+    mut n := 0 as i64
+    mut x := v
+    until x != 0:
+        d := (x % base) as int
+        if d < 10:
+            tmp[n] = (48 + d) as u8
+        else:
+            tmp[n] = ((upper ? 55 : 87) + d) as u8
+        end
+        x /= base
+        n++
+    end
+    if n == 0 and prec != 0:
+        tmp[0] = 48
+        n = 1
+    end
+    mut i := 0 as i64
+    until i < n / 2:
+        t := tmp[i]
+        tmp[i] = tmp[n - 1 - i]
+        tmp[n - 1 - i] = t
+        i++
+    end
+    pre := (_st + ST_SCRATCH + SC_PUN + 8) as u8*
+    mut np := 0 as i64
+    if neg:
+        pre[0] = 45
+        np = 1
+    else (flags & PF_PLUS) != 0 and conv != 117 and base == 10:
+        pre[0] = 43
+        np = 1
+    else (flags & PF_SPACE) != 0 and conv != 117 and base == 10:
+        pre[0] = 32
+        np = 1
+    end
+    if conv == 112 or ((flags & PF_ALT) != 0 and base == 16 and v != 0):
+        pre[np] = 48
+        pre[np + 1] = upper ? 88 as u8 : 120 as u8
+        np += 2
+    end
+    mut zeros := 0 as i64
+    if prec > n:
+        zeros = prec - n
+    end
+    if (flags & PF_ALT) != 0 and base == 8 and zeros == 0 and (n == 0 or tmp[0] != 48):
+        zeros = 1
+    end
+    mut fl := flags
+    if prec >= 0:
+        fl &= ~PF_ZERO
+    end
+    ret _pf_field(buf, cap, pos, pre, np, tmp, n, zeros, width, fl)
+end
+
+func _pf_float(
+    buf: u8*, cap: i64, pos: i64, d: f64, conv: u8, flags: int, width: i64, prec0: i64
+): i64:
+    fp := (_st + ST_SCRATCH + SC_PUN) as f64*
+    fp[0] = d
+    up := (_st + ST_SCRATCH + SC_PUN) as u64*
+    bits := up[0]
+    lower := ((conv as int) | 32) as u8
+    mut kind := lower as int
+    if kind != 101 and kind != 102 and kind != 103:
+        kind = 103
+    end
+    prec := prec0 < 0 ? 6 as i64 : prec0
+    tmp := (_st + ST_SCRATCH + SC_PUN + 64) as u8*
+    n0 := salam_dtoa_fmt(bits, prec as int, kind, tmp, 380)
+    if n0 < 0:
+        ret pos
+    end
+    mut n := n0 as i64
+    if conv != lower:
+        repeat n in k:
+            c := tmp[k]
+            if c >= 97 and c <= 122:
+                tmp[k] = c - 32
+            end
+        end
+    end
+    mut body := tmp
+    pre := (_st + ST_SCRATCH + SC_PUN + 8) as u8*
+    mut np := 0 as i64
+    if n > 0 and tmp[0] == 45:
+        pre[0] = 45
+        np = 1
+        body = ((tmp as i64) + 1) as u8*
+        n--
+    else (flags & PF_PLUS) != 0:
+        pre[0] = 43
+        np = 1
+    else (flags & PF_SPACE) != 0:
+        pre[0] = 32
+        np = 1
+    end
+    mut fl := flags
+    finite := ((bits >> 52) & 0x7FF) != 0x7FF
+    if not finite:
+        fl &= ~PF_ZERO
+    end
+    ret _pf_field(buf, cap, pos, pre, np, body, n, 0, width, fl)
+end
+
+func _vformat(buf: u8*, cap: i64, fmt: u8*, ints: i64*, flts: f64*): i64:
+    mut pos := 0 as i64
+    mut ai := 0
+    mut af := 0
+    mut i := 0 as i64
+    until fmt[i] != 0:
+        c := fmt[i]
+        if c != 37:
+            pos = _pf_out(buf, cap, pos, c)
+            i++
+            continue
+        end
+        i++
+        mut flags := 0
+        until true:
+            f := fmt[i]
+            if f == 45:
+                flags |= PF_MINUS
+            else f == 43:
+                flags |= PF_PLUS
+            else f == 32:
+                flags |= PF_SPACE
+            else f == 35:
+                flags |= PF_ALT
+            else f == 48:
+                flags |= PF_ZERO
+            else:
+                break
+            end
+            i++
+        end
+        mut width := 0 as i64
+        if fmt[i] == 42:
+            width = (ai < NUM_INTS ? ints[ai] as i32 : 0 as i32) as i64
+            ai++
+            if width < 0:
+                flags |= PF_MINUS
+                width = -width
+            end
+            i++
+        else:
+            until fmt[i] >= 48 and fmt[i] <= 57:
+                width = width * 10 + ((fmt[i] as int) - 48) as i64
+                i++
+            end
+        end
+        mut prec := -1 as i64
+        if fmt[i] == 46:
+            i++
+            prec = 0
+            if fmt[i] == 42:
+                prec = (ai < NUM_INTS ? ints[ai] as i32 : 0 as i32) as i64
+                ai++
+                if prec < 0:
+                    prec = -1
+                end
+                i++
+            else:
+                until fmt[i] >= 48 and fmt[i] <= 57:
+                    prec = prec * 10 + ((fmt[i] as int) - 48) as i64
+                    i++
+                end
+            end
+        end
+        mut size := 0
+        until true:
+            l := fmt[i]
+            if l == 104:
+                size--
+            else l == 108 or l == 106 or l == 122 or l == 116 or l == 76 or l == 113:
+                size = 2
+            else:
+                break
+            end
+            i++
+        end
+        conv := fmt[i]
+        if conv == 0:
+            break
+        end
+        i++
+        if conv == 37:
+            pos = _pf_out(buf, cap, pos, 37)
+            continue
+        end
+        if conv == 102 or conv == 70 or conv == 101 or conv == 69 or conv == 103 or conv == 71 or
+            conv == 97 or conv == 65:
+            mut dv := 0.0
+            if af < NUM_FLTS:
+                dv = flts[af]
+            end
+            af++
+            pos = _pf_float(buf, cap, pos, dv, conv, flags, width, prec)
+            continue
+        end
+        mut raw := 0 as i64
+        if ai < NUM_INTS:
+            raw = ints[ai]
+        end
+        ai++
+        if conv == 115:
+            mut sp := raw as u8*
+            if raw == 0:
+                sp = "(null)" as u8*
+            end
+            mut n := 0 as i64
+            until sp[n] != 0 and (prec < 0 or n < prec):
+                n++
+            end
+            pos = _pf_field(buf, cap, pos, sp, 0, sp, n, 0, width, flags & PF_MINUS)
+            continue
+        end
+        if conv == 99:
+            cb := (_st + ST_SCRATCH + SC_PUN + 24) as u8*
+            cb[0] = (raw & 255) as u8
+            pos = _pf_field(buf, cap, pos, cb, 0, cb, 1, 0, width, flags & PF_MINUS)
+            continue
+        end
+        if conv == 112:
+            pos = _pf_int(buf, cap, pos, raw as u64, false, 112, flags, width, prec)
+            continue
+        end
+        if conv == 110:
+            continue
+        end
+        signed := conv == 100 or conv == 105
+        mut v := raw
+        if size == 0:
+            v = signed ? (raw as i32) as i64 : ((raw as u64) & 0xFFFFFFFF) as i64
+        else size == -1:
+            v = signed ? (raw as i16) as i64 : ((raw as u64) & 0xFFFF) as i64
+        else size <= -2:
+            v = signed ? (raw as i8) as i64 : ((raw as u64) & 0xFF) as i64
+        end
+        if signed and v < 0:
+            pos = _pf_int(buf, cap, pos, (0 as u64) - (v as u64), true, 100, flags, width, prec)
+        else:
+            pos = _pf_int(
+                buf, cap, pos, v as u64, false, signed ? 100 as u8 : conv, flags, width, prec
+            )
+        end
+    end
+    if cap > 0:
+        buf[pos < cap ? pos : cap - 1] = 0
+    end
+    ret pos
+end
+
+func _pf_ints(a: i64*, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64, k: i64):
+    a[0] = b
+    a[1] = c
+    a[2] = d
+    a[3] = e
+    a[4] = f
+    a[5] = g
+    a[6] = h
+    a[7] = k
+end
+
+func _pf_args(
+    a0: i64,
+    a1: i64,
+    a2: i64,
+    a3: i64,
+    a4: i64,
+    a5: i64,
+    a6: i64,
+    a7: i64,
+    a8: i64,
+    a9: i64,
+    a10: i64,
+    a11: i64,
+    a12: i64,
+    a13: i64,
+    a14: i64,
+    a15: i64,
+    d0: f64,
+    d1: f64,
+    d2: f64,
+    d3: f64,
+    d4: f64,
+    d5: f64,
+    d6: f64,
+    d7: f64
+):
+    ints := (_st + ST_SCRATCH + SC_INTS) as i64*
+    _pf_ints(ints, a0, a1, a2, a3, a4, a5, a6, a7)
+    _pf_ints(((ints as i64) + 64) as i64*, a8, a9, a10, a11, a12, a13, a14, a15)
+    flts := (_st + ST_SCRATCH + SC_FLTS) as f64*
+    flts[0] = d0
+    flts[1] = d1
+    flts[2] = d2
+    flts[3] = d3
+    flts[4] = d4
+    flts[5] = d5
+    flts[6] = d6
+    flts[7] = d7
+end
+
+func _pf_fd(fd: int, fmt: u8*): int:
+    ints := (_st + ST_SCRATCH + SC_INTS) as i64*
+    flts := (_st + ST_SCRATCH + SC_FLTS) as f64*
+    n := _vformat(null, 0, fmt, ints, flts)
+    p := _alloc(n + 1)
+    if p == 0:
+        ret -1
+    end
+    _vformat(p as u8*, n + 1, fmt, ints, flts)
+    if fd == 1:
+        f := _std(ST_STDOUT, 1)
+        _fwrite(f, p, n)
+    else:
+        if fd == 2:
+            _flush(_std(ST_STDOUT, 1))
+        end
+        _write_all(fd as i64, p, n)
+    end
+    _release(p)
+    ret n as int
+end
+
+func _sqrt_bits(x: u64): u64:
+    sign := x >> 63
+    ex := ((x >> 52) & 0x7FF) as i64
+    fr := x & 0xFFFFFFFFFFFFF
+    if ex == 0x7FF:
+        if fr != 0 or sign == 0:
+            ret x
+        end
+        ret 0x7FF8000000000000
+    end
+    if ex == 0 and fr == 0:
+        ret x
+    end
+    if sign != 0:
+        ret 0x7FF8000000000000
+    end
+    mut m := fr
+    mut e := ex - 1075
+    if ex == 0:
+        e = -1074
+        until (m & 0x10000000000000) == 0:
+            m <<= 1
+            e--
+        end
+    else:
+        m |= 0x10000000000000
+    end
+    if (e & 1) != 0:
+        m <<= 1
+        e--
+    end
+    mut q := 0 as u64
+    mut r := 0 as u64
+    mut bit := 105
+    until bit > 0:
+        hi := bit >= 52 ? (m >> ((bit - 52) as u64)) & 1 : 0 as u64
+        lo := bit - 1 >= 52 ? (m >> ((bit - 53) as u64)) & 1 : 0 as u64
+        r = (r << 2) | (hi << 1) | lo
+        t := (q << 2) | 1
+        if r >= t:
+            r -= t
+            q = (q << 1) | 1
+        else:
+            q <<= 1
+        end
+        bit -= 2
+    end
+    if r > q:
+        q++
+    end
+    ret ((((e / 2) + 26 + 1022) as u64) << 52) + q
+end
+
+export:
+    func strtoll(s: u8*, endp: void*, base: int): i64:
+        mut neg := false
+        mut over := false
+        v := _strtou(s, endp, base, neg, over)
+        if neg:
+            if over or v > (0x8000000000000000 as u64):
+                _set(ST_ERRNO, ERANGE)
+                ret 0x8000000000000000 as i64
+            end
+            ret ((0 as u64) - v) as i64
+        end
+        if over or v > (0x7FFFFFFFFFFFFFFF as u64):
+            _set(ST_ERRNO, ERANGE)
+            ret 0x7FFFFFFFFFFFFFFF
+        end
+        ret v as i64
+    end
+
+    func strtol(s: u8*, endp: void*, base: int): i64:
+        ret strtoll(s, endp, base)
+    end
+
+    func strtoull(s: u8*, endp: void*, base: int): u64:
+        mut neg := false
+        mut over := false
+        v := _strtou(s, endp, base, neg, over)
+        if over:
+            _set(ST_ERRNO, ERANGE)
+            ret 0xFFFFFFFFFFFFFFFF
+        end
+        ret neg ? (0 as u64) - v : v
+    end
+
+    func strtoul(s: u8*, endp: void*, base: int): u64:
+        ret strtoull(s, endp, base)
+    end
+
+    func atoi(s: u8*): int:
+        ret strtoll(s, null, 10) as int
+    end
+
+    func atol(s: u8*): i64:
+        ret strtoll(s, null, 10)
+    end
+
+    func strtod(s: u8*, endp: void*): f64:
+        ret salam_strtod(s, endp)
+    end
+
+    func atof(s: u8*): f64:
+        ret salam_strtod(s, null)
+    end
+
+    func snprintf(
+        buf: u8*,
+        cap: u64,
+        fmt: u8*,
+        a0: i64,
+        a1: i64,
+        a2: i64,
+        a3: i64,
+        a4: i64,
+        a5: i64,
+        a6: i64,
+        a7: i64,
+        a8: i64,
+        a9: i64,
+        a10: i64,
+        a11: i64,
+        a12: i64,
+        a13: i64,
+        a14: i64,
+        a15: i64,
+        d0: f64,
+        d1: f64,
+        d2: f64,
+        d3: f64,
+        d4: f64,
+        d5: f64,
+        d6: f64,
+        d7: f64
+    ): int:
+        _pf_args(
+            a0,
+            a1,
+            a2,
+            a3,
+            a4,
+            a5,
+            a6,
+            a7,
+            a8,
+            a9,
+            a10,
+            a11,
+            a12,
+            a13,
+            a14,
+            a15,
+            d0,
+            d1,
+            d2,
+            d3,
+            d4,
+            d5,
+            d6,
+            d7
+        )
+        ints := (_st + ST_SCRATCH + SC_INTS) as i64*
+        flts := (_st + ST_SCRATCH + SC_FLTS) as f64*
+        ret _vformat(buf, cap as i64, fmt, ints, flts) as int
+    end
+
+    func sprintf(
+        buf: u8*,
+        fmt: u8*,
+        a0: i64,
+        a1: i64,
+        a2: i64,
+        a3: i64,
+        a4: i64,
+        a5: i64,
+        a6: i64,
+        a7: i64,
+        a8: i64,
+        a9: i64,
+        a10: i64,
+        a11: i64,
+        a12: i64,
+        a13: i64,
+        a14: i64,
+        a15: i64,
+        d0: f64,
+        d1: f64,
+        d2: f64,
+        d3: f64,
+        d4: f64,
+        d5: f64,
+        d6: f64,
+        d7: f64
+    ): int:
+        _pf_args(
+            a0,
+            a1,
+            a2,
+            a3,
+            a4,
+            a5,
+            a6,
+            a7,
+            a8,
+            a9,
+            a10,
+            a11,
+            a12,
+            a13,
+            a14,
+            a15,
+            d0,
+            d1,
+            d2,
+            d3,
+            d4,
+            d5,
+            d6,
+            d7
+        )
+        ints := (_st + ST_SCRATCH + SC_INTS) as i64*
+        flts := (_st + ST_SCRATCH + SC_FLTS) as f64*
+        ret _vformat(buf, 0x7FFFFFFF, fmt, ints, flts) as int
+    end
+
+    func printf(
+        fmt: u8*,
+        a0: i64,
+        a1: i64,
+        a2: i64,
+        a3: i64,
+        a4: i64,
+        a5: i64,
+        a6: i64,
+        a7: i64,
+        a8: i64,
+        a9: i64,
+        a10: i64,
+        a11: i64,
+        a12: i64,
+        a13: i64,
+        a14: i64,
+        a15: i64,
+        d0: f64,
+        d1: f64,
+        d2: f64,
+        d3: f64,
+        d4: f64,
+        d5: f64,
+        d6: f64,
+        d7: f64
+    ): int:
+        _pf_args(
+            a0,
+            a1,
+            a2,
+            a3,
+            a4,
+            a5,
+            a6,
+            a7,
+            a8,
+            a9,
+            a10,
+            a11,
+            a12,
+            a13,
+            a14,
+            a15,
+            d0,
+            d1,
+            d2,
+            d3,
+            d4,
+            d5,
+            d6,
+            d7
+        )
+        ret _pf_fd(1, fmt)
+    end
+
+    func dprintf(
+        fd: int,
+        fmt: u8*,
+        a0: i64,
+        a1: i64,
+        a2: i64,
+        a3: i64,
+        a4: i64,
+        a5: i64,
+        a6: i64,
+        a7: i64,
+        a8: i64,
+        a9: i64,
+        a10: i64,
+        a11: i64,
+        a12: i64,
+        a13: i64,
+        a14: i64,
+        a15: i64,
+        d0: f64,
+        d1: f64,
+        d2: f64,
+        d3: f64,
+        d4: f64,
+        d5: f64,
+        d6: f64,
+        d7: f64
+    ): int:
+        _pf_args(
+            a0,
+            a1,
+            a2,
+            a3,
+            a4,
+            a5,
+            a6,
+            a7,
+            a8,
+            a9,
+            a10,
+            a11,
+            a12,
+            a13,
+            a14,
+            a15,
+            d0,
+            d1,
+            d2,
+            d3,
+            d4,
+            d5,
+            d6,
+            d7
+        )
+        ret _pf_fd(fd, fmt)
+    end
+
+    func sqrt(x: f64): f64:
+        p := (_st + ST_SCRATCH + SC_PUN) as f64*
+        p[0] = x
+        u := (_st + ST_SCRATCH + SC_PUN) as u64*
+        u[0] = _sqrt_bits(u[0])
+        ret p[0]
+    end
+
+    func fabs(x: f64): f64:
+        ret x < 0.0 ? -x : (x == 0.0 ? 0.0 : x)
+    end
+
+    func clock_gettime(clk: int, ts: void*): int:
+        ret _ret(_sys(SYS_CLOCK_GETTIME, clk as i64, ts as i64, 0)) as int
+    end
+
+    func time(out: i64*): i64:
+        ts := (_st + ST_SCRATCH + SC_PUN + 32) as i64*
+        if _fail(_sys(SYS_CLOCK_GETTIME, 0, ts as i64, 0)):
+            ret -1
+        end
+        if out != null:
+            out[0] = ts[0]
+        end
+        ret ts[0]
+    end
+end

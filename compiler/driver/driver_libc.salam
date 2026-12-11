@@ -1,0 +1,503 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package driver
+
+import os
+import str
+import fs
+import time
+
+include lg "../logger.salam"
+include lv "../llvmgen/llvmgen.salam"
+include nl "../nativelink/nativelink.salam"
+
+const LIBC_EM_X86_64 := 62
+const LIBC_EM_AARCH64 := 183
+const LIBC_R_X86_64_PC32 := 2
+const LIBC_R_X86_64_PLT32 := 4
+const LIBC_R_AARCH64_ADR_PAGE := 275
+const LIBC_R_AARCH64_ADD_LO12 := 277
+const LIBC_R_AARCH64_JUMP26 := 282
+const LIBC_R_AARCH64_CALL26 := 283
+
+mut g_libc_tmp_seq := 0
+
+struct LibcStub:
+    pub text: Vector<u8> = Vector {}
+    pub names: Vector<str> = Vector {}
+    pub offs: Vector<int> = Vector {}
+    pub undef: Vector<str> = Vector {}
+    pub r_off: Vector<int> = Vector {}
+    pub r_type: Vector<int> = Vector {}
+    pub r_sym: Vector<int> = Vector {}
+    pub r_add: Vector<int> = Vector {}
+end
+
+func libc_valid(mode: str): bool:
+    ret str.Equals(mode, "auto") or str.Equals(mode, "salam") or str.Equals(
+        mode, "system"
+    ) or str.Equals(mode, "glibc") or str.Equals(mode, "musl")
+end
+
+func libc_mode(opt &: Dr): str:
+    mut mode := opt.libc
+    if str.Equals(mode, "auto"):
+        env := str.Lower(os.Env("SALAM_LIBC"))
+        if libc_valid(env):
+            mode = env
+        end
+    end
+    if str.Equals(mode, "auto"):
+        ret "system"
+    end
+    ret mode
+end
+
+func libc_host_triple(): str:
+    if SALAM_OS_LINUX:
+        ret glibc_host_arch() + (musl_host() ? "-linux-musl" : "-linux-gnu")
+    end
+    ret non_linux_host_triple()
+end
+
+func libc_retarget(opt &: Dr, suffix: str, why &: str): bool:
+    mut t := opt.llvm_target
+    if str.Len(t) == 0:
+        t = libc_host_triple()
+    end
+    arch := tri_arch(t)
+    if not str.Contains(str.Lower(t), "linux") or str.Contains(str.Lower(t), "android") or str.Len(
+        arch
+    ) == 0:
+        why = "--libc=" + opt.libc + " applies to Linux targets only, not '" + t + "'"
+        ret false
+    end
+    if str.Equals(arch, "arm") and str.Equals(suffix, "-linux-musl"):
+        opt.llvm_target = "arm-linux-musleabihf"
+    else str.Equals(arch, "arm"):
+        opt.llvm_target = "arm-linux-gnueabihf"
+    else:
+        opt.llvm_target = arch + suffix
+    end
+    ret true
+end
+
+func libc_prepare(lgr: lg.Logger, opt &: Dr): bool:
+    mode := libc_mode(opt)
+    opt.libc = mode
+    mut why := ""
+    if str.Equals(mode, "system"):
+        ret true
+    end
+    if str.Equals(mode, "glibc"):
+        if not libc_retarget(opt, "-linux-gnu", why):
+            lg.Log(lgr, lg.PH_DRIVER, lg.LOG_ERROR, why)
+            ret false
+        end
+        ret true
+    end
+    if str.Equals(mode, "musl"):
+        if not libc_retarget(opt, "-linux-musl", why):
+            lg.Log(lgr, lg.PH_DRIVER, lg.LOG_ERROR, why)
+            ret false
+        end
+        ret true
+    end
+    mut t := opt.llvm_target
+    if str.Len(t) == 0:
+        t = libc_host_triple()
+    end
+    if not libc_salam_target(t, why):
+        lg.Log(lgr, lg.PH_DRIVER, lg.LOG_ERROR, why)
+        ret false
+    end
+    each d in opt.defines:
+        if str.Equals(d, "SALAM_LIBC_SALAM"):
+            ret true
+        end
+    end
+    opt.defines.Push("SALAM_LIBC_SALAM")
+    ret true
+end
+
+func libc_salam_arch(triple: str): str:
+    arch := tri_arch(triple)
+    if str.Equals(arch, "x86_64") or str.Equals(arch, "aarch64"):
+        ret arch
+    end
+    ret ""
+end
+
+func libc_salam_target(triple: str, why &: str): bool:
+    t := str.Lower(triple)
+    if str.Contains(t, "android"):
+        why = "--libc=salam does not support Android; Android programs use Bionic"
+        ret false
+    end
+    if is_apple(t):
+        why = "--libc=salam is not available on macOS or iOS: Apple supports system calls only through libSystem, so programs there always link it"
+        ret false
+    end
+    if str.Contains(t, "windows") or str.Contains(t, "mingw"):
+        why = "--libc=salam is not available for Windows targets yet"
+        ret false
+    end
+    if not str.Contains(t, "linux"):
+        why = "--libc=salam supports Linux targets only, not '" + triple + "'"
+        ret false
+    end
+    if str.Len(libc_salam_arch(t)) == 0:
+        why = "--libc=salam supports x86_64 and aarch64 Linux, not '" + triple + "'"
+        ret false
+    end
+    ret true
+end
+
+func libc_put(b &: Vector<u8>, v: i64, n: int):
+    mut x := v
+    repeat n:
+        b.Push((x & 255) as u8)
+        x >>= 8
+    end
+end
+
+func libc_code8(b &: Vector<u8>, bytes: int[]):
+    each x in bytes:
+        b.Push((x & 255) as u8)
+    end
+end
+
+func libc_code32(b &: Vector<u8>, words: i64[]):
+    each w in words:
+        libc_put(b, w, 4)
+    end
+end
+
+func libc_pad(b &: Vector<u8>, a: int):
+    until b.Len() % a != 0:
+        b.Push(0 as u8)
+    end
+end
+
+func libc_sym(s &: LibcStub, name: str):
+    libc_pad(s.text, 8)
+    s.names.Push(name)
+    s.offs.Push(s.text.Len())
+end
+
+func libc_reloc(s &: LibcStub, at: int, ty: int, target: str, add: int):
+    mut idx := -1
+    repeat s.undef.Len() in i:
+        if str.Equals(s.undef.Get(i), target):
+            idx = i
+        end
+    end
+    if idx < 0:
+        idx = s.undef.Len()
+        s.undef.Push(target)
+    end
+    s.r_off.Push(at)
+    s.r_type.Push(ty)
+    s.r_sym.Push(idx)
+    s.r_add.Push(add)
+end
+
+func libc_stub_x64(s &: LibcStub):
+    libc_sym(s, "_start")
+    libc_code8(s.text, [0x31, 0xED, 0x48, 0x89, 0xE7, 0x48, 0x83, 0xE4, 0xF0, 0xE8])
+    libc_reloc(s, s.text.Len(), LIBC_R_X86_64_PLT32, "__salam_libc_start", -4)
+    libc_code8(s.text, [0, 0, 0, 0, 0xF4])
+    libc_sym(s, "__salam_syscall6")
+    libc_code8(
+        s.text,
+        [
+            0x48, 0x89, 0xF8, 0x48, 0x89, 0xF7, 0x48, 0x89, 0xD6, 0x48, 0x89, 0xCA, 0x4D, 0x89,
+            0xC2, 0x4D, 0x89, 0xC8, 0x4C, 0x8B, 0x4C, 0x24, 0x08, 0x0F, 0x05, 0xC3
+        ]
+    )
+    libc_sym(s, "__salam_sigreturn")
+    libc_code8(s.text, [0xB8, 0x0F, 0x00, 0x00, 0x00, 0x0F, 0x05, 0xF4])
+    libc_sym(s, "__salam_call_main")
+    libc_code8(s.text, [0xE9])
+    libc_reloc(s, s.text.Len(), LIBC_R_X86_64_PLT32, "main", -4)
+    libc_code8(s.text, [0, 0, 0, 0])
+    libc_sym(s, "__salam_call0")
+    libc_code8(s.text, [0xFF, 0xE7])
+    libc_sym(s, "__salam_call1")
+    libc_code8(s.text, [0x48, 0x89, 0xF8, 0x48, 0x89, 0xF7, 0xFF, 0xE0])
+    libc_sym(s, "__salam_init_bounds")
+    each nm in ["__init_array_start", "__init_array_end", "__fini_array_start", "__fini_array_end"]:
+        at := s.text.Len()
+        libc_code8(s.text, [0x48, 0x8D, 0x05, 0, 0, 0, 0])
+        libc_reloc(s, at + 3, LIBC_R_X86_64_PC32, nm, -4)
+        slot := (at - s.offs.Get(s.offs.Len() - 1)) / 11
+        if slot == 0:
+            libc_code8(s.text, [0x48, 0x89, 0x07, 0x90])
+        else:
+            libc_code8(s.text, [0x48, 0x89, 0x47, slot * 8])
+        end
+    end
+    libc_code8(s.text, [0xC3])
+    libc_pad(s.text, 8)
+end
+
+func libc_stub_a64(s &: LibcStub):
+    libc_sym(s, "_start")
+    libc_code32(s.text, [0xD280001D, 0xD280001E, 0x910003E0, 0x927CEC01, 0x9100003F])
+    libc_reloc(s, s.text.Len(), LIBC_R_AARCH64_CALL26, "__salam_libc_start", 0)
+    libc_code32(s.text, [0x94000000, 0xD4200000])
+    libc_sym(s, "__salam_syscall6")
+    libc_code32(
+        s.text,
+        [
+            0xAA0003E8, 0xAA0103E0, 0xAA0203E1, 0xAA0303E2, 0xAA0403E3, 0xAA0503E4, 0xAA0603E5,
+            0xD4000001, 0xD65F03C0
+        ]
+    )
+    libc_sym(s, "__salam_sigreturn")
+    libc_code32(s.text, [0xD2801168, 0xD4000001, 0xD4200000])
+    libc_sym(s, "__salam_call_main")
+    libc_reloc(s, s.text.Len(), LIBC_R_AARCH64_JUMP26, "main", 0)
+    libc_code32(s.text, [0x14000000 as i64])
+    libc_sym(s, "__salam_call0")
+    libc_code32(s.text, [0xD61F0000])
+    libc_sym(s, "__salam_call1")
+    libc_code32(s.text, [0xAA0003F0, 0xAA0103E0, 0xD61F0200])
+    libc_sym(s, "__salam_init_bounds")
+    mut slot := 0
+    each nm in ["__init_array_start", "__init_array_end", "__fini_array_start", "__fini_array_end"]:
+        libc_reloc(s, s.text.Len(), LIBC_R_AARCH64_ADR_PAGE, nm, 0)
+        libc_code32(s.text, [0x90000001])
+        libc_reloc(s, s.text.Len(), LIBC_R_AARCH64_ADD_LO12, nm, 0)
+        libc_code32(s.text, [0x91000021, 0xF9000001 + ((slot as i64) << 10)])
+        slot++
+    end
+    libc_code32(s.text, [0xD65F03C0])
+    libc_pad(s.text, 8)
+end
+
+func libc_strtab_add(tab &: Vector<u8>, name: str): int:
+    at := tab.Len()
+    bp := (name as void*) as u8*
+    repeat str.ByteLen(name) in i:
+        tab.Push(bp[i])
+    end
+    tab.Push(0 as u8)
+    ret at
+end
+
+func libc_shdr(
+    b &: Vector<u8>,
+    name: int,
+    ty: int,
+    flags: int,
+    off: int,
+    size: int,
+    link: int,
+    info: int,
+    align: int,
+    entsize: int
+):
+    libc_put(b, name as i64, 4)
+    libc_put(b, ty as i64, 4)
+    libc_put(b, flags as i64, 8)
+    libc_put(b, 0 as i64, 8)
+    libc_put(b, off as i64, 8)
+    libc_put(b, size as i64, 8)
+    libc_put(b, link as i64, 4)
+    libc_put(b, info as i64, 4)
+    libc_put(b, align as i64, 8)
+    libc_put(b, entsize as i64, 8)
+end
+
+func libc_symbol(b &: Vector<u8>, name: int, info: int, shndx: int, value: int, size: int):
+    libc_put(b, name as i64, 4)
+    b.Push(info as u8)
+    b.Push(0 as u8)
+    libc_put(b, shndx as i64, 2)
+    libc_put(b, value as i64, 8)
+    libc_put(b, size as i64, 8)
+end
+
+func libc_stub_elf(s &: LibcStub, machine: int): Vector<u8>:
+    mut strtab := Vector {} as Vector<u8>
+    strtab.Push(0 as u8)
+    mut syms := Vector {} as Vector<u8>
+    libc_symbol(syms, 0, 0, 0, 0, 0)
+    libc_symbol(syms, 0, 3, 1, 0, 0)
+    repeat s.names.Len() in i:
+        mut size := s.text.Len() - s.offs.Get(i)
+        if i + 1 < s.offs.Len():
+            size = s.offs.Get(i + 1) - s.offs.Get(i)
+        end
+        nm := libc_strtab_add(strtab, s.names.Get(i))
+        libc_symbol(syms, nm, 0x12, 1, s.offs.Get(i), size)
+    end
+    first_undef := 2 + s.names.Len()
+    each u in s.undef:
+        libc_symbol(syms, libc_strtab_add(strtab, u), 0x10, 0, 0, 0)
+    end
+    mut rela := Vector {} as Vector<u8>
+    repeat s.r_off.Len() in r:
+        libc_put(rela, s.r_off.Get(r) as i64, 8)
+        sym := (first_undef + s.r_sym.Get(r)) as i64
+        libc_put(rela, (sym << 32) | (s.r_type.Get(r) as i64), 8)
+        libc_put(rela, s.r_add.Get(r) as i64, 8)
+    end
+    mut shs := Vector {} as Vector<u8>
+    shs.Push(0 as u8)
+    n_text := libc_strtab_add(shs, ".text")
+    n_rela := libc_strtab_add(shs, ".rela.text")
+    n_sym := libc_strtab_add(shs, ".symtab")
+    n_str := libc_strtab_add(shs, ".strtab")
+    n_shs := libc_strtab_add(shs, ".shstrtab")
+    n_note := libc_strtab_add(shs, ".note.GNU-stack")
+    mut b := Vector {} as Vector<u8>
+    repeat 64:
+        b.Push(0 as u8)
+    end
+    text_off := b.Len()
+    each x in s.text:
+        b.Push(x)
+    end
+    libc_pad(b, 8)
+    rela_off := b.Len()
+    each x in rela:
+        b.Push(x)
+    end
+    sym_off := b.Len()
+    each x in syms:
+        b.Push(x)
+    end
+    str_off := b.Len()
+    each x in strtab:
+        b.Push(x)
+    end
+    shs_off := b.Len()
+    each x in shs:
+        b.Push(x)
+    end
+    libc_pad(b, 8)
+    sh_off := b.Len()
+    libc_shdr(b, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    libc_shdr(b, n_text, 1, 6, text_off, s.text.Len(), 0, 0, 16, 0)
+    libc_shdr(b, n_rela, 4, 0x40, rela_off, rela.Len(), 3, 1, 8, 24)
+    libc_shdr(b, n_sym, 2, 0, sym_off, syms.Len(), 4, 2, 8, 24)
+    libc_shdr(b, n_str, 3, 0, str_off, strtab.Len(), 0, 0, 1, 0)
+    libc_shdr(b, n_shs, 3, 0, shs_off, shs.Len(), 0, 0, 1, 0)
+    libc_shdr(b, n_note, 1, 0, shs_off, 0, 0, 0, 1, 0)
+    mut h := Vector {} as Vector<u8>
+    libc_code8(
+        h, [0x7F, 0x45, 0x4C, 0x46, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    )
+    libc_put(h, 1 as i64, 2)
+    libc_put(h, machine as i64, 2)
+    libc_put(h, 1 as i64, 4)
+    libc_put(h, 0 as i64, 8)
+    libc_put(h, 0 as i64, 8)
+    libc_put(h, sh_off as i64, 8)
+    libc_put(h, 0 as i64, 4)
+    libc_put(h, 64 as i64, 2)
+    libc_put(h, 0 as i64, 2)
+    libc_put(h, 0 as i64, 2)
+    libc_put(h, 64 as i64, 2)
+    libc_put(h, 7 as i64, 2)
+    libc_put(h, 5 as i64, 2)
+    repeat 64 in k:
+        b.Set(k, h.Get(k))
+    end
+    h.Free()
+    strtab.Free()
+    syms.Free()
+    rela.Free()
+    shs.Free()
+    ret b
+end
+
+func libc_stub_object(triple: str, path: str): bool:
+    arch := libc_salam_arch(triple)
+    mut s := LibcStub {}
+    mut machine := LIBC_EM_X86_64
+    if str.Equals(arch, "aarch64"):
+        libc_stub_a64(s)
+        machine = LIBC_EM_AARCH64
+    else:
+        libc_stub_x64(s)
+    end
+    mut bytes := libc_stub_elf(s, machine)
+    ok := fs.WriteAllBytes(path, bytes) == bytes.Len()
+    bytes.Free()
+    ret ok
+end
+
+func native_link_salam_libc(lgr: lg.Logger, obj: str, exe: str, o: lv.Options, triple: str): int:
+    mut why := ""
+    if not libc_salam_target(triple, why):
+        lg.Log(lgr, lg.PH_DRIVER, lg.LOG_ERROR, why)
+        ret 1
+    end
+    each spec0 in o.link_libs:
+        spec := lib_spec(spec0)
+        if str.Len(spec) > 0 and not str.Equals(spec, "m") and not str.Equals(
+            spec, "c"
+        ) and not str.Equals(spec, "pthread"):
+            lg.Log(
+                lgr,
+                lg.PH_DRIVER,
+                lg.LOG_ERROR,
+                "--libc=salam cannot link the system library '" + spec0 +
+                    "'; use --libc=system for programs that link C libraries"
+            )
+            ret 1
+        end
+    end
+    g_libc_tmp_seq++
+    stub := os.TempDir() + "/salam-libc-" + driver_pid() + "-" + time.NowMicros() + "-" +
+        g_libc_tmp_seq + ".o"
+    if not libc_stub_object(triple, stub):
+        lg.Log(lgr, lg.PH_DRIVER, lg.LOG_ERROR, "cannot write '" + stub + "'")
+        ret 1
+    end
+    mut l := nl.New()
+    if g_icf:
+        nl.SetIcf(l)
+    end
+    if o.protect:
+        l.strip = true
+    end
+    if o.static_pie:
+        nl.SetStaticPie(l)
+    end
+    nl.AddInput(l, stub)
+    nl.AddInput(l, obj)
+    each eo in o.extra_objects:
+        nl.AddInput(l, eo)
+    end
+    ok := nl.Link(l, exe)
+    _rm := os.Remove(stub)
+    if not ok:
+        lg.Log(lgr, lg.PH_DRIVER, lg.LOG_ERROR, nl.Error(l))
+        if str.Contains(nl.Error(l), "undefined symbol"):
+            lg.Log(
+                lgr,
+                lg.PH_DRIVER,
+                lg.LOG_ERROR,
+                "the Salam libc does not provide every C function this program uses yet; build it with --libc=system"
+            )
+        end
+        ret 1
+    end
+    lg.Log(lgr, lg.PH_DRIVER, lg.LOG_INFO, "built-in link (Salam libc): " + nl.Stats(l))
+    ret 0
+end

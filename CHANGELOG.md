@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- `--libc=salam` has sockets, `epoll`, `inotify` and name lookup: `getaddrinfo` reads `/etc/hosts` and `/etc/resolv.conf`, asks DNS over UDP with TCP fallback and orders the answers like glibc (RFC 6724), and `localtime`/`mktime` read TZif files and POSIX `TZ` strings, matching glibc in 23 zones from 1900 to 2100. Also `utimes`, `symlink`, `link`, `getppid`. See docs/LIBC.md.
 - `--libc=salam` runs threads: `pthread_create`/`join`/`detach`, mutexes (normal and recursive), condition variables with timeouts, `pthread_sigmask`, signal sets and `sigwait`/`sigtimedwait`, over `clone` and `futex`. Each thread has its own `errno` and scratch block behind the thread pointer, and the allocator and `FILE` streams lock once a second thread starts, so `thread`, `sync`, `chan` and the pools work in a static program with no C library. `memset` with a fill byte of 128 or more no longer trips the overflow check. See docs/LIBC.md.
 - `--libc=salam` builds with `--backend=llvm` can divide `i128` and `u128`: `std/libc` now has the `__divti3` family the LLVM backend calls for 128-bit division.
 - `std/libc` has a `libm` written in Salam: `exp`, `log`, `pow`, `sin`, `cos`, `tan`, `atan2`, `asin`, `acos`, the hyperbolic functions, `cbrt`, `hypot`, rounding and `fmod`. Results are correctly rounded (checked against `mpmath` on 61,000 arguments), using table-driven fast paths with a double-double fallback; `sin` and `cos` reduce huge arguments exactly. See docs/LIBC.md.

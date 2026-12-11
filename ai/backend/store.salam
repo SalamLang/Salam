@@ -17,6 +17,7 @@ import db.mysql
 import sync
 import time
 import str
+import mem
 
 mut DB := mysql.Database {}
 mut LOCK := sync.Mutex {}
@@ -44,8 +45,12 @@ func ensure():
     end
 end
 
-func quote(v: str): str:
-    ret "'" + mysql.Escape(DB, v) + "'"
+func quote_into(b &: str.StringBuilder, v: str):
+    escaped := mysql.Escape(DB, v)
+    str.BufAppend(b, "'")
+    str.BufAppend(b, escaped)
+    str.BufAppend(b, "'")
+    mem.Free(escaped as void*)
 end
 
 func bind(sql: str, args: Vector<str>): str:
@@ -63,7 +68,7 @@ func bind(sql: str, args: Vector<str>): str:
                 j++
             end
             if j > i + 1 and num >= 1 and num <= args.Len():
-                str.BufAppend(b, quote(args.Get(num - 1)))
+                quote_into(b, args.Get(num - 1))
                 i = j
                 continue
             end
@@ -395,21 +400,25 @@ end
 
 pub func Stmt(sql: str, args: Vector<str>): mysql.Result:
     ensure()
-    mut res := mysql.Query(DB, bind(sql, args))
+    q := bind(sql, args)
+    mut res := mysql.Query(DB, q)
     if not mysql.QueryOk(res) and lost():
         ensure()
-        res = mysql.Query(DB, bind(sql, args))
+        res = mysql.Query(DB, q)
     end
+    mem.Free(q as void*)
     ret res
 end
 
 pub func Run(sql: str, args: Vector<str>): bool:
     ensure()
-    mut rc := mysql.Exec(DB, bind(sql, args))
+    q := bind(sql, args)
+    mut rc := mysql.Exec(DB, q)
     if rc != 0 and lost():
         ensure()
-        rc = mysql.Exec(DB, bind(sql, args))
+        rc = mysql.Exec(DB, q)
     end
+    mem.Free(q as void*)
     ret rc == 0
 end
 
@@ -419,10 +428,8 @@ end
 
 pub func OneText(sql: str, args: Vector<str>): str:
     mut rows := Stmt(sql, args)
-    mut out := ""
-    if mysql.Next(rows):
-        out = mysql.Text(rows, 0)
-    end
+    found := mysql.Next(rows)
+    out := found ? Text(rows, 0) : str.Clone("")
     mysql.Finish(rows)
     ret out
 end
@@ -440,6 +447,9 @@ pub func Next(rows &: mysql.Result): bool:
 end
 
 pub func Text(rows: mysql.Result, col: int): str:
+    if mysql.IsNull(rows, col):
+        ret str.Clone("")
+    end
     ret mysql.Text(rows, col)
 end
 
@@ -449,4 +459,23 @@ end
 
 pub func Finish(rows: mysql.Result):
     mysql.Finish(rows)
+end
+
+pub func Free(s: str):
+    mem.Free(s as void*)
+end
+
+pub func FreeAll(items: Vector<str>):
+    each s in items:
+        if s.Len() > 0:
+            mem.Free(s as void*)
+        end
+    end
+end
+
+pub func Swap(old: str, next: str): str:
+    if next != old and old.Len() > 0:
+        mem.Free(old as void*)
+    end
+    ret next
 end

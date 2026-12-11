@@ -712,7 +712,9 @@ func chat_json(id: str, title: str, updated: str, device: str, workspace: str, c
         m.Push(json.MemberRaw("device_id", device))
         m.Push(json.Member("workspace", workspace))
     end
-    ret json.Object(m)
+    out := json.Object(m)
+    aistore.FreeAll(m)
+    ret out
 end
 
 func activity_raw(s: str): str:
@@ -977,40 +979,52 @@ func list_chats(ctx: i64):
         "COALESCE((SELECT SUBSTRING_INDEX(SUBSTRING_INDEX(activity, '\"kind\":\"', -1), '\"', 1) FROM messages m WHERE m.chat_id = chats.id AND m.role = 'assistant' AND m.status = 'pending' ORDER BY id DESC LIMIT 1), ''), " + "COALESCE((SELECT COUNT(*) FROM chat_queue q WHERE q.chat_id = chats.id), 0), " + "COALESCE((SELECT COUNT(*) FROM bridge_calls b WHERE b.chat_id = chats.id AND b.state = 'pending'), 0), " + "COALESCE((SELECT status FROM messages m WHERE m.chat_id = chats.id AND m.role = 'assistant' ORDER BY id DESC LIMIT 1), ''), " + "project_id, extra_path, any_lang " + "FROM chats WHERE " + where + " ORDER BY updated DESC LIMIT 200"
     mut rows := aistore.Stmt(sql, args)
     until aistore.Next(rows):
-        mut item := with_lang(
-            with_extra(
-                with_project(
-                    with_shared(
-                        chat_json(
-                            aistore.Text(rows, 0),
-                            aistore.Text(rows, 1),
-                            aistore.Text(rows, 2),
-                            aistore.Text(rows, 3),
-                            aistore.Text(rows, 4),
-                            aistore.Text(rows, 5)
-                        ),
-                        aistore.Text(rows, 6)
-                    ),
-                    aistore.Text(rows, 12)
-                ),
-                aistore.Text(rows, 13)
-            ),
-            aistore.Text(rows, 14)
-        )
-        item = with_chat_state(
-            item,
-            aistore.Text(rows, 7),
-            aistore.Text(rows, 8),
-            aistore.Text(rows, 9),
-            aistore.Text(rows, 10),
-            aistore.Text(rows, 3),
-            aistore.Text(rows, 11)
-        )
+        id := aistore.Text(rows, 0)
+        title := aistore.Text(rows, 1)
+        updated := aistore.Text(rows, 2)
+        device := aistore.Text(rows, 3)
+        workspace := aistore.Text(rows, 4)
+        cloud := aistore.Text(rows, 5)
+        kinds := aistore.Text(rows, 6)
+        pending := aistore.Text(rows, 7)
+        phase := aistore.Text(rows, 8)
+        queued := aistore.Text(rows, 9)
+        waiting := aistore.Text(rows, 10)
+        last := aistore.Text(rows, 11)
+        project := aistore.Text(rows, 12)
+        extra := aistore.Text(rows, 13)
+        any_lang := aistore.Text(rows, 14)
+        mut item := chat_json(id, title, updated, device, workspace, cloud)
+        item = aistore.Swap(item, with_shared(item, kinds))
+        item = aistore.Swap(item, with_project(item, project))
+        item = aistore.Swap(item, with_extra(item, extra))
+        item = aistore.Swap(item, with_lang(item, any_lang))
+        item = aistore.Swap(item, with_chat_state(item, pending, phase, queued, waiting, device, last))
         items.Push(item)
+        aistore.Free(id)
+        aistore.Free(title)
+        aistore.Free(updated)
+        aistore.Free(device)
+        aistore.Free(workspace)
+        aistore.Free(cloud)
+        aistore.Free(kinds)
+        aistore.Free(pending)
+        aistore.Free(phase)
+        aistore.Free(queued)
+        aistore.Free(waiting)
+        aistore.Free(last)
+        aistore.Free(project)
+        aistore.Free(extra)
+        aistore.Free(any_lang)
     end
     aistore.Finish(rows)
     aistore.Unlock()
-    reply(ctx, 200, `{"chats": ` + json.Array(items) + "}")
+    list := json.Array(items)
+    aistore.FreeAll(items)
+    body := `{"chats": ` + list + "}"
+    aistore.Free(list)
+    reply(ctx, 200, body)
+    aistore.Free(body)
 end
 
 func create_chat(ctx: i64):

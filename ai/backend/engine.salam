@@ -127,6 +127,18 @@ func release(s: str):
     mem.Free(s as void*)
 end
 
+func drop_body(r: Answer):
+    if r.body.Len() > 0:
+        mem.Free(r.body as void*)
+    end
+end
+
+func put_json(b &: str.StringBuilder, s: str):
+    q := json.Str(s)
+    str.BufAppend(b, q)
+    mem.Free(q as void*)
+end
+
 func view_at(s: str, pos: int): str:
     ret (((s as void*) as i64 + pos as i64) as void*) as str
 end
@@ -197,16 +209,31 @@ func call(method: str, path: str, body: str, wait_ms: int): Answer:
     end
     tcp.SetReadDeadline(c, wait_ms)
     tcp.SetWriteDeadline(c, wait_ms)
-    mut req := method + " " + ENGINE_BASE + path + " HTTP/1.1\r\nHost: " + ENGINE_HOST +
-        "\r\nUser-Agent: salam-ai\r\nAccept: application/json\r\nConnection: close\r\n"
+    mut rb := str.NewBuilder()
+    str.BufAppend(rb, method)
+    str.BufAppend(rb, " ")
+    str.BufAppend(rb, ENGINE_BASE)
+    str.BufAppend(rb, path)
+    str.BufAppend(rb, " HTTP/1.1\r\nHost: ")
+    str.BufAppend(rb, ENGINE_HOST)
+    str.BufAppend(rb, "\r\nUser-Agent: salam-ai\r\nAccept: application/json\r\nConnection: close\r\n")
     if ENGINE_AUTH.Len() > 0:
-        req = req + "Authorization: " + ENGINE_AUTH + "\r\n"
+        str.BufAppend(rb, "Authorization: ")
+        str.BufAppend(rb, ENGINE_AUTH)
+        str.BufAppend(rb, "\r\n")
     end
     if method != "GET":
-        req = req + "Content-Type: application/json\r\nContent-Length: " + body.Len() + "\r\n"
+        str.BufAppend(rb, "Content-Type: application/json\r\nContent-Length: ")
+        str.BufAppendInt(rb, body.Len() as i64)
+        str.BufAppend(rb, "\r\n")
     end
-    req = req + "\r\n" + body
-    if tcp.Write(c, req) <= 0:
+    str.BufAppend(rb, "\r\n")
+    str.BufAppend(rb, body)
+    req := str.BufStr(rb)
+    str.BufFree(rb)
+    wrote := tcp.Write(c, req)
+    release(req)
+    if wrote <= 0:
         tcp.Close(c)
         ret out
     end
@@ -275,10 +302,12 @@ end
 func busy_now(sid: str, known &: bool): bool:
     r := call("GET", "/session/status", "", CALL_MS)
     known = ok_status(r)
-    if not known:
-        ret true
+    mut busy := true
+    if known:
+        busy = json.Has(r.body, sid)
     end
-    ret json.Has(r.body, sid)
+    drop_body(r)
+    ret busy
 end
 
 func field(v: value.Value, key: str): value.Value:
@@ -381,11 +410,16 @@ func model_json(model: str): str:
     if slash <= 0 or slash >= model.Len() - 1:
         ret ""
     end
-    ret `, "model": {"providerID": ` + json.Str(
-        model.Substr(0, slash)
-    ) + `, "modelID": ` + json.Str(
-        model.Substr(slash + 1, model.Len() - slash - 1)
-    ) + "}"
+    provider := model.Substr(0, slash)
+    name := model.Substr(slash + 1, model.Len() - slash - 1)
+    qp := json.Str(provider)
+    qn := json.Str(name)
+    out := `, "model": {"providerID": ` + qp + `, "modelID": ` + qn + "}"
+    release(provider)
+    release(name)
+    release(qp)
+    release(qn)
+    ret out
 end
 
 func remember(
@@ -433,26 +467,37 @@ func post_prompt(
     mut b := str.NewBuilder()
     defer str.BufFree(b)
     str.BufAppend(b, `{"agent": `)
-    str.BufAppend(b, json.Str(agent))
-    str.BufAppend(b, model_json(model))
+    put_json(b, agent)
+    chosen := model_json(model)
+    str.BufAppend(b, chosen)
+    if chosen.Len() > 0:
+        release(chosen)
+    end
     if variant.Len() > 0:
         str.BufAppend(b, `, "variant": `)
-        str.BufAppend(b, json.Str(variant))
+        put_json(b, variant)
     end
     if system.Len() > 0:
         str.BufAppend(b, `, "system": `)
-        str.BufAppend(b, json.Str(system))
+        put_json(b, system)
     end
     if tools.Len() > 0:
         str.BufAppend(b, `, "tools": `)
         str.BufAppend(b, tools)
     end
     str.BufAppend(b, `, "parts": [{"type": "text", "text": `)
-    str.BufAppend(b, json.Str(text))
+    put_json(b, text)
     str.BufAppend(b, "}")
     str.BufAppend(b, parts)
     str.BufAppend(b, "]}")
-    ret ok_status(call("POST", "/session/" + sid + "/prompt_async", str.BufStr(b), SEND_MS))
+    payload := str.BufStr(b)
+    path := "/session/" + sid + "/prompt_async"
+    r := call("POST", path, payload, SEND_MS)
+    release(payload)
+    release(path)
+    sent := ok_status(r)
+    drop_body(r)
+    ret sent
 end
 
 func wants_image(parts: str): bool:
@@ -509,7 +554,10 @@ func send_as(sid: str, agent: str, text: str, parts: str, system_in: str, tools:
     mut model := ""
     mut variant := ""
     if effort.Len() > 0:
-        system = system + "\n\n" + aieffort.Note(effort)
+        spaced := system + "\n\n"
+        note := aieffort.Note(effort)
+        system = spaced + note
+        release(spaced)
         model = aieffort.Model(effort)
         variant = aieffort.Variant(effort)
     end
@@ -800,11 +848,18 @@ pub func Configure(url: str, auth: str, agent: str, desktop: str):
 end
 
 pub func NewSession(title: str): str:
-    r := call("POST", "/session", `{"title": ` + json.Str(title) + "}", SEND_MS)
+    quoted := json.Str(title)
+    payload := `{"title": ` + quoted + "}"
+    release(quoted)
+    r := call("POST", "/session", payload, SEND_MS)
+    release(payload)
     if not ok_status(r):
+        drop_body(r)
         ret ""
     end
-    ret json.Get(r.body, "id")
+    id := json.Get(r.body, "id")
+    drop_body(r)
+    ret id
 end
 
 pub func SetPolicy(system: str, plain_agent: str):

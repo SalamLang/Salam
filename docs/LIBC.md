@@ -170,12 +170,20 @@ with a random query id, and retries over TCP when the answer is truncated.
 Names with fewer dots than `ndots` try the search domains first. An
 `AF_UNSPEC` lookup asks for `A` and then `AAAA` records.
 
-When both families come back, the results are ordered by RFC 6724 rules 1
-and 6: addresses this host cannot route to (checked with a UDP `connect`,
-which sends nothing) go last, then higher precedence first, so `::1` comes
-before `127.0.0.1` and IPv6 comes first only where it works. Service names
+When both families come back, the results are sorted by two of the RFC 6724
+rules, not the whole algorithm: addresses this host cannot route to (checked
+with a UDP `connect`, which sends nothing) go last, then higher precedence
+first, so `::1` comes before `127.0.0.1` and IPv6 comes first only where it
+works. Each reply must repeat the query's id and question before its records
+are used, and each server gets one deadline for its answer. Service names
 come from `/etc/services`. `gethostbyname` and `inet_ntoa` return per-thread
 buffers.
+
+Scoped IPv6 literals keep their zone (`fe80::1%2` or `fe80::1%eth0`) in
+`sin6_scope_id`. The socket types follow glibc's table: `ai_protocol` alone
+picks the matching type, and an impossible pair such as `SOCK_STREAM` with
+UDP is `EAI_SOCKTYPE`. A numeric service above 65535 is `EAI_SERVICE`, as in
+musl (glibc wraps it).
 
 Against glibc on this machine the results are identical for `localhost`,
 literals, `/etc/hosts` names, service names, the error codes and real DNS
@@ -196,6 +204,17 @@ glibc for 653 times between 1900 and 2100 in 23 zones, including Lord Howe's
 half-hour DST, Dublin's negative DST, Chatham, Kathmandu and southern
 hemisphere POSIX rules (which, like glibc, count as DST all year before
 1970).
+
+`mktime` follows glibc for times that occur twice or not at all: it starts
+from the offset of its previous result, a time in a spring-forward gap
+becomes the one whose `tm_isdst` differs from the requested value (or the
+DST one for `-1`), and a requested `tm_isdst` that does not match is
+honoured with the offset of the nearest time that does, or one hour when
+the zone has none. That gives the same answers as glibc for 22,320 calls
+per zone, in 20 zones, around every transition hour of four years. TZif
+files with type or name indices out of range are rejected, and a file that
+could not be read because of a temporary error (no memory, too many open
+files) is tried again on the next call.
 
 ## Limits today
 

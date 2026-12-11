@@ -31,6 +31,7 @@ const TZ_STD_NAME := 160
 const TZ_DST_NAME := 192
 const TZ_KEY_SET := 248
 const TZ_KEY := 256
+const TZ_RETRY := 504
 const TZ_SIZE := 512
 
 func _t_fdiv(a: i64, b: i64): i64:
@@ -333,6 +334,14 @@ func _t_rule_off(z: i64, t: i64, dst: i64*): i64:
     ret so
 end
 
+func _t_drop(a: i64, b: i64, c: i64, d: i64):
+    each p in [a, b, c, d]:
+        if p != 0:
+            _release(p)
+        end
+    end
+end
+
 func _t_tzif(z: i64, buf: u8*, n: i64): bool:
     if n < 44 or buf[0] != 84 or buf[1] != 90 or buf[2] != 105 or buf[3] != 102:
         ret false
@@ -368,6 +377,7 @@ func _t_tzif(z: i64, buf: u8*, n: i64): bool:
     types := _alloc(ty * 8)
     chars := _alloc(ch + 1)
     if times == 0 or idx == 0 or types == 0 or chars == 0:
+        _t_drop(times, idx, types, chars)
         ret false
     end
     repeat tc as int in i:
@@ -378,11 +388,19 @@ func _t_tzif(z: i64, buf: u8*, n: i64): bool:
     ib := idx as u8*
     repeat tc as int in i:
         ib[i] = buf[o + (i as i64)]
+        if (ib[i] as i64) >= ty:
+            _t_drop(times, idx, types, chars)
+            ret false
+        end
     end
     o += tc
     repeat ty as int in i:
         at := o + (i as i64) * 6
         e := types + (i as i64) * 8
+        if (buf[at + 5] as i64) >= ch:
+            _t_drop(times, idx, types, chars)
+            ret false
+        end
         _poke(e, (_t_sbe32(buf, at) << 16) | ((buf[at + 4] as i64) << 8) | (buf[at + 5] as i64))
     end
     o += ty * 6
@@ -416,9 +434,13 @@ end
 func _t_load_file(z: i64, path: u8*): bool:
     buf := _alloc(FILE_CAP)
     if buf == 0:
+        _poke(z + TZ_RETRY, 1)
         ret false
     end
     n := _n_read_file(path, buf, FILE_CAP)
+    if n == -EMFILE or n == -ENFILE or n == -ENOMEM or n == -EINTR or n == -EIO or n == -EAGAIN:
+        _poke(z + TZ_RETRY, 1)
+    end
     ok := n > 0 and _t_tzif(z, buf as u8*, n)
     _release(buf)
     ret ok
@@ -448,7 +470,7 @@ func _t_build(key: u8*): i64:
     end
     _poke(z + TZ_KEY_SET, 1)
     kl := strlen(key) as i64
-    memcpy((z + TZ_KEY) as void*, key as void*, (kl > 250 ? 250 as i64 : kl) as u64)
+    memcpy((z + TZ_KEY) as void*, key as void*, (kl > 240 ? 240 as i64 : kl) as u64)
     mut name := key
     if kl == 0:
         name = "Universal" as u8*
@@ -507,8 +529,8 @@ end
 
 func _t_zone(): i64:
     key := getenv("TZ" as u8*)
-    cur := _get(ST_TZ)
-    if cur != 0:
+    cur := atomic_load((_st + ST_TZ) as i64*)
+    if cur != 0 and _peek(cur + TZ_RETRY) == 0:
         if key == null and _peek(cur + TZ_KEY_SET) == 0:
             ret cur
         end
@@ -519,7 +541,7 @@ func _t_zone(): i64:
     _mlock(_st + ST_TZ_LOCK)
     z := _t_build(key)
     if z != 0:
-        _set(ST_TZ, z)
+        atomic_swap((_st + ST_TZ) as i64*, z)
     end
     _munlock(_st + ST_TZ_LOCK)
     ret z != 0 ? z : cur
@@ -566,6 +588,29 @@ func _t_offset(z: i64, t: i64, dst: i64*, zone: i64*): i64:
     ret off
 end
 
+
+func _t_isdst(z: i64, t: i64, local: i64, want: i64, got: i64, ap: i64*, zp: i64*): i64:
+    stride := 601200 as i64
+    mut delta := stride
+    until delta < 229222800:
+        each dir in [-1, 1]:
+            probe := t + delta * (dir as i64)
+            o := _t_offset(z, probe, ap, zp)
+            if (ap[0] != 0) == (want != 0):
+                ret local - o
+            end
+        end
+        delta += stride
+    end
+    mut diff := 0 as i64
+    if want == 0:
+        diff++
+    end
+    if got == 0:
+        diff--
+    end
+    ret t + 3600 * diff
+end
 func _t_local(t: i64, tm: i64): bool:
     z := _t_zone()
     if z == 0:
@@ -618,16 +663,55 @@ export:
     end
 
     func mktime(tm: void*): i64:
+        fields := tm as int*
+        want := fields[8] as i64
         local := _t_norm(tm as i64)
         z := _t_zone()
         mut t := local
         if z != 0:
             ap := (__salam_tp() + T_TSCR + 16) as i64*
             zp := (ap as i64 + 8) as i64*
-            o1 := _t_offset(z, local, ap, zp)
-            t = local - o1
-            o2 := _t_offset(z, t, ap, zp)
-            t = local - o2
+            mut cur := local - _get(ST_TZ_OFF)
+            mut prev := cur
+            mut gap := false
+            mut done := false
+            mut n := 0
+            t = cur
+            until not done and n < 8:
+                o := _t_offset(z, cur, ap, zp)
+                d1 := ap[0]
+                next := local - o
+                if next == cur:
+                    done = true
+                else n > 0 and next == prev:
+                    _t_offset(z, next, ap, zp)
+                    d2 := ap[0]
+                    mut pick_next := false
+                    if want < 0:
+                        pick_next = d1 == 0 and d2 != 0
+                    else:
+                        pick_next = (d1 != 0) == (want != 0) and (d2 != 0) != (want != 0)
+                    end
+                    if pick_next:
+                        cur = next
+                    end
+                    gap = true
+                    done = true
+                else:
+                    prev = cur
+                    cur = next
+                end
+                n++
+            end
+            t = cur
+            if not gap:
+                _t_offset(z, t, ap, zp)
+                got := ap[0]
+                if want >= 0 and (want != 0) != (got != 0):
+                    t = _t_isdst(z, t, local, want, got, ap, zp)
+                end
+            end
+            _set(ST_TZ_OFF, local - t)
         end
         _t_local(t, tm as i64)
         ret t

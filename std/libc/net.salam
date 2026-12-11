@@ -25,6 +25,7 @@ const N_AI_PASSIVE := 1
 const N_AI_CANONNAME := 2
 const N_AI_NUMERICHOST := 4
 const N_AI_NUMERICSERV := 0x400
+const ENODEV := 19
 const EAI_NONAME := -2
 const EAI_AGAIN := -3
 const EAI_FAIL := -4
@@ -37,7 +38,8 @@ const AI_BLOCK := 80
 const T_NTOA := 512
 const T_HOSTENT := 1024
 const ACC_MAX := 32
-const ACC_SIZE := 776
+const ACC_ENT := 32
+const ACC_SIZE := 1032
 const CFG_NS := 40
 const CFG_SEARCH := 168
 const CFG_SIZE := 256
@@ -285,7 +287,7 @@ end
 func _n_read_file(path: u8*, buf: i64, cap: i64): i64:
     fd := _sys6(SYS_OPENAT, AT_FDCWD as i64, path as i64, O_CLOEXEC as i64, 0, 0, 0)
     if _fail(fd):
-        ret -1
+        ret fd
     end
     mut n := 0 as i64
     until n < cap - 1:
@@ -305,21 +307,26 @@ func _n_read_file(path: u8*, buf: i64, cap: i64): i64:
 end
 
 func _n_acc_add(acc: i64, fam: int, src: i64):
+    _n_acc_scoped(acc, fam, src, 0)
+end
+
+func _n_acc_scoped(acc: i64, fam: int, src: i64, scope: i64):
     n := _peek(acc)
     if n >= ACC_MAX:
         ret
     end
     len := fam == N_AF_INET ? 4 : 16
     repeat n in i:
-        e := acc + 8 + i * 24
+        e := acc + 8 + i * ACC_ENT
         if _peek(e) == fam as i64 and memcmp((e + 8) as void*, src as void*, len as u64) == 0:
             ret
         end
     end
-    e := acc + 8 + n * 24
+    e := acc + 8 + n * ACC_ENT
     _poke(e, fam as i64)
-    memset((e + 8) as void*, 0, 16 as u64)
+    memset((e + 8) as void*, 0, 24 as u64)
     memcpy((e + 8) as void*, src as void*, len as u64)
+    _poke(e + 24, scope)
     _poke(acc, n + 1)
 end
 
@@ -339,14 +346,56 @@ func _n_name_eq(a: u8*, an: i64, b: u8*, bn: i64): bool:
     ret true
 end
 
-func _n_hosts(name: u8*, nlen: i64, family: int, acc: i64):
+func _n_ifindex(name: u8*, n: i64): i64:
+    if n <= 0 or n > 15:
+        ret -1
+    end
+    req := _scr() + SC_PUN + 656
+    memset(req as void*, 0, 40 as u64)
+    memcpy(req as void*, name as void*, n as u64)
+    fd := _sys(SYS_SOCKET, 1, N_DGRAM | 0x80000, 0)
+    if _fail(fd):
+        ret -1
+    end
+    r := _sys(SYS_IOCTL, fd, 0x8933, req)
+    _sys(SYS_CLOSE, fd, 0, 0)
+    if r < 0:
+        ret -1
+    end
+    ret _n_get32(req + 16)
+end
+
+func _n_scope(z: u8*, n: i64): i64:
+    if n <= 0:
+        ret -1
+    end
+    mut v := 0 as i64
+    mut digits := true
+    repeat n in i:
+        if z[i] < 48 or z[i] > 57:
+            digits = false
+        else v <= 0xFFFFFFFF:
+            v = v * 10 + (z[i] as i64) - 48
+        end
+    end
+    if digits:
+        ret v > 0xFFFFFFFF ? -1 : v
+    end
+    ret _n_ifindex(z, n)
+end
+
+func _n_hosts(name: u8*, nlen: i64, family: int, acc: i64): int:
     buf := _alloc(FILE_CAP)
     if buf == 0:
-        ret
+        ret EAI_MEMORY
+    end
+    bin := _alloc(16)
+    if bin == 0:
+        _release(buf)
+        ret EAI_MEMORY
     end
     total := _n_read_file("/etc/hosts" as u8*, buf, FILE_CAP)
     b := buf as u8*
-    bin := _alloc(16)
     mut i := 0 as i64
     until i < total:
         mut eol := i
@@ -392,6 +441,7 @@ func _n_hosts(name: u8*, nlen: i64, family: int, acc: i64):
     end
     _release(bin)
     _release(buf)
+    ret 0
 end
 
 func _n_word(b: u8*, p: i64, stop: i64, word: u8*): bool:
@@ -410,7 +460,7 @@ end
 func _n_num(b: u8*, p: i64, stop: i64): int:
     mut v := 0
     mut i := p
-    until i < stop and b[i] >= 48 and b[i] <= 57:
+    until i < stop and b[i] >= 48 and b[i] <= 57 and v <= 1000000:
         v = v * 10 + (b[i] as int) - 48
         i++
     end
@@ -602,15 +652,41 @@ func _n_salen(sa: i64): int:
     ret sp[0] as int == N_AF_INET ? 16 : 28
 end
 
-func _n_wait(fd: i64, events: int, ms: int): bool:
+func _n_now_ms(): i64:
+    ts := _scr() + SC_PUN + 640
+    _sys(SYS_CLOCK_GETTIME, 1, ts, 0)
+    ret _peek(ts) * 1000 + _peek(ts + 8) / 1000000
+end
+
+func _n_match(reply: i64, n: i64, q: i64, qlen: i64): bool:
+    a := reply as u8*
+    b := q as u8*
+    if n < qlen or a[0] != b[0] or a[1] != b[1] or (a[2] & 0xF8) != 0x80 or a[4] != 0 or a[5] != 1:
+        ret false
+    end
+    mut i := 12 as i64
+    until i < qlen:
+        if _n_lc(a[i] as int) != _n_lc(b[i] as int):
+            ret false
+        end
+        i++
+    end
+    ret true
+end
+
+func _n_wait(fd: i64, events: int, deadline: i64): bool:
+    left := deadline - _n_now_ms()
+    if left <= 0:
+        ret false
+    end
     pf := _scr() + SC_PUN + 480
     _n_i32(pf, fd as int)
     pe := (pf + 4) as u16*
     pe[0] = events as u16
     pe[1] = 0
     ts := pf + 16
-    _poke(ts, (ms / 1000) as i64)
-    _poke(ts + 8, ((ms % 1000) as i64) * 1000000)
+    _poke(ts, left / 1000)
+    _poke(ts + 8, (left % 1000) * 1000000)
     until true:
         r := _sys6(SYS_PPOLL, pf, 1, ts, 0, 8, 0)
         if r == -EINTR:
@@ -620,10 +696,10 @@ func _n_wait(fd: i64, events: int, ms: int): bool:
     end
 end
 
-func _n_io_all(fd: i64, p: i64, n: i64, sending: bool, ms: int): bool:
+func _n_io_all(fd: i64, p: i64, n: i64, sending: bool, deadline: i64): bool:
     mut done := 0 as i64
     until done < n:
-        if not _n_wait(fd, sending ? 4 : 1, ms):
+        if not _n_wait(fd, sending ? 4 : 1, deadline):
             ret false
         end
         mut r := 0 as i64
@@ -643,7 +719,7 @@ func _n_io_all(fd: i64, p: i64, n: i64, sending: bool, ms: int): bool:
     ret true
 end
 
-func _n_tcp(sa: i64, q: i64, qlen: i64, reply: i64, ms: int): i64:
+func _n_tcp(sa: i64, q: i64, qlen: i64, reply: i64, deadline: i64): i64:
     famp := sa as u16*
     fam := famp[0] as i64
     fd := _sys(SYS_SOCKET, fam, (N_STREAM | N_SOCK_CLOEXEC | 0x800) as i64, 0)
@@ -656,9 +732,9 @@ func _n_tcp(sa: i64, q: i64, qlen: i64, reply: i64, ms: int): i64:
         ab := reply as u8*
         _n_put16(ab, 0, qlen as int)
         memcpy((reply + 2) as void*, q as void*, qlen as u64)
-        if _n_io_all(fd, reply, qlen + 2, true, ms) and _n_io_all(fd, reply, 2, false, ms):
+        if _n_io_all(fd, reply, qlen + 2, true, deadline) and _n_io_all(fd, reply, 2, false, deadline):
             want := _n_be16(ab, 0) as i64
-            if want >= 12 and _n_io_all(fd, reply, want, false, ms):
+            if want >= 12 and _n_io_all(fd, reply, want, false, deadline) and _n_match(reply, want, q, qlen):
                 n = want
             end
         end
@@ -667,7 +743,7 @@ func _n_tcp(sa: i64, q: i64, qlen: i64, reply: i64, ms: int): i64:
     ret n
 end
 
-func _n_udp(sa: i64, q: i64, qlen: i64, reply: i64, ms: int): i64:
+func _n_udp(sa: i64, q: i64, qlen: i64, reply: i64, deadline: i64): i64:
     famp := sa as u16*
     fam := famp[0] as i64
     fd := _sys(SYS_SOCKET, fam, (N_DGRAM | N_SOCK_CLOEXEC | 0x800) as i64, 0)
@@ -676,9 +752,8 @@ func _n_udp(sa: i64, q: i64, qlen: i64, reply: i64, ms: int): i64:
     end
     mut n := -1 as i64
     if _sys(SYS_CONNECT, fd, sa, _n_salen(sa) as i64) == 0 and _sys6(SYS_SENDTO, fd, q, qlen, 16384, 0, 0) == qlen:
-        id := _n_be16(q as u8*, 0)
         repeat 8:
-            if not _n_wait(fd, 1, ms):
+            if not _n_wait(fd, 1, deadline):
                 break
             end
             r := _sys6(SYS_RECVFROM, fd, reply, DNS_UDP, 0, 0, 0)
@@ -688,8 +763,7 @@ func _n_udp(sa: i64, q: i64, qlen: i64, reply: i64, ms: int): i64:
             if r < 0:
                 break
             end
-            ab := reply as u8*
-            if r >= 12 and _n_be16(ab, 0) == id and (ab[2] & 0x80) != 0:
+            if _n_match(reply, r, q, qlen):
                 n = r
                 break
             end
@@ -711,7 +785,7 @@ func _n_ask(cfg: i64, name: u8*, qtype: int, acc: i64, reply: i64): int:
         _release(q)
         ret 3
     end
-    ms := (_peek(cfg + 16) * 1000) as int
+    ms := _peek(cfg + 16) * 1000
     mut status := 2
     attempts := _peek(cfg + 24)
     mut tries := 0 as i64
@@ -721,9 +795,9 @@ func _n_ask(cfg: i64, name: u8*, qtype: int, acc: i64, reply: i64): int:
                 break
             end
             sa := cfg + CFG_NS + (k as i64) * 32
-            mut n := _n_udp(sa, q, qlen, reply, ms)
+            mut n := _n_udp(sa, q, qlen, reply, _n_now_ms() + ms)
             if n > 0 and ((reply as u8*)[2] & 2) != 0:
-                n = _n_tcp(sa, q, qlen, reply, ms)
+                n = _n_tcp(sa, q, qlen, reply, _n_now_ms() + ms)
             end
             if n > 0:
                 rc := _n_parse(reply as u8*, n, qtype, acc)
@@ -809,45 +883,51 @@ func _n_dns(name: u8*, family: int, acc: i64): int:
     ret timeouts ? EAI_AGAIN : EAI_NONAME
 end
 
-func _n_service(service: u8*, socktype: int, flags: int, ports: i64): int:
-    _poke(ports, -1)
-    _poke(ports + 8, -1)
-    _poke(ports + 16, 0)
-    if service == null:
-        _poke(ports, 0)
-        _poke(ports + 8, 0)
-        ret 0
+func _n_tp_type(i: int): int:
+    types := [1, 2, 6, 2, 1, 5, 3]
+    ret types[i]
+end
+
+func _n_tp_proto(i: int): int:
+    protos := [6, 17, 33, 136, 132, 132, 0]
+    ret protos[i]
+end
+
+func _n_tp_name(i: int): u8*:
+    if i == 0:
+        ret "tcp" as u8*
+    else i == 1:
+        ret "udp" as u8*
+    else i == 2:
+        ret "dccp" as u8*
+    else i == 3:
+        ret "udplite" as u8*
+    else i == 6:
+        ret "raw" as u8*
     end
-    n := strlen(service) as i64
-    mut numeric := n > 0
-    mut v := 0 as i64
-    repeat n in i:
-        if service[i] < 48 or service[i] > 57:
-            numeric = false
-        else:
-            v = v * 10 + (service[i] as i64) - 48
+    ret "sctp" as u8*
+end
+
+func _n_tp_pick(socktype: int, proto: int): int:
+    repeat 7 in i:
+        if (socktype == 0 or socktype == _n_tp_type(i)) and (i == 6 or proto == 0 or proto == _n_tp_proto(i)):
+            ret i
         end
     end
-    if numeric:
-        if v > 65535:
-            ret EAI_SERVICE
-        end
-        _poke(ports, v)
-        _poke(ports + 8, v)
-        ret 0
-    end
-    if (flags & N_AI_NUMERICSERV) != 0:
-        ret EAI_NONAME
-    end
-    _poke(ports + 16, 1)
+    ret -1
+end
+
+func _n_svc_port(service: u8*, n: i64, proto: u8*): i64:
     buf := _alloc(FILE_CAP)
     if buf == 0:
-        ret EAI_MEMORY
+        ret -2
     end
+    pn := strlen(proto) as i64
     total := _n_read_file("/etc/services" as u8*, buf, FILE_CAP)
     b := buf as u8*
+    mut found := -1 as i64
     mut i := 0 as i64
-    until i < total:
+    until i < total and found < 0:
         mut eol := i
         until eol < total and b[eol] != 10:
             eol++
@@ -870,13 +950,13 @@ func _n_service(service: u8*, socktype: int, flags: int, ports: i64): int:
             p++
         end
         p++
-        is_tcp := p + 3 <= stop and b[p] == 116
-        is_udp := p + 3 <= stop and b[p] == 117
-        mut hit := _n_name_eq((buf + nm0) as u8*, nm1 - nm0, service, n)
-        until not hit and p < stop:
-            until p < stop and not _n_space(b[p] as int):
-                p++
-            end
+        pr0 := p
+        until p < stop and not _n_space(b[p] as int):
+            p++
+        end
+        same_proto := p - pr0 == pn and memcmp((buf + pr0) as void*, proto as void*, pn as u64) == 0
+        mut hit := same_proto and _n_name_eq((buf + nm0) as u8*, nm1 - nm0, service, n)
+        until not hit and same_proto and p < stop:
             until p < stop and _n_space(b[p] as int):
                 p++
             end
@@ -888,26 +968,70 @@ func _n_service(service: u8*, socktype: int, flags: int, ports: i64): int:
                 hit = true
             end
         end
-        if hit and port > 0:
-            if is_tcp and _peek(ports) < 0:
-                _poke(ports, port as i64)
-            end
-            if is_udp and _peek(ports + 8) < 0:
-                _poke(ports + 8, port as i64)
-            end
+        if hit and port >= 0 and port <= 65535:
+            found = port as i64
         end
         i = eol + 1
     end
     _release(buf)
-    if socktype == N_STREAM and _peek(ports) < 0:
+    ret found
+end
+
+func _n_service(service: u8*, only: int, flags: int, ports: i64): int:
+    _poke(ports, -1)
+    _poke(ports + 8, -1)
+    _poke(ports + 16, 0)
+    if service == null:
+        _poke(ports, 0)
+        _poke(ports + 8, 0)
+        ret 0
+    end
+    n := strlen(service) as i64
+    mut numeric := n > 0
+    mut v := 0 as i64
+    repeat n in i:
+        if service[i] < 48 or service[i] > 57:
+            numeric = false
+        else v <= 65535:
+            v = v * 10 + (service[i] as i64) - 48
+        end
+    end
+    if numeric:
+        if v > 65535 or only == 6:
+            ret EAI_SERVICE
+        end
+        _poke(ports, v)
+        _poke(ports + 8, v)
+        ret 0
+    end
+    if (flags & N_AI_NUMERICSERV) != 0:
+        ret EAI_NONAME
+    end
+    _poke(ports + 16, 1)
+    if only == 6:
         ret EAI_SERVICE
     end
-    if socktype == N_DGRAM and _peek(ports + 8) < 0:
+    if only >= 0:
+        port := _n_svc_port(service, n, _n_tp_name(only))
+        if port == -2:
+            ret EAI_MEMORY
+        end
+        if port < 0:
+            ret EAI_SERVICE
+        end
+        _poke(ports, port)
+        ret 0
+    end
+    tcp := _n_svc_port(service, n, "tcp" as u8*)
+    udp := _n_svc_port(service, n, "udp" as u8*)
+    if tcp == -2 or udp == -2:
+        ret EAI_MEMORY
+    end
+    if tcp < 0 and udp < 0:
         ret EAI_SERVICE
     end
-    if _peek(ports) < 0 and _peek(ports + 8) < 0:
-        ret EAI_SERVICE
-    end
+    _poke(ports, tcp)
+    _poke(ports + 8, udp)
     ret 0
 end
 
@@ -932,6 +1056,7 @@ func _n_entry(fam: int, addr: i64, port: i64, socktype: int, proto: int, flags: 
     else:
         _n_i32(b + 16, 28)
         memcpy((sa + 8) as void*, addr as void*, 16 as u64)
+        _n_i32(sa + 24, _peek(addr + 16) as int)
     end
     ret b
 end
@@ -1011,7 +1136,7 @@ func _n_sort(acc: i64):
     mut v4 := false
     mut v6 := false
     repeat n as int in i:
-        if _peek(acc + 8 + (i as i64) * 24) == N_AF_INET as i64:
+        if _peek(acc + 8 + (i as i64) * ACC_ENT) == N_AF_INET as i64:
             v4 = true
         else:
             v6 = true
@@ -1021,14 +1146,14 @@ func _n_sort(acc: i64):
         ret
     end
     keys := _alloc(n * 8 + 8)
-    tmp := _alloc(24)
+    tmp := _alloc(ACC_ENT)
     if keys == 0 or tmp == 0:
         _release(keys)
         _release(tmp)
         ret
     end
     repeat n as int in i:
-        e := acc + 8 + (i as i64) * 24
+        e := acc + 8 + (i as i64) * ACC_ENT
         mut k := _n_prec(e) as i64
         if _n_usable(e):
             k += 1000
@@ -1038,15 +1163,15 @@ func _n_sort(acc: i64):
     mut i := 1 as i64
     until i < n:
         k := _peek(keys + i * 8)
-        memcpy(tmp as void*, (acc + 8 + i * 24) as void*, 24 as u64)
+        memcpy(tmp as void*, (acc + 8 + i * ACC_ENT) as void*, ACC_ENT as u64)
         mut j := i - 1
         until j >= 0 and _peek(keys + j * 8) < k:
             _poke(keys + (j + 1) * 8, _peek(keys + j * 8))
-            memcpy((acc + 8 + (j + 1) * 24) as void*, (acc + 8 + j * 24) as void*, 24 as u64)
+            memcpy((acc + 8 + (j + 1) * ACC_ENT) as void*, (acc + 8 + j * ACC_ENT) as void*, ACC_ENT as u64)
             j--
         end
         _poke(keys + (j + 1) * 8, k)
-        memcpy((acc + 8 + (j + 1) * 24) as void*, tmp as void*, 24 as u64)
+        memcpy((acc + 8 + (j + 1) * ACC_ENT) as void*, tmp as void*, ACC_ENT as u64)
         i++
     end
     _release(keys)
@@ -1091,13 +1216,23 @@ func _n_resolve(node: u8*, family: int, flags: int, acc: i64): int:
         if family == N_AF_INET:
             ret EAI_ADDRFAMILY
         end
-        _n_acc_add(acc, N_AF_INET6, bin)
+        mut scope := 0 as i64
+        if l6 < nlen:
+            scope = _n_scope(((node as i64) + l6 + 1) as u8*, nlen - l6 - 1)
+            if scope < 0:
+                ret EAI_NONAME
+            end
+        end
+        _n_acc_scoped(acc, N_AF_INET6, bin, scope)
         ret 0
     end
     if (flags & N_AI_NUMERICHOST) != 0 or nlen == 0:
         ret EAI_NONAME
     end
-    _n_hosts(node, nlen, family, acc)
+    hr := _n_hosts(node, nlen, family, acc)
+    if hr != 0:
+        ret hr
+    end
     if _peek(acc) > 0:
         ret 0
     end
@@ -1108,6 +1243,15 @@ func _n_resolve(node: u8*, family: int, flags: int, acc: i64): int:
 end
 
 export:
+    func if_nametoindex(name: u8*): u32:
+        r := _n_ifindex(name, strlen(name) as i64)
+        if r < 0:
+            _errno(ENODEV)
+            ret 0
+        end
+        ret r as u32
+    end
+
     func socket(domain: int, kind: int, proto: int): int:
         ret _ret(_sys(SYS_SOCKET, domain as i64, kind as i64, proto as i64)) as int
     end
@@ -1306,14 +1450,18 @@ export:
         if family != 0 and family != N_AF_INET and family != N_AF_INET6:
             ret EAI_FAMILY
         end
-        if socktype < 0 or socktype > N_RAW:
-            ret EAI_SOCKTYPE
-        end
         if node == null and service == null:
             ret EAI_NONAME
         end
+        mut only := -1
+        if socktype != 0 or proto != 0:
+            only = _n_tp_pick(socktype, proto)
+            if only < 0:
+                ret socktype != 0 ? EAI_SOCKTYPE : EAI_SERVICE
+            end
+        end
         ports := _scr() + SC_PUN + 520
-        rc := _n_service(service, socktype, flags, ports)
+        rc := _n_service(service, only, flags, ports)
         if rc != 0:
             ret rc
         end
@@ -1330,36 +1478,34 @@ export:
         if node != null:
             _n_sort(acc)
         end
-        tcp_port := _peek(ports)
-        udp_port := _peek(ports + 8)
         mut head := 0 as i64
         mut tail := 0 as i64
         mut oom := false
         repeat _peek(acc) as int in i:
-            e := acc + 8 + (i as i64) * 24
+            e := acc + 8 + (i as i64) * ACC_ENT
             fam := _peek(e) as int
             repeat 3 in k:
-                kind := k + 1
-                if socktype != 0 and socktype != kind:
-                    continue
-                end
-                mut port := 0 as i64
-                mut pr := proto
-                if kind == N_STREAM:
-                    port = tcp_port
-                    if pr == 0:
-                        pr = N_TCP
+                mut kind := 0
+                mut pr := 0
+                mut port := -1 as i64
+                if only >= 0:
+                    if k == 0:
+                        kind = _n_tp_type(only)
+                        pr = only == 6 ? proto : _n_tp_proto(only)
+                        port = _peek(ports)
                     end
-                else kind == N_DGRAM:
-                    port = udp_port
-                    if pr == 0:
-                        pr = N_UDP
-                    end
-                else:
-                    if _peek(ports + 16) != 0 and socktype == 0:
-                        continue
-                    end
-                    port = tcp_port >= 0 ? tcp_port : udp_port
+                else k == 0:
+                    kind = N_STREAM
+                    pr = N_TCP
+                    port = _peek(ports)
+                else k == 1:
+                    kind = N_DGRAM
+                    pr = N_UDP
+                    port = _peek(ports + 8)
+                else _peek(ports + 16) == 0:
+                    kind = N_RAW
+                    pr = proto
+                    port = _peek(ports)
                 end
                 if port < 0:
                     continue
@@ -1451,7 +1597,7 @@ export:
         end
         repeat n as int in i:
             slot := h + 192 + (i as i64) * 4
-            memcpy(slot as void*, (acc + 8 + (i as i64) * 24 + 8) as void*, 4 as u64)
+            memcpy(slot as void*, (acc + 8 + (i as i64) * ACC_ENT + 8) as void*, 4 as u64)
             _poke(h + 48 + (i as i64) * 8, slot)
         end
         _release(acc)

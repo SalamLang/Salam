@@ -125,22 +125,23 @@ constructors, calls `main` and passes its result to `exit`, which runs the
 
 ## What is in `std/libc`
 
-| File           | Contents                                                                                                                    |
-| -------------- | --------------------------------------------------------------------------------------------------------------------------- |
-| `libc.salam`   | System call numbers, startup, `exit`, `atexit`, `getenv`, `errno`, `syscall`, signals, `raise`, `abort`                     |
-| `memory.salam` | A size-class allocator over `mmap` (`malloc`, `calloc`, `realloc`, `free`), `mem*` and `str*` functions                     |
-| `stdio.salam`  | `read`/`write`/`open`/`close`, buffered `FILE` streams, `fgets`, `fseeko`, `opendir`/`readdir`                              |
-| `number.salam` | `strtol` family, `strtod`, `printf`/`snprintf`/`dprintf`, `clock_gettime`, `time`                                           |
-| `posix.salam`  | Files and directories, `stat`, pipes, `fork`, `execvp`, `waitpid`, `system`, `setenv`, `poll`, `sysconf`                    |
-| `math.salam`   | `libm`: `exp`, `log`, `pow`, trigonometric and hyperbolic functions, rounding, `fmod`, `hypot`, `cbrt`                      |
-| `thread.salam` | `pthread_*` threads, mutexes, condition variables, keys and `pthread_once` over `clone` and `futex`, signal sets, `sigwait` |
-| `int128.salam` | `__divti3`, `__udivti3`, `__modti3`, `__umodti3`: the 128-bit division the LLVM backend calls                               |
-| `net.salam`    | Sockets, `epoll`, `inotify`, `getaddrinfo` with a DNS resolver, `gethostbyname`, `inet_pton`/`inet_ntop`, byte order        |
-| `time.salam`   | `localtime`, `mktime`, `gmtime`, `timegm`, `tzset`: time zones from TZif files and POSIX `TZ` strings                       |
-| `spawn.salam`  | `posix_spawn`, `posix_spawnp`, their file actions and attributes, `popen`, `pclose`                                         |
-| `term.salam`   | `termios` (`tcgetattr`, `tcsetattr`, `cfmakeraw`, speeds), pseudo-terminals, `openpty`, `forkpty`, `login_tty`              |
-| `user.salam`   | Users and groups from `/etc/passwd` and `/etc/group` (`getpwnam`, `getgrgid`, `getgrouplist`, ...), rlimits, `truncate`     |
-| `dl.salam`     | `dlopen`, `dlsym`, `dlclose` that fail with a `dlerror` message, and `setlocale` for the C locale                           |
+| File             | Contents                                                                                                                               |
+| ---------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| `libc.salam`     | System call numbers, startup, `exit`, `atexit`, `getenv`, `errno`, `syscall`, signals, `raise`, `abort`                                |
+| `memory.salam`   | A size-class allocator over `mmap` (`malloc`, `calloc`, `realloc`, `free`), `mem*` and `str*` functions                                |
+| `stdio.salam`    | `read`/`write`/`open`/`close`, buffered `FILE` streams, `fgets`, `fseeko`, `opendir`/`readdir`                                         |
+| `number.salam`   | `strtol` family, `strtod`, `printf`/`snprintf`/`dprintf`, `clock_gettime`, `time`                                                      |
+| `posix.salam`    | Files and directories, `stat`, pipes, `fork`, `execvp`, `waitpid`, `system`, `setenv`, `poll`, `sysconf`                               |
+| `math.salam`     | `libm`: `exp`, `log`, `pow`, trigonometric and hyperbolic functions, rounding, `fmod`, `hypot`, `cbrt`                                 |
+| `thread.salam`   | `pthread_*` threads, mutexes, condition variables, keys and `pthread_once` over `clone` and `futex`, signal sets, `sigwait`            |
+| `int128.salam`   | `__divti3`, `__udivti3`, `__modti3`, `__umodti3`: the 128-bit division the LLVM backend calls                                          |
+| `net.salam`      | Sockets, `epoll`, `inotify`, `getaddrinfo` and `getnameinfo` with a DNS resolver, `gethostbyname`, `inet_pton`/`inet_ntop`, byte order |
+| `time.salam`     | `localtime`, `mktime`, `gmtime`, `timegm`, `tzset`: time zones from TZif files and POSIX `TZ` strings                                  |
+| `strftime.salam` | `strftime` in the C locale with the glibc flags and widths, `asctime`, `ctime`, `difftime`                                             |
+| `spawn.salam`    | `posix_spawn`, `posix_spawnp`, their file actions and attributes, `popen`, `pclose`                                                    |
+| `term.salam`     | `termios` (`tcgetattr`, `tcsetattr`, `cfmakeraw`, speeds), pseudo-terminals, `openpty`, `forkpty`, `login_tty`                         |
+| `user.salam`     | Users and groups from `/etc/passwd` and `/etc/group` (`getpwnam`, `getgrgid`, `getgrouplist`, ...), rlimits, `truncate`                |
+| `dl.salam`       | `dlopen`, `dlsym`, `dlclose` that fail with a `dlerror` message, and `setlocale` for the C locale                                      |
 
 `strtod` and the `%e`/`%f`/`%g` conversions reuse the exact decimal
 conversion in `std/conv/numfmt`, so `--libc=salam` prints and parses floating
@@ -250,6 +251,16 @@ literals, `/etc/hosts` names, service names, the error codes and real DNS
 names (same addresses in the same order), except that glibc lists
 `127.0.0.1` twice for an `AF_INET` lookup of `localhost`.
 
+`getnameinfo` goes the other way: the first `/etc/hosts` line with the
+address, then a `PTR` query (`in-addr.arpa` or `ip6.arpa`; IPv4-mapped
+addresses are asked as IPv4, as glibc does), then the numeric form unless
+`NI_NAMEREQD`. `NI_NOFQDN` cuts the local domain, taken from the hostname or
+from its `/etc/hosts` line. Link-local IPv6 addresses get `%` and the
+interface name. A buffer that is too small gives `EAI_OVERFLOW` with the
+same partial output glibc leaves. 236 cases (flags, families, ports, scopes,
+short buffers, `AF_UNIX`) match glibc, and `NI_NOFQDN` matched it in
+containers with and without a domain in the hostname.
+
 ## Time zones
 
 The zone comes from `TZ` the way glibc reads it: unset means
@@ -275,6 +286,19 @@ per zone, in 20 zones, around every transition hour of four years. TZif
 files with type or name indices out of range are rejected, and a file that
 could not be read because of a temporary error (no memory, too many open
 files) is tried again on the next call.
+
+## Formatting dates
+
+`strftime` follows glibc's rules in the C locale, quirks included: the `_`,
+`-`, `0`, `^` and `#` flags, field widths, the `E` and `O` modifiers (which
+change nothing in the C locale), the ISO 8601 week and year in `%V`, `%G`
+and `%g`, `%s` through `mktime`, and an unknown conversion copied as it was
+written. A result that does not fit returns 0. A grid of 46 conversions
+with 18 flag and width forms over 48 dates, plus out-of-range fields, gives
+the same bytes and return values as glibc 2.42 in seven zones. The one known
+difference: for a `struct tm` with no `tm_zone` and `tm_isdst` set, in a zone
+without daylight time today, glibc names the zone after whatever time the
+program last converted, while `std/libc` uses the zone's own names.
 
 ## Processes and terminals
 
@@ -312,9 +336,8 @@ Pseudo-terminals come from `/dev/ptmx`.
 - Only the C locale: `setlocale` accepts `""`, `C`, `POSIX` and `C.UTF-8`.
 - Users and groups come from `/etc/passwd` and `/etc/group` only (no NSS,
   so no LDAP or systemd-homed accounts).
-- No `strftime`; the standard library formats dates itself.
 - No `/etc/nsswitch.conf`: hosts are looked up in `/etc/hosts` and DNS only,
-  and there is no `getnameinfo` yet.
+  in both directions (`getaddrinfo` and `getnameinfo`).
 - `link` libraries cannot be used: a C library is built against a C library.
 - When a program uses a C function `std/libc` does not define, the link fails
   and the error names the function; build that program with `--libc=system`.

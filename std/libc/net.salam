@@ -34,6 +34,15 @@ const EAI_SOCKTYPE := -7
 const EAI_SERVICE := -8
 const EAI_ADDRFAMILY := -9
 const EAI_MEMORY := -10
+const EAI_SYSTEM := -11
+const EAI_OVERFLOW := -12
+const NI_NUMERICHOST := 1
+const NI_NUMERICSERV := 2
+const NI_NOFQDN := 4
+const NI_NAMEREQD := 8
+const NI_DGRAM := 16
+const N_AF_LOCAL := 1
+const NI_NAME := 264
 const AI_BLOCK := 80
 const T_NTOA := 512
 const T_HOSTENT := 1024
@@ -641,6 +650,10 @@ func _n_parse(a: u8*, n: i64, qtype: int, acc: i64): int:
             _n_acc_add(acc, N_AF_INET, (a as i64) + off)
         else ty == 28 and rdlen == 16 and qtype == 28:
             _n_acc_add(acc, N_AF_INET6, (a as i64) + off)
+        else ty == 12 and qtype == 12 and _peek(acc) == 0:
+            if _n_expand(a, n, off, (acc + 8) as u8*, NI_NAME - 8):
+                _poke(acc, 1)
+            end
         end
         off += rdlen
     end
@@ -1242,6 +1255,476 @@ func _n_resolve(node: u8*, family: int, flags: int, acc: i64): int:
     ret _n_dns(node, family, acc)
 end
 
+func _n_expand(a: u8*, n: i64, start: i64, out: u8*, cap: i64): bool:
+    mut p := start
+    mut o := 0 as i64
+    mut jumps := 0
+    until true:
+        if p >= n:
+            ret false
+        end
+        l := a[p] as i64
+        if l == 0:
+            break
+        end
+        if (l & 0xC0) == 0xC0:
+            if p + 1 >= n or jumps > 32:
+                ret false
+            end
+            p = ((l & 0x3F) << 8) | a[p + 1] as i64
+            jumps++
+            continue
+        end
+        if (l & 0xC0) != 0 or p + 1 + l > n or o + l + 2 > cap:
+            ret false
+        end
+        if o > 0:
+            out[o] = 46
+            o++
+        end
+        repeat l in k:
+            out[o + k] = a[p + 1 + k]
+        end
+        o += l
+        p += l + 1
+    end
+    out[o] = 0
+    ret o > 0
+end
+
+func _n_dec(dst: u8*, v: i64): i64:
+    mut n := 0 as i64
+    mut x := v
+    until true:
+        dst[n] = (48 + x % 10) as u8
+        n++
+        x /= 10
+        if x == 0:
+            break
+        end
+    end
+    mut a := 0 as i64
+    mut b := n - 1
+    until a < b:
+        t := dst[a]
+        dst[a] = dst[b]
+        dst[b] = t
+        a++
+        b--
+    end
+    ret n
+end
+
+func _n_hexdigit(v: int): u8:
+    ret v < 10 ? (48 + v) as u8 : (87 + v) as u8
+end
+
+func _n_ptr_name(fam: int, addr: u8*, out: u8*):
+    mut o := 0 as i64
+    if fam == N_AF_INET:
+        mut k := 3
+        until k >= 0:
+            o = _n_put_dec(out, o, addr[k] as int)
+            out[o] = 46
+            o++
+            k--
+        end
+        memcpy((out as i64 + o) as void*, "in-addr.arpa" as void*, 13 as u64)
+        ret
+    end
+    mut k := 15
+    until k >= 0:
+        out[o] = _n_hexdigit((addr[k] & 15) as int)
+        out[o + 1] = 46
+        out[o + 2] = _n_hexdigit((addr[k] >> 4) as int)
+        out[o + 3] = 46
+        o += 4
+        k--
+    end
+    memcpy((out as i64 + o) as void*, "ip6.arpa" as void*, 9 as u64)
+end
+
+func _n_hosts_addr(fam: int, addr: u8*, out: u8*): bool:
+    buf := _alloc(FILE_CAP)
+    if buf == 0:
+        ret false
+    end
+    bin := _scr() + SC_PUN + 448
+    alen := fam == N_AF_INET ? 4 as i64 : 16 as i64
+    total := _n_read_file("/etc/hosts" as u8*, buf, FILE_CAP)
+    b := buf as u8*
+    mut found := false
+    mut i := 0 as i64
+    until i < total and not found:
+        mut eol := i
+        until eol < total and b[eol] != 10:
+            eol++
+        end
+        mut stop := i
+        until stop < eol and b[stop] != 35:
+            stop++
+        end
+        mut p := i
+        until p < stop and _n_space(b[p] as int):
+            p++
+        end
+        a0 := p
+        until p < stop and not _n_space(b[p] as int):
+            p++
+        end
+        ap := (buf + a0) as u8*
+        mut same := false
+        if p > a0 and fam == N_AF_INET:
+            same = _n_pton4(ap, p - a0, bin as u8*)
+        else p > a0:
+            same = _n_pton6(ap, p - a0, bin as u8*)
+        end
+        if same and memcmp(bin as void*, addr as void*, alen as u64) == 0:
+            until p < stop and _n_space(b[p] as int):
+                p++
+            end
+            w0 := p
+            until p < stop and not _n_space(b[p] as int):
+                p++
+            end
+            if p > w0 and p - w0 < NI_NAME - 8:
+                memcpy(out as void*, (buf + w0) as void*, (p - w0) as u64)
+                out[p - w0] = 0
+                found = true
+            end
+        end
+        i = eol + 1
+    end
+    _release(buf)
+    ret found
+end
+
+func _n_ptr(fam: int, addr: u8*, out: u8*): int:
+    cfg := _alloc(CFG_SIZE)
+    rbuf := _alloc(4096)
+    reply := _alloc(DNS_TCP)
+    acc := _alloc(NI_NAME)
+    qname := _alloc(80)
+    mut rc := EAI_MEMORY
+    if cfg != 0 and rbuf != 0 and reply != 0 and acc != 0 and qname != 0:
+        _n_cfg(cfg, rbuf)
+        _poke(acc, 0)
+        mut qfam := fam
+        mut qaddr := addr
+        if fam == N_AF_INET6:
+            mut zeros := 0
+            until zeros < 10 and addr[zeros] == 0:
+                zeros++
+            end
+            mapped := zeros == 10 and addr[10] == 0xFF and addr[11] == 0xFF
+            tunnelled := zeros == 10 and addr[10] == 0 and addr[11] == 0 and not (
+                addr[12] == 0 and addr[13] == 0 and addr[14] == 0 and addr[15] == 1
+            )
+            if mapped or tunnelled:
+                qfam = N_AF_INET
+                qaddr = (addr as i64 + 12) as u8*
+            end
+        end
+        _n_ptr_name(qfam, qaddr, qname as u8*)
+        status := _n_ask(cfg, qname as u8*, 12, acc, reply)
+        if _peek(acc) != 0:
+            src := (acc + 8) as u8*
+            memcpy(out as void*, src as void*, strlen(src) + 1)
+            rc = 0
+        else status == 2:
+            rc = EAI_AGAIN
+        else:
+            rc = EAI_NONAME
+        end
+    end
+    _release(cfg)
+    _release(rbuf)
+    _release(reply)
+    _release(acc)
+    _release(qname)
+    ret rc
+end
+
+func _n_domain(out: u8*): bool:
+    uts := _alloc(400)
+    if uts == 0:
+        ret false
+    end
+    mut ok := false
+    if _sys(SYS_UNAME, uts, 0, 0) == 0:
+        node := (uts + 65) as u8*
+        mut d := 0 as i64
+        until node[d] != 0 and node[d] != 46:
+            d++
+        end
+        if node[d] == 46 and node[d + 1] != 0:
+            rest := (node as i64 + d + 1) as u8*
+            memcpy(out as void*, rest as void*, strlen(rest) + 1)
+            ok = true
+        else:
+            ok = _n_hosts_domain(node, strlen(node) as i64, out)
+        end
+    end
+    _release(uts)
+    ret ok
+end
+
+func _n_hosts_domain(node: u8*, nlen: i64, out: u8*): bool:
+    buf := _alloc(FILE_CAP)
+    if buf == 0:
+        ret false
+    end
+    total := _n_read_file("/etc/hosts" as u8*, buf, FILE_CAP)
+    b := buf as u8*
+    mut found := false
+    mut i := 0 as i64
+    until i < total and not found:
+        mut eol := i
+        until eol < total and b[eol] != 10:
+            eol++
+        end
+        mut stop := i
+        until stop < eol and b[stop] != 35:
+            stop++
+        end
+        mut p := i
+        until p < stop and _n_space(b[p] as int):
+            p++
+        end
+        until p < stop and not _n_space(b[p] as int):
+            p++
+        end
+        mut first := -1 as i64
+        mut first_end := -1 as i64
+        mut hit := false
+        until p < stop:
+            until p < stop and _n_space(b[p] as int):
+                p++
+            end
+            w0 := p
+            until p < stop and not _n_space(b[p] as int):
+                p++
+            end
+            if p > w0:
+                if first < 0:
+                    first = w0
+                    first_end = p
+                end
+                if _n_name_eq((buf + w0) as u8*, p - w0, node, nlen):
+                    hit = true
+                end
+            end
+        end
+        if hit and first >= 0:
+            mut d := first
+            until d < first_end and b[d] != 46:
+                d++
+            end
+            if d + 1 < first_end and first_end - d < 250:
+                memcpy(out as void*, (buf + d + 1) as void*, (first_end - d - 1) as u64)
+                out[first_end - d - 1] = 0
+                found = true
+            end
+            break
+        end
+        i = eol + 1
+    end
+    _release(buf)
+    if not found:
+        lo := (_scr() + SC_PUN + 464) as u8*
+        lo[0] = 127
+        lo[1] = 0
+        lo[2] = 0
+        lo[3] = 1
+        name := _alloc(NI_NAME)
+        if name != 0:
+            nm := name as u8*
+            if _n_hosts_addr(N_AF_INET, lo, nm):
+                mut d := 0 as i64
+                until nm[d] != 0 and nm[d] != 46:
+                    d++
+                end
+                if nm[d] == 46 and nm[d + 1] != 0:
+                    rest := (name + d + 1) as u8*
+                    memcpy(out as void*, rest as void*, strlen(rest) + 1)
+                    found = true
+                end
+            end
+            _release(name)
+        end
+    end
+    ret found
+end
+
+func _n_strip_domain(name: u8*):
+    dom := _alloc(256)
+    if dom == 0:
+        ret
+    end
+    if _n_domain(dom as u8*):
+        at := strstr(name, dom as u8*)
+        if at != null and at as i64 != name as i64:
+            dot := (at as i64 - 1) as u8*
+            if dot[0] == 46:
+                dot[0] = 0
+            end
+        end
+    end
+    _release(dom)
+end
+
+func _n_svc_name(port: i64, proto: u8*, out: u8*): bool:
+    buf := _alloc(FILE_CAP)
+    if buf == 0:
+        ret false
+    end
+    pn := strlen(proto) as i64
+    total := _n_read_file("/etc/services" as u8*, buf, FILE_CAP)
+    b := buf as u8*
+    mut found := false
+    mut i := 0 as i64
+    until i < total and not found:
+        mut eol := i
+        until eol < total and b[eol] != 10:
+            eol++
+        end
+        mut stop := i
+        until stop < eol and b[stop] != 35:
+            stop++
+        end
+        mut p := i
+        until p < stop and not _n_space(b[p] as int):
+            p++
+        end
+        nm0 := i
+        nm1 := p
+        until p < stop and _n_space(b[p] as int):
+            p++
+        end
+        num := _n_num(b, p, stop)
+        until p < stop and b[p] != 47:
+            p++
+        end
+        p++
+        pr0 := p
+        until p < stop and not _n_space(b[p] as int):
+            p++
+        end
+        if nm1 > nm0 and nm1 - nm0 < 256 and num as i64 == port and p - pr0 == pn and memcmp(
+            (buf + pr0) as void*, proto as void*, pn as u64
+        ) == 0:
+            memcpy(out as void*, (buf + nm0) as void*, (nm1 - nm0) as u64)
+            out[nm1 - nm0] = 0
+            found = true
+        end
+        i = eol + 1
+    end
+    _release(buf)
+    ret found
+end
+
+func _n_put_name(name: u8*, host: u8*, hostlen: u32): int:
+    n := strlen(name) as i64
+    if n + 1 > hostlen as i64:
+        ret EAI_OVERFLOW
+    end
+    memcpy(host as void*, name as void*, (n + 1) as u64)
+    ret 0
+end
+
+func _n_gni_host(sa: i64, fam: int, host: u8*, hostlen: u32, flags: int): int:
+    addr := (fam == N_AF_INET ? sa + 4 : sa + 8) as u8*
+    if (flags & NI_NUMERICHOST) == 0:
+        name := _alloc(NI_NAME)
+        if name == 0:
+            ret EAI_MEMORY
+        end
+        mut rc := 0
+        mut any := fam == N_AF_INET6
+        if any:
+            repeat 16 in k:
+                if addr[k] != 0:
+                    any = false
+                end
+            end
+        end
+        if any:
+            rc = EAI_NONAME
+        else not _n_hosts_addr(fam, addr, name as u8*):
+            rc = _n_ptr(fam, addr, name as u8*)
+        end
+        if rc == 0:
+            if (flags & NI_NOFQDN) != 0:
+                _n_strip_domain(name as u8*)
+            end
+            r := _n_put_name(name as u8*, host, hostlen)
+            _release(name)
+            ret r
+        end
+        _release(name)
+        if rc == EAI_AGAIN or rc == EAI_MEMORY:
+            ret rc
+        end
+    end
+    if (flags & NI_NAMEREQD) != 0:
+        ret EAI_NONAME
+    end
+    tmp := (_scr() + SC_PUN + 400) as u8*
+    mut n := 0 as i64
+    if fam == N_AF_INET:
+        n = _n_ntop4(addr, tmp)
+    else:
+        n = _n_ntop6(addr, tmp)
+    end
+    if n + 1 > hostlen as i64:
+        ret EAI_OVERFLOW
+    end
+    memcpy(host as void*, tmp as void*, (n + 1) as u64)
+    if fam == N_AF_INET6:
+        scope := _n_get32(sa + 24) as i64 & 0xFFFFFFFF
+        if scope != 0:
+            sc := (_scr() + SC_PUN + 456) as u8*
+            mut sl := 0 as i64
+            linklocal := (addr[0] == 0xFE and (addr[1] & 0xC0) == 0x80) or (addr[0] == 0xFF and (addr[1] & 15) == 2)
+            if linklocal and _n_ifname(scope, sc):
+                sl = strlen(sc) as i64
+            else:
+                sl = _n_dec(sc, scope)
+                sc[sl] = 0
+            end
+            room := hostlen as i64 - 1 - n
+            mut k := 0 as i64
+            until k < room and k <= sl:
+                host[n + k] = k == 0 ? 37 as u8 : sc[k - 1]
+                k++
+            end
+            host[n + k] = 0
+            if sl + 1 > room:
+                ret EAI_OVERFLOW
+            end
+        end
+    end
+    ret 0
+end
+
+func _n_ifname(index: i64, out: u8*): bool:
+    req := _scr() + SC_PUN + 656
+    memset(req as void*, 0, 40 as u64)
+    _n_i32(req + 16, index as int)
+    fd := _sys(SYS_SOCKET, 1, N_DGRAM | 0x80000, 0)
+    if _fail(fd):
+        ret false
+    end
+    r := _sys(SYS_IOCTL, fd, 0x8910, req)
+    _sys(SYS_CLOSE, fd, 0, 0)
+    if r < 0:
+        ret false
+    end
+    memcpy(out as void*, req as void*, 16 as u64)
+    out[15] = 0
+    ret true
+end
+
 export:
     func if_nametoindex(name: u8*): u32:
         r := _n_ifindex(name, strlen(name) as i64)
@@ -1250,6 +1733,121 @@ export:
             ret 0
         end
         ret r as u32
+    end
+
+    func if_indextoname(index: u32, out: u8*): u8*:
+        if not _n_ifname(index as i64, out):
+            _errno(6)
+            ret null
+        end
+        ret out
+    end
+
+    func uname(buf: void*): int:
+        ret _ret(_sys(SYS_UNAME, buf as i64, 0, 0)) as int
+    end
+
+    func gethostname(name: u8*, len: u64): int:
+        uts := _alloc(400)
+        if uts == 0:
+            _errno(ENOMEM)
+            ret -1
+        end
+        r := _sys(SYS_UNAME, uts, 0, 0)
+        if r < 0:
+            _release(uts)
+            ret _ret(r) as int
+        end
+        node := (uts + 65) as u8*
+        n := strlen(node)
+        if n + 1 > len:
+            if len > 0:
+                memcpy(name as void*, node as void*, len)
+            end
+            _release(uts)
+            _errno(36)
+            ret -1
+        end
+        memcpy(name as void*, node as void*, n + 1)
+        _release(uts)
+        ret 0
+    end
+
+    func getnameinfo(sa: void*, salen: u32, host: u8*, hostlen: u32, serv: u8*, servlen: u32, flags: int): int:
+        if sa == null or salen < 2:
+            ret EAI_FAMILY
+        end
+        if (flags & NI_NAMEREQD) != 0 and host == null and serv == null:
+            ret EAI_NONAME
+        end
+        fam := (sa as u16*)[0] as int
+        if fam == N_AF_INET and salen < 16:
+            ret EAI_FAMILY
+        end
+        if fam == N_AF_INET6 and salen < 28:
+            ret EAI_FAMILY
+        end
+        if fam != N_AF_INET and fam != N_AF_INET6 and fam != N_AF_LOCAL:
+            ret EAI_FAMILY
+        end
+        if host != null and hostlen > 0:
+            if fam == N_AF_LOCAL:
+                mut done := false
+                if (flags & NI_NUMERICHOST) == 0:
+                    uts := _alloc(400)
+                    if uts != 0 and _sys(SYS_UNAME, uts, 0, 0) == 0:
+                        r := _n_put_name((uts + 65) as u8*, host, hostlen)
+                        _release(uts)
+                        if r != 0:
+                            ret r
+                        end
+                        done = true
+                    else:
+                        _release(uts)
+                    end
+                end
+                if not done:
+                    if (flags & NI_NAMEREQD) != 0:
+                        ret EAI_NONAME
+                    end
+                    r := _n_put_name("localhost" as u8*, host, hostlen)
+                    if r != 0:
+                        ret r
+                    end
+                end
+            else:
+                r := _n_gni_host(sa as i64, fam, host, hostlen, flags)
+                if r != 0:
+                    ret r
+                end
+            end
+        end
+        if serv != null and servlen > 0:
+            if fam == N_AF_LOCAL:
+                ret _n_put_name((sa as i64 + 2) as u8*, serv, servlen)
+            end
+            p := (sa as u8*)
+            port := ((p[2] as i64) << 8) | p[3] as i64
+            if (flags & NI_NUMERICSERV) == 0:
+                nb := _alloc(256)
+                if nb != 0:
+                    proto := (flags & NI_DGRAM) != 0 ? "udp" as u8* : "tcp" as u8*
+                    if _n_svc_name(port, proto, nb as u8*):
+                        r := _n_put_name(nb as u8*, serv, servlen)
+                        _release(nb)
+                        ret r
+                    end
+                    _release(nb)
+                end
+            end
+            digits := (_scr() + SC_PUN + 400) as u8*
+            dn := _n_dec(digits, port)
+            keep := dn < servlen as i64 - 1 ? dn : servlen as i64 - 1
+            memcpy(serv as void*, digits as void*, keep as u64)
+            serv[keep] = 0
+            ret dn + 1 > servlen as i64 ? EAI_OVERFLOW : 0
+        end
+        ret 0
     end
 
     func socket(domain: int, kind: int, proto: int): int:
@@ -1564,6 +2162,10 @@ export:
             ret "Address family for hostname not supported" as u8*
         else code == EAI_MEMORY:
             ret "Memory allocation failure" as u8*
+        else code == EAI_SYSTEM:
+            ret "System error" as u8*
+        else code == EAI_OVERFLOW:
+            ret "Result too large for supplied buffer" as u8*
         end
         ret "Unknown error" as u8*
     end

@@ -59,6 +59,10 @@ func main:
     fs.WriteText("note.txt", "line one\nline two\n")
     println fs.ReadText("note.txt"), fs.Exists("note.txt"), fs.Exists("missing.txt")
     println str.ToFloat("2.5") * 2.0, str.ToInt("-17")
+    println math.Sin(1.0), math.Cos(2.0), math.Tan(0.5), math.Atan2(1.0, -2.0)
+    println math.Exp(1.5), math.Log(10.0), math.Log10(2.0), math.Pow(2.0, 0.5), math.Pow(1.5, 40.0)
+    println math.Asin(0.3), math.Acos(-0.7), math.Hypot(3.0, 4.0), math.Floor(-2.5), math.Round(2.5)
+    println math.Mod(10.0, 3.0), math.Sin(1.0e22), math.Exp(-745.0), math.Log(0.0)
     printf("%5d|%-4s|%.3f|%x|%c|%%\n", 7, "ab", 2.0 / 3.0, 255, 66)
     println os.Run("exit 3")
     ret 5
@@ -72,14 +76,18 @@ echo "rc=$?"
 
 echo "== --libc=salam"
 build app.salam --libc=salam -o app_own
-./app_own
-echo "rc=$?"
+./app_own >own.out
+rc=$?
+cat own.out
+echo "rc=$rc"
 static_check app_own
 
 echo "== --libc=salam at -O2"
 build app.salam --libc=salam -O2 -o app_llvm
-./app_llvm >/dev/null
-echo "rc=$?"
+./app_llvm >opt.out
+rc=$?
+cmp -s own.out opt.out || echo "the -O2 build prints something else"
+echo "rc=$rc"
 static_check app_llvm
 
 echo "== stdin and a crash"

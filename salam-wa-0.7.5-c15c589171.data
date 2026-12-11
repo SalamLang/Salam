@@ -389790,6 +389790,7 @@ import str
 import encoding
 import compress
 import net.internal.rawsock
+import net.internal.rendergate
 import encoding.url
 import tls
 import sync
@@ -390214,6 +390215,11 @@ e := _check_request(method, url_str, block)
 if e.Len() > 0: ret _Reply { err = e, url = url_str, err_owned = _request_error_owned(e) } end
 mut deadline := 0 as i64
 if o.timeout_ms > 0: deadline = sync.NowMs() + (o.timeout_ms as i64) end
+render_left := rendergate.Remaining()
+if render_left >= (0 as i64):
+cap := sync.NowMs() + render_left
+if deadline == (0 as i64) or cap < deadline: deadline = cap end
+end
 mut cur_url := url_str
 mut cur_method := method
 mut cur_body := body
@@ -403657,6 +403663,110 @@ n := RecvFromBytes(sock, buf, m, out_host, out_port)
 if n < 0: ret "" end
 ret str.Clone(buf as str).Substr(0, n)
 end
+@en "net/internal/rendergate"
+@fa "دروازه‌رندر"
+package rendergate
+import sync
+import env
+import conv
+if SALAM_OS_WINDOWS:
+extern:
+func GetCurrentThreadId(): u32
+end
+else:
+if not SALAM_OS_WASM:
+extern:
+func pthread_self(): usize
+end
+end
+end
+const _DEFAULT_BUDGET := 3000
+mut _mu := sync.NewMutex()
+mut _cv := sync.NewCondVar()
+mut _busy := false
+mut _owner := 0 as i64
+mut _until := 0 as i64
+if SALAM_OS_WINDOWS:
+func _tid(): i64:
+ret GetCurrentThreadId() as i64
+end
+else:
+if SALAM_OS_WASM:
+func _tid(): i64:
+ret 1
+end
+else:
+func _tid(): i64:
+ret pthread_self() as i64
+end
+end
+end
+@en "Budget"
+@fa "بودجه"
+pub func Budget(): int:
+text := env.Get("SALAM_RENDER_TIMEOUT_MS")
+if text.Len() == 0: ret _DEFAULT_BUDGET end
+b := conv.ParseIntOr(text, _DEFAULT_BUDGET) as int
+ret b < 0 ? 0 : b
+end
+@en "Enter"
+@fa "ورود"
+pub func Enter(wait_ms: int): bool:
+limit := sync.NowMs() + (wait_ms as i64)
+sync.Lock(_mu)
+until _busy:
+if wait_ms <= 0:
+sync.WaitCond(_cv, _mu)
+else:
+left := limit - sync.NowMs()
+if left <= 0:
+sync.Unlock(_mu)
+ret false
+end
+_woke := sync.WaitCondTimeout(_cv, _mu, left)
+end
+end
+_busy = true
+sync.Unlock(_mu)
+ret true
+end
+@en "Leave"
+@fa "خروج"
+pub func Leave():
+sync.Lock(_mu)
+_busy = false
+sync.Signal(_cv)
+sync.Unlock(_mu)
+end
+@en "Arm"
+@fa "مسلح کردن"
+pub func Arm(budget_ms: int):
+sync.Lock(_mu)
+_owner = _tid()
+_until = budget_ms > 0 ? sync.NowMs() + (budget_ms as i64) : 0 as i64
+sync.Unlock(_mu)
+end
+@en "Disarm"
+@fa "خلع سلاح"
+pub func Disarm():
+sync.Lock(_mu)
+_owner = 0 as i64
+_until = 0 as i64
+sync.Unlock(_mu)
+end
+@en "Remaining"
+@fa "باقیمانده"
+pub func Remaining(): i64:
+me := _tid()
+mut left := -1 as i64
+sync.Lock(_mu)
+if _owner == me and _until > (0 as i64):
+left = _until - sync.NowMs()
+if left < (0 as i64): left = 0 as i64 end
+end
+sync.Unlock(_mu)
+ret left
+end
 @en "net/internal/ssrclient"
 @fa "کارخواه‌رندرسرور"
 package ssrclient
@@ -403791,6 +403901,7 @@ import time
 import conv
 import net.router
 import net.devreload
+import net.internal.rendergate
 import mem
 import gui.style
 import web.svgsafe
@@ -403895,11 +404006,7 @@ _pg_row_next.Clear()
 _pg_row_cur.Clear()
 end
 func _pg_budget_ms(): int:
-text := env.Get("SALAM_RENDER_TIMEOUT_MS")
-if text.Len() == 0:
-ret 3000
-end
-ret conv.ParseIntOr(text, 3000) as int
+ret rendergate.Budget()
 end
 func _pg_over_budget(): bool:
 budget := _pg_budget_ms()
@@ -404480,6 +404587,7 @@ pub func PageBegin():
 sync.Lock(_pg_mu)
 _pg_owner = _pg_tid()
 _pg_start = time.NowNanos()
+rendergate.Arm(rendergate.Budget())
 _pg_active = true
 _pg_clear_text()
 _pg_skip = false
@@ -404490,6 +404598,7 @@ end
 @en "PageEnd"
 @fa "پایان صفحه"
 pub func PageEnd():
+rendergate.Disarm()
 _pg_active = false
 _pg_owner = 0 as i64
 _pg_free_calls()
@@ -418302,6 +418411,7 @@ import net.http
 import net.router
 import net.mime
 import net.devreload
+import net.internal.rendergate
 import io
 import encoding.json
 import crypto
@@ -418928,9 +419038,17 @@ end
 if method == "GET" or method == "HEAD":
 if _serve_static(c): ret end
 if _render_fn != (0 as i64):
+budget := rendergate.Budget()
+if not rendergate.Enter(budget):
+http.SetHeader(c, "Retry-After", "1")
+http.SetStatus(c, 503)
+http.Text(c, "busy")
+ret
+end
 _enter(c, "{}")
 callhandler(_render_fn, c)
 done := _leave()
+rendergate.Leave()
 if not done:
 http.SetStatus(c, 500)
 http.Text(c, "internal error")

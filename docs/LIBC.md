@@ -23,6 +23,49 @@ distribution, glibc version or musl. Cross builds need no sysroot either:
 `--target=aarch64-linux-gnu --libc=salam` works on a machine with no AArch64
 toolchain installed.
 
+## Deploying a Linux program
+
+A plain `salam build app.salam` on Linux x86-64 links the host's glibc
+dynamically (`ld-linux-x86-64.so.2`, `libc.so.6`, `libm.so.6`). The version
+tags the binary asks for come from the glibc it was linked against, symbol by
+symbol, so the minimum glibc of the result is the highest tag among the symbols
+it uses. Measured with `objdump -T app | grep -o 'GLIBC_[0-9.]*' | sort -uV`
+on a host with glibc 2.43:
+
+| Program                        | Highest tag | Where it comes from                   |
+| ------------------------------ | ----------- | ------------------------------------- |
+| `println` only                 | `2.34`      | `__libc_start_main@GLIBC_2.34`        |
+| `net.http` with worker threads | `2.34`      | `__libc_start_main`, `pthread_create` |
+
+Every program built on a host with glibc 2.34 or newer therefore needs glibc
+2.34 or newer on the machine it runs on: Debian 12 and Ubuntu 22.04 and later
+are fine; Debian 11, Ubuntu 20.04, CentOS 7 and Alpine are not (`version
+GLIBC_2.34 not found`). glibc versions the start-up and thread symbols at
+2.2.5 before 2.34, so a build on an older host should ask for less; that was
+not measured here. Building on the oldest distribution you deploy to is the way
+to keep the floor low.
+
+To remove the dependency, pick a static build:
+
+```sh
+salam build app.salam --libc=musl -o app
+salam build app.salam --target=x86_64-linux-musl -o app
+salam build app.salam --libc=salam -o app
+```
+
+The first two are the same: a statically linked executable against the bundled
+musl, with no dynamic loader, so it starts in `FROM scratch` and Alpine images
+and on any distribution. `--target=x86_64-linux-musl` also works with the
+releases that do not have `--libc` yet. `--libc=salam` links Salam's own
+runtime instead and needs no C library at all, but it does not cover every C
+function yet (sockets and `getaddrinfo` among them), and the compiler stops
+with "the Salam libc does not provide every C function this program uses yet"
+when a program needs one; use `--libc=musl` for those. None of the three needs `--release`; the overflow and bounds checks stay on.
+
+Checked on x86-64 with `net.http`'s `http_workers` test program: the glibc
+build is a dynamic PIE needing glibc 2.34, the `--libc=musl` build is
+`statically linked` and passes the same test.
+
 ## Which systems it covers
 
 A C library has two jobs: the C functions themselves (`malloc`, `printf`,

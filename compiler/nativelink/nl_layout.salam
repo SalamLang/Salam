@@ -86,7 +86,10 @@ func mark_live(l &: Nl):
     end
     repeat l.s_obj.Len() in s2:
         c := l.s_oc[s2]
-        if c == OC_INIT or c == OC_FINI or c == OC_INITARR or c == OC_FINIARR or c == OC_EHFRAME or c == OC_CTORS or c == OC_DTORS:
+        if c == OC_INIT or c == OC_FINI or c == OC_INITARR or c == OC_FINIARR or c == OC_CTORS or c == OC_DTORS:
+            wl.Push(s2)
+        end
+        if c == OC_EHFRAME and not gc_on(l):
             wl.Push(s2)
         end
     end
@@ -101,9 +104,109 @@ func mark_live(l &: Nl):
                 wl.Push(s4)
                 more = true
             end
+            if gc_on(l) and l.s_oc[s4] == OC_EHFRAME and not l.s_live[s4] and not l.s_drop[s4] and
+                eh_wanted(l, s4):
+                eh_keep(l, s4, wl)
+                more = true
+            end
         end
     end
     wl.Free()
+end
+
+func gc_on(l &: Nl): bool:
+    ret l.gc_funcs and icf_arch(l) and not l.pe and not l.macho
+end
+
+func eh_pc_begin(l &: Nl, s: int, off: i64): bool:
+    p := fptr(l, l.o_file[l.s_obj[s]])
+    mut at := 0 as i64
+    size := l.s_size[s]
+    base := l.s_off[s]
+    until at + (8 as i64) <= size:
+        len := rd32(p, base + at)
+        if len == (0 as i64) or len == (0xffffffff as i64):
+            ret false
+        end
+        if off == at + (8 as i64):
+            ret rd32(p, base + at + (4 as i64)) != (0 as i64)
+        end
+        at = at + (4 as i64) + len
+    end
+    ret false
+end
+
+func eh_in_cie(l &: Nl, s: int, off: i64): bool:
+    p := fptr(l, l.o_file[l.s_obj[s]])
+    mut at := 0 as i64
+    size := l.s_size[s]
+    base := l.s_off[s]
+    until at + (8 as i64) <= size:
+        len := rd32(p, base + at)
+        if len == (0 as i64) or len == (0xffffffff as i64):
+            ret false
+        end
+        fin := at + (4 as i64) + len
+        if off >= at and off < fin:
+            ret rd32(p, base + at + (4 as i64)) == (0 as i64)
+        end
+        at = fin
+    end
+    ret false
+end
+
+func eh_code(l &: Nl, t: int): bool:
+    ret t >= 0 and (l.s_flags[t] & (4 as i64)) != (0 as i64)
+end
+
+func eh_wanted(l &: Nl, s: int): bool:
+    r0 := l.s_rel0[s]
+    repeat l.s_nrel[s] in k:
+        t := sym_sec(l, l.r_sym[r0 + k])
+        if eh_code(l, t) and l.s_live[t]:
+            ret true
+        end
+    end
+    ret false
+end
+
+func eh_keep(l &: Nl, s: int, wl &: Vector<int>):
+    l.s_live[s] = true
+    if l.eh_cie.Has(s):
+        wl.Push(l.eh_cie.Get(s))
+    end
+    r0 := l.s_rel0[s]
+    repeat l.s_nrel[s] in k:
+        t := sym_sec(l, l.r_sym[r0 + k])
+        if t >= 0 and not l.s_live[t] and (not eh_code(l, t) or eh_in_cie(l, s, l.r_off[r0 + k])):
+            wl.Push(t)
+        end
+    end
+end
+
+func eh_cie_fix(l &: Nl, buf: u8*, s: int):
+    if l.eh_cie.Has(s):
+        cs := l.eh_cie.Get(s)
+        wr32(buf, l.s_fpos[s] + (4 as i64), l.s_addr[s] + (4 as i64) - l.s_addr[cs])
+    end
+end
+
+func eh_fde_target(l &: Nl, s: int): int:
+    r0 := l.s_rel0[s]
+    repeat l.s_nrel[s] in k:
+        if l.r_off[r0 + k] == (8 as i64):
+            ret sym_sec(l, l.r_sym[r0 + k])
+        end
+    end
+    ret -1
+end
+
+func eh_dead_target(l &: Nl, s: int, os: int, off: i64): bool:
+    if not gc_on(l) or l.s_oc[s] != OC_EHFRAME:
+        ret false
+    end
+    t := sym_sec(l, os)
+    ret t >= 0 and not l.s_live[t] and eh_code(l, t) and eh_pc_begin(l, s, off)
 end
 
 func live_drain(l &: Nl, wl &: Vector<int>):

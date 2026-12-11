@@ -108,6 +108,7 @@ the program:
 | `__salam_call1r`      | Calls a function pointer and returns its result (thread start functions)   |
 | `__salam_init_bounds` | Reads the linker's `.init_array` and `.fini_array` bounds                  |
 | `__salam_fsqrt`       | The hardware square root (`sqrtsd`, `fsqrt`)                               |
+| `__salam_movsq/stosq` | `rep movsq` and `rep stosq` for large copies and fills (x86_64 only)       |
 | `__salam_clone`       | `clone` for a new thread: the child pops its entry point off the new stack |
 | `__salam_tp`          | Reads the thread pointer (`%fs:0`, `tpidr_el0`, `tp`)                      |
 | `__salam_set_tp`      | Sets the thread pointer of the main thread                                 |
@@ -334,6 +335,43 @@ notices when the program points `environ` somewhere else.
 kernel's. Speeds are the `B` codes (`B9600` is 13) as in musl and glibc
 before 2.42; `cfsetspeed` also accepts the baud rate itself (`9600`).
 Pseudo-terminals come from `/dev/ptmx`.
+
+## Speed and size
+
+`std/libc` is compiled the way a C library is: without Salam's runtime
+checks (null pointers, overflow, bounds), in every build mode, so a
+development build of a program does not pay for checks inside `strlen`.
+
+- `strlen`, `strcmp` and `memcmp` read eight bytes at a time. `strcmp` and
+  `memcmp` work out the answer from the first word that differs with bit
+  masks instead of going back to single bytes.
+- `memcpy`, `memmove` and `memset` move 32 bytes a round. On x86_64, a
+  forward copy of 512 bytes or more uses `rep movsq` and a fill of 4 KiB or
+  more `rep stosq`. Unlike `rep movsb`, these are fast on every x86_64 CPU,
+  also where the hypervisor hides the `ERMS` flag, and also when source and
+  destination overlap by a few bytes, as in `memmove` for `Vector.RemoveAt`.
+- `calloc` does not clear memory that comes fresh from `mmap`, which is
+  already zero.
+- `realloc` of a block bigger than 256 KiB moves its pages with `mremap`
+  instead of copying.
+
+The built-in linker removes the functions a program never calls (x86_64 and
+aarch64; riscv64 keeps whole objects for now). It splits the code of every
+Salam object at function boundaries and keeps only what `_start` reaches.
+`.eh_frame` is split the same way, one piece per record: the unwind record
+of a removed function goes with it, and `.eh_frame_hdr` lists only the
+functions that remain, so debuggers and profilers still unwind. A hello
+world is 45 KB (37 KB with `--release`), a static file that needs nothing
+else; with `--libc=system` it is 22 KB plus glibc's shared libraries.
+
+On the 46 programs in `benchmark/programs` (x86_64, an AMD EPYC virtual
+machine, best of 5 runs pinned to one core), the time a program takes with
+`--libc=salam` divided by the time with `--libc=system` has a geometric
+mean of 0.98 in a default build and 1.02 with `--release`. Every program
+prints the same output with both. Single programs range from 0.7 to 1.6,
+and the same binary moves by 15% or more between runs on that machine,
+so one row says little on its own. glibc's `memcpy` and `memset` are still
+faster on short and medium blocks (they use vector registers).
 
 ## Limits today
 

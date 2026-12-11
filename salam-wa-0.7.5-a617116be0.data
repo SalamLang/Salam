@@ -371073,6 +371073,7 @@ const SYS_RT_SIGPENDING := 136
 const SYS_GETEGID := 177
 const SYS_GETGROUPS := 158
 const SYS_SETGROUPS := 159
+const SYS_UNAME := 160
 const SYS_EXIT := 93
 else:
 const SYS_READ := 0
@@ -371165,6 +371166,7 @@ const SYS_RT_SIGPENDING := 127
 const SYS_GETEGID := 108
 const SYS_GETGROUPS := 115
 const SYS_SETGROUPS := 116
+const SYS_UNAME := 63
 const SYS_EXIT := 60
 end
 const AT_FDCWD := -100
@@ -373323,6 +373325,15 @@ const EAI_SOCKTYPE := -7
 const EAI_SERVICE := -8
 const EAI_ADDRFAMILY := -9
 const EAI_MEMORY := -10
+const EAI_SYSTEM := -11
+const EAI_OVERFLOW := -12
+const NI_NUMERICHOST := 1
+const NI_NUMERICSERV := 2
+const NI_NOFQDN := 4
+const NI_NAMEREQD := 8
+const NI_DGRAM := 16
+const N_AF_LOCAL := 1
+const NI_NAME := 264
 const AI_BLOCK := 80
 const T_NTOA := 512
 const T_HOSTENT := 1024
@@ -373905,6 +373916,10 @@ if ty == 1 and rdlen == 4 and qtype == 1:
 _n_acc_add(acc, N_AF_INET, (a as i64) + off)
 else ty == 28 and rdlen == 16 and qtype == 28:
 _n_acc_add(acc, N_AF_INET6, (a as i64) + off)
+else ty == 12 and qtype == 12 and _peek(acc) == 0:
+if _n_expand(a, n, off, (acc + 8) as u8*, NI_NAME - 8):
+_poke(acc, 1)
+end
 end
 off += rdlen
 end
@@ -374484,6 +374499,463 @@ ret _n_resolve(null, family, 0, acc)
 end
 ret _n_dns(node, family, acc)
 end
+func _n_expand(a: u8*, n: i64, start: i64, out: u8*, cap: i64): bool:
+mut p := start
+mut o := 0 as i64
+mut jumps := 0
+until true:
+if p >= n:
+ret false
+end
+l := a[p] as i64
+if l == 0:
+break
+end
+if (l & 0xC0) == 0xC0:
+if p + 1 >= n or jumps > 32:
+ret false
+end
+p = ((l & 0x3F) << 8) | a[p + 1] as i64
+jumps++
+continue
+end
+if (l & 0xC0) != 0 or p + 1 + l > n or o + l + 2 > cap:
+ret false
+end
+if o > 0:
+out[o] = 46
+o++
+end
+repeat l in k:
+out[o + k] = a[p + 1 + k]
+end
+o += l
+p += l + 1
+end
+out[o] = 0
+ret o > 0
+end
+func _n_dec(dst: u8*, v: i64): i64:
+mut n := 0 as i64
+mut x := v
+until true:
+dst[n] = (48 + x % 10) as u8
+n++
+x /= 10
+if x == 0:
+break
+end
+end
+mut a := 0 as i64
+mut b := n - 1
+until a < b:
+t := dst[a]
+dst[a] = dst[b]
+dst[b] = t
+a++
+b--
+end
+ret n
+end
+func _n_hexdigit(v: int): u8:
+ret v < 10 ? (48 + v) as u8 : (87 + v) as u8
+end
+func _n_ptr_name(fam: int, addr: u8*, out: u8*):
+mut o := 0 as i64
+if fam == N_AF_INET:
+mut k := 3
+until k >= 0:
+o = _n_put_dec(out, o, addr[k] as int)
+out[o] = 46
+o++
+k--
+end
+memcpy((out as i64 + o) as void*, "in-addr.arpa" as void*, 13 as u64)
+ret
+end
+mut k := 15
+until k >= 0:
+out[o] = _n_hexdigit((addr[k] & 15) as int)
+out[o + 1] = 46
+out[o + 2] = _n_hexdigit((addr[k] >> 4) as int)
+out[o + 3] = 46
+o += 4
+k--
+end
+memcpy((out as i64 + o) as void*, "ip6.arpa" as void*, 9 as u64)
+end
+func _n_hosts_addr(fam: int, addr: u8*, out: u8*): bool:
+buf := _alloc(FILE_CAP)
+if buf == 0:
+ret false
+end
+bin := _scr() + SC_PUN + 448
+alen := fam == N_AF_INET ? 4 as i64 : 16 as i64
+total := _n_read_file("/etc/hosts" as u8*, buf, FILE_CAP)
+b := buf as u8*
+mut found := false
+mut i := 0 as i64
+until i < total and not found:
+mut eol := i
+until eol < total and b[eol] != 10:
+eol++
+end
+mut stop := i
+until stop < eol and b[stop] != 35:
+stop++
+end
+mut p := i
+until p < stop and _n_space(b[p] as int):
+p++
+end
+a0 := p
+until p < stop and not _n_space(b[p] as int):
+p++
+end
+ap := (buf + a0) as u8*
+mut same := false
+if p > a0 and fam == N_AF_INET:
+same = _n_pton4(ap, p - a0, bin as u8*)
+else p > a0:
+same = _n_pton6(ap, p - a0, bin as u8*)
+end
+if same and memcmp(bin as void*, addr as void*, alen as u64) == 0:
+until p < stop and _n_space(b[p] as int):
+p++
+end
+w0 := p
+until p < stop and not _n_space(b[p] as int):
+p++
+end
+if p > w0 and p - w0 < NI_NAME - 8:
+memcpy(out as void*, (buf + w0) as void*, (p - w0) as u64)
+out[p - w0] = 0
+found = true
+end
+end
+i = eol + 1
+end
+_release(buf)
+ret found
+end
+func _n_ptr(fam: int, addr: u8*, out: u8*): int:
+cfg := _alloc(CFG_SIZE)
+rbuf := _alloc(4096)
+reply := _alloc(DNS_TCP)
+acc := _alloc(NI_NAME)
+qname := _alloc(80)
+mut rc := EAI_MEMORY
+if cfg != 0 and rbuf != 0 and reply != 0 and acc != 0 and qname != 0:
+_n_cfg(cfg, rbuf)
+_poke(acc, 0)
+mut qfam := fam
+mut qaddr := addr
+if fam == N_AF_INET6:
+mut zeros := 0
+until zeros < 10 and addr[zeros] == 0:
+zeros++
+end
+mapped := zeros == 10 and addr[10] == 0xFF and addr[11] == 0xFF
+tunnelled := zeros == 10 and addr[10] == 0 and addr[11] == 0 and not (
+addr[12] == 0 and addr[13] == 0 and addr[14] == 0 and addr[15] == 1
+)
+if mapped or tunnelled:
+qfam = N_AF_INET
+qaddr = (addr as i64 + 12) as u8*
+end
+end
+_n_ptr_name(qfam, qaddr, qname as u8*)
+status := _n_ask(cfg, qname as u8*, 12, acc, reply)
+if _peek(acc) != 0:
+src := (acc + 8) as u8*
+memcpy(out as void*, src as void*, strlen(src) + 1)
+rc = 0
+else status == 2:
+rc = EAI_AGAIN
+else:
+rc = EAI_NONAME
+end
+end
+_release(cfg)
+_release(rbuf)
+_release(reply)
+_release(acc)
+_release(qname)
+ret rc
+end
+func _n_domain(out: u8*): bool:
+uts := _alloc(400)
+if uts == 0:
+ret false
+end
+mut ok := false
+if _sys(SYS_UNAME, uts, 0, 0) == 0:
+node := (uts + 65) as u8*
+mut d := 0 as i64
+until node[d] != 0 and node[d] != 46:
+d++
+end
+if node[d] == 46 and node[d + 1] != 0:
+rest := (node as i64 + d + 1) as u8*
+memcpy(out as void*, rest as void*, strlen(rest) + 1)
+ok = true
+else:
+ok = _n_hosts_domain(node, strlen(node) as i64, out)
+end
+end
+_release(uts)
+ret ok
+end
+func _n_hosts_domain(node: u8*, nlen: i64, out: u8*): bool:
+buf := _alloc(FILE_CAP)
+if buf == 0:
+ret false
+end
+total := _n_read_file("/etc/hosts" as u8*, buf, FILE_CAP)
+b := buf as u8*
+mut found := false
+mut i := 0 as i64
+until i < total and not found:
+mut eol := i
+until eol < total and b[eol] != 10:
+eol++
+end
+mut stop := i
+until stop < eol and b[stop] != 35:
+stop++
+end
+mut p := i
+until p < stop and _n_space(b[p] as int):
+p++
+end
+until p < stop and not _n_space(b[p] as int):
+p++
+end
+mut first := -1 as i64
+mut first_end := -1 as i64
+mut hit := false
+until p < stop:
+until p < stop and _n_space(b[p] as int):
+p++
+end
+w0 := p
+until p < stop and not _n_space(b[p] as int):
+p++
+end
+if p > w0:
+if first < 0:
+first = w0
+first_end = p
+end
+if _n_name_eq((buf + w0) as u8*, p - w0, node, nlen):
+hit = true
+end
+end
+end
+if hit and first >= 0:
+mut d := first
+until d < first_end and b[d] != 46:
+d++
+end
+if d + 1 < first_end and first_end - d < 250:
+memcpy(out as void*, (buf + d + 1) as void*, (first_end - d - 1) as u64)
+out[first_end - d - 1] = 0
+found = true
+end
+break
+end
+i = eol + 1
+end
+_release(buf)
+if not found:
+lo := (_scr() + SC_PUN + 464) as u8*
+lo[0] = 127
+lo[1] = 0
+lo[2] = 0
+lo[3] = 1
+name := _alloc(NI_NAME)
+if name != 0:
+nm := name as u8*
+if _n_hosts_addr(N_AF_INET, lo, nm):
+mut d := 0 as i64
+until nm[d] != 0 and nm[d] != 46:
+d++
+end
+if nm[d] == 46 and nm[d + 1] != 0:
+rest := (name + d + 1) as u8*
+memcpy(out as void*, rest as void*, strlen(rest) + 1)
+found = true
+end
+end
+_release(name)
+end
+end
+ret found
+end
+func _n_strip_domain(name: u8*):
+dom := _alloc(256)
+if dom == 0:
+ret
+end
+if _n_domain(dom as u8*):
+at := strstr(name, dom as u8*)
+if at != null and at as i64 != name as i64:
+dot := (at as i64 - 1) as u8*
+if dot[0] == 46:
+dot[0] = 0
+end
+end
+end
+_release(dom)
+end
+func _n_svc_name(port: i64, proto: u8*, out: u8*): bool:
+buf := _alloc(FILE_CAP)
+if buf == 0:
+ret false
+end
+pn := strlen(proto) as i64
+total := _n_read_file("/etc/services" as u8*, buf, FILE_CAP)
+b := buf as u8*
+mut found := false
+mut i := 0 as i64
+until i < total and not found:
+mut eol := i
+until eol < total and b[eol] != 10:
+eol++
+end
+mut stop := i
+until stop < eol and b[stop] != 35:
+stop++
+end
+mut p := i
+until p < stop and not _n_space(b[p] as int):
+p++
+end
+nm0 := i
+nm1 := p
+until p < stop and _n_space(b[p] as int):
+p++
+end
+num := _n_num(b, p, stop)
+until p < stop and b[p] != 47:
+p++
+end
+p++
+pr0 := p
+until p < stop and not _n_space(b[p] as int):
+p++
+end
+if nm1 > nm0 and nm1 - nm0 < 256 and num as i64 == port and p - pr0 == pn and memcmp(
+(buf + pr0) as void*, proto as void*, pn as u64
+) == 0:
+memcpy(out as void*, (buf + nm0) as void*, (nm1 - nm0) as u64)
+out[nm1 - nm0] = 0
+found = true
+end
+i = eol + 1
+end
+_release(buf)
+ret found
+end
+func _n_put_name(name: u8*, host: u8*, hostlen: u32): int:
+n := strlen(name) as i64
+if n + 1 > hostlen as i64:
+ret EAI_OVERFLOW
+end
+memcpy(host as void*, name as void*, (n + 1) as u64)
+ret 0
+end
+func _n_gni_host(sa: i64, fam: int, host: u8*, hostlen: u32, flags: int): int:
+addr := (fam == N_AF_INET ? sa + 4 : sa + 8) as u8*
+if (flags & NI_NUMERICHOST) == 0:
+name := _alloc(NI_NAME)
+if name == 0:
+ret EAI_MEMORY
+end
+mut rc := 0
+mut any := fam == N_AF_INET6
+if any:
+repeat 16 in k:
+if addr[k] != 0:
+any = false
+end
+end
+end
+if any:
+rc = EAI_NONAME
+else not _n_hosts_addr(fam, addr, name as u8*):
+rc = _n_ptr(fam, addr, name as u8*)
+end
+if rc == 0:
+if (flags & NI_NOFQDN) != 0:
+_n_strip_domain(name as u8*)
+end
+r := _n_put_name(name as u8*, host, hostlen)
+_release(name)
+ret r
+end
+_release(name)
+if rc == EAI_AGAIN or rc == EAI_MEMORY:
+ret rc
+end
+end
+if (flags & NI_NAMEREQD) != 0:
+ret EAI_NONAME
+end
+tmp := (_scr() + SC_PUN + 400) as u8*
+mut n := 0 as i64
+if fam == N_AF_INET:
+n = _n_ntop4(addr, tmp)
+else:
+n = _n_ntop6(addr, tmp)
+end
+if n + 1 > hostlen as i64:
+ret EAI_OVERFLOW
+end
+memcpy(host as void*, tmp as void*, (n + 1) as u64)
+if fam == N_AF_INET6:
+scope := _n_get32(sa + 24) as i64 & 0xFFFFFFFF
+if scope != 0:
+sc := (_scr() + SC_PUN + 456) as u8*
+mut sl := 0 as i64
+linklocal := (addr[0] == 0xFE and (addr[1] & 0xC0) == 0x80) or (addr[0] == 0xFF and (addr[1] & 15) == 2)
+if linklocal and _n_ifname(scope, sc):
+sl = strlen(sc) as i64
+else:
+sl = _n_dec(sc, scope)
+sc[sl] = 0
+end
+room := hostlen as i64 - 1 - n
+mut k := 0 as i64
+until k < room and k <= sl:
+host[n + k] = k == 0 ? 37 as u8 : sc[k - 1]
+k++
+end
+host[n + k] = 0
+if sl + 1 > room:
+ret EAI_OVERFLOW
+end
+end
+end
+ret 0
+end
+func _n_ifname(index: i64, out: u8*): bool:
+req := _scr() + SC_PUN + 656
+memset(req as void*, 0, 40 as u64)
+_n_i32(req + 16, index as int)
+fd := _sys(SYS_SOCKET, 1, N_DGRAM | 0x80000, 0)
+if _fail(fd):
+ret false
+end
+r := _sys(SYS_IOCTL, fd, 0x8910, req)
+_sys(SYS_CLOSE, fd, 0, 0)
+if r < 0:
+ret false
+end
+memcpy(out as void*, req as void*, 16 as u64)
+out[15] = 0
+ret true
+end
 export:
 func if_nametoindex(name: u8*): u32:
 r := _n_ifindex(name, strlen(name) as i64)
@@ -374492,6 +374964,117 @@ _errno(ENODEV)
 ret 0
 end
 ret r as u32
+end
+func if_indextoname(index: u32, out: u8*): u8*:
+if not _n_ifname(index as i64, out):
+_errno(6)
+ret null
+end
+ret out
+end
+func uname(buf: void*): int:
+ret _ret(_sys(SYS_UNAME, buf as i64, 0, 0)) as int
+end
+func gethostname(name: u8*, len: u64): int:
+uts := _alloc(400)
+if uts == 0:
+_errno(ENOMEM)
+ret -1
+end
+r := _sys(SYS_UNAME, uts, 0, 0)
+if r < 0:
+_release(uts)
+ret _ret(r) as int
+end
+node := (uts + 65) as u8*
+n := strlen(node)
+if n + 1 > len:
+if len > 0:
+memcpy(name as void*, node as void*, len)
+end
+_release(uts)
+_errno(36)
+ret -1
+end
+memcpy(name as void*, node as void*, n + 1)
+_release(uts)
+ret 0
+end
+func getnameinfo(sa: void*, salen: u32, host: u8*, hostlen: u32, serv: u8*, servlen: u32, flags: int): int:
+if sa == null or salen < 2:
+ret EAI_FAMILY
+end
+if (flags & NI_NAMEREQD) != 0 and host == null and serv == null:
+ret EAI_NONAME
+end
+fam := (sa as u16*)[0] as int
+if fam == N_AF_INET and salen < 16:
+ret EAI_FAMILY
+end
+if fam == N_AF_INET6 and salen < 28:
+ret EAI_FAMILY
+end
+if fam != N_AF_INET and fam != N_AF_INET6 and fam != N_AF_LOCAL:
+ret EAI_FAMILY
+end
+if host != null and hostlen > 0:
+if fam == N_AF_LOCAL:
+mut done := false
+if (flags & NI_NUMERICHOST) == 0:
+uts := _alloc(400)
+if uts != 0 and _sys(SYS_UNAME, uts, 0, 0) == 0:
+r := _n_put_name((uts + 65) as u8*, host, hostlen)
+_release(uts)
+if r != 0:
+ret r
+end
+done = true
+else:
+_release(uts)
+end
+end
+if not done:
+if (flags & NI_NAMEREQD) != 0:
+ret EAI_NONAME
+end
+r := _n_put_name("localhost" as u8*, host, hostlen)
+if r != 0:
+ret r
+end
+end
+else:
+r := _n_gni_host(sa as i64, fam, host, hostlen, flags)
+if r != 0:
+ret r
+end
+end
+end
+if serv != null and servlen > 0:
+if fam == N_AF_LOCAL:
+ret _n_put_name((sa as i64 + 2) as u8*, serv, servlen)
+end
+p := (sa as u8*)
+port := ((p[2] as i64) << 8) | p[3] as i64
+if (flags & NI_NUMERICSERV) == 0:
+nb := _alloc(256)
+if nb != 0:
+proto := (flags & NI_DGRAM) != 0 ? "udp" as u8* : "tcp" as u8*
+if _n_svc_name(port, proto, nb as u8*):
+r := _n_put_name(nb as u8*, serv, servlen)
+_release(nb)
+ret r
+end
+_release(nb)
+end
+end
+digits := (_scr() + SC_PUN + 400) as u8*
+dn := _n_dec(digits, port)
+keep := dn < servlen as i64 - 1 ? dn : servlen as i64 - 1
+memcpy(serv as void*, digits as void*, keep as u64)
+serv[keep] = 0
+ret dn + 1 > servlen as i64 ? EAI_OVERFLOW : 0
+end
+ret 0
 end
 func socket(domain: int, kind: int, proto: int): int:
 ret _ret(_sys(SYS_SOCKET, domain as i64, kind as i64, proto as i64)) as int
@@ -374767,6 +375350,10 @@ else code == EAI_ADDRFAMILY:
 ret "Address family for hostname not supported" as u8*
 else code == EAI_MEMORY:
 ret "Memory allocation failure" as u8*
+else code == EAI_SYSTEM:
+ret "System error" as u8*
+else code == EAI_OVERFLOW:
+ret "Result too large for supplied buffer" as u8*
 end
 ret "Unknown error" as u8*
 end
@@ -377219,6 +377806,546 @@ ret rc
 end
 func dirfd(dp: void*): int:
 ret _peek((dp as i64) + D_FD) as int
+end
+end
+package libc
+const SF_UPPER := 1
+const SF_LOWER := 2
+const SF_COUNT := 4611686018427387904
+const T_ASC := 7856
+func _sf_wday(k: int, full: bool): u8*:
+if k == 0:
+ret full ? "Sunday" as u8* : "Sun" as u8*
+else k == 1:
+ret full ? "Monday" as u8* : "Mon" as u8*
+else k == 2:
+ret full ? "Tuesday" as u8* : "Tue" as u8*
+else k == 3:
+ret full ? "Wednesday" as u8* : "Wed" as u8*
+else k == 4:
+ret full ? "Thursday" as u8* : "Thu" as u8*
+else k == 5:
+ret full ? "Friday" as u8* : "Fri" as u8*
+else k == 6:
+ret full ? "Saturday" as u8* : "Sat" as u8*
+end
+ret "?" as u8*
+end
+func _sf_month(k: int, full: bool): u8*:
+if k == 0:
+ret full ? "January" as u8* : "Jan" as u8*
+else k == 1:
+ret full ? "February" as u8* : "Feb" as u8*
+else k == 2:
+ret full ? "March" as u8* : "Mar" as u8*
+else k == 3:
+ret full ? "April" as u8* : "Apr" as u8*
+else k == 4:
+ret "May" as u8*
+else k == 5:
+ret full ? "June" as u8* : "Jun" as u8*
+else k == 6:
+ret full ? "July" as u8* : "Jul" as u8*
+else k == 7:
+ret full ? "August" as u8* : "Aug" as u8*
+else k == 8:
+ret full ? "September" as u8* : "Sep" as u8*
+else k == 9:
+ret full ? "October" as u8* : "Oct" as u8*
+else k == 10:
+ret full ? "November" as u8* : "Nov" as u8*
+else k == 11:
+ret full ? "December" as u8* : "Dec" as u8*
+end
+ret "?" as u8*
+end
+func _sf_case(c: u8, kase: int): u8:
+if kase == SF_UPPER and c >= 97 and c <= 122:
+ret c - 32
+end
+if kase == SF_LOWER and c >= 65 and c <= 90:
+ret c + 32
+end
+ret c
+end
+func _sf_add(s: u8*, max: i64, i &: i64, width: i64, pad: int, src: u8*, n: i64, kase: int): bool:
+delta := width - n
+incr := delta > 0 ? n + delta : n
+if incr >= max - i:
+ret false
+end
+if s != null:
+mut at := i
+if delta > 0:
+fill := pad == 48 ? 48 as u8 : 32 as u8
+repeat delta in k:
+s[at + k] = fill
+end
+at += delta
+end
+repeat n in k:
+s[at + k] = _sf_case(src[k], kase)
+end
+end
+i += incr
+ret true
+end
+func _sf_fill(s: u8*, i: i64, n: i64, c: u8):
+if s != null:
+repeat n in k:
+s[i + k] = c
+end
+end
+end
+func _sf_number(s: u8*, max: i64, i &: i64, width0: i64, pad: int, digits: i64, value: i64): bool:
+mut width := width0
+buf := (__salam_tp() + T_TSCR + 200) as u8*
+negative := value < 0
+mut at := 24 as i64
+mut v := value
+until true:
+mut digit := v % 10
+if digit < 0:
+digit = -digit
+end
+at--
+buf[at] = (48 + digit) as u8
+v /= 10
+if v == 0:
+break
+end
+end
+if negative:
+at--
+buf[at] = 45
+end
+if pad != 45:
+padding := digits - (24 - at)
+if padding > 0:
+if pad == 95:
+if padding >= max - i:
+ret false
+end
+_sf_fill(s, i, padding, 32)
+i += padding
+width = width > padding ? width - padding : 0
+else:
+if digits >= max - i:
+ret false
+end
+if negative:
+at++
+if s != null:
+s[i] = 45
+end
+i++
+end
+_sf_fill(s, i, padding, 48)
+i += padding
+width = 0
+end
+end
+end
+ret _sf_add(s, max, i, width, pad, (buf as i64 + at) as u8*, 24 - at, 0)
+end
+func _sf_isleap(y: i64): i64:
+ret (y % 4 == 0 and (y % 100 != 0 or y % 400 == 0)) ? 1 : 0
+end
+func _sf_iso_days(yday: i64, wday: i64): i64:
+big := (366 / 7 + 2) * 7
+ret yday - (yday - wday + 4 + big) % 7 + 4 - 1
+end
+func _sf_zone_name(isdst: i64): u8*:
+z := _t_zone()
+if z == 0:
+ret "" as u8*
+end
+if isdst > 1:
+ret "?" as u8*
+end
+dst := (z + TZ_DST_NAME) as u8*
+if isdst == 1 and dst[0] != 0:
+ret dst
+end
+ret (z + TZ_STD_NAME) as u8*
+end
+func _sf_run(s: u8*, max: i64, fmt: u8*, tm: i64): i64:
+f32 := tm as i32*
+sec := f32[0] as i64
+min := f32[1] as i64
+hour := f32[2] as i64
+mday := f32[3] as i64
+mon := f32[4] as i64
+year0 := f32[5] as i64
+wday := f32[6] as i64
+yday := f32[7] as i64
+isdst := f32[8] as i64
+mut hour12 := hour
+if hour12 > 12:
+hour12 -= 12
+else hour12 == 0:
+hour12 = 12
+end
+mut i := 0 as i64
+mut f := 0 as i64
+until fmt[f] != 0:
+if fmt[f] != 37:
+if not _sf_add(s, max, i, 0, 0, (fmt as i64 + f) as u8*, 1, 0):
+ret -1
+end
+f++
+continue
+end
+start := f
+mut pad := 0
+mut upper := false
+mut swap := false
+mut width := 0 as i64
+f++
+until fmt[f] == 95 or fmt[f] == 45 or fmt[f] == 48 or fmt[f] == 94 or fmt[f] == 35:
+if fmt[f] == 94:
+upper = true
+else fmt[f] == 35:
+swap = true
+else:
+pad = fmt[f] as int
+end
+f++
+end
+until fmt[f] >= 48 and fmt[f] <= 57:
+if width < 100000000:
+width = width * 10 + (fmt[f] - 48) as i64
+end
+f++
+end
+mut modifier := 0
+if fmt[f] == 69 or fmt[f] == 79:
+modifier = fmt[f] as int
+f++
+end
+mut c := fmt[f] as int
+mut kase := upper ? SF_UPPER : 0
+mut ok := true
+mut bad := false
+mut num := false
+mut spacepad := false
+mut exact := false
+mut digits := 0 as i64
+mut value := 0 as i64
+mut text := null as u8*
+mut sub := null as u8*
+if c == 80:
+kase = SF_LOWER
+c = 112
+end
+if c == 37:
+text = "%" as u8*
+else c == 97 or c == 65:
+if modifier != 0:
+bad = true
+else:
+if swap:
+kase = SF_UPPER
+end
+text = wday >= 0 and wday <= 6 ? _sf_wday(wday as int, c == 65) : "?" as u8*
+end
+else c == 98 or c == 104 or c == 66:
+if modifier == 69:
+bad = true
+else:
+if swap:
+kase = SF_UPPER
+end
+text = mon >= 0 and mon <= 11 ? _sf_month(mon as int, c == 66) : "?" as u8*
+end
+else c == 99:
+if modifier == 79:
+bad = true
+else:
+sub = "%a %b %e %H:%M:%S %Y" as u8*
+end
+else c == 67:
+year := year0 + 1900
+num = true
+digits = 1
+value = year / 100 - (year % 100 < 0 ? 1 : 0)
+else c == 120 or c == 68:
+if (c == 120 and modifier == 79) or (c == 68 and modifier != 0):
+bad = true
+else:
+sub = "%m/%d/%y" as u8*
+end
+else c == 100 or c == 101:
+if modifier == 69:
+bad = true
+else:
+num = true
+spacepad = c == 101
+digits = 2
+value = mday
+end
+else c == 70:
+if modifier != 0:
+bad = true
+else:
+sub = "%Y-%m-%d" as u8*
+end
+else c == 72 or c == 73 or c == 107 or c == 108:
+if modifier == 69:
+bad = true
+else:
+num = true
+spacepad = c == 107 or c == 108
+digits = 2
+value = c == 72 or c == 107 ? hour : hour12
+end
+else c == 106:
+if modifier == 69:
+bad = true
+else:
+num = true
+digits = 3
+value = 1 + yday
+end
+else c == 77 or c == 83:
+if modifier == 69:
+bad = true
+else:
+num = true
+digits = 2
+value = c == 77 ? min : sec
+end
+else c == 109:
+if modifier == 69:
+bad = true
+else:
+num = true
+digits = 2
+value = mon + 1
+end
+else c == 110:
+text = "\n" as u8*
+else c == 116:
+text = "\t" as u8*
+else c == 112:
+if swap:
+kase = SF_LOWER
+end
+text = hour > 11 ? "PM" as u8* : "AM" as u8*
+else c == 82:
+sub = "%H:%M" as u8*
+else c == 114:
+sub = "%I:%M:%S %p" as u8*
+else c == 84:
+sub = "%H:%M:%S" as u8*
+else c == 88:
+if modifier == 79:
+bad = true
+else:
+sub = "%H:%M:%S" as u8*
+end
+else c == 115:
+copy := T_TSCR + __salam_tp() + 64
+memcpy(copy as void*, tm as void*, 56 as u64)
+num = true
+exact = true
+value = mktime(copy as void*)
+else c == 117:
+num = true
+digits = 1
+value = (wday - 1 + 7) % 7 + 1
+else c == 119:
+if modifier == 69:
+bad = true
+else:
+num = true
+digits = 1
+value = wday
+end
+else c == 85 or c == 87:
+if modifier == 69:
+bad = true
+else:
+num = true
+digits = 2
+value = c == 85 ? (yday - wday + 7) / 7 : (yday - (wday - 1 + 7) % 7 + 7) / 7
+end
+else c == 86 or c == 103 or c == 71:
+if modifier == 69:
+bad = true
+else:
+mut year := year0 + 1900
+mut days := _sf_iso_days(yday, wday)
+if days < 0:
+year--
+days = _sf_iso_days(yday + 365 + _sf_isleap(year), wday)
+else:
+d := _sf_iso_days(yday - (365 + _sf_isleap(year)), wday)
+if d >= 0:
+year++
+days = d
+end
+end
+num = true
+if c == 103:
+digits = 2
+value = (year % 100 + 100) % 100
+else c == 71:
+digits = 1
+value = year
+else:
+digits = 2
+value = days / 7 + 1
+end
+end
+else c == 121:
+num = true
+digits = 2
+value = (year0 % 100 + 100) % 100
+else c == 89:
+if modifier == 79:
+bad = true
+else:
+num = true
+digits = 1
+value = year0 + 1900
+end
+else c == 122:
+if isdst >= 0:
+mut diff := _peek(tm + 40)
+sign := diff < 0 ? "-" as u8* : "+" as u8*
+if diff < 0:
+diff = -diff
+end
+if not _sf_add(s, max, i, width, pad, sign, 1, 0):
+ret -1
+end
+diff /= 60
+num = true
+digits = 4
+value = (diff / 60) * 100 + diff % 60
+end
+else c == 90:
+if swap:
+kase = SF_LOWER
+end
+mut zone := _peek(tm + 48) as u8*
+if (zone == null or zone[0] == 0) and isdst >= 0:
+zone = _sf_zone_name(isdst)
+end
+text = zone == null ? "" as u8* : zone
+else:
+if c == 0:
+f--
+end
+bad = true
+end
+if bad:
+ok = _sf_add(s, max, i, width, pad, (fmt as i64 + start) as u8*, f - start + 1, kase)
+else num:
+mut p := pad
+if spacepad and p != 48 and p != 45:
+p = 95
+end
+ok = _sf_number(s, max, i, width, p, exact ? 1 as i64 : (digits > width ? digits : width), value)
+else sub != null:
+n := _sf_run(null, SF_COUNT, sub, tm)
+from := i
+room := max - i
+delta := width - n
+incr := delta > 0 ? n + delta : n
+if incr >= room:
+ret -1
+end
+if s != null:
+if delta > 0:
+_sf_fill(s, i, delta, pad == 48 ? 48 as u8 : 32 as u8)
+end
+_w := _sf_run((s as i64 + i + (delta > 0 ? delta : 0)) as u8*, n + 1, sub, tm)
+if upper:
+repeat incr in k:
+s[from + k] = _sf_case(s[from + k], SF_UPPER)
+end
+end
+end
+i += incr
+else text != null:
+ok = _sf_add(s, max, i, width, pad, text, strlen(text) as i64, kase)
+end
+if not ok:
+ret -1
+end
+f++
+end
+ret i
+end
+func _sf_asc(tm: i64, out: u8*): u8*:
+f32 := tm as i32*
+wday := f32[6] as i64
+mon := f32[4] as i64
+wn := wday >= 0 and wday <= 6 ? _sf_wday(wday as int, false) : "???" as u8*
+mn := mon >= 0 and mon <= 11 ? _sf_month(mon as int, false) : "???" as u8*
+snprintf(
+out,
+26 as u64,
+"%.3s %.3s%3d %.2d:%.2d:%.2d %d\n" as u8*,
+wn as i64,
+mn as i64,
+f32[3] as i64,
+f32[2] as i64,
+f32[1] as i64,
+f32[0] as i64,
+f32[5] as i64 + 1900,
+0,
+0,
+0,
+0,
+0,
+0,
+0,
+0,
+0,
+0.0,
+0.0,
+0.0,
+0.0,
+0.0,
+0.0,
+0.0,
+0.0
+)
+ret out
+end
+export:
+func strftime(s: u8*, max: u64, fmt: u8*, tm: void*): u64:
+if max == 0:
+ret 0
+end
+n := _sf_run(s, max as i64, fmt, tm as i64)
+if n < 0:
+ret 0
+end
+s[n] = 0
+ret n as u64
+end
+func asctime_r(tm: void*, buf: u8*): u8*:
+ret _sf_asc(tm as i64, buf)
+end
+func asctime(tm: void*): u8*:
+ret _sf_asc(tm as i64, (__salam_tp() + T_ASC) as u8*)
+end
+func ctime_r(t: i64*, buf: u8*): u8*:
+tm := __salam_tp() + T_TSCR + 128
+if localtime_r(t, tm as void*) == null:
+ret null
+end
+ret _sf_asc(tm, buf)
+end
+func ctime(t: i64*): u8*:
+ret ctime_r(t, (__salam_tp() + T_ASC) as u8*)
+end
+func difftime(a: i64, b: i64): f64:
+ret (a - b) as f64
 end
 end
 package libc

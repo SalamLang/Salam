@@ -561,6 +561,9 @@ same counter in the page script on the web) and checks the counts in the rule's
 
 - A variable that is written but never read by a view is an instance
   variable (no marks, no re-runs) and says so in the trace.
+- A variable that is never read but whose initialiser calls one of your
+  functions is kept as an instance variable, so the call runs once when
+  the component is set up.
 - A write the compiler cannot see is covered by `ui.Invalidate()`; the trace
   names it as "full re-run" so it is easy to find and remove.
 - `SALAM_UI_TRACE=1` prints one line per scope run: the site, the instance

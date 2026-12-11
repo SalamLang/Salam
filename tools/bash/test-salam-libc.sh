@@ -712,21 +712,26 @@ echo "== strtod reads like the system libc"
 cat >sd.salam <<'EOS'
 extern:
     func strtod(s: str, endp: void*): f64
+    func __errno_location(): i32*
 end
 
 func main:
     xs := [
         "0x10", "-0x1.8p1", "0X1P3", "0x", "0x.p1", "0x1p-1074", "0x1.8p-1075", "0x1p1024",
         "0x1.fffffffffffff8p1023", "0x123456789abcdef0123p0", "1_000", "1e5_0", "5.", ".5e-1",
-        "nan(12)", "nan(abc_1)", "nan(", "-inf", "infinityx", " 2.5", "1e400", "abc"
+        "nan(12)", "nan(abc_1)", "nan(", "-inf", "infinityx", " 2.5", "1e400", "abc", "1e-400",
+        "0x1.8p-1074", "0x0.fffffffffffff8p-1022", "1e-310", "0.0"
     ]
+    ep := __errno_location()
     each x in xs:
         slot := [0 as u64]
         sp := slot as u64*
+        ep[0] = 0
         v := strtod(x, sp as void*)
+        er := ep[0]
         vb := [v]
         bp := vb as u64*
-        println x, bp[0], (sp[0] - ((x as void*) as u64)) as i64
+        println x, bp[0], (sp[0] - ((x as void*) as u64)) as i64, er
     end
 end
 EOS

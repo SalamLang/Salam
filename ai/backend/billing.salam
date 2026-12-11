@@ -23,6 +23,7 @@ import str
 import sync
 import conv
 import crypto
+import mem
 
 include aistore "store.salam"
 include aiweb "web.salam"
@@ -1676,17 +1677,21 @@ func gateway_return(ctx: i64):
     if gateway == "citydesign":
         token = ""
         canceled = false
+        mem.Free(order_id as void*)
         order_id = str.Trim(http.Param(ctx, "order"))
         if order_id.Len() > 12 or conv.ParseIntOr(order_id, 0) <= 0:
-            order_id = ""
+            mem.Free(order_id as void*)
+            order_id = str.Clone("")
         end
         if order_id.Len() == 0:
             redirect(ctx, done_url("failed", ""))
+            mem.Free(order_id as void*)
             ret
         end
     end
     if not gateway_ok(gateway) or (token.Len() == 0 and order_id.Len() == 0):
         redirect(ctx, done_url("failed", ""))
+        mem.Free(order_id as void*)
         ret
     end
     aistore.Lock()
@@ -1728,15 +1733,18 @@ func gateway_return(ctx: i64):
     aistore.Unlock()
     if pid.Len() == 0:
         redirect(ctx, done_url("failed", ""))
+        mem.Free(order_id as void*)
         ret
     end
     if status == "paid":
         redirect(ctx, done_url("ok", plan))
+        mem.Free(order_id as void*)
         ret
     end
     if canceled:
         finish_payment(pid, "canceled", "", "", "پرداخت از سوی کاربر لغو شد.")
         redirect(ctx, done_url("canceled", plan))
+        mem.Free(order_id as void*)
         ret
     end
     if not claim(pid):
@@ -1746,6 +1754,7 @@ func gateway_return(ctx: i64):
         redirect(
             ctx, done_url(now == "paid" ? "ok" : (now == "verifying" ? "pending" : "failed"), plan)
         )
+        mem.Free(order_id as void*)
         ret
     end
     mut ref := ""
@@ -1765,11 +1774,13 @@ func gateway_return(ctx: i64):
         _w := aistore.Run("UPDATE payments SET status = 'pending' WHERE id = ?1 AND status = 'verifying'", one(pid))
         aistore.Unlock()
         redirect(ctx, done_url("pending", plan))
+        mem.Free(order_id as void*)
         ret
     end
     if not paid:
         finish_payment(pid, "failed", "", "", fail)
         redirect(ctx, done_url("failed", plan))
+        mem.Free(order_id as void*)
         ret
     end
     finish_payment(pid, "paid", ref, card, "")
@@ -1779,6 +1790,7 @@ func gateway_return(ctx: i64):
     _s := activate(uid, plan, "payment", pid, "0", 0, "", amount, paid_par)
     record_redemption(discount_id, uid, pid)
     redirect(ctx, done_url("ok", plan))
+    mem.Free(order_id as void*)
 end
 
 func admin_subscriptions(ctx: i64):
@@ -1857,17 +1869,22 @@ func admin_grant(ctx: i64):
     mut uid := str.Trim(json.Get(body, "user_id"))
     if not known(plan_id):
         aiweb.Fail(ctx, 400, "plan", "این پلن را نمی‌شناسیم.")
+        mem.Free(uid as void*)
         ret
     end
     aistore.Lock()
     if uid.Len() == 0 and email.Len() > 0:
+        mem.Free(uid as void*)
         uid = aistore.OneText("SELECT id FROM users WHERE LOWER(email) = ?1", one(email))
     else uid.Len() > 0:
-        uid = aistore.OneText("SELECT id FROM users WHERE id = ?1", one(uid))
+        next_uid := aistore.OneText("SELECT id FROM users WHERE id = ?1", one(uid))
+        mem.Free(uid as void*)
+        uid = next_uid
     end
     aistore.Unlock()
     if uid.Len() == 0:
         aiweb.Fail(ctx, 404, "user", "این کاربر پیدا نشد.")
+        mem.Free(uid as void*)
         ret
     end
     id := activate(
@@ -2114,10 +2131,12 @@ func admin_plan_create(ctx: i64):
             "id",
             "شناسه باید ۲ تا ۳۲ نویسه از حروف کوچک انگلیسی، عدد، خط تیره یا زیرخط باشد."
         )
+        mem.Free(id as void*)
         ret
     end
     if known(id):
         aiweb.Fail(ctx, 409, "id", "پلنی با این شناسه هست.")
+        mem.Free(id as void*)
         ret
     end
     p := plan_from(body, Plan { id = id, enabled = false, sort = plans().Len() + 1 })
@@ -2229,7 +2248,8 @@ func admin_discount_create(ctx: i64):
     code := str.Upper(str.Trim(json.Get(body, "code")))
     mut kind := str.Lower(str.Trim(json.Get(body, "kind")))
     if kind != "percent" and kind != "amount":
-        kind = "percent"
+        mem.Free(kind as void*)
+        kind = str.Clone("percent")
     end
     value := clamp_num(json.Get(body, "value"), kind == "percent" ? 100 as i64 : 100000000000 as i64)
     email := str.Lower(str.Trim(json.Get(body, "email")))
@@ -2244,10 +2264,16 @@ func admin_discount_create(ctx: i64):
             "code",
             "کد باید ۳ تا ۳۲ نویسه از حروف بزرگ انگلیسی، عدد، خط تیره یا زیرخط باشد."
         )
+        mem.Free(code as void*)
+        mem.Free(note as void*)
+        mem.Free(kind as void*)
         ret
     end
     if value <= 0:
         aiweb.Fail(ctx, 400, "value", "مقدار تخفیف را درست بنویسید.")
+        mem.Free(code as void*)
+        mem.Free(note as void*)
+        mem.Free(kind as void*)
         ret
     end
     mut uid := "0"
@@ -2257,6 +2283,9 @@ func admin_discount_create(ctx: i64):
         aistore.Unlock()
         if uid.Len() == 0:
             aiweb.Fail(ctx, 404, "email", "این کاربر پیدا نشد.")
+            mem.Free(code as void*)
+            mem.Free(note as void*)
+            mem.Free(kind as void*)
             ret
         end
     end
@@ -2283,10 +2312,12 @@ func admin_discount_create(ctx: i64):
     aistore.Unlock()
     if existing.Len() > 0:
         aiweb.Fail(ctx, 409, "code", "کدی با این نام هست.")
+        mem.Free(note as void*)
         ret
     end
     if not ok:
         aiweb.Fail(ctx, 500, "save", "ذخیره‌ی کد تخفیف ناموفق بود.")
+        mem.Free(note as void*)
         ret
     end
     d := Discount {
@@ -2338,7 +2369,12 @@ func admin_discount_update(ctx: i64):
     end
     if json.Has(body, "note"):
         note := str.Trim(json.Get(body, "note"))
-        d.note = note.Len() > MAX_NOTE ? note.Substr(0, MAX_NOTE) : note
+        if note.Len() > MAX_NOTE:
+            d.note = note.Substr(0, MAX_NOTE)
+            mem.Free(note as void*)
+        else:
+            d.note = note
+        end
     end
     if json.Get(body, "active").Len() > 0:
         e := str.Trim(json.Get(body, "active"))

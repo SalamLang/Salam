@@ -119,11 +119,11 @@ positive count at zero on `std/` and `compiler/`:
 | E257 / W143 | freed twice on some paths                                                             | error (default) / on, warn |
 | E258 / W144 | a copy, `.Ref()` pointer or iterator used after a call that may have moved the buffer | error (default) / warn     |
 | E259 / W163 | an owned value used after it was moved (see "Moves (phase 6)")                        | error (default) / warn     |
-| W346 / E347 | an owned value used after it was moved on some paths only                             | warn, error / see text     |
+| E347 / W346 | an owned value used after it was moved on some paths only                             | error (default) / warn     |
 | E176        | a call that returns a new heap string is a bare statement, so the result is dropped   | on, warn, error            |
 | E250        | a local holds a struct whose fresh heap string field is never freed or handed on      | on, warn, error            |
 | W343        | an owned struct field is overwritten, or left unfreed at a return, on some paths only | on, warn, error (warning)  |
-| W344 / E345 | a local owns heap memory that is not freed, returned or handed on along some path     | on, warn, error / see text |
+| E345 / W344 | a local owns heap memory that is not freed, returned or handed on along some path     | error (default) / on, warn |
 
 E176 covers user code only (not `std/`). `input`, `trim`, `upper`, `lower`,
 `repeat`, `substr` and `concat` count as returning a new string, so
@@ -455,12 +455,19 @@ yields a value is the value of that arm and is not counted.
 
 Still not freed: results of a `throw` function that returns a borrowed string on
 some path, calls through function values that are parameters, fields or
-reassigned, temporaries built inside a `match` arm that yields a value, a partly
-new `match` whose local is also stored or returned, and a `str` passed by
+reassigned, a partly new `match` whose local is also stored or returned, and a `str` passed by
 reference to a function that does not assign it first on every path. A function
 assigns it first when the first statement that names it is a plain assignment of
 a new string, or an `if` chain with an `else` where every branch does that, with
 no `ret` before it and no condition reading it.
+
+A `match` arm that yields a value is freed when it is plain: its last statement
+is the yield, and nothing else in the arm returns, breaks, continues, throws,
+uses `try`, defers, or holds a nested `match` or lambda. The yielded value is
+first stored in a temporary, then the arm's fresh `str` locals and call
+temporaries that are only read are freed before the yield. No backend runs
+defers at a yield, so these are plain frees placed in the arm. A local that is
+yielded or handed on is left alone.
 
 Lambda bodies are rewritten as units of their own, once per lambda even when
 copies of a component share its statements. Variables captured from the
@@ -494,18 +501,23 @@ step, when both of these are proven:
   or to a function or method of your own that has no `try` of any kind and
   whose every `throw` is a text literal or a join that starts with one
   (`throw "bad id " + id`). Such an error is built at the `throw`, so nothing
-  else holds it. A `throw` in the block, or any other throwing call in it (one
-  of your own functions that passes an error on or throws a stored `Error`, a
-  call on a `dyn` value or through a function value, a generic function),
-  turns this off, because that code may have kept a copy of the error.
+  else holds it. A function of your own that only passes errors on counts the
+  same when every `try` in its body is a plain `try f()` of such a function,
+  however many levels deep: `try:` blocks, `try ... catch` fallbacks, calls to
+  std, `dyn` values, function values, generics, lambdas and recursion between
+  functions turn it off. A `throw` in the block, or any other throwing call in
+  it (one of your own functions that throws a stored `Error`, a call on a
+  `dyn` value or through a function value, a generic function), turns this
+  off, because that code may have kept a copy of the error.
 - The catch body keeps nothing of `e`. It may read `e.kind`, `e.offset`,
   `e.line` and `e.column`, call `e.Is`, `e.ToStr` and `e.KindName`, pass
   `e.message`, `e.code`, `e.context` or `e.path` straight to `print` and its
-  variants, and join or compare those strings with other text. It uses only
+  variants, and join or compare those strings with other text, or call `Len`, `Includes`,
+  `StartsWith` or `EndsWith` on them (they return a number or a bool). It uses only
   plain statements, `if`, `until` and `repeat`.
 
-Anything else leaves the error as it is, including a method call on one of its
-strings such as `e.message.Len()`: copying or passing on `e`, storing one
+Anything else leaves the error as it is, including any other method call on one of
+its strings such as `e.message.Trim()`: copying or passing on `e`, storing one
 of its strings, freeing one by hand, calling `Release()` yourself, `throw`,
 `match`, `switch`, `each`, `defer` or a lambda. A body that always ends in
 `ret`, `break`, `continue` or `throw` is also left alone, and a path that
@@ -532,7 +544,41 @@ runtime are marked with `OwnMessage()`, so `e.Release()` frees them too. An
 only a text it built itself is marked and a literal one is never freed. The
 messages of `json`, `query`, `envfile` and `regex` are literals.
 
-Still not freed: errors that pass through your own functions.
+Still not freed: errors that pass through your own functions that do not meet the conditions above (a stored `Error`, a `try:` block, a call on a `dyn` value or through a function value, a generic function).
+
+### Parameter returned as is
+
+A function whose `str` parameter is only ever returned as it is (`ret s`,
+`ret c ? s : "x"`, or `ret g(s)` where `g` does the same) is marked
+returned-only for that slot. At `r := f(p)` the result `r` then counts as a
+second name for `p`, like `b := a`: `p` is freed at the end of its scope when
+every use of `r` only reads it, and kept alive when `r` is stored, returned or
+freed by hand. This is what frees the text argument of a server function that
+returns it.
+
+The same holds for a `throw` function: in `r := try f(p)` the result `r` is a
+second name for `p` when every successful `ret` of `f` returns that parameter
+as it is. A result that is stored, returned (also as `ret try f(p)`) or freed by
+hand keeps `p` alive, as before.
+
+### Optional text parameters
+
+A `str?` parameter counts as read only when every use is `IsSome()`, `IsNone()`,
+`present`, or `UnwrapOr(..)`, `Unwrap()` or `value` whose result is only read,
+stored in a local that is only read, or joined into a new string. Returning,
+storing or handing on the option, or the text taken out of it, keeps it. A `str`
+passed for such a parameter (`f(s)` wraps it in an option) is then freed after
+the call like any other fresh local. Only the option type of the core package
+is recognized: a type of your own that is called `Option_str`, or a generic
+`Option` of your own, keeps today's behavior.
+
+A server function with a `str?` argument decodes the text and, when the
+argument is present, makes one clone and passes it as an option, so the clone is
+freed after the call when the function only reads it. The generated code calls
+the function from one branch per present or absent argument (up to three
+optional text arguments), so a request without the argument allocates nothing.
+When the function returns the text taken from the option (`ret x.UnwrapOr(w)`),
+the text still leaks: there is no returned-only mark for options.
 
 ### Component state of a server rendered page
 

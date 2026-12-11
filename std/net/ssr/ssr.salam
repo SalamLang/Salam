@@ -19,6 +19,7 @@ import net.http
 import net.router
 import net.mime
 import net.devreload
+import net.internal.rendergate
 import io
 import encoding.json
 import crypto
@@ -31,6 +32,7 @@ import fs
 import filepath
 import mem
 import env
+import compress
 
 if SALAM_OS_WINDOWS:
     extern:
@@ -48,6 +50,13 @@ const _DEFAULT_MAX_BODY := 1048576
 
 const _DEFAULT_TTL := 86400
 
+const _GZIP_MIN := 1024
+
+const _GZIP_CACHE_MAX := 16777216
+
+mut _px_prefix := Vector {} as Vector<str>
+mut _px_target := Vector {} as Vector<str>
+mut _px_strip := false
 mut _mu := sync.NewMutex()
 
 mut _names := Vector {} as Vector<str>
@@ -73,6 +82,22 @@ mut _static_dir := ""
 mut _render_fn := 0 as i64
 
 mut _static_index := true
+
+mut _gzip_on := true
+
+mut _gzip_min := _GZIP_MIN
+
+mut _gz_mu := sync.NewMutex()
+
+mut _gz_path := Vector {} as Vector<str>
+
+mut _gz_etag := Vector {} as Vector<str>
+
+mut _gz_data := Vector {} as Vector<i64>
+
+mut _gz_len := Vector {} as Vector<int>
+
+mut _gz_bytes := 0
 
 @en "RequestInfo"
 @fa "اطلاعات‌درخواست"
@@ -480,6 +505,79 @@ func _etag_matches(header: str, etag: str): bool:
     ret found
 end
 
+func _etag_gz(etag: str): str:
+    ret str.Substr(etag, 0, etag.Len() - 1) + "-gz\""
+end
+
+func _gz_find(path: str, etag: str): int:
+    mut i := 0
+    until i < _gz_path.Len():
+        if _gz_path.Get(i) == path and _gz_etag.Get(i) == etag:
+            ret i
+        end
+        i++
+    end
+    ret -1
+end
+
+func _gz_drop(i: int):
+    mem.Free(_gz_path.Get(i) as void *)
+    mem.Free(_gz_etag.Get(i) as void *)
+    mem.Free(_gz_data.Get(i) as void *)
+    _gz_bytes -= _gz_len.Get(i)
+    _ga := _gz_path.RemoveAt(i)
+    _gb := _gz_etag.RemoveAt(i)
+    _gc := _gz_data.RemoveAt(i)
+    _gd := _gz_len.RemoveAt(i)
+end
+
+func _gz_store(path: str, etag: str, out &: compress.ByteBuf):
+    sync.Lock(_gz_mu)
+    mut i := 0
+    until i < _gz_path.Len():
+        if _gz_path.Get(i) == path:
+            _gz_drop(i)
+        else:
+            i++
+        end
+    end
+    if _gz_bytes + out.len <= _GZIP_CACHE_MAX:
+        _gz_path.Push(str.Clone(path))
+        _gz_etag.Push(str.Clone(etag))
+        _gz_data.Push(out.data as i64)
+        _gz_len.Push(out.len)
+        _gz_bytes += out.len
+        out.data = null
+        out.len = 0
+    end
+    sync.Unlock(_gz_mu)
+    compress.BufFree(out)
+end
+
+func _gz_serve(c: i64, target: str, ct: str, etag: str): bool:
+    sync.Lock(_gz_mu)
+    hit := _gz_find(target, etag)
+    if hit >= 0:
+        http.SetHeader(c, "Content-Encoding", "gzip")
+        http.Bytes(c, ct, _gz_data.Get(hit) as void *, _gz_len.Get(hit))
+        sync.Unlock(_gz_mu)
+        ret true
+    end
+    sync.Unlock(_gz_mu)
+    src := io.ReadFile(target)
+    n := src.Len()
+    mut out := compress.GzipCompress(src as void *, n)
+    _free(src)
+    if out.len <= 0 or out.len >= n:
+        compress.BufFree(out)
+        ret false
+    end
+    http.SetHeader(c, "Content-Encoding", "gzip")
+    http.Bytes(c, ct, out.data, out.len)
+    _gz_store(target, etag, out)
+    ret true
+end
+
 func _serve_static(c: i64): bool:
     if _static_dir.Len() == 0: ret false end
     path := http.Path(c)
@@ -526,7 +624,18 @@ func _serve_static(c: i64): bool:
         _free(target)
         ret true
     end
-    etag := _etag_of(target)
+    ct := mime.MimeType(target)
+    mut use_gz := false
+    if _gzip_on and http.Compressible(ct):
+        http.VaryAcceptEncoding(c)
+        use_gz = http.AcceptsGzip(c) and os.FileSize(target) >= _gzip_min
+    end
+    mut etag := _etag_of(target)
+    if use_gz:
+        plain := etag
+        etag = _etag_gz(plain)
+        _free(plain)
+    end
     http.SetHeader(c, "ETag", http.Own(c, etag))
     http.SetHeader(c, "Cache-Control", "public, max-age=0, must-revalidate")
     if _etag_matches(http.Header(c, "If-None-Match"), etag):
@@ -538,14 +647,62 @@ func _serve_static(c: i64): bool:
     if str.EndsWith(target, ".woff2") or str.EndsWith(target, ".woff") or str.EndsWith(target, ".ttf"):
         http.SetHeader(c, "Access-Control-Allow-Origin", "*")
     end
-    sent := http.File(c, target, mime.MimeType(target))
+    if use_gz:
+        pre := target + ".gz"
+        if os.Exists(pre) and not os.IsDir(pre) and fs.ModTime(pre) >= fs.ModTime(target):
+            http.SetHeader(c, "Content-Encoding", "gzip")
+            sent_pre := http.File(c, pre, ct)
+            _free(pre)
+            _free(target)
+            ret sent_pre
+        end
+        _free(pre)
+        if _gz_serve(c, target, ct, etag):
+            _free(target)
+            ret true
+        end
+    end
+    sent := http.File(c, target, ct)
     _free(target)
     ret sent
+end
+
+func _px_find(path: str): int:
+    mut best := -1
+    mut best_len := 0
+    repeat _px_prefix.Len() in i:
+        pre := _px_prefix.Get(i)
+        n := str.Len(pre)
+        bytes := path as u8 *
+        if str.StartsWith(path, pre) and (str.Len(path) == n or bytes[n] as int == 47) and
+            n > best_len:
+            best = i
+            best_len = n
+        end
+    end
+    ret best
+end
+
+func _px_serve(c: i64, hit: int, path: str):
+    target := _px_target.Get(hit)
+    if _px_strip:
+        cut := str.Len(_px_prefix.Get(hit))
+        _ok := http.ReverseProxy(
+            c, target, http.Own(c, str.Substr(path, cut, str.Len(path) - cut))
+        )
+    else:
+        _ok2 := http.ReverseProxy(c, target, path)
+    end
 end
 
 func _fallback(c: i64):
     method := http.Method(c)
     path := http.Path(c)
+    pxi := _px_find(path)
+    if pxi >= 0:
+        _px_serve(c, pxi, path)
+        ret
+    end
     if str.StartsWith(path, "/_salam/"):
         http.SetStatus(c, 404)
         http.Text(c, "not found")
@@ -554,18 +711,54 @@ func _fallback(c: i64):
     if method == "GET" or method == "HEAD":
         if _serve_static(c): ret end
         if _render_fn != (0 as i64):
+            budget := rendergate.Budget()
+            if not rendergate.Enter(budget):
+                http.SetHeader(c, "Retry-After", "1")
+                http.SetStatus(c, 503)
+                http.Text(c, "busy")
+                ret
+            end
             _enter(c, "{}")
             callhandler(_render_fn, c)
             done := _leave()
+            rendergate.Leave()
             if not done:
                 http.SetStatus(c, 500)
                 http.Text(c, "internal error")
+            end
+            if _gzip_on:
+                _gz_ok := http.GzipBody(c, _gzip_min)
             end
             ret
         end
     end
     http.SetStatus(c, 404)
     http.Text(c, "not found")
+end
+
+@en "SetDevProxy"
+@fa "تنظیم پروکسی توسعه"
+pub func SetDevProxy(rules: str, strip: bool):
+    _px_strip = strip
+    each line in str.Split(rules, "\n"):
+        sep := str.IndexOf(line, "=")
+        if sep > 0:
+            _px_prefix.Push(str.Substr(line, 0, sep))
+            _px_target.Push(str.Substr(line, sep + 1, str.Len(line) - sep - 1))
+        end
+    end
+    if _px_prefix.Len() > 0:
+        http.SetMaxBodyBytes(268435456)
+    end
+end
+
+@en "SetDevProxyFromEnv"
+@fa "تنظیم پروکسی توسعه از محیط"
+pub func SetDevProxyFromEnv():
+    rules := env.Get("SALAM_DEV_PROXY")
+    if str.Len(rules) > 0:
+        SetDevProxy(rules, str.Equals(env.Get("SALAM_DEV_PROXY_STRIP"), "1"))
+    end
 end
 
 @en "Request"
@@ -781,9 +974,30 @@ end
 @en "Mount"
 @fa "نصب"
 pub func Mount(r &: router.Router):
+    SetGzipFromEnv()
     router.Post(r, "/_salam/fn/:name", _fn_endpoint)
     router.Get(r, "/_salam/session", _session_endpoint)
     router.SetFallback(r, _fallback)
+end
+
+@en "SetGzip"
+@fa "تنظیم جی زیپ"
+pub func SetGzip(enabled: bool, min: int):
+    _gzip_on = enabled
+    _gzip_min = min > 0 ? min : _GZIP_MIN
+end
+
+@en "SetGzipFromEnv"
+@fa "تنظیم جی زیپ از محیط"
+pub func SetGzipFromEnv():
+    mode := env.Get("SALAM_GZIP")
+    if mode == "0" or mode == "off" or mode == "false":
+        _gzip_on = false
+    end
+    _gzip_min = conv.AtoiOr(env.Get("SALAM_GZIP_MIN"), _GZIP_MIN)
+    if _gzip_min <= 0:
+        _gzip_min = _GZIP_MIN
+    end
 end
 
 @en "OutboundOptions"

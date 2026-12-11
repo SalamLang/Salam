@@ -1,4 +1,4 @@
-# Name spelling fallback (W175)
+# Name spelling fallback (E349, W175)
 
 The standard library names its public functions and methods in PascalCase
 (`ParseHeader`, `AddItem`). Older code, tests and examples wrote the same
@@ -28,28 +28,33 @@ are not rewritten.
 The compiler renames the call in the syntax tree during analysis, so every
 backend (C, LLVM, JavaScript, interpreter) sees the canonical name.
 
-## The warning
+## The error
 
-A snake_case call that resolves to a PascalCase definition reports W175:
+A snake_case call that resolves to a PascalCase definition is error E349 and
+stops the build:
 
 ```
-warning[W175]: 'parse_header' is the old snake_case spelling; write 'ParseHeader'
+error[E349]: 'parse_header' is the old snake_case spelling; write 'ParseHeader'
 ```
 
-The call still compiles. Writing the PascalCase name, or calling a snake_case
-function that really is defined that way, reports nothing.
-`salam check --fix` renames the reported calls in place.
+Writing the PascalCase name, or calling a snake_case function that really is
+defined that way, reports nothing. `salam check --fix` renames the reported
+calls in place.
+
+With `--spelling=warn` the same finding is the warning W175 and the call still
+compiles. E175 is not used for this: it already means a layout `if` that mixes
+style attributes with elements.
 
 Methods the compiler builds in, such as `len` and `trim` on a `str`, keep their
 own lowercase names and are not reported.
 
 `--spelling=MODE` controls it:
 
-| Mode             | Effect                   |
-| ---------------- | ------------------------ |
-| `warn` (default) | W175, the call compiles  |
-| `error`          | the same finding is E175 |
-| `off`            | silent                   |
+| Mode               | Effect                  |
+| ------------------ | ----------------------- |
+| `error` (default)  | E349, the build stops   |
+| `warn`             | W175, the call compiles |
+| `off`              | silent                  |
 
 ## Bootstrap order
 

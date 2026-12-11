@@ -507,7 +507,12 @@ func sbx_exec(session: str, cmd: str, cwd: str, timeout: int, stdin: str, env: V
     end
     if r.status != 200:
         msg := json.Get(r.body, "message")
-        res.out = msg.Len() > 0 ? msg : "The sandbox refused the call (" + r.status + ")."
+        if msg.Len() > 0:
+            res.out = msg
+        else:
+            mem.Free(msg as void*)
+            res.out = "The sandbox refused the call (" + r.status + ")."
+        end
         ret res
     end
     res.ok = true
@@ -1075,6 +1080,7 @@ func tool_github_api(uid: str, args: str): Outcome:
     if r.status == 401:
         fresh := github_refresh(uid, token)
         if fresh.Len() > 0:
+            headers.Free()
             headers = github_headers(fresh)
             if body.Len() > 0:
                 headers.Push("Content-Type: application/json")
@@ -1085,16 +1091,19 @@ func tool_github_api(uid: str, args: str): Outcome:
             forget_check(uid, "github")
             o.ok = false
             o.text = REVOKED_NOTE
+            headers.Free()
             ret o
         end
     end
     if r.status == 0:
         o.ok = false
         o.text = "GitHub did not answer."
+        headers.Free()
         ret o
     end
     o.ok = r.status >= 200 and r.status < 400
     o.text = "HTTP " + r.status + "\n" + clip(r.body, MAX_API)
+    headers.Free()
     ret o
 end
 
@@ -1127,7 +1136,12 @@ func tool_github_git(session: str, uid: str, args: str): Outcome:
     cwd := json.Get(args, "cwd")
     o.summary = "git " + clip(str.Join(words, " "), 120)
     o.detail = "git " + str.Join(words, " ")
-    o.cwd = cwd.Len() > 0 ? cwd : "/work"
+    if cwd.Len() > 0:
+        o.cwd = cwd
+    else:
+        mem.Free(cwd as void*)
+        o.cwd = "/work"
+    end
     if words.Len() == 0:
         o.ok = false
         o.text = "args must list the git arguments, for example [\"clone\", \"https://github.com/OWNER/REPO.git\"]."
@@ -1399,17 +1413,20 @@ func tool_github_mcp(uid: str, args: str): Outcome:
     if action != "call" and action != "tools":
         o.ok = false
         o.text = "action must be tools (list the allowed GitHub tools) or call (run one with tool and arguments)."
+        mem.Free(name as void*)
         ret o
     end
     if not GITHUB_MCP_ON:
         o.ok = false
         o.text = "GitHub MCP is turned off on this server. Use github_api instead."
+        mem.Free(name as void*)
         ret o
     end
     level := mcp_level(uid, "github")
     if level != "read" and level != "write":
         o.ok = false
         o.text = "The user has not turned on GitHub MCP. Tell them to open Connections on the Salam AI site and enable it under GitHub, or send /github mcp read in Telegram. Until then use github_api."
+        mem.Free(name as void*)
         ret o
     end
     mut token := ""
@@ -1418,11 +1435,13 @@ func tool_github_mcp(uid: str, args: str): Outcome:
     if not integration_row(uid, "github", token, login, scope):
         o.ok = false
         o.text = "The user has not connected GitHub. Tell them to send /github in Telegram or open Connections on the Salam AI site."
+        mem.Free(name as void*)
         ret o
     end
     if not token_ok(uid, "github", token):
         o.ok = false
         o.text = REVOKED_NOTE
+        mem.Free(name as void*)
         ret o
     end
     mut params := "{}"
@@ -1437,6 +1456,7 @@ func tool_github_mcp(uid: str, args: str): Outcome:
             ):
             o.ok = false
             o.text = "tool must be a GitHub MCP tool name and arguments a JSON object, for example {\"tool\": \"search_code\", \"arguments\": {\"query\": \"repo:OWNER/REPO TODO\"}}."
+            mem.Free(name as void*)
             ret o
         end
         if not mcp_allowed(name, level):
@@ -1445,6 +1465,7 @@ func tool_github_mcp(uid: str, args: str): Outcome:
                 name
             ) ? "Writing through GitHub MCP is off for this user. They can allow it in Connections, or send /github mcp write in Telegram." : "The tool " +
                 name + " is not available. Use action tools to list the allowed tools; merging, deleting and account changes are never offered."
+            mem.Free(name as void*)
             ret o
         end
         if mcp_is_write(name):
@@ -1452,6 +1473,7 @@ func tool_github_mcp(uid: str, args: str): Outcome:
             if json.Get(args, "confirmed") != "true":
                 o.ok = false
                 o.text = "This changes GitHub. Show the user exactly what you will do, wait for their yes in this chat, then call again with confirmed set to true."
+                mem.Free(name as void*)
                 ret o
             end
         end
@@ -1463,6 +1485,7 @@ func tool_github_mcp(uid: str, args: str): Outcome:
     if not mcp_open_to(GITHUB_MCP, token, "GitHub MCP", sid, status, why):
         o.ok = false
         o.text = mcp_failure(token, status, why)
+        mem.Free(name as void*)
         ret o
     end
     result := mcp_rpc_to(
@@ -1478,19 +1501,24 @@ func tool_github_mcp(uid: str, args: str): Outcome:
     if result.Len() == 0:
         o.ok = false
         o.text = mcp_failure(token, status, why)
+        mem.Free(name as void*)
         ret o
     end
     if action == "tools":
-        mut lines := ""
+        mut lines := str.Clone("")
         each t in json.Items(json.Get(result, "tools")):
             tn := json.Get(t, "name")
             if mcp_allowed(tn, level):
-                lines = lines + "- " + tn + ": " + clip(
+                next_lines := lines + "- " + tn + ": " + clip(
                     json.Get(t, "description"), 160
                 ) + "\n  input: " + clip(json.Get(t, "inputSchema"), 500) + "\n"
+                mem.Free(lines as void*)
+                lines = next_lines
             end
         end
-        o.text = lines.Len() > 0 ? redact_tokens(clip(lines, MAX_MCP)) : "(no tools)"
+        o.text = lines.Len() > 0 ? redact_tokens(clip(lines.Copy(), MAX_MCP)) : "(no tools)"
+        mem.Free(lines as void*)
+        mem.Free(name as void*)
         ret o
     end
     mut keep := Vector {} as Vector<str>
@@ -1500,6 +1528,7 @@ func tool_github_mcp(uid: str, args: str): Outcome:
     if o.text.Len() == 0:
         o.text = "(no output)"
     end
+    mem.Free(name as void*)
     ret o
 end
 
@@ -1644,7 +1673,12 @@ func tool_shell(session: str, uid: str, args: str, tool: str): Outcome:
     end
     o.summary = summarize_cmd(cmd)
     o.detail = cmd
-    o.cwd = cwd.Len() > 0 ? cwd : "/work"
+    if cwd.Len() > 0:
+        o.cwd = cwd
+    else:
+        mem.Free(cwd as void*)
+        o.cwd = "/work"
+    end
     if cmd.Len() == 0:
         o.ok = false
         o.text = "command is required."
@@ -1674,7 +1708,7 @@ func tool_read(session: str, args: str): Outcome:
         limit = 2000
     end
     o.summary = "Read " + path
-    o.detail = path
+    o.detail = path.Copy()
     if path.Len() == 0:
         o.ok = false
         o.text = "path is required."
@@ -1699,7 +1733,7 @@ func tool_write(session: str, args: str): Outcome:
     path := json.Get(args, "path")
     content := json.Get(args, "content")
     o.summary = "Write " + path
-    o.detail = path
+    o.detail = path.Copy()
     if path.Len() == 0:
         o.ok = false
         o.text = "path is required."
@@ -1726,7 +1760,7 @@ func tool_edit(session: str, args: str): Outcome:
     o.kind = "write"
     path := json.Get(args, "path")
     o.summary = "Edit " + path
-    o.detail = path
+    o.detail = path.Copy()
     if path.Len() == 0:
         o.ok = false
         o.text = "path is required."
@@ -1776,7 +1810,7 @@ func tool_glob(session: str, args: str): Outcome:
         path = "."
     end
     o.summary = "Find " + pattern
-    o.detail = pattern
+    o.detail = pattern.Copy()
     mut env := Vector {} as Vector<str>
     env.Push("SBX_PATH")
     env.Push(path)
@@ -1804,7 +1838,7 @@ func tool_grep(session: str, args: str): Outcome:
         path = "."
     end
     o.summary = "Search " + pattern
-    o.detail = pattern
+    o.detail = pattern.Copy()
     mut env := Vector {} as Vector<str>
     env.Push("SBX_PATH")
     env.Push(path)
@@ -2111,6 +2145,7 @@ func tool_figma_mcp(uid: str, args: str): Outcome:
     if action != "call" and action != "tools":
         o.ok = false
         o.text = "action must be tools (list the Figma tools) or call (run one with tool and arguments)."
+        mem.Free(name as void*)
         ret o
     end
     mut token := ""
@@ -2119,11 +2154,13 @@ func tool_figma_mcp(uid: str, args: str): Outcome:
     if not integration_row(uid, MCP, token, login, scope):
         o.ok = false
         o.text = "The user has not connected Figma MCP. Tell them to open Connections on the Salam AI site and press Connect Figma MCP."
+        mem.Free(name as void*)
         ret o
     end
     if not token_ok(uid, MCP, token):
         o.ok = false
         o.text = REVOKED_NOTE
+        mem.Free(name as void*)
         ret o
     end
     mut params := "{}"
@@ -2138,6 +2175,7 @@ func tool_figma_mcp(uid: str, args: str): Outcome:
             ):
             o.ok = false
             o.text = "tool must be a Figma tool name and arguments a JSON object, for example {\"tool\": \"get_design_context\", \"arguments\": {\"fileKey\": \"KEY\", \"nodeId\": \"1:2\"}}."
+            mem.Free(name as void*)
             ret o
         end
         params = `{"name": ` + json.Str(name) + `, "arguments": ` + arguments + "}"
@@ -2150,22 +2188,28 @@ func tool_figma_mcp(uid: str, args: str): Outcome:
         end
         o.ok = false
         o.text = why
+        mem.Free(name as void*)
         ret o
     end
     result := mcp_rpc(token, sid, action == "call" ? "tools/call" : "tools/list", params, why)
     if result.Len() == 0:
         o.ok = false
         o.text = why
+        mem.Free(name as void*)
         ret o
     end
     if action == "tools":
-        mut lines := ""
+        mut lines := str.Clone("")
         each t in json.Items(json.Get(result, "tools")):
-            lines = lines + "- " + json.Get(t, "name") + ": " + clip(
+            next_lines := lines + "- " + json.Get(t, "name") + ": " + clip(
                 json.Get(t, "description"), 300
             ) + "\n  input: " + clip(json.Get(t, "inputSchema"), 700) + "\n"
+            mem.Free(lines as void*)
+            lines = next_lines
         end
-        o.text = lines.Len() > 0 ? clip(lines, MAX_API) : "(no tools)"
+        o.text = lines.Len() > 0 ? clip(lines.Copy(), MAX_API) : "(no tools)"
+        mem.Free(lines as void*)
+        mem.Free(name as void*)
         ret o
     end
     mut image := ""
@@ -2179,6 +2223,7 @@ func tool_figma_mcp(uid: str, args: str): Outcome:
     if o.text.Len() == 0:
         o.text = "(no output)"
     end
+    mem.Free(name as void*)
     ret o
 end
 

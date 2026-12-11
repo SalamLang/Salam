@@ -41,7 +41,7 @@ burst() {
             i=$((i + 1))
         done
     done
-    curl -s -g -m 120 "$@"
+    curl -s -g -m 120 -H 'Accept-Encoding: gzip' "$@"
     [ -n "$call" ] || return 0
     i=0
     set --
@@ -51,7 +51,7 @@ burst() {
             -H "Content-Type: application/json" --data "$body" "$base/_salam/fn/$call"
         i=$((i + 1))
     done
-    curl -s -m 120 "$@"
+    curl -s -m 120 -H 'Accept-Encoding: gzip' "$@"
 }
 
 check() {
@@ -105,4 +105,5 @@ check site "/ /about /user/7 /total/7 /nope /user/abc /about?a=1&b=2 /admin /_sa
     "" "" "${SITE:-$root/tests/en/ssr/site}"
 check memory "/ /?q=a%20b&w=40 /user/7 /user/abc /nope/%2F?x=1 /app.css" \
     Echo '{"args":{"word":"hi"}}' "$root/tests/en/ssr/memory"
+check viewcall "/ /nope" "" "" "$root/tests/en/ssr/viewcall"
 echo "ok"

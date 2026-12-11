@@ -37,6 +37,8 @@ const LIBC_R_RISCV_PCREL_HI20 := 23
 const LIBC_R_RISCV_PCREL_LO12_I := 24
 
 mut g_libc_tmp_seq := 0
+mut g_libc_auto := false
+mut g_libc_gap := false
 
 struct LibcStub:
     pub text: Vector<u8> = Vector {}
@@ -55,6 +57,24 @@ func libc_valid(mode: str): bool:
     ) or str.Equals(mode, "glibc") or str.Equals(mode, "musl")
 end
 
+func libc_auto_salam(opt &: Dr): bool:
+    if opt.command != CMD_BUILD and opt.command != CMD_RUN:
+        ret false
+    end
+    if opt.asan or opt.interp or opt.emit_c or str.Len(opt.lib_kind) > 0 or opt.link_objects.Len() > 0:
+        ret false
+    end
+    if str.Equals(opt.backend, "c") or opt.cc_explicit or str.Equals(opt.linker, "system"):
+        ret false
+    end
+    mut t := opt.llvm_target
+    if str.Len(t) == 0:
+        t = libc_host_triple()
+    end
+    mut why := ""
+    ret libc_salam_target(t, why)
+end
+
 func libc_mode(opt &: Dr): str:
     mut mode := opt.libc
     if str.Equals(mode, "auto"):
@@ -64,9 +84,49 @@ func libc_mode(opt &: Dr): str:
         end
     end
     if str.Equals(mode, "auto"):
-        ret "system"
+        ret libc_auto_salam(opt) ? "salam" : "system"
     end
     ret mode
+end
+
+func libc_picked_auto(opt &: Dr): bool:
+    if not str.Equals(opt.libc, "auto"):
+        ret false
+    end
+    env := str.Lower(os.Env("SALAM_LIBC"))
+    ret not libc_valid(env) or str.Equals(env, "auto")
+end
+
+func libc_fall_back(lgr: lg.Logger, opt &: Dr, why: str):
+    lg.Log(
+        lgr,
+        lg.PH_DRIVER,
+        lg.LOG_INFO,
+        "building with the system C library: " + why
+    )
+    g_libc_auto = false
+    g_libc_gap = false
+    opt.libc = "system"
+    mut kept := Vector {} as Vector<str>
+    each d in opt.defines:
+        if not str.Equals(d, "SALAM_LIBC_SALAM"):
+            kept.Push(d)
+        end
+    end
+    opt.defines.Clear()
+    each d in kept:
+        opt.defines.Push(d)
+    end
+    kept.Free()
+end
+
+func libc_gap(lgr: lg.Logger, msg: str): bool:
+    if g_libc_auto:
+        g_libc_gap = true
+        lg.Log(lgr, lg.PH_DRIVER, lg.LOG_INFO, msg)
+        ret true
+    end
+    ret false
 end
 
 if SALAM_OS_LINUX:
@@ -102,8 +162,13 @@ func libc_retarget(opt &: Dr, suffix: str, why &: str): bool:
 end
 
 func libc_prepare(lgr: lg.Logger, opt &: Dr): bool:
+    auto := libc_picked_auto(opt)
     mode := libc_mode(opt)
     opt.libc = mode
+    if auto and str.Equals(mode, "salam"):
+        g_libc_auto = true
+        g_libc_gap = false
+    end
     mut why := ""
     if str.Equals(mode, "system"):
         ret true
@@ -596,11 +661,18 @@ func libc_links_ok(lgr: lg.Logger, o: lv.Options): bool:
     end
     each spec0 in o.link_libs:
         spec := lib_spec(spec0)
+        if g_libc_auto and str.Equals(spec, "dl"):
+            libc_gap(lgr, "this program loads shared libraries (link \"dl\")")
+            ret false
+        end
         if str.Len(spec) > 0 and not str.Equals(spec, "m") and not str.Equals(
             spec, "c"
         ) and not str.Equals(spec, "pthread") and not str.Equals(spec, "dl") and not str.Equals(
             spec, "rt"
         ) and not str.Equals(spec, "util"):
+            if libc_gap(lgr, "this program links the C library '" + spec0 + "'"):
+                ret false
+            end
             lg.Log(
                 lgr,
                 lg.PH_DRIVER,
@@ -657,6 +729,11 @@ func native_link_salam_libc(lgr: lg.Logger, obj: str, exe: str, o: lv.Options, t
     end
     ok := nl.Link(l, exe)
     _rm := os.Remove(stub)
+    if not ok and str.Contains(nl.Error(l), "undefined symbol") and libc_gap(
+        lgr, "the Salam libc lacks a C function this program calls: " + nl.Error(l)
+    ):
+        ret 1
+    end
     if not ok:
         lg.Log(lgr, lg.PH_DRIVER, lg.LOG_ERROR, nl.Error(l))
         if str.Contains(nl.Error(l), "undefined symbol"):

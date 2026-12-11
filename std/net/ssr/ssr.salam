@@ -19,6 +19,7 @@ import net.http
 import net.router
 import net.mime
 import net.devreload
+import net.internal.rendergate
 import io
 import encoding.json
 import crypto
@@ -577,6 +578,111 @@ func _gz_serve(c: i64, target: str, ct: str, etag: str): bool:
     ret true
 end
 
+func _parse_uint(s: str): i64:
+    n := s.Len()
+    if n == 0 or n > 18: ret -1 end
+    mut v := 0 as i64
+    mut i := 0
+    until i < n:
+        d := _byte_at(s, i)
+        if d < 48 or d > 57: ret -1 end
+        v = v * 10 + ((d - 48) as i64)
+        i++
+    end
+    ret v
+end
+
+func _byte_at(s: str, i: int): int:
+    p := (s as void *) as u8 *
+    ret p[i] as int
+end
+
+func _range_bounds(spec: str, size: i64, start &: i64, last &: i64): int:
+    dash := spec.Find("-")
+    if dash < 0 or spec.Find(",") >= 0: ret 0 end
+    a := str.Trim(spec.Substr(0, dash))
+    b := str.Trim(spec.Substr(dash + 1, spec.Len() - dash - 1))
+    mut result := 1
+    if a.Len() == 0:
+        n := _parse_uint(b)
+        if n < 0 or b.Len() == 0:
+            result = 0
+        else n == 0:
+            result = 2
+        else:
+            start = n < size ? size - n : 0
+            last = size - 1
+            if size == 0: result = 2 end
+        end
+    else:
+        s0 := _parse_uint(a)
+        if s0 < 0:
+            result = 0
+        else:
+            start = s0
+            last = size - 1
+            if b.Len() > 0:
+                e0 := _parse_uint(b)
+                if e0 < start:
+                    result = 0
+                else e0 < last:
+                    last = e0
+                end
+            end
+            if result == 1 and start >= size: result = 2 end
+        end
+    end
+    _free(a)
+    _free(b)
+    ret result
+end
+
+func _content_range(start: i64, last: i64, size: i64): str:
+    mut sb := str.NewBuilder()
+    str.BufAppend(sb, "bytes ")
+    if start < 0:
+        str.BufAppend(sb, "*")
+    else:
+        str.BufAppendInt(sb, start)
+        str.BufAppend(sb, "-")
+        str.BufAppendInt(sb, last)
+    end
+    str.BufAppend(sb, "/")
+    str.BufAppendInt(sb, size)
+    out := str.BufStr(sb)
+    str.BufFree(sb)
+    ret out
+end
+
+func _range_wanted(c: i64, stamp: str): bool:
+    given := http.Header(c, "If-Range")
+    if given.Len() == 0: ret true end
+    ret given == stamp
+end
+
+func _serve_range(c: i64, target: str, ct: str, stamp: str): bool:
+    rh := http.Header(c, "Range")
+    if rh.Len() <= 6 or not str.StartsWith(rh, "bytes="): ret false end
+    if not _range_wanted(c, stamp): ret false end
+    size := os.FileSize(target) as i64
+    spec := rh.Substr(6, rh.Len() - 6)
+    mut start := 0 as i64
+    mut last := 0 as i64
+    kind := _range_bounds(spec, size, start, last)
+    _free(spec)
+    if kind == 2:
+        http.SetStatus(c, 416)
+        http.SetHeader(c, "Content-Range", http.Own(c, _content_range(-1, -1, size)))
+        http.Text(c, "")
+        ret true
+    end
+    if kind != 1: ret false end
+    if not http.FileRange(c, target, ct, start as int, (last - start + 1) as int): ret false end
+    http.SetStatus(c, 206)
+    http.SetHeader(c, "Content-Range", http.Own(c, _content_range(start, last, size)))
+    ret true
+end
+
 func _serve_static(c: i64): bool:
     if _static_dir.Len() == 0: ret false end
     path := http.Path(c)
@@ -646,6 +752,15 @@ func _serve_static(c: i64): bool:
     if str.EndsWith(target, ".woff2") or str.EndsWith(target, ".woff") or str.EndsWith(target, ".ttf"):
         http.SetHeader(c, "Access-Control-Allow-Origin", "*")
     end
+    stamp := http.Own(c, time.FormatHTTPDate(fs.ModTime(target)))
+    http.SetHeader(c, "Last-Modified", stamp)
+    if not use_gz:
+        http.SetHeader(c, "Accept-Ranges", "bytes")
+        if _serve_range(c, target, ct, stamp):
+            _free(target)
+            ret true
+        end
+    end
     if use_gz:
         pre := target + ".gz"
         if os.Exists(pre) and not os.IsDir(pre) and fs.ModTime(pre) >= fs.ModTime(target):
@@ -710,9 +825,17 @@ func _fallback(c: i64):
     if method == "GET" or method == "HEAD":
         if _serve_static(c): ret end
         if _render_fn != (0 as i64):
+            budget := rendergate.Budget()
+            if not rendergate.Enter(budget):
+                http.SetHeader(c, "Retry-After", "1")
+                http.SetStatus(c, 503)
+                http.Text(c, "busy")
+                ret
+            end
             _enter(c, "{}")
             callhandler(_render_fn, c)
             done := _leave()
+            rendergate.Leave()
             if not done:
                 http.SetStatus(c, 500)
                 http.Text(c, "internal error")

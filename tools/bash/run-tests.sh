@@ -6,6 +6,10 @@ case "$0" in /* | [A-Za-z]:*) SELF="$0" ;; *) SELF="$(pwd)/$0" ;; esac
 TOOLS_DIR=$(dirname "$SELF")
 TAB=$(printf '\t')
 
+file_flags() {
+    grep -E '^[[:space:]]*//[[:space:]]*(FLAGS|پرچم):[[:space:]]' "$1" 2>/dev/null | head -1 | sed -E 's#^[[:space:]]*//[[:space:]]*(FLAGS|پرچم):[[:space:]]*##' | tr -d '\r'
+}
+
 if [ "${1:-}" = "--worker" ]; then
     cd "$TOOLS_DIR/../.." || exit 1
     line="${2:-}"
@@ -72,9 +76,10 @@ if [ "${1:-}" = "--worker" ]; then
         cp -R "$fabs/." "$jobdir/"
         entry=main.salam
         [ -f "$jobdir/ENTRY" ] && entry=$(tr -d '\r\n' <"$jobdir/ENTRY")
-        (cd "$jobdir" && "$SALAM_ABS" check "$entry" --backend=c --no-color --lang="$lang") >"$jobdir/c.out" 2>"$jobdir/c.err"
+        cflags=$(file_flags "$jobdir/$entry")
+        (cd "$jobdir" && "$SALAM_ABS" check "$entry" --backend=c --no-color --lang="$lang" $cflags) >"$jobdir/c.out" 2>"$jobdir/c.err"
         crc=$?
-        (cd "$jobdir" && "$SALAM_ABS" check "$entry" --backend=c --error-format=json --lang="$lang") >/dev/null 2>"$jobdir/j.err"
+        (cd "$jobdir" && "$SALAM_ABS" check "$entry" --backend=c --error-format=json --lang="$lang" $cflags) >/dev/null 2>"$jobdir/j.err"
         jrc=$?
         got="exit $crc"
         cerrs=$(chk_errors "$jobdir/c.err")
@@ -89,7 +94,7 @@ $cerrs"
         elif [ "$crc" != 0 ] && [ "$jerrs" = 0 ]; then
             cfail="exit $crc with no error in json"
         elif [ ! -f "$jobdir/CHECK_ONLY" ]; then
-            (cd "$jobdir" && "$SALAM_ABS" build "$entry" --backend=c --output="$jobdir/a.exe" --no-color --log-level=error --lang="$lang") >"$jobdir/b.out" 2>"$jobdir/b.err"
+            (cd "$jobdir" && "$SALAM_ABS" build "$entry" --backend=c --output="$jobdir/a.exe" --no-color --log-level=error --lang="$lang" $cflags) >"$jobdir/b.out" 2>"$jobdir/b.err"
             brc=$?
             if [ "$(chk_errors "$jobdir/b.err")" != "$(chk_errors "$jobdir/c.err")" ]; then
                 cfail="build reports other errors: $(chk_errors "$jobdir/b.err" | tr '\n' '|')"
@@ -344,7 +349,8 @@ $cerrs"
         btry=1
         while [ ! -x "$exe" ] && [ "$btry" -le 3 ]; do
             [ "$btry" -gt 1 ] && sleep "$btry"
-            (cd "$jobdir" && "$SALAM_ABS" build "$fabs" --output="$exe" --no-color --log-level=error --lang="$lang") >"$buildlog" 2>&1
+            # shellcheck disable=SC2046
+            (cd "$jobdir" && "$SALAM_ABS" build "$fabs" --output="$exe" --no-color --log-level=error --lang="$lang" $(file_flags "$fabs")) >"$buildlog" 2>&1
             btry=$((btry + 1))
         done
         produced=0
@@ -417,7 +423,8 @@ $cerrs"
         btry=1
         while [ ! -x "$exe" ] && [ "$btry" -le 3 ]; do
             [ "$btry" -gt 1 ] && sleep "$btry"
-            (cd "$jobdir" && "$SALAM_ABS" build "$fabs" --output="$exe" --no-color --log-level=error --lang="$lang") >"$buildlog" 2>&1
+            # shellcheck disable=SC2046
+            (cd "$jobdir" && "$SALAM_ABS" build "$fabs" --output="$exe" --no-color --log-level=error --lang="$lang" $(file_flags "$fabs")) >"$buildlog" 2>&1
             btry=$((btry + 1))
         done
         if [ -x "$exe" ]; then
@@ -433,7 +440,8 @@ $cerrs"
         mkdir -p "$jobdir"
         out="$jobdir/a.js"
         buildlog="$jobdir/build.log"
-        (cd "$jobdir" && "$SALAM_ABS" build "$fabs" --platform=js --output="$out" --no-color --log-level=error --lang="$lang") >"$buildlog" 2>&1
+        # shellcheck disable=SC2046
+        (cd "$jobdir" && "$SALAM_ABS" build "$fabs" --platform=js --output="$out" --no-color --log-level=error --lang="$lang" $(file_flags "$fabs")) >"$buildlog" 2>&1
         if [ -s "$out" ]; then
             echo "PASS $label (js build)"
         else
@@ -668,26 +676,32 @@ EOF_LNOTS
 run_worker() {
         case "$kind" in
         build)
-            sh "$TOOLS_DIR/run-one-build.sh" "$SALAM_ABS" "$WORK" "$label" "$f" "$lang" "$exp" ${extra:--} 2>&1
+            bflags=$(file_flags "$f")
+            bx="${extra:+$extra }$bflags"
+            # shellcheck disable=SC2086
+            sh "$TOOLS_DIR/run-one-build.sh" "$SALAM_ABS" "$WORK" "$label" "$f" "$lang" "$exp" ${bx:--} 2>&1
             ;;
         js)
-            sh "$TOOLS_DIR/run-one-js.sh" "$SALAM_ABS" "$WORK" "$label" "$f" "$lang" "$exp" 2>&1
+            # shellcheck disable=SC2046
+            sh "$TOOLS_DIR/run-one-js.sh" "$SALAM_ABS" "$WORK" "$label" "$f" "$lang" "$exp" $(file_flags "$f") 2>&1
             ;;
         exec)
-            owrap=""
-            grep -q 'FLAGS: --no-overflow-trap' "$fabs" 2>/dev/null && owrap="--no-overflow-trap"
+            owrap=$(file_flags "$f")
+            # shellcheck disable=SC2086
             got=$("$SALAM_ABS" run "$f" "$(interp_flag)" $owrap --no-color --log-level=error --lang="$lang" 2>&1 | tr -d '\r')
             wk_check "$expabs" "$got"
             ;;
         translate)
             other=en
+            tflags=$(file_flags "$f")
             [ "$lang" = en ] && other=fa
             tdir="$WORK/tr_${jobid}_$$"
             mkdir -p "$tdir"
             "$SALAM_ABS" translate "$other" "$f" --lang="$lang" --output="$tdir/t.salam" --no-color >/dev/null 2>&1
-            got=$("$SALAM_ABS" run "$tdir/t.salam" "$(interp_flag)" --no-color --log-level=error --lang="$other" 2>&1 | tr -d '\r')
+            # shellcheck disable=SC2086
+            got=$("$SALAM_ABS" run "$tdir/t.salam" "$(interp_flag)" $tflags --no-color --log-level=error --lang="$other" 2>&1 | tr -d '\r')
             case "$got" in
-            *"'salam run'"*) got=$("$SALAM_ABS" run "$tdir/t.salam" --no-color --log-level=error --lang="$other" 2>&1 | tr -d '\r') ;;
+            *"'salam run'"*) got=$("$SALAM_ABS" run "$tdir/t.salam" $tflags --no-color --log-level=error --lang="$other" 2>&1 | tr -d '\r') ;;
             esac
             rm -rf "$tdir"
             wk_check "$expabs" "$got"
@@ -756,8 +770,7 @@ EOF_LAYOUT_NOT
         llvm)
             jobdir="$WORK/llvmjob_${jobid}_$$"
             mkdir -p "$jobdir"
-            owrap=""
-            grep -q 'FLAGS: --no-overflow-trap' "$fabs" 2>/dev/null && owrap="--no-overflow-trap"
+            owrap=$(file_flags "$f")
             (
                 cd "$jobdir" && "$SALAM_ABS" llvm "$fabs" --jit $owrap --no-color --log-level=error >"$jobdir/.stdout" 2>"$jobdir/.stderr"
                 echo "$?" >"$jobdir/.rc"
@@ -1153,6 +1166,13 @@ if want ssr && command -v curl >/dev/null 2>&1; then
         add_job script "ssr/$lang/lazy" "tools/bash/test-ssr-lazy.sh" "$lang" "tests/$lang/ssr/lazy.out"
         add_job script "ssr/$lang/head" "tools/bash/test-ssr-head.sh" "$lang" "tests/$lang/ssr/head.out"
         add_job script "ssr/$lang/spa-assets" "tools/bash/test-spa-assets.sh" "$lang" "tests/$lang/ssr/spa_assets.out"
+    done
+    add_job script "ssr/en/gzip" "tools/bash/test-ssr-gzip.sh" "en" "tests/en/ssr/gzip.out"
+    add_job script "ssr/en/range" "tools/bash/test-ssr-range.sh" "en" "tests/en/ssr/range.out"
+    if command -v python3 >/dev/null 2>&1; then
+        add_job script "ssr/en/concurrency" "tools/bash/test-ssr-concurrency.sh" "en" "tests/en/ssr/concurrency.out"
+    fi
+    for lang in $LANGS; do
         for d in tests/"$lang"/ssr/projects/*/; do
             [ -f "${d}main.salam" ] || continue
             add_job ssrbuild "ssr/$lang/projects/$(basename "$d")" "${d}main.salam" "$lang" -
@@ -1268,8 +1288,7 @@ collect_example_dir() {
                 if [ -n "$skip" ]; then
                     note_result "SKIP $dir/$lang/$name ($skip)" "$dir/$lang/$name"
                 else
-                    owrap=$(grep -o 'FLAGS: --no-overflow-trap' "$f" | head -1 | sed 's/FLAGS: //')
-                    add_job build "$dir/$lang/$name" "$f" "$lang" "$exp" "${owrap:--}"
+                    add_job build "$dir/$lang/$name" "$f" "$lang" "$exp"
                 fi
             fi
             if [ -f "$base.expect" ]; then
@@ -1302,7 +1321,6 @@ if want general; then
             [ -f "$exp" ] || continue
             def=$(grep -o 'DEFINE: [A-Za-z0-9_]*' "$f" | sed 's/DEFINE: /-D/' | tr '\n' ' ')
             def="$def$(grep -o 'CONST: [!-~]*' "$f" | sed 's/CONST: /-d/' | tr '\n' ' ')"
-            def="$def$(grep -o 'FLAGS: --no-overflow-trap' "$f" | sed 's/FLAGS: //' | head -1 | tr '\n' ' ')"
             if [ -f "tests/$lang/general/$name.c" ]; then
                 if [ -f "tests/$lang/general/$name.notcc" ]; then
                     case "${SALAM_BACKEND:-c}:${SALAM_CC:-}:$HOST_ARCH:$HOST_OS" in

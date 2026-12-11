@@ -191,8 +191,9 @@ struct Workspace:
         clean := str.Trim(rel)
         mut joined := this.root
         if clean.Len() > 0 and clean != ".":
-            joined = is_absolute(clean) ? clean : filepath.Join(this.root, clean)
+            joined = is_absolute(clean) ? clean.Copy() : filepath.Join(this.root, clean)
         end
+        mem.Free(clean as void*)
         path := canonical_prefix(normalize_path(joined))
         inside = path_inside(path, this.root)
         ret path
@@ -450,6 +451,7 @@ if SALAM_OS_WINDOWS:
 else:
     func import_login_path():
         login := os.Env("SHELL")
+        defer mem.Free(login as void*)
         path := filepath.Join(
             os.TempDir(), "salam-agent-path-" + str.FromInt(process.Pid(process.Process {}) as i64)
         )
@@ -631,12 +633,15 @@ end
 func workspace_open(root: str): Workspace:
     found := canonical(root)
     if found.Len() == 0:
+        mem.Free(found as void*)
         ret Workspace {
             error = "The workspace folder " + root + " does not exist on this computer."
         }
     end
     if not os.IsDir(found):
-        ret Workspace { error = "The workspace " + found + " is not a folder." }
+        msg := "The workspace " + found + " is not a folder."
+        mem.Free(found as void*)
+        ret Workspace { error = msg }
     end
     ret Workspace { root = found }
 end
@@ -1018,9 +1023,11 @@ end
 func memory_draft(root: str, slug_in: str, title_in: str, description: str, content: str): Draft:
     title := one_line(title_in)
     if title.Len() == 0:
+        mem.Free(title as void*)
         ret Draft { error = "title is empty." }
     end
     if str.Trim(content).Len() == 0:
+        mem.Free(title as void*)
         ret Draft { error = "content is empty." }
     end
     mut error := ""
@@ -1028,22 +1035,27 @@ func memory_draft(root: str, slug_in: str, title_in: str, description: str, cont
     if str.Trim(slug_in).Len() > 0:
         slug = check_slug(slug_in, error)
         if error.Len() > 0:
+            mem.Free(title as void*)
             ret Draft { error = error }
         end
     else:
         slug = slugify(title)
         if slug.Len() == 0:
+            mem.Free(slug as void*)
             slug = "memory-" + str.FromInt(time.Now())
         end
     end
     path := memory_path(root, slug)
     if os.IsDir(path):
-        ret Draft { error = memory_rel(slug) + " is a folder." }
+        folder_error := memory_rel(slug) + " is a folder."
+        mem.Free(title as void*)
+        mem.Free(slug as void*)
+        ret Draft { error = folder_error }
     end
     before := os.Exists(path) ? io.ReadFile(path) : ""
     stamp := now_stamp()
     old := memory_parse(slug, before)
-    created := (before.Len() == 0 or str.Trim(old.created).Len() == 0) ? stamp : old.created
+    created := (before.Len() == 0 or str.Trim(old.created).Len() == 0) ? stamp.Copy() : old.created
     after := memory_render(Memory {
         slug = slug,
         title = title,
@@ -1231,9 +1243,11 @@ func snippet(markdown: str, max: int): str:
         mut line := str.Trim(raw)
         if str.StartsWith(line, "```"):
             fenced = not fenced
+            mem.Free(line as void*)
             continue
         end
         if fenced or line.Len() == 0:
+            mem.Free(line as void*)
             continue
         end
         mut start := 0
@@ -1245,21 +1259,28 @@ func snippet(markdown: str, max: int): str:
             end
             start++
         end
-        line = str.Substr(line, start, str.Len(line) - start)
-        line = strip_links(line)
-        line = str.Trim(str.Replace(str.Replace(line, "*", ""), "`", ""))
+        line = swap_str(line, str.Substr(line, start, str.Len(line) - start))
+        line = swap_str(line, strip_links(line))
+        line = swap_str(line, str.Trim(str.Replace(str.Replace(line, "*", ""), "`", "")))
         if line.Len() == 0:
+            mem.Free(line as void*)
             continue
         end
         if out.Len() > 0:
             out += " "
         end
         out += line
+        mem.Free(line as void*)
         if str.CharCount(out) > max:
             break
         end
     end
     ret cut_chars(out, max)
+end
+
+func swap_str(old: str, next: str): str:
+    mem.Free(old as void*)
+    ret next
 end
 
 func pick(lang: str, fa: str, en: str): str:
@@ -1911,6 +1932,7 @@ func load_ignore(dir: str, rel: str, rules &: Vector<IgnoreRule>):
     each raw in lines:
         mut line := str.Trim(raw)
         if line.Len() == 0 or str.StartsWith(line, "#"):
+            mem.Free(line as void*)
             continue
         end
         negated := str.StartsWith(line, "!")
@@ -1921,7 +1943,8 @@ func load_ignore(dir: str, rel: str, rules &: Vector<IgnoreRule>):
         line = str.TrimSuffix(line, "/")
         anchored := str.Contains(line, "/")
         line = str.TrimPrefix(line, "/")
-        pattern := anchored ? line : "**/" + line
+        pattern := anchored ? line.Copy() : "**/" + line
+        mem.Free(line as void*)
         rules.Push(IgnoreRule {
             pattern = pattern,
             negated = negated,
@@ -2067,8 +2090,9 @@ func grep_search(
     re := regex_of(source)
     mut only := str.Trim(file_glob)
     if only.Len() > 0 and not str.Contains(only, "/"):
-        only = "**/" + only
+        only = swap_str(only, "**/" + only)
     end
+    defer mem.Free(only as void*)
     mut files := Vector {} as Vector<str>
     defer files.Free()
     single := not os.IsDir(base)
@@ -2464,7 +2488,8 @@ func set_shell(act &: Action, pv &: Preview, shell_name: str, command: str):
             act.args.Push("-c")
         else:
             login := os.Env("SHELL")
-            act.program = login.Len() > 0 ? login : "/bin/sh"
+            act.program = login.Len() > 0 ? login.Copy() : "/bin/sh"
+            mem.Free(login as void*)
             act.args.Push("-lc")
         end
         act.args.Push(command)
@@ -2726,9 +2751,11 @@ func tool_plan(id: str, tool: str, args: str, chat: str, ws: Workspace): Plan:
     else tool == "write_file" or tool == "edit_file":
         raw := json.Get(args, "path")
         if str.Trim(raw).Len() == 0:
+            mem.Free(raw as void*)
             ret plan_error("path is empty.")
         end
         path := ws.resolve(raw, inside)
+        mem.Free(raw as void*)
         if in_git_dir(path):
             ret plan_error("Writing inside .git is not allowed; use git commands.")
         end
@@ -2783,7 +2810,7 @@ func tool_plan(id: str, tool: str, args: str, chat: str, ws: Workspace): Plan:
         a.slug = d.slug
         p.kind = "write"
         p.memory = true
-        p.summary = shown
+        p.summary = shown.Copy()
         p.detail = unified_diff(shown, d.before, d.after)
         p.lang = "diff"
     else tool == "forget_memory":
@@ -2984,6 +3011,7 @@ func handle_call(secret: str, call_text: str):
     id := json.Get(call_text, "id")
     tool := json.Get(call_text, "tool")
     args := json.Get(call_text, "args")
+    defer mem.Free(args as void*)
     chat := json.Get(call_text, "chat")
     ws := workspace_open(json.Get(call_text, "workspace"))
     empty := Preview {}
@@ -2991,7 +3019,7 @@ func handle_call(secret: str, call_text: str):
         report(secret, id, "error", ws.error, empty, false)
         ret
     end
-    plan := tool_plan(id, tool, args.Len() > 0 ? args : "{}", chat, ws)
+    plan := tool_plan(id, tool, args.Len() > 0 ? args.Copy() : "{}", chat, ws)
     if plan.error.Len() > 0:
         report(secret, id, "error", plan.error, empty, false)
         ret
@@ -3381,7 +3409,9 @@ func device_name(): str:
     end
     mut args := Vector {} as Vector<str>
     host := str.Trim(capture("hostname", args))
-    ret host.Len() > 0 ? cut_chars(host, 80) : os_name()
+    shown := host.Len() > 0 ? cut_chars(host, 80) : os_name()
+    mem.Free(host as void*)
+    ret shown
 end
 
 func valid_chat_id(chat: str): bool:
@@ -3456,9 +3486,12 @@ func register_commands():
     webview.Command(
         "agent_watch_reply",
         (c: webview.Call): chat := c.Str("chat")
+        defer mem.Free(chat as void*)
         mid := c.Int("mid") as i64
         token := str.Trim(c.Str("token"))
-        title := c.Str("title") if not valid_chat_id(chat): c.Reject("invalid chat id") ret end if mid <= 0: c.Reject("invalid message id") ret end if token.Len() == 0 or token.Len() > 4096: c.Reject("invalid token") ret end job := watch_start(chat, mid) if job != null: pool.Go((): watch_run(chat, mid, token, title, job) end) end c.ResolveNull() end
+        defer mem.Free(token as void*)
+        title := c.Str("title")
+        defer mem.Free(title as void*) if not valid_chat_id(chat): c.Reject("invalid chat id") ret end if mid <= 0: c.Reject("invalid message id") ret end if token.Len() == 0 or token.Len() > 4096: c.Reject("invalid token") ret end job := watch_start(chat.Copy(), mid) if job != null: job_chat := chat.Copy() job_token := token.Copy() job_title := title.Copy() pool.Go((): watch_run(job_chat, mid, job_token, job_title, job) end) end c.ResolveNull() end
     )
     webview.Command(
         "agent_unwatch_reply", (c: webview.Call): watch_stop(c.Str("chat"))

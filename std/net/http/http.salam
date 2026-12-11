@@ -20,6 +20,7 @@ import str
 import encoding
 import compress
 import net.internal.rawsock
+import net.internal.rendergate
 import encoding.url
 import tls
 import sync
@@ -137,7 +138,7 @@ end
 pub struct RequestOptions:
     @en "idle_ms"
     @fa "میلی‌ثانیه‌بیکاری"
-    pub idle_ms: int = 30000
+    pub idle_ms: int = 10000
     @en "timeout_ms"
     @fa "میلی‌ثانیه‌زمان‌انتظار"
     pub timeout_ms: int = 0
@@ -147,6 +148,9 @@ pub struct RequestOptions:
     @en "max_redirects"
     @fa "حداکثر‌تغییرمسیر"
     pub max_redirects: int = 0
+    @en "body_len"
+    @fa "طول‌بدنه"
+    pub body_len: int = -1
 end
 
 @en "Client"
@@ -471,9 +475,15 @@ pub struct Client:
         if e.Len() > 0: ret _Reply { err = e, url = url_str, err_owned = _request_error_owned(e) } end
         mut deadline := 0 as i64
         if o.timeout_ms > 0: deadline = sync.NowMs() + (o.timeout_ms as i64) end
+        render_left := rendergate.Remaining()
+        if render_left >= (0 as i64):
+            cap := sync.NowMs() + render_left
+            if deadline == (0 as i64) or cap < deadline: deadline = cap end
+        end
         mut cur_url := url_str
         mut cur_method := method
         mut cur_body := body
+        mut cur_len := o.body_len >= 0 ? o.body_len : body.Len()
         mut cur_block := block
         mut first := url.URL {}
         try:
@@ -517,20 +527,20 @@ pub struct Client:
                 low_host, orig_host, str.EqualFold(u.scheme, "https"), cur_block, bad
             )
             if bad.Len() > 0: ret _Reply { err = bad, url = cur_url, err_owned = true, url_owned = hops > 0 } end
-            if cur_body.Len() == 0 and (cur_method == "GET" or cur_method == "HEAD"):
+            if cur_len == 0 and (cur_method == "GET" or cur_method == "HEAD"):
                 stripped := _strip_body_headers(hop_block)
                 if hop_block.Len() > 0:
                     mem.Free(hop_block as void*)
                 end
                 hop_block = stripped
-            else cur_body.Len() > 0 and _header_at(hop_block, "Content-Type") < 0:
+            else cur_len > 0 and _header_at(hop_block, "Content-Type") < 0:
                 with_type := hop_block.Concat("Content-Type: application/x-www-form-urlencoded\r\n")
                 if hop_block.Len() > 0:
                     mem.Free(hop_block as void*)
                 end
                 hop_block = with_type
             end
-            mut rep := _hop(cur_method, u, hop_block, cur_body, total_ms, o)
+            mut rep := _hop(cur_method, u, hop_block, cur_body, cur_len, total_ms, o)
             if hop_block.Len() > 0:
                 mem.Free(hop_block as void*)
             end
@@ -615,6 +625,7 @@ pub struct Client:
             if s == 303 or ((s == 301 or s == 302) and cur_method == "POST"):
                 if cur_method != "HEAD": cur_method = "GET" end
                 cur_body = ""
+                cur_len = 0
                 cur_block = _strip_body_headers(cur_block)
             end
             fresh_url := url.String(next)
@@ -1123,7 +1134,7 @@ if SALAM_OS_WINDOWS and not SALAM_NATIVE_TLS:
     end
 
     func _hop(
-        method: str, u: url.URL, raw_headers: str, body: str, total_ms: int, o: RequestOptions
+        method: str, u: url.URL, raw_headers: str, body: str, blen: int, total_ms: int, o: RequestOptions
     ): _Reply:
         headers := _drop_transport_headers(raw_headers)
         secure := str.EqualFold(u.scheme, "https")
@@ -1171,7 +1182,6 @@ if SALAM_OS_WINDOWS and not SALAM_NATIVE_TLS:
                 ret _Reply { err = "the request headers were refused" }
             end
         end
-        blen := body.Len()
         waited_from := sync.NowMs()
         sent := WinHttpSendRequest(req, null, 0, body, blen, blen, 0 as usize)
         if sent == 0:
@@ -1259,7 +1269,7 @@ if SALAM_OS_WINDOWS and not SALAM_NATIVE_TLS:
     end
 else:
     func _hop(
-        method: str, u: url.URL, raw_headers: str, body: str, total_ms: int, o: RequestOptions
+        method: str, u: url.URL, raw_headers: str, body: str, blen: int, total_ms: int, o: RequestOptions
     ): _Reply:
         ep := Endpoint {
             host = u.host,
@@ -1267,9 +1277,9 @@ else:
             secure = str.EqualFold(u.scheme, "https"),
             ok = u.host.Len() > 0
         }
-        head := _build_head(method, u, raw_headers, body.Len())
+        head := _build_head(method, u, raw_headers, blen)
         mut r := RawResponse {}
-        if body.Len() == 0:
+        if blen == 0:
             r = _raw_send(
                 ep,
                 head,
@@ -1285,7 +1295,7 @@ else:
                 ep,
                 head,
                 body as void*,
-                body.Len(),
+                blen,
                 o.idle_ms,
                 total_ms,
                 o.max_body + RAW_HEAD_LIMIT,
@@ -1330,6 +1340,18 @@ end
 @en "Get"
 @fa "دریافت"
 pub func Get(url: str): Response: ret _simple("GET", url, "", "") end
+
+@en "GetTimeout"
+@fa "دریافت با مهلت"
+pub func GetTimeout(url: str, timeout_ms: int): Response:
+    ret Do(
+        "GET",
+        url,
+        NewHeaders(),
+        "",
+        RequestOptions { idle_ms = timeout_ms, timeout_ms = timeout_ms }
+    )
+end
 
 @en "Post"
 @fa "ارسال"

@@ -1164,10 +1164,80 @@ func g_infer_targs(
     ret true
 end
 
+func g_template_score(s &: Sema, a &: at.Ast, tmpl: int, argtypes: Vector<int>): int:
+    tv := at.Get(a, tmpl)
+    mut required := 0
+    mut total := 0
+    mut seen_default := false
+    repeat tv.list.Len() in i:
+        param := at.Get(a, tv.list.Get(i))
+        if param.kind != at.AST_PARAM:
+            continue
+        end
+        total++
+        if param.a != 0:
+            seen_default = true
+        else not seen_default:
+            required++
+        end
+    end
+    if argtypes.Len() < required or (not tv.is_variadic and argtypes.Len() > total):
+        ret -1
+    end
+    mut score := 0
+    repeat argtypes.Len() in pi:
+        if pi >= tv.list.Len():
+            break
+        end
+        p := at.Get(a, tv.list.Get(pi))
+        if p.kind != at.AST_PARAM or p.ty == 0:
+            continue
+        end
+        pt := at.Get(a, p.ty)
+        wrapped := pt.is_tuple and pt.list.Len() == 1
+        optarg := argtypes.Get(pi) >= 0 and (ty_at(s, argtypes.Get(pi)).kind == TY_NULL or
+            opt_inner(s, argtypes.Get(pi)) != TYPE_NONE)
+        mut bound := false
+        repeat at.Typarams(a, tv.ext).Len() in t:
+            if g_unify(s, a, p.ty, argtypes.Get(pi), at.Typarams(a, tv.ext).Get(t)) >= 0:
+                bound = true
+            end
+        end
+        if not bound:
+            score++
+        else wrapped:
+            score += optarg ? 3 : 0
+        else:
+            score += optarg ? 1 : 2
+        end
+    end
+    ret score
+end
+
+func g_pick_template(s &: Sema, a &: at.Ast, tsym: int, argtypes: Vector<int>): int:
+    sv := sym_at(s, tsym)
+    mut best := sv.decl
+    if sv.tmpls.Len() == 0:
+        ret best
+    end
+    mut bests := g_template_score(s, a, best, argtypes)
+    each d in sv.tmpls:
+        if at.TyparamCount(a, d) == 0:
+            continue
+        end
+        sc := g_template_score(s, a, d, argtypes)
+        if sc > bests:
+            bests = sc
+            best = d
+        end
+    end
+    ret best
+end
+
 func g_infer_call(
     s &: Sema, a &: at.Ast, tsym: int, argtypes: Vector<int>, sp: co.SrcSpan, expected: int
 ): int:
-    tmpl := sym_at(s, tsym).decl
+    tmpl := g_pick_template(s, a, tsym, argtypes)
     mut targ_nodes := Vector {} as Vector<int>
     if not g_infer_targs(
         s, a, tmpl, sym_at(s, tsym).name, argtypes, sp, expected, targ_nodes

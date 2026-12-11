@@ -296,6 +296,9 @@ func su_ret_direct(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, r: int): boo
     mut steps := 0
     until steps < 16:
         steps++
+        if su_ok_payload(a, pm, cur):
+            ret true
+        end
         p := su_parent(pm, cur)
         if p == 0:
             ret false
@@ -323,6 +326,50 @@ func su_ret_direct(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, r: int): boo
         ret false
     end
     ret false
+end
+
+func su_payload_dir(a &: at.Ast, pm &: HashMap<int, int>, r: int): bool:
+    mut cur := r
+    mut steps := 0
+    until steps < 8:
+        steps++
+        if su_ok_payload(a, pm, cur):
+            ret true
+        end
+        p := su_parent(pm, cur)
+        if p == 0:
+            ret false
+        end
+        k := at.KindOf(a, p)
+        if k == at.AST_CAST or (k == at.AST_TERNARY and at.At(a, p).a != cur):
+            cur = p
+            continue
+        end
+        ret false
+    end
+    ret false
+end
+
+func su_try_unwrap(a &: at.Ast, u: int, subj: int): bool:
+    ret at.At(a, u).synthetic and at.At(a, u).a == subj and
+        at.KindOf(a, subj) == at.AST_IDENTIFIER and str.StartsWith(at.At(a, subj).name, "__tt")
+end
+
+func su_try_value(a &: at.Ast, pm &: HashMap<int, int>, u: int): int:
+    mut m := su_parent(pm, u)
+    mut steps := 0
+    until m != 0 and at.KindOf(a, m) != at.AST_MATCH and steps < 8:
+        steps++
+        m = su_parent(pm, m)
+    end
+    if m == 0 or at.KindOf(a, m) != at.AST_MATCH or not at.At(a, m).synthetic:
+        ret -1
+    end
+    pp := su_parent(pm, m)
+    if pp == 0 or at.KindOf(a, pp) == at.AST_BLOCK:
+        ret 0
+    end
+    ret m
 end
 
 func su_arg_ret_only(s &: Sema, call: int, slot: int): bool:
@@ -387,6 +434,17 @@ func su_classify0(
                 ret SU_READ
             end
             ret SU_KEEP
+        end
+        if k == at.AST_VARIANT_UNWRAP and su_try_unwrap(a, p, cur):
+            m := su_try_value(a, pm, p)
+            if m < 0:
+                ret SU_KEEP
+            end
+            if m == 0:
+                ret SU_READ
+            end
+            cur = m
+            continue
         end
         if k == at.AST_RETURN:
             ret SU_RET
@@ -528,6 +586,12 @@ func su_classify0(
                     ret SU_RET
                 end
                 gp2 := su_parent(pm, p)
+                if at.At(a, p).is_throws and gp2 != 0 and at.KindOf(a, gp2) == at.AST_VAR_DECL and
+                    at.At(a, gp2).a == p and str.StartsWith(at.At(a, gp2).name, "__tt") and
+                    str.Equals(at.At(a, id).type_str, "str"):
+                    decl_out = gp2
+                    ret SU_ALIAS
+                end
                 if gp2 != 0 and at.KindOf(a, gp2) == at.AST_VAR_DECL and at.At(
                     a, gp2
                 ).a == p and str.Equals(at.At(a, id).type_str, "str") and str.Equals(
@@ -535,6 +599,15 @@ func su_classify0(
                 ):
                     decl_out = gp2
                     ret SU_ALIAS
+                end
+            end
+            if eff == SU_KEEP and cur == id and su_arg_ret_only(s, p, ai + 1) and
+                str.Equals(at.At(a, id).type_str, "str") and str.Equals(at.At(a, p).type_str, "str"):
+                gp4 := su_parent(pm, p)
+                if gp4 != 0 and at.KindOf(a, gp4) == at.AST_BINARY and at.At(a, gp4).op == tok.TK_PLUS and
+                    str.Equals(at.At(a, gp4).type_str, "str") and not su_call_fresh(s, a, p):
+                    cur = p
+                    continue
                 end
             end
             ret eff
@@ -1473,6 +1546,9 @@ func su_analyze(s &: Sema, a &: at.Ast, fi: int): bool:
         repeat refs.Len() in j:
             r := refs.Get(j)
             mut c := su_classify(s, a, g_su_pm, r)
+            if c == SU_KEEP and su_payload_dir(a, g_su_pm, r):
+                c = SU_RET
+            end
             if su_in_lambda(a, g_su_pm, r):
                 c = SU_KEEP
             end
@@ -1555,6 +1631,15 @@ func su_analyze(s &: Sema, a &: at.Ast, fi: int): bool:
             changed = true
         end
     end
+    if s.sum_elemf.Get(fi):
+        mut elits := Vector {} as Vector<int>
+        if not su_elem_fn(s, a, g_su_pm, body, elits):
+            s.sum_elemf.Set(fi, false)
+            changed = true
+        end
+        elits.Free()
+    end
+
     repeat np in os:
         oi := s.sum_off.Get(fi) + os
         if s.sp_out.Get(oi) and not su_out_param(s, a, g_su_pm, fnid, os):
@@ -1580,6 +1665,161 @@ func su_analyze(s &: Sema, a &: at.Ast, fi: int): bool:
         end
     end
     ret changed
+end
+
+func su_vec_str(ts: str): bool:
+    ret str.Equals(ts, "Vector<str>") or str.Equals(ts, "Vector_str")
+end
+
+func su_str_lit(a &: at.Ast, e: int): bool:
+    ret e != 0 and at.KindOf(a, e) == at.AST_LITERAL and at.At(a, e).op == tok.TK_STRING and
+        str.Equals(at.At(a, e).type_str, "str")
+end
+
+func su_elem_push_ok(s &: Sema, a &: at.Ast, arg: int): int:
+    if arg == 0 or not str.Equals(at.At(a, arg).type_str, "str"):
+        ret 0
+    end
+    if su_str_lit(a, arg):
+        ret 2
+    end
+    if sf_is_concat(a, arg):
+        ret 1
+    end
+    if at.KindOf(a, arg) == at.AST_CALL and su_call_fresh(s, a, arg) and not sf_server_call(s, a, arg):
+        ret 1
+    end
+    ret 0
+end
+
+func su_elem_local(
+    s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, name: str, lits &: Vector<int>
+): bool:
+    mut decls := Vector {} as Vector<int>
+    su_collect_kind(a, body, at.AST_VAR_DECL, decls)
+    mut same := 0
+    mut decl := 0
+    each d in decls:
+        if str.Equals(at.At(a, d).name, name):
+            same++
+            decl = d
+        end
+    end
+    decls.Free()
+    mut params := Vector {} as Vector<int>
+    su_collect_kind(a, body, at.AST_PARAM, params)
+    each q in params:
+        if str.Equals(at.At(a, q).name, name):
+            same++
+        end
+    end
+    params.Free()
+    if same != 1 or decl == 0 or at.At(a, decl).a == 0:
+        ret false
+    end
+    init := at.At(a, decl).a
+    mut e := init
+    until e != 0 and at.KindOf(a, e) == at.AST_CAST:
+        e = at.At(a, e).a
+    end
+    if e == 0 or at.KindOf(a, e) != at.AST_STRUCT_LIT or not sf_empty_lit(a, e) or
+        not su_vec_str(at.At(a, init).type_str):
+        ret false
+    end
+    mut refs := Vector {} as Vector<int>
+    su_collect_refs(a, body, name, refs)
+    mut ok := true
+    mut mine := Vector {} as Vector<int>
+    mut nfresh := 0
+    each r in refs:
+        p := su_parent(pm, r)
+        if p == 0 or su_in_lambda(a, pm, r):
+            ok = false
+            break
+        end
+        pk := at.KindOf(a, p)
+        if pk == at.AST_RETURN:
+            continue
+        end
+        q := su_parent(pm, p)
+        if pk != at.AST_MEMBER or at.At(a, p).a != r or q == 0 or at.KindOf(a, q) != at.AST_CALL or
+            at.At(a, q).a != p:
+            ok = false
+            break
+        end
+        key := su_method_key(at.At(a, p).name)
+        if str.Equals(key, "len"):
+            continue
+        end
+        if not (str.Equals(key, "push") and at.ChildCount(a, q) == 1):
+            ok = false
+            break
+        end
+        pa := at.Child(a, q, 0)
+        pc := su_elem_push_ok(s, a, pa)
+        if pc == 0:
+            ok = false
+            break
+        end
+        if pc == 2:
+            mine.Push(pa)
+        else:
+            nfresh++
+        end
+    end
+    refs.Free()
+    if ok and mine.Len() > 0 and nfresh == 0:
+        ok = false
+    end
+    if ok:
+        each l in mine:
+            lits.Push(l)
+        end
+    end
+    mine.Free()
+    ret ok
+end
+
+func su_elem_fn(
+    s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, lits &: Vector<int>
+): bool:
+    mut rets := Vector {} as Vector<int>
+    su_collect_kind(a, body, at.AST_RETURN, rets)
+    mut ok := rets.Len() > 0
+    each r in rets:
+        e := at.At(a, r).a
+        if e == 0 or not su_vec_str(at.At(a, e).type_str):
+            ok = false
+            break
+        end
+        k := at.KindOf(a, e)
+        if k == at.AST_IDENTIFIER:
+            if not su_elem_local(s, a, pm, body, at.At(a, e).name, lits):
+                ok = false
+                break
+            end
+        else k == at.AST_CALL:
+            fi := su_fn_idx(s, su_call_decl(s, e))
+            if fi < 0 or fi >= s.sum_elemf.Len() or not s.sum_elemf.Get(fi) or
+                not s.sum_fresh.Get(fi):
+                ok = false
+                break
+            end
+        else k == at.AST_STRUCT_LIT and sf_empty_lit(a, e):
+            continue
+        else:
+            ok = false
+            break
+        end
+    end
+    rets.Free()
+    ret ok
+end
+
+func su_elem_call(s &: Sema, call: int): bool:
+    fi := su_fn_idx(s, su_call_decl(s, call))
+    ret fi >= 0 and fi < s.sum_elemf.Len() and s.sum_elemf.Get(fi) and s.sum_fresh.Get(fi) and
+        not pkg_in_stdlib(s.own_file.Get(fi))
 end
 
 func su_chain_of(a &: at.Ast, nid: int, names &: Vector<str>): int:
@@ -1715,6 +1955,7 @@ func su_infer(s &: Sema, a &: at.Ast, start: int):
             s.sp_gf.Push("")
         end
         s.sum_fresh.Push(true)
+        s.sum_elemf.Push(true)
         s.sum_tfresh.Push(at.At(a, fnid).is_throws)
         s.sum_ownf.Push("*")
         s.sum_ralias.Push(-1)
@@ -1746,6 +1987,7 @@ func su_infer(s &: Sema, a &: at.Ast, start: int):
     end
     if changed:
         repeat s.sum_fresh.Len() - start in zk:
+            s.sum_elemf.Set(start + zk, false)
             s.sum_fresh.Set(start + zk, false)
             s.sum_tfresh.Set(start + zk, false)
         end
@@ -1821,7 +2063,34 @@ pub func SemaOwnPost(s &: Sema, a &: at.Ast):
 end
 
 pub func SuCallFresh(s &: Sema, a &: at.Ast, call: int): bool:
-    ret su_call_fresh(s, a, call)
+    ret su_call_fresh(s, a, call) or (s.sum_ready and sf_own_tmp_member(a, call))
+end
+
+pub func SuElemDup(s &: Sema, a &: at.Ast, fnid: int, body: int):
+    if not s.sum_ready or body == 0:
+        ret
+    end
+    fi := su_fn_idx(s, fnid)
+    if fi < 0 or fi >= s.sum_elemf.Len() or not s.sum_elemf.Get(fi) or not s.sum_fresh.Get(fi) or
+        pkg_in_stdlib(s.own_file.Get(fi)):
+        ret
+    end
+    mut pm := HashMap {} as HashMap<int, int>
+    su_par_build(a, body, 0, pm)
+    mut lits := Vector {} as Vector<int>
+    ok := su_elem_fn(s, a, pm, body, lits)
+    if ok:
+        each l in lits:
+            q := su_parent(pm, l)
+            if q != 0:
+                mut cv := at.Get(a, q)
+                cv.list.Set(0, sf_dup(s, a, l))
+                at.Put(a, q, cv)
+            end
+        end
+    end
+    pm.Free()
+    lits.Free()
 end
 
 pub func SuArgMustFree(s &: Sema, call: int, slot: int): bool:

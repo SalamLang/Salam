@@ -119,11 +119,11 @@ positive count at zero on `std/` and `compiler/`:
 | E257 / W143 | freed twice on some paths                                                             | error (default) / on, warn |
 | E258 / W144 | a copy, `.Ref()` pointer or iterator used after a call that may have moved the buffer | error (default) / warn     |
 | E259 / W163 | an owned value used after it was moved (see "Moves (phase 6)")                        | error (default) / warn     |
-| W346 / E347 | an owned value used after it was moved on some paths only                             | warn, error / see text     |
+| E347 / W346 | an owned value used after it was moved on some paths only                             | error (default) / warn     |
 | E176        | a call that returns a new heap string is a bare statement, so the result is dropped   | on, warn, error            |
 | E250        | a local holds a struct whose fresh heap string field is never freed or handed on      | on, warn, error            |
 | W343        | an owned struct field is overwritten, or left unfreed at a return, on some paths only | on, warn, error (warning)  |
-| W344 / E345 | a local owns heap memory that is not freed, returned or handed on along some path     | on, warn, error / see text |
+| E345 / W344 | a local owns heap memory that is not freed, returned or handed on along some path     | error (default) / on, warn |
 
 E176 covers user code only (not `std/`). `input`, `trim`, `upper`, `lower`,
 `repeat`, `substr` and `concat` count as returning a new string, so
@@ -555,6 +555,11 @@ second name for `p`, like `b := a`: `p` is freed at the end of its scope when
 every use of `r` only reads it, and kept alive when `r` is stored, returned or
 freed by hand. This is what frees the text argument of a server function that
 returns it.
+
+The same holds for a `throw` function: in `r := try f(p)` the result `r` is a
+second name for `p` when every successful `ret` of `f` returns that parameter
+as it is. A result that is stored, returned (also as `ret try f(p)`) or freed by
+hand keeps `p` alive, as before.
 
 ### Optional text parameters
 

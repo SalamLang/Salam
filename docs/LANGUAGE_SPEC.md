@@ -58,7 +58,7 @@ IdentStart ::= "A".."Z" | "a".."z" | "_" | (* any byte of 128 or more, so any no
 Digit      ::= "0".."9" | Persian digit | Arabic-Indic digit
 ```
 
-In English files a name is one word and several words are joined with `_` (a space in an English name is error E234). In Persian files a name may contain spaces and ZWNJ (U+200C); a space and a ZWNJ are the same inside a name, and Arabic `ي` and `ك` equal Persian `ی` and `ک`. A reserved word cannot be a name. A name that starts with `_` marks a value as deliberately unused.
+In English files a name is one word and several words are joined with `_` (a space in an English name is error E234). In Persian files a name may contain spaces and ZWNJ (U+200C); a space and a ZWNJ are the same inside a name, and Arabic `ي` and `ك` equal Persian `ی` and `ک`. A reserved word cannot be a name. A name that starts with `_` marks a value as deliberately unused. The standard library names its functions and methods in PascalCase, and a call that writes one in the old snake_case spelling (`parse_header` for `ParseHeader`) is error E349; `--spelling=warn` makes it the warning W175 and `--spelling=off` silences it.
 
 ### 2.5 Keywords
 
@@ -390,7 +390,7 @@ These are how the compiler behaves today. They are listed here so nobody has to 
 14. `print` and `println` take their arguments without parentheses; wrapping them is an error.
 15. Lambdas capture by value and cannot declare a return type.
 16. `println` of a plain enum value prints its member name (`Sat`); `x as int` prints the number. A value that matches no member (made with a cast) prints as its number. Enums with data print as `Circle(r = 3)`. An enum inside a struct or a Vector still prints as its number.
-17. Warnings never fail a build: `salam check` and `salam run` exit 1 only for errors. `salam check --ownership=warn` shows the ownership problems as warnings (W142, W143, W144, W163, W346) and still exits 0.
+17. Warnings never fail a build: `salam check` and `salam run` exit 1 only for errors. `salam check --ownership=warn` shows the ownership problems as warnings (W142, W143, W144, W163, W344, W346) and still exits 0.
 18. A runtime panic in a development build ends with the file and line of the failing source (`at main.salam:7`) for an array or Vector index, a division or remainder by zero, `Pop`, `Get`, `Set`, `Insert`, `RemoveAt` and `Ref` on a Vector, and a `match` with no matching arm. A `--release` build keeps the short messages.
 19. In a development build a signed integer operation that overflows is a runtime error: `+`, `-`, `*`, unary `-`, `++`, `--`, the compound assignments, and `/` or `%` of the minimum value by -1 on `i8`, `i16`, `i32`, `i64` and `size` print `runtime error: signed integer overflow in addition at main.salam:4` (or subtraction, multiplication, negation, division, modulo) and exit with code 1. Unsigned arithmetic and explicit casts wrap. `math.WrappingAdd`, `WrappingSub` and `WrappingMul` wrap on purpose, `CheckedAdd`, `CheckedSub` and `CheckedMul` report the overflow, `SaturatingAdd`, `SaturatingSub` and `SaturatingMul` clamp. A `--release` build emits no checks and wraps. The JS backend wraps.
 

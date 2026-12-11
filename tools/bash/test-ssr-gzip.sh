@@ -1,0 +1,96 @@
+#!/bin/sh
+# Builds tests/en/ssr/gzip and checks the response compression of the
+# generated server: gzip for pages, scripts and styles, Vary, the ETag of each
+# form, 304, Range, small bodies and the SALAM_GZIP switch.
+
+set -u
+
+salam=${1:-}
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd)
+[ -n "$salam" ] || salam="$root/salam"
+case "$salam" in /* | [A-Za-z]:*) ;; *) salam="$root/$salam" ;; esac
+
+work=$(mktemp -d)
+pid=""
+stop() {
+    [ -z "$pid" ] || kill "$pid" 2>/dev/null
+    [ -z "$pid" ] || wait "$pid" 2>/dev/null
+    pid=""
+}
+cleanup() {
+    stop
+    rm -rf "$work"
+}
+trap cleanup EXIT INT TERM
+export SALAM_STD="$root/std"
+cd "$work" || exit 1
+
+cp -R "$root/tests/en/ssr/gzip" site
+"$salam" build site --platform=web --ssr="$work/dist" --no-color --log-level=error >build.log 2>&1 || {
+    cat build.log
+    exit 1
+}
+
+start() {
+    PORT=0 HOST=127.0.0.1 "$@" ./dist/server >server.log 2>&1 &
+    pid=$!
+    url=""
+    tries=0
+    while [ -z "$url" ] && [ "$tries" -lt 100 ]; do
+        sleep 0.1
+        url=$(sed -n 's/^listening on \(http[^ ]*\).*/\1/p' server.log)
+        tries=$((tries + 1))
+    done
+}
+
+hdr() {
+    name=$1
+    shift
+    curl -s -I "$@" | tr -d '\r' | grep -i "^$name:" | sed 's/^[^:]*: */  /' | head -1
+}
+
+start env
+for path in / /index.js /index.css /small; do
+    echo "== $path gzip"
+    hdr Content-Encoding -H 'Accept-Encoding: gzip' "$url$path"
+    hdr Vary -H 'Accept-Encoding: gzip' "$url$path"
+    echo "== $path identity"
+    hdr Content-Encoding "$url$path"
+    hdr Vary "$url$path"
+done
+for path in /index.js /index.css; do
+    curl -s -H 'Accept-Encoding: gzip' "$url$path" | gunzip >got.out
+    cmp -s got.out "dist/public$path" && echo "$path round trip ok" || echo "$path round trip differs"
+    plain=$(curl -s "$url$path" | wc -c)
+    zipped=$(curl -s -H 'Accept-Encoding: gzip' "$url$path" | wc -c)
+    [ "$zipped" -lt "$plain" ] && echo "$path smaller" || echo "$path not smaller"
+    declared=$(hdr Content-Length -H 'Accept-Encoding: gzip' "$url$path" | tr -d ' ')
+    [ "$declared" = "$zipped" ] && echo "$path length matches" || echo "$path length differs"
+done
+echo "== q=0"
+hdr Content-Encoding -H 'Accept-Encoding: gzip;q=0' "$url/index.js"
+echo "== range"
+curl -s -o /dev/null -w '%{http_code} %{size_download}\n' -H 'Accept-Encoding: gzip' -H 'Range: bytes=0-9' "$url/index.js"
+echo "== etag"
+plain_tag=$(hdr ETag "$url/index.js" | tr -d ' ')
+gz_tag=$(hdr ETag -H 'Accept-Encoding: gzip' "$url/index.js" | tr -d ' ')
+[ "$plain_tag" != "$gz_tag" ] && echo "tags differ" || echo "tags equal"
+curl -s -o /dev/null -w '%{http_code}\n' -H 'Accept-Encoding: gzip' -H "If-None-Match: $gz_tag" "$url/index.js"
+curl -s -o /dev/null -w '%{http_code}\n' -H 'Accept-Encoding: gzip' -H "If-None-Match: $plain_tag" "$url/index.js"
+curl -s -o /dev/null -w '%{http_code}\n' -H "If-None-Match: $plain_tag" "$url/index.js"
+echo "== head"
+hdr Content-Encoding -X HEAD -H 'Accept-Encoding: gzip' "$url/index.js"
+stop
+
+gzip -k -9 dist/public/index.js
+touch -d '+1 minute' dist/public/index.js.gz
+echo "== precompressed"
+start env
+curl -s -H 'Accept-Encoding: gzip' "$url/index.js" | cmp -s - dist/public/index.js.gz && echo "uses index.js.gz" || echo "ignores index.js.gz"
+stop
+
+echo "== switched off"
+start env SALAM_GZIP=0
+hdr Content-Encoding -H 'Accept-Encoding: gzip' "$url/index.js"
+hdr Content-Encoding -H 'Accept-Encoding: gzip' "$url/"
+stop

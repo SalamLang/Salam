@@ -7,6 +7,7 @@ label="$3"
 f="$4"
 lang="$5"
 exp="$6"
+shift 6
 
 case "$f" in /* | [A-Za-z]:*) : ;; *) f="$(pwd)/$f" ;; esac
 case "$WORK" in /* | [A-Za-z]:*) : ;; *) WORK="$(pwd)/$WORK" ;; esac
@@ -22,14 +23,14 @@ bundle="$jobdir/bundle.js"
 buildlog="$jobdir/build.log"
 build_once() {
     (cd "$jobdir" && "$SALAM_BIN" build "$f" --platform=js --output="$bundle" \
-        --no-color --log-level=error --lang="$lang") >"$buildlog" 2>&1
+        --no-color --log-level=error --lang="$lang" "$@") >"$buildlog" 2>&1
 }
 
-build_once
+build_once "$@"
 _btry=1
 while [ ! -s "$bundle" ] && [ "$_btry" -le 3 ]; do
     sleep "$_btry"
-    build_once
+    build_once "$@"
     _btry=$((_btry + 1))
 done
 if [ ! -s "$bundle" ]; then

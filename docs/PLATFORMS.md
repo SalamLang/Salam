@@ -219,6 +219,11 @@ talks to the kernel through system calls and runs on any Linux distribution;
 `--libc=glibc` and `--libc=musl` pick those libraries explicitly. macOS and
 Windows programs keep their system libraries. See [LIBC.md](LIBC.md).
 
+A program built with the default `--libc=system` on Linux x86-64 needs the glibc
+version of the machine that built it, at least 2.34 on current distributions;
+`--libc=musl` (or `--target=x86_64-linux-musl`) gives a static executable that
+needs none. See "Deploying a Linux program" in [LIBC.md](LIBC.md).
+
 ## 📦 Release Matrix
 
 > GitHub Actions workflow: `.github/workflows/compiler-release.yml`

@@ -200,6 +200,377 @@ build threads.salam --libc=salam -O2 -o threads_opt
 ./threads_opt
 echo "rc=$?"
 
+echo "== sockets, names and time"
+cat >net.salam <<'EOS'
+import mem
+import os
+
+extern:
+    func socket(domain: int, kind: int, proto: int): int
+    func socketpair(domain: int, kind: int, proto: int, fds: void*): int
+    func bind(fd: int, addr: void*, len: u32): int
+    func listen(fd: int, backlog: int): int
+    func accept(fd: int, addr: void*, len: void*): int
+    func connect(fd: int, addr: void*, len: u32): int
+    func getsockname(fd: int, addr: void*, len: void*): int
+    func send(fd: int, buf: void*, n: u64, flags: int): i64
+    func recv(fd: int, buf: void*, n: u64, flags: int): i64
+    func close(fd: int): int
+    func epoll_create1(flags: int): int
+    func epoll_ctl(epfd: int, op: int, fd: int, ev: void*): int
+    func epoll_wait(epfd: int, evs: void*, max: int, timeout: int): int
+    func getaddrinfo(node: void*, service: void*, hints: void*, res: void*): int
+    func freeaddrinfo(res: void*)
+    func inet_ntop(af: int, src: void*, dst: void*, size: u32): void*
+    func localtime(t: void*): void*
+    func mktime(tm: void*): i64
+    func setenv(name: void*, value: void*, overwrite: int): int
+end
+
+mut server_addr := null as void*
+
+func client(arg: void*):
+    _ := arg
+    fd := socket(2, 1, 0)
+    if connect(fd, server_addr, 16 as u32) != 0:
+        println "connect failed"
+        ret
+    end
+    send(fd, "ping" as void*, 4 as u64, 16384)
+    buf := mem.AllocateZeroed(16 as u64)
+    n := recv(fd, buf, 15 as u64, 0)
+    println "client got", n, buf as str
+    close(fd)
+end
+
+func lookup(node: str, service: str, family: int):
+    hints := mem.AllocateZeroed(48 as u64)
+    h := hints as int*
+    h[1] = family
+    h[2] = 1
+    slot := mem.AllocateZeroed(8 as u64)
+    rc := getaddrinfo(node as void*, service as void*, hints, slot)
+    print node, rc
+    if rc == 0:
+        sp := slot as i64*
+        mut cur := sp[0]
+        txt := mem.AllocateZeroed(64 as u64)
+        until cur != 0:
+            ai := cur as int*
+            ap := cur as i64*
+            sa := ap[3] as u8*
+            off := ai[1] == 2 ? 4 : 8
+            inet_ntop(ai[1], (ap[3] + off as i64) as void*, txt, 64 as u32)
+            print " " + (txt as str), ((sa[2] as int) << 8) | (sa[3] as int)
+            cur = ap[5]
+        end
+        freeaddrinfo(sp[0] as void*)
+    end
+    println ""
+end
+
+func clock(zone: str, epoch: i64):
+    setenv("TZ" as void*, zone as void*, 1)
+    tp := mem.AllocateZeroed(8 as u64)
+    tq := tp as i64*
+    tq[0] = epoch
+    tm := localtime(tp)
+    p := tm as int*
+    zp := tm as i64*
+    buf := mem.AllocateZeroed(64 as u64)
+    b := buf as int*
+    repeat 6 in i:
+        b[i] = p[i]
+    end
+    b[8] = -1
+    println zone, p[5] + 1900, p[4] + 1, p[3], p[2], p[1], p[8], zp[5], (zp[6] as void*) as str, mktime(buf) == epoch
+end
+
+func main:
+    fd := socket(2, 1, 0)
+    sa := mem.AllocateZeroed(16 as u64)
+    sb := sa as u8*
+    sb[0] = 2
+    sb[4] = 127
+    sb[7] = 1
+    lenp := mem.AllocateZeroed(8 as u64)
+    lp := lenp as u32*
+    lp[0] = 16 as u32
+    println "bind", bind(fd, sa, 16 as u32), listen(fd, 4), getsockname(fd, sa, lenp)
+    server_addr = sa
+    t := spawn(client, null)
+    c := accept(fd, null, null)
+    buf := mem.AllocateZeroed(16 as u64)
+    n := recv(c, buf, 15 as u64, 0)
+    println "server got", n, buf as str
+    send(c, "pong" as void*, 4 as u64, 16384)
+    join(t)
+    close(c)
+    close(fd)
+    fds := mem.AllocateZeroed(8 as u64)
+    fp := fds as int*
+    println "pair", socketpair(1, 2, 0, fds)
+    ep := epoll_create1(0)
+    ev := mem.AllocateZeroed(16 as u64)
+    ei := ev as u32*
+    ei[0] = 1 as u32
+    epoll_ctl(ep, 1, fp[1], ev)
+    out := mem.AllocateZeroed(64 as u64)
+    println "ready before", epoll_wait(ep, out, 4, 0)
+    send(fp[0], "dgram" as void*, 5 as u64, 0)
+    println "ready after", epoll_wait(ep, out, 4, 1000)
+    got := mem.AllocateZeroed(16 as u64)
+    println "pair got", recv(fp[1], got, 15 as u64, 0), got as str
+    lookup("localhost", "8080", 2)
+    lookup("127.0.0.1", "http", 2)
+    lookup("::1", "443", 10)
+    clock("UTC0", 1767225600 as i64)
+    clock("EST5EDT,M3.2.0,M11.1.0", 1741503600 as i64)
+    clock("<+0330>-3:30", 0 as i64)
+    _ := os.Args()
+end
+EOS
+build net.salam --libc=salam -o net_own
+./net_own >net.out
+echo "rc=$?"
+cat net.out
+build net.salam --libc=salam -O2 -o net_opt
+./net_opt >net_opt.out
+rc=$?
+cmp -s net.out net_opt.out || echo "the -O2 build prints something else"
+echo "rc=$rc"
+
+echo "== processes, terminals and users"
+cat >proc.salam <<'EOS'
+import mem
+import os
+
+extern:
+    mut environ: void*
+    func posix_spawnp(pid: void*, file: void*, fa: void*, attr: void*, argv: void*, envp: void*): int
+    func posix_spawn(pid: void*, path: void*, fa: void*, attr: void*, argv: void*, envp: void*): int
+    func posix_spawn_file_actions_init(fa: void*): int
+    func posix_spawn_file_actions_addopen(fa: void*, fd: int, path: void*, flags: int, mode: int): int
+    func posix_spawn_file_actions_destroy(fa: void*): int
+    func posix_spawn_file_actions_addclose(fa: void*, fd: int): int
+    func posix_spawnattr_init(attr: void*): int
+    func posix_spawnattr_setflags(attr: void*, flags: i16): int
+    func posix_spawnattr_setpgroup(attr: void*, group: int): int
+    func waitpid(pid: int, status: void*, options: int): int
+    func popen(cmd: void*, mode: void*): void*
+    func pclose(fp: void*): int
+    func fgets(buf: void*, n: int, fp: void*): void*
+    func fputs(s: void*, fp: void*): int
+    func setenv(name: void*, value: void*, overwrite: int): int
+    func unsetenv(name: void*): int
+    func putenv(entry: void*): int
+    func getenv(name: void*): void*
+    func openpty(m: void*, s: void*, name: void*, t: void*, w: void*): int
+    func ptsname(fd: int): void*
+    func tcgetattr(fd: int, t: void*): int
+    func tcsetattr(fd: int, act: int, t: void*): int
+    func cfmakeraw(t: void*)
+    func cfsetspeed(t: void*, speed: u32): int
+    func cfgetospeed(t: void*): u32
+    func write(fd: int, buf: void*, n: u64): i64
+    func read(fd: int, buf: void*, n: u64): i64
+    func close(fd: int): int
+    func open(path: void*, flags: int, mode: int): int
+    func getpwuid(uid: u32): void*
+    func getpwnam(name: void*): void*
+    func getrlimit(res: int, out: void*): int
+    func truncate(path: void*, len: i64): int
+    func strcmp(a: void*, b: void*): int
+end
+
+func argv3(a: str, b: str, c: str): void*:
+    v := mem.AllocateZeroed(32 as u64)
+    w := v as i64*
+    w[0] = (a as void*) as i64
+    w[1] = (b as void*) as i64
+    w[2] = (c as void*) as i64
+    ret v
+end
+
+func exit_code(pid: int): int:
+    st := mem.AllocateZeroed(8 as u64)
+    waitpid(pid, st, 0)
+    s := st as int*
+    ret (s[0] >> 8) & 255
+end
+
+func first_line(cmd: str): str:
+    fp := popen(cmd as void*, "r" as void*)
+    buf := mem.AllocateZeroed(128 as u64)
+    fgets(buf, 127, fp)
+    rest := mem.AllocateZeroed(128 as u64)
+    mut more := fgets(rest, 127, fp)
+    until more != null:
+        more = fgets(rest, 127, fp)
+    end
+    rc := pclose(fp)
+    b := buf as u8*
+    mut n := 0
+    until b[n] != 0 and b[n] != 10:
+        n++
+    end
+    b[n] = 0
+    ret (buf as str) + " (" + ((rc >> 8) & 255) + ")"
+end
+
+func spawning():
+    setenv("SALAM_SPAWN_T" as void*, "hello" as void*, 1)
+    pidbuf := mem.AllocateZeroed(8 as u64)
+    pid := pidbuf as int*
+    fa := mem.AllocateZeroed(128 as u64)
+    posix_spawn_file_actions_init(fa)
+    posix_spawn_file_actions_addopen(fa, 1, "spawn.txt" as void*, 0x241, 420)
+    args := argv3("sh", "-c", "echo \"$SALAM_SPAWN_T\" world")
+    println "spawnp", posix_spawnp(pidbuf, "sh" as void*, fa, null, args, environ)
+    println "exit", exit_code(pid[0])
+    posix_spawn_file_actions_destroy(fa)
+    println "file", first_line("cat spawn.txt")
+    println "spawn", posix_spawn(pidbuf, "/bin/sh" as void*, null, null, argv3("sh", "-c", "exit 7"), environ)
+    println "exit", exit_code(pid[0])
+    println "missing", posix_spawnp(pidbuf, "salam-no-such-tool" as void*, null, null, argv3("x", "", ""), environ)
+    println "no path", posix_spawn(pidbuf, "/salam/none" as void*, null, null, argv3("x", "", ""), environ)
+    closer := mem.AllocateZeroed(128 as u64)
+    posix_spawn_file_actions_init(closer)
+    repeat 3 to 19 in cfd:
+        posix_spawn_file_actions_addclose(closer, cfd)
+    end
+    println "closing", posix_spawn(pidbuf, "/salam/none" as void*, closer, null, argv3("x", "", ""), environ)
+    println "closing ok", posix_spawn(pidbuf, "/bin/sh" as void*, closer, null, argv3("sh", "-c", "exit 4"), environ), exit_code(pid[0])
+    posix_spawn_file_actions_destroy(closer)
+    attr := mem.AllocateZeroed(512 as u64)
+    posix_spawnattr_init(attr)
+    posix_spawnattr_setflags(attr, 2 as i16)
+    posix_spawnattr_setpgroup(attr, 0)
+    posix_spawnp(pidbuf, "sh" as void*, null, attr, argv3("sh", "-c", "set -- $(cat /proc/$$/stat); test \"$5\" = \"$$\""), environ)
+    println "own group", exit_code(pid[0])
+    w := popen("cat > popen.txt" as void*, "w" as void*)
+    fputs("written\n" as void*, w)
+    println "write close", pclose(w)
+    println "read", first_line("cat popen.txt")
+    println "exit code", first_line("echo out; exit 3")
+    unsetenv("SALAM_SPAWN_T" as void*)
+    println "unset", first_line("echo ${SALAM_SPAWN_T:-gone}")
+    putenv("SALAM_SPAWN_P=put" as void*)
+    println "putenv", first_line("echo $SALAM_SPAWN_P"), getenv("SALAM_SPAWN_P" as void*) as str
+    mut count := 0
+    ep := environ as i64*
+    until ep[count] != 0:
+        count++
+    end
+    println "environ", count > 0
+end
+
+func terminals():
+    fds := mem.AllocateZeroed(8 as u64)
+    fd := fds as int*
+    name := mem.AllocateZeroed(64 as u64)
+    println "openpty", openpty(fds, (fds as i64 + 4) as void*, name, null, null)
+    nm := name as str
+    println "name", nm.StartsWith("/dev/pts/"), strcmp(ptsname(fd[0]), name) == 0
+    t := mem.AllocateZeroed(128 as u64)
+    println "get", tcgetattr(fd[1], t)
+    cfmakeraw(t)
+    println "speed", cfsetspeed(t, 38400 as u32), cfgetospeed(t)
+    println "set", tcsetattr(fd[1], 0, t)
+    t2 := mem.AllocateZeroed(128 as u64)
+    tcgetattr(fd[1], t2)
+    f := t2 as u32*
+    println "raw", (f[3] & (2 as u32)) == (0 as u32), (f[2] & (0x100F as u32))
+    write(fd[0], "ping\n" as void*, 5 as u64)
+    buf := mem.AllocateZeroed(16 as u64)
+    println "pty read", read(fd[1], buf, 15 as u64)
+    close(fd[0])
+    close(fd[1])
+end
+
+func users():
+    pw := getpwuid(0 as u32)
+    w := pw as i64*
+    ids := pw as u32*
+    home := (w[4] as void*) as str
+    println "pw", (w[0] as void*) as str, home.StartsWith("/"), ids[4], ids[5]
+    pn := getpwnam("root" as void*)
+    ni := pn as u32*
+    println "pwnam", ni[4]
+    println "none", getpwnam("salam-no-such-user" as void*) == null
+    lim := mem.AllocateZeroed(16 as u64)
+    l := lim as i64*
+    println "rlimit", getrlimit(7, lim), l[0] > 0
+    fd := open("trunc.txt" as void*, 0x241, 420)
+    write(fd, "abcdef" as void*, 6 as u64)
+    close(fd)
+    println "truncate", truncate("trunc.txt" as void*, 2 as i64)
+    println "size", first_line("wc -c < trunc.txt")
+end
+
+func main:
+    spawning()
+    terminals()
+    users()
+    _ := os.Args()
+end
+EOS
+build proc.salam --libc=salam -o proc_own
+./proc_own >proc.out
+echo "rc=$?"
+cat proc.out
+
+echo "== file status, locks, locale and dlopen"
+cat >more.salam <<'EOS'
+import mem
+import os
+
+extern:
+    func statx(dirfd: int, path: void*, flags: int, mask: u32, buf: void*): int
+    func flock(fd: int, op: int): int
+    func open(path: void*, flags: int, mode: int): int
+    func write(fd: int, buf: void*, n: u64): i64
+    func close(fd: int): int
+    func sigpending(set: void*): int
+    func sigprocmask(how: int, set: void*, old: void*): int
+    func raise(sig: int): int
+    func setlocale(category: int, locale: void*): void*
+    func dlopen(path: void*, flags: int): void*
+    func dlerror(): void*
+end
+
+func main:
+    fd := open("more.txt" as void*, 0x241, 420)
+    write(fd, "abcdefg" as void*, 7 as u64)
+    println "flock", flock(fd, 2), flock(fd, 8)
+    close(fd)
+    sx := mem.AllocateZeroed(256 as u64)
+    println "statx", statx(-100, "more.txt" as void*, 0, 0x7FF as u32, sx)
+    w := sx as u32*
+    q := sx as i64*
+    println "size", q[5], "mode", w[7] & 0xF000
+    println "missing", statx(-100, "no-such-file" as void*, 0, 0x7FF as u32, sx)
+    set := mem.AllocateZeroed(128 as u64)
+    s := set as i64*
+    s[0] = 1 << 9
+    sigprocmask(0, set, null)
+    raise(10)
+    pend := mem.AllocateZeroed(128 as u64)
+    p := pend as i64*
+    println "pending", sigpending(pend), (p[0] >> 9) & 1
+    println "locale", setlocale(6, "" as void*) as str, setlocale(6, "C" as void*) as str, setlocale(6, "xx_YY" as void*) == null
+    h := dlopen("libm.so.6" as void*, 2)
+    println "dlopen", h == null
+    e := dlerror()
+    println "dlerror", e != null, dlerror() == null
+    _ := os.Args()
+end
+EOS
+build more.salam --libc=salam -o more_own
+./more_own >more.out
+echo "rc=$?"
+cat more.out
+
 echo "== --libc=salam refuses system libraries"
 cat >lib.salam <<'EOS'
 link dynamic "z"

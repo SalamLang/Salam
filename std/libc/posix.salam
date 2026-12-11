@@ -33,7 +33,7 @@ end
 
 func _env_count(): i64:
     mut n := 0 as i64
-    ep := _get(ST_ENVIRON)
+    ep := _envp()
     if ep == 0:
         ret 0
     end
@@ -44,7 +44,7 @@ func _env_count(): i64:
 end
 
 func _env_find(name: u8*, n: i64): i64:
-    ep := _get(ST_ENVIRON)
+    ep := _envp()
     if ep == 0:
         ret -1
     end
@@ -64,7 +64,7 @@ func _env_find(name: u8*, n: i64): i64:
 end
 
 func _env_own(): bool:
-    if _get(ST_ENV_OWNED) != 0:
+    if _get(ST_ENV_OWNED) == _envp() and _envp() != 0:
         ret true
     end
     n := _env_count()
@@ -72,13 +72,13 @@ func _env_own(): bool:
     if fresh == 0:
         ret false
     end
-    ep := _get(ST_ENVIRON)
+    ep := _envp()
     repeat n in i:
         _poke(fresh + i * 8, _peek(ep + i * 8))
     end
     _poke(fresh + n * 8, 0)
-    _set(ST_ENVIRON, fresh)
-    _set(ST_ENV_OWNED, 1)
+    _set_envp(fresh)
+    _set(ST_ENV_OWNED, fresh)
     ret true
 end
 
@@ -221,8 +221,8 @@ export:
             _errno(-fd)
             ret null
         end
-        link := _scr() + SC_PUN + 448
-        lp := link as u8*
+        at_link := _scr() + SC_PUN + 448
+        lp := at_link as u8*
         pre := "/proc/self/fd/" as u8*
         mut n := 0 as i64
         until pre[n] != 0:
@@ -252,7 +252,7 @@ export:
                 ret null
             end
         end
-        r := _sys6(SYS_READLINKAT, AT_FDCWD, link, dst, 4095, 0, 0)
+        r := _sys6(SYS_READLINKAT, AT_FDCWD, at_link, dst, 4095, 0, 0)
         _sys(SYS_CLOSE, fd, 0, 0)
         if _fail(r):
             _errno(-r)
@@ -264,6 +264,39 @@ export:
         dp := dst as u8*
         dp[r] = 0
         ret dst as void*
+    end
+
+    func utimes(path: u8*, tv: void*): int:
+        if tv == null:
+            ret _ret(_sys6(SYS_UTIMENSAT, AT_FDCWD as i64, path as i64, 0, 0, 0, 0)) as int
+        end
+        ts := _scr() + SC_PUN + 400
+        t := tv as i64
+        _poke(ts, _peek(t))
+        _poke(ts + 8, _peek(t + 8) * 1000)
+        _poke(ts + 16, _peek(t + 16))
+        _poke(ts + 24, _peek(t + 24) * 1000)
+        ret _ret(_sys6(SYS_UTIMENSAT, AT_FDCWD as i64, path as i64, ts, 0, 0, 0)) as int
+    end
+
+    func symlink(target: u8*, path: u8*): int:
+        ret _ret(_sys(SYS_SYMLINKAT, target as i64, AT_FDCWD as i64, path as i64)) as int
+    end
+
+    func link(old: u8*, path: u8*): int:
+        ret _ret(_sys6(SYS_LINKAT, AT_FDCWD as i64, old as i64, AT_FDCWD as i64, path as i64, 0, 0)) as int
+    end
+
+    func getppid(): int:
+        ret _sys(SYS_GETPPID, 0, 0, 0) as int
+    end
+
+    func statx(at_dir: int, path: u8*, flags: int, mask: u32, buf: void*): int:
+        ret _ret(_sys6(SYS_STATX, at_dir as i64, path as i64, flags as i64, mask as i64, buf as i64, 0)) as int
+    end
+
+    func flock(fd: int, op: int): int:
+        ret _ret(_sys(SYS_FLOCK, fd as i64, op as i64, 0)) as int
     end
 
     func fsync(fd: int): int:
@@ -435,11 +468,11 @@ export:
     end
 
     func execvp(file: u8*, argv: void*): int:
-        ret _exec_path(file, argv, _get(ST_ENVIRON) as void*)
+        ret _exec_path(file, argv, _envp() as void*)
     end
 
     func execv(path: u8*, argv: void*): int:
-        ret execve(path, argv, _get(ST_ENVIRON) as void*)
+        ret execve(path, argv, _envp() as void*)
     end
 
     func waitpid(pid: int, status: void*, options: int): int:
@@ -476,7 +509,7 @@ export:
         _poke(argv + 24, 0)
         pid := fork()
         if pid == 0:
-            _sys(SYS_EXECVE, ("/bin/sh" as void*) as i64, argv, _get(ST_ENVIRON))
+            _sys(SYS_EXECVE, ("/bin/sh" as void*) as i64, argv, _envp())
             _exit(127)
         end
         _release(argv)
@@ -514,17 +547,60 @@ export:
         ep[n] = 61
         _copy_fwd(e + n + 1, value as i64, vn + 1)
         if at >= 0:
-            _poke(_get(ST_ENVIRON) + at * 8, e)
+            _poke(_envp() + at * 8, e)
             ret 0
         end
         cnt := _env_count()
-        grown := realloc(_get(ST_ENVIRON) as void*, ((cnt + 2) * 8) as u64) as i64
+        grown := realloc(_envp() as void*, ((cnt + 2) * 8) as u64) as i64
         if grown == 0:
             ret -1
         end
         _poke(grown + cnt * 8, e)
         _poke(grown + (cnt + 1) * 8, 0)
-        _set(ST_ENVIRON, grown)
+        _set_envp(grown)
+        _set(ST_ENV_OWNED, grown)
+        ret 0
+    end
+
+    func putenv(entry: u8*): int:
+        mut n := 0 as i64
+        until entry[n] != 0 and entry[n] != 61:
+            n++
+        end
+        if entry[n] == 0:
+            ret unsetenv(entry)
+        end
+        if n == 0:
+            _errno(EINVAL)
+            ret -1
+        end
+        at := _env_find(entry, n)
+        if not _env_own():
+            ret -1
+        end
+        if at >= 0:
+            _poke(_envp() + at * 8, entry as i64)
+            ret 0
+        end
+        cnt := _env_count()
+        grown := realloc(_envp() as void*, ((cnt + 2) * 8) as u64) as i64
+        if grown == 0:
+            ret -1
+        end
+        _poke(grown + cnt * 8, entry as i64)
+        _poke(grown + (cnt + 1) * 8, 0)
+        _set_envp(grown)
+        _set(ST_ENV_OWNED, grown)
+        ret 0
+    end
+
+    func clearenv(): int:
+        owned := _get(ST_ENV_OWNED)
+        if owned != 0 and owned == _envp():
+            _release(owned)
+        end
+        _set(ST_ENV_OWNED, 0)
+        _set_envp(0)
         ret 0
     end
 
@@ -539,7 +615,7 @@ export:
         end
         mut at := _env_find(name, n)
         until at >= 0:
-            ep := _get(ST_ENVIRON)
+            ep := _envp()
             mut i := at
             until _peek(ep + i * 8) != 0:
                 _poke(ep + i * 8, _peek(ep + (i + 1) * 8))

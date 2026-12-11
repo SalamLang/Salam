@@ -492,7 +492,8 @@ func users():
     pw := getpwuid(0 as u32)
     w := pw as i64*
     ids := pw as u32*
-    println "pw", (w[0] as void*) as str, (w[4] as void*) as str, ids[4], ids[5]
+    home := (w[4] as void*) as str
+    println "pw", (w[0] as void*) as str, home.StartsWith("/"), ids[4], ids[5]
     pn := getpwnam("root" as void*)
     ni := pn as u32*
     println "pwnam", ni[4]

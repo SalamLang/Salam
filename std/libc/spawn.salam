@@ -296,6 +296,7 @@ export:
             _sp_check(a, _sys(SYS_SETGID, _sys(SYS_GETGID, 0, 0, 0), 0, 0))
             _sp_check(a, _sys(SYS_SETUID, _sys(SYS_GETUID, 0, 0, 0), 0, 0))
         end
+        _sys(SYS_CLOSE, _peek(a + SP_PIPE) & 0xFFFFFFFF, 0, 0)
         fa := _peek(a + SP_FA)
         if fa != 0:
             _sp_actions(a, fa)
@@ -486,12 +487,29 @@ export:
         theirs := reading ? hi : lo
         fa := _alloc(24)
         argv := _alloc(32)
+        if fa == 0 or argv == 0:
+            if fa != 0:
+                _release(fa)
+            end
+            if argv != 0:
+                _release(argv)
+            end
+            _sys(SYS_CLOSE, mine, 0, 0)
+            _sys(SYS_CLOSE, theirs, 0, 0)
+            _errno(ENOMEM)
+            ret null
+        end
+        posix_spawn_file_actions_init(fa as void*)
+        _poke(argv, ("sh" as void*) as i64)
+        _poke(argv + 8, ("-c" as void*) as i64)
+        _poke(argv + 16, cmd as i64)
+        _poke(argv + 24, 0)
+        _iolock()
+        fp := fdopen(mine as int, reading ? ("r" as u8*) : ("w" as u8*))
         mut rc := ENOMEM
         mut pid := 0 as i64
-        if fa != 0 and argv != 0:
-            posix_spawn_file_actions_init(fa as void*)
-            rc = posix_spawn_file_actions_adddup2(fa as void*, theirs as int, reading ? 1 : 0)
-            _iolock()
+        if fp != null:
+            rc = 0
             mut f := _get(ST_FILES)
             until f != 0 and rc == 0:
                 if _fget(f, F_PID) != 0:
@@ -499,12 +517,10 @@ export:
                 end
                 f = _fget(f, F_NEXT)
             end
-            _iounlock()
             if rc == 0:
-                _poke(argv, ("sh" as void*) as i64)
-                _poke(argv + 8, ("-c" as void*) as i64)
-                _poke(argv + 16, cmd as i64)
-                _poke(argv + 24, 0)
+                rc = posix_spawn_file_actions_adddup2(fa as void*, theirs as int, reading ? 1 : 0)
+            end
+            if rc == 0:
                 pidp := _scr() + SC_PUN + 608
                 _poke(pidp, 0)
                 rc = posix_spawn(
@@ -512,30 +528,26 @@ export:
                 )
                 pid = _peek(pidp) & 0xFFFFFFFF
             end
-            posix_spawn_file_actions_destroy(fa as void*)
         end
-        if fa != 0:
-            _release(fa)
+        if rc == 0:
+            if not keep:
+                _sys(SYS_FCNTL, mine, 2, 0)
+            end
+            _fset(fp as i64, F_PID, pid)
+        else fp != null:
+            fclose(fp)
+        else:
+            _sys(SYS_CLOSE, mine, 0, 0)
         end
-        if argv != 0:
-            _release(argv)
-        end
+        _iounlock()
+        posix_spawn_file_actions_destroy(fa as void*)
+        _release(fa)
+        _release(argv)
         _sys(SYS_CLOSE, theirs, 0, 0)
         if rc != 0:
-            _sys(SYS_CLOSE, mine, 0, 0)
             _errno(rc as i64)
             ret null
         end
-        if not keep:
-            _sys(SYS_FCNTL, mine, 2, 0)
-        end
-        fp := fdopen(mine as int, reading ? ("r" as u8*) : ("w" as u8*))
-        if fp == null:
-            _sys(SYS_CLOSE, mine, 0, 0)
-            _sp_reap(pid)
-            ret null
-        end
-        _fset(fp as i64, F_PID, pid)
         ret fp
     end
 

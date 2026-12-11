@@ -1,0 +1,333 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package libc
+
+const T_PTS := 576
+const TC_SIZE := 60
+const TC_KSIZE := 36
+const TC_ISPEED := 52
+const TC_OSPEED := 56
+const TC_CBAUD := 0x100F
+const TCSETS := 0x5402
+const TCSBRK := 0x5409
+const TCXONC := 0x540A
+const TCFLSH := 0x540B
+const TIOCSCTTY := 0x540E
+const TIOCGPGRP := 0x540F
+const TIOCSPGRP := 0x5410
+const TIOCSWINSZ := 0x5414
+const TIOCGSID := 0x5429
+const TIOCGPTN := 0x80045430
+const TIOCSPTLCK := 0x40045431
+const O_NOCTTY := 0x100
+
+func _tc_code(speed: i64): i64:
+    if (speed >= 0 and speed <= 15) or (speed >= 0x1001 and speed <= 0x100F):
+        ret speed
+    end
+    rates := [
+        50, 75, 110, 134, 150, 200, 300, 600, 1200, 1800, 2400, 4800, 9600, 19200, 38400
+    ]
+    repeat 15 in i:
+        if rates[i] == speed:
+            ret i + 1
+        end
+    end
+    fast := [
+        57600, 115200, 230400, 460800, 500000, 576000, 921600, 1000000, 1152000, 1500000,
+        2000000, 2500000, 3000000, 3500000, 4000000
+    ]
+    repeat 15 in i:
+        if fast[i] == speed:
+            ret 0x1001 + i
+        end
+    end
+    ret -1
+end
+
+func _tc_ioctl(fd: int, req: i64, arg: i64): int:
+    ret _ret(_sys(SYS_IOCTL, fd as i64, req, arg)) as int
+end
+
+func _tc_ptn(fd: int): i64:
+    p := _scr() + SC_TERMIOS + 64
+    _poke(p, 0)
+    r := _sys(SYS_IOCTL, fd as i64, TIOCGPTN, p)
+    if r < 0:
+        _errno(r == -ENOTTY ? EINVAL : -r)
+        ret -1
+    end
+    ret _peek(p) & 0xFFFFFFFF
+end
+
+func _tc_name(n: i64, out: i64, cap: i64): int:
+    mut digits := 1 as i64
+    mut v := n
+    until v >= 10:
+        v /= 10
+        digits++
+    end
+    if 9 + digits + 1 > cap:
+        ret ERANGE
+    end
+    _copy_fwd(out, ("/dev/pts/" as void*) as i64, 9)
+    o := out as u8*
+    mut k := n
+    mut at := 9 + digits - 1
+    until at >= 9:
+        o[at] = (48 + k % 10) as u8
+        k /= 10
+        at--
+    end
+    o[9 + digits] = 0
+    ret 0
+end
+
+export:
+    func tcgetattr(fd: int, t: void*): int:
+        k := _scr() + SC_TERMIOS
+        r := _sys(SYS_IOCTL, fd as i64, TCGETS, k)
+        if r < 0:
+            _errno(-r)
+            ret -1
+        end
+        memset(t, 0, TC_SIZE as u64)
+        _copy_fwd(t as i64, k, TC_KSIZE as i64)
+        w := t as u32*
+        speed := w[2] & (TC_CBAUD as u32)
+        w[TC_ISPEED / 4] = speed
+        w[TC_OSPEED / 4] = speed
+        ret 0
+    end
+
+    func tcsetattr(fd: int, act: int, t: void*): int:
+        if act < 0 or act > 2:
+            _errno(EINVAL)
+            ret -1
+        end
+        k := _scr() + SC_TERMIOS
+        _copy_fwd(k, t as i64, TC_KSIZE as i64)
+        ret _tc_ioctl(fd, (TCSETS + act) as i64, k)
+    end
+
+    func cfmakeraw(t: void*):
+        w := t as u32*
+        w[0] &= ~(0x5EB as u32)
+        w[1] &= ~(1 as u32)
+        w[3] &= ~(0x804B as u32)
+        w[2] &= ~(0x130 as u32)
+        w[2] |= 0x30 as u32
+        b := t as u8*
+        b[23] = 1
+        b[22] = 0
+    end
+
+    func cfgetospeed(t: void*): u32:
+        w := t as u32*
+        ret w[2] & (TC_CBAUD as u32)
+    end
+
+    func cfgetispeed(t: void*): u32:
+        ret cfgetospeed(t)
+    end
+
+    func cfsetospeed(t: void*, speed: u32): int:
+        code := _tc_code(speed as i64)
+        if code < 0:
+            _errno(EINVAL)
+            ret -1
+        end
+        w := t as u32*
+        w[2] = (w[2] & ~(TC_CBAUD as u32)) | (code as u32)
+        w[TC_OSPEED / 4] = code as u32
+        ret 0
+    end
+
+    func cfsetispeed(t: void*, speed: u32): int:
+        code := _tc_code(speed as i64)
+        if code < 0:
+            _errno(EINVAL)
+            ret -1
+        end
+        w := t as u32*
+        if code != 0:
+            w[2] = (w[2] & ~(TC_CBAUD as u32)) | (code as u32)
+        end
+        w[TC_ISPEED / 4] = code as u32
+        ret 0
+    end
+
+    func cfsetspeed(t: void*, speed: u32): int:
+        if cfsetospeed(t, speed) != 0:
+            ret -1
+        end
+        ret cfsetispeed(t, speed)
+    end
+
+    func tcdrain(fd: int): int:
+        ret _tc_ioctl(fd, TCSBRK, 1)
+    end
+
+    func tcflush(fd: int, queue: int): int:
+        ret _tc_ioctl(fd, TCFLSH, queue as i64)
+    end
+
+    func tcflow(fd: int, action: int): int:
+        ret _tc_ioctl(fd, TCXONC, action as i64)
+    end
+
+    func tcsendbreak(fd: int, _duration: int): int:
+        ret _tc_ioctl(fd, TCSBRK, 0)
+    end
+
+    func tcgetpgrp(fd: int): int:
+        p := _scr() + SC_TERMIOS + 64
+        _poke(p, 0)
+        if _tc_ioctl(fd, TIOCGPGRP, p) != 0:
+            ret -1
+        end
+        ret (_peek(p) & 0xFFFFFFFF) as int
+    end
+
+    func tcsetpgrp(fd: int, group: int): int:
+        p := _scr() + SC_TERMIOS + 64
+        _poke(p, group as i64)
+        ret _tc_ioctl(fd, TIOCSPGRP, p)
+    end
+
+    func tcgetsid(fd: int): int:
+        p := _scr() + SC_TERMIOS + 64
+        _poke(p, 0)
+        if _tc_ioctl(fd, TIOCGSID, p) != 0:
+            ret -1
+        end
+        ret (_peek(p) & 0xFFFFFFFF) as int
+    end
+
+    func posix_openpt(flags: int): int:
+        ret _ret(
+            _sys6(SYS_OPENAT, AT_FDCWD, ("/dev/ptmx" as void*) as i64, flags as i64, 0, 0, 0)
+        ) as int
+    end
+
+    func grantpt(fd: int): int:
+        ret _tc_ptn(fd) < 0 ? -1 : 0
+    end
+
+    func unlockpt(fd: int): int:
+        p := _scr() + SC_TERMIOS + 64
+        _poke(p, 0)
+        ret _tc_ioctl(fd, TIOCSPTLCK, p)
+    end
+
+    func ptsname_r(fd: int, buf: u8*, len: u64): int:
+        if buf == null:
+            _errno(EINVAL)
+            ret EINVAL
+        end
+        n := _tc_ptn(fd)
+        if n < 0:
+            ret ENOTTY
+        end
+        rc := _tc_name(n, buf as i64, len as i64)
+        if rc != 0:
+            _errno(rc as i64)
+        end
+        ret rc
+    end
+
+    func ptsname(fd: int): u8*:
+        n := _tc_ptn(fd)
+        if n < 0:
+            ret null
+        end
+        out := __salam_tp() + T_PTS
+        _tc_name(n, out, 32)
+        ret out as u8*
+    end
+
+    func login_tty(fd: int): int:
+        _sys(SYS_SETSID, 0, 0, 0)
+        if _tc_ioctl(fd, TIOCSCTTY, 0) != 0:
+            ret -1
+        end
+        repeat 3 in i:
+            if i != fd:
+                _sys(SYS_DUP3, fd as i64, i as i64, 0)
+            end
+        end
+        if fd > 2:
+            _sys(SYS_CLOSE, fd as i64, 0, 0)
+        end
+        ret 0
+    end
+
+    func openpty(master: void*, slave: void*, name: u8*, modes: void*, size: void*): int:
+        m := posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC)
+        if m < 0:
+            ret -1
+        end
+        path := _scr() + SC_TERMIOS + 80
+        if unlockpt(m) != 0 or ptsname_r(m, path as u8*, 32) != 0:
+            _sys(SYS_CLOSE, m as i64, 0, 0)
+            ret -1
+        end
+        s := _sys6(SYS_OPENAT, AT_FDCWD, path, (O_RDWR | O_NOCTTY) as i64, 0, 0, 0)
+        if s < 0:
+            _sys(SYS_CLOSE, m as i64, 0, 0)
+            _errno(-s)
+            ret -1
+        end
+        _sys(SYS_FCNTL, m as i64, 2, 0)
+        if modes != null:
+            tcsetattr(s as int, 0, modes)
+        end
+        if size != null:
+            _sys(SYS_IOCTL, s, TIOCSWINSZ, size as i64)
+        end
+        if name != null:
+            _copy_fwd(name as i64, path, _cstr_len(path) + 1)
+        end
+        mo := master as i32*
+        so := slave as i32*
+        mo[0] = m
+        so[0] = s as i32
+        ret 0
+    end
+
+    func forkpty(master: void*, name: u8*, modes: void*, size: void*): int:
+        pair := _scr() + SC_TERMIOS + 112
+        if openpty(pair as void*, (pair + 4) as void*, name, modes, size) != 0:
+            ret -1
+        end
+        m := _peek(pair) & 0xFFFFFFFF
+        s := (_peek(pair) >> 32) & 0xFFFFFFFF
+        pid := fork()
+        if pid == 0:
+            _sys(SYS_CLOSE, m, 0, 0)
+            if login_tty(s as int) != 0:
+                _exit(1)
+            end
+            ret 0
+        end
+        _sys(SYS_CLOSE, s, 0, 0)
+        if pid < 0:
+            _sys(SYS_CLOSE, m, 0, 0)
+            ret -1
+        end
+        mo := master as i32*
+        mo[0] = m as i32
+        ret pid
+    end
+end

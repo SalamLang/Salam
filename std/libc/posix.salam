@@ -33,7 +33,7 @@ end
 
 func _env_count(): i64:
     mut n := 0 as i64
-    ep := _get(ST_ENVIRON)
+    ep := _envp()
     if ep == 0:
         ret 0
     end
@@ -44,7 +44,7 @@ func _env_count(): i64:
 end
 
 func _env_find(name: u8*, n: i64): i64:
-    ep := _get(ST_ENVIRON)
+    ep := _envp()
     if ep == 0:
         ret -1
     end
@@ -64,7 +64,7 @@ func _env_find(name: u8*, n: i64): i64:
 end
 
 func _env_own(): bool:
-    if _get(ST_ENV_OWNED) != 0:
+    if _get(ST_ENV_OWNED) == _envp() and _envp() != 0:
         ret true
     end
     n := _env_count()
@@ -72,13 +72,13 @@ func _env_own(): bool:
     if fresh == 0:
         ret false
     end
-    ep := _get(ST_ENVIRON)
+    ep := _envp()
     repeat n in i:
         _poke(fresh + i * 8, _peek(ep + i * 8))
     end
     _poke(fresh + n * 8, 0)
-    _set(ST_ENVIRON, fresh)
-    _set(ST_ENV_OWNED, 1)
+    _set_envp(fresh)
+    _set(ST_ENV_OWNED, fresh)
     ret true
 end
 
@@ -460,11 +460,11 @@ export:
     end
 
     func execvp(file: u8*, argv: void*): int:
-        ret _exec_path(file, argv, _get(ST_ENVIRON) as void*)
+        ret _exec_path(file, argv, _envp() as void*)
     end
 
     func execv(path: u8*, argv: void*): int:
-        ret execve(path, argv, _get(ST_ENVIRON) as void*)
+        ret execve(path, argv, _envp() as void*)
     end
 
     func waitpid(pid: int, status: void*, options: int): int:
@@ -501,7 +501,7 @@ export:
         _poke(argv + 24, 0)
         pid := fork()
         if pid == 0:
-            _sys(SYS_EXECVE, ("/bin/sh" as void*) as i64, argv, _get(ST_ENVIRON))
+            _sys(SYS_EXECVE, ("/bin/sh" as void*) as i64, argv, _envp())
             _exit(127)
         end
         _release(argv)
@@ -539,17 +539,60 @@ export:
         ep[n] = 61
         _copy_fwd(e + n + 1, value as i64, vn + 1)
         if at >= 0:
-            _poke(_get(ST_ENVIRON) + at * 8, e)
+            _poke(_envp() + at * 8, e)
             ret 0
         end
         cnt := _env_count()
-        grown := realloc(_get(ST_ENVIRON) as void*, ((cnt + 2) * 8) as u64) as i64
+        grown := realloc(_envp() as void*, ((cnt + 2) * 8) as u64) as i64
         if grown == 0:
             ret -1
         end
         _poke(grown + cnt * 8, e)
         _poke(grown + (cnt + 1) * 8, 0)
-        _set(ST_ENVIRON, grown)
+        _set_envp(grown)
+        _set(ST_ENV_OWNED, grown)
+        ret 0
+    end
+
+    func putenv(entry: u8*): int:
+        mut n := 0 as i64
+        until entry[n] != 0 and entry[n] != 61:
+            n++
+        end
+        if entry[n] == 0:
+            ret unsetenv(entry)
+        end
+        if n == 0:
+            _errno(EINVAL)
+            ret -1
+        end
+        at := _env_find(entry, n)
+        if not _env_own():
+            ret -1
+        end
+        if at >= 0:
+            _poke(_envp() + at * 8, entry as i64)
+            ret 0
+        end
+        cnt := _env_count()
+        grown := realloc(_envp() as void*, ((cnt + 2) * 8) as u64) as i64
+        if grown == 0:
+            ret -1
+        end
+        _poke(grown + cnt * 8, entry as i64)
+        _poke(grown + (cnt + 1) * 8, 0)
+        _set_envp(grown)
+        _set(ST_ENV_OWNED, grown)
+        ret 0
+    end
+
+    func clearenv(): int:
+        owned := _get(ST_ENV_OWNED)
+        if owned != 0 and owned == _envp():
+            _release(owned)
+        end
+        _set(ST_ENV_OWNED, 0)
+        _set_envp(0)
         ret 0
     end
 
@@ -564,7 +607,7 @@ export:
         end
         mut at := _env_find(name, n)
         until at >= 0:
-            ep := _get(ST_ENVIRON)
+            ep := _envp()
             mut i := at
             until _peek(ep + i * 8) != 0:
                 _poke(ep + i * 8, _peek(ep + (i + 1) * 8))

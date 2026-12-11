@@ -1,0 +1,560 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package libc
+
+const SP_CLOSE := 1
+const SP_DUP2 := 2
+const SP_OPEN := 3
+const SP_CHDIR := 4
+const SP_FCHDIR := 5
+const SP_REC := 40
+const SP_RESETIDS := 1
+const SP_SETPGROUP := 2
+const SP_SETSIGDEF := 4
+const SP_SETSIGMASK := 8
+const SP_SETSCHEDPARAM := 16
+const SP_SETSCHEDULER := 32
+const SP_SETSID := 128
+const SP_ATTR_DEF := 8
+const SP_ATTR_MASK := 136
+const SP_ATTR_SIZE := 336
+const SP_SIGSET := 128
+const SP_PATH := 0
+const SP_ARGV := 8
+const SP_ENVP := 16
+const SP_FA := 24
+const SP_ATTR := 32
+const SP_SEARCH := 40
+const SP_ERR := 48
+const SP_OLDMASK := 56
+const SP_PATHENV := 64
+const SP_ALLMASK := 72
+const SP_KNEW := 80
+const SP_KOLD := 112
+const SP_PIPE := 144
+const SP_PFD := 152
+const SP_BUF := 160
+const SP_BUFLEN := 4352
+const SP_MAPLEN := 73728
+const SP_CLONE := 0x4111
+const SP_NAME_MAX := 255
+const SP_PATH_MAX := 4096
+const F_DUPFD_CLOEXEC := 1030
+const ECHILD := 10
+const ENAMETOOLONG := 36
+
+func _sp_add(fa: void*, kind: i64, fd: i64, x: i64, y: i64, path: u8*): int:
+    f := fa as i64
+    n := _peek(f)
+    mut cap := _peek(f + 16)
+    if n == cap:
+        cap = cap == 0 ? 4 : cap * 2
+        grown := realloc(_peek(f + 8) as void*, (cap * SP_REC) as u64) as i64
+        if grown == 0:
+            ret ENOMEM
+        end
+        _poke(f + 8, grown)
+        _poke(f + 16, cap)
+    end
+    mut copy := 0 as i64
+    if path != null:
+        copy = strdup(path) as i64
+        if copy == 0:
+            ret ENOMEM
+        end
+    end
+    r := _peek(f + 8) + n * SP_REC
+    _poke(r, kind)
+    _poke(r + 8, fd)
+    _poke(r + 16, x)
+    _poke(r + 24, y)
+    _poke(r + 32, copy)
+    _poke(f, n + 1)
+    ret 0
+end
+
+func _sp_die(a: i64, r: i64):
+    _poke(a + SP_ERR, -r)
+    _sys(SYS_WRITE, _peek(a + SP_PFD), a + SP_ERR, 4)
+    until true:
+        _sys(SYS_EXIT_GROUP, 127, 0, 0)
+    end
+end
+
+func _sp_check(a: i64, r: i64):
+    if r < 0 and r > -4096:
+        _sp_die(a, r)
+    end
+end
+
+func _sp_signals(a: i64, attr: i64, flags: i64):
+    mut sig := 1 as i64
+    until sig <= 64:
+        mut dfl := false
+        if (flags & SP_SETSIGDEF) != 0 and ((_peek(attr + SP_ATTR_DEF) >> (sig - 1)) & 1) != 0:
+            dfl = true
+        else sig != 9 and sig != 19:
+            _poke(a + SP_KOLD, 0)
+            r := _sys6(SYS_RT_SIGACTION, sig, 0, a + SP_KOLD, 8, 0, 0)
+            h := _peek(a + SP_KOLD)
+            dfl = r == 0 and h != 0 and h != 1
+        end
+        if dfl:
+            _sys6(SYS_RT_SIGACTION, sig, a + SP_KNEW, 0, 8, 0, 0)
+        end
+        sig++
+    end
+end
+
+func _sp_actions(a: i64, fa: i64):
+    n := _peek(fa)
+    list := _peek(fa + 8)
+    mut i := 0 as i64
+    until i < n:
+        r := list + i * SP_REC
+        kind := _peek(r)
+        fd := _peek(r + 8)
+        x := _peek(r + 16)
+        path := _peek(r + 32)
+        mut target := fd
+        if kind == SP_DUP2:
+            target = x
+            if fd == _peek(a + SP_PFD):
+                _sp_die(a, -EBADF)
+            end
+        end
+        if (kind == SP_CLOSE or kind == SP_DUP2 or kind == SP_OPEN) and target == _peek(a + SP_PFD):
+            moved := _sys(SYS_FCNTL, target, F_DUPFD_CLOEXEC, 0)
+            _sp_check(a, moved)
+            _sys(SYS_CLOSE, target, 0, 0)
+            _poke(a + SP_PFD, moved)
+        end
+        if kind == SP_CLOSE:
+            _sys(SYS_CLOSE, fd, 0, 0)
+        else kind == SP_DUP2:
+            if fd == x:
+                fl := _sys(SYS_FCNTL, fd, 1, 0)
+                _sp_check(a, fl)
+                _sp_check(a, _sys(SYS_FCNTL, fd, 2, fl & ~1))
+            else:
+                _sp_check(a, _sys(SYS_DUP3, fd, x, 0))
+            end
+        else kind == SP_OPEN:
+            _sys(SYS_CLOSE, fd, 0, 0)
+            o := _sys6(SYS_OPENAT, AT_FDCWD, path, x, _peek(r + 24), 0, 0)
+            _sp_check(a, o)
+            if o != fd:
+                _sp_check(a, _sys(SYS_DUP3, o, fd, 0))
+                _sys(SYS_CLOSE, o, 0, 0)
+            end
+        else kind == SP_CHDIR:
+            _sp_check(a, _sys(SYS_CHDIR, path, 0, 0))
+        else kind == SP_FCHDIR:
+            _sp_check(a, _sys(SYS_FCHDIR, fd, 0, 0))
+        end
+        i++
+    end
+end
+
+func _sp_search(a: i64, file: u8*, argv: i64, envp: i64):
+    mut fl := 0 as i64
+    until file[fl] != 0:
+        fl++
+    end
+    if fl > SP_NAME_MAX:
+        _sp_die(a, -ENAMETOOLONG)
+    end
+    path := _peek(a + SP_PATHENV) as u8*
+    bp := (a + SP_BUF) as u8*
+    mut seen_eacces := false
+    mut i := 0 as i64
+    until true:
+        mut j := 0 as i64
+        mut start := i
+        until path[i] != 0 and path[i] != 58:
+            i++
+        end
+        seg := i - start
+        if seg < SP_PATH_MAX:
+            until start < i:
+                bp[j] = path[start]
+                j++
+                start++
+            end
+            if j > 0:
+                bp[j] = 47
+                j++
+            end
+            _copy_fwd(a + SP_BUF + j, file as i64, fl + 1)
+            r := _sys(SYS_EXECVE, a + SP_BUF, argv, envp)
+            if r == -EACCES:
+                seen_eacces = true
+            else r != -ENOENT and r != -ENOTDIR:
+                _sp_die(a, r)
+            end
+        end
+        if path[i] == 0:
+            break
+        end
+        i++
+    end
+    _sp_die(a, seen_eacces ? -EACCES : -ENOENT)
+end
+
+func _sp_reap(pid: i64):
+    mut w := _sys6(SYS_WAIT4, pid, 0, 0, 0, 0, 0)
+    until w == -EINTR:
+        w = _sys6(SYS_WAIT4, pid, 0, 0, 0, 0, 0)
+    end
+end
+
+func _sp_spawn(pid: void*, path: u8*, fa: void*, attr: void*, argv: void*, envp: void*, search: bool): int:
+    m := _map(SP_MAPLEN as i64)
+    if m == 0:
+        ret ENOMEM
+    end
+    _poke(m + SP_PATH, path as i64)
+    _poke(m + SP_ARGV, argv as i64)
+    _poke(m + SP_ENVP, envp as i64)
+    _poke(m + SP_FA, fa as i64)
+    _poke(m + SP_ATTR, attr as i64)
+    _poke(m + SP_SEARCH, search ? 1 : 0)
+    if search:
+        pe := getenv("PATH" as u8*)
+        _poke(m + SP_PATHENV, pe == null ? (("/usr/local/bin:/bin:/usr/bin" as void*) as i64) : pe as i64)
+    end
+    pr := _sys(SYS_PIPE2, m + SP_PIPE, O_CLOEXEC as i64, 0)
+    if _fail(pr):
+        _sys(SYS_MUNMAP, m, SP_MAPLEN as i64, 0)
+        ret -pr as int
+    end
+    rd := _peek(m + SP_PIPE) & 0xFFFFFFFF
+    wr := (_peek(m + SP_PIPE) >> 32) & 0xFFFFFFFF
+    _poke(m + SP_PFD, wr)
+    _poke(m + SP_ALLMASK, -1)
+    _sys6(SYS_RT_SIGPROCMASK, 0, m + SP_ALLMASK, m + SP_OLDMASK, 8, 0, 0)
+    sp := m + SP_MAPLEN - 16
+    _poke(sp, (&__salam_spawn_child) as i64)
+    _poke(sp + 8, m)
+    r := __salam_clone(SP_CLONE, sp, 0, 0, 0)
+    _sys6(SYS_RT_SIGPROCMASK, 2, m + SP_OLDMASK, 0, 8, 0, 0)
+    _sys(SYS_CLOSE, wr, 0, 0)
+    mut rc := 0 as i64
+    if _fail(r):
+        rc = -r
+    else:
+        _poke(m + SP_ERR, 0)
+        mut got := _sys(SYS_READ, rd, m + SP_ERR, 4)
+        until got == -EINTR:
+            got = _sys(SYS_READ, rd, m + SP_ERR, 4)
+        end
+        if got == 4:
+            rc = _peek(m + SP_ERR) & 0xFFFFFFFF
+            _sp_reap(r)
+        else pid != null:
+            out := pid as i32*
+            out[0] = r as i32
+        end
+    end
+    _sys(SYS_CLOSE, rd, 0, 0)
+    _sys(SYS_MUNMAP, m, SP_MAPLEN as i64, 0)
+    ret rc as int
+end
+
+export:
+    func __salam_spawn_child(a: i64):
+        attr := _peek(a + SP_ATTR)
+        mut flags := 0 as i64
+        if attr != 0:
+            flags = _peek(attr) & 0xFFFF
+        end
+        _sp_signals(a, attr, flags)
+        if (flags & SP_SETSCHEDULER) != 0:
+            pol := (_peek(attr + 264) >> 32) & 0xFFFFFFFF
+            _sp_check(a, _sys(SYS_SCHED_SETSCHEDULER, 0, pol, attr + 264))
+        else (flags & SP_SETSCHEDPARAM) != 0:
+            _sp_check(a, _sys(SYS_SCHED_SETPARAM, 0, attr + 264, 0))
+        end
+        if (flags & SP_SETSID) != 0:
+            _sp_check(a, _sys(SYS_SETSID, 0, 0, 0))
+        end
+        if (flags & SP_SETPGROUP) != 0:
+            _sp_check(a, _sys(SYS_SETPGID, 0, (_peek(attr) >> 32) & 0xFFFFFFFF, 0))
+        end
+        if (flags & SP_RESETIDS) != 0:
+            _sp_check(a, _sys(SYS_SETGID, _sys(SYS_GETGID, 0, 0, 0), 0, 0))
+            _sp_check(a, _sys(SYS_SETUID, _sys(SYS_GETUID, 0, 0, 0), 0, 0))
+        end
+        fa := _peek(a + SP_FA)
+        if fa != 0:
+            _sp_actions(a, fa)
+        end
+        mut mask := a + SP_OLDMASK
+        if (flags & SP_SETSIGMASK) != 0:
+            mask = attr + SP_ATTR_MASK
+        end
+        _sys6(SYS_RT_SIGPROCMASK, 2, mask, 0, 8, 0, 0)
+        file := _peek(a + SP_PATH) as u8*
+        argv := _peek(a + SP_ARGV)
+        envp := _peek(a + SP_ENVP)
+        if _peek(a + SP_SEARCH) != 0 and file[0] != 0 and strchr(file, 47) == null:
+            _sp_search(a, file, argv, envp)
+        end
+        _sp_die(a, _sys(SYS_EXECVE, file as i64, argv, envp))
+    end
+
+    func posix_spawn(pid: void*, path: u8*, fa: void*, attr: void*, argv: void*, envp: void*): int:
+        ret _sp_spawn(pid, path, fa, attr, argv, envp, false)
+    end
+
+    func posix_spawnp(pid: void*, file: u8*, fa: void*, attr: void*, argv: void*, envp: void*): int:
+        ret _sp_spawn(pid, file, fa, attr, argv, envp, true)
+    end
+
+    func posix_spawn_file_actions_init(fa: void*): int:
+        memset(fa, 0, 24)
+        ret 0
+    end
+
+    func posix_spawn_file_actions_destroy(fa: void*): int:
+        f := fa as i64
+        list := _peek(f + 8)
+        mut i := 0 as i64
+        until i < _peek(f):
+            p := _peek(list + i * SP_REC + 32)
+            if p != 0:
+                _release(p)
+            end
+            i++
+        end
+        if list != 0:
+            _release(list)
+        end
+        memset(fa, 0, 24)
+        ret 0
+    end
+
+    func posix_spawn_file_actions_addclose(fa: void*, fd: int): int:
+        if fd < 0:
+            ret EBADF
+        end
+        ret _sp_add(fa, SP_CLOSE, fd as i64, 0, 0, null)
+    end
+
+    func posix_spawn_file_actions_adddup2(fa: void*, fd: int, newfd: int): int:
+        if fd < 0 or newfd < 0:
+            ret EBADF
+        end
+        ret _sp_add(fa, SP_DUP2, fd as i64, newfd as i64, 0, null)
+    end
+
+    func posix_spawn_file_actions_addopen(fa: void*, fd: int, path: u8*, oflag: int, mode: int): int:
+        if fd < 0:
+            ret EBADF
+        end
+        ret _sp_add(fa, SP_OPEN, fd as i64, oflag as i64, mode as i64, path)
+    end
+
+    func posix_spawn_file_actions_addchdir_np(fa: void*, path: u8*): int:
+        ret _sp_add(fa, SP_CHDIR, 0, 0, 0, path)
+    end
+
+    func posix_spawn_file_actions_addfchdir_np(fa: void*, fd: int): int:
+        if fd < 0:
+            ret EBADF
+        end
+        ret _sp_add(fa, SP_FCHDIR, fd as i64, 0, 0, null)
+    end
+
+    func posix_spawnattr_init(attr: void*): int:
+        memset(attr, 0, SP_ATTR_SIZE as u64)
+        ret 0
+    end
+
+    func posix_spawnattr_destroy(_attr: void*): int:
+        ret 0
+    end
+
+    func posix_spawnattr_setflags(attr: void*, flags: int): int:
+        if (flags & ~255) != 0:
+            ret EINVAL
+        end
+        p := attr as u16*
+        p[0] = flags as u16
+        ret 0
+    end
+
+    func posix_spawnattr_getflags(attr: void*, out: void*): int:
+        p := attr as u16*
+        o := out as u16*
+        o[0] = p[0]
+        ret 0
+    end
+
+    func posix_spawnattr_setpgroup(attr: void*, group: int): int:
+        p := attr as i32*
+        p[1] = group
+        ret 0
+    end
+
+    func posix_spawnattr_getpgroup(attr: void*, out: void*): int:
+        p := attr as i32*
+        o := out as i32*
+        o[0] = p[1]
+        ret 0
+    end
+
+    func posix_spawnattr_setsigdefault(attr: void*, set: void*): int:
+        memcpy(((attr as i64) + SP_ATTR_DEF) as void*, set, SP_SIGSET as u64)
+        ret 0
+    end
+
+    func posix_spawnattr_getsigdefault(attr: void*, out: void*): int:
+        memcpy(out, ((attr as i64) + SP_ATTR_DEF) as void*, SP_SIGSET as u64)
+        ret 0
+    end
+
+    func posix_spawnattr_setsigmask(attr: void*, set: void*): int:
+        memcpy(((attr as i64) + SP_ATTR_MASK) as void*, set, SP_SIGSET as u64)
+        ret 0
+    end
+
+    func posix_spawnattr_getsigmask(attr: void*, out: void*): int:
+        memcpy(out, ((attr as i64) + SP_ATTR_MASK) as void*, SP_SIGSET as u64)
+        ret 0
+    end
+
+    func posix_spawnattr_setschedparam(attr: void*, param: void*): int:
+        p := attr as i32*
+        q := param as i32*
+        p[66] = q[0]
+        ret 0
+    end
+
+    func posix_spawnattr_getschedparam(attr: void*, out: void*): int:
+        p := attr as i32*
+        o := out as i32*
+        o[0] = p[66]
+        ret 0
+    end
+
+    func posix_spawnattr_setschedpolicy(attr: void*, policy: int): int:
+        p := attr as i32*
+        p[67] = policy
+        ret 0
+    end
+
+    func posix_spawnattr_getschedpolicy(attr: void*, out: void*): int:
+        p := attr as i32*
+        o := out as i32*
+        o[0] = p[67]
+        ret 0
+    end
+
+    func popen(cmd: u8*, mode: u8*): void*:
+        reading := mode[0] == 114
+        if not reading and mode[0] != 119:
+            _errno(EINVAL)
+            ret null
+        end
+        mut keep := false
+        mut k := 1
+        until mode[k] != 0:
+            if mode[k] == 101:
+                keep = true
+            end
+            k++
+        end
+        fds := _scr() + SC_PUN + 600
+        if pipe2(fds as void*, O_CLOEXEC) != 0:
+            ret null
+        end
+        lo := _peek(fds) & 0xFFFFFFFF
+        hi := (_peek(fds) >> 32) & 0xFFFFFFFF
+        mine := reading ? lo : hi
+        theirs := reading ? hi : lo
+        fa := _alloc(24)
+        argv := _alloc(32)
+        mut rc := ENOMEM
+        mut pid := 0 as i64
+        if fa != 0 and argv != 0:
+            posix_spawn_file_actions_init(fa as void*)
+            rc = posix_spawn_file_actions_adddup2(fa as void*, theirs as int, reading ? 1 : 0)
+            _iolock()
+            mut f := _get(ST_FILES)
+            until f != 0 and rc == 0:
+                if _fget(f, F_PID) != 0:
+                    rc = posix_spawn_file_actions_addclose(fa as void*, _fget(f, F_FD) as int)
+                end
+                f = _fget(f, F_NEXT)
+            end
+            _iounlock()
+            if rc == 0:
+                _poke(argv, ("sh" as void*) as i64)
+                _poke(argv + 8, ("-c" as void*) as i64)
+                _poke(argv + 16, cmd as i64)
+                _poke(argv + 24, 0)
+                pidp := _scr() + SC_PUN + 608
+                _poke(pidp, 0)
+                rc = posix_spawn(
+                    pidp as void*, "/bin/sh" as u8*, fa as void*, null, argv as void*, environ
+                )
+                pid = _peek(pidp) & 0xFFFFFFFF
+            end
+            posix_spawn_file_actions_destroy(fa as void*)
+        end
+        if fa != 0:
+            _release(fa)
+        end
+        if argv != 0:
+            _release(argv)
+        end
+        _sys(SYS_CLOSE, theirs, 0, 0)
+        if rc != 0:
+            _sys(SYS_CLOSE, mine, 0, 0)
+            _errno(rc as i64)
+            ret null
+        end
+        if not keep:
+            _sys(SYS_FCNTL, mine, 2, 0)
+        end
+        fp := fdopen(mine as int, reading ? ("r" as u8*) : ("w" as u8*))
+        if fp == null:
+            _sys(SYS_CLOSE, mine, 0, 0)
+            _sp_reap(pid)
+            ret null
+        end
+        _fset(fp as i64, F_PID, pid)
+        ret fp
+    end
+
+    func pclose(fp: void*): int:
+        if fp == null:
+            _errno(ECHILD)
+            ret -1
+        end
+        pid := _fget(fp as i64, F_PID)
+        if pid == 0:
+            _errno(ECHILD)
+            ret -1
+        end
+        fclose(fp)
+        st := _scr() + SC_PUN + 600
+        _poke(st, 0)
+        if waitpid(pid as int, st as void*, 0) < 0:
+            ret -1
+        end
+        ret (_peek(st) & 0xFFFFFFFF) as int
+    end
+end

@@ -340,6 +340,185 @@ rc=$?
 cmp -s net.out net_opt.out || echo "the -O2 build prints something else"
 echo "rc=$rc"
 
+echo "== processes, terminals and users"
+cat >proc.salam <<'EOS'
+import mem
+import os
+
+extern:
+    mut environ: void*
+    func posix_spawnp(pid: void*, file: void*, fa: void*, attr: void*, argv: void*, envp: void*): int
+    func posix_spawn(pid: void*, path: void*, fa: void*, attr: void*, argv: void*, envp: void*): int
+    func posix_spawn_file_actions_init(fa: void*): int
+    func posix_spawn_file_actions_addopen(fa: void*, fd: int, path: void*, flags: int, mode: int): int
+    func posix_spawn_file_actions_destroy(fa: void*): int
+    func posix_spawn_file_actions_addclose(fa: void*, fd: int): int
+    func posix_spawnattr_init(attr: void*): int
+    func posix_spawnattr_setflags(attr: void*, flags: i16): int
+    func posix_spawnattr_setpgroup(attr: void*, group: int): int
+    func waitpid(pid: int, status: void*, options: int): int
+    func popen(cmd: void*, mode: void*): void*
+    func pclose(fp: void*): int
+    func fgets(buf: void*, n: int, fp: void*): void*
+    func fputs(s: void*, fp: void*): int
+    func setenv(name: void*, value: void*, overwrite: int): int
+    func unsetenv(name: void*): int
+    func putenv(entry: void*): int
+    func getenv(name: void*): void*
+    func openpty(m: void*, s: void*, name: void*, t: void*, w: void*): int
+    func ptsname(fd: int): void*
+    func tcgetattr(fd: int, t: void*): int
+    func tcsetattr(fd: int, act: int, t: void*): int
+    func cfmakeraw(t: void*)
+    func cfsetspeed(t: void*, speed: u32): int
+    func cfgetospeed(t: void*): u32
+    func write(fd: int, buf: void*, n: u64): i64
+    func read(fd: int, buf: void*, n: u64): i64
+    func close(fd: int): int
+    func open(path: void*, flags: int, mode: int): int
+    func getpwuid(uid: u32): void*
+    func getpwnam(name: void*): void*
+    func getrlimit(res: int, out: void*): int
+    func truncate(path: void*, len: i64): int
+    func strcmp(a: void*, b: void*): int
+end
+
+func argv3(a: str, b: str, c: str): void*:
+    v := mem.AllocateZeroed(32 as u64)
+    w := v as i64*
+    w[0] = (a as void*) as i64
+    w[1] = (b as void*) as i64
+    w[2] = (c as void*) as i64
+    ret v
+end
+
+func exit_code(pid: int): int:
+    st := mem.AllocateZeroed(8 as u64)
+    waitpid(pid, st, 0)
+    s := st as int*
+    ret (s[0] >> 8) & 255
+end
+
+func first_line(cmd: str): str:
+    fp := popen(cmd as void*, "r" as void*)
+    buf := mem.AllocateZeroed(128 as u64)
+    fgets(buf, 127, fp)
+    rest := mem.AllocateZeroed(128 as u64)
+    mut more := fgets(rest, 127, fp)
+    until more != null:
+        more = fgets(rest, 127, fp)
+    end
+    rc := pclose(fp)
+    b := buf as u8*
+    mut n := 0
+    until b[n] != 0 and b[n] != 10:
+        n++
+    end
+    b[n] = 0
+    ret (buf as str) + " (" + ((rc >> 8) & 255) + ")"
+end
+
+func spawning():
+    setenv("SALAM_SPAWN_T" as void*, "hello" as void*, 1)
+    pidbuf := mem.AllocateZeroed(8 as u64)
+    pid := pidbuf as int*
+    fa := mem.AllocateZeroed(128 as u64)
+    posix_spawn_file_actions_init(fa)
+    posix_spawn_file_actions_addopen(fa, 1, "spawn.txt" as void*, 0x241, 420)
+    args := argv3("sh", "-c", "echo \"$SALAM_SPAWN_T\" world")
+    println "spawnp", posix_spawnp(pidbuf, "sh" as void*, fa, null, args, environ)
+    println "exit", exit_code(pid[0])
+    posix_spawn_file_actions_destroy(fa)
+    println "file", first_line("cat spawn.txt")
+    println "spawn", posix_spawn(pidbuf, "/bin/sh" as void*, null, null, argv3("sh", "-c", "exit 7"), environ)
+    println "exit", exit_code(pid[0])
+    println "missing", posix_spawnp(pidbuf, "salam-no-such-tool" as void*, null, null, argv3("x", "", ""), environ)
+    println "no path", posix_spawn(pidbuf, "/salam/none" as void*, null, null, argv3("x", "", ""), environ)
+    closer := mem.AllocateZeroed(128 as u64)
+    posix_spawn_file_actions_init(closer)
+    repeat 3 to 19 in cfd:
+        posix_spawn_file_actions_addclose(closer, cfd)
+    end
+    println "closing", posix_spawn(pidbuf, "/salam/none" as void*, closer, null, argv3("x", "", ""), environ)
+    println "closing ok", posix_spawn(pidbuf, "/bin/sh" as void*, closer, null, argv3("sh", "-c", "exit 4"), environ), exit_code(pid[0])
+    posix_spawn_file_actions_destroy(closer)
+    attr := mem.AllocateZeroed(512 as u64)
+    posix_spawnattr_init(attr)
+    posix_spawnattr_setflags(attr, 2 as i16)
+    posix_spawnattr_setpgroup(attr, 0)
+    posix_spawnp(pidbuf, "sh" as void*, null, attr, argv3("sh", "-c", "set -- $(cat /proc/$$/stat); test \"$5\" = \"$$\""), environ)
+    println "own group", exit_code(pid[0])
+    w := popen("cat > popen.txt" as void*, "w" as void*)
+    fputs("written\n" as void*, w)
+    println "write close", pclose(w)
+    println "read", first_line("cat popen.txt")
+    println "exit code", first_line("echo out; exit 3")
+    unsetenv("SALAM_SPAWN_T" as void*)
+    println "unset", first_line("echo ${SALAM_SPAWN_T:-gone}")
+    putenv("SALAM_SPAWN_P=put" as void*)
+    println "putenv", first_line("echo $SALAM_SPAWN_P"), getenv("SALAM_SPAWN_P" as void*) as str
+    mut count := 0
+    ep := environ as i64*
+    until ep[count] != 0:
+        count++
+    end
+    println "environ", count > 0
+end
+
+func terminals():
+    fds := mem.AllocateZeroed(8 as u64)
+    fd := fds as int*
+    name := mem.AllocateZeroed(64 as u64)
+    println "openpty", openpty(fds, (fds as i64 + 4) as void*, name, null, null)
+    nm := name as str
+    println "name", nm.StartsWith("/dev/pts/"), strcmp(ptsname(fd[0]), name) == 0
+    t := mem.AllocateZeroed(128 as u64)
+    println "get", tcgetattr(fd[1], t)
+    cfmakeraw(t)
+    println "speed", cfsetspeed(t, 38400 as u32), cfgetospeed(t)
+    println "set", tcsetattr(fd[1], 0, t)
+    t2 := mem.AllocateZeroed(128 as u64)
+    tcgetattr(fd[1], t2)
+    f := t2 as u32*
+    println "raw", (f[3] & (2 as u32)) == (0 as u32), (f[2] & (0x100F as u32))
+    write(fd[0], "ping\n" as void*, 5 as u64)
+    buf := mem.AllocateZeroed(16 as u64)
+    println "pty read", read(fd[1], buf, 15 as u64)
+    close(fd[0])
+    close(fd[1])
+end
+
+func users():
+    pw := getpwuid(0 as u32)
+    w := pw as i64*
+    ids := pw as u32*
+    println "pw", (w[0] as void*) as str, (w[4] as void*) as str, ids[4], ids[5]
+    pn := getpwnam("root" as void*)
+    ni := pn as u32*
+    println "pwnam", ni[4]
+    println "none", getpwnam("salam-no-such-user" as void*) == null
+    lim := mem.AllocateZeroed(16 as u64)
+    l := lim as i64*
+    println "rlimit", getrlimit(7, lim), l[0] > 0
+    fd := open("trunc.txt" as void*, 0x241, 420)
+    write(fd, "abcdef" as void*, 6 as u64)
+    close(fd)
+    println "truncate", truncate("trunc.txt" as void*, 2 as i64)
+    println "size", first_line("wc -c < trunc.txt")
+end
+
+func main:
+    spawning()
+    terminals()
+    users()
+    _ := os.Args()
+end
+EOS
+build proc.salam --libc=salam -o proc_own
+./proc_own >proc.out
+echo "rc=$?"
+cat proc.out
+
 echo "== --libc=salam refuses system libraries"
 cat >lib.salam <<'EOS'
 link dynamic "z"

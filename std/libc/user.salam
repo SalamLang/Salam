@@ -1,0 +1,211 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package libc
+
+const T_PW := 4608
+const T_PWBUF := 4672
+const PW_BUFLEN := 1024
+const PW_CHUNK := 65536
+
+func _pw_load(len &: i64): i64:
+    fd := _sys6(SYS_OPENAT, AT_FDCWD, ("/etc/passwd" as void*) as i64, O_CLOEXEC as i64, 0, 0, 0)
+    if _fail(fd):
+        ret 0
+    end
+    mut cap := PW_CHUNK as i64
+    mut buf := _alloc(cap)
+    mut n := 0 as i64
+    until buf != 0:
+        if n == cap - 1:
+            grown := realloc(buf as void*, (cap * 2) as u64) as i64
+            if grown == 0:
+                _release(buf)
+                buf = 0
+                break
+            end
+            buf = grown
+            cap *= 2
+        end
+        r := _sys(SYS_READ, fd, buf + n, cap - 1 - n)
+        if r == -EINTR:
+            continue
+        end
+        if r <= 0:
+            break
+        end
+        n += r
+    end
+    _sys(SYS_CLOSE, fd, 0, 0)
+    if buf != 0:
+        bp := buf as u8*
+        bp[n] = 0
+    end
+    len = n
+    ret buf
+end
+
+func _pw_find(name: u8*, uid: i64, pwd: i64, out: i64, cap: i64): int:
+    mut n := 0 as i64
+    data := _pw_load(n)
+    if data == 0:
+        ret -1
+    end
+    d := data as u8*
+    mut rc := -1
+    mut i := 0 as i64
+    until i < n and rc < 0:
+        mut cols := [0 as i64, 0 as i64, 0 as i64, 0 as i64, 0 as i64, 0 as i64, 0 as i64]
+        mut nc := 1
+        cols[0] = i
+        mut e := i
+        until e < n and d[e] != 10:
+            if d[e] == 58 and nc < 7:
+                cols[nc] = e + 1
+                nc++
+            end
+            e++
+        end
+        if nc == 7:
+            mut hit := false
+            if name != null:
+                mut k := 0 as i64
+                until name[k] != 0 and cols[0] + k < cols[1] - 1 and d[cols[0] + k] == name[k]:
+                    k++
+                end
+                hit = name[k] == 0 and cols[0] + k == cols[1] - 1
+            else:
+                mut v := 0 as i64
+                mut p := cols[2]
+                mut digits := 0
+                until p < cols[3] - 1 and d[p] >= 48 and d[p] <= 57:
+                    v = v * 10 + (d[p] - 48) as i64
+                    p++
+                    digits++
+                end
+                hit = digits > 0 and p == cols[3] - 1 and v == uid
+            end
+            if hit:
+                rc = _pw_fill(d, cols, e, pwd, out, cap)
+            end
+        end
+        i = e + 1
+    end
+    _release(data)
+    ret rc
+end
+
+func _pw_num(d: u8*, from: i64, stop: i64): i64:
+    mut v := 0 as i64
+    mut p := from
+    until p < stop and d[p] >= 48 and d[p] <= 57:
+        v = v * 10 + (d[p] - 48) as i64
+        p++
+    end
+    ret v
+end
+
+func _pw_fill(d: u8*, cols: i64[], end_at: i64, pwd: i64, out: i64, cap: i64): int:
+    need := end_at - cols[0] + 1
+    if need > cap:
+        ret ERANGE
+    end
+    o := out as u8*
+    mut at := 0 as i64
+    slots := [0, 8, 24, 32, 40]
+    fields := [0, 1, 4, 5, 6]
+    repeat 5 in f:
+        col := fields[f]
+        from := cols[col]
+        stop := col == 6 ? end_at : cols[col + 1] - 1
+        _poke(pwd + (slots[f] as i64), out + at)
+        mut p := from
+        until p < stop:
+            o[at] = d[p]
+            at++
+            p++
+        end
+        o[at] = 0
+        at++
+    end
+    ids := pwd as u32*
+    ids[4] = _pw_num(d, cols[2], cols[3] - 1) as u32
+    ids[5] = _pw_num(d, cols[3], cols[4] - 1) as u32
+    ret 0
+end
+
+func _pw_r(name: u8*, uid: i64, pwd: void*, buf: u8*, len: u64, result: void*): int:
+    res := result as i64
+    _poke(res, 0)
+    rc := _pw_find(name, uid, pwd as i64, buf as i64, len as i64)
+    if rc == 0:
+        _poke(res, pwd as i64)
+        ret 0
+    end
+    if rc > 0:
+        ret rc
+    end
+    ret 0
+end
+
+func _pw_static(name: u8*, uid: i64): void*:
+    tp := __salam_tp()
+    rc := _pw_find(name, uid, tp + T_PW, tp + T_PWBUF, PW_BUFLEN as i64)
+    if rc == 0:
+        ret (tp + T_PW) as void*
+    end
+    if rc > 0:
+        _errno(rc as i64)
+    end
+    ret null
+end
+
+export:
+    func getpwuid(uid: u32): void*:
+        ret _pw_static(null, uid as i64)
+    end
+
+    func getpwnam(name: u8*): void*:
+        ret _pw_static(name, -1)
+    end
+
+    func getpwuid_r(uid: u32, pwd: void*, buf: u8*, len: u64, result: void*): int:
+        ret _pw_r(null, uid as i64, pwd, buf, len, result)
+    end
+
+    func getpwnam_r(name: u8*, pwd: void*, buf: u8*, len: u64, result: void*): int:
+        ret _pw_r(name, -1, pwd, buf, len, result)
+    end
+
+    func prlimit(pid: int, res: int, new_limit: void*, old_limit: void*): int:
+        ret _ret(
+            _sys6(SYS_PRLIMIT64, pid as i64, res as i64, new_limit as i64, old_limit as i64, 0, 0)
+        ) as int
+    end
+
+    func getrlimit(res: int, out: void*): int:
+        ret prlimit(0, res, null, out)
+    end
+
+    func setrlimit(res: int, limit: void*): int:
+        ret prlimit(0, res, limit, null)
+    end
+
+    func truncate(path: u8*, len: i64): int:
+        ret _ret(_sys(SYS_TRUNCATE, path as i64, len, 0)) as int
+    end
+
+    func ftruncate(fd: int, len: i64): int:
+        ret _ret(_sys(SYS_FTRUNCATE, fd as i64, len, 0)) as int
+    end
+end

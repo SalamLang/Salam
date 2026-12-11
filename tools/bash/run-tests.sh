@@ -1155,6 +1155,7 @@ if want ssr && command -v curl >/dev/null 2>&1; then
         add_job script "ssr/$lang/spa-assets" "tools/bash/test-spa-assets.sh" "$lang" "tests/$lang/ssr/spa_assets.out"
     done
     add_job script "ssr/en/gzip" "tools/bash/test-ssr-gzip.sh" "en" "tests/en/ssr/gzip.out"
+    add_job script "ssr/en/range" "tools/bash/test-ssr-range.sh" "en" "tests/en/ssr/range.out"
     if command -v python3 >/dev/null 2>&1; then
         add_job script "ssr/en/concurrency" "tools/bash/test-ssr-concurrency.sh" "en" "tests/en/ssr/concurrency.out"
     fi

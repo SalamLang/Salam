@@ -1221,16 +1221,22 @@ func settle(mid: str, sid: str, created: i64, limit: i64): aiengine.Reply:
     mut r := aiturn.Progress(sid, created, limit)
     if r.done:
         mut status := "done"
-        mut body := r.text
+        orig := r.text
+        mut body := orig
+        mut fresh := false
         if r.failed and body.Len() == 0:
             status = "error"
             body = r.timed_out ? TIMED_OUT : "دستیار الان نتوانست پاسخ بدهد. چند لحظه بعد دوباره بپرسید."
         else r.timed_out and body.Len() > 0:
-            body += TIMED_OUT_PARTIAL
+            body = orig + TIMED_OUT_PARTIAL
+            fresh = true
         else body.Len() > 0:
             cap := output_cap_for(mid)
             if cap > 0 and body.CharCount() > cap:
-                body = body.CharSubstr(0, cap) + OUTPUT_LIMIT_PARTIAL
+                head := body.CharSubstr(0, cap)
+                body = head + OUTPUT_LIMIT_PARTIAL
+                aistore.Free(head)
+                fresh = true
             end
         end
         aistore.Lock()
@@ -1239,8 +1245,12 @@ func settle(mid: str, sid: str, created: i64, limit: i64): aiengine.Reply:
             four(body, status, mid, activity_raw(r.activity))
         )
         aistore.Unlock()
-        r.text = body
+        r.text = str.Clone(body)
         r.failed = status == "error"
+        if fresh:
+            aistore.Free(body)
+        end
+        aistore.FreeIf(orig)
         if sid.Len() > 0:
             mut usage := aiengine.UsageOf(sid)
             if usage.ms <= 0:
@@ -3296,6 +3306,7 @@ func poll_message(ctx: i64):
         aistore.Free(activity)
         body = str.Clone(r.text)
         activity = activity_raw(r.activity)
+        aistore.FreeIf(r.text)
         aistore.FreeIf(r.activity)
         if r.done:
             aistore.Free(status)
@@ -3711,6 +3722,8 @@ func stream_answer(c: tcp.Conn, origin: str, id: str, mid: str, owned: str):
                     "activity", activity_raw(r.activity)
                 ) + ", " + json.MemberRaw("ms", i64s(took)) + "}"
             )
+            aistore.FreeIf(r.text)
+            aistore.FreeIf(r.activity)
             ret
         end
         sent_before := sent

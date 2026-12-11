@@ -610,11 +610,28 @@ func su_classify0(
                     continue
                 end
             end
+            if eff == SU_KEEP and cur == id and su_arg_ret_only(s, p, ai + 1) and
+                str.Equals(at.At(a, id).type_str, "str") and str.Equals(at.At(a, p).type_str, "str") and
+                su_read_recv(s, a, pm, p):
+                ret SU_READ
+            end
             ret eff
         end
         ret SU_KEEP
     end
     ret SU_KEEP
+end
+
+func su_read_recv(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, call: int): bool:
+    mem := su_parent(pm, call)
+    if mem == 0 or at.KindOf(a, mem) != at.AST_MEMBER or at.At(a, mem).a != call:
+        ret false
+    end
+    mc := su_parent(pm, mem)
+    if mc == 0 or at.KindOf(a, mc) != at.AST_CALL or at.At(a, mc).a != mem or su_call_decl(s, mc) != 0:
+        ret false
+    end
+    ret sf_recv_read_key(su_method_key(at.At(a, mem).name))
 end
 
 func su_root(pm &: HashMap<int, int>, id: int): int:
@@ -1014,7 +1031,55 @@ func su_call_fresh(s &: Sema, a &: at.Ast, call: int): bool:
     if fi < 0:
         ret false
     end
-    ret s.sum_fresh.Get(fi)
+    ret s.sum_fresh.Get(fi) or su_pass_fresh(s, a, call, fi)
+end
+
+func su_pass_fresh(s &: Sema, a &: at.Ast, call: int, fi: int): bool:
+    if not str.Equals(at.At(a, call).type_str, "str"):
+        ret false
+    end
+    fnid := s.own_fns.Get(fi)
+    body := at.At(a, fnid).a
+    if body == 0:
+        ret false
+    end
+    mut rets := Vector {} as Vector<int>
+    su_collect_kind(a, body, at.AST_RETURN, rets)
+    mut slot := -1
+    mut ok := rets.Len() > 0
+    each r in rets:
+        e := at.At(a, r).a
+        if e == 0 or at.KindOf(a, e) != at.AST_IDENTIFIER or not str.Equals(at.At(a, e).type_str, "str"):
+            ok = false
+            break
+        end
+        sl := su_slot_of(a, fnid, e)
+        if sl < 1 or (slot >= 0 and sl != slot):
+            ok = false
+            break
+        end
+        slot = sl
+    end
+    rets.Free()
+    if not ok or slot < 1 or slot >= su_np(s, fi) or at.ChildCount(a, call) < slot:
+        ret false
+    end
+    par := at.Child(a, fnid, slot - 1)
+    if par == 0 or at.At(a, par).is_ref or at.At(a, par).is_mut:
+        ret false
+    end
+    idx := s.sum_off.Get(fi) + slot
+    if not s.sp_rt.Get(idx) or s.sp_hk.Get(idx):
+        ret false
+    end
+    arg := at.Child(a, call, slot - 1)
+    if arg == 0 or not str.Equals(at.At(a, arg).type_str, "str"):
+        ret false
+    end
+    if sf_is_concat(a, arg):
+        ret true
+    end
+    ret at.KindOf(a, arg) == at.AST_CALL and su_call_fresh(s, a, arg) and not sf_server_call(s, a, arg)
 end
 
 func su_fresh_expr(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, e: int, depth: int): bool:

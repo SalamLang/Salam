@@ -41,7 +41,8 @@ const F_WLEN := 48
 const F_NEXT := 56
 const F_UNGET := 64
 const F_LINE := 72
-const F_SIZE := 80
+const F_LOCK := 80
+const F_SIZE := 104
 
 const FL_READ := 1
 const FL_WRITE := 2
@@ -70,7 +71,7 @@ func _write_all(fd: i64, p: i64, n: i64): i64:
             continue
         end
         if _fail(r):
-            _set(ST_ERRNO, -r)
+            _errno(-r)
             ret -1
         end
         done += r
@@ -78,7 +79,7 @@ func _write_all(fd: i64, p: i64, n: i64): i64:
     ret done
 end
 
-func _file_new(fd: i64, flags: i64, cap: i64): i64:
+func _file_new_u(fd: i64, flags: i64, cap: i64): i64:
     f := _alloc(F_SIZE as i64)
     if f == 0:
         ret 0
@@ -101,9 +102,22 @@ func _file_new(fd: i64, flags: i64, cap: i64): i64:
     ret f
 end
 
+func _file_new(fd: i64, flags: i64, cap: i64): i64:
+    _iolock()
+    f := _file_new_u(fd, flags, cap)
+    _iounlock()
+    ret f
+end
+
 func _std(slot: int, fd: i64): i64:
     mut f := _get(slot)
     if f != 0:
+        ret f
+    end
+    _iolock()
+    f = _get(slot)
+    if f != 0:
+        _iounlock()
         ret f
     end
     if fd == 0:
@@ -117,6 +131,7 @@ func _std(slot: int, fd: i64): i64:
         f = _file_new(2, FL_WRITE | FL_STD, 0)
     end
     _set(slot, f)
+    _iounlock()
     ret f
 end
 
@@ -131,6 +146,16 @@ func _stream(f: i64): i64:
 end
 
 func _flush(f: i64): int:
+    if _fget(f, F_WLEN) == 0:
+        ret 0
+    end
+    _rlock(f + F_LOCK)
+    r := _flush_u(f)
+    _runlock(f + F_LOCK)
+    ret r
+end
+
+func _flush_u(f: i64): int:
     w := _fget(f, F_WLEN)
     if w > 0:
         _fset(f, F_WLEN, 0)
@@ -153,6 +178,13 @@ func _drop_read(f: i64):
 end
 
 func _fwrite(f: i64, p: i64, n: i64): i64:
+    _rlock(f + F_LOCK)
+    r := _fwrite_u(f, p, n)
+    _runlock(f + F_LOCK)
+    ret r
+end
+
+func _fwrite_u(f: i64, p: i64, n: i64): i64:
     if n <= 0:
         ret 0
     end
@@ -192,6 +224,13 @@ func _fwrite(f: i64, p: i64, n: i64): i64:
 end
 
 func _fill(f: i64): i64:
+    _rlock(f + F_LOCK)
+    r := _fill_u(f)
+    _runlock(f + F_LOCK)
+    ret r
+end
+
+func _fill_u(f: i64): i64:
     mut r := 0 as i64
     until true:
         r = _sys(SYS_READ, _fget(f, F_FD), _fget(f, F_BUF), _fget(f, F_CAP))
@@ -200,7 +239,7 @@ func _fill(f: i64): i64:
         end
     end
     if _fail(r):
-        _set(ST_ERRNO, -r)
+        _errno(-r)
         _fset(f, F_FLAGS, _fget(f, F_FLAGS) | FL_ERR)
         ret -1
     end
@@ -213,6 +252,13 @@ func _fill(f: i64): i64:
 end
 
 func _fread(f: i64, p: i64, n: i64): i64:
+    _rlock(f + F_LOCK)
+    r := _fread_u(f, p, n)
+    _runlock(f + F_LOCK)
+    ret r
+end
+
+func _fread_u(f: i64, p: i64, n: i64): i64:
     if n <= 0:
         ret 0
     end
@@ -242,7 +288,7 @@ func _fread(f: i64, p: i64, n: i64): i64:
                 continue
             end
             if _fail(r):
-                _set(ST_ERRNO, -r)
+                _errno(-r)
                 _fset(f, F_FLAGS, _fget(f, F_FLAGS) | FL_ERR)
                 ret got
             end
@@ -316,10 +362,10 @@ export:
     end
 
     func isatty(fd: int): int:
-        buf := _st + ST_SCRATCH + SC_TERMIOS
+        buf := _scr() + SC_TERMIOS
         r := _sys(SYS_IOCTL, fd as i64, TCGETS, buf)
         if _fail(r):
-            _set(ST_ERRNO, ENOTTY)
+            _errno(ENOTTY)
             ret 0
         end
         ret 1
@@ -328,7 +374,7 @@ export:
     func fdopen(fd: int, mode: u8*): void*:
         mut fl := 0 as i64
         if _mode_flags(mode, fl) < 0:
-            _set(ST_ERRNO, EINVAL)
+            _errno(EINVAL)
             ret null
         end
         ret _file_new(fd as i64, fl, BUFSZ as i64) as void*
@@ -338,7 +384,7 @@ export:
         mut fl := 0 as i64
         o := _mode_flags(mode, fl)
         if o < 0:
-            _set(ST_ERRNO, EINVAL)
+            _errno(EINVAL)
             ret null
         end
         fd := openat(AT_FDCWD, path, o, 438)
@@ -355,6 +401,7 @@ export:
 
     func fflush(fp: void*): int:
         if fp == null:
+            _iolock()
             mut rc := 0
             mut f := _get(ST_FILES)
             until f != 0:
@@ -363,6 +410,7 @@ export:
                 end
                 f = _fget(f, F_NEXT)
             end
+            _iounlock()
             ret rc
         end
         ret _flush(_stream(fp as i64))
@@ -373,8 +421,10 @@ export:
         if f == 0:
             ret -1
         end
+        _iolock()
         mut rc := _flush(f)
         if (_fget(f, F_FLAGS) & FL_STD) != 0:
+            _iounlock()
             ret rc
         end
         if close(_fget(f, F_FD) as int) != 0:
@@ -388,6 +438,7 @@ export:
             end
             link = _peek(link) + F_NEXT
         end
+        _iounlock()
         _release(_fget(f, F_BUF))
         _release(f)
         ret rc
@@ -425,7 +476,7 @@ export:
         if _fwrite(f, s as i64, n) != n:
             ret -1
         end
-        nl := _st + ST_SCRATCH + SC_BYTE
+        nl := _scr() + SC_BYTE
         np := nl as u8*
         np[0] = 10
         if _fwrite(f, nl, 1) != 1:
@@ -435,7 +486,7 @@ export:
     end
 
     func fputc(c: int, fp: void*): int:
-        b := _st + ST_SCRATCH + SC_BYTE + 8
+        b := _scr() + SC_BYTE + 8
         bp := b as u8*
         bp[0] = (c & 255) as u8
         if _fwrite(_stream(fp as i64), b, 1) != 1:
@@ -453,7 +504,7 @@ export:
     end
 
     func fgetc(fp: void*): int:
-        b := _st + ST_SCRATCH + SC_BYTE + 16
+        b := _scr() + SC_BYTE + 16
         if _fread(fp as i64, b, 1) != 1:
             ret -1
         end
@@ -589,7 +640,7 @@ export:
         if _peek(d + D_POS) >= _peek(d + D_LEN):
             r := _sys(SYS_GETDENTS64, _peek(d + D_FD), d + D_BUF, DIRBUF)
             if _fail(r):
-                _set(ST_ERRNO, -r)
+                _errno(-r)
                 ret null
             end
             if r == 0:

@@ -131,7 +131,7 @@ func _exec_path(file: u8*, argv: void*, envp: void*): int:
         i++
     end
     _release(buf)
-    _set(ST_ERRNO, err)
+    _errno(err)
     ret -1
 end
 
@@ -180,7 +180,7 @@ export:
         end
         r := _sys(SYS_GETCWD, b, cap, 0)
         if _fail(r):
-            _set(ST_ERRNO, -r)
+            _errno(-r)
             if buf == null:
                 _release(b)
             end
@@ -218,10 +218,10 @@ export:
     func realpath(path: u8*, out: void*): void*:
         fd := _sys(SYS_OPENAT, AT_FDCWD, path as i64, O_PATH | O_CLOEXEC)
         if _fail(fd):
-            _set(ST_ERRNO, -fd)
+            _errno(-fd)
             ret null
         end
-        link := _st + ST_SCRATCH + SC_PUN + 448
+        link := _scr() + SC_PUN + 448
         lp := link as u8*
         pre := "/proc/self/fd/" as u8*
         mut n := 0 as i64
@@ -255,7 +255,7 @@ export:
         r := _sys6(SYS_READLINKAT, AT_FDCWD, link, dst, 4095, 0, 0)
         _sys(SYS_CLOSE, fd, 0, 0)
         if _fail(r):
-            _set(ST_ERRNO, -r)
+            _errno(-r)
             if out == null:
                 _release(dst)
             end
@@ -304,7 +304,7 @@ export:
     func poll(fds: void*, n: u64, timeout: int): int:
         mut ts := 0 as i64
         if timeout >= 0:
-            ts = _st + ST_SCRATCH + SC_PUN + 400
+            ts = _scr() + SC_PUN + 400
             _poke(ts, (timeout / 1000) as i64)
             _poke(ts + 8, ((timeout % 1000) as i64) * 1000000)
         end
@@ -332,14 +332,14 @@ export:
     end
 
     func usleep(us: u32): int:
-        ts := _st + ST_SCRATCH + SC_PUN + 400
+        ts := _scr() + SC_PUN + 400
         _poke(ts, (us / 1000000) as i64)
         _poke(ts + 8, ((us % 1000000) as i64) * 1000)
         ret _ret(_sys(SYS_NANOSLEEP, ts, 0, 0)) as int
     end
 
     func sleep(sec: u32): u32:
-        ts := _st + ST_SCRATCH + SC_PUN + 400
+        ts := _scr() + SC_PUN + 400
         _poke(ts, sec as i64)
         _poke(ts + 8, 0)
         if _fail(_sys(SYS_NANOSLEEP, ts, ts, 0)):
@@ -361,7 +361,7 @@ export:
             ret PAGE
         end
         if name == 84 or name == 83:
-            set := _st + ST_SCRATCH + SC_PUN + 448
+            set := _scr() + SC_PUN + 448
             r := _sys(SYS_SCHED_GETAFFINITY, 0, 128, set)
             if _fail(r) or r <= 0:
                 ret 1
@@ -380,7 +380,7 @@ export:
         if name == 2:
             ret 100
         end
-        _set(ST_ERRNO, EINVAL)
+        _errno(EINVAL)
         ret -1
     end
 
@@ -401,7 +401,7 @@ export:
     func mmap(addr: void*, len: u64, prot: int, flags: int, fd: int, off: i64): void*:
         r := _sys6(SYS_MMAP, addr as i64, len as i64, prot as i64, flags as i64, fd as i64, off)
         if _fail(r):
-            _set(ST_ERRNO, -r)
+            _errno(-r)
             ret (-1 as i64) as void*
         end
         ret r as void*
@@ -421,7 +421,13 @@ export:
 
     func fork(): int:
         fflush(null)
-        ret _ret(_sys6(SYS_CLONE, SIGCHLD, 0, 0, 0, 0, 0)) as int
+        if _get(ST_THREADED) == 0:
+            ret _ret(_sys6(SYS_CLONE, SIGCHLD, 0, 0, 0, 0, 0)) as int
+        end
+        _mlock(_st + ST_HEAP_LOCK)
+        r := _sys6(SYS_CLONE, SIGCHLD, 0, 0, 0, 0, 0)
+        _fork_locks(r == 0)
+        ret _ret(r) as int
     end
 
     func execve(path: u8*, argv: void*, envp: void*): int:
@@ -477,7 +483,7 @@ export:
         if pid < 0:
             ret -1
         end
-        st := _st + ST_SCRATCH + SC_PUN + 400
+        st := _scr() + SC_PUN + 400
         _poke(st, 0)
         if waitpid(pid, st as void*, 0) < 0:
             ret -1
@@ -488,7 +494,7 @@ export:
     func setenv(name: u8*, value: u8*, overwrite: int): int:
         n := _cstr_len(name as i64)
         if n == 0 or memchr(name as void*, 61, n as u64) != null:
-            _set(ST_ERRNO, EINVAL)
+            _errno(EINVAL)
             ret -1
         end
         at := _env_find(name, n)
@@ -525,7 +531,7 @@ export:
     func unsetenv(name: u8*): int:
         n := _cstr_len(name as i64)
         if n == 0:
-            _set(ST_ERRNO, EINVAL)
+            _errno(EINVAL)
             ret -1
         end
         if not _env_own():

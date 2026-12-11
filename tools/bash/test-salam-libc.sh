@@ -114,6 +114,92 @@ build io.salam --libc=salam -o io_own
 } 2>/dev/null
 cat io.out io.err io.rc
 
+echo "== threads"
+cat >threads.salam <<'EOS'
+import str
+import sync
+
+const WORKERS := 8
+const ROUNDS := 4000
+
+mut lock := sync.Mutex {}
+mut wg := sync.WaitGroup {}
+mut cv := sync.CondVar {}
+mut total := 0
+mut chars := 0
+mut ready := false
+
+func worker():
+    mut local := 0
+    repeat ROUNDS in i:
+        s := "item " + str.FromInt(i as i64)
+        mut v := Vector {} as Vector<str>
+        v.Push(s)
+        v.Push(s + s)
+        local += v.Get(1).Len()
+        sync.Lock(lock)
+        total++
+        sync.Unlock(lock)
+    end
+    sync.Lock(lock)
+    chars += local
+    sync.Unlock(lock)
+    sync.Done(wg)
+end
+
+func waiter():
+    sync.Lock(lock)
+    until not ready:
+        sync.WaitCond(cv, lock)
+    end
+    total += 1000000
+    sync.Unlock(lock)
+end
+
+func tiny():
+    sync.Lock(lock)
+    total++
+    sync.Unlock(lock)
+end
+
+func main:
+    lock = sync.NewMutex()
+    wg = sync.NewWaitGroup()
+    cv = sync.NewCondVar()
+    sync.Add(wg, WORKERS as i64)
+    mut hs := Vector {} as Vector<i64>
+    repeat WORKERS:
+        hs.Push(spawn(worker))
+    end
+    sync.Wait(wg)
+    each h in hs:
+        join(h)
+    end
+    println "workers", total, chars
+    sync.Lock(lock)
+    println "timed out", not sync.WaitCondTimeout(cv, lock, 30 as i64)
+    sync.Unlock(lock)
+    w := spawn(waiter)
+    sync.SleepMs(20)
+    sync.Lock(lock)
+    ready = true
+    sync.Signal(cv)
+    sync.Unlock(lock)
+    join(w)
+    println "woken", total
+    repeat 200:
+        join(spawn(tiny))
+    end
+    println "spawned", total
+end
+EOS
+build threads.salam --libc=salam -o threads_own
+./threads_own
+echo "rc=$?"
+build threads.salam --libc=salam -O2 -o threads_opt
+./threads_opt
+echo "rc=$?"
+
 echo "== --libc=salam refuses system libraries"
 cat >lib.salam <<'EOS'
 link dynamic "z"

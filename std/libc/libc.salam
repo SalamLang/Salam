@@ -23,6 +23,10 @@ extern:
     func __salam_call1(f: void*, arg: void*)
     func __salam_init_bounds(out: i64*)
     func __salam_fsqrt(x: f64): f64
+    func __salam_clone(flags: i64, stack: i64, ptid: i64, ctid: i64, tls: i64): i64
+    func __salam_tp(): i64
+    func __salam_set_tp(p: i64): i64
+    func __salam_call1r(f: void*, arg: void*): void*
 end
 
 if SALAM_ARCH_ARM64:
@@ -75,6 +79,9 @@ if SALAM_ARCH_ARM64:
     const SYS_PPOLL := 73
     const SYS_GETRANDOM := 278
     const SYS_CLONE := 220
+    const SYS_FUTEX := 98
+    const SYS_RT_SIGTIMEDWAIT := 137
+    const SYS_EXIT := 93
 else:
     const SYS_READ := 0
     const SYS_WRITE := 1
@@ -125,6 +132,9 @@ else:
     const SYS_PPOLL := 271
     const SYS_GETRANDOM := 318
     const SYS_CLONE := 56
+    const SYS_FUTEX := 202
+    const SYS_RT_SIGTIMEDWAIT := 128
+    const SYS_EXIT := 60
 end
 
 const AT_FDCWD := -100
@@ -139,7 +149,6 @@ const SA_RESTART := 0x10000000
 const SA_RESTORER := 0x04000000
 const PAGE := 4096
 
-const ST_ERRNO := 0
 const ST_ENVIRON := 8
 const ST_EXIT_FNS := 16
 const ST_EXIT_N := 24
@@ -155,6 +164,14 @@ const ST_EXITING := 120
 const ST_AUXV := 128
 const ST_ARGV0 := 136
 const ST_ENV_OWNED := 144
+const ST_HEAP_LOCK := 152
+const ST_IO_LOCK := 160
+const ST_IO_OWNER := 168
+const ST_IO_DEPTH := 176
+const ST_THREAD_LOCK := 184
+const ST_DEAD := 192
+const ST_STACK_DEF := 200
+const ST_THREADED := 208
 const ST_BINS := 1024
 const ST_SCRATCH := 2048
 const SC_KACT := 0
@@ -191,6 +208,14 @@ func _poke(addr: i64, v: i64):
     p[0] = v
 end
 
+func _scr(): i64:
+    ret __salam_tp() + ST_SCRATCH
+end
+
+func _errno(v: i64):
+    _poke(__salam_tp() + T_ERRNO, v)
+end
+
 func _sys(n: int, a: i64, b: i64, c: i64): i64:
     ret __salam_syscall6(n as i64, a, b, c, 0, 0, 0)
 end
@@ -205,7 +230,7 @@ end
 
 func _ret(r: i64): i64:
     if _fail(r):
-        _set(ST_ERRNO, -r)
+        _errno(-r)
         ret -1
     end
     ret r
@@ -263,7 +288,7 @@ func _exit_hook(f: void*, arg: void*): int:
 end
 
 func _sigaction(sig: int, act: i64, old: i64): int:
-    scratch := _st + ST_SCRATCH + SC_KACT
+    scratch := _scr() + SC_KACT
     mut kact := 0 as i64
     if act != 0:
         kact = scratch
@@ -275,11 +300,11 @@ func _sigaction(sig: int, act: i64, old: i64): int:
     end
     mut kold := 0 as i64
     if old != 0:
-        kold = _st + ST_SCRATCH + SC_KOLD
+        kold = _scr() + SC_KOLD
     end
     r := _sys6(SYS_RT_SIGACTION, sig as i64, kact, kold, 8, 0, 0)
     if _fail(r):
-        _set(ST_ERRNO, -r)
+        _errno(-r)
         ret -1
     end
     if old != 0:
@@ -300,6 +325,13 @@ export:
             _sys(SYS_EXIT_GROUP, 127, 0, 0)
         end
         _st = st
+        tcb := _map(ST_SIZE as i64)
+        if tcb == 0:
+            _sys(SYS_EXIT_GROUP, 127, 0, 0)
+        end
+        _poke(tcb + T_SELF, tcb)
+        _poke(tcb + T_TID, _sys(SYS_GETTID, 0, 0, 0))
+        __salam_set_tp(tcb)
         argc := sp[0]
         argv := ((sp as i64) + 8) as void*
         envp := ((sp as i64) + 16 + argc * 8) as void*
@@ -317,7 +349,7 @@ export:
     end
 
     func __errno_location(): int*:
-        ret (_st + ST_ERRNO) as int*
+        ret (__salam_tp() + T_ERRNO) as int*
     end
 
     func __cxa_atexit(f: void*, arg: void*, _dso: void*): int:
@@ -339,8 +371,7 @@ export:
     end
 
     func exit(code: int):
-        if _get(ST_EXITING) == 0:
-            _set(ST_EXITING, 1)
+        if atomic_swap((_st + ST_EXITING) as i64*, 1 as i64) == 0:
             _run_exit_fns()
             _run_list(_get(ST_INIT + 16), _get(ST_INIT + 24), true)
             fflush(null)
@@ -394,8 +425,8 @@ export:
     end
 
     func signal(sig: int, handler: void*): void*:
-        act := _st + ST_SCRATCH + SC_ACT
-        old := _st + ST_SCRATCH + SC_OLD
+        act := _scr() + SC_ACT
+        old := _scr() + SC_OLD
         memset(act as void*, 0, 160 as u64)
         _poke(act, handler as i64)
         flags := (act + 136) as i32*
@@ -411,7 +442,7 @@ export:
     end
 
     func abort():
-        mask := _st + ST_SCRATCH + SC_MASK
+        mask := _scr() + SC_MASK
         _poke(mask, (1 as i64) << (SIGABRT - 1))
         _sys6(SYS_RT_SIGPROCMASK, 1, mask, 0, 8, 0, 0)
         raise(SIGABRT)

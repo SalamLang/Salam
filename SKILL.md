@@ -1373,8 +1373,8 @@ path (Persian `فراخوانی`): `include "util.salam"` (relative to this file
 or unreadable include stops the build. A file may declare `package <name>`
 (default `main`).
 Only `pub` symbols are importable. **Function and method names are
-`PascalCase`; the old `snake_case` method spellings still compile but warn
-(`W175`).**
+`PascalCase`; a call written in the old `snake_case` spelling is error
+`E349` (`--spelling=warn` makes it the warning `W175`).**
 
 **Everything below is real; signatures come from `std/`.** When unsure of
 an exact signature, grep the package file.

@@ -571,6 +571,83 @@ build more.salam --libc=salam -o more_own
 echo "rc=$?"
 cat more.out
 
+echo "== thread keys, once and groups"
+cat >keys.salam <<'EOS'
+import mem
+
+extern:
+    func pthread_key_create(key: u32*, dtor: void*): int
+    func pthread_key_delete(key: u32): int
+    func pthread_getspecific(key: u32): void*
+    func pthread_setspecific(key: u32, value: void*): int
+    func pthread_once(control: i32*, init: void*): int
+    func pthread_create(out: i64*, attr: void*, start: void*, arg: void*): int
+    func pthread_join(th: i64, result: i64*): int
+    func usleep(us: u32): int
+    func getgrgid(gid: u32): i64*
+    func getgrnam(name: void*): i64*
+    func getgrnam_r(name: void*, grp: i64*, buf: void*, len: u64, result: i64*): int
+    func getgrouplist(user: void*, group: u32, groups: u32*, ngroups: int*): int
+end
+
+mut g_cells := 0 as i64
+
+func cell(i: int): i64*:
+    ret (g_cells + (i as i64) * 8) as i64*
+end
+
+func on_free(v: void*):
+    atomic_add(cell(0), v as i64)
+end
+
+func once_init():
+    usleep(20000)
+    atomic_add(cell(1), 1 as i64)
+end
+
+func worker(arg: void*): void*:
+    pthread_once(arg as i32*, &once_init)
+    key := cell(2)[0] as u32
+    before := pthread_getspecific(key) as i64
+    pthread_setspecific(key, (100 as i64) as void*)
+    ret (before * 1000 + pthread_getspecific(key) as i64) as void*
+end
+
+func main:
+    g_cells = mem.AllocateZeroed(256 as u64) as i64
+    keys := (g_cells + 64) as u32*
+    println "create", pthread_key_create(keys, &on_free)
+    cell(2)[0] = keys[0] as i64
+    println "set", pthread_setspecific(keys[0], (7 as i64) as void*), pthread_getspecific(keys[0]) as i64
+    ctl := (g_cells + 96) as i32*
+    repeat 4 in i:
+        pthread_create((g_cells + 128 + (i as i64) * 8) as i64*, null, &worker, ctl as void*)
+    end
+    mut sum := 0 as i64
+    repeat 4 in i:
+        pthread_join(cell(16 + i)[0], cell(3))
+        sum += cell(3)[0]
+    end
+    println "threads", sum, "once", cell(1)[0], "freed", cell(0)[0], "main", pthread_getspecific(keys[0]) as i64
+    println "delete", pthread_key_delete(keys[0]), pthread_key_delete(keys[0])
+    pthread_key_create((g_cells + 68) as u32*, null)
+    println "reused", keys[1] == keys[0], pthread_getspecific(keys[1]) as i64
+    gr := getgrgid(0 as u32)
+    println "group", (gr[0] as void*) as str, (gr as u32*)[4], getgrnam("root" as void*) != null
+    println "none", getgrnam("salam-no-such-group" as void*) == null
+    buf := mem.AllocateZeroed(4096 as u64)
+    res := (g_cells + 200) as i64*
+    println "small", getgrnam_r("root" as void*, (g_cells + 160) as i64*, buf, 8 as u64, res), res[0]
+    println "fits", getgrnam_r("root" as void*, (g_cells + 160) as i64*, buf, 4096 as u64, res), res[0] != 0
+    ng := (g_cells + 208) as int*
+    ng[0] = 8
+    ids := (g_cells + 224) as u32*
+    println "grouplist", getgrouplist("salam-no-such-user" as void*, 4242 as u32, ids, ng), ids[0]
+end
+EOS
+build keys.salam --libc=salam -o keys_own
+./keys_own
+
 echo "== --libc=salam refuses system libraries"
 cat >lib.salam <<'EOS'
 link dynamic "z"

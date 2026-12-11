@@ -44,6 +44,11 @@ const EAGAIN := 11
 const EDEADLK := 35
 const ESRCH := 3
 const ETIMEDOUT := 110
+const KEYS_MAX := 128
+const T_KEYS := 5760
+const ONCE_RUNNING := 1
+const ONCE_DONE := 2
+const ONCE_WAITERS := 3
 
 func _futex(addr: i64, op: int, val: i64, ts: i64): i64:
     mut bits := 0 as i64
@@ -132,7 +137,72 @@ func _dead_reap():
     _munlock(_st + ST_THREAD_LOCK)
 end
 
+func _ld32(p: i64): i64:
+    w := atomic_load((p - (p & 7)) as i64*)
+    ret (w >> ((p & 4) * 8)) & 0xFFFFFFFF
+end
+
+func _cas32(p: i64, old: i64, nv: i64): bool:
+    a := (p - (p & 7)) as i64*
+    sh := (p & 4) * 8
+    mask := (0xFFFFFFFF as i64) << sh
+    until true:
+        w := atomic_load(a)
+        if ((w >> sh) & 0xFFFFFFFF) != old:
+            ret false
+        end
+        if atomic_cas(a, w, (w - (w & mask)) | (nv << sh)):
+            ret true
+        end
+    end
+end
+
+func _xchg32(p: i64, nv: i64): i64:
+    until true:
+        cur := _ld32(p)
+        if _cas32(p, cur, nv):
+            ret cur
+        end
+    end
+end
+
+func _key_entry(k: i64): i64:
+    ret _st + ST_KEYS + k * 16
+end
+
+func _key_slot(t: i64, k: i64): i64:
+    ret t + T_KEYS + k * 16
+end
+
+func _keys_run(t: i64):
+    if _get(ST_KEYS_USED) == 0:
+        ret
+    end
+    mut rounds := 0
+    mut again := true
+    until again and rounds < 4:
+        again = false
+        repeat KEYS_MAX in k:
+            slot := _key_slot(t, k as i64)
+            v := _peek(slot)
+            if v == 0:
+                continue
+            end
+            g := _key_entry(k as i64)
+            seq := atomic_load(g as i64*)
+            dtor := _peek(g + 8)
+            _poke(slot, 0)
+            if (seq & 1) == 1 and _peek(slot + 8) == seq and dtor != 0:
+                __salam_call1(dtor as void*, v as void*)
+                again = true
+            end
+        end
+        rounds++
+    end
+end
+
 func _thread_finish(t: i64, r: i64):
+    _keys_run(t)
     _poke(t + T_RESULT, r)
     if not atomic_cas((t + T_STATE) as i64*, TS_RUN as i64, TS_DONE as i64):
         _dead_push(t)
@@ -190,6 +260,7 @@ func _fork_locks(child: bool):
         _set(ST_IO_OWNER, 0)
         _set(ST_IO_DEPTH, 0)
         _set(ST_THREAD_LOCK, 0)
+        _set(ST_KEY_LOCK, 0)
         _set(ST_DEAD, 0)
         mut f := _get(ST_FILES)
         until f != 0:
@@ -276,6 +347,97 @@ export:
 
     func pthread_exit(result: void*):
         _thread_finish(__salam_tp(), result as i64)
+    end
+
+    func pthread_key_create(key: void*, dtor: void*): int:
+        _mlock(_st + ST_KEY_LOCK)
+        mut found := -1
+        repeat KEYS_MAX in k:
+            g := _key_entry(k as i64)
+            seq := _peek(g)
+            if (seq & 1) == 0:
+                _poke(g + 8, dtor as i64)
+                atomic_store(g as i64*, seq + 1)
+                found = k
+                break
+            end
+        end
+        if dtor != null:
+            _set(ST_KEYS_USED, 1)
+        end
+        _munlock(_st + ST_KEY_LOCK)
+        if found < 0:
+            ret EAGAIN
+        end
+        out := key as u32*
+        out[0] = found as u32
+        ret 0
+    end
+
+    func pthread_key_delete(key: u32): int:
+        if key >= KEYS_MAX as u32:
+            ret EINVAL
+        end
+        g := _key_entry(key as i64)
+        _mlock(_st + ST_KEY_LOCK)
+        seq := _peek(g)
+        mut rc := EINVAL
+        if (seq & 1) == 1:
+            _poke(g + 8, 0)
+            atomic_store(g as i64*, seq + 1)
+            rc = 0
+        end
+        _munlock(_st + ST_KEY_LOCK)
+        ret rc
+    end
+
+    func pthread_getspecific(key: u32): void*:
+        if key >= KEYS_MAX as u32:
+            ret null
+        end
+        slot := _key_slot(__salam_tp(), key as i64)
+        if _peek(slot + 8) != atomic_load(_key_entry(key as i64) as i64*):
+            ret null
+        end
+        ret _peek(slot) as void*
+    end
+
+    func pthread_setspecific(key: u32, value: void*): int:
+        if key >= KEYS_MAX as u32:
+            ret EINVAL
+        end
+        seq := atomic_load(_key_entry(key as i64) as i64*)
+        if (seq & 1) == 0:
+            ret EINVAL
+        end
+        slot := _key_slot(__salam_tp(), key as i64)
+        _poke(slot + 8, seq)
+        _poke(slot, value as i64)
+        ret 0
+    end
+
+    func pthread_once(control: void*, init: void*): int:
+        p := control as i64
+        until true:
+            state := _ld32(p)
+            if state == ONCE_DONE:
+                ret 0
+            end
+            if state == 0:
+                if _cas32(p, 0, ONCE_RUNNING):
+                    __salam_call0(init)
+                    if _xchg32(p, ONCE_DONE) == ONCE_WAITERS:
+                        _futex(p, FUTEX_WAKE_PRIVATE, 0x7FFFFFFF, 0)
+                    end
+                    ret 0
+                end
+                continue
+            end
+            if state == ONCE_RUNNING and not _cas32(p, ONCE_RUNNING, ONCE_WAITERS):
+                continue
+            end
+            _futex(p, FUTEX_WAIT_PRIVATE, ONCE_WAITERS, 0)
+        end
     end
 
     func pthread_attr_init(attr: void*): int:

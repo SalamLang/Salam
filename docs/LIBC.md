@@ -125,22 +125,22 @@ constructors, calls `main` and passes its result to `exit`, which runs the
 
 ## What is in `std/libc`
 
-| File           | Contents                                                                                                             |
-| -------------- | -------------------------------------------------------------------------------------------------------------------- |
-| `libc.salam`   | System call numbers, startup, `exit`, `atexit`, `getenv`, `errno`, `syscall`, signals, `raise`, `abort`              |
-| `memory.salam` | A size-class allocator over `mmap` (`malloc`, `calloc`, `realloc`, `free`), `mem*` and `str*` functions              |
-| `stdio.salam`  | `read`/`write`/`open`/`close`, buffered `FILE` streams, `fgets`, `fseeko`, `opendir`/`readdir`                       |
-| `number.salam` | `strtol` family, `strtod`, `printf`/`snprintf`/`dprintf`, `clock_gettime`, `time`                                    |
-| `posix.salam`  | Files and directories, `stat`, pipes, `fork`, `execvp`, `waitpid`, `system`, `setenv`, `poll`, `sysconf`             |
-| `math.salam`   | `libm`: `exp`, `log`, `pow`, trigonometric and hyperbolic functions, rounding, `fmod`, `hypot`, `cbrt`               |
-| `thread.salam` | `pthread_*` threads, mutexes and condition variables over `clone` and `futex`, signal sets, `sigwait`, `sigprocmask` |
-| `int128.salam` | `__divti3`, `__udivti3`, `__modti3`, `__umodti3`: the 128-bit division the LLVM backend calls                        |
-| `net.salam`    | Sockets, `epoll`, `inotify`, `getaddrinfo` with a DNS resolver, `gethostbyname`, `inet_pton`/`inet_ntop`, byte order |
-| `time.salam`   | `localtime`, `mktime`, `gmtime`, `timegm`, `tzset`: time zones from TZif files and POSIX `TZ` strings                |
-| `spawn.salam`  | `posix_spawn`, `posix_spawnp`, their file actions and attributes, `popen`, `pclose`                                  |
-| `term.salam`   | `termios` (`tcgetattr`, `tcsetattr`, `cfmakeraw`, speeds), pseudo-terminals, `openpty`, `forkpty`, `login_tty`       |
-| `user.salam`   | `getpwuid`, `getpwnam` and their `_r` forms from `/etc/passwd`, `getrlimit`/`setrlimit`/`prlimit`, `truncate`        |
-| `dl.salam`     | `dlopen`, `dlsym`, `dlclose` that fail with a `dlerror` message, and `setlocale` for the C locale                    |
+| File           | Contents                                                                                                                    |
+| -------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| `libc.salam`   | System call numbers, startup, `exit`, `atexit`, `getenv`, `errno`, `syscall`, signals, `raise`, `abort`                     |
+| `memory.salam` | A size-class allocator over `mmap` (`malloc`, `calloc`, `realloc`, `free`), `mem*` and `str*` functions                     |
+| `stdio.salam`  | `read`/`write`/`open`/`close`, buffered `FILE` streams, `fgets`, `fseeko`, `opendir`/`readdir`                              |
+| `number.salam` | `strtol` family, `strtod`, `printf`/`snprintf`/`dprintf`, `clock_gettime`, `time`                                           |
+| `posix.salam`  | Files and directories, `stat`, pipes, `fork`, `execvp`, `waitpid`, `system`, `setenv`, `poll`, `sysconf`                    |
+| `math.salam`   | `libm`: `exp`, `log`, `pow`, trigonometric and hyperbolic functions, rounding, `fmod`, `hypot`, `cbrt`                      |
+| `thread.salam` | `pthread_*` threads, mutexes, condition variables, keys and `pthread_once` over `clone` and `futex`, signal sets, `sigwait` |
+| `int128.salam` | `__divti3`, `__udivti3`, `__modti3`, `__umodti3`: the 128-bit division the LLVM backend calls                               |
+| `net.salam`    | Sockets, `epoll`, `inotify`, `getaddrinfo` with a DNS resolver, `gethostbyname`, `inet_pton`/`inet_ntop`, byte order        |
+| `time.salam`   | `localtime`, `mktime`, `gmtime`, `timegm`, `tzset`: time zones from TZif files and POSIX `TZ` strings                       |
+| `spawn.salam`  | `posix_spawn`, `posix_spawnp`, their file actions and attributes, `popen`, `pclose`                                         |
+| `term.salam`   | `termios` (`tcgetattr`, `tcsetattr`, `cfmakeraw`, speeds), pseudo-terminals, `openpty`, `forkpty`, `login_tty`              |
+| `user.salam`   | Users and groups from `/etc/passwd` and `/etc/group` (`getpwnam`, `getgrgid`, `getgrouplist`, ...), rlimits, `truncate`     |
+| `dl.salam`     | `dlopen`, `dlsym`, `dlclose` that fail with a `dlerror` message, and `setlocale` for the C locale                           |
 
 `strtod` and the `%e`/`%f`/`%g` conversions reuse the exact decimal
 conversion in `std/conv/numfmt`, so `--libc=salam` prints and parses floating
@@ -207,6 +207,18 @@ The allocator, the stream list and each `FILE` take their locks only once a
 second thread has been started, so single-threaded programs pay a load and
 a branch. `fork` holds the allocator lock across the `clone` and clears
 every lock in the child.
+
+Thread-specific data has 128 keys (`PTHREAD_KEYS_MAX` in musl is 128 too;
+glibc has 1024). A global table holds each key's destructor and a sequence
+number that is odd while the key exists; each thread block holds a value and
+the sequence number it was stored under. Deleting a key bumps the number, so
+a later key in the same slot never sees an old value. When a thread ends,
+destructors run for every non-null value, up to four rounds, as POSIX asks;
+`exit` in the main thread does not run them, as in glibc.
+
+`pthread_once` keeps its state in the 4-byte `pthread_once_t`: 0 not run, 1
+running, 2 done, 3 running with waiters, who sleep on a futex until the first
+caller finishes.
 
 ## Names and addresses
 
@@ -293,14 +305,13 @@ Pseudo-terminals come from `/dev/ptmx`.
 
 ## Limits today
 
-- No `pthread_key_*` or `pthread_once` yet; the standard library does not
-  use them.
 - A static program cannot load shared libraries: `dlopen` and `dlsym` return
   null and `dlerror` says why, so `os.dl` reports `Supported()` as false.
   `link "dl"`, `link "rt"` and `link "util"` are accepted, since glibc 2.34
   moved those libraries into libc and `std/libc` has their functions.
 - Only the C locale: `setlocale` accepts `""`, `C`, `POSIX` and `C.UTF-8`.
-- Users come from `/etc/passwd` only; there are no group lookups yet.
+- Users and groups come from `/etc/passwd` and `/etc/group` only (no NSS,
+  so no LDAP or systemd-homed accounts).
 - No `strftime`; the standard library formats dates itself.
 - No `/etc/nsswitch.conf`: hosts are looked up in `/etc/hosts` and DNS only,
   and there is no `getnameinfo` yet.

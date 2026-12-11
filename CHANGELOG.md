@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- `--libc=salam` adds thread-specific data (`pthread_key_create`, `pthread_getspecific`, `pthread_setspecific`, `pthread_key_delete`, with destructors when a thread ends), `pthread_once`, and group lookups from `/etc/group`: `getgrgid`, `getgrnam`, their `_r` forms, `getgrouplist`, `initgroups`, `getgroups`, `setgroups` and `getegid`.
 - `--libc=salam` adds `statx`, `flock`, `sigpending`, a C-locale `setlocale`, and `dlopen`/`dlsym` that fail cleanly with a `dlerror` message; `link "dl"`, `"rt"` and `"util"` are accepted, and `os.dl` reports `Supported()` false in such builds.
 - `--libc=salam` starts processes and drives terminals: `posix_spawn`/`posix_spawnp` (a `CLONE_VM | CLONE_VFORK` child, with file actions and attributes), `popen`/`pclose`, a real `environ` symbol with `putenv` and `clearenv`, `termios`, pseudo-terminals (`posix_openpt`, `openpty`, `forkpty`), `getpwuid`/`getpwnam`, `getrlimit`/`setrlimit` and `truncate`. `os.process`, `os.pty`, `term`, `tui`, `hw.serial` and `sshd` now build without a C library. See docs/LIBC.md.
 - `--libc=salam` has sockets, `epoll`, `inotify` and name lookup: `getaddrinfo` reads `/etc/hosts` and `/etc/resolv.conf`, asks DNS over UDP with TCP fallback and orders the answers like glibc (RFC 6724), and `localtime`/`mktime` read TZif files and POSIX `TZ` strings, matching glibc in 23 zones from 1900 to 2100. Also `utimes`, `symlink`, `link`, `getppid`. See docs/LIBC.md.

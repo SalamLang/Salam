@@ -15,6 +15,7 @@ package libc
 
 extern:
     func salam_strtod(s: u8*, endp: void*): f64
+    func salam_strtod_inexact(): int
     func salam_dtoa_fmt(bits: u64, prec: int, kind: int, out: u8*, cap: int): int
 end
 
@@ -60,6 +61,256 @@ func _digit_val(c: u8): int:
         ret lc - 87
     end
     ret 99
+end
+
+func _is_dec(c: u8): bool:
+    ret c >= 48 and c <= 57
+end
+
+func _hexf_bits(m0: u64, e0: i64, sticky: bool, neg: bool): u64:
+    sign := neg ? (0x8000000000000000 as u64) : (0 as u64)
+    if m0 == (0 as u64):
+        ret sign
+    end
+    mut m := m0
+    mut e := e0
+    until (m & (0x8000000000000000 as u64)) == (0 as u64):
+        m <<= (1 as u64)
+        e--
+    end
+    big := e + 63
+    if big > 1023:
+        _errno(ERANGE)
+        ret sign | (0x7FF0000000000000 as u64)
+    end
+    mut keep := 53 as i64
+    if big < -1022:
+        keep = 53 - (-1022 - big)
+    end
+    if keep < 0:
+        _errno(ERANGE)
+        ret sign
+    end
+    shift := (64 - keep) as u64
+    mut q := 0 as u64
+    mut rem := m
+    if shift < (64 as u64):
+        q = m >> shift
+        rem = m & (((1 as u64) << shift) - (1 as u64))
+    end
+    half := (1 as u64) << (shift - (1 as u64))
+    if rem > half or (rem == half and (sticky or (q & (1 as u64)) != (0 as u64))):
+        q++
+    end
+    mut out := q
+    if big >= -1022:
+        out = (((big + 1023) as u64) << (52 as u64)) + q - ((1 as u64) << (52 as u64))
+    end
+    if out >= (0x7FF0000000000000 as u64):
+        _errno(ERANGE)
+        out = 0x7FF0000000000000 as u64
+    end
+    if out == (0 as u64) or (big < -1022 and (rem != (0 as u64) or sticky)):
+        _errno(ERANGE)
+    end
+    ret sign | out
+end
+
+func _set_end(endp: void*, at: u8*):
+    if endp != null:
+        e := endp as u64*
+        e[0] = at as u64
+    end
+end
+
+func _strtod_hex(s: u8*, at: int, neg: bool, endp: void*): f64:
+    mut i := at + 2
+    mut m := 0 as u64
+    mut e := 0 as i64
+    mut sticky := false
+    mut any := false
+    mut seen := false
+    until true:
+        c := s[i]
+        if c == 46 and not seen:
+            seen = true
+            i++
+            continue
+        end
+        v := _digit_val(c)
+        if v > 15:
+            break
+        end
+        any = true
+        if m < (0x1000000000000000 as u64):
+            m = (m << (4 as u64)) | (v as u64)
+            if seen:
+                e -= 4
+            end
+        else:
+            if v != 0:
+                sticky = true
+            end
+            if not seen:
+                e += 4
+            end
+        end
+        i++
+    end
+    if not any:
+        _set_end(endp, ((s as u64) + ((at + 1) as u64)) as u8*)
+        ret neg ? -0.0 : 0.0
+    end
+    if ((s[i] as int) | 32) == 112:
+        mut j := i + 1
+        mut es := 1 as i64
+        if s[j] == 43 or s[j] == 45:
+            if s[j] == 45:
+                es = -1
+            end
+            j++
+        end
+        if _is_dec(s[j]):
+            mut ev := 0 as i64
+            until _is_dec(s[j]):
+                if ev < (1000000000000000 as i64):
+                    ev = ev * 10 + ((s[j] as i64) - 48)
+                end
+                j++
+            end
+            e += es * ev
+            i = j
+        end
+    end
+    _set_end(endp, ((s as u64) + (i as u64)) as u8*)
+    ret _mfrom(_hexf_bits(m, e, sticky, neg))
+end
+
+func _dec_end(s: u8*, at: int): int:
+    mut k := at
+    mut digits := false
+    until _is_dec(s[k]):
+        k++
+        digits = true
+    end
+    if s[k] == 46:
+        mut k2 := k + 1
+        until _is_dec(s[k2]):
+            k2++
+            digits = true
+        end
+        if digits:
+            k = k2
+        end
+    end
+    if not digits:
+        ret at
+    end
+    if ((s[k] as int) | 32) == 101:
+        mut k3 := k + 1
+        if s[k3] == 43 or s[k3] == 45:
+            k3++
+        end
+        if _is_dec(s[k3]):
+            until _is_dec(s[k3]):
+                k3++
+            end
+            k = k3
+        end
+    end
+    ret k
+end
+
+func _nan_tail(s: u8*, at: int): int:
+    if s[at] != 40:
+        ret at
+    end
+    mut k := at + 1
+    until _is_dec(s[k]) or ((s[k] as int) | 32) >= 97 and ((s[k] as int) | 32) <= 122 or s[k] == 95:
+        k++
+    end
+    ret s[k] == 41 ? k + 1 : at
+end
+
+func _nonzero_digits(s: u8*, from: int, stop: int): bool:
+    mut k := from
+    until k < stop and (_is_dec(s[k]) or s[k] == 46):
+        if s[k] >= 49 and s[k] <= 57:
+            ret true
+        end
+        k++
+    end
+    ret false
+end
+
+func _c_strtod(s: u8*, endp: void*): f64:
+    mut i := 0
+    until _is_space(s[i]):
+        i++
+    end
+    mut j := i
+    neg := s[j] == 45
+    if s[j] == 43 or s[j] == 45:
+        j++
+    end
+    if s[j] == 48 and ((s[j + 1] as int) | 32) == 120:
+        ret _strtod_hex(s, j, neg, endp)
+    end
+    slot := [s as u64]
+    sp := slot as u64*
+    mut cut := _dec_end(s, j)
+    if cut == j or s[cut] != 95:
+        cut = -1
+    end
+    mut r := 0.0
+    if cut < 0:
+        r = salam_strtod(s, sp as void*)
+    else:
+        buf := malloc((cut + 1) as u64) as u8*
+        if buf == null:
+            _set_end(endp, s)
+            ret 0.0
+        else:
+            repeat cut in q:
+                buf[q] = s[q]
+            end
+            buf[cut] = 0 as u8
+            sp[0] = buf as u64
+            r = salam_strtod(buf, sp as void*)
+            sp[0] = (s as u64) + (sp[0] - (buf as u64))
+            free(buf as void*)
+        end
+    end
+    mut stop := (sp[0] - (s as u64)) as int
+    if r != r and stop >= 3:
+        tail := _nan_tail(s, stop)
+        if tail > stop + 2:
+            mut pneg := false
+            mut pover := false
+            pe := [0 as u64]
+            pep := pe as u64*
+            mut pv := _strtou(((s as u64) + ((stop + 1) as u64)) as u8*, pep as void*, 0, pneg, pover)
+            if pover:
+                pv = 0xFFFFFFFFFFFFFFFF as u64
+            end
+            if pep[0] == (s as u64) + ((tail - 1) as u64):
+                r = _mfrom(_mbits(r) | (pv & (0x000FFFFFFFFFFFFF as u64)))
+            end
+        end
+        stop = tail
+    end
+    if r == r and (_is_dec(s[j]) or (s[j] == 46 and _is_dec(s[j + 1]))):
+        mag := _mbits(r) & (0x7FFFFFFFFFFFFFFF as u64)
+        if mag == (0x7FF0000000000000 as u64):
+            _errno(ERANGE)
+        else mag == (0 as u64) and _nonzero_digits(s, j, stop):
+            _errno(ERANGE)
+        else mag != (0 as u64) and mag < (0x0010000000000000 as u64) and salam_strtod_inexact() != 0:
+            _errno(ERANGE)
+        end
+    end
+    _set_end(endp, ((s as u64) + (stop as u64)) as u8*)
+    ret r
 end
 
 func _strtou(s: u8*, endp: void*, base0: int, neg &: bool, over &: bool): u64:
@@ -542,11 +793,11 @@ export:
     end
 
     func strtod(s: u8*, endp: void*): f64:
-        ret salam_strtod(s, endp)
+        ret _c_strtod(s, endp)
     end
 
     func atof(s: u8*): f64:
-        ret salam_strtod(s, null)
+        ret _c_strtod(s, null)
     end
 
     func snprintf(

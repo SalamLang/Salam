@@ -1,6 +1,8 @@
 # One shape for every Salam app
 
-Status: proposed 2026-12-11. Builds on `UI_DSL.md`, `ROUTING.md` and
+Status: batch 1 (folders, `[web]`, placement warnings, `salam new`, one
+starter) and batch 2 (`load`, E308, E309, W319) implemented 2026-12-11; the
+later batches are proposed. Builds on `UI_DSL.md`, `ROUTING.md` and
 `SERVER.md`; where this file and those disagree, this file wins for project
 layout, render modes and data loading.
 
@@ -25,12 +27,12 @@ English and in Persian, differ only in `salam.toml`.
 
 ## Where things were (2026-12-11)
 
-| | page | spa | ssr |
-| --- | --- | --- | --- |
-| starter | one file, component and page together | `main.salam`, `pages/`, `components/` | `main.salam` with the header markup and a server func, `pages/` |
-| router | none | `mode = "hash"` in the source | history only, `--ssr` refuses hash |
-| data | none | a server func is E289 | server func called in a component |
-| browser call | none | synchronous request | synchronous request after hydration |
+|              | page                                  | spa                                   | ssr                                                             |
+| ------------ | ------------------------------------- | ------------------------------------- | --------------------------------------------------------------- |
+| starter      | one file, component and page together | `main.salam`, `pages/`, `components/` | `main.salam` with the header markup and a server func, `pages/` |
+| router       | none                                  | `mode = "hash"` in the source         | history only, `--ssr` refuses hash                              |
+| data         | none                                  | a server func is E289                 | server func called in a component                               |
+| browser call | none                                  | synchronous request                   | synchronous request after hydration                             |
 
 Already built and kept as they are:
 
@@ -77,13 +79,13 @@ brought in with `include` or `import`.
 Placement is checked in project mode (entry `main.salam`). The first release
 reports warnings; the next minor release makes them errors.
 
-| file | holds | moves elsewhere |
-| --- | --- | --- |
-| `main.salam` | `page:` with settings, chrome around `Outlet`, includes, imports | `server func` to `server/` (W307), a component to `components/` (W308) |
-| `pages/x.salam` | one pub route component and its route settings | `server func` to `server/` (W307), a private helper component to `components/` (W310), a mutable global to `stores/` (W311) |
-| `components/x.salam` | one pub component named after the file, private helpers | `server func` (W307), a second pub component or a name that does not match the file (W309), a mutable global (W311) |
-| `server/x.salam` | server funcs, their types, private helpers | a component or `page:` (E307) |
-| `stores/x.salam` | globals and the funcs that change them | a component or `page:` (E307), a `server func` (W307) |
+| file                 | holds                                                            | moves elsewhere                                                                                                             |
+| -------------------- | ---------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| `main.salam`         | `page:` with settings, chrome around `Outlet`, includes, imports | `server func` to `server/` (W307), a component to `components/` (W308)                                                      |
+| `pages/x.salam`      | one pub route component and its route settings                   | `server func` to `server/` (W307), a private helper component to `components/` (W310), a mutable global to `stores/` (W311) |
+| `components/x.salam` | one pub component named after the file, private helpers          | `server func` (W307), a second pub component or a name that does not match the file (W309), a mutable global (W311)         |
+| `server/x.salam`     | server funcs, their types, private helpers                       | a component or `page:` (E307)                                                                                               |
+| `stores/x.salam`     | globals and the funcs that change them                           | a component or `page:` (E307), a `server func` (W307)                                                                       |
 
 Filename and component name: `components/site_header.salam` holds
 `SiteHeader`; subfolders are free (`components/form/field.salam` holds
@@ -106,11 +108,11 @@ base = "/"
 server = ""          # address of the front server when the build has none
 ```
 
-| `web` | output | server funcs |
-| --- | --- | --- |
-| `static` | HTML per route, bundle, assets | run once at build time for each prerendered route; the results are in the page. A call that needs a live server (from a handler, or on a route with parameters and no `prerender`) is E289 unless a server address is set (below) |
-| `spa` | one shell page, bundle, assets, and `server` when the project has a server func | called from the browser; the generated server answers `/_salam/fn` and serves the shell for every route, no rendering |
-| `ssr` | `server` and `public/` | run during the render; the call cache carries the results to the browser |
+| `web`    | output                                                                          | server funcs                                                                                                                                                                                                                      |
+| -------- | ------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `static` | HTML per route, bundle, assets                                                  | run once at build time for each prerendered route; the results are in the page. A call that needs a live server (from a handler, or on a route with parameters and no `prerender`) is E289 unless a server address is set (below) |
+| `spa`    | one shell page, bundle, assets, and `server` when the project has a server func | called from the browser; the generated server answers `/_salam/fn` and serves the shell for every route, no rendering                                                                                                             |
+| `ssr`    | `server` and `public/`                                                          | run during the render; the call cache carries the results to the browser                                                                                                                                                          |
 
 - `page` is the old name of `static`. It is still read, with a note that says
   to write `static`.
@@ -173,28 +175,38 @@ end
 ```
 
 `load(F(args))` (Persian `بارگذاری`) takes one direct call of a server func
-and gives a `Load<T>`:
+and gives a `load.State<T>` from the std package `web.load` (Persian
+`بارگذاری.وضعیت`). The compiler adds the import when a component uses `load`.
 
-| field | meaning |
-| --- | --- |
-| `loading` | the call is on its way |
-| `ready` | `value` holds the answer |
-| `error` | the error text, empty when there is none |
-| `value` | the answer, the zero value of `T` until `ready` |
+| field     | Persian    | meaning                                                  |
+| --------- | ---------- | -------------------------------------------------------- |
+| `loading` | `در جریان` | the call is on its way                                   |
+| `ready`   | `آماده`    | `value` holds the answer                                 |
+| `error`   | `خطا`      | the error text, empty when there is none                 |
+| `value`   | `مقدار`    | the answer, the zero value of `T` until the first answer |
 
-| output | what happens |
-| --- | --- |
-| ssr | awaited during the render, within the render budget of `SERVER.md`; a result that arrives in time is in the call cache, so the first paint is `ready` and the browser does not fetch. A call that runs out of budget renders the `loading` branch, and the browser starts the call itself after hydration, as in spa |
-| static | resolved at build time for prerendered routes, same as ssr |
-| spa and web after hydration | asynchronous request; the region shows `loading`, then `ready` or `error` |
-| native | the stub call through `ssrclient`, then `ready` or `error` |
+| output                      | what happens                                                                                                                                                                                                                              |
+| --------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| ssr                         | awaited during the render; the result goes into the call cache, so the first paint is `ready` and the browser does not fetch. Falling back to the `loading` branch when a call runs past the render budget of `SERVER.md` is a later step |
+| static                      | resolved at build time for prerendered routes, same as ssr                                                                                                                                                                                |
+| spa and web after hydration | asynchronous request; the region shows `loading`, then `ready` or `error`                                                                                                                                                                 |
+| native                      | the stub call through `ssrclient`, then `ready` or `error`                                                                                                                                                                                |
 
-A new argument value starts a new call; an answer to an older call that
-arrives late is dropped. Leaving the component drops a pending answer.
+A new argument value starts a new call. While it runs, `value` keeps the
+previous answer and `loading` is true, so the view does not flash empty. An
+answer for arguments the view no longer shows is not used. After a handler
+calls a server func, every `load` in the page runs again the same way.
+
+In the browser the call is an asynchronous `XMLHttpRequest`. The answer is
+stored by function name and arguments, and the page re-renders when it
+arrives. A server answer embedded by ssr is used first, so a hydrated page
+does not fetch again.
 
 Rules:
 
 - E308: the argument of `load` must be a direct call of a server func.
+- E309: the server func returns a value and does not `throw`. An error a
+  caller should see belongs in the result, or the call belongs in a handler.
 - W319: a server func called directly in a component body, where it reads
   data. A direct call blocks the page while it waits; `load` does not. Server
   code (another server func) calls server funcs directly.
@@ -222,14 +234,14 @@ max_handler = 8
 max_props = 8
 ```
 
-| code | rule |
-| --- | --- |
-| W321 | a component or route has more than `max_elements` elements |
-| W322 | elements nested deeper than `max_depth` |
+| code | rule                                                                  |
+| ---- | --------------------------------------------------------------------- |
+| W321 | a component or route has more than `max_elements` elements            |
+| W322 | elements nested deeper than `max_depth`                               |
 | W323 | the same element subtree of 6 or more nodes appears twice in one file |
-| W324 | an event handler lambda has more than `max_handler` statements |
-| W325 | a component has more than `max_props` parameters |
-| W326 | a route component of more than 15 elements uses no component |
+| W324 | an event handler lambda has more than `max_handler` statements        |
+| W325 | a component has more than `max_props` parameters                      |
+| W326 | a route component of more than 15 elements uses no component          |
 
 The counts are structural (elements, statements), so formatting and comments
 do not change them. A limit can be raised in `salam.toml`, not turned off.
@@ -267,35 +279,41 @@ do not change them. A limit can be raised in `salam.toml`, not turned off.
 
 ## Diagnostics
 
-| code | kind | message |
-| --- | --- | --- |
-| E307 | error | `'%s' holds server or state code only; move '%s' to components/ or pages/` |
-| E308 | error | `load needs a direct call of a server func, like load(Forecast(city))` |
-| E310 | error | `router = "hash" cannot be used with web = "ssr"` |
-| W307 | warning | `server func '%s' belongs in server/` |
-| W308 | warning | `component '%s' belongs in components/` |
-| W309 | warning | `'%s' should hold one pub component named after the file` |
-| W310 | warning | `helper component '%s' of a route belongs in components/` |
-| W311 | warning | `shared state '%s' belongs in stores/` |
-| W321 to W326 | warning | section 4 |
-| W319 | warning | `server func '%s' is called directly in a component body; use load(...)` |
-| W320 | warning | `'%s' needs a browser; call it in 'on mount' or a handler` |
-| W327 | warning | `server func '%s' needs a live server, which a static build would not have` |
-| W328 | warning | `router = "hash" keeps this project from switching to web = "ssr"` |
+| code | kind    | message                                                                             |
+| ---- | ------- | ----------------------------------------------------------------------------------- |
+| E307 | error   | `'%s' holds server or state code only; move '%s' to components/ or pages/`          |
+| E308 | error   | `load() needs a server func call as its argument`                                   |
+| E309 | error   | `load() needs a server func that returns a value and does not throw; '%s' does not` |
+| E310 | error   | `router = "hash" cannot be used with web = "ssr"`                                   |
+| W307 | warning | `server func '%s' belongs in server/`                                               |
+| W308 | warning | `component '%s' belongs in components/`                                             |
+| W309 | warning | `'%s' should hold one pub component named after the file`                           |
+| W310 | warning | `helper component '%s' of a route belongs in components/`                           |
+| W311 | warning | `shared state '%s' belongs in stores/`                                              |
+| W319 | warning | `'%s' calls the server while the view renders`                                      |
+| W320 | warning | `'%s' needs a browser; call it in 'on mount' or a handler`                          |
+| W321 | warning | `'%s' has %d elements, more than %d`                                                |
+| W322 | warning | `'%s' nests elements deeper than %d`                                                |
+| W323 | warning | `these elements repeat the ones at line %d`                                         |
+| W324 | warning | `this handler has %d statements, more than %d`                                      |
+| W325 | warning | `component '%s' has %d props, more than %d`                                         |
+| W326 | warning | `route '%s' has %d elements and uses no component`                                  |
+| W327 | warning | `server func '%s' needs a live server, which a static build would not have`         |
+| W328 | warning | `router = "hash" keeps this project from switching to web = "ssr"`                  |
 
 Each message has a Persian text in `compiler/i18n.salam` and an error fixture in
 `tests/en/page/errors/` with its Persian twin.
 
 ## Order of work
 
-| batch | content |
-| --- | --- |
-| 1 | `web = static`, `[web]` table, `server/` and `stores/` folders, placement warnings W307 to W311 and E307, `salam new`, one starter for every mode |
-| 2 | `load` (web asynchronous path, ssr and static through the call cache, native), E308, W319 |
-| 3 | static builds run server funcs at build time; spa builds ship the functions only server |
-| 4 | size rules W321 to W326, `[lint]`, portability W320, W327, W328, E310 |
-| 5 | `salam fix --structure`, "Extract component" in the language server |
-| 6 | the site app moves to this layout; the warnings become errors in the next minor release |
+| batch | content                                                                                                                                           |
+| ----- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1     | `web = static`, `[web]` table, `server/` and `stores/` folders, placement warnings W307 to W311 and E307, `salam new`, one starter for every mode |
+| 2     | `load` (web asynchronous path, ssr through the call cache, native), E308, E309, W319                                                              |
+| 3     | static builds run server funcs at build time; spa builds ship the functions only server                                                           |
+| 4     | size rules W321 to W326, `[lint]`, portability W320, W327, W328, E310                                                                             |
+| 5     | `salam fix --structure`, "Extract component" in the language server                                                                               |
+| 6     | the site app moves to this layout; the warnings become errors in the next minor release                                                           |
 
 The site builds with the repository's own `./salam`, so it can move as soon
 as a batch is merged.

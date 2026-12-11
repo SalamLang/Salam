@@ -14,9 +14,48 @@ except `--sign`, which also reads the `salam.toml` next to that file.
 | ---------------------------- | ----------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------- |
 | `[package]`                  | `name`, `version`, `salam` (oldest compiler, such as `">=0.7.0"`), `kind` (`"lib"` builds a shared library) | the package manager and `salam build`; see [PACKAGES.md](PACKAGES.md) |
 | `[lib]`                      | `export_pub`                                                                                                | library builds                                                        |
-| `[project]`                  | `type` (`cli`, `http`, `dsl`), `platforms`, `web`                                                           | `salam build`, `run` and `check`                                      |
+| `[project]`                  | `type` (`cli`, `http`, `dsl`), `platforms`, `web` (`static`, `spa`, `ssr`)                                  | `salam build`, `run` and `check`                                      |
+| `[web]`                      | `router` (`history`, `hash`), `base`, `server`                                                              | page builds of a project folder                                       |
+| `[lint]`                     | `max_elements`, `max_depth`, `max_handler`, `max_props`                                                     | page builds of a project folder                                       |
 | `[design]`                   | `design`                                                                                                    | page builds                                                           |
 | `[dependencies]`, `[native]` | see [PACKAGES.md](PACKAGES.md)                                                                              | the package manager                                                   |
+
+## [project] web and [web]
+
+`web` says how a page project is served. The source is the same for every
+value; see [design/APP_SHAPE.md](design/APP_SHAPE.md).
+
+| `web`    | build                                                         |
+| -------- | ------------------------------------------------------------- |
+| `static` | one HTML file per route (the default; `page` is the old name) |
+| `spa`    | one page that switches routes in the browser                  |
+| `ssr`    | `dist/server` renders every page, plus `dist/public`          |
+
+`[web]` holds the settings that depend on where the app is hosted:
+
+| key      | meaning                                                                                               |
+| -------- | ----------------------------------------------------------------------------------------------------- |
+| `router` | `history` (clean paths, the default) or `hash` (`#/path`, any static host); `hash` with `ssr` is E310 |
+| `base`   | the path the app is served under, such as `/app`                                                      |
+| `server` | address of the server that answers server funcs when the build has none; a `server` in `page:` wins   |
+
+`mode` and `base` in `page:` still work. When `page:` sets a `mode` that differs from
+`router`, the build stops with E264.
+
+## [lint]
+
+The limits of the size warnings W321 to W326 in page code. A value raises or
+lowers a limit; a rule cannot be turned off.
+
+| key            | default | warning                                      |
+| -------------- | ------- | -------------------------------------------- |
+| `max_elements` | 40      | W321: a component or route has more elements |
+| `max_depth`    | 6       | W322: elements nest deeper                   |
+| `max_handler`  | 8       | W324: an event handler has more statements   |
+| `max_props`    | 8       | W325: a component has more parameters        |
+
+W323 (the same 6 or more elements twice in one file) and W326 (a route of more
+than 15 elements that uses no component) have fixed limits.
 
 ## [app]: the identity every platform shares
 

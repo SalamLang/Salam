@@ -1,0 +1,447 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package libc
+
+const T_SELF := 0
+const T_ERRNO := 8
+const T_TID := 16
+const T_FN := 48
+const T_ARG := 56
+const T_RESULT := 64
+const T_STATE := 72
+const T_MAP := 80
+const T_MAPLEN := 88
+const T_NEXT := 96
+
+const TS_RUN := 0
+const TS_DETACHED := 1
+const TS_DONE := 2
+
+const CLONE_THREAD_FLAGS := 0x3D0F00
+const FUTEX_WAIT := 0
+const FUTEX_WAIT_PRIVATE := 128
+const FUTEX_WAKE_PRIVATE := 129
+const FUTEX_WAIT_ABS := 393
+const STACK_DEFAULT := 8388608
+const STACK_MIN := 16384
+const MUTEX_RECURSIVE := 1
+const M_TYPE := 8
+const M_OWNER := 16
+const M_DEPTH := 24
+const EBUSY := 16
+const EAGAIN := 11
+const EDEADLK := 35
+const ESRCH := 3
+const ETIMEDOUT := 110
+
+func _futex(addr: i64, op: int, val: i64, ts: i64): i64:
+    mut bits := 0 as i64
+    if op == FUTEX_WAIT_ABS:
+        bits = 0xFFFFFFFF
+    end
+    ret _sys6(SYS_FUTEX, addr, op as i64, val & 0xFFFFFFFF, ts, 0, bits)
+end
+
+func _mlock_slow(c: i64):
+    p := c as i64*
+    until atomic_swap(p, 2 as i64) != 0:
+        _futex(c, FUTEX_WAIT_PRIVATE, 2, 0)
+    end
+end
+
+func _mlock(c: i64):
+    if atomic_cas(c as i64*, 0 as i64, 1 as i64):
+        ret
+    end
+    _mlock_slow(c)
+end
+
+func _munlock(c: i64):
+    if atomic_swap(c as i64*, 0 as i64) == 2:
+        _futex(c, FUTEX_WAKE_PRIVATE, 1, 0)
+    end
+end
+
+func _rlock(c: i64):
+    if _get(ST_THREADED) == 0:
+        ret
+    end
+    me := __salam_tp()
+    if _peek(c + 8) == me:
+        _poke(c + 16, _peek(c + 16) + 1)
+        ret
+    end
+    _mlock(c)
+    _poke(c + 8, me)
+    _poke(c + 16, 1)
+end
+
+func _runlock(c: i64):
+    if _get(ST_THREADED) == 0 or _peek(c + 8) != __salam_tp():
+        ret
+    end
+    d := _peek(c + 16) - 1
+    _poke(c + 16, d)
+    if d == 0:
+        _poke(c + 8, 0)
+        _munlock(c)
+    end
+end
+
+func _iolock():
+    _rlock(_st + ST_IO_LOCK)
+end
+
+func _iounlock():
+    _runlock(_st + ST_IO_LOCK)
+end
+
+func _dead_push(t: i64):
+    _mlock(_st + ST_THR_LOCK)
+    _poke(t + T_NEXT, _get(ST_DEAD))
+    _set(ST_DEAD, t)
+    _munlock(_st + ST_THR_LOCK)
+end
+
+func _dead_reap():
+    if _get(ST_DEAD) == 0:
+        ret
+    end
+    _mlock(_st + ST_THR_LOCK)
+    mut link := _st + ST_DEAD
+    until _peek(link) != 0:
+        t := _peek(link)
+        if (_peek(t + T_TID) & 0xFFFFFFFF) == 0:
+            _poke(link, _peek(t + T_NEXT))
+            _sys(SYS_MUNMAP, _peek(t + T_MAP), _peek(t + T_MAPLEN), 0)
+        else:
+            link = t + T_NEXT
+        end
+    end
+    _munlock(_st + ST_THR_LOCK)
+end
+
+func _thr_finish(t: i64, r: i64):
+    _poke(t + T_RESULT, r)
+    if not atomic_cas((t + T_STATE) as i64*, TS_RUN as i64, TS_DONE as i64):
+        _dead_push(t)
+    end
+    until true:
+        _sys(SYS_EXIT, 0, 0, 0)
+    end
+end
+
+func _stack_size(attr: i64): i64:
+    mut size := attr != 0 ? _peek(attr) : _get(ST_STACK_DEF)
+    if size == 0:
+        size = STACK_DEFAULT
+    end
+    ret (size + PAGE - 1) & -(PAGE as i64)
+end
+
+func _wait_tid(t: i64):
+    until true:
+        tid := _peek(t + T_TID) & 0xFFFFFFFF
+        if tid == 0:
+            break
+        end
+        _futex(t + T_TID, FUTEX_WAIT, tid, 0)
+    end
+end
+
+func _cond_wait(c: i64, m: i64, abstime: i64): int:
+    seq := atomic_load(c as i64*)
+    recursive := _peek(m + M_TYPE) == MUTEX_RECURSIVE
+    depth := _peek(m + M_DEPTH)
+    if recursive:
+        _poke(m + M_OWNER, 0)
+        _poke(m + M_DEPTH, 0)
+    end
+    _munlock(m)
+    mut r := 0 as i64
+    if abstime == 0:
+        r = _futex(c, FUTEX_WAIT_PRIVATE, seq, 0)
+    else:
+        r = _futex(c, FUTEX_WAIT_ABS, seq, abstime)
+    end
+    _mlock_slow(m)
+    if recursive:
+        _poke(m + M_OWNER, __salam_tp())
+        _poke(m + M_DEPTH, depth)
+    end
+    ret r == -ETIMEDOUT ? ETIMEDOUT : 0
+end
+
+func _fork_locks(child: bool):
+    if child:
+        _set(ST_HEAP_LOCK, 0)
+        _set(ST_IO_LOCK, 0)
+        _set(ST_IO_OWNER, 0)
+        _set(ST_IO_DEPTH, 0)
+        _set(ST_THR_LOCK, 0)
+        _set(ST_DEAD, 0)
+        mut f := _get(ST_FILES)
+        until f != 0:
+            memset((f + F_LOCK) as void*, 0, 24 as u64)
+            f = _fget(f, F_NEXT)
+        end
+        _poke(__salam_tp() + T_TID, _sys(SYS_GETTID, 0, 0, 0))
+        ret
+    end
+    _munlock(_st + ST_HEAP_LOCK)
+end
+
+export:
+    func __salam_thread_main(t: i64):
+        r := __salam_call1r(_peek(t + T_FN) as void*, _peek(t + T_ARG) as void*)
+        _thr_finish(t, r as i64)
+    end
+
+    func pthread_create(out: void*, attr: void*, start: void*, arg: void*): int:
+        _set(ST_THREADED, 1)
+        _dead_reap()
+        size := _stack_size(attr as i64)
+        total := PAGE + size + ST_SIZE
+        m := _map(total)
+        if m == 0:
+            ret EAGAIN
+        end
+        _sys(SYS_MPROTECT, m, PAGE, 0)
+        t := m + PAGE + size
+        _poke(t + T_SELF, t)
+        _poke(t + T_FN, start as i64)
+        _poke(t + T_ARG, arg as i64)
+        _poke(t + T_MAP, m)
+        _poke(t + T_MAPLEN, total)
+        if attr != null and _peek((attr as i64) + 8) == TS_DETACHED:
+            _poke(t + T_STATE, TS_DETACHED)
+        end
+        sp := t - 16
+        _poke(sp, (&__salam_thread_main) as i64)
+        _poke(sp + 8, t)
+        r := __salam_clone(CLONE_THREAD_FLAGS, sp, t + T_TID, t + T_TID, t)
+        if _fail(r):
+            _sys(SYS_MUNMAP, m, total, 0)
+            ret -r as int
+        end
+        _poke(out as i64, t)
+        ret 0
+    end
+
+    func pthread_join(th: void*, result: void*): int:
+        t := th as i64
+        if t == 0:
+            ret ESRCH
+        end
+        if t == __salam_tp():
+            ret EDEADLK
+        end
+        _wait_tid(t)
+        if result != null:
+            _poke(result as i64, _peek(t + T_RESULT))
+        end
+        _sys(SYS_MUNMAP, _peek(t + T_MAP), _peek(t + T_MAPLEN), 0)
+        ret 0
+    end
+
+    func pthread_detach(th: void*): int:
+        t := th as i64
+        if t == 0:
+            ret ESRCH
+        end
+        if not atomic_cas((t + T_STATE) as i64*, TS_RUN as i64, TS_DETACHED as i64):
+            _dead_push(t)
+        end
+        ret 0
+    end
+
+    func pthread_self(): void*:
+        ret __salam_tp() as void*
+    end
+
+    func pthread_equal(a: void*, b: void*): int:
+        ret a == b ? 1 : 0
+    end
+
+    func pthread_exit(result: void*):
+        _thr_finish(__salam_tp(), result as i64)
+    end
+
+    func pthread_attr_init(attr: void*): int:
+        a := attr as i64
+        _poke(a, _stack_size(0))
+        _poke(a + 8, TS_RUN)
+        ret 0
+    end
+
+    func pthread_attr_destroy(_attr: void*): int:
+        ret 0
+    end
+
+    func pthread_attr_setstacksize(attr: void*, size: u64): int:
+        if size < (STACK_MIN as u64):
+            ret EINVAL
+        end
+        _poke(attr as i64, size as i64)
+        ret 0
+    end
+
+    func pthread_attr_getstacksize(attr: void*, size: u64*): int:
+        size[0] = _peek(attr as i64) as u64
+        ret 0
+    end
+
+    func pthread_attr_setdetachstate(attr: void*, state: int): int:
+        if state != TS_RUN and state != TS_DETACHED:
+            ret EINVAL
+        end
+        _poke((attr as i64) + 8, state as i64)
+        ret 0
+    end
+
+    func pthread_setattr_default_np(attr: void*): int:
+        _set(ST_STACK_DEF, _peek(attr as i64))
+        ret 0
+    end
+
+    func pthread_mutexattr_init(attr: void*): int:
+        p := attr as i32*
+        p[0] = 0
+        ret 0
+    end
+
+    func pthread_mutexattr_settype(attr: void*, kind: int): int:
+        if kind < 0 or kind > 2:
+            ret EINVAL
+        end
+        p := attr as i32*
+        p[0] = kind
+        ret 0
+    end
+
+    func pthread_mutexattr_destroy(_attr: void*): int:
+        ret 0
+    end
+
+    func pthread_mutex_init(mutex: void*, attr: void*): int:
+        m := mutex as i64
+        memset(mutex, 0, 32 as u64)
+        if attr != null:
+            p := attr as i32*
+            _poke(m + M_TYPE, p[0] as i64)
+        end
+        ret 0
+    end
+
+    func pthread_mutex_destroy(_mutex: void*): int:
+        ret 0
+    end
+
+    func pthread_mutex_lock(mutex: void*): int:
+        m := mutex as i64
+        if _peek(m + M_TYPE) == MUTEX_RECURSIVE:
+            me := __salam_tp()
+            if _peek(m + M_OWNER) == me:
+                _poke(m + M_DEPTH, _peek(m + M_DEPTH) + 1)
+                ret 0
+            end
+            _mlock(m)
+            _poke(m + M_OWNER, me)
+            _poke(m + M_DEPTH, 1)
+            ret 0
+        end
+        _mlock(m)
+        ret 0
+    end
+
+    func pthread_mutex_trylock(mutex: void*): int:
+        m := mutex as i64
+        if _peek(m + M_TYPE) == MUTEX_RECURSIVE:
+            me := __salam_tp()
+            if _peek(m + M_OWNER) == me:
+                _poke(m + M_DEPTH, _peek(m + M_DEPTH) + 1)
+                ret 0
+            end
+            if not atomic_cas(m as i64*, 0 as i64, 1 as i64):
+                ret EBUSY
+            end
+            _poke(m + M_OWNER, me)
+            _poke(m + M_DEPTH, 1)
+            ret 0
+        end
+        ret atomic_cas(m as i64*, 0 as i64, 1 as i64) ? 0 : EBUSY
+    end
+
+    func pthread_mutex_unlock(mutex: void*): int:
+        m := mutex as i64
+        if _peek(m + M_TYPE) == MUTEX_RECURSIVE:
+            d := _peek(m + M_DEPTH) - 1
+            _poke(m + M_DEPTH, d)
+            if d > 0:
+                ret 0
+            end
+            _poke(m + M_OWNER, 0)
+        end
+        _munlock(m)
+        ret 0
+    end
+
+    func pthread_cond_init(cond: void*, _attr: void*): int:
+        _poke(cond as i64, 0)
+        ret 0
+    end
+
+    func pthread_cond_destroy(_cond: void*): int:
+        ret 0
+    end
+
+    func pthread_cond_signal(cond: void*): int:
+        c := cond as i64
+        atomic_add(c as i64*, 1 as i64)
+        _futex(c, FUTEX_WAKE_PRIVATE, 1, 0)
+        ret 0
+    end
+
+    func pthread_cond_broadcast(cond: void*): int:
+        c := cond as i64
+        atomic_add(c as i64*, 1 as i64)
+        _futex(c, FUTEX_WAKE_PRIVATE, 0x7FFFFFFF, 0)
+        ret 0
+    end
+
+    func pthread_cond_timedwait(cond: void*, mutex: void*, abstime: void*): int:
+        ret _cond_wait(cond as i64, mutex as i64, abstime as i64)
+    end
+
+    func pthread_cond_wait(cond: void*, mutex: void*): int:
+        ret _cond_wait(cond as i64, mutex as i64, 0)
+    end
+
+    func pthread_sigmask(how: int, set: void*, old: void*): int:
+        r := _sys6(SYS_RT_SIGPROCMASK, how as i64, set as i64, old as i64, 8, 0, 0)
+        ret _fail(r) ? -r as int : 0
+    end
+
+    func sigprocmask(how: int, set: void*, old: void*): int:
+        ret _ret(_sys6(SYS_RT_SIGPROCMASK, how as i64, set as i64, old as i64, 8, 0, 0)) as int
+    end
+
+    func flockfile(fp: void*):
+        _rlock((fp as i64) + F_LOCK)
+    end
+
+    func funlockfile(fp: void*):
+        _runlock((fp as i64) + F_LOCK)
+    end
+end

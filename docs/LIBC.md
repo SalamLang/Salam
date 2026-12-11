@@ -84,6 +84,7 @@ constructors, calls `main` and passes its result to `exit`, which runs the
 | `number.salam` | `strtol` family, `strtod`, `printf`/`snprintf`/`dprintf`, `clock_gettime`, `time`                        |
 | `posix.salam`  | Files and directories, `stat`, pipes, `fork`, `execvp`, `waitpid`, `system`, `setenv`, `poll`, `sysconf` |
 | `math.salam`   | `libm`: `exp`, `log`, `pow`, trigonometric and hyperbolic functions, rounding, `fmod`, `hypot`, `cbrt`   |
+| `int128.salam` | `__divti3`, `__udivti3`, `__modti3`, `__umodti3`: the 128-bit division the LLVM backend calls            |
 
 `strtod` and the `%e`/`%f`/`%g` conversions reuse the exact decimal
 conversion in `std/conv/numfmt`, so `--libc=salam` prints and parses floating
@@ -130,8 +131,6 @@ call in 400.
   need `pthread_*`, which comes next together with thread-local `errno` and a
   locked allocator.
 - No sockets, `dlopen`, `getaddrinfo`, `popen` or `posix_spawn` yet.
-- The LLVM backend may call the 128-bit integer helpers (`__divti3` and
-  friends), which are not there yet; the native backend does not need them.
 - `link` libraries cannot be used: a C library is built against a C library.
 - When a program uses a C function `std/libc` does not define, the link fails
   and the error names the function; build that program with `--libc=system`.

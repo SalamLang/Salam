@@ -63,6 +63,8 @@ func main:
     println math.Exp(1.5), math.Log(10.0), math.Log10(2.0), math.Pow(2.0, 0.5), math.Pow(1.5, 40.0)
     println math.Asin(0.3), math.Acos(-0.7), math.Hypot(3.0, 4.0), math.Floor(-2.5), math.Round(2.5)
     println math.Mod(10.0, 3.0), math.Sin(1.0e22), math.Exp(-745.0), math.Log(0.0)
+    big := os.Args().Len() as i128 + 1000000000000000000000000000000
+    println big / 7, big % 7, -big / 7, -big % 7, (big as u128) / (os.Args().Len() + 2) as u128
     printf("%5d|%-4s|%.3f|%x|%c|%%\n", 7, "ab", 2.0 / 3.0, 255, 66)
     println os.Run("exit 3")
     ret 5

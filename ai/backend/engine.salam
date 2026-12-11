@@ -21,6 +21,8 @@ import mem
 import conv
 import sync
 import time
+import os
+import io
 
 include aiact "activity.salam"
 include aieffort "effort.salam"
@@ -33,6 +35,7 @@ const RESUME_MAX := 3
 const RESUME_PREFIX := "(automatic continuation)"
 const RESUME_NOTE := "(automatic continuation) Your previous reply was cut off by a technical interruption, not by the user. Continue exactly where you stopped. Do not repeat what you already wrote or did; if you were in the middle of a task, carry on with it and finish it. Answer in the same language as before."
 const TRACE_FIELD_MAX := 200000
+const STATE_DIR := "/tmp/salam-ai-turns"
 
 mut ENGINE_HOST := "127.0.0.1"
 mut ENGINE_PORT := 4096
@@ -176,6 +179,104 @@ func with_note(base: str, effort: str): str:
     NOTED.Put(key, merged)
     _n := sync.Unlock(LOCK)
     ret merged
+end
+
+func state_file(sid: str): str:
+    if sid.Len() == 0 or sid.Len() > 80:
+        ret ""
+    end
+    mut i := 0
+    until i < sid.Len():
+        c := sid[i] as int
+        if not ((c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or
+            c == 95 or c == 45):
+            ret ""
+        end
+        i++
+    end
+    ret STATE_DIR + "/" + sid + ".json"
+end
+
+func save_state(
+    sid: str, agent: str, text: str, model: str, parts: str, system: str, tools: str, variant: str
+):
+    path := state_file(sid)
+    if path.Len() == 0:
+        ret
+    end
+    _d := os.MkdirAll(STATE_DIR)
+    mut m := Vector {} as Vector<str>
+    m.Push(json.Member("agent", agent))
+    m.Push(json.Member("text", text))
+    m.Push(json.Member("model", model))
+    m.Push(json.Member("parts", parts))
+    m.Push(json.Member("system", system))
+    m.Push(json.Member("tools", tools))
+    m.Push(json.Member("variant", variant))
+    body := json.Object(m)
+    _w := io.WriteFile(path, body)
+    for_each_free(m)
+    release(body)
+    release(path)
+end
+
+func for_each_free(items: Vector<str>):
+    each s in items:
+        release(s)
+    end
+end
+
+func drop_state(sid: str):
+    path := state_file(sid)
+    if path.Len() == 0:
+        ret
+    end
+    _r := os.Remove(path)
+    release(path)
+end
+
+func load_state(sid: str): bool:
+    _h := sync.Lock(LOCK)
+    have := SESSION_PROMPT.Has(sid)
+    _i := sync.Unlock(LOCK)
+    if have:
+        ret true
+    end
+    path := state_file(sid)
+    if path.Len() == 0:
+        ret false
+    end
+    data := io.ReadFile(path)
+    release(path)
+    if data.Len() == 0:
+        ret false
+    end
+    text := json.Get(data, "text")
+    if text.Len() == 0:
+        release(data)
+        ret false
+    end
+    agent := json.Get(data, "agent")
+    model := json.Get(data, "model")
+    parts := json.Get(data, "parts")
+    system := json.Get(data, "system")
+    tools := json.Get(data, "tools")
+    variant := json.Get(data, "variant")
+    release(data)
+    _l := sync.Lock(LOCK)
+    if not SESSION_PROMPT.Has(sid):
+        key := str.Clone(sid)
+        SESSION_PROMPT.Put(key, text)
+        SESSION_PARTS.Put(key, parts)
+        SESSION_AGENT.Put(key, agent)
+        SESSION_MODEL.Put(key, model)
+        SESSION_SYSTEM.Put(key, system)
+        SESSION_TOOLS.Put(key, tools)
+        SESSION_VARIANT.Put(key, variant)
+        SESSION_TRY.Put(key, 1)
+    end
+    _u := sync.Unlock(LOCK)
+    ret true
 end
 
 func put_json(b &: str.StringBuilder, s: str):
@@ -505,6 +606,9 @@ func remember(
         _q := SESSION_RESUMES.Remove(sid)
     end
     _u := sync.Unlock(LOCK)
+    if fresh:
+        save_state(sid, agent, text, model, parts, system, tools, variant)
+    end
 end
 
 func post_prompt(
@@ -1060,6 +1164,7 @@ pub func Fallbacks(): int:
 end
 
 pub func Retry(sid: str): bool:
+    _have := load_state(sid)
     now := time.NowMillis()
     _l := sync.Lock(LOCK)
     if SESSION_RETRY_AT.Has(sid) and now - SESSION_RETRY_AT.Get(sid) < 4000:
@@ -1257,6 +1362,7 @@ pub func Forget(sid: str):
     _p := SESSION_PROMPT.Remove(sid)
     _q := SESSION_PARTS.Remove(sid)
     _u := sync.Unlock(LOCK)
+    drop_state(sid)
 end
 
 pub func Abort(sid: str):
@@ -1384,11 +1490,15 @@ pub func Poll(sid: str): Reply:
     mut out := Reply {}
     mut known := false
     busy := busy_now(sid, known)
-    r := call("GET", "/session/" + sid + "/message", "", SEND_MS)
+    path := "/session/" + sid + "/message"
+    r := call("GET", path, "", SEND_MS)
+    mem.Free(path as void*)
     if r.status == 0 or not known:
+        drop_body(r)
         ret out
     end
     if not ok_status(r):
+        drop_body(r)
         out.failed = not busy
         out.done = out.failed
         ret out
@@ -1439,9 +1549,11 @@ pub func Poll(sid: str): Reply:
                     kind := text_of(p, "type")
                     if kind == "text" and not flag(p, "synthetic"):
                         t := text_of(p, "text")
-                        if str.Trim(t).Len() > 0:
+                        trimmed := str.Trim(t)
+                        if trimmed.Len() > 0:
                             pieces.Push(t)
                         end
+                        mem.Free(trimmed as void*)
                     else kind == "tool":
                         out.acted = true
                         status := text_of(field(p, "state"), "status")
@@ -1458,7 +1570,9 @@ pub func Poll(sid: str): Reply:
     free_value(list)
     release(r.body)
     mut emptied := false
+    pieces.Free()
     if out.text.Len() > 0 and hollow(out.text):
+        mem.Free(out.text as void*)
         out.text = ""
         emptied = true
     end

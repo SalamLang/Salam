@@ -82,6 +82,129 @@ func sink_round(g &: Ng, inner &: Vector<int>): bool:
     ret changed
 end
 
+func ldm_note(g &: Ng, ub &: Vector<int>, v: int, b: int):
+    if v < 0 or v >= ub.Len() or ub[v] == -2:
+        ret
+    end
+    if b < 0 or g.b_order[b] < 0:
+        ub[v] = -2
+    else ub[v] == -1:
+        ub[v] = b
+    else ub[v] != b:
+        ub[v] = intersect(g, ub[v], b)
+    end
+end
+
+func ldm_use_blocks(g &: Ng, ub &: Vector<int>):
+    repeat g.v_kind.Len():
+        ub.Push(-1)
+    end
+    each b in g.b_rpo:
+        mut i := g.b_first[b]
+        until i >= 0:
+            op := g.i_op[i]
+            if op == OP_PHI:
+                ps := g.i_ps[i]
+                repeat g.i_pcount[i] in q:
+                    ldm_note(g, ub, g.pool[ps + 2 * q], g.pool[ps + 2 * q + 1])
+                end
+            else:
+                m := val_mask(op)
+                if (m & 1) != 0: ldm_note(g, ub, g.i_a[i], b) end
+                if (m & 2) != 0: ldm_note(g, ub, g.i_b[i], b) end
+                if (m & 4) != 0: ldm_note(g, ub, g.i_c[i], b) end
+                if op == OP_CMP64 or op == OP_ADC64:
+                    ldm_note(g, ub, g.i_d[i] as int, b)
+                end
+                if op == OP_CALL:
+                    ps2 := g.i_ps[i]
+                    repeat g.i_pcount[i] in q2:
+                        ldm_note(g, ub, g.pool[ps2 + 3 * q2], b)
+                    end
+                end
+            end
+            i = g.i_next[i]
+        end
+    end
+end
+
+func ldm_block_writes(g &: Ng, from: int): bool:
+    mut i := from
+    until i >= 0:
+        if mem_write(g, i):
+            ret true
+        end
+        i = g.i_next[i]
+    end
+    ret false
+end
+
+func ldm_reaches(g &: Ng, b: int, i: int, at: int): bool:
+    mut x := at
+    repeat 16:
+        if g.b_npred[x] != 1:
+            ret false
+        end
+        x = g.b_pred[g.b_ps[x]]
+        if x == b:
+            ret not ldm_block_writes(g, g.i_next[i])
+        end
+        if ldm_block_writes(g, g.b_first[x]):
+            ret false
+        end
+    end
+    ret false
+end
+
+func ldm_target(g &: Ng, inner &: Vector<int>, b: int, i: int, use: int): int:
+    mut c := use
+    repeat 32:
+        if c < 0 or c == b or not dominates(g, b, c):
+            ret -1
+        end
+        if inner[c] == inner[b] and ldm_reaches(g, b, i, c):
+            ret c
+        end
+        c = g.b_idom[c]
+    end
+    ret -1
+end
+
+func ldm_pass(g &: Ng, inner &: Vector<int>): bool:
+    mut ub := Vector {} as Vector<int>
+    ldm_use_blocks(g, ub)
+    mut changed := false
+    mut k := g.b_rpo.Len() - 1
+    until k >= 0:
+        b := g.b_rpo[k]
+        mut j := g.b_last[b]
+        until j >= 0:
+            pv := g.i_prev[j]
+            r := g.i_res[j]
+            if g.i_op[j] == OP_LOAD and r >= 0 and ub[r] >= 0 and ub[r] != b and
+                (g.i_f[j] & (IF_VOLATILE | IF_ATOMIC)) == 0:
+                c := ldm_target(g, inner, b, j, ub[r])
+                if c >= 0:
+                    mut at := g.b_first[c]
+                    until at >= 0 and g.i_op[at] == OP_PHI:
+                        at = g.i_next[at]
+                    end
+                    if at >= 0:
+                        ins_unlink(g, j)
+                        g.i_op[j] = OP_LOAD
+                        ins_before(g, at, j)
+                        changed = true
+                    end
+                end
+            end
+            j = pv
+        end
+        k--
+    end
+    ub.Free()
+    ret changed
+end
+
 func sink_pass(g &: Ng): bool:
     build_dom(g)
     nb := g.b_first.Len()
@@ -112,7 +235,7 @@ func sink_pass(g &: Ng): bool:
     l.inl.Free()
     l.wl.Free()
     l.succ.Free()
-    mut changed := false
+    mut changed := not g.off_ldmove and ldm_pass(g, inner)
     repeat 4:
         if not sink_round(g, inner):
             break

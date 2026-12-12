@@ -60,9 +60,15 @@ addresses, large immediates and memory operands. The allocator's sixteen
 integer IDs map onto `x0`-`x7` (arguments), `x8` (the indirect-result
 register, which carries a struct return), `x9`/`x10` (its spill scratch) and
 `x19`-`x22` (callee-saved); its float IDs map onto `v0`-`v7` and `v16`-`v23`,
-all caller-saved, so `d8`-`d15` are never touched. Every function keeps a
-frame record (`x29`/`x30`), slots are addressed from `sp`, incoming stack
-arguments from `x29`.
+all caller-saved, so `d8`-`d15` are never touched. Six more float registers,
+`v26`-`v31`, exist only for AArch64 (the allocator's numbers 32 to 37,
+`SALAM_NG_OFF=hivec` leaves them out): twenty in all, which keeps a
+four-by-four unrolled matrix kernel almost entirely in registers. A float
+constant that a loop without calls reads from read-only data is loaded once in
+front of the loop into a register the loop leaves free (at most six;
+`SALAM_NG_OFF=a64kf`). Every
+function keeps a frame record (`x29`/`x30`), slots are addressed from `sp`,
+incoming stack arguments from `x29`.
 
 Flags need care because the machine instructions follow x86 semantics. A
 condition is translated by looking at what set the flags: after `cmp`/`sub`
@@ -71,11 +77,21 @@ after a logical op it is known to be clear, and after a float compare the
 x86 unsigned conditions become ARM's ordered/unordered ones. ALU ops only use
 the flag-setting form (`adds`, the flag-setting `and`, or a trailing `tst`
 for `orr`/`eor`)
-when a later instruction reads the flags. Narrow (8/16-bit) compares shift
-both operands to the top of a 32-bit register first, which keeps signed and
-unsigned order. Division emulates x86's `rdx:rax` pair with `sdiv`/`udiv`
-plus an `msub` only when the remainder is used; a 32-bit move to the same register still emits `mov wN, wN`,
-since that is what zero-extends. Atomics are `ldaxr`/`stlxr` loops.
+when a later instruction reads the flags. A narrow (8/16-bit) bit test is
+`tst` with the width's mask, and a narrow compare zero- or sign-extends the
+second operand inside `cmp` when the first is already extended
+(`SALAM_NG_OFF=a64byte` shifts both operands to the top of a 32-bit register,
+which the other narrow forms still do), and `x ^ -1` is `mvn`
+(`SALAM_NG_OFF=a64mvn`). Division emulates x86's `rdx:rax` pair with `sdiv`/`udiv`
+plus an `msub` only when the remainder is used. A 32-bit division by a
+constant multiplies with `umull` (`SALAM_NG_OFF=a64umull`). A 32-bit move to
+the same register emits `mov wN, wN`, since that is what zero-extends, unless
+a 32-bit ALU op in the same block already wrote the register; a sign extension
+of a value known to be non-negative is such a move (`SALAM_NG_OFF=a64sxz`). A
+`> 0` or `<= 0` test of a non-negative value becomes `cbnz`/`cbz`
+(`SALAM_NG_OFF=a64nz`), and a 64-bit shift or multiply feeds a 32-bit add or
+logical op without a separate instruction (`SALAM_NG_OFF=a64wfuse`). Atomics
+are `ldaxr`/`stlxr` loops.
 
 On macOS the same code goes into a Mach-O object with
 `ARM64_RELOC_BRANCH26`, `PAGE21`/`PAGEOFF12` and their GOT forms, and an
@@ -361,7 +377,7 @@ instruction selection: `float` and `double` are retyped to `i32` and `i64`
 becomes a call to the compiler-rt style helper (`__addsf3`, `__muldf3`,
 `__ltdf2`, `__floatsidf`, `__fixdfdi`, `__extendsfdf2`, and so on; `fmod` for
 remainder). Negation flips the sign bit. Atomic read-modify-write operations
-are plain loads and stores, which is correct for one hart (the helpers
+are plain loads and stores, which is correct for one hardware thread (the helpers
 `__salam_rmw8_*` and `__salam_cas8` for 64-bit ones are emitted into the object).
 C structs go by value the ilp32 way: up to 8 bytes in one or two `a` registers
 (the first word in a register and the rest on the stack when only one is left),
@@ -1339,7 +1355,10 @@ operation that reads them, after a block's first branch, or inside the
 short jumps a block's own lowering contains (an atomic retry loop, a
 select's branch). A function with a critical edge that would need moves
 (no predecessor or successor of its own to hold them) is allocated again
-without splitting; that happens in about one function in three hundred.
+without splitting; that happens in about one function in three hundred. ARM32 first
+tries to allocate with `r10` and `r11`, which spill code needs as scratch
+registers; a function that spills or splits that way is allocated again
+without the two, splitting included.
 
 The encoder rotates small loop headers into the latch so
 loops are bottom-tested (a header of up to ten instructions with one early
@@ -1580,7 +1599,7 @@ ret end` at the top of a recursive AST walk) tests that parameter before
 - `SALAM_NG_DUMP=main salam build app.salam --backend=native` prints the
   optimized IR of `main`. Function names are the mangled ones you see in the
   listing, and a comma-separated list dumps several functions.
-- `SALAM_NG_OFF=gvn,ifc,slp,thread,inline,sroa,tailrec,selfinl,unroll,licm,unswitch,lle,dbits,idiom,rvec,iss,runroll,widen,sink,lhoist,mlp,ipcp,belady,aload,lsr,lcse,range,split,mmchain,inl1,afwd,lpro,lsf,scse,lpre,dtest,fch,p2div,aggbonus,rot,bitsimp,xsplit,lreas,swtab,allocep,dse,sxadd,rmw,mtie,usim,inlunr,chain,selhoist,mpre,dloop,lvec,vnarrow,shoist,asplit,pst,sfld,isite,chst,fastx,sscale,ccse,kstr,nowr,crng,jload,mxun,gbase,bcmp,mreas,dcse,aggres,tiny,kbr,paddr,izero,istore,stfwd,seltie,cpref,llphi,memaddr,vshv,lvhoist,vcount,viv,loopinl,cpelim,tord,vrev,cdown,tfold,mexit,sqself,vsign,redinv,ldcmp,phix,selinc,wweb,wwdep,wwtr,tdup,padjmp,dtst,zins,ndiv,niv,cmp64,adc64,rvc,avx2,rasp,hotpath,inlnest,spromo,ypack,ysum,winv,zxcmp,cpspill,scdead,yzext,uswsel,vex3,vabs,vdemor,lvnsw,vblend,xfree,lvunr,vtail,vkpool,remat,sse41,shbudg,aggphi,spfold,uifz,mulp2,lhloc,runfdiv,eqrng,lpeel,divh,lvfi,andbr,nswinf,karr,bigmul,fpneg,dvrdx,dvsel,x86idx,x86adc,x86mul,x86tst,x86inv,x86shd,x86bor,x86lf,x86mem,llmul,heapa,fminm,fpsat,bfreq`
+- `SALAM_NG_OFF=gvn,ifc,slp,thread,inline,sroa,tailrec,selfinl,unroll,licm,unswitch,lle,dbits,idiom,rvec,iss,runroll,widen,sink,lhoist,mlp,ipcp,belady,aload,lsr,lcse,range,split,mmchain,inl1,afwd,lpro,lsf,scse,lpre,dtest,fch,p2div,aggbonus,rot,bitsimp,xsplit,lreas,swtab,allocep,dse,sxadd,rmw,mtie,usim,inlunr,chain,selhoist,mpre,dloop,lvec,vnarrow,shoist,asplit,pst,sfld,isite,chst,fastx,sscale,ccse,kstr,nowr,crng,jload,mxun,gbase,bcmp,mreas,dcse,aggres,tiny,kbr,paddr,izero,istore,stfwd,seltie,cpref,llphi,memaddr,vshv,lvhoist,vcount,viv,loopinl,cpelim,tord,vrev,cdown,tfold,mexit,sqself,vsign,redinv,ldcmp,phix,selinc,wweb,wwdep,wwtr,tdup,padjmp,dtst,zins,ndiv,niv,cmp64,adc64,rvc,avx2,rasp,hotpath,inlnest,spromo,ypack,ysum,winv,zxcmp,cpspill,scdead,yzext,uswsel,vex3,vabs,vdemor,lvnsw,vblend,xfree,lvunr,vtail,vkpool,remat,sse41,shbudg,aggphi,spfold,uifz,mulp2,lhloc,runfdiv,eqrng,lpeel,divh,lvfi,andbr,nswinf,karr,bigmul,fpneg,dvrdx,dvsel,x86idx,x86adc,x86mul,x86tst,x86inv,x86shd,x86bor,x86lf,x86mem,llmul,heapa,fminm,fpsat,bfreq,hivec`
   turns optimizer passes off, which is the quickest way to find the pass
   behind a wrong result. `lcse` is the load part of value numbering and
   `split` the loop live-range splitting in the allocator and `rasp` the

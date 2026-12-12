@@ -1,6 +1,7 @@
 package nativegen
 
 const A64_KH_MAX := 4
+const A64_KF_MAX := 6
 
 pub struct A64Kh:
     pub pos: Vector<int> = Vector {}
@@ -13,6 +14,7 @@ pub struct A64Kh:
     pub ndef: Vector<int> = Vector {}
     pub cand: Vector<i64> = Vector {}
     pub cuse: Vector<int> = Vector {}
+    pub fsz: Vector<int> = Vector {}
 end
 
 func a64_mov_words(v0: i64, x: bool): int:
@@ -106,13 +108,110 @@ func a64_kh_note(k &: A64Kh, v: i64):
     k.cuse.Push(1)
 end
 
-func a64_kh_reg(k &: A64Kh, lp: int, v: i64): int:
+func a64_kh_reg(k &: A64Kh, lp: int, v: i64, fp: bool): int:
     repeat k.key.Len() in q:
-        if k.lp[q] == lp and k.key[q] == v:
+        if k.lp[q] == lp and k.key[q] == v and (k.fsz[q] != 0) == fp:
             ret k.reg[q]
         end
     end
     ret -1
+end
+
+func a64_kf_key_of(g &: Ng, o &: Mc, i: int): i64:
+    op := o.op[i]
+    if (op != M_FOP_RM and op != M_FLD) or o.mk[i] != MK_RIP or o.msym[i] != g.sym_ro or
+        (o.sz[i] != 4 and o.sz[i] != 8) or o.r0[i] < VBASE:
+        ret -1
+    end
+    ret o.md[i] * (2 as i64) + (o.sz[i] == 8 ? (1 as i64) : (0 as i64))
+end
+
+func a64_kf_live(g &: Ng, l &: Lp, mark: int, h: int): int:
+    mut seen := Vector {} as Vector<bool>
+    repeat g.v_kind.Len():
+        seen.Push(false)
+    end
+    mut n := 0
+    mut i0 := g.b_first[h]
+    until i0 >= 0 and g.i_op[i0] == OP_PHI:
+        if is_flt(g, g.i_ty[i0]) or is_vec(g, g.i_ty[i0]):
+            n++
+        end
+        i0 = g.i_next[i0]
+    end
+    each b in g.b_rpo:
+        if l.inl[b] != mark:
+            continue
+        end
+        mut i := g.b_first[b]
+        until i >= 0:
+            m := val_mask(g.i_op[i])
+            repeat 3 in q:
+                mut v := -1
+                if q == 0 and (m & 1) != 0: v = g.i_a[i] end
+                if q == 1 and (m & 2) != 0: v = g.i_b[i] end
+                if q == 2 and (m & 4) != 0: v = g.i_c[i] end
+                if v >= 0 and not seen[v] and
+                    (g.v_kind[v] == VK_ARG or
+                        (g.v_kind[v] == VK_INS and l.inl[g.i_blk[g.v_def[v]]] != mark)) and
+                    (is_flt(g, g.v_ty[v]) or is_vec(g, g.v_ty[v])):
+                    seen[v] = true
+                    n++
+                end
+            end
+            i = g.i_next[i]
+        end
+    end
+    seen.Free()
+    ret n
+end
+
+func a64_kf_plan(g &: Ng, k &: A64Kh, l &: Lp, mark: int, q: int, h: int, at: int): bool:
+    mut budget := 12 - a64_kf_live(g, l, mark, h)
+    if budget > A64_KF_MAX:
+        budget = A64_KF_MAX
+    end
+    if budget <= 0:
+        ret false
+    end
+    k.cand.Clear()
+    k.cuse.Clear()
+    repeat g.b_first.Len() in b:
+        if k.inner[b] != q or g.mc.bstart[b] < 0:
+            continue
+        end
+        mut i := g.mc.bstart[b]
+        until i < g.mc.bend[b]:
+            if g.mc.op[i] == M_CALL or g.mc.op[i] == M_CALLR:
+                ret false
+            end
+            kv := a64_kf_key_of(g, g.mc, i)
+            if kv != (-1 as i64):
+                a64_kh_note(k, kv)
+            end
+            i++
+        end
+    end
+    mut any := false
+    until budget > 0 and k.cand.Len() > 0:
+        mut best := -1
+        repeat k.cand.Len() in c:
+            if best < 0 or k.cuse[c] > k.cuse[best]:
+                best = c
+            end
+        end
+        v := k.cand[best]
+        _rc := k.cand.RemoveAt(best)
+        _ru := k.cuse.RemoveAt(best)
+        k.pos.Push(at)
+        k.key.Push(v)
+        k.reg.Push(xmm(g))
+        k.lp.Push(q)
+        k.fsz.Push((v & (1 as i64)) != (0 as i64) ? 8 : 4)
+        budget--
+        any = true
+    end
+    ret any
 end
 
 func a64_kh_plan(g &: Ng, k &: A64Kh): bool:
@@ -155,6 +254,16 @@ func a64_kh_plan(g &: Ng, k &: A64Kh): bool:
         if pt < 0 or g.i_op[pt] != OP_BR or g.i_b[pt] != h:
             continue
         end
+        mut at := g.mc.bend[p]
+        if at > g.mc.bstart[p] and g.mc.op[at - 1] == M_JMP:
+            at--
+        end
+        if a64_on(g, A64_OFF_KF) and a64_kf_plan(g, k, l, mark, q2, h, at):
+            any = true
+        end
+        if not a64_on(g, A64_OFF_KH):
+            continue
+        end
         live := lp_pressure(g, l, mark, h, seen2, q2 + 1)
         mut budget := 12 - live
         if budget > A64_KH_MAX:
@@ -185,10 +294,6 @@ func a64_kh_plan(g &: Ng, k &: A64Kh): bool:
         if calls and budget > 2:
             budget = 2
         end
-        mut at := g.mc.bend[p]
-        if at > g.mc.bstart[p] and g.mc.op[at - 1] == M_JMP:
-            at--
-        end
         until budget > 0 and k.cand.Len() > 0:
             mut best := -1
             repeat k.cand.Len() in c:
@@ -206,6 +311,7 @@ func a64_kh_plan(g &: Ng, k &: A64Kh): bool:
             k.key.Push(v)
             k.reg.Push(gpr(g))
             k.lp.Push(q2)
+            k.fsz.Push(0)
             budget--
             any = true
         end
@@ -277,7 +383,12 @@ func a64_const_hoist(g &: Ng):
         repeat k.pos.Len() in q:
             if k.pos[q] == i:
                 g.mc_loc = i < n ? o.loc[i] : -1
-                _m := e_ri(g, M_MOV_RI, 8, k.reg[q], k.key[q])
+                if k.fsz[q] == 0:
+                    _m := e_ri(g, M_MOV_RI, 8, k.reg[q], k.key[q])
+                else:
+                    _f := e_rm(g, M_FLD, k.fsz[q], k.reg[q],
+                        Mem { k = MK_RIP, sym = g.sym_ro, d = k.key[q] / (2 as i64) })
+                end
             end
         end
         nidx.Push(g.mc.op.Len())
@@ -286,6 +397,23 @@ func a64_const_hoist(g &: Ng):
         end
         g.mc_loc = o.loc[i]
         op := o.op[i]
+        fv := a64_kf_key_of(g, o, i)
+        if fv != (-1 as i64) and k.mib[i] >= 0 and k.inner[k.mib[i]] >= 0:
+            fr := a64_kh_reg(k, k.inner[k.mib[i]], fv, true)
+            if fr >= 0:
+                if op == M_FOP_RM:
+                    fj := mi_clone(g, o, i)
+                    g.mc.op[fj] = M_FOP_RR
+                    g.mc.r1[fj] = fr
+                    g.mc.mk[fj] = MK_NONE
+                else o.r0[i] < nv and k.ndef[o.r0[i]] == 1:
+                    k.ren[o.r0[i]] = fr
+                else:
+                    _fc := e_rr(g, M_FMOV_RR, o.sz[i], o.r0[i], fr)
+                end
+                continue
+            end
+        end
         mut b := -1
         if op == M_MOV_RI or op == M_ALU_RI or op == M_IMUL_RRI:
             b = 0
@@ -300,7 +428,7 @@ func a64_const_hoist(g &: Ng):
         end
         mut hr := -1
         if lpq >= 0 and v != (-1 as i64):
-            hr = a64_kh_reg(k, lpq, v)
+            hr = a64_kh_reg(k, lpq, v, false)
         end
         if hr < 0:
             _c := mi_clone(g, o, i)
@@ -362,4 +490,5 @@ func a64_const_hoist(g &: Ng):
     k.ndef.Free()
     k.cand.Free()
     k.cuse.Free()
+    k.fsz.Free()
 end

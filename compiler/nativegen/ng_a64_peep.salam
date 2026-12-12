@@ -11,6 +11,9 @@ const A64_OFF_SHOP := 32
 const A64_OFF_LIMM := 64
 const A64_OFF_KH := 128
 const A64_OFF_MULH := 256
+const A64_OFF_EXT := 512
+const A64_EXT_UXTW := 0x4000
+const A64_EXT_SXTW := 0xC000
 const A64_MULH_U := 512
 const A64_MULH_S := 513
 
@@ -46,6 +49,9 @@ func a64_off_bits(off: str): int:
     end
     if str.Contains(off, "a64mulh"):
         b |= A64_OFF_MULH
+    end
+    if str.Contains(off, "a64ext"):
+        b |= A64_OFF_EXT
     end
     ret b
 end
@@ -269,6 +275,8 @@ func a64_fuse(g &: Ng, a &: A64):
         a.cb.Push(-1)
         a.fu.Push(0)
         a.fa.Push(-1)
+        a.fc.Push(-1)
+        a.ix.Push(-1)
     end
     mut lpos := Vector {} as Vector<int>
     a64_label_pos(g, lpos)
@@ -295,47 +303,127 @@ func a64_fuse(g &: Ng, a &: A64):
     end
     msub := a64_on(g, A64_OFF_MSUB)
     shop := a64_on(g, A64_OFF_SHOP)
-    if not msub and not shop:
+    ext := a64_on(g, A64_OFF_EXT) and a64_on(g, A64_OFF_RRO)
+    if not msub and not shop and not ext:
         lpos.Free()
         ret
     end
     mut lin := Vector {} as Vector<i64>
     a64_liveness(g, lpos, lin)
-    repeat n - 1 in j:
-        k := j + 1
+    repeat n in j:
+        if a.skip[j]:
+            continue
+        end
         oj := g.mc.op[j]
-        if a.skip[j] or a.skip[k] or a.fu[j] != 0 or g.mc.op[k] != M_ALU_RR or g.mc.mk[k] != MK_NONE or g.mc.sz[k] != g.mc.sz[j] or
-            g.mc.sz[k] < 4:
+        if ext and (oj == M_MOVSX_RR or oj == M_MOV_RR or oj == M_MOVZX_RR):
+            a64_fold_ext(g, a, lpos, lin, j)
+            continue
+        end
+        mul := msub and (oj == M_IMUL_RR and g.mc.cc[j] == 0 or oj == M_IMUL_RRI)
+        shf := shop and oj == M_SHIFT_RI and a64_fold_op(oj, g.mc.cc[j])
+        if not mul and not shf or a.fu[j] != 0 or g.mc.mk[j] != MK_NONE or g.mc.sz[j] < 4:
+            continue
+        end
+        mut k := j + 1
+        until k < n and g.mc.op[k] == M_NOP:
+            k++
+        end
+        if k >= n or a.skip[k] or g.mc.op[k] != M_ALU_RR or g.mc.mk[k] != MK_NONE or
+            g.mc.sz[k] != g.mc.sz[j]:
             continue
         end
         ck := g.mc.cc[k]
         t := g.mc.r0[j]
         d := g.mc.r0[k]
-        if not a64_gpr(t) or not a64_gpr(d) or d == t or g.mc.r1[k] != t or a64_src(g, k) != d:
+        x := a64_src(g, k)
+        y := g.mc.r1[k]
+        if not a64_gpr(t) or not a64_gpr(d) or not a64_gpr(x) or not a64_gpr(y) or x == y:
             continue
         end
-        if msub and (oj == M_IMUL_RR or oj == M_IMUL_RRI) and (ck == ALU_ADD or ck == ALU_SUB) and
-            g.mc.mk[j] == MK_NONE and (oj == M_IMUL_RRI or g.mc.cc[j] == 0):
-            if flags_needed(g, k) or not a64_dead_after(g, lpos, lin, k, t):
-                continue
-            end
-            a.fu[k] = A64_FU_MADD
-            a.fa[k] = j
-            a.skip[j] = true
+        commutes := ck == ALU_ADD or (shf and (ck == ALU_AND or ck == ALU_OR or ck == ALU_XOR))
+        mut other := -1
+        if y == t:
+            other = x
+        else x == t and commutes:
+            other = y
+        end
+        if other < 0 or not (ck == ALU_ADD or ck == ALU_SUB or (shf and commutes)):
             continue
         end
-        if shop and oj == M_SHIFT_RI and a64_fold_op(oj, g.mc.cc[j]) and
-            (ck == ALU_ADD or ck == ALU_SUB or ck == ALU_AND or ck == ALU_OR or ck == ALU_XOR):
-            if flags_needed(g, k) or not a64_dead_after(g, lpos, lin, k, t):
-                continue
-            end
-            a.fu[k] = A64_FU_SHOP
-            a.fa[k] = j
-            a.skip[j] = true
+        if flags_needed(g, k) or (d != t and not a64_dead_after(g, lpos, lin, k, t)):
+            continue
         end
+        a.fu[k] = mul ? A64_FU_MADD : A64_FU_SHOP
+        a.fa[k] = j
+        a.fc[k] = other
+        a.skip[j] = true
     end
     lpos.Free()
     lin.Free()
+end
+
+func a64_ext_use(g &: Ng, k: int, t: int): bool:
+    op := g.mc.op[k]
+    mut size := g.mc.sz[k]
+    if op == M_LDZX or op == M_LDSX:
+        size = g.mc.sz2[k]
+    else op == M_ST:
+        if g.mc.r1[k] == t:
+            ret false
+        end
+    else op == M_ALU_RM:
+        if g.mc.r0[k] == t:
+            ret false
+        end
+    else op != M_LD and op != M_STI:
+        ret false
+    end
+    ret g.mc.mk[k] == MK_BI and g.mc.mi[k] == t and g.mc.mb[k] >= 0 and g.mc.mb[k] != t and
+        g.mc.md[k] == (0 as i64) and size <= 8 and (g.mc.ms[k] == 1 or g.mc.ms[k] == size)
+end
+
+func a64_fold_ext(g &: Ng, a &: A64, lpos &: Vector<int>, lin &: Vector<i64>, j: int):
+    op := g.mc.op[j]
+    mut opt := 0
+    if op == M_MOVSX_RR and g.mc.sz[j] == 8 and g.mc.sz2[j] == 4:
+        opt = A64_EXT_SXTW
+    else op == M_MOV_RR and g.mc.sz[j] == 4:
+        opt = A64_EXT_UXTW
+    else op == M_MOVZX_RR and g.mc.sz2[j] == 4:
+        opt = A64_EXT_UXTW
+    end
+    t := g.mc.r0[j]
+    s := g.mc.r1[j]
+    if opt == 0 or not a64_gpr(t) or not a64_gpr(s):
+        ret
+    end
+    mut uses := Vector {} as Vector<int>
+    mut defs := Vector {} as Vector<int>
+    mut k := j + 1
+    mut steps := 0
+    n := g.mc.op.Len()
+    until k < n and steps < 8:
+        o := g.mc.op[k]
+        if o == M_LABEL or o == M_JMP or o == M_JCC or o == M_CALL or o == M_CALLR or o == M_RET or
+            a.skip[k]:
+            break
+        end
+        if o != M_NOP:
+            mi_regs(g, k, uses, defs)
+            if a64_has(uses, t) or a64_has(defs, t) or a64_has(defs, s):
+                if a64_ext_use(g, k, t) and
+                    (a64_has(defs, t) or a64_dead_after(g, lpos, lin, k, t)):
+                    a.ix[k] = s | opt
+                    a.skip[j] = true
+                end
+                break
+            end
+            steps++
+        end
+        k++
+    end
+    uses.Free()
+    defs.Free()
 end
 
 func a64_fused(g &: Ng, a &: A64, k: int):
@@ -343,6 +431,7 @@ func a64_fused(g &: Ng, a &: A64, k: int):
     x := g.mc.sz[k] == 8
     d := axr(g.mc.r0[k])
     ck := g.mc.cc[k]
+    other := axr(a.fc[k])
     if a.fu[k] == A64_FU_MADD:
         mut rn := axr(a64_src(g, j))
         mut rm := axr(g.mc.r1[j])
@@ -355,7 +444,7 @@ func a64_fused(g &: Ng, a &: A64, k: int):
         if ck == ALU_SUB:
             b |= (0x8000 as i64)
         end
-        aw(a, b | rd_rn_rm(d, rn, rm) | ((d as i64) << (10 as i64)))
+        aw(a, b | rd_rn_rm(d, rn, rm) | ((other as i64) << (10 as i64)))
         ret
     end
     bits := x ? 64 : 32
@@ -378,7 +467,7 @@ func a64_fused(g &: Ng, a &: A64, k: int):
     aw(
         a,
         b2 | ((st as i64) << (22 as i64)) | ((s as i64) << (10 as i64)) | rd_rn_rm(
-            d, d, axr(a64_src(g, j))
+            d, other, axr(a64_src(g, j))
         )
     )
 end
@@ -404,11 +493,18 @@ func a64_rro(g &: Ng, a &: A64, i: int, rt: int, op: i64, size: int): bool:
     if ms != 1 and ms != size:
         ret false
     end
-    mut rg := (op & ~(0x01000000 as i64)) | (0x00206800 as i64)
+    mut rg := (op & ~(0x01000000 as i64)) | (0x00200800 as i64)
+    mut index := g.mc.mi[i]
+    if i < a.ix.Len() and a.ix[i] >= 0:
+        rg |= ((a.ix[i] & 0xE000) as i64)
+        index = a.ix[i] & 31
+    else:
+        rg |= (0x6000 as i64)
+    end
     if ms == size and size > 1:
         rg |= (0x1000 as i64)
     end
-    aw(a, rg | rd_rn_rm(rt, axr(g.mc.mb[i]), axr(g.mc.mi[i])))
+    aw(a, rg | rd_rn_rm(rt, axr(g.mc.mb[i]), axr(index)))
     ret true
 end
 

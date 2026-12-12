@@ -148,7 +148,8 @@ func test_fold(g &: Ng):
         lea := op == M_LEA and g.mc.sz[i] == 8 and g.mc.mk[i] == MK_BI and g.mc.mb[i] == r and
             g.mc.mi[i] < 0 and g.mc.md[i] >= (-2147483647 as i64) and
             g.mc.md[i] <= (2147483647 as i64)
-        alu := (op == M_ALU_RI or op == M_ALU_RR) and g.mc.mk[i] == MK_NONE and
+        alu := (((op == M_ALU_RI or op == M_ALU_RR) and g.mc.mk[i] == MK_NONE) or
+            (op == M_ALU_RM and g.arch == NG_ARCH_X86 and not g.off_x86tst)) and
             (g.mc.cc[i] == ALU_ADD or g.mc.cc[i] == ALU_SUB or g.mc.cc[i] == ALU_AND or
                 g.mc.cc[i] == ALU_OR or g.mc.cc[i] == ALU_XOR)
         if not lea and not alu:
@@ -302,6 +303,121 @@ func load_test_fold(g &: Ng):
         g.mc.cc[i] = ALU_CMP
         g.mc.imm[i] = 0 as i64
         g.mc.r0[i] = -1
+        g.mc.op[j] = M_NOP
+    end
+    refs.Free()
+    lpos.Free()
+    uses.Free()
+    defs.Free()
+end
+
+func rmw_mid_ok(g &: Ng, j: int, slot: int): bool:
+    op := g.mc.op[j]
+    if op == M_NOP or op == M_COPY or op == M_MOV_RR or op == M_MOV_RI or op == M_LEA:
+        ret true
+    end
+    if op == M_ALU_RR or op == M_ALU_RI or op == M_SHIFT_RI or op == M_IMUL_RR or
+        op == M_IMUL_RRI:
+        ret g.mc.mk[j] == MK_NONE
+    end
+    if op == M_LD or op == M_ST or op == M_STI or op == M_ALU_RM or op == M_ALU_MI or
+        op == M_ALU_MR:
+        ret g.mc.mk[j] == MK_FRAME and g.mc.mi[j] < 0 and g.mc.mb[j] != slot
+    end
+    ret false
+end
+
+func reg_touched(g &: Ng, j: int, r: int, uses &: Vector<int>, defs &: Vector<int>): bool:
+    mi_regs(g, j, uses, defs)
+    each u in uses:
+        if u == r:
+            ret true
+        end
+    end
+    each d in defs:
+        if d == r:
+            ret true
+        end
+    end
+    ret false
+end
+
+func spill_slot_at(g &: Ng, j: int, op: int): bool:
+    ret g.mc.op[j] == op and g.mc.mk[j] == MK_FRAME and g.mc.mi[j] < 0 and g.mc.sz[j] >= 4
+end
+
+func spill_rmw(g &: Ng):
+    mut refs := Vector {} as Vector<int>
+    mut lpos := Vector {} as Vector<int>
+    mut uses := Vector {} as Vector<int>
+    mut defs := Vector {} as Vector<int>
+    jump_refs(
+        g, refs, lpos
+    )
+    n := g.mc.op.Len()
+    repeat n in i:
+        r := g.mc.r0[i]
+        if not spill_slot_at(g, i, M_LD) or r < 0 or r >= 16:
+            continue
+        end
+        slot := g.mc.mb[i]
+        d := g.mc.md[i]
+        mut k := i + 1
+        mut lea := false
+        mut found := false
+        until k < n and not found:
+            op := g.mc.op[k]
+            cc := g.mc.cc[k]
+            if (op == M_ALU_RI or (op == M_ALU_RR and g.mc.r1[k] != r)) and g.mc.mk[k] == MK_NONE and
+                g.mc.r0[k] == r and g.mc.sz[k] >= 4 and cc != ALU_CMP and cc != ALU_SBBCMP and
+                cc != ALU_ADDCMP:
+                found = true
+            else op == M_LEA and g.mc.mk[k] == MK_BI and g.mc.mb[k] == r and g.mc.mi[k] < 0 and
+                g.mc.r0[k] >= 0 and g.mc.r0[k] < 16 and g.mc.md[k] >= (-2147483647 as i64) and
+                g.mc.md[k] <= (2147483647 as i64):
+                found = true
+                lea = true
+            else not rmw_mid_ok(g, k, slot) or reg_touched(g, k, r, uses, defs):
+                break
+            else:
+                k++
+            end
+        end
+        if not found:
+            continue
+        end
+        res := g.mc.r0[k]
+        mut j := k + 1
+        mut st := false
+        until j < n:
+            if spill_slot_at(g, j, M_ST) and g.mc.mb[j] == slot and g.mc.md[j] == d and
+                g.mc.r1[j] == res:
+                st = true
+                break
+            end
+            if not rmw_mid_ok(g, j, slot) or reg_touched(g, j, res, uses, defs):
+                break
+            end
+            j++
+        end
+        if not st or not reg_dead_after(g, j, res, lpos, uses, defs) or
+            (res != r and not reg_dead_after(g, k, r, lpos, uses, defs)) or
+            (lea and not flags_dead_after(g, k)):
+            continue
+        end
+        if lea:
+            g.mc.op[k] = M_ALU_MI
+            g.mc.cc[k] = ALU_ADD
+            g.mc.imm[k] = g.mc.md[k]
+        else g.mc.op[k] == M_ALU_RI:
+            g.mc.op[k] = M_ALU_MI
+        else:
+            g.mc.op[k] = M_ALU_MR
+        end
+        g.mc.sz[k] = 4
+        g.mc.r0[k] = -1
+        set_mem(g, k, frame_mem(slot, d))
+        g.mc.op[i] = M_NOP
         g.mc.op[j] = M_NOP
     end
     refs.Free()

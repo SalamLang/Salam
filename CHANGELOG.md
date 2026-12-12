@@ -59,6 +59,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- In the interpreter (`--backend=vm` and `--backend=tree`), `pthread_create` returns an error and `spawn` returns a zero handle when the system refuses a new thread, as in a native build. Before, both reported success and the later `join` or `pthread_detach` of a thread id that was never set stopped the program with SIGSEGV.
 - A Linux program that declares `dlopen`, `dlsym`, `dlclose` or `dlerror` itself builds with the system C library again under the default `--libc=auto`, instead of getting the failing `std/libc` stubs. `--libc=salam` is unchanged.
 - `strtod` and `atof` in `--libc=salam` read C99 hexadecimal floats (`0x1.8p1`, `0X1P3`), correctly rounded down to subnormals, stop at a `_` as C does instead of taking Salam's digit separators, and put the number in `nan(...)` into the NaN like glibc. Overflow, underflow and inexact subnormal results set `ERANGE`, as glibc does, and an exact subnormal keeps `errno`. On 43,100 test strings the value, end position and `errno` match glibc on x86_64, aarch64 and riscv64. `str.ToFloat` gave 0 for `"0x10"` in such builds.
 - The native riscv64 backend could take the wrong side of a float compare when a jump from another block reached the branch, so `math.Log(0.0)` gave -746.5 instead of `-inf` in a `--release` build. The branch now follows the jumps into it (up to 8 deep) to find its compare, and the compiler stops with an error if two of those paths reach it with different compares.

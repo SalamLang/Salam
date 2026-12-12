@@ -470,12 +470,24 @@ func op_call(
     end
     ensure_fn(v, s, a, sm.SigAt(s, sig).decl, ss, osc)
     recvn := at.Get(a, recv)
+    mark := v.ovr_node.Len()
+    moving := rhs != 0 and not is_ptr_ts(recvn.type_str) and lv_moves(v, s, a, recv) and (
+        lv_may_change(v, s, a, recv, 0) or lv_may_change(v, s, a, rhs, 0)
+    )
+    mut rv := make_llv("", "")
+    if moving:
+        lv_hold_place(v, s, a, recv)
+        rv = lv_expr(v, s, a, rhs)
+    end
     recvref := is_ptr_ts(recvn.type_str) ? lv_expr(v, s, a, recv).ref : lv_addr_of(v, s, a, recv).ptr
+    lv_release(v, mark)
     mut argsb := irb.Args1("ptr", recvref)
     if rhs != 0:
         sg := sm.SigAt(s, sig)
         mut pts := sg.params.Len() > 0 ? sm.ToString(s, sg.params.Get(0)) : ""
-        rv := lv_expr(v, s, a, rhs)
+        if not moving:
+            rv = lv_expr(v, s, a, rhs)
+        end
         if str.Len(pts) == 0:
             pts = rv.ts
         end
@@ -546,12 +558,27 @@ func lv_index_set(v &: Lv, s &: sm.Sema, a &: at.Ast, idx: int, value: int): boo
     end
     ensure_fn(v, s, a, sm.SigAt(s, sig).decl, ss, osc)
     an := at.Get(a, idxn.a)
-    recv := is_ptr_ts(an.type_str) ? lv_expr(v, s, a, idxn.a).ref : lv_addr_of(v, s, a, idxn.a).ptr
+    mark := v.ovr_node.Len()
+    moving := lv_moves(v, s, a, idxn.a) and (
+        lv_may_change(v, s, a, idx, 0) or lv_may_change(v, s, a, value, 0)
+    )
+    mut recv := ""
+    if moving:
+        lv_hold_place(v, s, a, idxn.a)
+    else:
+        recv = is_ptr_ts(an.type_str) ? lv_expr(
+            v, s, a, idxn.a
+        ).ref : lv_addr_of(v, s, a, idxn.a).ptr
+    end
     sg := sm.SigAt(s, sig)
     p0 := sm.ToString(s, sg.params.Get(0))
     p1 := sm.ToString(s, sg.params.Get(1))
     iv := conv(v, s, a, lv_expr(v, s, a, idxn.b), p0)
     vv := conv(v, s, a, lv_expr(v, s, a, value), p1)
+    if moving:
+        recv = lv_addr_of(v, s, a, idxn.a).ptr
+    end
+    lv_release(v, mark)
     fname := mangle(v, s, sname2, "operator_index_set", sig)
     irb.Call(
         v.ib,

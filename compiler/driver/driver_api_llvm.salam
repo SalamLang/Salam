@@ -359,6 +359,71 @@ func llvm_link_with_fallback(lgr: lg.Logger, opt &: Dr, llpath: str, o &: lv.Opt
     ret rc
 end
 
+func ll_program_links(
+    s &: sm.Sema,
+    lgr &: lg.Logger,
+    pack: lp.Langpack,
+    opt &: Dr,
+    a &: at.Ast,
+    prog: int,
+    lang: str,
+    table: cc.Table,
+    links &: Vector<str>,
+    kinds &: Vector<str>,
+    parse_lgr &: lg.Logger
+): bool:
+    g_native_skip = false
+    g_native_failed = false
+    g_native_target = opt.llvm_target
+    g_native_cc = ""
+    g_native_extra.Clear()
+    mut xl := ""
+    if EmbeddedExtralibs(opt.llvm_target, xl):
+        g_native_bundled = xl
+    end
+    if str.Len(opt.llvm_target) > 0:
+        pm.SetNativePlatform(pm.PlatformOfTriple(opt.llvm_target))
+        g_native_cc = "clang"
+        g_native_extra.Push("--target=" + opt.llvm_target)
+        mut nsr := ""
+        if sm.FindSysroot(opt.llvm_target, nsr):
+            g_native_extra.Push("--sysroot=" + nsr)
+        end
+    end
+    ll_gather_links(s, lgr, pack, opt.input, a, prog, lang, table, links, kinds, parse_lgr)
+    if g_native_failed:
+        ret false
+    end
+    native_expand(links, kinds)
+    ret true
+end
+
+func libc_early_gap(
+    s &: sm.Sema,
+    lgr &: lg.Logger,
+    pack: lp.Langpack,
+    opt &: Dr,
+    a &: at.Ast,
+    prog: int,
+    lang: str,
+    table: cc.Table
+): bool:
+    mut links := Vector {} as Vector<str>
+    mut kinds := Vector {} as Vector<str>
+    mut quiet := lg.New(lg.LOG_OFF, false)
+    g_native_probe = true
+    found := ll_program_links(s, lgr, pack, opt, a, prog, lang, table, links, kinds, quiet)
+    g_native_probe = false
+    if not found:
+        ret false
+    end
+    mut o := lv.OptionsDefault()
+    o.libc = opt.libc
+    o.link_libs = links
+    o.link_kinds = kinds
+    ret not libc_links_ok(lgr, o)
+end
+
 pub func Llvm(opt &: Dr): int:
     mut lgr := lg.New(opt.log_level, resolve_color(opt.color))
     pack := lp.Load(opt.lang)
@@ -498,6 +563,8 @@ pub func Llvm(opt &: Dr): int:
     end
     mut s := sm.New(lgr, sf.path, lp.Code(modpack))
     sm.SetCc(s, table)
+    s.stop_on_system_libs = g_libc_auto and not g_libc_full_pass and lok and pok and files_ok
+    g_libc_full_pass = false
     if opt.ssr_server and lo.SsrPrepared(sf.path):
         each wid in lo.WebStateIds():
             s.layout_ids.Push(wid)
@@ -506,6 +573,17 @@ pub func Llvm(opt &: Dr): int:
     _pt_se := pf.Begin(pf.TP_SEMANTIC, opt.input)
     sok := sm.Run(s, a, prog)
     pf.End(pf.TP_SEMANTIC, _pt_se)
+    if s.needs_system_libs:
+        gap := libc_early_gap(s, lgr, pack, opt, a, prog, lp.Code(modpack), table)
+        sm.Free(s)
+        at.FreeAst(a)
+        if gap:
+            ret 2
+        end
+        g_libc_full_pass = true
+        opt.libc = "auto"
+        ret Llvm(opt)
+    end
     if not lok or not pok or not sok or not files_ok:
         lg.Log(
             lgr,
@@ -623,27 +701,11 @@ pub func Llvm(opt &: Dr): int:
     if o.output_mode == lv.LV_OUT_EXEC or is_lib:
         mut links := Vector {} as Vector<str>
         mut kinds := Vector {} as Vector<str>
-        g_native_skip = false
-        g_native_failed = false
-        g_native_target = opt.llvm_target
-        g_native_cc = ""
-        g_native_extra.Clear()
-        if str.Len(opt.llvm_target) > 0:
-            pm.SetNativePlatform(pm.PlatformOfTriple(opt.llvm_target))
-            g_native_cc = "clang"
-            g_native_extra.Push("--target=" + opt.llvm_target)
-            mut nsr := ""
-            if sm.FindSysroot(opt.llvm_target, nsr):
-                g_native_extra.Push("--sysroot=" + nsr)
-            end
-        end
-        ll_gather_links(
-            s, lgr, pack, opt.input, a, prog, lp.Code(modpack), table, links, kinds
-        )
-        if g_native_failed:
+        if not ll_program_links(
+            s, lgr, pack, opt, a, prog, lp.Code(modpack), table, links, kinds, lgr
+        ):
             ret 2
         end
-        native_expand(links, kinds)
         o.nlink = links.Len()
         o.link_libs = links
         o.link_kinds = kinds

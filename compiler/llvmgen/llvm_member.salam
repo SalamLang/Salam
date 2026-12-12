@@ -308,6 +308,41 @@ func member_addr(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int): LvAddr:
     ret ra2
 end
 
+func vec_elem_bounds(
+    v &: Lv, s &: sm.Sema, a &: at.Ast, n: int, vsym: int, vec: str, idx: str
+):
+    mut fs := 0
+    cidx := field_index(s, vsym, "count", fs)
+    if cidx < 0 or fs == 0:
+        ret
+    end
+    vts := at.Get(a, at.Get(a, n).a).type_str
+    cp := new_tmp(v)
+    irb.GepIn(v.ib, cp, struct_ltype(vts), vec, "i32 0, i32 " + co.I64Toa(cidx as i64))
+    cts := sm.ToString(s, sm.SymAt(s, fs).ty)
+    count := new_tmp(v)
+    irb.Load(v.ib, count, ty_of(v, s, a, cts), cp, "")
+    wide := conv(v, s, a, make_llv(count, cts), "i64")
+    inL := new_lbl(v, "bc_in")
+    oobL := new_lbl(v, "bc_oob")
+    ck := new_tmp(v)
+    irb.Icmp(v.ib, ck, "ult", "i64", idx, wide)
+    irb.CondBr(v.ib, ck, inL, oobL)
+    emit_label(v, oobL)
+    need(v, LV_H_OUTBUF)
+    irb.Call(v.ib, "", "void", "@salam_out_flush", irb.NewArgs())
+    loc := vec_index_loc(v, a, n, vts)
+    if str.Len(loc) > 0:
+        irb.Call(
+            v.ib, new_tmp(v), "i64", "@salam_idx_at", irb.Args3("i64", idx, "i64", wide, "ptr", loc)
+        )
+    else:
+        irb.Call(v.ib, new_tmp(v), "i64", "@salam_idx", irb.Args2("i64", idx, "i64", wide))
+    end
+    irb.Unreachable(v.ib)
+    emit_label(v, inL)
+end
+
 func index_addr(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int): LvAddr:
     nn := at.Get(a, n)
     ots := at.Get(a, nn.a).type_str
@@ -395,6 +430,9 @@ func index_addr(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int): LvAddr:
             dp := new_tmp(v)
             data4 := new_tmp(v)
             vidx := conv(v, s, a, moving ? early : lv_expr(v, s, a, nn.b), "i64")
+            if v.safe and (str.StartsWith(ots, "Vector_") or str.StartsWith(ots, "Vector<")):
+                vec_elem_bounds(v, s, a, n, ss4, vb.ptr, vidx)
+            end
             irb.GepIn(v.ib, dp, struct_ltype(ots), vb.ptr, "i32 0, i32 " + co.I64Toa(didx as i64))
             irb.Load(v.ib, data4, "ptr", dp, "")
             vr := new_tmp(v)

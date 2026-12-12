@@ -1,0 +1,119 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package interp
+
+include at "../ast.salam"
+
+func view_layout(ip &: Interp, a &: at.Ast, sd: int): int:
+    until ip.vlay_of.Len() <= sd:
+        ip.vlay_of.Push(0)
+    end
+    have := ip.vlay_of.Get(sd)
+    if have != 0:
+        ret have - 1
+    end
+    mut lay := ViewLayout { name = at.At(a, sd).name, def = sd }
+    mut off := 0 as i64
+    repeat at.ChildCount(a, sd) in i:
+        f := at.Child(a, sd, i)
+        if at.KindOf(a, f) == at.AST_FIELD:
+            fts := field_type_str(a, f)
+            k := slot_kind(ip, fts)
+            off = field_offset(ip, a, fts, off)
+            mut sub := -1
+            if k == SLOT_STRUCT:
+                sub = view_layout(ip, a, find_struct(ip, fts))
+            end
+            lay.names.Push(at.At(a, f).name)
+            lay.types.Push(fts)
+            lay.kinds.Push(k)
+            lay.subs.Push(sub)
+            lay.offs.Push(off)
+            off += interp_type_size(ip, a, fts)
+        end
+    end
+    ip.vlays.Push(lay)
+    ip.vlay_of.Set(sd, ip.vlays.Len())
+    ret ip.vlays.Len() - 1
+end
+
+func view_new(ip &: Interp, li: int, addr: i64): Value:
+    lay := ip.vlays.Ref(li)
+    s := SStruct { type_name = lay.name, def = lay.def, mem = addr, lay = li }
+    ret Value { kind = VAL_STRUCT, id = gc_st_put(ip, s) }
+end
+
+func view_of(ip &: Interp, a &: at.Ast, addr: i64, ts: str): Value:
+    li := view_layout(ip, a, find_struct(ip, ts))
+    ret view_new(ip, li, addr)
+end
+
+func is_view(ip &: Interp, v: Value): bool:
+    if v.kind != VAL_STRUCT:
+        ret false
+    end
+    s := ip.sts.Ref(v.id)
+    ret s.mem != (0 as i64)
+end
+
+func val_detach(ip &: Interp, v: Value): Value:
+    if is_view(ip, v):
+        ret val_copy_deep(ip, v)
+    end
+    ret v
+end
+
+func view_store(ip &: Interp, addr: i64, k: int, sub: int, v: Value):
+    if k != SLOT_STRUCT:
+        scalar_store(ip, addr, k, v)
+        ret
+    end
+    lay := ip.vlays.Ref(sub)
+    repeat lay.names.Len() in i:
+        fv := field_of(ip, v, lay.names.Get(i))
+        view_store(ip, addr + lay.offs.Get(i), lay.kinds.Get(i), lay.subs.Get(i), fv)
+    end
+end
+
+func st_count(ip &: Interp, sid: int): int:
+    s := ip.sts.Ref(sid)
+    if s.mem != (0 as i64):
+        lay := ip.vlays.Ref(s.lay)
+        ret lay.names.Len()
+    end
+    ret s.fnames.Len()
+end
+
+func st_name(ip &: Interp, sid: int, i: int): str:
+    s := ip.sts.Ref(sid)
+    if s.mem != (0 as i64):
+        lay := ip.vlays.Ref(s.lay)
+        ret lay.names.Get(i)
+    end
+    ret s.fnames.Get(i)
+end
+
+func st_val(ip &: Interp, sid: int, i: int): Value:
+    s := ip.sts.Ref(sid)
+    if s.mem == (0 as i64):
+        ret s.fvals.Get(i)
+    end
+    lay := ip.vlays.Ref(s.lay)
+    addr := s.mem + lay.offs.Get(i)
+    k := lay.kinds.Get(i)
+    if k == SLOT_STRUCT:
+        ret view_new(ip, lay.subs.Get(i), addr)
+    end
+    ret scalar_load(ip, addr, lay.types.Get(i), k)
+end

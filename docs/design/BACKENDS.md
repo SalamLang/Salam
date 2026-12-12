@@ -60,7 +60,7 @@ slower, and some programs are documented as unsupported on them.
 - JavaScript is for browsers. It has no FFI (`extern` to native libraries),
   sockets, sqlite, threads, channels or atomics, a JavaScript array has no
   capacity separate from its length (`v.cap()`), and raw `mem.Allocate`
-  pointers do not work. Programs that use those bail out at run time. `i64`,
+  pointers do not work. Programs that use those bail out at runtime. `i64`,
   `u64`, `i128` and `u128` are exact BigInts; `usize` and `size` are plain
   numbers, exact only up to 2^53. `SALAM_JS` is defined on this backend.
   Tests live in `tests/en/js`.
@@ -69,8 +69,10 @@ slower, and some programs are documented as unsupported on them.
   `image` demos need minutes), refuse variadic `extern` functions, and stop
   at a call depth of `INTERP_MAX_DEPTH` (1000 frames, in
   `compiler/interp/interp.salam`) with an error instead of overflowing the
-  stack. TLS and SSH crypto runs too slowly for the handshake deadlines in
-  `std/tls`. The interpreters have their own test section, `tests/en/exec`.
+  stack. TLS and SSH crypto runs too slowly for the default handshake
+  deadlines. For TLS, raise `handshake_timeout_ms` on `tls.Config`,
+  `tls.ServerConfig` or `transport.Settings`. The interpreters have their own
+  test section, `tests/en/exec`.
 
 A tier 2 bug is fixed when it is reported, but it does not block a release on
 its own, and the documented limits above are not bugs.

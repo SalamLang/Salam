@@ -87,6 +87,22 @@ func ref_temporary(a &: at.Ast, arg: int): bool:
     ret an.kind == at.AST_CALL or an.user_index
 end
 
+func ref_view(ip &: Interp, a &: at.Ast, env: int, arg: int, out &: Value): bool:
+    an := at.At(a, arg)
+    if an.ref_arg_ptr or (an.kind != at.AST_INDEX and an.kind != at.AST_MEMBER) or
+        slot_kind(ip, an.type_str) != SLOT_STRUCT:
+        ret false
+    end
+    mut addr := 0 as i64
+    mut ts := ""
+    if not interp_mem_lvalue(ip, a, env, arg, addr, ts) or ip.failed or
+        slot_kind(ip, ts) != SLOT_STRUCT:
+        ret false
+    end
+    out = view_of(ip, a, addr, ts)
+    ret true
+end
+
 func temporary_receiver(a &: at.Ast, obj: int): bool:
     ts := at.At(a, obj).type_str
     ret not str.EndsWith(ts, "*") and not str.StartsWith(ts, "dyn ") and at.IsTemporaryPlace(a, obj)
@@ -224,10 +240,15 @@ func eval_args(
 ):
     repeat at.ChildCount(a, call) in i:
         arg := at.Child(a, call, i)
+        mut v := val_null()
+        mut viewed := false
         if at.At(a, arg).ref_arg and not at.At(a, arg).user_index:
             hold_place_parts(ip, a, env, arg)
+            viewed = ref_view(ip, a, env, arg, v)
         end
-        mut v := eval(ip, a, env, arg)
+        if not viewed and not ip.failed:
+            v = eval(ip, a, env, arg)
+        end
         if ref_temporary(a, arg) and v.kind == VAL_STRUCT:
             v = val_copy_deep(ip, v)
         end
@@ -784,8 +805,7 @@ func eval_node(ip &: Interp, a &: at.Ast, env: int, n: int): Value:
             if tv.kind == VAL_STRUCT:
                 fi := st_find_field(ip, tv.id, node.name)
                 if fi >= 0:
-                    ts := ip.sts.Get(tv.id)
-                    ret ts.fvals.Get(fi)
+                    ret st_val(ip, tv.id, fi)
                 end
             end
         end
@@ -1428,15 +1448,14 @@ func member_value(ip &: Interp, a &: at.Ast, n: int, recvr: Value): Value:
     if recvr.kind == VAL_STRUCT:
         fi := st_find_field(ip, recvr.id, node.name)
         if fi >= 0:
-            sv := ip.sts.Get(recvr.id)
-            ret sv.fvals.Get(fi)
+            ret st_val(ip, recvr.id, fi)
         end
         if is_len_name(node.name):
             names := ["len", "count", "size", "length"]
             repeat 4 in i:
                 ci := st_find_field(ip, recvr.id, names[i])
                 if ci >= 0:
-                    ret ip.sts.Get(recvr.id).fvals.Get(ci)
+                    ret st_val(ip, recvr.id, ci)
                 end
             end
         end
@@ -1516,8 +1535,7 @@ func method_call_values(
         end
         fi := st_find_field(ip, recvr.id, method)
         if fi >= 0:
-            s2 := ip.sts.Get(recvr.id)
-            fv := s2.fvals.Get(fi)
+            fv := st_val(ip, recvr.id, fi)
             if fv.kind == VAL_FUNC:
                 fcl := ip.closures.Get(fv.id)
                 ret invoke(ip, a, env, n, fcl.fn, fcl.env, false, val_null(), args)

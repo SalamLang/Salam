@@ -62,6 +62,12 @@ lib/              plain helpers, included as packages where they are used
 public/           files copied as they are
 ```
 
+A page or component file includes the `lib/` helper it uses, with a path from
+that file: `include fmt "../lib/format.salam"`. Include names are shared by the
+whole app. Two files that give one name to the same lib file share one include,
+two names for one lib file both work, and one name for two different files is
+E447.
+
 `server/` and `stores/` are new. Like `components/`, they are found by the
 compiler when the entry file is `main.salam`; no `include` is written for them.
 Their declarations become part of the entry program:

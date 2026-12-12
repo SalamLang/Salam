@@ -71,6 +71,10 @@ const S_FAILED := 15
 const S_FAILS := 16
 const S_COUNT := 17
 
+const LAUNCH_STARTED := 0
+const LAUNCH_SKIPPED := 1
+const LAUNCH_REFUSED := 2
+
 mut _jobs := Vector {} as Vector<_Job>
 mut _zone_name := "UTC"
 mut _zone_fallback := 0
@@ -148,20 +152,24 @@ func _put(id: int, slot: int, v: i64): atomic_store(_slot(_cell(id), slot), v) e
 
 if SALAM_OS_WINDOWS:
     export:
-        func salam_cron_spawn(fn: i64, arg: i64):
+        func salam_cron_spawn(fn: i64, arg: i64): bool:
             h := _beginthreadex(null, 0 as u32, fn as void *, arg as void *, 0 as u32, null)
-            if h != (0 as u64): CloseHandle(h as void *) end
+            if h == (0 as u64): ret false end
+            CloseHandle(h as void *)
+            ret true
         end
     end
 else:
     export:
-        func salam_cron_spawn(fn: i64, arg: i64):
+        func salam_cron_spawn(fn: i64, arg: i64): bool:
             t := mem.Allocate(8 as u64)
-            if pthread_create(t, null, fn as void *, arg as void *) == 0:
+            started := pthread_create(t, null, fn as void *, arg as void *) == 0
+            if started:
                 tp := t as i64 *
                 pthread_detach(tp[0] as u64)
             end
             mem.Free(t)
+            ret started
         end
     end
 end
@@ -300,19 +308,24 @@ func _pick(i: int): i64:
     ret rand.IntRange(lo, hi)
 end
 
-func _launch(i: int): bool:
+func _launch(i: int): int:
     cap := atomic_load(_gcell)
-    if cap > (0 as i64) and atomic_load(_slot(_gcell as i64, 1)) >= cap: ret false end
+    if cap > (0 as i64) and atomic_load(_slot(_gcell as i64, 1)) >= cap: ret LAUNCH_SKIPPED end
     if atomic_swap(_slot(_cell(i), S_BUSY), 1 as i64) != (0 as i64):
         if _get(i, S_QUEUE) != (0 as i64): _put(i, S_PENDING, 1 as i64) end
-        ret false
+        ret LAUNCH_SKIPPED
     end
     atomic_add(_slot(_gcell as i64, 1), 1 as i64)
     _put(i, S_RUNS, _get(i, S_RUNS) + (1 as i64))
     lim := _get(i, S_LIMIT)
-    if lim > (0 as i64) and _get(i, S_RUNS) >= lim: _put(i, S_REMOVED, 1 as i64) end
-    salam_cron_spawn(_cron_entry, i as i64)
-    ret true
+    last := lim > (0 as i64) and _get(i, S_RUNS) >= lim
+    if last: _put(i, S_REMOVED, 1 as i64) end
+    if salam_cron_spawn(_cron_entry, i as i64): ret LAUNCH_STARTED end
+    if last: _put(i, S_REMOVED, 0 as i64) end
+    _put(i, S_RUNS, _get(i, S_RUNS) - (1 as i64))
+    atomic_add(_slot(_gcell as i64, 1), 0 as i64 - (1 as i64))
+    _put(i, S_BUSY, 0 as i64)
+    ret LAUNCH_REFUSED
 end
 
 func _cron_loop(arg: i64):
@@ -430,8 +443,16 @@ func _fire_due(now: i64, dedupe: bool): int:
     n := _n()
     repeat n in i:
         if _due(i, now, dedupe):
+            next := _get(i, S_NEXT)
+            slot := _get(i, S_SLOT)
             _advance(i, now)
-            if _launch(i): started++ end
+            got := _launch(i)
+            if got == LAUNCH_STARTED: started++ end
+            if got == LAUNCH_REFUSED:
+                _put(i, S_NEXT, next)
+                _put(i, S_SLOT, slot)
+                if _job(i).kind == JOB_ONCE: _put(i, S_REMOVED, 0 as i64) end
+            end
         end
     end
     ret started
@@ -804,7 +825,7 @@ end
 @fa "اجرای فوری"
 pub func RunNow(id: int): bool:
     if id < 0 or id >= _n(): ret false end
-    ret _launch(id)
+    ret _launch(id) == LAUNCH_STARTED
 end
 
 // Blocks, checking once per second and firing due jobs until Stop is called.
@@ -823,11 +844,11 @@ end
 
 @en "RunBackground"
 @fa "اجرا در پس‌زمینه"
-pub func RunBackground():
+pub func RunBackground(): bool:
     if _stop == null:
         _stop = mem.AllocateZeroed(8 as u64) as i64*
     end
-    salam_cron_spawn(_cron_loop, 0 as i64)
+    ret salam_cron_spawn(_cron_loop, 0 as i64)
 end
 
 // Asks Run to return.

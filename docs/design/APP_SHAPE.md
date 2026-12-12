@@ -3,8 +3,8 @@
 Status: batch 1 (folders, `[web]`, placement warnings, `salam new`, one
 starter), batch 2 (`load`, E308, E309, W319) and batch 4 (size warnings,
 `[lint]`, portability W320, W327, W328) implemented 2026-12-11, and
-`salam fix --structure` from batch 5 on 2026-12-12; batch 3, the language server
-action of batch 5, and batch 6 are proposed. Builds on `UI_DSL.md`, `ROUTING.md` and
+`salam fix --structure` from batch 5 and batch 3 on 2026-12-12; the language
+server action of batch 5 and batch 6 are proposed. Builds on `UI_DSL.md`, `ROUTING.md` and
 `SERVER.md`; where this file and those disagree, this file wins for project
 layout, render modes and data loading.
 
@@ -110,11 +110,11 @@ base = "/"
 server = ""          # address of the front server when the build has none
 ```
 
-| `web`    | output                                                                          | server funcs                                                                                                                                                                                                                      |
-| -------- | ------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `static` | HTML per route, bundle, assets                                                  | run once at build time for each prerendered route; the results are in the page. A call that needs a live server (from a handler, or on a route with parameters and no `prerender`) is E289 unless a server address is set (below) |
-| `spa`    | one shell page, bundle, assets, and `server` when the project has a server func | called from the browser; the generated server answers `/_salam/fn` and serves the shell for every route, no rendering                                                                                                             |
-| `ssr`    | `server` and `public/`                                                          | run during the render; the call cache carries the results to the browser                                                                                                                                                          |
+| `web`    | output                                                                                        | server funcs                                                                                                                                                   |
+| -------- | --------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `static` | HTML per route, bundle, assets                                                                | run once at build time for each prerendered route; the results are in the page. A route that cannot be baked is E289 unless a server address is set (below)    |
+| `spa`    | one shell page, bundle and assets; `dist/public/` and `dist/server` when there is server code | called from the browser; the generated server answers `/_salam/fn` and serves the shell for every route, no rendering. On Windows only the pages are built yet |
+| `ssr`    | `server` and `public/`                                                                        | run during the render; the call cache carries the results to the browser                                                                                       |
 
 - `page` is the old name of `static`. It is still read, with a note that says
   to write `static`.
@@ -134,11 +134,16 @@ when every server func is read through `load` on a route the build can serve:
 
 - `spa` and `ssr` always have a live server, so handlers may call server
   funcs too.
-- `static` has no server after the build. A handler that calls a server func,
-  or a `load` on a route with parameters and no `prerender`, needs a server
-  address; without one the static build stops with E289, which names the call.
-  `salam check` reports this for every project that is not `static` as well,
-  as warning W327, so the gap is known before the switch.
+- `static` has no server after the build. A route cannot be baked when it has
+  path parameters and no `prerender` list, or, with `router = "hash"`, when it
+  is not the home route. When such a route needs a server func, the build stops
+  with E289, which names the func and the route.
+- A page of a static build with server funcs moves between routes with full page
+  loads, so each route shows the data baked into its own HTML.
+- A handler that calls a server func still builds as `static`; with no server
+  address the call fails when it runs and the caller gets the error.
+  `salam check` reports the gap for every project that is not `static` as
+  warning W327, so it is known before the switch.
 
 ## 3. Loading data
 
@@ -254,8 +259,9 @@ do not change them. A limit can be raised in `salam.toml`, not turned off.
 `salam.toml`, so changing the mode never shows a new error:
 
 - E286: browser code uses a server only name (built).
-- E289: a server func needs a live server in a static build (narrowed as in
-  section 2).
+- E289: a static build cannot bake a route that needs a server func (section 2).
+  A build that does not prerender, such as `salam build app.salam` without
+  `--inline` outside a project, keeps reporting every reachable server func.
 - E310: `router = "hash"` with `web = "ssr"`, an error of the ssr build only.
   Hash routing is a hosting choice for static hosts without a fallback, so it
   is outside the mode switch promise: a project that sets it can use `static`

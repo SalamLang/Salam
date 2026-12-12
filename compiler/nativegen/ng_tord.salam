@@ -1,5 +1,13 @@
 package nativegen
 
+struct ToIdx:
+    pub uh: Vector<int> = Vector {}
+    pub ui: Vector<int> = Vector {}
+    pub un: Vector<int> = Vector {}
+    pub touched: Vector<int> = Vector {}
+    pub rd: Vector<int> = Vector {}
+end
+
 func to_tied(op: int): bool:
     switch op:
         OP_ADD, OP_SUB, OP_MUL, OP_AND, OP_OR, OP_XOR, OP_SHL, OP_LSHR, OP_ASHR: ret true end
@@ -91,9 +99,45 @@ func to_number(g &: Ng, pos &: Vector<int>, b: int):
     end
 end
 
-func to_block(g &: Ng, b: int, pos &: Vector<int>, later &: Vector<int>): bool:
+func to_index_add(uh &: Vector<int>, ui &: Vector<int>, un &: Vector<int>, touched &: Vector<int>, v: int, j: int):
+    if uh[v] < 0:
+        touched.Push(v)
+    end
+    ui.Push(j)
+    un.Push(uh[v])
+    uh[v] = ui.Len() - 1
+end
+
+func to_index_block(g &: Ng, b: int, ix &: ToIdx):
+    each tv in ix.touched:
+        ix.uh[tv] = -1
+    end
+    ix.touched.Clear()
+    ix.ui.Clear()
+    ix.un.Clear()
+    mut j := g.b_first[b]
+    until j >= 0:
+        m := val_mask(g.i_op[j])
+        va := (m & 1) != 0 ? g.i_a[j] : -1
+        vb := (m & 2) != 0 ? g.i_b[j] : -1
+        vc := (m & 4) != 0 ? g.i_c[j] : -1
+        if va >= 0:
+            to_index_add(ix.uh, ix.ui, ix.un, ix.touched, va, j)
+        end
+        if vb >= 0 and vb != va:
+            to_index_add(ix.uh, ix.ui, ix.un, ix.touched, vb, j)
+        end
+        if vc >= 0 and vc != va and vc != vb:
+            to_index_add(ix.uh, ix.ui, ix.un, ix.touched, vc, j)
+        end
+        j = g.i_next[j]
+    end
+end
+
+func to_block(g &: Ng, b: int, pos &: Vector<int>, later &: Vector<int>, ix &: ToIdx): bool:
     mut changed := false
     to_number(g, pos, b)
+    to_index_block(g, b, ix)
     mut i := g.b_first[b]
     until i >= 0:
         a := g.i_a[i]
@@ -103,23 +147,35 @@ func to_block(g &: Ng, b: int, pos &: Vector<int>, later &: Vector<int>): bool:
         if to_tied(op0) and not three and a >= 0 and
             (g.v_kind[a] == VK_INS or g.v_kind[a] == VK_ARG) and a != g.i_b[i]:
             later.Clear()
+            ix.rd.Clear()
+            mut e := ix.uh[a]
+            until e >= 0:
+                jr := ix.ui[e]
+                mut q := ix.rd.Len()
+                ix.rd.Push(jr)
+                until q > 0 and pos[ix.rd[q - 1]] > pos[jr]:
+                    ix.rd[q] = ix.rd[q - 1]
+                    q--
+                end
+                ix.rd[q] = jr
+                e = ix.un[e]
+            end
             mut seen := 0
             mut ok := true
-            mut j := g.b_first[b]
-            until j >= 0 and ok:
-                if to_reads(g, j, a):
-                    seen++
-                    if pos[j] > pos[i]:
-                        if not to_movable(g.i_op[j]) or not to_frees(g, j, a) or later.Len() >= 2 or
-                            not to_operands_ready(
-                                g, pos, b, j, i
-                            ):
-                            ok = false
-                        end
-                        later.Push(j)
-                    end
+            each j in ix.rd:
+                if not ok:
+                    break
                 end
-                j = g.i_next[j]
+                seen++
+                if pos[j] > pos[i]:
+                    if not to_movable(g.i_op[j]) or not to_frees(g, j, a) or later.Len() >= 2 or
+                        not to_operands_ready(
+                            g, pos, b, j, i
+                        ):
+                        ok = false
+                    end
+                    later.Push(j)
+                end
             end
             if ok and later.Len() > 0 and seen + to_phi_exits(g, a, b) == g.v_uses[a]:
                 each u in later:
@@ -147,13 +203,22 @@ func tied_order(g &: Ng): bool:
         pos.Push(0)
     end
     mut later := Vector {} as Vector<int>
+    mut ix := ToIdx {}
+    repeat g.v_kind.Len():
+        ix.uh.Push(-1)
+    end
     mut changed := false
     each b in g.b_rpo:
-        if to_block(g, b, pos, later):
+        if to_block(g, b, pos, later, ix):
             changed = true
         end
     end
     pos.Free()
     later.Free()
+    ix.uh.Free()
+    ix.ui.Free()
+    ix.un.Free()
+    ix.touched.Free()
+    ix.rd.Free()
     ret changed
 end

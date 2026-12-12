@@ -1,0 +1,425 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package layout
+
+import str
+import os
+import filepath
+
+include pth "../sal_path.salam"
+include co "../sal_core.salam"
+include tok "../token.salam"
+include lg "../logger.salam"
+include lp "../langpack.salam"
+include at "../ast.salam"
+include src "../source.salam"
+include lx "../lexer/lexer.salam"
+include ps "../parser/parser.salam"
+include sm "../semantic/semantic.salam"
+
+const K_LO_PROJECT_HOPS := 12
+
+mut g_lo_focus := ""
+mut g_lo_focus_seen := false
+mut g_lo_focus_server := false
+mut g_lo_focus_seq := 0
+
+func lo_focus_key(path: str): str:
+    real := os.RealPath(path)
+    if real.Len() > 0:
+        ret real
+    end
+    ret filepath.Clean(filepath.Abs(path))
+end
+
+func lo_focus_is(path: str): bool:
+    if g_lo_focus.Len() == 0 or path.Len() == 0:
+        ret false
+    end
+    ret str.Equals(lo_focus_key(path), g_lo_focus)
+end
+
+func lo_focus_note(a &: at.Ast, prog: int, path: str):
+    if prog == 0 or not lo_focus_is(path):
+        ret
+    end
+    g_lo_focus_seen = true
+    repeat at.ChildCount(a, prog) in i:
+        d := at.Get(a, at.Child(a, prog, i))
+        if d.kind == at.AST_FUNC_DEF and d.is_server:
+            g_lo_focus_server = true
+        end
+    end
+end
+
+func lo_focus_reach(ex &: LoExpand, a &: at.Ast, nid: int, reached &: Vector<int>):
+    if nid == 0:
+        ret
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_LAYOUT_ELEMENT:
+        repeat reached.Len() in i:
+            if reached.Get(i) == 0 and lo_comp_eq(ex.comp_name.Get(i), n.name):
+                reached.Set(i, 1)
+                lo_focus_reach(ex, a, at.Get(a, ex.comp_def.Get(i)).a, reached)
+            end
+        end
+    end
+    lo_focus_reach(ex, a, n.a, reached)
+    lo_focus_reach(ex, a, n.b, reached)
+    lo_focus_reach(ex, a, n.c, reached)
+    each c in n.list:
+        lo_focus_reach(ex, a, c, reached)
+    end
+end
+
+func lo_focus_names(a &: at.Ast, nid: int, name: str): bool:
+    if nid == 0:
+        ret false
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_LAYOUT_ELEMENT and lo_comp_eq(name, n.name):
+        ret true
+    end
+    if lo_focus_names(a, n.a, name) or lo_focus_names(a, n.b, name) or lo_focus_names(a, n.c, name):
+        ret true
+    end
+    each c in n.list:
+        if lo_focus_names(a, c, name):
+            ret true
+        end
+    end
+    ret false
+end
+
+func lo_focus_next(ex &: LoExpand, a &: at.Ast, reached: Vector<int>): int:
+    mut first := -1
+    repeat reached.Len() in i:
+        if reached.Get(i) != 0 or not lo_focus_is(ex.comp_file.Get(i)):
+            continue
+        end
+        if first < 0:
+            first = i
+        end
+        mut inner := false
+        repeat reached.Len() in j:
+            if j == i or reached.Get(j) != 0 or not lo_focus_is(ex.comp_file.Get(j)):
+                continue
+            end
+            if lo_focus_names(a, at.Get(a, ex.comp_def.Get(j)).a, ex.comp_name.Get(i)):
+                inner = true
+            end
+        end
+        if not inner:
+            ret i
+        end
+    end
+    ret first
+end
+
+func lo_focus_node(a &: at.Ast, kind: int, name: str, from: int): int:
+    n := at.NewNode(a, kind)
+    copy_span(a, n, from)
+    at.SetName(a, n, name)
+    ret n
+end
+
+func lo_focus_give(a &: at.Ast, nid: int, value: int):
+    mut n := at.Get(a, nid)
+    n.a = value
+    at.Put(a, nid, n)
+end
+
+func lo_focus_number(a &: at.Ast, from: int, ty: int): int:
+    t := at.Get(a, ty)
+    if t.kind != at.AST_TYPE or t.is_pointer or at.Dims(a, t.ext).Len() > 0:
+        ret 0
+    end
+    kind := sm.TypePrimKindFromName(t.name, "")
+    if (kind >= sm.TY_I8 and kind <= sm.TY_USIZE) or kind == sm.TY_SIZE:
+        ret ws_int(a, 1, from)
+    end
+    if kind != sm.TY_F32 and kind != sm.TY_F64:
+        ret 0
+    end
+    n := at.NewNode(a, at.AST_LITERAL)
+    copy_span(a, n, from)
+    at.SetOp(a, n, tok.TK_FLOAT)
+    at.SetName(a, n, "1.0")
+    at.SetTokenValue(a, n, tok.ValueFloat(1.0))
+    ret n
+end
+
+func lo_focus_call(a &: at.Ast, name: str, from: int): int:
+    call := lo_focus_node(a, at.AST_CALL, "", from)
+    lo_focus_give(a, call, lo_ident(a, name, from))
+    ret call
+end
+
+func lo_focus_stub(a &: at.Ast, program: int, param: int): int:
+    g_lo_focus_seq++
+    name := "__salam_check_value" + co.U64Toa(g_lo_focus_seq as u64)
+    ty := at.Get(a, param).ty
+    t := at.Get(a, ty)
+    callback := lo_is_func_type(a, ty)
+    if callback and t.is_extern:
+        ret 0
+    end
+    result := callback ? t.ty : ty
+    fid := lo_focus_node(a, at.AST_FUNC_DEF, name, param)
+    self := lo_focus_node(a, at.AST_CALL, "", param)
+    lo_focus_give(a, self, lo_ident(a, name, param))
+    if callback:
+        repeat at.ChildCount(a, ty) in i:
+            pname := "_salam_check_arg" + co.U64Toa(i as u64)
+            p := lo_focus_node(a, at.AST_PARAM, pname, param)
+            at.SetTypeNode(a, p, at.Clone(a, at.Child(a, ty, i)))
+            at.AddChild(a, fid, p)
+            at.AddChild(a, self, lo_ident(a, pname, param))
+        end
+    end
+    stmt := lo_focus_node(a, result != 0 ? at.AST_RETURN : at.AST_EXPR_STMT, "", param)
+    lo_focus_give(a, stmt, self)
+    body := lo_focus_node(a, at.AST_BLOCK, "", param)
+    at.AddChild(a, body, stmt)
+    result_type := result != 0 ? at.Clone(a, result) : 0
+    mut fn := at.Get(a, fid)
+    fn.a = body
+    fn.ty = result_type
+    fn.is_pub = true
+    at.Put(a, fid, fn)
+    at.AddChild(a, program, fid)
+    if callback:
+        ret lo_ident(a, name, param)
+    end
+    ret lo_focus_call(a, name, param)
+end
+
+func lo_focus_use(ex &: LoExpand, a &: at.Ast, program: int, ci: int): int:
+    cdef := ex.comp_def.Get(ci)
+    g_lo_focus_seq++
+    name := "__salam_check_use" + co.U64Toa(g_lo_focus_seq as u64)
+    body := lo_focus_node(a, at.AST_BLOCK, "", cdef)
+    use := lo_focus_node(a, at.AST_LAYOUT_ELEMENT, ex.comp_name.Get(ci), cdef)
+    repeat at.ChildCount(a, cdef) in i:
+        pid := at.Child(a, cdef, i)
+        p := at.Get(a, pid)
+        if p.kind != at.AST_PARAM or p.a != 0 or p.ty == 0 or is_content_word(p.name):
+            continue
+        end
+        mut value := lo_focus_number(a, pid, p.ty)
+        if value == 0:
+            value = lo_focus_stub(a, program, pid)
+        end
+        if value == 0:
+            continue
+        end
+        if at.KindOf(a, value) == at.AST_CALL:
+            held := "_salam_check_state" + co.U64Toa(g_lo_focus_seq as u64)
+            decl := lo_focus_node(a, at.AST_VAR_DECL, held, pid)
+            lo_focus_give(a, decl, value)
+            at.AddChild(a, body, decl)
+            value = lo_ident(a, held, pid)
+        end
+        attr := lo_focus_node(a, at.AST_LAYOUT_ATTR, p.name, pid)
+        lo_focus_give(a, attr, value)
+        at.AddChild(a, use, attr)
+    end
+    at.AddChild(a, body, use)
+    wrapper := lo_focus_node(a, at.AST_LAYOUT_COMPONENT, name, cdef)
+    lo_focus_give(a, wrapper, body)
+    ex.comp_name.Push(name)
+    ex.comp_def.Push(wrapper)
+    ex.comp_dir.Push(ex.comp_dir.Get(ci))
+    ex.comp_file.Push(ex.comp_file.Get(ci))
+    ex.comp_prog.Push(ex.comp_prog.Get(ci))
+    ex.comp_pub.Push(true)
+    ex.comp_mother.Push(false)
+    ret ex.comp_name.Len() - 1
+end
+
+func lo_focus_wrap(ex &: LoExpand, a &: at.Ast, program: int, lb: int, made &: Vector<int>):
+    if g_lo_focus.Len() == 0 or at.Get(a, lb).name.Len() > 0:
+        ret
+    end
+    mut reached := Vector {} as Vector<int>
+    defer reached.Free()
+    repeat ex.comp_name.Len() in _:
+        reached.Push(0)
+    end
+    repeat at.ChildCount(a, program) in i:
+        did := at.Child(a, program, i)
+        if at.KindOf(a, did) == at.AST_LAYOUT_BLOCK:
+            lo_focus_reach(ex, a, did, reached)
+        end
+    end
+    until true:
+        ci := lo_focus_next(ex, a, reached)
+        if ci < 0:
+            break
+        end
+        reached.Set(ci, 1)
+        lo_focus_reach(ex, a, at.Get(a, ex.comp_def.Get(ci)).a, reached)
+        made.Push(lo_focus_use(ex, a, program, ci))
+    end
+end
+
+func lo_focus_expand(
+    ex &: LoExpand,
+    a &: at.Ast,
+    out &: Vector<int>,
+    made: Vector<int>,
+    base_dir: str
+):
+    each ci in made:
+        cdef := ex.comp_def.Get(ci)
+        use := lo_focus_node(a, at.AST_LAYOUT_ELEMENT, ex.comp_name.Get(ci), cdef)
+        mut items := Vector {} as Vector<int>
+        defer items.Free()
+        mut none := LoFrame { page = true }
+        defer frame_free(none)
+        ex.cur_prog = ex.comp_prog.Get(ci)
+        ex.cur_file = ex.comp_file.Get(ci)
+        expand_component(ex, a, items, use, ci, none, base_dir, 0)
+        if items.Len() == 0:
+            continue
+        end
+        region := ws_region(a, items.Get(0))
+        held := at.Get(a, region).b
+        repeat items.Len() in i:
+            if i > 0:
+                at.AddChild(a, held, items.Get(i))
+            end
+        end
+        out.Push(region)
+    end
+end
+
+func lo_focus_has_func(a &: at.Ast, prog: int, entry: str): bool:
+    repeat at.ChildCount(a, prog) in i:
+        d := at.Get(a, at.Child(a, prog, i))
+        if d.kind == at.AST_FUNC_DEF and (str.Equals(d.name, "main") or lp.IdentEqual(d.name, entry)):
+            ret true
+        end
+    end
+    ret false
+end
+
+func lo_focus_parse(a &: at.Ast, path: str, prog &: int): lp.Langpack:
+    quiet := lg.New(lg.LOG_OFF, false)
+    mut sf := src.New()
+    base := lp.Load("en")
+    if base == lp.LP_NONE or not src.Load(path, sf):
+        ret lp.LP_NONE
+    end
+    pack := lx.Detect(sf, base)
+    mut toks := tok.StreamNew(path)
+    _lok := lx.Run(quiet, pack, sf, toks)
+    _pok := ps.Run(quiet, toks, a, prog)
+    tok.StreamFree(toks)
+    ret pack
+end
+
+func lo_focus_page_entry(path: str): bool:
+    mut a := at.NewAst()
+    defer at.FreeAst(a)
+    mut prog := 0
+    was := lg.PauseRecord()
+    pack := lo_focus_parse(a, path, prog)
+    lg.ResumeRecord(was)
+    if pack == lp.LP_NONE or prog == 0:
+        ret false
+    end
+    ret FindLayout(a, prog) != 0 and not lo_focus_has_func(a, prog, lp.Entry(pack))
+end
+
+func lo_focus_standalone(path: str): bool:
+    mut a := at.NewAst()
+    defer at.FreeAst(a)
+    mut prog := 0
+    was := lg.PauseRecord()
+    pack := lo_focus_parse(a, path, prog)
+    lg.ResumeRecord(was)
+    ret pack != lp.LP_NONE and prog != 0 and lo_focus_has_func(a, prog, lp.Entry(pack))
+end
+
+pub func ProjectRootOfFile(file: str): str:
+    full := filepath.Clean(filepath.Abs(file))
+    if not str.EndsWith(full, ".salam") or lo_proj_skip_file(pth.PathBase(full)):
+        ret ""
+    end
+    mut dir := pth.PathDir(full)
+    mut hops := 0
+    until hops <= K_LO_PROJECT_HOPS and str.Len(dir) > 0:
+        main_file := pth.PathJoin(dir, "main.salam")
+        if os.Exists(main_file) and not os.IsDir(main_file):
+            break
+        end
+        parent := pth.PathDir(dir)
+        if str.Equals(parent, dir):
+            ret ""
+        end
+        dir = parent
+        hops++
+    end
+    if str.Len(dir) == 0 or hops > K_LO_PROJECT_HOPS:
+        ret ""
+    end
+    main_file := pth.PathJoin(dir, "main.salam")
+    if not lo_focus_page_entry(main_file):
+        ret ""
+    end
+    if str.Equals(full, filepath.Clean(main_file)):
+        ret dir
+    end
+    mut at_dir := pth.PathDir(full)
+    until str.Len(at_dir) > str.Len(dir):
+        name := pth.PathBase(at_dir)
+        if lo_proj_skip_dir(name):
+            ret ""
+        end
+        at_dir = pth.PathDir(at_dir)
+    end
+    if lo_focus_standalone(full):
+        ret ""
+    end
+    ret dir
+end
+
+pub func ProjectRoleFile(root: str, file: str): bool:
+    full := filepath.Clean(filepath.Abs(file))
+    if str.Equals(full, filepath.Clean(pth.PathJoin(root, "main.salam"))):
+        ret true
+    end
+    each role in ["pages", "components", "server", "stores"]:
+        if str.StartsWith(full, filepath.Clean(pth.PathJoin(root, role)) + "/"):
+            ret true
+        end
+    end
+    ret false
+end
+
+pub func SetFocusFile(file: str):
+    g_lo_focus = file.Len() > 0 ? str.Clone(lo_focus_key(file)) : ""
+    g_lo_focus_seen = false
+    g_lo_focus_server = false
+end
+
+pub func FocusSeen(): bool:
+    ret g_lo_focus_seen
+end
+
+pub func FocusHasServer(): bool:
+    ret g_lo_focus_server
+end

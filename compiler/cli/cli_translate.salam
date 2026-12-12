@@ -249,7 +249,9 @@ func tr_safe_name_raw(targetpack: int, name: str): str:
         end
         parts.Free()
     end
-    if str.Len(out) > 0 and lp.LookupKeyword(targetpack, out) != tok.TK_IDENT:
+    if str.Len(out) > 0 and (lp.LookupKeyword(targetpack, out) != tok.TK_IDENT or
+        (targetpack == lp.LP_FA and str.Equals(out, lp.Entry(targetpack)) and
+            not str.Equals(name, "main"))):
         out += "_"
     end
     ret out
@@ -554,6 +556,17 @@ func tr_unit_closure(unit: int): Vector<int>:
     ret out
 end
 
+func tr_closure_flags(closure: Vector<int>, name: str): int:
+    mut flags := 0
+    each u in closure:
+        d := tr_decl_find(u, name)
+        if d >= 0:
+            flags |= tr_decl_flags.Get(d)
+        end
+    end
+    ret flags
+end
+
 func tr_user_declared(closure: Vector<int>, name: str): bool:
     each u in closure:
         if tr_decl_find(u, name) >= 0:
@@ -592,43 +605,75 @@ func tr_declared_folded(closure: Vector<int>, name: str): bool:
     ret false
 end
 
-func tr_build_overrides(targetpack: int, names: Vector<str>):
-    tr_ovr_src.Clear()
-    tr_ovr_dst.Clear()
-    mut srcs := Vector {} as Vector<str>
-    defer srcs.Free()
-    mut raws := Vector {} as Vector<str>
-    defer raws.Free()
-    each nm in names:
-        if not tr_has_str(srcs, nm):
-            srcs.Push(nm)
-            raws.Push(tr_safe_name_raw(targetpack, nm))
-        end
+func tr_decl_spelling(targetpack: int, closure: Vector<int>, d: int): str:
+    name := tr_decl_word.Get(d)
+    mut out := tr_safe_name_raw(targetpack, name)
+    if targetpack != lp.LP_FA:
+        ret out
     end
+    if (tr_closure_flags(closure, name) & TR_DECL_TYPE) != 0 and str.Len(tr_type_to_en(out)) > 0 and
+        not str.Equals(tr_type_to_en(out), name):
+        out += "_"
+    end
+    ret out
+end
+
+func tr_unit_map(
+    targetpack: int,
+    unit: int,
+    names &: Vector<str>,
+    spelled &: Vector<str>
+):
+    closure := tr_unit_closure(unit)
+    defer closure.Free()
+    mut own := Vector {} as Vector<int>
+    defer own.Free()
     mut taken := Vector {} as Vector<str>
     defer taken.Free()
-    repeat srcs.Len() in i:
-        if not tr_has_str(taken, raws.Get(i)):
-            taken.Push(raws.Get(i))
-        end
+    mut d := tr_unit_first.Get(unit)
+    until d < tr_unit_end.Get(unit):
+        own.Push(d)
+        taken.Push(tr_decl_spelling(targetpack, closure, d))
+        d++
     end
     mut used := Vector {} as Vector<str>
     defer used.Free()
-    repeat srcs.Len() in i:
-        raw := raws.Get(i)
-        if not tr_has_str(used, raw):
-            used.Push(raw)
-            continue
-        end
+    mut used_members := Vector {} as Vector<str>
+    defer used_members.Free()
+    repeat own.Len() in i:
+        flags := tr_decl_flags.Get(own.Get(i))
+        member := (flags & TR_DECL_MEMBER) != 0 and (flags & TR_DECL_VALUE) == 0
+        raw := taken.Get(i)
+        mut cand := raw
         mut k := 2
-        mut cand := raw + "_" + k
-        until tr_has_str(taken, cand) or tr_has_str(used, cand):
-            k++
+        until (member ? tr_has_str(used_members, cand) : tr_has_str(used, cand)) or
+            (k > 2 and tr_has_str(taken, cand)):
             cand = raw + "_" + k
+            k++
         end
-        used.Push(cand)
-        tr_ovr_src.Push(srcs.Get(i))
-        tr_ovr_dst.Push(cand)
+        if member:
+            used_members.Push(cand)
+        else:
+            used.Push(cand)
+        end
+        names.Push(tr_decl_word.Get(own.Get(i)))
+        spelled.Push(cand)
+    end
+end
+
+func tr_build_overrides(targetpack: int, unit: int):
+    tr_ovr_src.Clear()
+    tr_ovr_dst.Clear()
+    mut names := Vector {} as Vector<str>
+    defer names.Free()
+    mut spelled := Vector {} as Vector<str>
+    defer spelled.Free()
+    tr_unit_map(targetpack, unit, names, spelled)
+    repeat names.Len() in i:
+        if not str.Equals(spelled.Get(i), tr_safe_name_raw(targetpack, names.Get(i))):
+            tr_ovr_src.Push(names.Get(i))
+            tr_ovr_dst.Push(spelled.Get(i))
+        end
     end
 end
 
@@ -3104,7 +3149,7 @@ pub func translate_source(
     mut in_routes := false
     mut routes_attr := ""
     defer names.Free()
-    tr_build_overrides(targetpack, names)
+    tr_build_overrides(targetpack, unit)
     method_names := tr_method_names(toks, n)
     defer method_names.Free()
     comp_names := tr_component_names(toks, n)

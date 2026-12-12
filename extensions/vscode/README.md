@@ -45,7 +45,7 @@ Getting `Could not create SSL/TLS secure channel` from the PowerShell command (c
 | ------------------------ | ------- | -------------------------------------------------------------------------------- |
 | `salam.compilerPath`     | `salam` | Path to the `salam` executable                                                   |
 | `salam.languagePack`     | `auto`  | Keyword pack passed as `--lang` (`en`, `fa`); `auto` lets the compiler detect it |
-| `salam.run.backend`    | `auto`  | `auto`, `native`, `llvm`, `c`, or the interpreters `vm` and `tree`               |
+| `salam.run.backend`      | `auto`  | `auto`, `native`, `llvm`, `c`, or the interpreters `vm` and `tree`               |
 | `salam.blocks.highlight` | `true`  | Highlight the opening and closing line of the block at the cursor                |
 | `salam.lsp.enable`       | `true`  | Run the language server                                                          |
 | `salam.lsp.messages`     | `auto`  | Language of server messages: `auto`, `en`, `fa`                                  |

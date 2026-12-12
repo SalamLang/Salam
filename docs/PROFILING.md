@@ -654,14 +654,14 @@ before choosing the package's filenames.
   the build options.
 - **Tests:**
 
-| Test                                                         | Asserts                                                                         |
-| ------------------------------------------------------------ | ------------------------------------------------------------------------------- |
-| `tests/en/stdlib/prof_api.salam` and its `tests/fa` twin     | hand-called `BeginRegion`/`EndRegion`; `Report()` names the region; elapsed > 0 |
-| `tests/en/stdlib/bench_stats.salam`                          | the statistics functions on known arrays, to a fixed epsilon                    |
+| Test                                                       | Asserts                                                                         |
+| ---------------------------------------------------------- | ------------------------------------------------------------------------------- |
+| `tests/en/stdlib/prof_api.salam` and its `tests/fa` twin   | hand-called `BeginRegion`/`EndRegion`; `Report()` names the region; elapsed > 0 |
+| `tests/en/stdlib/bench_stats.salam`                        | the statistics functions on known arrays, to a fixed epsilon                    |
 | shell: `salam run --backend=vm --profile=count prog.salam` | `salam.prof` has an `F` record for every function, with exact call counts       |
-| shell: `salam build --profile=fn` then `salam prof report`   | exit 0, the hot function is named                                               |
-| shell: `salam prof diff a.prof b.prof`                       | sign and size of each delta on a hand-written pair of files                     |
-| shell: `--profile=count` on every backend                    | the same `F` records and call counts from C, LLVM, native and the interpreter   |
+| shell: `salam build --profile=fn` then `salam prof report` | exit 0, the hot function is named                                               |
+| shell: `salam prof diff a.prof b.prof`                     | sign and size of each delta on a hand-written pair of files                     |
+| shell: `--profile=count` on every backend                  | the same `F` records and call counts from C, LLVM, native and the interpreter   |
 
 The deterministic call-count tests carry the weight: they check `Enter` and
 `Exit` pairing on every control-flow path (early `ret`, `defer`, recursion,

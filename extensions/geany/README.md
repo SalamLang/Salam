@@ -32,7 +32,7 @@ to `tag_parser=C` in the copied `.conf`.
 | Build for web | `salam build FILE --platform=web`   |          |
 | Run           | `salam run FILE`                    | F5       |
 | Serve         | `salam run FILE --platform=web`     |          |
-| Interpret     | `salam run FILE --backend=vm`     |          |
+| Interpret     | `salam run FILE --backend=vm`       |          |
 
 The shortcuts are Geany's own for Compile, Build and Run. Format rewrites the
 file on disk and Geany offers to reload it.

@@ -20,18 +20,18 @@ In an English file the function is always `main`; in a Persian file it is always
 
 Save your code in a file with a `.salam` extension, say `hello.salam`. `salam run hello.salam` compiles it and runs it straight away. If you want a standalone executable instead, use `salam build hello.salam` and a native binary appears next to your source. You can also run every example here in the [online editor](https://editor.salamlang.ir) without installing anything.
 
-| Command                                | What it does                                                                                                                                                          |
-| -------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `salam run hello.salam`                | Compiles the program, runs it, and keeps nothing afterwards                                                                                                           |
-| `salam build hello.salam`              | Builds a native executable named `hello` that runs without Salam installed                                                                                            |
+| Command                              | What it does                                                                                                                                                          |
+| ------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `salam run hello.salam`              | Compiles the program, runs it, and keeps nothing afterwards                                                                                                           |
+| `salam build hello.salam`            | Builds a native executable named `hello` that runs without Salam installed                                                                                            |
 | `salam run hello.salam --backend=vm` | Runs the program in the interpreter, with no C compiler involved                                                                                                      |
-| `salam format hello.salam`             | Rewrites the file in the standard layout; `--check` only reports                                                                                                      |
-| `salam translate fa hello.salam`       | Writes a Persian copy, `hello.fa.salam`; `translate en` goes the other way                                                                                            |
-| `salam new shop`                       | Creates a project folder `shop` with a `main.salam` and a `salam.toml` inside; `salam run` in that folder runs it                                                     |
-| `salam add github.com/owner/repo`      | Adds a package from GitHub to the project; `remove`, `update` and `deps` manage the rest (see [packages](/learn/packages/#remote))                                    |
-| `salam version`                        | Prints the version of the compiler                                                                                                                                    |
-| `salam upgrade`                        | Upgrades the compiler and its standard library to the newest release; `--check` only reports whether one is out                                                       |
-| `salam upgrade-std`                    | Updates only the standard library from GitHub (`main` by default, or a branch, tag or commit); the compiler stays as it is. `--check` only reports whether it changed |
+| `salam format hello.salam`           | Rewrites the file in the standard layout; `--check` only reports                                                                                                      |
+| `salam translate fa hello.salam`     | Writes a Persian copy, `hello.fa.salam`; `translate en` goes the other way                                                                                            |
+| `salam new shop`                     | Creates a project folder `shop` with a `main.salam` and a `salam.toml` inside; `salam run` in that folder runs it                                                     |
+| `salam add github.com/owner/repo`    | Adds a package from GitHub to the project; `remove`, `update` and `deps` manage the rest (see [packages](/learn/packages/#remote))                                    |
+| `salam version`                      | Prints the version of the compiler                                                                                                                                    |
+| `salam upgrade`                      | Upgrades the compiler and its standard library to the newest release; `--check` only reports whether one is out                                                       |
+| `salam upgrade-std`                  | Updates only the standard library from GitHub (`main` by default, or a branch, tag or commit); the compiler stays as it is. `--check` only reports whether it changed |
 
 ## Printing output {#print}
 

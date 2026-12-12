@@ -1346,6 +1346,7 @@ export function Subscriptions({ picked, notify, history, userEmail }: { picked: 
   const [granting, setGranting] = useState(false);
   const [plans, setPlans] = useState<AdminPlan[]>([]);
   const [parallel, setParallel] = useState(0);
+  const [hours, setHours] = useState("");
 
   useEffect(() => {
     api
@@ -1384,11 +1385,12 @@ export function Subscriptions({ picked, notify, history, userEmail }: { picked: 
     if (!who) return;
     setGranting(true);
     try {
-      await api.adminGrant({ email: who, plan, parallel: chosen, days: days.trim() ? Number(days) : undefined, note: note.trim() || undefined });
+      await api.adminGrant({ email: who, plan, parallel: chosen, days: days.trim() ? Number(days) : undefined, hours: hours.trim() ? Number(hours) : undefined, note: note.trim() || undefined });
       notify(t("اشتراک داده شد.", "Subscription granted."), true);
       setEmail("");
       setNote("");
       setDays("");
+      setHours("");
       await load();
     } catch (err) {
       notify(errText(err, t("دادن اشتراک ناموفق بود.", "Could not grant the subscription.")));
@@ -1444,7 +1446,7 @@ export function Subscriptions({ picked, notify, history, userEmail }: { picked: 
       <form className="grant" onSubmit={grant}>
         <div className="grant-head">
           <h4>{t("دادن اشتراک رایگان", "Grant a free subscription")}</h4>
-          <p className="muted">{t("اشتراک فعال کاربر جایگزین می‌شود و اگر همین پلن را داشته باشد، به مدت باقی‌مانده‌اش اضافه می‌شود.", "Replaces the user's active subscription. If they already have this plan, the days are added to what is left.")}</p>
+          <p className="muted">{t("اشتراک فعال کاربر جایگزین می‌شود و اگر همین پلن را داشته باشد، به مدت باقی‌مانده‌اش اضافه می‌شود. اگر ساعت بدهید، از همین الان شروع می‌شود و دقیقاً پس از همان مدت تمام می‌شود.", "Replaces the user's active subscription. If they already have this plan, the days are added to what is left. With hours, it starts now and ends exactly after that time.")}</p>
         </div>
         <div className="grant-grid">
           <label className="grant-field">
@@ -1476,6 +1478,12 @@ export function Subscriptions({ picked, notify, history, userEmail }: { picked: 
               {t("تعداد روز", "Days")} <span className="opt">{t("اختیاری", "optional")}</span>
             </span>
             <input type="number" dir={autoDir(days, t("پیش‌فرض پلن", "Plan default"))} inputMode="numeric" min="1" max="3650" value={days} onChange={(e) => setDays(e.target.value)} placeholder={t("پیش‌فرض پلن", "Plan default")} />
+          </label>
+          <label className="grant-field">
+            <span>
+              {t("تعداد ساعت", "Hours")} <span className="opt">{t("اختیاری", "optional")}</span>
+            </span>
+            <input type="number" dir="ltr" inputMode="numeric" min="1" max="8760" value={hours} onChange={(e) => setHours(e.target.value)} />
           </label>
           <label className="grant-field">
             <span>
@@ -1533,7 +1541,7 @@ export function Subscriptions({ picked, notify, history, userEmail }: { picked: 
                     {r.parallel > 0 && <span className="cell-sub">{t(`${fmtNum(r.parallel)} کار هم‌زمان`, `${fmtNum(r.parallel)} at once`)}</span>}
                   </td>
                   <td>{fmtDate(r.started)}</td>
-                  <td>{r.expires === 0 ? t("بدون پایان", "No end") : fmtDate(r.expires)}</td>
+                  <td>{r.expires === 0 ? t("بدون پایان", "No end") : r.expires - r.started < 172800 ? fmtDateTime(r.expires) : fmtDate(r.expires)}</td>
                   <td>{r.source === "admin" ? t("هدیه‌ی مدیر", "Admin gift") : t("پرداخت", "Payment")}</td>
                   <td>{r.price === 0 ? "-" : toman(r.price)}</td>
                   <td>

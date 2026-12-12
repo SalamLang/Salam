@@ -1807,6 +1807,7 @@ export const api = {
     days?: number;
     note?: string;
     parallel?: number;
+    hours?: number;
   }) =>
     call<{ subscription_id: number; plan: PlanId }>(
       "POST",

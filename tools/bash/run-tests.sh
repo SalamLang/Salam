@@ -713,7 +713,7 @@ EOF_LNOTS
         exec)
             owrap=$(file_flags "$f")
             # shellcheck disable=SC2086
-            got=$("$SALAM_ABS" run "$f" "$(interp_flag)" $owrap --no-color --log-level=error --lang="$lang" 2>&1 | tr -d '\r')
+            got=$("$SALAM_ABS" run "$f" "$(interp_flag)" $owrap --no-color --log-level=error --lang="$lang" 2>&1 | tr -d '\r' | sed -E 's/^\[[^]]*\]\[DRIVER\]\[ERROR\] //')
             wk_check "$expabs" "$got"
             ;;
         translate)

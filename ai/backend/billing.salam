@@ -1145,6 +1145,7 @@ func activate(
     payment_id: str,
     granted_by: str,
     days: int,
+    hours: int,
     note: str,
     price: i64,
     parallel: int
@@ -1163,11 +1164,13 @@ func activate(
     mut old_parallel := 0
     had := active_of(uid, old_plan, old_expires, old_started, old_source, old_parallel)
     mut base := now
-    if had and old_plan == p.id and old_expires > now:
+    if hours == 0 and had and old_plan == p.id and old_expires > now:
         base = old_expires
     end
     mut ends := 0 as i64
-    if days == 0 and p.hours > 0:
+    if hours > 0:
+        ends = now + (days as i64) * DAY + (hours as i64) * 3600
+    else days == 0 and p.hours > 0:
         ends = base + (p.hours as i64) * 3600
     else span > 0:
         ends = base + (span as i64) * DAY
@@ -1206,7 +1209,8 @@ func sub_json(
     note: str,
     payment: str,
     name: str,
-    email: str
+    email: str,
+    parallel: str
 ): str:
     p := plan_of(plan)
     mut m := Vector {} as Vector<str>
@@ -1221,6 +1225,7 @@ func sub_json(
     m.Push(json.MemberRaw("price", price.Len() > 0 ? price : "0"))
     m.Push(json.Member("note", note))
     m.Push(json.MemberRaw("payment_id", payment))
+    m.Push(json.MemberRaw("parallel", parallel.Len() > 0 ? parallel : "0"))
     if email.Len() > 0:
         mut u := Vector {} as Vector<str>
         u.Push(json.MemberRaw("id", uid))
@@ -1516,7 +1521,7 @@ func checkout(ctx: i64):
     end
     if charge <= 0:
         finish_payment(pid, "paid", "", "", "")
-        _s := activate(who, p.id, "payment", pid, "0", 0, "", charge, par)
+        _s := activate(who, p.id, "payment", pid, "0", 0, 0, "", charge, par)
         record_redemption(discount_id, who, pid)
         mut free_m := Vector {} as Vector<str>
         free_m.Push(json.MemberRaw("payment_id", pid))
@@ -1586,6 +1591,15 @@ func tier_sale(p: Plan, par: int): i64:
     end
     sale := price - off
     ret sale < 0 ? 0 : sale
+end
+
+func has_tier(p: Plan, par: int): bool:
+    each item in json.Items(p.tiers):
+        if json.Get(item, "parallel").ToInt() == par:
+            ret true
+        end
+    end
+    ret false
 end
 
 func tier_plan(p: Plan, par: int): Plan:
@@ -1801,7 +1815,7 @@ func gateway_return(ctx: i64):
     paid_par := aistore.OneText(
         "SELECT COALESCE(parallel,0) FROM payments WHERE id = ?1", one(pid)
     ).ToInt()
-    _s := activate(uid, plan, "payment", pid, "0", 0, "", amount, paid_par)
+    _s := activate(uid, plan, "payment", pid, "0", 0, 0, "", amount, paid_par)
     record_redemption(discount_id, uid, pid)
     redirect(ctx, done_url("ok", plan))
     mem.Free(order_id as void*)
@@ -1829,7 +1843,7 @@ func admin_subscriptions(ctx: i64):
     mut items := Vector {} as Vector<str>
     aistore.Lock()
     mut rows := aistore.Stmt(
-        "SELECT s.id, s.user_id, s.plan, s.status, s.source, s.started, s.expires, s.price, s.note, s.payment_id, u.name, u.email FROM subscriptions s JOIN users u ON u.id = s.user_id WHERE " +
+        "SELECT s.id, s.user_id, s.plan, s.status, s.source, s.started, s.expires, s.price, s.note, s.payment_id, u.name, u.email, s.parallel FROM subscriptions s JOIN users u ON u.id = s.user_id WHERE " +
             where + " ORDER BY s.id DESC LIMIT 200",
         args
     )
@@ -1847,7 +1861,8 @@ func admin_subscriptions(ctx: i64):
                 aistore.Text(rows, 8),
                 aistore.Text(rows, 9),
                 aistore.Text(rows, 10),
-                aistore.Text(rows, 11)
+                aistore.Text(rows, 11),
+                aistore.Text(rows, 12)
             )
         )
     end
@@ -1880,9 +1895,21 @@ func admin_grant(ctx: i64):
     email := str.Lower(str.Trim(json.Get(body, "email")))
     note := str.Trim(json.Get(body, "note"))
     days := str.Trim(json.Get(body, "days")).ToInt()
+    mut par := json.Get(body, "parallel").ToInt()
+    hours := str.Trim(json.Get(body, "hours")).ToInt()
     mut uid := str.Trim(json.Get(body, "user_id"))
     if not known(plan_id):
         aiweb.Fail(ctx, 400, "plan", "این پلن را نمی‌شناسیم.")
+        mem.Free(uid as void*)
+        ret
+    end
+    p := plan_of(plan_id)
+    if p.tiers.Len() == 0:
+        par = 0
+    else par <= 0:
+        par = tier_plan(p, 0).parallel
+    else not has_tier(p, par):
+        aiweb.Fail(ctx, 400, "parallel", "این پلن چنین گزینه‌ای برای کارهای هم‌زمان ندارد.")
         mem.Free(uid as void*)
         ret
     end
@@ -1908,9 +1935,10 @@ func admin_grant(ctx: i64):
         "0",
         n(admin),
         days,
+        hours > 0 ? hours : 0,
         note.Len() > MAX_NOTE ? note.Substr(0, MAX_NOTE) : note,
-        plan_of(plan_id).price,
-        0
+        tier_sale(p, par),
+        par
     )
     aiweb.Reply(ctx, 201, `{"subscription_id": ` + id + `, "plan": ` + json.Str(plan_id) + "}")
 end
@@ -2565,7 +2593,7 @@ func settle_one(pid: str):
     paid_par2 := aistore.OneText(
         "SELECT COALESCE(parallel,0) FROM payments WHERE id = ?1", one(pid)
     ).ToInt()
-    _s := activate(uid, plan, "payment", pid, "0", 0, "", amount, paid_par2)
+    _s := activate(uid, plan, "payment", pid, "0", 0, 0, "", amount, paid_par2)
     record_redemption(discount_id, uid, pid)
 end
 

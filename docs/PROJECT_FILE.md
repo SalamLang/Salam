@@ -18,6 +18,7 @@ except `--sign`, which also reads the `salam.toml` next to that file.
 | `[web]`                      | `router` (`history`, `hash`), `base`, `server`                                                              | page builds of a project folder                                       |
 | `[lint]`                     | `max_elements`, `max_depth`, `max_handler`, `max_props`                                                     | page builds of a project folder                                       |
 | `[design]`                   | `design`                                                                                                    | page builds                                                           |
+| `[format]`                   | `line-width`                                                                                                | `salam format` and editor formatting                                  |
 | `[dependencies]`, `[native]` | see [PACKAGES.md](PACKAGES.md)                                                                              | the package manager                                                   |
 
 ## [project] web and [web]
@@ -56,6 +57,20 @@ lowers a limit; a rule cannot be turned off.
 
 W323 (the same 6 or more elements twice in one file) and W326 (a route of more
 than 15 elements that uses no component) have fixed limits.
+
+## [format]
+
+`salam format` wraps lines longer than 100 characters. `line-width` changes the
+limit, from 40 to 1000; `salam format --line-width=N` wins over it.
+
+```toml
+[format]
+line-width = 120
+```
+
+The formatter keeps line breaks that are already in the file, so a higher limit
+does not join lines that were wrapped before. A string or a comment longer than
+the limit stays on one line.
 
 ## [app]: the identity every platform shares
 

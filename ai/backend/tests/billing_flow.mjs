@@ -170,6 +170,17 @@ check("payments can be filtered by state", onlyPaid.json.payments.every((p) => p
 const drop = await api("DELETE", `/admin/subscriptions/${mine.id}`, admin);
 const dropped = await api("GET", "/billing/subscription", buyer);
 check("an admin can take a subscription back", drop.res.status === 200 && dropped.json.subscription.plan.id === "free", dropped.json.subscription);
+const wrongTier = await api("POST", "/admin/subscriptions", admin, { email: BUYER, plan: "unlimited", parallel: 4 });
+check("a gift cannot use a number of sessions the plan does not offer", wrongTier.res.status === 400 && wrongTier.json.error === "parallel", wrongTier.json);
+await api("POST", "/admin/subscriptions", admin, { email: BUYER, plan: "unlimited", parallel: 5 });
+const five = await api("GET", "/billing/subscription", buyer);
+check("a gift keeps the chosen number of concurrent sessions", five.json.subscription.plan.parallel === 5, five.json.subscription.plan);
+const listed5 = (await api("GET", "/admin/subscriptions", admin)).json.subscriptions.find((s) => s.user?.email === BUYER);
+check("the admin list shows the number of sessions", listed5?.parallel === 5, listed5);
+const short = await api("POST", "/admin/subscriptions", admin, { email: BUYER, plan: "unlimited", parallel: 5, hours: 2 });
+const brief = await api("GET", "/billing/subscription", buyer);
+check("a gift in hours starts now and ends after that many hours", short.res.status === 201 && Math.abs(brief.json.subscription.expires - (Math.floor(Date.now() / 1000) + 7200)) < 300, brief.json.subscription);
+await api("DELETE", `/admin/subscriptions/${short.json.subscription_id}`, admin);
 
 console.log("the plan decides the limits");
 const heavy = await account(HEAVY, "Heavy");

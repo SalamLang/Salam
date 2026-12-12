@@ -755,6 +755,66 @@ func resolve_enum_member(s &: Sema, a &: at.Ast, nid: int, sy: int): int:
     ret sema_decorate(s, a, nid, syv.ty)
 end
 
+func is_count_spelling(name: str): bool:
+    ret str.Equals(name, "len") or str.Equals(name, "طول")
+end
+
+func count_method_name(s &: Sema, a &: at.Ast, ssym: int, cm: IterMember): str:
+    msc := scope_at(s, sym_at(s, ssym).members)
+    repeat msc.symbols.Len() in i:
+        mid := msc.symbols.Get(i)
+        m := sym_at(s, mid)
+        if m.kind != SYM_METHOD or iter_sig_arity(s, mid, 0) != cm.sig:
+            continue
+        end
+        if m.decl != 0:
+            spelled := alias_for_lang(at.Aliases(a, at.Get(a, m.decl).ext), s.lang)
+            if str.Len(spelled) > 0:
+                ret spelled
+            end
+        end
+        ret m.name
+    end
+    ret cm.name
+end
+
+func count_member_call(s &: Sema, a &: at.Ast, nid: int, method: str): int:
+    mut n := at.Get(a, nid)
+    callee := new_node_at(a, at.AST_MEMBER, span_of(a, nid))
+    mut cn := at.Get(a, callee)
+    cn.a = n.a
+    at.Put(a, callee, cn)
+    at.SetName(a, callee, method)
+    n.kind = at.AST_CALL
+    n.name = ""
+    n.a = callee
+    n.list = Vector {} as Vector<int>
+    at.Put(a, nid, n)
+    ret sema_check_expr(s, a, nid)
+end
+
+func count_member_access(s &: Sema, a &: at.Ast, nid: int, ssym: int, cm: IterMember): int:
+    base := sym_at(s, ssym).generic_base
+    collection := str.Equals(base, "Vector") or str.Equals(base, "HashMap")
+    names := ["count", "size", "length"]
+    repeat collection ? 0 : 3 in i:
+        f := scope_lookup_local(s, sym_at(s, ssym).members, names[i])
+        if f == 0:
+            continue
+        end
+        fv := sym_at(s, f)
+        if fv.kind != SYM_FIELD or fv.ty < 0 or not type_is_integer(s, fv.ty):
+            continue
+        end
+        set_name_written(a, nid, names[i])
+        mut n := at.Get(a, nid)
+        n.synthetic = true
+        at.Put(a, nid, n)
+        ret sema_decorate(s, a, nid, fv.ty)
+    end
+    ret count_member_call(s, a, nid, count_method_name(s, a, ssym, cm))
+end
+
 func check_member(s &: Sema, a &: at.Ast, nid: int): int:
     exp0 := s.expected
     s.expected = TYPE_NONE
@@ -907,7 +967,8 @@ func check_member(s &: Sema, a &: at.Ast, nid: int): int:
         ret sema_decorate(s, a, nid, sema_err_ty(s))
     end
     ssv := sym_at(s, ssym)
-    fname := scope_member_canon(s, a, ssv.members, written_name(a, nid), sp)
+    wname := written_name(a, nid)
+    fname := scope_member_canon(s, a, ssv.members, wname, sp)
     set_name_written(a, nid, fname)
     f := scope_lookup_local(s, ssv.members, fname)
     if f == 0:
@@ -918,10 +979,10 @@ func check_member(s &: Sema, a &: at.Ast, nid: int): int:
         if pr == 2:
             ret sema_decorate(s, a, nid, sema_err_ty(s))
         end
-        if str.Equals(n.name, "len") or str.Equals(n.name, "طول"):
+        if is_count_spelling(wname):
             lcm := iter_count_member(s, a, ssym)
             if lcm.sig != 0:
-                ret sema_decorate(s, a, nid, sig_at(s, lcm.sig).ret_type)
+                ret count_member_access(s, a, nid, ssym, lcm)
             end
         end
         serr(
@@ -936,6 +997,12 @@ func check_member(s &: Sema, a &: at.Ast, nid: int): int:
     end
     note_ref(nid, f)
     fv := sym_at(s, f)
+    if fv.kind == SYM_METHOD and is_count_spelling(wname):
+        mcm := iter_count_member(s, a, ssym)
+        if mcm.sig != 0:
+            ret count_member_access(s, a, nid, ssym, mcm)
+        end
+    end
     if fv.kind == SYM_METHOD:
         serr(
             s, 17, sp, co.Format1(

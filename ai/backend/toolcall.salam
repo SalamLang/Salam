@@ -29,6 +29,10 @@ const BACKTICK := 96
 const OPEN := 123
 const CLOSE := 125
 
+const MAX_DEPTH := 64
+const SCAN_PASSES := 8
+const SCAN_SPARE := 65536
+
 const WANT_KEY := 0
 const WANT_COLON := 1
 const WANT_VALUE := 2
@@ -93,10 +97,35 @@ func key_len(text: str, n: int, at: int): int:
     ret p - at - 1
 end
 
-func call_key(key: str): bool:
-    ret key == "tool" or key == "name" or key == "tool_call" or key == "function" or
-        key == "arguments" or key == "args" or key == "input" or key == "parameters" or
-        key == "id" or key == "type"
+func slice(text: str, from: int, stop: int): str:
+    mut out := str.NewBuilder()
+    defer str.BufFree(out)
+    mut p := from
+    until p < stop:
+        str.BufAppendChar(out, byte_at(text, p))
+        p++
+    end
+    ret str.BufStr(out)
+end
+
+func same_at(text: str, at: int, size: int, word: str): bool:
+    if word.Len() != size:
+        ret false
+    end
+    repeat size in k:
+        if byte_at(text, at + k) != byte_at(word, k):
+            ret false
+        end
+    end
+    ret true
+end
+
+func call_key(text: str, at: int, size: int): bool:
+    ret same_at(text, at, size, "tool") or same_at(text, at, size, "name") or
+        same_at(text, at, size, "tool_call") or same_at(text, at, size, "function") or
+        same_at(text, at, size, "arguments") or same_at(text, at, size, "args") or
+        same_at(text, at, size, "input") or same_at(text, at, size, "parameters") or
+        same_at(text, at, size, "id") or same_at(text, at, size, "type")
 end
 
 func opens_call(text: str, n: int, at: int): bool:
@@ -111,10 +140,7 @@ func opens_call(text: str, n: int, at: int): bool:
     if size == 0:
         ret false
     end
-    key := str.ByteSub(text, first + 1, size)
-    found := call_key(key)
-    mem.Free(key as void*)
-    ret found
+    ret call_key(text, first + 1, size)
 end
 
 func closes_value(text: str, n: int, at: int, stack: Vector<int>): bool:
@@ -252,13 +278,14 @@ func close_open(stack: Vector<int>, out &: str.StringBuilder):
     str.BufAppend(out, closers)
 end
 
-func repair(text: str, n: int, start: int, out &: str.StringBuilder): int:
+func repair(text: str, n: int, start: int, out &: str.StringBuilder, reached &: int): int:
     mut stack := Vector {} as Vector<int>
     mut want := WANT_VALUE
     mut p := start
     mut last := start
     until true:
         p = skip_blank(text, n, p)
+        reached = p
         if p >= n:
             break
         end
@@ -298,6 +325,9 @@ func repair(text: str, n: int, start: int, out &: str.StringBuilder): int:
             p = copy_string(text, n, p, true, stack, out)
             want = WANT_COLON
         else c == OPEN or c == OPEN_LIST:
+            if stack.Len() >= MAX_DEPTH:
+                ret -1
+            end
             str.BufAppendChar(out, c)
             stack.Push(c)
             want = c == OPEN ? WANT_KEY : WANT_VALUE
@@ -310,6 +340,7 @@ func repair(text: str, n: int, start: int, out &: str.StringBuilder): int:
             last = p
         end
         if p < 0:
+            reached = n
             ret -1
         end
     end
@@ -377,8 +408,9 @@ end
 
 pub func Scan(text: str, raws &: Vector<str>, fixed &: Vector<str>):
     n := text.Len()
+    mut budget := (n as i64) * SCAN_PASSES + SCAN_SPARE
     mut p := 0
-    until p < n:
+    until p < n and budget > 0:
         if byte_at(text, p) != OPEN:
             p++
             continue
@@ -390,7 +422,7 @@ pub func Scan(text: str, raws &: Vector<str>, fixed &: Vector<str>):
         end
         end_at := strict_end(text, n, p)
         if end_at > 0:
-            span := str.ByteSub(text, p, end_at - p)
+            span := slice(text, p, end_at)
             clean := keep_escapes(span)
             if decodes(clean):
                 raws.Push(span)
@@ -401,18 +433,21 @@ pub func Scan(text: str, raws &: Vector<str>, fixed &: Vector<str>):
             mem.Free(span as void*)
             mem.Free(clean as void*)
         end
+        budget -= ((end_at > 0 ? end_at : n) - p) as i64
         if opens_call(text, n, p):
             mut out := str.NewBuilder()
-            stop := repair(text, n, p, out)
+            mut reached := p
+            stop := repair(text, n, p, out, reached)
             built := str.BufStr(out)
             str.BufFree(out)
             if stop > 0 and decodes(built):
-                raws.Push(str.ByteSub(text, p, stop - p))
+                raws.Push(slice(text, p, stop))
                 fixed.Push(built)
                 p = stop
                 continue
             end
             mem.Free(built as void*)
+            budget -= (reached - p) as i64
         end
         p++
     end

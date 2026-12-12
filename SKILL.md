@@ -2099,6 +2099,9 @@ Flush Close`. Lambdas capture by value, so share state through pointers or
   `mut` globals. `Free` releases it.
 - **`tls`** (TLS 1.2/1.3 in pure Salam, no OpenSSL): `Dial WrapClient WrapServer NewConfig NewServerConfig ConnOk ConnError Read Write ReadBytes WriteBytes Close`, plus `AesGcmSeal`, `AesGcmOpen`, `HkdfSha256`, the `EcdhP256` functions,
   `P256Sign` and `P256Verify`. Check `ConnOk` after `Dial`; no client certificates;
+  `handshake_timeout_ms` on `Config` and `ServerConfig` (default 10000) limits
+  each wait for the peer during the handshake, and `net.transport` sets it from
+  `Settings.handshake_timeout_ms`;
   about 800 KB/s for bulk transfers. **`ssl`** is an OpenSSL-style API over
   it (`NewClientContext SetHostname Wrap Connect Read Write Shutdown`;
   `SetHostname` is required before `Connect`, and `Close` does not close

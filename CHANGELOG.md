@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- `tls.Config` and `tls.ServerConfig` have a `handshake_timeout_ms` field (Persian `مهلت دست دادن`, default 10000) that limits each wait for the peer during the TLS handshake. `net.transport` sets it from `Settings.handshake_timeout_ms`, so that setting now also covers the TLS handshake of a dial, which was fixed at 10 s before.
 - `--libc=salam` builds riscv64 Linux programs: `--target=riscv64-linux-gnu --libc=salam` gives a static executable with no sysroot or cross toolchain. Every program in the libc test script, 60,000 libm results and the `strftime` grid give the same output as on x86_64 under qemu, with both the native and the LLVM backend.
 - `--libc=salam` adds `strftime` (C locale, with glibc's flags, widths and ISO week numbers, byte for byte the same as glibc on a 40,000-line grid), `asctime`, `ctime`, `difftime`, and `getnameinfo` (`/etc/hosts`, then a DNS `PTR` query; `/etc/services`; every `NI_` flag; scope names for link-local IPv6), plus `uname`, `gethostname` and `if_indextoname`.
 - `--libc=salam` adds thread-specific data (`pthread_key_create`, `pthread_getspecific`, `pthread_setspecific`, `pthread_key_delete`, with destructors when a thread ends), `pthread_once`, and group lookups from `/etc/group`: `getgrgid`, `getgrnam`, their `_r` forms, `getgrouplist`, `initgroups`, `getgroups`, `setgroups` and `getegid`.

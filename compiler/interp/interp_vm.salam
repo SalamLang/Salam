@@ -733,11 +733,15 @@ func vc_call(c &: VmC, ip &: Interp, a &: at.Ast, n: int): int:
             ret vc_escape_expr(c, n)
         end
         save3 := c.top
-        rr := vc_expr(c, ip, a, obj)
+        late := call_args_effect(a, n) and receiver_by_place(ip, a, obj, method)
+        mut rr := 0
+        if not late:
+            rr = vc_expr(c, ip, a, obj)
+        end
         rcv := vc_tmp(c)
         if temporary_receiver(a, obj):
             _cr := vc_emit(c, VOP_COPY, rcv, rr, 1, 0, 0)
-        else:
+        else not late:
             _mr := vc_emit(c, VOP_MOV, rcv, rr, 0, 0, 0)
         end
         mut cic := VmCall { call = n, obj = obj, method = method }
@@ -749,6 +753,10 @@ func vc_call(c &: VmC, ip &: Interp, a &: at.Ast, n: int): int:
             cic.vk = 3
         end
         basec := vc_call_args(c, ip, a, n, cic)
+        if late:
+            lr2 := vc_expr(c, ip, a, obj)
+            _ml2 := vc_emit(c, VOP_MOV, rcv, lr2, 0, 0, 0)
+        end
         kc := vc_add_call(c, a, cic)
         c.top = save3
         dc := vc_tmp(c)
@@ -1098,8 +1106,25 @@ func vc_expr(c &: VmC, ip &: Interp, a &: at.Ast, n: int): int:
     end
     if k == at.AST_INDEX and not node.synthetic:
         save6 := c.top
-        b := vc_expr(c, ip, a, node.a)
-        ix := vc_expr(c, ip, a, node.b)
+        bts := at.At(a, node.a).type_str
+        effect := vc_effect(a, node.b)
+        mut b := 0
+        mut ix := 0
+        if effect and not str.Equals(bts, "str") and pure_place(a, node.a):
+            ix = vc_expr(c, ip, a, node.b)
+            until ix >= c.top:
+                _k := vc_tmp(c)
+            end
+            b = vc_expr(c, ip, a, node.a)
+        else:
+            b = vc_expr(c, ip, a, node.a)
+            if effect and b < save6 and str.Equals(bts, "str"):
+                sv := vc_tmp(c)
+                _ms := vc_emit(c, VOP_MOV, sv, b, 0, 0, 0)
+                b = sv
+            end
+            ix = vc_expr(c, ip, a, node.b)
+        end
         c.top = save6
         d7 := vc_tmp(c)
         _ix := vc_emit(c, VOP_IDX, d7, b, ix, n, vc_ity(a, n))
@@ -1297,6 +1322,10 @@ func vc_assign(c &: VmC, ip &: Interp, a &: at.Ast, n: int):
         cur := vc_tmp(c)
         _fd := vc_emit(c, VOP_FIELD, cur, obr, vc_ks(c, tn.name), target, 0)
         r4 := vc_expr(c, ip, a, node.b)
+        if vc_effect(a, node.b) and pure_place(a, tn.a):
+            ob4 := vc_expr(c, ip, a, tn.a)
+            _mo2 := vc_emit(c, VOP_MOV, obr, ob4, 0, 0, 0)
+        end
         _cb2 := vc_emit(c, VOP_CBIN, cur, cur, r4, compound_base(node.op), n)
         _sf2 := vc_emit(c, VOP_SETFIELD, obr, vc_ks(c, tn.name), cur, target, 0)
         c.top = save
@@ -1320,15 +1349,27 @@ func vc_assign(c &: VmC, ip &: Interp, a &: at.Ast, n: int):
             c.top = save
             ret
         end
-        b2 := vc_expr(c, ip, a, tn.a)
         br := vc_tmp(c)
-        _mb := vc_emit(c, VOP_MOV, br, b2, 0, 0, 0)
-        ix2 := vc_expr(c, ip, a, tn.b)
         ixr := vc_tmp(c)
-        _mi := vc_emit(c, VOP_MOV, ixr, ix2, 0, 0, 0)
+        stable := pure_place(a, tn.a)
+        if stable and vc_effect(a, tn.b):
+            ix1 := vc_expr(c, ip, a, tn.b)
+            _mi1 := vc_emit(c, VOP_MOV, ixr, ix1, 0, 0, 0)
+            b1 := vc_expr(c, ip, a, tn.a)
+            _mb1 := vc_emit(c, VOP_MOV, br, b1, 0, 0, 0)
+        else:
+            b2 := vc_expr(c, ip, a, tn.a)
+            _mb := vc_emit(c, VOP_MOV, br, b2, 0, 0, 0)
+            ix2 := vc_expr(c, ip, a, tn.b)
+            _mi := vc_emit(c, VOP_MOV, ixr, ix2, 0, 0, 0)
+        end
         cur2 := vc_tmp(c)
         _il := vc_emit(c, VOP_IDXLOC, cur2, br, ixr, target, 0)
         r6 := vc_expr(c, ip, a, node.b)
+        if stable and vc_effect(a, node.b):
+            b3 := vc_expr(c, ip, a, tn.a)
+            _mb3 := vc_emit(c, VOP_MOV, br, b3, 0, 0, 0)
+        end
         _cb3 := vc_emit(c, VOP_CBIN, cur2, cur2, r6, compound_base(node.op), n)
         _st2 := vc_emit(c, VOP_STIDX, br, ixr, cur2, target, 1)
         c.top = save

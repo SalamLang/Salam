@@ -22,6 +22,11 @@ build() {
     fi
 }
 
+once() {
+    n=$(grep -c "analysis complete" build.log)
+    [ "$n" = 1 ] || echo "analyzed $n times"
+}
+
 static_check() {
     if command -v readelf >/dev/null 2>&1; then
         if readelf -l "$1" | grep -q INTERP; then
@@ -812,9 +817,25 @@ grep -q "not riscv64" pie.log && echo "refused"
 
 echo "== the default picks the salam libc"
 build app.salam -o app_auto
+once
 ./app_auto >auto.out
 cmp -s own.out auto.out || echo "the default build prints something else"
 static_check app_auto
+cat >throws.salam <<'EOS'
+import conv
+
+func main:
+    try:
+        println try conv.ParseInt("12")
+    catch e:
+        println e.message
+    end
+end
+EOS
+build throws.salam -o throws_auto
+grep "^error" build.log
+./throws_auto
+static_check throws_auto
 SALAM_LIBC=system build app.salam -o app_env
 readelf -l app_env | grep -q INTERP && echo "SALAM_LIBC=system links the system libc"
 
@@ -832,6 +853,7 @@ build gap.salam -o gap_auto
 ./gap_auto
 readelf -l gap_auto | grep -q INTERP && echo "a C function the salam libc lacks: system libc"
 build lib.salam -o lib_auto
+once
 readelf -l lib_auto | grep -q INTERP && echo "link dynamic z: system libc"
 cat >dyn.salam <<'EOS'
 extern:
@@ -844,6 +866,7 @@ func main:
 end
 EOS
 build dyn.salam -o dyn_auto
+once
 ./dyn_auto
 readelf -l dyn_auto | grep -q INTERP && echo "declares dlopen: system libc"
 cat >loader.salam <<'EOS'
@@ -865,6 +888,7 @@ func main:
 end
 EOS
 build user.salam -o user_auto
+once
 ./user_auto
 readelf -l user_auto | grep -q INTERP && echo "an included file declares dlsym: system libc"
 build dyn.salam --libc=salam -o dyn_own

@@ -99,6 +99,60 @@ func receiver_value(ip &: Interp, a &: at.Ast, obj: int, v: Value): Value:
     ret v
 end
 
+func pure_place(a &: at.Ast, n: int): bool:
+    mut cur := n
+    until true:
+        nd := at.At(a, cur)
+        if nd.kind == at.AST_THIS:
+            ret true
+        end
+        if str.EndsWith(nd.type_str, "*"):
+            ret false
+        end
+        if nd.kind == at.AST_IDENTIFIER:
+            ret true
+        end
+        if nd.kind != at.AST_MEMBER or nd.a == 0:
+            ret false
+        end
+        cur = nd.a
+    end
+end
+
+func call_args_effect(a &: at.Ast, call: int): bool:
+    repeat at.ChildCount(a, call) in i:
+        if vc_effect(a, at.Child(a, call, i)):
+            ret true
+        end
+    end
+    ret false
+end
+
+func receiver_by_place(ip &: Interp, a &: at.Ast, obj: int, method: str): bool:
+    if not pure_place(a, obj):
+        ret false
+    end
+    ts := at.At(a, obj).type_str
+    if str.StartsWith(ts, "Vector<") or str.StartsWith(ts, "HashMap<") or str.EndsWith(ts, "]"):
+        ret true
+    end
+    mut def := find_struct(ip, ts)
+    cut := str.Find(ts, "<")
+    if def == 0 and cut > 0:
+        def = find_struct(ip, str.Substr(ts, 0, cut))
+    end
+    if def == 0:
+        ret false
+    end
+    repeat at.ChildCount(a, def) in i:
+        f := at.At(a, at.Child(a, def, i))
+        if f.kind == at.AST_FIELD and str.Equals(f.name, method):
+            ret false
+        end
+    end
+    ret true
+end
+
 func eval_args(
     ip &: Interp, a &: at.Ast, env: int, call: int, out &: Vector<Value>
 ):
@@ -444,6 +498,13 @@ func eval_call(ip &: Interp, a &: at.Ast, env: int, n: int): Value:
                 end
             end
         end
+        late := call_args_effect(a, n) and receiver_by_place(ip, a, obj, method)
+        if late:
+            eval_args(ip, a, env, n, args)
+            if ip.failed:
+                ret val_null()
+            end
+        end
         hold_place_parts(ip, a, env, obj)
         mut recvr := eval(ip, a, env, obj)
         if ip.failed:
@@ -461,9 +522,11 @@ func eval_call(ip &: Interp, a &: at.Ast, env: int, n: int): Value:
             recvr = receiver_value(ip, a, obj, recvr)
             back_addr = 0 as i64
         end
-        eval_args(ip, a, env, n, args)
-        if ip.failed:
-            ret val_null()
+        if not late:
+            eval_args(ip, a, env, n, args)
+            if ip.failed:
+                ret val_null()
+            end
         end
         ret method_call_values(ip, a, env, n, obj, method, recvr, args, back_addr, back_ts)
     end
@@ -549,7 +612,7 @@ end
 
 func reread_index_base(ip &: Interp, a &: at.Ast, env: int, n: int, base &: Value):
     node := at.At(a, n)
-    if at.KindOf(a, node.a) == at.AST_IDENTIFIER and vc_effect(a, node.b):
+    if vc_effect(a, node.b) and pure_place(a, node.a):
         base = eval(ip, a, env, node.a)
     end
 end

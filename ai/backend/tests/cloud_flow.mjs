@@ -331,6 +331,40 @@ async function main() {
   const login = await api("POST", "/auth/provider/figma-mcp/start", undefined, {});
   check("Figma MCP cannot be used to sign in", login.res.status >= 400, login.json);
 
+  const custom = `${PROVIDERS}/custom-mcp`;
+  const badUrl = await api("POST", "/mcp-servers", token, { name: "net", url: "ftp://example.com/mcp", token: "" });
+  check("a custom MCP server needs a web address", badUrl.res.status === 400 && badUrl.json.error === "url", badUrl.json);
+  const badToken = await api("POST", "/mcp-servers", token, { name: "net", url: custom, token: "wrong" });
+  check("a custom MCP server that refuses the token is not saved", badToken.res.status === 400 && badToken.json.error === "connect", badToken.json);
+  const added = await api("POST", "/mcp-servers", token, { name: "net", url: custom, token: "custom_validtoken0123456789" });
+  check("a custom MCP server is connected and its tools are counted", added.res.status === 200 && added.json.tools === 2 && added.json.has_token === true, added.json);
+  const servers = await api("GET", "/mcp-servers", token);
+  check("the token is never sent back", servers.json.servers.length === 1 && !JSON.stringify(servers.json).includes("custom_validtoken"), servers.json);
+  const twice = await api("POST", "/mcp-servers", token, { name: "NET", url: custom, token: "custom_validtoken0123456789" });
+  check("two servers cannot share a name", twice.res.status === 409, twice.json);
+  r = await ask(token, chat, 'tool: custom_mcp {"server": "net", "action": "tools"}');
+  check("custom_mcp lists the server's tools", /network\.status \(read only\)/.test(r.body ?? "") && /restart_router \(needs the user's yes\)/.test(r.body ?? ""), r);
+  r = await ask(token, chat, 'tool: custom_mcp {"server": "net", "tool": "network.status", "arguments": {}}');
+  check("custom_mcp runs a read only tool and hides the token", /all links up/.test(r.body ?? "") && !/custom_validtoken/.test(r.body ?? ""), r);
+  r = await ask(token, chat, 'tool: custom_mcp {"server": "net", "tool": "restart_router", "arguments": {"host": "r1"}}');
+  check("a tool that changes things needs confirmation", /confirmed set to true/.test(r.body ?? ""), r);
+  r = await ask(token, chat, 'tool: custom_mcp {"server": "net", "tool": "restart_router", "confirmed": true, "arguments": {"host": "r1"}}');
+  check("a confirmed call reaches the server", /restarted r1/.test(r.body ?? ""), r);
+  r = await ask(token, chat, 'tool: custom_mcp {"server": "nope", "action": "tools"}');
+  check("an unknown server name is explained", /Connected: net\./.test(r.body ?? ""), r);
+  const renamed = await api("PATCH", `/mcp-servers/${added.json.id}`, token, { name: "home" });
+  check("a custom MCP server can be renamed and keeps its token", renamed.res.status === 200 && renamed.json.name === "home" && renamed.json.has_token === true, renamed.json);
+  const moved = await api("PATCH", `/mcp-servers/${added.json.id}`, token, { url: `${custom}?again` });
+  check("moving a server asks for the token again", moved.res.status === 400 && moved.json.error === "token_again", moved.json);
+  const off = await api("PATCH", `/mcp-servers/${added.json.id}`, token, { enabled: false });
+  check("a custom MCP server can be turned off", off.res.status === 200 && off.json.enabled === false, off.json);
+  r = await ask(token, chat, 'tool: custom_mcp {"server": "home", "action": "tools"}');
+  check("a server that is off is not used", /adds one under Connections/.test(r.body ?? "") && !/network\.status/.test(r.body ?? ""), r);
+  const intruder = await api("PATCH", `/mcp-servers/${added.json.id}`, mtoken, { name: "mine" });
+  check("nobody else can change a server", intruder.res.status === 404, intruder.json);
+  const gone = await api("DELETE", `/mcp-servers/${added.json.id}`, token);
+  check("a custom MCP server can be removed", gone.res.status === 200 && (await api("GET", "/mcp-servers", token)).json.servers.length === 0, gone.json);
+
   const deleted = await api("DELETE", `/chats/${chat}`, token);
   check("deleting a chat works", deleted.res.status === 200);
 

@@ -17,7 +17,7 @@ import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createServer } from "node:net";
-import { createServer as createHttpServer } from "node:http";
+import { createServer as createHttpServer, get as httpGet } from "node:http";
 
 const serverPath = process.argv[2] && resolve(process.argv[2]);
 const repoRoot = resolve(process.argv[3] ?? process.cwd());
@@ -677,6 +677,31 @@ async function testHttp() {
       "the setup page is served",
       home.status === 200 && (await home.text()).includes("mcp.salamlang.ir/mcp"),
     );
+    const visit = (language, accept = "text/html", host = "mcp.salamlang.ir") =>
+      new Promise((resolve, reject) => {
+        const target = new URL(base);
+        const headers = { Host: host, Accept: accept };
+        if (language) headers["Accept-Language"] = language;
+        httpGet({ host: target.hostname, port: target.port, path: "/", headers }, (res) => {
+          res.resume();
+          resolve({ status: res.statusCode, location: res.headers.location ?? "" });
+        }).on("error", reject);
+      });
+    const persian = await visit("fa-IR,fa;q=0.9,en;q=0.8");
+    check(
+      "a Persian browser is redirected to the Persian guide",
+      persian.status === 302 && persian.location === "https://www.salamlang.ir/mcp/",
+    );
+    for (const language of ["en-US,en;q=0.9,fa;q=0.8", "de,fa;q=0.5", ""]) {
+      const other = await visit(language);
+      check(
+        `a browser preferring "${language}" is redirected to the English guide`,
+        other.status === 302 && other.location === "https://en.salamlang.ir/mcp/",
+      );
+    }
+    check("a later Persian tag with a higher weight wins", (await visit("en;q=0.5,fa")).location === "https://www.salamlang.ir/mcp/");
+    check("a client that does not ask for HTML gets the page", (await visit("fa", "*/*")).status === 200);
+    check("another host name gets the page", (await visit("fa", "text/html", "salam.example")).status === 200);
   } finally {
     child.kill();
   }

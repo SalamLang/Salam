@@ -77,12 +77,15 @@ mut tr_core_idx := -1
 mut tr_ovr_src := Vector {} as Vector<str>
 mut tr_ovr_dst := Vector {} as Vector<str>
 mut tr_unit_path := Vector {} as Vector<str>
+mut tr_unit_pkg := Vector {} as Vector<str>
 mut tr_unit_first := Vector {} as Vector<int>
 mut tr_unit_end := Vector {} as Vector<int>
 mut tr_decl_word := Vector {} as Vector<str>
 mut tr_decl_flags := Vector {} as Vector<int>
 mut tr_inc_from := Vector {} as Vector<int>
+mut tr_inc_alias := Vector {} as Vector<str>
 mut tr_inc_to := Vector {} as Vector<int>
+mut tr_units_kept := false
 mut tr_tag_key := Vector {} as Vector<str>
 mut tr_tag_first := Vector {} as Vector<int>
 mut tr_tag_end := Vector {} as Vector<int>
@@ -288,11 +291,13 @@ end
 
 func tr_units_reset():
     tr_unit_path.Clear()
+    tr_unit_pkg.Clear()
     tr_unit_first.Clear()
     tr_unit_end.Clear()
     tr_decl_word.Clear()
     tr_decl_flags.Clear()
     tr_inc_from.Clear()
+    tr_inc_alias.Clear()
     tr_inc_to.Clear()
 end
 
@@ -393,6 +398,8 @@ end
 
 func tr_scan_tokens(unit: int, srcpack: int, toks: tok.TokenStream, dir: str):
     n := tok.StreamCount(toks)
+    mut inc_names := Vector {} as Vector<str>
+    defer inc_names.Free()
     mut inc_paths := Vector {} as Vector<str>
     defer inc_paths.Free()
     tr_unit_first.Set(unit, tr_decl_word.Len())
@@ -419,17 +426,23 @@ func tr_scan_tokens(unit: int, srcpack: int, toks: tok.TokenStream, dir: str):
         else k == tok.TK_KW_PACKAGE and prev != tok.TK_DOT:
             if i + 1 < n and tok.StreamAt(toks, i + 1).kind == tok.TK_IDENT:
                 word := tok.StreamAt(toks, i + 1).lexeme
+                tr_unit_pkg.Set(unit, word)
                 _p := tr_decl_put(unit, word, TR_DECL_SINGLE | TR_DECL_PKG)
             end
         else k == tok.TK_KW_INCLUDE and i + 1 < n:
             mut at_path := i + 1
+            mut alias := ""
             if tok.StreamAt(toks, at_path).kind == tok.TK_IDENT:
-                alias := tok.StreamAt(toks, at_path).lexeme
+                alias = tok.StreamAt(toks, at_path).lexeme
                 _a := tr_decl_put(unit, alias, TR_DECL_SINGLE)
                 at_path++
             end
             if at_path < n and tok.StreamAt(toks, at_path).kind == tok.TK_STRING:
                 rel := tr_include_path(dir, tr_unquote(tok.StreamAt(toks, at_path).lexeme))
+                if str.Len(alias) == 0:
+                    _s := tr_decl_put(unit, pth.PathStem(pth.PathBase(rel)), TR_DECL_PKG)
+                end
+                inc_names.Push(alias)
                 inc_paths.Push(rel)
             end
         else k == tok.TK_KW_ENUM or k == tok.TK_KW_INTERFACE:
@@ -468,7 +481,9 @@ func tr_scan_tokens(unit: int, srcpack: int, toks: tok.TokenStream, dir: str):
     repeat inc_paths.Len() in x:
         sub := tr_scan_unit(inc_paths.Get(x), srcpack)
         if sub >= 0:
+            alias := inc_names.Get(x)
             tr_inc_from.Push(unit)
+            tr_inc_alias.Push(str.Len(alias) > 0 ? alias : tr_unit_pkg.Get(sub))
             tr_inc_to.Push(sub)
         end
     end
@@ -503,6 +518,7 @@ end
 
 func tr_unit_add(path: str): int:
     tr_unit_path.Push(path)
+    tr_unit_pkg.Push("")
     tr_unit_first.Push(0)
     tr_unit_end.Push(-1)
     ret tr_unit_path.Len() - 1
@@ -618,6 +634,12 @@ end
 
 func tr_decl_spelling(targetpack: int, closure: Vector<int>, d: int): str:
     name := tr_decl_word.Get(d)
+    if str.Equals(name, lp.Entry(targetpack == lp.LP_FA ? lp.LP_EN : lp.Load("fa"))):
+        ret lp.Entry(targetpack)
+    end
+    if targetpack == lp.LP_FA and (tr_closure_flags(closure, name) & TR_DECL_PKG) != 0:
+        ret name
+    end
     mut out := tr_safe_name_raw(targetpack, name)
     if targetpack != lp.LP_FA:
         ret out
@@ -637,9 +659,11 @@ end
 func tr_unit_map(
     targetpack: int,
     unit: int,
+    visited &: Vector<int>,
     names &: Vector<str>,
     spelled &: Vector<str>
 ):
+    visited.Push(unit)
     closure := tr_unit_closure(unit)
     defer closure.Free()
     mut own := Vector {} as Vector<int>
@@ -675,6 +699,29 @@ func tr_unit_map(
         names.Push(tr_decl_word.Get(own.Get(i)))
         spelled.Push(cand)
     end
+    repeat tr_inc_from.Len() in e:
+        sub := tr_inc_to.Get(e)
+        mut seen := tr_inc_from.Get(e) != unit
+        each v in visited:
+            if v == sub:
+                seen = true
+            end
+        end
+        if seen:
+            continue
+        end
+        mut inc_names := Vector {} as Vector<str>
+        mut inc_spelled := Vector {} as Vector<str>
+        tr_unit_map(targetpack, sub, visited, inc_names, inc_spelled)
+        repeat inc_names.Len() in i:
+            if not tr_has_str(names, inc_names.Get(i)):
+                names.Push(inc_names.Get(i))
+                spelled.Push(inc_spelled.Get(i))
+            end
+        end
+        inc_names.Free()
+        inc_spelled.Free()
+    end
 end
 
 func tr_build_overrides(targetpack: int, unit: int):
@@ -684,12 +731,41 @@ func tr_build_overrides(targetpack: int, unit: int):
     defer names.Free()
     mut spelled := Vector {} as Vector<str>
     defer spelled.Free()
-    tr_unit_map(targetpack, unit, names, spelled)
+    mut visited := Vector {} as Vector<int>
+    defer visited.Free()
+    tr_unit_map(targetpack, unit, visited, names, spelled)
     repeat names.Len() in i:
         if not str.Equals(spelled.Get(i), tr_safe_name_raw(targetpack, names.Get(i))):
             tr_ovr_src.Push(names.Get(i))
             tr_ovr_dst.Push(spelled.Get(i))
         end
+    end
+end
+
+func tr_include_maps(
+    targetpack: int,
+    unit: int,
+    aliases &: Vector<str>,
+    names &: Vector<str>,
+    spelled &: Vector<str>
+):
+    repeat tr_inc_from.Len() in e:
+        if tr_inc_from.Get(e) != unit:
+            continue
+        end
+        sub := tr_inc_to.Get(e)
+        mut inc_names := Vector {} as Vector<str>
+        mut inc_spelled := Vector {} as Vector<str>
+        mut visited := Vector {} as Vector<int>
+        defer visited.Free()
+        tr_unit_map(targetpack, sub, visited, inc_names, inc_spelled)
+        repeat inc_names.Len() in i:
+            aliases.Push(tr_inc_alias.Get(e))
+            names.Push(inc_names.Get(i))
+            spelled.Push(inc_spelled.Get(i))
+        end
+        inc_names.Free()
+        inc_spelled.Free()
     end
 end
 
@@ -2953,6 +3029,21 @@ func translate_walk(c &: TrCtx, src_dir: str, dst_dir: str):
     end
 end
 
+func tr_prescan(path: str, fallback: int):
+    if os.IsDir(path):
+        entries := os.ListDir(path)
+        defer entries.Free()
+        repeat entries.Len() in i:
+            name := entries.Get(i)
+            if not str.StartsWith(name, "."):
+                tr_prescan(pth.PathJoin(path, name), fallback)
+            end
+        end
+    else tr_has_salam_ext(path):
+        _u := tr_scan_unit(path, fallback)
+    end
+end
+
 func tr_default_output_dir(path: str, target_code: str): str:
     ret pth.PathTrimSep(path) + "-" + target_code
 end
@@ -3022,6 +3113,11 @@ func translate_cmd(opt &: dr.Dr): int:
     c.rewrite = opt.translate_rewrite
     c.stdlib_root = tr_stdlib_root(opt)
     c.stdlib_arg = opt.stdlib_path
+    tr_units_reset()
+    repeat inputs.Len() in idx:
+        tr_prescan(inputs.Get(idx), fallback)
+    end
+    tr_units_kept = true
     single_input := inputs.Len() == 1
     repeat inputs.Len() in idx:
         p := inputs.Get(idx)
@@ -3037,6 +3133,7 @@ func translate_cmd(opt &: dr.Dr): int:
             end
         end
     end
+    tr_units_kept = false
     println co.Format4(
         i18.Tr("translate: %d translated, %d unchanged, %d error%s"),
         co.ArgInt(c.changed as i64),
@@ -3146,7 +3243,9 @@ pub func translate_source(
     mut css_list_paren := 0
     mut const_last := 0
     names := tr_declared_names(toks, n)
-    tr_units_reset()
+    if not tr_units_kept:
+        tr_units_reset()
+    end
     mut unit := tr_unit_find(sfile.path)
     if unit < 0:
         unit = tr_unit_add(sfile.path)
@@ -3154,6 +3253,20 @@ pub func translate_source(
     end
     closure := tr_unit_closure(unit)
     defer closure.Free()
+    mut included := Vector {} as Vector<int>
+    defer included.Free()
+    repeat closure.Len() in c:
+        if c > 0:
+            included.Push(closure.Get(c))
+        end
+    end
+    mut inc_aliases := Vector {} as Vector<str>
+    defer inc_aliases.Free()
+    mut inc_names := Vector {} as Vector<str>
+    defer inc_names.Free()
+    mut inc_spelled := Vector {} as Vector<str>
+    defer inc_spelled.Free()
+    tr_include_maps(targetpack, unit, inc_aliases, inc_names, inc_spelled)
     mut lit_depths := Vector {} as Vector<int>
     defer lit_depths.Free()
     mut lit_pkgs := Vector {} as Vector<int>
@@ -3279,9 +3392,8 @@ pub func translate_source(
                 rb = binds.Get(recv)
             end
             var_pkg := rb.kind == TR_BIND_PKG ? rb.pkg : -1
-            user_method := tr_has(
-                method_names, tr_call_words(toks, i, n)
-            ) and rb.kind != TR_BIND_BUILTIN
+            user_method := (tr_has(method_names, tr_call_words(toks, i, n)) or
+                tr_declared_as(included, t.lexeme, TR_DECL_METHOD)) and rb.kind != TR_BIND_BUILTIN
             dot_member = tr_resolve_member(
                 std_root,
                 targetpack,
@@ -3299,9 +3411,18 @@ pub func translate_source(
                 kw_j
             )
             if targetpack == lp.LP_FA and t.kind == tok.TK_IDENT:
+                mut own_inc := -1
+                if recv < 0 and member_pkg < 0 and str.Len(dot_var) > 0 and not dot_field:
+                    repeat inc_names.Len() in x:
+                        if str.Equals(inc_aliases.Get(x), dot_var) and
+                            str.Equals(inc_names.Get(x), t.lexeme):
+                            own_inc = x
+                        end
+                    end
+                end
                 declared_member := tr_declared_as(closure, t.lexeme, TR_DECL_MEMBER) or
                     (rb.kind == TR_BIND_USER and tr_declared_folded(closure, t.lexeme))
-                owner := member_pkg < 0 and i >= 2 ? tr_chain_type(
+                owner := own_inc < 0 and member_pkg < 0 and i >= 2 ? tr_chain_type(
                     std_root, std_pkgs, toks, i - 2, aliases, alias_pkg, 0
                 ) : ""
                 mut owned := false
@@ -3310,7 +3431,10 @@ pub func translate_source(
                     mut result := ""
                     owned = tr_std_decl(std_root, std_pkgs, owner, t.lexeme, owned_word, result)
                 end
-                if str.Equals(t.lexeme, "Count") and tr_starts_upper(dot_var) and
+                if own_inc >= 0:
+                    dot_member = inc_spelled.Get(own_inc)
+                    kw_j = i
+                else str.Equals(t.lexeme, "Count") and tr_starts_upper(dot_var) and
                     not declared_member:
                     dot_member = "شمار"
                     kw_j = i
@@ -3708,6 +3832,8 @@ pub func translate_source(
         else t.kind == tok.TK_IDENT:
             if (expect_entry or prev_kind == tok.TK_KW_PACKAGE) and str.Equals(t.lexeme, src_entry):
                 lexeme = tgt_entry
+            else targetpack == lp.LP_FA and prev_kind == tok.TK_KW_PACKAGE:
+                keep = true
             else:
                 mut type_mapped := ""
                 if prev_kind == tok.TK_DOT and tr_next_kind(toks, i, n) == tok.TK_LT:

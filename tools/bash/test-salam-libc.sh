@@ -826,6 +826,43 @@ build gap.salam -o gap_auto
 readelf -l gap_auto | grep -q INTERP && echo "a C function the salam libc lacks: system libc"
 build lib.salam -o lib_auto
 readelf -l lib_auto | grep -q INTERP && echo "link dynamic z: system libc"
+cat >dyn.salam <<'EOS'
+extern:
+    func dlopen(name: void*, mode: i32): void*
+end
+
+func main:
+    n := "libm.so.6"
+    println dlopen(n as void*, 2 as i32) != null
+end
+EOS
+build dyn.salam -o dyn_auto
+./dyn_auto
+readelf -l dyn_auto | grep -q INTERP && echo "declares dlopen: system libc"
+cat >loader.salam <<'EOS'
+extern:
+    func dlsym(h: void*, name: void*): void*
+end
+
+pub func Say(text: str):
+    n := "puts"
+    f := dlsym(0 as void*, n as void*) as extern func (void*) i32
+    f(text as void*)
+end
+EOS
+cat >user.salam <<'EOS'
+include loader "loader.salam"
+
+func main:
+    loader.Say("found through dlsym")
+end
+EOS
+build user.salam -o user_auto
+./user_auto
+readelf -l user_auto | grep -q INTERP && echo "an included file declares dlsym: system libc"
+build dyn.salam --libc=salam -o dyn_own
+./dyn_own
+static_check dyn_own
 
 echo "== the default keeps the system libraries on macOS and Windows"
 build app.salam --target=x86_64-apple-macos -o app_mac

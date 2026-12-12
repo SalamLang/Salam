@@ -1,0 +1,859 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package lsp
+
+import str
+import io
+import os
+
+include co "../sal_core.salam"
+include lg "../logger.salam"
+include i18 "../i18n.salam"
+include src "../source.salam"
+include tok "../token.salam"
+include at "../ast.salam"
+include lx "../lexer/lexer.salam"
+include ps "../parser/parser.salam"
+include lp "../langpack.salam"
+include pth "../sal_path.salam"
+
+struct ExProject:
+    pub root: str = ""
+    pub globals: HashMap<str, str> = HashMap {}
+    pub funcs: HashMap<str, str> = HashMap {}
+    pub names: HashMap<str, bool> = HashMap {}
+    pub private: HashMap<str, bool> = HashMap {}
+    pub imports: Vector<str> = Vector {}
+    pub import_names: Vector<str> = Vector {}
+    pub aliases: HashMap<str, bool> = HashMap {}
+end
+
+struct ExScope:
+    pub names: Vector<str> = Vector {}
+    pub types: Vector<str> = Vector {}
+end
+
+struct ExUse:
+    pub bound: Vector<str> = Vector {}
+    pub refs: Vector<str> = Vector {}
+    pub kinds: Vector<str> = Vector {}
+    pub skip: int = 0
+    pub assigned: Vector<str> = Vector {}
+    pub called: Vector<str> = Vector {}
+    pub methods: Vector<str> = Vector {}
+    pub blocked: bool = false
+end
+
+struct ExFound:
+    pub owner: str = ""
+    pub run: Vector<int> = Vector {}
+    pub parent_each: bool = false
+    pub scope: ExScope = ExScope {}
+end
+
+struct ExParsed:
+    pub a: at.Ast = at.Ast {}
+    pub prog: int = 0
+    pub text: str = ""
+    pub pack: int = 0
+end
+
+func ex_slice(text: str, a: int, b: int): str:
+    if a < 0 or b > str.Len(text) or b <= a:
+        ret ""
+    end
+    ret str.Substr(text, a, b - a)
+end
+
+func ex_begin(n: at.Node): int:
+    ret n.begin_index as int
+end
+
+func ex_end(n: at.Node): int:
+    ret n.end_index as int
+end
+
+func ex_has(v: Vector<str>, name: str): bool:
+    each x in v:
+        if str.Equals(x, name):
+            ret true
+        end
+    end
+    ret false
+end
+
+func ex_add(v &: Vector<str>, name: str):
+    if str.Len(name) > 0 and not ex_has(v, name):
+        v.Push(name)
+    end
+end
+
+func ex_parse(path: str, text: str, out &: ExParsed): bool:
+    mut sf := src.New()
+    sf.path = path
+    sf.text = text
+    sf.len = str.Len(text)
+    out.text = text
+    out.pack = lx.Detect(sf, lp.Load("en"))
+    lgr := lg.New(lg.LOG_OFF, false)
+    mut toks := tok.StreamNew(path)
+    if not lx.Run(lgr, out.pack, sf, toks):
+        tok.StreamFree(toks)
+        ret false
+    end
+    out.a = at.NewAst()
+    ok := ps.Run(lgr, toks, out.a, out.prog)
+    tok.StreamFree(toks)
+    ret ok and out.prog != 0
+end
+
+func ex_type_text(text: str, a &: at.Ast, t: int): str:
+    if t == 0:
+        ret ""
+    end
+    n := at.Get(a, t)
+    mut s := str.Trim(ex_slice(text, ex_begin(n), ex_end(n)))
+    if str.StartsWith(s, ":"):
+        s = str.Trim(str.Substr(s, 1, str.Len(s) - 1))
+    end
+    ret s
+end
+
+func ex_prim(pack: int, canon: str): str:
+    if pack != lp.LP_FA:
+        ret canon
+    end
+    if str.Equals(canon, "int"):
+        ret "صحیح"
+    else str.Equals(canon, "float"):
+        ret "اعشاری"
+    else str.Equals(canon, "bool"):
+        ret "منطقی"
+    end
+    ret "رشته"
+end
+
+func ex_lookup(pj: ExProject, sc: ExScope, name: str): str:
+    mut i := sc.names.Len()
+    until i > 0:
+        i--
+        if str.Equals(sc.names.Get(i), name):
+            ret sc.types.Get(i)
+        end
+    end
+    if pj.globals.Has(name):
+        ret pj.globals.Get(name)
+    end
+    ret ""
+end
+
+func ex_infer(pj: ExProject, sc: ExScope, p &: ExParsed, e: int): str:
+    if e == 0:
+        ret ""
+    end
+    n := at.Get(p.a, e)
+    if n.kind == at.AST_LITERAL:
+        if n.value_kind == tok.TV_INT:
+            ret ex_prim(p.pack, "int")
+        else n.value_kind == tok.TV_FLOAT:
+            ret ex_prim(p.pack, "float")
+        else n.value_kind == tok.TV_STRING:
+            ret ex_prim(p.pack, "str")
+        else n.value_kind == tok.TV_BOOL:
+            ret ex_prim(p.pack, "bool")
+        end
+    else n.kind == at.AST_CAST:
+        ret ex_type_text(p.text, p.a, n.ty)
+    else n.kind == at.AST_STRUCT_LIT:
+        ret n.name
+    else n.kind == at.AST_IDENTIFIER:
+        ret ex_lookup(pj, sc, n.name)
+    else n.kind == at.AST_UNARY:
+        ret ex_infer(pj, sc, p, n.a)
+    else n.kind == at.AST_CALL and n.a != 0:
+        callee := at.Get(p.a, n.a)
+        if callee.kind != at.AST_IDENTIFIER:
+            ret ""
+        end
+        if pj.funcs.Has(callee.name):
+            ret pj.funcs.Get(callee.name)
+        end
+    end
+    ret ""
+end
+
+func ex_elem_type(t: str): str:
+    if str.EndsWith(t, "[]"):
+        ret str.Substr(t, 0, str.Len(t) - 2)
+    end
+    open := str.IndexOf(t, "<")
+    if open < 0 or not str.EndsWith(t, ">"):
+        ret ""
+    end
+    inner := str.Trim(str.Substr(t, open + 1, str.Len(t) - open - 2))
+    mut depth := 0
+    repeat str.Len(inner) in i:
+        c := co.ByteAt(inner, i)
+        if c == 60:
+            depth++
+        else c == 62:
+            depth--
+        else c == 44 and depth == 0:
+            ret ""
+        end
+    end
+    ret inner
+end
+
+func ex_note_decl(pj &: ExProject, p &: ExParsed, d: int, own: bool):
+    n := at.Get(p.a, d)
+    if n.synthetic or str.Len(n.name) == 0:
+        ret
+    end
+    if n.kind == at.AST_IMPORT:
+        ret
+    end
+    pj.names.Put(n.name, true)
+    if own and not n.is_pub:
+        pj.private.Put(n.name, true)
+    end
+    if n.kind == at.AST_FUNC_DEF:
+        pj.funcs.Put(n.name, ex_type_text(p.text, p.a, n.ty))
+    else n.kind == at.AST_VAR_DECL or n.kind == at.AST_CONST_DECL:
+        mut t := ex_type_text(p.text, p.a, n.ty)
+        if str.Len(t) == 0:
+            empty := ExScope {}
+            t = ex_infer(pj, empty, p, n.a)
+        end
+        pj.globals.Put(n.name, t)
+    end
+end
+
+func ex_note_import(pj &: ExProject, p &: ExParsed, d: int):
+    n := at.Get(p.a, d)
+    mut begin := ex_begin(n)
+    until begin > 0 and co.ByteAt(p.text, begin - 1) != 10:
+        begin--
+    end
+    mut stop := ex_end(n)
+    len0 := str.Len(p.text)
+    until stop < len0 and co.ByteAt(p.text, stop) != 10:
+        stop++
+    end
+    line := str.Trim(ex_slice(p.text, begin, stop))
+    words := str.Split(line, " ")
+    if words.Len() < 2:
+        ret
+    end
+    mut last := words.Get(words.Len() - 1)
+    if str.Contains(line, "\""):
+        pj.aliases.Put(words.Get(words.Len() - 2), true)
+        ret
+    end
+    parts := str.Split(last, ".")
+    last = parts.Get(parts.Len() - 1)
+    pj.imports.Push(line)
+    pj.import_names.Push(last)
+end
+
+func ex_note_file(pj &: ExProject, path: str, text: str, own: bool):
+    mut p := ExParsed {}
+    if not ex_parse(path, text, p):
+        ret
+    end
+    prog := at.Get(p.a, p.prog)
+    each d in prog.list:
+        if d == 0:
+            continue
+        end
+        if own and at.KindOf(p.a, d) == at.AST_IMPORT:
+            ex_note_import(pj, p, d)
+        else:
+            ex_note_decl(pj, p, d, own)
+        end
+    end
+    at.FreeAst(p.a)
+end
+
+func ex_list(dir: str, depth: int, out &: Vector<str>):
+    if depth > 6 or not os.IsDir(dir):
+        ret
+    end
+    entries := os.ListDir(dir)
+    each name in entries:
+        if str.Len(name) == 0 or str.StartsWith(name, ".") or str.StartsWith(name, "_"):
+            continue
+        end
+        full := pth.PathJoin(dir, name)
+        if os.IsDir(full):
+            if depth > 0:
+                ex_list(full, depth + 1, out)
+            end
+        else str.EndsWith(name, ".salam"):
+            out.Push(full)
+        end
+    end
+end
+
+func ex_project_root(path: str): str:
+    mut dir := pth.PathDir(path)
+    mut hops := 0
+    until hops <= 6 and str.Len(dir) > 0:
+        if os.Exists(pth.PathJoin(dir, "main.salam")):
+            ret dir
+        end
+        parent := pth.PathDir(dir)
+        if str.Equals(parent, dir):
+            break
+        end
+        dir = parent
+        hops++
+    end
+    ret ""
+end
+
+func ex_load_project(pj &: ExProject, path: str, text: str):
+    mut files := Vector {} as Vector<str>
+    ex_list(pj.root, 0, files)
+    each sub in ["stores", "server", "components", "pages"]:
+        ex_list(pth.PathJoin(pj.root, sub), 1, files)
+    end
+    each file in files:
+        if not str.Equals(file, path):
+            ex_note_file(pj, file, io.ReadFile(file), false)
+        end
+    end
+    ex_note_file(pj, path, text, true)
+end
+
+func ex_is_item(k: int): bool:
+    ret k == at.AST_LAYOUT_ELEMENT or k == at.AST_EACH or k == at.AST_IF
+end
+
+func ex_scope_push(sc &: ExScope, name: str, ty: str):
+    sc.names.Push(name)
+    sc.types.Push(ty)
+end
+
+func ex_scope_vars(pj: ExProject, p &: ExParsed, kids: Vector<int>, sc &: ExScope):
+    each k in kids:
+        n := at.Get(p.a, k)
+        if n.kind == at.AST_VAR_DECL:
+            mut t := ex_type_text(p.text, p.a, n.ty)
+            if str.Len(t) == 0:
+                t = ex_infer(pj, sc, p, n.a)
+            end
+            ex_scope_push(sc, n.name, t)
+        end
+    end
+end
+
+func ex_search(
+    pj: ExProject, p &: ExParsed, kids: Vector<int>, s: int, e: int, each_body: bool, out &: ExFound
+): bool:
+    ex_scope_vars(pj, p, kids, out.scope)
+    each k in kids:
+        n := at.Get(p.a, k)
+        b := ex_begin(n)
+        stop := ex_end(n)
+        if b <= s and stop >= e and not (b == s and stop == e):
+            if n.kind == at.AST_LAYOUT_ELEMENT:
+                ret ex_search(pj, p, n.list, s, e, false, out)
+            else n.kind == at.AST_EACH and n.b != 0:
+                iter := ex_infer(pj, out.scope, p, n.a)
+                ex_scope_push(out.scope, n.name, ex_elem_type(iter))
+                if n.c != 0:
+                    ex_scope_push(out.scope, at.Get(p.a, n.c).name, ex_prim(p.pack, "int"))
+                end
+                body := at.Get(p.a, n.b)
+                ret ex_search(pj, p, body.list, s, e, true, out)
+            else n.kind == at.AST_IF:
+                ret ex_search_if(pj, p, k, s, e, each_body, out)
+            end
+            ret false
+        end
+    end
+    mut lo_ := -1
+    mut hi_ := -1
+    each k2 in kids:
+        n2 := at.Get(p.a, k2)
+        b2 := ex_begin(n2)
+        e2 := ex_end(n2)
+        if e2 <= s or b2 >= e:
+            continue
+        end
+        if not ex_is_item(n2.kind) or b2 < s or e2 > e:
+            ret false
+        end
+        out.run.Push(k2)
+        if lo_ < 0 or b2 < lo_:
+            lo_ = b2
+        end
+        if e2 > hi_:
+            hi_ = e2
+        end
+    end
+    out.parent_each = each_body
+    ret out.run.Len() > 0 and lo_ == s and hi_ == e
+end
+
+func ex_search_if(
+    pj: ExProject, p &: ExParsed, id: int, s: int, e: int, each_body: bool, out &: ExFound
+): bool:
+    n := at.Get(p.a, id)
+    each arm in [n.b, n.c]:
+        if arm == 0:
+            continue
+        end
+        an := at.Get(p.a, arm)
+        if ex_begin(an) <= s and ex_end(an) >= e:
+            if an.kind == at.AST_IF:
+                ret ex_search_if(pj, p, arm, s, e, each_body, out)
+            end
+            ret ex_search(pj, p, an.list, s, e, each_body, out)
+        end
+    end
+    ret false
+end
+
+func ex_find(pj: ExProject, p &: ExParsed, s: int, e: int, out &: ExFound): bool:
+    prog := at.Get(p.a, p.prog)
+    each d in prog.list:
+        if d == 0:
+            continue
+        end
+        n := at.Get(p.a, d)
+        if ex_begin(n) > s or ex_end(n) < e:
+            continue
+        end
+        if n.kind == at.AST_LAYOUT_COMPONENT and n.a != 0:
+            out.owner = n.name
+            each prm in n.list:
+                pn := at.Get(p.a, prm)
+                ex_scope_push(out.scope, pn.name, ex_type_text(p.text, p.a, pn.ty))
+            end
+            body := at.Get(p.a, n.a)
+            ret ex_search(pj, p, body.list, s, e, false, out)
+        else n.kind == at.AST_LAYOUT_BLOCK:
+            out.owner = p.pack == lp.LP_FA ? "صفحه" : "Page"
+            if n.b != 0:
+                params := at.Get(p.a, n.b)
+                each prm2 in params.list:
+                    pn2 := at.Get(p.a, prm2)
+                    ex_scope_push(out.scope, pn2.name, ex_type_text(p.text, p.a, pn2.ty))
+                end
+            end
+            ret ex_search(pj, p, n.list, s, e, false, out)
+        end
+    end
+    ret false
+end
+
+func ex_root_name(a &: at.Ast, e: int): str:
+    mut id := e
+    until id != 0:
+        n := at.Get(a, id)
+        if n.kind == at.AST_IDENTIFIER:
+            ret n.name
+        end
+        id = n.a
+    end
+    ret ""
+end
+
+func ex_is_slot(name: str): bool:
+    each w in ["slot", "جایگاه", "children", "محتوا", "Outlet", "outlet", "نمای مسیر"]:
+        if str.Equals(name, w):
+            ret true
+        end
+    end
+    ret false
+end
+
+func ex_drop(v &: Vector<str>, keep: int):
+    until v.Len() > keep:
+        _gone := v.Pop()
+    end
+end
+
+func ex_walk(p &: ExParsed, id: int, u &: ExUse):
+    if id == 0 or id == u.skip:
+        ret
+    end
+    n := at.Get(p.a, id)
+    mark := u.bound.Len()
+    if n.kind == at.AST_IDENTIFIER:
+        if not ex_has(u.bound, n.name):
+            ex_add(u.refs, n.name)
+        end
+        ret
+    end
+    if n.kind == at.AST_TYPE or n.kind == at.AST_STRUCT_LIT:
+        ex_add(u.kinds, n.name)
+    else n.kind == at.AST_LAYOUT_ELEMENT:
+        if ex_is_slot(n.name):
+            u.blocked = true
+        end
+        ex_add(u.kinds, n.name)
+    else n.kind == at.AST_LAYOUT_ATTR:
+        if ex_is_slot(n.name):
+            u.blocked = true
+        end
+        if (str.Equals(n.name, "bind") or str.Equals(n.name, "پیوند")) and n.a != 0:
+            root := ex_root_name(p.a, n.a)
+            if not ex_has(u.bound, root):
+                ex_add(u.assigned, root)
+            end
+        end
+    else n.kind == at.AST_ASSIGN or n.kind == at.AST_INCDEC:
+        target := ex_root_name(p.a, n.a)
+        if not ex_has(u.bound, target):
+            ex_add(u.assigned, target)
+        end
+    else n.kind == at.AST_CALL and n.a != 0:
+        callee := at.Get(p.a, n.a)
+        if callee.kind == at.AST_MEMBER:
+            base := ex_root_name(p.a, callee.a)
+            if not ex_has(u.bound, base):
+                u.called.Push(base)
+                u.methods.Push(callee.name)
+            end
+        end
+    else n.kind == at.AST_EACH:
+        ex_walk(p, n.a, u)
+        u.bound.Push(n.name)
+        if n.c != 0:
+            u.bound.Push(at.Get(p.a, n.c).name)
+        end
+        ex_walk(p, n.b, u)
+        ex_drop(u.bound, mark)
+        ret
+    else n.kind == at.AST_LAMBDA:
+        each prm in n.list:
+            u.bound.Push(at.Get(p.a, prm).name)
+        end
+        ex_walk(p, n.a, u)
+        ex_drop(u.bound, mark)
+        ret
+    end
+    ex_walk(p, n.ty, u)
+    ex_walk(p, n.a, u)
+    ex_walk(p, n.b, u)
+    ex_walk(p, n.c, u)
+    ex_walk(p, n.d, u)
+    each kid in n.list:
+        ex_walk(p, kid, u)
+    end
+    if n.kind == at.AST_VAR_DECL or n.kind == at.AST_REPEAT:
+        ex_add(u.bound, n.name)
+    else n.kind == at.AST_BLOCK or n.kind == at.AST_LAYOUT_ELEMENT:
+        ex_drop(u.bound, mark)
+    end
+end
+
+func ex_reads_only(method: str): bool:
+    each w in [
+        "Len", "Get", "Has", "Contains", "Cap", "Join", "Keys", "Values", "IndexOf", "طول",
+        "دریافت", "ظرفیت", "دارد", "شامل"
+    ]:
+        if str.Equals(method, w):
+            ret true
+        end
+    end
+    ret false
+end
+
+func ex_is_scalar(t: str): bool:
+    each w in ["str", "int", "bool", "float", "f64", "i64", "رشته", "صحیح", "منطقی", "اعشاری"]:
+        if str.Equals(t, w):
+            ret true
+        end
+    end
+    ret false
+end
+
+func ex_key_attr(p &: ExParsed, el: int): int:
+    n := at.Get(p.a, el)
+    each k in n.list:
+        kn := at.Get(p.a, k)
+        if kn.kind == at.AST_LAYOUT_ATTR and (str.Equals(kn.name, "key") or str.Equals(kn.name, "کلید")):
+            ret k
+        end
+    end
+    ret 0
+end
+
+func ex_multiline_literal(p &: ExParsed, s: int, e: int): bool:
+    total := at.Count(p.a)
+    mut i := 1
+    until i < total:
+        n := at.Get(p.a, i)
+        if n.kind == at.AST_LITERAL and n.value_kind == tok.TV_STRING and ex_begin(n) >= s and
+            ex_end(n) <= e and str.Contains(ex_slice(p.text, ex_begin(n), ex_end(n)), "\n"):
+            ret true
+        end
+        i++
+    end
+    ret false
+end
+
+func ex_name_free(pj: ExProject, name: str): bool:
+    if pj.names.Has(name):
+        ret false
+    end
+    ret not os.Exists(pth.PathJoin(pj.root, "components/" + pth.SnakeName(name) + ".salam"))
+end
+
+func ex_component_name(pj: ExProject, p &: ExParsed, found: ExFound): str:
+    first := at.Get(p.a, found.run.Get(0))
+    fa := p.pack == lp.LP_FA
+    mut part := ""
+    if first.kind == at.AST_EACH:
+        part = fa ? "فهرست" : "List"
+    else first.kind == at.AST_IF:
+        part = fa ? "شرطی" : "Section"
+    else:
+        part = first.name
+    end
+    base := fa ? found.owner + " " + part : found.owner + pth.PascalName(part)
+    mut name := base.Copy()
+    mut i := 2
+    until not ex_name_free(pj, name):
+        name = base + str.FromInt(i as i64)
+        i++
+    end
+    ret name
+end
+
+func ex_indent_of(text: str, pos: int): str:
+    mut start := pos
+    until start > 0 and co.ByteAt(text, start - 1) != 10:
+        start--
+    end
+    mut stop := start
+    until stop < pos and (co.ByteAt(text, stop) == 32 or co.ByteAt(text, stop) == 9):
+        stop++
+    end
+    ret ex_slice(text, start, stop)
+end
+
+func ex_reindent(block: str, old: str, fresh: str): str:
+    lines := str.Split(block, "\n")
+    mut out := str.NewBuilder()
+    repeat lines.Len() in i:
+        mut line := lines.Get(i)
+        if i > 0:
+            str.BufAppend(out, "\n")
+            if str.Len(old) > 0 and str.StartsWith(line, old):
+                line = str.Substr(line, str.Len(old), str.Len(line) - str.Len(old))
+            end
+        end
+        if str.Len(str.Trim(line)) > 0:
+            str.BufAppend(out, fresh + line)
+        end
+    end
+    res := str.BufStr(out)
+    str.BufFree(out)
+    ret res
+end
+
+func ex_body(p &: ExParsed, s: int, e: int, key: int): str:
+    if key == 0:
+        ret ex_slice(p.text, s, e)
+    end
+    kn := at.Get(p.a, key)
+    mut a0 := ex_begin(kn)
+    until a0 > s and co.ByteAt(p.text, a0 - 1) != 10:
+        a0--
+    end
+    mut a1 := ex_end(kn)
+    until a1 < e and co.ByteAt(p.text, a1) != 10:
+        a1++
+    end
+    if a1 < e:
+        a1++
+    end
+    ret ex_slice(p.text, s, a0) + ex_slice(p.text, a1, e)
+end
+
+func ex_header_types(names: Vector<str>, types: Vector<str>): str:
+    mut parts := Vector {} as Vector<str>
+    repeat names.Len() in i:
+        parts.Push(names.Get(i) + ": " + types.Get(i))
+    end
+    ret str.Join(parts, ", ")
+end
+
+func ex_edit(uri: str, version: str, range: str, text: str): str:
+    ret "{\"textDocument\":{\"uri\":" + jq(uri) + ",\"version\":" + version +
+        "},\"edits\":[{\"range\":" + range + ",\"newText\":" + jq(text) + "}]}"
+end
+
+func ex_hidden(pj: ExProject, name: str): bool:
+    ret pj.private.Has(name) or pj.aliases.Has(name)
+end
+
+func ex_need_import(pj: ExProject, name: str, out &: Vector<str>):
+    repeat pj.import_names.Len() in i:
+        if str.Equals(pj.import_names.Get(i), name):
+            ex_add(out, pj.imports.Get(i))
+        end
+    end
+end
+
+func ex_own_line(p &: ExParsed, attr: int, s: int): bool:
+    n := at.Get(p.a, attr)
+    mut a0 := ex_begin(n)
+    until a0 > s and co.ByteAt(p.text, a0 - 1) != 10:
+        a0--
+    end
+    mut a1 := ex_end(n)
+    len0 := str.Len(p.text)
+    until a1 < len0 and co.ByteAt(p.text, a1) != 10:
+        a1++
+    end
+    ret a0 > s and str.Equals(
+        str.Trim(ex_slice(p.text, a0, a1)), ex_slice(p.text, ex_begin(n), ex_end(n))
+    )
+end
+
+func ex_offer(pj: ExProject, p &: ExParsed, found: ExFound, uri: str, version: int, s: int, e: int): str:
+    text := p.text
+    mut key := 0
+    if found.parent_each:
+        if found.run.Len() != 1:
+            ret ""
+        end
+        key = ex_key_attr(p, found.run.Get(0))
+        if key == 0 or not ex_own_line(p, key, s):
+            ret ""
+        end
+    end
+    mut use := ExUse { skip = key }
+    each id in found.run:
+        ex_walk(p, id, use)
+    end
+    if use.blocked:
+        ret ""
+    end
+    mut props := Vector {} as Vector<str>
+    mut types := Vector {} as Vector<str>
+    mut imports := Vector {} as Vector<str>
+    each r in use.refs:
+        if ex_has(found.scope.names, r):
+            t := ex_lookup(pj, found.scope, r)
+            if str.Len(t) == 0 or ex_has(use.assigned, r) or str.Equals(r, "key") or
+                str.Equals(r, "include"):
+                ret ""
+            end
+            props.Push(r)
+            types.Push(t)
+        else ex_hidden(pj, r):
+            ret ""
+        end
+        ex_need_import(pj, r, imports)
+    end
+    each k in use.kinds:
+        if ex_hidden(pj, k):
+            ret ""
+        end
+        ex_need_import(pj, str.Split(k, ".").Get(0), imports)
+    end
+    repeat use.called.Len() in c:
+        who := use.called.Get(c)
+        if ex_has(props, who) and not ex_is_scalar(ex_lookup(pj, found.scope, who)) and
+            not ex_reads_only(use.methods.Get(c)):
+            ret ""
+        end
+    end
+    name := ex_component_name(pj, p, found)
+    fa := p.pack == lp.LP_FA
+    fin := lp.EndSpelling(p.pack)
+    head := fa ? "همگانی بخش " : "pub component "
+    mut params := ""
+    if props.Len() > 0:
+        params = "(" + ex_header_types(props, types) + ")"
+    end
+    indent := ex_indent_of(text, s)
+    mut file := fa ? "// زبان: فارسی\n\n" : ""
+    each line in imports:
+        file += line + "\n"
+    end
+    if imports.Len() > 0:
+        file += "\n"
+    end
+    body := ex_reindent(ex_body(p, s, e, key), indent, "    ")
+    file += head + name + params + ":\n" + body + "\n" + fin + "\n"
+    mut call := name + ":"
+    if key == 0 and props.Len() == 0:
+        call += " " + fin
+    else:
+        if key != 0:
+            kn := at.Get(p.a, key)
+            call += "\n" + indent + "    " + ex_slice(text, ex_begin(kn), ex_end(kn))
+        end
+        each prop in props:
+            call += "\n" + indent + "    " + prop + " = " + prop
+        end
+        call += "\n" + indent + fin
+    end
+    target := path_to_uri(pth.PathJoin(pj.root, "components/" + pth.SnakeName(name) + ".salam"))
+    li := line_index(text)
+    ps0 := li_pos(li, s)
+    ps1 := li_pos(li, e)
+    i18.SetMsgLang(g_messages)
+    title := co.Format1(i18.Tr("Extract component '%s'"), co.ArgStr(name))
+    ret "{\"title\":" + jq(title) + ",\"kind\":\"refactor.extract\",\"edit\":{\"documentChanges\":[" +
+        "{\"kind\":\"create\",\"uri\":" + jq(target) + "}," +
+        ex_edit(target, "null", range_json(0, 0, 0, 0), file) + "," +
+        ex_edit(
+            uri, str.FromInt(version as i64), range_json(ps0.line, ps0.ch, ps1.line, ps1.ch), call
+        ) + "]}}"
+end
+
+func ex_action(uri: str, path: str, text: str, version: int, first: int, last: int): str:
+    mut s := first
+    mut e := last
+    until s < e and (co.ByteAt(text, s) == 32 or co.ByteAt(text, s) == 9 or
+        co.ByteAt(text, s) == 10 or co.ByteAt(text, s) == 13):
+        s++
+    end
+    until e > s and (co.ByteAt(text, e - 1) == 32 or co.ByteAt(text, e - 1) == 9 or
+        co.ByteAt(text, e - 1) == 10 or co.ByteAt(text, e - 1) == 13):
+        e--
+    end
+    if e <= s:
+        ret ""
+    end
+    root := ex_project_root(path)
+    if str.Len(root) == 0:
+        ret ""
+    end
+    mut p := ExParsed {}
+    mut out := ""
+    if ex_parse(path, text, p):
+        quick := ExProject { root = root }
+        mut probe := ExFound {}
+        if ex_find(quick, p, s, e, probe):
+            mut pj := ExProject { root = root }
+            ex_load_project(pj, path, text)
+            mut found := ExFound {}
+            if ex_find(pj, p, s, e, found) and not ex_multiline_literal(p, s, e):
+                out = ex_offer(pj, p, found, uri, version, s, e)
+            end
+        end
+    end
+    at.FreeAst(p.a)
+    ret out
+end

@@ -319,9 +319,10 @@ func _launch(i: int): int:
     _put(i, S_RUNS, _get(i, S_RUNS) + (1 as i64))
     lim := _get(i, S_LIMIT)
     last := lim > (0 as i64) and _get(i, S_RUNS) >= lim
+    removed := _get(i, S_REMOVED)
     if last: _put(i, S_REMOVED, 1 as i64) end
     if salam_cron_spawn(_cron_entry, i as i64): ret LAUNCH_STARTED end
-    if last: _put(i, S_REMOVED, 0 as i64) end
+    if last: _put(i, S_REMOVED, removed) end
     _put(i, S_RUNS, _get(i, S_RUNS) - (1 as i64))
     atomic_add(_slot(_gcell as i64, 1), 0 as i64 - (1 as i64))
     _put(i, S_BUSY, 0 as i64)
@@ -413,29 +414,30 @@ func _due(i: int, now: i64, dedupe: bool): bool:
     ret true
 end
 
-func _advance(i: int, now: i64):
+func _advance(i: int, now: i64): i64:
     j := _job(i)
     if j.kind == JOB_CRON:
         slot := now / (60 as i64)
         if j.expr.with_seconds: _put(i, S_SLOT, now + (1 as i64)) else:
             _put(i, S_SLOT, slot + (1 as i64))
         end
-        ret
+        ret _get(i, S_NEXT)
     end
     if j.kind == JOB_ONCE:
         _put(i, S_NEXT, 0 as i64)
         _put(i, S_REMOVED, 1 as i64)
-        ret
+        ret 0
     end
     if _get(i, S_AFTER_DONE) != (0 as i64):
         _put(i, S_NEXT, 0 as i64)
-        ret
+        ret 0
     end
     mut step := _get(i, S_INTERVAL)
     if j.kind == JOB_BETWEEN: step = _pick(i) end
     mut nx := _get(i, S_NEXT) + step
     if nx <= now: nx = now + step end
     _put(i, S_NEXT, nx)
+    ret nx
 end
 
 func _fire_due(now: i64, dedupe: bool): int:
@@ -445,11 +447,11 @@ func _fire_due(now: i64, dedupe: bool): int:
         if _due(i, now, dedupe):
             next := _get(i, S_NEXT)
             slot := _get(i, S_SLOT)
-            _advance(i, now)
+            advanced := _advance(i, now)
             got := _launch(i)
             if got == LAUNCH_STARTED: started++ end
             if got == LAUNCH_REFUSED:
-                _put(i, S_NEXT, next)
+                _kept := atomic_cas(_slot(_cell(i), S_NEXT), advanced, next)
                 _put(i, S_SLOT, slot)
                 if _job(i).kind == JOB_ONCE: _put(i, S_REMOVED, 0 as i64) end
             end

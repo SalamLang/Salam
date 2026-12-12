@@ -839,6 +839,31 @@ static_check throws_auto
 SALAM_LIBC=system build app.salam -o app_env
 readelf -l app_env | grep -q INTERP && echo "SALAM_LIBC=system links the system libc"
 
+echo "== an exported name wins over the salam libc"
+cat >own_raise.salam <<'EOS'
+extern:
+    func abort()
+end
+
+export:
+    func raise(code: i32): i32:
+        println "own raise", code
+        ret code + 1
+    end
+end
+
+func main:
+    println raise(6 as i32)
+    abort()
+end
+EOS
+for c in salam system; do
+    build own_raise.salam --libc=$c -o own_raise_$c
+    ./own_raise_$c >own_raise_$c.out 2>/dev/null
+    echo "rc=$?"
+    cat own_raise_$c.out
+done
+
 echo "== the default falls back to the system libc"
 cat >gap.salam <<'EOS'
 extern:

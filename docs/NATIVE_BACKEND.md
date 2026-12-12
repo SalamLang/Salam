@@ -1339,7 +1339,10 @@ operation that reads them, after a block's first branch, or inside the
 short jumps a block's own lowering contains (an atomic retry loop, a
 select's branch). A function with a critical edge that would need moves
 (no predecessor or successor of its own to hold them) is allocated again
-without splitting; that happens in about one function in three hundred.
+without splitting; that happens in about one function in three hundred. ARM32 first
+tries to allocate with `r10` and `r11`, which spill code needs as scratch
+registers; a function that spills or splits that way is allocated again
+without the two, splitting included.
 
 The encoder rotates small loop headers into the latch so
 loops are bottom-tested (a header of up to ten instructions with one early

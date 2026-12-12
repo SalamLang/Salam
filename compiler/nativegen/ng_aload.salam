@@ -667,6 +667,47 @@ func slot_rmw_one(
     ret true
 end
 
+func agg_fwd_use(f &: Vector<int>, v: int, bit: int):
+    if v >= 0 and v < f.Len():
+        f[v] |= bit
+    end
+end
+
+func agg_fwd_scan(g &: Ng, f &: Vector<int>):
+    repeat g.v_kind.Len():
+        f.Push(0)
+    end
+    each b in g.b_rpo:
+        mut i := g.b_first[b]
+        until i >= 0:
+            op := g.i_op[i]
+            va := g.i_a[i]
+            vb := g.i_b[i]
+            if op == OP_STORE and va != vb:
+                agg_fwd_use(f, vb, 1)
+                agg_fwd_use(f, va, 2)
+            else op != OP_LOAD and (op != OP_ADDR or vb >= 0):
+                m := val_mask(op)
+                if (m & 1) != 0: agg_fwd_use(f, va, 2) end
+                if (m & 2) != 0: agg_fwd_use(f, vb, 2) end
+                if (m & 4) != 0: agg_fwd_use(f, g.i_c[i], 2) end
+                if op == OP_CALL:
+                    repeat g.i_pcount[i] in k:
+                        agg_fwd_use(f, g.pool[g.i_ps[i] + 3 * k], 2)
+                    end
+                else op == OP_CMP64 or op == OP_ADC64:
+                    agg_fwd_use(f, g.i_d[i] as int, 2)
+                else op == OP_PHI:
+                    repeat g.i_pcount[i] in k2:
+                        agg_fwd_use(f, g.pool[g.i_ps[i] + 2 * k2], 2)
+                    end
+                end
+            end
+            i = g.i_next[i]
+        end
+    end
+end
+
 func agg_forward(g &: Ng): bool:
     build_dom(g)
     count_uses(g)
@@ -675,11 +716,20 @@ func agg_forward(g &: Ng): bool:
     mut aoffs := Vector {} as Vector<i64>
     mut offs := Vector {} as Vector<i64>
     mut changed := false
+    mut use := Vector {} as Vector<int>
     each b in g.b_rpo:
         mut i := g.b_first[b]
         until i >= 0:
             nx := g.i_next[i]
             if g.i_op[i] == OP_ALLOCA:
+                if use.Len() == 0:
+                    agg_fwd_scan(g, use)
+                end
+                r := g.i_res[i]
+                if r >= 0 and r < use.Len() and use[r] != 1:
+                    i = nx
+                    continue
+                end
                 if agg_fwd_one(g, i, loads):
                     changed = true
                 else not g.off_sfld and slot_fields_one(g, i, ads, aoffs, loads, offs):
@@ -691,6 +741,7 @@ func agg_forward(g &: Ng): bool:
             i = nx
         end
     end
+    use.Free()
     loads.Free()
     ads.Free()
     aoffs.Free()

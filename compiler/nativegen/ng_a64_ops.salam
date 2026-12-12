@@ -43,14 +43,18 @@ func a_ldst(a &: A64, scaled_op: i64, rt: int, base: int, off: i64, size: int):
 end
 
 func a_addr(g &: Ng, a &: A64, i: int, base &: int, off &: i64):
+    a_addr_t(g, a, i, base, off, AX16)
+end
+
+func a_addr_t(g &: Ng, a &: A64, i: int, base &: int, off &: i64, tmp: int):
     k := g.mc.mk[i]
     if k == MK_FRAME:
         base = ASP
         off = a_frame_off(g, a, i)
         if g.mc.mi[i] >= 0:
             sh := a_lsz(g.mc.ms[i])
-            a_add_shift(a, AX16, ASP, axr(g.mc.mi[i]), sh)
-            base = AX16
+            a_add_shift(a, tmp, ASP, axr(g.mc.mi[i]), sh)
+            base = tmp
         end
         ret
     end
@@ -60,26 +64,26 @@ func a_addr(g &: Ng, a &: A64, i: int, base &: int, off &: i64):
         ret
     end
     if k == MK_RIP and g.os == NG_OS_WINDOWS or k == MK_GOT and g.os == NG_OS_WINDOWS:
-        a_sym_addr(a, g.mc.msym[i], AX16)
-        base = AX16
+        a_sym_addr(a, g.mc.msym[i], tmp)
+        base = tmp
         off = g.mc.md[i]
         ret
     end
     if k == MK_RIP:
         arel(a, g.mc.msym[i], R_A64_ADRP, g.mc.md[i])
-        aw(a, (0x90000000 as i64) | (AX16 as i64))
+        aw(a, (0x90000000 as i64) | (tmp as i64))
         arel(a, g.mc.msym[i], R_A64_ADDLO, g.mc.md[i])
-        aw(a, (0x91000000 as i64) | rd_rn_rm(AX16, AX16, 0))
-        base = AX16
+        aw(a, (0x91000000 as i64) | rd_rn_rm(tmp, tmp, 0))
+        base = tmp
         off = 0 as i64
         ret
     end
     if k == MK_GOT:
         arel(a, g.mc.msym[i], R_A64_GOTPAGE, 0 as i64)
-        aw(a, (0x90000000 as i64) | (AX16 as i64))
+        aw(a, (0x90000000 as i64) | (tmp as i64))
         arel(a, g.mc.msym[i], R_A64_GOTLO, 0 as i64)
-        aw(a, (0xF9400000 as i64) | ((AX16 as i64) << (5 as i64)) | (AX16 as i64))
-        base = AX16
+        aw(a, (0xF9400000 as i64) | ((tmp as i64) << (5 as i64)) | (tmp as i64))
+        base = tmp
         off = g.mc.md[i]
         ret
     end
@@ -87,8 +91,8 @@ func a_addr(g &: Ng, a &: A64, i: int, base &: int, off &: i64):
     off = g.mc.md[i]
     if g.mc.mi[i] >= 0:
         sh := a_lsz(g.mc.ms[i])
-        a_add_shift(a, AX16, b < 0 ? AZR : b, axr(g.mc.mi[i]), sh)
-        base = AX16
+        a_add_shift(a, tmp, b < 0 ? AZR : b, axr(g.mc.mi[i]), sh)
+        base = tmp
         ret
     end
     base = b
@@ -97,7 +101,11 @@ end
 func a_addr_reg(g &: Ng, a &: A64, i: int, rd: int):
     mut base := 0
     mut off := 0 as i64
-    a_addr(g, a, i, base, off)
+    if rd < 31 and a64_on(g, A64_OFF_LEA):
+        a_addr_t(g, a, i, base, off, rd)
+    else:
+        a_addr(g, a, i, base, off)
+    end
     if off == (0 as i64):
         a_movr(a, rd, base, true)
         ret
@@ -134,6 +142,9 @@ func st_op(sz: int, fp: bool): i64:
 end
 
 func a_load(g &: Ng, a &: A64, i: int, rt: int, op: i64, size: int):
+    if a64_rro(g, a, i, rt, op, size):
+        ret
+    end
     mut base := 0
     mut off := 0 as i64
     a_addr(g, a, i, base, off)
@@ -223,6 +234,17 @@ func a_alu_imm(g &: Ng, a &: A64, i: int, op: int, rd: int, rn: int, imm0: i64, 
         a_addsub_imm(a, rd, rn, v, sub, fl, x)
         ret
     end
+    if sz >= 4 and (op == ALU_AND or op == ALU_OR or op == ALU_XOR) and
+        a64_on(g, A64_OFF_LIMM):
+        enc := a64_logimm(imm, x)
+        if enc >= 0:
+            a64_logic_imm(a, op, rd, rn, enc, fl and op == ALU_AND, x)
+            if fl and op != ALU_AND:
+                a_tst(a, rd, x)
+            end
+            ret
+        end
+    end
     a_mov_imm(a, AX17, imm, x)
     a_alu(g, a, i, op, rd, rn, AX17, sz)
 end
@@ -231,11 +253,13 @@ func norm32(v: i64): i64:
     ret ((v << (32 as i64)) >> (32 as i64))
 end
 
-func a_shift(g &: Ng, a &: A64, i: int, rd: int, sub: int, sz: int, imm: i64, byreg: bool):
+func a_shift(g &: Ng, a &: A64, i: int, rd: int, rn0: int, sub: int, sz: int, imm: i64, byreg: bool):
     x := sz == 8
     bits := x ? 64 : 32
+    mut rn := rn0
     if sz < 4 and (sub == SH_SHR or sub == SH_SAR):
-        a_ext(a, rd, rd, sz, sub == SH_SAR, false)
+        a_ext(a, rd, rn, sz, sub == SH_SAR, false)
+        rn = rd
     end
     if byreg:
         cnt := axr(RCX)
@@ -252,21 +276,21 @@ func a_shift(g &: Ng, a &: A64, i: int, rd: int, sub: int, sz: int, imm: i64, by
             aw(a, (x ? (0xCB000000 as i64) : (0x4B000000 as i64)) | rd_rn_rm(AX17, AZR, cnt))
             rm = AX17
         end
-        aw(a, base | rd_rn_rm(rd, rd, rm))
+        aw(a, base | rd_rn_rm(rd, rn, rm))
     else:
         s := ((imm as int) % bits + bits) % bits
         if sub == SH_SHL:
-            a_lsl_imm(a, rd, rd, s, x)
+            a_lsl_imm(a, rd, rn, s, x)
         else sub == SH_SHR:
-            a_ubfm(a, rd, rd, s, bits - 1, x)
+            a_ubfm(a, rd, rn, s, bits - 1, x)
         else sub == SH_SAR:
-            a_sbfm(a, rd, rd, s, bits - 1, x)
+            a_sbfm(a, rd, rn, s, bits - 1, x)
         else:
             rs := sub == SH_ROR ? s : (bits - s) % bits
             aw(
                 a,
                 (x ? (0x93C00000 as i64) : (0x13800000 as i64)) | ((rs as i64) << (10 as i64)) | rd_rn_rm(
-                    rd, rd, rd
+                    rd, rn, rn
                 )
             )
         end

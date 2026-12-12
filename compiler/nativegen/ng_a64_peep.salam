@@ -1,0 +1,434 @@
+package nativegen
+
+import str
+
+const A64_OFF_LEA := 1
+const A64_OFF_RRO := 2
+const A64_OFF_THREE := 4
+const A64_OFF_CBZ := 8
+const A64_OFF_MSUB := 16
+const A64_OFF_SHOP := 32
+const A64_OFF_LIMM := 64
+const A64_OFF_KH := 128
+const A64_OFF_MULH := 256
+const A64_MULH_U := 512
+const A64_MULH_S := 513
+
+const A64_FX_CB := 99
+const A64_FU_MADD := 1
+const A64_FU_SHOP := 2
+
+func a64_off_bits(off: str): int:
+    mut b := 0
+    if str.Contains(off, "a64lea"):
+        b |= A64_OFF_LEA
+    end
+    if str.Contains(off, "a64rro"):
+        b |= A64_OFF_RRO
+    end
+    if str.Contains(off, "a64three"):
+        b |= A64_OFF_THREE
+    end
+    if str.Contains(off, "a64cbz"):
+        b |= A64_OFF_CBZ
+    end
+    if str.Contains(off, "a64msub"):
+        b |= A64_OFF_MSUB
+    end
+    if str.Contains(off, "a64shop"):
+        b |= A64_OFF_SHOP
+    end
+    if str.Contains(off, "a64limm"):
+        b |= A64_OFF_LIMM
+    end
+    if str.Contains(off, "a64kh"):
+        b |= A64_OFF_KH
+    end
+    if str.Contains(off, "a64mulh"):
+        b |= A64_OFF_MULH
+    end
+    ret b
+end
+
+func a64_on(g &: Ng, bit: int): bool:
+    ret g.opt and (g.off_a64 & bit) == 0
+end
+
+func a64_src(g &: Ng, i: int): int:
+    if i < g.mc.vsrc.Len() and g.mc.vsrc[i] >= 0:
+        ret g.mc.vsrc[i]
+    end
+    ret g.mc.r0[i]
+end
+
+func a64_gpr(r: int): bool:
+    ret r >= 0 and r < 16 and r != RSP
+end
+
+func a64_fold_op(op: int, cc: int): bool:
+    if op == M_ALU_RR or op == M_ALU_RI:
+        ret cc == ALU_ADD or cc == ALU_SUB or cc == ALU_AND or cc == ALU_OR or cc == ALU_XOR
+    end
+    if op == M_SHIFT_RI:
+        ret cc == SH_SHL or cc == SH_SHR or cc == SH_SAR
+    end
+    ret op == M_IMUL_RR or op == M_UNARY
+end
+
+func a64_three_op(g &: Ng):
+    g.mc.vsrc.Clear()
+    n := g.mc.op.Len()
+    repeat n:
+        g.mc.vsrc.Push(-1)
+    end
+    if not a64_on(g, A64_OFF_THREE):
+        ret
+    end
+    repeat n - 1 in i:
+        if g.mc.op[i] != M_MOV_RR or g.mc.sz[i] < 4:
+            continue
+        end
+        j := i + 1
+        d := g.mc.r0[i]
+        s := g.mc.r1[i]
+        if d == s or not a64_gpr(d) or not a64_gpr(s):
+            continue
+        end
+        if g.mc.r0[j] != d or g.mc.sz[j] < 4 or g.mc.sz[j] > g.mc.sz[i] or
+            g.mc.mk[j] != MK_NONE or not a64_fold_op(g.mc.op[j], g.mc.cc[j]):
+            continue
+        end
+        if (g.mc.op[j] == M_ALU_RR or g.mc.op[j] == M_IMUL_RR) and g.mc.r1[j] == d:
+            g.mc.r1[j] = s
+        end
+        g.mc.vsrc[j] = s
+        g.mc.op[i] = M_NOP
+    end
+end
+
+func a64_has(v &: Vector<int>, r: int): bool:
+    each x in v:
+        if x == r:
+            ret true
+        end
+    end
+    ret false
+end
+
+func a64_dead_after(g &: Ng, k: int, r: int): bool:
+    n := g.mc.op.Len()
+    mut uses := Vector {} as Vector<int>
+    mut defs := Vector {} as Vector<int>
+    mut j := k + 1
+    mut steps := 0
+    mut res := 0
+    until res == 0 and j < n and steps < 48:
+        op := g.mc.op[j]
+        if op == M_JMP or op == M_JCC:
+            res = 2
+            break
+        end
+        if op != M_LABEL and op != M_NOP and op != M_COPY:
+            uses.Clear()
+            defs.Clear()
+            mi_regs(g, j, uses, defs)
+            if a64_has(uses, r):
+                res = 2
+            else op == M_RET:
+                res = 1
+            else op == M_CALL or op == M_CALLR:
+                if not is_callee_saved(g, r):
+                    res = 1
+                end
+            else a64_has(defs, r):
+                res = 1
+            end
+        end
+        j++
+        steps++
+    end
+    uses.Free()
+    defs.Free()
+    ret res == 1
+end
+
+func a64_flag_read(g &: Ng, j: int): bool:
+    op := g.mc.op[j]
+    if is_flag_use(op):
+        ret true
+    end
+    if op == M_ALU_RR or op == M_ALU_RI or op == M_ALU_RM or op == M_ALU_MR or op == M_ALU_MI:
+        c := g.mc.cc[j]
+        ret c == ALU_ADC or c == ALU_SBB or c == ALU_SBBCMP or c == ALU_ADDCMP
+    end
+    ret false
+end
+
+func a64_flags_dead_from(g &: Ng, lpos &: Vector<int>, k0: int): bool:
+    n := g.mc.op.Len()
+    mut k := k0
+    mut steps := 0
+    until k < n and steps < 64:
+        op := g.mc.op[k]
+        if a64_flag_read(g, k):
+            ret false
+        end
+        if op == M_RET or op == M_CALL or op == M_CALLR or flag_kind(g, k) >= 0:
+            ret true
+        end
+        if op == M_JMP:
+            t := g.mc.tgt[k]
+            if t < 0 or t >= lpos.Len() or lpos[t] < 0:
+                ret false
+            end
+            k = lpos[t]
+        else:
+            k++
+        end
+        steps++
+    end
+    ret k >= n
+end
+
+func a64_zero_test(g &: Ng, i: int): int:
+    op := g.mc.op[i]
+    if g.mc.sz[i] < 4 or g.mc.mk[i] != MK_NONE:
+        ret -1
+    end
+    if op == M_TEST_RR and g.mc.r0[i] == g.mc.r1[i] and a64_gpr(g.mc.r0[i]):
+        ret g.mc.r0[i]
+    end
+    if op == M_ALU_RI and g.mc.cc[i] == ALU_CMP and g.mc.imm[i] == (0 as i64) and
+        a64_gpr(g.mc.r0[i]):
+        ret g.mc.r0[i]
+    end
+    ret -1
+end
+
+func a64_label_pos(g &: Ng, lpos &: Vector<int>):
+    lpos.Clear()
+    repeat g.mc.nlabels:
+        lpos.Push(-1)
+    end
+    repeat g.mc.op.Len() in i:
+        if g.mc.op[i] == M_LABEL:
+            t := g.mc.tgt[i]
+            if t >= 0 and t < lpos.Len():
+                lpos[t] = i
+            end
+        end
+    end
+end
+
+func a64_fuse(g &: Ng, a &: A64):
+    n := g.mc.op.Len()
+    repeat n:
+        a.skip.Push(false)
+        a.cb.Push(-1)
+        a.fu.Push(0)
+        a.fa.Push(-1)
+    end
+    if a64_on(g, A64_OFF_CBZ):
+        mut lpos := Vector {} as Vector<int>
+        a64_label_pos(g, lpos)
+        repeat n - 1 in i:
+            j := i + 1
+            if g.mc.op[j] != M_JCC or (g.mc.cc[j] != X_E and g.mc.cc[j] != X_NE):
+                continue
+            end
+            r := a64_zero_test(g, i)
+            if r < 0:
+                continue
+            end
+            t := g.mc.tgt[j]
+            if t < 0 or t >= lpos.Len() or lpos[t] < 0:
+                continue
+            end
+            if not a64_flags_dead_from(g, lpos, j + 1) or not a64_flags_dead_from(g, lpos, lpos[t]):
+                continue
+            end
+            a.cb[j] = r | (g.mc.sz[i] == 8 ? 256 : 0)
+            a.skip[i] = true
+        end
+        lpos.Free()
+    end
+    msub := a64_on(g, A64_OFF_MSUB)
+    shop := a64_on(g, A64_OFF_SHOP)
+    if not msub and not shop:
+        ret
+    end
+    repeat n - 1 in j:
+        k := j + 1
+        oj := g.mc.op[j]
+        if a.skip[j] or a.skip[k] or a.fu[j] != 0 or g.mc.op[k] != M_ALU_RR or g.mc.mk[k] != MK_NONE or g.mc.sz[k] != g.mc.sz[j] or
+            g.mc.sz[k] < 4:
+            continue
+        end
+        ck := g.mc.cc[k]
+        t := g.mc.r0[j]
+        d := g.mc.r0[k]
+        if not a64_gpr(t) or not a64_gpr(d) or d == t or g.mc.r1[k] != t or a64_src(g, k) != d:
+            continue
+        end
+        if msub and (oj == M_IMUL_RR or oj == M_IMUL_RRI) and (ck == ALU_ADD or ck == ALU_SUB) and
+            g.mc.mk[j] == MK_NONE and (oj == M_IMUL_RRI or g.mc.cc[j] == 0):
+            if flags_needed(g, k) or not a64_dead_after(g, k, t):
+                continue
+            end
+            a.fu[k] = A64_FU_MADD
+            a.fa[k] = j
+            a.skip[j] = true
+            continue
+        end
+        if shop and oj == M_SHIFT_RI and a64_fold_op(oj, g.mc.cc[j]) and
+            (ck == ALU_ADD or ck == ALU_SUB or ck == ALU_AND or ck == ALU_OR or ck == ALU_XOR):
+            if flags_needed(g, k) or not a64_dead_after(g, k, t):
+                continue
+            end
+            a.fu[k] = A64_FU_SHOP
+            a.fa[k] = j
+            a.skip[j] = true
+        end
+    end
+end
+
+func a64_fused(g &: Ng, a &: A64, k: int):
+    j := a.fa[k]
+    x := g.mc.sz[k] == 8
+    d := axr(g.mc.r0[k])
+    ck := g.mc.cc[k]
+    if a.fu[k] == A64_FU_MADD:
+        mut rn := axr(a64_src(g, j))
+        mut rm := axr(g.mc.r1[j])
+        if g.mc.op[j] == M_IMUL_RRI:
+            rn = axr(g.mc.r1[j])
+            a_mov_imm(a, AX17, g.mc.imm[j], x)
+            rm = AX17
+        end
+        mut b := x ? (0x9B000000 as i64) : (0x1B000000 as i64)
+        if ck == ALU_SUB:
+            b |= (0x8000 as i64)
+        end
+        aw(a, b | rd_rn_rm(d, rn, rm) | ((d as i64) << (10 as i64)))
+        ret
+    end
+    bits := x ? 64 : 32
+    s := (((g.mc.imm[j] as int) % bits) + bits) % bits
+    sh := g.mc.cc[j]
+    st := sh == SH_SHL ? 0 : (sh == SH_SHR ? 1 : 2)
+    mut b2 := 0x0B000000 as i64
+    if ck == ALU_SUB:
+        b2 = 0x4B000000 as i64
+    else ck == ALU_AND:
+        b2 = 0x0A000000 as i64
+    else ck == ALU_OR:
+        b2 = 0x2A000000 as i64
+    else ck == ALU_XOR:
+        b2 = 0x4A000000 as i64
+    end
+    if x:
+        b2 |= (0x80000000 as i64)
+    end
+    aw(
+        a,
+        b2 | ((st as i64) << (22 as i64)) | ((s as i64) << (10 as i64)) | rd_rn_rm(
+            d, d, axr(a64_src(g, j))
+        )
+    )
+end
+
+func a64_cbranch(g &: Ng, a &: A64, i: int):
+    c := a.cb[i]
+    mut b := g.mc.cc[i] == X_E ? (0x34000000 as i64) : (0x35000000 as i64)
+    if (c & 256) != 0:
+        b |= (0x80000000 as i64)
+    end
+    a.fx_at.Push(a.w.Len())
+    a.fx_lbl.Push(g.mc.tgt[i])
+    a.fx_cond.Push(A64_FX_CB)
+    aw(a, b | (axr(c & 255) as i64))
+end
+
+func a64_rro(g &: Ng, a &: A64, i: int, rt: int, op: i64, size: int): bool:
+    if not a64_on(g, A64_OFF_RRO) or g.mc.mk[i] != MK_BI or g.mc.mi[i] < 0 or g.mc.mb[i] < 0 or
+        g.mc.md[i] != (0 as i64) or size > 8:
+        ret false
+    end
+    ms := g.mc.ms[i]
+    if ms != 1 and ms != size:
+        ret false
+    end
+    mut rg := (op & ~(0x01000000 as i64)) | (0x00206800 as i64)
+    if ms == size and size > 1:
+        rg |= (0x1000 as i64)
+    end
+    aw(a, rg | rd_rn_rm(rt, axr(g.mc.mb[i]), axr(g.mc.mi[i])))
+    ret true
+end
+
+func a64_logimm(v0: i64, x: bool): int:
+    mut v := v0
+    if not x:
+        v &= (0xFFFFFFFF as i64)
+        v |= (v << (32 as i64))
+    end
+    if v == (0 as i64) or v == (-1 as i64):
+        ret -1
+    end
+    mut size := 64
+    until size > 2:
+        half := size / 2
+        hm := (((1 as u64) << (half as u64)) - (1 as u64)) as i64
+        if (v & hm) != ((v >> (half as i64)) & hm):
+            break
+        end
+        size = half
+    end
+    em := size == 64 ? (-1 as i64) : (((1 as u64) << (size as u64)) - (1 as u64)) as i64
+    elem := v & em
+    mut ones := 0
+    repeat size in b:
+        if ((elem >> (b as i64)) & (1 as i64)) != (0 as i64):
+            ones++
+        end
+    end
+    run := (((1 as u64) << (ones as u64)) - (1 as u64)) as i64
+    mut rot := -1
+    repeat size in r:
+        if rot < 0:
+            mut rr := elem
+            if r > 0:
+                eu := elem as u64
+                rr = (((eu >> (r as u64)) | (eu << ((size - r) as u64))) as i64) & em
+            end
+            if rr == run:
+                rot = r
+            end
+        end
+    end
+    if rot < 0:
+        ret -1
+    end
+    immr := (size - rot) % size
+    imms := ((~(size - 1) << 1) & 0x3F) | (ones - 1)
+    nbit := size == 64 ? 1 : 0
+    if nbit == 1 and not x:
+        ret -1
+    end
+    ret (nbit << 12) | (immr << 6) | imms
+end
+
+func a64_logic_imm(a &: A64, op: int, rd: int, rn: int, enc: int, setf: bool, x: bool):
+    mut b := 0x12000000 as i64
+    if op == ALU_OR:
+        b = 0x32000000 as i64
+    else op == ALU_XOR:
+        b = 0x52000000 as i64
+    else setf:
+        b = 0x72000000 as i64
+    end
+    if x:
+        b |= (0x80000000 as i64)
+    end
+    aw(a, b | ((enc as i64) << (10 as i64)) | rd_rn_rm(rd, rn, 0))
+end

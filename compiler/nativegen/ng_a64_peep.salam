@@ -12,6 +12,9 @@ const A64_OFF_LIMM := 64
 const A64_OFF_KH := 128
 const A64_OFF_MULH := 256
 const A64_OFF_EXT := 512
+const A64_OFF_F3OP := 1024
+const A64_OFF_FMOV := 2048
+const A64_OFF_XZ := 4096
 const A64_EXT_UXTW := 0x4000
 const A64_EXT_SXTW := 0xC000
 const A64_MULH_U := 512
@@ -53,6 +56,15 @@ func a64_off_bits(off: str): int:
     if str.Contains(off, "a64ext"):
         b |= A64_OFF_EXT
     end
+    if str.Contains(off, "a64f3op"):
+        b |= A64_OFF_F3OP
+    end
+    if str.Contains(off, "a64fmov"):
+        b |= A64_OFF_FMOV
+    end
+    if str.Contains(off, "a64xz"):
+        b |= A64_OFF_XZ
+    end
     ret b
 end
 
@@ -87,6 +99,7 @@ func a64_three_op(g &: Ng):
     repeat n:
         g.mc.vsrc.Push(-1)
     end
+    a64_fp_three_op(g)
     if not a64_on(g, A64_OFF_THREE):
         ret
     end
@@ -110,6 +123,67 @@ func a64_three_op(g &: Ng):
         g.mc.vsrc[j] = s
         g.mc.op[i] = M_NOP
     end
+end
+
+func a64_fp_three_op(g &: Ng):
+    if not a64_on(g, A64_OFF_F3OP):
+        ret
+    end
+    repeat g.mc.op.Len() - 1 in i:
+        if g.mc.op[i] != M_FMOV_RR:
+            continue
+        end
+        j := i + 1
+        d := g.mc.r0[i]
+        s := g.mc.r1[i]
+        oj := g.mc.op[j]
+        if d == s or d < XMM0 or s < XMM0 or g.mc.r0[j] != d or
+            (oj != M_FOP_RM and (oj != M_FOP_RR or g.mc.mk[j] != MK_NONE)):
+            continue
+        end
+        if oj == M_FOP_RR and g.mc.r1[j] == d:
+            g.mc.r1[j] = s
+        end
+        g.mc.vsrc[j] = s
+        g.mc.op[i] = M_NOP
+    end
+end
+
+func a64_fimm(v: i64, sz: int): int:
+    if sz == 8:
+        top := (v >> (54 as i64)) & (0x1FF as i64)
+        if (v & (0xFFFFFFFFFFFF as i64)) != (0 as i64) or
+            (top != (0x100 as i64) and top != (0x0FF as i64)):
+            ret -1
+        end
+        ret ((((v >> (63 as i64)) & (1 as i64)) << (7 as i64)) | ((v >> (48 as i64)) & (0x7F as i64))) as int
+    end
+    top2 := (v >> (25 as i64)) & (0x3F as i64)
+    if (v & (0x7FFFF as i64)) != (0 as i64) or (top2 != (0x20 as i64) and top2 != (0x1F as i64)):
+        ret -1
+    end
+    ret ((((v >> (31 as i64)) & (1 as i64)) << (7 as i64)) | ((v >> (19 as i64)) & (0x7F as i64))) as int
+end
+
+func a64_fconst(g &: Ng, a &: A64, i: int, rd: int, sz: int): bool:
+    if not a64_on(g, A64_OFF_FMOV) or g.mc.mk[i] != MK_RIP or g.mc.msym[i] != g.sym_ro or
+        (sz != 4 and sz != 8):
+        ret false
+    end
+    at := g.mc.md[i] as int
+    if at < 0 or at + sz > g.s_cst.Len():
+        ret false
+    end
+    mut v := 0 as u64
+    repeat sz in k:
+        v |= (g.s_cst[at + k] as u64) << ((8 * k) as u64)
+    end
+    imm := a64_fimm(v as i64, sz)
+    if imm < 0:
+        ret false
+    end
+    aw(a, (sz == 8 ? (0x1E601000 as i64) : (0x1E201000 as i64)) | ((imm as i64) << (13 as i64)) | (rd as i64))
+    ret true
 end
 
 func a64_has(v &: Vector<int>, r: int): bool:
@@ -299,6 +373,20 @@ func a64_fuse(g &: Ng, a &: A64):
             end
             a.cb[j] = r | (g.mc.sz[i] == 8 ? 256 : 0)
             a.skip[i] = true
+        end
+    end
+    if a64_on(g, A64_OFF_XZ):
+        repeat n - 1 in z:
+            if g.mc.op[z] != M_XORPS or g.mc.r0[z] != g.mc.r1[z]:
+                continue
+            end
+            mut w := z + 1
+            until w < n and g.mc.op[w] == M_NOP:
+                w++
+            end
+            if w < n and g.mc.op[w] == M_CVTSI2F and g.mc.r0[w] == g.mc.r0[z]:
+                a.skip[z] = true
+            end
         end
     end
     msub := a64_on(g, A64_OFF_MSUB)

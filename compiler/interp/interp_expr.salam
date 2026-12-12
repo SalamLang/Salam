@@ -119,6 +119,35 @@ func pure_place(a &: at.Ast, n: int): bool:
     end
 end
 
+func fixed_place(a &: at.Ast, n: int, keys &: Vector<int>): bool:
+    mut cur := n
+    until true:
+        nd := at.At(a, cur)
+        if nd.kind == at.AST_THIS:
+            ret true
+        end
+        if str.EndsWith(nd.type_str, "*"):
+            ret false
+        end
+        if nd.kind == at.AST_IDENTIFIER:
+            ret true
+        end
+        if nd.a == 0:
+            ret false
+        end
+        if nd.kind == at.AST_INDEX:
+            ts := at.At(a, nd.a).type_str
+            if nd.user_index or nd.synthetic or not str.EndsWith(ts, "]") or str.EndsWith(ts, "[]"):
+                ret false
+            end
+            keys.Push(nd.b)
+        else nd.kind != at.AST_MEMBER:
+            ret false
+        end
+        cur = nd.a
+    end
+end
+
 func call_args_effect(a &: at.Ast, call: int): bool:
     repeat at.ChildCount(a, call) in i:
         if vc_effect(a, at.Child(a, call, i)):
@@ -129,7 +158,9 @@ func call_args_effect(a &: at.Ast, call: int): bool:
 end
 
 func receiver_by_place(ip &: Interp, a &: at.Ast, obj: int, method: str): bool:
-    if not pure_place(a, obj):
+    mut keys := Vector {} as Vector<int>
+    defer keys.Free()
+    if not fixed_place(a, obj, keys):
         ret false
     end
     ts := at.At(a, obj).type_str
@@ -151,6 +182,22 @@ func receiver_by_place(ip &: Interp, a &: at.Ast, obj: int, method: str): bool:
         end
     end
     ret true
+end
+
+func hold_element_keys(ip &: Interp, a &: at.Ast, env: int, obj: int):
+    mut keys := Vector {} as Vector<int>
+    defer keys.Free()
+    if not fixed_place(a, obj, keys) or keys.Len() == 0:
+        ret
+    end
+    mut i := keys.Len()
+    until i > 0 and not ip.failed:
+        i--
+        hold_value(ip, a, env, keys.Get(i))
+    end
+    if not ip.failed:
+        _v := eval(ip, a, env, obj)
+    end
 end
 
 func eval_args(
@@ -500,6 +547,10 @@ func eval_call(ip &: Interp, a &: at.Ast, env: int, n: int): Value:
         end
         late := call_args_effect(a, n) and receiver_by_place(ip, a, obj, method)
         if late:
+            hold_element_keys(ip, a, env, obj)
+            if ip.failed:
+                ret val_null()
+            end
             eval_args(ip, a, env, n, args)
             if ip.failed:
                 ret val_null()

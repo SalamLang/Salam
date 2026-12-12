@@ -63,7 +63,10 @@ register, which carries a struct return), `x9`/`x10` (its spill scratch) and
 all caller-saved, so `d8`-`d15` are never touched. Six more float registers,
 `v26`-`v31`, exist only for AArch64 (the allocator's numbers 32 to 37,
 `SALAM_NG_OFF=hivec` leaves them out): twenty in all, which keeps a
-four-by-four unrolled matrix kernel almost entirely in registers. Every
+four-by-four unrolled matrix kernel almost entirely in registers. A float
+constant that a loop without calls reads from read-only data is loaded once in
+front of the loop into a register the loop leaves free (at most six;
+`SALAM_NG_OFF=a64kf`). Every
 function keeps a frame record (`x29`/`x30`), slots are addressed from `sp`,
 incoming stack arguments from `x29`.
 

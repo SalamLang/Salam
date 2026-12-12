@@ -1206,7 +1206,8 @@ func sub_json(
     note: str,
     payment: str,
     name: str,
-    email: str
+    email: str,
+    parallel: str
 ): str:
     p := plan_of(plan)
     mut m := Vector {} as Vector<str>
@@ -1221,6 +1222,7 @@ func sub_json(
     m.Push(json.MemberRaw("price", price.Len() > 0 ? price : "0"))
     m.Push(json.Member("note", note))
     m.Push(json.MemberRaw("payment_id", payment))
+    m.Push(json.MemberRaw("parallel", parallel.Len() > 0 ? parallel : "0"))
     if email.Len() > 0:
         mut u := Vector {} as Vector<str>
         u.Push(json.MemberRaw("id", uid))
@@ -1588,6 +1590,15 @@ func tier_sale(p: Plan, par: int): i64:
     ret sale < 0 ? 0 : sale
 end
 
+func has_tier(p: Plan, par: int): bool:
+    each item in json.Items(p.tiers):
+        if json.Get(item, "parallel").ToInt() == par:
+            ret true
+        end
+    end
+    ret false
+end
+
 func tier_plan(p: Plan, par: int): Plan:
     mut out := p
     if p.tiers.Len() == 0:
@@ -1829,7 +1840,7 @@ func admin_subscriptions(ctx: i64):
     mut items := Vector {} as Vector<str>
     aistore.Lock()
     mut rows := aistore.Stmt(
-        "SELECT s.id, s.user_id, s.plan, s.status, s.source, s.started, s.expires, s.price, s.note, s.payment_id, u.name, u.email FROM subscriptions s JOIN users u ON u.id = s.user_id WHERE " +
+        "SELECT s.id, s.user_id, s.plan, s.status, s.source, s.started, s.expires, s.price, s.note, s.payment_id, u.name, u.email, s.parallel FROM subscriptions s JOIN users u ON u.id = s.user_id WHERE " +
             where + " ORDER BY s.id DESC LIMIT 200",
         args
     )
@@ -1847,7 +1858,8 @@ func admin_subscriptions(ctx: i64):
                 aistore.Text(rows, 8),
                 aistore.Text(rows, 9),
                 aistore.Text(rows, 10),
-                aistore.Text(rows, 11)
+                aistore.Text(rows, 11),
+                aistore.Text(rows, 12)
             )
         )
     end
@@ -1880,9 +1892,20 @@ func admin_grant(ctx: i64):
     email := str.Lower(str.Trim(json.Get(body, "email")))
     note := str.Trim(json.Get(body, "note"))
     days := str.Trim(json.Get(body, "days")).ToInt()
+    mut par := json.Get(body, "parallel").ToInt()
     mut uid := str.Trim(json.Get(body, "user_id"))
     if not known(plan_id):
         aiweb.Fail(ctx, 400, "plan", "این پلن را نمی‌شناسیم.")
+        mem.Free(uid as void*)
+        ret
+    end
+    p := plan_of(plan_id)
+    if p.tiers.Len() == 0:
+        par = 0
+    else par <= 0:
+        par = tier_plan(p, 0).parallel
+    else not has_tier(p, par):
+        aiweb.Fail(ctx, 400, "parallel", "این پلن چنین گزینه‌ای برای کارهای هم‌زمان ندارد.")
         mem.Free(uid as void*)
         ret
     end
@@ -1909,8 +1932,8 @@ func admin_grant(ctx: i64):
         n(admin),
         days,
         note.Len() > MAX_NOTE ? note.Substr(0, MAX_NOTE) : note,
-        plan_of(plan_id).price,
-        0
+        tier_sale(p, par),
+        par
     )
     aiweb.Reply(ctx, 201, `{"subscription_id": ` + id + `, "plan": ` + json.Str(plan_id) + "}")
 end

@@ -574,6 +574,7 @@ export type AdminSubscription = {
   price: number;
   note: string;
   payment_id: number;
+  parallel: number;
   user?: { id: number; name: string; email: string };
 };
 
@@ -1805,6 +1806,7 @@ export const api = {
     plan: PlanId;
     days?: number;
     note?: string;
+    parallel?: number;
   }) =>
     call<{ subscription_id: number; plan: PlanId }>(
       "POST",

@@ -1344,6 +1344,22 @@ export function Subscriptions({ picked, notify, history, userEmail }: { picked: 
   const [days, setDays] = useState("");
   const [note, setNote] = useState("");
   const [granting, setGranting] = useState(false);
+  const [plans, setPlans] = useState<AdminPlan[]>([]);
+  const [parallel, setParallel] = useState(0);
+
+  useEffect(() => {
+    api
+      .adminPlans()
+      .then((r) => {
+        registerPlans(r.plans);
+        setPlans(r.plans);
+      })
+      .catch(() => setPlans([]));
+  }, []);
+
+  const planOptions = plans.length > 0 ? plans.map((p) => ({ value: p.id, label: planName(p.id, p.name) })) : PLAN_LABELS.map((o) => ({ value: o.id, label: o.label }));
+  const tiers = plans.find((p) => p.id === plan)?.tiers ?? [];
+  const chosen = tiers.find((x) => x.parallel === parallel)?.parallel ?? tiers[0]?.parallel;
 
   const load = useCallback(async () => {
     setError("");
@@ -1368,7 +1384,7 @@ export function Subscriptions({ picked, notify, history, userEmail }: { picked: 
     if (!who) return;
     setGranting(true);
     try {
-      await api.adminGrant({ email: who, plan, days: days.trim() ? Number(days) : undefined, note: note.trim() || undefined });
+      await api.adminGrant({ email: who, plan, parallel: chosen, days: days.trim() ? Number(days) : undefined, note: note.trim() || undefined });
       notify(t("اشتراک داده شد.", "Subscription granted."), true);
       setEmail("");
       setNote("");
@@ -1439,11 +1455,22 @@ export function Subscriptions({ picked, notify, history, userEmail }: { picked: 
             <span>{t("پلن", "Plan")}</span>
             <Select<PlanId>
               value={plan}
-              options={PLAN_LABELS.map((o) => ({ value: o.id, label: o.label }))}
+              options={planOptions}
               ariaLabel={t("پلن", "Plan")}
               onChange={setPlan}
             />
           </div>
+          {tiers.length > 0 && (
+            <div className="grant-field">
+              <span>{t("کارهای هم‌زمان", "Concurrent tasks")}</span>
+              <Select<string>
+                value={String(chosen)}
+                options={tiers.map((x) => ({ value: String(x.parallel), label: t(`${fmtNum(x.parallel)} کار هم‌زمان`, `${fmtNum(x.parallel)} at once`) }))}
+                ariaLabel={t("کارهای هم‌زمان", "Concurrent tasks")}
+                onChange={(v) => setParallel(Number(v))}
+              />
+            </div>
+          )}
           <label className="grant-field">
             <span>
               {t("تعداد روز", "Days")} <span className="opt">{t("اختیاری", "optional")}</span>
@@ -1501,7 +1528,10 @@ export function Subscriptions({ picked, notify, history, userEmail }: { picked: 
                       {r.user?.email}
                     </span>
                   </td>
-                  <td>{planName(r.plan, r.plan_name)}</td>
+                  <td>
+                    {planName(r.plan, r.plan_name)}
+                    {r.parallel > 0 && <span className="cell-sub">{t(`${fmtNum(r.parallel)} کار هم‌زمان`, `${fmtNum(r.parallel)} at once`)}</span>}
+                  </td>
                   <td>{fmtDate(r.started)}</td>
                   <td>{r.expires === 0 ? t("بدون پایان", "No end") : fmtDate(r.expires)}</td>
                   <td>{r.source === "admin" ? t("هدیه‌ی مدیر", "Admin gift") : t("پرداخت", "Payment")}</td>

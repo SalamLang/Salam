@@ -203,6 +203,28 @@ The `i686` targets reuse the x86-64 pipeline with three additions.
   wraps a byte instruction whose operand sits in `ebp`, `esi` or `edi` (no
   8-bit form on i386) in a pair of `xchg`s with a free low register.
   Divisions by a constant use a 32-bit `mul` for the magic number.
+- A few selections only apply to these targets. A 32-bit index is used in
+  an address as it is, since pointers are 32 bits wide (`SALAM_NG_OFF=x86idx`;
+  before, each indexed access copied the index through `mov r, r`). The low
+  add or subtract of a 64-bit pair is moved next to its `adc`/`sbb` and
+  emitted as the instruction that sets the carry, instead of computing the
+  low half once with `lea` and again for the flags (`x86adc`). A 32 by 32 bit
+  multiply and its high half on the same operands become one widening
+  `imul`/`mul`, the low half taken from `eax` (`x86mul`). A `test` repeated
+  after a `cmov` that does not write the tested register is dropped, which
+  removes the second test of every select on a register pair, as is the
+  `test` after an `or` that reads its second operand from the stack
+  (`x86tst`). The two half shifts of a 64-bit shift by a constant become one
+  `shrd` (`x86shd`). When two neighbouring instructions borrow the same
+  register as a spill scratch, the restore and save between them are dropped
+  (`x86bor`). A 64-bit load that feeds the right side of a pair compare or
+  pair add or subtract is used as the memory operand of `cmp`/`sbb` and
+  `add`/`adc` (`x86lf`). A spilled value that is loaded, changed and stored
+  back, with no other use of the result, is changed in its stack slot
+  (`x86mem`).
+  Loop-invariant code motion runs once more before loop strength reduction,
+  so an address built from an outer loop's index is hoisted first and the
+  inner index becomes a pointer increment as it does on x86-64 (`x86inv`).
 
 On Linux the object is ELF32 with `REL` relocations (addends stored in the
 code). On Windows it is an i386 COFF object: every symbol gets the `_`
@@ -1554,7 +1576,7 @@ ret end` at the top of a recursive AST walk) tests that parameter before
 - `SALAM_NG_DUMP=main salam build app.salam --backend=native` prints the
   optimized IR of `main`. Function names are the mangled ones you see in the
   listing, and a comma-separated list dumps several functions.
-- `SALAM_NG_OFF=gvn,ifc,slp,thread,inline,sroa,tailrec,selfinl,unroll,licm,unswitch,lle,dbits,idiom,rvec,iss,runroll,widen,sink,lhoist,mlp,ipcp,belady,aload,lsr,lcse,range,split,mmchain,inl1,afwd,lpro,lsf,scse,lpre,dtest,fch,p2div,aggbonus,rot,bitsimp,xsplit,lreas,swtab,allocep,dse,sxadd,rmw,mtie,usim,inlunr,chain,selhoist,mpre,dloop,lvec,vnarrow,shoist,asplit,pst,sfld,isite,chst,fastx,sscale,ccse,kstr,nowr,crng,jload,mxun,gbase,bcmp,mreas,dcse,aggres,tiny,kbr,paddr,izero,istore,stfwd,seltie,cpref,llphi,memaddr,vshv,lvhoist,vcount,viv,loopinl,cpelim,tord,vrev,cdown,tfold,mexit,sqself,vsign,redinv,ldcmp,phix,selinc,wweb,wwdep,wwtr,tdup,padjmp,dtst,zins,ndiv,niv,cmp64,adc64,rvc,avx2,rasp,hotpath,inlnest,spromo,ypack,ysum,winv,zxcmp,cpspill,scdead,yzext,uswsel,vex3,vabs,vdemor,lvnsw,vblend,xfree,lvunr,vtail,vkpool,remat,sse41,shbudg,aggphi,spfold,uifz,mulp2,lhloc,runfdiv,eqrng,lpeel,divh,lvfi,andbr,nswinf,karr,bigmul,fpneg,dvrdx,dvsel,llmul,heapa,fminm,fpsat`
+- `SALAM_NG_OFF=gvn,ifc,slp,thread,inline,sroa,tailrec,selfinl,unroll,licm,unswitch,lle,dbits,idiom,rvec,iss,runroll,widen,sink,lhoist,mlp,ipcp,belady,aload,lsr,lcse,range,split,mmchain,inl1,afwd,lpro,lsf,scse,lpre,dtest,fch,p2div,aggbonus,rot,bitsimp,xsplit,lreas,swtab,allocep,dse,sxadd,rmw,mtie,usim,inlunr,chain,selhoist,mpre,dloop,lvec,vnarrow,shoist,asplit,pst,sfld,isite,chst,fastx,sscale,ccse,kstr,nowr,crng,jload,mxun,gbase,bcmp,mreas,dcse,aggres,tiny,kbr,paddr,izero,istore,stfwd,seltie,cpref,llphi,memaddr,vshv,lvhoist,vcount,viv,loopinl,cpelim,tord,vrev,cdown,tfold,mexit,sqself,vsign,redinv,ldcmp,phix,selinc,wweb,wwdep,wwtr,tdup,padjmp,dtst,zins,ndiv,niv,cmp64,adc64,rvc,avx2,rasp,hotpath,inlnest,spromo,ypack,ysum,winv,zxcmp,cpspill,scdead,yzext,uswsel,vex3,vabs,vdemor,lvnsw,vblend,xfree,lvunr,vtail,vkpool,remat,sse41,shbudg,aggphi,spfold,uifz,mulp2,lhloc,runfdiv,eqrng,lpeel,divh,lvfi,andbr,nswinf,karr,bigmul,fpneg,dvrdx,dvsel,x86idx,x86adc,x86mul,x86tst,x86inv,x86shd,x86bor,x86lf,x86mem,llmul,heapa,fminm,fpsat`
   turns optimizer passes off, which is the quickest way to find the pass
   behind a wrong result. `lcse` is the load part of value numbering and
   `split` the loop live-range splitting in the allocator and `rasp` the

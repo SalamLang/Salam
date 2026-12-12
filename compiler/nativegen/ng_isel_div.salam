@@ -353,6 +353,43 @@ func div_has_twin(g &: Ng, i: int): bool:
     ret false
 end
 
+func div_guard_sel(g &: Ng, s: int): bool:
+    if not g.opt or g.off_dvsel or g.arch != NG_ARCH_X64 or g.i_ty[s] != T_I64:
+        ret false
+    end
+    v := g.i_res[s]
+    y := g.i_c[s]
+    k := g.i_b[s]
+    c := g.i_a[s]
+    if v < 0 or g.v_uses[v] < 1 or y < 0 or y == v or not is_cint(g, k) or g.v_i[k] != (1 as i64) or
+        c < 0 or g.v_kind[c] != VK_INS:
+        ret false
+    end
+    d := g.v_def[c]
+    if d < 0 or g.i_op[d] != OP_ICMP or g.i_x[d] != CC_EQ:
+        ret false
+    end
+    ca := g.i_a[d]
+    cb := g.i_b[d]
+    m1 := (ca == y and is_cint(g, cb) and g.v_i[cb] == (-1 as i64)) or
+        (cb == y and is_cint(g, ca) and g.v_i[ca] == (-1 as i64))
+    if not m1:
+        ret false
+    end
+    ret g.v_dvu[v] == g.v_uses[v]
+end
+
+func div_guarded(g &: Ng, b: int): int:
+    if b < 0 or g.v_kind[b] != VK_INS:
+        ret -1
+    end
+    s := g.v_def[b]
+    if s >= 0 and g.i_op[s] == OP_SELECT and g.skipi[s] and div_guard_sel(g, s):
+        ret s
+    end
+    ret -1
+end
+
 func isel_div(g &: Ng, i: int):
     op := g.i_op[i]
     t := g.i_ty[i]
@@ -371,30 +408,53 @@ func isel_div(g &: Ng, i: int):
             ret
         end
     end
+    fast := g.opt and sz == 8 and g.arch == NG_ARCH_X64
+    gs := fast ? div_guarded(g, b) : -1
     ra2 := ext_to32(g, a, t, sign)
-    rb := ext_to32(g, b, t, sign)
+    mut rb := ext_to32(g, gs >= 0 ? g.i_c[gs] : b, t, sign)
     twin := g.opt and div_has_twin(g, i)
     need_q := want_q or twin
     need_r := not want_q or twin
     rq := gpr(g)
     rr := gpr(g)
     mut done := -1
-    if g.opt and sz == 8 and g.arch == NG_ARCH_X64:
-        tor := gpr(g)
-        _co := e_copy(g, tor, ra2)
+    early := fast and not g.off_dvrdx and last_use_here(g, a, i)
+    if fast:
+        mut tor := RDX
+        if early:
+            _ce := e_copy(g, RAX, ra2)
+            _cd := e_copy(g, RDX, RAX)
+        else:
+            tor = gpr(g)
+            _co := e_copy(g, tor, ra2)
+        end
         _or := e_alu(g, ALU_OR, 8, tor, rb)
         e_shift(g, SH_SHR, 8, tor, 32)
         slow := new_label(g)
         done = new_label(g)
         _jz := e_jcc(g, X_NE, slow)
-        _c0 := e_copy(g, RAX, ra2)
+        if not early:
+            _c0 := e_copy(g, RAX, ra2)
+        end
         _z0 := e_ri(g, M_MOV_RI, 4, RDX, 0 as i64)
         d0 := e_rr(g, M_DIV, 4, -1, rb)
         g.mc.cc[d0] = 0
         _jd := e_jmp(g, done)
         _ls := e_label(g, slow)
     end
-    _c2 := e_copy(g, RAX, ra2)
+    if gs >= 0:
+        rs := gpr(g)
+        _cs := e_copy(g, rs, rb)
+        one := gpr(g)
+        _m1 := e_movi(g, one, 1 as i64)
+        _cm := e_alui(g, ALU_CMP, 8, rb, -1 as i64)
+        cv := e_rr(g, M_CMOV, 8, rs, one)
+        g.mc.cc[cv] = X_E
+        rb = rs
+    end
+    if not early:
+        _c2 := e_copy(g, RAX, ra2)
+    end
     if sign:
         _q := mi_new(g, M_CQO, sz)
     else:

@@ -25,8 +25,10 @@ with one info line saying why, when:
 
 - it links a C library other than the `m`, `c`, `pthread`, `rt` and `util`
   that `std/libc` stands in for (`link static "z"`, `link dynamic "sqlite3"`,
-  `os.dl`'s `link dynamic "dl"`), or
-- it calls a C function `std/libc` does not define.
+  `os.dl`'s `link dynamic "dl"`),
+- it calls a C function `std/libc` does not define, or
+- it declares `dlopen`, `dlsym`, `dlclose` or `dlerror` in an `extern` block,
+  in its own files or in a package it imports.
 
 `--libc=salam` keeps the strict behaviour: the same cases are errors, except
 `link dynamic "dl"`, which links the `std/libc` stubs (loading a library then

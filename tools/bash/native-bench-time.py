@@ -17,6 +17,7 @@ import platform
 import re
 import subprocess
 import sys
+import threading
 import time
 
 REPS = int(os.environ.get("NATIVE_BENCH_REPS") or "11")
@@ -67,17 +68,26 @@ def output_of(command, directory):
 
 
 def time_of(command, directory):
+    """Wall time in microseconds and exit status of one run.
+
+    Waiting with a timeout polls with growing sleeps on Linux and macOS, which
+    rounds every time up to the next poll, so a timer kills a stuck program and
+    the wait itself has no timeout.
+    """
     start = time.perf_counter()
-    done = subprocess.run(
+    with subprocess.Popen(
         command,
         cwd=directory,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
-        timeout=TIMEOUT,
-        check=False,
-    )
-    return (time.perf_counter() - start) * 1e6, done.returncode
+    ) as process:
+        watchdog = threading.Timer(TIMEOUT, process.kill)
+        watchdog.start()
+        status = process.wait()
+        elapsed = (time.perf_counter() - start) * 1e6
+        watchdog.cancel()
+    return elapsed, status
 
 
 def median(values):

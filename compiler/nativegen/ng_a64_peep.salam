@@ -115,41 +115,83 @@ func a64_has(v &: Vector<int>, r: int): bool:
     ret false
 end
 
-func a64_dead_after(g &: Ng, k: int, r: int): bool:
+func a64_live_out(g &: Ng, lpos &: Vector<int>, lin &: Vector<i64>, i: int): i64:
+    op := g.mc.op[i]
+    all := -1 as i64
+    if op == M_RET or op == M_UD2:
+        ret 0 as i64
+    end
+    mut next := all
+    if i + 1 < lin.Len():
+        next = lin[i + 1]
+    end
+    if op != M_JMP and op != M_JCC:
+        ret next
+    end
+    t := g.mc.tgt[i]
+    if t < 0 or t >= lpos.Len() or lpos[t] < 0:
+        ret all
+    end
+    if op == M_JCC:
+        ret lin[lpos[t]] | next
+    end
+    ret lin[lpos[t]]
+end
+
+func a64_liveness(g &: Ng, lpos &: Vector<int>, lin &: Vector<i64>):
     n := g.mc.op.Len()
+    mut um := Vector {} as Vector<i64>
+    mut dm := Vector {} as Vector<i64>
     mut uses := Vector {} as Vector<int>
     mut defs := Vector {} as Vector<int>
-    mut j := k + 1
-    mut steps := 0
-    mut res := 0
-    until res == 0 and j < n and steps < 48:
-        op := g.mc.op[j]
-        if op == M_JMP or op == M_JCC:
-            res = 2
-            break
+    mut saved := 0 as i64
+    repeat 32 in r:
+        if is_callee_saved(g, r):
+            saved |= (1 as i64) << (r as i64)
         end
-        if op != M_LABEL and op != M_NOP and op != M_COPY:
-            uses.Clear()
-            defs.Clear()
-            mi_regs(g, j, uses, defs)
-            if a64_has(uses, r):
-                res = 2
-            else op == M_RET:
-                res = 1
-            else op == M_CALL or op == M_CALLR:
-                if not is_callee_saved(g, r):
-                    res = 1
-                end
-            else a64_has(defs, r):
-                res = 1
+    end
+    repeat n in i:
+        mut u := 0 as i64
+        mut d := 0 as i64
+        mi_regs(g, i, uses, defs)
+        each r in uses:
+            if r >= 0 and r < 32:
+                u |= (1 as i64) << (r as i64)
             end
         end
-        j++
-        steps++
+        each r2 in defs:
+            if r2 >= 0 and r2 < 32:
+                d |= (1 as i64) << (r2 as i64)
+            end
+        end
+        if g.mc.op[i] == M_CALL or g.mc.op[i] == M_CALLR:
+            d = ~saved
+        end
+        um.Push(u)
+        dm.Push(d)
+        lin.Push(0 as i64)
     end
+    mut changed := true
+    until changed:
+        changed = false
+        mut k := n - 1
+        until k >= 0:
+            v := um[k] | (a64_live_out(g, lpos, lin, k) & ~dm[k])
+            if v != lin[k]:
+                lin[k] = v
+                changed = true
+            end
+            k--
+        end
+    end
+    um.Free()
+    dm.Free()
     uses.Free()
     defs.Free()
-    ret res == 1
+end
+
+func a64_dead_after(g &: Ng, lpos &: Vector<int>, lin &: Vector<i64>, k: int, r: int): bool:
+    ret (a64_live_out(g, lpos, lin, k) & ((1 as i64) << (r as i64))) == (0 as i64)
 end
 
 func a64_flag_read(g &: Ng, j: int): bool:
@@ -228,9 +270,9 @@ func a64_fuse(g &: Ng, a &: A64):
         a.fu.Push(0)
         a.fa.Push(-1)
     end
+    mut lpos := Vector {} as Vector<int>
+    a64_label_pos(g, lpos)
     if a64_on(g, A64_OFF_CBZ):
-        mut lpos := Vector {} as Vector<int>
-        a64_label_pos(g, lpos)
         repeat n - 1 in i:
             j := i + 1
             if g.mc.op[j] != M_JCC or (g.mc.cc[j] != X_E and g.mc.cc[j] != X_NE):
@@ -250,13 +292,15 @@ func a64_fuse(g &: Ng, a &: A64):
             a.cb[j] = r | (g.mc.sz[i] == 8 ? 256 : 0)
             a.skip[i] = true
         end
-        lpos.Free()
     end
     msub := a64_on(g, A64_OFF_MSUB)
     shop := a64_on(g, A64_OFF_SHOP)
     if not msub and not shop:
+        lpos.Free()
         ret
     end
+    mut lin := Vector {} as Vector<i64>
+    a64_liveness(g, lpos, lin)
     repeat n - 1 in j:
         k := j + 1
         oj := g.mc.op[j]
@@ -272,7 +316,7 @@ func a64_fuse(g &: Ng, a &: A64):
         end
         if msub and (oj == M_IMUL_RR or oj == M_IMUL_RRI) and (ck == ALU_ADD or ck == ALU_SUB) and
             g.mc.mk[j] == MK_NONE and (oj == M_IMUL_RRI or g.mc.cc[j] == 0):
-            if flags_needed(g, k) or not a64_dead_after(g, k, t):
+            if flags_needed(g, k) or not a64_dead_after(g, lpos, lin, k, t):
                 continue
             end
             a.fu[k] = A64_FU_MADD
@@ -282,7 +326,7 @@ func a64_fuse(g &: Ng, a &: A64):
         end
         if shop and oj == M_SHIFT_RI and a64_fold_op(oj, g.mc.cc[j]) and
             (ck == ALU_ADD or ck == ALU_SUB or ck == ALU_AND or ck == ALU_OR or ck == ALU_XOR):
-            if flags_needed(g, k) or not a64_dead_after(g, k, t):
+            if flags_needed(g, k) or not a64_dead_after(g, lpos, lin, k, t):
                 continue
             end
             a.fu[k] = A64_FU_SHOP
@@ -290,6 +334,8 @@ func a64_fuse(g &: Ng, a &: A64):
             a.skip[j] = true
         end
     end
+    lpos.Free()
+    lin.Free()
 end
 
 func a64_fused(g &: Ng, a &: A64, k: int):

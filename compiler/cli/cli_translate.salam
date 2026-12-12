@@ -2999,6 +2999,63 @@ func tr_has(names: Vector<str>, w: str): bool:
     ret false
 end
 
+func tr_shadowed(
+    toks: tok.TokenStream, n: int, i: int, scopes: Vector<int>, parents: Vector<int>
+): bool:
+    name := tok.StreamAt(toks, i).lexeme
+    mut prev := -1
+    mut each_head := false
+    mut repeat_head := false
+    mut j := 0
+    until j < i:
+        t := tok.StreamAt(toks, j)
+        if t.kind == tok.TK_STMT_END:
+            each_head = false
+            repeat_head = false
+        else t.kind == tok.TK_KW_EACH:
+            each_head = true
+        else t.kind == tok.TK_KW_REPEAT:
+            repeat_head = true
+        else t.kind == tok.TK_KW_IN:
+            each_head = false
+        end
+        if t.kind == tok.TK_IDENT and prev != tok.TK_DOT and str.Equals(t.lexeme, name):
+            nk := tr_next_kind(toks, j, n)
+            mut declares := tr_is_decl_name(toks, j, n, prev) or prev == tok.TK_KW_MUT or
+                prev == tok.TK_KW_CONST or prev == tok.TK_KW_CATCH or each_head or
+                (repeat_head and prev == tok.TK_KW_IN)
+            if nk == tok.TK_AMP and (prev == tok.TK_LPAREN or prev == tok.TK_COMMA):
+                declares = true
+            end
+            if declares and tr_decl_visible(toks, n, j, i, scopes, parents):
+                ret true
+            end
+        end
+        if t.kind != tok.TK_COMMENT_LINE and t.kind != tok.TK_COMMENT_BLOCK:
+            prev = t.kind
+        end
+        j++
+    end
+    ret false
+end
+
+func tr_decl_visible(
+    toks: tok.TokenStream, n: int, decl: int, i: int, scopes: Vector<int>, parents: Vector<int>
+): bool:
+    owner := scopes.Get(decl)
+    if owner < 0:
+        ret not tr_in_struct_body(toks, tr_line_first(toks, decl), n)
+    end
+    mut sc := scopes.Get(i)
+    until sc >= 0:
+        if sc == owner:
+            ret true
+        end
+        sc = parents.Get(sc)
+    end
+    ret false
+end
+
 func tr_layout_call_run(toks: tok.TokenStream, i: int, n: int): bool:
     line := tok.StreamAt(toks, i).begin_line
     mut j := i
@@ -3920,10 +3977,12 @@ pub func translate_source(
                 keep = true
             end
         end
-        if t.kind == tok.TK_IDENT and not in_import and prev_kind != tok.TK_DOT and not tr_has(
-            names, t.lexeme
-        ):
+        if t.kind == tok.TK_IDENT and not in_import and prev_kind != tok.TK_DOT:
             recv_a = tr_alias_words(toks, i, n, aliases, recv_count)
+            if recv_a >= 0 and tr_has(names, t.lexeme) and
+                tr_shadowed(toks, n, i, scopes, parents):
+                recv_a = -1
+            end
         end
         if t.kind == tok.TK_STMT_END:
             if ei > bi:

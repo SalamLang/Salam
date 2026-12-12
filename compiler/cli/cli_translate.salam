@@ -90,6 +90,17 @@ mut tr_inc_from := Vector {} as Vector<int>
 mut tr_inc_alias := Vector {} as Vector<str>
 mut tr_inc_to := Vector {} as Vector<int>
 mut tr_units_kept := false
+mut tr_ct_src := Vector {} as Vector<str>
+mut tr_ct_dst := Vector {} as Vector<str>
+mut tr_imp_unit := Vector {} as Vector<int>
+mut tr_imp_path := Vector {} as Vector<str>
+mut tr_st_unit := Vector {} as Vector<int>
+mut tr_st_method_of := Vector {} as Vector<int>
+mut tr_st_method := Vector {} as Vector<str>
+mut tr_st_field := Vector {} as Vector<str>
+mut tr_st_use_of := Vector {} as Vector<int>
+mut tr_st_use_alias := Vector {} as Vector<str>
+mut tr_st_use_name := Vector {} as Vector<str>
 mut tr_clean_src := Vector {} as Vector<str>
 mut tr_done_src := Vector {} as Vector<str>
 mut tr_done_dst := Vector {} as Vector<str>
@@ -316,6 +327,15 @@ func tr_units_reset():
     tr_inc_from.Clear()
     tr_inc_alias.Clear()
     tr_inc_to.Clear()
+    tr_imp_unit.Clear()
+    tr_imp_path.Clear()
+    tr_st_unit.Clear()
+    tr_st_method_of.Clear()
+    tr_st_method.Clear()
+    tr_st_field.Clear()
+    tr_st_use_of.Clear()
+    tr_st_use_alias.Clear()
+    tr_st_use_name.Clear()
 end
 
 func tr_unquote(text: str): str:
@@ -415,8 +435,76 @@ func tr_body_names(unit: int, toks: tok.TokenStream, from: int, n: int, iface: b
     end
 end
 
+func tr_scan_use(srcpack: int, toks: tok.TokenStream, at_use: int, n: int, owner: int):
+    t := tok.StreamAt(toks, at_use)
+    first := tr_line_first(toks, at_use)
+    leading := at_use == first or
+        (at_use == first + 1 and tok.StreamAt(toks, first).kind == tok.TK_KW_PUB)
+    if t.kind != tok.TK_IDENT or not leading or not lp.IsSoftWord(srcpack, lp.SW_USE, t.lexeme):
+        ret
+    end
+    mut alias := ""
+    mut words := ""
+    mut j := at_use + 1
+    until j < n and tok.StreamAt(toks, j).begin_line == t.begin_line:
+        w := tok.StreamAt(toks, j)
+        if w.kind == tok.TK_DOT:
+            alias = words
+            words = ""
+        else tr_word_kind(w.kind):
+            words = str.Len(words) > 0 ? words + " " + w.lexeme : w.lexeme
+        else:
+            break
+        end
+        j++
+    end
+    if str.Len(alias) > 0 and str.Len(words) > 0:
+        tr_st_use_of.Push(owner)
+        tr_st_use_alias.Push(alias)
+        tr_st_use_name.Push(words)
+    end
+end
+
+func tr_scan_struct(unit: int, srcpack: int, toks: tok.TokenStream, at_struct: int, n: int):
+    col := tok.StreamAt(toks, tr_line_first(toks, at_struct)).begin_col
+    owner := tr_st_unit.Len()
+    tr_st_unit.Push(unit)
+    mut member_col := 0 as u32
+    mut j := at_struct + 1
+    until j < n:
+        t := tok.StreamAt(toks, j)
+        if t.kind == tok.TK_KW_END and t.begin_col == col:
+            break
+        end
+        if t.kind == tok.TK_KW_FUNC and j + 1 < n and tr_word_kind(tok.StreamAt(toks, j + 1).kind):
+            tr_st_method_of.Push(owner)
+            tr_st_method.Push(tr_call_words(toks, j + 1, n))
+        else:
+            tr_scan_use(srcpack, toks, j, n, owner)
+            first := tr_line_first(toks, j)
+            head := tok.StreamAt(toks, first)
+            if t.kind == tok.TK_IDENT and head.begin_line > tok.StreamAt(toks, at_struct).begin_line:
+                if member_col == 0:
+                    member_col = head.begin_col
+                end
+                if head.begin_col == member_col and tr_next_kind(toks, j, n) == tok.TK_COLON and
+                    (j == first or (j == first + 1 and head.kind == tok.TK_KW_PUB)):
+                    tr_st_field.Push(t.lexeme)
+                end
+            end
+        end
+        j++
+    end
+end
+
 func tr_scan_tokens(unit: int, srcpack: int, toks: tok.TokenStream, dir: str):
     n := tok.StreamCount(toks)
+    imports := tr_imported_packages(toks, n)
+    defer imports.Free()
+    each ip in imports:
+        tr_imp_unit.Push(unit)
+        tr_imp_path.Push(ip)
+    end
     mut inc_names := Vector {} as Vector<str>
     defer inc_names.Free()
     mut inc_paths := Vector {} as Vector<str>
@@ -478,6 +566,8 @@ func tr_scan_tokens(unit: int, srcpack: int, toks: tok.TokenStream, dir: str):
             end
         else k == tok.TK_KW_ENUM or k == tok.TK_KW_INTERFACE:
             tr_body_names(unit, toks, i + 1, n, k == tok.TK_KW_INTERFACE)
+        else k == tok.TK_KW_STRUCT:
+            tr_scan_struct(unit, srcpack, toks, i, n)
         end
         if k == tok.TK_IDENT:
             type_head := prev == tok.TK_KW_STRUCT or prev == tok.TK_KW_ENUM or
@@ -765,8 +855,11 @@ func tr_unit_map(
         raw := taken.Get(i)
         mut cand := raw
         mut k := 2
+        contracted := tr_has_ident(tr_ct_src, tr_decl_word.Get(own.Get(i)))
         until (member ? tr_has_str(used_members, cand) or
-            tr_has_str(types, cand) : tr_has_str(used, cand)) or
+            tr_has_str(types, cand) or
+            (not contracted and tr_has_str(tr_st_field, tr_decl_word.Get(own.Get(i))) and
+                tr_has_str(tr_ct_dst, cand)) : tr_has_str(used, cand)) or
             (k > 2 and tr_has_str(taken, cand)):
             cand = raw + "_" + k
             k++
@@ -1934,6 +2027,176 @@ func tr_std_decl(
     ret false
 end
 
+func tr_std_methods(
+    std_root: str,
+    pkg: int,
+    want: str,
+    from_fa: bool,
+    ens &: Vector<str>,
+    fas &: Vector<str>,
+    ends &: Vector<int>
+):
+    at_c := tr_src_of(pth.PathJoin(std_root, tr_pkg_dir.Get(pkg)))
+    mut indent := -1
+    mut fa := ""
+    mut i := tr_src_first.Get(at_c)
+    until i < tr_src_end.Get(at_c):
+        line := tr_src_line.Get(i)
+        i++
+        text := str.TrimLeft(line)
+        column := str.Len(line) - str.Len(text)
+        f := tr_extract_tag(line, "@fa ")
+        if str.Len(f) > 0:
+            fa = f
+            continue
+        end
+        if str.Len(text) == 0 or str.StartsWith(text, "@"):
+            continue
+        end
+        exported := str.StartsWith(text, "pub ")
+        decl := exported ? str.Substr(text, 4, str.Len(text) - 4) : text
+        if indent < 0:
+            iface := str.StartsWith(decl, "interface ")
+            hit := str.Len(want) == 0 ? iface : str.StartsWith(decl, "struct ") and
+                (from_fa ? lp.IdentEqual(fa, want) : str.Equals(tr_decl_name(decl), want))
+            if hit:
+                indent = column
+            end
+        else column == indent and str.Equals(str.TrimRight(text), "end"):
+            indent = -1
+            ends.Push(ens.Len())
+        else column == indent + 4 and (exported or str.Len(want) == 0) and
+            str.StartsWith(decl, "func ") and str.Len(fa) > 0:
+            mut end_at := 5
+            until end_at < str.Len(decl) and co.ByteAt(decl, end_at) != 40 and
+                co.ByteAt(decl, end_at) != 60:
+                end_at++
+            end
+            ens.Push(str.Substr(decl, 5, end_at - 5))
+            fas.Push(fa)
+        end
+        fa = ""
+    end
+end
+
+func tr_contract_add(word: str, spelled: str):
+    if not tr_has_ident(tr_ct_src, word):
+        tr_ct_src.Push(word)
+        tr_ct_dst.Push(spelled)
+    end
+end
+
+func tr_build_contracts(std_root: str, closure: Vector<int>, from_fa: bool):
+    tr_ct_src.Clear()
+    tr_ct_dst.Clear()
+    each u in closure:
+        unit_fa := tr_unit_pack.Get(u) == lp.LP_FA
+        mut pkgs := Vector {} as Vector<int>
+        defer pkgs.Free()
+        mut aliases := Vector {} as Vector<str>
+        defer aliases.Free()
+        repeat tr_imp_unit.Len() in m:
+            if tr_imp_unit.Get(m) != u:
+                continue
+            end
+            idx := tr_pkg_find(std_root, tr_imp_path.Get(m), unit_fa)
+            if idx >= 0:
+                pkgs.Push(idx)
+                aliases.Push(tr_last_seg(tr_imp_path.Get(m)))
+            end
+        end
+        if pkgs.Len() == 0:
+            continue
+        end
+        repeat tr_st_unit.Len() in st:
+            if tr_st_unit.Get(st) != u:
+                continue
+            end
+            mut cover := Vector {} as Vector<str>
+            defer cover.Free()
+            repeat tr_st_method_of.Len() in m:
+                if tr_st_method_of.Get(m) == st:
+                    cover.Push(tr_st_method.Get(m))
+                end
+            end
+            repeat tr_st_use_of.Len() in x:
+                if tr_st_use_of.Get(x) != st:
+                    continue
+                end
+                repeat aliases.Len() in a:
+                    if not lp.IdentEqual(aliases.Get(a), tr_st_use_alias.Get(x)):
+                        continue
+                    end
+                    mut ens := Vector {} as Vector<str>
+                    mut fas := Vector {} as Vector<str>
+                    mut ends := Vector {} as Vector<int>
+                    tr_std_methods(
+                        std_root, pkgs.Get(a), tr_st_use_name.Get(x), unit_fa, ens, fas, ends
+                    )
+                    repeat ens.Len() in y:
+                        cover.Push(unit_fa ? fas.Get(y) : ens.Get(y))
+                        tr_contract_add(
+                            from_fa ? fas.Get(y) : ens.Get(y), from_fa ? ens.Get(y) : fas.Get(y)
+                        )
+                    end
+                    ens.Free()
+                    fas.Free()
+                    ends.Free()
+                end
+            end
+            each p in pkgs:
+                mut ens := Vector {} as Vector<str>
+                mut fas := Vector {} as Vector<str>
+                mut ends := Vector {} as Vector<int>
+                tr_std_methods(std_root, p, "", unit_fa, ens, fas, ends)
+                mut first := 0
+                each stop in ends:
+                    mut full := stop > first
+                    mut y := first
+                    until y < stop:
+                        full = full and tr_has_ident(cover, unit_fa ? fas.Get(y) : ens.Get(y))
+                        y++
+                    end
+                    y = first
+                    until full and y < stop:
+                        tr_contract_add(
+                            from_fa ? fas.Get(y) : ens.Get(y), from_fa ? ens.Get(y) : fas.Get(y)
+                        )
+                        y++
+                    end
+                    first = stop
+                end
+                ens.Free()
+                fas.Free()
+                ends.Free()
+            end
+        end
+    end
+end
+
+func tr_contract_match(toks: tok.TokenStream, i: int, n: int, best_j &: int): str:
+    first := tok.StreamAt(toks, i)
+    mut words := first.lexeme
+    mut j := i
+    until tr_ct_src.Len() > 0:
+        if tr_next_is_call(toks, j, n):
+            repeat tr_ct_src.Len() in c:
+                if lp.IdentEqual(tr_ct_src.Get(c), words):
+                    best_j = j
+                    ret tr_ct_dst.Get(c)
+                end
+            end
+        end
+        if j + 1 >= n or j - i >= 4 or not tr_word_kind(tok.StreamAt(toks, j + 1).kind) or
+            tok.StreamAt(toks, j + 1).begin_line != first.begin_line:
+            break
+        end
+        j++
+        words = words + " " + tok.StreamAt(toks, j).lexeme
+    end
+    ret ""
+end
+
 func tr_group_open(toks: tok.TokenStream, close_at: int): int:
     mut depth := 0
     mut j := close_at
@@ -2802,6 +3065,9 @@ func tr_joins_name_word(
     if lp.IsSoftWord(lp.LP_FA, lp.SW_GO, prev_ident) and tr_go_head(toks, i - 1):
         ret false
     end
+    if lp.IsSoftWord(lp.LP_FA, lp.SW_USE, prev_ident) and tr_use_head(toks, i - 1):
+        ret false
+    end
     if tr_is_link_word(prev_ident) or str.Equals(prev_ident, "dyn") or str.Equals(
         prev_ident, "پویا"
     ):
@@ -2813,6 +3079,11 @@ func tr_joins_name_word(
         ret false
     end
     ret true
+end
+
+func tr_use_head(toks: tok.TokenStream, at: int): bool:
+    first := tr_line_first(toks, at)
+    ret at == first or (at == first + 1 and tok.StreamAt(toks, first).kind == tok.TK_KW_PUB)
 end
 
 func tr_go_head(toks: tok.TokenStream, at: int): bool:
@@ -3370,6 +3641,7 @@ pub func translate_source(
     mut in_routes := false
     mut routes_attr := ""
     defer names.Free()
+    tr_build_contracts(std_root, closure, from_fa)
     tr_build_overrides(targetpack, unit)
     method_names := tr_method_names(toks, n)
     defer method_names.Free()
@@ -3475,6 +3747,12 @@ pub func translate_source(
         mut kw_j := i
         mut dot_member := ""
         mut keep := false
+        mut decl_spelled := ""
+        mut decl_end := i
+        if prev_kind == tok.TK_KW_FUNC and tr_word_kind(t.kind) and
+            tok.StreamAt(toks, tr_line_first(toks, i)).begin_col as int > 1:
+            decl_spelled = tr_contract_match(toks, i, n, decl_end)
+        end
         if prev_kind == tok.TK_DOT and tr_word_kind(t.kind) and (t.kind == tok.TK_IDENT or from_fa):
             recv := str.Len(dot_var) > 0 ? tr_bind_find(
                 binds, scopes, parents, dot_var, dot_at, dot_field
@@ -3554,6 +3832,16 @@ pub func translate_source(
                     keep = str.Len(dot_member) == 0
                 end
             end
+            if member_pkg < 0 and (recv >= 0 or not tr_has_str(inc_aliases, dot_var)) and
+                (str.Len(dot_member) == 0 or rb.kind == TR_BIND_USER):
+                mut ct_end := i
+                word := tr_contract_match(toks, i, n, ct_end)
+                if str.Len(word) > 0:
+                    dot_member = word
+                    kw_j = ct_end
+                    keep = false
+                end
+            end
         end
         mut lit_key := false
         if targetpack == lp.LP_FA and t.kind == tok.TK_IDENT and in_rule and
@@ -3600,6 +3888,10 @@ pub func translate_source(
             else:
                 skip_emit = true
             end
+        else str.Len(decl_spelled) > 0:
+            lexeme = decl_spelled
+            ei = tok.StreamAt(toks, decl_end).end_index as int
+            i = decl_end
         else t.kind == tok.TK_IDENT and t.layout_mode and prev_kind == tok.TK_ASSIGN and str.Len(
             tr_anim_value(css_list_attr, t.lexeme, targetpack == lp.LP_FA)
         ) > 0:

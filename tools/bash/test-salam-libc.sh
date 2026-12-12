@@ -71,8 +71,8 @@ func main:
 end
 EOS
 
-echo "== default libc"
-build app.salam -o app_sys
+echo "== system libc"
+build app.salam --libc=system -o app_sys
 ./app_sys
 echo "rc=$?"
 
@@ -798,3 +798,37 @@ grep -c "cannot link the system library" lib.log
 echo "== --libc=salam refuses non-Linux targets"
 "$salam" build app.salam --libc=salam --target=x86_64-apple-macos -o mac_own --no-color >mac.log 2>&1
 grep -c "libSystem" mac.log
+
+echo "== --static-pie is refused for riscv64"
+"$salam" build app.salam --libc=salam --static-pie --target=riscv64-linux-gnu -o pie_rv --no-color >pie.log 2>&1
+grep -q "not riscv64" pie.log && echo "refused"
+
+echo "== the default picks the salam libc"
+build app.salam -o app_auto
+./app_auto >auto.out
+cmp -s own.out auto.out || echo "the default build prints something else"
+static_check app_auto
+SALAM_LIBC=system build app.salam -o app_env
+readelf -l app_env | grep -q INTERP && echo "SALAM_LIBC=system links the system libc"
+
+echo "== the default falls back to the system libc"
+cat >gap.salam <<'EOS'
+extern:
+    func iconv_open(dst: str, src: str): void*
+end
+
+func main:
+    println iconv_open("UTF-8", "LATIN1") != null
+end
+EOS
+build gap.salam -o gap_auto
+./gap_auto
+readelf -l gap_auto | grep -q INTERP && echo "a C function the salam libc lacks: system libc"
+build lib.salam -o lib_auto
+readelf -l lib_auto | grep -q INTERP && echo "link dynamic z: system libc"
+
+echo "== the default keeps the system libraries on macOS and Windows"
+build app.salam --target=x86_64-apple-macos -o app_mac
+[ "$(head -c 4 app_mac | od -An -tx1 | tr -d ' ')" = "cffaedfe" ] && echo "macOS: Mach-O"
+build app.salam --target=x86_64-windows-msvc -o app_win.exe
+[ "$(head -c 2 app_win.exe)" = "MZ" ] && echo "Windows: PE"

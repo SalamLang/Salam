@@ -60,7 +60,10 @@ addresses, large immediates and memory operands. The allocator's sixteen
 integer IDs map onto `x0`-`x7` (arguments), `x8` (the indirect-result
 register, which carries a struct return), `x9`/`x10` (its spill scratch) and
 `x19`-`x22` (callee-saved); its float IDs map onto `v0`-`v7` and `v16`-`v23`,
-all caller-saved, so `d8`-`d15` are never touched. Every function keeps a
+all caller-saved, so `d8`-`d15` are never touched. A float
+constant that a loop without calls reads from read-only data is loaded once in
+front of the loop into a register the loop leaves free (at most six;
+`SALAM_NG_OFF=a64kf`). Every function keeps a
 frame record (`x29`/`x30`), slots are addressed from `sp`, incoming stack
 arguments from `x29`.
 

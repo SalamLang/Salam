@@ -166,46 +166,65 @@ func arm_mi_has(v &: Vector<int>, r: int): bool:
     ret false
 end
 
-func arm_reg_dead(g &: Ng, a &: Arm, from: int, r: int, depth: int): bool:
+func arm_reg_dead(g &: Ng, a &: Arm, from: int, r: int): bool:
     n := g.mc.op.Len()
     mut uses := Vector {} as Vector<int>
     mut defs := Vector {} as Vector<int>
-    mut j := from
-    mut res := false
-    until j < n:
-        op := g.mc.op[j]
-        if op == M_UD2:
-            res = true
-            break
-        end
-        uses.Clear()
-        defs.Clear()
-        mi_regs(g, j, uses, defs)
-        if arm_mi_has(uses, r):
-            break
-        end
-        if op == M_RET or arm_mi_has(defs, r):
-            res = true
-            break
-        end
-        if (op == M_CALL or op == M_CALLR) and (r < 4 or r == AIP or r == ALR):
-            res = true
-            break
-        end
-        if op == M_JMP or op == M_JCC:
-            lm := a.lbl_mi[g.mc.tgt[j]]
-            if depth >= 6 or lm < 0 or not arm_reg_dead(g, a, lm + 1, r, depth + 1):
+    mut seen := Vector {} as Vector<bool>
+    repeat g.mc.nlabels:
+        seen.Push(false)
+    end
+    mut work := Vector {} as Vector<int>
+    work.Push(from)
+    mut res := true
+    until res and work.Len() > 0:
+        mut j := work.Pop()
+        mut ended := false
+        until j < n:
+            op := g.mc.op[j]
+            if op == M_LABEL:
+                if seen[g.mc.tgt[j]]:
+                    ended = true
+                    break
+                end
+                seen[g.mc.tgt[j]] = true
+                j++
+                continue
+            end
+            if op == M_UD2:
+                ended = true
                 break
             end
-            if op == M_JMP:
-                res = true
+            uses.Clear()
+            defs.Clear()
+            mi_regs(g, j, uses, defs)
+            if arm_mi_has(uses, r):
                 break
             end
+            if op == M_RET or arm_mi_has(defs, r) or
+                ((op == M_CALL or op == M_CALLR) and (r < 4 or r == AIP or r == ALR)):
+                ended = true
+                break
+            end
+            if op == M_JMP or op == M_JCC:
+                lm := a.lbl_mi[g.mc.tgt[j]]
+                if lm < 0:
+                    break
+                end
+                work.Push(lm)
+                if op == M_JMP:
+                    ended = true
+                    break
+                end
+            end
+            j++
         end
-        j++
+        res = ended
     end
     uses.Free()
     defs.Free()
+    seen.Free()
+    work.Free()
     ret res
 end
 
@@ -295,7 +314,7 @@ func arm_mul_acc(g &: Ng, a &: Arm, i: int, rd: int, rn: int, rm: int, sz: int):
         ret false
     end
     if via >= 0:
-        if x != arm_r(g.mc.r0[j - 1]) or y != rd or not arm_reg_dead(g, a, j + 1, rd, 0):
+        if x != arm_r(g.mc.r0[j - 1]) or y != rd or not arm_reg_dead(g, a, j + 1, rd):
             ret false
         end
         arm_mla(a, c == ALU_SUB, x, rn, rm, via)
@@ -305,7 +324,7 @@ func arm_mul_acc(g &: Ng, a &: Arm, i: int, rd: int, rn: int, rm: int, sz: int):
         end
         arm_mla(a, false, rd, rn, rm, y)
     else y == rd:
-        if not arm_reg_dead(g, a, j + 1, rd, 0):
+        if not arm_reg_dead(g, a, j + 1, rd):
             ret false
         end
         arm_mla(a, c == ALU_SUB, x, rn, rm, x)
@@ -511,7 +530,7 @@ func arm_forward(g &: Ng, a &: Arm, i: int): bool:
         j++
     end
     if not bad and not done:
-        done = arm_reg_dead(g, a, j, arm_r(d), 0)
+        done = arm_reg_dead(g, a, j, arm_r(d))
     end
     if done and not bad:
         g.mc.op[i] = M_NOP

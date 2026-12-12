@@ -371261,6 +371261,63 @@ func _poke(addr: i64, v: i64):
 p := addr as i64*
 p[0] = v
 end
+func _self_relocate(sp: i64*):
+mut ap := (sp as i64) + 16 + sp[0] * 8
+until _peek(ap) != 0:
+ap += 8
+end
+ap += 8
+mut phdr := 0 as i64
+mut num := 0 as i64
+until _peek(ap) != 0:
+if _peek(ap) == 3:
+phdr = _peek(ap + 8)
+end
+if _peek(ap) == 5:
+num = _peek(ap + 8)
+end
+ap += 16
+end
+mut own := 0 as i64
+mut dynamic := 0 as i64
+mut i := 0 as i64
+until i < num:
+ph := phdr + i * 56
+kind := _peek(ph) & 0xFFFFFFFF
+if kind == 6:
+own = _peek(ph + 16)
+end
+if kind == 2:
+dynamic = _peek(ph + 16)
+end
+i++
+end
+if dynamic == 0 or own == 0:
+ret
+end
+base := phdr - own
+mut tag := base + dynamic
+mut rela := 0 as i64
+mut size := 0 as i64
+until _peek(tag) != 0:
+if _peek(tag) == 7:
+rela = _peek(tag + 8)
+end
+if _peek(tag) == 8:
+size = _peek(tag + 8)
+end
+tag += 16
+end
+mut at := base + rela
+end_at := at + size
+until at < end_at:
+kind := _peek(at + 8) & 0xFFFFFFFF
+if kind == 8 or kind == 1027:
+_poke(base + _peek(at), base + _peek(at + 16))
+end
+at += 24
+end
+end
 func _scr(): i64:
 ret __salam_tp() + ST_SCRATCH
 end
@@ -371378,6 +371435,7 @@ ret 0
 end
 export:
 func __salam_libc_start(sp: i64*):
+_self_relocate(sp)
 st := _map(ST_SIZE as i64)
 if st == 0:
 _sys(SYS_EXIT_GROUP, 127, 0, 0)
@@ -414579,6 +414637,61 @@ end
 if os.Exists("public/" + _SHELL_FILE): ret "public" end
 ret "dist/public"
 end
+func _pg_functions_dir(): str:
+given := env.Get("SALAM_PUBLIC")
+if given.Len() > 0: ret given end
+args := os.Args()
+if args.Len() > 0:
+exe := args.Get(0)
+mut k := exe.Len() - 1
+until k >= 0 and exe.Substr(k, 1) != "/":
+k--
+end
+if k >= 0:
+beside := exe.Substr(0, k) + "/public"
+if os.Exists(beside + "/index.html"): ret beside end
+end
+end
+if os.Exists("public/index.html"): ret "public" end
+ret "dist/public"
+end
+func _pg_run(render: i64):
+ssr.SetRender(render)
+mut r := router.NewRouter()
+if devreload.InitFromEnv():
+router.Get(r, "/__salam_hmr", devreload.Handler)
+ssr.SetDevProxyFromEnv()
+end
+ssr.Mount(r)
+mut host := env.Get("HOST")
+if host.Len() == 0: host = "127.0.0.1" end
+port_text := env.Get("PORT")
+mut want := 8080
+if port_text.Len() > 0: want = conv.ParseIntOr(port_text, 8080) as int end
+mut s := http.NewServer(want)
+http.SetHost(s, host)
+http.Use(s, r)
+mut workers := 1
+wtext := env.Get("SALAM_SSR_WORKERS")
+if wtext.Len() > 0 and not devreload.Enabled():
+workers = conv.ParseIntOr(wtext, 1) as int
+if workers < 1: workers = 1 end
+if workers > 64: workers = 64 end
+end
+ssr.PrimeSecret()
+port := http.RunBackgroundWorkers(s, workers)
+if port <= 0:
+io.EPrintln("salam server: cannot listen on " + host + ":" + str.FromInt(want as i64))
+os.Exit(2)
+end
+if not http.IsWorker():
+println "listening on http://" + host + ":" + str.FromInt(port as i64)
+io.Flush()
+end
+until true:
+time.Sleep(60000)
+end
+end
 @en "PageInit"
 @fa "آماده سازی صفحه"
 pub func PageInit(dir: str, base: str): bool:
@@ -415128,6 +415241,19 @@ if head_own.Len() > 0: mem.Free(head_own as void*) end
 if styled.Len() > 0: mem.Free(styled as void*) end
 if tagged.Len() > 0: mem.Free(tagged as void*) end
 end
+@en "PageServeFunctions"
+@fa "اجرای سرور پاسخ ها"
+pub func PageServeFunctions(base: str):
+dir := _pg_functions_dir()
+if str.EndsWith(base, "/"):
+_pg_base = base.Substr(0, base.Len() - 1)
+else:
+_pg_base = str.Clone(base)
+end
+ssr.SetStaticDir(dir)
+ssr.SetSpaShell(true)
+_pg_run(0 as i64)
+end
 @en "PageServe"
 @fa "اجرای سرور صفحه"
 pub func PageServe(render: i64, base: str):
@@ -415138,41 +415264,7 @@ io.EPrintln(
 )
 os.Exit(2)
 end
-ssr.SetRender(render)
-mut r := router.NewRouter()
-if devreload.InitFromEnv():
-router.Get(r, "/__salam_hmr", devreload.Handler)
-ssr.SetDevProxyFromEnv()
-end
-ssr.Mount(r)
-mut host := env.Get("HOST")
-if host.Len() == 0: host = "127.0.0.1" end
-port_text := env.Get("PORT")
-mut want := 8080
-if port_text.Len() > 0: want = conv.ParseIntOr(port_text, 8080) as int end
-mut s := http.NewServer(want)
-http.SetHost(s, host)
-http.Use(s, r)
-mut workers := 1
-wtext := env.Get("SALAM_SSR_WORKERS")
-if wtext.Len() > 0 and not devreload.Enabled():
-workers = conv.ParseIntOr(wtext, 1) as int
-if workers < 1: workers = 1 end
-if workers > 64: workers = 64 end
-end
-ssr.PrimeSecret()
-port := http.RunBackgroundWorkers(s, workers)
-if port <= 0:
-io.EPrintln("salam server: cannot listen on " + host + ":" + str.FromInt(want as i64))
-os.Exit(2)
-end
-if not http.IsWorker():
-println "listening on http://" + host + ":" + str.FromInt(port as i64)
-io.Flush()
-end
-until true:
-time.Sleep(60000)
-end
+_pg_run(render)
 end
 @en "net/internal/ssrweb"
 @fa "وب‌رندرسرور"
@@ -415193,6 +415285,9 @@ func salam_js_invoke(fn: i64, ...): i64
 func salam_js_typeof(x: i64): str
 end
 mut _token := ""
+mut _note_names := Vector {} as Vector<str>
+mut _note_args := Vector {} as Vector<str>
+mut _note_values := Vector {} as Vector<str>
 mut _failed := false
 mut _error := ""
 func _tell(name: str):
@@ -415343,6 +415438,30 @@ end
 x = _send("POST", url, "{\"args\":" + args + "}", true, _token)
 end
 ret _answer(salam_js_get_str(x, "responseText"))
+end
+@en "NotePut"
+@fa "ثبت پاسخ"
+pub func NotePut(name: str, args: str, value: str):
+_note_names.Push(str.Clone(name))
+_note_args.Push(str.Clone(args))
+_note_values.Push(str.Clone(value))
+end
+@en "NoteTake"
+@fa "برداشتن پاسخ ها"
+pub func NoteTake(): str:
+mut out := ""
+mut i := 0
+until i < _note_names.Len():
+if i > 0:
+out += "\u0002"
+end
+out += _note_names.Get(i) + "\u0001" + _note_args.Get(i) + "\u0001" + _note_values.Get(i)
+i++
+end
+_note_names.Clear()
+_note_args.Clear()
+_note_values.Clear()
+ret out
 end
 @en "Failed"
 @fa "ناموفق"
@@ -428603,6 +428722,7 @@ mut _ttl := _DEFAULT_TTL
 mut _static_dir := ""
 mut _render_fn := 0 as i64
 mut _static_index := true
+mut _spa_shell := false
 mut _gzip_on := true
 mut _gzip_min := _GZIP_MIN
 mut _gz_mu := sync.NewMutex()
@@ -429155,6 +429275,16 @@ http.SetStatus(c, 206)
 http.SetHeader(c, "Content-Range", http.Own(c, _content_range(start, last, size)))
 ret true
 end
+func _has_ext(path: str): bool:
+mut k := path.Len() - 1
+until k >= 0 and path.Substr(k, 1) != "/":
+if path.Substr(k, 1) == ".":
+ret true
+end
+k--
+end
+ret false
+end
 func _serve_static(c: i64): bool:
 if _static_dir.Len() == 0: ret false end
 path := http.Path(c)
@@ -429190,6 +429320,10 @@ end
 index := filepath.Join(target, "index.html")
 _free(target)
 target = index
+end
+if _spa_shell and _static_index and (not os.Exists(target) or os.IsDir(target)) and not _has_ext(path):
+_free(target)
+target = filepath.Join(_static_dir, "index.html")
 end
 if not os.Exists(target) or os.IsDir(target) or not _within(_static_dir, target):
 _free(target)
@@ -429432,6 +429566,11 @@ _static_dir = str.Clone(dir)
 shell := filepath.Join(dir, ".shell.html")
 _static_index = not os.Exists(shell)
 _free(shell)
+end
+@en "SetSpaShell"
+@fa "تنظیم پوسته تک صفحه ای"
+pub func SetSpaShell(enabled: bool):
+_spa_shell = enabled
 end
 @en "SetRender"
 @fa "تنظیم رندر"

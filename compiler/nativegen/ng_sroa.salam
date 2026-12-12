@@ -72,59 +72,58 @@ func leaf_range_ok(g &: Ng, s &: Sroa, off: int, t: int): bool:
     ret ok
 end
 
-func sroa_collect(g &: Ng, v: int, off: int, s &: Sroa): bool:
-    each b in g.b_rpo:
-        mut i := g.b_first[b]
-        until i >= 0:
-            op := g.i_op[i]
-            if op == OP_LOAD and g.i_a[i] == v:
-                t := g.i_ty[i]
-                if (g.i_f[i] & (IF_VOLATILE | IF_ATOMIC)) != 0:
-                    ret false
-                end
-                if is_agg(g, t):
-                    if not leaf_range_ok(g, s, off, t):
-                        ret false
-                    end
-                else leaf_at(s, off, t) < 0:
-                    ret false
-                end
-                s.uses.Push(i)
-                s.uoff.Push(off)
-            else op == OP_STORE and (g.i_a[i] == v or g.i_b[i] == v):
-                if g.i_a[i] == v:
-                    ret false
-                end
-                if (g.i_f[i] & (IF_VOLATILE | IF_ATOMIC)) != 0:
-                    ret false
-                end
-                t2 := g.v_ty[g.i_a[i]]
-                if is_agg(g, t2):
-                    if not leaf_range_ok(g, s, off, t2):
-                        ret false
-                    end
-                else leaf_at(s, off, t2) < 0:
-                    ret false
-                end
-                s.uses.Push(i)
-                s.uoff.Push(off)
-            else op == OP_ADDR and g.i_a[i] == v:
-                if g.i_b[i] >= 0 or g.i_res[i] < 0:
-                    ret false
-                end
-                if not sroa_collect(g, g.i_res[i], off + (g.i_d[i] as int), s):
-                    ret false
-                end
-            else op != OP_ALLOCA and uses_val(g, i, v):
+func sroa_collect(g &: Ng, v: int, off: int, s &: Sroa, ix &: UseIdx): bool:
+    mut e := v < ix.uh.Len() ? ix.uh[v] : -1
+    until e >= 0:
+        i := ix.ui[e]
+        e = ix.un[e]
+        op := g.i_op[i]
+        if op == OP_LOAD and g.i_a[i] == v:
+            t := g.i_ty[i]
+            if (g.i_f[i] & (IF_VOLATILE | IF_ATOMIC)) != 0:
                 ret false
             end
-            i = g.i_next[i]
+            if is_agg(g, t):
+                if not leaf_range_ok(g, s, off, t):
+                    ret false
+                end
+            else leaf_at(s, off, t) < 0:
+                ret false
+            end
+            s.uses.Push(i)
+            s.uoff.Push(off)
+        else op == OP_STORE and (g.i_a[i] == v or g.i_b[i] == v):
+            if g.i_a[i] == v:
+                ret false
+            end
+            if (g.i_f[i] & (IF_VOLATILE | IF_ATOMIC)) != 0:
+                ret false
+            end
+            t2 := g.v_ty[g.i_a[i]]
+            if is_agg(g, t2):
+                if not leaf_range_ok(g, s, off, t2):
+                    ret false
+                end
+            else leaf_at(s, off, t2) < 0:
+                ret false
+            end
+            s.uses.Push(i)
+            s.uoff.Push(off)
+        else op == OP_ADDR and g.i_a[i] == v:
+            if g.i_b[i] >= 0 or g.i_res[i] < 0:
+                ret false
+            end
+            if not sroa_collect(g, g.i_res[i], off + (g.i_d[i] as int), s, ix):
+                ret false
+            end
+        else op != OP_ALLOCA and uses_val(g, i, v):
+            ret false
         end
     end
     ret true
 end
 
-func sroa_one(g &: Ng, ai: int, entry_at: int):
+func sroa_one(g &: Ng, ai: int, entry_at: int, ix &: UseIdx):
     v := g.i_res[ai]
     t := g.i_x[ai]
     if v < 0 or g.i_d[ai] > (1 as i64):
@@ -136,7 +135,7 @@ func sroa_one(g &: Ng, ai: int, entry_at: int):
         s.ltyp.Free()
         ret
     end
-    if not sroa_collect(g, v, 0, s):
+    if not sroa_collect(g, v, 0, s, ix):
         s.lo.Free()
         s.ltyp.Free()
         s.uses.Free()
@@ -265,11 +264,16 @@ func sroa(g &: Ng): bool:
     entry_at := g.b_first[0]
     repl_grow(g)
     n0 := g.i_op.Len()
+    mut ix := UseIdx {}
+    use_index(g, ix)
     each c in cands:
         if g.i_blk[c] >= 0:
-            sroa_one(g, c, entry_at)
+            sroa_one(g, c, entry_at, ix)
         end
     end
+    ix.uh.Free()
+    ix.ui.Free()
+    ix.un.Free()
     changed := g.i_op.Len() != n0
     cands.Free()
     if changed:

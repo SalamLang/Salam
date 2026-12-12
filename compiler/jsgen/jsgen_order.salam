@@ -1,0 +1,305 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package jsgen
+
+import str
+
+include tok "../token.salam"
+include at "../ast.salam"
+include sm "../semantic/semantic.salam"
+
+func jsg_note_rebound(g &: Jg, a &: at.Ast, id: int):
+    if id == 0:
+        ret
+    end
+    n := at.Get(a, id)
+    mut target := 0
+    if n.kind == at.AST_ASSIGN and n.op == tok.TK_ASSIGN:
+        target = n.a
+    else n.ref_arg or n.ref_arg_ptr:
+        target = id
+    end
+    if target != 0:
+        t := at.Get(a, target)
+        if (t.kind == at.AST_IDENTIFIER or t.kind == at.AST_MEMBER) and str.Len(t.name) > 0:
+            g.rebound.Put(t.name, true)
+        end
+    end
+    jsg_note_rebound(g, a, n.a)
+    jsg_note_rebound(g, a, n.b)
+    jsg_note_rebound(g, a, n.c)
+    jsg_note_rebound(g, a, n.d)
+    repeat n.list.Len() in i:
+        jsg_note_rebound(g, a, n.list.Get(i))
+    end
+end
+
+func jsg_rooted_at(a &: at.Ast, id: int, name: str): bool:
+    mut cur := id
+    until cur != 0:
+        n := at.Get(a, cur)
+        if n.kind == at.AST_IDENTIFIER:
+            ret str.Equals(n.name, name)
+        end
+        if n.kind != at.AST_MEMBER and n.kind != at.AST_INDEX:
+            ret false
+        end
+        cur = n.a
+    end
+    ret false
+end
+
+func jsg_user_call(g &: Jg, s &: sm.Sema, a &: at.Ast, call: int): bool:
+    callee := at.Get(a, call).a
+    if callee == 0:
+        ret true
+    end
+    c := at.Get(a, callee)
+    if c.kind == at.AST_IDENTIFIER:
+        ret local_known(g, c.name) or not str.Equals(c.name, "len")
+    end
+    if c.kind != at.AST_MEMBER or c.a == 0:
+        ret true
+    end
+    ts := at.Get(a, c.a).type_str
+    ret not (str.Equals(ts, "str") or has_bracket(ts) or cg_is_vector_ts(s, ts) or
+        cg_is_hashmap_ts(s, ts))
+end
+
+func jsg_disturbs(
+    g &: Jg, s &: sm.Sema, a &: at.Ast, e: int, root: str, any_call: bool, method: bool
+): bool:
+    if e == 0 or (g.expr_ovr.Size() > 0 and g.expr_ovr.Has(e)):
+        ret false
+    end
+    n := at.Get(a, e)
+    if n.kind == at.AST_LAMBDA:
+        ret false
+    end
+    if (n.ref_arg or n.ref_arg_ptr) and jsg_rooted_at(a, e, root):
+        ret true
+    end
+    if n.kind == at.AST_ASSIGN and jsg_rooted_at(a, n.a, root):
+        ret true
+    end
+    if n.kind == at.AST_CALL and (any_call or method) and jsg_user_call(g, s, a, e):
+        if any_call:
+            ret true
+        end
+        callee := at.Get(a, n.a)
+        if callee.kind == at.AST_MEMBER and jsg_rooted_at(a, callee.a, root):
+            ret true
+        end
+    end
+    if jsg_disturbs(g, s, a, n.a, root, any_call, method) or
+        jsg_disturbs(g, s, a, n.b, root, any_call, method) or
+        jsg_disturbs(g, s, a, n.c, root, any_call, method) or
+        jsg_disturbs(g, s, a, n.d, root, any_call, method):
+        ret true
+    end
+    repeat n.list.Len() in i:
+        if jsg_disturbs(g, s, a, n.list.Get(i), root, any_call, method):
+            ret true
+        end
+    end
+    ret false
+end
+
+func jsg_may_rebind(g &: Jg, s &: sm.Sema, a &: at.Ast, base: int, e: int): bool:
+    if base == 0 or e == 0:
+        ret false
+    end
+    mut cur := base
+    mut deep := false
+    mut moving_field := false
+    until true:
+        n := at.Get(a, cur)
+        if n.kind == at.AST_IDENTIFIER or n.kind == at.AST_THIS:
+            break
+        end
+        if n.a == 0:
+            ret false
+        end
+        if n.kind == at.AST_MEMBER:
+            if g.rebound.Has(n.name):
+                moving_field = true
+            end
+        else n.kind != at.AST_INDEX or not jsg_is_fixed_array_ts(at.Get(a, n.a).type_str):
+            ret false
+        end
+        deep = true
+        cur = n.a
+    end
+    root := at.Get(a, cur)
+    if root.unwrap_subj:
+        ret false
+    end
+    if root.kind == at.AST_THIS:
+        ret moving_field and jsg_disturbs(g, s, a, e, "", true, false)
+    end
+    if local_known(g, root.name):
+        ret jsg_disturbs(g, s, a, e, root.name, false, deep and moving_field)
+    end
+    ret (moving_field or str.Len(root.type_str) == 0 or g.rebound.Has(root.name)) and
+        jsg_disturbs(g, s, a, e, root.name, true, false)
+end
+
+func jsg_is_container_ts(s &: sm.Sema, ts: str): bool:
+    ret not str.EndsWith(ts, "*") and (cg_is_vector_ts(s, ts) or cg_is_slice_ts(ts) or
+        jsg_is_fixed_array_ts(ts))
+end
+
+func jsg_late_index(g &: Jg, s &: sm.Sema, a &: at.Ast, id: int): bool:
+    if id == 0:
+        ret false
+    end
+    n := at.Get(a, id)
+    ret n.kind == at.AST_INDEX and not n.synthetic and n.a != 0 and
+        jsg_is_container_ts(s, at.Get(a, n.a).type_str) and jsg_may_rebind(g, s, a, n.a, n.b)
+end
+
+func jsg_after_index(g &: Jg, s &: sm.Sema, a &: at.Ast, id: int, index: int, minprec: int): str:
+    name := jsg_fresh(g, "__at")
+    val := jsg_expr_p(g, s, a, index, 0)
+    g.expr_ovr.Put(index, name)
+    body := jsg_expr_p(g, s, a, id, 0)
+    g.expr_ovr.Remove(index)
+    ret jsg_wrap("((" + name + ") => " + body + ")(" + val + ")", JSP_MEMBER, minprec)
+end
+
+func jsg_late_call(
+    g &: Jg, s &: sm.Sema, a &: at.Ast, call: int, callee: int, obj: int, objts: str
+): str:
+    if not (cg_is_vector_ts(s, objts) or cg_is_hashmap_ts(s, objts) or
+        jsg_is_value_struct_ts(s, objts)):
+        ret ""
+    end
+    cv := at.Get(a, call)
+    mut late := false
+    repeat cv.list.Len() in i:
+        arg := cv.list.Get(i)
+        av := at.Get(a, arg)
+        if av.ref_arg or av.ref_arg_ptr:
+            ret ""
+        end
+        if jsg_may_rebind(g, s, a, obj, arg):
+            late = true
+        end
+    end
+    if not late:
+        ret ""
+    end
+    mut names := ""
+    mut vals := ""
+    mut held := Vector {} as Vector<int>
+    defer held.Free()
+    repeat cv.list.Len() in k:
+        arg2 := cv.list.Get(k)
+        if at.KindOf(a, arg2) == at.AST_LITERAL:
+            continue
+        end
+        name := jsg_fresh(g, "__at")
+        sep := held.Len() > 0 ? ", " : ""
+        vals = vals + sep + jsg_expr_p(g, s, a, arg2, 0)
+        names = names + sep + name
+        g.expr_ovr.Put(arg2, name)
+        held.Push(arg2)
+    end
+    body := jsg_call_member(g, s, a, call, callee)
+    each bound in held:
+        g.expr_ovr.Remove(bound)
+    end
+    ret "((" + names + ") => " + body + ")(" + vals + ")"
+end
+
+func jsg_late_store(g &: Jg, s &: sm.Sema, a &: at.Ast, id: int, target: int): bool:
+    if target == 0 or (g.expr_ovr.Size() > 0 and g.expr_ovr.Has(target)):
+        ret false
+    end
+    n := at.Get(a, id)
+    t := at.Get(a, target)
+    if t.synthetic or t.a == 0:
+        ret false
+    end
+    bts := at.Get(a, t.a).type_str
+    rhs := n.kind == at.AST_ASSIGN ? n.b : 0
+    mut index := 0
+    mut setfn := ""
+    if t.kind == at.AST_INDEX:
+        if not jsg_is_container_ts(s, bts):
+            if jsg_ptr_struct(s, bts) != 0 or str.Equals(bts, "str"):
+                ret false
+            end
+            setfn = jsg_index_set_fn(g, s, bts, t.ovl_set_decl)
+            if str.Len(setfn) == 0:
+                ret false
+            end
+        end
+        index = t.b
+    else t.kind != at.AST_MEMBER or str.EndsWith(bts, "*"):
+        ret false
+    end
+    if not (jsg_may_rebind(g, s, a, t.a, index) or jsg_may_rebind(g, s, a, t.a, rhs)):
+        ret false
+    end
+    cg_line(g, "{")
+    g.indent++
+    hold_index := index != 0 and at.KindOf(a, index) != at.AST_LITERAL
+    if hold_index:
+        iv := jsg_fresh(g, "__at")
+        cg_line(g, "const " + iv + " = " + jsg_expr(g, s, a, index) + ";")
+        g.expr_ovr.Put(index, iv)
+    end
+    if rhs == 0:
+        jsg_stmt(g, s, a, id)
+    else n.op == tok.TK_ASSIGN:
+        val := jsg_fresh(g, "__val")
+        cg_line(g, "const " + val + " = " + jsg_expr(g, s, a, rhs) + ";")
+        g.expr_ovr.Put(rhs, val)
+        jsg_stmt(g, s, a, id)
+        g.expr_ovr.Remove(rhs)
+    else:
+        old := jsg_fresh(g, "__old")
+        cg_line(g, "let " + old + " = " + jsg_expr(g, s, a, target) + ";")
+        g.expr_ovr.Put(target, old)
+        jsg_stmt(g, s, a, id)
+        g.expr_ovr.Remove(target)
+        if str.Len(setfn) > 0:
+            cg_line(
+                g,
+                setfn + "(" + jsg_expr(g, s, a, t.a) + ", " + jsg_expr(g, s, a, index) + ", " +
+                    old + ");"
+            )
+        else t.kind == at.AST_INDEX and cg_is_vector_ts(s, bts):
+            cg_line(
+                g,
+                jsg_vec_index(
+                    g,
+                    jsg_expr_p(g, s, a, t.a, JSP_MEMBER),
+                    jsg_num(g, s, a, index, 0),
+                    true,
+                    false
+                ) + " = " + old + ";"
+            )
+        else:
+            cg_line(g, jsg_expr(g, s, a, target) + " = " + old + ";")
+        end
+    end
+    if hold_index:
+        g.expr_ovr.Remove(index)
+    end
+    g.indent--
+    cg_line(g, "}")
+    ret true
+end

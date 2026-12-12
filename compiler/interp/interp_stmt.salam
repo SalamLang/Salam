@@ -371,31 +371,92 @@ func interp_assign_to(ip &: Interp, a &: at.Ast, env: int, target: int, v: Value
     interp_loc_set(ip, a, loc, v)
 end
 
-func interp_assign_held(
-    ip &: Interp,
-    a &: at.Ast,
-    env: int,
-    target: int,
-    v: Value,
-    keys: Vector<int>,
-    vals: Vector<Value>
-):
+func interp_resolve_held(
+    ip &: Interp, a &: at.Ast, env: int, target: int, keys: Vector<int>, vals: Vector<Value>
+): Loc:
     mark := ip.held_val.Len()
     repeat vals.Len() in i:
         ip.held_node.Push(keys.Get(keys.Len() - 1 - i))
         ip.held_env.Push(env)
         ip.held_val.Push(vals.Get(i))
     end
-    mut loc := interp_resolve_loc(ip, a, env, target)
-    until ip.held_val.Len() > mark:
-        _v := ip.held_val.Pop()
-        _n := ip.held_node.Pop()
-        _e := ip.held_env.Pop()
+    loc := interp_resolve_loc(ip, a, env, target)
+    release_held(ip, mark)
+    ret loc
+end
+
+func interp_hold_keys(
+    ip &: Interp, a &: at.Ast, env: int, keys: Vector<int>, vals &: Vector<Value>, flow &: int
+): bool:
+    mut i := keys.Len()
+    until i > 0:
+        i--
+        kv := eval(ip, a, env, keys.Get(i))
+        if ip.failed or take_pending_flow(ip, flow):
+            ret false
+        end
+        vals.Push(val_copy_deep(ip, kv))
     end
+    ret true
+end
+
+func interp_assign_compound(ip &: Interp, a &: at.Ast, env: int, n: int): int:
+    node := at.At(a, n)
+    base := compound_base(node.op)
+    mut flow := FLOW_NORMAL
+    mut keys := Vector {} as Vector<int>
+    defer keys.Free()
+    mut vals := Vector {} as Vector<Value>
+    defer vals.Free()
+    tk := at.KindOf(a, node.a)
+    stable := (tk == at.AST_INDEX or tk == at.AST_MEMBER) and stable_target(a, node.a)
+    if stable and assign_holds_keys(a, node.a, node.b, keys) and not interp_hold_keys(
+        ip, a, env, keys, vals, flow
+    ):
+        ret flow
+    end
+    mut loc := interp_resolve_held(ip, a, env, node.a, keys, vals)
     if ip.failed:
-        ret
+        ret FLOW_NORMAL
     end
-    interp_loc_set(ip, a, loc, v)
+    cur := interp_loc_get(ip, a, loc)
+    if ip.failed:
+        ret FLOW_NORMAL
+    end
+    r := eval(ip, a, env, node.b)
+    if ip.failed or take_pending_flow(ip, flow):
+        ret flow
+    end
+    if stable and vc_effect(a, node.b):
+        loc = interp_resolve_held(ip, a, env, node.a, keys, vals)
+        if ip.failed:
+            ret FLOW_NORMAL
+        end
+    end
+    mut found := false
+    sr := try_struct_op(ip, a, base, cur, r, true, node.ovl_decl, found)
+    rhs2 := found ? sr : arith(ip, a, n, base, cur, r)
+    if ip.failed:
+        ret FLOW_NORMAL
+    end
+    interp_loc_set(ip, a, loc, rhs2)
+    ret FLOW_NORMAL
+end
+
+func stable_target(a &: at.Ast, target: int): bool:
+    mut cur := target
+    until at.KindOf(a, cur) == at.AST_INDEX or at.KindOf(a, cur) == at.AST_MEMBER:
+        cur = at.At(a, cur).a
+        nd := at.At(a, cur)
+        if nd.kind == at.AST_INDEX and nd.user_index:
+            ret false
+        end
+        if nd.kind != at.AST_THIS and str.EndsWith(nd.type_str, "*"):
+            ret false
+        end
+    end
+    k := at.KindOf(a, cur)
+    ret k == at.AST_IDENTIFIER or k == at.AST_THIS
 end
 
 func interp_assign_plain(ip &: Interp, a &: at.Ast, env: int, n: int): int:
@@ -406,23 +467,19 @@ func interp_assign_plain(ip &: Interp, a &: at.Ast, env: int, n: int): int:
     mut vals := Vector {} as Vector<Value>
     defer vals.Free()
     held := assign_holds_keys(a, node.a, node.b, keys)
-    if held:
-        mut i := keys.Len()
-        until i > 0:
-            i--
-            kv := eval(ip, a, env, keys.Get(i))
-            if ip.failed or take_pending_flow(ip, flow):
-                ret flow
-            end
-            vals.Push(val_copy_deep(ip, kv))
-        end
+    if held and not interp_hold_keys(ip, a, env, keys, vals, flow):
+        ret flow
     end
     rhs := eval(ip, a, env, node.b)
     if ip.failed or take_pending_flow(ip, flow):
         ret flow
     end
     if held:
-        interp_assign_held(ip, a, env, node.a, val_copy_deep(ip, rhs), keys, vals)
+        v := val_copy_deep(ip, rhs)
+        mut loc := interp_resolve_held(ip, a, env, node.a, keys, vals)
+        if not ip.failed:
+            interp_loc_set(ip, a, loc, v)
+        end
     else:
         interp_assign_to(ip, a, env, node.a, val_copy_deep(ip, rhs))
     end
@@ -518,31 +575,7 @@ func exec_stmt(
         if node.op == tok.TK_ASSIGN:
             ret interp_assign_plain(ip, a, env, n)
         end
-        base := compound_base(node.op)
-        mut loc := interp_resolve_loc(ip, a, env, node.a)
-        if ip.failed:
-            ret FLOW_NORMAL
-        end
-        cur := interp_loc_get(ip, a, loc)
-        if ip.failed:
-            ret FLOW_NORMAL
-        end
-        r := eval(ip, a, env, node.b)
-        if ip.failed:
-            ret FLOW_NORMAL
-        end
-        mut pf3 := FLOW_NORMAL
-        if take_pending_flow(ip, pf3):
-            ret pf3
-        end
-        mut found := false
-        sr := try_struct_op(ip, a, base, cur, r, true, node.ovl_decl, found)
-        rhs2 := found ? sr : arith(ip, a, n, base, cur, r)
-        if ip.failed:
-            ret FLOW_NORMAL
-        end
-        interp_loc_set(ip, a, loc, rhs2)
-        ret FLOW_NORMAL
+        ret interp_assign_compound(ip, a, env, n)
     end
     if k == at.AST_IF:
         cv := eval(ip, a, env, node.a)

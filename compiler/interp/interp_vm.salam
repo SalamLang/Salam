@@ -337,6 +337,91 @@ func vc_scan_bad(a &: at.Ast, n: int): bool:
     ret false
 end
 
+func vc_effect(a &: at.Ast, n: int): bool:
+    if n == 0:
+        ret false
+    end
+    nd := at.At(a, n)
+    k := nd.kind
+    if k == at.AST_LAMBDA:
+        ret false
+    end
+    if k == at.AST_CALL or k == at.AST_ASSIGN or k == at.AST_INCDEC or k == at.AST_TRY or
+        k == at.AST_TRY_PREFIX or k == at.AST_TRY_BLOCK or k == at.AST_MATCH:
+        ret true
+    end
+    if vc_effect(a, nd.a) or vc_effect(a, nd.b) or vc_effect(a, nd.c) or vc_effect(a, nd.d):
+        ret true
+    end
+    repeat nd.list.Len() in i:
+        if vc_effect(a, nd.list.Get(i)):
+            ret true
+        end
+    end
+    ret false
+end
+
+func assign_holds_keys(a &: at.Ast, target: int, rhs: int, keys &: Vector<int>): bool:
+    mut cur := target
+    mut effect := false
+    until true:
+        nd := at.At(a, cur)
+        if nd.kind == at.AST_INDEX:
+            keys.Push(nd.b)
+            if vc_effect(a, nd.b):
+                effect = true
+            end
+        else nd.kind != at.AST_MEMBER:
+            break
+        end
+        cur = nd.a
+    end
+    k := at.KindOf(a, cur)
+    ret keys.Len() > 0 and (k == at.AST_IDENTIFIER or k == at.AST_THIS) and
+        (effect or vc_effect(a, rhs))
+end
+
+func vc_assign_held(c &: VmC, ip &: Interp, a &: at.Ast, n: int, keys &: Vector<int>):
+    node := at.At(a, n)
+    mut chain := Vector {} as Vector<int>
+    defer chain.Free()
+    mut cur := node.a
+    until at.KindOf(a, cur) == at.AST_INDEX and not at.At(a, cur).synthetic:
+        chain.Push(cur)
+        cur = at.At(a, cur).a
+    end
+    if chain.Len() != keys.Len():
+        vc_escape_stmt(c, n)
+        ret
+    end
+    mut regs := Vector {} as Vector<int>
+    defer regs.Free()
+    mut i := keys.Len()
+    until i > 0:
+        i--
+        r := vc_expr(c, ip, a, keys.Get(i))
+        until r >= c.top:
+            _k := vc_tmp(c)
+        end
+        t := vc_tmp(c)
+        _mk := vc_emit(c, VOP_MOV, t, r, 0, 0, 0)
+        regs.Push(t)
+    end
+    rv := vc_expr(c, ip, a, node.b)
+    v := vc_tmp(c)
+    _cp := vc_emit(c, VOP_COPY, v, rv, 0, 0, 0)
+    mut b := vc_expr(c, ip, a, cur)
+    mut j := chain.Len() - 1
+    until j > 0:
+        inner := chain.Get(j)
+        d := vc_tmp(c)
+        _ix := vc_emit(c, VOP_IDX, d, b, regs.Get(keys.Len() - 1 - j), inner, vc_ity(a, inner))
+        b = d
+        j--
+    end
+    _st := vc_emit(c, VOP_STIDX, b, regs.Get(keys.Len() - 1), v, node.a, 0)
+end
+
 func vc_escape_expr(c &: VmC, n: int): int:
     c.escapes.Push(n)
     d := vc_tmp(c)
@@ -448,7 +533,9 @@ func vc_call_args(c &: VmC, ip &: Interp, a &: at.Ast, call: int, ci &: VmCall):
         arg := at.Child(a, call, i)
         save := c.top
         r := vc_expr(c, ip, a, arg)
-        if r != base + i:
+        if ref_temporary(a, arg):
+            _cp := vc_emit(c, VOP_COPY, base + i, r, 0, 0, 0)
+        else r != base + i:
             _m := vc_emit(c, VOP_MOV, base + i, r, 0, 0, 0)
         end
         c.top = save
@@ -561,12 +648,20 @@ func vc_call(c &: VmC, ip &: Interp, a &: at.Ast, n: int): int:
             if not vc_args_plain(c, a, n, 0):
                 ret vc_escape_expr(c, n)
             end
+            mut fr := lr
+            repeat na in i:
+                if vc_effect(a, at.Child(a, n, i)):
+                    fr = vc_tmp(c)
+                    _mf := vc_emit(c, VOP_MOV, fr, lr, 0, 0, 0)
+                    break
+                end
+            end
             mut ci0 := VmCall { call = n, method = nm }
             base0 := vc_call_args(c, ip, a, n, ci0)
             k0 := vc_add_call(c, a, ci0)
             c.top = base0
             d0 := vc_tmp(c)
-            _cv := vc_emit(c, VOP_CALLV, d0, lr, base0, na, k0)
+            _cv := vc_emit(c, VOP_CALLV, d0, fr, base0, na, k0)
             ret d0
         end
         mut gv := val_null()
@@ -762,6 +857,101 @@ func vc_arith(c &: VmC, a &: at.Ast, n: int, op: int, ln: int, rn: int, x: int, 
     _b := vc_emit(c, VOP_BIN, d, x, y, op, n)
 end
 
+func vc_step(c &: VmC, a &: at.Ast, n: int, target: int, reg: int):
+    op := at.At(a, n).op == tok.TK_PLUS_PLUS ? tok.TK_PLUS : tok.TK_MINUS
+    save := c.top
+    one := vc_tmp(c)
+    _k := vc_emit(c, VOP_LOADK, one, vc_kv(c, val_int(1 as i64)), 0, 0, 0)
+    ity := vc_ity(a, target)
+    if ity != ITY_NONE:
+        _i := vc_emit(c, vc_binop_int(op), reg, reg, one, ity, n)
+    else:
+        _b := vc_emit(c, VOP_BIN, reg, reg, one, op, n)
+    end
+    c.top = save
+end
+
+func vc_keep_old(c &: VmC, d: int, reg: int, prefix: bool):
+    if d >= 0 and not prefix:
+        _m := vc_emit(c, VOP_MOV, d, reg, 0, 0, 0)
+    end
+end
+
+func vc_keep_new(c &: VmC, d: int, reg: int, prefix: bool):
+    if d >= 0 and prefix:
+        _m := vc_emit(c, VOP_MOV, d, reg, 0, 0, 0)
+    end
+end
+
+func vc_incdec(c &: VmC, ip &: Interp, a &: at.Ast, n: int, used: bool): int:
+    node := at.At(a, n)
+    target := node.a
+    tn := at.At(a, target)
+    d := used ? vc_tmp(c) : -1
+    save := c.top
+    if tn.kind == at.AST_IDENTIFIER and not tn.unwrap_subj:
+        lr := vc_lookup(c, tn.name)
+        if lr >= 0:
+            vc_keep_old(c, d, lr, node.is_prefix)
+            vc_step(c, a, n, target, lr)
+            vc_keep_new(c, d, lr, node.is_prefix)
+            c.top = save
+            ret d
+        end
+        mut gv := val_null()
+        if not c.f.has_this and vc_global_value(ip, c, tn.name, gv):
+            gk := vc_ks(c, tn.name)
+            cur := vc_tmp(c)
+            _gg := vc_emit(c, VOP_GETG, cur, gk, target, vc_ity(a, target), 0)
+            vc_keep_old(c, d, cur, node.is_prefix)
+            vc_step(c, a, n, target, cur)
+            _sg := vc_emit(c, VOP_SETG, cur, gk, target, 0, 0)
+            vc_keep_new(c, d, cur, node.is_prefix)
+            c.top = save
+            ret d
+        end
+    end
+    if tn.kind == at.AST_MEMBER and at.KindOf(a, member_chain_root(a, target)) != at.AST_INDEX:
+        onod := at.At(a, tn.a)
+        if onod.kind != at.AST_IDENTIFIER or vc_lookup(c, onod.name) >= 0:
+            ob := vc_expr(c, ip, a, tn.a)
+            obr := vc_tmp(c)
+            _mo := vc_emit(c, VOP_MOV, obr, ob, 0, 0, 0)
+            cur2 := vc_tmp(c)
+            _fd := vc_emit(c, VOP_FIELD, cur2, obr, vc_ks(c, tn.name), target, 0)
+            vc_keep_old(c, d, cur2, node.is_prefix)
+            vc_step(c, a, n, target, cur2)
+            _sf := vc_emit(c, VOP_SETFIELD, obr, vc_ks(c, tn.name), cur2, target, 0)
+            vc_keep_new(c, d, cur2, node.is_prefix)
+            c.top = save
+            ret d
+        end
+    end
+    if tn.kind == at.AST_INDEX:
+        b := vc_expr(c, ip, a, tn.a)
+        br := vc_tmp(c)
+        _mb := vc_emit(c, VOP_MOV, br, b, 0, 0, 0)
+        ix := vc_expr(c, ip, a, tn.b)
+        ixr := vc_tmp(c)
+        _mi := vc_emit(c, VOP_MOV, ixr, ix, 0, 0, 0)
+        cur3 := vc_tmp(c)
+        _il := vc_emit(c, VOP_IDXLOC, cur3, br, ixr, target, 0)
+        vc_keep_old(c, d, cur3, node.is_prefix)
+        vc_step(c, a, n, target, cur3)
+        _st := vc_emit(c, VOP_STIDX, br, ixr, cur3, target, 1)
+        vc_keep_new(c, d, cur3, node.is_prefix)
+        c.top = save
+        ret d
+    end
+    if used:
+        c.top = d
+        ret vc_escape_expr(c, n)
+    end
+    _e := vc_escape_expr(c, n)
+    c.top = save
+    ret d
+end
+
 func vc_expr(c &: VmC, ip &: Interp, a &: at.Ast, n: int): int:
     if not c.ok or n == 0:
         ret vc_tmp(c)
@@ -815,12 +1005,20 @@ func vc_expr(c &: VmC, ip &: Interp, a &: at.Ast, n: int): int:
             ret d2
         end
         save2 := c.top
-        x2 := vc_expr(c, ip, a, node.a)
+        mut x2 := vc_expr(c, ip, a, node.a)
+        if x2 < save2 and vc_effect(a, node.b):
+            t2 := vc_tmp(c)
+            _m2 := vc_emit(c, VOP_MOV, t2, x2, 0, 0, 0)
+            x2 = t2
+        end
         y2 := vc_expr(c, ip, a, node.b)
         c.top = save2
         d3 := vc_tmp(c)
         vc_arith(c, a, n, op, node.a, node.b, x2, y2, d3)
         ret d3
+    end
+    if k == at.AST_INCDEC:
+        ret vc_incdec(c, ip, a, n, true)
     end
     if k == at.AST_UNARY:
         save3 := c.top
@@ -1038,13 +1236,18 @@ func vc_assign(c &: VmC, ip &: Interp, a &: at.Ast, n: int):
             ret
         end
         base := compound_base(node.op)
+        mut lv := lr
+        if vc_effect(a, node.b):
+            lv = vc_tmp(c)
+            _ml := vc_emit(c, VOP_MOV, lv, lr, 0, 0, 0)
+        end
         r2 := vc_expr(c, ip, a, node.b)
         li := vc_ity(a, target)
         ri := vc_ity(a, node.b)
         iop := vc_binop_int(base)
         if li != ITY_NONE and ri != ITY_NONE and iop != 0:
             rt := (base == tok.TK_SHL or base == tok.TK_SHR) ? li : int_ty_common(li, ri)
-            _i := vc_emit(c, iop, lr, lr, r2, rt, n)
+            _i := vc_emit(c, iop, lr, lv, r2, rt, n)
             if rt != li:
                 _co := vc_emit(c, VOP_COERCE, lr, li, 0, 0, 0)
             end
@@ -1053,11 +1256,11 @@ func vc_assign(c &: VmC, ip &: Interp, a &: at.Ast, n: int):
         end
         fop := vc_binop_flt(base)
         if vc_isf(a, target) and (vc_isf(a, node.b) or ri != ITY_NONE) and fop != 0:
-            _f := vc_emit(c, fop, lr, lr, r2, node_is_f32(a, n) ? 1 : 0, 0)
+            _f := vc_emit(c, fop, lr, lv, r2, node_is_f32(a, n) ? 1 : 0, 0)
             c.top = save
             ret
         end
-        _cb := vc_emit(c, VOP_CBIN, lr, lr, r2, base, n)
+        _cb := vc_emit(c, VOP_CBIN, lr, lv, r2, base, n)
         if li != ITY_NONE:
             _co2 := vc_emit(c, VOP_COERCE, lr, li, 0, 0, 0)
         end
@@ -1092,6 +1295,13 @@ func vc_assign(c &: VmC, ip &: Interp, a &: at.Ast, n: int):
     end
     if tn.kind == at.AST_INDEX:
         if node.op == tok.TK_ASSIGN:
+            mut keys := Vector {} as Vector<int>
+            defer keys.Free()
+            if assign_holds_keys(a, target, node.b, keys):
+                vc_assign_held(c, ip, a, n, keys)
+                c.top = save
+                ret
+            end
             r5 := vc_expr(c, ip, a, node.b)
             v2 := vc_tmp(c)
             _cp2 := vc_emit(c, VOP_COPY, v2, r5, 0, 0, 0)
@@ -1247,9 +1457,14 @@ func vc_switch(c &: VmC, ip &: Interp, a &: at.Ast, n: int):
                 item := at.Child(a, cs, j)
                 itn := at.At(a, item)
                 s2 := c.top
-                lo := vc_expr(c, ip, a, itn.a)
+                mut lo := vc_expr(c, ip, a, itn.a)
                 mut hi := 0
                 if itn.op == tok.TK_KW_TO:
+                    if lo < s2 and vc_effect(a, itn.c):
+                        low := vc_tmp(c)
+                        _ml := vc_emit(c, VOP_MOV, low, lo, 0, 0, 0)
+                        lo = low
+                    end
                     hi = vc_expr(c, ip, a, itn.c)
                 end
                 _cm := vc_emit(c, VOP_CASE, flag, sreg, lo, itn.op, hi)
@@ -1367,7 +1582,11 @@ func vc_stmt(c &: VmC, ip &: Interp, a &: at.Ast, n: int):
     end
     if k == at.AST_EXPR_STMT:
         save2 := c.top
-        _e := vc_expr(c, ip, a, node.a)
+        if at.KindOf(a, node.a) == at.AST_INCDEC:
+            _s := vc_incdec(c, ip, a, node.a, false)
+        else:
+            _e := vc_expr(c, ip, a, node.a)
+        end
         c.top = save2
         ret
     end

@@ -165,13 +165,32 @@ func vm_run_defers(ip &: Interp, a &: at.Ast, f: VmFn*, R: Value*, ds &: Vector<
         mut rv := Value {}
         ip.tw_depth++
         _fl := exec_stmt(ip, a, e, fr, node, rv)
-        ip.tw_depth--
         run_defers_from(ip, a, fr, 0)
+        ip.tw_depth--
         fr.defer_stmts.Free()
         fr.defer_envs.Free()
         vm_env_back(ip, f, R, sync, e)
         env_release(ip, mk)
     end
+end
+
+func vm_join_arg(ip &: Interp, a &: at.Ast, env: int, n: int): int:
+    nd := at.At(a, n)
+    if nd.kind != at.AST_CALL or nd.a == 0 or at.ChildCount(a, n) != 1:
+        ret 0
+    end
+    callee := at.At(a, nd.a)
+    if callee.kind != at.AST_IDENTIFIER or not str.Equals(
+        callee.name, "join"
+    ) or find_func(ip, a, "join", 1) != 0:
+        ret 0
+    end
+    mut w := 0
+    if env_find(ip, env, "join", w) >= 0 or find_extern_fn(ip, "join") != 0 or
+        find_extern_decl(ip, "join") != 0:
+        ret 0
+    end
+    ret at.Child(a, n, 0)
 end
 
 func vm_struct_lit(ip &: Interp, a &: at.Ast, n: int, sdef: int, R: Value*, base: int): Value:
@@ -306,7 +325,7 @@ end
 func vm_index(ip &: Interp, a &: at.Ast, n: int, iav: Value, idxv: Value): Value:
     if iav.kind == VAL_STRUCT:
         stv := ip.sts.Get(iav.id)
-        m := struct_method(a, stv.def, "operator_index")
+        m := struct_op_method(a, stv.def, "operator_index", 1, at.At(a, n).ovl_decl)
         if m != 0:
             denv := find_def_env(ip, m)
             mut ia := Vector {} as Vector<Value>
@@ -362,13 +381,15 @@ func vm_index_loc(ip &: Interp, a &: at.Ast, target: int, av: Value, kv: Value):
     loc.target = target
     if av.kind == VAL_STRUCT:
         stv2 := ip.sts.Get(av.id)
-        set_m := struct_method(a, stv2.def, "operator_index_set")
+        set_m := struct_op_method(
+            a, stv2.def, "operator_index_set", 2, at.At(a, target).ovl_set_decl
+        )
         if set_m != 0:
             loc.kind = ILOC_OPIDX
             loc.obj = av
             loc.key = kv
             loc.set_m = set_m
-            loc.get_m = struct_method(a, stv2.def, "operator_index")
+            loc.get_m = struct_op_method(a, stv2.def, "operator_index", 1, at.At(a, target).ovl_decl)
             ret loc
         end
         rt_error(ip, a, target, i18.Tr("value is not index-assignable"))
@@ -632,9 +653,17 @@ func vm_regs_get(f: VmFn*): Value*:
     ret mem.MustAllocateZeroed(((f.nreg + 1) as u64) * size(Value)) as Value*
 end
 
-func vm_frame_pop(ip &: Interp):
-    _fa := ip.vm_frames.Pop()
-    _fb := ip.vm_frames.Pop()
+func vm_frame_pop(ip &: Interp, regs: i64):
+    mut slot := ip.vm_frames.Len() - 2
+    until slot > 0 and ip.vm_frames.Get(slot) != regs:
+        slot -= 2
+    end
+    count := ip.vm_frames.Pop()
+    top := ip.vm_frames.Pop()
+    if slot < ip.vm_frames.Len():
+        ip.vm_frames.Set(slot, top)
+        ip.vm_frames.Set(slot + 1, count)
+    end
 end
 
 func vm_regs_put(f: VmFn*, R: Value*):
@@ -701,7 +730,7 @@ func vm_exec(
     defer vm_regs_put(f, R)
     ip.vm_frames.Push(R as i64)
     ip.vm_frames.Push((f.nreg + 1) as i64)
-    defer vm_frame_pop(ip)
+    defer vm_frame_pop(ip, R as i64)
     C := f.code.data
     K := f.kv.data
     AX := f.aux.data
@@ -914,7 +943,9 @@ func vm_exec(
                 mut cfound := false
                 bx := R[y]
                 byv := R[z]
-                cr := try_struct_op(ip, a, C[pc + 4], bx, byv, true, cfound)
+                cr := try_struct_op(
+                    ip, a, C[pc + 4], bx, byv, true, at.At(a, C[pc + 5]).ovl_decl, cfound
+                )
                 cv2 := cfound ? cr : arith(ip, a, C[pc + 5], C[pc + 4], bx, byv)
                 if ip.failed:
                     running = false
@@ -1468,9 +1499,14 @@ func vm_exec(
             VOP_EVAL:
                 emk := env_mark(ip)
                 ee := vm_env_make(ip, f, R, z)
+                joinee := vm_join_arg(ip, a, ee, y)
                 ip.tw_depth++
-                evv := eval(ip, a, ee, y)
+                mut evv := eval(ip, a, ee, joinee != 0 ? joinee : y)
                 ip.tw_depth--
+                if joinee != 0 and not ip.failed:
+                    interp_join(ip, a, y, evv)
+                    evv = val_null()
+                end
                 vm_env_back(ip, f, R, z, ee)
                 env_release(ip, emk)
                 if ip.failed:
@@ -1490,8 +1526,8 @@ func vm_exec(
                 mut xrv := val_null()
                 ip.tw_depth++
                 xfl := exec_stmt(ip, a, xe, xfr, x, xrv)
-                ip.tw_depth--
                 run_defers_from(ip, a, xfr, 0)
+                ip.tw_depth--
                 xfr.defer_stmts.Free()
                 xfr.defer_envs.Free()
                 vm_env_back(ip, f, R, y, xe)

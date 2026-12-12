@@ -111,6 +111,79 @@ func jsg_call_args(
     ret r
 end
 
+func jsg_ref_arg_expr(g &: Jg, s &: sm.Sema, a &: at.Ast, argid: int): str:
+    an := at.Get(a, argid)
+    code := jsg_expr_p(g, s, a, argid, 0)
+    if an.ref_arg and (an.kind == at.AST_CALL or an.user_index) and jsg_is_value_struct_ts(
+        s, an.type_str
+    ):
+        ret jsg_copy_expr(g, s, an.type_str, code, 0)
+    end
+    ret code
+end
+
+func jsg_has_effect(a &: at.Ast, n: int): bool:
+    if n == 0:
+        ret false
+    end
+    node := at.Get(a, n)
+    if node.kind == at.AST_CALL or node.kind == at.AST_INCDEC or node.user_index:
+        ret true
+    end
+    if jsg_has_effect(a, node.a) or jsg_has_effect(a, node.b) or jsg_has_effect(a, node.c) or
+        jsg_has_effect(a, node.d):
+        ret true
+    end
+    repeat node.list.Len() in i:
+        if jsg_has_effect(a, node.list.Get(i)):
+            ret true
+        end
+    end
+    ret false
+end
+
+func jsg_bind_once(
+    g &: Jg, s &: sm.Sema, a &: at.Ast, n: int, pre &: str.StringBuilder, held &: Vector<int>
+):
+    if g.expr_ovr.Size() > 0 and g.expr_ovr.Has(n):
+        ret
+    end
+    name := jsg_fresh(g, "__at")
+    str.BufAppend(pre, "const " + name + " = " + jsg_expr_p(g, s, a, n, 0) + "; ")
+    g.expr_ovr.Put(n, name)
+    held.Push(n)
+end
+
+func jsg_bind_place(
+    g &: Jg, s &: sm.Sema, a &: at.Ast, place: int, pre &: str.StringBuilder, held &: Vector<int>
+):
+    mut parts := Vector {} as Vector<int>
+    defer parts.Free()
+    mut cur := place
+    mut indexed := false
+    until cur != 0 and (at.KindOf(a, cur) == at.AST_INDEX or at.KindOf(a, cur) == at.AST_MEMBER):
+        if at.KindOf(a, cur) == at.AST_INDEX:
+            indexed = true
+        end
+        parts.Push(cur)
+        cur = at.Get(a, cur).a
+    end
+    if not indexed:
+        ret
+    end
+    if cur != 0 and jsg_has_effect(a, cur):
+        jsg_bind_once(g, s, a, cur, pre, held)
+    end
+    mut i := parts.Len()
+    until i > 0:
+        i--
+        p := at.Get(a, parts.Get(i))
+        if p.kind == at.AST_INDEX and jsg_has_effect(a, p.b):
+            jsg_bind_once(g, s, a, p.b, pre, held)
+        end
+    end
+end
+
 func jsg_call_finish(
     g &: Jg, s &: sm.Sema, a &: at.Ast, call: int, sig: int, fn_expr: str, recv: str
 ): str:
@@ -150,6 +223,11 @@ func jsg_call_finish(
         if i2 > 0 or str.Len(recv) > 0:
             str.BufAppend(argb, ", ")
         end
+        mut held := Vector {} as Vector<int>
+        defer held.Free()
+        if p2 != 0 and at.Get(a, p2).is_ref and not argv2.ref_arg_ptr and not argv2.user_index:
+            jsg_bind_place(g, s, a, argid, pre, held)
+        end
         if p2 != 0 and at.Get(a, p2).kind == at.AST_PARAM and at.Get(a, p2).is_ref and
             argv2.ref_arg_ptr:
             if jsg_ptr_struct(s, argv2.type_str) != 0:
@@ -160,7 +238,7 @@ func jsg_call_finish(
         else p2 != 0 and at.Get(a, p2).kind == at.AST_PARAM and at.Get(a, p2).is_ref and
             jsg_ref_boxable(argv2.kind):
             box := jsg_fresh(g, "__ref")
-            str.BufAppend(pre, "const " + box + " = [" + jsg_expr_p(g, s, a, argid, 0) + "]; ")
+            str.BufAppend(pre, "const " + box + " = [" + jsg_ref_arg_expr(g, s, a, argid) + "]; ")
             str.BufAppend(argb, box)
             if argv2.kind == at.AST_INDEX and argv2.a != 0 and
                 jsg_ptr_struct(s, at.Get(a, argv2.a).type_str) != 0:
@@ -178,17 +256,20 @@ func jsg_call_finish(
                         post, " Object.assign(" + jsg_expr(g, s, a, argv2.a) + ", " + box + "[0]);"
                     )
                 end
-            else:
+            else not argv2.user_index:
                 str.BufAppend(post, " " + jsg_expr_p(g, s, a, argid, 0) + " = " + box + "[0];")
             end
         else p2 != 0 and at.Get(a, p2).kind == at.AST_PARAM and at.Get(a, p2).is_ref:
-            str.BufAppend(argb, "[" + jsg_expr_p(g, s, a, argid, 0) + "]")
+            str.BufAppend(argb, "[" + jsg_ref_arg_expr(g, s, a, argid) + "]")
         else jsg_ref_boxable(argv2.kind) or argv2.kind == at.AST_LITERAL:
             str.BufAppend(argb, jsg_expr_p(g, s, a, argid, 0))
         else:
             tmpa := jsg_fresh(g, "__a")
             str.BufAppend(pre, "const " + tmpa + " = " + jsg_expr_p(g, s, a, argid, 0) + "; ")
             str.BufAppend(argb, tmpa)
+        end
+        each bound in held:
+            g.expr_ovr.Remove(bound)
         end
     end
     if decl != 0:

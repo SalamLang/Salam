@@ -27,12 +27,16 @@ mut g_web_style_rules := Vector {} as Vector<str>
 mut g_web_row_next := Vector {} as Vector<int>
 mut g_web_row_cur := Vector {} as Vector<int>
 mut g_threads_on := false
+mut g_live_threads := 0
+mut g_gil_epoch := 0
 mut g_gil := sync.Mutex {}
 mut g_task_fn := Vector {} as Vector<Value>
 mut g_task_arg := Vector {} as Vector<Value>
 mut g_task_has_arg := Vector {} as Vector<bool>
 mut g_task_handle := Vector {} as Vector<i64>
 mut g_ip_embedded := false
+mut g_ip_out_pending := false
+mut g_ip_stdio_dirty := false
 mut g_ip_stop := false
 mut g_ip_exit_req := false
 mut g_ip_exit_code := 0
@@ -44,6 +48,9 @@ struct ThreadState:
     pub match_expr_depth: int = 0
     pub pending_flow: int = FLOW_NORMAL
     pub subj: Vector<Value> = Vector {}
+    pub held_val: Vector<Value> = Vector {}
+    pub held_node: Vector<int> = Vector {}
+    pub held_env: Vector<int> = Vector {}
 end
 
 func build_fn_files(ip &: Interp, a &: at.Ast, program: int):
@@ -186,6 +193,11 @@ func ts_save(ip &: Interp): ThreadState:
     repeat ip.match_subj.Len() in i:
         t.subj.Push(ip.match_subj.Get(i))
     end
+    repeat ip.held_val.Len() in j:
+        t.held_val.Push(ip.held_val.Get(j))
+        t.held_node.Push(ip.held_node.Get(j))
+        t.held_env.Push(ip.held_env.Get(j))
+    end
     ret t
 end
 
@@ -197,6 +209,12 @@ func ts_restore(ip &: Interp, t: ThreadState):
     ip.pending_flow = t.pending_flow
     ip.match_subj.Free()
     ip.match_subj = t.subj
+    ip.held_val.Free()
+    ip.held_val = t.held_val
+    ip.held_node.Free()
+    ip.held_node = t.held_node
+    ip.held_env.Free()
+    ip.held_env = t.held_env
 end
 
 func gil_release(ip &: Interp): ThreadState:
@@ -213,6 +231,7 @@ func gil_acquire(ip &: Interp, t: ThreadState):
         ret
     end
     _l := sync.Lock(g_gil)
+    g_gil_epoch++
     ts_restore(ip, t)
 end
 
@@ -279,6 +298,9 @@ else:
         g_vm.match_expr_depth = 0
         g_vm.pending_flow = FLOW_NORMAL
         g_vm.match_subj = Vector {} as Vector<Value>
+        g_vm.held_val = Vector {} as Vector<Value>
+        g_vm.held_node = Vector {} as Vector<int>
+        g_vm.held_env = Vector {} as Vector<int>
         fv := g_task_fn.Get(tid)
         mut targs := Vector {} as Vector<Value>
         if g_task_has_arg.Get(tid):
@@ -287,6 +309,8 @@ else:
         cl := g_vm.closures.Get(fv.id)
         _r := call_func(g_vm, g_ast, cl.fn, cl.env, false, val_null(), targs)
         targs.Free()
+        g_task_arg.Set(tid, val_null())
+        g_live_threads--
         if g_vm.failed and not g_ip_embedded:
             _rc := run_fail(g_vm)
             os.Exit(1)
@@ -317,6 +341,7 @@ else:
         else:
             h = spawn(interp_thread_main, (tid as i64) as void*)
         end
+        g_live_threads++
         g_task_handle.Push(h)
         ret val_int((tid + 1) as i64)
     end

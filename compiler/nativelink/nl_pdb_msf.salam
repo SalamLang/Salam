@@ -2,7 +2,7 @@ package nativelink
 
 import str
 
-func pdb_sort(keys: Vector<i64>): Vector<int>:
+func key_order(keys: Vector<i64>): Vector<int>:
     mut ix := Vector {} as Vector<int>
     repeat keys.Len() in i:
         ix.Push(i)
@@ -47,7 +47,7 @@ func pdb_gsi(l &: Nl, names: Vector<int>, offs: Vector<int>): Vector<u8>:
     repeat names.Len() in i:
         keys.Push(((pdb_hash_name(l, names[i]) % (PDB_NBUCKET as i64)) << (32 as i64)) | (i as i64))
     end
-    ord := pdb_sort(keys)
+    ord := key_order(keys)
     mut o := Vector {} as Vector<u8>
     tb_le(o, 0xFFFFFFFF as i64, 4)
     tb_le(o, (0xEFFE0000 + 19990810) as i64, 4)
@@ -84,14 +84,19 @@ func pdb_gsi(l &: Nl, names: Vector<int>, offs: Vector<int>): Vector<u8>:
     ret o
 end
 
-func pdb_guid(buf: u8*, total: i64, k: int): i64:
-    mut h := (0xCBF29CE484222325 as u64) + (k as u64)
+func pdb_guid(buf: u8*, total: i64, g0 &: i64, g1 &: i64):
+    mut h0 := 0xCBF29CE484222325 as u64
+    mut h1 := (0xCBF29CE484222325 as u64) + (1 as u64)
+    prime := 0x100000001B3 as u64
     mut i := 0 as i64
     until i < total:
-        h = (h ^ (buf[i] as u64)) * (0x100000001B3 as u64)
+        c := buf[i] as u64
+        h0 = (h0 ^ c) * prime
+        h1 = (h1 ^ c) * prime
         i++
     end
-    ret h as i64
+    g0 = h0 as i64
+    g1 = h1 as i64
 end
 
 func pdb_secflags(fl: i64): int:
@@ -142,9 +147,7 @@ func pdb_msf(m &: Pdb, path: str): bool:
     nblk++
     total := (nblk as i64) * (PDB_BS as i64)
     out := malloc(total as u64) as u8*
-    repeat total in z:
-        out[z] = 0 as u8
-    end
+    fill_at(out, 0 as i64, 0, total)
     magic := "Microsoft C/C++ MSF 7.00\r\n"
     mp := (magic as void*) as u8*
     repeat str.Len(magic) in c:
@@ -162,9 +165,7 @@ func pdb_msf(m &: Pdb, path: str): bool:
     until fb < nblk:
         repeat 2 in f:
             base := ((fb + f) as i64) * (PDB_BS as i64)
-            repeat PDB_BS in q:
-                out[base + (q as i64)] = 0xFF as u8
-            end
+            fill_at(out, base, 0xFF, PDB_BS as i64)
         end
         fb += PDB_BS
     end
@@ -176,14 +177,26 @@ func pdb_msf(m &: Pdb, path: str): bool:
         out[p] = ((out[p] as int) & (255 - (1 << (bit % 8)))) as u8
     end
     repeat nst in s3:
-        repeat m.slen[s3] in bb:
+        mut bb := 0
+        until bb < m.slen[s3]:
             b3 := blk[sblk0[s3] + bb / PDB_BS]
-            out[(b3 as i64) * (PDB_BS as i64) + ((bb % PDB_BS) as i64)] = m.sdata[m.soff[s3] + bb]
+            nb3 := m.slen[s3] - bb < PDB_BS ? m.slen[s3] - bb : PDB_BS
+            copy_at(
+                out,
+                (b3 as i64) * (PDB_BS as i64),
+                m.sdata.data,
+                (m.soff[s3] + bb) as i64,
+                nb3 as i64
+            )
+            bb += PDB_BS
         end
     end
-    repeat dir.Len() in d:
+    mut d := 0
+    until d < dir.Len():
         b4 := dblk[d / PDB_BS]
-        out[(b4 as i64) * (PDB_BS as i64) + ((d % PDB_BS) as i64)] = dir[d]
+        nb4 := dir.Len() - d < PDB_BS ? dir.Len() - d : PDB_BS
+        copy_at(out, (b4 as i64) * (PDB_BS as i64), dir.data, d as i64, nb4 as i64)
+        d += PDB_BS
     end
     repeat dblk.Len() in e:
         wr32(out, (mapblk as i64) * (PDB_BS as i64) + ((4 * e) as i64), dblk[e] as i64)

@@ -26,6 +26,10 @@ Each line is one of:
     SKIP-NOEXP       no .out file to compare against
     SKIP-FAIL        the backend could not build or emit it at all
 
+Each test gets the flags its comment lines ask for, and the llvm and native
+backends build it by relative path, so a trap or panic names its source line
+the way the .out file spells it.
+
 Output is compared exactly the way run-tests.sh compares it, so that a pass
 here means the same thing a pass there does. A non-zero exit is not by itself
 a failure unless the test has a .exit file, as in the runner.
@@ -105,6 +109,8 @@ SECTIONS="$*"
 
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/salam-sweep.XXXXXX") || exit 2
 trap 'rm -rf "$WORK"' EXIT INT TERM
+ln -s "$ROOT/tests" "$WORK/tests"
+ln -s "$ROOT/editor" "$WORK/editor"
 
 # Must match tools/bash/run-tests.sh: the expectation files are named after
 # its spellings ('mac', 'x64'), not uname's.
@@ -151,8 +157,7 @@ for section in $SECTIONS; do
                 skipped=$((skipped + 1))
                 continue
             fi
-            defs=$(grep -o 'DEFINE: [A-Za-z0-9_]*' "$f" | sed 's/DEFINE: /-D/' | tr '\n' ' ')
-            defs="$defs$(grep -o 'CONST: [!-~]*' "$f" | sed 's/CONST: /-d/' | tr '\n' ' ')"
+            defs=$(sh "$ROOT/tools/bash/native-test-flags.sh" "$f")
             want=$(tr -d '\r' <"$exp")
             got=""
             ok=1
@@ -188,7 +193,7 @@ for section in $SECTIONS; do
                     defs="$defs --libpath=$WORK/clib"
                 fi
                 # shellcheck disable=SC2086
-                if (cd "$WORK" && timeout "${SALAM_SWEEP_TIMEOUT:-200}" "$SALAM_BIN" build "$ROOT/$f" $defs \
+                if (cd "$WORK" && timeout "${SALAM_SWEEP_TIMEOUT:-200}" "$SALAM_BIN" build "$f" $defs \
                     --backend="$BACKEND" --output=sweep.exe --no-color --log-level=error --lang="$lang") >/dev/null 2>&1 &&
                     [ -x "$WORK/sweep.exe" ]; then
                     exec 3>&2 2>/dev/null

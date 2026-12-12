@@ -10,6 +10,10 @@ file_flags() {
     grep -E '^[[:space:]]*//[[:space:]]*(FLAGS|پرچم):[[:space:]]' "$1" 2>/dev/null | head -1 | sed -E 's#^[[:space:]]*//[[:space:]]*(FLAGS|پرچم):[[:space:]]*##' | tr -d '\r'
 }
 
+directive() {
+    grep -E "^[[:space:]]*//[[:space:]]*($2): " "$1" 2>/dev/null | sed -E "s#^[[:space:]]*//[[:space:]]*($2): ##" | tr -d '\r'
+}
+
 if [ "${1:-}" = "--worker" ]; then
     cd "$TOOLS_DIR/../.." || exit 1
     line="${2:-}"
@@ -517,14 +521,14 @@ $cerrs"
         rm -f "$outbin" "$crosslog"
     }
     wk_errors() {
-        code=$(grep -oE '(EXPECT|انتظار|توقع): [^ ]*' "$f" | head -1 | sed -E 's/^(EXPECT|انتظار|توقع): //' | tr -d '\r')
-        tflags=$(grep -oE '(FLAGS|پرچم): .*' "$f" | head -1 | sed -E 's/^(FLAGS|پرچم): //' | tr -d '\r')
+        code=$(directive "$f" 'EXPECT|انتظار|توقع' | head -1 | cut -d' ' -f1)
+        tflags=$(file_flags "$f")
         # shellcheck disable=SC2086
         out=$("$SALAM_ABS" inspect "$f" --emit-symbol --no-color --log-level=error --lang="$lang" $tflags 2>&1 >/dev/null)
         [ -z "${extra_out:-}" ] || out="$out
 $extra_out"
         msg_missing=""
-        msgs=$(grep -oE '(EXPECT-MSG|انتظار پیام): .*' "$f" | sed -E 's/^(EXPECT-MSG|انتظار پیام): //' | tr -d '\r')
+        msgs=$(directive "$f" 'EXPECT-MSG|انتظار پیام')
         if [ -n "$msgs" ]; then
             while IFS= read -r want_msg; do
                 [ -n "$want_msg" ] || continue
@@ -534,7 +538,7 @@ $msgs
 EOF_MSGS
         fi
         msg_present=""
-        nots=$(grep -oE '(EXPECT-NOT|انتظار نه): .*' "$f" | sed -E 's/^(EXPECT-NOT|انتظار نه): //' | tr -d '\r')
+        nots=$(directive "$f" 'EXPECT-NOT|انتظار نه')
         if [ -n "$nots" ]; then
             while IFS= read -r bad_msg; do
                 [ -n "$bad_msg" ] || continue
@@ -656,8 +660,8 @@ EOF_LNOTS
         wk_check "$expabs" "$got"
     }
     wk_page_errors() {
-        lcode=$(grep -oE '(EXPECT|انتظار|توقع): [^ ]*' "$f" | head -1 | sed -E 's/^(EXPECT|انتظار|توقع): //' | tr -d '\r')
-        ptflags=$(grep -oE '(FLAGS|پرچم): .*' "$f" | head -1 | sed -E 's/^(FLAGS|پرچم): //' | tr -d '\r')
+        lcode=$(directive "$f" 'EXPECT|انتظار|توقع' | head -1 | cut -d' ' -f1)
+        ptflags=$(file_flags "$f")
         lfail=""
         extra_out=""
         case "$lcode" in
@@ -718,13 +722,22 @@ EOF_LNOTS
             [ "$lang" = en ] && other=fa
             tdir="$WORK/tr_${jobid}_$$"
             mkdir -p "$tdir"
-            "$SALAM_ABS" translate "$other" "$f" --lang="$lang" --output="$tdir/t.salam" --no-color >/dev/null 2>&1
+            tin=t.salam
+            tlib="${f%.salam}_lib"
+            trc=0
+            if [ -d "$tlib" ]; then
+                tin=$(basename "$f")
+                tout=$("$SALAM_ABS" translate "$other" "$f" "$tlib" --lang="$lang" --output="$tdir" --no-color 2>&1) || trc=$?
+            else
+                tout=$("$SALAM_ABS" translate "$other" "$f" --lang="$lang" --output="$tdir/$tin" --no-color 2>&1) || trc=$?
+            fi
             # shellcheck disable=SC2086
-            got=$("$SALAM_ABS" run "$tdir/t.salam" "$(interp_flag)" $tflags --no-color --log-level=error --lang="$other" 2>&1 | tr -d '\r')
+            got=$("$SALAM_ABS" run "$tdir/$tin" "$(interp_flag)" $tflags --no-color --log-level=error --lang="$other" 2>&1 | tr -d '\r')
             case "$got" in
-            *"'salam run'"*) got=$("$SALAM_ABS" run "$tdir/t.salam" $tflags --no-color --log-level=error --lang="$other" 2>&1 | tr -d '\r') ;;
+            *"'salam run'"*) got=$("$SALAM_ABS" run "$tdir/$tin" $tflags --no-color --log-level=error --lang="$other" 2>&1 | tr -d '\r') ;;
             esac
             rm -rf "$tdir"
+            [ "$trc" = 0 ] || got="$tout"
             wk_check "$expabs" "$got"
             ;;
         errors)
@@ -736,7 +749,7 @@ EOF_LNOTS
         page)
             html="$WORK/page_${jobid}_$$.html"
             buildlog="$WORK/page_${jobid}_$$.log"
-            pflags=$(grep -oE '(FLAGS|پرچم): .*' "$f" | head -1 | sed -E 's/^(FLAGS|پرچم): //' | tr -d '\r')
+            pflags=$(file_flags "$f")
             pmin=--no-minify
             grep -qE '^// MINIFIED' "$f" && pmin=
             # shellcheck disable=SC2086
@@ -759,21 +772,21 @@ EOF_LNOTS
                     [ -n "$lfirst" ] || lfirst="$want_txt"
                     grep -qF -- "$want_txt" "$novel" || lmiss="$want_txt"
                 done <<EOF_LAYOUT
-$(grep -oE '(EXPECT|انتظار|توقع): .*' "$f" | sed -E 's/^(EXPECT|انتظار|توقع): //' | tr -d '\r')
+$(directive "$f" 'EXPECT|انتظار|توقع')
 EOF_LAYOUT
                 while IFS= read -r want_txt; do
                     [ -n "$want_txt" ] || continue
                     [ -n "$lfirst" ] || lfirst="$want_txt"
                     grep -qF -- "$want_txt" "$html" || lmiss="$want_txt"
                 done <<EOF_LAYOUT_BASE
-$(grep -oE '(EXPECT-BASE|انتظار پایه): .*' "$f" | sed -E 's/^(EXPECT-BASE|انتظار پایه): //' | tr -d '\r')
+$(directive "$f" 'EXPECT-BASE|انتظار پایه')
 EOF_LAYOUT_BASE
                 rm -f "$novel"
                 while IFS= read -r bad_txt; do
                     [ -n "$bad_txt" ] || continue
                     grep -qF -- "$bad_txt" "$html" && lbad="$bad_txt"
                 done <<EOF_LAYOUT_NOT
-$(grep -oE '(EXPECT-NOT|انتظار نه): .*' "$f" | sed -E 's/^(EXPECT-NOT|انتظار نه): //' | tr -d '\r')
+$(directive "$f" 'EXPECT-NOT|انتظار نه')
 EOF_LAYOUT_NOT
             else
                 lmiss="(no html produced)"

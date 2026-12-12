@@ -1233,6 +1233,65 @@ func vc_store_local(c &: VmC, dst: int, src: int, ts: str):
     end
 end
 
+func vc_index_chain(
+    c &: VmC, ip &: Interp, a &: at.Ast, chain: Vector<int>, regs: Vector<int>, root: int
+): int:
+    mut b := vc_expr(c, ip, a, root)
+    mut j := chain.Len() - 1
+    until j > 0:
+        inner := chain.Get(j)
+        d := vc_tmp(c)
+        _ix := vc_emit(
+            c, VOP_IDX, d, b, regs.Get(chain.Len() - 1 - j), inner, vc_ity(a, inner)
+        )
+        b = d
+        j--
+    end
+    ret b
+end
+
+func vc_compound_nested(c &: VmC, ip &: Interp, a &: at.Ast, n: int):
+    node := at.At(a, n)
+    mut chain := Vector {} as Vector<int>
+    defer chain.Free()
+    mut cur := node.a
+    until at.KindOf(a, cur) == at.AST_INDEX and not at.At(a, cur).synthetic:
+        chain.Push(cur)
+        cur = at.At(a, cur).a
+    end
+    if not pure_place(a, cur):
+        vc_escape_stmt(c, n)
+        ret
+    end
+    mut regs := Vector {} as Vector<int>
+    defer regs.Free()
+    mut i := chain.Len()
+    until i > 0:
+        i--
+        r := vc_expr(c, ip, a, at.At(a, chain.Get(i)).b)
+        until r >= c.top:
+            _k := vc_tmp(c)
+        end
+        t := vc_tmp(c)
+        _mk := vc_emit(c, VOP_MOV, t, r, 0, 0, 0)
+        regs.Push(t)
+    end
+    ixr := regs.Get(chain.Len() - 1)
+    br := vc_tmp(c)
+    b1 := vc_index_chain(c, ip, a, chain, regs, cur)
+    _mb1 := vc_emit(c, VOP_MOV, br, b1, 0, 0, 0)
+    val := vc_tmp(c)
+    _il := vc_emit(c, VOP_IDXLOC, val, br, ixr, node.a, 0)
+    rhs := vc_expr(c, ip, a, node.b)
+    until rhs >= c.top:
+        _k2 := vc_tmp(c)
+    end
+    b2 := vc_index_chain(c, ip, a, chain, regs, cur)
+    _mb2 := vc_emit(c, VOP_MOV, br, b2, 0, 0, 0)
+    _cb := vc_emit(c, VOP_CBIN, val, val, rhs, compound_base(node.op), n)
+    _st := vc_emit(c, VOP_STIDX, br, ixr, val, node.a, 1)
+end
+
 func vc_assign(c &: VmC, ip &: Interp, a &: at.Ast, n: int):
     node := at.At(a, n)
     target := node.a
@@ -1349,9 +1408,14 @@ func vc_assign(c &: VmC, ip &: Interp, a &: at.Ast, n: int):
             c.top = save
             ret
         end
+        stable := pure_place(a, tn.a)
+        if not stable and vc_effect(a, node.b) and stable_target(a, target):
+            vc_compound_nested(c, ip, a, n)
+            c.top = save
+            ret
+        end
         br := vc_tmp(c)
         ixr := vc_tmp(c)
-        stable := pure_place(a, tn.a)
         if stable and vc_effect(a, tn.b):
             ix1 := vc_expr(c, ip, a, tn.b)
             _mi1 := vc_emit(c, VOP_MOV, ixr, ix1, 0, 0, 0)

@@ -525,6 +525,250 @@ func cg_compound_index_set(g &: Cg, s &: sm.Sema, a &: at.Ast, n: int): bool:
     ret true
 end
 
+func cg_value_base(a &: at.Ast, n: int): bool:
+    nn := at.Get(a, n)
+    ret nn.kind != at.AST_THIS and
+        (cg_is_ptr_ts(nn.type_str) or cg_is_slice_ts(nn.type_str) or str.Equals(
+            nn.type_str, "str"
+        ))
+end
+
+func cg_writes_name(a &: at.Ast, n: int, name: str, depth: int): bool:
+    if n == 0 or depth > 64:
+        ret false
+    end
+    nn := at.Get(a, n)
+    if nn.kind == at.AST_IDENTIFIER:
+        ret (nn.ref_arg or nn.ref_arg_ptr) and str.Equals(nn.name, name)
+    end
+    if (nn.kind == at.AST_ASSIGN or nn.kind == at.AST_INCDEC) and nn.a != 0 and
+        at.KindOf(a, nn.a) == at.AST_IDENTIFIER and str.Equals(
+            at.Get(a, nn.a).name, name
+        ):
+        ret true
+    end
+    if cg_writes_name(
+        a, nn.a, name, depth + 1
+    ) or cg_writes_name(
+        a, nn.b, name, depth + 1
+    ) or cg_writes_name(a, nn.c, name, depth + 1) or cg_writes_name(a, nn.d, name, depth + 1):
+        ret true
+    end
+    each c in nn.list:
+        if cg_writes_name(a, c, name, depth + 1):
+            ret true
+        end
+    end
+    ret false
+end
+
+func cg_stays(g &: Cg, s &: sm.Sema, a &: at.Ast, n: int, scope: int): bool:
+    nn := at.Get(a, n)
+    if nn.kind != at.AST_IDENTIFIER or nn.is_ref or not local_known(g, nn.name):
+        ret false
+    end
+    mut sname := ""
+    if not cg_is_ptr_ts(nn.type_str) and cg_struct_of(s, nn.type_str, sname) != 0:
+        ret false
+    end
+    ret not cg_writes_name(a, scope, nn.name, 0)
+end
+
+func cg_push_hold(g &: Cg, s &: sm.Sema, a &: at.Ast, n: int, scope: int, nodes &: Vector<int>):
+    if n != 0 and not g.arg_ovr.Has(n) and cg_can_hold_arg(a, n) and
+        (arg_has_effect(a, n, 0) or arg_reads_state(a, n, 0)) and not cg_stays(
+            g, s, a, n, scope
+        ):
+        nodes.Push(n)
+    end
+end
+
+func cg_place_holds(g &: Cg, s &: sm.Sema, a &: at.Ast, n: int, scope: int, nodes &: Vector<int>):
+    if n == 0 or g.arg_ovr.Has(n):
+        ret
+    end
+    nn := at.Get(a, n)
+    if (nn.kind != at.AST_INDEX and nn.kind != at.AST_MEMBER) or nn.a == 0:
+        ret
+    end
+    cg_place_holds(g, s, a, nn.a, scope, nodes)
+    if cg_value_base(a, nn.a):
+        cg_push_hold(g, s, a, nn.a, scope, nodes)
+    end
+    if nn.kind == at.AST_INDEX:
+        cg_push_hold(g, s, a, nn.b, scope, nodes)
+    end
+end
+
+func cg_ordered_index(g &: Cg, s &: sm.Sema, a &: at.Ast, n: int): str:
+    nn := at.Get(a, n)
+    if nn.a == 0 or nn.b == 0 or not arg_has_effect(a, nn.b, 0):
+        ret ""
+    end
+    vbase := cg_value_base(a, nn.a)
+    if not vbase and not cg_addressable(s, a, nn.a):
+        ret ""
+    end
+    mut nodes := Vector {} as Vector<int>
+    defer nodes.Free()
+    cg_place_holds(g, s, a, nn.a, nn.b, nodes)
+    if vbase:
+        cg_push_hold(g, s, a, nn.a, nn.b, nodes)
+    end
+    if nodes.Len() == 0:
+        ret ""
+    end
+    mut held := Vector {} as Vector<int>
+    defer held.Free()
+    mut pre := ""
+    each h in nodes:
+        pre += cg_hold_arg(g, s, a, h, held)
+    end
+    body := cg_expr(g, s, a, n)
+    if str.Equals(at.Get(a, nn.a).type_str, "str"):
+        ret cg_release_args(g, pre, held, body)
+    end
+    ret "(*" + cg_release_args(g, pre, held, "&(" + body + ")") + ")"
+end
+
+func cg_has_index_set(s &: sm.Sema, a &: at.Ast, n: int): bool:
+    nn := at.Get(a, n)
+    if nn.kind != at.AST_INDEX or nn.a == 0 or cg_is_ptr_ts(at.Get(a, nn.a).type_str):
+        ret false
+    end
+    mut sname := ""
+    ssym := cg_struct_of(s, at.Get(a, nn.a).type_str, sname)
+    ret ssym != 0 and sm.LookupLocal(s, sm.SymAt(s, ssym).members, "operator_index_set") != 0
+end
+
+func cg_place_in_container(s &: sm.Sema, a &: at.Ast, n: int): bool:
+    nn := at.Get(a, n)
+    if (nn.kind != at.AST_INDEX and nn.kind != at.AST_MEMBER) or nn.a == 0:
+        ret false
+    end
+    if nn.kind == at.AST_INDEX and not cg_is_ptr_ts(at.Get(a, nn.a).type_str):
+        mut sname := ""
+        if cg_struct_of(s, at.Get(a, nn.a).type_str, sname) != 0:
+            ret true
+        end
+    end
+    ret cg_place_in_container(s, a, nn.a)
+end
+
+func cg_assign_stmt(g &: Cg, s &: sm.Sema, a &: at.Ast, n: int):
+    nn := at.Get(a, n)
+    if nn.op == tok.TK_ASSIGN and nn.a != 0 and nn.b != 0:
+        lact := cg_array_ctype(at.Get(a, nn.a).type_str)
+        if str.Len(lact) > 0 and not cg_is_slice_ts(at.Get(a, nn.b).type_str):
+            mut src := cg_expr(g, s, a, nn.b)
+            if str.StartsWith(src, "{"):
+                src = "(" + lact + ")" + src
+            end
+            cg_line(
+                g,
+                "salam_arrcpy(" + cg_expr(
+                    g, s, a, nn.a
+                ) + ", " + src + ", sizeof(" + lact + "));"
+            )
+            ret
+        end
+    end
+    if nn.op == tok.TK_ASSIGN and nn.a != 0 and at.KindOf(a, nn.a) == at.AST_INDEX:
+        ixn := at.Get(a, nn.a)
+        container_ts := at.Get(a, ixn.a).type_str
+        if ixn.a != 0 and str.Len(container_ts) > 0 and not cg_is_ptr_ts(container_ts):
+            mut sname := ""
+            ssym := cg_struct_of(s, container_ts, sname)
+            if ssym != 0:
+                m := sm.LookupLocal(
+                    s, sm.SymAt(s, ssym).members, "operator_index_set"
+                )
+                if m != 0 and sm.SymAt(s, m).kind == sm.SYM_METHOD:
+                    sig := pick_op_overload(s, m, 2, ixn.ovl_set_decl)
+                    if sig != 0:
+                        mangled := cg_mangle_method(
+                            g, s, sname, ssym, "operator_index_set", sm.SigAt(s, sig).params
+                        )
+                        container := ixn.a
+                        idx_c := cg_expr(g, s, a, ixn.b)
+                        val_c := cg_expr(g, s, a, nn.b)
+                        if cg_addressable(s, a, container):
+                            recv := "&(" + cg_expr(g, s, a, container) + ")"
+                            cg_line(
+                                g, mangled + "(" + recv + ", " + idx_c + ", " + val_c + ");"
+                            )
+                        else:
+                            g.tmpn++
+                            t := g.tmpn
+                            cts2 := at.Get(a, container).type_str
+                            ct := cg_ctype(str.Len(cts2) > 0 ? cts2 : sname)
+                            lc := cg_expr(g, s, a, container)
+                            cg_line(
+                                g,
+                                "{ " + ct + " __t" + t + " = (" + lc + "); " + mangled + "(&__t" +
+                                    t + ", " + idx_c + ", " + val_c + "); }"
+                            )
+                        end
+                        ret
+                    end
+                end
+            end
+        end
+    end
+    if cg_compound_index_set(g, s, a, n):
+        ret
+    end
+    cg_assign_tail(g, s, a, n)
+end
+
+func cg_ordered_assign(g &: Cg, s &: sm.Sema, a &: at.Ast, n: int): bool:
+    nn := at.Get(a, n)
+    if nn.a == 0 or nn.b == 0:
+        ret false
+    end
+    effect := arg_has_effect(a, nn.b, 0)
+    if not effect and not arg_has_effect(a, nn.a, 0):
+        ret false
+    end
+    mut nodes := Vector {} as Vector<int>
+    defer nodes.Free()
+    cg_place_holds(g, s, a, nn.a, n, nodes)
+    old := effect and nn.op != tok.TK_ASSIGN and not cg_has_index_set(s, a, nn.a) and
+        cg_can_hold_arg(a, nn.a) and not cg_stays(
+            g, s, a, nn.a, nn.b
+        )
+    late := effect and nn.op == tok.TK_ASSIGN and cg_place_in_container(s, a, nn.a) and
+        cg_can_hold_arg(a, nn.b)
+    if nodes.Len() == 0 and not old and not late:
+        ret false
+    end
+    mut held := Vector {} as Vector<int>
+    defer held.Free()
+    cg_line(g, "{")
+    g.indent++
+    each h in nodes:
+        cg_line(g, cg_hold_arg(g, s, a, h, held))
+    end
+    if late:
+        cg_line(g, cg_hold_arg(g, s, a, nn.b, held))
+    end
+    if old:
+        cg_line(g, cg_hold_arg(g, s, a, nn.a, held))
+    end
+    cg_assign_stmt(g, s, a, n)
+    if old:
+        value := g.arg_ovr.Get(nn.a)
+        g.arg_ovr.Remove(nn.a)
+        cg_line(g, cg_expr(g, s, a, nn.a) + " = " + value + ";")
+    end
+    each h in held:
+        g.arg_ovr.Remove(h)
+    end
+    g.indent--
+    cg_line(g, "}")
+    ret true
+end
+
 func cg_stmt(g &: Cg, s &: sm.Sema, a &: at.Ast, n: int):
     if n == 0:
         ret
@@ -611,68 +855,9 @@ func cg_stmt(g &: Cg, s &: sm.Sema, a &: at.Ast, n: int):
         ret
     end
     if k == at.AST_ASSIGN:
-        if nn.op == tok.TK_ASSIGN and nn.a != 0 and nn.b != 0:
-            lact := cg_array_ctype(at.Get(a, nn.a).type_str)
-            if str.Len(lact) > 0 and not cg_is_slice_ts(at.Get(a, nn.b).type_str):
-                mut src := cg_expr(g, s, a, nn.b)
-                if str.StartsWith(src, "{"):
-                    src = "(" + lact + ")" + src
-                end
-                cg_line(
-                    g,
-                    "salam_arrcpy(" + cg_expr(
-                        g, s, a, nn.a
-                    ) + ", " + src + ", sizeof(" + lact + "));"
-                )
-                ret
-            end
+        if not cg_ordered_assign(g, s, a, n):
+            cg_assign_stmt(g, s, a, n)
         end
-        if nn.op == tok.TK_ASSIGN and nn.a != 0 and at.KindOf(a, nn.a) == at.AST_INDEX:
-            ixn := at.Get(a, nn.a)
-            container_ts := at.Get(a, ixn.a).type_str
-            if ixn.a != 0 and str.Len(container_ts) > 0 and not cg_is_ptr_ts(container_ts):
-                mut sname := ""
-                ssym := cg_struct_of(s, container_ts, sname)
-                if ssym != 0:
-                    m := sm.LookupLocal(
-                        s, sm.SymAt(s, ssym).members, "operator_index_set"
-                    )
-                    if m != 0 and sm.SymAt(s, m).kind == sm.SYM_METHOD:
-                        sig := pick_op_overload(s, m, 2, ixn.ovl_set_decl)
-                        if sig != 0:
-                            mangled := cg_mangle_method(
-                                g, s, sname, ssym, "operator_index_set", sm.SigAt(s, sig).params
-                            )
-                            container := ixn.a
-                            idx_c := cg_expr(g, s, a, ixn.b)
-                            val_c := cg_expr(g, s, a, nn.b)
-                            if cg_addressable(s, a, container):
-                                recv := "&(" + cg_expr(g, s, a, container) + ")"
-                                cg_line(
-                                    g, mangled + "(" + recv + ", " + idx_c + ", " + val_c + ");"
-                                )
-                            else:
-                                g.tmpn++
-                                t := g.tmpn
-                                cts2 := at.Get(a, container).type_str
-                                ct := cg_ctype(str.Len(cts2) > 0 ? cts2 : sname)
-                                lc := cg_expr(g, s, a, container)
-                                cg_line(
-                                    g,
-                                    "{ " + ct + " __t" + t + " = (" + lc + "); " + mangled +
-                                        "(&__t" + t + ", " + idx_c + ", " + val_c + "); }"
-                                )
-                            end
-                            ret
-                        end
-                    end
-                end
-            end
-        end
-        if cg_compound_index_set(g, s, a, n):
-            ret
-        end
-        cg_assign_tail(g, s, a, n)
         ret
     end
     if k == at.AST_EXPR_STMT and nn.synthetic and str.Equals(nn.name, sm.SF_MARK):

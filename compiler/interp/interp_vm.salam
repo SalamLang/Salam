@@ -361,9 +361,28 @@ func vc_effect(a &: at.Ast, n: int): bool:
     ret false
 end
 
+func captured_base(a &: at.Ast, n: int): bool:
+    nd := at.At(a, n)
+    ts := nd.type_str
+    ret nd.kind != at.AST_THIS and
+        (str.StartsWith(ts, "slice<") or str.EndsWith(ts, "[]") or str.EndsWith(ts, "*"))
+end
+
+func through_captured_base(a &: at.Ast, target: int): bool:
+    mut cur := target
+    until at.KindOf(a, cur) == at.AST_INDEX or at.KindOf(a, cur) == at.AST_MEMBER:
+        cur = at.At(a, cur).a
+        if captured_base(a, cur):
+            ret true
+        end
+    end
+    ret false
+end
+
 func assign_holds_keys(a &: at.Ast, target: int, rhs: int, keys &: Vector<int>): bool:
     mut cur := target
     mut effect := false
+    mut captured := false
     until true:
         nd := at.At(a, cur)
         if nd.kind == at.AST_INDEX:
@@ -375,9 +394,14 @@ func assign_holds_keys(a &: at.Ast, target: int, rhs: int, keys &: Vector<int>):
             break
         end
         cur = nd.a
+        if captured_base(a, cur):
+            keys.Push(cur)
+            captured = true
+            break
+        end
     end
     k := at.KindOf(a, cur)
-    ret keys.Len() > 0 and (k == at.AST_IDENTIFIER or k == at.AST_THIS) and
+    ret keys.Len() > 0 and (captured or k == at.AST_IDENTIFIER or k == at.AST_THIS) and
         (effect or vc_effect(a, rhs))
 end
 
@@ -390,7 +414,7 @@ func vc_assign_held(c &: VmC, ip &: Interp, a &: at.Ast, n: int, keys &: Vector<
         chain.Push(cur)
         cur = at.At(a, cur).a
     end
-    if chain.Len() != keys.Len():
+    if chain.Len() != keys.Len() or through_captured_base(a, node.a):
         vc_escape_stmt(c, n)
         ret
     end
@@ -733,11 +757,15 @@ func vc_call(c &: VmC, ip &: Interp, a &: at.Ast, n: int): int:
             ret vc_escape_expr(c, n)
         end
         save3 := c.top
-        rr := vc_expr(c, ip, a, obj)
+        late := call_args_effect(a, n) and receiver_by_place(ip, a, obj, method)
+        mut rr := 0
+        if not late:
+            rr = vc_expr(c, ip, a, obj)
+        end
         rcv := vc_tmp(c)
         if temporary_receiver(a, obj):
             _cr := vc_emit(c, VOP_COPY, rcv, rr, 1, 0, 0)
-        else:
+        else not late:
             _mr := vc_emit(c, VOP_MOV, rcv, rr, 0, 0, 0)
         end
         mut cic := VmCall { call = n, obj = obj, method = method }
@@ -749,6 +777,10 @@ func vc_call(c &: VmC, ip &: Interp, a &: at.Ast, n: int): int:
             cic.vk = 3
         end
         basec := vc_call_args(c, ip, a, n, cic)
+        if late:
+            lr2 := vc_expr(c, ip, a, obj)
+            _ml2 := vc_emit(c, VOP_MOV, rcv, lr2, 0, 0, 0)
+        end
         kc := vc_add_call(c, a, cic)
         c.top = save3
         dc := vc_tmp(c)
@@ -1098,8 +1130,26 @@ func vc_expr(c &: VmC, ip &: Interp, a &: at.Ast, n: int): int:
     end
     if k == at.AST_INDEX and not node.synthetic:
         save6 := c.top
-        b := vc_expr(c, ip, a, node.a)
-        ix := vc_expr(c, ip, a, node.b)
+        bts := at.At(a, node.a).type_str
+        effect := vc_effect(a, node.b)
+        mut b := 0
+        mut ix := 0
+        captured := captured_base(a, node.a)
+        if effect and not captured and not str.Equals(bts, "str") and pure_place(a, node.a):
+            ix = vc_expr(c, ip, a, node.b)
+            until ix >= c.top:
+                _k := vc_tmp(c)
+            end
+            b = vc_expr(c, ip, a, node.a)
+        else:
+            b = vc_expr(c, ip, a, node.a)
+            if effect and b < save6 and (captured or str.Equals(bts, "str")):
+                sv := vc_tmp(c)
+                _ms := vc_emit(c, VOP_MOV, sv, b, 0, 0, 0)
+                b = sv
+            end
+            ix = vc_expr(c, ip, a, node.b)
+        end
         c.top = save6
         d7 := vc_tmp(c)
         _ix := vc_emit(c, VOP_IDX, d7, b, ix, n, vc_ity(a, n))
@@ -1208,6 +1258,83 @@ func vc_store_local(c &: VmC, dst: int, src: int, ts: str):
     end
 end
 
+func vc_index_chain(
+    c &: VmC, ip &: Interp, a &: at.Ast, chain: Vector<int>, regs: Vector<int>, root: int
+): int:
+    mut b := vc_expr(c, ip, a, root)
+    mut j := chain.Len() - 1
+    until j > 0:
+        inner := chain.Get(j)
+        d := vc_tmp(c)
+        _ix := vc_emit(
+            c, VOP_IDX, d, b, regs.Get(chain.Len() - 1 - j), inner, vc_ity(a, inner)
+        )
+        b = d
+        j--
+    end
+    ret b
+end
+
+func vc_compound_nested(c &: VmC, ip &: Interp, a &: at.Ast, n: int):
+    node := at.At(a, n)
+    mut chain := Vector {} as Vector<int>
+    defer chain.Free()
+    mut cur := node.a
+    until at.KindOf(a, cur) == at.AST_INDEX and not at.At(a, cur).synthetic:
+        chain.Push(cur)
+        cur = at.At(a, cur).a
+    end
+    if through_captured_base(a, node.a) or not pure_place(a, cur):
+        vc_escape_stmt(c, n)
+        ret
+    end
+    mut regs := Vector {} as Vector<int>
+    defer regs.Free()
+    mut i := chain.Len()
+    until i > 0:
+        i--
+        r := vc_expr(c, ip, a, at.At(a, chain.Get(i)).b)
+        until r >= c.top:
+            _k := vc_tmp(c)
+        end
+        t := vc_tmp(c)
+        _mk := vc_emit(c, VOP_MOV, t, r, 0, 0, 0)
+        regs.Push(t)
+    end
+    ixr := regs.Get(chain.Len() - 1)
+    br := vc_tmp(c)
+    b1 := vc_index_chain(c, ip, a, chain, regs, cur)
+    _mb1 := vc_emit(c, VOP_MOV, br, b1, 0, 0, 0)
+    val := vc_tmp(c)
+    _il := vc_emit(c, VOP_IDXLOC, val, br, ixr, node.a, 0)
+    rhs := vc_expr(c, ip, a, node.b)
+    until rhs >= c.top:
+        _k2 := vc_tmp(c)
+    end
+    b2 := vc_index_chain(c, ip, a, chain, regs, cur)
+    _mb2 := vc_emit(c, VOP_MOV, br, b2, 0, 0, 0)
+    _cb := vc_emit(c, VOP_CBIN, val, val, rhs, compound_base(node.op), n)
+    _st := vc_emit(c, VOP_STIDX, br, ixr, val, node.a, 1)
+end
+
+func vc_assign_captured(c &: VmC, ip &: Interp, a &: at.Ast, n: int):
+    node := at.At(a, n)
+    tn := at.At(a, node.a)
+    br := vc_tmp(c)
+    b := vc_expr(c, ip, a, tn.a)
+    _mb := vc_emit(c, VOP_MOV, br, b, 0, 0, 0)
+    ixr := vc_tmp(c)
+    ix := vc_expr(c, ip, a, tn.b)
+    _mi := vc_emit(c, VOP_MOV, ixr, ix, 0, 0, 0)
+    r := vc_expr(c, ip, a, node.b)
+    until r >= c.top:
+        _k := vc_tmp(c)
+    end
+    v := vc_tmp(c)
+    _cp := vc_emit(c, VOP_COPY, v, r, 0, 0, 0)
+    _st := vc_emit(c, VOP_STIDX, br, ixr, v, node.a, 0)
+end
+
 func vc_assign(c &: VmC, ip &: Interp, a &: at.Ast, n: int):
     node := at.At(a, n)
     target := node.a
@@ -1283,10 +1410,24 @@ func vc_assign(c &: VmC, ip &: Interp, a &: at.Ast, n: int):
             ret
         end
         if node.op == tok.TK_ASSIGN:
+            early := vc_effect(a, node.b) and through_captured_base(a, target)
+            if early and not captured_base(a, tn.a):
+                vc_escape_stmt(c, n)
+                ret
+            end
+            mut held := 0
+            if early:
+                hb := vc_expr(c, ip, a, tn.a)
+                until hb >= c.top:
+                    _kh := vc_tmp(c)
+                end
+                held = vc_tmp(c)
+                _mh := vc_emit(c, VOP_MOV, held, hb, 0, 0, 0)
+            end
             r3 := vc_expr(c, ip, a, node.b)
             v := vc_tmp(c)
             _cp := vc_emit(c, VOP_COPY, v, r3, 0, 0, 0)
-            ob := vc_expr(c, ip, a, tn.a)
+            ob := early ? held : vc_expr(c, ip, a, tn.a)
             _sf := vc_emit(c, VOP_SETFIELD, ob, vc_ks(c, tn.name), v, target, 0)
             c.top = save
             ret
@@ -1297,6 +1438,10 @@ func vc_assign(c &: VmC, ip &: Interp, a &: at.Ast, n: int):
         cur := vc_tmp(c)
         _fd := vc_emit(c, VOP_FIELD, cur, obr, vc_ks(c, tn.name), target, 0)
         r4 := vc_expr(c, ip, a, node.b)
+        if vc_effect(a, node.b) and pure_place(a, tn.a):
+            ob4 := vc_expr(c, ip, a, tn.a)
+            _mo2 := vc_emit(c, VOP_MOV, obr, ob4, 0, 0, 0)
+        end
         _cb2 := vc_emit(c, VOP_CBIN, cur, cur, r4, compound_base(node.op), n)
         _sf2 := vc_emit(c, VOP_SETFIELD, obr, vc_ks(c, tn.name), cur, target, 0)
         c.top = save
@@ -1304,6 +1449,11 @@ func vc_assign(c &: VmC, ip &: Interp, a &: at.Ast, n: int):
     end
     if tn.kind == at.AST_INDEX:
         if node.op == tok.TK_ASSIGN:
+            if captured_base(a, tn.a) and (vc_effect(a, node.b) or vc_effect(a, tn.b)):
+                vc_assign_captured(c, ip, a, n)
+                c.top = save
+                ret
+            end
             mut keys := Vector {} as Vector<int>
             defer keys.Free()
             if assign_holds_keys(a, target, node.b, keys):
@@ -1320,15 +1470,33 @@ func vc_assign(c &: VmC, ip &: Interp, a &: at.Ast, n: int):
             c.top = save
             ret
         end
-        b2 := vc_expr(c, ip, a, tn.a)
+        captured := captured_base(a, tn.a)
+        stable := not captured and pure_place(a, tn.a)
+        if not stable and not captured and vc_effect(a, node.b) and stable_target(a, target):
+            vc_compound_nested(c, ip, a, n)
+            c.top = save
+            ret
+        end
         br := vc_tmp(c)
-        _mb := vc_emit(c, VOP_MOV, br, b2, 0, 0, 0)
-        ix2 := vc_expr(c, ip, a, tn.b)
         ixr := vc_tmp(c)
-        _mi := vc_emit(c, VOP_MOV, ixr, ix2, 0, 0, 0)
+        if stable and vc_effect(a, tn.b):
+            ix1 := vc_expr(c, ip, a, tn.b)
+            _mi1 := vc_emit(c, VOP_MOV, ixr, ix1, 0, 0, 0)
+            b1 := vc_expr(c, ip, a, tn.a)
+            _mb1 := vc_emit(c, VOP_MOV, br, b1, 0, 0, 0)
+        else:
+            b2 := vc_expr(c, ip, a, tn.a)
+            _mb := vc_emit(c, VOP_MOV, br, b2, 0, 0, 0)
+            ix2 := vc_expr(c, ip, a, tn.b)
+            _mi := vc_emit(c, VOP_MOV, ixr, ix2, 0, 0, 0)
+        end
         cur2 := vc_tmp(c)
         _il := vc_emit(c, VOP_IDXLOC, cur2, br, ixr, target, 0)
         r6 := vc_expr(c, ip, a, node.b)
+        if stable and vc_effect(a, node.b):
+            b3 := vc_expr(c, ip, a, tn.a)
+            _mb3 := vc_emit(c, VOP_MOV, br, b3, 0, 0, 0)
+        end
         _cb3 := vc_emit(c, VOP_CBIN, cur2, cur2, r6, compound_base(node.op), n)
         _st2 := vc_emit(c, VOP_STIDX, br, ixr, cur2, target, 1)
         c.top = save

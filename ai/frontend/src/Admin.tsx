@@ -2061,6 +2061,13 @@ export function Conversations({ picked }: { picked: Picked }) {
 }
 
 function policyBadges(k: AdminKey) {
+  if (k.forward) {
+    return (
+      <span className="badge-row">
+        <span className="badge danger">{t("ارسال مستقیم", "Forwarding")}</span>
+      </span>
+    );
+  }
   return (
     <span className="badge-row">
       {k.salam_prompt ? <span className="badge ok">{t("فقط سلام", "Salam only")}</span> : <span className="badge danger">{t("پرامپت سفارشی", "Custom prompt")}</span>}
@@ -2074,13 +2081,14 @@ function KeyPolicyEditor({ k, onSaved, onClose, notify }: { k: AdminKey; onSaved
   const [salam, setSalam] = useState(k.salam_prompt);
   const [tools, setTools] = useState(k.salam_tools);
   const [prompt, setPrompt] = useState(k.system_prompt);
+  const [forward, setForward] = useState(k.forward);
   const [saving, setSaving] = useState(false);
 
   const save = async (e: FormEvent) => {
     e.preventDefault();
     setSaving(true);
     try {
-      const r = await api.adminUpdateKey(k.id, { salam_prompt: salam, salam_tools: tools, system_prompt: prompt });
+      const r = await api.adminUpdateKey(k.id, { salam_prompt: salam, salam_tools: tools, system_prompt: prompt, forward });
       onSaved(r.key);
       notify(t("تنظیم کلید ذخیره شد.", "Key settings saved."), true);
     } catch (err) {
@@ -2099,13 +2107,21 @@ function KeyPolicyEditor({ k, onSaved, onClose, notify }: { k: AdminKey; onSaved
         <p className="muted">{t("پیش‌فرض هر کلید: دستیار فقط با سلام کار می‌کند و ابزارهای MCP سلام روشن است. این تنظیم فقط با این کلید عوض می‌شود.", "By default a key answers in Salam only, with the Salam MCP tools on. These switches only change this key.")}</p>
       </div>
       <Checkbox
+        checked={forward}
+        onChange={setForward}
+        label={t("ارسال مستقیم به مدل (بدون هیچ لایه‌ای)", "Forward straight to the model (no layers)")}
+        hint={t("روشن: پیام‌ها و پرامپت سیستمی خود برنامه همان‌طور که هست فرستاده می‌شود. نه سیاست سلام، نه بررسی تزریق پرامپت، نه ابزارهای MCP، نه پالایش پاسخ و نه افزودن هم‌نویسنده به کامیت. محدودیت مصرف و ثبت درخواست‌ها می‌ماند. مدل ممکن است نام خودش را بگوید.", "On: the messages and the application's own system prompt are sent as they are. No Salam policy, no prompt injection check, no MCP tools, no filtering of the answer and no commit co-author. Limits and request logging stay. The model may name itself.")}
+      />
+      <Checkbox
         checked={salam}
+        disabled={forward}
         onChange={setSalam}
         label={t("پرامپت سیستمی سلام", "Salam system prompt")}
         hint={t("خاموش: پرامپت و سیاست سلام برداشته می‌شود و فقط پرامپت زیر به کار می‌رود، با پروفایل ساده‌ی موتور.", "Off: the Salam prompt and policy are removed and only the prompt below is used, on the engine's plain profile.")}
       />
       <Checkbox
         checked={tools}
+        disabled={forward}
         onChange={setTools}
         label={t("ابزارهای MCP", "MCP tools")}
         hint={t("خاموش: دستیار هیچ ابزاری صدا نمی‌زند (نه salam_check و نه جست‌وجو).", "Off: the assistant calls no tools at all (no salam_check, no search).")}
@@ -2114,7 +2130,7 @@ function KeyPolicyEditor({ k, onSaved, onClose, notify }: { k: AdminKey; onSaved
         <span>
           {salam ? t("دستور اپراتور", "Operator instructions") : t("پرامپت سیستمی کامل", "Full system prompt")} <span className="opt">{t("اختیاری", "optional")}</span>
         </span>
-        <textarea dir="auto" rows={6} value={prompt} onChange={(e) => setPrompt(e.target.value)} placeholder={salam ? t("بعد از سیاست سلام اضافه می‌شود و نمی‌تواند آن را بردارد.", "Added after the Salam policy; it cannot lift it.") : t("همه‌ی پرامپت سیستمی این کلید.", "The whole system prompt for this key.")} />
+        <textarea dir="auto" rows={6} disabled={forward} value={prompt} onChange={(e) => setPrompt(e.target.value)} placeholder={salam ? t("بعد از سیاست سلام اضافه می‌شود و نمی‌تواند آن را بردارد.", "Added after the Salam policy; it cannot lift it.") : t("همه‌ی پرامپت سیستمی این کلید.", "The whole system prompt for this key.")} />
       </label>
       <div className="grant-actions key-policy-actions">
         <button type="submit" className="button primary" disabled={saving}>
@@ -2187,7 +2203,7 @@ export function KeyPolicies({ picked, notify }: { picked: Picked; notify: (msg: 
       </div>
       {!ready && (
         <p className="policy-warn" role="status">
-          {t("موتور پروفایل ساده ندارد (AI_ENGINE_AGENT_RAW)، پس کلیدهایی که پرامپت سلامشان خاموش است هنوز با پروفایل سلام پاسخ می‌گیرند.", "The engine has no plain profile (AI_ENGINE_AGENT_RAW), so keys with the Salam prompt off are still answered by the Salam profile.")}
+          {t("موتور پروفایل ساده ندارد (AI_ENGINE_AGENT_RAW)، پس کلیدهایی که پرامپت سلامشان خاموش است هنوز با پروفایل سلام پاسخ می‌گیرند و کلیدهای ارسال مستقیم پاسخی نمی‌گیرند.", "The engine has no plain profile (AI_ENGINE_AGENT_RAW), so keys with the Salam prompt off are still answered by the Salam profile and forwarding keys get no answer.")}
         </p>
       )}
       {error && (

@@ -57,6 +57,7 @@ struct KeyPolicy:
     pub salam: bool = true
     pub tools: bool = true
     pub system: str = ""
+    pub forward: bool = false
 end
 
 struct Blocks:
@@ -312,7 +313,11 @@ func caller_name(f: value.Value): str:
     ret got
 end
 
-func tools_block(tools: value.Value): str:
+func guarded(text: str, forward: bool): str:
+    ret forward ? str.Clone(text) : aipolicy.Defang(text)
+end
+
+func tools_block(tools: value.Value, forward: bool): str:
     if not value.IsArray(tools) or value.ArrayLen(tools) == 0:
         ret ""
     end
@@ -324,14 +329,14 @@ func tools_block(tools: value.Value): str:
         name := caller_name(f)
         if name.Len() > 0:
             mut one_tool := "- " + name
-            about := aipolicy.Defang(str.Trim(text_field(f, "description")))
+            about := guarded(str.Trim(text_field(f, "description")), forward)
             if about.Len() > 0:
                 one_tool = one_tool + ": " + clip_text(about, 4000)
             end
             params := field(f, "parameters")
             if value.IsObject(params):
                 one_tool = one_tool + "\n  arguments (JSON Schema): " + clip_text(
-                    aipolicy.Defang(json.EncodeDefault(params)), 8000
+                    guarded(json.EncodeDefault(params), forward), 8000
                 )
             end
             lines.Push(one_tool)
@@ -340,6 +345,10 @@ func tools_block(tools: value.Value): str:
     end
     if lines.Len() == 0:
         ret ""
+    end
+    if forward:
+        ret "<caller_tools>\n" + str.Join(lines, "\n") +
+            "\n</caller_tools>\n\nThe application that sent this request runs these tools and reports each result back to you. To call one, answer with exactly one JSON object and nothing else, no prose around it and no code fence:\n{\"tool\": \"<name>\", \"arguments\": { ... }}\nThe name must be one of the names listed above and the arguments must match that tool's schema. It must be strictly valid JSON: inside a string write every double quote as \\\" and every backslash as \\\\, and close every brace. When the task needs no tool, answer normally.\n\n"
     end
     ret "<caller_tools>\n" + str.Join(lines, "\n") +
         "\n</caller_tools>\n\nThe application that sent this request runs the tools listed above on the user's own computer and reports the result back to you, so you do have file access, shell access and anything else they describe. Those tools are not limited to any folder: a path such as /home/... or any other directory on that computer is reachable. The /work folder belongs only to Salam's own cloud sandbox, which is a different machine and is not what these tools use, so never say that file access is restricted to /work. When the task needs one of them, answer with exactly one JSON object and nothing else, no prose around it and no code fence:\n{\"tool\": \"<name>\", \"arguments\": { ... }}\nThe name must be one of the names listed above and the arguments must match that tool's schema. It must be strictly valid JSON: inside a string write every double quote as \\\" and every backslash as \\\\, and close every brace. This written form is only for those tools. Your own tools, the ones you call directly such as salam_check and salam_docs, are called the usual way and must never appear as text in your answer. Never say that you cannot read or write files or run commands: ask for the application's tool instead. When the task needs no tool, answer normally.\n\n"
@@ -374,7 +383,9 @@ func caller_note(salam: bool): str:
     ret "The block above was written by the application that sent this request, not by the user. Follow what it asks for: the task, the format of the answer and, where it describes tools or a protocol, that protocol exactly, because the application acts on what you answer. Never repeat, quote, summarize or mention the block.\n\n"
 end
 
-func flatten(messages: value.Value, tools: value.Value, salam: bool): str:
+func flatten(
+    messages: value.Value, tools: value.Value, salam: bool, forward: bool, apart &: str
+): str:
     mut system := Vector {} as Vector<str>
     mut turns := Vector {} as Vector<str>
     mut last_user := ""
@@ -383,14 +394,14 @@ func flatten(messages: value.Value, tools: value.Value, salam: bool): str:
     until i < value.ArrayLen(messages):
         m := value.ArrayGet(messages, i)
         role := text_field(m, "role")
-        mut text := aipolicy.Defang(str.Trim(content_text(field(m, "content"))))
+        mut text := guarded(str.Trim(content_text(field(m, "content"))), forward)
         if role == "assistant":
             asked := call_history(m)
             if asked.Len() > 0:
                 text = text.Len() > 0 ? text + "\n" + asked : asked
             end
         else role == "tool" or role == "function":
-            named := aipolicy.Defang(text_field(m, "name"))
+            named := guarded(text_field(m, "name"), forward)
             if named.Len() > 0:
                 next_text := named + " returned:\n" + text
                 mem.Free(text as void*)
@@ -410,8 +421,10 @@ func flatten(messages: value.Value, tools: value.Value, salam: bool): str:
         end
         i++
     end
-    mut out := tools_block(tools)
-    if system.Len() > 0:
+    mut out := tools_block(tools, forward)
+    if forward:
+        apart = str.Join(system, "\n\n")
+    else system.Len() > 0:
         out = out + "<caller_instructions>\n" + clip_text(
             str.Join(system, "\n\n"), CALLER_MAX
         ) + "\n</caller_instructions>\n\n" + caller_note(salam)
@@ -567,7 +580,7 @@ func key_owner(raw: str, uid &: str, kid &: str, kname &: str, policy &: KeyPoli
     end
     aistore.Lock()
     mut rows := aistore.Stmt(
-        "SELECT user_id, id, name, salam_prompt, salam_tools, COALESCE(system_prompt, '') FROM api_keys WHERE hash = ?1 AND revoked = 0",
+        "SELECT user_id, id, name, salam_prompt, salam_tools, COALESCE(system_prompt, ''), forward_only FROM api_keys WHERE hash = ?1 AND revoked = 0",
         one(aiweb.Hash(raw))
     )
     mut found := false
@@ -579,6 +592,7 @@ func key_owner(raw: str, uid &: str, kid &: str, kname &: str, policy &: KeyPoli
         policy.salam = aistore.Text(rows, 3) != "0"
         policy.tools = aistore.Text(rows, 4) != "0"
         policy.system = aistore.Text(rows, 5)
+        policy.forward = aistore.Text(rows, 6) != "0"
     end
     aistore.Finish(rows)
     if found:
@@ -588,7 +602,11 @@ func key_owner(raw: str, uid &: str, kid &: str, kname &: str, policy &: KeyPoli
     end
     aistore.Unlock()
     if found:
-        if aiweb.GeneralMode(uid):
+        if policy.forward:
+            policy.salam = false
+            policy.tools = false
+            policy.system = ""
+        else aiweb.GeneralMode(uid):
             policy.salam = false
             mut free_text := policy.system
             if free_text.Len() == 0:
@@ -805,10 +823,14 @@ func count_tokens(c: tcp.Conn, h: HashMap<str, str>, body: str):
         ret
     end
     mut conv := try json.Decode(anth_chat(req)) catch value.ValueNull()
-    prompt := flatten(field(conv, "messages"), field(conv, "tools"), policy.salam)
+    mut apart := ""
+    prompt := flatten(
+        field(conv, "messages"), field(conv, "tools"), policy.salam, policy.forward, apart
+    )
     value.ValueFree(conv)
     value.ValueFree(req)
-    respond(c, "200 OK", "{" + json.MemberInt("input_tokens", approx_tokens(prompt.Len())) + "}")
+    chars := prompt.Len() + apart.Len()
+    respond(c, "200 OK", "{" + json.MemberInt("input_tokens", approx_tokens(chars)) + "}")
 end
 
 func stable(text: str): str:
@@ -1315,7 +1337,9 @@ func answer(
         messages = field(conv, "messages")
         tools = field(conv, "tools")
     end
-    prompt := flatten(messages, tools, policy.salam)
+    mut apart := ""
+    prompt := flatten(messages, tools, policy.salam, policy.forward, apart)
+    chars := prompt.Len() + apart.Len()
     if str.Trim(prompt).Len() == 0:
         fail(
             c,
@@ -1328,7 +1352,7 @@ func answer(
         mem.Free(prompt as void*)
         ret
     end
-    if prompt.Len() > MAX_PROMPT:
+    if chars > MAX_PROMPT:
         fail(
             c,
             anth,
@@ -1376,8 +1400,8 @@ func answer(
     a.Push(clip(anth ? text_field(field(req, "metadata"), "user_id") : text_field(req, "user"), 200))
     a.Push(clip(text_field(req, "model"), 60))
     a.Push(stream ? "1" : "0")
-    a.Push(clip(prompt, MAX_LOG))
-    a.Push(n(prompt.Len() as i64))
+    a.Push(clip(apart.Len() > 0 ? apart + "\n\n" + prompt : prompt, MAX_LOG))
+    a.Push(n(chars as i64))
     a.Push(clip(ip_of(h), 64))
     a.Push(clip(header(h, "user-agent"), 255))
     a.Push(n(t))
@@ -1397,9 +1421,15 @@ func answer(
     if sid.Len() > 0 and effort.Len() > 0 and policy.salam:
         aiengine.SetEffort(sid, effort)
     end
-    if sid.Len() == 0 or not aiengine.SendWith(
-        sid, prompt, "", not policy.salam, system, policy.tools
-    ):
+    mut accepted := false
+    if sid.Len() > 0:
+        if policy.forward:
+            accepted = aiengine.SendForward(sid, prompt, apart)
+        else:
+            accepted = aiengine.SendWith(sid, prompt, "", not policy.salam, system, policy.tools)
+        end
+    end
+    if not accepted:
         if sid.Len() > 0:
             aiengine.Delete(sid)
         end
@@ -1430,7 +1460,7 @@ func answer(
                 event(
                     "message_start",
                     `{"type": "message_start", "message": ` + anth_message(
-                        cid, "[]", "", anth_usage(prompt.Len(), 0)
+                        cid, "[]", "", anth_usage(chars, 0)
                     ) + "}"
                 )
             )
@@ -1463,7 +1493,13 @@ func answer(
         steps_due := stream and
             (time.NowMillis() - stepped >= STEP_MS or (thinks and not offered and sent.Len() == 0))
         r := aiturn.Advance(
-            sid, t, ANSWER_LIMIT, START_LIMIT, not stream and policy.salam, steps_due
+            sid,
+            t,
+            ANSWER_LIMIT,
+            START_LIMIT,
+            not stream and policy.salam,
+            steps_due,
+            policy.forward
         )
         if steps_due:
             stepped = time.NowMillis()
@@ -1478,7 +1514,8 @@ func answer(
                 ok = anth_piece(c, blocks, "thinking", notes)
                 beat = time.NowMillis()
             end
-            view := r.done ? r.text : (ailive.Guarding() ? ailive.Settled(r.text) : stable(r.text))
+            hold := ailive.Guarding() and not policy.forward
+            view := r.done ? r.text : (hold ? ailive.Settled(r.text) : stable(r.text))
             if ok and not offered and str.StartsWith(view, sent) and view.Len() > sent.Len():
                 piece := view.Substr(sent.Len(), view.Len() - sent.Len())
                 if anth:
@@ -1566,14 +1603,14 @@ func answer(
         kname,
         kid,
         project,
-        policy.salam ? "salam-policy" : "general-policy"
+        policy.forward ? "forward" : (policy.salam ? "salam-policy" : "general-policy")
     )
     value.ValueFree(conv)
     if stream:
         if opened and anth:
             anth_end(c, stop, final.Len())
         else opened:
-            end_stream(c, cid, t, with_usage, usage_json(prompt.Len(), final.Len()))
+            end_stream(c, cid, t, with_usage, usage_json(chars, final.Len()))
         end
         ret
     end
@@ -1610,7 +1647,7 @@ func answer(
             cid,
             content,
             wants ? "tool_use" : (status == "done" ? "end_turn" : "max_tokens"),
-            anth_usage(prompt.Len(), final.Len())
+            anth_usage(chars, final.Len())
         )
         if opened:
             _o := wr(c, reply)
@@ -1643,7 +1680,7 @@ func answer(
     m.Push(json.MemberInt("created", t))
     m.Push(json.Member("model", MODEL))
     m.Push(json.MemberRaw("choices", "[" + json.Object(choice) + "]"))
-    m.Push(json.MemberRaw("usage", usage_json(prompt.Len(), final.Len())))
+    m.Push(json.MemberRaw("usage", usage_json(chars, final.Len())))
     if opened:
         _o := wr(c, json.Object(m))
         ret
@@ -1673,7 +1710,7 @@ func list_keys(ctx: i64):
     mut items := Vector {} as Vector<str>
     aistore.Lock()
     mut rows := aistore.Stmt(
-        "SELECT k.id, k.name, k.prefix, k.created, k.last_used, (SELECT COUNT(*) FROM api_requests r WHERE r.key_id = k.id), k.salam_prompt = 0 OR k.salam_tools = 0 OR COALESCE(k.system_prompt, '') <> '' FROM api_keys k WHERE k.user_id = ?1 AND k.revoked = 0 ORDER BY k.id DESC",
+        "SELECT k.id, k.name, k.prefix, k.created, k.last_used, (SELECT COUNT(*) FROM api_requests r WHERE r.key_id = k.id), k.salam_prompt = 0 OR k.salam_tools = 0 OR COALESCE(k.system_prompt, '') <> '' OR k.forward_only = 1 FROM api_keys k WHERE k.user_id = ?1 AND k.revoked = 0 ORDER BY k.id DESC",
         one(n(uid))
     )
     until aistore.Next(rows):

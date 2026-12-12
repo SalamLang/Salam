@@ -186,28 +186,41 @@ func jsg_late_call(
     end
     cv := at.Get(a, call)
     mut late := false
+    mut moved := false
+    mut has_ref := false
     repeat cv.list.Len() in i:
         arg := cv.list.Get(i)
         av := at.Get(a, arg)
         if av.ref_arg or av.ref_arg_ptr:
-            ret ""
+            has_ref = true
+            continue
+        end
+        if jsg_element_moves(g, s, a, obj, arg):
+            moved = true
         end
         if jsg_may_rebind(g, s, a, obj, arg):
             late = true
         end
     end
-    if not late:
+    if not moved and (has_ref or not late):
         ret ""
+    end
+    mut args := Vector {} as Vector<int>
+    defer args.Free()
+    if moved:
+        jsg_chain_indexes(a, obj, args)
+    end
+    repeat cv.list.Len() in j:
+        av2 := at.Get(a, cv.list.Get(j))
+        if not (av2.ref_arg or av2.ref_arg_ptr) and av2.kind != at.AST_LITERAL:
+            args.Push(cv.list.Get(j))
+        end
     end
     mut names := ""
     mut vals := ""
     mut held := Vector {} as Vector<int>
     defer held.Free()
-    repeat cv.list.Len() in k:
-        arg2 := cv.list.Get(k)
-        if at.KindOf(a, arg2) == at.AST_LITERAL:
-            continue
-        end
+    each arg2 in args:
         name := jsg_fresh(g, "__at")
         sep := held.Len() > 0 ? ", " : ""
         vals = vals + sep + jsg_expr_p(g, s, a, arg2, 0)
@@ -220,6 +233,54 @@ func jsg_late_call(
         g.expr_ovr.Remove(bound)
     end
     ret "((" + names + ") => " + body + ")(" + vals + ")"
+end
+
+func jsg_element_moves(g &: Jg, s &: sm.Sema, a &: at.Ast, base: int, e: int): bool:
+    if base == 0 or e == 0:
+        ret false
+    end
+    mut cur := base
+    mut element := false
+    until true:
+        n := at.Get(a, cur)
+        if n.kind == at.AST_IDENTIFIER or n.kind == at.AST_THIS:
+            break
+        end
+        if n.a == 0:
+            ret false
+        end
+        bts := at.Get(a, n.a).type_str
+        if n.kind == at.AST_INDEX and cg_is_vector_ts(s, bts):
+            element = true
+        else n.kind == at.AST_INDEX and not jsg_is_fixed_array_ts(bts):
+            ret false
+        else n.kind != at.AST_INDEX and (n.kind != at.AST_MEMBER or str.EndsWith(bts, "*")):
+            ret false
+        end
+        cur = n.a
+    end
+    root := at.Get(a, cur)
+    if not element or root.unwrap_subj:
+        ret false
+    end
+    if root.kind == at.AST_THIS:
+        ret jsg_disturbs(g, s, a, e, "", true, false)
+    end
+    ret jsg_disturbs(g, s, a, e, root.name, not local_known(g, root.name), true)
+end
+
+func jsg_chain_indexes(a &: at.Ast, n: int, found &: Vector<int>):
+    if n == 0:
+        ret
+    end
+    nn := at.Get(a, n)
+    if nn.kind != at.AST_INDEX and nn.kind != at.AST_MEMBER:
+        ret
+    end
+    jsg_chain_indexes(a, nn.a, found)
+    if nn.kind == at.AST_INDEX and nn.b != 0 and at.KindOf(a, nn.b) != at.AST_LITERAL:
+        found.Push(nn.b)
+    end
 end
 
 func jsg_late_store(g &: Jg, s &: sm.Sema, a &: at.Ast, id: int, target: int): bool:
@@ -249,16 +310,24 @@ func jsg_late_store(g &: Jg, s &: sm.Sema, a &: at.Ast, id: int, target: int): b
     else t.kind != at.AST_MEMBER or str.EndsWith(bts, "*"):
         ret false
     end
-    if not (jsg_may_rebind(g, s, a, t.a, index) or jsg_may_rebind(g, s, a, t.a, rhs)):
+    moved := jsg_element_moves(g, s, a, t.a, index) or jsg_element_moves(g, s, a, t.a, rhs)
+    if not (moved or jsg_may_rebind(g, s, a, t.a, index) or jsg_may_rebind(g, s, a, t.a, rhs)):
         ret false
+    end
+    mut held := Vector {} as Vector<int>
+    defer held.Free()
+    if moved:
+        jsg_chain_indexes(a, t.a, held)
+    end
+    if index != 0 and at.KindOf(a, index) != at.AST_LITERAL:
+        held.Push(index)
     end
     cg_line(g, "{")
     g.indent++
-    hold_index := index != 0 and at.KindOf(a, index) != at.AST_LITERAL
-    if hold_index:
+    each ix in held:
         iv := jsg_fresh(g, "__at")
-        cg_line(g, "const " + iv + " = " + jsg_expr(g, s, a, index) + ";")
-        g.expr_ovr.Put(index, iv)
+        cg_line(g, "const " + iv + " = " + jsg_expr(g, s, a, ix) + ";")
+        g.expr_ovr.Put(ix, iv)
     end
     if rhs == 0:
         jsg_stmt(g, s, a, id)
@@ -295,8 +364,8 @@ func jsg_late_store(g &: Jg, s &: sm.Sema, a &: at.Ast, id: int, target: int): b
             cg_line(g, jsg_expr(g, s, a, target) + " = " + old + ";")
         end
     end
-    if hold_index:
-        g.expr_ovr.Remove(index)
+    each bound in held:
+        g.expr_ovr.Remove(bound)
     end
     g.indent--
     cg_line(g, "}")

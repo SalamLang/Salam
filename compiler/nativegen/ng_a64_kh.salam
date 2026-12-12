@@ -1,0 +1,365 @@
+package nativegen
+
+const A64_KH_MAX := 4
+
+pub struct A64Kh:
+    pub pos: Vector<int> = Vector {}
+    pub key: Vector<i64> = Vector {}
+    pub reg: Vector<int> = Vector {}
+    pub lp: Vector<int> = Vector {}
+    pub inner: Vector<int> = Vector {}
+    pub ren: Vector<int> = Vector {}
+    pub mib: Vector<int> = Vector {}
+    pub ndef: Vector<int> = Vector {}
+    pub cand: Vector<i64> = Vector {}
+    pub cuse: Vector<int> = Vector {}
+end
+
+func a64_mov_words(v0: i64, x: bool): int:
+    mut v := v0
+    if not x:
+        v &= (0xFFFFFFFF as i64)
+    end
+    nh := x ? 4 : 2
+    mut nz := 0
+    mut nf := 0
+    repeat nh in k:
+        h := (v >> ((16 * k) as i64)) & (0xFFFF as i64)
+        if h != (0 as i64):
+            nz++
+        end
+        if h != (0xFFFF as i64):
+            nf++
+        end
+    end
+    if nf < nz and nf <= 1:
+        ret 1
+    end
+    ret nz < 1 ? 1 : nz
+end
+
+func a64_addsub_cheap(v: i64, cmp: bool): bool:
+    if v >= (0 as i64) and v < (4096 as i64):
+        ret true
+    end
+    if v < (0 as i64) and v > (-4096 as i64):
+        ret true
+    end
+    if v >= (0 as i64) and (v & (0xFFF as i64)) == (0 as i64) and v < (0x1000000 as i64):
+        ret true
+    end
+    ret not cmp and v < (0 as i64) and ((-v) & (0xFFF as i64)) == (0 as i64) and
+        v > (-0x1000000 as i64)
+end
+
+func a64_kh_key_v(op: int, sz: int, mk: int, r0: int, r1: int, c: int, imm: i64): i64:
+    if sz < 4 or mk != MK_NONE or r0 < 0 or r0 == RSP:
+        ret -1
+    end
+    x := sz == 8
+    v := x ? imm : (imm & (0xFFFFFFFF as i64))
+    if op == M_MOV_RI:
+        if a64_mov_words(v, x) < 2:
+            ret -1
+        end
+        ret v
+    end
+    if op == M_IMUL_RRI:
+        ret r1 < 0 or r1 == RSP ? (-1 as i64) : v
+    end
+    if op != M_ALU_RI:
+        ret -1
+    end
+    if c == ALU_ADD or c == ALU_SUB or c == ALU_CMP:
+        if a64_addsub_cheap(x ? imm : norm32(imm), c == ALU_CMP):
+            ret -1
+        end
+        ret v
+    end
+    if c == ALU_AND or c == ALU_OR or c == ALU_XOR:
+        if a64_logimm(imm, x) >= 0:
+            ret -1
+        end
+        ret v
+    end
+    ret -1
+end
+
+func a64_kh_key(g &: Ng, i: int): i64:
+    ret a64_kh_key_v(
+        g.mc.op[i], g.mc.sz[i], g.mc.mk[i], g.mc.r0[i], g.mc.r1[i], g.mc.cc[i], g.mc.imm[i]
+    )
+end
+
+func a64_kh_key_of(o &: Mc, i: int): i64:
+    ret a64_kh_key_v(o.op[i], o.sz[i], o.mk[i], o.r0[i], o.r1[i], o.cc[i], o.imm[i])
+end
+
+func a64_kh_note(k &: A64Kh, v: i64):
+    repeat k.cand.Len() in q:
+        if k.cand[q] == v:
+            k.cuse[q] = k.cuse[q] + 1
+            ret
+        end
+    end
+    k.cand.Push(v)
+    k.cuse.Push(1)
+end
+
+func a64_kh_reg(k &: A64Kh, lp: int, v: i64): int:
+    repeat k.key.Len() in q:
+        if k.lp[q] == lp and k.key[q] == v:
+            ret k.reg[q]
+        end
+    end
+    ret -1
+end
+
+func a64_kh_plan(g &: Ng, k &: A64Kh): bool:
+    nb := g.b_first.Len()
+    mut l := Lp {}
+    repeat nb:
+        l.inl.Push(0)
+        k.inner.Push(-1)
+    end
+    lp_find(g, l)
+    nl := l.head.Len()
+    mut sz := Vector {} as Vector<int>
+    mut mark := 0
+    repeat nl in q:
+        mark++
+        sz.Push(lp_body(g, l, l.head[q], mark))
+        repeat nb in b:
+            if l.inl[b] == mark:
+                cl := k.inner[b]
+                if cl < 0 or sz[cl] > sz[q]:
+                    k.inner[b] = q
+                end
+            end
+        end
+    end
+    mut seen2 := Vector {} as Vector<int>
+    repeat g.v_kind.Len():
+        seen2.Push(0)
+    end
+    mut any := false
+    repeat nl in q2:
+        h := l.head[q2]
+        mark++
+        _n := lp_body(g, l, h, mark)
+        p := lp_outside_pred(g, l, h, mark)
+        if p < 0 or p >= g.mc.bstart.Len() or g.mc.bstart[p] < 0 or g.mc.bstart[h] < 0:
+            continue
+        end
+        pt := g.b_last[p]
+        if pt < 0 or g.i_op[pt] != OP_BR or g.i_b[pt] != h:
+            continue
+        end
+        live := lp_pressure(g, l, mark, h, seen2, q2 + 1)
+        mut budget := 12 - live
+        if budget > A64_KH_MAX:
+            budget = A64_KH_MAX
+        end
+        if budget <= 0:
+            continue
+        end
+        k.cand.Clear()
+        k.cuse.Clear()
+        mut calls := false
+        repeat nb in b:
+            if k.inner[b] != q2 or g.mc.bstart[b] < 0:
+                continue
+            end
+            mut i := g.mc.bstart[b]
+            until i < g.mc.bend[b]:
+                if g.mc.op[i] == M_CALL or g.mc.op[i] == M_CALLR:
+                    calls = true
+                end
+                kv := a64_kh_key(g, i)
+                if kv != (-1 as i64):
+                    a64_kh_note(k, kv)
+                end
+                i++
+            end
+        end
+        if calls and budget > 2:
+            budget = 2
+        end
+        mut at := g.mc.bend[p]
+        if at > g.mc.bstart[p] and g.mc.op[at - 1] == M_JMP:
+            at--
+        end
+        until budget > 0 and k.cand.Len() > 0:
+            mut best := -1
+            repeat k.cand.Len() in c:
+                if best < 0 or k.cuse[c] > k.cuse[best]:
+                    best = c
+                end
+            end
+            v := k.cand[best]
+            _rc := k.cand.RemoveAt(best)
+            _ru := k.cuse.RemoveAt(best)
+            if calls and a64_mov_words(v, true) < 2:
+                continue
+            end
+            k.pos.Push(at)
+            k.key.Push(v)
+            k.reg.Push(gpr(g))
+            k.lp.Push(q2)
+            budget--
+            any = true
+        end
+    end
+    seen2.Free()
+    sz.Free()
+    l.head.Free()
+    l.size.Free()
+    l.inl.Free()
+    l.wl.Free()
+    l.succ.Free()
+    ret any
+end
+
+func a64_kh_rename(k &: A64Kh, r: int): int:
+    if r >= VBASE and r < k.ren.Len() and k.ren[r] >= 0:
+        ret k.ren[r]
+    end
+    ret r
+end
+
+func a64_const_hoist(g &: Ng):
+    if g.fv_val.Len() > 0 or g.mc.bstart.Len() != g.b_first.Len():
+        ret
+    end
+    mut k := A64Kh {}
+    if not a64_kh_plan(g, k):
+        k.inner.Free()
+        ret
+    end
+    nv := g.mc.vcls.Len()
+    repeat nv:
+        k.ren.Push(-1)
+        k.ndef.Push(0)
+    end
+    mut uses := Vector {} as Vector<int>
+    mut defs := Vector {} as Vector<int>
+    repeat g.mc.op.Len() in i0:
+        uses.Clear()
+        defs.Clear()
+        mi_regs(g, i0, uses, defs)
+        each d in defs:
+            if d >= VBASE and d < nv:
+                k.ndef[d] = k.ndef[d] + 1
+            end
+        end
+    end
+    uses.Free()
+    defs.Free()
+    repeat g.mc.op.Len():
+        k.mib.Push(-1)
+    end
+    repeat g.mc.bstart.Len() in b0:
+        if g.mc.bstart[b0] >= 0:
+            mut t := g.mc.bstart[b0]
+            until t < g.mc.bend[b0]:
+                k.mib[t] = b0
+                t++
+            end
+        end
+    end
+    mut o := mc_take(g)
+    n := o.op.Len()
+    mut nidx := Vector {} as Vector<int>
+    g.mc_dv = -1
+    sv_isy := g.isy
+    g.isy = false
+    repeat n + 1 in i:
+        repeat k.pos.Len() in q:
+            if k.pos[q] == i:
+                g.mc_loc = i < n ? o.loc[i] : -1
+                _m := e_ri(g, M_MOV_RI, 8, k.reg[q], k.key[q])
+            end
+        end
+        nidx.Push(g.mc.op.Len())
+        if i == n:
+            break
+        end
+        g.mc_loc = o.loc[i]
+        op := o.op[i]
+        mut b := -1
+        if op == M_MOV_RI or op == M_ALU_RI or op == M_IMUL_RRI:
+            b = 0
+        end
+        mut lpq := -1
+        mut v := -1 as i64
+        if b == 0:
+            v = a64_kh_key_of(o, i)
+            if k.mib[i] >= 0:
+                lpq = k.inner[k.mib[i]]
+            end
+        end
+        mut hr := -1
+        if lpq >= 0 and v != (-1 as i64):
+            hr = a64_kh_reg(k, lpq, v)
+        end
+        if hr < 0:
+            _c := mi_clone(g, o, i)
+            continue
+        end
+        if op == M_MOV_RI:
+            d := o.r0[i]
+            if d >= VBASE and d < nv and k.ndef[d] == 1:
+                k.ren[d] = hr
+            else:
+                _c2 := e_rr(g, M_COPY, 8, d, hr)
+            end
+            continue
+        end
+        if op == M_ALU_RI:
+            j := mi_clone(g, o, i)
+            g.mc.op[j] = M_ALU_RR
+            g.mc.r1[j] = hr
+            g.mc.imm[j] = 0 as i64
+            continue
+        end
+        if o.r0[i] != o.r1[i]:
+            _c3 := e_rr(g, M_COPY, 8, o.r0[i], o.r1[i])
+        end
+        j2 := mi_clone(g, o, i)
+        g.mc.op[j2] = M_IMUL_RR
+        g.mc.r1[j2] = hr
+        g.mc.imm[j2] = 0 as i64
+    end
+    g.isy = sv_isy
+    repeat g.mc.bstart.Len() in bb:
+        if g.mc.bstart[bb] >= 0:
+            g.mc.bstart[bb] = nidx[g.mc.bstart[bb]]
+            g.mc.bend[bb] = nidx[g.mc.bend[bb]]
+        end
+    end
+    repeat g.mc.op.Len() in r:
+        g.mc.r0[r] = a64_kh_rename(k, g.mc.r0[r])
+        g.mc.r1[r] = a64_kh_rename(k, g.mc.r1[r])
+        if g.mc.op[r] == M_VBLEND:
+            g.mc.r2[r] = a64_kh_rename(k, g.mc.r2[r])
+        end
+        if g.mc.mk[r] == MK_BI:
+            g.mc.mb[r] = a64_kh_rename(k, g.mc.mb[r])
+        end
+        if g.mc.mk[r] == MK_BI or g.mc.mk[r] == MK_FRAME:
+            g.mc.mi[r] = a64_kh_rename(k, g.mc.mi[r])
+        end
+    end
+    mc_free_arrays(o)
+    nidx.Free()
+    k.pos.Free()
+    k.key.Free()
+    k.reg.Free()
+    k.lp.Free()
+    k.inner.Free()
+    k.ren.Free()
+    k.mib.Free()
+    k.ndef.Free()
+    k.cand.Free()
+    k.cuse.Free()
+end

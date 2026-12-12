@@ -186,6 +186,67 @@ func arm_gp_store_at(a &: Arm, rt: int, sz: int, base0: int, off0: i64):
     ldst_half(a, false, 11, rt, base, off)
 end
 
+func arm_pair_mem(g &: Ng, a &: Arm, i: int): bool:
+    op := g.mc.op[i]
+    if (op != M_LD and op != M_ST) or a.pred or g.mc.sz[i] != 4 or not arm_ri_form(g, i) or
+        a_lsz(g.mc.ms[i]) != 3:
+        ret false
+    end
+    d := g.mc.md[i]
+    if d < (0 as i64) or d > (248 as i64):
+        ret false
+    end
+    n := g.mc.op.Len()
+    mut j := i + 1
+    until j < n and (g.mc.op[j] == M_NOP or g.mc.op[j] == M_COPY):
+        j++
+    end
+    if j >= n or g.mc.op[j] != op or g.mc.sz[j] != 4 or g.mc.mk[j] != MK_BI or
+        g.mc.mb[j] != g.mc.mb[i] or g.mc.mi[j] != g.mc.mi[i] or g.mc.ms[j] != g.mc.ms[i] or
+        g.mc.md[j] != d + (4 as i64):
+        ret false
+    end
+    b := g.mc.mb[i]
+    x := g.mc.mi[i]
+    lo := op == M_LD ? g.mc.r0[i] : g.mc.r1[i]
+    hi := op == M_LD ? g.mc.r0[j] : g.mc.r1[j]
+    rl := arm_r(lo)
+    rh := arm_r(hi)
+    dual := d != (0 as i64)
+    if dual and ((rl & 1) != 0 or rh != rl + 1 or rl >= 12):
+        ret false
+    end
+    if rl >= rh or rh == 15 or rl == 13 or rh == 13 or (op == M_LD and (lo == b or lo == x)):
+        ret false
+    end
+    if a.aip_b != b or a.aip_i != x or a.aip_s != 3:
+        arm_dps(a, 4, false, AIP, arm_r(b), arm_r(x), 0, 3)
+    end
+    if dual:
+        base2 := op == M_LD ? (0xE1C000D0 as i64) : (0xE1C000F0 as i64)
+        arm_w(
+            a,
+            base2 | ((AIP as i64) << (16 as i64)) | ((rl as i64) << (12 as i64)) | ((d >> (4 as i64)) << (8 as i64)) | (d & (15 as i64))
+        )
+    else:
+        base := op == M_LD ? (0xE8900000 as i64) : (0xE8800000 as i64)
+        arm_w(
+            a,
+            base | ((AIP as i64) << (16 as i64)) | ((1 as i64) << (rl as i64)) | ((1 as i64) << (rh as i64))
+        )
+    end
+    a.aip_b = b
+    a.aip_i = x
+    a.aip_s = 3
+    if op == M_LD and (hi == b or hi == x):
+        a.aip_b = -2
+    end
+    a.rn = -1
+    a.dn = -1
+    a.upto = j + 1
+    ret true
+end
+
 func arm_gp_store(g &: Ng, a &: Arm, i: int, rt: int, sz: int):
     if (sz >= 4 or sz == 1) and arm_ri_form(g, i) and g.mc.md[i] == (0 as i64):
         ldst_reg(a, false, sz == 1, rt, arm_r(g.mc.mb[i]), arm_r(g.mc.mi[i]), a_lsz(g.mc.ms[i]))

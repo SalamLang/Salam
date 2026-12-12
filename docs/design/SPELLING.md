@@ -50,11 +50,11 @@ own lowercase names and are not reported.
 
 `--spelling=MODE` controls it:
 
-| Mode               | Effect                  |
-| ------------------ | ----------------------- |
-| `error` (default)  | E349, the build stops   |
-| `warn`             | W175, the call compiles |
-| `off`              | silent                  |
+| Mode              | Effect                  |
+| ----------------- | ----------------------- |
+| `error` (default) | E349, the build stops   |
+| `warn`            | W175, the call compiles |
+| `off`             | silent                  |
 
 ## Bootstrap order
 

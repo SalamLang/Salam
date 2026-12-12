@@ -16,6 +16,8 @@ const A64_OFF_F3OP := 1024
 const A64_OFF_FMOV := 2048
 const A64_OFF_XZ := 4096
 const A64_OFF_CMPM := 8192
+const A64_OFF_BYTE := 65536
+const A64_OFF_MVN := 131072
 const A64_EXT_UXTW := 0x4000
 const A64_EXT_SXTW := 0xC000
 const A64_MULH_U := 512
@@ -68,6 +70,12 @@ func a64_off_bits(off: str): int:
     end
     if str.Contains(off, "a64cmpm"):
         b |= A64_OFF_CMPM
+    end
+    if str.Contains(off, "a64byte"):
+        b |= A64_OFF_BYTE
+    end
+    if str.Contains(off, "a64mvn"):
+        b |= A64_OFF_MVN
     end
     ret b
 end
@@ -346,6 +354,140 @@ func a64_label_pos(g &: Ng, lpos &: Vector<int>):
     end
 end
 
+func a64_narrow_op(op: int): bool:
+    ret op == M_TEST_RR or op == M_TEST_RI or op == M_ALU_RR or op == M_ALU_RI or
+        op == M_ALU_RM or op == M_ALU_MR or op == M_ALU_MI
+end
+
+func a64_cc_exts(cc: int): int:
+    if cc == X_E or cc == X_NE:
+        ret 3
+    end
+    if cc == X_B or cc == X_AE or cc == X_BE or cc == X_A:
+        ret 1
+    end
+    if cc == X_L or cc == X_GE or cc == X_LE or cc == X_G:
+        ret 2
+    end
+    ret 0
+end
+
+func a64_flag_exts(g &: Ng, lpos &: Vector<int>, k0: int, depth: int): int:
+    n := g.mc.op.Len()
+    mut k := k0
+    mut steps := 0
+    mut ok := 3
+    until ok != 0 and k < n and steps < 64:
+        op := g.mc.op[k]
+        if is_flag_use(op):
+            ok &= a64_cc_exts(g.mc.cc[k])
+            if op == M_JCC:
+                t := g.mc.tgt[k]
+                if depth >= 3 or t < 0 or t >= lpos.Len() or lpos[t] < 0:
+                    ret 0
+                end
+                ok &= a64_flag_exts(g, lpos, lpos[t], depth + 1)
+            end
+        else a64_flag_read(g, k):
+            ret 0
+        end
+        if op == M_RET or op == M_CALL or op == M_CALLR or flag_kind(g, k) >= 0:
+            ret ok
+        end
+        if op == M_JMP:
+            t2 := g.mc.tgt[k]
+            if t2 < 0 or t2 >= lpos.Len() or lpos[t2] < 0:
+                ret 0
+            end
+            k = lpos[t2]
+        else:
+            k++
+        end
+        steps++
+    end
+    ret k >= n ? ok : 0
+end
+
+func a64_zext_reg(g &: Ng, i: int, r: int, sz: int): bool:
+    mut uses := Vector {} as Vector<int>
+    mut defs := Vector {} as Vector<int>
+    mut k := i - 1
+    mut steps := 0
+    mut yes := false
+    until k >= 0 and steps < 8:
+        op := g.mc.op[k]
+        if op == M_LABEL or op == M_CALL or op == M_CALLR:
+            break
+        end
+        if op != M_NOP:
+            mi_regs(g, k, uses, defs)
+            if a64_has(defs, r):
+                yes = (op == M_LD and g.mc.sz[k] <= sz) or (op == M_LDZX and g.mc.sz2[k] <= sz)
+                break
+            end
+            steps++
+        end
+        k--
+    end
+    uses.Free()
+    defs.Free()
+    ret yes
+end
+
+func a64_narrow(g &: Ng, a &: A64, i: int, ra: int, rb: int, imm: i64, use_imm: bool, test: bool,
+    zx: bool):
+    sz := g.mc.sz[i]
+    md := i < a.nc.Len() ? a.nc[i] : 0
+    if md == 0 or (test and (md & 1) == 0):
+        a_narrow_cmp(a, sz, ra, rb, imm, use_imm, test)
+        ret
+    end
+    bits := 8 * sz
+    mask := sz == 1 ? (0xFF as i64) : (0xFFFF as i64)
+    signed := (md & 1) == 0
+    if test:
+        mut r := ra
+        if not use_imm and ra != rb:
+            a_logic_rr(a, ALU_AND, AX16, ra, rb, false, false)
+            r = AX16
+        end
+        v := use_imm ? (imm & mask) : mask
+        e := a64_logimm(v, false)
+        if e >= 0:
+            a64_logic_imm(a, ALU_AND, AZR, r, e, true, false)
+        else:
+            a_mov_imm(a, AX17, v, false)
+            aw(a, (0x6A000000 as i64) | rd_rn_rm(AZR, r, AX17))
+        end
+        ret
+    end
+    mut x := ra
+    if signed or not zx:
+        a_ext(a, AX16, ra, sz, signed, false)
+        x = AX16
+    end
+    if use_imm:
+        mut v2 := imm & mask
+        if signed and (v2 >> ((bits - 1) as i64)) != (0 as i64):
+            v2 -= (1 as i64) << (bits as i64)
+        end
+        if v2 >= (0 as i64) and v2 < (4096 as i64):
+            a_addsub_imm(a, AZR, x, v2, true, true, false)
+        else v2 < (0 as i64) and v2 > (-4096 as i64):
+            a_addsub_imm(a, AZR, x, -v2, false, true, false)
+        else:
+            a_mov_imm(a, AX17, v2, false)
+            a_addsub_rr(a, AZR, x, AX17, true, true, false)
+        end
+        ret
+    end
+    mut opt := sz == 1 ? 0 : 1
+    if signed:
+        opt += 4
+    end
+    aw(a, (0x6B200000 as i64) | rd_rn_rm(AZR, x, rb) | ((opt as i64) << (13 as i64)))
+end
+
 func a64_fuse(g &: Ng, a &: A64):
     n := g.mc.op.Len()
     repeat n:
@@ -355,9 +497,17 @@ func a64_fuse(g &: Ng, a &: A64):
         a.fa.Push(-1)
         a.fc.Push(-1)
         a.ix.Push(-1)
+        a.nc.Push(0)
     end
     mut lpos := Vector {} as Vector<int>
     a64_label_pos(g, lpos)
+    if a64_on(g, A64_OFF_BYTE):
+        repeat n in q:
+            if g.mc.sz[q] < 4 and a64_narrow_op(g.mc.op[q]):
+                a.nc[q] = a64_flag_exts(g, lpos, q + 1, 0)
+            end
+        end
+    end
     if a64_on(g, A64_OFF_CBZ):
         repeat n - 1 in i:
             j := i + 1

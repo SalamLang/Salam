@@ -71,9 +71,12 @@ after a logical op it is known to be clear, and after a float compare the
 x86 unsigned conditions become ARM's ordered/unordered ones. ALU ops only use
 the flag-setting form (`adds`, the flag-setting `and`, or a trailing `tst`
 for `orr`/`eor`)
-when a later instruction reads the flags. Narrow (8/16-bit) compares shift
-both operands to the top of a 32-bit register first, which keeps signed and
-unsigned order. Division emulates x86's `rdx:rax` pair with `sdiv`/`udiv`
+when a later instruction reads the flags. A narrow (8/16-bit) bit test is
+`tst` with the width's mask, and a narrow compare zero- or sign-extends the
+second operand inside `cmp` when the first is already extended
+(`SALAM_NG_OFF=a64byte` shifts both operands to the top of a 32-bit register,
+which the other narrow forms still do), and `x ^ -1` is `mvn`
+(`SALAM_NG_OFF=a64mvn`). Division emulates x86's `rdx:rax` pair with `sdiv`/`udiv`
 plus an `msub` only when the remainder is used; a 32-bit move to the same register still emits `mov wN, wN`,
 since that is what zero-extends. Atomics are `ldaxr`/`stlxr` loops.
 

@@ -98,6 +98,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 - A history-mode SPA (`web = "spa"` without `mode = "hash"`) loads its style sheet and script on a deep link such as `/users/3`. The page links `index.css` and `index.js` from the route base (`/index.css`, or `/app/index.css` with `base = "/app/"`) instead of relative to the current path, where the server answered with the page itself. Hash mode and absolute links are unchanged.
 - A gradient stop written as text, as in `background = linear(90, "#4ecde2", "#76f7b4")` or `"#4ecde2 40%"`, is read like the bare colour. It used to fail with "is not a colour stop", so a `#` colour could not be used in a gradient inside a layout.
 - A browser or `--platform=js` build that pulls in `os.Exit` or an `abort` no longer warns "js backend: 'exit' is not supported yet". Both stop the program with a Salam panic (`exit 3`, `abort`) when they run.
+- `salam check --fix` no longer rewrites a capitalised name into a different lowercase one, so a component use such as `Outlet: end` or `AddForm: end` is not turned into `output: end` or `form: end`. The suggestion is still shown.
 
 ### Behaviour changes
 

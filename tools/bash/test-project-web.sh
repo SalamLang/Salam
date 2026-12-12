@@ -1,7 +1,8 @@
 #!/bin/sh
 # salam.toml [web] settings reach the page build, E310 stops an ssr build with
 # hash routing, a page mode that disagrees with salam.toml is E264, and
-# 'salam new' writes files that the project builds with.
+# 'salam new' writes files that the project builds with, and 'salam check'
+# notes W328 for hash routing and W327 for an ssr project without [web] server.
 
 set -u
 
@@ -62,3 +63,19 @@ else
     sed 's/^/  /' "$work/new.log" | head
 fi
 if (cd "$work/app" && "$salam" check main.salam --no-color --log-level=error) >"$work/check.log" 2>&1; then echo "check: ok"; else echo "check: failed"; sed 's/^/  /' "$work/check.log" | head; fi
+
+check_note() {
+    if (cd "$work/app" && "$salam" check main.salam --no-color --log-level=error) >"$work/check.log" 2>&1 && grep -q "$1" "$work/check.log"; then
+        echo "$1: ok"
+    else
+        echo "$1: failed"
+        sed 's/^/  /' "$work/check.log" | head
+    fi
+}
+
+project spa 'router = "hash"' ''
+check_note W328
+
+project ssr 'router = "history"' ''
+printf 'server func Ping(): str:\n    ret "pong"\nend\n' >"$work/app/server/ping.salam"
+check_note W327

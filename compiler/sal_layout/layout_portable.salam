@@ -1,0 +1,111 @@
+package layout
+
+import str
+
+include co "../sal_core.salam"
+include lg "../logger.salam"
+include i18 "../i18n.salam"
+include at "../ast.salam"
+
+func lo_port_browser_pkg(path: str): bool:
+    each p in ["dom", "web.browser", "web.canvas", "دام", "وب.مرورگر", "وب.بوم"]:
+        if str.Equals(path, p):
+            ret true
+        end
+    end
+    ret false
+end
+
+func lo_port_tail(path: str): str:
+    mut from := 0
+    repeat path.Len() in i:
+        if str.Substr(path, i, 1) == ".":
+            from = i + 1
+        end
+    end
+    ret str.Substr(path, from, path.Len() - from)
+end
+
+func lo_port_aliases(a &: at.Ast, prog: int, out &: Vector<str>):
+    if prog == 0:
+        ret
+    end
+    repeat at.ChildCount(a, prog) in i:
+        d := at.Get(a, at.Child(a, prog, i))
+        if d.kind == at.AST_IMPORT and d.value_str.Len() == 0 and lo_port_browser_pkg(d.name):
+            out.Push(lo_port_tail(d.name))
+        end
+    end
+end
+
+func lo_port_scan(ex &: LoExpand, a &: at.Ast, nid: int, aliases: Vector<str>, seen &: Vector<int>):
+    if nid == 0:
+        ret
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_LAMBDA or n.kind == at.AST_LAYOUT_HOOK or n.kind == at.AST_FUNC_DEF:
+        ret
+    end
+    if n.kind == at.AST_CALL and n.a != 0 and at.KindOf(a, n.a) == at.AST_MEMBER:
+        callee := at.Get(a, n.a)
+        if callee.a != 0 and at.KindOf(a, callee.a) == at.AST_IDENTIFIER:
+            pkg := at.Get(a, callee.a).name
+            line := n.begin_line as int
+            mut known := false
+            each l in seen:
+                if l == line:
+                    known = true
+                end
+            end
+            mut hit := false
+            each al in aliases:
+                if str.Equals(al, pkg):
+                    hit = true
+                end
+            end
+            if hit and not known:
+                seen.Push(line)
+                lo_proj_note(
+                    ex.log,
+                    lg.LOG_WARN,
+                    n.src_file.Len() > 0 ? n.src_file : g_lo_root_file,
+                    line,
+                    n.begin_col as int,
+                    i18.Tr("call it in 'on mount' or a handler and keep the result in state; a server render has no browser"),
+                    co.Format2(
+                        i18.Tr("W320: '%s.%s' needs a browser but runs while the view renders"),
+                        co.ArgStr(pkg),
+                        co.ArgStr(callee.name)
+                    )
+                )
+            end
+        end
+    end
+    lo_port_scan(ex, a, n.a, aliases, seen)
+    lo_port_scan(ex, a, n.b, aliases, seen)
+    lo_port_scan(ex, a, n.c, aliases, seen)
+    lo_port_scan(ex, a, n.d, aliases, seen)
+    each k in n.list:
+        lo_port_scan(ex, a, k, aliases, seen)
+    end
+end
+
+func lo_port_check(ex &: LoExpand, a &: at.Ast, prog: int):
+    mut seen := Vector {} as Vector<int>
+    defer seen.Free()
+    repeat ex.comp_def.Len() in ci:
+        if not lo_shape_mine(ex.comp_file.Get(ci)):
+            continue
+        end
+        mut aliases := Vector {} as Vector<str>
+        lo_port_aliases(a, prog, aliases)
+        if ex.comp_prog.Get(ci) != prog:
+            lo_port_aliases(a, ex.comp_prog.Get(ci), aliases)
+        end
+        if aliases.Len() > 0:
+            seen.Clear()
+            lo_port_scan(ex, a, at.Get(a, ex.comp_def.Get(ci)).a, aliases, seen)
+        end
+        aliases.Free()
+    end
+end

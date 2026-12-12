@@ -924,6 +924,129 @@ func scan_readonly(g &: Ng, starts: Vector<int>, ends: Vector<int>):
     end
 end
 
+func pruned_still_called(g &: Ng): bool:
+    each s in g.pruned:
+        if s < g.sy_used.Len() and g.sy_used[s]:
+            fail(
+                g,
+                "native backend: '" + tab_str(g.syms, s) +
+                    "' was left out as unreachable but is still called; build with SALAM_NG_OFF=prune and report this"
+            )
+            ret true
+        end
+    end
+    ret false
+end
+
+func prune_funcs(g &: Ng, starts &: Vector<int>, ends &: Vector<int>, fsyms &: Vector<int>):
+    nf := starts.Len()
+    mut fn_of := HashMap {} as HashMap<int, int>
+    defer fn_of.Free()
+    mut want := HashMap {} as HashMap<str, bool>
+    defer want.Free()
+    each nm in g.prune_roots:
+        want.Put(nm, true)
+    end
+    each lc in [
+        "memcpy", "memmove", "memset", "memcmp", "bcmp", "strlen", "pow", "fmod", "fmodf", "salam_w128_divmod",
+        "malloc", "calloc", "realloc", "free"
+    ]:
+        want.Put(lc, true)
+    end
+    mut live := Vector {} as Vector<bool>
+    defer live.Free()
+    mut work := Vector {} as Vector<int>
+    defer work.Free()
+    repeat nf in f:
+        live.Push(false)
+        if fsyms[f] < 0 or want.Has(tab_str(g.syms, fsyms[f])) or str.StartsWith(tab_str(g.syms, fsyms[f]), "__"):
+            live[f] = true
+            work.Push(f)
+        end
+        if fsyms[f] >= 0:
+            fn_of.Put(fsyms[f], f)
+        end
+    end
+    mut head := Vector {} as Vector<int>
+    defer head.Free()
+    repeat nf:
+        head.Push(-1)
+    end
+    mut e_to := Vector {} as Vector<int>
+    defer e_to.Free()
+    mut e_next := Vector {} as Vector<int>
+    defer e_next.Free()
+    mut q := 0
+    mut fi := 0
+    until q < g.sn:
+        if g.src[q] != (64 as u8):
+            q++
+            continue
+        end
+        if q + 1 < g.sn and g.src[q + 1] == (34 as u8):
+            ret
+        end
+        mut z := q + 1
+        until z < g.sn and is_idc(g.src[z] as int):
+            z++
+        end
+        if z == q + 1:
+            q++
+            continue
+        end
+        sy := tab_get(g.syms, g.src, q + 1, z - q - 1)
+        if sy >= 0 and fn_of.Has(sy):
+            t := fn_of.Get(sy)
+            until fi < nf and q >= ends[fi]:
+                fi++
+            end
+            if fi < nf and q >= starts[fi]:
+                if t != fi:
+                    e_to.Push(t)
+                    e_next.Push(head[fi])
+                    head[fi] = e_to.Len() - 1
+                end
+            else not live[t]:
+                live[t] = true
+                work.Push(t)
+            end
+        end
+        q = z
+    end
+    until work.Len() > 0:
+        f2 := work.Pop()
+        mut e := head[f2]
+        until e >= 0:
+            t2 := e_to[e]
+            if not live[t2]:
+                live[t2] = true
+                work.Push(t2)
+            end
+            e = e_next[e]
+        end
+    end
+    mut k := 0
+    repeat nf in f3:
+        if live[f3]:
+            starts[k] = starts[f3]
+            ends[k] = ends[f3]
+            fsyms[k] = fsyms[f3]
+            k++
+        else fsyms[f3] >= 0:
+            if fsyms[f3] < g.sy_body.Len():
+                g.sy_body[fsyms[f3]] = false
+            end
+            g.sy_def[fsyms[f3]] = false
+            g.pruned.Push(fsyms[f3])
+        end
+    end
+    until starts.Len() > k:
+        _a := starts.Pop()
+        _b := ends.Pop()
+        _c := fsyms.Pop()
+    end
+end
+
 pub func ParseModule(g &: Ng):
     prescan_dbg(g)
     prescan_types(g)
@@ -970,6 +1093,9 @@ pub func ParseModule(g &: Ng):
         else:
             skip_line(g)
         end
+    end
+    if g.ok and g.prune_roots.Len() > 0 and not str.Contains(g.off_str, "prune"):
+        prune_funcs(g, starts, ends, fsyms)
     end
     if g.opt:
         scan_readonly(g, starts, ends)

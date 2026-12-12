@@ -361,8 +361,16 @@ Salam object at function boundaries and keeps only what `_start` reaches.
 `.eh_frame` is split the same way, one piece per record: the unwind record
 of a removed function goes with it, and `.eh_frame_hdr` lists only the
 functions that remain, so debuggers and profilers still unwind. A hello
-world is 45 KB (37 KB with `--release`), a static file that needs nothing
+world is 45 KB (28 KB with `--release`), a static file that needs nothing
 else; with `--libc=system` it is 22 KB plus glibc's shared libraries.
+
+When the whole program is one module (`--release`, or `SALAM_PKG_CACHE=0`),
+the native backend also skips the libc functions that `main` and the
+startup code never reach before it compiles anything, so it does not spend
+time on code the linker would drop. The functions the backend calls on its
+own (`memcpy`, `memset`, the `__` helpers for wide division and soft float,
+128-bit division) are always kept. A `--release` hello world builds in about
+1.1 s instead of 2.2 s.
 
 On the 46 programs in `benchmark/programs` (x86_64, an AMD EPYC virtual
 machine, best of 5 runs pinned to one core), the time a program takes with

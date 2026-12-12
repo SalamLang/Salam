@@ -59,6 +59,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- A page, layout or component file can include a `lib/` helper itself; this used to fail with E001. Two include names for one file are accepted, and one name for two different files is the new error E447 (#5215).
 - The interpreter (`--backend=vm` and `--backend=tree`) handles threads more like a native build. `thread.SetLimit` and `thread.Live` count threads started with `spawn` (#5181), `join` and `thread.Join` wait for a thread started with `thread.SpawnStack` (#5182), a runtime error in a threaded program reports its own thread's file and traceback instead of a shared one (#5183), and recursion that is too deep in a thread stops with "call stack too deep" instead of a segmentation fault (#5189).
 - A thread the interpreter starts through a `void*` argument now gets the pointer type its function declares, so `salam run --backend=vm` and `--backend=tree` no longer stop with `cannot access member` in `net.transport` (#5190). The interpreter also refuses a thread that would leave it less than 32 MB of address space, so a program under an address space limit gets a refused thread and does not stop with `out of memory`.
 - `http.RunBackgroundWorkers` on every backend now starts no worker processes and returns 0 when a new thread is refused, by the system or by `thread.SetLimit`. Before, a forked worker could run the rest of the program before the parent stopped it, so output appeared more than once (#5191).

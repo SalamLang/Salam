@@ -78,10 +78,13 @@ mut tr_ovr_src := Vector {} as Vector<str>
 mut tr_ovr_dst := Vector {} as Vector<str>
 mut tr_unit_path := Vector {} as Vector<str>
 mut tr_unit_pkg := Vector {} as Vector<str>
+mut tr_unit_pack := Vector {} as Vector<int>
 mut tr_unit_first := Vector {} as Vector<int>
 mut tr_unit_end := Vector {} as Vector<int>
 mut tr_decl_word := Vector {} as Vector<str>
 mut tr_decl_flags := Vector {} as Vector<int>
+mut tr_decl_tag_en := Vector {} as Vector<str>
+mut tr_decl_tag_fa := Vector {} as Vector<str>
 mut tr_inc_from := Vector {} as Vector<int>
 mut tr_inc_alias := Vector {} as Vector<str>
 mut tr_inc_to := Vector {} as Vector<int>
@@ -292,10 +295,13 @@ end
 func tr_units_reset():
     tr_unit_path.Clear()
     tr_unit_pkg.Clear()
+    tr_unit_pack.Clear()
     tr_unit_first.Clear()
     tr_unit_end.Clear()
     tr_decl_word.Clear()
     tr_decl_flags.Clear()
+    tr_decl_tag_en.Clear()
+    tr_decl_tag_fa.Clear()
     tr_inc_from.Clear()
     tr_inc_alias.Clear()
     tr_inc_to.Clear()
@@ -334,6 +340,8 @@ func tr_decl_put(unit: int, name: str, flags: int): int:
     end
     tr_decl_word.Push(name)
     tr_decl_flags.Push(flags)
+    tr_decl_tag_en.Push("")
+    tr_decl_tag_fa.Push("")
     ret tr_decl_word.Len() - 1
 end
 
@@ -403,7 +411,10 @@ func tr_scan_tokens(unit: int, srcpack: int, toks: tok.TokenStream, dir: str):
     mut inc_paths := Vector {} as Vector<str>
     defer inc_paths.Free()
     tr_unit_first.Set(unit, tr_decl_word.Len())
+    tr_unit_pack.Set(unit, srcpack)
     mut prev := -1
+    mut tag_en := ""
+    mut tag_fa := ""
     mut each_head := false
     mut repeat_head := false
     mut i := 0
@@ -423,7 +434,16 @@ func tr_scan_tokens(unit: int, srcpack: int, toks: tok.TokenStream, dir: str):
             repeat_head = true
         else k == tok.TK_KW_IN:
             each_head = false
+        else k == tok.TK_META and i + 1 < n and tok.StreamAt(toks, i + 1).kind == tok.TK_STRING:
+            value := tr_unquote(tok.StreamAt(toks, i + 1).lexeme)
+            if str.Equals(t.lexeme, "en"):
+                tag_en = value
+            else str.Equals(t.lexeme, "fa"):
+                tag_fa = value
+            end
         else k == tok.TK_KW_PACKAGE and prev != tok.TK_DOT:
+            tag_en = ""
+            tag_fa = ""
             if i + 1 < n and tok.StreamAt(toks, i + 1).kind == tok.TK_IDENT:
                 word := tok.StreamAt(toks, i + 1).lexeme
                 tr_unit_pkg.Set(unit, word)
@@ -468,7 +488,15 @@ func tr_scan_tokens(unit: int, srcpack: int, toks: tok.TokenStream, dir: str):
                 else:
                     flags |= TR_DECL_VALUE
                 end
-                _d := tr_decl_put(unit, t.lexeme, flags)
+                d := tr_decl_put(unit, t.lexeme, flags)
+                if str.Len(tag_en) > 0:
+                    tr_decl_tag_en.Set(d, tag_en)
+                    tag_en = ""
+                end
+                if str.Len(tag_fa) > 0:
+                    tr_decl_tag_fa.Set(d, tag_fa)
+                    tag_fa = ""
+                end
                 if type_head or prev == tok.TK_KW_FUNC:
                     tr_generic_params(unit, toks, i + 1, n)
                 end
@@ -519,6 +547,7 @@ end
 func tr_unit_add(path: str): int:
     tr_unit_path.Push(path)
     tr_unit_pkg.Push("")
+    tr_unit_pack.Push(0)
     tr_unit_first.Push(0)
     tr_unit_end.Push(-1)
     ret tr_unit_path.Len() - 1
@@ -594,9 +623,24 @@ func tr_closure_flags(closure: Vector<int>, name: str): int:
     ret flags
 end
 
+func tr_decl_known(unit: int, name: str): int:
+    found := tr_decl_find(unit, name)
+    if found >= 0 or tr_unit_pack.Get(unit) != lp.LP_FA:
+        ret found
+    end
+    mut d := tr_unit_first.Get(unit)
+    until d < tr_unit_end.Get(unit):
+        if str.Equals(tr_decl_tag_en.Get(d), name):
+            ret d
+        end
+        d++
+    end
+    ret -1
+end
+
 func tr_user_declared(closure: Vector<int>, name: str): bool:
     each u in closure:
-        if tr_decl_find(u, name) >= 0:
+        if tr_decl_known(u, name) >= 0:
             ret true
         end
     end
@@ -605,7 +649,7 @@ end
 
 func tr_declared_as(closure: Vector<int>, name: str, flag: int): bool:
     each u in closure:
-        d := tr_decl_find(u, name)
+        d := tr_decl_known(u, name)
         if d >= 0 and (tr_decl_flags.Get(d) & flag) != 0:
             ret true
         end
@@ -640,7 +684,8 @@ func tr_decl_spelling(targetpack: int, closure: Vector<int>, d: int): str:
     if targetpack == lp.LP_FA and (tr_closure_flags(closure, name) & TR_DECL_PKG) != 0:
         ret name
     end
-    mut out := tr_safe_name_raw(targetpack, name)
+    tag := targetpack == lp.LP_FA ? tr_decl_tag_fa.Get(d) : tr_decl_tag_en.Get(d)
+    mut out := str.Len(tag) > 0 ? tag : tr_safe_name_raw(targetpack, name)
     if targetpack != lp.LP_FA:
         ret out
     end
@@ -656,6 +701,18 @@ func tr_decl_spelling(targetpack: int, closure: Vector<int>, d: int): str:
     ret out
 end
 
+func tr_tagged_map(targetpack: int, unit: int, names &: Vector<str>, spelled &: Vector<str>):
+    mut d := tr_unit_first.Get(unit)
+    until d < tr_unit_end.Get(unit):
+        other := targetpack == lp.LP_FA ? tr_decl_tag_en.Get(d) : tr_decl_tag_fa.Get(d)
+        if str.Len(other) > 0:
+            names.Push(other)
+            spelled.Push(tr_decl_word.Get(d))
+        end
+        d++
+    end
+end
+
 func tr_unit_map(
     targetpack: int,
     unit: int,
@@ -664,6 +721,10 @@ func tr_unit_map(
     spelled &: Vector<str>
 ):
     visited.Push(unit)
+    if tr_unit_pack.Get(unit) == targetpack:
+        tr_tagged_map(targetpack, unit, names, spelled)
+        ret
+    end
     closure := tr_unit_closure(unit)
     defer closure.Free()
     mut own := Vector {} as Vector<int>

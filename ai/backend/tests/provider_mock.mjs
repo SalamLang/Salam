@@ -27,6 +27,14 @@ http
         res.end(JSON.stringify(obj));
       };
       if (url.pathname === "/_seen") return send(200, seen);
+      if (url.pathname === "/custom-mcp-moved") {
+        res.writeHead(307, { Location: "/custom-mcp" });
+        return res.end();
+      }
+      if (url.pathname === "/custom-mcp-away") {
+        res.writeHead(307, { Location: `http://localhost:${req.socket.localPort}/custom-mcp` });
+        return res.end();
+      }
       if (url.pathname === "/custom-mcp") {
         const auth = req.headers.authorization ?? "";
         if (auth !== `Bearer ${CUSTOM_TOKEN}`) return send(401, { message: "bad token" });

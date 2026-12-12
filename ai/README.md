@@ -492,9 +492,13 @@ and in cloud sessions, not in plain web chats. A tool the server marks with
 `readOnlyHint` runs directly; any other tool needs the user's yes in the chat.
 
 The address is user input, so the backend resolves it, refuses private,
-loopback, link-local and carrier-grade ranges, connects to the address it
-checked, does not follow redirects, and caps the answer at 2 MB, one request at 20
-seconds and no further request after 30 seconds. `AI_CUSTOM_MCP_BLOCKED_IPS` refuses further addresses, such as the
+loopback, link-local and carrier-grade ranges and connects to the address it
+checked. It follows up to five redirects, checking each new address the same way,
+and sends the token only to the host the user entered. The server's TLS
+certificate is not verified, so a self signed or expired one works, and somebody
+on the network path could read the token or change the answers. An answer is
+capped at 2 MB, one request at 20 seconds and no further request is made after
+30 seconds. `AI_CUSTOM_MCP_BLOCKED_IPS` refuses further addresses, such as the
 public address of the host the backend runs on.
 
 ### Admin: policy per account, cost split, Telegram sessions

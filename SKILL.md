@@ -2950,7 +2950,9 @@ in `components/` not named after its one pub component, W310 helper component
 in a route file, W311 mutable global in a page or component file. Router
 settings live in `salam.toml` `[web]`: `router = "history"|"hash"`, `base`,
 `server` (a different `mode` in `page:` is E264; `hash` with `ssr` is E310).
-`salam new page|component|server|store NAME` writes a starter file.
+`salam new page|component|server|store NAME` writes a starter file, and
+`salam fix --structure` moves misplaced server funcs, components and page
+state into those folders (it fixes W307, W308, W310, W311).
 A component reads server data with `data := load(Forecast(city))` (Persian
 `بارگذاری`), never a bare call, which is W319: `data` is a `load.State<T>` with
 `loading`, `ready`, `error` and `value` (Persian `در جریان`, `آماده`, `خطا`,

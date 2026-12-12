@@ -9,6 +9,7 @@ struct Llp:
     pub dry: bool = true
     pub fail: bool = false
     pub steps: int = 0
+    pub hits: int = 0
     pub cache: HashMap<int, int> = HashMap {}
 end
 
@@ -249,6 +250,7 @@ func llp_avail(g &: Ng, s &: Llp, b: int): int:
                 s.fail = true
                 ret -1
             end
+            s.hits++
             s.cache.Put(b, v)
             ret v
         end
@@ -326,7 +328,7 @@ func llp_find_load(g &: Ng, b: int): int:
     ret -1
 end
 
-func llp_try(g &: Ng, h: int, ld: int, dry: bool, phi: int): bool:
+func llp_try(g &: Ng, h: int, ld: int, dry: bool, phi: int, stored: bool): bool:
     mut s := Llp {}
     s.head = h
     s.addr = g.i_a[ld]
@@ -347,7 +349,7 @@ func llp_try(g &: Ng, h: int, ld: int, dry: bool, phi: int): bool:
             break
         end
     end
-    ok := not s.fail
+    ok := not s.fail and (not stored or s.hits > 0)
     if ok and not dry:
         g.i_ps[g.v_def[phi]] = g.pool.Len()
         g.i_pcount[g.v_def[phi]] = np
@@ -359,6 +361,72 @@ func llp_try(g &: Ng, h: int, ld: int, dry: bool, phi: int): bool:
     vals.Free()
     s.cache.Free()
     ret ok
+end
+
+func llp_promote(g &: Ng, h: int, ld: int, stored: bool): bool:
+    a := g.i_a[ld]
+    if a < 0 or (g.v_kind[a] == VK_INS and dominates(
+        g, h, g.i_blk[g.v_def[a]]
+    )) or not mlp_deref(
+        g, a, g.i_ty[ld]
+    ):
+        ret false
+    end
+    if not llp_try(g, h, ld, true, -1, stored):
+        ret false
+    end
+    ph := ins_new(g, OP_PHI, g.i_ty[ld])
+    pv := new_res(g, ph)
+    ins_before(g, g.b_first[h], ph)
+    _ok := llp_try(g, h, ld, false, pv, stored)
+    repl_grow(g)
+    g.v_repl[g.i_res[ld]] = pv
+    ins_unlink(g, ld)
+    ret true
+end
+
+func llp_more_in(g &: Ng, h: int, b: int): bool:
+    mut changed := false
+    mut i := g.b_first[b]
+    until i >= 0:
+        op := g.i_op[i]
+        nx := g.i_next[i]
+        if op == OP_LOAD:
+            if (g.i_f[i] & (IF_VOLATILE | IF_ATOMIC)) != 0:
+                break
+            end
+            if g.i_res[i] >= 0 and not is_agg(g, g.i_ty[i]) and not is_vec(g, g.i_ty[i]) and
+                g.i_a[i] >= 0 and g.v_repl[g.i_a[i]] < 0 and llp_promote(g, h, i, true):
+                changed = true
+            end
+        else op == OP_STORE or mlp_clobber(g, i, -1, 0):
+            break
+        end
+        i = nx
+    end
+    ret changed
+end
+
+func llp_more(g &: Ng, h: int): bool:
+    mut changed := llp_more_in(g, h, h)
+    t := g.b_last[h]
+    if t < 0 or g.i_op[t] != OP_CBR:
+        ret changed
+    end
+    mut k := g.b_first[h]
+    until k >= 0:
+        if g.i_op[k] != OP_PHI and g.i_op[k] != OP_ICMP and g.i_op[k] != OP_CBR:
+            ret changed
+        end
+        k = g.i_next[k]
+    end
+    repeat 2 in side:
+        sb := side == 0 ? g.i_b[t] : g.i_c[t]
+        if g.b_npred[sb] == 1 and dominates(g, h, sb) and llp_more_in(g, h, sb):
+            changed = true
+        end
+    end
+    ret changed
 end
 
 func loop_load_phis(g &: Ng): bool:
@@ -404,28 +472,12 @@ func loop_load_phis(g &: Ng): bool:
                 end
             end
         end
-        if ld < 0:
-            continue
+        if ld >= 0 and llp_promote(g, h, ld, false):
+            changed = true
         end
-        a := g.i_a[ld]
-        if a < 0 or (g.v_kind[a] == VK_INS and dominates(
-            g, h, g.i_blk[g.v_def[a]]
-        )) or not mlp_deref(
-            g, a, g.i_ty[ld]
-        ):
-            continue
+        if g.arch == NG_ARCH_X64 and not g.off_llmul and llp_more(g, h):
+            changed = true
         end
-        if not llp_try(g, h, ld, true, -1):
-            continue
-        end
-        ph := ins_new(g, OP_PHI, g.i_ty[ld])
-        pv := new_res(g, ph)
-        ins_before(g, g.b_first[h], ph)
-        _ok := llp_try(g, h, ld, false, pv)
-        repl_grow(g)
-        g.v_repl[g.i_res[ld]] = pv
-        ins_unlink(g, ld)
-        changed = true
     end
     if changed:
         remap_all(g)

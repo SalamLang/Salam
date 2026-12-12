@@ -105,6 +105,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 - `salam check --fix` no longer rewrites a capitalised name into a different lowercase one, so a component use such as `Outlet: end` or `AddForm: end` is not turned into `output: end` or `form: end`. The suggestion is still shown.
 - Native and C builds no longer crash when a `str` in zeroed memory is used as a `HashMap` key or passed to a C function: it reads as `""`. A C function declared with a `str` parameter now receives `""` in place of a null pointer; write `(null as void*) as str` in the call to pass NULL.
 - The native and LLVM builds now bounds check a `Vector` element used as a place, such as `v[i].Method()`, `v[i].field = x` or `v[i]` passed to a `&` parameter, and stop with the same out of bounds error as the C build. They used to read or write outside the buffer.
+- - `.len` on a type with a private `count` field and a public length method now calls the method from outside the type, a method backed `.len` can no longer be passed to a reference parameter, and the JS backend now runs the effects of a reference index before the arguments that follow it.
 
 ### Behaviour changes
 

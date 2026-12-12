@@ -44,6 +44,7 @@ const TR_DECL_MEMBER := 4
 const TR_DECL_VALUE := 8
 const TR_DECL_METHOD := 16
 const TR_DECL_PKG := 32
+const TR_DECL_FFI := 64
 const TR_STATE_WORDS := "hover|اشاره|focus within|تمرکز درون|focus visible|تمرکز آشکار|focus|تمرکز|active|فشردن|disabled|غیرفعال|checked|تیک\xE2\x80\x8Cخورده|invalid|نامعتبر|placeholder|جای\xE2\x80\x8Cنوشته|selection|گزینش"
 const TR_PROTOCOL_NAMES := "iter|پیمایش|has_next|داردبعدی"
 const TR_PAGE_API := "route|مسیر"
@@ -541,6 +542,8 @@ func tr_scan_tokens(unit: int, srcpack: int, toks: tok.TokenStream, dir: str):
     defer inc_names.Free()
     mut inc_paths := Vector {} as Vector<str>
     defer inc_paths.Free()
+    ffi_names := tr_ffi_names(toks, n)
+    defer ffi_names.Free()
     tr_unit_first.Set(unit, tr_decl_word.Len())
     tr_unit_pack.Set(unit, srcpack)
     mut prev := -1
@@ -622,6 +625,9 @@ func tr_scan_tokens(unit: int, srcpack: int, toks: tok.TokenStream, dir: str):
                     flags |= TR_DECL_MEMBER
                 else:
                     flags |= TR_DECL_VALUE
+                end
+                if prev == tok.TK_KW_FUNC and tr_has_ident(ffi_names, t.lexeme):
+                    flags |= TR_DECL_FFI
                 end
                 d := tr_decl_put(unit, t.lexeme, flags)
                 if str.Len(tag_en) > 0:
@@ -819,6 +825,9 @@ func tr_decl_spelling(targetpack: int, closure: Vector<int>, d: int): str:
     if str.Equals(name, lp.Entry(targetpack == lp.LP_FA ? lp.LP_EN : lp.Load("fa"))):
         ret lp.Entry(targetpack)
     end
+    if (tr_decl_flags.Get(d) & TR_DECL_FFI) != 0:
+        ret name
+    end
     if targetpack == lp.LP_FA and (tr_closure_flags(closure, name) & TR_DECL_PKG) != 0:
         ret name
     end
@@ -910,11 +919,11 @@ func tr_unit_map(
         mut cand := raw
         mut k := 2
         contracted := tr_has_ident(tr_ct_src, tr_decl_word.Get(own.Get(i)))
-        until (member ? tr_has_str(used_members, cand) or
+        until (flags & TR_DECL_FFI) == 0 and ((member ? tr_has_str(used_members, cand) or
             tr_has_str(types, cand) or
             (not contracted and tr_contract_field(unit, tr_decl_word.Get(own.Get(i))) and
                 tr_has_str(tr_ct_dst, cand)) : tr_has_str(used, cand)) or
-            (k > 2 and tr_has_str(taken, cand)):
+            (k > 2 and tr_has_str(taken, cand))):
             cand = raw + "_" + k
             k++
         end
@@ -951,6 +960,26 @@ func tr_unit_map(
     end
 end
 
+func tr_ffi_clash(closure: Vector<int>, name: str, spelled: str): bool:
+    if not str.Equals(name, spelled):
+        ret false
+    end
+    mut foreign := false
+    mut plain := false
+    each u in closure:
+        d := tr_decl_find(u, name)
+        if d < 0:
+            continue
+        end
+        if (tr_decl_flags.Get(d) & TR_DECL_FFI) != 0:
+            foreign = true
+        else:
+            plain = true
+        end
+    end
+    ret foreign and plain
+end
+
 func tr_build_overrides(targetpack: int, unit: int):
     tr_ovr_src.Clear()
     tr_ovr_dst.Clear()
@@ -961,8 +990,11 @@ func tr_build_overrides(targetpack: int, unit: int):
     mut visited := Vector {} as Vector<int>
     defer visited.Free()
     tr_unit_map(targetpack, unit, visited, names, spelled)
+    closure := tr_unit_closure(unit)
+    defer closure.Free()
     repeat names.Len() in i:
-        if not str.Equals(spelled.Get(i), tr_safe_name_raw(targetpack, names.Get(i))):
+        if not str.Equals(spelled.Get(i), tr_safe_name_raw(targetpack, names.Get(i))) and
+            not tr_ffi_clash(closure, names.Get(i), spelled.Get(i)):
             tr_ovr_src.Push(names.Get(i))
             tr_ovr_dst.Push(spelled.Get(i))
         end
@@ -3975,6 +4007,7 @@ pub func translate_source(
                 if own_inc >= 0:
                     dot_member = inc_spelled.Get(own_inc)
                     kw_j = i
+                    keep = str.Equals(dot_member, t.lexeme)
                 else str.Equals(t.lexeme, "Count") and tr_starts_upper(dot_var) and
                     not declared_member:
                     dot_member = "شمار"

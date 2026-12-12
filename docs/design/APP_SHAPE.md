@@ -2,8 +2,9 @@
 
 Status: batch 1 (folders, `[web]`, placement warnings, `salam new`, one
 starter), batch 2 (`load`, E308, E309, W319) and batch 4 (size warnings,
-`[lint]`, portability W320, W327, W328) implemented 2026-12-11; batches 3, 5
-and 6 are proposed. Builds on `UI_DSL.md`, `ROUTING.md` and
+`[lint]`, portability W320, W327, W328) implemented 2026-12-11, and
+`salam fix --structure` from batch 5 on 2026-12-12; batch 3, the language server
+action of batch 5, and batch 6 are proposed. Builds on `UI_DSL.md`, `ROUTING.md` and
 `SERVER.md`; where this file and those disagree, this file wins for project
 layout, render modes and data loading.
 
@@ -276,9 +277,16 @@ do not change them. A limit can be raised in `salam.toml`, not turned off.
 - `salam new page blog/[slug]`, `salam new component SiteHeader`,
   `salam new server Weather`, `salam new store Cart`: write the file in the
   right folder with a starter body, in the project's language.
-- `salam fix --structure`: moves server funcs to `server/`, components out of
-  `main.salam` and `pages/` into `components/`, mutable globals into
-  `stores/`.
+- `salam fix --structure`: moves server funcs from `main.salam` and `pages/`
+  to `server/`, every component of `main.salam` and the helper (not `pub`)
+  components of `pages/` to `components/` as `pub` components, and mutable
+  globals of `pages/` to `stores/`. Server funcs land in `server/app.salam`
+  for `main.salam` and `server/<route>.salam` for a page, a component in a file
+  named after it. Comments and `@en`/`@fa` lines above a declaration move with
+  it, the imports it uses are copied (include paths rewritten from the new
+  folder), and an import left unused in the old file is removed. A component
+  whose file already exists stays where it is. It fixes W307, W308, W310 and
+  W311.
 - The language server offers "Extract component" on a selected element.
 
 ## Diagnostics

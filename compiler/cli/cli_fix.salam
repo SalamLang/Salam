@@ -1,0 +1,439 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+package cli
+
+import os
+import io
+import str
+
+include dr "../driver/driver.salam"
+include i18 "../i18n.salam"
+include co "../sal_core.salam"
+include pth "../sal_path.salam"
+include lg "../logger.salam"
+include lx "../lexer/lexer.salam"
+include src "../source.salam"
+include sf "../sal_fmt.salam"
+include at "../ast.salam"
+
+struct FixMove:
+    pub target: str = ""
+    pub body: str = ""
+    pub kind: int = 0
+    pub name: str = ""
+    pub origin: str = ""
+    pub needs: str = ""
+end
+
+func fix_ident_byte(c: int): bool:
+    ret (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95 or c >= 128
+end
+
+func fix_uses(text: str, alias: str): bool:
+    if alias.Len() == 0:
+        ret false
+    end
+    needle := alias + "."
+    mut pos := 0
+    until pos < text.Len():
+        i := str.IndexFrom(text, needle, pos)
+        if i < 0:
+            ret false
+        end
+        if i == 0 or not fix_ident_byte(co.ByteAt(text, i - 1)):
+            ret true
+        end
+        pos = i + 1
+    end
+    ret false
+end
+
+func fix_tail(path: str): str:
+    mut from := 0
+    repeat path.Len() in i:
+        if co.ByteAt(path, i) == 46:
+            from = i + 1
+        end
+    end
+    ret str.Substr(path, from, path.Len() - from)
+end
+
+func fix_stem(rel: str): str:
+    if str.Equals(rel, "main.salam"):
+        ret "app"
+    end
+    s := str.TrimSuffix(str.TrimPrefix(rel, "pages/"), ".salam")
+    mut out := ""
+    repeat s.Len() in i:
+        c := co.ByteAt(s, i)
+        if c == 47 or c == 45 or c == 32:
+            out += "_"
+        else c == 91 or c == 93 or c == 46:
+            continue
+        else c >= 65 and c <= 90:
+            out += str.Lower(str.Substr(s, i, 1))
+        else:
+            out += str.Substr(s, i, 1)
+        end
+    end
+    until str.StartsWith(out, "_"):
+        out = str.Substr(out, 1, out.Len() - 1)
+    end
+    ret out.Len() == 0 ? "page" : out
+end
+
+func fix_list(dir: str, rel: str, depth: int, out &: Vector<str>):
+    if depth > 12:
+        ret
+    end
+    entries := os.ListDir(dir)
+    repeat entries.Len() in i:
+        name := entries.Get(i)
+        if name.Len() == 0 or str.StartsWith(name, "."):
+            continue
+        end
+        full := pth.PathJoin(dir, name)
+        if os.IsDir(full):
+            fix_list(full, rel + name + "/", depth + 1, out)
+        else str.EndsWith(name, ".salam"):
+            out.Push(rel + name)
+        end
+    end
+end
+
+func fix_has_target(moves: Vector<FixMove>, target: str): bool:
+    each m in moves:
+        if str.Equals(m.target, target):
+            ret true
+        end
+    end
+    ret false
+end
+
+func fix_alias(s: sf.TopSpan): str:
+    if s.path.Len() > 0:
+        ret s.name
+    end
+    ret fix_tail(s.name)
+end
+
+func fix_import_line(text: str, s: sf.TopSpan, rel: str): str:
+    line := str.Substr(text, s.head, s.stop - s.head)
+    spec := s.path
+    if spec.Len() == 0 or str.StartsWith(spec, "@/") or str.StartsWith(spec, "/") or
+        not str.Contains(spec, ".salam"):
+        ret line
+    end
+    dir := pth.PathDir(rel)
+    joined := dir.Len() == 0 or str.Equals(dir, ".") ? spec : pth.PathJoin(dir, spec)
+    moved := "../" + pth.PathNormalize(joined)
+    ret str.Replace(line, "\"" + spec + "\"", "\"" + moved + "\"")
+end
+
+func fix_without(text: str, spans: Vector<sf.TopSpan>, drop: Vector<int>): str:
+    mut out := ""
+    mut pos := 0
+    repeat spans.Len() in i:
+        if drop.Get(i) == 0:
+            continue
+        end
+        s := spans.Get(i)
+        out += str.Substr(text, pos, s.start - pos)
+        pos = s.stop
+        if pos < text.Len() and co.ByteAt(text, pos) == 10:
+            pos++
+        end
+        until pos < text.Len() and co.ByteAt(text, pos) == 10 and str.EndsWith(out, "\n\n"):
+            pos++
+        end
+    end
+    out += str.Substr(text, pos, text.Len() - pos)
+    until str.EndsWith(out, "\n\n"):
+        out = str.Substr(out, 0, out.Len() - 1)
+    end
+    ret out
+end
+
+func fix_label(kind: int): str:
+    if kind == at.AST_FUNC_DEF:
+        ret i18.Tr("server func")
+    else kind == at.AST_LAYOUT_COMPONENT:
+        ret i18.Tr("component")
+    end
+    ret i18.Tr("shared state")
+end
+
+func fix_one(rel: str, fa: bool, moves &: Vector<FixMove>, sources &: HashMap<str, str>): bool:
+    mut sfile := src.New()
+    if not src.Load(rel, sfile):
+        io.EPrintln(
+            co.Format2(
+                i18.Tr("cannot read source file '%s': %s"),
+                co.ArgStr(rel),
+                co.ArgStr(i18.Tr(src.ReadError()))
+            )
+        )
+        ret false
+    end
+    lgr := lg.New(lg.LOG_OFF, false)
+    mut spans := Vector {} as Vector<sf.TopSpan>
+    defer spans.Free()
+    if not sf.TopSpans(lgr, lx.Detect(sfile, 0), sfile, spans):
+        io.EPrintln(
+            co.Format1(i18.Tr("salam: '%s' does not parse; run 'salam check' on it first"), co.ArgStr(rel))
+        )
+        ret false
+    end
+    text := sfile.text
+    entry := str.Equals(rel, "main.salam")
+    stem := fix_stem(rel)
+    mut drop := Vector {} as Vector<int>
+    defer drop.Free()
+    mut used := Vector {} as Vector<int>
+    defer used.Free()
+    until drop.Len() < spans.Len():
+        drop.Push(0)
+        used.Push(0)
+    end
+    mut moved := 0
+    repeat spans.Len() in i:
+        s := spans.Get(i)
+        mut target := ""
+        mut add_pub := false
+        if s.kind == at.AST_FUNC_DEF and s.is_server:
+            target = "server/" + stem + ".salam"
+        else s.kind == at.AST_LAYOUT_COMPONENT and (entry or not s.is_pub):
+            target = "components/" + new_snake(s.name) + ".salam"
+            add_pub = not s.is_pub
+            if os.Exists(target) or fix_has_target(moves, target):
+                io.EPrintln(
+                    co.Format2(
+                        i18.Tr("salam: kept component '%s' where it is because '%s' already exists"),
+                        co.ArgStr(s.name),
+                        co.ArgStr(target)
+                    )
+                )
+                target = ""
+            end
+        else s.kind == at.AST_VAR_DECL and s.is_mut and not entry:
+            target = "stores/" + stem + ".salam"
+        end
+        if target.Len() == 0:
+            continue
+        end
+        mut body := str.Substr(text, s.start, s.stop - s.start)
+        if add_pub:
+            off := s.head - s.start
+            body = str.Substr(body, 0, off) + (fa ? "همگانی " : "pub ") + str.Substr(body, off, body.Len() - off)
+        end
+        mut needs := ""
+        repeat spans.Len() in j:
+            imp := spans.Get(j)
+            if imp.kind == at.AST_IMPORT and imp.lead and fix_uses(body, fix_alias(imp)):
+                needs += fix_import_line(text, imp, rel) + "\n"
+                used.Set(j, 1)
+            end
+        end
+        moves.Push(FixMove {target = target, body = body, kind = s.kind, name = s.name, origin = rel, needs = needs})
+        drop.Set(i, 1)
+        moved++
+    end
+    if moved == 0:
+        ret true
+    end
+    repeat spans.Len() in k:
+        if spans.Get(k).kind == at.AST_IMPORT:
+            drop.Set(k, 1)
+        end
+    end
+    code := fix_without(text, spans, drop)
+    repeat spans.Len() in m:
+        imp := spans.Get(m)
+        keep := imp.kind != at.AST_IMPORT or used.Get(m) == 0 or fix_uses(code, fix_alias(imp))
+        drop.Set(m, ((drop.Get(m) == 1 and imp.kind != at.AST_IMPORT) or not keep) ? 1 : 0)
+    end
+    sources.Put(rel, fix_without(text, spans, drop))
+    ret true
+end
+
+func fix_first_word(line: str): str:
+    t := str.TrimLeft(line)
+    sp := str.IndexOf(t, " ")
+    ret sp < 0 ? t : str.Substr(t, 0, sp)
+end
+
+func fix_insert_imports(existing: str, lines: Vector<str>): str:
+    if lines.Len() == 0:
+        ret existing
+    end
+    mut words := Vector {} as Vector<str>
+    defer words.Free()
+    words.Push("import")
+    words.Push("include")
+    each l in lines:
+        words.Push(fix_first_word(l))
+    end
+    mut pos := 0
+    mut after := 0
+    until pos < existing.Len():
+        mut nl := str.IndexFrom(existing, "\n", pos)
+        if nl < 0:
+            nl = existing.Len()
+        end
+        line := str.Trim(str.Substr(existing, pos, nl - pos))
+        mut skip := line.Len() == 0 or str.StartsWith(line, "//") or str.StartsWith(line, "/*") or
+            str.StartsWith(line, "*")
+        first := fix_first_word(line)
+        each w in words:
+            if str.Equals(first, w):
+                skip = true
+            end
+        end
+        if not skip:
+            break
+        end
+        pos = nl + 1
+        after = pos > existing.Len() ? existing.Len() : pos
+    end
+    mut block := ""
+    each l in lines:
+        block += l + "\n"
+    end
+    head := str.Substr(existing, 0, after)
+    sep := head.Len() > 0 and not str.EndsWith(head, "\n\n") ? "\n" : ""
+    ret head + block + sep + str.Substr(existing, after, existing.Len() - after)
+end
+
+func fix_write_target(target: str, moves: Vector<FixMove>, fa: bool): bool:
+    mut existing := ""
+    if os.Exists(target):
+        existing = io.ReadFile(target)
+    end
+    mut lines := Vector {} as Vector<str>
+    defer lines.Free()
+    mut bodies := ""
+    each m in moves:
+        if not str.Equals(m.target, target):
+            continue
+        end
+        each l in str.Split(m.needs, "\n"):
+            if l.Len() == 0 or str.Contains(existing, l):
+                continue
+            end
+            mut dup := false
+            each have in lines:
+                if str.Equals(have, l):
+                    dup = true
+                end
+            end
+            if not dup:
+                lines.Push(l)
+            end
+        end
+        bodies += "\n" + m.body + "\n"
+    end
+    mut out := ""
+    if existing.Len() > 0:
+        out = str.TrimRight(fix_insert_imports(existing, lines)) + "\n" + bodies
+    else:
+        if fa:
+            out = "// زبان: فارسی\n"
+        end
+        each l in lines:
+            out += l + "\n"
+        end
+        out += out.Len() > 0 ? bodies : str.TrimLeft(bodies)
+    end
+    folder := pth.PathDir(target)
+    if not os.Exists(folder) and os.MkdirAll(folder) != 0:
+        io.EPrintln(co.Format1(i18.Tr("salam: cannot create directory '%s'"), co.ArgStr(folder)))
+        ret false
+    end
+    if io.WriteFile(target, out) < 0:
+        io.EPrintln(co.Format1(i18.Tr("salam: cannot write '%s'"), co.ArgStr(target)))
+        ret false
+    end
+    ret true
+end
+
+func fix_structure(opt &: dr.Dr): int:
+    if not opt.fix_structure:
+        io.EPrintln(
+            i18.Tr("salam: write 'salam fix --structure' to move code into its folders; 'salam check --fix' fixes code")
+        )
+        ret 2
+    end
+    if not os.Exists("main.salam"):
+        io.EPrintln(i18.Tr("salam: 'fix --structure' runs in a project folder, the one that holds main.salam"))
+        ret 2
+    end
+    entry := io.ReadFile("main.salam")
+    fa := str.Equals(opt.lang, "fa") or str.Contains(entry, "زبان: فارسی")
+    mut files := Vector {} as Vector<str>
+    defer files.Free()
+    files.Push("main.salam")
+    if os.IsDir("pages"):
+        fix_list("pages", "pages/", 0, files)
+    end
+    mut moves := Vector {} as Vector<FixMove>
+    defer moves.Free()
+    mut sources := HashMap {} as HashMap<str, str>
+    defer sources.Free()
+    mut failed := 0
+    each rel in files:
+        if not fix_one(rel, fa, moves, sources):
+            failed++
+        end
+    end
+    if failed > 0:
+        ret 1
+    end
+    if moves.Len() == 0:
+        println i18.Tr("nothing to move: server funcs, components and shared state are already in their folders")
+        ret 0
+    end
+    mut done := Vector {} as Vector<str>
+    defer done.Free()
+    each m in moves:
+        mut seen := false
+        each t in done:
+            if str.Equals(t, m.target):
+                seen = true
+            end
+        end
+        if seen:
+            continue
+        end
+        done.Push(m.target)
+        if not fix_write_target(m.target, moves, fa):
+            ret 1
+        end
+    end
+    each rel in files:
+        if sources.Has(rel) and io.WriteFile(rel, sources.Get(rel)) < 0:
+            io.EPrintln(co.Format1(i18.Tr("salam: cannot write '%s'"), co.ArgStr(rel)))
+            ret 1
+        end
+    end
+    each m in moves:
+        println co.Format4(
+            i18.Tr("moved %s '%s' from %s to %s"),
+            co.ArgStr(fix_label(m.kind)),
+            co.ArgStr(m.name),
+            co.ArgStr(m.origin),
+            co.ArgStr(m.target)
+        )
+    end
+    println i18.Tr("run 'salam check main.salam' to confirm the project still builds")
+    ret 0
+end

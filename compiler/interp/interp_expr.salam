@@ -29,11 +29,63 @@ func writeback_receiver(
     end
 end
 
+func hold_value(ip &: Interp, a &: at.Ast, env: int, n: int):
+    v := eval(ip, a, env, n)
+    ip.held_node.Push(n)
+    ip.held_env.Push(env)
+    ip.held_val.Push(v)
+end
+
+func release_held(ip &: Interp, mark: int):
+    until ip.held_val.Len() > mark:
+        _v := ip.held_val.Pop()
+        _n := ip.held_node.Pop()
+        _e := ip.held_env.Pop()
+    end
+end
+
+func hold_place_parts(ip &: Interp, a &: at.Ast, env: int, place: int):
+    mut parts := Vector {} as Vector<int>
+    defer parts.Free()
+    mut cur := place
+    mut indexed := false
+    until cur != 0 and (at.KindOf(a, cur) == at.AST_INDEX or at.KindOf(a, cur) == at.AST_MEMBER):
+        if at.KindOf(a, cur) == at.AST_INDEX:
+            indexed = true
+        end
+        parts.Push(cur)
+        cur = at.At(a, cur).a
+    end
+    if not indexed:
+        ret
+    end
+    if cur != 0 and vc_effect(a, cur):
+        hold_value(ip, a, env, cur)
+    end
+    mut i := parts.Len()
+    until i > 0 and not ip.failed:
+        i--
+        p := parts.Get(i)
+        if at.KindOf(a, p) != at.AST_INDEX:
+            continue
+        end
+        if at.At(a, p).user_index and p != place:
+            hold_value(ip, a, env, p)
+        else vc_effect(a, at.At(a, p).b):
+            hold_value(ip, a, env, at.At(a, p).b)
+        end
+    end
+end
+
 func eval_args(
     ip &: Interp, a &: at.Ast, env: int, call: int, out &: Vector<Value>
 ):
     repeat at.ChildCount(a, call) in i:
-        out.Push(eval(ip, a, env, at.Child(a, call, i)))
+        arg := at.Child(a, call, i)
+        if at.At(a, arg).ref_arg and not at.At(a, arg).user_index:
+            hold_place_parts(ip, a, env, arg)
+        end
+        out.Push(eval(ip, a, env, arg))
         if ip.failed:
             ret
         end
@@ -366,6 +418,7 @@ func eval_call(ip &: Interp, a &: at.Ast, env: int, n: int): Value:
                 end
             end
         end
+        hold_place_parts(ip, a, env, obj)
         mut recvr := eval(ip, a, env, obj)
         if ip.failed:
             ret val_null()
@@ -697,7 +750,10 @@ func eval_node(ip &: Interp, a &: at.Ast, env: int, n: int): Value:
         ret cast_value(ip, a, n, cav)
     end
     if k == at.AST_CALL:
-        ret eval_call(ip, a, env, n)
+        mark := ip.held_val.Len()
+        cr := eval_call(ip, a, env, n)
+        release_held(ip, mark)
+        ret cr
     end
     if k == at.AST_MEMBER:
         obj := node.a

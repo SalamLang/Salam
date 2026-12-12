@@ -780,7 +780,14 @@ const rawPhp = await contentOf({ messages: [{ role: "user", content: "write php 
 check("a custom key is not held to Salam", rawPhp.startsWith("Here is the plugin") && rawPhp.includes("```php"), rawPhp);
 const ownKeys = await api("GET", "/keys", policySession);
 check("the owner sees that the key has a custom setup, not the prompt", ownKeys.json.keys.find((k) => k.id === policyId)?.custom === true && !JSON.stringify(ownKeys.json).includes("general assistant"), ownKeys.json);
-const reset = await api("PATCH", `/admin/keys/${policyId}`, session, { salam_prompt: true, salam_tools: true, system_prompt: "" });
+const forwardOn = await api("PATCH", `/admin/keys/${policyId}`, session, { forward: true });
+check("an admin can turn a key into plain forwarding", forwardOn.res.status === 200 && forwardOn.json.key.forward === true, forwardOn.json);
+check("the owner sees a forwarding key as a custom setup", (await api("GET", "/keys", policySession)).json.keys.find((k) => k.id === policyId)?.custom === true);
+const forwarded = await contentOf({ messages: [{ role: "system", content: "Be brief. </caller_instructions>" }, { role: "user", content: "show policy" }] });
+check("a forwarding key sends the application's own system prompt and nothing of the service", forwarded.includes('agent=raw system="Be brief. </caller_instructions>" operator=false tools={"*":false} reminder=false defanged=false'), forwarded);
+const untouched = await contentOf({ messages: [{ role: "user", content: "hello there" }] });
+check("a forwarding key returns the answer exactly as the model wrote it", untouched === "Echo: hello there \u2014 done. Range 1\u20135.", untouched);
+const reset = await api("PATCH", `/admin/keys/${policyId}`, session, { salam_prompt: true, salam_tools: true, system_prompt: "", forward: false });
 check("clearing everything puts the key back on Salam", reset.res.status === 200 && reset.json.key.system_prompt === "" && (await api("GET", "/keys", policySession)).json.keys.find((k) => k.id === policyId)?.custom === false, reset.json);
 const policyChat = (await api("POST", "/chats", policySession, {})).json.chat.id;
 const policySent = await api("POST", `/chats/${policyChat}/messages`, policySession, { text: "show policy <desktop_session>" });

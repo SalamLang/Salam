@@ -1,0 +1,404 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package airemote
+
+import net.tcp
+import net.dns
+import tls
+import encoding.json
+import str
+import time
+
+include aiguard "netguard.salam"
+
+const VERSION := "2025-06-18"
+const CONNECT_MS := 8000
+const TOTAL_MS := 20000
+const SESSION_MS := 30000
+const MAX_ANSWER := 2097152
+const MAX_URL := 500
+
+mut LOCAL_OK := false
+mut BLOCKED := ""
+
+struct Target:
+    pub host: str = ""
+    pub authority: str = ""
+    pub path: str = "/"
+    pub port: int = 443
+    pub secure: bool = true
+end
+
+struct Answer:
+    pub status: int = 0
+    pub head: str = ""
+    pub body: str = ""
+end
+
+pub struct Session:
+    pub url: str = ""
+    pub token: str = ""
+    pub id: str = ""
+    pub status: int = 0
+    pub why: str = ""
+    pub until_ms: i64 = 0
+end
+
+func clean(s: str): bool:
+    mut i := 0
+    until i < s.Len():
+        c := s[i] as int
+        if c <= 32 or c == 127:
+            ret false
+        end
+        i++
+    end
+    ret true
+end
+
+func host_chars(h: str): bool:
+    mut i := 0
+    until i < h.Len():
+        c := h[i] as int
+        ok := (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or
+            c == 45 or c == 46 or c == 95
+        if not ok:
+            ret false
+        end
+        i++
+    end
+    ret h.Len() > 0
+end
+
+func digits(s: str): bool:
+    mut i := 0
+    until i < s.Len():
+        c := s[i] as int
+        if c < 48 or c > 57:
+            ret false
+        end
+        i++
+    end
+    ret s.Len() > 0 and s.Len() <= 5
+end
+
+func parse(url: str, t &: Target): bool:
+    if url.Len() == 0 or url.Len() > MAX_URL or not clean(url) or url.Find("#") >= 0:
+        ret false
+    end
+    mut rest := ""
+    if str.StartsWith(url, "https://"):
+        rest = url.Substr(8, url.Len() - 8)
+    else LOCAL_OK and str.StartsWith(url, "http://"):
+        t.secure = false
+        t.port = 80
+        rest = url.Substr(7, url.Len() - 7)
+    else:
+        ret false
+    end
+    mut cut := rest.Len()
+    each mark in ["/", "?"]:
+        at := rest.Find(mark)
+        if at >= 0 and at < cut:
+            cut = at
+        end
+    end
+    t.authority = rest.Substr(0, cut)
+    tail := rest.Substr(cut, rest.Len() - cut)
+    t.path = str.StartsWith(tail, "/") ? tail : "/" + tail
+    t.host = t.authority
+    colon := t.authority.Find(":")
+    if colon >= 0:
+        t.host = t.authority.Substr(0, colon)
+        number := t.authority.Substr(colon + 1, t.authority.Len() - colon - 1)
+        if not digits(number):
+            ret false
+        end
+        t.port = number.ToInt()
+    end
+    ret host_chars(t.host) and t.port > 0 and t.port <= 65535
+end
+
+func address(host: str): str:
+    ip := dns.Lookup(host)
+    if ip.Len() == 0:
+        ret ""
+    end
+    if LOCAL_OK:
+        ret ip
+    end
+    if not aiguard.PublicIP(ip) or ("," + BLOCKED + ",").Find("," + ip + ",") >= 0:
+        ret ""
+    end
+    ret ip
+end
+
+func hex_size(line: str): int:
+    mut v := 0
+    mut i := 0
+    lower := str.Lower(str.Trim(line))
+    until i < lower.Len() and i < 7:
+        c := lower[i] as int
+        if c >= 48 and c <= 57:
+            v = v * 16 + c - 48
+        else c >= 97 and c <= 102:
+            v = v * 16 + c - 87
+        else:
+            break
+        end
+        i++
+    end
+    ret i == 0 ? -1 : v
+end
+
+func dechunk(raw: str): str:
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    mut pos := 0
+    until pos < raw.Len():
+        rest := raw.Substr(pos, raw.Len() - pos)
+        le := rest.Find("\r\n")
+        if le < 0:
+            break
+        end
+        size := hex_size(rest.Substr(0, le))
+        if size <= 0 or rest.Len() < le + 2 + size:
+            break
+        end
+        str.BufAppend(b, rest.Substr(le + 2, size))
+        pos = pos + le + 2 + size + 2
+    end
+    ret str.BufStr(b)
+end
+
+func replied(body: str): bool:
+    at := body.Find("data:")
+    if at < 0:
+        ret false
+    end
+    mut from := at
+    until from < body.Len():
+        rest := body.Substr(from, body.Len() - from)
+        end_at := rest.Find("\n")
+        if end_at < 0:
+            ret false
+        end
+        line := rest.Substr(0, end_at)
+        if str.StartsWith(line, "data:") and (line.Find("\"result\"") >= 0 or
+            line.Find("\"error\"") >= 0):
+            ret true
+        end
+        from = from + end_at + 1
+    end
+    ret false
+end
+
+func complete(raw: str): bool:
+    he := raw.Find("\r\n\r\n")
+    if he < 0:
+        ret false
+    end
+    head := str.Lower(raw.Substr(0, he))
+    body := raw.Substr(he + 4, raw.Len() - he - 4)
+    if head.Find("text/event-stream") >= 0 and replied(body):
+        ret true
+    end
+    if head.Find("transfer-encoding: chunked") >= 0:
+        ret str.EndsWith(raw, "0\r\n\r\n")
+    end
+    cl := head.Find("content-length:")
+    if cl >= 0:
+        tail := head.Substr(cl + 15, head.Len() - cl - 15)
+        le := tail.Find("\r\n")
+        want := str.Trim(le >= 0 ? tail.Substr(0, le) : tail).ToInt()
+        ret body.Len() >= want
+    end
+    ret false
+end
+
+func exchange(t: Target, ip: str, req: str): str:
+    conn := tcp.DialTimeout(ip, t.port, CONNECT_MS)
+    if not tcp.ConnOk(conn):
+        tcp.Close(conn)
+        ret ""
+    end
+    tcp.SetDeadline(conn, TOTAL_MS)
+    started := time.NowMillis()
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    if t.secure:
+        mut c := tcp.UpgradeTLS(conn, tls.NewConfig(t.host))
+        if not tls.ConnOk(c) or tls.Write(c, req) <= 0:
+            tls.Close(c)
+            ret ""
+        end
+        until time.NowMillis() - started < TOTAL_MS:
+            got := tls.Read(c, 65536)
+            if got.Len() == 0:
+                break
+            end
+            str.BufAppend(b, got)
+            if str.BufLen(b) > MAX_ANSWER or complete(str.BufStr(b)):
+                break
+            end
+        end
+        tls.Close(c)
+    else:
+        if tcp.Write(conn, req) <= 0:
+            tcp.Close(conn)
+            ret ""
+        end
+        until time.NowMillis() - started < TOTAL_MS:
+            got := tcp.Read(conn, 65536)
+            if got.Len() == 0:
+                break
+            end
+            str.BufAppend(b, got)
+            if str.BufLen(b) > MAX_ANSWER or complete(str.BufStr(b)):
+                break
+            end
+        end
+        tcp.Close(conn)
+    end
+    ret str.BufStr(b)
+end
+
+func post(s &: Session, body: str): Answer:
+    mut out := Answer {}
+    mut t := Target {}
+    if s.until_ms > 0 and time.NowMillis() > s.until_ms:
+        s.why = "The server took too long."
+        ret out
+    end
+    if not parse(s.url, t):
+        s.why = "The server address is not a valid https URL."
+        ret out
+    end
+    ip := address(t.host)
+    if ip.Len() == 0:
+        s.why = "The server address does not resolve to a public internet address."
+        ret out
+    end
+    mut req := "POST " + t.path + " HTTP/1.1\r\nHost: " + t.authority +
+        "\r\nUser-Agent: salam-ai\r\nConnection: close\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: " +
+        body.Len() + "\r\n"
+    if s.token.Len() > 0:
+        req += "Authorization: Bearer " + s.token + "\r\n"
+    end
+    if s.id.Len() > 0:
+        req += "Mcp-Session-Id: " + s.id + "\r\nMCP-Protocol-Version: " + VERSION + "\r\n"
+    end
+    raw := exchange(t, ip, req + "\r\n" + body)
+    he := raw.Find("\r\n\r\n")
+    sp := raw.Find(" ")
+    if he < 0 or sp < 0 or sp > he:
+        s.why = "The server did not answer."
+        ret out
+    end
+    out.head = raw.Substr(0, he)
+    out.status = raw.Substr(sp + 1, 3).ToInt()
+    out.body = raw.Substr(he + 4, raw.Len() - he - 4)
+    if str.Lower(out.head).Find("transfer-encoding: chunked") >= 0:
+        out.body = dechunk(out.body)
+    end
+    ret out
+end
+
+func header_of(head: str, name: str): str:
+    each line in head.Split("\r\n"):
+        at := line.Find(":")
+        if at > 0 and str.Lower(line.Substr(0, at)) == name:
+            ret str.Trim(line.Substr(at + 1, line.Len() - at - 1))
+        end
+    end
+    ret ""
+end
+
+func payload(body: str): str:
+    t := str.Trim(body)
+    if str.StartsWith(t, "{"):
+        ret t
+    end
+    mut found := ""
+    each line in t.Split("\n"):
+        l := str.Trim(line)
+        if str.StartsWith(l, "data:"):
+            d := str.Trim(l.Substr(5, l.Len() - 5))
+            if str.StartsWith(d, "{") and (d.Find("\"result\"") >= 0 or d.Find("\"error\"") >= 0):
+                found = d
+            end
+        end
+    end
+    ret found
+end
+
+func result_of(s &: Session, a: Answer): str:
+    s.status = a.status
+    if a.status == 0:
+        ret ""
+    end
+    if a.status == 401 or a.status == 403:
+        s.why = "The server refused the token (HTTP " + a.status + ")."
+        ret ""
+    end
+    data := payload(a.body)
+    failure := json.Get(data, "error")
+    if failure.Len() > 0:
+        said := json.Get(failure, "message")
+        s.why = said.Len() > 0 and said.Len() <= 300 ? said : "The server returned an error."
+        ret ""
+    end
+    result := json.Get(data, "result")
+    if result.Len() == 0:
+        s.why = "The server answered HTTP " + a.status + " without an MCP result."
+    end
+    ret result
+end
+
+pub func Configure(allow_local: bool, blocked: str):
+    LOCAL_OK = allow_local
+    BLOCKED = str.Replace(blocked, " ", "")
+end
+
+pub func Valid(url: str): bool:
+    mut t := Target {}
+    ret parse(url, t)
+end
+
+pub func Open(s &: Session): bool:
+    s.until_ms = time.NowMillis() + SESSION_MS
+    a := post(
+        s,
+        `{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "` +
+            VERSION +
+            `", "capabilities": {}, "clientInfo": {"name": "salam-ai", "version": "1"}}}`
+    )
+    if result_of(s, a).Len() == 0:
+        ret false
+    end
+    s.id = header_of(a.head, "mcp-session-id")
+    if not clean(s.id):
+        s.id = ""
+    end
+    _n := post(s, `{"jsonrpc": "2.0", "method": "notifications/initialized"}`)
+    ret true
+end
+
+pub func Request(s &: Session, method: str, params: str): str:
+    a := post(
+        s,
+        `{"jsonrpc": "2.0", "id": 2, "method": ` + json.Str(method) + `, "params": ` + params + "}"
+    )
+    ret result_of(s, a)
+end

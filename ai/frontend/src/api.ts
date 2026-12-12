@@ -145,6 +145,16 @@ export type Integrations = {
   storage: boolean;
   integrations: Integration[];
 };
+export type McpServer = {
+  id: number;
+  name: string;
+  url: string;
+  has_token: boolean;
+  tools: number;
+  created: number;
+  enabled: boolean;
+};
+export type McpServers = { servers: McpServer[]; limit: number };
 export type TelegramLinkInfo = { name: string; username: string; bot: string };
 export type TelegramAccount = {
   id: string;
@@ -226,7 +236,22 @@ export type Registration = {
   device_model: string;
   engine: string;
   arch: string;
-  client: Partial<Record<"screen" | "viewport" | "pixel_ratio" | "language" | "languages" | "timezone" | "platform" | "cores" | "memory" | "touch_points" | "referrer", string>>;
+  client: Partial<
+    Record<
+      | "screen"
+      | "viewport"
+      | "pixel_ratio"
+      | "language"
+      | "languages"
+      | "timezone"
+      | "platform"
+      | "cores"
+      | "memory"
+      | "touch_points"
+      | "referrer",
+      string
+    >
+  >;
 };
 export type RegistrationFilters = {
   role?: string;
@@ -788,6 +813,7 @@ export type AdminKey = ApiKey & {
   salam_prompt: boolean;
   salam_tools: boolean;
   system_prompt: string;
+  forward: boolean;
   policy_at: number;
   policy_by: number;
   user: PersonRef;
@@ -856,6 +882,7 @@ export type KeyPolicy = {
   salam_prompt?: boolean;
   salam_tools?: boolean;
   system_prompt?: string;
+  forward?: boolean;
 };
 export type RequestStatus = "pending" | "done" | "error" | "aborted" | "lost";
 export type ApiRequest = {
@@ -1441,6 +1468,15 @@ export const api = {
       "POST",
       `/integrations/${provider}/oauth`,
     ),
+  mcpServers: () => call<McpServers>("GET", "/mcp-servers"),
+  addMcpServer: (name: string, url: string, token: string) =>
+    call<McpServer>("POST", "/mcp-servers", { name, url, token }),
+  updateMcpServer: (
+    id: number,
+    body: { name?: string; url?: string; token?: string; enabled?: boolean },
+  ) => call<McpServer>("PATCH", `/mcp-servers/${id}`, body),
+  removeMcpServer: (id: number) =>
+    call<{ ok: boolean }>("DELETE", `/mcp-servers/${id}`),
   devices: () => call<{ devices: Device[] }>("GET", "/bridge/devices"),
   chat: (id: string) =>
     call<{
@@ -1757,7 +1793,10 @@ export const api = {
   adminPlanSave: (id: string, body: Partial<Plan>) =>
     call<{ plan: Plan }>("PUT", `/admin/plans/${encodeURIComponent(id)}`, body),
   adminPlanDelete: (id: string, mode: "retire" | "cancel") =>
-    call<{ ok: boolean }>("DELETE", `/admin/plans/${encodeURIComponent(id)}?mode=${mode}`),
+    call<{ ok: boolean }>(
+      "DELETE",
+      `/admin/plans/${encodeURIComponent(id)}?mode=${mode}`,
+    ),
   adminPlanCreate: (body: Partial<Plan>) =>
     call<{ plan: Plan }>("POST", "/admin/plans", body),
   adminGrant: (body: {

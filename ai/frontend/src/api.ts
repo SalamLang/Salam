@@ -813,6 +813,7 @@ export type AdminKey = ApiKey & {
   salam_prompt: boolean;
   salam_tools: boolean;
   system_prompt: string;
+  forward: boolean;
   policy_at: number;
   policy_by: number;
   user: PersonRef;
@@ -881,6 +882,7 @@ export type KeyPolicy = {
   salam_prompt?: boolean;
   salam_tools?: boolean;
   system_prompt?: string;
+  forward?: boolean;
 };
 export type RequestStatus = "pending" | "done" | "error" | "aborted" | "lost";
 export type ApiRequest = {

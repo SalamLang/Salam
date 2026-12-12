@@ -1126,7 +1126,17 @@ then goes through:
     value, the load moves into that predecessor instead (it must lead only to
     the merge, or the address must be a global, a stack slot or a non-null
     parameter), so the common path keeps the value in a register and only the
-    rare path reloads it.
+    rare path reloads it. A load at the top of a loop with an invariant
+    address becomes a phi of the value from before the loop and from each
+    back edge, so a field stored and read again every iteration stays in a
+    register. On x86-64 every such load before the first write is considered,
+    not only the first one, when the loop stores to the same address
+    (`SALAM_NG_OFF=llmul`): a `Clone` loop reads the source element and then
+    the result's length, which no longer goes through memory each iteration.
+    On x86-64 the pointers from `mem.MustAllocate`, `MustAllocateZeroed` and
+    `MustReallocate` count as `malloc` results, so a store into a fresh matrix
+    does not drop the loads of the struct that points at it
+    (`SALAM_NG_OFF=heapa`).
 13. Min/max reassociation: in `min(min(a, b), c)` where `a` comes from the
     previous iteration (a phi, or a phi plus a constant) and `b` and `c` do
     not, the tree becomes `min(a, min(b, c))`, so the loop-carried chain goes
@@ -1560,7 +1570,7 @@ ret end` at the top of a recursive AST walk) tests that parameter before
 - `SALAM_NG_DUMP=main salam build app.salam --backend=native` prints the
   optimized IR of `main`. Function names are the mangled ones you see in the
   listing, and a comma-separated list dumps several functions.
-- `SALAM_NG_OFF=gvn,ifc,slp,thread,inline,sroa,tailrec,selfinl,unroll,licm,unswitch,lle,dbits,idiom,rvec,iss,runroll,widen,sink,lhoist,mlp,ipcp,belady,aload,lsr,lcse,range,split,mmchain,inl1,afwd,lpro,lsf,scse,lpre,dtest,fch,p2div,aggbonus,rot,bitsimp,xsplit,lreas,swtab,allocep,dse,sxadd,rmw,mtie,usim,inlunr,chain,selhoist,mpre,dloop,lvec,vnarrow,shoist,asplit,pst,sfld,isite,chst,fastx,sscale,ccse,kstr,nowr,crng,jload,mxun,gbase,bcmp,mreas,dcse,aggres,tiny,kbr,paddr,izero,istore,stfwd,seltie,cpref,llphi,memaddr,vshv,lvhoist,vcount,viv,loopinl,cpelim,tord,vrev,cdown,tfold,mexit,sqself,vsign,redinv,ldcmp,phix,selinc,wweb,wwdep,wwtr,tdup,padjmp,dtst,zins,ndiv,niv,cmp64,adc64,rvc,avx2,rasp,hotpath,inlnest,spromo,ypack,ysum,winv,zxcmp,cpspill,scdead,yzext,uswsel,vex3,vabs,vdemor,lvnsw,vblend,xfree,lvunr,vtail,vkpool,remat,sse41,shbudg,aggphi,spfold,uifz,mulp2,lhloc,runfdiv,eqrng,lpeel,divh,lvfi,andbr,nswinf,karr,bigmul,fpneg,dvrdx,dvsel,x86idx,x86adc,x86mul,x86tst,x86inv,x86shd,x86bor,x86lf,x86mem`
+- `SALAM_NG_OFF=gvn,ifc,slp,thread,inline,sroa,tailrec,selfinl,unroll,licm,unswitch,lle,dbits,idiom,rvec,iss,runroll,widen,sink,lhoist,mlp,ipcp,belady,aload,lsr,lcse,range,split,mmchain,inl1,afwd,lpro,lsf,scse,lpre,dtest,fch,p2div,aggbonus,rot,bitsimp,xsplit,lreas,swtab,allocep,dse,sxadd,rmw,mtie,usim,inlunr,chain,selhoist,mpre,dloop,lvec,vnarrow,shoist,asplit,pst,sfld,isite,chst,fastx,sscale,ccse,kstr,nowr,crng,jload,mxun,gbase,bcmp,mreas,dcse,aggres,tiny,kbr,paddr,izero,istore,stfwd,seltie,cpref,llphi,memaddr,vshv,lvhoist,vcount,viv,loopinl,cpelim,tord,vrev,cdown,tfold,mexit,sqself,vsign,redinv,ldcmp,phix,selinc,wweb,wwdep,wwtr,tdup,padjmp,dtst,zins,ndiv,niv,cmp64,adc64,rvc,avx2,rasp,hotpath,inlnest,spromo,ypack,ysum,winv,zxcmp,cpspill,scdead,yzext,uswsel,vex3,vabs,vdemor,lvnsw,vblend,xfree,lvunr,vtail,vkpool,remat,sse41,shbudg,aggphi,spfold,uifz,mulp2,lhloc,runfdiv,eqrng,lpeel,divh,lvfi,andbr,nswinf,karr,bigmul,fpneg,dvrdx,dvsel,x86idx,x86adc,x86mul,x86tst,x86inv,x86shd,x86bor,x86lf,x86mem,llmul,heapa`
   turns optimizer passes off, which is the quickest way to find the pass
   behind a wrong result. `lcse` is the load part of value numbering and
   `split` the loop live-range splitting in the allocator and `rasp` the

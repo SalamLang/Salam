@@ -1208,7 +1208,13 @@ func sf_tmp_arg_ok(s &: Sema, a &: at.Ast, body: int, call: int, ai: int): bool:
     if sf_is_print(a, at.At(a, call).a):
         ret true
     end
-    ret su_arg_effect(s, a, call, ai + 1) == SU_READ
+    eff := su_arg_effect(s, a, call, ai + 1)
+    if eff == SU_READ:
+        ret true
+    end
+    ret eff == SU_KEEP and str.Equals(at.At(a, t).type_str, "str") and
+        str.Equals(at.At(a, call).type_str, "str") and su_arg_ret_only(s, call, ai + 1) and
+        not su_call_fresh(s, a, call) and not sf_server_call(s, a, call)
 end
 
 func sf_recv_read_key(key: str): bool:
@@ -1513,6 +1519,21 @@ func sf_vec_method(a &: at.Ast, call: int): bool:
     ret obj != 0 and at.KindOf(a, obj) == at.AST_CALL and sf_cont_kind(at.At(a, obj).type_str) == 1
 end
 
+func sf_passed_recv(s &: Sema, a &: at.Ast, member: int, t: int): bool:
+    obj := at.At(a, member).a
+    if obj == t or obj == 0 or at.KindOf(a, obj) != at.AST_CALL or
+        not str.Equals(at.At(a, obj).type_str, "str") or
+        not sf_recv_read_key(su_method_key(at.At(a, member).name)):
+        ret false
+    end
+    repeat at.ChildCount(a, obj) in i:
+        if su_arg_ret_only(s, obj, i + 1):
+            ret true
+        end
+    end
+    ret false
+end
+
 func sf_tmp_valid(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, st: int, t: int): bool:
     mut strict := 0
     if not sf_expr_pure(s, a, t):
@@ -1540,7 +1561,8 @@ func sf_tmp_valid(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, st: int, t: i
         end
         if k == at.AST_CALL:
             recv_chain := pn.a == cur and at.KindOf(a, cur) == at.AST_MEMBER and
-                (sf_vec_method(a, t) or sf_is_concat(a, at.At(a, cur).a))
+                (sf_vec_method(a, t) or sf_is_concat(a, at.At(a, cur).a) or
+                    sf_passed_recv(s, a, cur, t))
             if not recv_chain and (pn.a == cur or not sf_callee_ok(s, a, pn.a, strict)):
                 ret false
             end
@@ -1714,6 +1736,69 @@ func sf_obj_hoist(s &: Sema, a &: at.Ast, body: int, blk: int, idx: int): int:
     ret 1 + sf_obj_hoist(s, a, body, blk, idx + 1)
 end
 
+func sf_spill_find(s &: Sema, a &: at.Ast, body: int, nid: int): int:
+    if nid == 0:
+        ret 0
+    end
+    k := at.KindOf(a, nid)
+    if k == at.AST_LAMBDA or k == at.AST_BLOCK or k == at.AST_MATCH or k == at.AST_TERNARY:
+        ret 0
+    end
+    n := at.At(a, nid)
+    if k == at.AST_BINARY:
+        if n.op == tok.TK_AND or n.op == tok.TK_OR:
+            ret 0
+        end
+        lk := at.KindOf(a, n.a)
+        if (lk == at.AST_CALL or lk == at.AST_BINARY) and su_prim_ts(at.At(a, n.a).type_str) and
+            not sf_expr_pure(s, a, n.a) and sf_has_tmp(s, a, body, n.b):
+            ret nid
+        end
+    end
+    mut hit := sf_spill_find(s, a, body, n.a)
+    if hit == 0:
+        hit = sf_spill_find(s, a, body, n.b)
+    end
+    repeat at.ChildCount(a, nid) in i:
+        if hit == 0:
+            hit = sf_spill_find(s, a, body, at.Child(a, nid, i))
+        end
+    end
+    ret hit
+end
+
+func sf_spill(s &: Sema, a &: at.Ast, body: int, blk: int, idx: int): int:
+    st := at.Child(a, blk, idx)
+    root := at.KindOf(a, st) == at.AST_ASSIGN ? at.At(a, st).b : at.At(a, st).a
+    bin := sf_spill_find(s, a, body, root)
+    if bin == 0:
+        ret 0
+    end
+    t := at.At(a, bin).a
+    mut pm := HashMap {} as HashMap<int, int>
+    su_par_build(a, st, 0, pm)
+    ok := sf_tmp_valid(s, a, pm, st, t)
+    pm.Free()
+    if not ok:
+        ret 0
+    end
+    sp := span_of(a, t)
+    tts := at.At(a, t).type_str
+    tst := at.At(a, t).sema_type
+    nm := co.Share("__tmp" + str.FromInt(t as i64))
+    decl := ea_decl(a, nm, t, false, sp)
+    sf_typed(a, decl, tts, tst)
+    idn := ea_ident(a, nm, sp)
+    sf_typed(a, idn, tts, tst)
+    mut ov := at.Get(a, bin)
+    ov.a = idn
+    at.Put(a, bin, ov)
+    mut bv := at.Get(a, blk)
+    bv.list.Insert(idx, decl)
+    at.Put(a, blk, bv)
+    ret 1 + sf_tmp_hoist(s, a, body, blk, idx)
+end
+
 func sf_tmp_hoist(s &: Sema, a &: at.Ast, body: int, blk: int, idx: int): int:
     st := at.Child(a, blk, idx)
     if st == 0:
@@ -1723,6 +1808,10 @@ func sf_tmp_hoist(s &: Sema, a &: at.Ast, body: int, blk: int, idx: int): int:
     if sk != at.AST_EXPR_STMT and sk != at.AST_VAR_DECL and sk != at.AST_ASSIGN and
         sk != at.AST_RETURN and sk != at.AST_IF:
         ret 0
+    end
+    spilled := sf_spill(s, a, body, blk, idx)
+    if spilled > 0:
+        ret spilled + sf_tmp_hoist(s, a, body, blk, idx + spilled)
     end
     root := sk == at.AST_ASSIGN ? at.At(a, st).b : at.At(a, st).a
     mut calls := Vector {} as Vector<int>
@@ -2310,7 +2399,8 @@ func sf_acc_eval(
         end
         mut alias_decl := 0
         mut via := false
-        c0 := su_classify0(s, a, pm, r, alias_decl, via)
+        mut assigned := false
+        c0 := su_classify0(s, a, pm, r, alias_decl, via, assigned)
         if sf_wrapped_leaks(s, a, pm, body, r, 0, false):
             r2.ok = false
             continue

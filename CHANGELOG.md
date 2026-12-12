@@ -59,6 +59,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- Temporary text is now freed in more places (#4453): nested calls such as `try f(try g(s))` and `dg(lit_or(s))`, `try f(s) catch fallback`, `d = try f(s)` in a `try:` block when `d` does not outlive `s`, a temporary passed to a function that may return it (`size(dg("x" + i))`), and the second temporary in `size(a) + size(b)`.
 - An event handler written as a statement or a call (`click = n++`, `click = bump(2)`) builds again; it failed with a false E062 about a parameter named `event` (#5303).
 - `salam check` of a file of a page project (`main.salam`, or a file under `pages/`, `components/`, `server/` or `stores/`) now finds the project from the path of that file and judges it the way the build does, from any folder, so helpers, stores and other components are no longer reported as unknown. Errors in a component that no route uses and in a server func body are reported as well (#5205).
 - `salam check main.salam --fix` on a page project with routes no longer rewrites `Outlet:` to `output:` and component names to built-in elements (`AddForm:` to `form:`) before reporting no errors, which broke the project. `--fix` now checks a project file with its project, and `salam check . --fix` works there instead of stopping with exit code 2 (#5205).

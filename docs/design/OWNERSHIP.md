@@ -561,6 +561,22 @@ second name for `p` when every successful `ret` of `f` returns that parameter
 as it is. A result that is stored, returned (also as `ret try f(p)`) or freed by
 hand keeps `p` alive, as before.
 
+The second name is followed through nested calls (`try f(try g(p))`,
+`dg(lit_or(p))`), through `try f(p) catch fallback`, and through `d = try f(p)`
+in a `try:` block when `d` is declared where `p` is visible no longer than `p`
+is, so in the same block or a block inside it. When `d` outlives `p`, or is a
+global, a field or a `ref` parameter, `p` is kept alive.
+
+A temporary passed to a callee that may return it (`size(dg("x" + i))`) is
+hoisted like one passed to a callee that only reads it, and is freed when the
+result is only read. It is not freed when the call sits inside a `try ... catch`
+fallback or a `try:` block whose result leaves that block.
+
+In `size(a()) + size("x" + i)` the left operand of an arithmetic or comparison
+operator is a call that returns a number or a `bool`, and the right one holds a
+temporary. The left result is stored first, then the temporary is built, so the
+two calls still run from left to right.
+
 ### Optional text parameters
 
 A `str?` parameter counts as read only when every use is `IsSome()`, `IsNone()`,

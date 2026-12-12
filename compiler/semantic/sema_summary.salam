@@ -473,10 +473,66 @@ func su_alias_ts(ts: str): bool:
     ret str.Equals(ts, "str") or str.Equals(ts, "i8*") or str.Equals(ts, "u8*")
 end
 
+func su_asg_alias(a &: at.Ast, pm &: HashMap<int, int>, asg: int): int:
+    n := at.At(a, asg)
+    if n.op != tok.TK_ASSIGN or n.a == 0 or at.KindOf(a, n.a) != at.AST_IDENTIFIER or
+        not str.Equals(at.At(a, n.a).type_str, "str"):
+        ret 0
+    end
+    name := at.At(a, n.a).name
+    mut decls := Vector {} as Vector<int>
+    su_collect_kind(a, su_root(pm, asg), at.AST_VAR_DECL, decls)
+    mut found := 0
+    mut decl := 0
+    repeat decls.Len() in i:
+        if str.Equals(at.At(a, decls.Get(i)).name, name):
+            found++
+            decl = decls.Get(i)
+        end
+    end
+    decls.Free()
+    ret found == 1 and su_in_scope(a, pm, decl, asg) ? decl : 0
+end
+
+func su_scope_within(a &: at.Ast, pm &: HashMap<int, int>, outer: int, inner: int): bool:
+    name := at.At(a, outer).name
+    mut decls := Vector {} as Vector<int>
+    su_collect_kind(a, su_root(pm, outer), at.AST_VAR_DECL, decls)
+    mut found := 0
+    mut decl := 0
+    repeat decls.Len() in i:
+        if str.Equals(at.At(a, decls.Get(i)).name, name):
+            found++
+            decl = decls.Get(i)
+        end
+    end
+    decls.Free()
+    if found == 0:
+        ret true
+    end
+    if found != 1:
+        ret false
+    end
+    blk := su_parent(pm, decl)
+    mut cur := inner
+    until cur != 0 and cur != blk:
+        cur = su_parent(pm, cur)
+    end
+    ret blk != 0 and cur == blk
+end
+
 func su_classify0(
-    s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, id: int, decl_out &: int, via &: bool
+    s &: Sema,
+    a &: at.Ast,
+    pm &: HashMap<int,
+    int>,
+    id: int,
+    decl_out &: int,
+    via &: bool,
+    assigned &: bool
 ): int:
     mut cur := id
+    mut same := id
     mut steps := 0
     until steps < 64:
         steps++
@@ -532,6 +588,9 @@ func su_classify0(
             if m == 0:
                 ret SU_READ
             end
+            if same == cur:
+                same = m
+            end
             cur = m
             continue
         end
@@ -545,6 +604,16 @@ func su_classify0(
         if k == at.AST_ASSIGN:
             if at.At(a, p).a == cur:
                 ret SU_READ
+            end
+            from_try := at.KindOf(a, cur) == at.AST_MATCH or (
+                cur == id and str.StartsWith(at.At(a, id).name, "__tr")
+            )
+            if from_try and same == cur and at.At(a, p).b == cur:
+                decl_out = su_asg_alias(a, pm, p)
+                if decl_out != 0:
+                    assigned = true
+                    ret SU_ALIAS
+                end
             end
             ret SU_KEEP
         end
@@ -667,31 +736,31 @@ func su_classify0(
                 ret SU_KEEP
             end
             eff := su_arg_effect(s, a, p, ai + 1)
-            if eff == SU_KEEP and cur == id and su_arg_ret_only(s, p, ai + 1):
+            if eff == SU_KEEP and cur == same and su_arg_ret_only(s, p, ai + 1):
                 gp3 := su_parent(pm, p)
                 if gp3 != 0 and at.KindOf(a, gp3) == at.AST_RETURN and str.Equals(
-                    at.At(a, id).type_str, "str"
+                    at.At(a, same).type_str, "str"
                 ) and str.Equals(at.At(a, p).type_str, "str"):
                     ret SU_RET
                 end
                 gp2 := su_parent(pm, p)
                 if at.At(a, p).is_throws and gp2 != 0 and at.KindOf(a, gp2) == at.AST_VAR_DECL and
                     at.At(a, gp2).a == p and str.StartsWith(at.At(a, gp2).name, "__tt") and
-                    str.Equals(at.At(a, id).type_str, "str"):
+                    str.Equals(at.At(a, same).type_str, "str"):
                     decl_out = gp2
                     ret SU_ALIAS
                 end
                 if gp2 != 0 and at.KindOf(a, gp2) == at.AST_VAR_DECL and at.At(
                     a, gp2
-                ).a == p and str.Equals(at.At(a, id).type_str, "str") and su_alias_ts(
+                ).a == p and str.Equals(at.At(a, same).type_str, "str") and su_alias_ts(
                     at.At(a, p).type_str
                 ):
                     decl_out = gp2
                     ret SU_ALIAS
                 end
             end
-            if eff == SU_KEEP and cur == id and su_arg_ret_only(s, p, ai + 1) and
-                str.Equals(at.At(a, id).type_str, "str") and str.Equals(at.At(a, p).type_str, "str"):
+            if eff == SU_KEEP and cur == same and su_arg_ret_only(s, p, ai + 1) and
+                str.Equals(at.At(a, same).type_str, "str") and str.Equals(at.At(a, p).type_str, "str"):
                 gp4 := su_parent(pm, p)
                 if gp4 != 0 and at.KindOf(a, gp4) == at.AST_BINARY and at.At(a, gp4).op == tok.TK_PLUS and
                     str.Equals(at.At(a, gp4).type_str, "str") and not su_call_fresh(s, a, p):
@@ -699,14 +768,21 @@ func su_classify0(
                     continue
                 end
             end
-            if eff == SU_KEEP and cur == id and su_arg_ret_only(s, p, ai + 1) and
-                str.Equals(at.At(a, id).type_str, "str") and str.Equals(at.At(a, p).type_str, "str") and
+            if eff == SU_KEEP and cur == same and su_arg_ret_only(s, p, ai + 1) and
+                str.Equals(at.At(a, same).type_str, "str") and str.Equals(at.At(a, p).type_str, "str") and
                 su_read_arg(s, a, pm, p):
                 cur = p
                 continue
             end
-            if eff == SU_KEEP and cur == id and su_arg_ret_only(s, p, ai + 1) and
-                str.Equals(at.At(a, id).type_str, "str") and str.Equals(at.At(a, p).type_str, "str") and
+            if eff == SU_KEEP and cur == same and su_arg_ret_only(s, p, ai + 1) and
+                str.Equals(at.At(a, same).type_str, "str") and str.Equals(at.At(a, p).type_str, "str") and
+                su_passed_on(s, a, pm, p):
+                cur = p
+                same = p
+                continue
+            end
+            if eff == SU_KEEP and cur == same and su_arg_ret_only(s, p, ai + 1) and
+                str.Equals(at.At(a, same).type_str, "str") and str.Equals(at.At(a, p).type_str, "str") and
                 su_read_recv(s, a, pm, p):
                 ret SU_READ
             end
@@ -728,6 +804,22 @@ func su_read_arg(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, call: int): bo
     repeat at.ChildCount(a, outer) in i:
         if at.Child(a, outer, i) == call:
             ret su_arg_effect(s, a, outer, i + 1) == SU_READ
+        end
+    end
+    ret false
+end
+
+func su_passed_on(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, call: int): bool:
+    if su_call_fresh(s, a, call):
+        ret false
+    end
+    outer := su_parent(pm, call)
+    if outer == 0 or at.KindOf(a, outer) != at.AST_CALL or at.At(a, outer).a == call:
+        ret false
+    end
+    repeat at.ChildCount(a, outer) in i:
+        if at.Child(a, outer, i) == call:
+            ret su_arg_ret_only(s, outer, i + 1)
         end
     end
     ret false
@@ -756,15 +848,23 @@ func su_root(pm &: HashMap<int, int>, id: int): int:
 end
 
 func su_classify_d(
-    s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, id: int, depth: int, held: str
+    s &: Sema,
+    a &: at.Ast,
+    pm &: HashMap<int,
+    int>,
+    id: int,
+    depth: int,
+    held: str,
+    origin: int
 ): int:
     mut d := 0
     mut via := false
-    c := su_classify0(s, a, pm, id, d, via)
+    mut assigned := false
+    c := su_classify0(s, a, pm, id, d, via, assigned)
     if c != SU_ALIAS:
         ret c
     end
-    if depth >= 3 or d == 0:
+    if depth >= 3 or d == 0 or (assigned and not su_scope_within(a, pm, origin, d)):
         ret SU_KEEP
     end
     name := at.At(a, d).name
@@ -801,14 +901,15 @@ func su_classify_d(
             end
             value := su_field_value(a, pm, r)
             if value != r and str.Equals(at.At(a, value).type_str, inside):
-                out := su_classify_d(s, a, pm, value, depth + 1, "")
+                out := su_classify_d(s, a, pm, value, depth + 1, "", origin)
                 if out == SU_KEEP or out == SU_RET:
                     worst = SU_KEEP
                     break
                 end
             end
         end
-        c2 := su_classify_d(s, a, pm, r, depth + 1, inside)
+        next := str.StartsWith(name, "__t") ? depth : depth + 1
+        c2 := su_classify_d(s, a, pm, r, next, inside, origin)
         if c2 == SU_KEEP or c2 == SU_RET:
             worst = SU_KEEP
             break
@@ -830,7 +931,7 @@ func su_classify_d(
 end
 
 func su_classify(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, id: int): int:
-    ret su_classify_d(s, a, pm, id, 0, "")
+    ret su_classify_d(s, a, pm, id, 0, "", id)
 end
 
 func su_collect_refs_in(a &: at.Ast, nid: int, name: str, want_this: bool, out &: Vector<int>):
@@ -1531,7 +1632,8 @@ func su_out_param(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, fnid: int, sl
         end
         mut d := 0
         mut via := false
-        if su_classify0(s, a, pm, r, d, via) != SU_READ or su_classify(s, a, pm, r) != SU_READ:
+        mut assigned := false
+        if su_classify0(s, a, pm, r, d, via, assigned) != SU_READ or su_classify(s, a, pm, r) != SU_READ:
             ok = false
             break
         end

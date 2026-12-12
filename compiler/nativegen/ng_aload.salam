@@ -200,48 +200,143 @@ func dead_slot_ok(g &: Ng, i: int, root: Vector<bool>): int:
     ret 1
 end
 
+func da_use(uh &: Vector<int>, ui &: Vector<int>, un &: Vector<int>, v: int, j: int):
+    if v >= 0 and v < uh.Len():
+        ui.Push(j)
+        un.Push(uh[v])
+        uh[v] = ui.Len() - 1
+    end
+end
+
+func da_index(g &: Ng, uh &: Vector<int>, ui &: Vector<int>, un &: Vector<int>, pos &: Vector<int>):
+    mut np := 0
+    each b in g.b_rpo:
+        mut j := g.b_first[b]
+        until j >= 0:
+            pos[j] = np
+            np++
+            op := g.i_op[j]
+            if op == OP_ADDR or op == OP_STORE:
+                da_use(uh, ui, un, g.i_a[j], j)
+                if g.i_b[j] != g.i_a[j]:
+                    da_use(uh, ui, un, g.i_b[j], j)
+                end
+            else op == OP_CALL:
+                repeat g.i_pcount[j] in k:
+                    da_use(uh, ui, un, g.pool[g.i_ps[j] + 3 * k], j)
+                end
+            else:
+                m := val_mask(op)
+                if (m & 1) != 0: da_use(uh, ui, un, g.i_a[j], j) end
+                if (m & 2) != 0: da_use(uh, ui, un, g.i_b[j], j) end
+                if (m & 4) != 0: da_use(uh, ui, un, g.i_c[j], j) end
+                if op == OP_PHI:
+                    repeat g.i_pcount[j] in k2:
+                        da_use(uh, ui, un, g.pool[g.i_ps[j] + 2 * k2], j)
+                    end
+                end
+            end
+            j = g.i_next[j]
+        end
+    end
+end
+
 func dead_allocas(g &: Ng): bool:
-    mut changed := false
+    mut any := false
+    each b0 in g.b_rpo:
+        mut i0 := g.b_first[b0]
+        until i0 >= 0 and not any:
+            if g.i_op[i0] == OP_ALLOCA and g.i_res[i0] >= 0:
+                any = true
+            end
+            i0 = g.i_next[i0]
+        end
+    end
+    if not any:
+        ret false
+    end
+    nv := g.v_kind.Len()
+    ni := g.i_op.Len()
     mut root := Vector {} as Vector<bool>
+    mut uh := Vector {} as Vector<int>
+    repeat nv:
+        root.Push(false)
+        uh.Push(-1)
+    end
+    mut pos := Vector {} as Vector<int>
+    mut km := Vector {} as Vector<bool>
+    repeat ni:
+        pos.Push(-1)
+        km.Push(false)
+    end
+    mut ui := Vector {} as Vector<int>
+    mut un := Vector {} as Vector<int>
+    da_index(g, uh, ui, un, pos)
+    mut changed := false
+    mut cl := Vector {} as Vector<int>
     mut kill := Vector {} as Vector<int>
     each b in g.b_rpo:
         mut i := g.b_first[b]
         until i >= 0:
             if g.i_op[i] == OP_ALLOCA and g.i_res[i] >= 0:
-                root.Clear()
-                repeat g.v_kind.Len():
-                    root.Push(false)
-                end
-                root[g.i_res[i]] = true
+                cl.Clear()
                 kill.Clear()
-                mut ok := true
-                mut grew := true
-                until grew and ok:
-                    grew = false
-                    kill.Clear()
-                    each bb in g.b_rpo:
-                        mut j := g.b_first[bb]
-                        until j >= 0 and ok:
-                            if j != i:
-                                st := dead_slot_ok(g, j, root)
-                                if st == 0:
-                                    ok = false
-                                else st == 2:
-                                    r := g.i_res[j]
-                                    if r >= 0 and not root[r]:
-                                        root[r] = true
-                                        grew = true
-                                    end
-                                    kill.Push(j)
-                                else st == 3:
-                                    kill.Push(j)
-                                end
+                r0 := g.i_res[i]
+                root[r0] = true
+                cl.Push(r0)
+                mut q := 0
+                until q < cl.Len():
+                    r := cl[q]
+                    q++
+                    mut e := uh[r]
+                    until e >= 0:
+                        j := ui[e]
+                        if j != i and g.i_op[j] == OP_ADDR and g.i_a[j] == r:
+                            rr := g.i_res[j]
+                            if rr >= 0 and not root[rr]:
+                                root[rr] = true
+                                cl.Push(rr)
                             end
-                            j = g.i_next[j]
                         end
+                        e = un[e]
                     end
                 end
+                mut ok := true
+                each rc in cl:
+                    mut e2 := uh[rc]
+                    until e2 >= 0 and ok:
+                        j2 := ui[e2]
+                        if j2 != i and g.i_op[j2] != OP_NOP:
+                            st := dead_slot_ok(g, j2, root)
+                            if st == 0:
+                                ok = false
+                            else st >= 2 and not km[j2]:
+                                km[j2] = true
+                                kill.Push(j2)
+                            end
+                        end
+                        e2 = un[e2]
+                    end
+                    if not ok:
+                        break
+                    end
+                end
+                each rz in cl:
+                    root[rz] = false
+                end
+                each kz in kill:
+                    km[kz] = false
+                end
                 if ok:
+                    repeat kill.Len() in s1:
+                        kv := kill[s1]
+                        mut s2 := s1
+                        until s2 > 0 and pos[kill[s2 - 1]] > pos[kv]:
+                            kill[s2] = kill[s2 - 1]
+                            s2--
+                        end
+                        kill[s2] = kv
+                    end
                     each kj in kill:
                         if g.i_op[kj] != OP_NOP:
                             ins_unlink(g, kj)
@@ -254,6 +349,12 @@ func dead_allocas(g &: Ng): bool:
         end
     end
     root.Free()
+    uh.Free()
+    pos.Free()
+    km.Free()
+    ui.Free()
+    un.Free()
+    cl.Free()
     kill.Free()
     if changed:
         dce(g)

@@ -33,6 +33,10 @@ mut g_dr_pre_title_path := Vector {} as Vector<str>
 mut g_dr_pre_title := Vector {} as Vector<str>
 mut g_dr_pre_style_route := Vector {} as Vector<str>
 mut g_dr_pre_style := Vector {} as Vector<str>
+mut g_dr_pre_calls_route := Vector {} as Vector<str>
+mut g_dr_pre_calls := Vector {} as Vector<str>
+mut g_dr_pre_server := false
+mut g_dr_pre_errors := 0
 
 func pre_reset():
     g_dr_pre_route.Clear()
@@ -42,11 +46,89 @@ func pre_reset():
     g_dr_pre_title.Clear()
     g_dr_pre_style_route.Clear()
     g_dr_pre_style.Clear()
+    g_dr_pre_calls_route.Clear()
+    g_dr_pre_calls.Clear()
+    g_dr_pre_server = false
+    g_dr_pre_errors = 0
 end
 
 func pre_marker(i: int): str:
     n := co.I64Toa(i as i64)
     ret "<!--salam:" + n + "--><!--/salam:" + n + "-->"
+end
+
+func pre_failed(lgr: lg.Logger, text: str):
+    if g_dr_pre_server:
+        g_dr_pre_errors++
+        lg.Log(
+            lgr,
+            lg.PH_DRIVER,
+            lg.LOG_ERROR,
+            co.Format1(
+                i18.Tr("a server func failed while the page was built for a static site: %s"),
+                co.ArgStr(text)
+            )
+        )
+        ret
+    end
+    lg.Log(lgr, lg.PH_DRIVER, lg.LOG_DEBUG, text)
+end
+
+func pre_hash(text: str): str:
+    mut h := 2166136261 as u64
+    n := str.Len(text)
+    mut i := 0
+    until i < n:
+        h ^= (byte_at(text, i) as u64)
+        h = (h * (16777619 as u64)) % (4294967296 as u64)
+        i++
+    end
+    hex := "0123456789abcdef"
+    mut digits := ""
+    mut k := 0
+    until k < 8:
+        digits = str.Substr(hex, (h % (16 as u64)) as int, 1) + digits
+        h /= (16 as u64)
+        k++
+    end
+    ret digits
+end
+
+func pre_quote(text: str): str:
+    ret "\"" + str.Replace(str.Replace(text, "\\", "\\\\"), "\"", "\\\"") + "\""
+end
+
+func pre_calls_json(vm &: ip.Interp, a &: at.Ast): str:
+    mut none := Vector {} as Vector<ip.Value>
+    defer none.Free()
+    mut taken := ""
+    if not ip.CallNamed(vm, a, "__salam_calls_take", none, taken) or str.Len(taken) == 0:
+        ret ""
+    end
+    entries := str.Split(taken, "\u0002")
+    defer entries.Free()
+    mut seen := HashMap {} as HashMap<str, int>
+    defer seen.Free()
+    mut out := "{"
+    repeat entries.Len() in i:
+        parts := str.Split(entries.Get(i), "\u0001")
+        if parts.Len() != 3:
+            parts.Free()
+            continue
+        end
+        base := parts.Get(0) + ":" + pre_hash(parts.Get(1))
+        mut n := 0
+        if seen.Has(base):
+            n = seen.Get(base)
+        end
+        seen.Put(base, n + 1)
+        if str.Len(out) > 1:
+            out += ","
+        end
+        out += pre_quote(base + ":" + co.I64Toa(n as i64)) + ":" + parts.Get(2)
+        parts.Free()
+    end
+    ret out + "}"
 end
 
 func pre_render_region(
@@ -57,11 +139,11 @@ func pre_render_region(
     mut out := ""
     n := co.I64Toa(r as i64)
     if lo.WebStateKind(r) == 0 and not ip.CallNamed(vm, a, "__salam_init_" + n, none, out):
-        lg.Log(lgr, lg.PH_DRIVER, lg.LOG_DEBUG, "pre-render " + p + " state " + n + ": " + out)
+        pre_failed(lgr, "pre-render " + p + " state " + n + ": " + out)
         ret ""
     end
     if not ip.CallNamed(vm, a, "__salam_view_" + n, none, out):
-        lg.Log(lgr, lg.PH_DRIVER, lg.LOG_DEBUG, "pre-render " + p + " region " + n + ": " + out)
+        pre_failed(lgr, "pre-render " + p + " region " + n + ": " + out)
         ret ""
     end
     if depth >= PRE_MAX_DEPTH:
@@ -120,13 +202,14 @@ func prerender_page(lgr: lg.Logger, a &: at.Ast, s &: sm.Sema, prog: int, html: 
             end
         end
     end
+    g_dr_pre_server = sm.ServerPrerenderAttach(a, prog)
     mut opts := ip.NewOptions()
-    opts.timeout_ms = 3000
+    opts.timeout_ms = g_dr_pre_server ? 120000 : 3000
     mut vm := ip.New(lgr, "__salam_no_entry", opts)
     defer ip.Free(vm)
     if not ip.PrepareWeb(vm, a, s, prog):
         ip.EndWeb()
-        lg.Log(lgr, lg.PH_DRIVER, lg.LOG_DEBUG, "pre-render: " + vm.errmsg)
+        pre_failed(lgr, "pre-render: " + vm.errmsg)
         lg.Log(
             lgr,
             lg.PH_DRIVER,
@@ -148,7 +231,7 @@ func prerender_page(lgr: lg.Logger, a &: at.Ast, s &: sm.Sema, prog: int, html: 
         set_ok := ip.CallNamed(vm, a, "__salam_route_set", rargs, why)
         rargs.Free()
         if not set_ok:
-            lg.Log(lgr, lg.PH_DRIVER, lg.LOG_DEBUG, "pre-render " + p + ": " + why)
+            pre_failed(lgr, "pre-render " + p + ": " + why)
             continue
         end
         tt := ip.TakeWebTitle()
@@ -169,6 +252,13 @@ func prerender_page(lgr: lg.Logger, a &: at.Ast, s &: sm.Sema, prog: int, html: 
         if str.Len(css) > 0:
             g_dr_pre_style_route.Push(p)
             g_dr_pre_style.Push(css)
+        end
+        if g_dr_pre_server:
+            calls := pre_calls_json(vm, a)
+            if str.Len(calls) > 2:
+                g_dr_pre_calls_route.Push(p)
+                g_dr_pre_calls.Push(calls)
+            end
         end
     end
     ip.EndWeb()
@@ -230,7 +320,34 @@ func prerender_fill(html: str, route: str): str:
         out = str.Substr(out, 0, k) + "<style data-salam=\"ssr\">" + css + "</style>" +
             str.Substr(out, k, str.Len(out) - k)
     end
+    if g_dr_pre_server:
+        mut calls := "{}"
+        repeat g_dr_pre_calls_route.Len() in i:
+            if str.Equals(g_dr_pre_calls_route.Get(i), route):
+                calls = g_dr_pre_calls.Get(i)
+            end
+        end
+        ret pre_state_block(out, calls)
+    end
     ret out
+end
+
+func pre_state_block(html: str, calls: str): str:
+    body := str.IndexOf(html, "<body")
+    mut stop := body < 0 ? -1 : str.IndexFrom(html, "<script", body)
+    if stop < 0:
+        stop = str.IndexOf(html, "</body>")
+    end
+    if stop < 0:
+        ret html
+    end
+    block := "<script type=\"application/json\" id=\"__salam\">{\"static\":true,\"calls\":" +
+        str.Replace(calls, "<", "\\u003c") + "}</script>"
+    ret str.Substr(html, 0, stop) + block + str.Substr(html, stop, str.Len(html) - stop)
+end
+
+func prerender_errors(): int:
+    ret g_dr_pre_errors
 end
 
 func prerender_any(): bool:

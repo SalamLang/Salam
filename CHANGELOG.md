@@ -102,6 +102,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 - A gradient stop written as text, as in `background = linear(90, "#4ecde2", "#76f7b4")` or `"#4ecde2 40%"`, is read like the bare colour. It used to fail with "is not a colour stop", so a `#` colour could not be used in a gradient inside a layout.
 - A browser or `--platform=js` build that pulls in `os.Exit` or an `abort` no longer warns "js backend: 'exit' is not supported yet". Both stop the program with a Salam panic (`exit 3`, `abort`) when they run.
 - `salam check --fix` no longer rewrites a capitalised name into a different lowercase one, so a component use such as `Outlet: end` or `AddForm: end` is not turned into `output: end` or `form: end`. The suggestion is still shown.
+- Native and C builds no longer crash when a `str` in zeroed memory is used as a `HashMap` key or passed to a C function: it reads as `""`. A C function declared with a `str` parameter now receives `""` in place of a null pointer; write `(null as void*) as str` in the call to pass NULL.
 
 ### Behaviour changes
 

@@ -1,0 +1,419 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package aitoolcall
+
+import encoding.json
+import encoding.value
+import mem
+import str
+
+const QUOTE := 34
+const APOSTROPHE := 39
+const COMMA := 44
+const COLON := 58
+const OPEN_LIST := 91
+const BACKSLASH := 92
+const CLOSE_LIST := 93
+const BACKTICK := 96
+const OPEN := 123
+const CLOSE := 125
+
+const WANT_KEY := 0
+const WANT_COLON := 1
+const WANT_VALUE := 2
+const WANT_NEXT := 3
+
+func byte_at(text: str, i: int): int:
+    bp := (text as void*) as i8*
+    mut b := bp[i] as int
+    if b < 0:
+        b += 256
+    end
+    ret b
+end
+
+func blank(c: int): bool:
+    ret c == 32 or c == 9 or c == 10 or c == 13
+end
+
+func skip_blank(text: str, n: int, from: int): int:
+    mut p := from
+    until p < n:
+        if not blank(byte_at(text, p)):
+            break
+        end
+        p++
+    end
+    ret p
+end
+
+func word_byte(c: int): bool:
+    ret (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or (c >= 48 and c <= 57) or c == 95 or
+        c == 45
+end
+
+func key_len(text: str, n: int, at: int): int:
+    if at >= n:
+        ret 0
+    end
+    if byte_at(text, at) != QUOTE:
+        ret 0
+    end
+    mut p := at + 1
+    until p < n:
+        if not word_byte(byte_at(text, p)):
+            break
+        end
+        p++
+    end
+    if p >= n:
+        ret 0
+    end
+    if byte_at(text, p) != QUOTE:
+        ret 0
+    end
+    q := skip_blank(text, n, p + 1)
+    if q >= n:
+        ret 0
+    end
+    if byte_at(text, q) != COLON:
+        ret 0
+    end
+    ret p - at - 1
+end
+
+func call_key(key: str): bool:
+    ret key == "tool" or key == "name" or key == "tool_call" or key == "function" or
+        key == "arguments" or key == "args" or key == "input" or key == "parameters" or
+        key == "id" or key == "type"
+end
+
+func opens_call(text: str, n: int, at: int): bool:
+    if at >= n:
+        ret false
+    end
+    if byte_at(text, at) != OPEN:
+        ret false
+    end
+    first := skip_blank(text, n, at + 1)
+    size := key_len(text, n, first)
+    if size == 0:
+        ret false
+    end
+    key := str.ByteSub(text, first + 1, size)
+    found := call_key(key)
+    mem.Free(key as void*)
+    ret found
+end
+
+func closes_value(text: str, n: int, at: int, stack: Vector<int>): bool:
+    q := skip_blank(text, n, at + 1)
+    if q >= n:
+        ret true
+    end
+    depth := stack.Len()
+    inside := stack.Get(depth - 1)
+    c := byte_at(text, q)
+    if c == COMMA:
+        r := skip_blank(text, n, q + 1)
+        if r >= n:
+            ret true
+        end
+        d := byte_at(text, r)
+        if inside == OPEN:
+            ret d == CLOSE or key_len(text, n, r) > 0
+        end
+        ret d == QUOTE or d == OPEN or d == OPEN_LIST or d == CLOSE_LIST or (d >= 48 and d <= 57)
+    end
+    if not ((c == CLOSE and inside == OPEN) or (c == CLOSE_LIST and inside == OPEN_LIST)):
+        ret false
+    end
+    mut r := q
+    mut closers := 0
+    mut lines := 0
+    until r < n:
+        d := byte_at(text, r)
+        if d == CLOSE or d == CLOSE_LIST:
+            closers++
+        else d == 10:
+            lines++
+        else not blank(d):
+            break
+        end
+        r++
+    end
+    if r >= n:
+        ret true
+    end
+    d := byte_at(text, r)
+    if d == COMMA:
+        s := skip_blank(text, n, r + 1)
+        if closers >= depth or s >= n:
+            ret false
+        end
+        ret key_len(text, n, s) > 0 or byte_at(text, s) == OPEN
+    end
+    if closers + 1 < depth:
+        ret false
+    end
+    if opens_call(text, n, r) or (lines > 0 and d == BACKTICK):
+        ret true
+    end
+    ret lines > 1 and d != QUOTE and d != APOSTROPHE
+end
+
+func hex_byte(c: int): bool:
+    ret (c >= 48 and c <= 57) or (c >= 97 and c <= 102) or (c >= 65 and c <= 70)
+end
+
+func escape_ok(text: str, n: int, at: int): bool:
+    if at >= n:
+        ret false
+    end
+    e := byte_at(text, at)
+    if e == QUOTE or e == BACKSLASH or e == 47 or e == 98 or e == 102 or e == 110 or e == 114 or
+        e == 116:
+        ret true
+    end
+    if e != 117 or at + 4 >= n:
+        ret false
+    end
+    repeat 4 in k:
+        if not hex_byte(byte_at(text, at + 1 + k)):
+            ret false
+        end
+    end
+    ret true
+end
+
+func copy_escape(text: str, n: int, at: int, out &: str.StringBuilder): int:
+    str.BufAppendChar(out, BACKSLASH)
+    if not escape_ok(text, n, at + 1):
+        str.BufAppendChar(out, BACKSLASH)
+        ret at + 1
+    end
+    str.BufAppendChar(out, byte_at(text, at + 1))
+    ret at + 2
+end
+
+func copy_string(
+    text: str, n: int, at: int, is_key: bool, stack: Vector<int>, out &: str.StringBuilder
+): int:
+    str.BufAppendChar(out, QUOTE)
+    mut p := at + 1
+    until p < n:
+        c := byte_at(text, p)
+        if c == BACKSLASH:
+            p = copy_escape(text, n, p, out)
+            continue
+        end
+        if c == QUOTE:
+            if is_key or closes_value(text, n, p, stack):
+                str.BufAppendChar(out, QUOTE)
+                ret p + 1
+            end
+            str.BufAppendChar(out, BACKSLASH)
+        end
+        str.BufAppendChar(out, c)
+        p++
+    end
+    ret -1
+end
+
+func copy_literal(text: str, n: int, at: int, out &: str.StringBuilder): int:
+    mut p := at
+    until p < n:
+        c := byte_at(text, p)
+        if not word_byte(c) and c != 46 and c != 43:
+            break
+        end
+        str.BufAppendChar(out, c)
+        p++
+    end
+    ret p > at ? p : -1
+end
+
+func close_open(stack: Vector<int>, out &: str.StringBuilder):
+    mut closers := ""
+    each opener in stack:
+        closers = (opener == OPEN ? "}" : "]") + closers
+    end
+    str.BufAppend(out, closers)
+end
+
+func repair(text: str, n: int, start: int, out &: str.StringBuilder): int:
+    mut stack := Vector {} as Vector<int>
+    mut want := WANT_VALUE
+    mut p := start
+    mut last := start
+    until true:
+        p = skip_blank(text, n, p)
+        if p >= n:
+            break
+        end
+        c := byte_at(text, p)
+        inside := stack.Len() > 0 ? stack.Get(stack.Len() - 1) : 0
+        closing := (c == CLOSE and inside == OPEN) or (c == CLOSE_LIST and inside == OPEN_LIST)
+        empty := (want == WANT_KEY and c == CLOSE) or (want == WANT_VALUE and c == CLOSE_LIST)
+        if closing and (want == WANT_NEXT or empty):
+            str.BufAppendChar(out, c)
+            stack.Pop()
+            want = WANT_NEXT
+            p++
+            last = p
+            if stack.Len() == 0:
+                ret p
+            end
+            continue
+        end
+        if want == WANT_NEXT:
+            if c != COMMA:
+                break
+            end
+            str.BufAppendChar(out, c)
+            want = inside == OPEN ? WANT_KEY : WANT_VALUE
+            p++
+        else want == WANT_COLON:
+            if c != COLON:
+                ret -1
+            end
+            str.BufAppendChar(out, c)
+            want = WANT_VALUE
+            p++
+        else want == WANT_KEY:
+            if c != QUOTE:
+                ret -1
+            end
+            p = copy_string(text, n, p, true, stack, out)
+            want = WANT_COLON
+        else c == OPEN or c == OPEN_LIST:
+            str.BufAppendChar(out, c)
+            stack.Push(c)
+            want = c == OPEN ? WANT_KEY : WANT_VALUE
+            p++
+        else:
+            p = c == QUOTE ? copy_string(text, n, p, false, stack, out) : copy_literal(
+                text, n, p, out
+            )
+            want = WANT_NEXT
+            last = p
+        end
+        if p < 0:
+            ret -1
+        end
+    end
+    if want != WANT_NEXT:
+        ret -1
+    end
+    close_open(stack, out)
+    ret last
+end
+
+func strict_end(text: str, n: int, start: int): int:
+    mut depth := 0
+    mut quoted := false
+    mut p := start
+    until p < n:
+        c := byte_at(text, p)
+        if quoted:
+            if c == BACKSLASH:
+                p++
+            else c == QUOTE:
+                quoted = false
+            end
+        else c == QUOTE:
+            quoted = true
+        else c == OPEN:
+            depth++
+        else c == CLOSE:
+            depth--
+            if depth == 0:
+                ret p + 1
+            end
+        end
+        p++
+    end
+    ret -1
+end
+
+func keep_escapes(span: str): str:
+    n := span.Len()
+    mut out := str.NewBuilder()
+    defer str.BufFree(out)
+    mut quoted := false
+    mut p := 0
+    until p < n:
+        c := byte_at(span, p)
+        if quoted and c == BACKSLASH:
+            p = copy_escape(span, n, p, out)
+            continue
+        end
+        if c == QUOTE:
+            quoted = not quoted
+        end
+        str.BufAppendChar(out, c)
+        p++
+    end
+    ret str.BufStr(out)
+end
+
+func decodes(text: str): bool:
+    mut root := try json.Decode(text) catch value.ValueNull()
+    ok := value.IsObject(root)
+    value.ValueFree(root)
+    ret ok
+end
+
+pub func Scan(text: str, raws &: Vector<str>, fixed &: Vector<str>):
+    n := text.Len()
+    mut p := 0
+    until p < n:
+        if byte_at(text, p) != OPEN:
+            p++
+            continue
+        end
+        q := skip_blank(text, n, p + 1)
+        if q >= n or byte_at(text, q) != QUOTE:
+            p++
+            continue
+        end
+        end_at := strict_end(text, n, p)
+        if end_at > 0:
+            span := str.ByteSub(text, p, end_at - p)
+            clean := keep_escapes(span)
+            if decodes(clean):
+                raws.Push(span)
+                fixed.Push(clean)
+                p = end_at
+                continue
+            end
+            mem.Free(span as void*)
+            mem.Free(clean as void*)
+        end
+        if opens_call(text, n, p):
+            mut out := str.NewBuilder()
+            stop := repair(text, n, p, out)
+            built := str.BufStr(out)
+            str.BufFree(out)
+            if stop > 0 and decodes(built):
+                raws.Push(str.ByteSub(text, p, stop - p))
+                fixed.Push(built)
+                p = stop
+                continue
+            end
+            mem.Free(built as void*)
+        end
+        p++
+    end
+end

@@ -145,6 +145,16 @@ export type Integrations = {
   storage: boolean;
   integrations: Integration[];
 };
+export type McpServer = {
+  id: number;
+  name: string;
+  url: string;
+  has_token: boolean;
+  tools: number;
+  created: number;
+  enabled: boolean;
+};
+export type McpServers = { servers: McpServer[]; limit: number };
 export type TelegramLinkInfo = { name: string; username: string; bot: string };
 export type TelegramAccount = {
   id: string;
@@ -1458,6 +1468,15 @@ export const api = {
       "POST",
       `/integrations/${provider}/oauth`,
     ),
+  mcpServers: () => call<McpServers>("GET", "/mcp-servers"),
+  addMcpServer: (name: string, url: string, token: string) =>
+    call<McpServer>("POST", "/mcp-servers", { name, url, token }),
+  updateMcpServer: (
+    id: number,
+    body: { name?: string; url?: string; token?: string; enabled?: boolean },
+  ) => call<McpServer>("PATCH", `/mcp-servers/${id}`, body),
+  removeMcpServer: (id: number) =>
+    call<{ ok: boolean }>("DELETE", `/mcp-servers/${id}`),
   devices: () => call<{ devices: Device[] }>("GET", "/bridge/devices"),
   chat: (id: string) =>
     call<{

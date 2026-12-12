@@ -87,6 +87,7 @@ struct FmtCtx:
     pub ov_a: int = 0
     pub ov_b: int = 0
     pub ov_ind: int = 0
+    pub ov_skip: int = 0
     pub in_match_arms: Vector<int> = Vector {}
     pub block_top: int = 0
     pub line_has_content: bool = false
@@ -673,7 +674,9 @@ func ml_per_line(c &: FmtCtx, ts: tok.TokenStream, open_idx: int, close_idx: int
     if k == tok.TK_LBRACE and count_items(ts, open_idx, close_idx) >= 4:
         ret true
     end
-    ret flat_width(ts, open_idx + 1, close_idx) + (c.indent + anchor + 1) * iwidth(c) > FMT_WRAP_WIDTH
+    ret flat_width(
+        ts, open_idx + 1, close_idx
+    ) + (c.indent + anchor + 1) * iwidth(c) > FMT_WRAP_WIDTH
 end
 
 func bracket_has_end(ts: tok.TokenStream, i: int): bool:
@@ -749,7 +752,7 @@ func sim_overflow(c &: FmtCtx, ts: tok.TokenStream, s: int, e: int): bool:
             icont = 0
         end
         if nl and have:
-            if lw + line_ind * iw > FMT_WRAP_WIDTH:
+            if line_a >= c.ov_skip and lw + line_ind * iw > FMT_WRAP_WIDTH:
                 c.ov_a = line_a
                 c.ov_b = j
                 c.ov_ind = line_ind
@@ -809,7 +812,7 @@ func sim_overflow(c &: FmtCtx, ts: tok.TokenStream, s: int, e: int): bool:
         end
         j++
     end
-    if have and lw + line_ind * iw > FMT_WRAP_WIDTH:
+    if have and line_a >= c.ov_skip and lw + line_ind * iw > FMT_WRAP_WIDTH:
         c.ov_a = line_a
         c.ov_b = e
         c.ov_ind = line_ind
@@ -979,10 +982,11 @@ func plan_stmt(c &: FmtCtx, ts: tok.TokenStream, s: int):
         end
         j++
     end
+    c.ov_skip = s
     mut guard := 0
-    until guard < 200 and sim_overflow(c, ts, s, e):
+    until guard < 2 * (e - s) and sim_overflow(c, ts, s, e):
         if not plan_fix(c, ts):
-            break
+            c.ov_skip = c.ov_b
         end
         guard++
     end
@@ -1052,7 +1056,9 @@ func step_break_before(
         c.line_has_content = false
     end
     c.open_colon_line = 0
-    if c.bracket > 0 and c.ml_top > 0 and c.ml_top <= FMT_MAX_BRACKET and c.blk_br[c.ml_top - 1] != 0 and c.line_has_content and c.has_prev and (t.begin_line as int) > c.prev_end_line and not is_close(k):
+    if c.bracket > 0 and c.ml_top > 0 and c.ml_top <= FMT_MAX_BRACKET and
+        c.blk_br[c.ml_top - 1] != 0 and c.line_has_content and c.has_prev and
+        (t.begin_line as int) > c.prev_end_line and not is_close(k):
         co.SbPutc(out, 10)
         c.line_has_content = false
     end
@@ -1062,8 +1068,10 @@ func step_break_before(
             layout_newline(c, out)
         end
     end
-    if c.line_has_content and (layout_item_start(c, k) or
-        (k == tok.TK_KW_ON and in_layout_body(c) and str.Len(tok.HookEvent(t.lexeme)) > 0)):
+    if c.line_has_content and
+        (layout_item_start(c, k) or (k == tok.TK_KW_ON and in_layout_body(c) and str.Len(
+            tok.HookEvent(t.lexeme)
+        ) > 0)):
         layout_newline(c, out)
     end
     if c.bracket == 0 and c.prev_gt_generic and c.line_has_content and
@@ -1301,7 +1309,8 @@ func step_state_after(
     c &: FmtCtx, out &: str.StringBuilder, t: tok.Token, k: int, ts: tok.TokenStream, i: int
 ):
     if k == tok.TK_KW_IF and c.bracket == 0 and c.angle == 0 and
-        (c.ifx > 0 or (c.stmt_head != tok.TK_EOF and c.stmt_head != tok.TK_KW_ELSE and
+        (c.ifx > 0 or
+            (c.stmt_head != tok.TK_EOF and c.stmt_head != tok.TK_KW_ELSE and
             not (c.has_prev and c.prev_kind == tok.TK_KW_ELSE) and not in_layout_body(c))):
         c.ifx++
         c.stmt_head = tok.TK_KW_IF
@@ -1409,7 +1418,8 @@ func step_state_after(
             end
             c.block_top++
             if (c.has_prev and c.prev_kind == tok.TK_KW_ELSE and not was_in_match_arms and
-                c.ifx == 0) or try_head:
+                c.ifx == 0) or
+                    try_head:
                 c.force_break = true
                 if c.block_top > 0 and c.block_top <= FMT_MAX_BLOCK:
                     c.block_line[c.block_top - 1] = -1
@@ -1641,8 +1651,9 @@ end
 
 func ord_adjusted_begin(toks: tok.TokenStream, tok_idx: int): int:
     mut i := tok_idx
-    until i > 0 and
-        (ord_is_modifier_kind(tok.StreamAt(toks, i - 1).kind) or server_word(toks, i - 1)):
+    until i > 0 and (ord_is_modifier_kind(
+        tok.StreamAt(toks, i - 1).kind
+    ) or server_word(toks, i - 1)):
         i--
     end
     ret tok.StreamAt(toks, i).begin_index as int
@@ -2158,7 +2169,9 @@ pub func TopSpans(lgr: lg.Logger, pack: int, sfile: src.SourceFile, out &: Vecto
         if bail:
             start = head
         end
-        stop := ord_extend_trailing_comment(text, len0, ord_rtrim_end(text, start, n.end_index as int))
+        stop := ord_extend_trailing_comment(
+            text, len0, ord_rtrim_end(text, start, n.end_index as int)
+        )
         out.Push(
             TopSpan {
                 kind = n.kind,

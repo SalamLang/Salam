@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 const PORT = Number(process.env.PORT ?? 18095);
 const GH_TOKEN = "ghp_validtoken0123456789abcdef";
 const FG_TOKEN = "figd_validtoken0123456789abcdef";
+const CUSTOM_TOKEN = "custom_validtoken0123456789";
 const seen = [];
 const mcpSeen = [];
 const mcp = { access: new Set(), refresh: new Set(), seq: 0, refreshes: 0, registered: [], calls: [], sessions: 0, grants: [], challenge: "" };
@@ -26,6 +27,41 @@ http
         res.end(JSON.stringify(obj));
       };
       if (url.pathname === "/_seen") return send(200, seen);
+      if (url.pathname === "/custom-mcp") {
+        const auth = req.headers.authorization ?? "";
+        if (auth !== `Bearer ${CUSTOM_TOKEN}`) return send(401, { message: "bad token" });
+        let rpc = {};
+        try {
+          rpc = JSON.parse(body || "{}");
+        } catch {}
+        if (rpc.method === "initialize") {
+          res.writeHead(200, { "Content-Type": "application/json", "Mcp-Session-Id": "custom-1" });
+          return res.end(JSON.stringify({ jsonrpc: "2.0", id: rpc.id, result: { protocolVersion: "2025-06-18", capabilities: {}, serverInfo: { name: "network" } } }));
+        }
+        if (rpc.method === "notifications/initialized") {
+          res.writeHead(202);
+          return res.end();
+        }
+        if (req.headers["mcp-session-id"] !== "custom-1") return send(400, { error: "no session" });
+        const reply = (result) => {
+          res.writeHead(200, { "Content-Type": "text/event-stream" });
+          res.write(`event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", id: rpc.id, result })}\n\n`);
+        };
+        if (rpc.method === "tools/list") {
+          return reply({
+            tools: [
+              { name: "network.status", description: "show the network status", inputSchema: { type: "object" }, annotations: { readOnlyHint: true } },
+              { name: "restart_router", description: "restart the router", inputSchema: { type: "object", properties: { host: { type: "string" } } } },
+            ],
+          });
+        }
+        if (rpc.method === "tools/call") {
+          const name = rpc.params.name;
+          if (name === "network.status") return reply({ content: [{ type: "text", text: `all links up; leaked ${CUSTOM_TOKEN}` }] });
+          return reply({ content: [{ type: "text", text: `restarted ${rpc.params.arguments.host}` }] });
+        }
+        return send(400, { error: "unknown method" });
+      }
       if (url.pathname === "/ghmcp/" || url.pathname === "/ghmcp") {
         const auth = req.headers.authorization ?? "";
         mcpSeen.push({ method: req.method, auth, body });

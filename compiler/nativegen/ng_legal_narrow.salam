@@ -162,6 +162,97 @@ func fuse_adc64(g &: Ng):
     end
 end
 
+func adc_low_match(g &: Ng, i: int, l: int): bool:
+    if l < 0 or g.i_res[l] < 0 or g.i_ty[l] != T_I32:
+        ret false
+    end
+    lv := g.i_res[l]
+    if g.i_a[i] == lv or g.i_b[i] == lv:
+        ret false
+    end
+    c := g.i_c[i]
+    d := g.i_d[i] as int
+    if g.i_x[i] != 0:
+        ret g.i_op[l] == OP_SUB and g.i_a[l] == c and g.i_b[l] == d
+    end
+    ret g.i_op[l] == OP_ADD and
+        ((g.i_a[l] == c and g.i_b[l] == d) or (g.i_a[l] == d and g.i_b[l] == c))
+end
+
+func adc_low(g &: Ng, i: int): int:
+    if g.arch != NG_ARCH_X86 or g.off_x86adc or not g.opt or g.i_op[i] != OP_ADC64:
+        ret -1
+    end
+    l := g.i_prev[i]
+    if not adc_low_match(g, i, l):
+        ret -1
+    end
+    ret l
+end
+
+func mul_low(g &: Ng, i: int): int:
+    if g.arch != NG_ARCH_X86 or g.off_x86mul or not g.opt or g.i_op[i] != OP_MULHU:
+        ret -1
+    end
+    l := g.i_prev[i]
+    if l < 0 or g.i_op[l] != OP_MUL or g.i_ty[l] != T_I32 or g.i_res[l] < 0:
+        ret -1
+    end
+    a := g.i_a[i]
+    b := g.i_b[i]
+    if g.v_kind[a] == VK_INT or g.v_kind[b] == VK_INT:
+        ret -1
+    end
+    if (g.i_a[l] == a and g.i_b[l] == b) or (g.i_a[l] == b and g.i_b[l] == a):
+        ret l
+    end
+    ret -1
+end
+
+func adc_low_order(g &: Ng):
+    each b in g.b_rpo:
+        mut i := g.b_first[b]
+        until i >= 0:
+            nx := g.i_next[i]
+            if g.i_op[i] == OP_ADC64 and g.i_res[i] >= 0:
+                mut l := g.i_prev[i]
+                mut n := 0
+                until l >= 0 and n < 32 and not adc_low_match(g, i, l):
+                    l = g.i_prev[l]
+                    n++
+                end
+                if l >= 0 and n < 32 and n > 0:
+                    lv := g.i_res[l]
+                    mut used := false
+                    mut defs := false
+                    mut j := g.i_next[l]
+                    until j != i:
+                        if uses_val(g, j, lv):
+                            used = true
+                        end
+                        r := g.i_res[j]
+                        if r >= 0 and (uses_val(g, i, r)):
+                            defs = true
+                        end
+                        j = g.i_next[j]
+                    end
+                    if not used:
+                        lop := g.i_op[l]
+                        ins_unlink(g, l)
+                        g.i_op[l] = lop
+                        ins_before(g, i, l)
+                    else not defs:
+                        ins_unlink(g, i)
+                        g.i_op[i] = OP_ADC64
+                        ins_before(g, g.i_next[l], i)
+                    end
+                end
+            end
+            i = nx
+        end
+    end
+end
+
 func niv_src(g &: Ng, v: int): int:
     if v < 0:
         ret -1

@@ -82,7 +82,27 @@ func jsg_wide_divisor(y: str, m: str): str:
     ret "__sal_wnz(" + y + ", " + m + ")"
 end
 
-func jsg_wide_op(op: int, ts: str, x: str, y: str): str:
+func jsg_wide_op(op: int, ts: str, x: str, y: str, trap: bool): str:
+    if trap and not jsg_w128_ts(ts):
+        code := jsg_ovf_code(op)
+        mut lv := 0 as u64
+        safe_divisor := jsg_big_lit_val(y, lv) and lv != (0 as u64)
+        if code == JSG_OVF_DIV and not safe_divisor:
+            ret jsg_trap(x + " / " + jsg_wide_divisor(y, "0"), ts, code)
+        end
+        if code == JSG_OVF_MOD and not safe_divisor:
+            ret "__sal_omod64(" + x + ", " + jsg_wide_divisor(y, "1") + ")"
+        end
+        if code == JSG_OVF_ADD:
+            ret jsg_trap(x + " + " + y, ts, code)
+        end
+        if code == JSG_OVF_SUB:
+            ret jsg_trap(x + " - " + y, ts, code)
+        end
+        if code == JSG_OVF_MUL:
+            ret jsg_trap(x + " * " + y, ts, code)
+        end
+    end
     if op == tok.TK_SLASH or op == tok.TK_SLASH_EQ:
         ret jsg_wide_wrap(x + " / " + jsg_wide_divisor(y, "0"), ts)
     end
@@ -127,12 +147,16 @@ func jsg_wide_binary(g &: Jg, s &: sm.Sema, a &: at.Ast, id: int, ts: str): str:
     if jsg_op_is_cmp(n.op):
         ret "(" + x + " " + jsg_op(n.op) + " " + y + ")"
     end
-    ret jsg_wide_op(n.op, ts, x, y)
+    ret jsg_wide_op(n.op, ts, x, y, jsg_ovf_node(g, a, id, ts))
 end
 
 func jsg_wide_unary(g &: Jg, s &: sm.Sema, a &: at.Ast, id: int, ts: str): str:
     n := at.Get(a, id)
     x := jsg_expr_p(g, s, a, n.a, 15)
+    if n.op == tok.TK_MINUS and jsg_ovf_node(g, a, id, ts) and not jsg_w128_ts(ts) and
+        at.KindOf(a, n.a) != at.AST_LITERAL:
+        ret jsg_trap("-" + x, ts, JSG_OVF_NEG)
+    end
     ret jsg_wide_wrap((n.op == tok.TK_MINUS ? "-" : "~") + x, ts)
 end
 
@@ -140,7 +164,13 @@ func jsg_wide_incdec(g &: Jg, s &: sm.Sema, a &: at.Ast, id: int, ts: str): str:
     n := at.Get(a, id)
     lv := jsg_expr_p(g, s, a, n.a, JSP_MEMBER)
     up := n.op == tok.TK_PLUS_PLUS
-    next := jsg_wide_wrap(lv + (up ? " + 1n" : " - 1n"), ts)
+    step := lv + (up ? " + 1n" : " - 1n")
+    mut next := ""
+    if jsg_ovf_node(g, a, id, ts) and not jsg_w128_ts(ts):
+        next = jsg_trap(step, ts, up ? JSG_OVF_ADD : JSG_OVF_SUB)
+    else:
+        next = jsg_wide_wrap(step, ts)
+    end
     if n.is_prefix:
         ret "(" + lv + " = " + next + ")"
     end

@@ -264,6 +264,21 @@ clean() {
     fi
 }
 
+frame=app/main.salam
+
+fixed() {
+    name=$1
+    dir=$2
+    file=$3
+    shift 3
+    cp "$work/$frame" "$work/main.before"
+    if run "$dir" check "$file" --fix "$@" && cmp -s "$work/main.before" "$work/$frame"; then
+        echo "$name: ok"
+    else
+        fail "$name"
+    fi
+}
+
 broken() {
     name=$1
     dir=$2
@@ -295,6 +310,14 @@ clean "unused component with a number" . app/components/title.salam
 clean "unused component with state and rows" . app/components/panel.salam
 clean "unused component reading a store" . app/components/banner.salam
 clean "unused component without parameters" . app/components/stamp.salam
+
+fixed "fix of main for the web" . app/main.salam --platform=web
+fixed "fix of the project folder" app .
+fixed "fix of a lib file" app lib/util.salam
+cp -R "$root/tests/$lang/page/projects/todo" "$work/todo"
+frame=todo/main.salam
+fixed "fix of a frame with components" todo main.salam --platform=web
+fixed "fix of a folder with components" todo .
 
 broken "plain file is checked itself" app plain.salam 'plain.salam'
 

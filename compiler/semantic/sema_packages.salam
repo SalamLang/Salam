@@ -103,6 +103,35 @@ func pkg_in_stdlib(path: str): bool:
     ret found
 end
 
+func system_lib_name(lib: str): bool:
+    mut name := lib
+    if str.StartsWith(lib, "-l") and str.Len(lib) > 2:
+        name = str.Substr(lib, 2, str.Len(lib) - 2)
+    end
+    ret str.Len(name) > 0 and not str.Equals(name, "m") and not str.Equals(
+        name, "c"
+    ) and not str.Equals(name, "pthread") and not str.Equals(name, "rt") and not str.Equals(
+        name, "util"
+    )
+end
+
+func sema_scan_system_libs(s &: Sema, a &: at.Ast, prog: int):
+    if not s.stop_on_system_libs or s.pkg_source_failed or dg.ErrorCount(s.diag) > 0:
+        ret
+    end
+    mut found := DeclaresLoader(a, prog)
+    pn := at.Get(a, prog)
+    repeat pn.list.Len() in i:
+        d := at.Get(a, pn.list.Get(i))
+        if d.kind == at.AST_LINK and d.value_kind == tok.TV_STRING and system_lib_name(d.value_str):
+            found = true
+        end
+    end
+    if found:
+        s.needs_system_libs = true
+    end
+end
+
 func sema_record_links(s &: Sema, a &: at.Ast, prog: int, path: str, pack: int):
     if s.flink_idx.Has(path):
         ret
@@ -136,6 +165,9 @@ func sema_record_links(s &: Sema, a &: at.Ast, prog: int, path: str, pack: int):
 end
 
 func load_package(s &: Sema, a &: at.Ast, path: str, imp: int): int:
+    if s.needs_system_libs:
+        ret 0
+    end
     cached := pkg_cache_get(s, path)
     if cached != 0:
         ret cached
@@ -212,6 +244,7 @@ func load_package(s &: Sema, a &: at.Ast, path: str, imp: int): int:
         s.pkg_source_failed = true
     end
     sema_record_links(s, a, prog, path, pack)
+    sema_scan_system_libs(s, a, prog)
     sema_check_toplevel_order_in_file(s, a, prog, path)
 
     files := package_files(path)
@@ -238,10 +271,14 @@ func load_package(s &: Sema, a &: at.Ast, path: str, imp: int): int:
                 s.pkg_source_failed = true
             end
             sema_record_links(s, a, fprog, fpath, pack)
+            sema_scan_system_libs(s, a, fprog)
             sema_check_toplevel_order_in_file(s, a, fprog, fpath)
             merge_program(a, prog, fprog)
         end
         fi++
+    end
+    if s.needs_system_libs:
+        ret 0
     end
     if lg.Enabled(s.log, lg.LOG_DEBUG):
         lg.Log(s.log, lg.PH_SEMANTIC, lg.LOG_DEBUG, "resolving package " + path)
@@ -331,14 +368,16 @@ func load_package(s &: Sema, a &: at.Ast, path: str, imp: int): int:
     s.pending = Vector {} as Vector<int>
     s.loading.Push(path)
     load_imports(s, a, prog)
-    err_prelude_scan(s, a, prog)
-    sema_collect(s, a, prog)
-    sema_check_pass(s, a, prog)
-    if g_sm_strict_pkgs and not pkg_in_stdlib(path):
-        CheckDomRefs(s, a, prog)
-        if not s.relax_unused:
-            sema_check_unused_funcs(s, a)
-            sema_check_unused_imports(s, a)
+    if not s.needs_system_libs:
+        err_prelude_scan(s, a, prog)
+        sema_collect(s, a, prog)
+        sema_check_pass(s, a, prog)
+        if g_sm_strict_pkgs and not pkg_in_stdlib(path):
+            CheckDomRefs(s, a, prog)
+            if not s.relax_unused:
+                sema_check_unused_funcs(s, a)
+                sema_check_unused_imports(s, a)
+            end
         end
     end
     _lp0 := s.loading.Pop()
@@ -387,6 +426,23 @@ func load_package(s &: Sema, a &: at.Ast, path: str, imp: int): int:
     s.pkg_cache_paths.Push(path)
     s.pkg_cache_syms.Push(pk)
     ret pk
+end
+
+func load_implicit(s &: Sema, a &: at.Ast, path: str, imp: int): int:
+    save := s.stop_on_system_libs
+    s.stop_on_system_libs = false
+    pk := load_package(s, a, path, imp)
+    s.stop_on_system_libs = save
+    ret pk
+end
+
+func server_state_reset():
+    g_srv_mode = 0
+    g_srv_static = -1
+    g_srv_prerender = false
+    g_srv_orig_fid.Clear()
+    g_srv_orig_body.Clear()
+    g_srv_note_calls.Clear()
 end
 
 func lazy_demand(s &: Sema, decl: int):
@@ -811,7 +867,7 @@ func load_imports(s &: Sema, a &: at.Ast, program: int):
     pl := at.Get(a, program).list
     repeat pl.Len() in i:
         did := pl.Get(i)
-        if at.KindOf(a, did) == at.AST_IMPORT:
+        if at.KindOf(a, did) == at.AST_IMPORT and not s.needs_system_libs:
             _sfi := sema_use_decl_file(s, a, did)
             load_import_file(s, a, did)
         end
@@ -963,7 +1019,7 @@ func sema_load_err_prelude(s &: Sema, a &: at.Ast):
         ret
     end
     imp := scratch_import_node(a)
-    pk := load_package(s, a, path, imp)
+    pk := load_implicit(s, a, path, imp)
     if pk != 0:
         s.prelude_err = sym_at(s, pk).members
         s.prelude_err_pkg = pk
@@ -986,7 +1042,7 @@ func sema_load_prelude(s &: Sema, a &: at.Ast):
     end
     s.pkg_prelude_path = path
     imp := scratch_import_node(a)
-    pk := load_package(s, a, path, imp)
+    pk := load_implicit(s, a, path, imp)
     if pk != 0:
         s.prelude = sym_at(s, pk).members
     end

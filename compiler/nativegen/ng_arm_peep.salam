@@ -126,3 +126,256 @@ func arm_lowmask(v0: i64): int:
     end
     ret k < 32 ? k : 0
 end
+
+func arm_flags_live(g &: Ng, a &: Arm, from: int, depth: int): bool:
+    n := g.mc.op.Len()
+    mut j := from
+    until j < n:
+        op := g.mc.op[j]
+        if op == M_ALU_RR or op == M_ALU_RI or op == M_ALU_RM or op == M_ALU_MR or op == M_ALU_MI:
+            c := g.mc.cc[j]
+            if c == ALU_ADC or c == ALU_SBB or c == ALU_SBBCMP:
+                ret true
+            end
+        end
+        if is_flag_use(op):
+            ret true
+        end
+        if op == M_JMP:
+            lm := a.lbl_mi[g.mc.tgt[j]]
+            ret depth >= 3 or lm < 0 or arm_flags_live(g, a, lm + 1, depth + 1)
+        end
+        if op == M_CALL or op == M_CALLR or op == M_RET or op == M_UD2 or flag_kind(g, j) >= 0:
+            ret false
+        end
+        j++
+    end
+    ret false
+end
+
+func arm_fl(g &: Ng, a &: Arm, i: int): bool:
+    ret not a.pred and flags_needed(g, i) and arm_flags_live(g, a, i + 1, 0)
+end
+
+func arm_mi_has(v &: Vector<int>, r: int): bool:
+    each x in v:
+        if arm_r(x) == r:
+            ret true
+        end
+    end
+    ret false
+end
+
+func arm_reg_dead(g &: Ng, a &: Arm, from: int, r: int, depth: int): bool:
+    n := g.mc.op.Len()
+    mut uses := Vector {} as Vector<int>
+    mut defs := Vector {} as Vector<int>
+    mut j := from
+    mut res := false
+    until j < n:
+        op := g.mc.op[j]
+        if op == M_UD2:
+            res = true
+            break
+        end
+        uses.Clear()
+        defs.Clear()
+        mi_regs(g, j, uses, defs)
+        if arm_mi_has(uses, r):
+            break
+        end
+        if op == M_RET or arm_mi_has(defs, r):
+            res = true
+            break
+        end
+        if (op == M_CALL or op == M_CALLR) and (r < 4 or r == AIP or r == ALR):
+            res = true
+            break
+        end
+        if op == M_JMP or op == M_JCC:
+            lm := a.lbl_mi[g.mc.tgt[j]]
+            if depth >= 6 or lm < 0 or not arm_reg_dead(g, a, lm + 1, r, depth + 1):
+                break
+            end
+            if op == M_JMP:
+                res = true
+                break
+            end
+        end
+        j++
+    end
+    uses.Free()
+    defs.Free()
+    ret res
+end
+
+func arm_neutral(op: int): bool:
+    ret op == M_LD or op == M_LDZX or op == M_LDSX or op == M_ST or op == M_STI or
+        op == M_MOV_RR or op == M_MOV_RI or op == M_LEA or op == M_FLD or op == M_FST or
+        op == M_FMOV_RR or op == M_NOP or op == M_COPY
+end
+
+func arm_pair_flags(
+    g &: Ng, a &: Arm, i: int, op: int, rd: int, rn: int, rm: int, imm: i64, sz: int
+): bool:
+    if not g.opt or g.off_aadds or a.pred or sz != 4 or rd == rn or rd == rm:
+        ret false
+    end
+    want := op == ALU_ADD ? ALU_ADDCMP : ALU_CMP
+    mut uses := Vector {} as Vector<int>
+    mut defs := Vector {} as Vector<int>
+    n := g.mc.op.Len()
+    mut j := i + 1
+    mut res := false
+    until j < n and j < i + 10:
+        oj := g.mc.op[j]
+        if (oj == M_ALU_RR or oj == M_ALU_RI) and g.mc.cc[j] == want and g.mc.sz[j] == 4:
+            x := arm_r(g.mc.r0[j])
+            if rm >= 0 and oj == M_ALU_RR:
+                y := arm_r(g.mc.r1[j])
+                res = (x == rn and y == rm) or (op == ALU_ADD and x == rm and y == rn)
+            end
+            if rm < 0 and oj == M_ALU_RI:
+                res = x == rn and norm32(g.mc.imm[j]) == imm
+            end
+            break
+        end
+        if not arm_neutral(oj):
+            break
+        end
+        uses.Clear()
+        defs.Clear()
+        mi_regs(g, j, uses, defs)
+        if arm_mi_has(defs, rn) or (rm >= 0 and arm_mi_has(defs, rm)):
+            break
+        end
+        j++
+    end
+    uses.Free()
+    defs.Free()
+    if res:
+        a.drop = j
+    end
+    ret res
+end
+
+func arm_mla(a &: Arm, sub: bool, rd: int, rn: int, rm: int, ra: int):
+    b := sub ? (0xE0600090 as i64) : (0xE0200090 as i64)
+    arm_w(
+        a,
+        b | ((rd as i64) << (16 as i64)) | ((ra as i64) << (12 as i64)) | ((rm as i64) << (8 as i64)) | (rn as i64)
+    )
+end
+
+func arm_mul_acc(g &: Ng, a &: Arm, i: int, rd: int, rn: int, rm: int, sz: int): bool:
+    n := g.mc.op.Len()
+    if not g.opt or g.off_amlax or a.pred or sz != 4 or i + 1 >= n:
+        ret false
+    end
+    mut j := i + 1
+    mut via := -1
+    if g.mc.op[j] == M_MOV_RR and g.mc.sz[j] == 4 and j + 1 < n:
+        x0 := arm_r(g.mc.r0[j])
+        via = arm_r(g.mc.r1[j])
+        if x0 == rd or via == rd or x0 == via:
+            ret false
+        end
+        j++
+    end
+    if g.mc.op[j] != M_ALU_RR or g.mc.sz[j] != 4:
+        ret false
+    end
+    c := g.mc.cc[j]
+    if c != ALU_ADD and c != ALU_SUB:
+        ret false
+    end
+    x := arm_r(g.mc.r0[j])
+    y := arm_r(g.mc.r1[j])
+    if x == y or (flags_needed(g, j) and arm_flags_live(g, a, j + 1, 0)):
+        ret false
+    end
+    if via >= 0:
+        if x != arm_r(g.mc.r0[j - 1]) or y != rd or not arm_reg_dead(g, a, j + 1, rd, 0):
+            ret false
+        end
+        arm_mla(a, c == ALU_SUB, x, rn, rm, via)
+    else x == rd:
+        if c != ALU_ADD:
+            ret false
+        end
+        arm_mla(a, false, rd, rn, rm, y)
+    else y == rd:
+        if not arm_reg_dead(g, a, j + 1, rd, 0):
+            ret false
+        end
+        arm_mla(a, c == ALU_SUB, x, rn, rm, x)
+    else:
+        ret false
+    end
+    a.upto = j + 1
+    ret true
+end
+
+func arm_predicable(g &: Ng, a &: Arm, j: int): bool:
+    op := g.mc.op[j]
+    if op == M_ALU_RR or op == M_ALU_RI or op == M_ALU_RM:
+        c := g.mc.cc[j]
+        if c != ALU_ADD and c != ALU_SUB and c != ALU_AND and c != ALU_OR and c != ALU_XOR:
+            ret false
+        end
+        ret not arm_flags_live(g, a, j + 1, 0)
+    end
+    if op == M_SHIFT_RI or op == M_SHIFT_RC or op == M_UNARY:
+        ret not arm_flags_live(g, a, j + 1, 0)
+    end
+    if op == M_FOP_RR or op == M_FOP_RM:
+        ret arm_fop_base(g.mc.cc[j]) != (0 as i64)
+    end
+    ret arm_neutral(op) or op == M_IMUL_RR or op == M_IMUL_RRI or op == M_MOVZX_RR or
+        op == M_MOVSX_RR
+end
+
+func arm_predicate(g &: Ng, a &: Arm, i: int): int:
+    cj := a_cond(g.mc.cc[i], producer_kind(g, i))
+    if cj >= 14:
+        ret -1
+    end
+    k := a.lbl_mi[g.mc.tgt[i]]
+    if k <= i + 1 or k - i > 5:
+        ret -1
+    end
+    mut j := i + 1
+    until j < k:
+        if not (arm_predicable(g, a, j) or (j == k - 1 and g.mc.op[j] == M_JMP)):
+            ret -1
+        end
+        j++
+    end
+    inv := cj ^ 1
+    j = i + 1
+    until j < k:
+        a.mi_pos.Push(a.w.Len())
+        if g.mc.op[j] == M_JMP:
+            arm_branch_to(a, g.mc.tgt[j], inv)
+        else g.off_a3op or not arm_fuse_mov(g, a, j):
+            st := a.w.Len()
+            a.pred = true
+            arm_ins(g, a, j)
+            a.pred = false
+            a.rn = -1
+            a.dn = -1
+            mut w := st
+            until w < a.w.Len():
+                v := (a.w[w] as i64) & (0xFFFFFFFF as i64)
+                if (v >> (28 as i64)) != (14 as i64):
+                    fail(g, "native backend: arm cannot predicate " + str_of_int(g.mc.op[j]))
+                    ret k
+                end
+                a.w[w] = ((v & (0x0FFFFFFF as i64)) | ((inv as i64) << (28 as i64))) as int
+                w++
+            end
+        end
+        j++
+    end
+    ret k
+end

@@ -74,8 +74,15 @@ for `orr`/`eor`)
 when a later instruction reads the flags. Narrow (8/16-bit) compares shift
 both operands to the top of a 32-bit register first, which keeps signed and
 unsigned order. Division emulates x86's `rdx:rax` pair with `sdiv`/`udiv`
-plus an `msub` only when the remainder is used; a 32-bit move to the same register still emits `mov wN, wN`,
-since that is what zero-extends. Atomics are `ldaxr`/`stlxr` loops.
+plus an `msub` only when the remainder is used. A 32-bit division by a
+constant multiplies with `umull` (`SALAM_NG_OFF=a64umull`). A 32-bit move to
+the same register emits `mov wN, wN`, since that is what zero-extends, unless
+a 32-bit ALU op in the same block already wrote the register; a sign extension
+of a value known to be non-negative is such a move (`SALAM_NG_OFF=a64sxz`). A
+`> 0` or `<= 0` test of a non-negative value becomes `cbnz`/`cbz`
+(`SALAM_NG_OFF=a64nz`), and a 64-bit shift or multiply feeds a 32-bit add or
+logical op without a separate instruction (`SALAM_NG_OFF=a64wfuse`). Atomics
+are `ldaxr`/`stlxr` loops.
 
 On macOS the same code goes into a Mach-O object with
 `ARM64_RELOC_BRANCH26`, `PAGE21`/`PAGEOFF12` and their GOT forms, and an

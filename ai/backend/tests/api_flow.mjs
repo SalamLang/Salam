@@ -927,7 +927,7 @@ console.log("voice input");
   const meDuring = await api("GET", "/me", voice2);
   check("conversions in flight do not hold up the rest of the API", meDuring.res.status === 200 && Date.now() - meStart < 1000, Date.now() - meStart);
   const admitted = await Promise.all(running);
-  const wanted = SLOTS ? Math.min(SLOTS, Math.max(os.availableParallelism(), 2) - 1) : admitted.length;
+  const wanted = SLOTS ? Math.min(SLOTS, Math.max(os.cpus().length, 2) - 1) : admitted.length;
   check("the API's own in-flight limit answers 503", refused?.status === 503 && refused.json?.error === "speech_busy" && admitted.length > 0 && admitted.length === wanted && admitted.every((r) => r.status === 504), [...admitted, refused].map((r) => r?.status));
   check("the in-flight limit does not wait", Date.now() - crowdAt < 10000, Date.now() - crowdAt);
   await speechMode("down");

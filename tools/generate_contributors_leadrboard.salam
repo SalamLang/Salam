@@ -1,965 +1,133 @@
 /*
  * generate_contributors_leadrboard.salam
  *
- * Read an AUTHORS file and write a contributors leaderboard in the colours
- * and type of salamlang.ir: one self-contained HTML page, written in Salam's
- * page language -- typed layout elements, not HTML strings.
+ * The leaderboard itself is part of the website now. The page is built from
+ * AUTHORS by website/build.salam for the static site and by
+ * website/app/pages/contributors.salam for the server rendered app, both
+ * through website/app/lib/contributors.salam, so there is one ranking and one
+ * set of styles rather than a separate page that could drift from the site.
  *
- * AUTHORS says what git knows:
+ * What remains here is the reporting half: read AUTHORS and print the same
+ * ranking the page shows, or write it as JSON for a script.
  *
- *     <commits> <name>
+ *   salam run generate_contributors_leadrboard.salam
+ *   salam run generate_contributors_leadrboard.salam -- --out contributors.json AUTHORS
  *
- * Build once, on any OS, with one command:
- *
- *   salam build generate_contributors_leadrboard.salam -o board
- *
- * Run it wherever AUTHORS is:
- *
- *   salam run generate_contributors_leadrboard.salam      (or ./board)
- *
- * and it writes contributors.html beside the AUTHORS it read. There is no
- * second language and no second file: reading the file, ranking the rows,
- * and writing the whole document all happen inside this program, natively.
- *
- * What it reads: AUTHORS, or the paths given on the command line:
- *
- *   board AUTHORS                    -> contributors.html
- *   board AUTHORS site/people.html   -> site/people.html
- *   board ../other/AUTHORS out.html
- *
- * The page block is a *runtime* page: `page Board_page(rows, cards, ...)`
- * takes the data as parameters, so the compiler emits it as a function that
- * returns the finished document -- doctype, head, the generated CSS -- as a
- * str. main() does the file reading, the ranking and the arithmetic, then
- * hands the page finished strings and writes what comes back.
- *
- * The same source builds and runs on Salam 0.6.19, 0.7.4 and 0.7.5. The
- * shapes that were chosen for that are:
- *
- *   - the palette is written as `pure func` (c_brand(), c_muted(), ...) and
- *     not as `const`, because 0.7.3 emits an environment prelude of globals
- *     when a page holds a media query, and a constant may not follow a
- *     global (E086); a pure function is never reordered;
- *   - link targets are literals where the links are: once a value is not a
- *     constant, `url =` insists on one;
- *   - `color scheme` is not written: it is not part of the Salam style
- *     standard (W171). CSS `light-dark()` therefore always returns its first
- *     argument, so the palette returns the dark values directly -- which is
- *     what salamlang.ir looks like;
- *   - `each row in ...` is written without an index, because 0.6.19 counts
- *     an unused `i` as an error (E059);
- *   - the card basis is a percentage, not pixels: 0.6.19 sizes the page
- *     column from its content, so a fixed 290px basis only fits two cards;
- *   - `letter spacing` takes its unit (0.08em, not 0.08): without one the
- *     compiler emits `0.08px`, which is invisible at 12px;
- *   - an `if` may not mix style attributes with elements (E175). Both share
- *     meters put the track outside the `if` and the fill alone inside it;
- *   - a share of "<0.1%" is not a number the browser can use as a width, so
- *     the bar would paint full. `Contributor.tiny` records which rows are
- *     that small, and the page skips the fill for those rows;
- *   - the `each` key belongs on the component call inside the loop body,
- *     which is what the compiler reads as the row identity (W138).
- *
- * The OS itself is never named: fs.ReadText either finds the file or does
- * not, and `Board.empty` decides which page the reader gets. One program,
- * one output, on Linux, macOS and Windows.
+ * A missing file is an error; a file that exists but holds no rows is an empty
+ * report, because those are different mistakes.
  */
 
 import fs
-import mem
 import os
 import str
 
-/* ===================== what a page is built from ===================== */
+include contributors "../website/app/lib/contributors.salam"
 
-/*
- * One person, ready for the page.
- *
- * Every number is already text: a runtime page is pure, so str.FromInt and
- * the percentage could not be called there. main() does that work once, and
- * the page only places strings; that also keeps the document identical to
- * the one the older page-language build produced character for character.
- *
- * `rank_num` is carried as an int so the page can paint the first three
- * ranks with their own medal colour, instead of a single orange.
- *
- * `tiny` is true when the share is "<0.1%": the browser cannot use that as
- * a width, so the page must not render a fill bar for it.
-
- * `share` is always a string the browser can read as a percentage; the
- * page never puts the literal "<0.1%" into a width.
- */
-struct Contributor:
-    pub name: str = ""
-    pub commits: str = ""
-    pub share: str = ""
-    pub rank_text: str = ""
-    pub initials: str = ""
-    pub medal: bool = false
-    pub rank_num: int = 0
-    pub tiny: bool = false
+pub struct Options:
+    pub paths: Vector<str] = Vector {} as Vector<str>
+    pub output: str = ""
 end
 
-/* What the page is built from, once AUTHORS is read. */
-struct Board:
-    pub contributors: Vector<Contributor> = Vector {} as Vector<Contributor>
-    pub cards: Vector<Contributor> = Vector {} as Vector<Contributor>
-    pub total_commits: str = "0"
-    pub total_people: str = "0"
-    /* True when the file was missing or held no rows. */
-    pub empty: bool = true
-end
-
-/* ===================== the colours of salamlang.ir ===================== */
-
-/*
- * Dark values only. `light dark(...)` is not written because the Salam style
- * standard rejects `color scheme` (W171), and without it CSS resolves
- * `light-dark()` to its first argument -- the page would be light. These
- * are the dark halves of the original palette.
- */
-pure func c_brand(): str: ret "#ff6b1a" end
-pure func c_brand_soft(): str: ret "#ff8c42" end
-pure func c_fg(): str: ret "#ffffff" end
-pure func c_muted(): str: ret "#a8a39c" end
-pure func c_line(): str: ret "#2b2c31" end
-pure func c_soft(): str: ret "#1b1c20" end
-pure func c_glow(): str: ret "radial(ellipse, [78%, -8%], #ff6b1a33, #ff6b1a00 60%), #0b0b0d" end
-pure func c_avatar(): str: ret "linear(140, #ff6b1a, #ffb374)" end
-pure func c_hot_bg(): str: ret "#ff6b1a26" end
-pure func c_hot_line(): str: ret "#ff6b1a73" end
-
-/* Medal palette: one gradient for the badge, one solid for the rank text. */
-pure func c_gold(): str: ret "linear(135, #ffd66b, #ff9a1f)" end
-pure func c_silver(): str: ret "linear(135, #ececf2, #b9b9c6)" end
-pure func c_bronze(): str: ret "linear(135, #ffb27a, #e07a3c)" end
-pure func c_gold_text(): str: ret "#ffd66b" end
-pure func c_silver_text(): str: ret "#ececf2" end
-pure func c_bronze_text(): str: ret "#ffb27a" end
-
-/* How many contributors get a full profile card, after the header number. */
-pure func c_top_cards(): int: ret 3 end
-
-/* Where the page is written when the command line does not say. */
-pure func c_default_out(): str: ret "contributors.html" end
-
-/*
- * The largest commit count one line may contribute.
- *
- * git log output of a real project never gets near this; a hand-edited or
- * concatenated AUTHORS can. Capping keeps the running total inside an i64,
- * where an uncapped value wrapped and turned the leaderboard negative.
- */
-pure func c_commit_cap(): int: ret 1000000000 end
-
-/* ===================== reading AUTHORS ===================== */
-
-/*
- * Read every `<commits> <name>` line into a Contributor.
- *
- * AUTHORS is sorted by commits, so the vector is already the ranking; the
- * rank, the share, the initials, the medal flag and the "tiny" flag are
- * computed here, once.
- */
-func load(path: str): Board:
-    mut board := Board {}
-    mut text := ""
-    if fs.Exists(path):
-        text = fs.ReadText(path)
-    end
-    mut total := 0
-    /*
-     * `lines` and the strings inside it are heap allocations. The first
-     * version reassigned `name` on every pass of the loop without freeing
-     * the previous one, which leaked one string per contributor (W344) --
-     * invisible on a 70-line AUTHORS, not on a merged one. The vector is
-     * freed once, after the loop.
-     */
-    lines := str.Split(text, "\n")
-    defer lines.Free()
-    each raw in lines:
-        line := str.Trim(raw)
-        if line == "":
-            continue
-        end
-        space := str.IndexOf(line, " ")
-        if space <= 0 or space + 1 >= line.Len():
-            continue
-        end
-        raw_name := str.Substr(line, space + 1, line.Len() - space - 1)
-        name := str.Trim(raw_name)
-        mem.Free(raw_name as void*)
-        if name == "":
-            mem.Free(name as void*)
-            continue
-        end
-        count := number_of(str.Substr(line, 0, space))
-        if total < c_commit_cap() * 100:
-            total += count
-        end
-        /*
-         * Push keeps the string, so it is not freed on this pass; the vector
-         * owns it until the board is done.
-         */
-        board.contributors.Push(Contributor {
-            name = name,
-            commits = str.FromInt(count as i64),
-        })
-    end
-
-    mut rank := 0
-    each row in board.contributors:
-        rank++
-        row.rank_text = str.FromInt(rank as i64)
-        row.share = percent_of(row.commits.ToInt(), total)
-        row.initials = initials_of(row.name)
-        row.medal = rank <= c_top_cards()
-        row.rank_num = rank
-        row.tiny = str.StartsWith(row.share, "<")
-        board.contributors.Set(rank - 1, row)
-        if rank <= c_top_cards():
-            board.cards.Push(row)
+func main:
+    mut opts := Options {}
+    args := os.Args()
+    mut i := 1
+    until i < args.Len():
+        arg := args.Get(i)
+        if arg == "--out" and i + 1 < args.Len():
+            opts.output = args.Get(i + 1)
+            i += 2
+        else str.StartsWith(arg, "--out="):
+            opts.output = str.TrimPrefix(arg, "--out=")
+            i++
+        else:
+            opts.paths.Push(arg)
+            i++
         end
     end
-
-    board.total_commits = str.FromInt(total as i64)
-    board.total_people = str.FromInt(board.contributors.Len() as i64)
-    board.empty = board.contributors.Len() == 0
-    ret board
-end
-
-/* "87.9%" for a real share, "<0.1%" when it is too small to round. */
-func percent_of(part: int, total: int): str:
-    if total <= 0 or part <= 0:
-        ret "0%"
+    if opts.paths.Len() == 0:
+        opts.paths.Push("AUTHORS")
     end
-    if part >= total:
-        ret "100%"
+    path := opts.paths.Get(0)
+    if not fs.Exists(path):
+        printerrln "Error: " + path + " does not exist"
+        ret 1
     end
-    tenths := (part * 1000) / total
-    if tenths == 0:
-        ret "<0.1%"
+    if opts.output != "" and str.Trim(opts.output) == str.Trim(path):
+        printerrln "Error: the output file would overwrite " + path
+        ret 1
     end
-    if tenths > 1000:
-        ret "100%"
-    end
-    ret str.FromInt((tenths / 10) as i64) + "." + str.FromInt((tenths % 10) as i64) + "%"
-end
-
-/*
- * The first letter of the first and last word, for the avatar tile.
- *
- * The first version did `str.BufAppendChar(out, word[0] as int)`. `word[0]`
- * is a *byte*, so on any name that does not start in ASCII -- "سید علی",
- * "北京", "Émile" -- it wrote the first byte of a multi-byte UTF-8
- * character and the avatar showed a replacement glyph. `str.CharAtIndex`
- * reads a whole character, and `str.Upper` then upper-cases it if the script
- * has case at all.
- *
- * A single-word name gets one letter, not the same letter twice.
- */
-func initials_of(name: str): str:
-    words := str.Split(name, " ")
-    mut first := ""
-    mut last := ""
-    each word in words:
-        if str.Trim(word) == "":
-            continue
-        end
-        if first == "":
-            first = word
-        end
-        last = word
-    end
-    mut out := str.NewBuilder()
-    defer str.BufFree(out)
-    if first != "":
-        str.BufAppend(out, str.CharAtIndex(first, 0))
-    end
-    if last != "" and last != first:
-        str.BufAppend(out, str.CharAtIndex(last, 0))
-    end
-    words.Free()
-    ret str.Upper(str.BufStr(out))
-end
-
-/*
- * A bare <commits> number; 0 when the text is not a number.
- *
- * Two guards that the first version lacked:
- *
- *   - a sign or a stray character stops the parse at once, so "-5" is 0
- *     rather than 0, and "12abc" is 12 rather than 1200;
- *   - the value stops at c_commit_cap(). A merged AUTHORS can carry a count
- *     larger than an i64 can hold, and letting it wrap turned the whole
- *     leaderboard into a negative total with nonsense shares.
- */
-func number_of(text: str): int:
-    mut value := 0
-    mut seen := false
-    repeat text.Len() in i:
-        c := text[i]
-        if c < '0' or c > '9':
-            break
-        end
-        if value >= c_commit_cap():
-            break
-        end
-        value = value * 10 + (c as int) - 48
-        seen = true
-    end
-    if not seen:
+    report := contributors.Parse(fs.ReadText(path))
+    println ""
+    if report.people == 0:
+        println "  " + path + " holds no <commits> <name> rows"
         ret 0
     end
-    if value > c_commit_cap():
-        ret c_commit_cap()
+    println "  " + str.FromInt(report.people as i64) + " contributors, " + str.FromInt(report.total as i64) + " commits, " + str.FromInt(report.bots as i64) + " automated"
+    println ""
+    println "  " + str.Repeat("-", 78)
+    println "   #   contributor                              commits   share"
+    println "  " + str.Repeat("-", 78)
+    repeat report.authors.Len() in i:
+        author := report.authors.Get(i)
+        println "  " + str.FromInt(author.rank as i64) + "   " + author.name + "  " + str.FromInt(author.commits as i64) + "  " + contributors.Share(report, author.commits)
     end
-    ret value
+    println "  " + str.Repeat("-", 78)
+    if report.skipped > 0:
+        println "  skipped " + str.FromInt(report.skipped as i64) + " unreadable line(s)"
+    end
+    if opts.output != "":
+        if write_json(opts.output, report) != 0:
+            ret 1
+        end
+    end
+    ret 0
 end
 
-/* ===================== the page ===================== */
-
-/*
- * The whole document.
- *
- * A page with parameters is a runtime page: the compiler builds the document
- * and its CSS here, the function fills in the values, and main() writes what
- * comes back. `if`/`each` are allowed because nothing here is static.
- *
- * `color scheme` is not written: it is not part of the Salam style standard
- * (W171). The page therefore paints its own dark surface, matching what
- * salamlang.ir looks like today.
- */
-page Board_page(rows: Vector<Contributor>, cards: Vector<Contributor>, total_commits: str, total_people: str, empty: bool):
-    title = "Contributors"
-    description = "The people behind Salam, ranked by commits in the tree."
-    lang = "en"
-    dir = "ltr"
-    theme color = "#ff6b1a"
-    icon = "https://www.salamlang.ir/logo.svg"
-    margin = 0
-    background = "#0b0b0d"
-    color = "#ffffff"
-    font:
-        name = "Vazirmatn"
-        url = "/Vazirmatn.woff2"
-        weight = "100 900"
-        display = "swap"
-    end
-    main:
-        min height = 100vh
-        background = "#0b0b0d"
-        box:
-            min height = 100vh
-            width = 100%
-            background = c_glow()
-            padding = 0, 40
-            NavBar: end
-            if empty:
-                Missing: end
-            else:
-                Hero: total_commits = total_commits total_people = total_people end
-            end
-            if not empty:
-                CardRow: cards = cards total_people = total_people end
-                TablePanel: rows = rows end
-            end
-            SiteFooter: end
+func write_json(path: str, report: Report): int:
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    str.BufAppend(b, "{\n  \"total\": " + str.FromInt(report.total as i64) + ",\n  \"people\": " + str.FromInt(report.people as i64) + ",\n  \"bots\": " + str.FromInt(report.bots as i64) + ",\n  \"authors\": [")
+    repeat report.authors.Len() in i:
+        if i > 0:
+            str.BufAppend(b, ",\n")
         end
+        author := report.authors.Get(i)
+        str.BufAppend(b, "    {\"rank\": " + str.FromInt(author.rank as i64) + ", \"name\": \"" + json_escape(author.name) + "\", \"commits\": " + str.FromInt(author.commits as i64) + ", \"share\": \"" + contributors.Share(report, author.commits) + "\"} ")
     end
+    str.BufAppend(b, "]\n}\n")
+    tmp := path + ".tmp"
+    if fs.WriteText(tmp, str.BufStr(b)) != 0:
+        printerrln "Error: cannot write " + tmp
+        ret 1
+    end
+    if fs.Rename(tmp, path) != 0:
+        printerrln "Error: cannot replace " + path
+        ret 1
+    end
+    println "Wrote: " + path
+    ret 0
 end
 
-/*
- * What the page says when it has no rows.
- *
- * A blank leaderboard reads as "nobody contributed". That would be false: the
- * usual cause is an AUTHORS that is not where the program was started. The
- * page explains what to do instead of printing zeroes.
- */
-component Missing:
-    box:
-        padding = 64, 0, 72
-        gap = 20
-        box:
-            layout = "row"
-            align = "center"
-            gap = 12
-            box:
-                width = 38
-                height = 38
-                min width = 38
-                max width = 38
-                radius = 11
-                background = c_hot_bg()
-                layout = "row"
-                align = "center"
-                justify = "center"
-                span:
-                    font size = 20
-                    font weight = 800
-                    color = c_brand()
-                    content = "!"
-                end
-            end
-            heading:
-                size = 1
-                margin = 0
-                font size = 30
-                font weight = 800
-                content = "No AUTHORS rows to show"
-            end
-        end
-        paragraph:
-            margin = 0
-            max width = 640
-            color = c_muted()
-            content = "This page is written by generate_contributors_leadrboard.salam, which reads AUTHORS from the folder it runs in. An empty page means the file was missing, or it held no <commits> <name> lines."
-        end
-        paragraph:
-            margin = 0
-            max width = 640
-            color = c_muted()
-            content = "Run it again beside the file: salam run generate_contributors_leadrboard.salam, or pass the path: ./board AUTHORS contributors.html"
+/* Names come from git commit headers, so they are not trusted to be JSON. */
+func json_escape(text: str): str:
+    mut out := str.NewBuilder()
+    defer str.BufFree(out)
+    n := text.Len()
+    p := text as i8 *
+    repeat n in i:
+        c := p[i] as int
+        if c == 34:
+            str.BufAppendChar(out, 92)
+            str.BufAppendChar(out, 34)
+        else c == 92:
+            str.BufAppendChar(out, 92)
+            str.BufAppendChar(out, 92)
+        else c < 32:
+            str.BufAppend(out, " ")
+        else:
+            str.BufAppendChar(out, c)
         end
     end
-end
-
-/* ================================================================ nav */
-
-component NavBar:
-    box:
-        layout = "row"
-        wrap = true
-        align = "center"
-        justify = "between"
-        gap = 10, 16
-        padding = 18, 0
-        border bottom = 1, "solid", c_line()
-        Brand: end
-        box:
-            layout = "row"
-            wrap = true
-            align = "center"
-            gap = 12, 20
-            link:
-                url = "https://www.salamlang.ir/"
-                color = c_muted()
-                decoration = "none"
-                hover:
-                    color = c_brand_soft()
-                end
-                content = "salamlang.ir"
-            end
-            link:
-                url = "https://github.com/SalamLang/Salam/"
-                padding = 9, 16
-                radius = 999
-                background = c_brand()
-                color = "#1a1005"
-                font weight = 700
-                font size = 13
-                decoration = "none"
-                transition = 180ms
-                hover:
-                    background = c_brand_soft()
-                end
-                content = "Contribute"
-            end
-        end
-    end
-end
-
-/* The Salam logo from salamlang.ir, with the wordmark next to it. */
-component Brand:
-    box:
-        layout = "row"
-        align = "center"
-        gap = 11
-        box:
-            width = 30
-            height = 30
-            min width = 30
-            max width = 30
-            grow = 0
-            shrink = 0
-            image:
-                url = "https://www.salamlang.ir/logo.svg"
-                alt = "Salam"
-                width = 30
-                height = 30
-            end
-        end
-        box:
-            layout = "row"
-            align = "baseline"
-            gap = 8
-            span:
-                font weight = 800
-                font size = 17
-                letter spacing = 0
-                color = c_fg()
-                content = "Salam"
-            end
-            span:
-                color = c_muted()
-                font size = 13
-                content = "Contributors"
-            end
-        end
-    end
-end
-
-/* =============================================================== hero */
-
-component Hero(total_commits: str, total_people: str):
-    box:
-        padding = 64, 0, 32
-        gap = 26
-        heading:
-            size = 1
-            margin = 0
-            max width = 720
-            font size = 54
-            font weight = 800
-            line height = 1.06
-            letter spacing = 0
-            color = c_fg()
-            if screen width < 960:
-                font size = 42
-            end
-            if screen width < 600:
-                font size = 34
-            end
-            content = "The people behind Salam"
-        end
-        paragraph:
-            margin = 0
-            max width = 620
-            color = c_muted()
-            font size = 15.5
-            content = "Every name below made a commit that is in the tree today. Counts come from git log itself, not from a guess."
-        end
-        box:
-            layout = "row"
-            wrap = true
-            gap = 14
-            Stat:
-                value = total_commits
-                label = "Commits"
-                hot = true
-            end
-            Stat:
-                value = total_people
-                label = "Contributors"
-                hot = false
-            end
-        end
-    end
-end
-
-component Stat(value: str, label: str, hot: bool):
-    rule := hot ? c_hot_line() : c_line()
-    fill := hot ? c_hot_bg() : c_soft()
-    box:
-        padding = 14, 20
-        min width = 112
-        radius = 14
-        transition = 200ms
-        border = 1, "solid", rule
-        background = fill
-        hover:
-            border = 1, "solid", c_brand()
-            translate = 0, -2
-        end
-        span:
-            font size = 24
-            font weight = 800
-            letter spacing = 0
-            if hot:
-                color = c_brand_soft()
-            else:
-                color = c_fg()
-            end
-            content = value
-        end
-        span:
-            color = c_muted()
-            font size = 11.5
-            font weight = 600
-            letter spacing = 0.08em
-            content = label
-        end
-    end
-end
-
-/* =============================================================== cards */
-
-/*
- * The `key` goes on the component call inside the loop body, which is what
- * the Salam page compiler reads as the row identity (W138). `row.rank_text`
- * is stable and unique across a given AUTHORS, so reconciliation keeps each
- * card aligned with its contributor.
- */
-component CardRow(cards: Vector<Contributor>, total_people: str):
-    box:
-        layout = "row"
-        wrap = true
-        gap = 18
-        padding = 14, 0, 36
-        each row in cards:
-            ContributorCard:
-                key = row.rank_text
-                row = row
-                total = total_people
-            end
-        end
-    end
-end
-
-/*
- * One white profile card, like gitista's, in Salam's palette.
- *
- * The share meter is skipped for a "<0.1%" row: that string is not a width
- * the browser can use, and painting it as a full bar was the bug. The card
- * keeps its layout because the meter's container still occupies its space.
- */
-component ContributorCard(row: Contributor, total: str):
-    article:
-        grow = 1
-        basis = 30%
-        min width = 260
-        padding = 24, 22
-        radius = 18
-        background = "#ffffff"
-        color = "#151517"
-        border = 1, "solid", "#ff6b1a8c"
-        shadow = [0, 18, 44, "#00000057"]
-        overflow = "hidden"
-        transition = 250ms
-        if row.rank_num == 1:
-            border = 1, "solid", "#ff6b1ab3"
-        end
-        hover:
-            translate = 0, -4
-            shadow = [0, 24, 54, "#00000069"]
-        end
-        box:
-            layout = "row"
-            align = "center"
-            gap = 13
-            Avatar:
-                text = row.initials
-            end
-            box:
-                min width = 0
-                box:
-                    layout = "row"
-                    align = "center"
-                    gap = 8
-                    span:
-                        grow = 1
-                        min width = 0
-                        font size = 16.5
-                        font weight = 700
-                        line height = 1.25
-                        overflow = "hidden"
-                        content = row.name
-                    end
-                    if row.medal:
-                        span:
-                            padding = 3, 9
-                            radius = 999
-                            if row.rank_num == 1:
-                                background = c_gold()
-                            end
-                            if row.rank_num == 2:
-                                background = c_silver()
-                            end
-                            if row.rank_num == 3:
-                                background = c_bronze()
-                            end
-                            font size = 11
-                            font weight = 800
-                            letter spacing = 0.06em
-                            color = "#1a1005"
-                            content = "#" + row.rank_text
-                        end
-                    end
-                end
-                span:
-                    color = "#6b6b73"
-                    font size = 12.5
-                    content = "rank " + row.rank_text + " of " + total
-                end
-            end
-        end
-        box:
-            padding top = 16
-            border top = 1, "solid", "#ececef"
-            span:
-                color = "#6b6b73"
-                font size = 11
-                font weight = 700
-                letter spacing = 0.1em
-                content = "COMMITS"
-            end
-            span:
-                font size = 42
-                font weight = 800
-                line height = 1
-                letter spacing = 0
-                color = "#111114"
-                content = row.commits
-            end
-            box:
-                height = 7
-                margin = 14, 0, 6
-                radius = 5
-                background = "#efedf1"
-                if not row.tiny:
-                    box:
-                        height = 7
-                        radius = 5
-                        background = c_avatar()
-                        width = row.share
-                    end
-                end
-            end
-            box:
-                layout = "row"
-                justify = "between"
-                gap = 8
-                span:
-                    color = "#6b6b73"
-                    font size = 12
-                    content = row.share + " of all commits"
-                end
-            end
-        end
-    end
-end
-
-/* The orange rounded square with one or two letters. */
-component Avatar(text: str):
-    box:
-        width = 48
-        height = 48
-        radius = 13
-        background = c_avatar()
-        shadow = [0, 8, 20, "#ff6b1a40"]
-        layout = "row"
-        align = "center"
-        justify = "center"
-        span:
-            font size = 17
-            font weight = 800
-            color = "#1a1005"
-            content = text
-        end
-    end
-end
-
-/* =============================================================== table */
-
-component TablePanel(rows: Vector<Contributor>):
-    section:
-        radius = 18
-        overflow = "hidden"
-        background = "#ffffff0a"
-        border = 1, "solid", c_line()
-        padding = 0
-        margin = 0, 0, 44
-        box:
-            padding = 16, 20
-            border bottom = 1, "solid", c_line()
-            heading:
-                size = 2
-                margin = 0
-                font size = 15
-                font weight = 700
-                color = c_fg()
-                content = "All contributors"
-            end
-        end
-        RowList:
-            rows = rows
-        end
-    end
-end
-
-/*
- * Every contributor: rank, name, commits, a share bar, the share.
- *
- * A list of rows, not a <table>: the five columns line up on a grid, which
- * keeps the same look on a phone without a nested table.
- *
- * `key = row.rank_text` sits on the ContributorRow call so the compiler
- * treats it as the loop identity, exactly as in CardRow.
- */
-component RowList(rows: Vector<Contributor>):
-    box:
-        each row in rows:
-            ContributorRow:
-                key = row.rank_text
-                row = row
-            end
-        end
-    end
-end
-
-/*
- * One row. The bar column keeps its 160px width even when the fill is
- * skipped, so the share text stays aligned for "<0.1%" rows too.
- */
-component ContributorRow(row: Contributor):
-    box:
-        layout = "row"
-        align = "center"
-        gap = 14
-        padding = 12, 20
-        border bottom = 1, "solid", "#ffffff0e"
-        transition = 150ms
-        hover:
-            background = "#ff6b1a14"
-        end
-        span:
-            width = 34
-            font size = 13
-            color = c_muted()
-            if row.rank_num == 1:
-                color = c_gold_text()
-                font weight = 800
-            end
-            if row.rank_num == 2:
-                color = c_silver_text()
-                font weight = 800
-            end
-            if row.rank_num == 3:
-                color = c_bronze_text()
-                font weight = 800
-            end
-            content = row.rank_text
-        end
-        span:
-            grow = 1
-            min width = 0
-            font size = 14
-            color = c_fg()
-            text align = "left"
-            dir = "ltr"
-            wrap text = false
-            overflow = "hidden"
-            text overflow = "ellipsis"
-            if row.medal:
-                font weight = 700
-            end
-            content = row.name
-        end
-        span:
-            width = 70
-            font size = 14
-            font weight = 600
-            color = c_fg()
-            content = row.commits
-        end
-        if screen width >= 640:
-            box:
-                width = 160
-                height = 6
-                radius = 4
-                background = "#ffffff17"
-                if not row.tiny:
-                    box:
-                        height = 6
-                        radius = 4
-                        background = c_avatar()
-                        width = row.share
-                    end
-                end
-            end
-        end
-        span:
-            width = 76
-            font size = 13
-            color = c_muted()
-            content = row.share
-        end
-    end
-end
-
-/* ============================================================== footer */
-
-component SiteFooter:
-    box:
-        layout = "row"
-        justify = "between"
-        wrap = true
-        align = "center"
-        gap = 16
-        padding = 28, 0, 48
-        border top = 1, "solid", c_line()
-        box:
-            layout = "row"
-            align = "center"
-            gap = 8
-            box:
-                width = 6
-                height = 6
-                radius = 999
-                background = c_brand()
-            end
-            span:
-                color = c_muted()
-                font size = 13
-                content = "Built from AUTHORS by generate_contributors_leadrboard.salam"
-            end
-        end
-        span:
-            color = c_muted()
-            font size = 13
-            content = "Counts are commits in the tree, per git log."
-        end
-    end
-end
-
-/* ===================== the program ===================== */
-
-/*
- * Read AUTHORS, say what was read, write the page.
- *
- * The arguments are the source and the destination; with none, it reads
- * AUTHORS beside the program and writes contributors.html. The program does
- * not ask which OS it is on: it asks the file system for the file, which is
- * the same call everywhere.
- */
-func main():
-    args := os.Args()
-    mut authors_path := "AUTHORS"
-    mut output := c_default_out()
-    if args.Len() >= 2:
-        authors_path = args.Get(1)
-    end
-    if args.Len() >= 3:
-        output = args.Get(2)
-    end
-
-    board := load(authors_path)
-    if board.empty:
-        println "no rows in " + authors_path + " -- the page says so instead of counting zero"
-    else:
-        println "read " + board.total_people + " contributors, " + board.total_commits + " commits from " + authors_path
-    end
-    document := Board_page(
-        board.contributors,
-        board.cards,
-        board.total_commits,
-        board.total_people,
-        board.empty,
-    )
-    written := fs.WriteText(output, document)
-    if written <= 0:
-        println "could not write " + output
-        ret
-    end
-    println "wrote " + output + " (" + str.FromInt(written as i64) + " bytes)"
+    ret str.BufStr(out)
 end

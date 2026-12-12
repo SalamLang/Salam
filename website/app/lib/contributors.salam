@@ -1,0 +1,351 @@
+/*
+ * contributors.salam
+ *
+ * AUTHORS is a plain file: one `<commits> <name>` line per person, busiest
+ * first, written by tools/generate_authors.salam from git history. This module
+ * turns it into the three things the contributors page needs -- the ranked
+ * rows, the share of each contributor's commits, and the markup the page is
+ * built from -- so the static generator (website/build.salam) and the server
+ * rendered app (app/pages/contributors.salam) read the same file and produce
+ * the same page.
+ *
+ * The arithmetic is deliberately conservative:
+ *
+ *   - a count is accumulated in i64 and only then narrowed, so a line with a
+ *     billion commits cannot wrap the total negative;
+ *   - a share is `commits * 1000 / total` in i64, which cannot overflow before
+ *     the division (two rows of 4,294,968 out of 8,589,936 must read 50.0%);
+ *   - a bar is scaled against the busiest contributor, never against the total,
+ *     so the busiest bar is always full;
+ *   - a row whose count does not fit an int is dropped rather than clamped,
+ *     and the number of dropped rows is kept in Report.skipped.
+ *
+ * AUTHORS is normally already sorted, but a file can be edited by hand, so the
+ * ranking is stable-sorted here: equal counts keep the order they had.
+ */
+
+package contributors
+
+import fs
+import str
+import sort
+import template
+
+pub struct Author:
+    pub rank: int = 0
+    pub name: str = ""
+    pub commits: int = 0
+end
+
+pub struct Report:
+    pub authors: Vector<Author> = Vector {} as Vector<Author>
+    pub total: int = 0
+    pub people: int = 0
+    pub bots: int = 0
+    pub skipped: int = 0
+end
+
+/* ===================== reading AUTHORS ===================== */
+
+/*
+ * Read every `<commits> <name>` line. Blank lines are ignored; a line without
+ * a count or a name is counted in `skipped` and skipped, so one odd line
+ * cannot take the whole page down.
+ */
+pub func Parse(text: str): Report:
+    mut out := Report {}
+    mut total := 0 as i64
+    lines := str.Split(text, "\n")
+    defer lines.Free()
+    each raw in lines:
+        line := str.Trim(raw)
+        if line.Len() == 0:
+            continue
+        end
+        space := first_space(line)
+        if space <= 0:
+            out.skipped = out.skipped + 1
+            continue
+        end
+        count := number_of(str.Substr(line, 0, space))
+        name := str.Trim(str.Substr(line, space + 1, line.Len() - space - 1))
+        if count <= 0 or name.Len() == 0:
+            out.skipped = out.skipped + 1
+            continue
+        end
+        out.authors.Push(Author { commits = count, name = str.Clone(name) })
+        total += count as i64
+    end
+    if total > 2147483647:
+        out.total = 2147483647
+    else:
+        out.total = total as int
+    end
+    ret Sort(out)
+end
+
+/*
+ * The byte index of the first space or tab, or -1. AUTHORS uses spaces, but a
+ * file written on Windows may separate the count and the name with a tab.
+ */
+func first_space(text: str): int:
+    p := text as i8 *
+    repeat text.Len() in i:
+        c := p[i] as int
+        if c == 32 or c == 9:
+            ret i
+        end
+    end
+    ret -1
+end
+
+/*
+ * The count of a line's first field. Digits are accumulated in i64; a value
+ * that does not fit an int, or that overflows i64, reads as 0 and the line is
+ * dropped instead of being clamped to a wrong number.
+ */
+func number_of(text: str): int:
+    mut value := 0 as i64
+    mut seen := false
+    p := text as i8 *
+    repeat text.Len() in i:
+        c := p[i] as int
+        if c < 48 or c > 57:
+            break
+        end
+        digit := c - 48
+        /*
+         * Stop before the next step could pass i64's maximum: `value * 10 +
+         * digit` must never wrap, and a count this large is meaningless for
+         * AUTHORS anyway.
+         */
+        if value > (9223372036854775807 - digit) / 10:
+            ret 0
+        end
+        value = value * 10 + digit
+        seen = true
+    end
+    if not seen or value > 2147483647:
+        ret 0
+    end
+    ret value as int
+end
+
+/*
+ * Rank the rows, busiest first. The sort is stable, so two people with the
+ * same count keep the order AUTHORS gave them.
+ */
+pub func Sort(report: Report): Report:
+    mut out := report
+    sort.StableSortBy(out.authors, (a: Author, b: Author): ret a.commits > b.commits end)
+    repeat out.authors.Len() in i:
+        author := out.authors.Get(i)
+        author.rank = i + 1
+        out.authors.Set(i, author)
+    end
+    out.people = out.authors.Len()
+    out.bots = count_bots(out.authors)
+    ret out
+end
+
+func count_bots(authors: Vector<Author>): int:
+    mut bots := 0
+    each author in authors:
+        if is_bot(author.name):
+            bots++
+        end
+    end
+    ret bots
+end
+
+/*
+ * Whether a display name looks like an automated account: GitHub marks them
+ * with a "[bot]" suffix, and plenty of tools simply end their name in "bot".
+ * The generator applies the same test before it decides which rows to keep,
+ * so this is only used to count, never to filter.
+ */
+func is_bot(name: str): bool:
+    words := str.Fields(name)
+    defer words.Free()
+    each word in words:
+        if str.Contains(word, "[bot]") or str.EndsWithFold(word, "bot"):
+            ret true
+        end
+    end
+    ret false
+end
+
+/* The file itself. A missing AUTHORS is not an error here: a fork, or a build
+ * of a commit older than #4850, has no file, and the page says so instead of
+ * failing the whole site. */
+pub func Load(path: str): Report:
+    if not fs.Exists(path):
+        ret Report {}
+    end
+    ret Parse(fs.ReadText(path))
+end
+
+/* ===================== the numbers ===================== */
+
+pub func Digits(lang: str, n: int): str:
+    text := str.FromInt(n as i64)
+    if lang == "fa":
+        ret str.ToPersianDigits(text)
+    end
+    ret text
+end
+
+/*
+ * One decimal place, computed in tenths of percent. `part * 1000` is done in
+ * i64 first: two rows of 4,294,968 out of 8,589,936 must read 50.0%, not wrap.
+ */
+pub func Share(report: Report, commits: int): str:
+    ret percent(report.total, commits)
+end
+
+func percent(total: int, part: int): str:
+    if total <= 0 or part <= 0:
+        ret "0%"
+    end
+    if part >= total:
+        ret "100%"
+    end
+    tenths := (part as i64) * 1000 / (total as i64)
+    if tenths <= 0:
+        ret "<0.1%"
+    end
+    ret str.FromInt((tenths / 10) as i64) + "." + str.FromInt((tenths % 10) as i64) + "%"
+end
+
+/* The same, against the busiest contributor: a bar of 100% is the leader. */
+func scaled(top: int, commits: int): str:
+    if top <= 0 or commits <= 0:
+        ret "0%"
+    end
+    tenths := (commits as i64) * 1000 / (top as i64)
+    if tenths <= 0:
+        ret "0%"
+    end
+    if tenths > 1000:
+        ret "100%"
+    end
+    ret str.FromInt((tenths / 10) as i64) + "." + str.FromInt((tenths % 10) as i64) + "%"
+end
+
+/* The first letters of the first and last word: "Dadmehr Emami" -> "DE". */
+pub func Initials(name: str): str:
+    words := str.Fields(name)
+    defer words.Free()
+    mut first := ""
+    mut last := ""
+    each word in words:
+        if first == "":
+            first = word
+        end
+        last = word
+    end
+    mut out := str.NewBuilder()
+    defer str.BufFree(out)
+    if first != "":
+        str.BufAppend(out, str.CharAtIndex(first, 0))
+    end
+    if last != "" and last != first:
+        str.BufAppend(out, str.CharAtIndex(last, 0))
+    end
+    ret str.Upper(str.BufStr(out))
+end
+
+/* ===================== markup ===================== */
+
+/*
+ * The markup is HTML: the static generator inserts it into the page template,
+ * and the server rendered app parses the same string back into bench.Stat,
+ * bench.Bar and magazine.Row records. One presentation, two renderers.
+ *
+ * Every name is escaped: AUTHORS comes from git commit headers, which anyone
+ * can set, and the markup is inserted into a page as HTML.
+ */
+
+func html_text(text: str): str:
+    ret template.EscapeHTML(text)
+end
+
+func tile_label(values: Vector<str>, at: int, fallback: str): str:
+    if at < 0 or at >= values.Len():
+        ret fallback
+    end
+    ret values.Get(at)
+end
+
+/*
+ * The three tiles above the page. Labels come from the content files, so the
+ * words stay translatable; only the numbers are generated here.
+ */
+pub func StatsHTML(report: Report, lang: str, labels: Vector<str>): str:
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    str.BufAppend(b, `<div class="stat stat-hero"><span class="stat-num">` + Digits(lang, report.total) + `</span><span class="stat-label">` + tile_label(labels, 0, "commits") + `</span></div>`)
+    str.BufAppend(b, `<div class="stat stat-hero"><span class="stat-num">` + Digits(lang, report.people) + `</span><span class="stat-label">` + tile_label(labels, 1, "people") + `</span></div>`)
+    str.BufAppend(b, `<div class="stat stat-list"><span class="stat-title">` + tile_label(labels, 2, "Top contributors") + `</span>`)
+    str.BufAppend(b, TopRowsHTML(report, lang, 3))
+    str.BufAppend(b, `<span class="stat-label">` + tile_label(labels, 3, "Commits, counted from git history.") + `</span></div>`)
+    ret str.BufStr(b)
+end
+
+/* One `<span class="stat-name">…</span><span class="stat-value">…</span>` pair
+ * per row; the first row is highlighted with the site accent. */
+pub func TopRowsHTML(report: Report, lang: str, limit: int): str:
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    n := report.authors.Len()
+    if limit > 0 and n > limit:
+        n = limit
+    end
+    repeat n in i:
+        author := report.authors.Get(i)
+        own := i == 0 ? " is-salam" : ""
+        str.BufAppend(b, `<span class="stat-name` + own + `" dir="auto">` + html_text(author.name) + `</span>`)
+        str.BufAppend(b, `<span class="stat-value` + own + `">` + Digits(lang, author.commits) + `</span>`)
+    end
+    ret str.BufStr(b)
+end
+
+/* The horizontal bars of the busiest contributors. `is-salam` marks the
+ * leader, which gets the accent fill. */
+pub func BarsHTML(report: Report, lang: str, limit: int): str:
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    n := report.authors.Len()
+    if limit > 0 and n > limit:
+        n = limit
+    end
+    if n == 0 or report.total <= 0:
+        ret ""
+    end
+    top := report.authors.Get(0).commits
+    repeat n in i:
+        author := report.authors.Get(i)
+        own := i == 0 ? " is-salam" : ""
+        str.BufAppend(b, `<div class="bar-row` + own + `"><span class="bar-label">` + html_text(author.name) + `</span><span class="bar-track"><span class="bar-fill" style="inline-size: ` + scaled(top, author.commits) + `"></span></span><span class="bar-value">` + Digits(lang, author.commits) + `</span></div>`)
+    end
+    ret str.BufStr(b)
+end
+
+/* The whole table, header included, so the static page and the server rendered
+ * app show the same columns. */
+pub func TableHTML(report: Report, lang: str, head: Vector<str>): str:
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    str.BufAppend(b, `<table><thead><tr>`)
+    str.BufAppend(b, `<th>` + tile_label(head, 0, "#") + `</th>`)
+    str.BufAppend(b, `<th>` + tile_label(head, 1, "Contributor") + `</th>`)
+    str.BufAppend(b, `<th>` + tile_label(head, 2, "Commits") + `</th>`)
+    str.BufAppend(b, `<th>` + tile_label(head, 3, "Share") + `</th>`)
+    str.BufAppend(b, `</tr></thead><tbody>`)
+    repeat report.authors.Len() in i:
+        author := report.authors.Get(i)
+        str.BufAppend(b, `<tr><td>` + Digits(lang, author.rank) + `</td><td dir="auto">` + html_text(author.name) + `</td><td>` + Digits(lang, author.commits) + `</td><td>` + Share(report, author.commits) + `</td></tr>`)
+    end
+    str.BufAppend(b, `</tbody></table>`)
+    ret str.BufStr(b)
+end

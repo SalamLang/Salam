@@ -286,7 +286,36 @@ func arm_mla(a &: Arm, sub: bool, rd: int, rn: int, rm: int, ra: int):
     )
 end
 
-func arm_mul_acc(g &: Ng, a &: Arm, i: int, rd: int, rn: int, rm: int, sz: int): bool:
+func arm_lea_rr(g &: Ng, i: int): bool:
+    ret g.mc.op[i] == M_LEA and g.mc.mk[i] == MK_BI and g.mc.mb[i] >= 0 and g.mc.mi[i] >= 0 and
+        a_lsz(g.mc.ms[i]) == 0 and g.mc.md[i] == (0 as i64)
+end
+
+func arm_lea_flags(g &: Ng, a &: Arm, i: int, rd: int): bool:
+    if g.mc.mk[i] != MK_BI or g.mc.mb[i] < 0:
+        ret false
+    end
+    rn := arm_r(g.mc.mb[i])
+    if arm_lea_rr(g, i):
+        rm := arm_r(g.mc.mi[i])
+        if not arm_pair_flags(g, a, i, ALU_ADD, rd, rn, rm, -1 as i64, 4):
+            ret false
+        end
+        arm_dpr(a, 4, true, rd, rn, rm)
+        ret true
+    end
+    d := norm32(g.mc.md[i])
+    if g.mc.mi[i] >= 0 or d != g.mc.md[i] or arm_imm(d) < 0 or
+        not arm_pair_flags(g, a, i, ALU_ADD, rd, rn, -1, d, 4):
+        ret false
+    end
+    arm_dp(a, ARM_AL, 4, true, rn, rd, arm_imm(d) as i64, true)
+    ret true
+end
+
+func arm_mul_acc(
+    g &: Ng, a &: Arm, i: int, rd: int, rn: int, rm: int, sz: int, imm: i64
+): bool:
     n := g.mc.op.Len()
     if not g.opt or g.off_amlax or a.pred or sz != 4 or i + 1 >= n:
         ret false
@@ -301,36 +330,68 @@ func arm_mul_acc(g &: Ng, a &: Arm, i: int, rd: int, rn: int, rm: int, sz: int):
         end
         j++
     end
+    mut c := ALU_ADD
+    mut x := -1
+    mut y := -1
+    if via < 0 and arm_lea_rr(g, j):
+        x = arm_r(g.mc.r0[j])
+        mut p := arm_r(g.mc.mb[j])
+        y = arm_r(g.mc.mi[j])
+        if y != rd:
+            if p != rd:
+                ret false
+            end
+            p = y
+            y = rd
+        end
+        if p == rd:
+            ret false
+        end
+        if x != rd and not arm_reg_dead(g, a, j + 1, rd):
+            ret false
+        end
+        if rm == ALR:
+            x_mov_imm(a, ALR, imm)
+        end
+        arm_mla(a, false, x, rn, rm, p)
+        a.upto = j + 1
+        ret true
+    end
     if g.mc.op[j] != M_ALU_RR or g.mc.sz[j] != 4:
         ret false
     end
-    c := g.mc.cc[j]
+    c = g.mc.cc[j]
     if c != ALU_ADD and c != ALU_SUB:
         ret false
     end
-    x := arm_r(g.mc.r0[j])
-    y := arm_r(g.mc.r1[j])
+    x = arm_r(g.mc.r0[j])
+    y = arm_r(g.mc.r1[j])
     if x == y or (flags_needed(g, j) and arm_flags_live(g, a, j + 1, 0)):
         ret false
     end
+    mut acc := -1
     if via >= 0:
         if x != arm_r(g.mc.r0[j - 1]) or y != rd or not arm_reg_dead(g, a, j + 1, rd):
             ret false
         end
-        arm_mla(a, c == ALU_SUB, x, rn, rm, via)
+        acc = via
     else x == rd:
         if c != ALU_ADD:
             ret false
         end
-        arm_mla(a, false, rd, rn, rm, y)
+        acc = y
     else y == rd:
         if not arm_reg_dead(g, a, j + 1, rd):
             ret false
         end
-        arm_mla(a, c == ALU_SUB, x, rn, rm, x)
+        acc = x
     else:
         ret false
     end
+    if rm == ALR:
+        x_mov_imm(a, ALR, imm)
+    end
+    arm_mla(a, c == ALU_SUB, x, rn, rm, acc)
     a.upto = j + 1
     ret true
 end

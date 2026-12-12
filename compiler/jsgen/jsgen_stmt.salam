@@ -548,7 +548,42 @@ func jsg_index_set_fn(g &: Jg, s &: sm.Sema, cts: str): str:
     ret jsg_fn_name(g, s, spkg, sv.name, "operator_index_set", m, sig, false, inst)
 end
 
-func jsg_compound_index(g &: Jg, s &: sm.Sema, a &: at.Ast, id: int): bool:
+func jsg_index_incdec(g &: Jg, s &: sm.Sema, a &: at.Ast, id: int): str:
+    n := at.Get(a, id)
+    if n.a == 0 or at.KindOf(a, n.a) != at.AST_INDEX or
+        (g.expr_ovr.Size() > 0 and g.expr_ovr.Has(n.a)):
+        ret ""
+    end
+    ix := at.Get(a, n.a)
+    if ix.a == 0 or ix.b == 0:
+        ret ""
+    end
+    setfn := jsg_index_set_fn(g, s, at.Get(a, ix.a).type_str)
+    if str.Len(setfn) == 0:
+        ret ""
+    end
+    g.tmpn++
+    t := co.I64Toa(g.tmpn as i64)
+    rv := "__ixr" + t
+    iv := "__ixi" + t
+    vv := "__ixv" + t
+    ov := "__ixo" + t
+    recv := jsg_expr(g, s, a, ix.a)
+    index := jsg_expr(g, s, a, ix.b)
+    g.expr_ovr.Put(ix.a, rv)
+    g.expr_ovr.Put(ix.b, iv)
+    got := jsg_expr(g, s, a, n.a)
+    g.expr_ovr.Put(n.a, vv)
+    step := jsg_expr(g, s, a, id)
+    g.expr_ovr.Remove(n.a)
+    g.expr_ovr.Remove(ix.a)
+    g.expr_ovr.Remove(ix.b)
+    ret "((" + rv + ", " + iv + ") => { let " + vv + " = " + got + "; const " + ov + " = " + step +
+        "; " + setfn + "(" + rv + ", " + iv + ", " + vv + "); return " + ov + "; })(" + recv + ", " +
+        index + ")"
+end
+
+func jsg_compound_index(g &: Jg, s &: sm.Sema, a &: at.Ast, id: int, redo: int): bool:
     n := at.Get(a, id)
     ix := at.Get(a, n.a)
     if ix.a == 0 or ix.b == 0:
@@ -577,11 +612,11 @@ func jsg_compound_index(g &: Jg, s &: sm.Sema, a &: at.Ast, id: int): bool:
     if str.Len(setfn) > 0:
         cg_line(g, "let " + vv + " = " + jsg_expr(g, s, a, n.a) + ";")
         g.expr_ovr.Put(n.a, vv)
-        jsg_stmt(g, s, a, id)
+        jsg_stmt(g, s, a, redo)
         g.expr_ovr.Remove(n.a)
         cg_line(g, setfn + "(" + rv + ", " + iv + ", " + vv + ");")
     else:
-        jsg_stmt(g, s, a, id)
+        jsg_stmt(g, s, a, redo)
     end
     g.expr_ovr.Remove(ix.a)
     g.expr_ovr.Remove(ix.b)
@@ -693,7 +728,7 @@ func jsg_stmt(g &: Jg, s &: sm.Sema, a &: at.Ast, id: int):
             end
         end
         if n.op != tok.TK_ASSIGN and n.a != 0 and at.KindOf(a, n.a) == at.AST_INDEX and
-            jsg_compound_index(g, s, a, id):
+            jsg_compound_index(g, s, a, id, id):
             ret
         end
         if n.op != tok.TK_ASSIGN and n.a != 0:
@@ -808,6 +843,11 @@ func jsg_stmt(g &: Jg, s &: sm.Sema, a &: at.Ast, id: int):
     if n.kind == at.AST_EXPR_STMT:
         if n.a != 0 and at.KindOf(a, n.a) == at.AST_INCDEC:
             iv := at.Get(a, n.a)
+            if iv.a != 0 and at.KindOf(a, iv.a) == at.AST_INDEX and jsg_compound_index(
+                g, s, a, n.a, id
+            ):
+                ret
+            end
             if iv.a != 0 and jsg_ts_is_w64(
                 at.Get(a, iv.a).type_str
             ) and cg_is_unsigned_typestr(at.Get(a, iv.a).type_str):

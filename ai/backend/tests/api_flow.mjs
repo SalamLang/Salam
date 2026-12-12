@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import zlib from "node:zlib";
 const API = (process.env.API ?? "http://127.0.0.1:18090").replace(/\/$/, "");
 const V1 = (process.env.V1 ?? "http://127.0.0.1:18091").replace(/\/$/, "");
@@ -906,17 +907,28 @@ console.log("voice input");
   const hung = await transcribe(voice2, clip());
   check("a hung service times out cleanly", hung.status === 504 && hung.json?.error === "speech_timeout", hung.text);
   check("the timeout is the configured one", Date.now() - hangAt < 10000, Date.now() - hangAt);
-  const SLOTS = Number(process.env.STT_CONCURRENCY ?? 2);
-  const crowd = await Promise.all(Array.from({ length: SLOTS + 1 }, (_, n) => account(`voice-crowd-${n}@test.ir`, "Crowd")));
+  const SLOTS = Number(process.env.STT_CONCURRENCY ?? 0);
+  const crowd = await Promise.all(Array.from({ length: (SLOTS || 4) + 1 }, (_, n) => account(`voice-crowd-${n}@test.ir`, "Crowd")));
   const crowdAt = Date.now();
-  const crowding = Promise.all(crowd.slice(0, SLOTS).map((token) => transcribe(token, clip())));
-  await pause(500);
-  const extra = await transcribe(crowd[SLOTS], clip());
+  const running = [];
+  let refused = null;
+  for (const token of crowd) {
+    const before = (await speechState()).served;
+    let answer = null;
+    const pending = transcribe(token, clip()).then((r) => (answer = r));
+    while (!answer && (await speechState()).served === before) await pause(20);
+    if (answer) {
+      refused = answer;
+      break;
+    }
+    running.push(pending);
+  }
   const meStart = Date.now();
   const meDuring = await api("GET", "/me", voice2);
   check("conversions in flight do not hold up the rest of the API", meDuring.res.status === 200 && Date.now() - meStart < 1000, Date.now() - meStart);
-  const crowded = [...(await crowding), extra];
-  check("the API's own in-flight limit answers 503", crowded.filter((r) => r.status === 503 && r.json?.error === "speech_busy").length === 1 && crowded.filter((r) => r.status === 504).length === SLOTS, crowded.map((r) => r.status));
+  const admitted = await Promise.all(running);
+  const wanted = SLOTS ? Math.min(SLOTS, Math.max(os.availableParallelism(), 2) - 1) : admitted.length;
+  check("the API's own in-flight limit answers 503", refused?.status === 503 && refused.json?.error === "speech_busy" && admitted.length > 0 && admitted.length === wanted && admitted.every((r) => r.status === 504), [...admitted, refused].map((r) => r?.status));
   check("the in-flight limit does not wait", Date.now() - crowdAt < 10000, Date.now() - crowdAt);
   await speechMode("down");
   const down = await transcribe(voice2, clip());

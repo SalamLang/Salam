@@ -773,7 +773,11 @@ func jsg_stmt(g &: Jg, s &: sm.Sema, a &: at.Ast, id: int):
                 g, a, n.op, dts, n.b, jsg_expr_p(g, s, a, n.b, 14)
             ) + ")"
             if jsg_ts_wrappable(dts):
-                qv = jsg_wrap_int(qv, dts)
+                if jsg_ovf_node(g, a, id, dts) and jsg_ovf_divisor(a, n.b):
+                    qv = jsg_trap(qv, dts, JSG_OVF_DIV)
+                else:
+                    qv = jsg_wrap_int(qv, dts)
+                end
             end
             cg_line(g, jsg_expr(g, s, a, n.a) + " = " + qv + ";")
             ret
@@ -808,10 +812,20 @@ func jsg_stmt(g &: Jg, s &: sm.Sema, a &: at.Ast, id: int):
                 if bop == tok.TK_SHL or bop == tok.TK_SHR:
                     wrhs = wlv + " " + wop + " " + jsg_shift_count(jsg_expr(g, s, a, n.b), wts)
                 end
-                if bop == tok.TK_STAR and jsg_int_ts_bits(wts) == 32:
-                    wrhs = "Math.imul(" + wlv + ", " + jsg_expr(g, s, a, n.b) + ")"
+                code := jsg_ovf_node(g, a, id, wts) ? jsg_ovf_code(bop) : -1
+                mut checked := ""
+                if code == JSG_OVF_ADD or code == JSG_OVF_SUB or code == JSG_OVF_MUL:
+                    checked = jsg_trap(wrhs, wts, code)
+                else code == JSG_OVF_MOD and jsg_ovf_divisor(a, n.b):
+                    checked = jsg_trap_mod(
+                        wlv, jsg_nz(g, a, n.op, wts, n.b, jsg_expr(g, s, a, n.b)), wts
+                    )
+                else bop == tok.TK_STAR and jsg_int_ts_bits(wts) == 32:
+                    checked = jsg_wrap_int("Math.imul(" + wlv + ", " + jsg_expr(g, s, a, n.b) + ")", wts)
+                else:
+                    checked = jsg_wrap_int(wrhs, wts)
                 end
-                cg_line(g, wlv + " = " + jsg_wrap_int(wrhs, wts) + ";")
+                cg_line(g, wlv + " = " + checked + ";")
                 ret
             end
         end
@@ -820,7 +834,11 @@ func jsg_stmt(g &: Jg, s &: sm.Sema, a &: at.Ast, id: int):
             cg_line(
                 g,
                 wilv + " = " + jsg_wide_op(
-                    n.op, at.Get(a, n.a).type_str, wilv, jsg_expr_p(g, s, a, n.b, 15)
+                    n.op,
+                    at.Get(a, n.a).type_str,
+                    wilv,
+                    jsg_expr_p(g, s, a, n.b, 15),
+                    jsg_ovf_node(g, a, id, at.Get(a, n.a).type_str)
                 ) + ";"
             )
             ret
@@ -874,15 +892,30 @@ func jsg_stmt(g &: Jg, s &: sm.Sema, a &: at.Ast, id: int):
             if iv.a != 0 and jsg_wide_ts(at.Get(a, iv.a).type_str):
                 bts := at.Get(a, iv.a).type_str
                 blv := jsg_expr_p(g, s, a, iv.a, JSP_MEMBER)
-                bop := iv.op == tok.TK_PLUS_PLUS ? " + 1n" : " - 1n"
-                cg_line(g, blv + " = " + jsg_wide_wrap(blv + bop, bts) + ";")
+                up := iv.op == tok.TK_PLUS_PLUS
+                bop := up ? " + 1n" : " - 1n"
+                if jsg_ovf_node(g, a, n.a, bts) and not jsg_w128_ts(bts):
+                    cg_line(g, blv + " = " + jsg_trap(blv + bop, bts, up ? JSG_OVF_ADD : JSG_OVF_SUB) + ";")
+                else:
+                    cg_line(g, blv + " = " + jsg_wide_wrap(blv + bop, bts) + ";")
+                end
                 ret
             end
             if iv.a != 0 and jsg_ts_wrappable(at.Get(a, iv.a).type_str):
                 its := at.Get(a, iv.a).type_str
                 ilv := jsg_expr(g, s, a, iv.a)
-                iop := iv.op == tok.TK_PLUS_PLUS ? "+" : "-"
-                cg_line(g, ilv + " = " + jsg_wrap_int(ilv + " " + iop + " 1", its) + ";")
+                up2 := iv.op == tok.TK_PLUS_PLUS
+                iop := up2 ? "+" : "-"
+                if jsg_ovf_node(g, a, n.a, its):
+                    cg_line(
+                        g,
+                        ilv + " = " + jsg_trap(
+                            ilv + " " + iop + " 1", its, up2 ? JSG_OVF_ADD : JSG_OVF_SUB
+                        ) + ";"
+                    )
+                else:
+                    cg_line(g, ilv + " = " + jsg_wrap_int(ilv + " " + iop + " 1", its) + ";")
+                end
                 ret
             end
         end

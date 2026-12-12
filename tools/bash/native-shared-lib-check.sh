@@ -371,6 +371,19 @@ if [ "$KIND" = macho ]; then
             fail=1
         fi
     done
+    if (cd "$work" && SALAM_STD="$ROOT/std" "$SALAM" build "$ROOT/tests/en/stdlib/image_demo.salam" --backend=native "$TFLAG" --output="$work/big" --log-level=error >"$work/big.log" 2>&1); then
+        if [ "$(wc -c <"$work/big")" -le 262144 ]; then
+            echo "FAIL $TRIPLE: the large executable is too small to hash its pages in parallel"
+            fail=1
+        fi
+        if ! "$work/macho_check" sig "$work/big" >"$work/sig.log" 2>&1; then
+            echo "FAIL $TRIPLE: a large executable has a bad code signature: $(head -c 300 "$work/sig.log")"
+            fail=1
+        fi
+    else
+        echo "FAIL $TRIPLE: cannot build a large executable: $(head -c 300 "$work/big.log")"
+        fail=1
+    fi
     if command -v clang >/dev/null 2>&1 && command -v ld64.lld >/dev/null 2>&1; then
         march=$ARCH
         [ "$ARCH" = aarch64 ] && march=arm64

@@ -22,6 +22,7 @@
  * Run it from the repository (any folder inside it works).
  */
 
+import encoding
 import encoding.json
 import encoding.value
 import filepath
@@ -1757,6 +1758,24 @@ func extract_actions(s: Server, uri: str, a: Pos, b: Pos): value.Value:
     )
 end
 
+func url_decoded(s: str): str:
+    try:
+        ret encoding.URLDecode(s)
+    catch e:
+        ret e.ToStr()
+    end
+end
+
+func builds(exe: str, dir: str, label: str):
+    mut argv := Vector {} as Vector<str>
+    each arg in ["build", dir + "/main.salam", "--platform=web", "--inline", "--log-level=error",
+        "--output=" + dir + "/out.html"]:
+        argv.Push(arg)
+    end
+    built := run_salam(exe, argv)
+    check(label, built.status.ReturnCode() == 0, head(built.stderr, 900))
+end
+
 func extract_case(exe: str, label: str, files: HashMap<str, str>, head_at: str, tail_at: str, want_file: str,
     want_head: str, want_use: str):
     dir := temp.Directory()
@@ -1776,10 +1795,10 @@ func extract_case(exe: str, label: str, files: HashMap<str, str>, head_at: str, 
         check(label + ": not offered", jlen(acts) == 0, dump(acts))
     else:
         check(label + ": offered", jlen(acts) == 1, dump(acts))
+        builds(exe, dir, label + ": the project builds before")
         changes := jpath(jidx(acts, 0), "edit.documentChanges")
         made := jstr(jget(jidx(changes, 0), "uri"))
-        check(label + ": new file name", made.EndsWith(uri_of(want_file)) or
-            made.EndsWith(want_file), made)
+        check(label + ": new file name", url_decoded(made).EndsWith("/" + want_file), made)
         body := apply_edits("", jget(jidx(changes, 1), "edits"))
         check(label + ": new file text", body.Includes(want_head), body)
         after := apply_edits(text, jget(jidx(changes, 2), "edits"))
@@ -1787,12 +1806,7 @@ func extract_case(exe: str, label: str, files: HashMap<str, str>, head_at: str, 
         _d := os.MkdirAll(dir + "/components")
         _w1 := fs.WriteText(dir + "/" + want_file, body)
         _w2 := fs.WriteText(page, after)
-        mut argv := Vector {} as Vector<str>
-        each arg in ["build", dir + "/main.salam", "--platform=web", "--inline", "--output=" + dir + "/out.html"]:
-            argv.Push(arg)
-        end
-        built := run_salam(exe, argv)
-        check(label + ": the project still builds", built.status.ReturnCode() == 0, head(built.stderr, 600))
+        builds(exe, dir, label + ": the project still builds")
     end
     s.notify("textDocument/didClose", doc_id(uri))
     _code := s.stop()
@@ -1804,18 +1818,27 @@ func extract_component_tests(exe: str):
     en.Put("main.salam", "page:\n    title = \"T\"\n    Outlet: end\nend\n")
     en.Put(
         "pages/index.salam",
-        "pub component Home(city: str):\n    count := 0\n    box:\n        heading:\n" +
-            "            content = city\n        end\n        paragraph:\n" +
+        "pub component Home(city: str = \"Shiraz\"):\n    count := 0\n    box:\n        heading:\n" +
+            "            size = 2\n            content = city\n        end\n        paragraph:\n" +
             "            content = \"count \" + count\n        end\n        button:\n" +
             "            click = (): count++ end\n            content = \"add\"\n        end\n" +
             "    end\nend\n"
     )
     extract_case(
         exe, "extract", en, "heading:", "button:", "components/home_heading.salam",
-        "pub component HomeHeading(city: str, count: int):\n    heading:\n        content = city\n",
+        "pub component HomeHeading(city: str, count: int):\n    heading:\n        size = 2\n",
         "        HomeHeading:\n            city = city\n            count = count\n        end\n"
     )
     extract_case(exe, "extract changing state", en, "button:", "    end\nend", "", "", "")
+    en.Put("pages/index.salam", str.Replace(en.Get("pages/index.salam"), "count++", "println count"))
+    extract_case(
+        exe, "extract reading state", en, "button:", "    end\nend", "components/home_button.salam",
+        "pub component HomeButton(count: int):\n    button:\n",
+        "        HomeButton:\n            count = count\n        end\n"
+    )
+
+    en.Put("pages/index.salam", "pub component Home:\n    box:\n        content: end\n    end\nend\n")
+    extract_case(exe, "extract a slot", en, "content: end", "    end\nend", "", "", "")
 
     mut fa := HashMap {} as HashMap<str, str>
     fa.Put(
@@ -1824,8 +1847,8 @@ func extract_component_tests(exe: str):
     )
     fa.Put(
         "pages/index.salam",
-        "// زبان: فارسی\n\nهمگانی بخش خانه(شهر: رشته):\n    جعبه:\n        سرتیتر:\n" +
-            "            محتوا = شهر\n        پایان\n    پایان\nپایان\n"
+        "// زبان: فارسی\n\nهمگانی بخش خانه(شهر: رشته = \"شیراز\"):\n    جعبه:\n        سرتیتر:\n" +
+            "            اندازه = 2\n            محتوا = شهر\n        پایان\n    پایان\nپایان\n"
     )
     extract_case(
         exe, "extract persian", fa, "سرتیتر:", "    پایان\nپایان", "components/خانه_سرتیتر.salam",

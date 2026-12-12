@@ -1,6 +1,68 @@
 package nativelink
 
 import crypto
+import thread
+
+const MO_HASH_THREADS := 4
+const MO_HASH_PARALLEL := 64
+
+struct _MoHash:
+    pub data: u8*
+    pub out: u8*
+    pub limit: i64 = 0
+    pub first: i64 = 0
+    pub last: i64 = 0
+end
+
+func mo_hash_range(job: _MoHash*):
+    j := job[0]
+    mut pg := j.first
+    until pg < j.last:
+        st := pg * 4096
+        mut n := 4096 as i64
+        if st + n > j.limit:
+            n = j.limit - st
+        end
+        crypto.Sha256Bytes(
+            ((j.data as i64) + st) as void*, n as int, ((j.out as i64) + pg * 32) as void*
+        )
+        pg++
+    end
+end
+
+func mo_hash_job(jobs: _MoHash*, k: int): _MoHash*:
+    ret ((jobs as i64) + (k as i64) * (size(_MoHash) as i64)) as _MoHash*
+end
+
+func mo_page_hashes(data: u8*, limit: i64, pages: int, out: u8*):
+    parts := pages < MO_HASH_PARALLEL ? 1 : MO_HASH_THREADS
+    jobs := malloc((parts as u64) * (size(_MoHash) as u64)) as _MoHash*
+    mut handles: i64[MO_HASH_THREADS]
+    per := (pages + parts - 1) / parts
+    repeat parts in k:
+        job := mo_hash_job(jobs, k)
+        first := (k * per) as i64
+        mut last := first + (per as i64)
+        if last > (pages as i64):
+            last = pages as i64
+        end
+        job[0] = _MoHash { data = data, out = out, limit = limit, first = first, last = last }
+        if k > 0:
+            handles[k] = spawn(mo_hash_range, job)
+        end
+    end
+    mo_hash_range(jobs)
+    repeat 1 to MO_HASH_THREADS - 1 in k:
+        if k < parts:
+            if handles[k] == 0:
+                mo_hash_range(mo_hash_job(jobs, k))
+            else:
+                thread.Join(thread.New(handles[k]))
+            end
+        end
+    end
+    free(jobs as void*)
+end
 
 func mo_write(l &: Nl, t &: Mo, buf: u8*, out: str):
     mut rebase := Vector {} as Vector<u8>
@@ -555,19 +617,8 @@ func mo_write(l &: Nl, t &: Mo, buf: u8*, out: str):
         cs.Push(ip[ic])
     end
     cs.Push(0 as u8)
-    mut hsh := Vector {} as Vector<u8>
-    repeat 32:
-        hsh.Push(0 as u8)
-    end
-    repeat npages in pg:
-        st := (pg * 4096) as i64
-        mut n := 4096 as i64
-        if st + n > cs_off:
-            n = cs_off - st
-        end
-        crypto.Sha256Bytes(((img.data as i64) + st) as void*, n as int, hsh.data as void*)
-        vb_add(cs, hsh)
-    end
+    hat := vb_grow(cs, (npages as i64) * (32 as i64))
+    mo_page_hashes(img.data, cs_off, npages, ((cs.data as i64) + hat) as u8*)
     until (cs.Len() as i64) < cs_pad:
         cs.Push(0 as u8)
     end
@@ -587,7 +638,6 @@ func mo_write(l &: Nl, t &: Mo, buf: u8*, out: str):
     _m := chmod(out, 493)
     img.Free()
     cs.Free()
-    hsh.Free()
     le.Free()
     h.Free()
 end

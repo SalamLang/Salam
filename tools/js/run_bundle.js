@@ -7,5 +7,10 @@ if (!bundlePath) {
   process.exit(2);
 }
 
+process.on("uncaughtException", (e) => {
+  console.error(e && e.message !== undefined ? e.message : String(e));
+  process.exit(1);
+});
+
 require(path.resolve(bundlePath));
 stub.fireAutoEvents();

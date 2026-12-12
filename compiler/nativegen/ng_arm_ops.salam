@@ -57,7 +57,7 @@ func arm_fop_base(cc: int): i64:
     ret 0
 end
 
-func arm_fop(g &: Ng, a &: Arm, cc: int, sz: int, d: int, m: int):
+func arm_fop(g &: Ng, a &: Arm, cc: int, sz: int, d: int, n: int, m: int):
     if cc == 0x5D or cc == 0x5F:
         arm_v2(a, 0xEEB40A40 as i64, sz, d, m)
         arm_w(a, 0xEEF1FA10 as i64)
@@ -79,7 +79,7 @@ func arm_fop(g &: Ng, a &: Arm, cc: int, sz: int, d: int, m: int):
         fail(g, "native backend: arm cannot encode float op " + str_of_int(cc))
         ret
     end
-    arm_v3(a, b, sz, d, d, m)
+    arm_v3(a, b, sz, d, n, m)
 end
 
 func arm_narrow(a &: Arm, sz: int, ra: int, rb: int, imm: i64, use_imm: bool, test: bool):
@@ -103,7 +103,11 @@ func arm_narrow(a &: Arm, sz: int, ra: int, rb: int, imm: i64, use_imm: bool, te
     end
 end
 
-func arm_narrow_test(a &: Arm, sz: int, r: int):
+func arm_narrow_test(g &: Ng, a &: Arm, i: int, sz: int, r: int):
+    if arm_zn_only(g, a, i):
+        arm_lsls(a, AIP, r, 32 - 8 * sz)
+        ret
+    end
     arm_dps(a, 13, false, AIP, 0, r, 0, 32 - 8 * sz)
     x_cmp0(a, AIP)
 end
@@ -134,14 +138,15 @@ func arm_alu(g &: Ng, a &: Arm, i: int, op: int, rd: int, rn: int, rm: int, sz: 
     if op == ALU_ADD or op == ALU_SUB:
         arm_dpr(a, aop, fl and sz >= 4, rd, rn, rm)
         if fl and sz < 4:
-            arm_narrow_test(a, sz, rd)
+            arm_narrow_test(g, a, i, sz, rd)
         end
         ret
     end
-    arm_dpr(a, aop, false, rd, rn, rm)
-    if fl:
+    zs := fl and sz >= 4 and arm_zn_only(g, a, i)
+    arm_dpr(a, aop, zs, rd, rn, rm)
+    if fl and not zs:
         if sz < 4:
-            arm_narrow_test(a, sz, rd)
+            arm_narrow_test(g, a, i, sz, rd)
         else:
             x_cmp0(a, rd)
         end
@@ -152,6 +157,18 @@ func arm_alu_imm(
     g &: Ng, a &: Arm, i: int, op: int, rd: int, rn: int, imm0: i64, sz: int, scratch: int
 ):
     imm := norm32(imm0)
+    if op == ALU_SBBCMP:
+        es := arm_imm(imm)
+        if es >= 0:
+            arm_dp(a, ARM_AL, 6, true, rn, AIP, es as i64, true)
+        else arm_imm(~imm) >= 0:
+            arm_dp(a, ARM_AL, 5, true, rn, AIP, arm_imm(~imm) as i64, true)
+        else:
+            x_mov_imm(a, scratch, imm)
+            arm_dpr(a, 6, true, AIP, rn, scratch)
+        end
+        ret
+    end
     if op == ALU_ADDCMP:
         ec := arm_imm(imm)
         if ec >= 0:
@@ -172,6 +189,8 @@ func arm_alu_imm(
         e := arm_imm(imm)
         if e >= 0:
             arm_dp(a, ARM_AL, 10, true, rn, 0, e as i64, true)
+        else not g.off_acmn and arm_imm(-imm) >= 0:
+            arm_dp(a, ARM_AL, 11, true, rn, 0, arm_imm(-imm) as i64, true)
         else:
             x_mov_imm(a, scratch, imm)
             arm_dpr(a, 10, true, 0, rn, scratch)
@@ -179,30 +198,43 @@ func arm_alu_imm(
         ret
     end
     aop := k_arm_alu[op]
+    zs := fl and sz >= 4 and not arith and arm_zn_only(g, a, i)
+    sf := (fl and sz >= 4 and arith) or zs
     e2 := arm_imm(imm)
     if e2 >= 0 and op != ALU_CMP:
-        arm_dp(a, ARM_AL, aop, fl and sz >= 4 and arith, rn, rd, e2 as i64, true)
+        arm_dp(a, ARM_AL, aop, sf, rn, rd, e2 as i64, true)
     else (op == ALU_ADD or op == ALU_SUB) and not fl and arm_imm(-imm) >= 0:
         arm_dp(a, ARM_AL, op == ALU_ADD ? 2 : 4, false, rn, rd, arm_imm(-imm) as i64, true)
     else op == ALU_AND and arm_imm(~imm) >= 0:
-        arm_dp(a, ARM_AL, 14, false, rn, rd, arm_imm(~imm) as i64, true)
+        arm_dp(a, ARM_AL, 14, zs, rn, rd, arm_imm(~imm) as i64, true)
+    else op == ALU_AND and not sf and not g.off_a3op and arm_lowmask(imm) > 0:
+        arm_w(
+            a,
+            (0xE7E00050 as i64) | (((arm_lowmask(imm) - 1) as i64) << (16 as i64)) | ((rd as i64) << (12 as i64)) | (rn as i64)
+        )
+    else op == ALU_XOR and imm == (-1 as i64) and not g.off_a3op:
+        arm_dpr(a, 15, zs, rd, 0, rn)
     else:
         x_mov_imm(a, scratch, imm)
-        arm_dpr(a, aop, fl and sz >= 4 and arith, rd, rn, scratch)
+        arm_dpr(a, aop, sf, rd, rn, scratch)
     end
     if fl:
         if sz < 4:
-            arm_narrow_test(a, sz, rd)
-        else not arith:
+            arm_narrow_test(g, a, i, sz, rd)
+        else not arith and not zs:
             x_cmp0(a, rd)
         end
     end
 end
 
-func arm_shift(g &: Ng, a &: Arm, i: int, rd: int, sub: int, sz: int, imm: i64, byreg: bool):
+func arm_shift(g &: Ng, a &: Arm, i: int, rd: int, rn0: int, sub: int, sz: int, imm: i64, byreg: bool):
+    mut rn := rn0
     if sz < 4 and (sub == SH_SHR or sub == SH_SAR):
-        x_ext(a, rd, rd, sz, sub == SH_SAR)
+        x_ext(a, rd, rn, sz, sub == SH_SAR)
+        rn = rd
     end
+    fl := flags_needed(g, i)
+    zs := fl and sz >= 4 and arm_zn_only(g, a, i)
     mut ty := 0
     if sub == SH_SHR:
         ty = 1
@@ -223,10 +255,10 @@ func arm_shift(g &: Ng, a &: Arm, i: int, rd: int, sub: int, sz: int, imm: i64, 
             a,
             ARM_AL,
             13,
-            false,
+            zs,
             0,
             rd,
-            (rd as i64) | ((ty as i64) << (5 as i64)) | (0x10 as i64) | ((AIP as i64) << (8 as i64)),
+            (rn as i64) | ((ty as i64) << (5 as i64)) | (0x10 as i64) | ((AIP as i64) << (8 as i64)),
             false
         )
     else:
@@ -235,12 +267,16 @@ func arm_shift(g &: Ng, a &: Arm, i: int, rd: int, sub: int, sz: int, imm: i64, 
             s = (32 - s) % 32
         end
         if s != 0:
-            arm_dps(a, 13, false, rd, 0, rd, ty, s)
+            arm_dps(a, 13, zs, rd, 0, rn, ty, s)
+        else zs:
+            arm_dpr(a, 13, true, rd, 0, rn)
+        else:
+            x_mov(a, rd, rn)
         end
     end
-    if flags_needed(g, i):
+    if fl and not zs:
         if sz < 4:
-            arm_narrow_test(a, sz, rd)
+            arm_narrow_test(g, a, i, sz, rd)
         else:
             x_cmp0(a, rd)
         end

@@ -1,0 +1,128 @@
+package nativegen
+
+func arm_fusable(g &: Ng, j: int, r: int): bool:
+    if g.mc.r0[j] != r:
+        ret false
+    end
+    op := g.mc.op[j]
+    if op == M_ALU_RR or op == M_ALU_RI:
+        c := g.mc.cc[j]
+        ret c != ALU_CMP and c != ALU_SBBCMP and c != ALU_ADDCMP
+    end
+    if op == M_SHIFT_RC:
+        ret r != RCX
+    end
+    ret op == M_SHIFT_RI or op == M_IMUL_RR or op == M_UNARY
+end
+
+func arm_ffusable(g &: Ng, j: int, r: int): bool:
+    if g.mc.r0[j] != r:
+        ret false
+    end
+    op := g.mc.op[j]
+    if op != M_FOP_RR and op != M_FOP_RM:
+        ret false
+    end
+    ret arm_fop_base(g.mc.cc[j]) != (0 as i64)
+end
+
+func arm_fuse_mov(g &: Ng, a &: Arm, i: int): bool:
+    if i + 1 >= g.mc.op.Len():
+        ret false
+    end
+    op := g.mc.op[i]
+    r0 := g.mc.r0[i]
+    r1 := g.mc.r1[i]
+    if r0 == r1:
+        ret false
+    end
+    if op == M_MOV_RR and g.mc.sz[i] >= 4 and r0 < 16 and r1 >= 0 and r1 < 16 and
+        arm_fusable(g, i + 1, r0):
+        a.rn = arm_r(r1)
+        ret true
+    end
+    if op == M_FMOV_RR and r0 >= 16 and r1 >= 16 and arm_ffusable(g, i + 1, r0):
+        a.dn = arm_d(r1)
+        ret true
+    end
+    ret false
+end
+
+func arm_src(a &: Arm, r: int): int:
+    ret a.rn >= 0 ? a.rn : arm_r(r)
+end
+
+func arm_src2(a &: Arm, r0: int, r1: int): int:
+    if r1 == r0 and a.rn >= 0:
+        ret a.rn
+    end
+    ret arm_r(r1)
+end
+
+func arm_zn_cc(g &: Ng, j: int): bool:
+    c := a_cond(g.mc.cc[j], producer_kind(g, j))
+    ret c == 0 or c == 1 or c == 4 or c == 5 or c == 14 or c == 16
+end
+
+func arm_zn_from(g &: Ng, a &: Arm, from: int, depth: int): bool:
+    n := g.mc.op.Len()
+    mut j := from
+    until j < n:
+        op := g.mc.op[j]
+        if op == M_ALU_RR or op == M_ALU_RI or op == M_ALU_RM or op == M_ALU_MR or op == M_ALU_MI:
+            c := g.mc.cc[j]
+            if c == ALU_ADC or c == ALU_SBB or c == ALU_SBBCMP:
+                ret false
+            end
+        end
+        if is_flag_use(op):
+            if not arm_zn_cc(g, j):
+                ret false
+            end
+            if op == M_JCC:
+                lj := a.lbl_mi[g.mc.tgt[j]]
+                if depth >= 3 or lj < 0 or not arm_zn_from(g, a, lj + 1, depth + 1):
+                    ret false
+                end
+            end
+        else op == M_JMP:
+            lm := a.lbl_mi[g.mc.tgt[j]]
+            ret depth < 3 and lm >= 0 and arm_zn_from(g, a, lm + 1, depth + 1)
+        else op == M_CALL or op == M_CALLR or op == M_RET or op == M_UD2:
+            ret true
+        else flag_kind(g, j) >= 0:
+            ret true
+        end
+        j++
+    end
+    ret true
+end
+
+func arm_zn_only(g &: Ng, a &: Arm, i: int): bool:
+    if g.off_atst:
+        ret false
+    end
+    ret arm_zn_from(g, a, i + 1, 0)
+end
+
+func arm_tst_rr(a &: Arm, rn: int, rm: int, sh: int):
+    arm_dp(a, ARM_AL, 8, true, rn, 0, (rm as i64) | ((sh as i64) << (7 as i64)), false)
+end
+
+func arm_lsls(a &: Arm, rd: int, rm: int, sh: int):
+    arm_dps(a, 13, true, rd, 0, rm, 0, sh)
+end
+
+func arm_lowmask(v0: i64): int:
+    v := v0 & (0xFFFFFFFF as i64)
+    if v == (0 as i64) or (v & (v + (1 as i64))) != (0 as i64):
+        ret 0
+    end
+    mut k := 0
+    mut x := v
+    until x != (0 as i64):
+        x >>= (1 as i64)
+        k++
+    end
+    ret k < 32 ? k : 0
+end

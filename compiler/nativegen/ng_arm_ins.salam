@@ -73,11 +73,11 @@ func arm_ins(g &: Ng, a &: Arm, i: int):
                 end
                 ret
             end
-            arm_alu(g, a, i, g.mc.cc[i], arm_r(r0), arm_r(r0), arm_r(r1), sz)
+            arm_alu(g, a, i, g.mc.cc[i], arm_r(r0), arm_src(a, r0), arm_src2(a, r0, r1), sz)
             ret
         end
         M_ALU_RI:
-            arm_alu_imm(g, a, i, g.mc.cc[i], arm_r(r0), arm_r(r0), imm, sz, ALR)
+            arm_alu_imm(g, a, i, g.mc.cc[i], arm_r(r0), arm_src(a, r0), imm, sz, ALR)
             ret
         end
         M_ALU_RM:
@@ -145,7 +145,7 @@ func arm_ins(g &: Ng, a &: Arm, i: int):
             end
             if fl and not setf:
                 if sz < 4:
-                    arm_narrow_test(a, sz, ALR)
+                    arm_narrow_test(g, a, i, sz, ALR)
                 else:
                     x_cmp0(a, ALR)
                 end
@@ -154,9 +154,20 @@ func arm_ins(g &: Ng, a &: Arm, i: int):
         end
         M_TEST_RR:
             if sz < 4:
-                arm_narrow(a, sz, arm_r(r0), arm_r(r1), 0 as i64, false, true)
+                if arm_zn_only(g, a, i):
+                    if r0 == r1:
+                        arm_lsls(a, AIP, arm_r(r0), 32 - 8 * sz)
+                    else:
+                        arm_dps(a, 13, false, AIP, 0, arm_r(r0), 0, 32 - 8 * sz)
+                        arm_tst_rr(a, AIP, arm_r(r1), 32 - 8 * sz)
+                    end
+                else:
+                    arm_narrow(a, sz, arm_r(r0), arm_r(r1), 0 as i64, false, true)
+                end
             else r0 == r1:
                 x_cmp0(a, arm_r(r0))
+            else arm_zn_only(g, a, i):
+                arm_tst_rr(a, arm_r(r0), arm_r(r1), 0)
             else:
                 arm_dpr(a, 0, false, AIP, arm_r(r0), arm_r(r1))
                 x_cmp0(a, AIP)
@@ -165,9 +176,20 @@ func arm_ins(g &: Ng, a &: Arm, i: int):
         end
         M_TEST_RI:
             if sz < 4:
-                arm_narrow(a, sz, arm_r(r0), 0, imm, true, true)
+                tsh := 32 - 8 * sz
+                tv := arm_imm(imm << (tsh as i64))
+                if tv >= 0 and arm_zn_only(g, a, i):
+                    arm_dps(a, 13, false, AIP, 0, arm_r(r0), 0, tsh)
+                    arm_dp(a, ARM_AL, 8, true, AIP, 0, tv as i64, true)
+                else:
+                    arm_narrow(a, sz, arm_r(r0), 0, imm, true, true)
+                end
             else:
                 e3 := arm_imm(norm32(imm))
+                if e3 >= 0 and arm_zn_only(g, a, i):
+                    arm_dp(a, ARM_AL, 8, true, arm_r(r0), 0, e3 as i64, true)
+                    ret
+                end
                 if e3 >= 0:
                     arm_dp(a, ARM_AL, 0, false, arm_r(r0), AIP, e3 as i64, true)
                 else:
@@ -183,7 +205,9 @@ func arm_ins(g &: Ng, a &: Arm, i: int):
                 a,
                 (0xE0000090 as i64) | ((arm_r(
                     r0
-                ) as i64) << (16 as i64)) | ((arm_r(r1) as i64) << (8 as i64)) | (arm_r(r0) as i64)
+                ) as i64) << (16 as i64)) | ((arm_src2(a, r0, r1) as i64) << (8 as i64)) | (arm_src(
+                    a, r0
+                ) as i64)
             )
             ret
         end
@@ -198,18 +222,18 @@ func arm_ins(g &: Ng, a &: Arm, i: int):
             ret
         end
         M_SHIFT_RI:
-            arm_shift(g, a, i, arm_r(r0), g.mc.cc[i], sz, imm, false)
+            arm_shift(g, a, i, arm_r(r0), arm_src(a, r0), g.mc.cc[i], sz, imm, false)
             ret
         end
         M_SHIFT_RC:
-            arm_shift(g, a, i, arm_r(r0), g.mc.cc[i], sz, 0 as i64, true)
+            arm_shift(g, a, i, arm_r(r0), arm_src(a, r0), g.mc.cc[i], sz, 0 as i64, true)
             ret
         end
         M_UNARY:
             if g.mc.cc[i] == UN_NOT:
-                arm_dpr(a, 15, false, arm_r(r0), 0, arm_r(r0))
+                arm_dpr(a, 15, false, arm_r(r0), 0, arm_src(a, r0))
             else:
-                arm_dp(a, ARM_AL, 3, flags_needed(g, i), arm_r(r0), arm_r(r0), 0 as i64, true)
+                arm_dp(a, ARM_AL, 3, flags_needed(g, i), arm_src(a, r0), arm_r(r0), 0 as i64, true)
             end
             ret
         end
@@ -307,12 +331,13 @@ func arm_ins(g &: Ng, a &: Arm, i: int):
             ret
         end
         M_FOP_RR:
-            arm_fop(g, a, g.mc.cc[i], sz, arm_d(r0), arm_d(r1))
+            fm := (r1 == r0 and a.dn >= 0) ? a.dn : arm_d(r1)
+            arm_fop(g, a, g.mc.cc[i], sz, arm_d(r0), a.dn >= 0 ? a.dn : arm_d(r0), fm)
             ret
         end
         M_FOP_RM:
             arm_vfp_mem(g, a, i, true, sz, ADS)
-            arm_fop(g, a, g.mc.cc[i], sz, arm_d(r0), ADS)
+            arm_fop(g, a, g.mc.cc[i], sz, arm_d(r0), a.dn >= 0 ? a.dn : arm_d(r0), ADS)
             ret
         end
         M_SQRT:

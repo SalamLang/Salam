@@ -51,7 +51,7 @@ noinline func walk(n: int, name: str): int:
 end
 
 noinline func boom(v: Vector<int>, at: int): int:
-    ret v.get(at)
+    ret v.Get(at)
 end
 
 func main:
@@ -59,7 +59,7 @@ func main:
     println area(p, 1.5)
     println walk(5, "hello")
     mut v := Vector {} as Vector<int>
-    v.push(1)
+    v.Push(1)
     println boom(v, 5)
 end
 SRC

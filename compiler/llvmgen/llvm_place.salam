@@ -1,0 +1,185 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package llvmgen
+
+import str
+
+include at "../ast.salam"
+include sm "../semantic/semantic.salam"
+include irb "../irb/irb.salam"
+
+func lv_is_struct_ts(v &: Lv, s &: sm.Sema, a &: at.Ast, ts: str): bool:
+    mut sname2 := ""
+    ret op_struct(v, s, a, ts, sname2) != 0
+end
+
+func lv_may_change(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int, depth: int): bool:
+    if n == 0 or depth > 64:
+        ret false
+    end
+    node := at.Get(a, n)
+    k := node.kind
+    if k == at.AST_LAMBDA:
+        ret false
+    end
+    if k == at.AST_CALL or k == at.AST_ASSIGN or k == at.AST_INCDEC or node.user_index:
+        ret true
+    end
+    if (k == at.AST_BINARY or k == at.AST_UNARY) and node.a != 0 and lv_is_struct_ts(
+        v, s, a, at.Get(a, node.a).type_str
+    ):
+        ret true
+    end
+    if lv_may_change(
+        v, s, a, node.a, depth + 1
+    ) or lv_may_change(
+        v, s, a, node.b, depth + 1
+    ) or lv_may_change(
+        v, s, a, node.c, depth + 1
+    ) or lv_may_change(v, s, a, node.d, depth + 1):
+        ret true
+    end
+    each c in node.list:
+        if lv_may_change(v, s, a, c, depth + 1):
+            ret true
+        end
+    end
+    ret false
+end
+
+func lv_moves(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int): bool:
+    if n == 0:
+        ret false
+    end
+    node := at.Get(a, n)
+    if node.a == 0 or (node.kind != at.AST_MEMBER and node.kind != at.AST_INDEX):
+        ret false
+    end
+    bts := at.Get(a, node.a).type_str
+    if is_ptr_ts(bts):
+        ret false
+    end
+    if node.kind == at.AST_MEMBER or is_array_ts(bts):
+        ret lv_moves(v, s, a, node.a)
+    end
+    if node.user_index or is_slice(bts) or str.Equals(bts, "str"):
+        ret false
+    end
+    ret lv_is_struct_ts(v, s, a, bts)
+end
+
+func lv_hold_value(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int):
+    if ovr_find(v, n) >= 0:
+        ret
+    end
+    val := lv_expr(v, s, a, n)
+    v.ovr_node.Push(n)
+    v.ovr_ref.Push(val.ref)
+    v.ovr_ts.Push(val.ts)
+end
+
+func lv_hold_place(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int):
+    if n == 0 or ovr_find(v, n) >= 0:
+        ret
+    end
+    node := at.Get(a, n)
+    if node.kind == at.AST_IDENTIFIER or node.kind == at.AST_THIS:
+        ret
+    end
+    if node.a != 0 and node.kind == at.AST_MEMBER:
+        if not is_ptr_ts(at.Get(a, node.a).type_str):
+            lv_hold_place(v, s, a, node.a)
+        else at.KindOf(a, node.a) != at.AST_THIS:
+            lv_hold_value(v, s, a, node.a)
+        end
+        ret
+    end
+    if node.a != 0 and node.kind == at.AST_INDEX and not node.user_index:
+        bts := at.Get(a, node.a).type_str
+        if is_ptr_ts(bts) or is_slice(bts) or str.Equals(bts, "str"):
+            lv_hold_value(v, s, a, node.a)
+        else:
+            lv_hold_place(v, s, a, node.a)
+        end
+        lv_hold_value(v, s, a, node.b)
+        ret
+    end
+    lv_hold_value(v, s, a, n)
+end
+
+func lv_release(v &: Lv, mark: int):
+    until v.ovr_node.Len() > mark:
+        _drop_node := v.ovr_node.Pop()
+        _drop_ref := v.ovr_ref.Pop()
+        _drop_ts := v.ovr_ts.Pop()
+    end
+end
+
+func lv_args_may_change(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int, sig: int): bool:
+    nn := at.Get(a, n)
+    each arg in nn.list:
+        if lv_may_change(v, s, a, arg, 0):
+            ret true
+        end
+    end
+    if sig == 0 or sm.SigAt(s, sig).decl == 0:
+        ret false
+    end
+    dn := at.Get(a, sm.SigAt(s, sig).decl)
+    mut i := nn.list.Len()
+    until i < dn.list.Len():
+        if lv_may_change(v, s, a, at.Get(a, dn.list.Get(i)).a, 0):
+            ret true
+        end
+        i++
+    end
+    ret false
+end
+
+func lv_call_args(
+    v &: Lv, s &: sm.Sema, a &: at.Ast, ab &: irb.Args, n: int, sig: int, cname: str, recv: int
+):
+    nn := at.Get(a, n)
+    mark := v.ovr_node.Len()
+    mut late_pos := Vector {} as Vector<int>
+    defer late_pos.Free()
+    mut late_node := Vector {} as Vector<int>
+    defer late_node.Free()
+    if recv != 0:
+        lv_hold_place(v, s, a, recv)
+        late_pos.Push(0)
+        late_node.Push(recv)
+    end
+    repeat nn.list.Len() in i:
+        arg := nn.list.Get(i)
+        if param_is_ref(
+            s, a, sig, i
+        ) and not at.Get(a, arg).ref_arg_ptr and lv_moves(v, s, a, arg) and lv_args_may_change(
+            v, s, a, n, sig
+        ):
+            lv_hold_place(v, s, a, arg)
+            late_pos.Push(ab.vals.Len())
+            late_node.Push(arg)
+            irb.ArgAdd(ab, "ptr", "null")
+        else:
+            emit_arg(v, s, a, ab, arg, n, sig, i, cname)
+        end
+    end
+    fill_defaults(v, s, a, ab, n, sig)
+    repeat late_pos.Len() in j:
+        addr := lv_addr_of(v, s, a, late_node.Get(j))
+        ab.vals.Set(late_pos.Get(j), addr.ptr.Copy())
+    end
+    lv_release(v, mark)
+end

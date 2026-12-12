@@ -17,6 +17,7 @@ package ssrweb
 
 import encoding.json
 import str
+import web.load
 
 extern:
     func salam_js_global(name: str): i64
@@ -48,6 +49,7 @@ func _fail(message: str): str:
     _tell("__salam_server_failed")
     _failed = true
     _error = message
+    load.Fail(message)
     ret ""
 end
 
@@ -122,34 +124,7 @@ func _page_token(): str:
     ret _meta("salam-token")
 end
 
-@en "Call"
-@fa "فراخوانی"
-pub func Call(name: str, args: str): str:
-    _failed = false
-    _error = ""
-    mut hit := false
-    cached := _cached(name, args, hit)
-    if hit:
-        ret cached
-    end
-    _tell("__salam_server_called")
-    base := _base()
-    if _token.Len() == 0:
-        _token = _page_token()
-    end
-    if _token.Len() == 0 and not _session(base):
-        ret _fail("cannot reach the server")
-    end
-    segment := salam_js_to_str(salam_js_invoke(salam_js_global("encodeURIComponent"), name))
-    url := base + "/_salam/fn/" + segment
-    mut x := _send("POST", url, "{\"args\":" + args + "}", true, _token)
-    if salam_js_get_num(x, "status") == 403.0:
-        if not _session(base):
-            ret _fail("cannot reach the server")
-        end
-        x = _send("POST", url, "{\"args\":" + args + "}", true, _token)
-    end
-    text := salam_js_get_str(x, "responseText")
+func _answer(text: str): str:
     if text.Len() == 0 or not json.Valid(text):
         ret _fail("the server did not answer")
     end
@@ -161,6 +136,68 @@ pub func Call(name: str, args: str): str:
         ret _fail(message)
     end
     ret json.GetRaw(text, "value")
+end
+
+func _ready(base: str): bool:
+    if _token.Len() == 0:
+        _token = _page_token()
+    end
+    ret _token.Len() > 0 or _session(base)
+end
+
+func _url(base: str, name: str): str:
+    segment := salam_js_to_str(salam_js_invoke(salam_js_global("encodeURIComponent"), name))
+    ret base + "/_salam/fn/" + segment
+end
+
+func _later(name: str, args: str): str:
+    take := salam_js_global("__salam_load_take")
+    start := salam_js_global("__salam_load_start")
+    key := name + "\n" + args
+    got := salam_js_to_str(salam_js_invoke(take, key))
+    if got.Len() == 0:
+        base := _base()
+        if not _ready(base):
+            ret _fail("cannot reach the server")
+        end
+        _s := salam_js_invoke(start, key, _url(base, name), "{\"args\":" + args + "}", _token)
+    end
+    if got.Len() < 2:
+        _tell("__salam_server_failed")
+        load.Pend()
+        ret ""
+    end
+    ret _answer(got.Substr(1, got.Len() - 1))
+end
+
+@en "Call"
+@fa "فراخوانی"
+pub func Call(name: str, args: str): str:
+    later := load.Async()
+    _failed = false
+    _error = ""
+    mut hit := false
+    cached := _cached(name, args, hit)
+    if hit:
+        ret cached
+    end
+    if later and not salam_js_is_nullish(salam_js_global("__salam_load_take")):
+        ret _later(name, args)
+    end
+    _tell("__salam_server_called")
+    base := _base()
+    if not _ready(base):
+        ret _fail("cannot reach the server")
+    end
+    url := _url(base, name)
+    mut x := _send("POST", url, "{\"args\":" + args + "}", true, _token)
+    if salam_js_get_num(x, "status") == 403.0:
+        if not _session(base):
+            ret _fail("cannot reach the server")
+        end
+        x = _send("POST", url, "{\"args\":" + args + "}", true, _token)
+    end
+    ret _answer(salam_js_get_str(x, "responseText"))
 end
 
 @en "Failed"

@@ -799,6 +799,13 @@ echo "== --libc=salam refuses non-Linux targets"
 "$salam" build app.salam --libc=salam --target=x86_64-apple-macos -o mac_own --no-color >mac.log 2>&1
 grep -c "libSystem" mac.log
 
+echo "== --static-pie runs with the salam libc"
+build app.salam --libc=salam --static-pie -o pie_own
+./pie_own >pie.out
+echo "rc=$?"
+cmp -s own.out pie.out || echo "the static PIE prints something else"
+static_check pie_own
+
 echo "== --static-pie is refused for riscv64"
 "$salam" build app.salam --libc=salam --static-pie --target=riscv64-linux-gnu -o pie_rv --no-color >pie.log 2>&1
 grep -q "not riscv64" pie.log && echo "refused"

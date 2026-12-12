@@ -722,13 +722,22 @@ EOF_LNOTS
             [ "$lang" = en ] && other=fa
             tdir="$WORK/tr_${jobid}_$$"
             mkdir -p "$tdir"
-            "$SALAM_ABS" translate "$other" "$f" --lang="$lang" --output="$tdir/t.salam" --no-color >/dev/null 2>&1
+            tin=t.salam
+            tlib="${f%.salam}_lib"
+            trc=0
+            if [ -d "$tlib" ]; then
+                tin=$(basename "$f")
+                tout=$("$SALAM_ABS" translate "$other" "$f" "$tlib" --lang="$lang" --output="$tdir" --no-color 2>&1) || trc=$?
+            else
+                tout=$("$SALAM_ABS" translate "$other" "$f" --lang="$lang" --output="$tdir/$tin" --no-color 2>&1) || trc=$?
+            fi
             # shellcheck disable=SC2086
-            got=$("$SALAM_ABS" run "$tdir/t.salam" "$(interp_flag)" $tflags --no-color --log-level=error --lang="$other" 2>&1 | tr -d '\r')
+            got=$("$SALAM_ABS" run "$tdir/$tin" "$(interp_flag)" $tflags --no-color --log-level=error --lang="$other" 2>&1 | tr -d '\r')
             case "$got" in
-            *"'salam run'"*) got=$("$SALAM_ABS" run "$tdir/t.salam" $tflags --no-color --log-level=error --lang="$other" 2>&1 | tr -d '\r') ;;
+            *"'salam run'"*) got=$("$SALAM_ABS" run "$tdir/$tin" $tflags --no-color --log-level=error --lang="$other" 2>&1 | tr -d '\r') ;;
             esac
             rm -rf "$tdir"
+            [ "$trc" = 0 ] || got="$tout"
             wk_check "$expabs" "$got"
             ;;
         errors)

@@ -342,3 +342,63 @@ else
 fi
 cp "$work/ping.salam" "$app/server/ping.salam"
 broken "server func body" . app/server/ping.salam "$lost"
+
+native="$work/native"
+mkdir -p "$native/components"
+printf '[project]\ntype = "dsl"\nplatforms = ["linux"]\n' >"$native/salam.toml"
+if [ "$lang" = fa ]; then
+    cat >"$native/main.salam" <<'SRC'
+// زبان: فارسی
+صفحه:
+    پاراگراف:
+        محتوا = "الف"
+    پایان
+پایان
+SRC
+    cat >"$native/components/unused.salam" <<'SRC'
+// زبان: فارسی
+وارد کن ریاضی
+
+تابع آرایش(متن: رشته): رشته:
+    برگشت "کارت " + متن
+پایان
+
+همگانی بخش بی‌استفاده:
+    پاراگراف:
+        محتوا = آرایش("ب") + ریاضی.قدرمطلق(-۱)
+    پایان
+پایان
+SRC
+    code='خطا\[خطا۱۱۱\]'
+    element='کاشی'
+else
+    cat >"$native/main.salam" <<'SRC'
+page:
+    paragraph:
+        content = "a"
+    end
+end
+SRC
+    cat >"$native/components/unused.salam" <<'SRC'
+import math
+
+func decorate(s: str): str:
+    ret "card " + s
+end
+
+pub component Unused:
+    paragraph:
+        content = decorate("b") + math.Abs(-1)
+    end
+end
+SRC
+    code='error\[E111\]'
+    element='Tile'
+fi
+
+clean "unused component using an import and a helper" . native/components/unused.salam
+clean "native project with that component" native main.salam
+
+sed "s/paragraph:/$element:/;s/پاراگراف:/$element:/" "$native/main.salam" >"$work/tile.salam"
+cp "$work/tile.salam" "$native/main.salam"
+broken "project error with its code and source line" native main.salam "$code" "$element:"

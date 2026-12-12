@@ -225,7 +225,17 @@ func tr_ctx_to_en(name: str): str:
     ret ""
 end
 
-func tr_ffi_names(toks: tok.TokenStream, n: int): Vector<str>:
+func tr_extern_var_at(toks: tok.TokenStream, i: int, n: int): bool:
+    if tok.StreamAt(toks, i).kind != tok.TK_IDENT or i + 1 >= n or
+        tok.StreamAt(toks, i + 1).kind != tok.TK_COLON:
+        ret false
+    end
+    prev := tok.StreamAt(toks, i - 1)
+    ret prev.kind == tok.TK_STMT_END or prev.kind == tok.TK_KW_PUB or prev.kind == tok.TK_KW_MUT or
+        str.Equals(prev.lexeme, "var")
+end
+
+func tr_ffi_names(toks: tok.TokenStream, n: int, vars &: Vector<int>): Vector<str>:
     mut out := Vector {} as Vector<str>
     mut i := 0
     until i < n:
@@ -233,6 +243,7 @@ func tr_ffi_names(toks: tok.TokenStream, n: int): Vector<str>:
         if (t.kind == tok.TK_KW_EXTERN or t.kind == tok.TK_KW_EXPORT) and i + 1 < n and
             tok.StreamAt(toks, i + 1).kind == tok.TK_COLON:
             c0 := t.begin_col
+            mut depth := 0
             mut j := i + 2
             until j < n:
                 u := tok.StreamAt(toks, j)
@@ -243,6 +254,13 @@ func tr_ffi_names(toks: tok.TokenStream, n: int): Vector<str>:
                 if u.kind == tok.TK_KW_FUNC and j + 1 < n and
                     tok.StreamAt(toks, j + 1).kind == tok.TK_IDENT:
                     out.Push(tok.StreamAt(toks, j + 1).lexeme)
+                else u.kind == tok.TK_LPAREN:
+                    depth++
+                else u.kind == tok.TK_RPAREN:
+                    depth--
+                else t.kind == tok.TK_KW_EXTERN and depth == 0 and tr_extern_var_at(toks, j, n):
+                    out.Push(u.lexeme)
+                    vars.Push(j)
                 end
                 j++
             end
@@ -542,7 +560,9 @@ func tr_scan_tokens(unit: int, srcpack: int, toks: tok.TokenStream, dir: str):
     defer inc_names.Free()
     mut inc_paths := Vector {} as Vector<str>
     defer inc_paths.Free()
-    ffi_names := tr_ffi_names(toks, n)
+    mut ffi_vars := Vector {} as Vector<int>
+    defer ffi_vars.Free()
+    ffi_names := tr_ffi_names(toks, n, ffi_vars)
     defer ffi_names.Free()
     tr_unit_first.Set(unit, tr_decl_word.Len())
     tr_unit_pack.Set(unit, srcpack)
@@ -626,7 +646,13 @@ func tr_scan_tokens(unit: int, srcpack: int, toks: tok.TokenStream, dir: str):
                 else:
                     flags |= TR_DECL_VALUE
                 end
-                if prev == tok.TK_KW_FUNC and tr_has_ident(ffi_names, t.lexeme):
+                mut foreign_var := false
+                each v in ffi_vars:
+                    if v == i:
+                        foreign_var = true
+                    end
+                end
+                if foreign_var or (prev == tok.TK_KW_FUNC and tr_has_ident(ffi_names, t.lexeme)):
                     flags |= TR_DECL_FFI
                 end
                 d := tr_decl_put(unit, t.lexeme, flags)
@@ -3911,7 +3937,9 @@ pub func translate_source(
     mut gaps := Vector {} as Vector<int>
     defer gaps.Free()
     tr_compare_gaps(srcpack, sfile, gaps)
-    mut ffi_names := tr_ffi_names(toks, n)
+    mut ffi_vars := Vector {} as Vector<int>
+    defer ffi_vars.Free()
+    mut ffi_names := tr_ffi_names(toks, n, ffi_vars)
     defer ffi_names.Free()
     mut rule_needs_at := -1
     mut rule_group_at := -1

@@ -136,11 +136,11 @@ g_label := "rich" + "lib"
 g_scale := math.Sqrt(16.0)
 
 func remember(w: str):
-    g_words.push(w)
-    if g_counts.has(w):
-        g_counts.put(w, g_counts.get(w) + 1)
+    g_words.Push(w)
+    if g_counts.Has(w):
+        g_counts.Put(w, g_counts.Get(w) + 1)
     else:
-        g_counts.put(w, 1)
+        g_counts.Put(w, 1)
     end
     g_total++
 end
@@ -153,8 +153,8 @@ export:
 
     func rich_count(w: str): int:
         u := str.Upper(w)
-        if g_counts.has(u):
-            ret g_counts.get(u)
+        if g_counts.Has(u):
+            ret g_counts.Get(u)
         end
         ret 0
     end
@@ -175,9 +175,9 @@ export:
         mut memo := Vector {} as Vector<int>
         repeat n + 1 in i:
             if i < 2:
-                memo.push(i)
+                memo.Push(i)
             else:
-                memo.push(memo[i - 1] + memo[i - 2])
+                memo.Push(memo[i - 1] + memo[i - 2])
             end
         end
         ret memo[n]

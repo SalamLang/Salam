@@ -2,7 +2,8 @@
 # Debugs a small program built with --backend=native -g under gdb and checks
 # what gdb prints: locals and arguments in registers, a struct split into
 # pieces, constants left after folding a loop, and a backtrace through an
-# inlined std function. A second session stops on the first instruction of
+# inlined std function. It is built with --no-overflow-trap, since an overflow
+# check inside the loop keeps it from being folded. A second session stops on the first instruction of
 # two functions, before the prologue, where the arguments are still where the
 # caller put them. It runs once per linker.
 #
@@ -61,7 +62,7 @@ func main:
     println area(p, 1.5)
     println walk(5, "hello")
     mut v := Vector {} as Vector<int>
-    v.push(1)
+    v.Push(1)
     println boom(v, 5)
 end
 SRC
@@ -99,7 +100,7 @@ if [ -n "$TRIPLE" ]; then
 fi
 for lk in $linkers; do
     # shellcheck disable=SC2086
-    if ! (cd "$work" && SALAM_LINKER=$lk "$SALAM" build dg.salam --backend=native -g $tgt --output="dg_$lk" --log-level=error >"$work/build_$lk.log" 2>&1); then
+    if ! (cd "$work" && SALAM_LINKER=$lk "$SALAM" build dg.salam --backend=native -g --no-overflow-trap $tgt --output="dg_$lk" --log-level=error >"$work/build_$lk.log" 2>&1); then
         echo "FAIL $lk: build failed"
         sed -n 1,5p "$work/build_$lk.log"
         fail=$((fail + 1))

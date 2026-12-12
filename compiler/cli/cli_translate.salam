@@ -37,6 +37,7 @@ include cc "../condcomp.salam"
 const TR_BIND_PKG := 1
 const TR_BIND_BUILTIN := 2
 const TR_BIND_USER := 3
+const TR_BIND_INCLUDE := 4
 const TR_DECL_SINGLE := 1
 const TR_DECL_TYPE := 2
 const TR_DECL_MEMBER := 4
@@ -90,6 +91,8 @@ mut tr_inc_from := Vector {} as Vector<int>
 mut tr_inc_alias := Vector {} as Vector<str>
 mut tr_inc_to := Vector {} as Vector<int>
 mut tr_units_kept := false
+mut tr_ret_func := Vector {} as Vector<str>
+mut tr_ret_type := Vector {} as Vector<str>
 mut tr_ct_src := Vector {} as Vector<str>
 mut tr_ct_dst := Vector {} as Vector<str>
 mut tr_imp_unit := Vector {} as Vector<int>
@@ -329,6 +332,8 @@ func tr_units_reset():
     tr_inc_from.Clear()
     tr_inc_alias.Clear()
     tr_inc_to.Clear()
+    tr_ret_func.Clear()
+    tr_ret_type.Clear()
     tr_imp_unit.Clear()
     tr_imp_path.Clear()
     tr_st_unit.Clear()
@@ -501,6 +506,29 @@ func tr_scan_struct(unit: int, srcpack: int, toks: tok.TokenStream, at_struct: i
     end
 end
 
+func tr_scan_return(toks: tok.TokenStream, at_func: int, n: int):
+    mut j := at_func + 2
+    mut depth := 0
+    until j < n and tok.StreamAt(toks, j).kind != tok.TK_STMT_END:
+        k := tok.StreamAt(toks, j).kind
+        if k == tok.TK_LPAREN:
+            depth++
+        else k == tok.TK_RPAREN:
+            depth--
+            if depth == 0:
+                break
+            end
+        end
+        j++
+    end
+    if j + 2 >= n or tok.StreamAt(toks, j + 1).kind != tok.TK_COLON or
+        tok.StreamAt(toks, j + 2).kind != tok.TK_IDENT:
+        ret
+    end
+    tr_ret_func.Push(tok.StreamAt(toks, at_func + 1).lexeme)
+    tr_ret_type.Push(tok.StreamAt(toks, j + 2).lexeme)
+end
+
 func tr_scan_tokens(unit: int, srcpack: int, toks: tok.TokenStream, dir: str):
     n := tok.StreamCount(toks)
     imports := tr_imported_packages(toks, n)
@@ -572,6 +600,8 @@ func tr_scan_tokens(unit: int, srcpack: int, toks: tok.TokenStream, dir: str):
             tr_body_names(unit, toks, i + 1, n, k == tok.TK_KW_INTERFACE)
         else k == tok.TK_KW_STRUCT:
             tr_scan_struct(unit, srcpack, toks, i, n)
+        else k == tok.TK_KW_FUNC and i + 1 < n:
+            tr_scan_return(toks, i, n)
         end
         if k == tok.TK_IDENT:
             type_head := prev == tok.TK_KW_STRUCT or prev == tok.TK_KW_ENUM or
@@ -684,6 +714,9 @@ func tr_scan_unit(path: str, fallback: int): int:
     lgr := lg.New(lg.LOG_OFF, false)
     mut unit := -1
     if lx.RunSplit(lgr, srcpack, sfile, true, true, toks):
+        if srcpack == lp.LP_EN:
+            tr_plain_digits(toks)
+        end
         unit = tr_unit_add(path)
         tr_scan_tokens(unit, srcpack, toks, pth.PathDir(path))
     end
@@ -2847,6 +2880,20 @@ func tr_bind_add(
     })
 end
 
+func tr_returns_user_type(func_name: str): bool:
+    repeat tr_ret_func.Len() in i:
+        if str.Equals(tr_ret_func.Get(i), func_name):
+            repeat tr_decl_word.Len() in d:
+                if (tr_decl_flags.Get(d) & TR_DECL_TYPE) != 0 and
+                    str.Equals(tr_decl_word.Get(d), tr_ret_type.Get(i)):
+                    ret true
+                end
+            end
+        end
+    end
+    ret false
+end
+
 func tr_bind_decl(
     std_root: str,
     toks: tok.TokenStream,
@@ -2915,6 +2962,13 @@ func tr_bind_decl(
         type_aliases, tname
     ) and tr_has_ident(user_types, tname) and (typed or tr_next_kind(toks, j, n) == tok.TK_LBRACE)):
         tr_bind_add(binds, toks, n, i, scopes, TR_BIND_USER, -1, "")
+        ret
+    end
+    if assign and j + 3 < n and tr_has_ident(local_aliases, rt.lexeme) and
+        tok.StreamAt(toks, j + 1).kind == tok.TK_DOT and
+        tok.StreamAt(toks, j + 3).kind == tok.TK_LPAREN and
+        tr_returns_user_type(tok.StreamAt(toks, j + 2).lexeme):
+        tr_bind_add(binds, toks, n, i, scopes, TR_BIND_INCLUDE, -1, "")
         ret
     end
     if not assign:
@@ -3320,6 +3374,19 @@ func tr_ascii_num(s: str): str:
     ret out
 end
 
+func tr_plain_digits(toks &: tok.TokenStream):
+    repeat tok.StreamCount(toks) in i:
+        mut t := tok.StreamAt(toks, i)
+        if t.kind == tok.TK_IDENT:
+            plain := tr_ascii_num(t.lexeme)
+            if not str.Equals(plain, t.lexeme):
+                t.lexeme = plain
+                toks.toks.Set(i, t)
+            end
+        end
+    end
+end
+
 func tr_css_value_fa(attr: str, raw: str): str:
     n := str.Len(raw)
     if n < 2 or co.ByteAt(raw, 0) != 34 or co.ByteAt(raw, n - 1) != 34 or
@@ -3686,6 +3753,9 @@ pub func translate_source(
         tok.StreamFree(toks)
         ret false
     end
+    if srcpack == lp.LP_EN:
+        tr_plain_digits(toks)
+    end
     src_entry := lp.Entry(srcpack)
     tgt_entry := lp.Entry(targetpack)
     text := sfile.text
@@ -3930,6 +4000,15 @@ pub func translate_source(
                         end
                     end
                     keep = str.Len(dot_member) == 0
+                end
+                if rb.kind == TR_BIND_INCLUDE and tr_next_is_call(toks, i, n) and
+                    not tr_declared_as(closure, t.lexeme, TR_DECL_MEMBER):
+                    twin := tr_folded_member(closure, t.lexeme)
+                    if str.Len(twin) > 0:
+                        dot_member = tr_safe_name(targetpack, twin)
+                        kw_j = i
+                        keep = false
+                    end
                 end
             end
             if member_pkg < 0 and (recv >= 0 or not tr_has_str(inc_aliases, dot_var)) and

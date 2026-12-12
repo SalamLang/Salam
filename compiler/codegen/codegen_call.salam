@@ -440,10 +440,13 @@ func call_raw_ptr(
     callee_ts := at.Get(a, callee).type_str
     cret := cg_ctype(raw_ret_of(callee_ts))
     cps := raw_cast_params(callee_ts)
+    mut held := Vector {} as Vector<int>
+    defer held.Free()
+    pre := cg_hold_before_flush(g, s, a, n, 0, callee, held)
     args := call_args(g, s, a, n, 0)
     star := str.StartsWith(callee_ts, "stdcallfunc(") ? "(SALAM_STDCALL *)" : "(*)"
     call := "((" + cret + star + cps + ")(" + cg_expr(g, s, a, callee) + "))(" + args + ")"
-    ret cg_wrap_stdio(g, 2, true, raw_ret_of(callee_ts), call)
+    ret cg_release_args(g, pre, held, cg_wrap_stdio(g, 2, true, raw_ret_of(callee_ts), call))
 end
 
 func cg_order_stdout(g &: Cg, pre: str, printf_expr: str): str:
@@ -998,10 +1001,11 @@ func call_ident(
     inst_fn := sig != 0 and sm.SigAt(s, sig).decl != 0 and at.Get(
         a, sm.SigAt(s, sig).decl
     ).synthetic
-    mut mangled3 := nm
     if is_extern_call:
-        mangled3 = nm
-    else inst_fn:
+        ret call_extern(g, s, a, n, sig, nm, 0)
+    end
+    mut mangled3 := nm
+    if inst_fn:
         mangled3 = cg_mangle_in(s, "g", "", nm, sm.SigAt(s, sig).params)
     else sig != 0:
         mangled3 = cg_mangle_in(
@@ -1009,11 +1013,8 @@ func call_ident(
         )
     end
     args := call_args(g, s, a, n, sig)
-    if sig != 0 and type_is_byval_agg(s, sm.SigAt(s, sig).ret_type) and not is_extern_call:
+    if sig != 0 and type_is_byval_agg(s, sm.SigAt(s, sig).ret_type):
         ret call_sret(g, s, sm.SigAt(s, sig).ret_type, mangled3, args)
-    end
-    if is_extern_call:
-        ret cg_wrap_extern_io(g, s, sig, nm, mangled3 + "(" + args + ")")
     end
     ret mangled3 + "(" + args + ")"
 end
@@ -1030,10 +1031,11 @@ func call_pkg(
     is_extern_call := sig != 0 and sm.SigAt(s, sig).decl != 0 and at.Get(
         a, sm.SigAt(s, sig).decl
     ).is_extern
-    mut mangled := ""
     if is_extern_call:
-        mangled = nm
-    else sig != 0 and sm.SigAt(s, sig).decl != 0 and at.Get(a, sm.SigAt(s, sig).decl).synthetic:
+        ret call_extern(g, s, a, n, sig, nm, sm.SymAt(s, pk).members)
+    end
+    mut mangled := ""
+    if sig != 0 and sm.SigAt(s, sig).decl != 0 and at.Get(a, sm.SigAt(s, sig).decl).synthetic:
         mangled = cg_mangle_in(s, "g", "", nm, sm.SigAt(s, sig).params)
     else sig != 0:
         mangled = cg_mangle_in(
@@ -1047,11 +1049,8 @@ func call_pkg(
         empty.Free()
     end
     args := call_args_in(g, s, a, n, sig, sm.SymAt(s, pk).members)
-    if sig != 0 and type_is_byval_agg(s, sm.SigAt(s, sig).ret_type) and not is_extern_call:
+    if sig != 0 and type_is_byval_agg(s, sm.SigAt(s, sig).ret_type):
         ret call_sret(g, s, sm.SigAt(s, sig).ret_type, mangled, args)
-    end
-    if is_extern_call:
-        ret cg_wrap_extern_io(g, s, sig, nm, mangled + "(" + args + ")")
     end
     ret mangled + "(" + args + ")"
 end
@@ -1489,13 +1488,105 @@ func cg_order_upto(a &: at.Ast, args: Vector<int>): int:
     ret -1
 end
 
+func cg_can_hold_arg(a &: at.Ast, n: int): bool:
+    an := at.Get(a, n)
+    ret not (an.ref_arg or an.ref_arg_ptr or str.Len(an.type_str) == 0 or str.Len(
+        cg_array_ctype(an.type_str)
+    ) > 0 or str.Equals(an.type_str, "void"))
+end
+
+func cg_hold_arg(g &: Cg, s &: sm.Sema, a &: at.Ast, argid: int, held &: Vector<int>): str:
+    g.tmpn++
+    tmp := "__o" + g.tmpn
+    mut ty := at.Get(a, argid).type_str
+    if str.Equals(ty, "null"):
+        ty = "void*"
+    end
+    decl := cg_decl_cn(ty, tmp) + " = " + cg_expr_value(g, s, a, argid) + "; "
+    g.arg_ovr.Put(argid, tmp)
+    held.Push(argid)
+    ret decl
+end
+
+func cg_release_args(g &: Cg, pre: str, held &: Vector<int>, code: str): str:
+    each h in held:
+        g.arg_ovr.Remove(h)
+    end
+    if str.Len(pre) == 0:
+        ret code
+    end
+    ret "({ " + pre + code + "; })"
+end
+
+func cg_param_is_ref(s &: sm.Sema, a &: at.Ast, sig: int, i: int): bool:
+    if sig == 0 or sm.SigAt(s, sig).decl == 0:
+        ret false
+    end
+    dn := at.Get(a, sm.SigAt(s, sig).decl)
+    ret i < dn.list.Len() and at.Get(a, dn.list.Get(i)).is_ref
+end
+
+func cg_hold_before_flush(
+    g &: Cg, s &: sm.Sema, a &: at.Ast, n: int, sig: int, callee: int, held &: Vector<int>
+): str:
+    if g.freestanding:
+        ret ""
+    end
+    args := at.Get(a, n).list
+    mut last := -1
+    repeat args.Len() in i:
+        if not g.arg_ovr.Has(args.Get(i)) and arg_has_effect(a, args.Get(i), 0):
+            last = i
+        end
+    end
+    callee_effect := callee != 0 and arg_has_effect(a, callee, 0)
+    if last < 0 and not callee_effect:
+        ret ""
+    end
+    mut pre := ""
+    if callee != 0 and (callee_effect or arg_reads_state(a, callee, 0)):
+        g.tmpn++
+        tmp := "__o" + g.tmpn
+        pre = "void* " + tmp + " = (void*)(" + cg_expr(g, s, a, callee) + "); "
+        g.arg_ovr.Put(callee, tmp)
+        held.Push(callee)
+    end
+    repeat last + 1 in j:
+        argid := args.Get(j)
+        if g.arg_ovr.Has(argid):
+            continue
+        end
+        effect := arg_has_effect(a, argid, 0)
+        if cg_param_is_ref(s, a, sig, j) or not cg_can_hold_arg(a, argid):
+            if effect:
+                break
+            end
+            continue
+        end
+        if effect or arg_reads_state(a, argid, 0):
+            pre += cg_hold_arg(g, s, a, argid, held)
+        end
+    end
+    ret pre
+end
+
+func call_extern(
+    g &: Cg, s &: sm.Sema, a &: at.Ast, n: int, sig: int, nm: str, home: int
+): str:
+    mut held := Vector {} as Vector<int>
+    defer held.Free()
+    mut pre := ""
+    if co.ExternIoKind(nm) != 0 or co.StdioWriter(nm):
+        pre = cg_hold_before_flush(g, s, a, n, sig, 0, held)
+    end
+    args := call_args_in(g, s, a, n, sig, home)
+    ret cg_release_args(g, pre, held, cg_wrap_extern_io(g, s, sig, nm, nm + "(" + args + ")"))
+end
+
 func cg_call_ordered(g &: Cg, s &: sm.Sema, a &: at.Ast, n: int, upto: int): str:
     args := at.Get(a, n).list
     repeat upto + 1 in i:
-        an := at.Get(a, args.Get(i))
-        if an.ref_arg or an.ref_arg_ptr or str.Len(an.type_str) == 0 or str.Len(
-            cg_array_ctype(an.type_str)
-        ) > 0 or str.Equals(an.type_str, "void"):
+        if not cg_can_hold_arg(a, args.Get(i)):
             ret ""
         end
     end
@@ -1503,22 +1594,10 @@ func cg_call_ordered(g &: Cg, s &: sm.Sema, a &: at.Ast, n: int, upto: int): str
     mut mine := Vector {} as Vector<int>
     defer mine.Free()
     repeat upto + 1 in i2:
-        argid := args.Get(i2)
-        g.tmpn++
-        tmp := "__o" + g.tmpn
-        mut ty := at.Get(a, argid).type_str
-        if str.Equals(ty, "null"):
-            ty = "void*"
-        end
-        pre = pre + cg_decl_cn(ty, tmp) + " = " + cg_expr_value(g, s, a, argid) + "; "
-        g.arg_ovr.Put(argid, tmp)
-        mine.Push(argid)
+        pre += cg_hold_arg(g, s, a, args.Get(i2), mine)
     end
     body := cg_call_dispatch(g, s, a, n)
-    each m in mine:
-        g.arg_ovr.Remove(m)
-    end
-    ret "({ " + pre + body + "; })"
+    ret cg_release_args(g, pre, mine, body)
 end
 
 func cg_vec_panic_method(m: str): bool:

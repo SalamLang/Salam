@@ -48,79 +48,66 @@ func srv_collect_uses(a &: at.Ast, id: int, out &: Vector<str>, depth: int):
     end
 end
 
-func srv_dyn_hit(a &: at.Ast, pl: Vector<int>, funcs: Vector<int>, start: int): str:
+func srv_dyn_hit(a &: at.Ast, pl: Vector<int>, funcs: Vector<int>, names: Vector<str>): str:
+    mut work := Vector {} as Vector<str>
     mut seen := Vector {} as Vector<int>
-    mut work := Vector {} as Vector<int>
-    seen.Push(start)
-    work.Push(start)
+    each first in names:
+        work.Push(first)
+    end
     mut hit := ""
-    mut w := 0
+    mut w := 1
     until w < work.Len() and str.Len(hit) == 0:
-        cur := work.Get(w)
+        nm := work.Get(w)
         w++
-        mut used := Vector {} as Vector<str>
-        srv_collect_uses(a, cur, used, 0)
-        mut u := 0
-        until u < used.Len() and str.Len(hit) == 0:
-            nm := used.Get(u)
-            u++
-            repeat funcs.Len() in f:
-                if str.Equals(at.Get(a, funcs.Get(f)).name, nm):
-                    hit = nm
-                end
-            end
-            if str.Len(hit) > 0:
-                break
-            end
-            repeat pl.Len() in k:
-                did := pl.Get(k)
-                d := at.Get(a, did)
-                if (d.kind == at.AST_LAYOUT_COMPONENT or d.kind == at.AST_FUNC_DEF) and not d.is_server and
-                    str.Equals(d.name, nm):
-                    mut known := false
-                    each sid in seen:
-                        if sid == did:
-                            known = true
-                        end
-                    end
-                    if not known:
-                        seen.Push(did)
-                        work.Push(did)
-                    end
-                end
+        repeat funcs.Len() in f:
+            if str.Equals(at.Get(a, funcs.Get(f)).name, nm):
+                hit = nm
             end
         end
-        used.Free()
+        if str.Len(hit) > 0:
+            break
+        end
+        repeat pl.Len() in k:
+            did := pl.Get(k)
+            d := at.Get(a, did)
+            if d.kind != at.AST_FUNC_DEF or d.is_server or not str.Equals(d.name, nm):
+                continue
+            end
+            mut known := false
+            each sid in seen:
+                if sid == did:
+                    known = true
+                end
+            end
+            if not known:
+                seen.Push(did)
+                srv_collect_uses(a, did, work, 0)
+            end
+        end
     end
     seen.Free()
     work.Free()
     ret hit
 end
 
-func srv_dyn_check(s &: Sema, a &: at.Ast, pl: Vector<int>, funcs: Vector<int>):
-    each comp in g_srv_dyn:
-        mut start := 0
-        repeat pl.Len() in i:
-            d := at.Get(a, pl.Get(i))
-            if d.kind == at.AST_LAYOUT_COMPONENT and str.Equals(d.name, comp):
-                start = pl.Get(i)
-            end
-        end
-        if start == 0:
+func srv_dyn_check(s &: Sema, a &: at.Ast, program: int, pl: Vector<int>, funcs: Vector<int>):
+    each route in g_srv_dyn:
+        parts := str.Split(route, "\t")
+        if parts.Len() < 2:
             continue
         end
-        hit := srv_dyn_hit(a, pl, funcs, start)
+        hit := srv_dyn_hit(a, pl, funcs, parts)
         if str.Len(hit) > 0:
             serr(
                 s,
                 289,
-                span_of(a, start),
+                span_of(a, program),
                 co.Format2(
                     i18.Tr(
                         "server func '%s' is needed by route '%s', which has path parameters and no prerender list; list its paths with prerender = [...], build with --ssr or set 'server'"
                     ),
                     co.ArgStr(hit),
-                    co.ArgStr(comp)
+                    co.ArgStr(parts.Get(0))
                 )
             )
         end
@@ -368,10 +355,10 @@ func server_reach_finish(s &: Sema, a &: at.Ast, program: int):
             end
         end
     end
-    if g_srv_static == 2:
-        srv_dyn_check(s, a, pl, funcs)
-    end
     s.file = save_file
+    if g_srv_static == 2:
+        srv_dyn_check(s, a, program, pl, funcs)
+    end
     mut pw := at.Get(a, program)
     pw.list = kept
     at.Put(a, program, pw)

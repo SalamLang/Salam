@@ -1,8 +1,9 @@
 # One shape for every Salam app
 
 Status: batch 1 (folders, `[web]`, placement warnings, `salam new`, one
-starter) and batch 2 (`load`, E308, E309, W319) implemented 2026-12-11; the
-later batches are proposed. Builds on `UI_DSL.md`, `ROUTING.md` and
+starter), batch 2 (`load`, E308, E309, W319) and batch 4 (size warnings,
+`[lint]`, portability W320, W327, W328) implemented 2026-12-11; batches 3, 5
+and 6 are proposed. Builds on `UI_DSL.md`, `ROUTING.md` and
 `SERVER.md`; where this file and those disagree, this file wins for project
 layout, render modes and data loading.
 
@@ -260,10 +261,13 @@ do not change them. A limit can be raised in `salam.toml`, not turned off.
   and `spa`; to move it to `ssr`, set `router = "history"` too. `salam check`
   on a hash project notes this once (W328) instead of failing.
 - W327: a server func needs a live server, which a `static` build would not
-  have (section 2).
-- W320: a browser only call (`dom`, `web.browser`, timers) runs while a
-  component is created, outside `on mount`, a handler or a timer; it fails
-  during a server render.
+  have (section 2). `salam check` notes it for an `ssr` project with server
+  funcs and no `[web] server`.
+- W320: a call into `dom`, `web.canvas` or `web.browser` runs while a
+  component renders, outside `on mount`, a handler or a lambda. `dom` and
+  `web.canvas` fail during a server render; `web.browser` gives an empty
+  answer there (`QueryParam` is `""`), so the server and the browser draw
+  different pages.
 
 ## 6. Tools
 

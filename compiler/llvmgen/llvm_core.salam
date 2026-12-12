@@ -8,6 +8,8 @@ include at "../ast.salam"
 include sm "../semantic/semantic.salam"
 include irb "../irb/irb.salam"
 
+const LIBC_PRIVATE_PREFIX := "salam_libc."
+
 struct CrashAbi:
     pub sa: bool = false
     pub sa_flags_at: int = 0
@@ -48,6 +50,53 @@ func pl_widen(v &: Lv, src: str, dst: str): str:
     end
     out_hg(v, "  " + dst + " = sext i32 " + src + " to " + v.usize + "\n")
     ret dst
+end
+
+func add_export_names(a &: at.Ast, prog: int, names &: LvNames):
+    repeat at.ChildCount(a, prog) in i:
+        d := at.Get(a, at.Child(a, prog, i))
+        if d.kind == at.AST_FUNC_DEF and d.is_extern and d.a != 0 and not names_has(names, d.name):
+            names_add(names, str.Clone(d.name))
+        end
+    end
+end
+
+func rename_shadowed_libc_exports(s &: sm.Sema, a &: at.Ast, program: int):
+    mut libc_prog := 0
+    mut others := Vector {} as Vector<int>
+    defer others.Free()
+    others.Push(program)
+    repeat sm.PackageCount(s) in i:
+        pk := sm.PackageAt(s, i)
+        if pk == 0:
+            continue
+        end
+        sy := sm.SymAt(s, pk)
+        if not sm.IsStdSource(sm.PackagePathAt(s, i)):
+            others.Push(sy.decl)
+        else str.Equals(sy.pkgname, "libc"):
+            libc_prog = sy.decl
+        end
+    end
+    if libc_prog == 0:
+        ret
+    end
+    mut mine := LvNames {}
+    each prog in others:
+        add_export_names(a, prog, mine)
+    end
+    repeat at.ChildCount(a, libc_prog) in i:
+        did := at.Child(a, libc_prog, i)
+        d := at.Get(a, did)
+        if d.kind == at.AST_FUNC_DEF and d.is_extern and d.a != 0 and names_has(mine, d.name):
+            at.SetName(a, did, LIBC_PRIVATE_PREFIX + d.name)
+        end
+    end
+end
+
+func extern_symbol(a &: at.Ast, decl: int, name: str): str:
+    own := at.Get(a, decl).name
+    ret str.StartsWith(own, LIBC_PRIVATE_PREFIX) ? own : name
 end
 
 func collect_own_defs(v &: Lv, a &: at.Ast):

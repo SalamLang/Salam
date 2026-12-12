@@ -15,6 +15,7 @@ package cli
 import os
 import io
 import str
+import mem
 
 include dr "../driver/driver.salam"
 include i18 "../i18n.salam"
@@ -173,6 +174,29 @@ func fix_label(kind: int): str:
     ret i18.Tr("shared state")
 end
 
+func fix_target(s: sf.TopSpan, stem: str, entry: bool, moves: Vector<FixMove>): str:
+    if s.kind == at.AST_FUNC_DEF and s.is_server:
+        ret "server/" + stem + ".salam"
+    else s.kind == at.AST_LAYOUT_COMPONENT and (entry or not s.is_pub):
+        path := "components/" + new_snake(s.name) + ".salam"
+        if os.Exists(path) or fix_has_target(moves, path):
+            io.EPrintln(
+                co.Format2(
+                    i18.Tr("salam: kept component '%s' where it is because '%s' already exists"),
+                    co.ArgStr(s.name),
+                    co.ArgStr(path)
+                )
+            )
+            mem.Free(path as void*)
+            ret ""
+        end
+        ret path
+    else s.kind == at.AST_VAR_DECL and s.is_mut and not entry:
+        ret "stores/" + stem + ".salam"
+    end
+    ret ""
+end
+
 func fix_one(rel: str, fa: bool, moves &: Vector<FixMove>, sources &: HashMap<str, str>): bool:
     mut sfile := src.New()
     if not src.Load(rel, sfile):
@@ -208,42 +232,29 @@ func fix_one(rel: str, fa: bool, moves &: Vector<FixMove>, sources &: HashMap<st
     mut moved := 0
     repeat spans.Len() in i:
         s := spans.Get(i)
-        mut target := ""
-        mut add_pub := false
-        if s.kind == at.AST_FUNC_DEF and s.is_server:
-            target = "server/" + stem + ".salam"
-        else s.kind == at.AST_LAYOUT_COMPONENT and (entry or not s.is_pub):
-            target = "components/" + new_snake(s.name) + ".salam"
-            add_pub = not s.is_pub
-            if os.Exists(target) or fix_has_target(moves, target):
-                io.EPrintln(
-                    co.Format2(
-                        i18.Tr("salam: kept component '%s' where it is because '%s' already exists"),
-                        co.ArgStr(s.name),
-                        co.ArgStr(target)
-                    )
-                )
-                target = ""
-            end
-        else s.kind == at.AST_VAR_DECL and s.is_mut and not entry:
-            target = "stores/" + stem + ".salam"
-        end
+        target := fix_target(s, stem, entry, moves)
         if target.Len() == 0:
             continue
         end
+        add_pub := s.kind == at.AST_LAYOUT_COMPONENT and not s.is_pub
         mut body := str.Substr(text, s.start, s.stop - s.start)
         if add_pub:
             off := s.head - s.start
-            body = str.Substr(body, 0, off) + (fa ? "همگانی " : "pub ") + str.Substr(body, off, body.Len() - off)
+            with_pub := str.Substr(body, 0, off) + (fa ? "همگانی " : "pub ") + str.Substr(body, off, body.Len() - off)
+            mem.Free(body as void*)
+            body = with_pub
         end
-        mut needs := ""
+        mut nb := str.NewBuilder()
         repeat spans.Len() in j:
             imp := spans.Get(j)
             if imp.kind == at.AST_IMPORT and imp.lead and fix_uses(body, fix_alias(imp)):
-                needs += fix_import_line(text, imp, rel) + "\n"
+                str.BufAppend(nb, fix_import_line(text, imp, rel))
+                str.BufAppend(nb, "\n")
                 used.Set(j, 1)
             end
         end
+        needs := str.BufStr(nb)
+        str.BufFree(nb)
         moves.Push(FixMove {target = target, body = body, kind = s.kind, name = s.name, origin = rel, needs = needs})
         drop.Set(i, 1)
         moved++
@@ -321,7 +332,8 @@ func fix_write_target(target: str, moves: Vector<FixMove>, fa: bool): bool:
     end
     mut lines := Vector {} as Vector<str>
     defer lines.Free()
-    mut bodies := ""
+    mut bb := str.NewBuilder()
+    defer str.BufFree(bb)
     each m in moves:
         if not str.Equals(m.target, target):
             continue
@@ -340,8 +352,11 @@ func fix_write_target(target: str, moves: Vector<FixMove>, fa: bool): bool:
                 lines.Push(l)
             end
         end
-        bodies += "\n" + m.body + "\n"
+        str.BufAppend(bb, "\n")
+        str.BufAppend(bb, m.body)
+        str.BufAppend(bb, "\n")
     end
+    bodies := str.BufStr(bb)
     mut out := ""
     if existing.Len() > 0:
         out = str.TrimRight(fix_insert_imports(existing, lines)) + "\n" + bodies

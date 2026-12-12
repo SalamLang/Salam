@@ -789,6 +789,22 @@ for t in aarch64-linux-gnu riscv64-linux-gnu; do
     static_check app_$t
 done
 
+echo "== the llvm backend keeps atomics inline for the salam libc"
+real=$(command -v clang-22 || command -v clang)
+mkdir cc
+cat >cc/clang-22 <<EOS
+#!/bin/sh
+case "\$*" in *--target=aarch64*) set -- -moutline-atomics "\$@" ;; esac
+exec "$real" "\$@"
+EOS
+chmod +x cc/clang-22
+if PATH="$work/cc:$PATH" "$salam" build app.salam --backend=llvm --libc=salam --target=aarch64-linux-gnu \
+    -o app_llvm_a64 --force --no-color >llvm.log 2>&1; then
+    static_check app_llvm_a64
+else
+    grep -m5 -E "ERROR|undefined" llvm.log
+fi
+
 echo "== --libc=salam refuses system libraries"
 cat >lib.salam <<'EOS'
 link dynamic "z"

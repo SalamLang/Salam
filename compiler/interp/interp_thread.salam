@@ -5,6 +5,10 @@ import str
 import sync
 import thread
 
+if not SALAM_OS_WASM:
+    import os.mmap
+end
+
 include at "../ast.salam"
 include i18 "../i18n.salam"
 include lg "../logger.salam"
@@ -335,6 +339,24 @@ else:
         end
     end
 
+    func thread_arg(ip &: Interp, a &: at.Ast, fnnode: int, v: Value): Value:
+        if at.ChildCount(a, fnnode) == 0:
+            ret v
+        end
+        if v.kind != VAL_INT and (v.kind != VAL_PTR or v.pe == PTR_STRUCT):
+            ret v
+        end
+        p := at.At(a, at.Child(a, fnnode, 0))
+        if p.ty == 0:
+            ret v
+        end
+        ts := at.At(a, p.ty).type_str
+        if not str.EndsWith(ts, "*") or str.Equals(ts, "void*"):
+            ret v
+        end
+        ret interp_ptr_value(ip, to_int(v), ts)
+    end
+
     func interp_thread_main(arg: void*):
         tid := (arg as i64) as int
         _l := sync.Lock(g_gil)
@@ -350,11 +372,11 @@ else:
         g_vm.tb_call.Clear()
         g_vm.tb_file.Clear()
         fv := g_task_fn.Get(tid)
+        cl := g_vm.closures.Get(fv.id)
         mut targs := Vector {} as Vector<Value>
         if g_task_has_arg.Get(tid):
-            targs.Push(g_task_arg.Get(tid))
+            targs.Push(thread_arg(g_vm, g_ast, cl.fn, g_task_arg.Get(tid)))
         end
-        cl := g_vm.closures.Get(fv.id)
         _r := call_func(g_vm, g_ast, cl.fn, cl.env, false, val_null(), targs)
         targs.Free()
         g_task_arg.Set(tid, val_null())
@@ -377,6 +399,19 @@ else:
         ret h
     end
 
+    func thread_room(stack: int): bool:
+        if not mmap.Supported():
+            ret true
+        end
+        size := stack + INTERP_THREAD_ROOM
+        probe := mmap.Alloc(size, mmap.PROT_NONE)
+        if probe == null:
+            ret false
+        end
+        _freed := mmap.Free(probe, size)
+        ret true
+    end
+
     func interp_start(ip &: Interp, a &: at.Ast, call: int, args: Vector<Value>): Value:
         fv := args.Get(0)
         if fv.kind != VAL_FUNC:
@@ -393,10 +428,13 @@ else:
         g_task_has_arg.Push(args.Len() > 1)
         g_task_arg.Push(args.Len() > 1 ? args.Get(1) : val_null())
         g_task_depth.Push(INTERP_THREAD_STACK / INTERP_STACK_PER_FRAME)
-        mut h := thread.SpawnStack(
-            (&interp_thread_main) as i64, (tid as i64) as void*, INTERP_THREAD_STACK as u64
-        ).handle
-        if h == (0 as i64):
+        mut h := 0 as i64
+        if thread_room(INTERP_THREAD_STACK):
+            h = thread.SpawnStack(
+                (&interp_thread_main) as i64, (tid as i64) as void*, INTERP_THREAD_STACK as u64
+            ).handle
+        end
+        if h == (0 as i64) and thread_room(INTERP_THREAD_SMALL_STACK):
             g_task_depth.Set(tid, INTERP_THREAD_SMALL_STACK / INTERP_STACK_PER_FRAME)
             h = thread.SpawnStack(
                 (&interp_thread_main) as i64, (tid as i64) as void*, INTERP_THREAD_SMALL_STACK as u64

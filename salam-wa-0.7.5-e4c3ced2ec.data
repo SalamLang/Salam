@@ -52878,6 +52878,9 @@ repeat_ = again
 }
 t.arg = ap as void*
 t.handle = spawn(timer_run, ap)
+if t.handle == 0:
+t.c.Close()
+end
 ret t
 end
 @en "New"
@@ -70311,6 +70314,9 @@ const S_PENDING := 14
 const S_FAILED := 15
 const S_FAILS := 16
 const S_COUNT := 17
+const LAUNCH_STARTED := 0
+const LAUNCH_SKIPPED := 1
+const LAUNCH_REFUSED := 2
 mut _jobs := Vector {} as Vector<_Job>
 mut _zone_name := "UTC"
 mut _zone_fallback := 0
@@ -70381,20 +70387,24 @@ func _get(id: int, slot: int): i64: ret atomic_load(_slot(_cell(id), slot)) end
 func _put(id: int, slot: int, v: i64): atomic_store(_slot(_cell(id), slot), v) end
 if SALAM_OS_WINDOWS:
 export:
-func salam_cron_spawn(fn: i64, arg: i64):
+func salam_cron_spawn(fn: i64, arg: i64): bool:
 h := _beginthreadex(null, 0 as u32, fn as void *, arg as void *, 0 as u32, null)
-if h != (0 as u64): CloseHandle(h as void *) end
+if h == (0 as u64): ret false end
+CloseHandle(h as void *)
+ret true
 end
 end
 else:
 export:
-func salam_cron_spawn(fn: i64, arg: i64):
+func salam_cron_spawn(fn: i64, arg: i64): bool:
 t := mem.Allocate(8 as u64)
-if pthread_create(t, null, fn as void *, arg as void *) == 0:
+started := pthread_create(t, null, fn as void *, arg as void *) == 0
+if started:
 tp := t as i64 *
 pthread_detach(tp[0] as u64)
 end
 mem.Free(t)
+ret started
 end
 end
 end
@@ -70522,19 +70532,25 @@ hi := _get(i, S_MAX)
 if hi <= lo: ret lo end
 ret rand.IntRange(lo, hi)
 end
-func _launch(i: int): bool:
+func _launch(i: int): int:
 cap := atomic_load(_gcell)
-if cap > (0 as i64) and atomic_load(_slot(_gcell as i64, 1)) >= cap: ret false end
+if cap > (0 as i64) and atomic_load(_slot(_gcell as i64, 1)) >= cap: ret LAUNCH_SKIPPED end
 if atomic_swap(_slot(_cell(i), S_BUSY), 1 as i64) != (0 as i64):
 if _get(i, S_QUEUE) != (0 as i64): _put(i, S_PENDING, 1 as i64) end
-ret false
+ret LAUNCH_SKIPPED
 end
 atomic_add(_slot(_gcell as i64, 1), 1 as i64)
 _put(i, S_RUNS, _get(i, S_RUNS) + (1 as i64))
 lim := _get(i, S_LIMIT)
-if lim > (0 as i64) and _get(i, S_RUNS) >= lim: _put(i, S_REMOVED, 1 as i64) end
-salam_cron_spawn(_cron_entry, i as i64)
-ret true
+last := lim > (0 as i64) and _get(i, S_RUNS) >= lim
+removed := _get(i, S_REMOVED)
+if last: _put(i, S_REMOVED, 1 as i64) end
+if salam_cron_spawn(_cron_entry, i as i64): ret LAUNCH_STARTED end
+if last: _put(i, S_REMOVED, removed) end
+_put(i, S_RUNS, _get(i, S_RUNS) - (1 as i64))
+atomic_add(_slot(_gcell as i64, 1), 0 as i64 - (1 as i64))
+_put(i, S_BUSY, 0 as i64)
+ret LAUNCH_REFUSED
 end
 func _cron_loop(arg: i64):
 Run()
@@ -70615,37 +70631,46 @@ if _get(i, S_SLOT) == slot + (1 as i64): ret false end
 end
 ret true
 end
-func _advance(i: int, now: i64):
+func _advance(i: int, now: i64): i64:
 j := _job(i)
 if j.kind == JOB_CRON:
 slot := now / (60 as i64)
 if j.expr.with_seconds: _put(i, S_SLOT, now + (1 as i64)) else:
 _put(i, S_SLOT, slot + (1 as i64))
 end
-ret
+ret _get(i, S_NEXT)
 end
 if j.kind == JOB_ONCE:
 _put(i, S_NEXT, 0 as i64)
 _put(i, S_REMOVED, 1 as i64)
-ret
+ret 0
 end
 if _get(i, S_AFTER_DONE) != (0 as i64):
 _put(i, S_NEXT, 0 as i64)
-ret
+ret 0
 end
 mut step := _get(i, S_INTERVAL)
 if j.kind == JOB_BETWEEN: step = _pick(i) end
 mut nx := _get(i, S_NEXT) + step
 if nx <= now: nx = now + step end
 _put(i, S_NEXT, nx)
+ret nx
 end
 func _fire_due(now: i64, dedupe: bool): int:
 mut started := 0
 n := _n()
 repeat n in i:
 if _due(i, now, dedupe):
-_advance(i, now)
-if _launch(i): started++ end
+next := _get(i, S_NEXT)
+slot := _get(i, S_SLOT)
+advanced := _advance(i, now)
+got := _launch(i)
+if got == LAUNCH_STARTED: started++ end
+if got == LAUNCH_REFUSED:
+_kept := atomic_cas(_slot(_cell(i), S_NEXT), advanced, next)
+_put(i, S_SLOT, slot)
+if _job(i).kind == JOB_ONCE: _put(i, S_REMOVED, 0 as i64) end
+end
 end
 end
 ret started
@@ -70951,7 +70976,7 @@ end
 @fa "اجرای فوری"
 pub func RunNow(id: int): bool:
 if id < 0 or id >= _n(): ret false end
-ret _launch(id)
+ret _launch(id) == LAUNCH_STARTED
 end
 @en "Run"
 @fa "اجرا"
@@ -70967,11 +70992,11 @@ end
 end
 @en "RunBackground"
 @fa "اجرا در پس‌زمینه"
-pub func RunBackground():
+pub func RunBackground(): bool:
 if _stop == null:
 _stop = mem.AllocateZeroed(8 as u64) as i64*
 end
-salam_cron_spawn(_cron_loop, 0 as i64)
+ret salam_cron_spawn(_cron_loop, 0 as i64)
 end
 @en "Stop"
 @fa "توقف"
@@ -383299,9 +383324,15 @@ _async_pending = 0
 _async_users = 0
 _async_on = true
 _async_handle = spawn(_async_worker)
+started := _async_handle != 0
+if not started:
+_async_on = false
+_async_q.Close()
+_async_q.Free()
+end
 sync.Unlock(_async_mu)
 sync.Unlock(_async_life_mu)
-ret true
+ret started
 end
 func _stop_async():
 sync.Lock(_async_life_mu)
@@ -397837,6 +397868,7 @@ mut _srv_hcl := Vector {} as Vector<str>
 mut _srv_hxp := Vector {} as Vector<str>
 mut _worker := false
 mut _srv_count := 0
+mut _srv_free := Vector {} as Vector<int>
 mut _srv_mu := sync.NewMutex()
 struct _KV:
 pub k: str = ""
@@ -397912,12 +397944,15 @@ end
 func _srv_claim(r: router.Router, hide: bool, log: bool): int:
 sync.Lock(_srv_mu)
 _srv_init()
-if _srv_count >= _SRV_MAX:
+mut slot := _srv_count
+if _srv_free.Len() > 0:
+slot = _srv_free.Pop()
+else _srv_count >= _SRV_MAX:
 sync.Unlock(_srv_mu)
 ret -1
-end
-slot := _srv_count
+else:
 _srv_count++
+end
 _srv_routers.Set(slot, r)
 _srv_hide.Set(slot, hide)
 _srv_log.Set(slot, log)
@@ -397928,6 +397963,11 @@ _srv_hcl.Set(slot, "\r\nConnection: close\r\nServer: ".Concat(shdr))
 _srv_hxp.Set(slot, "\r\nX-Powered-By: ".Concat(shdr).Concat("\r\n"))
 sync.Unlock(_srv_mu)
 ret slot
+end
+func _srv_unclaim(slot: int):
+sync.Lock(_srv_mu)
+_srv_free.Push(slot)
+sync.Unlock(_srv_mu)
 end
 func _srv_pack(slot: int, fd: i64): i64:
 if size(void*) == 4:
@@ -399488,6 +399528,7 @@ mut _ev_free := 0 as i64
 mut _ev_ftop := 0
 mut _ev_hi := 0
 mut _ev_epfd := -1
+mut _ev_serving := false
 mut _ev_workers := 0 as i64
 mut _ev_busy := 0 as i64
 if SALAM_OS_LINUX:
@@ -399686,7 +399727,9 @@ b := atomic_add(busy, 1 as i64)
 w := atomic_load(workers)
 if b >= w and w < (_EV_MAX_WORKERS as i64):
 if atomic_cas(workers, w, w + (1 as i64)):
-salam_spawn_fn_i64(_ev_worker, 0 as i64)
+if not salam_spawn_fn_i64(_ev_worker, 0 as i64):
+_w := atomic_add(workers, -(1 as i64))
+end
 end
 end
 _ev_serve(cid, scratch, ctl)
@@ -399721,26 +399764,34 @@ end
 end
 end
 end
+func _ev_spawn_threads(): bool:
+if not salam_spawn_fn_i64(_ev_sweeper, 0 as i64): ret false end
+n := _ev_cpus()
+workers := _evp(_ev_workers, 0)
+atomic_store(workers, n as i64)
+mut started := 0
+repeat n:
+if salam_spawn_fn_i64(_ev_worker, 0 as i64):
+started++
+else:
+_w := atomic_add(workers, -(1 as i64))
+end
+end
+ret started > 0
+end
 func _ev_start(): bool:
 if not _ev_supported(): ret false end
 if os.Env("SALAM_HTTP_EVENTS") == "0": ret false end
 _ev_init()
 sync.Lock(_ev_mu)
-mut fresh := false
 if _ev_epfd < 0:
 _ev_epfd = _ep_create()
-fresh = _ev_epfd >= 0
+if _ev_epfd >= 0:
+_ev_serving = _ev_spawn_threads()
 end
-ok := _ev_epfd >= 0
+end
+ok := _ev_serving
 sync.Unlock(_ev_mu)
-if fresh:
-n := _ev_cpus()
-atomic_store(_evp(_ev_workers, 0), n as i64)
-repeat n:
-salam_spawn_fn_i64(_ev_worker, 0 as i64)
-end
-salam_spawn_fn_i64(_ev_sweeper, 0 as i64)
-end
 ret ok
 end
 func _ev_adopt(slot: int, fd: i64, ctl: void *): bool:
@@ -402240,6 +402291,8 @@ extern:
 func fork(): int
 func getppid(): int
 func getpid(): int
+func kill(pid: int, sig: int): int
+func waitpid(pid: int, status: void *, options: int): int
 func sleep(seconds: u32): u32
 func _exit(code: int)
 end
@@ -402256,19 +402309,22 @@ end
 end
 if SALAM_OS_WINDOWS:
 export:
-func salam_spawn_fn_i64(fn: i64, arg: i64):
-_h := _beginthread(fn as void *, 0 as u32, arg as void *)
+func salam_spawn_fn_i64(fn: i64, arg: i64): bool:
+h := _beginthread(fn as void *, 0 as u32, arg as void *)
+ret h != (0 as usize) and h != (-(1 as usize))
 end
 end
 else:
 export:
-func salam_spawn_fn_i64(fn: i64, arg: i64):
+func salam_spawn_fn_i64(fn: i64, arg: i64): bool:
 t := mem.Allocate(8 as u64)
-if pthread_create(t, null, fn as void *, arg as void *) == 0:
+started := pthread_create(t, null, fn as void *, arg as void *) == 0
+if started:
 tp := t as i64 *
 pthread_detach(tp[0] as u64)
 end
 mem.Free(t)
+ret started
 end
 end
 end
@@ -402289,10 +402345,20 @@ until 1 == 1:
 cfd := _net_accept(lfd)
 if cfd >= 0:
 if not (events and _ev_adopt(slot, cfd, ctl)):
-salam_spawn_fn_i64(_web_conn_handler, _srv_pack(slot, cfd))
+if not salam_spawn_fn_i64(_web_conn_handler, _srv_pack(slot, cfd)):
+_net_close(cfd)
 end
 end
 end
+end
+end
+func _serve_background(slot: int, lfd: i64): bool:
+if salam_spawn_fn_i64(_accept_loop, _srv_pack(slot, lfd)):
+ret true
+end
+rawsock.Close(rawsock.FromFd(lfd))
+_srv_unclaim(slot)
+ret false
 end
 if not SALAM_OS_WINDOWS and not SALAM_OS_WASM:
 func _worker_watch(parent: i64):
@@ -402303,7 +402369,7 @@ _exit(0)
 end
 end
 end
-func _fork_workers(count: int): bool:
+func _fork_workers(count: int, kids &: Vector<int>): bool:
 parent := getpid() as i64
 mut i := 1
 until i < count:
@@ -402313,16 +402379,31 @@ ret false
 end
 if pid == 0:
 _worker = true
-salam_spawn_fn_i64(_worker_watch, parent)
+if not salam_spawn_fn_i64(_worker_watch, parent):
+_exit(1)
+end
 ret true
 end
+kids.Push(pid)
 i++
 end
 ret true
 end
+func _abandon_workers(kids: Vector<int>):
+if _worker:
+_exit(1)
+end
+each pid in kids:
+kill(pid, 9)
+waitpid(pid, null, 0)
+end
+end
 else:
-func _fork_workers(count: int): bool:
-ret count <= 1
+func _fork_workers(count: int, kids &: Vector<int>): bool:
+ret count + kids.Len() <= 1
+end
+func _abandon_workers(kids: Vector<int>):
+if kids.Len() > 0: ret end
 end
 end
 @en "NewServer"
@@ -402384,8 +402465,7 @@ if slot < 0:
 rawsock.Close(rawsock.FromFd(lfd))
 ret false
 end
-salam_spawn_fn_i64(_accept_loop, _srv_pack(slot, lfd))
-ret true
+ret _serve_background(slot, lfd)
 end
 end
 @en "RunBackgroundPort"
@@ -402405,7 +402485,9 @@ rawsock.Close(rawsock.FromFd(lfd))
 ret 0
 end
 port := rawsock.LocalPort(rawsock.FromFd(lfd))
-salam_spawn_fn_i64(_accept_loop, _srv_pack(slot, lfd))
+if not _serve_background(slot, lfd):
+ret 0
+end
 ret port
 end
 end
@@ -402430,10 +402512,15 @@ rawsock.Close(rawsock.FromFd(lfd))
 ret 0
 end
 port := rawsock.LocalPort(rawsock.FromFd(lfd))
-if not _fork_workers(workers):
+mut kids := Vector {} as Vector<int>
+defer kids.Free()
+if not _fork_workers(workers, kids):
 io.EPrintln("salam server: cannot start worker processes, running with fewer")
 end
-salam_spawn_fn_i64(_accept_loop, _srv_pack(slot, lfd))
+if not _serve_background(slot, lfd):
+_abandon_workers(kids)
+ret 0
+end
 ret port
 end
 end
@@ -411426,7 +411513,13 @@ sv.port = tcp.Port(ls)
 sv.host = _bind_host(cfg)
 sv.listener = ls
 sv.stop_cell = stop
-socks.Go(_accept_thread, jb as void*)
+if not socks.Go(_accept_thread, jb as void*):
+tcp.CloseServer(ls)
+tunnel.FreeConnLimits(jb[0].limits)
+mem.Free(stop as void*)
+mem.Free(jb as void*)
+ret Server {}
+end
 ret sv
 end
 @en "Stop"
@@ -421245,6 +421338,12 @@ job := mem.AllocateZeroed(size(_PipeJob) as u64) as _PipeJob*
 job.st = st
 job.tgt = tgt
 th := spawn(_pipe_down, job)
+if th == 0:
+mem.Free(job as void*)
+tcp.Close(tgt)
+Close(c)
+ret
+end
 buf := mem.Allocate(RELAY_BUF as u64)
 mut go := true
 mut hard := false
@@ -421283,7 +421382,11 @@ until atomic_load(ss.stop) == 0 as i64:
 raw := tcp.Accept(ss.ls)
 if tcp.ConnOk(raw) and atomic_load(ss.stop) == 0 as i64:
 jobs.Send(raw.fd)
-pool.Submit(ss.workers, task)
+if not pool.Submit(ss.workers, task):
+mut got := true
+fd := jobs.Recv(got)
+if got: tcp.Close(tcp.Conn { fd = fd }) end
+end
 else tcp.ConnOk(raw):
 tcp.Close(raw)
 end
@@ -427277,6 +427380,12 @@ pa := block as _Pump*
 pa[0] = _Pump { src = a, dst = b }
 cell_a := ((block as i64) + sz) as i64*
 t := spawn(_pump_thread, block)
+if t == 0:
+mem.Free(block)
+a.Close()
+b.Close()
+ret RelayStats {}
+end
 block2 := mem.AllocateZeroed((sz + 8 as i64) as u64)
 pb := block2 as _Pump*
 pb[0] = _Pump { src = b, dst = a }
@@ -427743,7 +427852,14 @@ mem.Free(jb as void*)
 s.Close()
 ret
 end
-Go(_udp_thread, jb as void*)
+if not Go(_udp_thread, jb as void*):
+udp.Close(us)
+if os.fd != us.fd: udp.Close(os) end
+mem.Free(stop as void*)
+mem.Free(jb as void*)
+s.Close()
+ret
+end
 s.SetDeadline(0)
 buf := mem.Allocate(64 as u64)
 until s.ReadBytes(buf, 64) > 0:
@@ -428041,7 +428157,13 @@ sv.port = tcp.Port(ls)
 sv.host = _bind_host(cfg)
 sv.listener = ls
 sv.stop_cell = stop
-Go(_accept_thread, jb as void*)
+if not Go(_accept_thread, jb as void*):
+tcp.CloseServer(ls)
+tunnel.FreeConnLimits(jb[0].limits)
+mem.Free(stop as void*)
+mem.Free(jb as void*)
+ret Server {}
+end
 ret sv
 end
 @en "Stop"
@@ -434091,6 +434213,12 @@ stop = stop,
 stats = stats
 }
 t := spawn(_udp_reply_pump, us)
+if t == 0:
+udp.Close(sock)
+mem.Free(stop as void*)
+mem.Free(us as void*)
+ret
+end
 mut pkt := UDPPacket {}
 mut payload := compress.NewByteBuf()
 until ReadUDPPacket(lp[0], pkt, payload):
@@ -434282,7 +434410,14 @@ limits = tunnel.NewConnLimits(
 cfg.max_connections, cfg.max_per_source, cfg.handshake_deadline_ms
 )
 }
-_t := spawn(_accept_loop, st)
+if spawn(_accept_loop, st) == 0:
+rawsock.Close(rawsock.FromFd(lfd))
+tunnel.FreeConnLimits(st[0].limits)
+mem.Free(stop as void*)
+mem.Free(counters as void*)
+mem.Free(st as void*)
+ret srv
+end
 srv.ok = true
 srv.port = lport
 srv.host = host
@@ -437787,10 +437922,31 @@ c_udp_in = atomic.NewI64(0 as i64)
 }
 _cur = sp as void*
 _cur_gw = gw
-_t1 := spawn(_packet_loop, sp)
-_t2 := spawn(_accept_loop, sp)
+mut udp_up := true
 if opts.relay_udp:
-_t3 := spawn(_udp_loop, sp)
+udp_up = spawn(_udp_loop, sp) != 0
+end
+mut accept_up := false
+if udp_up:
+accept_up = spawn(_accept_loop, sp) != 0
+end
+mut packet_up := false
+if accept_up:
+packet_up = spawn(_packet_loop, sp) != 0
+end
+if not packet_up:
+atomic.Set(sp[0].loop_done, true)
+if not accept_up:
+atomic.Set(sp[0].accept_done, true)
+end
+if not udp_up:
+atomic.Set(sp[0].udp_done, true)
+end
+Stop(Session { ok = true })
+if atomic.Get(sp[0].accept_done):
+pool.Stop(sp[0].workers)
+end
+ret _fail("cannot start the tun session threads")
 end
 _last_error = ""
 ret Session {
@@ -438302,8 +438458,24 @@ if not SourceEnter(sources, host, limit):
 p.Abort()
 continue
 end
-pool.Submit(srv.workers, (): _accept_conn(p, proto, h, hs, sources, host) end)
+if not pool.Submit(srv.workers, (): _accept_conn(p, proto, h, hs, sources, host) end):
+SourceLeave(sources, host)
+p.Abort()
 end
+end
+end
+func _free_sources(t: SourceTable):
+if t.core == null:
+ret
+end
+c := t.core as _SourceCore*
+repeat c[0].keys.Len() in i:
+mem.Free(c[0].keys.Get(i) as void*)
+end
+c[0].keys.Free()
+c[0].counts.Free()
+sync.Destroy(c[0].mu)
+mem.Free(t.core)
 end
 func _source_find(c: _SourceCore*, host: str): int:
 repeat c[0].keys.Len() in i:
@@ -439543,15 +439715,18 @@ if total_ms <= 0 or fd < 0: ret 0 end
 sync.Lock(_wd_mu)
 id := _wd_next
 _wd_next++
+if not _wd_started:
+_wd_started = spawn(_wd_reaper) != 0
+end
+if _wd_started:
 _wd_fds.Push(fd)
 _wd_at.Push(sync.NowMs() + (total_ms as i64))
 _wd_ids.Push(id)
-start := not _wd_started
-_wd_started = true
-sync.Unlock(_wd_mu)
-if start:
-_t := spawn(_wd_reaper)
+else:
+rawsock.Shutdown(rawsock.FromFd(fd))
+_wd_expired++
 end
+sync.Unlock(_wd_mu)
 ret id
 end
 @en "WatchDone"
@@ -440720,7 +440895,10 @@ if not SourceEnter(table, host, this.per_source):
 tcp.Close(c)
 continue
 end
-pool.Submit(this.workers, (): _serve_conn(c, proto, h, hs, table, host) end)
+if not pool.Submit(this.workers, (): _serve_conn(c, proto, h, hs, table, host) end):
+SourceLeave(table, host)
+tcp.Close(c)
+end
 end
 end
 @en "Stop"
@@ -440830,11 +441008,16 @@ ret ListenTcpAt("::", port)
 end
 @en "ServeBackground"
 @fa "سرویس‌دهی پس‌زمینه"
-pub func ServeBackground(inb: TcpInbound, proto: dyn InboundProtocol, h: dyn Handler):
+pub func ServeBackground(inb: TcpInbound, proto: dyn InboundProtocol, h: dyn Handler): bool:
 atomic.Set(inb.running, true)
 jp := mem.AllocateZeroed(size(_ServeJob) as u64) as _ServeJob*
 jp[0] = _ServeJob { inbound = inb, proto = proto, handler = h }
-_t := spawn(_serve_thread, jp)
+if spawn(_serve_thread, jp) == 0:
+atomic.Set(inb.running, false)
+mem.Free(jp as void*)
+ret false
+end
+ret true
 end
 @en "ServeForever"
 @fa "سرویس‌دهی پیوسته"
@@ -440915,6 +441098,13 @@ max_per_source = max_per_source,
 deadline_ms = deadline_ms,
 sources = NewSourceTable()
 }
+end
+@en "FreeConnLimits"
+@fa "آزادسازی سقف‌های اتصال"
+pub func FreeConnLimits(l: ConnLimits):
+if l.active == null: ret end
+mem.Free(l.active as void*)
+_free_sources(l.sources)
 end
 @en "LimitsEnter"
 @fa "ورود به سقف‌ها"
@@ -443792,6 +443982,7 @@ pub closed: atomic.Flag = atomic.Flag {}
 pub writer_done: atomic.Flag = atomic.Flag {}
 pub up: atomic.Flag = atomic.Flag {}
 pub greeted: bool = false
+pub writing: bool = false
 pub retry_at: i64 = 0 as i64
 pub dropped: atomic.I64 = atomic.I64 {}
 end
@@ -443850,6 +444041,10 @@ if this.core == null:
 ret 0
 end
 c := this.core as _Core*
+if not _start_writer(c):
+sync.SleepMs(timeout_ms)
+ret 0
+end
 if c[0].rfd < (0 as i64):
 _launch(c)
 if c[0].rfd < (0 as i64):
@@ -443927,7 +444122,7 @@ sync.Broadcast(c[0].cv)
 sync.Unlock(c[0].mu)
 _hang_up(c)
 mut waited := 0
-until not atomic.Get(c[0].writer_done) and waited < 2000:
+until c[0].writing and not atomic.Get(c[0].writer_done) and waited < 2000:
 sync.SleepMs(10)
 waited += 10
 end
@@ -444038,6 +444233,12 @@ mem.Free(c[0].queue[i] as void*)
 end
 c[0].queue.Clear()
 c[0].sizes.Clear()
+end
+func _start_writer(c: _Core*): bool:
+if not c[0].writing:
+c[0].writing = spawn(_writer, c) != 0
+end
+ret c[0].writing
 end
 func _writer(c: _Core*):
 until not atomic.Get(c[0].closed):
@@ -444327,7 +444528,7 @@ own.stdout_mode = 1
 own.stderr_mode = 2
 c[0].cmd = own
 c[0].spawns = true
-_t := spawn(_writer, c)
+_ready := _start_writer(c)
 ret Client { core = c as void* }
 end
 @en "NewPipeClient"
@@ -444336,7 +444537,7 @@ pub func NewPipeClient(read_fd: i64, write_fd: i64): Client:
 c := _new_core()
 c[0].rfd = read_fd
 c[0].wfd = write_fd
-_t := spawn(_writer, c)
+_ready := _start_writer(c)
 ret Client { core = c as void* }
 end
 @en "NewSocketClient"
@@ -444346,7 +444547,7 @@ c := _new_core()
 c[0].dials = true
 c[0].connect = connect
 c[0].token = token
-_t := spawn(_writer, c)
+_ready := _start_writer(c)
 ret Client { core = c as void* }
 end
 @en "Listen"
@@ -467658,6 +467859,48 @@ end
 sync.Signal(s.nonempty)
 ret true
 end
+func has_worker(sp: State*): bool:
+s := sp[0]
+c := s.c
+if c[C_LIVE] > 0:
+ret true
+end
+h := spawn(pool_worker, sp)
+if h == 0:
+ret false
+end
+s.handles[0] = h
+c[C_LIVE] = 1
+ret true
+end
+func offer(p: Pool, task: func (), stranded &: bool): bool:
+sp := p.state as State*
+s := sp[0]
+c := s.c
+sync.Lock(s.mu)
+until c[C_COUNT] >= c[C_CAP] and c[C_STOP] == 0:
+sync.WaitCond(s.nonfull, s.mu)
+end
+if c[C_STOP] != 0:
+sync.Unlock(s.mu)
+ret false
+end
+if not has_worker(sp):
+stranded = true
+sync.Unlock(s.mu)
+ret false
+end
+enqueue(sp, task)
+sync.Unlock(s.mu)
+ret true
+end
+func submit_or_inline(p: Pool, task: func ()):
+mut stranded := false
+_queued := offer(p, task, stranded)
+if stranded:
+task()
+end
+end
 func default_pool(): Pool:
 until atomic_load(g_ready) != 2:
 if atomic_cas(g_ready, 0 as i64, 1 as i64):
@@ -467769,8 +468012,13 @@ mu = sync.NewMutex()
 mut ts := Vector {} as Vector<thread.Thread>
 mut k := 0 as i64
 until k < w:
-ts = thread.Collect(ts, spawn(range_worker, rp))
+h := spawn(range_worker, rp)
+if h == 0: break end
+ts = thread.Collect(ts, h)
 k++
+end
+if k == 0:
+range_worker(rp)
 end
 thread.JoinAll(ts)
 ts.Free()
@@ -467830,20 +468078,8 @@ end
 @en "Submit"
 @fa "ارسال"
 pub func Submit(p: Pool, task: func ()): bool:
-sp := p.state as State*
-s := sp[0]
-c := s.c
-sync.Lock(s.mu)
-until c[C_COUNT] >= c[C_CAP] and c[C_STOP] == 0:
-sync.WaitCond(s.nonfull, s.mu)
-end
-if c[C_STOP] != 0:
-sync.Unlock(s.mu)
-ret false
-end
-enqueue(sp, task)
-sync.Unlock(s.mu)
-ret true
+mut _stranded := false
+ret offer(p, task, _stranded)
 end
 @en "TrySubmit"
 @fa "تلاش برای ارسال"
@@ -467852,7 +468088,7 @@ sp := p.state as State*
 s := sp[0]
 c := s.c
 sync.Lock(s.mu)
-if c[C_STOP] != 0 or c[C_COUNT] >= c[C_CAP]:
+if c[C_STOP] != 0 or c[C_COUNT] >= c[C_CAP] or not has_worker(sp):
 sync.Unlock(s.mu)
 ret false
 end
@@ -467936,7 +468172,7 @@ end
 @en "Go"
 @fa "برو"
 pub func Go(task: func ()):
-Submit(default_pool(), task)
+submit_or_inline(default_pool(), task)
 end
 @en "GoWait"
 @fa "انتظار برو"
@@ -467989,14 +468225,14 @@ end
 @fa "ناهمزمان"
 pub func Async(p: Pool, task_fn: func () i64): Future:
 f := future_new()
-Submit(p, (): future_run(f, task_fn) end)
+submit_or_inline(p, (): future_run(f, task_fn) end)
 ret f
 end
 @en "AsyncStr"
 @fa "ناهمزمان متن"
 pub func AsyncStr(p: Pool, task_fn: func () str): Future:
 f := future_new()
-Submit(p, (): future_run_str(f, task_fn) end)
+submit_or_inline(p, (): future_run_str(f, task_fn) end)
 ret f
 end
 @en "Await"
@@ -468015,7 +468251,7 @@ end
 @fa "ناهمزمان با خطا"
 pub func AsyncErr(p: Pool, task_fn: func () i64 throw): Future:
 f := future_new()
-Submit(p, (): future_run_err(f, task_fn) end)
+submit_or_inline(p, (): future_run_err(f, task_fn) end)
 ret f
 end
 @en "AwaitErr"
@@ -468049,7 +468285,7 @@ t.value = mem.AllocateZeroed(size(T) as u64) as T*
 t.done = mem.AllocateZeroed(8 as u64) as i64*
 t.mu = sync.NewMutex()
 t.cv = sync.NewCondVar()
-Submit(p, (): task_run(t, task_fn) end)
+submit_or_inline(p, (): task_run(t, task_fn) end)
 ret t
 end
 @en "AwaitTask"
@@ -481701,7 +481937,12 @@ continue
 end
 _taken := atomic_add(sh.active, 1 as i64)
 _queued := jobs.Send(conn.fd)
-_submitted := pool.Submit(workers, task)
+if not pool.Submit(workers, task):
+mut got := true
+fd := jobs.Recv(got)
+if got: tcp.Close(tcp.Conn { fd = fd }) end
+_left := atomic_add(sh.active, -(1 as i64))
+end
 end
 pool.Stop(workers)
 jobs.Close()

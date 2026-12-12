@@ -20,6 +20,15 @@ struct BigFnInfo:
     pub byval: Vector<str> = Vector {}
 end
 
+struct BigFnIx:
+    pub built: bool = false
+    pub allocas: HashMap<str, int> = HashMap {}
+    pub geps: Vector<int> = Vector {}
+    pub head: HashMap<str, int> = HashMap {}
+    pub at_line: Vector<int> = Vector {}
+    pub older: Vector<int> = Vector {}
+end
+
 func ba_ident(c: int): bool:
     ret (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95 or
         c == 46 or c == 36 or c == 45
@@ -574,14 +583,57 @@ func ba_addr_use(l: str, d: str): bool:
     ret false
 end
 
-func ba_local_noescape(f: Vector<str>, q: str): bool:
-    mut is_alloca := false
+func ba_simple_name(d: str): bool:
+    n := str.Len(d)
+    if n < 2 or byte_at(d, 0) != 37:
+        ret false
+    end
+    mut i := 1
+    until i < n:
+        if not ba_ident(byte_at(d, i)):
+            ret false
+        end
+        i++
+    end
+    ret true
+end
+
+func ba_index_fn(f: Vector<str>, ix &: BigFnIx):
+    ix.built = true
     repeat f.Len() in li:
-        if str.StartsWith(ba_trim(f.Get(li)), q + " = alloca "):
-            is_alloca = true
+        l := f.Get(li)
+        t := ba_trim(l)
+        ap := ba_find(t, " = alloca ", 0)
+        if ap > 0:
+            ix.allocas.Put(str.Substr(t, 0, ap), 1)
+        end
+        if ba_find(t, " = getelementptr ", 0) > 0:
+            ix.geps.Push(li)
+        end
+        n := str.Len(l)
+        mut p := ba_find(l, "%", 0)
+        until p >= 0:
+            mut e := p + 1
+            until e < n and ba_ident(byte_at(l, e)):
+                e++
+            end
+            name := str.Substr(l, p, e - p)
+            prev := ix.head.GetOr(name, -1)
+            if prev < 0 or ix.at_line.Get(prev) != li:
+                ix.head.Put(name, ix.at_line.Len())
+                ix.at_line.Push(li)
+                ix.older.Push(prev)
+            end
+            p = ba_find(l, "%", e)
         end
     end
-    if not is_alloca:
+end
+
+func ba_local_noescape(f: Vector<str>, q: str, ix &: BigFnIx): bool:
+    if not ix.built:
+        ba_index_fn(f, ix)
+    end
+    if not ix.allocas.Has(q):
         ret false
     end
     mut derived := Vector {} as Vector<str>
@@ -591,18 +643,16 @@ func ba_local_noescape(f: Vector<str>, q: str): bool:
     until grew and rounds < 8:
         grew = false
         rounds++
-        repeat f.Len() in li:
-            t := ba_trim(f.Get(li))
+        repeat ix.geps.Len() in gi:
+            t := ba_trim(f.Get(ix.geps.Get(gi)))
             gp := ba_find(t, " = getelementptr ", 0)
-            if gp > 0:
-                nm := str.Substr(t, 0, gp)
-                if ba_in(derived, nm) < 0:
-                    repeat derived.Len() in di:
-                        if ba_find(t, ", ptr " + derived.Get(di) + ",", 0) >= 0:
-                            derived.Push(nm)
-                            grew = true
-                            break
-                        end
+            nm := str.Substr(t, 0, gp)
+            if ba_in(derived, nm) < 0:
+                repeat derived.Len() in di:
+                    if ba_find(t, ", ptr " + derived.Get(di) + ",", 0) >= 0:
+                        derived.Push(nm)
+                        grew = true
+                        break
                     end
                 end
             end
@@ -611,10 +661,22 @@ func ba_local_noescape(f: Vector<str>, q: str): bool:
     mut ok := true
     repeat derived.Len() in di:
         d := derived.Get(di)
-        repeat f.Len() in li:
-            l := f.Get(li)
-            if li > 0 and ba_uses_line(l, d) > 0 and not ba_addr_use(l, d):
-                ok = false
+        if ba_simple_name(d):
+            mut node := ix.head.GetOr(d, -1)
+            until node >= 0:
+                li := ix.at_line.Get(node)
+                l := f.Get(li)
+                if li > 0 and ba_uses_line(l, d) > 0 and not ba_addr_use(l, d):
+                    ok = false
+                end
+                node = ix.older.Get(node)
+            end
+        else:
+            repeat f.Len() in li:
+                l := f.Get(li)
+                if li > 0 and ba_uses_line(l, d) > 0 and not ba_addr_use(l, d):
+                    ok = false
+                end
             end
         end
     end
@@ -622,9 +684,92 @@ func ba_local_noescape(f: Vector<str>, q: str): bool:
     ret ok
 end
 
+func ba_line_touched(l: str, fidx: HashMap<str, int>, calls: bool): bool:
+    if calls and ba_find(l, "call ", 0) >= 0:
+        mut cres := ""
+        mut crty := ""
+        mut cname := ""
+        mut cargs := ""
+        mut ctail := ""
+        if ba_parse_call(l, cres, crty, cname, cargs, ctail) and fidx.GetOr(cname, -1) >= 0:
+            ret true
+        end
+    end
+    if ba_find(l, " = load ", 0) > 0:
+        mut lname := ""
+        mut lty := ""
+        mut lptr := ""
+        if ba_load(l, lname, lty, lptr):
+            ret true
+        end
+    end
+    if ba_find(l, " = insertvalue ", 0) > 0:
+        mut ires := ""
+        mut ity := ""
+        mut ibase := ""
+        mut iety := ""
+        mut ival := ""
+        mut iidx := ""
+        if ba_insert(l, ires, ity, ibase, iety, ival, iidx) and ba_big(ity):
+            ret true
+        end
+    end
+    if ba_find(l, " zeroinitializer, ptr ", 0) >= 0:
+        zt := ba_code(l)
+        zcut := ba_find(zt, " zeroinitializer, ptr ", 0)
+        if str.StartsWith(zt, "store ") and zcut > 6 and ba_big(str.Substr(zt, 6, zcut - 6)):
+            ret true
+        end
+    end
+    ret false
+end
+
+func ba_touched(f: Vector<str>, fidx: HashMap<str, int>): bool:
+    mut dret := ""
+    mut dname := ""
+    mut dparams := ""
+    mut dpre := ""
+    mut dpost := ""
+    calls := fidx.Size() > 0
+    if calls and ba_parse_define(f.Get(0), dret, dname, dparams, dpre, dpost):
+        if fidx.GetOr(dname, -1) >= 0:
+            ret true
+        end
+    end
+    mut i := 1
+    until i < f.Len():
+        if ba_line_touched(f.Get(i), fidx, calls):
+            ret true
+        end
+        i++
+    end
+    ret false
+end
+
+func ba_keep_function(f: Vector<str>, out &: str.StringBuilder):
+    mut body := Vector {} as Vector<str>
+    mut i := 1
+    until i < f.Len():
+        body.Push(f.Get(i))
+        i++
+    end
+    ba_dbg_fill(body, f)
+    str.BufAppend(out, f.Get(0))
+    str.BufAppend(out, "\n")
+    repeat body.Len() in bi:
+        str.BufAppend(out, body.Get(bi))
+        str.BufAppend(out, "\n")
+    end
+    body.Free()
+end
+
 func ba_function(
     f: Vector<str>, fns: Vector<BigFnInfo>, fidx: HashMap<str, int>, out &: str.StringBuilder
 ):
+    if not ba_touched(f, fidx):
+        ba_keep_function(f, out)
+        ret
+    end
     mut uses := HashMap {} as HashMap<str, int>
     mut last_use := HashMap {} as HashMap<str, int>
     ba_count(
@@ -694,6 +839,7 @@ func ba_function(
         end
     end
     n := f.Len()
+    mut ix := BigFnIx {}
     mut ch_members := Vector {} as Vector<int>
     mut ch_consumer := -1
     mut ch_build := ""
@@ -934,7 +1080,7 @@ func ba_function(
                     nuses := uses.GetOr(cres, 0)
                     mut copy_to := ""
                     if nuses == 2 and ba_store(nx, fi2.sret, cres, q5):
-                        if ba_local_noescape(f, q5):
+                        if ba_local_noescape(f, q5, ix):
                             dst2 = q5
                         else:
                             copy_to = q5
@@ -1071,6 +1217,11 @@ func ba_function(
         str.BufAppend(out, bl)
         str.BufAppend(out, "\n")
     end
+    ix.allocas.Free()
+    ix.geps.Free()
+    ix.head.Free()
+    ix.at_line.Free()
+    ix.older.Free()
     body.Free()
     entry.Free()
     skip_vals.Free()

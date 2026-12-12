@@ -9,6 +9,12 @@
 # costs there. A failed build fails the script, unless NATIVE_BENCH_KEEP_GOING=1:
 # then it is listed in <dir>/build-failures.txt for the run to report.
 #
+# The clang builds of x86 targets are given a CPU, because the default of the
+# clang at hand is not always what the native backend targets: clang 18 for
+# x86_64-apple-macos takes core2, which divides 64-bit numbers the slow way,
+# and Ubuntu's clang for i686 takes a CPU without SSE2, so it computes f64 on
+# the x87 stack.
+#
 # Usage: tools/bash/native-bench-stage.sh <salam> <triple> <dir>
 
 set -u
@@ -23,13 +29,28 @@ n=0
 rm -f "$DIR/build-failures.txt"
 mkdir -p "$DIR/00_empty"
 printf 'func main:\n    ret 0\nend\n' >"$DIR/00_empty/prog.salam"
+cpu=
+ccpath=$PATH
 if [ "${NATIVE_BENCH_CLANG:-}" = 1 ]; then
     for cc in clang-22 clang; do
-        if command -v "$cc" >/dev/null 2>&1; then
-            echo "clang builds use: $("$cc" --version | head -1)"
+        if real=$(command -v "$cc"); then
+            echo "clang builds use: $("$real" --version | head -1)"
             break
         fi
     done
+    case "$TRIPLE" in
+    x86_64-*)
+        cpu=--cpu=x86-64
+        echo "clang builds are for -march=x86-64"
+        ;;
+    i[3-6]86-*)
+        mkdir -p "$DIR/cc"
+        printf '#!/bin/sh\nexec "%s" "$@" -march=pentium4\n' "$real" >"$DIR/cc/clang-22"
+        chmod +x "$DIR/cc/clang-22"
+        ccpath=$DIR/cc:$PATH
+        echo "clang builds are for -march=pentium4"
+        ;;
+    esac
 fi
 for p in "$ROOT"/benchmark/programs/[0-9][0-9]_*/prog.salam "$DIR/00_empty/prog.salam"; do
     b=$(basename "$(dirname "$p")")
@@ -45,13 +66,14 @@ for p in "$ROOT"/benchmark/programs/[0-9][0-9]_*/prog.salam "$DIR/00_empty/prog.
         fi
     done
     if [ "${NATIVE_BENCH_CLANG:-}" = 1 ] &&
-        ! (cd "$DIR" && "$SALAM" build "$p" --backend=llvm -O3 --release --target="$TRIPLE" \
-            --output="$b.clang" --log-level=error >"$b.clang.log" 2>&1); then
+        ! (cd "$DIR" && PATH=$ccpath "$SALAM" build "$p" --backend=llvm -O3 --release --target="$TRIPLE" \
+            ${cpu:+"$cpu"} --output="$b.clang" --log-level=error >"$b.clang.log" 2>&1); then
         echo "note: $b: no clang build"
         sed -n 1,5p "$DIR/$b.clang.log"
         rm -f "$DIR/$b.clang" "$DIR/$b.clang.exe"
     fi
     n=$((n + 1))
 done
+rm -rf "$DIR/cc"
 echo "native bench stage ($TRIPLE): $n programs, $fail builds failed"
 [ "$fail" -eq 0 ] || [ "${NATIVE_BENCH_KEEP_GOING:-}" = 1 ]

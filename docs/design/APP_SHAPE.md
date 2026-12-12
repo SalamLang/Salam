@@ -110,11 +110,11 @@ base = "/"
 server = ""          # address of the front server when the build has none
 ```
 
-| `web`    | output                                                                                        | server funcs                                                                                                                                                  |
-| -------- | --------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `web`    | output                                                                                        | server funcs                                                                                                                                                   |
+| -------- | --------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `static` | HTML per route, bundle, assets                                                                | run once at build time for each prerendered route; the results are in the page. A route that cannot be baked is E289 unless a server address is set (below)    |
 | `spa`    | one shell page, bundle and assets; `dist/public/` and `dist/server` when there is server code | called from the browser; the generated server answers `/_salam/fn` and serves the shell for every route, no rendering. On Windows only the pages are built yet |
-| `ssr`    | `server` and `public/`                                                                        | run during the render; the call cache carries the results to the browser                                                                                      |
+| `ssr`    | `server` and `public/`                                                                        | run during the render; the call cache carries the results to the browser                                                                                       |
 
 - `page` is the old name of `static`. It is still read, with a note that says
   to write `static`.

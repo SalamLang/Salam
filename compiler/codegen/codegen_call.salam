@@ -442,7 +442,8 @@ func call_raw_ptr(
     cps := raw_cast_params(callee_ts)
     args := call_args(g, s, a, n, 0)
     star := str.StartsWith(callee_ts, "stdcallfunc(") ? "(SALAM_STDCALL *)" : "(*)"
-    ret "((" + cret + star + cps + ")(" + cg_expr(g, s, a, callee) + "))(" + args + ")"
+    call := "((" + cret + star + cps + ")(" + cg_expr(g, s, a, callee) + "))(" + args + ")"
+    ret cg_wrap_stdio(g, 2, true, raw_ret_of(callee_ts), call)
 end
 
 func cg_order_stdout(g &: Cg, pre: str, printf_expr: str): str:
@@ -577,97 +578,21 @@ func cg_lower_print_buf(
     ret r
 end
 
-func cg_extern_io_kind(nm: str): int:
-    if str.Equals(nm, "printf") or str.Equals(nm, "puts") or str.Equals(
-        nm, "putchar"
-    ) or str.Equals(nm, "vprintf"):
-        ret 2
-    end
-    if str.Equals(nm, "write") or str.Equals(
-        nm, "writev"
-    ) or str.Equals(
-        nm, "_write"
-    ) or str.Equals(
-        nm, "fwrite"
-    ) or str.Equals(nm, "fputs") or str.Equals(nm, "fputc") or str.Equals(
-        nm, "fprintf"
-    ) or str.Equals(nm, "dprintf"):
-        ret 1
-    end
-    if str.Equals(nm, "fflush") or str.Equals(nm, "read") or str.Equals(nm, "recv") or str.Equals(
-        nm, "recvfrom"
-    ) or str.Equals(
-        nm, "recvmsg"
-    ) or str.Equals(nm, "accept") or str.Equals(nm, "accept4") or str.Equals(nm, "connect"):
-        ret 1
-    end
-    if str.Equals(nm, "poll") or str.Equals(nm, "ppoll") or str.Equals(nm, "select") or str.Equals(
-        nm, "pselect"
-    ) or str.Equals(
-        nm, "epoll_wait"
-    ) or str.Equals(
-        nm, "epoll_pwait"
-    ) or str.Equals(nm, "kevent"):
-        ret 1
-    end
-    if str.Equals(nm, "sleep") or str.Equals(nm, "usleep") or str.Equals(
-        nm, "nanosleep"
-    ) or str.Equals(
-        nm, "clock_nanosleep"
-    ) or str.Equals(nm, "pause"):
-        ret 1
-    end
-    if str.Equals(nm, "wait") or str.Equals(
-        nm, "waitpid"
-    ) or str.Equals(nm, "wait4") or str.Equals(nm, "fork") or str.Equals(nm, "vfork") or str.Equals(
-        nm, "system"
-    ) or str.Equals(nm, "popen"):
-        ret 1
-    end
-    if str.StartsWith(nm, "exec") or str.StartsWith(nm, "posix_spawn"):
-        ret 1
-    end
-    if str.Equals(nm, "_exit") or str.Equals(nm, "_Exit") or str.Equals(nm, "abort") or
-        str.Equals(nm, "raise") or str.Equals(nm, "kill"):
-        ret 1
-    end
-    if str.Equals(
-        nm, "getchar"
-    ) or str.Equals(nm, "fgets") or str.Equals(
-        nm, "getline"
-    ) or str.Equals(nm, "scanf") or str.Equals(nm, "fgetc") or str.Equals(nm, "getc"):
-        ret 1
-    end
-    ret 0
-end
-
-func cg_stdio_writer(nm: str): bool:
-    if cg_extern_io_kind(nm) == 2:
-        ret true
-    end
-    ret str.Equals(
-        nm, "fwrite"
-    ) or str.Equals(nm, "fputs") or str.Equals(nm, "fputc") or str.Equals(
-        nm, "fprintf"
-    ) or str.Equals(
-        nm, "vfprintf"
-    ) or str.Equals(nm, "putc") or str.Equals(
-        nm, "fwrite_unlocked"
-    ) or str.Equals(
-        nm, "fputs_unlocked"
-    ) or str.Equals(nm, "fputc_unlocked") or str.Equals(nm, "putc_unlocked")
-end
-
 func cg_wrap_extern_io(g &: Cg, s &: sm.Sema, sig: int, nm: str, call: str): str:
     if sig != 0:
         cg_tcc_struct_check(g, s, sm.ToString(s, sm.SigAt(s, sig).ret_type))
     end
-    if g.freestanding:
+    k := co.ExternIoKind(nm)
+    wr := co.StdioWriter(nm)
+    if k == 0 and not wr:
         ret call
     end
-    k := cg_extern_io_kind(nm)
-    wr := cg_stdio_writer(nm)
-    if k == 0 and not wr:
+    rts := sig != 0 ? sm.ToString(s, sm.SigAt(s, sig).ret_type) : ""
+    ret cg_wrap_stdio(g, k, wr, rts, call)
+end
+
+func cg_wrap_stdio(g &: Cg, k: int, wr: bool, rts: str, call: str): str:
+    if g.freestanding:
         ret call
     end
     pre := "salam_out_flush(), SALAM_STDIO_SYNC()"
@@ -678,7 +603,6 @@ func cg_wrap_extern_io(g &: Cg, s &: sm.Sema, sig: int, nm: str, call: str): str
     if str.Len(post) == 0:
         ret "(" + pre + ", " + call + ")"
     end
-    rts := sm.ToString(s, sm.SigAt(s, sig).ret_type)
     if str.Len(rts) == 0 or str.Equals(rts, "void"):
         ret "(" + pre + ", " + call + ", " + post + ")"
     end

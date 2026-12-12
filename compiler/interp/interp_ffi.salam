@@ -974,11 +974,37 @@ func web_extern(ip &: Interp, a &: at.Ast, call: int, name: str, args: Vector<Va
     ret val_null()
 end
 
+func ffi_extern_io(ip &: Interp, decl: int, name: str): int:
+    until ip.extern_io.Len() <= decl:
+        ip.extern_io.Push(0)
+    end
+    mut bits := ip.extern_io.Get(decl)
+    if bits == 0:
+        bits = EXTERN_IO_KNOWN
+        if co.ExternIoKind(name) != 0:
+            bits += EXTERN_IO_FLUSH
+        end
+        if co.StdioWriter(name):
+            bits += EXTERN_IO_STDIO
+        end
+        ip.extern_io.Set(decl, bits)
+    end
+    ret bits
+end
+
 func call_native_extern(
     ip &: Interp, a &: at.Ast, env: int, call: int, decl: int, args: Vector<Value>
 ): Value:
-    out_flush(ip)
     dn := at.At(a, decl)
+    io_bits := ffi_extern_io(ip, decl, dn.name)
+    if (io_bits & (EXTERN_IO_FLUSH | EXTERN_IO_STDIO)) != 0:
+        out_flush_native(ip)
+    else not str.BufIsEmpty(ip.obuf):
+        out_flush(ip)
+    end
+    if (io_bits & EXTERN_IO_STDIO) != 0:
+        g_ip_stdio_dirty = true
+    end
     if g_web_externs:
         mut done := false
         wv := web_extern(ip, a, call, dn.name, args, done)
@@ -1582,7 +1608,8 @@ func ffi_decl_ptypes(a &: at.Ast, decl: int): Vector<str>:
 end
 
 func ffi_call_sig(ip &: Interp, a &: at.Ast, call: int, fp: void*, sig: str, args: Vector<Value>): Value:
-    out_flush(ip)
+    out_flush_native(ip)
+    g_ip_stdio_dirty = true
     open_at := str.IndexOf(sig, "(")
     close_at := str.LastIndex(sig, ")")
     inner := str.Trim(str.Substr(sig, open_at + 1, close_at - open_at - 1))

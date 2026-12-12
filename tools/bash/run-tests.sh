@@ -724,11 +724,12 @@ EOF_LNOTS
             mkdir -p "$tdir"
             tin=t.salam
             tlib="${f%.salam}_lib"
+            trc=0
             if [ -d "$tlib" ]; then
                 tin=$(basename "$f")
-                "$SALAM_ABS" translate "$other" "$f" "$tlib" --lang="$lang" --output="$tdir" --no-color >/dev/null 2>&1
+                tout=$("$SALAM_ABS" translate "$other" "$f" "$tlib" --lang="$lang" --output="$tdir" --no-color 2>&1) || trc=$?
             else
-                "$SALAM_ABS" translate "$other" "$f" --lang="$lang" --output="$tdir/$tin" --no-color >/dev/null 2>&1
+                tout=$("$SALAM_ABS" translate "$other" "$f" --lang="$lang" --output="$tdir/$tin" --no-color 2>&1) || trc=$?
             fi
             # shellcheck disable=SC2086
             got=$("$SALAM_ABS" run "$tdir/$tin" "$(interp_flag)" $tflags --no-color --log-level=error --lang="$other" 2>&1 | tr -d '\r')
@@ -736,6 +737,7 @@ EOF_LNOTS
             *"'salam run'"*) got=$("$SALAM_ABS" run "$tdir/$tin" $tflags --no-color --log-level=error --lang="$other" 2>&1 | tr -d '\r') ;;
             esac
             rm -rf "$tdir"
+            [ "$trc" = 0 ] || got="$tout"
             wk_check "$expabs" "$got"
             ;;
         errors)

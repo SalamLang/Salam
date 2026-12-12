@@ -89,6 +89,9 @@ mut tr_inc_from := Vector {} as Vector<int>
 mut tr_inc_alias := Vector {} as Vector<str>
 mut tr_inc_to := Vector {} as Vector<int>
 mut tr_units_kept := false
+mut tr_clean_src := Vector {} as Vector<str>
+mut tr_done_src := Vector {} as Vector<str>
+mut tr_done_dst := Vector {} as Vector<str>
 mut tr_tag_key := Vector {} as Vector<str>
 mut tr_tag_first := Vector {} as Vector<int>
 mut tr_tag_end := Vector {} as Vector<int>
@@ -3052,18 +3055,25 @@ func translate_one_file(c &: TrCtx, src_path: str, dst_path: str):
     end
     c.changed++
     println co.Format2(i18.Tr("translated %s -> %s"), co.ArgStr(src_path), co.ArgStr(dst_path))
-    if tr_check_clean(src_path, lp.Code(srcpack), c.stdlib_arg) and not tr_check_clean(
-        dst_path, lp.Code(c.target), c.stdlib_arg
-    ):
-        io.EPrintln(
-            co.Format1(
-                i18.Tr(
-                    "the translated file '%s' does not compile, run 'salam check' on it for the errors"
-                ),
-                co.ArgStr(dst_path)
+    tr_done_src.Push(src_path)
+    tr_done_dst.Push(dst_path)
+end
+
+func tr_report_broken(c &: TrCtx):
+    repeat tr_done_src.Len() in i:
+        dst_path := tr_done_dst.Get(i)
+        if tr_has_str(tr_clean_src, tr_done_src.Get(i)) and
+            not tr_check_clean(dst_path, lp.Code(c.target), c.stdlib_arg):
+            io.EPrintln(
+                co.Format1(
+                    i18.Tr(
+                        "the translated file '%s' does not compile, run 'salam check' on it for the errors"
+                    ),
+                    co.ArgStr(dst_path)
+                )
             )
-        )
-        c.errors++
+            c.errors++
+        end
     end
 end
 
@@ -3090,18 +3100,22 @@ func translate_walk(c &: TrCtx, src_dir: str, dst_dir: str):
     end
 end
 
-func tr_prescan(path: str, fallback: int):
+func tr_prescan(c &: TrCtx, path: str):
     if os.IsDir(path):
         entries := os.ListDir(path)
         defer entries.Free()
         repeat entries.Len() in i:
             name := entries.Get(i)
             if not str.StartsWith(name, "."):
-                tr_prescan(pth.PathJoin(path, name), fallback)
+                tr_prescan(c, pth.PathJoin(path, name))
             end
         end
     else tr_has_salam_ext(path):
-        _u := tr_scan_unit(path, fallback)
+        u := tr_scan_unit(path, c.fallback)
+        if u >= 0 and tr_unit_pack.Get(u) != c.target and
+            tr_check_clean(path, lp.Code(tr_unit_pack.Get(u)), c.stdlib_arg):
+            tr_clean_src.Push(path)
+        end
     end
 end
 
@@ -3176,7 +3190,7 @@ func translate_cmd(opt &: dr.Dr): int:
     c.stdlib_arg = opt.stdlib_path
     tr_units_reset()
     repeat inputs.Len() in idx:
-        tr_prescan(inputs.Get(idx), fallback)
+        tr_prescan(c, inputs.Get(idx))
     end
     tr_units_kept = true
     single_input := inputs.Len() == 1
@@ -3195,6 +3209,7 @@ func translate_cmd(opt &: dr.Dr): int:
         end
     end
     tr_units_kept = false
+    tr_report_broken(c)
     println co.Format4(
         i18.Tr("translate: %d translated, %d unchanged, %d error%s"),
         co.ArgInt(c.changed as i64),

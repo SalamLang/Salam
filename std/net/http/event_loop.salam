@@ -75,6 +75,7 @@ mut _ev_ftop := 0
 mut _ev_hi := 0
 
 mut _ev_epfd := -1
+mut _ev_serving := false
 
 mut _ev_workers := 0 as i64
 
@@ -303,7 +304,9 @@ func _ev_worker(_unused: i64):
                 w := atomic_load(workers)
                 if b >= w and w < (_EV_MAX_WORKERS as i64):
                     if atomic_cas(workers, w, w + (1 as i64)):
-                        salam_spawn_fn_i64(_ev_worker, 0 as i64)
+                        if not salam_spawn_fn_i64(_ev_worker, 0 as i64):
+                            _w := atomic_add(workers, -(1 as i64))
+                        end
                     end
                 end
                 _ev_serve(cid, scratch, ctl)
@@ -340,26 +343,35 @@ func _ev_sweeper(_unused: i64):
     end
 end
 
+func _ev_spawn_threads(): bool:
+    if not salam_spawn_fn_i64(_ev_sweeper, 0 as i64): ret false end
+    n := _ev_cpus()
+    workers := _evp(_ev_workers, 0)
+    atomic_store(workers, n as i64)
+    mut started := 0
+    repeat n:
+        if salam_spawn_fn_i64(_ev_worker, 0 as i64):
+            started++
+        else:
+            _w := atomic_add(workers, -(1 as i64))
+        end
+    end
+    ret started > 0
+end
+
 func _ev_start(): bool:
     if not _ev_supported(): ret false end
     if os.Env("SALAM_HTTP_EVENTS") == "0": ret false end
     _ev_init()
     sync.Lock(_ev_mu)
-    mut fresh := false
     if _ev_epfd < 0:
         _ev_epfd = _ep_create()
-        fresh = _ev_epfd >= 0
-    end
-    ok := _ev_epfd >= 0
-    sync.Unlock(_ev_mu)
-    if fresh:
-        n := _ev_cpus()
-        atomic_store(_evp(_ev_workers, 0), n as i64)
-        repeat n:
-            salam_spawn_fn_i64(_ev_worker, 0 as i64)
+        if _ev_epfd >= 0:
+            _ev_serving = _ev_spawn_threads()
         end
-        salam_spawn_fn_i64(_ev_sweeper, 0 as i64)
     end
+    ok := _ev_serving
+    sync.Unlock(_ev_mu)
     ret ok
 end
 

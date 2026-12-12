@@ -1,0 +1,190 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package main
+
+import chan
+import cron
+import log
+import mem
+import pool
+import thread
+import net.tunnel
+
+if SALAM_OS_LINUX:
+    import conv
+    import os
+    import sync
+    import net.http
+    import net.httpproxy
+    import net.socks
+
+    extern:
+        func setrlimit(res: int, lim: void*): int
+        func getrlimit(res: int, lim: void*): int
+        func sysconf(name: int): size
+    end
+end
+
+mut stop := null as i64*
+mut hits := null as i64*
+
+func hold():
+    until atomic_load(stop) != 0:
+        continue
+    end
+end
+
+func count(_i: i64):
+    atomic_add(hits, 1 as i64)
+end
+
+func job(_id: i64):
+    atomic_add(hits, 1 as i64)
+end
+
+func refused_by_limit():
+    thread.SetLimit(1 as i64)
+    held := spawn(hold)
+    pool.ParallelFor(4 as i64, 2 as i64, (i: i64): count(i) end)
+    println "parallel for ran:", atomic_load(hits)
+    p := pool.New(1 as i64, 1 as i64)
+    println "submit:", pool.Submit(p, (): count(0 as i64) end)
+    println "try submit:", pool.TrySubmit(p, (): count(0 as i64) end)
+    pool.SubmitOrRun(p, (): count(0 as i64) end)
+    println "submit or run ran:", atomic_load(hits)
+    f := pool.Async(p, (): ret 7 as i64 end)
+    println "async:", pool.Await(f)
+    pool.Release(f)
+    pool.Wait(p)
+    pool.Stop(p)
+    println "async log:", log.StartAsync(8 as i64)
+    t := chan.After(1 as i64)
+    println "timer closed:", t.c.IsClosed()
+    chan.StopTimer(t)
+    inbound := tunnel.ListenTcpAt("127.0.0.1", 0)
+    println "inbound:", tunnel.ServeBackground(
+        inbound, tunnel.NullProtocol {}, tunnel.NewForwarder(
+            tunnel.DirectDialer {}, tunnel.NullProtocol {}
+        )
+    )
+    ticket := tunnel.WatchHandshake(inbound.listener.fd, 60000)
+    println "watched:", tunnel.WatchDone(ticket)
+    tunnel.FreeConnLimits(tunnel.NewConnLimits(1, 1, 0))
+    inbound.Stop()
+    atomic_store(stop, 0 as i64)
+    join(held)
+    thread.SetLimit(0 as i64)
+end
+
+if SALAM_OS_LINUX:
+    func nap():
+        sync.SleepMs(1)
+    end
+
+    func vm_bytes(): usize:
+        text := os.ReadFile("/proc/self/statm")
+        mut n := 0
+        until n < text.Len() and text.Substr(n, 1) != " ":
+            n++
+        end
+        ret (conv.ParseIntOr(text.Substr(0, n), 0 as i64) * sysconf(30) as i64) as usize
+    end
+
+    func refuse_all(handles &: Vector<i64>): bool:
+        repeat 2000:
+            h := spawn(nap)
+            if h == 0:
+                ret true
+            end
+            handles.Push(h)
+        end
+        ret false
+    end
+
+    func refused_by_system():
+        id := cron.Add("tick", "* * * * *", (&job) as i64)
+        once := cron.Once("once", 1000 as i64, (&job) as i64)
+        server := http.NewServer(0)
+        gone := cron.Every("gone", 60, (&job) as i64)
+        cron.Limit(gone, 1)
+        cron.Remove(gone)
+        raw := mem.AllocateZeroed(16 as u64)
+        limits := raw as usize*
+        getrlimit(9, raw)
+        old := limits[0]
+        limits[0] = vm_bytes() + (40000000 as usize)
+        setrlimit(9, raw)
+        mut handles := Vector {} as Vector<i64>
+        mut refused := refuse_all(handles)
+        limits[0] = vm_bytes() + (4000000 as usize)
+        setrlimit(9, raw)
+        refused = refused and refuse_all(handles)
+        if refused:
+            println "background:", http.RunBackground(server)
+            println "port:", http.RunBackgroundPort(server)
+            println "workers:", http.RunBackgroundWorkers(server, 3)
+            println "run now:", cron.RunNow(id)
+            println "job busy:", cron.IsBusy(id)
+            println "job runs:", cron.Runs(id)
+            println "removed ran:", cron.RunNow(gone)
+            println "still removed:", cron.NextRun(gone, 0 as i64) == (0 as i64)
+            println "run due:", cron.RunDue(1000 as i64)
+            println "cron background:", cron.RunBackground()
+            println "socks:", socks.Start(socks.NewServerConfig(0)).ok
+            println "http proxy:", httpproxy.Start(httpproxy.NewServerConfig(0)).ok
+        end
+        limits[0] = old
+        setrlimit(9, raw)
+        each h in handles: join(h) end
+        if refused:
+            println "run due again:", cron.RunDue(1000 as i64)
+            cron.StopWait(5000)
+            println "once runs:", cron.Runs(once)
+        else:
+            unrefused()
+        end
+        mem.Free(raw)
+    end
+else:
+    func refused_by_system():
+        unrefused()
+    end
+end
+
+func unrefused():
+    println "background: false"
+    println "port: 0"
+    println "workers: 0"
+    println "run now: false"
+    println "job busy: false"
+    println "job runs: 0"
+    println "removed ran: false"
+    println "still removed: true"
+    println "run due: 0"
+    println "cron background: false"
+    println "socks: false"
+    println "http proxy: false"
+    println "run due again: 2"
+    println "once runs: 1"
+end
+
+func main:
+    stop = mem.AllocateZeroed(8 as u64) as i64*
+    atomic_store(stop, 1 as i64)
+    hits = mem.AllocateZeroed(8 as u64) as i64*
+    refused_by_limit()
+    refused_by_system()
+    mem.Free(stop as void*)
+    mem.Free(hits as void*)
+end

@@ -237,8 +237,22 @@ func lv_index_update(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int, out2 &: Llv): b
     end
     ensure_fn(v, s, a, sm.SigAt(s, sig).decl, ss, osc)
     ensure_fn(v, s, a, sm.SigAt(s, gsig).decl, ss, osc)
-    recv := lv_addr_of(v, s, a, idxn.a).ptr
-    ix := lv_expr(v, s, a, idxn.b)
+    mark := v.ovr_node.Len()
+    moving := lv_moves(v, s, a, idxn.a) and (
+        lv_may_change(v, s, a, node.a, 0) or lv_may_change(v, s, a, node.b, 0) or lv_is_struct_ts(
+            v, s, a, at.Get(a, node.a).type_str
+        )
+    )
+    mut recv := ""
+    mut ix := make_llv("", "")
+    if moving:
+        lv_hold_place(v, s, a, idxn.a)
+        ix = lv_expr(v, s, a, idxn.b)
+        recv = lv_addr_of(v, s, a, idxn.a).ptr
+    else:
+        recv = lv_addr_of(v, s, a, idxn.a).ptr
+        ix = lv_expr(v, s, a, idxn.b)
+    end
     sg := sm.SigAt(s, sig)
     p0 := sm.ToString(s, sg.params.Get(0))
     p1 := sm.ToString(s, sg.params.Get(1))
@@ -267,7 +281,11 @@ func lv_index_update(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int, out2 &: Llv): b
         rhs = conv(v, s, a, make_llv(newv, grts), p1)
     else:
         rhs = lv_compound_value(v, s, a, n, base_op, cur, grts, p1)
+        if moving:
+            recv = lv_addr_of(v, s, a, idxn.a).ptr
+        end
     end
+    lv_release(v, mark)
     set_ix := conv(v, s, a, ix, p0)
     irb.Call(
         v.ib,
@@ -297,25 +315,49 @@ func lv_assign(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int):
         ret
     end
     mut done := Llv {}
-    if node.op != tok.TK_ASSIGN and target_kind == at.AST_INDEX and
-        lv_index_update(v, s, a, n, done):
+    if node.op != tok.TK_ASSIGN and target_kind == at.AST_INDEX and lv_index_update(
+        v, s, a, n, done
+    ):
         ret
     end
-    addr := lv_addr_of(v, s, a, target)
+    mark := v.ovr_node.Len()
+    moving := lv_moves(v, s, a, target) and (
+        lv_may_change(
+            v, s, a, target, 0
+        ) or lv_may_change(
+            v, s, a, node.b, 0
+        ) or (node.op != tok.TK_ASSIGN and lv_is_struct_ts(v, s, a, at.Get(a, target).type_str))
+    )
+    if moving:
+        lv_hold_place(v, s, a, target)
+    end
+    mut val := make_llv("", "")
+    if moving and node.op == tok.TK_ASSIGN:
+        val = lv_expr(v, s, a, node.b)
+    end
+    mut addr := lv_addr_of(v, s, a, target)
     ts := addr.ts
     mut rhs := ""
     if node.op == tok.TK_ASSIGN:
-        rhs = conv(v, s, a, lv_expr(v, s, a, node.b), ts)
+        if not moving:
+            val = lv_expr(v, s, a, node.b)
+        end
+        rhs = conv(v, s, a, val, ts)
     else:
         base_op := compound_base(node.op)
         if base_op == tok.TK_EOF:
             lv_error(v, a, n, "compound assignment operator")
+            lv_release(v, mark)
             ret
         end
         cur := new_tmp(v)
         irb.Load(v.ib, cur, ty_of(v, s, a, ts), addr.ptr, addr.tbaa)
         rhs = lv_compound_value(v, s, a, n, base_op, cur, ts, ts)
+        if moving:
+            addr = lv_addr_of(v, s, a, target)
+        end
     end
+    lv_release(v, mark)
     irb.Store(v.ib, ty_of(v, s, a, ts), rhs, addr.ptr, addr.tbaa)
 end
 

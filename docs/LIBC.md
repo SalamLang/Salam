@@ -23,8 +23,9 @@ the C backend, `--asan`, libraries and object files, `--cc` or
 A program it starts with `salam` is built again with the system C library,
 with one info line saying why, when:
 
-- it links a C library (`link "z"`, `link dynamic "sqlite3"`, `os.dl`'s
-  `link dynamic "dl"`), or
+- it links a C library other than the `m`, `c`, `pthread`, `rt` and `util`
+  that `std/libc` stands in for (`link static "z"`, `link dynamic "sqlite3"`,
+  `os.dl`'s `link dynamic "dl"`), or
 - it calls a C function `std/libc` does not define.
 
 `--libc=salam` keeps the strict behaviour: the same cases are errors, except

@@ -27,7 +27,9 @@ with one info line saying why, when:
   `link dynamic "dl"`), or
 - it calls a C function `std/libc` does not define.
 
-`--libc=salam` keeps the strict behaviour: the same cases are errors.
+`--libc=salam` keeps the strict behaviour: the same cases are errors, except
+`link dynamic "dl"`, which links the `std/libc` stubs (loading a library then
+fails at runtime).
 
 ```sh
 salam build app.salam --libc=salam -o app

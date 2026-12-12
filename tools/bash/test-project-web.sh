@@ -2,7 +2,9 @@
 # salam.toml [web] settings reach the page build, E310 stops an ssr build with
 # hash routing, a page mode that disagrees with salam.toml is E264, and
 # 'salam new' writes files that the project builds with, and 'salam check'
-# notes W328 for hash routing and W327 for an ssr project without [web] server.
+# notes W328 for hash routing and W327 for an ssr project without [web] server,
+# and 'salam fix --structure' moves code out of main.salam and pages/ into
+# server/, components/ and stores/ and leaves a project that builds.
 
 set -u
 
@@ -79,3 +81,57 @@ check_note W328
 project ssr 'router = "history"' ''
 printf 'server func Ping(): str:\n    ret "pong"\nend\n' >"$work/app/server/ping.salam"
 check_note W327
+
+project static 'server = "https://api.example.com"' ''
+cat >"$work/app/main.salam" <<'SRC'
+import str
+
+server func Echo(text: str): str:
+    ret str.Upper(text)
+end
+
+component Banner:
+    paragraph:
+        content = "banner"
+    end
+end
+
+page:
+    title = "T"
+    Banner: end
+    Outlet: end
+end
+SRC
+cat >"$work/app/pages/index.salam" <<'SRC'
+mut visits := 0
+
+component Note:
+    button:
+        click = (): visits++ end
+        content = "visits " + visits
+    end
+end
+
+pub component Home:
+    reply := Echo("hi")
+    box:
+        paragraph:
+            content = reply
+        end
+        Note: end
+    end
+end
+SRC
+(cd "$work/app" && "$salam" fix --structure --no-color) >"$work/fix.log" 2>&1
+if grep -q 'server func Echo' "$work/app/server/app.salam" && grep -q '^import str' "$work/app/server/app.salam" &&
+    grep -q '^pub component Banner' "$work/app/components/banner.salam" &&
+    grep -q '^pub component Note' "$work/app/components/note.salam" &&
+    grep -q '^mut visits' "$work/app/stores/index.salam" &&
+    ! grep -q 'import str\|server func\|component' "$work/app/main.salam" &&
+    ! grep -q 'mut visits\|component Note' "$work/app/pages/index.salam" &&
+    build && (cd "$work/app" && "$salam" fix --structure --no-color) 2>&1 | grep -q 'nothing to move'; then
+    echo "fix: ok"
+else
+    echo "fix: failed"
+    sed 's/^/  /' "$work/fix.log" "$work/build.log" | head -20
+fi

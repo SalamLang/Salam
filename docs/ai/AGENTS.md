@@ -671,10 +671,10 @@ without either is error E339):
 
 ```salam
 switch code:
-    400, 404: println "client error"  fallthrough   // runs on into 500 only because it says so
-    500:      println "server error"  break
-    >= 600:   println "unknown"          // leading relational op: > >= < <= == !=
-    else:     println "ok"               // wildcard; must be last
+    400, 404: println "client error"  fallthrough  end   // runs on into 500 only because it says so
+    500:      println "server error"  break  end
+    >= 600:   println "unknown"  break  end          // leading relational op: > >= < <= == !=
+    else:     println "ok"  end                      // wildcard; must be last
 end
 ```
 

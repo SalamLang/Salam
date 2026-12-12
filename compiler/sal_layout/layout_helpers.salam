@@ -15,10 +15,19 @@ package layout
 
 import mem
 import str
+import os
 
+include pth "../sal_path.salam"
 include co "../sal_core.salam"
 include lg "../logger.salam"
+include i18 "../i18n.salam"
+include src "../source.salam"
+include cc "../condcomp.salam"
+include lp "../langpack.salam"
+include lx "../lexer/lexer.salam"
+include ps "../parser/parser.salam"
 include at "../ast.salam"
+include sm "../semantic/semantic.salam"
 include tok "../token.salam"
 
 mut g_lo_hp_uid := -1
@@ -27,6 +36,7 @@ mut g_lo_hp_files := Vector {} as Vector<str>
 mut g_lo_hp_wait := Vector {} as Vector<int>
 mut g_lo_hp_imports := Vector {} as Vector<int>
 mut g_lo_hp_names := Vector {} as Vector<str>
+mut g_lo_hp_errors := 0
 
 func lo_hp_reset(a &: at.Ast, root: int):
     g_lo_hp_uid = a.uid
@@ -34,6 +44,7 @@ func lo_hp_reset(a &: at.Ast, root: int):
     g_lo_hp_files.Clear()
     g_lo_hp_wait.Clear()
     g_lo_hp_imports.Clear()
+    g_lo_hp_errors = 0
     each name in g_lo_hp_names:
         mem.Free(name as void*)
     end
@@ -135,7 +146,8 @@ end
 func lo_hp_import(a &: at.Ast, id: int):
     name := at.Get(a, id).name
     each w in g_lo_hp_imports:
-        if str.Equals(at.Get(a, w).name, name):
+        other := at.Get(a, w)
+        if other.value_kind != tok.TV_STRING and str.Equals(other.name, name):
             ret
         end
     end
@@ -145,6 +157,206 @@ func lo_hp_import(a &: at.Ast, id: int):
         at.Put(a, id, d)
         g_lo_hp_imports.Push(id)
     end
+end
+
+func lo_hp_take_errors(): int:
+    n := g_lo_hp_errors
+    g_lo_hp_errors = 0
+    ret n
+end
+
+func lo_hp_target(base: str, spec: str): str:
+    mut p := ""
+    if str.StartsWith(spec, "@/"):
+        p = pth.PathJoin(pth.PathDir(g_lo_root_file), str.Substr(spec, 2, spec.Len() - 2))
+    else:
+        p = pth.PathJoin(base, spec)
+    end
+    if not str.Contains(spec, ".salam"):
+        p += ".salam"
+    end
+    ret pth.PathNormalize(p)
+end
+
+func lo_hp_absolute(path: str): str:
+    if pth.PathIsAbs(path):
+        ret pth.PathNormalize(path)
+    end
+    ret pth.PathNormalize(pth.PathJoin(os.RealPath("."), path))
+end
+
+func lo_hp_from_root(target: str): str:
+    root := pth.PathNormalize(pth.PathDir(g_lo_root_file))
+    if root.Len() == 0 or str.Equals(root, "."):
+        ret target
+    end
+    if str.StartsWith(target, root + "/"):
+        ret str.Substr(target, root.Len() + 1, target.Len() - root.Len() - 1)
+    end
+    here := str.Split(lo_hp_absolute(root), "/")
+    there := str.Split(lo_hp_absolute(target), "/")
+    mut same := 0
+    until same < here.Len() and same < there.Len() - 1 and str.Equals(here.Get(same), there.Get(same)):
+        same++
+    end
+    if same == 0:
+        ret target
+    end
+    mut out := ""
+    mut up := same
+    until up < here.Len():
+        if here.Get(up).Len() > 0:
+            out += "../"
+        end
+        up++
+    end
+    mut down := same
+    until down < there.Len():
+        out += there.Get(down)
+        down++
+        if down < there.Len():
+            out += "/"
+        end
+    end
+    ret out
+end
+
+func lo_hp_local(d: at.Node): str:
+    if d.name.Len() > 0:
+        ret d.name
+    end
+    base := pth.PathBase(d.value_str)
+    dot := str.IndexOf(base, ".salam")
+    if dot >= 0:
+        ret str.Substr(base, 0, dot)
+    end
+    ret base
+end
+
+func lo_hp_included(a &: at.Ast, log: lg.Logger, root: int, id: int, target: str): bool:
+    d := at.Get(a, id)
+    name := lo_hp_local(d)
+    mut others := Vector {} as Vector<int>
+    defer others.Free()
+    repeat at.ChildCount(a, root) in i:
+        others.Push(at.Child(a, root, i))
+    end
+    each w in g_lo_hp_imports:
+        others.Push(w)
+    end
+    each o in others:
+        e := at.Get(a, o)
+        if o == id or e.kind != at.AST_IMPORT or e.value_kind != tok.TV_STRING or not lp.IdentEqual(
+            lo_hp_local(e), name
+        ):
+            continue
+        end
+        there := e.is_extern ? e.value_str : lo_hp_target(pth.PathDir(g_lo_root_file), e.value_str)
+        if e.is_extern == d.is_extern and str.Equals(there, target):
+            ret true
+        end
+        mut args := Vector {} as Vector<co.FmtArg>
+        defer args.Free()
+        args.Push(co.ArgStr(name))
+        args.Push(co.ArgStr(lo_proj_rel(there)))
+        args.Push(co.ArgStr(lo_proj_rel(e.src_file)))
+        args.Push(co.ArgInt(e.begin_line as i64))
+        args.Push(co.ArgStr(lo_proj_rel(target)))
+        args.Push(co.ArgStr(lo_proj_rel(d.src_file)))
+        args.Push(co.ArgInt(d.begin_line as i64))
+        lg.LogAtHelp(
+            log,
+            lg.PH_DRIVER,
+            lg.LOG_ERROR,
+            d.src_file,
+            d.begin_line as int,
+            d.begin_col as int,
+            i18.Tr(
+                "give one of them another name; pages, components and main.salam share one set of include names"
+            ),
+            co.Format(
+                i18.Tr(
+                    "E447: two different files are included as '%s': '%s' ('%s' line %d) and '%s' ('%s' line %d)"
+                ),
+                args
+            )
+        )
+        g_lo_hp_errors++
+        ret true
+    end
+    ret false
+end
+
+func lo_hp_merged(target: str): bool:
+    if str.Equals(target, pth.PathNormalize(g_lo_root_file)):
+        ret true
+    end
+    if not str.Equals(pth.PathBase(g_lo_root_file), "main.salam"):
+        ret false
+    end
+    rel := lo_hp_from_root(target)
+    ret str.StartsWith(rel, "server/") or str.StartsWith(rel, "stores/")
+end
+
+func lo_hp_package(pack: lp.Langpack, ct: cc.Table, a &: at.Ast, id: int, target: str): bool:
+    mut sf := src.New()
+    if not src.LoadShared(target, sf):
+        ret true
+    end
+    quiet := lg.New(lg.LOG_OFF, false)
+    mut toks := tok.StreamNew(target)
+    mut prog := 0
+    if lx.Run(quiet, pack, sf, toks):
+        _ok := ps.Run(quiet, toks, a, prog)
+    end
+    tok.StreamFree(toks)
+    if prog == 0:
+        ret true
+    end
+    _c := cc.PruneProgram(a, quiet, target, ct, prog)
+    repeat at.ChildCount(a, prog) in i:
+        k := at.KindOf(a, at.Child(a, prog, i))
+        if k == at.AST_LAYOUT_COMPONENT or k == at.AST_LAYOUT_BLOCK:
+            ret false
+        end
+    end
+    d := at.Get(a, id)
+    if at.Get(a, prog).name.Len() > 0:
+        sm.LayoutAddPackage(d.name.Len() > 0 ? d.name : at.Get(a, prog).name, prog)
+    end
+    ret true
+end
+
+func lo_hp_include(
+    log: lg.Logger,
+    pack: lp.Langpack,
+    ct: cc.Table,
+    a &: at.Ast,
+    id: int,
+    path: str
+):
+    mut d := at.Get(a, id)
+    spec := d.value_str
+    d.file_boundary = true
+    if d.is_extern:
+        if not lo_hp_included(a, log, g_lo_hp_root, id, spec):
+            at.Put(a, id, d)
+            g_lo_hp_imports.Push(id)
+        end
+        ret
+    end
+    if not str.StartsWith(spec, "./"):
+        target := lo_hp_target(pth.PathDir(path), spec)
+        if lo_hp_merged(target) or not lo_hp_package(pack, ct, a, id, target) or
+            lo_hp_included(a, log, g_lo_hp_root, id, target):
+            ret
+        end
+        if not str.StartsWith(spec, "@/"):
+            d.value_str = lo_hp_from_root(target)
+        end
+    end
+    at.Put(a, id, d)
+    g_lo_hp_imports.Push(id)
 end
 
 func lo_hp_index(path: str): int:
@@ -161,7 +373,14 @@ func lo_hp_suffix(path: str): str:
     ret lg.FILE_SCOPE_MARK + co.I64Toa(lo_hp_index(path) as i64)
 end
 
-func lo_hp_file(a &: at.Ast, path: str, fprog: int):
+func lo_hp_file(
+    log: lg.Logger,
+    pack: lp.Langpack,
+    ct: cc.Table,
+    a &: at.Ast,
+    path: str,
+    fprog: int
+):
     mut names := Vector {} as Vector<str>
     defer names.Free()
     mut view := false
@@ -181,6 +400,8 @@ func lo_hp_file(a &: at.Ast, path: str, fprog: int):
         d := at.Get(a, id)
         if d.kind == at.AST_IMPORT and d.value_kind != tok.TV_STRING:
             lo_hp_import(a, id)
+        else d.kind == at.AST_IMPORT:
+            lo_hp_include(log, pack, ct, a, id, path)
         end
     end
     if names.Len() == 0:

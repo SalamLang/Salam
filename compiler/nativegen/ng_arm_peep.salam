@@ -341,17 +341,25 @@ func arm_predicate(g &: Ng, a &: Arm, i: int): int:
         ret -1
     end
     k := a.lbl_mi[g.mc.tgt[i]]
-    if k <= i + 1 or k - i > 5:
+    if k <= i + 1 or k - i > 8:
         ret -1
     end
+    mut live := 0
     mut j := i + 1
     until j < k:
+        if g.mc.op[j] != M_NOP and g.mc.op[j] != M_COPY:
+            live++
+            if live > 4:
+                ret -1
+            end
+        end
         if not (arm_predicable(g, a, j) or (j == k - 1 and g.mc.op[j] == M_JMP)):
             ret -1
         end
         j++
     end
     inv := cj ^ 1
+    a.aip_b = -2
     j = i + 1
     until j < k:
         a.mi_pos.Push(a.w.Len())
@@ -362,6 +370,7 @@ func arm_predicate(g &: Ng, a &: Arm, i: int): int:
             a.pred = true
             arm_ins(g, a, j)
             a.pred = false
+            a.aip_b = -2
             a.rn = -1
             a.dn = -1
             mut w := st
@@ -378,4 +387,170 @@ func arm_predicate(g &: Ng, a &: Arm, i: int): int:
         j++
     end
     ret k
+end
+
+func arm_defines(g &: Ng, i: int, r: int): bool:
+    if r < 0:
+        ret false
+    end
+    mut uses := Vector {} as Vector<int>
+    mut defs := Vector {} as Vector<int>
+    mi_regs(g, i, uses, defs)
+    mut res := false
+    each d in defs:
+        if d == r:
+            res = true
+        end
+    end
+    uses.Free()
+    defs.Free()
+    ret res
+end
+
+func arm_keeps_aip(g &: Ng, a &: Arm, i: int): bool:
+    if g.off_aipre:
+        ret false
+    end
+    op := g.mc.op[i]
+    if op == M_LD or op == M_LDZX or op == M_LDSX or op == M_ST or op == M_FLD or op == M_FST or
+        op == M_NOP or op == M_COPY or op == M_FOP_RR:
+        ret true
+    end
+    if op == M_MOV_RR or op == M_MOV_RI:
+        ret g.mc.sz[i] >= 4
+    end
+    if op == M_ALU_RR or op == M_ALU_RI:
+        c := g.mc.cc[i]
+        ret g.mc.sz[i] >= 4 and (c == ALU_ADD or c == ALU_SUB or c == ALU_AND or c == ALU_OR or
+            c == ALU_XOR) and not arm_fl(g, a, i)
+    end
+    ret false
+end
+
+func arm_uses_reg(g &: Ng, i: int, r: int): bool:
+    mut uses := Vector {} as Vector<int>
+    mut defs := Vector {} as Vector<int>
+    mi_regs(g, i, uses, defs)
+    mut res := false
+    each u in uses:
+        if u == r:
+            res = true
+        end
+    end
+    uses.Free()
+    defs.Free()
+    ret res
+end
+
+func arm_pure_r1(op: int): bool:
+    ret op == M_ST or op == M_ALU_RR or op == M_ALU_MR or op == M_IMUL_RR or op == M_IMUL_RRI or
+        op == M_TEST_RR or op == M_MOV_RR or op == M_CMOV or op == M_MOVZX_RR or op == M_MOVSX_RR
+end
+
+func arm_pure_r0(g &: Ng, i: int): bool:
+    op := g.mc.op[i]
+    if op == M_TEST_RR or op == M_TEST_RI:
+        ret true
+    end
+    c := g.mc.cc[i]
+    ret (op == M_ALU_RR or op == M_ALU_RI) and
+        (c == ALU_CMP or c == ALU_SBBCMP or c == ALU_ADDCMP)
+end
+
+func arm_subst(g &: Ng, i: int, d: int, s: int, at &: Vector<int>): bool:
+    op := g.mc.op[i]
+    k := g.mc.mk[i]
+    if k == MK_BI and g.mc.mb[i] == d:
+        g.mc.mb[i] = s
+        at.Push(i * 4 + 2)
+    end
+    if (k == MK_BI or k == MK_FRAME) and g.mc.mi[i] == d:
+        g.mc.mi[i] = s
+        at.Push(i * 4 + 3)
+    end
+    if g.mc.r1[i] == d and arm_pure_r1(op):
+        g.mc.r1[i] = s
+        at.Push(i * 4 + 1)
+    end
+    if g.mc.r0[i] == d and arm_pure_r0(g, i):
+        g.mc.r0[i] = s
+        at.Push(i * 4)
+    end
+    ret not arm_uses_reg(g, i, d)
+end
+
+func arm_forward(g &: Ng, a &: Arm, i: int): bool:
+    d := g.mc.r0[i]
+    s := g.mc.r1[i]
+    if d == s or d < 0 or s < 0 or d >= 16 or s >= 16 or d == RSP or s == RSP:
+        ret false
+    end
+    n := g.mc.op.Len()
+    mut at := Vector {} as Vector<int>
+    mut j := i + 1
+    mut done := false
+    mut bad := false
+    until j < n and j < i + 32:
+        op := g.mc.op[j]
+        if op == M_LABEL or op == M_JMP or op == M_JCC or op == M_CALL or op == M_CALLR or
+            op == M_RET or op == M_UD2:
+            break
+        end
+        if arm_uses_reg(g, j, d) and not arm_subst(g, j, d, s, at):
+            bad = true
+            break
+        end
+        if arm_defines(g, j, d):
+            done = true
+            break
+        end
+        if arm_defines(g, j, s):
+            j++
+            break
+        end
+        j++
+    end
+    if not bad and not done:
+        done = arm_reg_dead(g, a, j, arm_r(d), 0)
+    end
+    if done and not bad:
+        g.mc.op[i] = M_NOP
+    else:
+        each e in at:
+            x := e / 4
+            f := e % 4
+            if f == 0:
+                g.mc.r0[x] = d
+            else f == 1:
+                g.mc.r1[x] = d
+            else f == 2:
+                g.mc.mb[x] = d
+            else:
+                g.mc.mi[x] = d
+            end
+        end
+    end
+    at.Free()
+    ret done and not bad
+end
+
+func arm_copy_prop(g &: Ng, a &: Arm): bool:
+    mut any := false
+    repeat g.mc.op.Len() in i:
+        if g.mc.op[i] == M_MOV_RR and g.mc.sz[i] == 4 and arm_forward(g, a, i):
+            any = true
+        end
+    end
+    if not any:
+        ret false
+    end
+    mut ord := Vector {} as Vector<int>
+    repeat g.mc.op.Len() in k:
+        if g.mc.op[k] != M_NOP:
+            ord.Push(k)
+        end
+    end
+    mi_permute(g, ord)
+    ord.Free()
+    ret true
 end

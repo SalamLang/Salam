@@ -1737,6 +1737,101 @@ func check_cli(exe: str):
     _r := temp.RemoveDir(dir)
 end
 
+func extract_files(dir: str, files: HashMap<str, str>):
+    each name, text in files:
+        path := dir + "/" + name
+        _d := os.MkdirAll(filepath.Dir(path))
+        _w := fs.WriteText(path, text)
+    end
+end
+
+func extract_actions(s: Server, uri: str, a: Pos, b: Pos): value.Value:
+    ret res(
+        s.request(
+            "textDocument/codeAction",
+            `{"textDocument":{"uri":` + json.Str(uri) + `},"range":{"start":` + pj(a) + `,"end":` +
+                pj(b) + `},"context":{"diagnostics":[],"only":["refactor.extract"]}}`
+        )
+    )
+end
+
+func extract_case(exe: str, label: str, files: HashMap<str, str>, head_at: str, tail_at: str, want_file: str,
+    want_head: str, want_use: str):
+    dir := temp.Directory()
+    extract_files(dir, files)
+    mut s := start_std(exe)
+    _init := initialize(
+        s, json.Str(uri_of(dir)), `{"workspace":{"workspaceEdit":{"resourceOperations":["create"]}}}`,
+        ""
+    )
+    page := dir + "/pages/index.salam"
+    uri := uri_of(page)
+    text := fs.ReadText(page)
+    did_open(s, uri, text)
+    _wait := s.diagnostics(uri)
+    acts := extract_actions(s, uri, pos(text, head_at), pos(text, tail_at))
+    if want_file == "":
+        check(label + ": not offered", jlen(acts) == 0, dump(acts))
+    else:
+        check(label + ": offered", jlen(acts) == 1, dump(acts))
+        changes := jpath(jidx(acts, 0), "edit.documentChanges")
+        made := jstr(jget(jidx(changes, 0), "uri"))
+        check(label + ": new file name", made.EndsWith(uri_of(want_file)) or
+            made.EndsWith(want_file), made)
+        body := apply_edits("", jget(jidx(changes, 1), "edits"))
+        check(label + ": new file text", body.Includes(want_head), body)
+        after := apply_edits(text, jget(jidx(changes, 2), "edits"))
+        check(label + ": use site", after.Includes(want_use), after)
+        _d := os.MkdirAll(dir + "/components")
+        _w1 := fs.WriteText(dir + "/" + want_file, body)
+        _w2 := fs.WriteText(page, after)
+        mut argv := Vector {} as Vector<str>
+        each arg in ["build", dir + "/main.salam", "--platform=web", "--inline", "--output=" + dir + "/out.html"]:
+            argv.Push(arg)
+        end
+        built := run_salam(exe, argv)
+        check(label + ": the project still builds", built.status.ReturnCode() == 0, head(built.stderr, 600))
+    end
+    s.notify("textDocument/didClose", doc_id(uri))
+    _code := s.stop()
+    _rm := os.RemoveAll(dir)
+end
+
+func extract_component_tests(exe: str):
+    mut en := HashMap {} as HashMap<str, str>
+    en.Put("main.salam", "page:\n    title = \"T\"\n    Outlet: end\nend\n")
+    en.Put(
+        "pages/index.salam",
+        "pub component Home(city: str):\n    count := 0\n    box:\n        heading:\n" +
+            "            content = city\n        end\n        paragraph:\n" +
+            "            content = \"count \" + count\n        end\n        button:\n" +
+            "            click = (): count++ end\n            content = \"add\"\n        end\n" +
+            "    end\nend\n"
+    )
+    extract_case(
+        exe, "extract", en, "heading:", "button:", "components/home_heading.salam",
+        "pub component HomeHeading(city: str, count: int):\n    heading:\n        content = city\n",
+        "        HomeHeading:\n            city = city\n            count = count\n        end\n"
+    )
+    extract_case(exe, "extract changing state", en, "button:", "    end\nend", "", "", "")
+
+    mut fa := HashMap {} as HashMap<str, str>
+    fa.Put(
+        "main.salam",
+        "// زبان: فارسی\n\nصفحه:\n    عنوان = \"آزمون\"\n    نمای مسیر: پایان\nپایان\n"
+    )
+    fa.Put(
+        "pages/index.salam",
+        "// زبان: فارسی\n\nهمگانی بخش خانه(شهر: رشته):\n    جعبه:\n        سرتیتر:\n" +
+            "            محتوا = شهر\n        پایان\n    پایان\nپایان\n"
+    )
+    extract_case(
+        exe, "extract persian", fa, "سرتیتر:", "    پایان\nپایان", "components/خانه_سرتیتر.salam",
+        "// زبان: فارسی\n\nهمگانی بخش خانه سرتیتر(شهر: رشته):\n    سرتیتر:\n",
+        "        خانه سرتیتر:\n            شهر = شهر\n        پایان\n"
+    )
+end
+
 func find_root(): str:
     start := os.Cwd()
     mut dir := start
@@ -1973,6 +2068,7 @@ func main:
     switch_lint(exe)
     project(exe)
     pull_and_colors(exe)
+    extract_component_tests(exe)
     check_cli(exe)
     default_std(exe)
 

@@ -902,6 +902,11 @@ advice. Each one silently produces wrong behaviour rather than a diagnostic.
   pointer-sized lengths and indices there and stay JS numbers too, exact only
   up to 2^53: use `u64` or `i64` for 64-bit math that must be exact.
 
+- **`HashMap` iteration order is unspecified and differs by backend.** `each k, v in m`
+  and `println m` follow hash order on native, C, LLVM and the VM but insertion order
+  in the JS build, so a program that prints a map directly gives different output on
+  the web. Sort the keys, or use `OrderedMap`, when the order matters.
+
 - **`i128` and `u128` have a few limits of their own.** They cannot index an
   array, bound a slice, size a string repeat or count a `repeat` (`E159`: cast
   to `i64` first). An `extern` function can use them only on 64-bit targets,

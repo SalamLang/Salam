@@ -185,7 +185,10 @@ Rules worth knowing:
 
 - Nested `str` values are quoted (`"ali"`) so an empty one stays visible; a
   top-level `println s` on a `str` is unquoted as always.
-- A `HashMap` prints as `{"a": 1, "b": 2}`; iteration order is the map's.
+- A `HashMap` prints as `{"a": 1, "b": 2}`, in iteration order. That order is
+  unspecified and differs by backend: hash order on native, C, LLVM and the VM,
+  insertion order in the JS build. Sort the keys, or use `OrderedMap`, when the
+  order matters (for example in a test's expected output).
 - Every field is shown, `pub` or not - the derived function is compiler-written
   and is not held to the privacy rule.
 - Pointer fields print as `null` or `<ptr>`; they are never followed, so a
@@ -370,7 +373,7 @@ end
 - **Not usable on a `Variant`** subject - that is a semantic error that tells
   you to use `match`'s type patterns instead (see §3).
 - **W313** - a declared name that mixes Latin letters with Cyrillic or Greek
-  letters (look-alikes such as a Cyrillic `a` inside `pass`) is a warning; pure
+  letters (lookalikes such as a Cyrillic `a` inside `pass`) is a warning; pure
   Cyrillic, pure Greek and Persian names are never flagged.
 - **W145 (opt-in lint)** - `salam check --switch-lint=warn` flags a run of
   tests (4 or more by default, `--switch-lint-min=N`) that compare the same
@@ -421,7 +424,7 @@ end
   declared names, so naming an argument there is E334. Errors: E330 no parameter of that name, E331 the same
   argument twice (by position and by name or twice by name), E332 more
   positional arguments than parameters, E333 a positional argument after a
-  named one, E334 not a call of a `func` or method (function values, builtins,
+  named one, E334 not a call of a `func` or method (function values, built-ins,
   interface methods and overloads that stay ambiguous), E335 a required
   parameter missing, E336 a skipped parameter whose default is not a literal.
   Existing positional calls are unchanged.
@@ -1034,7 +1037,7 @@ every value can. They work across packages (`geo.Token.Num(4)`). An enum with
 data needs at least two members, and members cannot also have `= value`.
 `value.name()` gives the member's name and `Enum.Count()` the number of members.
 A `match` on an integer, `char` or `str` cannot list every value: without an
-`else` arm a value that matches nothing aborts the program at run time, so the
+`else` arm a value that matches nothing aborts the program at runtime, so the
 compiler reports error `E342`; `salam check --fix` adds `else: end` to a statement
 `match`, and an expression `match` needs an `else` arm with a value you choose.
 
@@ -1432,7 +1435,7 @@ not the libraries.
   `CAFé`; use `unicode.ToUpper` per code point, or `EqualFold` to compare),
   and `Trim` strips only ASCII space, tab, CR and LF (a no-break space
   stays). `ToInt` returns a 32-bit `int` and clamps; for
-  ids above 2147483647 use `str.ToInt64(s, ok &)` (or `conv.ParseInt(s)`,
+  IDs above 2147483647 use `str.ToInt64(s, ok &)` (or `conv.ParseInt(s)`,
   which throws on bad input).
   For prefix, suffix and substring tests write `s.StartsWith(p)`, `s.EndsWith(p)`
   and `s.Includes(sub)` (no import, same on every backend), not

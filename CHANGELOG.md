@@ -60,6 +60,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- The interpreter (`--backend=vm` and `--backend=tree`) passes a struct that lies in raw memory to a `&:` parameter by reference, like a native build: `bump(p[0])` or `LinkRead(this.link[0], ...)` used to work on a copy that was stored back when the function returned, which overwrote writes made in the meantime, also by other threads, and corrupted memory in `net.trojan` servers (#5315).
 - An event handler written as a statement or a call (`click = n++`, `click = bump(2)`) builds again; it failed with a false E062 about a parameter named `event` (#5303).
 - `salam check` of a file of a page project (`main.salam`, or a file under `pages/`, `components/`, `server/` or `stores/`) now finds the project from the path of that file and judges it the way the build does, from any folder, so helpers, stores and other components are no longer reported as unknown. Errors in a component that no route uses and in a server func body are reported as well (#5205).
 - `salam check main.salam --fix` on a page project with routes no longer rewrites `Outlet:` to `output:` and component names to built-in elements (`AddForm:` to `form:`) before reporting no errors, which broke the project. `--fix` now checks a project file with its project, and `salam check . --fix` works there instead of stopping with exit code 2 (#5205).
@@ -105,6 +106,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 - A browser or `--platform=js` build that pulls in `os.Exit` or an `abort` no longer warns "js backend: 'exit' is not supported yet". Both stop the program with a Salam panic (`exit 3`, `abort`) when they run.
 - `salam check --fix` no longer rewrites a capitalised name into a different lowercase one, so a component use such as `Outlet: end` or `AddForm: end` is not turned into `output: end` or `form: end`. The suggestion is still shown.
 - Native and C builds no longer crash when a `str` in zeroed memory is used as a `HashMap` key or passed to a C function: it reads as `""`. A C function declared with a `str` parameter now receives `""` in place of a null pointer; write `(null as void*) as str` in the call to pass NULL.
+- The native and LLVM builds now bounds check a `Vector` element used as a place, such as `v[i].Method()`, `v[i].field = x` or `v[i]` passed to a `&` parameter, and stop with the same out of bounds error as the C build. They used to read or write outside the buffer.
 
 ### Behaviour changes
 

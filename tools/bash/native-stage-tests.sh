@@ -14,6 +14,9 @@
 
 set -u
 GEN_SED='s|(<meta name="generator" content="Salam/)[^"]*"|\1VERSION"|g;/^timeout: the monitored command dumped core$/d;/^Aborted( \(core dumped\))?$/d'
+# macOS has no timeout, and the shell that waits for perl reports an abort into
+# the output it captures.
+GEN_SED="$GEN_SED"';/native-stage-tests\.sh: line [0-9]+: +[0-9]+ Abort trap: 6 /d'
 DIR=$(cd "$1" && pwd)
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 LIMIT=${NATIVE_CROSS_TIMEOUT:-180}
@@ -50,6 +53,10 @@ Darwin) host_os=mac ;;
 *) host_os=linux ;;
 esac
 [ "${OS:-}" = "Windows_NT" ] && host_os=windows
+# Neither backend installs the fatal signal report on Windows.
+if [ "$host_os" = windows ]; then
+    GEN_SED="$GEN_SED"';/^salam: fatal signal /d'
+fi
 case "$(uname -m)" in
 x86_64 | amd64) host_arch=x64 ;;
 aarch64 | arm64) host_arch=arm64 ;;
@@ -78,17 +85,23 @@ for exe in "$DIR"/*/*; do
     # shellcheck disable=SC2086
     if [ "$grp" = llvm ]; then
         # shellcheck disable=SC3045
-        (cd "$ROOT" && ulimit -c 0 2>/dev/null; limited $RUNNER "$exe" </dev/null >"$got" 2>/dev/null)
+        (
+            cd "$ROOT" && ulimit -c 0 2>/dev/null
+            limited $RUNNER "$exe" </dev/null >"$got" 2>/dev/null
+        )
     else
         # shellcheck disable=SC3045
-        (cd "$ROOT" && ulimit -c 0 2>/dev/null; limited $RUNNER "$exe" </dev/null >"$got" 2>&1)
+        (
+            cd "$ROOT" && ulimit -c 0 2>/dev/null
+            limited $RUNNER "$exe" </dev/null >"$got" 2>&1
+        )
     fi
     rc=$?
-    if [ "$(tr -d '\r' <"$got" | sed -E "$GEN_SED")" = "$(tr -d '\r' <"$exp")" ]; then
+    if [ "$(tr -d '\r' <"$got" | sed -E "$GEN_SED")" = "$(tr -d '\r' <"$exp" | sed -E "$GEN_SED")" ]; then
         ok=$((ok + 1))
     else
         echo "DIFF $id (exit $rc)"
-        tr -d '\r' <"$got" | sed -E "$GEN_SED" | diff "$exp" - | head -6
+        tr -d '\r' <"$got" | sed -E "$GEN_SED" | diff "$exp" - | head -30
         bad=$((bad + 1))
     fi
 done

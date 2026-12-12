@@ -48,6 +48,9 @@ struct ThreadState:
     pub match_expr_depth: int = 0
     pub pending_flow: int = FLOW_NORMAL
     pub subj: Vector<Value> = Vector {}
+    pub held_val: Vector<Value> = Vector {}
+    pub held_node: Vector<int> = Vector {}
+    pub held_env: Vector<int> = Vector {}
 end
 
 func build_fn_files(ip &: Interp, a &: at.Ast, program: int):
@@ -190,6 +193,11 @@ func ts_save(ip &: Interp): ThreadState:
     repeat ip.match_subj.Len() in i:
         t.subj.Push(ip.match_subj.Get(i))
     end
+    repeat ip.held_val.Len() in j:
+        t.held_val.Push(ip.held_val.Get(j))
+        t.held_node.Push(ip.held_node.Get(j))
+        t.held_env.Push(ip.held_env.Get(j))
+    end
     ret t
 end
 
@@ -201,6 +209,12 @@ func ts_restore(ip &: Interp, t: ThreadState):
     ip.pending_flow = t.pending_flow
     ip.match_subj.Free()
     ip.match_subj = t.subj
+    ip.held_val.Free()
+    ip.held_val = t.held_val
+    ip.held_node.Free()
+    ip.held_node = t.held_node
+    ip.held_env.Free()
+    ip.held_env = t.held_env
 end
 
 func gil_release(ip &: Interp): ThreadState:
@@ -284,6 +298,9 @@ else:
         g_vm.match_expr_depth = 0
         g_vm.pending_flow = FLOW_NORMAL
         g_vm.match_subj = Vector {} as Vector<Value>
+        g_vm.held_val = Vector {} as Vector<Value>
+        g_vm.held_node = Vector {} as Vector<int>
+        g_vm.held_env = Vector {} as Vector<int>
         fv := g_task_fn.Get(tid)
         mut targs := Vector {} as Vector<Value>
         if g_task_has_arg.Get(tid):
@@ -324,9 +341,21 @@ else:
         else:
             h = spawn(interp_thread_main, (tid as i64) as void*)
         end
-        g_live_threads++
         g_task_handle.Push(h)
+        if h == (0 as i64):
+            g_task_fn.Set(tid, val_null())
+            g_task_arg.Set(tid, val_null())
+            ret val_int(0 as i64)
+        end
+        g_live_threads++
         ret val_int((tid + 1) as i64)
+    end
+
+    func interp_eagain(): i64:
+        if SALAM_OS_MAC or SALAM_OS_BSD:
+            ret 35
+        end
+        ret 11
     end
 
     func interp_pthread_create(ip &: Interp, a &: at.Ast, call: int, args: Vector<Value>): Value:
@@ -340,10 +369,13 @@ else:
             ret val_int(1 as i64)
         end
         tid := (to_int(hv) as int) - 1
+        if tid < 0:
+            ret val_int(interp_eagain())
+        end
         h := g_task_handle.Get(tid)
         g_task_handle.Set(tid, 0 as i64)
         out := args.Get(0)
-        if out.kind == VAL_PTR and out.pa != (0 as i64) and h != (0 as i64):
+        if out.kind == VAL_PTR and out.pa != (0 as i64):
             src := h as i64*
             dst := out.pa as i64*
             dst[0] = src[0]

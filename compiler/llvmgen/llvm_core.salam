@@ -38,6 +38,10 @@ func target_is_windows_of(t: str): bool:
     ret triple.IsWindows(t)
 end
 
+func msvcrt_target(v: Lv): bool:
+    ret target_is_windows_of(v.triple) and not str.Contains(v.triple, "msvc") and not str.StartsWith(v.triple, "aarch64") and not str.StartsWith(v.triple, "arm")
+end
+
 func pl_widen(v &: Lv, src: str, dst: str): str:
     if v.ptr_bits <= 32:
         ret src
@@ -399,6 +403,17 @@ func emit_u8cnt(v &: Lv):
     )
 end
 
+func emit_strtod(v &: Lv):
+    out_hg(
+        v,
+        "declare double @__mingw_strtod(ptr, ptr) nounwind\n" +
+            "define internal double @salam_ll_strtod(ptr %s) nounwind {\n" + "entry:\n" +
+            "  %e = alloca ptr, align 8\n" + "  %d = call double @__mingw_strtod(ptr %s, ptr %e)\n" +
+            "  %p = load ptr, ptr %e, align 8\n" + "  %none = icmp eq ptr %p, %s\n" +
+            "  %r = select i1 %none, double 0.0, double %d\n" + "  ret double %r\n" + "}\n"
+    )
+end
+
 func emit_asciidig(v &: Lv):
     need(v, LV_H_ALLOC)
     u := v.usize
@@ -667,7 +682,7 @@ func crash_helper(v &: Lv): str:
     str.BufAppend(
         b,
         "first:\n  store volatile i32 1, ptr @salam_crash_busy\n  %nopipe = call ptr @signal(i32 13, ptr inttoptr (" +
-            u + " 1 to ptr))\n  call void @salam_out_flush_l()\n"
+            u + " 1 to ptr))\n" + stdio_forget(v) + "  call void @salam_out_flush_l()\n"
     )
     str.BufAppend(b, "  %is11 = icmp eq i32 %s, 11\n  br i1 %is11, label %segv, label %n1\n")
     str.BufAppend(
@@ -817,12 +832,16 @@ func crash_helper(v &: Lv): str:
     ret text
 end
 
+func stdio_forget(v &: Lv): str:
+    ret v.freestanding ? "" : "  store volatile i8 0, ptr @salam_stdio_dirty, align 1\n"
+end
+
 func onsig_helper(v &: Lv): str:
     if v.jit:
         ret ""
     end
     ret "define internal void @salam_out_onsig(i32 %s) nounwind {\n" + "entry:\n" +
-        "  call void @salam_out_flush_l()\n" + "  %code = add i32 %s, 128\n" +
+        stdio_forget(v) + "  call void @salam_out_flush_l()\n" + "  %code = add i32 %s, 128\n" +
         "  call void @exit(i32 %code)\n" + "  ret void\n" + "}\n"
 end
 
@@ -928,7 +947,7 @@ func outbuf_extra(v &: Lv): str:
         "@salam_ob_null = private unnamed_addr constant [7 x i8] c\"(null)\\00\"\n" +
         "define internal void @salam_out_flush_fd_l(i32 %fd) nounwind {\n" + "entry:\n" +
         "  %n = load i64, ptr @salam_obn\n" + "  %z = icmp eq i64 %n, 0\n" +
-        "  br i1 %z, label %done, label %do\n" + "do:\n" + wpre(
+        "  br i1 %z, label %done, label %do\n" + "do:\n" + stdio_sync_call(v) + wpre(
             v, "%n", "%nw"
         ) + "  %r = call " + u + " @" + write_name(v) + "(i32 %fd, ptr @salam_ob, " + u + " " +
         wref(
@@ -973,7 +992,14 @@ func outbuf_extra(v &: Lv): str:
         "  call void @salam_out_write(ptr %b, i64 1)\n" + "  ret void\n" + "}\n"
 end
 
+func stdio_sync_call(v &: Lv): str:
+    ret v.freestanding ? "" : "  call void @salam_stdio_sync()\n"
+end
+
 func emit_outbuf(v &: Lv):
+    if not v.freestanding:
+        need(v, LV_H_STDIO)
+    end
     out_hg(
         v,
         "@salam_ob = internal global [65536 x i8] zeroinitializer\n" +
@@ -992,7 +1018,7 @@ func emit_outbuf(v &: Lv):
             "  %over = icmp ugt i64 %sum, 65536\n" + "  br i1 %over, label %flush, label %chk\n" +
             "flush:\n" + "  call void @salam_out_flush_l()\n" + "  br label %chk\n" + "chk:\n" +
             "  %big = icmp uge i64 %n, 65536\n" + "  br i1 %big, label %direct, label %copy\n" +
-            "direct:\n" + wpre(
+            "direct:\n" + stdio_sync_call(v) + wpre(
                 v, "%n", "%ndw"
         ) + "  %rd = call " + v.usize + " @" + write_name(v) + "(i32 1, ptr %s, " + v.usize + " " +
             wref(
@@ -1099,6 +1125,8 @@ func need(v &: Lv, which: int):
         emit_u8find(v)
     else which == LV_H_ASCIIDIG:
         emit_asciidig(v)
+    else which == LV_H_STRTOD:
+        emit_strtod(v)
     else which == LV_H_PIECE:
         emit_piece(v)
     else which == LV_H_STDIO:

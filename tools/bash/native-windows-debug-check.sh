@@ -2,7 +2,8 @@
 # Checks the native backend's -g output for Windows targets.
 #
 # For x86-64 and i686 Windows, with each linker, it builds a small program
-# with and without -g and requires that the two .text sections are
+# with and without -g and requires that no loaded section changes size or
+# address, that the two .text sections are
 # byte-identical, that the -g build runs under wine with the same output,
 # that the line table and DW_TAG_subprogram entries name the program's own
 # source and functions, and, on i686 (which has no .pdata to unwind with),
@@ -97,6 +98,19 @@ for triple in x86_64-w64-windows-gnu i686-w64-windows-gnu; do
         objcopy -O binary -j .text "$d/dbg.exe" "$d/t2"
         if ! cmp -s "$d/t1" "$d/t2"; then
             bad "$tag (-g changed .text)"
+            echo "plain $(wc -c <"$d/t1") bytes, -g $(wc -c <"$d/t2") bytes"
+            for e in plain dbg; do
+                objdump -d --no-show-raw-insn -j .text "$d/$e.exe" | sed -n '/>:$/,$p' >"$d/$e.s"
+            done
+            diff "$d/plain.s" "$d/dbg.s" | head -n 40
+            continue
+        fi
+        for e in plain dbg; do
+            objdump -h "$d/$e.exe" | awk '$2 ~ /^\.(text|data|rdata|pdata|xdata|bss|idata|tls)$/ { print $2, $3, $4 }' >"$d/$e.sec"
+        done
+        if ! cmp -s "$d/plain.sec" "$d/dbg.sec"; then
+            bad "$tag (-g resized or moved a loaded section)"
+            diff "$d/plain.sec" "$d/dbg.sec"
             continue
         fi
         (cd "$d" && wine plain.exe 2>/dev/null | tr -d '\r' >out1)

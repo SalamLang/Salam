@@ -29,11 +29,89 @@ func writeback_receiver(
     end
 end
 
+func hold_value(ip &: Interp, a &: at.Ast, env: int, n: int):
+    v := eval(ip, a, env, n)
+    ip.held_node.Push(n)
+    ip.held_env.Push(env)
+    ip.held_val.Push(v)
+end
+
+func release_held(ip &: Interp, mark: int):
+    until ip.held_val.Len() > mark:
+        _v := ip.held_val.Pop()
+        _n := ip.held_node.Pop()
+        _e := ip.held_env.Pop()
+    end
+end
+
+func hold_place_parts(ip &: Interp, a &: at.Ast, env: int, place: int):
+    mut parts := Vector {} as Vector<int>
+    defer parts.Free()
+    mut cur := place
+    mut indexed := false
+    until cur != 0 and (at.KindOf(a, cur) == at.AST_INDEX or at.KindOf(a, cur) == at.AST_MEMBER):
+        if at.KindOf(a, cur) == at.AST_INDEX:
+            indexed = true
+        end
+        parts.Push(cur)
+        cur = at.At(a, cur).a
+    end
+    if not indexed:
+        ret
+    end
+    if cur != 0 and vc_effect(a, cur):
+        hold_value(ip, a, env, cur)
+    end
+    mut i := parts.Len()
+    until i > 0 and not ip.failed:
+        i--
+        p := parts.Get(i)
+        if at.KindOf(a, p) != at.AST_INDEX:
+            continue
+        end
+        if at.At(a, p).user_index and p != place:
+            hold_value(ip, a, env, p)
+        else vc_effect(a, at.At(a, p).b):
+            hold_value(ip, a, env, at.At(a, p).b)
+        end
+    end
+end
+
+func ref_temporary(a &: at.Ast, arg: int): bool:
+    an := at.At(a, arg)
+    if not an.ref_arg or an.ref_arg_ptr or str.StartsWith(an.type_str, "dyn ") or str.EndsWith(
+        an.type_str, "*"
+    ) or str.EndsWith(an.type_str, "]"):
+        ret false
+    end
+    ret an.kind == at.AST_CALL or an.user_index
+end
+
+func temporary_receiver(a &: at.Ast, obj: int): bool:
+    ts := at.At(a, obj).type_str
+    ret not str.EndsWith(ts, "*") and not str.StartsWith(ts, "dyn ") and at.IsTemporaryPlace(a, obj)
+end
+
+func receiver_value(ip &: Interp, a &: at.Ast, obj: int, v: Value): Value:
+    if v.kind == VAL_STRUCT and temporary_receiver(a, obj):
+        ret val_copy_deep(ip, v)
+    end
+    ret v
+end
+
 func eval_args(
     ip &: Interp, a &: at.Ast, env: int, call: int, out &: Vector<Value>
 ):
     repeat at.ChildCount(a, call) in i:
-        out.Push(eval(ip, a, env, at.Child(a, call, i)))
+        arg := at.Child(a, call, i)
+        if at.At(a, arg).ref_arg and not at.At(a, arg).user_index:
+            hold_place_parts(ip, a, env, arg)
+        end
+        mut v := eval(ip, a, env, arg)
+        if ref_temporary(a, arg) and v.kind == VAL_STRUCT:
+            v = val_copy_deep(ip, v)
+        end
+        out.Push(v)
         if ip.failed:
             ret
         end
@@ -366,6 +444,7 @@ func eval_call(ip &: Interp, a &: at.Ast, env: int, n: int): Value:
                 end
             end
         end
+        hold_place_parts(ip, a, env, obj)
         mut recvr := eval(ip, a, env, obj)
         if ip.failed:
             ret val_null()
@@ -377,6 +456,10 @@ func eval_call(ip &: Interp, a &: at.Ast, env: int, n: int): Value:
             back_addr = recvr.pa
             back_ts = recvr.s
             recvr = interp_mem_load(ip, a, back_addr, back_ts)
+        end
+        if temporary_receiver(a, obj):
+            recvr = receiver_value(ip, a, obj, recvr)
+            back_addr = 0 as i64
         end
         eval_args(ip, a, env, n, args)
         if ip.failed:
@@ -670,7 +753,7 @@ func eval_node(ip &: Interp, a &: at.Ast, env: int, n: int): Value:
             rt_error(ip, a, n, i18.Tr("signed integer overflow"))
             ret val_null()
         end
-        ret unary_value(ip, a, node.op, uav)
+        ret unary_value(ip, a, node.op, receiver_value(ip, a, node.a, uav))
     end
     if k == at.AST_INCDEC:
         mut loc := interp_resolve_loc(ip, a, env, node.a)
@@ -697,7 +780,10 @@ func eval_node(ip &: Interp, a &: at.Ast, env: int, n: int): Value:
         ret cast_value(ip, a, n, cav)
     end
     if k == at.AST_CALL:
-        ret eval_call(ip, a, env, n)
+        mark := ip.held_val.Len()
+        cr := eval_call(ip, a, env, n)
+        release_held(ip, mark)
+        ret cr
     end
     if k == at.AST_MEMBER:
         obj := node.a
@@ -739,7 +825,7 @@ func eval_node(ip &: Interp, a &: at.Ast, env: int, n: int): Value:
         end
         if iav.kind == VAL_STRUCT:
             stv := ip.sts.Get(iav.id)
-            m := struct_method(a, stv.def, "operator_index")
+            m := struct_op_method(a, stv.def, "operator_index", 1, node.ovl_decl)
             if m != 0:
                 idx0 := eval(ip, a, env, node.b)
                 if ip.failed:
@@ -749,6 +835,7 @@ func eval_node(ip &: Interp, a &: at.Ast, env: int, n: int): Value:
                 denv := find_def_env(ip, m)
                 mut ia := Vector {} as Vector<Value>
                 ia.Push(idx0)
+                iav = receiver_value(ip, a, node.a, iav)
                 r := call_func(ip, a, m, denv != 0 ? denv : ip.globals, true, iav, ia)
                 ia.Free()
                 ret r
@@ -999,7 +1086,9 @@ end
 
 func binary_values(ip &: Interp, a &: at.Ast, n: int, op: int, av: Value, bv: Value): Value:
     mut found := false
-    r := try_struct_op(ip, a, op, av, bv, true, found)
+    decl := n != 0 ? at.At(a, n).ovl_decl : 0
+    lv := n != 0 ? receiver_value(ip, a, at.At(a, n).a, av) : av
+    r := try_struct_op(ip, a, op, lv, bv, true, decl, found)
     if found:
         ret r
     end
@@ -1027,7 +1116,7 @@ end
 func unary_value(ip &: Interp, a &: at.Ast, op: int, uav: Value): Value:
     if uav.kind == VAL_STRUCT:
         mut ufound := false
-        ur := try_struct_op(ip, a, op, uav, val_null(), false, ufound)
+        ur := try_struct_op(ip, a, op, uav, val_null(), false, 0, ufound)
         if ufound:
             ret ur
         end

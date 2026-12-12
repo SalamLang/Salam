@@ -50,6 +50,7 @@ mut g_pending := Vector {} as Vector<Pending>
 mut g_job_index := ""
 mut g_client_name := ""
 mut g_pull_diags := false
+mut g_create_files := false
 
 struct Doc:
     pub uri: str = ""
@@ -272,6 +273,7 @@ func caps_json(): str:
     jw_kobj(j, "codeActionProvider")
     jw_karr(j, "codeActionKinds")
     jw_vstr(j, "quickfix")
+    jw_vstr(j, "refactor.extract")
     jw_end_arr(j)
     jw_end_obj(j)
     jw_bool(j, "selectionRangeProvider", true)
@@ -1767,8 +1769,53 @@ func on_code_action(id: str, params: value.Value):
             end
         end
     end
+    if g_create_files and wants_kind(obj(obj(params, "context"), "only"), "refactor.extract"):
+        extract_component(d, obj(params, "range"), acts)
+    end
     send_result(id, "[" + str.Join(acts, ",") + "]")
     acts.Free()
+end
+
+func wants_kind(only: value.Value, kind: str): bool:
+    if not value.IsArray(only) or value.ArrayLen(only) == 0:
+        ret true
+    end
+    repeat value.ArrayLen(only) in i:
+        asked := value.AsString(value.ArrayGet(only, i))
+        if str.Equals(kind, asked) or str.StartsWith(kind, asked + "."):
+            ret true
+        end
+    end
+    ret false
+end
+
+func creates_files(edit: value.Value): bool:
+    ops := obj(edit, "resourceOperations")
+    if not value.IsArray(ops):
+        ret false
+    end
+    repeat value.ArrayLen(ops) in i:
+        if str.Equals(value.AsString(value.ArrayGet(ops, i)), "create"):
+            ret true
+        end
+    end
+    ret false
+end
+
+func extract_component(d: Doc, range: value.Value, acts &: Vector<str>):
+    head := obj(range, "start")
+    tail := obj(range, "end")
+    mut li := line_index(d.text)
+    s := li_offset(li, vint(head, "line", 0), vint(head, "character", 0))
+    e := li_offset(li, vint(tail, "line", 0), vint(tail, "character", 0))
+    li_free(li)
+    if e <= s:
+        ret
+    end
+    action := ex_action(d.uri, d.path, d.text, d.version, s, e)
+    if str.Len(action) > 0:
+        acts.Push(action)
+    end
 end
 
 func hint_for(
@@ -2067,6 +2114,9 @@ func handle(text: str): int:
             obj(obj(params, "capabilities"), "textDocument"), "diagnostic"
         )
         note_roots(params)
+        g_create_files = creates_files(
+            obj(obj(obj(params, "capabilities"), "workspace"), "workspaceEdit")
+        )
         loc := vstr(params, "locale")
         if str.StartsWith(loc, "fa") and not value.ObjectHas(
             obj(params, "initializationOptions"), "messages"

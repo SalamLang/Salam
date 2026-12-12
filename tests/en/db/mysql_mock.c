@@ -273,3 +273,24 @@ const char *mysql_get_server_info(void *conn)
     (void)conn;
     return "mock-server";
 }
+
+int32_t mysql_server_init(int32_t argc, void *argv, void *groups)
+{
+    (void)argc;
+    (void)argv;
+    (void)groups;
+    return 0;
+}
+
+void mysql_server_end(void)
+{
+}
+
+unsigned char mysql_thread_init(void)
+{
+    return 0;
+}
+
+void mysql_thread_end(void)
+{
+}

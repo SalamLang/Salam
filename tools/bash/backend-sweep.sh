@@ -172,7 +172,7 @@ for section in $SECTIONS; do
                     --no-color --log-level=error --lang="$lang" </dev/null 2>&1 3>&-) >"$WORK/run.out"
                 rc=$?
                 exec 2>&3 3>&-
-                got=$(tr -d '\r' <"$WORK/run.out")
+                got=$(tr -d '\r' <"$WORK/run.out" | sed -E 's/^\[[^]]*\]\[DRIVER\]\[ERROR\] //')
                 ;;
             js)
                 # shellcheck disable=SC2086

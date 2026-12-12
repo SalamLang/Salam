@@ -2,11 +2,11 @@
 
 Status: batch 1 (folders, `[web]`, placement warnings, `salam new`, one
 starter), batch 2 (`load`, E308, E309, W319) and batch 4 (size warnings,
-`[lint]`, portability W320, W327, W328) implemented 2026-12-11, and
-`salam fix --structure` from batch 5 and batch 3 on 2026-12-12; the language
-server action of batch 5 and batch 6 are proposed. Builds on `UI_DSL.md`, `ROUTING.md` and
-`SERVER.md`; where this file and those disagree, this file wins for project
-layout, render modes and data loading.
+`[lint]`, portability W320, W327, W328) implemented 2026-12-11, and batch 3
+and batch 5 (`salam fix --structure`, "Extract component") on 2026-12-12;
+batch 6 is proposed. Builds on `UI_DSL.md`, `ROUTING.md` and `SERVER.md`;
+where this file and those disagree, this file wins for project layout, render
+modes and data loading.
 
 ## Goal
 

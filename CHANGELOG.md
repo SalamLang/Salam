@@ -59,6 +59,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- The interpreter (`--backend=vm` and `--backend=tree`) passes `""` to a C function for a zeroed `str`, as a native build does; it passed a null pointer, so `os.Env(p.name)` or any other C call with such a string crashed. An explicit `null` argument is still passed as a null pointer (#5317).
 - The interpreter (`--backend=vm` and `--backend=tree`) passes a struct that lies in raw memory to a `&:` parameter by reference, like a native build: `bump(p[0])` or `LinkRead(this.link[0], ...)` used to work on a copy that was stored back when the function returned, which overwrote writes made in the meantime, also by other threads, and corrupted memory in `net.trojan` servers (#5315).
 - An event handler written as a statement or a call (`click = n++`, `click = bump(2)`) builds again; it failed with a false E062 about a parameter named `event` (#5303).
 - `salam check` of a file of a page project (`main.salam`, or a file under `pages/`, `components/`, `server/` or `stores/`) now finds the project from the path of that file and judges it the way the build does, from any folder, so helpers, stores and other components are no longer reported as unknown. Errors in a component that no route uses and in a server func body are reported as well (#5205).

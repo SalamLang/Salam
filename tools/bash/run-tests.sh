@@ -1389,6 +1389,13 @@ if want general; then
                 def="--libpath=$clib $def"
             fi
             add_job build "general/$lang/$name" "$f" "$lang" "$exp" "${def:--}"
+            case "$HOST_OS:$name" in
+            linux:operand_order*)
+                if command -v clang >/dev/null 2>&1; then
+                    add_job build "general/$lang/$name/clang" "$f" "$lang" "$exp" "--backend=c --cc=clang"
+                fi
+                ;;
+            esac
         done
     done
 fi

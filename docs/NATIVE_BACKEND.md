@@ -368,7 +368,7 @@ instruction selection: `float` and `double` are retyped to `i32` and `i64`
 becomes a call to the compiler-rt style helper (`__addsf3`, `__muldf3`,
 `__ltdf2`, `__floatsidf`, `__fixdfdi`, `__extendsfdf2`, and so on; `fmod` for
 remainder). Negation flips the sign bit. Atomic read-modify-write operations
-are plain loads and stores, which is correct for one hart (the helpers
+are plain loads and stores, which is correct for one hardware thread (the helpers
 `__salam_rmw8_*` and `__salam_cas8` for 64-bit ones are emitted into the object).
 C structs go by value the ilp32 way: up to 8 bytes in one or two `a` registers
 (the first word in a register and the rest on the stack when only one is left),

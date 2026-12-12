@@ -201,11 +201,12 @@ func lv_compound_value(
     ret r
 end
 
-func lv_compound_index_set(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int): bool:
+func lv_index_update(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int, out2 &: Llv): bool:
     node := at.Get(a, n)
-    base_op := compound_base(node.op)
+    step := node.kind == at.AST_INCDEC
+    base_op := step ? tok.TK_EOF : compound_base(node.op)
     idxn := at.Get(a, node.a)
-    if base_op == tok.TK_EOF or idxn.a == 0 or idxn.b == 0:
+    if (not step and base_op == tok.TK_EOF) or idxn.a == 0 or idxn.b == 0:
         ret false
     end
     cts := at.Get(a, idxn.a).type_str
@@ -244,6 +245,12 @@ func lv_compound_index_set(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int): bool:
     gp0 := sm.ToString(s, gsg.params.Get(0))
     grts := sm.ToString(s, gsg.ret_type)
     get_ix := conv(v, s, a, ix, gp0)
+    if v.safe:
+        ixloc := vec_index_loc(v, a, node.a, cts)
+        if str.Len(ixloc) > 0:
+            irb.Call(v.ib, "", "void", "@salam_set_here", irb.Args1("ptr", ixloc))
+        end
+    end
     cur := new_tmp(v)
     irb.Call(
         v.ib,
@@ -252,7 +259,14 @@ func lv_compound_index_set(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int): bool:
         gsym(mangle(v, s, sname2, "operator_index", gsig)),
         irb.Args2("ptr", recv, ty_of(v, s, a, gp0), get_ix)
     )
-    rhs := lv_compound_value(v, s, a, n, base_op, cur, grts, p1)
+    mut rhs := ""
+    if step:
+        newv := lv_step(v, s, a, n, grts, cur)
+        out2 = make_llv(node.is_prefix ? newv : cur, grts)
+        rhs = conv(v, s, a, make_llv(newv, grts), p1)
+    else:
+        rhs = lv_compound_value(v, s, a, n, base_op, cur, grts, p1)
+    end
     set_ix := conv(v, s, a, ix, p0)
     irb.Call(
         v.ib,
@@ -281,8 +295,9 @@ func lv_assign(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int):
     ):
         ret
     end
+    mut done := Llv {}
     if node.op != tok.TK_ASSIGN and target_kind == at.AST_INDEX and
-        lv_compound_index_set(v, s, a, n):
+        lv_index_update(v, s, a, n, done):
         ret
     end
     addr := lv_addr_of(v, s, a, target)

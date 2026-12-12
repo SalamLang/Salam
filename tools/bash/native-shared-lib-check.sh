@@ -329,11 +329,20 @@ check_shape() {
 build_lib "$work/m" native || exit 1
 build_lib "$work/r" native || exit 1
 if [ "$KIND" = macho ]; then
+    mkdir -p "$work/mc"
+    (cd "$work/mc" && SALAM_STD="$ROOT/std" "$SALAM" build "$ROOT/tools/linker/macho_check.salam" --output="$work/macho_check" --log-level=error >"$work/mc.log" 2>&1) || {
+        echo "FAIL $TRIPLE: cannot build macho_check: $(head -c 300 "$work/mc.log")"
+        exit 1
+    }
     for so in "$work/m/libmathlib.dylib" "$work/r/librichlib.dylib"; do
         name=$(basename "$so")
+        if ! "$work/macho_check" sig "$so" >"$work/sig.log" 2>&1; then
+            echo "FAIL $TRIPLE: $name has a bad code signature: $(head -c 300 "$work/sig.log")"
+            fail=1
+        fi
         if ! command -v llvm-objdump >/dev/null 2>&1; then
-            echo "native shared lib check ($TRIPLE): no llvm-objdump, the structure checks were skipped"
-            break
+            echo "native shared lib check ($TRIPLE): no llvm-objdump, the structure checks of $name were skipped"
+            continue
         fi
         hdr=$(llvm-objdump --macho --private-headers "$so")
         case "$hdr" in *" DYLIB "*) ;; *)
@@ -359,18 +368,20 @@ if [ "$KIND" = macho ]; then
                 fail=1
             fi
         done
-        if [ ! -x "$work/macho_check" ]; then
-            mkdir -p "$work/mc"
-            (cd "$work/mc" && SALAM_STD="$ROOT/std" "$SALAM" build "$ROOT/tools/linker/macho_check.salam" --output="$work/macho_check" --log-level=error >"$work/mc.log" 2>&1) || {
-                echo "FAIL $TRIPLE: cannot build macho_check: $(head -c 300 "$work/mc.log")"
-                fail=1
-            }
-        fi
-        if ! "$work/macho_check" sig "$so" >"$work/sig.log" 2>&1; then
-            echo "FAIL $TRIPLE: $name has a bad code signature: $(head -c 300 "$work/sig.log")"
+    done
+    if (cd "$work" && SALAM_STD="$ROOT/std" "$SALAM" build "$ROOT/tests/en/stdlib/image_demo.salam" --backend=native "$TFLAG" --output="$work/big" --log-level=error >"$work/big.log" 2>&1); then
+        if [ "$(wc -c <"$work/big")" -le 262144 ]; then
+            echo "FAIL $TRIPLE: the large executable is too small to hash its pages in parallel"
             fail=1
         fi
-    done
+        if ! "$work/macho_check" sig "$work/big" >"$work/sig.log" 2>&1; then
+            echo "FAIL $TRIPLE: a large executable has a bad code signature: $(head -c 300 "$work/sig.log")"
+            fail=1
+        fi
+    else
+        echo "FAIL $TRIPLE: cannot build a large executable: $(head -c 300 "$work/big.log")"
+        fail=1
+    fi
     if command -v clang >/dev/null 2>&1 && command -v ld64.lld >/dev/null 2>&1; then
         march=$ARCH
         [ "$ARCH" = aarch64 ] && march=arm64

@@ -87,6 +87,18 @@ func ref_temporary(a &: at.Ast, arg: int): bool:
     ret an.kind == at.AST_CALL or an.user_index
 end
 
+func temporary_receiver(a &: at.Ast, obj: int): bool:
+    ts := at.At(a, obj).type_str
+    ret not str.EndsWith(ts, "*") and not str.StartsWith(ts, "dyn ") and at.IsTemporaryPlace(a, obj)
+end
+
+func receiver_value(ip &: Interp, a &: at.Ast, obj: int, v: Value): Value:
+    if v.kind == VAL_STRUCT and temporary_receiver(a, obj):
+        ret val_copy_deep(ip, v)
+    end
+    ret v
+end
+
 func eval_args(
     ip &: Interp, a &: at.Ast, env: int, call: int, out &: Vector<Value>
 ):
@@ -445,6 +457,10 @@ func eval_call(ip &: Interp, a &: at.Ast, env: int, n: int): Value:
             back_ts = recvr.s
             recvr = interp_mem_load(ip, a, back_addr, back_ts)
         end
+        if temporary_receiver(a, obj):
+            recvr = receiver_value(ip, a, obj, recvr)
+            back_addr = 0 as i64
+        end
         eval_args(ip, a, env, n, args)
         if ip.failed:
             ret val_null()
@@ -737,7 +753,7 @@ func eval_node(ip &: Interp, a &: at.Ast, env: int, n: int): Value:
             rt_error(ip, a, n, i18.Tr("signed integer overflow"))
             ret val_null()
         end
-        ret unary_value(ip, a, node.op, uav)
+        ret unary_value(ip, a, node.op, receiver_value(ip, a, node.a, uav))
     end
     if k == at.AST_INCDEC:
         mut loc := interp_resolve_loc(ip, a, env, node.a)
@@ -819,6 +835,7 @@ func eval_node(ip &: Interp, a &: at.Ast, env: int, n: int): Value:
                 denv := find_def_env(ip, m)
                 mut ia := Vector {} as Vector<Value>
                 ia.Push(idx0)
+                iav = receiver_value(ip, a, node.a, iav)
                 r := call_func(ip, a, m, denv != 0 ? denv : ip.globals, true, iav, ia)
                 ia.Free()
                 ret r
@@ -1070,7 +1087,8 @@ end
 func binary_values(ip &: Interp, a &: at.Ast, n: int, op: int, av: Value, bv: Value): Value:
     mut found := false
     decl := n != 0 ? at.At(a, n).ovl_decl : 0
-    r := try_struct_op(ip, a, op, av, bv, true, decl, found)
+    lv := n != 0 ? receiver_value(ip, a, at.At(a, n).a, av) : av
+    r := try_struct_op(ip, a, op, lv, bv, true, decl, found)
     if found:
         ret r
     end

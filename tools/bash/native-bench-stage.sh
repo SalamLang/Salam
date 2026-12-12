@@ -14,6 +14,10 @@
 # instead of falling back to the system's and timing two libraries against each
 # other. macOS and Windows builds of both backends use the system library.
 #
+# On AArch64 Linux clang turns on outline atomics once a cross gcc is
+# installed. Those are helpers in libgcc that Salam's C library does not have,
+# so the clang builds there turn them off.
+#
 # The clang builds of x86 targets are given a CPU, because the default of the
 # clang at hand is not always what the native backend targets: clang 18 for
 # x86_64-apple-macos takes core2, which divides 64-bit numbers the slow way,
@@ -55,19 +59,22 @@ if [ "${NATIVE_BENCH_CLANG:-}" = 1 ]; then
             break
         fi
     done
+    ccflag=
     case "$TRIPLE" in
     x86_64-*)
         cpu=--cpu=x86-64
         echo "clang builds are for -march=x86-64"
         ;;
-    i[3-6]86-*)
+    i[3-6]86-*) ccflag=-march=pentium4 ;;
+    aarch64-*linux*) ccflag=-mno-outline-atomics ;;
+    esac
+    if [ -n "$ccflag" ]; then
         mkdir -p "$DIR/cc"
-        printf '#!/bin/sh\nexec "%s" "$@" -march=pentium4\n' "$real" >"$DIR/cc/clang-22"
+        printf '#!/bin/sh\nexec "%s" "$@" %s\n' "$real" "$ccflag" >"$DIR/cc/clang-22"
         chmod +x "$DIR/cc/clang-22"
         ccpath=$DIR/cc:$PATH
-        echo "clang builds are for -march=pentium4"
-        ;;
-    esac
+        echo "clang builds get $ccflag"
+    fi
 fi
 for p in "$ROOT"/benchmark/programs/[0-9][0-9]_*/prog.salam "$DIR/00_empty/prog.salam"; do
     b=$(basename "$(dirname "$p")")

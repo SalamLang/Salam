@@ -8,9 +8,29 @@
 | `glibc`  | glibc, through the `<arch>-linux-gnu` target                                    |
 | `musl`   | musl, through the `<arch>-linux-musl` target (static)                           |
 | `system` | whatever the host uses today                                                    |
-| `auto`   | the default; `system` for now                                                   |
+| `auto`   | the default: `salam` when the program can use it, else `system`                 |
 
-`$SALAM_LIBC` sets the default when `--libc` is not given.
+`$SALAM_LIBC` sets the default when `--libc` is not given; `SALAM_LIBC=system`
+brings back the system C library for every build.
+
+## What `auto` picks
+
+`auto` uses `salam` for an executable built for Linux on x86_64, aarch64 or
+riscv64 with the native or LLVM backend. It uses `system` for other targets,
+the C backend, `--asan`, libraries and object files, `--cc` or
+`--linker=system`, and extra object files on the command line.
+
+A program it starts with `salam` is built again with the system C library,
+with one info line saying why, when:
+
+- it links a C library other than the `m`, `c`, `pthread`, `rt` and `util`
+  that `std/libc` stands in for (`link static "z"`, `link dynamic "sqlite3"`,
+  `os.dl`'s `link dynamic "dl"`), or
+- it calls a C function `std/libc` does not define.
+
+`--libc=salam` keeps the strict behaviour: the same cases are errors, except
+`link dynamic "dl"`, which links the `std/libc` stubs (loading a library then
+fails at runtime).
 
 ```sh
 salam build app.salam --libc=salam -o app
@@ -25,7 +45,8 @@ distribution, glibc version or musl. Cross builds need no sysroot either:
 
 ## Deploying a Linux program
 
-A plain `salam build app.salam` on Linux x86-64 links the host's glibc
+A program built with `--libc=system`, or one that `auto` builds with the
+system C library, links the host's glibc on Linux x86-64
 dynamically (`ld-linux-x86-64.so.2`, `libc.so.6`, `libm.so.6`). The version
 tags the binary asks for come from the glibc it was linked against, symbol by
 symbol, so the minimum glibc of the result is the highest tag among the symbols
@@ -393,11 +414,9 @@ faster on short and medium blocks (they use vector registers).
 - No `/etc/nsswitch.conf`: hosts are looked up in `/etc/hosts` and DNS only,
   in both directions (`getaddrinfo` and `getnameinfo`).
 - `link` libraries cannot be used: a C library is built against a C library.
-- When a program uses a C function `std/libc` does not define, the link fails
-  and the error names the function; build that program with `--libc=system`.
-
-Once the coverage is wide enough, `auto` will choose `salam` on Linux and fall
-back to the system C library for programs that need something it lacks.
+- When a program uses a C function `std/libc` does not define, a
+  `--libc=salam` link fails and the error names the function; the default
+  `auto` builds that program with the system C library instead.
 
 ## Adding a function
 

@@ -357,13 +357,14 @@ if [ "$lang" = fa ]; then
 SRC
     cat >"$native/components/unused.salam" <<'SRC'
 // زبان: فارسی
-وارد کن ریاضی
+واردسازی ریاضی
+واردسازی زمان
 
 تابع آرایش(متن: رشته): رشته:
     برگشت "کارت " + متن
 پایان
 
-همگانی بخش بی‌استفاده:
+همگانی بخش بی‌استفاده(هنگام: زمان.تاریخ زمان):
     پاراگراف:
         محتوا = آرایش("ب") + ریاضی.قدرمطلق(-۱)
     پایان
@@ -381,12 +382,13 @@ end
 SRC
     cat >"$native/components/unused.salam" <<'SRC'
 import math
+import time
 
 func decorate(s: str): str:
     ret "card " + s
 end
 
-pub component Unused:
+pub component Unused(at: time.DateTime):
     paragraph:
         content = decorate("b") + math.Abs(-1)
     end

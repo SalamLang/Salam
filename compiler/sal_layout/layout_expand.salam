@@ -836,20 +836,65 @@ func find_comp_from(ex &: LoExpand, name: str, prog: int): int:
     ret anyi
 end
 
-func lo_note_names(a &: at.Ast, nid: int, names &: HashMap<str, bool>, file: str):
+func lo_note_ref(
+    a &: at.Ast, names &: HashMap<str, bool>, bound &: Vector<str>, name: str, file: str
+):
+    if not names.Has(name):
+        ret
+    end
+    each b in bound:
+        if str.Equals(b, name):
+            ret
+        end
+    end
+    at.NotePruned(a, file, name, false)
+end
+
+func lo_note_names(
+    a &: at.Ast, nid: int, names &: HashMap<str, bool>, bound &: Vector<str>, file: str
+):
     if nid == 0:
         ret
     end
     n := at.Get(a, nid)
-    if n.kind == at.AST_IDENTIFIER and names.Has(n.name):
-        at.NotePruned(a, file, n.name, false)
+    mark := bound.Len()
+    if n.kind == at.AST_IDENTIFIER:
+        lo_note_ref(a, names, bound, n.name, file)
+    else n.kind == at.AST_TYPE or n.kind == at.AST_STRUCT_LIT:
+        dot := str.IndexOf(n.name, ".")
+        if dot > 0:
+            lo_note_ref(a, names, bound, str.Substr(n.name, 0, dot), file)
+        end
     end
-    lo_note_names(a, n.a, names, file)
-    lo_note_names(a, n.b, names, file)
-    lo_note_names(a, n.c, names, file)
-    lo_note_names(a, n.d, names, file)
-    each c in n.list:
-        lo_note_names(a, c, names, file)
+    if n.kind == at.AST_EACH:
+        lo_note_names(a, n.a, names, bound, file)
+        bound.Push(n.name)
+        if n.c != 0:
+            bound.Push(at.Get(a, n.c).name)
+        end
+        lo_note_names(a, n.b, names, bound, file)
+    else:
+        if n.kind == at.AST_LAMBDA or n.kind == at.AST_LAYOUT_COMPONENT:
+            each p in n.list:
+                if at.KindOf(a, p) == at.AST_PARAM:
+                    bound.Push(at.Get(a, p).name)
+                end
+            end
+        end
+        lo_note_names(a, n.ty, names, bound, file)
+        lo_note_names(a, n.a, names, bound, file)
+        lo_note_names(a, n.b, names, bound, file)
+        lo_note_names(a, n.c, names, bound, file)
+        lo_note_names(a, n.d, names, bound, file)
+        each c in n.list:
+            lo_note_names(a, c, names, bound, file)
+            if at.KindOf(a, c) == at.AST_VAR_DECL:
+                bound.Push(at.Get(a, c).name)
+            end
+        end
+    end
+    until bound.Len() > mark:
+        _name := bound.Pop()
     end
 end
 
@@ -859,6 +904,8 @@ end
 func lo_note_component_uses(ex &: LoExpand, a &: at.Ast, program: int):
     mut names := HashMap {} as HashMap<str, bool>
     defer names.Free()
+    mut bound := Vector {} as Vector<str>
+    defer bound.Free()
     repeat at.ChildCount(a, program) in i:
         d := at.Get(a, at.Child(a, program, i))
         if d.kind == at.AST_FUNC_DEF:
@@ -878,7 +925,7 @@ func lo_note_component_uses(ex &: LoExpand, a &: at.Ast, program: int):
     repeat ex.comp_def.Len() in ci:
         file := ex.comp_file.Get(ci)
         if not sm.IsStdSource(file):
-            lo_note_names(a, ex.comp_def.Get(ci), names, file)
+            lo_note_names(a, ex.comp_def.Get(ci), names, bound, file)
         end
     end
 end
@@ -1176,14 +1223,22 @@ func lo_warn_braces(ex &: LoExpand, a &: at.Ast, nid: int, names &: Vector<str>,
         ret
     end
     n := at.Get(a, nid)
-    mark := names.Len()
     if n.kind == at.AST_EACH or n.kind == at.AST_REPEAT:
+        lo_warn_braces(ex, a, n.a, names, file)
+        lo_warn_braces(ex, a, n.c, names, file)
+        lo_warn_braces(ex, a, n.d, names, file)
+        mark := names.Len()
         if n.name.Len() > 0:
             names.Push(n.name)
         end
         if n.kind == at.AST_EACH and n.c != 0 and at.KindOf(a, n.c) == at.AST_IDENTIFIER:
             names.Push(at.Get(a, n.c).name)
         end
+        lo_warn_braces(ex, a, n.b, names, file)
+        until names.Len() > mark:
+            _name := names.Pop()
+        end
+        ret
     end
     if n.kind == at.AST_LITERAL and n.value_kind == tok.TV_STRING:
         each nm in names:
@@ -1213,9 +1268,6 @@ func lo_warn_braces(ex &: LoExpand, a &: at.Ast, nid: int, names &: Vector<str>,
     lo_warn_braces(ex, a, n.d, names, file)
     each c in n.list:
         lo_warn_braces(ex, a, c, names, file)
-    end
-    until names.Len() > mark:
-        _n := names.Pop()
     end
 end
 

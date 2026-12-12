@@ -17,7 +17,7 @@ import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createServer } from "node:net";
-import { createServer as createHttpServer } from "node:http";
+import { createServer as createHttpServer, get as httpGet } from "node:http";
 
 const serverPath = process.argv[2] && resolve(process.argv[2]);
 const repoRoot = resolve(process.argv[3] ?? process.cwd());
@@ -484,6 +484,66 @@ function freePort() {
   });
 }
 
+function visit(base, language, accept = "text/html") {
+  return new Promise((resolve, reject) => {
+    const target = new URL(base);
+    const headers = { Accept: accept };
+    if (language) headers["Accept-Language"] = language;
+    httpGet({ host: target.hostname, port: target.port, path: "/", headers }, (res) => {
+      res.resume();
+      resolve({ status: res.statusCode, location: res.headers.location ?? "" });
+    }).on("error", reject);
+  });
+}
+
+async function testGuideRedirect() {
+  console.log("guide redirect");
+  const port = await freePort();
+  const env = {
+    ...process.env,
+    SALAM_MCP_ROOT: repoRoot,
+    SALAM_MCP_BIN: compiler,
+    SALAM_MCP_HOST: "127.0.0.1",
+    SALAM_MCP_PORT: String(port),
+    SALAM_MCP_AUTH_URL: "http://127.0.0.1:1",
+    SALAM_MCP_AUTH_SECRET: "test-secret",
+  };
+  delete env.SALAM_MCP_RESOURCES;
+  const child = spawn(serverPath, ["--http"], { env, stdio: ["ignore", "ignore", "pipe"] });
+  const base = `http://127.0.0.1:${port}`;
+  try {
+    let up = false;
+    for (let i = 0; i < 100 && !up; i += 1) {
+      up = await fetch(`${base}/health`).then(
+        (res) => res.ok,
+        () => false,
+      );
+      if (!up) await new Promise((res) => setTimeout(res, 100));
+    }
+    if (!up) {
+      check("public server starts", false);
+      return;
+    }
+    const persian = await visit(base, "fa-IR,fa;q=0.9,en;q=0.8");
+    check(
+      "a Persian browser is redirected to the Persian guide",
+      persian.status === 302 && persian.location === "https://www.salamlang.ir/mcp/",
+    );
+    for (const language of ["en-US,en;q=0.9,fa;q=0.8", "de,fa;q=0.5", ""]) {
+      const other = await visit(base, language);
+      check(
+        `a browser preferring "${language}" is redirected to the English guide`,
+        other.status === 302 && other.location === "https://en.salamlang.ir/mcp/",
+      );
+    }
+    const weighted = await visit(base, "en;q=0.5,fa");
+    check("a later Persian tag with a higher weight wins", weighted.location === "https://www.salamlang.ir/mcp/");
+    check("a client that does not ask for HTML gets the page", (await visit(base, "fa", "*/*")).status === 200);
+  } finally {
+    child.kill();
+  }
+}
+
 async function testHttp() {
   console.log("http transport");
   const port = await freePort();
@@ -677,6 +737,8 @@ async function testHttp() {
       "the setup page is served",
       home.status === 200 && (await home.text()).includes("mcp.salamlang.ir/mcp"),
     );
+    const unsigned = await visit(base, "fa");
+    check("a server without sign-in shows its own page to a browser", unsigned.status === 200);
   } finally {
     child.kill();
   }
@@ -1079,6 +1141,7 @@ const suites = [
   testWeb,
   testSignIn,
   testHttp,
+  testGuideRedirect,
 ];
 for (const suite of suites) {
   await suite();

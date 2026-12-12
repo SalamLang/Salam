@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
-import { api, ApiError, rememberOAuth, type Integration, type Integrations, type TelegramLinkInfo, type TelegramStatus, type User } from "./api";
+import { api, ApiError, rememberOAuth, type Integration, type Integrations, type McpServer, type McpServers, type TelegramLinkInfo, type TelegramStatus, type User } from "./api";
 import { AuthForm } from "./Auth";
 import { Notice, Shell } from "./Connect";
 import { AppsPanel } from "./Apps";
 import { confirmDialog } from "./Confirm";
 import { fmtDate, fmtNum, initial } from "./format";
-import { IconFigma, IconGithub, IconKey, IconTelegram, IconTerminal } from "./icons";
+import { IconFigma, IconGithub, IconKey, IconPlug, IconTelegram, IconTerminal } from "./icons";
 import type { Theme } from "./theme";
 import { t } from "./i18n";
 import { Select } from "./Select";
@@ -420,6 +420,169 @@ function IntegrationCard({ item, storage, highlight, notify, onChange }: { item:
   );
 }
 
+function McpCard({ notify }: { notify: (msg: string, ok?: boolean) => void }) {
+  const [data, setData] = useState<McpServers | null>(null);
+  const [failed, setFailed] = useState(false);
+  const [name, setName] = useState("");
+  const [url, setUrl] = useState("");
+  const [token, setToken] = useState("");
+  const [busy, setBusy] = useState("");
+  const [error, setError] = useState("");
+  const [editing, setEditing] = useState<number | null>(null);
+
+  const clear = () => {
+    setEditing(null);
+    setName("");
+    setUrl("");
+    setToken("");
+    setError("");
+  };
+
+  const edit = (server: McpServer) => {
+    setEditing(server.id);
+    setName(server.name);
+    setUrl(server.url);
+    setToken("");
+    setError("");
+  };
+
+  const load = useCallback(async () => {
+    try {
+      setData(await api.mcpServers());
+      setFailed(false);
+    } catch {
+      setFailed(true);
+    }
+  }, []);
+
+  useEffect(() => {
+    load();
+  }, [load]);
+
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    setBusy("save");
+    setError("");
+    try {
+      const r = editing === null ? await api.addMcpServer(name.trim(), url.trim(), token.trim()) : await api.updateMcpServer(editing, { name: name.trim(), url: url.trim(), token: token.trim() });
+      clear();
+      notify(t(`${r.name} ذخیره شد. ابزارها: ${fmtNum(r.tools)}`, `${r.name} saved. Tools: ${fmtNum(r.tools)}`), true);
+      await load();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : t("وصل کردن ناموفق بود.", "Could not connect."));
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const toggle = async (server: McpServer) => {
+    setBusy(String(server.id));
+    try {
+      await api.updateMcpServer(server.id, { enabled: !server.enabled });
+      await load();
+    } catch (err) {
+      notify(err instanceof ApiError ? err.message : t("ذخیره‌ی تنظیم ناموفق بود.", "Could not save the setting."));
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const remove = async (id: number, server: string) => {
+    const ok = await confirmDialog({
+      title: t("حذف سرور MCP", "Remove MCP server"),
+      subject: server,
+      message: t("دستیار دیگر از ابزارهای این سرور استفاده نمی‌کند. توکن از سرور سلام پاک می‌شود.", "The assistant will no longer use this server's tools. The token is deleted from the Salam server."),
+      confirmLabel: t("حذف", "Remove"),
+      icon: "alert",
+    });
+    if (!ok) return;
+    setBusy(String(id));
+    try {
+      await api.removeMcpServer(id);
+      if (editing === id) clear();
+      await load();
+    } catch (err) {
+      notify(err instanceof ApiError ? err.message : t("جدا کردن ناموفق بود.", "Could not disconnect."));
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const servers = data?.servers ?? [];
+
+  return (
+    <ConnCard id="connect-mcp" icon={<IconPlug width={22} height={22} />} title={t("سرور MCP سفارشی", "Custom MCP server")} on={servers.length > 0} label={servers.length > 0 ? t(`${fmtNum(servers.length)} سرور وصل است`, `${fmtNum(servers.length)} connected`) : t("وصل نیست", "Not connected")} pending={data ? undefined : failed ? "error" : "loading"} onRetry={load}>
+      <p className="conn-about">
+        {t(
+          "سرور MCP خودتان را با نشانی و توکن شخصی وصل کنید تا دستیار در Salam Agent و گفت‌وگوهای ابری از ابزارهایش استفاده کند. ابزارهایی که فقط خواندنی نیستند پیش از اجرا از شما تأیید می‌گیرند.",
+          "Connect your own MCP server with its address and a personal token, and the assistant can use its tools in Salam Agent and in cloud chats. Tools that are not read only ask for your yes first.",
+        )}
+      </p>
+      {servers.length > 0 && (
+        <ul className="conn-accounts">
+          {servers.map((s) => (
+            <li key={s.id} className="conn-account">
+              <span className="conn-avatar" aria-hidden="true">
+                {initial(s.name)}
+              </span>
+              <div className="conn-account-main">
+                <strong>
+                  <bdi>{s.name}</bdi>
+                </strong>
+                <span className="conn-account-sub">
+                  <span dir="ltr" className="conn-handle">
+                    {s.url}
+                  </span>
+                  <span>{t(`ابزارها: ${fmtNum(s.tools)}`, `Tools: ${fmtNum(s.tools)}`)}</span>
+                  {!s.enabled && <span>{t("خاموش", "Off")}</span>}
+                </span>
+              </div>
+              <button type="button" className="button ghost small" disabled={busy !== ""} onClick={() => edit(s)}>
+                {t("ویرایش", "Edit")}
+              </button>
+              <button type="button" className="button ghost small" disabled={busy !== ""} onClick={() => toggle(s)}>
+                {s.enabled ? t("خاموش کن", "Turn off") : t("روشن کن", "Turn on")}
+              </button>
+              <button type="button" className="button danger small" disabled={busy !== ""} onClick={() => remove(s.id, s.name)}>
+                {busy === String(s.id) ? <span className="spinner" /> : t("حذف", "Remove")}
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+      {data && (editing !== null || servers.length < data.limit) && (
+        <form onSubmit={submit}>
+          <label className="field">
+            <span>{t("نام", "Name")}</span>
+            <input value={name} onChange={(e) => setName(e.target.value)} dir="auto" maxLength={40} autoComplete="off" />
+          </label>
+          <label className="field">
+            <span>{t("نشانی سرور", "Server address")}</span>
+            <input type="url" value={url} onChange={(e) => setUrl(e.target.value)} dir="ltr" placeholder="https://example.com/mcp" autoComplete="off" spellCheck={false} />
+          </label>
+          <label className="field">
+            <span>{t("توکن شخصی (اختیاری)", "Personal token (optional)")}</span>
+            <input type="password" value={token} onChange={(e) => setToken(e.target.value)} dir="ltr" placeholder={editing === null ? "" : t("خالی یعنی همان توکن قبلی", "Empty keeps the current token")} autoComplete="off" spellCheck={false} />
+          </label>
+          {error && (
+            <div className="form-error" role="alert">
+              {error}
+            </div>
+          )}
+          <button type="submit" className="button primary conn-wide" disabled={busy !== "" || !name.trim() || !url.trim()}>
+            {busy === "save" ? <span className="spinner" /> : editing === null ? t("وصل کن", "Connect") : t("ذخیره‌ی تغییرات", "Save changes")}
+          </button>
+          {editing !== null && (
+            <button type="button" className="button ghost conn-wide" onClick={clear}>
+              {t("انصراف", "Cancel")}
+            </button>
+          )}
+        </form>
+      )}
+    </ConnCard>
+  );
+}
+
 export function Connections({ notify }: { notify: (msg: string, ok?: boolean) => void }) {
   const [integrations, setIntegrations] = useState<Integrations | null>(() => integrationsLoader.peek());
   const [status, setStatus] = useState<TelegramStatus | null>(() => telegramLoader.peek());
@@ -565,6 +728,7 @@ export function Connections({ notify }: { notify: (msg: string, ok?: boolean) =>
           : (["github", "figma"] as const).map((id) => (
               <ConnCard key={id} id={`connect-${id}`} icon={PROVIDERS[id].icon} title={PROVIDERS[id].name} on={false} label="" highlight={focus === id} pending={integError ? "error" : "loading"} onRetry={loadIntegrations} />
             ))}
+        <McpCard notify={notify} />
         {integrations?.sandbox && (
           <ConnCard id="sandbox" icon={<IconTerminal width={22} height={22} />} title={t("محیط اجرای ابری", "Cloud sandbox")} on label={t("فعال", "On")}>
             <p className="conn-about">{t("هر گفت‌وگو یک محیط لینوکسی خصوصی دارد که دستورها در آن اجرا می‌شوند. در تلگرام همه‌ی گفت‌وگوها و در سایت گفت‌وگوهایی که گزینه‌اش را روشن کنید از آن استفاده می‌کنند.", "Every chat has its own private Linux sandbox where commands run. In Telegram every chat uses it; on the site, chats where you turn the option on do.")}</p>

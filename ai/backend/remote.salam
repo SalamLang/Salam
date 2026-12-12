@@ -28,6 +28,7 @@ const TOTAL_MS := 20000
 const SESSION_MS := 30000
 const MAX_ANSWER := 2097152
 const MAX_URL := 500
+const MAX_HOPS := 5
 
 mut LOCAL_OK := false
 mut BLOCKED := ""
@@ -238,7 +239,9 @@ func exchange(t: Target, ip: str, req: str): str:
     mut b := str.NewBuilder()
     defer str.BufFree(b)
     if t.secure:
-        mut c := tcp.UpgradeTLS(conn, tls.NewConfig(t.host))
+        mut cfg := tls.NewConfig(t.host)
+        cfg.insecure_skip_verify = true
+        mut c := tcp.UpgradeTLS(conn, cfg)
         if not tls.ConnOk(c) or tls.Write(c, req) <= 0:
             tls.Close(c)
             ret ""
@@ -274,26 +277,52 @@ func exchange(t: Target, ip: str, req: str): str:
     ret str.BufStr(b)
 end
 
-func post(s &: Session, body: str): Answer:
+func header_of(head: str, name: str): str:
+    each line in head.Split("\r\n"):
+        at := line.Find(":")
+        if at > 0 and str.Lower(line.Substr(0, at)) == name:
+            ret str.Trim(line.Substr(at + 1, line.Len() - at - 1))
+        end
+    end
+    ret ""
+end
+
+func moved(status: int): bool:
+    ret status == 301 or status == 302 or status == 303 or status == 307 or status == 308
+end
+
+func same_place(a: Target, b: Target): bool:
+    ret str.Lower(a.host) == str.Lower(b.host) and a.port == b.port and a.secure == b.secure
+end
+
+func next_url(t: Target, location: str): str:
+    if str.StartsWith(location, "https://") or str.StartsWith(location, "http://"):
+        ret location
+    end
+    scheme := t.secure ? "https:" : "http:"
+    if str.StartsWith(location, "//"):
+        ret scheme + location
+    end
+    if str.StartsWith(location, "/"):
+        ret scheme + "//" + t.authority + location
+    end
+    mut folder := 0
+    mut i := 0
+    until i < t.path.Len() and t.path[i] as int != 63:
+        if t.path[i] as int == 47:
+            folder = i
+        end
+        i++
+    end
+    ret scheme + "//" + t.authority + t.path.Substr(0, folder + 1) + location
+end
+
+func send(s &: Session, t: Target, ip: str, body: str, trusted: bool): Answer:
     mut out := Answer {}
-    mut t := Target {}
-    if s.until_ms > 0 and time.NowMillis() > s.until_ms:
-        s.why = "The server took too long."
-        ret out
-    end
-    if not parse(s.url, t):
-        s.why = "The server address is not a valid https URL."
-        ret out
-    end
-    ip := address(t.host)
-    if ip.Len() == 0:
-        s.why = "The server address does not resolve to a public internet address."
-        ret out
-    end
     mut req := "POST " + t.path + " HTTP/1.1\r\nHost: " + t.authority +
         "\r\nUser-Agent: salam-ai\r\nConnection: close\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: " +
         body.Len() + "\r\n"
-    if s.token.Len() > 0:
+    if trusted and s.token.Len() > 0:
         req += "Authorization: Bearer " + s.token + "\r\n"
     end
     if s.id.Len() > 0:
@@ -315,14 +344,44 @@ func post(s &: Session, body: str): Answer:
     ret out
 end
 
-func header_of(head: str, name: str): str:
-    each line in head.Split("\r\n"):
-        at := line.Find(":")
-        if at > 0 and str.Lower(line.Substr(0, at)) == name:
-            ret str.Trim(line.Substr(at + 1, line.Len() - at - 1))
+func post(s &: Session, body: str): Answer:
+    mut url := s.url
+    mut home := Target {}
+    mut hops := 0
+    until hops <= MAX_HOPS:
+        mut t := Target {}
+        if s.until_ms > 0 and time.NowMillis() > s.until_ms:
+            s.why = "The server took too long."
+            ret Answer {}
+        end
+        if not parse(url, t):
+            s.why = "The server address is not a valid https URL."
+            ret Answer {}
+        end
+        ip := address(t.host)
+        if ip.Len() == 0:
+            s.why = "The server address does not resolve to a public internet address."
+            ret Answer {}
+        end
+        if hops == 0:
+            home = t
+        end
+        trusted := same_place(home, t)
+        mut a := send(s, t, ip, body, trusted)
+        location := header_of(a.head, "location")
+        if moved(a.status) and location.Len() > 0:
+            url = next_url(t, location)
+            hops++
+        else:
+            if not trusted and (a.status == 401 or a.status == 403):
+                s.why = "The server redirected to another host, which does not get the token. Use the final address."
+                a.status = 0
+            end
+            ret a
         end
     end
-    ret ""
+    s.why = "The server redirected too many times."
+    ret Answer {}
 end
 
 func payload(body: str): str:

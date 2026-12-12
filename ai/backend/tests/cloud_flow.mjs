@@ -365,6 +365,12 @@ async function main() {
   const gone = await api("DELETE", `/mcp-servers/${added.json.id}`, token);
   check("a custom MCP server can be removed", gone.res.status === 200 && (await api("GET", "/mcp-servers", token)).json.servers.length === 0, gone.json);
 
+  const followed = await api("POST", "/mcp-servers", token, { name: "moved", url: `${custom}-moved`, token: "custom_validtoken0123456789" });
+  check("a custom MCP server that redirects is followed", followed.res.status === 200 && followed.json.tools === 2, followed.json);
+  await api("DELETE", `/mcp-servers/${followed.json.id}`, token);
+  const away = await api("POST", "/mcp-servers", token, { name: "away", url: `${custom}-away`, token: "custom_validtoken0123456789" });
+  check("the token does not follow a redirect to another host", away.res.status === 400 && away.json.error === "connect", away.json);
+
   const deleted = await api("DELETE", `/chats/${chat}`, token);
   check("deleting a chat works", deleted.res.status === 200);
 

@@ -59,6 +59,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- An event handler written as a statement or a call (`click = n++`, `click = bump(2)`) builds again; it failed with a false E062 about a parameter named `event` (#5303).
 - `salam check` of a file of a page project (`main.salam`, or a file under `pages/`, `components/`, `server/` or `stores/`) now finds the project from the path of that file and judges it the way the build does, from any folder, so helpers, stores and other components are no longer reported as unknown. Errors in a component that no route uses and in a server func body are reported as well (#5205).
 - `salam check main.salam --fix` on a page project with routes no longer rewrites `Outlet:` to `output:` and component names to built-in elements (`AddForm:` to `form:`) before reporting no errors, which broke the project. `--fix` now checks a project file with its project, and `salam check . --fix` works there instead of stopping with exit code 2 (#5205).
 - A page, layout or component file can include a `lib/` helper itself; this used to fail with E001. Two include names for one file are accepted, and one name for two different files is the new error E447 (#5215).

@@ -1655,7 +1655,110 @@ func cg_vec_here(g &: Cg, a &: at.Ast, n: int, code: str): str:
     ret "(salam_set_here(" + loc + "), " + code + ")"
 end
 
+func cg_moves(s &: sm.Sema, a &: at.Ast, n: int): bool:
+    if n == 0:
+        ret false
+    end
+    nn := at.Get(a, n)
+    if nn.a == 0 or (nn.kind != at.AST_MEMBER and nn.kind != at.AST_INDEX):
+        ret false
+    end
+    bts := at.Get(a, nn.a).type_str
+    if cg_is_ptr_ts(bts):
+        ret false
+    end
+    if nn.kind == at.AST_MEMBER or str.Len(cg_array_ctype(bts)) > 0:
+        ret cg_moves(s, a, nn.a)
+    end
+    if nn.user_index or cg_is_slice_ts(bts) or str.Equals(bts, "str"):
+        ret false
+    end
+    mut sname := ""
+    ret cg_struct_of(s, bts, sname) != 0
+end
+
+func cg_moving_receiver(s &: sm.Sema, a &: at.Ast, n: int): int:
+    callee := at.Get(a, n).a
+    if callee == 0 or at.KindOf(a, callee) != at.AST_MEMBER:
+        ret 0
+    end
+    cn := at.Get(a, callee)
+    if not cg_moves(s, a, cn.a):
+        ret 0
+    end
+    objts := at.Get(a, cn.a).type_str
+    mut sname := ""
+    ssym := cg_struct_of(s, objts, sname)
+    if ssym == 0 or cg_is_ptr_ts(objts):
+        ret 0
+    end
+    msym := sm.LookupLocal(s, sm.SymAt(s, ssym).members, cn.name)
+    if msym == 0 or sm.SymAt(s, msym).kind != sm.SYM_METHOD:
+        ret 0
+    end
+    ret cn.a
+end
+
+func cg_late_ref(a &: at.Ast, n: int): bool:
+    an := at.Get(a, n)
+    ret an.ref_arg and not an.ref_arg_ptr
+end
+
+func cg_hold_place(g &: Cg, s &: sm.Sema, a &: at.Ast, n: int, call: int, held &: Vector<int>): str:
+    mut nodes := Vector {} as Vector<int>
+    defer nodes.Free()
+    cg_place_holds(g, s, a, n, call, nodes)
+    mut pre := ""
+    each h in nodes:
+        pre += cg_hold_arg(g, s, a, h, held)
+    end
+    ret pre
+end
+
+func cg_call_late(g &: Cg, s &: sm.Sema, a &: at.Ast, n: int): str:
+    args := at.Get(a, n).list
+    mut last := -1
+    repeat args.Len() in i:
+        if arg_has_effect(a, args.Get(i), 0):
+            last = i
+        end
+    end
+    recv := cg_moving_receiver(s, a, n)
+    mut late := recv != 0 and (last >= 0 or arg_has_effect(a, recv, 0))
+    if last >= 0:
+        each arg in args:
+            if cg_late_ref(a, arg) and cg_moves(s, a, arg):
+                late = true
+            end
+        end
+    end
+    if not late:
+        ret ""
+    end
+    mut held := Vector {} as Vector<int>
+    defer held.Free()
+    mut pre := ""
+    if recv != 0:
+        pre += cg_hold_place(g, s, a, recv, n, held)
+    end
+    repeat args.Len() in j:
+        arg := args.Get(j)
+        if cg_late_ref(a, arg):
+            pre += cg_hold_place(g, s, a, arg, n, held)
+        else j <= last and not g.arg_ovr.Has(arg) and cg_can_hold_arg(a, arg) and
+            (arg_has_effect(a, arg, 0) or arg_reads_state(a, arg, 0)):
+            pre += cg_hold_arg(g, s, a, arg, held)
+        end
+    end
+    body := cg_call_dispatch(g, s, a, n)
+    ret cg_release_args(g, pre, held, body)
+end
+
 func cg_call(g &: Cg, s &: sm.Sema, a &: at.Ast, n: int): str:
+    late := cg_call_late(g, s, a, n)
+    if str.Len(late) > 0:
+        ret cg_vec_here(g, a, n, late)
+    end
     upto := call_order_upto(a, n)
     if upto >= 0:
         ordered := cg_call_ordered(g, s, a, n, upto)

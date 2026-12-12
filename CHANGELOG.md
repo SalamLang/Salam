@@ -59,6 +59,10 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- `salam check` of a file of a page project shows the error code, source line and caret again (#5311).
+- A native build no longer reports E066 or E082 for a function or import that only an unused component uses (#5308).
+- Layout errors from `emit`, component arguments, `bind` and similar carry the file, line and column, and a wrong `emit` no longer also reports an empty function (#5307).
+- `{name}` of a loop variable inside a page string is now warned about, and E059 for a page loop points at the loop (#5306).
 - An event handler written as a statement or a call (`click = n++`, `click = bump(2)`) builds again; it failed with a false E062 about a parameter named `event` (#5303).
 - `salam check` of a file of a page project (`main.salam`, or a file under `pages/`, `components/`, `server/` or `stores/`) now finds the project from the path of that file and judges it the way the build does, from any folder, so helpers, stores and other components are no longer reported as unknown. Errors in a component that no route uses and in a server func body are reported as well (#5205).
 - `salam check main.salam --fix` on a page project with routes no longer rewrites `Outlet:` to `output:` and component names to built-in elements (`AddForm:` to `form:`) before reporting no errors, which broke the project. `--fix` now checks a project file with its project, and `salam check . --fix` works there instead of stopping with exit code 2 (#5205).

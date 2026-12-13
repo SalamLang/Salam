@@ -518,7 +518,7 @@ Because the `manual` stage, `prek-audit.toml`, and `prek-infra.toml` run separat
 
 ## 🧭 Breaking changes and design proposals
 
-Salam is before 1.0. [docs/STABILITY.md](docs/STABILITY.md) says what a release may break, how a breaking change is announced under "Behaviour changes" in `CHANGELOG.md`, and when a `salam check --fix` migration is expected. A change to the language, a new top-level std package or an incompatible change to the command line starts with an RFC: see [docs/design/RFC_PROCESS.md](docs/design/RFC_PROCESS.md).
+Salam is before 1.0. [docs/STABILITY.md](docs/STABILITY.md) says what a release may break, how a breaking change is announced under "Behaviour changes" in `CHANGELOG.md`, and when a `salam check --fix` migration is expected. A change to the language, a new top-level std package or an incompatible change to the command line starts with an RFC: see [docs/design/RFC_PROCESS.md](docs/design/RFC_PROCESS.md). An idea can start as a proposal issue, and [GOVERNANCE.md](GOVERNANCE.md) says who decides.
 
 ## 📦 Adding to the standard library
 

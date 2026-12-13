@@ -22,7 +22,8 @@
 # clang at hand is not always what the native backend targets: clang 18 for
 # x86_64-apple-macos takes core2, which divides 64-bit numbers the slow way,
 # and Ubuntu's clang for i686 takes a CPU without SSE2, so it computes f64 on
-# the x87 stack.
+# the x87 stack. Ubuntu's clang also links i686 musl programs dynamically, and
+# the hosts have no musl loader, so those builds are linked statically.
 #
 # Usage: tools/bash/native-bench-stage.sh <salam> <triple> <dir>
 
@@ -65,7 +66,7 @@ if [ "${NATIVE_BENCH_CLANG:-}" = 1 ]; then
         cpu=--cpu=x86-64
         echo "clang builds are for -march=x86-64"
         ;;
-    i[3-6]86-*) ccflag=-march=pentium4 ;;
+    i[3-6]86-*) ccflag="-march=pentium4 -static" ;;
     aarch64-*linux*) ccflag=-mno-outline-atomics ;;
     esac
     if [ -n "$ccflag" ]; then

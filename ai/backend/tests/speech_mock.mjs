@@ -74,7 +74,7 @@ function setMode(next) {
 http
   .createServer((req, res) => {
     const url = new URL(req.url, "http://mock");
-    if (url.pathname === "/mode") setMode(url.searchParams.get("mode"));
+    if (url.pathname === "/mode" && url.searchParams.has("mode")) setMode(url.searchParams.get("mode"));
     reply(res, 200, { mode, last, served, inflight });
   })
   .listen(CONTROL, "127.0.0.1");

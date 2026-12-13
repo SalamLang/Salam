@@ -190,11 +190,12 @@ three-field layout there.
 exact value, which is better than glibc gives for `tan`, `asin`, `acos`,
 `sinh`, `cosh`, `tanh` and `cbrt`. Each function has two paths:
 
-1. A fast path evaluates with lookup tables (`2^(j/128)` for `exp`,
-   reciprocals and their logarithms for `log`, `sin` and `cos` at multiples of
-   1/64, `atan` at multiples of 1/8) and carries a bound on its own error. When
-   the result rounds the same way at both ends of that bound (Ziv's test), it
-   is returned.
+1. A fast path evaluates with lookup tables (`2^(j/128)` for `exp` and what is
+   built on it, reciprocals and their logarithms for `log`, `sin` and `cos` at
+   multiples of 1/64 for the trigonometric functions, `asin` and `acos`, `atan`
+   at multiples of 1/8), a Newton iteration for `cbrt` and a series for `sinh`
+   and `tanh` below 0.25, and carries a bound on its own error. When the result
+   rounds the same way at both ends of that bound (Ziv's test), it is returned.
 2. Otherwise the value is computed again in double-double arithmetic (about
    106 bits) and rounded once.
 

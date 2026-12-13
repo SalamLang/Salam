@@ -11,7 +11,7 @@ A chat assistant for the Salam programming language, in Persian and right to lef
 salam build ai/backend/main.salam --output=salam-ai
 ```
 
-or `docker build ai/backend`. It is configured through environment variables:
+or, from the repository root, `docker build -f ai/backend/Dockerfile .`. It is configured through environment variables:
 
 | Variable                                                           | Meaning                                                                                                                                                                                                                                                                                                                                                                                                                                    | Default                                                               |
 | ------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------- |

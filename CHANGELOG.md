@@ -115,6 +115,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 - `salam check --fix` no longer renames an unknown page element written in a script without capitals, so a missing Persian component such as `پاراگرافک: پایان` or `کاور: پایان` is not turned into a built-in element. It still fixes a letter typed twice or two swapped letters, and the suggestion is still shown.
 - Native and C builds no longer crash when a `str` in zeroed memory is used as a `HashMap` key or passed to a C function: it reads as `""`. A C function declared with a `str` parameter now receives `""` in place of a null pointer; write `(null as void*) as str` in the call to pass NULL.
 - The native and LLVM builds now bounds check a `Vector` element used as a place, such as `v[i].Method()`, `v[i].field = x` or `v[i]` passed to a `&` parameter, and stop with the same out of bounds error as the C build. They used to read or write outside the buffer.
+- - `.len` on a type that has no length (a number, a bool, a func, a string enum or a pointer to a number) is now rejected with E029 instead of passing `salam check` and failing later. The vm backend accepted it on a string enum and now rejects it too.
 
 ### Behaviour changes
 

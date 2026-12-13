@@ -67,12 +67,25 @@ slower, and some programs are documented as unsupported on them.
 - The interpreters (VM and tree) run the same sources without a C compiler or
   linker. They are far slower than compiled code (the heavy `ml`, `nn` and
   `image` demos need minutes), refuse variadic `extern` functions, and stop
-  at a call depth of `INTERP_MAX_DEPTH` (1000 frames, in
-  `compiler/interp/interp.salam`) with an error instead of overflowing the
-  stack. TLS and SSH crypto runs too slowly for the default handshake
+  a deep recursion with an error instead of overflowing the stack (see the
+  limits below). TLS and SSH crypto runs too slowly for the default handshake
   deadlines. For TLS, raise `handshake_timeout_ms` on `tls.Config`,
   `tls.ServerConfig` or `transport.Settings`. The interpreters have their own
   test section, `tests/en/exec`.
+
+The call depth limit of the interpreters is one call for each 16 KB of thread
+stack (`INTERP_STACK_PER_FRAME` in `compiler/interp/interp.salam`):
+
+- the main program: 32768 calls;
+- a thread: 2048 calls;
+- a thread from `thread.SpawnStack` that asks for more than 32 MB: the
+  requested size divided by 16 KB, up to 512 MB. 64 MB gives 4096 calls.
+
+A smaller request still gets 32 MB. When the system refuses a size, the
+interpreter makes a smaller thread, with a lower limit. A function that uses
+more than 16 KB of stack in one call stops earlier. On Windows the requested
+size is not read, and in the browser the limit is 1000 calls. Deeper recursion,
+such as 100000 calls on a 64 MB stack, needs a compiled backend.
 
 A tier 2 bug is fixed when it is reported, but it does not block a release on
 its own, and the documented limits above are not bugs.

@@ -1,0 +1,449 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package flamegraph
+
+import str
+
+const PAGE_WIDTH := 1200
+const PAGE_PAD := 10
+const ROW_HEIGHT := 17
+const HEAD_HEIGHT := 56
+const FOOT_HEIGHT := 30
+const CHAR_WIDTH_TENTHS := 72
+
+const STYLE := `<style>
+text { font-family: ui-monospace, "DejaVu Sans Mono", Menlo, Consolas, "Vazirmatn", "Noto Sans Arabic", Tahoma, monospace; font-size: 12px; fill: #111111 }
+.title { font-size: 17px; font-weight: bold }
+.button { fill: #1d4ed8; cursor: pointer }
+.f rect { stroke: #ffffff; stroke-width: 0.5 }
+.f text { pointer-events: none }
+.f:hover rect, .f:focus rect { stroke: #000000; stroke-width: 1.5 }
+.button:focus { text-decoration: underline }
+.f { cursor: pointer }
+.faded { opacity: 0.45 }
+.match rect { fill: #c026d3 }
+</style>
+`
+
+const SCRIPT := `<script type="text/ecmascript"><![CDATA[
+(function () {
+    var script = document.currentScript || document.getElementsByTagName("script")[0];
+    var root = script.parentNode;
+    var pad = 10;
+    var plot = 1180;
+    var total = Number(root.getAttribute("data-total"));
+    var frames = Array.prototype.slice.call(root.querySelectorAll("g.f"));
+    var details = root.querySelector(".details");
+    var matched = root.querySelector(".matched");
+    function num(node, name) {
+        return Number(node.getAttribute(name));
+    }
+    function fit(text, label, width) {
+        if (width < 22) {
+            text.textContent = "";
+            return;
+        }
+        var room = width - 6;
+        text.textContent = label;
+        if (text.getComputedTextLength() <= room) {
+            return;
+        }
+        var points = Array.from(label);
+        var low = 0;
+        var high = points.length;
+        while (low < high) {
+            var middle = Math.ceil((low + high) / 2);
+            text.textContent = points.slice(0, middle).join("") + "..";
+            if (text.getComputedTextLength() <= room) {
+                low = middle;
+            } else {
+                high = middle - 1;
+            }
+        }
+        text.textContent = low > 0 ? points.slice(0, low).join("") + ".." : "";
+    }
+    function zoom(x0, w0) {
+        frames.forEach(function (g) {
+            var x = num(g, "data-x");
+            var w = num(g, "data-w");
+            var left = pad;
+            var width = plot;
+            var faded = false;
+            if (x >= x0 && x + w <= x0 + w0) {
+                left = pad + (x - x0) * plot / w0;
+                width = w * plot / w0;
+            } else if (x <= x0 && x + w >= x0 + w0) {
+                faded = true;
+            } else {
+                g.style.display = "none";
+                return;
+            }
+            g.style.display = "";
+            g.classList.toggle("faded", faded);
+            var rect = g.querySelector("rect");
+            var text = g.querySelector("text");
+            rect.setAttribute("x", left.toFixed(3));
+            rect.setAttribute("width", width.toFixed(3));
+            text.setAttribute("x", (g.hasAttribute("data-r") ? left + width - 3 : left + 3).toFixed(3));
+            fit(text, g.getAttribute("data-n"), width);
+        });
+    }
+    function search() {
+        var term = window.prompt("Search functions (regular expression)", "");
+        if (!term) {
+            return;
+        }
+        var pattern;
+        try {
+            pattern = new RegExp(term, "i");
+        } catch (error) {
+            matched.textContent = "Not a valid regular expression";
+            return;
+        }
+        var spans = [];
+        frames.forEach(function (g) {
+            var hit = !g.hasAttribute("data-root") && pattern.test(g.getAttribute("data-n"));
+            g.classList.toggle("match", hit);
+            if (hit) {
+                spans.push([num(g, "data-x"), num(g, "data-x") + num(g, "data-w")]);
+            }
+        });
+        spans.sort(function (a, b) {
+            return a[0] - b[0] || b[1] - a[1];
+        });
+        var covered = 0;
+        var end = 0;
+        spans.forEach(function (span) {
+            if (span[1] > end) {
+                covered += span[1] - Math.max(span[0], end);
+                end = span[1];
+            }
+        });
+        matched.textContent = "Matched: " + (100 * covered / total).toFixed(2) + "%";
+    }
+    function clear() {
+        frames.forEach(function (g) {
+            g.classList.remove("match");
+        });
+        matched.textContent = "";
+    }
+    function activate(node, action) {
+        node.addEventListener("click", action);
+        node.addEventListener("keydown", function (event) {
+            if (event.key === "Enter" || event.key === " ") {
+                event.preventDefault();
+                action();
+            }
+        });
+    }
+    frames.forEach(function (g) {
+        function show() {
+            details.textContent = g.querySelector("title").textContent.split("\n").join("  |  ");
+        }
+        function hide() {
+            details.textContent = "";
+        }
+        activate(g, function () {
+            zoom(num(g, "data-x"), num(g, "data-w"));
+        });
+        g.addEventListener("mouseover", show);
+        g.addEventListener("focus", show);
+        g.addEventListener("mouseout", hide);
+        g.addEventListener("blur", hide);
+    });
+    activate(root.querySelector(".reset"), function () {
+        zoom(0, total);
+    });
+    activate(root.querySelector(".search"), search);
+    activate(root.querySelector(".clear"), clear);
+    zoom(0, total);
+})();
+]]></script>
+`
+
+struct Canvas:
+    pub out: str.StringBuilder
+    pub places: HashMap<str, str> = HashMap {}
+    pub total: i64 = 0
+    pub height: int = 0
+end
+
+func byte_of(s: str, i: int): int:
+    bytes := (s as void*) as u8*
+    ret bytes[i] as int
+end
+
+func rune_at(s: str, i: int, size &: int): int:
+    n := s.Len()
+    lead := byte_of(s, i)
+    size = 1
+    if lead < 128:
+        ret lead
+    end
+    mut extra := 0
+    mut cp := 0
+    mut low := 0
+    if lead >= 194 and lead <= 223:
+        extra = 1
+        cp = lead & 31
+        low = 128
+    else lead >= 224 and lead <= 239:
+        extra = 2
+        cp = lead & 15
+        low = 2048
+    else lead >= 240 and lead <= 244:
+        extra = 3
+        cp = lead & 7
+        low = 65536
+    else:
+        ret -1
+    end
+    if i + extra >= n:
+        ret -1
+    end
+    repeat extra in k:
+        next := byte_of(s, i + k + 1)
+        if next < 128 or next > 191:
+            ret -1
+        end
+        cp = (cp << 6) | (next & 63)
+    end
+    if cp < low or cp > 1114111 or (cp >= 55296 and cp <= 57343) or cp == 65534 or cp == 65535:
+        ret -1
+    end
+    size = extra + 1
+    ret cp
+end
+
+func is_zero_width(cp: int): bool:
+    ret (cp >= 768 and cp <= 879) or (cp >= 1611 and cp <= 1631) or (cp >= 8203 and cp <= 8207) or
+        cp == 1648
+end
+
+func is_rtl_text(s: str): bool:
+    n := s.Len()
+    mut i := 0
+    until i < n:
+        mut size := 1
+        cp := rune_at(s, i, size)
+        if (cp >= 65 and cp <= 90) or (cp >= 97 and cp <= 122):
+            ret false
+        end
+        if (cp >= 1488 and cp <= 2303) or (cp >= 64285 and cp <= 65023) or
+            (cp >= 65136 and cp <= 65279):
+            ret true
+        end
+        i += size
+    end
+    ret false
+end
+
+func escape_xml(s: str): str:
+    mut sb := str.NewBuilder()
+    n := s.Len()
+    mut i := 0
+    until i < n:
+        mut size := 1
+        cp := rune_at(s, i, size)
+        if cp == 38:
+            str.BufAppend(sb, "&amp;")
+        else cp == 60:
+            str.BufAppend(sb, "&lt;")
+        else cp == 62:
+            str.BufAppend(sb, "&gt;")
+        else cp == 34:
+            str.BufAppend(sb, "&quot;")
+        else cp < 0 or (cp < 32 and cp != 9 and cp != 10):
+            str.BufAppend(sb, "?")
+        else:
+            repeat size in k:
+                str.BufAppendChar(sb, byte_of(s, i + k))
+            end
+        end
+        i += size
+    end
+    out := str.BufStr(sb)
+    str.BufFree(sb)
+    ret out
+end
+
+func shorten(label: str, width_milli: i64): str:
+    room := ((width_milli - 6000) / (CHAR_WIDTH_TENTHS * 100)) as int
+    if width_milli < 22000 or room < 1:
+        ret ""
+    end
+    n := label.Len()
+    mut i := 0
+    mut columns := 0
+    mut cut := 0
+    until i < n:
+        mut size := 1
+        cp := rune_at(label, i, size)
+        if not is_zero_width(cp):
+            if columns == room - 2:
+                cut = i
+            end
+            columns++
+        end
+        i += size
+    end
+    if columns <= room:
+        ret label
+    end
+    if room < 3:
+        ret ""
+    end
+    ret label.Substr(0, cut) + ".."
+end
+
+func milli(value: i64): str:
+    frac := value % 1000
+    mut pad := "."
+    if frac < 10:
+        pad = ".00"
+    else frac < 100:
+        pad = ".0"
+    end
+    ret "" + (value / 1000) + pad + frac
+end
+
+func warm_color(name: str): str:
+    mut h := 2166136261 as i64
+    n := name.Len()
+    repeat n in i:
+        h = ((h ^ (byte_of(name, i) as i64)) * (16777619 as i64)) & (4294967295 as i64)
+    end
+    red := 205 + h % 50
+    green := 60 + (h / 50) % 170
+    blue := (h / 11500) % 55
+    ret "rgb(" + red + "," + green + "," + blue + ")"
+end
+
+func draw(c &: Canvas, name: str, depth: int, start: i64, count: i64):
+    unit := ((PAGE_WIDTH - 2 * PAGE_PAD) * 1000) as i64
+    width := share(count, c.total, unit)
+    if width < (100 as i64):
+        ret
+    end
+    left := (PAGE_PAD as i64) * 1000 + share(start, c.total, unit)
+    top := c.height - FOOT_HEIGHT - (depth + 1) * ROW_HEIGHT
+    rtl := is_rtl_text(name)
+    safe := escape_xml(name)
+    str.BufAppend(c.out, "<g class=\"f\" tabindex=\"0\" role=\"button\" data-x=\"")
+    str.BufAppendInt(c.out, start)
+    str.BufAppend(c.out, "\" data-w=\"")
+    str.BufAppendInt(c.out, count)
+    str.BufAppend(c.out, "\" data-n=\"" + safe + "\"")
+    if rtl:
+        str.BufAppend(c.out, " data-r=\"1\"")
+    end
+    if depth == 0:
+        str.BufAppend(c.out, " data-root=\"1\"")
+    end
+    str.BufAppend(c.out, "><title>\u2068" + safe + "\u2069")
+    if c.places.Has(name) and c.places.Get(name).Len() > 0:
+        str.BufAppend(c.out, " (\u2068" + escape_xml(c.places.Get(name)) + "\u2069)")
+    end
+    str.BufAppend(c.out, "\n" + count + " samples, " + percent(count, c.total) + "%</title>")
+    str.BufAppend(
+        c.out,
+        "<rect x=\"" + milli(left) + "\" y=\"" + top + "\" width=\"" + milli(width) +
+            "\" height=\"" + (ROW_HEIGHT - 1) + "\" rx=\"2\" fill=\"" + warm_color(name) + "\"/>"
+    )
+    at := rtl ? left + width - (3000 as i64) : left + (3000 as i64)
+    str.BufAppend(c.out, "<text x=\"" + milli(at) + "\" y=\"" + (top + 12) + "\"")
+    if rtl:
+        str.BufAppend(c.out, " direction=\"rtl\"")
+    end
+    str.BufAppend(c.out, ">" + escape_xml(shorten(name, width)) + "</text></g>\n")
+end
+
+func render(
+    title: str, keys: Vector<str>, sums: HashMap<str, i64>, places: HashMap<str, str>, total: i64
+): str:
+    mut deepest := 0
+    each key in keys:
+        frames := str.Split(key, SEP)
+        if frames.Len() > deepest:
+            deepest = frames.Len()
+        end
+        frames.Free()
+    end
+    mut c := Canvas { out = str.NewBuilder(), places = places, total = total }
+    c.height = HEAD_HEIGHT + (deepest + 1) * ROW_HEIGHT + FOOT_HEIGHT
+    str.BufAppend(
+        c.out,
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"" +
+            PAGE_WIDTH + "\" height=\"" + c.height + "\" viewBox=\"0 0 " + PAGE_WIDTH + " " +
+            c.height + "\" data-total=\"" + total + "\">\n"
+    )
+    str.BufAppend(c.out, STYLE)
+    str.BufAppend(c.out, "<rect width=\"100%\" height=\"100%\" fill=\"#fdfcf7\"/>\n")
+    str.BufAppend(
+        c.out,
+        "<text class=\"title\" x=\"600\" y=\"24\" text-anchor=\"middle\">" + escape_xml(title) +
+            "</text>\n"
+    )
+    str.BufAppend(
+        c.out,
+        "<text class=\"button reset\" tabindex=\"0\" role=\"button\" x=\"10\" y=\"44\">Reset zoom</text>\n"
+    )
+    str.BufAppend(
+        c.out,
+        "<text class=\"button search\" tabindex=\"0\" role=\"button\" x=\"110\" y=\"44\">Search</text>\n"
+    )
+    str.BufAppend(
+        c.out,
+        "<text class=\"button clear\" tabindex=\"0\" role=\"button\" x=\"175\" y=\"44\">Clear search</text>\n"
+    )
+    str.BufAppend(c.out, "<text class=\"matched\" x=\"285\" y=\"44\"></text>\n")
+    str.BufAppend(
+        c.out, "<text x=\"1190\" y=\"44\" text-anchor=\"end\">" + total + " samples</text>\n"
+    )
+    str.BufAppend(c.out, "<text class=\"details\" x=\"10\" y=\"" + (c.height - 10) + "\"></text>\n")
+    draw(c, "all", 0, 0 as i64, total)
+    open := Vector {} as Vector<str>
+    since := Vector {} as Vector<i64>
+    mut at := 0 as i64
+    each key in keys:
+        frames := str.Split(key, SEP)
+        mut same := 0
+        until same < open.Len() and same < frames.Len() and open.Get(same) == frames.Get(same):
+            same++
+        end
+        until open.Len() > same:
+            depth := open.Len()
+            start := since.Pop()
+            draw(c, open.Pop(), depth, start, at - start)
+        end
+        mut i := same
+        until i < frames.Len():
+            open.Push(frames.Get(i))
+            since.Push(at)
+            i++
+        end
+        at += sums.Get(key)
+        frames.Free()
+    end
+    until open.Len() > 0:
+        depth := open.Len()
+        start := since.Pop()
+        draw(c, open.Pop(), depth, start, at - start)
+    end
+    str.BufAppend(c.out, SCRIPT)
+    str.BufAppend(c.out, "</svg>\n")
+    out := str.BufStr(c.out)
+    str.BufFree(c.out)
+    ret out
+end

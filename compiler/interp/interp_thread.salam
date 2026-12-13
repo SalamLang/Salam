@@ -15,6 +15,12 @@ include lg "../logger.salam"
 include co "../sal_core.salam"
 include sm "../semantic/semantic.salam"
 
+if not SALAM_OS_WINDOWS and not SALAM_OS_WASM:
+    extern:
+        func pthread_attr_getstacksize(attr: void*, size: usize*): int
+    end
+end
+
 mut g_vm := Interp {}
 mut g_ast := at.NewAst()
 mut g_run_main := 0
@@ -62,6 +68,28 @@ struct ThreadState:
     pub cur_file: str = ""
     pub tb_call: Vector<int> = Vector {}
     pub tb_file: Vector<str> = Vector {}
+end
+
+if not SALAM_OS_WASM:
+    if SALAM_OS_WINDOWS:
+        func requested_stack(_attr: Value): int:
+            ret 0
+        end
+    else:
+        func requested_stack(attr: Value): int:
+            if attr.kind != VAL_PTR or attr.pe == PTR_STRUCT or attr.pa == (0 as i64):
+                ret 0
+            end
+            size := [0 as usize]
+            if pthread_attr_getstacksize(attr.pa as void*, size as usize*) != 0:
+                ret 0
+            end
+            if size[0] > (INTERP_BIG_STACK as usize):
+                ret INTERP_BIG_STACK
+            end
+            ret size[0] as int
+        end
+    end
 end
 
 func build_fn_files(ip &: Interp, a &: at.Ast, program: int):
@@ -398,7 +426,7 @@ else:
         if not thread_slot_take(ip):
             ret val_int(0 as i64)
         end
-        h := interp_start(ip, a, call, args)
+        h := interp_start(ip, a, call, args, 0)
         if to_int(h) == (0 as i64):
             thread_slot_free(ip)
         end
@@ -418,7 +446,19 @@ else:
         ret true
     end
 
-    func interp_start(ip &: Interp, a &: at.Ast, call: int, args: Vector<Value>): Value:
+    func thread_try(tid: int, size: int): i64:
+        if not thread_room(size):
+            ret 0
+        end
+        g_task_stack.Set(tid, size)
+        ret thread.SpawnStack(
+            (&interp_thread_main) as i64, (tid as i64) as void*, size as u64
+        ).handle
+    end
+
+    func interp_start(
+        ip &: Interp, a &: at.Ast, call: int, args: Vector<Value>, want: int
+    ): Value:
         fv := args.Get(0)
         if fv.kind != VAL_FUNC:
             rt_error(ip, a, call, i18.Tr("'spawn' needs a function"))
@@ -435,16 +475,14 @@ else:
         g_task_arg.Push(args.Len() > 1 ? val_detach(ip, args.Get(1)) : val_null())
         g_task_stack.Push(INTERP_THREAD_STACK)
         mut h := 0 as i64
-        if thread_room(INTERP_THREAD_STACK):
-            h = thread.SpawnStack(
-                (&interp_thread_main) as i64, (tid as i64) as void*, INTERP_THREAD_STACK as u64
-            ).handle
+        if want > INTERP_THREAD_STACK:
+            h = thread_try(tid, want)
         end
-        if h == (0 as i64) and thread_room(INTERP_THREAD_SMALL_STACK):
-            g_task_stack.Set(tid, INTERP_THREAD_SMALL_STACK)
-            h = thread.SpawnStack(
-                (&interp_thread_main) as i64, (tid as i64) as void*, INTERP_THREAD_SMALL_STACK as u64
-            ).handle
+        if h == (0 as i64):
+            h = thread_try(tid, INTERP_THREAD_STACK)
+        end
+        if h == (0 as i64):
+            h = thread_try(tid, INTERP_THREAD_SMALL_STACK)
         end
         g_task_handle.Push(h)
         g_task_cell.Push(0 as i64)
@@ -470,7 +508,7 @@ else:
         defer fargs.Free()
         fargs.Push(Value { kind = VAL_FUNC, id = fid })
         fargs.Push(args.Get(3))
-        hv := interp_start(ip, a, call, fargs)
+        hv := interp_start(ip, a, call, fargs, requested_stack(args.Get(1)))
         if ip.failed:
             ret val_int(1 as i64)
         end

@@ -1605,6 +1605,9 @@ ret end` at the top of a recursive AST walk) tests that parameter before
   out: more than `NATIVE_REPORT_MAX_TIME_RATIO` (0.6) of LLVM's build time or
   `NATIVE_REPORT_MAX_SIZE_RATIO` (1.5) of its size. `NATIVE_REPORT_RUNS`
   repeats each build and keeps the fastest.
+- `tools/bash/native-loop-align-check.sh <salam> [files...]` checks that no
+  inner loop of 17 to 32 bytes in the x86-64 and i686 objects of the benchmark
+  programs (Linux and Windows) crosses a 64-byte line.
 - `tools/bash/native-encoder-check.sh <salam> <files...>` checks the encoder:
   it assembles the `--emit-asm` listing with GNU `as` and compares the result
   with the object nativegen wrote, instruction by instruction.

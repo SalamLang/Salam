@@ -90,6 +90,7 @@ grep -rlE "^import net.tcp( |$|\.)" tests/en | wc -l
 | `excel`       | stable         | 8 test programs, page, in the tree since 2026-08-06                          |
 | `filepath`    | stable         | 99 test programs, page, in the tree since 2026-07-27                         |
 | `flag`        | stable         | 5 test programs, page, in the tree since 2026-07-27                          |
+| `flamegraph`  | experimental   | added 2026-12-13                                                             |
 | `fmt`         | stable         | 13 test programs, page, in the tree since 2026-06-26                         |
 | `fs`          | per subpackage | see the subpackage table below                                               |
 | `ftp`         | stable         | 8 test programs, page, in the tree since 2026-08-19                          |

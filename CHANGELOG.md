@@ -64,6 +64,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- The language server no longer reports the state and functions of `main.salam`, `stores/` and `server/` as unknown in a component, page or store file of a page project (#5331).
 - With `--libc=salam`, `exp`, `exp2` and `pow` round a subnormal result once, so it is no longer one unit in the last place off now and then (#5362).
 - `examples/gui_ui_demo.salam` builds again: its link now writes `url`, not `href` (#5333). The `uiexamples` test section builds the pages at the top of `examples/`, so this cannot break unnoticed.
 - `--backend=vm` and `tree` use the stack size that `thread.SpawnStack` asks for when it is above 32 MB, up to 512 MB, so the thread can recurse deeper (64 MB allows 4096 calls instead of 2048). The limits are listed in docs/design/BACKENDS.md.

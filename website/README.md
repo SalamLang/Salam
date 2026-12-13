@@ -104,6 +104,47 @@ list lacks.
 Code in Persian script is shown right to left, other code left to right,
 whatever the page direction.
 
+## Instructors
+
+`content/instructors.txt` holds every instructor, course and session for both
+languages; `/teachers/`, `/teachers/<slug>/`, the home and community pages, the
+sitemap and the structured data are all built from it. To add a session, add a
+`[session]` block at the end of its `[course]`. To add an instructor, add a
+`[teacher some-slug]` block followed by its courses and sessions, and put the
+photo (square, about 460 px) in `assets/img/teachers/`. Sessions are numbered
+by their order, and the counts are computed.
+
+```
+[teacher some-slug]
+name.fa = ...
+name.en = ...
+photo = some-slug.jpg
+github = https://github.com/...
+
+[course some-id]
+title.fa = ...
+title.en = ...
+language = fa
+
+[session]
+title.fa = ...
+title.en = ...
+length = 12:34
+date = 2026-01-31
+aparat = https://www.aparat.com/v/...
+youtube = https://www.youtube.com/watch?v=...
+```
+
+Every line but the block headers, `name`, and a course's `title` is optional.
+A teacher also takes `role`, `bio`, `city`, `topics` (`a | b`), `achievement`
+and `experience` (`title | place`, repeatable), all with `.fa` and `.en`, plus
+`company`, `website`, `linkedin`, `telegram`, `youtube`, `instagram`, `x` and
+`email`. A course takes `summary.fa`, `summary.en`, `level.fa` and `level.en`; a
+session takes `summary.fa`, `summary.en` and `video` for a link on another
+host. Addresses must start with `https://`. The build fails on an unknown key,
+a misplaced block or a missing photo. The page text itself is in
+`content/<lang>/teachers.txt`.
+
 ## Lessons
 
 Each file in `content/<lang>/learn/` is one lesson, published at

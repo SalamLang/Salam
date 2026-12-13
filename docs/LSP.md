@@ -30,6 +30,7 @@ salam lsp --version
 | Folding for blocks, comments and imports | `foldingRange` |
 | Formatting through the compiler's formatter, and indent after `:` | `formatting`, `rangeFormatting`, `onTypeFormatting` |
 | Quick fixes from the compiler itself: did-you-mean for names, fields and methods, add the missing `import`, remove an unused import, remove a `mut` that is never reassigned, prefix an unused name with `_`, turn a run of `if x == K` tests into a `switch` (when `switchLint` is on), add `pub` to a private field or method (in its own file), and rewrite `while`, `return`, `elif`, `for ... in`, `def`, `class`, `let` and `var` into Salam, spelled in the file's language | `codeAction` |
+| Extract the selected statements into a function, or an expression into a variable (see [Refactoring](#refactoring)) | `codeAction`, `codeAction/resolve` |
 | Smart selection | `selectionRange` |
 
 Messages follow the editor's language: a Persian (`fa`) locale gets Persian
@@ -39,6 +40,52 @@ The same fixes are available outside the editor. `salam check` prints each
 one under its error (`= fix: Remove 'mut'`), `--error-format=json` gives them
 as edits with byte offsets, and `salam check --fix` applies the safe ones
 (imports, a needless `mut`, foreign keywords) and checks again.
+
+The editor checks ownership the way `salam check` does, so memory that is never
+freed is reported as an error there too, not as a warning.
+
+## Refactoring
+
+### Extract function
+
+Select one or more whole statements in a function and choose
+`Extract function` (in Visual Studio Code: `Refactor...`, `Ctrl+Shift+R`). The
+server moves them into a new private function and calls it where they were:
+
+- A local the statements only read becomes a parameter.
+- A local they assign, grow or hand to a `&:` parameter becomes a `&:`
+  parameter, so the caller sees every change, also when an error is thrown
+  halfway. An immutable container that needs this gets `mut`.
+- A local they declare and the rest of the function uses is returned, several
+  of them as a tuple.
+- Statements that end the function may `ret`; the call becomes `ret name(...)`.
+- Statements that can throw give a `throw` function, called with `try`.
+- Statements that use `this` become a private method of the same struct.
+- Persian files get Persian keywords and a Persian name (`محاسبه`); English
+  files get `extracted`. Rename it with `F2`.
+
+The action is refused, with the reason shown by clients that display disabled
+actions, when the result could behave differently: a `break` or `continue` that
+leaves the selection, a `ret` that is not at the end of the function, a
+`defer` directly in the selection, a change to a by-value parameter or a loop
+variable that is read again, `mem.Free` of the caller's memory, or a generic
+function. Before the edit is offered, the rewritten file is analyzed again, and
+an edit that would bring a new error or warning is refused. A file that already
+has errors is not refactored.
+
+On clients that resolve code actions, the list is cheap and the edit is built
+when you pick it.
+
+### Extract variable
+
+Select one expression and choose `Extract variable`. A new local (`value`, or
+`مقدار` in a Persian file) is declared on the line above the statement, with the
+selected expression as its value, and the selection is replaced by its name.
+Only that occurrence changes. It is refused when the move could change what the
+program does: the expression is only sometimes evaluated or is evaluated again
+and again (the right side of `and` and `or`, an `else` condition, an `until`
+condition), it is changed where it stands (an assignment target, a `&:`
+argument, a container that is grown), or a call would move across another one.
 
 ## Options
 

@@ -1,0 +1,212 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package jsgen
+
+import str
+
+include co "../sal_core.salam"
+include tok "../token.salam"
+include at "../ast.salam"
+
+const JSG_SHARE_MIN := 64
+const JSG_SHARE_REF := 12
+const JSG_SHARE_DECL := 16
+
+func jsg_markup_units(s: str, out &: Vector<str>):
+    n := str.Len(s)
+    mut b := str.NewBuilder()
+    mut i := 0
+    until i < n:
+        ch := byte_at(s, i)
+        if ch == 60 and str.BufLen(b) > 0:
+            out.Push(str.BufStr(b))
+            str.BufReset(b)
+        end
+        str.BufAppendChar(b, ch)
+        i++
+    end
+    if str.BufLen(b) > 0:
+        out.Push(str.BufStr(b))
+    end
+    str.BufFree(b)
+end
+
+func jsg_unit_id(sh &: JsgShare, unit: str): int:
+    if sh.ids.Has(unit):
+        ret sh.ids.Get(unit)
+    end
+    id := sh.unit_count.Len()
+    sh.ids.Put(unit, id)
+    sh.unit_count.Push(0)
+    ret id
+end
+
+func jsg_pair_key(a: int, b: int): str:
+    ret co.I64Toa(a) + "," + co.I64Toa(b)
+end
+
+func jsg_share_count(sh &: JsgShare, text: str):
+    mut units := Vector {} as Vector<str>
+    defer units.Free()
+    jsg_markup_units(text, units)
+    mut prev := -1
+    each unit in units:
+        id := jsg_unit_id(sh, unit)
+        sh.unit_count.Set(id, sh.unit_count.Get(id) + 1)
+        if prev >= 0:
+            key := jsg_pair_key(prev, id)
+            sh.pair_count.Put(key, sh.pair_count.Has(key) ? sh.pair_count.Get(key) + 1 : 1)
+        end
+        prev = id
+    end
+end
+
+// jsg_share_blocks joins neighbouring units that nearly always appear together,
+// so a run of markup repeated across views comes out as one block.
+func jsg_share_blocks(sh &: JsgShare, text: str, out &: Vector<str>):
+    mut units := Vector {} as Vector<str>
+    defer units.Free()
+    jsg_markup_units(text, units)
+    mut b := str.NewBuilder()
+    mut prev := -1
+    each unit in units:
+        id := jsg_unit_id(sh, unit)
+        if prev >= 0:
+            key := jsg_pair_key(prev, id)
+            both := sh.pair_count.Has(key) ? sh.pair_count.Get(key) : 0
+            mut rarer := sh.unit_count.Get(prev)
+            if sh.unit_count.Get(id) < rarer:
+                rarer = sh.unit_count.Get(id)
+            end
+            if both < 2 or both < rarer:
+                out.Push(str.BufStr(b))
+                str.BufReset(b)
+            end
+        end
+        str.BufAppend(b, unit)
+        prev = id
+    end
+    if str.BufLen(b) > 0:
+        out.Push(str.BufStr(b))
+    end
+    str.BufFree(b)
+end
+
+// jsg_templated reports whether a string concatenation becomes a template
+// literal, and leaves its operands in segs.
+func jsg_templated(a &: at.Ast, id: int, segs &: Vector<int>): bool:
+    jsg_concat_flatten(a, id, segs)
+    mut nlit := 0
+    each seg in segs:
+        if jsg_is_str_lit(a, seg):
+            nlit++
+        end
+    end
+    ret segs.Len() >= 2 and nlit > 0 and nlit < segs.Len()
+end
+
+func jsg_share_walk(a &: at.Ast, id: int, lits &: Vector<str>):
+    if id == 0:
+        ret
+    end
+    n := at.Get(a, id)
+    if n.kind == at.AST_BINARY and n.op == tok.TK_PLUS and str.Equals(n.type_str, "str"):
+        mut segs := Vector {} as Vector<int>
+        defer segs.Free()
+        if jsg_templated(a, id, segs):
+            each seg in segs:
+                if jsg_is_str_lit(a, seg):
+                    lits.Push(at.Get(a, seg).value_str)
+                else:
+                    jsg_share_walk(a, seg, lits)
+                end
+            end
+            ret
+        end
+    end
+    jsg_share_walk(a, n.a, lits)
+    jsg_share_walk(a, n.b, lits)
+    jsg_share_walk(a, n.c, lits)
+    jsg_share_walk(a, n.d, lits)
+    repeat n.list.Len() in i:
+        jsg_share_walk(a, n.list.Get(i), lits)
+    end
+end
+
+// jsg_share_plan finds the markup that repeats across the templates of a page
+// and returns the constants that hold one copy of each piece.
+func jsg_share_plan(sh &: JsgShare, a &: at.Ast, program: int): str:
+    mut lits := Vector {} as Vector<str>
+    defer lits.Free()
+    jsg_share_walk(a, program, lits)
+    each lit in lits:
+        jsg_share_count(sh, lit)
+    end
+    mut seen := HashMap {} as HashMap<str, int>
+    defer seen.Free()
+    mut order := Vector {} as Vector<str>
+    defer order.Free()
+    each lit in lits:
+        mut blocks := Vector {} as Vector<str>
+        jsg_share_blocks(sh, lit, blocks)
+        each block in blocks:
+            if str.Len(block) >= JSG_SHARE_MIN:
+                if not seen.Has(block):
+                    order.Push(block)
+                    seen.Put(block, 1)
+                else:
+                    seen.Put(block, seen.Get(block) + 1)
+                end
+            end
+        end
+        blocks.Free()
+    end
+    mut decl := str.NewBuilder()
+    mut made := 0
+    each block in order:
+        uses := seen.Get(block)
+        if uses < 2 or (uses - 1) * str.Len(block) < uses * JSG_SHARE_REF + JSG_SHARE_DECL:
+            continue
+        end
+        str.BufAppend(decl, made == 0 ? "const " : ",")
+        str.BufAppend(decl, "__sl_t" + co.I64Toa(made) + "=`")
+        jsg_template_text(decl, block)
+        str.BufAppendChar(decl, 96)
+        sh.names.Put(block, made)
+        made++
+    end
+    if made > 0:
+        str.BufAppend(decl, ";\n")
+    end
+    r := str.BufStr(decl)
+    str.BufFree(decl)
+    ret r
+end
+
+func jsg_template_literal(sh &: JsgShare, b &: str.StringBuilder, text: str):
+    if sh.names.Size() == 0:
+        jsg_template_text(b, text)
+        ret
+    end
+    mut blocks := Vector {} as Vector<str>
+    defer blocks.Free()
+    jsg_share_blocks(sh, text, blocks)
+    each block in blocks:
+        if sh.names.Has(block):
+            str.BufAppend(b, "${__sl_t" + co.I64Toa(sh.names.Get(block)) + "}")
+        else:
+            jsg_template_text(b, block)
+        end
+    end
+end

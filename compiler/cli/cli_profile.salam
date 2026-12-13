@@ -1,0 +1,571 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package cli
+
+import os
+import io
+import str
+import time
+import flamegraph
+
+include pth "../sal_path.salam"
+include dr "../driver/driver.salam"
+include i18 "../i18n.salam"
+include co "../sal_core.salam"
+
+const PROFILE_FIELDS := "comm,pid,tid,time,period,event,ip,sym,dso"
+
+struct ProfileRun:
+    pub dir: str = ""
+    pub stem: str = ""
+    pub exe: str = ""
+    pub data: str = ""
+    pub script: str = ""
+    pub errors: str = ""
+    pub symbols: str = ""
+end
+
+struct ProfileSymbol:
+    pub symbol: str = ""
+    pub name: str = ""
+    pub file: str = ""
+    pub line: str = ""
+end
+
+func profile_say(msg: str):
+    io.EPrintln(i18.Tr(msg))
+end
+
+func profile_say_with(msg: str, value: str):
+    io.EPrintln(co.Format1(i18.Tr(msg), co.ArgStr(value)))
+end
+
+func profile_cmd(opt &: dr.Dr): int:
+    if str.Len(opt.input) == 0:
+        opt.input = "."
+    end
+    if not os.Exists(opt.input):
+        profile_say_with("salam profile: '%s' does not exist", opt.input)
+        ret 2
+    end
+    if not str.EndsWith(opt.input, ".salam") and not os.IsDir(opt.input):
+        ret profile_render(opt)
+    end
+    if not SALAM_OS_LINUX:
+        profile_say_no_perf()
+        ret 3
+    end
+    if str.Len(opt.llvm_target) > 0:
+        profile_say("salam profile: it runs the program here, so --target cannot be used")
+        ret 2
+    end
+    run := profile_paths(opt)
+    if os.Mkdir(run.dir) != 0:
+        profile_say_with("salam profile: cannot create the directory '%s'", run.dir)
+        ret 1
+    end
+    rc := profile_record(opt, run)
+    if opt.keep_temp:
+        profile_say_with("salam profile: the recording is kept in '%s'", run.dir)
+    else:
+        profile_clean(run)
+    end
+    ret rc
+end
+
+func profile_say_no_perf():
+    if SALAM_OS_MAC:
+        profile_say("salam profile: recording uses Linux perf and is not available on macOS.")
+        profile_say(
+            "  Record with Instruments (xctrace) or dtrace, turn the result into folded stacks and run 'salam profile stacks.folded',"
+        )
+        profile_say("  or run 'salam profile' on a Linux machine.")
+    else SALAM_OS_WINDOWS:
+        profile_say("salam profile: recording uses Linux perf and is not available on Windows.")
+        profile_say(
+            "  Run 'salam profile' inside WSL 2, or turn a Windows Performance Recorder trace into folded stacks and run 'salam profile stacks.folded'."
+        )
+    else:
+        profile_say("salam profile: recording uses Linux perf and is not available on this system.")
+        profile_say(
+            "  Turn the samples of this system's profiler into folded stacks and run 'salam profile stacks.folded'."
+        )
+    end
+end
+
+func profile_stem(path: str): str:
+    stem := path_stem(pth.PathBase(path))
+    if str.Len(stem) > 0:
+        ret stem
+    end
+    ret "program"
+end
+
+func profile_paths(opt &: dr.Dr): ProfileRun:
+    mut name := opt.input
+    if os.IsDir(name):
+        name = os.RealPath(name)
+    end
+    stem := profile_stem(name)
+    dir := os.TempDir() + "/salam-profile-" + time.NowNanos()
+    ret ProfileRun {
+        dir = dir,
+        stem = stem,
+        exe = str.Len(opt.output) > 0 ? opt.output : dir + "/" + stem,
+        data = dir + "/perf.data",
+        script = dir + "/perf.script",
+        errors = dir + "/perf.err",
+        symbols = dir + "/symbols.tsv"
+    }
+end
+
+func profile_clean(run: ProfileRun):
+    if os.Exists(run.data):
+        _data := os.Remove(run.data)
+    end
+    if os.Exists(run.data + ".old"):
+        _old := os.Remove(run.data + ".old")
+    end
+    if os.Exists(run.script):
+        _script := os.Remove(run.script)
+    end
+    if os.Exists(run.errors):
+        _errors := os.Remove(run.errors)
+    end
+    if os.Exists(run.symbols):
+        _symbols := os.Remove(run.symbols)
+    end
+    built := run.dir + "/" + run.stem
+    if os.Exists(built):
+        _built := os.Remove(built)
+    end
+    _dir := os.Rmdir(run.dir)
+end
+
+func paranoid_level(): str:
+    path := "/proc/sys/kernel/perf_event_paranoid"
+    if not os.Exists(path):
+        ret ""
+    end
+    ret str.Trim(io.ReadFile(path))
+end
+
+func profile_say_paranoid():
+    level := paranoid_level()
+    if level == "3" or level == "4":
+        profile_say_with(
+            "salam profile: kernel.perf_event_paranoid is %s, which stops unprivileged users from sampling.",
+            level
+        )
+        profile_say(
+            "  Allow it until the next reboot with: sudo sysctl kernel.perf_event_paranoid=1"
+        )
+    end
+end
+
+func profile_perf_ready(opt &: dr.Dr, run: ProfileRun): bool:
+    if os.Run("command -v perf >/dev/null 2>&1") != 0:
+        profile_say("salam profile: 'perf' is not installed or not in PATH.")
+        profile_say("  Debian:  sudo apt-get install linux-perf")
+        profile_say("  Ubuntu:  sudo apt-get install linux-tools-common linux-tools-generic")
+        profile_say("  Fedora:  sudo dnf install perf")
+        profile_say("  Arch:    sudo pacman -S perf")
+        profile_say_paranoid()
+        ret false
+    end
+    probe := "perf record -q -e " + shell_arg(
+        opt.profile_event
+    ) + " -o " + shell_arg(run.data) + " -- true >/dev/null 2>" + shell_arg(run.errors)
+    if os.Run(probe) == 0 and os.Exists(run.data):
+        _probe := os.Remove(run.data)
+        ret true
+    end
+    profile_say("salam profile: perf cannot record on this system. It said:")
+    if os.Exists(run.errors):
+        io.EPrintln(str.Trim(io.ReadFile(run.errors)))
+    end
+    profile_say_paranoid()
+    ret false
+end
+
+func profile_record(opt &: dr.Dr, run: ProfileRun): int:
+    if not profile_perf_ready(opt, run):
+        ret 3
+    end
+    if opt.inputs.Len() == 0:
+        opt.inputs.Push(opt.input)
+    end
+    opt.output = run.exe
+    opt.backend = "native"
+    opt.symbols_out = run.symbols
+    built := dr.Build(opt)
+    if built != 0:
+        ret built
+    end
+    mut exe := str.Len(opt.exe_path) > 0 ? opt.exe_path : run.exe
+    if not str.Contains(exe, "/"):
+        exe = "./" + exe
+    end
+    mut cmd := "perf record -q -e " + shell_arg(
+        opt.profile_event
+    ) + " -F " + opt.profile_freq + " --call-graph=dwarf," + opt.profile_stack + " -o " +
+        shell_arg(run.data) + " -- " + shell_arg(exe)
+    each a in opt.run_args:
+        cmd += " " + shell_arg(a)
+    end
+    status := os.Run(cmd)
+    if not os.Exists(run.data):
+        profile_say("salam profile: perf record wrote no data")
+        ret 1
+    end
+    inline_flag := opt.profile_inline ? "--inline" : "--no-inline"
+    script := "perf script -i " + shell_arg(run.data) + " " + inline_flag + " -F " +
+        PROFILE_FIELDS + " >" + shell_arg(run.script) + " 2>" + shell_arg(run.errors)
+    if os.Run(script) != 0 or not os.Exists(run.script):
+        profile_say("salam profile: perf script failed. It said:")
+        if os.Exists(run.errors):
+            io.EPrintln(str.Trim(io.ReadFile(run.errors)))
+        end
+        ret 1
+    end
+    mut prof := flamegraph.ParsePerfScript(io.ReadFile(run.script))
+    symbols := os.Exists(run.symbols) ? io.ReadFile(run.symbols) : ""
+    profile_name_frames(prof, symbols)
+    rc := profile_write(opt, prof, run.stem)
+    if status != 0:
+        profile_say_with("salam profile: the program ended with status %s", "" + status)
+        if rc == 0:
+            ret status > 0 and status < 256 ? status : 1
+        end
+    end
+    ret rc
+end
+
+func profile_render(opt &: dr.Dr): int:
+    text := io.ReadFile(opt.input)
+    mut prof := flamegraph.Parse(text)
+    cut := str.LastIndex(opt.input, "/")
+    beside := (cut >= 0 ? str.Substr(opt.input, 0, cut + 1) : "") + "symbols.tsv"
+    symbols := os.Exists(beside) ? io.ReadFile(beside) : ""
+    profile_name_frames(prof, symbols)
+    ret profile_write(opt, prof, path_stem(pth.PathBase(opt.input)))
+end
+
+func profile_save(path: str, text: str): bool:
+    ret io.WriteFile(path, text) == str.Len(text)
+end
+
+func profile_write(opt &: dr.Dr, prof &: flamegraph.Profile, stem: str): int:
+    total := prof.Samples()
+    if total == 0:
+        profile_say(
+            "salam profile: there are no samples, so no flame graph was written. Give the program more work or raise --freq."
+        )
+        ret 1
+    end
+    if total < (20 as i64):
+        profile_say_with(
+            "salam profile: only %s samples; give the program more work or raise --freq for a result you can trust",
+            "" + total
+        )
+    end
+    svg_path := str.Len(opt.profile_svg) > 0 ? opt.profile_svg : stem + ".flame.svg"
+    if not profile_save(svg_path, prof.Svg("Flame graph: " + stem)):
+        profile_say_with("salam profile: cannot write '%s'", svg_path)
+        ret 1
+    end
+    if str.Len(opt.profile_folded) > 0 and not profile_save(opt.profile_folded, prof.Folded()):
+        profile_say_with("salam profile: cannot write '%s'", opt.profile_folded)
+        ret 1
+    end
+    println ""
+    println "" + total + " samples"
+    println ""
+    print prof.Table(opt.profile_top)
+    println ""
+    println "flame graph: " + svg_path
+    if str.Len(opt.profile_folded) > 0:
+        println "folded stacks: " + opt.profile_folded
+    end
+    ret 0
+end
+
+func profile_symbols(table: str): Vector<ProfileSymbol>:
+    mut out := Vector {} as Vector<ProfileSymbol>
+    rows := str.Split(table, "\n")
+    each row in rows:
+        cells := str.Split(row, "\t")
+        if cells.Len() == 4:
+            out.Push(
+                ProfileSymbol {
+                    symbol = cells.Get(0),
+                    name = cells.Get(1),
+                    file = cells.Get(2),
+                    line = cells.Get(3)
+                }
+            )
+        end
+        cells.Free()
+    end
+    rows.Free()
+    ret out
+end
+
+func hex_digit(c: int): int:
+    if c >= 48 and c <= 57:
+        ret c - 48
+    end
+    if c >= 97 and c <= 102:
+        ret c - 87
+    end
+    ret -1
+end
+
+func escaped_byte(s: str, at: int): int:
+    if at + 2 >= str.Len(s) or byte_at(s, at) != 95:
+        ret -1
+    end
+    high := hex_digit(byte_at(s, at + 1))
+    low := hex_digit(byte_at(s, at + 2))
+    if high < 0 or low < 0:
+        ret -1
+    end
+    ret high * 16 + low
+end
+
+func escaped_rune(s: str, at: int): int:
+    lead := escaped_byte(s, at)
+    if lead < 194 or lead > 244:
+        ret 0
+    end
+    mut length := 2
+    if lead >= 240:
+        length = 4
+    else lead >= 224:
+        length = 3
+    end
+    repeat length - 1 in k:
+        next := escaped_byte(s, at + 3 * (k + 1))
+        if next < 128 or next > 191:
+            ret 0
+        end
+    end
+    ret length
+end
+
+func profile_unescape(symbol: str): str:
+    mut sb := str.NewBuilder()
+    n := str.Len(symbol)
+    mut i := 0
+    mut after_rune := false
+    until i < n:
+        length := escaped_rune(symbol, i)
+        if length > 0:
+            repeat length in k:
+                str.BufAppendChar(sb, escaped_byte(symbol, i + 3 * k))
+            end
+            i += 3 * length
+            after_rune = true
+            continue
+        end
+        byte := escaped_byte(symbol, i)
+        if (byte == 32 or byte == 46) and (after_rune or escaped_rune(symbol, i + 3) > 0):
+            str.BufAppendChar(sb, byte)
+            i += 3
+            after_rune = false
+            continue
+        end
+        str.BufAppendChar(sb, byte_at(symbol, i))
+        after_rune = false
+        i++
+    end
+    out := str.BufStr(sb)
+    str.BufFree(sb)
+    ret out
+end
+
+func encode_ident(name: str): str:
+    digits := "0123456789abcdef"
+    mut sb := str.NewBuilder()
+    n := str.Len(name)
+    repeat n in i:
+        c := byte_at(name, i)
+        if str.IsAsciiDigit(c) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122):
+            str.BufAppendChar(sb, c)
+        else c == 95:
+            str.BufAppend(sb, "__")
+        else:
+            str.BufAppendChar(sb, 95)
+            str.BufAppendChar(sb, byte_at(digits, c / 16))
+            str.BufAppendChar(sb, byte_at(digits, c % 16))
+        end
+    end
+    out := str.BufStr(sb)
+    str.BufFree(sb)
+    ret out
+end
+
+func decode_ident(text: str): str:
+    mut sb := str.NewBuilder()
+    n := str.Len(text)
+    mut i := 0
+    until i < n:
+        byte := escaped_byte(text, i)
+        if byte >= 0:
+            str.BufAppendChar(sb, byte)
+            i += 3
+        else byte_at(text, i) == 95 and i + 1 < n and byte_at(text, i + 1) == 95:
+            str.BufAppendChar(sb, 95)
+            i += 2
+        else:
+            str.BufAppendChar(sb, byte_at(text, i))
+            i++
+        end
+    end
+    out := str.BufStr(sb)
+    str.BufFree(sb)
+    ret out
+end
+
+func name_position(symbol: str, name: str): int:
+    if not str.StartsWith(symbol, "salam_"):
+        ret -1
+    end
+    code := encode_ident(name)
+    mut at := str.IndexFrom(symbol, code, 8)
+    until at >= 0:
+        end_at := at + str.Len(code)
+        if byte_at(
+            symbol, at - 1
+        ) == 95 and (end_at == str.Len(symbol) or byte_at(symbol, end_at) == 95):
+            ret at
+        end
+        at = str.IndexFrom(symbol, code, at + 1)
+    end
+    ret -1
+end
+
+func is_root_package(name: str): bool:
+    ret name == "_main" or name == "main" or name == "ریشه"
+end
+
+func profile_qualifier(symbol: str, name: str): str:
+    at := name_position(symbol, name)
+    if at < 0:
+        ret ""
+    end
+    head := str.Substr(symbol, 6, at - 7)
+    if is_root_package(head):
+        ret ""
+    end
+    ret decode_ident(head) + "."
+end
+
+func profile_label(symbol: str, name: str): str:
+    if str.StartsWith(symbol, "salam_lambda_"):
+        ret str.Substr(symbol, 6, str.Len(symbol) - 6)
+    end
+    if str.Len(name) == 0:
+        ret profile_unescape(symbol)
+    end
+    if name == symbol:
+        ret name
+    end
+    ret profile_qualifier(symbol, name) + name
+end
+
+func profile_signature(sym: ProfileSymbol): str:
+    at := name_position(sym.symbol, sym.name)
+    if at >= 0:
+        from := at + str.Len(encode_ident(sym.name)) + 1
+        if from < str.Len(sym.symbol):
+            types := str.Replace(
+                str.Substr(sym.symbol, from, str.Len(sym.symbol) - from), "_ptr", "*"
+            )
+            ret "(" + decode_ident(str.Replace(types, "_", ",")) + ")"
+        end
+    end
+    ret ":" + sym.line
+end
+
+func profile_place(file: str, line: str, cwd: str): str:
+    if str.Len(file) == 0:
+        ret ""
+    end
+    mut path := str.Replace(file, "\\", "/")
+    until str.Contains(path, "/./"):
+        path = str.Replace(path, "/./", "/")
+    end
+    if str.StartsWith(path, "./"):
+        path = str.Substr(path, 2, str.Len(path) - 2)
+    end
+    shipped := str.LastIndex(path, "/std/")
+    if str.StartsWith(path, cwd + "/"):
+        path = str.Substr(path, str.Len(cwd) + 1, str.Len(path) - str.Len(cwd) - 1)
+    else shipped >= 0:
+        path = str.Substr(path, shipped + 1, str.Len(path) - shipped - 1)
+    end
+    ret path + ":" + line
+end
+
+func profile_name_frames(prof &: flamegraph.Profile, table: str):
+    symbols := profile_symbols(table)
+    cwd := os.Cwd()
+    mut by_name := HashMap {} as HashMap<str, str>
+    mut places := HashMap {} as HashMap<str, str>
+    mut known := HashMap {} as HashMap<str, bool>
+    mut names := Vector {} as Vector<str>
+    mut shared := HashMap {} as HashMap<str, int>
+    each sym in symbols:
+        label := profile_label(sym.symbol, sym.name)
+        shared.Put(label, shared.Has(label) ? shared.Get(label) + 1 : 1)
+    end
+    each sym in symbols:
+        mut label := profile_label(sym.symbol, sym.name)
+        if shared.Get(label) > 1:
+            label += profile_signature(sym)
+        end
+        place := profile_place(sym.file, sym.line, cwd)
+        known.Put(sym.symbol, true)
+        prof.Relabel(sym.symbol, label, place)
+        if str.Len(sym.name) == 0 or sym.name == sym.symbol:
+            continue
+        end
+        if not by_name.Has(sym.name):
+            by_name.Put(sym.name, label)
+            places.Put(sym.name, place)
+            names.Push(sym.name)
+        else by_name.Get(sym.name) != label:
+            by_name.Put(sym.name, "")
+        end
+    end
+    each name in names:
+        label := by_name.Get(name)
+        if str.Len(label) > 0 and not known.Has(name):
+            prof.Relabel(name, label, places.Get(name))
+        end
+    end
+    hot := prof.Hottest(0)
+    each frame in hot:
+        if str.StartsWith(frame.name, "salam_") and not known.Has(frame.name):
+            plain := profile_unescape(frame.name)
+            if plain != frame.name:
+                prof.Relabel(frame.name, plain, "")
+            end
+        end
+    end
+    symbols.Free()
+    names.Free()
+    hot.Free()
+end

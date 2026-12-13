@@ -67,6 +67,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 ### Fixed
 
 - `encoding.value` works on the `js` backend. `value.NewValueObject`, `value.ValueObject` and so `json.Decode` of an object stopped the program with `SyntaxError: Cannot convert ... to a BigInt`. Object keys keep their insertion order there too.
+- `yaml` reads a nested block sequence on one line: `- - k` is `[["k"]]`, not the string `"- k"`. A list item that opens a map after more than one space, as in `-   a: 1` with more keys below, keeps all its keys.
 - `salam check` of a single page file now reports unknown elements and attributes inside a component body (E111, E112), as the build does (#5324).
 - The interpreter (`--backend=vm` and `--backend=tree`) passes a number, bool, string or pointer that lies in raw memory to a `&:` parameter by reference (`set(p.n, p)`, `bump(v[0])`): it was copied in and stored back when the function returned, so writes made meanwhile were not seen and then overwritten (#5359).
 - The interpreter (`--backend=vm` and `--backend=tree`) calls `operator_index` and `operator_index_set` of a struct in raw memory on the memory itself (`rows[0][1] = v`, `p.row[1]` through a pointer): a write was made on a copy and lost (#5358).
@@ -139,6 +140,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Behaviour changes
 
+- `yaml.ToJSON`, `yaml.Parse` and `yaml.Decode` reject every text that `yaml.Valid` rejects, such as an unclosed `[1,` or lines the reader cannot use. `ToJSON` and `Parse` give an empty string and `Decode` throws; before, they returned the part that could be read. The path functions (`Get`, `Has`, `Keys`, `Len`, `TypeOf`) still read what they can.
 - Growing a `Vector` or `HashMap` through a by-value copy of its header is error E258 (#5158, #5124). It covers a use of the original after growth through a returned value (`w := shelf.Items()`), growth of a temporary that still shares storage (`shelf.Items().Push(x)`, `add(shelf[0])` where `add` grows its `&:` parameter), and a function that returns while a field, global or parameter still names storage that a copy grew away from. Such programs read freed memory on native and disagreed on JavaScript. Grow the original, store the grown copy back, or grow a `.Copy()`. `Pop`, `Clear` and `RemoveAt` through a copy stay allowed: they change only the copy's length (JavaScript shares it). See "Growth through a copy" in docs/design/OWNERSHIP.md.
 - `net.tunnel`: copies of a `Router` now share one resolve cache, and `Router.cache` is a `ResolveCache*` that is null until `SetResolver` sets it. Before, a server such as `net.trojan`, which copies its config per connection, could grow the cache maps through a copy and free storage the original still used.
 - `net.trojan`: the TLS handshake now waits as long as the settings say instead of a fixed 10 s (#5360). A client uses `ClientConfig.timeout_ms` and a server `ServerConfig.handshake_deadline_ms` for each wait for the peer. Both default to 10000, so nothing changes unless you change them.

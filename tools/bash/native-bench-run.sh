@@ -3,10 +3,10 @@
 # target: for each benchmark the output with and without the vectorizers must
 # be the same, and the wall times of both are printed with their ratio. Where
 # a <name>.clang build is staged, it is timed too and compared with the
-# vectorized native build (native / clang, lower is better). Only a differing
-# output or a failed build or run fails; the times are for reading. The work
-# is done by tools/bash/native-bench-time.py, which runs on every host the
-# gate has.
+# vectorized native build (native / clang, lower is better). A differing
+# output of any two builds or a failed build or run fails; the times are for
+# reading. The work is done by tools/bash/native-bench-time.py, which runs
+# on every host the gate has.
 #
 # Usage: tools/bash/native-bench-run.sh <dir> [runner]
 

@@ -1,0 +1,169 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package interp
+
+if not SALAM_OS_WINDOWS and not SALAM_OS_WASM:
+    import str
+    import mem
+end
+
+include at "../ast.salam"
+
+if SALAM_OS_WINDOWS or SALAM_OS_WASM:
+    func host_signals_hold(): void*:
+        ret null
+    end
+
+    func host_signals_restore(_mask: void*):
+    end
+
+    func host_signals_drop(_mask: void*):
+    end
+
+    func signal_extern(
+        _ip &: Interp, _a &: at.Ast, _name: str, _args: Vector<Value>, done &: bool
+    ): Value:
+        done = false
+        ret val_null()
+    end
+else:
+    extern:
+        func sigaction(sig: int, act: void*, old: void*): int
+        func pthread_sigmask(how: int, set: void*, old: void*): int
+        func sigfillset(set: void*): int
+        func sigdelset(set: void*, sig: int): int
+    end
+
+    const SIG_TABLE_SIZE := 128
+    const SIG_SET_BYTES := 128
+
+    mut g_sig_funcs := null as i64*
+
+    func interp_noop_handler(sig: int):
+        _ := sig
+    end
+
+    func host_signals_hold(): void*:
+        held := mem.AllocateZeroed(SIG_SET_BYTES as u64)
+        all := mem.AllocateZeroed(SIG_SET_BYTES as u64)
+        how := SALAM_OS_BSD ? 1 : 0
+        if held != null and all != null:
+            _f := sigfillset(all)
+            faults := [4, 6, 8, 11, SALAM_OS_LINUX ? 7 : 10]
+            repeat 5 in i:
+                _d := sigdelset(all, faults[i])
+            end
+            if pthread_sigmask(how, all, held) == 0:
+                mem.Free(all)
+                ret held
+            end
+        end
+        if all != null:
+            mem.Free(all)
+        end
+        if held != null:
+            mem.Free(held)
+        end
+        ret null
+    end
+
+    func host_signals_restore(mask: void*):
+        if mask != null:
+            _s := pthread_sigmask(SALAM_OS_BSD ? 3 : 2, mask, null)
+        end
+    end
+
+    func host_signals_drop(mask: void*):
+        host_signals_restore(mask)
+        if mask != null:
+            mem.Free(mask)
+        end
+    end
+
+    func is_address(v: Value): bool:
+        ret v.kind == VAL_PTR or v.kind == VAL_NULL or v.kind == VAL_INT
+    end
+
+    func sig_handler_word(): int:
+        ret SALAM_OS_ANDROID and not (SALAM_ARCH_X86 or SALAM_ARCH_ARM) ? 1 : 0
+    end
+
+    func fn_is_noop(ip &: Interp, a &: at.Ast, fid: int): bool:
+        if fid < 0 or fid >= ip.closures.Len():
+            ret false
+        end
+        fnnode := ip.closures.Get(fid).fn
+        if fnnode == 0:
+            ret false
+        end
+        body := at.At(a, fnnode).a
+        if body == 0 or at.KindOf(a, body) != at.AST_BLOCK:
+            ret false
+        end
+        repeat at.ChildCount(a, body) in i:
+            s := at.At(a, at.Child(a, body, i))
+            if s.kind != at.AST_VAR_DECL or not str.Equals(s.name, "_") or s.a == 0:
+                ret false
+            end
+            if at.KindOf(a, s.a) != at.AST_IDENTIFIER:
+                ret false
+            end
+        end
+        ret true
+    end
+
+    func signal_extern(
+        ip &: Interp, a &: at.Ast, name: str, args: Vector<Value>, done &: bool
+    ): Value:
+        done = false
+        if not str.Equals(name, "sigaction") or args.Len() != 3:
+            ret val_null()
+        end
+        sig := to_int(args.Get(0)) as int
+        if sig < 0 or sig >= SIG_TABLE_SIZE or not is_address(args.Get(1)) or
+            not is_address(args.Get(2)):
+            ret val_null()
+        end
+        if g_sig_funcs == null:
+            g_sig_funcs = mem.AllocateZeroed((SIG_TABLE_SIZE * 8) as u64) as i64*
+            if g_sig_funcs == null:
+                ret val_null()
+            end
+        end
+        done = true
+        act := marshal_arg(ip, args.Get(1)) as i64*
+        old := marshal_arg(ip, args.Get(2)) as i64*
+        w := sig_handler_word()
+        stub := (&interp_noop_handler) as i64
+        prev := g_sig_funcs[sig]
+        mut func_box := 0 as i64
+        if act != null and fn_is_noop(ip, a, fn_id_of(val_int(act[w]))):
+            func_box = act[w]
+            act[w] = stub
+        end
+        rc := sigaction(sig, act as void*, old as void*)
+        if func_box != 0 and (rc != 0 or act != old):
+            act[w] = func_box
+        end
+        if rc == 0:
+            if old != null and old[w] == stub:
+                old[w] = prev
+            end
+            if act != null:
+                g_sig_funcs[sig] = func_box
+            end
+        end
+        ret val_int(rc as i64)
+    end
+end

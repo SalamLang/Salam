@@ -130,6 +130,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Behaviour changes
 
+- `net.trojan`: the TLS handshake now waits as long as the settings say instead of a fixed 10 s (#5360). A client uses `ClientConfig.timeout_ms` and a server `ServerConfig.handshake_deadline_ms` for each wait for the peer. Both default to 10000, so nothing changes unless you change them.
 - `net.transport` now uses `Settings.handshake_timeout_ms` for the TLS handshake of a dial as well, which had a fixed 10 s limit on each wait for the peer. A client that sets it below 10000 now gives up sooner (#5328).
 - `Release()` frees a joined string that was passed straight to `Wrap` (`e.Wrap("line " + n)`), which used to be left allocated. Code that keeps `e.context` past `Release()` must copy it first (#5334).
 - JavaScript builds now stop on signed integer overflow in `i8`, `i16`, `i32` and `i64` arithmetic, like the other backends, instead of wrapping (#5001). The message has no file and line, and `size` is not checked. Code that wants wrapping uses unsigned types or `math.WrappingAdd/Sub/Mul`; `--release` and `--no-overflow-trap` keep wrapping.

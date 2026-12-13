@@ -18,6 +18,7 @@ import str
 include co "../sal_core.salam"
 include tok "../token.salam"
 include at "../ast.salam"
+include sm "../semantic/semantic.salam"
 
 const LN_RX_BITS := 31
 
@@ -35,6 +36,10 @@ k_ln_rx_readonly := [
     "تکرار", "بایت ها", "Repeat", "دریافت", "دریافت با پیش فرض", "خالی است", "اول", "اولین", "آخر",
     "آخرین", "نمایه کلید", "شمارش", "GetOr", "get_or"
 ]
+
+k_ln_rx_stores := ["push", "put", "set", "insert", "Push", "Put", "Set", "Insert"]
+
+k_ln_rx_value_pkgs := ["str", "math", "رشته", "ریاضی"]
 
 mut g_ln_rx_vars := Vector {} as Vector<int>
 mut g_ln_rx_wvars := Vector {} as Vector<int>
@@ -442,6 +447,165 @@ func ln_rx_ref_param(r &: LnReact, a &: at.Ast, fname: str, idx: int): int:
     ret -1
 end
 
+func ln_rx_param_is_value(a &: at.Ast, p: at.Node): bool:
+    if p.ty == 0:
+        ret false
+    end
+    t := at.Get(a, p.ty)
+    if t.is_pointer or at.Dims(a, t.ext).Len() != 0:
+        ret false
+    end
+    ret sm.TypePrimKindFromName(t.name, "") >= 0
+end
+
+func ln_rx_pkg_arg_writes(
+    a &: at.Ast, pkg: str, fname: str, idx: int, seen &: Vector<str>
+): bool:
+    each name in k_ln_rx_value_pkgs:
+        if str.Equals(name, pkg) and not str.StartsWith(fname, "Buf"):
+            ret false
+        end
+    end
+    mut funcs := sm.LayoutPackageFuncs(a, pkg, fname)
+    defer funcs.Free()
+    if funcs.Len() == 0:
+        ret true
+    end
+    key := pkg + "." + fname + "#" + str.FromInt(idx as i64)
+    if ln_rx_has(seen, key):
+        ret false
+    end
+    seen.Push(key)
+    each fid in funcs:
+        f := at.Get(a, fid)
+        mut pi := 0
+        each pid in f.list:
+            p := at.Get(a, pid)
+            if p.kind != at.AST_PARAM:
+                continue
+            end
+            if pi == idx:
+                if p.is_ref:
+                    ret true
+                end
+                if not ln_rx_param_is_value(a, p):
+                    if f.a == 0:
+                        ret true
+                    end
+                    mut held := Vector {} as Vector<str>
+                    defer held.Free()
+                    held.Push(p.name)
+                    if ln_rx_body_writes(a, pkg, f.a, held, seen):
+                        ret true
+                    end
+                end
+            end
+            pi++
+        end
+    end
+    ret false
+end
+
+func ln_rx_held(a &: at.Ast, nid: int, held: Vector<str>): bool:
+    if nid == 0:
+        ret false
+    end
+    root := ln_rx_root(a, nid)
+    ret root != 0 and ln_rx_has(held, at.Get(a, root).name)
+end
+
+func ln_rx_call_writes(
+    a &: at.Ast, pkg: str, n: at.Node, held: Vector<str>, seen &: Vector<str>
+): bool:
+    if n.a == 0:
+        ret false
+    end
+    callee := at.Get(a, n.a)
+    mut target_pkg := ""
+    if callee.kind == at.AST_IDENTIFIER:
+        target_pkg = pkg
+    else callee.kind == at.AST_MEMBER and callee.a != 0:
+        if at.KindOf(a, callee.a) == at.AST_IDENTIFIER and not ln_rx_held(a, callee.a, held):
+            target_pkg = at.Get(a, callee.a).name
+        end
+        if ln_rx_held(a, callee.a, held) and not ln_rx_ro_name(callee.name):
+            ret true
+        end
+    end
+    mut stores := false
+    if callee.kind == at.AST_MEMBER:
+        stores = ln_rx_ro_name(callee.name)
+        each name in k_ln_rx_stores:
+            if str.Equals(name, callee.name):
+                stores = true
+            end
+        end
+    end
+    repeat n.list.Len() in i:
+        if not ln_rx_held(a, n.list.Get(i), held) or stores:
+            continue
+        end
+        if str.Len(target_pkg) == 0 or
+            ln_rx_pkg_arg_writes(a, target_pkg, callee.name, i, seen):
+            ret true
+        end
+    end
+    ret false
+end
+
+func ln_rx_body_writes(
+    a &: at.Ast, pkg: str, nid: int, held &: Vector<str>, seen &: Vector<str>
+): bool:
+    if nid == 0:
+        ret false
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_ASSIGN or n.kind == at.AST_INCDEC:
+        if n.a != 0 and at.KindOf(a, n.a) != at.AST_IDENTIFIER:
+            if ln_rx_held(a, n.a, held):
+                ret true
+            end
+        else n.kind == at.AST_ASSIGN and ln_rx_held(a, n.b, held):
+            held.Push(at.Get(a, n.a).name)
+        end
+    end
+    if n.kind == at.AST_VAR_DECL and ln_rx_held(a, n.a, held):
+        held.Push(n.name)
+    end
+    if n.kind == at.AST_EACH and ln_rx_held(a, n.a, held):
+        held.Push(n.name)
+        if n.c != 0 and at.KindOf(a, n.c) == at.AST_IDENTIFIER:
+            held.Push(at.Get(a, n.c).name)
+        end
+    end
+    if n.kind == at.AST_CALL and ln_rx_call_writes(a, pkg, n, held, seen):
+        ret true
+    end
+    if ln_rx_body_writes(a, pkg, n.a, held, seen) or ln_rx_body_writes(a, pkg, n.b, held, seen) or
+        ln_rx_body_writes(a, pkg, n.c, held, seen) or ln_rx_body_writes(a, pkg, n.d, held, seen):
+        ret true
+    end
+    repeat n.list.Len() in j:
+        if ln_rx_body_writes(a, pkg, n.list.Get(j), held, seen):
+            ret true
+        end
+    end
+    ret false
+end
+
+func ln_rx_member_keeps(a &: at.Ast, callee: at.Node, idx: int, locals: Vector<str>): bool:
+    if callee.kind != at.AST_MEMBER or callee.a == 0 or at.KindOf(a, callee.a) != at.AST_IDENTIFIER:
+        ret false
+    end
+    pkg := at.Get(a, callee.a).name
+    if ln_rx_local(locals, pkg):
+        ret false
+    end
+    mut seen := Vector {} as Vector<str>
+    defer seen.Free()
+    ret not ln_rx_pkg_arg_writes(a, pkg, callee.name, idx, seen)
+end
+
 func ln_rx_writes(
     r &: LnReact,
     a &: at.Ast,
@@ -550,6 +714,8 @@ func ln_rx_writes(
                     refp = 1
                 end
             else callee.kind == at.AST_LAMBDA:
+                refp = 0
+            else ln_rx_member_keeps(a, callee, i, locals):
                 refp = 0
             end
             if refp != 0 and not (callee.kind == at.AST_MEMBER and ln_rx_ro_name(callee.name)):

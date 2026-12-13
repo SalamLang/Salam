@@ -139,6 +139,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 - `.len` on a type that has no length (a number, a bool, a func, a string enum or a pointer to a number) is now rejected with E029 instead of passing `salam check` and failing later. The vm backend accepted it on a string enum and now rejects it too.
 - JS: a method call, field access or reference argument through a pointer taken from `Vector.data` now acts on the element instead of the whole array.
 - A `*`, `[]`, `?` or `|` written after a type that ends in `>>`, such as `Vector<Vector<int>>*`, now applies to the outer type instead of the inner one.
+- The C backend now evaluates a temporary or a pointer passed to a reference parameter, and the index of a referenced element, before the arguments that follow it, as native does.
 
 ### Behaviour changes
 

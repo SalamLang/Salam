@@ -1272,6 +1272,10 @@ if want uiexamples; then
             add_job uinative "uiexamples/native/$lang/$name" "$f" "$lang" "${f%.salam}.out"
         done
     done
+    for f in examples/*.salam; do
+        [ -e "$f" ] || continue
+        add_job page "uiexamples/web/root/$(basename "$f" .salam)" "$f" en -
+    done
 fi
 
 if want new; then

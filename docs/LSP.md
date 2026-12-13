@@ -46,6 +46,23 @@ freed is reported as an error there too, not as a warning.
 
 ## Refactoring
 
+### Rename
+
+Rename (`F2`) changes the declaration and every use, including names inside
+string interpolation, enum members in `match` arms and fields taken apart with
+`{ ... } :=`. Before the edit is offered, the renamed files are analyzed again.
+The rename is refused when that brings a new error, or when a name would then
+refer to something else, for example a local renamed to the name of a global it
+shares a function with. At most eight of the changed files are checked this way.
+Renaming a method of an interface, or a method that implements one, is not
+supported yet and is refused.
+
+While the server is still indexing the workspace, rename is refused, because it
+could not yet see every use. With `index` set to `false`, or in a workspace with
+more than `indexMaxFiles` Salam files, only the open files and the files they
+include are renamed, so open every file that uses the symbol first and check the
+project afterwards.
+
 ### Extract function
 
 Select one or more whole statements in a function and choose

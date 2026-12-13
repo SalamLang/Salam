@@ -97,6 +97,89 @@ cmp -s own.out opt.out || echo "the -O2 build prints something else"
 echo "rc=$rc"
 static_check app_llvm
 
+echo "== correctly rounded libm"
+cat >libm.salam <<'EOS'
+import os
+
+extern:
+    func cbrt(x: f64): f64
+    func exp2(x: f64): f64
+    func sinh(x: f64): f64
+    func cosh(x: f64): f64
+    func tanh(x: f64): f64
+    func asin(x: f64): f64
+    func acos(x: f64): f64
+    func pow(x: f64, y: f64): f64
+    func exp(x: f64): f64
+end
+
+func show(name: str, v: f64):
+    a := [v]
+    p := a as u64*
+    println name, p[0]
+end
+
+func main:
+    one := os.Args().Len() as f64
+    show("cbrt 2.0", cbrt(2.0 * one))
+    show("cbrt -10.0", cbrt(-10.0 * one))
+    show("cbrt 1.0e+300", cbrt(1.0e+300 * one))
+    show("cbrt 5.0e-324", cbrt(5.0e-324 * one))
+    show("cbrt 3.5e-310", cbrt(3.5e-310 * one))
+    show("cbrt 123456789.0", cbrt(123456789.0 * one))
+    show("exp2 0.5", exp2(0.5 * one))
+    show("exp2 10.25", exp2(10.25 * one))
+    show("exp2 -3.75", exp2(-3.75 * one))
+    show("exp2 1.0e-20", exp2(1.0e-20 * one))
+    show("exp2 1023.999", exp2(1023.999 * one))
+    show("exp2 -1021.5", exp2(-1021.5 * one))
+    show("exp2 -0.1", exp2(-0.1 * one))
+    show("sinh 1.0e-05", sinh(1.0e-05 * one))
+    show("sinh 0.2", sinh(0.2 * one))
+    show("sinh 0.3", sinh(0.3 * one))
+    show("sinh 1.0", sinh(1.0 * one))
+    show("sinh -2.5", sinh(-2.5 * one))
+    show("sinh 30.0", sinh(30.0 * one))
+    show("sinh 45.0", sinh(45.0 * one))
+    show("sinh 709.5", sinh(709.5 * one))
+    show("cosh 1.0e-05", cosh(1.0e-05 * one))
+    show("cosh 0.2", cosh(0.2 * one))
+    show("cosh 0.3", cosh(0.3 * one))
+    show("cosh 1.0", cosh(1.0 * one))
+    show("cosh -2.5", cosh(-2.5 * one))
+    show("cosh 30.0", cosh(30.0 * one))
+    show("cosh 45.0", cosh(45.0 * one))
+    show("cosh 709.5", cosh(709.5 * one))
+    show("tanh 1.0e-05", tanh(1.0e-05 * one))
+    show("tanh 0.2", tanh(0.2 * one))
+    show("tanh -0.3", tanh(-0.3 * one))
+    show("tanh 1.0", tanh(1.0 * one))
+    show("tanh 2.5", tanh(2.5 * one))
+    show("tanh 19.0", tanh(19.0 * one))
+    show("asin 1.0e-05", asin(1.0e-05 * one))
+    show("asin 0.3", asin(0.3 * one))
+    show("asin 0.5", asin(0.5 * one))
+    show("asin -0.7", asin(-0.7 * one))
+    show("asin 0.999999999", asin(0.999999999 * one))
+    show("acos 1.0e-05", acos(1.0e-05 * one))
+    show("acos 0.3", acos(0.3 * one))
+    show("acos 0.5", acos(0.5 * one))
+    show("acos -0.7", acos(-0.7 * one))
+    show("acos 0.999999999", acos(0.999999999 * one))
+    show("pow 2.1802166788022364 790.4855043321733", pow(2.1802166788022364 * one, 790.4855043321733))
+    show("pow 2.1639686991865066 -855.1643062126104", pow(2.1639686991865066 * one, -855.1643062126104))
+    show("exp -708.6067164258592", exp(-708.6067164258592 * one))
+    show("exp2 -1023.5830470937364", exp2(-1023.5830470937364 * one))
+    show("exp2 -1074.0", exp2(-1074.0 * one))
+    show("exp2 -1075.0", exp2(-1075.0 * one))
+    show("pow 8.939921807867648e+51 -5.925257253318466", pow(8.939921807867648e+51 * one, -5.925257253318466))
+    show("pow 2.0 -1075.0", pow(2.0 * one, -1075.0))
+    show("pow 5.697340647455879e-65 5.0", pow(5.697340647455879e-65 * one, 5.0))
+end
+EOS
+build libm.salam --libc=salam -o libm_own
+./libm_own
+
 echo "== stdin and a crash"
 cat >io.salam <<'EOS'
 import io

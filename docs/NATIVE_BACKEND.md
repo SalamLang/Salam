@@ -219,6 +219,9 @@ The `i686` targets reuse the x86-64 pipeline with three additions.
   wraps a byte instruction whose operand sits in `ebp`, `esi` or `edi` (no
   8-bit form on i386) in a pair of `xchg`s with a free low register.
   Divisions by a constant use a 32-bit `mul` for the magic number.
+  The virtual frame pointer of an i686 frame sits 8 bytes off a 16-byte
+  boundary, so 16-byte slots are placed 8 bytes further to keep spilled
+  vectors aligned and within one cache line (`SALAM_NG_OFF=vslot`).
 - A few selections only apply to these targets. A 32-bit index is used in
   an address as it is, since pointers are 32 bits wide (`SALAM_NG_OFF=x86idx`;
   before, each indexed access copied the index through `mov r, r`). The low
@@ -763,7 +766,11 @@ then goes through:
    register, is written back before each call and read again after it,
    and is stored once on every edge that leaves the loop. The bit writer
    that FLAC encoding keeps on its stack then keeps its accumulator and
-   bit count in registers while it writes a Rice code.
+   bit count in registers while it writes a Rice code. A stack slot whose
+   address goes only to functions that do not keep it (read off each
+   callee's own body, compiled first) still counts as touched by no other
+   access, so a vector's length stays in a register across a `Push` loop
+   whose growth path is a call (`SALAM_NG_OFF=argcap`).
    A floating-point constant compared inside a loop is materialized once in
    the preheader, since `ucomisd` needs it in a register
    (`until zx * zx + zy * zy <= 4.0` in Mandelbrot), and so is a 64-bit
@@ -817,6 +824,19 @@ then goes through:
    The counter itself (or a value derived from it) can be data: a store of
    `i` or `i * 3 + 7` broadcasts the scalar index and adds a constant
    `[0, 1, ...]` lane vector from `.rdata`.
+   A float add or subtract reduction without `--fast-math` runs in order: the
+   terms are computed in vector lanes and then added into one scalar total
+   lane by lane, with no reassociation, so sums, infinities, signed zeros and
+   whether the result is a NaN are those of the scalar loop. When two NaNs
+   with different payloads meet, which one survives is not guaranteed: the
+   vector loop keeps the operand order of the source, the scalar native loop
+   may swap it in its remainder, and another backend may pick the other one.
+   That pays when the terms cost more than the chain of adds, so the other
+   float operations and `i64` to `f64` conversions in the loop, a division
+   counting as eight, must number at least six on
+   AArch64 and twelve on x86-64, where the adds are slower and a loop with nine
+   measured no gain (`SALAM_NG_OFF=ordfred`). AArch64 converts with one
+   `scvtf .2d`; SSE2 has no packed form and converts the two lanes one by one.
    Before a loop is matched, the loop vectorizer hoists pure instructions
    whose operands all come from outside the loop (an address base like
    `p + from` that a later rewrite left inside the loop) into the preheader.
@@ -1618,7 +1638,7 @@ ret end` at the top of a recursive AST walk) tests that parameter before
 - `SALAM_NG_DUMP=main salam build app.salam --backend=native` prints the
   optimized IR of `main`. Function names are the mangled ones you see in the
   listing, and a comma-separated list dumps several functions.
-- `SALAM_NG_OFF=gvn,ifc,slp,thread,inline,sroa,tailrec,selfinl,unroll,licm,unswitch,lle,dbits,idiom,rvec,iss,runroll,widen,sink,lhoist,mlp,ipcp,belady,aload,lsr,lcse,range,split,mmchain,inl1,afwd,lpro,lsf,scse,lpre,dtest,fch,p2div,aggbonus,rot,bitsimp,xsplit,lreas,swtab,allocep,dse,sxadd,rmw,mtie,usim,inlunr,chain,selhoist,mpre,dloop,lvec,vnarrow,shoist,asplit,pst,sfld,isite,chst,fastx,sscale,ccse,kstr,nowr,crng,jload,mxun,gbase,bcmp,mreas,dcse,aggres,tiny,kbr,paddr,izero,istore,stfwd,seltie,cpref,llphi,memaddr,vshv,lvhoist,vcount,viv,loopinl,cpelim,tord,vrev,cdown,tfold,mexit,sqself,vsign,redinv,ldcmp,phix,selinc,wweb,wwdep,wwtr,tdup,padjmp,fnalign,dtst,zins,ndiv,niv,cmp64,adc64,rvc,avx2,rasp,hotpath,inlnest,spromo,ypack,ysum,winv,zxcmp,cpspill,scdead,yzext,uswsel,vex3,vabs,vdemor,lvnsw,vblend,xfree,lvunr,vtail,vkpool,remat,sse41,shbudg,aggphi,spfold,uifz,mulp2,lhloc,runfdiv,eqrng,lpeel,divh,lvfi,andbr,nswinf,karr,bigmul,fpneg,dvrdx,dvsel,x86idx,x86adc,x86mul,x86tst,x86inv,x86shd,x86bor,x86lf,x86mem,llmul,heapa,fminm,fpsat,bfreq,hivec,baseq,lftr,ivminus`
+- `SALAM_NG_OFF=gvn,ifc,slp,thread,inline,sroa,tailrec,selfinl,unroll,licm,unswitch,lle,dbits,idiom,rvec,iss,runroll,widen,sink,lhoist,mlp,ipcp,belady,aload,lsr,lcse,range,split,mmchain,inl1,afwd,lpro,lsf,scse,lpre,dtest,fch,p2div,aggbonus,rot,bitsimp,xsplit,lreas,swtab,allocep,dse,sxadd,rmw,mtie,usim,inlunr,chain,selhoist,mpre,dloop,lvec,vnarrow,shoist,asplit,pst,sfld,isite,chst,fastx,sscale,ccse,kstr,nowr,crng,jload,mxun,gbase,bcmp,mreas,dcse,aggres,tiny,kbr,paddr,izero,istore,stfwd,seltie,cpref,llphi,memaddr,vshv,lvhoist,vcount,viv,loopinl,cpelim,tord,vrev,cdown,tfold,mexit,sqself,vsign,redinv,ordfred,ldcmp,phix,selinc,wweb,wwdep,wwtr,tdup,padjmp,fnalign,dtst,zins,ndiv,niv,cmp64,adc64,rvc,avx2,rasp,hotpath,inlnest,spromo,ypack,ysum,winv,zxcmp,cpspill,scdead,yzext,uswsel,vex3,vabs,vdemor,lvnsw,vblend,xfree,lvunr,vtail,vkpool,remat,sse41,shbudg,aggphi,spfold,uifz,mulp2,lhloc,runfdiv,eqrng,lpeel,divh,lvfi,andbr,nswinf,karr,bigmul,fpneg,dvrdx,dvsel,x86idx,x86adc,x86mul,x86tst,x86inv,x86shd,x86bor,x86lf,x86mem,llmul,heapa,fminm,fpsat,bfreq,hivec,baseq,lftr,ivminus,vslot,argcap`
   turns optimizer passes off, which is the quickest way to find the pass
   behind a wrong result. `lcse` is the load part of value numbering and
   `split` the loop live-range splitting in the allocator and `rasp` the
@@ -1911,6 +1931,7 @@ Not there yet:
   reductions are not reordered, since that would change the rounding of the
   result, unless the program is built with `--fast-math`, which lets float
   add reductions run in vector lanes too (and gives LLVM `reassoc nsz`).
+  Without it they run in order (see "Optimizations").
   AVX2 is opt-in (`--cpu=x86-64-v3`) and the loop, SLP and sum-reduction
   vectorizers use it; loops that count bytes or reverse stay at 128 bits.
   `x86-64-v2` stays at 128 bits and uses no SSE4.2 (`pcmpgtq`), so ordered

@@ -64,6 +64,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- The interpreter (`--backend=vm` and `--backend=tree`) runs a method on a struct in raw memory on the memory itself, like a native build: it used to run on a copy that was stored back when the method returned, so `this` did not see writes made through other pointers meanwhile (a stop flag set by another thread, for one) and overwrote them. `this` handed on as a pointer (`ret this`, `this.me = this`, `list.Push(this)`, `this == other`, `mem.Free(this as void*)`) is now that pointer and not a copy of the struct (#5253).
 - `toml.Decode`, `toml.Valid`, `yaml.Decode`, `yaml.Parse`, `json.Decode` and `url.Parse` no longer leak what they had already built when they reject a text (#5335). `yaml.Parse` and `yaml.ToJSON` now always return a string the caller owns, `null`, `{}` and `[]` included.
 - With `--libc=salam`, `exp`, `exp2` and `pow` round a subnormal result once, so it is no longer one unit in the last place off now and then (#5362).
 - `examples/gui_ui_demo.salam` builds again: its link now writes `url`, not `href` (#5333). The `uiexamples` test section builds the pages at the top of `examples/`, so this cannot break unnoticed.

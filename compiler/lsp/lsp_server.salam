@@ -1005,7 +1005,13 @@ func decl_key(dv: value.Value): str:
     ) + ":" + str.FromInt(arr_int(loc, 1) as i64)
 end
 
-func collect_refs(key: str, include_decl: bool, out &: Vector<str>, out_uris &: Vector<str>):
+func collect_refs(
+    key: str,
+    include_decl: bool,
+    out &: Vector<str>,
+    out_uris &: Vector<str>,
+    wraps &: HashMap<str, str>
+):
     mut decl_done := false
     mut suris := Vector {} as Vector<str>
     mut snaps := Vector {} as Vector<value.Value>
@@ -1030,6 +1036,10 @@ func collect_refs(key: str, include_decl: bool, out &: Vector<str>, out_uris &: 
                         out.Push(loc)
                         out_uris.Push(path_to_uri(vstr(value.ArrayGet(ds, k), "file")))
                         decl_done = true
+                        pre := vstr(value.ArrayGet(ds, k), "pre")
+                        if str.Len(pre) > 0:
+                            wraps.Put("<" + loc, pre)
+                        end
                     end
                 end
             end
@@ -1039,11 +1049,14 @@ func collect_refs(key: str, include_decl: bool, out &: Vector<str>, out_uris &: 
                 rv := value.ArrayGet(refs, r)
                 if ids.Has(vint(rv, "d", -1)):
                     rr := obj(rv, "r")
-                    out.Push(
-                        "{\"uri\":" + jq(ouri) + ",\"range\":" + range_json(
-                            arr_int(rr, 0), arr_int(rr, 1), arr_int(rr, 2), arr_int(rr, 3)
-                        ) + "}"
-                    )
+                    at_ref := "{\"uri\":" + jq(ouri) + ",\"range\":" + range_json(
+                        arr_int(rr, 0), arr_int(rr, 1), arr_int(rr, 2), arr_int(rr, 3)
+                    ) + "}"
+                    post := vstr(rv, "post")
+                    if str.Len(post) > 0:
+                        wraps.Put(">" + at_ref, post)
+                    end
+                    out.Push(at_ref)
                     out_uris.Push(ouri)
                 end
             end
@@ -1104,7 +1117,9 @@ func on_references(id: str, params: value.Value):
         end
         rs.Free()
     else:
-        collect_refs(key, inc, locs, uris)
+        mut wraps := HashMap {} as HashMap<str, str>
+        collect_refs(key, inc, locs, uris, wraps)
+        wraps.Free()
     end
     send_result(id, "[" + str.Join(locs, ",") + "]")
     locs.Free()
@@ -1240,8 +1255,9 @@ func on_rename(id: str, params: value.Value):
     end
     mut locs := Vector {} as Vector<str>
     mut uris := Vector {} as Vector<str>
+    mut wraps := HashMap {} as HashMap<str, str>
     collect_refs(
-        hit_key(d, h), true, locs, uris
+        hit_key(d, h), true, locs, uris, wraps
     )
     mut by_uri := HashMap {} as HashMap<str, str>
     mut order := Vector {} as Vector<str>
@@ -1255,7 +1271,14 @@ func on_rename(id: str, params: value.Value):
             continue
         end
         seen.Put(u + rg, true)
-        edit := "{\"range\":" + rg + ",\"newText\":" + jq(newname) + "}"
+        mut text := newname.Copy()
+        if wraps.Has("<" + loc):
+            text = wraps.Get("<" + loc) + text
+        end
+        if wraps.Has(">" + loc):
+            text += wraps.Get(">" + loc)
+        end
+        edit := "{\"range\":" + rg + ",\"newText\":" + jq(text) + "}"
         if by_uri.Has(u):
             by_uri.Put(u, by_uri.Get(u) + "," + edit)
         else:
@@ -1274,6 +1297,7 @@ func on_rename(id: str, params: value.Value):
     seen.Free()
     locs.Free()
     uris.Free()
+    wraps.Free()
 end
 
 func on_workspace_symbol(id: str, params: value.Value):

@@ -24,6 +24,9 @@ reported; the page then keeps initials for that contributor. Accounts that
 were deleted or renamed resolve to a login whose avatar URL no longer exists;
 such rows are dropped (or deleted by hand) rather than linking a dead image.
 
+A failed request is *not* treated as "no commits": the file is left untouched
+and the run stops, because a partial file would silently drop contributors.
+
 The unauthenticated search API allows 10 requests per minute, so the script
 waits between queries; set GITHUB_TOKEN to use authenticated quotas. This is a
 maintenance step, not part of the website build: the output is committed next
@@ -39,6 +42,7 @@ import json
 import os
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -71,8 +75,12 @@ def logins_for(name, token):
     query = urllib.parse.urlencode({"q": 'repo:SalamLang/Salam author-name:"%s"' % name, "per_page": 3})
     try:
         data = request("%s/search/commits?%s" % (API, query), token)
+    except urllib.error.HTTPError as error:
+        if error.code in (403, 429):
+            sys.exit("GitHub API quota exhausted (%s); set GITHUB_TOKEN or raise --sleep" % error.code)
+        return None
     except Exception:
-        return set()
+        return None
     if not isinstance(data, dict):
         return set()
     found = set()
@@ -90,6 +98,8 @@ def main():
     args = parser.parse_args()
 
     token = os.environ.get("GITHUB_TOKEN") or None
+    if token is None and args.sleep < 6.0:
+        sys.exit("unauthenticated search allows 10 requests/minute; use --sleep=6 or set GITHUB_TOKEN")
     avatars = contributors()
     names = []
     with open(args.authors, encoding="utf-8") as handle:
@@ -102,6 +112,8 @@ def main():
     skipped = []
     for name in names:
         found = logins_for(name, token)
+        if found is None:
+            sys.exit("GitHub API request failed for %s; AUTHORS.avatars left untouched" % name)
         if len(found) != 1:
             skipped.append((name, sorted(found)))
             continue

@@ -64,6 +64,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- `examples/gui_ui_demo.salam` builds again: its link now writes `url`, not `href` (#5333). The `uiexamples` test section builds the pages at the top of `examples/`, so this cannot break unnoticed.
 - `--backend=vm` and `tree` use the stack size that `thread.SpawnStack` asks for when it is above 32 MB, up to 512 MB, so the thread can recurse deeper (64 MB allows 4096 calls instead of 2048). The limits are listed in docs/design/BACKENDS.md.
 - `salam check` of a file of a page project shows the error code, source line and caret again (#5311).
 - A native build no longer reports E066 or E082 for a function or import that only an unused component uses (#5308).

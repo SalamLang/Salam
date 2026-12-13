@@ -65,6 +65,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 ### Fixed
 
 - With `--libc=salam`, `exp`, `exp2` and `pow` round a subnormal result once, so it is no longer one unit in the last place off now and then (#5362).
+- `examples/gui_ui_demo.salam` builds again: its link now writes `url`, not `href` (#5333). The `uiexamples` test section builds the pages at the top of `examples/`, so this cannot break unnoticed.
 - `--backend=vm` and `tree` use the stack size that `thread.SpawnStack` asks for when it is above 32 MB, up to 512 MB, so the thread can recurse deeper (64 MB allows 4096 calls instead of 2048). The limits are listed in docs/design/BACKENDS.md.
 - `salam check` of a file of a page project shows the error code, source line and caret again (#5311).
 - A native build no longer reports E066 or E082 for a function or import that only an unused component uses (#5308).
@@ -119,8 +120,13 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 - A browser or `--platform=js` build that pulls in `os.Exit` or an `abort` no longer warns "js backend: 'exit' is not supported yet". Both stop the program with a Salam panic (`exit 3`, `abort`) when they run.
 - `salam check --fix` no longer rewrites a capitalised name into a different lowercase one, so a component use such as `Outlet: end` or `AddForm: end` is not turned into `output: end` or `form: end`. The suggestion is still shown.
 - `salam check --fix` no longer renames an unknown page element written in a script without capitals, so a missing Persian component such as `پاراگرافک: پایان` or `کاور: پایان` is not turned into a built-in element. It still fixes a letter typed twice or two swapped letters, and the suggestion is still shown.
+- `salam lsp` reports unknown element names (E111) and unknown attribute names (E112) inside component bodies, so a component file of a page project shows them without a build (#5309). Other layout checks of component bodies still need a build. A file of a page project also no longer reports components declared elsewhere in the project, including ones with names of several words, as unknown elements.
 - Native and C builds no longer crash when a `str` in zeroed memory is used as a `HashMap` key or passed to a C function: it reads as `""`. A C function declared with a `str` parameter now receives `""` in place of a null pointer; write `(null as void*) as str` in the call to pass NULL.
 - The native and LLVM builds now bounds check a `Vector` element used as a place, such as `v[i].Method()`, `v[i].field = x` or `v[i]` passed to a `&` parameter, and stop with the same out of bounds error as the C build. They used to read or write outside the buffer.
+- `.len` on a type with a private `count` field and a public length method now calls the method from outside the type, a method backed `.len` can no longer be passed to a reference parameter, and the JS backend now runs the effects of a reference index before the arguments that follow it.
+- `.len` on a type that has no length (a number, a bool, a func, a string enum or a pointer to a number) is now rejected with E029 instead of passing `salam check` and failing later. The vm backend accepted it on a string enum and now rejects it too.
+- JS: a method call, field access or reference argument through a pointer taken from `Vector.data` now acts on the element instead of the whole array.
+- A `*`, `[]`, `?` or `|` written after a type that ends in `>>`, such as `Vector<Vector<int>>*`, now applies to the outer type instead of the inner one.
 
 ### Behaviour changes
 

@@ -37,7 +37,7 @@ We will not pursue action against research that follows this policy: test only y
 - The compiler and its backends (generated programs that are memory unsafe because of a compiler bug).
 - The standard library, especially `std/net`, `std/tls`, `std/ssh`, `std/sshd`, `std/ftpd`, `std/crypto`, `std/jwt`, `std/db` and `std/archive`.
 - The installers, the release packages and the workflows that build and publish them.
-- The services run by the project: salamlang.ir and en.salamlang.ir (including the registration form), ai.salamlang.ir (including sign in), mcp.salamlang.ir and editor.salamlang.ir.
+- The services run by the project: salamlang.ir and en.salamlang.ir (including the registration form), ai.salamlang.ir and ai-api.salamlang.ir (including sign in), mcp.salamlang.ir and editor.salamlang.ir.
 
 Bugs that need a program to already misuse the language (for example freeing a buffer twice by hand) are normal bugs, not vulnerabilities, unless the standard library makes them easy to trigger from untrusted input.
 

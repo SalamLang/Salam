@@ -10,7 +10,7 @@ For maintainers. The public policy is in [../SECURITY.md](../SECURITY.md).
 ## Steps
 
 1. **Acknowledge** the report within a few days, on the draft advisory.
-2. **Reproduce** it on the latest release and on `main`. If it does not reproduce or is not a vulnerability, say why and close it.
+2. **Reproduce** it on the latest release and on `main`, and for a hosted service also on that service, using your own test accounts. If it does not reproduce or is not a vulnerability, say why and close it.
 3. **Rate** it with CVSS and list the affected versions.
 4. **Fix** it in the temporary private fork, with a regression test. Run the relevant tests locally: the public CI does not run on the private fork.
 5. **Release** a version with the fix. For a hosted service, deploy the fix and rotate any secret that may have been exposed.

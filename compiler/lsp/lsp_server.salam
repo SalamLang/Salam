@@ -276,7 +276,9 @@ func caps_json(): str:
     jw_karr(j, "codeActionKinds")
     jw_vstr(j, "quickfix")
     jw_vstr(j, "refactor.extract")
+    jw_vstr(j, "refactor.extract.function")
     jw_end_arr(j)
+    jw_bool(j, "resolveProvider", true)
     jw_end_obj(j)
     jw_bool(j, "selectionRangeProvider", true)
     jw_bool(j, "inlayHintProvider", true)
@@ -330,7 +332,7 @@ func caps_json(): str:
     ret jw_done(j)
 end
 
-func analysis_request(d: Doc, light: bool): str:
+func analysis_request(d: Doc, light: bool, out: str): str:
     mut j := jw_new()
     jw_obj(j)
     jw_bool(j, "light", light)
@@ -340,7 +342,7 @@ func analysis_request(d: Doc, light: bool): str:
     jw_int(j, "switch_lint", g_switch_lint)
     jw_int(j, "switch_lint_min", g_switch_lint_min)
     jw_str(j, "stdlib", g_stdlib)
-    jw_str(j, "out", g_out_path)
+    jw_str(j, "out", out)
     jw_karr(j, "overlay_paths")
     each o in g_docs:
         if o.open and not str.Equals(o.uri, d.uri):
@@ -369,7 +371,7 @@ func start_job(i: int):
     d.dirty = false
     g_docs.Set(i, d)
     ensure_tmp_paths()
-    if io.WriteFile(g_req_path, analysis_request(d, false)) < 0:
+    if io.WriteFile(g_req_path, analysis_request(d, false, g_out_path)) < 0:
         log_client(1, "salam lsp: cannot write " + g_req_path)
         ret
     end
@@ -1775,6 +1777,7 @@ func on_code_action(id: str, params: value.Value):
     if g_create_files and wants_kind(obj(obj(params, "context"), "only"), "refactor.extract"):
         extract_component(d, obj(params, "range"), acts)
     end
+    refactor_actions(d, params, acts)
     send_result(id, "[" + str.Join(acts, ",") + "]")
     acts.Free()
 end
@@ -2057,6 +2060,8 @@ func dispatch_request(id: str, method: str, params: value.Value, replay: bool):
         on_rename(id, params)
     else str.Equals(method, "textDocument/codeAction"):
         on_code_action(id, params)
+    else str.Equals(method, "codeAction/resolve"):
+        on_code_action_resolve(id, params)
     else str.Equals(method, "textDocument/selectionRange"):
         on_selection_range(id, params)
     else str.Equals(method, "textDocument/inlayHint"):
@@ -2120,6 +2125,7 @@ func handle(text: str): int:
         g_create_files = creates_files(
             obj(obj(obj(params, "capabilities"), "workspace"), "workspaceEdit")
         )
+        note_refactor_support(obj(obj(obj(params, "capabilities"), "textDocument"), "codeAction"))
         loc := vstr(params, "locale")
         if str.StartsWith(loc, "fa") and not value.ObjectHas(
             obj(params, "initializationOptions"), "messages"

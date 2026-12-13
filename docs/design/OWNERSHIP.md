@@ -603,14 +603,16 @@ hand keeps `p` alive, as before.
 
 The second name is followed through nested calls (`try f(try g(p))`,
 `dg(lit_or(p))`), through `try f(p) catch fallback`, and through `d = try f(p)`
-in a `try:` block when `d` is declared where `p` is visible no longer than `p`
-is, so in the same block or a block inside it. When `d` outlives `p`, or is a
-global, a field or a `ref` parameter, `p` is kept alive.
+in a `try:` block when `p` is a local, no other local in the function has its
+name, and `d` is declared after it, in the same block or a block inside it. In
+every other case (`d` declared before `p` or in an outer block, or a global, a
+field or a parameter) `p` is kept alive.
 
 A temporary passed to a callee that may return it (`size(dg("x" + i))`) is
 hoisted like one passed to a callee that only reads it, and is freed when the
-result is only read. It is not freed when the call sits inside a `try ... catch`
-fallback or a `try:` block whose result leaves that block.
+result is only read. A temporary argument of a `try` call is still kept when the
+`try` has a `catch` fallback, or stands in a `try:` block and the result is
+assigned to a variable declared outside it.
 
 In `size(a()) + size("x" + i)` the left operand of an arithmetic or comparison
 operator is a call that returns a number or a `bool`, and the right one holds a

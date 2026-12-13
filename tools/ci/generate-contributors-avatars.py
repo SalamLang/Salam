@@ -35,6 +35,7 @@ to AUTHORS and must move with it when AUTHORS is regenerated.
 Usage:
     python3 tools/ci/generate-contributors-avatars.py
     python3 tools/ci/generate-contributors-avatars.py AUTHORS AUTHORS.avatars
+    python3 tools/ci/generate-contributors-avatars.py --json contributors.json
 """
 
 import argparse
@@ -95,6 +96,7 @@ def main():
     parser.add_argument("authors", nargs="?", default="AUTHORS")
     parser.add_argument("output", nargs="?", default="AUTHORS.avatars")
     parser.add_argument("--sleep", type=float, default=SLEEP)
+    parser.add_argument("--json", default="", help="also write the resolved rows as a JSON array")
     args = parser.parse_args()
 
     token = os.environ.get("GITHUB_TOKEN") or None
@@ -129,6 +131,10 @@ def main():
     with open(args.output, "w", encoding="utf-8") as handle:
         for name, login, url in rows:
             handle.write("%s=%s=%s\n" % (name, login, url))
+    if args.json:
+        with open(args.json, "w", encoding="utf-8") as handle:
+            json.dump([{"name": name, "login": login, "avatar_url": url} for name, login, url in rows],
+                      handle, ensure_ascii=False, indent=2)
 
     print("wrote %d rows to %s" % (len(rows), args.output))
     for name, logins in skipped:

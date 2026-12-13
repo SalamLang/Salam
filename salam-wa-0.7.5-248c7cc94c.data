@@ -68875,6 +68875,7 @@ heap_path: str = ""
 heap_context: str = ""
 owns_message: bool = false
 owns_path: bool = false
+made_context: bool = false
 @en "New"
 @fa "جدید"
 pub static func New(kind: ErrorKind, message: str): Error:
@@ -68913,6 +68914,35 @@ out.context = message
 else:
 out.context = message + ": " + out.context
 out.heap_context = out.context
+out.made_context = true
+end
+ret out
+end
+func _WrapOwn(message: str): Error:
+joined := this.context != ""
+mut out := this.Wrap(message)
+if joined:
+mem.Free(message as void*)
+else message == "":
+out.context = ""
+mem.Free(message as void*)
+else:
+out.heap_context = message
+out.made_context = true
+end
+ret out
+end
+func _WrapNext(message: str): Error:
+out := this.Wrap(message)
+if this.made_context and out.made_context:
+mem.Free(this.heap_context as void*)
+end
+ret out
+end
+func _WrapNextOwn(message: str): Error:
+out := this._WrapOwn(message)
+if this.made_context and this.context != "":
+mem.Free(this.heap_context as void*)
 end
 ret out
 end
@@ -134843,6 +134873,935 @@ fs.defs.Free()
 fs.helps.Free()
 fs.was_set.Free()
 fs.pos.Free()
+end
+@en "flamegraph"
+@fa "نمودار شعله"
+package flamegraph
+import str
+import sort
+const SEP := "\x01"
+const COUNT_MAX := 9223372036854775807 as i64
+@en "Frame"
+@fa "قاب"
+pub struct Frame:
+@en "name"
+@fa "نام"
+pub name: str = ""
+@en "location"
+@fa "مکان"
+pub location: str = ""
+@en "self_samples"
+@fa "نمونه‌های خود"
+pub self_samples: i64 = 0
+@en "total_samples"
+@fa "نمونه‌های کل"
+pub total_samples: i64 = 0
+end
+@en "Profile"
+@fa "نمایه"
+pub struct Profile:
+stacks: Vector<str> = Vector {}
+counts: Vector<i64> = Vector {}
+index: HashMap<str, int> = HashMap {}
+labels: HashMap<str, str> = HashMap {}
+places: HashMap<str, str> = HashMap {}
+samples: i64 = 0
+func resolve(keys &: Vector<str>, sums &: HashMap<str, i64>):
+each i, key in this.stacks:
+frames := str.Split(key, SEP)
+mut joined := ""
+each j, frame in frames:
+if j > 0:
+joined += SEP
+end
+joined += this.labels.Has(frame) ? this.labels.Get(frame) : frame
+end
+frames.Free()
+if sums.Has(joined):
+sums.Put(joined, sums.Get(joined) + this.counts.Get(i))
+else:
+sums.Put(joined, this.counts.Get(i))
+keys.Push(joined)
+end
+end
+sort.Sort(keys)
+end
+@en "Add"
+@fa "افزودن"
+pub func Add(stack: Vector<str>, count: i64):
+if stack.Len() == 0 or count <= 0 or count > COUNT_MAX - this.samples:
+ret
+end
+mut key := ""
+each i, frame in stack:
+if i > 0:
+key += SEP
+end
+key += clean_frame(frame)
+end
+if this.index.Has(key):
+at := this.index.Get(key)
+this.counts.Set(at, this.counts.Get(at) + count)
+else:
+this.index.Put(key, this.stacks.Len())
+this.stacks.Push(key)
+this.counts.Push(count)
+end
+this.samples += count
+end
+@en "Samples"
+@fa "شمار نمونه‌ها"
+pub func Samples(): i64:
+ret this.samples
+end
+@en "Relabel"
+@fa "برچسب‌گذاری"
+pub func Relabel(frame: str, label: str, location: str):
+clean := clean_frame(label)
+this.labels.Put(clean_frame(frame), clean)
+this.places.Put(clean, location)
+end
+@en "Free"
+@fa "آزادسازی"
+pub func Free():
+this.stacks.Free()
+this.counts.Free()
+this.index.Free()
+this.labels.Free()
+this.places.Free()
+this.samples = 0 as i64
+end
+@en "Folded"
+@fa "تاشده"
+pub func Folded(): str:
+mut keys := Vector {} as Vector<str>
+mut sums := HashMap {} as HashMap<str, i64>
+this.resolve(
+keys, sums
+)
+mut sb := str.NewBuilder()
+each key in keys:
+str.BufAppend(sb, str.Replace(key, SEP, ";"))
+str.BufAppend(sb, " ")
+str.BufAppendInt(sb, sums.Get(key))
+str.BufAppend(sb, "\n")
+end
+out := str.BufStr(sb)
+str.BufFree(sb)
+ret out
+end
+@en "Hottest"
+@fa "داغ‌ترین‌ها"
+pub func Hottest(limit: int): Vector<Frame>:
+mut keys := Vector {} as Vector<str>
+mut sums := HashMap {} as HashMap<str, i64>
+this.resolve(
+keys, sums
+)
+names := Vector {} as Vector<str>
+slot := HashMap {} as HashMap<str, int>
+seen := HashMap {} as HashMap<str, int>
+own_counts := Vector {} as Vector<i64>
+totals := Vector {} as Vector<i64>
+each k, key in keys:
+count := sums.Get(key)
+frames := str.Split(key, SEP)
+each i, frame in frames:
+if not slot.Has(frame):
+slot.Put(frame, names.Len())
+seen.Put(frame, -1)
+names.Push(frame)
+own_counts.Push(0 as i64)
+totals.Push(0 as i64)
+end
+at := slot.Get(frame)
+if seen.Get(frame) != k:
+seen.Put(frame, k)
+totals.Set(at, totals.Get(at) + count)
+end
+if i == frames.Len() - 1:
+own_counts.Set(at, own_counts.Get(at) + count)
+end
+end
+frames.Free()
+end
+out := Vector {} as Vector<Frame>
+each at, name in names:
+frame := Frame {
+name = name,
+location = this.places.Has(name) ? this.places.Get(name) : "",
+self_samples = own_counts.Get(at),
+total_samples = totals.Get(at)
+}
+out.Push(frame)
+end
+sort.SortBy(out, (a: Frame, b: Frame): ret hotter(a, b) end)
+until limit > 0 and out.Len() > limit:
+out.Pop()
+end
+ret out
+end
+@en "Table"
+@fa "جدول"
+pub func Table(limit: int): str:
+mut sb := str.NewBuilder()
+str.BufAppend(sb, "  self%  total%      self     total  function\n")
+hot := this.Hottest(limit)
+each f in hot:
+str.BufAppend(sb, pad_left(percent(f.self_samples, this.samples), 7))
+str.BufAppend(sb, pad_left(percent(f.total_samples, this.samples), 8))
+str.BufAppend(sb, pad_left("" + f.self_samples, 10))
+str.BufAppend(sb, pad_left("" + f.total_samples, 10))
+str.BufAppend(sb, "  ")
+str.BufAppend(sb, f.name)
+if f.location.Len() > 0:
+str.BufAppend(sb, "  ")
+str.BufAppend(sb, f.location)
+end
+str.BufAppend(sb, "\n")
+end
+out := str.BufStr(sb)
+str.BufFree(sb)
+ret out
+end
+@en "Svg"
+@fa "اس‌وی‌جی"
+pub func Svg(title: str): str:
+if this.samples == 0:
+ret ""
+end
+mut keys := Vector {} as Vector<str>
+mut sums := HashMap {} as HashMap<str, i64>
+this.resolve(
+keys, sums
+)
+ret render(title, keys, sums, this.places, this.samples)
+end
+end
+func clean_frame(frame: str): str:
+ret str.Replace(str.Replace(frame, SEP, " "), ";", ":")
+end
+func share(part: i64, whole: i64, scale: i64): i64:
+mut p := part
+mut w := whole
+until w > COUNT_MAX / scale:
+p /= 10
+w /= 10
+end
+ret p * scale / w
+end
+func hotter(a: Frame, b: Frame): bool:
+if a.self_samples != b.self_samples:
+ret a.self_samples > b.self_samples
+end
+if a.total_samples != b.total_samples:
+ret a.total_samples > b.total_samples
+end
+ret a.name < b.name
+end
+func percent(part: i64, whole: i64): str:
+if whole <= 0:
+ret "0.00"
+end
+x := (share(part, whole, 20000 as i64) + 1) / 2
+frac := x % 100
+ret "" + (x / 100) + (frac < 10 ? ".0" : ".") + frac
+end
+func pad_left(s: str, width: int): str:
+if s.Len() >= width:
+ret " " + s
+end
+ret str.Repeat(" ", width - s.Len()) + s
+end
+package flamegraph
+import str
+struct Header:
+pub comm: str = ""
+pub event: str = ""
+pub frame: str = ""
+end
+func is_blank_byte(s: str, at: int): bool:
+if at >= s.Len():
+ret false
+end
+c := s.Substr(at, 1)
+ret c == " " or c == "\t"
+end
+func decimal(s: str): i64:
+n := s.Len()
+if n == 0:
+ret -1
+end
+mut v := 0 as i64
+repeat n in i:
+c := byte_of(s, i)
+if not str.IsAsciiDigit(c) or v > (COUNT_MAX - (c - 48)) / 10:
+ret -1
+end
+v = v * 10 + (c - 48)
+end
+ret v
+end
+func is_hex(s: str): bool:
+n := s.Len()
+if n == 0:
+ret false
+end
+repeat n in i:
+c := byte_of(s, i)
+if not str.IsAsciiDigit(c) and (c < 97 or c > 102):
+ret false
+end
+end
+ret true
+end
+func is_pid(s: str): bool:
+n := s.Len()
+if n == 0 or not str.IsAsciiDigit(byte_of(s, 0)):
+ret false
+end
+repeat n in i:
+c := byte_of(s, i)
+if not str.IsAsciiDigit(c) and c != 47:
+ret false
+end
+end
+ret true
+end
+func pid_at(w: Vector<str>): int:
+repeat w.Len() in i:
+token := w.Get(i)
+if i > 0 and token.Len() > 1 and str.EndsWith(token, ":") and str.IsAsciiDigit(
+byte_of(token, 0)
+):
+before := str.StartsWith(w.Get(i - 1), "[") ? i - 2 : i - 1
+if before > 0 and is_pid(w.Get(before)):
+ret before
+end
+break
+end
+end
+repeat w.Len() in i:
+if i > 0 and is_pid(w.Get(i)):
+ret i
+end
+end
+ret -1
+end
+func words(s: str): Vector<str>:
+out := Vector {} as Vector<str>
+parts := str.Split(str.Replace(s, "\t", " "), " ")
+each p in parts:
+if p.Len() > 0:
+out.Push(p)
+end
+end
+parts.Free()
+ret out
+end
+func join_words(w: Vector<str>, from: int, upto: int): str:
+mut out := ""
+mut i := from
+until i < upto:
+if i > from:
+out += " "
+end
+out += w.Get(i)
+i++
+end
+ret out
+end
+func header_of(line: str): Header:
+w := words(line)
+defer w.Free()
+n := w.Len()
+pid := pid_at(w)
+if pid < 0:
+ret Header {}
+end
+mut at := -1
+mut i := pid + 1
+until i < n:
+token := w.Get(i)
+if token.Len() > 1 and str.EndsWith(token, ":") and not str.IsAsciiDigit(byte_of(token, 0)):
+at = i
+break
+end
+i++
+end
+if at < 0:
+ret Header {}
+end
+name := w.Get(at)
+mut frame := ""
+if at + 2 < n and is_hex(w.Get(at + 1)):
+frame = frame_of(join_words(w, at + 1, n))
+end
+ret Header {
+comm = join_words(w, 0, pid), event = name.Substr(0, name.Len() - 1), frame = frame
+}
+end
+func without_offset(sym: str): str:
+cut := str.LastIndex(sym, "+0x")
+if cut <= 0 or not is_hex(sym.Substr(cut + 3, sym.Len() - cut - 3)):
+ret sym
+end
+ret sym.Substr(0, cut)
+end
+func frame_of(line: str): str:
+sp := str.IndexOf(line, " ")
+if sp <= 0 or not is_hex(line.Substr(0, sp)):
+ret ""
+end
+mut sym := str.Trim(line.Substr(sp + 1, line.Len() - sp - 1))
+mut dso := ""
+if str.EndsWith(sym, ")"):
+cut := str.LastIndex(sym, " (")
+if cut >= 0:
+dso = sym.Substr(cut + 2, sym.Len() - cut - 3)
+sym = str.Trim(sym.Substr(0, cut))
+end
+end
+sym = without_offset(sym)
+if sym == "[unknown]" and dso.Len() > 0 and dso != "inlined" and dso != "[unknown]":
+base := dso.Substr(str.LastIndex(dso, "/") + 1, dso.Len() - str.LastIndex(dso, "/") - 1)
+ret str.StartsWith(base, "[") ? base : "[" + base + "]"
+end
+ret sym
+end
+func finish(out &: Profile, comm: str, leaf &: Vector<str>):
+stack := Vector {} as Vector<str>
+if comm.Len() > 0:
+stack.Push(comm)
+end
+mut i := leaf.Len() - 1
+until i >= 0:
+stack.Push(leaf.Get(i))
+i--
+end
+if leaf.Len() > 0:
+out.Add(stack, 1 as i64)
+end
+stack.Free()
+leaf.Clear()
+end
+@en "ParseFolded"
+@fa "تجزیه تاشده"
+pub func ParseFolded(text: str): Profile:
+mut out := Profile {}
+lines := str.Split(text, "\n")
+each raw in lines:
+line := str.Trim(raw)
+if line.Len() == 0 or str.StartsWith(line, "#"):
+continue
+end
+cut := str.LastIndex(line, " ")
+if cut <= 0:
+continue
+end
+count := decimal(line.Substr(cut + 1, line.Len() - cut - 1))
+if count <= 0:
+continue
+end
+frames := str.Split(str.Trim(line.Substr(0, cut)), ";")
+out.Add(frames, count)
+frames.Free()
+end
+lines.Free()
+ret out
+end
+@en "ParsePerfScript"
+@fa "تجزیه خروجی پرف"
+pub func ParsePerfScript(text: str): Profile:
+mut out := Profile {}
+mut comm := ""
+mut event := ""
+mut open := false
+mut leaf := Vector {} as Vector<str>
+lines := str.Split(text, "\n")
+each line in lines:
+if str.Trim(line).Len() == 0:
+if open:
+finish(out, comm, leaf)
+open = false
+end
+continue
+end
+if open and is_blank_byte(line, 0):
+frame := frame_of(str.Trim(line))
+if frame.Len() > 0:
+leaf.Push(frame)
+end
+continue
+end
+if str.StartsWith(line, "#"):
+continue
+end
+head := header_of(str.Trim(line))
+if head.event.Len() == 0:
+continue
+end
+if open:
+finish(out, comm, leaf)
+open = false
+end
+if event.Len() == 0:
+event = head.event
+end
+leaf.Clear()
+if head.event != event:
+continue
+end
+comm = head.comm
+open = true
+if head.frame.Len() > 0:
+leaf.Push(head.frame)
+end
+end
+if open:
+finish(out, comm, leaf)
+end
+lines.Free()
+leaf.Free()
+ret out
+end
+@en "Parse"
+@fa "تجزیه"
+pub func Parse(text: str): Profile:
+lines := str.Split(text, "\n")
+mut folded := false
+each raw in lines:
+line := str.Trim(raw)
+if line.Len() == 0 or str.StartsWith(line, "#"):
+continue
+end
+cut := str.LastIndex(line, " ")
+count := cut > 0 ? decimal(line.Substr(cut + 1, line.Len() - cut - 1)) : -1 as i64
+if count > 0:
+folded = true
+break
+end
+if count < 0 and header_of(line).event.Len() > 0:
+break
+end
+end
+lines.Free()
+ret folded ? ParseFolded(text) : ParsePerfScript(text)
+end
+package flamegraph
+import str
+const PAGE_WIDTH := 1200
+const PAGE_PAD := 10
+const ROW_HEIGHT := 17
+const HEAD_HEIGHT := 56
+const FOOT_HEIGHT := 30
+const CHAR_WIDTH_TENTHS := 72
+const STYLE := `<style>
+text { font-family: ui-monospace, "DejaVu Sans Mono", Menlo, Consolas, "Vazirmatn", "Noto Sans Arabic", Tahoma, monospace; font-size: 12px; fill: #111111 }
+.title { font-size: 17px; font-weight: bold }
+.button { fill: #1d4ed8; cursor: pointer }
+.f rect { stroke: #ffffff; stroke-width: 0.5 }
+.f text { pointer-events: none }
+.f:hover rect, .f:focus rect { stroke: #000000; stroke-width: 1.5 }
+.button:focus { text-decoration: underline }
+.f { cursor: pointer }
+.faded { opacity: 0.45 }
+.match rect { fill: #c026d3 }
+</style>
+`
+const SCRIPT := `<script type="text/ecmascript"><![CDATA[
+(function () {
+    var script = document.currentScript || document.getElementsByTagName("script")[0];
+    var root = script.parentNode;
+    var pad = 10;
+    var plot = 1180;
+    var total = Number(root.getAttribute("data-total"));
+    var frames = Array.prototype.slice.call(root.querySelectorAll("g.f"));
+    var details = root.querySelector(".details");
+    var matched = root.querySelector(".matched");
+    function num(node, name) {
+        return Number(node.getAttribute(name));
+    }
+    function fit(text, label, width) {
+        if (width < 22) {
+            text.textContent = "";
+            return;
+        }
+        var room = width - 6;
+        text.textContent = label;
+        if (text.getComputedTextLength() <= room) {
+            return;
+        }
+        var points = Array.from(label);
+        var low = 0;
+        var high = points.length;
+        while (low < high) {
+            var middle = Math.ceil((low + high) / 2);
+            text.textContent = points.slice(0, middle).join("") + "..";
+            if (text.getComputedTextLength() <= room) {
+                low = middle;
+            } else {
+                high = middle - 1;
+            }
+        }
+        text.textContent = low > 0 ? points.slice(0, low).join("") + ".." : "";
+    }
+    function zoom(x0, w0) {
+        frames.forEach(function (g) {
+            var x = num(g, "data-x");
+            var w = num(g, "data-w");
+            var left = pad;
+            var width = plot;
+            var faded = false;
+            if (x >= x0 && x + w <= x0 + w0) {
+                left = pad + (x - x0) * plot / w0;
+                width = w * plot / w0;
+            } else if (x <= x0 && x + w >= x0 + w0) {
+                faded = true;
+            } else {
+                g.style.display = "none";
+                return;
+            }
+            g.style.display = "";
+            g.classList.toggle("faded", faded);
+            var rect = g.querySelector("rect");
+            var text = g.querySelector("text");
+            rect.setAttribute("x", left.toFixed(3));
+            rect.setAttribute("width", width.toFixed(3));
+            text.setAttribute("x", (g.hasAttribute("data-r") ? left + width - 3 : left + 3).toFixed(3));
+            fit(text, g.getAttribute("data-n"), width);
+        });
+    }
+    function search() {
+        var term = window.prompt("Search functions (regular expression)", "");
+        if (!term) {
+            return;
+        }
+        var pattern;
+        try {
+            pattern = new RegExp(term, "i");
+        } catch (error) {
+            matched.textContent = "Not a valid regular expression";
+            return;
+        }
+        var spans = [];
+        frames.forEach(function (g) {
+            var hit = !g.hasAttribute("data-root") && pattern.test(g.getAttribute("data-n"));
+            g.classList.toggle("match", hit);
+            if (hit) {
+                spans.push([num(g, "data-x"), num(g, "data-x") + num(g, "data-w")]);
+            }
+        });
+        spans.sort(function (a, b) {
+            return a[0] - b[0] || b[1] - a[1];
+        });
+        var covered = 0;
+        var end = 0;
+        spans.forEach(function (span) {
+            if (span[1] > end) {
+                covered += span[1] - Math.max(span[0], end);
+                end = span[1];
+            }
+        });
+        matched.textContent = "Matched: " + (100 * covered / total).toFixed(2) + "%";
+    }
+    function clear() {
+        frames.forEach(function (g) {
+            g.classList.remove("match");
+        });
+        matched.textContent = "";
+    }
+    function activate(node, action) {
+        node.addEventListener("click", action);
+        node.addEventListener("keydown", function (event) {
+            if (event.key === "Enter" || event.key === " ") {
+                event.preventDefault();
+                action();
+            }
+        });
+    }
+    frames.forEach(function (g) {
+        function show() {
+            details.textContent = g.querySelector("title").textContent.split("\n").join("  |  ");
+        }
+        function hide() {
+            details.textContent = "";
+        }
+        activate(g, function () {
+            zoom(num(g, "data-x"), num(g, "data-w"));
+        });
+        g.addEventListener("mouseover", show);
+        g.addEventListener("focus", show);
+        g.addEventListener("mouseout", hide);
+        g.addEventListener("blur", hide);
+    });
+    activate(root.querySelector(".reset"), function () {
+        zoom(0, total);
+    });
+    activate(root.querySelector(".search"), search);
+    activate(root.querySelector(".clear"), clear);
+    zoom(0, total);
+})();
+]]></script>
+`
+struct Canvas:
+pub out: str.StringBuilder
+pub places: HashMap<str, str> = HashMap {}
+pub total: i64 = 0
+pub height: int = 0
+end
+func byte_of(s: str, i: int): int:
+bytes := (s as void*) as u8*
+ret bytes[i] as int
+end
+func rune_at(s: str, i: int, size &: int): int:
+n := s.Len()
+lead := byte_of(s, i)
+size = 1
+if lead < 128:
+ret lead
+end
+mut extra := 0
+mut cp := 0
+mut low := 0
+if lead >= 194 and lead <= 223:
+extra = 1
+cp = lead & 31
+low = 128
+else lead >= 224 and lead <= 239:
+extra = 2
+cp = lead & 15
+low = 2048
+else lead >= 240 and lead <= 244:
+extra = 3
+cp = lead & 7
+low = 65536
+else:
+ret -1
+end
+if i + extra >= n:
+ret -1
+end
+repeat extra in k:
+next := byte_of(s, i + k + 1)
+if next < 128 or next > 191:
+ret -1
+end
+cp = (cp << 6) | (next & 63)
+end
+if cp < low or cp > 1114111 or (cp >= 55296 and cp <= 57343) or cp == 65534 or cp == 65535:
+ret -1
+end
+size = extra + 1
+ret cp
+end
+func is_zero_width(cp: int): bool:
+ret (cp >= 768 and cp <= 879) or (cp >= 1611 and cp <= 1631) or (cp >= 8203 and cp <= 8207) or cp == 1648
+end
+func is_rtl_text(s: str): bool:
+n := s.Len()
+mut i := 0
+until i < n:
+mut size := 1
+cp := rune_at(s, i, size)
+if (cp >= 65 and cp <= 90) or (cp >= 97 and cp <= 122):
+ret false
+end
+if (cp >= 1488 and cp <= 2303) or (cp >= 64285 and cp <= 65023) or (cp >= 65136 and cp <= 65279):
+ret true
+end
+i += size
+end
+ret false
+end
+func escape_xml(s: str): str:
+mut sb := str.NewBuilder()
+n := s.Len()
+mut i := 0
+until i < n:
+mut size := 1
+cp := rune_at(s, i, size)
+if cp == 38:
+str.BufAppend(sb, "&amp;")
+else cp == 60:
+str.BufAppend(sb, "&lt;")
+else cp == 62:
+str.BufAppend(sb, "&gt;")
+else cp == 34:
+str.BufAppend(sb, "&quot;")
+else cp < 0 or (cp < 32 and cp != 9 and cp != 10):
+str.BufAppend(sb, "?")
+else:
+repeat size in k:
+str.BufAppendChar(sb, byte_of(s, i + k))
+end
+end
+i += size
+end
+out := str.BufStr(sb)
+str.BufFree(sb)
+ret out
+end
+func shorten(label: str, width_milli: i64): str:
+room := ((width_milli - 6000) / (CHAR_WIDTH_TENTHS * 100)) as int
+if width_milli < 22000 or room < 1:
+ret ""
+end
+n := label.Len()
+mut i := 0
+mut columns := 0
+mut cut := 0
+until i < n:
+mut size := 1
+cp := rune_at(label, i, size)
+if not is_zero_width(cp):
+if columns == room - 2:
+cut = i
+end
+columns++
+end
+i += size
+end
+if columns <= room:
+ret label
+end
+if room < 3:
+ret ""
+end
+ret label.Substr(0, cut) + ".."
+end
+func milli(value: i64): str:
+frac := value % 1000
+mut pad := "."
+if frac < 10:
+pad = ".00"
+else frac < 100:
+pad = ".0"
+end
+ret "" + (value / 1000) + pad + frac
+end
+func warm_color(name: str): str:
+mut h := 2166136261 as i64
+n := name.Len()
+repeat n in i:
+h = ((h ^ (byte_of(name, i) as i64)) * (16777619 as i64)) & (4294967295 as i64)
+end
+red := 205 + h % 50
+green := 60 + (h / 50) % 170
+blue := (h / 11500) % 55
+ret "rgb(" + red + "," + green + "," + blue + ")"
+end
+func draw(c &: Canvas, name: str, depth: int, start: i64, count: i64):
+unit := ((PAGE_WIDTH - 2 * PAGE_PAD) * 1000) as i64
+width := share(count, c.total, unit)
+if width < (100 as i64):
+ret
+end
+left := (PAGE_PAD as i64) * 1000 + share(start, c.total, unit)
+top := c.height - FOOT_HEIGHT - (depth + 1) * ROW_HEIGHT
+rtl := is_rtl_text(name)
+safe := escape_xml(name)
+str.BufAppend(c.out, "<g class=\"f\" tabindex=\"0\" role=\"button\" data-x=\"")
+str.BufAppendInt(c.out, start)
+str.BufAppend(c.out, "\" data-w=\"")
+str.BufAppendInt(c.out, count)
+str.BufAppend(c.out, "\" data-n=\"" + safe + "\"")
+if rtl:
+str.BufAppend(c.out, " data-r=\"1\"")
+end
+if depth == 0:
+str.BufAppend(c.out, " data-root=\"1\"")
+end
+str.BufAppend(c.out, "><title>\u2068" + safe + "\u2069")
+if c.places.Has(name) and c.places.Get(name).Len() > 0:
+str.BufAppend(c.out, " (\u2068" + escape_xml(c.places.Get(name)) + "\u2069)")
+end
+str.BufAppend(c.out, "\n" + count + " samples, " + percent(count, c.total) + "%</title>")
+str.BufAppend(
+c.out,
+"<rect x=\"" + milli(left) + "\" y=\"" + top + "\" width=\"" + milli(width) + "\" height=\"" + (ROW_HEIGHT - 1) + "\" rx=\"2\" fill=\"" + warm_color(name) + "\"/>"
+)
+at := rtl ? left + width - (3000 as i64) : left + (3000 as i64)
+str.BufAppend(c.out, "<text x=\"" + milli(at) + "\" y=\"" + (top + 12) + "\"")
+if rtl:
+str.BufAppend(c.out, " direction=\"rtl\"")
+end
+str.BufAppend(c.out, ">" + escape_xml(shorten(name, width)) + "</text></g>\n")
+end
+func render(
+title: str, keys: Vector<str>, sums: HashMap<str, i64>, places: HashMap<str, str>, total: i64
+): str:
+mut deepest := 0
+each key in keys:
+frames := str.Split(key, SEP)
+if frames.Len() > deepest:
+deepest = frames.Len()
+end
+frames.Free()
+end
+mut c := Canvas { out = str.NewBuilder(), places = places, total = total }
+c.height = HEAD_HEIGHT + (deepest + 1) * ROW_HEIGHT + FOOT_HEIGHT
+str.BufAppend(
+c.out,
+"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"" + PAGE_WIDTH + "\" height=\"" + c.height + "\" viewBox=\"0 0 " + PAGE_WIDTH + " " + c.height + "\" data-total=\"" + total + "\">\n"
+)
+str.BufAppend(c.out, STYLE)
+str.BufAppend(c.out, "<rect width=\"100%\" height=\"100%\" fill=\"#fdfcf7\"/>\n")
+str.BufAppend(
+c.out,
+"<text class=\"title\" x=\"600\" y=\"24\" text-anchor=\"middle\">" + escape_xml(title) + "</text>\n"
+)
+str.BufAppend(
+c.out,
+"<text class=\"button reset\" tabindex=\"0\" role=\"button\" x=\"10\" y=\"44\">Reset zoom</text>\n"
+)
+str.BufAppend(
+c.out,
+"<text class=\"button search\" tabindex=\"0\" role=\"button\" x=\"110\" y=\"44\">Search</text>\n"
+)
+str.BufAppend(
+c.out,
+"<text class=\"button clear\" tabindex=\"0\" role=\"button\" x=\"175\" y=\"44\">Clear search</text>\n"
+)
+str.BufAppend(c.out, "<text class=\"matched\" x=\"285\" y=\"44\"></text>\n")
+str.BufAppend(
+c.out, "<text x=\"1190\" y=\"44\" text-anchor=\"end\">" + total + " samples</text>\n"
+)
+str.BufAppend(c.out, "<text class=\"details\" x=\"10\" y=\"" + (c.height - 10) + "\"></text>\n")
+draw(c, "all", 0, 0 as i64, total)
+open := Vector {} as Vector<str>
+since := Vector {} as Vector<i64>
+mut at := 0 as i64
+each key in keys:
+frames := str.Split(key, SEP)
+mut same := 0
+until same < open.Len() and same < frames.Len() and open.Get(same) == frames.Get(same):
+same++
+end
+until open.Len() > same:
+depth := open.Len()
+start := since.Pop()
+draw(c, open.Pop(), depth, start, at - start)
+end
+mut i := same
+until i < frames.Len():
+open.Push(frames.Get(i))
+since.Push(at)
+i++
+end
+at += sums.Get(key)
+frames.Free()
+end
+until open.Len() > 0:
+depth := open.Len()
+start := since.Pop()
+draw(c, open.Pop(), depth, start, at - start)
+end
+str.BufAppend(c.out, SCRIPT)
+str.BufAppend(c.out, "</svg>\n")
+out := str.BufStr(c.out)
+str.BufFree(c.out)
+ret out
 end
 @en "fmt"
 @fa "قالب بندی"
@@ -298298,21 +299257,21 @@ function time__unitNanos(u) {
     return 0n;
 }
 10
-time__derr334
+time__derr338
 function time__derr(s, kind, code, message, offset) {
-    return core_Error_OwnMessage(__salc_core_2eError_227834704(core_Error_Wrap(__salc_core_2eError_227834704(core_Error_WithCode(__salc_core_2eError_227834704(core_Error_Locate(__salc_core_2eError_227834704(core___Error__At(kind, `${message}`, offset)), s)), code)), "time")));
+    return core_Error_OwnMessage(__salc_core_2eError_1781453041(core_Error_Wrap(__salc_core_2eError_1781453041(core_Error_WithCode(__salc_core_2eError_1781453041(core_Error_Locate(__salc_core_2eError_1781453041(core___Error__At(kind, `${message}`, offset)), s)), code)), "time")));
 }
 11
-time__dwant442
+time__dwant444
 function time__dwant(s, n, i, what) {
     if (i >= n) {
         let short = `expected ${what}, found the end of the text`;
-        let cut = __salc_core_2eError_227834704(time__derr(s, 2, "time.unexpected_end", short, i));
+        let cut = __salc_core_2eError_1781453041(time__derr(s, 2, "time.unexpected_end", short, i));
         return cut;
     }
     let found = time__tdesc(s, i);
     let wrong = `expected ${what}, found ${found}`;
-    let out = __salc_core_2eError_227834704(time__derr(s, 1, "time.syntax", wrong, i));
+    let out = __salc_core_2eError_1781453041(time__derr(s, 1, "time.syntax", wrong, i));
     return out;
 }
 14
@@ -298404,12 +299363,12 @@ function time_FormatDuration(d) {
     return `${sign}${String(h)}h${String(m)}m${String(s)}${frac}s`;
 }
 18
-time_ParseDuration4613
+time_ParseDuration4633
 function time_ParseDuration(s) {
     let n = __sal_len(s);
     if (n === 0) {
-        let j = __salc_core_2eError_227834704(time__derr(s, 2, "time.empty", "empty duration", 0));
-        return ({ tag: 1, value: { error: __salc_core_2eError_227834704(j) } });
+        let j = __salc_core_2eError_1781453041(time__derr(s, 2, "time.empty", "empty duration", 0));
+        return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(j) } });
     }
     let bp = time__dbp(s);
     let i = 0;
@@ -298422,8 +299381,8 @@ function time_ParseDuration(s) {
         i = 1;
     }
     if (i >= n) {
-        let i2 = __salc_core_2eError_227834704(time__dwant(s, n, i, "a number"));
-        return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i2) } });
+        let i2 = __salc_core_2eError_1781453041(time__dwant(s, n, i, "a number"));
+        return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i2) } });
     }
     let rest = __sal_bsub(s, i, __sal_o32(n - i, 1));
     if (rest === "0") {
@@ -298437,8 +299396,8 @@ function time_ParseDuration(s) {
         while (i < n && time__isDigitByte(time__dub(bp, i))) {
             let dv = BigInt(__sal_o32(time__dub(bp, i) - 48, 1));
             if ((whole > BigInt.asIntN(64, __sal_o64(time__I64_MAX - dv, 1) / 10n))) {
-                let i3 = __salc_core_2eError_227834704(time__dtooLong(s, gs));
-                return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i3) } });
+                let i3 = __salc_core_2eError_1781453041(time__dtooLong(s, gs));
+                return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i3) } });
             }
             whole = __sal_o64(__sal_o64(whole * 10n, 2) + dv);
             digits = __sal_o32(digits + 1);
@@ -298460,45 +299419,45 @@ function time_ParseDuration(s) {
                 i = __sal_o32(i + 1);
             }
             if (seen === 0) {
-                let i4 = __salc_core_2eError_227834704(time__dwant(s, n, i, "a digit after the decimal point"));
-                return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i4) } });
+                let i4 = __salc_core_2eError_1781453041(time__dwant(s, n, i, "a digit after the decimal point"));
+                return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i4) } });
             }
             digits = __sal_o32(digits + seen);
         }
         if (digits === 0) {
-            let i5 = __salc_core_2eError_227834704(time__dwant(s, n, i, "a number"));
-            return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i5) } });
+            let i5 = __salc_core_2eError_1781453041(time__dwant(s, n, i, "a number"));
+            return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i5) } });
         }
         let us = i;
         while (i < n && !time__isDigitByte(time__dub(bp, i))) {
             i = __sal_o32(i + 1);
         }
         if (i === us) {
-            let i6 = __salc_core_2eError_227834704(time__derr(s, 2, "time.missing_unit", "the number has no unit (ns, us, ms, s, m, h or d)", i));
-            return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i6) } });
+            let i6 = __salc_core_2eError_1781453041(time__derr(s, 2, "time.missing_unit", "the number has no unit (ns, us, ms, s, m, h or d)", i));
+            return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i6) } });
         }
         let unit = __sal_bsub(s, us, __sal_o32(i - us, 1));
         let unitNs = time__unitNanos(unit);
         if ((unitNs === 0n)) {
             let i7 = `unknown unit '${unit}' (use ns, us, ms, s, m, h or d)`;
-            let i8 = __salc_core_2eError_227834704(time__derr(s, 1, "time.bad_unit", i7, us));
-            return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i8) } });
+            let i8 = __salc_core_2eError_1781453041(time__derr(s, 1, "time.bad_unit", i7, us));
+            return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i8) } });
         }
         if ((whole > __sal_o64(time__I64_MAX / __sal_wnz(unitNs, 0), 4))) {
-            let i9 = __salc_core_2eError_227834704(time__dtooLong(s, gs));
-            return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i9) } });
+            let i9 = __salc_core_2eError_1781453041(time__dtooLong(s, gs));
+            return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i9) } });
         }
         let q = __sal_o64(unitNs / __sal_wnz(fracDen, 0), 4);
         let r = __sal_omod64(unitNs, __sal_wnz(fracDen, 1));
         let fpart = __sal_o64(__sal_o64(fracNum * q, 2) + __sal_o64(__sal_o64(fracNum * r, 2) / __sal_wnz(fracDen, 0), 4));
         let part = __sal_o64(whole * unitNs, 2);
         if ((part > __sal_o64(time__I64_MAX - fpart, 1))) {
-            let i10 = __salc_core_2eError_227834704(time__dtooLong(s, gs));
-            return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i10) } });
+            let i10 = __salc_core_2eError_1781453041(time__dtooLong(s, gs));
+            return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i10) } });
         }
         if ((total > __sal_o64(time__I64_MAX - __sal_o64(part + fpart), 1))) {
-            let i11 = __salc_core_2eError_227834704(time__dtooLong(s, gs));
-            return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i11) } });
+            let i11 = __salc_core_2eError_1781453041(time__dtooLong(s, gs));
+            return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i11) } });
         }
         total = __sal_o64(__sal_o64(total + part) + fpart);
     }
@@ -298508,19 +299467,19 @@ function time_ParseDuration(s) {
     return ({ tag: 0, value: { value: { ns: total } } });
 }
 20
-time_ParseDurationOr1200
+time_ParseDurationOr1226
 function time_ParseDurationOr(s, fallback) {
     fallback = __salc_time_2eDuration_1712491061(fallback);
     let j = false;
-    let i = { kind: 0, code: "", message: "", context: "", path: "", offset: (-1), line: 0, column: 0, heap__message: "", heap__path: "", heap__context: "", owns__message: false, owns__path: false };
+    let i = { kind: 0, code: "", message: "", context: "", path: "", offset: (-1), line: 0, column: 0, heap__message: "", heap__path: "", heap__context: "", owns__message: false, owns__path: false, made__context: false };
     for (let i2 = 0; i2 < 1; i2++) {
         let i3 = time_ParseDuration(s);
         {
             const __msubj1 = i3;
             if ((__msubj1.tag === 1)) {
-                let i4 = __salc_____Throws____Err__time__Duration_261807547(__msubj1.value);
-                let i5 = __salc_core_2eError_227834704(i4.error);
-                i = __salc_core_2eError_227834704(i5);
+                let i4 = __salc_____Throws____Err__time__Duration_1913291378(__msubj1.value);
+                let i5 = __salc_core_2eError_1781453041(i4.error);
+                i = __salc_core_2eError_1781453041(i5);
                 j = true;
             } else if (true) {
                 void (0);
@@ -298538,7 +299497,7 @@ if ((__msubj2.tag === 0)) {
 }
 })();
     }
-    let er = __salc_core_2eError_227834704(i);
+    let er = __salc_core_2eError_1781453041(i);
     mem_Free(__sal_bytes(er.message));
     return fallback;
 }
@@ -298698,28 +299657,28 @@ function time__tdesc(s, i) {
     return `'${__sal_bsub(s, i, w)}'`;
 }
 10
-time__terr334
+time__terr338
 function time__terr(s, kind, code, message, offset) {
-    return core_Error_OwnMessage(__salc_core_2eError_227834704(core_Error_Wrap(__salc_core_2eError_227834704(core_Error_WithCode(__salc_core_2eError_227834704(core_Error_Locate(__salc_core_2eError_227834704(core___Error__At(kind, `${message}`, offset)), s)), code)), "time")));
+    return core_Error_OwnMessage(__salc_core_2eError_1781453041(core_Error_Wrap(__salc_core_2eError_1781453041(core_Error_WithCode(__salc_core_2eError_1781453041(core_Error_Locate(__salc_core_2eError_1781453041(core___Error__At(kind, `${message}`, offset)), s)), code)), "time")));
 }
 10
-time__want441
+time__want443
 function time__want(s, n, i, what) {
     if (i >= n) {
         let short = `expected ${what}, found the end of the text`;
-        let cut = __salc_core_2eError_227834704(time__terr(s, 2, "time.unexpected_end", short, i));
+        let cut = __salc_core_2eError_1781453041(time__terr(s, 2, "time.unexpected_end", short, i));
         return cut;
     }
     let found = time__tdesc(s, i);
     let wrong = `expected ${what}, found ${found}`;
-    let out = __salc_core_2eError_227834704(time__terr(s, 1, "time.syntax", wrong, i));
+    let out = __salc_core_2eError_1781453041(time__terr(s, 1, "time.syntax", wrong, i));
     return out;
 }
 14
-time__wantPart169
+time__wantPart170
 function time__wantPart(s, n, i, lead, what) {
     let wanted = lead + what;
-    let out = __salc_core_2eError_227834704(time__want(s, n, i, wanted));
+    let out = __salc_core_2eError_1781453041(time__want(s, n, i, wanted));
     return out;
 }
 14
@@ -298729,14 +299688,14 @@ function time__trailing(s, i, after) {
     return time__terr(s, 1, "time.trailing", j, i);
 }
 17
-time__fixedDigits631
+time__fixedDigits633
 function time__fixedDigits(s, n, i, count, what) {
     let bp = time__pbp(s);
     let v = 0;
     for (let k = 0; k < count; k++) {
         if (__sal_o32(i[0] + k) >= n || !time__pIsDigit(time__pub(bp, __sal_o32(i[0] + k)))) {
-            let j = __salc_core_2eError_227834704(time__wantPart(s, n, __sal_o32(i[0] + k), "a digit in the ", what));
-            return ({ tag: 1, value: { error: __salc_core_2eError_227834704(j) } });
+            let j = __salc_core_2eError_1781453041(time__wantPart(s, n, __sal_o32(i[0] + k), "a digit in the ", what));
+            return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(j) } });
         }
         v = __sal_o32(__sal_o32(v * 10, 2) + __sal_o32(time__pub(bp, __sal_o32(i[0] + k)) - 48, 1));
     }
@@ -298744,7 +299703,7 @@ function time__fixedDigits(s, n, i, count, what) {
     return ({ tag: 0, value: { value: v } });
 }
 16
-time__someDigits591
+time__someDigits593
 function time__someDigits(s, n, i, maxd, what) {
     let bp = time__pbp(s);
     let v = 0;
@@ -298755,17 +299714,17 @@ function time__someDigits(s, n, i, maxd, what) {
         i[0] = __sal_o32(i[0] + 1);
     }
     if (got === 0) {
-        let j = __salc_core_2eError_227834704(time__wantPart(s, n, i[0], "the ", what));
-        return ({ tag: 1, value: { error: __salc_core_2eError_227834704(j) } });
+        let j = __salc_core_2eError_1781453041(time__wantPart(s, n, i[0], "the ", what));
+        return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(j) } });
     }
     return ({ tag: 0, value: { value: v } });
 }
 16
-time__expectByte354
+time__expectByte356
 function time__expectByte(s, n, i, c, what) {
     if (i[0] >= n || time__pub(time__pbp(s), i[0]) !== c) {
-        let j = __salc_core_2eError_227834704(time__want(s, n, i[0], what));
-        return ({ tag: 1, value: { error: __salc_core_2eError_227834704(j) } });
+        let j = __salc_core_2eError_1781453041(time__want(s, n, i[0], what));
+        return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(j) } });
     }
     i[0] = __sal_o32(i[0] + 1);
     return ({ tag: 0, value: { value: false } });
@@ -298893,34 +299852,34 @@ function time__daysInMonth(y, m) {
     return 31;
 }
 13
-time__resolve2032
+time__resolve2042
 function time__resolve(s, p) {
     p = __salc_time_2e__Parts_1262168149(p);
     if (p.month < 1 || p.month > 12) {
         let j = `month ${p.month} is out of range (1 to 12)`;
-        let i = __salc_core_2eError_227834704(time__terr(s, 5, "time.bad_month", j, p.at__month));
-        return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i) } });
+        let i = __salc_core_2eError_1781453041(time__terr(s, 5, "time.bad_month", j, p.at__month));
+        return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i) } });
     }
     let dim = time__daysInMonth(p.year, p.month);
     if (p.day < 1 || p.day > dim) {
         let i2 = `day ${p.day} is out of range for month ${p.month} of ${p.year} (1 to ${dim})`;
-        let i3 = __salc_core_2eError_227834704(time__terr(s, 5, "time.bad_day", i2, p.at__day));
-        return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i3) } });
+        let i3 = __salc_core_2eError_1781453041(time__terr(s, 5, "time.bad_day", i2, p.at__day));
+        return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i3) } });
     }
     if (p.hour > 24 || p.hour === 24 && (p.minute !== 0 || p.second !== 0 || p.nanos !== 0)) {
         let i4 = `hour ${p.hour} is out of range (0 to 23, or 24:00:00)`;
-        let i5 = __salc_core_2eError_227834704(time__terr(s, 5, "time.bad_hour", i4, p.at__hour));
-        return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i5) } });
+        let i5 = __salc_core_2eError_1781453041(time__terr(s, 5, "time.bad_hour", i4, p.at__hour));
+        return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i5) } });
     }
     if (p.minute > 59) {
         let i6 = `minute ${p.minute} is out of range (0 to 59)`;
-        let i7 = __salc_core_2eError_227834704(time__terr(s, 5, "time.bad_minute", i6, p.at__minute));
-        return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i7) } });
+        let i7 = __salc_core_2eError_1781453041(time__terr(s, 5, "time.bad_minute", i6, p.at__minute));
+        return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i7) } });
     }
     if (p.second > 60) {
         let i8 = `second ${p.second} is out of range (0 to 60)`;
-        let i9 = __salc_core_2eError_227834704(time__terr(s, 5, "time.bad_second", i8, p.at__second));
-        return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i9) } });
+        let i9 = __salc_core_2eError_1781453041(time__terr(s, 5, "time.bad_second", i8, p.at__second));
+        return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i9) } });
     }
     let sec = p.second;
     if (sec === 60) {
@@ -298978,7 +299937,7 @@ function time__monthFromName(name) {
     return 0;
 }
 15
-time__monthName871
+time__monthName875
 function time__monthName(s, n, i, p) {
     let bp = time__pbp(s);
     let ms = i[0];
@@ -298986,22 +299945,22 @@ function time__monthName(s, n, i, p) {
         i[0] = __sal_o32(i[0] + 1);
     }
     if (i[0] === ms) {
-        let j = __salc_core_2eError_227834704(time__want(s, n, i[0], "a month name"));
-        return ({ tag: 1, value: { error: __salc_core_2eError_227834704(j) } });
+        let j = __salc_core_2eError_1781453041(time__want(s, n, i[0], "a month name"));
+        return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(j) } });
     }
     let i2 = __sal_bsub(s, ms, __sal_o32(i[0] - ms, 1));
     let mo = time__monthFromName(i2);
     if (mo === 0) {
         let i3 = `unknown month name '${__sal_bsub(s, ms, __sal_o32(i[0] - ms, 1))}'`;
-        let i4 = __salc_core_2eError_227834704(time__terr(s, 1, "time.bad_month_name", i3, ms));
-        return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i4) } });
+        let i4 = __salc_core_2eError_1781453041(time__terr(s, 1, "time.bad_month_name", i3, ms));
+        return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i4) } });
     }
     p[0].month = mo;
     p[0].at__month = ms;
     return ({ tag: 0, value: { value: false } });
 }
 15
-time__parseZone3563
+time__parseZone3574
 function time__parseZone(s, n, i, p) {
     if (i[0] >= n) {
         return ({ tag: 0, value: { value: false } });
@@ -299022,9 +299981,9 @@ function time__parseZone(s, n, i, p) {
         {
             const __msubj3 = j;
             if ((__msubj3.tag === 1)) {
-                let i2 = __salc_____Throws____Err__i32_261807547(__msubj3.value);
-                let i3 = __salc_core_2eError_227834704(i2.error);
-                return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i3) } });
+                let i2 = __salc_____Throws____Err__i32_1913291378(__msubj3.value);
+                let i3 = __salc_core_2eError_1781453041(i2.error);
+                return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i3) } });
             } else if (true) {
                 void (0);
             }
@@ -299044,9 +300003,9 @@ if ((__msubj4.tag === 0)) {
             {
                 const __msubj5 = i6;
                 if ((__msubj5.tag === 1)) {
-                    let i7 = __salc_____Throws____Err__i32_261807547(__msubj5.value);
-                    let i8 = __salc_core_2eError_227834704(i7.error);
-                    return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i8) } });
+                    let i7 = __salc_____Throws____Err__i32_1913291378(__msubj5.value);
+                    let i8 = __salc_core_2eError_1781453041(i7.error);
+                    return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i8) } });
                 } else if (true) {
                     void (0);
                 }
@@ -299064,9 +300023,9 @@ if ((__msubj6.tag === 0)) {
             {
                 const __msubj7 = i11;
                 if ((__msubj7.tag === 1)) {
-                    let i12 = __salc_____Throws____Err__i32_261807547(__msubj7.value);
-                    let i13 = __salc_core_2eError_227834704(i12.error);
-                    return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i13) } });
+                    let i12 = __salc_____Throws____Err__i32_1913291378(__msubj7.value);
+                    let i13 = __salc_core_2eError_1781453041(i12.error);
+                    return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i13) } });
                 } else if (true) {
                     void (0);
                 }
@@ -299082,8 +300041,8 @@ if ((__msubj8.tag === 0)) {
         }
         if (hh > 23 || mm > 59) {
             let i16 = `offset ${__sal_bsub(s, at, __sal_o32(i[0] - at, 1))} is out of range (up to 23:59)`;
-            let i17 = __salc_core_2eError_227834704(time__terr(s, 5, "time.bad_offset", i16, at));
-            return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i17) } });
+            let i17 = __salc_core_2eError_1781453041(time__terr(s, 5, "time.bad_offset", i16, at));
+            return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i17) } });
         }
         p[0].has__offset = true;
         p[0].offset__minutes = __sal_o32(sign * __sal_o32(__sal_o32(hh * 60, 2) + mm), 2);
@@ -299099,16 +300058,16 @@ function time__skipSpaces(s, n, i) {
     }
 }
 16
-time__parseClock2954
+time__parseClock2966
 function time__parseClock(s, n, i, p) {
     p[0].at__hour = i[0];
     let j = (() => { const __ref = [i[0]]; const __r = time__fixedDigits(s, n, __ref, 2, "hour"); i[0] = __ref[0]; return __r; })();
     {
         const __msubj9 = j;
         if ((__msubj9.tag === 1)) {
-            let i2 = __salc_____Throws____Err__i32_261807547(__msubj9.value);
-            let i3 = __salc_core_2eError_227834704(i2.error);
-            return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i3) } });
+            let i2 = __salc_____Throws____Err__i32_1913291378(__msubj9.value);
+            let i3 = __salc_core_2eError_1781453041(i2.error);
+            return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i3) } });
         } else if (true) {
             void (0);
         }
@@ -299125,9 +300084,9 @@ if ((__msubj10.tag === 0)) {
     {
         const __msubj11 = i6;
         if ((__msubj11.tag === 1)) {
-            let i7 = __salc_____Throws____Err__bool_261807547(__msubj11.value);
-            let i8 = __salc_core_2eError_227834704(i7.error);
-            return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i8) } });
+            let i7 = __salc_____Throws____Err__bool_1913291378(__msubj11.value);
+            let i8 = __salc_core_2eError_1781453041(i7.error);
+            return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i8) } });
         } else if (true) {
             void (0);
         }
@@ -299137,9 +300096,9 @@ if ((__msubj10.tag === 0)) {
     {
         const __msubj12 = i9;
         if ((__msubj12.tag === 1)) {
-            let i10 = __salc_____Throws____Err__i32_261807547(__msubj12.value);
-            let i11 = __salc_core_2eError_227834704(i10.error);
-            return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i11) } });
+            let i10 = __salc_____Throws____Err__i32_1913291378(__msubj12.value);
+            let i11 = __salc_core_2eError_1781453041(i10.error);
+            return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i11) } });
         } else if (true) {
             void (0);
         }
@@ -299159,9 +300118,9 @@ if ((__msubj13.tag === 0)) {
         {
             const __msubj14 = i14;
             if ((__msubj14.tag === 1)) {
-                let i15 = __salc_____Throws____Err__i32_261807547(__msubj14.value);
-                let i16 = __salc_core_2eError_227834704(i15.error);
-                return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i16) } });
+                let i15 = __salc_____Throws____Err__i32_1913291378(__msubj14.value);
+                let i16 = __salc_core_2eError_1781453041(i15.error);
+                return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i16) } });
             } else if (true) {
                 void (0);
             }
@@ -299178,7 +300137,7 @@ if ((__msubj15.tag === 0)) {
     return ({ tag: 0, value: { value: false } });
 }
 19
-time__parseFraction707
+time__parseFraction709
 function time__parseFraction(s, n, i) {
     let bp = time__pbp(s);
     let scale = 100000000;
@@ -299193,8 +300152,8 @@ function time__parseFraction(s, n, i) {
         i[0] = __sal_o32(i[0] + 1);
     }
     if (got === 0) {
-        let j = __salc_core_2eError_227834704(time__want(s, n, i[0], "a digit of the fraction"));
-        return ({ tag: 1, value: { error: __salc_core_2eError_227834704(j) } });
+        let j = __salc_core_2eError_1781453041(time__want(s, n, i[0], "a digit of the fraction"));
+        return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(j) } });
     }
     return ({ tag: 0, value: { value: acc } });
 }
@@ -299226,22 +300185,22 @@ function time__empty(s, what) {
     return time__terr(s, 2, "time.empty", j, 0);
 }
 13
-time__scanISO6028
+time__scanISO6058
 function time__scanISO(s, p) {
     let i = time__trimStart(s);
     let n = time__trimEnd(s, i);
     if (i >= n) {
-        let j = __salc_core_2eError_227834704(time__empty(s, "date"));
-        return ({ tag: 1, value: { error: __salc_core_2eError_227834704(j) } });
+        let j = __salc_core_2eError_1781453041(time__empty(s, "date"));
+        return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(j) } });
     }
     let bp = time__pbp(s);
     let i2 = (() => { const __ref = [i]; const __r = time__fixedDigits(s, n, __ref, 4, "year"); i = __ref[0]; return __r; })();
     {
         const __msubj16 = i2;
         if ((__msubj16.tag === 1)) {
-            let i3 = __salc_____Throws____Err__i32_261807547(__msubj16.value);
-            let i4 = __salc_core_2eError_227834704(i3.error);
-            return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i4) } });
+            let i3 = __salc_____Throws____Err__i32_1913291378(__msubj16.value);
+            let i4 = __salc_core_2eError_1781453041(i3.error);
+            return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i4) } });
         } else if (true) {
             void (0);
         }
@@ -299258,9 +300217,9 @@ if ((__msubj17.tag === 0)) {
     {
         const __msubj18 = i7;
         if ((__msubj18.tag === 1)) {
-            let i8 = __salc_____Throws____Err__bool_261807547(__msubj18.value);
-            let i9 = __salc_core_2eError_227834704(i8.error);
-            return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i9) } });
+            let i8 = __salc_____Throws____Err__bool_1913291378(__msubj18.value);
+            let i9 = __salc_core_2eError_1781453041(i8.error);
+            return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i9) } });
         } else if (true) {
             void (0);
         }
@@ -299270,9 +300229,9 @@ if ((__msubj17.tag === 0)) {
     {
         const __msubj19 = i10;
         if ((__msubj19.tag === 1)) {
-            let i11 = __salc_____Throws____Err__i32_261807547(__msubj19.value);
-            let i12 = __salc_core_2eError_227834704(i11.error);
-            return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i12) } });
+            let i11 = __salc_____Throws____Err__i32_1913291378(__msubj19.value);
+            let i12 = __salc_core_2eError_1781453041(i11.error);
+            return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i12) } });
         } else if (true) {
             void (0);
         }
@@ -299289,9 +300248,9 @@ if ((__msubj20.tag === 0)) {
     {
         const __msubj21 = i15;
         if ((__msubj21.tag === 1)) {
-            let i16 = __salc_____Throws____Err__bool_261807547(__msubj21.value);
-            let i17 = __salc_core_2eError_227834704(i16.error);
-            return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i17) } });
+            let i16 = __salc_____Throws____Err__bool_1913291378(__msubj21.value);
+            let i17 = __salc_core_2eError_1781453041(i16.error);
+            return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i17) } });
         } else if (true) {
             void (0);
         }
@@ -299301,9 +300260,9 @@ if ((__msubj20.tag === 0)) {
     {
         const __msubj22 = i18;
         if ((__msubj22.tag === 1)) {
-            let i19 = __salc_____Throws____Err__i32_261807547(__msubj22.value);
-            let i20 = __salc_core_2eError_227834704(i19.error);
-            return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i20) } });
+            let i19 = __salc_____Throws____Err__i32_1913291378(__msubj22.value);
+            let i20 = __salc_core_2eError_1781453041(i19.error);
+            return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i20) } });
         } else if (true) {
             void (0);
         }
@@ -299321,17 +300280,17 @@ if ((__msubj23.tag === 0)) {
     }
     let sep = time__pub(bp, i);
     if (sep !== 84 && sep !== 116 && sep !== 32) {
-        let i23 = __salc_core_2eError_227834704(time__want(s, n, i, "'T' or a space before the time"));
-        return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i23) } });
+        let i23 = __salc_core_2eError_1781453041(time__want(s, n, i, "'T' or a space before the time"));
+        return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i23) } });
     }
     i = __sal_o32(i + 1);
     let i24 = (() => { const __ref6 = [i]; const __ref7 = [p[0]]; const __r6 = time__parseClock(s, n, __ref6, __ref7); i = __ref6[0]; p[0] = __ref7[0]; return __r6; })();
     {
         const __msubj24 = i24;
         if ((__msubj24.tag === 1)) {
-            let i25 = __salc_____Throws____Err__bool_261807547(__msubj24.value);
-            let i26 = __salc_core_2eError_227834704(i25.error);
-            return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i26) } });
+            let i25 = __salc_____Throws____Err__bool_1913291378(__msubj24.value);
+            let i26 = __salc_core_2eError_1781453041(i25.error);
+            return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i26) } });
         } else if (true) {
             void (0);
         }
@@ -299342,9 +300301,9 @@ if ((__msubj23.tag === 0)) {
         {
             const __msubj25 = i27;
             if ((__msubj25.tag === 1)) {
-                let i28 = __salc_____Throws____Err__i32_261807547(__msubj25.value);
-                let i29 = __salc_core_2eError_227834704(i28.error);
-                return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i29) } });
+                let i28 = __salc_____Throws____Err__i32_1913291378(__msubj25.value);
+                let i29 = __salc_core_2eError_1781453041(i28.error);
+                return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i29) } });
             } else if (true) {
                 void (0);
             }
@@ -299362,21 +300321,21 @@ if ((__msubj26.tag === 0)) {
     {
         const __msubj27 = i32;
         if ((__msubj27.tag === 1)) {
-            let i33 = __salc_____Throws____Err__bool_261807547(__msubj27.value);
-            let i34 = __salc_core_2eError_227834704(i33.error);
-            return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i34) } });
+            let i33 = __salc_____Throws____Err__bool_1913291378(__msubj27.value);
+            let i34 = __salc_core_2eError_1781453041(i33.error);
+            return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i34) } });
         } else if (true) {
             void (0);
         }
     }
     if (i !== n) {
-        let i35 = __salc_core_2eError_227834704(time__trailing(s, i, "the time"));
-        return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i35) } });
+        let i35 = __salc_core_2eError_1781453041(time__trailing(s, i, "the time"));
+        return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i35) } });
     }
     return ({ tag: 0, value: { value: false } });
 }
 14
-time__httpZone1686
+time__httpZone1693
 function time__httpZone(s, n, i, p) {
     if (i[0] >= n) {
         return ({ tag: 0, value: { value: false } });
@@ -299388,9 +300347,9 @@ function time__httpZone(s, n, i, p) {
         {
             const __msubj28 = j;
             if ((__msubj28.tag === 1)) {
-                let i2 = __salc_____Throws____Err__bool_261807547(__msubj28.value);
-                let i3 = __salc_core_2eError_227834704(i2.error);
-                return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i3) } });
+                let i2 = __salc_____Throws____Err__bool_1913291378(__msubj28.value);
+                let i3 = __salc_core_2eError_1781453041(i2.error);
+                return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i3) } });
             } else if (true) {
                 void (0);
             }
@@ -299402,22 +300361,22 @@ function time__httpZone(s, n, i, p) {
         i[0] = __sal_o32(i[0] + 1);
     }
     if (i[0] === zs) {
-        let i4 = __salc_core_2eError_227834704(time__want(s, n, zs, "GMT or an offset such as +0000"));
-        return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i4) } });
+        let i4 = __salc_core_2eError_1781453041(time__want(s, n, zs, "GMT or an offset such as +0000"));
+        return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i4) } });
     }
     let word = __sal_bsub(s, zs, __sal_o32(i[0] - zs, 1));
     let nm = word.replace(/[a-z]/g, (__c) => __c.toUpperCase());
     if (nm !== "GMT" && nm !== "UTC" && nm !== "UT" && nm !== "Z") {
         let i5 = `expected GMT or an offset such as +0000, found '${word}'`;
-        let i6 = __salc_core_2eError_227834704(time__terr(s, 1, "time.syntax", i5, zs));
-        return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i6) } });
+        let i6 = __salc_core_2eError_1781453041(time__terr(s, 1, "time.syntax", i5, zs));
+        return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i6) } });
     }
     return ({ tag: 0, value: { value: false } });
 }
 15
-time__layoutErr295
+time__layoutErr298
 function time__layoutErr(pattern, message) {
-    return core_Error_OwnMessage(__salc_core_2eError_227834704(core_Error_Wrap(__salc_core_2eError_227834704(core_Error_WithCode(__salc_core_2eError_227834704(core___Error__New(7, `layout "${pattern}" ${message}`)), "time.bad_layout")), "time")));
+    return core_Error_OwnMessage(__salc_core_2eError_1781453041(core_Error_Wrap(__salc_core_2eError_1781453041(core_Error_WithCode(__salc_core_2eError_1781453041(core___Error__New(7, `layout "${pattern}" ${message}`)), "time.bad_layout")), "time")));
 }
 16
 time__layoutWant428
@@ -299434,16 +300393,16 @@ function time__layoutWant(s, n, i, lit) {
     return time__terr(s, 1, "time.layout_mismatch", i2, i);
 }
 13
-time_ParseISO1317
+time_ParseISO1323
 function time_ParseISO(s) {
     let p = { year: 1970, month: 1, day: 1, hour: 0, minute: 0, second: 0, nanos: 0, has__offset: false, offset__minutes: 0, at__month: 0, at__day: 0, at__hour: 0, at__minute: 0, at__second: 0 };
     let j = (() => { const __ref = [p]; const __r = time__scanISO(s, __ref); p = __ref[0]; return __r; })();
     {
         const __msubj29 = j;
         if ((__msubj29.tag === 1)) {
-            let i = __salc_____Throws____Err__bool_261807547(__msubj29.value);
-            let i2 = __salc_core_2eError_227834704(i.error);
-            return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i2) } });
+            let i = __salc_____Throws____Err__bool_1913291378(__msubj29.value);
+            let i2 = __salc_core_2eError_1781453041(i.error);
+            return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i2) } });
         } else if (true) {
             void (0);
         }
@@ -299452,9 +300411,9 @@ function time_ParseISO(s) {
     {
         const __msubj30 = i3;
         if ((__msubj30.tag === 1)) {
-            let i4 = __salc_____Throws____Err__i64_261807547(__msubj30.value);
-            let i5 = __salc_core_2eError_227834704(i4.error);
-            return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i5) } });
+            let i4 = __salc_____Throws____Err__i64_1913291378(__msubj30.value);
+            let i5 = __salc_core_2eError_1781453041(i4.error);
+            return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i5) } });
         } else if (true) {
             void (0);
         }
@@ -299469,16 +300428,16 @@ if ((__msubj31.tag === 0)) {
 })() } });
 }
 18
-time_ParseISONanos1870
+time_ParseISONanos1878
 function time_ParseISONanos(s) {
     let p = { year: 1970, month: 1, day: 1, hour: 0, minute: 0, second: 0, nanos: 0, has__offset: false, offset__minutes: 0, at__month: 0, at__day: 0, at__hour: 0, at__minute: 0, at__second: 0 };
     let j = (() => { const __ref = [p]; const __r = time__scanISO(s, __ref); p = __ref[0]; return __r; })();
     {
         const __msubj32 = j;
         if ((__msubj32.tag === 1)) {
-            let i = __salc_____Throws____Err__bool_261807547(__msubj32.value);
-            let i2 = __salc_core_2eError_227834704(i.error);
-            return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i2) } });
+            let i = __salc_____Throws____Err__bool_1913291378(__msubj32.value);
+            let i2 = __salc_core_2eError_1781453041(i.error);
+            return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i2) } });
         } else if (true) {
             void (0);
         }
@@ -299487,9 +300446,9 @@ function time_ParseISONanos(s) {
     {
         const __msubj33 = i3;
         if ((__msubj33.tag === 1)) {
-            let i4 = __salc_____Throws____Err__i64_261807547(__msubj33.value);
-            let i5 = __salc_core_2eError_227834704(i4.error);
-            return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i5) } });
+            let i4 = __salc_____Throws____Err__i64_1913291378(__msubj33.value);
+            let i5 = __salc_core_2eError_1781453041(i4.error);
+            return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i5) } });
         } else if (true) {
             void (0);
         }
@@ -299506,22 +300465,22 @@ if ((__msubj34.tag === 0)) {
     let lo = (-9223372037n);
     let hi = 9223372036n;
     if ((epoch > hi) || (epoch < lo) || (epoch === hi) && (nanos > 854775807n) || (epoch === lo) && (nanos < 145224192n)) {
-        let i8 = __salc_core_2eError_227834704(time__terr(s, 5, "time.overflow", "date is outside the range of nanosecond timestamps (years 1677 to 2262)", time__trimStart(s)));
-        return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i8) } });
+        let i8 = __salc_core_2eError_1781453041(time__terr(s, 5, "time.overflow", "date is outside the range of nanosecond timestamps (years 1677 to 2262)", time__trimStart(s)));
+        return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i8) } });
     }
     return ({ tag: 0, value: { value: __sal_o64(__sal_o64(epoch * 1000000000n, 2) + nanos) } });
 }
 15
-time_ParseISOIn1439
+time_ParseISOIn1445
 function time_ParseISOIn(s, offsetMinutes) {
     let p = { year: 1970, month: 1, day: 1, hour: 0, minute: 0, second: 0, nanos: 0, has__offset: false, offset__minutes: 0, at__month: 0, at__day: 0, at__hour: 0, at__minute: 0, at__second: 0 };
     let j = (() => { const __ref = [p]; const __r = time__scanISO(s, __ref); p = __ref[0]; return __r; })();
     {
         const __msubj35 = j;
         if ((__msubj35.tag === 1)) {
-            let i = __salc_____Throws____Err__bool_261807547(__msubj35.value);
-            let i2 = __salc_core_2eError_227834704(i.error);
-            return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i2) } });
+            let i = __salc_____Throws____Err__bool_1913291378(__msubj35.value);
+            let i2 = __salc_core_2eError_1781453041(i.error);
+            return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i2) } });
         } else if (true) {
             void (0);
         }
@@ -299534,9 +300493,9 @@ function time_ParseISOIn(s, offsetMinutes) {
     {
         const __msubj36 = i3;
         if ((__msubj36.tag === 1)) {
-            let i4 = __salc_____Throws____Err__i64_261807547(__msubj36.value);
-            let i5 = __salc_core_2eError_227834704(i4.error);
-            return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i5) } });
+            let i4 = __salc_____Throws____Err__i64_1913291378(__msubj36.value);
+            let i5 = __salc_core_2eError_1781453041(i4.error);
+            return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i5) } });
         } else if (true) {
             void (0);
         }
@@ -299551,13 +300510,13 @@ if ((__msubj37.tag === 0)) {
 })() } });
 }
 18
-time_ParseHTTPDate9458
+time_ParseHTTPDate9499
 function time_ParseHTTPDate(s) {
     let i = time__trimStart(s);
     let n = time__trimEnd(s, i);
     if (i >= n) {
-        let j = __salc_core_2eError_227834704(time__empty(s, "date"));
-        return ({ tag: 1, value: { error: __salc_core_2eError_227834704(j) } });
+        let j = __salc_core_2eError_1781453041(time__empty(s, "date"));
+        return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(j) } });
     }
     let bp = time__pbp(s);
     let ds = i;
@@ -299565,8 +300524,8 @@ function time_ParseHTTPDate(s) {
         i = __sal_o32(i + 1);
     }
     if (i === ds) {
-        let i2 = __salc_core_2eError_227834704(time__want(s, n, i, "a day name such as 'Mon'"));
-        return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i2) } });
+        let i2 = __salc_core_2eError_1781453041(time__want(s, n, i, "a day name such as 'Mon'"));
+        return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i2) } });
     }
     let isAsctime = true;
     if (i < n && time__pub(bp, i) === 44) {
@@ -299580,9 +300539,9 @@ function time_ParseHTTPDate(s) {
         {
             const __msubj38 = i3;
             if ((__msubj38.tag === 1)) {
-                let i4 = __salc_____Throws____Err__bool_261807547(__msubj38.value);
-                let i5 = __salc_core_2eError_227834704(i4.error);
-                return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i5) } });
+                let i4 = __salc_____Throws____Err__bool_1913291378(__msubj38.value);
+                let i5 = __salc_core_2eError_1781453041(i4.error);
+                return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i5) } });
             } else if (true) {
                 void (0);
             }
@@ -299593,9 +300552,9 @@ function time_ParseHTTPDate(s) {
         {
             const __msubj39 = i6;
             if ((__msubj39.tag === 1)) {
-                let i7 = __salc_____Throws____Err__i32_261807547(__msubj39.value);
-                let i8 = __salc_core_2eError_227834704(i7.error);
-                return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i8) } });
+                let i7 = __salc_____Throws____Err__i32_1913291378(__msubj39.value);
+                let i8 = __salc_core_2eError_1781453041(i7.error);
+                return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i8) } });
             } else if (true) {
                 void (0);
             }
@@ -299613,9 +300572,9 @@ if ((__msubj40.tag === 0)) {
         {
             const __msubj41 = i11;
             if ((__msubj41.tag === 1)) {
-                let i12 = __salc_____Throws____Err__bool_261807547(__msubj41.value);
-                let i13 = __salc_core_2eError_227834704(i12.error);
-                return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i13) } });
+                let i12 = __salc_____Throws____Err__bool_1913291378(__msubj41.value);
+                let i13 = __salc_core_2eError_1781453041(i12.error);
+                return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i13) } });
             } else if (true) {
                 void (0);
             }
@@ -299625,9 +300584,9 @@ if ((__msubj40.tag === 0)) {
         {
             const __msubj42 = i14;
             if ((__msubj42.tag === 1)) {
-                let i15 = __salc_____Throws____Err__i32_261807547(__msubj42.value);
-                let i16 = __salc_core_2eError_227834704(i15.error);
-                return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i16) } });
+                let i15 = __salc_____Throws____Err__i32_1913291378(__msubj42.value);
+                let i16 = __salc_core_2eError_1781453041(i15.error);
+                return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i16) } });
             } else if (true) {
                 void (0);
             }
@@ -299641,16 +300600,16 @@ if ((__msubj43.tag === 0)) {
 }
 })();
         if (i !== n) {
-            let i19 = __salc_core_2eError_227834704(time__trailing(s, i, "the year"));
-            return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i19) } });
+            let i19 = __salc_core_2eError_1781453041(time__trailing(s, i, "the year"));
+            return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i19) } });
         }
         let i20 = time__resolve(s, p);
         {
             const __msubj44 = i20;
             if ((__msubj44.tag === 1)) {
-                let i21 = __salc_____Throws____Err__i64_261807547(__msubj44.value);
-                let i22 = __salc_core_2eError_227834704(i21.error);
-                return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i22) } });
+                let i21 = __salc_____Throws____Err__i64_1913291378(__msubj44.value);
+                let i22 = __salc_core_2eError_1781453041(i21.error);
+                return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i22) } });
             } else if (true) {
                 void (0);
             }
@@ -299669,9 +300628,9 @@ if ((__msubj45.tag === 0)) {
     {
         const __msubj46 = i25;
         if ((__msubj46.tag === 1)) {
-            let i26 = __salc_____Throws____Err__i32_261807547(__msubj46.value);
-            let i27 = __salc_core_2eError_227834704(i26.error);
-            return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i27) } });
+            let i26 = __salc_____Throws____Err__i32_1913291378(__msubj46.value);
+            let i27 = __salc_core_2eError_1781453041(i26.error);
+            return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i27) } });
         } else if (true) {
             void (0);
         }
@@ -299691,9 +300650,9 @@ if ((__msubj47.tag === 0)) {
     {
         const __msubj48 = i30;
         if ((__msubj48.tag === 1)) {
-            let i31 = __salc_____Throws____Err__bool_261807547(__msubj48.value);
-            let i32 = __salc_core_2eError_227834704(i31.error);
-            return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i32) } });
+            let i31 = __salc_____Throws____Err__bool_1913291378(__msubj48.value);
+            let i32 = __salc_core_2eError_1781453041(i31.error);
+            return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i32) } });
         } else if (true) {
             void (0);
         }
@@ -299705,9 +300664,9 @@ if ((__msubj47.tag === 0)) {
     {
         const __msubj49 = i33;
         if ((__msubj49.tag === 1)) {
-            let i34 = __salc_____Throws____Err__i32_261807547(__msubj49.value);
-            let i35 = __salc_core_2eError_227834704(i34.error);
-            return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i35) } });
+            let i34 = __salc_____Throws____Err__i32_1913291378(__msubj49.value);
+            let i35 = __salc_core_2eError_1781453041(i34.error);
+            return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i35) } });
         } else if (true) {
             void (0);
         }
@@ -299733,9 +300692,9 @@ if ((__msubj50.tag === 0)) {
     {
         const __msubj51 = i38;
         if ((__msubj51.tag === 1)) {
-            let i39 = __salc_____Throws____Err__bool_261807547(__msubj51.value);
-            let i40 = __salc_core_2eError_227834704(i39.error);
-            return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i40) } });
+            let i39 = __salc_____Throws____Err__bool_1913291378(__msubj51.value);
+            let i40 = __salc_core_2eError_1781453041(i39.error);
+            return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i40) } });
         } else if (true) {
             void (0);
         }
@@ -299745,24 +300704,24 @@ if ((__msubj50.tag === 0)) {
     {
         const __msubj52 = i41;
         if ((__msubj52.tag === 1)) {
-            let i42 = __salc_____Throws____Err__bool_261807547(__msubj52.value);
-            let i43 = __salc_core_2eError_227834704(i42.error);
-            return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i43) } });
+            let i42 = __salc_____Throws____Err__bool_1913291378(__msubj52.value);
+            let i43 = __salc_core_2eError_1781453041(i42.error);
+            return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i43) } });
         } else if (true) {
             void (0);
         }
     }
     if (i !== n) {
-        let i44 = __salc_core_2eError_227834704(time__trailing(s, i, "the time"));
-        return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i44) } });
+        let i44 = __salc_core_2eError_1781453041(time__trailing(s, i, "the time"));
+        return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i44) } });
     }
     let i45 = time__resolve(s, p);
     {
         const __msubj53 = i45;
         if ((__msubj53.tag === 1)) {
-            let i46 = __salc_____Throws____Err__i64_261807547(__msubj53.value);
-            let i47 = __salc_core_2eError_227834704(i46.error);
-            return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i47) } });
+            let i46 = __salc_____Throws____Err__i64_1913291378(__msubj53.value);
+            let i47 = __salc_core_2eError_1781453041(i46.error);
+            return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i47) } });
         } else if (true) {
             void (0);
         }
@@ -299777,7 +300736,7 @@ if ((__msubj54.tag === 0)) {
 })() } });
 }
 16
-time_ParseFormat14404
+time_ParseFormat14451
 function time_ParseFormat(pattern, s) {
     let pn = __sal_len(pattern);
     let n = __sal_len(s);
@@ -299796,8 +300755,8 @@ function time_ParseFormat(pattern, s) {
             }
             if (i >= n || time__pub(bp, i) !== pc) {
                 let j = __sal_bsub(pattern, pi, 1);
-                let i2 = __salc_core_2eError_227834704(time__layoutWant(s, n, i, j));
-                return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i2) } });
+                let i2 = __salc_core_2eError_1781453041(time__layoutWant(s, n, i, j));
+                return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i2) } });
             }
             pi = __sal_o32(pi + 1);
             i = __sal_o32(i + 1);
@@ -299805,15 +300764,15 @@ function time_ParseFormat(pattern, s) {
         }
         pi = __sal_o32(pi + 1);
         if (pi >= pn) {
-            let i3 = __salc_core_2eError_227834704(time__layoutErr(pattern, "ends with a lone '%'"));
-            return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i3) } });
+            let i3 = __salc_core_2eError_1781453041(time__layoutErr(pattern, "ends with a lone '%'"));
+            return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i3) } });
         }
         let d = time__pub(pbpv, pi);
         pi = __sal_o32(pi + 1);
         if (d === 37) {
             if (i >= n || time__pub(bp, i) !== 37) {
-                let i4 = __salc_core_2eError_227834704(time__layoutWant(s, n, i, "%"));
-                return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i4) } });
+                let i4 = __salc_core_2eError_1781453041(time__layoutWant(s, n, i, "%"));
+                return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i4) } });
             }
             i = __sal_o32(i + 1);
         } else if (d === 89) {
@@ -299821,9 +300780,9 @@ function time_ParseFormat(pattern, s) {
             {
                 const __msubj55 = i5;
                 if ((__msubj55.tag === 1)) {
-                    let i6 = __salc_____Throws____Err__i32_261807547(__msubj55.value);
-                    let i7 = __salc_core_2eError_227834704(i6.error);
-                    return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i7) } });
+                    let i6 = __salc_____Throws____Err__i32_1913291378(__msubj55.value);
+                    let i7 = __salc_core_2eError_1781453041(i6.error);
+                    return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i7) } });
                 } else if (true) {
                     void (0);
                 }
@@ -299842,9 +300801,9 @@ if ((__msubj56.tag === 0)) {
                 {
                     const __msubj57 = i10;
                     if ((__msubj57.tag === 1)) {
-                        let i11 = __salc_____Throws____Err__i32_261807547(__msubj57.value);
-                        let i12 = __salc_core_2eError_227834704(i11.error);
-                        return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i12) } });
+                        let i11 = __salc_____Throws____Err__i32_1913291378(__msubj57.value);
+                        let i12 = __salc_core_2eError_1781453041(i11.error);
+                        return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i12) } });
                     } else if (true) {
                         void (0);
                     }
@@ -299868,9 +300827,9 @@ if ((__msubj58.tag === 0)) {
                 {
                     const __msubj59 = i15;
                     if ((__msubj59.tag === 1)) {
-                        let i16 = __salc_____Throws____Err__i32_261807547(__msubj59.value);
-                        let i17 = __salc_core_2eError_227834704(i16.error);
-                        return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i17) } });
+                        let i16 = __salc_____Throws____Err__i32_1913291378(__msubj59.value);
+                        let i17 = __salc_core_2eError_1781453041(i16.error);
+                        return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i17) } });
                     } else if (true) {
                         void (0);
                     }
@@ -299890,9 +300849,9 @@ if ((__msubj60.tag === 0)) {
                     {
                         const __msubj61 = i20;
                         if ((__msubj61.tag === 1)) {
-                            let i21 = __salc_____Throws____Err__i32_261807547(__msubj61.value);
-                            let i22 = __salc_core_2eError_227834704(i21.error);
-                            return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i22) } });
+                            let i21 = __salc_____Throws____Err__i32_1913291378(__msubj61.value);
+                            let i22 = __salc_core_2eError_1781453041(i21.error);
+                            return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i22) } });
                         } else if (true) {
                             void (0);
                         }
@@ -299911,9 +300870,9 @@ if ((__msubj62.tag === 0)) {
                     {
                         const __msubj63 = i25;
                         if ((__msubj63.tag === 1)) {
-                            let i26 = __salc_____Throws____Err__i32_261807547(__msubj63.value);
-                            let i27 = __salc_core_2eError_227834704(i26.error);
-                            return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i27) } });
+                            let i26 = __salc_____Throws____Err__i32_1913291378(__msubj63.value);
+                            let i27 = __salc_core_2eError_1781453041(i26.error);
+                            return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i27) } });
                         } else if (true) {
                             void (0);
                         }
@@ -299933,9 +300892,9 @@ if ((__msubj64.tag === 0)) {
                         {
                             const __msubj65 = i30;
                             if ((__msubj65.tag === 1)) {
-                                let i31 = __salc_____Throws____Err__i32_261807547(__msubj65.value);
-                                let i32 = __salc_core_2eError_227834704(i31.error);
-                                return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i32) } });
+                                let i31 = __salc_____Throws____Err__i32_1913291378(__msubj65.value);
+                                let i32 = __salc_core_2eError_1781453041(i31.error);
+                                return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i32) } });
                             } else if (true) {
                                 void (0);
                             }
@@ -299954,9 +300913,9 @@ if ((__msubj66.tag === 0)) {
                         {
                             const __msubj67 = i35;
                             if ((__msubj67.tag === 1)) {
-                                let i36 = __salc_____Throws____Err__i32_261807547(__msubj67.value);
-                                let i37 = __salc_core_2eError_227834704(i36.error);
-                                return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i37) } });
+                                let i36 = __salc_____Throws____Err__i32_1913291378(__msubj67.value);
+                                let i37 = __salc_core_2eError_1781453041(i36.error);
+                                return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i37) } });
                             } else if (true) {
                                 void (0);
                             }
@@ -299975,9 +300934,9 @@ if ((__msubj68.tag === 0)) {
                             {
                                 const __msubj69 = i40;
                                 if ((__msubj69.tag === 1)) {
-                                    let i41 = __salc_____Throws____Err__i32_261807547(__msubj69.value);
-                                    let i42 = __salc_core_2eError_227834704(i41.error);
-                                    return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i42) } });
+                                    let i41 = __salc_____Throws____Err__i32_1913291378(__msubj69.value);
+                                    let i42 = __salc_core_2eError_1781453041(i41.error);
+                                    return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i42) } });
                                 } else if (true) {
                                     void (0);
                                 }
@@ -299995,9 +300954,9 @@ if ((__msubj70.tag === 0)) {
                             {
                                 const __msubj71 = i45;
                                 if ((__msubj71.tag === 1)) {
-                                    let i46 = __salc_____Throws____Err__bool_261807547(__msubj71.value);
-                                    let i47 = __salc_core_2eError_227834704(i46.error);
-                                    return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i47) } });
+                                    let i46 = __salc_____Throws____Err__bool_1913291378(__msubj71.value);
+                                    let i47 = __salc_core_2eError_1781453041(i46.error);
+                                    return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i47) } });
                                 } else if (true) {
                                     void (0);
                                 }
@@ -300009,17 +300968,17 @@ if ((__msubj70.tag === 0)) {
                                     i = __sal_o32(i + 1);
                                 }
                                 if (i === ds) {
-                                    let i48 = __salc_core_2eError_227834704(time__want(s, n, i, "a day name"));
-                                    return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i48) } });
+                                    let i48 = __salc_core_2eError_1781453041(time__want(s, n, i, "a day name"));
+                                    return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i48) } });
                                 }
                             } else if (d === 122) {
                                 let i49 = (() => { const __ref12 = [i]; const __ref13 = [p]; const __r11 = time__parseZone(s, n, __ref12, __ref13); i = __ref12[0]; p = __ref13[0]; return __r11; })();
                                 {
                                     const __msubj72 = i49;
                                     if ((__msubj72.tag === 1)) {
-                                        let i50 = __salc_____Throws____Err__bool_261807547(__msubj72.value);
-                                        let i51 = __salc_core_2eError_227834704(i50.error);
-                                        return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i51) } });
+                                        let i50 = __salc_____Throws____Err__bool_1913291378(__msubj72.value);
+                                        let i51 = __salc_core_2eError_1781453041(i50.error);
+                                        return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i51) } });
                                     } else if (true) {
                                         void (0);
                                     }
@@ -300031,8 +300990,8 @@ if ((__msubj70.tag === 0)) {
                                         i = __sal_o32(i + 1);
                                     }
                                     if (i === zs) {
-                                        let i52 = __salc_core_2eError_227834704(time__want(s, n, i, "a zone name"));
-                                        return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i52) } });
+                                        let i52 = __salc_core_2eError_1781453041(time__want(s, n, i, "a zone name"));
+                                        return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i52) } });
                                     }
                                     let i53 = __sal_bsub(s, zs, __sal_o32(i - zs, 1));
                                     let nm = i53.replace(/[a-z]/g, (__c) => __c.toUpperCase());
@@ -300042,8 +301001,8 @@ if ((__msubj70.tag === 0)) {
                                     }
                                 } else {
                                     let i54 = `has an unknown directive '%${__sal_bsub(pattern, __sal_o32(pi - 1, 1), 1)}'`;
-                                    let i55 = __salc_core_2eError_227834704(time__layoutErr(pattern, i54));
-                                    return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i55) } });
+                                    let i55 = __salc_core_2eError_1781453041(time__layoutErr(pattern, i54));
+                                    return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i55) } });
                                 }
                             }
                         }
@@ -300053,16 +301012,16 @@ if ((__msubj70.tag === 0)) {
         }
     }
     if (i !== n) {
-        let i56 = __salc_core_2eError_227834704(time__trailing(s, i, "the layout"));
-        return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i56) } });
+        let i56 = __salc_core_2eError_1781453041(time__trailing(s, i, "the layout"));
+        return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i56) } });
     }
     let i57 = time__resolve(s, p);
     {
         const __msubj73 = i57;
         if ((__msubj73.tag === 1)) {
-            let i58 = __salc_____Throws____Err__i64_261807547(__msubj73.value);
-            let i59 = __salc_core_2eError_227834704(i58.error);
-            return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i59) } });
+            let i58 = __salc_____Throws____Err__i64_1913291378(__msubj73.value);
+            let i59 = __salc_core_2eError_1781453041(i58.error);
+            return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i59) } });
         } else if (true) {
             void (0);
         }
@@ -300077,18 +301036,18 @@ if ((__msubj74.tag === 0)) {
 })() } });
 }
 15
-time_ParseISOOr1080
+time_ParseISOOr1106
 function time_ParseISOOr(s, fallback) {
     let j = false;
-    let i = { kind: 0, code: "", message: "", context: "", path: "", offset: (-1), line: 0, column: 0, heap__message: "", heap__path: "", heap__context: "", owns__message: false, owns__path: false };
+    let i = { kind: 0, code: "", message: "", context: "", path: "", offset: (-1), line: 0, column: 0, heap__message: "", heap__path: "", heap__context: "", owns__message: false, owns__path: false, made__context: false };
     for (let i2 = 0; i2 < 1; i2++) {
         let i3 = time_ParseISO(s);
         {
             const __msubj75 = i3;
             if ((__msubj75.tag === 1)) {
-                let i4 = __salc_____Throws____Err__i64_261807547(__msubj75.value);
-                let i5 = __salc_core_2eError_227834704(i4.error);
-                i = __salc_core_2eError_227834704(i5);
+                let i4 = __salc_____Throws____Err__i64_1913291378(__msubj75.value);
+                let i5 = __salc_core_2eError_1781453041(i4.error);
+                i = __salc_core_2eError_1781453041(i5);
                 j = true;
             } else if (true) {
                 void (0);
@@ -300106,7 +301065,7 @@ if ((__msubj76.tag === 0)) {
 }
 })();
     }
-    let er = __salc_core_2eError_227834704(i);
+    let er = __salc_core_2eError_1781453041(i);
     mem_Free(__sal_bytes(er.message));
     return fallback;
 }
@@ -300413,15 +301372,15 @@ __salc_time_2eDuration_171249106175
 function __salc_time_2eDuration_1712491061(o) {
     return { ns: o.ns };
 }
-29
-__salc_core_2eError_227834704341
-function __salc_core_2eError_227834704(o) {
-    return { kind: o.kind, code: o.code, message: o.message, context: o.context, path: o.path, offset: o.offset, line: o.line, column: o.column, heap__message: o.heap__message, heap__path: o.heap__path, heap__context: o.heap__context, owns__message: o.owns__message, owns__path: o.owns__path };
+30
+__salc_core_2eError_1781453041374
+function __salc_core_2eError_1781453041(o) {
+    return { kind: o.kind, code: o.code, message: o.message, context: o.context, path: o.path, offset: o.offset, line: o.line, column: o.column, heap__message: o.heap__message, heap__path: o.heap__path, heap__context: o.heap__context, owns__message: o.owns__message, owns__path: o.owns__path, made__context: o.made__context };
 }
-50
-__salc_____Throws____Err__time__Duration_261807547129
-function __salc_____Throws____Err__time__Duration_261807547(o) {
-    return { error: __salc_core_2eError_227834704(o.error) };
+51
+__salc_____Throws____Err__time__Duration_1913291378131
+function __salc_____Throws____Err__time__Duration_1913291378(o) {
+    return { error: __salc_core_2eError_1781453041(o.error) };
 }
 49
 __salc_____Throws____Ok__time__Duration_734230329132
@@ -300433,25 +301392,25 @@ __salc_time_2e__Parts_1262168149354
 function __salc_time_2e__Parts_1262168149(o) {
     return { year: o.year, month: o.month, day: o.day, hour: o.hour, minute: o.minute, second: o.second, nanos: o.nanos, has__offset: o.has__offset, offset__minutes: o.offset__minutes, at__month: o.at__month, at__day: o.at__day, at__hour: o.at__hour, at__minute: o.at__minute, at__second: o.at__second };
 }
-39
-__salc_____Throws____Err__i32_261807547118
-function __salc_____Throws____Err__i32_261807547(o) {
-    return { error: __salc_core_2eError_227834704(o.error) };
+40
+__salc_____Throws____Err__i32_1913291378120
+function __salc_____Throws____Err__i32_1913291378(o) {
+    return { error: __salc_core_2eError_1781453041(o.error) };
 }
 39
 __salc_____Throws____Ok__i32_122453248387
 function __salc_____Throws____Ok__i32_1224532483(o) {
     return { value: o.value };
 }
-40
-__salc_____Throws____Err__bool_261807547119
-function __salc_____Throws____Err__bool_261807547(o) {
-    return { error: __salc_core_2eError_227834704(o.error) };
+41
+__salc_____Throws____Err__bool_1913291378121
+function __salc_____Throws____Err__bool_1913291378(o) {
+    return { error: __salc_core_2eError_1781453041(o.error) };
 }
-39
-__salc_____Throws____Err__i64_261807547118
-function __salc_____Throws____Err__i64_261807547(o) {
-    return { error: __salc_core_2eError_227834704(o.error) };
+40
+__salc_____Throws____Err__i64_1913291378120
+function __salc_____Throws____Err__i64_1913291378(o) {
+    return { error: __salc_core_2eError_1781453041(o.error) };
 }
 39
 __salc_____Throws____Ok__i64_122453248387
@@ -303831,10 +304790,10 @@ let core__salam_argv = null;
 core__salam_here29
 let core__salam_here = null;
 2
-5612
-__salz_Error227
+6012
+__salz_Error249
 function __salz_Error() {
-    return { kind: 0, code: "", message: "", context: "", path: "", offset: (-1), line: 0, column: 0, heap__message: "", heap__path: "", heap__context: "", owns__message: false, owns__path: false };
+    return { kind: 0, code: "", message: "", context: "", path: "", offset: (-1), line: 0, column: 0, heap__message: "", heap__path: "", heap__context: "", owns__message: false, owns__path: false, made__context: false };
 }
 13
 core_Error_Is74
@@ -303842,44 +304801,79 @@ function core_Error_Is(__self, kind) {
     return __self.kind === kind;
 }
 15
-core_Error_Wrap598
+core_Error_Wrap654
 function core_Error_Wrap(__self, message) {
-    let out = { kind: __self.kind, code: __self.code, message: __self.message, context: __self.context, path: __self.path, offset: __self.offset, line: __self.line, column: __self.column, heap__message: __self.heap__message, heap__path: __self.heap__path, heap__context: __self.heap__context, owns__message: __self.owns__message, owns__path: __self.owns__path };
+    let out = { kind: __self.kind, code: __self.code, message: __self.message, context: __self.context, path: __self.path, offset: __self.offset, line: __self.line, column: __self.column, heap__message: __self.heap__message, heap__path: __self.heap__path, heap__context: __self.heap__context, owns__message: __self.owns__message, owns__path: __self.owns__path, made__context: false };
     if (out.context === "") {
         out.context = message;
     } else {
         out.context = `${message}: ${out.context}`;
         out.heap__context = out.context;
+        out.made__context = true;
     }
     return out;
 }
 19
-core_Error_WithCode447
+core_Error__WrapOwn433
+function core_Error__WrapOwn(__self, message) {
+    let joined = __self.context !== "";
+    let out = __salc_core_2eError_1781453041(core_Error_Wrap(__self, message));
+    if (joined) {
+        mem_Free(__sal_bytes(message));
+    } else if (message === "") {
+        out.context = "";
+        mem_Free(__sal_bytes(message));
+    } else {
+        out.heap__context = message;
+        out.made__context = true;
+    }
+    return out;
+}
+20
+core_Error__WrapNext259
+function core_Error__WrapNext(__self, message) {
+    let out = __salc_core_2eError_1781453041(core_Error_Wrap(__self, message));
+    if (__self.made__context && out.made__context) {
+        mem_Free(__sal_bytes(__self.heap__context));
+    }
+    return out;
+}
+23
+core_Error__WrapNextOwn270
+function core_Error__WrapNextOwn(__self, message) {
+    let out = __salc_core_2eError_1781453041(core_Error__WrapOwn(__self, message));
+    if (__self.made__context && __self.context !== "") {
+        mem_Free(__sal_bytes(__self.heap__context));
+    }
+    return out;
+}
+19
+core_Error_WithCode469
 function core_Error_WithCode(__self, code) {
-    let out = { kind: __self.kind, code: __self.code, message: __self.message, context: __self.context, path: __self.path, offset: __self.offset, line: __self.line, column: __self.column, heap__message: __self.heap__message, heap__path: __self.heap__path, heap__context: __self.heap__context, owns__message: __self.owns__message, owns__path: __self.owns__path };
+    let out = { kind: __self.kind, code: __self.code, message: __self.message, context: __self.context, path: __self.path, offset: __self.offset, line: __self.line, column: __self.column, heap__message: __self.heap__message, heap__path: __self.heap__path, heap__context: __self.heap__context, owns__message: __self.owns__message, owns__path: __self.owns__path, made__context: false };
     out.code = code;
     return out;
 }
 19
-core_Error_WithPath447
+core_Error_WithPath469
 function core_Error_WithPath(__self, path) {
-    let out = { kind: __self.kind, code: __self.code, message: __self.message, context: __self.context, path: __self.path, offset: __self.offset, line: __self.line, column: __self.column, heap__message: __self.heap__message, heap__path: __self.heap__path, heap__context: __self.heap__context, owns__message: __self.owns__message, owns__path: __self.owns__path };
+    let out = { kind: __self.kind, code: __self.code, message: __self.message, context: __self.context, path: __self.path, offset: __self.offset, line: __self.line, column: __self.column, heap__message: __self.heap__message, heap__path: __self.heap__path, heap__context: __self.heap__context, owns__message: __self.owns__message, owns__path: __self.owns__path, made__context: false };
     out.path = path;
     return out;
 }
 23
-core_Error_WithPosition517
+core_Error_WithPosition539
 function core_Error_WithPosition(__self, offset, line, column) {
-    let out = { kind: __self.kind, code: __self.code, message: __self.message, context: __self.context, path: __self.path, offset: __self.offset, line: __self.line, column: __self.column, heap__message: __self.heap__message, heap__path: __self.heap__path, heap__context: __self.heap__context, owns__message: __self.owns__message, owns__path: __self.owns__path };
+    let out = { kind: __self.kind, code: __self.code, message: __self.message, context: __self.context, path: __self.path, offset: __self.offset, line: __self.line, column: __self.column, heap__message: __self.heap__message, heap__path: __self.heap__path, heap__context: __self.heap__context, owns__message: __self.owns__message, owns__path: __self.owns__path, made__context: false };
     out.offset = offset;
     out.line = line;
     out.column = column;
     return out;
 }
 17
-core_Error_Locate1017
+core_Error_Locate1039
 function core_Error_Locate(__self, src) {
-    let out = { kind: __self.kind, code: __self.code, message: __self.message, context: __self.context, path: __self.path, offset: __self.offset, line: __self.line, column: __self.column, heap__message: __self.heap__message, heap__path: __self.heap__path, heap__context: __self.heap__context, owns__message: __self.owns__message, owns__path: __self.owns__path };
+    let out = { kind: __self.kind, code: __self.code, message: __self.message, context: __self.context, path: __self.path, offset: __self.offset, line: __self.line, column: __self.column, heap__message: __self.heap__message, heap__path: __self.heap__path, heap__context: __self.heap__context, owns__message: __self.owns__message, owns__path: __self.owns__path, made__context: false };
     if (__self.offset < 0) {
         return out;
     }
@@ -303898,17 +304892,17 @@ function core_Error_Locate(__self, src) {
     return out;
 }
 21
-core_Error_OwnMessage492
+core_Error_OwnMessage514
 function core_Error_OwnMessage(__self) {
-    let out = { kind: __self.kind, code: __self.code, message: __self.message, context: __self.context, path: __self.path, offset: __self.offset, line: __self.line, column: __self.column, heap__message: __self.heap__message, heap__path: __self.heap__path, heap__context: __self.heap__context, owns__message: __self.owns__message, owns__path: __self.owns__path };
+    let out = { kind: __self.kind, code: __self.code, message: __self.message, context: __self.context, path: __self.path, offset: __self.offset, line: __self.line, column: __self.column, heap__message: __self.heap__message, heap__path: __self.heap__path, heap__context: __self.heap__context, owns__message: __self.owns__message, owns__path: __self.owns__path, made__context: false };
     out.heap__message = __self.message;
     out.owns__message = true;
     return out;
 }
 18
-core_Error_OwnPath480
+core_Error_OwnPath502
 function core_Error_OwnPath(__self) {
-    let out = { kind: __self.kind, code: __self.code, message: __self.message, context: __self.context, path: __self.path, offset: __self.offset, line: __self.line, column: __self.column, heap__message: __self.heap__message, heap__path: __self.heap__path, heap__context: __self.heap__context, owns__message: __self.owns__message, owns__path: __self.owns__path };
+    let out = { kind: __self.kind, code: __self.code, message: __self.message, context: __self.context, path: __self.path, offset: __self.offset, line: __self.line, column: __self.column, heap__message: __self.heap__message, heap__path: __self.heap__path, heap__context: __self.heap__context, owns__message: __self.owns__message, owns__path: __self.owns__path, made__context: false };
     out.heap__path = __self.path;
     out.owns__path = true;
     return out;
@@ -304455,14 +305449,14 @@ function core_SliceStrTo(s, hi) {
     return core_SliceStr(s, 0, hi);
 }
 17
-core___Error__New253
+core___Error__New275
 function core___Error__New(kind, message) {
-    return { kind: kind, code: "", message: message, context: "", path: "", offset: (-1), line: 0, column: 0, heap__message: "", heap__path: "", heap__context: "", owns__message: false, owns__path: false };
+    return { kind: kind, code: "", message: message, context: "", path: "", offset: (-1), line: 0, column: 0, heap__message: "", heap__path: "", heap__context: "", owns__message: false, owns__path: false, made__context: false };
 }
 16
-core___Error__At262
+core___Error__At284
 function core___Error__At(kind, message, offset) {
-    return { kind: kind, code: "", message: message, context: "", path: "", offset: offset, line: 0, column: 0, heap__message: "", heap__path: "", heap__context: "", owns__message: false, owns__path: false };
+    return { kind: kind, code: "", message: message, context: "", path: "", offset: offset, line: 0, column: 0, heap__message: "", heap__path: "", heap__context: "", owns__message: false, owns__path: false, made__context: false };
 }
 13
 core__byte_at108
@@ -304640,6 +305634,11 @@ function core_DirentIsLegacy(first) {
         }
     }
     return b[__sal_o32(8 + nl)] === 0;
+}
+30
+__salc_core_2eError_1781453041374
+function __salc_core_2eError_1781453041(o) {
+    return { kind: o.kind, code: o.code, message: o.message, context: o.context, path: o.path, offset: o.offset, line: o.line, column: o.column, heap__message: o.heap__message, heap__path: o.heap__path, heap__context: o.heap__context, owns__message: o.owns__message, owns__path: o.owns__path, made__context: o.made__context };
 }
 27
 std/filepath/filepath.salam0
@@ -338309,7 +339308,7 @@ function conv__trail(bp, i, n) {
     return e;
 }
 14
-conv__conv_err692
+conv__conv_err695
 function conv__conv_err(s, kind, message, offset, code) {
     let bp = conv__bp(s);
     let lim = offset < __sal_len(s) ? offset : __sal_len(s);
@@ -338324,7 +339323,7 @@ function conv__conv_err(s, kind, message, offset, code) {
             column = __sal_o32(column + 1);
         }
     }
-    return core_Error_Wrap(__salc_core_2eError_227834704(core_Error_WithCode(__salc_core_2eError_227834704(core_Error_WithPosition(__salc_core_2eError_227834704(core___Error__At(kind, message, offset)), offset, line, column)), code)), "conv");
+    return core_Error_Wrap(__salc_core_2eError_1781453041(core_Error_WithCode(__salc_core_2eError_1781453041(core_Error_WithPosition(__salc_core_2eError_1781453041(core___Error__At(kind, message, offset)), offset, line, column)), code)), "conv");
 }
 10
 conv__copy52
@@ -338377,9 +339376,9 @@ function conv__char_desc(s, bp, i, n) {
     return `byte 0x${__sal_bsub(hex, ((Math.trunc(c / 16)) | 0), 1)}${__sal_bsub(hex, ((c % 16) | 0), 1)}`;
 }
 14
-conv__bad_char195
+conv__bad_char196
 function conv__bad_char(s, bp, i, n) {
-    return core_Error_OwnMessage(__salc_core_2eError_227834704(conv__conv_err(s, 1, `invalid ${conv__char_desc(s, bp, i, n)}`, i, "conv.invalid_char")));
+    return core_Error_OwnMessage(__salc_core_2eError_1781453041(conv__conv_err(s, 1, `invalid ${conv__char_desc(s, bp, i, n)}`, i, "conv.invalid_char")));
 }
 15
 conv__empty_err102
@@ -338392,7 +339391,7 @@ function conv__quiet_err() {
     return core___Error__New(1, "");
 }
 16
-conv__parse_bool1194
+conv__parse_bool1201
 function conv__parse_bool(s, quiet) {
     let n = __sal_len(s);
     let bp = conv__bp(s);
@@ -338400,8 +339399,8 @@ function conv__parse_bool(s, quiet) {
     let e = conv__trail(bp, i, n);
     let w = __sal_o32(e - i, 1);
     if (w === 0) {
-        let u = __salc_core_2eError_227834704(quiet ? conv__quiet_err() : conv__empty_err(s, i));
-        return ({ tag: 1, value: { error: __salc_core_2eError_227834704(u) } });
+        let u = __salc_core_2eError_1781453041(quiet ? conv__quiet_err() : conv__empty_err(s, i));
+        return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(u) } });
     }
     if (conv__kw(bp, i, w, "true") || conv__kw(bp, i, w, "1") || conv__kw(bp, i, w, "yes") || conv__kw(bp, i, w, "on")) {
         return ({ tag: 0, value: { value: true } });
@@ -338410,22 +339409,22 @@ function conv__parse_bool(s, quiet) {
         return ({ tag: 0, value: { value: false } });
     }
     if (quiet) {
-        let i2 = __salc_core_2eError_227834704(conv__quiet_err());
-        return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i2) } });
+        let i2 = __salc_core_2eError_1781453041(conv__quiet_err());
+        return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i2) } });
     }
-    let i3 = __salc_core_2eError_227834704(core_Error_OwnMessage(__salc_core_2eError_227834704(conv__conv_err(s, 1, `'${__sal_bsub(s, i, w)}' is not a boolean`, i, "conv.not_bool"))));
-    return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i3) } });
+    let i3 = __salc_core_2eError_1781453041(core_Error_OwnMessage(__salc_core_2eError_1781453041(conv__conv_err(s, 1, `'${__sal_bsub(s, i, w)}' is not a boolean`, i, "conv.not_bool"))));
+    return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i3) } });
 }
 15
-conv__parse_int2442
+conv__parse_int2456
 function conv__parse_int(s, max_pos, bits, quiet) {
     let n = __sal_len(s);
     let bp = conv__bp(s);
     let i = conv__lead(bp, n);
     let e = conv__trail(bp, i, n);
     if (i >= e) {
-        let u = __salc_core_2eError_227834704(quiet ? conv__quiet_err() : conv__empty_err(s, i));
-        return ({ tag: 1, value: { error: __salc_core_2eError_227834704(u) } });
+        let u = __salc_core_2eError_1781453041(quiet ? conv__quiet_err() : conv__empty_err(s, i));
+        return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(u) } });
     }
     let start = i;
     let c0 = conv__ub(bp, i);
@@ -338448,16 +339447,16 @@ function conv__parse_int(s, max_pos, bits, quiet) {
             w = 2;
         }
         if (d < 0) {
-            let i2 = __salc_core_2eError_227834704(quiet ? conv__quiet_err() : conv__bad_char(s, bp, i, n));
-            return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i2) } });
+            let i2 = __salc_core_2eError_1781453041(quiet ? conv__quiet_err() : conv__bad_char(s, bp, i, n));
+            return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i2) } });
         }
         if ((v < BigInt.asIntN(64, __sal_o64(lim + BigInt(d)) / 10n))) {
             if (quiet) {
-                let i3 = __salc_core_2eError_227834704(conv__quiet_err());
-                return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i3) } });
+                let i3 = __salc_core_2eError_1781453041(conv__quiet_err());
+                return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i3) } });
             }
-            let i4 = __salc_core_2eError_227834704(core_Error_OwnMessage(__salc_core_2eError_227834704(conv__conv_err(s, 5, `number does not fit in ${bits}`, start, "conv.overflow"))));
-            return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i4) } });
+            let i4 = __salc_core_2eError_1781453041(core_Error_OwnMessage(__salc_core_2eError_1781453041(conv__conv_err(s, 5, `number does not fit in ${bits}`, start, "conv.overflow"))));
+            return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i4) } });
         }
         v = __sal_o64(__sal_o64(v * 10n, 2) - BigInt(d), 1);
         any = true;
@@ -338465,11 +339464,11 @@ function conv__parse_int(s, max_pos, bits, quiet) {
     }
     if (!any) {
         if (quiet) {
-            let i5 = __salc_core_2eError_227834704(conv__quiet_err());
-            return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i5) } });
+            let i5 = __salc_core_2eError_1781453041(conv__quiet_err());
+            return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i5) } });
         }
-        let i6 = __salc_core_2eError_227834704(core_Error_OwnMessage(__salc_core_2eError_227834704(conv__conv_err(s, 1, `no digits after '${__sal_bsub(s, start, 1)}'`, i, "conv.no_digits"))));
-        return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i6) } });
+        let i6 = __salc_core_2eError_1781453041(core_Error_OwnMessage(__salc_core_2eError_1781453041(conv__conv_err(s, 1, `no digits after '${__sal_bsub(s, start, 1)}'`, i, "conv.no_digits"))));
+        return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i6) } });
     }
     if (neg) {
         return ({ tag: 0, value: { value: v } });
@@ -338492,15 +339491,15 @@ function conv__hex_digit(c) {
     }
 }
 15
-conv__parse_hex1943
+conv__parse_hex1955
 function conv__parse_hex(s, quiet) {
     let n = __sal_len(s);
     let bp = conv__bp(s);
     let i = conv__lead(bp, n);
     let e = conv__trail(bp, i, n);
     if (i >= e) {
-        let u = __salc_core_2eError_227834704(quiet ? conv__quiet_err() : conv__empty_err(s, i));
-        return ({ tag: 1, value: { error: __salc_core_2eError_227834704(u) } });
+        let u = __salc_core_2eError_1781453041(quiet ? conv__quiet_err() : conv__empty_err(s, i));
+        return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(u) } });
     }
     let start = i;
     if (__sal_o32(i + 1) < e && conv__ub(bp, i) === 48 && conv__ub(bp, __sal_o32(i + 1)) === 120) {
@@ -338511,16 +339510,16 @@ function conv__parse_hex(s, quiet) {
     while (i < e) {
         let d = conv__hex_digit(conv__ub(bp, i));
         if (d < 0) {
-            let i2 = __salc_core_2eError_227834704(quiet ? conv__quiet_err() : conv__bad_char(s, bp, i, n));
-            return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i2) } });
+            let i2 = __salc_core_2eError_1781453041(quiet ? conv__quiet_err() : conv__bad_char(s, bp, i, n));
+            return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i2) } });
         }
         if ((v > 1152921504606846975n)) {
             if (quiet) {
-                let i3 = __salc_core_2eError_227834704(conv__quiet_err());
-                return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i3) } });
+                let i3 = __salc_core_2eError_1781453041(conv__quiet_err());
+                return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i3) } });
             }
-            let i4 = __salc_core_2eError_227834704(conv__conv_err(s, 5, "number does not fit in 64 bits", start, "conv.overflow"));
-            return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i4) } });
+            let i4 = __salc_core_2eError_1781453041(conv__conv_err(s, 5, "number does not fit in 64 bits", start, "conv.overflow"));
+            return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i4) } });
         }
         v = BigInt.asUintN(64, BigInt.asUintN(64, v * 16n) + BigInt.asUintN(64, BigInt(d)));
         any = true;
@@ -338528,11 +339527,11 @@ function conv__parse_hex(s, quiet) {
     }
     if (!any) {
         if (quiet) {
-            let i5 = __salc_core_2eError_227834704(conv__quiet_err());
-            return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i5) } });
+            let i5 = __salc_core_2eError_1781453041(conv__quiet_err());
+            return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i5) } });
         }
-        let i6 = __salc_core_2eError_227834704(conv__conv_err(s, 1, "no digits after '0x'", i, "conv.no_digits"));
-        return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i6) } });
+        let i6 = __salc_core_2eError_1781453041(conv__conv_err(s, 1, "no digits after '0x'", i, "conv.no_digits"));
+        return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i6) } });
     }
     return ({ tag: 0, value: { value: BigInt.asIntN(64, v) } });
 }
@@ -338549,15 +339548,15 @@ function conv__float_digit(bp, i, n) {
     return 0;
 }
 17
-conv__float_check3926
+conv__float_check3943
 function conv__float_check(s, quiet) {
     let n = __sal_len(s);
     let bp = conv__bp(s);
     let i = conv__lead(bp, n);
     let e = conv__trail(bp, i, n);
     if (i >= e) {
-        let u = __salc_core_2eError_227834704(quiet ? conv__quiet_err() : conv__empty_err(s, i));
-        return ({ tag: 1, value: { error: __salc_core_2eError_227834704(u) } });
+        let u = __salc_core_2eError_1781453041(quiet ? conv__quiet_err() : conv__empty_err(s, i));
+        return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(u) } });
     }
     let start = i;
     let c0 = conv__ub(bp, i);
@@ -338597,15 +339596,15 @@ function conv__float_check(s, quiet) {
     }
     if (!digits) {
         if (i < e) {
-            let i2 = __salc_core_2eError_227834704(quiet ? conv__quiet_err() : conv__bad_char(s, bp, i, n));
-            return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i2) } });
+            let i2 = __salc_core_2eError_1781453041(quiet ? conv__quiet_err() : conv__bad_char(s, bp, i, n));
+            return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i2) } });
         }
         if (quiet) {
-            let i3 = __salc_core_2eError_227834704(conv__quiet_err());
-            return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i3) } });
+            let i3 = __salc_core_2eError_1781453041(conv__quiet_err());
+            return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i3) } });
         }
-        let i4 = __salc_core_2eError_227834704(core_Error_OwnMessage(__salc_core_2eError_227834704(conv__conv_err(s, 1, `no digits after '${__sal_bsub(s, start, __sal_o32(i - start, 1))}'`, i, "conv.no_digits"))));
-        return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i4) } });
+        let i4 = __salc_core_2eError_1781453041(core_Error_OwnMessage(__salc_core_2eError_1781453041(conv__conv_err(s, 1, `no digits after '${__sal_bsub(s, start, __sal_o32(i - start, 1))}'`, i, "conv.no_digits"))));
+        return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i4) } });
     }
     if (i < e && (conv__ub(bp, i) === 101 || conv__ub(bp, i) === 69)) {
         i = __sal_o32(i + 1);
@@ -338626,33 +339625,33 @@ function conv__float_check(s, quiet) {
         }
         if (!ed) {
             if (i < e) {
-                let i5 = __salc_core_2eError_227834704(quiet ? conv__quiet_err() : conv__bad_char(s, bp, i, n));
-                return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i5) } });
+                let i5 = __salc_core_2eError_1781453041(quiet ? conv__quiet_err() : conv__bad_char(s, bp, i, n));
+                return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i5) } });
             }
             if (quiet) {
-                let i6 = __salc_core_2eError_227834704(conv__quiet_err());
-                return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i6) } });
+                let i6 = __salc_core_2eError_1781453041(conv__quiet_err());
+                return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i6) } });
             }
-            let i7 = __salc_core_2eError_227834704(conv__conv_err(s, 1, "no digits in the exponent", i, "conv.no_digits"));
-            return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i7) } });
+            let i7 = __salc_core_2eError_1781453041(conv__conv_err(s, 1, "no digits in the exponent", i, "conv.no_digits"));
+            return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i7) } });
         }
     }
     if (i < e) {
-        let i8 = __salc_core_2eError_227834704(quiet ? conv__quiet_err() : conv__bad_char(s, bp, i, n));
-        return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i8) } });
+        let i8 = __salc_core_2eError_1781453041(quiet ? conv__quiet_err() : conv__bad_char(s, bp, i, n));
+        return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i8) } });
     }
     return ({ tag: 0, value: { value: start } });
 }
 17
-conv__parse_float1281
+conv__parse_float1288
 function conv__parse_float(s, quiet) {
     let u = conv__float_check(s, quiet);
     {
         const __msubj1 = u;
         if ((__msubj1.tag === 1)) {
-            let i = __salc_____Throws____Err__i32_261807547(__msubj1.value);
-            let i2 = __salc_core_2eError_227834704(i.error);
-            return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i2) } });
+            let i = __salc_____Throws____Err__i32_1913291378(__msubj1.value);
+            let i2 = __salc_core_2eError_1781453041(i.error);
+            return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i2) } });
         } else if (true) {
             void (0);
         }
@@ -338668,11 +339667,11 @@ if ((__msubj2.tag === 0)) {
     let v = __sal_strtod(String(s).replace(/[\u06F0-\u06F9\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) & 15)).replace(/\u066B/g, "."), false);
     if (start >= 0 && v !== 0 && v / 2 === v) {
         if (quiet) {
-            let i5 = __salc_core_2eError_227834704(conv__quiet_err());
-            return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i5) } });
+            let i5 = __salc_core_2eError_1781453041(conv__quiet_err());
+            return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i5) } });
         }
-        let i6 = __salc_core_2eError_227834704(conv__conv_err(s, 5, "number does not fit in a 64-bit float", start, "conv.overflow"));
-        return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i6) } });
+        let i6 = __salc_core_2eError_1781453041(conv__conv_err(s, 5, "number does not fit in a 64-bit float", start, "conv.overflow"));
+        return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i6) } });
     }
     return ({ tag: 0, value: { value: v } });
 }
@@ -338861,15 +339860,15 @@ function conv_FormatBool(b) {
     return "false";
 }
 14
-conv_ParseBool648
+conv_ParseBool651
 function conv_ParseBool(s) {
     let u = conv__parse_bool(s, false);
     {
         const __msubj3 = u;
         if ((__msubj3.tag === 1)) {
-            let i = __salc_____Throws____Err__bool_261807547(__msubj3.value);
-            let i2 = __salc_core_2eError_227834704(i.error);
-            return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i2) } });
+            let i = __salc_____Throws____Err__bool_1913291378(__msubj3.value);
+            let i2 = __salc_core_2eError_1781453041(i.error);
+            return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i2) } });
         } else if (true) {
             void (0);
         }
@@ -338884,7 +339883,7 @@ if ((__msubj4.tag === 0)) {
 })() } });
 }
 16
-conv_ParseBoolOr742
+conv_ParseBoolOr744
 function conv_ParseBoolOr(s, fallback) {
     let u = false;
     for (let i = 0; i < 1; i++) {
@@ -338892,8 +339891,8 @@ function conv_ParseBoolOr(s, fallback) {
         {
             const __msubj5 = i2;
             if ((__msubj5.tag === 1)) {
-                let i3 = __salc_____Throws____Err__bool_261807547(__msubj5.value);
-                let i4 = __salc_core_2eError_227834704(i3.error);
+                let i3 = __salc_____Throws____Err__bool_1913291378(__msubj5.value);
+                let i4 = __salc_core_2eError_1781453041(i3.error);
                 u = true;
             } else if (true) {
                 void (0);
@@ -338914,15 +339913,15 @@ if ((__msubj6.tag === 0)) {
     return fallback;
 }
 13
-conv_ParseInt677
+conv_ParseInt680
 function conv_ParseInt(s) {
     let u = conv__parse_int(s, 9223372036854775807n, "64 bits", false);
     {
         const __msubj7 = u;
         if ((__msubj7.tag === 1)) {
-            let i = __salc_____Throws____Err__i64_261807547(__msubj7.value);
-            let i2 = __salc_core_2eError_227834704(i.error);
-            return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i2) } });
+            let i = __salc_____Throws____Err__i64_1913291378(__msubj7.value);
+            let i2 = __salc_core_2eError_1781453041(i.error);
+            return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i2) } });
         } else if (true) {
             void (0);
         }
@@ -338937,7 +339936,7 @@ if ((__msubj8.tag === 0)) {
 })() } });
 }
 15
-conv_ParseIntOr774
+conv_ParseIntOr776
 function conv_ParseIntOr(s, fallback) {
     let u = false;
     for (let i = 0; i < 1; i++) {
@@ -338945,8 +339944,8 @@ function conv_ParseIntOr(s, fallback) {
         {
             const __msubj9 = i2;
             if ((__msubj9.tag === 1)) {
-                let i3 = __salc_____Throws____Err__i64_261807547(__msubj9.value);
-                let i4 = __salc_core_2eError_227834704(i3.error);
+                let i3 = __salc_____Throws____Err__i64_1913291378(__msubj9.value);
+                let i4 = __salc_core_2eError_1781453041(i3.error);
                 u = true;
             } else if (true) {
                 void (0);
@@ -338967,15 +339966,15 @@ if ((__msubj10.tag === 0)) {
     return fallback;
 }
 9
-conv_Atoi697
+conv_Atoi700
 function conv_Atoi(s) {
     let u = conv__parse_int(s, 2147483647n, "32 bits", false);
     {
         const __msubj11 = u;
         if ((__msubj11.tag === 1)) {
-            let i = __salc_____Throws____Err__i64_261807547(__msubj11.value);
-            let i2 = __salc_core_2eError_227834704(i.error);
-            return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i2) } });
+            let i = __salc_____Throws____Err__i64_1913291378(__msubj11.value);
+            let i2 = __salc_core_2eError_1781453041(i.error);
+            return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i2) } });
         } else if (true) {
             void (0);
         }
@@ -338990,7 +339989,7 @@ if ((__msubj12.tag === 0)) {
 })())) } });
 }
 11
-conv_AtoiOr791
+conv_AtoiOr793
 function conv_AtoiOr(s, fallback) {
     let u = false;
     for (let i = 0; i < 1; i++) {
@@ -338998,8 +339997,8 @@ function conv_AtoiOr(s, fallback) {
         {
             const __msubj13 = i2;
             if ((__msubj13.tag === 1)) {
-                let i3 = __salc_____Throws____Err__i64_261807547(__msubj13.value);
-                let i4 = __salc_core_2eError_227834704(i3.error);
+                let i3 = __salc_____Throws____Err__i64_1913291378(__msubj13.value);
+                let i4 = __salc_core_2eError_1781453041(i3.error);
                 u = true;
             } else if (true) {
                 void (0);
@@ -339020,15 +340019,15 @@ if ((__msubj14.tag === 0)) {
     return fallback;
 }
 15
-conv_ParseFloat654
+conv_ParseFloat657
 function conv_ParseFloat(s) {
     let u = conv__parse_float(s, false);
     {
         const __msubj15 = u;
         if ((__msubj15.tag === 1)) {
-            let i = __salc_____Throws____Err__f64_261807547(__msubj15.value);
-            let i2 = __salc_core_2eError_227834704(i.error);
-            return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i2) } });
+            let i = __salc_____Throws____Err__f64_1913291378(__msubj15.value);
+            let i2 = __salc_core_2eError_1781453041(i.error);
+            return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i2) } });
         } else if (true) {
             void (0);
         }
@@ -339043,7 +340042,7 @@ if ((__msubj16.tag === 0)) {
 })() } });
 }
 17
-conv_ParseFloatOr748
+conv_ParseFloatOr750
 function conv_ParseFloatOr(s, fallback) {
     let u = false;
     for (let i = 0; i < 1; i++) {
@@ -339051,8 +340050,8 @@ function conv_ParseFloatOr(s, fallback) {
         {
             const __msubj17 = i2;
             if ((__msubj17.tag === 1)) {
-                let i3 = __salc_____Throws____Err__f64_261807547(__msubj17.value);
-                let i4 = __salc_core_2eError_227834704(i3.error);
+                let i3 = __salc_____Throws____Err__f64_1913291378(__msubj17.value);
+                let i4 = __salc_core_2eError_1781453041(i3.error);
                 u = true;
             } else if (true) {
                 void (0);
@@ -339176,15 +340175,15 @@ function conv_FormatHex(x) {
     return buf;
 }
 13
-conv_ParseHex650
+conv_ParseHex653
 function conv_ParseHex(s) {
     let u = conv__parse_hex(s, false);
     {
         const __msubj19 = u;
         if ((__msubj19.tag === 1)) {
-            let i = __salc_____Throws____Err__i64_261807547(__msubj19.value);
-            let i2 = __salc_core_2eError_227834704(i.error);
-            return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i2) } });
+            let i = __salc_____Throws____Err__i64_1913291378(__msubj19.value);
+            let i2 = __salc_core_2eError_1781453041(i.error);
+            return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i2) } });
         } else if (true) {
             void (0);
         }
@@ -339199,7 +340198,7 @@ if ((__msubj20.tag === 0)) {
 })() } });
 }
 15
-conv_ParseHexOr744
+conv_ParseHexOr746
 function conv_ParseHexOr(s, fallback) {
     let u = false;
     for (let i = 0; i < 1; i++) {
@@ -339207,8 +340206,8 @@ function conv_ParseHexOr(s, fallback) {
         {
             const __msubj21 = i2;
             if ((__msubj21.tag === 1)) {
-                let i3 = __salc_____Throws____Err__i64_261807547(__msubj21.value);
-                let i4 = __salc_core_2eError_227834704(i3.error);
+                let i3 = __salc_____Throws____Err__i64_1913291378(__msubj21.value);
+                let i4 = __salc_core_2eError_1781453041(i3.error);
                 u = true;
             } else if (true) {
                 void (0);
@@ -339268,45 +340267,45 @@ __salz_____Throws____Err__f6483
 function __salz_____Throws____Err__f64() {
     return { error: __salz_Error() };
 }
-29
-__salc_core_2eError_227834704341
-function __salc_core_2eError_227834704(o) {
-    return { kind: o.kind, code: o.code, message: o.message, context: o.context, path: o.path, offset: o.offset, line: o.line, column: o.column, heap__message: o.heap__message, heap__path: o.heap__path, heap__context: o.heap__context, owns__message: o.owns__message, owns__path: o.owns__path };
+30
+__salc_core_2eError_1781453041374
+function __salc_core_2eError_1781453041(o) {
+    return { kind: o.kind, code: o.code, message: o.message, context: o.context, path: o.path, offset: o.offset, line: o.line, column: o.column, heap__message: o.heap__message, heap__path: o.heap__path, heap__context: o.heap__context, owns__message: o.owns__message, owns__path: o.owns__path, made__context: o.made__context };
 }
-39
-__salc_____Throws____Err__i32_261807547118
-function __salc_____Throws____Err__i32_261807547(o) {
-    return { error: __salc_core_2eError_227834704(o.error) };
+40
+__salc_____Throws____Err__i32_1913291378120
+function __salc_____Throws____Err__i32_1913291378(o) {
+    return { error: __salc_core_2eError_1781453041(o.error) };
 }
 39
 __salc_____Throws____Ok__i32_122453248387
 function __salc_____Throws____Ok__i32_1224532483(o) {
     return { value: o.value };
 }
-40
-__salc_____Throws____Err__bool_261807547119
-function __salc_____Throws____Err__bool_261807547(o) {
-    return { error: __salc_core_2eError_227834704(o.error) };
+41
+__salc_____Throws____Err__bool_1913291378121
+function __salc_____Throws____Err__bool_1913291378(o) {
+    return { error: __salc_core_2eError_1781453041(o.error) };
 }
 40
 __salc_____Throws____Ok__bool_122453248388
 function __salc_____Throws____Ok__bool_1224532483(o) {
     return { value: o.value };
 }
-39
-__salc_____Throws____Err__i64_261807547118
-function __salc_____Throws____Err__i64_261807547(o) {
-    return { error: __salc_core_2eError_227834704(o.error) };
+40
+__salc_____Throws____Err__i64_1913291378120
+function __salc_____Throws____Err__i64_1913291378(o) {
+    return { error: __salc_core_2eError_1781453041(o.error) };
 }
 39
 __salc_____Throws____Ok__i64_122453248387
 function __salc_____Throws____Ok__i64_1224532483(o) {
     return { value: o.value };
 }
-39
-__salc_____Throws____Err__f64_261807547118
-function __salc_____Throws____Err__f64_261807547(o) {
-    return { error: __salc_core_2eError_227834704(o.error) };
+40
+__salc_____Throws____Err__f64_1913291378120
+function __salc_____Throws____Err__f64_1913291378(o) {
+    return { error: __salc_core_2eError_1781453041(o.error) };
 }
 39
 __salc_____Throws____Ok__f64_122453248387
@@ -340312,12 +341311,12 @@ function encoding__byte_desc(code) {
     return __retv1;
 }
 17
-encoding__enc_err234
+encoding__enc_err236
 function encoding__enc_err(text, kind, message, offset, context) {
-    return core_Error_Wrap(__salc_core_2eError_227834704(core_Error_Locate(__salc_core_2eError_227834704(core___Error__At(kind, message, offset)), text)), context);
+    return core_Error_Wrap(__salc_core_2eError_1781453041(core_Error_Locate(__salc_core_2eError_1781453041(core___Error__At(kind, message, offset)), text)), context);
 }
 25
-encoding__b64_decode_into3360
+encoding__b64_decode_into3373
 function encoding__b64_decode_into(s, sb, op, cap) {
     let n = __sal_len(s);
     let bp = encoding__bp(s);
@@ -340348,12 +341347,12 @@ function encoding__b64_decode_into(s, sb, op, cap) {
         }
         let v = encoding__b64val(code);
         if (v < 0) {
-            let k = __salc_core_2eError_227834704(core_Error_OwnMessage(__salc_core_2eError_227834704(encoding__enc_err(s, 1, `invalid ${encoding__byte_desc(code)}`, i, "base64"))));
-            return ({ tag: 1, value: { error: __salc_core_2eError_227834704(k) } });
+            let k = __salc_core_2eError_1781453041(core_Error_OwnMessage(__salc_core_2eError_1781453041(encoding__enc_err(s, 1, `invalid ${encoding__byte_desc(code)}`, i, "base64"))));
+            return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(k) } });
         }
         if (pad > 0) {
-            let t = __salc_core_2eError_227834704(encoding__enc_err(s, 1, "data after '=' padding", i, "base64"));
-            return ({ tag: 1, value: { error: __salc_core_2eError_227834704(t) } });
+            let t = __salc_core_2eError_1781453041(encoding__enc_err(s, 1, "data after '=' padding", i, "base64"));
+            return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(t) } });
         }
         digits = __sal_o32(digits + 1);
         acc = ((((acc << 6) | 0) | v) | 0);
@@ -340373,8 +341372,8 @@ function encoding__b64_decode_into(s, sb, op, cap) {
     }
     let r = ((digits % 4) | 0);
     if (r === 1) {
-        let u = __salc_core_2eError_227834704(encoding__enc_err(s, 2, "input ends one character into a group of four", n, "base64"));
-        return ({ tag: 1, value: { error: __salc_core_2eError_227834704(u) } });
+        let u = __salc_core_2eError_1781453041(encoding__enc_err(s, 2, "input ends one character into a group of four", n, "base64"));
+        return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(u) } });
     }
     if (pad > 0) {
         let need = 0;
@@ -340385,12 +341384,12 @@ function encoding__b64_decode_into(s, sb, op, cap) {
             need = 1;
         }
         if (need === 0) {
-            let i2 = __salc_core_2eError_227834704(encoding__enc_err(s, 1, "unexpected '=' padding", pad_at, "base64"));
-            return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i2) } });
+            let i2 = __salc_core_2eError_1781453041(encoding__enc_err(s, 1, "unexpected '=' padding", pad_at, "base64"));
+            return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i2) } });
         }
         if (pad < need) {
-            let i3 = __salc_core_2eError_227834704(encoding__enc_err(s, 2, "missing '=' padding", n, "base64"));
-            return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i3) } });
+            let i3 = __salc_core_2eError_1781453041(encoding__enc_err(s, 2, "missing '=' padding", n, "base64"));
+            return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i3) } });
         }
         if (pad > need) {
             let at = extra_pad_at;
@@ -340401,8 +341400,8 @@ function encoding__b64_decode_into(s, sb, op, cap) {
                 }
                 at = j;
             }
-            let i4 = __salc_core_2eError_227834704(encoding__enc_err(s, 1, "too much '=' padding", at, "base64"));
-            return ({ tag: 1, value: { error: __salc_core_2eError_227834704(i4) } });
+            let i4 = __salc_core_2eError_1781453041(encoding__enc_err(s, 1, "too much '=' padding", at, "base64"));
+            return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i4) } });
         }
     }
     return ({ tag: 0, value: { value: written } });
@@ -340455,16 +341454,16 @@ function encoding_Base64EncodeBytes(data, n) {
     return encoding__b64_encode_bytes(data, n);
 }
 21
-encoding_Base64Decode728
+encoding_Base64Decode731
 function encoding_Base64Decode(s) {
     let sb = ({ s: "" });
     let k = (() => { const __ref = [sb]; const __r = encoding__b64_decode_into(s, __ref, null, (-1)); sb = __ref[0]; return __r; })();
     {
         const __msubj3 = k;
         if ((__msubj3.tag === 1)) {
-            let t = __salc_____Throws____Err__i32_261807547(__msubj3.value);
-            let u = __salc_core_2eError_227834704(t.error);
-            const __retv4 = ({ tag: 1, value: { error: __salc_core_2eError_227834704(u) } });
+            let t = __salc_____Throws____Err__i32_1913291378(__msubj3.value);
+            let u = __salc_core_2eError_1781453041(t.error);
+            const __retv4 = ({ tag: 1, value: { error: __salc_core_2eError_1781453041(u) } });
             undefined;
             return __retv4;
         } else if (true) {
@@ -340500,7 +341499,7 @@ function encoding_HexVal(c) {
     return encoding__hexval(c.charCodeAt(0));
 }
 18
-encoding_HexDecode1571
+encoding_HexDecode1579
 function encoding_HexDecode(s) {
     let n = __sal_len(s);
     let bp = encoding__bp(s);
@@ -340509,21 +341508,21 @@ function encoding_HexDecode(s) {
     while (i < n) {
         let hi = encoding__hexval(encoding__ub(bp, i));
         if (hi < 0) {
-            let k = __salc_core_2eError_227834704(core_Error_OwnMessage(__salc_core_2eError_227834704(encoding__enc_err(s, 1, `invalid ${encoding__byte_desc(encoding__ub(bp, i))}`, i, "hex"))));
-            const __retv7 = ({ tag: 1, value: { error: __salc_core_2eError_227834704(k) } });
+            let k = __salc_core_2eError_1781453041(core_Error_OwnMessage(__salc_core_2eError_1781453041(encoding__enc_err(s, 1, `invalid ${encoding__byte_desc(encoding__ub(bp, i))}`, i, "hex"))));
+            const __retv7 = ({ tag: 1, value: { error: __salc_core_2eError_1781453041(k) } });
             undefined;
             return __retv7;
         }
         if (__sal_o32(i + 1) >= n) {
-            let t = __salc_core_2eError_227834704(encoding__enc_err(s, 2, "odd number of hex digits", n, "hex"));
-            const __retv8 = ({ tag: 1, value: { error: __salc_core_2eError_227834704(t) } });
+            let t = __salc_core_2eError_1781453041(encoding__enc_err(s, 2, "odd number of hex digits", n, "hex"));
+            const __retv8 = ({ tag: 1, value: { error: __salc_core_2eError_1781453041(t) } });
             undefined;
             return __retv8;
         }
         let lo = encoding__hexval(encoding__ub(bp, __sal_o32(i + 1)));
         if (lo < 0) {
-            let u = __salc_core_2eError_227834704(core_Error_OwnMessage(__salc_core_2eError_227834704(encoding__enc_err(s, 1, `invalid ${encoding__byte_desc(encoding__ub(bp, __sal_o32(i + 1)))}`, __sal_o32(i + 1), "hex"))));
-            const __retv9 = ({ tag: 1, value: { error: __salc_core_2eError_227834704(u) } });
+            let u = __salc_core_2eError_1781453041(core_Error_OwnMessage(__salc_core_2eError_1781453041(encoding__enc_err(s, 1, `invalid ${encoding__byte_desc(encoding__ub(bp, __sal_o32(i + 1)))}`, __sal_o32(i + 1), "hex"))));
+            const __retv9 = ({ tag: 1, value: { error: __salc_core_2eError_1781453041(u) } });
             undefined;
             return __retv9;
         }
@@ -340559,7 +341558,7 @@ function encoding_URLEncode(s) {
     return __retv11;
 }
 18
-encoding_URLDecode1853
+encoding_URLDecode1859
 function encoding_URLDecode(s) {
     let n = __sal_len(s);
     let bp = encoding__bp(s);
@@ -340569,20 +341568,20 @@ function encoding_URLDecode(s) {
         let code = encoding__ub(bp, i);
         if (code === 37) {
             if (__sal_o32(i + 1) < n && encoding__hexval(encoding__ub(bp, __sal_o32(i + 1))) < 0) {
-                let k = __salc_core_2eError_227834704(encoding__enc_err(s, 1, "malformed percent escape", i, "url"));
-                const __retv12 = ({ tag: 1, value: { error: __salc_core_2eError_227834704(k) } });
+                let k = __salc_core_2eError_1781453041(encoding__enc_err(s, 1, "malformed percent escape", i, "url"));
+                const __retv12 = ({ tag: 1, value: { error: __salc_core_2eError_1781453041(k) } });
                 undefined;
                 return __retv12;
             }
             if (__sal_o32(i + 2) < n && encoding__hexval(encoding__ub(bp, __sal_o32(i + 2))) < 0) {
-                let t = __salc_core_2eError_227834704(encoding__enc_err(s, 1, "malformed percent escape", i, "url"));
-                const __retv13 = ({ tag: 1, value: { error: __salc_core_2eError_227834704(t) } });
+                let t = __salc_core_2eError_1781453041(encoding__enc_err(s, 1, "malformed percent escape", i, "url"));
+                const __retv13 = ({ tag: 1, value: { error: __salc_core_2eError_1781453041(t) } });
                 undefined;
                 return __retv13;
             }
             if (__sal_o32(i + 2) >= n) {
-                let u = __salc_core_2eError_227834704(encoding__enc_err(s, 2, "incomplete percent escape", i, "url"));
-                const __retv14 = ({ tag: 1, value: { error: __salc_core_2eError_227834704(u) } });
+                let u = __salc_core_2eError_1781453041(encoding__enc_err(s, 2, "incomplete percent escape", i, "url"));
+                const __retv14 = ({ tag: 1, value: { error: __salc_core_2eError_1781453041(u) } });
                 undefined;
                 return __retv14;
             }
@@ -340603,7 +341602,7 @@ function encoding_URLDecode(s) {
     return __retv15;
 }
 26
-encoding_Base64DecodeBytes1424
+encoding_Base64DecodeBytes1431
 function encoding_Base64DecodeBytes(s, out, cap) {
     let sb = ({ s: "" });
     let room = cap;
@@ -340614,9 +341613,9 @@ function encoding_Base64DecodeBytes(s, out, cap) {
     {
         const __msubj16 = k;
         if ((__msubj16.tag === 1)) {
-            let t = __salc_____Throws____Err__i32_261807547(__msubj16.value);
-            let u = __salc_core_2eError_227834704(t.error);
-            const __retv17 = ({ tag: 1, value: { error: __salc_core_2eError_227834704(u) } });
+            let t = __salc_____Throws____Err__i32_1913291378(__msubj16.value);
+            let u = __salc_core_2eError_1781453041(t.error);
+            const __retv17 = ({ tag: 1, value: { error: __salc_core_2eError_1781453041(u) } });
             undefined;
             return __retv17;
         } else if (true) {
@@ -340632,8 +341631,8 @@ if ((__msubj18.tag === 0)) {
 }
 })();
     if (written > room) {
-        let i3 = __salc_core_2eError_227834704(core_Error_OwnMessage(__salc_core_2eError_227834704(core_Error_Wrap(__salc_core_2eError_227834704(core___Error__New(5, `decoded data needs ${written} bytes but the buffer holds ${room}`)), "base64"))));
-        const __retv19 = ({ tag: 1, value: { error: __salc_core_2eError_227834704(i3) } });
+        let i3 = __salc_core_2eError_1781453041(core_Error_OwnMessage(__salc_core_2eError_1781453041(core_Error_Wrap(__salc_core_2eError_1781453041(core___Error__New(5, `decoded data needs ${written} bytes but the buffer holds ${room}`)), "base64"))));
+        const __retv19 = ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i3) } });
         undefined;
         return __retv19;
     }
@@ -340661,15 +341660,15 @@ __salz_____Throws____Err__str83
 function __salz_____Throws____Err__str() {
     return { error: __salz_Error() };
 }
-29
-__salc_core_2eError_227834704341
-function __salc_core_2eError_227834704(o) {
-    return { kind: o.kind, code: o.code, message: o.message, context: o.context, path: o.path, offset: o.offset, line: o.line, column: o.column, heap__message: o.heap__message, heap__path: o.heap__path, heap__context: o.heap__context, owns__message: o.owns__message, owns__path: o.owns__path };
+30
+__salc_core_2eError_1781453041374
+function __salc_core_2eError_1781453041(o) {
+    return { kind: o.kind, code: o.code, message: o.message, context: o.context, path: o.path, offset: o.offset, line: o.line, column: o.column, heap__message: o.heap__message, heap__path: o.heap__path, heap__context: o.heap__context, owns__message: o.owns__message, owns__path: o.owns__path, made__context: o.made__context };
 }
-39
-__salc_____Throws____Err__i32_261807547118
-function __salc_____Throws____Err__i32_261807547(o) {
-    return { error: __salc_core_2eError_227834704(o.error) };
+40
+__salc_____Throws____Err__i32_1913291378120
+function __salc_____Throws____Err__i32_1913291378(o) {
+    return { error: __salc_core_2eError_1781453041(o.error) };
 }
 39
 __salc_____Throws____Ok__i32_122453248387

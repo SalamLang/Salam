@@ -60,10 +60,14 @@ addresses, large immediates and memory operands. The allocator's sixteen
 integer IDs map onto `x0`-`x7` (arguments), `x8` (the indirect-result
 register, which carries a struct return), `x9`/`x10` (its spill scratch) and
 `x19`-`x22` (callee-saved); its float IDs map onto `v0`-`v7` and `v16`-`v23`,
-all caller-saved, so `d8`-`d15` are never touched. Six more float registers,
+all caller-saved. Six more float registers,
 `v26`-`v31`, exist only for AArch64 (the allocator's numbers 32 to 37,
-`SALAM_NG_OFF=hivec` leaves them out): twenty in all, which keeps a
-four-by-four unrolled matrix kernel almost entirely in registers. A float
+`SALAM_NG_OFF=hivec` leaves them out), and `v8`-`v15` (numbers 38 to 45) are
+taken when those twenty are not enough. A call keeps only the low half of
+`v8`-`v15`, so the allocator treats them as clobbered by calls too, and a
+function that uses one saves and restores its `d` register next to the integer
+registers (`SALAM_NG_OFF=a64vsave` leaves them out). Twenty-eight registers
+hold a four-by-four unrolled matrix kernel without spills. A float
 constant that a loop without calls reads from read-only data is loaded once in
 front of the loop into a register the loop leaves free (at most six;
 `SALAM_NG_OFF=a64kf`). Every

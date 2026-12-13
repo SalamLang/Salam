@@ -193,6 +193,102 @@ func to_block(g &: Ng, b: int, pos &: Vector<int>, later &: Vector<int>, ix &: T
     ret changed
 end
 
+func defer_def_one(g &: Ng, b: int, p: int, v: int): bool:
+    if v < 0 or g.v_kind[v] != VK_INS or not is_flt(g, g.v_ty[v]):
+        ret false
+    end
+    d := g.v_def[v]
+    op := d < 0 ? -1 : g.i_op[d]
+    if d < 0 or g.i_blk[d] != b or
+        (op != OP_FADD and op != OP_FSUB and op != OP_FMUL and op != OP_FDIV):
+        ret false
+    end
+    mut at := -1
+    mut late := false
+    mut j := g.i_next[d]
+    until j >= 0:
+        at = j
+        if g.i_op[j] == OP_CALL or g.i_op[j] == OP_PHI or to_reads(g, j, v) or j == g.b_last[b]:
+            break
+        end
+        if to_reads(g, j, p):
+            late = true
+        end
+        j = g.i_next[j]
+    end
+    if not late or at < 0:
+        ret false
+    end
+    ins_unlink(g, d)
+    g.i_op[d] = op
+    ins_before(g, at, d)
+    ret true
+end
+
+func defer_latch_defs(g &: Ng): bool:
+    if g.arch != NG_ARCH_A64 or not a64_on(g, A64_OFF_DEFER):
+        ret false
+    end
+    mut changed := false
+    mut seen := Vector {} as Vector<bool>
+    repeat g.b_first.Len():
+        seen.Push(false)
+    end
+    each b in g.b_rpo:
+        seen[b] = true
+        t := g.b_last[b]
+        if t < 0 or g.i_op[t] != OP_BR:
+            continue
+        end
+        h := g.i_b[t]
+        if h < 0 or not seen[h]:
+            continue
+        end
+        mut i := g.b_first[h]
+        until i >= 0 and g.i_op[i] == OP_PHI:
+            repeat g.i_pcount[i] in k:
+                if g.pool[g.i_ps[i] + 2 * k + 1] == b and g.i_res[i] >= 0 and
+                    defer_def_one(g, b, g.i_res[i], g.pool[g.i_ps[i] + 2 * k]):
+                    changed = true
+                end
+            end
+            i = g.i_next[i]
+        end
+    end
+    seen.Free()
+    ret changed
+end
+
+func madd_adjoin(g &: Ng): bool:
+    if g.arch != NG_ARCH_A64 or not a64_on(g, A64_OFF_MADD):
+        ret false
+    end
+    count_uses(g)
+    mut changed := false
+    each b in g.b_rpo:
+        mut i := g.b_first[b]
+        until i >= 0:
+            nx := g.i_next[i]
+            if madd_fed(g, i):
+                r := g.i_res[i]
+                mut j := nx
+                until j >= 0 and not to_reads(g, j, r):
+                    j = g.i_next[j]
+                end
+                if j >= 0 and j != nx:
+                    op := g.i_op[i]
+                    ins_unlink(g, i)
+                    g.i_op[i] = op
+                    ins_before(g, j, i)
+                    changed = true
+                end
+            end
+            i = nx
+        end
+    end
+    ret changed
+end
+
 func tied_order(g &: Ng): bool:
     if g.arch != NG_ARCH_X64 and g.arch != NG_ARCH_X86:
         ret false

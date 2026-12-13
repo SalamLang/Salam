@@ -206,6 +206,9 @@ func call_emit_arg(
             str.Equals(
                 sm.ToString(s, sm.SigAt(s, sig).params.Get(i)), "str"
             ) and not at.IsNullValue(a, argid):
+            if not g.freestanding and str.Equals(at.Get(a, sdecl).name, "write"):
+                co.SbPuts(b, "(void *)")
+            end
             co.SbPuts(b, cg_str_text(e))
             ret
         end
@@ -1508,9 +1511,19 @@ func cg_order_upto(a &: at.Ast, args: Vector<int>): int:
     ret -1
 end
 
+func cg_temp_ref(a &: at.Ast, n: int): bool:
+    an := at.Get(a, n)
+    ret an.ref_arg and not an.ref_arg_ptr and an.kind == at.AST_CALL
+end
+
+func cg_ref_place(a &: at.Ast, n: int): bool:
+    an := at.Get(a, n)
+    ret an.ref_arg and not an.ref_arg_ptr and an.kind != at.AST_CALL
+end
+
 func cg_can_hold_arg(a &: at.Ast, n: int): bool:
     an := at.Get(a, n)
-    ret not (an.ref_arg or an.ref_arg_ptr or str.Len(an.type_str) == 0 or str.Len(
+    ret not (cg_ref_place(a, n) or str.Len(an.type_str) == 0 or str.Len(
         cg_array_ctype(an.type_str)
     ) > 0 or str.Equals(an.type_str, "void"))
 end
@@ -1577,7 +1590,8 @@ func cg_hold_before_flush(
             continue
         end
         effect := arg_has_effect(a, argid, 0)
-        if cg_param_is_ref(s, a, sig, j) or not cg_can_hold_arg(a, argid):
+        if (cg_param_is_ref(s, a, sig, j) and not cg_temp_ref(a, argid)) or
+            not cg_can_hold_arg(a, argid):
             if effect:
                 break
             end
@@ -1606,7 +1620,7 @@ end
 func cg_call_ordered(g &: Cg, s &: sm.Sema, a &: at.Ast, n: int, upto: int): str:
     args := at.Get(a, n).list
     repeat upto + 1 in i:
-        if not cg_can_hold_arg(a, args.Get(i)):
+        if not cg_can_hold_arg(a, args.Get(i)) and not cg_ref_place(a, args.Get(i)):
             ret ""
         end
     end
@@ -1614,7 +1628,11 @@ func cg_call_ordered(g &: Cg, s &: sm.Sema, a &: at.Ast, n: int, upto: int): str
     mut mine := Vector {} as Vector<int>
     defer mine.Free()
     repeat upto + 1 in i2:
-        pre += cg_hold_arg(g, s, a, args.Get(i2), mine)
+        if cg_ref_place(a, args.Get(i2)):
+            pre += cg_hold_place(g, s, a, args.Get(i2), n, mine)
+        else:
+            pre += cg_hold_arg(g, s, a, args.Get(i2), mine)
+        end
     end
     body := cg_call_dispatch(g, s, a, n)
     ret cg_release_args(g, pre, mine, body)
@@ -1761,7 +1779,7 @@ func cg_call_late(g &: Cg, s &: sm.Sema, a &: at.Ast, n: int): str:
     end
     repeat args.Len() in j:
         arg := args.Get(j)
-        if cg_late_ref(a, arg):
+        if cg_ref_place(a, arg):
             pre += cg_hold_place(g, s, a, arg, n, held)
         else j <= last and not g.arg_ovr.Has(arg) and cg_can_hold_arg(a, arg) and
             (arg_has_effect(a, arg, 0) or arg_reads_state(a, arg, 0)):

@@ -1474,6 +1474,154 @@ func lay_report_unknown_attr(s &: Sema, a &: at.Ast, aid: int, ei: int, name: st
     )
 end
 
+func lay_check_attr_text(
+    s &: Sema, a &: at.Ast, aid: int, ei: int, ai: int, key: str, v: str
+): bool:
+    av := g_lay_attrs.Get(ai)
+    if (av.vtype == VT_URL or av.vtype == VT_ABS_URL) and lay_url_runs_code(v):
+        serr(
+            s,
+            18,
+            span_of(a, aid),
+            co.Format2(
+                i18.Tr(
+                    "invalid value for '%s': '%s' could run code; use an http, https, mailto, tel or relative address"
+                ),
+                co.ArgStr(lay_attr_display(key)),
+                co.ArgStr(v)
+            )
+        )
+        ret false
+    end
+    if (av.dest == LA_CSS or av.dest == LA_HTML_OR_CSS) and not lay_css_value_safe(v):
+        serr(
+            s,
+            18,
+            span_of(a, aid),
+            co.Format3(
+                i18.Tr("invalid value for '%s': '%s' is not %s"),
+                co.ArgStr(lay_attr_display(key)),
+                co.ArgStr(v),
+                co.ArgStr(i18.Tr("a CSS value (no '{', '}', ';', '<', '>' or line breaks)"))
+            )
+        )
+        ret false
+    end
+    if lay_attr_value_is_quoted_string(a, aid):
+        mut quoted_size := av.vtype == VT_LENGTH or av.vtype == VT_ULENGTH
+        if quoted_size:
+            mut parts := str.Fields(v)
+            defer parts.Free()
+            if parts.Len() == 1:
+                qt := str.Trim(parts.Get(0))
+                if not (css_is_dim(qt, css_length_units()) or lay_is_float(qt)):
+                    quoted_size = false
+                end
+            else:
+                quoted_size = false
+            end
+        end
+        if not quoted_size and av.vtype == VT_CSS:
+            mut parts := str.Fields(v)
+            defer parts.Free()
+            if parts.Len() == 1:
+                qt := str.Trim(parts.Get(0))
+                if css_is_dim(qt, css_length_units()) or lay_is_float(qt):
+                    quoted_size = true
+                end
+            end
+        end
+        if quoted_size:
+            serr(
+                s,
+                18,
+                span_of(a, aid),
+                co.Format2(
+                    i18.Tr("invalid value for '%s': write the size %s without quotes"),
+                    co.ArgStr(lay_attr_display(key)),
+                    co.ArgStr(v)
+                )
+            )
+            ret false
+        end
+    end
+    is_fa_layout := FilePack(s, at.Get(a, aid).src_file) == 2
+    g_lay_css_en_only = not is_fa_layout
+    g_lay_val_fa_only = is_fa_layout
+    value_ok := lay_attr_value_ok(ai, v)
+    g_lay_css_en_only = false
+    g_lay_val_fa_only = false
+    if not value_ok:
+        mut vhint := ""
+        if av.vtype == VT_ENUM or av.vtype == VT_BOOL_ENUM or av.vtype == VT_DIR or
+            av.vtype == VT_LANG:
+            vcands := lay_value_candidates(av.vtype, av.allowed)
+            vhint = lay_suggest_from(v, vcands)
+            if vcands.Len() > 0 and vcands.Len() <= 16:
+                vhint += co.Format1(
+                    i18.Tr(" (allowed values: %s)"), co.ArgStr(lay_join_values(vcands))
+                )
+            end
+            vcands.Free()
+            vhint += lay_value_belongs_to(ei, ai, v)
+        end
+        serr(
+            s,
+            18,
+            span_of(a, aid),
+            co.Format4(
+                i18.Tr("invalid value for '%s': '%s' is not %s%s"),
+                co.ArgStr(lay_attr_display(key)),
+                co.ArgStr(v),
+                co.ArgStr(
+                    av.vtype == VT_CSS ? lay_css_describe(
+                        av.allowed
+                    ) : lay_value_type_name(av.vtype)
+                ),
+                co.ArgStr(vhint)
+            )
+        )
+        ret false
+    end
+    ret true
+end
+
+func lay_report_not_allowed(s &: Sema, a &: at.Ast, aid: int, ei: int, shown: str):
+    serr(
+        s,
+        113,
+        span_of(a, aid),
+        co.Format2(
+            i18.Tr("attribute '%s' is not allowed on '%s'"),
+            co.ArgStr(shown),
+            co.ArgStr(lay_elem_display(ei))
+        )
+    )
+end
+
+func lay_report_bad_attr(
+    s &: Sema, a &: at.Ast, aid: int, ei: int, name: str, key: str, pl: int
+):
+    if pl > 0 and lay_attr_known(key):
+        serr(
+            s,
+            435,
+            span_of(a, aid),
+            co.Format2(
+                i18.Tr(
+                    "'%s' cannot be set in a '%s' block: only style properties can change with a state"
+                ),
+                co.ArgStr(lay_attr_display(key)),
+                co.ArgStr(str.Replace(lay_pseudo_canon(name), "_", " "))
+            )
+        )
+    else lay_attr_known(key):
+        lay_report_not_allowed(s, a, aid, ei, lay_attr_display(key))
+    else:
+        lay_report_unknown_attr(s, a, aid, ei, name, key)
+    end
+end
+
 func lay_check_attrs(s &: Sema, a &: at.Ast, el: int, ei: int, ck &: LayCheck):
     saved_file := s.file
     own_file := at.Get(a, el).src_file
@@ -1578,16 +1726,7 @@ func lay_check_attrs_in(s &: Sema, a &: at.Ast, el: int, ei: int, ck &: LayCheck
         end
         if pseudo_content:
             if not e.styled:
-                serr(
-                    s,
-                    113,
-                    span_of(a, aid),
-                    co.Format2(
-                        i18.Tr("attribute '%s' is not allowed on '%s'"),
-                        co.ArgStr(name),
-                        co.ArgStr(lay_elem_display(ei))
-                    )
-                )
+                lay_report_not_allowed(s, a, aid, ei, name)
             else:
                 mut pv := ""
                 if lay_attr_text(a, aid, pv):
@@ -1597,33 +1736,7 @@ func lay_check_attrs_in(s &: Sema, a &: at.Ast, el: int, ei: int, ck &: LayCheck
             continue
         end
         if ai < 0:
-            if pl > 0 and lay_attr_known(key):
-                serr(
-                    s,
-                    435,
-                    span_of(a, aid),
-                    co.Format2(
-                        i18.Tr(
-                            "'%s' cannot be set in a '%s' block: only style properties can change with a state"
-                        ),
-                        co.ArgStr(lay_attr_display(key)),
-                        co.ArgStr(str.Replace(lay_pseudo_canon(name), "_", " "))
-                    )
-                )
-            else lay_attr_known(key):
-                serr(
-                    s,
-                    113,
-                    span_of(a, aid),
-                    co.Format2(
-                        i18.Tr("attribute '%s' is not allowed on '%s'"),
-                        co.ArgStr(lay_attr_display(key)),
-                        co.ArgStr(lay_elem_display(ei))
-                    )
-                )
-            else:
-                lay_report_unknown_attr(s, a, aid, ei, name, key)
-            end
+            lay_report_bad_attr(s, a, aid, ei, name, key, pl)
             continue
         end
         av := g_lay_attrs.Get(ai)
@@ -1632,16 +1745,7 @@ func lay_check_attrs_in(s &: Sema, a &: at.Ast, el: int, ei: int, ck &: LayCheck
             lay_warn_not_standard(s, a, aid, key)
         end
         if (av.dest == LA_CSS or pl > 0) and not e.styled:
-            serr(
-                s,
-                113,
-                span_of(a, aid),
-                co.Format2(
-                    i18.Tr("attribute '%s' is not allowed on '%s'"),
-                    co.ArgStr(lay_attr_display(name)),
-                    co.ArgStr(lay_elem_display(ei))
-                )
-            )
+            lay_report_not_allowed(s, a, aid, ei, lay_attr_display(name))
             continue
         end
         if av.dest == LA_CONTENT:
@@ -1725,110 +1829,7 @@ func lay_check_attrs_in(s &: Sema, a &: at.Ast, el: int, ei: int, ck &: LayCheck
             )
             continue
         end
-        if (av.vtype == VT_URL or av.vtype == VT_ABS_URL) and lay_url_runs_code(v):
-            serr(
-                s,
-                18,
-                span_of(a, aid),
-                co.Format2(
-                    i18.Tr(
-                        "invalid value for '%s': '%s' could run code; use an http, https, mailto, tel or relative address"
-                    ),
-                    co.ArgStr(lay_attr_display(key)),
-                    co.ArgStr(v)
-                )
-            )
-            continue
-        end
-        if (av.dest == LA_CSS or av.dest == LA_HTML_OR_CSS) and not lay_css_value_safe(v):
-            serr(
-                s,
-                18,
-                span_of(a, aid),
-                co.Format3(
-                    i18.Tr("invalid value for '%s': '%s' is not %s"),
-                    co.ArgStr(lay_attr_display(key)),
-                    co.ArgStr(v),
-                    co.ArgStr(i18.Tr("a CSS value (no '{', '}', ';', '<', '>' or line breaks)"))
-                )
-            )
-            continue
-        end
-        if lay_attr_value_is_quoted_string(a, aid):
-            mut quoted_size := av.vtype == VT_LENGTH or av.vtype == VT_ULENGTH
-            // keep check below; percentages/bare tokens may be quoted if needed syntactically
-            if quoted_size:
-                mut parts := str.Fields(v)
-                defer parts.Free()
-                if parts.Len() == 1:
-                    qt := str.Trim(parts.Get(0))
-                    if not (css_is_dim(qt, css_length_units()) or lay_is_float(qt)):
-                        quoted_size = false
-                    end
-                else:
-                    quoted_size = false
-                end
-            end
-            if not quoted_size and av.vtype == VT_CSS:
-                mut parts := str.Fields(v)
-                defer parts.Free()
-                if parts.Len() == 1:
-                    qt := str.Trim(parts.Get(0))
-                    if css_is_dim(qt, css_length_units()) or lay_is_float(qt):
-                        quoted_size = true
-                    end
-                end
-            end
-            if quoted_size:
-                serr(
-                    s,
-                    18,
-                    span_of(a, aid),
-                    co.Format2(
-                        i18.Tr("invalid value for '%s': write the size %s without quotes"),
-                        co.ArgStr(lay_attr_display(key)),
-                        co.ArgStr(v)
-                    )
-                )
-                continue
-            end
-        end
-        is_fa_layout := FilePack(s, at.Get(a, aid).src_file) == 2
-        g_lay_css_en_only = not is_fa_layout
-        g_lay_val_fa_only = is_fa_layout
-        value_ok := lay_attr_value_ok(ai, v)
-        g_lay_css_en_only = false
-        g_lay_val_fa_only = false
-        if not value_ok:
-            mut vhint := ""
-            if av.vtype == VT_ENUM or av.vtype == VT_BOOL_ENUM or av.vtype == VT_DIR or
-                av.vtype == VT_LANG:
-                vcands := lay_value_candidates(av.vtype, av.allowed)
-                vhint = lay_suggest_from(v, vcands)
-                if vcands.Len() > 0 and vcands.Len() <= 16:
-                    vhint += co.Format1(
-                        i18.Tr(" (allowed values: %s)"), co.ArgStr(lay_join_values(vcands))
-                    )
-                end
-                vcands.Free()
-                vhint += lay_value_belongs_to(ei, ai, v)
-            end
-            serr(
-                s,
-                18,
-                span_of(a, aid),
-                co.Format4(
-                    i18.Tr("invalid value for '%s': '%s' is not %s%s"),
-                    co.ArgStr(lay_attr_display(key)),
-                    co.ArgStr(v),
-                    co.ArgStr(
-                        av.vtype == VT_CSS ? lay_css_describe(
-                            av.allowed
-                        ) : lay_value_type_name(av.vtype)
-                    ),
-                    co.ArgStr(vhint)
-                )
-            )
+        if not lay_check_attr_text(s, a, aid, ei, ai, key, v):
             continue
         end
         if av.open and av.vtype == VT_ENUM and str.Equals(key, "type") and str.Len(
@@ -2893,6 +2894,93 @@ func lay_body_lowered_attr(name: str): bool:
     ) or str.Equals(name, "بگنجان")
 end
 
+func lay_body_literal(a &: at.Ast, vid: int): bool:
+    if vid == 0:
+        ret false
+    end
+    v := at.Get(a, vid)
+    if v.kind == at.AST_LITERAL:
+        ret not v.synthetic and v.op != tok.TK_KW_NULL and
+            (v.value_kind != tok.TV_STRING or (str.IndexOf(
+                v.value_str, "{"
+            ) < 0 and str.IndexOf(
+                v.value_str, char_from_code(2)
+            ) < 0))
+    end
+    if v.kind == at.AST_UNARY:
+        ret lay_body_literal(a, v.a)
+    end
+    if v.kind != at.AST_TUPLE and v.kind != at.AST_ARRAY_LIT:
+        ret false
+    end
+    repeat at.ChildCount(a, vid) in i:
+        if not lay_body_literal(a, at.Child(a, vid, i)):
+            ret false
+        end
+    end
+    ret true
+end
+
+func lay_check_body_attr(s &: Sema, a &: at.Ast, aid: int, ei: int):
+    saved := at.Get(a, aid)
+    name := saved.name
+    literal := lay_body_literal(a, saved.a)
+    null_value := saved.a != 0 and at.KindOf(a, saved.a) == at.AST_LITERAL and
+        at.Get(a, saved.a).op == tok.TK_KW_NULL
+    sa := ResolveStyleAttr(name)
+    if sa.ok and not StyleAttrIsIntrinsicSize(a, aid, ei, sa) and not StyleAttrIsOwnEnum(
+        a, aid, ei, sa
+    ):
+        if literal:
+            _done := lay_check_style_attr(s, a, aid, ei, name, sa, false)
+            at.Put(a, aid, saved)
+        end
+        ret
+    end
+    e := g_lay_elems.Get(ei)
+    mut key := lay_attr_key_for(ei, name)
+    if str.Len(key) == 0:
+        key = name
+    end
+    pl := lay_pseudo_prefix_len(name)
+    mut ai := lay_attr_for(ei, key)
+    if ai < 0 and pl > 0:
+        key = str.Substr(name, pl, str.Len(name) - pl)
+        if str.Equals(key, "content"):
+            if not e.styled:
+                lay_report_not_allowed(s, a, aid, ei, name)
+            end
+            ret
+        end
+        ai = lay_attr_for(ei, key)
+        if ai >= 0 and g_lay_attrs.Get(ai).dest != LA_CSS:
+            ai = -1
+        end
+    end
+    if null_value and (sa.ok or ai >= 0 or pl > 0):
+        ret
+    end
+    if ai < 0:
+        lay_report_bad_attr(s, a, aid, ei, name, key, pl)
+        ret
+    end
+    av := g_lay_attrs.Get(ai)
+    if (av.dest == LA_CSS or pl > 0) and not e.styled:
+        lay_report_not_allowed(s, a, aid, ei, lay_attr_display(name))
+        ret
+    end
+    if av.vtype == VT_CODE or not literal:
+        ret
+    end
+    mut v := ""
+    if lay_fold_attr(
+        s, a, aid, ai, false
+    ) and lay_attr_text(a, aid, v) and str.IndexOf(v, char_from_code(2)) < 0:
+        _ok := lay_check_attr_text(s, a, aid, ei, ai, key, v)
+    end
+    at.Put(a, aid, saved)
+end
+
 func lay_check_body_attrs(s &: Sema, a &: at.Ast, el: int, ei: int):
     saved_file := sema_use_decl_file(s, a, el)
     repeat at.ChildCount(a, el) in i:
@@ -2911,23 +2999,8 @@ func lay_check_body_attrs(s &: Sema, a &: at.Ast, el: int, ei: int):
             continue
         end
         lay_localize_attr(a, aid)
-        name := at.Get(a, aid).name
+        lay_check_body_attr(s, a, aid, ei)
         at.SetName(a, aid, written)
-        if ResolveStyleAttr(name).ok:
-            continue
-        end
-        mut key := lay_attr_key_for(ei, name)
-        if str.Len(key) == 0:
-            key = name
-        end
-        pl := lay_pseudo_prefix_len(name)
-        if pl > 0 and lay_attr_for(ei, key) < 0:
-            key = str.Substr(name, pl, str.Len(name) - pl)
-        end
-        if str.Equals(key, "content") or lay_attr_for(ei, key) >= 0 or lay_attr_known(key):
-            continue
-        end
-        lay_report_unknown_attr(s, a, aid, ei, name, key)
     end
     s.file = saved_file
 end

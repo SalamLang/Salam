@@ -41,6 +41,10 @@ const answerFor = (s) => {
   if (s.prompt.includes("<caller_tools>") && s.prompt.includes("two tools")) {
     return `${JSON.stringify({ tool: "run_commands", arguments: { commands: "pwd" } })}\n${JSON.stringify({ tool: "run_commands", arguments: { commands: "ls" } })}`;
   }
+  if (s.prompt.includes("<caller_tools>") && s.prompt.includes("repeated call")) {
+    const one = JSON.stringify({ tool: "run_commands", arguments: { commands: "pwd" } });
+    return s.prompt.includes("then another") ? `${one}\n${one}\n${JSON.stringify({ tool: "run_commands", arguments: { commands: "ls" } })}` : `${one}\n${one}`;
+  }
   if (s.prompt.includes("<caller_tools>") && s.prompt.includes("unescaped quotes")) {
     return `{"tool": "Bash", "arguments": {"command": "f=/tmp/a.md; grep -q 'only' "$f" || printf '\\nAlso.\\n' >> "$f"; tail -4 "$f"", "description": "Append"}}`;
   }

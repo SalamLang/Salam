@@ -24,8 +24,6 @@ include src "../source.salam"
 include at "../ast.salam"
 include sm "../semantic/semantic.salam"
 include tok "../token.salam"
-include cc "../condcomp.salam"
-include lp "../langpack.salam"
 
 mut g_lo_project := false
 mut g_lo_proj_dir := ""
@@ -313,102 +311,36 @@ func lo_proj_attach(ex &: LoExpand, a &: at.Ast, root: int, dir: str):
     lo_proj_attach_dir(ex, a, root, dir, "stores")
 end
 
-func lo_proj_shared_page_state(a &: at.Ast, block: int, path: str, out &: Vector<int>):
-    repeat at.ChildCount(a, block) in i:
-        sid := at.Child(a, block, i)
-        if at.KindOf(a, sid) != at.AST_VAR_DECL:
-            continue
-        end
-        sd := at.Get(a, sid)
-        g := at.NewNode(a, at.AST_VAR_DECL)
-        copy_span(a, g, sid)
-        at.SetSrcFile(a, g, path)
-        mut gn := at.Get(a, g)
-        gn.name = sd.name
-        gn.a = sd.a
-        gn.ty = sd.ty
-        gn.is_mut = true
-        at.Put(a, g, gn)
-        out.Push(g)
+func lo_proj_shared_file(path: str, own: bool, out &: Vector<str>):
+    mut a := at.NewAst()
+    defer at.FreeAst(a)
+    mut prog := 0
+    was := lg.PauseRecord()
+    _pack := lo_focus_parse(a, path, prog)
+    lg.ResumeRecord(was)
+    if prog == 0:
+        ret
     end
-end
-
-func lo_proj_shared_elsewhere(a &: at.Ast, id: int, root: str, from: str, target: str): bool:
-    d := at.Get(a, id)
-    if d.kind != at.AST_IMPORT or d.is_extern or d.value_kind != tok.TV_STRING or
-        not str.Contains(d.value_str, ".salam"):
-        ret false
-    end
-    mut there := ""
-    if str.StartsWith(d.value_str, "@/"):
-        there = pth.PathJoin(root, str.Substr(d.value_str, 2, d.value_str.Len() - 2))
-    else:
-        there = pth.PathJoin(pth.PathDir(from), d.value_str)
-    end
-    there = pth.PathNormalize(there)
-    if str.Equals(there, target):
-        ret true
-    end
-    each role in ["pages", "components", "server", "stores"]:
-        if str.StartsWith(there, pth.PathNormalize(pth.PathJoin(root, role)) + "/"):
-            ret true
-        end
-    end
-    ret false
-end
-
-func lo_proj_share_file(
-    a &: at.Ast, prog: int, root: str, path: str, fprog: int, target: str, taken: Vector<str>, own: bool
-):
-    mut names := Vector {} as Vector<str>
-    defer names.Free()
-    if own:
-        repeat at.ChildCount(a, fprog) in j:
-            d := at.Get(a, at.Child(a, fprog, j))
-            if d.kind == at.AST_FUNC_DEF and not d.is_pub and not d.is_server and not d.is_extern and
-                d.name.Len() > 0 and d.a != 0:
-                names.Push(d.name)
-            end
-        end
-    end
-    suffix := names.Len() > 0 ? lo_hp_suffix(path) : ""
-    lo_hp_note(names)
-    mut kept := Vector {} as Vector<int>
-    repeat at.ChildCount(a, fprog) in i:
-        id := at.Child(a, fprog, i)
-        d := at.Get(a, id)
+    repeat at.ChildCount(a, prog) in i:
+        d := at.Get(a, at.Child(a, prog, i))
         if d.kind == at.AST_LAYOUT_COMPONENT:
             continue
         end
         if d.kind == at.AST_LAYOUT_BLOCK:
-            lo_proj_shared_page_state(a, id, path, kept)
-            continue
-        end
-        if lo_proj_shared_elsewhere(a, id, root, path, target):
-            continue
-        end
-        if names.Len() > 0:
-            mut hidden := Vector {} as Vector<str>
-            lo_hp_rename(a, id, names, hidden, suffix)
-            hidden.Free()
-            mut r := at.Get(a, id)
-            if r.kind == at.AST_FUNC_DEF and lo_rt_has(names, r.name):
-                r.name += suffix
-                at.Put(a, id, r)
+            repeat at.ChildCount(a, at.Child(a, prog, i)) in j:
+                v := at.Get(a, at.Child(a, at.Child(a, prog, i), j))
+                if v.kind == at.AST_VAR_DECL:
+                    out.Push(str.Clone(v.name))
+                end
             end
-        end
-        now := at.Get(a, id)
-        if now.kind != at.AST_IMPORT and now.name.Len() > 0 and lo_rt_has(taken, now.name):
+        else d.kind == at.AST_IMPORT:
+            out.Push(str.Clone(lo_hp_local(d)))
+        else own and d.kind == at.AST_FUNC_DEF and not d.is_pub and not d.is_server:
             continue
+        else d.name.Len() > 0:
+            out.Push(str.Clone(d.name))
         end
-        kept.Push(id)
     end
-    mut pn := at.Get(a, fprog)
-    mut old := pn.list
-    pn.list = kept
-    at.Put(a, fprog, pn)
-    old.Free()
-    sm.MergeProgram(a, prog, fprog)
 end
 
 func lo_proj_web_inject(a &: at.Ast, lb: int):
@@ -723,46 +655,24 @@ pub func SetSingleFile(enabled: bool):
     g_lo_single_file = enabled
 end
 
-pub func MergeProjectShared(
-    log: lg.Logger,
-    pack: lp.Langpack,
-    ct: cc.Table,
-    a &: at.Ast,
-    prog: int,
-    root: str,
-    target: str
-):
-    mut taken := Vector {} as Vector<str>
-    defer taken.Free()
-    repeat at.ChildCount(a, prog) in i:
-        d := at.Get(a, at.Child(a, prog, i))
-        if d.kind != at.AST_IMPORT and d.name.Len() > 0:
-            taken.Push(d.name)
-        end
+pub func ProjectSharedNames(root: str, target: str, out &: Vector<str>):
+    main_file := pth.PathNormalize(pth.PathJoin(root, "main.salam"))
+    if not str.Equals(main_file, target):
+        lo_proj_shared_file(main_file, false, out)
     end
-    mut files := Vector {} as Vector<str>
-    defer files.Free()
-    files.Push("main.salam")
     each role in ["server", "stores"]:
         dir := pth.PathJoin(root, role)
-        if os.IsDir(dir):
-            mut found := Vector {} as Vector<str>
-            lo_proj_list(dir, role + "/", 0, found)
-            lo_pg_sort(found)
-            each f in found:
-                files.Push(f)
-            end
-            found.Free()
-        end
-    end
-    each rel in files:
-        path := pth.PathNormalize(sm.ResolveImport(root, rel))
-        if str.Equals(path, target):
+        if not os.IsDir(dir):
             continue
         end
-        fprog := lo_pg_load(log, pack, ct, a, path)
-        if fprog != 0:
-            lo_proj_share_file(a, prog, root, path, fprog, target, taken, not str.Equals(rel, "main.salam"))
+        mut files := Vector {} as Vector<str>
+        lo_proj_list(dir, role + "/", 0, files)
+        each rel in files:
+            path := pth.PathNormalize(sm.ResolveImport(root, rel))
+            if not str.Equals(path, target):
+                lo_proj_shared_file(path, true, out)
+            end
         end
+        files.Free()
     end
 end

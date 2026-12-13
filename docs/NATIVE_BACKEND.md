@@ -477,6 +477,7 @@ All of it lives in `compiler/nativegen/`:
 | `ng_licm.salam`                                                    | Loop discovery, preheaders, loop-invariant code motion, loop weights and live-range splitting for the allocator                                                                     |
 | `ng_lpro.salam`                                                    | Promotes loop-invariant loads to registers, reloading after calls                                                                                                                   |
 | `ng_nsw.salam`                                                     | Infers `nsw` on loop counters and range-bounded adds, subtracts and multiplies                                                                                                      |
+| `ng_lftr.salam`                                                    | Ends a loop on a strength-reduced pointer and drops the counter (32-bit targets)                                                                                                    |
 | `ng_lsr.salam`                                                     | Strength-reduces affine array addresses into pointer induction variables                                                                                                            |
 | `ng_gvn.salam`, `ng_slp.salam`                                     | Value numbering with redundant load elimination, and SLP vectorization                                                                                                              |
 | `ng_isel.salam`                                                    | Instruction selection into machine instructions on virtual registers                                                                                                                |
@@ -816,6 +817,19 @@ then goes through:
    The counter itself (or a value derived from it) can be data: a store of
    `i` or `i * 3 + 7` broadcasts the scalar index and adds a constant
    `[0, 1, ...]` lane vector from `.rdata`.
+   A float add or subtract reduction without `--fast-math` runs in order: the
+   terms are computed in vector lanes and then added into one scalar total
+   lane by lane, with no reassociation, so sums, infinities, signed zeros and
+   whether the result is a NaN are those of the scalar loop. When two NaNs
+   with different payloads meet, which one survives is not guaranteed: the
+   vector loop keeps the operand order of the source, the scalar native loop
+   may swap it in its remainder, and another backend may pick the other one.
+   That pays when the terms cost more than the chain of adds, so the other
+   float operations and `i64` to `f64` conversions in the loop, a division
+   counting as eight, must number at least six on
+   AArch64 and twelve on x86-64, where the adds are slower and a loop with nine
+   measured no gain (`SALAM_NG_OFF=ordfred`). AArch64 converts with one
+   `scvtf .2d`; SSE2 has no packed form and converts the two lanes one by one.
    Before a loop is matched, the loop vectorizer hoists pure instructions
    whose operands all come from outside the loop (an address base like
    `p + from` that a later rewrite left inside the loop) into the preheader.
@@ -1102,7 +1116,19 @@ then goes through:
 
 10. Strength reduction: an array address that is affine in a loop counter, such
     as `b[k * n + j]`, becomes a pointer bumped by a constant each iteration.
-    Addresses that differ only by a constant share one pointer.
+    Addresses that differ only by a constant share one pointer, also when
+    their base addresses are separate but identical computations, as the
+    copies of an unrolled body are (`baseq`). On 32-bit targets a counter
+    that is then only incremented and compared is removed: the loop ends when
+    one of its pointers reaches a value computed before the loop (`lftr`).
+    This is done only while the loop carries few values (five words on i686),
+    because with everything spilled a counter in memory is cheaper than a
+    pointer in memory. An index of the form `i - c` with `c` fixed in the
+    loop is split into the base `p - c` and the index `i`, and on 32-bit
+    targets an index `c + i` or `i - c` is split even when the sum may wrap:
+    the index only feeds an address, and 32-bit address arithmetic wraps the
+    same way, so widening before or after the sum gives the same address
+    (`ivminus`).
 11. SLP vectorization: runs of stores to adjacent `f32` or `f64` slots are
     traced back through arithmetic, broadcasts, adjacent loads and loop phis,
     and the whole tree becomes SSE `ps`/`pd` code (AVX2 `ymm` code for runs of
@@ -1599,7 +1625,7 @@ ret end` at the top of a recursive AST walk) tests that parameter before
 - `SALAM_NG_DUMP=main salam build app.salam --backend=native` prints the
   optimized IR of `main`. Function names are the mangled ones you see in the
   listing, and a comma-separated list dumps several functions.
-- `SALAM_NG_OFF=gvn,ifc,slp,thread,inline,sroa,tailrec,selfinl,unroll,licm,unswitch,lle,dbits,idiom,rvec,iss,runroll,widen,sink,lhoist,mlp,ipcp,belady,aload,lsr,lcse,range,split,mmchain,inl1,afwd,lpro,lsf,scse,lpre,dtest,fch,p2div,aggbonus,rot,bitsimp,xsplit,lreas,swtab,allocep,dse,sxadd,rmw,mtie,usim,inlunr,chain,selhoist,mpre,dloop,lvec,vnarrow,shoist,asplit,pst,sfld,isite,chst,fastx,sscale,ccse,kstr,nowr,crng,jload,mxun,gbase,bcmp,mreas,dcse,aggres,tiny,kbr,paddr,izero,istore,stfwd,seltie,cpref,llphi,memaddr,vshv,lvhoist,vcount,viv,loopinl,cpelim,tord,vrev,cdown,tfold,mexit,sqself,vsign,redinv,ldcmp,phix,selinc,wweb,wwdep,wwtr,tdup,padjmp,dtst,zins,ndiv,niv,cmp64,adc64,rvc,avx2,rasp,hotpath,inlnest,spromo,ypack,ysum,winv,zxcmp,cpspill,scdead,yzext,uswsel,vex3,vabs,vdemor,lvnsw,vblend,xfree,lvunr,vtail,vkpool,remat,sse41,shbudg,aggphi,spfold,uifz,mulp2,lhloc,runfdiv,eqrng,lpeel,divh,lvfi,andbr,nswinf,karr,bigmul,fpneg,dvrdx,dvsel,x86idx,x86adc,x86mul,x86tst,x86inv,x86shd,x86bor,x86lf,x86mem,llmul,heapa,fminm,fpsat,bfreq,hivec`
+- `SALAM_NG_OFF=gvn,ifc,slp,thread,inline,sroa,tailrec,selfinl,unroll,licm,unswitch,lle,dbits,idiom,rvec,iss,runroll,widen,sink,lhoist,mlp,ipcp,belady,aload,lsr,lcse,range,split,mmchain,inl1,afwd,lpro,lsf,scse,lpre,dtest,fch,p2div,aggbonus,rot,bitsimp,xsplit,lreas,swtab,allocep,dse,sxadd,rmw,mtie,usim,inlunr,chain,selhoist,mpre,dloop,lvec,vnarrow,shoist,asplit,pst,sfld,isite,chst,fastx,sscale,ccse,kstr,nowr,crng,jload,mxun,gbase,bcmp,mreas,dcse,aggres,tiny,kbr,paddr,izero,istore,stfwd,seltie,cpref,llphi,memaddr,vshv,lvhoist,vcount,viv,loopinl,cpelim,tord,vrev,cdown,tfold,mexit,sqself,vsign,redinv,ordfred,ldcmp,phix,selinc,wweb,wwdep,wwtr,tdup,padjmp,dtst,zins,ndiv,niv,cmp64,adc64,rvc,avx2,rasp,hotpath,inlnest,spromo,ypack,ysum,winv,zxcmp,cpspill,scdead,yzext,uswsel,vex3,vabs,vdemor,lvnsw,vblend,xfree,lvunr,vtail,vkpool,remat,sse41,shbudg,aggphi,spfold,uifz,mulp2,lhloc,runfdiv,eqrng,lpeel,divh,lvfi,andbr,nswinf,karr,bigmul,fpneg,dvrdx,dvsel,x86idx,x86adc,x86mul,x86tst,x86inv,x86shd,x86bor,x86lf,x86mem,llmul,heapa,fminm,fpsat,bfreq,hivec,baseq,lftr,ivminus`
   turns optimizer passes off, which is the quickest way to find the pass
   behind a wrong result. `lcse` is the load part of value numbering and
   `split` the loop live-range splitting in the allocator and `rasp` the
@@ -1892,6 +1918,7 @@ Not there yet:
   reductions are not reordered, since that would change the rounding of the
   result, unless the program is built with `--fast-math`, which lets float
   add reductions run in vector lanes too (and gives LLVM `reassoc nsz`).
+  Without it they run in order (see "Optimizations").
   AVX2 is opt-in (`--cpu=x86-64-v3`) and the loop, SLP and sum-reduction
   vectorizers use it; loops that count bytes or reverse stay at 128 bits.
   `x86-64-v2` stays at 128 bits and uses no SSE4.2 (`pcmpgtq`), so ordered

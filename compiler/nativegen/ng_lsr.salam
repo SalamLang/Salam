@@ -168,6 +168,36 @@ func lin_same(gr &: LGrp, q: int, f &: Lin): bool:
     ret true
 end
 
+func lsr_same_val(g &: Ng, a: int, b: int, depth: int): bool:
+    if a == b:
+        ret true
+    end
+    if a < 0 or b < 0 or depth > 4 or g.off_baseq:
+        ret false
+    end
+    if is_cint(g, a) and is_cint(g, b):
+        ret g.v_ty[a] == g.v_ty[b] and g.v_i[a] == g.v_i[b]
+    end
+    if g.v_kind[a] != VK_INS or g.v_kind[b] != VK_INS:
+        ret false
+    end
+    da := g.v_def[a]
+    db := g.v_def[b]
+    op := g.i_op[da]
+    if op != g.i_op[db] or g.i_ty[da] != g.i_ty[db]:
+        ret false
+    end
+    if op != OP_ADDR and op != OP_SEXT and op != OP_ZEXT and op != OP_ADD and op != OP_SUB and
+        op != OP_MUL and op != OP_SHL:
+        ret false
+    end
+    if g.i_x[da] != g.i_x[db] or g.i_d[da] != g.i_d[db]:
+        ret false
+    end
+    ret lsr_same_val(g, g.i_a[da], g.i_a[db], depth + 1) and
+        lsr_same_val(g, g.i_b[da], g.i_b[db], depth + 1)
+end
+
 func lsr_inv(g &: Ng, l &: Lp, s &: Lsr, v: int): bool:
     if v < 0:
         ret false
@@ -364,6 +394,53 @@ func lsr_iv(g &: Ng, s &: Lsr, phi: int): bool:
     ret true
 end
 
+func lsr_words(g &: Ng, v: int): int:
+    ret g.v_ty[v] == T_I64 or g.v_ty[v] == T_F64 ? 2 : 1
+end
+
+func lsr_live_words(g &: Ng, l &: Lp, s &: Lsr): int:
+    mut seen := Vector {} as Vector<int>
+    mut n := 0
+    each b in g.b_rpo:
+        if l.inl[b] != s.mark:
+            continue
+        end
+        mut i := g.b_first[b]
+        until i >= 0:
+            m := val_mask(g.i_op[i])
+            if g.i_op[i] == OP_PHI:
+                if b == s.head:
+                    n += lsr_words(g, g.i_res[i])
+                end
+                i = g.i_next[i]
+                continue
+            end
+            repeat 3 in k:
+                if (m & (1 << k)) == 0:
+                    continue
+                end
+                v := k == 0 ? g.i_a[i] : k == 1 ? g.i_b[i] : g.i_c[i]
+                if v < 0 or (g.v_kind[v] != VK_INS and g.v_kind[v] != VK_ARG) or not lsr_inv(g, l, s, v):
+                    continue
+                end
+                mut dup := false
+                each w in seen:
+                    if w == v:
+                        dup = true
+                    end
+                end
+                if not dup:
+                    seen.Push(v)
+                    n += lsr_words(g, v)
+                end
+            end
+            i = g.i_next[i]
+        end
+    end
+    seen.Free()
+    ret n
+end
+
 func lsr_loop(g &: Ng, l &: Lp, s &: Lsr): bool:
     h := s.head
     mut changed := false
@@ -394,9 +471,8 @@ func lsr_loop(g &: Ng, l &: Lp, s &: Lsr): bool:
                         ):
                             mut hit0 := -1
                             repeat pc.base.Len() in q0:
-                                if hit0 < 0 and pc.base[q0] == g.i_a[i0] and
-                                    pc.scale[q0] == g.i_x[i0] and pc.iv[q0] == f.iv and
-                                    lin_same(pc, q0, f):
+                                if hit0 < 0 and pc.scale[q0] == g.i_x[i0] and pc.iv[q0] == f.iv and
+                                    lin_same(pc, q0, f) and lsr_same_val(g, pc.base[q0], g.i_a[i0], 0):
                                     hit0 = q0
                                 end
                             end
@@ -444,8 +520,9 @@ func lsr_loop(g &: Ng, l &: Lp, s &: Lsr): bool:
                             g, l, s, g.i_b[i], false, 0, c1, s1, k1
                         ) and k1 == 1 and s1 < 0 and lsr_lin(g, l, s, g.i_b[i], false, 0, f):
                             repeat pc.base.Len() in q1:
-                                if pc.base[q1] == g.i_a[i] and pc.scale[q1] == g.i_x[i] and
-                                    pc.iv[q1] == f.iv and lin_same(pc, q1, f) and pcn[q1] >= 2:
+                                if pc.scale[q1] == g.i_x[i] and pc.iv[q1] == f.iv and
+                                    lin_same(pc, q1, f) and pcn[q1] >= 2 and
+                                    lsr_same_val(g, pc.base[q1], g.i_a[i], 0):
                                     cheap_ok = true
                                 end
                             end
@@ -457,9 +534,9 @@ func lsr_loop(g &: Ng, l &: Lp, s &: Lsr): bool:
                             mut hit := -1
                             if haslin:
                                 repeat gr.ptr.Len() in q:
-                                    if hit < 0 and gr.phi[q] == s.iv and gr.base[q] == g.i_a[i] and
-                                        gr.scale[q] == g.i_x[i] and gr.iv[q] == f.iv and
-                                        lin_same(gr, q, f):
+                                    if hit < 0 and gr.phi[q] == s.iv and gr.scale[q] == g.i_x[i] and
+                                        gr.iv[q] == f.iv and lin_same(gr, q, f) and
+                                        lsr_same_val(g, gr.base[q], g.i_a[i], 0):
                                         hit = q
                                     end
                                 end

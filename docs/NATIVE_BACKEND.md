@@ -604,6 +604,9 @@ then goes through:
    bonus when the caller has at most 40 blocks (`image.BlendPixel` in a fill
    loop); bigger callers, such as an image codec's frame decoder, only grew
    and got slower with it.
+   A callee over the limit by at most 8 is still inlined at a call inside a
+   loop, in a caller of any size, so a hash map lookup goes into a large
+   `main` (`SALAM_NG_OFF=nearinl`).
    A callee too big to inline whole may still be inlined in part. When a
    function has a cheap, call-free common path that updates state and a
    region that only some calls reach and that calls out (the body of a loop

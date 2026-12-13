@@ -1220,11 +1220,16 @@ func on_prepare_rename(id: str, params: value.Value):
         )
         ret
     end
+    mut li := line_index(d.text)
+    b := li_offset(li, h.line, h.ch)
+    e := li_offset(li, h.eline, h.ech)
+    li_free(li)
+    written := e > b ? str.Substr(d.text, b, e - b) : vstr(dv, "name")
     send_result(
         id,
         "{\"range\":" + range_json(
             h.line, h.ch, h.eline, h.ech
-        ) + ",\"placeholder\":" + jq(vstr(dv, "name")) + "}"
+        ) + ",\"placeholder\":" + jq(written) + "}"
     )
 end
 
@@ -1237,7 +1242,7 @@ func on_rename(id: str, params: value.Value):
     mut line := 0
     mut ch := 0
     pos_of(params, line, ch)
-    newname := vstr(params, "newName")
+    newname := str.Trim(vstr(params, "newName"))
     if not valid_name(newname):
         send_error(id, -32602, "'" + newname + "' is not a valid Salam name")
         ret
@@ -1264,6 +1269,8 @@ func on_rename(id: str, params: value.Value):
     mut by_uri := HashMap {} as HashMap<str, str>
     mut order := Vector {} as Vector<str>
     mut seen := HashMap {} as HashMap<str, bool>
+    mut changes := Vector {} as Vector<RnEdit>
+    defer changes.Free()
     repeat locs.Len() in k:
         u := uris.Get(k)
         loc := locs.Get(k)
@@ -1280,6 +1287,19 @@ func on_rename(id: str, params: value.Value):
         if wraps.Has(">" + loc):
             text += wraps.Get(">" + loc)
         end
+        mut change := RnEdit {}
+        change.uri = u.Copy()
+        where := try json.Decode(rg) catch value.ValueNull()
+        start := obj(where, "start")
+        change.line = vint(start, "line", 0)
+        change.ch = vint(start, "character", 0)
+        change.ech = vint(obj(where, "end"), "character", 0)
+        change.post = wraps.Has(">" + loc)
+        if wraps.Has("<" + loc):
+            change.pre = rn_units(wraps.Get("<" + loc))
+        end
+        change.text = text
+        changes.Push(change)
         edit := "{\"range\":" + rg + ",\"newText\":" + jq(text) + "}"
         if by_uri.Has(u):
             by_uri.Put(u, by_uri.Get(u) + "," + edit)
@@ -1292,7 +1312,14 @@ func on_rename(id: str, params: value.Value):
     each u in order:
         parts.Push(jq(u) + ":[" + by_uri.Get(u) + "]")
     end
-    send_result(id, "{\"changes\":{" + str.Join(parts, ",") + "}}")
+    problem := rename_problem(hit_key(d, h), newname, changes)
+    if str.Len(problem) > 0:
+        i18.SetMsgLang(g_messages)
+        head := co.Format1(i18.Tr("cannot rename to '%s'"), co.ArgStr(newname))
+        send_error(id, -32803, head + ": " + problem)
+    else:
+        send_result(id, "{\"changes\":{" + str.Join(parts, ",") + "}}")
+    end
     parts.Free()
     order.Free()
     by_uri.Free()

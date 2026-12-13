@@ -28,6 +28,7 @@ const A64_OFF_DEFER := 16777216
 const A64_OFF_CINC := 2097152
 const A64_OFF_XADD := 67108864
 const A64_OFF_MADD := 8388608
+const A64_OFF_LD1R := 134217728
 const A64_EXT_UXTW := 0x4000
 const A64_EXT_SXTW := 0xC000
 const A64_MULH_U := 512
@@ -38,9 +39,13 @@ const A64_FX_CB := 99
 const A64_FU_MADD := 1
 const A64_FU_SHOP := 2
 const A64_FU_CSINC := 3
+const A64_FU_LD1R := 4
 
 func a64_off_bits(off: str): int:
     mut b := 0
+    if str.Contains(off, "a64ld1r"):
+        b |= A64_OFF_LD1R
+    end
     if str.Contains(off, "a64lea"):
         b |= A64_OFF_LEA
     end
@@ -692,6 +697,22 @@ func a64_fuse(g &: Ng, a &: A64):
             end
         end
     end
+    if a64_on(g, A64_OFF_LD1R):
+        repeat n - 1 in p:
+            if g.mc.op[p] != M_FLD or g.mc.mk[p] == MK_RIP:
+                continue
+            end
+            mut s := p + 1
+            until s < n and g.mc.op[s] == M_NOP:
+                s++
+            end
+            if s < n and a64_splat_of(g, s, g.mc.r0[p], g.mc.sz[p]):
+                a.fu[s] = A64_FU_LD1R
+                a.fa[s] = p
+                a.skip[p] = true
+            end
+        end
+    end
     msub := a64_on(g, A64_OFF_MSUB)
     shop := a64_on(g, A64_OFF_SHOP)
     ext := a64_on(g, A64_OFF_EXT) and a64_on(g, A64_OFF_RRO)
@@ -968,7 +989,39 @@ func a64_fold_ext(g &: Ng, a &: A64, lpos &: Vector<int>, lin &: Vector<i64>, j:
     defs.Free()
 end
 
+func a64_splat_of(g &: Ng, s: int, r: int, sz: int): bool:
+    if g.mc.r0[s] != r or g.mc.r1[s] != r:
+        ret false
+    end
+    op := g.mc.op[s]
+    if sz == 8:
+        ret op == M_UNPCKLPD or op == M_VOP_RR and g.mc.cc[s] == 0x6C and a64_src(g, s) == r
+    end
+    ret sz == 4 and (op == M_PSHUFD or op == M_SHUFPS) and (g.mc.imm[s] & (255 as i64)) == (0 as i64)
+end
+
+func a64_ld1r(g &: Ng, a &: A64, k: int):
+    j := a.fa[k]
+    mut base := 0
+    mut off := 0 as i64
+    a_addr(g, a, j, base, off)
+    if off != (0 as i64):
+        if off < (0 as i64):
+            a_addsub_imm(a, AX16, base, -off, true, false, true)
+        else:
+            a_addsub_imm(a, AX16, base, off, false, false, true)
+        end
+        base = AX16
+    end
+    lane := g.mc.sz[j] == 8 ? (0x4D40CC00 as i64) : (0x4D40C800 as i64)
+    aw(a, lane | rd_rn_rm(avr(g.mc.r0[k]), base, 0))
+end
+
 func a64_fused(g &: Ng, a &: A64, k: int):
+    if a.fu[k] == A64_FU_LD1R:
+        a64_ld1r(g, a, k)
+        ret
+    end
     j := a.fa[k]
     x := g.mc.sz[k] == 8
     d := axr(g.mc.r0[k])

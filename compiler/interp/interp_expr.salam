@@ -8,27 +8,6 @@ include at "../ast.salam"
 include i18 "../i18n.salam"
 include lp "../langpack.salam"
 
-func writeback_receiver(
-    ip &: Interp, a &: at.Ast, env: int, obj: int, recvr: Value, back_addr: i64, back_ts: str
-):
-    if ip.failed:
-        ret
-    end
-    if back_addr != (0 as i64):
-        interp_mem_store(ip, a, back_addr, back_ts, recvr)
-        ret
-    end
-    k := at.KindOf(a, obj)
-    if k != at.AST_INDEX and k != at.AST_MEMBER:
-        ret
-    end
-    mut addr := 0 as i64
-    mut ts := ""
-    if interp_mem_lvalue(ip, a, env, obj, addr, ts) and slot_kind(ip, ts) == SLOT_STRUCT:
-        interp_mem_store(ip, a, addr, ts, recvr)
-    end
-end
-
 func hold_value(ip &: Interp, a &: at.Ast, env: int, n: int):
     v := eval(ip, a, env, n)
     ip.held_node.Push(n)
@@ -87,20 +66,94 @@ func ref_temporary(a &: at.Ast, arg: int): bool:
     ret an.kind == at.AST_CALL or an.user_index
 end
 
-func ref_view(ip &: Interp, a &: at.Ast, env: int, arg: int, out &: Value): bool:
-    an := at.At(a, arg)
-    if an.ref_arg_ptr or (an.kind != at.AST_INDEX and an.kind != at.AST_MEMBER) or
-        slot_kind(ip, an.type_str) != SLOT_STRUCT:
+func place_view(ip &: Interp, a &: at.Ast, env: int, n: int, out &: Value): bool:
+    nd := at.At(a, n)
+    if (nd.kind != at.AST_INDEX and nd.kind != at.AST_MEMBER) or
+        slot_kind(ip, nd.type_str) != SLOT_STRUCT:
         ret false
     end
     mut addr := 0 as i64
     mut ts := ""
-    if not interp_mem_lvalue(ip, a, env, arg, addr, ts) or ip.failed or
+    if not interp_mem_lvalue(ip, a, env, n, addr, ts) or ip.failed or
         slot_kind(ip, ts) != SLOT_STRUCT:
         ret false
     end
     out = view_of(ip, a, addr, ts)
     ret true
+end
+
+func through_memory(a &: at.Ast, n: int): bool:
+    mut cur := n
+    until true:
+        nd := at.At(a, cur)
+        if nd.kind == at.AST_INDEX:
+            ret true
+        end
+        if nd.kind != at.AST_MEMBER or nd.a == 0:
+            ret false
+        end
+        base := at.At(a, nd.a)
+        if base.kind != at.AST_THIS and str.EndsWith(base.type_str, "*"):
+            ret true
+        end
+        cur = nd.a
+    end
+end
+
+func memory_operator(ip &: Interp, a &: at.Ast, n: int): bool:
+    nd := at.At(a, n)
+    if nd.kind != at.AST_INDEX or nd.synthetic or nd.a == 0:
+        ret false
+    end
+    ts := at.At(a, nd.a).type_str
+    if str.StartsWith(ts, "Vector<"):
+        ret false
+    end
+    mut def := find_struct(ip, ts)
+    cut := str.Find(ts, "<")
+    if def == 0 and cut > 0:
+        def = find_struct(ip, str.Substr(ts, 0, cut))
+    end
+    ret def != 0 and (struct_method(a, def, "operator_index") != 0 or
+        struct_method(a, def, "operator_index_set") != 0) and through_memory(a, nd.a)
+end
+
+func memory_operator_target(ip &: Interp, a &: at.Ast, n: int): bool:
+    mut cur := n
+    until at.KindOf(a, cur) == at.AST_INDEX or at.KindOf(a, cur) == at.AST_MEMBER:
+        if memory_operator(ip, a, cur):
+            ret true
+        end
+        cur = at.At(a, cur).a
+    end
+    ret false
+end
+
+func pointee_view(ip &: Interp, a &: at.Ast, v: Value): Value:
+    if v.kind == VAL_PTR and v.pe == PTR_STRUCT and v.pa != (0 as i64) and
+        slot_kind(ip, v.s) == SLOT_STRUCT:
+        ret view_of(ip, a, v.pa, v.s)
+    end
+    ret v
+end
+
+func eval_receiver(ip &: Interp, a &: at.Ast, env: int, obj: int): Value:
+    temp := temporary_receiver(a, obj)
+    mut v := val_null()
+    if not temp and place_view(ip, a, env, obj, v):
+        ret v
+    end
+    if ip.failed:
+        ret v
+    end
+    v = eval(ip, a, env, obj)
+    if ip.failed:
+        ret v
+    end
+    if temp:
+        ret receiver_value(ip, a, obj, v)
+    end
+    ret pointee_view(ip, a, v)
 end
 
 func temporary_receiver(a &: at.Ast, obj: int): bool:
@@ -244,7 +297,7 @@ func eval_args(
         mut viewed := false
         if at.At(a, arg).ref_arg and not at.At(a, arg).user_index:
             hold_place_parts(ip, a, env, arg)
-            viewed = ref_view(ip, a, env, arg, v)
+            viewed = not at.At(a, arg).ref_arg_ptr and place_view(ip, a, env, arg, v)
         end
         if not viewed and not ip.failed:
             v = eval(ip, a, env, arg)
@@ -601,21 +654,9 @@ func eval_call(ip &: Interp, a &: at.Ast, env: int, n: int): Value:
             end
         end
         hold_place_parts(ip, a, env, obj)
-        mut recvr := eval(ip, a, env, obj)
+        recvr := eval_receiver(ip, a, env, obj)
         if ip.failed:
             ret val_null()
-        end
-        mut back_addr := 0 as i64
-        mut back_ts := ""
-        if recvr.kind == VAL_PTR and recvr.pe == PTR_STRUCT and recvr.pa != (0 as i64) and
-            slot_kind(ip, recvr.s) == SLOT_STRUCT:
-            back_addr = recvr.pa
-            back_ts = recvr.s
-            recvr = interp_mem_load(ip, a, back_addr, back_ts)
-        end
-        if temporary_receiver(a, obj):
-            recvr = receiver_value(ip, a, obj, recvr)
-            back_addr = 0 as i64
         end
         if not late:
             eval_args(ip, a, env, n, args)
@@ -623,7 +664,7 @@ func eval_call(ip &: Interp, a &: at.Ast, env: int, n: int): Value:
                 ret val_null()
             end
         end
-        ret method_call_values(ip, a, env, n, obj, method, recvr, args, back_addr, back_ts)
+        ret method_call_values(ip, a, env, n, obj, method, recvr, args)
     end
 
     mut fv2 := eval(ip, a, env, callee)
@@ -827,7 +868,7 @@ func eval_node(ip &: Interp, a &: at.Ast, env: int, n: int): Value:
             rt_error(ip, a, n, i18.Tr("'this' used outside a method"))
             ret val_null()
         end
-        ret env_slot_val(ip, this_env, thslot)
+        ret this_value(ip, a, n, env_slot_val(ip, this_env, thslot))
     end
     if k == at.AST_BINARY:
         op := node.op
@@ -976,7 +1017,11 @@ func eval_node(ip &: Interp, a &: at.Ast, env: int, n: int): Value:
         ret member_value(ip, a, n, recvr)
     end
     if k == at.AST_INDEX:
-        mut iav := eval(ip, a, env, node.a)
+        mut iav := val_null()
+        placed := memory_operator(ip, a, n) and place_view(ip, a, env, node.a, iav)
+        if not placed and not ip.failed:
+            iav = eval(ip, a, env, node.a)
+        end
         if ip.failed:
             ret val_null()
         end
@@ -992,7 +1037,9 @@ func eval_node(ip &: Interp, a &: at.Ast, env: int, n: int): Value:
                 denv := find_def_env(ip, m)
                 mut ia := Vector {} as Vector<Value>
                 ia.Push(idx0)
-                iav = receiver_value(ip, a, node.a, iav)
+                if not placed:
+                    iav = receiver_value(ip, a, node.a, iav)
+                end
                 r := call_func(ip, a, m, denv != 0 ? denv : ip.globals, true, iav, ia)
                 ia.Free()
                 ret r
@@ -1509,9 +1556,7 @@ func method_call_values(
     obj: int,
     method: str,
     recvr: Value,
-    args: Vector<Value>,
-    back_addr: i64,
-    back_ts: str
+    args: Vector<Value>
 ): Value:
     onn := at.At(a, obj)
     na2 := args.Len()
@@ -1527,11 +1572,7 @@ func method_call_values(
         end
         if m != 0:
             denv := find_def_env(ip, m)
-            mr := invoke(
-                ip, a, env, n, m, denv != 0 ? denv : ip.globals, true, recvr, args
-            )
-            writeback_receiver(ip, a, env, obj, recvr, back_addr, back_ts)
-            ret mr
+            ret invoke(ip, a, env, n, m, denv != 0 ? denv : ip.globals, true, recvr, args)
         end
         fi := st_find_field(ip, recvr.id, method)
         if fi >= 0:
@@ -1552,11 +1593,9 @@ func method_call_values(
         im2 := find_impl_method(ip, a, stv.type_name, method, na2)
         if im2 != 0:
             denv3 := find_def_env(ip, im2)
-            ir := invoke(
+            ret invoke(
                 ip, a, env, n, im2, denv3 != 0 ? denv3 : ip.globals, true, recvr, args
             )
-            writeback_receiver(ip, a, env, obj, recvr, back_addr, back_ts)
-            ret ir
         end
         rt_error(
             ip,

@@ -87,6 +87,26 @@ func _pstr_n(s: str, n: int, i: int, endpos &: int, err &: Error): str:
     ret str.BufStr(sb)
 end
 
+func _drop_texts(v: value.Value):
+    if value.IsString(v):
+        mem.Free(v.s as void*)
+    else value.IsArray(v):
+        repeat value.ArrayLen(v) in i:
+            _drop_texts(value.ArrayGet(v, i))
+        end
+    else value.IsObject(v):
+        each key, child in v.obj:
+            _drop_texts(child)
+            mem.Free(key as void*)
+        end
+    end
+end
+
+func _drop_tree(v &: value.Value):
+    _drop_texts(v)
+    value.ValueFree(v)
+end
+
 func _pval(s: str, i: int, endpos &: int, err &: Error): value.Value:
     ret _pval_d_n(s, str.ByteLen(s), i, endpos, err, 0)
 end
@@ -113,6 +133,10 @@ func _pval_d_n(s: str, n: int, i: int, endpos &: int, err &: Error, depth: int):
         mut ep := p0
         text := _pstr_n(s, n, p0, ep, err)
         endpos = ep
+        if err.message != "":
+            mem.Free(text as void*)
+            ret value.ValueNull()
+        end
         ret value.ValueString(text)
     end
     if c == 123:
@@ -129,23 +153,39 @@ func _pval_d_n(s: str, n: int, i: int, endpos &: int, err &: Error, depth: int):
                     ErrorKind.UnexpectedEnd, "unexpected end of input", q
                 ) : Error.At(ErrorKind.Syntax, "expected object key", q)
                 endpos = q
-                ret out
+                break
             end
             mut kend := q
             key := _pstr_n(s, n, q, kend, err)
-            if err.message != "": endpos = kend ret out end
+            if err.message != "":
+                mem.Free(key as void*)
+                endpos = kend
+                break
+            end
             q = _skip_ws_n(s, n, kend)
             if q >= n or _ub(bp, q) != 58:
                 err = q >= n ? Error.At(
                     ErrorKind.UnexpectedEnd, "unexpected end of input", q
                 ) : Error.At(ErrorKind.Syntax, "expected ':'", q)
+                mem.Free(key as void*)
                 endpos = q
-                ret out
+                break
             end
             mut vend := q + 1
             v := _pval_d_n(s, n, q + 1, vend, err, depth + 1)
-            if err.message != "": endpos = vend ret out end
-            value.ObjectSet(out, key, v)
+            if err.message != "":
+                mem.Free(key as void*)
+                endpos = vend
+                break
+            end
+            if value.ObjectHas(out, key):
+                mut old := value.ObjectGet(out, key)
+                _drop_tree(old)
+                value.ObjectSet(out, key, v)
+                mem.Free(key as void*)
+            else:
+                value.ObjectSet(out, key, v)
+            end
             q = _skip_ws_n(s, n, vend)
             if q < n and _ub(bp, q) == 44:
                 q++
@@ -159,8 +199,10 @@ func _pval_d_n(s: str, n: int, i: int, endpos &: int, err &: Error, depth: int):
                 ErrorKind.UnexpectedEnd, "unexpected end of input", q
             ) : Error.At(ErrorKind.Syntax, "expected ',' or '}'", q)
             endpos = q
-            ret out
+            break
         end
+        _drop_tree(out)
+        ret value.ValueNull()
     end
     if c == 91:
         mut out := value.NewValueArray()
@@ -172,7 +214,10 @@ func _pval_d_n(s: str, n: int, i: int, endpos &: int, err &: Error, depth: int):
         until true:
             mut vend := q
             v := _pval_d_n(s, n, q, vend, err, depth + 1)
-            if err.message != "": endpos = vend ret out end
+            if err.message != "":
+                endpos = vend
+                break
+            end
             value.ArrayPush(out, v)
             q = _skip_ws_n(s, n, vend)
             if q < n and _ub(bp, q) == 44:
@@ -187,8 +232,10 @@ func _pval_d_n(s: str, n: int, i: int, endpos &: int, err &: Error, depth: int):
                 ErrorKind.UnexpectedEnd, "unexpected end of input", q
             ) : Error.At(ErrorKind.Syntax, "expected ',' or ']'", q)
             endpos = q
-            ret out
+            break
         end
+        _drop_tree(out)
+        ret value.ValueNull()
     end
     if p0 + 4 <= n and _match_at(bp, p0, _bp("true"), 4):
         endpos = p0 + 4
@@ -209,6 +256,7 @@ func _pval_d_n(s: str, n: int, i: int, endpos &: int, err &: Error, depth: int):
         ret value.ValueNull()
     end
     numtext := __jdslice(s, p0, ep)
+    defer mem.Free(numtext as void*)
     endpos = ep
     mut fits := true
     mut v := 0 as i64
@@ -232,7 +280,8 @@ func _parse_i64(text: str, fits &: bool): i64:
     n := str.ByteLen(text)
     mut i := 0
     mut neg := false
-    if n > 0 and str.ByteSub(text, 0, 1) == "-":
+    bp := _bp(text)
+    if n > 0 and _ub(bp, 0) == 45:
         neg = true
         i = 1
     end
@@ -242,7 +291,7 @@ func _parse_i64(text: str, fits &: bool): i64:
     end
     mut acc := 0 as u64
     until i < n:
-        d := (str.ByteSub(text, i, 1).ToInt()) as u64
+        d := (_ub(bp, i) - 48) as u64
         if acc > (limit - d) / 10:
             fits = false
             ret 0
@@ -357,13 +406,14 @@ end
 pub func Decode(text: str): value.Value throw:
     mut err := Error {}
     mut endpos := 0
-    v := _pval(text, 0, endpos, err)
+    mut v := _pval(text, 0, endpos, err)
     if err.message == "":
         p := _skip_ws(text, endpos)
         if p < str.ByteLen(text):
             err = Error.At(
                 ErrorKind.Syntax, "trailing data after JSON value", p
             ).WithCode("json.trailing_data")
+            _drop_tree(v)
         end
     end
     if err.message != "":

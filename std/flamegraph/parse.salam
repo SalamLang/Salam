@@ -1,0 +1,304 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package flamegraph
+
+import str
+
+struct Header:
+    pub comm: str = ""
+    pub event: str = ""
+    pub frame: str = ""
+end
+
+func is_blank_byte(s: str, at: int): bool:
+    if at >= s.Len():
+        ret false
+    end
+    c := s.Substr(at, 1)
+    ret c == " " or c == "\t"
+end
+
+func decimal(s: str): i64:
+    n := s.Len()
+    if n == 0:
+        ret -1
+    end
+    mut v := 0 as i64
+    repeat n in i:
+        c := byte_of(s, i)
+        if not str.IsAsciiDigit(c) or v > (COUNT_MAX - (c - 48)) / 10:
+            ret -1
+        end
+        v = v * 10 + (c - 48)
+    end
+    ret v
+end
+
+func is_hex(s: str): bool:
+    n := s.Len()
+    if n == 0:
+        ret false
+    end
+    repeat n in i:
+        c := byte_of(s, i)
+        if not str.IsAsciiDigit(c) and (c < 97 or c > 102):
+            ret false
+        end
+    end
+    ret true
+end
+
+func is_pid(s: str): bool:
+    n := s.Len()
+    if n == 0 or not str.IsAsciiDigit(byte_of(s, 0)):
+        ret false
+    end
+    repeat n in i:
+        c := byte_of(s, i)
+        if not str.IsAsciiDigit(c) and c != 47:
+            ret false
+        end
+    end
+    ret true
+end
+
+func pid_at(w: Vector<str>): int:
+    repeat w.Len() in i:
+        token := w.Get(i)
+        if i > 0 and token.Len() > 1 and str.EndsWith(token, ":") and str.IsAsciiDigit(
+            byte_of(token, 0)
+        ):
+            before := str.StartsWith(w.Get(i - 1), "[") ? i - 2 : i - 1
+            if before > 0 and is_pid(w.Get(before)):
+                ret before
+            end
+            break
+        end
+    end
+    repeat w.Len() in i:
+        if i > 0 and is_pid(w.Get(i)):
+            ret i
+        end
+    end
+    ret -1
+end
+
+func words(s: str): Vector<str>:
+    out := Vector {} as Vector<str>
+    parts := str.Split(str.Replace(s, "\t", " "), " ")
+    each p in parts:
+        if p.Len() > 0:
+            out.Push(p)
+        end
+    end
+    parts.Free()
+    ret out
+end
+
+func join_words(w: Vector<str>, from: int, upto: int): str:
+    mut out := ""
+    mut i := from
+    until i < upto:
+        if i > from:
+            out += " "
+        end
+        out += w.Get(i)
+        i++
+    end
+    ret out
+end
+
+func header_of(line: str): Header:
+    w := words(line)
+    defer w.Free()
+    n := w.Len()
+    pid := pid_at(w)
+    if pid < 0:
+        ret Header {}
+    end
+    mut at := -1
+    mut i := pid + 1
+    until i < n:
+        token := w.Get(i)
+        if token.Len() > 1 and str.EndsWith(token, ":") and not str.IsAsciiDigit(byte_of(token, 0)):
+            at = i
+            break
+        end
+        i++
+    end
+    if at < 0:
+        ret Header {}
+    end
+    name := w.Get(at)
+    mut frame := ""
+    if at + 2 < n and is_hex(w.Get(at + 1)):
+        frame = frame_of(join_words(w, at + 1, n))
+    end
+    ret Header {
+        comm = join_words(w, 0, pid), event = name.Substr(0, name.Len() - 1), frame = frame
+    }
+end
+
+func without_offset(sym: str): str:
+    cut := str.LastIndex(sym, "+0x")
+    if cut <= 0 or not is_hex(sym.Substr(cut + 3, sym.Len() - cut - 3)):
+        ret sym
+    end
+    ret sym.Substr(0, cut)
+end
+
+func frame_of(line: str): str:
+    sp := str.IndexOf(line, " ")
+    if sp <= 0 or not is_hex(line.Substr(0, sp)):
+        ret ""
+    end
+    mut sym := str.Trim(line.Substr(sp + 1, line.Len() - sp - 1))
+    mut dso := ""
+    if str.EndsWith(sym, ")"):
+        cut := str.LastIndex(sym, " (")
+        if cut >= 0:
+            dso = sym.Substr(cut + 2, sym.Len() - cut - 3)
+            sym = str.Trim(sym.Substr(0, cut))
+        end
+    end
+    sym = without_offset(sym)
+    if sym == "[unknown]" and dso.Len() > 0 and dso != "inlined" and dso != "[unknown]":
+        base := dso.Substr(str.LastIndex(dso, "/") + 1, dso.Len() - str.LastIndex(dso, "/") - 1)
+        ret str.StartsWith(base, "[") ? base : "[" + base + "]"
+    end
+    ret sym
+end
+
+func finish(out &: Profile, comm: str, leaf &: Vector<str>):
+    stack := Vector {} as Vector<str>
+    if comm.Len() > 0:
+        stack.Push(comm)
+    end
+    mut i := leaf.Len() - 1
+    until i >= 0:
+        stack.Push(leaf.Get(i))
+        i--
+    end
+    if leaf.Len() > 0:
+        out.Add(stack, 1 as i64)
+    end
+    stack.Free()
+    leaf.Clear()
+end
+
+@en "ParseFolded"
+@fa "تجزیه تاشده"
+pub func ParseFolded(text: str): Profile:
+    mut out := Profile {}
+    lines := str.Split(text, "\n")
+    each raw in lines:
+        line := str.Trim(raw)
+        if line.Len() == 0 or str.StartsWith(line, "#"):
+            continue
+        end
+        cut := str.LastIndex(line, " ")
+        if cut <= 0:
+            continue
+        end
+        count := decimal(line.Substr(cut + 1, line.Len() - cut - 1))
+        if count <= 0:
+            continue
+        end
+        frames := str.Split(str.Trim(line.Substr(0, cut)), ";")
+        out.Add(frames, count)
+        frames.Free()
+    end
+    lines.Free()
+    ret out
+end
+
+@en "ParsePerfScript"
+@fa "تجزیه خروجی پرف"
+pub func ParsePerfScript(text: str): Profile:
+    mut out := Profile {}
+    mut comm := ""
+    mut event := ""
+    mut open := false
+    mut leaf := Vector {} as Vector<str>
+    lines := str.Split(text, "\n")
+    each line in lines:
+        if str.Trim(line).Len() == 0:
+            if open:
+                finish(out, comm, leaf)
+                open = false
+            end
+            continue
+        end
+        if open and is_blank_byte(line, 0):
+            frame := frame_of(str.Trim(line))
+            if frame.Len() > 0:
+                leaf.Push(frame)
+            end
+            continue
+        end
+        if str.StartsWith(line, "#"):
+            continue
+        end
+        head := header_of(str.Trim(line))
+        if head.event.Len() == 0:
+            continue
+        end
+        if open:
+            finish(out, comm, leaf)
+            open = false
+        end
+        if event.Len() == 0:
+            event = head.event
+        end
+        leaf.Clear()
+        if head.event != event:
+            continue
+        end
+        comm = head.comm
+        open = true
+        if head.frame.Len() > 0:
+            leaf.Push(head.frame)
+        end
+    end
+    if open:
+        finish(out, comm, leaf)
+    end
+    lines.Free()
+    leaf.Free()
+    ret out
+end
+
+@en "Parse"
+@fa "تجزیه"
+pub func Parse(text: str): Profile:
+    lines := str.Split(text, "\n")
+    mut folded := false
+    each raw in lines:
+        line := str.Trim(raw)
+        if line.Len() == 0 or str.StartsWith(line, "#"):
+            continue
+        end
+        cut := str.LastIndex(line, " ")
+        count := cut > 0 ? decimal(line.Substr(cut + 1, line.Len() - cut - 1)) : -1 as i64
+        if count > 0:
+            folded = true
+            break
+        end
+        if count < 0 and header_of(line).event.Len() > 0:
+            break
+        end
+    end
+    lines.Free()
+    ret folded ? ParseFolded(text) : ParsePerfScript(text)
+end

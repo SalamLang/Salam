@@ -18,6 +18,7 @@ mut g_lay_known_comps := Vector {} as Vector<str>
 mut g_lay_pkg_names := Vector {} as Vector<str>
 
 mut g_lay_pkg_progs := Vector {} as Vector<int>
+mut g_lay_pkg_partial := Vector {} as Vector<str>
 mut g_lay_outside_comps := Vector {} as Vector<str>
 
 mut g_lay_sp_hit_node := Vector {} as Vector<int>
@@ -31,6 +32,10 @@ mut g_lay_sp_reported := Vector {} as Vector<str>
 mut g_lay_locals := Vector {} as Vector<str>
 
 mut g_lay_bare_seen := HashMap {} as HashMap<str, bool>
+
+mut g_lay_check_bodies := false
+
+mut g_lay_bodies_complete := false
 
 struct LayCheck:
     pub stack: Vector<int> = Vector {}
@@ -1443,6 +1448,32 @@ func lay_check_play(s &: Sema, a &: at.Ast, aid: int, decls &: Vector<str>):
     decls.Push("play=" + text)
 end
 
+func lay_report_unknown_attr(s &: Sema, a &: at.Ast, aid: int, ei: int, name: str, key: str):
+    mut cands := lay_attr_names_for(ei)
+    mut hint := lay_suggest_from(key, cands)
+    cands.Free()
+    if (str.Equals(name, "href") or str.Equals(name, "src") or str.Equals(
+        name, "source"
+    ) or str.Equals(name, "منبع") or str.Equals(name, "منبع رسانه")) and lay_attr_for(
+        ei, "url"
+    ) >= 0:
+        hint = i18.Tr(
+            "; the address of every element is written 'url', which becomes src or href by itself"
+        )
+    end
+    serr(
+        s,
+        112,
+        span_of(a, aid),
+        co.Format3(
+            i18.Tr("unknown attribute '%s' on '%s'%s"),
+            co.ArgStr(key),
+            co.ArgStr(lay_elem_display(ei)),
+            co.ArgStr(hint)
+        )
+    )
+end
+
 func lay_check_attrs(s &: Sema, a &: at.Ast, el: int, ei: int, ck &: LayCheck):
     saved_file := s.file
     own_file := at.Get(a, el).src_file
@@ -1591,29 +1622,7 @@ func lay_check_attrs_in(s &: Sema, a &: at.Ast, el: int, ei: int, ck &: LayCheck
                     )
                 )
             else:
-                mut cands := lay_attr_names_for(ei)
-                mut hint := lay_suggest_from(key, cands)
-                cands.Free()
-                if (str.Equals(name, "href") or str.Equals(name, "src") or str.Equals(
-                    name, "source"
-                ) or str.Equals(name, "منبع") or str.Equals(name, "منبع رسانه")) and lay_attr_for(
-                    ei, "url"
-                ) >= 0:
-                    hint = i18.Tr(
-                        "; the address of every element is written 'url', which becomes src or href by itself"
-                    )
-                end
-                serr(
-                    s,
-                    112,
-                    span_of(a, aid),
-                    co.Format3(
-                        i18.Tr("unknown attribute '%s' on '%s'%s"),
-                        co.ArgStr(key),
-                        co.ArgStr(lay_elem_display(ei)),
-                        co.ArgStr(hint)
-                    )
-                )
+                lay_report_unknown_attr(s, a, aid, ei, name, key)
             end
             continue
         end
@@ -2354,6 +2363,7 @@ func lay_report_unknown_in(s &: Sema, a &: at.Ast, cid: int, name: str):
     end
     mut names := lay_elem_names()
     mut hint := lay_suggest_from(name, names)
+    sug_for_element()
     names.Free()
     each oc in g_lay_outside_comps:
         if str.Equals(oc, name):
@@ -2875,6 +2885,101 @@ func sema_check_component_attrs(s &: Sema, a &: at.Ast, nid: int):
     end
 end
 
+func lay_body_lowered_attr(name: str): bool:
+    ret str.Equals(name, "bind") or str.Equals(
+        name, "پیوند"
+    ) or str.Equals(name, "key") or lp.IdentEqual(name, "کلید") or str.Equals(
+        name, "include"
+    ) or str.Equals(name, "بگنجان")
+end
+
+func lay_check_body_attrs(s &: Sema, a &: at.Ast, el: int, ei: int):
+    saved_file := sema_use_decl_file(s, a, el)
+    repeat at.ChildCount(a, el) in i:
+        aid := at.Child(a, el, i)
+        if at.KindOf(a, aid) != at.AST_LAYOUT_ATTR:
+            continue
+        end
+        written := at.Get(a, aid).name
+        if str.Len(written) == 0 or lay_body_lowered_attr(written) or lay_is_play(written) or
+            lay_is_handler(written) or StyleAttrIsEvent(a, aid):
+            continue
+        end
+        if str.Equals(g_lay_elems.Get(ei).key, "link") and (str.Equals(written, "to") or str.Equals(
+            written, "مقصد"
+        )):
+            continue
+        end
+        lay_localize_attr(a, aid)
+        name := at.Get(a, aid).name
+        at.SetName(a, aid, written)
+        if ResolveStyleAttr(name).ok:
+            continue
+        end
+        mut key := lay_attr_key_for(ei, name)
+        if str.Len(key) == 0:
+            key = name
+        end
+        pl := lay_pseudo_prefix_len(name)
+        if pl > 0 and lay_attr_for(ei, key) < 0:
+            key = str.Substr(name, pl, str.Len(name) - pl)
+        end
+        if str.Equals(key, "content") or lay_attr_for(ei, key) >= 0 or lay_attr_known(key):
+            continue
+        end
+        lay_report_unknown_attr(s, a, aid, ei, name, key)
+    end
+    s.file = saved_file
+end
+
+func lay_check_body_branch(s &: Sema, a &: at.Ast, nid: int, ck &: LayCheck):
+    n := at.Get(a, nid)
+    lay_check_body_names(s, a, n.b, ck)
+    if n.kind == at.AST_IF and n.c != 0:
+        if at.KindOf(a, n.c) == at.AST_IF:
+            lay_check_body_branch(s, a, n.c, ck)
+        else:
+            lay_check_body_names(s, a, n.c, ck)
+        end
+    end
+end
+
+func lay_check_body_names(s &: Sema, a &: at.Ast, nid: int, ck &: LayCheck):
+    if nid == 0:
+        ret
+    end
+    repeat at.ChildCount(a, nid) in i:
+        cid := at.Child(a, nid, i)
+        k := at.KindOf(a, cid)
+        if k == at.AST_IF or k == at.AST_EACH:
+            lay_check_body_branch(s, a, cid, ck)
+            continue
+        end
+        if k != at.AST_LAYOUT_ELEMENT:
+            continue
+        end
+        cn := at.Get(a, cid)
+        if not lay_is_component(ck, cn.name) and lay_state_name(cn.name):
+            continue
+        end
+        mut ei := -1
+        head := str.Len(cn.name) > 0 ? byte_at(cn.name, 0) : 0
+        if not (head >= 65 and head <= 90) and not lay_is_component(
+            ck, cn.name
+        ) and not lay_is_slot_placeholder(cn.name):
+            ei = lay_resolve_elem(a, cid, ck.stack)
+            if ei >= 0:
+                lay_check_body_attrs(s, a, cid, ei)
+            else not ck.unexpanded and (head >= 97 and head <= 122 or (g_lay_bodies_complete and head >= 128)):
+                lay_report_unknown(s, a, cid, cn.name)
+            end
+        end
+        ck.stack.Push(ei)
+        lay_check_body_names(s, a, cid, ck)
+        _p := ck.stack.Pop()
+    end
+end
+
 func sema_check_layout_component(s &: Sema, a &: at.Ast, nid: int):
     if at.KindOf(a, nid) == at.AST_LAYOUT_COMPONENT:
         lay_check_pascal_name(s, a, nid)
@@ -2905,6 +3010,9 @@ func sema_check_layout_component(s &: Sema, a &: at.Ast, nid: int):
     ck.top = at.Get(a, nid).a
     lay_comp_check_items(s, a, at.Get(a, nid).a, ck)
     sema_check_component_attrs(s, a, nid)
+    if g_lay_check_bodies:
+        lay_check_body_names(s, a, at.Get(a, nid).a, ck)
+    end
 end
 
 // lay_hook_returns reports a `ret` with a value in the body of a hook,
@@ -3401,4 +3509,9 @@ pub func LayoutLooseAttrHelp(name: str): str:
         i18.Tr("put it inside an element, for example 'box: %s = ... end'"),
         co.ArgStr(str.Replace(name, "_", " "))
     )
+end
+
+pub func LayoutCheckComponentBodies(all_known: bool):
+    g_lay_check_bodies = true
+    g_lay_bodies_complete = all_known
 end

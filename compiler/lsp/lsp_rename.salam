@@ -1,0 +1,273 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package lsp
+
+import str
+import io
+import encoding.value
+
+include co "../sal_core.salam"
+include i18 "../i18n.salam"
+
+const RN_MAX_CHECKED := 8
+
+struct RnEdit:
+    pub uri: str = ""
+    pub line: int = 0
+    pub ch: int = 0
+    pub ech: int = 0
+    pub text: str = ""
+    pub pre: int = 0
+    pub post: bool = false
+end
+
+func rn_units(s: str): int:
+    ret utf16_units(s, 0, str.Len(s))
+end
+
+func rn_old_text(uri: str): str:
+    i := doc_index(uri)
+    if i >= 0:
+        ret g_docs.Get(i).text
+    end
+    ret io.ReadFile(uri_to_path(uri))
+end
+
+func rn_apply(text: str, uri: str, edits &: Vector<RnEdit>): str:
+    mut li := line_index(text)
+    mut starts := Vector {} as Vector<int>
+    mut picks := Vector {} as Vector<int>
+    defer starts.Free()
+    defer picks.Free()
+    repeat edits.Len() in k:
+        e := edits.Get(k)
+        if not str.Equals(e.uri, uri):
+            continue
+        end
+        at_ := li_offset(li, e.line, e.ch)
+        mut j := starts.Len()
+        until j > 0 and starts.Get(j - 1) > at_:
+            j--
+        end
+        starts.Push(0)
+        picks.Push(0)
+        mut m := starts.Len() - 1
+        until m > j:
+            starts.Set(m, starts.Get(m - 1))
+            picks.Set(m, picks.Get(m - 1))
+            m--
+        end
+        starts.Set(j, at_)
+        picks.Set(j, k)
+    end
+    mut out := ""
+    mut from := 0
+    repeat starts.Len() in n:
+        e2 := edits.Get(picks.Get(n))
+        a := starts.Get(n)
+        out = out + str.Substr(text, from, a - from) + e2.text
+        from = li_offset(li, e2.line, e2.ech)
+    end
+    li_free(li)
+    ret out + str.Substr(text, from, str.Len(text) - from)
+end
+
+func rn_moved(
+    uri: str,
+    line: int,
+    ch: int,
+    renamed: bool,
+    width: int,
+    edits &: Vector<RnEdit>
+): int:
+    mut out := ch
+    repeat edits.Len() in k:
+        e := edits.Get(k)
+        if e.line != line or not str.Equals(e.uri, uri):
+            continue
+        end
+        if e.ch < ch:
+            out += rn_units(e.text) - (e.ech - e.ch)
+        else e.ch == ch:
+            if renamed:
+                out += e.pre
+            else e.post:
+                out += width + 3
+            end
+        end
+    end
+    ret out
+end
+
+func rn_links(
+    snap: value.Value,
+    uri: str,
+    key: str,
+    width: int,
+    edits &: Vector<RnEdit>,
+    moved: bool,
+    out &: HashMap<str, bool>,
+    order &: Vector<str>
+):
+    refs := obj(snap, "refs")
+    decls := obj(snap, "decls")
+    if not value.IsArray(refs) or not value.IsArray(decls):
+        ret
+    end
+    repeat value.ArrayLen(refs) in i:
+        rv := value.ArrayGet(refs, i)
+        r := obj(rv, "r")
+        k := vint(rv, "d", -1)
+        if k < 0 or k >= value.ArrayLen(decls):
+            continue
+        end
+        dv := value.ArrayGet(decls, k)
+        renamed := moved and str.Equals(decl_key(dv), key)
+        line := arr_int(r, 0)
+        mut ch := arr_int(r, 1)
+        if moved:
+            ch = rn_moved(uri, line, ch, renamed, width, edits)
+        end
+        mut target := vstr(dv, "name")
+        if value.ObjectHas(dv, "loc"):
+            loc := obj(dv, "loc")
+            file := path_to_uri(vstr(dv, "file"))
+            tl := arr_int(loc, 0)
+            mut tc := arr_int(loc, 1)
+            if moved:
+                tc = rn_moved(file, tl, tc, renamed, width, edits)
+            end
+            target = file + ":" + str.FromInt(tl as i64) + ":" + str.FromInt(tc as i64)
+        end
+        link := str.FromInt(line as i64) + ":" + str.FromInt(ch as i64) + ">" + target
+        if not out.Has(link):
+            out.Put(link, true)
+            order.Push(link)
+        end
+    end
+end
+
+func rn_same_links(
+    before: value.Value,
+    after: value.Value,
+    uri: str,
+    key: str,
+    width: int,
+    edits &: Vector<RnEdit>
+): bool:
+    mut was := HashMap {} as HashMap<str, bool>
+    mut now := HashMap {} as HashMap<str, bool>
+    mut wanted := Vector {} as Vector<str>
+    mut found := Vector {} as Vector<str>
+    defer was.Free()
+    defer now.Free()
+    defer wanted.Free()
+    defer found.Free()
+    rn_links(before, uri, key, width, edits, true, was, wanted)
+    rn_links(after, uri, key, width, edits, false, now, found)
+    if wanted.Len() != found.Len():
+        ret false
+    end
+    each n in wanted:
+        if not now.Has(n):
+            ret false
+        end
+    end
+    ret true
+end
+
+func rn_new_error(before: value.Value, after: value.Value): str:
+    mut had := HashMap {} as HashMap<str, int>
+    mut has := HashMap {} as HashMap<str, int>
+    defer had.Free()
+    defer has.Free()
+    mut old_errors := 0
+    mut new_errors := 0
+    rf_count(before, had, old_errors)
+    rf_count(after, has, new_errors)
+    diags := obj(after, "diags")
+    if new_errors == 0 or not value.IsArray(diags):
+        ret ""
+    end
+    repeat value.ArrayLen(diags) in i:
+        dv := value.ArrayGet(diags, i)
+        if vint(dv, "severity", 1) != 1:
+            continue
+        end
+        code := vstr(dv, "code") + ":1"
+        if not had.Has(code) or has.Get(code) > had.Get(code):
+            ret vstr(dv, "message")
+        end
+    end
+    ret ""
+end
+
+func rename_problem(key: str, newname: str, edits &: Vector<RnEdit>): str:
+    mut uris := Vector {} as Vector<str>
+    mut olds := Vector {} as Vector<str>
+    mut news := Vector {} as Vector<str>
+    defer uris.Free()
+    defer olds.Free()
+    defer news.Free()
+    repeat edits.Len() in k:
+        u := edits.Get(k).uri
+        mut seen := false
+        each have in uris:
+            if str.Equals(have, u):
+                seen = true
+            end
+        end
+        if not seen and uris.Len() < RN_MAX_CHECKED:
+            old := rn_old_text(u)
+            uris.Push(u.Copy())
+            news.Push(rn_apply(old, u, edits))
+            olds.Push(old)
+        end
+    end
+    i18.SetMsgLang(g_messages)
+    repeat uris.Len() in n:
+        mut was := Doc {}
+        was.uri = uris.Get(n)
+        was.path = uri_to_path(was.uri)
+        was.text = olds.Get(n)
+        before := rf_worker(was, "")
+        if value.IsNull(before):
+            continue
+        end
+        mut paths := ""
+        mut texts := ""
+        repeat uris.Len() in o:
+            if o != n:
+                sep := str.Len(paths) > 0 ? "," : ""
+                paths = paths + sep + jq(uri_to_path(uris.Get(o)))
+                texts = texts + sep + jq(news.Get(o))
+            end
+        end
+        mut now := was
+        now.text = news.Get(n)
+        after := rf_worker(now, ",\"over_paths\":[" + paths + "],\"over_texts\":[" + texts + "]")
+        i18.SetMsgLang(g_messages)
+        if value.IsNull(after):
+            ret i18.Tr("the result could not be checked")
+        end
+        broken := rn_new_error(before, after)
+        if str.Len(broken) > 0:
+            ret broken
+        end
+        if not rn_same_links(before, after, uris.Get(n), key, rn_units(newname), edits):
+            ret i18.Tr("the name would then refer to something else")
+        end
+    end
+    ret ""
+end

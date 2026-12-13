@@ -68,7 +68,7 @@ looks impossible, the answer is usually already in `tests/`, `std/` or `docs/`.
   `obj`, `llvm`, `serve`, `bundle`, `run`, `new`, `init`,
   `add`, `remove`, `update`, `deps`, `install`, `uninstall`, `search`,
   `format`, `doc`, `translate`, `sql check`, `sql generate`, `page` (REPL),
-  `debug`, `memcheck`, `inspect`, `cli` (REPL), `upgrade`, `upgrade-std` (std/ only), `version`.
+  `debug`, `memcheck`, `profile`, `inspect`, `cli` (REPL), `upgrade`, `upgrade-std` (std/ only), `version`.
 - **Backends and targets**: the C backend is the default for `build`, `run`
   and `obj` and cross-compiles with `--target=<triple>`; `salam llvm` emits
   LLVM IR (`--backend=llvm` builds with it, 32-bit aware, `docs/PLATFORMS.md`);
@@ -558,11 +558,27 @@ m := HashMap {} as HashMap<str, int>
 Nested generics work: `Vector<Vector<int>>`, `HashMap<str, Vector<Point>>`
 and deeper all compile on every backend.
 
-Assigning a Vector or HashMap (`w := v`) copies its header, not its storage,
-so both names share the elements while each keeps its own length (on the JS
-backend they share the length too). Use `copy()`
-or `deep_copy()` (Persian `رونوشت` and `رونوشت عمیق`) when you need an
-independent value:
+Assigning a Vector or HashMap (`w := v`), passing it by value and returning it
+all copy its header, not its storage, so both names share the elements while
+each keeps its own length. That includes what a method, a function or `[]`
+hands back: `shelf.Items()` is a copy of the header of `shelf.items`.
+
+Growing a copy (`Push`, `Insert`, `Put`) may move the storage and free what the
+original still points to, so the checker rejects it (E258): using the original
+afterwards, growing a temporary such as `shelf.Items().Push(1)` or
+`add(shelf.Items())`, and returning while a field, global or parameter still
+points at the old storage. Grow the original (`shelf.items.Push(1)`, or pass it
+to a `&:` parameter), store the grown copy back (`shelf.items = w`), or grow a
+`.Copy()`. An element read with `Get` and bound to a name is not tracked, so
+store it back after growing it (`v.Set(i, row)`, `m.Put(k, row)`).
+
+`Pop`, `Clear` and `RemoveAt` never move storage. Through a copy they change
+only that copy's length: the original keeps its length, and after `RemoveAt` it
+sees the shifted elements. The JavaScript output does not keep a separate
+length, so there the original sees the new length too.
+
+Use `copy()` or `deep_copy()` (Persian `رونوشت` and `رونوشت عمیق`) when you
+need an independent value:
 
 | Call               | Result                                                                  |
 | ------------------ | ----------------------------------------------------------------------- |

@@ -40,6 +40,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Changed
 
+- A build with the package cache copies the generated code into its per-package units in whole runs, not one byte at a time, which makes it slightly faster (#5160).
 - Smaller JavaScript for web apps that repeat markup (#5034, #4796): in a minified web build (the default), markup that appears in more than one place, such as a shared component or a stateless layout wrapped around every route, is written once and the view code refers to it. The rendered HTML is unchanged. On a generated app with 17 routes whose layout holds a 400 line footer, `index.js` goes from 790 KB to 94 KB (304 KB to 32 KB gzipped). Apps with little repeated markup, such as the example projects, stay within a few hundred bytes of their old size.
 - With `--libc=salam`, `cbrt`, `exp2`, `sinh`, `cosh`, `tanh`, `asin` and `acos` are much faster: each has a short path in double precision that returns when rounding is certain and otherwise takes the old double-double one, so results are unchanged. These seven now return a quiet NaN for a signaling NaN argument. See docs/LIBC.md.
 - `--release` builds with `--libc=salam` take about half the time and give programs a quarter smaller: the native backend no longer compiles the libc functions a program never reaches. A hello world builds in 1.05 s instead of 2.16 s and is 28 KB instead of 37 KB; the 46 benchmark programs print the same output as before.

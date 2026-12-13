@@ -228,23 +228,17 @@ func ws_note_sources(
     end
 end
 
-func ws_bind(wc &: WsCtx, a &: at.Ast, nid: int, locals: Vector<str>):
-    n := at.Get(a, nid)
-    if n.kind == at.AST_EXPR_STMT:
-        ws_bind(wc, a, n.a, locals)
-        ret
+func ws_alias_add(wc &: WsCtx, name: str, src: int):
+    repeat wc.alias_name.Len() in k:
+        if wc.alias_src.Get(k) == src and str.Equals(wc.alias_name.Get(k), name):
+            ret
+        end
     end
-    mut name := ""
-    mut init := 0
-    if n.kind == at.AST_VAR_DECL:
-        name = n.name
-        init = n.a
-    else n.kind == at.AST_ASSIGN and ws_is_local(a, n.a, locals):
-        name = at.Get(a, n.a).name
-        init = n.b
-    else:
-        ret
-    end
+    wc.alias_name.Push(name)
+    wc.alias_src.Push(src)
+end
+
+func ws_bind(wc &: WsCtx, a &: at.Ast, name: str, init: int, locals: Vector<str>):
     mut srcs := Vector {} as Vector<int>
     defer srcs.Free()
     ln_rx_sources(a, init, locals, srcs)
@@ -253,14 +247,59 @@ func ws_bind(wc &: WsCtx, a &: at.Ast, nid: int, locals: Vector<str>):
         if ln_rx_local(locals, root):
             repeat wc.alias_name.Len() in k:
                 if str.Equals(wc.alias_name.Get(k), root):
-                    wc.alias_name.Push(name)
-                    wc.alias_src.Push(wc.alias_src.Get(k))
+                    ws_alias_add(wc, name, wc.alias_src.Get(k))
                 end
             end
         else:
-            wc.alias_name.Push(name)
-            wc.alias_src.Push(src)
+            ws_alias_add(wc, name, src)
         end
+    end
+end
+
+func ws_locals(a &: at.Ast, nid: int, locals &: Vector<str>):
+    if nid == 0:
+        ret
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_LAMBDA:
+        ln_rx_params(a, nid, locals)
+    end
+    if (n.kind == at.AST_VAR_DECL or n.kind == at.AST_EACH or n.kind == at.AST_REPEAT) and
+        str.Len(n.name) > 0:
+        locals.Push(n.name)
+    end
+    if n.kind == at.AST_EACH and n.c != 0 and at.KindOf(a, n.c) == at.AST_IDENTIFIER:
+        locals.Push(at.Get(a, n.c).name)
+    end
+    ws_locals(a, n.a, locals)
+    ws_locals(a, n.b, locals)
+    ws_locals(a, n.c, locals)
+    ws_locals(a, n.d, locals)
+    repeat n.list.Len() in i:
+        ws_locals(a, n.list.Get(i), locals)
+    end
+end
+
+func ws_aliases(wc &: WsCtx, a &: at.Ast, nid: int, locals: Vector<str>):
+    if nid == 0:
+        ret
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_VAR_DECL:
+        ws_bind(wc, a, n.name, n.a, locals)
+    end
+    if n.kind == at.AST_ASSIGN and ws_is_local(a, n.a, locals):
+        ws_bind(wc, a, at.Get(a, n.a).name, n.b, locals)
+    end
+    if n.kind == at.AST_EACH:
+        ws_bind(wc, a, n.name, n.a, locals)
+    end
+    ws_aliases(wc, a, n.a, locals)
+    ws_aliases(wc, a, n.b, locals)
+    ws_aliases(wc, a, n.c, locals)
+    ws_aliases(wc, a, n.d, locals)
+    repeat n.list.Len() in i:
+        ws_aliases(wc, a, n.list.Get(i), locals)
     end
 end
 
@@ -299,7 +338,8 @@ func ws_writes(
         repeat n.list.Len() in i:
             arg := n.list.Get(i)
             if ln_rx_root(a, arg) == 0:
-                if callee.kind != at.AST_MEMBER or not ln_rx_ro_name(callee.name):
+                if callee.kind != at.AST_LAMBDA and
+                    (callee.kind != at.AST_MEMBER or not ln_rx_ro_name(callee.name)):
                     if not ln_rx_member_keeps(a, nid, i, locals, wc.contained):
                         ws_note_sources(r, wc, a, arg, locals, insts)
                     end
@@ -313,7 +353,7 @@ func ws_writes(
                     refp = 1
                 end
             else callee.kind == at.AST_LAMBDA:
-                refp = 0
+                refp = ws_is_local(a, arg, locals) ? 1 : 0
             else ln_rx_member_keeps(a, nid, i, locals, wc.contained):
                 refp = 0
             end
@@ -343,7 +383,6 @@ func ws_block(r &: LnReact, wc &: WsCtx, a &: at.Ast, blk: int, locals0: Vector<
         wc.contained.Clear()
         ln_rx_contained(a, sid, false, locals, wc.contained)
         ws_writes(r, wc, a, sid, locals, insts)
-        ws_bind(wc, a, sid, locals)
         each inst in insts:
             items.Push(ws_touch_stmt(a, inst, sid))
             changed = true
@@ -419,6 +458,16 @@ func ws_func(r &: LnReact, wc &: WsCtx, a &: at.Ast, fid: int):
     ln_rx_params(a, fid, locals)
     wc.alias_name.Clear()
     wc.alias_src.Clear()
+    mut declared := ln_rx_clone_locals(locals)
+    defer declared.Free()
+    ws_locals(a, f.a, declared)
+    until true:
+        before := wc.alias_name.Len()
+        ws_aliases(wc, a, f.a, declared)
+        if wc.alias_name.Len() == before:
+            break
+        end
+    end
     ws_visit(r, wc, a, f.a, locals)
 end
 

@@ -33,7 +33,12 @@ for target in x86_64-linux-gnu i686-linux-musl x86_64-w64-windows-gnu i686-w64-w
             fail=1
             continue
         fi
-        objdump -d -M intel --no-show-raw-insn "$d/n.o" >"$d/n.dis"
+        if ! objdump -d -M intel --no-show-raw-insn "$d/n.o" >"$d/n.dis"; then
+            echo "FAIL $target $f (objdump failed)"
+            rm -f "$d/n.dis"
+            fail=1
+            continue
+        fi
         echo "$f" >"$d/name"
     done
     python3 -I - "$work/$target" "$target" <<'PY' || fail=1

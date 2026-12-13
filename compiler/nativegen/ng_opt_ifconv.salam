@@ -154,12 +154,67 @@ func feeds_address(g &: Ng, v: int): bool:
     ret v >= 0 and v < g.addr_taint.Len() and g.addr_taint[v]
 end
 
-func phis_selectable(g &: Ng, j: int): bool:
+func loads_value(g &: Ng, v: int): bool:
+    ret v >= 0 and g.v_kind[v] == VK_INS and g.i_op[g.v_def[v]] == OP_LOAD
+end
+
+func is_header_phi(g &: Ng, v: int, h: int): bool:
+    if v < 0 or g.v_kind[v] != VK_INS:
+        ret false
+    end
+    d := g.v_def[v]
+    ret g.i_op[d] == OP_PHI and g.i_blk[d] == h
+end
+
+func search_step(g &: Ng, b: int, j: int): bool:
+    if g.arch != NG_ARCH_A64 or g.off_bsel:
+        ret false
+    end
+    c := g.i_a[g.b_last[b]]
+    latch := g.b_last[j]
+    if c < 0 or g.v_kind[c] != VK_INS or latch < 0 or g.i_op[latch] != OP_BR:
+        ret false
+    end
+    test := g.v_def[c]
+    if g.i_op[test] != OP_ICMP or (not loads_value(g, g.i_a[test]) and not loads_value(g, g.i_b[test])):
+        ret false
+    end
+    h := g.i_b[latch]
+    head := g.b_last[h]
+    if head < 0 or g.i_op[head] != OP_CBR:
+        ret false
+    end
+    hc := g.i_a[head]
+    if hc < 0 or g.v_kind[hc] != VK_INS:
+        ret false
+    end
+    bound := g.v_def[hc]
+    if g.i_op[bound] != OP_ICMP or not is_header_phi(g, g.i_a[bound], h) or
+        not is_header_phi(g, g.i_b[bound], h):
+        ret false
+    end
+    lo := g.v_def[g.i_a[bound]]
+    hi := g.v_def[g.i_b[bound]]
+    mut i := g.b_first[j]
+    mut n := 0
+    until i >= 0 and g.i_op[i] == OP_PHI:
+        if phi_val_for(g, lo, j) != g.i_res[i] and phi_val_for(g, hi, j) != g.i_res[i]:
+            ret false
+        end
+        n++
+        i = g.i_next[i]
+    end
+    ret n == 2
+end
+
+func phis_selectable(g &: Ng, b: int, j: int): bool:
+    search := search_step(g, b, j)
     mut i := g.b_first[j]
     mut any := false
     until i >= 0 and g.i_op[i] == OP_PHI:
         t := g.i_ty[i]
-        if is_agg(g, t) or (is_flt(g, t) and g.arch != NG_ARCH_X64) or feeds_address(g, g.i_res[i]):
+        if is_agg(g, t) or (is_flt(g, t) and g.arch != NG_ARCH_X64) or
+            (not search and feeds_address(g, g.i_res[i])):
             ret false
         end
         any = true
@@ -209,7 +264,7 @@ func if_convert_block(g &: Ng, b: int): bool:
             end
         end
     end
-    if j < 0 or j == b or not phis_selectable(g, j) or
+    if j < 0 or j == b or not phis_selectable(g, b, j) or
         not flt_phis_minmax(g, j, c, tside >= 0 ? tside : b, fside >= 0 ? fside : b):
         ret false
     end
@@ -348,7 +403,7 @@ func chain_fold(g &: Ng, b: int): bool:
         else g.b_npred[x] == 1 and arm_to(g, x, j):
             ok = pure_small(g, f, 4)
         end
-        if not ok or j == b or not phis_selectable(g, j):
+        if not ok or j == b or not phis_selectable(g, b, j):
             continue
         end
         mut i := g.b_first[t]

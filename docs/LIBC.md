@@ -190,11 +190,12 @@ three-field layout there.
 exact value, which is better than glibc gives for `tan`, `asin`, `acos`,
 `sinh`, `cosh`, `tanh` and `cbrt`. Each function has two paths:
 
-1. A fast path evaluates with lookup tables (`2^(j/128)` for `exp`,
-   reciprocals and their logarithms for `log`, `sin` and `cos` at multiples of
-   1/64, `atan` at multiples of 1/8) and carries a bound on its own error. When
-   the result rounds the same way at both ends of that bound (Ziv's test), it
-   is returned.
+1. A fast path evaluates with lookup tables (`2^(j/128)` for `exp` and what is
+   built on it, reciprocals and their logarithms for `log`, `sin` and `cos` at
+   multiples of 1/64 for the trigonometric functions, `asin` and `acos`, `atan`
+   at multiples of 1/8), a Newton iteration for `cbrt` and a series for `sinh`
+   and `tanh` below 0.25, and carries a bound on its own error. When the result
+   rounds the same way at both ends of that bound (Ziv's test), it is returned.
 2. Otherwise the value is computed again in double-double arithmetic (about
    106 bits) and rounded once.
 
@@ -206,7 +207,9 @@ Checked against `mpmath` at 300 bits on 60,000 random arguments and 1,084
 hand-picked ones (huge, tiny, subnormal, signed zeros, infinities, NaN,
 overflow and underflow edges): every result was correctly rounded. glibc
 2.43 was one or two units in the last place away on 2,984 of the random
-ones, mostly in `cbrt`, `sinh`, `cosh` and `tanh`.
+ones, mostly in `cbrt`, `sinh`, `cosh` and `tanh`. Some subnormal results of
+`exp` and `exp2` are still one unit off
+([#5362](https://github.com/SalamLang/Salam/issues/5362)).
 
 Speed, best of 7 runs of one million calls on a busy 6-core x86_64 machine,
 in ns a call (glibc in brackets): `exp` 31 (6), `log` 27 (5), `pow` 86 (14),

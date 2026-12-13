@@ -1,0 +1,270 @@
+@en "flamegraph"
+@fa "نمودار شعله"
+package flamegraph
+
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+import str
+import sort
+
+const SEP := "\x01"
+const COUNT_MAX := 9223372036854775807 as i64
+
+@en "Frame"
+@fa "قاب"
+pub struct Frame:
+    @en "name"
+    @fa "نام"
+    pub name: str = ""
+    @en "location"
+    @fa "مکان"
+    pub location: str = ""
+    @en "self_samples"
+    @fa "نمونه‌های خود"
+    pub self_samples: i64 = 0
+    @en "total_samples"
+    @fa "نمونه‌های کل"
+    pub total_samples: i64 = 0
+end
+
+@en "Profile"
+@fa "نمایه"
+pub struct Profile:
+    stacks: Vector<str> = Vector {}
+    counts: Vector<i64> = Vector {}
+    index: HashMap<str, int> = HashMap {}
+    labels: HashMap<str, str> = HashMap {}
+    places: HashMap<str, str> = HashMap {}
+    samples: i64 = 0
+
+    func resolve(keys &: Vector<str>, sums &: HashMap<str, i64>):
+        each i, key in this.stacks:
+            frames := str.Split(key, SEP)
+            mut joined := ""
+            each j, frame in frames:
+                if j > 0:
+                    joined += SEP
+                end
+                joined += this.labels.Has(frame) ? this.labels.Get(frame) : frame
+            end
+            frames.Free()
+            if sums.Has(joined):
+                sums.Put(joined, sums.Get(joined) + this.counts.Get(i))
+            else:
+                sums.Put(joined, this.counts.Get(i))
+                keys.Push(joined)
+            end
+        end
+        sort.Sort(keys)
+    end
+
+    @en "Add"
+    @fa "افزودن"
+    pub func Add(stack: Vector<str>, count: i64):
+        if stack.Len() == 0 or count <= 0 or count > COUNT_MAX - this.samples:
+            ret
+        end
+        mut key := ""
+        each i, frame in stack:
+            if i > 0:
+                key += SEP
+            end
+            key += clean_frame(frame)
+        end
+        if this.index.Has(key):
+            at := this.index.Get(key)
+            this.counts.Set(at, this.counts.Get(at) + count)
+        else:
+            this.index.Put(key, this.stacks.Len())
+            this.stacks.Push(key)
+            this.counts.Push(count)
+        end
+        this.samples += count
+    end
+
+    @en "Samples"
+    @fa "شمار نمونه‌ها"
+    pub func Samples(): i64:
+        ret this.samples
+    end
+
+    @en "Relabel"
+    @fa "برچسب‌گذاری"
+    pub func Relabel(frame: str, label: str, location: str):
+        clean := clean_frame(label)
+        this.labels.Put(clean_frame(frame), clean)
+        this.places.Put(clean, location)
+    end
+
+    @en "Free"
+    @fa "آزادسازی"
+    pub func Free():
+        this.stacks.Free()
+        this.counts.Free()
+        this.index.Free()
+        this.labels.Free()
+        this.places.Free()
+        this.samples = 0 as i64
+    end
+
+    @en "Folded"
+    @fa "تاشده"
+    pub func Folded(): str:
+        mut keys := Vector {} as Vector<str>
+        mut sums := HashMap {} as HashMap<str, i64>
+        this.resolve(
+            keys, sums
+        )
+        mut sb := str.NewBuilder()
+        each key in keys:
+            str.BufAppend(sb, str.Replace(key, SEP, ";"))
+            str.BufAppend(sb, " ")
+            str.BufAppendInt(sb, sums.Get(key))
+            str.BufAppend(sb, "\n")
+        end
+        out := str.BufStr(sb)
+        str.BufFree(sb)
+        ret out
+    end
+
+    @en "Hottest"
+    @fa "داغ‌ترین‌ها"
+    pub func Hottest(limit: int): Vector<Frame>:
+        mut keys := Vector {} as Vector<str>
+        mut sums := HashMap {} as HashMap<str, i64>
+        this.resolve(
+            keys, sums
+        )
+        names := Vector {} as Vector<str>
+        slot := HashMap {} as HashMap<str, int>
+        seen := HashMap {} as HashMap<str, int>
+        own_counts := Vector {} as Vector<i64>
+        totals := Vector {} as Vector<i64>
+        each k, key in keys:
+            count := sums.Get(key)
+            frames := str.Split(key, SEP)
+            each i, frame in frames:
+                if not slot.Has(frame):
+                    slot.Put(frame, names.Len())
+                    seen.Put(frame, -1)
+                    names.Push(frame)
+                    own_counts.Push(0 as i64)
+                    totals.Push(0 as i64)
+                end
+                at := slot.Get(frame)
+                if seen.Get(frame) != k:
+                    seen.Put(frame, k)
+                    totals.Set(at, totals.Get(at) + count)
+                end
+                if i == frames.Len() - 1:
+                    own_counts.Set(at, own_counts.Get(at) + count)
+                end
+            end
+            frames.Free()
+        end
+        out := Vector {} as Vector<Frame>
+        each at, name in names:
+            frame := Frame {
+                name = name,
+                location = this.places.Has(name) ? this.places.Get(name) : "",
+                self_samples = own_counts.Get(at),
+                total_samples = totals.Get(at)
+            }
+            out.Push(frame)
+        end
+        sort.SortBy(out, (a: Frame, b: Frame): ret hotter(a, b) end)
+        until limit > 0 and out.Len() > limit:
+            out.Pop()
+        end
+        ret out
+    end
+
+    @en "Table"
+    @fa "جدول"
+    pub func Table(limit: int): str:
+        mut sb := str.NewBuilder()
+        str.BufAppend(sb, "  self%  total%      self     total  function\n")
+        hot := this.Hottest(limit)
+        each f in hot:
+            str.BufAppend(sb, pad_left(percent(f.self_samples, this.samples), 7))
+            str.BufAppend(sb, pad_left(percent(f.total_samples, this.samples), 8))
+            str.BufAppend(sb, pad_left("" + f.self_samples, 10))
+            str.BufAppend(sb, pad_left("" + f.total_samples, 10))
+            str.BufAppend(sb, "  ")
+            str.BufAppend(sb, f.name)
+            if f.location.Len() > 0:
+                str.BufAppend(sb, "  ")
+                str.BufAppend(sb, f.location)
+            end
+            str.BufAppend(sb, "\n")
+        end
+        out := str.BufStr(sb)
+        str.BufFree(sb)
+        ret out
+    end
+
+    @en "Svg"
+    @fa "اس‌وی‌جی"
+    pub func Svg(title: str): str:
+        if this.samples == 0:
+            ret ""
+        end
+        mut keys := Vector {} as Vector<str>
+        mut sums := HashMap {} as HashMap<str, i64>
+        this.resolve(
+            keys, sums
+        )
+        ret render(title, keys, sums, this.places, this.samples)
+    end
+end
+
+func clean_frame(frame: str): str:
+    ret str.Replace(str.Replace(frame, SEP, " "), ";", ":")
+end
+
+func share(part: i64, whole: i64, scale: i64): i64:
+    mut p := part
+    mut w := whole
+    until w > COUNT_MAX / scale:
+        p /= 10
+        w /= 10
+    end
+    ret p * scale / w
+end
+
+func hotter(a: Frame, b: Frame): bool:
+    if a.self_samples != b.self_samples:
+        ret a.self_samples > b.self_samples
+    end
+    if a.total_samples != b.total_samples:
+        ret a.total_samples > b.total_samples
+    end
+    ret a.name < b.name
+end
+
+func percent(part: i64, whole: i64): str:
+    if whole <= 0:
+        ret "0.00"
+    end
+    x := (share(part, whole, 20000 as i64) + 1) / 2
+    frac := x % 100
+    ret "" + (x / 100) + (frac < 10 ? ".0" : ".") + frac
+end
+
+func pad_left(s: str, width: int): str:
+    if s.Len() >= width:
+        ret " " + s
+    end
+    ret str.Repeat(" ", width - s.Len()) + s
+end

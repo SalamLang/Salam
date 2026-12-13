@@ -629,6 +629,7 @@ Also built since:
   `--error-format=json`). A fix marked safe (imports, a needless `mut`, the
   foreign keywords) is applied in place by `salam check --fix`, which then
   checks again; guesses such as did-you-mean are never applied on their own.
+- Extract variable (`refactor.extract.variable`), with the same checks.
 - Extract function (`refactor.extract.function`): data flow from sema's
   symbols over an unlowered parse, the rewritten file analyzed again before the
   edit is offered, and `codeAction/resolve` for clients that have it

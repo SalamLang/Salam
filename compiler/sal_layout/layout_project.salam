@@ -311,6 +311,40 @@ func lo_proj_attach(ex &: LoExpand, a &: at.Ast, root: int, dir: str):
     lo_proj_attach_dir(ex, a, root, dir, "stores")
 end
 
+func lo_proj_shared_file(path: str, own: bool, out &: Vector<str>):
+    mut a := at.NewAst()
+    defer at.FreeAst(a)
+    mut prog := 0
+    was := lg.PauseRecord()
+    _pack := lo_focus_parse(a, path, prog)
+    lg.ResumeRecord(was)
+    if prog == 0:
+        ret
+    end
+    repeat at.ChildCount(a, prog) in i:
+        d := at.Get(a, at.Child(a, prog, i))
+        if d.kind == at.AST_LAYOUT_COMPONENT:
+            continue
+        end
+        if d.kind == at.AST_LAYOUT_BLOCK:
+            repeat at.ChildCount(a, at.Child(a, prog, i)) in j:
+                v := at.Get(a, at.Child(a, at.Child(a, prog, i), j))
+                if v.kind == at.AST_VAR_DECL:
+                    out.Push(str.Clone(v.name))
+                end
+            end
+        else d.kind == at.AST_IMPORT:
+            local := lo_hp_local(d)
+            dot := str.LastIndex(local, ".")
+            out.Push(str.Substr(local, dot + 1, str.Len(local) - dot - 1))
+        else own and d.kind == at.AST_FUNC_DEF and not d.is_pub and not d.is_server:
+            continue
+        else d.name.Len() > 0:
+            out.Push(str.Clone(d.name))
+        end
+    end
+end
+
 func lo_proj_web_inject(a &: at.Ast, lb: int):
     if lb == 0 or g_lo_proj_server.Len() == 0:
         ret
@@ -621,4 +655,27 @@ end
 
 pub func SetSingleFile(enabled: bool):
     g_lo_single_file = enabled
+end
+
+pub func ProjectSharedNames(root: str, target: str, out &: Vector<str>):
+    g_lo_proj_seen.Clear()
+    main_file := pth.PathNormalize(pth.PathJoin(root, "main.salam"))
+    if not str.Equals(main_file, target):
+        lo_proj_shared_file(main_file, false, out)
+    end
+    each role in ["server", "stores"]:
+        dir := pth.PathJoin(root, role)
+        if not os.IsDir(dir):
+            continue
+        end
+        mut files := Vector {} as Vector<str>
+        lo_proj_list(dir, role + "/", 0, files)
+        each rel in files:
+            path := pth.PathNormalize(sm.ResolveImport(root, rel))
+            if not str.Equals(path, target):
+                lo_proj_shared_file(path, true, out)
+            end
+        end
+        files.Free()
+    end
 end

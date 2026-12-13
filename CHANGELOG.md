@@ -65,6 +65,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- `salam check` of a single page file now reports unknown elements and attributes inside a component body (E111, E112), as the build does (#5324).
 - The interpreter (`--backend=vm` and `--backend=tree`) passes a number, bool, string or pointer that lies in raw memory to a `&:` parameter by reference (`set(p.n, p)`, `bump(v[0])`): it was copied in and stored back when the function returned, so writes made meanwhile were not seen and then overwritten (#5359).
 - The interpreter (`--backend=vm` and `--backend=tree`) calls `operator_index` and `operator_index_set` of a struct in raw memory on the memory itself (`rows[0][1] = v`, `p.row[1]` through a pointer): a write was made on a copy and lost (#5358).
 - The interpreter (`--backend=vm` and `--backend=tree`) runs a method on a struct in raw memory on the memory itself, like a native build: it used to run on a copy that was stored back when the method returned, so `this` did not see writes made through other pointers meanwhile (a stop flag set by another thread, for one) and overwrote them. `this` handed on as a pointer (`ret this`, `this.me = this`, `list.Push(this)`, `this == other`, `mem.Free(this as void*)`) is now that pointer and not a copy of the struct (#5253).

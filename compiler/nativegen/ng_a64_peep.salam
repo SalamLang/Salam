@@ -23,6 +23,8 @@ const A64_OFF_UMULL := 16384
 const A64_OFF_WFUSE := 32768
 const A64_OFF_NZ := 262144
 const A64_OFF_SXZ := 524288
+const A64_OFF_DIRECT := 33554432
+const A64_OFF_DEFER := 16777216
 const A64_EXT_UXTW := 0x4000
 const A64_EXT_SXTW := 0xC000
 const A64_MULH_U := 512
@@ -98,6 +100,12 @@ func a64_off_bits(off: str): int:
     if str.Contains(off, "a64sxz"):
         b |= A64_OFF_SXZ
     end
+    if str.Contains(off, "a64direct"):
+        b |= A64_OFF_DIRECT
+    end
+    if str.Contains(off, "a64defer"):
+        b |= A64_OFF_DEFER
+    end
     ret b
 end
 
@@ -156,6 +164,98 @@ func a64_three_op(g &: Ng):
         g.mc.vsrc[j] = s
         g.mc.op[i] = M_NOP
     end
+end
+
+func a64_retargets(g &: Ng, k: int): bool:
+    op := g.mc.op[k]
+    cc := g.mc.cc[k]
+    if op == M_FOP_RR or op == M_FOP_RM:
+        ret true
+    end
+    if g.mc.sz[k] < 4 or g.mc.mk[k] != MK_NONE:
+        ret false
+    end
+    if op == M_ALU_RR and cc == ALU_XOR and g.mc.r0[k] == g.mc.r1[k]:
+        ret false
+    end
+    if op == M_ALU_RR or op == M_ALU_RI:
+        ret cc == ALU_ADD or cc == ALU_SUB or cc == ALU_AND or cc == ALU_OR or cc == ALU_XOR
+    end
+    if op == M_SHIFT_RI:
+        ret cc == SH_SHL or cc == SH_SHR or cc == SH_SAR
+    end
+    ret op == M_CMOV or (op == M_IMUL_RR and cc == 0)
+end
+
+func a64_direct_def(g &: Ng, m: int, s: int, r: int): int:
+    mut uses := Vector {} as Vector<int>
+    mut defs := Vector {} as Vector<int>
+    mut k := m - 1
+    mut steps := 0
+    mut found := -1
+    until k >= 0 and steps < 8:
+        op := g.mc.op[k]
+        if op == M_LABEL or op == M_JMP or op == M_JCC or op == M_CALL or op == M_CALLR:
+            break
+        end
+        if op != M_NOP:
+            mi_regs(g, k, uses, defs)
+            if a64_has(defs, r):
+                if a64_retargets(g, k) and defs.Len() == 1:
+                    found = k
+                end
+                break
+            end
+            if a64_has(uses, r) or a64_has(uses, s) or a64_has(defs, s):
+                break
+            end
+            steps++
+        end
+        k--
+    end
+    uses.Free()
+    defs.Free()
+    ret found
+end
+
+func a64_direct(g &: Ng):
+    if not a64_on(g, A64_OFF_DIRECT) or g.fv_val.Len() > 0:
+        ret
+    end
+    mut lpos := Vector {} as Vector<int>
+    a64_label_pos(g, lpos)
+    mut lin := Vector {} as Vector<i64>
+    a64_liveness(g, lpos, lin)
+    repeat g.mc.op.Len() in m:
+        op := g.mc.op[m]
+        if (op != M_MOV_RR and op != M_FMOV_RR) or g.mc.sz[m] < 4 or g.mc.mk[m] != MK_NONE:
+            continue
+        end
+        s := g.mc.r0[m]
+        r := g.mc.r1[m]
+        fp := op == M_FMOV_RR
+        if s == r or r == RAX or r == RDX or r == XMM0 or r == XMM0 + 1:
+            continue
+        end
+        if fp and (s < XMM0 or r < XMM0):
+            continue
+        end
+        if not fp and (not a64_gpr(s) or not a64_gpr(r)):
+            continue
+        end
+        k := a64_direct_def(g, m, s, r)
+        if k < 0 or (not fp and g.mc.sz[m] < g.mc.sz[k]) or
+            not a64_dead_after(g, lpos, lin, m, r):
+            continue
+        end
+        if g.mc.vsrc[k] < 0:
+            g.mc.vsrc[k] = g.mc.r0[k]
+        end
+        g.mc.r0[k] = s
+        g.mc.op[m] = M_NOP
+    end
+    lpos.Free()
+    lin.Free()
 end
 
 func a64_fp_three_op(g &: Ng):

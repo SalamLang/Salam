@@ -3,13 +3,13 @@
  *
  * AUTHORS is a plain file: one `<commits> <name>` line per person, written by
  * tools/generate_authors.salam from git history. This module turns it into the
- * wall of contributors the page shows: one equal circle per person, with the
- * aggregate line underneath it.
+ * single line under the wall and decides whether the wall has anything to show.
  *
- * The page deliberately carries no ranking: no names on the wall (only
- * initials), no per-person commit counts, no shares and no medals. A first
- * commit is worth as much as the hundredth, so every tile is the same size
- * and the same weight.
+ * The wall itself is one image: contrib.rocks draws the grid of GitHub avatars
+ * for the repository, so the page always shows the faces GitHub currently
+ * reports and never keeps a second copy of them. Everything around it stays
+ * flat on purpose -- no names, no per-person commit counts, no shares and no
+ * medals: a first commit is worth exactly as much as the hundredth.
  *
  * The arithmetic is still conservative where it remains:
  *
@@ -18,12 +18,12 @@
  *   - a row whose count does not fit an int is dropped rather than clamped,
  *     and the number of dropped rows is kept in Report.skipped;
  *   - a name can be withheld through the SKIP list below; its commits are left
- *     out of the totals too, so the caption never counts someone the wall does
- *     not show.
+ *     out of the totals too, so the line under the wall never counts someone
+ *     the page was asked not to name.
  *
- * AUTHORS is normally already sorted, but a file can be edited by hand, so the
- * wall keeps that order: equal counts keep the order they had. The wall is
- * uniform, so the order carries no visible weight.
+ * AUTHORS is normally already sorted, but a file can be edited by hand, so
+ * the order of the file is kept: equal counts keep the order they had. The
+ * wall is uniform, so that order carries no visible weight.
  */
 
 package contributors
@@ -33,14 +33,19 @@ import str
 import sort
 import template
 
-include strings "strings.salam"
-
 /*
- * Names to leave off the wall. Comma-separated, compared case-insensitively
- * against the whole name; empty by default. A withheld contributor's commits
- * stay out of the caption as well, so the page never reports a total it hides.
+ * Names to leave off the line under the wall. Comma-separated, compared
+ * case-insensitively against the whole name; empty by default. A withheld
+ * contributor's commits stay out of the caption as well, so the page never
+ * reports a total it hides.
  */
 pub const SKIP := ""
+
+/*
+ * The wall image. contrib.rocks builds it from the repository's contributor
+ * list on every request, so there is no local avatar file to keep in step.
+ */
+pub const WALL_IMAGE := "https://contrib.rocks/image?repo=SalamLang/Salam"
 
 pub struct Author:
     pub rank: int = 0
@@ -55,8 +60,6 @@ pub struct Report:
     pub bots: int = 0
     pub skipped: int = 0
     pub ignored: int = 0
-    pub avatars: HashMap<str, str> = HashMap {} as HashMap<str, str>
-    pub logins: HashMap<str, str> = HashMap {} as HashMap<str, str>
 end
 
 /*
@@ -239,40 +242,7 @@ pub func Load(path: str): Report:
     if not fs.Exists(path):
         ret Report {}
     end
-    report := Parse(fs.ReadText(path))
-    /* Optional sidecar: one "name=login=https://…" line per contributor whose
-     * GitHub account is known. The wall links each circle to that account and
-     * shows its picture; without it the circles keep their initials, so the
-     * page never depends on this file. */
-    sidecar := path + ".avatars"
-    if fs.Exists(sidecar):
-        lines := str.Split(fs.ReadText(sidecar), "\n")
-        defer lines.Free()
-        each raw in lines:
-            line := str.Trim(raw)
-            if line.Len() == 0 or str.StartsWith(line, "#"):
-                continue
-            end
-            at := line.Find("=")
-            if at <= 0:
-                continue
-            end
-            name := str.Trim(str.Substr(line, 0, at))
-            rest := str.Trim(str.Substr(line, at + 1, line.Len() - at - 1))
-            sep := rest.Find("=")
-            if sep <= 0:
-                continue
-            end
-            login := str.Trim(str.Substr(rest, 0, sep))
-            url := str.Trim(str.Substr(rest, sep + 1, rest.Len() - sep - 1))
-            if name.Len() == 0 or login.Len() == 0 or url.Len() == 0:
-                continue
-            end
-            report.logins.Put(str.Clone(name), str.Clone(login))
-            report.avatars.Put(str.Clone(name), str.Clone(url))
-        end
-    end
-    ret report
+    ret Parse(fs.ReadText(path))
 end
 
 /* Persian digits for the aggregate line; the wall itself carries none. */
@@ -289,64 +259,20 @@ pub func Share(report: Report, commits: int): str:
     ret percent(report.total, commits)
 end
 
-/* The first letters of the first and last word: "Dadmehr Emami" -> "DE". */
-pub func Initials(name: str): str:
-    words := str.Fields(name)
-    defer words.Free()
-    mut first := ""
-    mut last := ""
-    each word in words:
-        if first == "":
-            first = word
-        end
-        last = word
-    end
-    mut out := str.NewBuilder()
-    defer str.BufFree(out)
-    if first == "":
-        ret ""
-    end
-    str.BufAppend(out, str.CharAtIndex(first, 0))
-    if last != first:
-        str.BufAppend(out, str.CharAtIndex(last, 0))
-    else first.Len() > 1:
-        // A single-word name still gets two letters, so every circle on the
-        // wall keeps the same shape; a name of one letter keeps its only letter.
-        str.BufAppend(out, str.CharAtIndex(first, 1))
-    end
-    ret str.Upper(str.BufStr(out))
-end
-
 /* ===================== markup ===================== */
 
 /*
- * The wall is HTML for the static generator: one circle per contributor, each
- * either carrying a profile picture from the optional sidecar or the initials
- * of the name. Labels and URLs are escaped because they reach the page as HTML.
- */
-
-/*
- * One equal circle per contributor, in AUTHORS order. The circle carries the
- * initials of the name -- enough to tell people apart, not enough to rank
- * them -- and nothing else: no count, no share, no position.
+ * The wall is one image, not a list of tiles: contrib.rocks renders the grid of
+ * GitHub avatars for this repository from the contributor API, so the page
+ * always matches what GitHub reports and keeps no copy of any avatar here.
+ * The label doubles as the alt text, so a reader who cannot load the image
+ * still learns what the wall is.
  */
 pub func WallHTML(report: Report, label: str): str:
-    mut b := str.NewBuilder()
-    defer str.BufFree(b)
-    str.BufAppend(b, `<div class="avatars" role="list" aria-label="` + html_text(label) + `">`)
-    each author in report.authors:
-        url := strings.At(report.avatars, author.name)
-        login := strings.At(report.logins, author.name)
-        if url != "" and login != "":
-            str.BufAppend(b, `<div class="avatar" role="listitem"><a class="avatar-link" href="https://github.com/` + html_text(login) + `" aria-label="` + html_text(author.name) + `"><img class="avatar-img" src="` + html_text(url) + `" alt="" width="52" height="52"></a></div>`)
-        else url != "":
-            str.BufAppend(b, `<div class="avatar" role="listitem"><img class="avatar-img" src="` + html_text(url) + `" alt="" width="52" height="52"></div>`)
-        else:
-            str.BufAppend(b, `<div class="avatar" role="listitem"><span>` + html_text(Initials(author.name)) + `</span></div>`)
-        end
+    if report.people == 0:
+        ret ""
     end
-    str.BufAppend(b, `</div>`)
-    ret str.BufStr(b)
+    ret `<div class="avatars"><img class="avatar-wall" src="` + html_text(WALL_IMAGE) + `" alt="` + html_text(label) + `"></div>`
 end
 
 /* The one line under the wall: how many people, how many commits in all. */

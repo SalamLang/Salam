@@ -147,6 +147,12 @@ storage the others name. E258 reports it in four places:
 The fix is always one of: grow the original (directly or through `&:`), store
 the grown copy back, or grow a `.Copy()`.
 
+Growth behind a pointer (`this.cache.ips.Put` where `cache` is a `Cache*`) is
+not counted as growth of a copy: every copy reads the one header behind the
+pointer. The return rule reports a path only when every buffer it may hold there
+was grown away from, so rotating generations (`old = cur`, `cur = HashMap {}`,
+then `cur.Put`) stays legal.
+
 `Pop`, `Clear` and `RemoveAt` change only the header's count and never move
 storage, so they are allowed through a copy. The original keeps its own count,
 and after `RemoveAt` it reads the shifted elements. JavaScript emits a `Vector`

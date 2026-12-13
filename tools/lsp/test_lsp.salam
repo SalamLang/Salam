@@ -1814,6 +1814,51 @@ func project(exe: str):
     mem.Free(muri as void*)
 end
 
+func server_rss_kb(pid: int): int:
+    each line in str.Split(fs.ReadText("/proc/" + pid + "/status"), "\n"):
+        if line.StartsWith("VmRSS:"):
+            ret str.ToInt(line.Substr(6, line.Len() - 9).Trim())
+        end
+    end
+    ret 0
+end
+
+func memory_stays_flat(exe: str):
+    if not SALAM_OS_LINUX:
+        ret
+    end
+    mut s := start_std(exe)
+    _init := initialize(s, json.Str(uri_of(g_root)), "{}", "")
+    uri := uri_of(g_root + "/tests/lsp/qf/memory.salam")
+    mut b := str.NewBuilder()
+    repeat 40 in i:
+        str.BufAppend(
+            b, "func f" + i + "(n: int): int:\n    m := n + " + i + "\n    ret m\nend\n\n"
+        )
+    end
+    str.BufAppend(b, "func main:\n    println f0(1)\nend\n")
+    text := str.BufStr(b)
+    str.BufFree(b)
+    did_open(s, uri, text)
+    _first := s.diagnostics(uri)
+    mut before := 0
+    repeat 45 in i:
+        did_change(s, uri, i + 2, text + "\n")
+        _d := s.diagnostics(uri)
+        _t := s.request("textDocument/semanticTokens/full", doc_id(uri))
+        if i == 9:
+            before = server_rss_kb(s.ch.pid)
+        end
+    end
+    after := server_rss_kb(s.ch.pid)
+    check(
+        "memory: 35 edits do not pile up in the server",
+        before > 0 and after - before < 20000,
+        "VmRSS grew from " + before + " kB to " + after + " kB"
+    )
+    _code := s.stop()
+end
+
 func pull_and_colors(exe: str):
     mut s := start_std(exe)
     init := initialize(
@@ -2530,6 +2575,7 @@ func main:
 
     switch_lint(exe)
     project(exe)
+    memory_stays_flat(exe)
     pull_and_colors(exe)
     extract_component_tests(exe)
     rename_tests(exe)

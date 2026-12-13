@@ -44,7 +44,7 @@ checked, and none of them is an interpreter bug:
     interop/ffi_libm is a variadic extern, which it refuses with a clear
     error, and interop/redis_demo (en and fa) wants a live redis server.
 
-    general/websocket_wss_loopback fails because std/tls enforces a 15s
+    general/websocket_wss_loopback fails because std/tls enforces a 10s
     handshake read deadline (HANDSHAKE_READ_TIMEOUT_MS in std/tls/record)
     and the interpreted crypto needs about 75s a side, so the peer tears the
     connection down mid-handshake. The ssl/ section, which is not in the

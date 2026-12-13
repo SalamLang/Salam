@@ -59,7 +59,11 @@ docker run -d -p 127.0.0.1:8080:8080 --read-only --tmpfs /tmp:size=256m salam-mc
 ```
 
 Or run `salam-mcp --http` directly; it listens on `SALAM_MCP_HOST:SALAM_MCP_PORT`
-and serves MCP at `/mcp`, a setup page at `/` and `GET /health` for probes.
+and serves MCP at `/mcp`, a setup page at `/` and `GET /health` for probes. A server
+that signs people in for `https://mcp.salamlang.ir/mcp` sends a browser that opens
+`/` to the guide on the Salam site,
+[en.salamlang.ir/mcp](https://en.salamlang.ir/mcp/) or, when it prefers Persian,
+[www.salamlang.ir/mcp](https://www.salamlang.ir/mcp/).
 `salam-mcp --health` exits 0 when a local server answers, for container
 health checks.
 

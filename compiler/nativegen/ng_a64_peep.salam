@@ -25,6 +25,9 @@ const A64_OFF_NZ := 262144
 const A64_OFF_SXZ := 524288
 const A64_OFF_DIRECT := 33554432
 const A64_OFF_DEFER := 16777216
+const A64_OFF_CINC := 2097152
+const A64_OFF_XADD := 67108864
+const A64_OFF_MADD := 8388608
 const A64_EXT_UXTW := 0x4000
 const A64_EXT_SXTW := 0xC000
 const A64_MULH_U := 512
@@ -34,6 +37,7 @@ const A64_UMULL := 514
 const A64_FX_CB := 99
 const A64_FU_MADD := 1
 const A64_FU_SHOP := 2
+const A64_FU_CSINC := 3
 
 func a64_off_bits(off: str): int:
     mut b := 0
@@ -105,6 +109,15 @@ func a64_off_bits(off: str): int:
     end
     if str.Contains(off, "a64defer"):
         b |= A64_OFF_DEFER
+    end
+    if str.Contains(off, "a64cinc"):
+        b |= A64_OFF_CINC
+    end
+    if str.Contains(off, "a64xadd"):
+        b |= A64_OFF_XADD
+    end
+    if str.Contains(off, "a64madd"):
+        b |= A64_OFF_MADD
     end
     ret b
 end
@@ -682,12 +695,20 @@ func a64_fuse(g &: Ng, a &: A64):
     msub := a64_on(g, A64_OFF_MSUB)
     shop := a64_on(g, A64_OFF_SHOP)
     ext := a64_on(g, A64_OFF_EXT) and a64_on(g, A64_OFF_RRO)
-    if not msub and not shop and not ext:
+    cinc := a64_on(g, A64_OFF_CINC)
+    if not msub and not shop and not ext and not cinc:
         lpos.Free()
         ret
     end
     mut lin := Vector {} as Vector<i64>
     a64_liveness(g, lpos, lin)
+    if cinc:
+        repeat n in c:
+            if g.mc.op[c] == M_CMOV:
+                a64_fold_inc(g, a, lpos, lin, c)
+            end
+        end
+    end
     repeat n in j:
         if a.skip[j]:
             continue
@@ -706,15 +727,17 @@ func a64_fuse(g &: Ng, a &: A64):
         until k < n and g.mc.op[k] == M_NOP:
             k++
         end
-        if k >= n or a.skip[k] or g.mc.op[k] != M_ALU_RR or g.mc.mk[k] != MK_NONE or
-            g.mc.sz[k] != g.mc.sz[j] and not a64_low_fuse(g, j, k):
+        if k >= n or a.skip[k] or not (a64_sum_lea(g, k) or
+            (g.mc.op[k] == M_ALU_RR and g.mc.mk[k] == MK_NONE)) or
+                g.mc.sz[k] != g.mc.sz[j] and not a64_low_fuse(g, j, k):
             continue
         end
-        ck := g.mc.cc[k]
+        lea := g.mc.op[k] == M_LEA
+        ck := lea ? ALU_ADD : g.mc.cc[k]
         t := g.mc.r0[j]
         d := g.mc.r0[k]
-        x := a64_src(g, k)
-        y := g.mc.r1[k]
+        x := lea ? g.mc.mb[k] : a64_src(g, k)
+        y := lea ? g.mc.mi[k] : g.mc.r1[k]
         if not a64_gpr(t) or not a64_gpr(d) or not a64_gpr(x) or not a64_gpr(y) or x == y:
             continue
         end
@@ -728,9 +751,10 @@ func a64_fuse(g &: Ng, a &: A64):
         if other < 0 or not (ck == ALU_ADD or ck == ALU_SUB or (shf and commutes)):
             continue
         end
-        if flags_needed(g, k) or (d != t and not a64_dead_after(g, lpos, lin, k, t)):
+        if (not lea and flags_needed(g, k)) or (d != t and not a64_dead_after(g, lpos, lin, k, t)):
             continue
         end
+        g.mc.cc[k] = ck
         a.fu[k] = mul ? A64_FU_MADD : A64_FU_SHOP
         a.fa[k] = j
         a.fc[k] = other
@@ -738,6 +762,99 @@ func a64_fuse(g &: Ng, a &: A64):
     end
     lpos.Free()
     lin.Free()
+end
+
+func a64_is_inc(g &: Ng, k: int): bool:
+    op := g.mc.op[k]
+    if op == M_ALU_RI:
+        ret g.mc.cc[k] == ALU_ADD and g.mc.imm[k] == (1 as i64) and g.mc.mk[k] == MK_NONE and
+            not flags_needed(g, k)
+    end
+    ret op == M_LEA and g.mc.mk[k] == MK_BI and g.mc.md[k] == (1 as i64) and g.mc.mb[k] >= 0
+end
+
+func a64_inc_def(g &: Ng, a &: A64, i: int, r: int): int:
+    mut uses := Vector {} as Vector<int>
+    mut defs := Vector {} as Vector<int>
+    mut k := i - 1
+    mut steps := 0
+    mut found := -1
+    until k >= 0 and steps < 8:
+        op := g.mc.op[k]
+        if op == M_LABEL or op == M_JMP or op == M_JCC or op == M_CALL or op == M_CALLR or
+            a.skip[k] or a.fu[k] != 0:
+            break
+        end
+        if op != M_NOP:
+            mi_regs(g, k, uses, defs)
+            if a64_has(defs, r):
+                if a64_is_inc(g, k):
+                    found = k
+                end
+                break
+            end
+            if a64_has(uses, r):
+                break
+            end
+            steps++
+        end
+        k--
+    end
+    uses.Free()
+    defs.Free()
+    ret found
+end
+
+func a64_fold_inc(g &: Ng, a &: A64, lpos &: Vector<int>, lin &: Vector<i64>, i: int):
+    d := a64_src(g, i)
+    s := g.mc.r1[i]
+    if d == s or not a64_gpr(d) or not a64_gpr(s) or g.mc.sz[i] < 4 or
+        a_cond(g.mc.cc[i], producer_kind(g, i)) >= 14:
+        ret
+    end
+    mut flip := 0
+    mut k := a64_inc_def(g, a, i, d)
+    if k >= 0 and d != g.mc.r0[i] and not a64_dead_after(g, lpos, lin, i, d):
+        k = -1
+    end
+    if k < 0:
+        k = a64_inc_def(g, a, i, s)
+        if k < 0 or (s != g.mc.r0[i] and not a64_dead_after(g, lpos, lin, i, s)):
+            ret
+        end
+        flip = 1
+    end
+    if g.mc.sz[k] != g.mc.sz[i]:
+        ret
+    end
+    if g.mc.op[k] == M_LEA:
+        g.mc.md[k] = 0 as i64
+    else:
+        g.mc.imm[k] = 0 as i64
+    end
+    a.fu[i] = A64_FU_CSINC
+    a.fc[i] = flip
+end
+
+func a64_csinc(g &: Ng, a &: A64, i: int):
+    mut c := a_cond(g.mc.cc[i], producer_kind(g, i))
+    d := axr(g.mc.r0[i])
+    mut rn := axr(g.mc.r1[i])
+    mut rm := axr(a64_src(g, i))
+    if a.fc[i] == 1:
+        rn = rm
+        rm = axr(g.mc.r1[i])
+    end
+    b := g.mc.sz[i] == 8 ? (0x9A800400 as i64) : (0x1A800400 as i64)
+    if a.fc[i] == 1:
+        c ^= 1
+    end
+    aw(a, b | ((c as i64) << (12 as i64)) | rd_rn_rm(d, rn, rm))
+end
+
+func a64_sum_lea(g &: Ng, k: int): bool:
+    ret a64_on(g, A64_OFF_XADD) and g.mc.op[k] == M_LEA and g.mc.mk[k] == MK_BI and
+        g.mc.md[k] == (0 as i64) and g.mc.ms[k] == 1 and g.mc.mb[k] >= 0 and g.mc.mi[k] >= 0
 end
 
 func a64_low_fuse(g &: Ng, j: int, k: int): bool:

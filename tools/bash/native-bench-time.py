@@ -2,10 +2,10 @@
 """Times the programs tools/bash/native-bench-stage.sh built.
 
 For each benchmark the builds with and without the vectorizers must print the
-same, and a clang build that prints something else is reported and left out of
-the comparison. Every build is then run NATIVE_BENCH_REPS times (11 by
-default), taking turns so a slow spell of a shared machine hits all of them.
-The times are for reading: only a differing output of the two native builds, a
+same, and so must the clang build where there is one; a clang build that
+disagrees is left out of the timing. Every build is then run NATIVE_BENCH_REPS
+times (11 by default), taking turns so a slow spell of a shared machine hits all
+of them. The times are for reading: only a differing output of any two builds, a
 failed run or a failed build gives a non-zero exit status.
 
 Usage: native-bench-time.py <dir> [runner]
@@ -103,9 +103,15 @@ def geomean(values):
 
 
 def show_difference(expected, got):
-    for label, text in (("expected", expected), ("got", got)):
-        lines = text.decode("utf-8", "replace").splitlines()
-        print("    %s (exit and first lines): %s" % (label, lines[:4]))
+    lines = [output[1].decode("utf-8", "replace").splitlines() for output in (expected, got)]
+    first = 0
+    while first < min(len(lines[0]), len(lines[1])) and lines[0][first] == lines[1][first]:
+        first += 1
+    for label, output, text in (("expected", expected, lines[0]), ("got", got, lines[1])):
+        print(
+            "    %s (exit %s, from line %d): %s"
+            % (label, output[0], first + 1, text[first : first + 4])
+        )
 
 
 def measure(directory, builds, runner):
@@ -128,12 +134,12 @@ def measure(directory, builds, runner):
             continue
         if outputs["on"] != outputs["off"]:
             print("FAIL %s: the vectorized build prints something else" % name)
-            show_difference(outputs["off"][1], outputs["on"][1])
+            show_difference(outputs["off"], outputs["on"])
             differ.append(name)
             continue
         if "clang" in outputs and outputs["clang"] != outputs["on"]:
-            print("::warning::%s: the native and clang builds print different output" % name)
-            show_difference(outputs["clang"][1], outputs["on"][1])
+            print("::error::%s: the native and clang builds print different output" % name)
+            show_difference(outputs["clang"], outputs["on"])
             mismatch.append(name)
             del commands["clang"]
         order = sorted(commands)
@@ -262,7 +268,7 @@ def main():
             len(unbuilt),
         )
     )
-    return 1 if differ or broken or unbuilt or not results else 0
+    return 1 if differ or mismatch or broken or unbuilt or not results else 0
 
 
 if __name__ == "__main__":

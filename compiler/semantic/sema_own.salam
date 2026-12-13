@@ -1686,6 +1686,229 @@ func ow_arg_kept(s &: Sema, call: int, slot: int): bool:
     ret su_flag(s.sp_keep, s, fi, slot)
 end
 
+func ow_grown_copy_slot(s &: Sema, a &: at.Ast, call: int, fi: int, slot: int): bool:
+    if slot <= 0 or not su_flag(s.sp_grow, s, fi, slot):
+        ret false
+    end
+    d := su_call_decl(s, call)
+    if d == 0 or slot - 1 >= at.ChildCount(a, d):
+        ret false
+    end
+    pn := at.Child(a, d, slot - 1)
+    ret pn != 0 and not at.At(a, pn).is_ref
+end
+
+func ow_adds(s &: Sema, call: int, slot: int): bool:
+    fi := su_fn_idx(s, su_call_decl(s, call))
+    ret fi >= 0 and slot < su_np(s, fi) and su_flag(s.sp_adds, s, fi, slot)
+end
+
+func ow_site_adds(s &: Sema, a &: at.Ast, site: int): bool:
+    if at.KindOf(a, site) != at.AST_CALL:
+        ret false
+    end
+    callee := at.At(a, site).a
+    if callee != 0 and at.KindOf(a, callee) == at.AST_MEMBER:
+        recv := at.At(a, callee).a
+        if recv != 0 and ow_is_container(at.At(a, recv).type_str) and
+            ow_is_grow(at.At(a, callee).name, at.At(a, recv).type_str):
+            ret true
+        end
+    end
+    repeat at.ChildCount(a, site) + 1 in slot:
+        if ow_effect(s, site, slot) == SU_GROW and ow_adds(s, site, slot):
+            ret true
+        end
+    end
+    ret false
+end
+
+func ow_arg_handed_on(s &: Sema, call: int, slot: int): bool:
+    fi := su_fn_idx(s, su_call_decl(s, call))
+    ret fi >= 0 and slot < su_np(s, fi) and su_flag(s.sp_keep, s, fi, slot)
+end
+
+func ow_lasting(s &: Sema, o &: Ow, a &: at.Ast, e: int): bool:
+    mut cur := e
+    until cur != 0:
+        k := at.KindOf(a, cur)
+        if k == at.AST_CAST or k == at.AST_MEMBER:
+            cur = at.At(a, cur).a
+        else:
+            break
+        end
+    end
+    if cur == 0:
+        ret false
+    end
+    k2 := at.KindOf(a, cur)
+    if k2 == at.AST_IDENTIFIER or k2 == at.AST_THIS or
+        (k2 == at.AST_INDEX and not at.At(a, cur).user_index):
+        ret true
+    end
+    ret ow_temp_alias(s, o, a, cur)
+end
+
+func ow_temp_alias(s &: Sema, o &: Ow, a &: at.Ast, e: int): bool:
+    mut cur := e
+    until cur != 0:
+        k := at.KindOf(a, cur)
+        if k == at.AST_CAST:
+            cur = at.At(a, cur).a
+        else k == at.AST_MEMBER:
+            base := at.At(a, cur).a
+            if base == 0 or str.EndsWith(at.At(a, base).type_str, "*"):
+                ret false
+            end
+            cur = base
+        else:
+            break
+        end
+    end
+    if cur == 0 or str.EndsWith(at.At(a, cur).type_str, "*"):
+        ret false
+    end
+    if at.KindOf(a, cur) == at.AST_TERNARY:
+        ret ow_temp_alias(s, o, a, at.At(a, cur).b) or ow_temp_alias(s, o, a, at.At(a, cur).c)
+    end
+    indexed := at.KindOf(a, cur) == at.AST_INDEX and at.At(a, cur).user_index
+    if at.KindOf(a, cur) != at.AST_CALL and not indexed:
+        ret false
+    end
+    callee := indexed ? 0 : at.At(a, cur).a
+    mut recv := indexed ? at.At(a, cur).a : 0
+    if callee != 0 and at.KindOf(a, callee) == at.AST_MEMBER:
+        recv = at.At(a, callee).a
+    end
+    if recv != 0 and ow_is_container(at.At(a, recv).type_str) and su_elem_getter(
+        su_method_key(at.At(a, callee).name)
+    ):
+        ret ow_lasting(s, o, a, recv)
+    end
+    fi := su_fn_idx(s, su_call_decl(s, cur))
+    if not s.sum_ready or fi < 0:
+        ret false
+    end
+    slot := s.sum_ralias.Get(fi)
+    if slot == SU_AL_NONE or ow_grown_copy_slot(s, a, cur, fi, slot):
+        ret false
+    end
+    if slot == SU_AL_GLOBAL or slot == SU_AL_MIXED:
+        ret true
+    end
+    if slot == 0:
+        ret ow_lasting(s, o, a, recv)
+    end
+    ret slot - 1 < at.ChildCount(a, cur) and ow_lasting(s, o, a, at.Child(a, cur, slot - 1))
+end
+
+func ow_grows_receiver(s &: Sema, a &: at.Ast, call: int, mname: str, obj: int): bool:
+    ts := at.At(a, obj).type_str
+    if str.EndsWith(ts, "*"):
+        ret false
+    end
+    if ow_is_container(ts):
+        ret ow_is_grow(mname, ts)
+    end
+    ret ow_effect(s, call, 0) == SU_GROW and ow_adds(s, call, 0)
+end
+
+func ow_temp_report(s &: Sema, o &: Ow, a &: at.Ast, nid: int):
+    if not o.report or o.mode < 2 or ow_has(o.rep, -nid):
+        ret
+    end
+    o.rep.Push(-nid)
+    ow_diag(
+        s,
+        o,
+        false,
+        144,
+        nid,
+        a,
+        i18.Tr(
+            "this grows a temporary copy that shares storage with its source; the new entries are lost and the source may be left pointing at freed memory"
+        ),
+        i18.Tr("bind the result to a name, grow that and store it back, or grow a .Copy()")
+    )
+end
+
+func ow_key_live(st &: OwSt, key: int): bool:
+    repeat st.pk.Len() in i:
+        if st.pk.Get(i) == key and st.pf.Get(i) != OW_MOVED:
+            ret true
+        end
+    end
+    ret false
+end
+
+func ow_exit_check(s &: Sema, o &: Ow, a &: at.Ast, st &: OwSt, fnid: int):
+    if not o.report or o.mode < 2 or not st.live:
+        ret
+    end
+    repeat st.pk.Len() in i:
+        if st.pf.Get(i) != OW_MOVED:
+            continue
+        end
+        key := st.pk.Get(i)
+        t := st.pt.Get(i)
+        if ow_has(o.rep, t) or ow_key_live(st, key):
+            continue
+        end
+        root := ow_root_name(o, key)
+        mut visible := str.Equals(root, "this")
+        mut copied := false
+        repeat at.ChildCount(a, fnid) in c:
+            pn := at.Child(a, fnid, c)
+            if pn != 0 and at.KindOf(a, pn) == at.AST_PARAM and str.Equals(at.At(a, pn).name, root):
+                visible = true
+                copied = not at.At(a, pn).is_ref
+            end
+        end
+        if not visible and not ow_str_in(o.locals, root):
+            sy := scope_lookup_local(s, s.global, root)
+            visible = sy != 0 and sym_at(s, sy).kind == SYM_VAR
+        end
+        if not visible:
+            continue
+        end
+        site := ow_site_nid(o, st, t)
+        if site == 0 or not ow_site_adds(s, a, site):
+            continue
+        end
+        if copied:
+            mut handed := false
+            repeat st.rt.Len() in r:
+                rt := st.rt.Get(r)
+                if (o.tkind.Get(rt) == OW_TK_FRESH or o.tkind.Get(rt) == OW_TK_OLD) and
+                    o.targ.Get(rt) == site:
+                    handed = true
+                end
+            end
+            if handed:
+                continue
+            end
+        end
+        o.rep.Push(t)
+        name := ow_key_str(o, key)
+        ow_diag(
+            s,
+            o,
+            false,
+            144,
+            site,
+            a,
+            co.Format2(
+                i18.Tr(
+                    "'%s' still points at the old storage when this function returns; the call on line %u grew a copy of it and may have moved the buffer"
+                ),
+                co.ArgStr(name),
+                co.ArgUint(ow_line(a, site))
+            ),
+            i18.Tr("store the grown copy back, grow the original through '&:', or grow a .Copy()")
+        )
+    end
+end
+
 func ow_apply(
     s &: Sema,
     o &: Ow,
@@ -1695,7 +1918,8 @@ func ow_apply(
     key: int,
     eff: int,
     byval: bool,
-    slot: int
+    slot: int,
+    copied: bool
 ):
     if key < 0 or not ow_rel(o, key):
         ret
@@ -1713,7 +1937,7 @@ func ow_apply(
             repeat parts.Len() in i:
                 field := co.Share(parts.Get(i))
                 if str.Len(field) > 0:
-                    ow_move_deep(o, st, call, ow_key(o, key, field), false)
+                    ow_move_deep(o, st, call, ow_key(o, key, field), copied)
                 end
             end
             parts.Free()
@@ -1732,11 +1956,23 @@ func ow_alias_result(
         ret
     end
     slot := s.sum_ralias.Get(fi)
-    if slot < 0:
+    if slot == SU_AL_NONE or slot == SU_AL_MIXED or ow_grown_copy_slot(s, a, call, fi, slot):
         ret
     end
     mut key := -1
-    if slot == 0:
+    mut chain := s.sum_rchain.Get(fi)
+    if slot == SU_AL_GLOBAL:
+        if s.own_glob.Get(fi) != s.global:
+            ret
+        end
+        dot := str.Find(chain, ".")
+        gname := dot < 0 ? chain : co.Share(str.Substr(chain, 0, dot))
+        if ow_str_in(o.locals, gname):
+            ret
+        end
+        key = ow_key(o, -1, gname)
+        chain = dot < 0 ? "" : co.Share(str.Substr(chain, dot + 1, str.Len(chain) - dot - 1))
+    else slot == 0:
         key = rkey
     else slot - 1 < at.ChildCount(a, call):
         key = ow_path(o, a, at.Child(a, call, slot - 1))
@@ -1744,9 +1980,16 @@ func ow_alias_result(
     if key < 0 or not ow_rel(o, key):
         ret
     end
+    if ow_is_container(at.At(a, call).type_str) and str.Len(chain) > 0:
+        mut path := str.Split(chain, ".")
+        repeat path.Len() in pi:
+            key = ow_key(o, key, co.Share(path.Get(pi)))
+        end
+        path.Free()
+        chain = ""
+    end
     mut cur := Vector {} as Vector<int>
     ow_toks(o, st, key, cur)
-    chain := s.sum_rchain.Get(fi)
     if str.Len(chain) > 0:
         mut names := str.Split(chain, ".")
         repeat names.Len() in i:
@@ -1859,7 +2102,7 @@ func ow_args(s &: Sema, o &: Ow, a &: at.Ast, st &: OwSt, nid: int):
             continue
         end
         if at.At(a, arg2).ref_arg and key2 >= 0:
-            ow_apply(s, o, a, st, nid, key2, eff, false, j + 1)
+            ow_apply(s, o, a, st, nid, key2, eff, false, j + 1, false)
             freed := (eff == SU_FREE or eff == SU_FREE + 100) and not ow_is_container(
                 at.At(a, arg2).type_str
             )
@@ -1868,8 +2111,15 @@ func ow_args(s &: Sema, o &: Ow, a &: at.Ast, st &: OwSt, nid: int):
             end
             continue
         end
+        adds := eff == SU_GROW and ow_adds(s, nid, j + 1)
+        if adds and key2 < 0 and ow_temp_alias(s, o, a, arg2) and
+            not ow_arg_handed_on(s, nid, j + 1):
+            ow_temp_report(s, o, a, arg2)
+        end
         if eff != SU_READ:
-            ow_apply(s, o, a, st, nid, key2, eff, ow_is_container(at.At(a, arg2).type_str), j + 1)
+            cont := ow_is_container(at.At(a, arg2).type_str)
+            copied := adds and not cont and not str.EndsWith(at.At(a, arg2).type_str, "*")
+            ow_apply(s, o, a, st, nid, key2, eff, cont, j + 1, copied)
         end
         if o.mode >= 2 and ow_arg_keeps(s, a, nid, j + 1, arg2):
             gmk := ow_mv_src(o, a, st, arg2)
@@ -1925,6 +2175,9 @@ func ow_call(s &: Sema, o &: Ow, a &: at.Ast, st &: OwSt, nid: int): Vector<int>
         mut ro := ow_expr(s, o, a, st, obj)
         ro.Free()
         ow_args(s, o, a, st, nid)
+        if ow_grows_receiver(s, a, nid, mname, obj) and ow_temp_alias(s, o, a, obj):
+            ow_temp_report(s, o, a, nid)
+        end
         ret out
     end
     rts := at.At(a, obj).type_str
@@ -1958,7 +2211,7 @@ func ow_call(s &: Sema, o &: Ow, a &: at.Ast, st &: OwSt, nid: int): Vector<int>
         end
     else:
         ow_unfree_under(o, st, rkey)
-        ow_apply(s, o, a, st, nid, rkey, ow_effect(s, nid, 0), false, 0)
+        ow_apply(s, o, a, st, nid, rkey, ow_effect(s, nid, 0), false, 0, false)
         ow_alias_result(s, o, a, st, nid, rkey, out)
     end
     ret out
@@ -2091,6 +2344,19 @@ func ow_expr(s &: Sema, o &: Ow, a &: at.Ast, st &: OwSt, nid: int): Vector<int>
     end
     if k == at.AST_BLOCK:
         ow_region(s, o, a, st, nid)
+        ret out
+    end
+    if k == at.AST_INDEX and at.At(a, nid).user_index:
+        base := at.At(a, nid).a
+        mut tbase := ow_expr(s, o, a, st, base)
+        tbase.Free()
+        mut tidx := ow_expr(s, o, a, st, at.At(a, nid).b)
+        tidx.Free()
+        fi := su_fn_idx(s, su_call_decl(s, nid))
+        if s.sum_ready and fi >= 0 and
+            (s.sum_ralias.Get(fi) == 0 or s.sum_ralias.Get(fi) == SU_AL_GLOBAL):
+            ow_alias_result(s, o, a, st, nid, ow_path(o, a, base), out)
+        end
         ret out
     end
     n := at.At(a, nid)
@@ -2752,6 +3018,16 @@ func ow_rhs_roots(s &: Sema, a &: at.Ast, nid: int, out &: Vector<str>):
         out.Push(r)
         ret
     end
+    if k == at.AST_INDEX and at.At(a, nid).user_index and s.sum_ready:
+        fi := su_fn_idx(s, su_call_decl(s, nid))
+        if fi >= 0 and s.sum_ralias.Get(fi) == 0:
+            br := ow_path_root(a, at.At(a, nid).a)
+            if str.Len(br) > 0:
+                out.Push(br)
+            end
+        end
+        ret
+    end
     if k == at.AST_CALL:
         cal := at.At(a, nid).a
         if cal != 0 and at.KindOf(a, cal) == at.AST_MEMBER:
@@ -2765,7 +3041,11 @@ func ow_rhs_roots(s &: Sema, a &: at.Ast, nid: int, out &: Vector<str>):
         end
         if s.sum_ready:
             fi := su_fn_idx(s, su_call_decl(s, nid))
-            if fi >= 0 and s.sum_ralias.Get(fi) >= 0:
+            if fi >= 0 and s.sum_ralias.Get(fi) == SU_AL_GLOBAL:
+                chain := s.sum_rchain.Get(fi)
+                dot := str.Find(chain, ".")
+                out.Push(dot < 0 ? chain : co.Share(str.Substr(chain, 0, dot)))
+            else fi >= 0 and s.sum_ralias.Get(fi) >= 0:
                 sl := s.sum_ralias.Get(fi)
                 mut src := 0
                 if sl == 0 and cal != 0 and at.KindOf(a, cal) == at.AST_MEMBER:
@@ -2830,7 +3110,8 @@ func ow_rel_walk(
     if k == at.AST_CALL and s.sum_ready:
         repeat at.ChildCount(a, nid) in ci:
             ce := su_arg_effect(s, a, nid, ci + 1)
-            if (warn and (ce == SU_GROW or ce == SU_FREE)) or SuArgMustFree(s, nid, ci + 1):
+            if (warn and (ce == SU_GROW or ce == SU_FREE or ow_effect(s, nid, ci + 1) == SU_GROW)) or
+                SuArgMustFree(s, nid, ci + 1):
                 cr := ow_path_root(a, at.Child(a, nid, ci))
                 if str.Len(cr) > 0 and not ow_str_in(o.rel, cr):
                     o.rel.Push(cr)
@@ -2841,7 +3122,8 @@ func ow_rel_walk(
             s, a, at.At(a, n.a).a
         ):
             te := su_arg_effect(s, a, nid, 0)
-            if (warn and (te == SU_GROW or te == SU_FREE)) or SuArgMustFree(s, nid, 0):
+            if (warn and (te == SU_GROW or te == SU_FREE or ow_effect(s, nid, 0) == SU_GROW)) or
+                SuArgMustFree(s, nid, 0):
                 tr := ow_path_root(a, at.At(a, n.a).a)
                 if str.Len(tr) > 0 and not ow_str_in(o.rel, tr):
                     o.rel.Push(tr)
@@ -2960,6 +3242,7 @@ pub func SemaCheckOwnership(s &: Sema, a &: at.Ast, fnid: int):
     mut init := OwSt {}
     init.live = true
     mut out := ow_solve(s, o, g, a, init)
+    ow_exit_check(s, o, a, out, fnid)
     ow_st_free(out)
     ow_st_free(init)
     ow_cfg_free(g)

@@ -91,7 +91,9 @@ of a value known to be non-negative is such a move (`SALAM_NG_OFF=a64sxz`). A
 `> 0` or `<= 0` test of a non-negative value becomes `cbnz`/`cbz`
 (`SALAM_NG_OFF=a64nz`), and a 64-bit shift or multiply feeds a 32-bit add or
 logical op without a separate instruction (`SALAM_NG_OFF=a64wfuse`). Atomics
-are `ldaxr`/`stlxr` loops.
+are `ldaxr`/`stlxr` loops. A scalar float load whose value is then copied to
+every lane, as in a matrix kernel that multiplies a row element into a whole
+vector, is one `ld1r` (`SALAM_NG_OFF=a64ld1r`).
 
 On macOS the same code goes into a Mach-O object with
 `ARM64_RELOC_BRANCH26`, `PAGE21`/`PAGEOFF12` and their GOT forms, and an

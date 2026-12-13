@@ -122,6 +122,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 - The native and LLVM builds now bounds check a `Vector` element used as a place, such as `v[i].Method()`, `v[i].field = x` or `v[i]` passed to a `&` parameter, and stop with the same out of bounds error as the C build. They used to read or write outside the buffer.
 - `.len` on a type with a private `count` field and a public length method now calls the method from outside the type, a method backed `.len` can no longer be passed to a reference parameter, and the JS backend now runs the effects of a reference index before the arguments that follow it.
 - `.len` on a type that has no length (a number, a bool, a func, a string enum or a pointer to a number) is now rejected with E029 instead of passing `salam check` and failing later. The vm backend accepted it on a string enum and now rejects it too.
+- JS: a method call, field access or reference argument through a pointer taken from `Vector.data` now acts on the element instead of the whole array.
 
 ### Behaviour changes
 

@@ -2,7 +2,17 @@
 
 Small changes need no RFC: open a pull request. An RFC is for a change that
 is hard to take back and affects many people, so it is discussed before the
-code is written.
+code is written. Who decides is described in
+[../../GOVERNANCE.md](../../GOVERNANCE.md).
+
+## Start with a proposal
+
+For a new idea, open a proposal issue first. It is short: the problem, the
+idea, and who it affects. Maintainers answer it with one of:
+
+- **accepted**: small enough to implement directly, so open a pull request;
+- **needs an RFC**: the idea is wanted but the design needs the steps below;
+- **declined**: with the reason.
 
 ## When to write one
 

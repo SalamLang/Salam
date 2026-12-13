@@ -1,0 +1,472 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package lsp
+
+import str
+
+include co "../sal_core.salam"
+include i18 "../i18n.salam"
+include tok "../token.salam"
+include at "../ast.salam"
+include sm "../semantic/semantic.salam"
+include lp "../langpack.salam"
+
+struct RfPick:
+    pub stmt: int = 0
+    pub node: int = 0
+    pub begin: int = 0
+    pub end: int = 0
+    pub place: bool = false
+    pub late: bool = false
+    pub before: Vector<int> = Vector {}
+end
+
+func rf_balance(u &: RfUnit, b &: int, e &: int):
+    mut open := 0
+    mut closing := 0
+    mut i := rf_tok_at(u, b)
+    until i < u.tok_b.Len() and u.tok_b.Get(i) < e:
+        if u.tok_k.Get(i) == tok.TK_LPAREN:
+            open++
+        else u.tok_k.Get(i) == tok.TK_RPAREN:
+            if open > 0:
+                open--
+            else:
+                closing++
+            end
+        end
+        i++
+    end
+    mut back := rf_tok_at(u, b) - 1
+    until closing > 0 and back >= 0 and u.tok_k.Get(back) == tok.TK_LPAREN:
+        b = u.tok_b.Get(back)
+        closing--
+        back--
+    end
+    mut ahead := rf_tok_at(u, e)
+    until open > 0 and ahead < u.tok_b.Len() and u.tok_k.Get(ahead) == tok.TK_RPAREN:
+        e = u.tok_e.Get(ahead)
+        open--
+        ahead++
+    end
+end
+
+func rf_extent(u &: RfUnit, node: int, b &: int, stop &: int): bool:
+    b = rf_b(u, node)
+    stop = rf_e(u, node)
+    if stop <= b:
+        ret false
+    end
+    rf_balance(u, b, stop)
+    kind := at.KindOf(u.a, node)
+    if kind == at.AST_TRY or kind == at.AST_TRY_PREFIX:
+        before := rf_tok_at(u, b) - 1
+        if before >= 0 and u.tok_k.Get(before) == tok.TK_KW_TRY:
+            b = u.tok_b.Get(before)
+        end
+    end
+    ret true
+end
+
+func rf_spans(u &: RfUnit, node: int, s: int, e: int): bool:
+    mut b := 0
+    mut stop := 0
+    if not rf_extent(u, node, b, stop):
+        ret false
+    end
+    if b == s and stop == e:
+        ret true
+    end
+    first := rf_tok_at(u, b) - 1
+    last := rf_tok_at(u, stop)
+    ret first >= 0 and last < u.tok_b.Len() and u.tok_k.Get(first) == tok.TK_LPAREN and
+        u.tok_k.Get(last) == tok.TK_RPAREN and u.tok_b.Get(first) == s and u.tok_e.Get(last) == e
+end
+
+func rf_covers(u &: RfUnit, node: int, s: int, e: int): bool:
+    if node == 0:
+        ret false
+    end
+    mut b := 0
+    mut stop := 0
+    if not rf_extent(u, node, b, stop):
+        ret false
+    end
+    mut first := rf_tok_at(u, b) - 1
+    mut last := rf_tok_at(u, stop)
+    until first >= 0 and last < u.tok_b.Len() and u.tok_k.Get(first) == tok.TK_LPAREN and
+        u.tok_k.Get(last) == tok.TK_RPAREN:
+        b = u.tok_b.Get(first)
+        stop = u.tok_e.Get(last)
+        first--
+        last++
+    end
+    ret b <= s and stop >= e
+end
+
+func rf_pick_child(an &: An, c &: RfCtx, child: int, s: int, e: int, place: bool, pick &: RfPick): bool:
+    if not rf_covers(c.unit, child, s, e):
+        ret false
+    end
+    ret rf_pick_expr(an, c, child, s, e, place, pick)
+end
+
+func rf_pick_later(an &: An, c &: RfCtx, child: int, s: int, e: int, pick &: RfPick): bool:
+    if not rf_covers(c.unit, child, s, e):
+        ret false
+    end
+    pick.late = true
+    ret rf_pick_expr(an, c, child, s, e, false, pick)
+end
+
+func rf_pick_list(an &: An, c &: RfCtx, list: Vector<int>, s: int, e: int, pick &: RfPick): bool:
+    each item in list:
+        if rf_pick_child(an, c, item, s, e, false, pick):
+            ret true
+        end
+        pick.before.Push(item)
+    end
+    ret false
+end
+
+func rf_pick_call(an &: An, c &: RfCtx, id: int, s: int, e: int, pick &: RfPick): bool:
+    n := at.Get(c.unit.a, id)
+    callee := n.a
+    member := callee != 0 and at.KindOf(c.unit.a, callee) == at.AST_MEMBER
+    if member:
+        recv := at.Get(c.unit.a, callee).a
+        raw := rf_type_of_node(an, c, recv)
+        holds := not rf_scalar_type(raw) and not rf_method_reads(an, c, id)
+        if rf_pick_child(an, c, recv, s, e, holds, pick):
+            ret true
+        end
+        pick.before.Push(recv)
+    end
+    repeat n.list.Len() in i:
+        arg := n.list.Get(i)
+        if rf_pick_child(an, c, arg, s, e, rf_param_is_ref(an, c, id, i), pick):
+            ret true
+        end
+        pick.before.Push(arg)
+    end
+    ret false
+end
+
+func rf_pick_expr(an &: An, c &: RfCtx, id: int, s: int, e: int, place: bool, pick &: RfPick): bool:
+    if rf_spans(c.unit, id, s, e):
+        pick.node = id
+        pick.place = place
+        ret true
+    end
+    n := at.Get(c.unit.a, id)
+    k := n.kind
+    if k == at.AST_MEMBER:
+        ret rf_pick_child(an, c, n.a, s, e, place, pick)
+    else k == at.AST_INDEX:
+        if rf_pick_child(an, c, n.a, s, e, place, pick):
+            ret true
+        end
+        pick.before.Push(n.a)
+        ret rf_pick_child(an, c, n.b, s, e, false, pick)
+    else k == at.AST_UNARY:
+        ret rf_pick_child(an, c, n.a, s, e, place or n.op == tok.TK_AMP, pick)
+    else k == at.AST_INCDEC:
+        ret rf_pick_child(an, c, n.a, s, e, true, pick)
+    else k == at.AST_CALL:
+        ret rf_pick_call(an, c, id, s, e, pick)
+    else k == at.AST_BINARY:
+        if rf_pick_child(an, c, n.a, s, e, false, pick):
+            ret true
+        end
+        pick.before.Push(n.a)
+        if n.op == tok.TK_AND or n.op == tok.TK_OR:
+            ret rf_pick_later(an, c, n.b, s, e, pick)
+        end
+        ret rf_pick_child(an, c, n.b, s, e, false, pick)
+    else k == at.AST_TERNARY or k == at.AST_IF:
+        ret rf_pick_child(an, c, n.a, s, e, false, pick) or rf_pick_later(an, c, n.b, s, e, pick) or
+            rf_pick_later(an, c, n.c, s, e, pick)
+    else k == at.AST_TRY_PREFIX:
+        if rf_pick_child(an, c, n.a, s, e, false, pick):
+            ret true
+        end
+        ret rf_pick_later(an, c, n.b, s, e, pick)
+    else k == at.AST_CAST or k == at.AST_FIELD_INIT or k == at.AST_TRY:
+        ret rf_pick_child(an, c, n.a, s, e, place, pick)
+    else k == at.AST_SLICE:
+        ret rf_pick_child(an, c, n.a, s, e, false, pick) or
+            rf_pick_child(an, c, n.b, s, e, false, pick) or
+            rf_pick_child(an, c, n.c, s, e, false, pick)
+    else k == at.AST_ARRAY_LIT or k == at.AST_STRUCT_LIT or k == at.AST_TUPLE:
+        ret rf_pick_list(an, c, n.list, s, e, pick)
+    end
+    ret false
+end
+
+func rf_pick_stmt(an &: An, c &: RfCtx, id: int, s: int, e: int, pick &: RfPick): bool:
+    n := at.Get(c.unit.a, id)
+    k := n.kind
+    pick.stmt = id
+    if rf_is_decl(k):
+        ret rf_pick_child(an, c, n.a, s, e, false, pick)
+    else k == at.AST_DESTRUCT:
+        ret rf_pick_child(an, c, n.a, s, e, false, pick)
+    else k == at.AST_ASSIGN:
+        if rf_pick_child(an, c, n.a, s, e, true, pick):
+            ret true
+        end
+        pick.before.Push(n.a)
+        ret rf_pick_child(an, c, n.b, s, e, false, pick)
+    else k == at.AST_EXPR_STMT:
+        if n.a == 0 or rf_spans(c.unit, n.a, s, e):
+            ret false
+        end
+        ret rf_pick_child(an, c, n.a, s, e, false, pick)
+    else k == at.AST_RETURN:
+        if rf_pick_child(an, c, n.a, s, e, false, pick):
+            ret true
+        end
+        ret rf_pick_list(an, c, n.list, s, e, pick)
+    else k == at.AST_THROW or k == at.AST_SWITCH or k == at.AST_MATCH:
+        ret rf_pick_child(an, c, n.a, s, e, false, pick)
+    else k == at.AST_IF:
+        if rf_pick_child(an, c, n.a, s, e, false, pick):
+            ret true
+        end
+        mut arm := n.c
+        until arm != 0 and at.KindOf(c.unit.a, arm) == at.AST_IF:
+            if rf_pick_later(an, c, at.Get(c.unit.a, arm).a, s, e, pick):
+                ret true
+            end
+            arm = at.Get(c.unit.a, arm).c
+        end
+    else k == at.AST_UNTIL:
+        ret rf_pick_later(an, c, n.a, s, e, pick)
+    else k == at.AST_REPEAT:
+        ret rf_pick_later(an, c, n.a, s, e, pick) or rf_pick_later(an, c, n.c, s, e, pick) or
+            rf_pick_later(an, c, n.d, s, e, pick)
+    else k == at.AST_EACH:
+        ret rf_pick_child(an, c, n.a, s, e, true, pick)
+    end
+    ret false
+end
+
+func rf_find_stmt(u &: RfUnit, block: int, s: int, e: int): int:
+    each k in at.Get(u.a, block).list:
+        if k == 0 or at.Get(u.a, k).synthetic:
+            continue
+        end
+        if rf_stmt_begin(u, k) <= s and rf_e(u, k) >= e:
+            mut blocks := Vector {} as Vector<int>
+            mut loops := Vector {} as Vector<bool>
+            mut tries := Vector {} as Vector<bool>
+            rf_child_blocks(u, k, blocks, loops, tries)
+            each bl in blocks:
+                if rf_b(u, bl) <= s and rf_e(u, bl) >= e:
+                    ret rf_find_stmt(u, bl, s, e)
+                end
+            end
+            ret k
+        end
+    end
+    ret 0
+end
+
+func rf_acts(a &: at.Ast, id: int): bool:
+    if id == 0:
+        ret false
+    end
+    n := at.Get(a, id)
+    if n.kind == at.AST_CALL or n.kind == at.AST_INCDEC or n.kind == at.AST_TRY or
+        n.kind == at.AST_TRY_PREFIX or n.kind == at.AST_MATCH:
+        ret true
+    end
+    if n.kind == at.AST_LAMBDA:
+        ret false
+    end
+    if rf_acts(a, n.a) or rf_acts(a, n.b) or rf_acts(a, n.c) or rf_acts(a, n.d):
+        ret true
+    end
+    each kid in n.list:
+        if rf_acts(a, kid):
+            ret true
+        end
+    end
+    ret false
+end
+
+func rf_settled(an &: An, c &: RfCtx, id: int, changed: Vector<int>, frozen: bool): bool:
+    if id == 0:
+        ret true
+    end
+    n := at.Get(c.unit.a, id)
+    k := n.kind
+    if k == at.AST_LITERAL or k == at.AST_TYPE:
+        ret true
+    end
+    if k == at.AST_IDENTIFIER:
+        each use in c.scope.uses:
+            if use.node == id:
+                if use.bind < 0:
+                    sym := rf_sym(c, id)
+                    ret sym != 0 and sm.SymAt(an.s, sym).kind == sm.SYM_CONST
+                end
+                bb := c.scope.binds.Get(use.bind)
+                if frozen and (bb.is_mut or bb.is_ref):
+                    ret false
+                end
+                each x in changed:
+                    if x == use.bind:
+                        ret false
+                    end
+                end
+                ret rf_scalar_type(rf_bind_type_raw(an, c, use.bind))
+            end
+        end
+        ret false
+    end
+    if k == at.AST_BINARY:
+        if frozen and (n.op == tok.TK_SLASH or n.op == tok.TK_PERCENT):
+            ret false
+        end
+        ret rf_settled(an, c, n.a, changed, frozen) and rf_settled(an, c, n.b, changed, frozen)
+    end
+    if k == at.AST_UNARY:
+        ret n.op != tok.TK_AMP and n.op != tok.TK_STAR and rf_settled(an, c, n.a, changed, frozen)
+    end
+    if k == at.AST_CAST:
+        ret rf_settled(an, c, n.a, changed, frozen)
+    end
+    ret false
+end
+
+func rf_order_ok(an &: An, c &: RfCtx, pick: RfPick): bool:
+    mut before_acts := false
+    each b in pick.before:
+        if rf_acts(c.unit.a, b):
+            before_acts = true
+        end
+    end
+    a0 := rf_b(c.unit, pick.node)
+    e0 := rf_e(c.unit, pick.node)
+    mut changed := Vector {} as Vector<int>
+    defer changed.Free()
+    each use in c.scope.uses:
+        if use.bind >= 0 and use.at >= a0 and use.at < e0 and rf_changes(an, c, use):
+            changed.Push(use.bind)
+        end
+    end
+    mine := rf_acts(c.unit.a, pick.node)
+    if before_acts:
+        ret not mine and rf_settled(an, c, pick.node, changed, true)
+    end
+    if mine:
+        each b2 in pick.before:
+            if not rf_settled(an, c, b2, changed, false):
+                ret false
+            end
+        end
+    end
+    ret true
+end
+
+func rf_is_place(a &: at.Ast, id: int): bool:
+    k := at.KindOf(a, id)
+    ret k == at.AST_IDENTIFIER or k == at.AST_MEMBER or k == at.AST_INDEX or k == at.AST_THIS
+end
+
+func rf_is_expression(u &: RfUnit, id: int, s: int, e: int): bool:
+    if id == 0:
+        ret false
+    end
+    if rf_spans(u, id, s, e):
+        ret true
+    end
+    n := at.Get(u.a, id)
+    if rf_is_expression(u, n.a, s, e) or rf_is_expression(u, n.b, s, e) or
+        rf_is_expression(u, n.c, s, e) or rf_is_expression(u, n.d, s, e):
+        ret true
+    end
+    each kid in n.list:
+        if rf_is_expression(u, kid, s, e):
+            ret true
+        end
+    end
+    ret false
+end
+
+func rf_extract_variable(an &: An, c &: RfCtx, s: int, e: int, offer &: RfOffer): bool:
+    stmt := rf_find_stmt(c.unit, c.func_at.body, s, e)
+    if stmt == 0:
+        ret false
+    end
+    bad := rf_bind_syms(an, c)
+    mut pick := RfPick {}
+    if not rf_pick_stmt(an, c, stmt, s, e, pick):
+        ret false
+    end
+    u_pack := c.unit.pack
+    fa := u_pack == lp.LP_FA
+    offer.title = i18.Tr("Extract variable")
+    if str.Len(bad) > 0:
+        offer.reason = bad
+        ret true
+    end
+    first := rf_stmt_begin(c.unit, stmt)
+    if not rf_starts_line(c.unit, first):
+        offer.reason = "select whole lines"
+        ret true
+    end
+    if pick.late:
+        offer.reason = "the expression is not always evaluated, or is evaluated more than once"
+        ret true
+    end
+    if pick.place:
+        offer.reason = "the expression is changed where it stands, so a copy would not do"
+        ret true
+    end
+    sn := rf_sema_node(c, pick.node)
+    kind := at.KindOf(c.unit.a, pick.node)
+    if sn == 0 or kind == at.AST_LAMBDA:
+        offer.reason = "this statement cannot be moved"
+        ret true
+    end
+    typed := at.Get(an.a, sn).type_str
+    if str.Len(typed) == 0 or str.Equals(typed, "void") or str.Equals(typed, "null") or
+        str.StartsWith(typed, "Throws"):
+        offer.reason = "the expression has no value that can be kept"
+        ret true
+    end
+    if rf_is_place(c.unit.a, pick.node) and not rf_scalar_type(typed):
+        offer.reason = "the expression is changed where it stands, so a copy would not do"
+        ret true
+    end
+    if not rf_order_ok(an, c, pick):
+        offer.reason = "moving the expression would change the order things happen in"
+        ret true
+    end
+    name := rf_fresh_name(an, c, fa ? "مقدار" : "value")
+    mut b := 0
+    mut stop := 0
+    _ok := rf_extent(c.unit, pick.node, b, stop)
+    value_text := str.Substr(c.unit.text, b, stop - b)
+    indent := ex_indent_of(c.unit.text, first)
+    mut edits := Vector {} as Vector<str>
+    edits.Push(rf_edit_json(first, first, name + " := " + value_text + "\n" + indent))
+    edits.Push(rf_edit_json(s, e, name.Copy()))
+    offer.variants.Push(rf_variant(edits, first, typed))
+    edits.Free()
+    offer.title = co.Format1(i18.Tr("Extract variable '%s'"), co.ArgStr(name))
+    ret true
+end

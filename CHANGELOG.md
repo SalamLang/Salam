@@ -66,6 +66,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- `encoding.value` works on the `js` backend. `value.NewValueObject`, `value.ValueObject` and so `json.Decode` of an object stopped the program with `SyntaxError: Cannot convert ... to a BigInt`. Object keys keep their insertion order there too.
 - `salam check` of a single page file now reports unknown elements and attributes inside a component body (E111, E112), as the build does (#5324).
 - The interpreter (`--backend=vm` and `--backend=tree`) passes a number, bool, string or pointer that lies in raw memory to a `&:` parameter by reference (`set(p.n, p)`, `bump(v[0])`): it was copied in and stored back when the function returned, so writes made meanwhile were not seen and then overwritten (#5359).
 - The interpreter (`--backend=vm` and `--backend=tree`) calls `operator_index` and `operator_index_set` of a struct in raw memory on the memory itself (`rows[0][1] = v`, `p.row[1]` through a pointer): a write was made on a copy and lost (#5358).

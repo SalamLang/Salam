@@ -57,6 +57,12 @@ include ailangfuse "langfuse.salam"
 include aicampaign "campaign.salam"
 include airegister "register.salam"
 
+if SALAM_OS_LINUX and not SALAM_LIBC_SALAM:
+    extern:
+        func malloc_trim(pad: u64): int
+    end
+end
+
 const SESSION_DAYS := 30
 const PASS_ROUNDS := 120000
 const PATH_INVALID := "مسیر پروژه باید یک مسیر کامل و معتبر باشد، بدون .. و نویسه‌ی کنترلی."
@@ -89,6 +95,7 @@ mut STREAM_LOCK := sync.Mutex {}
 mut STREAM_COUNT := HashMap {} as HashMap<str, str>
 mut MEM_SOFT_MB := 1200
 mut MEM_HARD_MB := 2600
+mut MEM_TRIM_MB := 400
 mut AGENT_TURN_SECONDS := 3600 as i64
 mut CHAT_TURN_SECONDS := 600 as i64
 mut UNLIMITED_TURN_SECONDS := 1800 as i64
@@ -372,6 +379,7 @@ func main:
     end
     MEM_SOFT_MB = env_or("AI_MEMORY_SOFT_MB", "1200").ToInt()
     MEM_HARD_MB = env_or("AI_MEMORY_HARD_MB", "2600").ToInt()
+    MEM_TRIM_MB = env_or("AI_MEMORY_TRIM_MB", "400").ToInt()
     if MEM_SOFT_MB > 0:
         _m := spawn(watchdog)
     end
@@ -3493,11 +3501,33 @@ func pending_turns(): int:
     ret count
 end
 
+if SALAM_OS_LINUX and not SALAM_LIBC_SALAM:
+    func release_free_heap(): int:
+        ret malloc_trim(0 as u64)
+    end
+else:
+    func release_free_heap(): int:
+        ret 0
+    end
+end
+
+func give_back_free_memory(mb: int): int:
+    if MEM_TRIM_MB <= 0 or mb < MEM_TRIM_MB:
+        ret mb
+    end
+    _t := release_free_heap()
+    after := rss_mb()
+    if mb - after >= 100:
+        println "salam-ai: gave back", mb - after, "MB of free memory, now at", after, "MB"
+    end
+    ret after
+end
+
 func watchdog():
     start := time.NowMillis()
     until true:
         sync.SleepMs(WATCH_MS)
-        mb := rss_mb()
+        mb := give_back_free_memory(rss_mb())
         if mb > 0 and time.NowMillis() - start > WATCH_GRACE_MS:
             live := aiweb.Live()
             if mb >= MEM_HARD_MB + 300:

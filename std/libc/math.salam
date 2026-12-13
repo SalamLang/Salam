@@ -287,6 +287,10 @@ const M_COS_TL := [
 const M_2P50 := 8.881784197001252e-16
 const M_2P67 := 6.776263578034403e-21
 const M_2P90 := 8.077935669463161e-28
+const M_SIXTH_HI := 0.16666666666666666
+const M_SIXTH_LO := 9.25185853854297e-18
+const M_CBRT_SEED := 0x2A9F789300000000 as u64
+const M_SQRT_HALF := 0.7071067811865476
 
 struct Dd:
     pub hi: f64 = 0.0
@@ -747,20 +751,203 @@ func _mbig_cosh(ax: f64): f64:
     if ax - M_LN2_HI > M_EXP_MAX:
         ret _minf()
     end
+    if ax < 709.0:
+        mut h := 0.0
+        mut low := 0.0
+        mut th := 0.0
+        m := _mexp_parts(ax, 0.0, h, low, th)
+        mut r := 0.0
+        if _mziv(h, low, th * M_2P67, r):
+            ret r * _mpow2(m - 1)
+        end
+    end
     ret _dd_exp(_dd_sub(_dd(ax), _dd_ln2())).hi
+end
+
+func _msinh_tail(ax: f64, zh: f64, zl: f64): Dd:
+    x3 := _dd_two_prod(zh, ax)
+    x3l := x3.lo + zl * ax
+    p := _dd_two_prod(x3.hi, M_SIXTH_HI)
+    low := p.lo + (x3.hi * M_SIXTH_LO + x3l * M_SIXTH_HI)
+    mut q := 1.6059043836821613e-10
+    q = 2.505210838544172e-08 + zh * q
+    q = 2.7557319223985893e-06 + zh * q
+    q = 0.0001984126984126984 + zh * q
+    q = 0.008333333333333333 + zh * q
+    s := _dd_fast_sum(ax, p.hi)
+    ret _dd_fast_sum(s.hi, s.lo + (low + x3.hi * zh * q))
+end
+
+func _mcosh_small(zh: f64, zl: f64): Dd:
+    mut q := 1.1470745597729725e-11
+    q = 2.08767569878681e-09 + zh * q
+    q = 2.755731922398589e-07 + zh * q
+    q = 2.48015873015873e-05 + zh * q
+    q = 0.001388888888888889 + zh * q
+    q = 0.041666666666666664 + zh * q
+    s := _dd_fast_sum(1.0, 0.5 * zh)
+    ret _dd_fast_sum(s.hi, s.lo + (0.5 * zl + zh * zh * q))
+end
+
+func _mexp_both(ax: f64, plus: bool, out &: f64): bool:
+    mut eh := 0.0
+    mut el := 0.0
+    mut fh := 0.0
+    mut fl := 0.0
+    mut th := 0.0
+    es := _mpow2(_mexp_parts(ax, 0.0, eh, el, th))
+    fs := _mpow2(_mexp_parts(-ax, 0.0, fh, fl, th))
+    sign := plus ? fs : -fs
+    d := _dd_two_sum(eh * es, fh * sign)
+    low := d.lo + (el * es + fl * sign)
+    mut r := 0.0
+    if not _mziv(d.hi, low, (eh * es + fh * fs) * M_2P67, r):
+        ret false
+    end
+    out = r * 0.5
+    ret true
+end
+
+func _msinh(x: f64): f64:
+    ax := _mabs(x)
+    if _misnan(x):
+        ret x + x
+    end
+    if _misinf(x) or ax < 9.313225746154785e-10:
+        ret x
+    end
+    if ax >= 40.0:
+        ret _mcopysign(_mbig_cosh(ax), x)
+    end
+    mut r := 0.0
+    if ax < 0.25:
+        z := _dd_two_prod(ax, ax)
+        s := _msinh_tail(ax, z.hi, z.lo)
+        if _mziv(s.hi, s.lo, ax * (M_2P67 * 8.0), r):
+            ret _mcopysign(r, x)
+        end
+    else _mexp_both(ax, false, r):
+        ret _mcopysign(r, x)
+    end
+    ret _mcopysign(_msinh_parts(ax, false).hi, x)
+end
+
+func _mcosh(x: f64): f64:
+    ax := _mabs(x)
+    if _misnan(x):
+        ret x + x
+    end
+    if _misinf(x):
+        ret _minf()
+    end
+    if ax >= 40.0:
+        ret _mbig_cosh(ax)
+    end
+    mut r := 0.0
+    if _mexp_both(ax, true, r):
+        ret r
+    end
+    ret _msinh_parts(ax, true).hi
+end
+
+func _mtanh_fast(ax: f64, out &: f64): bool:
+    if ax < 0.25:
+        z := _dd_two_prod(ax, ax)
+        sh := _msinh_tail(ax, z.hi, z.lo)
+        ch := _mcosh_small(z.hi, z.lo)
+        q := sh.hi / ch.hi
+        p := _dd_two_prod(q, ch.hi)
+        low := ((((sh.hi - p.hi) - p.lo) + sh.lo) - q * ch.lo) / ch.hi
+        ret _mziv(q, low, q * (M_2P67 * 16.0), out)
+    end
+    mut h := 0.0
+    mut l := 0.0
+    mut th := 0.0
+    s := _mpow2(_mexp_parts(2.0 * ax, 0.0, h, l, th))
+    v := _dd_fast_sum(h * s, l * s)
+    num := _dd_two_sum(v.hi, -1.0)
+    den := _dd_two_sum(v.hi, 1.0)
+    nl := num.lo + v.lo
+    dl := den.lo + v.lo
+    q := num.hi / den.hi
+    p := _dd_two_prod(q, den.hi)
+    low := ((((num.hi - p.hi) - p.lo) + nl) - q * dl) / den.hi
+    ret _mziv(q, low, q * (M_2P67 * 8.0), out)
 end
 
 func _mtanh(x: f64): f64:
     ax := _mabs(x)
-    if _misnan(x) or ax < 9.313225746154785e-10:
+    if _misnan(x):
+        ret x + x
+    end
+    if ax < 9.313225746154785e-10:
         ret x
     end
     if ax >= 22.0:
         ret _mcopysign(1.0, x)
     end
+    mut r := 0.0
+    if _mtanh_fast(ax, r):
+        ret _mcopysign(r, x)
+    end
     e := _dd_exp(_dd(2.0 * ax))
-    r := _dd_div(_dd_sub(e, _dd(1.0)), _dd_add(e, _dd(1.0)))
-    ret _mcopysign(r.hi, x)
+    d := _dd_div(_dd_sub(e, _dd(1.0)), _dd_add(e, _dd(1.0)))
+    ret _mcopysign(d.hi, x)
+end
+
+func _mexp2(x: f64): f64:
+    if _misnan(x):
+        ret x + x
+    end
+    if x >= 1024.0:
+        ret _minf()
+    end
+    if x < -1075.0:
+        ret 0.0
+    end
+    p := _dd_two_prod(x, M_LN2_HI)
+    mut r := 0.0
+    if _mexp_fast(p.hi, p.lo + x * M_LN2_LO, M_2P90 * 1024.0, r):
+        ret r
+    end
+    ret _dd_exp(_dd_mul_d(_dd_ln2(), x)).hi
+end
+
+func _mcbrt(x: f64): f64:
+    b := _mbits(x)
+    mut ab := b & ~M_SIGN
+    if ab >= M_INF:
+        ret x + x
+    end
+    if ab == 0:
+        ret x
+    end
+    mut e := 0
+    if (ab >> 52) == 0:
+        ab = _mbits(_mfrom(ab) * 18014398509481984.0)
+        e = -54
+    end
+    e += (ab >> 52) as int - 1023
+    mut k := e / 3
+    if e - 3 * k < 0:
+        k--
+    end
+    m := _mfrom((ab & M_MANT) | (((1023 + e - 3 * k) as u64) << 52))
+    mut y := _mfrom(_mbits(m) / 3 + M_CBRT_SEED)
+    repeat 2:
+        c := y * y * y
+        y = y * (c + 2.0 * m) / (2.0 * c + m)
+    end
+    y2 := _dd_two_prod(y, y)
+    y3 := _dd_two_prod(y2.hi, y)
+    res := ((m - y3.hi) - y3.lo) - y2.lo * y
+    s := _dd_fast_sum(y, res / (3.0 * y2.hi))
+    mut r := 0.0
+    if not _mziv(s.hi, s.lo, s.hi * M_2P67, r):
+        r = _dd_exp(_dd_div(_dd_log(_mabs(x)), _dd(3.0))).hi
+        ret _mcopysign(r, x)
+    end
+    ret _mcopysign(r * _mpow2(k), x)
 end
 
 func _mtanhf(x: f32): f32:
@@ -1137,6 +1324,102 @@ func _masin_cos(ax: f64): Dd:
     ret _dd_sqrt(_dd_mul(_dd_two_sum(1.0, -ax), _dd_two_sum(1.0, ax)))
 end
 
+func _masin_tail(z: f64): f64:
+    mut q := 0.030381944444444444
+    q = 0.044642857142857144 + z * q
+    q = 0.075 + z * q
+    ret 0.16666666666666666 + z * q
+end
+
+func _masin_parts(a: Dd, b: Dd): Dd:
+    z := a.hi * a.hi
+    k := _mrint((a.hi + a.hi * z * _masin_tail(z)) * 64.0) as int
+    p := _dd_two_prod(a.hi, M_COS_TH[k])
+    r := _dd_two_prod(b.hi, M_SIN_TH[k])
+    d := _dd_two_sum(p.hi, -r.hi)
+    cross := (p.lo - r.lo) + (a.hi * M_COS_TL[k] + a.lo * M_COS_TH[k])
+    low := d.lo + (cross - (b.hi * M_SIN_TL[k] + b.lo * M_SIN_TH[k]))
+    t := _dd_two_sum(d.hi, low)
+    w := t.hi * t.hi
+    s := _dd_fast_sum((k as f64) * 0.015625, t.hi)
+    ret Dd { hi = s.hi, lo = s.lo + (t.lo * (1.0 + 0.5 * w) + t.hi * w * _masin_tail(w)) }
+end
+
+func _masin(x: f64): f64:
+    ax := _mabs(x)
+    if _misnan(x):
+        ret x + x
+    end
+    if ax > 1.0:
+        ret _mnan()
+    end
+    if ax == 1.0:
+        ret _mcopysign(M_PIO2, x)
+    end
+    if ax < 7.450580596923828e-09:
+        ret x
+    end
+    c := _masin_cos(ax)
+    big := ax > M_SQRT_HALF
+    f := _masin_parts(big ? c : _dd(ax), big ? _dd(ax) : c)
+    mut h := f.hi
+    mut l := f.lo
+    mut eps := h * (M_2P67 * 4.0)
+    if big:
+        g := _dd_two_sum(M_PIO2, -h)
+        h = g.hi
+        l = (g.lo + M_PIO2_LO) - l
+        eps += M_2P90 * 4.0
+    end
+    mut v := 0.0
+    if _mziv(h, l, eps, v):
+        ret _mcopysign(v, x)
+    end
+    ret _mcopysign(_matan_ratio(_dd(ax), c, false), x)
+end
+
+func _macos(x: f64): f64:
+    ax := _mabs(x)
+    if _misnan(x):
+        ret x + x
+    end
+    if ax > 1.0:
+        ret _mnan()
+    end
+    if x == 1.0:
+        ret 0.0
+    end
+    if x == -1.0:
+        ret M_PI
+    end
+    if ax == 0.0:
+        ret M_PIO2
+    end
+    c := _masin_cos(ax)
+    big := ax > M_SQRT_HALF
+    neg := _mneg(x)
+    f := _masin_parts(big ? c : _dd(ax), big ? _dd(ax) : c)
+    mut h := f.hi
+    mut l := f.lo
+    mut eps := h * (M_2P67 * 4.0)
+    if not big:
+        g := _dd_two_sum(M_PIO2, neg ? h : -h)
+        h = g.hi
+        l = (g.lo + M_PIO2_LO) + (neg ? l : -l)
+        eps += M_2P90 * 4.0
+    else neg:
+        g := _dd_two_sum(M_PI, -h)
+        h = g.hi
+        l = (g.lo + M_PI_LO) - l
+        eps += M_2P90 * 8.0
+    end
+    mut v := 0.0
+    if _mziv(h, l, eps, v):
+        ret v
+    end
+    ret _matan_ratio(c, _dd(ax), neg)
+end
+
 func _mfa(x: f64): f64:
     ret x < 0.0 ? -x : x
 end
@@ -1150,14 +1433,10 @@ func _mziv(h: f64, l: f64, eps: f64, out &: f64): bool:
     ret true
 end
 
-func _mexp_fast(xh: f64, xl: f64, extra: f64, out &: f64): bool:
-    if not (xh > -708.0 and xh < 709.0):
-        ret false
-    end
+func _mexp_parts(xh: f64, xl: f64, oh &: f64, ol &: f64, th_out &: f64): int:
     kd := _mrint(xh * M_INV_LN2_N)
     k := kd as int
     j := k & 127
-    m := (k - j) / 128
     p := _dd_two_prod(kd, M_LN2_N_LO)
     s := _dd_two_sum(xh - kd * M_LN2_N_HI, -p.hi)
     rh := s.hi
@@ -1172,9 +1451,22 @@ func _mexp_fast(xh: f64, xl: f64, extra: f64, out &: f64): bool:
     tl := M_EXP_TL[j]
     pp := _dd_two_prod(th, rh)
     h := _dd_fast_sum(th, pp.hi)
-    low := h.lo + (pp.lo + (th * (q + rl * (1.0 + rh)) + tl * (1.0 + rh)))
+    oh = h.hi
+    ol = h.lo + (pp.lo + (th * (q + rl * (1.0 + rh + q)) + tl * (1.0 + rh)))
+    th_out = th
+    ret (k - j) / 128
+end
+
+func _mexp_fast(xh: f64, xl: f64, extra: f64, out &: f64): bool:
+    if not (xh > -708.0 and xh < 709.0):
+        ret false
+    end
+    mut h := 0.0
+    mut low := 0.0
+    mut th := 0.0
+    m := _mexp_parts(xh, xl, h, low, th)
     mut r := 0.0
-    if not _mziv(h.hi, low, th * (M_2P67 + extra), r):
+    if not _mziv(h, low, th * (M_2P67 + extra), r):
         ret false
     end
     out = r * _mpow2(m)
@@ -1485,16 +1777,7 @@ export:
     end
 
     func exp2(x: f64): f64:
-        if _misnan(x):
-            ret x
-        end
-        if x >= 1024.0:
-            ret _minf()
-        end
-        if x < -1075.0:
-            ret 0.0
-        end
-        ret _dd_exp(_dd_mul_d(_dd_ln2(), x)).hi
+        ret _mexp2(x)
     end
 
     func log(x: f64): f64:
@@ -1543,37 +1826,15 @@ export:
     end
 
     func cbrt(x: f64): f64:
-        if x == 0.0 or _misnan(x) or _misinf(x):
-            ret x
-        end
-        ax := _mabs(x)
-        r := _dd_exp(_dd_div(_dd_log(ax), _dd(3.0))).hi
-        ret _mcopysign(r, x)
+        ret _mcbrt(x)
     end
 
     func sinh(x: f64): f64:
-        ax := _mabs(x)
-        if _misnan(x) or _misinf(x) or ax < 9.313225746154785e-10:
-            ret x
-        end
-        if ax >= 40.0:
-            ret _mcopysign(_mbig_cosh(ax), x)
-        end
-        ret _mcopysign(_msinh_parts(ax, false).hi, x)
+        ret _msinh(x)
     end
 
     func cosh(x: f64): f64:
-        ax := _mabs(x)
-        if _misnan(x):
-            ret x
-        end
-        if _misinf(x):
-            ret _minf()
-        end
-        if ax >= 40.0:
-            ret _mbig_cosh(ax)
-        end
-        ret _msinh_parts(ax, true).hi
+        ret _mcosh(x)
     end
 
     func tanh(x: f64): f64:
@@ -1601,34 +1862,11 @@ export:
     end
 
     func asin(x: f64): f64:
-        ax := _mabs(x)
-        if _misnan(x) or ax > 1.0:
-            ret _mnan()
-        end
-        if ax == 1.0:
-            ret _mcopysign(M_PIO2, x)
-        end
-        if ax < 7.450580596923828e-09:
-            ret x
-        end
-        ret _mcopysign(_matan_ratio(_dd(ax), _masin_cos(ax), false), x)
+        ret _masin(x)
     end
 
     func acos(x: f64): f64:
-        ax := _mabs(x)
-        if _misnan(x) or ax > 1.0:
-            ret _mnan()
-        end
-        if x == 1.0:
-            ret 0.0
-        end
-        if x == -1.0:
-            ret M_PI
-        end
-        if ax == 0.0:
-            ret M_PIO2
-        end
-        ret _matan_ratio(_masin_cos(ax), _dd(ax), _mneg(x))
+        ret _macos(x)
     end
 
     func expf(x: f32): f32:

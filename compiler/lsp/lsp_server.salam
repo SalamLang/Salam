@@ -20,6 +20,7 @@ import encoding.json
 import encoding.value
 import os.process
 import os.temp
+import mem
 
 include co "../sal_core.salam"
 include lg "../logger.salam"
@@ -160,6 +161,41 @@ func path_to_uri(path: str): str:
     ret out
 end
 
+func drop_text(s: str):
+    if str.Len(s) > 0:
+        mem.Free(s as void*)
+    end
+end
+
+func drop_strings(v: value.Value):
+    if value.IsString(v):
+        mem.Free(value.AsString(v) as void*)
+    else value.IsArray(v):
+        repeat value.ArrayLen(v) in i:
+            drop_strings(value.ArrayGet(v, i))
+        end
+    else value.IsObject(v):
+        mut it := v.obj.Iter()
+        until it.HasNext():
+            drop_strings(it.Value())
+            mem.Free(it.Key() as void*)
+            it.Next()
+        end
+    end
+end
+
+func drop_json(v: value.Value):
+    drop_strings(v)
+    mut own := v
+    value.ValueFree(own)
+end
+
+func drop_snap(d: Doc):
+    if d.has_snap:
+        drop_json(d.snap)
+    end
+end
+
 func doc_index(uri: str): int:
     repeat g_docs.Len() in i:
         if str.Equals(g_docs.Get(i).uri, uri):
@@ -170,7 +206,16 @@ func doc_index(uri: str): int:
 end
 
 func send_result(id: str, result: str):
-    send_message("{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"result\":" + result + "}")
+    mut sb := str.NewBuilder()
+    str.BufAppend(sb, "{\"jsonrpc\":\"2.0\",\"id\":")
+    str.BufAppend(sb, id)
+    str.BufAppend(sb, ",\"result\":")
+    str.BufAppend(sb, result)
+    str.BufAppend(sb, "}")
+    body := str.BufStr(sb)
+    str.BufFree(sb)
+    send_message(body)
+    drop_text(body)
 end
 
 func send_error(id: str, code: int, msg: str):
@@ -181,7 +226,16 @@ func send_error(id: str, code: int, msg: str):
 end
 
 func send_notify(method: str, params: str):
-    send_message("{\"jsonrpc\":\"2.0\",\"method\":" + jq(method) + ",\"params\":" + params + "}")
+    mut sb := str.NewBuilder()
+    str.BufAppend(sb, "{\"jsonrpc\":\"2.0\",\"method\":\"")
+    str.BufAppend(sb, method)
+    str.BufAppend(sb, "\",\"params\":")
+    str.BufAppend(sb, params)
+    str.BufAppend(sb, "}")
+    body := str.BufStr(sb)
+    str.BufFree(sb)
+    send_message(body)
+    drop_text(body)
 end
 
 func log_client(level: int, msg: str):
@@ -372,7 +426,10 @@ func start_job(i: int):
     d.dirty = false
     g_docs.Set(i, d)
     ensure_tmp_paths()
-    if io.WriteFile(g_req_path, analysis_request(d, false, g_out_path)) < 0:
+    req := analysis_request(d, false, g_out_path)
+    wrc := io.WriteFile(g_req_path, req)
+    drop_text(req)
+    if wrc < 0:
         log_client(1, "salam lsp: cannot write " + g_req_path)
         ret
     end
@@ -434,6 +491,7 @@ func finish_job(rc: int):
     g_job_on = false
     g_analyses++
     errtext := process.ReadStderr(g_job_proc)
+    defer drop_text(errtext)
     process.Cleanup(g_job_proc)
     if str.Len(g_job_index) > 0:
         finish_index_job(rc)
@@ -445,6 +503,7 @@ func finish_job(rc: int):
     end
     d := g_docs.Get(i)
     text := io.ReadFile(g_out_path)
+    defer drop_text(text)
     if rc != 0 or str.Len(text) == 0:
         mut msg := "salam lsp: analysis of " + d.path + " failed (exit " + str.FromInt(rc as i64) +
             ")"
@@ -459,11 +518,13 @@ func finish_job(rc: int):
     end
     v := try json.Decode(text) catch value.ValueNull()
     if not value.IsObject(v):
+        drop_json(v)
         log_client(1, "salam lsp: the analysis worker returned bad JSON")
         answer_pending(d.uri)
         ret
     end
     mut d2 := g_docs.Get(i)
+    drop_snap(d2)
     d2.snap = v
     d2.has_snap = true
     g_docs.Set(i, d2)
@@ -532,7 +593,9 @@ func diag_items(snap: value.Value): str:
         repeat value.ArrayLen(diags) in i:
             dv := value.ArrayGet(diags, i)
             jw_obj(j)
-            jw_raw(j, "range", json.EncodeDefault(obj(dv, "range")))
+            range := json.EncodeDefault(obj(dv, "range"))
+            jw_raw(j, "range", range)
+            drop_text(range)
             jw_int(j, "severity", vint(dv, "severity", 1))
             code := vstr(dv, "code")
             if str.Len(code) > 0:
@@ -548,7 +611,9 @@ func diag_items(snap: value.Value): str:
             fixes := obj(dv, "fixes")
             if value.IsArray(fixes) and value.ArrayLen(fixes) > 0:
                 jw_kobj(j, "data")
-                jw_raw(j, "fixes", json.EncodeDefault(fixes))
+                encoded := json.EncodeDefault(fixes)
+                jw_raw(j, "fixes", encoded)
+                drop_text(encoded)
                 jw_end_obj(j)
             end
             if str.Contains(msg, "unused ") or str.Contains(msg, "never used"):
@@ -567,16 +632,28 @@ func publish(d: Doc):
     if g_pull_diags and d.open:
         ret
     end
-    mut items := "[]"
+    mut items := str.Clone("[]")
     if d.has_snap and d.open:
+        drop_text(items)
         items = diag_items(d.snap)
     end
-    send_notify(
-        "textDocument/publishDiagnostics",
-        "{\"uri\":" + jq(d.uri) + ",\"version\":" + str.FromInt(
-            d.version as i64
-        ) + ",\"diagnostics\":" + items + "}"
-    )
+    uri := jq(d.uri)
+    version := str.FromInt(d.version as i64)
+    mut sb := str.NewBuilder()
+    str.BufAppend(sb, "{\"uri\":")
+    str.BufAppend(sb, uri)
+    str.BufAppend(sb, ",\"version\":")
+    str.BufAppend(sb, version)
+    str.BufAppend(sb, ",\"diagnostics\":")
+    str.BufAppend(sb, items)
+    str.BufAppend(sb, "}")
+    params := str.BufStr(sb)
+    str.BufFree(sb)
+    send_notify("textDocument/publishDiagnostics", params)
+    drop_text(params)
+    drop_text(version)
+    drop_text(uri)
+    drop_text(items)
 end
 
 func on_pull_diagnostics(id: str, params: value.Value):
@@ -740,7 +817,7 @@ end
 
 func apply_change(text: str, ch: value.Value): str:
     if not value.ObjectHas(ch, "range"):
-        ret vstr(ch, "text")
+        ret vstr(ch, "text").Copy()
     end
     rg := obj(ch, "range")
     st := obj(rg, "start")
@@ -751,7 +828,17 @@ func apply_change(text: str, ch: value.Value): str:
     mut li2 := li
     li_free(li2)
     n := str.Len(text)
-    ret str.Substr(text, 0, b) + vstr(ch, "text") + str.Substr(text, e, n - e)
+    mut sb := str.NewBuilder()
+    head := str.Substr(text, 0, b)
+    tail := str.Substr(text, e, n - e)
+    str.BufAppend(sb, head)
+    str.BufAppend(sb, vstr(ch, "text"))
+    str.BufAppend(sb, tail)
+    out := str.BufStr(sb)
+    str.BufFree(sb)
+    drop_text(head)
+    drop_text(tail)
+    ret out
 end
 
 func text_doc(params: value.Value): int:
@@ -1172,8 +1259,11 @@ func on_snapshot_field(id: str, params: value.Value, field: str, wrap_data: bool
         ret
     end
     raw := json.EncodeDefault(obj(d.snap, field))
+    defer drop_text(raw)
     if wrap_data:
-        send_result(id, "{\"data\":" + raw + "}")
+        wrapped := "{\"data\":" + raw + "}"
+        send_result(id, wrapped)
+        drop_text(wrapped)
     else:
         send_result(id, raw)
     end
@@ -2004,11 +2094,14 @@ func on_did_open(params: value.Value):
     mut d := Doc {}
     d.uri = uri
     d.path = uri_to_path(uri)
-    d.text = vstr(td, "text")
+    d.text = vstr(td, "text").Copy()
     d.version = vint(td, "version", 0)
     d.dirty = true
     idx := doc_index(uri)
     if idx >= 0:
+        old := g_docs.Get(idx)
+        drop_snap(old)
+        drop_text(old.text)
         g_docs.Set(idx, d)
     else:
         g_docs.Push(d)
@@ -2022,10 +2115,15 @@ func on_did_change(params: value.Value):
         ret
     end
     mut d := g_docs.Get(i)
+    if not d.open:
+        ret
+    end
     changes := obj(params, "contentChanges")
     if value.IsArray(changes):
         repeat value.ArrayLen(changes) in k:
-            d.text = apply_change(d.text, value.ArrayGet(changes, k))
+            old := d.text
+            d.text = apply_change(old, value.ArrayGet(changes, k))
+            drop_text(old)
         end
     end
     d.version = vint(td, "version", d.version)
@@ -2039,6 +2137,8 @@ func on_did_close(params: value.Value):
         ret
     end
     mut d := g_docs.Get(i)
+    drop_snap(d)
+    drop_text(d.text)
     d.open = false
     d.has_snap = false
     publish(d)
@@ -2164,6 +2264,7 @@ func handle(text: str): int:
         id = json.EncodeDefault(value.ObjectGet(v, "id"))
     end
     params := obj(v, "params")
+    pending := g_pending.Len()
     if str.Len(method) == 0:
         ret -1
     end
@@ -2230,7 +2331,22 @@ func handle(text: str): int:
     else has_id:
         dispatch_request(id, method, params, false)
     end
+    if g_pending.Len() <= pending and message_is_transient(method):
+        if has_id:
+            drop_text(id)
+        end
+        drop_json(v)
+    end
     ret -1
+end
+
+func message_is_transient(method: str): bool:
+    if str.Equals(method, "textDocument/didOpen"):
+        ret false
+    end
+    ret str.StartsWith(method, "textDocument/") or str.StartsWith(
+        method, "callHierarchy/"
+    ) or str.StartsWith(method, "typeHierarchy/")
 end
 
 func pump(): int:
@@ -2240,7 +2356,9 @@ func pump(): int:
         cancel_job()
         ret g_shutdown ? 0 : 1
     end
-    ret handle(msg)
+    rc := handle(msg)
+    drop_text(msg)
+    ret rc
 end
 
 func serve(): int:

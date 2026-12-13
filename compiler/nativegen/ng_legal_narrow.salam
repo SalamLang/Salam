@@ -303,7 +303,43 @@ func niv_fold(g &: Ng):
     remap_all(g)
 end
 
-func niv_one(g &: Ng, h: int, ph: int): bool:
+func niv_clean_use(g &: Ng, i: int, v: int): bool:
+    op := g.i_op[i]
+    if op == OP_TRUNC:
+        ret int_bits(g, g.i_ty[i]) <= 32
+    end
+    if op != OP_ICMP:
+        ret false
+    end
+    o := g.i_a[i] == v ? g.i_b[i] : g.i_a[i]
+    if is_cint(g, o):
+        c := norm_int(g, T_I64, g.v_i[o])
+        ret c >= (-2147483648 as i64) and c <= (2147483647 as i64)
+    end
+    if g.v_kind[o] != VK_INS:
+        ret false
+    end
+    d := g.v_def[o]
+    ret g.i_op[d] == OP_SEXT and g.i_x[d] == T_I32
+end
+
+func niv_only_low(g &: Ng, ph: int, step: int): bool:
+    pv := g.i_res[ph]
+    nx := g.i_res[step]
+    each b in g.b_rpo:
+        mut i := g.b_first[b]
+        until i >= 0:
+            if i != ph and i != step:
+                if uses_val(g, i, pv) and not niv_clean_use(g, i, pv): ret false end
+                if uses_val(g, i, nx) and not niv_clean_use(g, i, nx): ret false end
+            end
+            i = g.i_next[i]
+        end
+    end
+    ret true
+end
+
+func niv_one(g &: Ng, h: int, ph: int, only_low: bool): bool:
     pv := g.i_res[ph]
     mut init := -1
     mut pre := -1
@@ -339,6 +375,9 @@ func niv_one(g &: Ng, h: int, ph: int): bool:
     end
     st := norm_int(g, T_I64, g.v_i[sv])
     if st <= (0 as i64) or st >= (1048576 as i64):
+        ret false
+    end
+    if only_low and not niv_only_low(g, ph, nd):
         ret false
     end
     t := g.b_last[h]
@@ -390,7 +429,7 @@ func niv_one(g &: Ng, h: int, ph: int): bool:
     ret true
 end
 
-func narrow_iv64(g &: Ng): bool:
+func narrow_iv64(g &: Ng, only_low: bool): bool:
     count_uses(g)
     build_dom(g)
     mut changed := false
@@ -398,7 +437,7 @@ func narrow_iv64(g &: Ng): bool:
         mut p := g.b_first[h]
         until p >= 0 and g.i_op[p] == OP_PHI:
             np := g.i_next[p]
-            if g.i_ty[p] == T_I64 and g.i_pcount[p] == 2 and g.i_res[p] >= 0 and niv_one(g, h, p):
+            if g.i_ty[p] == T_I64 and g.i_pcount[p] == 2 and g.i_res[p] >= 0 and niv_one(g, h, p, only_low):
                 changed = true
             end
             p = np

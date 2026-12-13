@@ -1,0 +1,996 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package lsp
+
+import str
+
+include co "../sal_core.salam"
+include i18 "../i18n.salam"
+include tok "../token.salam"
+include at "../ast.salam"
+include sm "../semantic/semantic.salam"
+include lp "../langpack.salam"
+
+const RF_NEED_NONE := 0
+const RF_NEED_SOFT := 1
+const RF_NEED_HARD := 2
+
+struct RfSem:
+    pub nodes: HashMap<str, int> = HashMap {}
+    pub syms: HashMap<str, int> = HashMap {}
+end
+
+struct RfCtx:
+    pub unit: RfUnit = RfUnit {}
+    pub sem: RfSem = RfSem {}
+    pub func_at: RfFunc = RfFunc {}
+    pub scope: RfScope = RfScope {}
+    pub bind_sym: Vector<int> = Vector {}
+end
+
+struct RfFlow:
+    pub returns: bool = false
+    pub throws: bool = false
+    pub reason: str = ""
+    pub tries: Vector<int> = Vector {}
+end
+
+struct RfPlan:
+    pub params: Vector<int> = Vector {}
+    pub param_ref: Vector<bool> = Vector {}
+    pub add_mut: Vector<int> = Vector {}
+    pub outputs: Vector<int> = Vector {}
+    pub out_mut: Vector<bool> = Vector {}
+    pub drop_mut: Vector<int> = Vector {}
+    pub uses_this: bool = false
+end
+
+struct RfOffer:
+    pub kind: str = ""
+    pub title: str = ""
+    pub reason: str = ""
+    pub variants: Vector<str> = Vector {}
+end
+
+func rf_key(kind: int, b: int, e: int): str:
+    ret str.FromInt(kind as i64) + ":" + str.FromInt(b as i64) + ":" + str.FromInt(e as i64)
+end
+
+func rf_index(an &: An, refn: Vector<int>, refs: Vector<int>, sem &: RfSem):
+    total := at.Count(an.a)
+    mut i := 1
+    until i < total:
+        n := at.Get(an.a, i)
+        if not n.synthetic and in_target(an, n):
+            key := rf_key(n.kind, n.begin_index as int, n.end_index as int)
+            if not sem.nodes.Has(key):
+                sem.nodes.Put(key, i)
+            end
+        end
+        i++
+    end
+    repeat refn.Len() in r:
+        nid := refn.Get(r)
+        sym := refs.Get(r)
+        if nid <= 0 or nid >= total or sym <= 0:
+            continue
+        end
+        rn := at.Get(an.a, nid)
+        if rn.synthetic or not in_target(an, rn) or str.StartsWith(sm.SymAt(an.s, sym).name, "__"):
+            continue
+        end
+        rkey := rf_key(rn.kind, rn.begin_index as int, rn.end_index as int)
+        if not sem.syms.Has(rkey):
+            sem.syms.Put(rkey, sym)
+        end
+    end
+end
+
+func rf_sym(c &: RfCtx, node: int): int:
+    n := at.Get(c.unit.a, node)
+    key := rf_key(n.kind, n.begin_index as int, n.end_index as int)
+    if c.sem.syms.Has(key):
+        ret c.sem.syms.Get(key)
+    end
+    ret 0
+end
+
+func rf_sema_node(c &: RfCtx, node: int): int:
+    n := at.Get(c.unit.a, node)
+    key := rf_key(n.kind, n.begin_index as int, n.end_index as int)
+    if c.sem.nodes.Has(key):
+        ret c.sem.nodes.Get(key)
+    end
+    ret 0
+end
+
+func rf_is_local(an &: An, sym: int): bool:
+    sv := sm.SymAt(an.s, sym)
+    ret (sv.kind == sm.SYM_VAR or sv.kind == sm.SYM_PARAM or sv.kind == sm.SYM_CONST) and
+        sv.home != an.scope and sv.home != an.s.global
+end
+
+func rf_bind_syms(an &: An, c &: RfCtx): str:
+    repeat c.scope.binds.Len():
+        c.bind_sym.Push(0)
+    end
+    each use in c.scope.uses:
+        sym := rf_sym(c, use.node)
+        if sym == 0:
+            continue
+        end
+        local := rf_is_local(an, sym)
+        if use.bind < 0:
+            if local:
+                ret "a name in the selection could not be resolved"
+            end
+            continue
+        end
+        if not local:
+            ret "a name in the selection could not be resolved"
+        end
+        have := c.bind_sym.Get(use.bind)
+        if have == 0:
+            c.bind_sym.Set(use.bind, sym)
+        else have != sym:
+            ret "a name in the selection could not be resolved"
+        end
+    end
+    ret ""
+end
+
+func rf_callee_sym(c &: RfCtx, call: int): int:
+    callee := at.Get(c.unit.a, call).a
+    if callee == 0:
+        ret 0
+    end
+    ret rf_sym(c, callee)
+end
+
+func rf_callee_is(c &: RfCtx, call: int, pkg: str, name: str): bool:
+    callee := at.Get(c.unit.a, call).a
+    if callee == 0 or at.KindOf(c.unit.a, callee) != at.AST_MEMBER:
+        ret false
+    end
+    m := at.Get(c.unit.a, callee)
+    base := at.Get(c.unit.a, m.a)
+    ret base.kind == at.AST_IDENTIFIER and str.Equals(base.name, pkg) and str.Equals(m.name, name)
+end
+
+func rf_param_is_ref(an &: An, c &: RfCtx, call: int, arg: int): bool:
+    sym := rf_callee_sym(c, call)
+    if sym == 0:
+        ret false
+    end
+    sv := sm.SymAt(an.s, sym)
+    if sv.kind != sm.SYM_FUNC and sv.kind != sm.SYM_METHOD:
+        ret false
+    end
+    each sig in sv.overloads:
+        decl := sm.SigAt(an.s, sig).decl
+        if decl <= 0:
+            continue
+        end
+        params := at.Get(an.a, decl).list
+        if arg < params.Len() and at.Get(an.a, params.Get(arg)).is_ref:
+            ret true
+        end
+    end
+    ret false
+end
+
+func rf_throws_call(an &: An, c &: RfCtx, call: int): bool:
+    sym := rf_callee_sym(c, call)
+    if sym == 0:
+        ret false
+    end
+    sv := sm.SymAt(an.s, sym)
+    if sv.kind != sm.SYM_FUNC and sv.kind != sm.SYM_METHOD:
+        ret false
+    end
+    ret str.StartsWith(sym_ret_str(an, sv), "Throws<")
+end
+
+func rf_mentions_this(a &: at.Ast, id: int): bool:
+    if id == 0:
+        ret false
+    end
+    n := at.Get(a, id)
+    if n.kind == at.AST_THIS:
+        ret true
+    end
+    if rf_mentions_this(a, n.a) or rf_mentions_this(a, n.b) or rf_mentions_this(a, n.c) or
+        rf_mentions_this(a, n.d):
+        ret true
+    end
+    each kid in n.list:
+        if rf_mentions_this(a, kid):
+            ret true
+        end
+    end
+    ret false
+end
+
+func rf_mutates_this(a &: at.Ast, id: int): bool:
+    if id == 0:
+        ret false
+    end
+    n := at.Get(a, id)
+    if n.kind == at.AST_THIS:
+        ret true
+    end
+    if n.kind == at.AST_MEMBER and n.a != 0 and at.KindOf(a, n.a) == at.AST_THIS:
+        ret false
+    end
+    if (n.kind == at.AST_ASSIGN or n.kind == at.AST_INCDEC) and rf_mentions_this(a, n.a):
+        ret true
+    end
+    if n.kind == at.AST_CALL and n.a != 0 and at.KindOf(a, n.a) == at.AST_MEMBER and
+        rf_mentions_this(a, n.a):
+        ret true
+    end
+    if rf_mutates_this(a, n.a) or rf_mutates_this(a, n.b) or rf_mutates_this(a, n.c) or
+        rf_mutates_this(a, n.d):
+        ret true
+    end
+    each kid in n.list:
+        if rf_mutates_this(a, kid):
+            ret true
+        end
+    end
+    ret false
+end
+
+func rf_scalar_type(t: str): bool:
+    each w in [
+        "bool", "char", "uchar", "str", "int", "uint", "float", "i8", "i16", "i32", "i64", "u8",
+        "u16", "u32", "u64", "usize", "size", "f32", "f64", "i128", "u128"
+    ]:
+        if str.Equals(t, w):
+            ret true
+        end
+    end
+    ret false
+end
+
+func rf_shared_type(t: str): bool:
+    ret str.EndsWith(t, "*") or str.EndsWith(t, "[]")
+end
+
+func rf_reading_method(name: str): bool:
+    canon := str.Replace(str.Lower(sm.IntrinsicMethodCanon(name)), "_", "")
+    each w in [
+        "len", "get", "has", "contains", "cap", "join", "keys", "values", "indexof", "copy",
+        "size", "isempty", "first", "last", "slice", "count", "find"
+    ]:
+        if str.Equals(canon, w):
+            ret true
+        end
+    end
+    ret false
+end
+
+func rf_type_of_node(an &: An, c &: RfCtx, node: int): str:
+    sn := rf_sema_node(c, node)
+    if sn == 0:
+        ret ""
+    end
+    ret sm.DisplayType(an.s, at.Get(an.a, sn).sema_type)
+end
+
+func rf_method_reads(an &: An, c &: RfCtx, call: int): bool:
+    callee := at.Get(c.unit.a, call).a
+    m := at.Get(c.unit.a, callee)
+    recv := rf_type_of_node(an, c, m.a)
+    if rf_scalar_type(recv):
+        ret true
+    end
+    sym := rf_callee_sym(c, call)
+    if sym != 0:
+        sv := sm.SymAt(an.s, sym)
+        if sv.kind == sm.SYM_METHOD and sv.overloads.Len() > 0:
+            mut checked := 0
+            each sig in sv.overloads:
+                decl := sm.SigAt(an.s, sig).decl
+                if decl <= 0:
+                    continue
+                end
+                dn := at.Get(an.a, decl)
+                if dn.is_mut or rf_mutates_this(an.a, dn.a) or dn.a == 0:
+                    ret false
+                end
+                checked++
+            end
+            if checked > 0:
+                ret true
+            end
+        end
+    end
+    builtin := str.StartsWith(recv, "Vector<") or str.StartsWith(recv, "HashMap<") or
+        str.EndsWith(recv, "]")
+    ret builtin and rf_reading_method(m.name)
+end
+
+func rf_bind_type_raw(an &: An, c &: RfCtx, bind: int): str:
+    sym := c.bind_sym.Get(bind)
+    if sym == 0:
+        ret ""
+    end
+    ret sm.DisplayType(an.s, sm.SymAt(an.s, sym).ty)
+end
+
+func rf_ident_byte_at(text: str, len: int, i: int): bool:
+    ret i >= 0 and i < len and is_ident_byte(co.ByteAt(text, i))
+end
+
+func rf_replace_word(text: str, from: str, fresh: str): str:
+    mut out := ""
+    mut start := 0
+    len := str.Len(text)
+    n := str.Len(from)
+    mut i := str.IndexFrom(text, from, 0)
+    until i >= 0:
+        if not rf_ident_byte_at(text, len, i - 1) and not rf_ident_byte_at(text, len, i + n):
+            out = out + str.Substr(text, start, i - start) + fresh
+            start = i + n
+        end
+        i = str.IndexFrom(text, from, i + n)
+    end
+    ret out + str.Substr(text, start, len - start)
+end
+
+func rf_show_type(an &: An, t: int, fa: bool): str:
+    plain := sm.DisplayType(an.s, t)
+    if str.Len(plain) == 0 or str.Contains(plain, "<null>") or str.Contains(plain, "<error>") or
+        str.Contains(plain, "__") or str.Equals(plain, "void") or str.Equals(plain, "null"):
+        ret ""
+    end
+    short := str.Replace(plain, "core.", "")
+    if fa:
+        words := str.Replace(i18.LocalizeTypeText(short, true), "وکتور", "بردار")
+        ret str.Replace(words, "نگاشت<", "نگاشت درهم<")
+    end
+    ret rf_replace_word(short, "i32", "int")
+end
+
+func rf_param_type(an &: An, c &: RfCtx, bind: int): str:
+    b := c.scope.binds.Get(bind)
+    if b.kind == RF_PARAM:
+        ty := at.Get(c.unit.a, b.decl).ty
+        if ty != 0:
+            a0 := rf_b(c.unit, ty)
+            e0 := rf_e(c.unit, ty)
+            if e0 > a0:
+                ret str.Trim(str.Substr(c.unit.text, a0, e0 - a0))
+            end
+        end
+    end
+    sym := c.bind_sym.Get(bind)
+    if sym == 0:
+        ret ""
+    end
+    ret rf_show_type(an, sm.SymAt(an.s, sym).ty, c.unit.pack == lp.LP_FA)
+end
+
+func rf_flow_expr(an &: An, c &: RfCtx, id: int, tries: int, prefixed: bool, fl &: RfFlow):
+    if id == 0:
+        ret
+    end
+    n := at.Get(c.unit.a, id)
+    if n.kind == at.AST_LAMBDA or n.kind == at.AST_TYPE:
+        ret
+    end
+    if n.kind == at.AST_MATCH or n.kind == at.AST_IF or n.kind == at.AST_BLOCK:
+        rf_flow_stmt(an, c, id, 0, 0, tries, fl)
+        ret
+    end
+    mut under := prefixed
+    if n.kind == at.AST_TRY_PREFIX or n.kind == at.AST_TRY:
+        under = true
+        if n.b == 0 and tries == 0:
+            fl.throws = true
+        end
+    end
+    if n.kind == at.AST_CALL and not under and rf_throws_call(an, c, id):
+        fl.tries.Push(n.begin_index as int)
+        if tries == 0:
+            fl.throws = true
+        end
+    end
+    inner := n.kind == at.AST_CALL ? false : under
+    rf_flow_expr(an, c, n.a, tries, inner, fl)
+    rf_flow_expr(an, c, n.b, tries, false, fl)
+    rf_flow_expr(an, c, n.c, tries, false, fl)
+    rf_flow_expr(an, c, n.d, tries, false, fl)
+    each kid in n.list:
+        rf_flow_expr(an, c, kid, tries, false, fl)
+    end
+end
+
+func rf_flow_stmt(an &: An, c &: RfCtx, id: int, loops: int, switches: int, tries: int, fl &: RfFlow):
+    if id == 0:
+        ret
+    end
+    n := at.Get(c.unit.a, id)
+    k := n.kind
+    if k == at.AST_RETURN:
+        fl.returns = true
+        rf_flow_expr(an, c, n.a, tries, false, fl)
+    else k == at.AST_BREAK:
+        if at.BreakLevels(c.unit.a, id) > loops + switches:
+            fl.reason = "the selection has a 'break' that leaves it"
+        end
+    else k == at.AST_CONTINUE:
+        if loops == 0:
+            fl.reason = "the selection has a 'continue' that leaves it"
+        end
+    else k == at.AST_THROW:
+        if tries == 0:
+            fl.throws = true
+        end
+        rf_flow_expr(an, c, n.a, tries, false, fl)
+    else k == at.AST_BLOCK:
+        each s in n.list:
+            rf_flow_stmt(an, c, s, loops, switches, tries, fl)
+        end
+    else k == at.AST_IF:
+        rf_flow_expr(an, c, n.a, tries, false, fl)
+        rf_flow_stmt(an, c, n.b, loops, switches, tries, fl)
+        rf_flow_stmt(an, c, n.c, loops, switches, tries, fl)
+    else k == at.AST_UNTIL or k == at.AST_REPEAT or k == at.AST_EACH:
+        rf_flow_expr(an, c, n.a, tries, false, fl)
+        rf_flow_expr(an, c, n.c, tries, false, fl)
+        rf_flow_expr(an, c, n.d, tries, false, fl)
+        rf_flow_stmt(an, c, n.b, loops + 1, switches, tries, fl)
+    else k == at.AST_SWITCH:
+        rf_flow_expr(an, c, n.a, tries, false, fl)
+        each cs in n.list:
+            rf_flow_stmt(an, c, at.Get(c.unit.a, cs).b, loops, switches + 1, tries, fl)
+        end
+    else k == at.AST_MATCH:
+        rf_flow_expr(an, c, n.a, tries, false, fl)
+        each arm in n.list:
+            rf_flow_expr(an, c, at.Get(c.unit.a, arm).c, tries, false, fl)
+            rf_flow_stmt(an, c, at.Get(c.unit.a, arm).b, loops, switches, tries, fl)
+        end
+    else k == at.AST_TRY_BLOCK:
+        rf_flow_stmt(an, c, n.a, loops, switches, tries + 1, fl)
+        rf_flow_stmt(an, c, n.b, loops, switches, tries, fl)
+    else k == at.AST_DEFER:
+        rf_flow_stmt(an, c, n.a, loops, switches, tries, fl)
+    else k == at.AST_EXPR_STMT:
+        if (n.end_index as int) <= (n.begin_index as int):
+            fl.reason = "this statement cannot be moved"
+            ret
+        end
+        rf_flow_expr(an, c, n.a, tries, false, fl)
+    else:
+        rf_flow_expr(an, c, id, tries, false, fl)
+    end
+end
+
+func rf_need(an &: An, c &: RfCtx, use: RfUse, reason &: str): int:
+    b := c.scope.binds.Get(use.bind)
+    raw := rf_bind_type_raw(an, c, use.bind)
+    if use.in_lambda:
+        ret RF_NEED_NONE
+    end
+    if use.role == RF_SET or use.role == RF_ADDR:
+        ret RF_NEED_HARD
+    end
+    if use.role == RF_PART:
+        ret rf_shared_type(raw) or str.StartsWith(raw, "Vector<") ? RF_NEED_SOFT : RF_NEED_HARD
+    end
+    if use.role == RF_ARG:
+        if rf_callee_is(c, use.call, "mem", "Free"):
+            reason = "the selection frees memory the caller owns"
+        end
+        ret rf_param_is_ref(an, c, use.call, use.arg) ? RF_NEED_HARD : RF_NEED_NONE
+    end
+    if use.role == RF_RECV:
+        if rf_scalar_type(raw) or rf_method_reads(an, c, use.call):
+            ret RF_NEED_NONE
+        end
+        ret rf_shared_type(raw) ? RF_NEED_SOFT : RF_NEED_HARD
+    end
+    if b.is_ref:
+        ret RF_NEED_HARD
+    end
+    ret RF_NEED_NONE
+end
+
+func rf_live_after(c &: RfCtx, bind: int, run: RfRun): bool:
+    if run.in_loop:
+        ret true
+    end
+    each use in c.scope.uses:
+        if use.bind == bind and (use.at >= run.end or use.in_defer):
+            ret true
+        end
+    end
+    ret false
+end
+
+func rf_address_taken(c &: RfCtx, bind: int): bool:
+    each use in c.scope.uses:
+        if use.bind == bind and use.role == RF_ADDR:
+            ret true
+        end
+    end
+    ret false
+end
+
+func rf_can_ref(c &: RfCtx, bind: int): bool:
+    b := c.scope.binds.Get(bind)
+    if b.kind == RF_PARAM:
+        ret b.is_ref
+    end
+    ret b.kind == RF_VAR and at.KindOf(c.unit.a, b.decl) == at.AST_VAR_DECL
+end
+
+func rf_changes(an &: An, c &: RfCtx, use: RfUse): bool:
+    if use.role == RF_SET or use.role == RF_PART or use.role == RF_ADDR:
+        ret true
+    end
+    if use.role == RF_ARG:
+        ret rf_param_is_ref(an, c, use.call, use.arg)
+    end
+    if use.role == RF_RECV:
+        raw := rf_bind_type_raw(an, c, use.bind)
+        ret not rf_scalar_type(raw) and not rf_method_reads(an, c, use.call)
+    end
+    ret false
+end
+
+func rf_analyze_flow(an &: An, c &: RfCtx, run: RfRun, plan &: RfPlan): str:
+    mut seen := HashMap {} as HashMap<int, bool>
+    defer seen.Free()
+    mut order := Vector {} as Vector<int>
+    mut outs := Vector {} as Vector<int>
+    each use in c.scope.uses:
+        if use.bind < 0 or use.at < run.begin or use.at >= run.end or seen.Has(use.bind):
+            continue
+        end
+        seen.Put(use.bind, true)
+        b := c.scope.binds.Get(use.bind)
+        if b.at >= run.begin and b.at < run.end:
+            continue
+        end
+        order.Push(use.bind)
+    end
+    repeat c.scope.binds.Len() in bi:
+        b2 := c.scope.binds.Get(bi)
+        if b2.at < run.begin or b2.at >= run.end:
+            continue
+        end
+        each later in c.scope.uses:
+            if later.bind == bi and later.at >= run.end:
+                outs.Push(bi)
+                break
+            end
+        end
+    end
+    each bind in order:
+        mut need := RF_NEED_NONE
+        mut reason := ""
+        each use in c.scope.uses:
+            if use.bind == bind and use.at >= run.begin and use.at < run.end:
+                one := rf_need(an, c, use, reason)
+                if one > need:
+                    need = one
+                end
+            end
+        end
+        if str.Len(reason) > 0:
+            ret reason
+        end
+        bb := c.scope.binds.Get(bind)
+        if bb.is_ref or rf_address_taken(c, bind):
+            need = RF_NEED_HARD
+        end
+        mut by_ref := need != RF_NEED_NONE and rf_can_ref(c, bind)
+        mut wants_mut := false
+        if by_ref and not bb.is_ref and not bb.is_mut:
+            if need == RF_NEED_SOFT:
+                by_ref = false
+            else:
+                wants_mut = true
+            end
+        end
+        if need == RF_NEED_HARD and not by_ref:
+            if rf_live_after(c, bind, run) or rf_address_taken(c, bind):
+                ret "the selection changes a variable that cannot be passed by reference"
+            end
+        end
+        plan.params.Push(bind)
+        plan.param_ref.Push(by_ref)
+        if wants_mut:
+            plan.add_mut.Push(bind)
+        end
+    end
+    each o in outs:
+        ob := c.scope.binds.Get(o)
+        if ob.kind != RF_VAR or at.KindOf(c.unit.a, ob.decl) != at.AST_VAR_DECL:
+            ret "a constant declared in the selection is used after it"
+        end
+        if rf_address_taken(c, o):
+            ret "the address of a variable declared in the selection is used after it"
+        end
+        mut changed_after := false
+        mut changed_inside := false
+        each use in c.scope.uses:
+            if use.bind == o and rf_changes(an, c, use):
+                if use.at >= run.end:
+                    changed_after = true
+                else:
+                    changed_inside = true
+                end
+            end
+        end
+        plan.outputs.Push(o)
+        plan.out_mut.Push(ob.is_mut and changed_after)
+        if ob.is_mut and not changed_inside:
+            plan.drop_mut.Push(o)
+        end
+    end
+    each at_this in c.scope.this_at:
+        if at_this >= run.begin and at_this < run.end:
+            plan.uses_this = true
+        end
+    end
+    order.Free()
+    outs.Free()
+    ret ""
+end
+
+func rf_word(pack: int, kind: int): str:
+    ret lp.Spelling(pack, kind)
+end
+
+func rf_line_in_token(u &: RfUnit, offset: int): bool:
+    i := rf_tok_at(u, offset)
+    ret i > 0 and u.tok_e.Get(i - 1) > offset and u.tok_b.Get(i - 1) < offset
+end
+
+func rf_body(c &: RfCtx, plan: RfPlan, tries: Vector<int>, first: int, stop: int, fresh: str, try_word: str): str:
+    text := c.unit.text
+    old := ex_indent_of(text, first)
+    start := rf_line_start(text, first)
+    mut cuts := Vector {} as Vector<int>
+    mut sizes := Vector {} as Vector<int>
+    each bind in plan.drop_mut:
+        a0 := c.scope.binds.Get(bind).at
+        space := str.IndexFrom(text, " ", a0)
+        if space > a0 and space < stop:
+            mut past := space
+            until past < stop and co.ByteAt(text, past) == 32:
+                past++
+            end
+            cuts.Push(a0)
+            sizes.Push(past - a0)
+        end
+    end
+    each t in tries:
+        cuts.Push(t)
+        sizes.Push(0)
+    end
+    mut out := ""
+    mut line := ""
+    mut keep := false
+    mut p := start
+    until p <= stop:
+        repeat cuts.Len() in i:
+            if cuts.Get(i) == p:
+                if sizes.Get(i) == 0:
+                    line += try_word + " "
+                else:
+                    p += sizes.Get(i)
+                end
+            end
+        end
+        ch := p < stop ? co.ByteAt(text, p) : 10
+        if ch == 10:
+            if not keep:
+                if str.Len(old) > 0 and str.StartsWith(line, old):
+                    line = str.Substr(line, str.Len(old), str.Len(line) - str.Len(old))
+                end
+                if str.Len(str.Trim(line)) > 0:
+                    line = fresh + line
+                else:
+                    line = ""
+                end
+            end
+            out = out + line + "\n"
+            line = ""
+            keep = rf_line_in_token(c.unit, p + 1)
+            p++
+            continue
+        end
+        mut next := p + 1
+        until next < stop and not rf_is_cut(cuts, next) and co.ByteAt(text, next) != 10:
+            next++
+        end
+        line += str.Substr(text, p, next - p)
+        p = next
+    end
+    cuts.Free()
+    sizes.Free()
+    ret out
+end
+
+func rf_is_cut(cuts: Vector<int>, p: int): bool:
+    each x in cuts:
+        if x == p:
+            ret true
+        end
+    end
+    ret false
+end
+
+func rf_doc_start(text: str, len: int, node_begin: int): int:
+    mut start := rf_line_start(text, node_begin)
+    until start > 0:
+        prev := rf_line_start(text, start - 1)
+        line := str.Trim(str.Substr(text, prev, rf_line_end(text, len, prev) - prev))
+        if not str.StartsWith(line, "//") and not str.StartsWith(line, "/*") and
+            not str.StartsWith(line, "*") and not str.StartsWith(line, "@"):
+            break
+        end
+        start = prev
+    end
+    ret start
+end
+
+func rf_first_pub(u &: RfUnit, list: Vector<int>, stop: int): int:
+    each d in list:
+        if d == 0:
+            continue
+        end
+        n := at.Get(u.a, d)
+        if n.kind == at.AST_FUNC_DEF and n.is_pub and not str.Equals(n.name, "main") and
+            not str.Equals(n.name, lp.Entry(u.pack)) and (n.begin_index as int) < stop:
+            ret d
+        end
+    end
+    ret 0
+end
+
+func rf_anchor(c &: RfCtx, method: bool): int:
+    here := rf_b(c.unit, c.func_at.node)
+    mut pick := c.func_at.node
+    if method:
+        owner := at.Get(c.unit.a, c.func_at.owner)
+        if owner.kind == at.AST_IMPL_DEF:
+            early := rf_first_pub(c.unit, owner.list, here)
+            if early != 0:
+                pick = early
+            end
+        end
+    else:
+        top := at.Get(c.unit.a, c.unit.prog).list
+        stop := c.func_at.owner != 0 ? c.unit.len : here
+        early2 := rf_first_pub(c.unit, top, stop)
+        if early2 != 0:
+            pick = early2
+        else c.func_at.owner != 0:
+            each d in top:
+                if d != 0 and at.KindOf(c.unit.a, d) == at.AST_FUNC_DEF:
+                    pick = d
+                    break
+                end
+            end
+            if pick == c.func_at.node:
+                ret c.unit.len
+            end
+        end
+    end
+    ret rf_doc_start(c.unit.text, c.unit.len, rf_b(c.unit, pick))
+end
+
+func rf_name_taken(an &: An, c &: RfCtx, name: str): bool:
+    ret str.Contains(c.unit.text, name) or sm.LookupLocal(an.s, an.scope, name) != 0
+end
+
+func rf_fresh_name(an &: An, c &: RfCtx, base: str): str:
+    mut i := 2
+    if not rf_name_taken(an, c, base):
+        ret base.Copy()
+    end
+    until rf_name_taken(an, c, base + str.FromInt(i as i64)):
+        i++
+    end
+    ret base + str.FromInt(i as i64)
+end
+
+func rf_return_text(c &: RfCtx): str:
+    fnode := at.Get(c.unit.a, c.func_at.node)
+    if fnode.ty != 0:
+        a0 := rf_b(c.unit, fnode.ty)
+        e0 := rf_e(c.unit, fnode.ty)
+        if e0 > a0:
+            t := str.Trim(str.Substr(c.unit.text, a0, e0 - a0))
+            ret str.Equals(t, "void") ? "" : t
+        end
+        ret ""
+    end
+    if str.Equals(fnode.name, "main") or str.Equals(fnode.name, lp.Entry(c.unit.pack)):
+        ret c.unit.pack == lp.LP_FA ? "صحیح" : "int"
+    end
+    ret ""
+end
+
+func rf_edit_json(s: int, e: int, t: str): str:
+    ret "{\"s\":" + str.FromInt(s as i64) + ",\"e\":" + str.FromInt(e as i64) + ",\"t\":" + jq(t) +
+        "}"
+end
+
+func rf_variant(edits: Vector<str>, check_at: int, check_ty: str): str:
+    ret "{\"edits\":[" + str.Join(edits, ",") + "],\"at\":" + str.FromInt(check_at as i64) +
+        ",\"ty\":" + jq(check_ty) + "}"
+end
+
+func rf_generic(c &: RfCtx): bool:
+    if at.Typarams(c.unit.a, at.Get(c.unit.a, c.func_at.node).ext).Len() > 0:
+        ret true
+    end
+    ret c.func_at.owner != 0 and at.Typarams(c.unit.a, at.Get(c.unit.a, c.func_at.owner).ext).Len() > 0
+end
+
+func rf_extract_function(an &: An, c &: RfCtx, run: RfRun, offer &: RfOffer):
+    u_pack := c.unit.pack
+    fa := u_pack == lp.LP_FA
+    each s in run.stmts:
+        k := at.KindOf(c.unit.a, s)
+        if k == at.AST_DEFER:
+            offer.reason = "the selection has a 'defer' that would run earlier"
+            ret
+        end
+    end
+    if rf_generic(c):
+        offer.reason = "extracting from a generic function is not supported"
+        ret
+    end
+    first := rf_stmt_begin(c.unit, run.stmts.Get(0))
+    if not rf_starts_line(c.unit, first) or not rf_ends_line(c.unit, run.end):
+        offer.reason = "select whole lines"
+        ret
+    end
+    bad := rf_bind_syms(an, c)
+    if str.Len(bad) > 0:
+        offer.reason = bad
+        ret
+    end
+    mut fl := RfFlow {}
+    each s2 in run.stmts:
+        rf_flow_stmt(an, c, s2, 0, 0, 0, fl)
+    end
+    if str.Len(fl.reason) > 0:
+        offer.reason = fl.reason
+        ret
+    end
+    whole_tail := run.tail and run.block == c.func_at.body
+    ret_text := rf_return_text(c)
+    last_kind := at.KindOf(c.unit.a, run.stmts.Get(run.stmts.Len() - 1))
+    if fl.returns and (not whole_tail or (str.Len(ret_text) > 0 and last_kind != at.AST_RETURN)):
+        offer.reason = "the selection has a 'ret' and is not the end of the function"
+        ret
+    end
+    mut plan := RfPlan {}
+    why := rf_analyze_flow(an, c, run, plan)
+    if str.Len(why) > 0:
+        offer.reason = why
+        ret
+    end
+    method := plan.uses_this
+    if method and c.func_at.owner == 0:
+        offer.reason = "this statement cannot be moved"
+        ret
+    end
+    mut params := Vector {} as Vector<str>
+    mut args := Vector {} as Vector<str>
+    repeat plan.params.Len() in i:
+        bind := plan.params.Get(i)
+        ty := rf_param_type(an, c, bind)
+        if str.Len(ty) == 0:
+            offer.reason = "a variable has a type that cannot be written"
+            ret
+        end
+        pname := c.scope.binds.Get(bind).name
+        params.Push(pname + (plan.param_ref.Get(i) ? " &: " : ": ") + ty)
+        args.Push(pname.Copy())
+    end
+    mut out_names := Vector {} as Vector<str>
+    mut out_types := Vector {} as Vector<str>
+    each o in plan.outputs:
+        oty := rf_param_type(an, c, o)
+        if str.Len(oty) == 0:
+            offer.reason = "a variable has a type that cannot be written"
+            ret
+        end
+        out_names.Push(c.scope.binds.Get(o).name)
+        out_types.Push(oty)
+    end
+    comma := fa ? "\xD8\x8C " : ", "
+    name := rf_fresh_name(an, c, fa ? "محاسبه" : "extracted")
+    give := fl.returns and str.Len(ret_text) > 0
+    mut result := ""
+    if give:
+        result = ret_text.Copy()
+    else out_types.Len() == 1:
+        result = out_types.Get(0).Copy()
+    else out_types.Len() > 1:
+        result = "(" + str.Join(out_types, comma) + ")"
+    end
+    base := method ? ex_indent_of(c.unit.text, rf_b(c.unit, c.func_at.node)) : ""
+    mut body := rf_body(
+        c, plan, fl.tries, first, run.end, base + "    ", rf_word(u_pack, tok.TK_KW_TRY)
+    )
+    if out_names.Len() == 1:
+        body += base + "    " + rf_word(u_pack, tok.TK_KW_RET) + " " + out_names.Get(0) + "\n"
+    else out_names.Len() > 1:
+        body += base + "    " + rf_word(u_pack, tok.TK_KW_RET) + " (" + str.Join(out_names, comma) +
+            ")\n"
+    end
+    mut call := name + "(" + str.Join(args, comma) + ")"
+    if method:
+        call = rf_word(u_pack, tok.TK_KW_THIS) + "." + call
+    end
+    if fl.throws:
+        call = rf_word(u_pack, tok.TK_KW_TRY) + " " + call
+    end
+    tail_word := fl.throws ? " " + rf_word(u_pack, tok.TK_KW_THROW) : ""
+    head := rf_word(u_pack, tok.TK_KW_FUNC) + " " + name + "(" + str.Join(params, comma) + ")" +
+        (str.Len(result) > 0 ? ": " + result : "") + tail_word + ":\n"
+    mut_word := rf_word(u_pack, tok.TK_KW_MUT) + " "
+    mut mutates := false
+    each s3 in run.stmts:
+        if rf_mutates_this(c.unit.a, s3):
+            mutates = true
+        end
+    end
+    mutable_helper := method and mutates and at.Get(c.unit.a, c.func_at.node).is_mut
+    mut lhs := ""
+    if give:
+        lhs = rf_word(u_pack, tok.TK_KW_RET) + " "
+    else out_names.Len() > 0:
+        mut parts := Vector {} as Vector<str>
+        repeat out_names.Len() in j:
+            parts.Push((plan.out_mut.Get(j) ? mut_word : "") + out_names.Get(j))
+        end
+        lhs = str.Join(parts, comma) + " := "
+        parts.Free()
+    end
+    mut helper := base + (mutable_helper ? mut_word : "") + head + body + base +
+        lp.EndSpelling(u_pack) + "\n"
+    anchor := rf_anchor(c, method)
+    if anchor >= c.unit.len:
+        helper = "\n" + helper
+    else:
+        helper += "\n"
+    end
+    mut edits := Vector {} as Vector<str>
+    edits.Push(rf_edit_json(anchor, anchor, helper))
+    each m in plan.add_mut:
+        spot := c.scope.binds.Get(m).at
+        edits.Push(rf_edit_json(spot, spot, mut_word))
+    end
+    edits.Push(rf_edit_json(first, run.end, lhs + call))
+    offer.variants.Push(rf_variant(edits, -1, ""))
+    edits.Free()
+    offer.title = co.Format1(i18.Tr("Extract function '%s'"), co.ArgStr(name))
+    params.Free()
+    args.Free()
+    out_names.Free()
+    out_types.Free()
+end

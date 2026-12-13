@@ -629,6 +629,10 @@ Also built since:
   `--error-format=json`). A fix marked safe (imports, a needless `mut`, the
   foreign keywords) is applied in place by `salam check --fix`, which then
   checks again; guesses such as did-you-mean are never applied on their own.
+- Extract function (`refactor.extract.function`): data flow from sema's
+  symbols over an unlowered parse, the rewritten file analyzed again before the
+  edit is offered, and `codeAction/resolve` for clients that have it
+  (`compiler/lsp/lsp_refactor*.salam`).
 - `salam test`: every `test_` function (`آزمون` in Persian) in each
   `*_test.salam` file runs, one process per file, through a `main` the
   driver writes into a source overlay, in the file's language.

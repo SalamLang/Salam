@@ -116,7 +116,7 @@ EOS
 build build main.salam util.salam --backend=native -o direct
 ./direct
 build build main.salam util.salam --log-level=info -o auto
-if ! grep -q "built-in link:" build.log || grep -q -e "-> main\.c" build.log; then
+if ! grep -qE "built-in link( \(Salam libc\))?:" build.log || grep -q -e "-> main\.c" build.log; then
     echo "not built natively"
 fi
 ./auto

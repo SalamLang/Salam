@@ -1,0 +1,102 @@
+---
+name: Profile check
+
+on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - 'std/flamegraph/**'
+      - 'compiler/cli/cli_profile.salam'
+      - 'compiler/driver/driver_symbols.salam'
+      - 'compiler/nativegen/ng_cfi.salam'
+      - 'compiler/nativegen/ng_dbg.salam'
+      - 'compiler/nativegen/ng_elf.salam'
+      - 'compiler/nativelink/nl_ehhdr.salam'
+      - 'tools/bash/profile-check.sh'
+      - '.github/workflows/profile-check.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: profile-check-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  perf:
+    name: salam profile with a real perf
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install a seed compiler
+        uses: ./.github/actions/setup-salam # zizmor: ignore[self-repository]
+
+      - name: Build the compiler
+        env:
+          SALAM_STD: ${{ github.workspace }}/std
+        run: sh tools/bash/build-selfhost.sh
+
+      - name: Without perf the command says so and draws nothing
+        env:
+          SALAM_STD: ${{ github.workspace }}/std
+        run: |
+          set -u
+          mkdir -p /tmp/noperf && cd /tmp/noperf
+          printf 'func main:\n    println 1\nend\n' > app.salam
+          status=0
+          PATH=/nonexistent "$GITHUB_WORKSPACE/salam" profile app.salam > log 2>&1 || status=$?
+          cat log
+          test "$status" -eq 3
+          grep -q "'perf' is not installed" log
+          test ! -e app.flame.svg
+
+      - name: Install perf
+        run: |
+          set -eu
+          echo 'Acquire::ForceIPv4 "true";' | sudo tee /etc/apt/apt.conf.d/99force-ipv4 >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y linux-tools-common "linux-tools-$(uname -r)"
+          perf --version
+
+      - name: With perf_event_paranoid too high the command says what to run
+        env:
+          SALAM_STD: ${{ github.workspace }}/std
+        run: |
+          set -u
+          sudo sysctl -w kernel.perf_event_paranoid=4
+          cd /tmp/noperf
+          status=0
+          "$GITHUB_WORKSPACE/salam" profile app.salam > log 2>&1 || status=$?
+          cat log
+          test "$status" -eq 3
+          grep -q "sudo sysctl kernel.perf_event_paranoid=1" log
+          test ! -e app.flame.svg
+
+      - name: Profile an English and a Persian program
+        env:
+          SALAM_STD: ${{ github.workspace }}/std
+        run: |
+          set -eu
+          sudo sysctl -w kernel.perf_event_paranoid=1
+          sh tools/bash/profile-check.sh ./salam profile-out
+
+      - name: Upload the graphs and the recorded text
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: salam-profile-check
+          path: |
+            profile-out/**/*.svg
+            profile-out/**/*.txt
+            profile-out/**/*.folded
+            profile-out/**/*.tsv
+            profile-out/**/*.log
+          if-no-files-found: ignore
+          retention-days: 7

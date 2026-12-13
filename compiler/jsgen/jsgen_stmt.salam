@@ -153,6 +153,83 @@ func jsg_vardecl_inline(g &: Jg, s &: sm.Sema, a &: at.Ast, id: int): str:
     ret kw + " " + nm + " = " + init
 end
 
+// jsg_append writes `x = x + a + b` on a string as an append.
+func jsg_append(g &: Jg, s &: sm.Sema, a &: at.Ast, target: int, rhs: int): str:
+    mut segs := Vector {} as Vector<int>
+    defer segs.Free()
+    jsg_concat_flatten(a, rhs, segs)
+    if segs.Len() < 2:
+        ret ""
+    end
+    head := at.Get(a, segs.Get(0))
+    if head.kind != at.AST_IDENTIFIER or not str.Equals(head.name, at.Get(a, target).name):
+        ret ""
+    end
+    lv := jsg_expr(g, s, a, target)
+    if segs.Len() == 2 and not jsg_is_str_lit(a, segs.Get(1)):
+        ret lv + " += " + jsg_str_part(g, s, a, segs.Get(1), JSP_LAMBDA)
+    end
+    mut rest := Vector {} as Vector<int>
+    defer rest.Free()
+    repeat segs.Len() - 1 in i:
+        rest.Push(segs.Get(i + 1))
+    end
+    ret lv + " += " + jsg_template_of(g, s, a, rest)
+end
+
+// jsg_reassign_end finds the `x = __acN` that takes the value of the temporary
+// declared at i, when only frees stand between them; a JS string needs neither
+// the frees nor the temporary.
+func jsg_reassign_end(a &: at.Ast, block: int, i: int): int:
+    d := at.Get(a, at.Child(a, block, i))
+    if d.kind != at.AST_VAR_DECL or not str.StartsWith(d.name, "__ac"):
+        ret -1
+    end
+    if d.a == 0 or at.KindOf(a, d.a) != at.AST_BINARY:
+        ret -1
+    end
+    v := at.Get(a, d.a)
+    if v.op != tok.TK_PLUS or not str.Equals(v.type_str, "str"):
+        ret -1
+    end
+    mut j := i + 1
+    until j < at.ChildCount(a, block) and jsg_free_only(a, at.Child(a, block, j)):
+        j++
+    end
+    if j >= at.ChildCount(a, block):
+        ret -1
+    end
+    n := at.Get(a, at.Child(a, block, j))
+    if n.kind != at.AST_ASSIGN or n.op != tok.TK_ASSIGN or n.a == 0 or n.b == 0:
+        ret -1
+    end
+    value := at.Get(a, n.b)
+    if at.KindOf(a, n.a) != at.AST_IDENTIFIER or value.kind != at.AST_IDENTIFIER or not str.Equals(
+        value.name, d.name
+    ):
+        ret -1
+    end
+    made := "__ac" + str.FromInt(at.Child(a, block, j) as i64)
+    if not str.Equals(d.name, made):
+        ret -1
+    end
+    ret j
+end
+
+func jsg_reassign_node(a &: at.Ast, decl: int, assign: int): int:
+    n := at.Get(a, assign)
+    value := at.Get(a, decl).a
+    id := at.NewNode(a, at.AST_ASSIGN)
+    mut v := at.Get(a, id)
+    v.op = n.op
+    v.a = n.a
+    v.b = value
+    v.type_str = n.type_str
+    v.sema_type = n.sema_type
+    at.Put(a, id, v)
+    ret id
+end
+
 func jsg_compound(g &: Jg, s &: sm.Sema, a &: at.Ast, id: int): str:
     n := at.Get(a, id)
     rhs := n.b
@@ -169,6 +246,12 @@ func jsg_compound(g &: Jg, s &: sm.Sema, a &: at.Ast, id: int): str:
     av := at.Get(a, n.a)
     if rv.a == 0:
         ret ""
+    end
+    if rv.op == tok.TK_PLUS and str.Equals(av.type_str, "str") and str.Equals(rv.type_str, "str"):
+        if local_known(g, av.name) and not jsg_local_is_mut(g, av.name):
+            ret ""
+        end
+        ret jsg_append(g, s, a, n.a, rhs)
     end
     rav := at.Get(a, rv.a)
     if rav.kind != at.AST_IDENTIFIER or str.Len(rav.name) == 0 or not str.Equals(rav.name, av.name):
@@ -304,6 +387,12 @@ func jsg_stmt_list(g &: Jg, s &: sm.Sema, a &: at.Ast, block: int):
     cnt := bv.list.Len()
     mut i := 0
     until i < cnt:
+        end_at := jsg_reassign_end(a, block, i)
+        if end_at >= 0:
+            jsg_stmt(g, s, a, jsg_reassign_node(a, bv.list.Get(i), bv.list.Get(end_at)))
+            i = end_at + 1
+            continue
+        end
         mut touched := g.batch_touch ? jsg_touch_arg(a, bv.list.Get(i)) : -1
         if touched < 0:
             jsg_stmt(g, s, a, bv.list.Get(i))

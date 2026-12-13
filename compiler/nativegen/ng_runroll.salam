@@ -298,6 +298,17 @@ func run_sext(g &: Ng, b: int, v: int): int:
     ret nv
 end
 
+func run_ordered(g &: Ng, h: int): bool:
+    mut i := g.b_first[h]
+    until i >= 0 and g.i_op[i] == OP_PHI:
+        if g.i_ty[i] == T_F64 or g.i_ty[i] == T_F32:
+            ret true
+        end
+        i = g.i_next[i]
+    end
+    ret false
+end
+
 func run_unroll(
     g &: Ng,
     l &: Lp,
@@ -328,7 +339,8 @@ func run_unroll(
             end
         end
     end
-    nf := size <= RUN_SMALL ? 4 : 2
+    lvr := (g.i_f[t] & IF_LVRUN) != 0
+    nf := size <= RUN_SMALL and not (lvr and run_ordered(g, h)) ? 4 : 2
     if (g.i_f[t] & IF_LVRUN) != 0:
         g.lvu_grow += nf * size + 4
     end
@@ -448,6 +460,27 @@ func run_unroll(
     prev.blocks.Free()
 end
 
+func run_branchy_store(g &: Ng, l &: Lp, mark: int, h: int): bool:
+    mut branchy := false
+    mut stores := false
+    each b in g.b_rpo:
+        if l.inl[b] != mark or b == h:
+            continue
+        end
+        if g.b_last[b] >= 0 and g.i_op[g.b_last[b]] == OP_CBR:
+            branchy = true
+        end
+        mut i := g.b_first[b]
+        until i >= 0:
+            if g.i_op[i] == OP_STORE:
+                stores = true
+            end
+            i = g.i_next[i]
+        end
+    end
+    ret branchy and stores
+end
+
 func runtime_unroll(g &: Ng): bool:
     ensure_preheaders(g)
     count_uses(g)
@@ -482,7 +515,8 @@ func runtime_unroll(g &: Ng): bool:
                 nl++
             end
         end
-        if nl != 1:
+        if nl != 1 or
+            (g.arch == NG_ARCH_X86 and not g.off_rubr and run_branchy_store(g, l, mark, h)):
             continue
         end
         mut iv := -1

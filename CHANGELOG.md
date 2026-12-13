@@ -65,10 +65,13 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 ### Fixed
 
 - The language server no longer reports the state and functions of `main.salam`, `stores/` and `server/` as unknown in a component, page or store file of a page project (#5331).
+- The interpreter (`--backend=vm` and `--backend=tree`) runs a method on a struct in raw memory on the memory itself, like a native build: it used to run on a copy that was stored back when the method returned, so `this` did not see writes made through other pointers meanwhile (a stop flag set by another thread, for one) and overwrote them. `this` handed on as a pointer (`ret this`, `this.me = this`, `list.Push(this)`, `this == other`, `mem.Free(this as void*)`) is now that pointer and not a copy of the struct (#5253).
+- `toml.Decode`, `toml.Valid`, `yaml.Decode`, `yaml.Parse`, `json.Decode` and `url.Parse` no longer leak what they had already built when they reject a text (#5335). `yaml.Parse` and `yaml.ToJSON` now always return a string the caller owns, `null`, `{}` and `[]` included.
 - With `--libc=salam`, `exp`, `exp2` and `pow` round a subnormal result once, so it is no longer one unit in the last place off now and then (#5362).
 - `examples/gui_ui_demo.salam` builds again: its link now writes `url`, not `href` (#5333). The `uiexamples` test section builds the pages at the top of `examples/`, so this cannot break unnoticed.
 - `--backend=vm` and `tree` use the stack size that `thread.SpawnStack` asks for when it is above 32 MB, up to 512 MB, so the thread can recurse deeper (64 MB allows 4096 calls instead of 2048). The limits are listed in docs/design/BACKENDS.md.
 - `salam check` of a file of a page project shows the error code, source line and caret again (#5311).
+- `salam check` of a file of a page project exits 1 for an error when logging is off (`--log-level=off`), and no longer reports an out of bounds index or a duplicate `id` that only its own check of an unused component made up.
 - A native build no longer reports E066 or E082 for a function or import that only an unused component uses (#5308).
 - Layout errors from `emit`, component arguments, `bind` and similar carry the file, line and column, and a wrong `emit` no longer also reports an empty function (#5307).
 - `{name}` of a loop variable inside a page string is now warned about, and E059 for a page loop points at the loop (#5306).
@@ -131,6 +134,9 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Behaviour changes
 
+- Growing a `Vector` or `HashMap` through a by-value copy of its header is error E258 (#5158, #5124). It covers a use of the original after growth through a returned value (`w := shelf.Items()`), growth of a temporary that still shares storage (`shelf.Items().Push(x)`, `add(shelf[0])` where `add` grows its `&:` parameter), and a function that returns while a field, global or parameter still names storage that a copy grew away from. Such programs read freed memory on native and disagreed on JavaScript. Grow the original, store the grown copy back, or grow a `.Copy()`. `Pop`, `Clear` and `RemoveAt` through a copy stay allowed: they change only the copy's length (JavaScript shares it). See "Growth through a copy" in docs/design/OWNERSHIP.md.
+- `net.tunnel`: copies of a `Router` now share one resolve cache, and `Router.cache` is a `ResolveCache*` that is null until `SetResolver` sets it. Before, a server such as `net.trojan`, which copies its config per connection, could grow the cache maps through a copy and free storage the original still used.
+- `net.trojan`: the TLS handshake now waits as long as the settings say instead of a fixed 10 s (#5360). A client uses `ClientConfig.timeout_ms` and a server `ServerConfig.handshake_deadline_ms` for each wait for the peer. Both default to 10000, so nothing changes unless you change them.
 - `net.transport` now uses `Settings.handshake_timeout_ms` for the TLS handshake of a dial as well, which had a fixed 10 s limit on each wait for the peer. A client that sets it below 10000 now gives up sooner (#5328).
 - `Release()` frees a joined string that was passed straight to `Wrap` (`e.Wrap("line " + n)`), which used to be left allocated. Code that keeps `e.context` past `Release()` must copy it first (#5334).
 - JavaScript builds now stop on signed integer overflow in `i8`, `i16`, `i32` and `i64` arithmetic, like the other backends, instead of wrapping (#5001). The message has no file and line, and `size` is not checked. Code that wants wrapping uses unsigned types or `math.WrappingAdd/Sub/Mul`; `--release` and `--no-overflow-trap` keep wrapping.

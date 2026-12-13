@@ -110,20 +110,60 @@ positive count at zero on `std/` and `compiler/`:
 
 ## Diagnostics
 
-| Code        | When                                                                                  | Mode                       |
-| ----------- | ------------------------------------------------------------------------------------- | -------------------------- |
-| E139        | a path is used after its storage was freed on every path                              | on, warn, error            |
-| E140        | storage is freed twice on every path                                                  | on, warn, error            |
-| E141        | a returned value is freed by the function's own `defer`                               | on, warn, error            |
-| E256 / W142 | used after free on some paths                                                         | error (default) / on, warn |
-| E257 / W143 | freed twice on some paths                                                             | error (default) / on, warn |
-| E258 / W144 | a copy, `.Ref()` pointer or iterator used after a call that may have moved the buffer | error (default) / warn     |
-| E259 / W163 | an owned value used after it was moved (see "Moves (phase 6)")                        | error (default) / warn     |
-| E347 / W346 | an owned value used after it was moved on some paths only                             | error (default) / warn     |
-| E176        | a call that returns a new heap string is a bare statement, so the result is dropped   | on, warn, error            |
-| E250        | a local holds a struct whose fresh heap string field is never freed or handed on      | on, warn, error            |
-| W343        | an owned struct field is overwritten, or left unfreed at a return, on some paths only | on, warn, error (warning)  |
-| E345 / W344 | a local owns heap memory that is not freed, returned or handed on along some path     | error (default) / on, warn |
+| Code        | When                                                                                                                                 | Mode                       |
+| ----------- | ------------------------------------------------------------------------------------------------------------------------------------ | -------------------------- |
+| E139        | a path is used after its storage was freed on every path                                                                             | on, warn, error            |
+| E140        | storage is freed twice on every path                                                                                                 | on, warn, error            |
+| E141        | a returned value is freed by the function's own `defer`                                                                              | on, warn, error            |
+| E256 / W142 | used after free on some paths                                                                                                        | error (default) / on, warn |
+| E257 / W143 | freed twice on some paths                                                                                                            | error (default) / on, warn |
+| E258 / W144 | a copy, `.Ref()` pointer or iterator used after a call that may have moved the buffer, or growth through a by-value copy (see below) | error (default) / warn     |
+| E259 / W163 | an owned value used after it was moved (see "Moves (phase 6)")                                                                       | error (default) / warn     |
+| E347 / W346 | an owned value used after it was moved on some paths only                                                                            | error (default) / warn     |
+| E176        | a call that returns a new heap string is a bare statement, so the result is dropped                                                  | on, warn, error            |
+| E250        | a local holds a struct whose fresh heap string field is never freed or handed on                                                     | on, warn, error            |
+| W343        | an owned struct field is overwritten, or left unfreed at a return, on some paths only                                                | on, warn, error (warning)  |
+| E345 / W344 | a local owns heap memory that is not freed, returned or handed on along some path                                                    | error (default) / on, warn |
+
+### Growth through a copy
+
+A `Vector` or `HashMap` handle is a header that names its storage. Binding,
+passing by value and returning copy the header, so growing one copy can free the
+storage the others name. E258 reports it in four places:
+
+- a use of the original after a copy of it grew. A function or method whose
+  every `ret` hands back the same field, parameter, global or element is
+  summarized, so `w := shelf.Items()` makes `w` a copy of `shelf.items`;
+- growth of a temporary that still shares storage: `shelf.Items().Push(1)`,
+  `m.Get(k).Push(1)`, `add(shelf.Items())` or `add(shelf[0])` where `add` grows
+  its parameter and does not keep or return it. A temporary that is a new
+  container is not affected;
+- a return (or the end of a function) while `this`, a `&:` parameter, a by-value
+  parameter or a global still names the storage that a copy grew away from. The
+  caller's original is the one left behind;
+- a struct passed by value to a function that grows one of its fields: the
+  caller's struct still names the old storage.
+
+The fix is always one of: grow the original (directly or through `&:`), store
+the grown copy back, or grow a `.Copy()`.
+
+Growth behind a pointer (`this.cache.ips.Put` where `cache` is a `Cache*`) is
+not counted as growth of a copy: every copy reads the one header behind the
+pointer. The return rule reports a path only when every buffer it may hold there
+was grown away from, so rotating generations (`old = cur`, `cur = HashMap {}`,
+then `cur.Put`) stays legal.
+
+`Pop`, `Clear` and `RemoveAt` change only the header's count and never move
+storage, so they are allowed through a copy. The original keeps its own count,
+and after `RemoveAt` it reads the shifted elements. JavaScript emits a `Vector`
+as a plain array and a `HashMap` as a `Map`, which have one length, so there the
+original sees the new one.
+
+Not covered: an element bound to a name (`row := grid.Get(i)`), an `each`
+variable, and the result of a function that hands back a struct are not tied to
+their source, so growth through them is reported only when the temporary rule
+above applies. Growth through a function value or a `dyn` call is not
+summarized.
 
 E176 covers user code only (not `std/`). `input`, `trim`, `upper`, `lower`,
 `repeat`, `substr` and `concat` count as returning a new string, so

@@ -59,6 +59,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- The interpreter (`--backend=vm` and `--backend=tree`) runs a method on a struct in raw memory on the memory itself, like a native build: it used to run on a copy that was stored back when the method returned, so `this` did not see writes made through other pointers meanwhile (a stop flag set by another thread, for one) and overwrote them. `this` handed on as a pointer (`ret this`, `this.me = this`, `list.Push(this)`, `this == other`, `mem.Free(this as void*)`) is now that pointer and not a copy of the struct (#5253).
 - The interpreter (`--backend=vm` and `--backend=tree`) passes `""` to a C function for a zeroed `str`, as a native build does; it passed a null pointer, so `os.Env(p.name)` or any other C call with such a string crashed. An explicit `null` argument is still passed as a null pointer (#5317).
 - The interpreter (`--backend=vm` and `--backend=tree`) passes a struct that lies in raw memory to a `&:` parameter by reference, like a native build: `bump(p[0])` or `LinkRead(this.link[0], ...)` used to work on a copy that was stored back when the function returned, which overwrote writes made in the meantime, also by other threads, and corrupted memory in `net.trojan` servers (#5315).
 - An event handler written as a statement or a call (`click = n++`, `click = bump(2)`) builds again; it failed with a false E062 about a parameter named `event` (#5303).

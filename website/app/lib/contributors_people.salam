@@ -1,0 +1,82 @@
+/*
+ * contributors_people.salam
+ *
+ * Fetches the repository's contributor list from GitHub's API so the wall can
+ * show the faces GitHub currently reports, without a local copy of any avatar.
+ * The request is best-effort: a rate limit or an outage yields an empty list,
+ * and the page falls back to its static image instead of failing the build.
+ */
+
+package contributors_people
+
+import encoding.json
+import net.http
+import str
+import sync
+
+@en "Contributors API"
+@fa "تی‌پی‌ای مشارکت‌کنندگان"
+pub const API := "https://api.github.com/repos/SalamLang/Salam/contributors?per_page=100&anon=true"
+
+/* One contributor: the account behind an avatar, and its picture. */
+pub struct Face:
+    pub login: str = ""
+    pub url: str = ""
+end
+
+/*
+ * The raw response is cached rather than parsed faces: a string is cheap to
+ * keep, and parsing 64 records on every render would be wasteful.
+ */
+mut CACHE_LOCK := sync.NewMutex()
+mut CACHE_BODY := ""
+mut CACHE_READY := false
+
+/* The request itself; an empty string means "could not fetch". */
+func fetch_body(): str:
+    hdrs := http.NewHeaders()
+    hdrs.Put("Accept", "application/vnd.github+json")
+    opts := http.RequestOptions { timeout_ms = 8000, max_body = 1048576 }
+    r := http.Do("GET", API, hdrs, "", opts)
+    if r.status != 200 or r.body.Len() == 0:
+        http.FreeResponse(r)
+        ret ""
+    end
+    body := str.Clone(r.body)
+    http.FreeResponse(r)
+    ret body
+end
+
+/* Turn a raw JSON array into faces; empty input yields an empty list. */
+func parse_faces(body: str): Vector<Face>:
+    mut out := Vector {} as Vector<Face>
+    if body.Len() == 0:
+        ret out
+    end
+    items := json.Items(body)
+    defer items.Free()
+    each item in items:
+        url := json.Get(item, "avatar_url")
+        if url.Len() == 0:
+            continue
+        end
+        out.Push(Face { login = json.Get(item, "login"), url = url })
+    end
+    ret out
+end
+
+/*
+ * Cached wrapper: the static build asks once per language, the server renders
+ * once per request, and GitHub allows only sixty anonymous requests an hour.
+ */
+pub func Faces(): Vector<Face>:
+    _l := sync.Lock(CACHE_LOCK)
+    defer sync.Unlock(CACHE_LOCK)
+    if CACHE_READY:
+        ret parse_faces(CACHE_BODY)
+    end
+    body := fetch_body()
+    CACHE_BODY = body
+    CACHE_READY = true
+    ret parse_faces(body)
+end

@@ -66,6 +66,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- On the C backend, passing a `str` variable or call result to an `extern` function named `write` no longer fails to compile with strict C warnings.
 - On the C backend, the call in `make()[idx()].Get()` or `box().items[idx()].Add(more())` runs before the index and the arguments again. They ran first.
 - The language server no longer reports the state and functions of `main.salam`, `stores/` and `server/` as unknown in a component, page or store file of a page project (#5331).
 - The interpreter (`--backend=vm` and `--backend=tree`) no longer crashes when a signal arrives in a program that uses `os.signal`. A handler that does nothing, such as the one `signal.InstallWinchHandler` installs for terminal resizes, is now installed as a real native handler, and a signal the program blocks now stays pending for it: the thread that only waits for the program used to take it (#5384).

@@ -6,7 +6,7 @@ COPY ${SITE_LANG}/server ./server
 COPY ${SITE_LANG}/public ./public
 COPY website ./website
 COPY extensions ./extensions
-COPY VERSION site.env ./
+COPY AUTHORS VERSION site.env ./
 RUN chmod 755 server
 USER salam
 ENV HOST=0.0.0.0 PORT=8080 MALLOC_ARENA_MAX=2 SALAM_PUBLIC=/srv/site/public SITE_CONTENT=/srv/site/website/content

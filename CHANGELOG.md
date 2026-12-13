@@ -66,6 +66,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- `salam check` and the language server report an attribute that is not allowed on an element (`E113`) and an invalid literal value (`E018`) inside a component body, including a component no page uses; before, only `salam build` reported them. A value that depends on a parameter or other name is still checked when the page is built.
 - On the C backend, passing a `str` variable or call result to an `extern` function named `write` no longer fails to compile with strict C warnings.
 - On the C backend, the call in `make()[idx()].Get()` or `box().items[idx()].Add(more())` runs before the index and the arguments again. They ran first.
 - The language server no longer reports the state and functions of `main.salam`, `stores/` and `server/` as unknown in a component, page or store file of a page project (#5331).

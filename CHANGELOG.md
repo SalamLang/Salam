@@ -139,6 +139,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 - `.len` on a type that has no length (a number, a bool, a func, a string enum or a pointer to a number) is now rejected with E029 instead of passing `salam check` and failing later. The vm backend accepted it on a string enum and now rejects it too.
 - JS: a method call, field access or reference argument through a pointer taken from `Vector.data` now acts on the element instead of the whole array.
 - A `*`, `[]`, `?` or `|` written after a type that ends in `>>`, such as `Vector<Vector<int>>*`, now applies to the outer type instead of the inner one.
+- JS: a pointer taken from `Vector.data` now reads and writes the right element when indexed through a field or a call, method calls through a `Vector<T>*` or `HashMap<K, V>*` act on the element, and `.len` reads a struct field through such a pointer.
 
 ### Behaviour changes
 

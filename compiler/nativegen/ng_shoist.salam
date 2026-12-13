@@ -17,6 +17,7 @@ pub struct Sh:
     pub ld: Vector<int> = Vector {}
     pub regs: Vector<int> = Vector {}
     pub nld: Vector<int> = Vector {}
+    pub own: Vector<int> = Vector {}
     pub stamp: int = 0
 end
 
@@ -144,6 +145,58 @@ func sh_writes_ptr(g &: Ng, lo: int, hi: int): bool:
     ret false
 end
 
+func sh_slot_is(g &: Ng, t &: Sh, i: int, k: int): bool:
+    ret sh_slot_ld(g, i) and slot_loc(g, g.mc.mb[i]) == t.slots[k] and g.mc.md[i] == t.offs[k]
+end
+
+func sh_only_holds(g &: Ng, t &: Sh, lo: int, hi: int, k: int, r: int): bool:
+    mut i := lo
+    until i <= hi:
+        op := g.mc.op[i]
+        if op != M_LABEL and op != M_NOP and op != M_JMP and op != M_JCC and not sh_slot_is(
+            g, t, i, k
+        ):
+            mi_regs(g, i, t.uses, t.defs)
+            each d in t.defs:
+                if d == r:
+                    ret false
+                end
+            end
+        end
+        i++
+    end
+    ret not sh_live(g, t, lo, r)
+end
+
+func sh_may_own(g &: Ng, r: int): bool:
+    if g.arch == NG_ARCH_X86:
+        ret r == R11 or (r >= 0 and r < 8 and r != RSP)
+    end
+    if g.arch == NG_ARCH_ARM:
+        each a in k_sh_arm:
+            if a == r: ret true end
+        end
+        ret false
+    end
+    each x in k_sh_x64:
+        if x == r: ret true end
+    end
+    ret false
+end
+
+func sh_own_reg(g &: Ng, t &: Sh, lo: int, hi: int, k: int): int:
+    mut i := lo
+    until i <= hi:
+        if sh_slot_is(g, t, i, k) and sh_may_own(g, g.mc.r0[i]) and sh_only_holds(
+            g, t, lo, hi, k, g.mc.r0[i]
+        ):
+            ret g.mc.r0[i]
+        end
+        i++
+    end
+    ret -1
+end
+
 func sh_loop(g &: Ng, t &: Sh, lo: int, hi: int): bool:
     n := g.mc.op.Len()
     repeat n in k:
@@ -235,7 +288,16 @@ func sh_loop(g &: Ng, t &: Sh, lo: int, hi: int): bool:
             end
         end
     end
-    ret t.regs.Len() > 0
+    t.own.Clear()
+    mut owned := false
+    repeat t.slots.Len() in k:
+        r := t.cnt[k] > 0 and not g.off_shown ? sh_own_reg(g, t, lo, hi, k) : -1
+        t.own.Push(r)
+        if r >= 0:
+            owned = true
+        end
+    end
+    ret owned or t.regs.Len() > 0
 end
 
 func sh_forward(g &: Ng, t &: Sh, k: int, hi: int, rx: int, rn: int): bool:
@@ -326,6 +388,13 @@ end
 
 func sh_apply(g &: Ng, t &: Sh, lo: int, hi: int):
     t.ld.Clear()
+    repeat t.slots.Len() in w:
+        if t.own[w] >= 0:
+            t.ld.Push(w)
+            t.ld.Push(t.own[w])
+            t.cnt[w] = 0
+        end
+    end
     mut q := 0
     mut used := 0
     until q < t.slots.Len() and used < t.regs.Len():
@@ -356,7 +425,7 @@ func sh_apply(g &: Ng, t &: Sh, lo: int, hi: int):
                 if t.slots[k2] == s and t.offs[k2] == g.mc.md[i]:
                     rn := t.ld[2 * p + 1]
                     rx := g.mc.r0[i]
-                    if sh_forward(g, t, i, hi, rx, rn):
+                    if rx == rn or sh_forward(g, t, i, hi, rx, rn):
                         g.mc.op[i] = M_NOP
                     else:
                         g.mc.op[i] = M_MOV_RR
@@ -463,4 +532,5 @@ func spill_hoist(g &: Ng):
     t.ld.Free()
     t.regs.Free()
     t.nld.Free()
+    t.own.Free()
 end

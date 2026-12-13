@@ -207,9 +207,7 @@ Checked against `mpmath` at 300 bits on 60,000 random arguments and 1,084
 hand-picked ones (huge, tiny, subnormal, signed zeros, infinities, NaN,
 overflow and underflow edges): every result was correctly rounded. glibc
 2.43 was one or two units in the last place away on 2,984 of the random
-ones, mostly in `cbrt`, `sinh`, `cosh` and `tanh`. Some subnormal results of
-`exp` and `exp2` are still one unit off
-([#5362](https://github.com/SalamLang/Salam/issues/5362)).
+ones, mostly in `cbrt`, `sinh`, `cosh` and `tanh`.
 
 Speed, best of 7 runs of one million calls on a busy 6-core x86_64 machine,
 in ns a call (glibc in brackets): `exp` 31 (6), `log` 27 (5), `pow` 86 (14),

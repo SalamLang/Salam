@@ -342,6 +342,120 @@ else
 fi
 cp "$work/ping.salam" "$app/server/ping.salam"
 broken "server func body" . app/server/ping.salam "$lost"
+if (cd "$work" && "$salam" check app/server/ping.salam --log-level=off </dev/null) >"$work/out.log" 2>&1; then
+    fail "server func body with logging off"
+else
+    echo "server func body with logging off: ok"
+fi
+
+if [ "$lang" = fa ]; then
+    cat >"$app/components/pick.salam" <<'SRC'
+// زبان: فارسی
+همگانی بخش گزین(اندیس: صحیح):
+    پاراگراف:
+        محتوا = ["تنها"][اندیس]
+    پایان
+    پاراگراف:
+        محتوا = ["تنها"][اندیس + ۱]
+    پایان
+پایان
+SRC
+    cat >"$app/pages/index.salam" <<'SRC'
+// زبان: فارسی
+همگانی بخش خانه:
+    کارت:
+        نام = "علی"
+    پایان
+    پاراگراف:
+        شناسه = "status"
+        محتوا = "آ"
+    پایان
+پایان
+SRC
+    cat >"$app/components/status.salam" <<'SRC'
+// زبان: فارسی
+همگانی بخش وضعیت:
+    برچسب:
+        برای = "name"
+        محتوا = "نام"
+    پایان
+    ورودی:
+        شناسه = "name"
+    پایان
+    پاراگراف:
+        شناسه = "status"
+        محتوا = "ب"
+    پایان
+پایان
+SRC
+    cat >"$work/twice.salam" <<'SRC'
+// زبان: فارسی
+همگانی بخش دوبار:
+    پاراگراف:
+        شناسه = "status"
+        محتوا = "ب"
+    پایان
+    پاراگراف:
+        شناسه = "status"
+        محتوا = "پ"
+    پایان
+پایان
+SRC
+else
+    cat >"$app/components/pick.salam" <<'SRC'
+pub component Pick(index: int):
+    paragraph:
+        content = ["only"][index]
+    end
+    paragraph:
+        content = ["only"][index + 1]
+    end
+end
+SRC
+    cat >"$app/pages/index.salam" <<'SRC'
+pub component Home:
+    Card:
+        name = "ali"
+    end
+    paragraph:
+        id = "status"
+        content = "a"
+    end
+end
+SRC
+    cat >"$app/components/status.salam" <<'SRC'
+pub component Status:
+    label:
+        for = "name"
+        content = "name"
+    end
+    input:
+        id = "name"
+    end
+    paragraph:
+        id = "status"
+        content = "b"
+    end
+end
+SRC
+    cat >"$work/twice.salam" <<'SRC'
+pub component Twice:
+    paragraph:
+        id = "status"
+        content = "b"
+    end
+    paragraph:
+        id = "status"
+        content = "c"
+    end
+end
+SRC
+fi
+clean "unused component indexing by a number" . app/components/pick.salam
+clean "unused component sharing an id with a page" . app/components/status.salam
+cp "$work/twice.salam" "$app/components/twice.salam"
+broken "unused component with an id written twice" . app/components/twice.salam "status"
+rm "$app/components/pick.salam" "$app/components/status.salam" "$app/components/twice.salam"
 
 native="$work/native"
 mkdir -p "$native/components"

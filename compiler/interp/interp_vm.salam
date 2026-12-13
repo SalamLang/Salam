@@ -88,6 +88,8 @@ const VOP_FMTF := 64
 const VOP_SLIT := 65
 const VOP_CASE := 66
 const VOP_THISF := 67
+const VOP_THISV := 68
+const VOP_REFARG := 69
 
 const VMK_BRK := 1
 const VMK_CONT := 2
@@ -109,6 +111,7 @@ struct VmCall:
     pub ity: int = 0
     pub vk: int = 0
     pub isvec: bool = false
+    pub refs: bool = false
 end
 
 struct VmFn:
@@ -529,6 +532,19 @@ func vc_direct_call(c &: VmC, ip &: Interp, a &: at.Ast, n: int, fn: int, env: i
     d := vc_tmp(c)
     mut ci := VmCall { fn = fn, env = env, call = n }
     base := vc_call_args(c, ip, a, n, ci)
+    repeat na in j:
+        marg := at.Child(a, n, j)
+        mn := at.At(a, marg)
+        if mn.kind == at.AST_MEMBER and j < at.ChildCount(a, fn) and at.At(
+            a, at.Child(a, fn, j)
+        ).is_ref and is_scalar_slot(slot_kind(ip, mn.type_str)):
+            s1 := c.top
+            owner := vc_expr(c, ip, a, mn.a)
+            _rf := vc_emit(c, VOP_REFARG, base + j, owner, vc_ks(c, mn.name), 0, 0)
+            c.top = s1
+            ci.refs = true
+        end
+    end
     k := vc_add_call(c, a, ci)
     _c := vc_emit(c, VOP_CALL, d, base, na, k, vc_ity(a, n))
     repeat na in i:
@@ -923,7 +939,8 @@ func vc_incdec(c &: VmC, ip &: Interp, a &: at.Ast, n: int, used: bool): int:
     node := at.At(a, n)
     target := node.a
     tn := at.At(a, target)
-    if tn.kind == at.AST_MEMBER and raw_value_chain(a, target):
+    if (tn.kind == at.AST_MEMBER and raw_value_chain(a, target)) or
+        memory_operator_target(ip, a, target):
         if used:
             ret vc_escape_expr(c, n)
         end
@@ -1028,7 +1045,12 @@ func vc_expr(c &: VmC, ip &: Interp, a &: at.Ast, n: int): int:
     end
     if k == at.AST_THIS:
         if c.f.has_this:
-            ret 0
+            if this_is_base(ip, a, n):
+                ret 0
+            end
+            tr := vc_tmp(c)
+            _tv := vc_emit(c, VOP_THISV, tr, 0, n, 0, 0)
+            ret tr
         end
         ret vc_escape_expr(c, n)
     end
@@ -1136,6 +1158,9 @@ func vc_expr(c &: VmC, ip &: Interp, a &: at.Ast, n: int): int:
         ret vc_struct_lit(c, ip, a, n)
     end
     if k == at.AST_INDEX and not node.synthetic:
+        if memory_operator(ip, a, n):
+            ret vc_escape_expr(c, n)
+        end
         save6 := c.top
         bts := at.At(a, node.a).type_str
         effect := vc_effect(a, node.b)
@@ -1779,6 +1804,10 @@ func vc_stmt(c &: VmC, ip &: Interp, a &: at.Ast, n: int):
         ret
     end
     if k == at.AST_ASSIGN:
+        if memory_operator_target(ip, a, node.a):
+            vc_escape_stmt(c, n)
+            ret
+        end
         vc_assign(c, ip, a, n)
         ret
     end

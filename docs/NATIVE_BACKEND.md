@@ -1458,7 +1458,11 @@ compare for equality with a value outside the known range of its operand folds
 (`SALAM_NG_OFF=eqrng`). Runtime unrolling skips loops that divide by a
 non-constant (`SALAM_NG_OFF=runfdiv`): the division dwarfs the branch it saves,
 and the doubled body put `_vp8_quant` over the inline limit, which is what keeps
-those folds from firing at its call sites. The vectorizer may hoist up to eight
+those folds from firing at its call sites. On 32-bit x86 it
+also skips a loop that both branches and stores inside its body
+(`SALAM_NG_OFF=rubr`): with six registers the copies spill the counters and
+array pointers, and the longest increasing subsequence benchmark ran about 1.4
+times faster left alone (the only one of the 46 benchmarks it changes). The vectorizer may hoist up to eight
 loads from an arbitrary pointer when the first iteration reaches them
 (`SALAM_NG_OFF=lvfi`), which covers the second pass of `_fdct8x8` once its first
 iteration is peeled. Counted with callgrind, all together: `image_basics` 524.85

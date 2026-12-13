@@ -66,6 +66,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- The interpreter (`--backend=vm` and `--backend=tree`) no longer crashes when a signal arrives in a program that uses `os.signal`. A handler that does nothing, such as the one `signal.InstallWinchHandler` installs for terminal resizes, is now installed as a real native handler, and a signal the program blocks now stays pending for it: the thread that only waits for the program used to take it (#5384).
 - `encoding.value` works on the `js` backend. `value.NewValueObject`, `value.ValueObject` and so `json.Decode` of an object stopped the program with `SyntaxError: Cannot convert ... to a BigInt`. Object keys keep their insertion order there too.
 - `yaml` reads a nested block sequence on one line: `- - k` is `[["k"]]`, not the string `"- k"`. A list item that opens a map after more than one space, as in `-   a: 1` with more keys below, keeps all its keys.
 - `salam check` of a single page file now reports unknown elements and attributes inside a component body (E111, E112), as the build does (#5324).

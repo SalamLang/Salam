@@ -8,7 +8,9 @@
 # through an inlined std function to main. The x86-64 program is checked
 # without running it, since lldb hangs on it under Rosetta: its breakpoints
 # must resolve to the right lines, the loop's folded locals must have
-# constant locations there, and the image must carry __eh_frame.
+# constant locations there, and the image must carry __eh_frame. The program is
+# built with --no-overflow-trap, since an overflow check inside the loop keeps
+# it from being folded.
 #
 # When clang and llvm-ar are there at build time it also links mix_arm64, a
 # program that calls into a static archive of two C objects, one with DWARF 4
@@ -51,7 +53,7 @@ noinline func walk(n: int, name: str): int:
 end
 
 noinline func boom(v: Vector<int>, at: int): int:
-    ret v.get(at)
+    ret v.Get(at)
 end
 
 func main:
@@ -59,12 +61,12 @@ func main:
     println area(p, 1.5)
     println walk(5, "hello")
     mut v := Vector {} as Vector<int>
-    v.push(1)
+    v.Push(1)
     println boom(v, 5)
 end
 SRC
     for arch in arm64 x86_64; do
-        if ! (cd "$DIR" && SALAM_LINKER=builtin "$SALAM" build dg.salam --backend=native -g \
+        if ! (cd "$DIR" && SALAM_LINKER=builtin "$SALAM" build dg.salam --backend=native -g --no-overflow-trap \
             --target="$arch-apple-macos" --output="dg_$arch" --log-level=error >"build_$arch.log" 2>&1); then
             echo "native lldb check: building for $arch failed"
             sed -n 1,5p "$DIR/build_$arch.log"

@@ -1,7 +1,9 @@
 package nativegen
 
 func reg_ok_for(g &: Ng, r: int, cls: int): bool:
-    if r < 0 or r == RSP or r == R10 or r == R11 or (r == XMM14 and not g.ra_x14) or r >= XMM15:
+    if r < 0 or r == RSP or ((r == R10 or r == R11) and not g.ra_awide) or
+        (r == XMM14 and not g.ra_x14) or
+            (r >= XMM15 and (r < XMMX or g.arch != NG_ARCH_A64 or g.off_hivec)):
         ret false
     end
     if r == RBP and g.os == NG_OS_WINDOWS and g.arch == NG_ARCH_X64:
@@ -10,7 +12,7 @@ func reg_ok_for(g &: Ng, r: int, cls: int): bool:
     if g.arch == NG_ARCH_X86 and ((r > RBP and r < 16 and (r != RSI or g.off_x86si)) or r > 21):
         ret false
     end
-    if g.arch == NG_ARCH_ARM and (r == R10 or r == R11 or (r > 12 and r < 16) or r > 23):
+    if g.arch == NG_ARCH_ARM and ((r > 12 and r < 16) or r > (g.off_advfp ? 23 : 28)):
         ret false
     end
     ret g.mc.vcls[r] == cls
@@ -39,7 +41,7 @@ func choose_reg(g &: Ng, ra &: Ra, v: int): int:
         until ce >= 0 and nc < 16:
             u := ra.cp_to[ce]
             ur := g.mc.vloc[u]
-            if ur >= 0 and ur < 32 and reg_ok_for(g, ur, cls) and ra.free_until[ur] > e:
+            if ur >= 0 and ur < VBASE and reg_ok_for(g, ur, cls) and ra.free_until[ur] > e:
                 ret ur
             end
             ce = ra.cp_next[ce]
@@ -55,7 +57,7 @@ func choose_reg(g &: Ng, ra &: Ra, v: int): int:
                 until cf >= 0 and nf < 16:
                     w := ra.cp_to[cf]
                     wr := g.mc.vloc[w]
-                    if w != v and wr >= 0 and wr < 32 and reg_ok_for(g, wr, cls) and
+                    if w != v and wr >= 0 and wr < VBASE and reg_ok_for(g, wr, cls) and
                         ra.free_until[wr] > e:
                         ret wr
                     end
@@ -73,6 +75,13 @@ func choose_reg(g &: Ng, ra &: Ra, v: int): int:
                 ret xa
             end
         end
+        if not g.off_advfp:
+            each xs in [24, 25, 26, 27, 28]:
+                if ra.free_until[xs] > e:
+                    ret xs
+                end
+            end
+        end
         ret -1
     end
     if g.arch == NG_ARCH_ARM and cls != 1:
@@ -81,12 +90,27 @@ func choose_reg(g &: Ng, ra &: Ra, v: int): int:
                 ret ra32
             end
         end
+        if g.ra_awide:
+            each rw in [10, 11]:
+                if ra.free_until[rw] > e:
+                    ret rw
+                end
+            end
+        end
         ret -1
     end
     if cls == 1 and g.arch == NG_ARCH_X86:
         each x8 in k_ra_xmm_x86:
             if ra.free_until[x8] > e:
                 ret x8
+            end
+        end
+        ret -1
+    end
+    if cls == 1 and g.arch == NG_ARCH_A64:
+        each xv in k_ra_xmm_a64:
+            if ra.free_until[xv] > e:
+                ret xv
             end
         end
         ret -1
@@ -193,11 +217,11 @@ func linear_scan(g &: Ng, ra &: Ra):
         k++
     end
     sort_by_start(g, ra)
-    repeat 32 in fr:
+    repeat VBASE in fr:
         ra.fr_cur[fr] = ra.fr_head[fr]
     end
     ra.free_until.Clear()
-    repeat 32:
+    repeat VBASE:
         ra.free_until.Push(0)
     end
     ra.active.Clear()
@@ -246,7 +270,7 @@ func ls_one(g &: Ng, ra &: Ra, v: int):
             j2++
         end
     end
-    repeat 32 in r:
+    repeat VBASE in r:
         if reg_ok_for(g, r, cls):
             ra.free_until[r] = RA_INF
         else:
@@ -273,7 +297,7 @@ func ls_one(g &: Ng, ra &: Ra, v: int):
             end
         end
     end
-    repeat 32 in r5:
+    repeat VBASE in r5:
         if ra.free_until[r5] > 0:
             fi := fixed_inter(ra, r5, v, pos)
             if fi >= 0 and fi < ra.free_until[r5]:

@@ -9,11 +9,19 @@
 # trailing newlines.
 #
 # stdlib/jit_demo, stdlib/jit_calls_demo and stdlib/dl_float_demo need dlopen, which a static musl program cannot do.
-# stdlib/gui_tray, the stdlib/gui_window_* tests and stdlib/net_wifi link X11, gio or libdl, which have no static archive in the musl sysroot.
+# stdlib/gui_tray, the stdlib/gui_window_* tests, stdlib/net_wifi and stdlib/os_secret link X11, gio or libdl,
+# which have no static archive in the musl sysroot.
 # stdlib/os_api is skipped under qemu, which prints a message when the forked child aborts.
-# Some tests cannot pass on a cross target and are skipped: they need -D flags
-# from their test harness, a database library, or a trapping integer division
-# (release builds on ARM return 0), and on 32-bit targets a few assume a
+# Each test gets the flags its comment lines ask for
+# (tools/bash/native-test-flags.sh). Programs are built with --release, except
+# where the expected output is that of a development build: a trap or a panic
+# that names its source line, or one of the tests checked_of lists. They are
+# built from the repository root by relative path, so those lines match on the
+# machine a staged program later runs on.
+#
+# Some tests cannot pass on a cross target and are skipped: they need a
+# database library, stdlib/net_udprelay needs POSIX pipes,
+# general/condcomp_unused_arch prints other values on riscv64, and on 32-bit targets a few assume a
 # 64-bit usize or declare C's int-returning abs() as i64, set file times through a 64-bit timeval, or allocate over a gigabyte. stdlib/os_platform_demo
 # runs a different number of assertions per architecture, so its .out only
 # matches on x86-64. NATIVE_CROSS_SKIP replaces the list.
@@ -44,25 +52,23 @@ TRIPLE=$2
 RUNNER=$3
 shift 3
 TEST_GROUPS=${*:-basics features types data games match switch llvm general stdlib}
-DEFAULT_SKIP="general/condcomp_toplevel general/condcomp_pruned_lints general/const_define general/preproc
-general/dbfile general/dbparams general/dbtest general/linkkind general/sqlite_* stdlib/db_extra
+DEFAULT_SKIP="general/dbfile general/dbparams general/dbtest general/linkkind general/sqlite_* stdlib/db_extra
 llvm/ll_div_zero_runtime llvm/ll_mod_zero_compound llvm/ll_str_oom general/oom_* stdlib/os_platform_demo"
 case "$TRIPLE" in
-aarch64* | arm64* | riscv*) ;;
-*) DEFAULT_SKIP="$DEFAULT_SKIP general/div_zero_compound general/div_zero_runtime general/mod_zero_runtime_i64" ;;
-esac
-case "$TRIPLE" in
 i686* | i386* | arm-* | armv7*) DEFAULT_SKIP="$DEFAULT_SKIP types/size_type llvm/size_type general/extern_builtin_protos general/extern_int128
-    features/const_u64_high_bit stdlib/vector_reserve_large stdlib/sevenzip_no_limit stdlib/vector_count_limit
+    features/const_u64_high_bit general/usize_const_fold stdlib/vector_reserve_large stdlib/sevenzip_no_limit stdlib/vector_count_limit
     stdlib/archive_tar stdlib/rar_file_more stdlib/rar_links_demo stdlib/sevenzip_create stdlib/sevenzip_extract" ;;
 esac
 case "$TRIPLE" in
-*windows*) DEFAULT_SKIP="$DEFAULT_SKIP general/extern_builtin_protos general/extern_int128" ;;
+*windows*) DEFAULT_SKIP="$DEFAULT_SKIP general/extern_builtin_protos general/extern_int128 stdlib/net_udprelay" ;;
 esac
 case "$TRIPLE" in
 *musl*) DEFAULT_SKIP="$DEFAULT_SKIP stdlib/jit_demo stdlib/jit_calls_demo stdlib/dl_float_demo stdlib/net_wifi stdlib/gui_tray
 stdlib/gui_window_events stdlib/gui_window_insets stdlib/gui_window_present stdlib/gui_window_state
-stdlib/gui_window_timers stdlib/gui_window_x11" ;;
+stdlib/gui_window_text stdlib/gui_window_timers stdlib/gui_window_x11 stdlib/os_secret" ;;
+esac
+case "$TRIPLE" in
+riscv64*) DEFAULT_SKIP="$DEFAULT_SKIP general/condcomp_unused_arch" ;;
 esac
 case "$RUNNER" in
 qemu*) DEFAULT_SKIP="$DEFAULT_SKIP stdlib/os_api stdlib/transport_accept stdlib/httpproxy_proxy stdlib/doh_h2" ;;
@@ -83,6 +89,8 @@ case "$TRIPLE" in riscv64*) XMARCH=-march=rv64gc ;; esac
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
+ln -s "$ROOT/tests" "$work/tests"
+ln -s "$ROOT/editor" "$work/editor"
 ok=0
 bad=0
 skipped=0
@@ -146,9 +154,13 @@ for spec in $TEST_GROUPS; do
         rm -f "$exe"
         # shellcheck disable=SC2086
         relflag=--release
-        checked_of "$id" && relflag=
-        if ! (cd "$work" && "$SALAM" build "$f" --backend=native ${relflag:+"$relflag"} --target="$TRIPLE" --output="$exe" \
-            --log-level=error ${libarg:+"$libarg"} ${NATIVE_CROSS_FLAGS:-} >"$work/build.log" 2>&1); then
+        if checked_of "$id" || grep -q ' at tests/' "$exp"; then
+            relflag=
+        fi
+        testflags=$(sh "$ROOT/tools/bash/native-test-flags.sh" "$f")
+        # shellcheck disable=SC2086
+        if ! (cd "$work" && "$SALAM" build "tests/en/$id.salam" --backend=native ${relflag:+"$relflag"} --target="$TRIPLE" \
+            --output="$exe" --log-level=error ${libarg:+"$libarg"} $testflags ${NATIVE_CROSS_FLAGS:-} >"$work/build.log" 2>&1); then
             echo "BUILDFAIL $id"
             head -3 "$work/build.log"
             bad=$((bad + 1))
@@ -166,10 +178,16 @@ for spec in $TEST_GROUPS; do
         fi
         if [ "$grp" = llvm ]; then
             # shellcheck disable=SC3045
-            (cd "$ROOT" && ulimit -c 0 2>/dev/null; timeout "$LIMIT" $RUNNER "$exe" </dev/null >"$work/got" 2>/dev/null)
+            (
+                cd "$ROOT" && ulimit -c 0 2>/dev/null
+                timeout "$LIMIT" $RUNNER "$exe" </dev/null >"$work/got" 2>/dev/null
+            )
         else
             # shellcheck disable=SC3045
-            (cd "$ROOT" && ulimit -c 0 2>/dev/null; timeout "$LIMIT" $RUNNER "$exe" </dev/null >"$work/got" 2>&1)
+            (
+                cd "$ROOT" && ulimit -c 0 2>/dev/null
+                timeout "$LIMIT" $RUNNER "$exe" </dev/null >"$work/got" 2>&1
+            )
         fi
         rc=$?
         if [ "$(tr -d '\r' <"$work/got" | sed -E "$GEN_SED")" = "$(tr -d '\r' <"$exp")" ]; then

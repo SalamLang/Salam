@@ -6,6 +6,14 @@ case "$0" in /* | [A-Za-z]:*) SELF="$0" ;; *) SELF="$(pwd)/$0" ;; esac
 TOOLS_DIR=$(dirname "$SELF")
 TAB=$(printf '\t')
 
+file_flags() {
+    grep -E '^[[:space:]]*//[[:space:]]*(FLAGS|پرچم):[[:space:]]' "$1" 2>/dev/null | head -1 | sed -E 's#^[[:space:]]*//[[:space:]]*(FLAGS|پرچم):[[:space:]]*##' | tr -d '\r'
+}
+
+directive() {
+    grep -E "^[[:space:]]*//[[:space:]]*($2): " "$1" 2>/dev/null | sed -E "s#^[[:space:]]*//[[:space:]]*($2): ##" | tr -d '\r'
+}
+
 if [ "${1:-}" = "--worker" ]; then
     cd "$TOOLS_DIR/../.." || exit 1
     line="${2:-}"
@@ -72,9 +80,10 @@ if [ "${1:-}" = "--worker" ]; then
         cp -R "$fabs/." "$jobdir/"
         entry=main.salam
         [ -f "$jobdir/ENTRY" ] && entry=$(tr -d '\r\n' <"$jobdir/ENTRY")
-        (cd "$jobdir" && "$SALAM_ABS" check "$entry" --backend=c --no-color --lang="$lang") >"$jobdir/c.out" 2>"$jobdir/c.err"
+        cflags=$(file_flags "$jobdir/$entry")
+        (cd "$jobdir" && "$SALAM_ABS" check "$entry" --backend=c --no-color --lang="$lang" $cflags) >"$jobdir/c.out" 2>"$jobdir/c.err"
         crc=$?
-        (cd "$jobdir" && "$SALAM_ABS" check "$entry" --backend=c --error-format=json --lang="$lang") >/dev/null 2>"$jobdir/j.err"
+        (cd "$jobdir" && "$SALAM_ABS" check "$entry" --backend=c --error-format=json --lang="$lang" $cflags) >/dev/null 2>"$jobdir/j.err"
         jrc=$?
         got="exit $crc"
         cerrs=$(chk_errors "$jobdir/c.err")
@@ -89,7 +98,7 @@ $cerrs"
         elif [ "$crc" != 0 ] && [ "$jerrs" = 0 ]; then
             cfail="exit $crc with no error in json"
         elif [ ! -f "$jobdir/CHECK_ONLY" ]; then
-            (cd "$jobdir" && "$SALAM_ABS" build "$entry" --backend=c --output="$jobdir/a.exe" --no-color --log-level=error --lang="$lang") >"$jobdir/b.out" 2>"$jobdir/b.err"
+            (cd "$jobdir" && "$SALAM_ABS" build "$entry" --backend=c --output="$jobdir/a.exe" --no-color --log-level=error --lang="$lang" $cflags) >"$jobdir/b.out" 2>"$jobdir/b.err"
             brc=$?
             if [ "$(chk_errors "$jobdir/b.err")" != "$(chk_errors "$jobdir/c.err")" ]; then
                 cfail="build reports other errors: $(chk_errors "$jobdir/b.err" | tr '\n' '|')"
@@ -179,7 +188,7 @@ $cerrs"
         case "$name" in
         cli) flags="--type=cli --platforms=all" ;;
         http) flags="--type=http --platforms=linux,macos,windows" ;;
-        page) flags="--type=dsl --platforms=web,linux --web=page --design=shadcn" ;;
+        static) flags="--type=dsl --platforms=web,linux --web=static --design=shadcn" ;;
         spa) flags="--type=dsl --platforms=web,android --web=spa --design=shadcn" ;;
         ssr) flags="--type=dsl --platforms=web --web=ssr --design=none" ;;
         *) flags="" ;;
@@ -228,6 +237,21 @@ $cerrs"
         http)
             (cd "$proj" && "$SALAM_ABS" check main.salam --no-color) >>"$buildlog" 2>&1
             ok=$?
+            ;;
+        modes)
+            ok=0
+            for m in static spa ssr; do
+                (cd "$jobdir" && "$SALAM_ABS" init "m_$m" --type=dsl --platforms=web --web="$m" --name=demo --lang="$lang" --no-color) >>"$buildlog" 2>&1 </dev/null || ok=1
+            done
+            for m in spa ssr; do
+                diff -r -x salam.toml -x README.md -x server -x hello.salam "$jobdir/m_static" "$jobdir/m_$m" >>"$buildlog" 2>&1 || ok=1
+            done
+            for m in spa static; do
+                sed "s/^web = .*/web = \"$m\"/" "$jobdir/m_spa/salam.toml" >"$jobdir/m_spa/salam.toml.new" && mv "$jobdir/m_spa/salam.toml.new" "$jobdir/m_spa/salam.toml"
+                [ "$ok" = 0 ] && (cd "$jobdir/m_spa" && "$SALAM_ABS" build --platform=web --no-color --log-level=error) >>"$buildlog" 2>&1 || ok=1
+                [ -f "$jobdir/m_spa/index.html" ] || ok=1
+                rm -f "$jobdir/m_spa/index.html"
+            done
             ;;
         ssr)
             if [ "$HOST_OS" = linux ]; then
@@ -344,7 +368,8 @@ $cerrs"
         btry=1
         while [ ! -x "$exe" ] && [ "$btry" -le 3 ]; do
             [ "$btry" -gt 1 ] && sleep "$btry"
-            (cd "$jobdir" && "$SALAM_ABS" build "$fabs" --output="$exe" --no-color --log-level=error --lang="$lang") >"$buildlog" 2>&1
+            # shellcheck disable=SC2046
+            (cd "$jobdir" && "$SALAM_ABS" build "$fabs" --output="$exe" --no-color --log-level=error --lang="$lang" $(file_flags "$fabs")) >"$buildlog" 2>&1
             btry=$((btry + 1))
         done
         produced=0
@@ -417,7 +442,8 @@ $cerrs"
         btry=1
         while [ ! -x "$exe" ] && [ "$btry" -le 3 ]; do
             [ "$btry" -gt 1 ] && sleep "$btry"
-            (cd "$jobdir" && "$SALAM_ABS" build "$fabs" --output="$exe" --no-color --log-level=error --lang="$lang") >"$buildlog" 2>&1
+            # shellcheck disable=SC2046
+            (cd "$jobdir" && "$SALAM_ABS" build "$fabs" --output="$exe" --no-color --log-level=error --lang="$lang" $(file_flags "$fabs")) >"$buildlog" 2>&1
             btry=$((btry + 1))
         done
         if [ -x "$exe" ]; then
@@ -433,7 +459,8 @@ $cerrs"
         mkdir -p "$jobdir"
         out="$jobdir/a.js"
         buildlog="$jobdir/build.log"
-        (cd "$jobdir" && "$SALAM_ABS" build "$fabs" --platform=js --output="$out" --no-color --log-level=error --lang="$lang") >"$buildlog" 2>&1
+        # shellcheck disable=SC2046
+        (cd "$jobdir" && "$SALAM_ABS" build "$fabs" --platform=js --output="$out" --no-color --log-level=error --lang="$lang" $(file_flags "$fabs")) >"$buildlog" 2>&1
         if [ -s "$out" ]; then
             echo "PASS $label (js build)"
         else
@@ -494,14 +521,14 @@ $cerrs"
         rm -f "$outbin" "$crosslog"
     }
     wk_errors() {
-        code=$(grep -oE '(EXPECT|انتظار|توقع): [^ ]*' "$f" | head -1 | sed -E 's/^(EXPECT|انتظار|توقع): //' | tr -d '\r')
-        tflags=$(grep -oE '(FLAGS|پرچم): .*' "$f" | head -1 | sed -E 's/^(FLAGS|پرچم): //' | tr -d '\r')
+        code=$(directive "$f" 'EXPECT|انتظار|توقع' | head -1 | cut -d' ' -f1)
+        tflags=$(file_flags "$f")
         # shellcheck disable=SC2086
         out=$("$SALAM_ABS" inspect "$f" --emit-symbol --no-color --log-level=error --lang="$lang" $tflags 2>&1 >/dev/null)
         [ -z "${extra_out:-}" ] || out="$out
 $extra_out"
         msg_missing=""
-        msgs=$(grep -oE '(EXPECT-MSG|انتظار پیام): .*' "$f" | sed -E 's/^(EXPECT-MSG|انتظار پیام): //' | tr -d '\r')
+        msgs=$(directive "$f" 'EXPECT-MSG|انتظار پیام')
         if [ -n "$msgs" ]; then
             while IFS= read -r want_msg; do
                 [ -n "$want_msg" ] || continue
@@ -511,7 +538,7 @@ $msgs
 EOF_MSGS
         fi
         msg_present=""
-        nots=$(grep -oE '(EXPECT-NOT|انتظار نه): .*' "$f" | sed -E 's/^(EXPECT-NOT|انتظار نه): //' | tr -d '\r')
+        nots=$(directive "$f" 'EXPECT-NOT|انتظار نه')
         if [ -n "$nots" ]; then
             while IFS= read -r bad_msg; do
                 [ -n "$bad_msg" ] || continue
@@ -633,8 +660,8 @@ EOF_LNOTS
         wk_check "$expabs" "$got"
     }
     wk_page_errors() {
-        lcode=$(grep -oE '(EXPECT|انتظار|توقع): [^ ]*' "$f" | head -1 | sed -E 's/^(EXPECT|انتظار|توقع): //' | tr -d '\r')
-        ptflags=$(grep -oE '(FLAGS|پرچم): .*' "$f" | head -1 | sed -E 's/^(FLAGS|پرچم): //' | tr -d '\r')
+        lcode=$(directive "$f" 'EXPECT|انتظار|توقع' | head -1 | cut -d' ' -f1)
+        ptflags=$(file_flags "$f")
         lfail=""
         extra_out=""
         case "$lcode" in
@@ -649,6 +676,12 @@ EOF_LNOTS
             fi
             rm -f "$html"
             ;;
+        W*)
+            html="$WORK/page_warn_${jobid}_$$.html"
+            # shellcheck disable=SC2086
+            extra_out=$("$SALAM_ABS" build "$f" --platform=web --inline --no-minify --output="$html" --no-color --log-level=warn --lang="$lang" $ptflags 2>&1)
+            rm -f "$html"
+            ;;
         esac
         if [ -n "$lfail" ]; then
             echo "FAIL $label ($lfail)"
@@ -658,38 +691,53 @@ EOF_LNOTS
         extra_out=""
     }
     interp_flag() {
-    if [ "${SALAM_VM:-}" = 0 ]; then
-        echo --backend=tree
-    else
-        echo --backend=vm
-    fi
-}
+        if [ "${SALAM_VM:-}" = 0 ]; then
+            echo --backend=tree
+        else
+            echo --backend=vm
+        fi
+    }
 
-run_worker() {
+    run_worker() {
         case "$kind" in
         build)
-            sh "$TOOLS_DIR/run-one-build.sh" "$SALAM_ABS" "$WORK" "$label" "$f" "$lang" "$exp" ${extra:--} 2>&1
+            bflags=$(file_flags "$f")
+            bx="${extra:+$extra }$bflags"
+            # shellcheck disable=SC2086
+            sh "$TOOLS_DIR/run-one-build.sh" "$SALAM_ABS" "$WORK" "$label" "$f" "$lang" "$exp" ${bx:--} 2>&1
             ;;
         js)
-            sh "$TOOLS_DIR/run-one-js.sh" "$SALAM_ABS" "$WORK" "$label" "$f" "$lang" "$exp" 2>&1
+            # shellcheck disable=SC2046
+            sh "$TOOLS_DIR/run-one-js.sh" "$SALAM_ABS" "$WORK" "$label" "$f" "$lang" "$exp" $(file_flags "$f") 2>&1
             ;;
         exec)
-            owrap=""
-            grep -q 'FLAGS: --no-overflow-trap' "$fabs" 2>/dev/null && owrap="--no-overflow-trap"
-            got=$("$SALAM_ABS" run "$f" "$(interp_flag)" $owrap --no-color --log-level=error --lang="$lang" 2>&1 | tr -d '\r')
+            owrap=$(file_flags "$f")
+            # shellcheck disable=SC2086
+            got=$("$SALAM_ABS" run "$f" "$(interp_flag)" $owrap --no-color --log-level=error --lang="$lang" 2>&1 | tr -d '\r' | sed -E 's/^\[[^]]*\]\[DRIVER\]\[ERROR\] //')
             wk_check "$expabs" "$got"
             ;;
         translate)
             other=en
+            tflags=$(file_flags "$f")
             [ "$lang" = en ] && other=fa
             tdir="$WORK/tr_${jobid}_$$"
             mkdir -p "$tdir"
-            "$SALAM_ABS" translate "$other" "$f" --lang="$lang" --output="$tdir/t.salam" --no-color >/dev/null 2>&1
-            got=$("$SALAM_ABS" run "$tdir/t.salam" "$(interp_flag)" --no-color --log-level=error --lang="$other" 2>&1 | tr -d '\r')
+            tin=t.salam
+            tlib="${f%.salam}_lib"
+            trc=0
+            if [ -d "$tlib" ]; then
+                tin=$(basename "$f")
+                tout=$("$SALAM_ABS" translate "$other" "$f" "$tlib" --lang="$lang" --output="$tdir" --no-color 2>&1) || trc=$?
+            else
+                tout=$("$SALAM_ABS" translate "$other" "$f" --lang="$lang" --output="$tdir/$tin" --no-color 2>&1) || trc=$?
+            fi
+            # shellcheck disable=SC2086
+            got=$("$SALAM_ABS" run "$tdir/$tin" "$(interp_flag)" $tflags --no-color --log-level=error --lang="$other" 2>&1 | tr -d '\r')
             case "$got" in
-            *"'salam run'"*) got=$("$SALAM_ABS" run "$tdir/t.salam" --no-color --log-level=error --lang="$other" 2>&1 | tr -d '\r') ;;
+            *"'salam run'"*) got=$("$SALAM_ABS" run "$tdir/$tin" $tflags --no-color --log-level=error --lang="$other" 2>&1 | tr -d '\r') ;;
             esac
             rm -rf "$tdir"
+            [ "$trc" = 0 ] || got="$tout"
             wk_check "$expabs" "$got"
             ;;
         errors)
@@ -701,7 +749,7 @@ run_worker() {
         page)
             html="$WORK/page_${jobid}_$$.html"
             buildlog="$WORK/page_${jobid}_$$.log"
-            pflags=$(grep -oE '(FLAGS|پرچم): .*' "$f" | head -1 | sed -E 's/^(FLAGS|پرچم): //' | tr -d '\r')
+            pflags=$(file_flags "$f")
             pmin=--no-minify
             grep -qE '^// MINIFIED' "$f" && pmin=
             # shellcheck disable=SC2086
@@ -724,21 +772,21 @@ run_worker() {
                     [ -n "$lfirst" ] || lfirst="$want_txt"
                     grep -qF -- "$want_txt" "$novel" || lmiss="$want_txt"
                 done <<EOF_LAYOUT
-$(grep -oE '(EXPECT|انتظار|توقع): .*' "$f" | sed -E 's/^(EXPECT|انتظار|توقع): //' | tr -d '\r')
+$(directive "$f" 'EXPECT|انتظار|توقع')
 EOF_LAYOUT
                 while IFS= read -r want_txt; do
                     [ -n "$want_txt" ] || continue
                     [ -n "$lfirst" ] || lfirst="$want_txt"
                     grep -qF -- "$want_txt" "$html" || lmiss="$want_txt"
                 done <<EOF_LAYOUT_BASE
-$(grep -oE '(EXPECT-BASE|انتظار پایه): .*' "$f" | sed -E 's/^(EXPECT-BASE|انتظار پایه): //' | tr -d '\r')
+$(directive "$f" 'EXPECT-BASE|انتظار پایه')
 EOF_LAYOUT_BASE
                 rm -f "$novel"
                 while IFS= read -r bad_txt; do
                     [ -n "$bad_txt" ] || continue
                     grep -qF -- "$bad_txt" "$html" && lbad="$bad_txt"
                 done <<EOF_LAYOUT_NOT
-$(grep -oE '(EXPECT-NOT|انتظار نه): .*' "$f" | sed -E 's/^(EXPECT-NOT|انتظار نه): //' | tr -d '\r')
+$(directive "$f" 'EXPECT-NOT|انتظار نه')
 EOF_LAYOUT_NOT
             else
                 lmiss="(no html produced)"
@@ -756,8 +804,7 @@ EOF_LAYOUT_NOT
         llvm)
             jobdir="$WORK/llvmjob_${jobid}_$$"
             mkdir -p "$jobdir"
-            owrap=""
-            grep -q 'FLAGS: --no-overflow-trap' "$fabs" 2>/dev/null && owrap="--no-overflow-trap"
+            owrap=$(file_flags "$f")
             (
                 cd "$jobdir" && "$SALAM_ABS" llvm "$fabs" --jit $owrap --no-color --log-level=error >"$jobdir/.stdout" 2>"$jobdir/.stderr"
                 echo "$?" >"$jobdir/.rc"
@@ -1090,6 +1137,10 @@ fi
 if want tools; then
     add_job script "tools/en/migrate-style" "tools/bash/test-migrate-style.sh" "en" "tests/en/tools/migrate.out"
     add_job script "tools/en/include-package" "tools/bash/test-include-package.sh" "en" "tests/en/tools/include_package.out"
+    add_job script "tools/en/project-web" "tools/bash/test-project-web.sh" "en" "tests/en/tools/project_web.out"
+    add_job script "tools/en/project-check" "tools/bash/test-project-check.sh" "en" "tests/en/tools/project_check.out"
+    add_job script "tools/fa/project-check" "tools/bash/test-project-check.sh" "fa" "tests/fa/tools/project_check.out"
+    add_job script "tools/en/generate-authors" "tools/bash/test-generate-authors.sh" "en" "tests/en/tools/generate_authors.out"
     add_job script "tools/en/js-std-lints" "tools/bash/test-js-std-lints.sh" "en" "tests/en/tools/js_std_lints.out"
     add_job script "tools/en/source-bytes" "tools/bash/test-source-bytes.sh" "en" "tests/en/tools/source_bytes.out"
     add_job script "tools/en/diag-bytes" "tools/bash/test-diag-bytes.sh" "en" "tests/en/tools/diag_bytes.out"
@@ -1116,6 +1167,7 @@ if want tools; then
     [ "$(uname -s 2>/dev/null)" = Linux ] && add_job script "tools/en/pkg-cache" "tools/bash/test-pkg-cache.sh" "en" "tests/en/tools/pkg_cache.out"
     [ "$(uname -sm 2>/dev/null)" = "Linux x86_64" ] && add_job script "tools/en/native-pkg-cache" "tools/bash/test-native-pkg-cache.sh" "en" "tests/en/tools/native_pkg_cache.out"
     [ "$(uname -sm 2>/dev/null)" = "Linux x86_64" ] && add_job script "tools/en/native-options" "tools/bash/test-native-options.sh" "en" "tests/en/tools/native_options.out"
+    [ "$(uname -sm 2>/dev/null)" = "Linux x86_64" ] && add_job script "tools/en/salam-libc" "tools/bash/test-salam-libc.sh" "en" "tests/en/tools/salam_libc.out"
     if [ "$(uname -sm 2>/dev/null)" = "Linux x86_64" ] && command -v valgrind >/dev/null 2>&1; then
         add_job script "tools/en/native-leaks" "tools/bash/test-native-leaks.sh" "en" "tests/en/tools/native_leaks.out"
     fi
@@ -1133,6 +1185,7 @@ if want tools; then
         Linux | Darwin) add_job script "tools/en/exec-page" "tools/bash/test-exec-page.sh" "en" "tests/en/tools/exec_page.out" ;;
         esac
     fi
+    add_job script "ssr/en/workers" "tools/bash/test-ssr-workers.sh" "en" "tests/en/ssr/workers.out"
     if command -v python3 >/dev/null 2>&1 && command -v curl >/dev/null 2>&1; then
         add_job script "tools/en/installer-mirror" "tools/bash/test-installer-mirror.sh" "en" "tests/en/tools/installer_mirror.out"
         if [ "$(uname -s 2>/dev/null)" = Linux ]; then
@@ -1153,6 +1206,13 @@ if want ssr && command -v curl >/dev/null 2>&1; then
         add_job script "ssr/$lang/lazy" "tools/bash/test-ssr-lazy.sh" "$lang" "tests/$lang/ssr/lazy.out"
         add_job script "ssr/$lang/head" "tools/bash/test-ssr-head.sh" "$lang" "tests/$lang/ssr/head.out"
         add_job script "ssr/$lang/spa-assets" "tools/bash/test-spa-assets.sh" "$lang" "tests/$lang/ssr/spa_assets.out"
+    done
+    add_job script "ssr/en/gzip" "tools/bash/test-ssr-gzip.sh" "en" "tests/en/ssr/gzip.out"
+    add_job script "ssr/en/range" "tools/bash/test-ssr-range.sh" "en" "tests/en/ssr/range.out"
+    if command -v python3 >/dev/null 2>&1; then
+        add_job script "ssr/en/concurrency" "tools/bash/test-ssr-concurrency.sh" "en" "tests/en/ssr/concurrency.out"
+    fi
+    for lang in $LANGS; do
         for d in tests/"$lang"/ssr/projects/*/; do
             [ -f "${d}main.salam" ] || continue
             add_job ssrbuild "ssr/$lang/projects/$(basename "$d")" "${d}main.salam" "$lang" -
@@ -1212,6 +1272,10 @@ if want uiexamples; then
             add_job uinative "uiexamples/native/$lang/$name" "$f" "$lang" "${f%.salam}.out"
         done
     done
+    for f in examples/*.salam; do
+        [ -e "$f" ] || continue
+        add_job page "uiexamples/web/root/$(basename "$f" .salam)" "$f" en -
+    done
 fi
 
 if want new; then
@@ -1268,8 +1332,7 @@ collect_example_dir() {
                 if [ -n "$skip" ]; then
                     note_result "SKIP $dir/$lang/$name ($skip)" "$dir/$lang/$name"
                 else
-                    owrap=$(grep -o 'FLAGS: --no-overflow-trap' "$f" | head -1 | sed 's/FLAGS: //')
-                    add_job build "$dir/$lang/$name" "$f" "$lang" "$exp" "${owrap:--}"
+                    add_job build "$dir/$lang/$name" "$f" "$lang" "$exp"
                 fi
             fi
             if [ -f "$base.expect" ]; then
@@ -1302,7 +1365,6 @@ if want general; then
             [ -f "$exp" ] || continue
             def=$(grep -o 'DEFINE: [A-Za-z0-9_]*' "$f" | sed 's/DEFINE: /-D/' | tr '\n' ' ')
             def="$def$(grep -o 'CONST: [!-~]*' "$f" | sed 's/CONST: /-d/' | tr '\n' ' ')"
-            def="$def$(grep -o 'FLAGS: --no-overflow-trap' "$f" | sed 's/FLAGS: //' | head -1 | tr '\n' ' ')"
             if [ -f "tests/$lang/general/$name.c" ]; then
                 if [ -f "tests/$lang/general/$name.notcc" ]; then
                     case "${SALAM_BACKEND:-c}:${SALAM_CC:-}:$HOST_ARCH:$HOST_OS" in
@@ -1333,6 +1395,13 @@ if want general; then
                 def="--libpath=$clib $def"
             fi
             add_job build "general/$lang/$name" "$f" "$lang" "$exp" "${def:--}"
+            case "$HOST_OS:$name" in
+            linux:operand_order* | linux:zeroed_str*)
+                if command -v clang >/dev/null 2>&1; then
+                    add_job build "general/$lang/$name/clang" "$f" "$lang" "$exp" "${def:+$def }--backend=c --cc=clang"
+                fi
+                ;;
+            esac
         done
     done
 fi

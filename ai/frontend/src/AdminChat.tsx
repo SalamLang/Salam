@@ -13,6 +13,7 @@ export function AdminChat({ id }: { id: string }) {
   const [data, setData] = useState<Loaded | null>(null);
   const [error, setError] = useState("");
   const [forbidden, setForbidden] = useState(false);
+  const [hidden, setHidden] = useState<Set<string>>(new Set());
   const [traced, setTraced] = useState<Set<number>>(new Set());
   const loadFile = useMemo(() => fileLoader((fid) => api.adminChatFile(id, fid)), [id]);
 
@@ -71,8 +72,22 @@ export function AdminChat({ id }: { id: string }) {
       return next;
     });
 
+  const flip = (k: string) =>
+    setHidden((cur) => {
+      const next = new Set(cur);
+      if (next.has(k)) next.delete(k);
+      else next.add(k);
+      return next;
+    });
+  const parts: { key: string; label: string }[] = [
+    { key: "user", label: t("پیام‌های کاربر", "User messages") },
+    { key: "answer", label: t("پاسخ‌های متنی", "Text answers") },
+    { key: "think", label: t("تفکرات", "Thoughts") },
+    { key: "tools", label: t("دستورات و ابزارها", "Commands and tools") },
+  ];
+
   return (
-    <div className="thread admin-thread">
+    <div className={`thread admin-thread ${[...hidden].map((k) => `hide-${k}`).join(" ")}`}>
       <header className="admin-chat-head card">
         <a className="link small-link" href="/admin">
           {t("بازگشت به مدیریت", "Back to admin")}
@@ -108,6 +123,14 @@ export function AdminChat({ id }: { id: string }) {
             <dd>{fmtDateTime(data.chat.updated)}</dd>
           </div>
         </dl>
+        <div className="admin-view-filters" role="group" aria-label={t("نمایش بخش‌ها", "Show parts")}>
+          {parts.map((p) => (
+            <label key={p.key} className={`admin-view-filter ${hidden.has(p.key) ? "" : "on"}`}>
+              <input type="checkbox" checked={!hidden.has(p.key)} onChange={() => flip(p.key)} />
+              <span>{p.label}</span>
+            </label>
+          ))}
+        </div>
         {answers.length > 0 && (
           <button type="button" className="button ghost small" onClick={() => setTraced(allOpen ? new Set() : new Set(answers.map((m) => m.id)))}>
             {allOpen ? t("بستن همه‌ی جزئیات", "Close all details") : t("باز کردن جزئیات همه‌ی پاسخ‌ها", "Open details for all answers")}

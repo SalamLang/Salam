@@ -432,7 +432,7 @@ func jsg_expr_p(g &: Jg, s &: sm.Sema, a &: at.Ast, id: int, minprec: int): str:
                     mname := neg_eq ? "operator_eq" : cg_op_method(n.op)
                     if str.Len(mname) > 0:
                         call := jsg_emit_op_call(
-                            g, s, a, n.a, ssym, sname, mname, n.b
+                            g, s, a, n.a, ssym, sname, mname, n.b, n.ovl_decl
                         )
                         if str.Len(call) > 0:
                             ret neg_eq ? "!" + call : call
@@ -446,6 +446,13 @@ func jsg_expr_p(g &: Jg, s &: sm.Sema, a &: at.Ast, id: int, minprec: int): str:
         end
         if jsg_wide_ts(at.Get(a, n.a).type_str) and not str.Equals(n.type_str, "str"):
             ret jsg_wide_binary(g, s, a, id, at.Get(a, n.a).type_str)
+        end
+        if n.op == tok.TK_SLASH and jsg_ts_wrappable(n.type_str) and jsg_ovf_node(g, a, id, n.type_str) and
+            jsg_ovf_divisor(a, n.b):
+            tv := "Math.trunc(" + jsg_expr_p(g, s, a, n.a, 13) + " / " + jsg_nz(
+                g, a, n.op, at.Get(a, n.a).type_str, n.b, jsg_expr_p(g, s, a, n.b, 14)
+            ) + ")"
+            ret jsg_trap(tv, n.type_str, JSG_OVF_DIV)
         end
         if n.op == tok.TK_SLASH and cg_is_int_typestr(n.type_str):
             qv := "Math.trunc(" + jsg_expr_p(g, s, a, n.a, 13) + " / " + jsg_nz(
@@ -483,6 +490,26 @@ func jsg_expr_p(g &: Jg, s &: sm.Sema, a &: at.Ast, id: int, minprec: int): str:
         mut cts := ""
         if cg_is_int_typestr(lts) and cg_is_int_typestr(rts):
             cts = shift ? lts : cg_common_int_typestr(lts, rts)
+        end
+        if str.Len(cts) > 0 and jsg_ts_wrappable(cts) and jsg_ovf_node(g, a, id, cts):
+            code := jsg_ovf_code(n.op)
+            prec := jsg_binprec(n.op)
+            if code == JSG_OVF_ADD or code == JSG_OVF_SUB or code == JSG_OVF_MUL:
+                ret jsg_trap(
+                    jsg_expr_p(g, s, a, n.a, prec) + " " + jsg_op(n.op) + " " + jsg_expr_p(
+                        g, s, a, n.b, prec + 1
+                    ),
+                    cts,
+                    code
+                )
+            end
+            if code == JSG_OVF_MOD and jsg_ovf_divisor(a, n.b):
+                ret jsg_trap_mod(
+                    jsg_expr_p(g, s, a, n.a, 0),
+                    jsg_nz(g, a, n.op, lts, n.b, jsg_expr_p(g, s, a, n.b, 0)),
+                    cts
+                )
+            end
         end
         if str.Len(cts) > 0 and jsg_ts_wrappable(cts) and not jsg_op_is_cmp(n.op):
             uns := cg_is_unsigned_typestr(cts)
@@ -543,7 +570,7 @@ func jsg_expr_p(g &: Jg, s &: sm.Sema, a &: at.Ast, id: int, minprec: int): str:
                     end
                     if str.Len(mname2) > 0:
                         call2 := jsg_emit_op_call(
-                            g, s, a, n.a, ssym2, sname2, mname2, 0
+                            g, s, a, n.a, ssym2, sname2, mname2, 0, n.ovl_decl
                         )
                         if str.Len(call2) > 0:
                             ret call2
@@ -556,6 +583,14 @@ func jsg_expr_p(g &: Jg, s &: sm.Sema, a &: at.Ast, id: int, minprec: int): str:
             at.Get(a, n.a).type_str
         ):
             ret jsg_wide_unary(g, s, a, id, at.Get(a, n.a).type_str)
+        end
+        if n.op == tok.TK_MINUS and n.a != 0 and jsg_ts_wrappable(at.Get(a, n.a).type_str) and
+            jsg_ovf_node(g, a, id, at.Get(a, n.a).type_str) and at.KindOf(a, n.a) != at.AST_LITERAL:
+            ret jsg_trap(
+                jsg_unary_join(cg_op(n.op), jsg_expr_p(g, s, a, n.a, JSP_UNARY)),
+                at.Get(a, n.a).type_str,
+                JSG_OVF_NEG
+            )
         end
         if (n.op == tok.TK_MINUS or n.op == tok.TK_TILDE) and n.a != 0 and jsg_ts_wrappable(
             at.Get(a, n.a).type_str
@@ -578,11 +613,23 @@ func jsg_expr_p(g &: Jg, s &: sm.Sema, a &: at.Ast, id: int, minprec: int): str:
         ret jsg_wrap(sv2, JSP_UNARY, minprec)
     end
     if n.kind == at.AST_INCDEC:
+        if jsg_late_index(g, s, a, n.a):
+            ret jsg_after_index(g, s, a, id, at.Get(a, n.a).b, minprec)
+        end
+        through := jsg_index_incdec(g, s, a, id)
+        if str.Len(through) > 0:
+            ret through
+        end
         if n.a != 0 and jsg_wide_ts(at.Get(a, n.a).type_str):
             ret jsg_wide_incdec(g, s, a, id, at.Get(a, n.a).type_str)
         end
         opc := n.op == tok.TK_PLUS_PLUS ? "++" : "--"
         operand := jsg_expr_p(g, s, a, n.a, JSP_MEMBER)
+        ots := n.a != 0 ? at.Get(a, n.a).type_str : ""
+        if jsg_ts_wrappable(ots) and jsg_ovf_node(g, a, id, ots):
+            stepped := jsg_trap_step(operand, ots, n.op == tok.TK_PLUS_PLUS, n.is_prefix)
+            ret jsg_wrap(stepped, n.is_prefix ? JSP_MEMBER : jsg_binprec(tok.TK_PLUS), minprec)
+        end
         sv3 := n.is_prefix ? opc + operand : operand + opc
         ret jsg_wrap(sv3, JSP_UNARY, minprec)
     end
@@ -780,12 +827,15 @@ func jsg_expr_p(g &: Jg, s &: sm.Sema, a &: at.Ast, id: int, minprec: int): str:
             end
         end
         if n.a != 0 and str.Equals(n.name, "data") and cg_is_vector_ts(s, at.Get(a, n.a).type_str):
-            ret jsg_expr_p(g, s, a, n.a, minprec)
+            ret jsg_obj_of(s, a, n.a, jsg_expr_p(g, s, a, n.a, minprec))
         end
         if str.Equals(n.name, "len") or str.Equals(n.name, "طول"):
             mut has_len_field := false
             if n.a != 0:
-                lts := at.Get(a, n.a).type_str
+                mut lts := at.Get(a, n.a).type_str
+                if jsg_ptr_struct(s, lts) != 0 and not jsg_is_container_ptr_ts(s, lts):
+                    lts = str.Substr(lts, 0, str.Len(lts) - 1)
+                end
                 if str.Len(lts) > 0 and not str.EndsWith(lts, "*"):
                     mut lname := ""
                     lsym := cg_struct_of(s, lts, lname)
@@ -796,18 +846,27 @@ func jsg_expr_p(g &: Jg, s &: sm.Sema, a &: at.Ast, id: int, minprec: int): str:
                 end
             end
             if not has_len_field:
-                ret "__sal_len(" + jsg_expr_p(g, s, a, n.a, JSP_MEMBER) + ")"
+                ret "__sal_len(" + jsg_obj_of(s, a, n.a, jsg_expr_p(g, s, a, n.a, JSP_MEMBER)) + ")"
             end
         end
-        ret jsg_expr_p(g, s, a, n.a, JSP_MEMBER) + "." + cg_cident(n.name)
+        ret jsg_obj_of(s, a, n.a, jsg_expr_p(g, s, a, n.a, JSP_MEMBER)) + "." + cg_cident(n.name)
     end
     if n.kind == at.AST_INDEX:
+        if jsg_late_index(g, s, a, id):
+            ret jsg_after_index(g, s, a, id, n.b, minprec)
+        end
         if n.a != 0 and cg_is_vector_ts(s, at.Get(a, n.a).type_str):
-            ret jsg_expr_p(g, s, a, n.a, JSP_MEMBER) + "[" + jsg_num(g, s, a, n.b, 0) + "]"
+            ret jsg_vec_index(
+                g,
+                jsg_expr_p(g, s, a, n.a, JSP_MEMBER),
+                jsg_num(g, s, a, n.b, 0),
+                false,
+                n.synthetic
+            )
         end
         if n.a != 0:
             ats3 := at.Get(a, n.a).type_str
-            if str.Len(ats3) > 0 and not str.EndsWith(ats3, "*"):
+            if str.Len(ats3) > 0 and not str.EndsWith(ats3, "*") and not has_bracket(ats3):
                 mut sname3 := ""
                 ssym3 := cg_struct_of(s, ats3, sname3)
                 if ssym3 != 0:
@@ -816,7 +875,7 @@ func jsg_expr_p(g &: Jg, s &: sm.Sema, a &: at.Ast, id: int, minprec: int): str:
                         m3 := sm.LookupLocal(s, mems3, "operator_index")
                         if m3 != 0 and sm.SymAt(s, m3).kind == sm.SYM_METHOD:
                             call3 := jsg_emit_op_call(
-                                g, s, a, n.a, ssym3, sname3, "operator_index", n.b
+                                g, s, a, n.a, ssym3, sname3, "operator_index", n.b, n.ovl_decl
                             )
                             if str.Len(call3) > 0:
                                 ret call3
@@ -838,7 +897,7 @@ func jsg_expr_p(g &: Jg, s &: sm.Sema, a &: at.Ast, id: int, minprec: int): str:
                     g, s, a, n.b, 0
                 ) + "] : " + pb + ")"
             end
-            ret jsg_expr_p(g, s, a, n.a, minprec)
+            ret "__sal_obj(" + jsg_expr_p(g, s, a, n.a, 0) + ", " + jsg_num(g, s, a, n.b, 0) + ")"
         end
         ret jsg_expr_p(g, s, a, n.a, JSP_MEMBER) + "[" + jsg_num(g, s, a, n.b, 0) + "]"
     end

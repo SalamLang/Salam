@@ -60,9 +60,15 @@ addresses, large immediates and memory operands. The allocator's sixteen
 integer IDs map onto `x0`-`x7` (arguments), `x8` (the indirect-result
 register, which carries a struct return), `x9`/`x10` (its spill scratch) and
 `x19`-`x22` (callee-saved); its float IDs map onto `v0`-`v7` and `v16`-`v23`,
-all caller-saved, so `d8`-`d15` are never touched. Every function keeps a
-frame record (`x29`/`x30`), slots are addressed from `sp`, incoming stack
-arguments from `x29`.
+all caller-saved, so `d8`-`d15` are never touched. Six more float registers,
+`v26`-`v31`, exist only for AArch64 (the allocator's numbers 32 to 37,
+`SALAM_NG_OFF=hivec` leaves them out): twenty in all, which keeps a
+four-by-four unrolled matrix kernel almost entirely in registers. A float
+constant that a loop without calls reads from read-only data is loaded once in
+front of the loop into a register the loop leaves free (at most six;
+`SALAM_NG_OFF=a64kf`). Every
+function keeps a frame record (`x29`/`x30`), slots are addressed from `sp`,
+incoming stack arguments from `x29`.
 
 Flags need care because the machine instructions follow x86 semantics. A
 condition is translated by looking at what set the flags: after `cmp`/`sub`
@@ -71,11 +77,21 @@ after a logical op it is known to be clear, and after a float compare the
 x86 unsigned conditions become ARM's ordered/unordered ones. ALU ops only use
 the flag-setting form (`adds`, the flag-setting `and`, or a trailing `tst`
 for `orr`/`eor`)
-when a later instruction reads the flags. Narrow (8/16-bit) compares shift
-both operands to the top of a 32-bit register first, which keeps signed and
-unsigned order. Division emulates x86's `rdx:rax` pair with `sdiv`/`udiv`
-plus an `msub` only when the remainder is used; a 32-bit move to the same register still emits `mov wN, wN`,
-since that is what zero-extends. Atomics are `ldaxr`/`stlxr` loops.
+when a later instruction reads the flags. A narrow (8/16-bit) bit test is
+`tst` with the width's mask, and a narrow compare zero- or sign-extends the
+second operand inside `cmp` when the first is already extended
+(`SALAM_NG_OFF=a64byte` shifts both operands to the top of a 32-bit register,
+which the other narrow forms still do), and `x ^ -1` is `mvn`
+(`SALAM_NG_OFF=a64mvn`). Division emulates x86's `rdx:rax` pair with `sdiv`/`udiv`
+plus an `msub` only when the remainder is used. A 32-bit division by a
+constant multiplies with `umull` (`SALAM_NG_OFF=a64umull`). A 32-bit move to
+the same register emits `mov wN, wN`, since that is what zero-extends, unless
+a 32-bit ALU op in the same block already wrote the register; a sign extension
+of a value known to be non-negative is such a move (`SALAM_NG_OFF=a64sxz`). A
+`> 0` or `<= 0` test of a non-negative value becomes `cbnz`/`cbz`
+(`SALAM_NG_OFF=a64nz`), and a 64-bit shift or multiply feeds a 32-bit add or
+logical op without a separate instruction (`SALAM_NG_OFF=a64wfuse`). Atomics
+are `ldaxr`/`stlxr` loops.
 
 On macOS the same code goes into a Mach-O object with
 `ARM64_RELOC_BRANCH26`, `PAGE21`/`PAGEOFF12` and their GOT forms, and an
@@ -203,6 +219,31 @@ The `i686` targets reuse the x86-64 pipeline with three additions.
   wraps a byte instruction whose operand sits in `ebp`, `esi` or `edi` (no
   8-bit form on i386) in a pair of `xchg`s with a free low register.
   Divisions by a constant use a 32-bit `mul` for the magic number.
+  The virtual frame pointer of an i686 frame sits 8 bytes off a 16-byte
+  boundary, so 16-byte slots are placed 8 bytes further to keep spilled
+  vectors aligned and within one cache line (`SALAM_NG_OFF=vslot`).
+- A few selections only apply to these targets. A 32-bit index is used in
+  an address as it is, since pointers are 32 bits wide (`SALAM_NG_OFF=x86idx`;
+  before, each indexed access copied the index through `mov r, r`). The low
+  add or subtract of a 64-bit pair is moved next to its `adc`/`sbb` and
+  emitted as the instruction that sets the carry, instead of computing the
+  low half once with `lea` and again for the flags (`x86adc`). A 32 by 32 bit
+  multiply and its high half on the same operands become one widening
+  `imul`/`mul`, the low half taken from `eax` (`x86mul`). A `test` repeated
+  after a `cmov` that does not write the tested register is dropped, which
+  removes the second test of every select on a register pair, as is the
+  `test` after an `or` that reads its second operand from the stack
+  (`x86tst`). The two half shifts of a 64-bit shift by a constant become one
+  `shrd` (`x86shd`). When two neighbouring instructions borrow the same
+  register as a spill scratch, the restore and save between them are dropped
+  (`x86bor`). A 64-bit load that feeds the right side of a pair compare or
+  pair add or subtract is used as the memory operand of `cmp`/`sbb` and
+  `add`/`adc` (`x86lf`). A spilled value that is loaded, changed and stored
+  back, with no other use of the result, is changed in its stack slot
+  (`x86mem`).
+  Loop-invariant code motion runs once more before loop strength reduction,
+  so an address built from an outer loop's index is hoisted first and the
+  inner index becomes a pointer increment as it does on x86-64 (`x86inv`).
 
 On Linux the object is ELF32 with `REL` relocations (addends stored in the
 code). On Windows it is an i386 COFF object: every symbol gets the `_`
@@ -339,7 +380,7 @@ instruction selection: `float` and `double` are retyped to `i32` and `i64`
 becomes a call to the compiler-rt style helper (`__addsf3`, `__muldf3`,
 `__ltdf2`, `__floatsidf`, `__fixdfdi`, `__extendsfdf2`, and so on; `fmod` for
 remainder). Negation flips the sign bit. Atomic read-modify-write operations
-are plain loads and stores, which is correct for one hart (the helpers
+are plain loads and stores, which is correct for one hardware thread (the helpers
 `__salam_rmw8_*` and `__salam_cas8` for 64-bit ones are emitted into the object).
 C structs go by value the ilp32 way: up to 8 bytes in one or two `a` registers
 (the first word in a register and the rest on the stack when only one is left),
@@ -439,6 +480,7 @@ All of it lives in `compiler/nativegen/`:
 | `ng_licm.salam`                                                    | Loop discovery, preheaders, loop-invariant code motion, loop weights and live-range splitting for the allocator                                                                     |
 | `ng_lpro.salam`                                                    | Promotes loop-invariant loads to registers, reloading after calls                                                                                                                   |
 | `ng_nsw.salam`                                                     | Infers `nsw` on loop counters and range-bounded adds, subtracts and multiplies                                                                                                      |
+| `ng_lftr.salam`                                                    | Ends a loop on a strength-reduced pointer and drops the counter (32-bit targets)                                                                                                    |
 | `ng_lsr.salam`                                                     | Strength-reduces affine array addresses into pointer induction variables                                                                                                            |
 | `ng_gvn.salam`, `ng_slp.salam`                                     | Value numbering with redundant load elimination, and SLP vectorization                                                                                                              |
 | `ng_isel.salam`                                                    | Instruction selection into machine instructions on virtual registers                                                                                                                |
@@ -724,7 +766,16 @@ then goes through:
    register, is written back before each call and read again after it,
    and is stored once on every edge that leaves the loop. The bit writer
    that FLAC encoding keeps on its stack then keeps its accumulator and
-   bit count in registers while it writes a Rice code.
+   bit count in registers while it writes a Rice code. A stack slot whose
+   address goes only to functions that do not keep it (read off each
+   callee's own body, compiled first) still counts as touched by no other
+   access, so a vector's length stays in a register across a `Push` loop
+   whose growth path is a call (`SALAM_NG_OFF=argcap`).
+   Value numbering uses the same fact, in loops and outside them: a load from
+   such a slot is forwarded past calls that are not given its address, so the
+   `rows` and `cols` of a matrix stay the constants it was built with although
+   the struct is later passed to a kernel, and the loops they bound unroll in
+   full (`SALAM_NG_OFF=nkeep`).
    A floating-point constant compared inside a loop is materialized once in
    the preheader, since `ucomisd` needs it in a register
    (`until zx * zx + zy * zy <= 4.0` in Mandelbrot), and so is a 64-bit
@@ -778,6 +829,19 @@ then goes through:
    The counter itself (or a value derived from it) can be data: a store of
    `i` or `i * 3 + 7` broadcasts the scalar index and adds a constant
    `[0, 1, ...]` lane vector from `.rdata`.
+   A float add or subtract reduction without `--fast-math` runs in order: the
+   terms are computed in vector lanes and then added into one scalar total
+   lane by lane, with no reassociation, so sums, infinities, signed zeros and
+   whether the result is a NaN are those of the scalar loop. When two NaNs
+   with different payloads meet, which one survives is not guaranteed: the
+   vector loop keeps the operand order of the source, the scalar native loop
+   may swap it in its remainder, and another backend may pick the other one.
+   That pays when the terms cost more than the chain of adds, so the other
+   float operations and `i64` to `f64` conversions in the loop, a division
+   counting as eight, must number at least six on
+   AArch64 and twelve on x86-64, where the adds are slower and a loop with nine
+   measured no gain (`SALAM_NG_OFF=ordfred`). AArch64 converts with one
+   `scvtf .2d`; SSE2 has no packed form and converts the two lanes one by one.
    Before a loop is matched, the loop vectorizer hoists pure instructions
    whose operands all come from outside the loop (an address base like
    `p + from` that a later rewrite left inside the loop) into the preheader.
@@ -1064,7 +1128,19 @@ then goes through:
 
 10. Strength reduction: an array address that is affine in a loop counter, such
     as `b[k * n + j]`, becomes a pointer bumped by a constant each iteration.
-    Addresses that differ only by a constant share one pointer.
+    Addresses that differ only by a constant share one pointer, also when
+    their base addresses are separate but identical computations, as the
+    copies of an unrolled body are (`baseq`). On 32-bit targets a counter
+    that is then only incremented and compared is removed: the loop ends when
+    one of its pointers reaches a value computed before the loop (`lftr`).
+    This is done only while the loop carries few values (five words on i686),
+    because with everything spilled a counter in memory is cheaper than a
+    pointer in memory. An index of the form `i - c` with `c` fixed in the
+    loop is split into the base `p - c` and the index `i`, and on 32-bit
+    targets an index `c + i` or `i - c` is split even when the sum may wrap:
+    the index only feeds an address, and 32-bit address arithmetic wraps the
+    same way, so widening before or after the sum gives the same address
+    (`ivminus`).
 11. SLP vectorization: runs of stores to adjacent `f32` or `f64` slots are
     traced back through arithmetic, broadcasts, adjacent loads and loop phis,
     and the whole tree becomes SSE `ps`/`pd` code (AVX2 `ymm` code for runs of
@@ -1104,7 +1180,17 @@ then goes through:
     value, the load moves into that predecessor instead (it must lead only to
     the merge, or the address must be a global, a stack slot or a non-null
     parameter), so the common path keeps the value in a register and only the
-    rare path reloads it.
+    rare path reloads it. A load at the top of a loop with an invariant
+    address becomes a phi of the value from before the loop and from each
+    back edge, so a field stored and read again every iteration stays in a
+    register. On x86-64 every such load before the first write is considered,
+    not only the first one, when the loop stores to the same address
+    (`SALAM_NG_OFF=llmul`): a `Clone` loop reads the source element and then
+    the result's length, which no longer goes through memory each iteration.
+    On x86-64 the pointers from `mem.MustAllocate`, `MustAllocateZeroed` and
+    `MustReallocate` count as `malloc` results, so a store into a fresh matrix
+    does not drop the loads of the struct that points at it
+    (`SALAM_NG_OFF=heapa`).
 13. Min/max reassociation: in `min(min(a, b), c)` where `a` comes from the
     previous iteration (a phi, or a phi plus a constant) and `b` and `c` do
     not, the tree becomes `min(a, min(b, c))`, so the loop-carried chain goes
@@ -1163,8 +1249,15 @@ multiplies and a few shifts. The width comes from value ranges too: a counter
 below five million, or a digit loop `t = t / 10` started from such a counter,
 gets a reciprocal that fits a 32-bit `imul` immediate. A division by a variable shares one `div` between
 the quotient and the remainder and, on x86-64 only, uses the 32-bit `div`
-when both 64-bit operands fit. Register allocation is linear scan over exact live
-ranges with use counts weighted by loop depth. In a loop with more live values
+when both 64-bit operands fit. On x86-64 the `-1` divisor check of a 64-bit
+signed division moves into that fast path's slow side, which a `-1` divisor
+always takes (`SALAM_NG_OFF=dvsel`), and a dividend at its last use is copied
+straight to `rax` and `rdx` for the width test (`SALAM_NG_OFF=dvrdx`). Register allocation is linear scan over exact live
+ranges with use counts weighted by loop depth. A block of a loop that does not
+run on every iteration (it does not dominate every back edge) weighs less per
+level than one that does (4 on x86-64 and 6 elsewhere, against 8), so a value
+only an `if` needs gives way to one every iteration reads
+(`SALAM_NG_OFF=bfreq`). In a loop with more live values
 than registers, the values it uses get a copy at its preheader, so the
 allocator can spill the long outer range and keep the loop copy in a register.
 The reverse case is handled before instruction selection: a value computed in
@@ -1201,7 +1294,13 @@ register again before reading it (a bounded walk over both branch targets),
 like the print buffer's `is a terminal` flag. A select between `x` and `x + 1` on an
 unsigned or `>=`/`<=` float compare is `adc r, 0` or `sbb r, -1` on the carry
 flag (`monte_carlo_pi`'s `count += hit`), the way LLVM writes it; NaN leaves
-the carry set, so the float form stays correct for unordered inputs. A multiply of a value by itself squares the
+the carry set, so the float form stays correct for unordered inputs. On x86-64 a
+float select written as `a < b ? a : b` (or `>`, with the arms in either
+order) is one `minsd` or `maxsd`, which returns the second operand for NaN
+and for two zeros just as the select does (`SALAM_NG_OFF=fminm`). A
+saturating `f64 as int` or `as i64` drops the low-side clamp, since
+`cvttsd2si` already returns the smallest integer there, and `as int` clamps
+the high side with `minsd` before converting (`SALAM_NG_OFF=fpsat`). A multiply of a value by itself squares the
 destination register (`imul r, r` after the copy), so the source dies at the
 copy and the pair coalesces (`pow_mod`'s squaring chain).
 Before instruction selection on x86, when a two-address operation (`sub`,
@@ -1294,7 +1393,10 @@ operation that reads them, after a block's first branch, or inside the
 short jumps a block's own lowering contains (an atomic retry loop, a
 select's branch). A function with a critical edge that would need moves
 (no predecessor or successor of its own to hold them) is allocated again
-without splitting; that happens in about one function in three hundred.
+without splitting; that happens in about one function in three hundred. ARM32 first
+tries to allocate with `r10` and `r11`, which spill code needs as scratch
+registers; a function that spills or splits that way is allocated again
+without the two, splitting included.
 
 The encoder rotates small loop headers into the latch so
 loops are bottom-tested (a header of up to ten instructions with one early
@@ -1307,9 +1409,21 @@ on Linux, zeroes registers with `xor` where the flags are dead (a following `div
 compare or test whose flags nothing reads, such as one left behind when its
 branch folded to a constant), and aligns loop heads to 16 bytes. An innermost loop
 that fits in 64 bytes is placed so it does not straddle a cache line;
-otherwise it gets 32-byte alignment. Padding uses NOPs of up to 15 bytes,
+otherwise it gets 32-byte alignment. A function
+holding such a loop starts on the matching 64-byte or 32-byte boundary, so the
+placement still holds after unused functions are removed and the rest move up
+(`SALAM_NG_OFF=fnalign`). Padding uses NOPs of up to 15 bytes,
 and padding longer than that is a short `jmp` over the gap, so falling into
 an aligned loop costs one instruction.
+
+Last, on every target, an innermost loop whose body is skipped forward to its
+latch (`if m[i - w] == 1:` around a store, say) has the latch moved in front of
+the header: the skip becomes the back edge, the body ends in a `jmp` to the
+latch, and the loop is entered by one jump over it. Each iteration then takes
+one branch instead of two when the body is skipped, and still one when it runs.
+It is left alone when the latch is longer than six instructions, the loop holds
+more than forty, or anything in it calls or jumps unconditionally
+(`SALAM_NG_OFF=latchfirst`).
 
 On x86 a spilled value that an instruction only reads no longer goes through a
 scratch register when the instruction has a memory form
@@ -1525,6 +1639,9 @@ ret end` at the top of a recursive AST walk) tests that parameter before
   out: more than `NATIVE_REPORT_MAX_TIME_RATIO` (0.6) of LLVM's build time or
   `NATIVE_REPORT_MAX_SIZE_RATIO` (1.5) of its size. `NATIVE_REPORT_RUNS`
   repeats each build and keeps the fastest.
+- `tools/bash/native-loop-align-check.sh <salam> [files...]` checks that no
+  inner loop of 17 to 32 bytes in the x86-64 and i686 objects of the benchmark
+  programs (Linux and Windows) crosses a 64-byte line.
 - `tools/bash/native-encoder-check.sh <salam> <files...>` checks the encoder:
   it assembles the `--emit-asm` listing with GNU `as` and compares the result
   with the object nativegen wrote, instruction by instruction.
@@ -1535,7 +1652,7 @@ ret end` at the top of a recursive AST walk) tests that parameter before
 - `SALAM_NG_DUMP=main salam build app.salam --backend=native` prints the
   optimized IR of `main`. Function names are the mangled ones you see in the
   listing, and a comma-separated list dumps several functions.
-- `SALAM_NG_OFF=gvn,ifc,slp,thread,inline,sroa,tailrec,selfinl,unroll,licm,unswitch,lle,dbits,idiom,rvec,iss,runroll,widen,sink,lhoist,mlp,ipcp,belady,aload,lsr,lcse,range,split,mmchain,inl1,afwd,lpro,lsf,scse,lpre,dtest,fch,p2div,aggbonus,rot,bitsimp,xsplit,lreas,swtab,allocep,dse,sxadd,rmw,mtie,usim,inlunr,chain,selhoist,mpre,dloop,lvec,vnarrow,shoist,asplit,pst,sfld,isite,chst,fastx,sscale,ccse,kstr,nowr,crng,jload,mxun,gbase,bcmp,mreas,dcse,aggres,tiny,kbr,paddr,izero,istore,stfwd,seltie,cpref,llphi,memaddr,vshv,lvhoist,vcount,viv,loopinl,cpelim,tord,vrev,cdown,tfold,mexit,sqself,vsign,redinv,ldcmp,phix,selinc,wweb,wwdep,wwtr,tdup,padjmp,dtst,zins,ndiv,niv,cmp64,adc64,rvc,avx2,rasp,hotpath,inlnest,spromo,ypack,ysum,winv,zxcmp,cpspill,scdead,yzext,uswsel,vex3,vabs,vdemor,lvnsw,vblend,xfree,lvunr,vtail,vkpool,remat,sse41,shbudg,aggphi,spfold,uifz,mulp2,lhloc,runfdiv,eqrng,lpeel,divh,lvfi,andbr,nswinf,karr,bigmul,fpneg`
+- `SALAM_NG_OFF=gvn,ifc,slp,thread,inline,sroa,tailrec,selfinl,unroll,licm,unswitch,lle,dbits,idiom,rvec,iss,runroll,widen,sink,lhoist,mlp,ipcp,belady,aload,lsr,lcse,range,split,mmchain,inl1,afwd,lpro,lsf,scse,lpre,dtest,fch,p2div,aggbonus,rot,bitsimp,xsplit,lreas,swtab,allocep,dse,sxadd,rmw,mtie,usim,inlunr,chain,selhoist,mpre,dloop,lvec,vnarrow,shoist,asplit,pst,sfld,isite,chst,fastx,sscale,ccse,kstr,nowr,crng,jload,mxun,gbase,bcmp,mreas,dcse,aggres,tiny,kbr,paddr,izero,istore,stfwd,seltie,cpref,llphi,memaddr,vshv,lvhoist,vcount,viv,loopinl,cpelim,tord,vrev,cdown,tfold,mexit,sqself,vsign,redinv,ordfred,ldcmp,phix,selinc,wweb,wwdep,wwtr,tdup,padjmp,fnalign,dtst,zins,ndiv,niv,cmp64,adc64,rvc,avx2,rasp,hotpath,inlnest,spromo,ypack,ysum,winv,zxcmp,cpspill,scdead,yzext,uswsel,vex3,vabs,vdemor,lvnsw,vblend,xfree,lvunr,vtail,vkpool,remat,sse41,shbudg,aggphi,spfold,uifz,mulp2,lhloc,runfdiv,eqrng,lpeel,divh,lvfi,andbr,nswinf,karr,bigmul,fpneg,dvrdx,dvsel,x86idx,x86adc,x86mul,x86tst,x86inv,x86shd,x86bor,x86lf,x86mem,llmul,heapa,fminm,fpsat,bfreq,hivec,baseq,lftr,ivminus,vslot,argcap,latchfirst,nkeep`
   turns optimizer passes off, which is the quickest way to find the pass
   behind a wrong result. `lcse` is the load part of value numbering and
   `split` the loop live-range splitting in the allocator and `rasp` the
@@ -1828,6 +1945,7 @@ Not there yet:
   reductions are not reordered, since that would change the rounding of the
   result, unless the program is built with `--fast-math`, which lets float
   add reductions run in vector lanes too (and gives LLVM `reassoc nsz`).
+  Without it they run in order (see "Optimizations").
   AVX2 is opt-in (`--cpu=x86-64-v3`) and the loop, SLP and sum-reduction
   vectorizers use it; loops that count bytes or reverse stay at 128 bits.
   `x86-64-v2` stays at 128 bits and uses no SSE4.2 (`pcmpgtq`), so ordered

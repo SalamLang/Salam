@@ -5,7 +5,9 @@
 # user would run it, for example Salam for Windows on Arm on a Windows on Arm
 # machine.
 #
-# NATIVE_HOST_FLAGS adds build flags, such as --backend=native.
+# NATIVE_HOST_FLAGS adds build flags, such as --backend=native. Each program
+# also gets the flags its comment lines ask for
+# (tools/bash/native-test-flags.sh).
 #
 # Usage: tools/bash/native-host-check.sh <salam> <file.salam>...
 
@@ -22,6 +24,7 @@ limited() {
         perl -e 'alarm 120; exec @ARGV' "$@"
     fi
 }
+ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 pass=0
@@ -30,8 +33,9 @@ for f in "$@"; do
     exp="${f%.salam}.out"
     [ -f "$exp" ] || continue
     b=$(basename "$f" .salam)
+    testflags=$(sh "$ROOT/tools/bash/native-test-flags.sh" "$f")
     # shellcheck disable=SC2086
-    if ! "$SALAM" build "$f" $FLAGS --output="$work/$b.exe" --log-level=error >"$work/$b.log" 2>&1; then
+    if ! "$SALAM" build "$f" $FLAGS $testflags --output="$work/$b.exe" --log-level=error >"$work/$b.log" 2>&1; then
         echo "FAIL $b (build)"
         head -5 "$work/$b.log"
         fail=$((fail + 1))

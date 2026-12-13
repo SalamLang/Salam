@@ -1344,6 +1344,23 @@ export function Subscriptions({ picked, notify, history, userEmail }: { picked: 
   const [days, setDays] = useState("");
   const [note, setNote] = useState("");
   const [granting, setGranting] = useState(false);
+  const [plans, setPlans] = useState<AdminPlan[]>([]);
+  const [parallel, setParallel] = useState(0);
+  const [hours, setHours] = useState("");
+
+  useEffect(() => {
+    api
+      .adminPlans()
+      .then((r) => {
+        registerPlans(r.plans);
+        setPlans(r.plans);
+      })
+      .catch(() => setPlans([]));
+  }, []);
+
+  const planOptions = plans.length > 0 ? plans.map((p) => ({ value: p.id, label: planName(p.id, p.name) })) : PLAN_LABELS.map((o) => ({ value: o.id, label: o.label }));
+  const tiers = plans.find((p) => p.id === plan)?.tiers ?? [];
+  const chosen = tiers.find((x) => x.parallel === parallel)?.parallel ?? tiers[0]?.parallel;
 
   const load = useCallback(async () => {
     setError("");
@@ -1368,11 +1385,12 @@ export function Subscriptions({ picked, notify, history, userEmail }: { picked: 
     if (!who) return;
     setGranting(true);
     try {
-      await api.adminGrant({ email: who, plan, days: days.trim() ? Number(days) : undefined, note: note.trim() || undefined });
+      await api.adminGrant({ email: who, plan, parallel: chosen, days: days.trim() ? Number(days) : undefined, hours: hours.trim() ? Number(hours) : undefined, note: note.trim() || undefined });
       notify(t("اشتراک داده شد.", "Subscription granted."), true);
       setEmail("");
       setNote("");
       setDays("");
+      setHours("");
       await load();
     } catch (err) {
       notify(errText(err, t("دادن اشتراک ناموفق بود.", "Could not grant the subscription.")));
@@ -1428,7 +1446,7 @@ export function Subscriptions({ picked, notify, history, userEmail }: { picked: 
       <form className="grant" onSubmit={grant}>
         <div className="grant-head">
           <h4>{t("دادن اشتراک رایگان", "Grant a free subscription")}</h4>
-          <p className="muted">{t("اشتراک فعال کاربر جایگزین می‌شود و اگر همین پلن را داشته باشد، به مدت باقی‌مانده‌اش اضافه می‌شود.", "Replaces the user's active subscription. If they already have this plan, the days are added to what is left.")}</p>
+          <p className="muted">{t("اشتراک فعال کاربر جایگزین می‌شود و اگر همین پلن را داشته باشد، به مدت باقی‌مانده‌اش اضافه می‌شود. اگر ساعت بدهید، از همین الان شروع می‌شود و دقیقاً پس از همان مدت تمام می‌شود.", "Replaces the user's active subscription. If they already have this plan, the days are added to what is left. With hours, it starts now and ends exactly after that time.")}</p>
         </div>
         <div className="grant-grid">
           <label className="grant-field">
@@ -1439,16 +1457,33 @@ export function Subscriptions({ picked, notify, history, userEmail }: { picked: 
             <span>{t("پلن", "Plan")}</span>
             <Select<PlanId>
               value={plan}
-              options={PLAN_LABELS.map((o) => ({ value: o.id, label: o.label }))}
+              options={planOptions}
               ariaLabel={t("پلن", "Plan")}
               onChange={setPlan}
             />
           </div>
+          {tiers.length > 0 && (
+            <div className="grant-field">
+              <span>{t("کارهای هم‌زمان", "Concurrent tasks")}</span>
+              <Select<string>
+                value={String(chosen)}
+                options={tiers.map((x) => ({ value: String(x.parallel), label: t(`${fmtNum(x.parallel)} کار هم‌زمان`, `${fmtNum(x.parallel)} at once`) }))}
+                ariaLabel={t("کارهای هم‌زمان", "Concurrent tasks")}
+                onChange={(v) => setParallel(Number(v))}
+              />
+            </div>
+          )}
           <label className="grant-field">
             <span>
               {t("تعداد روز", "Days")} <span className="opt">{t("اختیاری", "optional")}</span>
             </span>
             <input type="number" dir={autoDir(days, t("پیش‌فرض پلن", "Plan default"))} inputMode="numeric" min="1" max="3650" value={days} onChange={(e) => setDays(e.target.value)} placeholder={t("پیش‌فرض پلن", "Plan default")} />
+          </label>
+          <label className="grant-field">
+            <span>
+              {t("تعداد ساعت", "Hours")} <span className="opt">{t("اختیاری", "optional")}</span>
+            </span>
+            <input type="number" dir="ltr" inputMode="numeric" min="1" max="8760" value={hours} onChange={(e) => setHours(e.target.value)} />
           </label>
           <label className="grant-field">
             <span>
@@ -1501,9 +1536,12 @@ export function Subscriptions({ picked, notify, history, userEmail }: { picked: 
                       {r.user?.email}
                     </span>
                   </td>
-                  <td>{planName(r.plan, r.plan_name)}</td>
+                  <td>
+                    {planName(r.plan, r.plan_name)}
+                    {r.parallel > 0 && <span className="cell-sub">{t(`${fmtNum(r.parallel)} کار هم‌زمان`, `${fmtNum(r.parallel)} at once`)}</span>}
+                  </td>
                   <td>{fmtDate(r.started)}</td>
-                  <td>{r.expires === 0 ? t("بدون پایان", "No end") : fmtDate(r.expires)}</td>
+                  <td>{r.expires === 0 ? t("بدون پایان", "No end") : r.expires - r.started < 172800 ? fmtDateTime(r.expires) : fmtDate(r.expires)}</td>
                   <td>{r.source === "admin" ? t("هدیه‌ی مدیر", "Admin gift") : t("پرداخت", "Payment")}</td>
                   <td>{r.price === 0 ? "-" : toman(r.price)}</td>
                   <td>
@@ -2061,6 +2099,13 @@ export function Conversations({ picked }: { picked: Picked }) {
 }
 
 function policyBadges(k: AdminKey) {
+  if (k.forward) {
+    return (
+      <span className="badge-row">
+        <span className="badge danger">{t("ارسال مستقیم", "Forwarding")}</span>
+      </span>
+    );
+  }
   return (
     <span className="badge-row">
       {k.salam_prompt ? <span className="badge ok">{t("فقط سلام", "Salam only")}</span> : <span className="badge danger">{t("پرامپت سفارشی", "Custom prompt")}</span>}
@@ -2074,13 +2119,14 @@ function KeyPolicyEditor({ k, onSaved, onClose, notify }: { k: AdminKey; onSaved
   const [salam, setSalam] = useState(k.salam_prompt);
   const [tools, setTools] = useState(k.salam_tools);
   const [prompt, setPrompt] = useState(k.system_prompt);
+  const [forward, setForward] = useState(k.forward);
   const [saving, setSaving] = useState(false);
 
   const save = async (e: FormEvent) => {
     e.preventDefault();
     setSaving(true);
     try {
-      const r = await api.adminUpdateKey(k.id, { salam_prompt: salam, salam_tools: tools, system_prompt: prompt });
+      const r = await api.adminUpdateKey(k.id, { salam_prompt: salam, salam_tools: tools, system_prompt: prompt, forward });
       onSaved(r.key);
       notify(t("تنظیم کلید ذخیره شد.", "Key settings saved."), true);
     } catch (err) {
@@ -2099,13 +2145,21 @@ function KeyPolicyEditor({ k, onSaved, onClose, notify }: { k: AdminKey; onSaved
         <p className="muted">{t("پیش‌فرض هر کلید: دستیار فقط با سلام کار می‌کند و ابزارهای MCP سلام روشن است. این تنظیم فقط با این کلید عوض می‌شود.", "By default a key answers in Salam only, with the Salam MCP tools on. These switches only change this key.")}</p>
       </div>
       <Checkbox
+        checked={forward}
+        onChange={setForward}
+        label={t("ارسال مستقیم به مدل (بدون هیچ لایه‌ای)", "Forward straight to the model (no layers)")}
+        hint={t("روشن: پیام‌ها و پرامپت سیستمی خود برنامه همان‌طور که هست فرستاده می‌شود. نه سیاست سلام، نه بررسی تزریق پرامپت، نه ابزارهای MCP، نه پالایش پاسخ و نه افزودن هم‌نویسنده به کامیت. محدودیت مصرف و ثبت درخواست‌ها می‌ماند. مدل ممکن است نام خودش را بگوید.", "On: the messages and the application's own system prompt are sent as they are. No Salam policy, no prompt injection check, no MCP tools, no filtering of the answer and no commit co-author. Limits and request logging stay. The model may name itself.")}
+      />
+      <Checkbox
         checked={salam}
+        disabled={forward}
         onChange={setSalam}
         label={t("پرامپت سیستمی سلام", "Salam system prompt")}
         hint={t("خاموش: پرامپت و سیاست سلام برداشته می‌شود و فقط پرامپت زیر به کار می‌رود، با پروفایل ساده‌ی موتور.", "Off: the Salam prompt and policy are removed and only the prompt below is used, on the engine's plain profile.")}
       />
       <Checkbox
         checked={tools}
+        disabled={forward}
         onChange={setTools}
         label={t("ابزارهای MCP", "MCP tools")}
         hint={t("خاموش: دستیار هیچ ابزاری صدا نمی‌زند (نه salam_check و نه جست‌وجو).", "Off: the assistant calls no tools at all (no salam_check, no search).")}
@@ -2114,7 +2168,7 @@ function KeyPolicyEditor({ k, onSaved, onClose, notify }: { k: AdminKey; onSaved
         <span>
           {salam ? t("دستور اپراتور", "Operator instructions") : t("پرامپت سیستمی کامل", "Full system prompt")} <span className="opt">{t("اختیاری", "optional")}</span>
         </span>
-        <textarea dir="auto" rows={6} value={prompt} onChange={(e) => setPrompt(e.target.value)} placeholder={salam ? t("بعد از سیاست سلام اضافه می‌شود و نمی‌تواند آن را بردارد.", "Added after the Salam policy; it cannot lift it.") : t("همه‌ی پرامپت سیستمی این کلید.", "The whole system prompt for this key.")} />
+        <textarea dir="auto" rows={6} disabled={forward} value={prompt} onChange={(e) => setPrompt(e.target.value)} placeholder={salam ? t("بعد از سیاست سلام اضافه می‌شود و نمی‌تواند آن را بردارد.", "Added after the Salam policy; it cannot lift it.") : t("همه‌ی پرامپت سیستمی این کلید.", "The whole system prompt for this key.")} />
       </label>
       <div className="grant-actions key-policy-actions">
         <button type="submit" className="button primary" disabled={saving}>
@@ -2187,7 +2241,7 @@ export function KeyPolicies({ picked, notify }: { picked: Picked; notify: (msg: 
       </div>
       {!ready && (
         <p className="policy-warn" role="status">
-          {t("موتور پروفایل ساده ندارد (AI_ENGINE_AGENT_RAW)، پس کلیدهایی که پرامپت سلامشان خاموش است هنوز با پروفایل سلام پاسخ می‌گیرند.", "The engine has no plain profile (AI_ENGINE_AGENT_RAW), so keys with the Salam prompt off are still answered by the Salam profile.")}
+          {t("موتور پروفایل ساده ندارد (AI_ENGINE_AGENT_RAW)، پس کلیدهایی که پرامپت سلامشان خاموش است هنوز با پروفایل سلام پاسخ می‌گیرند و کلیدهای ارسال مستقیم پاسخی نمی‌گیرند.", "The engine has no plain profile (AI_ENGINE_AGENT_RAW), so keys with the Salam prompt off are still answered by the Salam profile and forwarding keys get no answer.")}
         </p>
       )}
       {error && (

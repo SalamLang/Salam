@@ -1,0 +1,337 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package lsp
+
+import str
+import io
+import os
+import os.process
+import os.temp
+import encoding.json
+import encoding.value
+
+include co "../sal_core.salam"
+include i18 "../i18n.salam"
+
+const RF_TIMEOUT_MS := 30000
+
+mut g_disabled_support := false
+mut g_resolve_edit := false
+mut g_rf_req := ""
+mut g_rf_out := ""
+
+func rf_worker(d: Doc, extra: str): value.Value:
+    if str.Len(g_rf_req) == 0:
+        g_rf_req = temp.File()
+        g_rf_out = temp.File()
+    end
+    base := analysis_request(d, true, g_rf_out)
+    defer drop_text(base)
+    req := str.Substr(base, 0, str.Len(base) - 1) + extra + "}"
+    defer drop_text(req)
+    if io.WriteFile(g_rf_req, req) < 0 or io.WriteFile(g_rf_out, "") < 0:
+        ret value.ValueNull()
+    end
+    mut args := Vector {} as Vector<str>
+    args.Push("lsp")
+    args.Push("--analyze")
+    args.Push(g_rf_req)
+    _run := process.RunTimeout(g_exe, args, "", RF_TIMEOUT_MS)
+    args.Free()
+    text := io.ReadFile(g_rf_out)
+    defer drop_text(text)
+    if str.Len(text) == 0:
+        ret value.ValueNull()
+    end
+    ret try json.Decode(text) catch value.ValueNull()
+end
+
+func rf_cleanup():
+    if str.Len(g_rf_req) > 0:
+        _a := os.Remove(g_rf_req)
+        _b := os.Remove(g_rf_out)
+    end
+end
+
+func rf_count(snap: value.Value, codes &: HashMap<str, int>, errors &: int):
+    diags := obj(snap, "diags")
+    if not value.IsArray(diags):
+        ret
+    end
+    repeat value.ArrayLen(diags) in i:
+        dv := value.ArrayGet(diags, i)
+        if vint(dv, "severity", 1) == 1:
+            errors++
+        end
+        code := vstr(dv, "code") + ":" + str.FromInt(vint(dv, "severity", 1) as i64)
+        codes.Put(code, (codes.Has(code) ? codes.Get(code) : 0) + 1)
+    end
+end
+
+func rf_no_new_diags(old: value.Value, fresh: value.Value): bool:
+    if value.IsNull(fresh) or not value.IsArray(obj(fresh, "diags")):
+        ret false
+    end
+    mut before := HashMap {} as HashMap<str, int>
+    defer before.Free()
+    mut after := HashMap {} as HashMap<str, int>
+    defer after.Free()
+    mut old_errors := 0
+    mut new_errors := 0
+    rf_count(old, before, old_errors)
+    rf_count(fresh, after, new_errors)
+    if new_errors > 0:
+        ret false
+    end
+    diags := obj(fresh, "diags")
+    repeat value.ArrayLen(diags) in i:
+        dv := value.ArrayGet(diags, i)
+        code := vstr(dv, "code") + ":" + str.FromInt(vint(dv, "severity", 1) as i64)
+        if not before.Has(code) or after.Get(code) > before.Get(code):
+            ret false
+        end
+    end
+    ret true
+end
+
+func rf_has_errors(snap: value.Value): bool:
+    mut codes := HashMap {} as HashMap<str, int>
+    defer codes.Free()
+    mut errors := 0
+    rf_count(snap, codes, errors)
+    ret errors > 0
+end
+
+func rf_apply(text: str, edits: value.Value): str:
+    mut out := text.Copy()
+    mut limit := str.Len(text)
+    mut done := HashMap {} as HashMap<int, bool>
+    defer done.Free()
+    repeat value.ArrayLen(edits):
+        mut best := -1
+        mut best_s := -1
+        repeat value.ArrayLen(edits) in i:
+            s := vint(value.ArrayGet(edits, i), "s", 0)
+            if not done.Has(i) and s > best_s:
+                best = i
+                best_s = s
+            end
+        end
+        ev := value.ArrayGet(edits, best)
+        done.Put(best, true)
+        e := vint(ev, "e", 0)
+        if best_s < 0 or e > limit or e < best_s:
+            ret text.Copy()
+        end
+        out = str.Substr(out, 0, best_s) + vstr(ev, "t") + str.Substr(out, e, str.Len(out) - e)
+        limit = best_s
+    end
+    ret out
+end
+
+func rf_lsp_edits(li: LineIndex, edits: value.Value): str:
+    mut parts := Vector {} as Vector<str>
+    defer parts.Free()
+    repeat value.ArrayLen(edits) in i:
+        ev := value.ArrayGet(edits, i)
+        a := li_pos(li, vint(ev, "s", 0))
+        b := li_pos(li, vint(ev, "e", 0))
+        parts.Push(
+            "{\"range\":" + range_json(a.line, a.ch, b.line, b.ch) + ",\"newText\":" + jq(
+                vstr(ev, "t")
+            ) + "}"
+        )
+    end
+    ret str.Join(parts, ",")
+end
+
+func rf_disabled(title: str, kind: str, reason: str): str:
+    ret "{\"title\":" + jq(title) + ",\"kind\":" + jq(kind) + ",\"disabled\":{\"reason\":" + jq(
+        reason
+    ) + "}}"
+end
+
+func rf_offer_action(d: Doc, offer: value.Value, base: value.Value, li: LineIndex, explicit: bool, acts &: Vector<str>):
+    kind := vstr(offer, "kind")
+    title := vstr(offer, "title")
+    mut reason := vstr(offer, "reason")
+    variants := obj(offer, "variants")
+    if str.Len(reason) == 0 and rf_has_errors(base):
+        i18.SetMsgLang(g_messages)
+        reason = i18.Tr("fix the errors in this file first")
+    end
+    if str.Len(reason) == 0 and value.IsArray(variants):
+        repeat value.ArrayLen(variants) in i:
+            vv := value.ArrayGet(variants, i)
+            edits := obj(vv, "edits")
+            if not value.IsArray(edits):
+                continue
+            end
+            mut changed := d
+            changed.text = rf_apply(d.text, edits)
+            fresh := rf_worker(changed, "")
+            kept := rf_no_new_diags(base, fresh) and rf_type_kept(changed.text, fresh, vv)
+            drop_json(fresh)
+            drop_text(changed.text)
+            if kept:
+                acts.Push(
+                    "{\"title\":" + jq(title) + ",\"kind\":" + jq(kind) + ",\"edit\":{\"changes\":{" +
+                        jq(d.uri) + ":[" + rf_lsp_edits(li, edits) + "]}}}"
+                )
+                ret
+            end
+        end
+        i18.SetMsgLang(g_messages)
+        reason = i18.Tr("the result would not compile")
+    end
+    if g_disabled_support and explicit:
+        acts.Push(rf_disabled(title, kind, reason))
+    end
+end
+
+func rf_type_kept(text: str, fresh: value.Value, variant: value.Value): bool:
+    spot := vint(variant, "at", -1)
+    if spot < 0:
+        ret true
+    end
+    mut li := line_index(text)
+    p := li_pos(li, spot)
+    li_free(li)
+    decls := obj(fresh, "decls")
+    if not value.IsArray(decls):
+        ret false
+    end
+    repeat value.ArrayLen(decls) in i:
+        dv := value.ArrayGet(decls, i)
+        if not value.ObjectHas(dv, "loc"):
+            continue
+        end
+        loc := obj(dv, "loc")
+        if arr_int(loc, 0) == p.line and arr_int(loc, 1) == p.ch:
+            key := vstr(dv, "tk")
+            ret str.Equals(str.Len(key) > 0 ? key : vstr(dv, "ty"), vstr(variant, "ty"))
+        end
+    end
+    ret false
+end
+
+func note_refactor_support(caps: value.Value):
+    g_disabled_support = vbool(caps, "disabledSupport")
+    g_resolve_edit = false
+    wanted := obj(obj(caps, "resolveSupport"), "properties")
+    if value.IsArray(wanted):
+        repeat value.ArrayLen(wanted) in i:
+            if str.Equals(value.AsString(value.ArrayGet(wanted, i)), "edit"):
+                g_resolve_edit = true
+            end
+        end
+    end
+end
+
+func rf_wanted(only: value.Value): bool:
+    ret wants_kind(only, "refactor.extract.function") or
+        wants_kind(only, "refactor.extract.variable")
+end
+
+func rf_offset(li: LineIndex, at_: value.Value): int:
+    ret li_offset(li, vint(at_, "line", 0), vint(at_, "character", 0))
+end
+
+func rf_compute(d: Doc, only: value.Value, range: value.Value, explicit: bool, acts &: Vector<str>):
+    mut li := line_index(d.text)
+    s := rf_offset(li, obj(range, "start"))
+    e := rf_offset(li, obj(range, "end"))
+    base := rf_worker(
+        d, ",\"refactor\":true,\"sel_start\":" + str.FromInt(s as i64) + ",\"sel_end\":" +
+            str.FromInt(e as i64)
+    )
+    offers := obj(base, "refactor")
+    if value.IsArray(offers):
+        repeat value.ArrayLen(offers) in i:
+            offer := value.ArrayGet(offers, i)
+            if wants_kind(only, vstr(offer, "kind")):
+                rf_offer_action(d, offer, base, li, explicit, acts)
+            end
+        end
+    end
+    li_free(li)
+    drop_json(base)
+    rf_cleanup()
+end
+
+func refactor_actions(d: Doc, params: value.Value, acts &: Vector<str>):
+    context := obj(params, "context")
+    only := obj(context, "only")
+    if not rf_wanted(only):
+        ret
+    end
+    range := obj(params, "range")
+    mut li := line_index(d.text)
+    s := rf_offset(li, obj(range, "start"))
+    e := rf_offset(li, obj(range, "end"))
+    li_free(li)
+    if e <= s:
+        ret
+    end
+    kind := rf_applies(d.path, d.text, s, e)
+    if str.Len(kind) == 0 or not wants_kind(only, kind):
+        ret
+    end
+    explicit := value.IsArray(only) and value.ArrayLen(only) > 0
+    if not explicit and g_resolve_edit:
+        i18.SetMsgLang(g_messages)
+        acts.Push(
+            "{\"title\":" + jq(
+                i18.Tr(
+                    str.Equals(kind, "refactor.extract.function") ? "Extract function"
+                        : "Extract variable"
+                )
+            ) + ",\"kind\":" + jq(kind) + ",\"data\":{\"uri\":" + jq(d.uri) +
+                ",\"version\":" + str.FromInt(d.version as i64) + ",\"range\":" +
+                json.EncodeDefault(range) + "}}"
+        )
+        ret
+    end
+    if not explicit and vint(context, "triggerKind", 1) == 2:
+        ret
+    end
+    rf_compute(d, only, range, explicit, acts)
+end
+
+func on_code_action_resolve(id: str, params: value.Value):
+    data := obj(params, "data")
+    i := doc_index(vstr(data, "uri"))
+    if i < 0 or g_docs.Get(i).version != vint(data, "version", -1):
+        i18.SetMsgLang(g_messages)
+        send_error(id, -32801, i18.Tr("the file changed; ask for the action again"))
+        ret
+    end
+    asked := try json.Decode("[" + jq(vstr(params, "kind")) + "]") catch value.ValueNull()
+    mut acts := Vector {} as Vector<str>
+    defer acts.Free()
+    was := g_disabled_support
+    g_disabled_support = true
+    rf_compute(g_docs.Get(i), asked, obj(data, "range"), true, acts)
+    g_disabled_support = was
+    if acts.Len() == 0:
+        send_error(id, -32803, vstr(params, "title"))
+        ret
+    end
+    made := try json.Decode(acts.Get(0)) catch value.ValueNull()
+    if value.ObjectHas(made, "disabled"):
+        send_error(id, -32803, vstr(obj(made, "disabled"), "reason"))
+        ret
+    end
+    send_result(id, acts.Get(0))
+end

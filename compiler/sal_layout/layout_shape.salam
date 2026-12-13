@@ -1,0 +1,321 @@
+package layout
+
+import str
+
+include pth "../sal_path.salam"
+include co "../sal_core.salam"
+include lg "../logger.salam"
+include i18 "../i18n.salam"
+include at "../ast.salam"
+
+const LO_SHAPE_REPEAT := 6
+
+const LO_SHAPE_ROUTE := 15
+
+mut g_lo_lint_elements := 40
+
+mut g_lo_lint_depth := 6
+
+mut g_lo_lint_handler := 8
+
+mut g_lo_lint_props := 8
+
+struct LoShape:
+    pub file: str = ""
+    pub elements: int = 0
+    pub comps: int = 0
+    pub deep_line: int = 0
+    pub deep_col: int = 0
+    pub sig_file: Vector<str> = Vector {}
+    pub sig_text: Vector<str> = Vector {}
+    pub sig_line: Vector<int> = Vector {}
+    pub sig_col: Vector<int> = Vector {}
+    pub sig_from: Vector<int> = Vector {}
+    pub sig_to: Vector<int> = Vector {}
+end
+
+func lo_shape_mine(file: str): bool:
+    if file.Len() == 0:
+        ret false
+    end
+    dir := pth.PathDir(g_lo_root_file)
+    if dir.Len() == 0 or str.Equals(dir, "."):
+        ret not str.StartsWith(file, "/") and not (file.Len() > 1 and str.Substr(file, 1, 1) == ":")
+    end
+    ret str.StartsWith(file, dir)
+end
+
+func lo_shape_is_comp(ex &: LoExpand, name: str): bool:
+    each c in ex.comp_name:
+        if str.Equals(c, name):
+            ret true
+        end
+    end
+    ret false
+end
+
+func lo_shape_warn(ex &: LoExpand, file: str, line: int, col: int, help: str, msg: str):
+    lo_proj_note(ex.log, lg.LOG_WARN, file, line, col, help, msg)
+end
+
+func lo_shape_stmts(a &: at.Ast, nid: int): int:
+    if nid == 0:
+        ret 0
+    end
+    n := at.Get(a, nid)
+    mut count := 0
+    if n.kind == at.AST_BLOCK:
+        count = n.list.Len()
+    end
+    count += lo_shape_stmts(a, n.a) + lo_shape_stmts(a, n.b) + lo_shape_stmts(a, n.c) +
+        lo_shape_stmts(a, n.d)
+    each k in n.list:
+        count += lo_shape_stmts(a, k)
+    end
+    ret count
+end
+
+func lo_shape_handler(ex &: LoExpand, a &: at.Ast, sh &: LoShape, nid: int):
+    n := at.Get(a, nid)
+    mut count := lo_shape_stmts(a, n.a)
+    if count == 0:
+        count = 1
+    end
+    if count <= g_lo_lint_handler:
+        ret
+    end
+    lo_shape_warn(
+        ex,
+        sh.file,
+        n.begin_line as int,
+        n.begin_col as int,
+        i18.Tr("move the handler body into a named func, or a store func when it changes shared state"),
+        co.Format2(
+            i18.Tr("W324: this handler has %d statements, more than %d"),
+            co.ArgInt(count as i64),
+            co.ArgInt(g_lo_lint_handler as i64)
+        )
+    )
+end
+
+func lo_shape_walk(ex &: LoExpand, a &: at.Ast, nid: int, depth: int, sh &: LoShape):
+    if nid == 0:
+        ret
+    end
+    n := at.Get(a, nid)
+    mut d := depth
+    if n.kind == at.AST_LAMBDA:
+        lo_shape_handler(ex, a, sh, nid)
+        ret
+    end
+    if n.kind == at.AST_LAYOUT_ELEMENT:
+        sh.elements++
+        d = depth + 1
+        if d > g_lo_lint_depth and sh.deep_line == 0:
+            sh.deep_line = n.begin_line as int
+            sh.deep_col = n.begin_col as int
+        end
+        if lo_shape_is_comp(ex, n.name):
+            sh.comps++
+        end
+    end
+    lo_shape_walk(ex, a, n.a, d, sh)
+    lo_shape_walk(ex, a, n.b, d, sh)
+    lo_shape_walk(ex, a, n.c, d, sh)
+    lo_shape_walk(ex, a, n.d, d, sh)
+    each k in n.list:
+        lo_shape_walk(ex, a, k, d, sh)
+    end
+end
+
+func lo_shape_sig(a &: at.Ast, nid: int, size &: int, sh &: LoShape): str:
+    if nid == 0:
+        ret "-"
+    end
+    n := at.Get(a, nid)
+    mut inner := 0
+    mut s := co.I64Toa(n.kind as i64) + ":" + n.name + ":" + n.value_str + ":" + co.U64Toa(n.value_int) + "("
+    s += lo_shape_sig(a, n.a, inner, sh) + "," + lo_shape_sig(a, n.b, inner, sh) + ","
+    s += lo_shape_sig(a, n.c, inner, sh) + "," + lo_shape_sig(a, n.d, inner, sh)
+    each k in n.list:
+        s += "," + lo_shape_sig(a, k, inner, sh)
+    end
+    s += ")"
+    if n.kind == at.AST_LAYOUT_ELEMENT:
+        inner++
+        if inner >= LO_SHAPE_REPEAT:
+            sh.sig_file.Push(sh.file)
+            sh.sig_text.Push(s)
+            sh.sig_line.Push(n.begin_line as int)
+            sh.sig_col.Push(n.begin_col as int)
+            sh.sig_from.Push(n.begin_index as int)
+            sh.sig_to.Push(n.end_index as int)
+        end
+    end
+    size += inner
+    ret s
+end
+
+func lo_shape_before(sh &: LoShape, i: int, j: int): bool:
+    fi := sh.sig_file.Get(i)
+    fj := sh.sig_file.Get(j)
+    if not str.Equals(fi, fj):
+        ret str.Compare(fi, fj) < 0
+    end
+    if sh.sig_from.Get(i) != sh.sig_from.Get(j):
+        ret sh.sig_from.Get(i) < sh.sig_from.Get(j)
+    end
+    ret sh.sig_to.Get(i) > sh.sig_to.Get(j)
+end
+
+func lo_shape_repeats(ex &: LoExpand, sh &: LoShape):
+    mut order := Vector {} as Vector<int>
+    defer order.Free()
+    repeat sh.sig_text.Len() in i:
+        mut at_pos := order.Len()
+        until at_pos > 0 and lo_shape_before(sh, i, order.Get(at_pos - 1)):
+            at_pos--
+        end
+        order.Insert(at_pos, i)
+    end
+    mut seen := HashMap {} as HashMap<str, int>
+    defer seen.Free()
+    mut done := Vector {} as Vector<int>
+    defer done.Free()
+    each i in order:
+        file := sh.sig_file.Get(i)
+        mut inside := false
+        each r in done:
+            if str.Equals(sh.sig_file.Get(r), file) and sh.sig_from.Get(i) >= sh.sig_from.Get(r) and
+                sh.sig_to.Get(i) <= sh.sig_to.Get(r):
+                inside = true
+                break
+            end
+        end
+        if inside:
+            continue
+        end
+        key := file + "\n" + sh.sig_text.Get(i)
+        if not seen.Has(key):
+            seen.Put(key, sh.sig_line.Get(i))
+            continue
+        end
+        done.Push(i)
+        lo_shape_warn(
+            ex,
+            file,
+            sh.sig_line.Get(i),
+            sh.sig_col.Get(i),
+            i18.Tr("make it a component in components/ and pass what differs as props"),
+            co.Format1(
+                i18.Tr("W323: these elements repeat the ones at line %d"), co.ArgInt(seen.Get(key) as i64)
+            )
+        )
+    end
+end
+
+func lo_shape_body(ex &: LoExpand, a &: at.Ast, name: str, file: str, node: int, body: int, route: bool, sh &: LoShape):
+    n := at.Get(a, node)
+    sh.file = file
+    sh.elements = 0
+    sh.comps = 0
+    sh.deep_line = 0
+    sh.deep_col = 0
+    lo_shape_walk(ex, a, body, 0, sh)
+    line := n.begin_line as int
+    col := n.begin_col as int
+    if sh.elements > g_lo_lint_elements:
+        lo_shape_warn(
+            ex,
+            file,
+            line,
+            col,
+            i18.Tr("split it: give each part with its own job a component in components/"),
+            co.Format3(
+                i18.Tr("W321: '%s' has %d elements, more than %d"),
+                co.ArgStr(name),
+                co.ArgInt(sh.elements as i64),
+                co.ArgInt(g_lo_lint_elements as i64)
+            )
+        )
+    end
+    if sh.deep_line > 0:
+        lo_shape_warn(
+            ex,
+            file,
+            sh.deep_line,
+            sh.deep_col,
+            i18.Tr("move the inner part into a component"),
+            co.Format2(
+                i18.Tr("W322: '%s' nests elements deeper than %d"),
+                co.ArgStr(name),
+                co.ArgInt(g_lo_lint_depth as i64)
+            )
+        )
+    end
+    if route and sh.comps == 0 and sh.elements > LO_SHAPE_ROUTE:
+        lo_shape_warn(
+            ex,
+            file,
+            line,
+            col,
+            i18.Tr("a route puts components together; move its parts into components/"),
+            co.Format2(
+                i18.Tr("W326: route '%s' has %d elements and uses no component"),
+                co.ArgStr(name),
+                co.ArgInt(sh.elements as i64)
+            )
+        )
+    end
+    mut size := 0
+    _s := lo_shape_sig(a, body, size, sh)
+end
+
+func lo_shape_check(ex &: LoExpand, a &: at.Ast, lb: int):
+    mut sh := LoShape {}
+    repeat ex.comp_def.Len() in i:
+        file := ex.comp_file.Get(i)
+        if not lo_shape_mine(file):
+            continue
+        end
+        did := ex.comp_def.Get(i)
+        d := at.Get(a, did)
+        if str.StartsWith(d.name, "__"):
+            continue
+        end
+        mut props := 0
+        repeat at.ChildCount(a, did) in j:
+            if at.KindOf(a, at.Child(a, did, j)) == at.AST_PARAM:
+                props++
+            end
+        end
+        if props > g_lo_lint_props:
+            lo_shape_warn(
+                ex,
+                file,
+                d.begin_line as int,
+                d.begin_col as int,
+                i18.Tr("group related props into one struct prop"),
+                co.Format3(
+                    i18.Tr("W325: component '%s' has %d props, more than %d"),
+                    co.ArgStr(d.name),
+                    co.ArgInt(props as i64),
+                    co.ArgInt(g_lo_lint_props as i64)
+                )
+            )
+        end
+        route := str.Contains(file, "/pages/") or str.StartsWith(file, "pages/")
+        lo_shape_body(ex, a, d.name, file, did, d.a, route, sh)
+    end
+    if lb != 0 and lo_shape_mine(g_lo_root_file):
+        lo_shape_body(ex, a, "page", g_lo_root_file, lb, lb, false, sh)
+    end
+    lo_shape_repeats(ex, sh)
+end
+
+pub func SetProjectLint(elements: int, depth: int, handler: int, props: int):
+    g_lo_lint_elements = elements > 0 ? elements : 40
+    g_lo_lint_depth = depth > 0 ? depth : 6
+    g_lo_lint_handler = handler > 0 ? handler : 8
+    g_lo_lint_props = props > 0 ? props : 8
+end

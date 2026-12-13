@@ -109,17 +109,22 @@ pub func Run(ip &: Interp, a &: at.Ast, sem &: sm.Sema, program: int): int:
     g_run_main = main_fn
     stacks := [INTERP_BIG_STACK, INTERP_SMALL_STACK]
     mut ran := false
+    g_run_mask = host_signals_hold()
     repeat 2 in si:
         if ran:
             break
         end
         g_vm.max_depth = stacks[si] / INTERP_STACK_PER_FRAME
+        g_run_stack = stacks[si]
         t := thread.SpawnStack(run_on_big_stack, null, stacks[si] as u64)
         if thread.Valid(t):
             thread.Join(t)
             ran = true
         end
     end
+    host_signals_drop(g_run_mask)
+    g_run_mask = null
+    g_vm.stack_floor = 0 as i64
     mut rc := g_run_rc
     if not ran:
         g_vm.max_depth = INTERP_MAX_DEPTH
@@ -143,8 +148,12 @@ pub func Free(ip &: Interp):
     ip.tb_call.Free()
     ip.tb_file.Free()
     ip.exit_fns.Free()
+    ip.extern_io.Free()
     ip.prog_args.Free()
     ip.match_subj.Free()
+    ip.held_val.Free()
+    ip.held_node.Free()
+    ip.held_env.Free()
     str.BufFree(ip.obuf)
     repeat ip.envs.Len() in i0:
         e := ip.envs.Get(i0)
@@ -176,6 +185,17 @@ pub func Free(ip &: Interp):
         s.fvals.Free()
     end
     ip.sts.Free()
+    repeat ip.vlays.Len() in i5:
+        lay := ip.vlays.Get(i5)
+        lay.names.Free()
+        lay.types.Free()
+        lay.kinds.Free()
+        lay.subs.Free()
+        lay.offs.Free()
+    end
+    ip.vlays.Free()
+    ip.vlay_of.Free()
+    ip.this_base.Free()
     ip.closures.Free()
     ip.variants.Free()
     ip.mods.Free()
@@ -374,18 +394,15 @@ pub func StructFindField(ip &: Interp, sid: int, name: str): int:
 end
 
 pub func StructFieldCount(ip &: Interp, sid: int): int:
-    s := ip.sts.Get(sid)
-    ret s.fnames.Len()
+    ret st_count(ip, sid)
 end
 
 pub func StructFieldName(ip &: Interp, sid: int, i: int): str:
-    s := ip.sts.Get(sid)
-    ret s.fnames.Get(i)
+    ret st_name(ip, sid, i)
 end
 
 pub func StructFieldValue(ip &: Interp, sid: int, i: int): Value:
-    s := ip.sts.Get(sid)
-    ret s.fvals.Get(i)
+    ret st_val(ip, sid, i)
 end
 
 pub func MkClosure(ip &: Interp, fnnode: int, env: int): Value:
@@ -445,7 +462,7 @@ end
 pub func TryStructOp(
     ip &: Interp, a &: at.Ast, op: int, va: Value, vb: Value, has_b: bool, found &: bool
 ): Value:
-    ret try_struct_op(ip, a, op, va, vb, has_b, found)
+    ret try_struct_op(ip, a, op, va, vb, has_b, 0, found)
 end
 
 pub func IntrinsicLookup(name: str): int:

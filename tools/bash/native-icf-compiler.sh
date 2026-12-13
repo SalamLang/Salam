@@ -41,7 +41,7 @@ EXE=$DIR/salam
 chmod +x "$EXE"
 std="$(pwd)/std"
 if command -v cygpath >/dev/null 2>&1; then std="$(cygpath -m "$std")"; fi
-SALAM_STD="$std" "$EXE" llvm compiler/main.salam --target=x86_64-linux-gnu -o "$DIR/out.ll" --log-level=error
+SALAM_STD="$std" "$EXE" llvm compiler/main.salam --target=x86_64-linux-gnu '-dSALAM_GIT_DIRTY=""' -o "$DIR/out.ll" --log-level=error
 grep -v ' UTC\\00"$' "$REF" >"$DIR/ref.trim"
 grep -v ' UTC\\00"$' "$DIR/out.ll" | tr -d '\r' >"$DIR/out.trim"
 if ! cmp -s "$DIR/ref.trim" "$DIR/out.trim"; then

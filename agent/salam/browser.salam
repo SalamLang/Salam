@@ -347,7 +347,7 @@ func normalize_url(raw_in: str, resolve: func (str) str, error &: str): str:
         ret file_url(local)
     end
     slash := str.IndexOf(lower, "/")
-    mut host := slash >= 0 ? str.Substr(lower, 0, slash) : lower
+    mut host := slash >= 0 ? str.Substr(lower, 0, slash) : lower.Copy()
     port := str.IndexOf(host, ":")
     if port >= 0:
         host = str.Substr(host, 0, port)
@@ -366,6 +366,7 @@ func parse_key(spec: str, error &: str): Key:
     mut name := str.Trim(parts[parts.Len() - 1])
     mut count := parts.Len() - 1
     if name.Len() == 0 and parts.Len() >= 2:
+        mem.Free(name as void*)
         name = "+"
         count = parts.Len() - 2
     end
@@ -448,7 +449,8 @@ func parse_key(spec: str, error &: str): Key:
             k.code = "Digit" + name
             k.key_code = c
         end
-        k.key = (modifiers & 8) != 0 ? up : name
+        k.key = (modifiers & 8) != 0 ? up.Copy() : name.Copy()
+        mem.Free(up as void*)
         k.text = k.key
     end
     if (modifiers & 7) != 0:
@@ -642,6 +644,7 @@ end
 
 func on_event(s: Session*, method: str, p: str):
     id := json.Get(p, "requestId")
+    defer mem.Free(id as void*)
     if method == "Runtime.consoleAPICalled":
         items := json.Items(json.Get(p, "args"))
         defer items.Free()
@@ -678,18 +681,18 @@ func on_event(s: Session*, method: str, p: str):
         end
         req := json.Get(p, "request")
         kind := json.Get(p, "type")
-        s[0].requests.Put(id, Req {
+        s[0].requests.Put(id.Copy(), Req {
             method = json.Get(req, "method"),
             url = json.Get(req, "url"),
             kind = str.Lower(kind),
             start = at
         })
-        s[0].inflight.Put(id, true)
+        s[0].inflight.Put(id.Copy(), true)
         s[0].activity = sync.NowMs()
         if kind == "Document" and json.Get(p, "frameId") == s[0].main_frame and json.Get(
             p, "loaderId"
         ) == id:
-            s[0].main_request = id
+            s[0].main_request = id.Copy()
             s[0].status = -1
             s[0].doc_error = ""
         end
@@ -704,7 +707,7 @@ func on_event(s: Session*, method: str, p: str):
         if req.url.Len() == 0:
             req.url = json.Get(response, "url")
         end
-        s[0].requests.Put(id, req)
+        s[0].requests.Put(id.Copy(), req)
         if status >= 400:
             page_push(
                 s, "failed", str.FromInt(status) + " " + req.method + " " + clip(req.url, 300)
@@ -722,9 +725,10 @@ func on_event(s: Session*, method: str, p: str):
         _a := s[0].inflight.Remove(id)
         s[0].activity = sync.NowMs()
         raw_error := json.Get(p, "errorText")
-        error := raw_error.Len() > 0 ? raw_error : "failed"
+        error := raw_error.Len() > 0 ? raw_error.Copy() : str.Clone("failed")
+        mem.Free(raw_error as void*)
         if id == s[0].main_request:
-            s[0].doc_error = error
+            s[0].doc_error = error.Copy()
         end
         req := s[0].requests.Has(id) ? s[0].requests.Get(id) : Req {}
         _b := s[0].requests.Remove(id)
@@ -732,6 +736,7 @@ func on_event(s: Session*, method: str, p: str):
             page_push(s, "failed", req.method + " " + clip(req.url, 300) + " " + error)
         end
         net_record(s, req, true, to_f64(json.Get(p, "timestamp")), error)
+        mem.Free(error as void*)
     else method == "Page.frameStartedLoading":
         if json.Get(p, "frameId") == s[0].main_frame:
             s[0].loaded = false
@@ -810,6 +815,7 @@ func pump_once(s: Session*, wait_ms: int):
             s[0].answer_error = "unknown error"
         end
         s[0].answer = json.Get(text, "result")
+        mem.Free(error as void*)
         ret
     end
     if json.Get(text, "sessionId") == s[0].page and s[0].page.Len() > 0:
@@ -1141,7 +1147,8 @@ func session_launch(key: str, cancelled: func () bool, error &: str): Session*:
         if slash >= 0:
             rest := str.Substr(product, slash + 1, str.Len(product) - slash - 1)
             dot := str.IndexOf(rest, ".")
-            s[0].version = dot > 0 ? str.Substr(rest, 0, dot) : rest
+            s[0].version = dot > 0 ? str.Substr(rest, 0, dot) : rest.Copy()
+            mem.Free(rest as void*)
         end
     end
     if error.Len() == 0:
@@ -1315,7 +1322,8 @@ func capture(s: Session*, full: bool, selector: str, error &: str): Shot:
             ret Shot {}
         end
         css := json.Get(m, "cssContentSize")
-        box := is_null(css) ? json.Get(m, "contentSize") : css
+        box := is_null(css) ? json.Get(m, "contentSize") : css.Copy()
+        mem.Free(css as void*)
         raw_height := json.Get(box, "height")
         h = raw_height.Len() > 0 ? to_f64(raw_height) : h
         h = h < 1.0 ? 1.0 : (h > MAX_PAGE_HEIGHT ? MAX_PAGE_HEIGHT : h)
@@ -1348,6 +1356,7 @@ func capture(s: Session*, full: bool, selector: str, error &: str): Shot:
         data := json.Get(r, "data")
         if data.Len() == 0:
             error = "The browser returned an empty screenshot."
+            mem.Free(data as void*)
             ret Shot {}
         end
         if str.Len(data) <= MAX_IMAGE:
@@ -1355,9 +1364,16 @@ func capture(s: Session*, full: bool, selector: str, error &: str): Shot:
                 data = data, width = ((w * scale) + 0.5) as int, height = ((h * scale) + 0.5) as int
             }
         end
+        mem.Free(data as void*)
     end
     error = "The screenshot is too large to send even at low quality; try a smaller viewport or a selector."
     ret Shot {}
+end
+
+func grow_text(old: str, extra: str): str:
+    next := old + extra
+    mem.Free(old as void*)
+    ret next
 end
 
 func finish(s: Session*, body: str, shot: Shot): Outcome:
@@ -1375,17 +1391,18 @@ func finish(s: Session*, body: str, shot: Shot): Outcome:
     end
     mut text := state_line(url, s[0].status, s[0].doc_error, title, not s[0].loaded)
     if body.Len() > 0:
-        text = text + "\n" + body
+        text = grow_text(text, "\n" + body)
     end
     if shot.data.Len() > 0:
-        text = text + "\nScreenshot attached (" + str.FromInt(
-            shot.width as i64
-        ) + "x" + str.FromInt(
-            shot.height as i64
-        ) + " px, JPEG)."
+        text = grow_text(
+            text,
+            "\nScreenshot attached (" + str.FromInt(shot.width as i64) + "x" + str.FromInt(
+                shot.height as i64
+            ) + " px, JPEG)."
+        )
     end
     if s[0].unseen.Len() > 0:
-        text = text + "\n\nProblems seen:\n" + format_entries(s[0].unseen, 30, "- ")
+        text = grow_text(text, "\n\nProblems seen:\n" + format_entries(s[0].unseen, 30, "- "))
         s[0].unseen.Free()
         s[0].unseen = Vector {} as Vector<Entry>
     end

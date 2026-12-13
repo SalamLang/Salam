@@ -109,6 +109,14 @@ func val_str(s: str): Value:
     ret Value { kind = VAL_STR, s = s }
 end
 
+func val_null_str(): Value:
+    ret Value { kind = VAL_STR, pe = STR_IS_NULL }
+end
+
+func is_null_str(v: Value): bool:
+    ret v.kind == VAL_STR and v.pe == STR_IS_NULL
+end
+
 func val_module(m: int): Value:
     ret Value { kind = VAL_MODULE, id = m }
 end
@@ -308,17 +316,20 @@ func to_str(ip &: Interp, v: Value): str:
         ret ar
     end
     if v.kind == VAL_STRUCT:
+        if v.pe == PTR_STRUCT:
+            ret "<ptr>"
+        end
         stv := ip.sts.Get(v.id)
         mut sb := str.NewBuilder()
         str.BufAppend(sb, stv.type_name)
         str.BufAppend(sb, "{")
-        repeat stv.fnames.Len() in i:
+        repeat st_count(ip, v.id) in i:
             if i != 0:
                 str.BufAppend(sb, ", ")
             end
-            str.BufAppend(sb, stv.fnames.Get(i))
+            str.BufAppend(sb, st_name(ip, v.id, i))
             str.BufAppend(sb, "=")
-            str.BufAppend(sb, to_str(ip, stv.fvals.Get(i)))
+            str.BufAppend(sb, to_str(ip, st_val(ip, v.id, i)))
         end
         str.BufAppend(sb, "}")
         sr := str.BufStr(sb)
@@ -360,16 +371,16 @@ end
 func val_copy_deep(ip &: Interp, v: Value): Value:
     if v.kind == VAL_STRUCT:
         src := ip.sts.Get(v.id)
-        if src.is_box:
+        if src.is_box or v.pe == PTR_STRUCT:
             ret v
         end
         mut s := SStruct { type_name = src.type_name, def = src.def }
-        nf := src.fnames.Len()
+        nf := st_count(ip, v.id)
         s.fnames.Reserve(nf)
         s.fvals.Reserve(nf)
         repeat nf in i:
-            s.fnames.Push(src.fnames.Get(i))
-            fv := src.fvals.Get(i)
+            s.fnames.Push(st_name(ip, v.id, i))
+            fv := st_val(ip, v.id, i)
             if fv.kind == VAL_STRUCT or fv.kind == VAL_ARRAY:
                 s.fvals.Push(val_copy_deep(ip, fv))
             else:
@@ -404,9 +415,9 @@ end
 func val_unbox_copy(ip &: Interp, v: Value): Value:
     src := ip.sts.Get(v.id)
     mut c := SStruct { type_name = src.type_name, def = src.def }
-    repeat src.fnames.Len() in i:
-        c.fnames.Push(src.fnames.Get(i))
-        c.fvals.Push(val_copy_deep(ip, src.fvals.Get(i)))
+    repeat st_count(ip, v.id) in i:
+        c.fnames.Push(st_name(ip, v.id, i))
+        c.fvals.Push(val_copy_deep(ip, st_val(ip, v.id, i)))
     end
     ret Value { kind = VAL_STRUCT, id = gc_st_put(ip, c) }
 end
@@ -547,7 +558,8 @@ func arr_get(ip &: Interp, id: int, i: int): Value:
     ret an.items.Get(i)
 end
 
-func arr_set(ip &: Interp, id: int, i: int, v: Value):
+func arr_set(ip &: Interp, id: int, i: int, val: Value):
+    v := val_detach(ip, val)
     mut an := ip.arrs.Get(id)
     if an.is_view:
         mut bn := ip.arrs.Get(an.base)
@@ -567,7 +579,8 @@ func arr_set(ip &: Interp, id: int, i: int, v: Value):
     ip.arrs.Set(id, an)
 end
 
-func arr_push(ip &: Interp, id: int, v: Value):
+func arr_push(ip &: Interp, id: int, val: Value):
+    v := val_detach(ip, val)
     mut an := ip.arrs.Get(id)
     if an.is_view:
         pos := an.off + an.vlen

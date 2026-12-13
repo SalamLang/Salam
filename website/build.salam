@@ -15,6 +15,7 @@ package main
 
 import os
 import str
+import mem
 import io
 import fs
 import fs.dir
@@ -23,6 +24,9 @@ import encoding.json
 import calendar
 
 include contributors "app/lib/contributors.salam"
+include teacherpages "teachers_static.salam"
+include roster "app/lib/roster.salam"
+include rosterld "app/lib/rosterld.salam"
 
 const ROOT := "website"
 const KEYWORD_TABLE := "extensions/tree-sitter-salam/keywords.json"
@@ -1133,6 +1137,9 @@ func page_jsonld(ctx: HashMap<str, str>, p: Page, version: str): str:
     if p.slug == "blog" and ctx_or(ctx, "blog.nodes", "").Len() > 0:
         graph.Push(ctx.Get("blog.nodes"))
     end
+    if p.slug == "teachers" and ctx_or(ctx, "teachers.itemlist", "").Len() > 0:
+        graph.Push(ctx.Get("teachers.itemlist"))
+    end
     ret wrap_graph(graph)
 end
 
@@ -1470,17 +1477,21 @@ func load_lastmod(): HashMap<str, str>:
     ) != "false":
         ret out
     end
-    mut day := ""
+    mut day := str.Clone("")
     each line in os.Output(
         "git log --format=%cs --name-only -- website/content website/templates 2>/dev/null"
     ).Split("\n"):
         t := str.Trim(line)
         if t.Len() == 10 and t.Substr(4, 1) == "-" and t.Substr(7, 1) == "-":
+            mem.Free(day as void*)
             day = t
         else t.Len() > 0 and not out.Has(t):
-            out.Put(t, day)
+            out.Put(t, day.Copy())
+        else:
+            mem.Free(t as void*)
         end
     end
+    mem.Free(day as void*)
     ret out
 end
 
@@ -1625,7 +1636,7 @@ func tidy_lines(s: str): str:
         end
         gap = false
         out.Push(t)
-        last = t
+        last = t.Copy()
         if str.StartsWith(t, "```"):
             in_code = true
         end
@@ -1767,6 +1778,9 @@ func sitemap_html(
             )
         end
     end
+    each who in roster.Parse(io.ReadFile(ROOT + "/content/instructors.txt"), ctx_or(ctx, "site.lang", "")).teachers:
+        items += sitemap_item("/teachers/" + who.slug + "/", who.name)
+    end
     str.BufAppend(b, sitemap_block(ctx_or(ctx, "sitemap.pages", "Pages"), items))
     mut part := ""
     mut course := ""
@@ -1828,7 +1842,6 @@ func sitemap_html(
     ext += sitemap_item(
         ctx_or(ctx, "link.releases", ""), ctx_or(ctx, "footer.releases", "Releases")
     )
-    ext += sitemap_item(ctx_or(ctx, "link.mcp", ""), ctx_or(ctx, "sitemap.mcp", "MCP server"))
     ext += sitemap_item(
         ctx_or(ctx, "link.telegram", ""), ctx_or(ctx, "footer.telegram", "Telegram group")
     )
@@ -2026,6 +2039,7 @@ func alias_sig(sig: str, own_en: str, own_fa: str, words: HashMap<str, str>, sho
                 end
                 i = j
             end
+            mem.Free(chain as void*)
         else cp == 44:
             str.BufAppend(b, "،")
             i++
@@ -2280,7 +2294,7 @@ func std_item(
                 if show and mfa.Len() == 0:
                     println "website: " + pkg.path + ": enum member '" + key + "." + men +
                         "' has no @" + alias + " name in std (skipped)"
-                    mfa = men
+                    mfa = men.Copy()
                 end
                 mut fields := Vector {} as Vector<str>
                 each fi in c.m:
@@ -2765,7 +2779,7 @@ end
 func md_pairs(s: str, mark: str, open: str, close: str): str:
     parts := str.Split(s, mark)
     if parts.Len() < 3:
-        ret s
+        ret str.Clone(s)
     end
     mut out := parts.Get(0)
     mut k := 1
@@ -2857,6 +2871,11 @@ func md_links(s: str): str:
     ret str.BufStr(b)
 end
 
+func grow_text(old: str, next: str): str:
+    mem.Free(old as void*)
+    ret next
+end
+
 func md_inline(s: str): str:
     mut codes := Vector {} as Vector<str>
     mut b := str.NewBuilder()
@@ -2879,12 +2898,12 @@ func md_inline(s: str): str:
     end
     str.BufAppend(b, s.Substr(i, s.Len() - i))
     mut out := md_escape(str.BufStr(b))
-    out = md_links(out)
-    out = md_pairs(out, "**", "<strong>", "</strong>")
-    out = md_pairs(out, "*", "<em>", "</em>")
-    out = md_underscores(out)
+    out = grow_text(out, md_links(out))
+    out = grow_text(out, md_pairs(out, "**", "<strong>", "</strong>"))
+    out = grow_text(out, md_pairs(out, "*", "<em>", "</em>"))
+    out = grow_text(out, md_underscores(out))
     repeat codes.Len() in k:
-        out = str.Replace(out, md_mark(k), codes.Get(k))
+        out = grow_text(out, str.Replace(out, md_mark(k), codes.Get(k)))
     end
     ret out
 end
@@ -3238,7 +3257,9 @@ func md_render(
                 brace := str.LastIndex(text, "{#")
                 if brace >= 0 and str.EndsWith(text, "}"):
                     id = text.Substr(brace + 2, text.Len() - brace - 3)
-                    text = str.Trim(text.Substr(0, brace))
+                    cut_text := str.Trim(text.Substr(0, brace))
+                    mem.Free(text as void*)
+                    text = cut_text
                     if ids.Has(id):
                         report(errs, slug + ": two headings share the id '" + id + "'")
                     end
@@ -3256,6 +3277,7 @@ func md_render(
                 str.BufAppend(
                     b, "<h" + level + ` id="` + id + `">` + md_inline(text) + "</h" + level + ">\n"
                 )
+                mem.Free(text as void*)
                 i++
                 continue
             end
@@ -3332,6 +3354,7 @@ func md_render(
                 if ind <= base and lm > 0:
                     if cur.Len() > 0:
                         items.Push(str.Join(cur, "\n"))
+                        cur.Free()
                         cur = Vector {} as Vector<str>
                     end
                     width = lm
@@ -3354,6 +3377,7 @@ func md_render(
             if cur.Len() > 0:
                 items.Push(str.Join(cur, "\n"))
             end
+            cur.Free()
             tag := ordered ? "ol" : "ul"
             str.BufAppend(b, "<" + tag + ">\n")
             each it in items:
@@ -3803,6 +3827,9 @@ func alt_urls(alt_dir: str): HashMap<str, str>:
     each q in load_posts(alt_dir, no_ctx, ignored):
         out.Put(q.url, "1")
     end
+    each who in roster.Parse(io.ReadFile(ROOT + "/content/instructors.txt"), "en").teachers:
+        out.Put("/teachers/" + who.slug + "/", "1")
+    end
     ret out
 end
 
@@ -3827,7 +3854,7 @@ func search_text(html: str, limit: int): str:
     t = str.Replace(t, "\r", " ")
     t = str.Replace(t, "\n", " ")
     t = str.Replace(t, "\t", " ")
-    until str.IndexOf(t, "  ") < 0:
+    until str.IndexOf(t, "  ") >= 0:
         t = str.Replace(t, "  ", " ")
     end
     t = str.Trim(t)
@@ -3868,6 +3895,53 @@ func search_json(docs: Vector<str>): str:
     ret str.BufStr(b)
 end
 
+func load_teachers(ctx &: HashMap<str, str>, lang: str, errs &: Vector<str>): roster.Roster:
+    people := roster.Parse(io.ReadFile(ROOT + "/content/instructors.txt"), lang)
+    each problem in people.problems:
+        report(errs, problem)
+    end
+    mut links := Vector {} as Vector<str>
+    each who in people.teachers:
+        if who.photo != "" and not fs.Exists(ROOT + "/assets/img/teachers/" + who.photo):
+            report(errs, "instructors.txt: no photo at assets/img/teachers/" + who.photo)
+        end
+        links.Push(ctx_or(ctx, "site.url", "") + "/teachers/" + who.slug + "/")
+    end
+    persian := lang == "fa"
+    ctx.Put("teachers.body", teacherpages.Index(people, ctx, persian))
+    ctx.Put("teachers.home", teacherpages.Band(people, ctx, persian, "teachers.home_title", "teachers.home_lead"))
+    ctx.Put("teachers.community", teacherpages.Band(people, ctx, persian, "teachers.community_title", "teachers.community_lead"))
+    ctx.Put(
+        "teachers.itemlist",
+        links.Len() > 0 ? rosterld.Listing(ctx_or(ctx, "site.url", "") + "/teachers/", ctx_or(ctx, "nav.teachers", ""), links) : ""
+    )
+    ret people
+end
+
+func teacher_jsonld(ctx: HashMap<str, str>, who: roster.Teacher, url: str, title: str, desc: str, version: str): str:
+    u := ctx_or(ctx, "site.url", "")
+    page_url := u + url
+    lang := ctx_or(ctx, "site.lang", "")
+    mut graph := Vector {} as Vector<str>
+    site_nodes(ctx, version, graph)
+    graph.Push(rosterld.ProfilePage(page_url, title, desc, ctx_or(ctx, "site.lang_tag", lang), u))
+    picture := who.photo == "" ? "" : u + "/assets/img/teachers/" + who.photo
+    graph.Push(rosterld.Person(who, page_url, ctx_or(ctx, "teacher.role", ""), picture))
+    each course in rosterld.Courses(who, page_url, u, lang):
+        graph.Push(course)
+    end
+    mut names := Vector {} as Vector<str>
+    mut urls := Vector {} as Vector<str>
+    names.Push(ctx_or(ctx, "nav.home", ""))
+    urls.Push(u + "/")
+    names.Push(ctx_or(ctx, "nav.teachers", ""))
+    urls.Push(u + "/teachers/")
+    names.Push(who.name)
+    urls.Push(page_url)
+    graph.Push(crumb_node(page_url, names, urls))
+    ret wrap_graph(graph)
+end
+
 func build_lang(lang: str, errs &: Vector<str>): int:
     lang_dir := ROOT + "/content/" + lang
     out_dir := ROOT + "/dist/" + lang
@@ -3895,6 +3969,7 @@ func build_lang(lang: str, errs &: Vector<str>): int:
     alt := ctx_or(ctx, "site.alt", "")
     mut alt_ctx := HashMap {} as HashMap<str, str>
     mut alt_pages := HashMap {} as HashMap<str, str>
+    defer alt_pages.Free()
     if alt.Len() > 0 and
         alt != lang and dir.Exists(
             ROOT + "/content/" + alt
@@ -3916,8 +3991,9 @@ func build_lang(lang: str, errs &: Vector<str>): int:
     ctx.Put("site.base", ctx_or(ctx, "site.base", ""))
     ctx.Put("site.moved_from", ctx_or(ctx, "site.moved_from", ""))
     released := str.TrimPrefix(str.Trim(os.Env("SITE_RELEASE_VERSION")), "v")
-    raw_version := released.Len() > 0 ? released : str.Trim(io.ReadFile("VERSION"))
-    mut version := raw_version
+    raw_version := released.Len() > 0 ? released.Copy() : str.Trim(io.ReadFile("VERSION"))
+    mem.Free(released as void*)
+    mut version := raw_version.Copy()
     if ctx.Has("site.digits") and ctx.Get("site.digits") == "fa":
         version = str.ToPersianDigits(version)
     end
@@ -3933,7 +4009,7 @@ func build_lang(lang: str, errs &: Vector<str>): int:
     end
     mut android_version := str.TrimPrefix(str.Trim(os.Env("SITE_ANDROID_VERSION")), "v")
     if android_version.Len() == 0:
-        android_version = raw_version
+        android_version = raw_version.Copy()
     end
     mut android_tag := str.Trim(os.Env("SITE_ANDROID_TAG"))
     if android_tag.Len() == 0:
@@ -3975,6 +4051,7 @@ func build_lang(lang: str, errs &: Vector<str>): int:
     ctx.Put("blog.nodes", posts.Len() > 0 ? blog_nodes(ctx, posts) : "")
     ctx.Put("blog.count", digits(ctx, posts.Len()))
     ctx.Put("active.blog", "")
+    people := load_teachers(ctx, lang, errs)
 
     mut pages := Vector {} as Vector<Page>
     each name in dir.ListFiles(ROOT + "/templates/pages"):
@@ -4280,6 +4357,35 @@ func build_lang(lang: str, errs &: Vector<str>): int:
         write(out_dir + "/blog/" + q.slug + "/index.html", rebase(bhtml, url_base), errs)
         str.BufAppend(sitemap, sitemap_entry(bc, site_url + q.url, post_mod))
     end
+    data_mod := lastmod_of(lm, one_path(ROOT + "/content/instructors.txt"))
+    each who in people.teachers:
+        mut tc := copy_map(ctx)
+        url := "/teachers/" + who.slug + "/"
+        persian := lang == "fa"
+        total := roster.Count(who.session_count, ctx_or(ctx, "teachers.sessions_one", ""), ctx_or(ctx, "teachers.sessions_many", ""), persian)
+        title := str.Replace(ctx_or(ctx, "teacher.title", ""), "{{name}}", who.name)
+        desc := str.Replace(str.Replace(ctx_or(ctx, "teacher.description", ""), "{{name}}", who.name), "{{count}}", total)
+        tc.Put("page.slug", "teacher-" + who.slug)
+        tc.Put("page.url", url)
+        set_alt(tc, alt_pages, url)
+        tc.Put("page.title", escape_text(title))
+        tc.Put("page.description", escape_text(desc))
+        tc.Put("page.keywords", escape_text(who.name + ", " + ctx_or(ctx, "teacher.keywords", "")))
+        tc.Put("page.robots", ctx_or(tc, "site.robots", "index, follow"))
+        tc.Put("page.canonical", "1")
+        tc.Put("page.og_type", "profile")
+        set_cover(tc, "teachers")
+        tc.Put("page.modified", data_mod)
+        tc.Put("page.prev_url", "")
+        tc.Put("page.next_url", "")
+        tc.Put("page.jsonld", teacher_jsonld(tc, who, url, title, desc, raw_version))
+        tc.Put("page.body", teacherpages.Profile(who, tc, persian))
+        html := render(ROOT + "/templates/base.html", base, tc, errs)
+        _td := dir.MkdirAll(out_dir + "/teachers/" + who.slug)
+        write(out_dir + "/teachers/" + who.slug + "/index.html", rebase(html, url_base), errs)
+        str.BufAppend(sitemap, sitemap_entry(tc, site_url + url, data_mod))
+        search_push(search_docs, url, who.name, ctx_or(ctx, "nav.teachers", ""), "page", search_text(desc + " " + tc.Get("page.body"), 3000))
+    end
     if posts.Len() > 0:
         _ba := dir.MkdirAll(out_dir + "/blog")
         write(out_dir + "/blog/atom.xml", blog_atom(ctx, posts), errs)
@@ -4298,7 +4404,7 @@ func build_lang(lang: str, errs &: Vector<str>): int:
         errs
     )
     write(out_dir + "/search-index.json", search_json(search_docs), errs)
-    ret pages.Len() + lessons.Len() + pkgs.Len() + posts.Len()
+    ret pages.Len() + lessons.Len() + pkgs.Len() + posts.Len() + people.teachers.Len()
 end
 
 func main:

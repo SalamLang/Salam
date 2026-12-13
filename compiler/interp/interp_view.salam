@@ -1,0 +1,233 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package interp
+
+include at "../ast.salam"
+
+func view_layout(ip &: Interp, a &: at.Ast, sd: int): int:
+    until ip.vlay_of.Len() <= sd:
+        ip.vlay_of.Push(0)
+    end
+    have := ip.vlay_of.Get(sd)
+    if have != 0:
+        ret have - 1
+    end
+    mut lay := ViewLayout { name = at.At(a, sd).name, def = sd }
+    mut off := 0 as i64
+    repeat at.ChildCount(a, sd) in i:
+        f := at.Child(a, sd, i)
+        if at.KindOf(a, f) == at.AST_FIELD:
+            fts := field_type_str(a, f)
+            k := slot_kind(ip, fts)
+            off = field_offset(ip, a, fts, off)
+            mut sub := -1
+            if k == SLOT_STRUCT:
+                sub = view_layout(ip, a, find_struct(ip, fts))
+            end
+            lay.names.Push(at.At(a, f).name)
+            lay.types.Push(fts)
+            lay.kinds.Push(k)
+            lay.subs.Push(sub)
+            lay.offs.Push(off)
+            off += interp_type_size(ip, a, fts)
+        end
+    end
+    ip.vlays.Push(lay)
+    ip.vlay_of.Set(sd, ip.vlays.Len())
+    ret ip.vlays.Len() - 1
+end
+
+func view_new(ip &: Interp, li: int, addr: i64): Value:
+    lay := ip.vlays.Ref(li)
+    s := SStruct { type_name = lay.name, def = lay.def, mem = addr, lay = li }
+    ret Value { kind = VAL_STRUCT, id = gc_st_put(ip, s) }
+end
+
+func view_of(ip &: Interp, a &: at.Ast, addr: i64, ts: str): Value:
+    li := view_layout(ip, a, find_struct(ip, ts))
+    ret view_new(ip, li, addr)
+end
+
+func is_view(ip &: Interp, v: Value): bool:
+    if v.kind != VAL_STRUCT:
+        ret false
+    end
+    s := ip.sts.Ref(v.id)
+    ret s.mem != (0 as i64)
+end
+
+func val_detach(ip &: Interp, v: Value): Value:
+    if is_view(ip, v):
+        ret val_copy_deep(ip, v)
+    end
+    ret v
+end
+
+func this_value(ip &: Interp, a &: at.Ast, n: int, v: Value): Value:
+    if v.kind != VAL_STRUCT or this_is_base(ip, a, n):
+        ret v
+    end
+    if not is_view(ip, v):
+        mut shared := v
+        shared.pe = PTR_STRUCT
+        ret shared
+    end
+    s := ip.sts.Ref(v.id)
+    ret Value { kind = VAL_PTR, pe = PTR_STRUCT, pa = s.mem, s = s.type_name }
+end
+
+func pointee_value(v: Value): Value:
+    mut r := v
+    if r.kind == VAL_STRUCT:
+        r.pe = 0
+    end
+    ret r
+end
+
+func this_is_base(ip &: Interp, a &: at.Ast, n: int): bool:
+    if ip.this_base.Len() < at.Count(a):
+        mark_this_bases(ip, a)
+    end
+    ret ip.this_base.Get(n)
+end
+
+func mark_this_bases(ip &: Interp, a &: at.Ast):
+    until ip.this_base.Len() < at.Count(a):
+        ip.this_base.Push(false)
+    end
+    repeat at.Count(a) in i:
+        if at.KindOf(a, i) == at.AST_MEMBER:
+            base := at.At(a, i).a
+            if base != 0 and at.KindOf(a, base) == at.AST_THIS:
+                ip.this_base.Set(base, true)
+            end
+        end
+    end
+end
+
+func is_scalar_slot(k: int): bool:
+    ret k != SLOT_STRUCT and k != SLOT_BOX
+end
+
+func ref_value(addr: i64, ts: str, k: int): Value:
+    ret Value { kind = VAL_REF, pa = addr, s = ts, pe = k }
+end
+
+func view_field_place(ip &: Interp, v: Value, name: str, addr &: i64, ts &: str): bool:
+    if not is_view(ip, v):
+        ret false
+    end
+    s := ip.sts.Ref(v.id)
+    lay := ip.vlays.Ref(s.lay)
+    repeat lay.names.Len() in i:
+        if str.Equals(lay.names.Get(i), name):
+            addr = s.mem + lay.offs.Get(i)
+            ts = lay.types.Get(i)
+            ret true
+        end
+    end
+    ret false
+end
+
+func scalar_place(ip &: Interp, a &: at.Ast, env: int, n: int, addr &: i64, ts &: str): bool:
+    nd := at.At(a, n)
+    if nd.kind != at.AST_INDEX and nd.kind != at.AST_MEMBER:
+        ret false
+    end
+    if interp_mem_lvalue(ip, a, env, n, addr, ts):
+        ret true
+    end
+    if ip.failed:
+        ret false
+    end
+    bk := at.KindOf(a, nd.a)
+    if bk != at.AST_IDENTIFIER and bk != at.AST_MEMBER and bk != at.AST_INDEX and bk != at.AST_THIS:
+        ret false
+    end
+    base := eval(ip, a, env, nd.a)
+    if ip.failed:
+        ret false
+    end
+    if nd.kind == at.AST_MEMBER:
+        ret view_field_place(ip, base, nd.name, addr, ts)
+    end
+    if base.kind != VAL_PTR or base.pe == PTR_STRUCT or base.pa == (0 as i64):
+        ret false
+    end
+    iv := to_int(eval(ip, a, env, nd.b))
+    ts = nd.type_str
+    addr = base.pa + iv * interp_type_size(ip, a, ts)
+    ret not ip.failed
+end
+
+func view_store(ip &: Interp, addr: i64, k: int, sub: int, v: Value):
+    if k != SLOT_STRUCT:
+        scalar_store(ip, addr, k, v)
+        ret
+    end
+    lay := ip.vlays.Ref(sub)
+    repeat lay.names.Len() in i:
+        fv := field_of(ip, v, lay.names.Get(i))
+        view_store(ip, addr + lay.offs.Get(i), lay.kinds.Get(i), lay.subs.Get(i), fv)
+    end
+end
+
+func sub_view(ip &: Interp, sid: int, i: int, li: int, addr: i64, n: int): Value:
+    s := ip.sts.Ref(sid)
+    if s.fvals.Len() == 0:
+        repeat n:
+            s.fvals.Push(val_null())
+        end
+    end
+    have := s.fvals.Get(i)
+    if have.kind == VAL_STRUCT:
+        ret have
+    end
+    made := view_new(ip, li, addr)
+    owner := ip.sts.Ref(sid)
+    owner.fvals.Set(i, made)
+    ret made
+end
+
+func st_count(ip &: Interp, sid: int): int:
+    s := ip.sts.Ref(sid)
+    if s.mem != (0 as i64):
+        lay := ip.vlays.Ref(s.lay)
+        ret lay.names.Len()
+    end
+    ret s.fnames.Len()
+end
+
+func st_name(ip &: Interp, sid: int, i: int): str:
+    s := ip.sts.Ref(sid)
+    if s.mem != (0 as i64):
+        lay := ip.vlays.Ref(s.lay)
+        ret lay.names.Get(i)
+    end
+    ret s.fnames.Get(i)
+end
+
+func st_val(ip &: Interp, sid: int, i: int): Value:
+    s := ip.sts.Ref(sid)
+    if s.mem == (0 as i64):
+        ret s.fvals.Get(i)
+    end
+    lay := ip.vlays.Ref(s.lay)
+    addr := s.mem + lay.offs.Get(i)
+    k := lay.kinds.Get(i)
+    if k == SLOT_STRUCT:
+        ret sub_view(ip, sid, i, lay.subs.Get(i), addr, lay.names.Len())
+    end
+    ret scalar_load(ip, addr, lay.types.Get(i), k)
+end

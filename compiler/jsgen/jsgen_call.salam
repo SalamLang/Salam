@@ -111,6 +111,88 @@ func jsg_call_args(
     ret r
 end
 
+func jsg_ref_arg_expr(g &: Jg, s &: sm.Sema, a &: at.Ast, argid: int): str:
+    an := at.Get(a, argid)
+    code := jsg_expr_p(g, s, a, argid, 0)
+    if an.ref_arg and (an.kind == at.AST_CALL or an.user_index) and jsg_is_value_struct_ts(
+        s, an.type_str
+    ):
+        ret jsg_copy_expr(g, s, an.type_str, code, 0)
+    end
+    ret code
+end
+
+func jsg_recv_expr(g &: Jg, s &: sm.Sema, a &: at.Ast, obj: int): str:
+    objv := at.Get(a, obj)
+    code := jsg_expr_p(g, s, a, obj, 0)
+    if at.IsTemporaryPlace(a, obj) and jsg_is_value_struct_ts(s, objv.type_str):
+        ret jsg_copy_expr(g, s, objv.type_str, code, 0)
+    end
+    ret code
+end
+
+func jsg_has_effect(a &: at.Ast, n: int): bool:
+    if n == 0:
+        ret false
+    end
+    node := at.Get(a, n)
+    if node.kind == at.AST_CALL or node.kind == at.AST_INCDEC or node.user_index:
+        ret true
+    end
+    if jsg_has_effect(a, node.a) or jsg_has_effect(a, node.b) or jsg_has_effect(a, node.c) or
+        jsg_has_effect(a, node.d):
+        ret true
+    end
+    repeat node.list.Len() in i:
+        if jsg_has_effect(a, node.list.Get(i)):
+            ret true
+        end
+    end
+    ret false
+end
+
+func jsg_bind_once(
+    g &: Jg, s &: sm.Sema, a &: at.Ast, n: int, pre &: str.StringBuilder, held &: Vector<int>
+):
+    if g.expr_ovr.Size() > 0 and g.expr_ovr.Has(n):
+        ret
+    end
+    name := jsg_fresh(g, "__at")
+    str.BufAppend(pre, "const " + name + " = " + jsg_expr_p(g, s, a, n, 0) + "; ")
+    g.expr_ovr.Put(n, name)
+    held.Push(n)
+end
+
+func jsg_bind_place(
+    g &: Jg, s &: sm.Sema, a &: at.Ast, place: int, pre &: str.StringBuilder, held &: Vector<int>
+):
+    mut parts := Vector {} as Vector<int>
+    defer parts.Free()
+    mut cur := place
+    mut indexed := false
+    until cur != 0 and (at.KindOf(a, cur) == at.AST_INDEX or at.KindOf(a, cur) == at.AST_MEMBER):
+        if at.KindOf(a, cur) == at.AST_INDEX:
+            indexed = true
+        end
+        parts.Push(cur)
+        cur = at.Get(a, cur).a
+    end
+    if not indexed:
+        ret
+    end
+    if cur != 0 and jsg_has_effect(a, cur):
+        jsg_bind_once(g, s, a, cur, pre, held)
+    end
+    mut i := parts.Len()
+    until i > 0:
+        i--
+        p := at.Get(a, parts.Get(i))
+        if p.kind == at.AST_INDEX and jsg_has_effect(a, p.b):
+            jsg_bind_once(g, s, a, p.b, pre, held)
+        end
+    end
+end
+
 func jsg_call_finish(
     g &: Jg, s &: sm.Sema, a &: at.Ast, call: int, sig: int, fn_expr: str, recv: str
 ): str:
@@ -150,27 +232,60 @@ func jsg_call_finish(
         if i2 > 0 or str.Len(recv) > 0:
             str.BufAppend(argb, ", ")
         end
+        mut held := Vector {} as Vector<int>
+        defer held.Free()
+        if p2 != 0 and at.Get(a, p2).is_ref and not argv2.ref_arg_ptr and not argv2.user_index:
+            jsg_bind_place(g, s, a, argid, pre, held)
+        end
         if p2 != 0 and at.Get(a, p2).kind == at.AST_PARAM and at.Get(a, p2).is_ref and
             argv2.ref_arg_ptr:
-            if jsg_ptr_struct(s, argv2.type_str) != 0:
-                str.BufAppend(argb, "[" + jsg_expr_p(g, s, a, argid, 0) + "]")
+            if jsg_is_container_ptr_ts(s, argv2.type_str):
+                str.BufAppend(argb, "__sal_vref(" + jsg_expr_p(g, s, a, argid, 0) + ", 0)")
+            else jsg_ptr_struct(s, argv2.type_str) != 0:
+                str.BufAppend(
+                    argb, "[" + jsg_obj_of(s, a, argid, jsg_expr_p(g, s, a, argid, 0)) + "]"
+                )
             else:
                 str.BufAppend(argb, jsg_expr_p(g, s, a, argid, 0))
             end
         else p2 != 0 and at.Get(a, p2).kind == at.AST_PARAM and at.Get(a, p2).is_ref and
             jsg_ref_boxable(argv2.kind):
             box := jsg_fresh(g, "__ref")
-            str.BufAppend(pre, "const " + box + " = [" + jsg_expr_p(g, s, a, argid, 0) + "]; ")
+            str.BufAppend(pre, "const " + box + " = [" + jsg_ref_arg_expr(g, s, a, argid) + "]; ")
             str.BufAppend(argb, box)
-            str.BufAppend(post, " " + jsg_expr_p(g, s, a, argid, 0) + " = " + box + "[0];")
+            if argv2.kind == at.AST_INDEX and argv2.a != 0 and
+                jsg_ptr_struct(s, at.Get(a, argv2.a).type_str) != 0:
+                pb := jsg_expr_p(g, s, a, argv2.a, JSP_MEMBER)
+                if jsg_plain_name(pb):
+                    str.BufAppend(
+                        post,
+                        " if (Array.isArray(" + pb + ")) { " + pb + "[" + jsg_num(
+                            g, s, a, argv2.b, 0
+                        ) + "] = " + box + "[0]; } else { Object.assign(" + pb + ", " + box +
+                            "[0]); }"
+                    )
+                else:
+                    str.BufAppend(
+                        post,
+                        " Object.assign(__sal_obj(" + jsg_expr(g, s, a, argv2.a) + ", " + jsg_num(
+                            g, s, a, argv2.b, 0
+                        ) + "), " + box + "[0]);"
+                    )
+                end
+            else not argv2.user_index:
+                str.BufAppend(post, " " + jsg_expr_p(g, s, a, argid, 0) + " = " + box + "[0];")
+            end
         else p2 != 0 and at.Get(a, p2).kind == at.AST_PARAM and at.Get(a, p2).is_ref:
-            str.BufAppend(argb, "[" + jsg_expr_p(g, s, a, argid, 0) + "]")
+            str.BufAppend(argb, "[" + jsg_ref_arg_expr(g, s, a, argid) + "]")
         else jsg_ref_boxable(argv2.kind) or argv2.kind == at.AST_LITERAL:
             str.BufAppend(argb, jsg_expr_p(g, s, a, argid, 0))
         else:
             tmpa := jsg_fresh(g, "__a")
             str.BufAppend(pre, "const " + tmpa + " = " + jsg_expr_p(g, s, a, argid, 0) + "; ")
             str.BufAppend(argb, tmpa)
+        end
+        each bound in held:
+            g.expr_ovr.Remove(bound)
         end
     end
     if decl != 0:
@@ -1055,7 +1170,7 @@ func jsg_call_vec(
 ): str:
     m := jsg_method_key(at.Get(a, callee).name)
     nv := at.Get(a, n)
-    recv := jsg_expr_p(g, s, a, obj, JSP_MEMBER)
+    recv := jsg_obj_of(s, a, obj, jsg_expr_p(g, s, a, obj, JSP_MEMBER))
     if (str.Equals(m, "push") or str.Equals(m, "Push")) and nv.list.Len() > 0:
         ret recv + ".push(" + jsg_expr_p(g, s, a, nv.list.Get(0), 0) + ")"
     end
@@ -1066,12 +1181,15 @@ func jsg_call_vec(
         ret "__sal_len(" + recv + ")"
     end
     if str.Equals(m, "pop"):
-        ret recv + ".pop()"
+        ret g.safe ? "__sal_vpop(" + recv + ")" : recv + ".pop()"
     end
     if str.Equals(m, "get") or str.Equals(m, "Get") or str.Equals(m, "operator_index"):
-        ret recv + "[" + a0 + "]"
+        ret g.safe ? "__sal_vget(" + recv + ", " + a0 + ")" : recv + "[" + a0 + "]"
     end
     if str.Equals(m, "set") or str.Equals(m, "operator_index_set"):
+        if g.safe:
+            ret "__sal_vput(" + recv + ", " + a0 + ", " + a1 + ")"
+        end
         ret "(" + recv + "[" + a0 + "] = " + a1 + ")"
     end
     if str.Equals(m, "resize_set"):
@@ -1081,19 +1199,25 @@ func jsg_call_vec(
         ret "(" + recv + ".length === 0)"
     end
     if str.Equals(m, "first") or str.Equals(m, "First"):
-        ret recv + "[0]"
+        ret g.safe ? "__sal_vget(" + recv + ", 0)" : recv + "[0]"
     end
     if str.Equals(m, "last") or str.Equals(m, "Last"):
+        if g.safe:
+            ret jsg_once(recv, "__sal_vget($, $.length - 1)")
+        end
         ret "__sal_vlast(" + recv + ")"
     end
     if str.Equals(m, "clear") or str.Equals(m, "Clear"):
         ret "__sal_vclear(" + recv + ")"
     end
     if str.Equals(m, "insert"):
+        if g.safe:
+            ret "__sal_vins(" + recv + ", " + a0 + ", " + a1 + ")"
+        end
         ret recv + ".splice(" + a0 + ", 0, " + a1 + ")"
     end
     if str.Equals(m, "remove_at"):
-        ret "__sal_vremove(" + recv + ", " + a0 + ")"
+        ret (g.safe ? "__sal_vdel(" : "__sal_vremove(") + recv + ", " + a0 + ")"
     end
     if str.Equals(m, "zeros") or str.Equals(m, "alloc"):
         ret "__sal_vzeros(" + recv + ", " + a0 + vz + ")"
@@ -1121,7 +1245,7 @@ func jsg_call_map(
 ): str:
     m := jsg_method_key(at.Get(a, callee).name)
     nv := at.Get(a, n)
-    recv := jsg_expr_p(g, s, a, obj, JSP_MEMBER)
+    recv := jsg_obj_of(s, a, obj, jsg_expr_p(g, s, a, obj, JSP_MEMBER))
     a0 := nv.list.Len() > 0 ? jsg_expr_p(g, s, a, nv.list.Get(0), 0) : "0"
     a1 := nv.list.Len() > 1 ? jsg_expr_p(g, s, a, nv.list.Get(1), 0) : "0"
     if str.Equals(m, "put") or str.Equals(m, "insert"):
@@ -1376,7 +1500,7 @@ func jsg_call_method(
         end
     end
     fn := jsg_fn_name(g, s, spkg, sname, calleev.name, msym, sig, false, d_syn)
-    ret jsg_call_finish(g, s, a, n, sig, fn, jsg_expr_p(g, s, a, obj, 0))
+    ret jsg_call_finish(g, s, a, n, sig, fn, jsg_obj_of(s, a, obj, jsg_recv_expr(g, s, a, obj)))
 end
 
 func jsg_call_impl(
@@ -1392,7 +1516,7 @@ func jsg_call_impl(
     else:
         fn = jsg_ident(cg_cident(objts) + "_" + calleev.name)
     end
-    ret jsg_call_finish(g, s, a, n, sig, fn, jsg_expr_p(g, s, a, obj, 0))
+    ret jsg_call_finish(g, s, a, n, sig, fn, jsg_obj_of(s, a, obj, jsg_recv_expr(g, s, a, obj)))
 end
 
 func jsg_call_member(
@@ -1420,6 +1544,10 @@ func jsg_call_member(
         end
     end
     objts := objv.type_str
+    late := jsg_late_call(g, s, a, n, callee, obj, objts)
+    if str.Len(late) > 0:
+        ret late
+    end
     impl_sym := sm.FindImplOwner(s, objts)
     if impl_sym != 0:
         iv := sm.SymAt(s, impl_sym)

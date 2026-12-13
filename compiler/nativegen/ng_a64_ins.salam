@@ -13,6 +13,9 @@ func a64_ins(g &: Ng, a &: A64, i: int):
             ret
         end
         M_MOV_RR:
+            if sz == 4 and r0 == r1 and a64_on(g, A64_OFF_SXZ) and a64_wrote_w(g, i, r0):
+                ret
+            end
             if sz < 4:
                 aw(
                     a,
@@ -40,7 +43,11 @@ func a64_ins(g &: Ng, a &: A64, i: int):
             ret
         end
         M_LD:
-            a_load(g, a, i, axr(r0), ld_op(sz, false), sz)
+            if g.mc.cc[i] == MEM_ORDERED:
+                a_ordered(g, a, i, axr(r0), false, sz)
+            else:
+                a_load(g, a, i, axr(r0), ld_op(sz, false), sz)
+            end
             ret
         end
         M_LDGOT:
@@ -65,7 +72,11 @@ func a64_ins(g &: Ng, a &: A64, i: int):
             ret
         end
         M_ST:
-            a_load(g, a, i, axr(r1), st_op(sz, false), sz)
+            if g.mc.cc[i] == MEM_ORDERED:
+                a_ordered(g, a, i, axr(r1), true, sz)
+            else:
+                a_load(g, a, i, axr(r1), st_op(sz, false), sz)
+            end
             ret
         end
         M_STI:
@@ -89,11 +100,11 @@ func a64_ins(g &: Ng, a &: A64, i: int):
                 end
                 ret
             end
-            a_alu(g, a, i, g.mc.cc[i], axr(r0), axr(r0), axr(r1), sz)
+            a_alu(g, a, i, g.mc.cc[i], axr(r0), axr(a64_src(g, i)), axr(r1), sz)
             ret
         end
         M_ALU_RI:
-            a_alu_imm(g, a, i, g.mc.cc[i], axr(r0), axr(r0), imm, sz)
+            a_alu_imm(g, a, i, g.mc.cc[i], axr(r0), axr(a64_src(g, i)), imm, sz)
             ret
         end
         M_ALU_RM:
@@ -102,6 +113,11 @@ func a64_ins(g &: Ng, a &: A64, i: int):
             ret
         end
         M_ALU_MR:
+            if g.mc.cc[i] == ALU_CMP and a64_on(g, A64_OFF_CMPM):
+                a_load(g, a, i, AX15, ld_op(sz, false), sz)
+                a_alu(g, a, i, g.mc.cc[i], AX15, AX15, axr(r1), sz)
+                ret
+            end
             a_addr_reg(g, a, i, AX16)
             a_ldst(a, ld_op(sz, false), AX15, AX16, 0 as i64, sz)
             a_alu(g, a, i, g.mc.cc[i], AX15, AX15, axr(r1), sz)
@@ -111,10 +127,19 @@ func a64_ins(g &: Ng, a &: A64, i: int):
             ret
         end
         M_ALU_MI:
+            if g.mc.cc[i] == ALU_CMP and a64_on(g, A64_OFF_CMPM):
+                a_load(g, a, i, AX15, ld_op(sz, false), sz)
+                a_alu_imm(g, a, i, g.mc.cc[i], AX15, AX15, imm, sz)
+                ret
+            end
             a_addr_reg(g, a, i, AX16)
             a_ldst(a, ld_op(sz, false), AX15, AX16, 0 as i64, sz)
-            a_mov_imm(a, AX14, imm, sz == 8)
-            a_alu(g, a, i, g.mc.cc[i], AX15, AX15, AX14, sz)
+            if a64_on(g, A64_OFF_LIMM):
+                a_alu_imm(g, a, i, g.mc.cc[i], AX15, AX15, imm, sz)
+            else:
+                a_mov_imm(a, AX14, imm, sz == 8)
+                a_alu(g, a, i, g.mc.cc[i], AX15, AX15, AX14, sz)
+            end
             if g.mc.cc[i] != ALU_CMP:
                 a_ldst(a, st_op(sz, false), AX15, AX16, 0 as i64, sz)
             end
@@ -122,7 +147,7 @@ func a64_ins(g &: Ng, a &: A64, i: int):
         end
         M_TEST_RR:
             if sz < 4:
-                a_narrow_cmp(a, sz, axr(r0), axr(r1), 0 as i64, false, true)
+                a64_narrow(g, a, i, axr(r0), axr(r1), 0 as i64, false, true, false)
             else:
                 aw(
                     a,
@@ -133,17 +158,40 @@ func a64_ins(g &: Ng, a &: A64, i: int):
         end
         M_TEST_RI:
             if sz < 4:
-                a_narrow_cmp(a, sz, axr(r0), AZR, imm, true, true)
+                a64_narrow(g, a, i, axr(r0), AZR, imm, true, true, false)
             else:
-                a_mov_imm(a, AX17, imm, x)
-                aw(a, (x ? (0xEA000000 as i64) : (0x6A000000 as i64)) | rd_rn_rm(AZR, axr(r0), AX17))
+                te := a64_on(g, A64_OFF_LIMM) ? a64_logimm(imm, x) : -1
+                if te >= 0:
+                    a64_logic_imm(a, ALU_AND, AZR, axr(r0), te, true, x)
+                else:
+                    a_mov_imm(a, AX17, imm, x)
+                    aw(
+                        a,
+                        (x ? (0xEA000000 as i64) : (0x6A000000 as i64)) | rd_rn_rm(AZR, axr(r0), AX17)
+                    )
+                end
             end
             ret
         end
         M_IMUL_RR:
+            if g.mc.cc[i] == A64_UMULL:
+                aw(a, (0x9BA07C00 as i64) | rd_rn_rm(axr(r0), axr(a64_src(g, i)), axr(r1)))
+                ret
+            end
+            if g.mc.cc[i] == A64_MULH_U or g.mc.cc[i] == A64_MULH_S:
+                aw(
+                    a,
+                    (g.mc.cc[i] == A64_MULH_S ? (0x9B407C00 as i64) : (0x9BC07C00 as i64)) | rd_rn_rm(
+                        axr(r0), axr(a64_src(g, i)), axr(r1)
+                    )
+                )
+                ret
+            end
             aw(
                 a,
-                (x ? (0x9B007C00 as i64) : (0x1B007C00 as i64)) | rd_rn_rm(axr(r0), axr(r0), axr(r1))
+                (x ? (0x9B007C00 as i64) : (0x1B007C00 as i64)) | rd_rn_rm(
+                    axr(r0), axr(a64_src(g, i)), axr(r1)
+                )
             )
             ret
         end
@@ -153,22 +201,24 @@ func a64_ins(g &: Ng, a &: A64, i: int):
             ret
         end
         M_SHIFT_RI:
-            a_shift(g, a, i, axr(r0), g.mc.cc[i], sz, imm, false)
+            a_shift(g, a, i, axr(r0), axr(a64_src(g, i)), g.mc.cc[i], sz, imm, false)
             ret
         end
         M_SHIFT_RC:
-            a_shift(g, a, i, axr(r0), g.mc.cc[i], sz, 0 as i64, true)
+            a_shift(g, a, i, axr(r0), axr(r0), g.mc.cc[i], sz, 0 as i64, true)
             ret
         end
         M_UNARY:
             if g.mc.cc[i] == UN_NOT:
                 aw(
                     a,
-                    (x ? (0xAA200000 as i64) : (0x2A200000 as i64)) | rd_rn_rm(axr(r0), AZR, axr(r0))
+                    (x ? (0xAA200000 as i64) : (0x2A200000 as i64)) | rd_rn_rm(
+                        axr(r0), AZR, axr(a64_src(g, i))
+                    )
                 )
             else:
                 fl := flags_needed(g, i)
-                a_addsub_rr(a, axr(r0), AZR, axr(r0), true, fl and sz >= 4, x)
+                a_addsub_rr(a, axr(r0), AZR, axr(a64_src(g, i)), true, fl and sz >= 4, x)
             end
             ret
         end
@@ -224,7 +274,7 @@ func a64_ins(g &: Ng, a &: A64, i: int):
                 aw(
                     a,
                     (x ? (0x9A800000 as i64) : (0x1A800000 as i64)) | ((c2 as i64) << (12 as i64)) | rd_rn_rm(
-                        axr(r0), axr(r1), axr(r0)
+                        axr(r0), axr(r1), axr(a64_src(g, i))
                     )
                 )
             end
@@ -273,6 +323,9 @@ func a64_ins(g &: Ng, a &: A64, i: int):
             ret
         end
         M_FLD:
+            if a64_fconst(g, a, i, avr(r0), sz):
+                ret
+            end
             a_load(g, a, i, avr(r0), ld_op(sz, true), sz)
             ret
         end
@@ -281,12 +334,14 @@ func a64_ins(g &: Ng, a &: A64, i: int):
             ret
         end
         M_FOP_RR:
-            aw(a, a_fop(g.mc.cc[i], sz) | rd_rn_rm(avr(r0), avr(r0), avr(r1)))
+            aw(a, a_fop(g.mc.cc[i], sz) | rd_rn_rm(avr(r0), avr(a64_src(g, i)), avr(r1)))
             ret
         end
         M_FOP_RM:
-            a_load(g, a, i, AV24, ld_op(sz, true), sz)
-            aw(a, a_fop(g.mc.cc[i], sz) | rd_rn_rm(avr(r0), avr(r0), AV24))
+            if not a64_fconst(g, a, i, AV24, sz):
+                a_load(g, a, i, AV24, ld_op(sz, true), sz)
+            end
+            aw(a, a_fop(g.mc.cc[i], sz) | rd_rn_rm(avr(r0), avr(a64_src(g, i)), AV24))
             ret
         end
         M_SQRT:
@@ -383,6 +438,10 @@ func a64_ins(g &: Ng, a &: A64, i: int):
                 )
                 ret
             end
+            if vo == VOP_SCVTF64:
+                aw(a, (0x4E61D800 as i64) | rd_rn_rm(d0, d1, 0))
+                ret
+            end
             if vo == 0xDF:
                 aw(a, (0x4E601C00 as i64) | rd_rn_rm(d0, d1, d0))
                 ret
@@ -399,7 +458,7 @@ func a64_ins(g &: Ng, a &: A64, i: int):
                 fail(g, "native backend: aarch64 has no form for vector op " + str_of_int(vo))
                 ret
             end
-            aw(a, vb | rd_rn_rm(d0, d0, d1))
+            aw(a, vb | rd_rn_rm(d0, avr(a64_src(g, i)), d1))
             ret
         end
         M_UNPCKLPD:

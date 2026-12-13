@@ -1,0 +1,199 @@
+package nativegen
+
+pub struct Akh:
+    pub inner: Vector<int> = Vector {}
+    pub isz: Vector<int> = Vector {}
+    pub pre: Vector<int> = Vector {}
+    pub nint: Vector<int> = Vector {}
+    pub nflt: Vector<int> = Vector {}
+    pub c_lp: Vector<int> = Vector {}
+    pub c_kind: Vector<int> = Vector {}
+    pub c_ty: Vector<int> = Vector {}
+    pub c_bits: Vector<i64> = Vector {}
+    pub c_val: Vector<int> = Vector {}
+end
+
+func akh_mul_cheap(c: i64): bool:
+    if c >= (0 as i64) and (c & (c - (1 as i64))) == (0 as i64):
+        ret true
+    end
+    each k in [3, 5, 6, 9, 10, 12, 18, 20, 36]:
+        if c == (k as i64):
+            ret true
+        end
+    end
+    ret false
+end
+
+func akh_int_needs(c: i64, always: bool): bool:
+    if arm_imm(c) >= 0 or arm_imm(~c) >= 0:
+        ret false
+    end
+    if always:
+        ret true
+    end
+    ret arm_imm(-c) < 0 and arm_lowmask(c) == 0
+end
+
+func akh_kind(g &: Ng, op: int, v: int): int:
+    if v < 0:
+        ret 0
+    end
+    k := g.v_kind[v]
+    t := g.v_ty[v]
+    if k == VK_FLT:
+        if op == OP_FADD or op == OP_FSUB or op == OP_FMUL or op == OP_FDIV or op == OP_FCMP:
+            ret 2
+        end
+        ret 0
+    end
+    if k == VK_GLB:
+        ret op == OP_LOAD or op == OP_STORE or op == OP_ADDR ? 3 : 0
+    end
+    if k != VK_INT or is_flt(g, t) or g.t_bits[t] != 32:
+        ret 0
+    end
+    if op == OP_ADD or op == OP_SUB or op == OP_AND or op == OP_OR or op == OP_XOR or op == OP_ICMP:
+        ret akh_int_needs(g.v_i[v], false) ? 1 : 0
+    end
+    if op == OP_MUL:
+        ret akh_mul_cheap(g.v_i[v]) ? 0 : 1
+    end
+    if op == OP_MULHU:
+        ret 1
+    end
+    if op == OP_STORE:
+        ret akh_int_needs(g.v_i[v], true) ? 1 : 0
+    end
+    ret 0
+end
+
+func akh_get(g &: Ng, h &: Akh, q: int, kind: int, v: int): int:
+    t := g.v_ty[v]
+    mut bits := g.v_i[v]
+    if kind == 3:
+        bits = ((g.v_def[v] as i64) << (32 as i64)) | (g.v_i[v] & (4294967295 as i64))
+    end
+    repeat h.c_lp.Len() in k:
+        if h.c_lp[k] == q and h.c_kind[k] == kind and h.c_ty[k] == t and h.c_bits[k] == bits:
+            ret h.c_val[k]
+        end
+    end
+    if kind == 2:
+        if h.nflt[q] >= 4:
+            ret -1
+        end
+        h.nflt[q] = h.nflt[q] + 1
+    else:
+        if h.nint[q] >= 4:
+            ret -1
+        end
+        h.nint[q] = h.nint[q] + 1
+    end
+    ci := ins_new(g, OP_COPY, t)
+    g.i_a[ci] = v
+    nv := new_res(g, ci)
+    akh_grow_uses(g)
+    add_use(g, v)
+    ins_before(g, g.b_last[h.pre[q]], ci)
+    h.c_lp.Push(q)
+    h.c_kind.Push(kind)
+    h.c_ty.Push(t)
+    h.c_bits.Push(bits)
+    h.c_val.Push(nv)
+    ret nv
+end
+
+func akh_grow_uses(g &: Ng):
+    until g.v_uses.Len() < g.v_kind.Len():
+        g.v_uses.Push(0)
+    end
+end
+
+func akh_move_use(g &: Ng, old: int, nv: int):
+    g.v_uses[old] = g.v_uses[old] - 1
+    add_use(g, nv)
+end
+
+func akh_free(l &: Lp, h &: Akh):
+    l.head.Free()
+    l.size.Free()
+    l.inl.Free()
+    l.wl.Free()
+    l.succ.Free()
+    h.inner.Free()
+    h.isz.Free()
+    h.pre.Free()
+    h.nint.Free()
+    h.nflt.Free()
+    h.c_lp.Free()
+    h.c_kind.Free()
+    h.c_ty.Free()
+    h.c_bits.Free()
+    h.c_val.Free()
+end
+
+func arm_const_hoist(g &: Ng): bool:
+    akh_grow_uses(g)
+    build_dom(g)
+    nb := g.b_first.Len()
+    mut l := Lp {}
+    mut h := Akh {}
+    repeat nb:
+        l.inl.Push(0)
+        h.inner.Push(-1)
+    end
+    lp_find(g, l)
+    mut mk := 4000000
+    repeat l.head.Len() in q:
+        mk++
+        hd := l.head[q]
+        sz := lp_body(g, l, hd, mk)
+        h.isz.Push(sz)
+        h.nint.Push(0)
+        h.nflt.Push(0)
+        p := lp_outside_pred(g, l, hd, mk)
+        pt := p >= 0 ? g.b_last[p] : -1
+        h.pre.Push(pt >= 0 and g.i_op[pt] == OP_BR ? p : -1)
+        repeat nb in b:
+            if l.inl[b] == mk and (h.inner[b] < 0 or sz < h.isz[h.inner[b]]):
+                h.inner[b] = q
+            end
+        end
+    end
+    mut moved := false
+    each b2 in g.b_rpo:
+        q2 := h.inner[b2]
+        if q2 < 0 or h.pre[q2] < 0:
+            continue
+        end
+        mut i := g.b_first[b2]
+        until i >= 0:
+            op := g.i_op[i]
+            if op != OP_PHI and op != OP_CALL:
+                m := val_mask(op)
+                ka := (m & 1) != 0 ? akh_kind(g, op, g.i_a[i]) : 0
+                if ka > 0:
+                    na := akh_get(g, h, q2, ka, g.i_a[i])
+                    if na >= 0:
+                        akh_move_use(g, g.i_a[i], na)
+                        g.i_a[i] = na
+                        moved = true
+                    end
+                end
+                kb := (m & 2) != 0 ? akh_kind(g, op, g.i_b[i]) : 0
+                if kb > 0 and op != OP_STORE or kb == 3:
+                    nb2 := akh_get(g, h, q2, kb, g.i_b[i])
+                    if nb2 >= 0:
+                        akh_move_use(g, g.i_b[i], nb2)
+                        g.i_b[i] = nb2
+                        moved = true
+                    end
+                end
+            end
+            i = g.i_next[i]
+        end
+    end
+    akh_free(l, h)
+    ret moved
+end

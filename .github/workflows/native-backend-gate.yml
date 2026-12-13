@@ -27,6 +27,7 @@ jobs:
         tools/bash/backend-sweep.sh
         tools/bash/run-one-build.sh
         tools/bash/native-*.sh
+        tools/bash/native-bench-time.py
         tools/bash/package-native.sh
         tools/fuzz/*
         .github/workflows/native-backend-gate.yml
@@ -68,6 +69,9 @@ jobs:
           find tests/en/llvm -name '*.salam' ! -name '_*' -print0 | sort -z |
             xargs -0 sh tools/bash/native-encoder-check.sh ./salam
 
+      - name: Small loops stay inside a cache line
+        run: sh tools/bash/native-loop-align-check.sh ./salam
+
       - name: Compiler built by the native backend reproduces itself
         run: sh tools/bash/native-selfhost-check.sh ./salam
 
@@ -89,6 +93,13 @@ jobs:
         run: |
           sh tools/bash/fetch-musl-sysroots.sh --out /tmp/muslcc --arches x86_64
           SALAM_MUSL_SYSROOT=/tmp/muslcc/sr-x86_64 sh tools/bash/native-tls-check.sh ./salam x86_64 env
+
+      - name: Static PIE programs built by the built-in linker
+        run: |
+          echo 'Acquire::ForceIPv4 "true";' | sudo tee /etc/apt/apt.conf.d/99force-ipv4 >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y musl-dev
+          SALAM_MUSL_SYSROOT=/usr/lib/x86_64-linux-musl sh tools/bash/native-static-pie-check.sh ./salam x86_64 env
 
       - name: Shared libraries built by the native backend
         run: |
@@ -116,6 +127,15 @@ jobs:
           name: salam-native-linux-x64
           path: native-pkg/salam-native-linux-x64.tar.gz
           retention-days: 14
+
+      - name: Build the benchmarks for Linux x64 with both backends
+        env:
+          NATIVE_BENCH_CLANG: 1
+          NATIVE_BENCH_KEEP_GOING: 1
+        run: sh tools/bash/native-bench-stage.sh ./salam x86_64-linux-gnu bench-stage
+
+      - name: Benchmarks are timed on Linux x64, native against clang -O3
+        run: sh tools/bash/native-bench-run.sh bench-stage
 
   macos-debug-build:
     needs: changes
@@ -242,7 +262,7 @@ jobs:
         run: |
           mkdir -p host-stage/selfhost
           ./salam build compiler/main.salam --backend=native --release --target="$TRIPLE" --output="host-stage/selfhost/$EXE" --log-level=error
-          ./salam llvm compiler/main.salam --target=x86_64-linux-gnu -o host-stage/selfhost/ref.ll --log-level=error
+          ./salam llvm compiler/main.salam --target=x86_64-linux-gnu '-dSALAM_GIT_DIRTY=""' -o host-stage/selfhost/ref.ll --log-level=error
           sh tools/bash/package-native.sh "host-stage/selfhost/$EXE" "$TRIPLE" "$TARGET" host-stage
           rm -rf "host-stage/selfhost/$EXE" "host-stage/salam-native-$TARGET"
 
@@ -257,6 +277,21 @@ jobs:
           TARGET: ${{ matrix.target }}
           TRIPLE: ${{ matrix.triple }}
         run: sh tools/bash/native-icf-compiler.sh build ./salam "$TRIPLE" "host-stage/salam-native-$TARGET.tar.gz" host-stage/icf-compiler
+
+      - name: Build the benchmarks for the host with both backends
+        if: matrix.target != 'linux-arm64'
+        env:
+          TRIPLE: ${{ matrix.triple }}
+          NATIVE_BENCH_CLANG: 1
+          NATIVE_BENCH_KEEP_GOING: 1
+        run: sh tools/bash/native-bench-stage.sh ./salam "$TRIPLE" host-stage/bench
+
+      - name: Build the benchmarks for 32-bit Windows with both backends
+        if: matrix.target == 'windows-x64'
+        env:
+          NATIVE_BENCH_CLANG: 1
+          NATIVE_BENCH_KEEP_GOING: 1
+        run: sh tools/bash/native-bench-stage.sh ./salam i686-w64-windows-gnu host-stage/bench-i686
 
       - name: Upload the programs
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -347,7 +382,7 @@ jobs:
           tar -xzf "host-stage/salam-native-$TARGET.tar.gz" -C host-stage/pkg
           std="$(pwd)/std"
           if command -v cygpath >/dev/null 2>&1; then std="$(cygpath -m "$std")"; fi
-          SALAM_STD="$std" "host-stage/pkg/salam-native-$TARGET/$EXE" llvm compiler/main.salam --target=x86_64-linux-gnu -o host-stage/out.ll --log-level=error
+          SALAM_STD="$std" "host-stage/pkg/salam-native-$TARGET/$EXE" llvm compiler/main.salam --target=x86_64-linux-gnu '-dSALAM_GIT_DIRTY=""' -o host-stage/out.ll --log-level=error
           grep -v ' UTC\\00"$' host-stage/selfhost/ref.ll >host-stage/ref.trim
           grep -v ' UTC\\00"$' host-stage/out.ll | tr -d '\r' >host-stage/out.trim
           if ! cmp -s host-stage/ref.trim host-stage/out.trim; then
@@ -371,6 +406,16 @@ jobs:
           name: salam-native-${{ matrix.target }}
           path: host-stage/salam-native-${{ matrix.target }}.tar.gz
           retention-days: 14
+
+      - name: Benchmarks are timed on the host, native against clang -O3
+        if: ${{ !cancelled() && matrix.target != 'linux-arm64' }}
+        shell: bash
+        run: sh tools/bash/native-bench-run.sh host-stage/bench
+
+      - name: 32-bit benchmarks are timed on the x64 host, native against clang -O3
+        if: ${{ !cancelled() && matrix.target == 'windows-x64' }}
+        shell: bash
+        run: sh tools/bash/native-bench-run.sh host-stage/bench-i686
 
   windows-cross:
     needs: changes
@@ -536,13 +581,13 @@ jobs:
           RUNNER: ${{ matrix.runner }}
         run: |
           case "$ARCH" in
-            i686) pkgs="gcc-i686-linux-gnu"; libc=/usr/i686-linux-gnu ;;
-            arm) pkgs="gcc-arm-linux-gnueabihf"; libc=/usr/arm-linux-gnueabihf ;;
-            aarch64) pkgs="libc6-dev-arm64-cross"; libc=/usr/aarch64-linux-gnu ;;
-            riscv64) pkgs="libc6-dev-riscv64-cross"; libc=/usr/riscv64-linux-gnu ;;
+            i686) pkgs=(gcc-i686-linux-gnu); libc=/usr/i686-linux-gnu ;;
+            arm) pkgs=(gcc-arm-linux-gnueabihf); libc=/usr/arm-linux-gnueabihf ;;
+            aarch64) pkgs=(gcc-aarch64-linux-gnu libc6-dev-arm64-cross); libc=/usr/aarch64-linux-gnu ;;
+            riscv64) pkgs=(gcc-riscv64-linux-gnu libc6-dev-riscv64-cross); libc=/usr/riscv64-linux-gnu ;;
           esac
           [ "$RUNNER" = env ] && sudo apt-get update
-          sudo apt-get install -y "$pkgs" lld
+          sudo apt-get install -y "${pkgs[@]}" lld
           sh tools/bash/native-glibc-check.sh ./salam "$ARCH" "$libc" "$RUNNER" basics llvm general
 
       - name: Shared libraries built by the native backend
@@ -556,12 +601,35 @@ jobs:
           [ "$ARCH" = arm ] && gnu=arm-linux-gnueabihf
           sh tools/bash/native-shared-lib-check.sh ./salam "$gnu" "$RUNNER"
 
-      - name: Build the benchmarks with and without the vectorizers
+      - name: Build the benchmarks for i686 with both backends
+        if: matrix.arch == 'i686'
+        env:
+          ARCH: ${{ matrix.arch }}
+          TRIPLE: ${{ matrix.triple }}
+          NATIVE_BENCH_CLANG: 1
+          NATIVE_BENCH_KEEP_GOING: 1
+        run: SALAM_MUSL_SYSROOT=/tmp/muslcc/sr-$ARCH sh tools/bash/native-bench-stage.sh ./salam "$TRIPLE" bench-i686
+
+      - name: Benchmarks are timed on i686, native against clang -O3
+        if: matrix.arch == 'i686'
+        run: sh tools/bash/native-bench-run.sh bench-i686
+
+      - name: Build the benchmarks with and without the vectorizers, and with clang
         if: matrix.arch == 'aarch64'
         env:
           ARCH: ${{ matrix.arch }}
           TRIPLE: ${{ matrix.triple }}
+          NATIVE_BENCH_CLANG: 1
         run: SALAM_MUSL_SYSROOT=/tmp/muslcc/sr-$ARCH sh tools/bash/native-bench-stage.sh ./salam "$TRIPLE" bench-stage
+
+      - name: Static PIE programs built by the built-in linker
+        if: matrix.arch == 'aarch64'
+        env:
+          ARCH: ${{ matrix.arch }}
+          RUNNER: ${{ matrix.runner }}
+        run: |
+          SALAM_STATIC_PIE_STAGE=bench-stage/static-pie SALAM_MUSL_SYSROOT=/tmp/muslcc/sr-$ARCH \
+            sh tools/bash/native-static-pie-check.sh ./salam "$ARCH" "$RUNNER"
 
       - name: Upload the benchmarks
         if: matrix.arch == 'aarch64'
@@ -585,9 +653,12 @@ jobs:
         with:
           name: a64-bench-stage
           path: bench-stage
-      - name: Vectorized benchmarks print the same on AArch64 hardware
+      - name: Static PIE programs run on AArch64 hardware
+        run: sh tools/bash/native-static-pie-check.sh run bench-stage/static-pie
+      - name: Vectorized benchmarks print the same on AArch64 hardware, timed against clang
         run: |
           chmod +x bench-stage/*.on bench-stage/*.off
+          find bench-stage -name '*.clang' -exec chmod +x {} +
           sh tools/bash/native-bench-run.sh bench-stage
 
   windows-arm64-build:
@@ -633,8 +704,8 @@ jobs:
           mkdir -p winarm-stage/selfhost
           ./salam build compiler/main.salam --backend=native --release --target=aarch64-w64-windows-gnu \
             --output=winarm-stage/selfhost/salam.exe --log-level=error
-          ./salam llvm compiler/main.salam --target=x86_64-linux-gnu -o winarm-stage/selfhost/ref.ll --log-level=error
-          tar -cf winarm-stage/selfhost/src.tar compiler std tests/en/llvm
+          ./salam llvm compiler/main.salam --target=x86_64-linux-gnu '-dSALAM_GIT_DIRTY=""' -o winarm-stage/selfhost/ref.ll --log-level=error
+          tar -cf winarm-stage/selfhost/src.tar VERSION compiler std tests/en/llvm tests/en/general/_*.salam
           SALAM_LLVM_MINGW="/tmp/${LLVM_MINGW}" sh tools/bash/package-native.sh winarm-stage/selfhost/salam.exe \
             aarch64-w64-windows-gnu windows-arm64 winarm-stage
           rm -rf winarm-stage/salam-native-windows-arm64
@@ -657,6 +728,12 @@ jobs:
             winarm-stage/salam-native-windows-arm64.tar.gz winarm-stage/icf-compiler
       - name: Package Salam for Windows on Arm
         run: sh tools/bash/package-winarm.sh winarm-stage/selfhost/salam.exe "/tmp/${LLVM_MINGW}" winarm-stage/package
+      - name: Build the benchmarks for Windows on Arm with both backends
+        env:
+          SALAM_LINKER: builtin
+          NATIVE_BENCH_CLANG: 1
+          NATIVE_BENCH_KEEP_GOING: 1
+        run: sh tools/bash/native-bench-stage.sh ./salam aarch64-w64-windows-gnu winarm-stage/bench
       - name: Upload the programs
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -666,7 +743,7 @@ jobs:
   windows-arm64-run:
     needs: windows-arm64-build
     runs-on: windows-11-arm
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -732,7 +809,7 @@ jobs:
           cd winarm-stage/selfhost
           mkdir src
           tar -xf src.tar -C src
-          SALAM_STD="$(pwd -W)/src/std" ./salam.exe llvm src/compiler/main.salam --target=x86_64-linux-gnu -o out.ll --log-level=error
+          (cd src && SALAM_STD="$(pwd -W)/std" ../salam.exe llvm compiler/main.salam --target=x86_64-linux-gnu '-dSALAM_GIT_DIRTY=""' -o ../out.ll --log-level=error)
           grep -v ' UTC\\00"$' ref.ll >ref.trim
           grep -v ' UTC\\00"$' out.ll | tr -d '\r' >out.trim
           if ! cmp -s ref.trim out.trim; then
@@ -759,3 +836,7 @@ jobs:
           name: salam-native-windows-arm64
           path: winarm-stage/salam-native-windows-arm64.tar.gz
           retention-days: 14
+      - name: Benchmarks are timed on Windows on Arm, native against clang -O3
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: sh tools/bash/native-bench-run.sh winarm-stage/bench

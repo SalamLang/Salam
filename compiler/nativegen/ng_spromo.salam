@@ -80,12 +80,59 @@ func sp_kind(g &: Ng, r: int): int:
         fv := g.i_a[d]
         if fv >= 0 and g.v_kind[fv] == VK_GLB and g.v_def[fv] >= 0:
             nm := tab_str(g.syms, g.v_def[fv])
-            if nm == "malloc" or nm == "calloc":
+            if nm == "malloc" or nm == "calloc" or must_alloc_fn(g, nm):
                 ret 2
             end
         end
     end
     ret 0
+end
+
+func sp_call_keeps(g &: Ng, i: int, v: int): bool:
+    if g.off_argcap or g.i_a[i] == v:
+        ret true
+    end
+    mut mask := 0 as i64
+    fv := g.i_a[i]
+    if fv >= 0 and g.v_kind[fv] == VK_GLB:
+        sy := g.v_def[fv]
+        if sy >= 0 and sy < g.sy_nocap.Len():
+            mask = g.sy_nocap[sy]
+        end
+    end
+    builtin := call_is_mem_intrinsic(g, i)
+    repeat g.i_pcount[i] in k:
+        if g.pool[g.i_ps[i] + 3 * k] != v or builtin:
+            continue
+        end
+        fl := g.pool[g.i_ps[i] + 3 * k + 1]
+        if (fl & (IF_BYVAL | IF_SRET)) != 0:
+            continue
+        end
+        if k >= 63 or (mask & ((1 as i64) << k)) == 0:
+            ret true
+        end
+    end
+    ret false
+end
+
+func sp_nocapture(g &: Ng, sy: int, vals: Vector<int>):
+    if g.off_argcap or sy < 0:
+        ret
+    end
+    mut s := Sp {}
+    mut mask := 0 as i64
+    repeat vals.Len() in k:
+        v := vals[k]
+        if k < 63 and v >= 0 and g.v_ty[v] == T_PTR and not sp_escaped(g, s, v):
+            mask |= (1 as i64) << k
+        end
+    end
+    until g.sy_nocap.Len() <= sy:
+        g.sy_nocap.Push(0 as i64)
+    end
+    g.sy_nocap[sy] = mask
+    sp_free(s)
 end
 
 func sp_escaped(g &: Ng, s &: Sp, r: int): bool:
@@ -112,6 +159,8 @@ func sp_escaped(g &: Ng, s &: Sp, r: int): bool:
                         esc = false
                     else op == OP_ADDR and g.i_a[i] == v and g.i_b[i] != v and g.i_res[i] >= 0:
                         s.der.Push(g.i_res[i])
+                    else op == OP_CALL and not sp_call_keeps(g, i, v):
+                        esc = false
                     else:
                         esc = true
                     end

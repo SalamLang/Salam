@@ -33,11 +33,11 @@ include nl "compiler/nativelink/nativelink.salam"
 func main:
     a := os.Args()
     mut l := nl.New()
-    if str.Equals(a.get(1), "pe"):
+    if str.Equals(a.Get(1), "pe"):
         nl.SetWindows(l)
     end
-    nl.AddInput(l, a.get(3))
-    if not nl.Link(l, a.get(2)):
+    nl.AddInput(l, a.Get(3))
+    if not nl.Link(l, a.Get(2)):
         printerrln nl.Error(l)
         ret 1
     end

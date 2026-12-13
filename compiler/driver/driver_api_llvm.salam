@@ -286,7 +286,34 @@ func page_may_drop_images(opt &: Dr, a &: at.Ast, prog: int, path: str): bool:
     ret true
 end
 
+func llvm_link_salam_libc(lgr: lg.Logger, opt &: Dr, llpath: str, o &: lv.Options): int:
+    final_exe := o.output_file
+    g_ll_tmp_seq++
+    tobj := os.TempDir() + "/salam-obj-" + driver_pid() + "-" + time.NowMicros() + "-" +
+        g_ll_tmp_seq + ".o"
+    o.output_mode = lv.LV_OUT_OBJ
+    o.output_file = tobj.Copy()
+    mut obj_err := ""
+    orc := lv.NativeRunHeld(lgr, llpath, o, obj_err)
+    o.output_mode = lv.LV_OUT_EXEC
+    o.output_file = final_exe
+    if orc != 0:
+        if str.Len(obj_err) > 0:
+            lg.Log(lgr, lg.PH_DRIVER, lg.LOG_ERROR, obj_err)
+        end
+        ret orc
+    end
+    rc := builtin_link_mode(lgr, tobj, final_exe, opt.llvm_target, o, "builtin")
+    if not opt.keep_temp:
+        _rmo := os.Remove(tobj)
+    end
+    ret rc
+end
+
 func llvm_link_with_fallback(lgr: lg.Logger, opt &: Dr, llpath: str, o &: lv.Options): int:
+    if str.Equals(o.libc, "salam") and o.output_mode == lv.LV_OUT_EXEC and str.Len(opt.lib_kind) == 0:
+        ret llvm_link_salam_libc(lgr, opt, llpath, o)
+    end
     mut held := ""
     mut rc := lv.NativeRunHeld(lgr, llpath, o, held)
     if rc != 0 and o.output_mode == lv.LV_OUT_EXEC and str.Len(
@@ -332,6 +359,71 @@ func llvm_link_with_fallback(lgr: lg.Logger, opt &: Dr, llpath: str, o &: lv.Opt
     ret rc
 end
 
+func ll_program_links(
+    s &: sm.Sema,
+    lgr &: lg.Logger,
+    pack: lp.Langpack,
+    opt &: Dr,
+    a &: at.Ast,
+    prog: int,
+    lang: str,
+    table: cc.Table,
+    links &: Vector<str>,
+    kinds &: Vector<str>,
+    parse_lgr &: lg.Logger
+): bool:
+    g_native_skip = false
+    g_native_failed = false
+    g_native_target = opt.llvm_target
+    g_native_cc = ""
+    g_native_extra.Clear()
+    mut xl := ""
+    if EmbeddedExtralibs(opt.llvm_target, xl):
+        g_native_bundled = xl
+    end
+    if str.Len(opt.llvm_target) > 0:
+        pm.SetNativePlatform(pm.PlatformOfTriple(opt.llvm_target))
+        g_native_cc = "clang"
+        g_native_extra.Push("--target=" + opt.llvm_target)
+        mut nsr := ""
+        if sm.FindSysroot(opt.llvm_target, nsr):
+            g_native_extra.Push("--sysroot=" + nsr)
+        end
+    end
+    ll_gather_links(s, lgr, pack, opt.input, a, prog, lang, table, links, kinds, parse_lgr)
+    if g_native_failed:
+        ret false
+    end
+    native_expand(links, kinds)
+    ret true
+end
+
+func libc_early_gap(
+    s &: sm.Sema,
+    lgr &: lg.Logger,
+    pack: lp.Langpack,
+    opt &: Dr,
+    a &: at.Ast,
+    prog: int,
+    lang: str,
+    table: cc.Table
+): bool:
+    mut links := Vector {} as Vector<str>
+    mut kinds := Vector {} as Vector<str>
+    mut quiet := lg.New(lg.LOG_OFF, false)
+    g_native_probe = true
+    found := ll_program_links(s, lgr, pack, opt, a, prog, lang, table, links, kinds, quiet)
+    g_native_probe = false
+    if not found:
+        ret false
+    end
+    mut o := lv.OptionsDefault()
+    o.libc = opt.libc
+    o.link_libs = links
+    o.link_kinds = kinds
+    ret not libc_links_ok(lgr, o)
+end
+
 pub func Llvm(opt &: Dr): int:
     mut lgr := lg.New(opt.log_level, resolve_color(opt.color))
     pack := lp.Load(opt.lang)
@@ -342,6 +434,9 @@ pub func Llvm(opt &: Dr): int:
             lg.LOG_ERROR,
             co.Format1(i18.Tr("unknown language pack '%s'"), co.ArgStr(opt.lang))
         )
+        ret 2
+    end
+    if not libc_prepare(lgr, opt):
         ret 2
     end
     mut entry := lp.Entry(pack)
@@ -468,6 +563,8 @@ pub func Llvm(opt &: Dr): int:
     end
     mut s := sm.New(lgr, sf.path, lp.Code(modpack))
     sm.SetCc(s, table)
+    s.stop_on_system_libs = g_libc_auto and not g_libc_full_pass and lok and pok and files_ok
+    g_libc_full_pass = false
     if opt.ssr_server and lo.SsrPrepared(sf.path):
         each wid in lo.WebStateIds():
             s.layout_ids.Push(wid)
@@ -476,6 +573,17 @@ pub func Llvm(opt &: Dr): int:
     _pt_se := pf.Begin(pf.TP_SEMANTIC, opt.input)
     sok := sm.Run(s, a, prog)
     pf.End(pf.TP_SEMANTIC, _pt_se)
+    if s.needs_system_libs:
+        gap := libc_early_gap(s, lgr, pack, opt, a, prog, lp.Code(modpack), table)
+        sm.Free(s)
+        at.FreeAst(a)
+        if gap:
+            ret 2
+        end
+        g_libc_full_pass = true
+        opt.libc = "auto"
+        ret Llvm(opt)
+    end
     if not lok or not pok or not sok or not files_ok:
         lg.Log(
             lgr,
@@ -518,7 +626,7 @@ pub func Llvm(opt &: Dr): int:
     o.release = not opt.safe
     o.no_hw = str.Equals(opt.backend, "native")
     o.target_triple = opt.llvm_target
-    o.lib_paths = opt.lib_paths
+    o.lib_paths = opt.lib_paths.Copy()
     o.entry_symbol = opt.entry_symbol
     o.linker_script = opt.linker_script
     o.image_base = opt.image_base
@@ -560,6 +668,7 @@ pub func Llvm(opt &: Dr): int:
     o.lib_mode = is_lib
     o.protect = opt.protect
     o.static_pie = opt.static_pie
+    o.libc = opt.libc
     if opt.protect and target_is_freestanding(opt.llvm_target):
         lg.Log(
             lgr,
@@ -592,30 +701,17 @@ pub func Llvm(opt &: Dr): int:
     if o.output_mode == lv.LV_OUT_EXEC or is_lib:
         mut links := Vector {} as Vector<str>
         mut kinds := Vector {} as Vector<str>
-        g_native_skip = false
-        g_native_failed = false
-        g_native_target = opt.llvm_target
-        g_native_cc = ""
-        g_native_extra.Clear()
-        if str.Len(opt.llvm_target) > 0:
-            pm.SetNativePlatform(pm.PlatformOfTriple(opt.llvm_target))
-            g_native_cc = "clang"
-            g_native_extra.Push("--target=" + opt.llvm_target)
-            mut nsr := ""
-            if sm.FindSysroot(opt.llvm_target, nsr):
-                g_native_extra.Push("--sysroot=" + nsr)
-            end
-        end
-        ll_gather_links(
-            s, lgr, pack, opt.input, a, prog, lp.Code(modpack), table, links, kinds
-        )
-        if g_native_failed:
+        if not ll_program_links(
+            s, lgr, pack, opt, a, prog, lp.Code(modpack), table, links, kinds, lgr
+        ):
             ret 2
         end
-        native_expand(links, kinds)
         o.nlink = links.Len()
         o.link_libs = links
         o.link_kinds = kinds
+        if not libc_links_ok(lgr, o):
+            ret 2
+        end
         mut sr_triple := opt.llvm_target
         if str.Len(sr_triple) == 0:
             sr_triple = native_link_triple()
@@ -808,6 +904,8 @@ pub func Llvm(opt &: Dr): int:
             lgr, opt, o, opt.llvm_target, o.output_file, out.ll_src
         ):
             rc = 0
+        else g_libc_gap:
+            rc = 1
         else o.output_mode == lv.LV_OUT_EXEC and not is_lib and str.Equals(
             linker_mode(opt), "builtin"
         ):
@@ -877,7 +975,11 @@ pub func LlvmBuild(opt &: Dr): int:
         opt.llvm_emit = lv.LV_OUT_EXEC
     end
     opt.llvm_opt_level = build_opt_level(opt)
-    rc := Llvm(opt)
+    mut rc := Llvm(opt)
+    if rc != 0 and g_libc_auto and g_libc_gap:
+        libc_fall_back(lg.New(opt.log_level, resolve_color(opt.color)), opt, "the Salam libc cannot build it")
+        rc = Llvm(opt)
+    end
     if rc != 0 and rc != RC_LLVM_UNSUPPORTED and rc != RC_LLVM_LINK_FAILED and str.Len(
         opt.llvm_target
     ) > 0:

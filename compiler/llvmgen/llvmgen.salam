@@ -61,7 +61,8 @@ pub const LV_H_PIECE := 20
 pub const LV_H_STDIO := 21
 pub const LV_H_ALLOC := 22
 pub const LV_H_A64 := 23
-pub const LV_H_COUNT := 24
+pub const LV_H_STRTOD := 24
+pub const LV_H_COUNT := 25
 
 mut g_lv_inode64 := false
 
@@ -115,6 +116,7 @@ pub struct Options:
     pub mark_units: bool = false
     pub protect: bool = false
     pub static_pie: bool = false
+    pub libc: str = ""
     pub exports: Vector<str> = Vector {}
 end
 
@@ -152,6 +154,18 @@ pub struct LvStr:
     pub key: u64 = 0 as u64
 end
 
+struct LvNames:
+    pub names: Vector<str> = Vector {}
+    pub older: Vector<int> = Vector {}
+    pub head: HashMap<u64, int> = HashMap {}
+end
+
+struct LvFound:
+    pub names: LvNames = LvNames {}
+    pub sym: Vector<int> = Vector {}
+    pub pk: Vector<int> = Vector {}
+end
+
 struct LvDeclCtx:
     pub pkg_scope: int = 0
     pub lam: int = 0
@@ -168,6 +182,7 @@ pub struct Lv:
     pub div_check: bool = false
     pub locals: Vector<LvVar> = Vector {}
     pub strings: Vector<LvStr> = Vector {}
+    pub string_ix: LvNames = LvNames {}
     pub ret_ts: str = ""
     pub is_main: bool = false
     pub brk: Vector<str> = Vector {}
@@ -183,7 +198,12 @@ pub struct Lv:
     pub extern_names: Vector<str> = Vector {}
     pub pkg_scope: int = 0
     pub sig_ix: Vector<int> = Vector {}
-    pub emitted: Vector<str> = Vector {}
+    pub emitted: LvNames = LvNames {}
+    pub own_defs: HashMap<str, int> = HashMap {}
+    pub global_ix: LvNames = LvNames {}
+    pub plain_found: LvFound = LvFound {}
+    pub mangled_found: LvFound = LvFound {}
+    pub scope_ix: HashMap<int, int> = HashMap {}
     pub pkg_touched: Vector<int> = Vector {}
     pub cur_lambda: int = 0
     pub env_ref: str = ""
@@ -216,6 +236,7 @@ pub struct Lv:
     pub src_dir: str = ""
     pub triple: str = ""
     pub libc_glibc: bool = false
+    pub libc_salam: bool = false
     pub freestanding: bool = false
     pub alloc_fn: str = "@malloc"
     pub free_fn: str = "@free"
@@ -384,6 +405,7 @@ func new_lv0(): Lv:
     mut v := Lv {}
     v.locals = Vector {} as Vector<LvVar>
     v.strings = Vector {} as Vector<LvStr>
+    v.string_ix = LvNames {}
     v.brk = Vector {} as Vector<str>
     v.cont = Vector {} as Vector<str>
     v.loop_dmark = Vector {} as Vector<int>
@@ -391,7 +413,12 @@ func new_lv0(): Lv:
     v.globals = Vector {} as Vector<LvVar>
     v.gdefer = Vector {} as Vector<int>
     v.extern_names = Vector {} as Vector<str>
-    v.emitted = Vector {} as Vector<str>
+    v.emitted = LvNames {}
+    v.own_defs = HashMap {} as HashMap<str, int>
+    v.global_ix = LvNames {}
+    v.plain_found = LvFound {}
+    v.mangled_found = LvFound {}
+    v.scope_ix = HashMap {} as HashMap<int, int>
     v.pkg_touched = Vector {} as Vector<int>
     v.hneed = Vector {} as Vector<bool>
     repeat LV_H_COUNT in hi:
@@ -405,6 +432,10 @@ func free_lv(v &: Lv):
     irb.Free(v.ib)
     v.locals.Free()
     v.strings.Free()
+    v.string_ix.names.Free()
+    v.string_ix.older.Free()
+    v.string_ix.head.Free()
+    v.own_defs.Free()
     v.brk.Free()
     v.cont.Free()
     v.loop_dmark.Free()
@@ -412,11 +443,40 @@ func free_lv(v &: Lv):
     v.globals.Free()
     v.gdefer.Free()
     v.extern_names.Free()
-    v.emitted.Free()
+    v.emitted.names.Free()
+    v.emitted.older.Free()
+    v.emitted.head.Free()
+    v.global_ix.names.Free()
+    v.global_ix.older.Free()
+    v.global_ix.head.Free()
+    v.plain_found.names.names.Free()
+    v.plain_found.names.older.Free()
+    v.plain_found.names.head.Free()
+    v.plain_found.sym.Free()
+    v.plain_found.pk.Free()
+    v.mangled_found.names.names.Free()
+    v.mangled_found.names.older.Free()
+    v.mangled_found.names.head.Free()
+    v.mangled_found.sym.Free()
+    v.mangled_found.pk.Free()
+    v.scope_ix.Free()
     v.pkg_touched.Free()
     v.sig_ix.Free()
     v.hneed.Free()
     v.stdthunks.Free()
+end
+
+func after_package_name(ts: str, pn: str): int:
+    a := (ts as void*) as u8*
+    b := (pn as void*) as u8*
+    mut k := 0
+    until b[k] != 0 and a[k] == b[k]:
+        k++
+    end
+    if b[k] != 0 or (a[k] != 95 and a[k] != 46):
+        ret -1
+    end
+    ret k + 1
 end
 
 func ts_is_string_enum(s &: sm.Sema, ts: str): bool:
@@ -424,20 +484,25 @@ func ts_is_string_enum(s &: sm.Sema, ts: str): bool:
         ret false
     end
     mut esym := sm.LookupLocal(s, s.global, ts)
-    mut p := 0
-    until esym == 0 and p < sm.PackageCount(s):
-        pk := sm.PackageAt(s, p)
-        if pk != 0 and sm.SymAt(s, pk).kind == sm.SYM_PACKAGE and sm.SymAt(s, pk).members != 0:
-            pn := str.Len(
-                sm.SymAt(s, pk).pkgname
-            ) > 0 ? sm.SymAt(s, pk).pkgname : sm.SymAt(s, pk).name
-            pl := str.Len(pn)
-            if str.Len(ts) > pl and (ts[pl] == '_' or ts[pl] == '.') and str.StartsWith(ts, pn):
-                rest := str.Substr(ts, pl + 1, str.Len(ts) - pl - 1)
-                esym = sm.LookupLocal(s, sm.SymAt(s, pk).members, rest)
+    if esym == 0 and (idx_byte(ts, 95) >= 0 or idx_byte(ts, 46) >= 0):
+        mut p := 0
+        until esym == 0 and p < sm.PackageCount(s):
+            pk := sm.PackageAt(s, p)
+            p++
+            if pk == 0:
+                continue
+            end
+            sy := sm.SymAt(s, pk)
+            if sy.kind != sm.SYM_PACKAGE or sy.members == 0:
+                continue
+            end
+            pn := str.Len(sy.pkgname) > 0 ? sy.pkgname : sy.name
+            cut := after_package_name(ts, pn)
+            if cut >= 0:
+                rest := str.Substr(ts, cut, str.Len(ts) - cut)
+                esym = sm.LookupLocal(s, sy.members, rest)
             end
         end
-        p++
     end
     ret esym != 0 and sm.SymAt(s, esym).kind == sm.SYM_ENUM and
         sm.SymAt(s, esym).enum_val_kind == tok.TV_STRING
@@ -481,33 +546,6 @@ func is_array_ts(ts: str): bool:
         ret false
     end
     ret str.StartsWith(ts, "slice<") == false
-end
-
-func array_len(ts: str): i64:
-    n := str.Len(ts)
-    if n < 3 or byte_at(ts, 0) != 91:
-        ret 0
-    end
-    mut i := 1
-    mut v := 0 as i64
-    mut any := false
-    until i < n:
-        b := byte_at(ts, i)
-        if b == 93:
-            break
-        end
-        if b >= 48 and b <= 57:
-            v = v * (10 as i64) + ((b - 48) as i64)
-            any = true
-        else:
-            ret 0
-        end
-        i++
-    end
-    if not any:
-        ret 0
-    end
-    ret v
 end
 
 func poison(ts: str): Llv:

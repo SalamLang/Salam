@@ -17,10 +17,13 @@ import os
 import io
 import str
 import os.platform
+import filepath
 
 include dr "../driver/driver.salam"
+include cc "../condcomp.salam"
 include pth "../sal_path.salam"
 include pm "../pkgmgr/pkgmgr.salam"
+include lg "../logger.salam"
 
 func norm_arch(a: str): str:
     t := str.Lower(str.Trim(a))
@@ -186,6 +189,49 @@ else:
     end
 end
 
+func plat_router_ok(info: pm.PkgInfo): bool:
+    if not str.Equals(info.web_router, "hash"):
+        ret true
+    end
+    io.EPrintln(
+        i18.Tr(
+            "salam.toml: E310: router = \"hash\" cannot be used with a server rendered build; write router = \"history\" or web = \"spa\""
+        )
+    )
+    ret false
+end
+
+func plat_has_server_funcs(entry: str): bool:
+    dir := pth.PathDir(entry)
+    sdir := pth.PathJoin(dir, "server")
+    if os.IsDir(sdir):
+        each f in os.ListDir(sdir):
+            if str.EndsWith(f, ".salam"):
+                ret true
+            end
+        end
+    end
+    text := os.ReadFile(entry)
+    ret str.Contains(text, "server func") or str.Contains(text, "سرور تابع")
+end
+
+func plat_mode_notes(entry: str, info: pm.PkgInfo):
+    if str.Equals(info.web_router, "hash"):
+        io.EPrintln(
+            i18.Tr(
+                "salam.toml: W328: router = \"hash\" keeps this project from switching to web = \"ssr\"; write router = \"history\" when the host can serve every path"
+            )
+        )
+    end
+    if str.Equals(info.project_web, "ssr") and info.web_server.Len() == 0 and plat_has_server_funcs(entry):
+        io.EPrintln(
+            i18.Tr(
+                "salam.toml: W327: the server funcs need a live server, which web = \"static\" would not have; set server in [web] before switching"
+            )
+        )
+    end
+end
+
 func plat_one(opt &: dr.Dr, platform: str, dir: str, entry: str, info: pm.PkgInfo, run: bool): int:
     if opt.sign.on and (str.Equals(platform, "web") or str.Equals(platform, "js") or str.Equals(
         platform, "android"
@@ -218,6 +264,9 @@ func plat_one(opt &: dr.Dr, platform: str, dir: str, entry: str, info: pm.PkgInf
             opt.inputs.Push(str.Equals(entry, plat_entry(dir)) ? dir : entry)
         end
         if opt.ssr or str.Equals(info.project_web, "ssr"):
+            if not plat_router_ok(info):
+                ret 2
+            end
             opt.ssr = true
             opt.command = dr.CMD_LAYOUT_BUILD
             ret dr.SsrBuild(opt)
@@ -229,6 +278,18 @@ func plat_one(opt &: dr.Dr, platform: str, dir: str, entry: str, info: pm.PkgInf
             ret dr.Web(opt)
         end
         opt.command = dr.CMD_LAYOUT_BUILD
+        opt.prerender = str.Equals(info.project_web, "static")
+        opt.spa = str.Equals(info.project_web, "spa")
+        if opt.spa and plat_has_server_funcs(entry):
+            if plat_ssr_host():
+                opt.spa_dist = true
+                opt.command = dr.CMD_LAYOUT_BUILD
+                ret dr.SsrBuild(opt)
+            end
+            io.EPrintln(
+                i18.Tr("the server for a single page app is not built on Windows yet; run the server funcs on a host you choose and set 'server'")
+            )
+        end
         ret dr.LayoutBuild(opt)
     end
     if str.Equals(platform, "js"):
@@ -281,14 +342,27 @@ func check_one(opt &: dr.Dr, platform: str, entry: str, info: pm.PkgInfo): int:
     if str.Equals(platform, "web"):
         mut web := opt
         web.ui_target = 0
-        ret dr.CheckWebPage(web, entry, opt.ssr or str.Equals(info.project_web, "ssr"))
+        ssr := opt.ssr or str.Equals(info.project_web, "ssr")
+        if ssr and not plat_router_ok(info):
+            ret 2
+        end
+        plat_mode_notes(entry, info)
+        web.prerender = str.Equals(info.project_web, "static")
+        web.spa = str.Equals(info.project_web, "spa")
+        ret dr.CheckWebPage(web, entry, ssr)
     end
     if str.Equals(platform, "js"):
+        if str.Len(opt.llvm_target) == 0:
+            opt.llvm_target = cc.JS_TARGET
+        end
         ret -1
     end
     phone := str.Equals(platform, "android") or str.Equals(platform, "ios")
     if phone or plat_is_desktop(platform) or str.Equals(platform, "native"):
         if not phone and not str.Equals(info.project_type, "dsl") and not dr.IsPageEntry(entry):
+            if plat_is_desktop(platform) and plat_apply_target(opt, platform) != 0:
+                ret 2
+            end
             ret -1
         end
         mut desk := opt
@@ -312,24 +386,164 @@ func check_one(opt &: dr.Dr, platform: str, entry: str, info: pm.PkgInfo): int:
     ret 2
 end
 
+func check_platform(opt &: dr.Dr, platform: str, entry: str, info: pm.PkgInfo): int:
+    if str.Equals(platform, "all"):
+        if info.project_platforms.Len() == 0:
+            io.EPrintln("salam: --platform=all needs a [project] platforms list in salam.toml")
+            ret 2
+        end
+        mut worst := 0
+        repeat info.project_platforms.Len() in i:
+            p := info.project_platforms.Get(i)
+            println "== " + p
+            mut one := opt
+            mut rc := check_one(one, p, entry, info)
+            if rc < 0:
+                one.input = entry
+                rc = dr.Inspect(one)
+            end
+            if rc > worst:
+                worst = rc
+            end
+        end
+        ret worst
+    end
+    ret check_one(opt, platform, entry, info)
+end
+
+func check_apply_project(info: pm.PkgInfo):
+    dr.ApplyProjectWeb(info.web_router, info.web_base, info.web_server)
+    dr.ApplyProjectLint(info.lint_elements, info.lint_depth, info.lint_handler, info.lint_props)
+end
+
+func check_member_platform(opt &: dr.Dr, info: pm.PkgInfo): str:
+    platform := opt.platform
+    if str.Len(platform) == 0:
+        if opt.ui_target == 1:
+            ret "native"
+        end
+        if str.Equals(info.project_type, "dsl") and info.project_platforms.Len() > 0 and
+            not has_item(info.project_platforms, "web"):
+            ret info.project_platforms.Get(0)
+        end
+        ret "web"
+    end
+    if str.Equals(platform, "js"):
+        ret "web"
+    end
+    ret platform
+end
+
+func check_member(opt &: dr.Dr, file: str, root: str): int:
+    mut dir := filepath.Rel(os.Cwd(), root)
+    if str.Len(dir) == 0:
+        dir = root
+    end
+    entry := plat_entry(dir)
+    mut info := pm.PkgInfo {}
+    _ok := pm.ReadPackageInfo(dir, info)
+    check_apply_project(info)
+    platform := check_member_platform(opt, info)
+    dr.WarnProject(opt, dir)
+    dr.SetFocusFile(file)
+    mut one := opt
+    one.input = entry
+    one.quiet_ok = true
+    mut rc := check_platform(one, platform, entry, info)
+    if rc < 0:
+        rc = dr.Inspect(one)
+    end
+    seen := dr.FocusSeen()
+    served := dr.FocusHasServer()
+    if rc != 0:
+        ret rc
+    end
+    ssr := opt.ssr or str.Equals(info.project_web, "ssr")
+    if served and not ssr:
+        rc = dr.CheckServerFile(opt, entry, file)
+        if rc != 0:
+            ret rc
+        end
+    end
+    dr.SetFocusFile("")
+    if not seen:
+        mut alone := opt
+        alone.input = file
+        alone.no_entry_needed = true
+        ret dr.Inspect(alone)
+    end
+    dr.ReportClean(opt, file)
+    ret 0
+end
+
+func fix_member(opt &: dr.Dr, file: str, root: str): int:
+    mut quiet := opt
+    quiet.check_fix = false
+    quiet.log_level = lg.LOG_OFF
+    dr.FixRecord(opt)
+    lg.SetOnlyFile(file)
+    _first := check_member(quiet, file, root)
+    lg.SetOnlyFile("")
+    dr.FixApply()
+    mut again := opt
+    again.check_fix = false
+    ret check_member(again, file, root)
+end
+
+func check_loose(opt &: dr.Dr, file: str, info: pm.PkgInfo): int:
+    mut platform := opt.platform
+    if str.Len(platform) == 0:
+        if opt.ui_target == 1:
+            ret -1
+        end
+        listed := str.Equals(info.project_type, "dsl") and info.project_platforms.Len() > 0
+        if listed and not has_item(info.project_platforms, "web"):
+            platform = info.project_platforms.Get(0)
+        else not listed or not dr.IsPageEntry(file):
+            ret -1
+        else:
+            platform = "web"
+        end
+    else str.Equals(platform, "web") and not dr.IsPageEntry(file):
+        ret -1
+    end
+    ret check_platform(opt, platform, file, info)
+end
+
+func check_file(opt &: dr.Dr, file: str): int:
+    if not os.Exists(file):
+        ret -1
+    end
+    root := dr.ProjectRootOfFile(file)
+    if str.Len(root) > 0:
+        if dr.ProjectRoleFile(root, file):
+            ret check_member(opt, file, root)
+        end
+        opt.no_entry_needed = str.StartsWith(filepath.Abs(file), pth.PathJoin(root, "lib") + "/")
+    end
+    mut dir := str.Len(root) > 0 ? root : pth.PathDir(file)
+    if str.Len(dir) == 0:
+        dir = "."
+    end
+    mut info := pm.PkgInfo {}
+    _ok := pm.ReadPackageInfo(dir, info)
+    check_apply_project(info)
+    ret check_loose(opt, file, info)
+end
+
 func route_check(opt &: dr.Dr): int:
     if opt.inputs.Len() > 1:
         ret -1
     end
-    mut dir := plat_project_dir(opt)
-    mut entry := ""
-    in_dir := str.Len(dir) > 0
-    if in_dir:
-        entry = plat_entry(dir)
-    else:
-        entry = opt.inputs.Get(0)
-        dir = pth.PathDir(entry)
-        if str.Len(dir) == 0:
-            dir = "."
-        end
+    target := opt.inputs.Len() == 1 ? opt.inputs.Get(0) : opt.input
+    if str.Len(target) > 0 and not os.IsDir(target):
+        ret check_file(opt, target)
     end
+    dir := str.Len(target) > 0 ? target : "."
+    entry := plat_entry(dir)
     mut info := pm.PkgInfo {}
     _ok := pm.ReadPackageInfo(dir, info)
+    check_apply_project(info)
     mut platform := opt.platform
     if str.Len(platform) == 0:
         if opt.ui_target == 1:
@@ -340,32 +554,34 @@ func route_check(opt &: dr.Dr): int:
             platform = info.project_platforms.Get(0)
         else not dr.IsPageEntry(entry):
             ret -1
-        else listed or in_dir:
-            platform = "web"
         else:
-            ret -1
+            platform = "web"
         end
     end
-    if in_dir:
-        dr.WarnProject(opt, dir)
+    dr.WarnProject(opt, dir)
+    ret check_platform(opt, platform, entry, info)
+end
+
+func route_fix(opt &: dr.Dr): int:
+    if opt.inputs.Len() > 1:
+        ret -1
     end
-    if str.Equals(platform, "all"):
-        if info.project_platforms.Len() == 0:
-            io.EPrintln("salam: --platform=all needs a [project] platforms list in salam.toml")
-            ret 2
-        end
-        mut worst := 0
-        repeat info.project_platforms.Len() in i:
-            p := info.project_platforms.Get(i)
-            println "== " + p
-            rc := check_one(opt, p, entry, info)
-            if rc > worst:
-                worst = rc
-            end
-        end
-        ret worst
+    mut target := opt.inputs.Len() == 1 ? opt.inputs.Get(0) : opt.input
+    if str.Len(target) == 0 or os.IsDir(target):
+        target = plat_entry(str.Len(target) > 0 ? target : ".")
     end
-    ret check_one(opt, platform, entry, info)
+    if not os.Exists(target):
+        ret -1
+    end
+    root := dr.ProjectRootOfFile(target)
+    if str.Len(root) == 0:
+        ret -1
+    end
+    if not dr.ProjectRoleFile(root, target):
+        opt.no_entry_needed = str.StartsWith(filepath.Abs(target), pth.PathJoin(root, "lib") + "/")
+        ret -1
+    end
+    ret fix_member(opt, target, root)
 end
 
 func exec_platform(opt &: dr.Dr):
@@ -373,6 +589,8 @@ func exec_platform(opt &: dr.Dr):
     mut info := pm.PkgInfo {}
     if str.Len(dir) > 0:
         _ok := pm.ReadPackageInfo(dir, info)
+        dr.ApplyProjectWeb(info.web_router, info.web_base, info.web_server)
+        dr.ApplyProjectLint(info.lint_elements, info.lint_depth, info.lint_handler, info.lint_props)
     end
     if str.Len(opt.platform) == 0 and str.Equals(
         info.project_type, "dsl"
@@ -405,6 +623,8 @@ func route_platform(opt &: dr.Dr): int:
     if str.Len(dir) > 0:
         _ok := pm.ReadPackageInfo(dir, info)
         dr.WarnProject(opt, dir)
+        dr.ApplyProjectWeb(info.web_router, info.web_base, info.web_server)
+        dr.ApplyProjectLint(info.lint_elements, info.lint_depth, info.lint_handler, info.lint_props)
     end
     mut platform := opt.platform
     if str.Len(platform) == 0 and str.Len(opt.arch) > 0:

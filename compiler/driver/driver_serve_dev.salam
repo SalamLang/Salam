@@ -32,6 +32,7 @@ include src "../source.salam"
 include lp "../langpack.salam"
 include lx "../lexer/lexer.salam"
 include sm "../semantic/semantic.salam"
+include pm "../pkgmgr/pkgmgr.salam"
 
 mut g_dev_root := ""
 mut g_dev_out := ""
@@ -48,6 +49,9 @@ mut g_dev_lang := "en"
 mut g_dev_fwd := ""
 mut g_dev_spa := false
 mut g_dev_w := watcher.Watcher {}
+mut g_dev_px_prefix := Vector {} as Vector<str>
+mut g_dev_px_target := Vector {} as Vector<str>
+mut g_dev_px_strip := false
 
 func dev_quote(s: str): str:
     if SALAM_OS_WINDOWS:
@@ -389,8 +393,132 @@ func dev_send(ctx: i64, real: str):
     _ok := http.File(ctx, http.Own(ctx, str.Clone(real)), mime.MimeType(real))
 end
 
+func dev_proxy_rule(rule: str): bool:
+    sep := str.IndexOf(rule, "=")
+    if sep <= 0:
+        io.EPrintln("salam: --proxy '" + rule + "' must look like /api=http://127.0.0.1:8080")
+        ret false
+    end
+    mut prefix := str.Trim(str.Substr(rule, 0, sep))
+    target := str.Trim(str.Substr(rule, sep + 1, str.Len(rule) - sep - 1))
+    if not str.StartsWith(prefix, "/"):
+        io.EPrintln("salam: --proxy path '" + prefix + "' must start with /")
+        ret false
+    end
+    until str.Len(prefix) > 1 and str.EndsWith(prefix, "/"):
+        prefix = str.Substr(prefix, 0, str.Len(prefix) - 1)
+    end
+    if str.Len(prefix) <= 1 or str.Contains(prefix, "..") or str.Contains(prefix, "?"):
+        io.EPrintln(
+            "salam: --proxy path '" + prefix +
+                "' must name a folder such as /api, not the whole site"
+        )
+        ret false
+    end
+    if not (str.StartsWith(target, "http://") or str.StartsWith(
+        target, "https://"
+    )) or str.Contains(
+        target, " "
+    ):
+        io.EPrintln("salam: --proxy target '" + target + "' must be an http:// or https:// address")
+        ret false
+    end
+    if str.Contains(target, "?") or str.Contains(target, "#"):
+        io.EPrintln("salam: --proxy target '" + target + "' must not have a query or a fragment")
+        ret false
+    end
+    if str.Len(target) <= str.Len("https://") and str.EndsWith(target, "//"):
+        io.EPrintln("salam: --proxy target '" + target + "' has no host")
+        ret false
+    end
+    repeat g_dev_px_prefix.Len() in i:
+        if str.Equals(g_dev_px_prefix.Get(i), prefix):
+            io.EPrintln("salam: --proxy path '" + prefix + "' is given twice")
+            ret false
+        end
+    end
+    g_dev_px_prefix.Push(prefix)
+    g_dev_px_target.Push(target)
+    ret true
+end
+
+func dev_proxy_setup(rules: Vector<str>, strip: bool): bool:
+    g_dev_px_strip = strip
+    each rule in rules:
+        if not dev_proxy_rule(rule):
+            ret false
+        end
+    end
+    if g_dev_px_prefix.Len() > 0:
+        http.SetMaxBodyBytes(268435456)
+    end
+    ret true
+end
+
+func dev_proxy_from(opt: Dr, dir: str): bool:
+    mut rules := Vector {} as Vector<str>
+    mut strip := opt.serve_proxy_strip
+    if opt.serve_proxy.Len() > 0:
+        each r in opt.serve_proxy:
+            rules.Push(r)
+        end
+    else:
+        mut root := pm.FindProjectRoot(dir)
+        if str.Len(root) == 0:
+            root = dir
+        end
+        mut file_strip := false
+        if not pm.ReadServeProxy(root, rules, file_strip):
+            ret false
+        end
+        strip = strip or file_strip
+    end
+    ret dev_proxy_setup(rules, strip)
+end
+
+func dev_proxy_find(path: str): int:
+    mut best := -1
+    mut best_len := 0
+    repeat g_dev_px_prefix.Len() in i:
+        pre := g_dev_px_prefix.Get(i)
+        n := str.Len(pre)
+        bytes := path as u8 *
+        if str.StartsWith(path, pre) and (str.Len(path) == n or bytes[n] as int == 47) and
+            n > best_len:
+            best = i
+            best_len = n
+        end
+    end
+    ret best
+end
+
+func dev_proxy_say():
+    repeat g_dev_px_prefix.Len() in i:
+        println "salam: proxy " + g_dev_px_prefix.Get(i) + " -> " + g_dev_px_target.Get(i) +
+            (g_dev_px_strip ? " (prefix removed)" : "")
+    end
+end
+
+func dev_proxy_serve(ctx: i64, hit: int, raw: str):
+    target := g_dev_px_target.Get(hit)
+    if g_dev_px_strip:
+        cut := str.Len(g_dev_px_prefix.Get(hit))
+        _ok := http.ReverseProxy(
+            ctx, target, http.Own(ctx, str.Substr(raw, cut, str.Len(raw) - cut))
+        )
+    else:
+        _ok2 := http.ReverseProxy(ctx, target, raw)
+    end
+end
+
 func dev_handle(ctx: i64):
-    path := http.Own(ctx, http.UrlDecode(http.Path(ctx)))
+    raw := http.Path(ctx)
+    pxi := dev_proxy_find(raw)
+    if pxi >= 0:
+        dev_proxy_serve(ctx, pxi, raw)
+        ret
+    end
+    path := http.Own(ctx, http.UrlDecode(raw))
     http.SetHeader(ctx, "Cache-Control", "no-store")
     if str.Contains(path, "..") or str.Contains(path, "/.") or str.Contains(path, "\\"):
         http.SetStatus(ctx, 404)
@@ -652,6 +780,7 @@ func dev_serve(
     end
     dev_signals()
     _t := spawn(dev_watch)
+    dev_proxy_say()
     println "salam: serving " + entry + " at http://" + host + ":" + co.I64Toa(port as i64) +
         "/ (rebuilds on save, the page reloads itself; Ctrl+C to stop)"
     dev_idle()
@@ -682,6 +811,7 @@ func dev_serve_dir(dir: str, spa: str, lang: str, host: str, port: int): int:
     end
     dev_signals()
     _t := spawn(dev_watch)
+    dev_proxy_say()
     println "salam: serving " + dir + " at http://" + host + ":" + co.I64Toa(port as i64) +
         "/ (the page reloads when a file changes; Ctrl+C to stop)"
     dev_idle()

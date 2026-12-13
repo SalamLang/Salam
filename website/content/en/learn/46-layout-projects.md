@@ -200,6 +200,27 @@ Two `pub component` with the same name among `components/`, `main.salam` and the
 - Not read inside `components/`: hidden folders, `node_modules`, `build`, `dist`, `out`, `target`, `vendor`, `tests`, `test` and `__tests__`, any folder that has its own `main.salam` (another project), and files ending in `_test.salam` or `.test.salam`. The `pages/` folder is route files only.
 - Building one file that is not named `main.salam` (`salam build card.salam --platform=web`), the playground and layouts used from a Salam program work as before: nothing is imported unless you write `include`, and a repeated `pub` name only gives a warning.
 
+## One layout for every kind of site {#shape}
+
+A page project is written the same way whether it is served as static files, as a single page app or by a server. `salam init --type=dsl` writes the same files for all three; only `web` in `salam.toml` differs, so changing that one line switches the project.
+
+```
+salam.toml          web = "static" | "spa" | "ssr"; [web] router, base, server
+main.salam          the page frame around Outlet
+pages/              one route per file
+components/         one pub component per file, named after the file
+server/             server funcs and the types they return
+stores/             state that several components share, and the funcs that change it
+```
+
+Files in `server/` and `stores/` are read like `components/`, with no `include`. Their server funcs, structs and `pub` funcs and their globals are used by name from any page or component; a func without `pub` stays private to its file. A view in one of them is error E307.
+
+The compiler points at code that sits in the wrong place, as a warning for now: a server func outside `server/` (W307), a component in `main.salam` (W308), a file in `components/` whose pub component is not named after it or that holds two (W309), a helper component in a route file (W310) and a mutable global in a page or component file (W311).
+
+`salam new` writes a starter file in the right folder: `salam new page blog/[slug]`, `salam new component SiteFooter`, `salam new server Weather` and `salam new store cart`.
+
+`[web] router = "hash"` replaces `mode = "hash"` in `page:`, `[web] base` replaces `base`, and `[web] server` names the server that answers server funcs when the build has none. A `mode` in `page:` that disagrees with `router` is E264, and `router = "hash"` with `web = "ssr"` is E310.
+
 ## Try it yourself {#practice}
 
 - Combine two projects. Give the landing page a sign up form from project 3 under the plans, and make the Choose buttons fill in the plan name.

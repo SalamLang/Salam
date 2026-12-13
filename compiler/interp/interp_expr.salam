@@ -82,6 +82,53 @@ func place_view(ip &: Interp, a &: at.Ast, env: int, n: int, out &: Value): bool
     ret true
 end
 
+func through_memory(a &: at.Ast, n: int): bool:
+    mut cur := n
+    until true:
+        nd := at.At(a, cur)
+        if nd.kind == at.AST_INDEX:
+            ret true
+        end
+        if nd.kind != at.AST_MEMBER or nd.a == 0:
+            ret false
+        end
+        base := at.At(a, nd.a)
+        if base.kind != at.AST_THIS and str.EndsWith(base.type_str, "*"):
+            ret true
+        end
+        cur = nd.a
+    end
+end
+
+func memory_operator(ip &: Interp, a &: at.Ast, n: int): bool:
+    nd := at.At(a, n)
+    if nd.kind != at.AST_INDEX or nd.synthetic or nd.a == 0:
+        ret false
+    end
+    ts := at.At(a, nd.a).type_str
+    if str.StartsWith(ts, "Vector<"):
+        ret false
+    end
+    mut def := find_struct(ip, ts)
+    cut := str.Find(ts, "<")
+    if def == 0 and cut > 0:
+        def = find_struct(ip, str.Substr(ts, 0, cut))
+    end
+    ret def != 0 and (struct_method(a, def, "operator_index") != 0 or
+        struct_method(a, def, "operator_index_set") != 0) and through_memory(a, nd.a)
+end
+
+func memory_operator_target(ip &: Interp, a &: at.Ast, n: int): bool:
+    mut cur := n
+    until at.KindOf(a, cur) == at.AST_INDEX or at.KindOf(a, cur) == at.AST_MEMBER:
+        if memory_operator(ip, a, cur):
+            ret true
+        end
+        cur = at.At(a, cur).a
+    end
+    ret false
+end
+
 func pointee_view(ip &: Interp, a &: at.Ast, v: Value): Value:
     if v.kind == VAL_PTR and v.pe == PTR_STRUCT and v.pa != (0 as i64) and
         slot_kind(ip, v.s) == SLOT_STRUCT:
@@ -970,7 +1017,11 @@ func eval_node(ip &: Interp, a &: at.Ast, env: int, n: int): Value:
         ret member_value(ip, a, n, recvr)
     end
     if k == at.AST_INDEX:
-        mut iav := eval(ip, a, env, node.a)
+        mut iav := val_null()
+        placed := memory_operator(ip, a, n) and place_view(ip, a, env, node.a, iav)
+        if not placed and not ip.failed:
+            iav = eval(ip, a, env, node.a)
+        end
         if ip.failed:
             ret val_null()
         end
@@ -986,7 +1037,9 @@ func eval_node(ip &: Interp, a &: at.Ast, env: int, n: int): Value:
                 denv := find_def_env(ip, m)
                 mut ia := Vector {} as Vector<Value>
                 ia.Push(idx0)
-                iav = receiver_value(ip, a, node.a, iav)
+                if not placed:
+                    iav = receiver_value(ip, a, node.a, iav)
+                end
                 r := call_func(ip, a, m, denv != 0 ? denv : ip.globals, true, iav, ia)
                 ia.Free()
                 ret r

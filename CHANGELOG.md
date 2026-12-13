@@ -40,6 +40,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Changed
 
+- Smaller JavaScript from `--platform=js` and web builds (#4796): a string that is extended in a loop or a view (`s += part`) is written as one append instead of a temporary and an assignment. Over the example page projects, built minified, the scripts are 1.7% smaller and 2.3% smaller gzipped. The output of a program is unchanged.
 - Smaller JavaScript for web apps that repeat markup (#5034, #4796): in a minified web build (the default), markup that appears in more than one place, such as a shared component or a stateless layout wrapped around every route, is written once and the view code refers to it. The rendered HTML is unchanged. On a generated app with 17 routes whose layout holds a 400 line footer, `index.js` goes from 790 KB to 94 KB (304 KB to 32 KB gzipped). Apps with little repeated markup, such as the example projects, stay within a few hundred bytes of their old size.
 - With `--libc=salam`, `cbrt`, `exp2`, `sinh`, `cosh`, `tanh`, `asin` and `acos` are much faster: each has a short path in double precision that returns when rounding is certain and otherwise takes the old double-double one, so results are unchanged. These seven now return a quiet NaN for a signaling NaN argument. See docs/LIBC.md.
 - `--release` builds with `--libc=salam` take about half the time and give programs a quarter smaller: the native backend no longer compiles the libc functions a program never reaches. A hello world builds in 1.05 s instead of 2.16 s and is 28 KB instead of 37 KB; the 46 benchmark programs print the same output as before.
@@ -64,12 +65,15 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- The interpreter (`--backend=vm` and `--backend=tree`) passes a number, bool, string or pointer that lies in raw memory to a `&:` parameter by reference (`set(p.n, p)`, `bump(v[0])`): it was copied in and stored back when the function returned, so writes made meanwhile were not seen and then overwritten (#5359).
+- The interpreter (`--backend=vm` and `--backend=tree`) calls `operator_index` and `operator_index_set` of a struct in raw memory on the memory itself (`rows[0][1] = v`, `p.row[1]` through a pointer): a write was made on a copy and lost (#5358).
 - The interpreter (`--backend=vm` and `--backend=tree`) runs a method on a struct in raw memory on the memory itself, like a native build: it used to run on a copy that was stored back when the method returned, so `this` did not see writes made through other pointers meanwhile (a stop flag set by another thread, for one) and overwrote them. `this` handed on as a pointer (`ret this`, `this.me = this`, `list.Push(this)`, `this == other`, `mem.Free(this as void*)`) is now that pointer and not a copy of the struct (#5253).
 - `toml.Decode`, `toml.Valid`, `yaml.Decode`, `yaml.Parse`, `json.Decode` and `url.Parse` no longer leak what they had already built when they reject a text (#5335). `yaml.Parse` and `yaml.ToJSON` now always return a string the caller owns, `null`, `{}` and `[]` included.
 - With `--libc=salam`, `exp`, `exp2` and `pow` round a subnormal result once, so it is no longer one unit in the last place off now and then (#5362).
 - `examples/gui_ui_demo.salam` builds again: its link now writes `url`, not `href` (#5333). The `uiexamples` test section builds the pages at the top of `examples/`, so this cannot break unnoticed.
 - `--backend=vm` and `tree` use the stack size that `thread.SpawnStack` asks for when it is above 32 MB, up to 512 MB, so the thread can recurse deeper (64 MB allows 4096 calls instead of 2048). The limits are listed in docs/design/BACKENDS.md.
 - `salam check` of a file of a page project shows the error code, source line and caret again (#5311).
+- `salam check` of a file of a page project exits 1 for an error when logging is off (`--log-level=off`), and no longer reports an out of bounds index or a duplicate `id` that only its own check of an unused component made up.
 - A native build no longer reports E066 or E082 for a function or import that only an unused component uses (#5308).
 - Layout errors from `emit`, component arguments, `bind` and similar carry the file, line and column, and a wrong `emit` no longer also reports an empty function (#5307).
 - `{name}` of a loop variable inside a page string is now warned about, and E059 for a page loop points at the loop (#5306).

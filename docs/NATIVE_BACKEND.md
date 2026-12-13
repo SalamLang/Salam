@@ -195,7 +195,10 @@ The `i686` targets reuse the x86-64 pipeline with three additions.
   non-negative becomes unsigned. Other divisions call the libgcc helpers once
   per operand pair: the quotient comes from `__divdi3` (or `__udivdi3`) and a
   remainder of the same operands is the dividend minus quotient times divisor,
-  so `n % j` next to `n / j` costs one call. An `i64` converted to a float is
+  so `n % j` next to `n / j` costs one call. Each
+  call is guarded: when the high words of both operands are zero and the
+  divisor is not, one `div` gives the result and the call is skipped
+  (`SALAM_NG_OFF=dvfast`). An `i64` converted to a float is
   stored and loaded with x87 `fild`, which is exact and needs no call, unless
   range analysis shows it fits in 32 bits (then `cvtsi2sd` takes the low
   half). Variable shifts and the other conversions call libgcc. A call that

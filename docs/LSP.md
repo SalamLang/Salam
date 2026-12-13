@@ -30,7 +30,7 @@ salam lsp --version
 | Folding for blocks, comments and imports | `foldingRange` |
 | Formatting through the compiler's formatter, and indent after `:` | `formatting`, `rangeFormatting`, `onTypeFormatting` |
 | Quick fixes from the compiler itself: did-you-mean for names, fields and methods, add the missing `import`, remove an unused import, remove a `mut` that is never reassigned, prefix an unused name with `_`, turn a run of `if x == K` tests into a `switch` (when `switchLint` is on), add `pub` to a private field or method (in its own file), and rewrite `while`, `return`, `elif`, `for ... in`, `def`, `class`, `let` and `var` into Salam, spelled in the file's language | `codeAction` |
-| Extract the selected statements into a function (see [Refactoring](#refactoring)) | `codeAction`, `codeAction/resolve` |
+| Extract the selected statements into a function, or an expression into a variable (see [Refactoring](#refactoring)) | `codeAction`, `codeAction/resolve` |
 | Smart selection | `selectionRange` |
 
 Messages follow the editor's language: a Persian (`fa`) locale gets Persian
@@ -86,6 +86,17 @@ has errors is not refactored.
 
 On clients that resolve code actions, the list is cheap and the edit is built
 when you pick it.
+
+### Extract variable
+
+Select one expression and choose `Extract variable`. A new local (`value`, or
+`مقدار` in a Persian file) is declared on the line above the statement, with the
+selected expression as its value, and the selection is replaced by its name.
+Only that occurrence changes. It is refused when the move could change what the
+program does: the expression is only sometimes evaluated or is evaluated again
+and again (the right side of `and` and `or`, an `else` condition, an `until`
+condition), it is changed where it stands (an assignment target, a `&:`
+argument, a container that is grown), or a call would move across another one.
 
 ## Options
 

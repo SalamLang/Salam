@@ -262,6 +262,10 @@ func profile_render(opt &: dr.Dr): int:
     ret profile_write(opt, prof, path_stem(pth.PathBase(opt.input)))
 end
 
+func profile_save(path: str, text: str): bool:
+    ret io.WriteFile(path, text) == str.Len(text)
+end
+
 func profile_write(opt &: dr.Dr, prof &: flamegraph.Profile, stem: str): int:
     total := prof.Samples()
     if total == 0:
@@ -277,11 +281,11 @@ func profile_write(opt &: dr.Dr, prof &: flamegraph.Profile, stem: str): int:
         )
     end
     svg_path := str.Len(opt.profile_svg) > 0 ? opt.profile_svg : stem + ".flame.svg"
-    if io.WriteFile(svg_path, prof.Svg("Flame graph: " + stem)) < 0:
+    if not profile_save(svg_path, prof.Svg("Flame graph: " + stem)):
         profile_say_with("salam profile: cannot write '%s'", svg_path)
         ret 1
     end
-    if str.Len(opt.profile_folded) > 0 and io.WriteFile(opt.profile_folded, prof.Folded()) < 0:
+    if str.Len(opt.profile_folded) > 0 and not profile_save(opt.profile_folded, prof.Folded()):
         profile_say_with("salam profile: cannot write '%s'", opt.profile_folded)
         ret 1
     end
@@ -391,48 +395,81 @@ func profile_unescape(symbol: str): str:
     ret out
 end
 
+func encode_ident(name: str): str:
+    digits := "0123456789abcdef"
+    mut sb := str.NewBuilder()
+    n := str.Len(name)
+    repeat n in i:
+        c := byte_at(name, i)
+        if str.IsAsciiDigit(c) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122):
+            str.BufAppendChar(sb, c)
+        else c == 95:
+            str.BufAppend(sb, "__")
+        else:
+            str.BufAppendChar(sb, 95)
+            str.BufAppendChar(sb, byte_at(digits, c / 16))
+            str.BufAppendChar(sb, byte_at(digits, c % 16))
+        end
+    end
+    out := str.BufStr(sb)
+    str.BufFree(sb)
+    ret out
+end
+
+func decode_ident(text: str): str:
+    mut sb := str.NewBuilder()
+    n := str.Len(text)
+    mut i := 0
+    until i < n:
+        byte := escaped_byte(text, i)
+        if byte >= 0:
+            str.BufAppendChar(sb, byte)
+            i += 3
+        else byte_at(text, i) == 95 and i + 1 < n and byte_at(text, i + 1) == 95:
+            str.BufAppendChar(sb, 95)
+            i += 2
+        else:
+            str.BufAppendChar(sb, byte_at(text, i))
+            i++
+        end
+    end
+    out := str.BufStr(sb)
+    str.BufFree(sb)
+    ret out
+end
+
+func name_position(symbol: str, name: str): int:
+    if not str.StartsWith(symbol, "salam_"):
+        ret -1
+    end
+    code := encode_ident(name)
+    mut at := str.IndexFrom(symbol, code, 8)
+    until at >= 0:
+        end_at := at + str.Len(code)
+        if byte_at(
+            symbol, at - 1
+        ) == 95 and (end_at == str.Len(symbol) or byte_at(symbol, end_at) == 95):
+            ret at
+        end
+        at = str.IndexFrom(symbol, code, at + 1)
+    end
+    ret -1
+end
+
 func is_root_package(name: str): bool:
-    ret name == "main" or name == "ریشه"
+    ret name == "_main" or name == "main" or name == "ریشه"
 end
 
 func profile_qualifier(symbol: str, name: str): str:
-    if not str.StartsWith(symbol, "salam_"):
+    at := name_position(symbol, name)
+    if at < 0:
         ret ""
     end
-    plain := profile_unescape(symbol)
-    rest := str.Substr(plain, 6, str.Len(plain) - 6)
-    mut from := 0
-    mut at := str.IndexFrom(rest, name, from)
-    until at >= 0:
-        end_at := at + str.Len(name)
-        if (at == 0 or byte_at(
-            rest, at - 1
-        ) == 95) and (end_at == str.Len(rest) or byte_at(rest, end_at) == 95):
-            break
-        end
-        from = at + 1
-        at = str.IndexFrom(rest, name, from)
-    end
-    if at <= 0:
+    head := str.Substr(symbol, 6, at - 7)
+    if is_root_package(head):
         ret ""
     end
-    mut head := str.Substr(rest, 0, at)
-    until str.Len(head) > 0 and str.EndsWith(head, "_"):
-        head = str.Substr(head, 0, str.Len(head) - 1)
-    end
-    until str.Len(head) > 0 and str.StartsWith(head, "_"):
-        head = str.Substr(head, 1, str.Len(head) - 1)
-    end
-    parts := str.Split(str.Replace(head, "_", "."), ".")
-    mut out := ""
-    each part in parts:
-        if str.Len(part) == 0 or (str.Len(out) == 0 and is_root_package(part)):
-            continue
-        end
-        out += part + "."
-    end
-    parts.Free()
-    ret out
+    ret decode_ident(head) + "."
 end
 
 func profile_label(symbol: str, name: str): str:
@@ -446,6 +483,20 @@ func profile_label(symbol: str, name: str): str:
         ret name
     end
     ret profile_qualifier(symbol, name) + name
+end
+
+func profile_signature(sym: ProfileSymbol): str:
+    at := name_position(sym.symbol, sym.name)
+    if at >= 0:
+        from := at + str.Len(encode_ident(sym.name)) + 1
+        if from < str.Len(sym.symbol):
+            types := str.Replace(
+                str.Substr(sym.symbol, from, str.Len(sym.symbol) - from), "_ptr", "*"
+            )
+            ret "(" + decode_ident(str.Replace(types, "_", ",")) + ")"
+        end
+    end
+    ret ":" + sym.line
 end
 
 func profile_place(file: str, line: str, cwd: str): str:
@@ -475,8 +526,16 @@ func profile_name_frames(prof &: flamegraph.Profile, table: str):
     mut places := HashMap {} as HashMap<str, str>
     mut known := HashMap {} as HashMap<str, bool>
     mut names := Vector {} as Vector<str>
+    mut shared := HashMap {} as HashMap<str, int>
     each sym in symbols:
         label := profile_label(sym.symbol, sym.name)
+        shared.Put(label, shared.Has(label) ? shared.Get(label) + 1 : 1)
+    end
+    each sym in symbols:
+        mut label := profile_label(sym.symbol, sym.name)
+        if shared.Get(label) > 1:
+            label += profile_signature(sym)
+        end
         place := profile_place(sym.file, sym.line, cwd)
         known.Put(sym.symbol, true)
         prof.Relabel(sym.symbol, label, place)

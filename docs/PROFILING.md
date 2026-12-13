@@ -264,6 +264,8 @@ to the name and line in the source (`compiler/driver/driver_symbols.salam`, from
 the debug metadata the native backend reads), and the command relabels the
 samples with it: `util.Fib`, `Walker.Walk`, `جمع آوری`, each with `file:line`.
 The line is where the function is declared, not the line that was running.
+Overloads that would share a name carry their parameter types, as in
+`add(i32,i32)`.
 
 With inline expansion `perf` asks `addr2line` for the inlined frames, which
 carry only the bare source name. When two functions share that name, such a

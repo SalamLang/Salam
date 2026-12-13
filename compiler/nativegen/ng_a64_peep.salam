@@ -23,6 +23,8 @@ const A64_OFF_UMULL := 16384
 const A64_OFF_WFUSE := 32768
 const A64_OFF_NZ := 262144
 const A64_OFF_SXZ := 524288
+const A64_OFF_XADD := 67108864
+const A64_OFF_MADD := 8388608
 const A64_EXT_UXTW := 0x4000
 const A64_EXT_SXTW := 0xC000
 const A64_MULH_U := 512
@@ -97,6 +99,12 @@ func a64_off_bits(off: str): int:
     end
     if str.Contains(off, "a64sxz"):
         b |= A64_OFF_SXZ
+    end
+    if str.Contains(off, "a64xadd"):
+        b |= A64_OFF_XADD
+    end
+    if str.Contains(off, "a64madd"):
+        b |= A64_OFF_MADD
     end
     ret b
 end
@@ -603,15 +611,17 @@ func a64_fuse(g &: Ng, a &: A64):
         until k < n and g.mc.op[k] == M_NOP:
             k++
         end
-        if k >= n or a.skip[k] or g.mc.op[k] != M_ALU_RR or g.mc.mk[k] != MK_NONE or
-            g.mc.sz[k] != g.mc.sz[j] and not a64_low_fuse(g, j, k):
+        if k >= n or a.skip[k] or not (a64_sum_lea(g, k) or
+            (g.mc.op[k] == M_ALU_RR and g.mc.mk[k] == MK_NONE)) or
+                g.mc.sz[k] != g.mc.sz[j] and not a64_low_fuse(g, j, k):
             continue
         end
-        ck := g.mc.cc[k]
+        lea := g.mc.op[k] == M_LEA
+        ck := lea ? ALU_ADD : g.mc.cc[k]
         t := g.mc.r0[j]
         d := g.mc.r0[k]
-        x := a64_src(g, k)
-        y := g.mc.r1[k]
+        x := lea ? g.mc.mb[k] : a64_src(g, k)
+        y := lea ? g.mc.mi[k] : g.mc.r1[k]
         if not a64_gpr(t) or not a64_gpr(d) or not a64_gpr(x) or not a64_gpr(y) or x == y:
             continue
         end
@@ -625,9 +635,10 @@ func a64_fuse(g &: Ng, a &: A64):
         if other < 0 or not (ck == ALU_ADD or ck == ALU_SUB or (shf and commutes)):
             continue
         end
-        if flags_needed(g, k) or (d != t and not a64_dead_after(g, lpos, lin, k, t)):
+        if (not lea and flags_needed(g, k)) or (d != t and not a64_dead_after(g, lpos, lin, k, t)):
             continue
         end
+        g.mc.cc[k] = ck
         a.fu[k] = mul ? A64_FU_MADD : A64_FU_SHOP
         a.fa[k] = j
         a.fc[k] = other
@@ -635,6 +646,11 @@ func a64_fuse(g &: Ng, a &: A64):
     end
     lpos.Free()
     lin.Free()
+end
+
+func a64_sum_lea(g &: Ng, k: int): bool:
+    ret a64_on(g, A64_OFF_XADD) and g.mc.op[k] == M_LEA and g.mc.mk[k] == MK_BI and
+        g.mc.md[k] == (0 as i64) and g.mc.ms[k] == 1 and g.mc.mb[k] >= 0 and g.mc.mi[k] >= 0
 end
 
 func a64_low_fuse(g &: Ng, j: int, k: int): bool:

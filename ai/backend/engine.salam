@@ -202,7 +202,15 @@ func state_file(sid: str): str:
 end
 
 func save_state(
-    sid: str, agent: str, text: str, model: str, parts: str, system: str, tools: str, variant: str
+    sid: str,
+    agent: str,
+    text: str,
+    model: str,
+    parts: str,
+    system: str,
+    tools: str,
+    variant: str,
+    tried: int
 ):
     path := state_file(sid)
     if path.Len() == 0:
@@ -218,6 +226,7 @@ func save_state(
     m.Push(json.Member("system", system))
     m.Push(json.Member("tools", tools))
     m.Push(json.Member("variant", variant))
+    m.Push(json.MemberInt("tried", tried as i64))
     body := json.Object(m)
     part := path + ".tmp"
     if io.WriteFile(part, body) == body.Len():
@@ -227,6 +236,24 @@ func save_state(
     for_each_free(m)
     release(body)
     release(path)
+end
+
+func save_retry(
+    sid: str,
+    agent: str,
+    text: str,
+    model: str,
+    parts: str,
+    system: str,
+    tools: str,
+    tried: int,
+    at: i64
+):
+    _l := sync.Lock(LOCK)
+    if SESSION_PROMPT.Has(sid) and SESSION_RETRY_AT.Has(sid) and SESSION_RETRY_AT.Get(sid) == at:
+        save_state(sid, agent, text, model, parts, system, tools, "", tried)
+    end
+    _u := sync.Unlock(LOCK)
 end
 
 func for_each_free(items: Vector<str>):
@@ -271,6 +298,7 @@ func load_state(sid: str): bool:
     system := json.Get(data, "system")
     tools := json.Get(data, "tools")
     variant := json.Get(data, "variant")
+    tried := json.Get(data, "tried")
     release(data)
     _l := sync.Lock(LOCK)
     if not SESSION_PROMPT.Has(sid):
@@ -282,9 +310,10 @@ func load_state(sid: str): bool:
         SESSION_SYSTEM.Put(key, system)
         SESSION_TOOLS.Put(key, tools)
         SESSION_VARIANT.Put(key, variant)
-        SESSION_TRY.Put(key, 1)
+        SESSION_TRY.Put(key, tried.ToInt())
     end
     _u := sync.Unlock(LOCK)
+    release(tried)
     ret true
 end
 
@@ -616,7 +645,7 @@ func remember(
     end
     _u := sync.Unlock(LOCK)
     if fresh:
-        save_state(sid, agent, text, model, parts, system, tools, variant)
+        save_state(sid, agent, text, model, parts, system, tools, variant, 0)
     end
 end
 
@@ -1228,6 +1257,7 @@ pub func Retry(sid: str): bool:
         ret false
     end
     _a := call("POST", "/session/" + sid + "/abort", "{}", CALL_MS)
+    save_retry(sid, agent, text, model, parts, system, tools, tried + 1, now)
     println "engine turn failed, retrying with fallback", tried + 1, "of", pool
     remember(sid, agent, text, model, false, "", system, tools, "")
     ret post_prompt(sid, agent, text, model, parts, system, tools, "")

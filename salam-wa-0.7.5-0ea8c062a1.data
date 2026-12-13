@@ -108466,6 +108466,24 @@ err = Error.At(ErrorKind.UnexpectedEnd, "unexpected end of input", p)
 endpos = p
 ret str.BufStr(sb)
 end
+func _drop_texts(v: value.Value):
+if value.IsString(v):
+mem.Free(v.s as void*)
+else value.IsArray(v):
+repeat value.ArrayLen(v) in i:
+_drop_texts(value.ArrayGet(v, i))
+end
+else value.IsObject(v):
+each key, child in v.obj:
+_drop_texts(child)
+mem.Free(key as void*)
+end
+end
+end
+func _drop_tree(v &: value.Value):
+_drop_texts(v)
+value.ValueFree(v)
+end
 func _pval(s: str, i: int, endpos &: int, err &: Error): value.Value:
 ret _pval_d_n(s, str.ByteLen(s), i, endpos, err, 0)
 end
@@ -108491,6 +108509,10 @@ if c == 34:
 mut ep := p0
 text := _pstr_n(s, n, p0, ep, err)
 endpos = ep
+if err.message != "":
+mem.Free(text as void*)
+ret value.ValueNull()
+end
 ret value.ValueString(text)
 end
 if c == 123:
@@ -108507,23 +108529,39 @@ err = q >= n ? Error.At(
 ErrorKind.UnexpectedEnd, "unexpected end of input", q
 ) : Error.At(ErrorKind.Syntax, "expected object key", q)
 endpos = q
-ret out
+break
 end
 mut kend := q
 key := _pstr_n(s, n, q, kend, err)
-if err.message != "": endpos = kend ret out end
+if err.message != "":
+mem.Free(key as void*)
+endpos = kend
+break
+end
 q = _skip_ws_n(s, n, kend)
 if q >= n or _ub(bp, q) != 58:
 err = q >= n ? Error.At(
 ErrorKind.UnexpectedEnd, "unexpected end of input", q
 ) : Error.At(ErrorKind.Syntax, "expected ':'", q)
+mem.Free(key as void*)
 endpos = q
-ret out
+break
 end
 mut vend := q + 1
 v := _pval_d_n(s, n, q + 1, vend, err, depth + 1)
-if err.message != "": endpos = vend ret out end
+if err.message != "":
+mem.Free(key as void*)
+endpos = vend
+break
+end
+if value.ObjectHas(out, key):
+mut old := value.ObjectGet(out, key)
+_drop_tree(old)
 value.ObjectSet(out, key, v)
+mem.Free(key as void*)
+else:
+value.ObjectSet(out, key, v)
+end
 q = _skip_ws_n(s, n, vend)
 if q < n and _ub(bp, q) == 44:
 q++
@@ -108537,8 +108575,10 @@ err = q >= n ? Error.At(
 ErrorKind.UnexpectedEnd, "unexpected end of input", q
 ) : Error.At(ErrorKind.Syntax, "expected ',' or '}'", q)
 endpos = q
-ret out
+break
 end
+_drop_tree(out)
+ret value.ValueNull()
 end
 if c == 91:
 mut out := value.NewValueArray()
@@ -108550,7 +108590,10 @@ end
 until true:
 mut vend := q
 v := _pval_d_n(s, n, q, vend, err, depth + 1)
-if err.message != "": endpos = vend ret out end
+if err.message != "":
+endpos = vend
+break
+end
 value.ArrayPush(out, v)
 q = _skip_ws_n(s, n, vend)
 if q < n and _ub(bp, q) == 44:
@@ -108565,8 +108608,10 @@ err = q >= n ? Error.At(
 ErrorKind.UnexpectedEnd, "unexpected end of input", q
 ) : Error.At(ErrorKind.Syntax, "expected ',' or ']'", q)
 endpos = q
-ret out
+break
 end
+_drop_tree(out)
+ret value.ValueNull()
 end
 if p0 + 4 <= n and _match_at(bp, p0, _bp("true"), 4):
 endpos = p0 + 4
@@ -108587,6 +108632,7 @@ endpos = p0
 ret value.ValueNull()
 end
 numtext := __jdslice(s, p0, ep)
+defer mem.Free(numtext as void*)
 endpos = ep
 mut fits := true
 mut v := 0 as i64
@@ -108609,7 +108655,8 @@ fits = true
 n := str.ByteLen(text)
 mut i := 0
 mut neg := false
-if n > 0 and str.ByteSub(text, 0, 1) == "-":
+bp := _bp(text)
+if n > 0 and _ub(bp, 0) == 45:
 neg = true
 i = 1
 end
@@ -108619,7 +108666,7 @@ limit = 9223372036854775808 as u64
 end
 mut acc := 0 as u64
 until i < n:
-d := (str.ByteSub(text, i, 1).ToInt()) as u64
+d := (_ub(bp, i) - 48) as u64
 if acc > (limit - d) / 10:
 fits = false
 ret 0
@@ -108730,13 +108777,14 @@ end
 pub func Decode(text: str): value.Value throw:
 mut err := Error {}
 mut endpos := 0
-v := _pval(text, 0, endpos, err)
+mut v := _pval(text, 0, endpos, err)
 if err.message == "":
 p := _skip_ws(text, endpos)
 if p < str.ByteLen(text):
 err = Error.At(
 ErrorKind.Syntax, "trailing data after JSON value", p
 ).WithCode("json.trailing_data")
+_drop_tree(v)
 end
 end
 if err.message != "":
@@ -119166,6 +119214,44 @@ func _fail(err &: Error, kind: ErrorKind, message: str, at: int, code: str):
 if err.message != "": ret end
 err = Error.At(kind, message, at).WithCode(code)
 end
+func _fail_owned(err &: Error, kind: ErrorKind, message: str, at: int, code: str):
+if err.message != "":
+mem.Free(message as void*)
+ret
+end
+err = Error.At(kind, message, at).WithCode(code).OwnMessage()
+end
+func _drop_texts(v: value.Value):
+if value.IsString(v):
+mem.Free(v.s as void*)
+else value.IsArray(v):
+repeat value.ArrayLen(v) in i:
+_drop_texts(value.ArrayGet(v, i))
+end
+else value.IsObject(v):
+each key, child in v.obj:
+_drop_texts(child)
+mem.Free(key as void*)
+end
+end
+end
+func _drop_tree(v &: value.Value):
+_drop_texts(v)
+value.ValueFree(v)
+end
+func _drop_path(path &: Vector<str>):
+repeat path.Len() in i:
+mem.Free(path.Get(i) as void*)
+end
+path.Free()
+end
+func _set_key(root &: value.Value, key: str, item: value.Value):
+if value.ObjectHas(root, key):
+value.ObjectSet(root, key, item)
+else:
+value.ObjectSet(root, str.Clone(key), item)
+end
+end
 func _is_digit(c: int): bool: ret c >= 48 and c <= 57 end
 func _is_bare_key_char(c: int): bool:
 ret _is_digit(c) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 45 or c == 95
@@ -119202,7 +119288,7 @@ p := _skip_inline_ws(s, n, i)
 if p >= n: ret true end
 c := _ub(_bp(s), p)
 if c == 10 or c == 13 or c == 35: ret true end
-_fail(
+_fail_owned(
 err,
 ErrorKind.Syntax,
 "expected the end of the line after " + what,
@@ -119297,6 +119383,13 @@ q++
 end
 ret q
 end
+func _bad_escape(s: str, p: int, what: str, err &: Error):
+seq := _tsub(s, p, 2)
+_fail_owned(
+err, ErrorKind.Syntax, "invalid " + what + " '" + seq + "'", p, "toml.invalid_escape"
+)
+mem.Free(seq as void*)
+end
 func _append_basic_escape(s: str, n: int, p: int, sb &: str.StringBuilder, err &: Error): int:
 if p + 1 >= n:
 _fail(
@@ -119316,25 +119409,13 @@ else e == 117 or e == 85:
 cnt := e == 117 ? 4 : 8
 cp := _hexn(s, n, p + 2, cnt)
 if cp < 0 or cp > 0x10FFFF or (cp >= 0xD800 and cp <= 0xDFFF):
-_fail(
-err,
-ErrorKind.Syntax,
-"invalid unicode escape '" + _tsub(s, p, 2) + "'",
-p,
-"toml.invalid_escape"
-)
+_bad_escape(s, p, "unicode escape", err)
 ret n
 end
 str.BufAppendCp(sb, cp)
 ret p + 2 + cnt
 else:
-_fail(
-err,
-ErrorKind.Syntax,
-"invalid escape '" + _tsub(s, p, 2) + "'",
-p,
-"toml.invalid_escape"
-)
+_bad_escape(s, p, "escape", err)
 ret n
 end
 ret p + 2
@@ -119512,25 +119593,13 @@ else e == 117 or e == 85:
 cnt := e == 117 ? 4 : 8
 cp := _hexn(s, n, p + 2, cnt)
 if cp < 0 or cp > 0x10FFFF or (cp >= 0xD800 and cp <= 0xDFFF):
-_fail(
-err,
-ErrorKind.Syntax,
-"invalid unicode escape '" + _tsub(s, p, 2) + "'",
-p,
-"toml.invalid_escape"
-)
+_bad_escape(s, p, "unicode escape", err)
 ret ""
 end
 str.BufAppendCp(sb, cp)
 p += cnt
 else:
-_fail(
-err,
-ErrorKind.Syntax,
-"invalid escape '" + _tsub(s, p, 2) + "'",
-p,
-"toml.invalid_escape"
-)
+_bad_escape(s, p, "escape", err)
 ret ""
 end
 p += 2
@@ -119606,14 +119675,15 @@ end
 end
 end
 func _dotted(path: Vector<str>, count: int): str:
-mut out := ""
+mut sb := str.NewBuilder()
+defer str.BufFree(sb)
 mut i := 0
 until i < count:
-if i > 0: out += "." end
-out += path.Get(i)
+if i > 0: str.BufAppendChar(sb, 46) end
+str.BufAppend(sb, path.Get(i))
 i++
 end
-ret out
+ret str.BufStr(sb)
 end
 func _kind_name(v: value.Value): str:
 if value.IsObject(v): ret "a table" end
@@ -119701,7 +119771,9 @@ mut i := 0
 c0 := _ub(bp, 0)
 if c0 == 43 or c0 == 45: i = 1 end
 rest := tok.Substr(i, n - i)
-if rest == "inf" or rest == "nan": ret true end
+special := rest == "inf" or rest == "nan"
+mem.Free(rest as void*)
+if special: ret true end
 start := i
 i = _scan_digits(tok, n, i)
 if not _digits_ok(tok, start, i, 10): ret false end
@@ -119726,7 +119798,7 @@ mut fits := true
 if base > 0:
 v := _parse_int_base(tok, 2, base, false, fits)
 if not fits:
-_fail(
+_fail_owned(
 err,
 ErrorKind.OutOfRange,
 "the integer " + tok + " does not fit in 64 bits",
@@ -119737,6 +119809,7 @@ end
 ret value.ValueInt(v)
 end
 clean := str.Replace(tok, "_", "")
+defer mem.Free(clean as void*)
 if clean == "inf" or clean == "+inf": ret value.ValueFloat(_pos_inf()) end
 if clean == "-inf": ret value.ValueFloat(_neg_inf()) end
 if clean == "nan" or clean == "+nan" or clean == "-nan": ret value.ValueFloat(_nan_val()) end
@@ -119749,7 +119822,7 @@ mut first := 0
 if c0 == 43 or c0 == 45: first = 1 end
 v := _parse_int_base(clean, first, 10, neg, fits)
 if not fits:
-_fail(
+_fail_owned(
 err,
 ErrorKind.OutOfRange,
 "the integer " + tok + " does not fit in 64 bits",
@@ -119778,19 +119851,31 @@ ret value.ValueNull()
 end
 bp := _bp(s)
 c := _ub(bp, p0)
-if c == 34: ret value.ValueString(_parse_basic_string(s, n, p0, endpos, err)) end
-if c == 39: ret value.ValueString(_parse_literal_string(s, n, p0, endpos, err)) end
+if c == 34:
+text := _parse_basic_string(s, n, p0, endpos, err)
+if err.message != "": ret value.ValueNull() end
+ret value.ValueString(text)
+end
+if c == 39:
+text := _parse_literal_string(s, n, p0, endpos, err)
+if err.message != "": ret value.ValueNull() end
+ret value.ValueString(text)
+end
 if c == 91: ret _parse_array(s, n, p0, endpos, err, depth) end
 if c == 123: ret _parse_inline_table(s, n, p0, endpos, err, depth) end
 mut ep := p0
 tok := _scan_bare_token(s, n, p0, ep)
 endpos = ep
 if tok.Len() == 0:
+mem.Free(tok as void*)
 _fail(err, ErrorKind.Syntax, "expected a value", p0, "toml.expected_value")
 ret value.ValueNull()
 end
-if tok == "true": ret value.ValueBool(true) end
-if tok == "false": ret value.ValueBool(false) end
+if tok == "true" or tok == "false":
+truth := tok == "true"
+mem.Free(tok as void*)
+ret value.ValueBool(truth)
+end
 if _looks_datetime(tok):
 if tok.Len() == 10 and ep + 3 < n and _ub(bp, ep) == 32 and _is_digit(
 _ub(bp, ep + 1)
@@ -119798,30 +119883,37 @@ _ub(bp, ep + 1)
 mut ep2 := ep + 1
 clock := _scan_bare_token(s, n, ep + 1, ep2)
 endpos = ep2
-ret value.ValueString(tok + " " + clock)
+joined := tok + " " + clock
+mem.Free(tok as void*)
+mem.Free(clock as void*)
+ret value.ValueString(joined)
 end
 ret value.ValueString(tok)
 end
+defer mem.Free(tok as void*)
 if _valid_number(tok): ret _parse_number(tok, p0, err) end
-_fail(err, ErrorKind.Syntax, "invalid value '" + tok + "'", p0, "toml.invalid_value")
-err = err.OwnMessage()
+_fail_owned(err, ErrorKind.Syntax, "invalid value '" + tok + "'", p0, "toml.invalid_value")
 ret value.ValueNull()
 end
 func _parse_array(s: str, n: int, i: int, endpos &: int, err &: Error, depth: int): value.Value:
 mut out := value.NewValueArray()
 bp := _bp(s)
 mut p := _skip_loose(s, n, i + 1)
+mut closed := true
 until true:
-if p >= n: break end
+if p >= n:
+closed = false
+break
+end
 if _ub(bp, p) == 93:
 endpos = p + 1
-ret out
+break
 end
 mut vend := p
 item := _parse_value_d(s, n, p, vend, err, depth + 1)
 if err.message != "":
 endpos = vend
-ret out
+break
 end
 value.ArrayPush(out, item)
 p = _skip_loose(s, n, vend)
@@ -119831,46 +119923,56 @@ continue
 end
 if p < n and _ub(bp, p) == 93:
 endpos = p + 1
-ret out
+break
 end
 if p < n:
 _fail(
 err, ErrorKind.Syntax, "expected ',' or ']' in the array", p, "toml.expected_comma"
 )
 endpos = p
-ret out
+break
 end
 end
+if not closed:
 _fail(err, ErrorKind.UnexpectedEnd, "the array is not closed", i, "toml.unclosed_array")
 endpos = n
+end
+if err.message != "":
+_drop_tree(out)
+ret value.ValueNull()
+end
 ret out
 end
 func _descend(
 root &: value.Value, path: Vector<str>, idx: int, child &: value.Value, at: int, err &: Error
 ): bool:
 key := path.Get(idx)
+if not value.ObjectHas(root, key):
 child = value.NewValueObject()
-if not value.ObjectHas(root, key): ret true end
+ret true
+end
 child = value.ObjectGet(root, key)
 if value.IsObject(child): ret true end
 if value.IsArray(child) and value.ArrayLen(child) > 0 and value.IsObject(
 value.ArrayGet(child, value.ArrayLen(child) - 1)
 ): ret true end
-_fail(
+name := _dotted(path, idx + 1)
+_fail_owned(
 err,
 ErrorKind.TypeMismatch,
-"'" + _dotted(path, idx + 1) + "' is " + _kind_name(child) + ", not a table",
+"'" + name + "' is " + _kind_name(child) + ", not a table",
 at,
 "toml.not_a_table"
 )
+mem.Free(name as void*)
 ret false
 end
 func _store(root &: value.Value, key: str, child &: value.Value, item: value.Value):
 if value.IsArray(child):
 value.ArraySet(child, value.ArrayLen(child) - 1, item)
-value.ObjectSet(root, key, child)
+_set_key(root, key, child)
 else:
-value.ObjectSet(root, key, item)
+_set_key(root, key, item)
 end
 end
 func _inner(child: value.Value): value.Value:
@@ -119883,41 +119985,39 @@ root &: value.Value, path: Vector<str>, idx: int, leaf: value.Value, at: int, er
 key := path.Get(idx)
 if idx == path.Len() - 1:
 if value.ObjectHas(root, key):
-_fail(
+name := _dotted(path, idx + 1)
+_fail_owned(
 err,
 ErrorKind.AlreadyExists,
-"duplicate key '" + _dotted(path, idx + 1) + "'",
+"duplicate key '" + name + "'",
 at,
 "toml.duplicate_key"
 )
+mem.Free(name as void*)
 ret false
 end
-value.ObjectSet(root, key, leaf)
+_set_key(root, key, leaf)
 ret true
 end
-mut child := value.NewValueObject()
+mut child := value.ValueNull()
 if not _descend(root, path, idx, child, at, err): ret false end
 mut item := _inner(child)
 if not _put(item, path, idx + 1, leaf, at, err): ret false end
 _store(root, key, child, item)
 ret true
 end
-func _parse_inline_table(s: str, n: int, i: int, endpos &: int, err &: Error, depth: int): value.Value:
-mut out := value.NewValueObject()
+func _parse_inline_entry(
+out &: value.Value, s: str, n: int, i: int, p &: int, err &: Error, depth: int
+): bool:
 bp := _bp(s)
-mut p := _skip_inline_ws(s, n, i + 1)
-if p < n and _ub(bp, p) == 125:
-endpos = p + 1
-ret out
-end
-until true:
 p = _skip_inline_ws(s, n, p)
 kstart := p
 mut kend := p
-path := _parse_key_path(s, n, p, kend, err)
+mut path := _parse_key_path(s, n, p, kend, err)
+defer _drop_path(path)
 if err.message != "":
-endpos = kend
-ret out
+p = kend
+ret false
 end
 p = _skip_inline_ws(s, n, kend)
 if p >= n or _ub(bp, p) != 61:
@@ -119930,25 +120030,31 @@ i,
 "toml.unclosed_table"
 )
 else:
-_fail(
-err, ErrorKind.Syntax, "expected '=' after the key", p, "toml.expected_equals"
-)
+_fail(err, ErrorKind.Syntax, "expected '=' after the key", p, "toml.expected_equals")
 end
-endpos = p
-ret out
+ret false
 end
-p++
-mut vend := p
-v := _parse_value_d(s, n, p, vend, err, depth + 1)
-if err.message != "":
-endpos = vend
-ret out
-end
+mut vend := p + 1
+mut v := _parse_value_d(s, n, p + 1, vend, err, depth + 1)
+p = vend
+if err.message != "": ret false end
 if not _put(out, path, 0, v, kstart, err):
-endpos = vend
+_drop_tree(v)
+ret false
+end
+ret true
+end
+func _parse_inline_table(s: str, n: int, i: int, endpos &: int, err &: Error, depth: int): value.Value:
+mut out := value.NewValueObject()
+bp := _bp(s)
+mut p := _skip_inline_ws(s, n, i + 1)
+if p < n and _ub(bp, p) == 125:
+endpos = p + 1
 ret out
 end
-p = _skip_inline_ws(s, n, vend)
+until true:
+if not _parse_inline_entry(out, s, n, i, p, err, depth): break end
+p = _skip_inline_ws(s, n, p)
 if p < n and _ub(bp, p) == 44:
 p++
 continue
@@ -119974,69 +120080,77 @@ p,
 "toml.expected_comma"
 )
 end
-endpos = p
-ret out
+break
 end
+endpos = p
+_drop_tree(out)
+ret value.ValueNull()
+end
+func _fail_wrong_table(path: Vector<str>, found: value.Value, want: str, at: int, err &: Error):
+name := _dotted(path, path.Len())
+_fail_owned(
+err,
+ErrorKind.TypeMismatch,
+"'" + name + "' is " + _kind_name(found) + ", not " + want,
+at,
+"toml.not_a_table"
+)
+mem.Free(name as void*)
 end
 func _open_table(
 root &: value.Value, path: Vector<str>, idx: int, is_array: bool, at: int, err &: Error
 ): bool:
 key := path.Get(idx)
 if idx < path.Len() - 1:
-mut child := value.NewValueObject()
+mut child := value.ValueNull()
 if not _descend(root, path, idx, child, at, err): ret false end
 mut item := _inner(child)
 if not _open_table(item, path, idx + 1, is_array, at, err): ret false end
 _store(root, key, child, item)
 ret true
 end
-name := _dotted(path, path.Len())
 has := value.ObjectHas(root, key)
 existing := value.ObjectGet(root, key)
 if is_array:
-mut arr := value.NewValueArray()
+mut arr := value.ValueNull()
 if has:
 if not value.IsArray(existing):
-_fail(
-err,
-ErrorKind.TypeMismatch,
-"'" + name + "' is " + _kind_name(existing) + ", not an array of tables",
-at,
-"toml.not_a_table"
-)
+_fail_wrong_table(path, existing, "an array of tables", at, err)
 ret false
 end
 arr = existing
+else:
+arr = value.NewValueArray()
 end
 value.ArrayPush(arr, value.NewValueObject())
-value.ObjectSet(root, key, arr)
+_set_key(root, key, arr)
 ret true
 end
 if not has:
-value.ObjectSet(root, key, value.NewValueObject())
+_set_key(root, key, value.NewValueObject())
 ret true
 end
 if not value.IsObject(existing):
-_fail(
-err,
-ErrorKind.TypeMismatch,
-"'" + name + "' is " + _kind_name(existing) + ", not a table",
-at,
-"toml.not_a_table"
-)
+_fail_wrong_table(path, existing, "a table", at, err)
 ret false
 end
 ret true
 end
 func _path_key(path: Vector<str>): str:
-mut out := ""
+mut sb := str.NewBuilder()
+defer str.BufFree(sb)
 mut i := 0
 until i < path.Len():
 k := path.Get(i)
-out = out + conv.FormatInt(k.Len() as i64) + ":" + k + ";"
+size_text := conv.FormatInt(k.Len() as i64)
+str.BufAppend(sb, size_text)
+mem.Free(size_text as void*)
+str.BufAppendChar(sb, 58)
+str.BufAppend(sb, k)
+str.BufAppendChar(sb, 59)
 i++
 end
-ret out
+ret str.BufStr(sb)
 end
 func _forget_below(defined &: HashMap<str, bool>, prefix: str):
 mut drop := Vector {} as Vector<str>
@@ -120045,8 +120159,67 @@ if str.StartsWith(k, prefix): drop.Push(k) end
 end
 each k in drop:
 defined.Remove(k)
+mem.Free(k as void*)
 end
 drop.Free()
+end
+func _header_closed(
+s: str, n: int, start: int, hend: int, is_array: bool, after &: int, err &: Error
+): bool:
+bp := _bp(s)
+mut q := _skip_inline_ws(s, n, hend)
+mut closed := q < n and _ub(bp, q) == 93
+if is_array: closed = q + 1 < n and _ub(bp, q) == 93 and _ub(bp, q + 1) == 93 end
+if not closed:
+mut want := "']'"
+if is_array: want = "']]'" end
+if q >= n:
+_fail(
+err,
+ErrorKind.UnexpectedEnd,
+"the table header is not closed",
+start,
+"toml.unclosed_header"
+)
+else:
+_fail_owned(
+err,
+ErrorKind.Syntax,
+"expected " + want + " to close the table header",
+q,
+"toml.unclosed_header"
+)
+end
+ret false
+end
+q += is_array ? 2 : 1
+after = q
+ret _end_of_line(s, n, q, "the table header", err)
+end
+func _define_table(
+defined &: HashMap<str, bool>, path: Vector<str>, is_array: bool, start: int, err &: Error
+): bool:
+key := _path_key(path)
+if is_array:
+_forget_below(defined, key)
+mem.Free(key as void*)
+ret true
+end
+if defined.Has(key):
+mem.Free(key as void*)
+name := _dotted(path, path.Len())
+_fail_owned(
+err,
+ErrorKind.AlreadyExists,
+"the table [" + name + "] is defined twice",
+start,
+"toml.duplicate_table"
+)
+mem.Free(name as void*)
+ret false
+end
+defined.Put(key, true)
+ret true
 end
 func _read_header(
 root &: value.Value,
@@ -120066,54 +120239,64 @@ is_array = true
 hstart++
 end
 mut hend := hstart
-path := _parse_key_path(s, n, hstart, hend, err)
-if err.message != "": ret n end
-mut q := _skip_inline_ws(s, n, hend)
-mut closed := q < n and _ub(bp, q) == 93
-if is_array: closed = q + 1 < n and _ub(bp, q) == 93 and _ub(bp, q + 1) == 93 end
-if not closed:
-mut want := "']'"
-if is_array: want = "']]'" end
+mut path := _parse_key_path(s, n, hstart, hend, err)
+mut q := n
+if err.message != "" or not _header_closed(
+s, n, start, hend, is_array, q, err
+) or not _define_table(
+defined, path, is_array, start, err
+) or not _open_table(
+root, path, 0, is_array, start, err
+):
+_drop_path(path)
+ret n
+end
+_drop_path(cur_path)
+cur_path = path
+ret q
+end
+func _read_pair(
+root &: value.Value, text: str, n: int, p &: int, cur_path: Vector<str>, err &: Error
+): bool:
+bp := _bp(text)
+kstart := p
+mut kend := p
+mut keypath := _parse_key_path(text, n, p, kend, err)
+defer _drop_path(keypath)
+if err.message != "": ret false end
+mut q := _skip_inline_ws(text, n, kend)
+if q >= n or _ub(bp, q) != 61:
 if q >= n:
 _fail(
 err,
 ErrorKind.UnexpectedEnd,
-"the table header is not closed",
-start,
-"toml.unclosed_header"
-)
-else:
-_fail(
-err,
-ErrorKind.Syntax,
-"expected " + want + " to close the table header",
+"expected '=' after the key",
 q,
-"toml.unclosed_header"
+"toml.expected_equals"
 )
-end
-ret n
-end
-q += is_array ? 2 : 1
-if not _end_of_line(s, n, q, "the table header", err): ret n end
-key := _path_key(path)
-if is_array:
-_forget_below(defined, key)
 else:
-if defined.Has(key):
-_fail(
-err,
-ErrorKind.AlreadyExists,
-"the table [" + _dotted(path, path.Len()) + "] is defined twice",
-start,
-"toml.duplicate_table"
-)
-ret n
+_fail(err, ErrorKind.Syntax, "expected '=' after the key", q, "toml.expected_equals")
 end
-defined.Put(key, true)
+ret false
 end
-if not _open_table(root, path, 0, is_array, start, err): ret n end
-cur_path = path
-ret q
+q++
+mut vend := q
+mut v := _parse_value_d(text, n, q, vend, err, 0)
+if err.message != "": ret false end
+mut full := Vector {} as Vector<str>
+defer full.Free()
+each seg in cur_path:
+full.Push(seg)
+end
+each seg in keypath:
+full.Push(seg)
+end
+if not _end_of_line(text, n, vend, "the value", err) or not _put(root, full, 0, v, kstart, err):
+_drop_tree(v)
+ret false
+end
+p = _skip_loose(text, n, vend)
+ret true
 end
 func _decode(text: str, err &: Error): value.Value:
 mut root := value.NewValueObject()
@@ -120127,45 +120310,20 @@ mut defined := HashMap {} as HashMap<str, bool>
 until p < n:
 if _ub(bp, p) == 91:
 q := _read_header(root, text, n, p, defined, cur_path, err)
-if err.message != "": ret root end
+if err.message != "": break end
 p = _skip_loose(text, n, q)
 continue
 end
-kstart := p
-mut kend := p
-keypath := _parse_key_path(text, n, p, kend, err)
-if err.message != "": ret root end
-mut q := _skip_inline_ws(text, n, kend)
-if q >= n or _ub(bp, q) != 61:
-if q >= n:
-_fail(
-err,
-ErrorKind.UnexpectedEnd,
-"expected '=' after the key",
-q,
-"toml.expected_equals"
-)
-else:
-_fail(
-err, ErrorKind.Syntax, "expected '=' after the key", q, "toml.expected_equals"
-)
+if not _read_pair(root, text, n, p, cur_path, err): break end
 end
-ret root
+_drop_path(cur_path)
+each k, _ in defined:
+mem.Free(k as void*)
 end
-q++
-mut vend := q
-v := _parse_value_d(text, n, q, vend, err, 0)
-if err.message != "": ret root end
-if not _end_of_line(text, n, vend, "the value", err): ret root end
-mut full := Vector {} as Vector<str>
-each seg in cur_path:
-full.Push(seg)
-end
-each seg in keypath:
-full.Push(seg)
-end
-if not _put(root, full, 0, v, kstart, err): ret root end
-p = _skip_loose(text, n, vend)
+defined.Free()
+if err.message != "":
+_drop_tree(root)
+ret value.ValueNull()
 end
 ret root
 end
@@ -120338,8 +120496,11 @@ end
 @fa "معتبر"
 pub func Valid(text: str): bool:
 mut err := Error {}
-_decode(text, err)
-ret err.message == ""
+mut v := _decode(text, err)
+ok := err.message == ""
+_drop_tree(v)
+err.Release()
+ret ok
 end
 @en "Encode"
 @fa "کدگذاری"
@@ -120942,7 +121103,7 @@ code := _ub(bp, i)
 mut good := _is_alpha(code)
 if i > 0 and (_is_digit(code) or code == 43 or code == 45 or code == 46): good = true end
 if not good:
-throw _url_err(raw, ErrorKind.Syntax, "invalid " + _byte_desc(code) + " in scheme", i).OwnMessage()
+throw _bad_byte(raw, "invalid ", code, " in scheme", i)
 end
 end
 end
@@ -120952,7 +121113,10 @@ mut i := from
 until i < stop:
 code := _ub(bp, i)
 if not _name_char(code) and not (allow_colon and code == 58):
-throw _url_err(raw, ErrorKind.Syntax, "invalid " + _byte_desc(code) + " in " + what, i).OwnMessage()
+desc := _byte_desc(code)
+message := "invalid " + desc + " in " + what
+mem.Free(desc as void*)
+throw _url_err(raw, ErrorKind.Syntax, message, i).OwnMessage()
 end
 i++
 end
@@ -120965,7 +121129,7 @@ mut i := from
 until i < stop:
 code := _ub(bp, i)
 if not _is_digit(code):
-throw _url_err(raw, ErrorKind.Syntax, "invalid " + _byte_desc(code) + " in port", i).OwnMessage()
+throw _bad_byte(raw, "invalid ", code, " in port", i)
 end
 port = port * 10 + (code - 48)
 if port > 65535:
@@ -120983,6 +121147,12 @@ if _ub(bp, i) == code: ret i end
 i++
 end
 ret -1
+end
+func _bad_byte(raw: str, what: str, code: int, tail: str, at: int): Error:
+desc := _byte_desc(code)
+message := what + desc + tail
+mem.Free(desc as void*)
+ret _url_err(raw, ErrorKind.Syntax, message, at).OwnMessage()
 end
 func _parse_authority(raw: str, from: int, stop: int, u &: URL) throw:
 bp := _bp(raw)
@@ -121011,21 +121181,16 @@ mut j := hs + 1
 until j < close:
 code := _ub(bp, j)
 if _hexval(code) < 0 and code != 58 and code != 46:
-throw _url_err(
-raw, ErrorKind.Syntax, "invalid " + _byte_desc(code) + " in IPv6 address", j
-).OwnMessage()
+throw _bad_byte(raw, "invalid ", code, " in IPv6 address", j)
 end
 j++
 end
 u.host = raw.Substr(hs + 1, close - hs - 1)
 if close + 1 < stop:
 if _ub(bp, close + 1) != 58:
-throw _url_err(
-raw,
-ErrorKind.Syntax,
-"unexpected " + _byte_desc(_ub(bp, close + 1)) + " after the IPv6 address",
-close + 1
-).OwnMessage()
+throw _bad_byte(
+raw, "unexpected ", _ub(bp, close + 1), " after the IPv6 address", close + 1
+)
 end
 port_at = close + 1
 end
@@ -121095,21 +121260,23 @@ end
 if slash < 0: ret "" end
 ret p.Substr(0, slash + 1)
 end
-@en "Parse"
-@fa "تجزیه نشانی"
-pub func Parse(raw: str): URL throw:
+func _drop_parts(u &: URL):
+if u.scheme.Len() > 0: mem.Free(u.scheme as void*) end
+if u.userinfo.Len() > 0: mem.Free(u.userinfo as void*) end
+if u.host.Len() > 0: mem.Free(u.host as void*) end
+if u.path.Len() > 0: mem.Free(u.path as void*) end
+if u.raw_query.Len() > 0: mem.Free(u.raw_query as void*) end
+if u.fragment.Len() > 0: mem.Free(u.fragment as void*) end
+end
+func _is_file_scheme(scheme: str): bool:
+lower := str.Lower(scheme)
+file := lower == "file"
+mem.Free(lower as void*)
+ret file
+end
+func _parse_parts(raw: str, u &: URL) throw:
 n := raw.Len()
-if n == 0:
-throw _url_err(raw, ErrorKind.InvalidArgument, "empty URL", 0)
-end
 bp := _bp(raw)
-repeat n in i:
-code := _ub(bp, i)
-if code <= 32 or code == 127:
-throw _url_err(raw, ErrorKind.Syntax, "invalid " + _byte_desc(code), i).OwnMessage()
-end
-end
-mut u := URL {}
 mut stop := n
 hash := _index_from(raw, 35, 0, n)
 if hash >= 0:
@@ -121141,13 +121308,35 @@ if has_authority:
 mut aend := _index_from(raw, 47, pos, stop)
 if aend < 0: aend = stop end
 try _parse_authority(raw, pos, aend, u)
-if u.host == "" and str.Lower(u.scheme) != "file":
+if u.host == "" and not _is_file_scheme(u.scheme):
 throw _url_err(raw, ErrorKind.Syntax, "missing host", pos)
 end
 pos = aend
 end
 try _check_escapes(raw, pos, stop)
 if stop > pos: u.path = raw.Substr(pos, stop - pos) end
+end
+@en "Parse"
+@fa "تجزیه نشانی"
+pub func Parse(raw: str): URL throw:
+n := raw.Len()
+if n == 0:
+throw _url_err(raw, ErrorKind.InvalidArgument, "empty URL", 0)
+end
+bp := _bp(raw)
+repeat n in i:
+code := _ub(bp, i)
+if code <= 32 or code == 127:
+throw _bad_byte(raw, "invalid ", code, "", i)
+end
+end
+mut u := URL {}
+try:
+try _parse_parts(raw, u)
+catch e:
+_drop_parts(u)
+throw e
+end
 ret u
 end
 @en "HostPort"
@@ -128509,12 +128698,18 @@ end
 @en "Object"
 @fa "شیء"
 pub func Object(members: Vector<str>): str:
-ret "{".Concat(str.Join(members, ", ")).Concat("}")
+joined := str.Join(members, ", ")
+out := "{" + joined + "}"
+mem.Free(joined as void*)
+ret out
 end
 @en "Array"
 @fa "آرایه"
 pub func Array(items: Vector<str>): str:
-ret "[".Concat(str.Join(items, ", ")).Concat("]")
+joined := str.Join(items, ", ")
+out := "[" + joined + "]"
+mem.Free(joined as void*)
+ret out
 end
 package yaml
 @en "Get"
@@ -128640,13 +128835,21 @@ package yaml
 if not SALAM_KERNEL:
 import encoding.value
 import encoding.json
+import mem
+import str
 @en "Decode"
 @fa "کدگشایی"
 pub func Decode(text: str): value.Value throw:
+doc := ToJSON(text)
+defer mem.Free(doc as void*)
 try:
-ret json.Decode(ToJSON(text))
+ret json.Decode(doc)
 catch e:
-throw Error.New(e.kind, e.message).WithCode(e.code).Wrap("yaml")
+kind := e.kind
+code := e.code
+message := str.Clone(e.message)
+e.Release()
+throw Error.New(kind, message).WithCode(code).Wrap("yaml").OwnMessage()
 end
 end
 @en "Encode"
@@ -128796,19 +128999,15 @@ ret -1
 end
 func _key_to_json_string(raw: str): str:
 k := str.Trim(raw)
-mut out := ""
+defer mem.Free(k as void *)
 first := k.Len() >= 1 ? _ub(_bp(k), 0) : 0
-if first == 34:
-r := _unescape_dq(k, 0)
-out = _json_str_literal(r.value)
-else first == 39:
-r := _unescape_sq(k, 0)
-out = _json_str_literal(r.value)
-else:
-out = _json_str_literal(k)
-end
-mem.Free(k as void *)
+if first == 34 or first == 39:
+r := first == 34 ? _unescape_dq(k, 0) : _unescape_sq(k, 0)
+out := _json_str_literal(r.value)
+mem.Free(r.value as void *)
 ret out
+end
+ret _json_str_literal(k)
 end
 func _kv_join(key_json: str, v: str): str:
 mut sb := str.NewBuilder()
@@ -128819,14 +129018,35 @@ str.BufAppend(sb, v)
 mem.Free(key_json as void *)
 ret str.BufStr(sb)
 end
+func _drop_all(parts &: Vector<str>):
+repeat parts.Len() in i:
+mem.Free(parts.Get(i) as void *)
+end
+parts.Free()
+end
+func _joined_object(members &: Vector<str>, next: int, ok: bool): _YR:
+out := Object(members)
+_drop_all(members)
+ret _YR { value = out, next = next, ok = ok }
+end
+func _joined_array(items &: Vector<str>, next: int, ok: bool): _YR:
+out := Array(items)
+_drop_all(items)
+ret _YR { value = out, next = next, ok = ok }
+end
+func _literal(value: str, next: int, ok: bool): _YR:
+ret _YR { value = str.Clone(value), next = next, ok = ok }
+end
 func _parse_node(lines: Vector<str>, li0: int, min_indent: int): _YR:
 n := lines.Len()
 li := _skip_noise(lines, li0)
-if li >= n: ret _YR { value = "null", next = li } end
+if li >= n: ret _literal("null", li, true) end
 content := _content(lines.Get(li))
+defer mem.Free(content as void *)
 ind := _indent_of(content)
-if ind < min_indent: ret _YR { value = "null", next = li0 } end
+if ind < min_indent: ret _literal("null", li0, true) end
 t := str.TrimLeft(content)
+defer mem.Free(t as void *)
 if _is_seq_item(t): ret _parse_seq(lines, li, ind) end
 if _key_colon_pos(t) >= 0: ret _parse_map(lines, li, ind) end
 ret _parse_leaf(lines, li, t)
@@ -128838,12 +129058,10 @@ keypart := str.TrimRight(khead)
 mem.Free(khead as void *)
 key_json := _key_to_json_string(keypart)
 mem.Free(keypart as void *)
-mut rest := ""
-if kc + 1 < keyval_text.Len():
 rtail := keyval_text.Substr(kc + 1, keyval_text.Len() - kc - 1)
-rest = str.TrimLeft(rtail)
+rest := str.TrimLeft(rtail)
 mem.Free(rtail as void *)
-end
+defer mem.Free(rest as void *)
 n := lines.Len()
 if rest == "":
 nxt := _skip_noise(lines, li + 1)
@@ -128858,147 +129076,136 @@ mem.Free(nt as void *)
 mem.Free(ncontent as void *)
 if allow:
 child := _parse_node(lines, li + 1, nind)
-ret _YR {
-value = _kv_join(key_json, child.value), next = child.next, ok = child.ok
-}
+joined := _kv_join(key_json, child.value)
+mem.Free(child.value as void *)
+ret _YR { value = joined, next = child.next, ok = child.ok }
 end
 end
 ret _YR { value = _kv_join(key_json, "null"), next = li + 1 }
 end
 leaf := _parse_leaf(lines, li, rest)
-ret _YR { value = _kv_join(key_json, leaf.value), next = leaf.next, ok = leaf.ok }
+joined := _kv_join(key_json, leaf.value)
+mem.Free(leaf.value as void *)
+ret _YR { value = joined, next = leaf.next, ok = leaf.ok }
 end
-func _parse_map(lines: Vector<str>, li: int, ind: int): _YR:
-n := lines.Len()
-members := Vector {} as Vector<str>
-defer members.Free()
-mut cur := li
-mut ok := true
-until cur < n:
-cur = _skip_noise(lines, cur)
-if cur >= n: break end
+func _map_member(lines: Vector<str>, cur: int, ind: int, members &: Vector<str>, ok &: bool): int:
 content := _content(lines.Get(cur))
-ci := _indent_of(content)
-if ci != ind: break end
+defer mem.Free(content as void *)
+if _indent_of(content) != ind: ret -1 end
 t := str.TrimLeft(content)
-if _key_colon_pos(t) < 0: break end
+defer mem.Free(t as void *)
+if _key_colon_pos(t) < 0: ret -1 end
 e := _parse_map_entry_text(lines, cur, t, ind)
 members.Push(e.value)
 if e.ok == false: ok = false end
-cur = e.next
+ret e.next
 end
-out := Object(members)
-ret _YR { value = out, next = cur, ok = ok }
+func _parse_map_rest(lines: Vector<str>, li: int, ind: int, members &: Vector<str>, ok &: bool): int:
+n := lines.Len()
+mut cur := li
+until cur < n:
+cur = _skip_noise(lines, cur)
+if cur >= n: break end
+next := _map_member(lines, cur, ind, members, ok)
+if next < 0: break end
+cur = next
+end
+ret cur
+end
+func _parse_map(lines: Vector<str>, li: int, ind: int): _YR:
+mut members := Vector {} as Vector<str>
+mut ok := true
+cur := _parse_map_rest(lines, li, ind, members, ok)
+ret _joined_object(members, cur, ok)
 end
 func _parse_map_inline(lines: Vector<str>, li: int, first_rest: str, ind: int): _YR:
-members := Vector {} as Vector<str>
-defer members.Free()
+mut members := Vector {} as Vector<str>
 e0 := _parse_map_entry_text(lines, li, first_rest, ind)
 members.Push(e0.value)
 mut ok := e0.ok
-n := lines.Len()
-mut cur := e0.next
-until cur < n:
-cur = _skip_noise(lines, cur)
-if cur >= n: break end
-content := _content(lines.Get(cur))
-ci := _indent_of(content)
-if ci != ind: break end
-t := str.TrimLeft(content)
-if _key_colon_pos(t) < 0: break end
-e := _parse_map_entry_text(lines, cur, t, ind)
-members.Push(e.value)
-if e.ok == false: ok = false end
-cur = e.next
+cur := _parse_map_rest(lines, e0.next, ind, members, ok)
+ret _joined_object(members, cur, ok)
 end
-out := Object(members)
-ret _YR { value = out, next = cur, ok = ok }
-end
-func _parse_seq(lines: Vector<str>, li: int, ind: int): _YR:
-n := lines.Len()
-items := Vector {} as Vector<str>
-defer items.Free()
-mut cur := li
-mut ok := true
-until cur < n:
-cur = _skip_noise(lines, cur)
-if cur >= n: break end
+func _seq_item(lines: Vector<str>, cur: int, ind: int, items &: Vector<str>, ok &: bool): int:
 content := _content(lines.Get(cur))
-ci := _indent_of(content)
-if ci != ind: break end
+defer mem.Free(content as void *)
+if _indent_of(content) != ind: ret -1 end
 t := str.TrimLeft(content)
-if _is_seq_item(t) == false: break end
-mut rest := ""
-if t.Len() > 2: rest = str.TrimLeft(t.Substr(2, t.Len() - 2)) end
+defer mem.Free(t as void *)
+if _is_seq_item(t) == false: ret -1 end
+tail := t.Len() > 2 ? t.Substr(2, t.Len() - 2) : str.Clone("")
+rest := str.TrimLeft(tail)
+mem.Free(tail as void *)
+defer mem.Free(rest as void *)
 if rest == "":
 nxt := _skip_noise(lines, cur + 1)
-mut consumed := false
-if nxt < n:
+if nxt < lines.Len():
 ncontent := _content(lines.Get(nxt))
 nind := _indent_of(ncontent)
+mem.Free(ncontent as void *)
 if nind > ind:
 child := _parse_node(lines, cur + 1, nind)
 items.Push(child.value)
 if child.ok == false: ok = false end
-cur = child.next
-consumed = true
+ret child.next
 end
 end
-if consumed == false:
-items.Push("null")
-cur++
+items.Push(str.Clone("null"))
+ret cur + 1
 end
-else:
-kc := _key_colon_pos(rest)
-if kc >= 0:
-mp := _parse_map_inline(lines, cur, rest, ind + 2)
-items.Push(mp.value)
-if mp.ok == false: ok = false end
-cur = mp.next
-else:
-leaf := _parse_leaf(lines, cur, rest)
-items.Push(leaf.value)
-if leaf.ok == false: ok = false end
-cur = leaf.next
+sub := _key_colon_pos(
+rest
+) >= 0 ? _parse_map_inline(lines, cur, rest, ind + 2) : _parse_leaf(lines, cur, rest)
+items.Push(sub.value)
+if sub.ok == false: ok = false end
+ret sub.next
 end
+func _parse_seq(lines: Vector<str>, li: int, ind: int): _YR:
+n := lines.Len()
+mut items := Vector {} as Vector<str>
+mut cur := li
+mut ok := true
+until cur < n:
+cur = _skip_noise(lines, cur)
+if cur >= n: break end
+next := _seq_item(lines, cur, ind, items, ok)
+if next < 0: break end
+cur = next
 end
-end
-out := Array(items)
-ret _YR { value = out, next = cur, ok = ok }
+ret _joined_array(items, cur, ok)
 end
 func _parse_leaf(lines: Vector<str>, li: int, text: str): _YR:
 n0 := text.Len()
-if n0 == 0: ret _YR { value = "null", next = li + 1 } end
-c0 := text.Substr(0, 1)
-if c0 == "|" or c0 == ">":
+if n0 == 0: ret _literal("null", li + 1, true) end
+c0 := _ub(_bp(text), 0)
+if c0 == 124 or c0 == 62:
 ret _parse_block_scalar(lines, li, text)
 end
-if c0 == `"`:
-r := _unescape_dq(text, 0)
-ret _YR { value = _json_str_literal(r.value), next = li + 1, ok = r.ok }
+if c0 == 34 or c0 == 39:
+r := c0 == 34 ? _unescape_dq(text, 0) : _unescape_sq(text, 0)
+lit := _json_str_literal(r.value)
+mem.Free(r.value as void *)
+ret _YR { value = lit, next = li + 1, ok = r.ok }
 end
-if c0 == "'":
-r := _unescape_sq(text, 0)
-ret _YR { value = _json_str_literal(r.value), next = li + 1, ok = r.ok }
-end
-if c0 == "[" or c0 == "{":
+if c0 == 91 or c0 == 123:
 g := _gather_flow_text(lines, li, text)
 fv := _flow_value(g.value, 0, 0)
+mem.Free(g.value as void *)
 ret _YR { value = fv.value, next = g.next, ok = fv.ok }
 end
 tok := _bool_or_null_token(text)
-if tok != "NOMATCH": ret _YR { value = tok, next = li + 1 } end
+if tok != "NOMATCH": ret _literal(tok, li + 1, true) end
 if _looks_numeric(text):
-mut nt := text
-if nt.StartsWith("+"): nt = nt.Substr(1, nt.Len() - 1) end
-ret _YR { value = nt, next = li + 1 }
+if text.StartsWith("+"):
+ret _YR { value = text.Substr(1, text.Len() - 1), next = li + 1 }
+end
+ret _literal(text, li + 1, true)
 end
 ret _YR { value = _json_str_literal(text), next = li + 1 }
 end
 func _truncate_to_first_doc(text: str): str:
-lines := text.Split("\n")
-defer lines.Free()
-out_lines := Vector {} as Vector<str>
+mut lines := text.Split("\n")
+mut out_lines := Vector {} as Vector<str>
 defer out_lines.Free()
 mut started := false
 n := lines.Len()
@@ -129021,17 +129228,16 @@ end
 i++
 end
 out := str.Join(out_lines, "\n")
-repeat n in k:
-mem.Free(lines.Get(k) as void *)
-end
+out_lines.Free()
+_drop_all(lines)
 ret out
 end
 func _parse_document(text: str): _YR:
 t := _truncate_to_first_doc(text)
-lines := t.Split("\n")
+mut lines := t.Split("\n")
 mem.Free(t as void *)
-defer lines.Free()
 r := _parse_node(lines, 0, 0)
+_drop_all(lines)
 ret r
 end
 func _json_unescape(inner: str): str:
@@ -129449,7 +129655,9 @@ n := lines.Len()
 until depth > 0:
 cur++
 if cur >= n: break end
-piece := str.TrimLeft(_content(lines.Get(cur)))
+content := _content(lines.Get(cur))
+piece := str.TrimLeft(content)
+mem.Free(content as void*)
 str.BufAppend(sb, " ")
 str.BufAppend(sb, piece)
 depth += _flow_depth_delta(piece, 0)
@@ -129488,31 +129696,35 @@ p++
 end
 ret p
 end
+func _trimmed_piece(s: str, from: int, stop: int): str:
+piece := s.Substr(from, stop - from)
+out := str.Trim(piece)
+mem.Free(piece as void*)
+ret out
+end
 func _flow_key(s: str, i: int): _YR:
 n := s.Len()
 bp := _bp(s)
 if i < n and _ub(bp, i) == 34: ret _unescape_dq(s, i) end
 if i < n and _ub(bp, i) == 39: ret _unescape_sq(s, i) end
 e := _flow_bare_end(s, i)
-ret _YR { value = str.Trim(s.Substr(i, e - i)), next = e }
+ret _YR { value = _trimmed_piece(s, i, e), next = e }
 end
 func _flow_scalar(s: str, i: int): _YR:
 n := s.Len()
 bp := _bp(s)
-if i < n and _ub(bp, i) == 34:
-r := _unescape_dq(s, i)
-ret _YR { value = _json_str_literal(r.value), next = r.next, ok = r.ok }
-end
-if i < n and _ub(bp, i) == 39:
-r := _unescape_sq(s, i)
-ret _YR { value = _json_str_literal(r.value), next = r.next, ok = r.ok }
+if i < n and (_ub(bp, i) == 34 or _ub(bp, i) == 39):
+r := _ub(bp, i) == 34 ? _unescape_dq(s, i) : _unescape_sq(s, i)
+quoted := _json_str_literal(r.value)
+mem.Free(r.value as void*)
+ret _YR { value = quoted, next = r.next, ok = r.ok }
 end
 e := _flow_bare_end(s, i)
-raw := str.Trim(s.Substr(i, e - i))
+raw := _trimmed_piece(s, i, e)
 tok := _bool_or_null_token(raw)
 if tok != "NOMATCH":
 mem.Free(raw as void*)
-ret _YR { value = tok, next = e }
+ret _literal(tok, e, true)
 end
 if _looks_numeric(raw):
 if raw.StartsWith("+"):
@@ -129530,7 +129742,7 @@ func _flow_value(s: str, i: int, depth: int): _YR:
 p := _flow_ws(s, i)
 n := s.Len()
 if depth > 512:
-ret _YR { value = "null", next = n, ok = false }
+ret _literal("null", n, false)
 end
 bp := _bp(s)
 if p < n and _ub(bp, p) == 123: ret _flow_object(s, p, depth) end
@@ -129540,11 +129752,10 @@ end
 func _flow_object(s: str, i: int, depth: int): _YR:
 n := s.Len()
 bp := _bp(s)
-members := Vector {} as Vector<str>
-defer members.Free()
+mut members := Vector {} as Vector<str>
 mut p := _flow_ws(s, i + 1)
 if p < n and _ub(bp, p) == 125:
-ret _YR { value = "{}", next = p + 1 }
+ret _literal("{}", p + 1, true)
 end
 mut closed := false
 mut all_ok := true
@@ -129557,7 +129768,9 @@ if p < n and _ub(bp, p) == 58: p++ end
 p = _flow_ws(s, p)
 v := _flow_value(s, p, depth + 1)
 if v.ok == false: all_ok = false end
-members.Push(_json_str_literal(k.value).Concat(": ").Concat(v.value))
+members.Push(_kv_join(_json_str_literal(k.value), v.value))
+mem.Free(k.value as void*)
+mem.Free(v.value as void*)
 p = _flow_ws(s, v.next)
 if p < n and _ub(bp, p) == 44:
 p++
@@ -129569,17 +129782,15 @@ closed = true
 end
 break
 end
-out := Object(members)
-ret _YR { value = out, next = p, ok = closed and all_ok }
+ret _joined_object(members, p, closed and all_ok)
 end
 func _flow_array(s: str, i: int, depth: int): _YR:
 n := s.Len()
 bp := _bp(s)
-items := Vector {} as Vector<str>
-defer items.Free()
+mut items := Vector {} as Vector<str>
 mut p := _flow_ws(s, i + 1)
 if p < n and _ub(bp, p) == 93:
-ret _YR { value = "[]", next = p + 1 }
+ret _literal("[]", p + 1, true)
 end
 mut closed := false
 mut all_ok := true
@@ -129598,20 +129809,23 @@ closed = true
 end
 break
 end
-out := Array(items)
-ret _YR { value = out, next = p, ok = closed and all_ok }
+ret _joined_array(items, p, closed and all_ok)
+end
+func _is_blank_line(raw: str): bool:
+t := str.Trim(raw)
+blank := t == ""
+mem.Free(t as void*)
+ret blank
 end
 func _parse_block_scalar(lines: Vector<str>, li: int, indicator: str): _YR:
-mut folded := false
-if indicator.StartsWith(">"): folded = true end
+bp := _bp(indicator)
+folded := _ub(bp, 0) == 62
 mut chomp := 0
-k := 1
-ilen := indicator.Len()
-if k < ilen:
-ch := indicator.Substr(k, 1)
-if ch == "-":
+if indicator.Len() > 1:
+ch := _ub(bp, 1)
+if ch == 45:
 chomp = 1
-else ch == "+":
+else ch == 43:
 chomp = 2
 end
 end
@@ -129620,7 +129834,7 @@ mut bi := li + 1
 mut base := -1
 until bi < n and base < 0:
 raw := lines.Get(bi)
-if str.Trim(raw) != "":
+if not _is_blank_line(raw):
 base = _raw_indent(raw)
 else:
 bi++
@@ -129629,20 +129843,18 @@ end
 if base < 0:
 ret _YR { value = _json_str_literal(""), next = li + 1 }
 end
-body_lines := Vector {} as Vector<str>
-defer body_lines.Free()
+mut body_lines := Vector {} as Vector<str>
 mut cur := li + 1
 until cur < n:
 raw := lines.Get(cur)
-if str.Trim(raw) == "":
-body_lines.Push("")
+if _is_blank_line(raw):
+body_lines.Push(str.Clone(""))
 cur++
 else:
-ind := _raw_indent(raw)
-if ind < base: break end
-mut piece := ""
-if raw.Len() >= base: piece = raw.Substr(base, raw.Len() - base) end
+if _raw_indent(raw) < base: break end
+piece := raw.Len() >= base ? raw.Substr(base, raw.Len() - base) : str.Clone("")
 body_lines.Push(str.TrimRight(piece))
+mem.Free(piece as void*)
 cur++
 end
 end
@@ -129669,18 +129881,21 @@ end
 str.BufAppend(sb, line)
 prev_blank = line == ""
 end
-mut result := str.BufStr(sb)
 if chomp == 2:
 trailing := body_lines.Len() - endi
 mut t := 0
 until t < trailing + 1:
-result = result.Concat("\n")
+str.BufAppendChar(sb, 10)
 t++
 end
 else chomp == 0:
-if endi > 0: result = result.Concat("\n") end
+if endi > 0: str.BufAppendChar(sb, 10) end
 end
-ret _YR { value = _json_str_literal(result), next = cur }
+_drop_all(body_lines)
+result := str.BufStr(sb)
+lit := _json_str_literal(result)
+mem.Free(result as void*)
+ret _YR { value = lit, next = cur }
 end
 func _dump_indent(sb &: str.StringBuilder, unit: str, depth: int):
 repeat depth:
@@ -129808,12 +130023,14 @@ end
 @fa "معتبر"
 pub func Valid(text: str): bool:
 r := _parse_document(text)
+mem.Free(r.value as void*)
 if r.ok == false: ret false end
 t := _truncate_to_first_doc(text)
-lines := t.Split("\n")
-defer lines.Free()
+mut lines := t.Split("\n")
+mem.Free(t as void*)
 tail := _skip_noise(lines, r.next)
 total := lines.Len()
+_drop_all(lines)
 ret tail >= total
 end
 @en "SplitDocuments"
@@ -435037,6 +435254,7 @@ end
 mut tc := tls.NewConfig(name)
 tc.insecure_skip_verify = cfg.insecure
 tc.alpn = cfg.alpn
+tc.handshake_timeout_ms = cfg.timeout_ms
 ret NewTLSLink(tls.Dial(cfg.server_host, cfg.server_port, tc))
 end
 func _open_with(cfg: ClientConfig, cmd: int, host: str, port: int): Link:
@@ -435834,6 +436052,7 @@ st := mem.AllocateZeroed(size(ServerState) as u64) as ServerState*
 mut tcfg := tls.ServerConfig {}
 if use_tls and not ws:
 tcfg = tls.NewServerConfig(cfg.cert_file, cfg.key_file)
+tcfg.handshake_timeout_ms = cfg.handshake_deadline_ms
 if not tcfg.ok:
 mem.Free(st as void*)
 ret srv

@@ -60,6 +60,10 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- `salam check` of a file of a page project shows the error code, source line and caret again (#5311).
+- A native build no longer reports E066 or E082 for a function or import that only an unused component uses (#5308).
+- Layout errors from `emit`, component arguments, `bind` and similar carry the file, line and column, and a wrong `emit` no longer also reports an empty function (#5307).
+- `{name}` of a loop variable inside a page string is now warned about, and E059 for a page loop points at the loop (#5306).
 - The interpreter (`--backend=vm` and `--backend=tree`) passes `""` to a C function for a zeroed `str`, as a native build does; it passed a null pointer, so `os.Env(p.name)` or any other C call with such a string crashed. An explicit `null` argument is still passed as a null pointer (#5317).
 - The interpreter (`--backend=vm` and `--backend=tree`) passes a struct that lies in raw memory to a `&:` parameter by reference, like a native build: `bump(p[0])` or `LinkRead(this.link[0], ...)` used to work on a copy that was stored back when the function returned, which overwrote writes made in the meantime, also by other threads, and corrupted memory in `net.trojan` servers (#5315).
 - `Release()` now frees every string a chain of `Wrap` calls builds, also when a link takes a joined string (`Wrap("line " + n)`) or extends an existing context. A joined string passed straight to `Wrap` now belongs to the error, as with `throw "a" + b` (#4452).

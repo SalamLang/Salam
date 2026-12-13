@@ -15,7 +15,7 @@
 package contributors_grid
 
 import encoding.json
-import http
+import net.http
 import str
 import sync
 import template
@@ -29,28 +29,51 @@ pub const CELL := 64
 pub const GAP := 4
 pub const RADIUS := 30
 
+/*
+ * The raw response is cached rather than parsed faces: a string is cheap to
+ * keep, and parsing 64 records on every render would be wasteful.
+ */
+mut CACHE_LOCK := sync.NewMutex()
+mut CACHE_BODY := ""
+mut CACHE_READY := false
+
 /* One contributor: the account behind an avatar, and its picture. */
 pub struct Face:
     pub login: str = ""
     pub url: str = ""
 end
 
-/*
- * One request, no retries. A non-200 answer (rate limit, outage) is not fatal:
- * the caller falls back to its static image.
- */
-pub func Fetch(): Vector<Face>:
-    mut hdrs := http.NewHeaders()
+func width_of(columns: int): int:
+    ret columns * CELL
+end
+
+func height_of(n: int, columns: int): int:
+    ret ((n + columns - 1) / columns) * CELL
+end
+
+/* The request itself; an empty string means "could not fetch". */
+func fetch_body(): str:
+    hdrs := http.NewHeaders()
     hdrs.Put("Accept", "application/vnd.github+json")
     opts := http.RequestOptions { timeout_ms = 8000, max_body = 1048576 }
     r := http.Do("GET", API, hdrs, "", opts)
-    defer hdrs.Free()
     if r.status != 200 or r.body.Len() == 0:
-        ret Vector {} as Vector<Face>
+        http.FreeResponse(r)
+        ret ""
     end
-    items := json.Items(r.body)
-    defer items.Free()
+    body := str.Clone(r.body)
+    http.FreeResponse(r)
+    ret body
+end
+
+/* Turn a raw JSON array into faces; empty input yields an empty list. */
+func parse_faces(body: str): Vector<Face>:
     mut out := Vector {} as Vector<Face>
+    if body.Len() == 0:
+        ret out
+    end
+    items := json.Items(body)
+    defer items.Free()
     each item in items:
         url := json.Get(item, "avatar_url")
         if url.Len() == 0:
@@ -61,33 +84,20 @@ pub func Fetch(): Vector<Face>:
     ret out
 end
 
-/* Cached wrapper: the static build asks once per language, the server renders
- * once per request, and GitHub allows only sixty anonymous requests an hour. */
-mut CACHE_LOCK := sync.NewMutex()
-mut CACHE_FACES := Vector {} as Vector<Face>
-mut CACHE_READY := false
-
+/*
+ * Cached wrapper: the static build asks once per language, the server renders
+ * once per request, and GitHub allows only sixty anonymous requests an hour.
+ */
 pub func Faces(): Vector<Face>:
-    sync.Lock(CACHE_LOCK)
+    _l := sync.Lock(CACHE_LOCK)
     defer sync.Unlock(CACHE_LOCK)
     if CACHE_READY:
-        out := Vector {} as Vector<Face>
-        each face in CACHE_FACES:
-            out.Push(Face { login = face.login, url = face.url })
-        end
-        ret out
+        ret parse_faces(CACHE_BODY)
     end
-    CACHE_FACES = Fetch()
+    body := fetch_body()
+    CACHE_BODY = body
     CACHE_READY = true
-    ret CACHE_FACES
-end
-
-func width_of(n: int, columns: int): int:
-    ret columns * CELL
-end
-
-func height_of(n: int, columns: int): int:
-    ret ((n + columns - 1) / columns) * CELL
+    ret parse_faces(body)
 end
 
 /*
@@ -125,7 +135,7 @@ pub func Size(faces: Vector<Face>, columns: int): str:
     if n == 0 or columns <= 0:
         ret ""
     end
-    ret str.FromInt(width_of(n, columns) as i64) + " " + str.FromInt(height_of(n, columns) as i64)
+    ret str.FromInt(width_of(columns) as i64) + " " + str.FromInt(height_of(n, columns) as i64)
 end
 
 /* A complete, standalone <svg> for the static generator. */
@@ -135,5 +145,5 @@ pub func SVG(faces: Vector<Face>, columns: int, label: str): str:
     if inner.Len() == 0 or box.Len() == 0:
         ret ""
     end
-    return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ` + box + `" preserveAspectRatio="xMidYMid meet" role="img" aria-label="` + template.EscapeHTML(label) + `">` + inner + `</svg>`
+    ret `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ` + box + `" preserveAspectRatio="xMidYMid meet" role="img" aria-label="` + template.EscapeHTML(label) + `">` + inner + `</svg>`
 end

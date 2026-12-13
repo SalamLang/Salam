@@ -3309,6 +3309,7 @@ salam install github.com/owner/tool     # build a program into ~/.salam/bin; sal
 salam update / salam update pkg@latest  # same-major updates by default; uninstall, deps clean too (docs/PACKAGES.md)
 salam build --lib[=static]              # .so/.dylib/.dll (or .a) + NAME.h from the entry file's export: block
 salam memcheck app.salam                # run under Valgrind if installed, else build with AddressSanitizer
+salam profile app.salam -- ARGS         # Linux perf: flame graph SVG and hottest functions (docs/PROFILING.md)
 salam version                           # print the compiler version (--version and -v work too)
 salam upgrade [X.Y.Z] [--check]         # upgrade salam and std/ to the newest release (or X.Y.Z)
 salam upgrade-std [REF] [--check]       # update only std/ from GitHub (main, or a branch/tag/commit); the compiler stays
@@ -3369,7 +3370,7 @@ Before calling anything impossible, look in `tests/`, `std/` and `docs/`:
 - `salam help` lists every command: `build`, `check`, `test`, `obj`, `llvm`,
   `js`, `web`, `serve`, `bundle`, `run`, `new`, `init`, `add`,
   `remove`, `update`, `deps`, `install`, `uninstall`, `search`, `format`,
-  `doc`, `translate`, `page`, `debug`, `memcheck`, `inspect`, `lsp`
+  `doc`, `translate`, `page`, `debug`, `memcheck`, `profile`, `inspect`, `lsp`
   (language server), `dap` (debug adapter, not on Windows yet), `cli`,
   `upgrade`, `version`, plus the two SQL commands (schema check and typed
   query generation).

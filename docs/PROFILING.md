@@ -270,8 +270,10 @@ carry only the bare source name. When two functions share that name, such a
 frame keeps it without a type or package and without a location. `--no-inline`
 avoids this at the price of losing the inlined functions.
 
-A file given on the command line has no symbol table, so its symbols are only
-decoded (`salam_` names keep their mangled form apart from non-ASCII text).
+A file given on the command line is named from a `symbols.tsv` in the same
+directory, which is how the directory `--keep-temp` leaves behind draws the same
+graph again. Without one its symbols are only decoded (`salam_` names keep their
+mangled form apart from non-ASCII text).
 
 ### 3.5 Where it does not record
 

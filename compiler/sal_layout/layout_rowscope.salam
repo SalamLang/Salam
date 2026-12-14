@@ -1,0 +1,303 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package layout
+
+import str
+
+include co "../sal_core.salam"
+include at "../ast.salam"
+include lg "../logger.salam"
+include lp "../langpack.salam"
+include sm "../semantic/semantic.salam"
+
+struct LoRow:
+    pub used: bool = false
+    pub body: int = 0
+    pub wi: int = 0
+    pub decl: int = 0
+end
+
+struct LoRowScan:
+    pub index: str = ""
+    pub item: str = ""
+    pub row: str = ""
+    pub found_index: bool = false
+    pub found_item: bool = false
+    pub handlers: Vector<int> = Vector {}
+    pub reads_index: Vector<bool> = Vector {}
+    pub reads_item: Vector<bool> = Vector {}
+end
+
+func lo_row_reads(a &: at.Ast, nid: int, name: str): bool:
+    if nid == 0 or str.Len(name) == 0 or str.Equals(name, "_"):
+        ret false
+    end
+    mut shadow := Vector {} as Vector<str>
+    mut read := Vector {} as Vector<str>
+    if at.KindOf(a, nid) == at.AST_LAMBDA:
+        li_rd_lambda(a, nid, shadow, read)
+    else:
+        li_rd_any(a, nid, shadow, read)
+    end
+    mut found := false
+    each r in read:
+        if str.Equals(r, name):
+            found = true
+        end
+    end
+    shadow.Free()
+    read.Free()
+    ret found
+end
+
+func lo_row_returns_value(a &: at.Ast, lam: int): bool:
+    body := at.Get(a, lam).a
+    if at.KindOf(a, body) != at.AST_BLOCK:
+        ret false
+    end
+    repeat at.ChildCount(a, body) in i:
+        s := at.Get(a, at.Child(a, body, i))
+        if s.kind == at.AST_RETURN and s.a != 0:
+            ret true
+        end
+    end
+    ret false
+end
+
+func lo_row_is_handler(a &: at.Ast, attr: at.Node, ei: int): bool:
+    v := at.Get(a, attr.a)
+    if v.kind == at.AST_LAMBDA:
+        ret not lo_row_returns_value(a, attr.a)
+    end
+    if v.kind != at.AST_CALL and v.kind != at.AST_ASSIGN and v.kind != at.AST_INCDEC:
+        ret false
+    end
+    ret ei >= 0 and lo_ev_vtype(ei, attr.name) == sm.VT_CODE
+end
+
+func lo_row_find(
+    a &: at.Ast, nid: int, ei: int, outer_index: bool, outer_item: bool, sc &: LoRowScan
+):
+    if nid == 0:
+        ret
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_LAYOUT_ATTR:
+        if n.a == 0 or not lo_row_is_handler(a, n, ei):
+            ret
+        end
+        ix := outer_index or lo_row_reads(a, n.a, sc.index)
+        it := outer_item or lo_row_reads(a, n.a, sc.item)
+        if ix or it:
+            sc.handlers.Push(nid)
+            sc.reads_index.Push(ix)
+            sc.reads_item.Push(it)
+        end
+        ret
+    end
+    mut here := ei
+    if n.kind == at.AST_LAYOUT_ELEMENT:
+        here = sm.LayoutElemLookup(n.name)
+    end
+    mut ix2 := outer_index
+    mut it2 := outer_item
+    if n.kind == at.AST_EACH:
+        ix2 = ix2 or lo_row_reads(a, n.a, sc.index)
+        it2 = it2 or lo_row_reads(a, n.a, sc.item)
+    end
+    lo_row_find(a, n.a, here, ix2, it2, sc)
+    lo_row_find(a, n.b, here, ix2, it2, sc)
+    lo_row_find(a, n.c, here, ix2, it2, sc)
+    lo_row_find(a, n.d, here, ix2, it2, sc)
+    repeat n.list.Len() in i:
+        lo_row_find(a, n.list.Get(i), here, ix2, it2, sc)
+    end
+end
+
+func lo_row_lambda(a &: at.Ast, attr: int): int:
+    mut an := at.Get(a, attr)
+    if at.KindOf(a, an.a) == at.AST_LAMBDA:
+        body := at.Get(a, an.a).a
+        if at.KindOf(a, body) == at.AST_BLOCK:
+            ret an.a
+        end
+    end
+    st := at.NewNode(a, at.AST_EXPR_STMT)
+    copy_span(a, st, an.a)
+    mut sn := at.Get(a, st)
+    is_lambda := at.KindOf(a, an.a) == at.AST_LAMBDA
+    sn.a = is_lambda ? at.Get(a, an.a).a : an.a
+    at.Put(a, st, sn)
+    blk := at.NewNode(a, at.AST_BLOCK)
+    copy_span(a, blk, an.a)
+    at.AddChild(a, blk, st)
+    lam := is_lambda ? an.a : at.NewNode(a, at.AST_LAMBDA)
+    if not is_lambda:
+        copy_span(a, lam, an.a)
+    end
+    mut ln := at.Get(a, lam)
+    ln.a = blk
+    at.Put(a, lam, ln)
+    an.a = lam
+    at.Put(a, attr, an)
+    ret lam
+end
+
+func lo_row_inner(a &: at.Ast, body: int): int:
+    mut cur := body
+    until at.ChildCount(a, cur) > 0 and at.Get(a, at.Child(a, cur, 0)).kind == at.AST_EACH and
+        at.Get(a, at.Child(a, cur, 0)).synthetic:
+        loop := at.Get(a, at.Child(a, cur, 0))
+        cur = at.Get(a, at.Child(a, loop.b, 0)).b
+    end
+    ret cur
+end
+
+func lo_row_wrap(
+    ex &: LoExpand,
+    a &: at.Ast,
+    lam: int,
+    item: at.Node,
+    sc &: LoRowScan,
+    read_index: bool,
+    read_item: bool
+): bool:
+    text := "func __salam_t:\n    each __salam_k, __salam_v in __salam_s:\n" +
+        "        if __salam_k == __salam_r:\n            break\n        end\n    end\nend\n"
+    base := at.Count(a)
+    prog := ln_parse(ex.log, a, text, ex.cur_file, lp.Load("en"))
+    if prog == 0:
+        ret false
+    end
+    fbody := at.Get(a, at.Child(a, prog, 0)).a
+    loop := at.Child(a, fbody, 0)
+    lo_span_tree(a, loop, lam, base)
+    mut ln := at.Get(a, loop)
+    cond := at.Get(a, at.Child(a, ln.b, 0))
+    test := at.Get(a, cond.a)
+    key := read_index ? sc.index : sc.row + "_k"
+    at.SetName(a, ln.c, key)
+    at.SetName(a, test.a, key)
+    at.SetName(a, test.b, sc.row)
+    ln.name = read_item ? item.name : "_"
+    ln.a = at.Clone(a, item.a)
+    ln.synthetic = true
+    at.Put(a, loop, ln)
+
+    lm := at.Get(a, lam)
+    target := lo_row_inner(a, lm.a)
+    nested := target != lm.a
+    count := at.ChildCount(a, target) - (nested ? 1 : 0)
+    mut kept := Vector {} as Vector<int>
+    repeat at.ChildCount(a, cond.b) in bi:
+        kept.Push(at.Child(a, cond.b, bi))
+    end
+    mut then_list := Vector {} as Vector<int>
+    repeat count in si:
+        then_list.Push(at.Child(a, target, si))
+    end
+    each k in kept:
+        then_list.Push(k)
+    end
+    mut then_blk := at.Get(a, cond.b)
+    then_blk.list = then_list
+    at.Put(a, cond.b, then_blk)
+    mut outer := Vector {} as Vector<int>
+    outer.Push(loop)
+    repeat at.ChildCount(a, target) - count in ri:
+        outer.Push(at.Child(a, target, count + ri))
+    end
+    mut tb := at.Get(a, target)
+    tb.list = outer
+    at.Put(a, target, tb)
+    kept.Free()
+    ret true
+end
+
+func lo_row_prepare(ex &: LoExpand, a &: at.Ast, item: at.Node): LoRow:
+    mut row := LoRow { body = item.b }
+    mut sc := LoRowScan {}
+    sc.item = item.name
+    if item.c != 0 and at.KindOf(a, item.c) == at.AST_IDENTIFIER:
+        sc.index = at.Get(a, item.c).name
+    end
+    body := at.Clone(a, item.b)
+    lo_row_find(a, body, -1, false, false, sc)
+    if sc.handlers.Len() == 0:
+        ret row
+    end
+    wi := g_lo_wi_mark.Len()
+    g_lo_wi_mark.Push(0)
+    g_lo_wi_kind.Push(WS_MULTI)
+    sc.row = "__salam_row" + co.U64Toa(wi as u64)
+    index := str.Len(sc.index) > 0 and not str.Equals(sc.index, "_") ? sc.index : sc.row + "_i"
+
+    decl := at.NewNode(a, at.AST_VAR_DECL)
+    copy_span(a, decl, item.b)
+    gi := g_lo_ws_inst.Len()
+    mut dn := at.Get(a, decl)
+    dn.name = sc.row
+    dn.a = lo_ident(a, index, item.b)
+    dn.value_int = gi as u64
+    dn.synthetic = true
+    at.Put(a, decl, dn)
+    g_lo_ws_inst.Push(wi)
+    g_lo_ws_type.Push(0)
+    g_lo_ws_lit.Push("int")
+    g_lo_ws_kind.Push(LI_RENDER)
+    g_lo_ws_calc.Push(false)
+    g_lo_ws_decl.Push(decl)
+
+    mut rf := LoFrame { present = true }
+    frame_set(rf, sc.row, ws_cur_ref(a, gi, wi, item.b))
+    repeat sc.handlers.Len() in h:
+        lam := lo_row_lambda(a, sc.handlers.Get(h))
+        if not lo_row_wrap(
+            ex, a, lam, item, sc, sc.reads_index.Get(h), sc.reads_item.Get(h)
+        ):
+            ex.errors++
+            continue
+        end
+        mut lm := at.Get(a, lam)
+        lm.a = subst_block(a, lm.a, rf)
+        at.Put(a, lam, lm)
+    end
+    row.used = true
+    row.body = body
+    row.wi = wi
+    row.decl = decl
+    ret row
+end
+
+func lo_row_close(a &: at.Ast, row: LoRow, made: int): int:
+    blk := at.NewNode(a, at.AST_BLOCK)
+    copy_span(a, blk, made)
+    at.AddChild(a, blk, row.decl)
+    repeat at.ChildCount(a, made) in i:
+        at.AddChild(a, blk, at.Child(a, made, i))
+    end
+    mark := at.NewNode(a, at.AST_IF)
+    copy_span(a, mark, made)
+    mut mn := at.Get(a, mark)
+    mn.name = "__salam_component"
+    mn.synthetic = true
+    mn.a = mk_marker(a, lo_mark("wsin", row.wi), made)
+    mn.b = blk
+    at.Put(a, mark, mn)
+    g_lo_wi_mark.Set(row.wi, mark)
+    outer := at.NewNode(a, at.AST_BLOCK)
+    copy_span(a, outer, made)
+    at.AddChild(a, outer, mark)
+    ret outer
+end

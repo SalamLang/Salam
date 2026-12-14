@@ -68,7 +68,7 @@ looks impossible, the answer is usually already in `tests/`, `std/` or `docs/`.
   `obj`, `llvm`, `serve`, `bundle`, `run`, `new`, `init`,
   `add`, `remove`, `update`, `deps`, `install`, `uninstall`, `search`,
   `format`, `doc`, `translate`, `sql check`, `sql generate`, `page` (REPL),
-  `debug`, `memcheck`, `inspect`, `cli` (REPL), `upgrade`, `upgrade-std` (std/ only), `version`.
+  `debug`, `memcheck`, `profile`, `inspect`, `cli` (REPL), `upgrade`, `upgrade-std` (std/ only), `version`.
 - **Backends and targets**: the C backend is the default for `build`, `run`
   and `obj` and cross-compiles with `--target=<triple>`; `salam llvm` emits
   LLVM IR (`--backend=llvm` builds with it, 32-bit aware, `docs/PLATFORMS.md`);
@@ -558,11 +558,27 @@ m := HashMap {} as HashMap<str, int>
 Nested generics work: `Vector<Vector<int>>`, `HashMap<str, Vector<Point>>`
 and deeper all compile on every backend.
 
-Assigning a Vector or HashMap (`w := v`) copies its header, not its storage,
-so both names share the elements while each keeps its own length (on the JS
-backend they share the length too). Use `copy()`
-or `deep_copy()` (Persian `رونوشت` and `رونوشت عمیق`) when you need an
-independent value:
+Assigning a Vector or HashMap (`w := v`), passing it by value and returning it
+all copy its header, not its storage, so both names share the elements while
+each keeps its own length. That includes what a method, a function or `[]`
+hands back: `shelf.Items()` is a copy of the header of `shelf.items`.
+
+Growing a copy (`Push`, `Insert`, `Put`) may move the storage and free what the
+original still points to, so the checker rejects it (E258): using the original
+afterwards, growing a temporary such as `shelf.Items().Push(1)` or
+`add(shelf.Items())`, and returning while a field, global or parameter still
+points at the old storage. Grow the original (`shelf.items.Push(1)`, or pass it
+to a `&:` parameter), store the grown copy back (`shelf.items = w`), or grow a
+`.Copy()`. An element read with `Get` and bound to a name is not tracked, so
+store it back after growing it (`v.Set(i, row)`, `m.Put(k, row)`).
+
+`Pop`, `Clear` and `RemoveAt` never move storage. Through a copy they change
+only that copy's length: the original keeps its length, and after `RemoveAt` it
+sees the shifted elements. The JavaScript output does not keep a separate
+length, so there the original sees the new length too.
+
+Use `copy()` or `deep_copy()` (Persian `رونوشت` and `رونوشت عمیق`) when you
+need an independent value:
 
 | Call               | Result                                                                  |
 | ------------------ | ----------------------------------------------------------------------- |
@@ -671,10 +687,10 @@ without either is error E339):
 
 ```salam
 switch code:
-    400, 404: println "client error"  fallthrough   // runs on into 500 only because it says so
-    500:      println "server error"  break
-    >= 600:   println "unknown"          // leading relational op: > >= < <= == !=
-    else:     println "ok"               // wildcard; must be last
+    400, 404: println "client error"  fallthrough  end   // runs on into 500 only because it says so
+    500:      println "server error"  break  end
+    >= 600:   println "unknown"  break  end          // leading relational op: > >= < <= == !=
+    else:     println "ok"  end                      // wildcard; must be last
 end
 ```
 
@@ -901,6 +917,11 @@ advice. Each one silently produces wrong behaviour rather than a diagnostic.
   other widths up to 32 bits stay plain JS numbers. `usize` and `size` are
   pointer-sized lengths and indices there and stay JS numbers too, exact only
   up to 2^53: use `u64` or `i64` for 64-bit math that must be exact.
+
+- **`HashMap` iteration order is unspecified and differs by backend.** `each k, v in m`
+  and `println m` follow hash order on native, C, LLVM and the VM but insertion order
+  in the JS build, so a program that prints a map directly gives different output on
+  the web. Sort the keys, or use `OrderedMap`, when the order matters.
 
 - **`i128` and `u128` have a few limits of their own.** They cannot index an
   array, bound a slice, size a string repeat or count a `repeat` (`E159`: cast

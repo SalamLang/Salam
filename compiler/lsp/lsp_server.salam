@@ -20,6 +20,7 @@ import encoding.json
 import encoding.value
 import os.process
 import os.temp
+import mem
 
 include co "../sal_core.salam"
 include lg "../logger.salam"
@@ -27,6 +28,8 @@ include src "../source.salam"
 include lx "../lexer/lexer.salam"
 include lp "../langpack.salam"
 include fm "../sal_fmt.salam"
+include pth "../sal_path.salam"
+include pm "../pkgmgr/pkgmgr.salam"
 include tok "../token.salam"
 
 const DEBOUNCE_MS := 200
@@ -50,6 +53,7 @@ mut g_pending := Vector {} as Vector<Pending>
 mut g_job_index := ""
 mut g_client_name := ""
 mut g_pull_diags := false
+mut g_create_files := false
 
 struct Doc:
     pub uri: str = ""
@@ -157,6 +161,41 @@ func path_to_uri(path: str): str:
     ret out
 end
 
+func drop_text(s: str):
+    if str.Len(s) > 0:
+        mem.Free(s as void*)
+    end
+end
+
+func drop_strings(v: value.Value):
+    if value.IsString(v):
+        mem.Free(value.AsString(v) as void*)
+    else value.IsArray(v):
+        repeat value.ArrayLen(v) in i:
+            drop_strings(value.ArrayGet(v, i))
+        end
+    else value.IsObject(v):
+        mut it := v.obj.Iter()
+        until it.HasNext():
+            drop_strings(it.Value())
+            mem.Free(it.Key() as void*)
+            it.Next()
+        end
+    end
+end
+
+func drop_json(v: value.Value):
+    drop_strings(v)
+    mut own := v
+    value.ValueFree(own)
+end
+
+func drop_snap(d: Doc):
+    if d.has_snap:
+        drop_json(d.snap)
+    end
+end
+
 func doc_index(uri: str): int:
     repeat g_docs.Len() in i:
         if str.Equals(g_docs.Get(i).uri, uri):
@@ -167,7 +206,16 @@ func doc_index(uri: str): int:
 end
 
 func send_result(id: str, result: str):
-    send_message("{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"result\":" + result + "}")
+    mut sb := str.NewBuilder()
+    str.BufAppend(sb, "{\"jsonrpc\":\"2.0\",\"id\":")
+    str.BufAppend(sb, id)
+    str.BufAppend(sb, ",\"result\":")
+    str.BufAppend(sb, result)
+    str.BufAppend(sb, "}")
+    body := str.BufStr(sb)
+    str.BufFree(sb)
+    send_message(body)
+    drop_text(body)
 end
 
 func send_error(id: str, code: int, msg: str):
@@ -178,7 +226,16 @@ func send_error(id: str, code: int, msg: str):
 end
 
 func send_notify(method: str, params: str):
-    send_message("{\"jsonrpc\":\"2.0\",\"method\":" + jq(method) + ",\"params\":" + params + "}")
+    mut sb := str.NewBuilder()
+    str.BufAppend(sb, "{\"jsonrpc\":\"2.0\",\"method\":\"")
+    str.BufAppend(sb, method)
+    str.BufAppend(sb, "\",\"params\":")
+    str.BufAppend(sb, params)
+    str.BufAppend(sb, "}")
+    body := str.BufStr(sb)
+    str.BufFree(sb)
+    send_message(body)
+    drop_text(body)
 end
 
 func log_client(level: int, msg: str):
@@ -272,7 +329,11 @@ func caps_json(): str:
     jw_kobj(j, "codeActionProvider")
     jw_karr(j, "codeActionKinds")
     jw_vstr(j, "quickfix")
+    jw_vstr(j, "refactor.extract")
+    jw_vstr(j, "refactor.extract.function")
+    jw_vstr(j, "refactor.extract.variable")
     jw_end_arr(j)
+    jw_bool(j, "resolveProvider", true)
     jw_end_obj(j)
     jw_bool(j, "selectionRangeProvider", true)
     jw_bool(j, "inlayHintProvider", true)
@@ -326,7 +387,7 @@ func caps_json(): str:
     ret jw_done(j)
 end
 
-func analysis_request(d: Doc, light: bool): str:
+func analysis_request(d: Doc, light: bool, out: str): str:
     mut j := jw_new()
     jw_obj(j)
     jw_bool(j, "light", light)
@@ -336,7 +397,7 @@ func analysis_request(d: Doc, light: bool): str:
     jw_int(j, "switch_lint", g_switch_lint)
     jw_int(j, "switch_lint_min", g_switch_lint_min)
     jw_str(j, "stdlib", g_stdlib)
-    jw_str(j, "out", g_out_path)
+    jw_str(j, "out", out)
     jw_karr(j, "overlay_paths")
     each o in g_docs:
         if o.open and not str.Equals(o.uri, d.uri):
@@ -365,7 +426,10 @@ func start_job(i: int):
     d.dirty = false
     g_docs.Set(i, d)
     ensure_tmp_paths()
-    if io.WriteFile(g_req_path, analysis_request(d, false)) < 0:
+    req := analysis_request(d, false, g_out_path)
+    wrc := io.WriteFile(g_req_path, req)
+    drop_text(req)
+    if wrc < 0:
         log_client(1, "salam lsp: cannot write " + g_req_path)
         ret
     end
@@ -427,6 +491,7 @@ func finish_job(rc: int):
     g_job_on = false
     g_analyses++
     errtext := process.ReadStderr(g_job_proc)
+    defer drop_text(errtext)
     process.Cleanup(g_job_proc)
     if str.Len(g_job_index) > 0:
         finish_index_job(rc)
@@ -438,6 +503,7 @@ func finish_job(rc: int):
     end
     d := g_docs.Get(i)
     text := io.ReadFile(g_out_path)
+    defer drop_text(text)
     if rc != 0 or str.Len(text) == 0:
         mut msg := "salam lsp: analysis of " + d.path + " failed (exit " + str.FromInt(rc as i64) +
             ")"
@@ -452,11 +518,13 @@ func finish_job(rc: int):
     end
     v := try json.Decode(text) catch value.ValueNull()
     if not value.IsObject(v):
+        drop_json(v)
         log_client(1, "salam lsp: the analysis worker returned bad JSON")
         answer_pending(d.uri)
         ret
     end
     mut d2 := g_docs.Get(i)
+    drop_snap(d2)
     d2.snap = v
     d2.has_snap = true
     g_docs.Set(i, d2)
@@ -525,7 +593,9 @@ func diag_items(snap: value.Value): str:
         repeat value.ArrayLen(diags) in i:
             dv := value.ArrayGet(diags, i)
             jw_obj(j)
-            jw_raw(j, "range", json.EncodeDefault(obj(dv, "range")))
+            range := json.EncodeDefault(obj(dv, "range"))
+            jw_raw(j, "range", range)
+            drop_text(range)
             jw_int(j, "severity", vint(dv, "severity", 1))
             code := vstr(dv, "code")
             if str.Len(code) > 0:
@@ -541,7 +611,9 @@ func diag_items(snap: value.Value): str:
             fixes := obj(dv, "fixes")
             if value.IsArray(fixes) and value.ArrayLen(fixes) > 0:
                 jw_kobj(j, "data")
-                jw_raw(j, "fixes", json.EncodeDefault(fixes))
+                encoded := json.EncodeDefault(fixes)
+                jw_raw(j, "fixes", encoded)
+                drop_text(encoded)
                 jw_end_obj(j)
             end
             if str.Contains(msg, "unused ") or str.Contains(msg, "never used"):
@@ -560,16 +632,28 @@ func publish(d: Doc):
     if g_pull_diags and d.open:
         ret
     end
-    mut items := "[]"
+    mut items := str.Clone("[]")
     if d.has_snap and d.open:
+        drop_text(items)
         items = diag_items(d.snap)
     end
-    send_notify(
-        "textDocument/publishDiagnostics",
-        "{\"uri\":" + jq(d.uri) + ",\"version\":" + str.FromInt(
-            d.version as i64
-        ) + ",\"diagnostics\":" + items + "}"
-    )
+    uri := jq(d.uri)
+    version := str.FromInt(d.version as i64)
+    mut sb := str.NewBuilder()
+    str.BufAppend(sb, "{\"uri\":")
+    str.BufAppend(sb, uri)
+    str.BufAppend(sb, ",\"version\":")
+    str.BufAppend(sb, version)
+    str.BufAppend(sb, ",\"diagnostics\":")
+    str.BufAppend(sb, items)
+    str.BufAppend(sb, "}")
+    params := str.BufStr(sb)
+    str.BufFree(sb)
+    send_notify("textDocument/publishDiagnostics", params)
+    drop_text(params)
+    drop_text(version)
+    drop_text(uri)
+    drop_text(items)
 end
 
 func on_pull_diagnostics(id: str, params: value.Value):
@@ -733,7 +817,7 @@ end
 
 func apply_change(text: str, ch: value.Value): str:
     if not value.ObjectHas(ch, "range"):
-        ret vstr(ch, "text")
+        ret vstr(ch, "text").Copy()
     end
     rg := obj(ch, "range")
     st := obj(rg, "start")
@@ -744,7 +828,17 @@ func apply_change(text: str, ch: value.Value): str:
     mut li2 := li
     li_free(li2)
     n := str.Len(text)
-    ret str.Substr(text, 0, b) + vstr(ch, "text") + str.Substr(text, e, n - e)
+    mut sb := str.NewBuilder()
+    head := str.Substr(text, 0, b)
+    tail := str.Substr(text, e, n - e)
+    str.BufAppend(sb, head)
+    str.BufAppend(sb, vstr(ch, "text"))
+    str.BufAppend(sb, tail)
+    out := str.BufStr(sb)
+    str.BufFree(sb)
+    drop_text(head)
+    drop_text(tail)
+    ret out
 end
 
 func text_doc(params: value.Value): int:
@@ -1001,7 +1095,13 @@ func decl_key(dv: value.Value): str:
     ) + ":" + str.FromInt(arr_int(loc, 1) as i64)
 end
 
-func collect_refs(key: str, include_decl: bool, out &: Vector<str>, out_uris &: Vector<str>):
+func collect_refs(
+    key: str,
+    include_decl: bool,
+    out &: Vector<str>,
+    out_uris &: Vector<str>,
+    wraps &: HashMap<str, str>
+):
     mut decl_done := false
     mut suris := Vector {} as Vector<str>
     mut snaps := Vector {} as Vector<value.Value>
@@ -1026,6 +1126,10 @@ func collect_refs(key: str, include_decl: bool, out &: Vector<str>, out_uris &: 
                         out.Push(loc)
                         out_uris.Push(path_to_uri(vstr(value.ArrayGet(ds, k), "file")))
                         decl_done = true
+                        pre := vstr(value.ArrayGet(ds, k), "pre")
+                        if str.Len(pre) > 0:
+                            wraps.Put("<" + loc, pre)
+                        end
                     end
                 end
             end
@@ -1035,11 +1139,14 @@ func collect_refs(key: str, include_decl: bool, out &: Vector<str>, out_uris &: 
                 rv := value.ArrayGet(refs, r)
                 if ids.Has(vint(rv, "d", -1)):
                     rr := obj(rv, "r")
-                    out.Push(
-                        "{\"uri\":" + jq(ouri) + ",\"range\":" + range_json(
-                            arr_int(rr, 0), arr_int(rr, 1), arr_int(rr, 2), arr_int(rr, 3)
-                        ) + "}"
-                    )
+                    at_ref := "{\"uri\":" + jq(ouri) + ",\"range\":" + range_json(
+                        arr_int(rr, 0), arr_int(rr, 1), arr_int(rr, 2), arr_int(rr, 3)
+                    ) + "}"
+                    post := vstr(rv, "post")
+                    if str.Len(post) > 0:
+                        wraps.Put(">" + at_ref, post)
+                    end
+                    out.Push(at_ref)
                     out_uris.Push(ouri)
                 end
             end
@@ -1100,7 +1207,9 @@ func on_references(id: str, params: value.Value):
         end
         rs.Free()
     else:
-        collect_refs(key, inc, locs, uris)
+        mut wraps := HashMap {} as HashMap<str, str>
+        collect_refs(key, inc, locs, uris, wraps)
+        wraps.Free()
     end
     send_result(id, "[" + str.Join(locs, ",") + "]")
     locs.Free()
@@ -1150,8 +1259,11 @@ func on_snapshot_field(id: str, params: value.Value, field: str, wrap_data: bool
         ret
     end
     raw := json.EncodeDefault(obj(d.snap, field))
+    defer drop_text(raw)
     if wrap_data:
-        send_result(id, "{\"data\":" + raw + "}")
+        wrapped := "{\"data\":" + raw + "}"
+        send_result(id, wrapped)
+        drop_text(wrapped)
     else:
         send_result(id, raw)
     end
@@ -1199,11 +1311,16 @@ func on_prepare_rename(id: str, params: value.Value):
         )
         ret
     end
+    mut li := line_index(d.text)
+    b := li_offset(li, h.line, h.ch)
+    e := li_offset(li, h.eline, h.ech)
+    li_free(li)
+    written := e > b ? str.Substr(d.text, b, e - b) : vstr(dv, "name")
     send_result(
         id,
         "{\"range\":" + range_json(
             h.line, h.ch, h.eline, h.ech
-        ) + ",\"placeholder\":" + jq(vstr(dv, "name")) + "}"
+        ) + ",\"placeholder\":" + jq(written) + "}"
     )
 end
 
@@ -1216,7 +1333,7 @@ func on_rename(id: str, params: value.Value):
     mut line := 0
     mut ch := 0
     pos_of(params, line, ch)
-    newname := vstr(params, "newName")
+    newname := str.Trim(vstr(params, "newName"))
     if not valid_name(newname):
         send_error(id, -32602, "'" + newname + "' is not a valid Salam name")
         ret
@@ -1234,14 +1351,22 @@ func on_rename(id: str, params: value.Value):
         )
         ret
     end
+    if index_incomplete():
+        i18.SetMsgLang(g_messages)
+        send_error(id, -32803, i18.Tr("the workspace is still being indexed, try again in a moment"))
+        ret
+    end
     mut locs := Vector {} as Vector<str>
     mut uris := Vector {} as Vector<str>
+    mut wraps := HashMap {} as HashMap<str, str>
     collect_refs(
-        hit_key(d, h), true, locs, uris
+        hit_key(d, h), true, locs, uris, wraps
     )
     mut by_uri := HashMap {} as HashMap<str, str>
     mut order := Vector {} as Vector<str>
     mut seen := HashMap {} as HashMap<str, bool>
+    mut changes := Vector {} as Vector<RnEdit>
+    defer changes.Free()
     repeat locs.Len() in k:
         u := uris.Get(k)
         loc := locs.Get(k)
@@ -1251,7 +1376,27 @@ func on_rename(id: str, params: value.Value):
             continue
         end
         seen.Put(u + rg, true)
-        edit := "{\"range\":" + rg + ",\"newText\":" + jq(newname) + "}"
+        mut text := newname.Copy()
+        if wraps.Has("<" + loc):
+            text = wraps.Get("<" + loc) + text
+        end
+        if wraps.Has(">" + loc):
+            text += wraps.Get(">" + loc)
+        end
+        mut change := RnEdit {}
+        change.uri = u.Copy()
+        where := try json.Decode(rg) catch value.ValueNull()
+        start := obj(where, "start")
+        change.line = vint(start, "line", 0)
+        change.ch = vint(start, "character", 0)
+        change.ech = vint(obj(where, "end"), "character", 0)
+        change.post = wraps.Has(">" + loc)
+        if wraps.Has("<" + loc):
+            change.pre = rn_units(wraps.Get("<" + loc))
+        end
+        change.text = text
+        changes.Push(change)
+        edit := "{\"range\":" + rg + ",\"newText\":" + jq(text) + "}"
         if by_uri.Has(u):
             by_uri.Put(u, by_uri.Get(u) + "," + edit)
         else:
@@ -1263,13 +1408,21 @@ func on_rename(id: str, params: value.Value):
     each u in order:
         parts.Push(jq(u) + ":[" + by_uri.Get(u) + "]")
     end
-    send_result(id, "{\"changes\":{" + str.Join(parts, ",") + "}}")
+    problem := rename_problem(hit_key(d, h), newname, changes)
+    if str.Len(problem) > 0:
+        i18.SetMsgLang(g_messages)
+        head := co.Format1(i18.Tr("cannot rename to '%s'"), co.ArgStr(newname))
+        send_error(id, -32803, head + ": " + problem)
+    else:
+        send_result(id, "{\"changes\":{" + str.Join(parts, ",") + "}}")
+    end
     parts.Free()
     order.Free()
     by_uri.Free()
     seen.Free()
     locs.Free()
     uris.Free()
+    wraps.Free()
 end
 
 func on_workspace_symbol(id: str, params: value.Value):
@@ -1349,7 +1502,8 @@ func format_text(text: str, path: str, tabs: bool, width: int, fix_order: bool, 
     sfile.text = text
     sfile.len = str.Len(text)
     pack := lx.Detect(sfile, lp.Load("en"))
-    style := fm.NewStyle(tabs, width, false)
+    mut style := fm.NewStyle(tabs, width, false)
+    style.line_width = pm.FormatLineWidth(pth.PathDir(path))
     lgr := lg.New(lg.LOG_OFF, false)
     mut fin := sfile
     if fix_order:
@@ -1767,8 +1921,54 @@ func on_code_action(id: str, params: value.Value):
             end
         end
     end
+    if g_create_files and wants_kind(obj(obj(params, "context"), "only"), "refactor.extract"):
+        extract_component(d, obj(params, "range"), acts)
+    end
+    refactor_actions(d, params, acts)
     send_result(id, "[" + str.Join(acts, ",") + "]")
     acts.Free()
+end
+
+func wants_kind(only: value.Value, kind: str): bool:
+    if not value.IsArray(only) or value.ArrayLen(only) == 0:
+        ret true
+    end
+    repeat value.ArrayLen(only) in i:
+        asked := value.AsString(value.ArrayGet(only, i))
+        if str.Equals(kind, asked) or str.StartsWith(kind, asked + "."):
+            ret true
+        end
+    end
+    ret false
+end
+
+func creates_files(edit: value.Value): bool:
+    ops := obj(edit, "resourceOperations")
+    if not value.IsArray(ops):
+        ret false
+    end
+    repeat value.ArrayLen(ops) in i:
+        if str.Equals(value.AsString(value.ArrayGet(ops, i)), "create"):
+            ret true
+        end
+    end
+    ret false
+end
+
+func extract_component(d: Doc, range: value.Value, acts &: Vector<str>):
+    head := obj(range, "start")
+    tail := obj(range, "end")
+    mut li := line_index(d.text)
+    s := li_offset(li, vint(head, "line", 0), vint(head, "character", 0))
+    e := li_offset(li, vint(tail, "line", 0), vint(tail, "character", 0))
+    li_free(li)
+    if e <= s:
+        ret
+    end
+    action := ex_action(d.uri, d.path, d.text, d.version, s, e)
+    if str.Len(action) > 0:
+        acts.Push(action)
+    end
 end
 
 func hint_for(
@@ -1894,11 +2094,14 @@ func on_did_open(params: value.Value):
     mut d := Doc {}
     d.uri = uri
     d.path = uri_to_path(uri)
-    d.text = vstr(td, "text")
+    d.text = vstr(td, "text").Copy()
     d.version = vint(td, "version", 0)
     d.dirty = true
     idx := doc_index(uri)
     if idx >= 0:
+        old := g_docs.Get(idx)
+        drop_snap(old)
+        drop_text(old.text)
         g_docs.Set(idx, d)
     else:
         g_docs.Push(d)
@@ -1912,10 +2115,15 @@ func on_did_change(params: value.Value):
         ret
     end
     mut d := g_docs.Get(i)
+    if not d.open:
+        ret
+    end
     changes := obj(params, "contentChanges")
     if value.IsArray(changes):
         repeat value.ArrayLen(changes) in k:
-            d.text = apply_change(d.text, value.ArrayGet(changes, k))
+            old := d.text
+            d.text = apply_change(old, value.ArrayGet(changes, k))
+            drop_text(old)
         end
     end
     d.version = vint(td, "version", d.version)
@@ -1929,12 +2137,15 @@ func on_did_close(params: value.Value):
         ret
     end
     mut d := g_docs.Get(i)
+    drop_snap(d)
+    drop_text(d.text)
     d.open = false
     d.has_snap = false
     publish(d)
     d.text = ""
     d.snap = value.Value {}
     g_docs.Set(i, d)
+    index_requeue(d.path)
 end
 
 func mark_all_dirty():
@@ -2007,6 +2218,8 @@ func dispatch_request(id: str, method: str, params: value.Value, replay: bool):
         on_rename(id, params)
     else str.Equals(method, "textDocument/codeAction"):
         on_code_action(id, params)
+    else str.Equals(method, "codeAction/resolve"):
+        on_code_action_resolve(id, params)
     else str.Equals(method, "textDocument/selectionRange"):
         on_selection_range(id, params)
     else str.Equals(method, "textDocument/inlayHint"):
@@ -2051,6 +2264,7 @@ func handle(text: str): int:
         id = json.EncodeDefault(value.ObjectGet(v, "id"))
     end
     params := obj(v, "params")
+    pending := g_pending.Len()
     if str.Len(method) == 0:
         ret -1
     end
@@ -2067,6 +2281,10 @@ func handle(text: str): int:
             obj(obj(params, "capabilities"), "textDocument"), "diagnostic"
         )
         note_roots(params)
+        g_create_files = creates_files(
+            obj(obj(obj(params, "capabilities"), "workspace"), "workspaceEdit")
+        )
+        note_refactor_support(obj(obj(obj(params, "capabilities"), "textDocument"), "codeAction"))
         loc := vstr(params, "locale")
         if str.StartsWith(loc, "fa") and not value.ObjectHas(
             obj(params, "initializationOptions"), "messages"
@@ -2113,7 +2331,22 @@ func handle(text: str): int:
     else has_id:
         dispatch_request(id, method, params, false)
     end
+    if g_pending.Len() <= pending and message_is_transient(method):
+        if has_id:
+            drop_text(id)
+        end
+        drop_json(v)
+    end
     ret -1
+end
+
+func message_is_transient(method: str): bool:
+    if str.Equals(method, "textDocument/didOpen"):
+        ret false
+    end
+    ret str.StartsWith(method, "textDocument/") or str.StartsWith(
+        method, "callHierarchy/"
+    ) or str.StartsWith(method, "typeHierarchy/")
 end
 
 func pump(): int:
@@ -2123,7 +2356,9 @@ func pump(): int:
         cancel_job()
         ret g_shutdown ? 0 : 1
     end
-    ret handle(msg)
+    rc := handle(msg)
+    drop_text(msg)
+    ret rc
 end
 
 func serve(): int:

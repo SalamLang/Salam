@@ -5,17 +5,29 @@ import str
 import sync
 import thread
 
+if not SALAM_OS_WASM:
+    import os.mmap
+end
+
 include at "../ast.salam"
 include i18 "../i18n.salam"
 include lg "../logger.salam"
 include co "../sal_core.salam"
 include sm "../semantic/semantic.salam"
 
+if not SALAM_OS_WINDOWS and not SALAM_OS_WASM:
+    extern:
+        func pthread_attr_getstacksize(attr: void*, size: usize*): int
+    end
+end
+
 mut g_vm := Interp {}
 mut g_ast := at.NewAst()
 mut g_run_main := 0
 mut g_run_rc := 0
+mut g_run_stack := 0
 mut g_run_program := 0
+mut g_run_mask := null as void*
 mut g_glob_mods := Vector {} as Vector<int>
 mut g_glob_decls := Vector {} as Vector<int>
 mut g_ovl_ids := Vector {} as Vector<int>
@@ -27,12 +39,18 @@ mut g_web_style_rules := Vector {} as Vector<str>
 mut g_web_row_next := Vector {} as Vector<int>
 mut g_web_row_cur := Vector {} as Vector<int>
 mut g_threads_on := false
+mut g_live_threads := 0
+mut g_gil_epoch := 0
 mut g_gil := sync.Mutex {}
 mut g_task_fn := Vector {} as Vector<Value>
 mut g_task_arg := Vector {} as Vector<Value>
 mut g_task_has_arg := Vector {} as Vector<bool>
 mut g_task_handle := Vector {} as Vector<i64>
+mut g_task_cell := Vector {} as Vector<i64>
+mut g_task_stack := Vector {} as Vector<int>
 mut g_ip_embedded := false
+mut g_ip_out_pending := false
+mut g_ip_stdio_dirty := false
 mut g_ip_stop := false
 mut g_ip_exit_req := false
 mut g_ip_exit_code := 0
@@ -41,9 +59,38 @@ struct ThreadState:
     pub break_levels: int = 0
     pub depth: int = 0
     pub max_depth: int = 0
+    pub stack_floor: i64 = 0 as i64
     pub match_expr_depth: int = 0
     pub pending_flow: int = FLOW_NORMAL
     pub subj: Vector<Value> = Vector {}
+    pub held_val: Vector<Value> = Vector {}
+    pub held_node: Vector<int> = Vector {}
+    pub held_env: Vector<int> = Vector {}
+    pub cur_file: str = ""
+    pub tb_call: Vector<int> = Vector {}
+    pub tb_file: Vector<str> = Vector {}
+end
+
+if not SALAM_OS_WASM:
+    if SALAM_OS_WINDOWS:
+        func requested_stack(_attr: Value): int:
+            ret 0
+        end
+    else:
+        func requested_stack(attr: Value): int:
+            if attr.kind != VAL_PTR or attr.pe == PTR_STRUCT or attr.pa == (0 as i64):
+                ret 0
+            end
+            size := [0 as usize]
+            if pthread_attr_getstacksize(attr.pa as void*, size as usize*) != 0:
+                ret 0
+            end
+            if size[0] > (INTERP_BIG_STACK as usize):
+                ret INTERP_BIG_STACK
+            end
+            ret size[0] as int
+        end
+    end
 end
 
 func build_fn_files(ip &: Interp, a &: at.Ast, program: int):
@@ -63,6 +110,8 @@ func build_fn_files(ip &: Interp, a &: at.Ast, program: int):
 end
 
 func run_on_big_stack(_arg: void*):
+    host_signals_restore(g_run_mask)
+    set_stack_floor(g_vm, g_run_stack)
     g_run_rc = run_execute(g_vm, g_ast, g_run_main)
 end
 
@@ -181,11 +230,22 @@ func ts_save(ip &: Interp): ThreadState:
     t.break_levels = ip.break_levels
     t.depth = ip.depth
     t.max_depth = ip.max_depth
+    t.stack_floor = ip.stack_floor
     t.match_expr_depth = ip.match_expr_depth
     t.pending_flow = ip.pending_flow
     repeat ip.match_subj.Len() in i:
         t.subj.Push(ip.match_subj.Get(i))
     end
+    repeat ip.held_val.Len() in j:
+        t.held_val.Push(ip.held_val.Get(j))
+        t.held_node.Push(ip.held_node.Get(j))
+        t.held_env.Push(ip.held_env.Get(j))
+    end
+    t.cur_file = ip.cur_file
+    t.tb_call = ip.tb_call
+    ip.tb_call = Vector {} as Vector<int>
+    t.tb_file = ip.tb_file
+    ip.tb_file = Vector {} as Vector<str>
     ret t
 end
 
@@ -193,10 +253,22 @@ func ts_restore(ip &: Interp, t: ThreadState):
     ip.break_levels = t.break_levels
     ip.depth = t.depth
     ip.max_depth = t.max_depth
+    ip.stack_floor = t.stack_floor
     ip.match_expr_depth = t.match_expr_depth
     ip.pending_flow = t.pending_flow
     ip.match_subj.Free()
     ip.match_subj = t.subj
+    ip.held_val.Free()
+    ip.held_val = t.held_val
+    ip.held_node.Free()
+    ip.held_node = t.held_node
+    ip.held_env.Free()
+    ip.held_env = t.held_env
+    ip.cur_file = t.cur_file
+    ip.tb_call.Free()
+    ip.tb_call = t.tb_call
+    ip.tb_file.Free()
+    ip.tb_file = t.tb_file
 end
 
 func gil_release(ip &: Interp): ThreadState:
@@ -213,6 +285,7 @@ func gil_acquire(ip &: Interp, t: ThreadState):
         ret
     end
     _l := sync.Lock(g_gil)
+    g_gil_epoch++
     ts_restore(ip, t)
 end
 
@@ -268,25 +341,82 @@ if SALAM_OS_WASM:
         ret val_null()
     end
 else:
+    func thread_cell(ip &: Interp, name: str): i64*:
+        mid := find_module(ip, "thread")
+        if mid == 0:
+            ret null as i64*
+        end
+        mut where := 0
+        slot := env_find(ip, ip.mods.Get(mid).env, name, where)
+        if slot < 0:
+            ret null as i64*
+        end
+        ret to_int(env_slot_val(ip, where, slot)) as i64*
+    end
+
+    func thread_slot_take(ip &: Interp): bool:
+        cells := thread_cell(ip, "tcells")
+        lim := thread_cell(ip, "tlimit")
+        if cells == null or lim == null:
+            ret true
+        end
+        if lim[0] > (0 as i64) and cells[0] >= lim[0]:
+            ret false
+        end
+        cells[0]++
+        ret true
+    end
+
+    func thread_slot_free(ip &: Interp):
+        cells := thread_cell(ip, "tcells")
+        if cells != null:
+            cells[0]--
+        end
+    end
+
+    func thread_arg(ip &: Interp, a &: at.Ast, fnnode: int, v: Value): Value:
+        if at.ChildCount(a, fnnode) == 0:
+            ret v
+        end
+        if v.kind != VAL_INT and (v.kind != VAL_PTR or v.pe == PTR_STRUCT):
+            ret v
+        end
+        p := at.At(a, at.Child(a, fnnode, 0))
+        if p.ty == 0:
+            ret v
+        end
+        ts := at.At(a, p.ty).type_str
+        if not str.EndsWith(ts, "*") or str.Equals(ts, "void*"):
+            ret v
+        end
+        ret interp_ptr_value(ip, to_int(v), ts)
+    end
+
     func interp_thread_main(arg: void*):
         tid := (arg as i64) as int
         _l := sync.Lock(g_gil)
         g_vm.break_levels = 0
         g_vm.depth = 0
-        if ffi_is_static(g_vm):
-            g_vm.max_depth = INTERP_THREAD_STACK / INTERP_STACK_PER_FRAME
-        end
+        g_vm.max_depth = g_task_stack.Get(tid) / INTERP_STACK_PER_FRAME
+        set_stack_floor(g_vm, g_task_stack.Get(tid))
         g_vm.match_expr_depth = 0
         g_vm.pending_flow = FLOW_NORMAL
         g_vm.match_subj = Vector {} as Vector<Value>
+        g_vm.held_val = Vector {} as Vector<Value>
+        g_vm.held_node = Vector {} as Vector<int>
+        g_vm.held_env = Vector {} as Vector<int>
+        g_vm.tb_call.Clear()
+        g_vm.tb_file.Clear()
         fv := g_task_fn.Get(tid)
+        cl := g_vm.closures.Get(fv.id)
         mut targs := Vector {} as Vector<Value>
         if g_task_has_arg.Get(tid):
-            targs.Push(g_task_arg.Get(tid))
+            targs.Push(thread_arg(g_vm, g_ast, cl.fn, g_task_arg.Get(tid)))
         end
-        cl := g_vm.closures.Get(fv.id)
         _r := call_func(g_vm, g_ast, cl.fn, cl.env, false, val_null(), targs)
         targs.Free()
+        g_task_arg.Set(tid, val_null())
+        g_live_threads--
         if g_vm.failed and not g_ip_embedded:
             _rc := run_fail(g_vm)
             os.Exit(1)
@@ -295,6 +425,42 @@ else:
     end
 
     func interp_spawn(ip &: Interp, a &: at.Ast, call: int, args: Vector<Value>): Value:
+        if not thread_slot_take(ip):
+            ret val_int(0 as i64)
+        end
+        h := interp_start(ip, a, call, args, 0)
+        if to_int(h) == (0 as i64):
+            thread_slot_free(ip)
+        end
+        ret h
+    end
+
+    func thread_room(stack: int): bool:
+        if not mmap.Supported():
+            ret true
+        end
+        size := stack + INTERP_THREAD_ROOM
+        probe := mmap.Alloc(size, mmap.PROT_NONE)
+        if probe == null:
+            ret false
+        end
+        _freed := mmap.Free(probe, size)
+        ret true
+    end
+
+    func thread_try(tid: int, size: int): i64:
+        if not thread_room(size):
+            ret 0
+        end
+        g_task_stack.Set(tid, size)
+        ret thread.SpawnStack(
+            (&interp_thread_main) as i64, (tid as i64) as void*, size as u64
+        ).handle
+    end
+
+    func interp_start(
+        ip &: Interp, a &: at.Ast, call: int, args: Vector<Value>, want: int
+    ): Value:
         fv := args.Get(0)
         if fv.kind != VAL_FUNC:
             rt_error(ip, a, call, i18.Tr("'spawn' needs a function"))
@@ -308,17 +474,31 @@ else:
         tid := g_task_fn.Len()
         g_task_fn.Push(fv)
         g_task_has_arg.Push(args.Len() > 1)
-        g_task_arg.Push(args.Len() > 1 ? args.Get(1) : val_null())
+        g_task_arg.Push(args.Len() > 1 ? val_detach(ip, args.Get(1)) : val_null())
+        g_task_stack.Push(INTERP_THREAD_STACK)
         mut h := 0 as i64
-        if ffi_is_static(ip):
-            h = thread.SpawnStack(
-                (&interp_thread_main) as i64, (tid as i64) as void*, INTERP_THREAD_STACK as u64
-            ).handle
-        else:
-            h = spawn(interp_thread_main, (tid as i64) as void*)
+        if want > INTERP_THREAD_STACK:
+            h = thread_try(tid, want)
+        end
+        if h == (0 as i64):
+            h = thread_try(tid, INTERP_THREAD_STACK)
+        end
+        if h == (0 as i64):
+            h = thread_try(tid, INTERP_THREAD_SMALL_STACK)
         end
         g_task_handle.Push(h)
+        g_task_cell.Push(0 as i64)
+        if h == (0 as i64):
+            g_task_fn.Set(tid, val_null())
+            g_task_arg.Set(tid, val_null())
+            ret val_int(0 as i64)
+        end
+        g_live_threads++
         ret val_int((tid + 1) as i64)
+    end
+
+    func interp_eagain(): i64:
+        ret SALAM_OS_MAC or SALAM_OS_BSD ? 35 : 11
     end
 
     func interp_pthread_create(ip &: Interp, a &: at.Ast, call: int, args: Vector<Value>): Value:
@@ -327,34 +507,52 @@ else:
         defer fargs.Free()
         fargs.Push(Value { kind = VAL_FUNC, id = fid })
         fargs.Push(args.Get(3))
-        hv := interp_spawn(ip, a, call, fargs)
+        hv := interp_start(ip, a, call, fargs, requested_stack(args.Get(1)))
         if ip.failed:
             ret val_int(1 as i64)
         end
         tid := (to_int(hv) as int) - 1
+        if tid < 0:
+            ret val_int(interp_eagain())
+        end
         h := g_task_handle.Get(tid)
         g_task_handle.Set(tid, 0 as i64)
         out := args.Get(0)
-        if out.kind == VAL_PTR and out.pa != (0 as i64) and h != (0 as i64):
+        if out.kind == VAL_PTR and out.pa != (0 as i64):
             src := h as i64*
             dst := out.pa as i64*
             dst[0] = src[0]
+            g_task_cell.Set(tid, out.pa)
         end
         ret val_int(0 as i64)
     end
 
-    func interp_join(ip &: Interp, _a &: at.Ast, _call: int, hv: Value):
-        tid := (to_int(hv) as int) - 1
-        if tid < 0 or tid >= g_task_handle.Len():
-            ret
+    func interp_take_handle(v: i64): i64:
+        if v > (0 as i64) and v <= (g_task_handle.Len() as i64):
+            tid := (v as int) - 1
+            h := g_task_handle.Get(tid)
+            g_task_handle.Set(tid, 0 as i64)
+            ret h
         end
-        h := g_task_handle.Get(tid)
+        mut i := g_task_cell.Len() - 1
+        until i >= 0:
+            if v != (0 as i64) and g_task_cell.Get(i) == v:
+                g_task_cell.Set(i, 0 as i64)
+                ret v
+            end
+            i--
+        end
+        ret 0
+    end
+
+    func interp_join(ip &: Interp, _a &: at.Ast, _call: int, hv: Value):
+        h := interp_take_handle(to_int(hv))
         if h == (0 as i64):
             ret
         end
-        g_task_handle.Set(tid, 0 as i64)
         t := gil_release(ip)
         join(h)
         gil_acquire(ip, t)
+        thread_slot_free(ip)
     end
 end

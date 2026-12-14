@@ -33,6 +33,7 @@ const SUGGEST_MAX := 3
 mut g_sug_names := Vector {} as Vector<str>
 mut g_sug_query := ""
 mut g_sug_tail := ""
+mut g_sug_element := false
 mut g_fix_queue := Vector {} as Vector<lg.Fix>
 
 func sug_units(name: str): Vector<int>:
@@ -173,6 +174,43 @@ func sug_remember(name: str, names: Vector<str>, n: int, tail: str):
     end
     g_sug_query = name
     g_sug_tail = tail
+    g_sug_element = false
+end
+
+func sug_for_element():
+    g_sug_element = true
+end
+
+func sug_slip(used: str, cand: str): bool:
+    a := sug_units(used)
+    defer a.Free()
+    b := sug_units(cand)
+    defer b.Free()
+    na := a.Len()
+    nb := b.Len()
+    mut i := 0
+    until i < na and i < nb and a.Get(i) == b.Get(i):
+        i++
+    end
+    if i == na and i == nb:
+        ret true
+    end
+    mut from_a := i + 1
+    mut from_b := i
+    if na == nb:
+        if i + 1 >= na or a.Get(i) != b.Get(i + 1) or a.Get(i + 1) != b.Get(i):
+            ret false
+        end
+        from_a = i + 2
+        from_b = i + 2
+    else na != nb + 1 or i == 0 or a.Get(i) != a.Get(i - 1):
+        ret false
+    end
+    until from_b < nb and a.Get(from_a) == b.Get(from_b):
+        from_a++
+        from_b++
+    end
+    ret from_b == nb
 end
 
 func fix_at(sp: co.SrcSpan): lg.Fix:
@@ -198,6 +236,22 @@ func queue_fix(f: lg.Fix):
     g_fix_queue.Push(f)
 end
 
+func sug_safe_rename(used: str, cand: str): bool:
+    if str.EqualFold(used, cand):
+        ret true
+    end
+    first := used.Substr(0, 1)
+    head := cand.Substr(0, 1)
+    ret not (first >= "A" and first <= "Z" and head >= "a" and head <= "z")
+end
+
+func sug_safe_element(used: str, cand: str): bool:
+    if byte_at(used, 0) >= 128:
+        ret sug_slip(used, cand)
+    end
+    ret sug_safe_rename(used, cand)
+end
+
 func stage_fixes(sp: co.SrcSpan, msg: str):
     if g_sug_names.Len() > 0 and str.Len(g_sug_tail) > 0 and str.Contains(msg, g_sug_tail):
         repeat g_sug_names.Len() in i:
@@ -206,7 +260,9 @@ func stage_fixes(sp: co.SrcSpan, msg: str):
             f.find = g_sug_query
             f.text = g_sug_names.Get(i)
             f.preferred = i == 0
-            f.safe = g_sug_names.Len() == 1
+            f.safe = g_sug_names.Len() == 1 and (g_sug_element ? sug_safe_element(
+                g_sug_query, g_sug_names.Get(i)
+            ) : sug_safe_rename(g_sug_query, g_sug_names.Get(i)))
             lg.StageFix(f)
         end
         g_sug_names.Clear()

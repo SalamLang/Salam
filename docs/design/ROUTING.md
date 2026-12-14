@@ -270,7 +270,8 @@ salam build --platform=web --ssr -dSITE_LANG="fa" -dSITE_DIR="rtl"
 A route file may set the head of its page, with the names the `page:` block
 accepts (Persian names in the same way): `description`, `keywords`, `author`,
 `robots`, `canonical`, `theme color`, `og title`, `og description`, `og image`,
-`og url`, `og type`, `og site name`, `og locale`, `twitter card`,
+`og image width`, `og image height`, `og image alt`, `og url`, `og type`,
+`og site name`, `og locale`, `twitter card`, `twitter image alt`,
 `twitter site` and `twitter creator`. `alternate` (Persian `زبان جایگزین`)
 lists links to the same page in other languages, each item a language code, a
 space and an address. A value, like `title`, may use the path parameters,

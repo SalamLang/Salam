@@ -131,10 +131,10 @@ func main:
     mut l := nl.New()
     nl.SetDynamic(l, "")
     nl.SetSysroot(l, os.Env("SALAM_GLIBC_SYSROOT"))
-    repeat a.len() - 2 in i:
-        nl.AddInput(l, a.get(2 + i))
+    repeat a.Len() - 2 in i:
+        nl.AddInput(l, a.Get(2 + i))
     end
-    if not nl.Link(l, a.get(1)):
+    if not nl.Link(l, a.Get(1)):
         printerrln nl.Error(l)
         ret 1
     end

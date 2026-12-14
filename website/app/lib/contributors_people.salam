@@ -1,0 +1,121 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package contributors_people
+
+import encoding.json
+import net.http
+import str
+import sync
+import time
+
+@en "Contributors API"
+@fa "ای‌پی‌آی مشارکت‌کنندگان"
+pub const API := "https://api.github.com/repos/SalamLang/Salam/contributors?per_page=100&page="
+
+const PAGE_SIZE := 100
+const MAX_PAGES := 10
+const KEEP_SECONDS := 3600
+const RETRY_SECONDS := 300
+
+mut LOCK := sync.NewMutex()
+mut ROWS := ""
+mut NEXT_AT := 0 as i64
+
+pub struct Face:
+    pub login: str = ""
+    pub url: str = ""
+end
+
+func claim(): bool:
+    _l := sync.Lock(LOCK)
+    defer sync.Unlock(LOCK)
+    now := time.Now()
+    if now < NEXT_AT:
+        ret false
+    end
+    NEXT_AT = now + RETRY_SECONDS
+    ret true
+end
+
+func keep(rows: str):
+    _l := sync.Lock(LOCK)
+    defer sync.Unlock(LOCK)
+    ROWS = str.Clone(rows)
+    NEXT_AT = time.Now() + KEEP_SECONDS
+end
+
+func kept(): str:
+    _l := sync.Lock(LOCK)
+    defer sync.Unlock(LOCK)
+    ret str.Clone(ROWS)
+end
+
+func add_page(page: int, rows &: Vector<str>): int:
+    headers := http.NewHeaders()
+    headers.Put("Accept", "application/vnd.github+json")
+    options := http.RequestOptions { timeout_ms = 8000, max_body = 1048576 }
+    response := http.Do("GET", API + str.FromInt(page), headers, "", options)
+    if response.status != 200:
+        http.FreeResponse(response)
+        ret -1
+    end
+    items := json.Items(response.body)
+    each item in items:
+        login := json.Get(item, "login")
+        url := json.Get(item, "avatar_url")
+        is_bot := json.Get(item, "type") == "Bot" or str.EndsWith(login, "-bot")
+        if login != "" and url != "" and not is_bot:
+            rows.Push(login + " " + url)
+        end
+    end
+    count := items.Len()
+    items.Free()
+    http.FreeResponse(response)
+    ret count
+end
+
+func fetch_rows(): str:
+    mut rows := Vector {} as Vector<str>
+    defer rows.Free()
+    repeat 1 to MAX_PAGES in page:
+        count := add_page(page, rows)
+        if count < 0:
+            ret ""
+        end
+        if count < PAGE_SIZE:
+            break
+        end
+    end
+    ret str.Join(rows, "\n")
+end
+
+pub func Faces(): Vector<Face>:
+    if claim():
+        rows := fetch_rows()
+        if rows != "":
+            keep(rows)
+        end
+    end
+    mut out := Vector {} as Vector<Face>
+    lines := str.Split(kept(), "\n")
+    defer lines.Free()
+    each line in lines:
+        fields := str.Split(line, " ")
+        if fields.Len() == 2:
+            out.Push(Face { login = fields.Get(0), url = fields.Get(1) })
+        end
+        fields.Free()
+    end
+    ret out
+end

@@ -392,6 +392,48 @@ func licm_reassoc(g &: Ng, l &: Lp, mark: int, i: int): bool:
     ret false
 end
 
+func licm_neg_split(g &: Ng, l &: Lp, mark: int, i: int, d: int, wide: bool): bool:
+    if g.off_ivminus:
+        ret false
+    end
+    y := g.i_a[d]
+    c := g.i_b[d]
+    if y < 0 or c < 0 or is_cint(g, c) or not lp_inv(g, l, c, mark) or lp_inv(g, l, y, mark):
+        ret false
+    end
+    mut cw := c
+    mut yw := y
+    if wide:
+        sc := ins_new(g, OP_SEXT, T_I64)
+        g.i_a[sc] = c
+        g.i_x[sc] = g.v_ty[c]
+        cw = new_res(g, sc)
+        ins_before(g, i, sc)
+        sy := ins_new(g, OP_SEXT, T_I64)
+        g.i_a[sy] = y
+        g.i_x[sy] = g.v_ty[y]
+        yw = new_res(g, sy)
+        ins_before(g, i, sy)
+    else g.v_ty[c] != T_I64 or g.v_ty[y] != T_I64:
+        ret false
+    end
+    ng := ins_new(g, OP_SUB, T_I64)
+    g.i_a[ng] = const_int(g, T_I64, 0 as i64)
+    g.i_b[ng] = cw
+    ngv := new_res(g, ng)
+    ins_before(g, i, ng)
+    nb := ins_new(g, OP_ADDR, T_PTR)
+    g.i_a[nb] = g.i_a[i]
+    g.i_b[nb] = ngv
+    g.i_x[nb] = g.i_x[i]
+    g.i_d[nb] = 0 as i64
+    nbv := new_res(g, nb)
+    ins_before(g, i, nb)
+    g.i_a[i] = nbv
+    g.i_b[i] = yw
+    ret true
+end
+
 func licm_addr_split(g &: Ng, l &: Lp, mark: int, i: int): bool:
     if g.i_op[i] != OP_ADDR or g.i_res[i] < 0 or not lp_inv(g, l, g.i_a[i], mark):
         ret false
@@ -408,10 +450,14 @@ func licm_addr_split(g &: Ng, l &: Lp, mark: int, i: int): bool:
             ret false
         end
         d = g.v_def[y0]
-        if g.i_op[d] != OP_ADD or (g.i_f[d] & IF_NSW) == 0:
+        if (g.i_op[d] != OP_ADD and g.i_op[d] != OP_SUB) or (g.i_f[d] & IF_NSW) == 0 and
+            (g.wsz != 4 or g.off_ivminus):
             ret false
         end
         wide = true
+    end
+    if g.i_op[d] == OP_SUB:
+        ret licm_neg_split(g, l, mark, i, d, wide)
     end
     if g.i_op[d] != OP_ADD:
         ret false
@@ -698,6 +744,15 @@ func licm(g &: Ng): bool:
     ret moved
 end
 
+func runs_every_iteration(g &: Ng, latch: Vector<int>, b: int): bool:
+    each t in latch:
+        if not dominates(g, b, t):
+            ret false
+        end
+    end
+    ret true
+end
+
 func loop_weights(g &: Ng):
     nb := g.b_first.Len()
     g.b_wt.Clear()
@@ -709,16 +764,28 @@ func loop_weights(g &: Ng):
         l.inl.Push(0)
     end
     lp_find(g, l)
+    mut latch := Vector {} as Vector<int>
     mut mark := 0
     each h in l.head:
         mark++
         _n := lp_body(g, l, h, mark)
+        latch.Clear()
+        repeat g.b_npred[h] in q:
+            p := g.b_pred[g.b_ps[h] + q]
+            if dominates(g, h, p):
+                latch.Push(p)
+            end
+        end
         repeat nb in b:
-            if l.inl[b] == mark and g.b_wt[b] < 512:
-                g.b_wt[b] *= 8
+            if l.inl[b] == mark:
+                rare := g.arch == NG_ARCH_X64 ? 4 : 6
+                f := g.off_bfreq or runs_every_iteration(g, latch, b) ? 8 : rare
+                w := g.b_wt[b] * f
+                g.b_wt[b] = w > 512 ? 512 : w
             end
         end
     end
+    latch.Free()
     l.head.Free()
     l.size.Free()
     l.inl.Free()

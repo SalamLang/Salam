@@ -102,14 +102,68 @@ func rmw_store(g &: Ng, i: int, opi &: int, ov &: int): int:
     ret -1
 end
 
+func cmp64_use_ok(g &: Ng, i: int): bool:
+    cr := g.i_res[i]
+    if cr < 0 or g.v_uses[cr] != 1:
+        ret false
+    end
+    mut k := g.i_next[i]
+    repeat 12:
+        if k < 0:
+            ret false
+        end
+        if g.i_a[k] == cr and (g.i_op[k] == OP_CBR or g.i_op[k] == OP_SELECT):
+            ret true
+        end
+        if writes_mem(g.i_op[k]):
+            ret false
+        end
+        k = g.i_next[k]
+    end
+    ret false
+end
+
+func lf_adc_low(g &: Ng, i: int): int:
+    r := g.i_res[i]
+    mut j := g.i_next[i]
+    repeat 12:
+        if j < 0 or writes_mem(g.i_op[j]):
+            ret -1
+        end
+        if g.i_a[j] == r or g.i_b[j] == r:
+            nx := g.i_next[j]
+            op := g.i_op[j]
+            if nx < 0 or g.skipi[j] or (op != OP_ADD and op != OP_SUB) or g.i_a[j] == g.i_b[j]:
+                ret -1
+            end
+            if op == OP_SUB and g.i_b[j] != r:
+                ret -1
+            end
+            if adc_low(g, nx) != j or g.skipi[nx] or not res_used(g, j) or not res_used(g, nx):
+                ret -1
+            end
+            if g.i_d[nx] != r as i64 or g.i_a[nx] == r or g.i_b[nx] == r or g.i_c[nx] == r:
+                ret -1
+            end
+            ret j
+        end
+        j = g.i_next[j]
+    end
+    ret -1
+end
+
 func load_fold_user(g &: Ng, i: int): int:
     r := g.i_res[i]
     t := g.i_ty[i]
-    if r < 0 or g.v_uses[r] != 1 or is_agg(g, t) or is_flt(g, t) or is_vec(g, t):
+    if r < 0 or is_agg(g, t) or is_flt(g, t) or is_vec(g, t):
         ret -1
     end
     if (g.i_f[i] & (IF_VOLATILE | IF_ATOMIC)) != 0:
         ret -1
+    end
+    x86p := g.arch == NG_ARCH_X86 and g.opt and not g.off_x86lf and msz(g, t) == 4
+    if g.v_uses[r] != 1:
+        ret x86p and g.v_uses[r] == 2 ? lf_adc_low(g, i) : -1
     end
     sz := msz(g, t)
     small := sz == 1 and t != T_I1 and not g.off_bcmp
@@ -122,9 +176,16 @@ func load_fold_user(g &: Ng, i: int): int:
             ret -1
         end
         op := g.i_op[j]
-        if g.i_a[j] == r or g.i_b[j] == r:
+        pair := x86p and (op == OP_CMP64 or op == OP_ADC64)
+        if g.i_a[j] == r or g.i_b[j] == r or (pair and g.i_d[j] == r as i64):
             if g.skipi[j]:
                 ret -1
+            end
+            if pair:
+                if g.i_a[j] == r or g.i_c[j] == r or (op == OP_CMP64 and not cmp64_use_ok(g, j)):
+                    ret -1
+                end
+                ret j
             end
             if small and
                 not (op == OP_ICMP and g.i_a[j] == r and g.i_b[j] >= 0 and

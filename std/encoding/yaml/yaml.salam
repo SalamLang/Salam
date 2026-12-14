@@ -163,19 +163,15 @@ end
 
 func _key_to_json_string(raw: str): str:
     k := str.Trim(raw)
-    mut out := ""
+    defer mem.Free(k as void *)
     first := k.Len() >= 1 ? _ub(_bp(k), 0) : 0
-    if first == 34:
-        r := _unescape_dq(k, 0)
-        out = _json_str_literal(r.value)
-    else first == 39:
-        r := _unescape_sq(k, 0)
-        out = _json_str_literal(r.value)
-    else:
-        out = _json_str_literal(k)
+    if first == 34 or first == 39:
+        r := first == 34 ? _unescape_dq(k, 0) : _unescape_sq(k, 0)
+        out := _json_str_literal(r.value)
+        mem.Free(r.value as void *)
+        ret out
     end
-    mem.Free(k as void *)
-    ret out
+    ret _json_str_literal(k)
 end
 
 func _kv_join(key_json: str, v: str): str:
@@ -188,14 +184,39 @@ func _kv_join(key_json: str, v: str): str:
     ret str.BufStr(sb)
 end
 
+func _drop_all(parts &: Vector<str>):
+    repeat parts.Len() in i:
+        mem.Free(parts.Get(i) as void *)
+    end
+    parts.Free()
+end
+
+func _joined_object(members &: Vector<str>, next: int, ok: bool): _YR:
+    out := Object(members)
+    _drop_all(members)
+    ret _YR { value = out, next = next, ok = ok }
+end
+
+func _joined_array(items &: Vector<str>, next: int, ok: bool): _YR:
+    out := Array(items)
+    _drop_all(items)
+    ret _YR { value = out, next = next, ok = ok }
+end
+
+func _literal(value: str, next: int, ok: bool): _YR:
+    ret _YR { value = str.Clone(value), next = next, ok = ok }
+end
+
 func _parse_node(lines: Vector<str>, li0: int, min_indent: int): _YR:
     n := lines.Len()
     li := _skip_noise(lines, li0)
-    if li >= n: ret _YR { value = "null", next = li } end
+    if li >= n: ret _literal("null", li, true) end
     content := _content(lines.Get(li))
+    defer mem.Free(content as void *)
     ind := _indent_of(content)
-    if ind < min_indent: ret _YR { value = "null", next = li0 } end
+    if ind < min_indent: ret _literal("null", li0, true) end
     t := str.TrimLeft(content)
+    defer mem.Free(t as void *)
     if _is_seq_item(t): ret _parse_seq(lines, li, ind) end
     if _key_colon_pos(t) >= 0: ret _parse_map(lines, li, ind) end
     ret _parse_leaf(lines, li, t)
@@ -208,12 +229,10 @@ func _parse_map_entry_text(lines: Vector<str>, li: int, keyval_text: str, ind: i
     mem.Free(khead as void *)
     key_json := _key_to_json_string(keypart)
     mem.Free(keypart as void *)
-    mut rest := ""
-    if kc + 1 < keyval_text.Len():
-        rtail := keyval_text.Substr(kc + 1, keyval_text.Len() - kc - 1)
-        rest = str.TrimLeft(rtail)
-        mem.Free(rtail as void *)
-    end
+    rtail := keyval_text.Substr(kc + 1, keyval_text.Len() - kc - 1)
+    rest := str.TrimLeft(rtail)
+    mem.Free(rtail as void *)
+    defer mem.Free(rest as void *)
     n := lines.Len()
     if rest == "":
         nxt := _skip_noise(lines, li + 1)
@@ -228,152 +247,170 @@ func _parse_map_entry_text(lines: Vector<str>, li: int, keyval_text: str, ind: i
             mem.Free(ncontent as void *)
             if allow:
                 child := _parse_node(lines, li + 1, nind)
-                ret _YR {
-                    value = _kv_join(key_json, child.value), next = child.next, ok = child.ok
-                }
+                joined := _kv_join(key_json, child.value)
+                mem.Free(child.value as void *)
+                ret _YR { value = joined, next = child.next, ok = child.ok }
             end
         end
         ret _YR { value = _kv_join(key_json, "null"), next = li + 1 }
     end
     leaf := _parse_leaf(lines, li, rest)
-    ret _YR { value = _kv_join(key_json, leaf.value), next = leaf.next, ok = leaf.ok }
+    joined := _kv_join(key_json, leaf.value)
+    mem.Free(leaf.value as void *)
+    ret _YR { value = joined, next = leaf.next, ok = leaf.ok }
+end
+
+func _map_member(lines: Vector<str>, cur: int, ind: int, members &: Vector<str>, ok &: bool): int:
+    content := _content(lines.Get(cur))
+    defer mem.Free(content as void *)
+    if _indent_of(content) != ind: ret -1 end
+    t := str.TrimLeft(content)
+    defer mem.Free(t as void *)
+    if _key_colon_pos(t) < 0: ret -1 end
+    e := _parse_map_entry_text(lines, cur, t, ind)
+    members.Push(e.value)
+    if e.ok == false: ok = false end
+    ret e.next
+end
+
+func _parse_map_rest(lines: Vector<str>, li: int, ind: int, members &: Vector<str>, ok &: bool): int:
+    n := lines.Len()
+    mut cur := li
+    until cur < n:
+        cur = _skip_noise(lines, cur)
+        if cur >= n: break end
+        next := _map_member(lines, cur, ind, members, ok)
+        if next < 0: break end
+        cur = next
+    end
+    ret cur
 end
 
 func _parse_map(lines: Vector<str>, li: int, ind: int): _YR:
-    n := lines.Len()
-    members := Vector {} as Vector<str>
-    defer members.Free()
-    mut cur := li
+    mut members := Vector {} as Vector<str>
     mut ok := true
-    until cur < n:
-        cur = _skip_noise(lines, cur)
-        if cur >= n: break end
-        content := _content(lines.Get(cur))
-        ci := _indent_of(content)
-        if ci != ind: break end
-        t := str.TrimLeft(content)
-        if _key_colon_pos(t) < 0: break end
-        e := _parse_map_entry_text(lines, cur, t, ind)
-        members.Push(e.value)
-        if e.ok == false: ok = false end
-        cur = e.next
-    end
-    out := Object(members)
-    ret _YR { value = out, next = cur, ok = ok }
+    cur := _parse_map_rest(lines, li, ind, members, ok)
+    ret _joined_object(members, cur, ok)
 end
 
 func _parse_map_inline(lines: Vector<str>, li: int, first_rest: str, ind: int): _YR:
-    members := Vector {} as Vector<str>
-    defer members.Free()
+    mut members := Vector {} as Vector<str>
     e0 := _parse_map_entry_text(lines, li, first_rest, ind)
     members.Push(e0.value)
     mut ok := e0.ok
+    cur := _parse_map_rest(lines, e0.next, ind, members, ok)
+    ret _joined_object(members, cur, ok)
+end
+
+func _seq_item(lines: Vector<str>, cur: int, ind: int, items &: Vector<str>, ok &: bool): int:
+    content := _content(lines.Get(cur))
+    defer mem.Free(content as void *)
+    if _indent_of(content) != ind: ret -1 end
+    t := str.TrimLeft(content)
+    defer mem.Free(t as void *)
+    if _is_seq_item(t) == false: ret -1 end
+    ret _seq_entry(lines, cur, t, ind, 0, items, ok)
+end
+
+func _seq_entry(
+    lines: Vector<str>, cur: int, t: str, ind: int, depth: int, items &: Vector<str>, ok &: bool
+): int:
+    tail := t.Len() > 2 ? t.Substr(2, t.Len() - 2) : str.Clone("")
+    rest := str.TrimLeft(tail)
+    mem.Free(tail as void *)
+    defer mem.Free(rest as void *)
+    if rest == "":
+        nxt := _skip_noise(lines, cur + 1)
+        if nxt < lines.Len():
+            ncontent := _content(lines.Get(nxt))
+            nind := _indent_of(ncontent)
+            mem.Free(ncontent as void *)
+            if nind > ind:
+                child := _parse_node(lines, cur + 1, nind)
+                items.Push(child.value)
+                if child.ok == false: ok = false end
+                ret child.next
+            end
+        end
+        items.Push(str.Clone("null"))
+        ret cur + 1
+    end
+    col := ind + t.Len() - rest.Len()
+    mut sub := _YR {}
+    if _is_seq_item(rest):
+        sub = _parse_seq_inline(lines, cur, rest, col, depth + 1)
+    else _key_colon_pos(rest) >= 0:
+        sub = _parse_map_inline(lines, cur, rest, col)
+    else:
+        sub = _parse_leaf(lines, cur, rest)
+    end
+    items.Push(sub.value)
+    if sub.ok == false: ok = false end
+    ret sub.next
+end
+
+func _parse_seq_rest(lines: Vector<str>, li: int, ind: int, items &: Vector<str>, ok &: bool): int:
     n := lines.Len()
-    mut cur := e0.next
+    mut cur := li
     until cur < n:
         cur = _skip_noise(lines, cur)
         if cur >= n: break end
-        content := _content(lines.Get(cur))
-        ci := _indent_of(content)
-        if ci != ind: break end
-        t := str.TrimLeft(content)
-        if _key_colon_pos(t) < 0: break end
-        e := _parse_map_entry_text(lines, cur, t, ind)
-        members.Push(e.value)
-        if e.ok == false: ok = false end
-        cur = e.next
+        next := _seq_item(lines, cur, ind, items, ok)
+        if next < 0: break end
+        cur = next
     end
-    out := Object(members)
-    ret _YR { value = out, next = cur, ok = ok }
+    ret cur
 end
 
 func _parse_seq(lines: Vector<str>, li: int, ind: int): _YR:
-    n := lines.Len()
-    items := Vector {} as Vector<str>
-    defer items.Free()
-    mut cur := li
+    mut items := Vector {} as Vector<str>
     mut ok := true
-    until cur < n:
-        cur = _skip_noise(lines, cur)
-        if cur >= n: break end
-        content := _content(lines.Get(cur))
-        ci := _indent_of(content)
-        if ci != ind: break end
-        t := str.TrimLeft(content)
-        if _is_seq_item(t) == false: break end
-        mut rest := ""
-        if t.Len() > 2: rest = str.TrimLeft(t.Substr(2, t.Len() - 2)) end
-        if rest == "":
-            nxt := _skip_noise(lines, cur + 1)
-            mut consumed := false
-            if nxt < n:
-                ncontent := _content(lines.Get(nxt))
-                nind := _indent_of(ncontent)
-                if nind > ind:
-                    child := _parse_node(lines, cur + 1, nind)
-                    items.Push(child.value)
-                    if child.ok == false: ok = false end
-                    cur = child.next
-                    consumed = true
-                end
-            end
-            if consumed == false:
-                items.Push("null")
-                cur++
-            end
-        else:
-            kc := _key_colon_pos(rest)
-            if kc >= 0:
-                mp := _parse_map_inline(lines, cur, rest, ind + 2)
-                items.Push(mp.value)
-                if mp.ok == false: ok = false end
-                cur = mp.next
-            else:
-                leaf := _parse_leaf(lines, cur, rest)
-                items.Push(leaf.value)
-                if leaf.ok == false: ok = false end
-                cur = leaf.next
-            end
-        end
-    end
-    out := Array(items)
-    ret _YR { value = out, next = cur, ok = ok }
+    cur := _parse_seq_rest(lines, li, ind, items, ok)
+    ret _joined_array(items, cur, ok)
+end
+
+func _parse_seq_inline(lines: Vector<str>, li: int, first: str, ind: int, depth: int): _YR:
+    if depth > 512: ret _literal("null", li + 1, false) end
+    mut items := Vector {} as Vector<str>
+    mut ok := true
+    next := _seq_entry(lines, li, first, ind, depth, items, ok)
+    cur := _parse_seq_rest(lines, next, ind, items, ok)
+    ret _joined_array(items, cur, ok)
 end
 
 func _parse_leaf(lines: Vector<str>, li: int, text: str): _YR:
     n0 := text.Len()
-    if n0 == 0: ret _YR { value = "null", next = li + 1 } end
-    c0 := text.Substr(0, 1)
-    if c0 == "|" or c0 == ">":
+    if n0 == 0: ret _literal("null", li + 1, true) end
+    c0 := _ub(_bp(text), 0)
+    if c0 == 124 or c0 == 62:
         ret _parse_block_scalar(lines, li, text)
     end
-    if c0 == `"`:
-        r := _unescape_dq(text, 0)
-        ret _YR { value = _json_str_literal(r.value), next = li + 1, ok = r.ok }
+    if c0 == 34 or c0 == 39:
+        r := c0 == 34 ? _unescape_dq(text, 0) : _unescape_sq(text, 0)
+        lit := _json_str_literal(r.value)
+        mem.Free(r.value as void *)
+        ret _YR { value = lit, next = li + 1, ok = r.ok }
     end
-    if c0 == "'":
-        r := _unescape_sq(text, 0)
-        ret _YR { value = _json_str_literal(r.value), next = li + 1, ok = r.ok }
-    end
-    if c0 == "[" or c0 == "{":
+    if c0 == 91 or c0 == 123:
         g := _gather_flow_text(lines, li, text)
         fv := _flow_value(g.value, 0, 0)
+        mem.Free(g.value as void *)
         ret _YR { value = fv.value, next = g.next, ok = fv.ok }
     end
     tok := _bool_or_null_token(text)
-    if tok != "NOMATCH": ret _YR { value = tok, next = li + 1 } end
+    if tok != "NOMATCH": ret _literal(tok, li + 1, true) end
     if _looks_numeric(text):
-        mut nt := text
-        if nt.StartsWith("+"): nt = nt.Substr(1, nt.Len() - 1) end
-        ret _YR { value = nt, next = li + 1 }
+        if text.StartsWith("+"):
+            ret _YR { value = text.Substr(1, text.Len() - 1), next = li + 1 }
+        end
+        ret _literal(text, li + 1, true)
     end
     ret _YR { value = _json_str_literal(text), next = li + 1 }
 end
 
 func _truncate_to_first_doc(text: str): str:
-    lines := text.Split("\n")
-    defer lines.Free()
-    out_lines := Vector {} as Vector<str>
+    mut lines := text.Split("\n")
+    mut out_lines := Vector {} as Vector<str>
     defer out_lines.Free()
     mut started := false
     n := lines.Len()
@@ -396,18 +433,18 @@ func _truncate_to_first_doc(text: str): str:
         i++
     end
     out := str.Join(out_lines, "\n")
-    repeat n in k:
-        mem.Free(lines.Get(k) as void *)
-    end
+    out_lines.Free()
+    _drop_all(lines)
     ret out
 end
 
 func _parse_document(text: str): _YR:
     t := _truncate_to_first_doc(text)
-    lines := t.Split("\n")
+    mut lines := t.Split("\n")
     mem.Free(t as void *)
-    defer lines.Free()
-    r := _parse_node(lines, 0, 0)
+    mut r := _parse_node(lines, 0, 0)
+    if _skip_noise(lines, r.next) < lines.Len(): r.ok = false end
+    _drop_all(lines)
     ret r
 end
 
@@ -844,7 +881,9 @@ func _gather_flow_text(lines: Vector<str>, li: int, first_text: str): _YR:
     until depth > 0:
         cur++
         if cur >= n: break end
-        piece := str.TrimLeft(_content(lines.Get(cur)))
+        content := _content(lines.Get(cur))
+        piece := str.TrimLeft(content)
+        mem.Free(content as void*)
         str.BufAppend(sb, " ")
         str.BufAppend(sb, piece)
         depth += _flow_depth_delta(piece, 0)
@@ -886,32 +925,37 @@ func _flow_bare_end(s: str, i: int): int:
     ret p
 end
 
+func _trimmed_piece(s: str, from: int, stop: int): str:
+    piece := s.Substr(from, stop - from)
+    out := str.Trim(piece)
+    mem.Free(piece as void*)
+    ret out
+end
+
 func _flow_key(s: str, i: int): _YR:
     n := s.Len()
     bp := _bp(s)
     if i < n and _ub(bp, i) == 34: ret _unescape_dq(s, i) end
     if i < n and _ub(bp, i) == 39: ret _unescape_sq(s, i) end
     e := _flow_bare_end(s, i)
-    ret _YR { value = str.Trim(s.Substr(i, e - i)), next = e }
+    ret _YR { value = _trimmed_piece(s, i, e), next = e }
 end
 
 func _flow_scalar(s: str, i: int): _YR:
     n := s.Len()
     bp := _bp(s)
-    if i < n and _ub(bp, i) == 34:
-        r := _unescape_dq(s, i)
-        ret _YR { value = _json_str_literal(r.value), next = r.next, ok = r.ok }
-    end
-    if i < n and _ub(bp, i) == 39:
-        r := _unescape_sq(s, i)
-        ret _YR { value = _json_str_literal(r.value), next = r.next, ok = r.ok }
+    if i < n and (_ub(bp, i) == 34 or _ub(bp, i) == 39):
+        r := _ub(bp, i) == 34 ? _unescape_dq(s, i) : _unescape_sq(s, i)
+        quoted := _json_str_literal(r.value)
+        mem.Free(r.value as void*)
+        ret _YR { value = quoted, next = r.next, ok = r.ok }
     end
     e := _flow_bare_end(s, i)
-    raw := str.Trim(s.Substr(i, e - i))
+    raw := _trimmed_piece(s, i, e)
     tok := _bool_or_null_token(raw)
     if tok != "NOMATCH":
         mem.Free(raw as void*)
-        ret _YR { value = tok, next = e }
+        ret _literal(tok, e, true)
     end
     if _looks_numeric(raw):
         if raw.StartsWith("+"):
@@ -930,7 +974,7 @@ func _flow_value(s: str, i: int, depth: int): _YR:
     p := _flow_ws(s, i)
     n := s.Len()
     if depth > 512:
-        ret _YR { value = "null", next = n, ok = false }
+        ret _literal("null", n, false)
     end
     bp := _bp(s)
     if p < n and _ub(bp, p) == 123: ret _flow_object(s, p, depth) end
@@ -941,11 +985,10 @@ end
 func _flow_object(s: str, i: int, depth: int): _YR:
     n := s.Len()
     bp := _bp(s)
-    members := Vector {} as Vector<str>
-    defer members.Free()
+    mut members := Vector {} as Vector<str>
     mut p := _flow_ws(s, i + 1)
     if p < n and _ub(bp, p) == 125:
-        ret _YR { value = "{}", next = p + 1 }
+        ret _literal("{}", p + 1, true)
     end
     mut closed := false
     mut all_ok := true
@@ -958,7 +1001,9 @@ func _flow_object(s: str, i: int, depth: int): _YR:
         p = _flow_ws(s, p)
         v := _flow_value(s, p, depth + 1)
         if v.ok == false: all_ok = false end
-        members.Push(_json_str_literal(k.value).Concat(": ").Concat(v.value))
+        members.Push(_kv_join(_json_str_literal(k.value), v.value))
+        mem.Free(k.value as void*)
+        mem.Free(v.value as void*)
         p = _flow_ws(s, v.next)
         if p < n and _ub(bp, p) == 44:
             p++
@@ -970,18 +1015,16 @@ func _flow_object(s: str, i: int, depth: int): _YR:
         end
         break
     end
-    out := Object(members)
-    ret _YR { value = out, next = p, ok = closed and all_ok }
+    ret _joined_object(members, p, closed and all_ok)
 end
 
 func _flow_array(s: str, i: int, depth: int): _YR:
     n := s.Len()
     bp := _bp(s)
-    items := Vector {} as Vector<str>
-    defer items.Free()
+    mut items := Vector {} as Vector<str>
     mut p := _flow_ws(s, i + 1)
     if p < n and _ub(bp, p) == 93:
-        ret _YR { value = "[]", next = p + 1 }
+        ret _literal("[]", p + 1, true)
     end
     mut closed := false
     mut all_ok := true
@@ -1000,21 +1043,25 @@ func _flow_array(s: str, i: int, depth: int): _YR:
         end
         break
     end
-    out := Array(items)
-    ret _YR { value = out, next = p, ok = closed and all_ok }
+    ret _joined_array(items, p, closed and all_ok)
+end
+
+func _is_blank_line(raw: str): bool:
+    t := str.Trim(raw)
+    blank := t == ""
+    mem.Free(t as void*)
+    ret blank
 end
 
 func _parse_block_scalar(lines: Vector<str>, li: int, indicator: str): _YR:
-    mut folded := false
-    if indicator.StartsWith(">"): folded = true end
+    bp := _bp(indicator)
+    folded := _ub(bp, 0) == 62
     mut chomp := 0
-    k := 1
-    ilen := indicator.Len()
-    if k < ilen:
-        ch := indicator.Substr(k, 1)
-        if ch == "-":
+    if indicator.Len() > 1:
+        ch := _ub(bp, 1)
+        if ch == 45:
             chomp = 1
-        else ch == "+":
+        else ch == 43:
             chomp = 2
         end
     end
@@ -1023,7 +1070,7 @@ func _parse_block_scalar(lines: Vector<str>, li: int, indicator: str): _YR:
     mut base := -1
     until bi < n and base < 0:
         raw := lines.Get(bi)
-        if str.Trim(raw) != "":
+        if not _is_blank_line(raw):
             base = _raw_indent(raw)
         else:
             bi++
@@ -1032,20 +1079,18 @@ func _parse_block_scalar(lines: Vector<str>, li: int, indicator: str): _YR:
     if base < 0:
         ret _YR { value = _json_str_literal(""), next = li + 1 }
     end
-    body_lines := Vector {} as Vector<str>
-    defer body_lines.Free()
+    mut body_lines := Vector {} as Vector<str>
     mut cur := li + 1
     until cur < n:
         raw := lines.Get(cur)
-        if str.Trim(raw) == "":
-            body_lines.Push("")
+        if _is_blank_line(raw):
+            body_lines.Push(str.Clone(""))
             cur++
         else:
-            ind := _raw_indent(raw)
-            if ind < base: break end
-            mut piece := ""
-            if raw.Len() >= base: piece = raw.Substr(base, raw.Len() - base) end
+            if _raw_indent(raw) < base: break end
+            piece := raw.Len() >= base ? raw.Substr(base, raw.Len() - base) : str.Clone("")
             body_lines.Push(str.TrimRight(piece))
+            mem.Free(piece as void*)
             cur++
         end
     end
@@ -1072,18 +1117,21 @@ func _parse_block_scalar(lines: Vector<str>, li: int, indicator: str): _YR:
         str.BufAppend(sb, line)
         prev_blank = line == ""
     end
-    mut result := str.BufStr(sb)
     if chomp == 2:
         trailing := body_lines.Len() - endi
         mut t := 0
         until t < trailing + 1:
-            result = result.Concat("\n")
+            str.BufAppendChar(sb, 10)
             t++
         end
     else chomp == 0:
-        if endi > 0: result = result.Concat("\n") end
+        if endi > 0: str.BufAppendChar(sb, 10) end
     end
-    ret _YR { value = _json_str_literal(result), next = cur }
+    _drop_all(body_lines)
+    result := str.BufStr(sb)
+    lit := _json_str_literal(result)
+    mem.Free(result as void*)
+    ret _YR { value = lit, next = cur }
 end
 
 func _dump_indent(sb &: str.StringBuilder, unit: str, depth: int):
@@ -1205,7 +1253,9 @@ end
 @fa "تجزیه"
 pub func Parse(text: str): str:
     r := _parse_document(text)
-    ret r.value
+    if r.ok: ret r.value end
+    mem.Free(r.value as void*)
+    ret str.Clone("")
 end
 
 @en "ToJSON"
@@ -1218,13 +1268,8 @@ end
 @fa "معتبر"
 pub func Valid(text: str): bool:
     r := _parse_document(text)
-    if r.ok == false: ret false end
-    t := _truncate_to_first_doc(text)
-    lines := t.Split("\n")
-    defer lines.Free()
-    tail := _skip_noise(lines, r.next)
-    total := lines.Len()
-    ret tail >= total
+    mem.Free(r.value as void*)
+    ret r.ok
 end
 
 @en "SplitDocuments"

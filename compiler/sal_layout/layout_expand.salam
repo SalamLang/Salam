@@ -836,6 +836,100 @@ func find_comp_from(ex &: LoExpand, name: str, prog: int): int:
     ret anyi
 end
 
+func lo_note_ref(
+    a &: at.Ast, names &: HashMap<str, bool>, bound &: Vector<str>, name: str, file: str
+):
+    if not names.Has(name):
+        ret
+    end
+    each b in bound:
+        if str.Equals(b, name):
+            ret
+        end
+    end
+    at.NotePruned(a, file, name, false)
+end
+
+func lo_note_names(
+    a &: at.Ast, nid: int, names &: HashMap<str, bool>, bound &: Vector<str>, file: str
+):
+    if nid == 0:
+        ret
+    end
+    n := at.Get(a, nid)
+    mark := bound.Len()
+    if n.kind == at.AST_IDENTIFIER:
+        lo_note_ref(a, names, bound, n.name, file)
+    else n.kind == at.AST_TYPE or n.kind == at.AST_STRUCT_LIT:
+        dot := str.IndexOf(n.name, ".")
+        if dot > 0:
+            lo_note_ref(a, names, bound, str.Substr(n.name, 0, dot), file)
+        end
+    end
+    if n.kind == at.AST_EACH:
+        lo_note_names(a, n.a, names, bound, file)
+        bound.Push(n.name)
+        if n.c != 0:
+            bound.Push(at.Get(a, n.c).name)
+        end
+        lo_note_names(a, n.b, names, bound, file)
+    else:
+        if n.kind == at.AST_LAMBDA or n.kind == at.AST_LAYOUT_COMPONENT:
+            each p in n.list:
+                if at.KindOf(a, p) == at.AST_PARAM:
+                    bound.Push(at.Get(a, p).name)
+                end
+            end
+        end
+        lo_note_names(a, n.ty, names, bound, file)
+        lo_note_names(a, n.a, names, bound, file)
+        lo_note_names(a, n.b, names, bound, file)
+        lo_note_names(a, n.c, names, bound, file)
+        lo_note_names(a, n.d, names, bound, file)
+        each c in n.list:
+            lo_note_names(a, c, names, bound, file)
+            if at.KindOf(a, c) == at.AST_VAR_DECL:
+                bound.Push(at.Get(a, c).name)
+            end
+        end
+    end
+    until bound.Len() > mark:
+        _name := bound.Pop()
+    end
+end
+
+// lo_note_component_uses records the functions and imports each component
+// refers to. A component that no page uses is dropped from the program, and
+// what only it uses must not be reported as unused.
+func lo_note_component_uses(ex &: LoExpand, a &: at.Ast, program: int):
+    mut names := HashMap {} as HashMap<str, bool>
+    defer names.Free()
+    mut bound := Vector {} as Vector<str>
+    defer bound.Free()
+    repeat at.ChildCount(a, program) in i:
+        d := at.Get(a, at.Child(a, program, i))
+        if d.kind == at.AST_FUNC_DEF:
+            names.Put(d.name, true)
+        else d.kind == at.AST_IMPORT:
+            mut local := d.name
+            if local.Len() == 0:
+                local = str.Replace(pth.PathBase(d.value_str), ".salam", "")
+            end
+            dot := str.LastIndex(local, ".")
+            if dot >= 0:
+                local = str.Substr(local, dot + 1, str.Len(local) - dot - 1)
+            end
+            names.Put(local, true)
+        end
+    end
+    repeat ex.comp_def.Len() in ci:
+        file := ex.comp_file.Get(ci)
+        if not sm.IsStdSource(file):
+            lo_note_names(a, ex.comp_def.Get(ci), names, bound, file)
+        end
+    end
+end
+
 func report_private_component(ex &: LoExpand, a &: at.Ast, invocation: int, ci: int):
     n := at.Get(a, invocation)
     comp_name := ex.comp_name.Get(ci)
@@ -936,10 +1030,13 @@ func register_components(ex &: LoExpand, a &: at.Ast, program: int, dir: str, fi
             end
         end
         if comp_clash(ex, d.name, program, d.is_pub):
-            lg.Log(
+            lg.LogAt(
                 ex.log,
                 lg.PH_DRIVER,
                 lg.LOG_WARN,
+                file,
+                d.begin_line as int,
+                d.begin_col as int,
                 co.Format1(
                     i18.Tr("duplicate component '%s' ignored"), co.ArgStr(d.name)
                 )
@@ -949,16 +1046,11 @@ func register_components(ex &: LoExpand, a &: at.Ast, program: int, dir: str, fi
         repeat at.ChildCount(a, did) in j:
             p := at.Get(a, at.Child(a, did, j))
             if p.kind == at.AST_PARAM and is_content_word(p.name):
-                lg.Log(
-                    ex.log,
-                    lg.PH_DRIVER,
-                    lg.LOG_ERROR,
-                    co.Format2(
+                lo_err_at(ex, a, at.Child(a, did, j), file, co.Format2(
                         i18.Tr("component '%s': '%s' is reserved and cannot be a parameter"),
                         co.ArgStr(d.name),
                         co.ArgStr(p.name)
-                    )
-                )
+                    ))
                 ex.errors++
             end
         end
@@ -1043,11 +1135,11 @@ func load_include(ex &: LoExpand, a &: at.Ast, path: str): int:
         ret -1
     end
     mut toks := tok.StreamNew(path)
-    _l := lx.Run(ex.log, ex.pack, sf, toks)
+    lok := lx.Run(ex.log, ex.pack, sf, toks)
     mut prog := 0
     pok := ps.Run(ex.log, toks, a, prog)
     tok.StreamFree(toks)
-    if not pok:
+    if not lok or not pok:
         ex.errors++
     end
     if prog != 0:
@@ -1064,7 +1156,10 @@ func load_include(ex &: LoExpand, a &: at.Ast, path: str): int:
         ret -1
     end
     ex.errors += LowerRoutesIn(ex.log, a, prog)
-    lo_hp_file(a, path, prog)
+    lo_diag_source(ex, path)
+    lo_hp_file(ex.log, ex.pack, ex.cctab, a, path, prog)
+    ex.errors += lo_hp_take_errors()
+    lo_focus_note(a, prog, path)
     ex.loaded_prog.Set(li, prog)
     lg.Log(
         ex.log, lg.PH_DRIVER, lg.LOG_INFO, co.Format1("included layout %s", co.ArgStr(path))
@@ -1096,10 +1191,95 @@ func check_included_names(ex &: LoExpand, a &: at.Ast, program: int, file: str):
     end
 end
 
+func lo_err_at(ex &: LoExpand, a &: at.Ast, nid: int, file: str, msg: str):
+    n := at.Get(a, nid)
+    if n.begin_line == (0 as u32) or file.Len() == 0:
+        lg.Log(ex.log, lg.PH_DRIVER, lg.LOG_ERROR, msg)
+        ret
+    end
+    lo_diag_source(ex, file)
+    lg.LogAt(
+        ex.log,
+        lg.PH_DRIVER,
+        lg.LOG_ERROR,
+        file,
+        n.begin_line as int,
+        n.begin_col as int,
+        msg
+    )
+end
+
 func lo_diag_source(ex &: LoExpand, file: str):
     mut sf := src.New()
     if src.LoadShared(file, sf):
         lg.AddDiagSource(ex.log, file, sf.text, sf.len)
+    end
+end
+
+// lo_warn_braces warns about "{name}" in a string where name is a loop
+// variable: only component parameters are replaced, so it stays as text.
+func lo_warn_braces(ex &: LoExpand, a &: at.Ast, nid: int, names &: Vector<str>, file: str):
+    if nid == 0:
+        ret
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_EACH or n.kind == at.AST_REPEAT:
+        lo_warn_braces(ex, a, n.a, names, file)
+        lo_warn_braces(ex, a, n.c, names, file)
+        lo_warn_braces(ex, a, n.d, names, file)
+        mark := names.Len()
+        if n.name.Len() > 0:
+            names.Push(n.name)
+        end
+        if n.kind == at.AST_EACH and n.c != 0 and at.KindOf(a, n.c) == at.AST_IDENTIFIER:
+            names.Push(at.Get(a, n.c).name)
+        end
+        lo_warn_braces(ex, a, n.b, names, file)
+        until names.Len() > mark:
+            _name := names.Pop()
+        end
+        ret
+    end
+    if n.kind == at.AST_LITERAL and n.value_kind == tok.TV_STRING:
+        each nm in names:
+            if str.IndexOf(n.value_str, "{" + nm + "}") >= 0:
+                lo_diag_source(ex, file)
+                lg.LogAt(
+                    ex.log,
+                    lg.PH_DRIVER,
+                    lg.LOG_WARN,
+                    file,
+                    n.begin_line as int,
+                    n.begin_col as int,
+                    co.Format2(
+                        i18.Tr(
+                            "'{%s}' stays as text here, because only component parameters are replaced inside a string; join the value with '+', as in \"text \" + %s"
+                        ),
+                        co.ArgStr(nm),
+                        co.ArgStr(nm)
+                    )
+                )
+            end
+        end
+    end
+    lo_warn_braces(ex, a, n.a, names, file)
+    lo_warn_braces(ex, a, n.b, names, file)
+    lo_warn_braces(ex, a, n.c, names, file)
+    lo_warn_braces(ex, a, n.d, names, file)
+    each c in n.list:
+        lo_warn_braces(ex, a, c, names, file)
+    end
+end
+
+func lo_check_braces(ex &: LoExpand, a &: at.Ast, lb: int, root: str):
+    mut names := Vector {} as Vector<str>
+    defer names.Free()
+    lo_warn_braces(ex, a, lb, names, root)
+    repeat ex.comp_def.Len() in ci:
+        file := ex.comp_file.Get(ci)
+        if not sm.IsStdSource(file):
+            lo_warn_braces(ex, a, at.Get(a, ex.comp_def.Get(ci)).a, names, file)
+        end
     end
 end
 
@@ -1204,7 +1384,7 @@ func lo_register_packages(ex &: LoExpand, a &: at.Ast, program: int, base_dir: s
             continue
         end
         _c := cc.PruneProgram(a, quiet, path, ex.cctab, prog)
-        sm.LayoutAddPackage(str.Len(item.name) > 0 ? item.name : at.Get(a, prog).name, prog)
+        sm.LayoutAddPackageFrom(str.Len(item.name) > 0 ? item.name : at.Get(a, prog).name, prog, path)
     end
 end
 
@@ -1358,18 +1538,13 @@ func check_component_arg_type(
         ret
     end
     if not ok:
-        lg.Log(
-            ex.log,
-            lg.PH_DRIVER,
-            lg.LOG_ERROR,
-            co.Format4(
+        lo_err_at(ex, a, value, ex.cur_file, co.Format4(
                 i18.Tr("component '%s' parameter '%s' expects '%s', got %s"),
                 co.ArgStr(comp_name),
                 co.ArgStr(param_name),
                 co.ArgStr(tn.name),
                 co.ArgStr(lit_category_name(cat))
-            )
-        )
+            ))
         ex.errors++
     end
 end
@@ -1467,15 +1642,10 @@ func expand_component(
         end
     end
     if depth > K_LO_MAX_DEPTH:
-        lg.Log(
-            ex.log,
-            lg.PH_DRIVER,
-            lg.LOG_ERROR,
-            co.Format1(
+        lo_err_at(ex, a, invocation, ex.cur_file, co.Format1(
                 i18.Tr("component '%s' nested too deeply (cyclic invocation?)"),
                 co.ArgStr(comp_name)
-            )
-        )
+            ))
         ex.errors++
         ret
     end
@@ -1518,16 +1688,11 @@ func expand_component(
                     end
                 end
                 if dup_ev:
-                    lg.Log(
-                        ex.log,
-                        lg.PH_DRIVER,
-                        lg.LOG_ERROR,
-                        co.Format2(
+                    lo_err_at(ex, a, invocation, ex.cur_file, co.Format2(
                             i18.Tr("component '%s' receives handler '%s' more than once"),
                             co.ArgStr(comp_name),
                             co.ArgStr(an.name)
-                        )
-                    )
+                        ))
                     ex.errors++
                 else:
                     ev_names.Push(ev)
@@ -1540,35 +1705,25 @@ func expand_component(
                 if str.Equals(an.name, "slot") or str.Equals(an.name, "جایگاه"):
                     slot_name = slot_attr_name(a, aid)
                     if not is_default_slot_name(slot_name) and str.Len(slot_name) > 0:
-                        lg.Log(
-                            ex.log,
-                            lg.PH_DRIVER,
-                            lg.LOG_ERROR,
-                            co.Format2(
+                        lo_err_at(ex, a, invocation, ex.cur_file, co.Format2(
                                 i18.Tr(
                                     "component '%s': named slot '%s' must be provided as a slot element, not as an attribute"
                                 ),
                                 co.ArgStr(comp_name),
                                 co.ArgStr(slot_name)
-                            )
-                        )
+                            ))
                         ex.errors++
                         continue
                     end
                 end
                 if is_default_slot_name(slot_name):
                     if got_content_attr:
-                        lg.Log(
-                            ex.log,
-                            lg.PH_DRIVER,
-                            lg.LOG_ERROR,
-                            co.Format1(
+                        lo_err_at(ex, a, invocation, ex.cur_file, co.Format1(
                                 i18.Tr(
                                     "component '%s' receives content twice; use either the content attribute or content children, not both"
                                 ),
                                 co.ArgStr(comp_name)
-                            )
-                        )
+                            ))
                         ex.errors++
                     else:
                         txt := at.NewNode(a, at.AST_LAYOUT_ATTR)
@@ -1591,16 +1746,11 @@ func expand_component(
                     end
                 end
                 if dup_param:
-                    lg.Log(
-                        ex.log,
-                        lg.PH_DRIVER,
-                        lg.LOG_ERROR,
-                        co.Format2(
+                    lo_err_at(ex, a, invocation, ex.cur_file, co.Format2(
                             i18.Tr("component '%s' parameter '%s' is provided more than once"),
                             co.ArgStr(comp_name),
                             co.ArgStr(an.name)
-                        )
-                    )
+                        ))
                     ex.errors++
                 else:
                     bound_params.Push(an.name)
@@ -1611,16 +1761,11 @@ func expand_component(
                         row_key = lo_row_key_attr(a, aid, sub_val)
                     end
                     if not own and not row:
-                        lg.Log(
-                            ex.log,
-                            lg.PH_DRIVER,
-                            lg.LOG_ERROR,
-                            co.Format2(
+                        lo_err_at(ex, a, invocation, ex.cur_file, co.Format2(
                                 i18.Tr("component '%s' has no parameter '%s'"),
                                 co.ArgStr(comp_name),
                                 co.ArgStr(an.name)
-                            )
-                        )
+                            ))
                         ex.errors++
                     else own:
                         check_component_arg_type(ex, a, comp_def, comp_name, an.name, sub_val)
@@ -1677,16 +1822,11 @@ func expand_component(
                     end
                 end
                 if dup_named:
-                    lg.Log(
-                        ex.log,
-                        lg.PH_DRIVER,
-                        lg.LOG_ERROR,
-                        co.Format2(
+                    lo_err_at(ex, a, invocation, ex.cur_file, co.Format2(
                             i18.Tr("component '%s' receives named slot '%s' more than once"),
                             co.ArgStr(comp_name),
                             co.ArgStr(sname)
-                        )
-                    )
+                        ))
                     ex.errors++
                     continue
                 end
@@ -1759,17 +1899,12 @@ func expand_component(
                     end
                 end
                 if routed_dynamic and str.Len(routed_name) == 0:
-                    lg.Log(
-                        ex.log,
-                        lg.PH_DRIVER,
-                        lg.LOG_ERROR,
-                        co.Format1(
+                    lo_err_at(ex, a, invocation, ex.cur_file, co.Format1(
                             i18.Tr(
                                 "component '%s': slot routing attribute must be a fixed text value"
                             ),
                             co.ArgStr(comp_name)
-                        )
-                    )
+                        ))
                     ex.errors++
                     continue
                 end
@@ -1822,17 +1957,12 @@ func expand_component(
     // Default content precedence: attribute and child/default providers cannot both supply content.
     // Named slots are independent and may coexist with default content.
     if got_content_attr and got_content_children:
-        lg.Log(
-            ex.log,
-            lg.PH_DRIVER,
-            lg.LOG_ERROR,
-            co.Format1(
+        lo_err_at(ex, a, invocation, ex.cur_file, co.Format1(
                 i18.Tr(
                     "component '%s' receives content twice; use either the content attribute or content children, not both"
                 ),
                 co.ArgStr(comp_name)
-            )
-        )
+            ))
         ex.errors++
     end
     _gnc := got_named_children
@@ -1855,16 +1985,11 @@ func expand_component(
             end
         end
         if not provided:
-            lg.Log(
-                ex.log,
-                lg.PH_DRIVER,
-                lg.LOG_ERROR,
-                co.Format2(
+            lo_err_at(ex, a, invocation, ex.cur_file, co.Format2(
                     i18.Tr("component '%s' is missing required parameter '%s'"),
                     co.ArgStr(comp_name),
                     co.ArgStr(p.name)
-                )
-            )
+                ))
             ex.errors++
         end
     end
@@ -1877,15 +2002,10 @@ func expand_component(
         lo_bub_push(ev_names.Get(evi), ev_fns.Get(evi))
     end
     if not ex.comp_mother.Get(ci) and frame_has_any_content(fr):
-        lg.Log(
-            ex.log,
-            lg.PH_DRIVER,
-            lg.LOG_ERROR,
-            co.Format1(
+        lo_err_at(ex, a, invocation, ex.cur_file, co.Format1(
                 i18.Tr("component '%s' does not accept content (it has no `content:` placeholder)"),
                 co.ArgStr(comp_name)
-            )
-        )
+            ))
         ex.errors++
     end
     outlet := str.Equals(comp_name, "__salam_outlet")
@@ -1897,17 +2017,12 @@ func expand_component(
     first_out := out.Len()
     web := g_lo_web_state and not g_lo_native_scopes
     if lo_has_hook(a, body) and not web:
-        lg.Log(
-            ex.log,
-            lg.PH_DRIVER,
-            lg.LOG_ERROR,
-            co.Format1(
+        lo_err_at(ex, a, invocation, ex.cur_file, co.Format1(
                 i18.Tr(
                     "E294: component '%s' has a hook ('on mount:', 'on unmount:' or 'on change ...:'), which runs only in pages built with 'salam build --platform=web' for now"
                 ),
                 co.ArgStr(comp_name)
-            )
-        )
+            ))
         ex.errors++
     end
     mut rec := LoRecUse {}
@@ -1916,17 +2031,12 @@ func expand_component(
     end
     if not g_lo_native_scopes and not web:
         if li_has_storage(a, body):
-            lg.Log(
-                ex.log,
-                lg.PH_DRIVER,
-                lg.LOG_ERROR,
-                co.Format1(
+            lo_err_at(ex, a, invocation, ex.cur_file, co.Format1(
                     i18.Tr(
                         "component '%s' has variables that change, which work only in pages built with 'salam build --platform=web' or --ui=native; keep the value in a mutable global instead"
                     ),
                     co.ArgStr(comp_name)
-                )
-            )
+                ))
             ex.errors++
         end
         frame_derive(a, fr, body)
@@ -2353,9 +2463,6 @@ end
 // functions that the web runtime calls. A server rendered page has no
 // instance on the client to run them for, so they are left out there.
 func lo_hook_record(ex &: LoExpand, a &: at.Ast, body: int, fr &: LoFrame, wi: int):
-    if g_lo_ssr:
-        ret
-    end
     repeat at.ChildCount(a, body) in i:
         hid := at.Child(a, body, i)
         if at.KindOf(a, hid) != at.AST_LAYOUT_HOOK:
@@ -2363,6 +2470,10 @@ func lo_hook_record(ex &: LoExpand, a &: at.Ast, body: int, fr &: LoFrame, wi: i
         end
         h := at.Get(a, hid)
         if h.a == 0:
+            continue
+        end
+        if g_lo_ssr:
+            cc.NoteTree(a, h.src_file, h.a)
             continue
         end
         mut ev := 0
@@ -2453,18 +2564,13 @@ func lo_web_state_index(ex &: LoExpand, a &: at.Ast, ci: int, sid: int): int:
     mut lit := ""
     ty := lo_state_type(a, ex.comp_def.Get(ci), sd.a, lit)
     if ty == 0 and str.Len(lit) == 0:
-        lg.Log(
-            ex.log,
-            lg.PH_DRIVER,
-            lg.LOG_ERROR,
-            co.Format2(
+        lo_err_at(ex, a, sid, ex.comp_file.Get(ci), co.Format2(
                 i18.Tr(
                     "component '%s': give the variable '%s' a type, as in 'items := Vector {} as Vector<str>'"
                 ),
                 co.ArgStr(ex.comp_name.Get(ci)),
                 co.ArgStr(sd.name)
-            )
-        )
+            ))
         ex.errors++
         lit = "int"
     end
@@ -2629,18 +2735,13 @@ func lo_state_index(ex &: LoExpand, a &: at.Ast, ci: int, j: int, sid: int, kind
         ty = lo_state_type(a, ex.comp_def.Get(ci), sd.a, lit)
     end
     if ty == 0 and str.Len(lit) == 0:
-        lg.Log(
-            ex.log,
-            lg.PH_DRIVER,
-            lg.LOG_ERROR,
-            co.Format2(
+        lo_err_at(ex, a, sid, ex.comp_file.Get(ci), co.Format2(
                 i18.Tr(
                     "component '%s': give the variable '%s' a type, as in 'items := Vector {} as Vector<str>'"
                 ),
                 co.ArgStr(ex.comp_name.Get(ci)),
                 co.ArgStr(sd.name)
-            )
-        )
+            ))
         ex.errors++
         lit = "int"
     end
@@ -2658,14 +2759,9 @@ func expand_item(
     item := at.Get(a, iid)
     if item.kind == at.AST_LAYOUT_HOOK:
         if not fr.present or fr.page:
-            lg.Log(
-                ex.log,
-                lg.PH_DRIVER,
-                lg.LOG_ERROR,
-                i18.Tr(
+            lo_err_at(ex, a, iid, ex.cur_file, i18.Tr(
                     "E294: a hook ('on mount:', 'on unmount:', 'on change ...:') belongs to a component; write it directly in a component's body"
-                )
-            )
+                ))
             ex.errors++
         end
         ret
@@ -2683,9 +2779,7 @@ func expand_item(
                 end
             end
             if not has_spec:
-                lg.Log(
-                    ex.log, lg.PH_DRIVER, lg.LOG_ERROR, i18.Tr("include path must be a string")
-                )
+                lo_err_at(ex, a, iid, ex.cur_file, i18.Tr("include path must be a string"))
                 ex.errors++
                 ret
             end
@@ -2725,17 +2819,12 @@ func expand_item(
 
         if lo_bub_is_handler(item.name):
             if not lo_bub_is_page_attr(iid):
-                lg.Log(
-                    ex.log,
-                    lg.PH_DRIVER,
-                    lg.LOG_ERROR,
-                    co.Format1(
+                lo_err_at(ex, a, iid, ex.cur_file, co.Format1(
                         i18.Tr(
                             "'%s' handles an event that a component sends; write it where the component is used, or at the top of the page block"
                         ),
                         co.ArgStr(item.name)
-                    )
-                )
+                    ))
                 ex.errors++
             end
             ret
@@ -2844,17 +2933,12 @@ func expand_item(
     end
     if item.kind == at.AST_VAR_DECL:
         if not li_known(iid):
-            lg.Log(
-                ex.log,
-                lg.PH_DRIVER,
-                lg.LOG_ERROR,
-                co.Format1(
+            lo_err_at(ex, a, iid, ex.cur_file, co.Format1(
                     i18.Tr(
                         "'%s' is declared inside an element, 'if' or 'each'; declare it at the top of the component or the page block"
                     ),
                     co.ArgStr(item.name)
-                )
-            )
+                ))
             ex.errors++
         end
         ret
@@ -2866,6 +2950,15 @@ func expand_item(
         cn.name = item.name
         cn.c = item.c
         cn.a = subst_value(a, item.a, fr)
+        web := g_lo_web_state and not g_lo_native_scopes
+        mut row := LoRow { body = item.b }
+        if web:
+            row = lo_row_prepare(ex, a, item)
+        end
+        if row.used and not row.ranged and
+            (item.c == 0 or str.Equals(at.Get(a, item.c).name, "_")):
+            cn.c = lo_ident(a, at.Get(a, at.Get(a, at.Get(a, row.decl).a).b).name, iid)
+        end
         mark := fr.shadow.Len()
         if str.Len(item.name) > 0:
             fr.shadow.Push(item.name)
@@ -2876,9 +2969,12 @@ func expand_item(
         g_lo_each_depth++
         ex.cond_depth++
         dropped := ex.dropped
-        cn.b = expand_container(ex, a, item.b, fr, dir, depth)
+        cn.b = expand_container(ex, a, row.body, fr, dir, depth)
         ex.cond_depth--
         g_lo_each_depth--
+        if row.used:
+            cn.b = lo_row_close(a, row, cn.b)
+        end
         if ex.dropped > dropped:
             cn.value_int = lo_lost_binds(a, item) as u64
         end
@@ -2886,7 +2982,11 @@ func expand_item(
             _sh := fr.shadow.Pop()
         end
         at.Put(a, cp, cn)
-        out.Push(cp)
+        if row.used and g_lo_each_depth == 0 and at.KindOf(a, cn.a) == at.AST_ARRAY_LIT:
+            out.Push(ws_region(a, cp))
+        else:
+            out.Push(cp)
+        end
         ret
     end
 
@@ -3151,48 +3251,28 @@ func lo_bind_expand(
     ) or str.Equals(kind, "url") or str.Equals(kind, "tel")
     checkbox := str.Equals(kind, "checkbox")
     if el.kind != at.AST_LAYOUT_ELEMENT:
-        lg.Log(
-            ex.log,
-            lg.PH_DRIVER,
-            lg.LOG_ERROR,
-            i18.Tr(
+        lo_err_at(ex, a, iid, ex.cur_file, i18.Tr(
                 "'bind' cannot be used inside 'if' or 'each': put it directly on the input, or write 'value = x' and an 'input' handler inside the branch"
-            )
-        )
+            ))
         ex.errors++
         ret
     end
     if is_input and (str.Equals(kind, "number") or str.Equals(kind, "range")):
-        lg.Log(
-            ex.log,
-            lg.PH_DRIVER,
-            lg.LOG_ERROR,
-            i18.Tr(
+        lo_err_at(ex, a, iid, ex.cur_file, i18.Tr(
                 "'bind' does not work on a number input because it gives text; write 'value = n' and 'input = (v: str): n = v.ToInt() end' instead"
-            )
-        )
+            ))
         ex.errors++
         ret
     end
     if not area and (not is_input or not (textual or checkbox)):
-        lg.Log(
-            ex.log,
-            lg.PH_DRIVER,
-            lg.LOG_ERROR,
-            i18.Tr(
+        lo_err_at(ex, a, iid, ex.cur_file, i18.Tr(
                 "'bind' works on a text field, a text area or a checkbox (an input with no type, text, password, email, search, url, tel or checkbox)"
-            )
-        )
+            ))
         ex.errors++
         ret
     end
     if tk != at.AST_IDENTIFIER and tk != at.AST_MEMBER and tk != at.AST_INDEX:
-        lg.Log(
-            ex.log,
-            lg.PH_DRIVER,
-            lg.LOG_ERROR,
-            i18.Tr("'bind' needs a variable, a field or a vector element")
-        )
+        lo_err_at(ex, a, iid, ex.cur_file, i18.Tr("'bind' needs a variable, a field or a vector element"))
         ex.errors++
         ret
     end
@@ -3232,9 +3312,7 @@ func expand_items(
         ret
     end
     if depth > K_LO_MAX_DEPTH:
-        lg.Log(
-            ex.log, lg.PH_DRIVER, lg.LOG_ERROR, i18.Tr("layout include/component nesting too deep")
-        )
+        lo_err_at(ex, a, container, ex.cur_file, i18.Tr("layout include/component nesting too deep"))
         ex.errors++
         ex.too_deep = true
         ret

@@ -26,6 +26,7 @@ import net.dns
 
 include aistore "store.salam"
 include aiweb "web.salam"
+include aiguard "netguard.salam"
 
 const REQUEST_SECONDS := 600
 const CODE_SECONDS := 300
@@ -120,7 +121,7 @@ func normal_resource(r: str): str:
     end
     rest := v.Substr(slash + 3, v.Len() - slash - 3)
     cut := rest.Find("/")
-    mut host := rest
+    mut host := rest.Copy()
     mut path := ""
     if cut >= 0:
         host = rest.Substr(0, cut)
@@ -274,61 +275,6 @@ func cimd_url_ok(id: str): bool:
     ret path_of(id).Len() > 1
 end
 
-func octets(ip: str): Vector<int>:
-    mut out := Vector {} as Vector<int>
-    each part in ip.Split("."):
-        if part.Len() == 0 or part.Len() > 3:
-            ret Vector {}
-        end
-        out.Push(part.ToInt())
-    end
-    ret out
-end
-
-func public_ipv4(ip: str): bool:
-    o := octets(ip)
-    if o.Len() != 4:
-        ret false
-    end
-    a := o.Get(0)
-    b := o.Get(1)
-    if a == 0 or a == 10 or a == 127 or a >= 224:
-        ret false
-    end
-    if a == 100 and b >= 64 and b <= 127:
-        ret false
-    end
-    if a == 169 and b == 254:
-        ret false
-    end
-    if a == 172 and b >= 16 and b <= 31:
-        ret false
-    end
-    if a == 192 and (b == 168 or (b == 0 and o.Get(2) == 0)):
-        ret false
-    end
-    if a == 198 and (b == 18 or b == 19):
-        ret false
-    end
-    ret true
-end
-
-func public_ip(ip: str): bool:
-    v := str.Lower(ip)
-    if v.Find(":") < 0:
-        ret public_ipv4(v)
-    end
-    if v == "::" or v == "::1" or str.StartsWith(v, "fe8") or str.StartsWith(v, "fe9") or
-        str.StartsWith(v, "fea") or str.StartsWith(v, "feb") or str.StartsWith(v, "fc") or
-        str.StartsWith(v, "fd") or str.StartsWith(v, "ff"):
-        ret false
-    end
-    if str.StartsWith(v, "::ffff:"):
-        ret public_ipv4(v.Substr(7, v.Len() - 7))
-    end
-    ret true
-end
-
 func hex_int(h: str): int:
     mut total := 0
     mut i := 0
@@ -382,7 +328,7 @@ func fetch_capped(url: str): str:
         ret ""
     end
     ip := dns.Lookup(host)
-    if ip.Len() == 0 or not public_ip(ip):
+    if ip.Len() == 0 or not aiguard.PublicIP(ip):
         ret ""
     end
     mut c := tls.Dial(ip, port, tls.NewConfig(host))
@@ -748,6 +694,7 @@ func register_client(ctx: i64):
         token_error(
             ctx, 400, "invalid_redirect_uri", "redirect_uris must list between 1 and 10 URIs"
         )
+        redirects.Free()
         ret
     end
     each u in redirects:
@@ -759,6 +706,7 @@ func register_client(ctx: i64):
                 "redirect URIs must be https, http on a loopback address, or a private app scheme: " +
                     u
             )
+            redirects.Free()
             ret
         end
     end
@@ -786,6 +734,7 @@ func register_client(ctx: i64):
     aistore.Unlock()
     if not ok:
         token_error(ctx, 500, "server_error", "could not store the client")
+        redirects.Free()
         ret
     end
     mut m := Vector {} as Vector<str>
@@ -803,6 +752,7 @@ func register_client(ctx: i64):
     aiweb.OpenCors(ctx)
     http.SetStatus(ctx, 201)
     http.Json(ctx, json.Object(m))
+    redirects.Free()
 end
 
 func authorize(ctx: i64):

@@ -1,5 +1,5 @@
 FROM debian:trixie-slim AS build
-ARG SALAM_VERSION=0.7.4
+ARG SALAM_VERSION=0.7.5
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates curl gcc libc6-dev \
  && rm -rf /var/lib/apt/lists/*
@@ -19,7 +19,7 @@ COPY --from=build /srv/salam/salam /srv/salam/salam
 COPY --from=build /srv/salam/std /srv/salam/std
 COPY --from=build /out/salam-ai /usr/local/bin/salam-ai
 USER salam
-ENV AI_PORT=8080 AI_HOST=0.0.0.0 AI_SALAM_BIN=/srv/salam/salam SALAM_STD=/srv/salam/std
+ENV AI_PORT=8080 AI_HOST=0.0.0.0 AI_SALAM_BIN=/srv/salam/salam SALAM_STD=/srv/salam/std MALLOC_ARENA_MAX=2
 EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 CMD ["/usr/local/bin/salam-ai", "--health"]
 CMD ["/usr/local/bin/salam-ai"]

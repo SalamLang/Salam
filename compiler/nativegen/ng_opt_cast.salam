@@ -129,6 +129,94 @@ func select_add_hoist(g &: Ng, i: int): bool:
     ret true
 end
 
+func flt_bound(g &: Ng, cond: int, pred: int, bits: i64, x &: int): bool:
+    if cond < 0 or g.v_kind[cond] != VK_INS:
+        ret false
+    end
+    d := g.v_def[cond]
+    if d < 0 or g.i_op[d] != OP_FCMP or g.i_x[d] != pred:
+        ret false
+    end
+    a := g.i_a[d]
+    b := g.i_b[d]
+    if a < 0 or b < 0 or g.v_ty[a] != T_F64 or g.v_kind[a] == VK_FLT or g.v_kind[b] != VK_FLT or
+        g.v_i[b] != bits:
+        ret false
+    end
+    x = a
+    ret true
+end
+
+func fptosi_of(g &: Ng, v: int, x: int): bool:
+    if v < 0 or g.v_kind[v] != VK_INS:
+        ret false
+    end
+    d := g.v_def[v]
+    ret d >= 0 and g.i_op[d] == OP_FPTOSI and g.i_a[d] == x
+end
+
+func fp_sat_low(g &: Ng, i: int): bool:
+    t := g.i_ty[i]
+    k := g.i_b[i]
+    v := g.i_c[i]
+    if g.i_res[i] < 0 or (t != T_I32 and t != T_I64) or not is_cint(g, k):
+        ret false
+    end
+    low := t == T_I32 ? (-2147483648 as i64) : (-9223372036854775807 as i64) - (1 as i64)
+    edge := t == T_I32 ? (0xC1E0000000000000 as u64 as i64) : (0xC3E0000000000000 as u64 as i64)
+    mut x := -1
+    if norm_int(g, t, g.v_i[k]) != low or not flt_bound(g, g.i_a[i], FC_OLT, edge, x) or
+        not fptosi_of(g, v, x):
+        ret false
+    end
+    replace_res(g, i, v)
+    ret true
+end
+
+func fp_sat_high(g &: Ng, i: int): bool:
+    t := g.i_ty[i]
+    c := g.i_a[i]
+    s := g.i_c[i]
+    if g.i_res[i] < 0 or t != T_I32 or not is_cint(g, g.i_b[i]) or g.v_i[g.i_b[i]] != (0 as i64) or
+        c < 0 or g.v_kind[c] != VK_INS or s < 0 or g.v_kind[s] != VK_INS or not one_use(g, s):
+        ret false
+    end
+    cd := g.v_def[c]
+    sd := g.v_def[s]
+    if cd < 0 or g.i_op[cd] != OP_FCMP or g.i_x[cd] != FC_UNO or sd < 0 or g.i_op[sd] != OP_SELECT:
+        ret false
+    end
+    top := g.i_b[sd]
+    conv := g.i_c[sd]
+    mut x := -1
+    if not is_cint(g, top) or norm_int(g, t, g.v_i[top]) != (2147483647 as i64) or
+        not flt_bound(g, g.i_a[sd], FC_OGE, 0x41E0000000000000 as i64, x) or g.i_a[cd] != x or
+        not one_use(g, conv) or not fptosi_of(g, conv, x):
+        ret false
+    end
+    lim := new_val(g, VK_FLT, T_F64, 0x41DFFFFFFFC00000 as i64)
+    fc := ins_new(g, OP_FCMP, T_I1)
+    g.i_a[fc] = x
+    g.i_b[fc] = lim
+    g.i_x[fc] = FC_OLT
+    fcv := new_res(g, fc)
+    ins_before(g, i, fc)
+    cl := ins_new(g, OP_SELECT, T_F64)
+    g.i_a[cl] = fcv
+    g.i_b[cl] = x
+    g.i_c[cl] = lim
+    clv := new_res(g, cl)
+    ins_before(g, i, cl)
+    cv := ins_new(g, OP_FPTOSI, T_I32)
+    g.i_a[cv] = clv
+    g.i_x[cv] = g.i_x[g.v_def[conv]]
+    cvv := new_res(g, cv)
+    ins_before(g, i, cv)
+    repl_grow(g)
+    g.i_c[i] = cvv
+    ret true
+end
+
 func fold_select(g &: Ng, i: int): bool:
     c := g.i_a[i]
     if is_cint(g, c):

@@ -214,6 +214,7 @@ pub struct Node:
     pub view_glue: bool = false
     pub canon: bool = false
     pub ovl_decl: int = 0
+    pub ovl_set_decl: int = 0
     pub file_boundary: bool = false
     pub is_extern: bool = false
     pub is_variadic: bool = false
@@ -240,6 +241,8 @@ pub struct Node:
     pub match_is_expr: bool = false
     pub loop_bind: bool = false
     pub stack_env: bool = false
+    pub user_index: bool = false
+    pub user_index_set: bool = false
     pub ty: NodeId = 0
     pub a: NodeId = 0
     pub b: NodeId = 0
@@ -278,6 +281,7 @@ pub struct Ast:
     pub pruned_writes: PrunedNames = PrunedNames {}
     pub go_use: int = 0
     pub poisoned: HashMap<str, bool> = HashMap {}
+    pub folded: HashMap<str, bool> = HashMap {}
     pub poison_n: int = 0
 end
 
@@ -436,6 +440,7 @@ pub func FreeAst(a &: Ast):
     pruned_free(a.pruned_reads)
     pruned_free(a.pruned_writes)
     a.poisoned.Free()
+    a.folded.Free()
 end
 
 pub func Count(a &: Ast): int:
@@ -477,6 +482,24 @@ pub func Put(a &: Ast, id: NodeId, n: Node):
     p[0] = n
 end
 
+pub func IsTemporaryPlace(a &: Ast, id: NodeId): bool:
+    node := At(a, id)
+    if node.kind == AST_CALL or node.user_index:
+        ret true
+    end
+    if node.a == 0 or (node.kind != AST_MEMBER and node.kind != AST_INDEX):
+        ret false
+    end
+    ts := At(a, node.a).type_str
+    if str.EndsWith(ts, "*") or str.StartsWith(ts, "dyn "):
+        ret false
+    end
+    if node.kind == AST_INDEX and (not str.EndsWith(ts, "]") or str.EndsWith(ts, "[]")):
+        ret false
+    end
+    ret IsTemporaryPlace(a, node.a)
+end
+
 pub func KindOf(a &: Ast, id: NodeId): AstKind:
     n := node_ref(a, id)
     ret n.kind
@@ -493,6 +516,11 @@ pub func SetSpan(
     n[0].end_col = ec
     n[0].end_index = ei
     n[0].length = length
+end
+
+pub func SetSrcFile(a &: Ast, id: NodeId, file: str):
+    n := node_ref(a, id)
+    n[0].src_file = file
 end
 
 pub func SetName(a &: Ast, id: NodeId, name: str):
@@ -651,6 +679,14 @@ pub func NotePruned(a &: Ast, file: str, name: str, wrote: bool):
     if wrote:
         pruned_add(a.pruned_writes, file, name)
     end
+end
+
+pub func NoteFolded(a &: Ast, id: int):
+    a.folded.Put(str.FromInt(id), true)
+end
+
+pub func WasFolded(a &: Ast, id: int): bool:
+    ret id != 0 and a.folded.Has(str.FromInt(id))
 end
 
 pub func WasPruned(a &: Ast, file: str, name: str): bool:
@@ -881,6 +917,14 @@ pub func StrLitLen(a &: Ast, id: NodeId): i64:
         ret (-1)
     end
     ret str.Len(n.value_str)
+end
+
+pub func IsNullValue(a &: Ast, id: NodeId): bool:
+    mut n := id
+    until n != 0 and node_ref(a, n).kind == AST_CAST:
+        n = node_ref(a, n).a
+    end
+    ret n != 0 and str.Equals(node_ref(a, n).type_str, "null")
 end
 
 pub func Clone(a &: Ast, id: NodeId): NodeId:

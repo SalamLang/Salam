@@ -185,7 +185,10 @@ Rules worth knowing:
 
 - Nested `str` values are quoted (`"ali"`) so an empty one stays visible; a
   top-level `println s` on a `str` is unquoted as always.
-- A `HashMap` prints as `{"a": 1, "b": 2}`; iteration order is the map's.
+- A `HashMap` prints as `{"a": 1, "b": 2}`, in iteration order. That order is
+  unspecified and differs by backend: hash order on native, C, LLVM and the VM,
+  insertion order in the JS build. Sort the keys, or use `OrderedMap`, when the
+  order matters (for example in a test's expected output).
 - Every field is shown, `pub` or not - the derived function is compiler-written
   and is not held to the privacy rule.
 - Pointer fields print as `null` or `<ptr>`; they are never followed, so a
@@ -370,7 +373,7 @@ end
 - **Not usable on a `Variant`** subject - that is a semantic error that tells
   you to use `match`'s type patterns instead (see §3).
 - **W313** - a declared name that mixes Latin letters with Cyrillic or Greek
-  letters (look-alikes such as a Cyrillic `a` inside `pass`) is a warning; pure
+  letters (lookalikes such as a Cyrillic `a` inside `pass`) is a warning; pure
   Cyrillic, pure Greek and Persian names are never flagged.
 - **W145 (opt-in lint)** - `salam check --switch-lint=warn` flags a run of
   tests (4 or more by default, `--switch-lint-min=N`) that compare the same
@@ -421,7 +424,7 @@ end
   declared names, so naming an argument there is E334. Errors: E330 no parameter of that name, E331 the same
   argument twice (by position and by name or twice by name), E332 more
   positional arguments than parameters, E333 a positional argument after a
-  named one, E334 not a call of a `func` or method (function values, builtins,
+  named one, E334 not a call of a `func` or method (function values, built-ins,
   interface methods and overloads that stay ambiguous), E335 a required
   parameter missing, E336 a skipped parameter whose default is not a literal.
   Existing positional calls are unchanged.
@@ -1034,7 +1037,7 @@ every value can. They work across packages (`geo.Token.Num(4)`). An enum with
 data needs at least two members, and members cannot also have `= value`.
 `value.name()` gives the member's name and `Enum.Count()` the number of members.
 A `match` on an integer, `char` or `str` cannot list every value: without an
-`else` arm a value that matches nothing aborts the program at run time, so the
+`else` arm a value that matches nothing aborts the program at runtime, so the
 compiler reports error `E342`; `salam check --fix` adds `else: end` to a statement
 `match`, and an expression `match` needs an `else` arm with a value you choose.
 
@@ -1373,8 +1376,8 @@ path (Persian `فراخوانی`): `include "util.salam"` (relative to this file
 or unreadable include stops the build. A file may declare `package <name>`
 (default `main`).
 Only `pub` symbols are importable. **Function and method names are
-`PascalCase`; the old `snake_case` method spellings still compile but warn
-(`W175`).**
+`PascalCase`; a call written in the old `snake_case` spelling is error
+`E349` (`--spelling=warn` makes it the warning `W175`).**
 
 **Everything below is real; signatures come from `std/`.** When unsure of
 an exact signature, grep the package file.
@@ -1402,7 +1405,7 @@ not the libraries.
   `aws.S3GetBytes`, `Message.data`).
 - Overflow helpers in `math` (no optional types): `CheckedAdd(a, b, out)` returns `false` instead of overflowing and sets `out` only when the result fits (`CheckedSub`, `CheckedMul` likewise); `WrappingAdd/Sub/Mul` wrap; `SaturatingAdd/Sub/Mul` clamp to the `i64` range.
 - A runtime panic in a development build names the place: `salam: array index 5 out of bounds [0,3) at main.salam:7`, `runtime error: division by zero at main.salam:4`, `salam panic: Vector.pop: empty at main.salam:6`, `salam panic: no match arm matched at main.salam:5`. The path is relative to the folder you run in. A `--release` build keeps the short messages.
-- Signed integer overflow traps in a development build: `+ - *`, unary `-`, `++ --`, the compound assignments, and `/ %` of the minimum value by -1 on `i8 i16 i32 i64` (and `size`) stop the program with `runtime error: signed integer overflow in addition at main.salam:4` (also subtraction, multiplication, negation, division, modulo; exit code 1). Unsigned types and explicit casts (`x as i32`) keep wrapping, so hashes and generators use `u32`/`u64` or `math.WrappingAdd/Sub/Mul`; `math.CheckedAdd/Sub/Mul` and `Saturating*` test or clamp. A `--release` build emits no checks and wraps. The C, LLVM, native, vm and tree backends trap; the JS backend still wraps.
+- Signed integer overflow traps in a development build: `+ - *`, unary `-`, `++ --`, the compound assignments, and `/ %` of the minimum value by -1 on `i8 i16 i32 i64` (and `size`) stop the program with `runtime error: signed integer overflow in addition at main.salam:4` (also subtraction, multiplication, negation, division, modulo; exit code 1). Unsigned types and explicit casts (`x as i32`) keep wrapping, so hashes and generators use `u32`/`u64` or `math.WrappingAdd/Sub/Mul`; `math.CheckedAdd/Sub/Mul` and `Saturating*` test or clamp. A `--release` build emits no checks and wraps. The C, LLVM, native, vm, tree and JS backends trap (JS prints no file and line and does not check `size`).
 - Almost nothing panics. Failure is an empty string, `0`, `-1`, `false`, an
   empty vector, a `0x0` matrix or an `err &:` out-parameter, so check the
   result: a missing file, an unknown JSON key and a server that refused a
@@ -1424,14 +1427,16 @@ not the libraries.
 
 ### Text & formatting
 
-- **`str`**: `Upper Lower Title Trim TrimLeft TrimRight TrimPrefix TrimSuffix Reverse Repeat Concat Substr Split Join Fields Chars CharAt Contains Find IndexOf IndexFrom LastIndex Count StartsWith EndsWith StartsWithFold EndsWithFold StartsWithAny EndsWithAny CutPrefix(s, p, ok) CutSuffix(s, p, ok) StartsWithBytes EndsWithBytes Equals EqualFold CompareFold Compare Replace Len CharCount CharSubstr CharFind CodePoints FromCodePoints Graphemes GraphemeCount ReverseGraphemes NFC NFD NFKC NFKD Clone FromInt(i64) FromFloat(f64) ToInt ToFloat IsEmpty IsDigit IsAlpha IsAlnum IsSpace IsPunct ToEnglishDigits ToPersianDigits ToArabicDigits DigitValue IsAnyDigit IsPersianDigit IsArabicDigit HasEnglishDigits HasPersianDigits HasArabicDigits`; plus a `StringBuilder` (`NewBuilder`,
+- **`str`**: `Upper Lower Title Trim TrimLeft TrimRight TrimPrefix TrimSuffix Reverse Repeat Concat Substr Split Join Fields Chars CharAt Contains Find IndexOf IndexFrom LastIndex Count StartsWith EndsWith StartsWithFold EndsWithFold StartsWithAny EndsWithAny CutPrefix(s, p, ok) CutSuffix(s, p, ok) StartsWithBytes EndsWithBytes Equals EqualFold CompareFold Compare Replace Len CharCount CharSubstr CharFind CodePoints FromCodePoints Graphemes GraphemeCount ReverseGraphemes NFC NFD NFKC NFKD Clone FromInt(i64) FromFloat(f64) ToInt ToInt64(s, ok) ToFloat IsEmpty IsDigit IsAlpha IsAlnum IsSpace IsPunct ToEnglishDigits ToPersianDigits ToArabicDigits DigitValue IsAnyDigit IsPersianDigit IsArabicDigit HasEnglishDigits HasPersianDigits HasArabicDigits`; plus a `StringBuilder` (`NewBuilder`,
   `BufAppend`, `BufAppendChar`, `BufAppendCp`, `BufAppendInt`, `BufStr`,
   `BufReset`, `BufFree`). `Len`, `Substr`, `IndexOf` count **bytes**;
   `CharCount`, `CharSubstr`, `CharFind` count code points; use those for
   Persian. `Upper`/`Lower` change **ASCII only** (`Upper("café")` is
   `CAFé`; use `unicode.ToUpper` per code point, or `EqualFold` to compare),
   and `Trim` strips only ASCII space, tab, CR and LF (a no-break space
-  stays). `ToInt` returns a 32-bit `int` and clamps.
+  stays). `ToInt` returns a 32-bit `int` and clamps; for
+  IDs above 2147483647 use `str.ToInt64(s, ok &)` (or `conv.ParseInt(s)`,
+  which throws on bad input).
   For prefix, suffix and substring tests write `s.StartsWith(p)`, `s.EndsWith(p)`
   and `s.Includes(sub)` (no import, same on every backend), not
   `s.Substr(0, n) == p`, `s.Find(p) == 0` or a byte loop; an empty affix
@@ -2005,7 +2010,7 @@ end
 - **`net.http`** (`import net.http`, called `http.`), client: `Get Post Put Patch Delete Head Options` (+ `*With(..., headers)` taking a
   `HashMap<str,str>` from `NewHeaders`), `Request(method, url, headers, body)`, then `Status Body Error Ok GetHeader Headers SetCookieLines` (or the
   fields `.status .body .err`); `NewClient()` keeps cookies (`c.Get`,
-  `c.Post`, `c.SetHeader`). Redirects are off unless `RequestOptions.max_redirects` (or `c.SetMaxRedirects`) is set; every call has a 30 s idle timeout and a 256 MB body cap, and
+  `c.Post`, `c.SetHeader`). Redirects are off unless `RequestOptions.max_redirects` (or `c.SetMaxRedirects`) is set; every call has a 10 s idle timeout (`http.GetTimeout(url, ms)` sets idle and total) and a 256 MB body cap, and
   `Do(method, url, headers, body, opts)` or `c.SetTimeout(ms)` bounds the whole request (errors read `the request timed out`); `Post`/`Put`/`Patch` label the body as
   a form unless you pass `Content-Type`; `Status` 0 means unreachable;
   `Ok` is 2xx; the one-line calls keep no state, so threads may call them freely, and a `NewClient()` client is safe to share between threads
@@ -2094,6 +2099,9 @@ Flush Close`. Lambdas capture by value, so share state through pointers or
   `mut` globals. `Free` releases it.
 - **`tls`** (TLS 1.2/1.3 in pure Salam, no OpenSSL): `Dial WrapClient WrapServer NewConfig NewServerConfig ConnOk ConnError Read Write ReadBytes WriteBytes Close`, plus `AesGcmSeal`, `AesGcmOpen`, `HkdfSha256`, the `EcdhP256` functions,
   `P256Sign` and `P256Verify`. Check `ConnOk` after `Dial`; no client certificates;
+  `handshake_timeout_ms` on `Config` and `ServerConfig` (default 10000) limits
+  each wait for the peer during the handshake, and `net.transport` sets it from
+  `Settings.handshake_timeout_ms`;
   about 800 KB/s for bulk transfers. **`ssl`** is an OpenSSL-style API over
   it (`NewClientContext SetHostname Wrap Connect Read Write Shutdown`;
   `SetHostname` is required before `Connect`, and `Close` does not close
@@ -2934,7 +2942,35 @@ functions and the top-level form does not import components. Without a
 `components/` folder nothing is imported by name. A `pub component` name used
 outside that rule is the unknown element error E111 with a hint to move it to
 `components/`. Two `pub` components with one name across `components/`,
-`main.salam` and `pages/` are E291.
+`main.salam` and `pages/` are E291. `server/` and `stores/` are read the same way (no `include`): their
+declarations join the entry program, so server funcs, structs, globals and
+`pub` funcs are used by name, and a func without `pub` stays private to its
+file; a component or `page:` there is E307. Write every page project in this
+one shape, whatever `web` says in `salam.toml` (`static`, `spa` or `ssr`, the
+only difference between the three): `main.salam` holds the `page:` frame
+around `Outlet`, routes go in `pages/`, one `pub component` per file named
+after it in `components/`, server funcs in `server/`, shared state and the
+funcs that change it in `stores/`. Warnings point at code in the wrong place:
+W307 server func outside `server/`, W308 component in `main.salam`, W309 file
+in `components/` not named after its one pub component, W310 helper component
+in a route file, W311 mutable global in a page or component file. Router
+settings live in `salam.toml` `[web]`: `router = "history"|"hash"`, `base`,
+`server` (a different `mode` in `page:` is E264; `hash` with `ssr` is E310).
+`salam new page|component|server|store NAME` writes a starter file, and
+`salam fix --structure` moves misplaced server funcs, components and page
+state into those folders (it fixes W307, W308, W310, W311).
+A component reads server data with `data := load(Forecast(city))` (Persian
+`بارگذاری`), never a bare call, which is W319: `data` is a `load.State<T>` with
+`loading`, `ready`, `error` and `value` (Persian `در جریان`, `آماده`, `خطا`,
+`مقدار`). The browser fetches without blocking and re-renders when the answer
+arrives; ssr sends the answer in the page. The argument must be one direct
+call of a server func (E308) that returns a value and does not throw (E309).
+Handlers still call server funcs directly to change data, and every `load`
+fetches again after that. Calls into `dom`, `web.canvas` or `web.browser`
+belong in `on mount` or a handler, never in the render body of a component
+(W320): a server render has no browser. `salam check` notes W328 for
+`router = "hash"` (it rules out `ssr`) and W327 for an `ssr` project whose
+server funcs have no `[web] server` for a static build.
 
 ```
 main.salam
@@ -3273,6 +3309,7 @@ salam install github.com/owner/tool     # build a program into ~/.salam/bin; sal
 salam update / salam update pkg@latest  # same-major updates by default; uninstall, deps clean too (docs/PACKAGES.md)
 salam build --lib[=static]              # .so/.dylib/.dll (or .a) + NAME.h from the entry file's export: block
 salam memcheck app.salam                # run under Valgrind if installed, else build with AddressSanitizer
+salam profile app.salam -- ARGS         # Linux perf: flame graph SVG and hottest functions (docs/PROFILING.md)
 salam version                           # print the compiler version (--version and -v work too)
 salam upgrade [X.Y.Z] [--check]         # upgrade salam and std/ to the newest release (or X.Y.Z)
 salam upgrade-std [REF] [--check]       # update only std/ from GitHub (main, or a branch/tag/commit); the compiler stays
@@ -3333,7 +3370,7 @@ Before calling anything impossible, look in `tests/`, `std/` and `docs/`:
 - `salam help` lists every command: `build`, `check`, `test`, `obj`, `llvm`,
   `js`, `web`, `serve`, `bundle`, `run`, `new`, `init`, `add`,
   `remove`, `update`, `deps`, `install`, `uninstall`, `search`, `format`,
-  `doc`, `translate`, `page`, `debug`, `memcheck`, `inspect`, `lsp`
+  `doc`, `translate`, `page`, `debug`, `memcheck`, `profile`, `inspect`, `lsp`
   (language server), `dap` (debug adapter, not on Windows yet), `cli`,
   `upgrade`, `version`, plus the two SQL commands (schema check and typed
   query generation).

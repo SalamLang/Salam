@@ -418,6 +418,13 @@ func cg_ts_is_string_enum(s &: sm.Sema, ts: str): bool:
         sm.SymAt(s, esym).enum_val_kind == tok.TV_STRING
 end
 
+func cg_str_text(e: str): str:
+    if str.StartsWith(e, "\""):
+        ret e
+    end
+    ret "salam_str_text(" + e + ")"
+end
+
 func cg_is_str_ts(s &: sm.Sema, ts: str): bool:
     ret str.Equals(ts, "str") or str.Equals(ts, "uchar") or cg_ts_is_string_enum(s, ts)
 end
@@ -723,7 +730,7 @@ func cg_match_arm_cond(
                 )
             else cg_is_str_ts(s, subj_ts):
                 co.SbPuts(
-                    b, "(strcmp(" + subj_var + ", " + cg_expr(g, s, a, patn.a) + ") == 0)"
+                    b, "(strcmp(" + cg_str_text(subj_var) + ", " + cg_str_text(cg_expr(g, s, a, patn.a)) + ") == 0)"
                 )
             else cg_wide_ts(subj_ts):
                 co.SbPuts(b, cg_wide_cond(subj_var, subj_ts, tok.TK_EQ, cg_expr(g, s, a, patn.a)))
@@ -790,8 +797,9 @@ func cg_case_item_cond(g &: Cg, s &: sm.Sema, a &: at.Ast, item: int, subj_var: 
         lo := cg_expr(g, s, a, itn.a)
         hi := cg_expr(g, s, a, itn.c)
         if is_str:
-            ret "(strcmp(" + subj_var + ", " + lo + ") >= 0 && strcmp(" + subj_var + ", " + hi +
-                ") <= 0)"
+            subj := cg_str_text(subj_var)
+            ret "(strcmp(" + subj + ", " + cg_str_text(lo) + ") >= 0 && strcmp(" + subj + ", " +
+                cg_str_text(hi) + ") <= 0)"
         end
         if cg_wide_ts(subj_ts):
             ret "(" + cg_wide_cond(
@@ -806,12 +814,12 @@ func cg_case_item_cond(g &: Cg, s &: sm.Sema, a &: at.Ast, item: int, subj_var: 
     end
     if itn.op == 0:
         if is_str:
-            ret "(strcmp(" + subj_var + ", " + val + ") == 0)"
+            ret "(strcmp(" + cg_str_text(subj_var) + ", " + cg_str_text(val) + ") == 0)"
         end
         ret "((" + subj_var + ") == (" + val + "))"
     end
     if is_str:
-        ret "(strcmp(" + subj_var + ", " + val + ") " + cg_str_rel_str(itn.op) + ")"
+        ret "(strcmp(" + cg_str_text(subj_var) + ", " + cg_str_text(val) + ") " + cg_str_rel_str(itn.op) + ")"
     end
     ret "((" + subj_var + ") " + cg_rel_op_str(itn.op) + " (" + val + "))"
 end
@@ -968,22 +976,7 @@ func cg_is_vec_ts(s &: sm.Sema, ts: str): bool:
     end
     mut sname := ""
     ssym := cg_struct_of(s, ts, sname)
-    if ssym == 0:
-        ret false
-    end
-    mems := sm.SymAt(s, ssym).members
-    df := sm.LookupLocal(s, mems, "data")
-    cf := sm.LookupLocal(s, mems, "count")
-    mut rf := sm.LookupLocal(s, mems, "ref")
-    if rf == 0:
-        rf = sm.LookupLocal(s, mems, "Ref")
-    end
-    if df == 0 or cf == 0 or rf == 0 or sm.LookupLocal(s, mems, "operator_index") == 0:
-        ret false
-    end
-    ret sm.SymAt(s, df).kind == sm.SYM_FIELD and sm.SymAt(s, cf).kind == sm.SYM_FIELD and sm.TypeAt(
-        s, sm.SymAt(s, df).ty
-    ).kind == sm.TY_PTR
+    ret ssym != 0 and sm.IsVecLike(s, ssym)
 end
 
 func cg_elem_place_ok(s &: sm.Sema, a &: at.Ast, n: int): bool:
@@ -1049,14 +1042,22 @@ func cg_vec_elem_place(g &: Cg, s &: sm.Sema, a &: at.Ast, ix: int): str:
 end
 
 func cg_emit_op_call(
-    g &: Cg, s &: sm.Sema, a &: at.Ast, lhs: int, ssym: int, sname: str, mname: str, rhs: int
+    g &: Cg,
+    s &: sm.Sema,
+    a &: at.Ast,
+    lhs: int,
+    ssym: int,
+    sname: str,
+    mname: str,
+    rhs: int,
+    decl: int
 ): str:
     m := sm.LookupLocal(s, sm.SymAt(s, ssym).members, mname)
     if m == 0 or sm.SymAt(s, m).kind != sm.SYM_METHOD:
         ret ""
     end
     nparams := rhs != 0 ? 1 : 0
-    sig := pick_op_overload(s, m, nparams)
+    sig := pick_op_overload(s, m, nparams, decl)
     if sig == 0:
         ret ""
     end
@@ -1389,7 +1390,8 @@ func cg_cabi_addr(g &: Cg, s &: sm.Sema, a &: at.Ast, sig: int, target: str): st
         if str.Len(pact) > 0:
             co.SbPuts(ps, cg_decl_cn(pts, "__a" + p))
         else:
-            co.SbPuts(ps, cg_ctype(pts) + (sig_param_is_ref(s, a, sig, p) ? "*" : "") + " __a" + p)
+            pt := sig_param_is_ref(s, a, sig, p) ? cg_ref_param_decl(pts, "__a" + p) : cg_ctype(pts) + " __a" + p
+            co.SbPuts(ps, pt)
         end
         co.SbPuts(asb, "__a" + p + ", ")
     end
@@ -1506,11 +1508,15 @@ func cg_expr(g &: Cg, s &: sm.Sema, a &: at.Ast, n: int): str:
             ret co.U64Toa(u) + suf
         end
         if nn.op == tok.TK_FLOAT:
-            fv := nn.value_float
+            single := str.Equals(nn.type_str, "f32")
+            fv := single ? (nn.value_float as f32) as f64 : nn.value_float
             if fv != fv:
-                ret "(0.0 / 0.0)"
+                ret single ? "(0.0f / 0.0f)" : "(0.0 / 0.0)"
             end
             if fv * 0.5 == fv and fv != 0.0:
+                if single:
+                    ret fv > 0.0 ? "(1.0f / 0.0f)" : "(-1.0f / 0.0f)"
+                end
                 ret fv > 0.0 ? "(1.0 / 0.0)" : "(-1.0 / 0.0)"
             end
             buf := co.Format1("%.17g", co.ArgFloat(fv))
@@ -1526,7 +1532,10 @@ func cg_expr(g &: Cg, s &: sm.Sema, a &: at.Ast, n: int): str:
                 bi++
             end
             if not hasmark:
-                ret buf + ".0"
+                ret buf + (single ? ".0f" : ".0")
+            end
+            if single:
+                ret buf + "f"
             end
             ret buf
         end
@@ -1605,7 +1614,7 @@ func cg_expr(g &: Cg, s &: sm.Sema, a &: at.Ast, n: int): str:
                 mname := neg_eq ? "operator_eq" : cg_op_method(nn.op)
                 if str.Len(mname) > 0:
                     callv := cg_emit_op_call(
-                        g, s, a, nn.a, ssym, sname, mname, nn.b
+                        g, s, a, nn.a, ssym, sname, mname, nn.b, nn.ovl_decl
                     )
                     if str.Len(callv) > 0:
                         if neg_eq:
@@ -1657,7 +1666,7 @@ func cg_expr(g &: Cg, s &: sm.Sema, a &: at.Ast, n: int): str:
             if str.Len(opv) > 0:
                 ea2 := cg_expr(g, s, a, nn.a)
                 eb2 := cg_expr(g, s, a, nn.b)
-                ret "(strcmp(" + ea2 + ", " + eb2 + ") " + opv + " 0)"
+                ret "(strcmp(" + cg_str_text(ea2) + ", " + cg_str_text(eb2) + ") " + opv + " 0)"
             end
         end
         if cg_wide_ts(an.type_str) and
@@ -1741,9 +1750,9 @@ func cg_expr(g &: Cg, s &: sm.Sema, a &: at.Ast, n: int): str:
                         s, sm.SymAt(s, ssym2).members, mname2
                     )
                     if m2 != 0 and sm.SymAt(s, m2).kind == sm.SYM_METHOD and
-                        pick_op_overload(s, m2, 0) != 0:
+                        pick_op_overload(s, m2, 0, 0) != 0:
                         callv2 := cg_emit_op_call(
-                            g, s, a, nn.a, ssym2, sname2, mname2, 0
+                            g, s, a, nn.a, ssym2, sname2, mname2, 0, nn.ovl_decl
                         )
                         if str.Len(callv2) > 0:
                             ret callv2
@@ -1782,6 +1791,10 @@ func cg_expr(g &: Cg, s &: sm.Sema, a &: at.Ast, n: int): str:
         ret "(" + cg_op(nn.op) + cg_expr(g, s, a, nn.a) + ")"
     end
     if k == at.AST_INCDEC:
+        through := cg_index_incdec(g, s, a, n)
+        if str.Len(through) > 0:
+            ret through
+        end
         if nn.a != 0 and cg_wide_ts(at.Get(a, nn.a).type_str):
             ret cg_wide_incdec(g, s, a, n)
         end
@@ -1930,13 +1943,17 @@ func cg_expr(g &: Cg, s &: sm.Sema, a &: at.Ast, n: int): str:
         if str.Equals(nn.name, "len") or str.Equals(nn.name, "طول"):
             recv := cg_expr(g, s, a, nn.a)
             if str.Equals(objts, "str"):
-                ret "((int64_t)strlen(" + recv + "))"
+                ret "((int64_t)strlen(" + cg_str_text(recv) + "))"
             end
             if cg_is_slice_ts(objts):
                 ret "(" + recv + (ptr ? "->" : ".") + "len)"
             end
-            if str.IndexOf(objts, "[") == 0:
-                ret co.I64Toa(array_size_of(objts))
+            if str.EndsWith(objts, "]") and not cg_is_slice_ts(objts):
+                count := co.I64Toa(array_size_of(objts))
+                if arg_has_effect(a, nn.a, 0):
+                    ret "((void)(" + recv + "), " + count + ")"
+                end
+                ret count
             end
             mut bts := objts
             if ptr:
@@ -1978,13 +1995,17 @@ func cg_expr(g &: Cg, s &: sm.Sema, a &: at.Ast, n: int): str:
                 )
                 if m3 != 0 and sm.SymAt(s, m3).kind == sm.SYM_METHOD:
                     callv3 := cg_emit_op_call(
-                        g, s, a, nn.a, ssym3, sname3, "operator_index", nn.b
+                        g, s, a, nn.a, ssym3, sname3, "operator_index", nn.b, nn.ovl_decl
                     )
                     if str.Len(callv3) > 0:
                         ret cg_vec_index_here(g, a, n, an3.type_str, callv3)
                     end
                 end
             end
+        end
+        ordered := cg_ordered_index(g, s, a, n)
+        if str.Len(ordered) > 0:
+            ret ordered
         end
         if cg_is_slice_ts(an3.type_str):
             ec2 := cg_ctype(cg_slice_elem(an3.type_str, 96))
@@ -2009,9 +2030,9 @@ func cg_expr(g &: Cg, s &: sm.Sema, a &: at.Ast, n: int): str:
         if g.safe:
             sz := array_size_of(an3.type_str)
             if sz > (0 as i64):
-                aloc := cg_loc_lit(a, n)
-                if str.Len(aloc) > 0:
-                    ret arr + "[SALAM_IDXL(" + idx2 + ", " + co.I64Toa(sz) + ", " + aloc + ")]"
+                arr_loc := cg_loc_lit(a, n)
+                if str.Len(arr_loc) > 0:
+                    ret arr + "[SALAM_IDXL(" + idx2 + ", " + co.I64Toa(sz) + ", " + arr_loc + ")]"
                 end
                 ret arr + "[SALAM_IDX(" + idx2 + ", " + co.I64Toa(sz) + ")]"
             end

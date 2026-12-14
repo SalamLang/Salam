@@ -59,8 +59,9 @@ end
   `str`, structs and `Vector`s of wire types, optional (`T?`). No pointers,
   references or closures (E285). Enums are allowed. `HashMap` and arrays are
   not wire types yet. E287 is reported for a method, and for a `server func` in
-  an included or imported file (declare them in the entry file); a nested function
-  cannot be written at all. E288 counts overloads: the wire name is the function name.
+  an included or imported file (declare them in the entry file, or in a file
+  under `server/` of a page project, which joins the entry program; see
+  `APP_SHAPE.md`); a nested function cannot be written at all. E288 counts overloads: the wire name is the function name.
 - Callable from a component body or `load(...)`, a handler, and another
   `server func`. On the server a call is a direct call. In the browser and on
   native it is the generated stub (below). The call site looks the same.

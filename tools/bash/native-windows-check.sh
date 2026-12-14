@@ -6,6 +6,9 @@
 # it suits tests/en/llvm/. Needs wine on PATH, and the mingw-w64 runtime for
 # the target (found by the built-in linker, or a cross compiler on PATH).
 #
+# Each program gets the flags its comment lines ask for
+# (tools/bash/native-test-flags.sh).
+#
 # NATIVE_WIN_TRIPLE picks the target (x86_64-w64-windows-gnu by default),
 # NATIVE_WIN_BACKEND the backend (native by default).
 # With NATIVE_WIN_STAGE=<dir> the programs are only built, and each lands in
@@ -26,6 +29,7 @@ if [ -n "$STAGE" ]; then
     mkdir -p "$STAGE"
     STAGE=$(cd "$STAGE" && pwd)
 fi
+ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 export WINEDEBUG=-all
@@ -39,8 +43,10 @@ for f in "$@"; do
     [ -f "$exp" ] || continue
     d="$work/$b"
     mkdir -p "$d"
+    testflags=$(sh "$ROOT/tools/bash/native-test-flags.sh" "$f")
+    # shellcheck disable=SC2086
     if ! (cd "$d" && "$SALAM" build "$f" --backend="$BACKEND" --target="$TRIPLE" \
-        --output="$d/t.exe" --log-level=error >"$d/build.log" 2>&1); then
+        --output="$d/t.exe" --log-level=error $testflags >"$d/build.log" 2>&1); then
         echo "FAIL $b (build)"
         head -5 "$d/build.log"
         fail=$((fail + 1))

@@ -8,6 +8,10 @@ phone only shows them and sends touch, keyboard and lifecycle events.
 
 You need a `salam` compiler, the Android SDK with an NDK, and a JDK 21.
 
+The build looks for the SDK in `ANDROID_HOME`, `ANDROID_SDK_ROOT`, then the
+folder Android Studio uses. When `JAVA_HOME` is not set it looks for a JDK 21
+from the system, Homebrew or Android Studio before trying `java` on the `PATH`.
+
 ```
 salam run --platform=android app.salam -o out
 ```
@@ -39,6 +43,9 @@ emulator and starts it. Other options:
 | `--splash-icon logo.png` | launch screen icon (default: `--icon`) |
 | `--release --keystore my.jks --keystore-pass P --key-alias A` | signed release APK |
 | `--aab` | App Bundle for Google Play |
+
+Ready made apps that use the camera, files, biometrics, permissions and device
+details are in [examples/mobile](../examples/mobile/README.md).
 
 ## Size
 
@@ -145,7 +152,7 @@ xcrun simctl launch booted app.salam.app
 ```
 
 `tools/bash/build-ios-app.sh` takes `--out`, `--device`, `--id`, `--name` and `--permission NAME`
-(`camera`, `microphone`, `location`, `notifications`) for the usage description
+(`camera`, `microphone`, `location`, `notifications`, `contacts`, `bluetooth`) for the usage description
 the system shows in its permission dialog. The build adds
 `NSLocationWhenInUseUsageDescription` when the program calls
 `device.RequestLocation`, and the camera and photo library descriptions when
@@ -308,7 +315,7 @@ function appears under a neighbour. On iOS SIGTERM flushes the output and exits.
   feedback (the build adds the `VIBRATE` permission only when you call
   `Vibrate`). `device.CheckPermission` and `device.RequestPermission` handle
   runtime permissions; declare them with `--permission camera` (also
-  `microphone`, `location`, `notifications`) when you build, and call
+  `microphone`, `location`, `notifications`, `contacts`, `bluetooth`) when you build, and call
   `device.OnChange` to react when the dialog closes. `device.ShowNotification`,
   `device.ScheduleNotification` and `device.CancelNotification` post local
   notifications (the build declares `POST_NOTIFICATIONS` when you use them).
@@ -334,6 +341,10 @@ function appears under a neighbour. On iOS SIGTERM flushes the output and exits.
   `device.KeepAwake`, `device.LockOrientation`, `device.Immersive`,
   `device.SetBarStyle` and `device.SetBrightness` control the screen at run
   time (`--orientation` still sets the start).
+  `device.Contacts` reads names, phone numbers and email addresses, and
+  `device.BluetoothStatus`, `device.ScanBluetooth` and `device.BluetoothDevices`
+  find Bluetooth Low Energy devices nearby (no connecting or data transfer yet).
+  The build declares what these need when you call them.
   `device.CanAuthenticate`, `device.Authenticate` and `device.AuthStatus` show
   the fingerprint or face prompt (Android 10 and newer, and iOS); the build
   declares `USE_BIOMETRIC` and the Face ID description when you call it.

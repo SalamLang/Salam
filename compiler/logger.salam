@@ -17,6 +17,8 @@ import str
 import io
 import os
 import time
+import filepath
+import mem
 
 include dr "diag_render.salam"
 include co "sal_core.salam"
@@ -50,6 +52,7 @@ pub const FIX_LINE_BEFORE := 3
 mut g_capture_on := false
 mut g_capture_buf := ""
 mut g_record_on := false
+mut g_only_file := ""
 
 mut g_records := Vector {} as Vector<Record>
 mut g_error_total := 0
@@ -363,6 +366,27 @@ func with_fixes(lgr: Logger, file: str, text: str): str:
     ret text
 end
 
+func file_key(path: str): str:
+    real := os.RealPath(path)
+    if str.Len(real) > 0:
+        ret real
+    end
+    ret filepath.Clean(filepath.Abs(path))
+end
+
+func dropped(file: str): bool:
+    if str.Len(g_only_file) == 0:
+        ret false
+    end
+    if str.Len(file) == 0:
+        ret true
+    end
+    key := file_key(file)
+    same := str.Equals(key, g_only_file)
+    mem.Free(key as void*)
+    ret not same
+end
+
 func over_cap(lgr: Logger, level: int, file: str): bool:
     if g_capture_on or lgr.diag_format != 0 or (level != LOG_ERROR and level != LOG_WARN):
         ret false
@@ -435,7 +459,7 @@ func emit_at(
 end
 
 func note_error(lgr: Logger, level: int):
-    if level == LOG_ERROR and Enabled(lgr, level):
+    if level == LOG_ERROR and (Enabled(lgr, level) or str.Len(g_only_file) > 0):
         g_error_total++
     end
 end
@@ -682,6 +706,24 @@ pub func StageExtra(l: dr.Label):
     g_extra.Push(l)
 end
 
+pub func DropForeignLabels(file: str):
+    mut kept := Vector {} as Vector<dr.Label>
+    each l in g_extra:
+        if str.Len(l.file) == 0 or str.StartsWith(l.file, "<") or str.Equals(l.file, file):
+            kept.Push(l)
+        end
+    end
+    g_extra.Clear()
+    each l in kept:
+        g_extra.Push(l)
+    end
+    kept.Free()
+end
+
+pub func ClearStaged():
+    clear_staged()
+end
+
 pub func StageFix(f: Fix):
     g_staged.Push(f)
 end
@@ -765,7 +807,15 @@ pub func ResetErrorTotal():
     g_shown_n.Clear()
 end
 
+pub func SetOnlyFile(path: str):
+    g_only_file = str.Len(path) > 0 ? str.Clone(file_key(path)) : ""
+end
+
 pub func Log(lgr: Logger, phase: int, level: int, raw: str):
+    if dropped(""):
+        clear_staged()
+        ret
+    end
     msg := source_names(raw)
     note_error(lgr, level)
     record(level, "", 0, 0, -1, 0, "", msg)
@@ -803,6 +853,10 @@ end
 pub func LogAtHelp(
     lgr: Logger, phase: int, level: int, file: str, line: int, col: int, tip: str, raw: str
 ):
+    if dropped(file):
+        clear_staged()
+        ret
+    end
     help := source_names(tip)
     msg := source_names(raw)
     note_error(lgr, level)
@@ -823,6 +877,10 @@ pub func LogSpanHelp(
     tip: str,
     raw: str
 ):
+    if dropped(file):
+        clear_staged()
+        ret
+    end
     help := source_names(tip)
     msg := source_names(raw)
     note_error(lgr, level)

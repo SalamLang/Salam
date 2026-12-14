@@ -5,6 +5,7 @@ import mem
 
 include at "../ast.salam"
 include tok "../token.salam"
+include co "../sal_core.salam"
 include dg "../diag.salam"
 
 const SU_READ := 0
@@ -18,11 +19,22 @@ const SU_CODE_DONE := 1073741823
 const SU_CODE_KIND := 1073741824
 const SU_CODE_PM := 1073741822
 
+const SU_AL_NONE := -1
+const SU_AL_GLOBAL := -2
+const SU_AL_MIXED := -3
+
 mut g_su_on := false
 mut g_su_names := HashMap {} as HashMap<str, int>
 mut g_su_idx := HashMap {} as HashMap<i64, int>
 mut g_su_pool := Vector {} as Vector<int>
 mut g_su_pm := HashMap {} as HashMap<int, int>
+mut g_su_wide := 0
+
+struct SuSrc:
+    pub slot: int = -1
+    pub chain: str = ""
+    pub elem: bool = false
+end
 
 func su_call_decl(s &: Sema, call: int): int:
     if call <= 0 or not s.call_decl.Has(call):
@@ -121,12 +133,13 @@ func su_libc_path_reader(name: str): bool:
         str.Equals(name, "rmdir") or str.Equals(name, "chdir") or str.Equals(name, "chmod") or
         str.Equals(name, "remove") or str.Equals(name, "rename") or str.Equals(name, "unlink") or
         str.Equals(name, "link") or str.Equals(name, "symlink") or str.Equals(name, "readlink") or
-        str.Equals(name, "realpath") or str.Equals(name, "truncate") or str.Equals(name, "utimes") or
+        str.Equals(name, "realpath") or str.Equals(name, "_fullpath") or str.Equals(name, "truncate") or str.Equals(name, "utimes") or
         str.Equals(name, "getenv") or str.Equals(name, "setenv") or str.Equals(name, "unsetenv") or
         str.Equals(name, "system") or str.Equals(name, "popen") or str.Equals(name, "_popen") or
         str.Equals(name, "fdopen") or str.Equals(name, "_fdopen") or str.Equals(name, "fputs") or
         str.Equals(name, "strtol") or str.Equals(name, "strtod") or str.Equals(name, "salam_open") or
-        str.Equals(name, "salam_os_listdir") or str.Equals(name, "salam_file_write")
+        str.Equals(name, "salam_os_listdir") or str.Equals(name, "salam_file_write") or
+        str.Equals(name, "MultiByteToWideChar")
 end
 
 func su_extern_ret_alias(name: str): bool:
@@ -296,6 +309,9 @@ func su_ret_direct(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, r: int): boo
     mut steps := 0
     until steps < 16:
         steps++
+        if su_ok_payload(a, pm, cur):
+            ret true
+        end
         p := su_parent(pm, cur)
         if p == 0:
             ret false
@@ -308,7 +324,8 @@ func su_ret_direct(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, r: int): boo
             cur = p
             continue
         end
-        if k == at.AST_CALL and at.At(a, p).a != cur and str.Equals(at.At(a, p).type_str, "str"):
+        if k == at.AST_CALL and at.At(a, p).a != cur and
+            (str.Equals(at.At(a, p).type_str, "str") or at.At(a, p).is_throws):
             mut ai := -1
             repeat at.ChildCount(a, p) in i:
                 if at.Child(a, p, i) == cur:
@@ -320,9 +337,136 @@ func su_ret_direct(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, r: int): boo
                 continue
             end
         end
+        if k == at.AST_VAR_DECL and at.At(a, p).a == cur and
+            su_numbered(at.At(a, p).name, "__tt") and at.At(a, cur).is_throws:
+            ret su_tt_direct(s, a, pm, at.At(a, p).name, cur)
+        end
         ret false
     end
     ret false
+end
+
+func su_tt_direct(
+    s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, name: str, call: int
+): bool:
+    body := su_root(pm, call)
+    mut refs := Vector {} as Vector<int>
+    su_collect_refs(a, body, name, refs)
+    mut ok := refs.Len() > 0
+    mut unwrapped := false
+    repeat refs.Len() in i:
+        r := refs.Get(i)
+        q := su_parent(pm, r)
+        if q != 0 and at.KindOf(a, q) == at.AST_MATCH and at.At(a, q).a == r:
+            continue
+        end
+        if q != 0 and at.KindOf(a, q) == at.AST_VARIANT_UNWRAP and su_try_unwrap(a, q, r):
+            m := su_try_value(a, pm, q)
+            if m == 0:
+                continue
+            end
+            if m > 0 and su_tail_ok(s, a, pm, m):
+                unwrapped = true
+                continue
+            end
+        end
+        ok = false
+    end
+    refs.Free()
+    ret ok and unwrapped
+end
+
+func su_tail_ok(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, m: int): bool:
+    if su_ret_direct(s, a, pm, m):
+        ret true
+    end
+    p := su_parent(pm, m)
+    if p == 0 or at.KindOf(a, p) != at.AST_VAR_DECL or at.At(a, p).a != m:
+        ret false
+    end
+    name := at.At(a, p).name
+    if str.Len(name) == 0 or not str.Equals(at.At(a, m).type_str, "str"):
+        ret false
+    end
+    body := su_root(pm, m)
+    mut decls := Vector {} as Vector<int>
+    su_collect_kind(a, body, at.AST_VAR_DECL, decls)
+    mut cnt := 0
+    repeat decls.Len() in di:
+        if str.Equals(at.At(a, decls.Get(di)).name, name):
+            cnt++
+        end
+    end
+    decls.Free()
+    if cnt != 1 or at.At(a, p).is_mut:
+        ret false
+    end
+    mut refs := Vector {} as Vector<int>
+    su_collect_refs(a, body, name, refs)
+    mut ok := true
+    repeat refs.Len() in i:
+        r := refs.Get(i)
+        if su_in_lambda(a, pm, r):
+            ok = false
+            break
+        end
+        if su_classify(s, a, pm, r) == SU_READ or su_ret_direct(s, a, pm, r):
+            continue
+        end
+        ok = false
+        break
+    end
+    refs.Free()
+    ret ok
+end
+
+func su_payload_dir(a &: at.Ast, pm &: HashMap<int, int>, r: int): bool:
+    mut cur := r
+    mut steps := 0
+    until steps < 8:
+        steps++
+        if su_ok_payload(a, pm, cur):
+            ret true
+        end
+        p := su_parent(pm, cur)
+        if p == 0:
+            ret false
+        end
+        k := at.KindOf(a, p)
+        if k == at.AST_CAST or (k == at.AST_TERNARY and at.At(a, p).a != cur):
+            cur = p
+            continue
+        end
+        ret false
+    end
+    ret false
+end
+
+func su_try_arg(a &: at.Ast, pm &: HashMap<int, int>, r: int): bool:
+    p := su_parent(pm, r)
+    ret p != 0 and at.KindOf(a, p) == at.AST_CALL and at.At(a, p).a != r and at.At(a, p).is_throws
+end
+
+func su_try_unwrap(a &: at.Ast, u: int, subj: int): bool:
+    ret at.At(a, u).synthetic and at.At(a, u).a == subj and
+        at.KindOf(a, subj) == at.AST_IDENTIFIER and str.StartsWith(at.At(a, subj).name, "__tt")
+end
+
+func su_try_value(a &: at.Ast, pm &: HashMap<int, int>, u: int): int:
+    mut m := su_parent(pm, u)
+    mut steps := 0
+    until m != 0 and at.KindOf(a, m) != at.AST_MATCH and steps < 8:
+        steps++
+        m = su_parent(pm, m)
+    end
+    if m == 0 or at.KindOf(a, m) != at.AST_MATCH or not at.At(a, m).synthetic:
+        ret -1
+    end
+    pp := su_parent(pm, m)
+    if pp == 0 or at.KindOf(a, pp) == at.AST_BLOCK:
+        ret 0
+    end
+    ret m
 end
 
 func su_arg_ret_only(s &: Sema, call: int, slot: int): bool:
@@ -337,10 +481,62 @@ func su_arg_ret_only(s &: Sema, call: int, slot: int): bool:
     ret s.sp_rt.Get(idx) and not s.sp_hk.Get(idx)
 end
 
+func su_alias_ts(ts: str): bool:
+    ret str.Equals(ts, "str") or str.Equals(ts, "i8*") or str.Equals(ts, "u8*")
+end
+
+func su_asg_alias(a &: at.Ast, pm &: HashMap<int, int>, asg: int): int:
+    n := at.At(a, asg)
+    if n.op != tok.TK_ASSIGN or n.a == 0 or at.KindOf(a, n.a) != at.AST_IDENTIFIER or
+        not str.Equals(at.At(a, n.a).type_str, "str"):
+        ret 0
+    end
+    name := at.At(a, n.a).name
+    mut decls := Vector {} as Vector<int>
+    su_collect_kind(a, su_root(pm, asg), at.AST_VAR_DECL, decls)
+    mut found := 0
+    mut decl := 0
+    repeat decls.Len() in i:
+        if str.Equals(at.At(a, decls.Get(i)).name, name):
+            found++
+            decl = decls.Get(i)
+        end
+    end
+    decls.Free()
+    ret found == 1 and su_in_scope(a, pm, decl, asg) ? decl : 0
+end
+
+func su_scope_within(a &: at.Ast, pm &: HashMap<int, int>, outer: int, inner: int): bool:
+    if at.KindOf(a, outer) != at.AST_IDENTIFIER:
+        ret false
+    end
+    name := at.At(a, outer).name
+    mut decls := Vector {} as Vector<int>
+    su_collect_kind(a, su_root(pm, outer), at.AST_VAR_DECL, decls)
+    mut found := 0
+    mut decl := 0
+    repeat decls.Len() in i:
+        if str.Equals(at.At(a, decls.Get(i)).name, name):
+            found++
+            decl = decls.Get(i)
+        end
+    end
+    decls.Free()
+    ret found == 1 and not at.At(a, decl).is_mut and su_in_scope(a, pm, decl, inner)
+end
+
 func su_classify0(
-    s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, id: int, decl_out &: int, via &: bool
+    s &: Sema,
+    a &: at.Ast,
+    pm &: HashMap<int,
+    int>,
+    id: int,
+    decl_out &: int,
+    via &: bool,
+    assigned &: bool
 ): int:
     mut cur := id
+    mut same := id
     mut steps := 0
     until steps < 64:
         steps++
@@ -388,6 +584,20 @@ func su_classify0(
             end
             ret SU_KEEP
         end
+        if k == at.AST_VARIANT_UNWRAP and su_try_unwrap(a, p, cur):
+            m := su_try_value(a, pm, p)
+            if m < 0:
+                ret SU_KEEP
+            end
+            if m == 0:
+                ret SU_READ
+            end
+            if same == cur and g_su_wide > 0:
+                same = m
+            end
+            cur = m
+            continue
+        end
         if k == at.AST_RETURN:
             ret SU_RET
         end
@@ -398,6 +608,16 @@ func su_classify0(
         if k == at.AST_ASSIGN:
             if at.At(a, p).a == cur:
                 ret SU_READ
+            end
+            from_try := at.KindOf(a, cur) == at.AST_MATCH or (
+                cur == id and str.StartsWith(at.At(a, id).name, "__tr")
+            )
+            if g_su_wide > 0 and from_try and same == cur and at.At(a, p).b == cur:
+                decl_out = su_asg_alias(a, pm, p)
+                if decl_out != 0:
+                    assigned = true
+                    ret SU_ALIAS
+                end
             end
             ret SU_KEEP
         end
@@ -520,28 +740,105 @@ func su_classify0(
                 ret SU_KEEP
             end
             eff := su_arg_effect(s, a, p, ai + 1)
-            if eff == SU_KEEP and cur == id and su_arg_ret_only(s, p, ai + 1):
+            if eff == SU_KEEP and cur == same and su_arg_ret_only(s, p, ai + 1):
                 gp3 := su_parent(pm, p)
                 if gp3 != 0 and at.KindOf(a, gp3) == at.AST_RETURN and str.Equals(
-                    at.At(a, id).type_str, "str"
+                    at.At(a, same).type_str, "str"
                 ) and str.Equals(at.At(a, p).type_str, "str"):
                     ret SU_RET
                 end
                 gp2 := su_parent(pm, p)
+                if at.At(a, p).is_throws and gp2 != 0 and at.KindOf(a, gp2) == at.AST_VAR_DECL and
+                    at.At(a, gp2).a == p and str.StartsWith(at.At(a, gp2).name, "__tt") and
+                    str.Equals(at.At(a, same).type_str, "str"):
+                    decl_out = gp2
+                    ret SU_ALIAS
+                end
                 if gp2 != 0 and at.KindOf(a, gp2) == at.AST_VAR_DECL and at.At(
                     a, gp2
-                ).a == p and str.Equals(at.At(a, id).type_str, "str") and str.Equals(
-                    at.At(a, p).type_str, "str"
+                ).a == p and str.Equals(at.At(a, same).type_str, "str") and su_alias_ts(
+                    at.At(a, p).type_str
                 ):
                     decl_out = gp2
                     ret SU_ALIAS
                 end
+            end
+            if eff == SU_KEEP and cur == same and su_arg_ret_only(s, p, ai + 1) and
+                str.Equals(at.At(a, same).type_str, "str") and str.Equals(at.At(a, p).type_str, "str"):
+                gp4 := su_parent(pm, p)
+                if gp4 != 0 and at.KindOf(a, gp4) == at.AST_BINARY and at.At(a, gp4).op == tok.TK_PLUS and
+                    str.Equals(at.At(a, gp4).type_str, "str") and not su_call_fresh(s, a, p):
+                    cur = p
+                    continue
+                end
+            end
+            if eff == SU_KEEP and cur == same and su_arg_ret_only(s, p, ai + 1) and
+                str.Equals(at.At(a, same).type_str, "str") and str.Equals(at.At(a, p).type_str, "str") and
+                su_read_arg(s, a, pm, p):
+                cur = p
+                continue
+            end
+            if g_su_wide > 0 and eff == SU_KEEP and cur == same and su_arg_ret_only(s, p, ai + 1) and
+                str.Equals(at.At(a, same).type_str, "str") and str.Equals(at.At(a, p).type_str, "str") and
+                su_passed_on(s, a, pm, p):
+                cur = p
+                same = p
+                continue
+            end
+            if eff == SU_KEEP and cur == same and su_arg_ret_only(s, p, ai + 1) and
+                str.Equals(at.At(a, same).type_str, "str") and str.Equals(at.At(a, p).type_str, "str") and
+                su_read_recv(s, a, pm, p):
+                ret SU_READ
             end
             ret eff
         end
         ret SU_KEEP
     end
     ret SU_KEEP
+end
+
+func su_read_arg(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, call: int): bool:
+    if su_call_fresh(s, a, call):
+        ret false
+    end
+    outer := su_parent(pm, call)
+    if outer == 0 or at.KindOf(a, outer) != at.AST_CALL or at.At(a, outer).a == call:
+        ret false
+    end
+    repeat at.ChildCount(a, outer) in i:
+        if at.Child(a, outer, i) == call:
+            ret su_arg_effect(s, a, outer, i + 1) == SU_READ
+        end
+    end
+    ret false
+end
+
+func su_passed_on(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, call: int): bool:
+    if su_call_fresh(s, a, call):
+        ret false
+    end
+    outer := su_parent(pm, call)
+    if outer == 0 or at.KindOf(a, outer) != at.AST_CALL or at.At(a, outer).a == call:
+        ret false
+    end
+    repeat at.ChildCount(a, outer) in i:
+        if at.Child(a, outer, i) == call:
+            ret su_arg_ret_only(s, outer, i + 1)
+        end
+    end
+    ret false
+end
+
+func su_read_recv(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, call: int): bool:
+    mem := su_parent(pm, call)
+    if mem == 0 or at.KindOf(a, mem) != at.AST_MEMBER or at.At(a, mem).a != call:
+        ret false
+    end
+    mc := su_parent(pm, mem)
+    if mc == 0 or at.KindOf(a, mc) != at.AST_CALL or at.At(a, mc).a != mem or su_call_decl(s, mc) != 0:
+        ret false
+    end
+    ret sf_recv_read_key(su_method_key(at.At(a, mem).name))
 end
 
 func su_root(pm &: HashMap<int, int>, id: int): int:
@@ -555,15 +852,23 @@ func su_root(pm &: HashMap<int, int>, id: int): int:
 end
 
 func su_classify_d(
-    s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, id: int, depth: int, held: str
+    s &: Sema,
+    a &: at.Ast,
+    pm &: HashMap<int,
+    int>,
+    id: int,
+    depth: int,
+    held: str,
+    origin: int
 ): int:
     mut d := 0
     mut via := false
-    c := su_classify0(s, a, pm, id, d, via)
+    mut assigned := false
+    c := su_classify0(s, a, pm, id, d, via, assigned)
     if c != SU_ALIAS:
         ret c
     end
-    if depth >= 3 or d == 0:
+    if depth >= 3 or d == 0 or (assigned and not su_scope_within(a, pm, origin, d)):
         ret SU_KEEP
     end
     name := at.At(a, d).name
@@ -600,14 +905,15 @@ func su_classify_d(
             end
             value := su_field_value(a, pm, r)
             if value != r and str.Equals(at.At(a, value).type_str, inside):
-                out := su_classify_d(s, a, pm, value, depth + 1, "")
+                out := su_classify_d(s, a, pm, value, depth + 1, "", origin)
                 if out == SU_KEEP or out == SU_RET:
                     worst = SU_KEEP
                     break
                 end
             end
         end
-        c2 := su_classify_d(s, a, pm, r, depth + 1, inside)
+        next := g_su_wide > 0 and str.StartsWith(name, "__t") ? depth : depth + 1
+        c2 := su_classify_d(s, a, pm, r, next, inside, origin)
         if c2 == SU_KEEP or c2 == SU_RET:
             worst = SU_KEEP
             break
@@ -629,7 +935,7 @@ func su_classify_d(
 end
 
 func su_classify(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, id: int): int:
-    ret su_classify_d(s, a, pm, id, 0, "")
+    ret su_classify_d(s, a, pm, id, 0, "", id)
 end
 
 func su_collect_refs_in(a &: at.Ast, nid: int, name: str, want_this: bool, out &: Vector<int>):
@@ -941,7 +1247,55 @@ func su_call_fresh(s &: Sema, a &: at.Ast, call: int): bool:
     if fi < 0:
         ret false
     end
-    ret s.sum_fresh.Get(fi)
+    ret s.sum_fresh.Get(fi) or su_pass_fresh(s, a, call, fi)
+end
+
+func su_pass_fresh(s &: Sema, a &: at.Ast, call: int, fi: int): bool:
+    if not str.Equals(at.At(a, call).type_str, "str"):
+        ret false
+    end
+    fnid := s.own_fns.Get(fi)
+    body := at.At(a, fnid).a
+    if body == 0:
+        ret false
+    end
+    mut rets := Vector {} as Vector<int>
+    su_collect_kind(a, body, at.AST_RETURN, rets)
+    mut slot := -1
+    mut ok := rets.Len() > 0
+    each r in rets:
+        e := at.At(a, r).a
+        if e == 0 or at.KindOf(a, e) != at.AST_IDENTIFIER or not str.Equals(at.At(a, e).type_str, "str"):
+            ok = false
+            break
+        end
+        sl := su_slot_of(a, fnid, e)
+        if sl < 1 or (slot >= 0 and sl != slot):
+            ok = false
+            break
+        end
+        slot = sl
+    end
+    rets.Free()
+    if not ok or slot < 1 or slot >= su_np(s, fi) or at.ChildCount(a, call) < slot:
+        ret false
+    end
+    par := at.Child(a, fnid, slot - 1)
+    if par == 0 or at.At(a, par).is_ref or at.At(a, par).is_mut:
+        ret false
+    end
+    idx := s.sum_off.Get(fi) + slot
+    if not s.sp_rt.Get(idx) or s.sp_hk.Get(idx):
+        ret false
+    end
+    arg := at.Child(a, call, slot - 1)
+    if arg == 0 or not str.Equals(at.At(a, arg).type_str, "str"):
+        ret false
+    end
+    if sf_is_concat(a, arg):
+        ret true
+    end
+    ret at.KindOf(a, arg) == at.AST_CALL and su_call_fresh(s, a, arg) and not sf_server_call(s, a, arg)
 end
 
 func su_fresh_expr(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, e: int, depth: int): bool:
@@ -1282,7 +1636,8 @@ func su_out_param(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, fnid: int, sl
         end
         mut d := 0
         mut via := false
-        if su_classify0(s, a, pm, r, d, via) != SU_READ or su_classify(s, a, pm, r) != SU_READ:
+        mut assigned := false
+        if su_classify0(s, a, pm, r, d, via, assigned) != SU_READ or su_classify(s, a, pm, r) != SU_READ:
             ok = false
             break
         end
@@ -1454,6 +1809,51 @@ func su_free_then_set(a &: at.Ast, pm &: HashMap<int, int>, r: int, name: str): 
     ret false
 end
 
+func su_behind_pointer(a &: at.Ast, nid: int): bool:
+    ret str.EndsWith(at.At(a, nid).type_str, "*")
+end
+
+func su_ref_adds(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, r: int): bool:
+    mut cur := r
+    mut p := su_parent(pm, cur)
+    until p != 0 and (at.KindOf(a, p) == at.AST_CAST or
+        (at.KindOf(a, p) == at.AST_MEMBER and at.At(a, p).a == cur)):
+        if cur != r and at.KindOf(a, p) == at.AST_MEMBER and su_behind_pointer(a, cur):
+            ret false
+        end
+        cur = p
+        p = su_parent(pm, cur)
+    end
+    if cur != r and p != 0 and su_behind_pointer(a, cur):
+        ret false
+    end
+    if p == 0 or at.KindOf(a, p) != at.AST_CALL:
+        ret true
+    end
+    if at.At(a, p).a == cur and at.KindOf(a, cur) == at.AST_MEMBER:
+        mn := at.At(a, cur).name
+        rts := at.At(a, at.At(a, cur).a).type_str
+        if ow_is_container(rts):
+            ret ow_is_grow(mn, rts)
+        end
+        if su_is_free_name(mn):
+            ret false
+        end
+        own := su_fn_idx(s, su_call_decl(s, p))
+        ret own < 0 or su_flag(s.sp_adds, s, own, 0)
+    end
+    callee := su_fn_idx(s, su_call_decl(s, p))
+    if callee < 0:
+        ret true
+    end
+    repeat at.ChildCount(a, p) in i:
+        if at.Child(a, p, i) == cur:
+            ret su_flag(s.sp_adds, s, callee, i + 1)
+        end
+    end
+    ret true
+end
+
 func su_analyze(s &: Sema, a &: at.Ast, fi: int): bool:
     fnid := s.own_fns.Get(fi)
     body := at.At(a, fnid).a
@@ -1473,6 +1873,13 @@ func su_analyze(s &: Sema, a &: at.Ast, fi: int): bool:
         repeat refs.Len() in j:
             r := refs.Get(j)
             mut c := su_classify(s, a, g_su_pm, r)
+            if c == SU_KEEP and su_payload_dir(a, g_su_pm, r):
+                c = SU_RET
+            end
+            if c == SU_KEEP and slot > 0 and su_try_arg(a, g_su_pm, r) and
+                su_ret_direct(s, a, g_su_pm, r):
+                c = SU_RET
+            end
             if su_in_lambda(a, g_su_pm, r):
                 c = SU_KEEP
             end
@@ -1524,6 +1931,9 @@ func su_analyze(s &: Sema, a &: at.Ast, fi: int): bool:
                 if su_set(s.sp_grow, s, fi, slot):
                     changed = true
                 end
+                if su_ref_adds(s, a, g_su_pm, r) and su_set(s.sp_adds, s, fi, slot):
+                    changed = true
+                end
                 gi := s.sum_off.Get(fi) + slot
                 ng := su_gf_merge(s.sp_gf.Get(gi), su_grow_field(s, a, g_su_pm, r))
                 if not str.Equals(ng, s.sp_gf.Get(gi)):
@@ -1555,6 +1965,15 @@ func su_analyze(s &: Sema, a &: at.Ast, fi: int): bool:
             changed = true
         end
     end
+    if s.sum_elemf.Get(fi):
+        mut elits := Vector {} as Vector<int>
+        if not su_elem_fn(s, a, g_su_pm, body, elits):
+            s.sum_elemf.Set(fi, false)
+            changed = true
+        end
+        elits.Free()
+    end
+
     repeat np in os:
         oi := s.sum_off.Get(fi) + os
         if s.sp_out.Get(oi) and not su_out_param(s, a, g_su_pm, fnid, os):
@@ -1580,6 +1999,161 @@ func su_analyze(s &: Sema, a &: at.Ast, fi: int): bool:
         end
     end
     ret changed
+end
+
+func su_vec_str(ts: str): bool:
+    ret str.Equals(ts, "Vector<str>") or str.Equals(ts, "Vector_str")
+end
+
+func su_str_lit(a &: at.Ast, e: int): bool:
+    ret e != 0 and at.KindOf(a, e) == at.AST_LITERAL and at.At(a, e).op == tok.TK_STRING and
+        str.Equals(at.At(a, e).type_str, "str")
+end
+
+func su_elem_push_ok(s &: Sema, a &: at.Ast, arg: int): int:
+    if arg == 0 or not str.Equals(at.At(a, arg).type_str, "str"):
+        ret 0
+    end
+    if su_str_lit(a, arg):
+        ret 2
+    end
+    if sf_is_concat(a, arg):
+        ret 1
+    end
+    if at.KindOf(a, arg) == at.AST_CALL and su_call_fresh(s, a, arg) and not sf_server_call(s, a, arg):
+        ret 1
+    end
+    ret 0
+end
+
+func su_elem_local(
+    s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, name: str, lits &: Vector<int>
+): bool:
+    mut decls := Vector {} as Vector<int>
+    su_collect_kind(a, body, at.AST_VAR_DECL, decls)
+    mut same := 0
+    mut decl := 0
+    each d in decls:
+        if str.Equals(at.At(a, d).name, name):
+            same++
+            decl = d
+        end
+    end
+    decls.Free()
+    mut params := Vector {} as Vector<int>
+    su_collect_kind(a, body, at.AST_PARAM, params)
+    each q in params:
+        if str.Equals(at.At(a, q).name, name):
+            same++
+        end
+    end
+    params.Free()
+    if same != 1 or decl == 0 or at.At(a, decl).a == 0:
+        ret false
+    end
+    init := at.At(a, decl).a
+    mut e := init
+    until e != 0 and at.KindOf(a, e) == at.AST_CAST:
+        e = at.At(a, e).a
+    end
+    if e == 0 or at.KindOf(a, e) != at.AST_STRUCT_LIT or not sf_empty_lit(a, e) or
+        not su_vec_str(at.At(a, init).type_str):
+        ret false
+    end
+    mut refs := Vector {} as Vector<int>
+    su_collect_refs(a, body, name, refs)
+    mut ok := true
+    mut mine := Vector {} as Vector<int>
+    mut nfresh := 0
+    each r in refs:
+        p := su_parent(pm, r)
+        if p == 0 or su_in_lambda(a, pm, r):
+            ok = false
+            break
+        end
+        pk := at.KindOf(a, p)
+        if pk == at.AST_RETURN:
+            continue
+        end
+        q := su_parent(pm, p)
+        if pk != at.AST_MEMBER or at.At(a, p).a != r or q == 0 or at.KindOf(a, q) != at.AST_CALL or
+            at.At(a, q).a != p:
+            ok = false
+            break
+        end
+        key := su_method_key(at.At(a, p).name)
+        if str.Equals(key, "len"):
+            continue
+        end
+        if not (str.Equals(key, "push") and at.ChildCount(a, q) == 1):
+            ok = false
+            break
+        end
+        pa := at.Child(a, q, 0)
+        pc := su_elem_push_ok(s, a, pa)
+        if pc == 0:
+            ok = false
+            break
+        end
+        if pc == 2:
+            mine.Push(pa)
+        else:
+            nfresh++
+        end
+    end
+    refs.Free()
+    if ok and mine.Len() > 0 and nfresh == 0:
+        ok = false
+    end
+    if ok:
+        each l in mine:
+            lits.Push(l)
+        end
+    end
+    mine.Free()
+    ret ok
+end
+
+func su_elem_fn(
+    s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, lits &: Vector<int>
+): bool:
+    mut rets := Vector {} as Vector<int>
+    su_collect_kind(a, body, at.AST_RETURN, rets)
+    mut ok := rets.Len() > 0
+    each r in rets:
+        e := at.At(a, r).a
+        if e == 0 or not su_vec_str(at.At(a, e).type_str):
+            ok = false
+            break
+        end
+        k := at.KindOf(a, e)
+        if k == at.AST_IDENTIFIER:
+            if not su_elem_local(s, a, pm, body, at.At(a, e).name, lits):
+                ok = false
+                break
+            end
+        else k == at.AST_CALL:
+            fi := su_fn_idx(s, su_call_decl(s, e))
+            if fi < 0 or fi >= s.sum_elemf.Len() or not s.sum_elemf.Get(fi) or
+                not s.sum_fresh.Get(fi):
+                ok = false
+                break
+            end
+        else k == at.AST_STRUCT_LIT and sf_empty_lit(a, e):
+            continue
+        else:
+            ok = false
+            break
+        end
+    end
+    rets.Free()
+    ret ok
+end
+
+func su_elem_call(s &: Sema, call: int): bool:
+    fi := su_fn_idx(s, su_call_decl(s, call))
+    ret fi >= 0 and fi < s.sum_elemf.Len() and s.sum_elemf.Get(fi) and s.sum_fresh.Get(fi) and
+        not pkg_in_stdlib(s.own_file.Get(fi))
 end
 
 func su_chain_of(a &: at.Ast, nid: int, names &: Vector<str>): int:
@@ -1626,11 +2200,231 @@ func su_slot_of(a &: at.Ast, fnid: int, root: int): int:
     ret -1
 end
 
+func su_elem_getter(key: str): bool:
+    ret str.Equals(key, "get") or str.Equals(key, "first") or str.Equals(key, "last") or
+        str.Equals(key, "getor")
+end
+
+func su_src_same(x: SuSrc, y: SuSrc): bool:
+    ret x.slot == y.slot and x.elem == y.elem and str.Equals(x.chain, y.chain)
+end
+
+func su_chain_join(x: str, y: str): str:
+    if str.Len(x) == 0:
+        ret y
+    end
+    if str.Len(y) == 0:
+        ret x
+    end
+    ret co.Share(x + "." + y)
+end
+
+func su_local_alias(s &: Sema, a &: at.Ast, fi: int, name: str, depth: int): SuSrc:
+    body := at.At(a, s.own_fns.Get(fi)).a
+    mut decls := Vector {} as Vector<int>
+    su_collect_kind(a, body, at.AST_VAR_DECL, decls)
+    mut same := 0
+    mut decl := 0
+    each d in decls:
+        if str.Equals(at.At(a, d).name, name):
+            same++
+            decl = d
+        end
+    end
+    decls.Free()
+    if same == 0:
+        sy := scope_lookup_local(s, s.own_glob.Get(fi), name)
+        if sy != 0 and sym_at(s, sy).kind == SYM_VAR:
+            ret SuSrc { slot = SU_AL_GLOBAL, chain = name }
+        end
+        ret SuSrc {}
+    end
+    if same != 1 or at.At(a, decl).a == 0:
+        ret SuSrc {}
+    end
+    mut sets := Vector {} as Vector<int>
+    su_collect_kind(a, body, at.AST_ASSIGN, sets)
+    mut reset := false
+    each w in sets:
+        lhs := at.At(a, w).a
+        if lhs != 0 and at.KindOf(a, lhs) == at.AST_IDENTIFIER and str.Equals(at.At(a, lhs).name, name):
+            reset = true
+        end
+    end
+    sets.Free()
+    if reset:
+        ret SuSrc {}
+    end
+    ret su_src_of(s, a, fi, at.At(a, decl).a, depth + 1)
+end
+
+func su_src_of(s &: Sema, a &: at.Ast, fi: int, e: int, depth: int): SuSrc:
+    mut cur := e
+    until cur != 0 and at.KindOf(a, cur) == at.AST_CAST:
+        cur = at.At(a, cur).a
+    end
+    if cur == 0 or depth > 6:
+        ret SuSrc {}
+    end
+    k := at.KindOf(a, cur)
+    if k == at.AST_TERNARY:
+        x := su_src_of(s, a, fi, at.At(a, cur).b, depth + 1)
+        y := su_src_of(s, a, fi, at.At(a, cur).c, depth + 1)
+        if x.slot == SU_AL_NONE and y.slot == SU_AL_NONE:
+            ret x
+        end
+        if su_src_same(x, y):
+            ret x
+        end
+        ret SuSrc { slot = SU_AL_MIXED }
+    end
+    if k == at.AST_IDENTIFIER or k == at.AST_THIS or k == at.AST_MEMBER:
+        mut names := Vector {} as Vector<str>
+        root := su_chain_of(a, cur, names)
+        mut joined := ""
+        repeat names.Len() in ni:
+            joined = su_chain_join(joined, names.Get(ni))
+        end
+        names.Free()
+        if root == 0:
+            ret SuSrc {}
+        end
+        sl := su_slot_of(a, s.own_fns.Get(fi), root)
+        if sl >= 0:
+            ret SuSrc { slot = sl, chain = joined }
+        end
+        mut src := su_local_alias(s, a, fi, at.At(a, root).name, depth)
+        if src.slot == SU_AL_NONE or src.slot == SU_AL_MIXED or str.Len(joined) == 0:
+            ret src
+        end
+        if src.elem:
+            ret SuSrc { slot = SU_AL_MIXED }
+        end
+        src.chain = su_chain_join(src.chain, joined)
+        ret src
+    end
+    if k == at.AST_INDEX and not at.At(a, cur).user_index:
+        base := at.At(a, cur).a
+        if base == 0 or not str.EndsWith(at.At(a, base).type_str, "]"):
+            ret SuSrc {}
+        end
+        mut whole := su_src_of(s, a, fi, base, depth + 1)
+        if whole.slot == SU_AL_NONE:
+            ret whole
+        end
+        if whole.elem:
+            ret SuSrc { slot = SU_AL_MIXED }
+        end
+        whole.elem = true
+        ret whole
+    end
+    indexed := k == at.AST_INDEX
+    if k != at.AST_CALL and not indexed:
+        ret SuSrc {}
+    end
+    callee := indexed ? 0 : at.At(a, cur).a
+    mut recv := indexed ? at.At(a, cur).a : 0
+    if callee != 0 and at.KindOf(a, callee) == at.AST_MEMBER:
+        recv = at.At(a, callee).a
+    end
+    if recv != 0 and ow_is_container(at.At(a, recv).type_str) and su_elem_getter(
+        su_method_key(at.At(a, callee).name)
+    ):
+        mut held := su_src_of(s, a, fi, recv, depth + 1)
+        if held.slot == SU_AL_NONE:
+            ret held
+        end
+        if held.elem:
+            ret SuSrc { slot = SU_AL_MIXED }
+        end
+        held.elem = true
+        ret held
+    end
+    ci := su_fn_idx(s, su_call_decl(s, cur))
+    if ci < 0 or ci >= s.sum_ralias.Len():
+        ret SuSrc {}
+    end
+    cs := s.sum_ralias.Get(ci)
+    if cs == SU_AL_NONE:
+        ret SuSrc {}
+    end
+    if cs == SU_AL_MIXED:
+        ret SuSrc { slot = SU_AL_MIXED }
+    end
+    if cs == SU_AL_GLOBAL:
+        if s.own_glob.Get(ci) != s.own_glob.Get(fi):
+            ret SuSrc { slot = SU_AL_MIXED }
+        end
+        ret SuSrc { slot = cs, chain = s.sum_rchain.Get(ci), elem = s.sum_rref.Get(ci) }
+    end
+    mut from := recv
+    if cs > 0:
+        from = cs - 1 < at.ChildCount(a, cur) ? at.Child(a, cur, cs - 1) : 0
+    end
+    mut got := su_src_of(s, a, fi, from, depth + 1)
+    if got.slot == SU_AL_NONE or got.slot == SU_AL_MIXED:
+        ret got
+    end
+    more := s.sum_rchain.Get(ci)
+    if got.elem and str.Len(more) > 0:
+        ret SuSrc { slot = SU_AL_MIXED }
+    end
+    got.chain = su_chain_join(got.chain, more)
+    got.elem = got.elem or s.sum_rref.Get(ci)
+    ret got
+end
+
+func su_alias_container(s &: Sema, a &: at.Ast, fi: int, rets: Vector<int>):
+    mut first := SuSrc {}
+    mut aliased := 0
+    mut differ := false
+    repeat rets.Len() in q:
+        e := at.At(a, rets.Get(q)).a
+        if e == 0:
+            continue
+        end
+        src := su_src_of(s, a, fi, e, 0)
+        if src.slot == SU_AL_NONE:
+            continue
+        end
+        if aliased == 0:
+            first = src
+        else not su_src_same(first, src):
+            differ = true
+        end
+        aliased++
+    end
+    if aliased == 0:
+        ret
+    end
+    if differ or aliased != rets.Len():
+        first = SuSrc { slot = SU_AL_MIXED }
+    end
+    s.sum_ralias.Set(fi, first.slot)
+    s.sum_rchain.Set(fi, first.chain)
+    s.sum_rref.Set(fi, first.elem)
+end
+
+func su_returns_container(a &: at.Ast, rets: Vector<int>): bool:
+    repeat rets.Len() in q:
+        e := at.At(a, rets.Get(q)).a
+        if e != 0 and ow_is_container(at.At(a, e).type_str):
+            ret true
+        end
+    end
+    ret false
+end
+
 func su_alias(s &: Sema, a &: at.Ast, fi: int):
     fnid := s.own_fns.Get(fi)
     body := at.At(a, fnid).a
     mut rets := Vector {} as Vector<int>
     su_collect_kind(a, body, at.AST_RETURN, rets)
+    if su_returns_container(a, rets):
+        su_alias_container(s, a, fi, rets)
+        rets.Free()
+        ret
+    end
     mut slot := -1
     mut chain := ""
     mut isref := false
@@ -1709,20 +2503,24 @@ func su_infer(s &: Sema, a &: at.Ast, start: int):
             s.sp_keep.Push(false)
             s.sp_free.Push(false)
             s.sp_grow.Push(false)
+            s.sp_adds.Push(false)
             s.sp_mfree.Push(false)
             s.sp_rt.Push(false)
             s.sp_hk.Push(false)
             s.sp_gf.Push("")
         end
         s.sum_fresh.Push(true)
+        s.sum_elemf.Push(true)
         s.sum_tfresh.Push(at.At(a, fnid).is_throws)
         s.sum_ownf.Push("*")
         s.sum_ralias.Push(-1)
         s.sum_rchain.Push("")
         s.sum_rref.Push(false)
     end
-    repeat s.own_fns.Len() - start in ak:
-        su_alias(s, a, start + ak)
+    repeat 3:
+        repeat s.own_fns.Len() - start in ak:
+            su_alias(s, a, start + ak)
+        end
     end
     s.sum_ready = true
     su_cache_begin()
@@ -1746,6 +2544,7 @@ func su_infer(s &: Sema, a &: at.Ast, start: int):
     end
     if changed:
         repeat s.sum_fresh.Len() - start in zk:
+            s.sum_elemf.Set(start + zk, false)
             s.sum_fresh.Set(start + zk, false)
             s.sum_tfresh.Set(start + zk, false)
         end
@@ -1756,9 +2555,14 @@ func su_infer(s &: Sema, a &: at.Ast, start: int):
             s.sp_rt.Set(z2, false)
             s.sp_hk.Set(z2, true)
             s.sp_out.Set(z2, false)
+            s.sp_adds.Set(z2, true)
             s.sp_gf.Set(z2, "*")
         end
     end
+end
+
+pub func SuWide(wide: bool):
+    g_su_wide = wide ? 1 : 0
 end
 
 pub func SemaOwnRegister(s &: Sema, fnid: int):
@@ -1821,7 +2625,34 @@ pub func SemaOwnPost(s &: Sema, a &: at.Ast):
 end
 
 pub func SuCallFresh(s &: Sema, a &: at.Ast, call: int): bool:
-    ret su_call_fresh(s, a, call)
+    ret su_call_fresh(s, a, call) or (s.sum_ready and sf_own_tmp_member(a, call))
+end
+
+pub func SuElemDup(s &: Sema, a &: at.Ast, fnid: int, body: int):
+    if not s.sum_ready or body == 0:
+        ret
+    end
+    fi := su_fn_idx(s, fnid)
+    if fi < 0 or fi >= s.sum_elemf.Len() or not s.sum_elemf.Get(fi) or not s.sum_fresh.Get(fi) or
+        pkg_in_stdlib(s.own_file.Get(fi)):
+        ret
+    end
+    mut pm := HashMap {} as HashMap<int, int>
+    su_par_build(a, body, 0, pm)
+    mut lits := Vector {} as Vector<int>
+    ok := su_elem_fn(s, a, pm, body, lits)
+    if ok:
+        each l in lits:
+            q := su_parent(pm, l)
+            if q != 0:
+                mut cv := at.Get(a, q)
+                cv.list.Set(0, sf_dup(s, a, l))
+                at.Put(a, q, cv)
+            end
+        end
+    end
+    pm.Free()
+    lits.Free()
 end
 
 pub func SuArgMustFree(s &: Sema, call: int, slot: int): bool:

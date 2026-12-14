@@ -42,6 +42,18 @@ mut g_srv_orig_body := Vector {} as Vector<int>
 
 mut g_srv_stub_seq := 0
 
+mut g_srv_prerender := false
+
+mut g_srv_stash := Vector {} as Vector<int>
+
+mut g_srv_pre_fid := Vector {} as Vector<int>
+
+mut g_srv_pre_wrap := Vector {} as Vector<int>
+
+mut g_srv_pre_take := false
+
+mut g_srv_pre_attached := false
+
 mut g_srv_note_calls := Vector {} as Vector<int>
 
 func srv_result_type(
@@ -692,6 +704,149 @@ func jd_inner_quote(name: str): str:
     ret out + "\\\""
 end
 
+func srv_prerender_wrapper_source(
+    s &: Sema, a &: at.Ast, fid: int, sg: Sig, cname: str, wname: str
+): str:
+    fn := at.Get(a, fid)
+    rtype := srv_result_type(s, sg.ret_type)
+    is_void := srv_is_void(s, rtype)
+    mut rs := ""
+    if not is_void:
+        rs = srv_spell(s, rtype)
+        if str.Len(rs) == 0:
+            ret ""
+        end
+    end
+    mut params := ""
+    mut call := cname + "("
+    repeat fn.list.Len() in i:
+        if i >= sg.params.Len():
+            break
+        end
+        sp := srv_spell(s, sg.params.Get(i))
+        if str.Len(sp) == 0:
+            ret ""
+        end
+        pid := derive_ident(at.Get(a, fn.list.Get(i)).name)
+        if i > 0:
+            params += ", "
+            call += ", "
+        end
+        params += pid + ": " + sp
+        call += pid
+    end
+    call += ")"
+    mut out := "func " + wname + "(" + params + ")"
+    if not is_void:
+        out += ": " + rs
+    end
+    if fn.is_throws:
+        out += " throw"
+    end
+    out += ":\n"
+    pre := fn.is_throws ? "try " : ""
+    if is_void:
+        out += "    " + pre + call + "\n"
+        ret out + "end\n"
+    end
+    out += "    __v := " + pre + call + "\n"
+    wire := jd_quote(srv_wire_name(a, fid))
+    argx := srv_args_expr(s, a, fid, sg)
+    inner_ty := opt_inner(s, rtype)
+    if inner_ty != TYPE_NONE:
+        out += "    if __v.IsSome():\n"
+        out += "        " + g_srv_cli + ".NotePut(" + wire + ", " + argx + ", " + g_srv_json +
+            ".Marshal(__v.UnwrapOr(" + srv_zero(s, inner_ty, srv_spell(s, inner_ty)) + ")))\n"
+        out += "    else:\n"
+        out += "        " + g_srv_cli + ".NotePut(" + wire + ", " + argx + ", \"null\")\n"
+        out += "    end\n"
+    else:
+        out += "    " + g_srv_cli + ".NotePut(" + wire + ", " + argx + ", " + g_srv_json +
+            ".Marshal(__v))\n"
+    end
+    out += "    ret __v\n"
+    ret out + "end\n"
+end
+
+func srv_install_prerender(s &: Sema, a &: at.Ast, fid: int, idx: int):
+    fn := at.Get(a, fid)
+    sigid := srv_find_sig(s, fid, fn.name)
+    if sigid == 0 or fn.a == 0:
+        ret
+    end
+    sg := sig_at(s, sigid)
+    cname := "__salam_sv_" + idx
+    wname := "__salam_ssrv_" + idx
+    wtext := srv_prerender_wrapper_source(s, a, fid, sg, cname, wname)
+    if str.Len(wtext) == 0:
+        ret
+    end
+    rtype := srv_result_type(s, sg.ret_type)
+    mut head := "func " + cname + "("
+    repeat fn.list.Len() in i:
+        if i >= sg.params.Len():
+            break
+        end
+        if i > 0:
+            head += ", "
+        end
+        head += derive_ident(at.Get(a, fn.list.Get(i)).name) + ": " + srv_spell(
+            s, sg.params.Get(i)
+        )
+    end
+    head += ")"
+    if not srv_is_void(s, rtype):
+        head += ": " + srv_spell(s, rtype)
+    end
+    if fn.is_throws:
+        head += " throw"
+    end
+    cprog := derive_parse(s, a, head + ":\nend\n", "<server>")
+    if cprog == 0 or at.ChildCount(a, cprog) == 0:
+        ret
+    end
+    cnode := at.Child(a, cprog, 0)
+    mut cv := at.Get(a, cnode)
+    cv.a = at.Clone(a, fn.a)
+    at.Put(a, cnode, cv)
+    wprog := derive_parse(s, a, wtext, "<server>")
+    if wprog == 0:
+        ret
+    end
+    cid := derive_install_all(s, a, cprog, cname, 0)
+    wid := derive_install_all(s, a, wprog, wname, 0)
+    if cid == 0 or wid == 0:
+        ret
+    end
+    mut cd := at.Get(a, cid)
+    cd.origin_lang = fn.origin_lang
+    cd.src_file = fn.src_file
+    cd.begin_line = fn.begin_line
+    cd.begin_col = fn.begin_col
+    cd.end_line = fn.end_line
+    cd.end_col = fn.end_col
+    at.Put(a, cid, cd)
+    dce_mark_root(s.pkg, cname)
+    dce_mark_root(s.pkg, wname)
+    g_srv_pre_fid.Push(fid)
+    g_srv_pre_wrap.Push(wid)
+    if not g_srv_pre_take:
+        g_srv_pre_take = true
+        tprog := derive_parse(
+            s, a, "func __salam_calls_take(): str:\n    ret " + g_srv_cli + ".NoteTake()\nend\n", "<server>"
+        )
+        if tprog != 0:
+            tid := derive_install_all(s, a, tprog, "__salam_calls_take", 0)
+            dce_mark_root(s.pkg, "__salam_calls_take")
+            if tid != 0:
+                g_srv_stash.Push(tid)
+            end
+        end
+    end
+    g_srv_stash.Push(cid)
+    g_srv_stash.Push(wid)
+end
+
 func srv_install_native_stubs(s &: Sema, a &: at.Ast, funcs: Vector<int>):
     repeat funcs.Len() in i:
         fid := funcs.Get(i)
@@ -732,6 +887,9 @@ func srv_install_native_stubs(s &: Sema, a &: at.Ast, funcs: Vector<int>):
         bp := derive_parse(s, a, bodytext, "<server>")
         if bp == 0 or at.ChildCount(a, bp) == 0:
             continue
+        end
+        if g_srv_prerender:
+            srv_install_prerender(s, a, fid, seq)
         end
         mut fv := at.Get(a, fid)
         g_srv_orig_fid.Push(fid)
@@ -821,6 +979,48 @@ func srv_orig_body(fid: int, now: int): int:
         end
     end
     ret now
+end
+
+pub func SetServerPrerender(enable: bool):
+    g_srv_prerender = enable
+    g_srv_stash.Clear()
+    g_srv_pre_fid.Clear()
+    g_srv_pre_wrap.Clear()
+    g_srv_pre_take = false
+    g_srv_pre_attached = false
+end
+
+pub func ServerPrerenderAttach(a &: at.Ast, program: int): bool:
+    if g_srv_stash.Len() == 0 or g_srv_pre_attached:
+        ret false
+    end
+    g_srv_pre_attached = true
+    mut pw := at.Get(a, program)
+    mut merged := Vector {} as Vector<int>
+    repeat pw.list.Len() in i:
+        id := pw.list.Get(i)
+        mut swapped := false
+        repeat g_srv_pre_fid.Len() in k:
+            if g_srv_pre_fid.Get(k) == id:
+                swapped = true
+            end
+        end
+        if not swapped:
+            merged.Push(id)
+        end
+    end
+    repeat g_srv_stash.Len() in j:
+        merged.Push(g_srv_stash.Get(j))
+    end
+    repeat g_srv_pre_fid.Len() in m:
+        orig := at.Get(a, g_srv_pre_fid.Get(m))
+        mut wv := at.Get(a, g_srv_pre_wrap.Get(m))
+        wv.name = orig.name
+        at.Put(a, g_srv_pre_wrap.Get(m), wv)
+    end
+    pw.list = merged
+    at.Put(a, program, pw)
+    ret true
 end
 
 pub func SetServerMode(mode: int):

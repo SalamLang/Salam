@@ -22,10 +22,12 @@
  * Run it from the repository (any folder inside it works).
  */
 
+import encoding
 import encoding.json
 import encoding.value
 import filepath
 import fs
+import mem
 import os
 import os.process
 import os.temp
@@ -34,6 +36,14 @@ import str
 import time
 
 const QF_PARSE_COUNT := 6
+
+const QF_ALLOC := `import mem
+
+func main:
+    p := mem.Allocate(64)
+    println p == null
+end
+`
 
 const STYLE_SRC := `page:
     box:
@@ -162,6 +172,182 @@ const FA_EQ_SRC := `تابع ریشه:
     اگر ن == 1:
         چاپ ن
     پایان
+پایان
+`
+
+const RF_EN := `struct Box:
+    pub size: int = 0
+
+    pub mut func Grow(by0: int):
+        this.size += by0
+        println this.size
+    end
+end
+
+func half(x: int): int:
+    doubled := x * 2
+    ret doubled / 4
+end
+
+func main:
+    mut total := 0
+    v := Vector {} as Vector<int>
+    repeat 5 in i:
+        v.Push(i * i)
+    end
+    each n in v:
+        total += n
+    end
+    label := "total=" + total
+    println label, v.Len()
+    mut b := Box {}
+    b.Grow(total)
+    println half(b.size)
+end
+`
+
+const RF_FA := `// زبان: فارسی
+
+تابع ریشه:
+    ناپایا جمع کل := ۰
+    لیست := بردار {} برگردان بردار<صحیح>
+    لیست.افزودن(۴)
+    لیست.افزودن(۵)
+    هر عدد در لیست:
+        جمع کل += عدد
+    پایان
+    حاصل دوم := جمع کل * ۲
+    چاپ حاصل دوم، لیست.طول()
+پایان
+`
+
+const RF_VAR := `func bump(c &: int): int:
+    c++
+    ret c
+end
+
+func count(c: int): int:
+    ret c * 10
+end
+
+func main:
+    mut c := 0
+    mut n := 5
+    until n > 2:
+        n--
+    end
+    println bump(c) + count(c), n
+end
+`
+
+const RF_NO := `func pick(n: int): int:
+    mut total := 0
+    repeat n in i:
+        total += i
+        if total > 3:
+            break
+        end
+    end
+    if total > 1:
+        ret total
+    end
+    defer println "bye"
+    println "mid"
+    ret 0
+end
+
+func main:
+    println pick(5)
+end
+`
+
+const RN_EN := `const limit := 9
+
+struct Box<T>:
+    pub item: T
+end
+
+struct Point:
+    pub size: int = 1
+    pub name: str = "n"
+end
+
+enum Color:
+    Red,
+    Blue,
+end
+
+enum Shape:
+    Circle(r: int),
+    Empty,
+end
+
+interface Sized:
+    func area(): int
+end
+
+struct Square:
+    pub side: int = 2
+
+    pub func area(): int:
+        ret this.side * this.side
+    end
+end
+
+func show(s: dyn Sized):
+    println s.area()
+end
+
+func radius(s: Shape): int:
+    match s:
+        Circle(r):
+            ret r
+        end
+        else:
+            ret 0
+        end
+    end
+end
+
+func main:
+    total := 2
+    println "total=${{total}}", total
+    p := Point { size = 3 }
+    {size} := p
+    println size, "${{p.size}}"
+    {size = other, name} := p
+    println other, name
+    c := Color.Red
+    match c:
+        Red:
+            println "red"
+        end
+        else:
+        end
+    end
+    shape := Shape.Circle(4)
+    println radius(shape), radius(Shape.Empty)
+    match shape:
+        Shape.Circle(r):
+            println r
+        end
+        else:
+        end
+    end
+    b := Box<int> { item = 5 }
+    println b.item
+    show(Square {})
+    x := 1
+    println limit + x
+end
+`
+
+const RN_FA := `// زبان: فارسی
+
+تابع ریشه:
+    ناپایا جمع کل := ۱
+    جمع کل += ۲
+    چاپ جمع کل، "مقدار ${{جمع کل}}"
 پایان
 `
 
@@ -1050,6 +1236,15 @@ func quick_fixes(s: Server):
         fix_has(got, "Add 'import encoding.json'", "import math\nimport encoding.json\n"),
         seen
     )
+    leak := fixes_for(s, uri_of(base + "/alloc.salam"), QF_ALLOC)
+    check(
+        "fix: unfreed allocation",
+        fix_has(
+            leak, "Add 'defer mem.Free(p as void*)'",
+            "    p := mem.Allocate(64)\n    defer mem.Free(p as void*)\n"
+        ),
+        fix_titles(leak) + dump(leak.diags)
+    )
     repeat QF_PARSE_COUNT in i:
         row := qf_parse(i)
         g := fixes_for(s, uri_of(base + "/" + row.Get(0) + ".salam"), row.Get(1))
@@ -1334,7 +1529,9 @@ func interfaces(s: Server):
     check("iface: implementations of an interface", same_ints(lines, want), head(dump(impls), 300))
 
     impls = res(s.request("textDocument/implementation", at(uri, pos(text, "func Area", 6))))
+    lines.Free()
     lines = sorted_lines(impls, "range.start.line")
+    want.Free()
     want = Vector {} as Vector<int>
     want.Push(pos(text, "func Area", 0, 1).line)
     want.Push(pos(text, "func Area", 0, 2).line)
@@ -1344,6 +1541,8 @@ func interfaces(s: Server):
         same_ints(lines, want),
         head(dump(impls), 300)
     )
+    lines.Free()
+    want.Free()
 
     mut item := res(
         s.request("textDocument/prepareTypeHierarchy", at(uri, pos(text, "interface Shape", 11)))
@@ -1424,7 +1623,7 @@ func language_detection(s: Server):
     fd := jget(s.diagnostics(furi), "diagnostics")
     check(
         "lang: a Persian file that writes == still gets one error for it",
-        count_includes(fd, "برای برابری از «برابر»") == 1,
+        jlen(fd) == 1 and count_includes(fd, "باید «برابر» نوشته شود، نه «==»") == 1,
         dump(fd)
     )
     s.notify("textDocument/didClose", doc_id(furi))
@@ -1470,7 +1669,12 @@ func project(exe: str):
         head(dump(refs), 300)
     )
 
-    r := res(s.request("textDocument/rename", at_rename(uuri, twice, "Double")))
+    mut reply := s.request("textDocument/rename", at_rename(uuri, twice, "Double"))
+    until jhas(reply, "error") and dump(reply).Includes("indexed") and time.NowMillis() < deadline:
+        time.Sleep(300)
+        reply = s.request("textDocument/rename", at_rename(uuri, twice, "Double"))
+    end
+    r := res(reply)
     ch := jget(r, "changes")
     check(
         "proj: rename edits every file",
@@ -1612,6 +1816,227 @@ func project(exe: str):
     )
 
     _c := s.stop()
+    mem.Free(muri as void*)
+end
+
+func codes_of(diags: value.Value): str:
+    mut out := Vector {} as Vector<str>
+    repeat jlen(diags) in i:
+        out.Push(jstr(jget(jidx(diags, i), "code")))
+    end
+    ret joined(sorted_strs(out))
+end
+
+func component_case(exe: str, label: str, files: HashMap<str, str>, open_file: str, want: str):
+    dir := temp.Directory()
+    extract_files(dir, files)
+    mut s := start_std(exe)
+    _init := initialize(s, json.Str(uri_of(dir)), "{}", "")
+    path := dir + "/" + open_file
+    uri := uri_of(path)
+    did_open(s, uri, fs.ReadText(path))
+    d := jget(s.diagnostics(uri), "diagnostics")
+    check(label, codes_of(d) == want, head(dump(d), 600))
+    s.notify("textDocument/didClose", doc_id(uri))
+    _code := s.stop()
+    _rm := os.RemoveAll(dir)
+end
+
+func shared_state_diagnostics(exe: str):
+    mut en := HashMap {} as HashMap<str, str>
+    en.Put(
+        "main.salam",
+        "import str\nimport encoding.markdown\n\nmut items := 0\n\nstruct Entry:\n    pub desc: str = \"\"\nend\n\n" +
+            "func money(n: int): str:\n    ret str.FromInt(n)\nend\n\npage:\n    mut opened := 0\n    button:\n" +
+            "        content = \"more\"\n        click = ():\n            opened++\n            items++\n" +
+            "        end\n    end\n    Listing:\n        x = 1\n    end\nend\n"
+    )
+    en.Put("pages/index.salam", "pub component Home:\n    paragraph: content = \"a\" end\nend\n")
+    en.Put(
+        "stores/cart.salam",
+        "import str\n\nmut size := 0\n\nfunc pad(n: int): str:\n    ret str.FromInt(n)\nend\n\n" +
+            "pub func label(): str:\n    ret pad(size)\nend\n\npub func take():\n    items++\nend\n"
+    )
+    en.Put(
+        "components/listing.salam",
+        "pub component Listing(x: int):\n    paragraph:\n" +
+            "        content = money(items + x)\n    end\n    paragraph:\n" +
+            "        content = money(size + opened)\n    end\n    paragraph:\n" +
+            "        content = label()\n    end\nend\n"
+    )
+    en.Put(
+        "components/broken.salam",
+        "pub component Broken(x: int):\n    paragraph:\n        content = money(nothing + x)\n    end\nend\n"
+    )
+    component_case(
+        exe, "component file: main and store declarations are known", en, "components/listing.salam", "[]"
+    )
+    component_case(
+        exe, "component file: a name nobody declares is unknown", en, "components/broken.salam", "[E001]"
+    )
+    component_case(exe, "store file: main state is known", en, "stores/cart.salam", "[]")
+    en.Put(
+        "components/entry.salam",
+        "pub component Line(e: Entry, s: markdown.Span):\n    paragraph:\n" +
+            "        content = e.desc + str.FromInt(items)\n    end\n    paragraph: content = s.text end\n" +
+            "    paragraph: content = items end\nend\n"
+    )
+    component_case(
+        exe, "component file: main types and imports are known", en, "components/entry.salam", "[]"
+    )
+
+    mut fa := HashMap {} as HashMap<str, str>
+    fa.Put(
+        "main.salam",
+        "// زبان: فارسی\nناپایا اقلام := 0\n\nتابع جمع جزء(عدد: صحیح): صحیح:\n    برگشت عدد * 2\nپایان\n\n" +
+            "صفحه:\n    خروجی: پایان\nپایان\n"
+    )
+    fa.Put("pages/index.salam", "// زبان: فارسی\nهمگانی بخش خانه:\n    پاراگراف: محتوا = \"a\" پایان\nپایان\n")
+    fa.Put(
+        "stores/cart.salam",
+        "// زبان: فارسی\nهمگانی تابع افزودن():\n    اقلام = جمع جزء(اقلام)\nپایان\n"
+    )
+    component_case(exe, "fa store file: main declarations are known", fa, "stores/cart.salam", "[]")
+end
+
+func component_diagnostics(exe: str):
+    shared_state_diagnostics(exe)
+    mut en := HashMap {} as HashMap<str, str>
+    en.Put("main.salam", "page:\n    Outlet: end\nend\n")
+    en.Put("pages/index.salam", "pub component Home:\n    Field: label = \"a\" end\nend\n")
+    en.Put(
+        "components/caption.salam",
+        "pub component Caption(text: str):\n    paragraph:\n        content = text\n    end\nend\n"
+    )
+    en.Put(
+        "components/field.salam",
+        "pub component Field(label: str):\n    size := 2\n    box:\n        heading:\n" +
+            "            size = size\n            content = label\n        end\n        paragraph:\n" +
+            "            colr = \"red\"\n            content = \"x\"\n        end\n" +
+            "        Caption: text = label end\n        paragraf: end\n    end\nend\n"
+    )
+    component_case(
+        exe,
+        "component file: unknown attribute and element",
+        en,
+        "components/field.salam",
+        "[E111, E112]"
+    )
+    component_case(
+        exe, "component file: a clean one stays clean", en, "components/caption.salam", "[]"
+    )
+    en.Put(
+        "components/form.salam",
+        "pub component Form:\n    query := \"\"\n    rows := Vector {} as Vector<str>\n    box:\n" +
+            "        data kind = \"f\"\n        aria label = \"f\"\n        hover:\n            opacity = 1\n" +
+            "        end\n        input:\n            bind = query\n        end\n" +
+            "        each at, row in rows:\n            paragraph:\n                key = at\n" +
+            "                content = row\n                click = (): query = row end\n            end\n" +
+            "        end\n        if query != \"\":\n            paragraph: content = query end\n" +
+            "        end\n        link:\n            to = \"/\"\n            content = \"a\"\n        end\n" +
+            "        Caption: text = query end\n    end\nend\n"
+    )
+    component_case(
+        exe,
+        "component file: state, bind, key and states are not unknown",
+        en,
+        "components/form.salam",
+        "[]"
+    )
+
+    mut one := HashMap {} as HashMap<str, str>
+    one.Put(
+        "page.salam",
+        "component Card:\n    paragraph:\n        colr = \"red\"\n    end\nend\n\npage:\n    Card: end\nend\n"
+    )
+    component_case(exe, "single file: a component body is checked", one, "page.salam", "[E112]")
+
+    mut fa := HashMap {} as HashMap<str, str>
+    fa.Put(
+        "main.salam",
+        "// زبان: فارسی\nصفحه:\n    خروجی: پایان\nپایان\n\n" +
+            "همگانی بخش گزینه(پرسشک: صحیح):\n    پاراگراف: محتوا = \"\" + پرسشک پایان\nپایان\n"
+    )
+    fa.Put("pages/index.salam", "// زبان: فارسی\nهمگانی بخش خانه:\n    کارت: پایان\nپایان\n")
+    fa.Put(
+        "components/card.salam",
+        "// زبان: فارسی\nهمگانی بخش کارت:\n    پاراگرافک: پایان\n    پاراگراف:\n" +
+            "        رنک = \"red\"\n        محتوا = \"x\"\n    پایان\nپایان\n"
+    )
+    fa.Put(
+        "components/field_error.salam",
+        "// زبان: فارسی\nهمگانی بخش خطای فیلد(پیام: رشته):\n    پاراگراف: محتوا = پیام پایان\nپایان\n"
+    )
+    uses := "    خطای‌فیلد:\n        پیام = \"a\"\n    پایان\n    گزینه:\n        پرسشک = 1\n    پایان\n" +
+        "    پیوند:\n        مقصد = \"/\"\n        محتوا = \"b\"\n    پایان\n"
+    fa.Put("pages/list.salam", "// زبان: فارسی\nهمگانی بخش فهرست:\n" + uses + "پایان\n")
+    fa.Put("pages/item/item.salam", "// زبان: فارسی\nهمگانی بخش مورد:\n" + uses + "پایان\n")
+    component_case(
+        exe,
+        "fa component file: unknown attribute and element",
+        fa,
+        "components/card.salam",
+        "[E111, E112]"
+    )
+    component_case(
+        exe,
+        "fa page file: project components and link targets are known",
+        fa,
+        "pages/list.salam",
+        "[]"
+    )
+    component_case(
+        exe,
+        "fa page folder file: project components and link targets are known",
+        fa,
+        "pages/item/item.salam",
+        "[]"
+    )
+end
+
+func server_rss_kb(pid: int): int:
+    each line in str.Split(fs.ReadText("/proc/" + pid + "/status"), "\n"):
+        if line.StartsWith("VmRSS:"):
+            ret str.ToInt(line.Substr(6, line.Len() - 9).Trim())
+        end
+    end
+    ret 0
+end
+
+func memory_stays_flat(exe: str):
+    if not SALAM_OS_LINUX:
+        ret
+    end
+    mut s := start_std(exe)
+    _init := initialize(s, json.Str(uri_of(g_root)), "{}", "")
+    uri := uri_of(g_root + "/tests/lsp/qf/memory.salam")
+    mut b := str.NewBuilder()
+    repeat 40 in i:
+        str.BufAppend(
+            b, "func f" + i + "(n: int): int:\n    m := n + " + i + "\n    ret m\nend\n\n"
+        )
+    end
+    str.BufAppend(b, "func main:\n    println f0(1)\nend\n")
+    text := str.BufStr(b)
+    str.BufFree(b)
+    did_open(s, uri, text)
+    _first := s.diagnostics(uri)
+    mut before := 0
+    repeat 45 in i:
+        did_change(s, uri, i + 2, text + "\n")
+        _d := s.diagnostics(uri)
+        _t := s.request("textDocument/semanticTokens/full", doc_id(uri))
+        if i == 9:
+            before = server_rss_kb(s.ch.pid)
+        end
+    end
+    after := server_rss_kb(s.ch.pid)
+    check(
+        "memory: 35 edits do not pile up in the server",
+        before > 0 and after - before < 20000,
+        "VmRSS grew from " + before + " kB to " + after + " kB"
+    )
+    _code := s.stop()
 end
 
 func pull_and_colors(exe: str):
@@ -1731,6 +2156,368 @@ func check_cli(exe: str):
         got + head(p3.stdout, 200) + head(p3.stderr, 300)
     )
     _r := temp.RemoveDir(dir)
+end
+
+func extract_files(dir: str, files: HashMap<str, str>):
+    each name, text in files:
+        path := dir + "/" + name
+        _d := os.MkdirAll(filepath.Dir(path))
+        _w := fs.WriteText(path, text)
+    end
+end
+
+func extract_actions(s: Server, uri: str, a: Pos, b: Pos): value.Value:
+    ret res(
+        s.request(
+            "textDocument/codeAction",
+            `{"textDocument":{"uri":` + json.Str(uri) + `},"range":{"start":` + pj(a) + `,"end":` +
+                pj(b) + `},"context":{"diagnostics":[],"only":["refactor.extract"]}}`
+        )
+    )
+end
+
+func url_decoded(s: str): str:
+    try:
+        ret encoding.URLDecode(s)
+    catch e:
+        ret e.ToStr()
+    end
+end
+
+func builds(exe: str, dir: str, label: str):
+    mut argv := Vector {} as Vector<str>
+    each arg in ["build", dir + "/main.salam", "--platform=web", "--inline", "--log-level=error",
+        "--output=" + dir + "/out.html"]:
+        argv.Push(arg)
+    end
+    built := run_salam(exe, argv)
+    check(label, built.status.ReturnCode() == 0, head(built.stderr, 900))
+end
+
+func extract_case(exe: str, label: str, files: HashMap<str, str>, head_at: str, tail_at: str, want_file: str,
+    want_head: str, want_use: str):
+    dir := temp.Directory()
+    extract_files(dir, files)
+    mut s := start_std(exe)
+    _init := initialize(
+        s, json.Str(uri_of(dir)), `{"workspace":{"workspaceEdit":{"resourceOperations":["create"]}}}`,
+        ""
+    )
+    page := dir + "/pages/index.salam"
+    uri := uri_of(page)
+    text := fs.ReadText(page)
+    did_open(s, uri, text)
+    _wait := s.diagnostics(uri)
+    acts := extract_actions(s, uri, pos(text, head_at), pos(text, tail_at))
+    if want_file == "":
+        check(label + ": not offered", jlen(acts) == 0, dump(acts))
+    else:
+        check(label + ": offered", jlen(acts) == 1, dump(acts))
+        builds(exe, dir, label + ": the project builds before")
+        changes := jpath(jidx(acts, 0), "edit.documentChanges")
+        made := jstr(jget(jidx(changes, 0), "uri"))
+        check(label + ": new file name", url_decoded(made).EndsWith("/" + want_file), made)
+        body := apply_edits("", jget(jidx(changes, 1), "edits"))
+        check(label + ": new file text", body.Includes(want_head), body)
+        after := apply_edits(text, jget(jidx(changes, 2), "edits"))
+        check(label + ": use site", after.Includes(want_use), after)
+        _d := os.MkdirAll(dir + "/components")
+        _w1 := fs.WriteText(dir + "/" + want_file, body)
+        _w2 := fs.WriteText(page, after)
+        builds(exe, dir, label + ": the project still builds")
+    end
+    s.notify("textDocument/didClose", doc_id(uri))
+    _code := s.stop()
+    _rm := os.RemoveAll(dir)
+end
+
+func extract_component_tests(exe: str):
+    mut en := HashMap {} as HashMap<str, str>
+    en.Put("main.salam", "page:\n    title = \"T\"\n    Outlet: end\nend\n")
+    en.Put(
+        "pages/index.salam",
+        "pub component Home(city: str = \"Shiraz\"):\n    count := 0\n    box:\n        heading:\n" +
+            "            size = 2\n            content = city\n        end\n        paragraph:\n" +
+            "            content = \"count \" + count\n        end\n        button:\n" +
+            "            click = (): count++ end\n            content = \"add\"\n        end\n" +
+            "    end\nend\n"
+    )
+    extract_case(
+        exe, "extract", en, "heading:", "button:", "components/home_heading.salam",
+        "pub component HomeHeading(city: str, count: int):\n    heading:\n        size = 2\n",
+        "        HomeHeading:\n            city = city\n            count = count\n        end\n"
+    )
+    extract_case(exe, "extract changing state", en, "button:", "    end\nend", "", "", "")
+    en.Put("pages/index.salam", str.Replace(en.Get("pages/index.salam"), "count++", "println count"))
+    extract_case(
+        exe, "extract reading state", en, "button:", "    end\nend", "components/home_button.salam",
+        "pub component HomeButton(count: int):\n    button:\n",
+        "        HomeButton:\n            count = count\n        end\n"
+    )
+
+    en.Put("pages/index.salam", "pub component Home:\n    box:\n        content: end\n    end\nend\n")
+    extract_case(exe, "extract a slot", en, "content: end", "    end\nend", "", "", "")
+
+    mut fa := HashMap {} as HashMap<str, str>
+    fa.Put(
+        "main.salam",
+        "// زبان: فارسی\n\nصفحه:\n    عنوان = \"آزمون\"\n    نمای مسیر: پایان\nپایان\n"
+    )
+    fa.Put(
+        "pages/index.salam",
+        "// زبان: فارسی\n\nهمگانی بخش خانه(شهر: رشته = \"شیراز\"):\n    جعبه:\n        سرتیتر:\n" +
+            "            اندازه = 2\n            محتوا = شهر\n        پایان\n    پایان\nپایان\n"
+    )
+    extract_case(
+        exe, "extract persian", fa, "سرتیتر:", "    پایان\nپایان", "components/خانه_سرتیتر.salam",
+        "// زبان: فارسی\n\nهمگانی بخش خانه سرتیتر(شهر: رشته):\n    سرتیتر:\n",
+        "        خانه سرتیتر:\n            شهر = شهر\n        پایان\n"
+    )
+end
+
+func pos_at(text: str, offset: int): Pos:
+    b := text as u8*
+    mut line := 0
+    mut start := 0
+    repeat offset in i:
+        if (b[i] as int) == 10:
+            line++
+            start = i + 1
+        end
+    end
+    ret Pos { line = line, ch = utf16_len(text.Substr(start, offset - start)) }
+end
+
+func refactor_request(uri: str, text: str, head_at: str, tail_at: str, context: str): str:
+    from := str.IndexFrom(text, head_at, 0)
+    stop := str.IndexFrom(text, tail_at, from)
+    if from < 0 or stop < 0:
+        fatal("refactor: the selection is not in the text: " + head_at)
+    end
+    ret `{"textDocument":{"uri":` + json.Str(uri) + `},"range":{"start":` + pj(pos_at(text, from)) +
+        `,"end":` + pj(pos_at(text, stop + tail_at.Len())) + `},"context":` + context + `}`
+end
+
+func refactor_action(acts: value.Value, kind: str): value.Value:
+    repeat jlen(acts) in i:
+        if jstr(jget(jidx(acts, i), "kind")) == kind:
+            ret jidx(acts, i)
+        end
+    end
+    ret value.ValueNull()
+end
+
+func ran(exe: str, path: str): str:
+    mut argv := Vector {} as Vector<str>
+    argv.Push("run")
+    argv.Push(path)
+    r := run_salam(exe, argv)
+    ret r.stdout + " => " + r.status.ReturnCode()
+end
+
+func checked(exe: str, path: str): str:
+    mut argv := Vector {} as Vector<str>
+    argv.Push("check")
+    argv.Push(path)
+    r := run_salam(exe, argv)
+    ret r.stdout + r.stderr
+end
+
+func same_program(exe: str, label: str, dir: str, text: str, after: str):
+    before_path := dir + "/before.salam"
+    after_path := dir + "/after.salam"
+    _a := fs.WriteText(before_path, text)
+    _b := fs.WriteText(after_path, after)
+    report := checked(exe, after_path)
+    check(
+        label + ": the result has no diagnostics",
+        (report.Includes("no errors") or report.Includes("بدون خطا")) and
+            not report.Includes("warning") and not report.Includes("هشدار"),
+        head(report, 900) + after
+    )
+    was := ran(exe, before_path)
+    now := ran(exe, after_path)
+    check(label + ": same output", was == now, was + " / " + now)
+end
+
+func refactor_case(s: Server, exe: str, dir: str, label: str, kind: str, text: str, head_at: str,
+    tail_at: str, want: str):
+    path := dir + "/" + label + ".salam"
+    _w := fs.WriteText(path, text)
+    uri := uri_of(path)
+    did_open(s, uri, text)
+    _d := s.diagnostics(uri)
+    acts := res(
+        s.request(
+            "textDocument/codeAction",
+            refactor_request(
+                uri, text, head_at, tail_at, `{"diagnostics":[],"only":["refactor"]}`
+            )
+        )
+    )
+    act := refactor_action(acts, kind)
+    after := apply_edits(text, jget(jpath(act, "edit.changes"), uri))
+    check(label + ": offered", jhas(act, "edit") and after.Includes(want), dump(acts) + after)
+    if jhas(act, "edit"):
+        same_program(exe, label, dir, text, after)
+    end
+    s.notify("textDocument/didClose", doc_id(uri))
+end
+
+func refused_case(s: Server, dir: str, label: str, kind: str, text: str, head_at: str, tail_at: str,
+    reason: str):
+    path := dir + "/" + label + ".salam"
+    _w := fs.WriteText(path, text)
+    uri := uri_of(path)
+    did_open(s, uri, text)
+    _d := s.diagnostics(uri)
+    acts := res(
+        s.request(
+            "textDocument/codeAction",
+            refactor_request(
+                uri, text, head_at, tail_at, `{"diagnostics":[],"only":["refactor"]}`
+            )
+        )
+    )
+    act := refactor_action(acts, kind)
+    why := jstr(jpath(act, "disabled.reason"))
+    check(label + ": refused", not jhas(act, "edit") and why.Includes(reason), dump(acts))
+    s.notify("textDocument/didClose", doc_id(uri))
+end
+
+func refactors(exe: str):
+    dir := temp.Directory()
+    mut s := start_std(exe)
+    _init := initialize(
+        s, "null", `{"textDocument":{"codeAction":{"disabledSupport":true}}}`, ""
+    )
+    function := "refactor.extract.function"
+    refactor_case(
+        s, exe, dir, "extract_output", function, RF_EN, "mut total := 0", "total += n\n    end",
+        "func extracted(): (int, Vector<int>):"
+    )
+    refactor_case(
+        s, exe, dir, "extract_by_ref", function, RF_EN, "repeat 5 in i:", "total += n\n    end",
+        "func extracted(v &: Vector<int>, total &: int):"
+    )
+    refactor_case(
+        s, exe, dir, "extract_reading", function, RF_EN, "label :=", "println label, v.Len()",
+        "func extracted(total: int, v: Vector<int>):"
+    )
+    refactor_case(
+        s, exe, dir, "extract_method", function, RF_EN, "this.size += by0", "println this.size",
+        "    mut func extracted(by0: int):"
+    )
+    refactor_case(
+        s, exe, dir, "extract_tail", function, RF_EN, "doubled := x * 2", "ret doubled / 4",
+        "ret extracted(x)"
+    )
+    refactor_case(
+        s, exe, dir, "extract_persian", function, RF_FA, "هر عدد در لیست:",
+        "حاصل دوم := جمع کل * ۲", "تابع محاسبه(لیست: بردار<صحیح>، جمع کل &: صحیح): صحیح:"
+    )
+    refused_case(
+        s, dir, "refuse_break", function, RF_NO, "total += i", "break\n        end", "'break'"
+    )
+    refused_case(
+        s, dir, "refuse_ret", function, RF_NO, "if total > 1:", "ret total\n    end", "'ret'"
+    )
+    refused_case(
+        s, dir, "refuse_defer", function, RF_NO, "defer println", "println \"mid\"", "'defer'"
+    )
+    variable := "refactor.extract.variable"
+    refactor_case(
+        s, exe, dir, "variable", variable, RF_EN, "i * i", "i * i", "value := i * i"
+    )
+    refactor_case(
+        s, exe, dir, "variable_persian", variable, RF_FA, "جمع کل * ۲", "جمع کل * ۲",
+        "مقدار := جمع کل * ۲"
+    )
+    refused_case(
+        s, dir, "refuse_loop_condition", variable, RF_VAR, "n > 2", "n > 2", "evaluated"
+    )
+    refused_case(
+        s, dir, "refuse_order", variable, RF_VAR, "count(c)", "count(c)", "order"
+    )
+    _c := s.stop()
+    mut lazy := start_std(exe)
+    _init2 := initialize(
+        lazy, "null", `{"textDocument":{"codeAction":{"resolveSupport":{"properties":["edit"]}}}}`, ""
+    )
+    path := dir + "/lazy.salam"
+    _w := fs.WriteText(path, RF_EN)
+    uri := uri_of(path)
+    did_open(lazy, uri, RF_EN)
+    _d := lazy.diagnostics(uri)
+    acts := res(
+        lazy.request(
+            "textDocument/codeAction",
+            refactor_request(
+                uri, RF_EN, "label :=", "println label, v.Len()",
+                `{"diagnostics":[],"triggerKind":2}`
+            )
+        )
+    )
+    act := refactor_action(acts, function)
+    check(
+        "refactor: the list costs no analysis", jhas(act, "data") and not jhas(act, "edit"),
+        dump(acts)
+    )
+    made := res(lazy.request("codeAction/resolve", json.EncodeDefault(act)))
+    after := apply_edits(RF_EN, jget(jpath(made, "edit.changes"), uri))
+    check("refactor: resolve fills the edit", after.Includes("extracted(total, v)"), dump(made))
+    _c2 := lazy.stop()
+    _rm := os.RemoveAll(dir)
+end
+
+func rename_case(s: Server, exe: str, dir: str, label: str, text: str, needle: str, shift: int,
+    new_name: str, refusal: str):
+    path := dir + "/" + label + ".salam"
+    _w := fs.WriteText(path, text)
+    uri := uri_of(path)
+    did_open(s, uri, text)
+    _d := s.diagnostics(uri)
+    reply := s.request("textDocument/rename", at_rename(uri, pos(text, needle, shift), new_name))
+    if refusal.Len() > 0:
+        check(
+            label + ": refused",
+            jhas(reply, "error") and dump(reply).Includes(refusal),
+            dump(reply)
+        )
+    else:
+        after := apply_edits(text, jget(jget(res(reply), "changes"), uri))
+        check(label + ": renamed", after.Includes(new_name), dump(reply))
+        same_program(exe, label, dir, text, after)
+    end
+    s.notify("textDocument/didClose", doc_id(uri))
+end
+
+func rename_tests(exe: str):
+    dir := temp.Directory()
+    mut s := start_std(exe)
+    _init := initialize(s, "null", "{}", "")
+    rename_case(s, exe, dir, "rename_interpolated", RN_EN, "total := 2", 0, "sum", "")
+    rename_case(s, exe, dir, "rename_field", RN_EN, "size: int", 0, "width", "")
+    rename_case(s, exe, dir, "rename_shorthand", RN_EN, "{size}", 1, "wide", "")
+    rename_case(s, exe, dir, "rename_enum_member", RN_EN, "Red,", 0, "Crimson", "")
+    rename_case(s, exe, dir, "rename_enum_data", RN_EN, "Shape:", 0, "Figure", "")
+    rename_case(s, exe, dir, "rename_enum_case", RN_EN, "Circle(r: int)", 0, "Ring", "")
+    rename_case(s, exe, dir, "rename_generic", RN_EN, "Box<T>", 0, "Crate", "")
+    rename_case(s, exe, dir, "rename_persian", RN_FA, "جمع کل", 0, "حاصل نهایی", "")
+    rename_case(s, exe, dir, "rename_capture", RN_EN, "x := 1", 0, "limit", "something else")
+    rename_case(s, exe, dir, "rename_redefines", RN_EN, "total := 2", 0, "shape", "shape")
+    rename_case(s, exe, dir, "rename_interface_method", RN_EN, "area(): int", 0, "size", "Sized")
+    path := dir + "/placeholder.salam"
+    _w := fs.WriteText(path, RN_EN)
+    uri := uri_of(path)
+    did_open(s, uri, RN_EN)
+    _d := s.diagnostics(uri)
+    prep := res(s.request("textDocument/prepareRename", at(uri, pos(RN_EN, "Box<T>", 0))))
+    check("rename: the placeholder is the written name", jstr(jget(prep, "placeholder")) == "Box",
+        dump(prep)
+    )
+    _c := s.stop()
+    _rm := os.RemoveAll(dir)
 end
 
 func find_root(): str:
@@ -1968,7 +2755,12 @@ func main:
 
     switch_lint(exe)
     project(exe)
+    component_diagnostics(exe)
+    memory_stays_flat(exe)
     pull_and_colors(exe)
+    extract_component_tests(exe)
+    rename_tests(exe)
+    refactors(exe)
     check_cli(exe)
     default_std(exe)
 

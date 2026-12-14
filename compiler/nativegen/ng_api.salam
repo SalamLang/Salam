@@ -62,6 +62,7 @@ pub func CompileFunction(g &: Ng):
             simplify_phis(g)
             optimize(g)
         end
+        sp_nocapture(g, g.f_sym, g.f_args)
         cache_function(g)
         if not g.off_selfinl and not g.off_inline and ic_lookup(g, g.f_sym) >= 0 and calls_self(g):
             g.allow_self = true
@@ -86,6 +87,9 @@ pub func CompileFunction(g &: Ng):
         end
         if g.opt and not g.off_ndiv:
             _nd := narrow_div64(g)
+        end
+        if g.opt and g.arch == NG_ARCH_X86 and not g.soft_float and not g.off_i64mv:
+            move_i64_as_f64(g)
         end
         legalize64(g)
         if not g.ok:
@@ -126,10 +130,26 @@ pub func CompileFunction(g &: Ng):
     if g.opt and not g.off_tord:
         _to := tied_order(g)
     end
+    if g.opt:
+        _ft := fmul_two(g)
+        _ma := madd_adjoin(g)
+        _ls := defer_latch_defs(g)
+    end
+    if g.wsz == 4 and g.opt and g.arch == NG_ARCH_X86 and not g.off_adc64 and not g.off_x86adc:
+        adc_low_order(g)
+    end
+    if g.arch == NG_ARCH_ARM and g.opt and not g.off_akh:
+        if arm_const_hoist(g) and g.verify:
+            verify_ssa(g)
+        end
+    end
     fast_exit_plan(g)
     isel_function(g)
     if not g.ok:
         ret
+    end
+    if g.arch == NG_ARCH_A64 and (a64_on(g, A64_OFF_KH) or a64_on(g, A64_OFF_KF)):
+        a64_const_hoist(g)
     end
     regalloc(g)
     if not g.ok:
@@ -157,6 +177,9 @@ pub func WriteObject(g &: Ng, path: str): bool:
     if g.opt and not g.dce_done:
         gdce(g)
         g.dce_done = true
+    end
+    if pruned_still_called(g):
+        ret false
     end
     if g.dbg_on and g.s_dinfo.Len() == 0:
         dbg_emit(g)

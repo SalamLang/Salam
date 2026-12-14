@@ -181,12 +181,15 @@ func lv_concat_chain(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int): str:
     end
     u := v.usize
     mut refs := Vector {} as Vector<str>
+    mut texts := Vector {} as Vector<str>
     mut lens := Vector {} as Vector<str>
     repeat parts.Len() in j:
         pr := str_operand(v, s, a, parts.Get(j))
         refs.Push(pr)
+        text := lv_text(v, pr)
+        texts.Push(text)
         ln := new_tmp(v)
-        irb.Call(v.ib, ln, u, "@strlen", irb.Args1("ptr", pr))
+        irb.Call(v.ib, ln, u, "@strlen", irb.Args1("ptr", text))
         lens.Push(ln)
     end
     mut sum := lens.Get(0)
@@ -208,7 +211,7 @@ func lv_concat_chain(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int): str:
         irb.Gep(v.ib, dst, "i8", buf, u + " " + off)
         cp := new_tmp(v)
         irb.Call(
-            v.ib, cp, "ptr", "@memcpy", irb.Args3("ptr", dst, "ptr", refs.Get(q), u, lens.Get(q))
+            v.ib, cp, "ptr", "@memcpy", irb.Args3("ptr", dst, "ptr", texts.Get(q), u, lens.Get(q))
         )
         no := new_tmp(v)
         irb.Bin(v.ib, no, "add", u, off, lens.Get(q))
@@ -352,7 +355,9 @@ func binary_string(
         r4 := lv_expr(v, s, a, node.b)
         c := new_tmp(v)
         r5 := new_tmp(v)
-        irb.Call(v.ib, c, "i32", "@strcmp", irb.Args2("ptr", l2.ref, "ptr", r4.ref))
+        ltext := lv_text(v, l2.ref)
+        rtext := lv_text(v, r4.ref)
+        irb.Call(v.ib, c, "i32", "@strcmp", irb.Args2("ptr", ltext, "ptr", rtext))
         irb.Icmp(v.ib, r5, cmp_pred(op, false, true), "i32", c, "0")
         out2 = make_llv(r5, "bool")
         ret true
@@ -427,15 +432,21 @@ func op_struct(v &: Lv, s &: sm.Sema, a &: at.Ast, ts: str, sname2 &: str): int:
     ret ss
 end
 
-func pick_arity(s &: sm.Sema, symid: int, want: int): int:
+func pick_arity(s &: sm.Sema, symid: int, want: int, decl: int): int:
     sy := sm.SymAt(s, symid)
+    mut fallback := 0
     repeat sy.overloads.Len() in i:
         sigid := sy.overloads.Get(i)
         if sm.SigAt(s, sigid).params.Len() == want:
-            ret sigid
+            if decl != 0 and sm.SigAt(s, sigid).decl == decl:
+                ret sigid
+            end
+            if fallback == 0:
+                fallback = sigid
+            end
         end
     end
-    ret 0
+    ret fallback
 end
 
 func op_call(
@@ -447,28 +458,41 @@ func op_call(
     ss: int,
     mname: str,
     rhs: int,
+    decl: int,
     out2 &: Llv
 ): bool:
     ms := sm.LookupLocal(s, sm.SymAt(s, ss).members, mname)
     if ms == 0 or sm.SymAt(s, ms).kind != sm.SYM_METHOD:
         ret false
     end
-    sig := pick_arity(s, ms, rhs != 0 ? 1 : 0)
+    sig := pick_arity(s, ms, rhs != 0 ? 1 : 0, decl)
     if sig == 0:
         ret false
     end
-    mut osc := scope_of(s, ss)
+    mut osc := scope_of(v, s, ss)
     if osc == 0:
         osc = v.pkg_scope
     end
     ensure_fn(v, s, a, sm.SigAt(s, sig).decl, ss, osc)
     recvn := at.Get(a, recv)
+    mark := v.ovr_node.Len()
+    moving := rhs != 0 and not is_ptr_ts(recvn.type_str) and lv_moves(v, s, a, recv) and (
+        lv_may_change(v, s, a, recv, 0) or lv_may_change(v, s, a, rhs, 0)
+    )
+    mut rv := make_llv("", "")
+    if moving:
+        lv_hold_place(v, s, a, recv)
+        rv = lv_expr(v, s, a, rhs)
+    end
     recvref := is_ptr_ts(recvn.type_str) ? lv_expr(v, s, a, recv).ref : lv_addr_of(v, s, a, recv).ptr
+    lv_release(v, mark)
     mut argsb := irb.Args1("ptr", recvref)
     if rhs != 0:
         sg := sm.SigAt(s, sig)
         mut pts := sg.params.Len() > 0 ? sm.ToString(s, sg.params.Get(0)) : ""
-        rv := lv_expr(v, s, a, rhs)
+        if not moving:
+            rv = lv_expr(v, s, a, rhs)
+        end
         if str.Len(pts) == 0:
             pts = rv.ts
         end
@@ -485,6 +509,31 @@ func op_call(
     irb.Call(v.ib, r, ty_of(v, s, a, rts), gsym(fname), argsb)
     out2 = make_llv(r, rts)
     ret true
+end
+
+func lv_op_index(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int, out2 &: Llv): bool:
+    node := at.Get(a, n)
+    if node.a == 0:
+        ret false
+    end
+    cts := at.Get(a, node.a).type_str
+    if str.Len(cts) == 0 or is_ptr_ts(cts):
+        ret false
+    end
+    mut sname2 := ""
+    ss := op_struct(v, s, a, cts, sname2)
+    if ss == 0:
+        ret false
+    end
+    if v.safe:
+        ixloc := vec_index_loc(v, a, n, cts)
+        if str.Len(ixloc) > 0:
+            irb.Call(v.ib, "", "void", "@salam_set_here", irb.Args1("ptr", ixloc))
+        end
+    end
+    ret op_call(
+        v, s, a, node.a, sname2, ss, "operator_index", node.b, node.ovl_decl, out2
+    )
 end
 
 func lv_index_set(v &: Lv, s &: sm.Sema, a &: at.Ast, idx: int, value: int): bool:
@@ -504,22 +553,37 @@ func lv_index_set(v &: Lv, s &: sm.Sema, a &: at.Ast, idx: int, value: int): boo
     if ms == 0 or sm.SymAt(s, ms).kind != sm.SYM_METHOD:
         ret false
     end
-    sig := pick_arity(s, ms, 2)
+    sig := pick_arity(s, ms, 2, idxn.ovl_set_decl)
     if sig == 0:
         ret false
     end
-    mut osc := scope_of(s, ss)
+    mut osc := scope_of(v, s, ss)
     if osc == 0:
         osc = v.pkg_scope
     end
     ensure_fn(v, s, a, sm.SigAt(s, sig).decl, ss, osc)
     an := at.Get(a, idxn.a)
-    recv := is_ptr_ts(an.type_str) ? lv_expr(v, s, a, idxn.a).ref : lv_addr_of(v, s, a, idxn.a).ptr
+    mark := v.ovr_node.Len()
+    moving := lv_moves(v, s, a, idxn.a) and (
+        lv_may_change(v, s, a, idx, 0) or lv_may_change(v, s, a, value, 0)
+    )
+    mut recv := ""
+    if moving:
+        lv_hold_place(v, s, a, idxn.a)
+    else:
+        recv = is_ptr_ts(an.type_str) ? lv_expr(
+            v, s, a, idxn.a
+        ).ref : lv_addr_of(v, s, a, idxn.a).ptr
+    end
     sg := sm.SigAt(s, sig)
     p0 := sm.ToString(s, sg.params.Get(0))
     p1 := sm.ToString(s, sg.params.Get(1))
     iv := conv(v, s, a, lv_expr(v, s, a, idxn.b), p0)
     vv := conv(v, s, a, lv_expr(v, s, a, value), p1)
+    if moving:
+        recv = lv_addr_of(v, s, a, idxn.a).ptr
+    end
+    lv_release(v, mark)
     fname := mangle(v, s, sname2, "operator_index_set", sig)
     irb.Call(
         v.ib,
@@ -651,7 +715,7 @@ func lv_binary(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int): Llv:
         mname := neg ? "operator_eq" : op_method_name(op)
         mut out2 := Llv {}
         if str.Len(mname) > 0 and op_call(
-            v, s, a, node.a, sname2, oss, mname, node.b, out2
+            v, s, a, node.a, sname2, oss, mname, node.b, node.ovl_decl, out2
         ):
             if not neg:
                 ret out2
@@ -815,7 +879,7 @@ func lv_unary(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int): Llv:
         if oss != 0:
             mname := node.op == tok.TK_MINUS ? "operator_sub" : "operator_not"
             mut out2 := Llv {}
-            if op_call(v, s, a, node.a, sname2, oss, mname, 0, out2):
+            if op_call(v, s, a, node.a, sname2, oss, mname, 0, node.ovl_decl, out2):
                 ret out2
             end
         end
@@ -856,6 +920,25 @@ func lv_unary(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int): Llv:
     ret poison(node.type_str)
 end
 
+func lv_step(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int, ts: str, oldv: str): str:
+    node := at.Get(a, n)
+    flt := is_float(ts)
+    ik := node.op == tok.TK_PLUS_PLUS ? tok.TK_PLUS : tok.TK_MINUS
+    if lv_ovf_ts_ok(v, ts):
+        ret lv_ovf_arith(v, s, a, n, ik, ts, oldv, "1")
+    end
+    newv := new_tmp(v)
+    irb.Bin(
+        v.ib,
+        newv,
+        arith_op(ik, flt, is_signed_ts(ts)) + nowrap_flag(v, ik, flt),
+        ty_of(v, s, a, ts),
+        oldv,
+        flt ? "1.0" : "1"
+    )
+    ret newv
+end
+
 func lv_incdec(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int): Llv:
     node := at.Get(a, n)
     tgt := node.a
@@ -866,28 +949,23 @@ func lv_incdec(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int): Llv:
         lv_error(v, a, n, "operand of '++'/'--' is not assignable")
         ret poison(node.type_str)
     end
+    if tk == at.AST_INDEX:
+        mut got := Llv {}
+        if lv_index_update(v, s, a, n, got):
+            ret got
+        end
+    end
     addr := lv_addr_of(v, s, a, tgt)
     ts := addr.ts
     oldv := new_tmp(v)
     irb.Load(v.ib, oldv, ty_of(v, s, a, ts), addr.ptr, addr.tbaa)
-    flt := is_float(ts)
-    step := flt ? "1.0" : "1"
-    ik := node.op == tok.TK_PLUS_PLUS ? tok.TK_PLUS : tok.TK_MINUS
-    op2 := arith_op(ik, flt, is_signed_ts(ts))
-    mut newv := new_tmp(v)
-    nw2 := nowrap_flag(v, ik, flt)
-    if lv_ovf_ts_ok(v, ts):
-        newv = lv_ovf_arith(v, s, a, n, ik, ts, oldv, "1")
-    else:
-        irb.Bin(v.ib, newv, op2 + nw2, ty_of(v, s, a, ts), oldv, step)
-    end
+    newv := lv_step(v, s, a, n, ts, oldv)
     irb.Store(v.ib, ty_of(v, s, a, ts), newv, addr.ptr, addr.tbaa)
     ret make_llv(node.is_prefix ? newv : oldv, ts)
 end
 
 func write_free(v &: Lv, ref: str, err: bool):
-    ln := new_tmp(v)
-    irb.Call(v.ib, ln, v.usize, "@strlen", irb.Args1("ptr", ref))
+    ln := lv_strlen(v, ref)
     if err:
         irb.Call(
             v.ib,
@@ -1167,7 +1245,7 @@ func lv_lower_print(
             mut avv := ""
             if sg.kind == cg.PF_STR:
                 avt = "ptr"
-                avv = val.ref
+                avv = lv_text(v, val.ref)
                 if lv_is_derived_call(a, sg.expr):
                     dfree.Push(val.ref)
                 end
@@ -1226,6 +1304,9 @@ func lv_lower_print(
     if v.single_threaded:
         need(v, LV_H_OUTBUF)
         irb.Call(v.ib, "", "void", "@salam_out_flush", irb.NewArgs())
+    else:
+        need(v, LV_H_STDIO)
+        irb.Call(v.ib, "", "void", "@salam_stdio_sync", irb.NewArgs())
     end
     t := new_tmp(v)
     if err and target_is_windows_of(v.triple):

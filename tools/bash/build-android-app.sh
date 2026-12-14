@@ -58,7 +58,7 @@
 # $HOME/assets at start, so DIR/logo.png is written as "asset:logo.png" in
 # an image url. SVG is not supported by the native UI.
 #
-# --permission NAME (camera, microphone, location, notifications) declares a
+# --permission NAME (camera, microphone, location, notifications, contacts, bluetooth) declares a
 # permission in the manifest so device.RequestPermission can ask for it. Calls
 # that need a permission themselves, such as device.Vibrate, add it alone.
 #
@@ -369,9 +369,35 @@ fi
     echo "build-android-app: no Android NDK in $SDK/ndk; install one (sdkmanager \"ndk;28.2.13676358\") or set ANDROID_NDK_HOME" >&2
     exit 1
 }
-if [ "$APK" = 1 ] && [ -z "${JAVA_HOME:-}" ] && ! java -version >/dev/null 2>&1; then
-    echo "build-android-app: no JDK; install JDK 21 and set JAVA_HOME to it" >&2
-    exit 1
+is_jdk21() {
+    [ -x "$1/bin/javac" ] && grep -q '^JAVA_VERSION="21' "$1/release" 2>/dev/null
+}
+find_jdk() {
+    for jdk_dir in \
+        "$([ -x /usr/libexec/java_home ] && /usr/libexec/java_home -v 21 2>/dev/null)" \
+        /opt/homebrew/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home \
+        /usr/local/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home \
+        /usr/lib/jvm/java-21-openjdk* \
+        /usr/lib/jvm/jdk-21* \
+        "/Applications/Android Studio.app/Contents/jbr/Contents/Home" \
+        "$HOME/Applications/Android Studio.app/Contents/jbr/Contents/Home" \
+        "$HOME/android-studio/jbr" \
+        /opt/android-studio/jbr \
+        /snap/android-studio/current/jbr; do
+        if is_jdk21 "$jdk_dir"; then
+            printf '%s\n' "$jdk_dir"
+            return
+        fi
+    done
+}
+if [ "$APK" = 1 ] && [ -z "${JAVA_HOME:-}" ]; then
+    JDK=$(find_jdk)
+    if [ -n "$JDK" ]; then
+        export JAVA_HOME="$JDK"
+    elif ! java -version >/dev/null 2>&1; then
+        echo "build-android-app: no JDK found; install JDK 21 (on macOS: brew install openjdk@21, or install Android Studio) or set JAVA_HOME to it" >&2
+        exit 1
+    fi
 fi
 if [ "$APK" = 1 ] && [ -n "${JAVA_HOME:-}" ] && [ ! -x "$JAVA_HOME/bin/java" ]; then
     echo "build-android-app: JAVA_HOME ($JAVA_HOME) has no bin/java; point it at a JDK 21" >&2
@@ -615,8 +641,17 @@ fi
 if uses_host_call salam_host_notify; then
     declare_permission POST_NOTIFICATIONS
 fi
+BLUETOOTH=0
+if uses_host_call salam_host_bt_state || uses_host_call salam_host_bt_scan; then
+    BLUETOOTH=1
+fi
+if uses_host_call salam_host_contacts; then
+    declare_permission READ_CONTACTS
+fi
 for name in $PERMS; do
     case $name in
+    contacts) declare_permission READ_CONTACTS ;;
+    bluetooth) BLUETOOTH=1 ;;
     camera) declare_permission CAMERA ;;
     microphone) declare_permission RECORD_AUDIO ;;
     location)
@@ -625,11 +660,31 @@ for name in $PERMS; do
         ;;
     notifications) declare_permission POST_NOTIFICATIONS ;;
     *)
-        echo "build-android-app: unknown permission '$name' (camera, microphone, location, notifications)" >&2
+        echo "build-android-app: unknown permission '$name' (camera, microphone, location, notifications, contacts, bluetooth)" >&2
         exit 2
         ;;
     esac
 done
+if [ "$BLUETOOTH" = 1 ]; then
+    awk -v tag='    <uses-permission android:name="android.permission.' '
+        { print }
+        /android.permission.INTERNET/ && !done {
+            print tag "BLUETOOTH\" android:maxSdkVersion=\"30\" />"
+            print tag "BLUETOOTH_ADMIN\" android:maxSdkVersion=\"30\" />"
+            print tag "BLUETOOTH_SCAN\" android:usesPermissionFlags=\"neverForLocation\" />"
+            print tag "BLUETOOTH_CONNECT\" />"
+            print "    <uses-feature android:name=\"android.hardware.bluetooth_le\" android:required=\"false\" />"
+            done = 1
+        }' "$MANIFEST" >"$MANIFEST.new"
+    mv "$MANIFEST.new" "$MANIFEST"
+    if ! grep -q 'permission.ACCESS_FINE_LOCATION"' "$MANIFEST"; then
+        awk '{ print } /android.permission.INTERNET/ && !done {
+            print "    <uses-permission android:name=\"android.permission.ACCESS_FINE_LOCATION\" android:maxSdkVersion=\"30\" />"
+            done = 1
+        }' "$MANIFEST" >"$MANIFEST.new"
+        mv "$MANIFEST.new" "$MANIFEST"
+    fi
+fi
 
 [ "$APK" = 1 ] || exit 0
 export ANDROID_HOME=$SDK

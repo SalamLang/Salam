@@ -130,6 +130,7 @@ pub func Free(sm &: Sema):
     repeat sm.syms.Len() in i2:
         mut sy := sm.syms.Get(i2)
         sy.overloads.Free()
+        sy.tmpls.Free()
         sy.generic_args.Free()
     end
     sm.syms.Free()
@@ -168,6 +169,7 @@ pub func Free(sm &: Sema):
     sm.sf_fb.Free()
     sm.sf_fbblk.Free()
     sm.sum_fresh.Free()
+    sm.sum_elemf.Free()
     sm.sum_tfresh.Free()
     sm.sp_out.Free()
     sm.sum_ownf.Free()
@@ -180,6 +182,7 @@ pub func Free(sm &: Sema):
     sm.sp_keep.Free()
     sm.sp_free.Free()
     sm.sp_grow.Free()
+    sm.sp_adds.Free()
     sm.sp_mfree.Free()
     sm.sp_rt.Free()
     sm.sp_hk.Free()
@@ -409,6 +412,22 @@ end
 
 pub func Define(sm &: Sema, sc: int, sym: int): int:
     ret scope_define(sm, sc, sym)
+end
+
+pub func IsVecLike(sm &: Sema, ssym: int): bool:
+    mems := sym_at(sm, ssym).members
+    df := scope_lookup_local(sm, mems, "data")
+    cf := scope_lookup_local(sm, mems, "count")
+    mut rf := scope_lookup_local(sm, mems, "ref")
+    if rf == 0:
+        rf = scope_lookup_local(sm, mems, "Ref")
+    end
+    if df == 0 or cf == 0 or rf == 0 or scope_lookup_local(sm, mems, "operator_index") == 0:
+        ret false
+    end
+    ret sym_at(sm, df).kind == SYM_FIELD and sym_at(sm, cf).kind == SYM_FIELD and ty_at(
+        sm, sym_at(sm, df).ty
+    ).kind == TY_PTR
 end
 
 pub func LookupLocal(sm &: Sema, sc: int, name: str): int:
@@ -783,6 +802,22 @@ pub func LoadedFileLinks(sm &: Sema, path: str, out &: FileLinks): bool:
     ret true
 end
 
+pub func DeclaresLoader(a &: at.Ast, prog: int): bool:
+    pn := at.Get(a, prog)
+    repeat pn.list.Len() in i:
+        d := at.Get(a, pn.list.Get(i))
+        if d.kind != at.AST_FUNC_DEF or not d.is_extern:
+            continue
+        end
+        if str.Equals(d.name, "dlopen") or str.Equals(d.name, "dlsym") or str.Equals(
+            d.name, "dlclose"
+        ) or str.Equals(d.name, "dlerror"):
+            ret true
+        end
+    end
+    ret false
+end
+
 pub func AdoptUnitPackage(a &: at.Ast, prog: int, path: str):
     unit := unit_package_of(path)
     if str.Len(unit) > 0 and unnamed_package(at.Get(a, prog).name):
@@ -824,7 +859,15 @@ pub func Run(sm &: Sema, a &: at.Ast, program: int): bool:
     )
     server_inject_imports(sm, a, program)
     go_inject_import(sm, a, program)
+    sema_scan_system_libs(sm, a, program)
     load_imports(sm, a, program)
+    if sm.needs_system_libs:
+        if not sm.in_pkg:
+            server_state_reset()
+        end
+        ret false
+    end
+    sm.stop_on_system_libs = false
     err_prelude_scan(sm, a, program)
     if sm.prelude_err != 0:
         th_wrap_main(sm, a, program)
@@ -861,11 +904,7 @@ pub func Run(sm &: Sema, a &: at.Ast, program: int): bool:
     )
     if not sm.in_pkg:
         server_export_funcs(sm, a, program)
-        g_srv_mode = 0
-        g_srv_static = -1
-        g_srv_orig_fid.Clear()
-        g_srv_orig_body.Clear()
-        g_srv_note_calls.Clear()
+        server_state_reset()
     end
     ret dg.ErrorCount(sm.diag) == 0 and not sm.pkg_source_failed
 end
@@ -951,6 +990,7 @@ pub func LayoutSchemaErrors(): Vector<str>:
 end
 
 pub func LayoutClearPackages():
+    g_lay_pkg_partial.Clear()
     g_lay_pkg_names.Clear()
     g_lay_pkg_progs.Clear()
 end
@@ -958,6 +998,15 @@ end
 pub func LayoutAddPackage(name: str, prog: int):
     g_lay_pkg_names.Push(name)
     g_lay_pkg_progs.Push(prog)
+end
+
+pub func LayoutAddPackageFrom(name: str, prog: int, path: str):
+    files := package_files(path)
+    if files.Len() > 1:
+        g_lay_pkg_partial.Push(name)
+    end
+    files.Free()
+    LayoutAddPackage(name, prog)
 end
 
 pub func LayoutPackageFuncRef(a &: at.Ast, pkg: str, fname: str, idx: int): int:
@@ -985,6 +1034,50 @@ pub func LayoutPackageFuncRef(a &: at.Ast, pkg: str, fname: str, idx: int): int:
         end
     end
     ret -1
+end
+
+pub func LayoutPackageFuncs(a &: at.Ast, pkg: str, fname: str): Vector<int>:
+    mut out := Vector {} as Vector<int>
+    each name in g_lay_pkg_partial:
+        if str.Equals(name, pkg):
+            ret out
+        end
+    end
+    repeat g_lay_pkg_names.Len() in i:
+        if not str.Equals(g_lay_pkg_names.Get(i), pkg):
+            continue
+        end
+        prog := g_lay_pkg_progs.Get(i)
+        repeat at.ChildCount(a, prog) in j:
+            did := at.Child(a, prog, j)
+            d := at.Get(a, did)
+            if d.kind == at.AST_FUNC_DEF and str.Equals(d.name, fname):
+                out.Push(did)
+            end
+        end
+        if out.Len() > 0:
+            break
+        end
+    end
+    ret out
+end
+
+pub func LayoutPackageHasMethod(a &: at.Ast, mname: str): bool:
+    each prog in g_lay_pkg_progs:
+        repeat at.ChildCount(a, prog) in j:
+            did := at.Child(a, prog, j)
+            if at.KindOf(a, did) == at.AST_FUNC_DEF:
+                continue
+            end
+            repeat at.ChildCount(a, did) in k:
+                mid := at.Child(a, did, k)
+                if at.KindOf(a, mid) == at.AST_FUNC_DEF and str.Equals(at.Get(a, mid).name, mname):
+                    ret true
+                end
+            end
+        end
+    end
+    ret false
 end
 
 pub func LayoutIsPackageConst(a &: at.Ast, nid: int, shadow: Vector<str>): bool:

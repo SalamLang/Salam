@@ -138,6 +138,7 @@ struct _Core:
     pub writer_done: atomic.Flag = atomic.Flag {}
     pub up: atomic.Flag = atomic.Flag {}
     pub greeted: bool = false
+    pub writing: bool = false
     pub retry_at: i64 = 0 as i64
     pub dropped: atomic.I64 = atomic.I64 {}
 end
@@ -200,6 +201,10 @@ pub struct Client:
             ret 0
         end
         c := this.core as _Core*
+        if not _start_writer(c):
+            sync.SleepMs(timeout_ms)
+            ret 0
+        end
         if c[0].rfd < (0 as i64):
             _launch(c)
             if c[0].rfd < (0 as i64):
@@ -281,7 +286,7 @@ pub struct Client:
         sync.Unlock(c[0].mu)
         _hang_up(c)
         mut waited := 0
-        until not atomic.Get(c[0].writer_done) and waited < 2000:
+        until c[0].writing and not atomic.Get(c[0].writer_done) and waited < 2000:
             sync.SleepMs(10)
             waited += 10
         end
@@ -403,6 +408,13 @@ func _drop_queue(c: _Core*):
     end
     c[0].queue.Clear()
     c[0].sizes.Clear()
+end
+
+func _start_writer(c: _Core*): bool:
+    if not c[0].writing:
+        c[0].writing = spawn(_writer, c) != 0
+    end
+    ret c[0].writing
 end
 
 func _writer(c: _Core*):
@@ -708,7 +720,7 @@ pub func NewClient(cmd: process.Command): Client:
     own.stderr_mode = 2
     c[0].cmd = own
     c[0].spawns = true
-    _t := spawn(_writer, c)
+    _ready := _start_writer(c)
     ret Client { core = c as void* }
 end
 
@@ -718,7 +730,7 @@ pub func NewPipeClient(read_fd: i64, write_fd: i64): Client:
     c := _new_core()
     c[0].rfd = read_fd
     c[0].wfd = write_fd
-    _t := spawn(_writer, c)
+    _ready := _start_writer(c)
     ret Client { core = c as void* }
 end
 
@@ -729,7 +741,7 @@ pub func NewSocketClient(connect: func () i64, token: str): Client:
     c[0].dials = true
     c[0].connect = connect
     c[0].token = token
-    _t := spawn(_writer, c)
+    _ready := _start_writer(c)
     ret Client { core = c as void* }
 end
 

@@ -1,0 +1,157 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+package main
+
+import mem
+import str
+import net.http
+import net.router
+
+mut g_base := ""
+
+func echo(ctx: i64):
+    http.SetHeader(ctx, "X-Seen-Method", http.Method(ctx))
+    http.SetHeader(ctx, "X-Seen-Path", http.Path(ctx))
+    http.SetHeader(ctx, "X-Seen-Query", http.RawQuery(ctx))
+    http.SetHeader(ctx, "X-Seen-Cookie", http.Header(ctx, "Cookie"))
+    http.SetHeader(ctx, "X-Seen-Custom", http.Header(ctx, "X-Custom"))
+    http.SetHeader(ctx, "X-Seen-Xff", http.Header(ctx, "X-Forwarded-For"))
+    http.SetHeader(ctx, "X-Seen-Xfh", http.Header(ctx, "X-Forwarded-Host"))
+    http.SetHeader(ctx, "X-Seen-Xfp", http.Header(ctx, "X-Forwarded-Proto"))
+    http.SetHeader(ctx, "X-Seen-Type", http.Header(ctx, "Content-Type"))
+    p := http.BodyBytes(ctx) as u8 *
+    n := http.BodyLen(ctx)
+    mut sum := 0
+    mut zeros := 0
+    repeat n in i:
+        sum = (sum + p[i] as int) % 1000003
+        if p[i] as int == 0:
+            zeros++
+        end
+    end
+    http.SetHeader(ctx, "X-Seen-Len", str.FromInt(n as i64))
+    http.SetHeader(ctx, "X-Seen-Sum", str.FromInt(sum as i64))
+    http.SetHeader(ctx, "X-Seen-Zeros", str.FromInt(zeros as i64))
+    http.AddHeader(ctx, "Set-Cookie", "a=1; Path=/")
+    http.AddHeader(ctx, "Set-Cookie", "b=2; Path=/; HttpOnly")
+    http.SetStatus(ctx, 201)
+    http.Json(ctx, "{\"ok\":true}")
+end
+
+func moved(ctx: i64):
+    http.Redirect(ctx, "/api/echo")
+end
+
+func proxied(ctx: i64):
+    _ok := http.ReverseProxy(ctx, g_base, http.Path(ctx))
+end
+
+func dead(ctx: i64):
+    _ok := http.ReverseProxy(ctx, "http://127.0.0.1:1/", http.Path(ctx))
+end
+
+func show(r: http.Response):
+    println http.Status(r), http.Body(r)
+    println http.GetHeader(r, "X-Seen-Method"),
+        http.GetHeader(r, "X-Seen-Path"),
+        http.GetHeader(
+            r, "X-Seen-Query"
+        )
+    println http.GetHeader(r, "X-Seen-Cookie"),
+        http.GetHeader(r, "X-Seen-Custom"),
+        http.GetHeader(
+            r, "X-Seen-Type"
+        )
+    println http.GetHeader(r, "X-Seen-Len"),
+        http.GetHeader(r, "X-Seen-Sum"),
+        http.GetHeader(
+            r, "X-Seen-Zeros"
+        )
+    println http.GetHeader(r, "X-Seen-Xff"), http.GetHeader(r, "X-Seen-Xfp")
+    println http.HeaderValues(r, "Set-Cookie").Len(), http.GetHeader(r, "Content-Type")
+end
+
+func main:
+    mut back := router.NewRouter()
+    router.Post(back, "/api/echo", echo)
+    router.Get(back, "/api/echo", echo)
+    router.Get(back, "/api/moved", moved)
+    mut bs := http.NewServer(0)
+    http.Use(bs, back)
+    bport := http.RunBackgroundPort(bs)
+    g_base = "http://127.0.0.1:" + bport
+
+    mut front := router.NewRouter()
+    router.SetFallback(front, proxied)
+    router.Get(front, "/down/x", dead)
+    mut fs := http.NewServer(0)
+    http.Use(fs, front)
+    fport := http.RunBackgroundPort(fs)
+    base := "http://127.0.0.1:" + fport
+
+    text := http.RequestRaw(
+        "POST",
+        base + "/api/echo?q=1&r=a%20b",
+        "Cookie: sid=abc; x=1\r\nX-Custom: yes\r\nContent-Type: text/plain\r\n",
+        "hello"
+    )
+    show(text)
+    println http.GetHeader(text, "X-Seen-Xfh") == "127.0.0.1:" + fport
+
+    form := http.RequestRaw(
+        "POST",
+        base + "/api/echo",
+        "Content-Type: multipart/form-data; boundary=XX\r\n",
+        "--XX\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nvalue\r\n--XX--\r\n"
+    )
+    println http.GetHeader(form, "X-Seen-Type"), http.GetHeader(form, "X-Seen-Len")
+
+    n := 3000000
+    buf := mem.Allocate((n + 1) as u64)
+    p := buf as u8 *
+    mut want := 0
+    mut zeros := 0
+    repeat n in i:
+        mut v := (i * 31 + 7) % 251
+        if i % 7 == 0:
+            v = 0
+        end
+        if v == 0:
+            zeros++
+        end
+        p[i] = v as u8
+        want = (want + v) % 1000003
+    end
+    p[n] = 0 as u8
+    mut c := http.Client { options = http.RequestOptions { body_len = n } }
+    big := c.RequestRaw(
+        "POST", base + "/api/echo", "Content-Type: application/octet-stream\r\n", buf as str
+    )
+    println http.Status(big),
+        http.GetHeader(big, "X-Seen-Len") == str.FromInt(n as i64),
+        http.GetHeader(
+            big, "X-Seen-Sum"
+        ) == str.FromInt(want as i64),
+        http.GetHeader(big, "X-Seen-Zeros") == str.FromInt(zeros as i64)
+    c.Free()
+    mem.Free(buf)
+
+    gone := http.Get(base + "/api/none")
+    println http.Status(gone)
+    jump := http.Get(base + "/api/moved")
+    println http.Status(jump), http.GetHeader(jump, "Location")
+    up := http.Get(base + "/down/x")
+    println http.Status(up), str.Contains(http.Body(up), "502 Bad Gateway")
+    esc := http.Get(base + "/api/%2e%2e/secret")
+    println http.Status(esc)
+end

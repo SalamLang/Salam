@@ -14,21 +14,21 @@ A programming language is ready for production when a business can depend on it 
 
 There is no single official standard for "production ready", but evaluation checklists used by platform teams converge on the same questions. Here they are with Salam's status as of November 2026. "Met" means the evidence is there; "partly" means some of it is; "not yet" means it is missing.
 
-| Item                                        | Salam's status  | Evidence in short                                              |
-| ------------------------------------------- | --------------- | -------------------------------------------------------------- |
-| Language stability and compatibility policy | Not yet         | Version 0.6, syntax still changes, no written promise          |
-| Versioning and release process              | Partly          | Frequent tagged releases, checksums, release gate; no LTS      |
-| Platform support                            | Partly          | Many targets; 32-bit and cross builds are best-effort          |
-| Developer tooling                           | Mostly met      | LSP, formatter, tests, debugger, memcheck; no program profiler |
-| Quality assurance of the compiler           | Met for its age | Self-hosting, thousands of tests, differential fuzzing         |
-| Security process                            | Not yet         | No `SECURITY.md`, no audit, no advisory history                |
-| Memory safety                               | Partly          | Bounds checks and warnings; no borrow checker                  |
-| Performance evidence                        | Met             | Published benchmark with raw data and caveats                  |
-| Ecosystem and libraries                     | Partly          | Large standard library; third-party registry empty             |
-| Documentation                               | Mostly met      | Course, library reference, design docs; books out of date      |
-| Governance and continuity                   | Not yet         | No governance document; work concentrated in one person        |
-| Support                                     | Not yet         | Community chat only; no commercial support                     |
-| Licensing                                   | Condition       | GPL-3.0 throughout, no runtime exception                       |
+| Item                                        | Salam's status  | Evidence in short                                            |
+| ------------------------------------------- | --------------- | ------------------------------------------------------------ |
+| Language stability and compatibility policy | Not yet         | Version 0.6, syntax still changes, no written promise        |
+| Versioning and release process              | Partly          | Frequent tagged releases, checksums, release gate; no LTS    |
+| Platform support                            | Partly          | Many targets; 32-bit and cross builds are best-effort        |
+| Developer tooling                           | Mostly met      | LSP, formatter, tests, debugger, memcheck, profiler on Linux |
+| Quality assurance of the compiler           | Met for its age | Self-hosting, thousands of tests, differential fuzzing       |
+| Security process                            | Not yet         | No `SECURITY.md`, no audit, no advisory history              |
+| Memory safety                               | Partly          | Bounds checks and warnings; no borrow checker                |
+| Performance evidence                        | Met             | Published benchmark with raw data and caveats                |
+| Ecosystem and libraries                     | Partly          | Large standard library; third-party registry empty           |
+| Documentation                               | Mostly met      | Course, library reference, design docs; books out of date    |
+| Governance and continuity                   | Not yet         | No governance document; work concentrated in one person      |
+| Support                                     | Not yet         | Community chat only; no commercial support                   |
+| Licensing                                   | Condition       | GPL-3.0 throughout, no runtime exception                     |
 
 The sections below give the evidence for each row.
 
@@ -85,7 +85,7 @@ Release notes are generated from merged pull requests; there is no hand-written 
 
 **Platforms.** Release builds cover Linux on x86-64, ARM64, ARMv7 and 32-bit x86, macOS on Apple silicon, Windows on x64, x86 and ARM64, plus WebAssembly, JavaScript and Android. The installers also accept the BSDs and other architectures. The honest qualifier is in [docs/PLATFORMS.md](https://github.com/SalamLang/Salam/blob/main/docs/PLATFORMS.md) and the release workflow: the 32-bit and cross-compiled jobs are marked `continue-on-error`, so a release can ship without them. There is no formal support-tier policy saying which targets are guaranteed. The [cross-compilation article](/blog/cross-compilation-salam/) has the details.
 
-**Tooling.** The single `salam` command includes a language server, a formatter, a test runner, a documentation generator, a debugger launcher for GDB and LLDB, an AddressSanitizer-based memory checker, a REPL and plugins for eleven editors. One gap: [docs/PROFILING.md](https://github.com/SalamLang/Salam/blob/main/docs/PROFILING.md) describes a program profiler (`salam prof`) as designed but not implemented, so profiling a Salam program means using general native tools. The [developer tools article](/blog/salam-developer-tools/) covers the toolchain.
+**Tooling.** The single `salam` command includes a language server, a formatter, a test runner, a documentation generator, a debugger launcher for GDB and LLDB, an AddressSanitizer-based memory checker, a REPL and plugins for eleven editors. `salam profile` samples a program with Linux `perf` and draws a flame graph. One gap: it records on Linux only, and the call-counting profiler in [docs/PROFILING.md](https://github.com/SalamLang/Salam/blob/main/docs/PROFILING.md) (`salam prof`) is still a design. The [developer tools article](/blog/salam-developer-tools/) covers the toolchain.
 
 **Quality assurance.** Here Salam does well for a young language. The compiler is self-hosting, so every release compiles the compiler, which exercises most of the language. The `tests/` tree holds about 7,000 Salam files, test programs and their helpers, in English and Persian. A differential fuzzer generates random programs and compares the native backend's output with the C or LLVM backend's, and a CI job builds the compiler with AddressSanitizer and checks it against a leak budget that is meant only to go down. CodeQL scanning runs on pull requests.
 

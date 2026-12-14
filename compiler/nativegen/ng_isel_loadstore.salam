@@ -1,8 +1,47 @@
 package nativegen
 
+const MEM_ORDERED := 64
+
+func ordered_access(g &: Ng, i: int, t: int): bool:
+    ret (g.i_f[i] & IF_ATOMIC) != 0 and g.arch != NG_ARCH_X64 and g.arch != NG_ARCH_X86 and
+        not is_agg(g, t) and not is_vec(g, t) and not is_flt(g, t) and msz(g, t) >= 4
+end
+
+func isel_load_ordered(g &: Ng, i: int):
+    m := mem_of(g, g.i_a[i], 0 as i64)
+    r := gpr(g)
+    if g.arch == NG_ARCH_RV64 or g.arch == NG_ARCH_RV32:
+        _before := mi_new(g, M_MFENCE, 0)
+    end
+    l := e_rm(g, M_LD, msz(g, g.i_ty[i]), r, m)
+    if g.arch == NG_ARCH_A64:
+        g.mc.cc[l] = MEM_ORDERED
+    else:
+        _after := mi_new(g, M_MFENCE, 0)
+    end
+    set_res(g, i, r)
+end
+
+func isel_store_release(g &: Ng, i: int):
+    v := g.i_a[i]
+    r := use_reg(g, v)
+    m := mem_of(g, g.i_b[i], 0 as i64)
+    if g.arch != NG_ARCH_A64:
+        _before := mi_new(g, M_MFENCE, 0)
+    end
+    s := e_mr(g, M_ST, msz(g, g.v_ty[v]), m, r)
+    if g.arch == NG_ARCH_A64:
+        g.mc.cc[s] = MEM_ORDERED
+    end
+end
+
 func isel_load(g &: Ng, i: int):
     t := g.i_ty[i]
     a := g.i_a[i]
+    if ordered_access(g, i, t):
+        isel_load_ordered(g, i)
+        ret
+    end
     if is_agg(g, t):
         r := g.i_res[i]
         if agg_load_defer(g, i):
@@ -129,6 +168,10 @@ func isel_store(g &: Ng, i: int):
         ret
     end
     atomic := (g.i_f[i] & IF_ATOMIC) != 0
+    if (g.i_f[i] & IF_SEQ) == 0 and ordered_access(g, i, t):
+        isel_store_release(g, i)
+        ret
+    end
     if g.v_kind[v] == VK_INT and not is_flt(g, t) and is_imm32(g.v_i[v]) and
         (not atomic or (g.i_f[i] & IF_SEQ) == 0):
         m2 := mem_of(g, p, 0 as i64)

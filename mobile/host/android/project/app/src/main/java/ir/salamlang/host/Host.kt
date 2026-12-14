@@ -141,7 +141,7 @@ object Host {
     @JvmStatic
     fun secureSet(name: String, value: String): Boolean {
         val a = activity ?: return false
-        if (name.isEmpty()) return false
+        if (name.isEmpty() || android.os.Build.VERSION.SDK_INT < 23) return false
         return try {
             val c = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
             c.init(javax.crypto.Cipher.ENCRYPT_MODE, secureKey())
@@ -158,6 +158,7 @@ object Host {
     @JvmStatic
     fun secureGet(name: String): String {
         val a = activity ?: return ""
+        if (android.os.Build.VERSION.SDK_INT < 23) return ""
         return try {
             val f = secureFile(a, name)
             if (!f.exists()) return ""
@@ -198,9 +199,11 @@ object Host {
                 "os" -> "Android"
                 "os_version" -> android.os.Build.VERSION.RELEASE ?: ""
                 "language" -> java.util.Locale.getDefault().toLanguageTag()
-                "languages" -> {
+                "languages" -> if (android.os.Build.VERSION.SDK_INT >= 24) {
                     val l = a.resources.configuration.locales
                     (0 until l.size()).joinToString(",") { l.get(it).toLanguageTag() }
+                } else {
+                    java.util.Locale.getDefault().toLanguageTag()
                 }
                 "timezone" -> java.util.TimeZone.getDefault().id
                 "density" -> a.resources.displayMetrics.density.toString()
@@ -238,7 +241,7 @@ object Host {
         val a = activity ?: return 0
         return try {
             val cm = a.getSystemService(android.content.Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager ?: return 0
-            if (!netWatching) {
+            if (!netWatching && android.os.Build.VERSION.SDK_INT >= 24) {
                 netWatching = true
                 cm.registerDefaultNetworkCallback(object : android.net.ConnectivityManager.NetworkCallback() {
                     override fun onAvailable(network: android.net.Network) {
@@ -254,6 +257,7 @@ object Host {
                     }
                 })
             }
+            if (android.os.Build.VERSION.SDK_INT < 23) return olderNetwork(cm)
             val n = cm.activeNetwork ?: return 0
             val c = cm.getNetworkCapabilities(n) ?: return 0
             when {
@@ -264,6 +268,18 @@ object Host {
             }
         } catch (e: Exception) {
             0
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun olderNetwork(cm: android.net.ConnectivityManager): Int {
+        val info = cm.activeNetworkInfo ?: return 0
+        if (!info.isConnected) return 0
+        return when (info.type) {
+            android.net.ConnectivityManager.TYPE_WIFI -> 1
+            android.net.ConnectivityManager.TYPE_MOBILE -> 2
+            android.net.ConnectivityManager.TYPE_ETHERNET -> 3
+            else -> 4
         }
     }
 
@@ -462,9 +478,12 @@ object Host {
 
     private const val CHANNEL = "salam_default"
 
+    private fun notificationsOn(nm: android.app.NotificationManager): Boolean =
+        android.os.Build.VERSION.SDK_INT < 24 || nm.areNotificationsEnabled()
+
     private fun notificationAllowed(c: android.content.Context): Boolean {
         val nm = c.getSystemService(android.content.Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
-        if (!nm.areNotificationsEnabled()) return false
+        if (!notificationsOn(nm)) return false
         if (android.os.Build.VERSION.SDK_INT >= 33) {
             return c.checkSelfPermission("android.permission.POST_NOTIFICATIONS") == android.content.pm.PackageManager.PERMISSION_GRANTED
         }
@@ -566,7 +585,7 @@ object Host {
         val a = activity ?: return 0
         if (name == "notifications" && android.os.Build.VERSION.SDK_INT < 33) {
             val nm = a.getSystemService(android.content.Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
-            return if (nm.areNotificationsEnabled()) 1 else 2
+            return if (notificationsOn(nm)) 1 else 2
         }
         val perms = androidPermissions(name)
         if (perms.isEmpty()) return 2

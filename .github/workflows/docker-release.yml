@@ -2,10 +2,7 @@
 name: 🐳 Docker - Build & Publish Salam Runtime Image
 # checkov:skip=CKV_GHA_7:inputs are only ever read via env: indirection, never interpolated into a run: script
 
-on: # zizmor: ignore[dangerous-triggers]
-  workflow_run:
-    workflows: ['🚀 Compiler - Build & Release Binaries']
-    types: [completed]
+on:
   workflow_dispatch:
     inputs:
       version:
@@ -20,18 +17,11 @@ jobs:
   build-and-push:
     name: Build multi-arch image and push to Docker Hub
     runs-on: ubuntu-24.04
-    if: |
-      github.repository == 'SalamLang/Salam' &&
-      (github.event_name == 'workflow_dispatch' ||
-       (github.event.workflow_run.conclusion == 'success' &&
-        github.event.workflow_run.event == 'push' &&
-        github.event.workflow_run.head_branch == 'main' &&
-        startsWith(github.event.workflow_run.head_commit.message, 'release:')))
+    if: github.repository == 'SalamLang/Salam'
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: main
           persist-credentials: false
 
       - name: Resolve Salam version to publish
@@ -40,15 +30,16 @@ jobs:
           VERSION_INPUT: ${{ inputs.version }}
         run: |
           set -eu
-          if [ -n "${VERSION_INPUT:-}" ]; then
-            VERSION="$VERSION_INPUT"
-          else
-            TAG=$(curl -fsSL -o /dev/null -w '%{url_effective}' \
-                    "https://github.com/SalamLang/Salam/releases/latest")
-            VERSION="${TAG##*/v}"
-          fi
-          echo "Publishing Salam ${VERSION}"
+          TAG=$(curl -fsSL -o /dev/null -w '%{url_effective}' \
+                  "https://github.com/SalamLang/Salam/releases/latest")
+          LATEST="${TAG##*/v}"
+          VERSION="${VERSION_INPUT:-$LATEST}"
+          VERSION="${VERSION#v}"
+          IS_LATEST=false
+          if [ "$VERSION" = "$LATEST" ]; then IS_LATEST=true; fi
+          echo "Publishing Salam ${VERSION} (latest release: ${LATEST})"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "is_latest=${IS_LATEST}" >> "$GITHUB_OUTPUT"
 
       - name: Check Docker Hub credentials are configured
         env:
@@ -62,7 +53,6 @@ jobs:
           if [ -n "${missing}" ]; then
             echo "::error::Missing repository secret(s):${missing}."
             echo "::error::Add them under Settings > Secrets and variables > Actions."
-            echo "::error::See docker/README.md for how to mint the Docker Hub access token."
             exit 1
           fi
           echo "Docker Hub credentials present."
@@ -84,14 +74,45 @@ jobs:
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: basemax/salam
+          flavor: latest=false
           tags: |
-            type=raw,value=latest
+            type=raw,value=latest,enable=${{ steps.resolve.outputs.is_latest }}
             type=raw,value=${{ steps.resolve.outputs.version }}
+
+      - name: Build the amd64 image for the smoke test
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: docker
+          build-contexts: ci=tools/ci
+          file: docker/Dockerfile
+          platforms: linux/amd64
+          load: true
+          build-args: |
+            SALAM_VERSION=${{ steps.resolve.outputs.version }}
+          tags: salam-smoke
+
+      - name: Smoke test the image
+        env:
+          VERSION: ${{ steps.resolve.outputs.version }}
+        run: |
+          set -eu
+          docker run --rm salam-smoke version | grep -Fx "salam ${VERSION}"
+          printf 'func main:\n    println "hello", 42\nend\n' |
+            docker run --rm -i --entrypoint sh salam-smoke -c '
+              set -eu
+              cd /tmp
+              cat > hello.salam
+              test "$(salam run hello.salam)" = "hello 42"
+              test "$(salam run --backend=c hello.salam)" = "hello 42"
+              salam build hello.salam --output=/tmp/hello
+              test "$(/tmp/hello)" = "hello 42"
+            '
 
       - name: Build and push
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: docker
+          build-contexts: ci=tools/ci
           file: docker/Dockerfile
           platforms: linux/amd64,linux/arm64,linux/arm/v7,linux/386
           push: true

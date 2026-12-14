@@ -8,6 +8,10 @@ phone only shows them and sends touch, keyboard and lifecycle events.
 
 You need a `salam` compiler, the Android SDK with an NDK, and a JDK 21.
 
+The build looks for the SDK in `ANDROID_HOME`, `ANDROID_SDK_ROOT`, then the
+folder Android Studio uses. When `JAVA_HOME` is not set it looks for a JDK 21
+from the system, Homebrew or Android Studio before trying `java` on the `PATH`.
+
 ```
 salam run --platform=android app.salam -o out
 ```

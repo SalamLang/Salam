@@ -369,9 +369,35 @@ fi
     echo "build-android-app: no Android NDK in $SDK/ndk; install one (sdkmanager \"ndk;28.2.13676358\") or set ANDROID_NDK_HOME" >&2
     exit 1
 }
-if [ "$APK" = 1 ] && [ -z "${JAVA_HOME:-}" ] && ! java -version >/dev/null 2>&1; then
-    echo "build-android-app: no JDK; install JDK 21 and set JAVA_HOME to it" >&2
-    exit 1
+find_jdk() {
+    if [ -x /usr/libexec/java_home ] && /usr/libexec/java_home -v 21 >/dev/null 2>&1; then
+        /usr/libexec/java_home -v 21
+        return
+    fi
+    for dir in \
+        /opt/homebrew/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home \
+        /usr/local/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home \
+        /usr/lib/jvm/java-21-openjdk* \
+        /usr/lib/jvm/jdk-21* \
+        "/Applications/Android Studio.app/Contents/jbr/Contents/Home" \
+        "$HOME/Applications/Android Studio.app/Contents/jbr/Contents/Home" \
+        "$HOME/android-studio/jbr" \
+        /opt/android-studio/jbr \
+        /snap/android-studio/current/jbr; do
+        if [ -x "$dir/bin/java" ]; then
+            printf '%s\n' "$dir"
+            return
+        fi
+    done
+}
+if [ "$APK" = 1 ] && [ -z "${JAVA_HOME:-}" ]; then
+    JDK=$(find_jdk)
+    if [ -n "$JDK" ]; then
+        export JAVA_HOME="$JDK"
+    elif ! java -version >/dev/null 2>&1; then
+        echo "build-android-app: no JDK found; install JDK 21 (on macOS: brew install openjdk@21, or install Android Studio) or set JAVA_HOME to it" >&2
+        exit 1
+    fi
 fi
 if [ "$APK" = 1 ] && [ -n "${JAVA_HOME:-}" ] && [ ! -x "$JAVA_HOME/bin/java" ]; then
     echo "build-android-app: JAVA_HOME ($JAVA_HOME) has no bin/java; point it at a JDK 21" >&2

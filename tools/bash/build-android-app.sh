@@ -369,12 +369,12 @@ fi
     echo "build-android-app: no Android NDK in $SDK/ndk; install one (sdkmanager \"ndk;28.2.13676358\") or set ANDROID_NDK_HOME" >&2
     exit 1
 }
+is_jdk21() {
+    [ -x "$1/bin/javac" ] && grep -q '^JAVA_VERSION="21' "$1/release" 2>/dev/null
+}
 find_jdk() {
-    if [ -x /usr/libexec/java_home ] && /usr/libexec/java_home -v 21 >/dev/null 2>&1; then
-        /usr/libexec/java_home -v 21
-        return
-    fi
-    for dir in \
+    for jdk_dir in \
+        "$([ -x /usr/libexec/java_home ] && /usr/libexec/java_home -v 21 2>/dev/null)" \
         /opt/homebrew/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home \
         /usr/local/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home \
         /usr/lib/jvm/java-21-openjdk* \
@@ -384,8 +384,8 @@ find_jdk() {
         "$HOME/android-studio/jbr" \
         /opt/android-studio/jbr \
         /snap/android-studio/current/jbr; do
-        if [ -x "$dir/bin/java" ]; then
-            printf '%s\n' "$dir"
+        if is_jdk21 "$jdk_dir"; then
+            printf '%s\n' "$jdk_dir"
             return
         fi
     done

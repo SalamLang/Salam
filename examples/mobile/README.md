@@ -31,6 +31,21 @@ features answer "not available" there.
 salam run main.salam --ui=native
 ```
 
+## Build for a desktop
+
+All seven apps also build as desktop programs for Linux, Windows and macOS:
+
+```sh
+salam build --ui=native main.salam --output=app
+salam build --ui=native main.salam --target=x86_64-w64-windows-gnu --output=app.exe
+salam build --ui=native main.salam --target=aarch64-apple-darwin --output=app-mac
+```
+
+Use `x86_64-apple-darwin` for an Intel Mac. The file manager works fully on a
+desktop and keeps its files under the system temporary folder. The other apps
+open, but camera, fingerprint, location, contacts, Bluetooth and device details
+are only there on a phone.
+
 ## Good to know
 
 - The file manager works inside the app's own folders (data, documents and

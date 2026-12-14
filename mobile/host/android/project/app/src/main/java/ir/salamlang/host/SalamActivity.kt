@@ -20,6 +20,7 @@ class SalamActivity : Activity(), SurfaceHolder.Callback {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         Host.activity = this
+        getSystemService(android.content.Context.CLIPBOARD_SERVICE)
         if (savedInstanceState == null) {
             java.io.File(filesDir, ".salam_state").delete()
         }

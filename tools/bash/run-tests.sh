@@ -649,7 +649,7 @@ EOF_LNOTS
         mkdir -p "$ujob"
         (cd "$ujob" && "$SALAM_ABS" build "$fabs" --ui=native --output="$ujob/app" --no-color --log-level=error --lang="$lang") >"$ujob/build.log" 2>&1
         if [ -x "$ujob/app" ]; then
-            SALAM_WINDOW_BACKEND=headless SALAM_UI_SCRIPT="${fabs%.salam}.script" tmo 60 "$ujob/app" >"$ujob/run.out" 2>&1
+            TMPDIR="$ujob" SALAM_WINDOW_BACKEND=headless SALAM_UI_SCRIPT="${fabs%.salam}.script" tmo 60 "$ujob/app" >"$ujob/run.out" 2>&1
             urc=$?
             got=$(tr -d '\r' <"$ujob/run.out")
             [ "$urc" = 124 ] && got="<timed out after 60 seconds> $got"
@@ -1271,6 +1271,11 @@ if want uiexamples; then
             [ -f "${f%.salam}.out" ] && [ -f "${f%.salam}.script" ] || continue
             add_job uinative "uiexamples/native/$lang/$name" "$f" "$lang" "${f%.salam}.out"
         done
+    done
+    for f in examples/mobile/*/main.salam; do
+        [ -f "${f%.salam}.out" ] && [ -f "${f%.salam}.script" ] || continue
+        name=$(basename "$(dirname "$f")")
+        add_job uinative "uiexamples/native/mobile/$name" "$f" en "${f%.salam}.out"
     done
     for f in examples/*.salam; do
         [ -e "$f" ] || continue

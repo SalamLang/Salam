@@ -58,7 +58,7 @@
 # $HOME/assets at start, so DIR/logo.png is written as "asset:logo.png" in
 # an image url. SVG is not supported by the native UI.
 #
-# --permission NAME (camera, microphone, location, notifications) declares a
+# --permission NAME (camera, microphone, location, notifications, contacts, bluetooth) declares a
 # permission in the manifest so device.RequestPermission can ask for it. Calls
 # that need a permission themselves, such as device.Vibrate, add it alone.
 #
@@ -615,8 +615,17 @@ fi
 if uses_host_call salam_host_notify; then
     declare_permission POST_NOTIFICATIONS
 fi
+BLUETOOTH=0
+if uses_host_call salam_host_bt_state || uses_host_call salam_host_bt_scan; then
+    BLUETOOTH=1
+fi
+if uses_host_call salam_host_contacts; then
+    declare_permission READ_CONTACTS
+fi
 for name in $PERMS; do
     case $name in
+    contacts) declare_permission READ_CONTACTS ;;
+    bluetooth) BLUETOOTH=1 ;;
     camera) declare_permission CAMERA ;;
     microphone) declare_permission RECORD_AUDIO ;;
     location)
@@ -625,11 +634,31 @@ for name in $PERMS; do
         ;;
     notifications) declare_permission POST_NOTIFICATIONS ;;
     *)
-        echo "build-android-app: unknown permission '$name' (camera, microphone, location, notifications)" >&2
+        echo "build-android-app: unknown permission '$name' (camera, microphone, location, notifications, contacts, bluetooth)" >&2
         exit 2
         ;;
     esac
 done
+if [ "$BLUETOOTH" = 1 ]; then
+    awk -v tag='    <uses-permission android:name="android.permission.' '
+        { print }
+        /android.permission.INTERNET/ && !done {
+            print tag "BLUETOOTH\" android:maxSdkVersion=\"30\" />"
+            print tag "BLUETOOTH_ADMIN\" android:maxSdkVersion=\"30\" />"
+            print tag "BLUETOOTH_SCAN\" android:usesPermissionFlags=\"neverForLocation\" />"
+            print tag "BLUETOOTH_CONNECT\" />"
+            print "    <uses-feature android:name=\"android.hardware.bluetooth_le\" android:required=\"false\" />"
+            done = 1
+        }' "$MANIFEST" >"$MANIFEST.new"
+    mv "$MANIFEST.new" "$MANIFEST"
+    if ! grep -q 'permission.ACCESS_FINE_LOCATION"' "$MANIFEST"; then
+        awk '{ print } /android.permission.INTERNET/ && !done {
+            print "    <uses-permission android:name=\"android.permission.ACCESS_FINE_LOCATION\" android:maxSdkVersion=\"30\" />"
+            done = 1
+        }' "$MANIFEST" >"$MANIFEST.new"
+        mv "$MANIFEST.new" "$MANIFEST"
+    fi
+fi
 
 [ "$APK" = 1 ] || exit 0
 export ANDROID_HOME=$SDK

@@ -62,7 +62,7 @@
 # for a shared config and ignored: universal links need the Associated Domains
 # capability, which comes with signing in Xcode.
 #
-# --permission NAME (camera, microphone, location, notifications) adds the
+# --permission NAME (camera, microphone, location, notifications, contacts, bluetooth) adds the
 # usage description the system shows in its permission dialog, so
 # device.RequestPermission can ask for it. Calls that need a description
 # themselves, such as device.TakePhoto or device.RequestLocation, add it alone.
@@ -341,11 +341,32 @@ for f in "$work"/.salam-build/*.c; do
     $CC -O2 -w -fno-strict-aliasing -fno-finite-loops -Dmain=salam_app_main \
         -I"$work/.salam-build" -c "$f" -o "$work/obj/$(basename "$f").o"
 done
-$CC -O2 -fobjc-arc -c "$ROOT/mobile/host/ios/salam_host.m" -o "$work/obj/salam_host_ios.o"
-$CC -O2 -c "$ROOT/mobile/host/common/salam_host_common.c" -o "$work/obj/salam_host_common.o"
 uses_host_call() {
     grep -qsw "$1" "$work"/.salam-build/*.c
 }
+wants_permission() {
+    for wanted in $PERMS; do
+        [ "$wanted" = "$1" ] && return 0
+    done
+    return 1
+}
+HOST_DEFS=
+HOST_LIBS=
+CONTACTS=0
+BLUETOOTH=0
+if uses_host_call salam_host_contacts || wants_permission contacts; then
+    CONTACTS=1
+    HOST_DEFS="$HOST_DEFS -DSALAM_HOST_CONTACTS=1"
+    HOST_LIBS="$HOST_LIBS -framework Contacts"
+fi
+if uses_host_call salam_host_bt_state || uses_host_call salam_host_bt_scan || wants_permission bluetooth; then
+    BLUETOOTH=1
+    HOST_DEFS="$HOST_DEFS -DSALAM_HOST_BLUETOOTH=1"
+    HOST_LIBS="$HOST_LIBS -framework CoreBluetooth"
+fi
+# shellcheck disable=SC2086
+$CC -O2 -fobjc-arc $HOST_DEFS -c "$ROOT/mobile/host/ios/salam_host.m" -o "$work/obj/salam_host_ios.o"
+$CC -O2 -c "$ROOT/mobile/host/common/salam_host_common.c" -o "$work/obj/salam_host_common.o"
 SIM_ENT=
 if [ "$DEVICE" = 0 ] && uses_host_call salam_host_secure_set; then
     cat >"$work/entitlements.plist" <<PLIST
@@ -361,7 +382,7 @@ fi
 $CC -o "$OUT/App.app/App" "$work"/obj/*.o -lm \
     -framework UIKit -framework Foundation -framework CoreGraphics -framework QuartzCore \
     -framework AVFoundation -framework AudioToolbox -framework CoreLocation -framework PhotosUI \
-    -framework UserNotifications -framework Security -framework Network -framework LocalAuthentication $SIM_ENT
+    -framework UserNotifications -framework Security -framework Network -framework LocalAuthentication $HOST_LIBS $SIM_ENT
 
 USAGE_KEYS=
 add_usage() {
@@ -385,14 +406,21 @@ add_category() {
 if uses_host_call salam_host_auth_request; then
     add_usage NSFaceIDUsageDescription "$NAME uses Face ID to confirm it is you."
 fi
+if [ "$CONTACTS" = 1 ]; then
+    add_usage NSContactsUsageDescription "$NAME reads your contacts."
+fi
+if [ "$BLUETOOTH" = 1 ]; then
+    add_usage NSBluetoothAlwaysUsageDescription "$NAME uses Bluetooth to find nearby devices."
+fi
 for name in $PERMS; do
     case $name in
+    contacts | bluetooth) ;;
     camera) add_usage NSCameraUsageDescription "$NAME uses the camera." ;;
     microphone) add_usage NSMicrophoneUsageDescription "$NAME uses the microphone." ;;
     location) add_usage NSLocationWhenInUseUsageDescription "$NAME uses your location." ;;
     notifications) ;;
     *)
-        echo "build-ios-app: unknown permission '$name' (camera, microphone, location, notifications)" >&2
+        echo "build-ios-app: unknown permission '$name' (camera, microphone, location, notifications, contacts, bluetooth)" >&2
         exit 2
         ;;
     esac

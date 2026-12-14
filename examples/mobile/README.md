@@ -1,6 +1,6 @@
 # Phone example apps
 
-Five small apps written in Salam that run on Android and iOS. Each one is a
+Seven small apps written in Salam that run on Android and iOS. Each one is a
 single `page:` file next to a `salam.toml`.
 
 | App | What it shows | Permissions asked on Android |
@@ -10,6 +10,8 @@ single `page:` file next to a `salam.toml`.
 | [device_info](device_info/main.salam) | model, system, language, battery, network, clipboard, share, vibration, keeping the screen on | network state, vibrate |
 | [vault](vault/main.salam) | fingerprint or face prompt, encrypted storage | biometric |
 | [permissions](permissions/main.salam) | asking for permissions, location, notifications, camera | camera, microphone, location, notifications |
+| [contacts](contacts/main.salam) | reading and searching the contact list, copy, share | contacts |
+| [bluetooth](bluetooth/main.salam) | Bluetooth state, scanning for Low Energy devices, paired devices | Bluetooth, and location on Android 11 and older |
 
 ## Run one
 
@@ -36,6 +38,7 @@ salam run main.salam --ui=native
   the rest of the phone.
 - The gallery shows the photos this app saved, not the whole photo library. The
   system picker and camera app hand over one photo at a time.
+- The Bluetooth app finds devices. It does not connect to them or move data.
 - Android only shows the fingerprint or face prompt on Android 10 and newer.
 - `main.script` and `main.out` next to each app are the headless UI test that CI
   runs.

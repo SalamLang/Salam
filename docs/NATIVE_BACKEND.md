@@ -60,10 +60,14 @@ addresses, large immediates and memory operands. The allocator's sixteen
 integer IDs map onto `x0`-`x7` (arguments), `x8` (the indirect-result
 register, which carries a struct return), `x9`/`x10` (its spill scratch) and
 `x19`-`x22` (callee-saved); its float IDs map onto `v0`-`v7` and `v16`-`v23`,
-all caller-saved, so `d8`-`d15` are never touched. Six more float registers,
+all caller-saved. Six more float registers,
 `v26`-`v31`, exist only for AArch64 (the allocator's numbers 32 to 37,
-`SALAM_NG_OFF=hivec` leaves them out): twenty in all, which keeps a
-four-by-four unrolled matrix kernel almost entirely in registers. A float
+`SALAM_NG_OFF=hivec` leaves them out), and `v8`-`v15` (numbers 38 to 45) are
+taken when those twenty are not enough. A call keeps only the low half of
+`v8`-`v15`, so the allocator treats them as clobbered by calls too, and a
+function that uses one saves and restores its `d` register next to the integer
+registers (`SALAM_NG_OFF=a64vsave` leaves them out). Twenty-eight registers
+hold a four-by-four unrolled matrix kernel without spills. A float
 constant that a loop without calls reads from read-only data is loaded once in
 front of the loop into a register the loop leaves free (at most six;
 `SALAM_NG_OFF=a64kf`). Every
@@ -91,7 +95,9 @@ of a value known to be non-negative is such a move (`SALAM_NG_OFF=a64sxz`). A
 `> 0` or `<= 0` test of a non-negative value becomes `cbnz`/`cbz`
 (`SALAM_NG_OFF=a64nz`), and a 64-bit shift or multiply feeds a 32-bit add or
 logical op without a separate instruction (`SALAM_NG_OFF=a64wfuse`). Atomics
-are `ldaxr`/`stlxr` loops.
+are `ldaxr`/`stlxr` loops. A scalar float load whose value is then copied to
+every lane, as in a matrix kernel that multiplies a row element into a whole
+vector, is one `ld1r` (`SALAM_NG_OFF=a64ld1r`).
 
 On macOS the same code goes into a Mach-O object with
 `ARM64_RELOC_BRANCH26`, `PAGE21`/`PAGEOFF12` and their GOT forms, and an
@@ -193,7 +199,12 @@ The `i686` targets reuse the x86-64 pipeline with three additions.
   non-negative becomes unsigned. Other divisions call the libgcc helpers once
   per operand pair: the quotient comes from `__divdi3` (or `__udivdi3`) and a
   remainder of the same operands is the dividend minus quotient times divisor,
-  so `n % j` next to `n / j` costs one call. An `i64` converted to a float is
+  so `n % j` next to `n / j` costs one call. Each
+  call is guarded: when the high words of both operands are zero and the
+  divisor is not, one `div` gives the result and the call is skipped
+  (`SALAM_NG_OFF=dvfast`). An `i64` that is loaded only to be stored again, as
+  in a swap of two array elements, is moved through an SSE register instead of
+  as two 32-bit halves (`SALAM_NG_OFF=i64mv`). An `i64` converted to a float is
   stored and loaded with x87 `fild`, which is exact and needs no call, unless
   range analysis shows it fits in 32 bits (then `cvtsi2sd` takes the low
   half). Variable shifts and the other conversions call libgcc. A call that
@@ -604,6 +615,9 @@ then goes through:
    bonus when the caller has at most 40 blocks (`image.BlendPixel` in a fill
    loop); bigger callers, such as an image codec's frame decoder, only grew
    and got slower with it.
+   A callee over the limit by at most 8 is still inlined at a call inside a
+   loop, in a caller of any size, so a hash map lookup goes into a large
+   `main` (`SALAM_NG_OFF=nearinl`).
    A callee too big to inline whole may still be inlined in part. When a
    function has a cheap, call-free common path that updates state and a
    region that only some calls reach and that calls out (the body of a loop
@@ -840,7 +854,9 @@ then goes through:
    float operations and `i64` to `f64` conversions in the loop, a division
    counting as eight, must number at least six on
    AArch64 and twelve on x86-64, where the adds are slower and a loop with nine
-   measured no gain (`SALAM_NG_OFF=ordfred`). AArch64 converts with one
+   measured no gain (`SALAM_NG_OFF=ordfred`). On AArch64 such a loop then
+   runs two vectors per iteration, adding in the same order
+   (`SALAM_NG_OFF=ordunr`). AArch64 converts with one
    `scvtf .2d`; SSE2 has no packed form and converts the two lanes one by one.
    Before a loop is matched, the loop vectorizer hoists pure instructions
    whose operands all come from outside the loop (an address base like
@@ -1336,7 +1352,12 @@ filter-scoring loop drops four instructions per four bytes, and
 `image_basics` 2.1 million. When vector
 registers run out, the allocator evicts the value whose next use is
 farthest away, so a kernel with sixteen accumulators keeps most of them in
-registers instead of spilling each one as a temporary arrives.
+registers instead of spilling each one as a temporary arrives. On x86 and x86-64,
+inside a loop, a value that only passes through the block, or a sum that is only
+copied to the next iteration, is evicted before a value the block reads again,
+and such a sum spills itself rather than evict one. The i686 matrix kernel then
+keeps its `b` vectors in registers and its sums in memory
+(`SALAM_NG_OFF=hotreg`).
 On x86-64 a vector that repeats one constant (a broadcast of a constant,
 or the byte mask and sign bias that narrowing stores and unsigned compares
 need) is loaded from the constant pool instead of being assembled in a general
@@ -1425,6 +1446,12 @@ It is left alone when the latch is longer than six instructions, the loop holds
 more than forty, or anything in it calls or jumps unconditionally
 (`SALAM_NG_OFF=latchfirst`).
 
+On i686 a 64-bit division by a constant that fits 32 bits runs one hardware
+divide when the high half is below the divisor and two otherwise. Both paths
+leave the results in EAX and EDX and copy them out once after they join, so the
+remainder stays in a register instead of being stored and read back
+(`SALAM_NG_OFF=divjoin`).
+
 On x86 a spilled value that an instruction only reads no longer goes through a
 scratch register when the instruction has a memory form
 (`SALAM_NG_OFF=spfold`): `cmp` with an immediate, `test r, r` (as `cmp` with
@@ -1447,7 +1474,11 @@ compare for equality with a value outside the known range of its operand folds
 (`SALAM_NG_OFF=eqrng`). Runtime unrolling skips loops that divide by a
 non-constant (`SALAM_NG_OFF=runfdiv`): the division dwarfs the branch it saves,
 and the doubled body put `_vp8_quant` over the inline limit, which is what keeps
-those folds from firing at its call sites. The vectorizer may hoist up to eight
+those folds from firing at its call sites. On 32-bit x86 it
+also skips a loop that both branches and stores inside its body
+(`SALAM_NG_OFF=rubr`): with six registers the copies spill the counters and
+array pointers, and the longest increasing subsequence benchmark ran about 1.4
+times faster left alone (the only one of the 46 benchmarks it changes). The vectorizer may hoist up to eight
 loads from an arbitrary pointer when the first iteration reaches them
 (`SALAM_NG_OFF=lvfi`), which covers the second pass of `_fdct8x8` once its first
 iteration is peeled. Counted with callgrind, all together: `image_basics` 524.85
@@ -1652,7 +1683,7 @@ ret end` at the top of a recursive AST walk) tests that parameter before
 - `SALAM_NG_DUMP=main salam build app.salam --backend=native` prints the
   optimized IR of `main`. Function names are the mangled ones you see in the
   listing, and a comma-separated list dumps several functions.
-- `SALAM_NG_OFF=gvn,ifc,slp,thread,inline,sroa,tailrec,selfinl,unroll,licm,unswitch,lle,dbits,idiom,rvec,iss,runroll,widen,sink,lhoist,mlp,ipcp,belady,aload,lsr,lcse,range,split,mmchain,inl1,afwd,lpro,lsf,scse,lpre,dtest,fch,p2div,aggbonus,rot,bitsimp,xsplit,lreas,swtab,allocep,dse,sxadd,rmw,mtie,usim,inlunr,chain,selhoist,mpre,dloop,lvec,vnarrow,shoist,asplit,pst,sfld,isite,chst,fastx,sscale,ccse,kstr,nowr,crng,jload,mxun,gbase,bcmp,mreas,dcse,aggres,tiny,kbr,paddr,izero,istore,stfwd,seltie,cpref,llphi,memaddr,vshv,lvhoist,vcount,viv,loopinl,cpelim,tord,vrev,cdown,tfold,mexit,sqself,vsign,redinv,ordfred,ldcmp,phix,selinc,wweb,wwdep,wwtr,tdup,padjmp,fnalign,dtst,zins,ndiv,niv,cmp64,adc64,rvc,avx2,rasp,hotpath,inlnest,spromo,ypack,ysum,winv,zxcmp,cpspill,scdead,yzext,uswsel,vex3,vabs,vdemor,lvnsw,vblend,xfree,lvunr,vtail,vkpool,remat,sse41,shbudg,aggphi,spfold,uifz,mulp2,lhloc,runfdiv,eqrng,lpeel,divh,lvfi,andbr,nswinf,karr,bigmul,fpneg,dvrdx,dvsel,x86idx,x86adc,x86mul,x86tst,x86inv,x86shd,x86bor,x86lf,x86mem,llmul,heapa,fminm,fpsat,bfreq,hivec,baseq,lftr,ivminus,vslot,argcap,latchfirst,nkeep`
+- `SALAM_NG_OFF=gvn,ifc,slp,thread,inline,sroa,tailrec,selfinl,unroll,licm,unswitch,lle,dbits,idiom,rvec,iss,runroll,widen,sink,lhoist,mlp,ipcp,belady,aload,lsr,lcse,range,split,mmchain,inl1,afwd,lpro,lsf,scse,lpre,dtest,fch,p2div,aggbonus,rot,bitsimp,xsplit,lreas,swtab,allocep,dse,sxadd,rmw,mtie,usim,inlunr,chain,selhoist,mpre,dloop,lvec,vnarrow,shoist,asplit,pst,sfld,isite,chst,fastx,sscale,ccse,kstr,nowr,crng,jload,mxun,gbase,bcmp,mreas,dcse,aggres,tiny,kbr,paddr,izero,istore,stfwd,seltie,cpref,llphi,memaddr,vshv,lvhoist,vcount,viv,loopinl,cpelim,tord,vrev,cdown,tfold,mexit,sqself,vsign,redinv,ordfred,ldcmp,phix,selinc,wweb,wwdep,wwtr,tdup,padjmp,fnalign,dtst,zins,ndiv,niv,cmp64,adc64,rvc,avx2,rasp,hotpath,inlnest,spromo,ypack,ysum,winv,zxcmp,cpspill,scdead,yzext,uswsel,vex3,vabs,vdemor,lvnsw,vblend,xfree,lvunr,vtail,vkpool,remat,sse41,shbudg,aggphi,spfold,uifz,mulp2,lhloc,runfdiv,eqrng,lpeel,divh,lvfi,andbr,nswinf,karr,bigmul,fpneg,dvrdx,dvsel,x86idx,x86adc,x86mul,x86tst,x86inv,x86shd,x86bor,x86lf,x86mem,llmul,heapa,fminm,fpsat,bfreq,hivec,baseq,lftr,ivminus,vslot,argcap,latchfirst,nkeep,hotreg,ordunr,divjoin`
   turns optimizer passes off, which is the quickest way to find the pass
   behind a wrong result. `lcse` is the load part of value numbering and
   `split` the loop live-range splitting in the allocator and `rasp` the

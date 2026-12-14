@@ -241,9 +241,9 @@ object Host {
         val a = activity ?: return 0
         return try {
             val cm = a.getSystemService(android.content.Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager ?: return 0
-            if (!netWatching && android.os.Build.VERSION.SDK_INT >= 24) {
+            if (!netWatching) {
                 netWatching = true
-                cm.registerDefaultNetworkCallback(object : android.net.ConnectivityManager.NetworkCallback() {
+                val watcher = object : android.net.ConnectivityManager.NetworkCallback() {
                     override fun onAvailable(network: android.net.Network) {
                         nativeDevice(4)
                     }
@@ -255,7 +255,12 @@ object Host {
                     override fun onCapabilitiesChanged(network: android.net.Network, caps: android.net.NetworkCapabilities) {
                         nativeDevice(4)
                     }
-                })
+                }
+                if (android.os.Build.VERSION.SDK_INT >= 24) {
+                    cm.registerDefaultNetworkCallback(watcher)
+                } else {
+                    cm.registerNetworkCallback(android.net.NetworkRequest.Builder().build(), watcher)
+                }
             }
             if (android.os.Build.VERSION.SDK_INT < 23) return olderNetwork(cm)
             val n = cm.activeNetwork ?: return 0
@@ -493,12 +498,25 @@ object Host {
 
     private const val CHANNEL = "salam_default"
 
-    private fun notificationsOn(nm: android.app.NotificationManager): Boolean =
-        android.os.Build.VERSION.SDK_INT < 24 || nm.areNotificationsEnabled()
+    private fun notificationsOn(c: android.content.Context): Boolean {
+        if (android.os.Build.VERSION.SDK_INT >= 24) {
+            val nm = c.getSystemService(android.content.Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
+            return nm.areNotificationsEnabled()
+        }
+        return try {
+            val ops = c.getSystemService(android.content.Context.APP_OPS_SERVICE) as android.app.AppOpsManager
+            val cls = android.app.AppOpsManager::class.java
+            val check = cls.getMethod("checkOpNoThrow", Integer.TYPE, Integer.TYPE, String::class.java)
+            val op = cls.getDeclaredField("OP_POST_NOTIFICATION").get(null) as Int
+            val mode = check.invoke(ops, op, c.applicationInfo.uid, c.packageName) as Int
+            mode == android.app.AppOpsManager.MODE_ALLOWED
+        } catch (e: Exception) {
+            true
+        }
+    }
 
     private fun notificationAllowed(c: android.content.Context): Boolean {
-        val nm = c.getSystemService(android.content.Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
-        if (!notificationsOn(nm)) return false
+        if (!notificationsOn(c)) return false
         if (android.os.Build.VERSION.SDK_INT >= 33) {
             return c.checkSelfPermission("android.permission.POST_NOTIFICATIONS") == android.content.pm.PackageManager.PERMISSION_GRANTED
         }
@@ -752,8 +770,7 @@ object Host {
     fun permState(name: String): Int {
         val a = activity ?: return 0
         if (name == "notifications" && android.os.Build.VERSION.SDK_INT < 33) {
-            val nm = a.getSystemService(android.content.Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
-            return if (notificationsOn(nm)) 1 else 2
+            return if (notificationsOn(a)) 1 else 2
         }
         val perms = androidPermissions(name)
         if (perms.isEmpty()) return 2

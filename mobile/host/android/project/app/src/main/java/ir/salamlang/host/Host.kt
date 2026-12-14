@@ -394,7 +394,22 @@ object Host {
             if (android.os.Build.VERSION.SDK_INT >= 30) {
                 lm.getCurrentLocation(provider, null, a.mainExecutor) { l -> done(l) }
             } else {
-                lm.requestSingleUpdate(provider, { l -> done(l) }, android.os.Looper.getMainLooper())
+                val listener = object : android.location.LocationListener {
+                    override fun onLocationChanged(location: android.location.Location) {
+                        done(location)
+                    }
+
+                    @Deprecated("Deprecated in Java")
+                    override fun onStatusChanged(name: String?, status: Int, extras: android.os.Bundle?) {
+                    }
+
+                    override fun onProviderEnabled(provider: String) {
+                    }
+
+                    override fun onProviderDisabled(provider: String) {
+                    }
+                }
+                lm.requestSingleUpdate(provider, listener, android.os.Looper.getMainLooper())
             }
         } catch (e: Exception) {
             return false

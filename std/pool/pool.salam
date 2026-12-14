@@ -220,6 +220,51 @@ func enqueue(sp: State*, task: func ()): bool:
     ret true
 end
 
+func has_worker(sp: State*): bool:
+    s := sp[0]
+    c := s.c
+    if c[C_LIVE] > 0:
+        ret true
+    end
+    h := spawn(pool_worker, sp)
+    if h == 0:
+        ret false
+    end
+    s.handles[0] = h
+    c[C_LIVE] = 1
+    ret true
+end
+
+func offer(p: Pool, task: func (), stranded &: bool): bool:
+    sp := p.state as State*
+    s := sp[0]
+    c := s.c
+    sync.Lock(s.mu)
+    until c[C_COUNT] >= c[C_CAP] and c[C_STOP] == 0:
+        sync.WaitCond(s.nonfull, s.mu)
+    end
+    if c[C_STOP] != 0:
+        sync.Unlock(s.mu)
+        ret false
+    end
+    if not has_worker(sp):
+        stranded = true
+        sync.Unlock(s.mu)
+        ret false
+    end
+    enqueue(sp, task)
+    sync.Unlock(s.mu)
+    ret true
+end
+
+func submit_or_inline(p: Pool, task: func ()):
+    mut stranded := false
+    _queued := offer(p, task, stranded)
+    if stranded:
+        task()
+    end
+end
+
 func default_pool(): Pool:
     until atomic_load(g_ready) != 2:
         if atomic_cas(g_ready, 0 as i64, 1 as i64):
@@ -343,8 +388,13 @@ pub func ParallelFor(n: i64, workers: i64, body: func (i64)):
     mut ts := Vector {} as Vector<thread.Thread>
     mut k := 0 as i64
     until k < w:
-        ts = thread.Collect(ts, spawn(range_worker, rp))
+        h := spawn(range_worker, rp)
+        if h == 0: break end
+        ts = thread.Collect(ts, h)
         k++
+    end
+    if k == 0:
+        range_worker(rp)
     end
     thread.JoinAll(ts)
     ts.Free()
@@ -410,20 +460,8 @@ end
 @en "Submit"
 @fa "ارسال"
 pub func Submit(p: Pool, task: func ()): bool:
-    sp := p.state as State*
-    s := sp[0]
-    c := s.c
-    sync.Lock(s.mu)
-    until c[C_COUNT] >= c[C_CAP] and c[C_STOP] == 0:
-        sync.WaitCond(s.nonfull, s.mu)
-    end
-    if c[C_STOP] != 0:
-        sync.Unlock(s.mu)
-        ret false
-    end
-    enqueue(sp, task)
-    sync.Unlock(s.mu)
-    ret true
+    mut _stranded := false
+    ret offer(p, task, _stranded)
 end
 
 @en "TrySubmit"
@@ -433,7 +471,7 @@ pub func TrySubmit(p: Pool, task: func ()): bool:
     s := sp[0]
     c := s.c
     sync.Lock(s.mu)
-    if c[C_STOP] != 0 or c[C_COUNT] >= c[C_CAP]:
+    if c[C_STOP] != 0 or c[C_COUNT] >= c[C_CAP] or not has_worker(sp):
         sync.Unlock(s.mu)
         ret false
     end
@@ -524,7 +562,7 @@ end
 @en "Go"
 @fa "برو"
 pub func Go(task: func ()):
-    Submit(default_pool(), task)
+    submit_or_inline(default_pool(), task)
 end
 
 @en "GoWait"
@@ -584,7 +622,7 @@ end
 @fa "ناهمزمان"
 pub func Async(p: Pool, task_fn: func () i64): Future:
     f := future_new()
-    Submit(p, (): future_run(f, task_fn) end)
+    submit_or_inline(p, (): future_run(f, task_fn) end)
     ret f
 end
 
@@ -592,7 +630,7 @@ end
 @fa "ناهمزمان متن"
 pub func AsyncStr(p: Pool, task_fn: func () str): Future:
     f := future_new()
-    Submit(p, (): future_run_str(f, task_fn) end)
+    submit_or_inline(p, (): future_run_str(f, task_fn) end)
     ret f
 end
 
@@ -614,7 +652,7 @@ end
 @fa "ناهمزمان با خطا"
 pub func AsyncErr(p: Pool, task_fn: func () i64 throw): Future:
     f := future_new()
-    Submit(p, (): future_run_err(f, task_fn) end)
+    submit_or_inline(p, (): future_run_err(f, task_fn) end)
     ret f
 end
 
@@ -652,7 +690,7 @@ pub func StartTask<T>(p: Pool, _witness: T, task_fn: func () T): Task<T>:
     t.done = mem.AllocateZeroed(8 as u64) as i64*
     t.mu = sync.NewMutex()
     t.cv = sync.NewCondVar()
-    Submit(p, (): task_run(t, task_fn) end)
+    submit_or_inline(p, (): task_run(t, task_fn) end)
     ret t
 end
 

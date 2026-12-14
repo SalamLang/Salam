@@ -518,7 +518,7 @@ Because the `manual` stage, `prek-audit.toml`, and `prek-infra.toml` run separat
 
 ## 🧭 Breaking changes and design proposals
 
-Salam is before 1.0. [docs/STABILITY.md](docs/STABILITY.md) says what a release may break, how a breaking change is announced under "Behaviour changes" in `CHANGELOG.md`, and when a `salam check --fix` migration is expected. A change to the language, a new top-level std package or an incompatible change to the command line starts with an RFC: see [docs/design/RFC_PROCESS.md](docs/design/RFC_PROCESS.md).
+Salam is before 1.0. [docs/STABILITY.md](docs/STABILITY.md) says what a release may break, how a breaking change is announced under "Behaviour changes" in `CHANGELOG.md`, and when a `salam check --fix` migration is expected. A change to the language, a new top-level std package or an incompatible change to the command line starts with an RFC: see [docs/design/RFC_PROCESS.md](docs/design/RFC_PROCESS.md). An idea can start as a proposal issue, and [GOVERNANCE.md](GOVERNANCE.md) says who decides.
 
 ## 📦 Adding to the standard library
 
@@ -555,7 +555,7 @@ Every pull request triggers a suite of automated checks. Understanding what runs
 | **Editor - Build Playground**     | Builds the WebAssembly playground bundle on pull requests to catch editor or compiler integration regressions before merge.                                                                                                                              |
 | **Books - Build & Validate PDFs** | Builds the language books and verifies the generated PDFs.                                                                                                                                                                                               |
 | **Prek Standard Hooks**           | Runs `prek run --all-files` on Ubuntu, macOS, and Windows to verify formatting, spelling, linting, and security checks defined in `prek.toml`.                                                                                                           |
-| **Prek Manual Hooks**             | Runs the `manual`-stage hooks (e.g. `shfmt`, `chmod`) across the same platform matrix.                                                                                                                                                                   |
+| **Prek Manual Hooks**             | Runs the `manual`-stage hooks (e.g. `shfmt`, `chmod`, `cargo-fmt`) across the same platform matrix.                                                                                                                                                      |
 | **Prek Audit Hooks**              | Runs `prek run --all-files --config prek-audit.toml` across the same platform matrix to perform security-focused audit checks defined in `prek-audit.toml`.                                                                                              |
 | **Prek Infra Hooks**              | Runs `prek run --all-files --config prek-infra.toml` across the same platform matrix to perform infrastructure and dependency audit checks defined in `prek-infra.toml`.                                                                                 |
 | **Prek Hook Updates**             | Runs `prek update --freeze --check` on each prek config every Monday and on pull requests that change them, and fails when a hook has a newer release past the cooldown.                                                                                 |

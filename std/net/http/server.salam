@@ -16,6 +16,7 @@ package http
 import net.router
 import net.internal.rawsock
 import mem
+import io
 import tls
 
 if SALAM_OS_WINDOWS:
@@ -26,6 +27,18 @@ else:
     extern:
         func pthread_create(thread: void *, attr: void *, start: void *, arg: void *): int
         func pthread_detach(thread: u64): int
+    end
+end
+
+if not SALAM_OS_WINDOWS and not SALAM_OS_WASM:
+    extern:
+        func fork(): int
+        func getppid(): int
+        func getpid(): int
+        func kill(pid: int, sig: int): int
+        func waitpid(pid: int, status: void *, options: int): int
+        func sleep(seconds: u32): u32
+        func _exit(code: int)
     end
 end
 
@@ -43,19 +56,22 @@ end
 
 if SALAM_OS_WINDOWS:
     export:
-        func salam_spawn_fn_i64(fn: i64, arg: i64):
-            _h := _beginthread(fn as void *, 0 as u32, arg as void *)
+        func salam_spawn_fn_i64(fn: i64, arg: i64): bool:
+            h := _beginthread(fn as void *, 0 as u32, arg as void *)
+            ret h != (0 as usize) and h != (-(1 as usize))
         end
     end
 else:
     export:
-        func salam_spawn_fn_i64(fn: i64, arg: i64):
+        func salam_spawn_fn_i64(fn: i64, arg: i64): bool:
             t := mem.Allocate(8 as u64)
-            if pthread_create(t, null, fn as void *, arg as void *) == 0:
+            started := pthread_create(t, null, fn as void *, arg as void *) == 0
+            if started:
                 tp := t as i64 *
                 pthread_detach(tp[0] as u64)
             end
             mem.Free(t)
+            ret started
         end
     end
 end
@@ -78,9 +94,86 @@ func _accept_loop(packed: i64):
         cfd := _net_accept(lfd)
         if cfd >= 0:
             if not (events and _ev_adopt(slot, cfd, ctl)):
-                salam_spawn_fn_i64(_web_conn_handler, _srv_pack(slot, cfd))
+                if not salam_spawn_fn_i64(_web_conn_handler, _srv_pack(slot, cfd)):
+                    _net_close(cfd)
+                end
             end
         end
+    end
+end
+
+func _serve_background(slot: int, lfd: i64): bool:
+    if salam_spawn_fn_i64(_accept_loop, _srv_pack(slot, lfd)):
+        ret true
+    end
+    rawsock.Close(rawsock.FromFd(lfd))
+    _srv_unclaim(slot)
+    ret false
+end
+
+if not SALAM_OS_WINDOWS and not SALAM_OS_WASM:
+    func _thread_probe():
+        sleep(0 as u32)
+    end
+
+    func _threads_start(): bool:
+        h := spawn(_thread_probe)
+        if h == 0:
+            ret false
+        end
+        join(h)
+        ret true
+    end
+
+    func _worker_watch(parent: i64):
+        until true:
+            sleep(1 as u32)
+            if getppid() as i64 != parent:
+                _exit(0)
+            end
+        end
+    end
+
+    func _fork_workers(count: int, kids &: Vector<int>): bool:
+        parent := getpid() as i64
+        mut i := 1
+        until i < count:
+            pid := fork()
+            if pid < 0:
+                ret false
+            end
+            if pid == 0:
+                _worker = true
+                if not salam_spawn_fn_i64(_worker_watch, parent):
+                    _exit(1)
+                end
+                ret true
+            end
+            kids.Push(pid)
+            i++
+        end
+        ret true
+    end
+    func _abandon_workers(kids: Vector<int>):
+        if _worker:
+            _exit(1)
+        end
+        each pid in kids:
+            kill(pid, 9)
+            waitpid(pid, null, 0)
+        end
+    end
+else:
+    func _threads_start(): bool:
+        ret true
+    end
+
+    func _fork_workers(count: int, kids &: Vector<int>): bool:
+        ret count + kids.Len() <= 1
+    end
+
+    func _abandon_workers(kids: Vector<int>):
+        if kids.Len() > 0: ret end
     end
 end
 
@@ -149,8 +242,7 @@ pub func RunBackground(s: Server): bool:
             rawsock.Close(rawsock.FromFd(lfd))
             ret false
         end
-        salam_spawn_fn_i64(_accept_loop, _srv_pack(slot, lfd))
-        ret true
+        ret _serve_background(slot, lfd)
     end
 end
 
@@ -171,7 +263,46 @@ pub func RunBackgroundPort(s: Server): int:
             ret 0
         end
         port := rawsock.LocalPort(rawsock.FromFd(lfd))
-        salam_spawn_fn_i64(_accept_loop, _srv_pack(slot, lfd))
+        if not _serve_background(slot, lfd):
+            ret 0
+        end
+        ret port
+    end
+end
+
+@en "IsWorker"
+@fa "کارگر است"
+pub func IsWorker(): bool:
+    ret _worker
+end
+
+@en "RunBackgroundWorkers"
+@fa "اجرا در پس زمینه با کارگر"
+pub func RunBackgroundWorkers(s: Server, workers: int): int:
+    if workers <= 1:
+        ret RunBackgroundPort(s)
+    else not _threads_start():
+        ret 0
+    else:
+        lfd := _bind(s)
+        if lfd < 0:
+            ret 0
+        end
+        slot := _srv_claim(s.router, s.hide_tokens, s.access_log)
+        if slot < 0:
+            rawsock.Close(rawsock.FromFd(lfd))
+            ret 0
+        end
+        port := rawsock.LocalPort(rawsock.FromFd(lfd))
+        mut kids := Vector {} as Vector<int>
+        defer kids.Free()
+        if not _fork_workers(workers, kids):
+            io.EPrintln("salam server: cannot start worker processes, running with fewer")
+        end
+        if not _serve_background(slot, lfd):
+            _abandon_workers(kids)
+            ret 0
+        end
         ret port
     end
 end

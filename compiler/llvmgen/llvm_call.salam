@@ -38,7 +38,8 @@ func libc_size_param(fname: str, i: int): bool:
     end
     if str.Equals(
         fname, "write"
-    ) or str.Equals(fname, "read") or str.Equals(fname, "send") or str.Equals(fname, "recv"):
+    ) or str.Equals(fname, "read") or str.Equals(fname, "send") or str.Equals(fname, "recv") or
+        str.Equals(fname, "sendto") or str.Equals(fname, "recvfrom"):
         ret i == 2
     end
     if str.Equals(fname, "fread") or str.Equals(fname, "fwrite"):
@@ -92,6 +93,9 @@ func emit_arg(
     mut ty := ty_of(v, s, a, pts)
     mut ref2 := conv(v, s, a, val, pts)
     if i < sg.params.Len() and sig_is_extern(s, a, sig):
+        if str.Equals(pts, "str") and not at.IsNullValue(a, arg):
+            ref2 = lv_text(v, ref2)
+        end
         exa := ex_param(v, s, a, sig, i)
         if exa.mode != EXM_NONE:
             ex_emit_arg(v, ab, exa, ty, ref2)
@@ -213,13 +217,9 @@ func call_user(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int, nm: str): Llv:
     end
     sig := pick_overload(v, s, a, fsym, n)
     ensure_fn(v, s, a, sm.SigAt(s, sig).decl, 0, v.pkg_scope)
-    nn := at.Get(a, n)
     cname := sig_is_extern(s, a, sig) ? at.Get(a, sm.SigAt(s, sig).decl).name : ""
     mut ab := irb.NewArgs()
-    repeat nn.list.Len() in i:
-        emit_arg(v, s, a, ab, nn.list.Get(i), n, sig, i, cname)
-    end
-    fill_defaults(v, s, a, ab, n, sig)
+    lv_call_args(v, s, a, ab, n, sig, cname, 0)
     argsx := ab
     rts := sm.ToString(s, sm.SigAt(s, sig).ret_type)
 
@@ -258,12 +258,16 @@ func call_user(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int, nm: str): Llv:
 end
 
 func lv_extern_io_pre(v &: Lv, nm: str): int:
-    if v.freestanding:
-        ret 0
-    end
     k := cg.ExternIoKind(nm)
     wr := cg.StdioWriter(nm)
     if k == 0 and not wr:
+        ret 0
+    end
+    ret lv_stdio_pre(v, k, wr)
+end
+
+func lv_stdio_pre(v &: Lv, k: int, wr: bool): int:
+    if v.freestanding:
         ret 0
     end
     if v.single_threaded:
@@ -324,9 +328,25 @@ func len_of(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int, arg: int): Llv:
         ret make_llv(co.I64Toa(klen), "i32")
     end
     val2 := lv_expr(v, s, a, arg)
-    l2 := new_tmp(v)
-    irb.Call(v.ib, l2, v.usize, "@strlen", irb.Args1("ptr", val2.ref))
-    ret make_llv(usize_to_i32(v, l2), "i32")
+    ret make_llv(usize_to_i32(v, lv_strlen(v, val2.ref)), "i32")
+end
+
+func lv_text(v &: Lv, ref: str): str:
+    if str.StartsWith(ref, "@"):
+        ret ref
+    end
+    isnull := new_tmp(v)
+    irb.Icmp(v.ib, isnull, "eq", "ptr", ref, "null")
+    text := new_tmp(v)
+    irb.Select(v.ib, text, isnull, "ptr", strconst(v, ""), ref)
+    ret text
+end
+
+func lv_strlen(v &: Lv, ref: str): str:
+    text := lv_text(v, ref)
+    n := new_tmp(v)
+    irb.Call(v.ib, n, v.usize, "@strlen", irb.Args1("ptr", text))
+    ret n
 end
 
 func call_len(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int): Llv:
@@ -334,33 +354,43 @@ func call_len(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int): Llv:
 end
 
 func emit_call(
-    v &: Lv, s &: sm.Sema, a &: at.Ast, n: int, sig: int, lty: str, lval: str, fname: str, rts: str
+    v &: Lv,
+    s &: sm.Sema,
+    a &: at.Ast,
+    n: int,
+    sig: int,
+    lty: str,
+    lval: str,
+    fname: str,
+    rts: str,
+    late_recv: int = 0
 ): Llv:
-    nn := at.Get(a, n)
     mut ab := irb.NewArgs()
     if str.Len(lty) > 0:
         irb.ArgAdd(ab, lty, lval)
     end
-    repeat nn.list.Len() in i:
-        emit_arg(v, s, a, ab, nn.list.Get(i), n, sig, i, fname)
-    end
-    fill_defaults(v, s, a, ab, n, sig)
+    lv_call_args(v, s, a, ab, n, sig, fname, late_recv)
     argsx := ab
     callty := ex_va_callty(v, s, a, sig, fname)
     is_ext := sig_is_extern(s, a, sig)
     cc := is_ext ? ex_call_cc(v, s, a, sig, fname) : ""
+    iok := is_ext ? lv_extern_io_pre(v, fname) : 0
     if str.Equals(rts, "void"):
         irb.CallX(v.ib, "", cc, "void", callty, gsym(fname), argsx)
+        lv_extern_io_post(v, iok)
         ret make_llv("0", "void")
     end
     if is_ext:
         exr := ex_ret(v, s, a, sig)
         if exr.mode != EXM_NONE:
-            ret ex_emit_call(v, s, a, exr, rts, cc, callty, gsym(fname), argsx)
+            rv := ex_emit_call(v, s, a, exr, rts, cc, callty, gsym(fname), argsx)
+            lv_extern_io_post(v, iok)
+            ret rv
         end
     end
     r := new_tmp(v)
     irb.CallX(v.ib, r, cc, ty_of(v, s, a, rts), callty, gsym(fname), argsx)
+    lv_extern_io_post(v, iok)
     ret make_llv(r, rts)
 end
 
@@ -390,12 +420,9 @@ func call_pkg(
     fname := is_ext ? at.Get(a, sm.SigAt(s, sig).decl).name : mangle_in(
         v, s, own_pkg, "", fname_, sig
     )
-    iok := is_ext ? lv_extern_io_pre(v, fname) : 0
-    rv := emit_call(
+    ret emit_call(
         v, s, a, n, sig, "", "", fname, sm.ToString(s, sm.SigAt(s, sig).ret_type)
     )
-    lv_extern_io_post(v, iok)
-    ret rv
 end
 
 func runtime_fn(s &: sm.Sema, name: str, out_pk &: int): int:

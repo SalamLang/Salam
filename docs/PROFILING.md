@@ -1,27 +1,29 @@
 # Benchmark and Profiling Features
 
-This file covers three things: a monotonic clock, compiler self-profiling,
-and two features that are designed but not built yet (program profiling and a
-benchmark harness).
+This file covers four things: a monotonic clock, compiler self-profiling,
+the sampling profiler `salam profile`, and two features that are designed but
+not built yet (instrumentation profiling and a benchmark harness).
 
 ## Status
 
-| Part                                                         | State                                                                                                                                |
-| ------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------ |
-| §1 Monotonic clock (`std/time`, the compiler's own clock)    | **Implemented**                                                                                                                      |
-| §2 Compiler self-profiling (`--time-report`, `--time-trace`) | **Implemented** in `compiler/prof_self.salam`                                                                                        |
-| §3 Program profiling (`--profile`, `salam prof`, `std/prof`) | Designed, not implemented: `salam build --profile` is an unknown option, `salam prof` an unknown command, and there is no `std/prof` |
-| §4 Benchmark harness (`std/bench`, `salam bench`)            | Designed, not implemented: there is no `std/bench` and no `salam bench`                                                              |
+| Part                                                                 | State                                                                                                                                |
+| -------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| §1 Monotonic clock (`std/time`, the compiler's own clock)            | **Implemented**                                                                                                                      |
+| §2 Compiler self-profiling (`--time-report`, `--time-trace`)         | **Implemented** in `compiler/prof_self.salam`                                                                                        |
+| §3 Sampling profiler (`salam profile`, `std/flamegraph`)             | **Implemented** for Linux with `perf`; other systems can only draw samples recorded elsewhere                                        |
+| §4 Instrumentation profiling (`--profile`, `salam prof`, `std/prof`) | Designed, not implemented: `salam build --profile` is an unknown option, `salam prof` an unknown command, and there is no `std/prof` |
+| §5 Benchmark harness (`std/bench`, `salam bench`)                    | Designed, not implemented: there is no `std/bench` and no `salam bench`                                                              |
 
 An earlier version of this document specified every item twice, once for the
 C compiler in `c/src/` and once for the self-hosted compiler in `compiler/`,
 because the two had to stay in parity. The C compiler was deleted in #1546.
 Everything below is about the self-hosted compiler only.
 
-Until §3 exists, profile a program with the usual native tools on a
-`salam build -g` binary: `perf`, `valgrind --tool=callgrind`, Instruments or
-Visual Studio. `salam debug` builds with `-g` and starts GDB or LLDB, and
-`salam memcheck` runs a program under Valgrind or AddressSanitizer.
+`salam profile` (§3) samples a program. For anything it does not cover, run the
+usual native tools on a `salam build -g` binary: `perf`,
+`valgrind --tool=callgrind`, Instruments or Visual Studio. `salam debug` builds
+with `-g` and starts GDB or LLDB, and `salam memcheck` runs a program under
+Valgrind or AddressSanitizer.
 
 ---
 
@@ -55,7 +57,7 @@ backwards. So the timing code uses a monotonic clock.
 `tests/en/stdlib/mono_clock_demo.salam` checks the clock.
 
 `benchmark/bench/timing.salam`, the cross-language suite's timer, still
-reads `time.NowNanos()`; moving it to `time.MonoNanos()` is open (see §4.6).
+reads `time.NowNanos()`; moving it to `time.MonoNanos()` is open (see §5.6).
 
 ### 1.2 The compiler's own clock
 
@@ -194,12 +196,121 @@ released compiler and one built from a branch.
 
 ---
 
-## 3. Program profiling (design, not implemented)
+## 3. Sampling profiler (implemented)
 
-Nothing in this section exists yet. The function names below are the ones
-in `compiler/` today and are the places the design would change.
+### 3.1 Usage
 
-### 3.1 Modes
+```sh
+salam profile app.salam                    # build, sample, draw
+salam profile . -- --port=8080             # a project; arguments after -- go to the program
+salam profile stacks.folded                # draw folded stacks
+salam profile perf.txt --svg=out.svg       # draw saved 'perf script' output
+```
+
+The command builds with the native backend, release optimisation and DWARF line
+information, runs the program under `perf record`, reads the samples back with
+`perf script`, and writes `NAME.flame.svg` in the current directory together
+with a table of the hottest functions on stdout:
+
+```text
+  self%  total%      self     total  function
+  ...
+```
+
+_self_ counts the samples in which a function was running, _total_ the samples
+in which it was on the stack, once per sample even for a recursive function.
+
+| Option               | Meaning                                                       |
+| -------------------- | ------------------------------------------------------------- |
+| `--svg=FILE`         | where to write the graph (default `NAME.flame.svg`)           |
+| `--folded=FILE`      | also write folded stacks                                      |
+| `--top=N`            | rows of the table (default 15, 0 for all)                     |
+| `--freq=HZ`          | samples per second (default 999)                              |
+| `--event=NAME`       | perf event (default `cpu-clock`)                              |
+| `--stack-size=BYTES` | stack bytes copied per sample (default 16384, at most 65528)  |
+| `--no-inline`        | keep inlined functions inside their callers                   |
+| `--output=FILE`      | keep the profiled program                                     |
+| `--keep-temp`        | keep `perf.data`, the `perf script` text and the symbol table |
+
+The graph is one SVG file with its own style and script: hover a frame for its
+numbers, click to zoom, search by regular expression. Open it in a browser; an
+image viewer shows it without the interaction. Names that start with a right to
+left letter are laid out right to left.
+
+### 3.2 What is measured
+
+The default event `cpu-clock` samples CPU time. A program that waits for input,
+sleeps or blocks on the network collects no samples for that time, so the graph
+is not a wall-clock picture. `cpu-clock` also works in virtual machines, where
+the hardware `cycles` counter is often missing.
+
+### 3.3 Call stacks
+
+Salam's native x86-64 code keeps no frame pointer, so `perf record` is run with
+`--call-graph=dwarf`: each sample carries a copy of the top of the stack, and
+`perf` unwinds it with the `.eh_frame` tables that a `-g` build writes. Two
+limits follow:
+
+- A stack deeper than the copy (`--stack-size`) is cut at the far end, so deep
+  recursion shows frames that never reach `main`.
+- The few assembly stubs of the startup code and of the Salam C library have no
+  unwind entry. A sample taken inside one can lose its callers.
+
+### 3.4 Names
+
+`perf` sees linker symbols such as `salam_util_Fib_i32`, and a Persian name is
+written there as hexadecimal bytes. The compiler writes a table from each symbol
+to the name and line in the source (`compiler/driver/driver_symbols.salam`, from
+the debug metadata the native backend reads), and the command relabels the
+samples with it: `util.Fib`, `Walker.Walk`, `جمع آوری`, each with `file:line`.
+The line is where the function is declared, not the line that was running.
+Overloads that would share a name carry their parameter types, as in
+`add(i32,i32)`.
+
+With inline expansion `perf` asks `addr2line` for the inlined frames, which
+carry only the bare source name. When two functions share that name, such a
+frame keeps it without a type or package and without a location. `--no-inline`
+avoids this at the price of losing the inlined functions.
+
+A file given on the command line is named from a `symbols.tsv` in the same
+directory, which is how the directory `--keep-temp` leaves behind draws the same
+graph again. Without one its symbols are only decoded (`salam_` names keep their
+mangled form apart from non-ASCII text).
+
+### 3.5 Where it does not record
+
+| Situation                                              | What the command says                                   |
+| ------------------------------------------------------ | ------------------------------------------------------- |
+| macOS, Windows, BSD                                    | recording needs Linux `perf`; how to draw folded stacks |
+| `perf` not installed                                   | the install command for common distributions            |
+| `kernel.perf_event_paranoid` 3 or 4 (or a probe fails) | what `perf` said and the `sysctl` to run                |
+| no samples                                             | to give the program more work or raise `--freq`         |
+
+No graph is written in any of these cases.
+
+### 3.6 The library
+
+`std/flamegraph` (Persian `نمودار شعله`) holds the parsers and the renderer, so
+a program can draw its own stacks: `ParseFolded`, `ParsePerfScript`, `Parse`,
+and a `Profile` with `Add`, `Relabel`, `Folded`, `Hottest`, `Table` and `Svg`.
+
+### 3.7 Tests
+
+`tests/en/stdlib/flamegraph_parse.salam` and its Persian twin cover the parsers,
+the table and the SVG on fixed input, on every platform that runs the test
+suite. `tools/bash/profile-check.sh` runs the whole command against a real
+`perf`; `.github/workflows/profile-check.yml` runs it on a Linux runner when the
+profiler changes.
+
+---
+
+## 4. Instrumentation profiling (design, not implemented)
+
+Nothing in this section exists yet. It counts every call, which sampling (§3)
+cannot, and it would work on every platform. The function names below are the
+ones in `compiler/` today and are the places the design would change.
+
+### 4.1 Modes
 
 ```
 salam build --profile          # same as --profile=fn
@@ -211,7 +322,7 @@ salam build --profile=off      # explicit off, for overriding a config file
 
 `--profile=sample` is reserved and rejected with "not implemented yet" so the
 flag space is stable. `salam run --profile=...` works too; with
-`--backend=vm` it uses the interpreter path in §3.5.
+`--backend=vm` it uses the interpreter path in §4.5.
 
 Companion flags:
 
@@ -224,7 +335,7 @@ Companion flags:
 `std/prof` itself and `std/core`, `std/mem`, `std/time` are always excluded;
 instrumenting the profiler's own clock reads is an infinite regress.
 
-### 3.2 The runtime lives in Salam
+### 4.2 The runtime lives in Salam
 
 The profiling runtime is **`std/prof/prof.salam`**, a normal Salam package.
 The driver adds it to the build when `--profile` is on, the same way it
@@ -247,9 +358,9 @@ end
 Writing the runtime in Salam means the C backend, the LLVM backend, the
 native backend and the interpreter all run the same code, and it can be
 tested as an ordinary package before any code generator changes. The JS
-backend is the exception (§3.5).
+backend is the exception (§4.5).
 
-### 3.3 `std/prof` API
+### 4.3 `std/prof` API
 
 Two layers. The lower layer is what the code generators call; the upper layer
 is for profiling a region by hand.
@@ -309,7 +420,7 @@ and the report prints a warning line.
 entry function. Programs that call `os.Exit()` need an at-exit hook in
 `std/os` that `prof` registers into.
 
-### 3.4 Code generator instrumentation
+### 4.4 Code generator instrumentation
 
 **Where.** `cg_function` in `compiler/codegen/codegen_decl.salam` emits the
 `Enter` call after the prologue. Every exit from a function body already
@@ -347,7 +458,7 @@ added by the code generator would be stripped. The driver must call
   as `<parent>.lambda@<line>`;
 - instrument the entry function itself, so the report has a 100% root.
 
-### 3.5 Other backends
+### 4.5 Other backends
 
 **LLVM and native.** `emit_function` / `emit_function_body` in
 `compiler/llvmgen/llvm_decl.salam` emit `call void @<prof.Enter>(i32 <id>)`
@@ -370,7 +481,7 @@ instrument, not the call sites. The interpreter keeps a private copy of the
 not care which backend produced a profile. `salam run --backend=vm --profile` is the
 cheapest piece to ship first: no code generation changes at all.
 
-### 3.6 Profile file format
+### 4.6 Profile file format
 
 `salam.prof` is text: at most a few thousand lines, and people will grep and
 diff it.
@@ -399,7 +510,7 @@ the header is order-independent key-value pairs up to the first `#`. Names
 are printed in the source language of the definition, so a Persian program's
 profile shows Persian names.
 
-### 3.7 `salam prof` command
+### 4.7 `salam prof` command
 
 A new `CMD_PROF` constant in `compiler/driver/driver.salam` (next to
 `CMD_DOC` and the others), dispatched in `dispatch_command`, with options in
@@ -446,7 +557,7 @@ frames, and a report that sums to 70% without saying why is not trusted.
 It exits 1 when a function regresses by more than `--threshold=P` (no
 gating unless asked).
 
-### 3.8 Overhead
+### 4.8 Overhead
 
 To be measured on `benchmark/programs/01_fib_recursive`, the call-heavy
 worst case. Expected: `count` 1.5x to 2x, `fn` 4x to 8x (two clock reads per
@@ -457,9 +568,9 @@ collection.
 
 ---
 
-## 4. Benchmark harness (design, not implemented)
+## 5. Benchmark harness (design, not implemented)
 
-### 4.1 `std/bench`
+### 5.1 `std/bench`
 
 A new package modeled on Go's `testing.B`:
 
@@ -515,7 +626,7 @@ func BenchFibRecursive(b &: bench.B):
 end
 ```
 
-### 4.2 `Keep`
+### 5.2 `Keep`
 
 At `-O2`/`-O3` a loop whose result is discarded is deleted, and the
 benchmark measures an empty loop. `Keep` writes to a `pub mut _sink` in
@@ -523,7 +634,7 @@ another module, which the optimizer cannot prove unread, and the report path
 reads `_sink` once at the end. Under `--lto` this is best effort;
 checksum-style benchmarks with `SetBytes` are the safer choice there.
 
-### 4.3 Adaptive iteration and statistics
+### 5.3 Adaptive iteration and statistics
 
 1. **Warmup.** Run with `n = 1`. If it takes less than `min_time` (default
    100 ms), scale `n` by `min_time / elapsed`, rounded up to a "nice" number
@@ -538,9 +649,9 @@ checksum-style benchmarks with `SetBytes` are the safer choice there.
    for the cross-language suite.
 4. **Stability.** Mark a row `noisy` when `stddev / median > 0.05`.
 
-### 4.4 `salam bench` command
+### 5.4 `salam bench` command
 
-A new `CMD_BENCH`, wired like `CMD_PROF` (§3.7).
+A new `CMD_BENCH`, wired like `CMD_PROF` (§4.7).
 
 ```
 salam bench                       # discover, build with -O2, run all
@@ -595,7 +706,7 @@ With `--baseline`:
 A delta smaller than the combined stddev of the two runs is marked "(within
 noise)" and never trips `--fail-under`.
 
-### 4.5 JSON schema
+### 5.5 JSON schema
 
 ```json
 {
@@ -626,7 +737,7 @@ noise)" and never trips `--fail-under`.
 `salam bench --baseline` warns when the baseline's `host` block differs from
 the current one, because timings from different machines do not compare.
 
-### 4.6 The `benchmark/` suite
+### 5.6 The `benchmark/` suite
 
 `benchmark/` compares Salam with C, Rust, Go and Python, a different
 question from `salam bench`, and stays as it is. Two links between them:
@@ -643,7 +754,7 @@ before choosing the package's filenames.
 
 ---
 
-## 5. Requirements for §3 and §4
+## 5. Requirements for §4 and §5
 
 - **Localization.** Every `pub` symbol in `std/prof` and `std/bench` gets
   `@en` and `@fa` names. New user-visible compiler strings go through
@@ -668,7 +779,7 @@ The deterministic call-count tests carry the weight: they check `Enter` and
 lambdas) without depending on timing, so the test program should exercise
 each of those shapes on purpose.
 
-- **Docs.** This file becomes the user guide once §3 and §4 exist,
+- **Docs.** This file becomes the user guide once §4 and §5 exist,
   `docs/GETTING_STARTED.md` gets a short "measuring performance" pointer,
   and `benchmark/results/README.md` explains how the suite differs from
   `salam bench`.
@@ -689,7 +800,7 @@ Steps 1 and 2 already give users a usable profiler.
 
 ---
 
-## 5. Compile time and memory tracking
+## 7. Compile time and memory tracking
 
 `tools/ci/compile-perf.py` runs `salam check --time-report=json` on the files
 in `tools/ci/compile-perf-files.txt` (three runs each, the fastest kept) and

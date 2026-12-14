@@ -352,6 +352,15 @@ plugins under [`extensions/`](extensions/) start it, and
 [docs/LSP.md](docs/LSP.md) lists what it covers. `salam dap` is the debug
 adapter behind F5 in Visual Studio Code.
 
+### Profiling
+
+```sh
+salam profile app.salam -- --port=8080   # sample with Linux perf, write app.flame.svg
+salam profile stacks.folded              # draw stacks recorded elsewhere
+```
+
+See [docs/PROFILING.md](docs/PROFILING.md).
+
 ### Cross-compilation
 
 Pass a full target triple with `--target=<triple>` to `build` or `obj`.

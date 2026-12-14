@@ -175,7 +175,7 @@ func _check_scheme(raw: str, stop: int) throw:
         mut good := _is_alpha(code)
         if i > 0 and (_is_digit(code) or code == 43 or code == 45 or code == 46): good = true end
         if not good:
-            throw _url_err(raw, ErrorKind.Syntax, "invalid " + _byte_desc(code) + " in scheme", i).OwnMessage()
+            throw _bad_byte(raw, "invalid ", code, " in scheme", i)
         end
     end
 end
@@ -186,7 +186,10 @@ func _check_name(raw: str, from: int, stop: int, what: str, allow_colon: bool) t
     until i < stop:
         code := _ub(bp, i)
         if not _name_char(code) and not (allow_colon and code == 58):
-            throw _url_err(raw, ErrorKind.Syntax, "invalid " + _byte_desc(code) + " in " + what, i).OwnMessage()
+            desc := _byte_desc(code)
+            message := "invalid " + desc + " in " + what
+            mem.Free(desc as void*)
+            throw _url_err(raw, ErrorKind.Syntax, message, i).OwnMessage()
         end
         i++
     end
@@ -200,7 +203,7 @@ func _parse_port(raw: str, from: int, stop: int): int throw:
     until i < stop:
         code := _ub(bp, i)
         if not _is_digit(code):
-            throw _url_err(raw, ErrorKind.Syntax, "invalid " + _byte_desc(code) + " in port", i).OwnMessage()
+            throw _bad_byte(raw, "invalid ", code, " in port", i)
         end
         port = port * 10 + (code - 48)
         if port > 65535:
@@ -219,6 +222,13 @@ func _index_from(raw: str, code: int, from: int, stop: int): int:
         i++
     end
     ret -1
+end
+
+func _bad_byte(raw: str, what: str, code: int, tail: str, at: int): Error:
+    desc := _byte_desc(code)
+    message := what + desc + tail
+    mem.Free(desc as void*)
+    ret _url_err(raw, ErrorKind.Syntax, message, at).OwnMessage()
 end
 
 func _parse_authority(raw: str, from: int, stop: int, u &: URL) throw:
@@ -248,21 +258,16 @@ func _parse_authority(raw: str, from: int, stop: int, u &: URL) throw:
         until j < close:
             code := _ub(bp, j)
             if _hexval(code) < 0 and code != 58 and code != 46:
-                throw _url_err(
-                    raw, ErrorKind.Syntax, "invalid " + _byte_desc(code) + " in IPv6 address", j
-                ).OwnMessage()
+                throw _bad_byte(raw, "invalid ", code, " in IPv6 address", j)
             end
             j++
         end
         u.host = raw.Substr(hs + 1, close - hs - 1)
         if close + 1 < stop:
             if _ub(bp, close + 1) != 58:
-                throw _url_err(
-                    raw,
-                    ErrorKind.Syntax,
-                    "unexpected " + _byte_desc(_ub(bp, close + 1)) + " after the IPv6 address",
-                    close + 1
-                ).OwnMessage()
+                throw _bad_byte(
+                    raw, "unexpected ", _ub(bp, close + 1), " after the IPv6 address", close + 1
+                )
             end
             port_at = close + 1
         end
@@ -336,21 +341,25 @@ func _path_dir(p: str): str:
     ret p.Substr(0, slash + 1)
 end
 
-@en "Parse"
-@fa "تجزیه نشانی"
-pub func Parse(raw: str): URL throw:
+func _drop_parts(u &: URL):
+    if u.scheme.Len() > 0: mem.Free(u.scheme as void*) end
+    if u.userinfo.Len() > 0: mem.Free(u.userinfo as void*) end
+    if u.host.Len() > 0: mem.Free(u.host as void*) end
+    if u.path.Len() > 0: mem.Free(u.path as void*) end
+    if u.raw_query.Len() > 0: mem.Free(u.raw_query as void*) end
+    if u.fragment.Len() > 0: mem.Free(u.fragment as void*) end
+end
+
+func _is_file_scheme(scheme: str): bool:
+    lower := str.Lower(scheme)
+    file := lower == "file"
+    mem.Free(lower as void*)
+    ret file
+end
+
+func _parse_parts(raw: str, u &: URL) throw:
     n := raw.Len()
-    if n == 0:
-        throw _url_err(raw, ErrorKind.InvalidArgument, "empty URL", 0)
-    end
     bp := _bp(raw)
-    repeat n in i:
-        code := _ub(bp, i)
-        if code <= 32 or code == 127:
-            throw _url_err(raw, ErrorKind.Syntax, "invalid " + _byte_desc(code), i).OwnMessage()
-        end
-    end
-    mut u := URL {}
     mut stop := n
     hash := _index_from(raw, 35, 0, n)
     if hash >= 0:
@@ -382,13 +391,36 @@ pub func Parse(raw: str): URL throw:
         mut aend := _index_from(raw, 47, pos, stop)
         if aend < 0: aend = stop end
         try _parse_authority(raw, pos, aend, u)
-        if u.host == "" and str.Lower(u.scheme) != "file":
+        if u.host == "" and not _is_file_scheme(u.scheme):
             throw _url_err(raw, ErrorKind.Syntax, "missing host", pos)
         end
         pos = aend
     end
     try _check_escapes(raw, pos, stop)
     if stop > pos: u.path = raw.Substr(pos, stop - pos) end
+end
+
+@en "Parse"
+@fa "تجزیه نشانی"
+pub func Parse(raw: str): URL throw:
+    n := raw.Len()
+    if n == 0:
+        throw _url_err(raw, ErrorKind.InvalidArgument, "empty URL", 0)
+    end
+    bp := _bp(raw)
+    repeat n in i:
+        code := _ub(bp, i)
+        if code <= 32 or code == 127:
+            throw _bad_byte(raw, "invalid ", code, "", i)
+        end
+    end
+    mut u := URL {}
+    try:
+        try _parse_parts(raw, u)
+    catch e:
+        _drop_parts(u)
+        throw e
+    end
     ret u
 end
 

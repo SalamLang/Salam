@@ -153,6 +153,83 @@ func jsg_vardecl_inline(g &: Jg, s &: sm.Sema, a &: at.Ast, id: int): str:
     ret kw + " " + nm + " = " + init
 end
 
+// jsg_append writes `x = x + a + b` on a string as an append.
+func jsg_append(g &: Jg, s &: sm.Sema, a &: at.Ast, target: int, rhs: int): str:
+    mut segs := Vector {} as Vector<int>
+    defer segs.Free()
+    jsg_concat_flatten(a, rhs, segs)
+    if segs.Len() < 2:
+        ret ""
+    end
+    head := at.Get(a, segs.Get(0))
+    if head.kind != at.AST_IDENTIFIER or not str.Equals(head.name, at.Get(a, target).name):
+        ret ""
+    end
+    lv := jsg_expr(g, s, a, target)
+    if segs.Len() == 2 and not jsg_is_str_lit(a, segs.Get(1)):
+        ret lv + " += " + jsg_str_part(g, s, a, segs.Get(1), JSP_LAMBDA)
+    end
+    mut rest := Vector {} as Vector<int>
+    defer rest.Free()
+    repeat segs.Len() - 1 in i:
+        rest.Push(segs.Get(i + 1))
+    end
+    ret lv + " += " + jsg_template_of(g, s, a, rest)
+end
+
+// jsg_reassign_end finds the `x = __acN` that takes the value of the temporary
+// declared at i, when only frees stand between them; a JS string needs neither
+// the frees nor the temporary.
+func jsg_reassign_end(a &: at.Ast, block: int, i: int): int:
+    d := at.Get(a, at.Child(a, block, i))
+    if d.kind != at.AST_VAR_DECL or not str.StartsWith(d.name, "__ac"):
+        ret -1
+    end
+    if d.a == 0 or at.KindOf(a, d.a) != at.AST_BINARY:
+        ret -1
+    end
+    v := at.Get(a, d.a)
+    if v.op != tok.TK_PLUS or not str.Equals(v.type_str, "str"):
+        ret -1
+    end
+    mut j := i + 1
+    until j < at.ChildCount(a, block) and jsg_free_only(a, at.Child(a, block, j)):
+        j++
+    end
+    if j >= at.ChildCount(a, block):
+        ret -1
+    end
+    n := at.Get(a, at.Child(a, block, j))
+    if n.kind != at.AST_ASSIGN or n.op != tok.TK_ASSIGN or n.a == 0 or n.b == 0:
+        ret -1
+    end
+    value := at.Get(a, n.b)
+    if at.KindOf(a, n.a) != at.AST_IDENTIFIER or value.kind != at.AST_IDENTIFIER or not str.Equals(
+        value.name, d.name
+    ):
+        ret -1
+    end
+    made := "__ac" + str.FromInt(at.Child(a, block, j) as i64)
+    if not str.Equals(d.name, made):
+        ret -1
+    end
+    ret j
+end
+
+func jsg_reassign_node(a &: at.Ast, decl: int, assign: int): int:
+    n := at.Get(a, assign)
+    value := at.Get(a, decl).a
+    id := at.NewNode(a, at.AST_ASSIGN)
+    mut v := at.Get(a, id)
+    v.op = n.op
+    v.a = n.a
+    v.b = value
+    v.type_str = n.type_str
+    v.sema_type = n.sema_type
+    at.Put(a, id, v)
+    ret id
+end
+
 func jsg_compound(g &: Jg, s &: sm.Sema, a &: at.Ast, id: int): str:
     n := at.Get(a, id)
     rhs := n.b
@@ -169,6 +246,12 @@ func jsg_compound(g &: Jg, s &: sm.Sema, a &: at.Ast, id: int): str:
     av := at.Get(a, n.a)
     if rv.a == 0:
         ret ""
+    end
+    if rv.op == tok.TK_PLUS and str.Equals(av.type_str, "str") and str.Equals(rv.type_str, "str"):
+        if local_known(g, av.name) and not jsg_local_is_mut(g, av.name):
+            ret ""
+        end
+        ret jsg_append(g, s, a, n.a, rhs)
     end
     rav := at.Get(a, rv.a)
     if rav.kind != at.AST_IDENTIFIER or str.Len(rav.name) == 0 or not str.Equals(rav.name, av.name):
@@ -304,6 +387,12 @@ func jsg_stmt_list(g &: Jg, s &: sm.Sema, a &: at.Ast, block: int):
     cnt := bv.list.Len()
     mut i := 0
     until i < cnt:
+        end_at := jsg_reassign_end(a, block, i)
+        if end_at >= 0:
+            jsg_stmt(g, s, a, jsg_reassign_node(a, bv.list.Get(i), bv.list.Get(end_at)))
+            i = end_at + 1
+            continue
+        end
         mut touched := g.batch_touch ? jsg_touch_arg(a, bv.list.Get(i)) : -1
         if touched < 0:
             jsg_stmt(g, s, a, bv.list.Get(i))
@@ -522,8 +611,8 @@ func jsg_simple_place(a &: at.Ast, id: int): bool:
     ret false
 end
 
-func jsg_index_set_fn(g &: Jg, s &: sm.Sema, cts: str): str:
-    if str.Len(cts) == 0 or str.EndsWith(cts, "*") or cg_is_vector_ts(s, cts):
+func jsg_index_set_fn(g &: Jg, s &: sm.Sema, cts: str, decl: int): str:
+    if str.Len(cts) == 0 or str.EndsWith(cts, "*") or has_bracket(cts) or cg_is_vector_ts(s, cts):
         ret ""
     end
     mut sname := ""
@@ -539,15 +628,51 @@ func jsg_index_set_fn(g &: Jg, s &: sm.Sema, cts: str): str:
     if m == 0 or sm.SymAt(s, m).kind != sm.SYM_METHOD:
         ret ""
     end
-    sig := pick_op_overload(s, m, 2)
+    sig := pick_op_overload(s, m, 2, decl)
     if sig == 0:
         ret ""
     end
     spkg := str.Len(sv.pkgname) > 0 ? sv.pkgname : g.pkg
-    ret jsg_fn_name(g, s, spkg, sv.name, "operator_index_set", m, sig, false, false)
+    inst := str.Len(sv.generic_base) > 0
+    ret jsg_fn_name(g, s, spkg, sv.name, "operator_index_set", m, sig, false, inst)
 end
 
-func jsg_compound_index(g &: Jg, s &: sm.Sema, a &: at.Ast, id: int): bool:
+func jsg_index_incdec(g &: Jg, s &: sm.Sema, a &: at.Ast, id: int): str:
+    n := at.Get(a, id)
+    if n.a == 0 or at.KindOf(a, n.a) != at.AST_INDEX or
+        (g.expr_ovr.Size() > 0 and g.expr_ovr.Has(n.a)):
+        ret ""
+    end
+    ix := at.Get(a, n.a)
+    if ix.a == 0 or ix.b == 0:
+        ret ""
+    end
+    setfn := jsg_index_set_fn(g, s, at.Get(a, ix.a).type_str, ix.ovl_set_decl)
+    if str.Len(setfn) == 0:
+        ret ""
+    end
+    g.tmpn++
+    t := co.I64Toa(g.tmpn as i64)
+    rv := "__ixr" + t
+    iv := "__ixi" + t
+    vv := "__ixv" + t
+    ov := "__ixo" + t
+    recv := jsg_expr(g, s, a, ix.a)
+    index := jsg_expr(g, s, a, ix.b)
+    g.expr_ovr.Put(ix.a, rv)
+    g.expr_ovr.Put(ix.b, iv)
+    got := jsg_expr(g, s, a, n.a)
+    g.expr_ovr.Put(n.a, vv)
+    step := jsg_expr(g, s, a, id)
+    g.expr_ovr.Remove(n.a)
+    g.expr_ovr.Remove(ix.a)
+    g.expr_ovr.Remove(ix.b)
+    ret "((" + rv + ", " + iv + ") => { let " + vv + " = " + got + "; const " + ov + " = " + step +
+        "; " + setfn + "(" + rv + ", " + iv + ", " + vv + "); return " + ov + "; })(" + recv + ", " +
+        index + ")"
+end
+
+func jsg_compound_index(g &: Jg, s &: sm.Sema, a &: at.Ast, id: int, redo: int): bool:
     n := at.Get(a, id)
     ix := at.Get(a, n.a)
     if ix.a == 0 or ix.b == 0:
@@ -556,7 +681,7 @@ func jsg_compound_index(g &: Jg, s &: sm.Sema, a &: at.Ast, id: int): bool:
     if g.expr_ovr.Size() > 0 and (g.expr_ovr.Has(n.a) or g.expr_ovr.Has(ix.b)):
         ret false
     end
-    setfn := jsg_index_set_fn(g, s, at.Get(a, ix.a).type_str)
+    setfn := jsg_index_set_fn(g, s, at.Get(a, ix.a).type_str, ix.ovl_set_decl)
     hoist_c := not jsg_simple_place(a, ix.a)
     hoist_i := not jsg_simple_place(a, ix.b)
     if str.Len(setfn) == 0 and not hoist_c and not hoist_i:
@@ -576,11 +701,11 @@ func jsg_compound_index(g &: Jg, s &: sm.Sema, a &: at.Ast, id: int): bool:
     if str.Len(setfn) > 0:
         cg_line(g, "let " + vv + " = " + jsg_expr(g, s, a, n.a) + ";")
         g.expr_ovr.Put(n.a, vv)
-        jsg_stmt(g, s, a, id)
+        jsg_stmt(g, s, a, redo)
         g.expr_ovr.Remove(n.a)
         cg_line(g, setfn + "(" + rv + ", " + iv + ", " + vv + ");")
     else:
-        jsg_stmt(g, s, a, id)
+        jsg_stmt(g, s, a, redo)
     end
     g.expr_ovr.Remove(ix.a)
     g.expr_ovr.Remove(ix.b)
@@ -611,6 +736,9 @@ func jsg_stmt(g &: Jg, s &: sm.Sema, a &: at.Ast, id: int):
         ret
     end
     if n.kind == at.AST_ASSIGN:
+        if jsg_late_store(g, s, a, id, n.a):
+            ret
+        end
         if n.op == tok.TK_PLUS_EQ and n.a != 0 and n.b != 0 and str.Equals(
             at.Get(a, n.a).type_str, "str"
         ) and str.Equals(
@@ -639,26 +767,33 @@ func jsg_stmt(g &: Jg, s &: sm.Sema, a &: at.Ast, id: int):
                     )
                     ret
                 end
+                vts := at.Get(a, av.a).type_str
                 cg_line(
                     g,
-                    "Object.assign(" + jsg_expr(
-                        g, s, a, av.a
-                    ) + ", " + jsg_expr(g, s, a, n.b) + ");"
+                    "Object.assign(__sal_obj(" + jsg_expr(g, s, a, av.a) + ", " + jsg_num(
+                        g, s, a, av.b, 0
+                    ) + "), " + jsg_copy_expr(
+                        g, s, vts.Substr(0, str.Len(vts) - 1), jsg_expr(g, s, a, n.b), 0
+                    ) + ");"
                 )
                 ret
             end
             if av.a != 0 and cg_is_vector_ts(s, at.Get(a, av.a).type_str):
                 cg_line(
                     g,
-                    jsg_expr_p(g, s, a, av.a, JSP_MEMBER) + "[" + jsg_num(
-                        g, s, a, av.b, 0
-                    ) + "] = " + jsg_expr(g, s, a, n.b) + ";"
+                    jsg_vec_index(
+                        g,
+                        jsg_expr_p(g, s, a, av.a, JSP_MEMBER),
+                        jsg_num(g, s, a, av.b, 0),
+                        true,
+                        av.synthetic
+                    ) + " = " + jsg_expr(g, s, a, n.b) + ";"
                 )
                 ret
             end
             if av.a != 0:
                 aats := at.Get(a, av.a).type_str
-                if str.Len(aats) > 0 and not str.EndsWith(aats, "*"):
+                if str.Len(aats) > 0 and not str.EndsWith(aats, "*") and not has_bracket(aats):
                     mut sname := ""
                     ssym := cg_struct_of(s, aats, sname)
                     if ssym != 0:
@@ -668,12 +803,13 @@ func jsg_stmt(g &: Jg, s &: sm.Sema, a &: at.Ast, id: int):
                             m = sm.LookupLocal(s, mems, "operator_index_set")
                         end
                         if m != 0 and sm.SymAt(s, m).kind == sm.SYM_METHOD:
-                            sig := pick_op_overload(s, m, 2)
+                            sig := pick_op_overload(s, m, 2, av.ovl_set_decl)
                             if sig != 0:
                                 sv := sm.SymAt(s, ssym)
                                 spkg := str.Len(sv.pkgname) > 0 ? sv.pkgname : g.pkg
+                                inst := str.Len(sv.generic_base) > 0
                                 fn := jsg_fn_name(
-                                    g, s, spkg, sv.name, "operator_index_set", m, sig, false, false
+                                    g, s, spkg, sv.name, "operator_index_set", m, sig, false, inst
                                 )
                                 cg_line(
                                     g,
@@ -691,7 +827,7 @@ func jsg_stmt(g &: Jg, s &: sm.Sema, a &: at.Ast, id: int):
             end
         end
         if n.op != tok.TK_ASSIGN and n.a != 0 and at.KindOf(a, n.a) == at.AST_INDEX and
-            jsg_compound_index(g, s, a, id):
+            jsg_compound_index(g, s, a, id, id):
             ret
         end
         if n.op != tok.TK_ASSIGN and n.a != 0:
@@ -705,7 +841,7 @@ func jsg_stmt(g &: Jg, s &: sm.Sema, a &: at.Ast, id: int):
                         mname := cg_op_method(base_op)
                         if str.Len(mname) > 0:
                             call := jsg_emit_op_call(
-                                g, s, a, n.a, ssym2, sname2, mname, n.b
+                                g, s, a, n.a, ssym2, sname2, mname, n.b, n.ovl_decl
                             )
                             if str.Len(call) > 0:
                                 cg_line(
@@ -729,7 +865,11 @@ func jsg_stmt(g &: Jg, s &: sm.Sema, a &: at.Ast, id: int):
                 g, a, n.op, dts, n.b, jsg_expr_p(g, s, a, n.b, 14)
             ) + ")"
             if jsg_ts_wrappable(dts):
-                qv = jsg_wrap_int(qv, dts)
+                if jsg_ovf_node(g, a, id, dts) and jsg_ovf_divisor(a, n.b):
+                    qv = jsg_trap(qv, dts, JSG_OVF_DIV)
+                else:
+                    qv = jsg_wrap_int(qv, dts)
+                end
             end
             cg_line(g, jsg_expr(g, s, a, n.a) + " = " + qv + ";")
             ret
@@ -764,10 +904,20 @@ func jsg_stmt(g &: Jg, s &: sm.Sema, a &: at.Ast, id: int):
                 if bop == tok.TK_SHL or bop == tok.TK_SHR:
                     wrhs = wlv + " " + wop + " " + jsg_shift_count(jsg_expr(g, s, a, n.b), wts)
                 end
-                if bop == tok.TK_STAR and jsg_int_ts_bits(wts) == 32:
-                    wrhs = "Math.imul(" + wlv + ", " + jsg_expr(g, s, a, n.b) + ")"
+                code := jsg_ovf_node(g, a, id, wts) ? jsg_ovf_code(bop) : -1
+                mut checked := ""
+                if code == JSG_OVF_ADD or code == JSG_OVF_SUB or code == JSG_OVF_MUL:
+                    checked = jsg_trap(wrhs, wts, code)
+                else code == JSG_OVF_MOD and jsg_ovf_divisor(a, n.b):
+                    checked = jsg_trap_mod(
+                        wlv, jsg_nz(g, a, n.op, wts, n.b, jsg_expr(g, s, a, n.b)), wts
+                    )
+                else bop == tok.TK_STAR and jsg_int_ts_bits(wts) == 32:
+                    checked = jsg_wrap_int("Math.imul(" + wlv + ", " + jsg_expr(g, s, a, n.b) + ")", wts)
+                else:
+                    checked = jsg_wrap_int(wrhs, wts)
                 end
-                cg_line(g, wlv + " = " + jsg_wrap_int(wrhs, wts) + ";")
+                cg_line(g, wlv + " = " + checked + ";")
                 ret
             end
         end
@@ -776,7 +926,11 @@ func jsg_stmt(g &: Jg, s &: sm.Sema, a &: at.Ast, id: int):
             cg_line(
                 g,
                 wilv + " = " + jsg_wide_op(
-                    n.op, at.Get(a, n.a).type_str, wilv, jsg_expr_p(g, s, a, n.b, 15)
+                    n.op,
+                    at.Get(a, n.a).type_str,
+                    wilv,
+                    jsg_expr_p(g, s, a, n.b, 15),
+                    jsg_ovf_node(g, a, id, at.Get(a, n.a).type_str)
                 ) + ";"
             )
             ret
@@ -806,6 +960,14 @@ func jsg_stmt(g &: Jg, s &: sm.Sema, a &: at.Ast, id: int):
     if n.kind == at.AST_EXPR_STMT:
         if n.a != 0 and at.KindOf(a, n.a) == at.AST_INCDEC:
             iv := at.Get(a, n.a)
+            if jsg_late_store(g, s, a, id, iv.a):
+                ret
+            end
+            if iv.a != 0 and at.KindOf(a, iv.a) == at.AST_INDEX and jsg_compound_index(
+                g, s, a, n.a, id
+            ):
+                ret
+            end
             if iv.a != 0 and jsg_ts_is_w64(
                 at.Get(a, iv.a).type_str
             ) and cg_is_unsigned_typestr(at.Get(a, iv.a).type_str):
@@ -822,15 +984,30 @@ func jsg_stmt(g &: Jg, s &: sm.Sema, a &: at.Ast, id: int):
             if iv.a != 0 and jsg_wide_ts(at.Get(a, iv.a).type_str):
                 bts := at.Get(a, iv.a).type_str
                 blv := jsg_expr_p(g, s, a, iv.a, JSP_MEMBER)
-                bop := iv.op == tok.TK_PLUS_PLUS ? " + 1n" : " - 1n"
-                cg_line(g, blv + " = " + jsg_wide_wrap(blv + bop, bts) + ";")
+                up := iv.op == tok.TK_PLUS_PLUS
+                bop := up ? " + 1n" : " - 1n"
+                if jsg_ovf_node(g, a, n.a, bts) and not jsg_w128_ts(bts):
+                    cg_line(g, blv + " = " + jsg_trap(blv + bop, bts, up ? JSG_OVF_ADD : JSG_OVF_SUB) + ";")
+                else:
+                    cg_line(g, blv + " = " + jsg_wide_wrap(blv + bop, bts) + ";")
+                end
                 ret
             end
             if iv.a != 0 and jsg_ts_wrappable(at.Get(a, iv.a).type_str):
                 its := at.Get(a, iv.a).type_str
                 ilv := jsg_expr(g, s, a, iv.a)
-                iop := iv.op == tok.TK_PLUS_PLUS ? "+" : "-"
-                cg_line(g, ilv + " = " + jsg_wrap_int(ilv + " " + iop + " 1", its) + ";")
+                up2 := iv.op == tok.TK_PLUS_PLUS
+                iop := up2 ? "+" : "-"
+                if jsg_ovf_node(g, a, n.a, its):
+                    cg_line(
+                        g,
+                        ilv + " = " + jsg_trap(
+                            ilv + " " + iop + " 1", its, up2 ? JSG_OVF_ADD : JSG_OVF_SUB
+                        ) + ";"
+                    )
+                else:
+                    cg_line(g, ilv + " = " + jsg_wrap_int(ilv + " " + iop + " 1", its) + ";")
+                end
                 ret
             end
         end
@@ -1072,6 +1249,34 @@ func jsg_block(g &: Jg, s &: sm.Sema, a &: at.Ast, block: int):
     jsg_stmt_list(g, s, a, block)
 end
 
+func jsg_str_native(g &: Jg, a &: at.Ast, fn: at.Node): str:
+    mut p := Vector {} as Vector<str>
+    defer p.Free()
+    each pid in fn.list:
+        p.Push("__sal_str(" + jsg_local_ref(g, at.Get(a, pid).name) + ")")
+    end
+    if str.Equals(fn.name, "Clone") and p.Len() == 1:
+        ret p.Get(0)
+    end
+    if str.Equals(fn.name, "Replace") and p.Len() == 3:
+        ret p.Get(1) + " === " + `""` + " ? " + p.Get(0) + " : " + p.Get(0) + ".split(" + p.Get(1) +
+            ").join(" + p.Get(2) + ")"
+    end
+    if p.Len() != 2:
+        ret ""
+    end
+    if str.Equals(fn.name, "Contains"):
+        ret p.Get(0) + ".includes(" + p.Get(1) + ")"
+    end
+    if str.Equals(fn.name, "StartsWith"):
+        ret p.Get(0) + ".startsWith(" + p.Get(1) + ")"
+    end
+    if str.Equals(fn.name, "EndsWith"):
+        ret p.Get(0) + ".endsWith(" + p.Get(1) + ")"
+    end
+    ret ""
+end
+
 func jsg_function(g &: Jg, s &: sm.Sema, a &: at.Ast, fnid: int, owner: int):
     fn := at.Get(a, fnid)
     mut fsym := 0
@@ -1167,10 +1372,15 @@ func jsg_function(g &: Jg, s &: sm.Sema, a &: at.Ast, fnid: int, owner: int):
         end
         pi++
     end
-    if fn.a != 0:
-        jsg_block(g, s, a, fn.a)
+    native := owner == 0 and str.Equals(opkg, "str") ? jsg_str_native(g, a, fn) : ""
+    if str.Len(native) > 0:
+        cg_line(g, "return " + native + ";")
+    else:
+        if fn.a != 0:
+            jsg_block(g, s, a, fn.a)
+        end
+        jsg_emit_defers(g, s, a)
     end
-    jsg_emit_defers(g, s, a)
     g.indent--
     cg_line(g, "}")
     g.fn_defers.Free()

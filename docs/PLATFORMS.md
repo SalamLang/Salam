@@ -211,6 +211,22 @@ the RISC-V `virt` board in `tests/kernel/riscv64/` and `tests/kernel/riscv32/`.
 `riscv32` (rv32imc, no FPU) also builds with `--backend=native`, with floats done
 through soft-float library calls; see [NATIVE_BACKEND.md](NATIVE_BACKEND.md).
 
+## 🧩 Programs without a C library (`--libc=salam`)
+
+On Linux x86_64, aarch64 and riscv64, a program links Salam's own runtime
+(`std/libc`) instead of glibc or musl by default, and `--libc=salam` asks for it
+explicitly. The result is a static executable that talks to the kernel through
+system calls and runs on any Linux distribution. A program that links a C
+library or calls a C function `std/libc` lacks is built with the system C
+library instead; `--libc=system`, `--libc=glibc` and `--libc=musl` pick a C
+library explicitly. macOS and Windows programs keep their system libraries. See
+[LIBC.md](LIBC.md).
+
+A program built with `--libc=system` on Linux x86-64 needs the glibc
+version of the machine that built it, at least 2.34 on current distributions;
+`--libc=musl` (or `--target=x86_64-linux-musl`) gives a static executable that
+needs none. See "Deploying a Linux program" in [LIBC.md](LIBC.md).
+
 ## 📦 Release Matrix
 
 > GitHub Actions workflow: `.github/workflows/compiler-release.yml`

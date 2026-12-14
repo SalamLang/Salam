@@ -21,6 +21,103 @@ include i18 "../i18n.salam"
 
 mut g_srv_static := -1
 
+mut g_srv_dyn := Vector {} as Vector<str>
+
+func srv_collect_uses(a &: at.Ast, id: int, out &: Vector<str>, depth: int):
+    if id == 0 or depth > 400:
+        ret
+    end
+    n := at.Get(a, id)
+    if (n.kind == at.AST_IDENTIFIER or n.kind == at.AST_LAYOUT_ELEMENT) and str.Len(n.name) > 0:
+        out.Push(n.name)
+    end
+    if n.a != 0:
+        srv_collect_uses(a, n.a, out, depth + 1)
+    end
+    if n.b != 0:
+        srv_collect_uses(a, n.b, out, depth + 1)
+    end
+    if n.c != 0:
+        srv_collect_uses(a, n.c, out, depth + 1)
+    end
+    if n.d != 0:
+        srv_collect_uses(a, n.d, out, depth + 1)
+    end
+    repeat n.list.Len() in i:
+        srv_collect_uses(a, n.list.Get(i), out, depth + 1)
+    end
+end
+
+func srv_dyn_hit(a &: at.Ast, pl: Vector<int>, funcs: Vector<int>, names: Vector<str>): str:
+    mut work := Vector {} as Vector<str>
+    mut seen := Vector {} as Vector<int>
+    each first in names:
+        work.Push(first)
+    end
+    mut hit := ""
+    mut w := 1
+    until w < work.Len() and str.Len(hit) == 0:
+        nm := work.Get(w)
+        w++
+        repeat funcs.Len() in f:
+            if str.Equals(at.Get(a, funcs.Get(f)).name, nm):
+                hit = nm
+            end
+        end
+        if str.Len(hit) > 0:
+            break
+        end
+        repeat pl.Len() in k:
+            did := pl.Get(k)
+            d := at.Get(a, did)
+            if d.kind != at.AST_FUNC_DEF or d.is_server or not str.Equals(d.name, nm):
+                continue
+            end
+            mut known := false
+            each sid in seen:
+                if sid == did:
+                    known = true
+                end
+            end
+            if not known:
+                seen.Push(did)
+                srv_collect_uses(a, did, work, 0)
+            end
+        end
+    end
+    seen.Free()
+    work.Free()
+    ret hit
+end
+
+func srv_dyn_check(s &: Sema, a &: at.Ast, program: int, pl: Vector<int>, funcs: Vector<int>):
+    each route in g_srv_dyn:
+        parts := str.Split(route, "\t")
+        if parts.Len() < 2:
+            continue
+        end
+        hit := srv_dyn_hit(a, pl, funcs, parts)
+        if str.Len(hit) > 0:
+            route_name := parts.Get(0)
+            hashed := str.StartsWith(route_name, "#")
+            comp := hashed ? str.Substr(route_name, 1, str.Len(route_name) - 1) : route_name
+            mut text := ""
+            if hashed:
+                text = i18.Tr(
+                    "server func '%s' is needed by route '%s', which a hash router cannot bake into a static build; set router to history, build with --ssr or set 'server'"
+                )
+            else:
+                text = i18.Tr(
+                    "server func '%s' is needed by route '%s', which has path parameters and no prerender list; list its paths with prerender = [...], build with --ssr or set 'server'"
+                )
+            end
+            serr(
+                s, 289, span_of(a, program), co.Format2(text, co.ArgStr(hit), co.ArgStr(comp))
+            )
+        end
+    end
+end
+
 func srv_collect_names(a &: at.Ast, id: int, out &: Vector<str>, depth: int):
     if id == 0 or depth > 400:
         ret
@@ -84,6 +181,15 @@ func srv_find_server_pkg_use(s &: Sema, a &: at.Ast, id: int, depth: int): int:
     ret hit
 end
 
+func srv_stashed(did: int): bool:
+    each id in g_srv_stash:
+        if id == did:
+            ret true
+        end
+    end
+    ret false
+end
+
 func srv_decl_named(d: at.Node): bool:
     ret (d.kind == at.AST_FUNC_DEF or d.kind == at.AST_VAR_DECL or d.kind == at.AST_CONST_DECL) and
         str.Len(d.name) > 0 and not d.is_extern
@@ -132,7 +238,7 @@ func server_reach_finish(s &: Sema, a &: at.Ast, program: int):
     repeat n in i:
         d := at.Get(a, pl.Get(i))
         names.Push(srv_decl_named(d) ? d.name : "")
-        isserver.Push(d.kind == at.AST_FUNC_DEF and d.is_server)
+        isserver.Push((d.kind == at.AST_FUNC_DEF and d.is_server) or srv_stashed(pl.Get(i)))
     end
     repeat n in i2:
         d2 := at.Get(a, pl.Get(i2))
@@ -190,11 +296,17 @@ func server_reach_finish(s &: Sema, a &: at.Ast, program: int):
     repeat n in i6:
         did := pl.Get(i6)
         d6 := at.Get(a, did)
+        if srv_stashed(did):
+            continue
+        end
         if isserver.Get(i6):
             kept.Push(did)
             continue
         end
         if srv_decl_named(d6) and sset.Get(i6) and not cset.Get(i6):
+            if g_srv_prerender:
+                g_srv_stash.Push(did)
+            end
             continue
         end
         kept.Push(did)
@@ -248,6 +360,9 @@ func server_reach_finish(s &: Sema, a &: at.Ast, program: int):
         end
     end
     s.file = save_file
+    if g_srv_static == 2:
+        srv_dyn_check(s, a, program, pl, funcs)
+    end
     mut pw := at.Get(a, program)
     pw.list = kept
     at.Put(a, program, pw)
@@ -256,4 +371,11 @@ end
 
 pub func SetServerStatic(state: int):
     g_srv_static = state
+end
+
+pub func SetServerRoutes(names: Vector<str>):
+    g_srv_dyn.Clear()
+    each n in names:
+        g_srv_dyn.Push(str.Clone(n))
+    end
 end

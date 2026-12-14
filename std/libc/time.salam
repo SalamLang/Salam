@@ -1,0 +1,723 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package libc
+
+const T_TM := 1600
+const T_TSCR := 1700
+const TZ_COUNT := 0
+const TZ_TIMES := 8
+const TZ_IDX := 16
+const TZ_TYPES := 24
+const TZ_NTYPES := 32
+const TZ_CHARS := 40
+const TZ_RULE := 48
+const TZ_STD := 56
+const TZ_DST := 64
+const TZ_HAS_DST := 72
+const TZ_START := 80
+const TZ_END := 120
+const TZ_STD_NAME := 160
+const TZ_DST_NAME := 192
+const TZ_KEY_SET := 248
+const TZ_KEY := 256
+const TZ_RETRY := 504
+const TZ_SIZE := 512
+
+func _t_fdiv(a: i64, b: i64): i64:
+    q := a / b
+    ret (a % b != 0 and ((a < 0) != (b < 0))) ? q - 1 : q
+end
+
+func _t_days(y0: i64, m: i64, d: i64): i64:
+    y := m <= 2 ? y0 - 1 : y0
+    era := _t_fdiv(y, 400)
+    yoe := y - era * 400
+    mp := m > 2 ? m - 3 : m + 9
+    doy := (153 * mp + 2) / 5 + d - 1
+    doe := yoe * 365 + yoe / 4 - yoe / 100 + doy
+    ret era * 146097 + doe - 719468
+end
+
+func _t_leap(y: i64): bool:
+    ret (y % 4 == 0 and y % 100 != 0) or y % 400 == 0
+end
+
+func _t_mdays(y: i64, m: i64): i64:
+    if m == 2:
+        ret _t_leap(y) ? 29 as i64 : 28 as i64
+    end
+    if m == 4 or m == 6 or m == 9 or m == 11:
+        ret 30
+    end
+    ret 31
+end
+
+func _t_fill(tm: i64, t: i64, off: i64, dst: int, zone: i64):
+    local := t + off
+    days := _t_fdiv(local, 86400)
+    secs := local - days * 86400
+    z := days + 719468
+    era := _t_fdiv(z, 146097)
+    doe := z - era * 146097
+    yoe := (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    mut y := yoe + era * 400
+    doy := doe - (365 * yoe + yoe / 4 - yoe / 100)
+    mp := (5 * doy + 2) / 153
+    d := doy - (153 * mp + 2) / 5 + 1
+    m := mp < 10 ? mp + 3 : mp - 9
+    if m <= 2:
+        y++
+    end
+    p := tm as i32*
+    p[0] = (secs % 60) as i32
+    p[1] = ((secs / 60) % 60) as i32
+    p[2] = (secs / 3600) as i32
+    p[3] = d as i32
+    p[4] = (m - 1) as i32
+    p[5] = (y - 1900) as i32
+    p[6] = (days - _t_fdiv(days + 4, 7) * 7 + 4) as i32
+    p[7] = (days - _t_days(y, 1, 1)) as i32
+    p[8] = dst
+    p[9] = 0
+    _poke(tm + 40, off)
+    _poke(tm + 48, zone)
+end
+
+func _t_be32(b: u8*, i: i64): i64:
+    ret ((b[i] as i64) << 24) | ((b[i + 1] as i64) << 16) | ((b[i + 2] as i64) << 8) | (b[i + 3] as i64)
+end
+
+func _t_sbe32(b: u8*, i: i64): i64:
+    v := _t_be32(b, i)
+    ret v >= 0x80000000 ? v - 0x100000000 : v
+end
+
+func _t_be64(b: u8*, i: i64): i64:
+    ret (_t_be32(b, i) << 32) | _t_be32(b, i + 4)
+end
+
+func _t_name(s: u8*, i0: i64, dst: i64): i64:
+    mut i := i0
+    out := dst as u8*
+    mut n := 0 as i64
+    if s[i] == 60:
+        i++
+        until s[i] != 0 and s[i] != 62:
+            if n < 30:
+                out[n] = s[i]
+                n++
+            end
+            i++
+        end
+        if s[i] == 62:
+            i++
+        end
+    else:
+        until (s[i] >= 65 and s[i] <= 90) or (s[i] >= 97 and s[i] <= 122):
+            if n < 30:
+                out[n] = s[i]
+                n++
+            end
+            i++
+        end
+    end
+    out[n] = 0
+    ret n < 3 ? -1 as i64 : i
+end
+
+func _t_hms(s: u8*, i0: i64, out: i64*): i64:
+    mut i := i0
+    mut sign := 1 as i64
+    if s[i] == 43 or s[i] == 45:
+        if s[i] == 45:
+            sign = -1
+        end
+        i++
+    end
+    mut total := 0 as i64
+    mut part := 0
+    until part < 3:
+        if s[i] < 48 or s[i] > 57:
+            if part == 0:
+                ret -1
+            end
+            break
+        end
+        mut v := 0 as i64
+        until s[i] >= 48 and s[i] <= 57:
+            v = v * 10 + (s[i] as i64) - 48
+            i++
+        end
+        total += part == 0 ? v * 3600 : (part == 1 ? v * 60 : v)
+        part++
+        if s[i] != 58:
+            break
+        end
+        i++
+    end
+    out[0] = sign * total
+    ret i
+end
+
+func _t_rule(s: u8*, i0: i64, r: i64): i64:
+    mut i := i0
+    vp := (__salam_tp() + T_TSCR) as i64*
+    if s[i] == 77:
+        i++
+        mut f := 0
+        until f < 3:
+            mut x := 0 as i64
+            if s[i] < 48 or s[i] > 57:
+                ret -1
+            end
+            until s[i] >= 48 and s[i] <= 57:
+                x = x * 10 + (s[i] as i64) - 48
+                i++
+            end
+            _poke(r + 8 + (f as i64) * 8, x)
+            f++
+            if f < 3:
+                if s[i] != 46:
+                    ret -1
+                end
+                i++
+            end
+        end
+        _poke(r, 2)
+    else:
+        mut kind := 0 as i64
+        if s[i] == 74:
+            kind = 1
+            i++
+        end
+        mut x := 0 as i64
+        if s[i] < 48 or s[i] > 57:
+            ret -1
+        end
+        until s[i] >= 48 and s[i] <= 57:
+            x = x * 10 + (s[i] as i64) - 48
+            i++
+        end
+        _poke(r, kind)
+        _poke(r + 8, x)
+    end
+    _poke(r + 32, 7200)
+    if s[i] == 47:
+        j := _t_hms(s, i + 1, vp)
+        if j < 0:
+            ret -1
+        end
+        _poke(r + 32, vp[0])
+        i = j
+    end
+    ret i
+end
+
+func _t_posix(z: i64, s: u8*): bool:
+    vp := (__salam_tp() + T_TSCR) as i64*
+    mut i := _t_name(s, 0, z + TZ_STD_NAME)
+    if i < 0:
+        ret false
+    end
+    i = _t_hms(s, i, vp)
+    if i < 0:
+        ret false
+    end
+    _poke(z + TZ_STD, -vp[0])
+    _poke(z + TZ_DST, -vp[0] + 3600)
+    _poke(z + TZ_RULE, 1)
+    if s[i] == 0:
+        ret true
+    end
+    i = _t_name(s, i, z + TZ_DST_NAME)
+    if i < 0:
+        ret false
+    end
+    _poke(z + TZ_HAS_DST, 1)
+    if s[i] != 0 and s[i] != 44:
+        j := _t_hms(s, i, vp)
+        if j < 0:
+            ret false
+        end
+        _poke(z + TZ_DST, -vp[0])
+        i = j
+    end
+    if s[i] == 0:
+        dflt := "M3.2.0,M11.1.0" as u8*
+        _t_rule(dflt, 0, z + TZ_START)
+        _t_rule(dflt, 7, z + TZ_END)
+        ret true
+    end
+    if s[i] != 44:
+        ret false
+    end
+    i = _t_rule(s, i + 1, z + TZ_START)
+    if i < 0 or s[i] != 44:
+        ret false
+    end
+    i = _t_rule(s, i + 1, z + TZ_END)
+    ret i >= 0
+end
+
+func _t_rule_at(r: i64, y: i64): i64:
+    kind := _peek(r)
+    mut day := 0 as i64
+    if kind == 2:
+        m := _peek(r + 8)
+        w := _peek(r + 16)
+        d := _peek(r + 24)
+        first := _t_days(y, m, 1)
+        wd1 := first - _t_fdiv(first + 4, 7) * 7 + 4
+        mut md := 1 + (d - wd1 + 7) % 7 + (w - 1) * 7
+        until md > _t_mdays(y, m):
+            md -= 7
+        end
+        day = first + md - 1
+    else kind == 1:
+        n := _peek(r + 8)
+        mut dd := n - 1
+        if _t_leap(y) and n >= 60:
+            dd++
+        end
+        day = _t_days(y, 1, 1) + dd
+    else:
+        day = _t_days(y, 1, 1) + _peek(r + 8)
+    end
+    ret day * 86400 + _peek(r + 32)
+end
+
+func _t_rule_off(z: i64, t: i64, dst: i64*): i64:
+    so := _peek(z + TZ_STD)
+    dst[0] = 0
+    if _peek(z + TZ_HAS_DST) == 0:
+        ret so
+    end
+    dof := _peek(z + TZ_DST)
+    days := _t_fdiv(t + so, 86400)
+    z2 := days + 719468
+    era := _t_fdiv(z2, 146097)
+    doe := z2 - era * 146097
+    yoe := (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    mut y := yoe + era * 400
+    doy := doe - (365 * yoe + yoe / 4 - yoe / 100)
+    mp := (5 * doy + 2) / 153
+    if mp >= 10:
+        y++
+    end
+    mut base := 0 as i64
+    if y < 1970:
+        base = -_t_days(y, 1, 1) * 86400
+    end
+    start := _t_rule_at(z + TZ_START, y) + base - so
+    stop := _t_rule_at(z + TZ_END, y) + base - dof
+    mut in_dst := false
+    if start < stop:
+        in_dst = t >= start and t < stop
+    else:
+        in_dst = not (t >= stop and t < start)
+    end
+    if in_dst:
+        dst[0] = 1
+        ret dof
+    end
+    ret so
+end
+
+func _t_drop(a: i64, b: i64, c: i64, d: i64):
+    each p in [a, b, c, d]:
+        if p != 0:
+            _release(p)
+        end
+    end
+end
+
+func _t_tzif(z: i64, buf: u8*, n: i64): bool:
+    if n < 44 or buf[0] != 84 or buf[1] != 90 or buf[2] != 105 or buf[3] != 102:
+        ret false
+    end
+    mut h := 0 as i64
+    mut wide := false
+    if buf[4] >= 50:
+        isut := _t_be32(buf, 20)
+        isstd := _t_be32(buf, 24)
+        leap := _t_be32(buf, 28)
+        tc := _t_be32(buf, 32)
+        ty := _t_be32(buf, 36)
+        ch := _t_be32(buf, 40)
+        h = 44 + tc * 5 + ty * 6 + ch + leap * 8 + isstd + isut
+        if h + 44 > n:
+            ret false
+        end
+        wide = true
+    end
+    isut := _t_be32(buf, h + 20)
+    isstd := _t_be32(buf, h + 24)
+    leap := _t_be32(buf, h + 28)
+    tc := _t_be32(buf, h + 32)
+    ty := _t_be32(buf, h + 36)
+    ch := _t_be32(buf, h + 40)
+    tw := wide ? 8 as i64 : 4 as i64
+    mut o := h + 44
+    if ty == 0 or o + tc * (tw + 1) + ty * 6 + ch > n:
+        ret false
+    end
+    times := _alloc(tc * 8 + 8)
+    idx := _alloc(tc + 8)
+    types := _alloc(ty * 8)
+    chars := _alloc(ch + 1)
+    if times == 0 or idx == 0 or types == 0 or chars == 0:
+        _t_drop(times, idx, types, chars)
+        ret false
+    end
+    repeat tc as int in i:
+        at := o + (i as i64) * tw
+        _poke(times + (i as i64) * 8, wide ? _t_be64(buf, at) : _t_sbe32(buf, at))
+    end
+    o += tc * tw
+    ib := idx as u8*
+    repeat tc as int in i:
+        ib[i] = buf[o + (i as i64)]
+        if (ib[i] as i64) >= ty:
+            _t_drop(times, idx, types, chars)
+            ret false
+        end
+    end
+    o += tc
+    repeat ty as int in i:
+        at := o + (i as i64) * 6
+        e := types + (i as i64) * 8
+        if (buf[at + 5] as i64) >= ch:
+            _t_drop(times, idx, types, chars)
+            ret false
+        end
+        _poke(e, (_t_sbe32(buf, at) << 16) | ((buf[at + 4] as i64) << 8) | (buf[at + 5] as i64))
+    end
+    o += ty * 6
+    cb := chars as u8*
+    repeat ch as int in i:
+        cb[i] = buf[o + (i as i64)]
+    end
+    cb[ch] = 0
+    o += ch + leap * (tw + 4) + isstd + isut
+    _poke(z + TZ_COUNT, tc)
+    _poke(z + TZ_TIMES, times)
+    _poke(z + TZ_IDX, idx)
+    _poke(z + TZ_TYPES, types)
+    _poke(z + TZ_NTYPES, ty)
+    _poke(z + TZ_CHARS, chars)
+    if wide and o < n and buf[o] == 10:
+        mut e := o + 1
+        until e < n and buf[e] != 10:
+            e++
+        end
+        if e < n and e > o + 1:
+            buf[e] = 0
+            if not _t_posix(z, (buf as i64 + o + 1) as u8*):
+                _poke(z + TZ_RULE, 0)
+            end
+        end
+    end
+    ret true
+end
+
+func _t_load_file(z: i64, path: u8*): bool:
+    buf := _alloc(FILE_CAP)
+    if buf == 0:
+        _poke(z + TZ_RETRY, 1)
+        ret false
+    end
+    n := _n_read_file(path, buf, FILE_CAP)
+    if n == -EMFILE or n == -ENFILE or n == -ENOMEM or n == -EINTR or n == -EIO or n == -EAGAIN:
+        _poke(z + TZ_RETRY, 1)
+    end
+    ok := n > 0 and _t_tzif(z, buf as u8*, n)
+    _release(buf)
+    ret ok
+end
+
+func _t_utc(z: i64):
+    _poke(z + TZ_RULE, 1)
+    nm := (z + TZ_STD_NAME) as u8*
+    nm[0] = 85
+    nm[1] = 84
+    nm[2] = 67
+    nm[3] = 0
+end
+
+func _t_build(key: u8*): i64:
+    z := _alloc(TZ_SIZE)
+    if z == 0:
+        ret 0
+    end
+    memset(z as void*, 0, TZ_SIZE as u64)
+    if key == null:
+        _poke(z + TZ_KEY_SET, 0)
+        if not _t_load_file(z, "/etc/localtime" as u8*):
+            _t_utc(z)
+        end
+        ret z
+    end
+    _poke(z + TZ_KEY_SET, 1)
+    kl := strlen(key) as i64
+    memcpy((z + TZ_KEY) as void*, key as void*, (kl > 240 ? 240 as i64 : kl) as u64)
+    mut name := key
+    if kl == 0:
+        name = "Universal" as u8*
+    else key[0] == 58:
+        name = ((key as i64) + 1) as u8*
+    end
+    mut posix := kl > 0 and key[0] != 58
+    if posix:
+        mut i := 0 as i64
+        mut looks := false
+        until key[i] != 0:
+            c := key[i]
+            if (c >= 48 and c <= 57) or c == 44 or c == 60:
+                looks = true
+            end
+            i++
+        end
+        posix = looks
+    end
+    if posix and _t_posix(z, key):
+        ret z
+    end
+    if name[0] == 47:
+        if _t_load_file(z, name):
+            ret z
+        end
+    else:
+        nl := strlen(name) as i64
+        path := _alloc(nl + 32)
+        if path != 0:
+            pre := "/usr/share/zoneinfo/" as u8*
+            memcpy(path as void*, pre as void*, 20 as u64)
+            memcpy((path + 20) as void*, name as void*, (nl + 1) as u64)
+            ok := nl > 0 and _t_load_file(z, path as u8*)
+            _release(path)
+            if ok:
+                ret z
+            end
+        end
+    end
+    memset(z as void*, 0, TZ_KEY_SET as u64)
+    _t_utc(z)
+    nm := (z + TZ_STD_NAME) as u8*
+    mut k := 0 as i64
+    until k < 30 and ((name[k] >= 65 and name[k] <= 90) or (name[k] >= 97 and name[k] <= 122)):
+        nm[k] = name[k]
+        k++
+    end
+    if k >= 3:
+        nm[k] = 0
+    else:
+        _t_utc(z)
+    end
+    ret z
+end
+
+func _t_zone(): i64:
+    key := getenv("TZ" as u8*)
+    cur := atomic_load((_st + ST_TZ) as i64*)
+    if cur != 0 and _peek(cur + TZ_RETRY) == 0:
+        if key == null and _peek(cur + TZ_KEY_SET) == 0:
+            ret cur
+        end
+        if key != null and _peek(cur + TZ_KEY_SET) == 1 and strcmp(key, (cur + TZ_KEY) as u8*) == 0:
+            ret cur
+        end
+    end
+    _mlock(_st + ST_TZ_LOCK)
+    z := _t_build(key)
+    if z != 0:
+        atomic_swap((_st + ST_TZ) as i64*, z)
+    end
+    _munlock(_st + ST_TZ_LOCK)
+    ret z != 0 ? z : cur
+end
+
+func _t_offset(z: i64, t: i64, dst: i64*, zone: i64*): i64:
+    dst[0] = 0
+    tc := _peek(z + TZ_COUNT)
+    if tc > 0 and (t < _peek(_peek(z + TZ_TIMES) + (tc - 1) * 8) or _peek(z + TZ_RULE) == 0):
+        times := _peek(z + TZ_TIMES)
+        mut ti := 0 as i64
+        if t >= _peek(times):
+            mut lo := 0 as i64
+            mut hi := tc - 1
+            until lo < hi:
+                mid := (lo + hi + 1) / 2
+                if _peek(times + mid * 8) <= t:
+                    lo = mid
+                else:
+                    hi = mid - 1
+                end
+            end
+            ib := _peek(z + TZ_IDX) as u8*
+            ti = ib[lo] as i64
+        else:
+            ntypes := _peek(z + TZ_NTYPES)
+            mut k := 0 as i64
+            until k < ntypes and ((_peek(_peek(z + TZ_TYPES) + k * 8) >> 8) & 255) != 0:
+                k++
+            end
+            ti = k < ntypes ? k : 0 as i64
+        end
+        e := _peek(_peek(z + TZ_TYPES) + ti * 8)
+        dst[0] = (e >> 8) & 255
+        zone[0] = _peek(z + TZ_CHARS) + (e & 255)
+        ret e >> 16
+    end
+    if _peek(z + TZ_RULE) == 0:
+        zone[0] = z + TZ_STD_NAME
+        ret 0
+    end
+    off := _t_rule_off(z, t, dst)
+    zone[0] = dst[0] != 0 ? z + TZ_DST_NAME : z + TZ_STD_NAME
+    ret off
+end
+
+
+func _t_isdst(z: i64, t: i64, local: i64, want: i64, got: i64, ap: i64*, zp: i64*): i64:
+    stride := 601200 as i64
+    mut delta := stride
+    until delta < 229222800:
+        each dir in [-1, 1]:
+            probe := t + delta * (dir as i64)
+            o := _t_offset(z, probe, ap, zp)
+            if (ap[0] != 0) == (want != 0):
+                ret local - o
+            end
+        end
+        delta += stride
+    end
+    mut diff := 0 as i64
+    if want == 0:
+        diff++
+    end
+    if got == 0:
+        diff--
+    end
+    ret t + 3600 * diff
+end
+func _t_local(t: i64, tm: i64): bool:
+    z := _t_zone()
+    if z == 0:
+        _t_fill(tm, t, 0, 0, ("UTC" as u8*) as i64)
+        ret true
+    end
+    ap := (__salam_tp() + T_TSCR + 16) as i64*
+    off := _t_offset(z, t, ap, (ap as i64 + 8) as i64*)
+    _t_fill(tm, t, off, ap[0] as int, ap[1])
+    ret true
+end
+
+func _t_norm(tm: i64): i64:
+    p := tm as i32*
+    mut y := (p[5] as i64) + 1900
+    mut mon := p[4] as i64
+    y += _t_fdiv(mon, 12)
+    mon -= _t_fdiv(mon, 12) * 12
+    days := _t_days(y, mon + 1, 1) + (p[3] as i64) - 1
+    ret days * 86400 + (p[2] as i64) * 3600 + (p[1] as i64) * 60 + (p[0] as i64)
+end
+
+export:
+    func gmtime_r(t: i64*, tm: void*): void*:
+        _t_fill(tm as i64, t[0], 0, 0, ("GMT" as u8*) as i64)
+        ret tm
+    end
+
+    func gmtime(t: i64*): void*:
+        tm := __salam_tp() + T_TM
+        _t_fill(tm, t[0], 0, 0, ("GMT" as u8*) as i64)
+        ret tm as void*
+    end
+
+    func localtime_r(t: i64*, tm: void*): void*:
+        _t_local(t[0], tm as i64)
+        ret tm
+    end
+
+    func localtime(t: i64*): void*:
+        tm := __salam_tp() + T_TM
+        _t_local(t[0], tm)
+        ret tm as void*
+    end
+
+    func timegm(tm: void*): i64:
+        t := _t_norm(tm as i64)
+        _t_fill(tm as i64, t, 0, 0, ("GMT" as u8*) as i64)
+        ret t
+    end
+
+    func mktime(tm: void*): i64:
+        fields := tm as int*
+        want := fields[8] as i64
+        local := _t_norm(tm as i64)
+        z := _t_zone()
+        mut t := local
+        if z != 0:
+            ap := (__salam_tp() + T_TSCR + 16) as i64*
+            zp := (ap as i64 + 8) as i64*
+            mut cur := local - _get(ST_TZ_OFF)
+            mut prev := cur
+            mut gap := false
+            mut done := false
+            mut n := 0
+            t = cur
+            until not done and n < 8:
+                o := _t_offset(z, cur, ap, zp)
+                d1 := ap[0]
+                next := local - o
+                if next == cur:
+                    done = true
+                else n > 0 and next == prev:
+                    _t_offset(z, next, ap, zp)
+                    d2 := ap[0]
+                    mut pick_next := false
+                    if want < 0:
+                        pick_next = d1 == 0 and d2 != 0
+                    else:
+                        pick_next = (d1 != 0) == (want != 0) and (d2 != 0) != (want != 0)
+                    end
+                    if pick_next:
+                        cur = next
+                    end
+                    gap = true
+                    done = true
+                else:
+                    prev = cur
+                    cur = next
+                end
+                n++
+            end
+            t = cur
+            if not gap:
+                _t_offset(z, t, ap, zp)
+                got := ap[0]
+                if want >= 0 and (want != 0) != (got != 0):
+                    t = _t_isdst(z, t, local, want, got, ap, zp)
+                end
+            end
+            _set(ST_TZ_OFF, local - t)
+        end
+        _t_local(t, tm as i64)
+        ret t
+    end
+
+    func tzset():
+        _t_zone()
+    end
+end

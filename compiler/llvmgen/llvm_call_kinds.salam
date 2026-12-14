@@ -24,12 +24,10 @@ func call_str(
     if str.Equals(m, "split") and na == 1:
         ret call_vec_str(v, s, a, n, "salam_str_split", obj, out2)
     end
-    recv := lv_expr(v, s, a, obj).ref
+    mut recv := lv_expr(v, s, a, obj).ref
     mut r := ""
     if str.Equals(m, "len") or str.Equals(m, "Len"):
-        l := new_tmp(v)
-        irb.Call(v.ib, l, v.usize, "@strlen", irb.Args1("ptr", recv))
-        out2 = make_llv(usize_to_i32(v, l), "i32")
+        out2 = make_llv(usize_to_i32(v, lv_strlen(v, recv)), "i32")
         ret true
     end
     if str.Equals(m, "concat") and na == 1:
@@ -41,14 +39,14 @@ func call_str(
         ret true
     end
     if str.Equals(m, "char_count") and na == 0:
-        l2 := new_tmp(v)
+        l2 := lv_strlen(v, recv)
         r = new_tmp(v)
         need(v, LV_H_U8CNT)
-        irb.Call(v.ib, l2, v.usize, "@strlen", irb.Args1("ptr", recv))
         irb.Call(v.ib, r, "i32", "@salam_ll_u8cnt", irb.Args2("ptr", recv, v.usize, l2))
         out2 = make_llv(r, "i32")
         ret true
     end
+    recv = lv_text(v, recv)
     if str.Equals(m, "char_at") and na == 1:
         ci := conv(v, s, a, lv_expr(v, s, a, nn.list.Get(0)), "i32")
         cneg := new_tmp(v)
@@ -75,7 +73,7 @@ func call_str(
         ret true
     end
     if str.Equals(m, "char_find") and na == 1:
-        csub := lv_expr(v, s, a, nn.list.Get(0)).ref
+        csub := lv_text(v, lv_expr(v, s, a, nn.list.Get(0)).ref)
         r = new_tmp(v)
         need(v, LV_H_U8FIND)
         irb.Call(v.ib, r, "i32", "@salam_ll_u8find", irb.Args2("ptr", recv, "ptr", csub))
@@ -141,7 +139,12 @@ func call_str(
         need(v, LV_H_ASCIIDIG)
         df := new_tmp(v)
         irb.Call(v.ib, df, "ptr", "@salam_ll_asciidig", irb.Args1("ptr", recv))
-        irb.Call(v.ib, r, "double", "@strtod", irb.Args2("ptr", df, "ptr", "null"))
+        if msvcrt_target(v):
+            need(v, LV_H_STRTOD)
+            irb.Call(v.ib, r, "double", "@salam_ll_strtod", irb.Args1("ptr", df))
+        else:
+            irb.Call(v.ib, r, "double", "@strtod", irb.Args2("ptr", df, "ptr", "null"))
+        end
         lv_free(v, df)
         out2 = make_llv(r, "f64")
         ret true
@@ -149,7 +152,7 @@ func call_str(
     if (
         str.Equals(m, "find") or str.Equals(m, "search") or str.Equals(m, "indexOf")
     ) and na == 1:
-        arg1 := lv_expr(v, s, a, nn.list.Get(0)).ref
+        arg1 := lv_text(v, lv_expr(v, s, a, nn.list.Get(0)).ref)
         p := new_tmp(v)
         pi := new_tmp(v)
         ri := new_tmp(v)
@@ -168,7 +171,7 @@ func call_str(
         ret true
     end
     if (str.Equals(m, "starts_with") or str.Equals(m, "includes")) and na == 1:
-        sub := lv_expr(v, s, a, nn.list.Get(0)).ref
+        sub := lv_text(v, lv_expr(v, s, a, nn.list.Get(0)).ref)
         hit := new_tmp(v)
         irb.Call(v.ib, hit, "ptr", "@strstr", irb.Args2("ptr", recv, "ptr", sub))
         r = new_tmp(v)
@@ -181,7 +184,7 @@ func call_str(
         ret true
     end
     if str.Equals(m, "ends_with") and na == 1:
-        suf := lv_expr(v, s, a, nn.list.Get(0)).ref
+        suf := lv_text(v, lv_expr(v, s, a, nn.list.Get(0)).ref)
         u := v.usize
         sl := new_tmp(v)
         pl := new_tmp(v)
@@ -300,11 +303,7 @@ func call_dyn(
 
     mut ab := irb.NewArgs()
     irb.ArgAdd(ab, "ptr", data)
-    nn := at.Get(a, n)
-    repeat nn.list.Len() in i:
-        emit_arg(v, s, a, ab, nn.list.Get(i), n, msig, i, "")
-    end
-    fill_defaults(v, s, a, ab, n, msig)
+    lv_call_args(v, s, a, ab, n, msig, "", 0)
     argsx := ab
     rts := sm.ToString(s, sm.SigAt(s, msig).ret_type)
     if str.Equals(rts, "void"):
@@ -375,7 +374,7 @@ func call_method(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int, callee: int): Llv:
     end
     if ms != 0 and sm.SymAt(s, ms).kind == sm.SYM_METHOD and sm.SymAt(s, ms).overloads.Len() > 0:
         sig := pick_overload(v, s, a, ms, n)
-        mut osc := scope_of(s, ss)
+        mut osc := scope_of(v, s, ss)
         if osc == 0:
             osc = v.pkg_scope
         end
@@ -384,7 +383,13 @@ func call_method(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int, callee: int): Llv:
         if str.Len(owner_nm) == 0:
             owner_nm = sname2
         end
-        recv := isptr ? lv_expr(v, s, a, obj).ref : lv_addr_of(v, s, a, obj).ptr
+        late := not isptr and lv_moves(v, s, a, obj) and (
+            lv_may_change(v, s, a, obj, 0) or lv_args_may_change(v, s, a, n, sig)
+        )
+        mut recv := "null"
+        if not late:
+            recv = isptr ? lv_expr(v, s, a, obj).ref : lv_addr_of(v, s, a, obj).ptr
+        end
         ret emit_call(
             v,
             s,
@@ -394,7 +399,8 @@ func call_method(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int, callee: int): Llv:
             "ptr",
             recv,
             mangle(v, s, owner_nm, mname, sig),
-            sm.ToString(s, sm.SigAt(s, sig).ret_type)
+            sm.ToString(s, sm.SigAt(s, sig).ret_type),
+            late ? obj : 0
         )
     end
 
@@ -407,7 +413,7 @@ func call_method(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int, callee: int): Llv:
         if im != 0 and sm.SymAt(s, im).kind == sm.SYM_METHOD and
             sm.SymAt(s, im).overloads.Len() > 0:
             sig2 := pick_overload(v, s, a, im, n)
-            mut osc2 := scope_of(s, implsym)
+            mut osc2 := scope_of(v, s, implsym)
             if osc2 == 0:
                 osc2 = v.pkg_scope
             end
@@ -508,15 +514,20 @@ func call_raw_ptr(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int, callee: int): Llv:
     if cabi and str.Len(cc) == 0:
         cc = " ccc"
     end
+    iok := lv_stdio_pre(v, 2, true)
     if str.Equals(rts, "void"):
         irb.CallX(v.ib, "", cc, "void", "", fn, argsx)
+        lv_extern_io_post(v, iok)
         ret make_llv("0", "void")
     end
     if rex.mode != EXM_NONE:
-        ret ex_emit_call(v, s, a, rex, rts, cc, "", fn, argsx)
+        rv := ex_emit_call(v, s, a, rex, rts, cc, "", fn, argsx)
+        lv_extern_io_post(v, iok)
+        ret rv
     end
     r := new_tmp(v)
     irb.CallX(v.ib, r, cc, ty_of(v, s, a, rts), "", fn, argsx)
+    lv_extern_io_post(v, iok)
     ret make_llv(r, rts)
 end
 

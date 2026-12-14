@@ -315,9 +315,12 @@ salam run --backend=vm    # interpret the project here
   what you are making: the project name, an optional description, the type
   (`cli`, `http` or `dsl`, the Salam page language), the platforms (`web`,
   `android`, `ios`, `linux`, `macos`, `windows`, or all), the design system
-  (`shadcn` or `none`, for `dsl`) and the web mode (`page`, `spa` or `ssr`).
+  (`shadcn` or `none`, for `dsl`) and the web mode (`static`, `spa` or `ssr`).
   It writes a small starter project for that choice with a readme that explains
-  each folder, and records the answers in `salam.toml` under `[project]`.
+  each folder, and records the answers in `salam.toml` under `[project]`. A `dsl`
+  project has the same files in every web mode (`main.salam`, `pages/`,
+  `components/`, `stores/`), so changing `web` in `salam.toml` switches it;
+  `salam new page|component|server|store NAME` adds a file in the right folder.
   The flags `--name=`, `--description=`, `--type=`, `--platforms=a,b|all`,
   `--design=` and `--web=` answer the questions up front and `-y` accepts the
   defaults, so scripts and pipes never wait for input. For `dsl` projects it

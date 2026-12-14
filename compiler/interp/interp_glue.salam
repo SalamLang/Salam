@@ -3,6 +3,17 @@ package interp
 include at "../ast.salam"
 include i18 "../i18n.salam"
 
+func set_stack_floor(ip &: Interp, size: int):
+    mark := [0]
+    ip.stack_floor = ((mark as int*) as i64) - ((size - INTERP_STACK_RESERVE) as i64)
+end
+
+func stack_spent(ip &: Interp): bool:
+    mark := [0]
+    here := (mark as int*) as i64
+    ret here < ip.stack_floor and here >= ip.stack_floor - (INTERP_STACK_RESERVE as i64)
+end
+
 func call_func(
     ip &: Interp,
     a &: at.Ast,
@@ -13,7 +24,7 @@ func call_func(
     args: Vector<Value>
 ): Value:
     ip.depth++
-    if ip.depth > ip.max_depth:
+    if ip.depth > ip.max_depth or stack_spent(ip):
         rt_error(
             ip, a, fnnode, i18.Tr("call stack too deep (possible infinite recursion)")
         )
@@ -28,7 +39,10 @@ func call_func(
             ip.cur_file = ff
         end
     end
-    vmi := vm_get(ip, a, fnnode, defenv, has_this)
+    mut vmi := vm_get(ip, a, fnnode, defenv, has_this)
+    if vmi > 0 and has_ref_value(args):
+        vmi = 0
+    end
     if vmi > 0:
         vr := vm_exec(ip, a, vmi, defenv, has_this, thisv, args.data, args.Len())
         ip.depth--
@@ -79,10 +93,20 @@ func call_func(
         inner.defer_envs.Free()
     end
     export_ref_params(ip, a, fnnode, env, args)
+    retv = val_detach(ip, retv)
     ip.depth--
     env_release(ip, mk)
     ip.cur_file = saved_file
     ret retv
+end
+
+func has_ref_value(args: Vector<Value>): bool:
+    repeat args.Len() in i:
+        if args.Get(i).kind == VAL_REF:
+            ret true
+        end
+    end
+    ret false
 end
 
 func writeback_value_place(
@@ -94,18 +118,24 @@ func writeback_value_place(
         if ip.failed:
             ret false
         end
+        if obj.kind == VAL_MODULE:
+            md := ip.mods.Get(obj.id)
+            gslot := env_find_local(ip, md.env, an.name)
+            if gslot < 0:
+                ret false
+            end
+            env_slot_set(ip, md.env, gslot, v)
+            ret true
+        end
         if obj.kind != VAL_STRUCT:
             ret false
         end
-        mut sv := ip.sts.Get(obj.id)
-        repeat sv.fnames.Len() in fi:
-            if str.Equals(sv.fnames.Get(fi), an.name):
-                sv.fvals.Set(fi, v)
-                ip.sts.Set(obj.id, sv)
-                ret true
-            end
+        fi := st_find_field(ip, obj.id, an.name)
+        if fi < 0:
+            ret false
         end
-        ret false
+        st_field_set_val(ip, obj.id, fi, v)
+        ret true
     end
     if an.kind == at.AST_INDEX and an.a != 0 and an.b != 0:
         base := eval(ip, a, env, an.a)
@@ -144,10 +174,11 @@ func interp_writeback_refs(
     repeat at.ChildCount(a, fnnode) in i:
         p := at.Child(a, fnnode, i)
         pn := at.At(a, p)
-        if pn.is_ref and i < args.Len() and i < at.ChildCount(a, call):
+        if pn.is_ref and i < args.Len() and i < at.ChildCount(a, call) and
+            not is_view(ip, args.Get(i)) and args.Get(i).kind != VAL_REF:
             arg := at.Child(a, call, i)
             k := at.KindOf(a, arg)
-            if at.At(a, arg).ref_arg_ptr:
+            if at.At(a, arg).ref_arg_ptr or at.At(a, arg).user_index:
                 _skip := 0
             else k == at.AST_IDENTIFIER:
                 mut where := 0
@@ -188,6 +219,56 @@ func deref_ptr_ref_args(
     end
 end
 
+func bind_scalar_refs(
+    ip &: Interp, a &: at.Ast, env: int, call: int, fnnode: int, args: Vector<Value>, ptrs &: Vector<Value>
+):
+    repeat at.ChildCount(a, fnnode) in i:
+        if env == 0 or ip.failed or i >= args.Len() or i >= at.ChildCount(a, call):
+            ret
+        end
+        pn := at.At(a, at.Child(a, fnnode, i))
+        if not pn.is_ref:
+            continue
+        end
+        arg := at.Child(a, call, i)
+        an := at.At(a, arg)
+        if an.ref_arg_ptr:
+            if i < ptrs.Len() and ptrs.Get(i).kind == VAL_PTR and pn.ty != 0:
+                pts := at.At(a, pn.ty).type_str
+                pk := slot_kind(ip, pts)
+                if is_scalar_slot(pk):
+                    args.Set(i, ref_value(ptrs.Get(i).pa, pts, pk))
+                    ptrs.Set(i, val_null())
+                end
+            end
+            continue
+        end
+        if an.user_index or not is_scalar_slot(slot_kind(ip, an.type_str)):
+            continue
+        end
+        if an.kind == at.AST_IDENTIFIER:
+            mut where := 0
+            slot := env_find(ip, env, an.name, where)
+            if slot >= 0:
+                en := ip.envs.Ref(where)
+                raw := en.vals.Get(slot)
+                if raw.kind == VAL_REF:
+                    args.Set(i, raw)
+                end
+                continue
+            end
+        end
+        mut addr := 0 as i64
+        mut ts := ""
+        if scalar_place(ip, a, env, arg, addr, ts):
+            k := slot_kind(ip, ts)
+            if is_scalar_slot(k):
+                args.Set(i, ref_value(addr, ts, k))
+            end
+        end
+    end
+end
+
 func invoke(
     ip &: Interp,
     a &: at.Ast,
@@ -199,19 +280,15 @@ func invoke(
     thisv: Value,
     args: Vector<Value>
 ): Value:
-    tracked := not g_threads_on
-    if tracked:
-        ip.tb_call.Push(call)
-        ip.tb_file.Push(ip.cur_file)
-    end
+    ip.tb_call.Push(call)
+    ip.tb_file.Push(ip.cur_file)
     mut ptrs := Vector {} as Vector<Value>
     defer ptrs.Free()
     deref_ptr_ref_args(ip, a, call, fnnode, args, ptrs)
+    bind_scalar_refs(ip, a, env, call, fnnode, args, ptrs)
     r := call_func(ip, a, fnnode, defenv, has_this, thisv, args)
-    if tracked:
-        _tc := ip.tb_call.Pop()
-        _tf := ip.tb_file.Pop()
-    end
+    _tc := ip.tb_call.Pop()
+    _tf := ip.tb_file.Pop()
     if ip.failed:
         ret r
     end
@@ -233,7 +310,7 @@ func export_ref_params(
         pn := at.At(a, p)
         if pn.is_ref and i < args.Len():
             slot := env_find_local(ip, env, pn.name)
-            if slot >= 0:
+            if slot >= 0 and args.Get(i).kind != VAL_REF:
                 args.Set(i, env_slot_val(ip, env, slot))
             end
         end

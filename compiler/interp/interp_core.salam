@@ -240,11 +240,19 @@ func ptab_put(t &: Ptab, key: int, val: int):
 end
 
 func env_mark(ip &: Interp): EnvMark:
-    ret EnvMark { envs = ip.envs.Len(), closures = ip.closures.Len(), defs = ip.def_env_envs.Len() }
+    ret EnvMark {
+        envs = ip.envs.Len(),
+        closures = ip.closures.Len(),
+        defs = ip.def_env_envs.Len(),
+        epoch = g_gil_epoch
+    }
 end
 
 func env_release(ip &: Interp, mk: EnvMark):
-    if g_threads_on or ip.closures.Len() != mk.closures or ip.def_env_envs.Len() != mk.defs:
+    if g_live_threads > 0 and mk.epoch != g_gil_epoch:
+        ret
+    end
+    if ip.closures.Len() != mk.closures or ip.def_env_envs.Len() != mk.defs:
         ret
     end
     until ip.envs.Len() > mk.envs:
@@ -304,11 +312,20 @@ end
 
 func env_slot_val(ip &: Interp, e: int, slot: int): Value:
     en := ip.envs.Ref(e)
-    ret en.vals.Get(slot)
+    v := en.vals.Get(slot)
+    if v.kind == VAL_REF:
+        ret scalar_load(ip, v.pa, v.s, v.pe)
+    end
+    ret v
 end
 
 func env_slot_set(ip &: Interp, e: int, slot: int, v: Value):
     en := ip.envs.Ref(e)
+    cur := en.vals.Ref(slot)
+    if cur.kind == VAL_REF and v.kind != VAL_REF:
+        scalar_store(ip, cur.pa, cur.pe, v)
+        ret
+    end
     en.vals.Set(slot, v)
 end
 
@@ -406,6 +423,43 @@ func find_func(ip &: Interp, a &: at.Ast, name: str, nargs: int): int:
     ret fl.nodes.Get(0)
 end
 
+func env_in_module(ip &: Interp, env: int): bool:
+    mut e := env
+    until e != 0:
+        if e == ip.globals:
+            ret false
+        end
+        en := ip.envs.Ref(e)
+        if en.parent == 0:
+            ret true
+        end
+        e = en.parent
+    end
+    ret false
+end
+
+func find_func_in(ip &: Interp, a &: at.Ast, env: int, name: str, nargs: int): int:
+    f := find_func(ip, a, name, nargs)
+    if f == 0 or at.At(a, f).synthetic or not env_in_module(ip, env):
+        ret f
+    end
+    fl := ip.fnlists.Get(itab_get(ip.tab_funcs, name))
+    mut other := 0
+    repeat fl.nodes.Len() in i:
+        g := fl.nodes.Get(i)
+        if not at.At(a, g).synthetic:
+            continue
+        end
+        if at.ChildCount(a, g) == nargs:
+            ret g
+        end
+        if other == 0:
+            other = g
+        end
+    end
+    ret other
+end
+
 func find_module(ip &: Interp, name: str): int:
     ret itab_get(ip.tab_modules, name)
 end
@@ -440,6 +494,18 @@ func struct_method_arity(a &: at.Ast, sdef: int, name: str, nparams: int): int:
         end
     end
     ret 0
+end
+
+func struct_op_method(a &: at.Ast, sdef: int, name: str, nparams: int, decl: int): int:
+    if decl != 0:
+        repeat at.ChildCount(a, sdef) in i:
+            if at.Child(a, sdef, i) == decl and str.Equals(at.At(a, decl).name, name):
+                ret decl
+            end
+        end
+    end
+    m := struct_method_arity(a, sdef, name, nparams)
+    ret m != 0 ? m : struct_method(a, sdef, name)
 end
 
 func find_impl_method(
@@ -517,6 +583,8 @@ func register_extern_decl(ip &: Interp, a &: at.Ast, env: int, d: int):
 end
 
 func collect_decls(ip &: Interp, a &: at.Ast, program: int):
+    pkg := at.At(a, program).name
+    qualify := str.Len(pkg) != 0 and not str.Equals(pkg, "main")
     repeat at.ChildCount(a, program) in i:
         d := at.Child(a, program, i)
         dn := at.At(a, d)
@@ -532,6 +600,11 @@ func collect_decls(ip &: Interp, a &: at.Ast, program: int):
                 mut t := ip.tab_structs
                 itab_put(t, dn.name, d)
                 ip.tab_structs = t
+                if qualify and find_struct(ip, pkg + "." + dn.name) == 0:
+                    mut tq := ip.tab_structs
+                    itab_put(tq, pkg + "." + dn.name, d)
+                    ip.tab_structs = tq
+                end
             end
             if not dn.synthetic:
                 register_method_envs(ip, a, d, ip.globals)
@@ -540,6 +613,9 @@ func collect_decls(ip &: Interp, a &: at.Ast, program: int):
             ip.enums.Push(d)
             if str.Len(dn.name) != 0:
                 register_enum_name(ip, a, dn.name, d)
+                if qualify and find_enum(ip, pkg + "." + dn.name) == 0:
+                    register_enum_name(ip, a, pkg + "." + dn.name, d)
+                end
             end
         else dn.kind == at.AST_IMPL_DEF:
             ip.impls.Push(d)
@@ -570,6 +646,11 @@ func collect_module_funcs(ip &: Interp, a &: at.Ast, mid: int, prog: int):
         if dn.kind == at.AST_FUNC_DEF:
             if dn.is_extern:
                 register_extern_decl(ip, a, md.env, d)
+                if dn.a == 0 and str.Len(dn.name) != 0 and str.Len(md.name) != 0:
+                    mut tx := ip.tab_extern_decls
+                    itab_put(tx, md.name + "." + dn.name, d)
+                    ip.tab_extern_decls = tx
+                end
             else str.Len(dn.name) != 0 and env_find_local(ip, md.env, dn.name) < 0:
                 env_define(ip, md.env, dn.name, mk_closure(ip, d, md.env))
             end
@@ -748,6 +829,8 @@ func plan_globals(
 end
 
 func eval_globals(ip &: Interp, a &: at.Ast, program: int, mods: Vector<int>, decls: Vector<int>):
+    ip.tw_depth++
+    defer vm_tw_leave(ip)
     repeat mods.Len() in i:
         eval_module_consts(ip, a, mods.Get(i), decls.Get(i))
         if ip.failed:
@@ -886,6 +969,7 @@ func run_fail(ip &: Interp): int:
     if g_ip_stop:
         ret 130
     end
+    out_flush(ip)
     lg.Log(ip.log, lg.PH_DRIVER, lg.LOG_ERROR, fail_text(ip))
     ret 1
 end

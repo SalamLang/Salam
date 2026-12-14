@@ -8,6 +8,8 @@ include at "../ast.salam"
 include sm "../semantic/semantic.salam"
 include irb "../irb/irb.salam"
 
+const LIBC_PRIVATE_PREFIX := "salam_libc."
+
 struct CrashAbi:
     pub sa: bool = false
     pub sa_flags_at: int = 0
@@ -38,6 +40,10 @@ func target_is_windows_of(t: str): bool:
     ret triple.IsWindows(t)
 end
 
+func msvcrt_target(v: Lv): bool:
+    ret target_is_windows_of(v.triple) and not str.Contains(v.triple, "msvc") and not str.StartsWith(v.triple, "aarch64") and not str.StartsWith(v.triple, "arm")
+end
+
 func pl_widen(v &: Lv, src: str, dst: str): str:
     if v.ptr_bits <= 32:
         ret src
@@ -46,21 +52,67 @@ func pl_widen(v &: Lv, src: str, dst: str): str:
     ret dst
 end
 
-func program_defines(a &: at.Ast, name: str): bool:
+func add_export_names(a &: at.Ast, prog: int, names &: LvNames):
+    repeat at.ChildCount(a, prog) in i:
+        d := at.Get(a, at.Child(a, prog, i))
+        if d.kind == at.AST_FUNC_DEF and d.is_extern and d.a != 0 and not names_has(names, d.name):
+            names_add(names, str.Clone(d.name))
+        end
+    end
+end
+
+func rename_shadowed_libc_exports(s &: sm.Sema, a &: at.Ast, program: int):
+    mut libc_prog := 0
+    mut others := Vector {} as Vector<int>
+    defer others.Free()
+    others.Push(program)
+    repeat sm.PackageCount(s) in i:
+        pk := sm.PackageAt(s, i)
+        if pk == 0:
+            continue
+        end
+        sy := sm.SymAt(s, pk)
+        if not sm.IsStdSource(sm.PackagePathAt(s, i)):
+            others.Push(sy.decl)
+        else str.Equals(sy.pkgname, "libc"):
+            libc_prog = sy.decl
+        end
+    end
+    if libc_prog == 0:
+        ret
+    end
+    mut mine := LvNames {}
+    each prog in others:
+        add_export_names(a, prog, mine)
+    end
+    repeat at.ChildCount(a, libc_prog) in i:
+        did := at.Child(a, libc_prog, i)
+        d := at.Get(a, did)
+        if d.kind == at.AST_FUNC_DEF and d.is_extern and d.a != 0 and names_has(mine, d.name):
+            at.SetName(a, did, LIBC_PRIVATE_PREFIX + d.name)
+        end
+    end
+end
+
+func extern_symbol(a &: at.Ast, decl: int, name: str): str:
+    own := at.Get(a, decl).name
+    ret str.StartsWith(own, LIBC_PRIVATE_PREFIX) ? own : name
+end
+
+func collect_own_defs(v &: Lv, a &: at.Ast):
     total := at.Count(a)
     mut i := 1
     until i < total:
         n := at.Get(a, i)
-        if n.kind == at.AST_FUNC_DEF and n.is_extern and n.a != 0 and str.Equals(n.name, name):
-            ret true
+        if n.kind == at.AST_FUNC_DEF and n.is_extern and n.a != 0:
+            v.own_defs.Put(n.name, 1)
         end
         i++
     end
-    ret false
 end
 
-func declare_libc(v &: Lv, a &: at.Ast, name: str, proto: str):
-    if program_defines(a, name):
+func declare_libc(v &: Lv, name: str, proto: str):
+    if v.own_defs.Has(name):
         ret
     end
     irb.Declare(v.ib, proto)
@@ -68,61 +120,61 @@ end
 
 func emit_prologue(v &: Lv, a &: at.Ast):
     u := v.usize
+    collect_own_defs(v, a)
     out_g(
         v,
         "; Salam -> LLVM IR (textual). usize = " + u + " (" + (v.ptr_bits == 32 ? "32" : "64") +
             "-bit target).\n"
     )
-    declare_libc(v, a, "printf", "declare i32 @printf(ptr, ...) nounwind\n")
-    declare_libc(v, a, "dprintf", "declare i32 @dprintf(i32, ptr, ...) nounwind\n")
-    declare_libc(v, a, "write", "declare " + u + " @write(i32, ptr, " + u + ") nounwind\n")
+    declare_libc(v, "printf", "declare i32 @printf(ptr, ...) nounwind\n")
+    declare_libc(v, "dprintf", "declare i32 @dprintf(i32, ptr, ...) nounwind\n")
+    declare_libc(v, "write", "declare " + u + " @write(i32, ptr, " + u + ") nounwind\n")
     declare_libc(
-        v, a, "strlen", "declare " + u + " @strlen(ptr) nounwind willreturn memory(argmem: read)\n"
+        v, "strlen", "declare " + u + " @strlen(ptr) nounwind willreturn memory(argmem: read)\n"
     )
     declare_libc(
-        v, a, "strcmp", "declare i32 @strcmp(ptr, ptr) nounwind willreturn memory(argmem: read)\n"
+        v, "strcmp", "declare i32 @strcmp(ptr, ptr) nounwind willreturn memory(argmem: read)\n"
     )
-    declare_libc(v, a, "malloc", "declare noalias ptr @malloc(" + u + ") nounwind allocsize(0)\n")
+    declare_libc(v, "malloc", "declare noalias ptr @malloc(" + u + ") nounwind allocsize(0)\n")
     if v.libc_glibc:
         out_g(v, "declare i32 @mallopt(i32, i32) nounwind\n")
     end
     declare_libc(
-        v, a, "realloc", "declare noalias ptr @realloc(ptr, " + u + ") nounwind allocsize(1)\n"
+        v, "realloc", "declare noalias ptr @realloc(ptr, " + u + ") nounwind allocsize(1)\n"
     )
     declare_libc(
         v,
-        a,
         "calloc",
         "declare noalias ptr @calloc(" + u + ", " + u + ") nounwind allocsize(0, 1)\n"
     )
-    declare_libc(v, a, "free", "declare void @free(ptr) nounwind\n")
-    declare_libc(v, a, "memset", "declare ptr @memset(ptr, i32, " + u + ") nounwind\n")
-    declare_libc(v, a, "memcpy", "declare ptr @memcpy(ptr, ptr, " + u + ") nounwind\n")
-    declare_libc(v, a, "memmove", "declare ptr @memmove(ptr, ptr, " + u + ") nounwind\n")
+    declare_libc(v, "free", "declare void @free(ptr) nounwind\n")
+    declare_libc(v, "memset", "declare ptr @memset(ptr, i32, " + u + ") nounwind\n")
+    declare_libc(v, "memcpy", "declare ptr @memcpy(ptr, ptr, " + u + ") nounwind\n")
+    declare_libc(v, "memmove", "declare ptr @memmove(ptr, ptr, " + u + ") nounwind\n")
     out_g(v, "declare void @llvm.memset.p0." + u + "(ptr, i8, " + u + ", i1) nounwind\n")
-    declare_libc(v, a, "abort", "declare void @abort() noreturn nounwind cold\n")
-    declare_libc(v, a, "exit", "declare void @exit(i32) noreturn nounwind\n")
-    declare_libc(v, a, "atexit", "declare i32 @atexit(ptr) nounwind\n")
-    declare_libc(v, a, "fflush", "declare i32 @fflush(ptr) nounwind\n")
-    declare_libc(v, a, "signal", "declare ptr @signal(i32, ptr) nounwind\n")
-    declare_libc(v, a, "raise", "declare i32 @raise(i32) nounwind\n")
+    declare_libc(v, "abort", "declare void @abort() noreturn nounwind cold\n")
+    declare_libc(v, "exit", "declare void @exit(i32) noreturn nounwind\n")
+    declare_libc(v, "atexit", "declare i32 @atexit(ptr) nounwind\n")
+    declare_libc(v, "fflush", "declare i32 @fflush(ptr) nounwind\n")
+    declare_libc(v, "signal", "declare ptr @signal(i32, ptr) nounwind\n")
+    declare_libc(v, "raise", "declare i32 @raise(i32) nounwind\n")
     if crash_on(v):
-        declare_libc(v, a, "sigaction", "declare i32 @sigaction(i32, ptr, ptr) nounwind\n")
-        declare_libc(v, a, "sigaltstack", "declare i32 @sigaltstack(ptr, ptr) nounwind\n")
+        declare_libc(v, "sigaction", "declare i32 @sigaction(i32, ptr, ptr) nounwind\n")
+        declare_libc(v, "sigaltstack", "declare i32 @sigaltstack(ptr, ptr) nounwind\n")
     end
-    declare_libc(v, a, isatty_name(v), "declare i32 @" + isatty_name(v) + "(i32) nounwind\n")
+    declare_libc(v, isatty_name(v), "declare i32 @" + isatty_name(v) + "(i32) nounwind\n")
     if target_is_windows_of(v.triple):
-        declare_libc(v, a, "_write", "declare i32 @_write(i32, ptr, i32) nounwind\n")
+        declare_libc(v, "_write", "declare i32 @_write(i32, ptr, i32) nounwind\n")
         out_g(v, win_write_shim(v))
     end
     if outbuf_yield(v):
-        declare_libc(v, a, "sched_yield", "declare i32 @sched_yield() nounwind\n")
+        declare_libc(v, "sched_yield", "declare i32 @sched_yield() nounwind\n")
     end
-    declare_libc(v, a, "snprintf", "declare i32 @snprintf(ptr, " + u + ", ptr, ...) nounwind\n")
-    declare_libc(v, a, "strtol", "declare " + ltype(v) + " @strtol(ptr, ptr, i32) nounwind\n")
-    declare_libc(v, a, "strtod", "declare double @strtod(ptr, ptr) nounwind\n")
+    declare_libc(v, "snprintf", "declare i32 @snprintf(ptr, " + u + ", ptr, ...) nounwind\n")
+    declare_libc(v, "strtol", "declare " + ltype(v) + " @strtol(ptr, ptr, i32) nounwind\n")
+    declare_libc(v, "strtod", "declare double @strtod(ptr, ptr) nounwind\n")
     declare_libc(
-        v, a, "strstr", "declare ptr @strstr(ptr, ptr) nounwind willreturn memory(argmem: read)\n"
+        v, "strstr", "declare ptr @strstr(ptr, ptr) nounwind willreturn memory(argmem: read)\n"
     )
     out_g(v, "declare double @llvm.pow.f64(double, double)\n")
     out_g(v, "%dyn = type { ptr, ptr }\n")
@@ -217,13 +269,18 @@ func emit_strcat(v &: Lv):
     u := v.usize
     out_hg(
         v,
-        "define internal noalias ptr @salam_ll_strcat(ptr %a, ptr %b) nounwind nofree {\n" +
-            "entry:\n" + "  %la = call " + u + " @strlen(ptr %a)\n" + "  %lb = call " + u +
-            " @strlen(ptr %b)\n" + "  %sum = add " + u + " %la, %lb\n" + "  %tot = add " + u +
+        "@salam_ll_nostr = private unnamed_addr constant [1 x i8] c\"\\00\"\n" +
+            "define internal noalias ptr @salam_ll_strcat(ptr %a, ptr %b) nounwind nofree {\n" +
+            "entry:\n" + "  %an = icmp eq ptr %a, null\n" +
+            "  %at = select i1 %an, ptr @salam_ll_nostr, ptr %a\n" +
+            "  %bn = icmp eq ptr %b, null\n" +
+            "  %bt = select i1 %bn, ptr @salam_ll_nostr, ptr %b\n" +
+            "  %la = call " + u + " @strlen(ptr %at)\n" + "  %lb = call " + u +
+            " @strlen(ptr %bt)\n" + "  %sum = add " + u + " %la, %lb\n" + "  %tot = add " + u +
             " %sum, 1\n" + "  %buf = call ptr @salam_ll_alloc(" + u + " %tot)\n" +
-            "  %c1 = call ptr @memcpy(ptr %buf, ptr %a, " + u + " %la)\n" +
+            "  %c1 = call ptr @memcpy(ptr %buf, ptr %at, " + u + " %la)\n" +
             "  %end = getelementptr i8, ptr %buf, " + u + " %la\n" + "  %lb1 = add " + u +
-            " %lb, 1\n" + "  %c2 = call ptr @memcpy(ptr %end, ptr %b, " + u + " %lb1)\n" +
+            " %lb, 1\n" + "  %c2 = call ptr @memcpy(ptr %end, ptr %bt, " + u + " %lb1)\n" +
             "  ret ptr %buf\n}\n\n"
     )
 end
@@ -399,6 +456,17 @@ func emit_u8cnt(v &: Lv):
     )
 end
 
+func emit_strtod(v &: Lv):
+    out_hg(
+        v,
+        "declare double @__mingw_strtod(ptr, ptr) nounwind\n" +
+            "define internal double @salam_ll_strtod(ptr %s) nounwind {\n" + "entry:\n" +
+            "  %e = alloca ptr, align 8\n" + "  %d = call double @__mingw_strtod(ptr %s, ptr %e)\n" +
+            "  %p = load ptr, ptr %e, align 8\n" + "  %none = icmp eq ptr %p, %s\n" +
+            "  %r = select i1 %none, double 0.0, double %d\n" + "  ret double %r\n" + "}\n"
+    )
+end
+
 func emit_asciidig(v &: Lv):
     need(v, LV_H_ALLOC)
     u := v.usize
@@ -460,7 +528,8 @@ func emit_strhash(v &: Lv):
     out_hg(
         v,
         "define internal i64 @salam_ll_strhash(ptr %s) nounwind willreturn memory(argmem: read) {\n" +
-            "entry:\n  br label %loop\n" + "loop:\n" + "  %j = phi i64 [ 0, %entry ], [ %jn, %body ]\n" + "  %h = phi i64 [ 14695981039346656037, %entry ], [ %hn, %body ]\n" + "  %p = getelementptr i8, ptr %s, i64 %j\n" + "  %c8 = load i8, ptr %p\n" + "  %z = icmp eq i8 %c8, 0\n" + "  br i1 %z, label %done, label %body\n" + "body:\n" + "  %c = zext i8 %c8 to i64\n" + "  %hm = mul i64 %h, 1099511628211\n" + "  %hn = add i64 %hm, %c\n" + "  %jn = add i64 %j, 1\n" + "  br label %loop\n" + "done:\n  ret i64 %h\n}\n\n"
+            "entry:\n  %n = icmp eq ptr %s, null\n  br i1 %n, label %none, label %loop\n" +
+            "none:\n  ret i64 14695981039346656037\n" + "loop:\n" + "  %j = phi i64 [ 0, %entry ], [ %jn, %body ]\n" + "  %h = phi i64 [ 14695981039346656037, %entry ], [ %hn, %body ]\n" + "  %p = getelementptr i8, ptr %s, i64 %j\n" + "  %c8 = load i8, ptr %p\n" + "  %z = icmp eq i8 %c8, 0\n" + "  br i1 %z, label %done, label %body\n" + "body:\n" + "  %c = zext i8 %c8 to i64\n" + "  %hm = mul i64 %h, 1099511628211\n" + "  %hn = add i64 %hm, %c\n" + "  %jn = add i64 %j, 1\n" + "  br label %loop\n" + "done:\n  ret i64 %h\n}\n\n"
     )
 end
 
@@ -667,7 +736,7 @@ func crash_helper(v &: Lv): str:
     str.BufAppend(
         b,
         "first:\n  store volatile i32 1, ptr @salam_crash_busy\n  %nopipe = call ptr @signal(i32 13, ptr inttoptr (" +
-            u + " 1 to ptr))\n  call void @salam_out_flush_l()\n"
+            u + " 1 to ptr))\n" + stdio_forget(v) + "  call void @salam_out_flush_l()\n"
     )
     str.BufAppend(b, "  %is11 = icmp eq i32 %s, 11\n  br i1 %is11, label %segv, label %n1\n")
     str.BufAppend(
@@ -817,12 +886,16 @@ func crash_helper(v &: Lv): str:
     ret text
 end
 
+func stdio_forget(v &: Lv): str:
+    ret v.freestanding ? "" : "  store volatile i8 0, ptr @salam_stdio_dirty, align 1\n"
+end
+
 func onsig_helper(v &: Lv): str:
     if v.jit:
         ret ""
     end
     ret "define internal void @salam_out_onsig(i32 %s) nounwind {\n" + "entry:\n" +
-        "  call void @salam_out_flush_l()\n" + "  %code = add i32 %s, 128\n" +
+        stdio_forget(v) + "  call void @salam_out_flush_l()\n" + "  %code = add i32 %s, 128\n" +
         "  call void @exit(i32 %code)\n" + "  ret void\n" + "}\n"
 end
 
@@ -925,10 +998,10 @@ func outbuf_extra(v &: Lv): str:
         slen = "  %n64 = add i64 %n, 0\n"
     end
     ret "@salam_ob_tty = internal global i32 -1\n" +
-        "@salam_ob_null = private unnamed_addr constant [7 x i8] c\"(null)\\00\"\n" +
+        "@salam_ob_null = private unnamed_addr constant [1 x i8] c\"\\00\"\n" +
         "define internal void @salam_out_flush_fd_l(i32 %fd) nounwind {\n" + "entry:\n" +
         "  %n = load i64, ptr @salam_obn\n" + "  %z = icmp eq i64 %n, 0\n" +
-        "  br i1 %z, label %done, label %do\n" + "do:\n" + wpre(
+        "  br i1 %z, label %done, label %do\n" + "do:\n" + stdio_sync_call(v) + wpre(
             v, "%n", "%nw"
         ) + "  %r = call " + u + " @" + write_name(v) + "(i32 %fd, ptr @salam_ob, " + u + " " +
         wref(
@@ -973,13 +1046,21 @@ func outbuf_extra(v &: Lv): str:
         "  call void @salam_out_write(ptr %b, i64 1)\n" + "  ret void\n" + "}\n"
 end
 
+func stdio_sync_call(v &: Lv): str:
+    ret v.freestanding ? "" : "  call void @salam_stdio_sync()\n"
+end
+
 func emit_outbuf(v &: Lv):
+    if not v.freestanding:
+        need(v, LV_H_STDIO)
+    end
+    slow := v.libc_salam ? "nounwind noinline" : "nounwind"
     out_hg(
         v,
         "@salam_ob = internal global [65536 x i8] zeroinitializer\n" +
             "@salam_obn = internal global i64 0\n" +
             "declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1) nounwind\n" +
-            "define internal void @salam_out_flush_l() nounwind {\n" + "entry:\n" +
+            "define internal void @salam_out_flush_l() " + slow + " {\n" + "entry:\n" +
             "  call void @salam_out_flush_fd_l(i32 1)\n" + "  ret void\n" + "}\n" + outbuf_lock(v) +
             "define internal void @salam_out_flush() nounwind {\n" + "entry:\n" +
             "  %n = load i64, ptr @salam_obn\n" + "  %z = icmp eq i64 %n, 0\n" +
@@ -992,16 +1073,18 @@ func emit_outbuf(v &: Lv):
             "  %over = icmp ugt i64 %sum, 65536\n" + "  br i1 %over, label %flush, label %chk\n" +
             "flush:\n" + "  call void @salam_out_flush_l()\n" + "  br label %chk\n" + "chk:\n" +
             "  %big = icmp uge i64 %n, 65536\n" + "  br i1 %big, label %direct, label %copy\n" +
-            "direct:\n" + wpre(
-                v, "%n", "%ndw"
-        ) + "  %rd = call " + v.usize + " @" + write_name(v) + "(i32 1, ptr %s, " + v.usize + " " +
-            wref(
-                v, "%n", "%ndw"
-        ) + ")\n" + "  ret void\n" + "copy:\n" + "  %obn2 = load i64, ptr @salam_obn\n" +
+            "direct:\n" + "  call void @salam_out_direct(ptr %s, i64 %n)\n" + "  ret void\n" + "copy:\n" + "  %obn2 = load i64, ptr @salam_obn\n" +
             "  %dst = getelementptr inbounds [65536 x i8], ptr @salam_ob, i64 0, i64 %obn2\n" +
             "  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %s, i64 %n, i1 false)\n" +
             "  %newn = add i64 %obn2, %n\n" + "  store i64 %newn, ptr @salam_obn\n" +
             "  ret void\n" + "}\n" +
+            "define internal void @salam_out_direct(ptr %s, i64 %n) " + slow + " {\n" +
+            "entry:\n" + stdio_sync_call(v) + wpre(
+                v, "%n", "%ndw"
+        ) + "  %rd = call " + v.usize + " @" + write_name(v) + "(i32 1, ptr %s, " + v.usize + " " +
+            wref(
+                v, "%n", "%ndw"
+        ) + ")\n" + "  ret void\n" + "}\n" +
             "@llvm.global_dtors = appending global [1 x { i32, ptr, ptr }] " +
             "[{ i32, ptr, ptr } { i32 65535, ptr @salam_out_flush, ptr null }]\n" +
             outbuf_extra(v) + "\n"
@@ -1099,6 +1182,8 @@ func need(v &: Lv, which: int):
         emit_u8find(v)
     else which == LV_H_ASCIIDIG:
         emit_asciidig(v)
+    else which == LV_H_STRTOD:
+        emit_strtod(v)
     else which == LV_H_PIECE:
         emit_piece(v)
     else which == LV_H_STDIO:

@@ -59,6 +59,9 @@ struct WsCtx:
     pub rm_pm: Vector<int> = Vector {}
     pub path: str = ""
     pub made: Vector<int> = Vector {}
+    pub contained: Vector<int> = Vector {}
+    pub alias_name: Vector<str> = Vector {}
+    pub alias_src: Vector<int> = Vector {}
 end
 
 func ws_free(c &: WsCtx):
@@ -73,6 +76,9 @@ func ws_free(c &: WsCtx):
     c.wsd_inst.Free()
     c.wsd_n.Free()
     c.made.Free()
+    c.contained.Free()
+    c.alias_name.Free()
+    c.alias_src.Free()
 end
 
 func ws_name(n: int): str:
@@ -188,6 +194,11 @@ func ws_note(
         ret
     end
     if ln_rx_local(locals, name):
+        repeat wc.alias_name.Len() in j:
+            if str.Equals(wc.alias_name.Get(j), name):
+                ws_note(r, wc, a, wc.alias_src.Get(j), Vector {} as Vector<str>, insts)
+            end
+        end
         ret
     end
     repeat r.ids.Len() in i:
@@ -198,6 +209,97 @@ func ws_note(
                 end
             end
         end
+    end
+end
+
+func ws_is_local(a &: at.Ast, target: int, locals: Vector<str>): bool:
+    ret target != 0 and at.KindOf(a, target) == at.AST_IDENTIFIER and
+        ln_rx_local(locals, at.Get(a, target).name)
+end
+
+func ws_note_sources(
+    r &: LnReact, wc &: WsCtx, a &: at.Ast, nid: int, locals: Vector<str>, insts &: Vector<int>
+):
+    mut srcs := Vector {} as Vector<int>
+    defer srcs.Free()
+    ln_rx_sources(a, nid, locals, srcs)
+    each src in srcs:
+        ws_note(r, wc, a, src, locals, insts)
+    end
+end
+
+func ws_alias_add(wc &: WsCtx, name: str, src: int):
+    repeat wc.alias_name.Len() in k:
+        if wc.alias_src.Get(k) == src and str.Equals(wc.alias_name.Get(k), name):
+            ret
+        end
+    end
+    wc.alias_name.Push(name)
+    wc.alias_src.Push(src)
+end
+
+func ws_bind(wc &: WsCtx, a &: at.Ast, name: str, init: int, locals: Vector<str>):
+    mut srcs := Vector {} as Vector<int>
+    defer srcs.Free()
+    ln_rx_sources(a, init, locals, srcs)
+    each src in srcs:
+        root := at.Get(a, ln_rx_root(a, src)).name
+        if ln_rx_local(locals, root):
+            repeat wc.alias_name.Len() in k:
+                if str.Equals(wc.alias_name.Get(k), root):
+                    ws_alias_add(wc, name, wc.alias_src.Get(k))
+                end
+            end
+        else:
+            ws_alias_add(wc, name, src)
+        end
+    end
+end
+
+func ws_locals(a &: at.Ast, nid: int, locals &: Vector<str>):
+    if nid == 0:
+        ret
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_LAMBDA:
+        ln_rx_params(a, nid, locals)
+    end
+    if (n.kind == at.AST_VAR_DECL or n.kind == at.AST_EACH or n.kind == at.AST_REPEAT) and
+        str.Len(n.name) > 0:
+        locals.Push(n.name)
+    end
+    if n.kind == at.AST_EACH and n.c != 0 and at.KindOf(a, n.c) == at.AST_IDENTIFIER:
+        locals.Push(at.Get(a, n.c).name)
+    end
+    ws_locals(a, n.a, locals)
+    ws_locals(a, n.b, locals)
+    ws_locals(a, n.c, locals)
+    ws_locals(a, n.d, locals)
+    repeat n.list.Len() in i:
+        ws_locals(a, n.list.Get(i), locals)
+    end
+end
+
+func ws_aliases(wc &: WsCtx, a &: at.Ast, nid: int, locals: Vector<str>):
+    if nid == 0:
+        ret
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_VAR_DECL:
+        ws_bind(wc, a, n.name, n.a, locals)
+    end
+    if n.kind == at.AST_ASSIGN and ws_is_local(a, n.a, locals):
+        ws_bind(wc, a, at.Get(a, n.a).name, n.b, locals)
+    end
+    if n.kind == at.AST_EACH:
+        ws_bind(wc, a, n.name, n.a, locals)
+    end
+    ws_aliases(wc, a, n.a, locals)
+    ws_aliases(wc, a, n.b, locals)
+    ws_aliases(wc, a, n.c, locals)
+    ws_aliases(wc, a, n.d, locals)
+    repeat n.list.Len() in i:
+        ws_aliases(wc, a, n.list.Get(i), locals)
     end
 end
 
@@ -213,6 +315,9 @@ func ws_writes(
     end
     if n.kind == at.AST_ASSIGN or n.kind == at.AST_INCDEC:
         ws_note(r, wc, a, n.a, locals, insts)
+        if n.kind == at.AST_ASSIGN and not ws_is_local(a, n.a, locals):
+            ws_note_sources(r, wc, a, n.b, locals, insts)
+        end
     end
     if n.kind == at.AST_CALL and n.a != 0:
         callee := at.Get(a, n.a)
@@ -225,11 +330,20 @@ func ws_writes(
             end
             if not ro:
                 ws_note(r, wc, a, callee.a, locals, insts)
+                if ln_rx_root(a, callee.a) == 0:
+                    ws_note_sources(r, wc, a, callee.a, locals, insts)
+                end
             end
         end
         repeat n.list.Len() in i:
             arg := n.list.Get(i)
             if ln_rx_root(a, arg) == 0:
+                if callee.kind != at.AST_LAMBDA and
+                    (callee.kind != at.AST_MEMBER or not ln_rx_ro_name(callee.name)):
+                    if not ln_rx_member_keeps(a, nid, i, locals, wc.contained):
+                        ws_note_sources(r, wc, a, arg, locals, insts)
+                    end
+                end
                 continue
             end
             mut refp := -1
@@ -239,6 +353,8 @@ func ws_writes(
                     refp = 1
                 end
             else callee.kind == at.AST_LAMBDA:
+                refp = ws_is_local(a, arg, locals) ? 1 : 0
+            else ln_rx_member_keeps(a, nid, i, locals, wc.contained):
                 refp = 0
             end
             if refp != 0 and not (callee.kind == at.AST_MEMBER and ln_rx_ro_name(callee.name)):
@@ -264,6 +380,8 @@ func ws_block(r &: LnReact, wc &: WsCtx, a &: at.Ast, blk: int, locals0: Vector<
     repeat b.list.Len() in i:
         sid := b.list.Get(i)
         mut insts := Vector {} as Vector<int>
+        wc.contained.Clear()
+        ln_rx_contained(a, sid, false, locals, wc.contained)
         ws_writes(r, wc, a, sid, locals, insts)
         each inst in insts:
             items.Push(ws_touch_stmt(a, inst, sid))
@@ -338,6 +456,18 @@ func ws_func(r &: LnReact, wc &: WsCtx, a &: at.Ast, fid: int):
     mut locals := Vector {} as Vector<str>
     defer locals.Free()
     ln_rx_params(a, fid, locals)
+    wc.alias_name.Clear()
+    wc.alias_src.Clear()
+    mut declared := ln_rx_clone_locals(locals)
+    defer declared.Free()
+    ws_locals(a, f.a, declared)
+    until true:
+        before := wc.alias_name.Len()
+        ws_aliases(wc, a, f.a, declared)
+        if wc.alias_name.Len() == before:
+            break
+        end
+    end
     ws_visit(r, wc, a, f.a, locals)
 end
 
@@ -1038,6 +1168,10 @@ func ws_stale(lw &: LoLower, a &: at.Ast, inst: int, n: int, slot: str): str:
     if call.kind == at.AST_CAST:
         call = at.Get(a, call.a)
     end
+    inner := ws_load_call(a, n)
+    if inner != 0:
+        call = at.Get(a, inner)
+    end
     mut s := "salamWsStale(" + co.U64Toa(inst as u64) + ", " + co.U64Toa(n as u64) + ", " + slot
     repeat call.list.Len() in i:
         s += ", " + ws_slot(lw, at.Clone(a, call.list.Get(i)))
@@ -1068,10 +1202,24 @@ func ws_release_source(): str:
     ret t
 end
 
+func ws_load_call(a &: at.Ast, n: int): int:
+    mut init := at.Get(a, g_lo_ws_decl.Get(n)).a
+    if init != 0 and at.KindOf(a, init) == at.AST_CAST:
+        init = at.Get(a, init).a
+    end
+    ret lo_load_inner(a, init)
+end
+
 func ws_assign(lw &: LoLower, a &: at.Ast, inst: int, n: int): str:
     mut s := ws_name(n) + " = " + ws_slot(
         lw, at.Clone(a, at.Get(a, g_lo_ws_decl.Get(n)).a)
     ) + "\n"
+    inner := ws_load_call(a, n)
+    if inner != 0:
+        s = lo_load_ref("Begin") + "()\n" + ws_name(n) + " = " + lo_load_ref("Next") + "(" + ws_name(n) + ", " + ws_slot(
+            lw, at.Clone(a, inner)
+        ) + ")\n"
+    end
     if ws_own_ok(n):
         s = ws_own_guard(n) + s + "salamWsOwn(" + co.U64Toa(n as u64) + ", false)\n"
     end
@@ -1107,6 +1255,9 @@ func ws_stores(lw &: LoLower, a &: at.Ast, nm: LnNames, inst: int, tn: str): str
         bound := ws_is_bound(a, n)
         if bound:
             s += "if " + ws_stale(lw, a, inst, n, tn) + ":\n"
+        end
+        if ws_load_call(a, n) != 0:
+            s += lo_load_ref("Begin") + "()\n"
         end
         s += tmp + " := " + ws_slot(lw, at.Clone(a, at.Get(a, decl).a)) + "\n"
         s += "if " + tn + " < " + wn + "." + nm.len + "():\n"
@@ -2160,6 +2311,8 @@ pub func PrepareWebState(log: lg.Logger, pack: lp.Langpack, a &: at.Ast, prog: i
     defer lw.slots.Free()
     defer lw.shadow.Free()
     defer lw.funcs.Free()
+    defer lw.loop_nodes.Free()
+    defer lw.loop_sources.Free()
     lo_collect_funcs(lw, a, prog)
     lo_shadow_globals(lw, a, prog)
     repeat g_lo_ws_inst.Len() in n:
@@ -2290,6 +2443,7 @@ pub func PrepareWebState(log: lg.Logger, pack: lp.Langpack, a &: at.Ast, prog: i
             at.Put(a, cid, fn)
             lo_fix_glue_spans(lw, a, fbody, base)
             lo_span_tree(a, cid, lb, base)
+            lo_fix_loop_spans(lw, a, base)
             mut fn2 := at.Get(a, cid)
             fn2.file_boundary = funcs.Len() == 0
             home := ws_home_file(a, fbody, file)
@@ -2322,6 +2476,7 @@ end
 
 pub func WebStateCacheRuntime(): str:
     ret `var __salam_hydrating = false;
+var __salam_static = false;
 var __salam_calls = {};
 var __salam_call_seen = {};
 (function () {
@@ -2336,7 +2491,8 @@ var __salam_call_seen = {};
         var st = JSON.parse(el.textContent);
         window.__salam_state = st;
         __salam_calls = st && st.calls ? st.calls : {};
-        __salam_hydrating = true;
+        __salam_hydrating = !!(st && typeof st.path === "string");
+        __salam_static = !!(st && st["static"]);
     } catch (x) {
         if (typeof console !== "undefined" && console.warn) {
             console.warn("salam: the embedded page state is not valid, the page renders from scratch");
@@ -2354,7 +2510,7 @@ function __salam_call_hash(text) {
 }
 function __salam_call_key(name, args) {
     var base = name + ":" + __salam_call_hash(args);
-    var n = __salam_call_seen[base] || 0;
+    var n = __salam_static ? 0 : __salam_call_seen[base] || 0;
     __salam_call_seen[base] = n + 1;
     return base + ":" + n;
 }
@@ -2363,7 +2519,9 @@ function __salam_call_cache_get(key) {
         return undefined;
     }
     var value = __salam_calls[key];
-    delete __salam_calls[key];
+    if (!__salam_static) {
+        delete __salam_calls[key];
+    }
     return value;
 }
 //<calls
@@ -2375,6 +2533,48 @@ function __salam_call_cache_text(key) {
 window.__salam_call_cache_get = __salam_call_cache_get;
 window.__salam_call_cache_text = __salam_call_cache_text;
 //>calls
+//<loads
+var __salam_loads = {};
+window.__salam_load_take = function (key) {
+    var e = __salam_loads[key];
+    if (!e) {
+        return "";
+    }
+    if (e.p) {
+        return "P";
+    }
+    delete __salam_loads[key];
+    return "V" + e.t;
+};
+window.__salam_load_start = function (key, url, body, token) {
+    if (__salam_loads[key]) {
+        return 0;
+    }
+    var e = { p: true, t: "" };
+    __salam_loads[key] = e;
+    var x = new XMLHttpRequest();
+    var done = function (text) {
+        e.p = false;
+        e.t = text || JSON.stringify({ ok: false, error: "the server did not answer" });
+        if (window.__salam_invalidate) {
+            window.__salam_invalidate();
+        }
+    };
+    x.onload = function () {
+        done(x.status === 403 ? JSON.stringify({ ok: false, error: "the session ended, reload the page" }) : x.responseText);
+    };
+    x.onerror = function () {
+        done("");
+    };
+    x.open("POST", url, true);
+    x.setRequestHeader("Content-Type", "application/json");
+    if (token) {
+        x.setRequestHeader("X-Salam-Token", token);
+    }
+    x.send(body);
+    return 0;
+};
+//>loads
 `
 end
 
@@ -4331,7 +4531,9 @@ window.__salam_invalidate = function () {
     }
 };
 __salam_hydrating = false;
-__salam_calls = {};
+if (typeof __salam_static === "undefined" || !__salam_static) {
+    __salam_calls = {};
+}
 __salam_call_seen = {};
 `
     ret s

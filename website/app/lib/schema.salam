@@ -26,6 +26,8 @@ include stdref "stdref.salam"
 include magazine "magazine.salam"
 include kit "kit.salam"
 include scrap "scrap.salam"
+include teachers "teachers.salam"
+include rosterld "rosterld.salam"
 
 const LIMIT := 2000
 
@@ -268,7 +270,7 @@ func trail(base: str, kind: str, address: str, title: str): str:
     if section.Len() > 0:
         items.Push(entry(2, word("nav." + section), "item", base + "/" + section + "/"))
     end
-    items.Push(entry(items.Len() + 1, title, "item", address))
+    items.Push(entry(items.Len() + 1, kind == "teachers" ? word("nav.teachers") : title, "item", address))
     mut members := Vector {} as Vector<str>
     members.Push(text("@id", address + "#breadcrumb"))
     members.Push(json.MemberRaw("itemListElement", list(items)))
@@ -283,8 +285,8 @@ func front(kind: str, key: str): str:
         ret str.Clone(kind)
     end
     named := [
-        "install", "speed", "tools", "community", "ai", "agent", "brand", "sitemap", "packages",
-        "register"
+        "install", "speed", "contributors", "tools", "community", "ai", "agent", "brand", "sitemap",
+        "packages", "register", "mcp"
     ]
     each name in named:
         if kind == "page" and name == key:
@@ -334,6 +336,26 @@ func subject(root: str, lang: str, other: str, kind: str, key: str): Subject:
             description = post.description
         }
     end
+    if kind == "teachers":
+        mem.Free(home as void*)
+        ret Subject {
+            address = base + "/teachers/",
+            title = word("teachers.title"),
+            description = word("teachers.description")
+        }
+    end
+    if kind == "teacher":
+        found := teachers.LoadProfile(lang, key)
+        mem.Free(home as void*)
+        if not found.found:
+            ret Subject {}
+        end
+        ret Subject {
+            address = found.meta.canonical,
+            title = found.meta.title,
+            description = found.meta.description
+        }
+    end
     name := front(kind, key)
     if name == "":
         mem.Free(home as void*)
@@ -348,12 +370,46 @@ func subject(root: str, lang: str, other: str, kind: str, key: str): Subject:
     }
 end
 
-func build(root: str, lang: str, other: str, kind: str, found: Subject): str:
+func document_of(graph: Vector<str>): str:
+    mut document := Vector {} as Vector<str>
+    document.Push(text("@context", "https://schema.org"))
+    document.Push(json.MemberRaw("@graph", list(graph)))
+    ret object(document)
+end
+
+func teacher_nodes(lang: str, slug: str, base: str, found: Subject, graph &: Vector<str>):
+    address := found.address
+    each who in teachers.Everyone(lang).teachers:
+        if who.slug != slug:
+            continue
+        end
+        picture := teachers.LoadProfile(lang, slug).card.photo
+        graph.Push(rosterld.ProfilePage(address, found.title, found.description, lang, base))
+        graph.Push(rosterld.Person(who, address, word("teacher.role"), picture == "" ? "" : base + picture))
+        each course in rosterld.Courses(who, address, base, lang):
+            graph.Push(course)
+        end
+        mut items := Vector {} as Vector<str>
+        items.Push(entry(1, word("nav.home"), "item", base + "/"))
+        items.Push(entry(2, word("nav.teachers"), "item", base + "/teachers/"))
+        items.Push(entry(3, who.name, "item", address))
+        mut members := Vector {} as Vector<str>
+        members.Push(text("@id", address + "#breadcrumb"))
+        members.Push(json.MemberRaw("itemListElement", list(items)))
+        graph.Push(node("BreadcrumbList", members))
+    end
+end
+
+func build(root: str, lang: str, other: str, kind: str, key: str, found: Subject): str:
     home := seo.Url(lang, "/")
     base := home.Substr(0, home.Len() - 1)
     address := found.address
     mut graph := Vector {} as Vector<str>
     site_nodes(lang, base, graph)
+    if kind == "teacher":
+        teacher_nodes(lang, key, base, found, graph)
+        ret document_of(graph)
+    end
     mut web := Vector {} as Vector<str>
     web.Push(text("@id", address + "#webpage"))
     web.Push(text("url", address))
@@ -374,13 +430,18 @@ func build(root: str, lang: str, other: str, kind: str, found: Subject): str:
         graph.Push(packages(lang, other, base))
     else kind == "blog":
         magazine_nodes(root, lang, base, graph)
+    else kind == "teachers":
+        mut links := Vector {} as Vector<str>
+        each who in teachers.Everyone(lang).teachers:
+            links.Push(base + "/teachers/" + who.slug + "/")
+        end
+        if links.Len() > 0:
+            graph.Push(rosterld.Listing(address, word("nav.teachers"), links))
+        end
     else kind != "page":
         graph.Push(article(lang, kind, base, address, found.title, found.description))
     end
-    mut document := Vector {} as Vector<str>
-    document.Push(text("@context", "https://schema.org"))
-    document.Push(json.MemberRaw("@graph", list(graph)))
-    ret object(document)
+    ret document_of(graph)
 end
 
 pub func Graph(root: str, lang: str, other: str, kind: str, key: str): str:
@@ -398,7 +459,7 @@ pub func Graph(root: str, lang: str, other: str, kind: str, key: str): str:
         scrap.Text(asked)
         ret ""
     end
-    made := build(root, lang, other, kind, found)
+    made := build(root, lang, other, kind, key, found)
     if STORED < LIMIT:
         STORED++
         GRAPHS.Put(asked, made)

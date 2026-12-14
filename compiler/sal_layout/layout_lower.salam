@@ -56,6 +56,7 @@ struct LoSlot:
     pub hollow_body: bool = false
     pub hollow_else: bool = false
     pub lost_binds: int = 0
+    pub node: int = 0
 end
 
 struct LoLower:
@@ -66,6 +67,10 @@ struct LoLower:
     pub loop: int = 0
     pub web: str = "web"
     pub live: bool = false
+    // Each generated loop and the loop it was written as, so that the generated
+    // one can be given its position.
+    pub loop_nodes: Vector<int> = Vector {}
+    pub loop_sources: Vector<int> = Vector {}
 end
 
 func lo_mark(tag: str, n: int): str:
@@ -84,6 +89,36 @@ end
 func lo_is_prog_func(lw &: LoLower, name: str): bool:
     repeat lw.funcs.Len() in i:
         if str.Equals(lw.funcs.Get(i), name):
+            ret true
+        end
+    end
+    ret false
+end
+
+func lo_unknown_call(lw &: LoLower, a &: at.Ast, nid: int, style: bool): bool:
+    if nid == 0:
+        ret false
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_LAMBDA:
+        ret false
+    end
+    if n.kind == at.AST_CALL and n.a != 0 and at.KindOf(a, n.a) == at.AST_IDENTIFIER:
+        name := at.Get(a, n.a).name
+        if not lo_is_prog_func(lw, name) and not sm.StyleIsFunctionName(name) and
+            (not style or lo_hp_hidden(name)):
+            ret true
+        end
+    end
+    if lo_unknown_call(
+        lw, a, n.a, style
+    ) or lo_unknown_call(
+        lw, a, n.b, style
+    ) or lo_unknown_call(lw, a, n.c, style) or lo_unknown_call(lw, a, n.d, style):
+        ret true
+    end
+    repeat n.list.Len() in i:
+        if lo_unknown_call(lw, a, n.list.Get(i), style):
             ret true
         end
     end
@@ -303,7 +338,7 @@ func lo_list_runtime(lw &: LoLower, a &: at.Ast, nid: int): int:
     if n.kind == at.AST_IDENTIFIER and lo_is_mut_global(lw, a, n.name):
         ret nid
     end
-    ret lo_refs_runtime(lw, a, nid) ? nid : 0
+    ret lo_refs_runtime(lw, a, nid) or lo_unknown_call(lw, a, nid, true) ? nid : 0
 end
 
 func lo_is_mut_global(lw &: LoLower, a &: at.Ast, name: str): bool:
@@ -731,7 +766,8 @@ func lo_value(lw &: LoLower, a &: at.Ast, attr: int, el: int, ei: int):
         empty_fb = true
         vid = lo_text_branch(lw, a, vid)
     end
-    lit := sm.LayoutFoldLiteral(a, lw.prog, vid, lw.shadow)
+    unknown := lo_unknown_call(lw, a, vid, sm.ResolveStyleAttr(an.name).ok)
+    lit := unknown ? 0 : sm.LayoutFoldLiteral(a, lw.prog, vid, lw.shadow)
     if lit != 0:
         if empty_fb:
             mut ln := at.Get(a, lit)
@@ -743,7 +779,7 @@ func lo_value(lw &: LoLower, a &: at.Ast, attr: int, el: int, ei: int):
         at.Put(a, attr, n1)
         ret
     end
-    if not lo_refs_runtime(lw, a, vid):
+    if not unknown and not lo_refs_runtime(lw, a, vid):
         ret
     end
     if lo_std_slot(lw, a, attr, el, vid):
@@ -830,7 +866,8 @@ func lo_walk(lw &: LoLower, a &: at.Ast, container: int, el: int, ei: int):
                 item = n.name,
                 key = n.c,
                 hollow_body = lo_hollow(a, n.b),
-                lost_binds = n.value_int as int
+                lost_binds = n.value_int as int,
+                node = cid
             }
             mark := lo_add_slot(lw, a, cid, sl)
             mut nn := at.Get(a, cid)
@@ -1241,6 +1278,8 @@ func lo_splice(lw &: LoLower, a &: at.Ast, nid: int, chunks: Vector<str>, from: 
         it := lo_placeholder_num(n.name, "__salam_item_")
         if it >= 0 and it < lw.slots.Len():
             sl := lw.slots.Get(it)
+            lw.loop_nodes.Push(nid)
+            lw.loop_sources.Push(sl.node)
             m.name = sl.item
             if sl.key != 0:
                 m.c = sl.key
@@ -1302,6 +1341,18 @@ func lo_glue_slot(a &: at.Ast, nid: int): int:
         end
     end
     ret r
+end
+
+// lo_fix_loop_spans gives each generated loop the position of the loop it was
+// written as, so that a report about its variable names that line. It runs
+// after the generated code has been given the position of the page block.
+func lo_fix_loop_spans(lw &: LoLower, a &: at.Ast, base: int):
+    repeat lw.loop_nodes.Len() in i:
+        source := lw.loop_sources.Get(i)
+        if source > 0 and source < base:
+            copy_span(a, lw.loop_nodes.Get(i), source)
+        end
+    end
 end
 
 func lo_fix_glue_spans(lw &: LoLower, a &: at.Ast, nid: int, base: int):
@@ -1389,6 +1440,8 @@ func lo_lower_one(
     defer lw.slots.Free()
     defer lw.shadow.Free()
     defer lw.funcs.Free()
+    defer lw.loop_nodes.Free()
+    defer lw.loop_sources.Free()
     lo_collect_funcs(lw, a, prog)
     lbn := at.Get(a, lb)
     if lbn.b != 0:
@@ -1449,6 +1502,7 @@ func lo_lower_one(
     body := lo_splice(lw, a, fnode.a, chunks, lb)
     lo_span_tree(a, fid, lb, base)
     lo_fix_glue_spans(lw, a, body, base)
+    lo_fix_loop_spans(lw, a, base)
     mut fn := at.Get(a, fid)
     fn.name = lbn.name
     fn.a = body
@@ -1899,7 +1953,12 @@ func lo_em_owner(a &: at.Ast, prog: int, owner: int, names: Vector<str>):
                 vals.Push(t.b)
             end
             nq := "not " + lo_em_group(q)
-            blocked = str.Len(blocked) > 0 ? lo_em_group(blocked) + " and " + lo_em_group(nq) : nq
+            if str.Len(blocked) > 0:
+                blocked = lo_em_group(blocked) + " and " + lo_em_group(nq)
+                mem.Free(nq as void*)
+            else:
+                blocked = nq
+            end
             cur = t.c
         end
         base_empty := sm.LayoutHasEmptyFallback(a, an.a) and str.Len(val_str(a, cur)) == 0

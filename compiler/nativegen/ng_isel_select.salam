@@ -1,8 +1,78 @@
 package nativegen
 
+func flt_bits_of(g &: Ng, v: int): int:
+    if v < 0:
+        ret -1
+    end
+    if g.v_kind[v] == VK_FLT:
+        ret v
+    end
+    if g.v_kind[v] != VK_INS:
+        ret -1
+    end
+    d := g.v_def[v]
+    if d < 0 or g.i_op[d] != OP_BITCAST or not is_cint(g, g.i_a[d]):
+        ret -1
+    end
+    ret g.i_a[d]
+end
+
+func fsame(g &: Ng, a: int, b: int): bool:
+    if a == b:
+        ret true
+    end
+    ca := flt_bits_of(g, a)
+    cb := flt_bits_of(g, b)
+    ret ca >= 0 and cb >= 0 and g.v_ty[a] == g.v_ty[b] and g.v_i[ca] == g.v_i[cb]
+end
+
+func fminmax_of(g &: Ng, c: int, yes: int, no: int): int:
+    if not g.opt or g.off_fminm or g.arch != NG_ARCH_X64 or c < 0 or g.v_kind[c] != VK_INS:
+        ret -1
+    end
+    d := g.v_def[c]
+    if d < 0 or g.i_op[d] != OP_FCMP or (g.i_x[d] != FC_OLT and g.i_x[d] != FC_OGT):
+        ret -1
+    end
+    x := g.i_a[d]
+    y := g.i_b[d]
+    same := fsame(g, yes, x) and fsame(g, no, y)
+    if fsame(g, x, y) or not (same or (fsame(g, yes, y) and fsame(g, no, x))):
+        ret -1
+    end
+    ret (g.i_x[d] == FC_OLT) == same ? FO_MIN : FO_MAX
+end
+
+func fminmax_sel(g &: Ng, i: int): int:
+    t := g.i_ty[i]
+    if g.i_op[i] != OP_SELECT or (t != T_F32 and t != T_F64):
+        ret -1
+    end
+    ret fminmax_of(g, g.i_a[i], g.i_b[i], g.i_c[i])
+end
+
+func isel_fminmax(g &: Ng, i: int): bool:
+    op := fminmax_sel(g, i)
+    if op < 0:
+        ret false
+    end
+    d := g.v_def[g.i_a[i]]
+    same := fsame(g, g.i_b[i], g.i_a[d])
+    r := xmm(g)
+    _c := e_copy(g, r, use_reg(g, same ? g.i_a[d] : g.i_b[d]))
+    other := use_reg(g, same ? g.i_b[d] : g.i_a[d])
+    f := e_rr(g, M_FOP_RR, fsz(g.i_ty[i]), r, other)
+    g.mc.cc[f] = op
+    set_res(g, i, r)
+    ret true
+end
+
 func isel_select(g &: Ng, i: int):
     t := g.i_ty[i]
     c := g.i_a[i]
+    if isel_fminmax(g, i):
+        ret
+    end
     fd := fused_cond(g, i)
     if fd >= 0:
         isel_select_fused(g, i, fd)

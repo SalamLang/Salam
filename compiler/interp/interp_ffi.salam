@@ -346,7 +346,7 @@ func ffi_ret_value(r: i64, rts: str): Value:
     end
     if str.Equals(rbase, "str"):
         if r == (0 as i64):
-            ret val_str("")
+            ret val_null_str()
         end
         ret val_str(nx_str(r))
     end
@@ -355,6 +355,24 @@ func ffi_ret_value(r: i64, rts: str): Value:
         ret val_int_ty(r, ity)
     end
     ret val_int(r)
+end
+
+func ffi_ret_is_struct(ip &: Interp, rts: str): bool:
+    ret str.Len(rts) != 0 and slot_kind(ip, rts) == SLOT_STRUCT
+end
+
+func ffi_ret_struct_error(ip &: Interp, a &: at.Ast, call: int, name: str):
+    rt_error(
+        ip,
+        a,
+        call,
+        co.Format1(
+            i18.Tr(
+                "extern function '%s' returns a struct by value, which the interpreter cannot call (use 'salam run' instead)"
+            ),
+            co.ArgStr(name)
+        )
+    )
 end
 
 func nx_str(x: i64): str:
@@ -368,6 +386,9 @@ func typestr_is_float(ts: str): bool:
 end
 
 func marshal_arg(ip &: Interp, v: Value): i64:
+    if is_null_str(v):
+        ret 0
+    end
     if v.kind == VAL_STR:
         sp := v.s as void*
         ret sp as i64
@@ -621,6 +642,56 @@ func native_dispatch(
         end
         if str.Equals(name, "_chdir"):
             ret _chdir(nx_str(a0))
+        end
+        if str.Equals(name, "_wmkdir"):
+            ret _wmkdir(a0 as void*)
+        end
+        if str.Equals(name, "_wrmdir"):
+            ret _wrmdir(a0 as void*)
+        end
+        if str.Equals(name, "_wchdir"):
+            ret _wchdir(a0 as void*)
+        end
+        if str.Equals(name, "GetCurrentDirectoryW"):
+            ret GetCurrentDirectoryW(a0 as int, a1 as void*)
+        end
+        if str.Equals(name, "GetFileAttributesW"):
+            ret GetFileAttributesW(a0 as void*)
+        end
+        if str.Equals(name, "CreateFileW"):
+            fh := CreateFileW(
+                a0 as void*,
+                a1 as u32,
+                a2 as u32,
+                a3 as void*,
+                a4 as u32,
+                a5 as u32,
+                a6 as void*
+            )
+            ret fh as i64
+        end
+        if str.Equals(name, "CloseHandle"):
+            ret CloseHandle(a0 as void*)
+        end
+        if str.Equals(name, "DeleteFileW"):
+            ret DeleteFileW(a0 as void*)
+        end
+        if str.Equals(name, "MoveFileExW"):
+            ret MoveFileExW(a0 as void*, a1 as void*, a2 as u32)
+        end
+        if str.Equals(name, "_wopen"):
+            ret _wopen(a0 as void*, a1 as int, a2 as int)
+        end
+        if str.Equals(name, "_fdopen"):
+            fv := _fdopen(a0 as int, nx_str(a1))
+            ret fv as i64
+        end
+        if str.Equals(name, "FindFirstFileW"):
+            fw := FindFirstFileW(a0 as void*, a1 as void*)
+            ret fw as i64
+        end
+        if str.Equals(name, "FindNextFileW"):
+            ret FindNextFileW(a0 as void*, a1 as void*)
         end
         if str.Equals(name, "GetCurrentDirectoryA"):
             ret GetCurrentDirectoryA(a0 as int, a1 as void*)
@@ -956,17 +1027,61 @@ func web_extern(ip &: Interp, a &: at.Ast, call: int, name: str, args: Vector<Va
     ret val_null()
 end
 
+func ffi_extern_io(ip &: Interp, decl: int, name: str): int:
+    until ip.extern_io.Len() <= decl:
+        ip.extern_io.Push(0)
+    end
+    mut bits := ip.extern_io.Get(decl)
+    if bits == 0:
+        bits = EXTERN_IO_KNOWN
+        if co.ExternIoKind(name) != 0:
+            bits += EXTERN_IO_FLUSH
+        end
+        if co.StdioWriter(name):
+            bits += EXTERN_IO_STDIO
+        end
+        ip.extern_io.Set(decl, bits)
+    end
+    ret bits
+end
+
+func c_string_arg(ip &: Interp, a &: at.Ast, call: int, decl: int, k: int, v: Value): Value:
+    if not is_null_str(v) or k >= at.ChildCount(a, decl):
+        ret v
+    end
+    pn := at.At(a, at.Child(a, decl, k))
+    if pn.is_ref or pn.ty == 0 or not str.Equals(at.At(a, pn.ty).type_str, "str"):
+        ret v
+    end
+    if k < at.ChildCount(a, call) and at.IsNullValue(a, at.Child(a, call, k)):
+        ret v
+    end
+    ret val_str("")
+end
+
 func call_native_extern(
     ip &: Interp, a &: at.Ast, env: int, call: int, decl: int, args: Vector<Value>
 ): Value:
-    out_flush(ip)
     dn := at.At(a, decl)
+    io_bits := ffi_extern_io(ip, decl, dn.name)
+    if (io_bits & (EXTERN_IO_FLUSH | EXTERN_IO_STDIO)) != 0:
+        out_flush_native(ip)
+    else not str.BufIsEmpty(ip.obuf):
+        out_flush(ip)
+    end
+    if (io_bits & EXTERN_IO_STDIO) != 0:
+        g_ip_stdio_dirty = true
+    end
     if g_web_externs:
         mut done := false
         wv := web_extern(ip, a, call, dn.name, args, done)
         if done:
             ret wv
         end
+    end
+    if dn.ty != 0 and ffi_ret_is_struct(ip, at.At(a, dn.ty).type_str):
+        ffi_ret_struct_error(ip, a, call, dn.name)
+        ret val_null()
     end
     np := at.ChildCount(a, decl)
     if dn.is_variadic:
@@ -982,6 +1097,11 @@ func call_native_extern(
     if str.Equals(dn.name, "atexit") and args.Len() == 1 and fn_id_of(args.Get(0)) >= 0:
         ip.exit_fns.Push(fn_id_of(args.Get(0)))
         ret val_int(0 as i64)
+    end
+    mut sig_done := false
+    sig_value := signal_extern(ip, a, dn.name, args, sig_done)
+    if sig_done:
+        ret sig_value
     end
     rts := dn.ty != 0 ? at.At(a, dn.ty).type_str : ""
     ret_float := str.Len(rts) != 0 and typestr_is_float(rts)
@@ -1000,7 +1120,7 @@ func call_native_extern(
     until mi < np and mi < args.Len():
         pn := at.At(a, at.Child(a, decl, mi))
         pts := pn.ty != 0 ? at.At(a, pn.ty).type_str : ""
-        mut av := args.Get(mi)
+        mut av := c_string_arg(ip, a, call, decl, mi, args.Get(mi))
         if pn.is_ref:
             slot := mem.AllocateZeroed(
                 ((interp_type_size(ip, a, pts) + (8 as i64)) as u64)
@@ -1560,12 +1680,17 @@ func ffi_decl_ptypes(a &: at.Ast, decl: int): Vector<str>:
 end
 
 func ffi_call_sig(ip &: Interp, a &: at.Ast, call: int, fp: void*, sig: str, args: Vector<Value>): Value:
-    out_flush(ip)
+    out_flush_native(ip)
+    g_ip_stdio_dirty = true
     open_at := str.IndexOf(sig, "(")
     close_at := str.LastIndex(sig, ")")
     inner := str.Trim(str.Substr(sig, open_at + 1, close_at - open_at - 1))
     rts := str.Trim(str.Substr(sig, close_at + 1, str.Len(sig) - close_at - 1))
     defer mem.Free(rts as void*)
+    if ffi_ret_is_struct(ip, rts):
+        ffi_ret_struct_error(ip, a, call, sig)
+        ret val_null()
+    end
     mut ptypes := Vector {} as Vector<str>
     defer ptypes.Free()
     if str.Len(inner) > 0:
@@ -1751,8 +1876,13 @@ func ffi_call_variadic(ip &: Interp, a &: at.Ast, call: int, decl: int, args: Ve
     mut ni := 0
     mut nf := 0
     mut ns := 0
-    repeat args.Len() in k:
-        av := args.Get(k)
+    mut cargs := Vector {} as Vector<Value>
+    defer cargs.Free()
+    repeat args.Len() in j:
+        cargs.Push(c_string_arg(ip, a, call, decl, j, args.Get(j)))
+    end
+    repeat cargs.Len() in k:
+        av := cargs.Get(k)
         if av.kind == VAL_MAP or av.kind == VAL_MAPITER or av.kind == VAL_STRUCT or
             av.kind == VAL_MODULE or av.kind == VAL_VARIANT:
             rt_error(
@@ -1819,7 +1949,7 @@ func ffi_call_variadic(ip &: Interp, a &: at.Ast, call: int, decl: int, args: Ve
     end
     if host_is_32():
         mut dtypes := ffi_decl_ptypes(a, decl)
-        vr := ffi_call_words(ip, a, call, fp, dn.name, dtypes, rts, args, true)
+        vr := ffi_call_words(ip, a, call, fp, dn.name, dtypes, rts, cargs, true)
         dtypes.Free()
         ret vr
     end

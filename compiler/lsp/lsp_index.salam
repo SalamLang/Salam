@@ -194,6 +194,49 @@ func index_pending(): bool:
     ret g_index_queue.Len() > 0
 end
 
+func index_missing(path: str): bool:
+    i := doc_index(path_to_uri(path))
+    if i >= 0 and g_docs.Get(i).open:
+        ret false
+    end
+    each e in g_index:
+        if str.Equals(e.path, path):
+            ret false
+        end
+    end
+    ret true
+end
+
+func index_incomplete(): bool:
+    if not g_index_on or not g_index_wanted:
+        ret false
+    end
+    if not g_index_scanned:
+        scan_workspace()
+    end
+    if str.Len(g_job_index) > 0 and index_missing(g_job_index):
+        ret true
+    end
+    each f in g_index_queue:
+        if index_missing(f):
+            ret true
+        end
+    end
+    ret false
+end
+
+func index_requeue(path: str):
+    if not g_index_on or not index_missing(path):
+        ret
+    end
+    each f in g_index_files:
+        if str.Equals(f, path):
+            g_index_queue.Push(path.Copy())
+            ret
+        end
+    end
+end
+
 func start_index_job():
     path := g_index_queue.Pop()
     uri := path_to_uri(path)
@@ -201,6 +244,7 @@ func start_index_job():
         ret
     end
     text := io.ReadFile(path)
+    defer drop_text(text)
     if str.Len(text) == 0:
         ret
     end
@@ -223,7 +267,7 @@ func start_index_job():
         g_index_queue = keep
     end
     ensure_tmp_paths()
-    mut req := analysis_request(d, true)
+    mut req := analysis_request(d, true, g_out_path)
     if targets.Len() > 0:
         mut quoted := Vector {} as Vector<str>
         each tq in targets:
@@ -250,6 +294,7 @@ func store_index(path: str, v: value.Value):
     e := IndexEntry { path = path, uri = path_to_uri(path), snap = v }
     repeat g_index.Len() in i:
         if str.Equals(g_index.Get(i).path, path):
+            drop_json(g_index.Get(i).snap)
             g_index.Set(i, e)
             ret
         end
@@ -264,20 +309,27 @@ func finish_index_job(rc: int):
         ret
     end
     text := io.ReadFile(g_out_path)
-    v := try json.Decode(text) catch value.ValueNull()
+    defer drop_text(text)
+    mut v := try json.Decode(text) catch value.ValueNull()
     if not value.IsObject(v):
+        drop_json(v)
         ret
     end
-    store_index(path, v)
     others := obj(v, "others")
+    _removed := value.ObjectDelete(v, "others")
+    store_index(path, v)
     if value.IsArray(others):
         repeat value.ArrayLen(others) in k:
             ov := value.ArrayGet(others, k)
             op := vstr(ov, "path")
             if str.Len(op) > 0:
-                store_index(op, ov)
+                store_index(op.Copy(), ov)
+            else:
+                drop_json(ov)
             end
         end
+        mut rest := others
+        rest.arr.Free()
     end
 end
 

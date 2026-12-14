@@ -33,6 +33,49 @@ func _fail(err &: Error, kind: ErrorKind, message: str, at: int, code: str):
     err = Error.At(kind, message, at).WithCode(code)
 end
 
+func _fail_owned(err &: Error, kind: ErrorKind, message: str, at: int, code: str):
+    if err.message != "":
+        mem.Free(message as void*)
+        ret
+    end
+    err = Error.At(kind, message, at).WithCode(code).OwnMessage()
+end
+
+func _drop_texts(v: value.Value):
+    if value.IsString(v):
+        mem.Free(v.s as void*)
+    else value.IsArray(v):
+        repeat value.ArrayLen(v) in i:
+            _drop_texts(value.ArrayGet(v, i))
+        end
+    else value.IsObject(v):
+        each key, child in v.obj:
+            _drop_texts(child)
+            mem.Free(key as void*)
+        end
+    end
+end
+
+func _drop_tree(v &: value.Value):
+    _drop_texts(v)
+    value.ValueFree(v)
+end
+
+func _drop_path(path &: Vector<str>):
+    repeat path.Len() in i:
+        mem.Free(path.Get(i) as void*)
+    end
+    path.Free()
+end
+
+func _set_key(root &: value.Value, key: str, item: value.Value):
+    if value.ObjectHas(root, key):
+        value.ObjectSet(root, key, item)
+    else:
+        value.ObjectSet(root, str.Clone(key), item)
+    end
+end
+
 func _is_digit(c: int): bool: ret c >= 48 and c <= 57 end
 
 func _is_bare_key_char(c: int): bool:
@@ -73,7 +116,7 @@ func _end_of_line(s: str, n: int, i: int, what: str, err &: Error): bool:
     if p >= n: ret true end
     c := _ub(_bp(s), p)
     if c == 10 or c == 13 or c == 35: ret true end
-    _fail(
+    _fail_owned(
         err,
         ErrorKind.Syntax,
         "expected the end of the line after " + what,
@@ -177,6 +220,14 @@ func _skip_toml_ws_nl(bp: i8*, n: int, p: int): int:
     ret q
 end
 
+func _bad_escape(s: str, p: int, what: str, err &: Error):
+    seq := _tsub(s, p, 2)
+    _fail_owned(
+        err, ErrorKind.Syntax, "invalid " + what + " '" + seq + "'", p, "toml.invalid_escape"
+    )
+    mem.Free(seq as void*)
+end
+
 func _append_basic_escape(s: str, n: int, p: int, sb &: str.StringBuilder, err &: Error): int:
     // p points at the backslash, returns the next unread byte (or n on error).
     if p + 1 >= n:
@@ -197,25 +248,13 @@ func _append_basic_escape(s: str, n: int, p: int, sb &: str.StringBuilder, err &
         cnt := e == 117 ? 4 : 8
         cp := _hexn(s, n, p + 2, cnt)
         if cp < 0 or cp > 0x10FFFF or (cp >= 0xD800 and cp <= 0xDFFF):
-            _fail(
-                err,
-                ErrorKind.Syntax,
-                "invalid unicode escape '" + _tsub(s, p, 2) + "'",
-                p,
-                "toml.invalid_escape"
-            )
+            _bad_escape(s, p, "unicode escape", err)
             ret n
         end
         str.BufAppendCp(sb, cp)
         ret p + 2 + cnt
     else:
-        _fail(
-            err,
-            ErrorKind.Syntax,
-            "invalid escape '" + _tsub(s, p, 2) + "'",
-            p,
-            "toml.invalid_escape"
-        )
+        _bad_escape(s, p, "escape", err)
         ret n
     end
     ret p + 2
@@ -396,25 +435,13 @@ func _parse_basic_string(s: str, n: int, i: int, endpos &: int, err &: Error): s
                 cnt := e == 117 ? 4 : 8
                 cp := _hexn(s, n, p + 2, cnt)
                 if cp < 0 or cp > 0x10FFFF or (cp >= 0xD800 and cp <= 0xDFFF):
-                    _fail(
-                        err,
-                        ErrorKind.Syntax,
-                        "invalid unicode escape '" + _tsub(s, p, 2) + "'",
-                        p,
-                        "toml.invalid_escape"
-                    )
+                    _bad_escape(s, p, "unicode escape", err)
                     ret ""
                 end
                 str.BufAppendCp(sb, cp)
                 p += cnt
             else:
-                _fail(
-                    err,
-                    ErrorKind.Syntax,
-                    "invalid escape '" + _tsub(s, p, 2) + "'",
-                    p,
-                    "toml.invalid_escape"
-                )
+                _bad_escape(s, p, "escape", err)
                 ret ""
             end
             p += 2
@@ -494,14 +521,15 @@ func _parse_key_path(s: str, n: int, i: int, endpos &: int, err &: Error): Vecto
 end
 
 func _dotted(path: Vector<str>, count: int): str:
-    mut out := ""
+    mut sb := str.NewBuilder()
+    defer str.BufFree(sb)
     mut i := 0
     until i < count:
-        if i > 0: out += "." end
-        out += path.Get(i)
+        if i > 0: str.BufAppendChar(sb, 46) end
+        str.BufAppend(sb, path.Get(i))
         i++
     end
-    ret out
+    ret str.BufStr(sb)
 end
 
 func _kind_name(v: value.Value): str:
@@ -597,7 +625,9 @@ func _valid_number(tok: str): bool:
     c0 := _ub(bp, 0)
     if c0 == 43 or c0 == 45: i = 1 end
     rest := tok.Substr(i, n - i)
-    if rest == "inf" or rest == "nan": ret true end
+    special := rest == "inf" or rest == "nan"
+    mem.Free(rest as void*)
+    if special: ret true end
     start := i
     i = _scan_digits(tok, n, i)
     if not _digits_ok(tok, start, i, 10): ret false end
@@ -623,7 +653,7 @@ func _parse_number(tok: str, at: int, err &: Error): value.Value:
     if base > 0:
         v := _parse_int_base(tok, 2, base, false, fits)
         if not fits:
-            _fail(
+            _fail_owned(
                 err,
                 ErrorKind.OutOfRange,
                 "the integer " + tok + " does not fit in 64 bits",
@@ -634,6 +664,7 @@ func _parse_number(tok: str, at: int, err &: Error): value.Value:
         ret value.ValueInt(v)
     end
     clean := str.Replace(tok, "_", "")
+    defer mem.Free(clean as void*)
     if clean == "inf" or clean == "+inf": ret value.ValueFloat(_pos_inf()) end
     if clean == "-inf": ret value.ValueFloat(_neg_inf()) end
     if clean == "nan" or clean == "+nan" or clean == "-nan": ret value.ValueFloat(_nan_val()) end
@@ -646,7 +677,7 @@ func _parse_number(tok: str, at: int, err &: Error): value.Value:
     if c0 == 43 or c0 == 45: first = 1 end
     v := _parse_int_base(clean, first, 10, neg, fits)
     if not fits:
-        _fail(
+        _fail_owned(
             err,
             ErrorKind.OutOfRange,
             "the integer " + tok + " does not fit in 64 bits",
@@ -676,19 +707,31 @@ func _parse_value_d(s: str, n: int, i: int, endpos &: int, err &: Error, depth: 
     end
     bp := _bp(s)
     c := _ub(bp, p0)
-    if c == 34: ret value.ValueString(_parse_basic_string(s, n, p0, endpos, err)) end
-    if c == 39: ret value.ValueString(_parse_literal_string(s, n, p0, endpos, err)) end
+    if c == 34:
+        text := _parse_basic_string(s, n, p0, endpos, err)
+        if err.message != "": ret value.ValueNull() end
+        ret value.ValueString(text)
+    end
+    if c == 39:
+        text := _parse_literal_string(s, n, p0, endpos, err)
+        if err.message != "": ret value.ValueNull() end
+        ret value.ValueString(text)
+    end
     if c == 91: ret _parse_array(s, n, p0, endpos, err, depth) end
     if c == 123: ret _parse_inline_table(s, n, p0, endpos, err, depth) end
     mut ep := p0
     tok := _scan_bare_token(s, n, p0, ep)
     endpos = ep
     if tok.Len() == 0:
+        mem.Free(tok as void*)
         _fail(err, ErrorKind.Syntax, "expected a value", p0, "toml.expected_value")
         ret value.ValueNull()
     end
-    if tok == "true": ret value.ValueBool(true) end
-    if tok == "false": ret value.ValueBool(false) end
+    if tok == "true" or tok == "false":
+        truth := tok == "true"
+        mem.Free(tok as void*)
+        ret value.ValueBool(truth)
+    end
     if _looks_datetime(tok):
         if tok.Len() == 10 and ep + 3 < n and _ub(bp, ep) == 32 and _is_digit(
             _ub(bp, ep + 1)
@@ -696,13 +739,16 @@ func _parse_value_d(s: str, n: int, i: int, endpos &: int, err &: Error, depth: 
             mut ep2 := ep + 1
             clock := _scan_bare_token(s, n, ep + 1, ep2)
             endpos = ep2
-            ret value.ValueString(tok + " " + clock)
+            joined := tok + " " + clock
+            mem.Free(tok as void*)
+            mem.Free(clock as void*)
+            ret value.ValueString(joined)
         end
         ret value.ValueString(tok)
     end
+    defer mem.Free(tok as void*)
     if _valid_number(tok): ret _parse_number(tok, p0, err) end
-    _fail(err, ErrorKind.Syntax, "invalid value '" + tok + "'", p0, "toml.invalid_value")
-    err = err.OwnMessage()
+    _fail_owned(err, ErrorKind.Syntax, "invalid value '" + tok + "'", p0, "toml.invalid_value")
     ret value.ValueNull()
 end
 
@@ -710,17 +756,21 @@ func _parse_array(s: str, n: int, i: int, endpos &: int, err &: Error, depth: in
     mut out := value.NewValueArray()
     bp := _bp(s)
     mut p := _skip_loose(s, n, i + 1)
+    mut closed := true
     until true:
-        if p >= n: break end
+        if p >= n:
+            closed = false
+            break
+        end
         if _ub(bp, p) == 93:
             endpos = p + 1
-            ret out
+            break
         end
         mut vend := p
         item := _parse_value_d(s, n, p, vend, err, depth + 1)
         if err.message != "":
             endpos = vend
-            ret out
+            break
         end
         value.ArrayPush(out, item)
         p = _skip_loose(s, n, vend)
@@ -730,18 +780,24 @@ func _parse_array(s: str, n: int, i: int, endpos &: int, err &: Error, depth: in
         end
         if p < n and _ub(bp, p) == 93:
             endpos = p + 1
-            ret out
+            break
         end
         if p < n:
             _fail(
                 err, ErrorKind.Syntax, "expected ',' or ']' in the array", p, "toml.expected_comma"
             )
             endpos = p
-            ret out
+            break
         end
     end
-    _fail(err, ErrorKind.UnexpectedEnd, "the array is not closed", i, "toml.unclosed_array")
-    endpos = n
+    if not closed:
+        _fail(err, ErrorKind.UnexpectedEnd, "the array is not closed", i, "toml.unclosed_array")
+        endpos = n
+    end
+    if err.message != "":
+        _drop_tree(out)
+        ret value.ValueNull()
+    end
     ret out
 end
 
@@ -749,29 +805,33 @@ func _descend(
     root &: value.Value, path: Vector<str>, idx: int, child &: value.Value, at: int, err &: Error
 ): bool:
     key := path.Get(idx)
-    child = value.NewValueObject()
-    if not value.ObjectHas(root, key): ret true end
+    if not value.ObjectHas(root, key):
+        child = value.NewValueObject()
+        ret true
+    end
     child = value.ObjectGet(root, key)
     if value.IsObject(child): ret true end
     if value.IsArray(child) and value.ArrayLen(child) > 0 and value.IsObject(
         value.ArrayGet(child, value.ArrayLen(child) - 1)
     ): ret true end
-    _fail(
+    name := _dotted(path, idx + 1)
+    _fail_owned(
         err,
         ErrorKind.TypeMismatch,
-        "'" + _dotted(path, idx + 1) + "' is " + _kind_name(child) + ", not a table",
+        "'" + name + "' is " + _kind_name(child) + ", not a table",
         at,
         "toml.not_a_table"
     )
+    mem.Free(name as void*)
     ret false
 end
 
 func _store(root &: value.Value, key: str, child &: value.Value, item: value.Value):
     if value.IsArray(child):
         value.ArraySet(child, value.ArrayLen(child) - 1, item)
-        value.ObjectSet(root, key, child)
+        _set_key(root, key, child)
     else:
-        value.ObjectSet(root, key, item)
+        _set_key(root, key, item)
     end
 end
 
@@ -786,23 +846,64 @@ func _put(
     key := path.Get(idx)
     if idx == path.Len() - 1:
         if value.ObjectHas(root, key):
-            _fail(
+            name := _dotted(path, idx + 1)
+            _fail_owned(
                 err,
                 ErrorKind.AlreadyExists,
-                "duplicate key '" + _dotted(path, idx + 1) + "'",
+                "duplicate key '" + name + "'",
                 at,
                 "toml.duplicate_key"
             )
+            mem.Free(name as void*)
             ret false
         end
-        value.ObjectSet(root, key, leaf)
+        _set_key(root, key, leaf)
         ret true
     end
-    mut child := value.NewValueObject()
+    mut child := value.ValueNull()
     if not _descend(root, path, idx, child, at, err): ret false end
     mut item := _inner(child)
     if not _put(item, path, idx + 1, leaf, at, err): ret false end
     _store(root, key, child, item)
+    ret true
+end
+
+func _parse_inline_entry(
+    out &: value.Value, s: str, n: int, i: int, p &: int, err &: Error, depth: int
+): bool:
+    bp := _bp(s)
+    p = _skip_inline_ws(s, n, p)
+    kstart := p
+    mut kend := p
+    mut path := _parse_key_path(s, n, p, kend, err)
+    defer _drop_path(path)
+    if err.message != "":
+        p = kend
+        ret false
+    end
+    p = _skip_inline_ws(s, n, kend)
+    if p >= n or _ub(bp, p) != 61:
+        if p >= n:
+            _fail(
+                err,
+                ErrorKind.UnexpectedEnd,
+                "the inline table is not closed",
+                i,
+                "toml.unclosed_table"
+            )
+        else:
+            _fail(err, ErrorKind.Syntax, "expected '=' after the key", p, "toml.expected_equals")
+        end
+        ret false
+    end
+    mut vend := p + 1
+    mut v := _parse_value_d(s, n, p + 1, vend, err, depth + 1)
+    p = vend
+    if err.message != "": ret false end
+    if not _put(out, path, 0, v, kstart, err):
+        _drop_tree(v)
+        ret false
+    end
     ret true
 end
 
@@ -815,44 +916,8 @@ func _parse_inline_table(s: str, n: int, i: int, endpos &: int, err &: Error, de
         ret out
     end
     until true:
+        if not _parse_inline_entry(out, s, n, i, p, err, depth): break end
         p = _skip_inline_ws(s, n, p)
-        kstart := p
-        mut kend := p
-        path := _parse_key_path(s, n, p, kend, err)
-        if err.message != "":
-            endpos = kend
-            ret out
-        end
-        p = _skip_inline_ws(s, n, kend)
-        if p >= n or _ub(bp, p) != 61:
-            if p >= n:
-                _fail(
-                    err,
-                    ErrorKind.UnexpectedEnd,
-                    "the inline table is not closed",
-                    i,
-                    "toml.unclosed_table"
-                )
-            else:
-                _fail(
-                    err, ErrorKind.Syntax, "expected '=' after the key", p, "toml.expected_equals"
-                )
-            end
-            endpos = p
-            ret out
-        end
-        p++
-        mut vend := p
-        v := _parse_value_d(s, n, p, vend, err, depth + 1)
-        if err.message != "":
-            endpos = vend
-            ret out
-        end
-        if not _put(out, path, 0, v, kstart, err):
-            endpos = vend
-            ret out
-        end
-        p = _skip_inline_ws(s, n, vend)
         if p < n and _ub(bp, p) == 44:
             p++
             continue
@@ -878,9 +943,23 @@ func _parse_inline_table(s: str, n: int, i: int, endpos &: int, err &: Error, de
                 "toml.expected_comma"
             )
         end
-        endpos = p
-        ret out
+        break
     end
+    endpos = p
+    _drop_tree(out)
+    ret value.ValueNull()
+end
+
+func _fail_wrong_table(path: Vector<str>, found: value.Value, want: str, at: int, err &: Error):
+    name := _dotted(path, path.Len())
+    _fail_owned(
+        err,
+        ErrorKind.TypeMismatch,
+        "'" + name + "' is " + _kind_name(found) + ", not " + want,
+        at,
+        "toml.not_a_table"
+    )
+    mem.Free(name as void*)
 end
 
 func _open_table(
@@ -888,61 +967,56 @@ func _open_table(
 ): bool:
     key := path.Get(idx)
     if idx < path.Len() - 1:
-        mut child := value.NewValueObject()
+        mut child := value.ValueNull()
         if not _descend(root, path, idx, child, at, err): ret false end
         mut item := _inner(child)
         if not _open_table(item, path, idx + 1, is_array, at, err): ret false end
         _store(root, key, child, item)
         ret true
     end
-    name := _dotted(path, path.Len())
     has := value.ObjectHas(root, key)
     existing := value.ObjectGet(root, key)
     if is_array:
-        mut arr := value.NewValueArray()
+        mut arr := value.ValueNull()
         if has:
             if not value.IsArray(existing):
-                _fail(
-                    err,
-                    ErrorKind.TypeMismatch,
-                    "'" + name + "' is " + _kind_name(existing) + ", not an array of tables",
-                    at,
-                    "toml.not_a_table"
-                )
+                _fail_wrong_table(path, existing, "an array of tables", at, err)
                 ret false
             end
             arr = existing
+        else:
+            arr = value.NewValueArray()
         end
         value.ArrayPush(arr, value.NewValueObject())
-        value.ObjectSet(root, key, arr)
+        _set_key(root, key, arr)
         ret true
     end
     if not has:
-        value.ObjectSet(root, key, value.NewValueObject())
+        _set_key(root, key, value.NewValueObject())
         ret true
     end
     if not value.IsObject(existing):
-        _fail(
-            err,
-            ErrorKind.TypeMismatch,
-            "'" + name + "' is " + _kind_name(existing) + ", not a table",
-            at,
-            "toml.not_a_table"
-        )
+        _fail_wrong_table(path, existing, "a table", at, err)
         ret false
     end
     ret true
 end
 
 func _path_key(path: Vector<str>): str:
-    mut out := ""
+    mut sb := str.NewBuilder()
+    defer str.BufFree(sb)
     mut i := 0
     until i < path.Len():
         k := path.Get(i)
-        out = out + conv.FormatInt(k.Len() as i64) + ":" + k + ";"
+        size_text := conv.FormatInt(k.Len() as i64)
+        str.BufAppend(sb, size_text)
+        mem.Free(size_text as void*)
+        str.BufAppendChar(sb, 58)
+        str.BufAppend(sb, k)
+        str.BufAppendChar(sb, 59)
         i++
     end
-    ret out
+    ret str.BufStr(sb)
 end
 
 func _forget_below(defined &: HashMap<str, bool>, prefix: str):
@@ -952,8 +1026,69 @@ func _forget_below(defined &: HashMap<str, bool>, prefix: str):
     end
     each k in drop:
         defined.Remove(k)
+        mem.Free(k as void*)
     end
     drop.Free()
+end
+
+func _header_closed(
+    s: str, n: int, start: int, hend: int, is_array: bool, after &: int, err &: Error
+): bool:
+    bp := _bp(s)
+    mut q := _skip_inline_ws(s, n, hend)
+    mut closed := q < n and _ub(bp, q) == 93
+    if is_array: closed = q + 1 < n and _ub(bp, q) == 93 and _ub(bp, q + 1) == 93 end
+    if not closed:
+        mut want := "']'"
+        if is_array: want = "']]'" end
+        if q >= n:
+            _fail(
+                err,
+                ErrorKind.UnexpectedEnd,
+                "the table header is not closed",
+                start,
+                "toml.unclosed_header"
+            )
+        else:
+            _fail_owned(
+                err,
+                ErrorKind.Syntax,
+                "expected " + want + " to close the table header",
+                q,
+                "toml.unclosed_header"
+            )
+        end
+        ret false
+    end
+    q += is_array ? 2 : 1
+    after = q
+    ret _end_of_line(s, n, q, "the table header", err)
+end
+
+func _define_table(
+    defined &: HashMap<str, bool>, path: Vector<str>, is_array: bool, start: int, err &: Error
+): bool:
+    key := _path_key(path)
+    if is_array:
+        _forget_below(defined, key)
+        mem.Free(key as void*)
+        ret true
+    end
+    if defined.Has(key):
+        mem.Free(key as void*)
+        name := _dotted(path, path.Len())
+        _fail_owned(
+            err,
+            ErrorKind.AlreadyExists,
+            "the table [" + name + "] is defined twice",
+            start,
+            "toml.duplicate_table"
+        )
+        mem.Free(name as void*)
+        ret false
+    end
+    defined.Put(key, true)
+    ret true
 end
 
 func _read_header(
@@ -974,54 +1109,65 @@ func _read_header(
         hstart++
     end
     mut hend := hstart
-    path := _parse_key_path(s, n, hstart, hend, err)
-    if err.message != "": ret n end
-    mut q := _skip_inline_ws(s, n, hend)
-    mut closed := q < n and _ub(bp, q) == 93
-    if is_array: closed = q + 1 < n and _ub(bp, q) == 93 and _ub(bp, q + 1) == 93 end
-    if not closed:
-        mut want := "']'"
-        if is_array: want = "']]'" end
+    mut path := _parse_key_path(s, n, hstart, hend, err)
+    mut q := n
+    if err.message != "" or not _header_closed(
+        s, n, start, hend, is_array, q, err
+    ) or not _define_table(
+        defined, path, is_array, start, err
+    ) or not _open_table(
+        root, path, 0, is_array, start, err
+    ):
+        _drop_path(path)
+        ret n
+    end
+    _drop_path(cur_path)
+    cur_path = path
+    ret q
+end
+
+func _read_pair(
+    root &: value.Value, text: str, n: int, p &: int, cur_path: Vector<str>, err &: Error
+): bool:
+    bp := _bp(text)
+    kstart := p
+    mut kend := p
+    mut keypath := _parse_key_path(text, n, p, kend, err)
+    defer _drop_path(keypath)
+    if err.message != "": ret false end
+    mut q := _skip_inline_ws(text, n, kend)
+    if q >= n or _ub(bp, q) != 61:
         if q >= n:
             _fail(
                 err,
                 ErrorKind.UnexpectedEnd,
-                "the table header is not closed",
-                start,
-                "toml.unclosed_header"
+                "expected '=' after the key",
+                q,
+                "toml.expected_equals"
             )
         else:
-            _fail(
-                err,
-                ErrorKind.Syntax,
-                "expected " + want + " to close the table header",
-                q,
-                "toml.unclosed_header"
-            )
+            _fail(err, ErrorKind.Syntax, "expected '=' after the key", q, "toml.expected_equals")
         end
-        ret n
+        ret false
     end
-    q += is_array ? 2 : 1
-    if not _end_of_line(s, n, q, "the table header", err): ret n end
-    key := _path_key(path)
-    if is_array:
-        _forget_below(defined, key)
-    else:
-        if defined.Has(key):
-            _fail(
-                err,
-                ErrorKind.AlreadyExists,
-                "the table [" + _dotted(path, path.Len()) + "] is defined twice",
-                start,
-                "toml.duplicate_table"
-            )
-            ret n
-        end
-        defined.Put(key, true)
+    q++
+    mut vend := q
+    mut v := _parse_value_d(text, n, q, vend, err, 0)
+    if err.message != "": ret false end
+    mut full := Vector {} as Vector<str>
+    defer full.Free()
+    each seg in cur_path:
+        full.Push(seg)
     end
-    if not _open_table(root, path, 0, is_array, start, err): ret n end
-    cur_path = path
-    ret q
+    each seg in keypath:
+        full.Push(seg)
+    end
+    if not _end_of_line(text, n, vend, "the value", err) or not _put(root, full, 0, v, kstart, err):
+        _drop_tree(v)
+        ret false
+    end
+    p = _skip_loose(text, n, vend)
+    ret true
 end
 
 func _decode(text: str, err &: Error): value.Value:
@@ -1036,45 +1182,20 @@ func _decode(text: str, err &: Error): value.Value:
     until p < n:
         if _ub(bp, p) == 91:
             q := _read_header(root, text, n, p, defined, cur_path, err)
-            if err.message != "": ret root end
+            if err.message != "": break end
             p = _skip_loose(text, n, q)
             continue
         end
-        kstart := p
-        mut kend := p
-        keypath := _parse_key_path(text, n, p, kend, err)
-        if err.message != "": ret root end
-        mut q := _skip_inline_ws(text, n, kend)
-        if q >= n or _ub(bp, q) != 61:
-            if q >= n:
-                _fail(
-                    err,
-                    ErrorKind.UnexpectedEnd,
-                    "expected '=' after the key",
-                    q,
-                    "toml.expected_equals"
-                )
-            else:
-                _fail(
-                    err, ErrorKind.Syntax, "expected '=' after the key", q, "toml.expected_equals"
-                )
-            end
-            ret root
-        end
-        q++
-        mut vend := q
-        v := _parse_value_d(text, n, q, vend, err, 0)
-        if err.message != "": ret root end
-        if not _end_of_line(text, n, vend, "the value", err): ret root end
-        mut full := Vector {} as Vector<str>
-        each seg in cur_path:
-            full.Push(seg)
-        end
-        each seg in keypath:
-            full.Push(seg)
-        end
-        if not _put(root, full, 0, v, kstart, err): ret root end
-        p = _skip_loose(text, n, vend)
+        if not _read_pair(root, text, n, p, cur_path, err): break end
+    end
+    _drop_path(cur_path)
+    each k, _ in defined:
+        mem.Free(k as void*)
+    end
+    defined.Free()
+    if err.message != "":
+        _drop_tree(root)
+        ret value.ValueNull()
     end
     ret root
 end
@@ -1256,8 +1377,11 @@ end
 @fa "معتبر"
 pub func Valid(text: str): bool:
     mut err := Error {}
-    _decode(text, err)
-    ret err.message == ""
+    mut v := _decode(text, err)
+    ok := err.message == ""
+    _drop_tree(v)
+    err.Release()
+    ret ok
 end
 
 @en "Encode"

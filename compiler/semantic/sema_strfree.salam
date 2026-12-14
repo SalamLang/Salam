@@ -13,6 +13,8 @@ pub const SF_MARK_MAP := "__own_free_map"
 pub const SF_MARK_LAM := "__own_free_lam"
 pub const SF_MARK_SPLIT := "__own_free_split"
 
+mut g_sf_refs := Vector {} as Vector<str>
+
 pub struct SfCand:
     pub name: str = ""
     pub decl: int = 0
@@ -1119,7 +1121,65 @@ func sf_local_member(s &: Sema, a &: at.Ast, x: int): bool:
     ret cur != 0 and sf_local_ident(s, a, cur) and not at.At(a, cur).ref_arg
 end
 
-func sf_before_ok(s &: Sema, a &: at.Ast, x: int, level: int): bool:
+func sf_root_name(a &: at.Ast, nid: int): str:
+    mut cur := nid
+    until cur != 0 and (at.KindOf(a, cur) == at.AST_MEMBER or at.KindOf(a, cur) == at.AST_INDEX):
+        cur = at.At(a, cur).a
+    end
+    if cur == 0 or at.KindOf(a, cur) != at.AST_IDENTIFIER:
+        ret ""
+    end
+    ret at.At(a, cur).name
+end
+
+func sf_calls_method_on(a &: at.Ast, nid: int, name: str): bool:
+    if nid == 0:
+        ret false
+    end
+    n := at.At(a, nid)
+    if n.kind == at.AST_CALL and n.a != 0 and at.KindOf(a, n.a) == at.AST_MEMBER:
+        obj := at.At(a, n.a).a
+        if obj != 0 and not str.Equals(at.At(a, obj).type_str, "str") and
+            str.Equals(sf_root_name(a, obj), name):
+            ret true
+        end
+    end
+    if sf_calls_method_on(a, n.a, name) or sf_calls_method_on(a, n.b, name) or
+        sf_calls_method_on(a, n.c, name) or sf_calls_method_on(a, n.d, name):
+        ret true
+    end
+    repeat at.ChildCount(a, nid) in i:
+        if sf_calls_method_on(a, at.Child(a, nid, i), name):
+            ret true
+        end
+    end
+    ret false
+end
+
+func sf_stable_read(a &: at.Ast, x: int, t: int): bool:
+    if t == 0:
+        ret true
+    end
+    mut cur := x
+    until cur != 0 and at.KindOf(a, cur) == at.AST_MEMBER:
+        cur = at.At(a, cur).a
+        if cur != 0 and str.EndsWith(at.At(a, cur).type_str, "*"):
+            ret false
+        end
+    end
+    name := sf_root_name(a, x)
+    if str.Len(name) == 0:
+        ret false
+    end
+    each r in g_sf_refs:
+        if str.Equals(r, name):
+            ret false
+        end
+    end
+    ret not sf_calls_method_on(a, t, name)
+end
+
+func sf_before_ok(s &: Sema, a &: at.Ast, x: int, level: int, t: int): bool:
     if x == 0:
         ret true
     end
@@ -1132,14 +1192,14 @@ func sf_before_ok(s &: Sema, a &: at.Ast, x: int, level: int): bool:
     if level == 1 and at.KindOf(a, x) == at.AST_MEMBER and sf_own_tmp_member(a, x):
         ret true
     end
-    if level == 1 and at.KindOf(a, x) == at.AST_MEMBER and sf_local_member(s, a, x):
+    if level == 1 and at.KindOf(a, x) == at.AST_MEMBER and sf_local_member(s, a, x) and sf_stable_read(a, x, t):
         ret true
     end
     if level == 1 and at.KindOf(a, x) == at.AST_BINARY and at.At(a, x).op == tok.TK_PLUS and
         str.Equals(at.At(a, x).type_str, "str"):
-        ret sf_before_ok(s, a, at.At(a, x).a, level) and sf_before_ok(s, a, at.At(a, x).b, level)
+        ret sf_before_ok(s, a, at.At(a, x).a, level, t) and sf_before_ok(s, a, at.At(a, x).b, level, t)
     end
-    ret level == 1 and sf_local_ident(s, a, x)
+    ret level == 1 and sf_local_ident(s, a, x) and sf_stable_read(a, x, t)
 end
 
 func sf_callee_ok(s &: Sema, a &: at.Ast, callee: int, level: int): bool:
@@ -1555,7 +1615,7 @@ func sf_tmp_valid(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, st: int, t: i
                 ret pn.a == cur
             end
             if k == at.AST_ASSIGN:
-                ret pn.b == cur and sf_before_ok(s, a, pn.a, strict)
+                ret pn.b == cur and sf_before_ok(s, a, pn.a, strict, 0)
             end
             ret false
         end
@@ -1572,7 +1632,7 @@ func sf_tmp_valid(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, st: int, t: i
                 if c == cur:
                     seen = true
                 end
-                if not seen and not sf_before_ok(s, a, c, strict):
+                if not seen and not sf_before_ok(s, a, c, strict, t):
                     ret false
                 end
             end
@@ -1581,11 +1641,11 @@ func sf_tmp_valid(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, st: int, t: i
                 if pn.a != cur:
                     ret false
                 end
-            else pn.b == cur and not sf_before_ok(s, a, pn.a, strict):
+            else pn.b == cur and not sf_before_ok(s, a, pn.a, strict, t):
                 ret false
             end
         else k == at.AST_INDEX:
-            if pn.b == cur and not sf_before_ok(s, a, pn.a, strict):
+            if pn.b == cur and not sf_before_ok(s, a, pn.a, strict, t):
                 ret false
             end
             if pn.a != cur and pn.b != cur:
@@ -3230,6 +3290,13 @@ func sf_wrap_chain(s &: Sema, a &: at.Ast, nid: int):
 end
 
 func sf_run(s &: Sema, a &: at.Ast, fnid: int, owner: int, body: int):
+    g_sf_refs.Clear()
+    repeat at.ChildCount(a, owner) in p:
+        pc := at.Child(a, owner, p)
+        if pc != 0 and at.KindOf(a, pc) == at.AST_PARAM and at.At(a, pc).is_ref:
+            g_sf_refs.Push(at.At(a, pc).name)
+        end
+    end
     sf_norm(s, a, body, body, false)
     mut hm := HashMap {} as HashMap<int, int>
     su_par_build(a, body, 0, hm)

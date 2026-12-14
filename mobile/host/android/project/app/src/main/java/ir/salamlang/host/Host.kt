@@ -588,6 +588,12 @@ object Host {
 
     private fun androidPermissions(name: String): List<String> =
         when (name) {
+            "contacts" -> listOf("android.permission.READ_CONTACTS")
+            "bluetooth" -> if (android.os.Build.VERSION.SDK_INT >= 31) {
+                listOf("android.permission.BLUETOOTH_SCAN", "android.permission.BLUETOOTH_CONNECT")
+            } else {
+                listOf("android.permission.ACCESS_FINE_LOCATION")
+            }
             "camera" -> listOf("android.permission.CAMERA")
             "microphone" -> listOf("android.permission.RECORD_AUDIO")
             "location" -> listOf("android.permission.ACCESS_FINE_LOCATION", "android.permission.ACCESS_COARSE_LOCATION")
@@ -597,8 +603,155 @@ object Host {
 
     private fun asked(a: Activity): android.content.SharedPreferences = a.getSharedPreferences("salam_permissions", 0)
 
+    private fun has(a: Activity, perm: String): Boolean =
+        android.os.Build.VERSION.SDK_INT < 23 || a.checkSelfPermission(perm) == android.content.pm.PackageManager.PERMISSION_GRANTED
+
     private fun granted(a: Activity, perms: List<String>): Boolean =
-        perms.any { a.checkSelfPermission(it) == android.content.pm.PackageManager.PERMISSION_GRANTED }
+        if (perms.any { it.startsWith("android.permission.BLUETOOTH_") }) {
+            perms.all { has(a, it) }
+        } else {
+            perms.any { has(a, it) }
+        }
+
+    private fun field(text: String?): String = (text ?: "").replace('\u001e', ' ').replace('\u001f', ' ').trim()
+
+    @JvmStatic
+    fun contacts(): String {
+        val a = activity ?: return ""
+        if (!has(a, "android.permission.READ_CONTACTS")) return ""
+        val data = android.provider.ContactsContract.Data.CONTENT_URI
+        val nameType = android.provider.ContactsContract.CommonDataKinds.StructuredName.CONTENT_ITEM_TYPE
+        val phoneType = android.provider.ContactsContract.CommonDataKinds.Phone.CONTENT_ITEM_TYPE
+        val emailType = android.provider.ContactsContract.CommonDataKinds.Email.CONTENT_ITEM_TYPE
+        val columns = arrayOf(
+            android.provider.ContactsContract.Data.CONTACT_ID,
+            android.provider.ContactsContract.Data.DISPLAY_NAME_PRIMARY,
+            android.provider.ContactsContract.Data.MIMETYPE,
+            android.provider.ContactsContract.Data.DATA1
+        )
+        val people = LinkedHashMap<Long, Array<String>>()
+        return try {
+            a.contentResolver.query(
+                data,
+                columns,
+                android.provider.ContactsContract.Data.MIMETYPE + " IN (?, ?, ?)",
+                arrayOf(nameType, phoneType, emailType),
+                android.provider.ContactsContract.Data.DISPLAY_NAME_PRIMARY + " COLLATE LOCALIZED ASC"
+            )?.use { c ->
+                while (c.moveToNext() && people.size < 5000) {
+                    val person = people.getOrPut(c.getLong(0)) { arrayOf(field(c.getString(1)), "", "") }
+                    val slot = when (c.getString(2)) {
+                        phoneType -> 1
+                        emailType -> 2
+                        else -> 0
+                    }
+                    if (slot != 0 && person[slot].isEmpty()) person[slot] = field(c.getString(3))
+                }
+            }
+            people.values.joinToString("\u001e") { it.joinToString("\u001f") }
+        } catch (e: Exception) {
+            ""
+        }
+    }
+
+    private class Found(var name: String, var signal: Int, var paired: Boolean)
+
+    private val found = LinkedHashMap<String, Found>()
+    private var scanCallback: android.bluetooth.le.ScanCallback? = null
+    private var scanRound = 0
+
+    private fun adapter(a: Activity): android.bluetooth.BluetoothAdapter? =
+        (a.getSystemService(android.content.Context.BLUETOOTH_SERVICE) as? android.bluetooth.BluetoothManager)?.adapter
+
+    @JvmStatic
+    fun btState(): Int {
+        val a = activity ?: return 0
+        return try {
+            val ad = adapter(a) ?: return 1
+            if (ad.isEnabled) 3 else 2
+        } catch (e: SecurityException) {
+            0
+        }
+    }
+
+    private fun remember(id: String, name: String, signal: Int, paired: Boolean): Boolean =
+        synchronized(found) {
+            val old = found[id]
+            if (old == null) {
+                if (found.size >= 200) return false
+                found[id] = Found(name, signal, paired)
+                true
+            } else {
+                old.signal = signal
+                val named = old.name.isEmpty() && name.isNotEmpty()
+                if (named) old.name = name
+                named
+            }
+        }
+
+    @JvmStatic
+    @Synchronized
+    fun btScan(seconds: Int): Boolean {
+        val a = activity ?: return false
+        if (!granted(a, androidPermissions("bluetooth"))) return false
+        return try {
+            val ad = adapter(a) ?: return false
+            if (!ad.isEnabled) return false
+            val scanner = ad.bluetoothLeScanner ?: return false
+            btStop()
+            synchronized(found) { found.clear() }
+            for (d in ad.bondedDevices ?: emptySet()) remember(d.address, field(d.name), 0, true)
+            val callback = object : android.bluetooth.le.ScanCallback() {
+                override fun onScanResult(callbackType: Int, result: android.bluetooth.le.ScanResult) {
+                    val name = try {
+                        result.scanRecord?.deviceName ?: result.device.name
+                    } catch (e: SecurityException) {
+                        null
+                    }
+                    if (remember(result.device.address, field(name), result.rssi, false)) nativeDevice(7)
+                }
+
+                override fun onScanFailed(errorCode: Int) {
+                    btStop()
+                }
+            }
+            scanCallback = callback
+            scanner.startScan(callback)
+            val round = ++scanRound
+            android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+                if (round == scanRound) btStop()
+            }, seconds * 1000L)
+            true
+        } catch (e: SecurityException) {
+            false
+        }
+    }
+
+    @JvmStatic
+    @Synchronized
+    fun btStop(): Boolean {
+        val a = activity ?: return false
+        val callback = scanCallback ?: return false
+        scanCallback = null
+        try {
+            adapter(a)?.bluetoothLeScanner?.stopScan(callback)
+        } catch (e: Exception) {
+        }
+        nativeDevice(7)
+        return true
+    }
+
+    @JvmStatic
+    @Synchronized
+    fun btScanning(): Boolean = scanCallback != null
+
+    @JvmStatic
+    fun btDevices(): String =
+        synchronized(found) {
+            found.entries.joinToString("\u001e") { (id, d) ->
+                id + "\u001f" + d.name + "\u001f" + d.signal + "\u001f" + (if (d.paired) "1" else "0")
+            }
+        }
 
     @Volatile
     private var pending = ""

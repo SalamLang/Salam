@@ -187,6 +187,12 @@ static int loc_state;
 static double loc_val[3];
 static jmethodID cancel_mid;
 static jmethodID perm_request_mid;
+static jmethodID contacts_mid;
+static jmethodID bt_state_mid;
+static jmethodID bt_scan_mid;
+static jmethodID bt_stop_mid;
+static jmethodID bt_scanning_mid;
+static jmethodID bt_devices_mid;
 static char clip_buf[8192];
 static int ime_state;
 static int ime_cfg;
@@ -594,6 +600,91 @@ int salam_host_perm_state(const char *name)
 int salam_host_perm_request(const char *name)
 {
     return call_bool_string(perm_request_mid, name);
+}
+
+static int call_int(jmethodID mid, int with_arg, int arg)
+{
+    int attached;
+    JNIEnv *env = host_env(&attached);
+    int r = 0;
+    if (env == NULL || mid == NULL) {
+        return 0;
+    }
+    if (with_arg) {
+        r = (*env)->CallStaticBooleanMethod(env, host_cls, mid, (jint)arg) ? 1 : 0;
+    } else {
+        r = (int)(*env)->CallStaticIntMethod(env, host_cls, mid);
+    }
+    if (attached) {
+        (*vm)->DetachCurrentThread(vm);
+    }
+    return r;
+}
+
+static int call_bool(jmethodID mid)
+{
+    int attached;
+    JNIEnv *env = host_env(&attached);
+    int r = 0;
+    if (env == NULL || mid == NULL) {
+        return 0;
+    }
+    r = (*env)->CallStaticBooleanMethod(env, host_cls, mid) ? 1 : 0;
+    if (attached) {
+        (*vm)->DetachCurrentThread(vm);
+    }
+    return r;
+}
+
+static const char *call_long_string(jmethodID mid, char **copy)
+{
+    int attached;
+    JNIEnv *env = host_env(&attached);
+    free(*copy);
+    *copy = NULL;
+    if (env != NULL && mid != NULL) {
+        jstring js = (jstring)(*env)->CallStaticObjectMethod(env, host_cls, mid);
+        if (js != NULL) {
+            *copy = utf8_from_jstring(env, js);
+            (*env)->DeleteLocalRef(env, js);
+        }
+        if (attached) {
+            (*vm)->DetachCurrentThread(vm);
+        }
+    }
+    return *copy != NULL ? *copy : "";
+}
+
+const char *salam_host_contacts(void)
+{
+    static char *copy;
+    return call_long_string(contacts_mid, &copy);
+}
+
+int salam_host_bt_state(void)
+{
+    return call_int(bt_state_mid, 0, 0);
+}
+
+int salam_host_bt_scan(int seconds)
+{
+    return call_int(bt_scan_mid, 1, seconds);
+}
+
+int salam_host_bt_stop(void)
+{
+    return call_bool(bt_stop_mid);
+}
+
+int salam_host_bt_scanning(void)
+{
+    return call_bool(bt_scanning_mid);
+}
+
+const char *salam_host_bt_devices(void)
+{
+    static char *copy;
+    return call_long_string(bt_devices_mid, &copy);
 }
 
 int salam_host_vibrate(int ms)
@@ -1128,6 +1219,12 @@ JNIEXPORT void JNICALL Java_ir_salamlang_host_Host_nativeStart(JNIEnv *env, jcla
     secure_delete_mid = (*env)->GetStaticMethodID(env, cls, "secureDelete", "(Ljava/lang/String;)Z");
     perm_state_mid = (*env)->GetStaticMethodID(env, cls, "permState", "(Ljava/lang/String;)I");
     perm_request_mid = (*env)->GetStaticMethodID(env, cls, "permRequest", "(Ljava/lang/String;)Z");
+    contacts_mid = (*env)->GetStaticMethodID(env, cls, "contacts", "()Ljava/lang/String;");
+    bt_state_mid = (*env)->GetStaticMethodID(env, cls, "btState", "()I");
+    bt_scan_mid = (*env)->GetStaticMethodID(env, cls, "btScan", "(I)Z");
+    bt_stop_mid = (*env)->GetStaticMethodID(env, cls, "btStop", "()Z");
+    bt_scanning_mid = (*env)->GetStaticMethodID(env, cls, "btScanning", "()Z");
+    bt_devices_mid = (*env)->GetStaticMethodID(env, cls, "btDevices", "()Ljava/lang/String;");
     notify_mid = (*env)->GetStaticMethodID(env, cls, "notify", "(ILjava/lang/String;Ljava/lang/String;I)Z");
     cancel_mid = (*env)->GetStaticMethodID(env, cls, "cancelNotification", "(I)Z");
     loc_mid = (*env)->GetStaticMethodID(env, cls, "locationRequest", "()Z");

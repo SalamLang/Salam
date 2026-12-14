@@ -1489,7 +1489,7 @@ static void bt_open(void)
         [g_bt_ids addObject:key];
     }
     int signal = rssi.intValue == 127 ? 0 : rssi.intValue;
-    g_bt_records[key] = [NSString stringWithFormat:@"%@\x1f%@\x1f%d\x1f0", key, name, signal];
+    g_bt_records[key] = [NSString stringWithFormat:@"%@\x1f%@\x1f%d\x1f" "0", key, name, signal];
     salam_host_post(SALAM_EV_DEVICE, 7, 0, 0, 0, 0, NULL);
 }
 

@@ -141,7 +141,7 @@ object Host {
     @JvmStatic
     fun secureSet(name: String, value: String): Boolean {
         val a = activity ?: return false
-        if (name.isEmpty()) return false
+        if (name.isEmpty() || android.os.Build.VERSION.SDK_INT < 23) return false
         return try {
             val c = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
             c.init(javax.crypto.Cipher.ENCRYPT_MODE, secureKey())
@@ -158,6 +158,7 @@ object Host {
     @JvmStatic
     fun secureGet(name: String): String {
         val a = activity ?: return ""
+        if (android.os.Build.VERSION.SDK_INT < 23) return ""
         return try {
             val f = secureFile(a, name)
             if (!f.exists()) return ""
@@ -198,9 +199,11 @@ object Host {
                 "os" -> "Android"
                 "os_version" -> android.os.Build.VERSION.RELEASE ?: ""
                 "language" -> java.util.Locale.getDefault().toLanguageTag()
-                "languages" -> {
+                "languages" -> if (android.os.Build.VERSION.SDK_INT >= 24) {
                     val l = a.resources.configuration.locales
                     (0 until l.size()).joinToString(",") { l.get(it).toLanguageTag() }
+                } else {
+                    java.util.Locale.getDefault().toLanguageTag()
                 }
                 "timezone" -> java.util.TimeZone.getDefault().id
                 "density" -> a.resources.displayMetrics.density.toString()
@@ -240,7 +243,7 @@ object Host {
             val cm = a.getSystemService(android.content.Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager ?: return 0
             if (!netWatching) {
                 netWatching = true
-                cm.registerDefaultNetworkCallback(object : android.net.ConnectivityManager.NetworkCallback() {
+                val watcher = object : android.net.ConnectivityManager.NetworkCallback() {
                     override fun onAvailable(network: android.net.Network) {
                         nativeDevice(4)
                     }
@@ -252,8 +255,14 @@ object Host {
                     override fun onCapabilitiesChanged(network: android.net.Network, caps: android.net.NetworkCapabilities) {
                         nativeDevice(4)
                     }
-                })
+                }
+                if (android.os.Build.VERSION.SDK_INT >= 24) {
+                    cm.registerDefaultNetworkCallback(watcher)
+                } else {
+                    cm.registerNetworkCallback(android.net.NetworkRequest.Builder().build(), watcher)
+                }
             }
+            if (android.os.Build.VERSION.SDK_INT < 23) return olderNetwork(cm)
             val n = cm.activeNetwork ?: return 0
             val c = cm.getNetworkCapabilities(n) ?: return 0
             when {
@@ -264,6 +273,18 @@ object Host {
             }
         } catch (e: Exception) {
             0
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun olderNetwork(cm: android.net.ConnectivityManager): Int {
+        val info = cm.activeNetworkInfo ?: return 0
+        if (!info.isConnected) return 0
+        return when (info.type) {
+            android.net.ConnectivityManager.TYPE_WIFI -> 1
+            android.net.ConnectivityManager.TYPE_MOBILE -> 2
+            android.net.ConnectivityManager.TYPE_ETHERNET -> 3
+            else -> 4
         }
     }
 
@@ -378,7 +399,22 @@ object Host {
             if (android.os.Build.VERSION.SDK_INT >= 30) {
                 lm.getCurrentLocation(provider, null, a.mainExecutor) { l -> done(l) }
             } else {
-                lm.requestSingleUpdate(provider, { l -> done(l) }, android.os.Looper.getMainLooper())
+                val listener = object : android.location.LocationListener {
+                    override fun onLocationChanged(location: android.location.Location) {
+                        done(location)
+                    }
+
+                    @Deprecated("Deprecated in Java")
+                    override fun onStatusChanged(name: String?, status: Int, extras: android.os.Bundle?) {
+                    }
+
+                    override fun onProviderEnabled(provider: String) {
+                    }
+
+                    override fun onProviderDisabled(provider: String) {
+                    }
+                }
+                lm.requestSingleUpdate(provider, listener, android.os.Looper.getMainLooper())
             }
         } catch (e: Exception) {
             return false
@@ -462,9 +498,25 @@ object Host {
 
     private const val CHANNEL = "salam_default"
 
+    private fun notificationsOn(c: android.content.Context): Boolean {
+        if (android.os.Build.VERSION.SDK_INT >= 24) {
+            val nm = c.getSystemService(android.content.Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
+            return nm.areNotificationsEnabled()
+        }
+        return try {
+            val ops = c.getSystemService(android.content.Context.APP_OPS_SERVICE) as android.app.AppOpsManager
+            val cls = android.app.AppOpsManager::class.java
+            val check = cls.getMethod("checkOpNoThrow", Integer.TYPE, Integer.TYPE, String::class.java)
+            val op = cls.getDeclaredField("OP_POST_NOTIFICATION").get(null) as Int
+            val mode = check.invoke(ops, op, c.applicationInfo.uid, c.packageName) as Int
+            mode == android.app.AppOpsManager.MODE_ALLOWED
+        } catch (e: Exception) {
+            true
+        }
+    }
+
     private fun notificationAllowed(c: android.content.Context): Boolean {
-        val nm = c.getSystemService(android.content.Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
-        if (!nm.areNotificationsEnabled()) return false
+        if (!notificationsOn(c)) return false
         if (android.os.Build.VERSION.SDK_INT >= 33) {
             return c.checkSelfPermission("android.permission.POST_NOTIFICATIONS") == android.content.pm.PackageManager.PERMISSION_GRANTED
         }
@@ -565,8 +617,7 @@ object Host {
     fun permState(name: String): Int {
         val a = activity ?: return 0
         if (name == "notifications" && android.os.Build.VERSION.SDK_INT < 33) {
-            val nm = a.getSystemService(android.content.Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
-            return if (nm.areNotificationsEnabled()) 1 else 2
+            return if (notificationsOn(a)) 1 else 2
         }
         val perms = androidPermissions(name)
         if (perms.isEmpty()) return 2

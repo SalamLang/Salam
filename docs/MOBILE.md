@@ -40,6 +40,9 @@ emulator and starts it. Other options:
 | `--release --keystore my.jks --keystore-pass P --key-alias A` | signed release APK |
 | `--aab` | App Bundle for Google Play |
 
+Ready made apps that use the camera, files, biometrics, permissions and device
+details are in [examples/mobile](../examples/mobile/README.md).
+
 ## Size
 
 The build prints the size of each library and of the APK. For the counter example (arm64-v8a,

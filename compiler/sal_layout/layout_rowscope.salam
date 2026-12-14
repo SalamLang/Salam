@@ -16,6 +16,7 @@ package layout
 import str
 
 include co "../sal_core.salam"
+include tok "../token.salam"
 include at "../ast.salam"
 include lg "../logger.salam"
 include lp "../langpack.salam"
@@ -23,6 +24,7 @@ include sm "../semantic/semantic.salam"
 
 struct LoRow:
     pub used: bool = false
+    pub ranged: bool = false
     pub body: int = 0
     pub wi: int = 0
     pub decl: int = 0
@@ -32,8 +34,8 @@ struct LoRowScan:
     pub index: str = ""
     pub item: str = ""
     pub row: str = ""
-    pub found_index: bool = false
-    pub found_item: bool = false
+    pub index_names: Vector<str> = Vector {}
+    pub item_names: Vector<str> = Vector {}
     pub handlers: Vector<int> = Vector {}
     pub reads_index: Vector<bool> = Vector {}
     pub reads_item: Vector<bool> = Vector {}
@@ -61,6 +63,26 @@ func lo_row_reads(a &: at.Ast, nid: int, name: str): bool:
     ret found
 end
 
+func lo_row_reads_any(a &: at.Ast, nid: int, names: Vector<str>): bool:
+    each name in names:
+        if lo_row_reads(a, nid, name):
+            ret true
+        end
+    end
+    ret false
+end
+
+func lo_row_derive(a &: at.Ast, loop: at.Node, names &: Vector<str>):
+    names.Push(loop.name)
+    if loop.c != 0 and at.KindOf(a, loop.c) == at.AST_IDENTIFIER:
+        names.Push(at.Get(a, loop.c).name)
+    end
+end
+
+func lo_row_is_range(a &: at.Ast, src: int): bool:
+    ret at.KindOf(a, src) == at.AST_BINARY and at.Get(a, src).op == tok.TK_KW_TO
+end
+
 func lo_row_returns_value(a &: at.Ast, lam: int): bool:
     body := at.Get(a, lam).a
     if at.KindOf(a, body) != at.AST_BLOCK:
@@ -86,9 +108,7 @@ func lo_row_is_handler(a &: at.Ast, attr: at.Node, ei: int): bool:
     ret ei >= 0 and lo_ev_vtype(ei, attr.name) == sm.VT_CODE
 end
 
-func lo_row_find(
-    a &: at.Ast, nid: int, ei: int, outer_index: bool, outer_item: bool, sc &: LoRowScan
-):
+func lo_row_find(a &: at.Ast, nid: int, ei: int, sc &: LoRowScan):
     if nid == 0:
         ret
     end
@@ -97,8 +117,8 @@ func lo_row_find(
         if n.a == 0 or not lo_row_is_handler(a, n, ei):
             ret
         end
-        ix := outer_index or lo_row_reads(a, n.a, sc.index)
-        it := outer_item or lo_row_reads(a, n.a, sc.item)
+        ix := lo_row_reads_any(a, n.a, sc.index_names)
+        it := lo_row_reads_any(a, n.a, sc.item_names)
         if ix or it:
             sc.handlers.Push(nid)
             sc.reads_index.Push(ix)
@@ -110,19 +130,42 @@ func lo_row_find(
     if n.kind == at.AST_LAYOUT_ELEMENT:
         here = sm.LayoutElemLookup(n.name)
     end
-    mut ix2 := outer_index
-    mut it2 := outer_item
+    index_mark := sc.index_names.Len()
+    item_mark := sc.item_names.Len()
     if n.kind == at.AST_EACH:
-        ix2 = ix2 or lo_row_reads(a, n.a, sc.index)
-        it2 = it2 or lo_row_reads(a, n.a, sc.item)
+        from_index := lo_row_reads_any(a, n.a, sc.index_names)
+        from_item := lo_row_reads_any(a, n.a, sc.item_names)
+        if from_index:
+            lo_row_derive(a, n, sc.index_names)
+        end
+        if from_item:
+            lo_row_derive(a, n, sc.item_names)
+        end
     end
-    lo_row_find(a, n.a, here, ix2, it2, sc)
-    lo_row_find(a, n.b, here, ix2, it2, sc)
-    lo_row_find(a, n.c, here, ix2, it2, sc)
-    lo_row_find(a, n.d, here, ix2, it2, sc)
+    lo_row_find(a, n.a, here, sc)
+    lo_row_find(a, n.b, here, sc)
+    lo_row_find(a, n.c, here, sc)
+    lo_row_find(a, n.d, here, sc)
     repeat n.list.Len() in i:
-        lo_row_find(a, n.list.Get(i), here, ix2, it2, sc)
+        lo_row_find(a, n.list.Get(i), here, sc)
     end
+    until sc.index_names.Len() > index_mark:
+        _ix := sc.index_names.Pop()
+    end
+    until sc.item_names.Len() > item_mark:
+        _it := sc.item_names.Pop()
+    end
+end
+
+func lo_row_text(a &: at.Ast, name: str, from: int): int:
+    sum := at.NewNode(a, at.AST_BINARY)
+    copy_span(a, sum, from)
+    at.SetOp(a, sum, tok.TK_PLUS)
+    mut n := at.Get(a, sum)
+    n.a = mk_str(a, "", from)
+    n.b = lo_ident(a, name, from)
+    at.Put(a, sum, n)
+    ret sum
 end
 
 func lo_row_lambda(a &: at.Ast, attr: int): int:
@@ -170,11 +213,14 @@ func lo_row_wrap(
     lam: int,
     item: at.Node,
     sc &: LoRowScan,
+    ranged: bool,
     read_index: bool,
     read_item: bool
 ): bool:
-    text := "func __salam_t:\n    each __salam_k, __salam_v in __salam_s:\n" +
-        "        if __salam_k == __salam_r:\n            break\n        end\n    end\nend\n"
+    source := ranged ? "[__salam_r]" : "__salam_s"
+    found := ranged ? "__salam_v" : "\"\" + __salam_k"
+    text := "func __salam_t:\n    each __salam_k, __salam_v in " + source + ":\n        if " +
+        found + " == __salam_r:\n            break\n        end\n    end\nend\n"
     base := at.Count(a)
     prog := ln_parse(ex.log, a, text, ex.cur_file, lp.Load("en"))
     if prog == 0:
@@ -186,12 +232,20 @@ func lo_row_wrap(
     mut ln := at.Get(a, loop)
     cond := at.Get(a, at.Child(a, ln.b, 0))
     test := at.Get(a, cond.a)
-    key := read_index ? sc.index : sc.row + "_k"
+    mut key := read_index ? sc.index : sc.row + "_k"
+    if ranged:
+        key = "_"
+        at.SetName(a, test.a, item.name)
+    else:
+        at.SetName(a, at.Get(a, test.a).b, key)
+        ln.a = at.Clone(a, item.a)
+    end
     at.SetName(a, ln.c, key)
-    at.SetName(a, test.a, key)
     at.SetName(a, test.b, sc.row)
+    if ranged:
+        at.SetName(a, at.Child(a, ln.a, 0), sc.row)
+    end
     ln.name = read_item ? item.name : "_"
-    ln.a = at.Clone(a, item.a)
     ln.synthetic = true
     at.Put(a, loop, ln)
 
@@ -211,6 +265,7 @@ func lo_row_wrap(
         then_list.Push(k)
     end
     mut then_blk := at.Get(a, cond.b)
+    then_blk.list.Free()
     then_blk.list = then_list
     at.Put(a, cond.b, then_blk)
     mut outer := Vector {} as Vector<int>
@@ -219,6 +274,7 @@ func lo_row_wrap(
         outer.Push(at.Child(a, target, count + ri))
     end
     mut tb := at.Get(a, target)
+    tb.list.Free()
     tb.list = outer
     at.Put(a, target, tb)
     kept.Free()
@@ -226,13 +282,20 @@ func lo_row_wrap(
 end
 
 func lo_row_prepare(ex &: LoExpand, a &: at.Ast, item: at.Node): LoRow:
-    mut row := LoRow { body = item.b }
+    mut row := LoRow { body = item.b, ranged = lo_row_is_range(a, item.a) }
     mut sc := LoRowScan {}
-    sc.item = item.name
+    defer sc.handlers.Free()
+    defer sc.reads_index.Free()
+    defer sc.reads_item.Free()
+    defer sc.index_names.Free()
+    defer sc.item_names.Free()
+    mut named := ""
     if item.c != 0 and at.KindOf(a, item.c) == at.AST_IDENTIFIER:
-        sc.index = at.Get(a, item.c).name
+        named = at.Get(a, item.c).name
     end
-    lo_row_find(a, item.b, -1, false, false, sc)
+    sc.index_names.Push(named)
+    sc.item_names.Push(item.name)
+    lo_row_find(a, item.b, -1, sc)
     if sc.handlers.Len() == 0:
         ret row
     end
@@ -240,38 +303,45 @@ func lo_row_prepare(ex &: LoExpand, a &: at.Ast, item: at.Node): LoRow:
     sc.handlers.Clear()
     sc.reads_index.Clear()
     sc.reads_item.Clear()
-    lo_row_find(a, body, -1, false, false, sc)
+    lo_row_find(a, body, -1, sc)
     wi := g_lo_wi_mark.Len()
     g_lo_wi_mark.Push(0)
     g_lo_wi_kind.Push(WS_MULTI)
     sc.row = "__salam_row" + co.U64Toa(wi as u64)
-    index := str.Len(sc.index) > 0 and not str.Equals(sc.index, "_") ? sc.index : sc.row + "_i"
+    sc.index = str.Len(named) > 0 and not str.Equals(named, "_") ? named : sc.row + "_i"
 
     decl := at.NewNode(a, at.AST_VAR_DECL)
     copy_span(a, decl, item.b)
     gi := g_lo_ws_inst.Len()
     mut dn := at.Get(a, decl)
     dn.name = sc.row
-    dn.a = lo_ident(a, index, item.b)
+    dn.a = row.ranged ? lo_ident(a, item.name, item.b) : lo_row_text(a, sc.index, item.b)
     dn.value_int = gi as u64
     dn.synthetic = true
     at.Put(a, decl, dn)
     g_lo_ws_inst.Push(wi)
     g_lo_ws_type.Push(0)
-    g_lo_ws_lit.Push("int")
+    g_lo_ws_lit.Push(row.ranged ? "int" : "str")
     g_lo_ws_kind.Push(LI_RENDER)
     g_lo_ws_calc.Push(false)
     g_lo_ws_decl.Push(decl)
 
     mut rf := LoFrame { present = true }
+    defer frame_free(rf)
     frame_set(rf, sc.row, ws_cur_ref(a, gi, wi, item.b))
     repeat sc.handlers.Len() in h:
         lam := lo_row_lambda(a, sc.handlers.Get(h))
         if not lo_row_wrap(
-            ex, a, lam, item, sc, sc.reads_index.Get(h), sc.reads_item.Get(h)
+            ex, a, lam, item, sc, row.ranged, sc.reads_index.Get(h), sc.reads_item.Get(h)
         ):
             ex.errors++
             continue
+        end
+        if sc.reads_item.Get(h):
+            at.NotePruned(a, ex.cur_file, item.name, false)
+        end
+        if sc.reads_index.Get(h):
+            at.NotePruned(a, ex.cur_file, named, false)
         end
         mut lm := at.Get(a, lam)
         lm.a = subst_block(a, lm.a, rf)

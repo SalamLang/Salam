@@ -55,7 +55,7 @@ a TLS proxy:
 
 ```sh
 docker build -f tools/mcp/Dockerfile -t salam-mcp .
-docker run -d -p 127.0.0.1:8080:8080 --read-only --tmpfs /tmp:size=256m salam-mcp
+docker run -d -p 127.0.0.1:8080:8080 --cap-drop ALL --security-opt no-new-privileges:true --log-opt max-size=10m --log-opt max-file=3 --read-only --tmpfs /tmp:size=256m salam-mcp
 ```
 
 Or run `salam-mcp --http` directly; it listens on `SALAM_MCP_HOST:SALAM_MCP_PORT`

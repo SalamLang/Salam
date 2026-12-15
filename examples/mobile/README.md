@@ -54,22 +54,22 @@ Four of the apps also run in a browser from the same source file:
 salam build --platform=web main.salam --output=index.html
 ```
 
-| App         | In a browser                                                                                                                                             |
-| ----------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| gallery     | Takes photos with the webcam or picks a file, then saves, shows and deletes them.                                                                        |
-| files       | Works as on a phone, on files kept in the browser.                                                                                                       |
-| device_info | Shows what the browser tells a page. The model is the browser name, and there is no app version.                                                          |
-| permissions | Camera, microphone, location and notifications use the browser's own prompts. There is no settings page to open.                                          |
-| vault       | Does not build. A page has no keychain and no fingerprint prompt of its own.                                                                              |
-| contacts    | Does not build. A page cannot read the contact list.                                                                                                     |
-| bluetooth   | Does not build. A page cannot scan for Bluetooth devices.                                                                                                |
+| App         | In a browser                                                                                                     |
+| ----------- | ---------------------------------------------------------------------------------------------------------------- |
+| gallery     | Takes photos with the webcam or picks a file, then saves, shows and deletes them.                                |
+| files       | Works as on a phone, on files kept in the browser.                                                               |
+| device_info | Shows what the browser tells a page. The model is the browser name, and there is no app version.                 |
+| permissions | Camera, microphone, location and notifications use the browser's own prompts. There is no settings page to open. |
+| vault       | Does not build. A page has no keychain and no fingerprint prompt of its own.                                     |
+| contacts    | Does not build. A page cannot read the contact list.                                                             |
+| bluetooth   | Does not build. A page cannot scan for Bluetooth devices.                                                        |
 
 The last three stop with error E350, which names the call. To share a program
 that uses one of those calls, put the call inside `if not defined(SALAM_JS):`.
 
 Things that differ in a browser:
 
-- Files live in the browser's local storage for that site, about 5 MB in all.
+- Files live in the browser's `localStorage` for that site, about 5 MB in all.
   When it is full, writing fails the same way a full disk does. Photos are scaled
   down to at most 1280 pixels before they are saved.
 - Every Salam page on the same site shares that storage.

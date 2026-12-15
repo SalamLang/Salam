@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { api, ApiError } from "./api";
+import { autoDir } from "./dir";
 import { fmtNum } from "./format";
 import { t } from "./i18n";
 
@@ -31,7 +32,7 @@ export function MasterField({ value, max, onChange, placeholder, rows = 5, id }:
       <textarea
         id={id}
         className="project-textarea master-textarea"
-        dir="auto"
+        dir={autoDir(value, placeholder)}
         rows={rows}
         value={value}
         placeholder={placeholder}

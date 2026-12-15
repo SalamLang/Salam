@@ -50,6 +50,20 @@ async function account(label) {
   return r.json.token;
 }
 
+async function accountFull(label) {
+  const email = `projects-${label}-${stamp}@test.ir`;
+  const r = await api("POST", "/auth/register", undefined, {
+    name: `Projects ${label}`,
+    email,
+    password: "password-123",
+  });
+  if (r.res.status !== 201)
+    throw new Error(
+      `could not make ${label}: ${r.res.status} ${JSON.stringify(r.json)}`,
+    );
+  return { token: r.json.token, email, id: r.json.user?.id };
+}
+
 const owner = await account("owner");
 const stranger = await account("stranger");
 
@@ -289,6 +303,149 @@ const otherGet = await api("GET", "/me/master", stranger);
 check("another account does not see it", otherGet.json?.master_prompt === "", otherGet.json);
 const noAuth = await api("GET", "/me/master");
 check("master prompt needs a login", noAuth.res.status === 401, noAuth.res.status);
+
+// ---- sharing a project with another Salam user (auto-accepted) ----
+const member = await accountFull("member");
+const beforeShare = await api("GET", "/projects", member.token);
+check(
+  "a non-member does not see the project",
+  !(beforeShare.json?.projects ?? []).some((p) => p.id === project.id),
+  beforeShare.json,
+);
+const beforeChat = await api("GET", `/chats/${chatId}`, member.token);
+check("a non-member cannot open its chat", beforeChat.res.status === 404, beforeChat);
+
+const badShare = await api("POST", `/projects/${project.id}/members`, owner, {
+  email: `nobody-${stamp}@test.ir`,
+});
+check("sharing with an unknown email is refused", badShare.res.status === 404, badShare);
+
+const shared = await api("POST", `/projects/${project.id}/members`, owner, {
+  email: member.email,
+});
+check(
+  "sharing by email works at once, with no accept step",
+  shared.res.status === 200 && shared.json?.member?.email === member.email,
+  shared,
+);
+const members = await api("GET", `/projects/${project.id}/members`, owner);
+check(
+  "the owner lists the member",
+  (members.json?.members ?? []).some((m) => m.email === member.email) &&
+    members.json?.role === "owner",
+  members.json,
+);
+const memberId = (members.json?.members ?? []).find((m) => m.email === member.email)?.id;
+const memberView = await api("GET", `/projects/${project.id}/members`, member.token);
+check("the member sees their own role", memberView.json?.role === "member", memberView.json);
+
+const memberProjects = await api("GET", "/projects", member.token);
+const listedShared = (memberProjects.json?.projects ?? []).find((p) => p.id === project.id);
+check(
+  "the shared project is listed for the member as member",
+  listedShared?.role === "member",
+  listedShared,
+);
+const ownerProjects = await api("GET", "/projects", owner);
+check(
+  "the owner still sees the project as owner",
+  (ownerProjects.json?.projects ?? []).find((p) => p.id === project.id)?.role === "owner",
+  ownerProjects.json,
+);
+
+const memberChats = await api("GET", `/chats?project=${project.id}`, member.token);
+const ownerChatForMember = (memberChats.json?.chats ?? []).find((c) => c.id === chatId);
+check(
+  "the member sees the project's chats",
+  ownerChatForMember?.project_id === project.id && ownerChatForMember?.mine === false,
+  memberChats.json,
+);
+const memberMain = await api("GET", "/chats", member.token);
+check(
+  "shared chats also appear in the member's chat list",
+  (memberMain.json?.chats ?? []).some((c) => c.id === chatId),
+  memberMain.json,
+);
+const memberOpened = await api("GET", `/chats/${chatId}`, member.token);
+check(
+  "the member can open a shared chat",
+  memberOpened.res.status === 200 && memberOpened.json?.chat?.mine === false,
+  memberOpened,
+);
+
+const memberNewChat = await api("POST", "/chats", member.token, {
+  project_id: project.id,
+});
+check(
+  "the member can start a chat in the shared project",
+  memberNewChat.res.status === 201 &&
+    memberNewChat.json?.chat?.project_id === project.id &&
+    memberNewChat.json?.chat?.mine === true,
+  memberNewChat,
+);
+const memberChatId = memberNewChat.json?.chat?.id;
+
+const memberEdit = await api("PATCH", `/projects/${project.id}`, member.token, {
+  name: "Member rename",
+});
+check("a member cannot edit the project", memberEdit.res.status === 404, memberEdit);
+const memberDeleteProject = await api(
+  "DELETE",
+  `/projects/${project.id}`,
+  member.token,
+);
+check("a member cannot delete the project", memberDeleteProject.res.status === 404, memberDeleteProject);
+const memberMove = await api("PATCH", `/chats/${chatId}/project`, member.token, {
+  project_id: "",
+});
+check("a member cannot move the owner's chat out", memberMove.res.status === 404, memberMove);
+const memberDeleteChat = await api("DELETE", `/chats/${chatId}`, member.token);
+check("a member cannot delete the owner's chat", memberDeleteChat.res.status === 404, memberDeleteChat);
+const ownerStillHasChat = await api("GET", `/chats/${chatId}`, owner);
+check("the owner's chat survives member attempts", ownerStillHasChat.res.status === 200, ownerStillHasChat);
+
+const badBirthShare = await api("POST", "/projects", owner, {
+  name: "Shared at birth?",
+  share_with: `nobody-${stamp}@test.ir`,
+});
+check("creating shared with an unknown email is refused", badBirthShare.res.status === 404, badBirthShare);
+const birth = await api("POST", "/projects", owner, {
+  name: "Shared at birth",
+  share_with: member.email,
+});
+check(
+  "a project can be created already shared",
+  birth.res.status === 201 && birth.json?.project?.role === "owner",
+  birth,
+);
+const birthId = birth.json?.project?.id;
+const birthForMember = await api("GET", "/projects", member.token);
+check(
+  "the member sees the at-birth shared project",
+  (birthForMember.json?.projects ?? []).some((p) => p.id === birthId && p.role === "member"),
+  birthForMember.json,
+);
+const left = await api("DELETE", `/projects/${birthId}/members/${memberId}`, member.token);
+check("a member can leave a shared project", left.res.status === 200, left);
+const afterLeft = await api("GET", "/projects", member.token);
+check(
+  "a left project is gone for the member",
+  !(afterLeft.json?.projects ?? []).some((p) => p.id === birthId),
+  afterLeft.json,
+);
+const birthCleanup = await api("DELETE", `/projects/${birthId}`, owner);
+check("the owner can still delete that project", birthCleanup.res.status === 200, birthCleanup);
+
+const unshared = await api("DELETE", `/projects/${project.id}/members/${memberId}`, owner);
+check("the owner can remove a member", unshared.res.status === 200, unshared);
+const memberAfterRemove = await api("GET", `/chats/${chatId}`, member.token);
+check("a removed member loses the shared chat", memberAfterRemove.res.status === 404, memberAfterRemove);
+const memberOwnAfter = await api("GET", `/chats/${memberChatId}`, member.token);
+check(
+  "the removed member keeps their own chat, back in others",
+  memberOwnAfter.res.status === 200 && !memberOwnAfter.json?.chat?.project_id,
+  memberOwnAfter,
+);
 
 const removed = await api("DELETE", `/projects/${project.id}`, owner);
 check("a project can be deleted", removed.res.status === 200, removed);

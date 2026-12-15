@@ -1,6 +1,7 @@
 import type { FormEvent } from "react";
 import { useEffect, useRef, useState } from "react";
-import type { Chat, Project, ProjectInput } from "./api";
+import type { Chat, Project, ProjectInput, ProjectMember } from "./api";
+import { api, ApiError } from "./api";
 import { Checkbox } from "./Checkbox";
 import { confirmDialog } from "./Confirm";
 import { fmtDate, fmtNum } from "./format";
@@ -98,6 +99,13 @@ export function ProjectDialog({ project, busy, running, general, onSave, onClose
   const [path, setPath] = useState(project?.path ?? "");
   const [anyLang, setAnyLang] = useState(project?.any_lang === true);
   const [pathError, setPathError] = useState("");
+  const [shareEmail, setShareEmail] = useState("");
+  const [members, setMembers] = useState<ProjectMember[]>([]);
+  const [memberEmail, setMemberEmail] = useState("");
+  const [memberMsg, setMemberMsg] = useState("");
+  const [memberErr, setMemberErr] = useState(false);
+  const [memberBusy, setMemberBusy] = useState(false);
+  const mine = !project || project.role !== "member";
   const nameRef = useRef<HTMLInputElement>(null);
   // Keep the latest onClose without re-running the mount effect below: the
   // parent re-renders on polling and passes a fresh inline callback, which
@@ -121,12 +129,75 @@ export function ProjectDialog({ project, busy, running, general, onSave, onClose
       if (previous && document.contains(previous)) previous.focus();
     };
   }, []);
+  useEffect(() => {
+    if (!project) return;
+    let live = true;
+    api
+      .projectMembers(project.id)
+      .then((r) => {
+        if (live) setMembers(r.members ?? []);
+      })
+      .catch(() => {});
+    return () => {
+      live = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [project?.id]);
+  const addMember = async () => {
+    const email = memberEmail.trim();
+    if (!email || !project || memberBusy) return;
+    setMemberBusy(true);
+    setMemberMsg("");
+    setMemberErr(false);
+    try {
+      const r = await api.addProjectMember(project.id, email);
+      setMembers((ms) =>
+        ms.some((m) => m.id === r.member.id) ? ms : [...ms, r.member],
+      );
+      setMemberEmail("");
+      setMemberMsg(
+        t(
+          "عضویت فعال شد؛ کاربر بدون تأیید دعوت، پروژه را می‌بیند.",
+          "Membership is active; the user sees the project with no invite to accept.",
+        ),
+      );
+    } catch (e) {
+      setMemberErr(true);
+      setMemberMsg(
+        e instanceof ApiError
+          ? e.message
+          : t("افزودن عضو ناموفق بود.", "Could not add the member."),
+      );
+    } finally {
+      setMemberBusy(false);
+    }
+  };
+  const removeMember = async (m: ProjectMember) => {
+    if (!project || memberBusy) return;
+    setMemberBusy(true);
+    setMemberMsg("");
+    setMemberErr(false);
+    try {
+      await api.removeProjectMember(project.id, m.id);
+      setMembers((ms) => ms.filter((x) => x.id !== m.id));
+    } catch (e) {
+      setMemberErr(true);
+      setMemberMsg(
+        e instanceof ApiError
+          ? e.message
+          : t("حذف عضو ناموفق بود.", "Could not remove the member."),
+      );
+    } finally {
+      setMemberBusy(false);
+    }
+  };
   const needsPath = isDesktop && path === "";
   const submit = (e: FormEvent) => {
     e.preventDefault();
     const trimmed = name.trim();
     if (!trimmed || busy || needsPath) return;
     const input: ProjectInput = { name: trimmed, description: description.trim(), master_prompt: master.trim(), color, emoji };
+    if (!project && shareEmail.trim()) input.share_with = shareEmail.trim();
     if (path !== (project?.path ?? "")) input.path = path;
     if (general) input.any_lang = anyLang;
     onSave(input);
@@ -217,7 +288,7 @@ export function ProjectDialog({ project, busy, running, general, onSave, onClose
         </label>
         <div className="field project-path-field">
           <span>{t("پوشه‌ی پروژه", "Project folder")}</span>
-          <div className="project-path-row">
+          <div className="project-path-row" dir="ltr">
             <span className={`project-path${path ? "" : " empty"}`} title={path}>
               <IconFolder width={15} height={15} />
               {path ? <bdi dir="ltr">{path}</bdi> : t("هنوز انتخاب نشده", "Not chosen yet")}
@@ -251,6 +322,91 @@ export function ProjectDialog({ project, busy, running, general, onSave, onClose
           )}
           {pathError && <small className="error">{pathError}</small>}
         </div>
+        {project ? (
+          <div className="field project-share-field">
+            <span>{t("اشتراک با کاربران سلام", "Share with Salam users")}</span>
+            {members.length > 0 ? (
+              <ul className="project-members">
+                {members.map((m) => (
+                  <li key={m.id}>
+                    <span className="project-member-who">
+                      <bdi>{m.name}</bdi>
+                      <bdi dir="ltr" className="project-member-email">{m.email}</bdi>
+                    </span>
+                    {mine && (
+                      <button
+                        type="button"
+                        className="icon-button tiny danger"
+                        disabled={memberBusy}
+                        onClick={() => removeMember(m)}
+                        aria-label={t("حذف عضو", "Remove member")}
+                        title={t("حذف عضو", "Remove member")}
+                      >
+                        <IconClose width={14} height={14} />
+                      </button>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <small className="muted">
+                {t("هنوز با کاربر دیگری شریک نشده است.", "Not shared with anyone yet.")}
+              </small>
+            )}
+            {mine && (
+              <div className="project-share-row">
+                <input
+                  dir="ltr"
+                  className="project-share-email"
+                  value={memberEmail}
+                  onChange={(e) => setMemberEmail(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      void addMember();
+                    }
+                  }}
+                  placeholder="name@example.com"
+                  aria-label={t("ایمیل کاربر سلام", "Salam user email")}
+                />
+                <button
+                  type="button"
+                  className="button ghost"
+                  onClick={() => void addMember()}
+                  disabled={memberBusy || !memberEmail.trim()}
+                >
+                  {t("افزودن", "Add")}
+                </button>
+              </div>
+            )}
+            {memberMsg && (
+              <small className={memberErr ? "error" : "muted"}>{memberMsg}</small>
+            )}
+            <small className="muted">
+              {t(
+                "دسترسی فوری و بدون تأیید دعوت است. گفت‌وگوها و حافظه‌ی این پروژه میان اعضا مشترک است؛ اما اعتبار هر پیام از حساب کسی کم می‌شود که آن را فرستاده است.",
+                "Access is instant, with no invite to accept. The project's chats and memory are shared by members, but each message charges the account of whoever sent it.",
+              )}
+            </small>
+          </div>
+        ) : (
+          <label className="field">
+            <span>{t("اشتراک با کاربران سلام", "Share with Salam users")}</span>
+            <input
+              dir="ltr"
+              className="project-share-email"
+              value={shareEmail}
+              onChange={(e) => setShareEmail(e.target.value)}
+              placeholder="name@example.com"
+            />
+            <small className="muted">
+              {t(
+                "ایمیل حساب سلام کاربر را بنویسید؛ برای چند نفر با ویرگول جدا کنید. دسترسی فوری و بدون تأیید دعوت است. گفت‌وگوها و حافظه‌ی پروژه مشترک می‌شود، اما اعتبار هر پیام از حساب فرستنده کم می‌شود.",
+                "Write the email of a Salam account; separate several people with commas. Access is instant, with no invite to accept. The project's chats and memory are shared, but each message charges the sender's account.",
+              )}
+            </small>
+          </label>
+        )}
         {general && (
           <Checkbox
             checked={anyLang}
@@ -396,9 +552,14 @@ export function ProjectsHome({
               </span>
               <span className="project-card-main">
                 <strong dir="auto">{p.name}</strong>
-                <span className="project-desc">
+                <span className="project-desc" dir="auto">
                   {p.description || t("بدون توضیح", "No description")}
                 </span>
+                {p.role === "member" && (
+                  <span className="project-chat-badge">
+                    {t("اشتراکی", "Shared with you")}
+                  </span>
+                )}
                 <span className="project-meta">
                   <span>
                     {t(`${fmtNum(p.chats)} گفت‌وگو`, `${fmtNum(p.chats)} chats`)}
@@ -417,24 +578,26 @@ export function ProjectsHome({
                 </span>
               )}
             </button>
-            <div className="project-card-actions">
-              <button
-                type="button"
-                className="icon-button tiny"
-                onClick={() => onEditProject(p)}
-                aria-label={t("ویرایش پروژه", "Edit project")}
-              >
-                <IconEdit width={15} height={15} />
-              </button>
-              <button
-                type="button"
-                className="icon-button tiny danger"
-                onClick={() => onDeleteProject(p)}
-                aria-label={t("حذف پروژه", "Delete project")}
-              >
-                <IconTrash width={15} height={15} />
-              </button>
-            </div>
+            {p.role !== "member" && (
+              <div className="project-card-actions">
+                <button
+                  type="button"
+                  className="icon-button tiny"
+                  onClick={() => onEditProject(p)}
+                  aria-label={t("ویرایش پروژه", "Edit project")}
+                >
+                  <IconEdit width={15} height={15} />
+                </button>
+                <button
+                  type="button"
+                  className="icon-button tiny danger"
+                  onClick={() => onDeleteProject(p)}
+                  aria-label={t("حذف پروژه", "Delete project")}
+                >
+                  <IconTrash width={15} height={15} />
+                </button>
+              </div>
+            )}
           </article>
         ))}
         <button
@@ -529,6 +692,7 @@ type PageProps = {
   onNewChat: () => void;
   onEdit?: () => void;
   onDelete?: () => void;
+  onLeave?: () => void;
   onRenameChat?: (id: string, title: string) => void;
   onDeleteChat?: (id: string) => void;
 };
@@ -540,6 +704,7 @@ export function ProjectPage({
   onNewChat,
   onEdit,
   onDelete,
+  onLeave,
   onRenameChat,
   onDeleteChat,
 }: PageProps) {
@@ -574,7 +739,7 @@ export function ProjectPage({
           <h2 dir="auto">
             {project ? project.name : t("سایر گفت‌وگوها", "Others")}
           </h2>
-          <p className="muted">
+          <p className="muted" dir="auto">
             {project
               ? project.description ||
                 t(
@@ -606,7 +771,12 @@ export function ProjectPage({
             <IconPlus width={18} height={18} />
             {t("گفت‌وگوی تازه", "New chat")}
           </button>
-          {project && onEdit && (
+          {project?.role === "member" && onLeave && (
+            <button type="button" className="button ghost" onClick={onLeave}>
+              {t("ترک پروژه", "Leave project")}
+            </button>
+          )}
+          {project && project.role !== "member" && onEdit && (
             <button
               type="button"
               className="icon-button"
@@ -617,7 +787,7 @@ export function ProjectPage({
               <IconEdit />
             </button>
           )}
-          {project && onDelete && (
+          {project && project.role !== "member" && onDelete && (
             <button
               type="button"
               className="icon-button danger"
@@ -701,7 +871,7 @@ export function ProjectPage({
                       <IconEdit width={15} height={15} />
                     </button>
                   )}
-                  {onDeleteChat && (
+                  {onDeleteChat && c.mine !== false && (
                     <button
                       type="button"
                       className="icon-button tiny danger"

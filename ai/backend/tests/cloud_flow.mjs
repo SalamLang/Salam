@@ -427,6 +427,16 @@ async function main() {
   await checkTier("pro", "4g", true);
   await checkTier("unlimited", "5g", true);
 
+  // An admin-created plan has its own id, so it hits no fixed tier above: an
+  // uncapped one must get the full 5g and a capped two-session one 3g, never
+  // the free 1g fallback.
+  const farewell = await api("POST", "/admin/plans", adminToken, { id: "farewell3", name: "خداحافظ ۳", price: 1000, days: 30, parallel: 3, enabled: true });
+  check("create the uncapped custom farewell3 plan for the tier test", farewell.res.status === 201, farewell.json);
+  await checkTier("farewell3", "5g", true);
+  const teamcap = await api("POST", "/admin/plans", adminToken, { id: "teamcap", name: "تیمی", price: 1000, days: 30, parallel: 2, chat_daily: 100, enabled: true });
+  check("create the capped custom teamcap plan for the tier test", teamcap.res.status === 201, teamcap.json);
+  await checkTier("teamcap", "3g", true);
+
   const deleted = await api("DELETE", `/chats/${chat}`, token);
   check("deleting a chat works", deleted.res.status === 200);
 

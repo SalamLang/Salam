@@ -50,6 +50,9 @@ fi
 
 docker rm -f "$manager" >/dev/null 2>&1 || true
 docker run -d --name "$manager" --restart unless-stopped --network "$network" \
+    --hostname salam-sandbox-manager \
+    --cap-drop ALL --security-opt no-new-privileges:true \
+    --log-opt max-size=10m --log-opt max-file=3 \
     --group-add "$(stat -c '%g' /var/run/docker.sock)" \
     -v /var/run/docker.sock:/var/run/docker.sock \
     -e SANDBOX_SECRET="$secret" -e SANDBOX_NETWORK=salam-sandbox -e SANDBOX_MAX="${SANDBOX_MAX:-12}" \

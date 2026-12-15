@@ -290,7 +290,8 @@ end
 func chat_memory(uid: str, chat: str, found &: bool): str:
     aistore.Lock()
     mut rows := aistore.Stmt(
-        "SELECT title, summary FROM chats WHERE id = ?1 AND user_id = ?2", two(chat, uid)
+        "SELECT title, summary FROM chats WHERE id = ?1 AND (user_id = ?2 OR EXISTS (SELECT 1 FROM project_members pm WHERE pm.project_id = chats.project_id AND pm.user_id = ?2))",
+        two(chat, uid)
     )
     mut title := ""
     mut summary := ""
@@ -326,7 +327,7 @@ func due(): Vector<str>:
     mut out := Vector {} as Vector<str>
     aistore.Lock()
     mut rows := aistore.Stmt(
-        "SELECT c.id FROM chats c JOIN users u ON u.id = c.user_id WHERE u.memory_on = 1 AND c.updated > ?1 AND c.updated < ?2 AND c.memory_failed < ?3 AND NOT EXISTS (SELECT 1 FROM messages p WHERE p.chat_id = c.id AND p.status = 'pending') AND EXISTS (SELECT 1 FROM messages m WHERE m.chat_id = c.id AND m.role = 'assistant' AND m.status = 'done' AND m.id > c.memory_mid) ORDER BY c.updated DESC LIMIT 3",
+        "SELECT c.id FROM chats c JOIN users u ON u.id = c.user_id WHERE (u.memory_on = 1 OR EXISTS (SELECT 1 FROM project_members pm JOIN users mu ON mu.id = pm.user_id WHERE pm.project_id = c.project_id AND mu.memory_on = 1)) AND c.updated > ?1 AND c.updated < ?2 AND c.memory_failed < ?3 AND NOT EXISTS (SELECT 1 FROM messages p WHERE p.chat_id = c.id AND p.status = 'pending') AND EXISTS (SELECT 1 FROM messages m WHERE m.chat_id = c.id AND m.role = 'assistant' AND m.status = 'done' AND m.id > c.memory_mid) ORDER BY c.updated DESC LIMIT 3",
         a
     )
     until aistore.Next(rows):
@@ -403,7 +404,14 @@ func apply(chat: str, uid: str, said: str, last: str): bool:
     list := field(root, "memories")
     mut saved := 0
     aistore.Lock()
-    if aistore.OneText("SELECT memory_on FROM users WHERE id = ?1", one(uid)) == "0":
+    mut memory_ok := aistore.OneText("SELECT memory_on FROM users WHERE id = ?1", one(uid)) != "0"
+    if not memory_ok:
+        memory_ok = aistore.OneText(
+            "SELECT COUNT(*) FROM chats c JOIN project_members pm ON pm.project_id = c.project_id JOIN users u ON u.id = pm.user_id WHERE c.id = ?1 AND c.project_id <> '' AND u.memory_on = 1",
+            one(chat)
+        ) != "0"
+    end
+    if not memory_ok:
         aistore.Unlock()
         value.ValueFree(root)
         ret true
@@ -726,6 +734,8 @@ pub func Recall(uid: str, exclude: str): str:
     aistore.Lock()
     active := aistore.OneText("SELECT memory_on FROM users WHERE id = ?1", one(uid)) != "0"
     mut chats := Vector {} as Vector<str>
+    mut pchats := Vector {} as Vector<str>
+    project := aistore.OneText("SELECT project_id FROM chats WHERE id = ?1", one(exclude))
     if active:
         mut rows := aistore.Stmt(
             "SELECT title, summary, updated FROM chats WHERE user_id = ?1 AND id <> ?2 AND summary <> '' ORDER BY updated DESC LIMIT " +
@@ -741,12 +751,35 @@ pub func Recall(uid: str, exclude: str): str:
         end
         aistore.Finish(rows)
     end
+    if project.Len() > 0:
+        mut prows := aistore.Stmt(
+            "SELECT title, summary, updated FROM chats WHERE project_id = ?1 AND id <> ?2 AND summary <> '' ORDER BY updated DESC LIMIT " +
+                RECALL_CHATS,
+            two(project, exclude)
+        )
+        until aistore.Next(prows):
+            pchats.Push(
+                "- " + day(aistore.Text(prows, 2)) + " " + one_line(
+                    aistore.Text(prows, 0), 200
+                ) + ": " + aistore.Text(prows, 1)
+            )
+        end
+        aistore.Finish(prows)
+    end
     aistore.Unlock()
     if not active:
         ret ""
     end
     items := items_of("m.user_id = ?1 AND m.chat_id <> ?2", two(uid, exclude), 60)
-    if chats.Len() == 0 and items.Len() == 0:
+    mut pitems := Vector {} as Vector<Item>
+    defer pitems.Free()
+    if project.Len() > 0:
+        pitems = items_of(
+            "m.chat_id IN (SELECT id FROM chats WHERE project_id = ?1) AND m.chat_id <> ?2",
+            two(project, exclude), 60
+        )
+    end
+    if chats.Len() == 0 and items.Len() == 0 and pchats.Len() == 0 and pitems.Len() == 0:
         ret ""
     end
     mut b := str.NewBuilder()
@@ -759,6 +792,25 @@ pub func Recall(uid: str, exclude: str): str:
     end
     mut used := 0
     each it in items:
+        mut piece := "\n### " + it.title + "\n" + it.description + "\n\n" + str.TrimSuffix(
+            it.body, "\n"
+        ) + "\n"
+        if used + piece.Len() > RECALL_FULL:
+            piece = "- " + it.title + (it.description.Len() > 0 ? ": " + it.description : "") + "\n"
+        end
+        if used + piece.Len() > RECALL_MAX:
+            break
+        end
+        str.BufAppend(b, piece)
+        used += piece.Len()
+    end
+    if pchats.Len() > 0:
+        str.BufAppend(b, "\nShared project conversations:\n" + str.Join(pchats, "\n") + "\n")
+    end
+    if pitems.Len() > 0:
+        str.BufAppend(b, "\nShared project memories:\n")
+    end
+    each it in pitems:
         mut piece := "\n### " + it.title + "\n" + it.description + "\n\n" + str.TrimSuffix(
             it.body, "\n"
         ) + "\n"

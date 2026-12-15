@@ -401,6 +401,9 @@ func main:
     router.Patch(r, "/projects/:id", update_project)
     router.Patch(r, "/projects/:id/defaults", project_defaults)
     router.Delete(r, "/projects/:id", delete_project)
+    router.Get(r, "/projects/:id/members", list_project_members)
+    router.Post(r, "/projects/:id/members", add_project_member)
+    router.Delete(r, "/projects/:id/members/:uid", remove_project_member)
     router.Get(r, "/chats/:id", get_chat)
     router.Get(r, "/capabilities", capabilities)
     router.Get(r, "/chats/:id/files/:fid", get_file)
@@ -441,6 +444,7 @@ func main:
     each path in [
         "/auth/register", "/auth/login", "/auth/logout", "/me", "/me/master", "/chats",
         "/chats/:id", "/chats/:id/project", "/projects", "/projects/:id", "/projects/:id/defaults",
+        "/projects/:id/members", "/projects/:id/members/:uid",
         "/chats/:id/messages", "/chats/:id/messages/:mid", "/chats/:id/stop", "/chats/:id/queue",
         "/chats/:id/queue/:qid", "/chats/:id/queue/:qid/now", "/chats/:id/shares",
         "/chats/:id/shares/:kind", "/chats/:id/shares/:kind/regenerate", "/shares/:token",
@@ -822,6 +826,13 @@ func with_extra(obj: str, extra: str): str:
     ret obj.Substr(0, obj.Len() - 1) + `, "extra_path": ` + json.Str(extra) + "}"
 end
 
+func with_mine(obj: str, mine: bool): str:
+    if not str.EndsWith(obj, "}"):
+        ret obj
+    end
+    ret obj.Substr(0, obj.Len() - 1) + `, "mine": ` + (mine ? "true" : "false") + "}"
+end
+
 func project_running(id: str): bool:
     n := aistore.OneText(
         "SELECT (SELECT COUNT(*) FROM messages m JOIN chats c ON c.id = m.chat_id WHERE c.project_id = ?1 AND m.role = 'assistant' AND m.status = 'pending') + (SELECT COUNT(*) FROM chat_queue q JOIN chats c ON c.id = q.chat_id WHERE c.project_id = ?1) + (SELECT COUNT(*) FROM bridge_calls b JOIN chats c ON c.id = b.chat_id WHERE c.project_id = ?1 AND b.state IN ('pending', 'running') AND b.created > ?2)",
@@ -837,6 +848,30 @@ func project_owned(uid: i64, id: str): bool:
     aistore.Lock()
     n := aistore.OneText(
         "SELECT COUNT(*) FROM projects WHERE id = ?1 AND user_id = ?2", two(id, i64s(uid))
+    )
+    aistore.Unlock()
+    ret n.Len() > 0 and n != "0"
+end
+
+func project_access(uid: i64, id: str): bool:
+    if id.Len() == 0:
+        ret false
+    end
+    mut a := two(id, i64s(uid))
+    a.Push(i64s(uid))
+    aistore.Lock()
+    n := aistore.OneText(
+        "SELECT COUNT(*) FROM projects WHERE id = ?1 AND (user_id = ?2 OR EXISTS (SELECT 1 FROM project_members pm WHERE pm.project_id = projects.id AND pm.user_id = ?3))",
+        a
+    )
+    aistore.Unlock()
+    ret n.Len() > 0 and n != "0"
+end
+
+func chat_mine(uid: i64, id: str): bool:
+    aistore.Lock()
+    n := aistore.OneText(
+        "SELECT COUNT(*) FROM chats WHERE id = ?1 AND user_id = ?2", two(id, i64s(uid))
     )
     aistore.Unlock()
     ret n.Len() > 0 and n != "0"
@@ -893,7 +928,8 @@ func project_json(
     path: str,
     master: str,
     mode: str,
-    any_lang: str
+    any_lang: str,
+    role: str
 ): str:
     mut m := Vector {} as Vector<str>
     m.Push(json.Member("id", id))
@@ -911,6 +947,7 @@ func project_json(
     m.Push(json.Member("master_prompt", master))
     m.Push(json.Member("agent_mode", mode))
     m.Push(json.MemberBool("any_lang", any_lang == "1"))
+    m.Push(json.Member("role", role))
     ret json.Object(m)
 end
 
@@ -942,16 +979,16 @@ func with_files(obj: str, files: str): str:
 end
 
 func own_chat(uid: i64, id: str): str:
-    user := i64s(uid)
     mut args := Vector {} as Vector<str>
     args.Push(id)
-    args.Push(user)
+    args.Push(i64s(uid))
+    args.Push(i64s(uid))
     aistore.Lock()
     sid := aistore.OneText(
-        "SELECT CONCAT(engine_sid, '|') FROM chats WHERE id = ?1 AND user_id = ?2", args
+        "SELECT CONCAT(engine_sid, '|') FROM chats WHERE id = ?1 AND (user_id = ?2 OR EXISTS (SELECT 1 FROM project_members pm WHERE pm.project_id = chats.project_id AND pm.user_id = ?3))",
+        args
     )
     aistore.Unlock()
-    aistore.Free(user)
     ret sid
 end
 
@@ -979,20 +1016,28 @@ func list_chats(ctx: i64):
     end
     mut items := Vector {} as Vector<str>
     filter := str.Trim(http.Query(ctx, "project"))
-    mut where := "user_id = ?1"
+    mut where := "(user_id = ?1 OR EXISTS (SELECT 1 FROM project_members pm WHERE pm.project_id = chats.project_id AND pm.user_id = ?1 AND chats.project_id <> ''))"
     mut args := Vector {} as Vector<str>
-    args.Push(i64s(uid))
     if filter == "none" or filter == "others":
         where = "user_id = ?1 AND project_id = ''"
+        args.Push(i64s(uid))
     else filter.Len() > 0:
-        where = "user_id = ?1 AND project_id = ?2"
-        args.Push(filter)
+        if project_access(uid, filter):
+            where = "project_id = ?1"
+            args.Push(filter)
+        else:
+            where = "user_id = ?1 AND project_id = ?2"
+            args.Push(i64s(uid))
+            args.Push(filter)
+        end
+    else:
+        args.Push(i64s(uid))
     end
     aistore.Lock()
     sql := "SELECT id, title, updated, device_id, workspace, cloud, " +
         "COALESCE((SELECT GROUP_CONCAT(kind) FROM shares s WHERE s.chat_id = chats.id), ''), " +
         "COALESCE((SELECT COUNT(*) FROM messages m WHERE m.chat_id = chats.id AND m.role = 'assistant' AND m.status = 'pending'), 0), " +
-        "COALESCE((SELECT SUBSTRING_INDEX(SUBSTRING_INDEX(activity, '\"kind\":\"', -1), '\"', 1) FROM messages m WHERE m.chat_id = chats.id AND m.role = 'assistant' AND m.status = 'pending' ORDER BY id DESC LIMIT 1), ''), " + "COALESCE((SELECT COUNT(*) FROM chat_queue q WHERE q.chat_id = chats.id), 0), " + "COALESCE((SELECT COUNT(*) FROM bridge_calls b WHERE b.chat_id = chats.id AND b.state = 'pending'), 0), " + "COALESCE((SELECT status FROM messages m WHERE m.chat_id = chats.id AND m.role = 'assistant' ORDER BY id DESC LIMIT 1), ''), " + "project_id, extra_path, any_lang " + "FROM chats WHERE " + where + " ORDER BY updated DESC LIMIT 200"
+        "COALESCE((SELECT SUBSTRING_INDEX(SUBSTRING_INDEX(activity, '\"kind\":\"', -1), '\"', 1) FROM messages m WHERE m.chat_id = chats.id AND m.role = 'assistant' AND m.status = 'pending' ORDER BY id DESC LIMIT 1), ''), " + "COALESCE((SELECT COUNT(*) FROM chat_queue q WHERE q.chat_id = chats.id), 0), " + "COALESCE((SELECT COUNT(*) FROM bridge_calls b WHERE b.chat_id = chats.id AND b.state = 'pending'), 0), " + "COALESCE((SELECT status FROM messages m WHERE m.chat_id = chats.id AND m.role = 'assistant' ORDER BY id DESC LIMIT 1), ''), " + "project_id, extra_path, any_lang, user_id " + "FROM chats WHERE " + where + " ORDER BY updated DESC LIMIT 200"
     mut rows := aistore.Stmt(sql, args)
     until aistore.Next(rows):
         id := aistore.Text(rows, 0)
@@ -1010,11 +1055,13 @@ func list_chats(ctx: i64):
         project := aistore.Text(rows, 12)
         extra := aistore.Text(rows, 13)
         any_lang := aistore.Text(rows, 14)
+        owner_id := aistore.Text(rows, 15)
         mut item := chat_json(id, title, updated, device, workspace, cloud)
         item = aistore.Swap(item, with_shared(item, kinds))
         item = aistore.Swap(item, with_project(item, project))
         item = aistore.Swap(item, with_extra(item, extra))
         item = aistore.Swap(item, with_lang(item, any_lang))
+        item = aistore.Swap(item, with_mine(item, owner_id == i64s(uid)))
         item = aistore.Swap(item, with_chat_state(item, pending, phase, queued, waiting, device, last))
         items.Push(item)
         aistore.Free(id)
@@ -1032,6 +1079,7 @@ func list_chats(ctx: i64):
         aistore.Free(project)
         aistore.Free(extra)
         aistore.Free(any_lang)
+        aistore.Free(owner_id)
     end
     aistore.Finish(rows)
     aistore.Unlock()
@@ -1052,7 +1100,7 @@ func create_chat(ctx: i64):
     mut device := json.Get(body, "device_id")
     mut workspace := str.Trim(json.Get(body, "workspace"))
     project := str.Trim(json.Get(body, "project_id"))
-    if project.Len() > 0 and not project_owned(uid, project):
+    if project.Len() > 0 and not project_access(uid, project):
         fail(ctx, 404, "project", "این پروژه پیدا نشد.")
         mem.Free(workspace as void*)
         mem.Free(project as void*)
@@ -1147,7 +1195,7 @@ func create_chat(ctx: i64):
     reply(
         ctx,
         201,
-        `{"chat": ` + with_lang(
+        `{"chat": ` + with_mine(with_lang(
             with_extra(
                 with_project(
                     chat_json(id, DEFAULT_TITLE, t, device, device == "0" ? "" : workspace, cloud),
@@ -1156,7 +1204,7 @@ func create_chat(ctx: i64):
                 extra
             ),
             any_lang
-        ) + "}"
+        ), true) + "}"
     )
     mem.Free(workspace as void*)
 end
@@ -1192,7 +1240,10 @@ func turn_seconds(id: str): i64:
     args.Push(id)
     aistore.Lock()
     device := aistore.OneText("SELECT device_id FROM chats WHERE id = ?1", args)
-    owner := aistore.OneText("SELECT user_id FROM chats WHERE id = ?1", args)
+    owner := aistore.OneText(
+        "SELECT COALESCE((SELECT m.sender_user_id FROM messages m WHERE m.chat_id = ?1 AND m.role = 'user' AND m.sender_user_id <> 0 ORDER BY m.id DESC LIMIT 1), user_id) FROM chats WHERE id = ?1",
+        args
+    )
     aistore.Unlock()
     mut plan := "free"
     if owner.Len() > 0:
@@ -1218,7 +1269,7 @@ end
 func output_cap_for(mid: str): int:
     aistore.Lock()
     owner := aistore.OneText(
-        "SELECT c.user_id FROM messages m JOIN chats c ON c.id = m.chat_id WHERE m.id = ?1",
+        "SELECT COALESCE(NULLIF(m.sender_user_id, 0), c.user_id) FROM messages m JOIN chats c ON c.id = m.chat_id WHERE m.id = ?1",
         one(mid)
     )
     aistore.Unlock()
@@ -1317,11 +1368,11 @@ func get_chat(ctx: i64):
     mut head := ""
     aistore.Lock()
     mut crow := aistore.Stmt(
-        "SELECT id, title, updated, device_id, workspace, cloud, COALESCE((SELECT GROUP_CONCAT(kind) FROM shares s WHERE s.chat_id = chats.id), ''), project_id, extra_path, any_lang FROM chats WHERE id = ?1",
+        "SELECT id, title, updated, device_id, workspace, cloud, COALESCE((SELECT GROUP_CONCAT(kind) FROM shares s WHERE s.chat_id = chats.id), ''), project_id, extra_path, any_lang, user_id FROM chats WHERE id = ?1",
         one(id)
     )
     if aistore.Next(crow):
-        head = with_lang(
+        head = with_mine(with_lang(
             with_extra(
                 with_project(
                     with_shared(
@@ -1340,7 +1391,7 @@ func get_chat(ctx: i64):
                 aistore.Text(crow, 8)
             ),
             aistore.Text(crow, 9)
-        )
+        ), aistore.Text(crow, 10) == i64s(uid))
     end
     aistore.Finish(crow)
     mut rows := aistore.Stmt(
@@ -1413,6 +1464,10 @@ func rename_chat(ctx: i64):
         ret
     end
     id := http.Param(ctx, "id")
+    if own_chat(uid, id).Len() == 0:
+        fail(ctx, 404, "not_found", "این گفت‌وگو پیدا نشد.")
+        ret
+    end
     body := http.Body(ctx)
     mut extra := ""
     mut set_extra := false
@@ -1455,8 +1510,8 @@ func rename_chat(ctx: i64):
         end
         aistore.Lock()
         _x := aistore.Run(
-            "UPDATE chats SET extra_path = ?1 WHERE id = ?2 AND user_id = ?3",
-            three(extra, id, i64s(uid))
+            "UPDATE chats SET extra_path = ?1 WHERE id = ?2",
+            two(extra, id)
         )
         aistore.Unlock()
     end
@@ -1468,8 +1523,8 @@ func rename_chat(ctx: i64):
         flag := (json.Get(body, "any_lang") == "true" and aiweb.GeneralMode(i64s(uid))) ? "1" : "0"
         aistore.Lock()
         _g := aistore.Run(
-            "UPDATE chats SET any_lang = ?1 WHERE id = ?2 AND user_id = ?3",
-            three(flag, id, i64s(uid))
+            "UPDATE chats SET any_lang = ?1 WHERE id = ?2",
+            two(flag, id)
         )
         aistore.Unlock()
         if json.Get(body, "title").Len() == 0:
@@ -1484,7 +1539,7 @@ func rename_chat(ctx: i64):
     title := short_title(json.Get(body, "title"))
     aistore.Lock()
     _u := aistore.Run(
-        "UPDATE chats SET title = ?1 WHERE id = ?2 AND user_id = ?3", three(title, id, i64s(uid))
+        "UPDATE chats SET title = ?1 WHERE id = ?2", two(title, id)
     )
     aistore.Unlock()
     reply(ctx, 200, `{"ok": true, "title": ` + json.Str(title) + "}")
@@ -1496,11 +1551,11 @@ func delete_chat(ctx: i64):
         ret
     end
     id := http.Param(ctx, "id")
-    owned := own_chat(uid, id)
-    if owned.Len() == 0:
+    if not chat_mine(uid, id):
         fail(ctx, 404, "not_found", "این گفت‌وگو پیدا نشد.")
         ret
     end
+    owned := own_chat(uid, id)
     aistore.Lock()
     cloud_token := aistore.OneText(
         "SELECT bridge_token FROM chats WHERE id = ?1 AND cloud = 1", one(id)
@@ -1599,8 +1654,8 @@ func list_projects(ctx: i64):
     mut items := Vector {} as Vector<str>
     aistore.Lock()
     sql := "SELECT p.id, p.name, p.description, p.color, p.emoji, p.pinned, p.created, p.updated, " +
-        "(SELECT COUNT(*) FROM chats c WHERE c.project_id = p.id), " + "(SELECT COUNT(*) FROM chats c JOIN messages m ON m.chat_id = c.id AND m.role = 'assistant' AND m.status = 'pending' WHERE c.project_id = p.id), " + "COALESCE((SELECT MAX(c.updated) FROM chats c WHERE c.project_id = p.id), p.updated), p.path, COALESCE(p.master_prompt, ''), p.agent_mode, p.any_lang " + "FROM projects p WHERE p.user_id = ?1 AND p.archived = 0 ORDER BY p.pinned DESC, COALESCE((SELECT MAX(c.updated) FROM chats c WHERE c.project_id = p.id), p.updated) DESC LIMIT 200"
-    mut rows := aistore.Stmt(sql, one(i64s(uid)))
+        "(SELECT COUNT(*) FROM chats c WHERE c.project_id = p.id), " + "(SELECT COUNT(*) FROM chats c JOIN messages m ON m.chat_id = c.id AND m.role = 'assistant' AND m.status = 'pending' WHERE c.project_id = p.id), " + "COALESCE((SELECT MAX(c.updated) FROM chats c WHERE c.project_id = p.id), p.updated), p.path, COALESCE(p.master_prompt, ''), p.agent_mode, p.any_lang, CASE WHEN p.user_id = ?1 THEN 'owner' ELSE 'member' END " + "FROM projects p WHERE (p.user_id = ?1 OR EXISTS (SELECT 1 FROM project_members pm WHERE pm.project_id = p.id AND pm.user_id = ?2)) AND p.archived = 0 ORDER BY p.pinned DESC, COALESCE((SELECT MAX(c.updated) FROM chats c WHERE c.project_id = p.id), p.updated) DESC LIMIT 200"
+    mut rows := aistore.Stmt(sql, two(i64s(uid), i64s(uid)))
     until aistore.Next(rows):
         items.Push(
             project_json(
@@ -1618,7 +1673,8 @@ func list_projects(ctx: i64):
                 aistore.Text(rows, 11),
                 aistore.Text(rows, 12),
                 aistore.Text(rows, 13),
-                aistore.Text(rows, 14)
+                aistore.Text(rows, 14),
+                aistore.Text(rows, 15)
             )
         )
     end
@@ -1652,6 +1708,29 @@ func create_project(ctx: i64):
     master := aimaster.Project(json.Get(body, "master_prompt"))
     mode := agent_mode(json.Get(body, "agent_mode"))
     any_lang := (json.Get(body, "any_lang") == "true" and aiweb.GeneralMode(i64s(uid))) ? "1" : "0"
+    mut share_ids := Vector {} as Vector<str>
+    share_raw := str.Trim(json.Get(body, "share_with"))
+    if share_raw.Len() > 0:
+        each part in share_raw.Split(","):
+            email := str.Lower(str.Trim(part))
+            if email.Len() > 0:
+                if not valid_email(email):
+                    fail(ctx, 400, "share_with", "ایمیل دعوت معتبر نیست: " + email)
+                    ret
+                end
+                aistore.Lock()
+                target := aistore.OneText("SELECT id FROM users WHERE email = ?1", one(email))
+                aistore.Unlock()
+                if target.Len() == 0:
+                    fail(ctx, 404, "share_with", "کاربری با ایمیل «" + email + "» پیدا نشد. او باید اول حساب سلام بسازد؛ بعد از آن دسترسی خودش خودکار فعال می‌شود.")
+                    ret
+                end
+                if target != i64s(uid):
+                    share_ids.Push(target)
+                end
+            end
+        end
+    end
     id := crypto.RandomHex(12)
     t := i64s(aistore.Now())
     mut a := four(id, i64s(uid), name, desc)
@@ -1673,11 +1752,19 @@ func create_project(ctx: i64):
         fail(ctx, 500, "server", "ساخت پروژه ناموفق بود.")
         ret
     end
+    each member_id in share_ids:
+        aistore.Lock()
+        _m := aistore.Run(
+            "INSERT IGNORE INTO project_members (project_id, user_id, created) VALUES (?1, ?2, ?3)",
+            three(id, member_id, t)
+        )
+        aistore.Unlock()
+    end
     reply(
         ctx,
         201,
         `{"project": ` + project_json(
-            id, name, desc, color, emoji, "0", t, t, "0", "0", t, path, master, mode, any_lang
+            id, name, desc, color, emoji, "0", t, t, "0", "0", t, path, master, mode, any_lang, "owner"
         ) + "}"
     )
 end
@@ -1777,7 +1864,7 @@ func update_project(ctx: i64):
         200,
         `{"project": ` + project_json(
             id, name, desc, color, emoji, "0", created, t, "0", "0", t, path, master, mode,
-            any_lang
+            any_lang, "owner"
         ) + "}"
     )
 end
@@ -1823,8 +1910,118 @@ func delete_project(ctx: i64):
     end
     a := two(id, i64s(uid))
     aistore.Lock()
-    _m := aistore.Run("UPDATE chats SET project_id = '' WHERE project_id = ?1 AND user_id = ?2", a)
+    _m := aistore.Run("UPDATE chats SET project_id = '' WHERE project_id = ?1", one(id))
     _d := aistore.Run("DELETE FROM projects WHERE id = ?1 AND user_id = ?2", a)
+    aistore.Unlock()
+    reply(ctx, 200, `{"ok": true}`)
+end
+
+func member_json(id: str, name: str, email: str, joined: str): str:
+    mut m := Vector {} as Vector<str>
+    m.Push(json.MemberRaw("id", id.Len() > 0 ? id : "0"))
+    m.Push(json.Member("name", name))
+    m.Push(json.Member("email", email))
+    m.Push(json.MemberRaw("joined", joined.Len() > 0 ? joined : "0"))
+    ret json.Object(m)
+end
+
+func list_project_members(ctx: i64):
+    uid := need_user(ctx)
+    if uid == 0:
+        ret
+    end
+    id := http.Param(ctx, "id")
+    if not project_access(uid, id):
+        fail(ctx, 404, "not_found", "این پروژه پیدا نشد.")
+        ret
+    end
+    mut items := Vector {} as Vector<str>
+    aistore.Lock()
+    mut rows := aistore.Stmt(
+        "SELECT u.id, u.name, u.email, pm.created FROM project_members pm JOIN users u ON u.id = pm.user_id WHERE pm.project_id = ?1 ORDER BY pm.created, u.id",
+        one(id)
+    )
+    until aistore.Next(rows):
+        items.Push(
+            member_json(
+                aistore.Text(rows, 0), aistore.Text(rows, 1), aistore.Text(rows, 2), aistore.Text(rows, 3)
+            )
+        )
+    end
+    aistore.Finish(rows)
+    aistore.Unlock()
+    reply(
+        ctx,
+        200,
+        `{"members": ` + json.Array(items) + `, "role": "` + (project_owned(uid, id) ? "owner" : "member") + `"}`
+    )
+end
+
+func add_project_member(ctx: i64):
+    uid := need_user(ctx)
+    if uid == 0:
+        ret
+    end
+    id := http.Param(ctx, "id")
+    if not project_owned(uid, id):
+        fail(ctx, 404, "not_found", "این پروژه پیدا نشد.")
+        ret
+    end
+    email := str.Lower(str.Trim(json.Get(http.Body(ctx), "email")))
+    if not valid_email(email):
+        fail(ctx, 400, "share_with", "ایمیل معتبر نیست.")
+        ret
+    end
+    aistore.Lock()
+    mut rows := aistore.Stmt("SELECT id, name FROM users WHERE email = ?1", one(email))
+    mut target := ""
+    mut target_name := ""
+    if aistore.Next(rows):
+        target = aistore.Text(rows, 0)
+        target_name = aistore.Text(rows, 1)
+    end
+    aistore.Finish(rows)
+    aistore.Unlock()
+    if target.Len() == 0:
+        fail(ctx, 404, "share_with", "کاربری با این ایمیل پیدا نشد. او باید اول حساب سلام بسازد؛ بعد از آن دسترسی خودش خودکار فعال می‌شود.")
+        ret
+    end
+    t := i64s(aistore.Now())
+    if target != i64s(uid):
+        aistore.Lock()
+        _m := aistore.Run(
+            "INSERT IGNORE INTO project_members (project_id, user_id, created) VALUES (?1, ?2, ?3)",
+            three(id, target, t)
+        )
+        aistore.Unlock()
+    end
+    reply(
+        ctx,
+        200,
+        `{"ok": true, "member": ` + member_json(target, target_name, email, t) + "}"
+    )
+end
+
+func remove_project_member(ctx: i64):
+    uid := need_user(ctx)
+    if uid == 0:
+        ret
+    end
+    id := http.Param(ctx, "id")
+    target := http.Param(ctx, "uid")
+    if not project_owned(uid, id) and i64s(uid) != target:
+        fail(ctx, 404, "not_found", "این پروژه پیدا نشد.")
+        ret
+    end
+    aistore.Lock()
+    _m := aistore.Run(
+        "DELETE FROM project_members WHERE project_id = ?1 AND user_id = ?2",
+        two(id, target)
+    )
+    _c := aistore.Run(
+        "UPDATE chats SET project_id = '' WHERE project_id = ?1 AND user_id = ?2",
+        two(id, target)
+    )
     aistore.Unlock()
     reply(ctx, 200, `{"ok": true}`)
 end
@@ -1835,12 +2032,12 @@ func move_chat(ctx: i64):
         ret
     end
     id := http.Param(ctx, "id")
-    if own_chat(uid, id).Len() == 0:
+    if not chat_mine(uid, id):
         fail(ctx, 404, "not_found", "این گفت‌وگو پیدا نشد.")
         ret
     end
     project := str.Trim(json.Get(http.Body(ctx), "project_id"))
-    if project.Len() > 0 and not project_owned(uid, project):
+    if project.Len() > 0 and not project_access(uid, project):
         fail(ctx, 404, "project", "این پروژه پیدا نشد.")
         mem.Free(project as void*)
         ret
@@ -1969,7 +2166,7 @@ func launch_turn(
     )
     title := aistore.OneText("SELECT title FROM chats WHERE id = ?1", one(id))
     mut rows := aistore.Stmt(
-        "SELECT c.device_id, c.workspace, c.bridge_token, c.cloud, c.extra_path, IF(c.project_id = '', 0, 1), COALESCE(p.path, '') FROM chats c LEFT JOIN projects p ON p.id = c.project_id WHERE c.id = ?1",
+        "SELECT c.device_id, c.workspace, c.bridge_token, c.cloud, c.extra_path, IF(c.project_id = '', 0, 1), COALESCE(p.path, ''), c.user_id FROM chats c LEFT JOIN projects p ON p.id = c.project_id WHERE c.id = ?1",
         one(id)
     )
     mut device := "0"
@@ -1979,6 +2176,7 @@ func launch_turn(
     mut extra := ""
     mut in_project := false
     mut project_path := ""
+    mut chat_owner := ""
     if aistore.Next(rows):
         device = aistore.Text(rows, 0)
         workspace = aistore.Text(rows, 1)
@@ -1987,9 +2185,16 @@ func launch_turn(
         extra = aistore.Text(rows, 4)
         in_project = aistore.Text(rows, 5) == "1"
         project_path = aistore.Text(rows, 6)
+        chat_owner = aistore.Text(rows, 7)
     end
     aistore.Finish(rows)
     aistore.Unlock()
+    if (device != "0" or cloud) and chat_owner.Len() > 0 and chat_owner != i64s(uid):
+        status = 403
+        code = "shared_device"
+        message = "این گفت‌وگو به رایانه یا محیط ابری سازنده‌ی گفت‌وگو وصل است و فقط خودش می‌تواند در آن پیام بفرستد. شما می‌توانید در همین پروژه یک گفت‌وگوی تازه با دستگاه یا حساب خودتان بسازید؛ اعتبار پیام‌ها هم از حساب خودتان کم می‌شود."
+        ret false
+    end
     if device != "0" and in_project:
         if project_path.Len() == 0:
             status = 409
@@ -2062,14 +2267,17 @@ func launch_turn(
     mut ua := four(id, text, t, effort)
     ua.Push(share)
     ua.Push(guest)
+    ua.Push(i64s(uid))
     _a := aistore.Run(
-        "INSERT INTO messages (chat_id, role, body, status, created, effort, share_id, guest) VALUES (?1, 'user', ?2, 'done', ?3, ?4, ?5, ?6)",
+        "INSERT INTO messages (chat_id, role, body, status, created, effort, share_id, guest, sender_user_id) VALUES (?1, 'user', ?2, 'done', ?3, ?4, ?5, ?6, ?7)",
         ua
     )
     umid := aistore.LastId()
+    mut ub := four(id, t, qid.Len() > 0 ? "1" : "0", share)
+    ub.Push(i64s(uid))
     _b := aistore.Run(
-        "INSERT INTO messages (chat_id, role, body, status, created, via_queue, share_id) VALUES (?1, 'assistant', '', 'pending', ?2, ?3, ?4)",
-        four(id, t, qid.Len() > 0 ? "1" : "0", share)
+        "INSERT INTO messages (chat_id, role, body, status, created, via_queue, share_id, sender_user_id) VALUES (?1, 'assistant', '', 'pending', ?2, ?3, ?4, ?5)",
+        ub
     )
     amid := aistore.LastId()
     _c := aistore.Run(
@@ -2348,7 +2556,7 @@ end
 
 func owner_share_chat(ctx: i64, uid: i64): str:
     id := http.Param(ctx, "id")
-    if own_chat(uid, id).Len() == 0:
+    if not chat_mine(uid, id):
         sh_fail(ctx, 404, "not_found", "این گفت‌وگو پیدا نشد.")
         ret ""
     end
@@ -2906,6 +3114,16 @@ func enqueue_message(ctx: i64):
         ret
     end
     aistore.Lock()
+    device_chat := aistore.OneText(
+        "SELECT COUNT(*) FROM chats WHERE id = ?1 AND (device_id <> 0 OR cloud = 1) AND user_id <> ?2",
+        two(id, i64s(uid))
+    )
+    aistore.Unlock()
+    if device_chat != "0":
+        fail(ctx, 403, "shared_device", "این گفت‌وگو به رایانه یا محیط ابری سازنده‌ی گفت‌وگو وصل است و فقط خودش می‌تواند در آن پیام بفرستد. شما می‌توانید در همین پروژه یک گفت‌وگوی تازه با دستگاه یا حساب خودتان بسازید؛ اعتبار پیام‌ها هم از حساب خودتان کم می‌شود.")
+        ret
+    end
+    aistore.Lock()
     waiting := aistore.OneText("SELECT COUNT(*) FROM chat_queue WHERE chat_id = ?1", one(id))
     aistore.Unlock()
     if waiting.ToInt() >= QUEUE_MAX:
@@ -3058,7 +3276,7 @@ func queue_step(id: str, launched &: str): bool:
     end
     aistore.Finish(prow)
     mut qrow := aistore.Stmt(
-        "SELECT id, body, ui_note, project, effort FROM chat_queue WHERE chat_id = ?1 ORDER BY pos, id LIMIT 1",
+        "SELECT id, body, ui_note, project, effort, user_id FROM chat_queue WHERE chat_id = ?1 ORDER BY pos, id LIMIT 1",
         one(id)
     )
     mut qid := ""
@@ -3066,12 +3284,14 @@ func queue_step(id: str, launched &: str): bool:
     mut note := ""
     mut project := ""
     mut effort := ""
+    mut quser := ""
     if aistore.Next(qrow):
         qid = aistore.Text(qrow, 0)
         text = aistore.Text(qrow, 1)
         note = aistore.Text(qrow, 2)
         project = aistore.Text(qrow, 3)
         effort = aistore.Text(qrow, 4)
+        quser = aistore.Text(qrow, 5)
     end
     aistore.Finish(qrow)
     aistore.Unlock()
@@ -3090,8 +3310,12 @@ func queue_step(id: str, launched &: str): bool:
     mut message := ""
     body := `{"effort": ` + json.Str(effort) + (project.Len() > 0 ? `, "project": ` + project : "") +
         "}"
+    mut payer := uid
+    if quser.Len() > 0 and quser != "0":
+        payer = quser
+    end
     if launch_turn(
-        uid.ToInt(), id, sid, text, files, note, body, qid, "0", "", status, code, message,
+        payer.ToInt(), id, sid, text, files, note, body, qid, "0", "", status, code, message,
         launched
     ):
         ret true

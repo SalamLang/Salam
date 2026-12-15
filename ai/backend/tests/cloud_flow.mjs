@@ -45,6 +45,10 @@ const user = (id) => ({ id, is_bot: false, first_name: `Dev${id}`, username: `d$
 const press = (id, data) => inject({ callback_query: { id: `cb${Math.random()}`, from: user(id), data, message: { message_id: 1, chat: { id, type: "private" } } } });
 const say = (id, text, message_id = 1) => inject({ message: { message_id, from: user(id), chat: { id, type: "private" }, text } });
 const textsTo = (calls, chat) => calls.filter((c) => ["sendMessage", "editMessageText"].includes(c.method) && String(c.args.chat_id) === String(chat)).map((c) => c.args.text);
+const sandboxCall = async (marker) => {
+  const calls = await (await fetch(`${SANDBOX}/_calls`)).json();
+  return calls.filter((c) => String(c.cmd ?? "").includes(marker)).at(-1);
+};
 
 async function ask(token, chat, text) {
   const sent = await api("POST", `/chats/${chat}/messages`, token, { text });
@@ -370,6 +374,40 @@ async function main() {
   await api("DELETE", `/mcp-servers/${followed.json.id}`, token);
   const away = await api("POST", "/mcp-servers", token, { name: "away", url: `${custom}-away`, token: "custom_validtoken0123456789" });
   check("the token does not follow a redirect to another host", away.res.status === 400 && away.json.error === "connect", away.json);
+
+  const unlimitedMark = `mem-unlimited-${Date.now()}`;
+  r = await ask(token, chat, `tool: shell {"command": "echo ${unlimitedMark}"}`);
+  const unlimitedCall = await sandboxCall(unlimitedMark);
+  check(
+    "the unlimited plan gets 5 GB of RAM and disk",
+    unlimitedCall?.memory === "5g" && unlimitedCall?.disk === "5g",
+    unlimitedCall,
+  );
+
+  const tierEmail = `cloud-mem-${Date.now()}@test.ir`;
+  const tierReg = await api("POST", "/auth/register", null, { name: "RAM Tiers", email: tierEmail, password: "password123" });
+  const tierToken = tierReg.json?.token;
+  const tierCreated = await api("POST", "/chats", tierToken, { cloud: true });
+  const tierChat = tierCreated.json?.chat?.id;
+  const checkTier = async (plan, want, grant) => {
+    if (grant) {
+      const g = await api("POST", "/admin/subscriptions", adminToken, { email: tierEmail, plan, note: "memory tier" });
+      check(`grant ${plan} for the memory test`, g.res.status === 201, g.json);
+    }
+    const mark = `mem-${plan}-${Date.now()}`;
+    const answer = await ask(tierToken, tierChat, `tool: shell {"command": "echo ${mark}"}`);
+    const call = await sandboxCall(mark);
+    check(
+      `${plan} plan sessions get ${want} of RAM and disk`,
+      call?.memory === want && call?.disk === want,
+      { memory: call?.memory, disk: call?.disk, answer: answer?.error ?? String(answer?.body ?? "").slice(0, 160) },
+    );
+  };
+  await checkTier("free", "1g", false);
+  await checkTier("trial", "2g", true);
+  await checkTier("plus", "3g", true);
+  await checkTier("pro", "4g", true);
+  await checkTier("unlimited", "5g", true);
 
   const deleted = await api("DELETE", `/chats/${chat}`, token);
   check("deleting a chat works", deleted.res.status === 200);

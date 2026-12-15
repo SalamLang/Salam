@@ -375,6 +375,56 @@ A bare call statement whose result is a fresh `Vector` or `HashMap`, or a
 fresh `str` inside `std/` (user code gets E176 for that instead), is now kept
 in a hidden local and freed at the end of the block, like `_ := f()`.
 
+### Elements inside a container (issue #5507)
+
+`Vector.Free()` and `HashMap.Free()` release only the container's own
+arrays. When the elements are themselves owned heap values — the pieces
+of `str.Split`, `Fields` or `Graphemes`, lines from a file, keys and
+values put into a map as fresh strings — freeing only the container
+leaks every element, in silence: the auto-free pass managed the
+container, and the leak pass above skips locals the auto-free pass
+manages, so integer containers were fine and string containers leaked
+about 160 bytes per `Split`/`Free` pair in a server hot loop.
+
+A pass in `compiler/semantic/sema_strfree.salam`
+(`sf_report_shallow_frees`) now reports that shallow free: E345 in the
+default (error) ownership mode, W344 under `--ownership=warn` and `on`,
+pointing at the `Free()` call. It fires only for a local container whose
+elements are known owned — a `Split` call, a call whose summary says it
+returns a fresh container of fresh elements (`sum_elemf`), or an empty
+container that had owned values pushed or put into it — and only when
+the elements were not otherwise disposed of. Accepted, and reported
+nowhere, are:
+
+- `FreeAll()` (new on `Vector` and `HashMap`, Persian `آزادسازی همه`),
+  which frees every element and then the container;
+- freeing the elements by hand in a loop: `mem.Free(parts.Get(i) as
+  void*)`, an `each` loop that frees its loop variable (directly or
+  through a callee that frees its parameter), a temporary taken from
+  `Get(i)` and then freed, or `Get(i).Free()` for elements with a
+  `Free` method;
+- handing the whole container on (returning it, storing it, passing it
+  to a callee that keeps it).
+
+`FreeAll()` reads its elements as raw pointers, so it is only for
+elements that are heap pointers the container owns (`str`, `T*`):
+calling it on literals, borrowed strings or plain numbers frees those
+values as if they were pointers and crashes, and on struct elements it
+does not compile (free the structs with their own `Free()` first, then
+call `Free()`). The same limit applies to a `Vector<Vector<str>>`:
+free the inner vectors first.
+
+Known limits, deliberately conservative (no report rather than a false
+one): a container whose elements come from a freshly returned container
+that merely rearranges a caller's elements (`Shuffle`, `Reverse`, a
+shallow slice) is not reported, because its summary has `elemf` off;
+elements handed out one by one with `Get` while the rest leak are only
+reported when the container itself is also freed shallowly; and files
+under `std/` and under `compiler/` are left alone, as with the leak
+pass's std exemption. `SALAM_LEAKCHECK=1` runtime reporting is not
+implemented; `salam memcheck` / AddressSanitizer remain the way to find
+leaks the static passes cannot prove.
+
 ## String temporaries (phase 2)
 
 Two changes stop the string garbage that `+` used to leave behind, with no

@@ -181,6 +181,24 @@ async function main() {
   check("browser opens a page in the sandbox and the screenshot reaches the model", /Mock page/.test(r.body ?? "") && /images=1/.test(r.body ?? ""), r);
   r = await ask(token, chat, 'tool: docker {"args": ["ps"]}');
   check("desktop-only tools are refused", /only available in Salam Agent/.test(r.body ?? ""), r);
+  r = await ask(token, chat, 'tool: save_memory {"title": "Build steps", "description": "How to build this project", "content": "Run salam build main.salam first.", "slug": "build-steps"}');
+  check("save_memory works in a cloud session", /ok Saved \.salam-agent\/memory\/build-steps\.md/.test(r.body ?? ""), r);
+  r = await ask(token, chat, 'tool: read_file {"path": ".salam-agent/memory/build-steps.md"}');
+  check("a saved memory is a readable file in the sandbox", /Build steps/.test(r.body ?? "") && /salam build/.test(r.body ?? ""), r);
+  const chatMem = await api("GET", `/chats/${chat}/memory`, token);
+  check("a saved memory is kept on the server for later conversations", chatMem.json?.memories?.some((m) => m.slug === "build-steps" && /salam build/.test(m.body ?? "")), chatMem.json);
+  r = await ask(token, chat, 'tool: save_memory {"title": "Build steps v2", "description": "How to build this project", "content": "Run salam test first.", "slug": "build-steps"}');
+  check("save_memory updates with the same slug", /ok Saved \.salam-agent\/memory\/build-steps\.md/.test(r.body ?? ""), r);
+  const chatMem2 = await api("GET", `/chats/${chat}/memory`, token);
+  check("the updated memory replaces the old one instead of duplicating it", chatMem2.json?.memories?.filter((m) => m.slug === "build-steps").length === 1 && /salam test first/.test(chatMem2.json.memories.find((m) => m.slug === "build-steps").body ?? ""), chatMem2.json);
+  r = await ask(token, chat, 'tool: save_memory {"title": "", "content": ""}');
+  check("save_memory requires a title and content", /error .*required/.test(r.body ?? ""), r);
+  r = await ask(token, chat, 'tool: forget_memory {"slug": "build-steps"}');
+  check("forget_memory works in a cloud session", /ok Forgot \.salam-agent\/memory\/build-steps\.md/.test(r.body ?? ""), r);
+  const chatMem3 = await api("GET", `/chats/${chat}/memory`, token);
+  check("a forgotten memory is gone from the server", !(chatMem3.json?.memories ?? []).some((m) => m.slug === "build-steps"), chatMem3.json);
+  r = await ask(token, chat, 'tool: forget_memory {"slug": "build-steps"}');
+  check("forgetting a missing memory says so", /error .*does not exist/.test(r.body ?? ""), r);
 
   const detail = await api("GET", `/chats/${chat}`, token);
   const calls = detail.json?.calls ?? [];

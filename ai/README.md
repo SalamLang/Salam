@@ -425,7 +425,16 @@ A cloud chat's container RAM and `/work` disk follow the owner's active plan:
 (`pro`) and 5 GB on Unlimited. The backend sends the tier with every command and
 the manager accepts only `1g` to `5g`. RAM applies live; a bigger disk tier
 recreates the box with the old files copied across, since a tmpfs mount cannot
-be resized in place.
+be resized in place. An admin-created plan with its own id, a gifted plan or a
+legacy `unlimited*` plan derives its tier from its limits (uncapped 5 GB, then
+by parallel sessions: 3 or more 4 GB, 2 sessions 3 GB, 1 session 2 GB), so a
+paid plan is never silently demoted to the free 1 GB tier.
+
+Deploying the tier change needs both halves: the backend deployment does not
+update the sandbox manager. Whenever `sandbox/` changes (or the tier protocol
+does), run `sandbox/deploy.sh` on the sandbox host as well, and check the
+manager's `GET /health` answers `"tiers": true`. A manager without that field
+ignores the tier the backend sends and always creates 1 GB boxes.
 
 GitHub and Figma are connected per account, with a personal access token or with
 OAuth where the operator set the client id and secret. Tokens are verified against

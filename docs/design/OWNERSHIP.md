@@ -399,10 +399,13 @@ nowhere, are:
 - `FreeAll()` (new on `Vector` and `HashMap`, Persian `آزادسازی همه`),
   which frees every element and then the container;
 - freeing the elements by hand in a loop: `mem.Free(parts.Get(i) as
-  void*)`, an `each` loop that frees its loop variable (directly or
-  through a callee that frees its parameter), a temporary taken from
-  `Get(i)` and then freed, or `Get(i).Free()` for elements with a
-  `Free` method;
+  void*)` or `mem.Free(parts[i] as void*)`, an `each` loop that frees
+  its loop variable (directly or through a callee that frees its
+  parameter), a temporary taken from `Get(i)`/`parts[i]` and then freed
+  in the loop, or `Get(i).Free()` in a loop for elements with a `Free`
+  method. A `FreeAll()` in only one branch of an `if`, and a single
+  element freed outside a loop, dispose of the rest on the other paths,
+  so neither suppresses the report;
 - handing the whole container on (returning it, storing it, passing it
   to a callee that keeps it).
 
@@ -410,8 +413,8 @@ nowhere, are:
 elements that are heap pointers the container owns (`str`, `T*`):
 calling it on literals, borrowed strings or plain numbers frees those
 values as if they were pointers and crashes, and on struct elements it
-does not compile (free the structs with their own `Free()` first, then
-call `Free()`). The same limit applies to a `Vector<Vector<str>>`:
+frees the first field's bits as a pointer with no check at all (free
+the structs with their own `Free()` first, then call `Free()`). The same limit applies to a `Vector<Vector<str>>`:
 free the inner vectors first.
 
 Known limits, deliberately conservative (no report rather than a false
@@ -421,7 +424,10 @@ shallow slice) is not reported, because its summary has `elemf` off;
 elements handed out one by one with `Get` while the rest leak are only
 reported when the container itself is also freed shallowly; and files
 under `std/` and under `compiler/` are left alone, as with the leak
-pass's std exemption. `SALAM_LEAKCHECK=1` runtime reporting is not
+pass's std exemption. Reporting a container that is never freed at
+all, and elements handed out one by one while the container leaks,
+needs scope-exit analysis and is tracked separately in #5509.
+`SALAM_LEAKCHECK=1` runtime reporting is not
 implemented; `salam memcheck` / AddressSanitizer remain the way to find
 leaks the static passes cannot prove.
 

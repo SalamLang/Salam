@@ -51,6 +51,9 @@ const DEFAULT_GITHUB_SCOPES := "repo workflow admin:org admin:public_key admin:r
 const READ_SCRIPT := "f=\"$SBX_PATH\"; if [ -d \"$f\" ]; then echo \"$f is a directory; use list_dir\"; exit 2; fi; if [ ! -e \"$f\" ]; then echo \"no such file: $f\"; exit 2; fi; awk -v o=\"$SBX_OFFSET\" -v l=\"$SBX_LIMIT\" 'NR >= o && NR < o + l { printf \"%d\\t%s\\n\", NR, $0 }' \"$f\""
 const EDIT_SCRIPT := "import json, os, sys\np = os.environ['SBX_PATH']\nd = json.load(sys.stdin)\ntry:\n    s = open(p, encoding='utf-8', newline='').read()\nexcept FileNotFoundError:\n    print('no such file: ' + p)\n    sys.exit(2)\nold, new = d['old'], d['new']\nn = s.count(old)\nif n == 0 and '\\r\\n' in s and '\\r' not in old:\n    old = old.replace('\\n', '\\r\\n')\n    new = new.replace('\\n', '\\r\\n')\n    n = s.count(old)\nif n == 0:\n    print('old_text was not found in ' + p)\n    sys.exit(2)\nif n > 1 and not d['all']:\n    print('old_text appears ' + str(n) + ' times in ' + p + '; add more context or set replace_all')\n    sys.exit(2)\nopen(p, 'w', encoding='utf-8', newline='').write(s.replace(old, new))\nprint('edited ' + p + ' (' + str(n) + ' replacement' + ('s' if n > 1 else '') + ')')\n"
 
+const MEM_BODY_MAX := 20000
+const MEM_SCRIPT := "import json, os, sys\nNL = chr(10)\nd = json.load(sys.stdin)\nroot = '.salam-agent'\nmdir = os.path.join(root, 'memory')\nos.makedirs(mdir, exist_ok=True)\nslug = d['slug']\npath = os.path.join(mdir, slug + '.md')\nif d['mode'] == 'forget':\n    if os.path.exists(path):\n        os.remove(path)\nelse:\n    open(path, 'w', encoding='utf-8', newline='').write(d['markdown'])\nitems = []\nfor name in os.listdir(mdir):\n    if not name.endswith('.md'):\n        continue\n    s2 = name[:-3]\n    title, desc, upd = s2, '', ''\n    try:\n        lines = open(os.path.join(mdir, name), encoding='utf-8').read().splitlines()\n    except Exception:\n        continue\n    if lines and lines[0].strip() == '---':\n        for ln in lines[1:]:\n            if ln.strip() == '---':\n                break\n            if ':' in ln:\n                k, v = ln.split(':', 1)\n                k = k.strip().lower()\n                v = v.strip()\n                if k == 'title' and v:\n                    title = v\n                elif k == 'description':\n                    desc = v\n                elif k == 'updated':\n                    upd = v\n    items.append((upd, s2, title, desc))\nitems.sort(key=lambda t: (t[0], t[1]), reverse=True)\nout = '# Salam Agent memory' + NL + NL + 'What Salam Agent remembers about this project. Each memory is one file under memory/.' + NL + NL\nif not items:\n    out += 'No memories yet.' + NL\nfor upd, s2, title, desc in items:\n    shown = (upd[:10] + ' ' + upd[11:16] + ' UTC') if len(upd) >= 16 and upd[10] == 'T' else upd\n    t = title.replace('[', chr(92) + '[').replace(']', chr(92) + ']')\n    link = 'memory/' + s2.replace('%', '%25').replace(' ', '%20').replace('(', '%28').replace(')', '%29') + '.md'\n    line = '- [' + t + '](' + link + ')'\n    if desc:\n        line += ' - ' + desc\n    if shown:\n        line += ' (updated ' + shown + ')'\n    out += line + NL\nopen(os.path.join(root, 'index.md'), 'w', encoding='utf-8', newline='').write(out)\nprint('mirrored ' + path + ' (' + str(len(items)) + ')')\n"
+
 mut GITHUB_API := "https://api.github.com"
 mut GITHUB_WEB := "https://github.com"
 mut GITHUB_MCP := "https://api.githubcopilot.com/mcp/"
@@ -1889,6 +1892,196 @@ func tool_grep(session: str, args: str): Outcome:
     ret o
 end
 
+func mem_cut(s: str, max: int): str:
+    if s.Len() <= max:
+        ret s
+    end
+    mut cut := max
+    until cut > 0:
+        b := s[cut] as int
+        if b < 128 or b >= 192:
+            break
+        end
+        cut--
+    end
+    ret s.Substr(0, cut)
+end
+
+func mem_one_line(s: str, max: int): str:
+    t := str.Trim(str.Replace(str.Replace(s, "\r", " "), "\n", " "))
+    if t.Len() <= max:
+        ret t
+    end
+    ret str.Trim(mem_cut(t, max))
+end
+
+func mem_slug_of(s: str): str:
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    mut size := 0
+    mut dash := false
+    each cp in str.CodePoints(str.Lower(str.Trim(s))):
+        if (cp >= 97 and cp <= 122) or (cp >= 48 and cp <= 57):
+            str.BufAppendCp(b, cp)
+            size++
+            dash = false
+        else size > 0 and not dash:
+            str.BufAppend(b, "-")
+            size++
+            dash = true
+        end
+        if size >= 60:
+            break
+        end
+    end
+    ret str.TrimSuffix(str.BufStr(b), "-")
+end
+
+func mem_stamp(t: i64): str:
+    ret time.FormatDate(t) + "T" + time.FormatTime(t) + "Z"
+end
+
+// The durable copy of a cloud memory is the memories table (the same one
+// the automatic long-term memory worker fills, so Recall shows it in later
+// conversations). When a sandbox is there, also mirror the memory into
+// .salam-agent/ in /work exactly as Salam Agent writes it on the user's
+// computer, so read_file and list_dir see it in this conversation. The
+// mirror is best effort: the server copy is the one that must survive.
+func mem_mirror(session: str, mode: str, slug: str, markdown: str):
+    if not sandbox_on():
+        ret
+    end
+    mut m := Vector {} as Vector<str>
+    m.Push(json.Member("mode", mode))
+    m.Push(json.Member("slug", slug))
+    m.Push(json.Member("markdown", markdown))
+    _res := sbx_exec(
+        session,
+        "python3 -c " + sh_quote(MEM_SCRIPT),
+        "/work",
+        60,
+        json.Object(m),
+        Vector {} as Vector<str>
+    )
+end
+
+func tool_save_memory(session: str, args: str): Outcome:
+    mut o := Outcome {}
+    o.kind = "write"
+    o.lang = "markdown"
+    mut chat := ""
+    mut owner := ""
+    if not session_owner(session, chat, owner):
+        o.ok = false
+        o.text = "This cloud session is not linked to a chat, so the memory cannot be saved."
+        ret o
+    end
+    title := mem_one_line(json.Get(args, "title"), 200)
+    content := str.Trim(json.Get(args, "content"))
+    if title.Len() == 0 or content.Len() == 0:
+        o.ok = false
+        o.text = "title and content are required to save a memory."
+        ret o
+    end
+    description := mem_one_line(json.Get(args, "description"), 500)
+    mut slug := mem_slug_of(str.TrimSuffix(str.Trim(json.Get(args, "slug")), ".md"))
+    now := aistore.Now()
+    if slug.Len() == 0:
+        slug = mem_slug_of(title)
+    end
+    if slug.Len() == 0:
+        slug = "memory-" + i64s(now)
+    end
+    body := mem_cut(content, MEM_BODY_MAX)
+    stamp := mem_stamp(now)
+    mut created_stamp := stamp
+    mut saved := false
+    mut count := "0"
+    aistore.Lock()
+    mem_on := aistore.OneText("SELECT memory_on FROM users WHERE id = ?1", one(owner))
+    if mem_on == "0":
+        aistore.Unlock()
+        o.ok = false
+        o.text = "Memory is turned off for this account, so nothing was saved. Tell the user to turn memory on in Settings if they want this kept."
+        ret o
+    end
+    mut a := four(owner, chat, slug, title)
+    a.Push(description)
+    a.Push(body)
+    a.Push(i64s(now))
+    saved = aistore.Run(
+        "INSERT INTO memories (user_id, chat_id, slug, title, description, body, created, updated) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7) ON DUPLICATE KEY UPDATE title = VALUES(title), description = VALUES(description), body = VALUES(body), updated = VALUES(updated)",
+        a
+    )
+    if saved:
+        old_created := aistore.OneText(
+            "SELECT created FROM memories WHERE chat_id = ?1 AND slug = ?2", two(chat, slug)
+        )
+        count = aistore.OneText("SELECT COUNT(*) FROM memories WHERE chat_id = ?1", one(chat))
+        if old_created.Len() > 0 and old_created != i64s(now):
+            created_stamp = mem_stamp(old_created.ToInt() as i64)
+        end
+    end
+    aistore.Unlock()
+    if not saved:
+        o.ok = false
+        o.text = "The memory could not be saved. Try again in a moment."
+        ret o
+    end
+    markdown := "---\ntitle: " + title + "\ndescription: " + description + "\ncreated: " +
+        created_stamp + "\nupdated: " + stamp + "\n---\n\n" + str.TrimSuffix(body, "\n") + "\n"
+    mem_mirror(session, "save", slug, markdown)
+    o.summary = "Saved .salam-agent/memory/" + slug + ".md"
+    o.detail = markdown
+    o.text = "Saved .salam-agent/memory/" + slug + ".md (" + count +
+        (count == "1" ? " memory" : " memories") +
+        " in .salam-agent/index.md). The memory is also kept on the server, so it is recalled in later conversations even after this cloud sandbox is gone."
+    ret o
+end
+
+func tool_forget_memory(session: str, args: str): Outcome:
+    mut o := Outcome {}
+    o.kind = "write"
+    o.lang = "markdown"
+    mut chat := ""
+    mut owner := ""
+    if not session_owner(session, chat, owner):
+        o.ok = false
+        o.text = "This cloud session is not linked to a chat, so the memory cannot be forgotten."
+        ret o
+    end
+    slug := mem_slug_of(str.TrimSuffix(str.Trim(json.Get(args, "slug")), ".md"))
+    if slug.Len() == 0:
+        o.ok = false
+        o.text = "slug is required to forget a memory, for example slug \"build-steps\"."
+        ret o
+    end
+    mut found := ""
+    mut count := "0"
+    aistore.Lock()
+    found = aistore.OneText(
+        "SELECT id FROM memories WHERE chat_id = ?1 AND slug = ?2", two(chat, slug)
+    )
+    if found.Len() > 0:
+        _d := aistore.Run(
+            "DELETE FROM memories WHERE chat_id = ?1 AND slug = ?2", two(chat, slug)
+        )
+        count = aistore.OneText("SELECT COUNT(*) FROM memories WHERE chat_id = ?1", one(chat))
+    end
+    aistore.Unlock()
+    if found.Len() == 0:
+        o.ok = false
+        o.text = ".salam-agent/memory/" + slug + ".md does not exist in this conversation."
+        ret o
+    end
+    mem_mirror(session, "forget", slug, "")
+    o.summary = "Forgot .salam-agent/memory/" + slug + ".md"
+    o.detail = "Forgot .salam-agent/memory/" + slug + ".md"
+    o.text = "Forgot .salam-agent/memory/" + slug + ".md (" + count +
+        (count == "1" ? " memory" : " memories") + " left in .salam-agent/index.md)."
+    ret o
+end
+
 func session_owner(session: str, chat &: str, uid &: str): bool:
     aistore.Lock()
     mut q := aistore.Stmt(
@@ -1922,6 +2115,12 @@ func run_tool(session: str, uid: str, tool: str, args: str): Outcome:
         end
         "custom_mcp":
             ret tool_custom_mcp(uid, args)
+        end
+        "save_memory":
+            ret tool_save_memory(session, args)
+        end
+        "forget_memory":
+            ret tool_forget_memory(session, args)
         end
     end
     if not sandbox_on():
@@ -3381,7 +3580,7 @@ pub func Prelude(session: str, uid: str): str:
     fm := login_state(uid, MCP)
     text := "<cloud_session>\nsession: " + session +
         "\nsandbox: a private Linux container for this conversation with bash, git, curl, ripgrep, python3, node, a headless Chromium and the Salam compiler; the working folder is /work and files last while the conversation is active. It has no access to the user's own computer.\ngithub: " +
-        (gh.Len() > 0 ? "connected as " + gh : "not connected") + "\nfigma: " + (fg.Len() > 0 ? "connected as " + fg : "not connected") + "\nfigma_mcp: " + fm + "\nUse the desktop tools (shell, read_file, write_file, edit_file, list_dir, glob, grep, run_tests, browser) and pass the session value above in every call. Paths are relative to /work. To check a web page or a site you built (start its server in the background first), open it with browser, look at the screenshot and the console errors, and fix what is wrong before you say it is done. " + (mcp_note(uid)) + CustomNote(uid) + "For GitHub use github_api for the REST API and github_git for clone, fetch, pull and push in the sandbox. The sandbox shell is also already signed in as the user: plain git clone, pull and push to github.com work with their login, and GH_TOKEN, GITHUB_TOKEN, FIGMA_TOKEN and FIGMA_AUTH_HEADER (for curl -H) are set when connected. Never print or repeat those values. For Figma's own tools (design context, screenshots, metadata) use figma_mcp once it is connected. For Figma use figma_api to read files and nodes and figma_export to save images into the sandbox. If a service is not connected, tell the user to send /github or /figma in Telegram, or to open Connections on the Salam AI site. Look before you change things, keep edits small, run the tests after changing code, and tell the user what you did.\n</cloud_session>\n\n"
+        (gh.Len() > 0 ? "connected as " + gh : "not connected") + "\nfigma: " + (fg.Len() > 0 ? "connected as " + fg : "not connected") + "\nfigma_mcp: " + fm + "\nUse the desktop tools (shell, read_file, write_file, edit_file, list_dir, glob, grep, run_tests, save_memory, forget_memory, browser) and pass the session value above in every call. Paths are relative to /work. To check a web page or a site you built (start its server in the background first), open it with browser, look at the screenshot and the console errors, and fix what is wrong before you say it is done. " + (mcp_note(uid)) + CustomNote(uid) + "The project's memory lives in .salam-agent/ in the workspace: .salam-agent/index.md lists every memory with a link to its file under .salam-agent/memory/, and memories from earlier conversations also come in a <user_memory> block. Read a memory file with read_file when its title looks relevant. Save what will help in a later session, such as how to build and test, the layout, decisions, the user's preferences and the traps you hit, with save_memory (reuse a slug to update a memory), and use forget_memory for what turned out wrong. save_memory and forget_memory also work with no sandbox at all: the memory is kept on the server and recalled in later conversations, even after this sandbox is gone. If no memory block has appeared in this conversation, read .salam-agent/index.md yourself when it exists. For GitHub use github_api for the REST API and github_git for clone, fetch, pull and push in the sandbox. The sandbox shell is also already signed in as the user: plain git clone, pull and push to github.com work with their login, and GH_TOKEN, GITHUB_TOKEN, FIGMA_TOKEN and FIGMA_AUTH_HEADER (for curl -H) are set when connected. Never print or repeat those values. For Figma's own tools (design context, screenshots, metadata) use figma_mcp once it is connected. For Figma use figma_api to read files and nodes and figma_export to save images into the sandbox. If a service is not connected, tell the user to send /github or /figma in Telegram, or to open Connections on the Salam AI site. Look before you change things, keep edits small, run the tests after changing code, and tell the user what you did.\n</cloud_session>\n\n"
     ret text
 end
 

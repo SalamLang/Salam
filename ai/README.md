@@ -268,9 +268,20 @@ quick, temporary chat goes.
 | `GET /chats?project=<id>`  | only that project's chats (`project=none` for Others)               |
 | `POST /chats`              | `project_id` starts the chat inside a project                       |
 | `PATCH /chats/:id/project` | move a chat to a project, or to Others with an empty `project_id`   |
+| `GET/POST /projects/:id/members` | list members; share by `email` (auto-accepted, no invite step) |
+| `DELETE /projects/:id/members/:uid` | owner removes a member, or a member leaves            |
 
-- A project is per account; another account cannot read, edit or delete it, and
-  cannot move one of its chats into it.
+- A project belongs to its creator. It can be shared with other Salam AI
+  accounts by email, from the create dialog (`share_with`, comma separated) or
+  from Edit project. Sharing is accepted automatically: the invited user sees
+  the project, its chats and its memory at once, and can open and continue
+  those chats and start new ones in it. A member cannot edit, delete or
+  re-share the project, move or delete another member's chats, or send in a
+  chat tied to the creator's own computer or cloud sandbox (they can start
+  their own chat in the same project instead). Every message is charged to
+  whoever sent it (`messages.sender_user_id`), never to the project creator,
+  and the project's memory is recalled for every member's turns. Each project
+  carries a `role` (`owner` or `member`); each chat carries `mine`.
 - A chat in a project carries the project's name and description to the
   assistant as a `<project_context>` block, once per chat and again only when
   the project changes. It is the same idea as the desktop `project_instructions`

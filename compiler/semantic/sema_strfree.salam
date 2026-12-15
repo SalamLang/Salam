@@ -2604,6 +2604,503 @@ func sf_server_call(s &: Sema, a &: at.Ast, call: int): bool:
     ret d != 0 and at.At(a, d).is_server
 end
 
+func sf_in_compiler_tree(path: str): bool:
+    ret str.StartsWith(path, "compiler/") or str.Contains(path, "/compiler/")
+end
+
+func sf_ty_owning(s &: Sema, t: int): bool:
+    if t < 0:
+        ret false
+    end
+    k := ty_at(s, t).kind
+    if k == TY_STR or k == TY_VEC or k == TY_MAP:
+        ret true
+    end
+    if copy_vec_elem(s, t) != TYPE_NONE:
+        ret true
+    end
+    ret copy_map_key(s, t) != TYPE_NONE or copy_map_val(s, t) != TYPE_NONE
+end
+
+func sf_cont_elems_owning(s &: Sema, a &: at.Ast, init: int, kind: int): bool:
+    if init != 0:
+        t := at.At(a, init).sema_type
+        if kind == 1:
+            if sf_ty_owning(s, copy_vec_elem(s, t)):
+                ret true
+            end
+        else sf_ty_owning(s, copy_map_key(s, t)) or sf_ty_owning(s, copy_map_val(s, t)):
+            ret true
+        end
+    end
+    ts := init == 0 ? "" : at.At(a, init).type_str
+    if str.Contains(ts, "<str>") or str.Contains(ts, "<str,") or str.Contains(ts, ", str>") or
+        str.Contains(ts, "_str_") or str.EndsWith(ts, "_str"):
+        ret true
+    end
+    ret str.Contains(ts, "_Vector") or str.Contains(ts, "_HashMap") or str.Contains(
+        ts, "<Vector<"
+    ) or str.Contains(ts, "<HashMap<")
+end
+
+func sf_call_child(a &: at.Ast, call: int, i: int): int:
+    if call == 0 or i < 0 or i >= at.ChildCount(a, call):
+        ret 0
+    end
+    ret at.Child(a, call, i)
+end
+
+func sf_recv_call(a &: at.Ast, pm &: HashMap<int, int>, r: int): int:
+    p := su_parent(pm, r)
+    if p == 0 or at.KindOf(a, p) != at.AST_MEMBER or at.At(a, p).a != r:
+        ret 0
+    end
+    q := su_parent(pm, p)
+    if q == 0 or at.KindOf(a, q) != at.AST_CALL or at.At(a, q).a != p:
+        ret 0
+    end
+    ret q
+end
+
+func sf_shallow_arg_owned(s &: Sema, a &: at.Ast, body: int, e: int): bool:
+    if e == 0:
+        ret false
+    end
+    if str.Equals(at.At(a, e).type_str, "str"):
+        ret sf_owned_expr(s, a, body, e, 0)
+    end
+    if at.KindOf(a, e) == at.AST_CALL:
+        ret sf_elem_owned_call(s, a, e)
+    end
+    if sf_empty_lit(a, e):
+        ret true
+    end
+    if at.KindOf(a, e) == at.AST_IDENTIFIER:
+        nm := at.At(a, e).name
+        ret s.sf_fb.Has(nm) or sf_own_tmp(nm)
+    end
+    ret false
+end
+
+// A call result owns its elements when the callee was analysed as
+// returning a fresh container of fresh elements (sum_elemf: every push
+// into the returned container is a fresh value or a literal the return
+// clones), or when it is a Split call, whose pieces are new strings by
+// construction. A fresh container that merely rearranges or slices a
+// caller's elements (Shuffle, Reverse, a shallow slice) has elemf off,
+// so its elements stay with their original owner and are not reported.
+func sf_elem_owned_call(s &: Sema, a &: at.Ast, call: int): bool:
+    if sf_split_call(s, a, call):
+        ret true
+    end
+    fi := su_fn_idx(s, su_call_decl(s, call))
+    ret fi >= 0 and fi < s.sum_elemf.Len() and s.sum_elemf.Get(fi) and s.sum_fresh.Get(fi)
+end
+
+func sf_shallow_init_owned(s &: Sema, a &: at.Ast, body: int, init: int): bool:
+    if init == 0:
+        ret false
+    end
+    if at.KindOf(a, init) == at.AST_CALL:
+        ret sf_elem_owned_call(s, a, init)
+    end
+    if at.KindOf(a, init) == at.AST_CAST:
+        inner := at.At(a, init).a
+        if inner != 0 and at.KindOf(a, inner) == at.AST_CALL:
+            ret sf_elem_owned_call(s, a, inner)
+        end
+        ret false
+    end
+    if at.KindOf(a, init) == at.AST_TERNARY:
+        ret sf_shallow_init_owned(s, a, body, at.At(a, init).b) and sf_shallow_init_owned(
+            s, a, body, at.At(a, init).c
+        )
+    end
+    ret false
+end
+
+func sf_shallow_insert_owned(
+    s &: Sema, a &: at.Ast, body: int, pm &: HashMap<int, int>, r: int, kind: int
+): bool:
+    call := sf_recv_call(a, pm, r)
+    if call == 0:
+        ret false
+    end
+    key := su_method_key(at.At(a, at.At(a, call).a).name)
+    // AST_CALL children are the explicit arguments only (the receiver is
+    // in the call's .a member node), so Push's value is child 0, the value
+    // of Insert/Set/ResizeSet/index-set is child 1, and a map's key and
+    // value are children 0 and 1.
+    if kind == 1:
+        if str.Equals(key, "push"):
+            ret sf_shallow_arg_owned(s, a, body, sf_call_child(a, call, 0))
+        end
+        if str.Equals(key, "insert") or str.Equals(key, "set") or str.Equals(
+            key, "resize_set"
+        ) or str.Equals(key, "operator_index_set"):
+            ret sf_shallow_arg_owned(s, a, body, sf_call_child(a, call, 1))
+        end
+        ret false
+    end
+    if str.Equals(key, "put") or str.Equals(key, "insert"):
+        ret sf_shallow_arg_owned(s, a, body, sf_call_child(a, call, 0)) or
+            sf_shallow_arg_owned(s, a, body, sf_call_child(a, call, 1))
+    end
+    ret false
+end
+
+// True when node sits inside a loop (each, until/while or repeat) in
+// this body: freeing elements one by one only disposes of all of them
+// when the free runs per element, so a single direct free outside a
+// loop frees one element and must not suppress the shallow-free report.
+func sf_in_loop(a &: at.Ast, pm &: HashMap<int, int>, n: int): bool:
+    mut cur := su_parent(pm, n)
+    until cur == 0:
+        k := at.KindOf(a, cur)
+        if k == at.AST_EACH or k == at.AST_UNTIL or k == at.AST_REPEAT:
+            ret true
+        end
+        cur = su_parent(pm, cur)
+    end
+    ret false
+end
+
+// True when node runs on every path to the body exit, i.e. no ancestor
+// below the body is a branch (if/else, ternary, switch case or match
+// arm). A FreeAll() inside one branch does not cover a Free() on the
+// other path, so only an unconditional FreeAll() counts as disposing
+// of the elements.
+func sf_unconditional(a &: at.Ast, pm &: HashMap<int, int>, body: int, n: int): bool:
+    mut cur := su_parent(pm, n)
+    until cur == 0 or cur == body:
+        k := at.KindOf(a, cur)
+        if k == at.AST_IF or k == at.AST_TERNARY or k == at.AST_SWITCH or
+            k == at.AST_CASE_ITEM or k == at.AST_MATCH or k == at.AST_MATCH_ARM:
+            ret false
+        end
+        cur = su_parent(pm, cur)
+    end
+    ret true
+end
+
+func sf_ptr_elem_ok(s &: Sema, t: int): bool:
+    if t < 0:
+        ret false
+    end
+    k := ty_at(s, t).kind
+    ret k == TY_STR or k == TY_PTR
+end
+
+// FreeAll() frees every element as a raw pointer, so it is the right
+// recommendation only when every element is a str or a pointer; for a
+// map both keys and values must qualify, otherwise the advice is to
+// free the owned entries by hand and then call Free().
+func sf_freeall_ok(s &: Sema, a &: at.Ast, init: int, kind: int): bool:
+    if init == 0:
+        ret kind == 1
+    end
+    t := at.At(a, init).sema_type
+    if t < 0:
+        ret kind == 1
+    end
+    if kind == 1:
+        ret sf_ptr_elem_ok(s, copy_vec_elem(s, t))
+    end
+    ret sf_ptr_elem_ok(s, copy_map_key(s, t)) and sf_ptr_elem_ok(s, copy_map_val(s, t))
+end
+
+// The element expression for a container reference: a Get/First/Last/
+// index call on it, or an indexed access parts[i] (an AST_INDEX node,
+// which indexing does not turn into a call).
+func sf_elem_expr(a &: at.Ast, pm &: HashMap<int, int>, r: int): int:
+    call := sf_recv_call(a, pm, r)
+    if call != 0:
+        key := su_method_key(at.At(a, at.At(a, call).a).name)
+        if str.Equals(key, "get") or str.Equals(key, "first") or str.Equals(
+            key, "last"
+        ) or str.Equals(key, "operator_index"):
+            ret call
+        end
+    end
+    p := su_parent(pm, r)
+    if p != 0 and at.KindOf(a, p) == at.AST_INDEX and at.At(a, p).a == r:
+        ret p
+    end
+    ret 0
+end
+
+func sf_elem_freed_ref(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, r: int): bool:
+    elem := sf_elem_expr(a, pm, r)
+    if elem == 0:
+        ret false
+    end
+    mut cur := elem
+    mut steps := 0
+    until steps < 4:
+        steps++
+        p := su_parent(pm, cur)
+        if p == 0:
+            ret false
+        end
+        if at.KindOf(a, p) == at.AST_CALL and su_is_mem_call(s, a, p, "Free"):
+            ret sf_in_loop(a, pm, p)
+        end
+        if at.KindOf(a, p) == at.AST_MEMBER:
+            q := su_parent(pm, p)
+            if q != 0 and at.KindOf(a, q) == at.AST_CALL and at.At(a, q).a == p and
+                su_is_free_name(at.At(a, p).name):
+                ret sf_in_loop(a, pm, q)
+            end
+            ret false
+        end
+        if at.KindOf(a, p) != at.AST_CAST:
+            ret false
+        end
+        cur = p
+    end
+    ret false
+end
+
+func sf_loop_elem_freed(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, lnid: int): bool:
+    lname := at.At(a, lnid).name
+    mut hit := false
+    if str.Len(lname) > 0 and at.At(a, lnid).b != 0:
+        mut refs := Vector {} as Vector<int>
+        su_collect_refs(a, at.At(a, lnid).b, lname, refs)
+        repeat refs.Len() in i:
+            r := refs.Get(i)
+            if not hit:
+                p := su_parent(pm, r)
+                if p != 0 and at.KindOf(a, p) == at.AST_CAST:
+                    q := su_parent(pm, p)
+                    if q != 0 and at.KindOf(a, q) == at.AST_CALL and su_is_mem_call(
+                        s, a, q, "Free"
+                    ):
+                        hit = true
+                    end
+                end
+                if not hit and p != 0 and at.KindOf(a, p) == at.AST_MEMBER and
+                    at.At(a, p).a == r:
+                    q := su_parent(pm, p)
+                    if q != 0 and at.KindOf(a, q) == at.AST_CALL and at.At(a, q).a == p and
+                        su_is_free_name(at.At(a, p).name):
+                        hit = true
+                    end
+                end
+                if not hit and su_classify(s, a, pm, r) == SU_FREE:
+                    hit = true
+                end
+            end
+        end
+        refs.Free()
+    end
+    ret hit
+end
+
+func sf_temp_elem_freed(
+    s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, r: int
+): bool:
+    elem := sf_elem_expr(a, pm, r)
+    mut hit := false
+    if elem != 0:
+        mut cur := elem
+        mut p := su_parent(pm, cur)
+        mut steps := 0
+        until steps < 4 and p != 0 and at.KindOf(a, p) == at.AST_CAST:
+            steps++
+            cur = p
+            p = su_parent(pm, cur)
+        end
+        if p != 0 and (at.KindOf(a, p) == at.AST_VAR_DECL or at.KindOf(
+            a, p
+        ) == at.AST_CONST_DECL) and at.At(a, p).a == cur:
+            tmp := at.At(a, p).name
+            if str.Len(tmp) > 0:
+                mut refs := Vector {} as Vector<int>
+                su_collect_refs(a, body, tmp, refs)
+                repeat refs.Len() in i:
+                    r2 := refs.Get(i)
+                    if not hit:
+                        q := su_parent(pm, r2)
+                        if q != 0 and at.KindOf(a, q) == at.AST_CAST:
+                            g := su_parent(pm, q)
+                            if g != 0 and at.KindOf(a, g) == at.AST_CALL and
+                                su_is_mem_call(s, a, g, "Free"):
+                                hit = sf_in_loop(a, pm, g)
+                            end
+                        end
+                        if not hit and q != 0 and at.KindOf(a, q) == at.AST_MEMBER and
+                            at.At(a, q).a == r2:
+                            g := su_parent(pm, q)
+                            if g != 0 and at.KindOf(a, g) == at.AST_CALL and
+                                at.At(a, g).a == q and su_is_free_name(at.At(a, q).name):
+                                hit = sf_in_loop(a, pm, g)
+                            end
+                        end
+                        if not hit and su_classify(s, a, pm, r2) == SU_FREE:
+                            hit = sf_in_loop(a, pm, r2)
+                        end
+                    end
+                end
+                refs.Free()
+            end
+        end
+    end
+    ret hit
+end
+
+// A fresh Vector or HashMap whose elements are themselves owned (the
+// pieces of str.Split and friends are the common case) leaks those
+// elements when the program frees only the container with Free():
+// Free() releases just the backing arrays. The auto-free pass cannot
+// cover this, because the explicit Free() is what the programmer relies
+// on, and the leak pass skips locals the auto-free pass manages. So this
+// pass reports the shallow free itself: E345 in the default (error)
+// ownership mode, W344 under --ownership=warn or on. An unconditional
+// FreeAll(), freeing every element by hand in a loop
+// (mem.Free(parts.Get(i) as void*), mem.Free(parts[i] as void*), an each
+// loop that frees its variable, a temporary from Get(i)/parts[i] freed
+// in a loop, or Get(i).Free() in a loop), and handing the container on
+// are all accepted; a FreeAll() in one branch or a single element freed
+// outside a loop does not dispose of the rest, so neither suppresses
+// the report. Only a local declared in this body is
+// considered, and only when its elements are known owned: a fresh call
+// result, or a container that had owned values put into it. std/ files
+// and the compiler's own sources in compiler/ are left alone, like the
+// rest of the leak pass leaves std/ alone (issue #5507).
+func sf_report_shallow_frees(s &: Sema, a &: at.Ast, body: int):
+    if pkg_in_stdlib(s.file) or sf_in_compiler_tree(s.file):
+        ret
+    end
+    mut decls := Vector {} as Vector<int>
+    su_collect_kind(a, body, at.AST_VAR_DECL, decls)
+    mut pm := HashMap {} as HashMap<int, int>
+    su_par_build(a, body, 0, pm)
+    repeat decls.Len() in di:
+        d := decls.Get(di)
+        dn := at.At(a, d)
+        name := dn.name
+        init := dn.a
+        kind := init == 0 ? 0 : sf_cont_kind(at.At(a, init).type_str)
+        mut same := 0
+        repeat decls.Len() in dj:
+            if str.Equals(at.At(a, decls.Get(dj)).name, name):
+                same++
+            end
+        end
+        if init != 0 and kind != 0 and not dn.synthetic and str.Len(name) > 0 and
+            not str.Equals(name, "_") and not str.StartsWith(name, "__") and same == 1 and
+            not su_in_lambda(a, pm, d) and sf_cont_elems_owning(s, a, init, kind):
+            mut refs := Vector {} as Vector<int>
+            su_collect_refs(a, body, name, refs)
+            mut owned := sf_shallow_init_owned(s, a, body, init)
+            mut shallow := 0
+            mut full := false
+            mut efreed := false
+            mut handed := false
+            repeat refs.Len() in ri:
+                r := refs.Get(ri)
+                p0 := su_parent(pm, r)
+                if su_in_lambda(a, pm, r):
+                    handed = true
+                end
+                if p0 != 0 and at.KindOf(a, p0) == at.AST_ASSIGN and at.At(a, p0).a == r:
+                    if sf_shallow_arg_owned(s, a, body, at.At(a, p0).b):
+                        owned = true
+                    end
+                end
+                if p0 != 0 and at.KindOf(a, p0) == at.AST_INDEX and at.At(a, p0).a == r:
+                    g := su_parent(pm, p0)
+                    if g != 0 and at.KindOf(a, g) == at.AST_ASSIGN and at.At(a, g).a == p0 and
+                        sf_shallow_arg_owned(s, a, body, at.At(a, g).b):
+                        owned = true
+                    end
+                end
+                if sf_shallow_insert_owned(s, a, body, pm, r, kind):
+                    owned = true
+                end
+                call := sf_recv_call(a, pm, r)
+                mut key := ""
+                if call != 0:
+                    raw := at.At(a, at.At(a, call).a).name
+                    key = su_method_key(raw)
+                    if str.Equals(raw, "آزادسازی") or str.Equals(raw, "آزاد"):
+                        key = "free"
+                    end
+                    if str.Equals(raw, "آزادسازی همه"):
+                        key = "free_all"
+                    end
+                end
+                if str.Equals(key, "free_all"):
+                    if sf_unconditional(a, pm, body, call):
+                        full = true
+                    end
+                else str.Equals(key, "free"):
+                    if shallow == 0:
+                        shallow = call
+                    end
+                else sf_elem_freed_ref(s, a, pm, r):
+                    efreed = true
+                else sf_temp_elem_freed(s, a, pm, body, r):
+                    efreed = true
+                end
+                if p0 != 0 and at.KindOf(a, p0) == at.AST_EACH and at.At(a, p0).a == r:
+                    if sf_loop_elem_freed(s, a, pm, p0):
+                        efreed = true
+                    end
+                end
+                if p0 != 0 and not str.Equals(key, "free") and not str.Equals(key, "free_all"):
+                    pk := at.KindOf(a, p0)
+                    if pk == at.AST_RETURN:
+                        handed = true
+                    else pk == at.AST_ASSIGN and at.At(a, p0).b == r:
+                        handed = true
+                    else (pk == at.AST_VAR_DECL or pk == at.AST_CONST_DECL) and
+                        at.At(a, p0).a == r:
+                        handed = true
+                    else pk == at.AST_FIELD_INIT:
+                        handed = true
+                    else pk == at.AST_CALL and at.At(a, p0).a != r:
+                        mut ai := -1
+                        repeat at.ChildCount(a, p0) in ci:
+                            if at.Child(a, p0, ci) == r:
+                                ai = ci
+                            end
+                        end
+                        if ai > 0 and su_arg_effect(s, a, p0, ai + 1) == SU_KEEP:
+                            handed = true
+                        end
+                    end
+                end
+            end
+            if shallow != 0 and not full and not efreed and not handed and owned:
+                msg := co.Format1(
+                    i18.Tr(
+                        "'%s' holds owned elements, but Free() releases only the backing array, so the elements are never freed"
+                    ),
+                    co.ArgStr(name)
+                )
+                mut help := i18.Tr(
+                    "call FreeAll() instead of Free() to release the owned elements too, or free each element yourself before Free(), for str elements with mem.Free(x as void*) in a loop over the container"
+                )
+                if not sf_freeall_ok(s, a, init, kind):
+                    help = i18.Tr(
+                        "free each owned element yourself before Free(), for str elements with mem.Free(x as void*) in a loop over the container; call FreeAll() only when every element, and for a map every key and value, is an owned heap pointer such as str"
+                    )
+                end
+                if g_sm_leak_strict:
+                    serr_help(s, 345, span_of(a, shallow), msg, help)
+                else:
+                    swarn_help(s, 344, span_of(a, shallow), msg, help)
+                end
+            end
+            refs.Free()
+        end
+    end
+    pm.Free()
+    decls.Free()
+end
+
 func sf_report_discarded(s &: Sema, a &: at.Ast, body: int):
     if pkg_in_stdlib(s.file):
         ret
@@ -3445,6 +3942,7 @@ pub func SemaAutoFreeStrings(s &: Sema, a &: at.Ast, fnid: int):
     SuElemDup(s, a, fnid, body)
     sf_wrap_chain(s, a, body)
     sf_report_discarded(s, a, body)
+    sf_report_shallow_frees(s, a, body)
     sf_report_owned_structs(s, a, body)
     sf_report_dropped_structs(s, a, body)
     of_report_overwritten(s, a, body)

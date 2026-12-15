@@ -157,17 +157,21 @@ function withCalls(m: Message, live: CallView[]): CallView[] {
 // by a dash becoming a comma and a space vanishing, so an exact match missed
 // and the whole body was appended again below the cards — the same answer
 // once above them (the step) and once below (the tail). compareText maps
-// every dash/comma to one char and collapses whitespace, and keeps an index
-// back into the original string so an uncovered remainder can still be
-// sliced out of the body as written.
+// every dash/comma to one char, collapses whitespace, and gives a separator
+// the space the backend pass inserts after it, so even an unspaced legacy
+// step ("alpha—beta") compares equal to the stored body ("alpha, beta").
+// It keeps an index back into the original string so an uncovered remainder
+// can still be sliced out of the body as written.
 type Compared = { text: string; at: number[] };
 
 function compareText(s: string): Compared {
   const out: string[] = [];
   const at: number[] = [];
+  let afterSep = false;
   for (let i = 0; i < s.length; i++) {
     const c = s[i];
     if (c === " " || c === "\t" || c === "\n" || c === "\r") {
+      afterSep = false;
       if (out.length > 0 && out[out.length - 1] !== " ") {
         out.push(" ");
         at.push(i);
@@ -182,8 +186,14 @@ function compareText(s: string): Compared {
       if (out.length > 0 && out[out.length - 1] === ",") continue;
       out.push(",");
       at.push(i);
+      afterSep = true;
       continue;
     }
+    if (afterSep && out.length > 0 && out[out.length - 1] === ",") {
+      out.push(" ");
+      at.push(i);
+    }
+    afterSep = false;
     out.push(c);
     at.push(i);
   }

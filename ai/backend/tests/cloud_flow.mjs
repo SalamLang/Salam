@@ -378,7 +378,11 @@ async function main() {
   const unlimitedMark = `mem-unlimited-${Date.now()}`;
   r = await ask(token, chat, `tool: shell {"command": "echo ${unlimitedMark}"}`);
   const unlimitedCall = await sandboxCall(unlimitedMark);
-  check("the unlimited plan gets 5 GB of RAM", unlimitedCall?.memory === "5g", unlimitedCall);
+  check(
+    "the unlimited plan gets 5 GB of RAM and disk",
+    unlimitedCall?.memory === "5g" && unlimitedCall?.disk === "5g",
+    unlimitedCall,
+  );
 
   const tierEmail = `cloud-mem-${Date.now()}@test.ir`;
   const tierReg = await api("POST", "/auth/register", null, { name: "RAM Tiers", email: tierEmail, password: "password123" });
@@ -393,7 +397,11 @@ async function main() {
     const mark = `mem-${plan}-${Date.now()}`;
     const answer = await ask(tierToken, tierChat, `tool: shell {"command": "echo ${mark}"}`);
     const call = await sandboxCall(mark);
-    check(`${plan} plan sessions get ${want} of RAM`, call?.memory === want, { memory: call?.memory, answer: answer?.error ?? String(answer?.body ?? "").slice(0, 160) });
+    check(
+      `${plan} plan sessions get ${want} of RAM and disk`,
+      call?.memory === want && call?.disk === want,
+      { memory: call?.memory, disk: call?.disk, answer: answer?.error ?? String(answer?.body ?? "").slice(0, 160) },
+    );
   };
   await checkTier("free", "1g", false);
   await checkTier("trial", "2g", true);

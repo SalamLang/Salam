@@ -409,6 +409,12 @@ is made from the toggle on the welcome screen (`POST /chats {"cloud": true}`).
 The desktop-only tools (`docker`, `wsl`, the memory tools) answer that they need
 Salam Agent, and the cloud-only tools answer the same way in a desktop chat (`github_mcp` is the exception: it runs on the server for both).
 
+A cloud chat's container memory follows the owner's active plan: 1 GB on free,
+2 GB on the trial, 3 GB on Employee (`plus`), 4 GB on Professional (`pro`) and
+5 GB on Unlimited. The backend sends the tier with every command and the manager
+accepts only `1g` to `5g`, so a plan change applies to an existing session on its
+next command.
+
 GitHub and Figma are connected per account, with a personal access token or with
 OAuth where the operator set the client id and secret. Tokens are verified against
 the service, encrypted with HMAC-based counter mode plus an HMAC tag keyed by
@@ -853,13 +859,13 @@ ANTHROPIC_BASE_URL=https://ai-api.salamlang.ir ANTHROPIC_AUTH_TOKEN=sk-salam-...
 
 Plans are defined in one table in `billing.salam` (seeded defaults, editable from the admin panel; limits per 5 hours/day/week, 0 means unlimited). Daily limits reset at midnight Tehran time and weekly limits on Saturday.
 
-| Plan    | Price (toman / USD) | Lasts   | Chat per day         | API per day         | Concurrent sessions |
-| ------- | ------------------- | ------- | -------------------- | ------------------- | ------------------- |
-| رایگان  | free                | forever | `AI_CHAT_DAILY` (15) | `AI_API_DAILY` (60) | 1                   |
-| آزمایشی | 300,000 / $2        | 5 hours | no limit             | no limit            | 1                   |
-| کارمندی | 3,000,000 / $20     | 30 days | 80                   | 800                 | 2                   |
-| حرفه‌ای | 6,000,000 / $40     | 30 days | 250                  | 3000                | 3                   |
-| نامحدود | tiered (see below)  | 30 days | no limit             | no limit            | 1, 2, 3, 5, or 10   |
+| Plan    | Price (toman / USD) | Lasts   | Chat per day         | API per day         | Concurrent sessions | Sandbox RAM |
+| ------- | ------------------- | ------- | -------------------- | ------------------- | ------------------- | ----------- |
+| رایگان  | free                | forever | `AI_CHAT_DAILY` (15) | `AI_API_DAILY` (60) | 1                   | 1 GB        |
+| آزمایشی | 300,000 / $2        | 5 hours | no limit             | no limit            | 1                   | 2 GB        |
+| کارمندی | 3,000,000 / $20     | 30 days | 80                   | 800                 | 2                   | 3 GB        |
+| حرفه‌ای | 6,000,000 / $40     | 30 days | 250                  | 3000                | 3                   | 4 GB        |
+| نامحدود | tiered (see below)  | 30 days | no limit             | no limit            | 1, 2, 3, 5, or 10   | 5 GB        |
 
 The **نامحدود (Unlimited)** plan is a single plan with selectable concurrency tiers (shown as a select box on the plans page): 1 (30M/$200), 2 (55M/$367), 3 (75M/$500), 5 (110M/$733), or 10 (180M/$1200) concurrent sessions.
 

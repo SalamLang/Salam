@@ -20,7 +20,7 @@ k_dr_js_browser_names := [
     "salam_fs_is_dir", "salam_fs_size", "salam_fs_read", "salam_fs_write", "salam_fs_append",
     "salam_fs_load", "salam_fs_byte", "salam_fs_begin", "salam_fs_put", "salam_fs_commit",
     "salam_fs_copy", "salam_fs_rename", "salam_fs_remove", "salam_fs_rmdir", "salam_fs_mkdir",
-    "salam_fs_list", "__sal_dev", "__sal_dev_nav", "__sal_dev_changed", "__sal_dev_lang",
+    "salam_fs_list", "salam_fs_real", "__sal_dev", "__sal_dev_nav", "__sal_dev_changed", "__sal_dev_lang",
     "__sal_dev_battery", "__sal_dev_photo_done", "__sal_dev_keep", "__sal_dev_file",
     "__sal_dev_camera", "salam_web_listen", "salam_web_can_share", "salam_web_share",
     "salam_web_can_vibrate", "salam_web_vibrate", "salam_web_haptic", "salam_web_info",
@@ -56,6 +56,7 @@ k_dr_js_browser_texts := [
 }
 `,
     `function __sal_vfs_set(key, value) {
+    __sal_vfs.urls.delete(key.slice(2));
     const box = __sal_vfs_store();
     if (!box) {
         __sal_vfs.mem.set(key, value);
@@ -71,6 +72,7 @@ k_dr_js_browser_texts := [
 }
 `,
     `function __sal_vfs_del(key) {
+    __sal_vfs.urls.delete(key.slice(2));
     const box = __sal_vfs_store();
     if (box) box.removeItem("salamfs:" + key);
     else __sal_vfs.mem.delete(key);
@@ -89,7 +91,7 @@ k_dr_js_browser_texts := [
 `,
     `function __sal_vfs_path(path) {
     const text = __sal_str(path);
-    if (!text) return "";
+    if (!text || text.indexOf("\x1f") >= 0) return "";
     const out = [];
     for (const part of text.split("/")) {
         if (part === "" || part === ".") continue;
@@ -126,7 +128,8 @@ k_dr_js_browser_texts := [
     return __sal_vfs_set("f:" + path, bin);
 }
 `,
-    `function __sal_vfs_url(path) {
+    `function __sal_vfs_url(src) {
+    const path = __sal_vfs_path(src);
     const bin = __sal_vfs_get("f:" + path);
     if (bin === null) return "";
     const kept = __sal_vfs.urls.get(path);
@@ -246,12 +249,23 @@ k_dr_js_browser_texts := [
     }
     if (__sal_vfs.roots.indexOf(from) >= 0 || !__sal_vfs_isdir(from)) return -1;
     if (salam_fs_exists(to) || to.startsWith(from + "/")) return -1;
+    const moved = [];
     for (const key of __sal_vfs_keys()) {
         const path = key.slice(2);
         if (path !== from && !path.startsWith(from + "/")) continue;
         const value = __sal_vfs_get(key);
+        const next = key.slice(0, 2) + to + path.slice(from.length);
         __sal_vfs_del(key);
-        __sal_vfs_set(key.slice(0, 2) + to + path.slice(from.length), value);
+        if (__sal_vfs_set(next, value)) {
+            moved.push([key, next, value]);
+            continue;
+        }
+        __sal_vfs_set(key, value);
+        for (const done of moved.reverse()) {
+            __sal_vfs_del(done[1]);
+            __sal_vfs_set(done[0], done[2]);
+        }
+        return -1;
     }
     return 0;
 }
@@ -291,7 +305,13 @@ k_dr_js_browser_texts := [
     __sal_vfs_keys().forEach(function (key) {
         add(key.slice(2));
     });
+    if (names.size) __sal_vfs_watch();
     return Array.from(names).sort().join("\x1f");
+}
+`,
+    `function salam_fs_real(path) {
+    const full = __sal_vfs_path(path);
+    return full !== "" && salam_fs_exists(full) ? full : "";
 }
 `,
     `const __sal_dev = {
@@ -305,7 +325,12 @@ k_dr_js_browser_texts := [
     batteryAsked: false,
     timers: new Map(),
     shown: new Map(),
-    wake: null
+    wake: null,
+    awake: false,
+    watched: {},
+    shot: 0,
+    place_asked: 0,
+    online: false
 };
 `,
     `function __sal_dev_nav() {
@@ -338,37 +363,43 @@ k_dr_js_browser_texts := [
     return null;
 }
 `,
-    `function __sal_dev_photo_done(path) {
+    `function __sal_dev_photo_done(shot, path) {
+    if (shot !== __sal_dev.shot) return;
     __sal_dev.photo = path;
     __sal_dev.photoState = path ? 2 : 3;
     __sal_dev_changed();
 }
 `,
-    `function __sal_dev_keep(blob) {
+    `function __sal_dev_keep(shot, blob) {
     const fail = function () {
-        __sal_dev_photo_done("");
+        __sal_dev_photo_done(shot, "");
     };
     createImageBitmap(blob).then(function (bitmap) {
         const scale = Math.min(1, 1280 / Math.max(bitmap.width, bitmap.height));
         const canvas = document.createElement("canvas");
         canvas.width = Math.max(1, Math.round(bitmap.width * scale));
         canvas.height = Math.max(1, Math.round(bitmap.height * scale));
-        canvas.getContext("2d").drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+        const pen = canvas.getContext("2d");
+        if (!pen) return fail();
+        pen.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
         canvas.toBlob(function (small) {
             if (!small) return fail();
             small.arrayBuffer().then(function (buffer) {
-                for (const key of __sal_vfs_keys()) {
-                    if (key.startsWith("f:/salamfs/tmp/photo_")) __sal_vfs_del(key);
-                }
+                if (shot !== __sal_dev.shot) return;
                 const path = "/salamfs/tmp/photo_" + Date.now() + ".jpg";
-                const saved = __sal_vfs_put(path, __sal_vfs_bin(new Uint8Array(buffer)));
-                __sal_dev_photo_done(saved ? path : "");
+                const bin = __sal_vfs_bin(new Uint8Array(buffer));
+                const last = __sal_vfs_get("c:last");
+                let saved = __sal_vfs_put(path, bin);
+                if (last && last !== path) __sal_vfs_del("f:" + last);
+                if (!saved && last) saved = __sal_vfs_put(path, bin);
+                if (saved) __sal_vfs_set("c:last", path);
+                __sal_dev_photo_done(shot, saved ? path : "");
             }, fail);
         }, "image/jpeg", 0.85);
-    }, fail);
+    }, fail).catch(fail);
 }
 `,
-    `function __sal_dev_file(camera) {
+    `function __sal_dev_file(shot, camera) {
     const input = document.createElement("input");
     input.type = "file";
     input.accept = "image/*";
@@ -380,19 +411,25 @@ k_dr_js_browser_texts := [
     input.addEventListener("change", function () {
         const file = input.files && input.files[0];
         input.remove();
-        if (file) __sal_dev_keep(file);
-        else __sal_dev_photo_done("");
+        if (file) __sal_dev_keep(shot, file);
+        else __sal_dev_photo_done(shot, "");
     });
     input.addEventListener("cancel", function () {
         input.remove();
-        __sal_dev_photo_done("");
+        __sal_dev_photo_done(shot, "");
     });
     document.body.appendChild(input);
     input.click();
 }
 `,
-    `function __sal_dev_camera() {
+    `function __sal_dev_camera(shot) {
     __sal_dev_nav().mediaDevices.getUserMedia({ video: { facingMode: "environment" }, audio: false }).then(function (stream) {
+        if (shot !== __sal_dev.shot || document.getElementById("salam-camera")) {
+            stream.getTracks().forEach(function (track) {
+                track.stop();
+            });
+            return;
+        }
         const sheet = document.createElement("div");
         sheet.id = "salam-camera";
         sheet.style.cssText = "position:fixed;inset:0;z-index:2147483647;background:#000;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;padding:16px";
@@ -424,23 +461,25 @@ k_dr_js_browser_texts := [
             const canvas = document.createElement("canvas");
             canvas.width = video.videoWidth;
             canvas.height = video.videoHeight;
-            canvas.getContext("2d").drawImage(video, 0, 0);
+            const pen = canvas.getContext("2d");
+            if (pen) pen.drawImage(video, 0, 0);
             close();
+            if (!pen) return __sal_dev_photo_done(shot, "");
             canvas.toBlob(function (blob) {
-                if (blob) __sal_dev_keep(blob);
-                else __sal_dev_photo_done("");
+                if (blob) __sal_dev_keep(shot, blob);
+                else __sal_dev_photo_done(shot, "");
             }, "image/jpeg", 0.92);
         }));
         row.appendChild(button("salam-camera-cancel", __sal_dev_lang("Cancel", "انصراف"), function () {
             close();
-            __sal_dev_photo_done("");
+            __sal_dev_photo_done(shot, "");
         }));
         sheet.appendChild(video);
         sheet.appendChild(row);
         document.body.appendChild(sheet);
     }, function (error) {
         if (error && error.name === "NotAllowedError") __sal_dev.perm.camera = 2;
-        __sal_dev_photo_done("");
+        __sal_dev_photo_done(shot, "");
     });
 }
 `,
@@ -529,6 +568,11 @@ k_dr_js_browser_texts := [
 `,
     `function salam_web_network() {
     const nav = __sal_dev_nav();
+    if (!__sal_dev.online && typeof window !== "undefined" && window.addEventListener) {
+        __sal_dev.online = true;
+        window.addEventListener("online", __sal_dev_changed);
+        window.addEventListener("offline", __sal_dev_changed);
+    }
     if (nav.onLine === false) return 0;
     const type = nav.connection ? nav.connection.type : "";
     if (type === "wifi") return 1;
@@ -546,8 +590,11 @@ k_dr_js_browser_texts := [
     const nav = __sal_dev_nav();
     const quiet = function () {};
     if (what === 0 && nav.wakeLock) {
+        __sal_dev.awake = Boolean(value);
         if (value) {
             nav.wakeLock.request("screen").then(function (lock) {
+                if (!__sal_dev.awake) return lock.release().catch(quiet);
+                if (__sal_dev.wake) __sal_dev.wake.release().catch(quiet);
                 __sal_dev.wake = lock;
             }, quiet);
         } else if (__sal_dev.wake) {
@@ -583,9 +630,9 @@ k_dr_js_browser_texts := [
     } else {
         return 2;
     }
-    if (__sal_dev.perm[name] !== undefined) return __sal_dev.perm[name];
-    __sal_dev.perm[name] = 0;
-    if (nav.permissions && nav.permissions.query) {
+    if (__sal_dev.perm[name] === undefined) __sal_dev.perm[name] = 0;
+    if (!__sal_dev.watched[name] && nav.permissions && nav.permissions.query) {
+        __sal_dev.watched[name] = true;
         nav.permissions.query({ name: name === "location" ? "geolocation" : name }).then(function (status) {
             const apply = function () {
                 const next = status.state === "granted" ? 1 : status.state === "denied" ? 2 : 0;
@@ -597,7 +644,7 @@ k_dr_js_browser_texts := [
             apply();
         }, function () {});
     }
-    return 0;
+    return __sal_dev.perm[name];
 }
 `,
     `function salam_web_perm_request(permission) {
@@ -668,12 +715,15 @@ k_dr_js_browser_texts := [
     const nav = __sal_dev_nav();
     if (!nav.geolocation) return false;
     __sal_dev.placeState = 1;
+    const asked = ++__sal_dev.place_asked;
     nav.geolocation.getCurrentPosition(function (found) {
+        if (asked !== __sal_dev.place_asked) return;
         __sal_dev.place = [found.coords.latitude, found.coords.longitude, found.coords.accuracy];
         __sal_dev.placeState = 2;
         __sal_dev.perm.location = 1;
         __sal_dev_changed();
     }, function (error) {
+        if (asked !== __sal_dev.place_asked) return;
         __sal_dev.placeState = 3;
         if (error.code === 1) __sal_dev.perm.location = 2;
         __sal_dev_changed();
@@ -695,8 +745,9 @@ k_dr_js_browser_texts := [
     __sal_dev.photoState = 1;
     __sal_dev.photo = "";
     const nav = __sal_dev_nav();
-    if (camera && nav.mediaDevices && nav.mediaDevices.getUserMedia) __sal_dev_camera();
-    else __sal_dev_file(camera);
+    const shot = ++__sal_dev.shot;
+    if (camera && nav.mediaDevices && nav.mediaDevices.getUserMedia) __sal_dev_camera(shot);
+    else __sal_dev_file(shot, camera);
     return true;
 }
 `,

@@ -150,19 +150,84 @@ function withCalls(m: Message, live: CallView[]): CallView[] {
 // a tool card is drawn again under that card, where the turn ends. An error
 // body is always drawn there, and a narration step that repeats it is dropped,
 // so the error closes the message exactly once.
-function tailText(steps: ActivityStep[], body: string, status: Message["status"]): string {
+//
+// Coverage is judged on compareText, not on the raw strings. The backend
+// stores the body after its Plain pass ("ادامه می‌دهم، مخزن…") while older
+// activity steps keep the raw text ("ادامه می‌دهم — مخزن…"); the two differ
+// by a dash becoming a comma and a space vanishing, so an exact match missed
+// and the whole body was appended again below the cards — the same answer
+// once above them (the step) and once below (the tail). compareText maps
+// every dash/comma to one char and collapses whitespace, and keeps an index
+// back into the original string so an uncovered remainder can still be
+// sliced out of the body as written.
+type Compared = { text: string; at: number[] };
+
+function compareText(s: string): Compared {
+  const out: string[] = [];
+  const at: number[] = [];
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (c === " " || c === "\t" || c === "\n" || c === "\r") {
+      if (out.length > 0 && out[out.length - 1] !== " ") {
+        out.push(" ");
+        at.push(i);
+      }
+      continue;
+    }
+    if (c === "—" || c === "–" || c === "-" || c === "،" || c === ",") {
+      if (out.length > 0 && out[out.length - 1] === " ") {
+        out.pop();
+        at.pop();
+      }
+      if (out.length > 0 && out[out.length - 1] === ",") continue;
+      out.push(",");
+      at.push(i);
+      continue;
+    }
+    out.push(c);
+    at.push(i);
+  }
+  while (out.length > 0 && out[0] === " ") {
+    out.shift();
+    at.shift();
+  }
+  while (out.length > 0 && out[out.length - 1] === " ") {
+    out.pop();
+    at.pop();
+  }
+  return { text: out.join(""), at };
+}
+
+function sameText(a: string, b: string): boolean {
+  return compareText(a).text === compareText(b).text;
+}
+
+export function tailText(steps: ActivityStep[], body: string, status: Message["status"]): string {
   const rest = body.trim();
   if (!rest) return "";
   if (status === "error") return rest;
-  const whole = steps
+  const pieces = steps
     .filter((s) => s.kind === "text")
-    .map((s) => s.text)
-    .join("\n\n")
-    .trim();
-  if (!whole) return rest;
-  if (status === "pending" ? whole.includes(rest) : whole.endsWith(rest)) return "";
-  if (rest.startsWith(whole)) return rest.slice(whole.length).trim();
-  return rest;
+    .map((s) => s.text.trim())
+    .filter((x) => x.length > 0);
+  if (pieces.length === 0) return rest;
+  const whole = compareText(pieces.join("\n\n"));
+  const full = compareText(rest);
+  if (!whole.text || !full.text) return rest;
+  if (status === "pending" ? whole.text.includes(full.text) : whole.text.endsWith(full.text)) return "";
+  if (full.text.startsWith(whole.text)) return rest.slice(full.at[whole.text.length] ?? rest.length).trim();
+  // Every narration piece in order, but the joined forms still differ
+  // somewhere (a guard rewrite, a settled prefix): walk the pieces through
+  // the body and keep only what follows the last one they cover.
+  let pos = 0;
+  for (const piece of pieces) {
+    const p = compareText(piece).text;
+    const idx = full.text.indexOf(p, pos);
+    if (idx < 0) return rest;
+    pos = idx + p.length;
+  }
+  if (pos >= full.text.length) return "";
+  return rest.slice(full.at[pos] ?? rest.length).trim();
 }
 
 function timeline(steps: ActivityStep[], body: string, calls: CallView[], status: Message["status"]): TimelineItem[] {
@@ -180,7 +245,7 @@ function timeline(steps: ActivityStep[], body: string, calls: CallView[], status
     if (s.kind === "text") {
       // An error body is drawn once, at the end. When a narration step already
       // repeats it, that step would show the same sentence above the cards.
-      if (closing && s.text.trim() === closing) continue;
+      if (closing && sameText(s.text, closing)) continue;
       flush();
       items.push({ kind: "text", text: s.text });
       continue;

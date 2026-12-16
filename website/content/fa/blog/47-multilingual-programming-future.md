@@ -31,7 +31,7 @@ date: 2026-11-11
 
 تابع ریشه:
     واژه‌ها := رشته.تفکیک کردن(«سیب انار سیب توت سیب»، « »)
-    دیرکن واژه‌ها.آزادکن()
+    دیرکن واژه‌ها.آزادسازی همه()
     ناپایا شمار := نگاشت {} برگردان نگاشت<رشته، صحیح>
     دیرکن شمار.آزادکن()
     هر واژه در واژه‌ها:
@@ -54,7 +54,7 @@ import str
 
 func main:
     words := str.Split("apple pear apple fig apple", " ")
-    defer words.Free()
+    defer words.FreeAll()
     mut counts := HashMap {} as HashMap<str, int>
     defer counts.Free()
     each word in words:

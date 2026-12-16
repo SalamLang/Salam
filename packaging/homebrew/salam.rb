@@ -63,6 +63,7 @@ class Salam < Formula
     # installed together and the wrapper pins SALAM_STD.
     libexec.install "salam"
     libexec.install "std"
+    system "sh", "tools/bash/stage-mobile.sh", libexec
     bin.write_env_script libexec / "salam", SALAM_STD: libexec / "std"
 
     doc.install "README.md"

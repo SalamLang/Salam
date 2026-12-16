@@ -48,6 +48,12 @@ if [ -d sysroots ]; then
     cp -a sysroots %{buildroot}%{_libdir}/salam/sysroots
 fi
 
+for part in tools mobile android; do
+    if [ -d "$part" ]; then
+        cp -a "$part" %{buildroot}%{_libdir}/salam/"$part"
+    fi
+done
+
 install -dm0755 %{buildroot}%{_bindir}
 cat > %{buildroot}%{_bindir}/salam <<'EOF'
 #!/bin/sh

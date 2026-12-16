@@ -10,7 +10,16 @@
 #       [--size] [--split] [--no-strip] [--release]
 #       [--aab] [--keystore FILE --keystore-pass P --key-alias A --key-pass P]
 #       [--fonts DIR] [--assets DIR] [--permission NAME]... [--scheme NAME]...
-#       [--link-host HOST]... [--no-apk] [--run]
+#       [--link-host HOST]... [--no-apk] [--run] [--key KEY.pem --cert CERT.pem]
+#       [--gradle]
+#
+# The APK is written and signed by the packager in mobile/apk, from the
+# prebuilt shell in mobile/host/android/dex, so no JDK, Gradle or SDK build
+# tools are needed; only the NDK is. A debug key is made once and kept in
+# ~/.salam/android. --key and --cert (PEM files, an RSA or P-256 key) sign
+# with your own key. Gradle is used instead with --gradle, --aab, --keystore,
+# a --min-sdk below 24, or when there is no prebuilt dex (a source checkout
+# before tools/bash/build-android-dex.sh has run).
 #
 # --icon ICON.png (one square PNG, 1024 pixels is best) becomes the adaptive
 # icon (foreground over the --icon-bg colour, default #FFFFFF, plus a
@@ -23,7 +32,7 @@
 # next launch, so a dark page does not start with a white frame.
 #
 # --version NAME and --build NUMBER set versionName and versionCode (1.0 and
-# 1 by default). --min-sdk (21 or more, the NDK floor) and --target-sdk (35 by
+# 1 by default). --min-sdk (24 by default, 21 or more, the NDK floor) and --target-sdk (35 by
 # default) set the API levels. --orientation locks the screen to portrait or
 # landscape; auto, the default, follows the sensor. --category (game, social,
 # productivity, music, video, photo, news or maps; the other names are for iOS)
@@ -110,6 +119,9 @@ KS=
 KSPASS=
 KEYALIAS=
 KEYPASS=
+KEYPEM=
+CERTPEM=
+GRADLE=0
 while [ $# -gt 0 ]; do
     case $1 in
     --out)
@@ -212,6 +224,18 @@ while [ $# -gt 0 ]; do
     --key-pass)
         KEYPASS=$2
         shift 2
+        ;;
+    --key)
+        KEYPEM=$2
+        shift 2
+        ;;
+    --cert)
+        CERTPEM=$2
+        shift 2
+        ;;
+    --gradle)
+        GRADLE=1
+        shift
         ;;
     --fonts)
         FONTS=$2
@@ -355,18 +379,41 @@ if [ "$DRY" = 1 ]; then
     exit 0
 fi
 
+if [ -n "$KEYPEM$CERTPEM" ]; then
+    [ -f "$KEYPEM" ] && [ -f "$CERTPEM" ] || {
+        echo "build-android-app: --key and --cert go together and must both be files" >&2
+        exit 2
+    }
+    KEYPEM=$(cd "$(dirname "$KEYPEM")" && pwd)/$(basename "$KEYPEM")
+    CERTPEM=$(cd "$(dirname "$CERTPEM")" && pwd)/$(basename "$CERTPEM")
+fi
+DEX=$ROOT/mobile/host/android/dex
+why=
+[ -f "$DEX/classes.dex" ] || why="there is no prebuilt shell in $DEX"
+[ "${MINSDK:-24}" -ge 24 ] || why="--min-sdk is below 24"
+[ -z "$KS" ] || why="a Java keystore was given"
+[ "$AAB" = 0 ] || why="--aab was asked for"
+if [ -n "$why" ] && [ "$GRADLE" = 0 ]; then
+    GRADLE=1
+    [ "$APK" = 0 ] || echo "build-android-app: building with Gradle (needs a JDK 21 and the SDK) because $why" >&2
+fi
+if [ "$GRADLE" = 1 ] && [ -n "$KEYPEM" ]; then
+    echo "build-android-app: --key and --cert are not used by the Gradle build; use --keystore" >&2
+    exit 2
+fi
+
 SDK=${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Library/Android/sdk}}
 [ -d "$SDK" ] || SDK=$HOME/Android/Sdk
-[ -d "$SDK" ] || {
+NDK=${ANDROID_NDK_HOME:-}
+[ -d "$SDK" ] || [ "$GRADLE$APK" != 11 ] || {
     echo "build-android-app: no Android SDK; install it and set ANDROID_HOME to its folder" >&2
     exit 1
 }
-NDK=${ANDROID_NDK_HOME:-}
 if [ -z "$NDK" ]; then
     NDK=$(find "$SDK/ndk" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort | tail -n 1)
 fi
 [ -d "$NDK" ] || {
-    echo "build-android-app: no Android NDK in $SDK/ndk; install one (sdkmanager \"ndk;28.2.13676358\") or set ANDROID_NDK_HOME" >&2
+    echo "build-android-app: no Android NDK; unpack one and set ANDROID_NDK_HOME, or install it in $SDK/ndk (sdkmanager \"ndk;28.2.13676358\")" >&2
     exit 1
 }
 is_jdk21() {
@@ -390,7 +437,7 @@ find_jdk() {
         fi
     done
 }
-if [ "$APK" = 1 ] && [ -z "${JAVA_HOME:-}" ]; then
+if [ "$GRADLE$APK" = 11 ] && [ -z "${JAVA_HOME:-}" ]; then
     JDK=$(find_jdk)
     if [ -n "$JDK" ]; then
         export JAVA_HOME="$JDK"
@@ -399,7 +446,7 @@ if [ "$APK" = 1 ] && [ -z "${JAVA_HOME:-}" ]; then
         exit 1
     fi
 fi
-if [ "$APK" = 1 ] && [ -n "${JAVA_HOME:-}" ] && [ ! -x "$JAVA_HOME/bin/java" ]; then
+if [ "$GRADLE$APK" = 11 ] && [ -n "${JAVA_HOME:-}" ] && [ ! -x "$JAVA_HOME/bin/java" ]; then
     echo "build-android-app: JAVA_HOME ($JAVA_HOME) has no bin/java; point it at a JDK 21" >&2
     exit 1
 fi
@@ -687,6 +734,50 @@ if [ "$BLUETOOTH" = 1 ]; then
 fi
 
 [ "$APK" = 1 ] || exit 0
+
+run_app() {
+    ADB=$SDK/platform-tools/adb
+    [ -x "$ADB" ] || ADB=$(command -v adb) || {
+        echo "build-android-app: no adb; copy $OUT/app.apk to the phone and open it to install" >&2
+        exit 1
+    }
+    "$ADB" install -r "$OUT/app.apk"
+    "$ADB" shell am start -n "$ID/ir.salamlang.host.SalamActivity"
+    echo "logs: $ADB logcat -s salam"
+}
+
+pack() {
+    "$packager" --manifest "$MANIFEST" --res "$OUT/project/app/src/main/res" --dex "$DEX" \
+        --lib "$OUT/project/app/src/main/jniLibs" --assets "$OUT/project/app/src/main/assets" \
+        --id "$ID" --name "$NAME" --version "${VERSION:-1.0}" --build "${BUILDNUM:-1}" \
+        --min-sdk "${MINSDK:-24}" --target-sdk "${TARGETSDK:-35}" "$@"
+}
+
+if [ "$GRADLE" = 0 ]; then
+    packager=$OUT/work/packager/apk-packager
+    rm -rf "$OUT/work/packager"
+    mkdir -p "$OUT/work/packager"
+    (
+        cd "$OUT/work/packager"
+        "$SALAM" build "$ROOT/mobile/apk/main.salam" --output="$packager" --log-level=warn
+    )
+    set --
+    [ "$BUILD" != assembleDebug ] || set -- --debuggable
+    [ -z "$KEYPEM" ] || set -- "$@" --key "$KEYPEM" --cert "$CERTPEM"
+    if [ "$SPLIT" = 1 ]; then
+        rm -f "$OUT"/app-*.apk
+        for abi in $(printf %s "$ABIS" | tr ',' ' '); do
+            pack "$@" --abi "$abi" --out "$OUT/app-$abi.apk"
+            echo "apk: $OUT/app-$abi.apk ($(wc -c <"$OUT/app-$abi.apk" | tr -d ' ') bytes)"
+        done
+        exit 0
+    fi
+    pack "$@" --abi "$ABIS" --out "$OUT/app.apk"
+    echo "apk: $OUT/app.apk ($(wc -c <"$OUT/app.apk" | tr -d ' ') bytes)"
+    [ "$RUN" = 0 ] || run_app
+    exit 0
+fi
+
 export ANDROID_HOME=$SDK
 set -- "$BUILD" "-PappId=$ID" "-PappName=$NAME"
 [ "$SPLIT" = 0 ] || set -- "$@" "-PsplitAbis=$ABIS"
@@ -731,9 +822,4 @@ apk=$(find "$OUT/project/app/build/outputs/apk" -name '*.apk' | head -n 1)
 }
 cp "$apk" "$OUT/app.apk"
 echo "apk: $OUT/app.apk ($(wc -c <"$OUT/app.apk" | tr -d ' ') bytes)"
-if [ "$RUN" = 1 ]; then
-    ADB=$SDK/platform-tools/adb
-    "$ADB" install -r "$OUT/app.apk"
-    "$ADB" shell am start -n "$ID/ir.salamlang.host.SalamActivity"
-    echo "logs: $ADB logcat -s salam"
-fi
+[ "$RUN" = 0 ] || run_app

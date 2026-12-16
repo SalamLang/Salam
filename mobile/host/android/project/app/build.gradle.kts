@@ -6,7 +6,7 @@ val appId = project.findProperty("appId")?.toString() ?: "app.salam.demo"
 val appName = project.findProperty("appName")?.toString() ?: "Salam App"
 val appVersion = project.findProperty("appVersion")?.toString() ?: "1.0"
 val appVersionCode = project.findProperty("appVersionCode")?.toString()?.toIntOrNull() ?: 1
-val minSdkVersion = project.findProperty("minSdkVersion")?.toString()?.toIntOrNull() ?: 21
+val minSdkVersion = project.findProperty("minSdkVersion")?.toString()?.toIntOrNull() ?: 24
 val targetSdkVersion = project.findProperty("targetSdkVersion")?.toString()?.toIntOrNull() ?: 35
 
 android {

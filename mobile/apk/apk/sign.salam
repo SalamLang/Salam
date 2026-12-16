@@ -1,0 +1,394 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package apk
+
+import compress
+import encoding
+import os
+import str
+import time
+import tls
+
+const ALGO_RSA_SHA256 := 0x0103
+const ALGO_ECDSA_SHA256 := 0x0201
+const CHUNK := 1048576
+
+struct Signer:
+    pub key_pem: str = ""
+    pub cert: compress.ByteBuf = compress.ByteBuf {}
+end
+
+func der(tag: int, content: compress.ByteBuf): compress.ByteBuf:
+    mut out := compress.NewByteBufCap(content.len + 8)
+    Put8(out, tag)
+    n := content.len
+    if n < 128:
+        Put8(out, n)
+    else n < 256:
+        Put8(out, 0x81)
+        Put8(out, n)
+    else:
+        Put8(out, 0x82)
+        Put8(out, n >> 8)
+        Put8(out, n)
+    end
+    PutBuf(out, content)
+    ret out
+end
+
+func der_join(tag: int, parts: compress.ByteBuf[]): compress.ByteBuf:
+    mut content := compress.NewByteBufCap(256)
+    each part in parts:
+        PutBuf(content, part)
+    end
+    ret der(tag, content)
+end
+
+func hex_nibble(c: int): int:
+    ret c <= 57 ? c - 48 : c - 87
+end
+
+func from_hex(text: str): compress.ByteBuf:
+    bytes := text as void* as u8*
+    mut out := compress.NewByteBufCap(text.Len() / 2 + 1)
+    mut i := 0
+    until i < text.Len():
+        Put8(out, hex_nibble(bytes[i] as int) * 16 + hex_nibble(bytes[i + 1] as int))
+        i += 2
+    end
+    ret out
+end
+
+func text_buf(s: str): compress.ByteBuf:
+    mut out := compress.NewByteBufCap(s.Len() + 1)
+    PutStr(out, s)
+    ret out
+end
+
+func byte_buf(v: int): compress.ByteBuf:
+    mut out := compress.NewByteBufCap(2)
+    Put8(out, v)
+    ret out
+end
+
+func bit_string(content: compress.ByteBuf): compress.ByteBuf:
+    mut out := byte_buf(0)
+    PutBuf(out, content)
+    ret der(0x03, out)
+end
+
+func pem(label: str, body: compress.ByteBuf): str:
+    text := encoding.Base64EncodeBytes(body.data, body.len)
+    mut out := "-----BEGIN " + label + "-----\n"
+    mut i := 0
+    until i < text.Len():
+        take := text.Len() - i > 64 ? 64 : text.Len() - i
+        out = out + text.Substr(i, take) + "\n"
+        i += take
+    end
+    ret out + "-----END " + label + "-----\n"
+end
+
+func decode_base64(text: str): compress.ByteBuf:
+    room := text.Len() / 4 * 3 + 8
+    mut out := compress.NewByteBufCap(room)
+    try:
+        out.len = encoding.Base64DecodeBytes(text, out.data, room)
+    catch e:
+        Fail("bad base64 in PEM: " + e.message)
+    end
+    ret out
+end
+
+func pem_body(text: str, label: str): compress.ByteBuf:
+    begin := "-----BEGIN " + label + "-----"
+    start := text.Find(begin)
+    stop := text.Find("-----END " + label + "-----")
+    if start < 0 or stop < start:
+        Fail("no " + label + " block in the PEM file")
+    end
+    at := start + begin.Len()
+    ret decode_base64(text.Substr(at, stop - at))
+end
+
+func sign_data(key_pem: str, data: compress.ByteBuf, algo &: int): compress.ByteBuf:
+    key := tls.ParsePrivateKeyPEM(key_pem)
+    if not key.ok:
+        Fail("cannot read the private key; give an unencrypted PEM key (RSA or P-256)")
+    end
+    digest := Sha256(data)
+    hash := tls.NewZeroBuf(32)
+    repeat 32 in i:
+        (hash.p as u8*)[i] = At(digest, i) as u8
+    end
+    mut out := compress.NewByteBufCap(600)
+    if key.pk_alg == 1:
+        algo = ALGO_RSA_SHA256
+        mut sig := tls.NewZeroBuf(1024)
+        if not tls.SignRSAPKCS1(key, false, hash, sig):
+            Fail("RSA signing failed")
+        end
+        compress.BufPushBytes(out, sig.p, sig.len)
+    else key.pk_alg == 2:
+        algo = ALGO_ECDSA_SHA256
+        r := tls.NewZeroBuf(32)
+        s := tls.NewZeroBuf(32)
+        if not tls.SignECDSA(key, hash, r, s):
+            Fail("ECDSA signing failed")
+        end
+        encoded := tls.ECDSADerEncode(r, s, 32)
+        compress.BufPushBytes(out, encoded.p, encoded.len)
+    else:
+        Fail("only RSA and P-256 keys can sign an APK")
+    end
+    ret out
+end
+
+func new_debug_key(path: str):
+    mut priv := ""
+    mut public := ""
+    if not tls.EcdhP256Generate(priv, public):
+        Fail("cannot generate a debug key")
+    end
+    scalar := decode_base64(priv)
+    spki := decode_base64(public)
+    key := der_join(
+        0x30,
+        [
+            der(0x02, byte_buf(1)), der(0x04, scalar), der(
+                0xa0, der(0x06, from_hex("2a8648ce3d030107"))
+            )
+        ]
+    )
+    key_pem := pem("EC PRIVATE KEY", key)
+    algorithm := der(0x30, der(0x06, from_hex("2a8648ce3d040302")))
+    attribute := der_join(
+        0x30, [der(0x06, from_hex("550403")), der(0x0c, text_buf("Salam Debug"))]
+    )
+    name := der(0x30, der(0x31, attribute))
+    validity := der_join(
+        0x30, [der(0x17, text_buf("200101000000Z")), der(0x17, text_buf("491231235959Z"))]
+    )
+    tbs := der_join(
+        0x30,
+        [
+            der(
+                0xa0, der(0x02, byte_buf(2))
+            ), der(0x02, byte_buf(1)), algorithm, name, validity, name, spki
+        ]
+    )
+    mut algo := 0
+    signature := sign_data(key_pem, tbs, algo)
+    cert := der_join(0x30, [tbs, algorithm, bit_string(signature)])
+    content := key_pem + pem("CERTIFICATE", cert)
+    partial := path + ".partial"
+    if os.WriteFile(partial, content) < 0 or os.FileSize(partial) != content.Len() as i64 or
+        os.Move(partial, path) != 0:
+        _gone := os.Remove(partial)
+        Fail("cannot write " + path)
+    end
+end
+
+func create_debug_key(dir: str, path: str):
+    lock := dir + "/debug.lock"
+    mut waited := 0
+    until os.Mkdir(lock) != 0:
+        if os.Exists(path):
+            ret
+        end
+        if waited >= 300:
+            Fail("another build holds " + lock + "; delete it if none is running")
+        end
+        time.Sleep(100)
+        waited++
+    end
+    if not os.Exists(path):
+        new_debug_key(path)
+    end
+    _gone := os.Rmdir(lock)
+end
+
+func DebugSigner(): Signer:
+    home := os.Env("HOME")
+    if home.Len() == 0:
+        Fail("HOME is not set, so there is nowhere to keep the debug key")
+    end
+    dir := home + "/.salam/android"
+    path := dir + "/debug.pem"
+    if not os.Exists(path):
+        os.MkdirAll(dir)
+        create_debug_key(dir, path)
+    end
+    ret LoadSigner(path, path)
+end
+
+func LoadSigner(key_path: str, cert_path: str): Signer:
+    signer := Signer {
+        key_pem = os.ReadFile(key_path), cert = pem_body(os.ReadFile(cert_path), "CERTIFICATE")
+    }
+    check_pair(signer)
+    ret signer
+end
+
+func element_size(b: compress.ByteBuf, at: int, content &: int): int:
+    first := At(b, at + 1)
+    if first < 128:
+        content = at + 2
+        ret 2 + first
+    end
+    mut n := 0
+    repeat first & 127 in i:
+        n = (n << 8) | At(b, at + 2 + i)
+    end
+    content = at + 2 + (first & 127)
+    ret 2 + (first & 127) + n
+end
+
+func public_key_of(cert: compress.ByteBuf): compress.ByteBuf:
+    mut at := 0
+    element_size(cert, 0, at)
+    mut field := 0
+    element_size(cert, at, field)
+    mut inner := 0
+    if At(cert, field) == 0xa0:
+        field += element_size(cert, field, inner)
+    end
+    repeat 5:
+        field += element_size(cert, field, inner)
+    end
+    size := element_size(cert, field, inner)
+    ret Slice(cert, field, size)
+end
+
+func holds_bytes(hay: compress.ByteBuf, needle: compress.ByteBuf): bool:
+    if needle.len == 0 or needle.len > hay.len:
+        ret false
+    end
+    repeat hay.len - needle.len + 1 in at:
+        mut same := true
+        repeat needle.len in i:
+            if At(hay, at + i) != At(needle, i):
+                same = false
+                break
+            end
+        end
+        if same:
+            ret true
+        end
+    end
+    ret false
+end
+
+func check_pair(signer: Signer):
+    key := tls.ParsePrivateKeyPEM(signer.key_pem)
+    if not key.ok:
+        Fail("cannot read the private key; give an unencrypted PEM key (RSA or P-256)")
+    end
+    mut half := compress.NewByteBufCap(600)
+    if key.pk_alg == 1:
+        compress.BufPushBytes(half, key.rsa_n.p, key.rsa_n.len)
+    else key.pk_alg == 2:
+        scalar := encoding.Base64EncodeBytes(key.ec_scalar.p, key.ec_scalar.len)
+        half = decode_base64(tls.EcdhP256PublicPoint(scalar))
+    else:
+        ret
+    end
+    if not holds_bytes(public_key_of(signer.cert), half):
+        Fail("the certificate does not belong to the private key")
+    end
+end
+
+func prefixed(content: compress.ByteBuf): compress.ByteBuf:
+    mut out := compress.NewByteBufCap(content.len + 4)
+    Put32(out, content.len)
+    PutBuf(out, content)
+    ret out
+end
+
+func chunk_digests(section: compress.ByteBuf, digests &: compress.ByteBuf, count &: int):
+    mut at := 0
+    until at < section.len:
+        n := section.len - at > CHUNK ? CHUNK : section.len - at
+        mut piece := compress.NewByteBufCap(n + 8)
+        Put8(piece, 0xa5)
+        Put32(piece, n)
+        compress.BufPushBytes(piece, ((section.data as i64) + (at as i64)) as void*, n)
+        digest := Sha256(piece)
+        PutBuf(digests, digest)
+        compress.BufFree(piece)
+        count++
+        at += n
+    end
+end
+
+func content_digest(body: compress.ByteBuf, central: compress.ByteBuf, tail: compress.ByteBuf): compress.ByteBuf:
+    mut digests := compress.NewByteBufCap(1024)
+    mut count := 0
+    chunk_digests(body, digests, count)
+    chunk_digests(central, digests, count)
+    chunk_digests(tail, digests, count)
+    mut top := compress.NewByteBufCap(digests.len + 8)
+    Put8(top, 0x5a)
+    Put32(top, count)
+    PutBuf(top, digests)
+    ret Sha256(top)
+end
+
+func algorithm_value(algo: int, value: compress.ByteBuf): compress.ByteBuf:
+    mut out := compress.NewByteBufCap(value.len + 8)
+    Put32(out, algo)
+    PutBuf(out, prefixed(value))
+    ret out
+end
+
+func signing_block(z: Zip, signer: Signer): compress.ByteBuf:
+    tail := ZipEnd(z, z.body.len)
+    digest := content_digest(z.body, z.central, tail)
+    probe := tls.ParsePrivateKeyPEM(signer.key_pem)
+    declared := probe.pk_alg == 1 ? ALGO_RSA_SHA256 : ALGO_ECDSA_SHA256
+
+    mut signed := compress.NewByteBufCap(2048)
+    PutBuf(signed, prefixed(prefixed(algorithm_value(declared, digest))))
+    PutBuf(signed, prefixed(prefixed(signer.cert)))
+    Put32(signed, 0)
+
+    mut algo := 0
+    signature := sign_data(signer.key_pem, signed, algo)
+
+    mut one := compress.NewByteBufCap(4096)
+    PutBuf(one, prefixed(signed))
+    PutBuf(one, prefixed(prefixed(algorithm_value(algo, signature))))
+    PutBuf(one, prefixed(public_key_of(signer.cert)))
+    value := prefixed(prefixed(one))
+
+    size := 8 + 4 + value.len + 8 + 16
+    mut block := compress.NewByteBufCap(size + 16)
+    Put64(block, size)
+    Put64(block, 4 + value.len)
+    Put32(block, 0x7109871a)
+    PutBuf(block, value)
+    Put64(block, size)
+    PutStr(block, "APK Sig Block 42")
+    ret block
+end
+
+func SignedApk(z: Zip, signer: Signer): compress.ByteBuf:
+    block := signing_block(z, signer)
+    mut out := compress.NewByteBufCap(z.body.len + block.len + z.central.len + 64)
+    PutBuf(out, z.body)
+    PutBuf(out, block)
+    PutBuf(out, z.central)
+    PutBuf(out, ZipEnd(z, z.body.len + block.len))
+    ret out
+end

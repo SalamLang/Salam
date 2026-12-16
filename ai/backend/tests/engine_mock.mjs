@@ -91,6 +91,7 @@ async function callDesktop(s, id) {
   s.start = Date.now();
 }
 const live = new Set();
+const stuck = (s) => !s.dead && !!s.prompt?.includes("stuck in retry") && !s.model.endsWith("two");
 const emit = (obj) => {
   for (const res of live) {
     try {
@@ -149,7 +150,9 @@ http.createServer((req, res) => {
     if (req.method === "POST" && url.pathname === "/session") { const id = `ses_${++n}`; sessions.set(id, { prompt: "", system: "", start: 0 }); return send(200, { id }); }
     if (req.method === "GET" && url.pathname === "/session/status") {
       const busy = {};
+      const refusal = { type: "retry", attempt: 4, message: "Free usage exceeded", action: { reason: "free_tier_limit" }, next: Date.now() + 3600000 };
       for (const [id, s] of sessions) if (!s.dead && !s.prompt?.includes("restarted mid answer") && (s.waiting || (s.start && Date.now() - s.start < (s.limited ? 300 : s.span)))) busy[id] = { type: "busy" };
+      for (const [id, s] of sessions) if (stuck(s)) busy[id] = refusal;
       return send(200, busy);
     }
     if ((m = /^\/session\/([^/]+)\/prompt_async$/.exec(url.pathname))) { const s = sessions.get(m[1]); const b = JSON.parse(body); const before = s.prompt; s.dead = false; const uiNote = /<user_interface>\n([\s\S]*?)<\/user_interface>\n\n/.exec(b.parts[0].text); s.ui = uiNote ? (uiNote[1].includes("English interface") ? "en" : "fa") : ""; s.reminder = b.parts[0].text.includes("<salam_policy_reminder>"); s.memory = /<user_memory>([\s\S]*?)<\/user_memory>/.exec(b.parts[0].text)?.[1] ?? ""; s.prompt = b.parts[0].text.replace(/<user_interface>\n[\s\S]*?<\/user_interface>\n\n/, "").replace(/\n\n<salam_policy_reminder>[\s\S]*?<\/salam_policy_reminder>/, "").replace(/\n\n<user_memory>[\s\S]*?<\/user_memory>/, ""); if (before && b.parts[0].text.startsWith("(automatic continuation)")) s.prompt = before; s.project = /<project_instructions file="AGENTS.md">\nUse tabs/.test(s.prompt) && s.prompt.includes("<project_memory>\n# Salam Agent memory"); s.agent = b.agent; s.files = b.parts.filter((p) => p.type === "file" && p.url.startsWith(`data:${p.mime};base64,`)).map((p) => `${p.filename} ${p.mime}`); s.model = b.model?.modelID ?? ""; s.variant = b.variant ?? ""; s.system = b.system ?? ""; s.tools = b.tools; s.limited = (s.prompt.includes("rate limited") && !s.model) || s.prompt.includes("always limited"); s.start = Date.now(); s.tool = undefined; s.span = 1000 * Number(/slow: (\d+)/.exec(s.prompt)?.[1] ?? 0) + 1200; if (s.prompt.includes("never start") || !AGENTS().includes(s.agent)) { s.dead = true; res.writeHead(204); return res.end(); } if (s.prompt.includes("<desktop_session>") || s.prompt.includes("<cloud_session>")) { s.waiting = true; callDesktop(s, m[1]).then(() => (s.waiting = false)); } else { streamParts(m[1], s); } res.writeHead(204); return res.end(); }
@@ -157,7 +160,7 @@ http.createServer((req, res) => {
       const s = sessions.get(m[1]);
       if (!s) return send(404, {});
       if (s.dead) return send(200, [{ info: { role: "user", agent: s.agent }, parts: [{ type: "text", text: s.prompt }] }]);
-      if (s.limited && Date.now() - s.start <= 300) return send(200, [{ info: { role: "user", agent: s.agent }, parts: [{ type: "text", text: s.prompt }] }]);
+      if (stuck(s) || (s.limited && Date.now() - s.start <= 300)) return send(200, [{ info: { role: "user", agent: s.agent }, parts: [{ type: "text", text: s.prompt }] }]);
       if (s.limited) {
         return send(200, [
           { info: { role: "user", agent: s.agent }, parts: [{ type: "text", text: s.prompt }] },

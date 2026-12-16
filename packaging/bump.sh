@@ -122,8 +122,8 @@ SHA256_MACOS_ARM64=$(sum_for "salam-$VERSION-macos-arm64.tar.gz")
 SHA256_WINDOWS_X86_64=$(sum_for "salam-$VERSION-windows-x86_64.zip")
 SHA256_WINDOWS_I686=$(sum_for "salam-$VERSION-windows-i686.zip")
 
-RELEASE_DATE=$(curl -fsSL "https://api.github.com/repos/$REPO/releases/tags/v$VERSION" |
-    { grep -o '"published_at": *"[^"]*"' || true; } | sed -n '1s/.*"\([0-9-]\{10\}\)T.*/\1/p')
+RELEASE_DATE=$(curl -fsSL ${GH_TOKEN:+-H} ${GH_TOKEN:+"Authorization: Bearer $GH_TOKEN"} "https://api.github.com/repos/$REPO/releases/tags/v$VERSION" |
+    { grep -o '"published_at": *"[^"]*"' || true; } | sed -n '1s/.*"\([0-9-]\{10\}\)T.*/\1/p' || true)
 [ -n "$RELEASE_DATE" ] || RELEASE_DATE=$(date -u +%Y-%m-%d)
 RPM_DATE=$(LC_ALL=C date -u -d "$RELEASE_DATE" "+%a %b %d %Y" 2>/dev/null ||
     LC_ALL=C date -u -j -f %Y-%m-%d "$RELEASE_DATE" "+%a %b %d %Y")

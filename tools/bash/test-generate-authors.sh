@@ -92,6 +92,15 @@ echo "empty run: $?"
 sed "s#$work#DIR#" none.txt | grep Error
 [ -e "$work/AUTHORS.none" ] || echo "no file written"
 
+echo "== other branches"
+git -C "$repo" checkout -q -b side
+commit "Dan Black" "dan@example.org" e1
+git -C "$repo" checkout -q -
+run --repo="$repo" -o "$work/AUTHORS.head" --identities="$work/cache" >/dev/null 2>&1
+grep -c "Dan Black" "$work/AUTHORS.head" | sed 's/^/rows from HEAD: /'
+run --repo="$repo" --all-refs -o "$work/AUTHORS.all" --identities="$work/cache" >/dev/null 2>&1
+grep -c "Dan Black" "$work/AUTHORS.all" | sed 's/^/rows from all refs: /'
+
 echo "== options"
 run --repo="$repo" --offline --online -o "$work/x" --identities="$work/cache" >opt.txt 2>&1
 echo "offline and online: $?"

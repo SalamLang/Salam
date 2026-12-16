@@ -697,8 +697,8 @@ func _arr_get(s: str, idx: int): _YR:
 end
 
 func _resolve_path(compact: str, path: str): _YR:
-    if path == "": ret _YR { value = compact, ok = true } end
-    mut cur := compact
+    if path == "": ret _literal(compact, 0, true) end
+    mut cur := str.Clone(compact)
     n := path.Len()
     bp := _bp(path)
     mut i := 0
@@ -713,9 +713,11 @@ func _resolve_path(compact: str, path: str): _YR:
         if keyend > i:
             key := path.Substr(i, keyend - i)
             r := _obj_get(cur, key)
+            mem.Free(key as void*)
             if r.ok == false:
                 ok = false
             else:
+                mem.Free(cur as void*)
                 cur = r.value
             end
             i = keyend
@@ -727,11 +729,13 @@ func _resolve_path(compact: str, path: str): _YR:
                 j++
             end
             if j < n and _ub(bp, j) == 93 and j > numstart:
-                idx := conv.AtoiOr(path.Substr(numstart, j - numstart), -1)
-                r := _arr_get(cur, idx)
+                digits := path.Substr(numstart, j - numstart)
+                r := _arr_get(cur, conv.AtoiOr(digits, -1))
+                mem.Free(digits as void*)
                 if r.ok == false:
                     ok = false
                 else:
+                    mem.Free(cur as void*)
                     cur = r.value
                 end
                 i = j + 1
@@ -741,8 +745,18 @@ func _resolve_path(compact: str, path: str): _YR:
         end
         if i < n and ok and _ub(bp, i) == 46: i++ end
     end
-    if ok == false: ret _YR { value = "", ok = false } end
+    if ok == false:
+        mem.Free(cur as void*)
+        ret _literal("", 0, false)
+    end
     ret _YR { value = cur, ok = true }
+end
+
+func _lookup(text: str, path: str): _YR:
+    doc := _parse_document(text).value
+    r := _resolve_path(doc, path)
+    mem.Free(doc as void*)
+    ret r
 end
 
 func _count_elems(s: str, is_obj: bool): int:
@@ -1140,20 +1154,36 @@ func _dump_indent(sb &: str.StringBuilder, unit: str, depth: int):
     end
 end
 
+func _unescape_span(s: str, start: int, cnt: int): str:
+    inner := s.Substr(start, cnt)
+    out := _json_unescape(inner)
+    mem.Free(inner as void*)
+    ret out
+end
+
+func _dump_string(sb &: str.StringBuilder, raw: str):
+    if _needs_quote(raw):
+        quoted := _json_str_literal(raw)
+        str.BufAppend(sb, quoted)
+        mem.Free(quoted as void*)
+    else:
+        str.BufAppend(sb, raw)
+    end
+end
+
 func _dump_scalar(s: str, n: int, i: int, sb &: str.StringBuilder): int:
     bp := _bp(s)
     if i < n and _ub(bp, i) == 34:
         e := _cstr_end(s, n, i)
-        raw := _json_unescape(s.Substr(i + 1, e - i - 2))
-        if _needs_quote(raw):
-            str.BufAppend(sb, _json_str_literal(raw))
-        else:
-            str.BufAppend(sb, raw)
-        end
+        raw := _unescape_span(s, i + 1, e - i - 2)
+        _dump_string(sb, raw)
+        mem.Free(raw as void*)
         ret e
     end
     e := _cval_end(s, n, i)
-    str.BufAppend(sb, s.Substr(i, e - i))
+    piece := s.Substr(i, e - i)
+    str.BufAppend(sb, piece)
+    mem.Free(piece as void*)
     ret e
 end
 
@@ -1198,15 +1228,12 @@ func _dump_block(s: str, n: int, i0: int, sb &: str.StringBuilder, unit: str, de
         until p < n:
             p = _cws(s, n, p)
             ke := _cstr_end(s, n, p)
-            keyraw := _json_unescape(s.Substr(p + 1, ke - p - 2))
+            keyraw := _unescape_span(s, p + 1, ke - p - 2)
             if first == false: str.BufAppendChar(sb, 10) end
             first = false
             _dump_indent(sb, unit, depth)
-            if _needs_quote(keyraw):
-                str.BufAppend(sb, _json_str_literal(keyraw))
-            else:
-                str.BufAppend(sb, keyraw)
-            end
+            _dump_string(sb, keyraw)
+            mem.Free(keyraw as void*)
             str.BufAppendChar(sb, 58)
             p = _cws(s, n, ke)
             if p < n and _ub(bp, p) == 58: p++ end

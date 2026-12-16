@@ -17,6 +17,7 @@ import compress
 import encoding
 import os
 import str
+import time
 import tls
 
 const ALGO_RSA_SHA256 := 0x0103
@@ -190,9 +191,32 @@ func new_debug_key(path: str):
     mut algo := 0
     signature := sign_data(key_pem, tbs, algo)
     cert := der_join(0x30, [tbs, algorithm, bit_string(signature)])
-    if os.WriteFile(path, key_pem + pem("CERTIFICATE", cert)) < 0:
+    content := key_pem + pem("CERTIFICATE", cert)
+    partial := path + ".partial"
+    if os.WriteFile(partial, content) < 0 or os.FileSize(partial) != content.Len() as i64 or
+        os.Move(partial, path) != 0:
+        _gone := os.Remove(partial)
         Fail("cannot write " + path)
     end
+end
+
+func create_debug_key(dir: str, path: str):
+    lock := dir + "/debug.lock"
+    mut waited := 0
+    until os.Mkdir(lock) != 0:
+        if os.Exists(path):
+            ret
+        end
+        if waited >= 300:
+            Fail("another build holds " + lock + "; delete it if none is running")
+        end
+        time.Sleep(100)
+        waited++
+    end
+    if not os.Exists(path):
+        new_debug_key(path)
+    end
+    _gone := os.Rmdir(lock)
 end
 
 func DebugSigner(): Signer:
@@ -204,15 +228,17 @@ func DebugSigner(): Signer:
     path := dir + "/debug.pem"
     if not os.Exists(path):
         os.MkdirAll(dir)
-        new_debug_key(path)
+        create_debug_key(dir, path)
     end
     ret LoadSigner(path, path)
 end
 
 func LoadSigner(key_path: str, cert_path: str): Signer:
-    ret Signer {
+    signer := Signer {
         key_pem = os.ReadFile(key_path), cert = pem_body(os.ReadFile(cert_path), "CERTIFICATE")
     }
+    check_pair(signer)
+    ret signer
 end
 
 func element_size(b: compress.ByteBuf, at: int, content &: int): int:
@@ -243,6 +269,44 @@ func public_key_of(cert: compress.ByteBuf): compress.ByteBuf:
     end
     size := element_size(cert, field, inner)
     ret Slice(cert, field, size)
+end
+
+func holds_bytes(hay: compress.ByteBuf, needle: compress.ByteBuf): bool:
+    if needle.len == 0 or needle.len > hay.len:
+        ret false
+    end
+    repeat hay.len - needle.len + 1 in at:
+        mut same := true
+        repeat needle.len in i:
+            if At(hay, at + i) != At(needle, i):
+                same = false
+                break
+            end
+        end
+        if same:
+            ret true
+        end
+    end
+    ret false
+end
+
+func check_pair(signer: Signer):
+    key := tls.ParsePrivateKeyPEM(signer.key_pem)
+    if not key.ok:
+        Fail("cannot read the private key; give an unencrypted PEM key (RSA or P-256)")
+    end
+    mut half := compress.NewByteBufCap(600)
+    if key.pk_alg == 1:
+        compress.BufPushBytes(half, key.rsa_n.p, key.rsa_n.len)
+    else key.pk_alg == 2:
+        scalar := encoding.Base64EncodeBytes(key.ec_scalar.p, key.ec_scalar.len)
+        half = decode_base64(tls.EcdhP256PublicPoint(scalar))
+    else:
+        ret
+    end
+    if not holds_bytes(public_key_of(signer.cert), half):
+        Fail("the certificate does not belong to the private key")
+    end
 end
 
 func prefixed(content: compress.ByteBuf): compress.ByteBuf:

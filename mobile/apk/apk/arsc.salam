@@ -34,6 +34,7 @@ struct Entry:
     pub parent: str = ""
     pub items: Vector<str> = Vector {}
     pub texts: Vector<str> = Vector {}
+    pub derived: bool = false
 end
 
 struct Table:
@@ -50,11 +51,12 @@ func NewTable(): Table:
     }
 end
 
-func AddString(t &: Table, name: str, text: str):
+func AddString(t &: Table, name: str, text: str, config: str = ""):
     t.entries.Push(
         Entry {
             type_name = "string",
             name = name,
+            config = config,
             kind = ENTRY_VALUE,
             value = Value { kind = TYPE_STRING, text = text }
         }
@@ -123,7 +125,7 @@ func scan_values(t &: Table, file: str, config: str):
                     }
                 )
             else str.Equals(tag, "string"):
-                AddString(t, name, xml.Text(doc, node))
+                AddString(t, name, xml.Text(doc, node), config)
             else:
                 Fail("unsupported resource <" + tag + "> in " + file)
             end
@@ -150,7 +152,8 @@ func add_style(t &: Table, doc: xml.Document, node: int, name: str, config: str)
         kind = ENTRY_STYLE,
         parent = entry.parent,
         items = Vector {} as Vector<str>,
-        texts = Vector {} as Vector<str>
+        texts = Vector {} as Vector<str>,
+        derived = true
     }
     mut has_newer := false
     repeat xml.ChildCount(doc, node) in i:
@@ -356,6 +359,25 @@ func string_types(t: Table): compress.ByteBuf:
     ret PoolChunk(p)
 end
 
+func find_entry(t: Table, type_name: str, name: str, config: str): int:
+    mut fallback := -1
+    repeat t.entries.Len() in i:
+        e := t.entries.Get(i)
+        if not str.Equals(e.type_name, type_name) or not str.Equals(e.name, name) or not str.Equals(
+            e.config, config
+        ):
+            continue
+        end
+        if not e.derived:
+            ret i
+        end
+        if fallback < 0:
+            fallback = i
+        end
+    end
+    ret fallback
+end
+
 func type_chunks(out &: compress.ByteBuf, t: Table, index: int, keys &: Pool, values &: Pool):
     type_name := t.types.Get(index)
     names := t.names.Get(index)
@@ -386,19 +408,12 @@ func type_chunks(out &: compress.ByteBuf, t: Table, index: int, keys &: Pool, va
         mut offsets := compress.NewByteBufCap(64)
         mut data := compress.NewByteBufCap(256)
         each name in names:
-            mut found := false
-            each e in t.entries:
-                if str.Equals(e.type_name, type_name) and str.Equals(
-                    e.name, name
-                ) and str.Equals(e.config, config):
-                    Put32(offsets, data.len)
-                    put_entry(data, t, e, Intern(keys, name), values)
-                    found = true
-                    break
-                end
-            end
-            if not found:
+            at := find_entry(t, type_name, name, config)
+            if at < 0:
                 Put32(offsets, -1)
+            else:
+                Put32(offsets, data.len)
+                put_entry(data, t, t.entries.Get(at), Intern(keys, name), values)
             end
         end
         header := 84

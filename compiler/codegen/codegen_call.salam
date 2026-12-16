@@ -1434,9 +1434,43 @@ func call_member(
     ret call_method(g, s, a, n, obj, callee, objts)
 end
 
-func arg_has_effect(a &: at.Ast, n: int, depth: int): bool:
-    if n == 0 or depth > 64:
+func cg_lit_default_has_effect(s &: sm.Sema, a &: at.Ast, n: int, depth: int): bool:
+    nn := at.Get(a, n)
+    mut ssym := 0
+    if nn.sema_type >= 0 and sm.TypeAt(s, nn.sema_type).kind == sm.TY_STRUCT:
+        ssym = sm.TypeAt(s, nn.sema_type).decl
+    end
+    if ssym == 0:
+        ssym = struct_by_name(s, nn.name)
+    end
+    if ssym == 0:
         ret false
+    end
+    msc := sm.ScopeAt(s, sm.SymAt(s, ssym).members)
+    repeat msc.symbols.Len() in i:
+        f := sm.SymAt(s, msc.symbols.Get(i))
+        if f.kind != sm.SYM_FIELD or f.decl == 0 or at.Get(a, f.decl).a == 0:
+            continue
+        end
+        mut given := false
+        each fiid in nn.list:
+            if str.Equals(at.Get(a, fiid).name, f.name):
+                given = true
+            end
+        end
+        if not given and arg_has_effect(s, a, at.Get(a, f.decl).a, depth + 1):
+            ret true
+        end
+    end
+    ret false
+end
+
+func arg_has_effect(s &: sm.Sema, a &: at.Ast, n: int, depth: int): bool:
+    if n == 0:
+        ret false
+    end
+    if depth > 64:
+        ret true
     end
     nn := at.Get(a, n)
     k := nn.kind
@@ -1446,15 +1480,18 @@ func arg_has_effect(a &: at.Ast, n: int, depth: int): bool:
     if k == at.AST_CALL or k == at.AST_ASSIGN or k == at.AST_INCDEC:
         ret true
     end
+    if k == at.AST_STRUCT_LIT and cg_lit_default_has_effect(s, a, n, depth):
+        ret true
+    end
     if arg_has_effect(
-        a, nn.a, depth + 1
+        s, a, nn.a, depth + 1
     ) or arg_has_effect(
-        a, nn.b, depth + 1
-    ) or arg_has_effect(a, nn.c, depth + 1) or arg_has_effect(a, nn.d, depth + 1):
+        s, a, nn.b, depth + 1
+    ) or arg_has_effect(s, a, nn.c, depth + 1) or arg_has_effect(s, a, nn.d, depth + 1):
         ret true
     end
     each c in nn.list:
-        if arg_has_effect(a, c, depth + 1):
+        if arg_has_effect(s, a, c, depth + 1):
             ret true
         end
     end
@@ -1462,8 +1499,11 @@ func arg_has_effect(a &: at.Ast, n: int, depth: int): bool:
 end
 
 func arg_reads_state(a &: at.Ast, n: int, depth: int): bool:
-    if n == 0 or depth > 64:
+    if n == 0:
         ret false
+    end
+    if depth > 64:
+        ret true
     end
     nn := at.Get(a, n)
     k := nn.kind
@@ -1486,17 +1526,17 @@ func arg_reads_state(a &: at.Ast, n: int, depth: int): bool:
     ret false
 end
 
-func call_order_upto(a &: at.Ast, n: int): int:
-    ret cg_order_upto(a, at.Get(a, n).list)
+func call_order_upto(s &: sm.Sema, a &: at.Ast, n: int): int:
+    ret cg_order_upto(s, a, at.Get(a, n).list)
 end
 
-func cg_order_upto(a &: at.Ast, args: Vector<int>): int:
+func cg_order_upto(s &: sm.Sema, a &: at.Ast, args: Vector<int>): int:
     if args.Len() < 2:
         ret -1
     end
     mut last_effect := -1
     repeat args.Len() in i:
-        if arg_has_effect(a, args.Get(i), 0):
+        if arg_has_effect(s, a, args.Get(i), 0):
             last_effect = i
         end
     end
@@ -1568,11 +1608,11 @@ func cg_hold_before_flush(
     args := at.Get(a, n).list
     mut last := -1
     repeat args.Len() in i:
-        if not g.arg_ovr.Has(args.Get(i)) and arg_has_effect(a, args.Get(i), 0):
+        if not g.arg_ovr.Has(args.Get(i)) and arg_has_effect(s, a, args.Get(i), 0):
             last = i
         end
     end
-    callee_effect := callee != 0 and arg_has_effect(a, callee, 0)
+    callee_effect := callee != 0 and arg_has_effect(s, a, callee, 0)
     if last < 0 and not callee_effect:
         ret ""
     end
@@ -1589,7 +1629,7 @@ func cg_hold_before_flush(
         if g.arg_ovr.Has(argid):
             continue
         end
-        effect := arg_has_effect(a, argid, 0)
+        effect := arg_has_effect(s, a, argid, 0)
         if (cg_param_is_ref(s, a, sig, j) and not cg_temp_ref(a, argid)) or
             not cg_can_hold_arg(a, argid):
             if effect:
@@ -1755,12 +1795,12 @@ func cg_call_late(g &: Cg, s &: sm.Sema, a &: at.Ast, n: int): str:
     args := at.Get(a, n).list
     mut last := -1
     repeat args.Len() in i:
-        if arg_has_effect(a, args.Get(i), 0):
+        if arg_has_effect(s, a, args.Get(i), 0):
             last = i
         end
     end
     recv := cg_moving_receiver(s, a, n)
-    mut late := recv != 0 and (last >= 0 or arg_has_effect(a, recv, 0))
+    mut late := recv != 0 and (last >= 0 or arg_has_effect(s, a, recv, 0))
     if last >= 0:
         each arg in args:
             if cg_late_ref(a, arg) and cg_moves(s, a, arg):
@@ -1782,7 +1822,7 @@ func cg_call_late(g &: Cg, s &: sm.Sema, a &: at.Ast, n: int): str:
         if cg_ref_place(a, arg):
             pre += cg_hold_place(g, s, a, arg, n, held)
         else j <= last and not g.arg_ovr.Has(arg) and cg_can_hold_arg(a, arg) and
-            (arg_has_effect(a, arg, 0) or arg_reads_state(a, arg, 0)):
+            (arg_has_effect(s, a, arg, 0) or arg_reads_state(a, arg, 0)):
             pre += cg_hold_arg(g, s, a, arg, held)
         end
     end
@@ -1795,7 +1835,7 @@ func cg_call(g &: Cg, s &: sm.Sema, a &: at.Ast, n: int): str:
     if str.Len(late) > 0:
         ret cg_vec_here(g, a, n, late)
     end
-    upto := call_order_upto(a, n)
+    upto := call_order_upto(s, a, n)
     if upto >= 0:
         ordered := cg_call_ordered(g, s, a, n, upto)
         if str.Len(ordered) > 0:

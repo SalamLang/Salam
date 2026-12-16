@@ -6,11 +6,31 @@ phone only shows them and sends touch, keyboard and lifecycle events.
 
 ## Build and run
 
-You need a `salam` compiler, the Android SDK with an NDK, and a JDK 21.
+You need a `salam` compiler and the Android NDK. A release archive or a binary
+package needs no JDK, no Gradle and no SDK build tools: the Java side of the app
+is compiled when Salam is released, and Salam writes and signs the APK itself.
 
-The build looks for the SDK in `ANDROID_HOME`, `ANDROID_SDK_ROOT`, then the
-folder Android Studio uses. When `JAVA_HOME` is not set it looks for a JDK 21
-from the system, Homebrew or Android Studio before trying `java` on the `PATH`.
+The NDK is taken from `ANDROID_NDK_HOME`, or from the `ndk` folder of the SDK
+in `ANDROID_HOME`, `ANDROID_SDK_ROOT` or the folder Android Studio uses. An
+unpacked NDK download with `ANDROID_NDK_HOME` set is enough. Without `adb`,
+copy `app.apk` to the phone and open it to install it.
+
+A debug key is made on the first build and kept in `~/.salam/android`. Keep it:
+a phone only updates an app that is signed with the same key. `--key KEY.pem
+--cert CERT.pem` sign with your own key (RSA or P-256, not encrypted). Such a
+pair is made with:
+
+```
+openssl req -x509 -newkey rsa:2048 -nodes -keyout key.pem -out cert.pem -days 10000 -subj /CN=Me
+```
+
+Gradle is still used for `--aab`, `--keystore`, `--min-sdk` below 24, and with
+`--gradle`. It needs the Android SDK and a JDK 21. When `JAVA_HOME` is not set
+the build looks for a JDK 21 from the system, Homebrew or Android Studio before
+trying `java` on the `PATH`. A source checkout, and a package built from source
+(Homebrew, the AUR `salamlang` package), also uses Gradle until
+`tools/bash/build-android-dex.sh` (which needs that JDK) has compiled the Java
+side once. The build says so when it falls back to Gradle.
 
 ```
 salam run --platform=android app.salam -o out
@@ -41,7 +61,9 @@ emulator and starts it. Other options:
 | `--icon-bg "#2A6DF4"` | background colour of the adaptive icon (default white) |
 | `--splash-color "#101820"` | launch screen colour (default white, black in the dark theme) |
 | `--splash-icon logo.png` | launch screen icon (default: `--icon`) |
-| `--release --keystore my.jks --keystore-pass P --key-alias A` | signed release APK |
+| `--release --key key.pem --cert cert.pem` | release APK signed with your key |
+| `--release --keystore my.jks --keystore-pass P --key-alias A` | release APK signed with a Java keystore (Gradle) |
+| `--gradle` | build with Gradle instead of the Salam packager |
 | `--aab` | App Bundle for Google Play |
 
 Ready made apps that use the camera, files, biometrics, permissions and device
@@ -49,20 +71,21 @@ details are in [examples/mobile](../examples/mobile/README.md).
 
 ## Size
 
-The build prints the size of each library and of the APK. For the counter example (arm64-v8a,
-release build), measured with the Android 28.2 NDK:
+The build prints the size of each library and of the APK. For the counter example
+(`tests/en/ui/counter.salam`, release build), packaged by Salam (not Gradle) and
+measured with the NDK 30.0.16248370, sizes in bytes:
 
-| build | libsalamapp.so | APK |
+| arm64-v8a build | libsalamapp.so | APK |
 | --- | --- | --- |
-| `-O2`, symbols kept (`--no-strip`) | 2,299,560 | 1,510,491 |
-| `-O2`, stripped (release default) | 1,929,040 | 1,510,491 |
-| `--size` (`-Oz`, `--icf=all`, stripped) | 1,545,224 | 1,320,175 |
+| `-O2`, symbols kept (`--no-strip`) | 3,071,528 | 1,773,523 |
+| `-O2`, stripped (release default) | 2,656,688 | 1,683,704 |
+| `--size` (`-Oz`, `--icf=all`, stripped) | 2,443,376 | 1,552,112 |
 
-Gradle strips the library when it packs the APK, so stripping in the build only changes the
-`.so` on disk. `--size` is what shrinks the APK, by about 13 percent. With `--abi all` and
-`--size` one APK holds all three libraries and is 2,657,036 bytes; with `--split` the APKs are
-1,320,175 (arm64-v8a), 1,341,526 (armeabi-v7a) and 1,331,695 (x86_64) bytes. Check what a
-library was built for with `file out/project/app/src/main/jniLibs/x86_64/libsalamapp.so`.
+`--size` makes this APK about 8 percent smaller than the default. With `--abi all`
+and `--size` one APK holds all three libraries and is 3,354,466 bytes; with
+`--split` the APKs are 1,552,112 (arm64-v8a), 1,558,420 (armeabi-v7a) and
+1,553,156 (x86_64) bytes. Check what a library was built for with
+`file out/project/app/src/main/jniLibs/x86_64/libsalamapp.so`.
 
 ## Version, identity and salam.toml
 
@@ -70,7 +93,7 @@ library was built for with `file out/project/app/src/main/jniLibs/x86_64/libsala
 | --- | --- | --- |
 | `--version 1.2.0` | `versionName` | `CFBundleShortVersionString` |
 | `--build 7` | `versionCode` | `CFBundleVersion` |
-| `--min-sdk 26` / `--min-ios 16.0` | `minSdk` (21 or more) | `MinimumOSVersion` and the compile target (15.0) |
+| `--min-sdk 26` / `--min-ios 16.0` | `minSdk` (24 by default, 21 or more) | `MinimumOSVersion` and the compile target (15.0) |
 | `--target-sdk 35` | `targetSdk` | |
 | `--orientation portrait\|landscape\|auto` | `screenOrientation` | supported orientations |
 | `--category productivity` | `appCategory` (game, social, productivity, music, video, photo, news, maps) | `LSApplicationCategoryType` (also utilities, education, finance, health, lifestyle, travel, weather, business, entertainment, sports, books, food, reference) |

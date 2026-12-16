@@ -15,8 +15,7 @@ single `page:` file next to a `salam.toml`.
 
 ## Run one
 
-You need a `salam` compiler and, for Android, the Android SDK with an NDK and a
-JDK 21. See [docs/MOBILE.md](../../docs/MOBILE.md).
+You need a `salam` compiler and, for Android, the Android NDK. See [docs/MOBILE.md](../../docs/MOBILE.md).
 
 ```sh
 cd examples/mobile/gallery

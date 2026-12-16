@@ -45,6 +45,8 @@
  *   --offline          Cache only (the default); cannot be combined with
  *                      --online or --refresh.
  *   --include-bots     Keep bots.
+ *   --all-refs         Count the commits of every branch and tag, not only the
+ *                      history of HEAD.
  *   --addresses FILE   Write every distinct address with its commit count and
  *                      the account given to it (clear addresses: keep the file
  *                      private), or "-" for none.
@@ -58,6 +60,7 @@ import collections
 import crypto
 import filepath
 import fs
+import mem
 import net.http
 import os
 import os.process
@@ -120,6 +123,7 @@ struct Options:
     pub refresh: bool = false
     pub offline: bool = false
     pub include_bots: bool = false
+    pub all_refs: bool = false
     pub write_addresses_to: str = ""
     pub list_typos: bool = false
     pub bad_arg: str = ""
@@ -182,6 +186,36 @@ struct Accounts:
     end
 end
 
+/* Free() releases only a container, so its owned strings are freed here. */
+func drop_strs(v: Vector<str>):
+    each s in v:
+        mem.Free(s as void*)
+    end
+    v.Free()
+end
+
+func drop_keys(m: HashMap<str, bool>):
+    each key, _ in m:
+        mem.Free(key as void*)
+    end
+    m.Free()
+end
+
+func drop_values(m: HashMap<str, str>):
+    each _, value in m:
+        mem.Free(value as void*)
+    end
+    m.Free()
+end
+
+/* Only the Authorization value is built at run time; the rest are literals. */
+func drop_headers(h: HashMap<str, str>):
+    if h.Has("Authorization"):
+        mem.Free(h.Get("Authorization") as void*)
+    end
+    h.Free()
+end
+
 func main:
     try:
         mut opts := parse_options(os.Args())
@@ -202,7 +236,7 @@ func main:
         end
         origin := origin_repository(unique.Get(0))
 
-        rows := read_address_rows(unique)
+        rows := read_address_rows(unique, opts.all_refs)
         defer rows.Free()
         println "Addresses in history: " + str.FromInt(rows.Len() as i64)
 
@@ -238,7 +272,7 @@ func main:
             write_addresses(rows, accounts, opts.write_addresses_to)
         end
 
-        authors := generate_authors(unique, opts.include_bots, accounts)
+        authors := generate_authors(unique, opts.include_bots, opts.all_refs, accounts)
         write_authors(authors, opts.output)
         authors.Free()
 
@@ -288,6 +322,8 @@ func parse_options(args: Vector<str>): Options:
             opts.offline = true
         else arg == "--include-bots":
             opts.include_bots = true
+        else arg == "--all-refs":
+            opts.all_refs = true
         else (arg == "--addresses" or arg == "--audit") and next_arg != "":
             opts.write_addresses_to = next_arg
             i++
@@ -512,7 +548,7 @@ func load_cache(path: str): Accounts throw:
 
     text := fs.ReadText(path)
     lines := str.Split(text, "\n")
-    defer lines.Free()
+    defer drop_strs(lines)
 
     mut bad := 0
     each line in lines:
@@ -531,7 +567,7 @@ end
 /* Take one cache line into the accounts; false when it cannot be read. */
 func read_cache_line(entry: str, accounts &: Accounts): bool:
     fields := split_fields(entry)
-    defer fields.Free()
+    defer drop_strs(fields)
     if fields.Len() < 2:
         ret false
     end
@@ -541,7 +577,7 @@ func read_cache_line(entry: str, accounts &: Accounts): bool:
         if fields.Len() < 3:
             ret false
         end
-        accounts.names.Put(fields.Get(1), fields.Get(2))
+        accounts.names.Put(str.Clone(fields.Get(1)), str.Clone(fields.Get(2)))
         ret true
     end
 
@@ -549,9 +585,9 @@ func read_cache_line(entry: str, accounts &: Accounts): bool:
     if not all_digits(fields.Get(1)) or not is_cache_key(key):
         ret false
     end
-    accounts.by_address.Put(key, fields.Get(1))
+    accounts.by_address.Put(str.Clone(key), str.Clone(fields.Get(1)))
     if fields.Len() >= 3 and str.StartsWith(fields.Get(2), "="):
-        accounts.names.Put(fields.Get(1), str.Substr(fields.Get(2), 1, fields.Get(2).Len() - 1))
+        accounts.names.Put(str.Clone(fields.Get(1)), str.Substr(fields.Get(2), 1, fields.Get(2).Len() - 1))
     end
     ret true
 end
@@ -571,7 +607,7 @@ func save_cache(path: str, accounts: Accounts) throw:
     str.BufAppend(file, "# A plain run reproduces the same AUTHORS from this file alone.\n\n")
 
     lines := Vector {} as Vector<str>
-    defer lines.Free()
+    defer drop_strs(lines)
     each key, account in accounts.by_address:
         mut line := key + "\t" + account
         name := accounts.Name(account)
@@ -587,7 +623,7 @@ func save_cache(path: str, accounts: Accounts) throw:
     end
 
     names := Vector {} as Vector<str>
-    defer names.Free()
+    defer drop_strs(names)
     each account, name in accounts.names:
         names.Push("@name\t" + account + "\t" + clean_name(name))
     end
@@ -721,7 +757,7 @@ end
 /* Accounts that still need a profile name, with duplicates dropped. */
 func collect_pending(accounts: Accounts, into &: Vector<str>):
     seen := HashMap {} as HashMap<str, bool>
-    defer seen.Free()
+    defer drop_keys(seen)
     /* The key is the address; the account id is the value. */
     each _, account in accounts.by_address:
         if seen.Has(account):
@@ -762,7 +798,7 @@ func api_get(url: str): http.Response:
     if token != "":
         headers.Put("Authorization", "Bearer " + token)
     end
-    defer headers.Free()
+    defer drop_headers(headers)
     ret http.GetWith(url, headers)
 end
 
@@ -859,8 +895,9 @@ func origin_repository(directory: str): str:
 end
 
 /* Every commit's address and name, as git recorded them. */
-func get_authors(repository: str): (Vector<str>, Vector<str>) throw:
-    res := git(repository, ["log", "--all", "--no-merges", "--use-mailmap", "--format=%aE%x09%aN"])
+func get_authors(repository: str, all_refs: bool): (Vector<str>, Vector<str>) throw:
+    revisions := all_refs ? "--all" : "HEAD"
+    res := git(repository, ["log", revisions, "--no-merges", "--use-mailmap", "--format=%aE%x09%aN"])
     defer res.Free()
     if not res.started or not res.status.exited or res.status.code != 0:
         throw "Could not read " + repository + ": " + first_line(res.stderr)
@@ -884,7 +921,7 @@ func get_authors(repository: str): (Vector<str>, Vector<str>) throw:
             names.Push(name)
         end
     end
-    lines.Free()
+    drop_strs(lines)
     ret emails, names
 end
 
@@ -898,7 +935,7 @@ end
  * give different keys, and an unmapped address never joins a mapped one.
  */
 func generate_authors(
-    repositories: Vector<str>, include_bots: bool, accounts: Accounts
+    repositories: Vector<str>, include_bots: bool, all_refs: bool, accounts: Accounts
 ): Vector<Author>:
     commit_counts := HashMap {} as HashMap<str, int>
     name_counts := NameCounts {}
@@ -918,7 +955,7 @@ func generate_authors(
     each repository in repositories:
         println "Processing: " + repository
         try:
-            emails, names := get_authors(repository)
+            emails, names := get_authors(repository, all_refs)
             repeat emails.Len() in i:
                 email := emails.Get(i)
                 name := names.Get(i)
@@ -1012,7 +1049,7 @@ func generate_authors(
             end
         end
     end
-    unrelated.Free()
+    drop_keys(unrelated)
 
     /*
      * One row per person. The account key settles who is who wherever the cache
@@ -1072,12 +1109,12 @@ func generate_authors(
     names_per_address.Free()
     names_of_account.Free()
     per_address.Free()
-    address_order.Free()
     name_of.Free()
-    bot_keys.Free()
-    owner.Free()
-    merged.Free()
-    key_order.Free()
+    drop_keys(bot_keys)
+    drop_values(owner)
+    drop_values(merged)
+    drop_strs(address_order)
+    drop_strs(key_order)
     name_counts.Free()
     commit_counts.Free()
 
@@ -1270,13 +1307,13 @@ end
  * addresses are the same person: the identity file answers that for the ones it
  * knows, and address_owner below answers it for a typo of one it knows.
  */
-func read_address_rows(repositories: Vector<str>): Vector<AddressRow> throw:
+func read_address_rows(repositories: Vector<str>, all_refs: bool): Vector<AddressRow> throw:
     counts := HashMap {} as HashMap<str, int>
     names := HashMap {} as HashMap<str, str>
     order := Vector {} as Vector<str>
 
     each repository in repositories:
-        emails, used := try get_authors(repository)
+        emails, used := try get_authors(repository, all_refs)
         repeat emails.Len() in i:
             email := emails.Get(i)
             if not counts.Has(email):
@@ -1293,13 +1330,13 @@ func read_address_rows(repositories: Vector<str>): Vector<AddressRow> throw:
     each email in order:
         rows.Push(AddressRow {
             email = str.Clone(email),
-            name = names.GetOr(email, ""),
+            name = str.Clone(names.GetOr(email, "")),
             commits = counts.GetOr(email, 0)
         })
     end
 
-    order.Free()
-    names.Free()
+    drop_strs(order)
+    drop_values(names)
     counts.Free()
 
     sort.StableSortBy(
@@ -1610,7 +1647,7 @@ func find_repositories(directory: str): Vector<str>:
         end
     end
 
-    pending.Free()
+    drop_strs(pending)
     visited.Free()
     ret repositories
 end

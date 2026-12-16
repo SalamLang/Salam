@@ -1,0 +1,265 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package apk
+
+import compress
+import encoding.xml
+import str
+
+const ANDROID_URI := "http://schemas.android.com/apk/res/android"
+
+struct Extra:
+    pub element: str = ""
+    pub name: str = ""
+    pub value: str = ""
+    pub android: bool = true
+end
+
+struct Field:
+    pub id: int = 0
+    pub name: str = ""
+    pub raw: str = ""
+    pub value: Value = Value {}
+end
+
+struct Xml:
+    pub strings: Pool = Pool {}
+    pub body: compress.ByteBuf = compress.ByteBuf {}
+    pub ids: Vector<int> = Vector {}
+end
+
+func is_namespace(a: xml.Attribute): bool:
+    ret str.Equals(a.name, "xmlns") or str.Equals(a.prefix, "xmlns")
+end
+
+func wanted_ids(doc: xml.Document, node: int, extras: Vector<Extra>, names &: Vector<str>):
+    if not xml.IsElement(doc, node):
+        ret
+    end
+    repeat xml.AttributeCount(doc, node) in i:
+        a := xml.AttributeAt(doc, node, i)
+        if str.Equals(a.prefix, "android") and not holds_name(names, a.local):
+            names.Push(a.local)
+        end
+    end
+    each e in extras:
+        tag := xml.Name(doc, node)
+        here := str.Equals(e.element, tag) or str.Equals(tag, "manifest") and str.Equals(
+            e.element, "uses-sdk"
+        )
+        if e.android and here and not holds_name(names, e.name):
+            names.Push(e.name)
+        end
+    end
+    repeat xml.ChildCount(doc, node) in i:
+        wanted_ids(doc, xml.ChildAt(doc, node, i), extras, names)
+    end
+end
+
+func holds_name(list: Vector<str>, s: str): bool:
+    each item in list:
+        if str.Equals(item, s):
+            ret true
+        end
+    end
+    ret false
+end
+
+func intern_ids(x &: Xml, names: Vector<str>):
+    mut last := 0
+    repeat names.Len():
+        mut best := ""
+        mut best_id := 0x7fffffff
+        each name in names:
+            id := AttrId(name)
+            if id == 0:
+                Fail("unknown attribute android:" + name)
+            end
+            if id > last and id < best_id:
+                best = name
+                best_id = id
+            end
+        end
+        Intern(x.strings, best)
+        x.ids.Push(best_id)
+        last = best_id
+    end
+end
+
+func chunk(x &: Xml, kind: int, size: int):
+    Put16(x.body, kind)
+    Put16(x.body, 16)
+    Put32(x.body, size)
+    Put32(x.body, 1)
+    Put32(x.body, -1)
+end
+
+func start_element(x &: Xml, tag: str, fields &: Vector<Field>): int:
+    sort_fields(fields)
+    name := Intern(x.strings, tag)
+    chunk(x, 0x0102, 36 + 20 * fields.Len())
+    Put32(x.body, -1)
+    Put32(x.body, name)
+    Put16(x.body, 20)
+    Put16(x.body, 20)
+    Put16(x.body, fields.Len())
+    Put16(x.body, 0)
+    Put16(x.body, 0)
+    Put16(x.body, 0)
+    each f in fields:
+        Put32(x.body, f.id != 0 ? Intern(x.strings, ANDROID_URI) : -1)
+        Put32(x.body, Intern(x.strings, f.name))
+        is_text := f.value.kind == TYPE_STRING
+        Put32(x.body, is_text ? Intern(x.strings, f.value.text) : -1)
+        Put16(x.body, 8)
+        Put8(x.body, 0)
+        Put8(x.body, f.value.kind)
+        Put32(x.body, is_text ? Intern(x.strings, f.value.text) : f.value.data)
+    end
+    ret name
+end
+
+func end_element(x &: Xml, name: int):
+    chunk(x, 0x0103, 24)
+    Put32(x.body, -1)
+    Put32(x.body, name)
+end
+
+func add_extras(fields &: Vector<Field>, t: Table, tag: str, extras: Vector<Extra>):
+    each e in extras:
+        if not str.Equals(e.element, tag):
+            continue
+        end
+        value := e.android ? Resolve(t, e.name, e.value) : Value {
+            kind = TYPE_STRING, text = e.value
+        }
+        fields.Push(
+            Field {
+                id = e.android ? AttrId(e.name) : 0,
+                name = e.name,
+                raw = e.value,
+                value = value
+            }
+        )
+    end
+end
+
+func uses_sdk(x &: Xml, t: Table, extras: Vector<Extra>):
+    mut fields := Vector {} as Vector<Field>
+    defer fields.Free()
+    add_extras(fields, t, "uses-sdk", extras)
+    if fields.Len() > 0:
+        end_element(x, start_element(x, "uses-sdk", fields))
+    end
+end
+
+func element(x &: Xml, doc: xml.Document, node: int, t: Table, extras: Vector<Extra>):
+    tag := xml.Name(doc, node)
+    mut fields := Vector {} as Vector<Field>
+    defer fields.Free()
+    repeat xml.AttributeCount(doc, node) in i:
+        a := xml.AttributeAt(doc, node, i)
+        if is_namespace(a):
+            continue
+        end
+        if str.Equals(a.prefix, "android"):
+            fields.Push(
+                Field {
+                    id = AttrId(a.local),
+                    name = a.local,
+                    raw = a.value,
+                    value = Resolve(t, a.local, a.value)
+                }
+            )
+        else:
+            fields.Push(
+                Field {
+                    name = a.name,
+                    raw = a.value,
+                    value = Value { kind = TYPE_STRING, text = a.value }
+                }
+            )
+        end
+    end
+    add_extras(fields, t, tag, extras)
+    name := start_element(x, tag, fields)
+    if str.Equals(tag, "manifest"):
+        uses_sdk(x, t, extras)
+    end
+    repeat xml.ChildCount(doc, node) in i:
+        child := xml.ChildAt(doc, node, i)
+        if xml.IsElement(doc, child):
+            element(x, doc, child, t, extras)
+        end
+    end
+    end_element(x, name)
+end
+
+func rank(f: Field): int:
+    ret f.id != 0 ? f.id : 0x7fffffff
+end
+
+func sort_fields(fields &: Vector<Field>):
+    mut i := 1
+    until i < fields.Len():
+        mut j := i
+        until j > 0 and rank(fields.Get(j - 1)) > rank(fields.Get(j)):
+            swap := fields.Get(j)
+            fields.Set(j, fields.Get(j - 1))
+            fields.Set(j - 1, swap)
+            j--
+        end
+        i++
+    end
+end
+
+func CompileXml(source: str, t: Table, extras: Vector<Extra>): compress.ByteBuf:
+    mut x := Xml {
+        strings = NewPool(), body = compress.NewByteBufCap(2048), ids = Vector {} as Vector<int>
+    }
+    try:
+        doc := xml.Parse(source)
+        root := xml.Root(doc)
+        mut names := Vector {} as Vector<str>
+        defer names.Free()
+        wanted_ids(doc, root, extras, names)
+        intern_ids(x, names)
+        prefix := Intern(x.strings, "android")
+        uri := Intern(x.strings, ANDROID_URI)
+        chunk(x, 0x0100, 24)
+        Put32(x.body, prefix)
+        Put32(x.body, uri)
+        element(x, doc, root, t, extras)
+        chunk(x, 0x0101, 24)
+        Put32(x.body, prefix)
+        Put32(x.body, uri)
+    catch e:
+        Fail("bad XML: " + e.message)
+    end
+    strings := PoolChunk(x.strings)
+    size := 8 + strings.len + 8 + 4 * x.ids.Len() + x.body.len
+    mut out := compress.NewByteBufCap(size + 16)
+    Put16(out, 0x0003)
+    Put16(out, 8)
+    Put32(out, size)
+    PutBuf(out, strings)
+    Put16(out, 0x0180)
+    Put16(out, 8)
+    Put32(out, 8 + 4 * x.ids.Len())
+    each id in x.ids:
+        Put32(out, id)
+    end
+    PutBuf(out, x.body)
+    ret out
+end

@@ -18,8 +18,11 @@ import str
 
 include lg "../logger.salam"
 include co "../sal_core.salam"
+include pth "../sal_path.salam"
 include lv "../llvmgen/llvmgen.salam"
 include nl "../nativelink/nativelink.salam"
+
+const ANDROID_PAGE := 0x4000
 
 func android_arch_ok(triple: str): bool:
     ta := tri_arch(triple)
@@ -50,7 +53,10 @@ func android_api(triple: str): int:
     if at < 0:
         ret 21
     end
-    rest := str.Substr(triple, at + 7, str.Len(triple) - at - 7)
+    mut rest := str.Substr(triple, at + 7, str.Len(triple) - at - 7)
+    if str.StartsWith(rest, "eabi"):
+        rest = str.Substr(rest, 4, str.Len(rest) - 4)
+    end
     mut n := 0
     repeat str.Len(rest) in i:
         c := byte_at(rest, i)
@@ -176,6 +182,15 @@ func android_builtins(sr: str, arch: str): str:
     ret base + "/" + best + "/lib/linux/libclang_rt.builtins-" + arch + "-android.a"
 end
 
+func android_unwind(builtins: str, arch: str): str:
+    if str.Len(builtins) == 0:
+        ret ""
+    end
+    dir := str.Equals(arch, "i686") ? "i386" : arch
+    path := pth.PathDir(builtins) + "/" + dir + "/libunwind.a"
+    ret os.Exists(path) ? path : ""
+end
+
 func android_dirs(o: lv.Options, dir: str, sr: str, arch: str): Vector<str>:
     mut d := Vector {} as Vector<str>
     each lp in o.lib_paths:
@@ -186,7 +201,18 @@ func android_dirs(o: lv.Options, dir: str, sr: str, arch: str): Vector<str>:
     ret d
 end
 
+func android_crt(shared: bool, begin: bool): str:
+    if shared:
+        ret begin ? "crtbegin_so.o" : "crtend_so.o"
+    end
+    ret begin ? "crtbegin_dynamic.o" : "crtend_android.o"
+end
+
 func android_link_ok(triple: str, o: lv.Options, why &: str): bool:
+    ret android_link_check(triple, o, false, why)
+end
+
+func android_link_check(triple: str, o: lv.Options, shared: bool, why &: str): bool:
     if not android_arch_ok(triple):
         why = co.Format1(
             "the built-in linker supports Android on aarch64, x86_64, armv7 (arm-linux-androideabi) and i686 only, not '%s'",
@@ -195,6 +221,10 @@ func android_link_ok(triple: str, o: lv.Options, why &: str): bool:
         ret false
     end
     arch := tri_arch(triple)
+    if shared and str.Equals(arch, "i686"):
+        why = "the built-in linker cannot build an Android shared library for 32-bit x86 yet: it would need text relocations, which Android refuses to load"
+        ret false
+    end
     sr := android_sysroot(o, arch)
     if str.Len(sr) == 0:
         why = "the built-in linker needs the Android NDK (set ANDROID_NDK_HOME or SALAM_ANDROID_NDK, or pass --sysroot), and none was found"
@@ -205,7 +235,7 @@ func android_link_ok(triple: str, o: lv.Options, why &: str): bool:
         why = "the Android NDK sysroot has no libc.so for this API level"
         ret false
     end
-    each need in ["crtbegin_dynamic.o", "crtend_android.o", "libc.so", "libm.so"]:
+    each need in [android_crt(shared, true), android_crt(shared, false), "libc.so", "libm.so"]:
         if not os.Exists(dir + "/" + need):
             why = co.Format1("the Android NDK sysroot has no '%s'", co.ArgStr(need))
             ret false
@@ -237,6 +267,12 @@ func android_link_ok(triple: str, o: lv.Options, why &: str): bool:
 end
 
 func native_link_android(lgr: lg.Logger, obj: str, exe: str, o: lv.Options, triple: str): int:
+    ret native_link_android_as(lgr, obj, exe, o, triple, false)
+end
+
+func native_link_android_as(
+    lgr: lg.Logger, obj: str, out: str, o: lv.Options, triple: str, shared: bool
+): int:
     arch := tri_arch(triple)
     sr := android_sysroot(o, arch)
     dir := android_lib_dir(sr, arch, android_api(triple))
@@ -249,10 +285,15 @@ func native_link_android(lgr: lg.Logger, obj: str, exe: str, o: lv.Options, trip
     if o.protect:
         l.strip = true
     end
-    nl.SetDynamic(l, android_interp(arch))
-    nl.SetPie(l)
+    if shared:
+        nl.SetShared(l, pth.PathBase(out))
+    else:
+        nl.SetDynamic(l, android_interp(arch))
+        nl.SetPie(l)
+    end
     nl.SetRelroPad(l)
-    nl.AddInput(l, dir + "/crtbegin_dynamic.o")
+    nl.SetMinPageSize(l, ANDROID_PAGE)
+    nl.AddInput(l, dir + "/" + android_crt(shared, true))
     nl.AddInput(l, obj)
     each eo in o.extra_objects:
         nl.AddInput(l, eo)
@@ -270,14 +311,27 @@ func native_link_android(lgr: lg.Logger, obj: str, exe: str, o: lv.Options, trip
         end
         nl.AddInput(l, glibc_lib(dirs, spec, kind))
     end
+    if shared:
+        each extra in ["android", "log"]:
+            path := glibc_lib(dirs, extra, "")
+            if os.Exists(path):
+                nl.AddInput(l, path)
+            end
+        end
+    end
     nl.AddInput(l, dir + "/libm.so")
     if os.Exists(dir + "/libdl.so"):
         nl.AddInput(l, dir + "/libdl.so")
     end
     nl.AddInput(l, dir + "/libc.so")
-    nl.AddInput(l, android_builtins(sr, arch))
-    nl.AddInput(l, dir + "/crtend_android.o")
-    if not nl.Link(l, exe):
+    builtins := android_builtins(sr, arch)
+    nl.AddInput(l, builtins)
+    unwind := android_unwind(builtins, arch)
+    if str.Len(unwind) > 0:
+        nl.AddInput(l, unwind)
+    end
+    nl.AddInput(l, dir + "/" + android_crt(shared, false))
+    if not nl.Link(l, out):
         lg.Log(lgr, lg.PH_DRIVER, lg.LOG_ERROR, nl.Error(l))
         ret 1
     end

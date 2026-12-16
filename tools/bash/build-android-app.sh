@@ -11,7 +11,7 @@
 #       [--aab] [--keystore FILE --keystore-pass P --key-alias A --key-pass P]
 #       [--fonts DIR] [--assets DIR] [--permission NAME]... [--scheme NAME]...
 #       [--link-host HOST]... [--no-apk] [--run] [--key KEY.pem --cert CERT.pem]
-#       [--gradle]
+#       [--gradle] [--native]
 #
 # The APK is written and signed by the packager in mobile/apk, from the
 # prebuilt shell in mobile/host/android/dex, so no JDK, Gradle or SDK build
@@ -122,6 +122,7 @@ KEYPASS=
 KEYPEM=
 CERTPEM=
 GRADLE=0
+NATIVE=0
 while [ $# -gt 0 ]; do
     case $1 in
     --out)
@@ -232,6 +233,10 @@ while [ $# -gt 0 ]; do
     --cert)
         CERTPEM=$2
         shift 2
+        ;;
+    --native)
+        NATIVE=1
+        shift
         ;;
     --gradle)
         GRADLE=1
@@ -611,21 +616,45 @@ for abi in $ABIS; do
             --output="$work/app" --log-level=warn
     )
     CC=$BIN/$clang-clang
-    for f in "$work"/.salam-build/*.c; do
-        "$CC" $OPT -w -fPIC -fno-strict-aliasing -ffunction-sections -fdata-sections \
-            -Dmain=salam_app_main -I"$work/.salam-build" -c "$f" -o "$work/obj/$(basename "$f").o"
-    done
+    lib="$OUT/project/app/src/main/jniLibs/$abi"
+    mkdir -p "$lib"
+    if [ "$NATIVE" = 0 ]; then
+        for f in "$work"/.salam-build/*.c; do
+            "$CC" $OPT -w -fPIC -fno-strict-aliasing -ffunction-sections -fdata-sections \
+                -Dmain=salam_app_main -I"$work/.salam-build" -c "$f" -o "$work/obj/$(basename "$f").o"
+        done
+    fi
+    sqlite_dir=
     if grep -q 'sqlite3_open' "$work"/.salam-build/*.c 2>/dev/null; then
         sqlite_dir=$(fetch_sqlite)
         "$CC" $OPT -fPIC -w -DSQLITE_THREADSAFE=1 -DSQLITE_OMIT_LOAD_EXTENSION -c \
             "$sqlite_dir/sqlite3.c" -o "$work/obj/sqlite3.o"
     fi
-    "$CC" $OPT -fPIC -c "$ROOT/mobile/host/android/salam_host.c" -o "$work/obj/salam_host.o"
+    entry=
+    [ "$NATIVE" = 0 ] || entry=-Dsalam_app_main=main
+    "$CC" $OPT -fPIC $entry -c "$ROOT/mobile/host/android/salam_host.c" -o "$work/obj/salam_host.o"
     "$CC" $OPT -fPIC -c "$ROOT/mobile/host/common/salam_host_common.c" -o "$work/obj/salam_host_common.o"
-    lib="$OUT/project/app/src/main/jniLibs/$abi"
-    mkdir -p "$lib"
-    "$CC" -shared -o "$lib/libsalamapp.so" "$work"/obj/*.o -landroid -llog -lm -ldl \
-        -Wl,--gc-sections -Wl,-z,max-page-size=16384 $LDOPT
+    if [ "$NATIVE" = 0 ]; then
+        "$CC" -shared -o "$lib/libsalamapp.so" "$work"/obj/*.o -landroid -llog -lm -ldl \
+            -Wl,--gc-sections -Wl,-z,max-page-size=16384 $LDOPT
+    else
+        set -- --link-object="$work/obj/salam_host.o" --link-object="$work/obj/salam_host_common.o"
+        if [ -n "$sqlite_dir" ]; then
+            mkdir -p "$work/lib"
+            "$BIN/llvm-ar" rcs "$work/lib/libsqlite3.a" "$work/obj/sqlite3.o"
+            set -- "$@" --libpath="$work/lib"
+        fi
+        case $abi in
+        armeabi-v7a) triple=arm-linux-androideabi ;;
+        esac
+        (
+            cd "$work"
+            "$SALAM" build "$APP" --ui=native --backend=native --linker=builtin --lib \
+                --target="$triple${MINSDK:-24}" "$@" --output="$lib/libsalamapp.so" --log-level=warn
+        )
+        rm -f "$lib"/*.h
+        [ "$STRIP" = 0 ] || "$BIN/llvm-strip" --strip-unneeded "$lib/libsalamapp.so"
+    fi
     echo "built $lib/libsalamapp.so ($(wc -c <"$lib/libsalamapp.so" | tr -d ' ') bytes)"
     IFS=,
 done

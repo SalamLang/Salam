@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- The built-in linker builds Android shared libraries (`--lib --backend=native` with an Android target; aarch64, x86_64 and armv7), and the Android build script takes `--native` to build an app's code without the NDK compiler. Android links now align segments to 16 KiB.
 - `salam build --platform=android` from a release needs only the Android NDK: the Java side of the app is compiled when Salam is released, and Salam writes and signs the APK itself, with no JDK, Gradle or SDK build tools. The default minimum Android version is now 7.0 (`--min-sdk 24`). `--key` and `--cert` sign with a PEM key; `--aab`, `--keystore`, a lower `--min-sdk` and `--gradle` still use Gradle. The deb, rpm and other Linux packages now include the mobile build files.
 - `salam profile <file or project> [-- args]` builds a program with the native backend, release optimisation and line information, samples it with Linux `perf`, and writes an interactive SVG flame graph and a table of the hottest functions with their Salam names and `file:line`. Given a folded-stacks or `perf script` file it draws that instead. Recording needs Linux and `perf`; see docs/PROFILING.md.
 - `flamegraph` (Persian `نمودار شعله`): parses folded stacks and `perf script` output, lists the hottest functions and draws the SVG flame graph.

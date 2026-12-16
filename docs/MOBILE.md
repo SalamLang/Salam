@@ -65,6 +65,7 @@ emulator and starts it. Other options:
 | `--release --keystore my.jks --keystore-pass P --key-alias A` | release APK signed with a Java keystore (Gradle) |
 | `--gradle` | build with Gradle instead of the Salam packager |
 | `--aab` | App Bundle for Google Play |
+| `--native` | build the program's code with Salam's native backend and built-in linker; the NDK still compiles the C host and provides the stubs (arm64-v8a, armeabi-v7a, x86_64) |
 
 Ready made apps that use the camera, files, biometrics, permissions and device
 details are in [examples/mobile](../examples/mobile/README.md).

@@ -179,6 +179,8 @@ for (let i = 0; i < 60; i += 1) {
   await new Promise((r) => setTimeout(r, 500));
 }
 check("a rate limited chat answer comes from a fallback model", limitedPoll.json.status === "done" && limitedPoll.json.body.startsWith("Echo: rate limited chat via fallback one"), limitedPoll.json);
+const stuckApi = await (await chat(fallbackKey, { model: "salam", messages: [{ role: "user", content: "stuck in retry" }] })).json();
+check("a turn the engine keeps retrying moves on to a model that answers", (stuckApi.choices?.[0]?.message?.content ?? "").startsWith("Echo: stuck in retry via fallback two"), stuckApi);
 const allLimited = await (await chat(fallbackKey, { model: "salam", messages: [{ role: "user", content: "always limited" }] })).text();
 check("a turn every model refuses still fails cleanly", allLimited.includes("engine_failed"), allLimited.slice(-200));
 

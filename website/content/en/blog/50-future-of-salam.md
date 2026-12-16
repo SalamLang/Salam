@@ -59,7 +59,7 @@ end
 
 func parse_version(text: str): Version:
     parts := str.Split(str.TrimPrefix(text, "v"), ".")
-    defer parts.Free()
+    defer parts.FreeAll()
     ret Version {
         major = conv.AtoiOr(parts.Get(0), 0),
         minor = conv.AtoiOr(parts.Get(1), 0),

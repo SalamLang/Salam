@@ -219,7 +219,7 @@ import sort
 func main:
     text := "the cat saw the dog and the dog saw the cat"
     words := text.Split(" ")
-    defer words.Free()
+    defer words.FreeAll()
     mut counts := HashMap {} as HashMap<str, int>
     defer counts.Free()
     each w in words:

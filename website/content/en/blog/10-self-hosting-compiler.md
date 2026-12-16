@@ -104,7 +104,7 @@ func main:
     source := "12 + 3 * 45"
     mut digits := ""
     mut tokens := Vector {} as Vector<str>
-    defer tokens.Free()
+    defer tokens.FreeAll()
     each ch in source + " ":
         k := kind_of(ch)
         if k == Kind.Number:

@@ -69,7 +69,7 @@ import str
 func main:
     line := "42,7,19,88,3,61"
     parts := str.Split(line, ",")
-    defer parts.Free()
+    defer parts.FreeAll()
     mut sum := 0
     mut lo := 0
     mut hi := 0
@@ -87,7 +87,7 @@ end
 count: 6 sum: 220 min: 3 max: 88
 ```
 
-Both print the same line. The Salam version is shorter mainly because the container and the string splitting already exist. Notice what stayed the same: there is still a `free`, written once as `defer parts.Free()` right after the allocation, so it runs however the function ends. Salam does not hide memory management; it makes the common pattern short.
+Both print the same line. The Salam version is shorter mainly because the container and the string splitting already exist. Notice what stayed the same: there is still a `free`, written once as `defer parts.FreeAll()` right after the allocation, so it runs however the function ends. Salam does not hide memory management; it makes the common pattern short.
 
 ## Structs, dynamic arrays and memory {#memory}
 

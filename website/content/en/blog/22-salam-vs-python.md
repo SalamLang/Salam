@@ -54,7 +54,7 @@ end
 func main:
     text := "the cat sat on the mat and the dog sat on the log"
     words := str.Fields(text)
-    defer words.Free()
+    defer words.FreeAll()
     mut counts := HashMap {} as HashMap<str, int>
     defer counts.Free()
     each w in words:

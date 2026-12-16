@@ -91,7 +91,7 @@ while [ "$i" -lt 40 ]; do
     i=$((i + 1))
 done
 count=$(printf '%s\n' $pids | sort -u | grep -c .)
-echo "burst of 8 busy pages: 1 worker ${one} ms, 4 workers ${four} ms, ${count} processes answered" >&2
+timing="burst of 8 busy pages: 1 worker ${one} ms, 4 workers ${four} ms, ${count} processes answered"
 if [ "$bad" != 0 ]; then
     echo "server function calls were refused: $bad"
     fail=1
@@ -100,11 +100,6 @@ if [ "$count" -lt 2 ]; then
     echo "only one process answered"
     fail=1
 fi
-cpus=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)
-if [ "$cpus" -ge 4 ] && [ "$four" -ge $((one * 8 / 10)) ]; then
-    echo "note: 4 workers were not faster than 1 (busy machine?)" >&2
-fi
-
 all=$(printf '%s\n' $pids | sort -u)
 stop
 sleep 3
@@ -122,5 +117,7 @@ if [ "$fail" = 0 ]; then
     echo "session accepted by every worker"
     echo "workers ended with the server"
     echo "ok"
+else
+    echo "$timing" >&2
 fi
 exit "$fail"

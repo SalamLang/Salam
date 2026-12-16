@@ -1032,6 +1032,18 @@ func hollow(text: str): bool:
     ret true
 end
 
+func rest_if_spent(sid: str):
+    mut known := false
+    mut refusal := ""
+    _busy := busy_now(sid, known, refusal)
+    if refusal == "spent":
+        _l := sync.Lock(LOCK)
+        used := SESSION_MODEL.Has(sid) ? SESSION_MODEL.Get(sid) : ""
+        _u := sync.Unlock(LOCK)
+        aimodels.Exhaust(used, time.NowMillis())
+    end
+end
+
 pub func Configure(url: str, auth: str, agent: str, desktop: str):
     LOCK = sync.NewMutex()
     mut rest := str.TrimPrefix(url, "http://")
@@ -1233,6 +1245,7 @@ pub func Fallbacks(): int:
 end
 
 pub func Retry(sid: str): bool:
+    rest_if_spent(sid)
     _have := load_state(sid)
     now := time.NowMillis()
     _l := sync.Lock(LOCK)
@@ -1278,6 +1291,7 @@ pub func Retry(sid: str): bool:
 end
 
 pub func Resume(sid: str, interrupted: bool): bool:
+    rest_if_spent(sid)
     now := time.NowMillis()
     _l := sync.Lock(LOCK)
     if SESSION_RESUME_AT.Has(sid) and now - SESSION_RESUME_AT.Get(sid) < 4000:
@@ -1574,7 +1588,7 @@ pub func Poll(sid: str): Reply:
     end
     if not ok_status(r):
         drop_body(r)
-        out.failed = not busy
+        out.failed = not busy or refusal.Len() > 0
         out.done = out.failed
         ret out
     end
@@ -1582,6 +1596,8 @@ pub func Poll(sid: str): Reply:
     if not value.IsArray(list):
         free_value(list)
         release(r.body)
+        out.failed = refusal.Len() > 0
+        out.done = out.failed
         ret out
     end
     n := value.ArrayLen(list)
@@ -1663,7 +1679,8 @@ pub func Poll(sid: str): Reply:
         _q := sync.Unlock(LOCK)
         aimodels.Exhaust(used, time.NowMillis())
     end
-    if refusal.Len() > 0 or (errored and not busy):
+    finished := last_done and not last_tools and not errored
+    if (refusal.Len() > 0 and not finished) or (errored and not busy):
         out.failed = true
         out.done = true
         ret out

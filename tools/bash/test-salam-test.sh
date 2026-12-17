@@ -125,7 +125,7 @@ printf 'kept\n' >golden/_helper.out
     printf 'func main:\n    println WORD, LEVEL\nend\n'
 } >golden/defs.salam
 printf 'extra 4\n' >golden/defs.out
-printf 'func test_two():\n    testing.AssertEqInt(1 + 1, 2)\nend\n\nfunc main:\n    println "program"\nend\n' >golden/both.salam
+printf 'import testing\n\nfunc test_two():\n    testing.AssertEqInt(1 + 1, 2)\nend\n\nfunc main:\n    println "program"\nend\n' >golden/both.salam
 printf 'program\n' >golden/both.out
 step test golden
 mkdir drift

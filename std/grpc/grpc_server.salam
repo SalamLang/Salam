@@ -13,7 +13,9 @@
 
 package grpc
 
+import mem
 import compress
+import encoding
 import net.http2
 import net.internal.rawsock
 
@@ -82,6 +84,11 @@ func _release_call(slot: int):
     if slot < 0 or slot >= _calls.items.Len(): ret end
     c := _calls.items.Get(slot)
     compress.BufFree(c.recv)
+    mut tr := c.trailers.items
+    each e in tr:
+        if e.binary: mem.Free(e.value as void*) end
+    end
+    tr.Free()
     _calls.items.Set(slot, CallCtx {})
 end
 
@@ -123,6 +130,9 @@ func _send_trailers(slot: i64):
     http2.HeadersAdd(hl, "grpc-status", FormatStatusCode(c.status.code))
     if c.status.message != "":
         http2.HeadersAdd(hl, "grpc-message", EncodeStatusMessage(c.status.message))
+    end
+    each e in c.trailers.items:
+        http2.HeadersAdd(hl, e.key, e.value)
     end
     http2.SendTrailers(_conn, c.stream_id, hl)
 end
@@ -264,6 +274,28 @@ end
 @fa "شکست"
 pub func Fail(slot: i64, code: int, message: str):
     SetStatus(slot, code, message)
+end
+
+@en "SetTrailer"
+@fa "تنظیم دنباله"
+pub func SetTrailer(slot: i64, key: str, value: str): bool:
+    k := _lower(key)
+    if not _valid_key(k) or not _valid_text(value) or _is_reserved(k) or _ends_bin(k): ret false end
+    mut c := _call_at(slot)
+    c.trailers.items.Push(MDEntry { key = k, value = value })
+    _call_store(slot, c)
+    ret true
+end
+
+@en "SetTrailerBinary"
+@fa "تنظیم دنباله دودویی"
+pub func SetTrailerBinary(slot: i64, key: str, data: compress.ByteBuf): bool:
+    k := _lower(key)
+    if not _valid_key(k) or _is_reserved(k) or not _ends_bin(k): ret false end
+    mut c := _call_at(slot)
+    c.trailers.items.Push(MDEntry { key = k, value = encoding.Base64EncodeBytes(data.data, data.len), binary = true })
+    _call_store(slot, c)
+    ret true
 end
 
 @en "Listen"

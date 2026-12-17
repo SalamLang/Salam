@@ -1,0 +1,254 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package api
+
+import net.http
+import str
+import mem
+import sync
+
+mut _rpc_fns := HashMap {} as HashMap<str, i64>
+
+mut _rpc_live := HashMap {} as HashMap<i64, i64>
+
+mut _rpc_mu := sync.NewMutex()
+
+struct _RpcField:
+    pub field: str = ""
+    pub code: str = ""
+    pub message: str = ""
+end
+
+struct _Rpc:
+    pub proto: str = ""
+    pub failed: bool = false
+    pub status: int = 200
+    pub code: str = ""
+    pub message: str = ""
+    pub lang: str = ""
+    pub request_id: str = ""
+    pub data: str = ""
+    pub result: str = ""
+    pub fields: Vector<_RpcField> = Vector {}
+    pub hnames: Vector<str> = Vector {}
+    pub hvals: Vector<str> = Vector {}
+    pub want_status: int = 0
+    pub want_code: str = ""
+end
+
+func _protocol(c: _Call*): str:
+    if c.rpc == 0: ret "http" end
+    ret (c.rpc as _Rpc*).proto
+end
+
+func _rpc_new(proto: str): _Rpc*:
+    rp := mem.AllocateZeroed(size(_Rpc)) as _Rpc*
+    rp[0] = _Rpc { proto = proto, code = str.Clone(""), message = str.Clone(""), lang = str.Clone(""), request_id = str.Clone(""), data = str.Clone(""), result = str.Clone("") }
+    ret rp
+end
+
+func _rpc_free(rp: _Rpc*):
+    if rp == null: ret end
+    mem.Free(rp.code as void*)
+    mem.Free(rp.message as void*)
+    mem.Free(rp.lang as void*)
+    mem.Free(rp.request_id as void*)
+    mem.Free(rp.data as void*)
+    mem.Free(rp.result as void*)
+    each f in rp.fields:
+        mem.Free(f.field as void*)
+        mem.Free(f.code as void*)
+        mem.Free(f.message as void*)
+    end
+    rp.fields.Free()
+    each s in rp.hnames:
+        mem.Free(s as void*)
+    end
+    rp.hnames.Free()
+    each s in rp.hvals:
+        mem.Free(s as void*)
+    end
+    rp.hvals.Free()
+    mem.Free(rp as void*)
+end
+
+func _error_object(p: Problem): str:
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    str.BufAppend(b, "{\"status\":")
+    str.BufAppendInt(b, p.status as i64)
+    str.BufAppend(b, ",\"code\":")
+    _jstr(b, p.code)
+    str.BufAppend(b, ",\"lang\":")
+    _jstr(b, p.lang)
+    str.BufAppend(b, ",\"message\":")
+    _jstr(b, p.message)
+    if p.request_id.Len() > 0:
+        str.BufAppend(b, ",\"request_id\":")
+        _jstr(b, p.request_id)
+    end
+    if p.fields.Len() > 0:
+        str.BufAppend(b, ",\"fields\":")
+        _jfields(b, p)
+    end
+    _jextras(b, p)
+    str.BufAppendChar(b, 125)
+    ret str.BufStr(b)
+end
+
+func _rpc_keep(c: _Call*, p: Problem):
+    rp := c.rpc as _Rpc*
+    rp.failed = true
+    rp.status = p.status
+    mem.Free(rp.code as void*)
+    rp.code = str.Clone(p.code)
+    mem.Free(rp.message as void*)
+    rp.message = str.Clone(p.message)
+    mem.Free(rp.lang as void*)
+    rp.lang = str.Clone(p.lang)
+    mem.Free(rp.request_id as void*)
+    rp.request_id = str.Clone(p.request_id)
+    mem.Free(rp.data as void*)
+    rp.data = _error_object(p)
+    each f in p.fields:
+        rp.fields.Push(_RpcField { field = str.Clone(f.field), code = str.Clone(f.code), message = str.Clone(f.message) })
+    end
+end
+
+func _rpc_skip_header(name: str): bool:
+    ret str.EqualFold(name, "Content-Type") or str.EqualFold(name, "Content-Length") or str.EqualFold(name, "X-Content-Type-Options") or str.EqualFold(name, "X-Frame-Options") or str.EqualFold(name, "Referrer-Policy") or str.EqualFold(name, "Vary") or str.EqualFold(name, "Access-Control-Allow-Origin")
+end
+
+func _unwrap_data(body: str): str:
+    n := body.Len()
+    if _cfg.output.envelope != "data": ret str.Clone(body) end
+    p := _ws(body, n, 0)
+    v := _find(body, n, p, "data")
+    if v < 0: ret str.Clone(body) end
+    e := _val_end(body, n, v, 0)
+    if e < 0: ret str.Clone(body) end
+    ret body.Substr(v, e - v)
+end
+
+func _rpc_run(fn: i64, rp: _Rpc*, outer: i64, method: str, params: str, names: Vector<str>, vals: Vector<str>):
+    target := "/" + method
+    h := http.NewLocal("POST", target, params)
+    mem.Free(target as void*)
+    if outer != 0: http.LocalInherit(h, outer) end
+    http.LocalHeader(h, "Content-Type", "application/json")
+    repeat names.Len() in i:
+        http.LocalHeader(h, names.Get(i), vals.Get(i))
+    end
+    sync.Lock(_rpc_mu)
+    _rpc_live.Put(h, (rp as void*) as i64)
+    sync.Unlock(_rpc_mu)
+    callhandler(fn, h)
+    sync.Lock(_rpc_mu)
+    _rpc_live.Remove(h)
+    sync.Unlock(_rpc_mu)
+    if not rp.failed:
+        rp.status = http.Status(h)
+        mem.Free(rp.result as void*)
+        rp.result = _unwrap_data(http.LocalBody(h))
+    end
+    repeat http.LocalHeaderCount(h) in i:
+        k := http.LocalHeaderName(h, i)
+        if not _rpc_skip_header(k):
+            rp.hnames.Push(str.Lower(k))
+            rp.hvals.Push(str.Clone(http.LocalHeaderValue(h, i)))
+        end
+    end
+    http.FreeLocal(h)
+end
+
+func _rpc_fail_w(ctx: i64):
+    req := BeginRpc(ctx, "")
+    c := req.st as _Call*
+    if c.rpc != 0:
+        rp := c.rpc as _Rpc*
+        p := ProblemOf(req, Fail(rp.want_status, rp.want_code), false)
+        WriteProblem(req, p)
+    end
+    End(req)
+end
+
+func _rpc_fail(proto: str, outer: i64, names: Vector<str>, vals: Vector<str>, status: int, code: str): _Rpc*:
+    rp := _rpc_new(proto)
+    rp.want_status = status
+    rp.want_code = code
+    _rpc_run(_rpc_fail_w, rp, outer, "", "", names, vals)
+    ret rp
+end
+
+func _rpc_fn(name: str): i64:
+    if _rpc_fns.Has(name): ret _rpc_fns.Get(name) end
+    ret 0
+end
+
+@en "RpcMethod"
+@fa "متد آر پی سی"
+pub func RpcMethod(name: str, fn: i64):
+    if _rpc_fns.Has(name):
+        _rpc_fns.Put(name, fn)
+        ret
+    end
+    _rpc_fns.Put(str.Clone(name), fn)
+end
+
+@en "BeginRpc"
+@fa "آغاز آر پی سی"
+pub func BeginRpc(ctx: i64, method: str): Request:
+    req := Begin(ctx, "POST", method)
+    c := req.st as _Call*
+    sync.Lock(_rpc_mu)
+    if _rpc_live.Has(ctx):
+        c.rpc = _rpc_live.Get(ctx)
+    end
+    sync.Unlock(_rpc_mu)
+    ret req
+end
+
+@en "GrpcCode"
+@fa "کد جی آر پی سی"
+pub func GrpcCode(status: int): int:
+    if status < 400: ret 0 end
+    if status == 400 or status == 422: ret 3 end
+    if status == 401: ret 16 end
+    if status == 403: ret 7 end
+    if status == 404: ret 5 end
+    if status == 409: ret 6 end
+    if status == 413 or status == 429: ret 8 end
+    if status == 501: ret 12 end
+    if status == 503: ret 14 end
+    if status == 504: ret 4 end
+    if status < 500: ret 9 end
+    ret 13
+end
+
+@en "JsonRpcCode"
+@fa "کد جیسون آر پی سی"
+pub func JsonRpcCode(status: int): int:
+    if status < 400: ret 0 end
+    if status == 400 or status == 422: ret -32602 end
+    if status == 401: ret -32001 end
+    if status == 403: ret -32003 end
+    if status == 404: ret -32004 end
+    if status == 409: ret -32009 end
+    if status == 413 or status == 429: ret -32029 end
+    if status == 501: ret -32601 end
+    if status == 503: ret -32050 end
+    if status == 504: ret -32040 end
+    if status < 500: ret -32000 end
+    ret -32603
+end

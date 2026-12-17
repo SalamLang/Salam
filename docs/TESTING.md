@@ -70,6 +70,42 @@ end
 
 `// EXPECT: E059` (a bare diagnostic code) also selects check mode.
 
+## Tests in the same file
+
+A one-file program can keep its tests next to its code. Write `test_` and
+`bench_` functions (Persian: names that start with `آزمون` or `محک`) in the
+file that has `main`:
+
+```salam
+import testing
+
+func double(x: int): int:
+    ret x * 2
+end
+
+func test_double():
+    testing.AssertEqInt(double(4), 8)
+end
+
+func main:
+    println double(5)
+end
+```
+
+```output
+10
+```
+
+- A function with the test shape (a `test_` or `bench_` name, no parameters
+  and no result; `throw` is allowed) is not reported as unused (E066) by
+  `salam build`, `salam run`, `salam check` or the editor. Helpers that only
+  tests call are not reported either.
+- `main` never calls the tests, so the native and C backends leave them, and
+  code that only they reach, out of the executable.
+- `salam test app.salam` runs them.
+- A `test_` function that takes parameters or returns a value is an ordinary
+  function: when nothing calls it, it is still E066.
+
 ## Directives
 
 Directives are comments at the top of the file, one per line, before any code
@@ -80,24 +116,28 @@ comment inside a function body is not a directive.
 | Directive (English / Persian) | Meaning |
 | --- | --- |
 | `EXPECT` / `انتظار` / `توقع` | Standard output must contain this text |
-| `EXPECT-NOT` / `انتظار-نه` / `توقع-نه` | Standard output must not contain this text |
-| `EXPECT-LINE` / `انتظار-خط` / `توقع-خط` | Some line of standard output must equal this text |
-| `EXPECT-STDERR` / `انتظار-خطا` / `توقع-خطا` | Standard error must contain this text |
-| `EXPECT-STDERR-NOT` / `انتظار-خطا-نه` / `توقع-خطا-نه` | Standard error must not contain this text |
-| `EXPECT-EXIT` / `انتظار-کد` / `توقع-کد` | Exit code must be this number |
-| `EXPECT-CODE` / `انتظار-کد-خطا` / `توقع-کد-خطا` | The compiler must report this diagnostic code (check mode) |
-| `EXPECT-ERROR` / `انتظار-خطا-کد` / `توقع-خطا-کد` | Alias of `EXPECT-CODE` |
-| `EXPECT-MSG` / `انتظار-پیام` / `توقع-پیام` | The compiler output must contain this text (check mode) |
-| `EXPECT-WARNINGS` / `انتظار-هشدارها` / `توقع-هشدارها` | Exact number of compiler warnings (check mode) |
-| `EXPECT-FIXES` / `انتظار-اصلاحها` / `توقع-اصلاحها` | Exact number of suggested fixes (check mode) |
-| `EXPECT-FILE` / `انتظار-پرونده` / `توقع-پرونده` | Standard output must equal the contents of this file (path relative to the test file) |
-| `SKIP` / `رد شدن` / `ردشدن` | Skip this file; the value is the reason |
-| `ONLY-OS` / `فقط-سیستم` / `فقط سیستم` | Run only on this OS (`linux`, `mac`, `windows`, ...) |
-| `SKIP-OS` / `رد-سیستم` / `رد سیستم` | Skip on this OS |
-| `ONLY-ARCH` / `فقط-معماری` / `فقط معماری` | Run only on this architecture (`x64`, `arm64`, ...) |
-| `SKIP-ARCH` / `رد-معماری` / `رد معماری` | Skip on this architecture |
+| `EXPECT-NOT` / `انتظار نه` / `توقع نه` | Standard output must not contain this text |
+| `EXPECT-LINE` / `انتظار خط` / `توقع خط` | Some line of standard output must equal this text |
+| `EXPECT-STDERR` / `انتظار خطا` / `توقع خطا` | Standard error must contain this text |
+| `EXPECT-STDERR-NOT` / `انتظار خطا نه` / `توقع خطا نه` | Standard error must not contain this text |
+| `EXPECT-EXIT` / `انتظار کد` / `توقع کد` | Exit code must be this number |
+| `EXPECT-CODE` / `انتظار کد خطا` / `توقع کد خطا` | The compiler must report this diagnostic code (check mode) |
+| `EXPECT-ERROR` / `انتظار خطا کد` / `توقع خطا کد` | Alias of `EXPECT-CODE` |
+| `EXPECT-MSG` / `انتظار پیام` / `توقع پیام` | The compiler output must contain this text (check mode) |
+| `EXPECT-WARNINGS` / `انتظار هشدارها` / `توقع هشدارها` | Exact number of compiler warnings (check mode) |
+| `EXPECT-FIXES` / `انتظار اصلاحها` / `توقع اصلاحها` | Exact number of suggested fixes (check mode) |
+| `EXPECT-FILE` / `انتظار پرونده` / `توقع پرونده` | Standard output must equal the contents of this file (path relative to the test file) |
+| `SKIP` / `رد شدن` | Skip this file; the value is the reason |
+| `ONLY-OS` / `فقط سیستم` | Run only on this OS (`linux`, `mac`, `windows`, ...) |
+| `SKIP-OS` / `رد سیستم` | Skip on this OS |
+| `ONLY-ARCH` / `فقط معماری` | Run only on this architecture (`x64`, `arm64`, ...) |
+| `SKIP-ARCH` / `رد معماری` | Skip on this architecture |
 | `TIMEOUT` / `مهلت` | Deadline for running the file, in milliseconds (compilation gets up to five extra minutes) |
-| `ARGS` / `آرگومانها` / `آرگومان ها` | Extra arguments for the compiler in check mode |
+| `ARGS` / `آرگومانها` | Extra arguments for the compiler in check mode |
+
+The words of a Persian directive may be separated by a space, a hyphen, a
+zero-width non-joiner or nothing, so `انتظار نه`, `انتظار-نه` and `انتظارنه`
+are the same directive, and Arabic `ي` and `ك` match Persian `ی` and `ک`.
 
 Persian digits are accepted in numeric values, so `// انتظار-کد: ۰` and
 `// EXPECT-EXIT: 0` are the same.
@@ -112,13 +152,41 @@ Persian digits are accepted in numeric values, so `// انتظار-کد: ۰` and
 | `--no-parallel` | Run one file at a time |
 | `--fail-fast` | Stop starting new files after the first failure |
 | `--list` | Print the discovered files and exit |
-| `--verbose` | Print the output of passing tests too |
+| `--verbose` | Also print the `=== RUN` and `--- PASS` lines and the output of passing tests and programs |
 | `--bench` | Run the `bench_` functions instead of the tests and print `ns/op` for each (see Benchmarks) |
 | `--cover` | Count how often each statement line of the included source files runs and print the lines that never did (see Coverage) |
 | `--cover-out=FILE` | With `--cover`, also write an lcov file |
 | `--timeout=MS` | Deadline for each test file: starting the compiler and running the file, in milliseconds (default: no limit) |
 | `--report=FILE` | Write a machine-readable summary to FILE (one tab-separated line per file) |
 | `--backend=NAME` | `native`, `llvm` or `c` compile the tests (the default is the same as `salam build`: native where it supports the target); `vm` or `tree` interpret them |
+
+## What a run prints
+
+Passing tests are quiet. A unit test file that passes prints one line with its
+test count and its time; a failing test prints its whole block: the
+`=== RUN` line, everything the test printed, and the verdict with its time.
+
+```
+=== RUN   test_broken
+    math_test.salam:12: ints differ: got 4 want 5
+--- FAIL: test_broken (0.1ms)
+FAIL math_test.salam: 1 of 3 tests failed (2.3ms)
+ok   lib/strings_test.salam: 1 tests passed (1.9ms)
+ok   lib/whole_test.salam (210.4ms)
+FAIL: 1 of 5 tests failed in 1 of 3 files
+```
+
+A test that calls `testing.Skip` prints one `--- SKIP: name (reason)` line,
+the file line counts it (`2 tests passed, 1 skipped`), and the summary adds
+`SKIP: 1 tests`. In `--format=teamcity` a skipped test is a `testIgnored`
+message. A whole-program or compile-check file counts as one test. Its output is shown
+only when it fails, under `--- output ---`. `--verbose` prints everything, the
+`--- PASS` lines included, and `--bench` always prints the benchmark lines.
+Times under a second are shown in milliseconds, longer ones in seconds; a whole
+program's time includes building it.
+
+When a test file does not build, the compiler errors are printed once, with the
+test file's own name and line numbers, followed by `FAIL file: build failed`.
 
 Parallel runs are deterministic: each file's output is printed in sorted file
 order after it finishes, so two runs produce the same text. Each test file is
@@ -128,6 +196,161 @@ A test that crashes the program (a panic, an out of range index, a fatal
 signal) is reported as `--- FAIL: name` with the panic text, and the tests
 after it in the same file still run. With `--backend=vm` or `tree` the crash fails the file,
 but the remaining tests in that file do not run.
+
+## Assertions
+
+Every assertion counts a pass or records a failure and lets the test go on. The
+generic ones take any type their bound allows and print both values on failure,
+and each takes an optional last argument, a label that is printed before the
+message (`testing.AssertEq(got, want, "empty input")`).
+
+| Function | Persian | Passes when |
+| --- | --- | --- |
+| `AssertEq(got, want)` | `ادعای برابری` | `got == want`, for any `Equatable` type: numbers, `str`, `char`, `bool` |
+| `AssertNe(got, other)` | `ادعای نابرابری` | `got != other` |
+| `AssertLt(a, b)`, `AssertLe`, `AssertGt`, `AssertGe` | `ادعای کمتر بودن`, `ادعای بیشتر نبودن`, `ادعای بیشتر بودن`, `ادعای کمتر نبودن` | `a < b`, `a <= b`, `a > b`, `a >= b`, for any `Ordered` type |
+| `AssertNear(got, want, tol)` | `ادعای نزدیکی` | the floats differ by at most `tol`, or by at most `tol` times the larger of the two (so `tol` works as an absolute and a relative tolerance); two NaNs count as near, a NaN and a number do not |
+| `AssertEqVector(got, want)` | `ادعای برابری وکتور` | two `Vector<T>` have the same length and items; a failure names the first differing index and both lengths |
+| `AssertLen(v, n)` | `ادعای تعداد عضوها` | `v.Len() == n` |
+| `AssertStartsWith(s, prefix)`, `AssertEndsWith(s, suffix)` | `ادعای شروع شدن با`, `ادعای ختم شدن با` | the string starts or ends with the other one |
+| `AssertNotContains(hay, needle)` | `ادعای شامل نبودن` | `needle` does not occur in `hay` |
+
+The older typed assertions (`AssertEqInt`, `AssertEqInt64`, `AssertEqStr`,
+`AssertEqFloat`, `AssertContains`, `AssertTrue`, ...) stay as they were.
+
+Strings are shown in quotes with `\n`, `\t` and other control characters
+escaped, so a stray space or newline is visible. When either string has more
+than one line, `AssertEqStr` and `AssertEq` print the first line that differs
+instead, with the line before and after it for context:
+
+```text
+    report_test.salam:12: strings differ at line 2 (-want +got; got 3 lines, want 3)
+          "name: salam"
+        - "version: 0.7"
+        + "version: 0.8"
+          "license: MIT"
+```
+
+`AssertEq` and the other generic assertions build their message with string
+interpolation, so they do not accept enums; compare those with
+`AssertTrue(a == b)`. `AssertEq` on strings quotes them only when they are empty
+or contain spaces, quotes or control characters; `AssertEqStr` always quotes.
+
+```salam
+import testing
+
+func double(n: int): int:
+    ret n * 2
+end
+
+func main:
+    testing.AssertEq(double(2), 4)
+    testing.AssertEq(double(0), 0, "zero")
+    testing.AssertLt(double(1), 3)
+    testing.AssertNear(1.0 / 3.0, 0.3333, 0.001)
+    words := ["a", "b"]
+    testing.AssertEq(words.Len(), 2)
+    testing.AssertStartsWith("salam.toml", "salam")
+    ret testing.Summary()
+end
+```
+
+## Failures: `Fail`, `Fatal`, `Skip` and `Require`
+
+An assertion that fails records the failure and lets the test go on, so one run
+shows every broken check. Under `salam test` the failure is printed at once,
+under the test it belongs to, with the test file and the line of the test
+function:
+
+```text
+=== RUN   test_broken
+    math_test.salam:24: ints differ: got 4 want 5
+--- FAIL: test_broken
+```
+
+A program that calls the assertions from its own `main` (outside
+`testing.Begin` and `testing.End`) still gets `FAIL: message` on standard error.
+
+| Function | Persian | Meaning |
+| --- | --- | --- |
+| `testing.Fail(msg)` | `ثبت شکست` | record a failure with your message and go on |
+| `testing.Fatal(msg)` | `شکست قطعی` | record a failure and stop the test |
+| `testing.Skip(reason)` | `رد کردن آزمون` | stop the test and report it as skipped, not failed |
+| `testing.RequireTrue(cond)`, `RequireFalse(cond)` | `الزام درستی`, `الزام نادرستی` | like `AssertTrue`/`AssertFalse`, but stop the test on failure |
+| `testing.RequireEq(got, want)`, `RequireNe(got, other)` | `الزام برابری`, `الزام نابرابری` | for any `Equatable` type (numbers, `str`, `bool`); stop the test on failure |
+| `testing.Skipped()`, `SkipReason()` | `رد شده`, `دلیل رد شدن` | whether the current test called `Skip`, and why |
+| `testing.FailErr(e)` | `شکست با خطا` | fail the test with `unexpected error: ...`; the runner calls it |
+
+`Fatal`, `Skip` and the `Require` functions stop the test by throwing, so a
+test that uses them is declared `throw` and marks each call with `try`. The
+runner catches what the test throws: the errors thrown by `Fatal` and `Skip` are
+recognised and not reported twice, and any other error fails the test with
+`unexpected error: <message>`.
+
+```salam fragment
+import os
+import testing
+
+func test_config() throw:
+    if not os.Exists("app.toml"):
+        try testing.Skip("no app.toml in this checkout")
+    end
+    text := os.ReadFile("app.toml")
+    try testing.RequireTrue(text.Len() > 0)
+    testing.AssertContains(text, "port")
+end
+```
+
+Use `Assert*` for checks that can all fail independently, and `Require*` or
+`Fatal` when the rest of the test makes no sense after the failure (a file that
+did not open, a value that the next steps index into).
+
+## Helpers: `Log`, `TempDir`, `Cleanup` and subtests
+
+| Function | Persian | Meaning |
+| --- | --- | --- |
+| `testing.Log(msg)` | `ثبت گزارش` | print a note at once, indented under the test like a failure |
+| `testing.TempDir()` | `پوشه موقت آزمون` | create a new, empty directory under the system temp directory; every call gives a different one, and it is removed when the test ends |
+| `testing.Cleanup(fn)` | `پاک سازی` | run `fn` when the test (or subtest) ends; functions run in reverse order of registration |
+| `testing.Run(name, fn)` | `اجرای زیرآزمون` | run `fn` as a subtest named `parent/name`, with its own verdict; returns `true` when it passed |
+
+A subtest prints its own `=== RUN` and `--- PASS`/`--- FAIL` lines, indented
+under its parent, and a failing subtest also fails its parent. `fn` may be a
+`throw` lambda, so `Require`, `Fatal` and `Skip` stop only that subtest; a
+skipped subtest prints `--- SKIP: name (reason)`. Subtests nest, which makes
+table-driven tests report each row by name:
+
+```salam fragment
+struct Case:
+    pub input: str = ""
+    pub want: str = ""
+end
+
+func test_slug():
+    cases := [
+        Case { input = "Hello World", want = "hello-world" },
+        Case { input = "Salam", want = "salam" }
+    ]
+    each c in cases:
+        testing.Run(c.input, ():
+            testing.AssertEq(slug(c.input), c.want)
+        end)
+    end
+end
+```
+
+```text
+=== RUN   test_slug
+    === RUN   test_slug/Hello World
+    --- PASS: test_slug/Hello World
+    === RUN   test_slug/Salam
+    --- PASS: test_slug/Salam
+--- PASS: test_slug
+```
+
+`--run=test_slug/Salam` selects subtests: the filter is split at `/`, and each
+part is matched against the name at that level (`^` and `$` anchor each part,
+as for test names). Levels with no part of their own run everything.
 
 ## Benchmarks: `bench_` functions
 
@@ -142,13 +365,49 @@ bench bench_add: 12.4 ns/op (8388608 runs)
 --- PASS: bench_add
 ```
 
-The whole body runs on every iteration, setup included, so keep the body to the
-work you want to time. `--run=NAME` picks benchmarks by name and
+Without help the whole body runs on every iteration, setup included. Two
+functions keep setup out of the measurement:
+
+- `testing.Loop()` (Persian `حلقه محک`): write the setup first, then
+  `until testing.Loop():` around the work. The body then runs once, and only the
+  loop is timed; `Loop` grows the count itself and prints the `bench` line.
+- `testing.BenchReset()` (Persian `بازنشانی زمان محک`): call it after the setup
+  in a body without `Loop`, and the time spent so far in that iteration is not
+  counted.
+
+```salam fragment
+func bench_sum():
+    v := make_numbers(10000)
+    defer v.Free()
+    until testing.Loop():
+        testing.AssertTrue(sum(v) > 0)
+    end
+end
+```
+
+`--run=NAME` picks benchmarks by name and
 `--format=teamcity` also emits a `buildStatisticValue` message per benchmark.
 Use `--backend=c`, `llvm` or `native` for real numbers; the interpreters
 (`vm`, `tree`) run the same code much slower.
 
-## Properties: `testing.Property`
+## Golden files: `testing.AssertGolden`
+
+`testing.AssertGolden(name, got)` (Persian `ادعای خروجی مرجع`) compares `got`
+with the file `testdata/<name>.golden` in the directory of the test file, and
+prints a line diff when they differ. `name` may contain `/` to use
+subdirectories of `testdata`. Run the tests with `SALAM_TEST_UPDATE=1`
+(what `salam test --update` sets) to write the files instead; review the
+change with `git diff` and commit the files with the test.
+
+```salam fragment
+func test_render_report():
+    testing.AssertGolden("report", render(sample_rows()))
+end
+```
+
+A missing file fails the test with a hint to run with `--update`.
+
+## Properties: `testing.Property` and shrinking
 
 `testing` has a small seeded generator and a property runner that need no
 `Option` or `Result`:
@@ -159,8 +418,14 @@ Use `--backend=c`, `llvm` or `native` for real numbers; the interpreters
 | `testing.GenInt(lo, hi)`, `GenInt64(lo, hi)` | a number in `lo..hi` (both ends included) |
 | `testing.GenBool()` | `true` or `false` |
 | `testing.GenStr(maxlen)` | a string of at most `maxlen` printable ASCII characters |
+| `testing.GenText(maxlen)` | a string of at most `maxlen` characters mixing ASCII, Persian letters and digits, ZWNJ, punctuation, other scripts and emoji |
+| `testing.GenF64(lo, hi)` | a float in `lo..hi` (`hi` excluded) |
+| `testing.GenPick(v)` | one item of a non-empty `Vector<T>` |
 | `testing.GenInts(maxlen, lo, hi)` | a `Vector<int>` of at most `maxlen` numbers; the caller frees it |
 | `testing.Property(name, runs, prop)` | call `prop(case)` `runs` times, each time with a fresh seed derived from a base seed; the first `false` fails the test and names the case |
+| `testing.PropertyInt(name, runs, lo, hi, prop)` | call `prop(x)` with numbers in `lo..hi`; a failing number is shrunk toward the value of the range nearest 0 |
+| `testing.PropertyStr(name, runs, maxlen, prop)` | call `prop(s)` with `GenStr` strings; a failing string is shrunk by dropping characters and turning the rest into `a` |
+| `testing.PropertyInts(name, runs, maxlen, lo, hi, prop)` | call `prop(v)` with `GenInts` vectors; a failing vector is shrunk by removing items and then shrinking each number |
 
 ```salam fragment
 func test_reverse_twice():
@@ -173,7 +438,24 @@ end
 ```
 
 A failure prints the base seed. Set `SALAM_TEST_SEED=<n>` to run the same cases
-again. There is no shrinking: the failing case is not reduced.
+again. `Property` only knows the case number, because its function makes its
+own input. The typed variants generate the input themselves, so when a case
+fails they shrink it to a small input that still fails and print both:
+
+```text
+    sort_test.salam:9: property sum stays small falsified by [52, 98] (shrunk from [23, -35, 87, 75, -2, 28, 14, 63, 98]) at case 4 (rerun with SALAM_TEST_SEED=20260101)
+```
+
+```salam fragment
+func test_abs():
+    testing.PropertyInt("abs is never negative", 500, -1000, 1000, (x: int):
+        ret (x < 0 ? -x : x) >= 0
+    end)
+end
+```
+
+Shrinking calls the property again up to 2000 times. A `PropertyInts` property
+gets its own copy of each vector and may free it.
 
 ## Coverage: `--cover`
 
@@ -202,7 +484,9 @@ and `--bench` are refused.
 ## Reporting
 
 `--format=teamcity` emits `testSuiteStarted`, `testStarted`, `testFailed`,
-`testFinished` and `testIgnored` messages for editors and CI. `--report=FILE`
+`testFinished` (with the test's `duration` in milliseconds) and `testIgnored`
+messages for editors and CI. TeamCity output is never shortened: passing tests
+are reported too. `--report=FILE`
 writes one tab-separated line per file: status (`pass`/`fail`/`skip`/`nomatch`/
 `notrun`), path, test count, passed, failed, and a reason. It is useful from
 scripts that need a summary without parsing text. A single-file run (`--one`)

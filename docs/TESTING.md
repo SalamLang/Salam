@@ -339,7 +339,7 @@ work you want to time. `--run=NAME` picks benchmarks by name and
 Use `--backend=c`, `llvm` or `native` for real numbers; the interpreters
 (`vm`, `tree`) run the same code much slower.
 
-## Properties: `testing.Property`
+## Properties: `testing.Property` and shrinking
 
 `testing` has a small seeded generator and a property runner that need no
 `Option` or `Result`:
@@ -350,8 +350,14 @@ Use `--backend=c`, `llvm` or `native` for real numbers; the interpreters
 | `testing.GenInt(lo, hi)`, `GenInt64(lo, hi)` | a number in `lo..hi` (both ends included) |
 | `testing.GenBool()` | `true` or `false` |
 | `testing.GenStr(maxlen)` | a string of at most `maxlen` printable ASCII characters |
+| `testing.GenText(maxlen)` | a string of at most `maxlen` characters mixing ASCII, Persian letters and digits, ZWNJ, punctuation, other scripts and emoji |
+| `testing.GenF64(lo, hi)` | a float in `lo..hi` (`hi` excluded) |
+| `testing.GenPick(v)` | one item of a non-empty `Vector<T>` |
 | `testing.GenInts(maxlen, lo, hi)` | a `Vector<int>` of at most `maxlen` numbers; the caller frees it |
 | `testing.Property(name, runs, prop)` | call `prop(case)` `runs` times, each time with a fresh seed derived from a base seed; the first `false` fails the test and names the case |
+| `testing.PropertyInt(name, runs, lo, hi, prop)` | call `prop(x)` with numbers in `lo..hi`; a failing number is shrunk toward the value of the range nearest 0 |
+| `testing.PropertyStr(name, runs, maxlen, prop)` | call `prop(s)` with `GenStr` strings; a failing string is shrunk by dropping characters and turning the rest into `a` |
+| `testing.PropertyInts(name, runs, maxlen, lo, hi, prop)` | call `prop(v)` with `GenInts` vectors; a failing vector is shrunk by removing items and then shrinking each number |
 
 ```salam fragment
 func test_reverse_twice():
@@ -364,7 +370,24 @@ end
 ```
 
 A failure prints the base seed. Set `SALAM_TEST_SEED=<n>` to run the same cases
-again. There is no shrinking: the failing case is not reduced.
+again. `Property` only knows the case number, because its function makes its
+own input. The typed variants generate the input themselves, so when a case
+fails they shrink it to a small input that still fails and print both:
+
+```text
+    sort_test.salam:9: property sum stays small falsified by [52, 98] (shrunk from [23, -35, 87, 75, -2, 28, 14, 63, 98]) at case 4 (rerun with SALAM_TEST_SEED=20260101)
+```
+
+```salam fragment
+func test_abs():
+    testing.PropertyInt("abs is never negative", 500, -1000, 1000, (x: int):
+        ret (x < 0 ? -x : x) >= 0
+    end)
+end
+```
+
+Shrinking calls the property again up to 2000 times. A `PropertyInts` property
+gets its own copy of each vector and may free it.
 
 ## Coverage: `--cover`
 

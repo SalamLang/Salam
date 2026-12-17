@@ -398,6 +398,9 @@ A program that calls the assertions from its own `main` (outside
 | `testing.RequireEq(got, want)`, `RequireNe(got, other)` | `الزام برابری`, `الزام نابرابری` | for any `Equatable` type (numbers, `str`, `bool`); stop the test on failure |
 | `testing.Skipped()`, `SkipReason()` | `رد شده`, `دلیل رد شدن` | whether the current test called `Skip`, and why |
 | `testing.FailErr(e)` | `شکست با خطا` | fail the test with `unexpected error: ...`; the runner calls it |
+| `testing.AssertThrows(fn)` | `ادعای بروز خطا` | the `throw` lambda `fn` throws an error |
+| `testing.AssertThrowsCode(fn, code)` | `ادعای بروز خطا با کد` | `fn` throws an error whose `code` is `code` |
+| `testing.AssertNoThrow(fn)` | `ادعای نبود خطا` | `fn` returns without throwing; a failure prints the error |
 
 `Fatal`, `Skip` and the `Require` functions stop the test by throwing, so a
 test that uses them is declared `throw` and marks each call with `try`. The
@@ -422,6 +425,20 @@ end
 Use `Assert*` for checks that can all fail independently, and `Require*` or
 `Fatal` when the rest of the test makes no sense after the failure (a file that
 did not open, a value that the next steps index into).
+
+`AssertThrows`, `AssertThrowsCode` and `AssertNoThrow` take a lambda declared
+`throw` (or one with no `throw`, which never throws) and an optional label.
+The lambda runs once; the test goes on either way. A `Require` or `Fatal` that
+fails inside the lambda has already reported its failure, so it counts neither
+as the expected error nor as an unexpected one, and only the lambda stops.
+
+```salam fragment
+func test_parse_errors():
+    testing.AssertThrows((): _n := try parse("") end)
+    testing.AssertThrowsCode((): _n := try parse("x") end, "bad_number")
+    testing.AssertNoThrow((): _n := try parse("42") end, "plain number")
+end
+```
 
 ## Helpers: `Log`, `TempDir`, `Cleanup` and subtests
 

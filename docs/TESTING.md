@@ -356,14 +356,35 @@ end
 
 An assertion that fails records the failure and lets the test go on, so one run
 shows every broken check. Under `salam test` the failure is printed at once,
-under the test it belongs to, with the test file and the line of the test
-function:
+under the test it belongs to, with the test file and the line of the call
+that failed, inside a `testing.Run` lambda or a `try testing.Require...` too:
 
 ```text
 === RUN   test_broken
-    math_test.salam:24: ints differ: got 4 want 5
+    math_test.salam:25: ints differ: got 4 want 5
 --- FAIL: test_broken
 ```
+
+Every assertion, `Fail`, `Fatal` and `Require` function takes a last
+`line: int = 0` parameter marked `@caller_line "line"`: the compiler fills a
+call that leaves it out with the line of the call. A helper that checks on
+behalf of its caller can take the line itself and pass it on, so the failure
+points at the helper's caller:
+
+```salam fragment
+func check_sorted(v: Vector<int>, line: int):
+    repeat v.Len() - 1 in i:
+        testing.AssertLe(v.Get(i), v.Get(i + 1), "", line)
+    end
+end
+```
+
+An error that the harness catches from a `throw` test (one that no `Require`
+or `Fatal` raised) has no call line, so it is shown at the line of the test
+function. `@caller_line` (Persian `@خط‌فراخوان`) works on any package-level
+function, not on methods: it names an `int` parameter with a default, and
+every parameter between the last argument given and that one needs a literal
+default.
 
 A program that calls the assertions from its own `main` (outside
 `testing.Begin` and `testing.End`) still gets `FAIL: message` on standard error.

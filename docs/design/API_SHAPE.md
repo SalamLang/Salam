@@ -1249,7 +1249,8 @@ api.StatusOf(e: Error): int
   keys the client sent. `required` is written by the compiler: the JSON keys
   of the fields that have no default, dotted for nested ones
   (`address.city`, `items[].qty`), and `+name` for each embedded struct
-  (`+Paging`; in Persian `+برگه بندی`), whose fields are read flat. This
+  (`+Paging`; in Persian `+برگه بندی`), whose fields are read flat; an
+  embed without its `+` entry is read as a nested object. This
   exists because json's schema and strict decode count every field without
   `optional` as required, also a field with a default.
 - `try req.Input() as T` becomes `mut in := T { <fields without a default> =

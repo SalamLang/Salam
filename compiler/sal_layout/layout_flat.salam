@@ -1,0 +1,566 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package layout
+
+import str
+import os
+
+include co "../sal_core.salam"
+include at "../ast.salam"
+include tok "../token.salam"
+include sm "../semantic/semantic.salam"
+
+const K_LO_FLAT_KIND_BOOL := 1
+const K_LO_FLAT_KIND_STR := 2
+const K_LO_FLAT_KIND_INT := 3
+const K_LO_FLAT_NEST := 8
+const K_LO_FLAT_MIN := 120
+
+mut g_lo_flat := false
+mut g_lo_flat_lb := 0
+
+func lo_is_flat(a &: at.Ast, nid: int): bool:
+    n := at.Get(a, nid)
+    ret n.kind == at.AST_IF and n.synthetic and n.is_pure and str.Equals(n.name, K_LO_REC)
+end
+
+func lo_flat_kind(a &: at.Ast, ty: int): int:
+    if ty == 0:
+        ret 0
+    end
+    t := at.Get(a, ty)
+    if t.kind != at.AST_TYPE or t.list.Len() > 0 or t.is_pointer or t.ext != 0:
+        ret 0
+    end
+    k := sm.TypePrimKindFromName(t.name, "")
+    if k < 0:
+        ret 0
+    end
+    if k == sm.TY_BOOL:
+        ret K_LO_FLAT_KIND_BOOL
+    end
+    if k == sm.TY_STR:
+        ret K_LO_FLAT_KIND_STR
+    end
+    if k == sm.TypePrimKindFromName("int", ""):
+        ret K_LO_FLAT_KIND_INT
+    end
+    ret 0
+end
+
+func lo_flat_all_digits(s: str): bool:
+    if str.Len(s) == 0:
+        ret false
+    end
+    repeat str.Len(s) in i:
+        c := byte_at(s, i)
+        if c < 48 or c > 57:
+            ret false
+        end
+    end
+    ret true
+end
+
+func lo_flat_param_kind(a &: at.Ast, name: str): int:
+    if not str.StartsWith(name, K_LO_REC_PARAM):
+        ret 0
+    end
+    rest := str.Substr(name, str.Len(K_LO_REC_PARAM), str.Len(name) - str.Len(K_LO_REC_PARAM))
+    u := str.IndexOf(rest, "_")
+    if u <= 0:
+        ret 0
+    end
+    ts := str.Substr(rest, 0, u)
+    ids := str.Substr(rest, u + 1, str.Len(rest) - u - 1)
+    if not lo_flat_all_digits(ts) or not lo_flat_all_digits(ids):
+        ret 0
+    end
+    t := ts.ToInt()
+    i := ids.ToInt()
+    if t >= g_lo_rec_comp.Len():
+        ret 0
+    end
+    params := lo_rec_params(a, g_lo_rec_comp.Get(t))
+    defer params.Free()
+    if i >= params.Len():
+        ret 0
+    end
+    ret lo_flat_kind(a, at.Get(a, params.Get(i)).ty)
+end
+
+func lo_flat_decl_in(a &: at.Ast, prog: int, name: str): int:
+    if prog == 0:
+        ret 0
+    end
+    repeat at.ChildCount(a, prog) in i:
+        did := at.Child(a, prog, i)
+        d := at.Get(a, did)
+        if (d.kind == at.AST_VAR_DECL or d.kind == at.AST_CONST_DECL) and str.Equals(d.name, name):
+            ret did
+        end
+    end
+    ret 0
+end
+
+func lo_flat_decl(ex &: LoExpand, a &: at.Ast, name: str): int:
+    mut did := lo_flat_decl_in(a, ex.cur_prog, name)
+    if did != 0:
+        ret did
+    end
+    repeat ex.comp_prog.Len() in i:
+        did = lo_flat_decl_in(a, ex.comp_prog.Get(i), name)
+        if did != 0:
+            ret did
+        end
+    end
+    repeat ex.loaded_prog.Len() in j:
+        did = lo_flat_decl_in(a, ex.loaded_prog.Get(j), name)
+        if did != 0:
+            ret did
+        end
+    end
+    ret 0
+end
+
+func lo_flat_cat(ex &: LoExpand, a &: at.Ast, nid: int): int:
+    if nid == 0:
+        ret 0
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_LITERAL:
+        if n.value_kind == tok.TV_STRING and str.IndexOf(n.value_str, "{") >= 0:
+            ret 0
+        end
+        cat := lit_value_category(a, nid)
+        if cat >= 1 and cat <= 3:
+            ret cat
+        end
+        ret 0
+    end
+    if n.kind == at.AST_IDENTIFIER:
+        pk := lo_flat_param_kind(a, n.name)
+        if pk != 0:
+            ret pk
+        end
+        if str.StartsWith(n.name, "__salam_"):
+            ret 0
+        end
+        did := lo_flat_decl(ex, a, n.name)
+        if did == 0:
+            ret 0
+        end
+        d := at.Get(a, did)
+        if d.is_mut or d.a == 0 or at.KindOf(a, d.a) != at.AST_LITERAL:
+            ret 0
+        end
+        cat := lit_value_category(a, d.a)
+        if cat >= 1 and cat <= 3 and
+            not (at.Get(a, d.a).value_kind == tok.TV_STRING and str.IndexOf(
+                at.Get(a, d.a).value_str, "{"
+            ) >= 0):
+            ret cat
+        end
+        ret 0
+    end
+    if n.kind == at.AST_UNARY:
+        c := lo_flat_cat(ex, a, n.a)
+        if n.op == tok.TK_NOT and c == K_LO_FLAT_KIND_BOOL:
+            ret K_LO_FLAT_KIND_BOOL
+        end
+        if n.op == tok.TK_MINUS and c == K_LO_FLAT_KIND_INT:
+            ret K_LO_FLAT_KIND_INT
+        end
+        ret 0
+    end
+    if n.kind == at.AST_BINARY:
+        l := lo_flat_cat(ex, a, n.a)
+        r := lo_flat_cat(ex, a, n.b)
+        if l == 0 or r == 0 or l != r:
+            ret 0
+        end
+        if n.op == tok.TK_PLUS and (l == K_LO_FLAT_KIND_STR or l == K_LO_FLAT_KIND_INT):
+            ret l
+        end
+        if (n.op == tok.TK_MINUS or n.op == tok.TK_STAR) and l == K_LO_FLAT_KIND_INT:
+            ret l
+        end
+        if n.op == tok.TK_EQ or n.op == tok.TK_NE:
+            ret K_LO_FLAT_KIND_BOOL
+        end
+        if (n.op == tok.TK_LT or n.op == tok.TK_GT or n.op == tok.TK_LE or n.op == tok.TK_GE) and
+            l == K_LO_FLAT_KIND_INT:
+            ret K_LO_FLAT_KIND_BOOL
+        end
+        if (n.op == tok.TK_AND or n.op == tok.TK_OR) and l == K_LO_FLAT_KIND_BOOL:
+            ret K_LO_FLAT_KIND_BOOL
+        end
+        ret 0
+    end
+    ret 0
+end
+
+func lo_flat_expr_ok(ex &: LoExpand, a &: at.Ast, nid: int): bool:
+    if nid == 0:
+        ret true
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_LAMBDA or n.kind == at.AST_CALL or n.kind == at.AST_EACH:
+        ret false
+    end
+    if n.kind == at.AST_LITERAL:
+        ret not (n.value_kind == tok.TV_STRING and str.IndexOf(n.value_str, "{") >= 0)
+    end
+    if n.kind == at.AST_IDENTIFIER:
+        if str.StartsWith(n.name, "__salam_"):
+            ret false
+        end
+        did := lo_flat_decl(ex, a, n.name)
+        if did != 0 and at.Get(a, did).is_mut:
+            ret false
+        end
+        ret true
+    end
+    if not lo_flat_expr_ok(ex, a, n.a) or not lo_flat_expr_ok(ex, a, n.b) or
+        not lo_flat_expr_ok(ex, a, n.c) or not lo_flat_expr_ok(ex, a, n.d):
+        ret false
+    end
+    each c in n.list:
+        if not lo_flat_expr_ok(ex, a, c):
+            ret false
+        end
+    end
+    ret true
+end
+
+func lo_flat_attr_ok(ex &: LoExpand, a &: at.Ast, aid: int, ei: int): bool:
+    an := at.Get(a, aid)
+    nm := an.name
+    if lo_bub_is_handler(nm) or is_bind_attr(nm):
+        ret false
+    end
+    mut key := sm.LayoutAttrKeyFor(ei, nm)
+    if str.Len(key) == 0:
+        key = nm
+    end
+    if str.Equals(key, "group") or str.Equals(key, "peer") or str.Equals(key, "design"):
+        ret false
+    end
+    sa := sm.ResolveStyleAttr(nm)
+    if sa.ok and sa.rel != 0:
+        ret false
+    end
+    ai := sm.LayoutAttrFor(ei, key)
+    if ai >= 0 and sm.LayoutAttrVtype(ai) == sm.VT_ENUM and an.a != 0 and
+        at.KindOf(a, an.a) == at.AST_LITERAL:
+        if str.Len(
+            sm.LayoutValueGenerator(sm.LayoutAttrAllowed(ai), at.Get(a, an.a).value_str)
+        ) > 0:
+            ret false
+        end
+    end
+    ret lo_flat_expr_ok(ex, a, an.a)
+end
+
+func lo_flat_body_ok(
+    ex &: LoExpand, a &: at.Ast, nid: int, prog: int, nest: int
+): bool:
+    if nid == 0:
+        ret true
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_LAYOUT_ATTR:
+        ret false
+    end
+    if n.kind == at.AST_EACH or n.kind == at.AST_LAMBDA or n.kind == at.AST_LAYOUT_HOOK:
+        ret false
+    end
+    if n.kind == at.AST_VAR_DECL:
+        ret li_kind(nid) == LI_DERIVED and lo_flat_expr_ok(ex, a, n.a)
+    end
+    if n.kind == at.AST_LAYOUT_ELEMENT:
+        if is_slot_placeholder_name(n.name):
+            ret false
+        end
+        ci := find_comp_from(ex, n.name, prog)
+        if ci >= 0:
+            ret lo_flat_nested_ok(ex, a, nid, ci, nest)
+        end
+        ei := sm.LayoutElemLookup(n.name)
+        if ei < 0:
+            ret false
+        end
+        if str.Len(sm.LayoutElemGenerator(ei)) > 0 or sm.LayoutElemInHead(ei):
+            ret false
+        end
+        kind := sm.LayoutElemKind(ei)
+        if kind != sm.LK_NORMAL and kind != sm.LK_VOID and kind != sm.LK_RAW:
+            ret false
+        end
+        repeat at.ChildCount(a, nid) in i:
+            cid := at.Child(a, nid, i)
+            if at.KindOf(a, cid) == at.AST_LAYOUT_ATTR:
+                if not lo_flat_attr_ok(ex, a, cid, ei):
+                    ret false
+                end
+            else:
+                if not lo_flat_body_ok(ex, a, cid, prog, nest):
+                    ret false
+                end
+            end
+        end
+        ret true
+    end
+    if n.kind == at.AST_IF:
+        if not lo_flat_expr_ok(ex, a, n.a):
+            ret false
+        end
+        ret lo_flat_body_ok(ex, a, n.b, prog, nest) and lo_flat_body_ok(
+            ex, a, n.c, prog, nest
+        )
+    end
+    if n.kind == at.AST_BLOCK:
+        repeat at.ChildCount(a, nid) in j:
+            if not lo_flat_body_ok(ex, a, at.Child(a, nid, j), prog, nest):
+                ret false
+            end
+        end
+        ret true
+    end
+    ret false
+end
+
+func lo_flat_nested_ok(ex &: LoExpand, a &: at.Ast, nid: int, ci: int, nest: int): bool:
+    if nest >= K_LO_FLAT_NEST or ex.comp_mother.Get(ci) or lo_rec_is_recursive(ex, a, ci):
+        ret false
+    end
+    if str.Equals(ex.comp_name.Get(ci), "__salam_outlet"):
+        ret false
+    end
+    cdef := ex.comp_def.Get(ci)
+    repeat at.ChildCount(a, nid) in i:
+        cid := at.Child(a, nid, i)
+        an := at.Get(a, cid)
+        if an.kind != at.AST_LAYOUT_ATTR or lo_bub_is_handler(an.name) or
+            is_content_word(an.name) or an.value_bool or not comp_has_param(
+                a, cdef, an.name
+            ):
+            ret false
+        end
+        if not lo_flat_expr_ok(ex, a, an.a):
+            ret false
+        end
+    end
+    ret lo_flat_def_ok(ex, a, ci, nest + 1)
+end
+
+func lo_flat_def_ok(ex &: LoExpand, a &: at.Ast, ci: int, nest: int): bool:
+    cdef := ex.comp_def.Get(ci)
+    body := at.Get(a, cdef).a
+    if body == 0 or li_has_storage(a, body) or lo_has_hook(a, body):
+        ret false
+    end
+    prog := ex.comp_prog.Get(ci)
+    repeat at.ChildCount(a, body) in i:
+        if not lo_flat_body_ok(ex, a, at.Child(a, body, i), prog, nest):
+            ret false
+        end
+    end
+    ret true
+end
+
+func lo_flat_size(a &: at.Ast, nid: int, limit: int): int:
+    if nid == 0:
+        ret 0
+    end
+    n := at.Get(a, nid)
+    mut total := 1 + lo_flat_size(a, n.a, limit) + lo_flat_size(a, n.b, limit)
+    total += lo_flat_size(a, n.c, limit) + lo_flat_size(a, n.d, limit)
+    each c in n.list:
+        if total >= limit:
+            ret total
+        end
+        total += lo_flat_size(a, c, limit)
+    end
+    ret total
+end
+
+func lo_flat_prepare(ex &: LoExpand, a &: at.Ast):
+    if ex.flat_ready:
+        ret
+    end
+    ex.flat_ready = true
+    repeat ex.comp_def.Len():
+        ex.flat_cnt.Push(-1)
+    end
+    mut uses := Vector {} as Vector<int>
+    defer uses.Free()
+    lo_rec_uses(ex, a, g_lo_flat_lb, ex.cur_prog, uses)
+    each tgt in uses:
+        ex.flat_from.Push(-1)
+        ex.flat_to.Push(tgt)
+    end
+    repeat ex.comp_def.Len() in cj:
+        uses.Clear()
+        lo_rec_uses(ex, a, at.Get(a, ex.comp_def.Get(cj)).a, ex.comp_prog.Get(cj), uses)
+        each tgt2 in uses:
+            ex.flat_from.Push(cj)
+            ex.flat_to.Push(tgt2)
+        end
+    end
+end
+
+func lo_flat_count(ex &: LoExpand, a &: at.Ast, ci: int, depth: int): int:
+    if ci >= ex.flat_cnt.Len():
+        ret 0
+    end
+    if ex.flat_cnt.Get(ci) >= 0:
+        ret ex.flat_cnt.Get(ci)
+    end
+    if depth > 16:
+        ret 2
+    end
+    mut total := 0
+    repeat ex.flat_to.Len() in e:
+        if ex.flat_to.Get(e) != ci:
+            continue
+        end
+        from := ex.flat_from.Get(e)
+        if from < 0:
+            total++
+        else:
+            m := lo_flat_count(ex, a, from, depth + 1)
+            total += m > 0 ? m : 1
+        end
+        if total >= 2:
+            break
+        end
+    end
+    if depth == 0 or total >= 2:
+        ex.flat_cnt[ci] = total
+    end
+    ret total
+end
+
+func lo_flat_t_of(ex &: LoExpand, ci: int): int:
+    repeat ex.flat_ci.Len() in i:
+        if ex.flat_ci.Get(i) == ci:
+            ret ex.flat_t.Get(i)
+        end
+    end
+    ret -1
+end
+
+func lo_flat_node(a &: at.Ast, from: int, t: int, is_def: bool, args: Vector<int>): int:
+    nid := lo_rec_node(a, from, t, is_def, args)
+    mut n := at.Get(a, nid)
+    n.is_pure = true
+    at.Put(a, nid, n)
+    ret nid
+end
+
+func lo_flat_use(
+    ex &: LoExpand,
+    a &: at.Ast,
+    out &: Vector<int>,
+    invocation: int,
+    ci: int,
+    fr &: LoFrame,
+    depth: int
+): bool:
+    if g_lo_each_depth > 0 or g_lo_native_scopes or not g_lo_web_state:
+        ret false
+    end
+    if at.Get(a, invocation).is_static:
+        ret false
+    end
+    cdef := ex.comp_def.Get(ci)
+    body := at.Get(a, cdef).a
+    lo_flat_prepare(ex, a)
+    if lo_flat_count(ex, a, ci, 0) < 2 or lo_flat_size(a, body, K_LO_FLAT_MIN) < K_LO_FLAT_MIN:
+        ret false
+    end
+    if not lo_flat_def_ok(ex, a, ci, 0):
+        ret false
+    end
+    repeat at.ChildCount(a, invocation) in k:
+        cid := at.Child(a, invocation, k)
+        an := at.Get(a, cid)
+        if an.kind != at.AST_LAYOUT_ATTR or lo_bub_is_handler(an.name) or
+            is_content_word(an.name) or an.value_bool or not comp_has_param(
+                a, cdef, an.name
+            ):
+            ret false
+        end
+    end
+    repeat at.ChildCount(a, cdef) in pc:
+        p := at.Get(a, at.Child(a, cdef, pc))
+        if p.kind == at.AST_PARAM and (is_content_word(p.name) or lo_is_func_type(a, p.ty)):
+            ret false
+        end
+    end
+    params := lo_rec_params(a, cdef)
+    defer params.Free()
+    mut args := Vector {} as Vector<int>
+    repeat params.Len() in pi:
+        p := at.Get(a, params.Get(pi))
+        kind := lo_flat_kind(a, p.ty)
+        mut found := false
+        value := frame_lookup(fr, p.name, found)
+        if kind == 0 or not found or value == 0 or lo_flat_cat(ex, a, value) != kind:
+            args.Free()
+            ret false
+        end
+        args.Push(value)
+    end
+    t := lo_flat_t_of(ex, ci)
+    if t >= 0:
+        out.Push(lo_flat_node(a, invocation, t, false, args))
+        ret true
+    end
+    nt := g_lo_rec_comp.Len()
+    g_lo_rec_comp.Push(cdef)
+    g_lo_rec_name.Push(ex.comp_name.Get(ci))
+    ex.flat_ci.Push(ci)
+    ex.flat_t.Push(nt)
+    repeat params.Len() in bi:
+        pid := params.Get(bi)
+        frame_set(fr, at.Get(a, pid).name, lo_ident(a, lo_rec_param_name(nt, bi), pid))
+    end
+    node := lo_flat_node(a, invocation, nt, true, args)
+    frame_derive(a, fr, body)
+    first := out.Len()
+    expand_comp_body(ex, a, out, body, fr, ci, depth + 1)
+    blk := at.NewNode(a, at.AST_BLOCK)
+    copy_span(a, blk, node)
+    repeat out.Len() - first in oi:
+        at.AddChild(a, blk, out.Get(first + oi))
+    end
+    until out.Len() > first:
+        _o := out.Pop()
+    end
+    mut nn := at.Get(a, node)
+    nn.b = blk
+    at.Put(a, node, nn)
+    out.Push(node)
+    ret true
+end
+
+func lo_flat_signature(a &: at.Ast, t: int, int_type: str): str:
+    s := lo_rec_signature(a, t, int_type)
+    ret str.Substr(s, 0, str.Len(s) - 2)
+end
+
+pub func FlatSet(value: bool):
+    g_lo_flat = value and str.Len(os.Env("SALAM_NO_FLAT")) == 0
+end

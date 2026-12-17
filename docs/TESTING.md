@@ -236,6 +236,7 @@ test can rewrite its own golden files. Read the diff before you commit it.
 | `FILE:LINE` | Run the test whose function holds that line |
 | `--rerun-failed` | Run only the tests that failed in the last run started from this directory |
 | `--watch` | Run the tests, then run the affected test files again whenever a `.salam` file changes (see Watch mode) |
+| `--leaks` | Build unit test files with AddressSanitizer and fail every test whose allocations leak (see Leak checks) |
 | `--shuffle[=SEED]` | Run files and tests in a random order; the seed is printed |
 | `--count=N` | Run every test N times |
 | `--format=pretty\|teamcity\|json\|junit` | Human output (default), TeamCity service messages, JSON events or JUnit XML (see Reporting) |
@@ -733,6 +734,29 @@ default backend.
 `.salam` file under the given directories, runs `salam format -r` twice, and
 fails when the second pass changes anything or when a pass drops or edits a
 comment line. All 8573 files under `tests` and `examples` pass.
+
+## Leak checks: `--leaks`
+
+`salam test --leaks` builds each unit test file with AddressSanitizer and debug
+information, through the C compiler (gcc or clang; tcc has no sanitizer), and
+runs it with leak detection on. When the program ends, LeakSanitizer lists the
+blocks that nothing points to any more, with the call stack that allocated
+them. Each block is charged to the test whose function is on that stack, and
+the test fails with a summary under it:
+
+```text
+=== RUN   test_parse
+    parse_test.salam:12: leaked 96 byte(s) in 2 allocation(s), allocated at line 15
+--- FAIL: test_parse (3.1ms)
+```
+
+The line is the first one in the test file on the allocation stack: the call in
+the test, or a line of a helper in the same file. Memory allocated outside any
+test (in `setup`, `teardown` or global values) and memory that the `testing`
+package keeps for its own messages are not counted. Whole-program and
+compile-check files run as usual. `--leaks` works on Linux only and needs a
+compiled backend; it is refused with `--backend=vm` and `tree`. Run it without
+a virtual memory limit (`ulimit -v`), which AddressSanitizer cannot start under.
 
 ## Sanitizers
 

@@ -444,8 +444,9 @@ elements handed out one by one with `Get` while the rest leak are only
 reported when the container itself is also freed shallowly; and files
 under `std/` and under `compiler/` are left alone, as with the leak
 pass's std exemption. Reporting a container that is never freed at
-all, and elements handed out one by one while the container leaks,
-needs scope-exit analysis and is tracked separately in #5509.
+all, and elements handed out one by one while the container leaks, is the
+W344 report above (#5509); an `E345` error for it would need every `std/`,
+`ai/backend` and site file to be clean first.
 `SALAM_LEAKCHECK=1` runtime reporting is not
 implemented; `salam memcheck` / AddressSanitizer remain the way to find
 leaks the static passes cannot prove.
@@ -454,6 +455,17 @@ leaks the static passes cannot prove.
 
 Two changes stop the string garbage that `+` used to leave behind, with no
 change to what a program means:
+
+A local container whose elements are known owned (a `Split` call, or a call
+whose summary says `elemf`) and that is never freed or handed on is reported as
+W344 ("is never freed or handed on"). When the compiler can free only the
+backing array because a piece is handed out (`parts := str.Split(line, ",")`
+then `ret parts.Get(0)`), it frees that array and warns that the other pieces
+leak. Both are warnings in every mode, not errors, and both skip `std/` and
+`compiler/`. To keep a leak on purpose, put `@leak "reason"` (Persian `@نشت`)
+before the function: the leak checks and these two reports skip it. Copying the
+piece you keep with `str.Clone` and calling `FreeAll()` on the container is the
+fix that frees everything.
 
 - **Fused chains.** `a + b + c + ...` on strings is flattened and built by one
   call, `salam_strcat_v` in C or inline IR in LLVM. It measures every part,

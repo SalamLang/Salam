@@ -62,7 +62,7 @@ salam build --platform=web main.salam --output=index.html
 | files       | Works as on a phone, on files kept in the browser.                                                               |
 | device_info | Shows what the browser tells a page. The model is the browser name, and there is no app version.                 |
 | permissions | Camera, microphone, location and notifications use the browser's own prompts. There is no settings page to open. |
-| camera      | Builds, but shows "No camera here": live frames in a browser are not there yet.                                 |
+| camera      | Builds, but shows "No camera here": live frames in a browser are not there yet.                                  |
 | vault       | Does not build. A page has no keychain and no fingerprint prompt of its own.                                     |
 | contacts    | Does not build. A page cannot read the contact list.                                                             |
 | bluetooth   | Does not build. A page cannot scan for Bluetooth devices.                                                        |

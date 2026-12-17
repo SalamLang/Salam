@@ -12,6 +12,7 @@ var __stSeen = {},
     "::placeholder",
     "::selection",
     ":focus-visible",
+    "[open]",
   ];
 var __stUnit = {
   px: "px",

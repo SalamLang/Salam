@@ -259,17 +259,17 @@ name, a short description, a color and an icon, and it keeps one job's chats
 together. Chats that belong to no project live in **Others**, which is where a
 quick, temporary chat goes.
 
-| Method and path            | Purpose                                                             |
-| -------------------------- | ------------------------------------------------------------------- |
-| `GET /projects`            | the signed-in user's projects, with chat and live counts            |
-| `POST /projects`           | create one from `name`, optional `description`, `color` and `emoji` |
-| `PATCH /projects/:id`      | change those fields                                                 |
-| `DELETE /projects/:id`     | remove the project; its chats are kept and moved to Others          |
-| `GET /chats?project=<id>`  | only that project's chats (`project=none` for Others)               |
-| `POST /chats`              | `project_id` starts the chat inside a project                       |
-| `PATCH /chats/:id/project` | move a chat to a project, or to Others with an empty `project_id`   |
-| `GET/POST /projects/:id/members` | list members; share by `email` (auto-accepted, no invite step) |
-| `DELETE /projects/:id/members/:uid` | owner removes a member, or a member leaves            |
+| Method and path                     | Purpose                                                             |
+| ----------------------------------- | ------------------------------------------------------------------- |
+| `GET /projects`                     | the signed-in user's projects, with chat and live counts            |
+| `POST /projects`                    | create one from `name`, optional `description`, `color` and `emoji` |
+| `PATCH /projects/:id`               | change those fields                                                 |
+| `DELETE /projects/:id`              | remove the project; its chats are kept and moved to Others          |
+| `GET /chats?project=<id>`           | only that project's chats (`project=none` for Others)               |
+| `POST /chats`                       | `project_id` starts the chat inside a project                       |
+| `PATCH /chats/:id/project`          | move a chat to a project, or to Others with an empty `project_id`   |
+| `GET/POST /projects/:id/members`    | list members; share by `email` (auto-accepted, no invite step)      |
+| `DELETE /projects/:id/members/:uid` | owner removes a member, or a member leaves                          |
 
 - A project belongs to its creator. It can be shared with other Salam AI
   accounts by email, from the create dialog (`share_with`, comma separated) or
@@ -881,12 +881,12 @@ ANTHROPIC_BASE_URL=https://ai-api.salamlang.ir ANTHROPIC_AUTH_TOKEN=sk-salam-...
 Plans are defined in one table in `billing.salam` (seeded defaults, editable from the admin panel; limits per 5 hours/day/week, 0 means unlimited). Daily limits reset at midnight Tehran time and weekly limits on Saturday.
 
 | Plan    | Price (toman / USD) | Lasts   | Chat per day         | API per day         | Concurrent sessions | Sandbox RAM & disk |
-| ------- | ------------------- | ------- | -------------------- | ------------------- | ------------------- | ----------- |
-| رایگان  | free                | forever | `AI_CHAT_DAILY` (15) | `AI_API_DAILY` (60) | 1                   | 1 GB        |
-| آزمایشی | 300,000 / $2        | 5 hours | no limit             | no limit            | 1                   | 2 GB        |
-| کارمندی | 3,000,000 / $20     | 30 days | 80                   | 800                 | 2                   | 3 GB        |
-| حرفه‌ای | 6,000,000 / $40     | 30 days | 250                  | 3000                | 3                   | 4 GB        |
-| نامحدود | tiered (see below)  | 30 days | no limit             | no limit            | 1, 2, 3, 5, or 10   | 5 GB        |
+| ------- | ------------------- | ------- | -------------------- | ------------------- | ------------------- | ------------------ |
+| رایگان  | free                | forever | `AI_CHAT_DAILY` (15) | `AI_API_DAILY` (60) | 1                   | 1 GB               |
+| آزمایشی | 300,000 / $2        | 5 hours | no limit             | no limit            | 1                   | 2 GB               |
+| کارمندی | 3,000,000 / $20     | 30 days | 80                   | 800                 | 2                   | 3 GB               |
+| حرفه‌ای | 6,000,000 / $40     | 30 days | 250                  | 3000                | 3                   | 4 GB               |
+| نامحدود | tiered (see below)  | 30 days | no limit             | no limit            | 1, 2, 3, 5, or 10   | 5 GB               |
 
 The **نامحدود (Unlimited)** plan is a single plan with selectable concurrency tiers (shown as a select box on the plans page): 1 (30M/$200), 2 (55M/$367), 3 (75M/$500), 5 (110M/$733), or 10 (180M/$1200) concurrent sessions.
 

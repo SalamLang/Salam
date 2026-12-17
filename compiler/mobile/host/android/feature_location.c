@@ -77,7 +77,7 @@ int salam_host_location_unwatch(void)
     return was;
 }
 
-int salam_host_location_watch_get(double *out)
+int salam_host_location_fix_get(double *out)
 {
     pthread_mutex_lock(&location_mu);
     int s = location_state;

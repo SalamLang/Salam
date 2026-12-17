@@ -45,20 +45,23 @@ object LocationWatch {
             a.checkSelfPermission("android.permission.ACCESS_FINE_LOCATION") == android.content.pm.PackageManager.PERMISSION_GRANTED ||
             a.checkSelfPermission("android.permission.ACCESS_COARSE_LOCATION") == android.content.pm.PackageManager.PERMISSION_GRANTED
 
-    private fun pick(lm: LocationManager): List<String> {
+    private fun pick(a: Activity, lm: LocationManager): List<String> {
         val on = lm.getProviders(true)
         val out = ArrayList<String>()
         val fused = android.os.Build.VERSION.SDK_INT >= 31 && on.contains("fused")
+        // With only approximate location granted, GPS throws a SecurityException.
+        val gps = on.contains(LocationManager.GPS_PROVIDER) &&
+            (android.os.Build.VERSION.SDK_INT < 23 || a.checkSelfPermission("android.permission.ACCESS_FINE_LOCATION") == android.content.pm.PackageManager.PERMISSION_GRANTED)
         when (accuracy) {
             0 -> {
-                if (on.contains(LocationManager.GPS_PROVIDER)) out.add(LocationManager.GPS_PROVIDER)
+                if (gps) out.add(LocationManager.GPS_PROVIDER)
                 if (on.contains(LocationManager.NETWORK_PROVIDER)) out.add(LocationManager.NETWORK_PROVIDER)
                 if (out.isEmpty() && fused) out.add("fused")
             }
             1 -> when {
                 fused -> out.add("fused")
                 on.contains(LocationManager.NETWORK_PROVIDER) -> out.add(LocationManager.NETWORK_PROVIDER)
-                on.contains(LocationManager.GPS_PROVIDER) -> out.add(LocationManager.GPS_PROVIDER)
+                gps -> out.add(LocationManager.GPS_PROVIDER)
             }
             else -> when {
                 on.contains(LocationManager.NETWORK_PROVIDER) -> out.add(LocationManager.NETWORK_PROVIDER)
@@ -100,7 +103,7 @@ object LocationWatch {
     @Suppress("MissingPermission")
     private fun resume(a: Activity): Boolean {
         val lm = a.getSystemService(android.content.Context.LOCATION_SERVICE) as? LocationManager ?: return false
-        val names = pick(lm)
+        val names = pick(a, lm)
         if (names.isEmpty()) return false
         val l = object : LocationListener {
             override fun onLocationChanged(location: Location) {

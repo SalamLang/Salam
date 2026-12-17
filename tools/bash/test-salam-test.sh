@@ -74,9 +74,14 @@ mkdir crash
 step test crash
 step test crash --format=teamcity
 step test crash --backend=vm
+step test crash --count=3
+step test crash --count=3 --backend=vm
 "$salam" test crash --report="$work/crash.tsv" >/dev/null 2>&1
 printf 'crash report: '
 cat "$work/crash.tsv"
+"$salam" test crash --count=3 --report="$work/crash3.tsv" >/dev/null 2>&1
+printf 'crash count report: '
+cat "$work/crash3.tsv"
 mkdir crashexit
 {
     printf '// EXPECT-EXIT: 0\n'

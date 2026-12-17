@@ -1,0 +1,204 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package apk
+
+import bigint
+import compress
+import crypto
+import os
+import tls
+
+const OID_RSA_SHA256 := "2a864886f70d01010b"
+const OID_SHA1 := "2b0e03021a"
+const RSA_BYTES := 256
+
+func big_of(b: compress.ByteBuf): bigint.Int:
+    ret bigint.FromBytes(b.data, b.len)
+end
+
+func big_bytes(x: bigint.Int, n: int): compress.ByteBuf:
+    mut out := compress.NewByteBufCap(n)
+    repeat n:
+        Put8(out, 0)
+    end
+    if not bigint.ToBytes(x, out.data, n):
+        Fail("an RSA number does not fit")
+    end
+    ret out
+end
+
+func der_integer(x: bigint.Int): compress.ByteBuf:
+    n := bigint.ByteLen(x)
+    raw := big_bytes(x, n)
+    mut body := compress.NewByteBufCap(n + 1)
+    if At(raw, 0) >= 128:
+        Put8(body, 0)
+    end
+    PutBuf(body, raw)
+    ret der(0x02, body)
+end
+
+func small_composite(n: bigint.Int): bool:
+    each p in [3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97]:
+        if bigint.Rem(n, bigint.FromInt(p as i64)).IsZero():
+            ret true
+        end
+    end
+    ret false
+end
+
+func probably_prime(n: bigint.Int): bool:
+    if small_composite(n):
+        ret false
+    end
+    one := bigint.One()
+    n1 := bigint.Sub(n, one)
+    mut d := n1
+    mut s := 0
+    until not d.IsOdd():
+        d = bigint.Shr(d, 1)
+        s++
+    end
+    each base in [2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37]:
+        mut x := bigint.ModExp(bigint.FromInt(base as i64), d, n)
+        if bigint.Cmp(x, one) == 0 or bigint.Cmp(x, n1) == 0:
+            continue
+        end
+        mut witness := true
+        repeat s - 1:
+            x = bigint.ModExp(x, bigint.FromInt(2), n)
+            if bigint.Cmp(x, n1) == 0:
+                witness = false
+                break
+            end
+        end
+        if witness:
+            ret false
+        end
+    end
+    ret true
+end
+
+func random_prime(bits: int): bigint.Int:
+    n := bits / 8
+    mut raw := compress.NewByteBufCap(n)
+    repeat n:
+        Put8(raw, 0)
+    end
+    e := bigint.FromInt(65537)
+    one := bigint.One()
+    until true:
+        crypto.RandomBytes(raw.data, n)
+        compress.BufSet(raw, 0, At(raw, 0) | 0xc0)
+        compress.BufSet(raw, n - 1, At(raw, n - 1) | 1)
+        cand := big_of(raw)
+        if probably_prime(cand) and not bigint.Rem(bigint.Sub(cand, one), e).IsZero():
+            ret cand
+        end
+    end
+end
+
+func new_rsa_debug_key(path: str):
+    p := random_prime(1024)
+    mut q := random_prime(1024)
+    until bigint.Cmp(p, q) == 0:
+        q = random_prime(1024)
+    end
+    one := bigint.One()
+    e := bigint.FromInt(65537)
+    n := bigint.Mul(p, q)
+    p1 := bigint.Sub(p, one)
+    q1 := bigint.Sub(q, one)
+    mut ok := false
+    d := bigint.ModInverse(e, bigint.Mul(p1, q1), ok)
+    if not ok:
+        Fail("cannot make an RSA key")
+    end
+    inv := bigint.ModInverse(q, p, ok)
+    key := der_join(
+        0x30,
+        [
+            der(0x02, byte_buf(0)), der_integer(n), der_integer(e), der_integer(d), der_integer(
+                p
+            ), der_integer(q), der_integer(bigint.Rem(d, p1)), der_integer(bigint.Rem(d, q1)), der_integer(
+                inv
+            )
+        ]
+    )
+    key_pem := pem("RSA PRIVATE KEY", key)
+    algorithm := der_join(0x30, [der(0x06, from_hex(OID_RSA)), der(0x05, compress.NewByteBufCap(1))])
+    spki := der_join(
+        0x30, [algorithm, bit_string(der_join(0x30, [der_integer(n), der_integer(e)]))]
+    )
+    sig_alg := der_join(
+        0x30, [der(0x06, from_hex(OID_RSA_SHA256)), der(0x05, compress.NewByteBufCap(1))]
+    )
+    attribute := der_join(
+        0x30, [der(0x06, from_hex("550403")), der(0x0c, text_buf("Salam Debug"))]
+    )
+    name := der(0x30, der(0x31, attribute))
+    validity := der_join(
+        0x30, [der(0x17, text_buf("200101000000Z")), der(0x17, text_buf("491231235959Z"))]
+    )
+    tbs := der_join(
+        0x30,
+        [
+            der(
+                0xa0, der(0x02, byte_buf(2))
+            ), der(0x02, byte_buf(1)), sig_alg, name, validity, name, spki
+        ]
+    )
+    mut algo := 0
+    signature := sign_data(key_pem, tbs, algo)
+    cert := der_join(0x30, [tbs, sig_alg, bit_string(signature)])
+    content := key_pem + pem("CERTIFICATE", cert)
+    partial := path + ".partial"
+    if os.WriteFile(partial, content) < 0 or os.FileSize(partial) != content.Len() as i64 or
+        os.Move(partial, path) != 0:
+        _gone := os.Remove(partial)
+        Fail("cannot write " + path)
+    end
+end
+
+func sha1_of(data: compress.ByteBuf): compress.ByteBuf:
+    mut out := compress.NewByteBufCap(20)
+    repeat 20:
+        Put8(out, 0)
+    end
+    crypto.Sha1Bytes(data.data, data.len, out.data)
+    ret out
+end
+
+func rsa_sign_sha1(key_pem: str, data: compress.ByteBuf): compress.ByteBuf:
+    key := tls.ParsePrivateKeyPEM(key_pem)
+    if not key.ok or key.pk_alg != 1:
+        Fail("Android before 4.3 (--min-sdk below 18) needs an RSA key to sign with")
+    end
+    klen := key.rsa_n.len
+    info := from_hex("3021300906052b0e03021a05000414")
+    digest := sha1_of(data)
+    mut em := compress.NewByteBufCap(klen)
+    Put8(em, 0)
+    Put8(em, 1)
+    repeat klen - 3 - info.len - 20:
+        Put8(em, 255)
+    end
+    Put8(em, 0)
+    PutBuf(em, info)
+    PutBuf(em, digest)
+    m := big_of(em)
+    n := bigint.FromBytes(key.rsa_n.p, klen)
+    d := bigint.FromBytes(key.rsa_d.p, key.rsa_d.len)
+    ret big_bytes(bigint.ModExp(m, d, n), klen)
+end

@@ -4,6 +4,19 @@ The page you write for the web and the desktop (`salam run page.salam --ui=nativ
 runs unchanged on Android. The window layer draws the same pixels and the
 phone only shows them and sends touch, keyboard and lifecycle events.
 
+## Older Android versions
+
+`--min-sdk N` takes any level from 14 (Android 4.0) up. Below 24 the APK also
+gets a v1 (JAR) signature; below 18 that signature uses SHA-1 and an RSA key,
+so the first such build makes `~/.salam/android/debug-rsa.pem` (about a
+minute). With `--native` the program is linked against C library stubs for the
+lowest level you ask for, so a function that did not exist yet on that Android
+version is reported at build time instead of crashing the app on the phone;
+levels 14 to 20 use the Android 4.0 set (`compiler/mobile/android`). The
+64-bit ABIs only exist from level 21, and they are built for 21 or higher
+whatever `--min-sdk` says. Checked on emulators for Android 4.0.4 (API 15,
+x86) and 5.0 (API 21, x86_64); ARM phones before 7.0 were not tried.
+
 ## Build and run
 
 You need a `salam` compiler and the Android NDK. A release archive or a binary
@@ -31,7 +44,7 @@ pair is made with:
 openssl req -x509 -newkey rsa:2048 -nodes -keyout key.pem -out cert.pem -days 10000 -subj /CN=Me
 ```
 
-Gradle is still used for `--aab`, `--keystore`, `--min-sdk` below 24, and with
+Gradle is still used for `--aab`, `--keystore`, and with
 `--gradle`. It needs the Android SDK and a JDK 21. When `JAVA_HOME` is not set
 the build looks for a JDK 21 from the system, Homebrew or Android Studio before
 trying `java` on the `PATH`. A source checkout, and a package built from source
@@ -101,7 +114,7 @@ and `--size` one APK holds all three libraries and is 3,354,466 bytes; with
 | --- | --- | --- |
 | `--version 1.2.0` | `versionName` | `CFBundleShortVersionString` |
 | `--build 7` | `versionCode` | `CFBundleVersion` |
-| `--min-sdk 26` / `--min-ios 16.0` | `minSdk` (24 by default, 21 or more) | `MinimumOSVersion` and the compile target (15.0) |
+| `--min-sdk 26` / `--min-ios 16.0` | `minSdk` (24 by default, 14 or more: Android 4.0 and later) | `MinimumOSVersion` and the compile target (15.0) |
 | `--target-sdk 35` | `targetSdk` | |
 | `--orientation portrait\|landscape\|auto` | `screenOrientation` | supported orientations |
 | `--category productivity` | `appCategory` (game, social, productivity, music, video, photo, news, maps) | `LSApplicationCategoryType` (also utilities, education, finance, health, lifestyle, travel, weather, business, entertainment, sports, books, food, reference) |

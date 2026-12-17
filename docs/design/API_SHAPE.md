@@ -1325,11 +1325,13 @@ api.ConfigFromEnv<T>(prefix: str, out &: T, required: str) throw
 ```
 
 - `Settings.ops` (`[api.ops]`) holds `health` (`/_health`), `ready`
-  (`/_ready`) and `metrics` (empty, so off). The generated `main` calls
-  `api.Configure` first, then registers the routes with
-  `api.JoinPrefix(prefix, pattern)`, then `api.TrailingSlash(r)`,
+  (`/_ready`) and `metrics` (empty, so off). The generated `main` should
+  call `api.Configure` first, then register the routes with
+  `api.JoinPrefix(prefix, pattern)`, then call `api.TrailingSlash(r)`,
   `api.MountOps(r, (): ret Ready() end)` (or `(): ret true end` when the
-  project has no `Ready`) and `api.MountDocs(r, docs, spec)`.
+  project has no `Ready`) and `api.MountDocs(r, docs, spec)`. Today it
+  calls only `api.Configure`; making these calls, and reading the
+  `ops.*` keys of `salam.toml`, is still to do in the compiler.
 - `access_log` writes one line per call with `log.InfoKV("api", ...)`:
   method, path, status, ms, id and lang. The line goes through `std/log`,
   so a server should call `log.StartAsync` to keep the write off the call.

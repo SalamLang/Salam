@@ -50,6 +50,20 @@ fs.writeFileSync(
     '  fs.writeFileSync(a[1], fs.readFileSync(a[1], "utf8").replace(/  +/g, " "));',
     "  process.exit(0);",
     "}",
+    'if (a[0] === "test" && a.includes("--format=teamcity")) {',
+    '  const run = a.find((x) => x.startsWith("--run="));',
+    "  const only = run ? run.slice(6, -1) : null;",
+    '  const bench = a.includes("--bench");',
+    '  const names = bench ? ["bench_fast"] : ["test_ok", "test_bad", "\u0622\u0632\u0645\u0648\u0646 \u062c\u0645\u0639"];',
+    '  const tc = (s) => s.replace(/[|\x27\\[\\]]/g, (c) => "|" + c);',
+    "  for (const n of names) {",
+    '    if (only && only !== "^" + n) continue;',
+    '    console.log("##teamcity[testStarted name=\x27" + tc(n) + "\x27]");',
+    '    if (n === "test_bad") console.log("##teamcity[testFailed name=\x27test_bad\x27 message=\x27ints differ: got |[4|] want 5\x27]");',
+    '    console.log("##teamcity[testFinished name=\x27" + tc(n) + "\x27]");',
+    "  }",
+    "  process.exit(0);",
+    "}",
     'if (a.includes("--emit-tokens") || a.includes("--emit-ast")) {',
     '  process.stdout.write("<root/>\\n");',
     "}",
@@ -93,7 +107,82 @@ class Range {
 const statusItems = [];
 const selectionListeners = [];
 
+class TestItems {
+  constructor() {
+    this.map = new Map();
+  }
+  add(i) {
+    this.map.set(i.id, i);
+  }
+  get(id) {
+    return this.map.get(id);
+  }
+  delete(id) {
+    this.map.delete(id);
+  }
+  replace(list) {
+    this.map = new Map(list.map((i) => [i.id, i]));
+  }
+  forEach(cb) {
+    for (const i of this.map.values()) cb(i, this);
+  }
+}
+
+const openListeners = [];
+let testCtl = null;
+
 const vscodeStub = {
+  TestMessage: class {
+    constructor(message) {
+      this.message = message;
+    }
+  },
+  Location: class {
+    constructor(uri, range) {
+      Object.assign(this, { uri, range });
+    }
+  },
+  tests: {
+    createTestController: (id, label) => {
+      const c = {
+        id,
+        label,
+        items: new TestItems(),
+        createTestItem: (tid, tlabel, uri) => ({
+          id: tid,
+          label: tlabel,
+          uri,
+          children: new TestItems(),
+        }),
+        createRunProfile: (plabel, kind, handler) => {
+          c.profile = { plabel, kind, handler };
+          return disposable();
+        },
+        createTestRun: () => {
+          const r = { states: {}, ended: false };
+          const set = (state) => (item, m) => {
+            r.states[item.label] = m ? `${state}: ${m.message}` : state;
+          };
+          Object.assign(r, {
+            started: set("started"),
+            passed: set("passed"),
+            failed: set("failed"),
+            errored: set("errored"),
+            skipped: set("skipped"),
+            appendOutput() {},
+            end() {
+              r.ended = true;
+            },
+          });
+          c.run = r;
+          return r;
+        },
+        dispose() {},
+      };
+      testCtl = c;
+      return c;
+    },
+  },
   Range,
   Position: class {
     constructor(line, character) {
@@ -172,6 +261,12 @@ const vscodeStub = {
     },
     createFileSystemWatcher: () => disposable(),
     onDidChangeTextDocument: () => disposable(),
+    onDidOpenTextDocument: (cb) => {
+      openListeners.push(cb);
+      return disposable();
+    },
+    textDocuments: [],
+    findFiles: () => Promise.resolve([]),
     workspaceFolders: undefined,
   },
   commands: {
@@ -347,6 +442,8 @@ async function main() {
     "salam.restartServer",
     "salam.showBlocks",
     "salam.selectPlatform",
+    "salam.runTest",
+    "salam.runBenchmark",
   ]) {
     assert.ok(commands.has(id), `command ${id} is registered`);
   }
@@ -358,6 +455,7 @@ async function main() {
     assert.strictEqual(c.server.command, fakeCompiler);
     assert.deepStrictEqual([...c.server.args], ["lsp"]);
     assert.ok(c.running);
+    assert.strictEqual(c.client.initializationOptions.testLenses, true);
     await checkSymbolGuard(c);
     assert.strictEqual(debugFactory.kind, "salam");
     const exe = debugFactory.factory.createDebugAdapterDescriptor({});
@@ -441,6 +539,39 @@ async function main() {
     );
   }
   config.languagePack = "auto";
+
+  await runCommand("salam.runTest", en, `${fc} test ${q(en.uri.fsPath)}`);
+  await runCommand(
+    "salam.runBenchmark",
+    en,
+    `${fc} test ${q(en.uri.fsPath)} --bench`,
+  );
+  const lens = async (id, name, expectLast) => {
+    activeEditor = undefined;
+    sentText.length = 0;
+    commands.get(id)(en.uri.fsPath, name);
+    await waitFor(
+      () => sentText.length >= 2,
+      `${id} lens sends to the terminal`,
+    );
+    assert.strictEqual(sentText[0], `cd ${q(work)}`);
+    assert.strictEqual(sentText[1], expectLast);
+  };
+  await lens(
+    "salam.runTest",
+    "test_double",
+    `${fc} test ${q(en.uri.fsPath)} "--run=^test_double$"`,
+  );
+  await lens(
+    "salam.runTest",
+    "\u0622\u0632\u0645\u0648\u0646 \u062c\u0645\u0639",
+    `${fc} test ${q(en.uri.fsPath)} "--run=^\u0622\u0632\u0645\u0648\u0646 \u062c\u0645\u0639$"`,
+  );
+  await lens(
+    "salam.runBenchmark",
+    "bench_double",
+    `${fc} test ${q(en.uri.fsPath)} --bench "--run=^bench_double$"`,
+  );
 
   activeEditor = { document: en };
   messages.length = 0;
@@ -550,6 +681,79 @@ async function main() {
       "project build sends to the terminal",
     );
     assert.strictEqual(sentText[1], `${fc} build ${q("--platform=web")}`);
+  }
+
+  {
+    assert.ok(
+      testCtl && testCtl.profile,
+      "the test controller has a run profile",
+    );
+    const text = [
+      "func helper(): int:",
+      "    ret 1",
+      "end",
+      "",
+      "func test_ok():",
+      "end",
+      "",
+      "func test_bad() throw:",
+      "end",
+      "",
+      "func test_param(n: int):",
+      "end",
+      "",
+      "func test_value(): int:",
+      "    ret 1",
+      "end",
+      "",
+      "func bench_fast():",
+      "end",
+      "",
+      "\u062a\u0627\u0628\u0639 \u0622\u0632\u0645\u0648\u0646 \u062c\u0645\u0639():",
+      "\u067e\u0627\u06cc\u0627\u0646",
+      "",
+      "func main:",
+      "end",
+    ].join("\n");
+    const file = path.join(work, "inline.salam");
+    fs.writeFileSync(file, text);
+    const doc = {
+      languageId: "salam",
+      uri: { scheme: "file", fsPath: file, toString: () => `file://${file}` },
+      getText: () => text,
+    };
+    for (const cb of openListeners) cb(doc);
+    const fileItem = testCtl.items.get(`file://${file}`);
+    assert.ok(fileItem, "the file with tests is listed");
+    const labels = [];
+    fileItem.children.forEach((k) => {
+      labels.push(`${k.label}@${k.range.sl}`);
+    });
+    assert.deepStrictEqual(labels, [
+      "test_ok@4",
+      "test_bad@7",
+      "bench_fast@17",
+      "\u0622\u0632\u0645\u0648\u0646 \u062c\u0645\u0639@20",
+    ]);
+    await testCtl.profile.handler(
+      { include: undefined, exclude: [] },
+      {
+        isCancellationRequested: false,
+        onCancellationRequested: () => disposable(),
+      },
+    );
+    assert.ok(testCtl.run.ended);
+    assert.deepStrictEqual(testCtl.run.states, {
+      test_ok: "passed",
+      test_bad: "failed: ints differ: got [4] want 5",
+      bench_fast: "passed",
+      "\u0622\u0632\u0645\u0648\u0646 \u062c\u0645\u0639": "passed",
+    });
+    const runs = calls("test").map((a) => a.slice(1).join(" "));
+    assert.deepStrictEqual(runs, [
+      `${file} --format=teamcity`,
+      `${file} --format=teamcity --bench --run=^bench_fast$`,
+    ]);
   }
 
   sentText.length = 0;

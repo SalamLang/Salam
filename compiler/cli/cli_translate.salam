@@ -2601,6 +2601,44 @@ func tr_is_marker_line(line: str): bool:
     ret str.Contains(rest, "lang") or str.Contains(rest, "زبان")
 end
 
+func tr_setting_words(toks: tok.TokenStream, n: int): Vector<int>:
+    mut out := Vector {} as Vector<int>
+    mut i := 0
+    until i + 2 < n:
+        t := tok.StreamAt(toks, i)
+        if t.kind != tok.TK_KW_TYPE or tok.StreamAt(toks, i + 1).kind != tok.TK_IDENT or
+            tok.StreamAt(toks, i + 2).kind != tok.TK_COLON:
+            i++
+            continue
+        end
+        tcol := t.begin_col as int
+        tline := t.begin_line as int
+        mut j := i + 3
+        until j < n and (tok.StreamAt(toks, j).begin_line as int == tline or
+            tok.StreamAt(toks, j).kind == tok.TK_STMT_END):
+            j++
+        end
+        if j >= n or tok.StreamAt(toks, j).begin_col as int <= tcol:
+            i = j
+            continue
+        end
+        bcol := tok.StreamAt(toks, j).begin_col as int
+        until j < n:
+            u := tok.StreamAt(toks, j)
+            if u.kind == tok.TK_EOF or (u.kind != tok.TK_STMT_END and u.begin_col as int <= tcol):
+                break
+            end
+            if u.kind == tok.TK_IDENT and u.begin_col as int == bcol and
+                tr_next_kind(toks, j, n) == tok.TK_ASSIGN and str.Len(lp.SettingCanon(u.lexeme)) > 0:
+                out.Push(j)
+            end
+            j++
+        end
+        i = j
+    end
+    ret out
+end
+
 func tr_next_kind(toks: tok.TokenStream, i: int, n: int): int:
     mut j := i + 1
     until j < n:
@@ -3941,6 +3979,9 @@ pub func translate_source(
     defer ffi_vars.Free()
     mut ffi_names := tr_ffi_names(toks, n, ffi_vars)
     defer ffi_names.Free()
+    mut setting_at := tr_setting_words(toks, n)
+    defer setting_at.Free()
+    mut setting_next := 0
     mut rule_needs_at := -1
     mut rule_group_at := -1
     mut rule_group_last := -1
@@ -4130,12 +4171,17 @@ pub func translate_source(
                 recv_a = -1
             end
         end
+        until setting_next < setting_at.Len() and setting_at.Get(setting_next) < i:
+            setting_next++
+        end
         if t.kind == tok.TK_STMT_END:
             if ei > bi:
                 lexeme = str.Substr(text, bi, ei - bi)
             else:
                 skip_emit = true
             end
+        else setting_next < setting_at.Len() and setting_at.Get(setting_next) == i:
+            lexeme = lp.SettingWord(lp.SettingCanon(t.lexeme), targetpack == lp.LP_FA)
         else str.Len(decl_spelled) > 0:
             lexeme = decl_spelled
             ei = tok.StreamAt(toks, decl_end).end_index as int

@@ -134,6 +134,14 @@ printf 'report: '
 cat "$work/report.tsv"
 step test expect --list
 step test expect/out.test.salam --jobs=1
+mkdir multi
+printf '// EXPECT: alpha\n// EXPECT: beta\nfunc main:\n    println "x"\nend\n' >multi/two.test.salam
+step test multi --format=json
+step test multi --format=teamcity
+mkdir big
+printf 'func test_big():\n    repeat 40000 in i:\n        println "line ", i\n    end\n    testing.AssertEqInt(1, 1)\nend\n' >big/big_test.salam
+"$salam" test big --format=json >"$work/big.json" 2>&1
+printf 'big json: exit %s, %s events, %s bytes of output\n' "$?" "$(grep -c '"event"' "$work/big.json")" "$(grep '"event":"output"' "$work/big.json" | wc -c | tr -d ' ')"
 mkdir subs
 {
     printf 'func test_parent():\n    testing.Run("one", ():\n        testing.AssertEqInt(1, 1)\n    end)\n'
@@ -249,6 +257,7 @@ printf 'func test_extra():\n    testing.AssertEqInt(2, 2)\nend\n' >proj/extra_te
 (
     cd proj || exit 1
     step test --list
+    step test --list --format=teamcity
     step test
     step test other_test.salam --list
     step test tests/slow/b_test.salam
@@ -324,3 +333,28 @@ stepb test bench --bench
 cd "$work" || exit 1
 mkdir empty
 step test empty
+mkdir inc
+cat >inc/_checks.salam <<'EOT'
+package checks
+
+import testing
+
+pub func positive(n: int):
+    testing.AssertTrue(n > 0)
+end
+
+pub func positive_at(n: int, line: int):
+    testing.AssertTrue(n > 0, line)
+end
+EOT
+cat >inc/inc_test.salam <<'EOT'
+include checks "_checks.salam"
+
+func test_helper_file():
+    checks.positive(1)
+    checks.positive(-1)
+    checks.positive_at(-2, 6)
+    testing.AssertEq(1, 2)
+end
+EOT
+step test inc

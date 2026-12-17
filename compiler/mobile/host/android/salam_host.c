@@ -20,6 +20,7 @@
 #include <time.h>
 
 #include "../common/salam_host_common.h"
+#include "salam_host_jni.h"
 
 #define TCAP SALAM_HOST_TCAP
 
@@ -411,6 +412,77 @@ static JNIEnv *host_env(int *attached)
         *attached = 1;
     }
     return env;
+}
+
+static jobject class_loader;
+static jmethodID load_class_mid;
+
+static void remember_class_loader(JNIEnv *env, jclass cls)
+{
+    jclass class_cls = (*env)->GetObjectClass(env, cls);
+    jmethodID get_loader = (*env)->GetMethodID(env, class_cls, "getClassLoader", "()Ljava/lang/ClassLoader;");
+    jclass loader_cls = (*env)->FindClass(env, "java/lang/ClassLoader");
+    if (get_loader != NULL && loader_cls != NULL) {
+        jobject loader = (*env)->CallObjectMethod(env, cls, get_loader);
+        if (loader != NULL) {
+            class_loader = (*env)->NewGlobalRef(env, loader);
+            load_class_mid = (*env)->GetMethodID(env, loader_cls, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;");
+            (*env)->DeleteLocalRef(env, loader);
+        }
+    }
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+    }
+}
+
+JNIEnv *salam_jni_env(int *attached)
+{
+    return host_env(attached);
+}
+
+void salam_jni_done(int attached)
+{
+    if (attached) {
+        (*vm)->DetachCurrentThread(vm);
+    }
+}
+
+jclass salam_jni_class(JNIEnv *env, const char *name)
+{
+    if (env == NULL || class_loader == NULL || load_class_mid == NULL) {
+        return NULL;
+    }
+    jstring js = jstring_from_utf8(env, name);
+    if (js == NULL) {
+        return NULL;
+    }
+    jobject c = (*env)->CallObjectMethod(env, class_loader, load_class_mid, js);
+    (*env)->DeleteLocalRef(env, js);
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+        return NULL;
+    }
+    if (c == NULL) {
+        return NULL;
+    }
+    jclass g = (jclass)(*env)->NewGlobalRef(env, c);
+    (*env)->DeleteLocalRef(env, c);
+    return g;
+}
+
+jstring salam_jni_str(JNIEnv *env, const char *s)
+{
+    return jstring_from_utf8(env, s);
+}
+
+char *salam_jni_utf8(JNIEnv *env, jstring s)
+{
+    return utf8_from_jstring(env, s);
+}
+
+void salam_host_device_changed(int kind)
+{
+    salam_host_post(SALAM_EV_DEVICE, kind, 0, 0, 0, 0, NULL);
 }
 
 static int call_bool_string(jmethodID mid, const char *s)
@@ -1197,6 +1269,7 @@ JNIEXPORT void JNICALL Java_ir_salamlang_host_Host_nativeStart(JNIEnv *env, jcla
     (*env)->ReleaseStringUTFChars(env, files, f);
     (*env)->ReleaseStringUTFChars(env, cache, c);
     host_cls = (jclass)(*env)->NewGlobalRef(env, cls);
+    remember_class_loader(env, cls);
     exit_mid = (*env)->GetStaticMethodID(env, cls, "onExit", "()V");
     ime_mid = (*env)->GetStaticMethodID(env, cls, "showIme", "(Z)V");
     ime_cfg_mid = (*env)->GetStaticMethodID(env, cls, "setImeConfig", "(I)V");
@@ -1400,3 +1473,5 @@ JNIEXPORT void JNICALL Java_ir_salamlang_host_Host_nativeScheme(JNIEnv *env, jcl
     bars_bottom = -1;
     salam_host_post(SALAM_EV_SCHEME, dark, 0, 0, 0, 0, NULL);
 }
+
+#include "features.c"

@@ -682,9 +682,18 @@ context that `e` carried, but only when every call in the `try:` block is proven
 dies at the `throw`. If any call can hand back a stored `Error` (or comes from a `dyn` value, a
 function value or a generic function) nothing is freed there and the old contexts leak.
 
-Throwing a stored `Error` (`throw held`) is never released and never cloned: the texts belong to
-`held`, whoever caught a copy must not free them, and every context that is built on the way
-(`over: ...`) stays allocated. Pass such errors up and call `Release()` once on the original.
+Throwing a stored `Error` (`throw held`) is never released and never cloned by the compiler: the
+texts belong to `held`, whoever caught a copy must not free them, and every context that is built
+on the way (`over: ...`) stays allocated. Write `throw held.Clone()` instead when the error should
+leave without a second owner. `Clone()` copies the message, path and context into new strings that
+the copy owns, so a function whose every throw is a join, a text literal or a `Clone()` (also under
+`Wrap`) counts as one that throws fresh text, and the `catch` that receives it releases it. This is
+the rule for a stored error: the thrown value is either the one owner of its texts (a fresh join or
+a clone) or a shared copy that nothing frees. The compiler checks that the `Clone` it recognises is
+`Error.Clone` from the core package, so a method of your own with that name does not count.
+
+Calls to `time`, `conv` and `encoding.url` count as fresh like the other std packages listed above:
+their errors are built where they are thrown and nothing else keeps them.
 
 Still not freed: errors that pass through your own functions that do not meet the conditions above (a stored `Error`, a `try:` block, a call on a `dyn` value or through a function value, a generic function).
 

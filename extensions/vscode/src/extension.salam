@@ -7,6 +7,7 @@ import str
 
 include "vscode.salam"
 include "editor.salam"
+include "testview.salam"
 
 extern:
     func salam_js_call(obj: i64, method: str, ...): i64
@@ -45,17 +46,12 @@ func shell_quote(arg: str): str:
         i++
     end
     if safe: ret arg end
-    mut out := `"`
-    mut j := 0
-    until j < n:
-        c := arg[j]
-        if c == '"' or c == '\\' or c == '$' or c == '`':
-            out += `\`
-        end
-        out += arg.Substr(j, 1)
-        j++
-    end
-    ret out + `"`
+    tail_dollar := arg.EndsWith("$")
+    body := tail_dollar ? arg.Substr(0, n - 1) : arg
+    escaped := str.Replace(
+        str.Replace(str.Replace(str.Replace(body, `\`, `\\`), `"`, `\"`), "$", `\$`), "`", "\\`"
+    )
+    ret `"` + escaped + (tail_dollar ? "$" : "") + `"`
 end
 
 func lower1(s: str): str: ret str.Lower(s) end
@@ -211,6 +207,40 @@ func cmd_build():
     end
     with_salam_doc(
         (doc: i64): file := vscode.DocumentUriFsPath(doc) target := vscode.ConfigGetStr(vscode.GetConfiguration("salam"), "build.target", "") wantsExe := node.IsWindows() or contains_substr(target, "windows") or contains_substr(target, "mingw") or contains_substr(target, "win32") mut out := file if ends_with_ci(file, ".salam"): out = file.Substr(0, file.Len() - 6) end if wantsExe: out += ".exe" end args := node.NewArray() node.PushStr(args, "build") node.PushStr(args, file) node.PushStr(args, "--output=" + out) if target != "": node.PushStr(args, "--target=" + target) end gen := backend_choice() if not is_interpreter(gen): push_backend(args, gen) end append_all(args, common_args()) run_in_terminal(args, dirname_of(file)) end
+    )
+end
+
+func run_test_args(file: str, name: str, bench: bool): i64:
+    args := node.NewArray()
+    node.PushStr(args, "test")
+    node.PushStr(args, file)
+    if bench: node.PushStr(args, "--bench") end
+    if name != "": node.PushStr(args, "--run=^" + name + "$") end
+    push_backend(args, backend_choice())
+    append_all(args, common_args())
+    ret args
+end
+
+func cmd_run_test(file_v: i64, name_v: i64, bench: bool):
+    if node.IsNullish(file_v):
+        with_salam_doc(
+            (doc: i64): file := vscode.DocumentUriFsPath(doc) run_in_terminal(run_test_args(file, "", bench), dirname_of(file)) end
+        )
+        ret
+    end
+    file := node.ToStr(file_v)
+    name := node.IsNullish(name_v) ? "" : node.ToStr(name_v)
+    vscode.Then1(
+        vscode.ExecuteCommand0("workbench.action.files.saveAll"),
+        (_ok: i64): run_in_terminal(run_test_args(file, name, bench), dirname_of(file)) end
+    )
+end
+
+func register_test_command(context: i64, id: str, bench: bool):
+    commands := node.GetProp(node.Require("vscode"), "commands")
+    vscode.ContextSubscriptionsPush(
+        context,
+        salam_js_call(commands, "registerCommand", id, (file_v: i64, name_v: i64): cmd_run_test(file_v, name_v, bench) end)
     )
 end
 
@@ -384,6 +414,7 @@ func server_options(): i64:
     end
     node.SetBool(opts, "index", vscode.ConfigGetBool(cfg, "lsp.index", true))
     node.SetProp(opts, "indexMaxFiles", node.CallS2(cfg, "get", "lsp.indexMaxFiles", "400"))
+    node.SetBool(opts, "testLenses", true)
     ret opts
 end
 
@@ -442,8 +473,11 @@ func activate(context: i64):
     vscode.ContextSubscriptionsPush(context, vscode.RegisterCommand("salam.emitTokens", (): cmd_emit_xml("--emit-tokens", "tokens") end))
     vscode.ContextSubscriptionsPush(context, vscode.RegisterCommand("salam.emitAst", (): cmd_emit_xml("--emit-ast", "ast") end))
     vscode.ContextSubscriptionsPush(context, vscode.RegisterCommand("salam.newProject", (): cmd_new_project() end))
+    register_test_command(context, "salam.runTest", false)
+    register_test_command(context, "salam.runBenchmark", true)
     g_context = context
     g_enh = editor.Start(node.Require("vscode"), context)
+    _tv := testview.Start(node.Require("vscode"), context)
     probe_backend()
     if vscode.ConfigGetBool(vscode.GetConfiguration("salam"), "lsp.enable", true):
         probe_server()

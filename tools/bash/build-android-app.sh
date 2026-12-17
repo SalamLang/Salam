@@ -638,20 +638,6 @@ for abi in $ABIS; do
     case $abi in
     arm64-v8a | x86_64) [ "$tapi" -ge 21 ] || tapi=21 ;;
     esac
-    if [ "$abi" = x86 ] && [ "$native" = 1 ] && [ "$NBACKEND" = native ]; then
-        if [ "${TARGETSDK:-35}" -ge 23 ] || [ "$tapi" -ge 23 ]; then
-            if [ ! -d "$NDK" ]; then
-                echo "build-android-app: the x86 ABI needs the NDK unless both --min-sdk and --target-sdk are below 23; drop it from --abi or install the NDK" >&2
-                exit 1
-            fi
-            if [ "$tapi" -lt 21 ]; then
-                echo "build-android-app: the NDK compiler cannot build x86 for Android before 5.0 with a --target-sdk of 23 or more; lower --target-sdk below 23" >&2
-                exit 1
-            fi
-            echo "build-android-app: --native builds x86 only when --min-sdk and --target-sdk are below 23 (it needs text relocations); using the NDK compiler for it" >&2
-            native=0
-        fi
-    fi
     lib="$OUT/project/app/src/main/jniLibs/$abi"
     mkdir -p "$lib"
     if [ "$native" = 0 ]; then

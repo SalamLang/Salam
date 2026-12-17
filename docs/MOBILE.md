@@ -12,7 +12,7 @@ so the first such build makes `~/.salam/android/debug-rsa.pem` (about a
 minute). With `--native` the program is linked against C library stubs for the
 lowest level you ask for, so a function that did not exist yet on that Android
 version is reported at build time instead of crashing the app on the phone;
-levels 14 to 20 use the Android 4.0 set (`compiler/mobile/android`). With the NDK installed this check needs the staged folder: run `tools/bash/stage-android-sysroot.sh DIR [NDK_FOLDER]` once and set `SALAM_ANDROID_SYSROOT=DIR` (a release folder already has `mobile/android-sysroot`, which is picked up). Without it the NDK stubs are used, which start at level 21. x86 is built natively only when both `--min-sdk` and `--target-sdk` are below 23, since it needs text relocations; otherwise the NDK compiler builds it, and that is not possible below level 21. With `--llvm` x86 links at any level, because LLVM's x86 code is position independent. Before Android 5.0 the keyboard height is not reported to the page, because the host window does not resize. The
+levels 14 to 20 use the Android 4.0 set (`compiler/mobile/android`). With the NDK installed this check needs the staged folder: run `tools/bash/stage-android-sysroot.sh DIR [NDK_FOLDER]` once and set `SALAM_ANDROID_SYSROOT=DIR` (a release folder already has `mobile/android-sysroot`, which is picked up). Without it the NDK stubs are used, which start at level 21. x86 is built natively at every level: its code is position independent, so the library has no text relocations, which Android refuses when `--target-sdk` is 23 or more. Before Android 5.0 the keyboard height is not reported to the page, because the host window does not resize. The
 64-bit ABIs only exist from level 21, and they are built for 21 or higher
 whatever `--min-sdk` says. Checked on emulators for Android 4.0.4 (API 15,
 x86) and 5.0 (API 21, x86_64); ARM phones before 7.0 were not tried.
@@ -32,11 +32,10 @@ With `--native` or `--llvm` no NDK is needed when the release folder has
 `mobile/android-sysroot` (or `SALAM_ANDROID_SYSROOT` names such a folder): it
 holds the C library stubs, start files, compiler runtime and prebuilt host
 objects, about 2.5 MB. `tools/bash/stage-android-sysroot.sh OUT [NDK]` makes it
-from an NDK. Apps that use SQLite or another C package still need the NDK, and
-so does the x86 ABI with `--native` at level 23 or more. `--llvm` needs the
-in-process LLVM of a release compiler, or a `clang` on the `PATH` that reads
-the LLVM IR Salam writes (`clang-22` is tried first). It only compiles the IR
-to an object, so it needs no Android files of its own.
+from an NDK. Apps that use SQLite or another C package still need the NDK.
+`--llvm` needs the in-process LLVM of a release compiler, or a `clang` on the
+`PATH` that reads the LLVM IR Salam writes (`clang-22` is tried first). It
+only compiles the IR to an object, so it needs no Android files of its own.
 
 A debug key is made on the first build and kept in `~/.salam/android`. Keep it:
 a phone only updates an app that is signed with the same key. `--key KEY.pem
@@ -88,8 +87,8 @@ emulator and starts it. Other options:
 | `--release --keystore my.jks --keystore-pass P --key-alias A` | release APK signed with a Java keystore (Gradle) |
 | `--gradle` | build with Gradle instead of the Salam packager |
 | `--aab` | App Bundle for Google Play |
-| `--native` | build the program's code with Salam's native backend and built-in linker; the C host and the stubs come from the NDK or from `mobile/android-sysroot` (arm64-v8a, armeabi-v7a, x86_64; x86 keeps the NDK compiler unless `--min-sdk` and `--target-sdk` are below 23) |
-| `--llvm` | like `--native`, but the program's code comes from the LLVM backend; the built-in linker still links it, and x86 links at every level |
+| `--native` | build the program's code with Salam's native backend and built-in linker; the C host and the stubs come from the NDK or from `mobile/android-sysroot` (arm64-v8a, armeabi-v7a, x86_64 and x86) |
+| `--llvm` | like `--native`, but the program's code comes from the LLVM backend; the built-in linker still links it |
 
 Ready made apps that use the camera, files, biometrics, permissions and device
 details are in [examples/mobile](../examples/mobile/README.md).
@@ -118,7 +117,7 @@ and `--size` one APK holds all three libraries and is 3,354,466 bytes; with
 | --- | --- | --- |
 | `--version 1.2.0` | `versionName` | `CFBundleShortVersionString` |
 | `--build 7` | `versionCode` | `CFBundleVersion` |
-| `--min-sdk 26` / `--min-ios 16.0` | `minSdk` (24 by default, 14 or more: Android 4.0 and later) | `MinimumOSVersion` and the compile target (15.0) |
+| `--min-sdk 26` / `--min-ios 16.0` | `minSdk` (24 by default, 14 or more: Android 4.0 and later) | `MinimumOSVersion` and the compile target (15.0 by default, 12.0 or more) |
 | `--target-sdk 35` | `targetSdk` | |
 | `--orientation portrait\|landscape\|auto` | `screenOrientation` | supported orientations |
 | `--category productivity` | `appCategory` (game, social, productivity, music, video, photo, news, maps) | `LSApplicationCategoryType` (also utilities, education, finance, health, lifestyle, travel, weather, business, entertainment, sports, books, food, reference) |
@@ -210,6 +209,24 @@ AppIcon asset catalog with actool, or written as loose PNG files when actool is 
 `--splash-color` and `--splash-icon` fill the `UILaunchScreen` dictionary through the same
 catalog; without them the launch screen is the system background.
 Needs a compiler built from the current tree.
+
+### Older iOS versions
+
+`--min-ios VERSION` takes 12.0 or newer; 12.0 is the oldest iOS that current
+Xcode builds for. Below 14.0 the launch screen is a small storyboard that
+ibtool compiles from `--splash-color` and `--splash-icon` (the
+`UILaunchScreen` dictionary only exists from iOS 14), and below 13.0 the app
+leaves out the scene manifest and runs from its app delegate, which is how
+iOS 12 starts every app. The host checks each newer call at runtime and
+falls back on older systems: the photo picker becomes `UIImagePickerController`
+before iOS 14, location and Bluetooth permission use the older status calls,
+the default background is white or black before iOS 13, and hardware key codes
+are not reported before iOS 13.4. The host is compiled with
+`-Werror=unguarded-availability-new`, so an unchecked newer call stops the
+build. The Arm simulator starts at iOS 14, so a simulator build always gets
+14.0 as its compile target. CI builds the smoke page for iOS 12.0 and runs it on
+the current simulator, which takes the app delegate path; no iOS 12 or 13
+system was run.
 
 ### Running on a phone
 

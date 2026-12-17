@@ -34,8 +34,9 @@ holds the C library stubs, start files, compiler runtime and prebuilt host
 objects, about 2.5 MB. `tools/bash/stage-android-sysroot.sh OUT [NDK]` makes it
 from an NDK. Apps that use SQLite or another C package still need the NDK, and
 so does the x86 ABI with `--native` at level 23 or more. `--llvm` needs the
-in-process LLVM of a release compiler, or a `clang` on the `PATH` (any clang
-that targets Android; it only compiles the LLVM IR to an object).
+in-process LLVM of a release compiler, or a `clang` on the `PATH` that reads
+the LLVM IR Salam writes (`clang-22` is tried first). It only compiles the IR
+to an object, so it needs no Android files of its own.
 
 A debug key is made on the first build and kept in `~/.salam/android`. Keep it:
 a phone only updates an app that is signed with the same key. `--key KEY.pem

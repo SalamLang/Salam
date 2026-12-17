@@ -1167,7 +1167,10 @@ in the linker's relocation loop).
   object written by the in-process LLVM or by `clang -c` (which needs no
   NDK). This is the default for Android libraries; `--linker=system` keeps
   the `clang -shared` link. LLVM's i686 code is position independent, so i686
-  libraries link at every API level. Compiler runtime calls (`__udivti3`,
+  libraries link at every API level. Below API 24 Android keeps the x86
+  stack only 4-byte aligned, so the LLVM IR for those i686 targets carries
+  the `override-stack-alignment` module flag (4), which makes LLVM realign
+  frames that hold 16-byte SSE values, like the NDK's `-mstackrealign`. Compiler runtime calls (`__udivti3`,
   `__aeabi_*` and the like) come from `libclang_rt.builtins-<arch>-android.a`.
   The in-process LLVM puts a library's initializer in `.ctors` (the C API
   cannot ask for `.init_array`); Android links turn `.ctors` and `.dtors`

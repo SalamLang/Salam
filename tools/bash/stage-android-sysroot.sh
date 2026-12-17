@@ -62,7 +62,7 @@ for spec in aarch64:aarch64-linux-android:aarch64-linux-android:arm64-v8a \
     host=$OUT/host/$abi
     mkdir -p "$host"
     CC=$LLVM/bin/${cc}$API-clang
-    hostapi=$API
+    hostapi=21
     case $arch in arm | i686) hostapi=14 ;; esac
     "$CC" --target="${cc}$hostapi" -O2 -fPIC -Dsalam_app_main=main -c "$MOBILE/host/android/salam_host.c" -o "$host/salam_host.o"
     "$CC" --target="${cc}$hostapi" -O2 -fPIC -c "$MOBILE/host/common/salam_host_common.c" -o "$host/salam_host_common.o"

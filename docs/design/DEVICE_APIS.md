@@ -1,0 +1,147 @@
+# Device and hardware APIs
+
+How a device feature (sensors, camera, microphone, NFC, ...) is laid out, so
+every feature has the same shape on Android, iOS, web, Linux, Windows and
+macOS, and so several features can be worked on at the same time without
+touching the same lines.
+
+`std/gui/device` is the model. New features follow it, but each one lives in
+its own package and its own host files.
+
+## The Salam package
+
+One package per feature, under `std/device/<name>/` (imported as
+`import device.<name>`). Small additions to an existing `gui/device` call
+(for example a continuous location watch) go into `std/gui/device` instead.
+
+```
+std/device/<name>/
+  <name>.salam   public API: types, @en/@fa names, docs; calls the _os_* functions
+  mobile.salam   if SALAM_OS_ANDROID or defined(SALAM_OS_IOS): extern salam_host_<name>_*
+  web.salam      if defined(SALAM_JS): extern salam_web_<name>_*
+  linux.salam    if SALAM_OS_LINUX and not SALAM_OS_ANDROID: desktop backend (when there is one)
+  windows.salam  if SALAM_OS_WINDOWS: desktop backend (when there is one)
+  macos.salam    if SALAM_OS_MAC: desktop backend (when there is one)
+  none.salam     every target no other file covers: unsupported
+```
+
+Rules:
+
+- Every backend file defines the same private `_os_*` functions, inside one
+  top-level `if`. The public file never tests the platform. The conditions of
+  the backend files must cover every target exactly once, so the package
+  checks with `--target` for Windows, macOS, Linux, Android, iOS, Wasm and JS.
+- `IsSupported(): bool` in every package. Code checks it at runtime instead
+  of getting a silent `false`.
+- One shape for every call that waits on the OS or the user:
+  `Request...()` starts it and returns `bool` (false: could not start),
+  `...State()` returns an enum (`Idle`, `Waiting`, `Ready`, `Denied`,
+  `Failed`, plus what the feature needs), and a getter returns the last
+  result.
+- One shape for streams (sensors, camera, microphone, location watch):
+  `Start(...)`, `Stop()`, `IsRunning()`, `Last()` for the newest value, and
+  `On...(hook)` for a callback. Hosts batch values and post one event per UI
+  frame at most, never one per sample.
+- Callbacks run on the UI thread. The package registers itself once with
+  `device.Listen(hook)` from `gui.device`; `gui.ui` calls every listener when
+  a host event arrives, and the listener reads the new values and calls the
+  user's hooks.
+- Plain data crosses the host boundary: `int`, `f64`, `bool`, `str`, and
+  `f64*` / `u8*` buffers the Salam side owns. Lists come back as one string
+  with `\x1f` between fields and `\x1e` between records, like
+  `salam_host_contacts`.
+- Every `str` a host returns is heap memory the Salam side frees, or a static
+  buffer the docs of that function say is static. Pick one and say which in
+  the header.
+- Pure logic (parsing, unit conversion, filters, encoders) lives in the
+  public file or a plain helper file with no platform `if`, so it runs and is
+  tested on Linux.
+- Names: English and Persian for every public symbol (see
+  `docs/ai/AGENTS.md`), an example under
+  `website/content/<lang>/std-examples/device-<name>/`, docs keys in
+  `website/content/<lang>/std/`, and tests in `tests/en/stdlib/` and
+  `tests/fa/stdlib/`. `tools/salam/check-std-coverage-docs.salam` checks all
+  of it.
+
+## Android host
+
+```
+compiler/mobile/host/android/feature_<name>.c                        C side
+compiler/mobile/host/android/project/app/src/main/java/ir/salamlang/host/<Name>.kt   Kotlin side
+```
+
+- Add `#include "feature_<name>.c"` to `compiler/mobile/host/android/features.c`.
+  The feature file is compiled as part of `salam_host.c`, so the release pack
+  and every build script pick it up with no change.
+- Prefix every function and global in the C file with `<name>_` or make it
+  `static`; it shares one translation unit with the host and other features.
+- Use the helpers in `salam_host_jni.h`: `salam_jni_env` / `salam_jni_done`
+  around every call from a Salam thread, `salam_jni_class(env,
+  "ir.salamlang.host.<Name>")` once to get the Kotlin object (plain
+  `FindClass` fails on threads the JVM did not start), `salam_jni_str` and
+  `salam_jni_utf8` for strings, and `salam_host_device_changed(kind)` to wake
+  the UI after new data arrives.
+- The Kotlin side is an `object <Name>` with `@JvmStatic` functions. It reads
+  `Host.activity`, uses only the framework (no AndroidX, minSdk 21; guard newer
+  APIs with `Build.VERSION.SDK_INT`), and calls back into C through
+  `external fun` declarations implemented in the feature C file as
+  `Java_ir_salamlang_host_<Name>_native...`.
+- Device event kinds: `salam_host_device_changed(kind)` takes a number that
+  is unique per feature. Use the feature's block in the table below.
+
+## iOS host
+
+```
+compiler/mobile/host/ios/feature_<name>.m
+```
+
+- Add `#include "feature_<name>.m"` to `compiler/mobile/host/ios/features.m`.
+  It is compiled as part of `salam_host.m` (ARC on), so it can use the
+  host's static helpers such as `top_controller()`.
+- Prefix every function, global and class with `<name>_` / `Salam<Name>`.
+- Post `salam_host_post(SALAM_EV_DEVICE, kind, 0, 0, 0, 0, NULL)` with the same
+  kind as on Android.
+- Frameworks and `Info.plist` usage strings go in `tools/bash/build-ios-app.sh`,
+  behind `uses_host_call salam_host_<name>_...` the way Contacts and
+  CoreBluetooth are added. This machine cannot compile the iOS host; the CI
+  job "Build a page as an iOS app" is the only check, so a PR that touches it
+  waits for that job.
+
+## Web
+
+- `salam_web_<name>_*` functions in `compiler/driver/driver_js_browser.salam`,
+  and their names in the extern list in `compiler/jsgen/jsgen.salam`.
+- Browser callbacks store the value and call the same wake path the existing
+  `salam_web_*` calls use.
+
+## Desktop
+
+- Reuse the shared bridges where they exist (`std/os/dbus` on Linux, the
+  Objective-C runtime on macOS, Win32/WinRT on Windows) instead of binding the
+  same system API again in each package.
+- A desktop target with no backend yet uses `none.salam` and reports
+  `IsSupported() == false`.
+
+## Permissions
+
+- Android: a `uses_host_call salam_host_<name>_...` block in
+  `tools/bash/build-android-app.sh` adds the `uses-permission` and
+  `uses-feature` lines, and the runtime permission name goes into the
+  `permRequest` / `permState` mapping in `Host.kt`.
+- iOS: an `add_usage` line behind the same kind of check in
+  `tools/bash/build-ios-app.sh`.
+- Only apps that call the feature get the permission.
+
+## Event kinds
+
+| Feature | Kinds |
+| --- | --- |
+| gui/device (existing) | 1 to 99 |
+| sensor | 100 to 109 |
+| camera | 110 to 119 |
+| audio (mic and playback) | 120 to 129 |
+| location watch | 130 to 139 |
+| ble | 140 to 149 |
+| nfc | 150 to 159 |
+| usb | 160 to 169 |
+| next feature | take the next free block of ten and add it here |

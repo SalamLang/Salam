@@ -90,6 +90,8 @@ void salam_rt_gpio_mode(int pin, int mode)
         v |= ESP_IO_MUX_FUN_IE;
     } else if (mode == 2) {
         v |= ESP_IO_MUX_FUN_IE | ESP_IO_MUX_FUN_WPU;
+    } else if (mode == 3) {
+        v |= ESP_IO_MUX_FUN_IE | ESP_IO_MUX_FUN_WPD;
     }
     ESP_REG(mux) = v;
     if (mode == 1) {

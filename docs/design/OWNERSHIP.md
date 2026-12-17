@@ -716,6 +716,12 @@ Vector<str>`) lives in a global that every request assigns again. The generated
 code frees what the last request left there: before each assignment it asks the
 page runtime whether the old value is still marked as owned, and a function that
 runs after the response frees what is still marked.
+A function in user code that returns a by-value `str` parameter on some paths
+and a new string (`s + "!"`, `s.Trim()`, `s.Upper()`) on all the others makes
+a copy on the parameter paths (`ret s + ""`), so every result is a new string
+and the caller frees both the argument and the result; before, the new half was
+never owned by anyone. A function with any other kind of `ret` (a literal, a
+global, a call) is left alone, and `std/` is not rewritten.
 
 The runtime marks a state when the compiler proves that the assigned value is
 new: a `str` that is a new string or a `Vector` that is a new container.

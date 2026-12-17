@@ -92,6 +92,13 @@ step test panics --verbose
 step test panics --format=teamcity
 step test panics --backend=vm
 step test panics --count=2 --verbose
+mkdir partial
+{
+    printf 'func test_pop():\n    print "about to pop"\n    testing.ExpectPanic()\n'
+    printf '    mut v := Vector {} as Vector<int>\n    defer v.Free()\n    testing.AssertEqInt(v.Pop(), 0)\nend\n'
+} >partial/pop_test.salam
+step test partial
+step test partial --format=teamcity
 mkdir crashexit
 {
     printf '// EXPECT-EXIT: 0\n'
@@ -134,6 +141,14 @@ printf 'report: '
 cat "$work/report.tsv"
 step test expect --list
 step test expect/out.test.salam --jobs=1
+mkdir multi
+printf '// EXPECT: alpha\n// EXPECT: beta\nfunc main:\n    println "x"\nend\n' >multi/two.test.salam
+step test multi --format=json
+step test multi --format=teamcity
+mkdir big
+printf 'func test_big():\n    repeat 40000 in i:\n        println "line ", i\n    end\n    testing.AssertEqInt(1, 1)\nend\n' >big/big_test.salam
+"$salam" test big --format=json >"$work/big.json" 2>&1
+printf 'big json: exit %s, %s events, %s bytes of output\n' "$?" "$(grep -c '"event"' "$work/big.json")" "$(grep '"event":"output"' "$work/big.json" | wc -c | tr -d ' ')"
 mkdir subs
 {
     printf 'func test_parent():\n    testing.Run("one", ():\n        testing.AssertEqInt(1, 1)\n    end)\n'
@@ -249,6 +264,7 @@ printf 'func test_extra():\n    testing.AssertEqInt(2, 2)\nend\n' >proj/extra_te
 (
     cd proj || exit 1
     step test --list
+    step test --list --format=teamcity
     step test
     step test other_test.salam --list
     step test tests/slow/b_test.salam

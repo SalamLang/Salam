@@ -1,0 +1,1020 @@
+@en "os/dbus"
+@fa "دی باس"
+package dbus
+
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+import conv
+import mem
+import str
+import sync
+
+@en "flag_no_reply_expected"
+@fa "پرچم‌بی‌پاسخ"
+pub const flag_no_reply_expected := 1
+@en "flag_no_auto_start"
+@fa "پرچم‌بی‌راه‌اندازی"
+pub const flag_no_auto_start := 2
+@en "flag_allow_interactive_authorization"
+@fa "پرچم‌اجازه‌تعاملی"
+pub const flag_allow_interactive_authorization := 4
+
+@en "name_allow_replacement"
+@fa "نام‌جایگزین‌پذیر"
+pub const name_allow_replacement := 1
+@en "name_replace_existing"
+@fa "نام‌جایگزین‌کن"
+pub const name_replace_existing := 2
+@en "name_do_not_queue"
+@fa "نام‌بی‌صف"
+pub const name_do_not_queue := 4
+
+@en "reply_primary_owner"
+@fa "مالک‌اصلی"
+pub const reply_primary_owner := 1
+@en "reply_in_queue"
+@fa "صف‌شده"
+pub const reply_in_queue := 2
+@en "reply_exists"
+@fa "موجود"
+pub const reply_exists := 3
+@en "reply_already_owner"
+@fa "مالک‌فعلی"
+pub const reply_already_owner := 4
+
+@en "bus_name"
+@fa "نام‌گذرگاه"
+pub const bus_name := "org.freedesktop.DBus"
+@en "bus_path"
+@fa "مسیرگذرگاه"
+pub const bus_path := "/org/freedesktop/DBus"
+@en "properties_interface"
+@fa "رابط‌ویژگی‌ها"
+pub const properties_interface := "org.freedesktop.DBus.Properties"
+@en "introspectable_interface"
+@fa "رابط‌درون‌نگری"
+pub const introspectable_interface := "org.freedesktop.DBus.Introspectable"
+@en "peer_interface"
+@fa "رابط‌همتا"
+pub const peer_interface := "org.freedesktop.DBus.Peer"
+
+if not defined(SALAM_JS):
+    mut _sig_lock := sync.NewMutex()
+end
+
+mut _sigs := HashMap {} as HashMap<str, str>
+
+@en "MessageKind"
+@fa "نوع‌پیام"
+pub enum MessageKind:
+    @en "Invalid"
+    @fa "نامعتبر"
+    Invalid, @en "MethodCall"
+    @fa "درخواست متد"
+    MethodCall, @en "MethodReturn"
+    @fa "پاسخ متد"
+    MethodReturn, @en "ErrorReply"
+    @fa "پاسخ خطا"
+    ErrorReply, @en "Signal"
+    @fa "سیگنال"
+    Signal
+end
+
+@en "Value"
+@fa "مقدارباس"
+pub struct Value:
+    @en "sig"
+    @fa "امضای نوع"
+    pub sig: str = ""
+    @en "n"
+    @fa "عدد"
+    pub n: i64 = 0
+    @en "f"
+    @fa "اعشاری"
+    pub f: f64 = 0.0
+    @en "s"
+    @fa "متن"
+    pub s: str = ""
+    @en "items"
+    @fa "اجزا"
+    pub items: Vector<Value> = Vector {}
+
+    @en "Kind"
+    @fa "نوع"
+    pub func Kind(): str:
+        ret this.sig
+    end
+
+    @en "IsInteger"
+    @fa "عددی است"
+    pub func IsInteger(): bool:
+        ret this.sig.Len() == 1 and str.Contains("ybnqiuxth", this.sig)
+    end
+
+    @en "Bool"
+    @fa "درستی"
+    pub func Bool(): bool throw:
+        if this.sig != "b":
+            throw _mismatch("boolean", this.sig)
+        end
+        ret this.n != 0
+    end
+
+    @en "Int"
+    @fa "عدد صحیح"
+    pub func Int(): i64 throw:
+        if not this.IsInteger():
+            throw _mismatch("integer", this.sig)
+        end
+        ret this.n
+    end
+
+    @en "Uint"
+    @fa "عدد بی علامت"
+    pub func Uint(): u64 throw:
+        if not this.IsInteger():
+            throw _mismatch("integer", this.sig)
+        end
+        ret this.n as u64
+    end
+
+    @en "Float"
+    @fa "عدد اعشاری"
+    pub func Float(): f64 throw:
+        if this.sig == "d":
+            ret this.f
+        end
+        if this.IsInteger():
+            ret this.n as f64
+        end
+        throw _mismatch("double", this.sig)
+    end
+
+    @en "Str"
+    @fa "متن مقدار"
+    pub func Str(): str throw:
+        if this.sig != "s" and this.sig != "o" and this.sig != "g":
+            throw _mismatch("string", this.sig)
+        end
+        ret this.s
+    end
+
+    @en "Len"
+    @fa "طول اجزا"
+    pub func Len(): int:
+        ret this.items.Len()
+    end
+
+    @en "At"
+    @fa "جزء"
+    pub func At(index: int): Value throw:
+        if this.items.Len() == 0 and not this.sig.StartsWith("a") and not this.sig.StartsWith(
+            "("
+        ) and not this.sig.StartsWith("{") and this.sig != "v":
+            throw _mismatch("container", this.sig)
+        end
+        if index < 0 or index >= this.items.Len():
+            throw Error.New(
+                ErrorKind.OutOfRange,
+                "index " + str.FromInt(index as i64) + " is outside " + str.FromInt(
+                    this.items.Len() as i64
+                ) + " items"
+            ).OwnMessage().Wrap("dbus")
+        end
+        ret this.items.Get(index)
+    end
+
+    @en "Inner"
+    @fa "درونی"
+    pub func Inner(): Value throw:
+        if this.sig != "v" or this.items.Len() != 1:
+            throw _mismatch("variant", this.sig)
+        end
+        ret this.items.Get(0)
+    end
+
+    @en "IsDict"
+    @fa "دیکشنری است"
+    pub func IsDict(): bool:
+        ret this.sig.StartsWith("a{")
+    end
+
+    @en "Has"
+    @fa "کلید دارد"
+    pub func Has(key: str): bool:
+        if not this.IsDict():
+            ret false
+        end
+        each entry in this.items:
+            k := entry.items.Get(0)
+            if k.s == key:
+                ret true
+            end
+        end
+        ret false
+    end
+
+    @en "Get"
+    @fa "مقدار کلید"
+    pub func Get(key: str): Value throw:
+        if not this.IsDict():
+            throw _mismatch("dictionary", this.sig)
+        end
+        each entry in this.items:
+            k := entry.items.Get(0)
+            if k.s == key:
+                v := entry.items.Get(1)
+                if v.sig == "v" and v.items.Len() == 1:
+                    ret v.items.Get(0)
+                end
+                ret v
+            end
+        end
+        throw Error.New(ErrorKind.MissingKey, "missing key '" + key + "'").OwnMessage().Wrap(
+            "dbus"
+        )
+    end
+
+    @en "Keys"
+    @fa "کلیدها"
+    pub func Keys(): Vector<str>:
+        mut out := Vector {} as Vector<str>
+        if this.IsDict():
+            each entry in this.items:
+                out.Push(entry.items.Get(0).s)
+            end
+        end
+        ret out
+    end
+
+    @en "Strings"
+    @fa "متن ها"
+    pub func Strings(): Vector<str>:
+        mut out := Vector {} as Vector<str>
+        each item in this.items:
+            if item.sig == "s" or item.sig == "o" or item.sig == "g":
+                out.Push(item.s)
+            end
+        end
+        ret out
+    end
+
+    @en "Text"
+    @fa "نمایش"
+    pub func Text(): str:
+        mut sb := str.NewBuilder()
+        me := Value { sig = this.sig, n = this.n, f = this.f, s = this.s, items = this.items }
+        _print(sb, me, true)
+        out := str.BufStr(sb)
+        str.BufFree(sb)
+        ret out
+    end
+
+    @en "Push"
+    @fa "افزودن جزء"
+    pub mut func Push(item: Value):
+        this.items.Push(item)
+    end
+
+    @en "Put"
+    @fa "گذاشتن کلید"
+    pub mut func Put(key: Value, item: Value):
+        entry := Value { sig = _intern_owned("{" + key.sig + item.sig + "}"), items = _pair(key, item) }
+        this.items.Push(entry)
+    end
+end
+
+@en "Message"
+@fa "پیام"
+pub struct Message:
+    @en "kind"
+    @fa "نوع"
+    pub kind: MessageKind = MessageKind.Invalid
+    @en "flags"
+    @fa "پرچم ها"
+    pub flags: int = 0
+    @en "serial"
+    @fa "شماره"
+    pub serial: u32 = 0
+    @en "reply_serial"
+    @fa "شماره پاسخ"
+    pub reply_serial: u32 = 0
+    @en "path"
+    @fa "مسیر"
+    pub path: str = ""
+    @en "iface"
+    @fa "رابط"
+    pub iface: str = ""
+    @en "member"
+    @fa "عضو"
+    pub member: str = ""
+    @en "error_name"
+    @fa "نام خطا"
+    pub error_name: str = ""
+    @en "destination"
+    @fa "مقصد"
+    pub destination: str = ""
+    @en "sender"
+    @fa "فرستنده"
+    pub sender: str = ""
+    @en "signature"
+    @fa "امضای بدنه"
+    pub signature: str = ""
+    @en "unix_fds"
+    @fa "توصیفگرها"
+    pub unix_fds: int = 0
+    @en "big_endian"
+    @fa "بزرگ‌انتها"
+    pub big_endian: bool = false
+    @en "body"
+    @fa "بدنه"
+    pub body: Vector<Value> = Vector {}
+
+    @en "Arg"
+    @fa "آرگومان"
+    pub func Arg(index: int): Value throw:
+        if index < 0 or index >= this.body.Len():
+            throw Error.New(
+                ErrorKind.OutOfRange,
+                "the message has " + str.FromInt(this.body.Len() as i64) + " arguments"
+            ).OwnMessage().Wrap("dbus")
+        end
+        ret this.body.Get(index)
+    end
+
+    @en "NoReplyExpected"
+    @fa "بی پاسخ"
+    pub func NoReplyExpected(): bool:
+        ret (this.flags & flag_no_reply_expected) != 0
+    end
+
+    @en "Is"
+    @fa "همین است"
+    pub func Is(iface: str, member: str): bool:
+        ret this.iface == iface and this.member == member
+    end
+end
+
+@en "Reply"
+@fa "پاسخ"
+pub struct Reply:
+    @en "values"
+    @fa "مقادیر"
+    pub values: Vector<Value> = Vector {}
+    @en "error_name"
+    @fa "نام خطا"
+    pub error_name: str = ""
+    @en "error_message"
+    @fa "پیام خطا"
+    pub error_message: str = ""
+end
+
+func _one(a: Value): Vector<Value>:
+    mut out := Vector {} as Vector<Value>
+    out.Push(a)
+    ret out
+end
+
+func _pair(a: Value, b: Value): Vector<Value>:
+    mut out := Vector {} as Vector<Value>
+    out.Push(a)
+    out.Push(b)
+    ret out
+end
+
+func _mismatch(want: str, got: str): Error:
+    shown := if got == "": "nothing" else: "'" + got + "'" end
+    ret Error.New(
+        ErrorKind.TypeMismatch, "expected a " + want + ", got " + shown
+    ).OwnMessage().Wrap(
+        "dbus"
+    )
+end
+
+func _lock_sigs(take: bool):
+    if not defined(SALAM_JS):
+        if take:
+            sync.Lock(_sig_lock)
+        else:
+            sync.Unlock(_sig_lock)
+        end
+    end
+end
+
+func _intern(sig: str): str:
+    _lock_sigs(true)
+    if _sigs.Has(sig):
+        out := _sigs.Get(sig)
+        _lock_sigs(false)
+        ret out
+    end
+    own := str.Clone(sig)
+    _sigs.Put(own, own)
+    _lock_sigs(false)
+    ret own
+end
+
+func _intern_owned(sig: str): str:
+    out := _intern(sig)
+    mem.Free(sig as void*)
+    ret out
+end
+
+func _one_type(sig: str): bool:
+    ret sig.Len() > 0 and _skip(sig, 0, 0, 0) == sig.Len()
+end
+
+func _basic_sig(c: int): str:
+    ret match c:
+        121: "y" end
+        98: "b" end
+        110: "n" end
+        113: "q" end
+        105: "i" end
+        117: "u" end
+        120: "x" end
+        116: "t" end
+        100: "d" end
+        115: "s" end
+        111: "o" end
+        103: "g" end
+        104: "h" end
+        118: "v" end
+        else: "" end
+    end
+end
+
+func _is_basic(c: int): bool:
+    ret c != 118 and _basic_sig(c) != ""
+end
+
+func _sig_char(sig: str, i: int): int:
+    if i < 0 or i >= sig.Len():
+        ret 0
+    end
+    ret (sig[i] as u8) as int
+end
+
+func _skip(sig: str, at: int, arrays: int, structs: int): int:
+    c := _sig_char(sig, at)
+    if c == 0:
+        ret -1
+    end
+    if _basic_sig(c) != "":
+        ret at + 1
+    end
+    if c == 97:
+        if arrays >= 32:
+            ret -1
+        end
+        if _sig_char(sig, at + 1) == 123:
+            if structs >= 32 or not _is_basic(_sig_char(sig, at + 2)):
+                ret -1
+            end
+            value_end := _skip(sig, at + 3, arrays + 1, structs + 1)
+            if value_end < 0 or _sig_char(sig, value_end) != 125:
+                ret -1
+            end
+            ret value_end + 1
+        end
+        ret _skip(sig, at + 1, arrays + 1, structs)
+    end
+    if c == 40:
+        if structs >= 32 or _sig_char(sig, at + 1) == 41:
+            ret -1
+        end
+        mut p := at + 1
+        until _sig_char(sig, p) != 41:
+            p = _skip(sig, p, arrays, structs + 1)
+            if p < 0:
+                ret -1
+            end
+        end
+        ret p + 1
+    end
+    ret -1
+end
+
+func _align(c: int): int:
+    ret match c:
+        110, 113: 2 end
+        98, 105, 117, 104, 115, 111, 97: 4 end
+        120, 116, 100, 40, 123: 8 end
+        else: 1 end
+    end
+end
+
+func _quote(sb &: str.StringBuilder, s: str):
+    q := if str.Contains(s, "'") and not str.Contains(s, "\""): 34 else: 39 end
+    str.BufAppendChar(sb, q)
+    repeat s.Len() in i:
+        c := (s[i] as u8) as int
+        if c == q or c == 92:
+            str.BufAppendChar(sb, 92)
+            str.BufAppendChar(sb, c)
+        else c == 10:
+            str.BufAppend(sb, "\\n")
+        else c == 9:
+            str.BufAppend(sb, "\\t")
+        else c < 32:
+            str.BufAppend(sb, "\\u00")
+            str.BufAppendChar(sb, _hex_digit(c >> 4))
+            str.BufAppendChar(sb, _hex_digit(c & 15))
+        else:
+            str.BufAppendChar(sb, c)
+        end
+    end
+    str.BufAppendChar(sb, q)
+end
+
+func _hex_digit(d: int): int:
+    ret if d < 10: 48 + d else: 87 + d end
+end
+
+func _double_text(f: f64): str:
+    text := str.FromFloat(f)
+    if str.Contains(text, ".") or str.Contains(text, "e") or str.Contains(text, "n") or
+        str.Contains(text, "i"):
+        ret text
+    end
+    defer mem.Free(text as void*)
+    ret text + ".0"
+end
+
+func _print(sb &: str.StringBuilder, v: Value, annotate: bool):
+    c := _sig_char(v.sig, 0)
+    switch c:
+        121:
+            str.BufAppend(sb, "byte 0x")
+            str.BufAppendChar(sb, _hex_digit(((v.n >> 4) & 15) as int))
+            str.BufAppendChar(sb, _hex_digit((v.n & 15) as int))
+            break
+        end
+        98:
+            str.BufAppend(sb, v.n != 0 ? "true" : "false")
+            break
+        end
+        110, 113, 105, 117, 120, 116, 104:
+            if annotate and c != 105:
+                str.BufAppend(
+                    sb,
+                    match c:
+                    110: "int16 " end
+                    113: "uint16 " end
+                    117: "uint32 " end
+                    120: "int64 " end
+                    116: "uint64 " end
+                    else: "handle " end
+                    end
+                )
+            end
+            if c == 116 and v.n < 0:
+                text := conv.FormatUint(v.n as u64)
+                str.BufAppend(sb, text)
+                mem.Free(text as void*)
+            else:
+                str.BufAppendInt(sb, v.n)
+            end
+            break
+        end
+        100:
+            text := _double_text(v.f)
+            str.BufAppend(sb, text)
+            mem.Free(text as void*)
+            break
+        end
+        115:
+            _quote(sb, v.s)
+            break
+        end
+        111, 103:
+            if annotate:
+                str.BufAppend(sb, c == 111 ? "objectpath " : "signature ")
+            end
+            _quote(sb, v.s)
+            break
+        end
+        118:
+            str.BufAppend(sb, "<")
+            if v.items.Len() == 1:
+                _print(sb, v.items.Get(0), true)
+            end
+            str.BufAppend(sb, ">")
+            break
+        end
+        97:
+            if v.items.Len() == 0:
+                if annotate:
+                    str.BufAppend(sb, "@")
+                    str.BufAppend(sb, v.sig)
+                    str.BufAppend(sb, " ")
+                end
+                str.BufAppend(sb, _sig_char(v.sig, 1) == 123 ? "{}" : "[]")
+                break
+            end
+            dict := _sig_char(v.sig, 1) == 123
+            str.BufAppend(sb, dict ? "{" : "[")
+            each i, item in v.items:
+                if i > 0:
+                    str.BufAppend(sb, ", ")
+                end
+                if dict:
+                    _print(sb, item.items.Get(0), annotate and i == 0)
+                    str.BufAppend(sb, ": ")
+                    _print(sb, item.items.Get(1), annotate and i == 0)
+                else:
+                    _print(sb, item, annotate and i == 0)
+                end
+            end
+            str.BufAppend(sb, dict ? "}" : "]")
+            break
+        end
+        40, 123:
+            str.BufAppend(sb, c == 40 ? "(" : "{")
+            each i, item in v.items:
+                if i > 0:
+                    str.BufAppend(sb, c == 123 ? ": " : ", ")
+                end
+                _print(sb, item, annotate)
+            end
+            if c == 40 and v.items.Len() == 1:
+                str.BufAppend(sb, ",")
+            end
+            str.BufAppend(sb, c == 40 ? ")" : "}")
+            break
+        end
+        else:
+            str.BufAppend(sb, "<invalid>")
+        end
+    end
+end
+
+func _name_char(c: int): bool:
+    ret (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or (c >= 48 and c <= 57) or c == 95
+end
+
+func _dotted(name: str, allow_dash: bool, allow_digit_start: bool): bool:
+    n := name.Len()
+    if n == 0 or n > 255:
+        ret false
+    end
+    mut parts := 1
+    mut start := true
+    repeat n in i:
+        c := _sig_char(name, i)
+        if c == 46:
+            if start:
+                ret false
+            end
+            parts++
+            start = true
+        else:
+            if not _name_char(c) and not (allow_dash and c == 45):
+                ret false
+            end
+            if start and c >= 48 and c <= 57 and not allow_digit_start:
+                ret false
+            end
+            start = false
+        end
+    end
+    ret parts >= 2 and not start
+end
+
+@en "ValidSignature"
+@fa "امضای معتبر"
+pub func ValidSignature(sig: str): bool:
+    if sig.Len() > 255:
+        ret false
+    end
+    mut p := 0
+    until p < sig.Len():
+        p = _skip(sig, p, 0, 0)
+        if p < 0:
+            ret false
+        end
+    end
+    ret true
+end
+
+@en "SignatureTypes"
+@fa "انواع امضا"
+pub func SignatureTypes(sig: str): Vector<str>:
+    mut out := Vector {} as Vector<str>
+    mut p := 0
+    until p < sig.Len():
+        q := _skip(sig, p, 0, 0)
+        if q < 0:
+            ret out
+        end
+        out.Push(_intern_owned(sig.Substr(p, q - p)))
+        p = q
+    end
+    ret out
+end
+
+@en "ValidObjectPath"
+@fa "مسیر شیء معتبر"
+pub func ValidObjectPath(path: str): bool:
+    n := path.Len()
+    if n == 0 or _sig_char(path, 0) != 47:
+        ret false
+    end
+    if n == 1:
+        ret true
+    end
+    if _sig_char(path, n - 1) == 47:
+        ret false
+    end
+    repeat n in i:
+        c := _sig_char(path, i)
+        if c == 47:
+            if i > 0 and _sig_char(path, i - 1) == 47:
+                ret false
+            end
+        else not _name_char(c):
+            ret false
+        end
+    end
+    ret true
+end
+
+@en "ValidInterface"
+@fa "رابط معتبر"
+pub func ValidInterface(name: str): bool:
+    ret _dotted(name, false, false)
+end
+
+@en "ValidBusName"
+@fa "نام گذرگاه معتبر"
+pub func ValidBusName(name: str): bool:
+    if name.StartsWith(":"):
+        ret _dotted(name.Substr(1, name.Len() - 1), true, true)
+    end
+    ret _dotted(name, true, false)
+end
+
+@en "ValidMember"
+@fa "عضو معتبر"
+pub func ValidMember(name: str): bool:
+    n := name.Len()
+    if n == 0 or n > 255:
+        ret false
+    end
+    c0 := _sig_char(name, 0)
+    if c0 >= 48 and c0 <= 57:
+        ret false
+    end
+    repeat n in i:
+        if not _name_char(_sig_char(name, i)):
+            ret false
+        end
+    end
+    ret true
+end
+
+@en "Byte"
+@fa "بایت"
+pub func Byte(v: u8): Value:
+    ret Value { sig = "y", n = v as i64 }
+end
+
+@en "Bool"
+@fa "مقدار منطقی"
+pub func Bool(v: bool): Value:
+    ret Value { sig = "b", n = v ? 1 : 0 }
+end
+
+@en "Int16"
+@fa "عدد کوتاه"
+pub func Int16(v: i16): Value:
+    ret Value { sig = "n", n = v as i64 }
+end
+
+@en "Uint16"
+@fa "عدد کوتاه مثبت"
+pub func Uint16(v: u16): Value:
+    ret Value { sig = "q", n = v as i64 }
+end
+
+@en "Int32"
+@fa "عدد میانه"
+pub func Int32(v: i32): Value:
+    ret Value { sig = "i", n = v as i64 }
+end
+
+@en "Uint32"
+@fa "عدد میانه مثبت"
+pub func Uint32(v: u32): Value:
+    ret Value { sig = "u", n = v as i64 }
+end
+
+@en "Int64"
+@fa "عدد بلند"
+pub func Int64(v: i64): Value:
+    ret Value { sig = "x", n = v }
+end
+
+@en "Uint64"
+@fa "عدد بلند مثبت"
+pub func Uint64(v: u64): Value:
+    ret Value { sig = "t", n = v as i64 }
+end
+
+@en "Double"
+@fa "دقت مضاعف"
+pub func Double(v: f64): Value:
+    ret Value { sig = "d", f = v }
+end
+
+@en "String"
+@fa "متن باس"
+pub func String(v: str): Value:
+    ret Value { sig = "s", s = str.Clone(v) }
+end
+
+@en "ObjectPath"
+@fa "مسیر شیء"
+pub func ObjectPath(v: str): Value:
+    ret Value { sig = "o", s = str.Clone(v) }
+end
+
+@en "Signature"
+@fa "امضا"
+pub func Signature(v: str): Value:
+    ret Value { sig = "g", s = str.Clone(v) }
+end
+
+@en "UnixFd"
+@fa "توصیفگر یونیکس"
+pub func UnixFd(index: u32): Value:
+    ret Value { sig = "h", n = index as i64 }
+end
+
+@en "Variant"
+@fa "متغیرباس"
+pub func Variant(inner: Value): Value:
+    ret Value { sig = "v", items = _one(inner) }
+end
+
+@en "Struct"
+@fa "ترکیب"
+pub func Struct(fields: Vector<Value>): Value:
+    mut sb := str.NewBuilder()
+    str.BufAppend(sb, "(")
+    each f in fields:
+        str.BufAppend(sb, f.sig)
+    end
+    str.BufAppend(sb, ")")
+    sig := str.BufStr(sb)
+    str.BufFree(sb)
+    defer mem.Free(sig as void*)
+    ret Value { sig = _intern(sig), items = fields }
+end
+
+@en "Array"
+@fa "آرایه"
+pub func Array(element_sig: str, elements: Vector<Value>): Value:
+    ret Value { sig = _intern_owned("a" + element_sig), items = elements }
+end
+
+@en "Dict"
+@fa "دیکشنری"
+pub func Dict(key_sig: str, value_sig: str): Value:
+    ret Value { sig = _intern_owned("a{" + key_sig + value_sig + "}") }
+end
+
+@en "StringArray"
+@fa "آرایه متن"
+pub func StringArray(items: Vector<str>): Value:
+    mut out := Value { sig = "as" }
+    each s in items:
+        out.items.Push(String(s))
+    end
+    ret out
+end
+
+@en "StructOf"
+@fa "ترکیب از فهرست"
+pub func StructOf(fields: Value[]): Value:
+    mut v := Vector {} as Vector<Value>
+    each f in fields:
+        v.Push(f)
+    end
+    ret Struct(v)
+end
+
+@en "ArrayOf"
+@fa "آرایه از فهرست"
+pub func ArrayOf(element_sig: str, elements: Value[]): Value:
+    mut v := Vector {} as Vector<Value>
+    each f in elements:
+        v.Push(f)
+    end
+    ret Array(element_sig, v)
+end
+
+@en "Values"
+@fa "فهرست مقادیر"
+pub func Values(items: Value[]): Vector<Value>:
+    mut v := Vector {} as Vector<Value>
+    each f in items:
+        v.Push(f)
+    end
+    ret v
+end
+
+@en "SignatureOf"
+@fa "امضای مقادیر"
+pub func SignatureOf(values: Vector<Value>): str:
+    mut sb := str.NewBuilder()
+    each v in values:
+        str.BufAppend(sb, v.sig)
+    end
+    out := str.BufStr(sb)
+    str.BufFree(sb)
+    ret out
+end
+
+@en "FreeValue"
+@fa "آزادسازی مقدار"
+pub func FreeValue(v &: Value):
+    if v.s != "":
+        mem.Free(v.s as void*)
+        v.s = ""
+    end
+    repeat v.items.Len() in i:
+        mut item := v.items.Get(i)
+        FreeValue(item)
+    end
+    v.items.Free()
+    v.items = Vector {} as Vector<Value>
+end
+
+@en "Return"
+@fa "بازگرداندن"
+pub func Return(values: Vector<Value>): Reply:
+    ret Reply { values = values }
+end
+
+@en "Fail"
+@fa "شکست"
+pub func Fail(error_name: str, message: str): Reply:
+    ret Reply { error_name = error_name, error_message = message }
+end
+
+@en "NewMethodCall"
+@fa "درخواست متد تازه"
+pub func NewMethodCall(destination: str, path: str, iface: str, member: str): Message:
+    ret Message {
+        kind = MessageKind.MethodCall,
+        destination = str.Clone(destination),
+        path = str.Clone(path),
+        iface = str.Clone(iface),
+        member = str.Clone(member)
+    }
+end
+
+@en "NewSignal"
+@fa "سیگنال تازه"
+pub func NewSignal(path: str, iface: str, member: str): Message:
+    ret Message {
+        kind = MessageKind.Signal,
+        path = str.Clone(path),
+        iface = str.Clone(iface),
+        member = str.Clone(member)
+    }
+end
+
+@en "FreeMessage"
+@fa "آزادسازی پیام"
+pub func FreeMessage(m &: Message):
+    each s in [m.path, m.iface, m.member, m.error_name, m.destination, m.sender]:
+        if s != "":
+            mem.Free(s as void*)
+        end
+    end
+    m.path = ""
+    m.iface = ""
+    m.member = ""
+    m.error_name = ""
+    m.destination = ""
+    m.sender = ""
+    repeat m.body.Len() in i:
+        mut item := m.body.Get(i)
+        FreeValue(item)
+    end
+    m.body.Free()
+    m.body = Vector {} as Vector<Value>
+end

@@ -525,6 +525,15 @@ func sf_elem_ok(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, e: int, depth: 
             if su_call_decl(s, p) != 0 and su_classify(s, a, pm, cur) == SU_READ:
                 ret true
             end
+            mcal := at.At(a, p).a
+            if mcal != 0 and at.KindOf(a, mcal) == at.AST_MEMBER and
+                ow_is_container(at.At(a, at.At(a, mcal).a).type_str):
+                mkey := su_method_key(at.At(a, mcal).name)
+                if str.Equals(mkey, "has") or str.Equals(mkey, "get") or str.Equals(mkey, "remove") or
+                    str.Equals(mkey, "contains"):
+                    ret true
+                end
+            end
             ret su_call_decl(s, p) == 0 and sf_str_builtin(s, a, p)
         end
         if (k == at.AST_VAR_DECL or k == at.AST_CONST_DECL) and pn.a == cur:
@@ -3159,6 +3168,23 @@ func sf_report_shallow_frees(s &: Sema, a &: at.Ast, fnid: int, body: int):
     decls.Free()
 end
 
+func sf_user_frees(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, name: str): bool:
+    mut refs := Vector {} as Vector<int>
+    su_collect_refs(a, body, name, refs)
+    mut hit := false
+    repeat refs.Len() in i:
+        r := refs.Get(i)
+        p := su_parent(pm, r)
+        if p != 0 and at.KindOf(a, p) == at.AST_CALL and at.At(a, p).a != r and
+            su_call_decl(s, p) != 0 and su_classify(s, a, pm, r) == SU_FREE:
+            hit = true
+            break
+        end
+    end
+    refs.Free()
+    ret hit
+end
+
 func sf_report_handed_out(s &: Sema, a &: at.Ast, fnid: int, c: SfCand):
     if pkg_in_stdlib(s.file) or sf_in_compiler_tree(s.file) or has_marker(a, fnid, "leak") or
         c.dup or c.moved:
@@ -3203,7 +3229,8 @@ func sf_report_unfreed(s &: Sema, a &: at.Ast, fnid: int, body: int):
             not lk_acc_managed(a, decls, d) and not su_in_lambda(a, pm, d) and sf_cont_elems_owning(s, a, init, kind) and
             sf_shallow_init_owned(s, a, body, init):
             sc := sf_scan_container(s, a, pm, body, name, init, kind)
-            if sc.shallow == 0 and not sc.full and not sc.efreed and not sc.handed and sc.owned:
+            if sc.shallow == 0 and not sc.full and not sc.efreed and not sc.handed and sc.owned and
+                not sf_user_frees(s, a, pm, body, name):
                 msg := co.Format1(
                     i18.Tr(
                         "'%s' holds owned elements and is never freed or handed on, so the container and its elements leak"
@@ -3987,7 +4014,8 @@ func sf_run(s &: Sema, a &: at.Ast, fnid: int, owner: int, body: int):
             if c.ok and c.kind == 4 and not sf_split_strict(s, a, pm, body, c.name):
                 sc := sf_scan_container(s, a, pm, body, c.name, at.At(a, c.decl).a, 4)
                 c.kind = 1
-                if sc.shallow == 0 and not sc.full and not sc.efreed:
+                if sc.shallow == 0 and not sc.full and not sc.efreed and
+                    moves == 0 and not sf_user_frees(s, a, pm, body, c.name):
                     sf_report_handed_out(s, a, fnid, c)
                 end
             else c.ok and c.kind == 1 and sf_server_list(s, a, pm, fnid, body, c):

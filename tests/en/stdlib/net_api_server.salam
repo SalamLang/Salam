@@ -1,0 +1,284 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package main
+
+import net.api
+import net.http
+import net.router
+
+struct UserRef:
+    pub id: int
+end
+
+struct CreateUser:
+    pub name: str
+    pub email: str
+    pub age: int = 18
+    pub tags: Vector<str> = Vector {}
+end
+
+struct SearchUsers:
+    pub use api.Paging
+    pub name: str = ""
+end
+
+struct UserView:
+    pub id: int
+    pub name: str
+    pub email: str
+end
+
+struct Session:
+    pub user: int = 0
+    pub lang: str = ""
+end
+
+struct FileRef:
+    pub path: str
+end
+
+struct Contact:
+    pub email: str = ""
+    pub phone: str = ""
+    rule anyof(email, phone)
+end
+
+func guard(req: api.Request): Session throw:
+    token := req.Header("Authorization")
+    if token == "Bearer slow":
+        throw api.Fail(429, "too_many_tries").With("minutes", "5")
+    end
+    if token != "Bearer good":
+        throw Error.New(ErrorKind.InvalidArgument, "bad token")
+    end
+    req.SetLang("fa")
+    ret Session { user = 7, lang = "fa" }
+end
+
+func get_user(req: api.Request): UserView throw:
+    mut args := UserRef { id = 0 }
+    try api.Read(req, args, "id")
+    if args.id == 404:
+        throw Error.New(ErrorKind.NotFound, "no such user")
+    end
+    if args.id == 409:
+        throw api.Fail(409, "email_taken")
+    end
+    ret UserView { id = args.id, name = "Sara", email = "sara@example.com" }
+end
+
+func create_user(req: api.Request): UserView throw:
+    mut args := CreateUser { name = "", email = "" }
+    try api.Read(req, args, "name,email")
+    if args.email == "taken@example.com":
+        throw api.FieldError("email", "taken")
+    end
+    req.SetStatus(201)
+    ret UserView { id = 1, name = args.name, email = args.email }
+end
+
+func search_users(req: api.Request): api.Page<UserView> throw:
+    mut args := SearchUsers {}
+    try api.Read(req, args, "")
+    mut page := api.Page<UserView> { total = 1 }
+    page.items.Push(UserView { id = args.limit, name = args.name, email = args.cursor })
+    ret page
+end
+
+func delete_user(req: api.Request) throw:
+    mut me := Session {}
+    if not api.AuthGet(req, "Session", me):
+        throw api.Fail(500, "internal")
+    end
+    mut args := UserRef { id = 0 }
+    try api.Read(req, args, "id")
+end
+
+func get_file(req: api.Request): str throw:
+    mut args := FileRef { path = "" }
+    try api.Read(req, args, "path")
+    ret args.path
+end
+
+func post_contact(req: api.Request): str throw:
+    mut args := Contact { email = "" }
+    try api.Read(req, args, "")
+    ret "ok"
+end
+
+func w_get_user(ctx: i64):
+    req := api.Begin(ctx, "GET", "/users/:id")
+    try:
+        r := get_user(req)
+        if not api.IsRaw(req): api.Send(req, r) end
+    catch e:
+        p := api.ProblemOf(req, e, false)
+        api.WriteProblem(req, p)
+    end
+    api.End(req)
+end
+
+func w_create_user(ctx: i64):
+    req := api.Begin(ctx, "POST", "/users")
+    try:
+        r := create_user(req)
+        if not api.IsRaw(req): api.Send(req, r) end
+    catch e:
+        mut p := api.ProblemOf(req, e, false)
+        p.Set("help", "https://example.com/errors/" + p.code)
+        api.WriteProblem(req, p)
+    end
+    api.End(req)
+end
+
+func w_search_users(ctx: i64):
+    req := api.Begin(ctx, "GET", "/users")
+    try:
+        r := search_users(req)
+        if not api.IsRaw(req): api.Send(req, r) end
+    catch e:
+        p := api.ProblemOf(req, e, false)
+        api.WriteProblem(req, p)
+    end
+    api.End(req)
+end
+
+func w_delete_user(ctx: i64):
+    req := api.Begin(ctx, "DELETE", "/users/:id")
+    mut stage := 0
+    try:
+        g1 := guard(req)
+        api.AuthPut(req, "Session", g1)
+        stage = 1
+        try api.RateLimit(req)
+        delete_user(req)
+        if not api.IsRaw(req): api.SendNone(req) end
+    catch e:
+        p := api.ProblemOf(req, e, stage == 0)
+        api.WriteProblem(req, p)
+    end
+    api.End(req)
+end
+
+func w_get_file(ctx: i64):
+    req := api.Begin(ctx, "GET", "/files/*path")
+    try:
+        r := get_file(req)
+        if not api.IsRaw(req): api.Send(req, r) end
+    catch e:
+        p := api.ProblemOf(req, e, false)
+        api.WriteProblem(req, p)
+    end
+    api.End(req)
+end
+
+func w_post_contact(ctx: i64):
+    req := api.Begin(ctx, "POST", "/contacts")
+    try:
+        r := post_contact(req)
+        if not api.IsRaw(req): api.Send(req, r) end
+    catch e:
+        p := api.ProblemOf(req, e, false)
+        api.WriteProblem(req, p)
+    end
+    api.End(req)
+end
+
+func w_users_options(ctx: i64):
+    api.Allow(ctx, "GET, POST, OPTIONS")
+end
+
+func w_users_405(ctx: i64):
+    api.MethodNotAllowed(ctx, "GET, POST, OPTIONS")
+end
+
+func call(port: int, method: str, path: str, lang: str, auth: str, body: str):
+    mut headers := http.NewHeaders()
+    if lang.Len() > 0: headers.Put("Accept-Language", lang) end
+    if auth.Len() > 0: headers.Put("Authorization", auth) end
+    if body.Len() > 0: headers.Put("Content-Type", "application/json") end
+    r := http.Request(method, "http://127.0.0.1:" + port + path, headers, body)
+    println method, path, lang, http.Status(r), http.GetHeader(r, "Content-Language"), http.GetHeader(r, "Allow"), http.GetHeader(r, "Content-Type"), http.GetHeader(r, "Vary")
+    if http.Body(r).Len() > 0: println http.Body(r) end
+    http.FreeResponse(r)
+    headers.Free()
+end
+
+func main:
+    mut s := api.Settings { request_id = false }
+    s.i18n.languages.Push("en")
+    s.i18n.languages.Push("fa")
+    s.i18n.languages.Push("ar")
+    s.errors.log = false
+    s.rate_limit.requests = 2
+    api.Configure(s)
+    api.AddMessage("en", "error.email_taken", "This email is already registered")
+    api.AddMessage("fa", "error.email_taken", "این ایمیل قبلاً ثبت شده است")
+    api.AddMessage("en", "error.too_many_tries", "Too many tries; try again in {minutes} minutes")
+    api.AddMessage("fa", "error.too_many_tries", "تلاش‌ها زیاد بود؛ {minutes} دقیقه‌ی دیگر دوباره امتحان کنید")
+    api.AddMessage("en", "CreateUser.email.taken", "This email is already registered")
+    api.AddMessage("fa", "taken", "{label} قبلاً ثبت شده است")
+    api.AddLabel("fa", "CreateUser.name", "نام")
+    api.AddLabel("fa", "CreateUser.email", "ایمیل")
+    api.AddLabel("fa", "CreateUser.age", "سن")
+    mut r := router.NewRouter()
+    router.Get(r, "/users/:id", w_get_user)
+    router.Delete(r, "/users/:id", w_delete_user)
+    router.Get(r, "/users", w_search_users)
+    router.Post(r, "/users", w_create_user)
+    router.Options(r, "/users", w_users_options)
+    router.Put(r, "/users", w_users_405)
+    router.Get(r, "/files/*path", w_get_file)
+    router.Post(r, "/contacts", w_post_contact)
+    mut srv := http.NewServer(0)
+    http.Use(srv, r)
+    port := http.RunBackgroundPort(srv)
+    call(port, "GET", "/users/12", "en", "", "")
+    call(port, "GET", "/users/abc", "en", "", "")
+    call(port, "GET", "/users/404", "fa", "", "")
+    call(port, "GET", "/users/409", "fa-IR,fa;q=0.9", "", "")
+    call(port, "GET", "/users/409?lang=en", "fa", "", "")
+    call(port, "GET", "/users/12?id=3", "en", "", "")
+    call(port, "GET", "/users?limit=5&name=Sara&cursor=c1", "en", "", "")
+    call(port, "GET", "/users?limit=x&nope=1", "en", "", "")
+    call(port, "POST", "/users", "en", "", `{"name": "Sara", "email": "sara@example.com", "tags": ["a"]}`)
+    call(port, "POST", "/users", "en", "", `{"email": 5, "age": "old", "zzz": 1}`)
+    call(port, "POST", "/users", "fa", "", `{"email": 5, "age": "old", "zzz": 1}`)
+    call(port, "POST", "/users", "ar", "", `{"email": 5, "age": "old", "zzz": 1}`)
+    call(port, "POST", "/users", "fa", "", `{"name": "Sara", "email": "taken@example.com"}`)
+    call(port, "POST", "/users", "en", "", `{"name": "Sara",`)
+    call(port, "POST", "/contacts", "en", "", `{}`)
+    call(port, "POST", "/contacts", "en", "", `{"phone": "0912"}`)
+    call(port, "DELETE", "/users/3", "en", "", "")
+    call(port, "DELETE", "/users/3", "en", "Bearer slow", "")
+    call(port, "DELETE", "/users/3", "en", "Bearer good", "")
+    call(port, "DELETE", "/users/3", "en", "Bearer good", "")
+    call(port, "DELETE", "/users/3", "en", "Bearer good", "")
+    call(port, "OPTIONS", "/users", "", "", "")
+    call(port, "PUT", "/users", "fa", "", "")
+    call(port, "GET", "/files/docs/a%20b/c.txt", "en", "", "")
+    mut s2 := api.Settings { request_id = false }
+    s2.i18n.default = "fa"
+    s2.i18n.languages.Push("fa")
+    s2.i18n.languages.Push("en")
+    s2.i18n.digits = "latin"
+    s2.errors.format = "problem"
+    s2.errors.validation_status = 400
+    s2.output.keys = "camel"
+    s2.output.envelope = "data"
+    api.Configure(s2)
+    call(port, "GET", "/users?limit=3&name=Ali", "", "", "")
+    call(port, "POST", "/users", "", "", `{"name": "", "email": 5, "zzzTop": 1}`)
+    call(port, "GET", "/users/12", "de", "", "")
+end

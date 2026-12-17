@@ -1,0 +1,1459 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package api
+
+import net.http
+import encoding.json
+import str
+import mem
+import sync
+
+const _K_ANY := 0
+
+const _K_STR := 1
+
+const _K_INT := 2
+
+const _K_NUM := 3
+
+const _K_BOOL := 4
+
+const _K_ARR := 5
+
+const _K_OBJ := 6
+
+const _K_MAP := 7
+
+const _K_ENUM := 8
+
+const _K_CHAR := 9
+
+const _FROM_PATH := 1
+
+const _FROM_QUERY := 2
+
+const _FROM_BODY := 3
+
+const _MAX_DEPTH := 64
+
+mut _schemas := HashMap {} as HashMap<i64, i64>
+
+mut _schema_mu := sync.NewMutex()
+
+struct _Node:
+    pub kind: int = 0
+    pub wide: bool = false
+    pub unsigned: bool = false
+    pub nullable: bool = false
+    pub item: int = -1
+    pub def: int = -1
+end
+
+struct _Prop:
+    pub name: str = ""
+    pub node: int = -1
+end
+
+struct _Rule:
+    pub kind: str = ""
+    pub keys: Vector<str> = Vector {}
+end
+
+struct _Def:
+    pub name: str = ""
+    pub title: str = ""
+    pub props: Vector<_Prop> = Vector {}
+    pub vals: Vector<str> = Vector {}
+    pub is_enum: bool = false
+    pub rules: Vector<_Rule> = Vector {}
+end
+
+struct _Schema:
+    pub nodes: Vector<_Node> = Vector {}
+    pub defs: Vector<_Def> = Vector {}
+    pub root: int = -1
+end
+
+struct _Mem:
+    pub key: str = ""
+    pub text: str = ""
+    pub a: int = 0
+    pub b: int = 0
+    pub own_text: bool = false
+    pub from: int = 0
+    pub embed: str = ""
+    pub bad: bool = false
+    pub prop: int = -1
+end
+
+func _ws(s: str, n: int, p: int): int:
+    mut i := p
+    until i < n:
+        c := _byte(s, i)
+        if c != 32 and c != 9 and c != 10 and c != 13: ret i end
+        i++
+    end
+    ret i
+end
+
+func _str_end(s: str, n: int, p: int): int:
+    if p >= n or _byte(s, p) != 34: ret -1 end
+    mut i := p + 1
+    until i < n:
+        c := _byte(s, i)
+        if c == 92:
+            i += 2
+            continue
+        end
+        if c == 34: ret i + 1 end
+        if c < 32: ret -1 end
+        i++
+    end
+    ret -1
+end
+
+func _digits_end(s: str, n: int, p: int): int:
+    mut i := p
+    until i < n and _byte(s, i) >= 48 and _byte(s, i) <= 57:
+        i++
+    end
+    ret i
+end
+
+func _num_end(s: str, n: int, p: int): int:
+    mut i := p
+    if i < n and _byte(s, i) == 45: i++ end
+    if i >= n: ret -1 end
+    if _byte(s, i) == 48:
+        i++
+    else _byte(s, i) >= 49 and _byte(s, i) <= 57:
+        i = _digits_end(s, n, i)
+    else:
+        ret -1
+    end
+    if i < n and _byte(s, i) == 46:
+        e := _digits_end(s, n, i + 1)
+        if e == i + 1: ret -1 end
+        i = e
+    end
+    if i < n and (_byte(s, i) == 101 or _byte(s, i) == 69):
+        i++
+        if i < n and (_byte(s, i) == 43 or _byte(s, i) == 45): i++ end
+        e := _digits_end(s, n, i)
+        if e == i: ret -1 end
+        i = e
+    end
+    ret i
+end
+
+func _lit_end(s: str, n: int, p: int, lit: str): int:
+    m := lit.Len()
+    if p + m > n: ret -1 end
+    repeat m in i:
+        if _byte(s, p + i) != _byte(lit, i): ret -1 end
+    end
+    ret p + m
+end
+
+func _val_end(s: str, n: int, p: int, depth: int): int:
+    if p >= n or depth > _MAX_DEPTH: ret -1 end
+    c := _byte(s, p)
+    if c == 34: ret _str_end(s, n, p) end
+    if c == 116: ret _lit_end(s, n, p, "true") end
+    if c == 102: ret _lit_end(s, n, p, "false") end
+    if c == 110: ret _lit_end(s, n, p, "null") end
+    if c == 123:
+        mut i := _ws(s, n, p + 1)
+        if i < n and _byte(s, i) == 125: ret i + 1 end
+        until i < n:
+            ke := _str_end(s, n, i)
+            if ke < 0: ret -1 end
+            i = _ws(s, n, ke)
+            if i >= n or _byte(s, i) != 58: ret -1 end
+            ve := _val_end(s, n, _ws(s, n, i + 1), depth + 1)
+            if ve < 0: ret -1 end
+            i = _ws(s, n, ve)
+            if i < n and _byte(s, i) == 44:
+                i = _ws(s, n, i + 1)
+                continue
+            end
+            if i < n and _byte(s, i) == 125: ret i + 1 end
+            ret -1
+        end
+        ret -1
+    end
+    if c == 91:
+        mut i := _ws(s, n, p + 1)
+        if i < n and _byte(s, i) == 93: ret i + 1 end
+        until i < n:
+            ve := _val_end(s, n, i, depth + 1)
+            if ve < 0: ret -1 end
+            i = _ws(s, n, ve)
+            if i < n and _byte(s, i) == 44:
+                i = _ws(s, n, i + 1)
+                continue
+            end
+            if i < n and _byte(s, i) == 93: ret i + 1 end
+            ret -1
+        end
+        ret -1
+    end
+    ret _num_end(s, n, p)
+end
+
+func _hexv(c: int): int:
+    if c >= 48 and c <= 57: ret c - 48 end
+    if c >= 65 and c <= 70: ret c - 55 end
+    if c >= 97 and c <= 102: ret c - 87 end
+    ret -1
+end
+
+func _hex4(s: str, p: int): int:
+    mut v := 0
+    repeat 4 in i:
+        d := _hexv(_byte(s, p + i))
+        if d < 0: ret -1 end
+        v = v * 16 + d
+    end
+    ret v
+end
+
+func _unq(s: str, a: int, e: int): str:
+    mut plain := true
+    mut i := a + 1
+    until i < e - 1:
+        if _byte(s, i) == 92:
+            plain = false
+            break
+        end
+        i++
+    end
+    if plain: ret s.Substr(a + 1, e - a - 2) end
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    i = a + 1
+    until i < e - 1:
+        c := _byte(s, i)
+        if c != 92:
+            str.BufAppendChar(b, c)
+            i++
+            continue
+        end
+        x := _byte(s, i + 1)
+        if x == 110: str.BufAppendChar(b, 10)
+        else x == 116: str.BufAppendChar(b, 9)
+        else x == 114: str.BufAppendChar(b, 13)
+        else x == 98: str.BufAppendChar(b, 8)
+        else x == 102: str.BufAppendChar(b, 12)
+        else x == 117 and i + 5 < e:
+            mut cp := _hex4(s, i + 2)
+            i += 4
+            if cp >= 55296 and cp <= 56319 and i + 7 < e and _byte(s, i + 2) == 92 and _byte(s, i + 3) == 117:
+                lo := _hex4(s, i + 4)
+                if lo >= 56320 and lo <= 57343:
+                    cp = 65536 + (cp - 55296) * 1024 + (lo - 56320)
+                    i += 6
+                end
+            end
+            if cp < 0: cp = 65533 end
+            str.BufAppendCp(b, cp)
+        else:
+            str.BufAppendChar(b, x)
+        end
+        i += 2
+    end
+    ret str.BufStr(b)
+end
+
+func _raw_is(s: str, a: int, e: int, lit: str): bool:
+    if e - a - 2 != lit.Len(): ret false end
+    repeat lit.Len() in i:
+        if _byte(s, a + 1 + i) != _byte(lit, i): ret false end
+    end
+    ret true
+end
+
+func _find(s: str, n: int, p: int, key: str): int:
+    if p < 0 or p >= n or _byte(s, p) != 123: ret -1 end
+    mut i := _ws(s, n, p + 1)
+    until i < n:
+        ke := _str_end(s, n, i)
+        if ke < 0: ret -1 end
+        hit := _raw_is(s, i, ke, key)
+        i = _ws(s, n, ke)
+        if i >= n or _byte(s, i) != 58: ret -1 end
+        vs := _ws(s, n, i + 1)
+        if hit: ret vs end
+        ve := _val_end(s, n, vs, 0)
+        if ve < 0: ret -1 end
+        i = _ws(s, n, ve)
+        if i < n and _byte(s, i) == 44:
+            i = _ws(s, n, i + 1)
+            continue
+        end
+        ret -1
+    end
+    ret -1
+end
+
+func _items(s: str, n: int, p: int): Vector<int>:
+    mut out := Vector {} as Vector<int>
+    if p < 0 or p >= n or _byte(s, p) != 91: ret out end
+    mut i := _ws(s, n, p + 1)
+    if i < n and _byte(s, i) == 93: ret out end
+    until i < n:
+        ve := _val_end(s, n, i, 0)
+        if ve < 0: ret out end
+        out.Push(i)
+        i = _ws(s, n, ve)
+        if i < n and _byte(s, i) == 44:
+            i = _ws(s, n, i + 1)
+            continue
+        end
+        ret out
+    end
+    ret out
+end
+
+func _keys_at(s: str, n: int, p: int): Vector<int>:
+    mut out := Vector {} as Vector<int>
+    if p < 0 or p >= n or _byte(s, p) != 123: ret out end
+    mut i := _ws(s, n, p + 1)
+    until i < n:
+        ke := _str_end(s, n, i)
+        if ke < 0: ret out end
+        out.Push(i)
+        i = _ws(s, n, ke)
+        if i >= n or _byte(s, i) != 58: ret out end
+        ve := _val_end(s, n, _ws(s, n, i + 1), 0)
+        if ve < 0: ret out end
+        i = _ws(s, n, ve)
+        if i < n and _byte(s, i) == 44:
+            i = _ws(s, n, i + 1)
+            continue
+        end
+        ret out
+    end
+    ret out
+end
+
+func _value_after_key(s: str, n: int, k: int): int:
+    ke := _str_end(s, n, k)
+    i := _ws(s, n, ke)
+    ret _ws(s, n, i + 1)
+end
+
+func _str_at(s: str, n: int, p: int): str:
+    if p < 0 or p >= n or _byte(s, p) != 34: ret "" end
+    ret _unq(s, p, _str_end(s, n, p))
+end
+
+func _def_index(sc &: _Schema, name: str): int:
+    repeat sc.defs.Len() in i:
+        if sc.defs.Get(i).name == name: ret i end
+    end
+    ret -1
+end
+
+func _push_node(sc &: _Schema, nd: _Node): int:
+    sc.nodes.Push(nd)
+    ret sc.nodes.Len() - 1
+end
+
+func _parse_node(sc &: _Schema, s: str, n: int, p: int): int:
+    mut nd := _Node {}
+    if p < 0 or p >= n or _byte(s, p) != 123: ret _push_node(sc, nd) end
+    r := _find(s, n, p, "$ref")
+    if r >= 0:
+        full := _str_at(s, n, r)
+        mut cut := 0
+        repeat full.Len() in i:
+            if _byte(full, i) == 47: cut = i + 1 end
+        end
+        short := full.Substr(cut, full.Len() - cut)
+        d := _def_index(sc, short)
+        mem.Free(full as void*)
+        mem.Free(short as void*)
+        if d >= 0:
+            nd.def = d
+            nd.kind = _K_OBJ
+            if sc.defs.Get(d).is_enum: nd.kind = _K_ENUM end
+        end
+        ret _push_node(sc, nd)
+    end
+    any := _find(s, n, p, "anyOf")
+    if any >= 0:
+        its := _items(s, n, any)
+        defer its.Free()
+        each it in its:
+            t := _find(s, n, it, "type")
+            if t >= 0 and _raw_is(s, t, _str_end(s, n, t), "null"):
+                continue
+            end
+            inner := _parse_node(sc, s, n, it)
+            mut copy := sc.nodes.Get(inner)
+            copy.nullable = true
+            ret _push_node(sc, copy)
+        end
+        ret _push_node(sc, nd)
+    end
+    t := _find(s, n, p, "type")
+    if t >= 0 and _byte(s, t) == 34:
+        te := _str_end(s, n, t)
+        if _raw_is(s, t, te, "string"):
+            nd.kind = _K_STR
+            if _find(s, n, p, "maxLength") >= 0: nd.kind = _K_CHAR end
+        else _raw_is(s, t, te, "integer"):
+            nd.kind = _K_INT
+            f := _find(s, n, p, "format")
+            if f >= 0 and _raw_is(s, f, _str_end(s, n, f), "int64"): nd.wide = true end
+            if _find(s, n, p, "minimum") >= 0: nd.unsigned = true end
+        else _raw_is(s, t, te, "number"):
+            nd.kind = _K_NUM
+        else _raw_is(s, t, te, "boolean"):
+            nd.kind = _K_BOOL
+        else _raw_is(s, t, te, "array"):
+            nd.kind = _K_ARR
+            nd.item = _parse_node(sc, s, n, _find(s, n, p, "items"))
+        else _raw_is(s, t, te, "object"):
+            ap := _find(s, n, p, "additionalProperties")
+            if ap >= 0 and _byte(s, ap) == 123:
+                nd.kind = _K_MAP
+                nd.item = _parse_node(sc, s, n, ap)
+            end
+        end
+    end
+    ret _push_node(sc, nd)
+end
+
+func _rule_keys(s: str, n: int, groups: int): Vector<str>:
+    mut keys := Vector {} as Vector<str>
+    its := _items(s, n, groups)
+    defer its.Free()
+    each it in its:
+        req := _find(s, n, it, "required")
+        names := _items(s, n, req)
+        each q in names:
+            k := _str_at(s, n, q)
+            mut seen := false
+            each have in keys:
+                if have == k: seen = true end
+            end
+            if seen:
+                mem.Free(k as void*)
+            else:
+                keys.Push(k)
+            end
+        end
+        names.Free()
+    end
+    ret keys
+end
+
+func _parse_rules(d &: _Def, s: str, n: int, p: int):
+    all := _find(s, n, p, "allOf")
+    if all >= 0:
+        its := _items(s, n, all)
+        defer its.Free()
+        each it in its:
+            ao := _find(s, n, it, "anyOf")
+            oo := _find(s, n, it, "oneOf")
+            no := _find(s, n, it, "not")
+            if ao >= 0:
+                d.rules.Push(_Rule { kind = "anyof", keys = _rule_keys(s, n, ao) })
+            else oo >= 0:
+                d.rules.Push(_Rule { kind = "oneof", keys = _rule_keys(s, n, oo) })
+            else no >= 0:
+                d.rules.Push(_Rule { kind = "atmostone", keys = _rule_keys(s, n, _find(s, n, no, "anyOf")) })
+            end
+        end
+    end
+    dr := _find(s, n, p, "dependentRequired")
+    if dr < 0: ret end
+    ks := _keys_at(s, n, dr)
+    defer ks.Free()
+    each k in ks:
+        mut keys := Vector {} as Vector<str>
+        keys.Push(_str_at(s, n, k))
+        need := _items(s, n, _value_after_key(s, n, k))
+        each q in need:
+            keys.Push(_str_at(s, n, q))
+        end
+        need.Free()
+        d.rules.Push(_Rule { kind = "needs", keys = keys })
+    end
+end
+
+func _parse_def(sc &: _Schema, di: int, s: str, n: int, p: int):
+    mut d := sc.defs.Get(di)
+    d.title = _str_at(s, n, _find(s, n, p, "title"))
+    if d.title.Len() == 0: d.title = d.name end
+    en := _find(s, n, p, "enum")
+    if en >= 0:
+        its := _items(s, n, en)
+        each it in its:
+            d.vals.Push(_str_at(s, n, it))
+        end
+        its.Free()
+    end
+    pr := _find(s, n, p, "properties")
+    if pr >= 0:
+        ks := _keys_at(s, n, pr)
+        each k in ks:
+            name := _str_at(s, n, k)
+            node := _parse_node(sc, s, n, _value_after_key(s, n, k))
+            d.props.Push(_Prop { name = name, node = node })
+        end
+        ks.Free()
+    end
+    _parse_rules(d, s, n, p)
+    sc.defs.Set(di, d)
+end
+
+func _parse_schema(env: str): _Schema:
+    mut sc := _Schema {}
+    n := env.Len()
+    defs := _find(env, n, 0, "defs")
+    ks := _keys_at(env, n, defs)
+    defer ks.Free()
+    each k in ks:
+        body := _value_after_key(env, n, k)
+        sc.defs.Push(_Def { name = _str_at(env, n, k), is_enum = _find(env, n, body, "enum") >= 0 })
+    end
+    repeat ks.Len() in i:
+        _parse_def(sc, i, env, n, _value_after_key(env, n, ks.Get(i)))
+    end
+    sc.root = _parse_node(sc, env, n, _find(env, n, 0, "schema"))
+    ret sc
+end
+
+func _schema_for(env: str): _Schema*:
+    key := (env as void*) as i64
+    sync.Lock(_schema_mu)
+    if _schemas.Has(key):
+        hit := _schemas.Get(key)
+        sync.Unlock(_schema_mu)
+        ret (hit as void*) as _Schema*
+    end
+    box := mem.AllocateZeroed(size(_Schema)) as _Schema*
+    box[0] = _parse_schema(env)
+    _schemas.Put(key, (box as void*) as i64)
+    sync.Unlock(_schema_mu)
+    ret box
+end
+
+func _is_upper(c: int): bool:
+    ret c >= 65 and c <= 90
+end
+
+func _snake_eq(key: str, name: str): bool:
+    kn := key.Len()
+    nn := name.Len()
+    mut i := 0
+    mut j := 0
+    until i < kn:
+        c := _byte(key, i)
+        if _is_upper(c):
+            if j + 1 >= nn or _byte(name, j) != 95 or _byte(name, j + 1) != c + 32: ret false end
+            j += 2
+        else:
+            if j >= nn or _byte(name, j) != c: ret false end
+            j++
+        end
+        i++
+    end
+    ret j == nn
+end
+
+func _name_is(key: str, name: str): bool:
+    if key == name: ret true end
+    if _cfg.output.keys == "camel": ret _snake_eq(key, name) end
+    ret false
+end
+
+func _camel(s: str): str:
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    mut up := false
+    repeat s.Len() in i:
+        c := _byte(s, i)
+        if c == 95 and i > 0:
+            up = true
+        else up and c >= 97 and c <= 122:
+            str.BufAppendChar(b, c - 32)
+            up = false
+        else:
+            str.BufAppendChar(b, c)
+            up = false
+        end
+    end
+    ret str.BufStr(b)
+end
+
+func _snake(s: str): str:
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    repeat s.Len() in i:
+        c := _byte(s, i)
+        if _is_upper(c):
+            str.BufAppendChar(b, 95)
+            str.BufAppendChar(b, c + 32)
+        else:
+            str.BufAppendChar(b, c)
+        end
+    end
+    ret str.BufStr(b)
+end
+
+func _prop_index(d: _Def, key: str): int:
+    repeat d.props.Len() in i:
+        if _name_is(key, d.props.Get(i).name): ret i end
+    end
+    ret -1
+end
+
+func _is_embed(c: _Call*, sc: _Schema*, p: _Prop): bool:
+    nd := sc.nodes.Get(p.node)
+    if nd.kind != _K_OBJ or nd.def < 0: ret false end
+    ret sc.defs.Get(nd.def).title == p.name or _has_str(c.embeds, p.name)
+end
+
+func _embed_of(c: _Call*, sc: _Schema*, d: _Def, key: str, inner &: int): int:
+    repeat d.props.Len() in i:
+        p := d.props.Get(i)
+        if _is_embed(c, sc, p):
+            ed := sc.defs.Get(sc.nodes.Get(p.node).def)
+            k := _prop_index(ed, key)
+            if k >= 0:
+                inner = k
+                ret i
+            end
+        end
+    end
+    ret -1
+end
+
+func _path_join(path: str, key: str): str:
+    if path.Len() == 0: ret str.Clone(key) end
+    ret path + "." + key
+end
+
+func _fault(c: _Call*, field: str, code: str, ctx: str):
+    mut f := field
+    if f.Len() > 64: f = f.Substr(0, 64) else: f = str.Clone(f) end
+    c.faults.Push(_Fault { field = _own(c, f), code = code, context = ctx })
+end
+
+func _values_ctx(c: _Call*, vals: Vector<str>): str:
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    str.BufAppend(b, "values=")
+    repeat vals.Len() in i:
+        if i > 0: str.BufAppendChar(b, 44) end
+        _esc_into(b, vals.Get(i))
+    end
+    ret _own(c, str.BufStr(b))
+end
+
+func _int_fits(s: str, a: int, e: int, nd: _Node): bool:
+    mut i := a
+    neg := _byte(s, i) == 45
+    if neg:
+        if nd.unsigned: ret false end
+        i++
+    end
+    mut digits := e - i
+    until digits > 1 and _byte(s, i) == 48:
+        i++
+        digits--
+    end
+    if digits > 19: ret false end
+    mut limit := "2147483647"
+    if neg: limit = "2147483648" end
+    if nd.wide:
+        limit = "9223372036854775807"
+        if neg: limit = "9223372036854775808" end
+    end
+    if digits < limit.Len(): ret true end
+    if digits > limit.Len(): ret false end
+    repeat digits in k:
+        x := _byte(s, i + k)
+        y := _byte(limit, k)
+        if x < y: ret true end
+        if x > y: ret false end
+    end
+    ret true
+end
+
+func _req_has(req: Vector<str>, np: str, name: str): bool:
+    pn := np.Len()
+    nn := name.Len()
+    each r in req:
+        if pn == 0:
+            if r == name: ret true end
+        else r.Len() == pn + 1 + nn and r.StartsWith(np) and _byte(r, pn) == 46:
+            mut same := true
+            repeat nn in i:
+                if _byte(r, pn + 1 + i) != _byte(name, i):
+                    same = false
+                    break
+                end
+            end
+            if same: ret true end
+        end
+    end
+    ret false
+end
+
+func _has_str(v: Vector<str>, s: str): bool:
+    each x in v:
+        if x == s: ret true end
+    end
+    ret false
+end
+
+func _check_rules(c: _Call*, d: _Def, present: Vector<str>, path: str):
+    each r in d.rules:
+        if r.keys.Len() == 0: continue end
+        mut count := 0
+        each k in r.keys:
+            if _has_str(present, k): count++ end
+        end
+        n := r.keys.Len()
+        mut bad := false
+        if r.kind == "anyof": bad = count == 0
+        else r.kind == "oneof": bad = count != 1
+        else r.kind == "atmostone": bad = count > 1
+        end
+        if r.kind == "needs":
+            if _has_str(present, r.keys.Get(0)):
+                mut missing := Vector {} as Vector<str>
+                mut i := 1
+                until i < n:
+                    if not _has_str(present, r.keys.Get(i)): missing.Push(r.keys.Get(i)) end
+                    i++
+                end
+                if missing.Len() > 0:
+                    f := _path_join(path, r.keys.Get(0))
+                    _fault(c, f, "needs", _values_ctx(c, missing))
+                    mem.Free(f as void*)
+                end
+                missing.Free()
+            end
+        else bad:
+            f := _path_join(path, r.keys.Get(0))
+            _fault(c, f, r.kind, _values_ctx(c, r.keys))
+            mem.Free(f as void*)
+        end
+    end
+end
+
+func _members(s: str, n: int, p: int, out &: Vector<_Mem>): int:
+    mut i := _ws(s, n, p + 1)
+    if i < n and _byte(s, i) == 125: ret i + 1 end
+    until i < n:
+        ke := _str_end(s, n, i)
+        if ke < 0: ret -1 end
+        key := _unq(s, i, ke)
+        i = _ws(s, n, ke)
+        if i >= n or _byte(s, i) != 58:
+            mem.Free(key as void*)
+            ret -1
+        end
+        vs := _ws(s, n, i + 1)
+        ve := _val_end(s, n, vs, 1)
+        if ve < 0:
+            mem.Free(key as void*)
+            ret -1
+        end
+        out.Push(_Mem { key = key, text = s, a = vs, b = ve })
+        i = _ws(s, n, ve)
+        if i < n and _byte(s, i) == 44:
+            i = _ws(s, n, i + 1)
+            continue
+        end
+        if i < n and _byte(s, i) == 125: ret i + 1 end
+        ret -1
+    end
+    ret -1
+end
+
+func _free_mems(v &: Vector<_Mem>):
+    each m in v:
+        mem.Free(m.key as void*)
+        if m.own_text: mem.Free(m.text as void*) end
+    end
+    v.Free()
+end
+
+func _check_val(c: _Call*, sc: _Schema*, ni: int, s: str, a: int, e: int, path: str, np: str, req: Vector<str>, depth: int):
+    nd := sc.nodes.Get(ni)
+    ch := _byte(s, a)
+    if ch == 110:
+        if not nd.nullable and nd.kind != _K_ANY: _fault(c, path, "type", "") end
+        ret
+    end
+    k := nd.kind
+    if k == _K_STR:
+        if ch != 34: _fault(c, path, "type", "") end
+    else k == _K_CHAR:
+        if ch != 34:
+            _fault(c, path, "type", "")
+        else:
+            v := _unq(s, a, e)
+            if str.CharCount(v) != 1: _fault(c, path, "type", "") end
+            mem.Free(v as void*)
+        end
+    else k == _K_INT:
+        if ch != 45 and (ch < 48 or ch > 57):
+            _fault(c, path, "type", "")
+        else _num_end(s, e, a) != e or not _int_fits(s, a, e, nd):
+            _fault(c, path, "type", "")
+        end
+    else k == _K_NUM:
+        if ch != 45 and (ch < 48 or ch > 57): _fault(c, path, "type", "") end
+    else k == _K_BOOL:
+        if ch != 116 and ch != 102: _fault(c, path, "type", "") end
+    else k == _K_ENUM:
+        if ch != 34:
+            _fault(c, path, "type", "")
+        else:
+            v := _unq(s, a, e)
+            d := sc.defs.Get(nd.def)
+            if not _has_str(d.vals, v): _fault(c, path, "values", _values_ctx(c, d.vals)) end
+            mem.Free(v as void*)
+        end
+    else k == _K_ARR:
+        if ch != 91:
+            _fault(c, path, "type", "")
+            ret
+        end
+        its := _items(s, e, a)
+        np2 := np + "[]"
+        repeat its.Len() in i:
+            ia := its.Get(i)
+            ie := _val_end(s, e, ia, depth + 1)
+            p2 := path + "[" + i + "]"
+            _check_val(c, sc, nd.item, s, ia, ie, p2, np2, req, depth + 1)
+            mem.Free(p2 as void*)
+        end
+        mem.Free(np2 as void*)
+        its.Free()
+    else k == _K_MAP or k == _K_OBJ:
+        if ch != 123:
+            _fault(c, path, "type", "")
+            ret
+        end
+        mut mems := Vector {} as Vector<_Mem>
+        if _members(s, e, a, mems) < 0:
+            _fault(c, path, "type", "")
+        else k == _K_MAP:
+            each m in mems:
+                p2 := _path_join(path, m.key)
+                _check_val(c, sc, nd.item, s, m.a, m.b, p2, np, req, depth + 1)
+                mem.Free(p2 as void*)
+            end
+        else:
+            _check_obj(c, sc, nd.def, mems, path, np, req, false)
+        end
+        _free_mems(mems)
+    end
+end
+
+func _check_obj(c: _Call*, sc: _Schema*, di: int, mems &: Vector<_Mem>, path: str, np: str, req: Vector<str>, root: bool):
+    d := sc.defs.Get(di)
+    mut present := Vector {} as Vector<str>
+    defer present.Free()
+    mut inner_present := Vector {} as Vector<str>
+    defer _free_strs(inner_present)
+    repeat mems.Len() in i:
+        mut m := mems.Get(i)
+        mut dup := false
+        repeat i in j:
+            if _name_is(m.key, mems.Get(j).key) or _name_is(mems.Get(j).key, m.key): dup = true end
+        end
+        if dup:
+            f := _path_join(path, m.key)
+            _fault(c, f, "duplicate", "")
+            mem.Free(f as void*)
+            m.bad = true
+            mems.Set(i, m)
+            continue
+        end
+        pi := _prop_index(d, m.key)
+        if pi >= 0:
+            pr := d.props.Get(pi)
+            m.prop = pi
+            mems.Set(i, m)
+            present.Push(pr.name)
+            if not m.bad:
+                f := _path_join(path, pr.name)
+                n2 := _path_join(np, pr.name)
+                _check_val(c, sc, pr.node, m.text, m.a, m.b, f, n2, req, 1)
+                mem.Free(f as void*)
+                mem.Free(n2 as void*)
+            end
+            continue
+        end
+        mut inner := -1
+        mut ei := -1
+        if root:
+            ei = _embed_of(c, sc, d, m.key, inner)
+        end
+        if ei >= 0:
+            ep := d.props.Get(ei)
+            ed := sc.defs.Get(sc.nodes.Get(ep.node).def)
+            ip := ed.props.Get(inner)
+            m.embed = ep.name
+            m.prop = inner
+            mems.Set(i, m)
+            inner_present.Push(ep.name + "." + ip.name)
+            if not m.bad:
+                n2 := ep.name + "." + ip.name
+                _check_val(c, sc, ip.node, m.text, m.a, m.b, ip.name, n2, req, 1)
+                mem.Free(n2 as void*)
+            end
+            continue
+        end
+        if not m.bad:
+            f := _path_join(path, m.key)
+            _fault(c, f, "unknown", "")
+            mem.Free(f as void*)
+        end
+        m.bad = true
+        mems.Set(i, m)
+    end
+    each pr in d.props:
+        if root and _is_embed(c, sc, pr):
+            ed := sc.defs.Get(sc.nodes.Get(pr.node).def)
+            each ip in ed.props:
+                full := pr.name + "." + ip.name
+                if not _has_str(inner_present, full) and not _has_str(present, pr.name) and _req_has(req, pr.name, ip.name):
+                    _fault(c, ip.name, "required", "")
+                end
+                mem.Free(full as void*)
+            end
+        end
+        if not _has_str(present, pr.name) and _req_has(req, np, pr.name):
+            f := _path_join(path, pr.name)
+            _fault(c, f, "required", "")
+            mem.Free(f as void*)
+        end
+    end
+    _check_rules(c, d, present, path)
+end
+
+func _free_strs(v &: Vector<str>):
+    each s in v:
+        mem.Free(s as void*)
+    end
+    v.Free()
+end
+
+func _url_dec(s: str, a: int, e: int): str:
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    mut i := a
+    until i < e:
+        c := _byte(s, i)
+        if c == 37 and i + 2 < e and _hexv(_byte(s, i + 1)) >= 0 and _hexv(_byte(s, i + 2)) >= 0:
+            str.BufAppendChar(b, _hexv(_byte(s, i + 1)) * 16 + _hexv(_byte(s, i + 2)))
+            i += 3
+        else c == 43:
+            str.BufAppendChar(b, 32)
+            i++
+        else:
+            str.BufAppendChar(b, c)
+            i++
+        end
+    end
+    ret str.BufStr(b)
+end
+
+func _pairs(raw: str, keys &: Vector<str>, vals &: Vector<str>):
+    n := raw.Len()
+    mut start := 0
+    until start < n:
+        mut stop := start
+        until stop < n and _byte(raw, stop) != 38:
+            stop++
+        end
+        if stop > start:
+            mut eqp := start
+            until eqp < stop and _byte(raw, eqp) != 61:
+                eqp++
+            end
+            keys.Push(_url_dec(raw, start, eqp))
+            if eqp < stop:
+                vals.Push(_url_dec(raw, eqp + 1, stop))
+            else:
+                vals.Push(str.Clone(""))
+            end
+        end
+        start = stop + 1
+    end
+end
+
+func _quote(v: str): str:
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    _jstr(b, v)
+    ret str.BufStr(b)
+end
+
+func _coerce(sc: _Schema*, ni: int, v: str, ok &: bool): str:
+    ok = true
+    if ni < 0: ret _quote(v) end
+    nd := sc.nodes.Get(ni)
+    k := nd.kind
+    if k == _K_STR or k == _K_CHAR or k == _K_ENUM or k == _K_ANY: ret _quote(v) end
+    if k == _K_INT or k == _K_NUM:
+        t := str.ToEnglishDigits(v)
+        n := t.Len()
+        if n > 0 and _num_end(t, n, 0) == n:
+            if k == _K_NUM or not (str.Contains(t, ".") or str.Contains(t, "e") or str.Contains(t, "E")):
+                ret t
+            end
+        end
+        mem.Free(t as void*)
+        ok = false
+        ret str.Clone("")
+    end
+    if k == _K_BOOL:
+        if v == "true" or v == "1": ret str.Clone("true") end
+        if v == "false" or v == "0": ret str.Clone("false") end
+    end
+    ok = false
+    ret str.Clone("")
+end
+
+func _node_for(c: _Call*, sc: _Schema*, d: _Def, key: str): int:
+    pi := _prop_index(d, key)
+    if pi >= 0: ret d.props.Get(pi).node end
+    mut inner := -1
+    ei := _embed_of(c, sc, d, key, inner)
+    if ei >= 0:
+        ed := sc.defs.Get(sc.nodes.Get(d.props.Get(ei).node).def)
+        ret ed.props.Get(inner).node
+    end
+    ret -1
+end
+
+func _pattern_names(pattern: str): Vector<str>:
+    mut out := Vector {} as Vector<str>
+    n := pattern.Len()
+    mut i := 0
+    until i < n:
+        c := _byte(pattern, i)
+        if (c == 58 or c == 42) and (i == 0 or _byte(pattern, i - 1) == 47):
+            mut e := i + 1
+            until e < n and _byte(pattern, e) != 47:
+                e++
+            end
+            mut stop := e
+            if stop > i + 1 and _byte(pattern, stop - 1) == 63: stop-- end
+            if stop > i + 1: out.Push(pattern.Substr(i + 1, stop - i - 1)) end
+            i = e
+        else:
+            i++
+        end
+    end
+    ret out
+end
+
+func _taken(mems: Vector<_Mem>, key: str): bool:
+    each m in mems:
+        if m.from == _FROM_PATH and (_name_is(key, m.key) or _name_is(m.key, key)): ret true end
+    end
+    ret false
+end
+
+func _is_lang_key(key: str): bool:
+    repeat _detect_kind.Len() in i:
+        if _detect_kind.Get(i) == _SRC_QUERY and _detect_arg.Get(i) == key: ret true end
+    end
+    ret false
+end
+
+func _read_path(c: _Call*, sc: _Schema*, d: _Def, mems &: Vector<_Mem>): str:
+    mut names := _pattern_names(c.pattern)
+    mut bad := ""
+    each name in names:
+        raw := http.Param(c.h, name)
+        v := _url_dec(raw, 0, raw.Len())
+        mut ok := true
+        t := _coerce(sc, _node_for(c, sc, d, name), v, ok)
+        mem.Free(v as void*)
+        if not ok:
+            mem.Free(t as void*)
+            if bad.Len() == 0: bad = name end
+            mems.Push(_Mem { key = str.Clone(name), text = "null", a = 0, b = 4, from = _FROM_PATH, bad = true })
+        else:
+            mems.Push(_Mem { key = str.Clone(name), text = t, a = 0, b = t.Len(), own_text = true, from = _FROM_PATH })
+        end
+    end
+    mut out := ""
+    if bad.Len() > 0: out = "invalid_param" end
+    _free_strs(names)
+    ret out
+end
+
+func _read_pairs(c: _Call*, sc: _Schema*, d: _Def, raw: str, from: int, mems &: Vector<_Mem>): str:
+    mut keys := Vector {} as Vector<str>
+    defer _free_strs(keys)
+    mut vals := Vector {} as Vector<str>
+    defer _free_strs(vals)
+    _pairs(raw, keys, vals)
+    repeat keys.Len() in i:
+        key := keys.Get(i)
+        mut first := true
+        repeat i in j:
+            if keys.Get(j) == key: first = false end
+        end
+        if not first or (from == _FROM_QUERY and _is_lang_key(key)): continue end
+        if _taken(mems, key): ret "duplicate_key" end
+        mut group := Vector {} as Vector<str>
+        mut j := i
+        until j < keys.Len():
+            if keys.Get(j) == key: group.Push(vals.Get(j)) end
+            j++
+        end
+        ni := _node_for(c, sc, d, key)
+        mut is_arr := false
+        if ni >= 0: is_arr = sc.nodes.Get(ni).kind == _K_ARR end
+        mut ok := true
+        mut b := str.NewBuilder()
+        if is_arr:
+            str.BufAppendChar(b, 91)
+            repeat group.Len() in g:
+                piece := _coerce(sc, sc.nodes.Get(ni).item, group.Get(g), ok)
+                if ok:
+                    if g > 0: str.BufAppendChar(b, 44) end
+                    str.BufAppend(b, piece)
+                end
+                mem.Free(piece as void*)
+                if not ok: break end
+            end
+            str.BufAppendChar(b, 93)
+        else group.Len() > 1:
+            _fault(c, key, "duplicate", "")
+            ok = false
+        else:
+            piece := _coerce(sc, ni, group.Get(0), ok)
+            str.BufAppend(b, piece)
+            mem.Free(piece as void*)
+        end
+        group.Free()
+        text := str.BufStr(b)
+        str.BufFree(b)
+        if ok:
+            mems.Push(_Mem { key = str.Clone(key), text = text, a = 0, b = text.Len(), own_text = true, from = from })
+        else:
+            mem.Free(text as void*)
+            if not _has_fault(c, key): _fault(c, key, "type", "") end
+            mems.Push(_Mem { key = str.Clone(key), text = "null", a = 0, b = 4, from = from, bad = true })
+        end
+    end
+    ret ""
+end
+
+func _has_fault(c: _Call*, field: str): bool:
+    each f in c.faults:
+        if f.field == field: ret true end
+    end
+    ret false
+end
+
+func _media(ct: str): int:
+    n := ct.Len()
+    a := _ws(ct, n, 0)
+    mut e := a
+    until e < n and _byte(ct, e) != 59 and _byte(ct, e) != 32:
+        e++
+    end
+    if e == a: ret 1 end
+    t := str.Lower(ct.Substr(a, e - a))
+    defer mem.Free(t as void*)
+    if t == "application/json" or t.EndsWith("+json"): ret 1 end
+    if t == "application/x-www-form-urlencoded": ret 2 end
+    ret 0
+end
+
+func _form_on(): bool:
+    each f in _cfg.formats:
+        if f == "form": ret true end
+    end
+    ret false
+end
+
+func _read_body(c: _Call*, sc: _Schema*, d: _Def, mems &: Vector<_Mem>): str:
+    h := c.h
+    n := http.BodyLen(h)
+    if n > _body_limit: ret "body_too_large" end
+    if n == 0: ret "" end
+    body := http.Body(h)
+    p := _ws(body, n, 0)
+    if p >= n: ret "" end
+    kind := _media(http.Header(h, "Content-Type"))
+    if kind == 2 and _form_on():
+        raw := body.Substr(p, n - p)
+        defer mem.Free(raw as void*)
+        ret _read_pairs(c, sc, d, raw, _FROM_BODY, mems)
+    end
+    if kind != 1: ret "unsupported_media_type" end
+    if _byte(body, p) != 123: ret "malformed_body" end
+    mut got := Vector {} as Vector<_Mem>
+    e := _members(body, n, p, got)
+    if e < 0 or _ws(body, n, e) != n:
+        _free_mems(got)
+        ret "malformed_body"
+    end
+    each m in got:
+        if _taken(mems, m.key):
+            _free_mems(got)
+            ret "duplicate_key"
+        end
+    end
+    each m in got:
+        mut x := m
+        x.from = _FROM_BODY
+        mems.Push(x)
+    end
+    got.Free()
+    ret ""
+end
+
+func _span_into(b &: str.StringBuilder, s: str, a: int, e: int):
+    mut i := a
+    until i < e:
+        str.BufAppendChar(b, _byte(s, i))
+        i++
+    end
+end
+
+func _rekey_into(b &: str.StringBuilder, s: str, n: int, p: int, mode: int, omit: bool, depth: int): int:
+    e := _val_end(s, n, p, depth)
+    if e < 0: ret -1 end
+    c := _byte(s, p)
+    if c != 123 and c != 91:
+        _span_into(b, s, p, e)
+        ret e
+    end
+    if c == 91:
+        str.BufAppendChar(b, 91)
+        its := _items(s, e, p)
+        repeat its.Len() in i:
+            if i > 0: str.BufAppendChar(b, 44) end
+            _rekey_into(b, s, e, its.Get(i), mode, omit, depth + 1)
+        end
+        its.Free()
+        str.BufAppendChar(b, 93)
+        ret e
+    end
+    str.BufAppendChar(b, 123)
+    ks := _keys_at(s, e, p)
+    mut first := true
+    each k in ks:
+        vs := _value_after_key(s, e, k)
+        ve := _val_end(s, e, vs, depth + 1)
+        if omit and _is_empty(s, vs, ve): continue end
+        if not first: str.BufAppendChar(b, 44) end
+        first = false
+        key := _unq(s, k, _str_end(s, e, k))
+        if mode == 1:
+            nk := _camel(key)
+            _jkey(b, nk)
+            mem.Free(nk as void*)
+        else mode == 2:
+            nk := _snake(key)
+            _jkey(b, nk)
+            mem.Free(nk as void*)
+        else:
+            _jkey(b, key)
+        end
+        mem.Free(key as void*)
+        _rekey_into(b, s, e, vs, mode, omit, depth + 1)
+    end
+    ks.Free()
+    str.BufAppendChar(b, 125)
+    ret e
+end
+
+func _is_empty(s: str, a: int, e: int): bool:
+    w := e - a
+    if w == 4 and _lit_end(s, e, a, "null") == e: ret true end
+    if w == 5 and _lit_end(s, e, a, "false") == e: ret true end
+    if w == 2:
+        c0 := _byte(s, a)
+        c1 := _byte(s, a + 1)
+        ret (c0 == 34 and c1 == 34) or (c0 == 91 and c1 == 93) or (c0 == 123 and c1 == 125)
+    end
+    if w == 1 and _byte(s, a) == 48: ret true end
+    ret false
+end
+
+func _rekey(s: str, mode: int, omit: bool): str:
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    n := s.Len()
+    p := _ws(s, n, 0)
+    if _rekey_into(b, s, n, p, mode, omit, 0) < 0: ret str.Clone(s) end
+    ret str.BufStr(b)
+end
+
+func _value_into(b &: str.StringBuilder, m: _Mem):
+    if _cfg.output.keys == "camel":
+        _rekey_into(b, m.text, m.b, m.a, 2, false, 1)
+    else:
+        _span_into(b, m.text, m.a, m.b)
+    end
+end
+
+func _rebuild(sc: _Schema*, d: _Def, mems: Vector<_Mem>): str:
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    str.BufAppendChar(b, 123)
+    mut first := true
+    each m in mems:
+        if m.bad or m.prop < 0 or m.embed.Len() > 0: continue end
+        if not first: str.BufAppendChar(b, 44) end
+        first = false
+        _jkey(b, d.props.Get(m.prop).name)
+        _value_into(b, m)
+    end
+    mut done := Vector {} as Vector<str>
+    defer done.Free()
+    each m in mems:
+        if m.bad or m.embed.Len() == 0 or _has_str(done, m.embed): continue end
+        done.Push(m.embed)
+        pi := _prop_index(d, m.embed)
+        ed := sc.defs.Get(sc.nodes.Get(d.props.Get(pi).node).def)
+        if not first: str.BufAppendChar(b, 44) end
+        first = false
+        _jkey(b, m.embed)
+        str.BufAppendChar(b, 123)
+        mut inner_first := true
+        each x in mems:
+            if x.bad or x.embed != m.embed: continue end
+            if not inner_first: str.BufAppendChar(b, 44) end
+            inner_first = false
+            _jkey(b, ed.props.Get(x.prop).name)
+            _value_into(b, x)
+        end
+        str.BufAppendChar(b, 125)
+    end
+    str.BufAppendChar(b, 125)
+    ret str.BufStr(b)
+end
+
+func _split_required(required: str): Vector<str>:
+    mut out := Vector {} as Vector<str>
+    n := required.Len()
+    mut start := 0
+    until start < n:
+        mut stop := start
+        until stop < n and _byte(required, stop) != 44:
+            stop++
+        end
+        mut a := start
+        until a < stop and _byte(required, a) == 32:
+            a++
+        end
+        mut e := stop
+        until e > a and _byte(required, e - 1) == 32:
+            e--
+        end
+        if e > a: out.Push(required.Substr(a, e - a)) end
+        start = stop + 1
+    end
+    ret out
+end
+
+func _status_for(code: str): int:
+    if code == "body_too_large": ret 413 end
+    if code == "unsupported_media_type": ret 415 end
+    ret 400
+end
+
+func _validation(): Error:
+    ret Error { kind = ErrorKind.InvalidArgument, code = "validation_failed", line = _L_VALID }
+end
+
+func _validate<T>(_v: T): Vector<Error>:
+    ret Vector {}
+end
+
+@en "Read"
+@fa "خواندن ورودی"
+pub func Read<T>(req: Request, out &: T, required: str) throw:
+    c := req.st as _Call*
+    sc := _schema_for(json.SchemaEnvelope(out))
+    root := sc.nodes.Get(sc.root)
+    if root.kind != _K_OBJ or root.def < 0:
+        throw Fail(500, "internal")
+    end
+    d := sc.defs.Get(root.def)
+    c.input = d.title
+    mut all_keys := _split_required(required)
+    defer _free_strs(all_keys)
+    mut req_keys := Vector {} as Vector<str>
+    defer req_keys.Free()
+    each k in all_keys:
+        if _byte(k, 0) == 43:
+            c.embeds.Push(_own(c, k.Substr(1, k.Len() - 1)))
+        else:
+            req_keys.Push(k)
+        end
+    end
+    mut mems := Vector {} as Vector<_Mem>
+    defer _free_mems(mems)
+    pcode := _read_path(c, sc, d, mems)
+    if pcode.Len() > 0:
+        throw Fail(400, pcode)
+    end
+    m := c.method
+    mut code := ""
+    if m == "POST" or m == "PUT" or m == "PATCH":
+        code = _read_body(c, sc, d, mems)
+    else:
+        code = _read_pairs(c, sc, d, http.RawQuery(c.h), _FROM_QUERY, mems)
+    end
+    if code.Len() > 0:
+        throw Fail(_status_for(code), code)
+    end
+    _check_obj(c, sc, root.def, mems, "", "", req_keys, true)
+    if c.faults.Len() > 0:
+        throw _validation()
+    end
+    text := _rebuild(sc, d, mems)
+    defer mem.Free(text as void*)
+    mut failed := false
+    try:
+        json.UnmarshalLenient(text, out)
+    catch _e:
+        failed = true
+    end
+    if failed:
+        _fault(c, "", "type", "")
+        throw _validation()
+    end
+    errs := _validate(out)
+    defer errs.Free()
+    each e in errs:
+        c.faults.Push(_Fault { field = e.path, code = e.code, context = e.context, message = e.message })
+    end
+    if c.faults.Len() > 0:
+        throw _validation()
+    end
+end

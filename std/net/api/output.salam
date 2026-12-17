@@ -1,0 +1,180 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package api
+
+import net.http
+import encoding.json
+import str
+import mem
+import sync
+
+const _RATE_SHIFT := 1048576 as i64
+
+mut _rate := HashMap {} as HashMap<str, i64>
+
+mut _rate_mu := sync.NewMutex()
+
+func _accepts_json(h: i64): bool:
+    acc := http.Header(h, "Accept")
+    if acc.Len() == 0: ret true end
+    if str.Contains(acc, "json") or str.Contains(acc, "*/*") or str.Contains(acc, "application/*"): ret true end
+    ret false
+end
+
+func _shape(c: _Call*, body: str): str:
+    camel := _cfg.output.keys == "camel"
+    mut cur := body
+    mut fresh := false
+    if camel or _cfg.output.omit_empty:
+        mut mode := 0
+        if camel: mode = 1 end
+        cur = _rekey(body, mode, _cfg.output.omit_empty)
+        fresh = true
+    end
+    if _cfg.output.envelope != "data":
+        if fresh: ret cur end
+        ret str.Clone(cur)
+    end
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    str.BufAppend(b, "{\"data\":")
+    str.BufAppend(b, cur)
+    str.BufAppend(b, ",\"meta\":{")
+    if c.id.Len() > 0:
+        _jkey(b, "request_id")
+        _jstr(b, c.id)
+        str.BufAppendChar(b, 44)
+    end
+    _jkey(b, "lang")
+    _jstr(b, c.lang)
+    str.BufAppend(b, "}}")
+    if fresh: mem.Free(cur as void*) end
+    ret str.BufStr(b)
+end
+
+func _answer_fail(req: Request, status: int, code: str):
+    p := ProblemOf(req, Fail(status, code), false)
+    WriteProblem(req, p)
+end
+
+func _rate_key(req: Request): str:
+    if _cfg.rate_limit.key == "user":
+        auth := http.Header(req.h, "Authorization")
+        if auth.Len() > 0: ret "u:" + auth end
+    end
+    ret "c:" + http.ClientAddr(req.h)
+end
+
+func _rate_prune(window: i64):
+    mut old := Vector {} as Vector<str>
+    each k, v in _rate:
+        if v / _RATE_SHIFT != window: old.Push(k) end
+    end
+    each k in old:
+        _rate.Remove(k)
+        mem.Free(k as void*)
+    end
+    old.Free()
+end
+
+@en "Send"
+@fa "فرستادن"
+pub func Send<T>(req: Request, v: T):
+    c := req.st as _Call*
+    if not _accepts_json(req.h):
+        _answer_fail(req, 406, "not_acceptable")
+        ret
+    end
+    raw := json.Marshal(v)
+    body := _shape(c, raw)
+    mem.Free(raw as void*)
+    mut status := 200
+    if c.status > 0: status = c.status end
+    http.SetStatus(req.h, status)
+    _finish(c)
+    http.Json(req.h, body)
+    mem.Free(body as void*)
+end
+
+@en "SendNone"
+@fa "فرستادن بدون بدنه"
+pub func SendNone(req: Request):
+    c := req.st as _Call*
+    mut status := 204
+    if c.status > 0: status = c.status end
+    http.SetStatus(req.h, status)
+    _finish(c)
+end
+
+@en "Allow"
+@fa "روش های مجاز"
+pub func Allow(ctx: i64, allow: str):
+    req := Begin(ctx, "OPTIONS", "")
+    http.SetHeader(ctx, "Allow", allow)
+    if _origin_ok(http.Header(ctx, "Origin")):
+        http.SetHeader(ctx, "Access-Control-Allow-Methods", allow)
+        http.SetHeader(ctx, "Access-Control-Allow-Headers", "Content-Type, Authorization, Accept-Language")
+        http.SetHeader(ctx, "Access-Control-Max-Age", "600")
+    end
+    http.SetStatus(ctx, 204)
+    End(req)
+end
+
+@en "MethodNotAllowed"
+@fa "روش نامجاز"
+pub func MethodNotAllowed(ctx: i64, allow: str):
+    req := Begin(ctx, http.Method(ctx), "")
+    http.SetHeader(ctx, "Allow", allow)
+    _answer_fail(req, 405, "method_not_allowed")
+    End(req)
+end
+
+@en "NotFound"
+@fa "پیدا نشد"
+pub func NotFound(ctx: i64):
+    req := Begin(ctx, http.Method(ctx), "")
+    _answer_fail(req, 404, "not_found")
+    End(req)
+end
+
+@en "RateLimit"
+@fa "محدودیت نرخ"
+pub func RateLimit(req: Request) throw:
+    limit := _cfg.rate_limit.requests
+    if limit <= 0: ret end
+    window := sync.NowMs() / _rate_per_ms
+    key := _rate_key(req)
+    sync.Lock(_rate_mu)
+    mut count := 1 as i64
+    if _rate.Has(key):
+        v := _rate.Get(key)
+        if v / _RATE_SHIFT == window:
+            count = (v % _RATE_SHIFT) + 1
+            if count >= _RATE_SHIFT: count = _RATE_SHIFT - 1 end
+        end
+        _rate.Put(key, window * _RATE_SHIFT + count)
+        mem.Free(key as void*)
+    else:
+        if _rate.Size() > 10000: _rate_prune(window) end
+        _rate.Put(key, window * _RATE_SHIFT + count)
+    end
+    sync.Unlock(_rate_mu)
+    if count > (limit as i64):
+        wait := ((window + 1) * _rate_per_ms - sync.NowMs()) / 1000 + 1
+        n := str.FromInt(wait)
+        http.SetHeader(req.h, "Retry-After", n)
+        mem.Free(n as void*)
+        throw Fail(429, "too_many_requests")
+    end
+end

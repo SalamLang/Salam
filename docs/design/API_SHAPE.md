@@ -1241,13 +1241,62 @@ What batch 1 generates today (`compiler/sal_layout/layout_apiproj.salam`):
 - `__api_w_N(ctx)` is the wrapper of one handler and method; `__api_g_N` runs
   a Guard and `__api_f_N` writes a Problem, both only when something in the
   chain can throw.
-- When `main.salam` has no `main`, a `main` is generated: `api.Configure` with
-  salam.toml, `locales/`, `Start()`, the router, `HOST` and `PORT`, then
-  `Stop()` on SIGINT or SIGTERM. Persian names are `آغاز` and `توقف`.
+- When `main.salam` has no `main`, a `main` is generated, in this order:
+  `api.Configure` with salam.toml; the `--openapi`/`--proto` writer (below);
+  `log.StartAsync` when `access_log` is on; `Config` from the environment;
+  `locales/`; `Start()`; the router with `__salam_api_register(r)`,
+  `api.TrailingSlash(r)`, `api.MountOps(r, (): ret Ready() end)` (or
+  `(): ret true end`), `api.MountJsonRpc(r, jsonrpc_path)` and
+  `api.MountDocs(r, docs, __salam_api_spec())`; `api.UseProto` when gRPC is
+  on; `HOST` and `PORT`; `api.RunGrpc` (port from `[rpc] port`, or
+  `GRPC_PORT`); then `Stop()` and `log.StopAsync()` on SIGINT or SIGTERM.
+  Persian hook names are `آغاز`, `آمادگی` and `توقف`.
+- `salam run` and `salam build` with no file find the generated `main`:
+  an API project's `main.salam` needs no `main` of its own.
+- The prefix is joined into each route when it is compiled, by the rule of
+  `api.JoinPrefix` (one slash between them), since it comes from salam.toml.
+- `config.salam` with `pub struct Config` (Persian `پیکربندی`) becomes the
+  global `config` (Persian `تنظیمات`), filled by
+  `api.ConfigFromEnv(env_prefix, config, "<required>")` with the required
+  list of `api.Read`. A missing or wrong variable stops the start with
+  `salam: configuration is not valid: ...`, exit 1. With your own `main`,
+  call it yourself.
+- `rpc/<file>.salam` is the service named after the file (`users` is
+  `Users`, `user_accounts` is `UserAccounts`); each `pub func` taking
+  `req: Request` is a method `Service.Method` (a space in a Persian name
+  becomes `_`). Its wrapper is the HTTP one with
+  `api.BeginRpc(ctx, "Service.Method")`, registered with `api.RpcMethod`.
+  `"rpc:Service"` and `"rpc:Service.Method"` keys of `[middleware]` apply,
+  after `"*"`. `salam routes` lists the methods as `rpc` rows after the
+  routes.
+- `[rpc]`: `transports` (default `["jsonrpc"]`), `jsonrpc_path` (default
+  `/rpc`), `port` (default 50051) and `package`. The schema text of section
+  9 is written from the inputs and outputs (`str` string, `int` int32,
+  `i64` int64, `f64` double, `bool`, `Vector` repeated, `HashMap` map, a
+  struct a message, `api.Page<T>` a message `TPage`, a field with a default
+  or `T?` optional, no input or no result `Empty`), merged with `rpc.lock`
+  by the rules of `api.LockMerge`, and kept as `__API_SCHEMA` and
+  `__API_LOCK`. A check or a build writes `rpc.lock` back when gRPC is on or
+  the file exists. An incompatible change, and with gRPC on a type with no
+  protobuf form (a `Vector` of `Vector`s), is E375.
+- `__salam_api_spec()` builds the OpenAPI document with `api.NewDoc` (the
+  package name and version) and one `api.DocRoute` per route form, or
+  `swagger.Route` with `DocInput`, `DocOutput`, `DocNoResult` and
+  `DocErrors` when a handler has no input or no result. The required
+  string is the one given to `api.Read`; a Guard adds 401 and 403 and
+  `rate_limit` 429 to the errors. `[api] docs = ""` leaves `/_docs` out.
+- `salam build --openapi=FILE --proto=FILE` builds, then runs the program
+  once with `SALAM_API_OPENAPI` and `SALAM_API_PROTO` set; the generated
+  `main` writes the files and exits before it reads `Config` or listens.
+  It needs a build for the computer it runs on.
 - In a Persian project the generated code calls the Persian names of
-  `net/api`, `net/router`, `net/http`, `os`, `os/signal`, `time` and `conv`.
-- Not yet: freeing the decoded input when the call ends, `Ready()` and the
-  `/_health` endpoints, `config.salam`, and `rpc/` and `rpc:` keys (ignored).
+  `net/api`, `net/router`, `net/http`, `net/http/swagger`, `os`,
+  `os/signal`, `time`, `conv`, `io` and `log`.
+- Not yet: freeing the decoded input when the call ends. The handler gets
+  the decoded strings and may keep them (in `store/`, in a cache, in its
+  result), so freeing them at `End` is not safe without knowing that
+  nothing kept them. The access log names an rpc call by its local path
+  (`/Users.GetUser`).
 
 The runtime part is a new std package `net/api` (Persian `رابط‌برنامه`, one
 word with a half space, as `وب‌سوکت`): `Request`, `Response`, `Problem`,
@@ -1604,7 +1653,7 @@ The codes below were free on main on 2026-12-17. Check again with
 
 | code | kind    | message                                                                              |
 | ---- | ------- | ------------------------------------------------------------------------------------ |
-| E360 | error   | `'%s' has no handler; add pub func Get, Post, Put, Patch or Delete`                  |
+| E360 | error   | `'%s' has no handler; add pub func Get, Post, Put, Patch or Delete` / `'%s' has no method; add a pub func that takes req: Request` |
 | E361 | error   | `a handler takes one parameter, req: Request`                                        |
 | E362 | error   | `input '%s' has no field for the path segment '%s'` / `path field '%s' must be int or str` |
 | E363 | error   | `'%s' cannot be a result; return a type of outputs/`                                 |
@@ -1619,7 +1668,7 @@ The codes below were free on main on 2026-12-17. Check again with
 | E372 | error   | `req.Input() reads a type of inputs/; '%s' is not one`                               |
 | E373 | error   | `'%s' has no field '%s' of type %s to fill '%s.%s'`                                  |
 | E374 | error   | `middleware '%s' does not exist` / `'%s' in [middleware] matches no route or service` |
-| E375 | error   | `field '%s' changed type; protobuf clients would read it wrong`                      |
+| E375 | error   | `field '%s' changed type; protobuf clients would read it wrong` / `'%s' has no protobuf form` |
 | W360 | warning | `'%s' belongs in routes/`                                                            |
 | W361 | warning | `'%s' uses '%s'; data access belongs in store/`                                      |
 | W362 | warning | `services/ uses '%s'; protocols belong in routes/ and rpc/`                          |

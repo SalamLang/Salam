@@ -1107,6 +1107,7 @@ static void crash_show_last(NSString *docs)
 
 @interface SalamDelegate : UIResponder <UIApplicationDelegate>
 @property(strong, nonatomic) UIWindow *window;
+@property(nonatomic) int coldActivity;
 @end
 
 @implementation SalamDelegate
@@ -1126,6 +1127,12 @@ static void crash_show_last(NSString *docs)
         if (u != nil) {
             url_store(u, 1);
         }
+        NSDictionary *ad = options[UIApplicationLaunchOptionsUserActivityDictionaryKey];
+        NSUserActivity *act = ad[@"UIApplicationLaunchOptionsUserActivityKey"];
+        if ([act isKindOfClass:NSUserActivity.class] && [act.activityType isEqualToString:NSUserActivityTypeBrowsingWeb]) {
+            url_store(act.webpageURL, 1);
+        }
+        self.coldActivity = ad != nil;
         self.window = [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
         self.window.rootViewController = [SalamController new];
         [self.window makeKeyAndVisible];
@@ -1144,7 +1151,8 @@ static void crash_show_last(NSString *docs)
     if (![activity.activityType isEqualToString:NSUserActivityTypeBrowsingWeb]) {
         return NO;
     }
-    url_store(activity.webpageURL, 0);
+    url_store(activity.webpageURL, self.coldActivity);
+    self.coldActivity = 0;
     return YES;
 }
 
@@ -1576,12 +1584,11 @@ static int bt_auth_state(void)
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
     switch (CBPeripheralManager.authorizationStatus) {
-    case CBPeripheralManagerAuthorizationStatusNotDetermined:
-        return 0;
-    case CBPeripheralManagerAuthorizationStatusAuthorized:
-        return 1;
-    default:
+    case CBPeripheralManagerAuthorizationStatusDenied:
+    case CBPeripheralManagerAuthorizationStatusRestricted:
         return 2;
+    default:
+        return 1;
     }
 #pragma clang diagnostic pop
 }
@@ -1858,6 +1865,12 @@ int salam_host_photo_request(int camera)
             UIImagePickerController *p = [UIImagePickerController new];
             p.sourceType = UIImagePickerControllerSourceTypePhotoLibrary;
             p.delegate = g_dev;
+            if (UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPad) {
+                p.modalPresentationStyle = UIModalPresentationPopover;
+                p.popoverPresentationController.sourceView = top.view;
+                p.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(top.view.bounds), CGRectGetMidY(top.view.bounds), 1, 1);
+                p.popoverPresentationController.permittedArrowDirections = 0;
+            }
             [top presentViewController:p animated:YES completion:nil];
         }
     });

@@ -101,6 +101,31 @@ printf 'report: '
 cat "$work/report.tsv"
 step test expect --list
 step test expect/out.test.salam --jobs=1
+mkdir golden
+printf 'func main:\n    println "one"\n    printerrln "two"\nend\n' >golden/hello.salam
+printf 'one\ntwo\n' >golden/hello.out
+printf 'func main: int:\n    line := input ""\n    println "got " + line\n    ret 3\nend\n' >golden/echo.salam
+printf 'hello\n' >golden/echo.in
+printf 'got hello\n' >golden/echo.out
+printf '3\n' >golden/echo.exit
+printf 'func main:\n    println "kept"\nend\n' >golden/_helper.salam
+printf 'kept\n' >golden/_helper.out
+{
+    printf '// DEFINE: EXTRA\n// CONST: LEVEL=4\n// FLAGS: --log-level=error\n'
+    printf 'if EXTRA:\n    const WORD := "extra"\nelse:\n    const WORD := "plain"\nend\n\n'
+    printf 'func main:\n    println WORD, LEVEL\nend\n'
+} >golden/defs.salam
+printf 'extra 4\n' >golden/defs.out
+step test golden
+mkdir drift
+printf 'func main:\n    println "one"\n    println "three"\nend\n' >drift/lines.salam
+printf 'one\ntwo\n' >drift/lines.out
+printf '// EXPECT: old\nfunc main:\n    println "new"\n    println ""\n    println "end"\nend\n' >drift/expect.test.salam
+step test drift
+step test drift --update
+echo "== drift files"
+cat drift/lines.out drift/expect.test.salam
+step test drift
 mkdir bench
 {
     printf 'func bench_add():\n    mut s := 0\n    repeat 50 in i:\n        s += i\n    end\n'
@@ -158,6 +183,10 @@ printf '// انتظار-نه: بدرود\n// توقع-خط: سلام\nfunc main:
 step test expnot/hyphen.test.salam
 printf '// انتظار-نه: سلام\nfunc main:\n    println "سلام"\nend\n' >expnot/hyphenbad.test.salam
 step test expnot/hyphenbad.test.salam
+mkdir gold
+printf '// تعریف: EXTRA\n// ثابت: LEVEL=4\n// پرچم: --log-level=error\nfunc main:\n    println LEVEL\nend\n' >gold/level.salam
+printf '4\n' >gold/level.out
+step test gold
 mkdir cover
 cat >cover/calc.salam <<'EOT'
 // زبان: فارسی

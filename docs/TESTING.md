@@ -16,6 +16,10 @@ Two names are recognised, in English and Persian projects alike:
 - `*_test.salam` (for example `math_test.salam`)
 - `*.test.salam` (for example `parser.test.salam`)
 
+A program `name.salam` that has a golden output file beside it (`name.out`, see
+[Golden files](#golden-files)) is a test too, unless its name starts with `_`.
+This is how the example programs under `tests/` are found.
+
 Directories named `.git`, `node_modules`, `build`, `out`, `target`, `dist`,
 `vendor`, `bin` and `obj` are skipped. Files are sorted and de-duplicated, so
 the output is stable. `salam test --list` prints the discovered files without
@@ -134,6 +138,10 @@ comment inside a function body is not a directive.
 | `SKIP-ARCH` / `رد معماری` | Skip on this architecture |
 | `TIMEOUT` / `مهلت` | Deadline for running the file, in milliseconds (compilation gets up to five extra minutes) |
 | `ARGS` / `آرگومانها` | Extra arguments for the compiler in check mode |
+| `FLAGS` / `پرچم` | Compiler options for this file, as on the command line (`--ownership=error`, `--backend=vm`); only the first one counts |
+| `DEFINE` / `تعریف` | Define a name for conditional compilation, like `-DNAME` |
+| `CONST` / `ثابت` | Define a constant, like `-dNAME=VALUE` |
+| `EXPECT-BASE` / `انتظار پایه` | Same as `EXPECT` for a program (`run-tests.sh` uses it to check the whole page of a web test) |
 
 The words of a Persian directive may be separated by a space, a hyphen, a
 zero-width non-joiner or nothing, so `انتظار نه`, `انتظار-نه` and `انتظارنه`
@@ -141,6 +149,42 @@ are the same directive, and Arabic `ي` and `ك` match Persian `ی` and `ک`.
 
 Persian digits are accepted in numeric values, so `// انتظار-کد: ۰` and
 `// EXPECT-EXIT: 0` are the same.
+
+## Golden files
+
+A whole-program test can keep its expected output in files next to it, named
+after the program:
+
+| File | Meaning |
+| --- | --- |
+| `name.out` | The exact output. Standard error is merged into it in the order the program wrote it, unless `name.err` exists |
+| `name.linux.out`, `name.linux.x64.out` | Used instead of `name.out` on that OS (`linux`, `mac`, `windows`) or OS and architecture (`x64`, `arm64`, `x86`, `arm`) |
+| `name.err` | The exact standard error; with it, `name.out` holds standard output only |
+| `name.in` | Fed to the program as standard input |
+| `name.exit` | The exit code the program must end with |
+| `name.timeout` | Deadline in seconds, when there is no `TIMEOUT` directive |
+| `name.network`, `name.interactive` | Skip the test unless `SALAM_TEST_NETWORK=1` or `SALAM_TEST_INTERACTIVE=1` |
+| `name.posix` | Skip the test on Windows |
+
+Before the comparison, carriage returns and trailing newlines are dropped from
+both sides and the version in a `<meta name="generator" content="Salam/...">`
+tag is replaced by `VERSION`. With a `.out` file and no `.exit` or
+`EXPECT-EXIT`, the exit code is not checked, as in `tools/bash/run-tests.sh`.
+A mismatch prints the first line that differs:
+
+```
+FAIL drift/lines.salam: 1 check(s) failed (40.2ms)
+  output does not match drift/lines.out
+  line 2: want two
+  line 2: got  three
+```
+
+`salam test --update` rewrites what the program produced into the golden files
+instead of failing: every `.out` and `.err` file that differs, and the
+`// EXPECT:` lines of a program that has them, one line of output per comment,
+in the place of the old ones. Each file it changes is listed with `updated`.
+Unit test processes run with `SALAM_TEST_UPDATE=1` in their environment, so a
+test can rewrite its own golden files. Read the diff before you commit it.
 
 ## Options
 
@@ -152,6 +196,7 @@ Persian digits are accepted in numeric values, so `// انتظار-کد: ۰` and
 | `--no-parallel` | Run one file at a time |
 | `--fail-fast` | Stop starting new files after the first failure |
 | `--list` | Print the discovered files and exit |
+| `--update` | Rewrite `.out`, `.err` and `// EXPECT:` lines from the actual output (see Golden files) |
 | `--verbose` | Also print the `=== RUN` and `--- PASS` lines and the output of passing tests and programs |
 | `--bench` | Run the `bench_` functions instead of the tests and print `ns/op` for each (see Benchmarks) |
 | `--cover` | Count how often each statement line of the included source files runs and print the lines that never did (see Coverage) |

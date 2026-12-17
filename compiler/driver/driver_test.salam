@@ -74,6 +74,9 @@ struct Expectations:
     pub args: str = ""
     pub has_check: bool = false
     pub error: str = ""
+    pub flags: str = ""
+    pub defines: Vector<str> = Vector {}
+    pub consts: Vector<str> = Vector {}
 end
 
 struct TestReport:
@@ -150,6 +153,8 @@ func test_files_under(dir: str, out &: Vector<str>):
         if os.IsDir(full):
             test_files_under(full, out)
         else is_test_file_name(n):
+            out.Push(full)
+        else str.EndsWith(n, ".salam") and not str.StartsWith(n, "_") and has_golden(full):
             out.Push(full)
         end
     end
@@ -321,6 +326,12 @@ func is_expect(name: str, upper: str, en: str, fa1: str, fa2: str): bool:
     ret str.Equals(upper, en) or fa_directive(name, fa1) or fa_directive(name, fa2)
 end
 
+func first_word(s: str): str:
+    t := str.Trim(s)
+    sp := t.Find(" ")
+    ret sp < 0 ? t : str.Substr(t, 0, sp)
+end
+
 func parse_expectations(text: str): Expectations:
     mut ex := Expectations {}
     lines := str.Split(text, "\n")
@@ -425,6 +436,16 @@ func parse_expectations(text: str): Expectations:
             ex.timeout_ms = parse_int_text(value)
         else is_expect(name, upper, "ARGS", "آرگومانها", "آرگومانها"):
             ex.args = str.Clone(value)
+        else is_expect(name, upper, "EXPECT-BASE", "انتظار پایه", "توقع پایه"):
+            ex.items.Push(ExpectItem { kind = "out", text = str.Clone(value) })
+        else is_expect(name, upper, "FLAGS", "پرچم", "پرچمها"):
+            if str.Len(ex.flags) == 0:
+                ex.flags = str.Clone(value)
+            end
+        else is_expect(name, upper, "DEFINE", "تعریف", "تعریف"):
+            ex.defines.Push(first_word(value))
+        else is_expect(name, upper, "CONST", "ثابت", "ثابت"):
+            ex.consts.Push(first_word(value))
         end
     end
     ret ex
@@ -490,6 +511,22 @@ func skip_reason_for(ex: Expectations): str:
     end
     if str.Len(ex.skip_arch) > 0 and list_has_arch(ex.skip_arch, cur_arch):
         ret "does not run on " + cur_arch
+    end
+    ret ""
+end
+
+func sidecar_skip(path: str): str:
+    base := base_of(path)
+    if os.Exists(base + ".network") and not str.Equals(os.Env("SALAM_TEST_NETWORK"), "1"):
+        ret "needs the network; set SALAM_TEST_NETWORK=1"
+    end
+    if os.Exists(base + ".interactive") and not str.Equals(os.Env("SALAM_TEST_INTERACTIVE"), "1"):
+        ret "opens a window; set SALAM_TEST_INTERACTIVE=1 on a desktop session"
+    end
+    if SALAM_OS_WINDOWS:
+        if os.Exists(base + ".posix"):
+            ret "needs a POSIX host"
+        end
     end
     ret ""
 end
@@ -768,6 +805,155 @@ func split_args(s: str): Vector<str>:
     ret out
 end
 
+func file_flags(path: str): Vector<str>:
+    mut out := Vector {} as Vector<str>
+    if not os.Exists(path):
+        ret out
+    end
+    ex := parse_expectations(os.ReadFile(path))
+    flags := split_args(ex.flags)
+    each f in flags:
+        out.Push(f)
+    end
+    flags.Free()
+    each d in ex.defines:
+        if str.Len(d) > 0:
+            out.Push("-D" + d)
+        end
+    end
+    each c in ex.consts:
+        if str.Len(c) > 0:
+            out.Push("-d" + c)
+        end
+    end
+    ret out
+end
+
+func base_of(path: str): str:
+    ret str.EndsWith(path, ".salam") ? str.Substr(path, 0, str.Len(path) - 6) : path
+end
+
+func golden_path(path: str): str:
+    base := base_of(path)
+    by_arch := base + "." + platform.OS() + "." + platform.Arch() + ".out"
+    if os.Exists(by_arch):
+        ret by_arch
+    end
+    by_os := base + "." + platform.OS() + ".out"
+    if os.Exists(by_os):
+        ret by_os
+    end
+    ret base + ".out"
+end
+
+func has_golden(path: str): bool:
+    base := base_of(path)
+    ret os.Exists(base + ".out") or os.Exists(
+        base + "." + platform.OS() + ".out"
+    ) or os.Exists(base + "." + platform.OS() + "." + platform.Arch() + ".out")
+end
+
+func sidecar_text(path: str, ext: str): str:
+    p := base_of(path) + ext
+    ret os.Exists(p) ? os.ReadFile(p) : ""
+end
+
+func generator_norm(s: str): str:
+    head := "<meta name=\"generator\" content=\"Salam/"
+    mut out := s
+    mut from := 0
+    mut looking := true
+    until looking:
+        k := str.IndexFrom(out, head, from)
+        if k < 0:
+            looking = false
+        else:
+            v := k + str.Len(head)
+            q := str.IndexFrom(out, "\"", v)
+            if q < 0:
+                looking = false
+            else:
+                out = str.Substr(out, 0, v) + "VERSION" + str.Substr(out, q, str.Len(out) - q)
+                from = v + 7
+            end
+        end
+    end
+    ret out
+end
+
+func golden_norm(s: str): str:
+    ret trim_end_newlines(generator_norm(str.Replace(s, "\r", "")))
+end
+
+func first_difference(want: str, got: str): str:
+    wl := str.Split(want, "\n")
+    defer wl.Free()
+    gl := str.Split(got, "\n")
+    defer gl.Free()
+    mut i := 0
+    until i < wl.Len() or i < gl.Len():
+        w := i < wl.Len() ? wl.Get(i) : "(end of output)"
+        g := i < gl.Len() ? gl.Get(i) : "(end of output)"
+        if not str.Equals(w, g):
+            ret "line " + conv.FormatInt((i + 1) as i64) + ": want " + w + "\n  line " +
+                conv.FormatInt((i + 1) as i64) + ": got  " + g
+        end
+        i++
+    end
+    ret ""
+end
+
+func expect_rewrite(text: str, out: str): str:
+    lines := str.Split(text, "\n")
+    defer lines.Free()
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    mut placed := false
+    mut scanning := true
+    mut in_block := false
+    last := lines.Len() - 1
+    repeat lines.Len() in i:
+        raw := lines.Get(i)
+        nl := i < last ? "\n" : ""
+        line := str.Trim(raw)
+        mut is_out := false
+        if scanning and str.Len(line) > 0:
+            if in_block:
+                if str.Contains(line, "*/"):
+                    in_block = false
+                end
+            else str.StartsWith(line, "/*"):
+                in_block = not str.Contains(str.Substr(line, 2, str.Len(line) - 2), "*/")
+            else not str.StartsWith(line, "//"):
+                scanning = false
+            else:
+                body := str.Trim(str.Substr(line, 2, str.Len(line) - 2))
+                colon := body.Find(":")
+                if colon > 0:
+                    name := str.Trim(str.Substr(body, 0, colon))
+                    is_out = is_expect(name, name.Upper(), "EXPECT", "انتظار", "توقع")
+                end
+            end
+        end
+        if not is_out:
+            str.BufAppend(b, raw + nl)
+        else not placed:
+            placed = true
+            prefix := str.Substr(raw, 0, raw.Find(":") + 1)
+            got := str.Split(golden_norm(out), "\n")
+            each g in got:
+                if str.Len(g) > 0:
+                    str.BufAppend(b, prefix + " " + g + "\n")
+                else:
+                    str.BufAppend(b, prefix + "\n")
+                end
+            end
+            got.Free()
+        end
+    end
+    ret str.BufStr(b)
+end
+
 func build_test_exe(opt &: Dr, path: str): str:
     mut exe_suffix := ""
     if SALAM_OS_WINDOWS:
@@ -789,12 +975,27 @@ func build_test_exe(opt &: Dr, path: str): str:
     ret str.Len(child.exe_path) > 0 ? child.exe_path : tmp
 end
 
-func run_test_exe(exe: str, timeout_ms: int, after: str, prior: str, t0: i64): process.RunResult:
+func run_test_exe(
+    exe: str, timeout_ms: int, after: str, prior: str, t0: i64, update: bool
+): process.RunResult:
     mut cmd := process.NewCommand(exe)
     cmd.Env("SALAM_TEST_AFTER", after)
     cmd.Env("SALAM_TEST_PRIOR", prior)
     cmd.Env("SALAM_TEST_T0", t0 > 0 ? conv.FormatInt(t0) : "")
+    if update:
+        cmd.Env("SALAM_TEST_UPDATE", "1")
+    end
     r := process.RunCommand(cmd, "", timeout_ms > 0 ? timeout_ms : -1)
+    cmd.Free()
+    ret r
+end
+
+func run_program(exe: str, timeout_ms: int, stdin_text: str, merge: bool): process.RunResult:
+    mut cmd := process.NewCommand(exe)
+    if merge:
+        cmd.stderr_mode = 3
+    end
+    r := process.RunCommand(cmd, stdin_text, timeout_ms > 0 ? timeout_ms : -1)
     cmd.Free()
     ret r
 end
@@ -871,18 +1072,26 @@ func crash_text(r: process.RunResult): str:
     ret "the test ended the process"
 end
 
-func run_captured(opt &: Dr, path: str, timeout_ms: int): FileRun:
+func run_captured(opt &: Dr, path: str, timeout_ms: int, stdin_text: str, merge: bool): FileRun:
     if opt.interp:
         mut cmd := process.NewCommand(test_self_exe())
         cmd.Arg("run")
         cmd.Arg(path)
         cmd.Arg("--backend=" + opt.interp_engine)
         cmd.Arg("--no-color")
-        cmd.Arg("--log-level=warn")
+        cmd.Arg(merge ? "--log-level=error" : "--log-level=warn")
         if timeout_ms > 0:
             cmd.Arg("--timeout=" + conv.FormatInt(timeout_ms as i64))
         end
-        r := process.RunCommand(cmd, "", parent_timeout(timeout_ms))
+        flags := file_flags(path)
+        each f in flags:
+            cmd.Arg(f)
+        end
+        flags.Free()
+        if merge:
+            cmd.stderr_mode = 3
+        end
+        r := process.RunCommand(cmd, stdin_text, parent_timeout(timeout_ms))
         cmd.Free()
         ret FileRun { built = true, res = r }
     end
@@ -890,7 +1099,7 @@ func run_captured(opt &: Dr, path: str, timeout_ms: int): FileRun:
     if str.Len(exe) == 0:
         ret FileRun { built = false }
     end
-    r := run_test_exe(exe, timeout_ms, "", "", 0 as i64)
+    r := run_program(exe, timeout_ms, stdin_text, merge)
     _rm2 := os.Remove(exe)
     ret FileRun { built = true, res = r }
 end
@@ -1057,6 +1266,15 @@ func count_fixes(text: str): int:
         end
     end
     ret n
+end
+
+func has_out_items(ex: Expectations): bool:
+    each it in ex.items:
+        if str.Equals(it.kind, "out"):
+            ret true
+        end
+    end
+    ret false
 end
 
 func expected_exit(ex: Expectations): int:
@@ -1234,9 +1452,18 @@ func run_script_file(opt &: Dr, path: str, ex: Expectations): int:
         println "##teamcity[testStarted name='" + tc_value(name) + "' locationHint='salam://" +
             tc_value(path) + ":1']"
     end
-    timeout := ex.timeout_ms > 0 ? ex.timeout_ms : opt.timeout_ms
+    mut timeout := ex.timeout_ms > 0 ? ex.timeout_ms : opt.timeout_ms
+    secs := str.Trim(sidecar_text(path, ".timeout"))
+    if ex.timeout_ms == 0 and str.Len(secs) > 0:
+        timeout = (conv.ParseIntOr(secs, 0) * 1000) as int
+    end
+    golden_on := has_golden(path)
+    golden := golden_path(path)
+    err_file := base_of(path) + ".err"
+    err_on := os.Exists(err_file)
+    merge := golden_on and not err_on
     started := time.NowMicros()
-    fr := run_captured(opt, path, timeout)
+    fr := run_captured(opt, path, timeout, sidecar_text(path, ".in"), merge)
     if not fr.built:
         if teamcity:
             print_teamcity_fail(path, name, "build failed", "")
@@ -1248,9 +1475,58 @@ func run_script_file(opt &: Dr, path: str, ex: Expectations): int:
     end
     took := elapsed_text(time.NowMicros() - started)
     res := fr.res
-    c := check_script_output(ex, path, res.stdout, res.stderr)
-    want := expected_exit(ex)
+    mut updated := Vector {} as Vector<str>
+    defer updated.Free()
+    mut cur := ex
+    if opt.test_update and has_out_items(ex):
+        old_text := os.ReadFile(path)
+        new_text := expect_rewrite(old_text, res.stdout)
+        if not str.Equals(old_text, new_text):
+            _wx := io.WriteFile(path, new_text)
+            updated.Push(path)
+            cur = parse_expectations(new_text)
+        end
+    end
+    c := check_script_output(cur, path, res.stdout, res.stderr)
+    mut checked := c.checked
+    mut detail := c.detail
     mut failed := c.failed
+    if golden_on:
+        checked++
+        want_out := golden_norm(os.ReadFile(golden))
+        got_out := golden_norm(res.stdout)
+        if not str.Equals(want_out, got_out):
+            if opt.test_update:
+                _wg := io.WriteFile(golden, str.Len(got_out) > 0 ? got_out + "\n" : "")
+                updated.Push(golden)
+            else:
+                failed++
+                detail = detail + "  output does not match " + golden + "\n  " + first_difference(
+                    want_out, got_out
+                ) + "\n"
+            end
+        end
+    end
+    if err_on:
+        checked++
+        want_err := golden_norm(os.ReadFile(err_file))
+        got_err := golden_norm(res.stderr)
+        if not str.Equals(want_err, got_err):
+            if opt.test_update:
+                _we := io.WriteFile(err_file, str.Len(got_err) > 0 ? got_err + "\n" : "")
+                updated.Push(err_file)
+            else:
+                failed++
+                detail = detail + "  standard error does not match " + err_file + "\n  " +
+                    first_difference(want_err, got_err) + "\n"
+            end
+        end
+    end
+    mut want := expected_exit(cur)
+    exit_text := str.Trim(sidecar_text(path, ".exit"))
+    if want < 0 and str.Len(exit_text) > 0:
+        want = parse_int_text(exit_text)
+    end
     mut reason := ""
     if res.timed_out:
         failed++
@@ -1263,12 +1539,17 @@ func run_script_file(opt &: Dr, path: str, ex: Expectations): int:
             failed++
             reason = status_reason(res.status)
         end
-    else status_failed(res.status):
+    else not golden_on and status_failed(res.status):
         failed++
         reason = status_reason(res.status)
     end
     if failed > 0 and str.Len(reason) == 0:
         reason = conv.FormatInt(failed as i64) + " check(s) failed"
+    end
+    each u in updated:
+        if not teamcity:
+            println "updated " + u
+        end
     end
     if teamcity or opt.test_verbose:
         if str.Len(res.stdout) > 0:
@@ -1280,11 +1561,11 @@ func run_script_file(opt &: Dr, path: str, ex: Expectations): int:
     end
     if failed > 0:
         if teamcity:
-            print_teamcity_fail(path, name, reason, c.detail)
+            print_teamcity_fail(path, name, reason, detail)
         else:
             println "FAIL " + path + ": " + reason + " (" + took + ")"
-            if str.Len(c.detail) > 0:
-                print c.detail
+            if str.Len(detail) > 0:
+                print detail
             end
             if not opt.test_verbose and str.Len(res.stdout) + str.Len(res.stderr) > 0:
                 println "  --- output ---"
@@ -1300,7 +1581,7 @@ func run_script_file(opt &: Dr, path: str, ex: Expectations): int:
         end
     end
     if str.Len(opt.test_report) > 0:
-        tests := c.checked > 0 ? c.checked : 1
+        tests := checked > 0 ? checked : 1
         mut ok := tests - failed
         if ok < 0:
             ok = 0
@@ -1333,6 +1614,11 @@ func run_check_file(opt &: Dr, path: str, ex: Expectations): int:
         cmd.Arg(a)
     end
     args.Free()
+    flags := file_flags(path)
+    each fl in flags:
+        cmd.Arg(fl)
+    end
+    flags.Free()
     timeout := ex.timeout_ms > 0 ? ex.timeout_ms : opt.timeout_ms
     started := time.NowMicros()
     res := process.RunCommand(cmd, "", parent_timeout(timeout))
@@ -1452,7 +1738,7 @@ func run_unit_file(opt &: Dr, path: str, tf: TestFile, ex: Expectations): int:
     mut rounds := 0
     mut out_of_time := false
     begun := time.NowMicros()
-    mut res := run_test_exe(exe, timeout, "", "", begun)
+    mut res := run_test_exe(exe, timeout, "", "", begun, opt.test_update)
     mut resuming := true
     until resuming:
         str.BufAppend(all_out, res.stdout)
@@ -1501,7 +1787,8 @@ func run_unit_file(opt &: Dr, path: str, tf: TestFile, ex: Expectations): int:
                     left,
                     after,
                     conv.FormatInt(prior_count as i64) + " " + conv.FormatInt(prior_bad as i64),
-                    begun
+                    begun,
+                    opt.test_update
                 )
             end
         end
@@ -1699,6 +1986,15 @@ func run_worker():
             each d in g_rt_opt.defines:
                 cmd.Arg("--define=" + d)
             end
+            if g_rt_opt.test_update:
+                cmd.Arg("--update")
+                cmd.Env("SALAM_TEST_UPDATE", "1")
+            end
+            flags := file_flags(path)
+            each fl in flags:
+                cmd.Arg(fl)
+            end
+            flags.Free()
             res := process.RunCommand(cmd, "", parent_timeout(g_rt_opt.timeout_ms))
             cmd.Free()
             rep := read_report(report)
@@ -1897,7 +2193,10 @@ pub func TestOne(opt &: Dr): int:
         ret 2
     end
     ex := parse_expectations(tf.text)
-    skip_reason := skip_reason_for(ex)
+    mut skip_reason := skip_reason_for(ex)
+    if str.Len(skip_reason) == 0:
+        skip_reason = sidecar_skip(path)
+    end
     if str.Len(skip_reason) > 0:
         if str.Equals(opt.test_format, "teamcity"):
             println "##teamcity[testIgnored name='" + tc_value(

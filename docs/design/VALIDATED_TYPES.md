@@ -81,7 +81,11 @@ age := try n as Age catch 18 as Age
   when it had no message.
 - A constant is checked at build time. A constant that passes needs no `try`
   (`"a@b.co" as Email`); one that fails is E369. When the type has a `check`,
-  the constant is still checked at run time.
+  the constant is still checked at runtime.
+- The zero value of the base (`""`, `0`, `0.0`) is not checked, so
+  `"" as Name` is a placeholder a struct can hold before it is filled (the API
+  layer does this before it reads a request). `Validate` still reports it when
+  the field has no default.
 - Inside the type's own methods `as` does not check, so they can build
   values freely.
 - A default of a field (`pub age: Age = 18`) is a plain value of the base
@@ -136,6 +140,7 @@ Each failure is one `Error`, of kind `InvalidArgument`:
   end
   errs.Free()
   ```
+
 - The code is generated per type when `Validate` is used, in C and in LLVM
   builds alike; a type with nothing to check gets a function that returns an
   empty vector.
@@ -171,13 +176,13 @@ views := models as Vector<UserView>
 The settings have Persian names (`طول`, `بازه`, `قالب`, `الگو`, `مقادیر`,
 `پیام`), `check` is `بررسی` and `Validate` is `اعتبارسنجی`. `salam translate`
 turns the setting words in both directions; values such as format names stay
-as they are. A type with a `pattern` makes the compiler import the regex
+as they are. A type with a `pattern` makes the compiler import the regular expression
 package for its generated code; the program does not import it.
 
 ## Limits
 
 - A `pattern` is compiled each time it is checked.
-- The regex engine of `std/regex` keeps state in globals, so `pattern` checks
+- The regular expression engine of `std/regex` keeps state in globals, so `pattern` checks
   are not safe to run on two threads at the same time. The API layer checks
   each request on its own thread, so this should be fixed in `std/regex`
   before patterns are used in handlers that run in parallel.
@@ -192,6 +197,6 @@ package for its generated code; the program does not import it.
   stores each setting as a rule node of the type.
 - Checks and generated code: `compiler/semantic/sema_vtypes.salam`. Each
   validated type `T` gets `__T__vcheck` (adds failures to a vector) and
-  `__T__vas` (the throwing `as`); `Validate` and struct `as` derive helper
+  `__T__vcast` (the throwing `as`); `Validate` and struct `as` derive helper
   functions on first use.
-- Run time helpers and formats: `std/core/validate.salam`.
+- Runtime helpers and formats: `std/core/validate.salam`.
